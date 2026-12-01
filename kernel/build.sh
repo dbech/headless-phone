@@ -60,9 +60,28 @@ BAZEL_HOME="${BUILD_WORKDIR}/home"
 mkdir -p "${BAZEL_HOME}"
 
 # Shallow-clone pinned GrapheneOS 6.1 Pixel kernel + common/ack submodule.
+# Force HTTP/1.1 with retry to avoid GitLab HAProxy HTTP/2 sideband disconnects on large packs.
 if [[ ! -d "${SRC_DIR}/.git" ]]; then
   echo "--- Cloning ${GRAPHENEOS_KERNEL_6_1_REPO} (${GRAPHENEOS_KERNEL_6_1_BRANCH}) ---"
-  git clone --depth 1 -b "${GRAPHENEOS_KERNEL_6_1_BRANCH}" "${GRAPHENEOS_KERNEL_6_1_REPO}" "${SRC_DIR}"
+  CLONED=0
+  for attempt in 1 2 3; do
+    rm -rf "${SRC_DIR}"
+    if git \
+      -c http.version=HTTP/1.1 \
+      -c http.lowSpeedLimit=1000 \
+      -c http.lowSpeedTime=120 \
+      clone --depth 1 --single-branch -b "${GRAPHENEOS_KERNEL_6_1_BRANCH}" \
+      "${GRAPHENEOS_KERNEL_6_1_REPO}" "${SRC_DIR}"; then
+      CLONED=1
+      break
+    fi
+    echo "WARN: git clone attempt ${attempt}/3 failed; retrying in 10s..." >&2
+    sleep 10
+  done
+  if [[ "${CLONED}" != "1" ]]; then
+    echo "ERROR: failed to clone ${GRAPHENEOS_KERNEL_6_1_REPO} after 3 attempts" >&2
+    exit 1
+  fi
 fi
 
 cd "${SRC_DIR}"
@@ -71,13 +90,25 @@ if [[ -n "${GRAPHENEOS_KERNEL_6_1_COMMIT:-}" ]]; then
   CUR_SHA="$(git rev-parse HEAD)"
   if [[ "${CUR_SHA}" != "${GRAPHENEOS_KERNEL_6_1_COMMIT}" ]]; then
     echo "--- Fetching pinned commit ${GRAPHENEOS_KERNEL_6_1_COMMIT} ---"
-    git fetch --depth 1 origin "${GRAPHENEOS_KERNEL_6_1_COMMIT}"
+    git -c http.version=HTTP/1.1 fetch --depth 1 origin "${GRAPHENEOS_KERNEL_6_1_COMMIT}"
     git checkout --detach "${GRAPHENEOS_KERNEL_6_1_COMMIT}"
   fi
 fi
 
 echo "--- Syncing submodule common/ack (shallow) ---"
-git submodule update --init --depth 1 --jobs "${CI_JOBS}" common/ack
+SUB_OK=0
+for attempt in 1 2 3; do
+  if git -c http.version=HTTP/1.1 submodule update --init --depth 1 --jobs "${CI_JOBS}" common/ack; then
+    SUB_OK=1
+    break
+  fi
+  echo "WARN: submodule update attempt ${attempt}/3 failed; retrying in 10s..." >&2
+  sleep 10
+done
+if [[ "${SUB_OK}" != "1" ]]; then
+  echo "ERROR: failed to sync submodule common/ack after 3 attempts" >&2
+  exit 1
+fi
 
 echo "  kernel_pixel_6.1 SHA : $(git rev-parse HEAD)"
 echo "  common/ack SHA       : $(git -C common/ack rev-parse HEAD)"
