@@ -1,0 +1,20 @@
+{
+  "version": 1,
+  "image": {
+    "dockerfile": "ci/image/Dockerfile",
+    "context": "ci/image"
+  },
+  "workflow": "ci/argo/workflow-template.yaml",
+  "defaults": {
+    "device": "raven",
+    "mode": "custom",
+    "shell": "1",
+    "lto": "thin"
+  },
+  "skip": {
+    "paths": [
+      "**/*.md",
+      "docs/**"
+    ]
+  }
+}

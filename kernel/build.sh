@@ -1,0 +1,222 @@
+#!/usr/bin/env bash
+# Build kernel, modules, DTBs, and DTBO for a target device profile.
+#
+# Usage:
+#   kernel/build.sh <device>
+#
+# Environment variables:
+#   BUILD_MODE       custom (default, applies kernel/headless.fragment) | baseline (unmodified GrapheneOS)
+#   BUILD_WORKDIR    Scratch dir for kernel source + Bazel cache (default: /tmp/headless-build)
+#   OUT_DIR          Output directory for dist artifacts (default: <repo>/out/<device>)
+#   CI_JOBS          Parallel Bazel jobs (default: nproc, capped at 8)
+#   LTO_MODE         thin (default) | full | none
+#   KLEAF_LOCAL      1 (default in CI: --config=local --spawn_strategy=local) | 0
+
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+DEVICE="${1:-raven}"
+DEVICE_ENV="${REPO_ROOT}/devices/${DEVICE}/device.env"
+VERSIONS_ENV="${REPO_ROOT}/kernel/VERSIONS.env"
+
+if [[ ! -f "${DEVICE_ENV}" ]]; then
+  echo "ERROR: unknown device '${DEVICE}' (missing ${DEVICE_ENV})" >&2
+  exit 1
+fi
+
+# shellcheck source=/dev/null
+source "${VERSIONS_ENV}"
+# shellcheck source=/dev/null
+source "${DEVICE_ENV}"
+
+BUILD_MODE="${BUILD_MODE:-custom}"
+BUILD_WORKDIR="${BUILD_WORKDIR:-/tmp/headless-build}"
+OUT_DIR="${OUT_DIR:-${REPO_ROOT}/out/${DEVICE}}"
+DEFAULT_JOBS="$(nproc)"
+if [[ "${DEFAULT_JOBS}" -gt 8 ]]; then DEFAULT_JOBS=8; fi
+CI_JOBS="${CI_JOBS:-${DEFAULT_JOBS}}"
+LTO_MODE="${LTO_MODE:-thin}"
+KLEAF_LOCAL="${KLEAF_LOCAL:-1}"
+
+KERNEL_OUT="${OUT_DIR}/kernel"
+mkdir -p "${BUILD_WORKDIR}" "${KERNEL_OUT}"
+
+echo "=== headless-phone kernel build ==="
+echo "  device       : ${DEVICE} (${DEVICE_NAME})"
+echo "  backend      : ${KERNEL_BACKEND}"
+echo "  kleaf target : ${KLEAF_TARGET}"
+echo "  mode         : ${BUILD_MODE}"
+echo "  lto / jobs   : ${LTO_MODE} / ${CI_JOBS}"
+echo "  workdir      : ${BUILD_WORKDIR}"
+echo "  out          : ${KERNEL_OUT}"
+
+if [[ "${KERNEL_BACKEND}" != "grapheneos-6.1" ]]; then
+  echo "ERROR: KERNEL_BACKEND='${KERNEL_BACKEND}' is not implemented yet in kernel/build.sh" >&2
+  exit 1
+fi
+
+SRC_DIR="${BUILD_WORKDIR}/kernel_pixel_6.1"
+BAZEL_HOME="${BUILD_WORKDIR}/home"
+mkdir -p "${BAZEL_HOME}"
+
+# Shallow-clone pinned GrapheneOS 6.1 Pixel kernel + common/ack submodule.
+if [[ ! -d "${SRC_DIR}/.git" ]]; then
+  echo "--- Cloning ${GRAPHENEOS_KERNEL_6_1_REPO} (${GRAPHENEOS_KERNEL_6_1_BRANCH}) ---"
+  git clone --depth 1 -b "${GRAPHENEOS_KERNEL_6_1_BRANCH}" "${GRAPHENEOS_KERNEL_6_1_REPO}" "${SRC_DIR}"
+fi
+
+cd "${SRC_DIR}"
+
+if [[ -n "${GRAPHENEOS_KERNEL_6_1_COMMIT:-}" ]]; then
+  CUR_SHA="$(git rev-parse HEAD)"
+  if [[ "${CUR_SHA}" != "${GRAPHENEOS_KERNEL_6_1_COMMIT}" ]]; then
+    echo "--- Fetching pinned commit ${GRAPHENEOS_KERNEL_6_1_COMMIT} ---"
+    git fetch --depth 1 origin "${GRAPHENEOS_KERNEL_6_1_COMMIT}"
+    git checkout --detach "${GRAPHENEOS_KERNEL_6_1_COMMIT}"
+  fi
+fi
+
+echo "--- Syncing submodule common/ack (shallow) ---"
+git submodule update --init --depth 1 --jobs "${CI_JOBS}" common/ack
+
+echo "  kernel_pixel_6.1 SHA : $(git rev-parse HEAD)"
+echo "  common/ack SHA       : $(git -C common/ack rev-parse HEAD)"
+
+# Reset any previous fragment edits in common/ack so baseline/custom switches cleanly.
+git -C common/ack checkout -- arch/arm64/configs/gki_defconfig
+
+BAZEL_ARGS=(
+  "--lto=${LTO_MODE}"
+  "--jobs=${CI_JOBS}"
+)
+
+if [[ "${KLEAF_LOCAL}" == "1" ]]; then
+  BAZEL_ARGS+=("--config=local" "--spawn_strategy=local")
+fi
+
+if [[ "${BUILD_MODE}" == "custom" ]]; then
+  echo "--- Applying kernel/headless.fragment to common/ack gki_defconfig ---"
+  python3 "${REPO_ROOT}/kernel/merge_fragment.py" \
+    "${SRC_DIR}/common/ack/arch/arm64/configs/gki_defconfig" \
+    "${REPO_ROOT}/kernel/headless.fragment"
+
+  # Disabling KMI ABI enforcement & symbol trimming since GKI + all vendor modules
+  # are compiled and signed together from source in this build.
+  BAZEL_ARGS+=(
+    "--notrim"
+    "--nokmi_symbol_list_strict_mode"
+    "--nokmi_symbol_list_violations_check"
+  )
+elif [[ "${BUILD_MODE}" == "baseline" ]]; then
+  echo "--- Building unmodified GrapheneOS baseline ---"
+else
+  echo "ERROR: invalid BUILD_MODE='${BUILD_MODE}' (expected custom or baseline)" >&2
+  exit 1
+fi
+
+echo "--- Running KLEAF_REPO_MANIFEST=aosp_manifest.xml ./${KLEAF_BUILD_SCRIPT} ${BAZEL_ARGS[*]} ---"
+HOME="${BAZEL_HOME}" KLEAF_REPO_MANIFEST=aosp_manifest.xml "./${KLEAF_BUILD_SCRIPT}" "${BAZEL_ARGS[@]}"
+
+DIST_DIR="${SRC_DIR}/out/${KLEAF_TARGET}/dist"
+if [[ ! -d "${DIST_DIR}" ]]; then
+  echo "ERROR: expected Kleaf dist directory missing: ${DIST_DIR}" >&2
+  exit 1
+fi
+
+echo "--- Staging kernel dist artifacts -> ${KERNEL_OUT} ---"
+rm -rf "${KERNEL_OUT:?}"/*
+cp -a "${DIST_DIR}/." "${KERNEL_OUT}/"
+
+# Verify every built .ko module actually received an appended module signature
+# (build_dist.sh compiles and runs sign-file without set -e on that step).
+echo "--- Verifying module signatures ---"
+UNSIGNED_COUNT=0
+TOTAL_KO=0
+while IFS= read -r ko; do
+  TOTAL_KO=$((TOTAL_KO + 1))
+  if ! tail -c 28 "${ko}" | grep -qa "Module signature appended"; then
+    echo "ERROR: module is NOT signed: ${ko}" >&2
+    UNSIGNED_COUNT=$((UNSIGNED_COUNT + 1))
+  fi
+done < <(find "${KERNEL_OUT}" -maxdepth 1 -name '*.ko' | sort)
+
+if [[ "${TOTAL_KO}" -eq 0 ]]; then
+  echo "ERROR: zero .ko modules found in ${KERNEL_OUT}" >&2
+  exit 1
+fi
+if [[ "${UNSIGNED_COUNT}" -gt 0 ]]; then
+  echo "ERROR: ${UNSIGNED_COUNT}/${TOTAL_KO} modules are unsigned (sign-file failed)" >&2
+  exit 1
+fi
+echo "  Verified ${TOTAL_KO}/${TOTAL_KO} signed .ko modules"
+
+# Stage full tools/mkbootimg directory (including gki/ helper package) + preflight check.
+if [[ ! -d "${SRC_DIR}/tools/mkbootimg" ]]; then
+  echo "ERROR: expected tools/mkbootimg directory in ${SRC_DIR}" >&2
+  exit 1
+fi
+cp -a "${SRC_DIR}/tools/mkbootimg" "${KERNEL_OUT}/mkbootimg"
+python3 "${KERNEL_OUT}/mkbootimg/mkbootimg.py" --help >/dev/null
+python3 "${KERNEL_OUT}/mkbootimg/unpack_bootimg.py" --help >/dev/null
+
+# Capture modules.builtin* from bazel-bin so depmod knows built-in symbols accurately.
+for bfile in modules.builtin modules.builtin.modinfo; do
+  FOUND_B="$(find "${SRC_DIR}/bazel-bin/common/ack" "${SRC_DIR}/bazel-bin/private/devices/google/${KLEAF_TARGET}" -name "${bfile}" 2>/dev/null | head -n 1 || true)"
+  if [[ -n "${FOUND_B}" ]]; then
+    cp -a "${FOUND_B}" "${KERNEL_OUT}/${bfile}"
+  fi
+done
+
+# Capture both resolved GKI and device .config files if present.
+GKI_CFG=""
+DEV_CFG=""
+for cand in \
+  "${SRC_DIR}/bazel-bin/common/ack/kernel_aarch64/.config" \
+  "${SRC_DIR}/bazel-bin/common/ack/kernel_aarch64_config/.config"; do
+  if [[ -f "${cand}" ]]; then
+    GKI_CFG="${cand}"
+    break
+  fi
+done
+for cand in \
+  "${KERNEL_OUT}/.config" \
+  "${SRC_DIR}/bazel-bin/private/devices/google/${KLEAF_TARGET}/${KLEAF_TARGET}/kernel/.config"; do
+  if [[ -f "${cand}" ]]; then
+    DEV_CFG="${cand}"
+    break
+  fi
+done
+
+[[ -n "${GKI_CFG}" ]] && cp "${GKI_CFG}" "${KERNEL_OUT}/gki.config"
+[[ -n "${DEV_CFG}" ]] && cp "${DEV_CFG}" "${KERNEL_OUT}/device.config"
+
+RESOLVED_CFG="${GKI_CFG:-${DEV_CFG}}"
+if [[ -n "${RESOLVED_CFG}" ]]; then
+  cp "${RESOLVED_CFG}" "${KERNEL_OUT}/kernel.config"
+  echo "--- Saved resolved kernel config: ${KERNEL_OUT}/kernel.config (from ${RESOLVED_CFG}) ---"
+
+  CHECK_CFG="${CHECK_CONFIG_SH:-/opt/headless-phone/check-config.sh}"
+  if [[ -x "${CHECK_CFG}" ]]; then
+    echo "--- Running Docker check-config.sh ---"
+    "${CHECK_CFG}" "${KERNEL_OUT}/kernel.config" > "${KERNEL_OUT}/check-config.txt" 2>&1 || true
+    cat "${KERNEL_OUT}/check-config.txt"
+  fi
+else
+  echo "WARN: resolved .config not found in dist or bazel-bin" >&2
+fi
+
+# Record build provenance and scratch disk footprint.
+SCRATCH_KB="$(du -sk "${BUILD_WORKDIR}" 2>/dev/null | awk '{print $1}' || echo 0)"
+cat > "${KERNEL_OUT}/build-info.txt" <<EOF
+DEVICE=${DEVICE}
+KLEAF_TARGET=${KLEAF_TARGET}
+BUILD_MODE=${BUILD_MODE}
+LTO_MODE=${LTO_MODE}
+KERNEL_PIXEL_SHA=$(git rev-parse HEAD)
+KERNEL_COMMON_SHA=$(git -C common/ack rev-parse HEAD)
+MODULE_COUNT=${TOTAL_KO}
+SCRATCH_MIB=$((SCRATCH_KB / 1024))
+EOF
+
+echo "=== Kernel build complete ==="
+cat "${KERNEL_OUT}/build-info.txt"

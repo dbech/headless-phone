@@ -1,0 +1,227 @@
+# headless-phone: Architecture
+
+Status: draft rev 2, 2026-12-01 (updated after technical review). Research-backed against GrapheneOS 6.1 (`17-qpr2`), LineageOS `gs101`/`raviole` (`lineage-24.0`), and `dbech/usbc-switch` Rev A; nothing here is validated on hardware yet.
+
+## Goal
+
+Turn headless / broken-screen phones into Raspberry Pi-like Linux servers — starting with **Google Pixel 6 Pro (`raven`, Tensor `gs101`)**, designed from day one to support the **full GrapheneOS Pixel family (Pixel 6 through 10+)** and stay clean enough for **mainline-capable devices** (such as Pixel 4 `flame` / `sm8150` or future mainline GS101):
+
+- **No desktop environment, no Android user space** (for core operation)
+- **Single device-agnostic Debian arm64 rootfs** (`systemd`, `bash`, OpenSSH, `systemd-networkd`, mDNS) paired with small per-device profiles (`devices/<codename>/`)
+- **Zero-config wired networking over USB-C** (DHCP by default via `dbech/usbc-switch`)
+- **Optional pre-first-boot configuration** (Wi-Fi credentials, hostname, SSH keys/password, static IP) injected at flash time without rebuilding the base OS image
+- **First-class Docker support** (namespaces, cgroups v2, OverlayFS, `iptables-nft`)
+- **Good power management & battery safety** (SoC cpuidle/cpufreq/sleep states, hardware watchdog, charge-cap to prevent battery swelling)
+- **Upgrade path for cameras, Tensor Edge TPU, and novel sensors** without painting ourselves into a corner
+
+---
+
+## Multi-Device Strategy
+
+The codebase is split into a **device-agnostic Debian rootfs + provisioning layer** and a **pluggable per-device kernel/boot profile** under `devices/<codename>/`:
+
+| Device Family | Kernel Backend | Example Codenames | Notes |
+|---|---|---|---|
+| **Pixels 6–9 & 10a** | `grapheneos-6.1` (`kernel_pixel_6.1`, Kleaf) | `raven` *(first target)*, `oriole`, `bluejay`, `pantah`, `lynx`, `tangorpro`, `felix`, `shusky`, `akita`, `caimito`, `comet`, `tegu`, `stallion` | All 16+ devices share **one** `kernel_common-6.1` tree + **one** `headless.fragment`; adding a device is mainly its `devices/<codename>/device.env` (boot header version, `init_boot` vs `boot`, cmdline, module list) + Kleaf target name. |
+| **Pixel 10 series** | `grapheneos-6.18` (`kernel_pixel` `17-qpr2-muzel`, Kleaf) | `rango`, `mustang`, `blazer`, `frankel` | Same Kleaf + `headless.fragment` pattern on 6.18; uses `init_boot` for generic ramdisk. |
+| **Mainline-supported phones** | `mainline` (upstream Linux / postmarketOS-style) | Pixel 4 (`flame` / `sm8150`), future mainline `raven` | Standard `make Image.gz dtbs modules` backend feeding the exact same Debian rootfs, initramfs, and flasher. |
+
+> **Boot-partition difference to handle cleanly in `device.env`:** Pixel 6 (`raven`/`oriole`/`bluejay`) puts the generic ramdisk in `boot` (Header v4, no `init_boot`). Pixel 7 and newer introduce a separate `init_boot` partition for the generic ramdisk while `boot` holds only the kernel image. Keeping this declarative in `devices/<codename>/device.env` lets `initramfs/build.sh` and `tools/flash.py` support all GrapheneOS Pixels without special-casing scripts.
+
+---
+
+## High-Level System Architecture
+
+```
+┌──────────────────────────────────────────────────────────────────────┐
+│                      Pixel 6 Pro (raven / GS101)                     │
+│                                                                      │
+│  ┌────────────────────────────────────────────────────────────────┐  │
+│  │  Debian arm64 rootfs (userdata partition, ext4)                │  │
+│  │  • systemd + bash + openssh-server + avahi-daemon              │  │
+│  │  • systemd-networkd (DHCP on r8152 / USB NICs / wlan0)         │  │
+│  │  • cloud-init (optional NoCloud seed injected at flash time)   │  │
+│  │  • A/B slot-success marker service (prevents rollback)         │  │
+│  │  • Docker Engine (cgroups v2, OverlayFS, iptables-nft)         │  │
+│  │  • Battery charge-cap daemon + systemd hardware watchdog       │  │
+│  │  • [Later] Droidian/libhybris vendor container (camera / NPU)  │  │
+│  └────────────────────────────────────────────────────────────────┘  │
+│                                  ▲                                   │
+│                                  │ switch_root                       │
+│  ┌────────────────────────────────────────────────────────────────┐  │
+│  │  Minimal Initramfs (matched boot + vendor_boot + dtbo, Hdr v4) │  │
+│  │  • Loads UFS + clocks/PMIC/IOMMU/power-domain .ko modules      │  │
+│  │  • Resolves GPT PARTNAME -> mounts userdata (+ vendor ro)      │  │
+│  └────────────────────────────────────────────────────────────────┘  │
+│                                  ▲                                   │
+│  ┌────────────────────────────────────────────────────────────────┐  │
+│  │  GrapheneOS 6.1 LTS Kernel Fork (GS101 / raviole via Kleaf)    │  │
+│  │  • Pinned revision of kernel_pixel_6.1 (17-qpr2, 6.1.193+ LTS) │  │
+│  │  • Custom Kconfig fragment: systemd + Docker + USB networking  │  │
+│  │  • GKI + raviole out-of-tree modules built & signed together   │  │
+│  └────────────────────────────────────────────────────────────────┘  │
+└──────────────────────────────────┬───────────────────────────────────┘
+                                   │ USB-C (Dual-Role Port)
+              ┌────────────────────┴────────────────────┐
+              ▼ (Host / DFP mode)                       ▼ (Device / UFP mode)
+   ┌─────────────────────┐                   ┌─────────────────────┐
+   │ dbech/usbc-switch   │                   │ Laptop / Desktop    │
+   │ HD3SS3220 (UFP)     │                   │ Recovery / console  │
+   │ → RTL8156BG 2.5G    │                   │ (USB ACM serial +   │
+   │ (r8152 + DHCP)      │                   │  optional NCM)      │
+   └─────────────────────┘                   └─────────────────────┘
+```
+
+---
+
+## Key Design Decisions
+
+### 1. Kernel Base: GrapheneOS 6.1 LTS (not LineageOS, not mainline yet)
+
+| Option | Verdict | Why |
+|---|---|---|
+| **GrapheneOS `kernel_pixel_6.1`** | **Chosen (primary)** | Actively maintained **Linux 6.1.193+ LTS** source tree with security/stability backports and a single-command Kleaf/Bazel build (`build_raviole.sh`). Full GS101 driver coverage: Wi-Fi (`bcmdhd4389`), USB-C DRP (`dwc3-exynos-usb`, `tcpci_max77759`), charging + Qi (`google-charger`, `p9221`), thermal/PM (`exynos-pm`, `exynos-cpupm`, `gs_acpm`), Edge TPU (`abrolhos`), camera ISP (`lwis`), UWB (`dw3000`), ToF (`stmvl53l1`), power rails (`odpm-whi`). |
+| **LineageOS** | Rejected for kernel | `LineageOS/android_kernel_google_gs101` was abandoned in July 2023 (`lineage-20` / 5.10). Current `lineage-24.0` ships prebuilt 6.1 binaries (`android_device_google_raviole-kernels`), not a maintained kernel source fork. LineageOS device trees remain useful as a reference for firmware paths and `libhybris`. |
+| **Stock AOSP 6.1** | Fallback only | Frozen once Google stops updating `raven`; misses ongoing 6.1 LTS fixes that GrapheneOS merges into `kernel_common-6.1`. |
+| **Mainline Linux (Linaro GS101)** | Parallel test track | Upstream Linux has base GS101 support (6.8+ through 7.x), but Wi-Fi, deep power management, and charging remain incomplete. Keep one of the 3 phones available to test mainline as it matures; the Debian rootfs can migrate over later with minimal changes. |
+
+**Build source & commands (verified against GrapheneOS build docs):**
+
+```bash
+git clone https://gitlab.com/grapheneos/kernel_pixel_6.1.git -b 17-qpr2 --recurse-submodules
+cd kernel_pixel_6.1
+KLEAF_REPO_MANIFEST=aosp_manifest.xml ./build_raviole.sh
+```
+
+Pin exact commit SHAs for `kernel_pixel_6.1`, submodules (`kernel_common-6.1`, `private/devices/google/raviole`, etc.), Kleaf manifest, Debian release, Docker Engine release, and stock factory firmware build ID once Phase 0–1 validates a baseline.
+
+Outputs land in `out/raviole/dist/`: `Image.lz4`, `gs101-a0.dtb`, `gs101-b0.dtb`, `dtbo.img`, all signed `.ko` modules, and `modules.load` / `vendor_dlkm.modules.load`.
+
+**Kleaf / GKI build mechanics:** Enabling container/systemd Kconfig options (`USER_NS`, `PID_NS`, `SYSVIPC`, `CGROUP_PIDS`, etc.) changes kernel struct layouts and trips Google's GKI KMI ABI checks. Disabling KMI ABI enforcement alone does **not** bypass symbol trimming (`TRIM_UNUSED_KSYMS`), modversion CRCs, protected symbol exports, or module signature verification. Therefore:
+- Always build and package the GKI kernel, GKI modules, and `raviole` out-of-tree modules **together from the same build**.
+- Retain Kleaf's module signing (do not strip `.ko` files after signing) and run `depmod` for both the initramfs and rootfs module trees.
+- Validate the unmodified baseline build on hardware **first** before applying `headless.fragment`.
+
+**GrapheneOS EOL note:** Pixel 6 Pro transitioned to GrapheneOS legacy extended support after Google's October 2026 EOL window. Forking `kernel_pixel_6.1` pins the `raviole` out-of-tree driver tree while still allowing merges from upstream `kernel_common-6.1` (or stable 6.1 LTS).
+
+---
+
+### 2. Kernel Configuration Delta (`headless.fragment`)
+
+Audited directly against `GrapheneOS/kernel_common-6.1` `arch/arm64/configs/gki_defconfig`:
+
+- **Already enabled in `gki_defconfig`:** `CONFIG_NAMESPACES`, `CONFIG_CGROUPS`, `CONFIG_MEMCG`, `CONFIG_CGROUP_SCHED`, `CONFIG_CGROUP_FREEZER`, `CONFIG_CPUSETS`, `CONFIG_CGROUP_CPUACCT`, `CONFIG_CGROUP_BPF`, `CONFIG_BLK_CGROUP`, `CONFIG_VETH`, `CONFIG_BRIDGE`, `CONFIG_DUMMY`, `CONFIG_OVERLAY_FS`, `CONFIG_IP_NF_FILTER`, `CONFIG_IP_NF_NAT`, `CONFIG_IP_NF_TARGET_MASQUERADE`, `CONFIG_IP_NF_TARGET_NETMAP`, `CONFIG_NETFILTER_XT_MATCH_CONNTRACK`, `CONFIG_EXT4_FS`, `CONFIG_VFAT_FS`, `CONFIG_TMPFS`, `CONFIG_USB_RTL8152=m`, `CONFIG_USB_CONFIGFS` (+ `NCM`, `ACM`, `MASS_STORAGE`), `CONFIG_ANDROID_BINDERFS`, `CONFIG_ANDROID_BINDER_IPC`.
+- **Must be added/enabled in `headless.fragment`:**
+  - **systemd:** `CONFIG_FHANDLE=y` *(explicitly disabled in `gki_defconfig`)*, `CONFIG_DEVTMPFS=y`, `CONFIG_DEVTMPFS_MOUNT=y`, `CONFIG_AUTOFS_FS=y`, `CONFIG_TMPFS_POSIX_ACL=y`, `CONFIG_TMPFS_XATTR=y`, `CONFIG_INOTIFY_USER=y`, `CONFIG_SIGNALFD=y`, `CONFIG_TIMERFD=y`, `CONFIG_EPOLL=y`.
+  - **Docker & `iptables-nft`:**
+    - Isolation & IPC: `CONFIG_PID_NS=y` *(explicitly disabled in `gki_defconfig`)*, `CONFIG_USER_NS=y`, `CONFIG_IPC_NS=y`, `CONFIG_UTS_NS=y`, `CONFIG_NET_NS=y`, `CONFIG_SYSVIPC=y`, `CONFIG_POSIX_MQUEUE=y`, `CONFIG_KEYS=y`, `CONFIG_SECCOMP=y`, `CONFIG_SECCOMP_FILTER=y`.
+    - Cgroups: `CONFIG_CGROUP_PIDS=y`, `CONFIG_CGROUP_DEVICE=y` (v1 compat), `CONFIG_CFS_BANDWIDTH=y`. *(Note: on cgroup v2, Docker enforces device restrictions via **BPF** using `CONFIG_CGROUP_BPF`, not `CONFIG_CGROUP_DEVICE`; both must be verified at runtime rather than trusting `check-config.sh` alone.)*
+    - Networking / `nftables`: `CONFIG_NF_TABLES=y`, `CONFIG_NF_TABLES_INET=y`, `CONFIG_NF_TABLES_IPV4=y`, `CONFIG_NF_TABLES_IPV6=y`, `CONFIG_NFT_COMPAT=y`, `CONFIG_NFT_CT=y`, `CONFIG_NFT_NAT=y`, `CONFIG_NFT_MASQ=y`, `CONFIG_NFT_CHAIN_NAT=y`, `CONFIG_NFT_REJECT=y`, `CONFIG_BRIDGE_NETFILTER=y`, `CONFIG_NETFILTER_XT_MATCH_ADDRTYPE=y`, `CONFIG_NETFILTER_XT_MATCH_IPVS=y`, `CONFIG_NETFILTER_XT_MARK=y`, `CONFIG_VXLAN=y`, `CONFIG_MACVLAN=y`, `CONFIG_IPVLAN=y`.
+  - **USB networking:** Keep `CONFIG_USB_RTL8152=m` (or `=y`), ensure `CONFIG_USB_NET_CDC_NCM=m` and `CONFIG_USB_NET_CDC_ETHER=m` are present (already built in `raviole`'s dist).
+  - **GrapheneOS hardening overrides:** Keep low-overhead hardening where compatible with Docker; disable only options that break systemd/Docker or measurably degrade container workloads.
+
+**Docker storage backend:** Pin the Docker Engine release in `rootfs/build.sh` and either explicitly configure `overlay2` or accept containerd's OverlayFS snapshotter (the default on fresh Docker Engine 29+ installations).
+
+**Kernel command line adjustments** (compared to stock `gs101` `BoardConfig-common.mk`):
+- **Retain until explicitly tested:** `androidboot.boot_devices=14700000.ufs`, `disable_dma32=on`, `swiotlb=noforce`, `at24.write_timeout=100`, `rcupdate.rcu_expedited=1`, `rcu_nocbs=all`, `rcutree.enable_rcu_lazy`, `earlycon=exynos4210,0x10A00000 console=ttySAC0,115200`.
+- **Drop:** `cgroup.memory=nokmem` (breaks Docker kernel memory accounting).
+- **Add & verify:** `systemd.unified_cgroup_hierarchy=1` and `selinux=0` — verify effective `/proc/cmdline` and `/sys/kernel/security/lsm` on boot (some Android kernels ignore `selinux=0` unless `CONFIG_SECURITY_SELINUX_BOOTPARAM` is enabled).
+
+**Vendor hook & display modules:** Start from the pinned baseline module load order. Only trim Android-specific vendor hooks (`vh_cgroup.ko`, `vh_sched.ko`, `vh_mm.ko`) and display/touch modules (`exynos-drm`, `panel-*`, `sec_touch`, `ftm5`) *after* USB, charging, and suspend are verified on hardware so we can attribute any regression immediately.
+
+---
+
+### 3. Boot Chain, Partitions & A/B Slot Safety (`raven`)
+
+Pixel 6 Pro uses **Android Boot Image Header v4** (`mkbootimg --header_version 4`), A/B slots (`_a` / `_b`), LZ4-compressed ramdisks, and **no `init_boot` partition** (`init_boot` was introduced on Pixel 7).
+
+| Partition | Size | Role in `headless-phone` |
+|---|---|---|
+| `boot_a` / `boot_b` | 64 MiB | Custom `Image.lz4` + our minimal BusyBox initramfs (loads UFS/SoC boot modules, resolves GPT `PARTNAME` to mount `userdata`, `switch_root` to `/sbin/init`). |
+| `vendor_boot_a` / `vendor_boot_b` | 64 MiB | Concatenated DTBs (`gs101-a0.dtb` + `gs101-b0.dtb`), bootconfig, kernel cmdline, and a matched minimal vendor ramdisk. *(In Header v4, the bootloader concatenates `vendor_boot` ramdisk followed by `boot` ramdisk; generic `/init` overlays the same path, but stale vendor modules or bootconfig in a mismatched `vendor_boot` will still interfere. Always flash and test `boot`, `vendor_boot`, and `dtbo` as a matched set.)* |
+| `dtbo_a` / `dtbo_b` | 16 MiB | `dtbo.img` built by Kleaf. |
+| `vbmeta_a` / `vbmeta_b` (+ `vbmeta_system`, `vbmeta_vendor`) | 64 KiB each | Inspect stock chained AVB descriptors first; apply `--disable-verity --disable-verification` only to the `vbmeta` partitions required by the unlocked baseline. |
+| `super` | ~7.95 GiB | **Preserved untouched** (contains stock `vendor` with firmware blobs and Android vendor libs for future `libhybris` camera/NPU support). Never overwritten by routine flashes. |
+| `userdata` | ~110+ GiB | **Debian arm64 rootfs** (`ext4`, `LABEL=headless-root`), flashed as a sparse image (`img2simg`) and expanded to fill the partition on first boot (`resize2fs`). Also holds the optional injected `cloud-init` NoCloud seed. |
+| `metadata` | 16 MiB | **Do not touch.** Android's GS101 fstab stores `userdata` metadata-encryption keys under `/metadata/vold/metadata_encryption`; overwriting it corrupts Android state. |
+| `misc` | 1 MiB | **Do not touch** — read by bootloader (BCB) for reboot reasons and A/B slot metadata. |
+
+**Critical initramfs detail:** BusyBox + `devtmpfs` does **not** automatically create Android's `/dev/block/by-name/*` symlinks. Our initramfs `init` script must scan `/sys/block/*/uevent` (or run `mdev`/udev rules) matching `PARTNAME=userdata` / `PARTNAME=super` (or filesystem `LABEL=headless-root`) to locate partitions deterministically.
+
+**Critical A/B & rollback caveats:**
+- **A/B protects boot images only — `userdata` is shared.** Flashing Debian to `userdata` wipes Android's user data, so returning to stock Android requires a factory restore/wipe (Google factory image). Both slots should hold rollback-compatible bootloaders, with one slot kept as a known-good boot set during kernel iteration.
+- **Slot-success marking is mandatory.** Pixel A/B bootloaders decrement the active slot's retry counter on every boot until userspace marks the slot successful (Android's `update_engine` / `bootctl`). Without this, Debian will exhaust retries after a few reboots and the bootloader will automatically roll back to the other slot. Debian must run a small boot-confirmation systemd service (once networking + SSH are up) that marks the active slot successful via the A/B boot-control metadata / `misc` BCB interface (matching AOSP `boot_control` logic), tested explicitly across repeated cold reboots.
+
+---
+
+### 4. Networking & Integration with `dbech/usbc-switch`
+
+#### Wired over USB-C (Primary, Zero-Config)
+In `dbech/usbc-switch` (Rev A), each of the 4 downstream USB-C ports is a **UFP USB device** (`HD3SS3220` in UFP mode → self-powered `RTL8156BG` 2.5G USB NIC connected PHY-to-PHY into the `RTL8372N` switch).
+
+- **USB Role:** Pixel 6 Pro acts as **USB Host (DFP)** via `dwc3-exynos-usb.ko`, `xhci-exynos.ko`, `phy-exynos-usbdrd-super.ko`, and `tcpci_max77759.ko`.
+- **Driver & Firmware:** `r8152.ko` is already present in GrapheneOS 6.1 and **already includes `rtl8152_cfgselector_probe`** (which selects `USB_CLASS_VENDOR_SPEC`) and `RTL_VER_13` (`rtl8156b`) support. Include Debian's `firmware-realtek` package so `/lib/firmware/rtl_nic/rtl8156b-2.fw` is loaded.
+- **Blank-chip MAC caveat (Rev A bring-up):** Unprogrammed RTL8156BG chips receive a random MAC on each attach from `r8152`. Until `usbc-switch` eFuse/EEPROM MACs are programmed, test blank-chip enumeration across all 4 ports and optionally assign a deterministic locally-administered MAC via a `systemd-networkd` `.link` rule derived from the phone's serial number (or rely on unique mDNS hostnames).
+- **Default behavior:** `systemd-networkd` runs a DHCP client (`DHCP=yes`) on every matched wired/USB Ethernet interface (`en*`, `eth*`), with `avahi-daemon` announcing a **per-device unique hostname** (e.g., `raven-<short-serial>.local`) so all three phones never collide on mDNS.
+
+#### USB-C Dual-Role Recovery (Plugged into a Laptop)
+Because GS101's USB-C port is Dual-Role (DRP), a lightweight udev/systemd helper watches kernel USB data-role (`typec` `data_role`) and UDC state:
+- **In `device` (UFP) role** (plugged into a host PC): bind a `configfs` USB gadget exposing `cdc_acm` serial console (`getty` on `/dev/ttyGS0`) and optional `cdc_ncm` link-local fallback.
+- **In `host` (DFP) role** (plugged into `usbc-switch`): unbind the gadget so `xhci-exynos` / `r8152` cleanly owns the bus.
+
+#### Wi-Fi (`bcmdhd4389`) — Dedicated Bring-Up Gate
+- Driven by `bcmdhd4389.ko` over PCIe (`pcie-exynos-gs.ko`, `pcie-exynos-gs101-rc-cal.ko`) using `nl80211` / `wpa_supplicant`.
+- **Firmware path caveat:** `bcmdhd4389` may open firmware, board calibration (`bcmdhd.cal`), regulatory (`clm_blob`), and MAC/NVRAM files via explicit driver paths (e.g., `/vendor/firmware/...`) rather than exclusively through `request_firmware()` / `firmware_class.path`. Trace the exact paths in the pinned `bcmdhd4389` Kconfig/source and make those files available *before* module probe (mounting stock `vendor` read-only or symlinking `/vendor/firmware`).
+- Wi-Fi-only first boot is gated on proving scan, WPA2/WPA3 association, reconnect, and resume through `nl80211` without Android's Wi-Fi HAL (or reproducing any required init steps explicitly).
+
+---
+
+### 5. SSH Access & Optional Pre-First-Boot Provisioning
+
+First-boot usability is a hard requirement: a user must be able to flash an image, plug the phone into `usbc-switch`, and **SSH straight in on first boot** without extra ceremony.
+
+- **Zero-config stock flash (works immediately over SSH):**
+  - The base image ships with `openssh-server` enabled, `PasswordAuthentication yes`, and a default admin user (e.g. `pixel` with passwordless `sudo` and a documented default password such as `headless`).
+  - On first boot, unique SSH host keys, a unique `/etc/machine-id`, and a unique default hostname (`raven-<short-serial>`) are generated before `avahi-daemon` and `sshd` start, so all three nodes advertise distinct `<hostname>.local` names with no collisions.
+  - Wired DHCP + mDNS + SSH work out of the box with zero extra files.
+- **Optional pre-first-boot config (`cloud-init` NoCloud seed — same path for SSH & Wi-Fi):**
+  - Users can optionally supply a custom **username, password, and/or SSH public key** alongside Wi-Fi credentials, hostname, or static IP via the same provisioning interface (`tools/flash.py --password ... --ssh-key ...` or `--config node.yaml`).
+  - Instead of repurposing `metadata`, `tools/mkconfig.py` / `tools/flash.py` writes standard `cloud-init` NoCloud files (`user-data`, `network-config`, `meta-data` with a unique `instance-id`) into `/var/lib/cloud/seed/nocloud-net/` inside the per-device `userdata` image prior to `img2simg` + `fastboot flash userdata`.
+  - If the user sets a custom password or SSH key in config, it overrides the default credentials; disabling password auth (`ssh_pwauth: false`) is strictly opt-in for users who want key-only access.
+  - **Reprovisioning without wiping `userdata`:** Done either over SSH (push updated config / bump `instance-id` + `cloud-init clean --reboot`) or via the USB `cdc_acm` recovery console (which also recovers from malformed seeds or broken static IPs).
+  - **Release hygiene:** Operator Wi-Fi secrets, personal passwords, and private SSH keys stay in local per-node config files and are never baked into CI release artifacts. Only accept seeds from flash-time operator provisioning or authenticated SSH/recovery.
+
+---
+
+### 6. Power, Thermals, Sleep States & Headless Reliability
+
+- **Powering on `usbc-switch` Rev A:** Rev A switch ports do not source power and rely on host VBUS for `VBUS_SENSE` / `DOCK_DET`. For 24/7 operation on Rev A:
+  - **Qi wireless charging pad** (`p9221.ko`, up to 12 W standard Qi) leaves USB-C dedicated to the 2.5G switch link — must measure **net battery charge under sustained load** with both Qi charging and USB host VBUS active.
+  - **USB-C PD pass-through adapter/hub** is adapter-specific and must be verified to keep the phone in USB Host (DFP) data role while sinking power (PD `DR_SWAP`), until the charging-capable rev of `usbc-switch` exists.
+- **Battery swelling protection:** A systemd service configures `google-battery.ko` / `google-charger.ko` sysfs limits on boot to cap charge around **60–70%**. Must test behavior across reboot, dead-battery recovery, charger removal/reattach, and service failure (fail safe so the phone doesn't refuse to boot or overcharge).
+- **Sleep states & frequency scaling:** Load `exynos-acme.ko` (cpufreq), `exynos-cpupm.ko` / `exynos-cpuhp.ko` / `exynos-pm.ko`, `gs_acpm.ko`, `exynos-pd*.ko`, `gs_thermal.ko`, and `gs101_spmic_thermal.ko`. Keep automatic suspend **disabled** until link recovery (`r8152` / `bcmdhd4389`) and wake behavior (RTC `rtc-s2mpg10.ko` / network wake) are verified.
+- **Power telemetry & watchdog:** Expose per-rail power telemetry via `s2mpg10-powermeter.ko`, `s2mpg11-powermeter.ko`, and `odpm-whi.ko`. Wire `s3c2410_wdt.ko` to systemd (`RuntimeWatchdogSec=30s`) so a wedged headless node auto-reboots.
+- **Serial debug during bring-up:** `earlycon=exynos4210,0x10A00000 console=ttySAC0,115200` (and `google_ccd.ko` / Pixel UART cable if needed) plus `pstore`/ramoops (`dss.ko`) to recover panic logs after a reboot with no screen.
+
+---
+
+### 7. Wishlist Hardware Roadmap (Post-MVP)
+
+All kernel drivers below are compiled in GrapheneOS 6.1's `raviole` build. Each subsystem starts with a single discovery/probe test before committing to an Android container:
+
+| Hardware | Kernel Driver(s) | Discovery Test & User-Space Path |
+|---|---|---|
+| **Cameras** | `lwis.ko` | Confirm `/dev/lwis-*` + sensor power/clocks; user-space needs Android camera HALs, matching firmware, vendor/ODM libs, HAL manifests, and `libhybris` + minimal Android vendor container (Droidian/Halium model). Keeping Debian (`glibc`) + intact stock `vendor` partition enables this cleanly. |
+| **Tensor Edge TPU (NPU)** | `abrolhos.ko` | Confirm `/dev/abrolhos` + firmware load (`edgetpu-rio`/`google-edgetpu` firmware in `/vendor/firmware`); user-space is Google's proprietary Pixel Tensor/DarwiNN/NNAPI vendor runtime (not Coral's `libedgetpu`), realistically via the same Android vendor container / bionic shim. |
+| **Always-On Context Sensors (IMU, baro, mic)** | `aoc_core.ko`, `aoc_char_dev.ko` | Confirm `/vendor/firmware/aoc.bin` boots AoC and `/dev/acd-*` / `/dev/aoc*` nodes appear; expose via `libhybris` or a lightweight character-device bridge. |
+| **Novel sensors (direct Linux)** | `dw3000.ko` (UWB / IEEE 802.15.4), `stmvl53l1.ko` (laser ToF), `odpm-whi.ko` (power rails), `exynos_mfc.ko` + `bigwave.ko` (V4L2 HW video codecs), `gsc-spi.ko` (Titan M2) | Accessible directly from Linux without Android HALs (test sysfs / `/dev/video*` / `wpan` nodes individually). |
+
+---
+
+## Open Technical Questions (To Validate on Hardware)
+
+1. **Bootloader unlockability of the 3 broken-screen Pixels:** OEM unlocking must be enabled in Android Settings before `fastboot flashing unlock` succeeds.
+2. **Stock `vendor` access from Linux:** Confirm whether mounting `super`'s logical `vendor` partition read-only from initramfs (via `dm-linear` / `lptools`) is clean, or if extracting firmware blobs once at image-build time is simpler for MVP (while keeping `super` intact for Phase 4).
+3. **A/B slot-success marking from Debian:** Confirm the exact `misc` BCB / A/B metadata format on `raven` (or reuse AOSP's `bootctl` / `libboot_control` logic) so Debian marks its slot successful cleanly.
+4. **BCM4389 Wi-Fi on plain Linux:** Confirm exact firmware/cal/regulatory paths and whether `bcmdhd4389` needs any Android init/HAL setup steps beyond loading the module + `wpa_supplicant`.
+5. **USB-C host + Qi charging power budget:** Measure net battery charge rate on hardware with Qi (`p9221.ko`) charging while `dwc3-exynos-usb` sources VBUS in USB Host mode to `usbc-switch` Rev A under sustained CPU/network load.

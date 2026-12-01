@@ -1,0 +1,197 @@
+#!/bin/busybox sh
+# Minimal PID 1 initramfs for headless-phone.
+#
+# Responsibilities:
+#   1. Mount /proc, /sys, /dev (devtmpfs), /run.
+#   2. Load first-stage kernel modules (clocks, PMIC, IOMMU, UFS, USB-C).
+#   3. Resolve rootfs partition by GPT PARTNAME (from /sys/class/block/*/uevent)
+#      because BusyBox + devtmpfs does not create Android /dev/block/by-name/*.
+#   4. Mount rootfs (ext4) and switch_root to Debian /sbin/init, OR drop to
+#      a USB configfs cdc_acm recovery shell if headless.shell=1 or mount fails.
+
+set -u
+
+export PATH="/sbin:/bin:/usr/sbin:/usr/bin"
+
+log() {
+    echo "[headless-init] $*" > /dev/kmsg 2>/dev/null || echo "[headless-init] $*"
+}
+
+mount_early_fs() {
+    mkdir -p /proc /sys /dev /run /mnt/root /sys/kernel/config
+    mount -t proc proc /proc
+    mount -t sysfs sysfs /sys
+    mount -t devtmpfs devtmpfs /dev || mount -t tmpfs tmpfs /dev
+    mkdir -p /dev/pts /dev/shm
+    mount -t devpts devpts /dev/pts
+    mount -t tmpfs tmpfs /run
+}
+
+parse_cmdline() {
+    ROOT_PARTNAME="userdata"
+    SHELL_MODE="0"
+    for arg in $(cat /proc/cmdline); do
+        case "$arg" in
+            headless.root_part=*) ROOT_PARTNAME="${arg#headless.root_part=}" ;;
+            headless.shell=1)     SHELL_MODE="1" ;;
+        esac
+    done
+}
+
+load_boot_modules() {
+    if [ ! -f /lib/modules/modules.boot ]; then
+        log "no /lib/modules/modules.boot found; skipping module load"
+        return 0
+    fi
+    KVER="$(uname -r)"
+    log "loading boot modules for $KVER"
+    while IFS= read -r mod || [ -n "$mod" ]; do
+        case "$mod" in
+            ""|\#*) continue ;;
+        esac
+        modname="$(basename "$mod" .ko)"
+        modprobe "$modname" 2>/dev/kmsg || log "warn: modprobe $modname failed"
+    done < /lib/modules/modules.boot
+}
+
+find_part_by_name() {
+    target="$1"
+    for uev in /sys/class/block/*/uevent; do
+        [ -r "$uev" ] || continue
+        if grep -Fqx "PARTNAME=${target}" "$uev" 2>/dev/null; then
+            devname="$(awk -F= '$1=="DEVNAME"{print $2}' "$uev")"
+            if [ -n "$devname" ] && [ -b "/dev/$devname" ]; then
+                echo "/dev/$devname"
+                return 0
+            fi
+        fi
+    done
+    return 1
+}
+
+wait_for_partition() {
+    target="$1"
+    tries=0
+    while [ "$tries" -lt 100 ]; do
+        dev="$(find_part_by_name "$target")" && { echo "$dev"; return 0; }
+        tries=$((tries + 1))
+        sleep 0.1
+    done
+    return 1
+}
+
+setup_usb_acm_gadget() {
+    if ! mountpoint -q /sys/kernel/config 2>/dev/null; then
+        if ! mount -t configfs none /sys/kernel/config 2>/dev/kmsg; then
+            log "ERROR: failed to mount configfs"
+            return 1
+        fi
+    fi
+
+    if [ ! -d /sys/kernel/config/usb_gadget ]; then
+        log "ERROR: /sys/kernel/config/usb_gadget missing (CONFIG_USB_CONFIGFS?)"
+        return 1
+    fi
+
+    G="/sys/kernel/config/usb_gadget/headless"
+    if ! mkdir -p "$G" "$G/strings/0x409" "$G/configs/c.1/strings/0x409" "$G/functions/acm.usb0"; then
+        log "ERROR: failed to create configfs gadget directories"
+        return 1
+    fi
+
+    echo 0x18d1 > "$G/idVendor" || return 1
+    echo 0x4ee7 > "$G/idProduct" || return 1
+    echo "headless-phone" > "$G/strings/0x409/manufacturer" || return 1
+    echo "headless-initramfs" > "$G/strings/0x409/product" || return 1
+    echo "0001" > "$G/strings/0x409/serialnumber" || return 1
+    echo "CDC ACM" > "$G/configs/c.1/strings/0x409/configuration" || return 1
+    ln -sf "$G/functions/acm.usb0" "$G/configs/c.1/" || return 1
+
+    # Wait up to 5s for a UDC (e.g. dwc3-exynos-usb) to register.
+    UDC=""
+    i=0
+    while [ "$i" -lt 50 ]; do
+        UDC="$(ls /sys/class/udc 2>/dev/null | head -n 1)"
+        [ -n "$UDC" ] && break
+        i=$((i + 1))
+        sleep 0.1
+    done
+
+    if [ -z "$UDC" ]; then
+        log "ERROR: no UDC found under /sys/class/udc after 5s"
+        return 1
+    fi
+
+    if ! echo "$UDC" > "$G/UDC" 2>/dev/kmsg; then
+        log "ERROR: failed to bind USB ACM gadget to UDC $UDC"
+        return 1
+    fi
+    log "bound USB ACM gadget to UDC $UDC"
+
+    # Wait up to 5s for /dev/ttyGS0 to appear.
+    j=0
+    while [ "$j" -lt 50 ]; do
+        [ -c /dev/ttyGS0 ] && return 0
+        j=$((j + 1))
+        sleep 0.1
+    done
+
+    log "ERROR: UDC bound to $UDC, but /dev/ttyGS0 never appeared"
+    return 1
+}
+
+start_usb_acm_shell() {
+    log "starting USB configfs cdc_acm recovery shell"
+    if setup_usb_acm_gadget; then
+        log "spawning interactive shell on /dev/ttyGS0"
+        (
+            while true; do
+                setsid cttyhack /bin/busybox sh </dev/ttyGS0 >/dev/ttyGS0 2>&1
+                sleep 1
+            done
+        ) &
+    else
+        log "warn: USB ACM recovery unavailable; falling back to console only"
+    fi
+
+    while true; do
+        setsid cttyhack /bin/busybox sh
+        sleep 1
+    done
+}
+
+mount_early_fs
+parse_cmdline
+log "booting headless-phone initramfs (root_part=$ROOT_PARTNAME shell=$SHELL_MODE)"
+load_boot_modules
+
+if [ "$SHELL_MODE" = "1" ]; then
+    start_usb_acm_shell
+fi
+
+ROOT_DEV="$(wait_for_partition "$ROOT_PARTNAME" || true)"
+if [ -z "$ROOT_DEV" ]; then
+    log "ERROR: partition PARTNAME=$ROOT_PARTNAME not found; dropping to recovery shell"
+    start_usb_acm_shell
+fi
+
+log "mounting $ROOT_DEV -> /mnt/root"
+if ! mount -t ext4 "$ROOT_DEV" /mnt/root; then
+    log "ERROR: failed to mount $ROOT_DEV as ext4; dropping to recovery shell"
+    start_usb_acm_shell
+fi
+
+if [ ! -x /mnt/root/sbin/init ]; then
+    log "ERROR: /mnt/root/sbin/init missing or not executable; dropping to recovery shell"
+    start_usb_acm_shell
+fi
+
+log "switching root to Debian /sbin/init"
+mount --move /dev /mnt/root/dev
+mount --move /proc /mnt/root/proc
+mount --move /sys /mnt/root/sys
+mount --move /run /mnt/root/run
+
+exec /bin/busybox switch_root /mnt/root /sbin/init
+log "FATAL: switch_root failed"
+start_usb_acm_shell

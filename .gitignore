@@ -1,0 +1,10 @@
+build/
+out/
+*.img
+*.img.raw
+*.lz4
+*.tar.gz
+*.tar.zst
+__pycache__/
+*.pyc
+.DS_Store
