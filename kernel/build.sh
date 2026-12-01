@@ -150,8 +150,13 @@ else
   exit 1
 fi
 
-echo "--- Running KLEAF_REPO_MANIFEST=aosp_manifest.xml ./${KLEAF_BUILD_SCRIPT} ${BAZEL_ARGS[*]} ---"
-HOME="${BAZEL_HOME}" KLEAF_REPO_MANIFEST=aosp_manifest.xml "./${KLEAF_BUILD_SCRIPT}" "${BAZEL_ARGS[@]}"
+echo "--- Running Kleaf bazel dist for ${KLEAF_TARGET}: ${BAZEL_ARGS[*]} ---"
+HOME="${BAZEL_HOME}" KLEAF_REPO_MANIFEST=aosp_manifest.xml \
+  "${SRC_DIR}/tools/bazel" run \
+  --config=stamp \
+  --config="${KLEAF_TARGET}" \
+  "//private/devices/google/${KLEAF_TARGET}:${KLEAF_TARGET}/dist" \
+  "${BAZEL_ARGS[@]}"
 
 DIST_DIR="${SRC_DIR}/out/${KLEAF_TARGET}/dist"
 if [[ ! -d "${DIST_DIR}" ]]; then
@@ -163,13 +168,52 @@ echo "--- Staging kernel dist artifacts -> ${KERNEL_OUT} ---"
 rm -rf "${KERNEL_OUT:?}"/*
 cp -a "${DIST_DIR}/." "${KERNEL_OUT}/"
 
-# Verify every built .ko module actually received an appended module signature
-# (build_dist.sh compiles and runs sign-file without set -e on that step).
-echo "--- Verifying module signatures ---"
-UNSIGNED_COUNT=0
+# Sign all out-of-tree modules using the exact GKI (common/ack) signing key embedded in Image.lz4.
+# (Upstream build_dist.sh uses `find out/ -name signing_key.pem`, which breaks under --config=local
+# when multiple signing_key.pem copies exist across out/cache and out/bazel.)
+echo "--- Signing kernel modules with GKI (common/ack) key ---"
+SIGN_KEY=""
+while IFS= read -r cand; do
+  [[ -z "${cand}" ]] && continue
+  if [[ -f "${cand}" && -f "$(dirname "${cand}")/signing_key.x509" ]]; then
+    SIGN_KEY="${cand}"
+    break
+  fi
+done < <(
+  printf '%s\n' "${SRC_DIR}/bazel-bin/common/ack/kernel_aarch64/certs/signing_key.pem"
+  find "${SRC_DIR}/out/cache" "${SRC_DIR}/out/bazel" -path '*/common/ack/*' -name 'signing_key.pem' 2>/dev/null | sort || true
+)
+if [[ -z "${SIGN_KEY}" ]]; then
+  echo "ERROR: could not locate common/ack signing_key.pem + signing_key.x509" >&2
+  find "${SRC_DIR}/out" -name 'signing_key.*' 2>/dev/null >&2 || true
+  exit 1
+fi
+SIGN_X509="$(dirname "${SIGN_KEY}")/signing_key.x509"
+echo "  GKI signing key  : ${SIGN_KEY}"
+echo "  GKI signing x509 : ${SIGN_X509} (sha256: $(sha256sum "${SIGN_X509}" | awk '{print $1}'))"
+
+SIGN_BIN="$(mktemp)"
+trap 'rm -f -- "${SIGN_BIN}"' EXIT
+gcc "${SRC_DIR}/common/ack/scripts/sign-file.c" -lssl -lcrypto -o "${SIGN_BIN}"
+
+SIGNED_NOW=0
+ALREADY_SIGNED=0
 TOTAL_KO=0
 while IFS= read -r ko; do
   TOTAL_KO=$((TOTAL_KO + 1))
+  if tail -c 28 "${ko}" | grep -qa "Module signature appended"; then
+    ALREADY_SIGNED=$((ALREADY_SIGNED + 1))
+  else
+    "${SIGN_BIN}" sha256 "${SIGN_KEY}" "${SIGN_X509}" "${ko}"
+    SIGNED_NOW=$((SIGNED_NOW + 1))
+  fi
+done < <(find "${KERNEL_OUT}" -maxdepth 1 -name '*.ko' | sort)
+echo "  Signed ${SIGNED_NOW} modules (${ALREADY_SIGNED} already signed by Kleaf, total ${TOTAL_KO})"
+
+# Verify every single built .ko module has an appended module signature.
+echo "--- Verifying module signatures ---"
+UNSIGNED_COUNT=0
+while IFS= read -r ko; do
   if ! tail -c 28 "${ko}" | grep -qa "Module signature appended"; then
     echo "ERROR: module is NOT signed: ${ko}" >&2
     UNSIGNED_COUNT=$((UNSIGNED_COUNT + 1))
@@ -206,14 +250,18 @@ done
 # Capture both resolved GKI and device .config files if present.
 GKI_CFG=""
 DEV_CFG=""
-for cand in \
-  "${SRC_DIR}/bazel-bin/common/ack/kernel_aarch64/.config" \
-  "${SRC_DIR}/bazel-bin/common/ack/kernel_aarch64_config/.config"; do
+while IFS= read -r cand; do
+  [[ -z "${cand}" ]] && continue
   if [[ -f "${cand}" ]]; then
     GKI_CFG="${cand}"
     break
   fi
-done
+done < <(
+  printf '%s\n' \
+    "${SRC_DIR}/bazel-bin/common/ack/kernel_aarch64/.config" \
+    "${SRC_DIR}/bazel-bin/common/ack/kernel_aarch64_config/.config"
+  find "${SRC_DIR}/out/cache" "${SRC_DIR}/out/bazel" -path '*/common/ack/.config' 2>/dev/null | sort || true
+)
 for cand in \
   "${KERNEL_OUT}/.config" \
   "${SRC_DIR}/bazel-bin/private/devices/google/${KLEAF_TARGET}/${KLEAF_TARGET}/kernel/.config"; do
