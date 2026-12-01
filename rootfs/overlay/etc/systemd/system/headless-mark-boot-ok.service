@@ -1,0 +1,14 @@
+[Unit]
+Description=Mark active Android A/B slot boot-successful once SSH and network are up
+Requires=ssh.service
+After=network-online.target ssh.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStartPre=/usr/bin/systemctl is-active --quiet ssh.service
+ExecStart=/usr/bin/python3 /usr/local/sbin/headless-mark-boot-ok.py
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

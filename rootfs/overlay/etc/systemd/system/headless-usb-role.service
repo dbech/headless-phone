@@ -1,0 +1,10 @@
+[Unit]
+Description=Reconcile USB-C Dual-Role gadget state (host vs laptop recovery console)
+After=sys-kernel-config.mount
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/headless-usb-role.sh
+
+[Install]
+WantedBy=multi-user.target

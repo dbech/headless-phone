@@ -82,9 +82,9 @@ def list_fastboot_devices(fastboot: str) -> list[tuple[str, str]]:
 
 
 def parse_fastboot_getvar(output: str) -> dict[str, str]:
-    # fastboot prints getvar output on stderr with "(bootloader) key: value"
-    # Keys themselves may contain colons (e.g. "partition-size:boot_a: 0x4000000"),
-    # so split on ": " (the key/value delimiter).
+    # Pixel/Android fastboot prints "(bootloader) key:value" or "(bootloader) key: value"
+    # where keys can contain colons (e.g. "partition-size:boot_a:0x4000000").
+    # Split on the LAST colon so multi-colon keys stay intact.
     parsed: dict[str, str] = {}
     for line in output.splitlines():
         line = line.strip()
@@ -92,11 +92,9 @@ def parse_fastboot_getvar(output: str) -> dict[str, str]:
             line = line[len("(bootloader)") :].strip()
         if not line or line.startswith("all:") or line.startswith("Finished"):
             continue
-        if ": " in line:
-            key, val = line.split(": ", 1)
+        if ":" in line:
+            key, val = line.rsplit(":", 1)
             parsed[key.strip()] = val.strip()
-        elif line.endswith(":"):
-            parsed[line[:-1].strip()] = ""
     return parsed
 
 

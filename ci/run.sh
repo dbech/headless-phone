@@ -34,11 +34,23 @@ df -h /tmp /workspace || true
 # 1. Fast static & unit checks
 # ---------------------------------------------------------------------------
 echo "--- Step 1: static checks ---"
-for f in kernel/build.sh initramfs/build.sh ci/run.sh; do
+for f in \
+  kernel/build.sh \
+  initramfs/build.sh \
+  ci/run.sh \
+  rootfs/build.sh \
+  rootfs/overlay/usr/local/sbin/headless-firstboot.sh \
+  rootfs/overlay/usr/local/sbin/headless-usb-role.sh \
+  rootfs/overlay/usr/local/sbin/headless-charge-limit.sh; do
   bash -n "${f}"
 done
 sh -n initramfs/init
-python3 -m py_compile kernel/merge_fragment.py tools/triage.py tools/flash.py
+python3 -m py_compile \
+  kernel/merge_fragment.py \
+  tools/triage.py \
+  tools/mkconfig.py \
+  tools/flash.py \
+  rootfs/overlay/usr/local/sbin/headless-mark-boot-ok.py
 
 PYTHONPATH="${REPO_ROOT}" python3 - <<'PY'
 from kernel.merge_fragment import merge_defconfig

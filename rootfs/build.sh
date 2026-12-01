@@ -1,0 +1,167 @@
+#!/usr/bin/env bash
+# Debian arm64 rootfs builder for headless-phone.
+#
+# Uses mmdebstrap in a real chroot mode (`--mode=unshare` when user namespaces are
+# available, or `--mode=root` when run as root / native arm64 builder), rather than
+# fragile fakechroot/LD_PRELOAD cross-arch emulation.
+#
+# Usage:
+#   rootfs/build.sh <device>
+#
+# Environment variables:
+#   OUT_DIR        Directory containing boot/modules-*.tar.zst (default: <repo>/out/<device>)
+#   ROOTFS_SIZE    Initial ext4 image size before first-boot resize2fs (default: 2048M)
+#   BOOTSTRAP_MODE auto (default: root if uid=0 else unshare) | unshare | root
+#   DEFAULT_USER   Default admin user (default: pixel)
+#   DEFAULT_PASS   Default first-boot SSH password (default: headless)
+
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+DEVICE="${1:-raven}"
+DEVICE_ENV="${REPO_ROOT}/devices/${DEVICE}/device.env"
+VERSIONS_ENV="${REPO_ROOT}/kernel/VERSIONS.env"
+
+if [[ ! -f "${DEVICE_ENV}" ]]; then
+  echo "ERROR: unknown device '${DEVICE}' (missing ${DEVICE_ENV})" >&2
+  exit 1
+fi
+
+# shellcheck source=/dev/null
+source "${VERSIONS_ENV}"
+# shellcheck source=/dev/null
+source "${DEVICE_ENV}"
+
+OUT_DIR="${OUT_DIR:-${REPO_ROOT}/out/${DEVICE}}"
+ROOTFS_OUT="${OUT_DIR}/rootfs"
+STAGE_DIR="/tmp/headless-rootfs-${DEVICE}"
+ROOTFS_SIZE="${ROOTFS_SIZE:-2048M}"
+BOOTSTRAP_MODE="${BOOTSTRAP_MODE:-auto}"
+DEFAULT_USER="${DEFAULT_USER:-pixel}"
+DEFAULT_PASS="${DEFAULT_PASS:-headless}"
+
+if [[ "${BOOTSTRAP_MODE}" == "auto" ]]; then
+  if [[ "$(id -u)" -eq 0 ]]; then
+    BOOTSTRAP_MODE="root"
+  else
+    BOOTSTRAP_MODE="unshare"
+  fi
+fi
+
+# Preflight: verify real chroot capability (unshare userns or root) and arm64 exec.
+if [[ "${BOOTSTRAP_MODE}" == "unshare" ]]; then
+  if ! unshare --user --map-root-user --mount true 2>/dev/null; then
+    echo "ERROR: mmdebstrap --mode=unshare requires user/mount namespaces (blocked in this container)." >&2
+    echo "Run rootfs/build.sh on a host/worker with userns enabled or root privileges (BOOTSTRAP_MODE=root)." >&2
+    exit 1
+  fi
+elif [[ "${BOOTSTRAP_MODE}" != "root" ]]; then
+  echo "ERROR: unsupported BOOTSTRAP_MODE='${BOOTSTRAP_MODE}' (use auto, unshare, or root)" >&2
+  exit 1
+fi
+
+HOST_ARCH="$(uname -m)"
+if [[ "${HOST_ARCH}" != "aarch64" ]]; then
+  if [[ ! -r /proc/sys/fs/binfmt_misc/qemu-aarch64 && ! -r /proc/sys/fs/binfmt_misc/qemu-aarch64-static ]]; then
+    echo "ERROR: host is ${HOST_ARCH} and qemu-aarch64 binfmt_misc is not registered." >&2
+    echo "Install qemu-user-static / binfmt-support on the worker node to cross-bootstrap Debian arm64." >&2
+    exit 1
+  fi
+fi
+
+MODULES_TAR="$(find "${OUT_DIR}/boot" -maxdepth 1 -name 'modules-*.tar.zst' 2>/dev/null | head -n 1 || true)"
+if [[ -z "${MODULES_TAR}" ]]; then
+  echo "ERROR: modules archive not found under ${OUT_DIR}/boot (run initramfs/build.sh first)" >&2
+  exit 1
+fi
+
+rm -rf "${STAGE_DIR}" "${ROOTFS_OUT}"
+mkdir -p "${STAGE_DIR}" "${ROOTFS_OUT}"
+
+# Note: Debian trixie ships systemd-networkd inside systemd, and netplan.io renders
+# cloud-init v2 network-config (static IP + Wi-Fi) cleanly to networkd + wpa_supplicant.
+PACKAGES=(
+  systemd
+  systemd-sysv
+  systemd-resolved
+  netplan.io
+  dbus
+  udev
+  kmod
+  bash
+  sudo
+  openssh-server
+  avahi-daemon
+  cloud-init
+  iproute2
+  iputils-ping
+  nftables
+  iptables
+  ca-certificates
+  curl
+  gnupg
+  e2fsprogs
+  wpasupplicant
+  iw
+  rfkill
+  firmware-realtek
+  python3
+  python3-yaml
+  locales
+  tzdata
+  htop
+  less
+  vim-tiny
+)
+
+PKG_CSV="$(IFS=,; echo "${PACKAGES[*]}")"
+
+echo "=== Bootstrapping Debian ${DEBIAN_SUITE} (arm64, mode=${BOOTSTRAP_MODE}) for ${DEVICE} ==="
+mmdebstrap \
+  --mode="${BOOTSTRAP_MODE}" \
+  --architectures=arm64 \
+  --variant=minbase \
+  --components="main,non-free-firmware" \
+  --include="${PKG_CSV}" \
+  --customize-hook="cp -a '${REPO_ROOT}/rootfs/overlay/.' \"\$1/\"" \
+  --customize-hook="mkdir -p \"\$1/etc/headless-phone\" && printf '%s\n' '${DEVICE}' > \"\$1/etc/headless-phone/device\" && printf 'BOOTCTRL_BACKEND=none\n' > \"\$1/etc/headless-phone/bootctrl.conf\"" \
+  --customize-hook="printf '%s\n' 'headless-phone' > \"\$1/etc/hostname\"" \
+  --customize-hook="tar --zstd -xf '${MODULES_TAR}' -C \"\$1\"" \
+  --customize-hook="chroot \"\$1\" useradd -m -s /bin/bash -G sudo,dialout,plugdev '${DEFAULT_USER}'" \
+  --customize-hook="printf '%s:%s\n' '${DEFAULT_USER}' '${DEFAULT_PASS}' | chroot \"\$1\" chpasswd" \
+  --customize-hook="printf '%s ALL=(ALL) NOPASSWD:ALL\n' '${DEFAULT_USER}' > \"\$1/etc/sudoers.d/90-headless-phone\" && chmod 0440 \"\$1/etc/sudoers.d/90-headless-phone\"" \
+  --customize-hook="chroot \"\$1\" passwd -l root" \
+  --customize-hook="chmod 0755 \"\$1/usr/local/sbin/headless-firstboot.sh\" \"\$1/usr/local/sbin/headless-mark-boot-ok.py\" \"\$1/usr/local/sbin/headless-usb-role.sh\" \"\$1/usr/local/sbin/headless-charge-limit.sh\"" \
+  --customize-hook="rm -f \"\$1/etc/ssh/ssh_host_\"*_key \"\$1/etc/ssh/ssh_host_\"*_key.pub" \
+  --customize-hook="rm -f \"\$1/etc/machine-id\" && : > \"\$1/etc/machine-id\"" \
+  --customize-hook="install -d -m 0700 -o 0 -g 0 \"\$1/var/lib/cloud/seed/nocloud\"" \
+  --customize-hook="chroot \"\$1\" systemctl enable systemd-networkd.service systemd-resolved.service ssh.service avahi-daemon.service headless-firstboot.service headless-mark-boot-ok.service headless-usb-role.service headless-charge-limit.service" \
+  --customize-hook="ln -sf /run/systemd/resolve/stub-resolv.conf \"\$1/etc/resolv.conf\"" \
+  --customize-hook="test ! -s \"\$1/etc/machine-id\"" \
+  --customize-hook="test \"\$(readlink \"\$1/etc/resolv.conf\")\" = /run/systemd/resolve/stub-resolv.conf" \
+  "${DEBIAN_SUITE}" \
+  "${STAGE_DIR}/rootfs.tar" \
+  "${DEBIAN_MIRROR}"
+
+echo "=== Building ext4 + Android sparse userdata images (${ROOTFS_SIZE}) ==="
+RAW_IMG="${ROOTFS_OUT}/rootfs-${DEVICE}.ext4"
+SPARSE_IMG="${ROOTFS_OUT}/userdata-${DEVICE}.simg"
+
+PACK_CMD="
+  set -euo pipefail
+  mkdir -p '${STAGE_DIR}/tree'
+  tar -xf '${STAGE_DIR}/rootfs.tar' -C '${STAGE_DIR}/tree'
+  truncate -s '${ROOTFS_SIZE}' '${RAW_IMG}'
+  mkfs.ext4 -q -F -L '${ROOTFS_LABEL}' -d '${STAGE_DIR}/tree' '${RAW_IMG}'
+"
+if [[ "${BOOTSTRAP_MODE}" == "root" ]]; then
+  bash -c "${PACK_CMD}"
+else
+  unshare --user --map-root-user -- bash -c "${PACK_CMD}"
+fi
+
+img2simg "${RAW_IMG}" "${SPARSE_IMG}"
+rm -rf "${STAGE_DIR}"
+
+echo "=== Rootfs build complete ==="
+ls -lh "${ROOTFS_OUT}"

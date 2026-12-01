@@ -1,0 +1,11 @@
+[Unit]
+Description=Configure Pixel battery charge-limit for 24/7 headless safety
+After=cloud-config.service systemd-udev-settle.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/headless-charge-limit.sh
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

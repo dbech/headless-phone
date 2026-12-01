@@ -83,7 +83,8 @@ echo "  kernel_pixel_6.1 SHA : $(git rev-parse HEAD)"
 echo "  common/ack SHA       : $(git -C common/ack rev-parse HEAD)"
 
 # Reset any previous fragment edits in common/ack so baseline/custom switches cleanly.
-git -C common/ack checkout -- arch/arm64/configs/gki_defconfig
+git -C common/ack checkout -- arch/arm64/configs/gki_defconfig BUILD.bazel
+rm -f "${SRC_DIR}/common/ack/headless_defconfig"
 
 BAZEL_ARGS=(
   "--lto=${LTO_MODE}"
@@ -95,14 +96,16 @@ if [[ "${KLEAF_LOCAL}" == "1" ]]; then
 fi
 
 if [[ "${BUILD_MODE}" == "custom" ]]; then
-  echo "--- Applying kernel/headless.fragment to common/ack gki_defconfig ---"
-  python3 "${REPO_ROOT}/kernel/merge_fragment.py" \
-    "${SRC_DIR}/common/ack/arch/arm64/configs/gki_defconfig" \
-    "${REPO_ROOT}/kernel/headless.fragment"
+  echo "--- Registering kernel/headless.fragment as Kleaf --defconfig_fragment ---"
+  cp "${REPO_ROOT}/kernel/headless.fragment" "${SRC_DIR}/common/ack/headless_defconfig"
+  printf '\nexports_files(["headless_defconfig"], visibility = ["//visibility:public"])\n' >> "${SRC_DIR}/common/ack/BUILD.bazel"
 
-  # Disabling KMI ABI enforcement & symbol trimming since GKI + all vendor modules
+  # Use Kleaf's native --defconfig_fragment so upstream gki_defconfig stays untouched
+  # (passing check_defconfig) while Kleaf merges & verifies every requested symbol.
+  # Disable KMI ABI strict checks & symbol trimming since GKI + all vendor modules
   # are compiled and signed together from source in this build.
   BAZEL_ARGS+=(
+    "--defconfig_fragment=//common/ack:headless_defconfig"
     "--notrim"
     "--nokmi_symbol_list_strict_mode"
     "--nokmi_symbol_list_violations_check"
