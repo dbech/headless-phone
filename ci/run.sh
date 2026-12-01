@@ -155,10 +155,14 @@ rm -rf "${BUNDLE_STAGE}"
 mkdir -p "${BUNDLE_STAGE}"
 cp -a "${DEV_OUT}/boot/." "${BUNDLE_STAGE}/"
 cp -a "${DEV_OUT}/kernel/build-info.txt" "${BUNDLE_STAGE}/"
-[[ -f "${KCFG}" ]] && cp -a "${KCFG}" "${BUNDLE_STAGE}/"
-[[ -f "${DEV_OUT}/kernel/check-config.txt" ]] && cp -a "${DEV_OUT}/kernel/check-config.txt" "${BUNDLE_STAGE}/"
-[[ -f "${DEV_OUT}/kernel/check-config.txt" ]] && cp -a "${DEV_OUT}/kernel/check-config.txt" "${LOG_DIR}/"
-[[ -f "${DEV_OUT}/boot/bootimg-headers.txt" ]] && cp -a "${DEV_OUT}/boot/bootimg-headers.txt" "${LOG_DIR}/"
+if [[ -f "${KCFG}" ]]; then cp -a "${KCFG}" "${BUNDLE_STAGE}/"; fi
+if [[ -f "${DEV_OUT}/kernel/check-config.txt" ]]; then
+  cp -a "${DEV_OUT}/kernel/check-config.txt" "${BUNDLE_STAGE}/"
+  cp -a "${DEV_OUT}/kernel/check-config.txt" "${LOG_DIR}/"
+fi
+if [[ -f "${DEV_OUT}/boot/bootimg-headers.txt" ]]; then
+  cp -a "${DEV_OUT}/boot/bootimg-headers.txt" "${LOG_DIR}/"
+fi
 
 (cd "${BUNDLE_STAGE}" && sha256sum * > SHA256SUMS.txt)
 tar --zstd -cf "${BUILD_OUT}/headless-phone-boot.tar.zst" -C "${BUNDLE_STAGE}" .

@@ -69,7 +69,7 @@ if [[ "${HOST_ARCH}" != "aarch64" ]]; then
   fi
 fi
 
-MODULES_TAR="$(find "${OUT_DIR}/boot" -maxdepth 1 -name 'modules-*.tar.zst' 2>/dev/null | head -n 1 || true)"
+MODULES_TAR="$(find "${OUT_DIR}/boot" -maxdepth 1 -name 'modules-*.tar.zst' -print -quit 2>/dev/null || true)"
 if [[ -z "${MODULES_TAR}" ]]; then
   echo "ERROR: modules archive not found under ${OUT_DIR}/boot (run initramfs/build.sh first)" >&2
   exit 1

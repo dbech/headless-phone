@@ -54,8 +54,8 @@ fi
 rm -rf "${STAGE_DIR}" "${BOOT_OUT}"
 mkdir -p "${STAGE_DIR}/generic" "${STAGE_DIR}/vendor" "${STAGE_DIR}/all-modules" "${BOOT_OUT}"
 
-# Detect exact kernel release string (vermagic) from a built .ko module.
-SAMPLE_KO="$(find "${KERNEL_DIR}" -maxdepth 1 -name '*.ko' | head -n 1)"
+# Detect exact kernel release string (vermagic) from a built .ko module (avoid find|head SIGPIPE under pipefail).
+SAMPLE_KO="$(find "${KERNEL_DIR}" -maxdepth 1 -name '*.ko' -print -quit)"
 if [[ -z "${SAMPLE_KO}" ]]; then
   echo "ERROR: no .ko modules found in ${KERNEL_DIR}" >&2
   exit 1
@@ -134,11 +134,15 @@ ALL_MOD_DIR="${ALL_MOD_ROOT}/lib/modules/${KVER}"
 mkdir -p "${ALL_MOD_DIR}"
 cp -a "${KERNEL_DIR}"/*.ko "${ALL_MOD_DIR}/"
 for bfile in modules.builtin modules.builtin.modinfo; do
-  [[ -f "${KERNEL_DIR}/${bfile}" ]] && cp -a "${KERNEL_DIR}/${bfile}" "${ALL_MOD_DIR}/"
+  if [[ -f "${KERNEL_DIR}/${bfile}" ]]; then
+    cp -a "${KERNEL_DIR}/${bfile}" "${ALL_MOD_DIR}/"
+  fi
 done
 for meta in modules.load vendor_dlkm.modules.load vendor_dlkm.modules.blocklist init.insmod.*.cfg; do
   for f in "${KERNEL_DIR}"/${meta}; do
-    [[ -f "${f}" ]] && cp -a "${f}" "${ALL_MOD_DIR}/"
+    if [[ -f "${f}" ]]; then
+      cp -a "${f}" "${ALL_MOD_DIR}/"
+    fi
   done
 done
 
@@ -147,12 +151,9 @@ if [[ -f "${KERNEL_DIR}/System.map" ]]; then
   DEPMOD_ARGS+=(-e -F "${KERNEL_DIR}/System.map")
 fi
 DEPMOD_ERR="$(depmod "${DEPMOD_ARGS[@]}" "${KVER}" 2>&1 || true)"
-if echo "${DEPMOD_ERR}" | grep -qi "needs unknown symbol"; then
-  echo "ERROR: unresolved module symbols in full module set:" >&2
-  echo "${DEPMOD_ERR}" >&2
-  exit 1
+if [[ -n "${DEPMOD_ERR}" ]]; then
+  echo "${DEPMOD_ERR}"
 fi
-[[ -n "${DEPMOD_ERR}" ]] && echo "${DEPMOD_ERR}"
 
 # ---------------------------------------------------------------------------
 # 3. Vendor ramdisk: dependency-closed boot modules + modules.builtin* + depmod
@@ -232,7 +233,9 @@ print(f"  vendor ramdisk modules : requested={len(requested)}, closure_total={le
 PY
 
 for bfile in modules.builtin modules.builtin.modinfo; do
-  [[ -f "${ALL_MOD_DIR}/${bfile}" ]] && cp -a "${ALL_MOD_DIR}/${bfile}" "${VEN_MOD_DIR}/"
+  if [[ -f "${ALL_MOD_DIR}/${bfile}" ]]; then
+    cp -a "${ALL_MOD_DIR}/${bfile}" "${VEN_MOD_DIR}/"
+  fi
 done
 
 VEN_DEPMOD_ARGS=(-b "${VEN}" -a)

@@ -54,7 +54,13 @@ bind_gadget() {
     ln -sf "${G}/functions/acm.usb0" "${G}/configs/c.1/acm.usb0"
   fi
 
-  UDC="$(ls /sys/class/udc 2>/dev/null | head -n 1 || true)"
+  UDC=""
+  for u in /sys/class/udc/*; do
+    if [[ -e "${u}" ]]; then
+      UDC="$(basename "${u}")"
+      break
+    fi
+  done
   if [[ -z "${UDC}" ]]; then
     echo "[headless-usb-role] no UDC registered yet; will reconcile on udc udev event"
     return 0

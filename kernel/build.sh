@@ -241,7 +241,7 @@ python3 "${KERNEL_OUT}/mkbootimg/unpack_bootimg.py" --help >/dev/null
 
 # Capture modules.builtin* from bazel-bin so depmod knows built-in symbols accurately.
 for bfile in modules.builtin modules.builtin.modinfo; do
-  FOUND_B="$(find "${SRC_DIR}/bazel-bin/common/ack" "${SRC_DIR}/bazel-bin/private/devices/google/${KLEAF_TARGET}" -name "${bfile}" 2>/dev/null | head -n 1 || true)"
+  FOUND_B="$(find "${SRC_DIR}/bazel-bin/common/ack" "${SRC_DIR}/bazel-bin/private/devices/google/${KLEAF_TARGET}" -name "${bfile}" -print -quit 2>/dev/null || true)"
   if [[ -n "${FOUND_B}" ]]; then
     cp -a "${FOUND_B}" "${KERNEL_OUT}/${bfile}"
   fi
