@@ -92,7 +92,9 @@ BAZEL_ARGS=(
 )
 
 if [[ "${KLEAF_LOCAL}" == "1" ]]; then
-  BAZEL_ARGS+=("--config=local" "--spawn_strategy=local")
+  # Use --config=local for heavy kernel actions and processwrapper-sandbox for
+  # actions like KernelUapiHeaders that require a sandbox (no mount/userns caps needed).
+  BAZEL_ARGS+=("--config=local" "--spawn_strategy=processwrapper-sandbox,local")
 fi
 
 if [[ "${BUILD_MODE}" == "custom" ]]; then
