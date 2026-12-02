@@ -4,20 +4,30 @@
 Supported backends (configured via /etc/headless-phone/bootctrl.conf):
   - `devinfo`: Google Tensor Pixel (gs101/gs201/zuma+) `devinfo` partition
     (`DEVINFO_MAGIC="DEVI"`, major version 3, minor >= 3, `devinfo_ab_slot_data_t`
-    at offset 0x30/0x34). Note: while this tool does not write to kernel
-    `/sys/kernel/boot_control/blow_ar`, setting the A/B `successful` flag lets
-    ABL consider the slot verified and may gate ABL-managed anti-rollback index
-    updates on subsequent boots. Keep `BOOTCTRL_BACKEND=none` until verified for
-    each target bootloader version.
+    at offset 0x30/0x34). Verified live on `raven` (`slider-17.0-15681480`):
+    while this tool does not write to `/sys/kernel/boot_control/blow_ar`, setting
+    `DEVINFO_FLAG_SUCCESSFUL` causes ABL on the next boot to advance the
+    device-wide, one-way anti-rollback counters to the booted bootloader's level
+    (observed `ap-ar-ns` 5->6, `ap-ar-s` 2->3), reaching the same end state as
+    stock Android/GrapheneOS BootControl. Once committed, bootloaders or factory
+    images below that level will no longer boot on either slot. Keep both A/B
+    slots on the same pinned bootloader and gate writes with
+    `BOOTCTRL_ALLOW_BOOTLOADERS`.
   - `bcb`: Standard AOSP `misc` partition BCB (`struct bootloader_control` at
     offset 2048, magic `0x42414342` + CRC32).
   - `none`: Read-only / disabled (safe default until verified on hardware).
+
+Exit codes:
+  - 0: Slot inspected or marked successful (or backend=none).
+  - 75 (EX_TEMPFAIL): Network/SSH not yet ready; systemd unit retries.
+  - 1: Permanent configuration, guard, bootloader-allowlist, or I/O error.
 """
 
 from __future__ import annotations
 
 import argparse
 import fcntl
+import json
 import os
 import pathlib
 import re
@@ -25,7 +35,10 @@ import stat
 import struct
 import subprocess
 import sys
+import time
 import zlib
+
+EXIT_DEFERRED = 75  # sysexits.h EX_TEMPFAIL: retryable offline deferral
 
 # AOSP misc BCB constants
 BCB_OFFSET = 2048
@@ -45,11 +58,36 @@ DEVINFO_FLAG_ACTIVE = 1 << 2
 DEVINFO_FLAG_FASTBOOT_OK = 1 << 3
 
 SLOT_SUFFIX_RE = re.compile(r'(?:^|\s)androidboot\.slot_suffix\s*=\s*"?([^"\s]+)"?(?=$|\s)')
+BOOTLOADER_RE = re.compile(r'(?:^|\s)androidboot\.bootloader\s*=\s*"?([^"\s]+)"?(?=$|\s)')
+
+# Virtual/container/overlay interfaces ignored during the routerless fallback check
+# (when no default route exists). Docker default bridges are `docker*` and `br-<12 hex>`.
+DOCKER_BRIDGE_RE = re.compile(r"^br-[0-9a-f]{12}$")
+VIRTUAL_IFACE_PREFIXES = (
+    "docker",
+    "veth",
+    "cni",
+    "flannel",
+    "lxcbr",
+    "virbr",
+    "podman",
+    "nerdctl",
+    "wg",
+    "tailscale",
+    "zt",
+    "dummy",
+    "kube",
+)
 
 
 def parse_slot_suffix_text(text: str) -> set[str]:
     """Extract all androidboot.slot_suffix values from cmdline/bootconfig text."""
     return {m.group(1) for m in SLOT_SUFFIX_RE.finditer(text)}
+
+
+def parse_bootloader_text(text: str) -> set[str]:
+    """Extract all androidboot.bootloader values from cmdline/bootconfig text."""
+    return {m.group(1) for m in BOOTLOADER_RE.finditer(text)}
 
 
 def read_slot_suffix(sources: tuple[str, ...] = ("/proc/cmdline", "/proc/bootconfig")) -> str | None:
@@ -74,8 +112,30 @@ def read_slot_suffix(sources: tuple[str, ...] = ("/proc/cmdline", "/proc/bootcon
     return val
 
 
+def read_bootloader_version(sources: tuple[str, ...] = ("/proc/cmdline", "/proc/bootconfig")) -> str | None:
+    """Read androidboot.bootloader and require unambiguous agreement across sources."""
+    found: set[str] = set()
+    for path_str in sources:
+        p = pathlib.Path(path_str)
+        if not p.is_file():
+            continue
+        text = p.read_text(encoding="utf-8", errors="replace")
+        found.update(parse_bootloader_text(text))
+
+    if not found:
+        return None
+    if len(found) > 1:
+        print(f"[headless-boot-ok] ERROR: conflicting bootloader values across sources: {sorted(found)}", file=sys.stderr)
+        return None
+    return next(iter(found))
+
+
 def read_config() -> dict[str, str]:
-    cfg: dict[str, str] = {"BOOTCTRL_BACKEND": "none", "BOOT_DEVICE": ""}
+    cfg: dict[str, str] = {
+        "BOOTCTRL_BACKEND": "none",
+        "BOOT_DEVICE": "",
+        "BOOTCTRL_ALLOW_BOOTLOADERS": "",
+    }
     path = pathlib.Path("/etc/headless-phone/bootctrl.conf")
     if not path.is_file():
         return cfg
@@ -128,24 +188,103 @@ def find_unique_part_block_device(partname: str, boot_device: str = "") -> pathl
     return matches[0]
 
 
+def _is_virtual_non_uplink(ifname: str) -> bool:
+    base = ifname.split("@", 1)[0]
+    if base == "lo" or DOCKER_BRIDGE_RE.match(base):
+        return True
+    return base.startswith(VIRTUAL_IFACE_PREFIXES)
+
+
+def _extract_ready_interfaces(
+    addr_json: list[dict],
+    default_route_devs: set[str],
+) -> tuple[list[tuple[str, str]], str]:
+    """Return ([(ifname, addr), ...], mode_label) for interfaces with carrier + usable global IP.
+
+    Primary mode: interfaces owning a main-table IPv4/IPv6 default route with LOWER_UP.
+    Fallback mode (only when no default route exists, e.g. isolated static-IP LAN):
+    non-virtual interfaces with LOWER_UP and a usable global IP.
+    """
+    use_default = bool(default_route_devs)
+    ready: list[tuple[str, str]] = []
+    for entry in addr_json:
+        ifname = str(entry.get("ifname") or "")
+        if not ifname or ifname == "lo":
+            continue
+        flags = set(entry.get("flags") or [])
+        if "LOWER_UP" not in flags:
+            continue
+        if use_default:
+            if ifname not in default_route_devs:
+                continue
+        else:
+            if _is_virtual_non_uplink(ifname):
+                continue
+
+        for ai in entry.get("addr_info") or []:
+            if not isinstance(ai, dict):
+                continue
+            local = ai.get("local")
+            if not local or ai.get("scope") != "global":
+                continue
+            if ai.get("tentative") or ai.get("dadfailed"):
+                continue
+            ready.append((ifname, str(local)))
+    return ready, ("default-route uplink" if use_default else "carrier-up non-virtual link")
+
+
 def check_network_and_ssh_ready() -> tuple[bool, str]:
-    """Require ssh.service active AND at least one global non-loopback IP address."""
+    """Require ssh.service active AND a usable global IP on a carrier-up uplink."""
     ssh = subprocess.run(["systemctl", "is-active", "--quiet", "ssh.service"], check=False)
     if ssh.returncode != 0:
         return False, "ssh.service is not active"
 
+    default_devs: set[str] = set()
+    for family_flag in ("-4", "-6"):
+        r_res = subprocess.run(
+            ["ip", family_flag, "-j", "route", "show", "default"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if r_res.returncode != 0:
+            continue
+        try:
+            routes = json.loads(r_res.stdout or "[]")
+        except json.JSONDecodeError:
+            continue
+        for route in routes:
+            if isinstance(route, dict) and route.get("dev"):
+                default_devs.add(str(route["dev"]))
+
     ip_res = subprocess.run(
-        ["ip", "-o", "addr", "show", "scope", "global"],
+        ["ip", "-j", "addr", "show", "scope", "global"],
         capture_output=True,
         text=True,
         check=False,
     )
     if ip_res.returncode != 0:
         return False, f"ip addr probe failed (rc={ip_res.returncode})"
-    addrs = [ln.strip() for ln in ip_res.stdout.splitlines() if ln.strip() and " lo " not in ln]
-    if not addrs:
-        return False, "no non-loopback global IP address configured (refusing to mark offline boot successful)"
-    return True, f"{len(addrs)} global address(es) active"
+    try:
+        addr_json = json.loads(ip_res.stdout or "[]")
+    except json.JSONDecodeError as exc:
+        return False, f"ip addr JSON parse failed: {exc}"
+
+    ready, mode = _extract_ready_interfaces(addr_json, default_devs)
+    if not ready:
+        return False, f"no usable global IP on a {mode} (refusing to mark offline boot successful)"
+    ifaces = sorted({iface for iface, _ in ready})
+    return True, f"{len(ready)} global address(es) active on {','.join(ifaces)} ({mode})"
+
+
+def wait_for_network_and_ssh_ready(wait_seconds: int) -> tuple[bool, str]:
+    """Poll ssh.service + uplink IP up to `wait_seconds` (handles optional Wi-Fi/DHCP settle)."""
+    deadline = time.monotonic() + max(0, wait_seconds)
+    while True:
+        ready, reason = check_network_and_ssh_ready()
+        if ready or time.monotonic() >= deadline:
+            return ready, reason
+        time.sleep(1.0)
 
 
 def validate_devinfo_bytes(raw: bytes, slot: int) -> tuple[bool, str]:
@@ -174,6 +313,24 @@ def validate_devinfo_bytes(raw: bytes, slot: int) -> tuple[bool, str]:
     if slot_flags & DEVINFO_FLAG_UNBOOTABLE:
         return False, f"devinfo slot {slot} is marked unbootable"
     return True, f"v{ver_major}.{ver_minor}"
+
+
+def check_bootloader_allowlist(
+    allowlist_csv: str,
+    bootloader: str | None,
+    allow_unverified: bool = False,
+) -> tuple[bool, str]:
+    """Verify running androidboot.bootloader against configured allowlist before devinfo write."""
+    allowed = [item.strip() for item in allowlist_csv.split(",") if item.strip()]
+    if allow_unverified:
+        return True, f"bootloader allowlist bypassed (--allow-unverified-bootloader; running={bootloader or '<unknown>'})"
+    if not allowed:
+        return False, "BOOTCTRL_ALLOW_BOOTLOADERS is empty; refusing devinfo write without verified bootloader allowlist"
+    if not bootloader:
+        return False, "androidboot.bootloader not found unambiguously in /proc/cmdline or /proc/bootconfig"
+    if bootloader not in allowed:
+        return False, f"running bootloader {bootloader!r} not in verified allowlist {allowed}"
+    return True, f"bootloader {bootloader} verified against allowlist"
 
 
 def mark_devinfo(slot: int, boot_device: str, inspect_only: bool) -> int:
@@ -319,18 +476,33 @@ def mark_bcb(slot: int, boot_device: str, inspect_only: bool) -> int:
         os.close(fd)
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Inspect or mark Android A/B slot boot-successful.")
     parser.add_argument("--inspect", action="store_true", help="Read-only inspection of slot and metadata")
     parser.add_argument("--backend", default=None, help="Override BOOTCTRL_BACKEND (none | devinfo | bcb)")
     parser.add_argument("--boot-device", default=None, help="Override expected internal storage device (e.g. 14700000.ufs)")
+    parser.add_argument("--allow-bootloaders", default=None, help="Override comma-separated verified bootloader allowlist")
+    parser.add_argument(
+        "--allow-unverified-bootloader",
+        action="store_true",
+        help="Explicitly bypass BOOTCTRL_ALLOW_BOOTLOADERS gate for manual testing",
+    )
     parser.add_argument("--force-offline", action="store_true", help="Allow marking successful without global IP address")
-    args = parser.parse_args()
+    parser.add_argument(
+        "--wait-seconds",
+        type=int,
+        default=30,
+        help="Bounded wait for ssh.service + uplink IP readiness before deferring with exit 75 (default: 30)",
+    )
+    args = parser.parse_args(argv)
 
     cfg = read_config()
     suffix = read_slot_suffix()
     backend = args.backend or cfg["BOOTCTRL_BACKEND"]
     boot_device = args.boot_device if args.boot_device is not None else cfg["BOOT_DEVICE"]
+    allow_bootloaders = (
+        args.allow_bootloaders if args.allow_bootloaders is not None else cfg["BOOTCTRL_ALLOW_BOOTLOADERS"]
+    )
     print(f"[headless-boot-ok] slot_suffix={suffix or '<unknown>'} backend={backend} boot_device={boot_device or '<any>'}")
 
     if suffix is None:
@@ -342,11 +514,22 @@ def main() -> int:
         print("[headless-boot-ok] backend=none (disabled until hardware verification); no write performed")
         return 0
 
+    if backend == "devinfo" and not args.inspect:
+        bl_ok, bl_reason = check_bootloader_allowlist(
+            allow_bootloaders,
+            read_bootloader_version(),
+            allow_unverified=args.allow_unverified_bootloader,
+        )
+        if not bl_ok:
+            print(f"[headless-boot-ok] ERROR: {bl_reason}", file=sys.stderr)
+            return 1
+        print(f"[headless-boot-ok] {bl_reason}")
+
     if not args.inspect and not args.force_offline:
-        ready, reason = check_network_and_ssh_ready()
+        ready, reason = wait_for_network_and_ssh_ready(args.wait_seconds)
         if not ready:
             print(f"[headless-boot-ok] deferring slot-success mark: {reason}", file=sys.stderr)
-            return 1
+            return EXIT_DEFERRED
         print(f"[headless-boot-ok] readiness verified: {reason}")
 
     if backend == "devinfo":
