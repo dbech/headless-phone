@@ -3,12 +3,16 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import importlib.util
+import io
 import pathlib
 import struct
+import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 SCRIPT_PATH = REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / "sbin" / "headless-mount-vendor.py"
@@ -88,8 +92,7 @@ def make_slot(
     return bytes(hdr) + tabs
 
 
-def build_super_img(
-    tmp_path: pathlib.Path,
+def build_super_bytes(
     slots_primary: list[bytes],
     slots_backup: list[bytes] | None = None,
     max_meta: int = 65536,
@@ -97,7 +100,7 @@ def build_super_img(
     corrupt_pri_geom: bool = False,
     corrupt_bak_geom: bool = False,
     size: int = 4 * 1024 * 1024,
-) -> None:
+) -> bytes:
     buf = bytearray(size)
     g_pri = make_geom(max_meta, slot_cnt, 4096, corrupt_sha=corrupt_pri_geom)
     g_bak = make_geom(max_meta, slot_cnt, 4096, corrupt_sha=corrupt_bak_geom)
@@ -112,10 +115,27 @@ def build_super_img(
             if blob:
                 off = 12288 + (slot_cnt + i) * max_meta
                 buf[off : off + len(blob)] = blob
-    tmp_path.write_bytes(buf)
+    return bytes(buf)
 
 
-class TestHeadlessMountVendor(unittest.TestCase):
+def build_super_img(tmp_path: pathlib.Path, *args, **kwargs) -> None:
+    tmp_path.write_bytes(build_super_bytes(*args, **kwargs))
+
+
+class FaultyBytesIO(io.BytesIO):
+    """BytesIO that raises EIO when reading at specific byte offsets."""
+
+    def __init__(self, data: bytes, fault_offsets: set[int]) -> None:
+        super().__init__(data)
+        self._fault_offsets = fault_offsets
+
+    def read(self, size: int = -1) -> bytes:
+        if self.tell() in self._fault_offsets:
+            raise OSError(errno.EIO, "simulated I/O error")
+        return super().read(size)
+
+
+class TestHeadlessMountVendorParser(unittest.TestCase):
     def test_valid_two_slots_selects_requested_slot(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             p = pathlib.Path(td) / "super.bin"
@@ -132,6 +152,16 @@ class TestHeadlessMountVendor(unittest.TestCase):
             s0_bak = make_slot([("vendor_a", [(1000, 0, 2048, 0)])])
             build_super_img(p, [s0_bad, b"", b""], slots_backup=[s0_bak, b"", b""], corrupt_pri_geom=True)
             self.assertEqual(hmv.parse_lp_slot_with_backup(p, 0)["vendor_a"], [(1000, 0, 2048)])
+
+    def test_primary_eio_falls_back_to_backup_geometry_and_slot(self) -> None:
+        s0 = make_slot([("vendor_a", [(1000, 0, 2048, 0)])])
+        raw = build_super_bytes([s0, b"", b""], slots_backup=[s0, b"", b""])
+
+        # EIO on primary geometry (4096) AND primary slot 0 (12288) -> both fall back cleanly to backup copies.
+        fake_path = mock.MagicMock(spec=pathlib.Path)
+        fake_path.open.return_value = FaultyBytesIO(raw, {4096, 12288})
+        parts = hmv.parse_lp_slot_with_backup(fake_path, 0)
+        self.assertEqual(parts["vendor_a"], [(1000, 0, 2048)])
 
     def test_corrupt_both_primary_and_backup_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -153,6 +183,15 @@ class TestHeadlessMountVendor(unittest.TestCase):
             s_v109 = make_slot([("vendor_a", [(1000, 0, 2048, 0)])], mino=9)
             build_super_img(p, [s_v109])
             with self.assertRaises(ValueError):
+                hmv.parse_lp_slot_with_backup(p, 0)
+
+    def test_rejects_extent_overlapping_lp_metadata_region(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = pathlib.Path(td) / "super.bin"
+            # Forged first_logical_sector=8 places extent inside geometry/metadata (< 792 sectors).
+            s_overlap = make_slot([("vendor_a", [(100, 0, 8, 0)])], first_sec=8)
+            build_super_img(p, [s_overlap])
+            with self.assertRaisesRegex(ValueError, "overlaps LP metadata region"):
                 hmv.parse_lp_slot_with_backup(p, 0)
 
     def test_rejects_zero_oob_and_non_super_extents(self) -> None:
@@ -179,6 +218,124 @@ class TestHeadlessMountVendor(unittest.TestCase):
             s_v0 = make_slot([("vendor_a", [(1000, 0, 2048, 0), (16, 1, 0, 0)])], mino=0)
             build_super_img(p, [s_v0])
             self.assertEqual(hmv.parse_lp_slot_with_backup(p, 0)["vendor_a"], [(1000, 0, 2048), (16, 1, 0)])
+
+
+class TestHeadlessMountVendorLifecycle(unittest.TestCase):
+    def _make_two_slot_super(self, td: str, populate_b: bool = True) -> pathlib.Path:
+        p = pathlib.Path(td) / "super.bin"
+        s0 = make_slot([("vendor_a", [(1000, 0, 2048, 0)])])
+        s1 = make_slot([("vendor_b", [(2000, 0, 4096, 0)])]) if populate_b else make_slot([("vendor_a", [(1000, 0, 2048, 0)])])
+        build_super_img(p, [s0, s1, b""])
+        return p
+
+    def test_active_slot_preference_and_empty_active_slot_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            mp = pathlib.Path(td) / "vendor"
+            # Case 1: slot _b has vendor_b -> prefers slot 1 (sector 4096, 2000 sectors).
+            sup_both = self._make_two_slot_super(td, populate_b=True)
+            tables_seen: list[str] = []
+
+            def fake_run(cmd, input=None, **kwargs):
+                if cmd[:2] == ["dmsetup", "create"]:
+                    tables_seen.append(input)
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            with (
+                mock.patch.object(hmv, "build_dm_table", side_effect=lambda dev, exts: f"0 {exts[0][0]} linear 259:10 {exts[0][2]}\n"),
+                mock.patch.object(hmv, "get_mount_entry", return_value=None),
+                mock.patch.object(hmv, "verify_readonly_dm", return_value=True),
+                mock.patch.object(pathlib.Path, "exists", return_value=False),
+                mock.patch.object(hmv.subprocess, "run", side_effect=fake_run),
+            ):
+                self.assertTrue(hmv.mount_vendor(sup_both, mp, "_b"))
+            self.assertEqual(tables_seen, ["0 2000 linear 259:10 4096\n"])
+
+            # Case 2: slot _b lacks vendor_b -> falls back to slot 0 vendor_a (sector 2048, 1000 sectors).
+            sup_a_only = self._make_two_slot_super(td, populate_b=False)
+            tables_seen.clear()
+            with (
+                mock.patch.object(hmv, "build_dm_table", side_effect=lambda dev, exts: f"0 {exts[0][0]} linear 259:10 {exts[0][2]}\n"),
+                mock.patch.object(hmv, "get_mount_entry", return_value=None),
+                mock.patch.object(hmv, "verify_readonly_dm", return_value=True),
+                mock.patch.object(pathlib.Path, "exists", return_value=False),
+                mock.patch.object(hmv.subprocess, "run", side_effect=fake_run),
+            ):
+                self.assertTrue(hmv.mount_vendor(sup_a_only, mp, "_b"))
+            self.assertEqual(tables_seen, ["0 1000 linear 259:10 2048\n"])
+
+    def test_existing_mount_requires_verified_readonly_dm(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            sup = self._make_two_slot_super(td, populate_b=False)
+            mp = pathlib.Path(td) / "vendor"
+            with (
+                mock.patch.object(hmv, "build_dm_table", return_value="0 1000 linear 259:10 2048\n"),
+                mock.patch.object(hmv, "get_mount_entry", return_value=("/dev/sda99", ["rw", "relatime"])),
+                mock.patch.object(hmv, "same_block_device", return_value=False),
+                mock.patch.object(hmv, "verify_readonly_dm", return_value=False),
+            ):
+                self.assertFalse(hmv.mount_vendor(sup, mp, "_a"))
+
+            with (
+                mock.patch.object(hmv, "build_dm_table", return_value="0 1000 linear 259:10 2048\n"),
+                mock.patch.object(hmv, "get_mount_entry", return_value=("/dev/dm-0", ["ro", "relatime"])),
+                mock.patch.object(hmv, "same_block_device", return_value=True),
+                mock.patch.object(hmv, "verify_readonly_dm", return_value=True),
+            ):
+                self.assertTrue(hmv.mount_vendor(sup, mp, "_a"))
+
+    def test_refuses_writable_or_mismatched_existing_dm_without_removing_it(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            sup = self._make_two_slot_super(td, populate_b=False)
+            mp = pathlib.Path(td) / "vendor"
+            with (
+                mock.patch.object(hmv, "build_dm_table", return_value="0 1000 linear 259:10 2048\n"),
+                mock.patch.object(hmv, "get_mount_entry", return_value=None),
+                mock.patch.object(pathlib.Path, "exists", return_value=True),
+                mock.patch.object(hmv, "verify_readonly_dm", return_value=False),
+                mock.patch.object(hmv.subprocess, "run") as mock_run,
+            ):
+                self.assertFalse(hmv.mount_vendor(sup, mp, "_a"))
+                mock_run.assert_not_called()
+
+    def test_cleanup_removes_new_dm_on_mount_failure_and_mkdir_exception(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            sup = self._make_two_slot_super(td, populate_b=False)
+            mp = pathlib.Path(td) / "vendor"
+            cmds: list[list[str]] = []
+
+            def fail_mount(cmd, **kwargs):
+                cmds.append(cmd)
+                if cmd[0] == "mount":
+                    return subprocess.CompletedProcess(cmd, 32, stdout="", stderr="wrong fs type")
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            with (
+                mock.patch.object(hmv, "build_dm_table", return_value="0 1000 linear 259:10 2048\n"),
+                mock.patch.object(hmv, "get_mount_entry", return_value=None),
+                mock.patch.object(pathlib.Path, "exists", return_value=False),
+                mock.patch.object(hmv, "verify_readonly_dm", return_value=True),
+                mock.patch.object(hmv.subprocess, "run", side_effect=fail_mount),
+            ):
+                self.assertFalse(hmv.mount_vendor(sup, mp, "_a"))
+            self.assertEqual([c[:2] for c in cmds], [["dmsetup", "create"], ["mount", "-o"], ["dmsetup", "remove"]])
+
+            # Also verify cleanup on raised exception during mkdir().
+            cmds.clear()
+
+            def ok_run(cmd, **kwargs):
+                cmds.append(cmd)
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            with (
+                mock.patch.object(hmv, "build_dm_table", return_value="0 1000 linear 259:10 2048\n"),
+                mock.patch.object(hmv, "get_mount_entry", return_value=None),
+                mock.patch.object(pathlib.Path, "exists", return_value=False),
+                mock.patch.object(hmv, "verify_readonly_dm", return_value=True),
+                mock.patch.object(pathlib.Path, "mkdir", side_effect=PermissionError("ro rootfs")),
+                mock.patch.object(hmv.subprocess, "run", side_effect=ok_run),
+            ):
+                self.assertFalse(hmv.mount_vendor(sup, mp, "_a"))
+            self.assertEqual([c[:2] for c in cmds], [["dmsetup", "create"], ["dmsetup", "remove"]])
 
 
 if __name__ == "__main__":

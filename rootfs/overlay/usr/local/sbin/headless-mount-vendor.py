@@ -35,6 +35,7 @@ import time
 
 LP_GEOMETRY_PRIMARY_OFFSET = 4096
 LP_GEOMETRY_BACKUP_OFFSET = 8192
+LP_GEOMETRY_BLOCK_SIZE = 4096
 LP_PRIMARY_METADATA_BASE = 12288
 LP_GEOMETRY_MAGIC = 0x616C4467  # "gDla"
 LP_GEOMETRY_SIZE = 52
@@ -109,8 +110,12 @@ def parse_validated_geometry(f) -> tuple[int, int, int]:
     """Return (metadata_max_size, metadata_slot_count, logical_block_size) from primary or backup geometry."""
     last_err = "no valid LP geometry found"
     for label, off in (("primary", LP_GEOMETRY_PRIMARY_OFFSET), ("backup", LP_GEOMETRY_BACKUP_OFFSET)):
-        f.seek(off)
-        raw = f.read(LP_GEOMETRY_SIZE)
+        try:
+            f.seek(off)
+            raw = f.read(LP_GEOMETRY_SIZE)
+        except OSError as exc:
+            last_err = f"{label} geometry I/O error: {exc}"
+            continue
         if len(raw) != LP_GEOMETRY_SIZE:
             last_err = f"{label} geometry short read"
             continue
@@ -134,7 +139,19 @@ def parse_validated_geometry(f) -> tuple[int, int, int]:
     raise ValueError(last_err)
 
 
-def parse_lp_slot_at_offset(f, offset: int, max_meta: int, dev_size: int) -> dict[str, list[tuple[int, int, int]]]:
+def min_data_sector_for_geometry(max_meta: int, slot_cnt: int) -> int:
+    """First 512-byte sector strictly past primary+backup geometry and all primary+backup metadata slots."""
+    total_meta_bytes = LP_GEOMETRY_PRIMARY_OFFSET + (LP_GEOMETRY_BLOCK_SIZE + max_meta * slot_cnt) * 2
+    return (total_meta_bytes + SECTOR_SIZE - 1) // SECTOR_SIZE
+
+
+def parse_lp_slot_at_offset(
+    f,
+    offset: int,
+    max_meta: int,
+    dev_size: int,
+    min_data_sector: int = 0,
+) -> dict[str, list[tuple[int, int, int]]]:
     """Parse and SHA-256-verify one LP metadata slot at byte `offset`."""
     if offset < 0 or offset + max_meta > dev_size:
         raise ValueError(f"metadata slot offset {offset} out of bounds for device size {dev_size}")
@@ -204,11 +221,17 @@ def parse_lp_slot_at_offset(f, offset: int, max_meta: int, dev_size: int) -> dic
                 bname, first_logical_sec, bsize = block_devices[tsrc]
                 if bname != "super":
                     raise ValueError(f"partition {name} linear extent targets non-super device {bname!r}")
+                if first_logical_sec < min_data_sector:
+                    raise ValueError(
+                        f"partition {name} block_device first_logical_sector {first_logical_sec} "
+                        f"overlaps LP metadata region (< {min_data_sector})"
+                    )
+                min_allowed_sec = max(first_logical_sec, min_data_sector)
                 usable_sectors = min(dev_sectors, bsize // SECTOR_SIZE) if bsize > 0 else dev_sectors
-                if tdata < first_logical_sec or (tdata + num_sec) > usable_sectors:
+                if tdata < min_allowed_sec or (tdata + num_sec) > usable_sectors:
                     raise ValueError(
                         f"partition {name} extent [{tdata}..{tdata + num_sec}) out of super bounds "
-                        f"[{first_logical_sec}..{usable_sectors})"
+                        f"[{min_allowed_sec}..{usable_sectors})"
                     )
             elif ttype != LP_TARGET_TYPE_ZERO:
                 raise ValueError(f"partition {name} has unsupported LP extent target type {ttype}")
@@ -224,6 +247,7 @@ def parse_lp_slot_with_backup(super_dev: pathlib.Path, slot_index: int) -> dict[
         max_meta, slot_cnt, _ = parse_validated_geometry(f)
         if slot_index < 0 or slot_index >= slot_cnt:
             raise ValueError(f"slot_index {slot_index} out of range for slot_count={slot_cnt}")
+        min_data_sec = min_data_sector_for_geometry(max_meta, slot_cnt)
 
         primary_off = LP_PRIMARY_METADATA_BASE + (slot_index * max_meta)
         # Per AOSP fs_mgr/liblp/utility.cpp GetBackupMetadataOffset(), backup slots
@@ -234,19 +258,46 @@ def parse_lp_slot_with_backup(super_dev: pathlib.Path, slot_index: int) -> dict[
         errors: list[str] = []
         for label, off in (("primary", primary_off), ("backup", backup_off)):
             try:
-                return parse_lp_slot_at_offset(f, off, max_meta, dev_size)
-            except ValueError as exc:
+                return parse_lp_slot_at_offset(f, off, max_meta, dev_size, min_data_sector=min_data_sec)
+            except (ValueError, OSError) as exc:
                 errors.append(f"{label}@{off}: {exc}")
         raise ValueError("; ".join(errors))
 
 
-def is_mounted(mountpoint: pathlib.Path) -> bool:
+def get_mount_entry(mountpoint: pathlib.Path) -> tuple[str, list[str]] | None:
+    """Return (source, options_list) for the topmost mount on `mountpoint`, or None if not mounted."""
     try:
         mounts = pathlib.Path("/proc/mounts").read_text(encoding="utf-8", errors="replace")
     except OSError:
-        return False
+        return None
     target = str(mountpoint)
-    return any(line.split()[1] == target for line in mounts.splitlines() if len(line.split()) >= 2)
+    found: tuple[str, list[str]] | None = None
+    for line in mounts.splitlines():
+        fields = line.split()
+        if len(fields) >= 4 and fields[1] == target:
+            found = (fields[0], fields[3].split(","))
+    return found
+
+
+def same_block_device(a: pathlib.Path, b: pathlib.Path) -> bool:
+    try:
+        sa = os.stat(a)
+        sb = os.stat(b)
+    except OSError:
+        return False
+    return stat.S_ISBLK(sa.st_mode) and stat.S_ISBLK(sb.st_mode) and sa.st_rdev == sb.st_rdev
+
+
+def remove_dm_mapping(dm_name: str) -> None:
+    try:
+        rm = subprocess.run(["dmsetup", "remove", dm_name], capture_output=True, text=True, check=False)
+        if rm.returncode != 0:
+            print(
+                f"[headless-vendor] WARN: cleanup dmsetup remove {dm_name} failed: {rm.stderr.strip()}",
+                file=sys.stderr,
+            )
+    except OSError as exc:
+        print(f"[headless-vendor] WARN: cleanup dmsetup remove {dm_name} error: {exc}", file=sys.stderr)
 
 
 def build_dm_table(super_dev: pathlib.Path, exts: list[tuple[int, int, int]]) -> str:
@@ -289,10 +340,8 @@ def verify_readonly_dm(dm_name: str, expected_table: str) -> bool:
 
 
 def mount_vendor(super_dev: pathlib.Path, mountpoint: pathlib.Path, preferred_suffix: str | None) -> bool:
-    if is_mounted(mountpoint):
-        print(f"[headless-vendor] {mountpoint} is already mounted")
-        return True
-
+    # Always resolve and validate the expected LP vendor extents first so even an
+    # already-mounted /vendor is verified against the expected read-only DM device.
     # Try booted slot's LP metadata first; if its vendor partition has no extents
     # (common when factory Android flashed super to slot _a and Linux runs on slot _b),
     # explicitly log and fall back to the opposite slot.
@@ -308,7 +357,7 @@ def mount_vendor(super_dev: pathlib.Path, mountpoint: pathlib.Path, preferred_su
     for idx, (slot_idx, slot_sfx) in enumerate(slot_order):
         try:
             parts = parse_lp_slot_with_backup(super_dev, slot_idx)
-        except ValueError as exc:
+        except (ValueError, OSError) as exc:
             print(f"[headless-vendor] WARN: LP metadata slot {slot_idx} invalid: {exc}", file=sys.stderr)
             continue
 
@@ -332,8 +381,21 @@ def mount_vendor(super_dev: pathlib.Path, mountpoint: pathlib.Path, preferred_su
 
     expected_table = build_dm_table(super_dev, chosen_exts)
     dm_dev = pathlib.Path("/dev/mapper") / DM_NAME
-    created_dm = False
 
+    existing_mount = get_mount_entry(mountpoint)
+    if existing_mount is not None:
+        src, opts = existing_mount
+        if "ro" not in opts or not same_block_device(pathlib.Path(src), dm_dev) or not verify_readonly_dm(DM_NAME, expected_table):
+            print(
+                f"[headless-vendor] ERROR: existing mount on {mountpoint} ({src}, opts={','.join(opts)}) "
+                f"does not match verified read-only {dm_dev}; refusing reuse",
+                file=sys.stderr,
+            )
+            return False
+        print(f"[headless-vendor] {mountpoint} is already mounted from verified read-only {dm_dev}")
+        return True
+
+    created_dm = False
     if dm_dev.exists():
         if not verify_readonly_dm(DM_NAME, expected_table):
             print(
@@ -353,17 +415,24 @@ def mount_vendor(super_dev: pathlib.Path, mountpoint: pathlib.Path, preferred_su
             print(f"[headless-vendor] ERROR: dmsetup create --readonly {DM_NAME} failed: {dm.stderr.strip()}", file=sys.stderr)
             return False
         created_dm = True
-        if not verify_readonly_dm(DM_NAME, expected_table):
-            subprocess.run(["dmsetup", "remove", DM_NAME], capture_output=True, check=False)
+
+    try:
+        if created_dm and not verify_readonly_dm(DM_NAME, expected_table):
             print(f"[headless-vendor] ERROR: newly created {dm_dev} failed read-only/table verification", file=sys.stderr)
+            remove_dm_mapping(DM_NAME)
             return False
 
-    mountpoint.mkdir(parents=True, exist_ok=True)
-    res = subprocess.run(["mount", "-o", "ro", str(dm_dev), str(mountpoint)], capture_output=True, text=True, check=False)
-    if res.returncode != 0:
+        mountpoint.mkdir(parents=True, exist_ok=True)
+        res = subprocess.run(["mount", "-o", "ro", str(dm_dev), str(mountpoint)], capture_output=True, text=True, check=False)
+        if res.returncode != 0:
+            print(f"[headless-vendor] ERROR: mount {dm_dev} -> {mountpoint} failed: {res.stderr.strip()}", file=sys.stderr)
+            if created_dm:
+                remove_dm_mapping(DM_NAME)
+            return False
+    except Exception as exc:
+        print(f"[headless-vendor] ERROR: unexpected failure while mounting {dm_dev}: {exc}", file=sys.stderr)
         if created_dm:
-            subprocess.run(["dmsetup", "remove", DM_NAME], capture_output=True, check=False)
-        print(f"[headless-vendor] ERROR: mount {dm_dev} -> {mountpoint} failed: {res.stderr.strip()}", file=sys.stderr)
+            remove_dm_mapping(DM_NAME)
         return False
 
     total_mib = sum(n for n, _, _ in chosen_exts) * SECTOR_SIZE // (1024 * 1024)
