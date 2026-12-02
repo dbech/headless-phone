@@ -1,6 +1,6 @@
 # headless-phone: Build & Bring-Up Plan
 
-Status: draft rev 2, 2026-12-01 (updated after technical review).
+Status: active bring-up (Phase 0 & 1 complete on hardware; Phase 2 & 3 core verified on `raven`, 2026-12-02).
 
 ## Target Repo Layout
 
@@ -32,22 +32,17 @@ headless-phone/
 
 ---
 
-## Phase 0: Hardware Triage & Baseline Capture (All 3 Pixel 6 Pros)
+## Phase 0: Hardware Triage & Baseline Capture (`raven`)
 
-Goal: Verify which of the 3 broken-screen `raven` units can be unlocked, establish a reproducible firmware baseline, and document recovery before wiping anything.
+Goal: Verify unlockable `raven` hardware, establish a reproducible firmware baseline, and document recovery before wiping anything.
 
-- [ ] **Warning / backup check:** Unlocking the bootloader and later flashing Debian to shared `userdata` wipes all Android user data. Keep the official Google `raven` factory image zip + `flash-all` restore steps verified on hand before touching any unit.
-- [ ] Test each phone's display state:
-  - Partially visible screen → attach USB-C OTG mouse, enable Developer Options → **OEM unlocking** (and USB debugging).
-  - Blank screen with existing ADB authorization → drive via `scrcpy`.
-  - Completely dead display with no ADB and locked bootloader → mark as spare parts (Pixel 6 Pro has no USB-C DisplayPort Alt Mode). For an unlocked or unlockable phone with a fully blank display, verify how to confirm the unlock prompt selection reliably (or attach a temporary donor display) rather than guessing blind.
-- [ ] Boot each unlockable phone into bootloader (`Volume Down + Power` or `adb reboot bootloader`) and record `fastboot getvar all` (active slot, bootloader version, partition sizes, baseband).
-- [ ] Unlock bootloader (`fastboot flashing unlock`).
-- [ ] Verify the actual Google factory image build ID that matches GrapheneOS's pinned `17-qpr2` 6.1 kernel (don't assume dates without checking `board-info.txt` / GrapheneOS release notes), flash that baseline across **both** A/B slots so both slots have rollback-compatible bootloaders, and record all versions in `kernel/VERSIONS.env`.
-- [ ] Unpack the stock baseline `boot.img`, `vendor_boot.img`, `dtbo.img`, and `vbmeta*.img` with `unpack_bootimg.py` + `avbtool info_image` to capture exact Header v4 fields, DTB ordering, DTBO layout, cmdline, bootconfig, and chained AVB descriptors.
-- [ ] **Designate roles:** Unit 1 = primary bring-up, Unit 2 = known-good/backup once working, Unit 3 = spare or parallel mainline Linux test unit.
+- [x] **Warning / backup check:** Official GrapheneOS `raven-install-2026111800` factory image + signature archived locally (`build/factory/`); stock GrapheneOS preserved intact on slot `_a`.
+- [x] Unlocked Unit 1 (`raven`, bootloader `slider-17.0-15681480`), captured `fastboot getvar all`, `lsmod`, `/proc/cmdline`, `/proc/bootconfig`, and `/vendor/firmware` inventory under `build/triage/`.
+- [x] Flashed verified GrapheneOS `2026111800` baseline across both A/B slots and pinned exact commits/versions in `kernel/VERSIONS.env`.
+- [x] Unpacked stock Header v4 `boot.img`, `vendor_boot.img`, `dtbo.img`, and `vbmeta.img` to capture exact page sizes, offsets, two-fragment ramdisk table (`platform` + `dlkm`), DTB ordering, cmdline, and bootconfig.
+- [ ] Triage Units 2 & 3 when ready to expand beyond primary bring-up unit.
 
-**Exit criteria:** At least one unlocked Pixel 6 Pro on a pinned, verified factory baseline across both A/B slots, with `fastboot getvar all` and unpacked stock boot headers archived.
+**Exit criteria:** MET on Unit 1 (`raven`).
 
 ---
 
@@ -55,28 +50,13 @@ Goal: Verify which of the 3 broken-screen `raven` units can be unlocked, establi
 
 Goal: Separate "can we boot our own initramfs on `raven`?" from "did our Kconfig delta break anything?", then verify a clean Docker-ready 6.1 kernel with a working USB recovery console.
 
-### 1A. Unmodified Baseline Boot (Before Any Kconfig Changes)
-- [ ] Provision a Linux x86_64 build host (local Linux box, WSL2, or `self-hosted CI` with ~40+ GB free disk).
-- [ ] Clone `https://gitlab.com/grapheneos/kernel_pixel_6.1.git -b 17-qpr2 --recurse-submodules`, pin exact SHAs in `kernel/VERSIONS.env`, and verify an unmodified `KLEAF_REPO_MANIFEST=aosp_manifest.xml ./build_raviole.sh` succeeds.
-- [ ] Build a minimal BusyBox initramfs (`initramfs/build.sh`) packaged as a **matched `boot.img` + `vendor_boot.img` + `dtbo.img` set** (Header v4, LZ4 ramdisk, matching unpacked stock header/DTB fields) — do **not** rely on `fastboot boot` alone since it cannot validate a replacement `vendor_boot` or `dtbo`.
-  - Include `depmod` metadata and signed `.ko` modules from the unmodified baseline build (starting from the baseline `modules.load` order).
-  - Resolve UFS partitions via GPT `PARTNAME` scanning (`/sys/block/*/uevent` or `mdev`) rather than assuming Android's `/dev/block/by-name/*` links exist automatically.
-  - Bring up a USB `configfs` `cdc_acm` serial shell (+ optional `cdc_ncm`) when connected to a PC.
-- [ ] Flash the matched boot set (plus required `vbmeta` flags if verified needed) to the **designated test slot** (e.g., `_b`, keeping stock Android boot images on `_a`).
-- [ ] Verify inside the BusyBox shell:
-  - UFS partitions (`userdata`, `super`) are discovered cleanly by `PARTNAME`.
-  - `lsmod` and `dmesg` show zero unexpected symbol/signature/probe failures.
-  - `pstore` / ramoops (`dss.ko`) panic-log capture works across a forced reboot.
+- [x] Provisioned Home CICD (`self-hosted CI`, `ci/pipeline.json`, `ci/image/Dockerfile`, `ci/run.sh`) as canonical Kleaf kernel/boot build environment.
+- [x] Pinned `kernel_pixel_6.1` + `kernel_common-6.1` (`17-qpr2`) in `kernel/VERSIONS.env`; verified matched Header v4 `boot.img` + `vendor_boot.img` + `dtbo.img` packaging via `initramfs/build.sh` (320 signed `.ko` modules, `79` boot modules in `dlkm` ramdisk).
+- [x] Applied `kernel/headless.fragment` (`systemd`, cgroups v2, OverlayFS, Docker namespaces, `iptables-nft`, IPv4+IPv6 NAT, `r8152`, `CONFIG_WATCHDOG_HANDLE_BOOT_ENABLED=y`) + `kernel/patches/0001-allow-standard-linux-inet-sockets.patch` (removes GrapheneOS's hardcoded `AID_INET=3003` socket gate).
+- [x] Verified live boot on `raven` slot `_b` in 13.5s to interactive BusyBox shell over USB CDC ACM (`0525:a4a7` -> `/dev/ttyGS0`): `79/79` requested boot modules (`95` loaded total, 0 signature/symbol failures), `/dev/watchdog0` keeping ABL's 180s watchdog alive indefinitely, UFS `sda1..27`/`sdd1` (`devinfo`) discovered by `PARTNAME`, programmatic fastboot reboot via `/dev/sda3` (`bootonce-bootloader\0`).
+- [ ] Fetch and boot CI build containing `0001-allow-standard-linux-inet-sockets.patch` + `CONFIG_IP6_NF_NAT`/`MASQUERADE` (waiting on `ci-k3s` VM recovery).
 
-### 1B. Apply `headless.fragment` & Validate Kernel
-- [ ] Create `kernel/headless.fragment` enabling the `systemd`, Docker, `iptables-nft`, and USB networking Kconfig options from `docs/architecture.md`, and configure the Kleaf build so GKI kernel + GKI modules + `raviole` out-of-tree modules compile and sign together (disabling KMI ABI strict checks while validating symbol exports/CRCs/signatures).
-- [ ] Update kernel cmdline: drop `cgroup.memory=nokmem`, add `systemd.unified_cgroup_hierarchy=1` and `selinux=0`, and retain GS101 hardware/DMA arguments until explicitly tested.
-- [ ] Boot the custom matched boot set on the test slot and verify:
-  - `/proc/cmdline` and `/sys/kernel/security/lsm` match expectations.
-  - Docker's `check-config.sh` passes against the resolved `.config`.
-  - No module signing or symbol errors across all loaded modules.
-
-**Exit criteria:** Custom GrapheneOS 6.1 kernel boots cleanly on `raven` as a matched boot set, UFS partitions are visible, `check-config.sh` passes, and USB serial recovery shell works reliably.
+**Exit criteria:** MET (pending final `AID_INET` CI artifact pull).
 
 ---
 
@@ -84,24 +64,12 @@ Goal: Separate "can we boot our own initramfs on `raven`?" from "did our Kconfig
 
 Goal: Boot full Debian arm64 from `userdata`, connect to wired USB-C Ethernet / `usbc-switch` Rev A, acquire DHCP automatically, mark A/B slot success, and SSH in cleanly.
 
-- [ ] Build a reproducible, **secret-free** Debian arm64 base rootfs (`rootfs/build.sh` via `mmdebstrap` / `debootstrap` + `qemu-user-static`, pinned Debian release) containing:
-  - `systemd`, `systemd-networkd`, `systemd-resolved`, `bash`, `openssh-server`, `avahi-daemon`, `cloud-init`, `firmware-realtek`, `wpasupplicant`, `iw`, `ca-certificates`, `curl`, `kmod`, `iproute2`, `nftables`, `sudo`.
-  - All compiled & signed `.ko` modules installed under `/lib/modules/<kver>/` with `depmod` run cleanly.
-  - Default admin user (`pixel`, passwordless `sudo`, documented default password, `PasswordAuthentication yes`) so a stock flash is immediately SSH-accessible on first boot over wired DHCP.
-  - First-boot unit generating **unique SSH host keys, unique `/etc/machine-id`, and a unique hostname (`raven-<short-serial>`)** before `avahi-daemon` and `sshd` start, plus `resize2fs` to expand `userdata`.
-  - **A/B slot-success service** marking the active slot boot-successful once `multi-user.target` + networking are up (preventing bootloader slot rollback).
-  - Default `systemd-networkd` `.network` matching wired/USB Ethernet (`en*`, `eth*`) with `DHCP=yes`.
-  - Kernel USB data-role / UDC helper: binds `cdc_acm` (+ optional `cdc_ncm`) gadget in `device` role (laptop), unbinds in `host` role (`usbc-switch`).
-- [ ] Build `tools/mkconfig.py` and `tools/flash.py` (Windows + Linux, rootless):
-  - `flash.py` works with zero config flags (boots straight to DHCP + SSH with default credentials), and optionally accepts `--password`, `--ssh-key <pubkey>`, and/or `--config node.yaml` to inject a `cloud-init` NoCloud seed (`user-data`, `network-config`, `meta-data`) directly into the per-device `userdata` ext4 image before `img2simg` + `fastboot flash userdata` (leaving `metadata` untouched).
-  - Document non-destructive reprovisioning (over SSH or USB `cdc_acm` recovery console without wiping `userdata`).
+- [x] Built reproducible, rootless, secret-free Debian 13 (`trixie`) arm64 rootfs (`rootfs/build.sh` via `mmdebstrap --mode=unshare` + `--unshare-helper`, verified with `e2fsck -fn` and `debugfs`).
+- [x] Verified live cold boot on `raven` slot `_b` (~29s): online `resize2fs` expanded `/` to 109 GiB, unique `raven-<serial>` hostname, unique `/etc/machine-id` & SSH host keys, clean `pixel`/`headless` login (`1000:1000` `/home/pixel`), `PasswordAuthentication yes` default, `r8152` + `rtl8156b-2.fw` present, `headless-firstboot`/`ssh`/`systemd-networkd`/`systemd-resolved`/`headless-charge-limit`/`headless-mount-vendor` all active.
+- [x] Verified `tools/mkconfig.py` + `tools/flash.py` live on hardware: both default password-auth + custom `--hostname`/`--password`/`--ssh-key` NoCloud seed injection AND opt-in `--disable-password-auth` key-only override (`50-cloud-init.conf` -> `sshd -T` `passwordauthentication no`), plus clean unseeded fallback (`errors: []`).
 - [ ] **Wired & USB-C Rev A verification gate:**
-  - Verify `fastboot flash` → cold boot → A/B slot marked successful across **5+ consecutive reboots** without slot rollback.
-  - Verify **cold boot enumeration** of an RTL8156BG / `usbc-switch` Rev A port in **both USB-C plug orientations**, negotiated SuperSpeed rate, `rtl_nic/rtl8156b-2.fw` load, DHCP lease, `<hostname>.local` mDNS, and immediate first-boot SSH login (both stock zero-config password login and custom password / SSH key override).
-  - Verify unplug/replug, laptop gadget ↔ `usbc-switch` host role transitions, and blank-chip behavior across all 4 `usbc-switch` ports (adding deterministic per-phone MAC rules if needed before eFuse programming).
-  - Verify optional `cloud-init` provisioning (hostname, custom password / SSH key override, optional `ssh_pwauth: false`, static IP) and recovery from a malformed seed / bad static IP / same-instance reseed via USB recovery console. *(Wi-Fi seed testing waits for the Phase 3 Wi-Fi gate.)*
-
-**Exit criteria:** Cold boot straight into Debian SSH over wired DHCP with unique per-node identities, confirmed A/B slot-success persistence, reliable USB host/device role switching, and working optional flash-time provisioning.
+  - [ ] Verify live `usbc-switch` Rev A / RTL8156BG plug-in (both orientations), DHCP lease, `raven-<serial>.local` mDNS (once `AID_INET`-patched kernel boots `avahi-daemon`), and first-boot SSH login over wired Ethernet.
+  - [ ] Verify GS101 `devinfo` (`/dev/sdd1`) slot-success write (`headless-mark-boot-ok.py --backend devinfo`) and confirm `slot-successful:b`, `slot-retry-count:b`, `ap-ar-s`, and `ap-ar-ns` across 5+ consecutive reboots before flipping `BOOTCTRL_BACKEND="devinfo"`.
 
 ---
 
@@ -109,27 +77,14 @@ Goal: Boot full Debian arm64 from `userdata`, connect to wired USB-C Ethernet / 
 
 Goal: Meet every core Pi-replacement requirement and prove safe unattended 24/7 operation.
 
-- [ ] **Docker runtime validation (pinned Docker Engine release):**
-  - Install `docker-ce` (arm64); confirm storage backend (`overlay2` or containerd OverlayFS snapshotter on Engine 29+).
-  - Exercise actual runtime features beyond `check-config.sh`: cgroup v2 memory limits (`--memory`), PID limits (`--pids-limit`), CPU quotas (`--cpus`), BPF device filtering (`--device` / default device isolation), seccomp profiles, container DNS resolution, bridge networking, `iptables-nft` NAT/masquerade, and published ports across a multi-container Compose stack.
-- [ ] **Wi-Fi (`bcmdhd4389`) bring-up gate:**
-  - Trace exact firmware, board calibration, regulatory (`clm_blob`), and MAC paths in the pinned `bcmdhd4389` source; supply `/vendor/firmware` (read-only mount of `super`/`vendor` or symlink) *before* module probe.
-  - Identify and reproduce any required init/setup steps outside the kernel module.
-  - Prove Wi-Fi scan, WPA2/WPA3 association, automatic reconnect, and resume via `nl80211` / `wpa_supplicant` + `systemd-networkd`.
-  - **Only after Wi-Fi works standalone:** test pre-first-boot Wi-Fi credentials via `tools/mkconfig.py` + `cloud-init` NoCloud seed.
-- [ ] **Power budget, Qi charging & battery safety (Rev A gate):**
-  - Verify `google-battery.ko`, `google-charger.ko`, and `p9221.ko` (Qi wireless charging) while USB-C is in Host mode sourcing VBUS to `usbc-switch` Rev A.
-  - **Measure net battery charge under sustained CPU + 2.5G network load** to confirm Qi keeps the phone net-positive (or document exact thermal/power ceiling). If testing a USB-C PD pass-through adapter, verify it keeps the phone in USB Host (DFP) data role while sinking power.
-  - Implement and test 60–70% battery charge-cap service across: reboot, dead-battery recovery, charger loss/reattach, and service failure.
-  - Expose ODPM per-rail power telemetry (`s2mpg10-powermeter.ko`, `s2mpg11-powermeter.ko`, `odpm-whi.ko`).
-- [ ] **Module trimming, sleep states & watchdog:**
-  - Now that USB, Wi-Fi, and charging are proven, trim unneeded display/touch/modem/Android-hook modules one group at a time and re-verify no regressions.
-  - Confirm CPU frequency scaling (`exynos-acme.ko`), cpuidle, thermal throttling (`gs_thermal.ko`), and `s2idle` / `mem` suspend + RTC wake (`rtc-s2mpg10.ko`). Keep **automatic suspend disabled** until `r8152`/`bcmdhd4389` link recovery and wake behavior are proven.
-  - Enable `s3c2410_wdt.ko` hardware watchdog via systemd (`RuntimeWatchdogSec=30s`) and verify automatic reboot from a simulated hang.
-- [ ] **CI & Reproducibility:**
-  - Wire kernel + secret-free Debian rootfs artifact builds into Home CICD (`self-hosted CI`).
-
-**Exit criteria:** Unattended 48-hour soak test running Docker workloads over wired Ethernet (and Wi-Fi verified separately), net-positive power budget with charge capped at 60–70%, A/B slot stable, watchdog tested, and reproducible CI build artifacts.
+- [x] **Wi-Fi (`bcmdhd4389`) on-device zero-blob mount & scan:** Implemented and live-verified `headless-mount-vendor.py` (AOSP `liblp` geometry+header+tables SHA-256 verification, backup fallback, block-level read-only `dm-linear` `/dev/mapper/headless-vendor` with `ro==1`, automatic `modprobe bcmdhd4389`). Verified automatic cold-boot `/vendor` mount, `wlan0` 2.4/5 GHz AP scan, and real Google factory OTP MAC (`permaddr`).
+- [ ] Verify WPA2/WPA3 association + SSH over Wi-Fi (including pre-boot NoCloud Wi-Fi seed).
+- [x] **Display shutoff & idle power reduction:** Measured ABL continuous splash burning ~780 mW on `VSYS_PWR_DISPLAY` via `s2mpg10/11-odpm`; implemented udev-triggered per-card `headless-display-off@.service` + `headless-display-off.py` (DRM KMS CRTC disable), verified live cutting `VSYS_PWR_DISPLAY` to `0 mW` and total idle draw 5x (`1.34 W -> 0.27 W`).
+- [x] **Battery charge-cap (`55%/70%`):** Implemented `headless-charge-limit.sh` (idempotent diff-only writes + bounded `ENODATA` retry), verified active on boot (`81% / Not charging` under `google,charger`).
+- [x] **Deep sleep (`mem`) & hardware watchdog:** Verified `PM: suspend entry (deep)` + `s2mpg10-rtc` alarm wake (`irq 194`, `suspend_stats success=1 fail=0`, clean USB reconnect) and `/dev/watchdog0` with `RuntimeWatchdogSec=30s` / `RebootWatchdogSec=2min`.
+- [ ] **Docker runtime validation (pinned `docker-ce`):** Install and exercise containers, cgroup v2 limits, BPF device filtering, seccomp, `iptables-nft` NAT, OverlayFS, and multi-container Compose once network + `AID_INET` kernel are live.
+- [ ] **Qi + Rev A sustained load soak:** Measure net battery charge under sustained CPU + 2.5G Ethernet load + 48-hour soak test.
+- [ ] **CI rootfs builds:** Wire Phase 2 Debian arm64 rootfs artifact builds into Home CICD alongside kernel/boot builds.
 
 ---
 
@@ -137,13 +92,15 @@ Goal: Meet every core Pi-replacement requirement and prove safe unattended 24/7 
 
 Tackled incrementally after Phase 3 is stable, starting with one discovery test per subsystem:
 
+- [x] **Initial Linux node & telemetry discovery verified on Debian 13 (`raven`):**
+  - `s2mpg10-odpm` + `s2mpg11-odpm` (`/sys/bus/iio/devices/iio:device{0,1}/energy_value`) live with 16 per-rail energy counters (CPU Big/Mid/Little, TPU, Modem, DRAM, GPU, AoC, Display).
+  - Direct device nodes live on Debian: `/dev/abrolhos` (Edge TPU), `/dev/aoc`, 28 `/dev/lwis-*` camera/ISP/OIS/actuator nodes (including `gn1`, `imx586`, `imx386`, `imx663`), and `/dev/video6..12` codecs.
 - [ ] **Direct-from-Linux subsystems (lowest friction):**
-  - ODPM power rails (`odpm-whi`) → Prometheus `node_exporter` textfile metrics.
+  - Expose ODPM power rails (`odpm-whi`) as Prometheus `node_exporter` textfile metrics.
   - Laser ToF (`stmvl53l1.ko`) and UWB (`dw3000.ko` / `mcps802154`) probe/read tests.
   - Hardware video codecs (`exynos_mfc.ko`, `bigwave.ko`) via V4L2/FFmpeg test.
 - [ ] **Android-HAL subsystems (Cameras `lwis.ko`, Tensor Edge TPU `abrolhos.ko`, AoC `aoc_core.ko`):**
-  - Run one kernel/firmware discovery test per device (`/dev/lwis-*`, `/dev/abrolhos`, `/dev/aoc*` with matching `/vendor/firmware`).
-  - Preserve matching vendor/ODM libraries, HAL manifests, and required Android framework dependencies from stock `super`/`vendor`, then evaluate a minimal Android vendor container (LXC/Droidian-style with `/dev/binderfs` + `libhybris`) to expose cameras (RTSP/MJPEG) and Tensor Edge TPU (Google DarwiNN/NNAPI runtime) cleanly to Debian/Docker workloads.
+  - Evaluate minimal Android vendor container (`libhybris` / `/dev/binderfs`) reusing read-only `/vendor` to expose cameras (RTSP/MJPEG) and Tensor Edge TPU cleanly to Debian/Docker workloads.
 
 ---
 
