@@ -1,10 +1,11 @@
 [Unit]
 Description=Power off bootloader splash display panel via DRM KMS
-After=systemd-udevd.service
+After=systemd-udevd.service systemd-udev-settle.service
 
 [Service]
 Type=oneshot
-ExecStart=/usr/bin/python3 /usr/local/sbin/headless-display-off.py
+TimeoutStartSec=30
+ExecStart=/usr/bin/python3 /usr/local/sbin/headless-display-off.py --wait-seconds 10
 RemainAfterExit=yes
 
 [Install]

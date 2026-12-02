@@ -10,12 +10,14 @@ and immediately disabling every CRTC transitions the DSI panel cleanly to Off
 
 from __future__ import annotations
 
+import argparse
 import ctypes
 import fcntl
 import glob
 import os
 import struct
 import sys
+import time
 
 # Standard Linux uapi/drm/drm.h ioctl numbers (identical on arm64 and x86_64)
 DRM_IOCTL_MODE_GETRESOURCES = 0xC04064A0  # _IOWR('d', 0xA0, struct drm_mode_card_res [64])
@@ -29,73 +31,83 @@ DRM_IOCTL_MODE_DESTROY_DUMB = 0xC00464B4  # _IOWR('d', 0xB4, struct drm_mode_des
 
 DRM_MODE_CONNECTED = 1
 DRM_MODE_MODEINFO_SIZE = 68
+DRM_ENUM_MAX_RETRIES = 4
 
 
 def get_resources(fd: int) -> tuple[list[int], list[int]]:
-    buf = bytearray(64)
-    fcntl.ioctl(fd, DRM_IOCTL_MODE_GETRESOURCES, buf)
-    _, _, _, _, _, n_crtc, n_conn, _, _, _, _, _ = struct.unpack("<QQQQIIIIIIII", buf)
-    if n_crtc == 0:
-        return [], []
+    """Enumerate CRTC and connector IDs, retrying if counts grow between ioctls."""
+    cap_crtc = 0
+    cap_conn = 0
+    for _ in range(DRM_ENUM_MAX_RETRIES):
+        crtcs = (ctypes.c_uint32 * max(1, cap_crtc))()
+        conns = (ctypes.c_uint32 * max(1, cap_conn))()
+        buf = bytearray(
+            struct.pack(
+                "<QQQQIIIIIIII",
+                0,
+                ctypes.addressof(crtcs) if cap_crtc else 0,
+                ctypes.addressof(conns) if cap_conn else 0,
+                0,
+                0,
+                cap_crtc,
+                cap_conn,
+                0,
+                0,
+                0,
+                0,
+                0,
+            )
+        )
+        fcntl.ioctl(fd, DRM_IOCTL_MODE_GETRESOURCES, buf)
+        _, _, _, _, _, out_crtc, out_conn, _, _, _, _, _ = struct.unpack("<QQQQIIIIIIII", buf)
+        if out_crtc == 0:
+            return [], []
+        if out_crtc <= cap_crtc and out_conn <= cap_conn:
+            return list(crtcs)[:out_crtc], list(conns)[:out_conn]
+        cap_crtc = max(cap_crtc, out_crtc)
+        cap_conn = max(cap_conn, out_conn)
+    raise OSError("DRM resource counts kept changing during enumeration")
 
-    crtcs = (ctypes.c_uint32 * n_crtc)()
-    conns = (ctypes.c_uint32 * max(1, n_conn))()
-    buf2 = bytearray(
-        struct.pack(
-            "<QQQQIIIIIIII",
+
+def get_connector_info(fd: int, conn_id: int) -> tuple[int, bytes | None, list[int]]:
+    """Return (connection_status, first_mode_bytes_or_None, encoder_ids), retrying on count growth."""
+    cap_modes = 0
+    cap_encs = 0
+    for _ in range(DRM_ENUM_MAX_RETRIES):
+        modes_buf = (ctypes.c_ubyte * (DRM_MODE_MODEINFO_SIZE * max(1, cap_modes)))()
+        encs_buf = (ctypes.c_uint32 * max(1, cap_encs))()
+        cb = bytearray(80)
+        struct.pack_into(
+            "<QQQQIIIIIIIIIII",
+            cb,
             0,
-            ctypes.addressof(crtcs),
-            ctypes.addressof(conns) if n_conn else 0,
+            ctypes.addressof(encs_buf) if cap_encs else 0,
+            ctypes.addressof(modes_buf) if cap_modes else 0,
             0,
             0,
-            n_crtc,
-            n_conn,
+            cap_modes,
+            0,
+            cap_encs,
+            0,
+            conn_id,
+            0,
             0,
             0,
             0,
             0,
             0,
         )
-    )
-    fcntl.ioctl(fd, DRM_IOCTL_MODE_GETRESOURCES, buf2)
-    return list(crtcs), list(conns)[:n_conn]
-
-
-def get_connector_info(fd: int, conn_id: int) -> tuple[int, bytes | None, list[int]]:
-    """Return (connection_status, first_mode_bytes_or_None, encoder_ids)."""
-    cb = bytearray(80)
-    struct.pack_into("<QQQQIIIIIIIIIII", cb, 0, 0, 0, 0, 0, 0, 0, 0, 0, conn_id, 0, 0, 0, 0, 0, 0)
-    fcntl.ioctl(fd, DRM_IOCTL_MODE_GETCONNECTOR, cb)
-    _, _, _, _, n_modes, _, n_encs, _, _, _, _, conn_status, _, _, _ = struct.unpack_from("<QQQQIIIIIIIIIII", cb, 0)
-
-    if conn_status != DRM_MODE_CONNECTED or n_modes == 0:
-        return conn_status, None, []
-
-    modes_buf = (ctypes.c_ubyte * (DRM_MODE_MODEINFO_SIZE * n_modes))()
-    encs_buf = (ctypes.c_uint32 * max(1, n_encs))()
-    cb2 = bytearray(80)
-    struct.pack_into(
-        "<QQQQIIIIIIIIIII",
-        cb2,
-        0,
-        ctypes.addressof(encs_buf) if n_encs else 0,
-        ctypes.addressof(modes_buf),
-        0,
-        0,
-        n_modes,
-        0,
-        n_encs,
-        0,
-        conn_id,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-    )
-    fcntl.ioctl(fd, DRM_IOCTL_MODE_GETCONNECTOR, cb2)
-    return conn_status, bytes(modes_buf[:DRM_MODE_MODEINFO_SIZE]), list(encs_buf)[:n_encs]
+        fcntl.ioctl(fd, DRM_IOCTL_MODE_GETCONNECTOR, cb)
+        _, _, _, _, out_modes, _, out_encs, _, _, _, _, out_status, _, _, _ = struct.unpack_from(
+            "<QQQQIIIIIIIIIII", cb, 0
+        )
+        if out_status != DRM_MODE_CONNECTED or out_modes == 0:
+            return out_status, None, []
+        if out_modes <= cap_modes and out_encs <= cap_encs:
+            return out_status, bytes(modes_buf[:DRM_MODE_MODEINFO_SIZE]), list(encs_buf)[:out_encs]
+        cap_modes = max(cap_modes, out_modes)
+        cap_encs = max(cap_encs, out_encs)
+    raise OSError(f"DRM connector {conn_id} counts kept changing during enumeration")
 
 
 def pick_crtc_for_encoders(fd: int, crtcs: list[int], enc_ids: list[int]) -> int:
@@ -150,14 +162,18 @@ def power_off_connector(fd: int, conn_id: int, crtc_id: int, mode0: bytes) -> No
             pass
 
 
-def power_off_card(card_path: str) -> int:
-    """Take DRM ownership of connected displays on `card_path` and power them off. Returns count powered off."""
+def power_off_card(card_path: str) -> tuple[int, int]:
+    """Take DRM ownership of connected displays on `card_path` and power them off.
+
+    Returns (turned_off_count, failure_count).
+    """
     fd = os.open(card_path, os.O_RDWR)
     turned_off = 0
+    failures = 0
     try:
         crtcs, conns = get_resources(fd)
         if not crtcs:
-            return 0
+            return 0, 0
         for conn_id in conns:
             try:
                 status, mode0, enc_ids = get_connector_info(fd, conn_id)
@@ -167,29 +183,58 @@ def power_off_card(card_path: str) -> int:
                 power_off_connector(fd, conn_id, crtc_id, mode0)
                 turned_off += 1
             except (OSError, ValueError) as exc:
-                print(f"[headless-display-off] WARN: {card_path} conn {conn_id}: {exc}", file=sys.stderr)
+                failures += 1
+                print(f"[headless-display-off] ERROR: {card_path} conn {conn_id}: {exc}", file=sys.stderr)
         for crtc_id in crtcs:
             try:
                 disable_crtc(fd, crtc_id)
-            except OSError:
-                pass
+            except OSError as exc:
+                failures += 1
+                print(f"[headless-display-off] ERROR: {card_path} disable crtc {crtc_id}: {exc}", file=sys.stderr)
     finally:
         os.close(fd)
-    return turned_off
+    return turned_off, failures
 
 
-def main() -> int:
-    cards = sorted(glob.glob("/dev/dri/card[0-9]*"))
+def wait_for_drm_cards(wait_seconds: int) -> list[str]:
+    deadline = time.monotonic() + max(0, wait_seconds)
+    while True:
+        cards = sorted(glob.glob("/dev/dri/card[0-9]*"))
+        if cards or time.monotonic() >= deadline:
+            return cards
+        time.sleep(0.25)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Power off bootloader splash displays via DRM KMS.")
+    parser.add_argument(
+        "--wait-seconds",
+        type=int,
+        default=10,
+        help="Bounded wait for /dev/dri/card* device registration before assuming headless-only kernel",
+    )
+    args = parser.parse_args(argv)
+
+    cards = wait_for_drm_cards(args.wait_seconds)
     if not cards:
-        print("[headless-display-off] no /dev/dri/card* devices; nothing to power off")
+        print(f"[headless-display-off] no /dev/dri/card* devices after {args.wait_seconds}s; nothing to power off")
         return 0
-    total = 0
+
+    total_off = 0
+    total_failures = 0
     for card in cards:
         try:
-            total += power_off_card(card)
+            off, fail = power_off_card(card)
+            total_off += off
+            total_failures += fail
         except OSError as exc:
-            print(f"[headless-display-off] WARN: skipping {card}: {exc}", file=sys.stderr)
-    print(f"[headless-display-off] powered off {total} display connector(s)")
+            total_failures += 1
+            print(f"[headless-display-off] ERROR: failed on {card}: {exc}", file=sys.stderr)
+
+    print(f"[headless-display-off] powered off {total_off} display connector(s) across {len(cards)} card(s)")
+    if total_failures:
+        print(f"[headless-display-off] ERROR: {total_failures} DRM operation(s) failed", file=sys.stderr)
+        return 1
     return 0
 
 
