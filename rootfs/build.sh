@@ -136,11 +136,11 @@ mmdebstrap \
   --customize-hook="printf '%s:%s\n' '${DEFAULT_USER}' '${DEFAULT_PASS}' | chroot \"\$1\" chpasswd" \
   --customize-hook="printf '%s ALL=(ALL) NOPASSWD:ALL\n' '${DEFAULT_USER}' > \"\$1/etc/sudoers.d/90-headless-phone\" && chmod 0440 \"\$1/etc/sudoers.d/90-headless-phone\"" \
   --customize-hook="chroot \"\$1\" passwd -l root" \
-  --customize-hook="chmod 0755 \"\$1/usr/local/sbin/headless-firstboot.sh\" \"\$1/usr/local/sbin/headless-mark-boot-ok.py\" \"\$1/usr/local/sbin/headless-mount-vendor.py\" \"\$1/usr/local/sbin/headless-usb-role.sh\" \"\$1/usr/local/sbin/headless-charge-limit.sh\"" \
+  --customize-hook="chmod 0755 \"\$1/usr/local/sbin/headless-firstboot.sh\" \"\$1/usr/local/sbin/headless-mark-boot-ok.py\" \"\$1/usr/local/sbin/headless-mount-vendor.py\" \"\$1/usr/local/sbin/headless-display-off.py\" \"\$1/usr/local/sbin/headless-usb-role.sh\" \"\$1/usr/local/sbin/headless-charge-limit.sh\"" \
   --customize-hook="rm -f \"\$1/etc/ssh/ssh_host_\"*_key \"\$1/etc/ssh/ssh_host_\"*_key.pub" \
   --customize-hook="rm -f \"\$1/etc/machine-id\" \"\$1/var/lib/dbus/machine-id\" && : > \"\$1/etc/machine-id\"" \
   --customize-hook="install -d -m 0700 -o 0 -g 0 \"\$1/var/lib/cloud/seed/nocloud\"" \
-  --customize-hook="chroot \"\$1\" systemctl enable systemd-networkd.service systemd-resolved.service ssh.service avahi-daemon.service headless-firstboot.service headless-mount-vendor.service headless-mark-boot-ok.service headless-usb-role.service headless-charge-limit.service" \
+  --customize-hook="chroot \"\$1\" systemctl enable systemd-networkd.service systemd-resolved.service ssh.service avahi-daemon.service headless-firstboot.service headless-mount-vendor.service headless-display-off.service headless-mark-boot-ok.service headless-usb-role.service headless-charge-limit.service" \
   --customize-hook="chroot \"\$1\" systemctl mask systemd-backlight@.service" \
   --customize-hook="ln -sf /run/systemd/resolve/stub-resolv.conf \"\$1/etc/resolv.conf\"" \
   --customize-hook="test -L \"\$1/lib\" && chroot \"\$1\" test -e /lib/ld-linux-aarch64.so.1 && chroot \"\$1\" sh -c 'ls /lib/modules/*/modules.dep >/dev/null'" \
