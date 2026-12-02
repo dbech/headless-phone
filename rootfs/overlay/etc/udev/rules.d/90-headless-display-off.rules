@@ -1,2 +1,3 @@
-# Power off late-registering DRM display cards as soon as they appear (per-card stamp prevents re-flashing).
-ACTION=="add", SUBSYSTEM=="drm", KERNEL=="card[0-9]*", RUN+="/usr/bin/systemctl start --no-block headless-display-off.service"
+# Trigger a dedicated per-card systemd unit for every DRM card so late-arriving
+# display drivers get their own start job without polling or coalescing races.
+ACTION=="add", SUBSYSTEM=="drm", KERNEL=="card[0-9]*", TAG+="systemd", ENV{SYSTEMD_WANTS}+="headless-display-off@%k.service"

@@ -15,10 +15,8 @@ import ctypes
 import fcntl
 import glob
 import os
-import pathlib
 import struct
 import sys
-import time
 
 # Standard Linux uapi/drm/drm.h ioctl numbers (identical on arm64 and x86_64)
 DRM_IOCTL_MODE_GETRESOURCES = 0xC04064A0  # _IOWR('d', 0xA0, struct drm_mode_card_res [64])
@@ -33,7 +31,6 @@ DRM_IOCTL_MODE_DESTROY_DUMB = 0xC00464B4  # _IOWR('d', 0xB4, struct drm_mode_des
 DRM_MODE_CONNECTED = 1
 DRM_MODE_MODEINFO_SIZE = 68
 DRM_ENUM_MAX_RETRIES = 4
-DEFAULT_STATE_DIR = pathlib.Path("/run/headless-display-off")
 
 
 def get_resources(fd: int) -> tuple[list[int], list[int]]:
@@ -202,61 +199,28 @@ def power_off_card(card_path: str) -> tuple[int, int]:
     return turned_off, failures
 
 
-def wait_for_drm_cards(wait_seconds: int) -> list[str]:
-    deadline = time.monotonic() + max(0, wait_seconds)
-    while True:
-        cards = sorted(glob.glob("/dev/dri/card[0-9]*"))
-        if cards or time.monotonic() >= deadline:
-            return cards
-        time.sleep(0.25)
-
-
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Power off bootloader splash displays via DRM KMS.")
     parser.add_argument(
-        "--wait-seconds",
-        type=int,
-        default=10,
-        help="Bounded wait for /dev/dri/card* device registration before assuming headless-only kernel",
-    )
-    parser.add_argument(
-        "--state-dir",
-        type=pathlib.Path,
-        default=DEFAULT_STATE_DIR,
-        help="Per-boot runtime stamp directory so udev re-triggers skip already powered-off cards",
-    )
-    parser.add_argument(
-        "--force",
-        action="store_true",
-        help="Ignore per-boot runtime stamps and power off all cards again",
+        "--card",
+        action="append",
+        default=[],
+        help="Specific DRM card path(s) to power off (e.g. /dev/dri/card0); defaults to all /dev/dri/card[0-9]*",
     )
     args = parser.parse_args(argv)
 
-    cards = wait_for_drm_cards(args.wait_seconds)
+    cards = list(args.card) if args.card else sorted(glob.glob("/dev/dri/card[0-9]*"))
     if not cards:
-        print(f"[headless-display-off] no /dev/dri/card* devices after {args.wait_seconds}s; nothing to power off")
+        print("[headless-display-off] no /dev/dri/card* devices; nothing to power off")
         return 0
-
-    try:
-        args.state_dir.mkdir(parents=True, exist_ok=True)
-    except OSError:
-        pass
 
     total_off = 0
     total_failures = 0
     for card in cards:
-        stamp = args.state_dir / pathlib.Path(card).name
-        if not args.force and stamp.is_file():
-            continue
         try:
             off, fail = power_off_card(card)
             total_off += off
             total_failures += fail
-            if fail == 0:
-                try:
-                    stamp.write_text(f"{off}\n", encoding="utf-8")
-                except OSError:
-                    pass
         except OSError as exc:
             total_failures += 1
             print(f"[headless-display-off] ERROR: failed on {card}: {exc}", file=sys.stderr)
