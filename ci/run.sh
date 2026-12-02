@@ -19,6 +19,15 @@ CI_OUT="${CI_OUT:-${REPO_ROOT}/out/ci}"
 LOG_DIR="${CI_OUT}/logs"
 BUILD_OUT="${CI_OUT}/builds"
 DEV_OUT="${REPO_ROOT}/out/${DEVICE}"
+BUILD_WORKDIR="/tmp/headless-build"
+BUNDLE_STAGE="/tmp/headless-bundle"
+
+# Always reclaim the ~35 GiB Kleaf scratch tree before pod exit (success or failure)
+# so podGC-retained pods on ci-k3s never accumulate tens of GiB of container overlay disk.
+cleanup_ci_scratch() {
+  rm -rf "${BUILD_WORKDIR}" "${BUNDLE_STAGE}"
+}
+trap cleanup_ci_scratch EXIT
 
 mkdir -p "${LOG_DIR}" "${BUILD_OUT}"
 
@@ -88,8 +97,11 @@ echo "--- Step 2: kernel/build.sh ${DEVICE} ---"
 BUILD_MODE="${MODE}" \
 LTO_MODE="${LTO_MODE}" \
 OUT_DIR="${DEV_OUT}" \
-BUILD_WORKDIR="/tmp/headless-build" \
+BUILD_WORKDIR="${BUILD_WORKDIR}" \
   bash kernel/build.sh "${DEVICE}" 2>&1 | tee "${LOG_DIR}/kernel-build.log"
+
+# Reclaim ~35 GiB Kleaf scratch immediately once dist artifacts are staged under DEV_OUT.
+rm -rf "${BUILD_WORKDIR}"
 
 # ---------------------------------------------------------------------------
 # 3. Package matched Header v4 boot set (boot.img, vendor_boot.img, dtbo.img)
@@ -157,7 +169,6 @@ fi
 echo "--- Disk usage after build ---"
 df -h /tmp /workspace || true
 
-BUNDLE_STAGE="/tmp/headless-bundle"
 rm -rf "${BUNDLE_STAGE}"
 mkdir -p "${BUNDLE_STAGE}"
 cp -a "${DEV_OUT}/boot/." "${BUNDLE_STAGE}/"

@@ -15,7 +15,7 @@ spec:
     secondsAfterCompletion: 604800
   podGC:
     strategy: OnWorkflowCompletion
-    deleteDelayDuration: 24h
+    deleteDelayDuration: 15m
   arguments:
     parameters:
     - name: image
