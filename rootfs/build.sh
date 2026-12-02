@@ -34,7 +34,7 @@ source "${DEVICE_ENV}"
 
 OUT_DIR="${OUT_DIR:-${REPO_ROOT}/out/${DEVICE}}"
 ROOTFS_OUT="${OUT_DIR}/rootfs"
-STAGE_DIR="/tmp/headless-rootfs-${DEVICE}"
+STAGE_DIR=""
 ROOTFS_SIZE="${ROOTFS_SIZE:-2048M}"
 BOOTSTRAP_MODE="${BOOTSTRAP_MODE:-auto}"
 DEFAULT_USER="${DEFAULT_USER:-pixel}"
@@ -75,8 +75,11 @@ if [[ -z "${MODULES_TAR}" ]]; then
   exit 1
 fi
 
-rm -rf "${STAGE_DIR}" "${ROOTFS_OUT}"
-mkdir -p "${STAGE_DIR}" "${ROOTFS_OUT}"
+rm -rf "${ROOTFS_OUT}"
+mkdir -p "${ROOTFS_OUT}"
+STAGE_DIR="$(mktemp -d "/tmp/headless-rootfs-${DEVICE}-XXXXXX")"
+TMP_RAW_IMG="${ROOTFS_OUT}/.rootfs-${DEVICE}.ext4.tmp"
+trap 'rm -rf "${STAGE_DIR}" "${TMP_RAW_IMG}"' EXIT
 
 # Note: Debian trixie ships systemd-networkd inside systemd, and netplan.io renders
 # cloud-init v2 network-config (static IP + Wi-Fi) cleanly to networkd + wpa_supplicant.
@@ -155,8 +158,9 @@ if [[ "${BOOTSTRAP_MODE}" == "root" ]]; then
   mkdir -p "${STAGE_DIR}/tree"
   tar --numeric-owner -xf "${STAGE_DIR}/rootfs.tar" -C "${STAGE_DIR}/tree"
   test "$(stat -c '%u:%g' "${STAGE_DIR}/tree/home/${DEFAULT_USER}")" = '1000:1000'
-  truncate -s "${ROOTFS_SIZE}" "${RAW_IMG}"
-  mkfs.ext4 -q -F -L "${ROOTFS_LABEL}" -d "${STAGE_DIR}/tree" "${RAW_IMG}"
+  truncate -s "${ROOTFS_SIZE}" "${TMP_RAW_IMG}"
+  mkfs.ext4 -q -F -L "${ROOTFS_LABEL}" -d "${STAGE_DIR}/tree" "${TMP_RAW_IMG}"
+  mv -f "${TMP_RAW_IMG}" "${RAW_IMG}"
 else
   # Inside mmdebstrap --unshare-helper, namespace UID 0 maps to the first subuid
   # (not the invoking user), so create & clean the temporary tree inside /tmp
@@ -176,11 +180,11 @@ else
     cat "${PACK_TMP}/rootfs.ext4"
   ' _ "${DEFAULT_USER}" "${ROOTFS_SIZE}" "${ROOTFS_LABEL}" \
     < "${STAGE_DIR}/rootfs.tar" \
-    | dd of="${RAW_IMG}" bs=4M conv=sparse status=none
+    | dd of="${TMP_RAW_IMG}" bs=4M conv=sparse status=none
+  mv -f "${TMP_RAW_IMG}" "${RAW_IMG}"
 fi
 
 img2simg "${RAW_IMG}" "${SPARSE_IMG}"
-rm -rf "${STAGE_DIR}"
 
 echo "=== Rootfs build complete ==="
 ls -lh "${ROOTFS_OUT}"
