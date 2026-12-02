@@ -50,7 +50,10 @@ python3 -m py_compile \
   tools/triage.py \
   tools/mkconfig.py \
   tools/flash.py \
-  rootfs/overlay/usr/local/sbin/headless-mark-boot-ok.py
+  rootfs/overlay/usr/local/sbin/headless-mark-boot-ok.py \
+  rootfs/overlay/usr/local/sbin/headless-mount-vendor.py \
+  tests/test_mount_vendor.py
+python3 -m unittest discover -s tests -p 'test_*.py' -v
 
 PYTHONPATH="${REPO_ROOT}" python3 - <<'PY'
 from kernel.merge_fragment import merge_defconfig
