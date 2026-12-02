@@ -12,5 +12,7 @@
 *.network text eol=lf
 *.rules text eol=lf
 *.cfg text eol=lf
+*.boot text eol=lf
+*.patch text eol=lf
 Dockerfile text eol=lf
 initramfs/init text eol=lf

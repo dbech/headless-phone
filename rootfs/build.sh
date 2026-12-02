@@ -48,11 +48,11 @@ if [[ "${BOOTSTRAP_MODE}" == "auto" ]]; then
   fi
 fi
 
-# Preflight: verify real chroot capability (unshare userns or root) and arm64 exec.
+# Preflight: verify real chroot capability (mmdebstrap unshare helper or root) and arm64 exec.
 if [[ "${BOOTSTRAP_MODE}" == "unshare" ]]; then
-  if ! unshare --user --map-root-user --mount true 2>/dev/null; then
-    echo "ERROR: mmdebstrap --mode=unshare requires user/mount namespaces (blocked in this container)." >&2
-    echo "Run rootfs/build.sh on a host/worker with userns enabled or root privileges (BOOTSTRAP_MODE=root)." >&2
+  if ! mmdebstrap --unshare-helper -- true 2>/dev/null; then
+    echo "ERROR: mmdebstrap --mode=unshare requires user/mount namespaces with subordinate UID/GID maps." >&2
+    echo "Run rootfs/build.sh on a host/worker with userns + /etc/subuid configured, or as root (BOOTSTRAP_MODE=root)." >&2
     exit 1
   fi
 elif [[ "${BOOTSTRAP_MODE}" != "root" ]]; then
@@ -92,6 +92,7 @@ PACKAGES=(
   sudo
   openssh-server
   avahi-daemon
+  libnss-mdns
   cloud-init
   iproute2
   iputils-ping
@@ -123,7 +124,7 @@ mmdebstrap \
   --variant=minbase \
   --components="main,non-free-firmware" \
   --include="${PKG_CSV}" \
-  --customize-hook="tar -C '${REPO_ROOT}/rootfs/overlay' --exclude='__pycache__' --exclude='*.pyc' -cf - . | tar --keep-directory-symlink -C \"\$1\" -xf -" \
+  --customize-hook="set -eu; tar -C '${REPO_ROOT}/rootfs/overlay' --exclude='__pycache__' --exclude='*.pyc' -cf - . | tar --keep-directory-symlink --no-same-owner --no-same-permissions -C \"\$1\" -xf -; for d in \"\$1/etc/headless-phone\" \"\$1/etc/cloud/cloud.cfg.d\" \"\$1/etc/ssh/sshd_config.d\" \"\$1/etc/systemd\" \"\$1/etc/udev/rules.d\" \"\$1/etc/modules-load.d\"; do [ -d \"\$d\" ] && find \"\$d\" -type f -exec chmod 0644 {} +; done" \
   --customize-hook="mkdir -p \"\$1/etc/headless-phone\" && printf '%s\n' '${DEVICE}' > \"\$1/etc/headless-phone/device\" && printf 'BOOTCTRL_BACKEND=%s\nBOOT_DEVICE=%s\n' '${BOOTCTRL_BACKEND:-none}' '${BOOT_DEVICE:-}' > \"\$1/etc/headless-phone/bootctrl.conf\"" \
   --customize-hook="printf '%s\n' 'headless-phone' > \"\$1/etc/hostname\"" \
   --customize-hook="tar --keep-directory-symlink --zstd -xf '${MODULES_TAR}' -C \"\$1\"" \
@@ -136,6 +137,7 @@ mmdebstrap \
   --customize-hook="rm -f \"\$1/etc/machine-id\" \"\$1/var/lib/dbus/machine-id\" && : > \"\$1/etc/machine-id\"" \
   --customize-hook="install -d -m 0700 -o 0 -g 0 \"\$1/var/lib/cloud/seed/nocloud\"" \
   --customize-hook="chroot \"\$1\" systemctl enable systemd-networkd.service systemd-resolved.service ssh.service avahi-daemon.service headless-firstboot.service headless-mark-boot-ok.service headless-usb-role.service headless-charge-limit.service" \
+  --customize-hook="chroot \"\$1\" systemctl mask systemd-backlight@.service" \
   --customize-hook="ln -sf /run/systemd/resolve/stub-resolv.conf \"\$1/etc/resolv.conf\"" \
   --customize-hook="test -L \"\$1/lib\" && chroot \"\$1\" test -e /lib/ld-linux-aarch64.so.1 && chroot \"\$1\" sh -c 'ls /lib/modules/*/modules.dep >/dev/null'" \
   --customize-hook="test ! -s \"\$1/etc/machine-id\"" \
@@ -151,14 +153,15 @@ SPARSE_IMG="${ROOTFS_OUT}/userdata-${DEVICE}.simg"
 PACK_CMD="
   set -euo pipefail
   mkdir -p '${STAGE_DIR}/tree'
-  tar -xf '${STAGE_DIR}/rootfs.tar' -C '${STAGE_DIR}/tree'
+  tar --numeric-owner -xf '${STAGE_DIR}/rootfs.tar' -C '${STAGE_DIR}/tree'
+  test \"\$(stat -c '%u:%g' '${STAGE_DIR}/tree/home/${DEFAULT_USER}')\" = '1000:1000'
   truncate -s '${ROOTFS_SIZE}' '${RAW_IMG}'
   mkfs.ext4 -q -F -L '${ROOTFS_LABEL}' -d '${STAGE_DIR}/tree' '${RAW_IMG}'
 "
 if [[ "${BOOTSTRAP_MODE}" == "root" ]]; then
   bash -c "${PACK_CMD}"
 else
-  unshare --user --map-root-user -- bash -c "${PACK_CMD}"
+  mmdebstrap --unshare-helper -- bash -c "${PACK_CMD}"
 fi
 
 img2simg "${RAW_IMG}" "${SPARSE_IMG}"

@@ -113,9 +113,31 @@ fi
 echo "  kernel_pixel_6.1 SHA : $(git rev-parse HEAD)"
 echo "  common/ack SHA       : $(git -C common/ack rev-parse HEAD)"
 
-# Reset any previous fragment edits in common/ack so baseline/custom switches cleanly.
-git -C common/ack checkout -- arch/arm64/configs/gki_defconfig BUILD.bazel
+# Reset only build-managed paths in common/ack (defconfig, BUILD.bazel, and files touched
+# by kernel/patches/*.patch) so baseline/custom switches stay clean without discarding
+# unrelated local developer edits in a reused checkout.
+MANAGED_PATHS=("arch/arm64/configs/gki_defconfig" "BUILD.bazel")
+if [[ -d "${REPO_ROOT}/kernel/patches" ]]; then
+  while IFS= read -r patched_file; do
+    [[ -n "${patched_file}" ]] && MANAGED_PATHS+=("${patched_file}")
+  done < <(
+    for pf in "${REPO_ROOT}/kernel/patches"/*.patch; do
+      [[ -f "${pf}" ]] || continue
+      sed -n 's|^+++ b/||p' "${pf}"
+    done | sort -u
+  )
+fi
+git -C common/ack checkout -- "${MANAGED_PATHS[@]}"
 rm -f "${SRC_DIR}/common/ack/headless_defconfig"
+
+if [[ "${BUILD_MODE}" == "custom" && -d "${REPO_ROOT}/kernel/patches" ]]; then
+  for patch_file in "${REPO_ROOT}/kernel/patches"/*.patch; do
+    [[ -f "${patch_file}" ]] || continue
+    echo "--- Applying kernel patch: $(basename "${patch_file}") ---"
+    git -C "${SRC_DIR}/common/ack" apply --check "${patch_file}"
+    git -C "${SRC_DIR}/common/ack" apply "${patch_file}"
+  done
+fi
 
 BAZEL_ARGS=(
   "--lto=${LTO_MODE}"
