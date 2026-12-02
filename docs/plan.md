@@ -54,9 +54,9 @@ Goal: Separate "can we boot our own initramfs on `raven`?" from "did our Kconfig
 - [x] Pinned `kernel_pixel_6.1` + `kernel_common-6.1` (`17-qpr2`) in `kernel/VERSIONS.env`; verified matched Header v4 `boot.img` + `vendor_boot.img` + `dtbo.img` packaging via `initramfs/build.sh` (320 signed `.ko` modules, `79` boot modules in `dlkm` ramdisk).
 - [x] Applied `kernel/headless.fragment` (`systemd`, cgroups v2, OverlayFS, Docker namespaces, `iptables-nft`, IPv4+IPv6 NAT, `r8152`, `CONFIG_WATCHDOG_HANDLE_BOOT_ENABLED=y`) + `kernel/patches/0001-allow-standard-linux-inet-sockets.patch` (removes GrapheneOS's hardcoded `AID_INET=3003` socket gate).
 - [x] Verified live boot on `raven` slot `_b` in 13.5s to interactive BusyBox shell over USB CDC ACM (`0525:a4a7` -> `/dev/ttyGS0`): `79/79` requested boot modules (`95` loaded total, 0 signature/symbol failures), `/dev/watchdog0` keeping ABL's 180s watchdog alive indefinitely, UFS `sda1..27`/`sdd1` (`devinfo`) discovered by `PARTNAME`, programmatic fastboot reboot via `/dev/sda3` (`bootonce-bootloader\0`).
-- [ ] Fetch and boot CI build containing `0001-allow-standard-linux-inet-sockets.patch` + `CONFIG_IP6_NF_NAT`/`MASQUERADE` (waiting on `ci-k3s` VM recovery).
+- [x] Booted CI build `86779f9` on slot B with the matching signed modules. The build passed all 70 fragment checks, including IPv6 NAT and MASQUERADE. On Debian, UID 1000 without GID 3003 opened both IPv4 and IPv6 TCP sockets and fetched a Debian mirror over HTTPS.
 
-**Exit criteria:** MET (pending final `AID_INET` CI artifact pull).
+**Exit criteria:** MET on the Pixel 6 Pro.
 
 ---
 
@@ -68,7 +68,7 @@ Goal: Boot full Debian arm64 from `userdata`, connect to wired USB-C Ethernet / 
 - [x] Verified live cold boot on `raven` slot `_b` (~29s): online `resize2fs` expanded `/` to 109 GiB, unique `raven-<serial>` hostname, unique `/etc/machine-id` & SSH host keys, clean `pixel`/`headless` login (`1000:1000` `/home/pixel`), `PasswordAuthentication yes` default, `r8152` + `rtl8156b-2.fw` present, `headless-firstboot`/`ssh`/`systemd-networkd`/`systemd-resolved`/`headless-charge-limit`/`headless-mount-vendor` all active.
 - [x] Verified `tools/mkconfig.py` + `tools/flash.py` live on hardware: both default password-auth + custom `--hostname`/`--password`/`--ssh-key` NoCloud seed injection AND opt-in `--disable-password-auth` key-only override (`50-cloud-init.conf` -> `sshd -T` `passwordauthentication no`), plus clean unseeded fallback (`errors: []`).
 - [ ] **Wired & USB-C Rev A verification gate:**
-  - [ ] Verify live `usbc-switch` Rev A / RTL8156BG plug-in (both orientations), DHCP lease, `raven-<serial>.local` mDNS (once `AID_INET`-patched kernel boots `avahi-daemon`), and first-boot SSH login over wired Ethernet.
+  - [ ] Verify `usbc-switch` Rev A / RTL8156BG in both plug orientations, then confirm a wired DHCP lease, mDNS resolution and first-boot SSH over Ethernet.
   - [ ] Verify GS101 `devinfo` (`/dev/sdd1`) slot-success write (`headless-mark-boot-ok.py --backend devinfo`) and confirm `slot-successful:b`, `slot-retry-count:b`, `ap-ar-s`, and `ap-ar-ns` across 5+ consecutive reboots before flipping `BOOTCTRL_BACKEND="devinfo"`.
 
 ---
@@ -78,11 +78,13 @@ Goal: Boot full Debian arm64 from `userdata`, connect to wired USB-C Ethernet / 
 Goal: Meet every core Pi-replacement requirement and prove safe unattended 24/7 operation.
 
 - [x] **Wi-Fi (`bcmdhd4389`) on-device zero-blob mount & scan:** Implemented and live-verified `headless-mount-vendor.py` (AOSP `liblp` geometry+header+tables SHA-256 verification, backup fallback, block-level read-only `dm-linear` `/dev/mapper/headless-vendor` with `ro==1`, automatic `modprobe bcmdhd4389`). Verified automatic cold-boot `/vendor` mount, `wlan0` 2.4/5 GHz AP scan, and real Google factory OTP MAC (`permaddr`).
-- [ ] Verify WPA2/WPA3 association + SSH over Wi-Fi (including pre-boot NoCloud Wi-Fi seed).
+- [x] Verified WPA2-PSK and key-only SSH from a second LAN host on both 2.4 GHz (2462 MHz) and 5 GHz (5200 MHz). After a reboot, Debian used the saved Netplan profiles to rejoin 5 GHz, acquired a DHCPv4 lease, answered a multicast DNS query for its `.local` name and accepted SSH by that name.
+- [ ] Verify WPA3 association and first-boot Wi-Fi provisioning from a NoCloud seed on hardware.
 - [x] **Display shutoff & idle power reduction:** Measured ABL continuous splash burning ~780 mW on `VSYS_PWR_DISPLAY` via `s2mpg10/11-odpm`; implemented udev-triggered per-card `headless-display-off@.service` + `headless-display-off.py` (DRM KMS CRTC disable), verified live cutting `VSYS_PWR_DISPLAY` to `0 mW` and total idle draw 5x (`1.34 W -> 0.27 W`).
 - [x] **Battery charge-cap (`55%/70%`):** Implemented `headless-charge-limit.sh` (idempotent diff-only writes + bounded `ENODATA` retry), verified active on boot (`81% / Not charging` under `google,charger`).
 - [x] **Deep sleep (`mem`) & hardware watchdog:** Verified `PM: suspend entry (deep)` + `s2mpg10-rtc` alarm wake (`irq 194`, `suspend_stats success=1 fail=0`, clean USB reconnect) and `/dev/watchdog0` with `RuntimeWatchdogSec=30s` / `RebootWatchdogSec=2min`.
-- [ ] **Docker runtime validation (pinned `docker-ce`):** Install and exercise containers, cgroup v2 limits, BPF device filtering, seccomp, `iptables-nft` NAT, OverlayFS, and multi-container Compose once network + `AID_INET` kernel are live.
+- [x] **Docker runtime on the test phone.** Installed `docker-ce=5:29.10.1-1~debian.13~trixie` and ran the arm64 `hello-world` image with the OverlayFS snapshotter. A non-root BusyBox container had the requested CPU, memory and PID limits, seccomp filtering and HTTP egress through `iptables-nft` masquerading. The cgroup device filter denied access to `/dev/fuse` by default and allowed an explicit read grant. With Compose 5.8.1, a client container resolved a web service by name and fetched its test page.
+- [ ] Include the verified Docker package versions in the reproducible rootfs build.
 - [ ] **Qi + Rev A sustained load soak:** Measure net battery charge under sustained CPU + 2.5G Ethernet load + 48-hour soak test.
 - [ ] **CI rootfs builds:** Wire Phase 2 Debian arm64 rootfs artifact builds into Home CICD alongside kernel/boot builds.
 
