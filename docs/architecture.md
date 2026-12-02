@@ -123,7 +123,7 @@ Audited directly against `GrapheneOS/kernel_common-6.1` `arch/arm64/configs/gki_
 **Docker storage backend:** Pin the Docker Engine release in `rootfs/build.sh` and either explicitly configure `overlay2` or accept containerd's OverlayFS snapshotter (the default on fresh Docker Engine 29+ installations).
 
 **Kernel command line adjustments** (compared to stock `gs101` `BoardConfig-common.mk`):
-- **Retain until explicitly tested:** `androidboot.boot_devices=14700000.ufs`, `disable_dma32=on`, `swiotlb=noforce`, `at24.write_timeout=100`, `rcupdate.rcu_expedited=1`, `rcu_nocbs=all`, `rcutree.enable_rcu_lazy`, `earlycon=exynos4210,0x10A00000 console=ttySAC0,115200`.
+- **Retain until explicitly tested:** `androidboot.boot_devices=14700000.ufs` (in `bootconfig`), `disable_dma32=on`, `swiotlb=noforce`, `at24.write_timeout=100`, `rcupdate.rcu_expedited=1`, `rcu_nocbs=all`, `rcutree.enable_rcu_lazy`. Do **not** pass `earlycon=exynos4210,...` by default — stock `raven` keeps UART0 disabled (`fastboot oem uart disable`), so `earlycon` hangs `start_kernel()`. Only add `earlycon=exynos4210,mmio32,0x10A00000 console=ttySAC0,115200n8` when hardware UART is explicitly enabled via `fastboot oem uart enable`.
 - **Drop:** `cgroup.memory=nokmem` (breaks Docker kernel memory accounting).
 - **Add & verify:** `systemd.unified_cgroup_hierarchy=1` and `selinux=0` — verify effective `/proc/cmdline` and `/sys/kernel/security/lsm` on boot (some Android kernels ignore `selinux=0` unless `CONFIG_SECURITY_SELINUX_BOOTPARAM` is enabled).
 
@@ -144,13 +144,14 @@ Pixel 6 Pro uses **Android Boot Image Header v4** (`mkbootimg --header_version 4
 | `super` | ~7.95 GiB | **Preserved untouched** (contains stock `vendor` with firmware blobs and Android vendor libs for future `libhybris` camera/NPU support). Never overwritten by routine flashes. |
 | `userdata` | ~110+ GiB | **Debian arm64 rootfs** (`ext4`, `LABEL=headless-root`), flashed as a sparse image (`img2simg`) and expanded to fill the partition on first boot (`resize2fs`). Also holds the optional injected `cloud-init` NoCloud seed. |
 | `metadata` | 16 MiB | **Do not touch.** Android's GS101 fstab stores `userdata` metadata-encryption keys under `/metadata/vold/metadata_encryption`; overwriting it corrupts Android state. |
-| `misc` | 1 MiB | **Do not touch** — read by bootloader (BCB) for reboot reasons and A/B slot metadata. |
+| `misc` | 1 MiB | **Keep intact** — read by bootloader (BCB) for reboot commands (`bootonce-bootloader`); Tensor Pixels store A/B slot state in `devinfo`, not `misc`. |
+| `devinfo` | 4 MiB (LUN `sdd1`) | Google Tensor `devinfo_t` (`DEVI` v3.3+): stores A/B slot retry counters and flags (`active`, `successful`, `unbootable`, `fastboot_ok`) at offset `0x30`/`0x34`. |
 
 **Critical initramfs detail:** BusyBox + `devtmpfs` does **not** automatically create Android's `/dev/block/by-name/*` symlinks. Our initramfs `init` script must scan `/sys/block/*/uevent` (or run `mdev`/udev rules) matching `PARTNAME=userdata` / `PARTNAME=super` (or filesystem `LABEL=headless-root`) to locate partitions deterministically.
 
 **Critical A/B & rollback caveats:**
 - **A/B protects boot images only — `userdata` is shared.** Flashing Debian to `userdata` wipes Android's user data, so returning to stock Android requires a factory restore/wipe (Google factory image). Both slots should hold rollback-compatible bootloaders, with one slot kept as a known-good boot set during kernel iteration.
-- **Slot-success marking is mandatory.** Pixel A/B bootloaders decrement the active slot's retry counter on every boot until userspace marks the slot successful (Android's `update_engine` / `bootctl`). Without this, Debian will exhaust retries after a few reboots and the bootloader will automatically roll back to the other slot. Debian must run a small boot-confirmation systemd service (once networking + SSH are up) that marks the active slot successful via the A/B boot-control metadata / `misc` BCB interface (matching AOSP `boot_control` logic), tested explicitly across repeated cold reboots.
+- **Slot-success marking is mandatory (opt-in after bootloader verification).** Pixel A/B bootloaders decrement the active slot's retry counter on every boot until userspace marks the slot successful (Android's `update_engine` / `bootctl`). Without this, Debian will exhaust retries after a few reboots and the bootloader will automatically roll back to the other slot. On Google Tensor (`gs101+`), verified live on `raven`, A/B slot metadata lives in `PARTNAME=devinfo` (`devinfo_t` v3.15 at offset `0x30`/`0x34`), whereas legacy AOSP devices use `misc` BCB. `headless-mark-boot-ok.py` supports both backends with strict guards and defaults to `BOOTCTRL_BACKEND=none` until bootloader rollback/anti-rollback behavior is confirmed on hardware.
 
 ---
 
@@ -201,7 +202,7 @@ First-boot usability is a hard requirement: a user must be able to flash an imag
 - **Battery swelling protection:** A systemd service configures `google-battery.ko` / `google-charger.ko` sysfs limits on boot to cap charge around **60–70%**. Must test behavior across reboot, dead-battery recovery, charger removal/reattach, and service failure (fail safe so the phone doesn't refuse to boot or overcharge).
 - **Sleep states & frequency scaling:** Load `exynos-acme.ko` (cpufreq), `exynos-cpupm.ko` / `exynos-cpuhp.ko` / `exynos-pm.ko`, `gs_acpm.ko`, `exynos-pd*.ko`, `gs_thermal.ko`, and `gs101_spmic_thermal.ko`. Keep automatic suspend **disabled** until link recovery (`r8152` / `bcmdhd4389`) and wake behavior (RTC `rtc-s2mpg10.ko` / network wake) are verified.
 - **Power telemetry & watchdog:** Expose per-rail power telemetry via `s2mpg10-powermeter.ko`, `s2mpg11-powermeter.ko`, and `odpm-whi.ko`. Wire `s3c2410_wdt.ko` to systemd (`RuntimeWatchdogSec=30s`) so a wedged headless node auto-reboots.
-- **Serial debug during bring-up:** `earlycon=exynos4210,0x10A00000 console=ttySAC0,115200` (and `google_ccd.ko` / Pixel UART cable if needed) plus `pstore`/ramoops (`dss.ko`) to recover panic logs after a reboot with no screen.
+- **Serial debug during bring-up:** USB configfs `cdc_acm` (`0525:a4a7` -> `/dev/ttyGS0`) works on any stock USB-C cable with no hardware adapter; opt-in hardware UART (`fastboot oem uart enable` + `earlycon=exynos4210,mmio32,0x10A00000 console=ttySAC0,115200n8`) and `pstore`/ramoops (`dss.ko`) remain available for early-kernel panic triage. Note that `s3c2410_wdt.ko` must load in Stage 1 so `CONFIG_WATCHDOG_HANDLE_BOOT_ENABLED` keeps ABL's ~180s hardware watchdog petted.
 
 ---
 

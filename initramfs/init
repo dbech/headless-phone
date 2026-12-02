@@ -14,17 +14,30 @@ set -u
 export PATH="/sbin:/bin:/usr/sbin:/usr/bin"
 
 log() {
+    echo "[headless-init] $*" >> /run/headless-init.log 2>/dev/null || true
     echo "[headless-init] $*" > /dev/kmsg 2>/dev/null || echo "[headless-init] $*"
 }
 
 mount_early_fs() {
-    mkdir -p /proc /sys /dev /run /mnt/root /sys/kernel/config
+    mkdir -p /proc /sys /dev /run /mnt/root
     mount -t proc proc /proc
     mount -t sysfs sysfs /sys
-    mount -t devtmpfs devtmpfs /dev || mount -t tmpfs tmpfs /dev
+    if [ ! -c /dev/null ]; then
+        mount -t devtmpfs devtmpfs /dev 2>/dev/null || mount -t tmpfs tmpfs /dev
+    fi
+    # Fallback device nodes when running on a baseline GKI kernel without CONFIG_DEVTMPFS.
+    [ -c /dev/null ]    || mknod -m 0666 /dev/null c 1 3
+    [ -c /dev/zero ]    || mknod -m 0666 /dev/zero c 1 5
+    [ -c /dev/kmsg ]    || mknod -m 0644 /dev/kmsg c 1 11
+    [ -c /dev/console ] || mknod -m 0600 /dev/console c 5 1
+    [ -c /dev/tty ]     || mknod -m 0666 /dev/tty c 5 0
+    [ -c /dev/ptmx ]    || mknod -m 0666 /dev/ptmx c 5 2
     mkdir -p /dev/pts /dev/shm
     mount -t devpts devpts /dev/pts
     mount -t tmpfs tmpfs /run
+    if [ -d /sys/fs/pstore ]; then
+        mount -t pstore pstore /sys/fs/pstore 2>/dev/null || true
+    fi
 }
 
 parse_cmdline() {
@@ -45,13 +58,21 @@ load_boot_modules() {
     fi
     KVER="$(uname -r)"
     log "loading boot modules for $KVER"
+    ok_cnt=0
+    fail_cnt=0
     while IFS= read -r mod || [ -n "$mod" ]; do
         case "$mod" in
             ""|\#*) continue ;;
         esac
         modname="$(basename "$mod" .ko)"
-        modprobe "$modname" 2>/dev/kmsg || log "warn: modprobe $modname failed"
+        if modprobe "$modname" 2>>/run/headless-init.log; then
+            ok_cnt=$((ok_cnt + 1))
+        else
+            fail_cnt=$((fail_cnt + 1))
+            log "warn: modprobe $modname failed"
+        fi
     done < /lib/modules/modules.boot
+    log "boot modules finished: ok=$ok_cnt failed=$fail_cnt"
 }
 
 find_part_by_name() {
@@ -60,9 +81,16 @@ find_part_by_name() {
         [ -r "$uev" ] || continue
         if grep -Fqx "PARTNAME=${target}" "$uev" 2>/dev/null; then
             devname="$(awk -F= '$1=="DEVNAME"{print $2}' "$uev")"
-            if [ -n "$devname" ] && [ -b "/dev/$devname" ]; then
-                echo "/dev/$devname"
-                return 0
+            if [ -n "$devname" ]; then
+                if [ ! -b "/dev/$devname" ]; then
+                    maj="$(awk -F= '$1=="MAJOR"{print $2}' "$uev")"
+                    min="$(awk -F= '$1=="MINOR"{print $2}' "$uev")"
+                    [ -n "$maj" ] && [ -n "$min" ] && mknod -m 0600 "/dev/$devname" b "$maj" "$min" 2>/dev/null || true
+                fi
+                if [ -b "/dev/$devname" ]; then
+                    echo "/dev/$devname"
+                    return 0
+                fi
             fi
         fi
     done
@@ -81,8 +109,8 @@ wait_for_partition() {
 }
 
 setup_usb_acm_gadget() {
-    if ! mountpoint -q /sys/kernel/config 2>/dev/null; then
-        if ! mount -t configfs none /sys/kernel/config 2>/dev/kmsg; then
+    if [ ! -d /sys/kernel/config/usb_gadget ]; then
+        if ! mount -t configfs none /sys/kernel/config 2>>/run/headless-init.log; then
             log "ERROR: failed to mount configfs"
             return 1
         fi
@@ -94,23 +122,37 @@ setup_usb_acm_gadget() {
     fi
 
     G="/sys/kernel/config/usb_gadget/headless"
-    if ! mkdir -p "$G" "$G/strings/0x409" "$G/configs/c.1/strings/0x409" "$G/functions/acm.usb0"; then
-        log "ERROR: failed to create configfs gadget directories"
-        return 1
+    # Create configfs gadget directories one level at a time (avoid mkdir -p EPERM on default groups).
+    if [ ! -d "$G" ]; then
+        mkdir "$G" 2>>/run/headless-init.log || { log "ERROR: mkdir $G failed"; return 1; }
     fi
+    for d in "$G/strings/0x409" "$G/configs/c.1" "$G/configs/c.1/strings/0x409" "$G/functions/acm.usb0"; do
+        if [ ! -d "$d" ]; then
+            mkdir "$d" 2>>/run/headless-init.log || { log "ERROR: mkdir $d failed"; return 1; }
+        fi
+    done
 
-    echo 0x18d1 > "$G/idVendor" || return 1
-    echo 0x4ee7 > "$G/idProduct" || return 1
+    # Standard Linux-USB CDC ACM serial gadget IDs (avoids Windows ADB driver collision on 18d1:4ee7).
+    echo 0x0525 > "$G/idVendor" || return 1
+    echo 0xa4a7 > "$G/idProduct" || return 1
+    echo 0x0200 > "$G/bcdUSB" || return 1
+    echo 0x0510 > "$G/bcdDevice" || return 1
+    echo 0x02 > "$G/bDeviceClass" || return 1
+    echo 0x00 > "$G/bDeviceSubClass" || return 1
+    echo 0x00 > "$G/bDeviceProtocol" || return 1
     echo "headless-phone" > "$G/strings/0x409/manufacturer" || return 1
-    echo "headless-initramfs" > "$G/strings/0x409/product" || return 1
+    echo "headless-initramfs-serial" > "$G/strings/0x409/product" || return 1
     echo "0001" > "$G/strings/0x409/serialnumber" || return 1
     echo "CDC ACM" > "$G/configs/c.1/strings/0x409/configuration" || return 1
-    ln -sf "$G/functions/acm.usb0" "$G/configs/c.1/" || return 1
+    echo 500 > "$G/configs/c.1/MaxPower" || return 1
+    if [ ! -e "$G/configs/c.1/acm.usb0" ]; then
+        ln -s "$G/functions/acm.usb0" "$G/configs/c.1/acm.usb0" 2>>/run/headless-init.log || { log "ERROR: symlink acm.usb0 failed"; return 1; }
+    fi
 
-    # Wait up to 5s for a UDC (e.g. dwc3-exynos-usb) to register.
+    # Wait up to 20s for a UDC (e.g. 11110000.dwc3 after phy + tcpci extcon probe) to register.
     UDC=""
     i=0
-    while [ "$i" -lt 50 ]; do
+    while [ "$i" -lt 200 ]; do
         UDC="$(ls /sys/class/udc 2>/dev/null | head -n 1)"
         [ -n "$UDC" ] && break
         i=$((i + 1))
@@ -118,46 +160,73 @@ setup_usb_acm_gadget() {
     done
 
     if [ -z "$UDC" ]; then
-        log "ERROR: no UDC found under /sys/class/udc after 5s"
+        log "ERROR: no UDC found under /sys/class/udc after 20s"
         return 1
     fi
 
-    if ! echo "$UDC" > "$G/UDC" 2>/dev/kmsg; then
+    if ! echo "$UDC" > "$G/UDC" 2>>/run/headless-init.log; then
         log "ERROR: failed to bind USB ACM gadget to UDC $UDC"
         return 1
     fi
     log "bound USB ACM gadget to UDC $UDC"
 
-    # Wait up to 5s for /dev/ttyGS0 to appear.
+    # On GS101 dwc3-exynos, tcpci_max77759 may have already fired EXTCON_USB=1 before
+    # $G/UDC was bound (making dwc3_otg_start_gadget time out waiting for gadget_driver).
+    # Writing high-speed to force_speed toggles dwc3_exynos_device_event(0 -> 1) cleanly
+    # while gadget_driver is bound, forcing D+ pull-up and clean USB 2.0 HS enumeration.
+    if [ -w /sys/devices/platform/11110000.usb/usb_data_enabled ]; then
+        echo 1 > /sys/devices/platform/11110000.usb/usb_data_enabled 2>/dev/null || true
+    fi
+    if [ -w /sys/devices/platform/11110000.usb/force_speed ]; then
+        echo high-speed > /sys/devices/platform/11110000.usb/force_speed 2>/dev/null || true
+    fi
+    if [ -w /sys/class/typec/port0/device/update_sdp_enum_timeout ]; then
+        echo 0x1 > /sys/class/typec/port0/device/update_sdp_enum_timeout 2>/dev/null || true
+    fi
+
+    # Wait up to 5s for ttyGS0 (create node from sysfs if running without devtmpfs).
     j=0
     while [ "$j" -lt 50 ]; do
-        [ -c /dev/ttyGS0 ] && return 0
+        if [ ! -c /dev/ttyGS0 ] && [ -r /sys/class/tty/ttyGS0/dev ]; then
+            IFS=: read -r maj min < /sys/class/tty/ttyGS0/dev
+            [ -n "${maj:-}" ] && [ -n "${min:-}" ] && mknod -m 0600 /dev/ttyGS0 c "$maj" "$min" 2>/dev/null || true
+        fi
+        [ -c /dev/ttyGS0 ] && break
         j=$((j + 1))
         sleep 0.1
     done
 
-    log "ERROR: UDC bound to $UDC, but /dev/ttyGS0 never appeared"
-    return 1
+    if [ ! -c /dev/ttyGS0 ]; then
+        log "ERROR: UDC bound to $UDC, but /dev/ttyGS0 never appeared"
+        return 1
+    fi
+    sleep 1
+    return 0
 }
 
 start_usb_acm_shell() {
+    export PS1='headless-initramfs# '
     log "starting USB configfs cdc_acm recovery shell"
     if setup_usb_acm_gadget; then
         log "spawning interactive shell on /dev/ttyGS0"
         (
             while true; do
-                setsid cttyhack /bin/busybox sh </dev/ttyGS0 >/dev/ttyGS0 2>&1
+                stty -F /dev/ttyGS0 115200 cs8 -cstopb -parenb clocal cread -ixon -ixoff 2>/dev/null || true
+                setsid -c /bin/busybox sh -i </dev/ttyGS0 >/dev/ttyGS0 2>&1
                 sleep 1
             done
         ) &
+        # Keep PID 1 alive (never exit -> kernel panic).
+        while true; do
+            sleep 60
+        done
     else
-        log "warn: USB ACM recovery unavailable; falling back to console only"
+        log "warn: USB ACM recovery unavailable; falling back to /dev/console shell"
+        while true; do
+            setsid -c /bin/busybox sh -i </dev/console >/dev/console 2>&1 || sleep 5
+            sleep 1
+        done
     fi
-
-    while true; do
-        setsid cttyhack /bin/busybox sh
-        sleep 1
-    done
 }
 
 mount_early_fs
@@ -187,10 +256,17 @@ if [ ! -x /mnt/root/sbin/init ]; then
 fi
 
 log "switching root to Debian /sbin/init"
-mount --move /dev /mnt/root/dev
-mount --move /proc /mnt/root/proc
-mount --move /sys /mnt/root/sys
-mount --move /run /mnt/root/run
+if ! (mount --move /dev /mnt/root/dev \
+      && mount --move /proc /mnt/root/proc \
+      && mount --move /sys /mnt/root/sys \
+      && mount --move /run /mnt/root/run); then
+    log "ERROR: failed to move virtual filesystems into /mnt/root; restoring mounts for recovery"
+    mount -t proc proc /proc 2>/dev/null || true
+    mount -t sysfs sysfs /sys 2>/dev/null || true
+    mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
+    mount -t tmpfs tmpfs /run 2>/dev/null || true
+    start_usb_acm_shell
+fi
 
 exec /bin/busybox switch_root /mnt/root /sbin/init
 log "FATAL: switch_root failed"

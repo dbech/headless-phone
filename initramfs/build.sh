@@ -72,34 +72,36 @@ echo "=== Packaging matched boot set for ${DEVICE} (kver=${KVER}, shell=${SHELL_
 # ---------------------------------------------------------------------------
 GEN="${STAGE_DIR}/generic"
 mkdir -p "${GEN}/bin" "${GEN}/sbin" "${GEN}/proc" "${GEN}/sys" "${GEN}/dev" "${GEN}/run" "${GEN}/mnt/root"
+chmod 0755 "${GEN}" "${GEN}/bin" "${GEN}/sbin" "${GEN}/proc" "${GEN}/sys" "${GEN}/dev" "${GEN}/run" "${GEN}/mnt" "${GEN}/mnt/root"
 cp "${BUSYBOX_ARM64}" "${GEN}/bin/busybox"
 chmod 0755 "${GEN}/bin/busybox"
 
 APPLETS=(
-  sh ash mount umount mountpoint mkdir rmdir ls cat echo grep egrep awk sed sleep
+  sh ash mount umount mkdir rmdir ls cat echo grep egrep awk sed sleep
   modprobe insmod rmmod lsmod depmod switch_root dmesg uname basename dirname
-  head tail ln rm cp mv chmod chown mknod ps kill reboot poweroff sync blkid
+  head tail ln rm cp mv chmod chown mknod ps kill reboot poweroff sync
   find wc cut tr ip ifconfig udhcpc vi less clear env id pwd readlink stat
   touch true false test "[" "[[" xargs sort uniq tee setsid cttyhack getty
+  stty dd hexdump od printf
 )
 for app in "${APPLETS[@]}"; do
   ln -sf /bin/busybox "${GEN}/bin/${app}"
 done
-for sapp in modprobe insmod rmmod lsmod depmod switch_root mount umount reboot poweroff ip ifconfig udhcpc blkid getty; do
+for sapp in modprobe insmod rmmod lsmod depmod switch_root mount umount reboot poweroff ip ifconfig udhcpc getty; do
   ln -sf /bin/busybox "${GEN}/sbin/${sapp}"
 done
 
 cp "${REPO_ROOT}/initramfs/init" "${GEN}/init"
 chmod 0755 "${GEN}/init"
 
-# Build rootfs cpio and append a rootless newc entry for /dev/console (c 5 1)
-# so PID 1 inherits valid console descriptors before devtmpfs mounts.
+# Build a single clean newc CPIO archive and splice /dev/console (c 5 1) before TRAILER!!!
+# (no intermediate TRAILER!!! and normalized 0755 directory permissions).
 (
   cd "${GEN}"
-  find . -print0 | LC_ALL=C sort -z | cpio --null -o -H newc --owner 0:0 --quiet
+  find . -mindepth 1 -printf '%P\0' | LC_ALL=C sort -z | cpio --null -o -H newc --owner 0:0 --quiet
 ) > "${STAGE_DIR}/generic_files.cpio"
 
-python3 - "${STAGE_DIR}/dev_console.cpio" <<'PY'
+python3 - "${STAGE_DIR}/generic_files.cpio" "${STAGE_DIR}/generic.cpio" <<'PY'
 import sys, pathlib
 
 def newc_entry(name: str, mode: int, rdev_major: int = 0, rdev_minor: int = 0, ino: int = 1) -> bytes:
@@ -113,18 +115,29 @@ def newc_entry(name: str, mode: int, rdev_major: int = 0, rdev_minor: int = 0, i
     pad = (4 - (len(raw) % 4)) % 4
     return raw + (b"\x00" * pad)
 
-out = pathlib.Path(sys.argv[1])
-# S_IFDIR | 0755 = 0o040755, S_IFCHR | 0600 = 0o020600
-data = (
-    newc_entry("dev", 0o040755, 0, 0, ino=100001)
-    + newc_entry("dev/console", 0o020600, 5, 1, ino=100002)
-    + newc_entry("TRAILER!!!", 0, 0, 0, ino=0)
-)
-out.write_bytes(data)
+src = pathlib.Path(sys.argv[1]).read_bytes()
+# Locate TRAILER!!! header in newc stream and splice dev/console right before it.
+pos = 0
+trailer_pos = None
+while pos + 110 <= len(src) and src[pos:pos+6] == b"070701":
+    filesize = int(src[pos+54:pos+62], 16)
+    namesize = int(src[pos+94:pos+102], 16)
+    name = src[pos+110:pos+110+namesize-1].decode("ascii", errors="replace")
+    if name == "TRAILER!!!":
+        trailer_pos = pos
+        break
+    nhdr = (110 + namesize + 3) & ~3
+    nfile = (filesize + 3) & ~3
+    pos = pos + nhdr + nfile
+
+if trailer_pos is None:
+    raise SystemExit("ERROR: TRAILER!!! not found in generic_files.cpio")
+
+dev_console = newc_entry("dev/console", 0o020600, 5, 1, ino=999999)
+pathlib.Path(sys.argv[2]).write_bytes(src[:trailer_pos] + dev_console + src[trailer_pos:])
 PY
 
-cat "${STAGE_DIR}/dev_console.cpio" "${STAGE_DIR}/generic_files.cpio" \
-  | lz4 -l -12 --favor-decSpeed -c > "${STAGE_DIR}/generic_ramdisk.cpio.lz4"
+lz4 -l -12 --favor-decSpeed -c "${STAGE_DIR}/generic.cpio" > "${STAGE_DIR}/generic_ramdisk.cpio.lz4"
 
 # ---------------------------------------------------------------------------
 # 2. Full module tree + depmod dependency resolution
@@ -249,10 +262,33 @@ if echo "${VEN_DEPMOD_ERR}" | grep -qi "needs unknown symbol"; then
   exit 1
 fi
 
+chmod 0755 "${VEN}" "${VEN}/lib" "${VEN}/lib/modules" "${VEN_MOD_DIR}"
 (
   cd "${VEN}"
-  find . -print0 | LC_ALL=C sort -z | cpio --null -o -H newc --owner 0:0 --quiet
-) | lz4 -l -12 --favor-decSpeed -c > "${STAGE_DIR}/vendor_ramdisk.cpio.lz4"
+  find . -mindepth 1 -printf '%P\0' | LC_ALL=C sort -z | cpio --null -o -H newc --owner 0:0 --quiet
+) | lz4 -l -12 --favor-decSpeed -c > "${STAGE_DIR}/vendor_dlkm_ramdisk.cpio.lz4"
+
+# Minimal platform ramdisk fragment (vendor_ramdisk00, type=platform) matching stock
+# Header v4 two-fragment vendor_boot layout (platform + dlkm), zero-padded to 16 bytes
+# (with >=4 trailing zero bytes so kernel unlz4 cleanly exits between fragments).
+PLAT="${STAGE_DIR}/platform"
+mkdir -p "${PLAT}/first_stage_ramdisk"
+chmod 0755 "${PLAT}" "${PLAT}/first_stage_ramdisk"
+(
+  cd "${PLAT}"
+  find . -mindepth 1 -printf '%P\0' | LC_ALL=C sort -z | cpio --null -o -H newc --owner 0:0 --quiet
+) | lz4 -l -12 --favor-decSpeed -c > "${STAGE_DIR}/vendor_plat_ramdisk.cpio.lz4"
+
+python3 - "${STAGE_DIR}/vendor_plat_ramdisk.cpio.lz4" "${STAGE_DIR}/vendor_dlkm_ramdisk.cpio.lz4" <<'PY'
+import pathlib, sys
+for arg in sys.argv[1:]:
+    p = pathlib.Path(arg)
+    data = p.read_bytes()
+    pad = (16 - (len(data) % 16)) % 16
+    if pad < 4:
+        pad += 16
+    p.write_bytes(data + (b"\x00" * pad))
+PY
 
 # ---------------------------------------------------------------------------
 # 4. Concatenate DTBs + prepare cmdline & bootconfig
@@ -315,7 +351,10 @@ python3 "${MKBOOTIMG}" \
   --vendor_bootconfig "${BOOTCONFIG_FILE}" \
   --ramdisk_type platform \
   --ramdisk_name "" \
-  --vendor_ramdisk_fragment "${STAGE_DIR}/vendor_ramdisk.cpio.lz4" \
+  --vendor_ramdisk_fragment "${STAGE_DIR}/vendor_plat_ramdisk.cpio.lz4" \
+  --ramdisk_type dlkm \
+  --ramdisk_name "dlkm" \
+  --vendor_ramdisk_fragment "${STAGE_DIR}/vendor_dlkm_ramdisk.cpio.lz4" \
   --vendor_boot "${BOOT_OUT}/vendor_boot.img"
 
 cp "${KERNEL_DIR}/${DTBO_FILE}" "${BOOT_OUT}/dtbo.img"

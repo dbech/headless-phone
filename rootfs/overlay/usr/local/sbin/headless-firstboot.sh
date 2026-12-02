@@ -33,13 +33,7 @@ if [[ ! -f "${HOST_STAMP}" ]]; then
     SERIAL=""
     for src in /proc/cmdline /proc/bootconfig; do
       [[ -r "${src}" ]] || continue
-      for arg in $(tr '\n' ' ' < "${src}"); do
-        arg="${arg%\"}"
-        arg="${arg#\"}"
-        case "${arg}" in
-          androidboot.serialno=*) SERIAL="${arg#androidboot.serialno=}"; SERIAL="${SERIAL%\"}" ;;
-        esac
-      done
+      SERIAL="$(sed -nE 's/.*androidboot\.serialno[[:space:]]*=[[:space:]]*"?([A-Za-z0-9_-]+)"?.*/\1/p' "${src}" | head -n 1 || true)"
       [[ -n "${SERIAL}" ]] && break
     done
     if [[ -z "${SERIAL}" && -r /sys/firmware/devicetree/base/serial-number ]]; then
