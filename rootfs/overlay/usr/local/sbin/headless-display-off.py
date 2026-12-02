@@ -15,6 +15,7 @@ import ctypes
 import fcntl
 import glob
 import os
+import pathlib
 import struct
 import sys
 import time
@@ -32,6 +33,7 @@ DRM_IOCTL_MODE_DESTROY_DUMB = 0xC00464B4  # _IOWR('d', 0xB4, struct drm_mode_des
 DRM_MODE_CONNECTED = 1
 DRM_MODE_MODEINFO_SIZE = 68
 DRM_ENUM_MAX_RETRIES = 4
+DEFAULT_STATE_DIR = pathlib.Path("/run/headless-display-off")
 
 
 def get_resources(fd: int) -> tuple[list[int], list[int]]:
@@ -165,32 +167,36 @@ def power_off_connector(fd: int, conn_id: int, crtc_id: int, mode0: bytes) -> No
 def power_off_card(card_path: str) -> tuple[int, int]:
     """Take DRM ownership of connected displays on `card_path` and power them off.
 
+    Leaves cards without any connected display connectors untouched (benign).
     Returns (turned_off_count, failure_count).
     """
     fd = os.open(card_path, os.O_RDWR)
     turned_off = 0
     failures = 0
+    eligible = 0
     try:
         crtcs, conns = get_resources(fd)
-        if not crtcs:
+        if not crtcs or not conns:
             return 0, 0
         for conn_id in conns:
             try:
                 status, mode0, enc_ids = get_connector_info(fd, conn_id)
                 if status != DRM_MODE_CONNECTED or mode0 is None:
                     continue
+                eligible += 1
                 crtc_id = pick_crtc_for_encoders(fd, crtcs, enc_ids)
                 power_off_connector(fd, conn_id, crtc_id, mode0)
                 turned_off += 1
             except (OSError, ValueError) as exc:
                 failures += 1
                 print(f"[headless-display-off] ERROR: {card_path} conn {conn_id}: {exc}", file=sys.stderr)
-        for crtc_id in crtcs:
-            try:
-                disable_crtc(fd, crtc_id)
-            except OSError as exc:
-                failures += 1
-                print(f"[headless-display-off] ERROR: {card_path} disable crtc {crtc_id}: {exc}", file=sys.stderr)
+        if eligible > 0:
+            for crtc_id in crtcs:
+                try:
+                    disable_crtc(fd, crtc_id)
+                except OSError as exc:
+                    failures += 1
+                    print(f"[headless-display-off] ERROR: {card_path} disable crtc {crtc_id}: {exc}", file=sys.stderr)
     finally:
         os.close(fd)
     return turned_off, failures
@@ -213,6 +219,17 @@ def main(argv: list[str] | None = None) -> int:
         default=10,
         help="Bounded wait for /dev/dri/card* device registration before assuming headless-only kernel",
     )
+    parser.add_argument(
+        "--state-dir",
+        type=pathlib.Path,
+        default=DEFAULT_STATE_DIR,
+        help="Per-boot runtime stamp directory so udev re-triggers skip already powered-off cards",
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Ignore per-boot runtime stamps and power off all cards again",
+    )
     args = parser.parse_args(argv)
 
     cards = wait_for_drm_cards(args.wait_seconds)
@@ -220,13 +237,26 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[headless-display-off] no /dev/dri/card* devices after {args.wait_seconds}s; nothing to power off")
         return 0
 
+    try:
+        args.state_dir.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
+
     total_off = 0
     total_failures = 0
     for card in cards:
+        stamp = args.state_dir / pathlib.Path(card).name
+        if not args.force and stamp.is_file():
+            continue
         try:
             off, fail = power_off_card(card)
             total_off += off
             total_failures += fail
+            if fail == 0:
+                try:
+                    stamp.write_text(f"{off}\n", encoding="utf-8")
+                except OSError:
+                    pass
         except OSError as exc:
             total_failures += 1
             print(f"[headless-display-off] ERROR: failed on {card}: {exc}", file=sys.stderr)

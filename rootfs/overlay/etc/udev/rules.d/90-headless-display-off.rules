@@ -1,0 +1,2 @@
+# Power off late-registering DRM display cards as soon as they appear (per-card stamp prevents re-flashing).
+ACTION=="add", SUBSYSTEM=="drm", KERNEL=="card[0-9]*", RUN+="/usr/bin/systemctl start --no-block headless-display-off.service"
