@@ -50,7 +50,7 @@ fi
 
 # Preflight: verify real chroot capability (mmdebstrap unshare helper or root) and arm64 exec.
 if [[ "${BOOTSTRAP_MODE}" == "unshare" ]]; then
-  if ! mmdebstrap --unshare-helper -- true 2>/dev/null; then
+  if ! mmdebstrap --unshare-helper true 2>/dev/null; then
     echo "ERROR: mmdebstrap --mode=unshare requires user/mount namespaces with subordinate UID/GID maps." >&2
     echo "Run rootfs/build.sh on a host/worker with userns + /etc/subuid configured, or as root (BOOTSTRAP_MODE=root)." >&2
     exit 1
@@ -151,18 +151,32 @@ echo "=== Building ext4 + Android sparse userdata images (${ROOTFS_SIZE}) ==="
 RAW_IMG="${ROOTFS_OUT}/rootfs-${DEVICE}.ext4"
 SPARSE_IMG="${ROOTFS_OUT}/userdata-${DEVICE}.simg"
 
-PACK_CMD="
-  set -euo pipefail
-  mkdir -p '${STAGE_DIR}/tree'
-  tar --numeric-owner -xf '${STAGE_DIR}/rootfs.tar' -C '${STAGE_DIR}/tree'
-  test \"\$(stat -c '%u:%g' '${STAGE_DIR}/tree/home/${DEFAULT_USER}')\" = '1000:1000'
-  truncate -s '${ROOTFS_SIZE}' '${RAW_IMG}'
-  mkfs.ext4 -q -F -L '${ROOTFS_LABEL}' -d '${STAGE_DIR}/tree' '${RAW_IMG}'
-"
 if [[ "${BOOTSTRAP_MODE}" == "root" ]]; then
-  bash -c "${PACK_CMD}"
+  mkdir -p "${STAGE_DIR}/tree"
+  tar --numeric-owner -xf "${STAGE_DIR}/rootfs.tar" -C "${STAGE_DIR}/tree"
+  test "$(stat -c '%u:%g' "${STAGE_DIR}/tree/home/${DEFAULT_USER}")" = '1000:1000'
+  truncate -s "${ROOTFS_SIZE}" "${RAW_IMG}"
+  mkfs.ext4 -q -F -L "${ROOTFS_LABEL}" -d "${STAGE_DIR}/tree" "${RAW_IMG}"
 else
-  mmdebstrap --unshare-helper -- bash -c "${PACK_CMD}"
+  # Inside mmdebstrap --unshare-helper, namespace UID 0 maps to the first subuid
+  # (not the invoking user), so create & clean the temporary tree inside /tmp
+  # within the namespace, stream rootfs.tar in via stdin, and stream the ext4
+  # image out via stdout so RAW_IMG stays owned by the invoking user.
+  mmdebstrap --unshare-helper bash -c '
+    set -euo pipefail
+    PACK_TMP="$(mktemp -d /tmp/headless-pack-XXXXXX)"
+    trap "rm -rf \"${PACK_TMP}\"" EXIT
+    mkdir -p "${PACK_TMP}/tree"
+    # User namespaces cannot mknod device nodes; initramfs mounts devtmpfs over /dev.
+    tar --numeric-owner --exclude="./dev/*" -xf - -C "${PACK_TMP}/tree" >&2
+    mkdir -p "${PACK_TMP}/tree/dev"
+    test "$(stat -c "%u:%g" "${PACK_TMP}/tree/home/$1")" = "1000:1000"
+    truncate -s "$2" "${PACK_TMP}/rootfs.ext4"
+    mkfs.ext4 -q -F -L "$3" -d "${PACK_TMP}/tree" "${PACK_TMP}/rootfs.ext4" >&2
+    cat "${PACK_TMP}/rootfs.ext4"
+  ' _ "${DEFAULT_USER}" "${ROOTFS_SIZE}" "${ROOTFS_LABEL}" \
+    < "${STAGE_DIR}/rootfs.tar" \
+    | dd of="${RAW_IMG}" bs=4M conv=sparse status=none
 fi
 
 img2simg "${RAW_IMG}" "${SPARSE_IMG}"
