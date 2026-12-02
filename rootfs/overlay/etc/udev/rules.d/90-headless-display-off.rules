@@ -1,3 +1,4 @@
-# Trigger a dedicated per-card systemd unit for every DRM card so late-arriving
-# display drivers get their own start job without polling or coalescing races.
-ACTION=="add", SUBSYSTEM=="drm", KERNEL=="card[0-9]*", TAG+="systemd", ENV{SYSTEMD_WANTS}+="headless-display-off@%k.service"
+# Trigger a dedicated per-card systemd unit for every DRM card char device
+# (ENV{DEVTYPE}=="drm_minor" excludes connector sysfs nodes like card0-DSI-1).
+# Match add|change so systemd keeps TAG+="systemd" across DRM hotplug change events.
+ACTION=="add|change", SUBSYSTEM=="drm", ENV{DEVTYPE}=="drm_minor", KERNEL=="card[0-9]*", TAG+="systemd", ENV{SYSTEMD_WANTS}+="headless-display-off@%k.service"

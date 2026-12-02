@@ -54,6 +54,10 @@ for f in \
   bash -n "${f}"
 done
 sh -n initramfs/init
+for env_file in devices/*/device.env; do
+  bash -c 'set -euo pipefail; source "$1"' _ "${env_file}"
+  bash -c 'set -euo pipefail; source "$1"; source "$2"' _ kernel/VERSIONS.env "${env_file}"
+done
 python3 -m py_compile \
   kernel/merge_fragment.py \
   tools/triage.py \
@@ -62,10 +66,12 @@ python3 -m py_compile \
   rootfs/overlay/usr/local/sbin/headless-mark-boot-ok.py \
   rootfs/overlay/usr/local/sbin/headless-mount-vendor.py \
   rootfs/overlay/usr/local/sbin/headless-display-off.py \
+  rootfs/overlay/usr/local/sbin/headless-power-metrics.py \
   tests/test_mount_vendor.py \
   tests/test_mark_boot_ok.py \
   tests/test_mkconfig.py \
-  tests/test_display_off.py
+  tests/test_display_off.py \
+  tests/test_power_metrics.py
 python3 -m unittest discover -s tests -p 'test_*.py' -v
 
 PYTHONPATH="${REPO_ROOT}" python3 - <<'PY'

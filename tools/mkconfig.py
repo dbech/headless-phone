@@ -77,7 +77,6 @@ def build_seed(cfg: dict) -> dict[str, str]:
     meta_data = "\n".join(meta_lines) + "\n"
 
     # user-data (cloud-config)
-    # Only reference groups guaranteed to exist in the base Debian rootfs (docker is added in Phase 3).
     ud: list[str] = ["#cloud-config"]
     if hostname:
         ud.append(f"hostname: {yaml_scalar(str(hostname))}")
@@ -103,7 +102,11 @@ def build_seed(cfg: dict) -> dict[str, str]:
         ud.append(f"      password: {yaml_scalar(str(password))}")
         ud.append("      type: text")
 
-    runcmd: list[str] = []
+    runcmd: list[str] = [
+        # Grant docker group only when Docker is actually installed in the image
+        # (consistent across INSTALL_DOCKER=1 and INSTALL_DOCKER=0 rootfs builds).
+        f"if getent group docker >/dev/null; then usermod -aG docker {username}; fi",
+    ]
     # If the operator creates a different admin username, lock the factory default account
     # so the default password does not remain active alongside the new account.
     if username != FACTORY_USER:

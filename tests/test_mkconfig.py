@@ -53,6 +53,8 @@ class TestMkConfig(unittest.TestCase):
     def test_non_default_user_locks_factory_pixel_account(self) -> None:
         files = mkconfig.build_seed({"user": "ops", "ssh_authorized_keys": [SAMPLE_KEY]})
         self.assertIn('name: "ops"', files["user-data"])
+        self.assertIn("groups: [sudo, dialout, plugdev]", files["user-data"])
+        self.assertIn('"if getent group docker >/dev/null; then usermod -aG docker ops; fi"', files["user-data"])
         self.assertIn('"passwd -l pixel"', files["user-data"])
 
 

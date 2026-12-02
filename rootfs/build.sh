@@ -39,6 +39,7 @@ ROOTFS_SIZE="${ROOTFS_SIZE:-2048M}"
 BOOTSTRAP_MODE="${BOOTSTRAP_MODE:-auto}"
 DEFAULT_USER="${DEFAULT_USER:-pixel}"
 DEFAULT_PASS="${DEFAULT_PASS:-headless}"
+INSTALL_DOCKER="${INSTALL_DOCKER:-1}"
 
 if [[ "${BOOTSTRAP_MODE}" == "auto" ]]; then
   if [[ "$(id -u)" -eq 0 ]]; then
@@ -79,7 +80,8 @@ rm -rf "${ROOTFS_OUT}"
 mkdir -p "${ROOTFS_OUT}"
 STAGE_DIR="$(mktemp -d "/tmp/headless-rootfs-${DEVICE}-XXXXXX")"
 TMP_RAW_IMG="${ROOTFS_OUT}/.rootfs-${DEVICE}.ext4.tmp"
-trap 'rm -rf "${STAGE_DIR}" "${TMP_RAW_IMG}"' EXIT
+TMP_DOCKER_KEY=""
+trap 'rm -rf "${STAGE_DIR}" "${TMP_RAW_IMG}" "${TMP_DOCKER_KEY}"' EXIT
 
 # Note: Debian trixie ships systemd-networkd inside systemd, and netplan.io renders
 # cloud-init v2 network-config (static IP + Wi-Fi) cleanly to networkd + wpa_supplicant.
@@ -119,9 +121,42 @@ PACKAGES=(
   vim-tiny
 )
 
+EXTRA_MIRRORS=()
+DOCKER_HOOKS=()
+USER_GROUPS="sudo,dialout,plugdev"
+ENABLE_SERVICES="systemd-networkd.service systemd-resolved.service ssh.service avahi-daemon.service headless-firstboot.service headless-mount-vendor.service headless-mark-boot-ok.service headless-usb-role.service headless-charge-limit.service"
+
+if [[ "${INSTALL_DOCKER}" == "1" ]]; then
+  # Keep public GPG key outside 0700 STAGE_DIR so mmdebstrap's unshared apt/hooks can read it.
+  TMP_DOCKER_KEY="$(mktemp /tmp/headless-docker-key-XXXXXX.asc)"
+  curl -fsSL --retry 3 "${DOCKER_GPG_URL}" -o "${TMP_DOCKER_KEY}"
+  GOT_DOCKER_SHA="$(sha256sum "${TMP_DOCKER_KEY}" | awk '{print $1}')"
+  if [[ "${GOT_DOCKER_SHA}" != "${DOCKER_GPG_SHA256}" ]]; then
+    echo "ERROR: Docker GPG key SHA-256 mismatch (got ${GOT_DOCKER_SHA}, expected ${DOCKER_GPG_SHA256})" >&2
+    exit 1
+  fi
+  chmod 0644 "${TMP_DOCKER_KEY}"
+
+  PACKAGES+=(
+    "docker-ce=${DOCKER_CE_VERSION}"
+    "docker-ce-cli=${DOCKER_CE_CLI_VERSION}"
+    "containerd.io=${CONTAINERD_IO_VERSION}"
+    "docker-buildx-plugin=${DOCKER_BUILDX_VERSION}"
+    "docker-compose-plugin=${DOCKER_COMPOSE_VERSION}"
+  )
+  EXTRA_MIRRORS+=("deb [signed-by=${TMP_DOCKER_KEY} arch=arm64] ${DOCKER_APT_REPO} ${DEBIAN_SUITE} stable")
+  ENABLE_SERVICES="${ENABLE_SERVICES} containerd.service docker.service"
+  DOCKER_HOOKS+=(
+    --customize-hook="chroot \"\$1\" sh -c 'getent group docker >/dev/null || groupadd -r docker; usermod -aG docker \"${DEFAULT_USER}\"'"
+    --customize-hook="install -d -m 0755 \"\$1/etc/apt/keyrings\" && install -m 0644 '${TMP_DOCKER_KEY}' \"\$1/etc/apt/keyrings/docker.asc\""
+    --customize-hook="printf 'deb [signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] %s %s main non-free-firmware\n' '${DEBIAN_MIRROR}' '${DEBIAN_SUITE}' > \"\$1/etc/apt/sources.list\" && printf 'Types: deb\nURIs: %s\nSuites: %s\nComponents: stable\nArchitectures: arm64\nSigned-By: /etc/apt/keyrings/docker.asc\n' '${DOCKER_APT_REPO}' '${DEBIAN_SUITE}' > \"\$1/etc/apt/sources.list.d/docker.sources\" && chmod 0644 \"\$1/etc/apt/sources.list\" \"\$1/etc/apt/sources.list.d/docker.sources\""
+    --customize-hook="test \"\$(chroot \"\$1\" dpkg-query -W -f='\${Version}' docker-ce)\" = '${DOCKER_CE_VERSION}'"
+  )
+fi
+
 PKG_CSV="$(IFS=,; echo "${PACKAGES[*]}")"
 
-echo "=== Bootstrapping Debian ${DEBIAN_SUITE} (arm64, mode=${BOOTSTRAP_MODE}) for ${DEVICE} ==="
+echo "=== Bootstrapping Debian ${DEBIAN_SUITE} (arm64, mode=${BOOTSTRAP_MODE}, docker=${INSTALL_DOCKER}) for ${DEVICE} ==="
 mmdebstrap \
   --mode="${BOOTSTRAP_MODE}" \
   --architectures=arm64 \
@@ -132,23 +167,25 @@ mmdebstrap \
   --customize-hook="mkdir -p \"\$1/etc/headless-phone\" && printf '%s\n' '${DEVICE}' > \"\$1/etc/headless-phone/device\" && printf 'BOOTCTRL_BACKEND=%s\nBOOT_DEVICE=%s\nBOOTCTRL_ALLOW_BOOTLOADERS=%s\n' '${BOOTCTRL_BACKEND:-none}' '${BOOT_DEVICE:-}' '${BOOTCTRL_ALLOW_BOOTLOADERS:-}' > \"\$1/etc/headless-phone/bootctrl.conf\" && printf 'WIFI_MODULE=%s\n' '${WIFI_MODULE:-}' > \"\$1/etc/headless-phone/vendor.conf\"" \
   --customize-hook="printf '%s\n' 'headless-phone' > \"\$1/etc/hostname\"" \
   --customize-hook="tar --keep-directory-symlink --zstd -xf '${MODULES_TAR}' -C \"\$1\"" \
-  --customize-hook="chroot \"\$1\" sh -c 'getent group plugdev >/dev/null || groupadd -r plugdev; useradd -m -s /bin/bash -G sudo,dialout,plugdev \"${DEFAULT_USER}\"'" \
+  --customize-hook="chroot \"\$1\" sh -c 'getent group plugdev >/dev/null || groupadd -r plugdev; useradd -m -s /bin/bash -G ${USER_GROUPS} \"${DEFAULT_USER}\"'" \
   --customize-hook="printf '%s:%s\n' '${DEFAULT_USER}' '${DEFAULT_PASS}' | chroot \"\$1\" chpasswd" \
   --customize-hook="printf '%s ALL=(ALL) NOPASSWD:ALL\n' '${DEFAULT_USER}' > \"\$1/etc/sudoers.d/90-headless-phone\" && chmod 0440 \"\$1/etc/sudoers.d/90-headless-phone\"" \
   --customize-hook="chroot \"\$1\" passwd -l root" \
-  --customize-hook="chmod 0755 \"\$1/usr/local/sbin/headless-firstboot.sh\" \"\$1/usr/local/sbin/headless-mark-boot-ok.py\" \"\$1/usr/local/sbin/headless-mount-vendor.py\" \"\$1/usr/local/sbin/headless-display-off.py\" \"\$1/usr/local/sbin/headless-usb-role.sh\" \"\$1/usr/local/sbin/headless-charge-limit.sh\"" \
+  --customize-hook="chmod 0755 \"\$1/usr/local/sbin/headless-firstboot.sh\" \"\$1/usr/local/sbin/headless-mark-boot-ok.py\" \"\$1/usr/local/sbin/headless-mount-vendor.py\" \"\$1/usr/local/sbin/headless-display-off.py\" \"\$1/usr/local/sbin/headless-power-metrics.py\" \"\$1/usr/local/sbin/headless-usb-role.sh\" \"\$1/usr/local/sbin/headless-charge-limit.sh\"" \
   --customize-hook="rm -f \"\$1/etc/ssh/ssh_host_\"*_key \"\$1/etc/ssh/ssh_host_\"*_key.pub" \
   --customize-hook="rm -f \"\$1/etc/machine-id\" \"\$1/var/lib/dbus/machine-id\" && : > \"\$1/etc/machine-id\"" \
   --customize-hook="install -d -m 0700 -o 0 -g 0 \"\$1/var/lib/cloud/seed/nocloud\"" \
-  --customize-hook="chroot \"\$1\" systemctl enable systemd-networkd.service systemd-resolved.service ssh.service avahi-daemon.service headless-firstboot.service headless-mount-vendor.service headless-mark-boot-ok.service headless-usb-role.service headless-charge-limit.service" \
+  --customize-hook="chroot \"\$1\" systemctl enable ${ENABLE_SERVICES}" \
   --customize-hook="chroot \"\$1\" systemctl mask systemd-backlight@.service" \
   --customize-hook="ln -sf /run/systemd/resolve/stub-resolv.conf \"\$1/etc/resolv.conf\"" \
+  "${DOCKER_HOOKS[@]}" \
   --customize-hook="test -L \"\$1/lib\" && chroot \"\$1\" test -e /lib/ld-linux-aarch64.so.1 && chroot \"\$1\" sh -c 'ls /lib/modules/*/modules.dep >/dev/null'" \
   --customize-hook="test ! -s \"\$1/etc/machine-id\"" \
   --customize-hook="test \"\$(readlink \"\$1/etc/resolv.conf\")\" = /run/systemd/resolve/stub-resolv.conf" \
   "${DEBIAN_SUITE}" \
   "${STAGE_DIR}/rootfs.tar" \
-  "${DEBIAN_MIRROR}"
+  "${DEBIAN_MIRROR}" \
+  "${EXTRA_MIRRORS[@]}"
 
 echo "=== Building ext4 + Android sparse userdata images (${ROOTFS_SIZE}) ==="
 RAW_IMG="${ROOTFS_OUT}/rootfs-${DEVICE}.ext4"

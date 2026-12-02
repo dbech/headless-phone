@@ -78,14 +78,13 @@ Goal: Boot full Debian arm64 from `userdata`, connect to wired USB-C Ethernet / 
 Goal: Meet every core Pi-replacement requirement and prove safe unattended 24/7 operation.
 
 - [x] **Wi-Fi (`bcmdhd4389`) on-device zero-blob mount & scan:** Implemented and live-verified `headless-mount-vendor.py` (AOSP `liblp` geometry+header+tables SHA-256 verification, backup fallback, block-level read-only `dm-linear` `/dev/mapper/headless-vendor` with `ro==1`, automatic `modprobe bcmdhd4389`). Verified automatic cold-boot `/vendor` mount, `wlan0` 2.4/5 GHz AP scan, and real Google factory OTP MAC (`permaddr`).
-- [x] Verified WPA2-PSK and key-only SSH from a second LAN host on both 2.4 GHz (2462 MHz) and 5 GHz (5200 MHz). After a reboot, Debian used the saved Netplan profiles to rejoin 5 GHz, acquired a DHCPv4 lease, answered a multicast DNS query for its `.local` name and accepted SSH by that name.
-- [ ] Verify WPA3 association and first-boot Wi-Fi provisioning from a NoCloud seed on hardware.
-- [x] **Display shutoff & idle power reduction:** Measured ABL continuous splash burning ~780 mW on `VSYS_PWR_DISPLAY` via `s2mpg10/11-odpm`; implemented udev-triggered per-card `headless-display-off@.service` + `headless-display-off.py` (DRM KMS CRTC disable), verified live cutting `VSYS_PWR_DISPLAY` to `0 mW` and total idle draw 5x (`1.34 W -> 0.27 W`).
-- [x] **Battery charge-cap (`55%/70%`):** Implemented `headless-charge-limit.sh` (idempotent diff-only writes + bounded `ENODATA` retry), verified active on boot (`81% / Not charging` under `google,charger`).
+- [x] Verified WPA2-PSK and key-only SSH from a second LAN host on both 2.4 GHz (2462 MHz) and 5 GHz (5200 MHz), plus **zero-touch first-boot Wi-Fi provisioning from a flash-time NoCloud seed** (`tools/flash.py --wifi-ssid --wifi-psk --ssh-key --disable-password-auth`): fresh slot `_b` cold boot reached `graphical.target` in 14.7s, mounted `/vendor` ro, joined 5 GHz (`1200.5 MBit/s` Wi-Fi 6), answered mDNS (`<hostname>.local`), verified key-only SSH, and marked `devinfo` slot `_b` `successful=1` automatically with 0 failed units.
+- [ ] Verify WPA3 association on hardware (when a WPA3 AP is available).
+- [x] **Display shutoff & idle power reduction:** Measured ABL continuous splash burning ~780 mW on `VSYS_PWR_DISPLAY` via `s2mpg10/11-odpm`; implemented udev-triggered per-card `headless-display-off@.service` (`ACTION=="add|change"`, `ENV{DEVTYPE}=="drm_minor"`) + `headless-display-off.py` (DRM KMS CRTC disable), verified across cold boots cutting `VSYS_PWR_DISPLAY` to `0.00 mW` and total idle draw 5x (`1.34 W -> 0.22–0.27 W`).
+- [x] **Battery charge-cap (`55%/70%`):** Implemented `headless-charge-limit.sh` (idempotent diff-only writes + bounded `ENODATA` retry), verified active on boot (`71% / Not charging` under `google,charger`).
 - [x] **Deep sleep (`mem`) & hardware watchdog:** Verified `PM: suspend entry (deep)` + `s2mpg10-rtc` alarm wake (`irq 194`, `suspend_stats success=1 fail=0`, clean USB reconnect) and `/dev/watchdog0` with `RuntimeWatchdogSec=30s` / `RebootWatchdogSec=2min`.
-- [x] **Docker runtime on the test phone.** Installed `docker-ce=5:29.10.1-1~debian.13~trixie` and ran the arm64 `hello-world` image with the OverlayFS snapshotter. A non-root BusyBox container had the requested CPU, memory and PID limits, seccomp filtering and HTTP egress through `iptables-nft` masquerading. The cgroup device filter denied access to `/dev/fuse` by default and allowed an explicit read grant. With Compose 5.8.1, a client container resolved a web service by name and fetched its test page.
-- [ ] Include the verified Docker package versions in the reproducible rootfs build.
-- [ ] **Qi + Rev A sustained load soak:** Measure net battery charge under sustained CPU + 2.5G Ethernet load + 48-hour soak test.
+- [x] **Docker runtime baked into reproducible rootfs & verified on hardware:** Pinned `docker-ce=5:29.10.1-1~debian.13~trixie`, `containerd.io=2.4.2-4~debian.13~trixie`, `docker-buildx-plugin=0.39.1-1~debian.13~trixie`, `docker-compose-plugin=5.8.1-1~debian.13~trixie`, and SHA-256-verified Docker APT GPG key in `kernel/VERSIONS.env` + `rootfs/build.sh` (`INSTALL_DOCKER=1`). Rebuilt rootlessly (`mmdebstrap --mode=unshare`, `731 MiB` sparse `userdata-raven.simg`, `e2fsck -fn` clean) and verified live on fresh cold boot: unprivileged `pixel` (`docker` group) runs `docker run --rm hello-world` (`overlayfs` + cgroup v2) and `docker compose version` (`v5.8.1`) out of the box; cgroup limits, seccomp, `iptables-nft` NAT, BPF device deny/allow, and Compose DNS all verified.
+- [ ] **Qi + Rev A sustained load soak:** Measure net battery charge under sustained CPU + 2.5G Ethernet load + 48-hour soak test (short 8-core Docker CPU load benchmark measured `5.69 W` across sampled ODPM rails, `BIG` 92 °C; net battery charge under sustained CPU + Ethernet load still to be measured).
 - [ ] **CI rootfs builds:** Wire Phase 2 Debian arm64 rootfs artifact builds into Home CICD alongside kernel/boot builds.
 
 ---
@@ -96,13 +95,15 @@ Tackled incrementally after Phase 3 is stable, starting with one discovery test 
 
 - [x] **Initial Linux node & telemetry discovery verified on Debian 13 (`raven`):**
   - `s2mpg10-odpm` + `s2mpg11-odpm` (`/sys/bus/iio/devices/iio:device{0,1}/energy_value`) live with 16 per-rail energy counters (CPU Big/Mid/Little, TPU, Modem, DRAM, GPU, AoC, Display).
-  - Direct device nodes live on Debian: `/dev/abrolhos` (Edge TPU), `/dev/aoc`, 28 `/dev/lwis-*` camera/ISP/OIS/actuator nodes (including `gn1`, `imx586`, `imx386`, `imx663`), and `/dev/video6..12` codecs.
-- [ ] **Direct-from-Linux subsystems (lowest friction):**
-  - Expose ODPM power rails (`odpm-whi`) as Prometheus `node_exporter` textfile metrics.
-  - Laser ToF (`stmvl53l1.ko`) and UWB (`dw3000.ko` / `mcps802154`) probe/read tests.
-  - Hardware video codecs (`exynos_mfc.ko`, `bigwave.ko`) via V4L2/FFmpeg test.
-- [ ] **Android-HAL subsystems (Cameras `lwis.ko`, Tensor Edge TPU `abrolhos.ko`, AoC `aoc_core.ko`):**
-  - Evaluate minimal Android vendor container (`libhybris` / `/dev/binderfs`) reusing read-only `/vendor` to expose cameras (RTSP/MJPEG) and Tensor Edge TPU cleanly to Debian/Docker workloads.
+  - Direct device nodes live on Debian: `/dev/abrolhos` (Edge TPU), `/dev/mali0` (Mali-G78 MP20), `/dev/aoc`, 28 `/dev/lwis-*` camera/ISP/OIS/actuator nodes (including `gn1`, `imx586`, `imx386`, `imx663`), and `/dev/video6..12` codecs.
+- [x] **Direct-from-Linux subsystems (initial probes & tooling verified on `raven`):**
+  - **ODPM power-rail exporter (`headless-power-metrics.py`):** Reads all 16 `s2mpg10/11-odpm` rails + battery telemetry, prints mW summary or writes atomic Prometheus `node_exporter` textfile metrics (`--prom-file`). Measured **216–225 mW** idle ODPM vs **5.69 W** under 8-core Docker CPU load (`BIG` 3.26 W, `MID` 1.45 W, `LITTLE` 0.70 W).
+  - **Hardware video & JPEG codecs (`exynos_mfc`, `exynos-jpeg`):** `/dev/video6` (MFC decoder: H.264/HEVC/VP8/VP9/AV1) and `/dev/video7` (MFC encoder: H.264/HEVC/VP8/VP9) load `/vendor/firmware/mfc_fw.bin` cleanly on pure Debian; `/dev/video12` (`1c700000.smfc`) encoded a valid JFIF JPEG in **1.72 ms** via V4L2 M2M.
+  - **AoC DSP & Qorvo DW3000 UWB:** Triggering `/sys/devices/platform/19000000.aoc/force_reload` after `/vendor` mounts loads `/vendor/firmware/aoc.bin` (69 services, drops AoC idle draw `25.6 mW -> 8.6 mW`), probes `aoc_gpiochip`, binds `dw3000` (`deca0314`), and registers `/sys/class/ieee802154/phy0` + `wpan0`.
+  - **Laser ToF (`stmvl53l1` `1-0029`):** Probed, failed with `Unable to get vio regulator` / `-ENXIO` — depends on camera PMIC rail (`7-0075` / LWIS power-up).
+- [ ] **Phase 4 follow-ups:**
+  - End-to-end FFmpeg V4L2 M2M H.264/HEVC hardware transcode test and UWB `wpan0` ranging/suspend-resume validation.
+  - Evaluate minimal Android vendor container (`libhybris` / `/dev/binderfs`) reusing read-only `/vendor` to expose cameras (`lwis.ko` RTSP/MJPEG), ToF (`stmvl53l1`), and Tensor Edge TPU (`abrolhos.ko`) cleanly to Debian/Docker workloads.
 
 ---
 

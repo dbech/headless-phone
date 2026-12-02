@@ -17,12 +17,15 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 DEVICE="${1:-raven}"
 DEVICE_ENV="${REPO_ROOT}/devices/${DEVICE}/device.env"
+VERSIONS_ENV="${REPO_ROOT}/kernel/VERSIONS.env"
 
 if [[ ! -f "${DEVICE_ENV}" ]]; then
   echo "ERROR: unknown device '${DEVICE}' (missing ${DEVICE_ENV})" >&2
   exit 1
 fi
 
+# shellcheck source=/dev/null
+source "${VERSIONS_ENV}"
 # shellcheck source=/dev/null
 source "${DEVICE_ENV}"
 
