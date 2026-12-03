@@ -337,6 +337,32 @@ class TestHeadlessMountVendorLifecycle(unittest.TestCase):
                 self.assertFalse(hmv.mount_vendor(sup, mp, "_a"))
             self.assertEqual([c[:2] for c in cmds], [["dmsetup", "create"], ["dmsetup", "remove"]])
 
+    def test_resolve_vendor_modules_deduplicates_and_falls_back(self) -> None:
+        self.assertEqual(
+            hmv.resolve_vendor_modules(
+                {"WIFI_MODULE": "bcmdhd4389", "VENDOR_MODULES": "bcmdhd4389 aoc_core, aoc_usb_driver aoc_core"}
+            ),
+            ["bcmdhd4389", "aoc_core", "aoc_usb_driver"],
+        )
+        self.assertEqual(
+            hmv.resolve_vendor_modules({"WIFI_MODULE": "bcmdhd4389", "VENDOR_MODULES": ""}),
+            ["bcmdhd4389"],
+        )
+        self.assertEqual(hmv.resolve_vendor_modules({}), [])
+
+    def test_missing_super_fails_when_vendor_modules_configured_and_skips_when_empty(self) -> None:
+        with (
+            mock.patch.object(hmv, "read_config", return_value={"BOOT_DEVICE": "14700000.ufs", "WIFI_MODULE": "bcmdhd4389", "VENDOR_MODULES": "bcmdhd4389 aoc_core"}),
+            mock.patch.object(hmv, "wait_for_super_device", return_value=None),
+        ):
+            self.assertEqual(hmv.main(["--wait-seconds", "0"]), 1)
+
+        with (
+            mock.patch.object(hmv, "read_config", return_value={"BOOT_DEVICE": "", "WIFI_MODULE": "", "VENDOR_MODULES": ""}),
+            mock.patch.object(hmv, "wait_for_super_device", return_value=None),
+        ):
+            self.assertEqual(hmv.main(["--wait-seconds", "0"]), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

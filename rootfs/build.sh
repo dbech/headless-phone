@@ -101,6 +101,8 @@ PACKAGES=(
   cloud-init
   iproute2
   iputils-ping
+  ethtool
+  usbutils
   nftables
   iptables
   ca-certificates
@@ -123,8 +125,22 @@ PACKAGES=(
 
 EXTRA_MIRRORS=()
 DOCKER_HOOKS=()
+MODPROBE_HOOKS=()
 USER_GROUPS="sudo,dialout,plugdev"
 ENABLE_SERVICES="systemd-networkd.service systemd-resolved.service ssh.service avahi-daemon.service headless-firstboot.service headless-mount-vendor.service headless-mark-boot-ok.service headless-usb-role.service headless-charge-limit.service"
+
+if [[ -n "${VENDOR_BLACKLIST_MODULES:-}" || -n "${VENDOR_MODPROBE_OPTIONS:-}" ]]; then
+  MODPROBE_CONTENT="# Generated from devices/${DEVICE}/device.env: defer /vendor firmware modules until headless-mount-vendor.service.\n"
+  for mod in ${VENDOR_BLACKLIST_MODULES:-}; do
+    MODPROBE_CONTENT="${MODPROBE_CONTENT}blacklist ${mod}\n"
+  done
+  if [[ -n "${VENDOR_MODPROBE_OPTIONS:-}" ]]; then
+    MODPROBE_CONTENT="${MODPROBE_CONTENT}${VENDOR_MODPROBE_OPTIONS}\n"
+  fi
+  MODPROBE_HOOKS+=(
+    --customize-hook="install -d -m 0755 \"\$1/etc/modprobe.d\" && printf '%b' '${MODPROBE_CONTENT}' > \"\$1/etc/modprobe.d/90-headless-vendor-fw.conf\" && chmod 0644 \"\$1/etc/modprobe.d/90-headless-vendor-fw.conf\""
+  )
+fi
 
 if [[ "${INSTALL_DOCKER}" == "1" ]]; then
   # Keep public GPG key outside 0700 STAGE_DIR so mmdebstrap's unshared apt/hooks can read it.
@@ -149,7 +165,7 @@ if [[ "${INSTALL_DOCKER}" == "1" ]]; then
   DOCKER_HOOKS+=(
     --customize-hook="chroot \"\$1\" sh -c 'getent group docker >/dev/null || groupadd -r docker; usermod -aG docker \"${DEFAULT_USER}\"'"
     --customize-hook="install -d -m 0755 \"\$1/etc/apt/keyrings\" && install -m 0644 '${TMP_DOCKER_KEY}' \"\$1/etc/apt/keyrings/docker.asc\""
-    --customize-hook="printf 'deb [signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] %s %s main non-free-firmware\n' '${DEBIAN_MIRROR}' '${DEBIAN_SUITE}' > \"\$1/etc/apt/sources.list\" && printf 'Types: deb\nURIs: %s\nSuites: %s\nComponents: stable\nArchitectures: arm64\nSigned-By: /etc/apt/keyrings/docker.asc\n' '${DOCKER_APT_REPO}' '${DEBIAN_SUITE}' > \"\$1/etc/apt/sources.list.d/docker.sources\" && chmod 0644 \"\$1/etc/apt/sources.list\" \"\$1/etc/apt/sources.list.d/docker.sources\""
+    --customize-hook="printf 'Types: deb\nURIs: %s\nSuites: %s\nComponents: stable\nArchitectures: arm64\nSigned-By: /etc/apt/keyrings/docker.asc\n' '${DOCKER_APT_REPO}' '${DEBIAN_SUITE}' > \"\$1/etc/apt/sources.list.d/docker.sources\" && chmod 0644 \"\$1/etc/apt/sources.list.d/docker.sources\""
     --customize-hook="test \"\$(chroot \"\$1\" dpkg-query -W -f='\${Version}' docker-ce)\" = '${DOCKER_CE_VERSION}'"
   )
 fi
@@ -163,8 +179,8 @@ mmdebstrap \
   --variant=minbase \
   --components="main,non-free-firmware" \
   --include="${PKG_CSV}" \
-  --customize-hook="set -eu; tar -C '${REPO_ROOT}/rootfs/overlay' --exclude='__pycache__' --exclude='*.pyc' -cf - . | tar --keep-directory-symlink --no-same-owner --no-same-permissions -C \"\$1\" -xf -; for d in \"\$1/etc/headless-phone\" \"\$1/etc/cloud/cloud.cfg.d\" \"\$1/etc/ssh/sshd_config.d\" \"\$1/etc/systemd\" \"\$1/etc/udev/rules.d\" \"\$1/etc/modules-load.d\"; do [ -d \"\$d\" ] && find \"\$d\" -type f -exec chmod 0644 {} +; done" \
-  --customize-hook="mkdir -p \"\$1/etc/headless-phone\" && printf '%s\n' '${DEVICE}' > \"\$1/etc/headless-phone/device\" && printf 'BOOTCTRL_BACKEND=%s\nBOOT_DEVICE=%s\nBOOTCTRL_ALLOW_BOOTLOADERS=%s\n' '${BOOTCTRL_BACKEND:-none}' '${BOOT_DEVICE:-}' '${BOOTCTRL_ALLOW_BOOTLOADERS:-}' > \"\$1/etc/headless-phone/bootctrl.conf\" && printf 'WIFI_MODULE=%s\n' '${WIFI_MODULE:-}' > \"\$1/etc/headless-phone/vendor.conf\"" \
+  --customize-hook="set -eu; tar -C '${REPO_ROOT}/rootfs/overlay' --exclude='__pycache__' --exclude='*.pyc' -cf - . | tar --keep-directory-symlink --no-same-owner --no-same-permissions -C \"\$1\" -xf -; for d in \"\$1/etc/headless-phone\" \"\$1/etc/cloud/cloud.cfg.d\" \"\$1/etc/ssh/sshd_config.d\" \"\$1/etc/systemd\" \"\$1/etc/udev/rules.d\" \"\$1/etc/modules-load.d\"; do if [ -d \"\$d\" ]; then find \"\$d\" -type f -exec chmod 0644 {} +; fi; done" \
+  --customize-hook="mkdir -p \"\$1/etc/headless-phone\" && printf '%s\n' '${DEVICE}' > \"\$1/etc/headless-phone/device\" && printf 'BOOTCTRL_BACKEND=%s\nBOOT_DEVICE=%s\nBOOTCTRL_ALLOW_BOOTLOADERS=%s\n' '${BOOTCTRL_BACKEND:-none}' '${BOOT_DEVICE:-}' '${BOOTCTRL_ALLOW_BOOTLOADERS:-}' > \"\$1/etc/headless-phone/bootctrl.conf\" && printf 'WIFI_MODULE=%s\nVENDOR_MODULES=%s\n' '${WIFI_MODULE:-}' '${VENDOR_MODULES:-}' > \"\$1/etc/headless-phone/vendor.conf\"" \
   --customize-hook="printf '%s\n' 'headless-phone' > \"\$1/etc/hostname\"" \
   --customize-hook="tar --keep-directory-symlink --zstd -xf '${MODULES_TAR}' -C \"\$1\"" \
   --customize-hook="chroot \"\$1\" sh -c 'getent group plugdev >/dev/null || groupadd -r plugdev; useradd -m -s /bin/bash -G ${USER_GROUPS} \"${DEFAULT_USER}\"'" \
@@ -178,6 +194,8 @@ mmdebstrap \
   --customize-hook="chroot \"\$1\" systemctl enable ${ENABLE_SERVICES}" \
   --customize-hook="chroot \"\$1\" systemctl mask systemd-backlight@.service" \
   --customize-hook="ln -sf /run/systemd/resolve/stub-resolv.conf \"\$1/etc/resolv.conf\"" \
+  --customize-hook="printf 'deb [signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] %s %s main non-free-firmware\ndeb [signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] %s %s-updates main non-free-firmware\ndeb [signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] https://security.debian.org/debian-security %s-security main non-free-firmware\n' '${DEBIAN_MIRROR}' '${DEBIAN_SUITE}' '${DEBIAN_MIRROR}' '${DEBIAN_SUITE}' '${DEBIAN_SUITE}' > \"\$1/etc/apt/sources.list\" && chmod 0644 \"\$1/etc/apt/sources.list\"" \
+  "${MODPROBE_HOOKS[@]}" \
   "${DOCKER_HOOKS[@]}" \
   --customize-hook="test -L \"\$1/lib\" && chroot \"\$1\" test -e /lib/ld-linux-aarch64.so.1 && chroot \"\$1\" sh -c 'ls /lib/modules/*/modules.dep >/dev/null'" \
   --customize-hook="test ! -s \"\$1/etc/machine-id\"" \

@@ -444,7 +444,7 @@ def mount_vendor(super_dev: pathlib.Path, mountpoint: pathlib.Path, preferred_su
 
 
 def read_config() -> dict[str, str]:
-    cfg: dict[str, str] = {"BOOT_DEVICE": "", "WIFI_MODULE": ""}
+    cfg: dict[str, str] = {"BOOT_DEVICE": "", "WIFI_MODULE": "", "VENDOR_MODULES": ""}
     for path_str in ("/etc/headless-phone/bootctrl.conf", "/etc/headless-phone/vendor.conf"):
         p = pathlib.Path(path_str)
         if not p.is_file():
@@ -458,16 +458,34 @@ def read_config() -> dict[str, str]:
     return cfg
 
 
-def main() -> int:
+def resolve_vendor_modules(cfg: dict[str, str]) -> list[str]:
+    raw = cfg.get("VENDOR_MODULES", "").strip() or cfg.get("WIFI_MODULE", "").strip()
+    modules: list[str] = []
+    for token in raw.replace(",", " ").split():
+        mod = token.strip()
+        if mod and mod not in modules:
+            modules.append(mod)
+    return modules
+
+
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Mount stock Android vendor partition read-only for firmware.")
     parser.add_argument("--mountpoint", type=pathlib.Path, default=pathlib.Path("/vendor"))
     parser.add_argument("--wait-seconds", type=int, default=10, help="Bounded wait for PARTNAME=super block device")
-    parser.add_argument("--no-modprobe", action="store_true", help="Skip loading WIFI_MODULE after mounting /vendor")
-    args = parser.parse_args()
+    parser.add_argument("--no-modprobe", action="store_true", help="Skip loading VENDOR_MODULES after mounting /vendor")
+    args = parser.parse_args(argv)
 
     cfg = read_config()
+    vendor_mods = resolve_vendor_modules(cfg)
     super_dev = wait_for_super_device(cfg["BOOT_DEVICE"], args.wait_seconds)
     if super_dev is None:
+        if vendor_mods:
+            print(
+                f"[headless-vendor] ERROR: super partition not found after {args.wait_seconds}s "
+                f"(required for vendor modules: {', '.join(vendor_mods)})",
+                file=sys.stderr,
+            )
+            return 1
         print(f"[headless-vendor] super partition not found after {args.wait_seconds}s; skipping vendor mount")
         return 0
 
@@ -475,13 +493,17 @@ def main() -> int:
     if not mount_vendor(super_dev, args.mountpoint, suffix):
         return 1
 
-    wifi_mod = cfg.get("WIFI_MODULE", "")
-    if wifi_mod and not args.no_modprobe:
-        mp = subprocess.run(["/sbin/modprobe", wifi_mod], capture_output=True, text=True, check=False)
-        if mp.returncode != 0:
-            print(f"[headless-vendor] ERROR: modprobe {wifi_mod} failed: {mp.stderr.strip()}", file=sys.stderr)
+    if vendor_mods and not args.no_modprobe:
+        failed = 0
+        for mod in vendor_mods:
+            mp = subprocess.run(["/sbin/modprobe", mod], capture_output=True, text=True, check=False)
+            if mp.returncode != 0:
+                print(f"[headless-vendor] ERROR: modprobe {mod} failed: {mp.stderr.strip()}", file=sys.stderr)
+                failed += 1
+            else:
+                print(f"[headless-vendor] loaded vendor firmware module {mod}")
+        if failed:
             return 1
-        print(f"[headless-vendor] loaded Wi-Fi module {wifi_mod}")
     return 0
 
 
