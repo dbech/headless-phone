@@ -4,7 +4,7 @@
 
 **Bare-metal Debian 13 (`trixie`) arm64 + Docker directly on repurposed smartphones** — no VM, no emulation, no Android userspace.
 
-Turn cracked-screen or retired Pixel phones into silent, low-power Linux servers that behave like a Raspberry Pi and plug cleanly into USB-C docks or [`dbech/usbc-switch`](https://github.com/dbech/usbc-switch).
+Turn cracked-screen or retired Pixel phones into silent, low-power Linux servers that behave like a Raspberry Pi and plug cleanly into USB-C docks or USB-C to Ethernet adaptors.
 
 ## Highlights *(verified live on Pixel 6 Pro `raven`)*
 
