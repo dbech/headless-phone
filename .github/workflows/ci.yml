@@ -11,6 +11,7 @@ on:
         default: raven
         options:
           - raven
+          - oriole
       build_mode:
         description: Kernel build mode (custom applies kernel/headless.fragment and patches)
         type: choice
@@ -62,7 +63,7 @@ jobs:
       devices: ${{ steps.plan.outputs.devices }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
@@ -70,6 +71,7 @@ jobs:
         id: plan
         env:
           INPUT_DEVICE: ${{ inputs.device }}
+          GITHUB_EVENT_BEFORE: ${{ github.event.before }}
         run: |
           set -euo pipefail
 
@@ -81,9 +83,35 @@ jobs:
 
           RUN_BUILD="false"
           if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]] || \
-             [[ "${GITHUB_REF}" == "refs/heads/master" ]] || \
              [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             RUN_BUILD="true"
+          elif [[ "${GITHUB_EVENT_NAME}" == "push" && "${GITHUB_REF}" == "refs/heads/master" ]]; then
+            if [[ -n "${GITHUB_EVENT_BEFORE}" ]] && \
+               [[ "${GITHUB_EVENT_BEFORE}" != "0000000000000000000000000000000000000000" ]] && \
+               git cat-file -e "${GITHUB_EVENT_BEFORE}^{commit}" 2>/dev/null; then
+              CHANGED_FILES="$(git diff --name-only "${GITHUB_EVENT_BEFORE}" HEAD)"
+              echo "Changed files pushed to master:"
+              if [[ -n "${CHANGED_FILES}" ]]; then
+                printf '%s\n' "${CHANGED_FILES}" | sed 's/^/  /'
+              else
+                echo "  (none)"
+              fi
+              set +e
+              git diff --quiet "${GITHUB_EVENT_BEFORE}" HEAD -- kernel/ initramfs/ rootfs/ devices/ ci/ .github/workflows/
+              diff_rc=$?
+              set -e
+              if [[ "${diff_rc}" -eq 1 ]]; then
+                RUN_BUILD="true"
+              elif [[ "${diff_rc}" -eq 0 ]]; then
+                RUN_BUILD="false"
+              else
+                echo "ERROR: git diff failed (rc=${diff_rc})" >&2
+                exit "${diff_rc}"
+              fi
+            else
+              echo "WARN: github.event.before unavailable or unreachable; defaulting to full kernel/rootfs build" >&2
+              RUN_BUILD="true"
+            fi
           elif [[ "${GITHUB_EVENT_NAME}" == "pull_request" ]]; then
             # On pull_request, actions/checkout checks out the PR merge commit (HEAD^1 = base).
             if git rev-parse --verify HEAD^1 >/dev/null 2>&1; then
@@ -190,7 +218,7 @@ jobs:
       MOBY_CHECK_CONFIG_COMMIT: 01573380f945924cd2b4d99330fb233bc5117bb8
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Reclaim runner disk space for Kleaf
         run: |
@@ -653,7 +681,7 @@ jobs:
           EOF
 
       - name: Upload boot bundle artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: boot-bundle-${{ matrix.device }}
           path: out/ci/boot-bundle-${{ matrix.device }}
@@ -663,7 +691,7 @@ jobs:
 
       - name: Upload kernel build logs
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: kernel-logs-${{ matrix.device }}
           path: out/ci/logs-${{ matrix.device }}
@@ -686,7 +714,7 @@ jobs:
       INPUT_INSTALL_DOCKER: ${{ inputs.install_docker }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install native ARM64 rootfs build dependencies
         run: |
@@ -706,7 +734,7 @@ jobs:
             debian-archive-keyring
 
       - name: Download boot bundle artifact from kernel job
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: boot-bundle-${{ matrix.device }}
           path: out/ci/boot-bundle-${{ matrix.device }}
@@ -764,6 +792,11 @@ jobs:
           DEV_CONTENT="$(debugfs -R 'cat /etc/headless-phone/device' "${RAW_IMG}")"
           echo "device=${DEV_CONTENT}"
           test "${DEV_CONTENT}" = "${DEVICE}"
+
+          echo "--- Checking /etc/sysctl.d/90-headless-phone.conf ---"
+          SYSCTL_CFG="$(debugfs -R 'cat /etc/sysctl.d/90-headless-phone.conf' "${RAW_IMG}")"
+          echo "${SYSCTL_CFG}"
+          grep -Fq 'net.ipv4.ping_group_range = 0 2147483647' <<<"${SYSCTL_CFG}"
 
           if [[ "${INSTALL_DOCKER}" == "1" ]]; then
             echo "--- Checking /usr/bin/docker and Docker APT source ---"
@@ -1081,7 +1114,7 @@ jobs:
           EOF
 
       - name: Upload rootfs artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: rootfs-${{ matrix.device }}
           path: out/ci/rootfs-${{ matrix.device }}
@@ -1099,7 +1132,7 @@ jobs:
       contents: write
     steps:
       - name: Download build artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: release-artifacts
 

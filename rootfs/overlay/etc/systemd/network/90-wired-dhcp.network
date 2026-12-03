@@ -1,4 +1,4 @@
-# Fallback zero-config wired DHCP on all USB / Ethernet interfaces (including r8152 on usbc-switch).
+# Fallback zero-config wired DHCP on all USB / Ethernet interfaces (USB-C adapters & PD docks).
 # Numbered 90-* so cloud-init / Netplan generated profiles (10-netplan-*) always take precedence.
 [Match]
 Name=en* eth*

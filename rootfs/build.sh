@@ -179,7 +179,7 @@ mmdebstrap \
   --variant=minbase \
   --components="main,non-free-firmware" \
   --include="${PKG_CSV}" \
-  --customize-hook="set -eu; tar -C '${REPO_ROOT}/rootfs/overlay' --exclude='__pycache__' --exclude='*.pyc' -cf - . | tar --keep-directory-symlink --no-same-owner --no-same-permissions -C \"\$1\" -xf -; for d in \"\$1/etc/headless-phone\" \"\$1/etc/cloud/cloud.cfg.d\" \"\$1/etc/ssh/sshd_config.d\" \"\$1/etc/systemd\" \"\$1/etc/udev/rules.d\" \"\$1/etc/modules-load.d\"; do if [ -d \"\$d\" ]; then find \"\$d\" -type f -exec chmod 0644 {} +; fi; done" \
+  --customize-hook="set -eu; tar -C '${REPO_ROOT}/rootfs/overlay' --exclude='__pycache__' --exclude='*.pyc' -cf - . | tar --keep-directory-symlink --no-same-owner --no-same-permissions -C \"\$1\" -xf -; for d in \"\$1/etc/headless-phone\" \"\$1/etc/cloud/cloud.cfg.d\" \"\$1/etc/ssh/sshd_config.d\" \"\$1/etc/sysctl.d\" \"\$1/etc/systemd\" \"\$1/etc/udev/rules.d\" \"\$1/etc/modules-load.d\"; do if [ -d \"\$d\" ]; then find \"\$d\" -type f -exec chmod 0644 {} +; fi; done" \
   --customize-hook="mkdir -p \"\$1/etc/headless-phone\" && printf '%s\n' '${DEVICE}' > \"\$1/etc/headless-phone/device\" && printf 'BOOTCTRL_BACKEND=%s\nBOOT_DEVICE=%s\nBOOTCTRL_ALLOW_BOOTLOADERS=%s\n' '${BOOTCTRL_BACKEND:-none}' '${BOOT_DEVICE:-}' '${BOOTCTRL_ALLOW_BOOTLOADERS:-}' > \"\$1/etc/headless-phone/bootctrl.conf\" && printf 'WIFI_MODULE=%s\nVENDOR_MODULES=%s\n' '${WIFI_MODULE:-}' '${VENDOR_MODULES:-}' > \"\$1/etc/headless-phone/vendor.conf\"" \
   --customize-hook="printf '%s\n' 'headless-phone' > \"\$1/etc/hostname\"" \
   --customize-hook="tar --keep-directory-symlink --zstd -xf '${MODULES_TAR}' -C \"\$1\"" \

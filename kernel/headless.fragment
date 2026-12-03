@@ -77,7 +77,7 @@ CONFIG_VFAT_FS=y
 CONFIG_NLS_CODEPAGE_437=y
 CONFIG_NLS_ISO8859_1=y
 
-# --- USB-C Host networking (usbc-switch RTL8156BG) & Dual-Role recovery ---
+# --- USB-C Host networking (Realtek RTL8152/8153/8156, CDC-NCM/ECM) & Dual-Role recovery ---
 CONFIG_USB_RTL8152=m
 CONFIG_USB_NET_CDC_NCM=m
 CONFIG_USB_NET_CDCETHER=m

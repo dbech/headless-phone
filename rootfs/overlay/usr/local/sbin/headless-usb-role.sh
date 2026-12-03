@@ -2,7 +2,7 @@
 # Dual-Role USB-C gadget reconciler for headless-phone.
 # Serialized through systemd (headless-usb-role.service) on typec/udc udev events.
 #   - device (UFP, laptop): idempotently ensures configfs cdc_acm gadget is complete and bound.
-#   - host (DFP, dbech/usbc-switch): unbinds gadget so xhci-exynos / r8152 cleanly owns the bus.
+#   - host (DFP, USB-C Ethernet/dock): unbinds gadget so xhci-exynos / USB NICs cleanly own the bus.
 
 set -euo pipefail
 
