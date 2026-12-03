@@ -1,6 +1,6 @@
 # headless-phone: Architecture
 
-Status: draft rev 2, 2026-12-01 (updated after technical review). Research-backed against GrapheneOS 6.1 (`17-qpr2`), LineageOS `gs101`/`raviole` (`lineage-24.0`), and `dbech/usbc-switch` Rev A; nothing here is validated on hardware yet.
+Status: rev 3, 2026-12-03 (updated with live hardware verification on Pixel 6 Pro `raven`). Research-backed and hardware-verified against GrapheneOS 6.1 (`17-qpr2`) and standard USB-C Ethernet adapters/PD docks; see [plan.md](plan.md) for per-milestone verification results.
 
 ## Goal
 
@@ -8,7 +8,7 @@ Turn headless / broken-screen phones into Raspberry Pi-like Linux servers — st
 
 - **No desktop environment, no Android user space** (for core operation)
 - **Single device-agnostic Debian arm64 rootfs** (`systemd`, `bash`, OpenSSH, `systemd-networkd`, mDNS) paired with small per-device profiles (`devices/<codename>/`)
-- **Zero-config wired networking over USB-C** (DHCP by default via `dbech/usbc-switch`)
+- **Zero-config wired networking over USB-C** (DHCP by default via standard USB-C Ethernet adapters and PD docks)
 - **Optional pre-first-boot configuration** (Wi-Fi credentials, hostname, SSH keys/password, static IP) injected at flash time without rebuilding the base OS image
 - **First-class Docker support** (namespaces, cgroups v2, OverlayFS, `iptables-nft`)
 - **Good power management & battery safety** (SoC cpuidle/cpufreq/sleep states, hardware watchdog, charge-cap to prevent battery swelling)
@@ -65,10 +65,10 @@ The codebase is split into a **device-agnostic Debian rootfs + provisioning laye
               ┌────────────────────┴────────────────────┐
               ▼ (Host / DFP mode)                       ▼ (Device / UFP mode)
    ┌─────────────────────┐                   ┌─────────────────────┐
-   │ dbech/usbc-switch   │                   │ Laptop / Desktop    │
-   │ HD3SS3220 (UFP)     │                   │ Recovery / console  │
-   │ → RTL8156BG 2.5G    │                   │ (USB ACM serial +   │
-   │ (r8152 + DHCP)      │                   │  optional NCM)      │
+   │ USB-C Ethernet /    │                   │ Laptop / Desktop    │
+   │ PD Dock / Hub       │                   │ Recovery / console  │
+   │ (r8152 1G/2.5G,     │                   │ (USB ACM serial +   │
+   │  ASIX, CDC-NCM/ECM) │                   │  optional NCM)      │
    └─────────────────────┘                   └─────────────────────┘
 ```
 
@@ -117,7 +117,7 @@ Audited directly against `GrapheneOS/kernel_common-6.1` `arch/arm64/configs/gki_
     - Isolation & IPC: `CONFIG_PID_NS=y` *(explicitly disabled in `gki_defconfig`)*, `CONFIG_USER_NS=y`, `CONFIG_IPC_NS=y`, `CONFIG_UTS_NS=y`, `CONFIG_NET_NS=y`, `CONFIG_SYSVIPC=y`, `CONFIG_POSIX_MQUEUE=y`, `CONFIG_KEYS=y`, `CONFIG_SECCOMP=y`, `CONFIG_SECCOMP_FILTER=y`.
     - Cgroups: `CONFIG_CGROUP_PIDS=y`, `CONFIG_CGROUP_DEVICE=y` (v1 compat), `CONFIG_CFS_BANDWIDTH=y`. *(Note: on cgroup v2, Docker enforces device restrictions via **BPF** using `CONFIG_CGROUP_BPF`, not `CONFIG_CGROUP_DEVICE`; both must be verified at runtime rather than trusting `check-config.sh` alone.)*
     - Networking / `nftables`: `CONFIG_NF_TABLES=y`, `CONFIG_NF_TABLES_INET=y`, `CONFIG_NF_TABLES_IPV4=y`, `CONFIG_NF_TABLES_IPV6=y`, `CONFIG_NFT_COMPAT=y`, `CONFIG_NFT_CT=y`, `CONFIG_NFT_NAT=y`, `CONFIG_NFT_MASQ=y`, `CONFIG_NFT_CHAIN_NAT=y`, `CONFIG_NFT_REJECT=y`, `CONFIG_BRIDGE_NETFILTER=y`, `CONFIG_NETFILTER_XT_MATCH_ADDRTYPE=y`, `CONFIG_NETFILTER_XT_MATCH_IPVS=y`, `CONFIG_NETFILTER_XT_MARK=y`, `CONFIG_VXLAN=y`, `CONFIG_MACVLAN=y`, `CONFIG_IPVLAN=y`.
-  - **USB networking:** Keep `CONFIG_USB_RTL8152=m` (or `=y`), ensure `CONFIG_USB_NET_CDC_NCM=m` and `CONFIG_USB_NET_CDC_ETHER=m` are present (already built in `raviole`'s dist).
+  - **USB networking:** Keep `CONFIG_USB_RTL8152=m` (or `=y`), ensure `CONFIG_USB_NET_CDC_NCM=m` and `CONFIG_USB_NET_CDCETHER=m` are present (already built in `raviole`'s dist).
   - **GrapheneOS hardening overrides:** Keep low-overhead hardening where compatible with Docker; disable only options that break systemd/Docker or measurably degrade container workloads.
 
 **Docker storage backend:** Pin the Docker Engine release in `rootfs/build.sh` and either explicitly configure `overlay2` or accept containerd's OverlayFS snapshotter (the default on fresh Docker Engine 29+ installations).
@@ -155,20 +155,20 @@ Pixel 6 Pro uses **Android Boot Image Header v4** (`mkbootimg --header_version 4
 
 ---
 
-### 4. Networking & Integration with `dbech/usbc-switch`
+### 4. USB-C Networking, Dual-Role Recovery & Wi-Fi
 
 #### Wired over USB-C (Primary, Zero-Config)
-In `dbech/usbc-switch` (Rev A), each of the 4 downstream USB-C ports is a **UFP USB device** (`HD3SS3220` in UFP mode → self-powered `RTL8156BG` 2.5G USB NIC connected PHY-to-PHY into the `RTL8372N` switch).
+`headless-phone` targets standard **USB-C Ethernet adapters, USB-C hubs, and USB-C PD pass-through docks** (1 Gbps and 2.5 Gbps Realtek, ASIX, and CDC-ECM/NCM NICs):
 
-- **USB Role:** Pixel 6 Pro acts as **USB Host (DFP)** via `dwc3-exynos-usb.ko`, `xhci-exynos.ko`, `phy-exynos-usbdrd-super.ko`, and `tcpci_max77759.ko`.
-- **Driver & Firmware:** `r8152.ko` is already present in GrapheneOS 6.1 and **already includes `rtl8152_cfgselector_probe`** (which selects `USB_CLASS_VENDOR_SPEC`) and `RTL_VER_13` (`rtl8156b`) support. Include Debian's `firmware-realtek` package so `/lib/firmware/rtl_nic/rtl8156b-2.fw` is loaded.
-- **Blank-chip MAC caveat (Rev A bring-up):** Unprogrammed RTL8156BG chips receive a random MAC on each attach from `r8152`. Until `usbc-switch` eFuse/EEPROM MACs are programmed, test blank-chip enumeration across all 4 ports and optionally assign a deterministic locally-administered MAC via a `systemd-networkd` `.link` rule derived from the phone's serial number (or rely on unique mDNS hostnames).
-- **Default behavior:** `systemd-networkd` runs a DHCP client (`DHCP=yes`) on every matched wired/USB Ethernet interface (`en*`, `eth*`), with `avahi-daemon` announcing a **per-device unique hostname** (e.g., `raven-<short-serial>.local`) so all three phones never collide on mDNS.
+- **USB Role & GS101 Host Mode:** Pixel 6 Pro acts as **USB Host (DFP)** via `dwc3-exynos-usb.ko`, `xhci-exynos.ko`, `phy-exynos-usbdrd-super.ko`, and `tcpci_max77759.ko`. On GS101, `dwc3-exynos-otg` gates USB Host mode on `aoc_core` booting `/vendor/firmware/aoc.bin` and `aoc_usb_driver` signaling host readiness (`dwc3_otg_host_ready`), so AoC modules are deferred via `90-headless-vendor-fw.conf` (`options aoc_core aoc_autoload_firmware=1`) and loaded by `headless-mount-vendor.py` once `/vendor` mounts read-only.
+- **Drivers & Firmware:** `r8152.ko` (Realtek RTL8152 10/100 Mbps, RTL8153 Gigabit, and RTL8156/RTL8156B 2.5G, including `rtl8152_cfgselector_probe`), `ax88179_178a.ko` / `asix.ko`, and `cdc_ether.ko` / `cdc_ncm.ko` are compiled in GrapheneOS 6.1. The Debian rootfs includes `firmware-realtek` so firmware files such as `/lib/firmware/rtl_nic/rtl8153b-2.fw` and `rtl8156b-2.fw` are available for matching NIC revisions.
+- **Unprogrammed NIC MAC caveat:** Some OEM/bare-board Realtek adapters without a burned eFuse/EEPROM MAC receive a random MAC from `r8152` on each attach. Assign a deterministic locally-administered MAC via a `systemd-networkd` `.link` rule if you need MAC-based DHCP reservations; separately, unique per-device mDNS hostnames let SSH clients reach the phone even when its IP address changes.
+- **Default behavior:** `systemd-networkd` runs DHCPv4 (plus IPv6 SLAAC when the network advertises a suitable prefix) on matched wired/USB Ethernet interfaces (`en*`, `eth*`). Netplan-generated profiles assign route metric `100` to Ethernet and `600` to Wi-Fi (`100 < 600`, so the lower metric prefers wired over Wi-Fi), while the shipped unseeded fallback (`90-wired-dhcp.network`) leaves `RouteMetric` unset (`systemd-networkd` default `1024` for DHCPv4). `avahi-daemon` announces a **per-device unique hostname** (e.g., `raven-<short-serial>.local`) so multiple nodes on the same LAN never collide on mDNS.
 
 #### USB-C Dual-Role Recovery (Plugged into a Laptop)
 Because GS101's USB-C port is Dual-Role (DRP), a lightweight udev/systemd helper watches kernel USB data-role (`typec` `data_role`) and UDC state:
 - **In `device` (UFP) role** (plugged into a host PC): bind a `configfs` USB gadget exposing `cdc_acm` serial console (`getty` on `/dev/ttyGS0`) and optional `cdc_ncm` link-local fallback.
-- **In `host` (DFP) role** (plugged into `usbc-switch`): unbind the gadget so `xhci-exynos` / `r8152` cleanly owns the bus.
+- **In `host` (DFP) role** (plugged into a USB-C Ethernet adapter, hub, or PD dock): unbind the gadget so `xhci-exynos` / USB NIC drivers cleanly own the bus.
 
 #### Wi-Fi (`bcmdhd4389`) — Dedicated Bring-Up Gate
 - Driven by `bcmdhd4389.ko` over PCIe (`pcie-exynos-gs.ko`, `pcie-exynos-gs101-rc-cal.ko`) using `nl80211` / `wpa_supplicant`.
@@ -179,7 +179,7 @@ Because GS101's USB-C port is Dual-Role (DRP), a lightweight udev/systemd helper
 
 ### 5. SSH Access & Optional Pre-First-Boot Provisioning
 
-First-boot usability is a hard requirement: a user must be able to flash an image, plug the phone into `usbc-switch`, and **SSH straight in on first boot** without extra ceremony.
+First-boot usability is a hard requirement: a user must be able to flash an image, plug the phone into a USB-C Ethernet adapter or dock, and **SSH straight in on first boot** without extra ceremony.
 
 - **Zero-config stock flash (works immediately over SSH):**
   - The base image ships with `openssh-server` enabled, `PasswordAuthentication yes`, and a default admin user (e.g. `pixel` with passwordless `sudo` and a documented default password such as `headless`).
@@ -196,9 +196,9 @@ First-boot usability is a hard requirement: a user must be able to flash an imag
 
 ### 6. Power, Thermals, Sleep States & Headless Reliability
 
-- **Powering on `usbc-switch` Rev A:** Rev A switch ports do not source power and rely on host VBUS for `VBUS_SENSE` / `DOCK_DET`. For 24/7 operation on Rev A:
-  - **Qi wireless charging pad** (`p9221.ko`, up to 12 W standard Qi) leaves USB-C dedicated to the 2.5G switch link — must measure **net battery charge under sustained load** with both Qi charging and USB host VBUS active.
-  - **USB-C PD pass-through adapter/hub** is adapter-specific and must be verified to keep the phone in USB Host (DFP) data role while sinking power (PD `DR_SWAP`), until the charging-capable rev of `usbc-switch` exists.
+- **Powering alongside wired USB-C networking:** For 24/7 operation while acting as a USB Host:
+  - **USB-C PD pass-through dock/hub (Gigabit dock verified on `raven` as USB host + PD sink):** Enables single-cable power, wired Ethernet, and USB peripherals when the dock supports keeping the phone in USB Host (DFP) data role while sinking USB-C PD power (which may involve a PD `DR_SWAP` negotiation depending on the dock controller).
+  - **Qi wireless charging pad** (`p9221.ko`, rated by Google up to 12 W with Qi-certified EPP chargers): Keeps the USB-C port dedicated to bus-powered or non-PD USB-C Ethernet adapters — the actual Debian net charging rate under sustained CPU + wired Ethernet load remains open to measure over a long soak.
 - **Battery swelling protection:** A systemd service configures `google-battery.ko` / `google-charger.ko` sysfs limits on boot to cap charge around **60–70%**. Must test behavior across reboot, dead-battery recovery, charger removal/reattach, and service failure (fail safe so the phone doesn't refuse to boot or overcharge).
 - **Sleep states & frequency scaling:** Load `exynos-acme.ko` (cpufreq), `exynos-cpupm.ko` / `exynos-cpuhp.ko` / `exynos-pm.ko`, `gs_acpm.ko`, `exynos-pd*.ko`, `gs_thermal.ko`, and `gs101_spmic_thermal.ko`. Keep automatic suspend **disabled** until link recovery (`r8152` / `bcmdhd4389`) and wake behavior (RTC `rtc-s2mpg10.ko` / network wake) are verified.
 - **Power telemetry & watchdog:** Expose per-rail power telemetry via `s2mpg10-powermeter.ko`, `s2mpg11-powermeter.ko`, and `odpm-whi.ko`. Wire `s3c2410_wdt.ko` to systemd (`RuntimeWatchdogSec=30s`) so a wedged headless node auto-reboots.
@@ -225,4 +225,4 @@ All kernel drivers below are compiled in GrapheneOS 6.1's `raviole` build. Each 
 2. ~~**Stock `vendor` access from Linux:**~~ **Resolved on `raven`** — `headless-mount-vendor.py` parses & SHA-256-verifies AOSP `liblp` geometry/metadata in `super` and mounts `vendor_a` via a block-level read-only `dm-linear` mapping (`/dev/mapper/headless-vendor`, `ro=1`).
 3. ~~**A/B slot-success marking from Debian:**~~ **Resolved on `raven`** — Tensor Pixels store A/B state in `PARTNAME=devinfo` (`/dev/sdd1`, `DEVI` v3.15), verified across 6 consecutive cold boots with `BOOTCTRL_BACKEND="devinfo"` gated by `BOOTCTRL_ALLOW_BOOTLOADERS="slider-17.0-15681480"`.
 4. ~~**BCM4389 Wi-Fi on plain Linux:**~~ **Resolved on `raven`** — `bcmdhd4389` loads cleanly once `/vendor` is mounted read-only; dual-band 2.4/5 GHz WPA2-PSK association, DHCP, mDNS, and SSH work through standard `Netplan` + `wpa_supplicant` + `systemd-networkd` with zero Android HALs.
-5. **USB-C host + Qi charging power budget:** Measure net battery charge rate on hardware with Qi (`p9221.ko`) charging while `dwc3-exynos-usb` sources VBUS in USB Host mode to `usbc-switch` Rev A under sustained CPU/network load (idle OLED-off draw already measured at `0.27 W`).
+5. **USB-C host Ethernet + Qi charging power budget:** Measure net battery charge rate on hardware with Qi (`p9221.ko`) charging while `dwc3-exynos-usb` sources VBUS in USB Host mode to a bus-powered USB-C Ethernet adapter under sustained CPU/network load (idle OLED-off draw already measured at `0.22–0.27 W`).

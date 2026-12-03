@@ -93,7 +93,7 @@ Boot the phone into fastboot mode (hold **Volume Down** during reboot) and previ
 
 > **First-time AVB note:** If AVB verification is still enabled on the target slot, pass `--vbmeta path/to/stock-vbmeta.img` on your first flash to disable verity/verification on that slot (`vbmeta_<slot>`).
 
-#### Option A: Zero-config wired DHCP *(plug into a USB-C Ethernet dock or `usbc-switch`)*
+#### Option A: Zero-config wired DHCP *(plug into a USB-C Ethernet adapter or PD dock)*
 
 You can flash the decompressed sparse `userdata-raven.simg` directly without converting to raw `.ext4`:
 
