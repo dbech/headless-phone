@@ -221,7 +221,7 @@ All kernel drivers below are compiled in GrapheneOS 6.1's `raviole` build. Each 
 
 ## Open Technical Questions (To Validate on Hardware)
 
-1. **Bootloader unlockability of remaining broken-screen Pixels:** Unit 1 (`raven`) is unlocked and running Debian 13; Units 2 & 3 remain to be triaged.
+1. **Bootloader unlockability of remaining broken-screen Pixels:** Units 1 & 2 (`raven`) are unlocked and running Debian 13 (slot `_b` and slot `_a` respectively); Unit 3 remains to be triaged for the mainline Linux watch.
 2. ~~**Stock `vendor` access from Linux:**~~ **Resolved on `raven`** — `headless-mount-vendor.py` parses & SHA-256-verifies AOSP `liblp` geometry/metadata in `super` and mounts `vendor_a` via a block-level read-only `dm-linear` mapping (`/dev/mapper/headless-vendor`, `ro=1`).
 3. ~~**A/B slot-success marking from Debian:**~~ **Resolved on `raven`** — Tensor Pixels store A/B state in `PARTNAME=devinfo` (`/dev/sdd1`, `DEVI` v3.15), verified across 6 consecutive cold boots with `BOOTCTRL_BACKEND="devinfo"` gated by `BOOTCTRL_ALLOW_BOOTLOADERS="slider-17.0-15681480"`.
 4. ~~**BCM4389 Wi-Fi on plain Linux:**~~ **Resolved on `raven`** — `bcmdhd4389` loads cleanly once `/vendor` is mounted read-only; dual-band 2.4/5 GHz WPA2-PSK association, DHCP, mDNS, and SSH work through standard `Netplan` + `wpa_supplicant` + `systemd-networkd` with zero Android HALs.

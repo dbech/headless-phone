@@ -63,6 +63,7 @@ python3 -m py_compile \
   tools/triage.py \
   tools/mkconfig.py \
   tools/flash.py \
+  tools/update-firmware.py \
   rootfs/overlay/usr/local/sbin/headless-mark-boot-ok.py \
   rootfs/overlay/usr/local/sbin/headless-mount-vendor.py \
   rootfs/overlay/usr/local/sbin/headless-display-off.py \
@@ -71,7 +72,8 @@ python3 -m py_compile \
   tests/test_mark_boot_ok.py \
   tests/test_mkconfig.py \
   tests/test_display_off.py \
-  tests/test_power_metrics.py
+  tests/test_power_metrics.py \
+  tests/test_update_firmware.py
 python3 -m unittest discover -s tests -p 'test_*.py' -v
 
 PYTHONPATH="${REPO_ROOT}" python3 - <<'PY'

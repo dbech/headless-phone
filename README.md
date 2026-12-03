@@ -1,15 +1,200 @@
-<img src="assets/icon.svg" width="64" height="64" alt="">
+<img src="assets/icon.svg" width="64" height="64" alt="headless-phone">
 
 # headless-phone
 
-A headless, Raspberry Pi-like Debian Linux OS for repurposed smartphones — starting with **Google Pixel 6 Pro (`raven`)**, structured around per-device profiles (`devices/<codename>/`) to support the **GrapheneOS Pixel family (Pixel 6–10+)** as well as **mainline-supported devices** (e.g. Pixel 4 `flame`). Built to plug into [`dbech/usbc-switch`](https://github.com/dbech/usbc-switch) for zero-config 2.5G wired networking and Docker workloads.
+**Bare-metal Debian 13 (`trixie`) arm64 + Docker directly on repurposed smartphones** — no VM, no emulation, no Android userspace.
 
-- Architecture: [docs/architecture.md](docs/architecture.md)
-- Build & bring-up plan: [docs/plan.md](docs/plan.md)
+Turn cracked-screen or retired Pixel phones into silent, low-power Linux servers that behave like a Raspberry Pi and plug cleanly into USB-C docks or [`dbech/usbc-switch`](https://github.com/dbech/usbc-switch).
 
-## Core Stack
+## Highlights *(verified live on Pixel 6 Pro `raven`)*
 
-- **Kernel:** Pinned fork of GrapheneOS's 6.1 LTS Pixel kernel (`kernel_pixel_6.1` / `raviole`) with a custom Kconfig fragment for `systemd`, Docker (`iptables-nft`, cgroups v2, namespaces), and USB networking.
-- **Rootfs:** Headless Debian arm64 on `userdata` (`systemd`, `bash`, OpenSSH, `systemd-networkd`, mDNS, A/B slot-success marker, Docker).
-- **Networking:** USB-C Host mode (`r8152`) taking DHCP by default over `usbc-switch` with unique per-device mDNS hostnames, plus Broadcom `bcmdhd4389` Wi-Fi (Phase 3 gate) and Dual-Role USB serial console recovery when plugged into a laptop.
-- **Provisioning:** Wired DHCP + SSH (with password auth enabled by default) work on first boot with zero extra config. Users can optionally override the password, add an SSH key, or configure Wi-Fi/hostname/static IP before first boot via the same `cloud-init` NoCloud seed injected at flash time.
+- **14.7 s cold boot** to full `systemd`, Docker Engine, SSH, and Wi-Fi 6 (10.7 s on wired USB-C dock)
+- **0.22 W idle** with OLED CRTC shut off via DRM KMS (`VSYS_PWR_DISPLAY = 0.00 mW`, 5× lower than ABL splash)
+- **936 Mbps wired Gigabit Ethernet** over USB-C docks (`r8152`, USB 3.0 hubs, simultaneous PD power sink) and **Wi-Fi 6** (`bcmdhd4389` over standard `nl80211` / `wpa_supplicant`)
+- **First-class Docker** — `docker-ce`, `containerd`, `buildx`, and `compose` on cgroups v2, OverlayFS, and `iptables-nft`
+- **Zero proprietary blobs redistributed** — stock `/vendor` firmware is mounted block-level read-only (`dm-linear` with AOSP `liblp` SHA-256 verification) directly from the device's own `super` partition at runtime
+- **Hardware extras on pure Linux** — 16-rail `s2mpg10/11-odpm` power telemetry (`headless-power-metrics.py` + Prometheus export), V4L2 M2M hardware video/JPEG codecs (`exynos_mfc`, `exynos-jpeg`), AoC DSP + UWB (`wpan0`), and deep sleep (`mem`) with RTC wake
+
+## Supported Devices
+
+`headless-phone` separates a **device-agnostic Debian arm64 rootfs** from small declarative per-device profiles under `devices/<codename>/`.
+
+| Device | Codename | SoC / Kernel Backend | Status | Notes |
+|---|---|---|---|---|
+| **Google Pixel 6 Pro** | `raven` | Tensor GS101 / `grapheneos-6.1` (`raviole`) | **Verified live** | Wired GigE, Wi-Fi 6, Docker, `devinfo` A/B slot-success, OLED off, charge cap, watchdog |
+| **Google Pixel 6** | `oriole` | Tensor GS101 / `grapheneos-6.1` (`raviole`) | **Profile ready** | Shares `raviole` Kleaf target & Header v4 layout; awaiting hardware verification (`BOOTCTRL_BACKEND="none"`) |
+| **Pixel 7–9 & 10a** | `pantah`, `lynx`, `shusky`, `akita`, `caimito`, `tegu`, ... | Tensor GS201–G4 / `grapheneos-6.1` | Planned | Same kernel tree & fragment; Header v4 with separate `init_boot` |
+| **Pixel 10 series** | `rango`, `mustang`, `blazer`, `frankel` | Tensor G5 / `grapheneos-6.18` | Planned | Kleaf 6.18 backend with `init_boot` |
+| **Mainline Linux phones** | e.g. `flame` (Pixel 4), future mainline `gs101` | Upstream Linux (`mainline`) | Planned | Standard `Image.gz` + DTBs sharing the same Debian rootfs and flasher |
+
+## Quick Start
+
+### 1. Prerequisites
+
+- A supported Pixel with an **unlocked bootloader** and stock GrapheneOS / factory firmware installed across **both** A/B slots (so `super`/`vendor` firmware blobs and matched bootloaders are present).
+- Host machine (Linux or Windows) with:
+  - Android Platform Tools (`fastboot` ≥ 35.0.1)
+  - Python 3.10+
+  - `zstd` (and `tar` with `--zstd` support) to unpack prebuilt CI / Release archives
+  - `e2fsprogs` (`debugfs`) and `android-sdk-libsparse-utils` (`simg2img`, `img2simg`) on Linux — or WSL with those packages on Windows — when converting `userdata-<device>.simg` to raw `.ext4` and injecting flash-time `cloud-init` config
+  - Optional: `pip install pyyaml` if provisioning from a YAML file (`--config node.yaml`)
+
+### 2. Download CI / Release Artifacts (or Build Locally)
+
+#### Option 1: Download prebuilt CI / Release artifacts
+
+Each GitHub Release and CI build publishes:
+
+- `headless-phone-boot-raven.tar.zst` — matched `boot.img`, `vendor_boot.img`, `dtbo.img`, `modules-*.tar.zst`, `kernel.config`, and `SOURCES-AND-LICENSES.txt`
+- `userdata-raven.simg.zst` — compressed Android sparse ext4 Debian 13 arm64 + Docker rootfs
+- Corresponding source archives and license notices (`kernel-source-raven.tar.zst`, `busybox-source-raven.tar.zst`, `rootfs-debian-source-raven.tar`, and `SOURCES-AND-LICENSES-*.txt`)
+- Checksums: **GitHub Releases** publish one combined `SHA256SUMS.txt` covering all assets; **GitHub Actions CI runs** publish a separate `SHA256SUMS.txt` inside each artifact (`boot-bundle-raven/SHA256SUMS.txt` and `rootfs-raven/SHA256SUMS.txt`)
+
+Unpack the release archives before flashing:
+
+```bash
+# Optional: verify checksums of downloaded files
+# (For a GitHub Release, use the single combined SHA256SUMS.txt;
+#  for CI artifacts, verify inside each extracted artifact directory.)
+sha256sum -c --ignore-missing SHA256SUMS.txt
+
+# Extract matched boot set (boot.img, vendor_boot.img, dtbo.img, ...)
+mkdir -p boot-raven
+tar --zstd -xf headless-phone-boot-raven.tar.zst -C boot-raven/
+
+# Decompress sparse rootfs (can be flashed directly for Option A wired DHCP)
+zstd -d userdata-raven.simg.zst
+
+# Only needed for Option B/C (flash-time NoCloud Wi-Fi/SSH seed with tools/flash.py):
+# Convert sparse -> raw ext4 (requires android-sdk-libsparse-utils on Linux or WSL)
+simg2img userdata-raven.simg rootfs-raven.ext4
+```
+
+#### Option 2: Build locally on Linux
+
+Build from source on a Linux host (userns or root + `qemu-user-static` on x86_64):
+
+```bash
+# 1. Build pinned GrapheneOS 6.1 kernel + headless.fragment + signed modules
+kernel/build.sh raven
+
+# 2. Package matched Android Header v4 boot.img, vendor_boot.img, dtbo.img
+initramfs/build.sh raven
+
+# 3. Build rootless, secret-free Debian 13 arm64 + Docker rootfs images
+rootfs/build.sh raven
+```
+
+*(Substitute `oriole` for Pixel 6. Local build outputs land in `out/<device>/boot/` and `out/<device>/rootfs/`.)*
+
+### 3. Flash
+
+Boot the phone into fastboot mode (hold **Volume Down** during reboot) and preview with `--dry-run` before writing. The examples below use the unpacked CI / Release paths (`boot-raven/`, `userdata-raven.simg`, `rootfs-raven.ext4`); if you built locally, substitute `out/raven/boot` and `out/raven/rootfs/...`.
+
+> **First-time AVB note:** If AVB verification is still enabled on the target slot, pass `--vbmeta path/to/stock-vbmeta.img` on your first flash to disable verity/verification on that slot (`vbmeta_<slot>`).
+
+#### Option A: Zero-config wired DHCP *(plug into a USB-C Ethernet dock or `usbc-switch`)*
+
+You can flash the decompressed sparse `userdata-raven.simg` directly without converting to raw `.ext4`:
+
+```bash
+python tools/flash.py \
+  --boot-dir boot-raven \
+  --slot b \
+  --userdata userdata-raven.simg \
+  --reboot
+```
+
+Ships with `openssh-server`, DHCPv4/IPv6 SLAAC, mDNS, and default credentials `pixel` / `headless` (change on first login).
+
+#### Option B: Wi-Fi + SSH key via flash-time NoCloud seed *(keeps password fallback)*
+
+Use the raw `.ext4` image whenever injecting pre-first-boot `cloud-init` config (`simg2img userdata-raven.simg rootfs-raven.ext4` from a release download, or `out/raven/rootfs/rootfs-raven.ext4` from a local build):
+
+```bash
+python tools/flash.py \
+  --boot-dir boot-raven \
+  --slot b \
+  --userdata rootfs-raven.ext4 \
+  --hostname pixel-node1 \
+  --wifi-ssid "YourNetwork" \
+  --wifi-psk "YourPassphrase" \
+  --ssh-key ~/.ssh/id_ed25519.pub \
+  --reboot
+```
+
+#### Option C: Opt-in key-only SSH hardening *(disables password auth; requires `--ssh-key`)*
+
+```bash
+python tools/flash.py \
+  --boot-dir boot-raven \
+  --slot b \
+  --userdata rootfs-raven.ext4 \
+  --hostname pixel-node1 \
+  --wifi-ssid "YourNetwork" \
+  --wifi-psk "YourPassphrase" \
+  --ssh-key ~/.ssh/id_ed25519.pub \
+  --disable-password-auth \
+  --reboot
+```
+
+You can also pass `--config node.yaml` (or generate standalone seed files with `tools/mkconfig.py`) for static IP, custom admin username, and `runcmd` hooks.
+
+### 4. Connect
+
+- **Over the network (mDNS):**
+  ```bash
+  ssh pixel@<hostname>.local
+  ```
+  Unseeded installs automatically generate a unique per-device hostname (`<codename>-<last-6-of-serial>.local`, e.g. `raven-a1b2c3.local`), unique `/etc/machine-id`, and unique SSH host keys on first boot, then expand `/` online to fill `userdata`.
+- **Over USB recovery console (`ttyGS0`):**
+  Plug the phone into any PC with a standard USB-C cable. The dual-role USB helper (`headless-usb-role`) binds a `configfs` CDC ACM gadget (`0525:a4a7`) exposing a login prompt on `/dev/ttyGS0` (`/dev/ttyACM0` on Linux, COM port on Windows) for offline triage or fixing network configs.
+
+### 5. Keeping Updated
+
+- **Debian OS & Docker Engine:** Standard APT updates directly on the phone:
+  ```bash
+  sudo apt update && sudo apt upgrade
+  ```
+- **Stock bootloader, radio & `/vendor` firmware blobs:** Use `tools/update-firmware.py` with an unpacked, signature-verified GrapheneOS or Google factory image directory. It updates `bootloader` across both A/B slots safely (`--slot=other` + `reboot-bootloader`), updates `radio`, and refreshes `super` **without touching `userdata`, `metadata`, `boot`, `vendor_boot`, or `dtbo`**:
+  ```bash
+  # Always preview the plan first with --dry-run
+  python tools/update-firmware.py \
+    --firmware-dir path/to/raven-install-YYYYMMDD00 \
+    --device raven \
+    --slot b \
+    --dry-run
+
+  # Run live (add --skip-super or --only-bootloader-radio to skip rewriting super)
+  python tools/update-firmware.py \
+    --firmware-dir path/to/raven-install-YYYYMMDD00 \
+    --device raven \
+    --slot b
+  ```
+
+## Safety & Recovery
+
+- **A/B slot preservation:** Flash `headless-phone` to one slot (`a` or `b`) while keeping the opposite slot as a known-good boot fallback during kernel iteration. Note that `userdata` is shared across slots — returning to stock Android requires wiping/restoring `userdata` with a factory image.
+- **Bootloader anti-rollback warning:** On Google Tensor devices, marking a slot successful (`DEVINFO_FLAG_SUCCESSFUL=1`) causes ABL to advance one-way, device-wide anti-rollback counters (`ap-ar-ns` / `ap-ar-s`) on the next boot. Always keep **both** A/B slots on the same bootloader version (`tools/update-firmware.py` handles this automatically). `headless-mark-boot-ok.py` refuses to write `devinfo` unless `ssh.service` and a carrier-up global uplink are verified **and** the running bootloader matches `BOOTCTRL_ALLOW_BOOTLOADERS` (kept `BOOTCTRL_BACKEND="none"` on unverified profiles like `oriole`).
+- **Hardware watchdog:** `s3c2410_wdt` loads in Stage 1 initramfs to keep ABL's ~180 s boot watchdog alive and hands off to `systemd` (`RuntimeWatchdogSec=30s`, `RebootWatchdogSec=2min`) so a wedged headless node automatically reboots.
+- **Battery swelling protection:** `headless-charge-limit.sh` configures `google,charger` sysfs limits on boot to cap battery charge between **55% and 70%** for safe 24/7 operation.
+- **Recovery:** Hold **Volume Down** while rebooting (or use the USB `ttyGS0` serial console) to enter fastboot, switch slots (`fastboot --set-active=<a|b>`), or re-flash a boot image set.
+
+## Documentation & Layout
+
+- [docs/architecture.md](docs/architecture.md) — System design, multi-device strategy, boot chain, and hardware notes
+- [docs/plan.md](docs/plan.md) — Bring-up milestones, verification log, and hardware roadmap
+- `devices/<codename>/` — Per-device kernel/boot profiles (`device.env`, `modules.boot`)
+- `kernel/`, `initramfs/`, `rootfs/` — Reproducible kernel, Header v4 boot image, and Debian rootfs builders
+- `tools/` — Cross-platform host tools (`flash.py`, `mkconfig.py`, `update-firmware.py`)
+- `tests/` — Unit test suite (`python -m unittest discover -s tests -v`)
+
+## Licensing
+
+- **Original `headless-phone` repository:** Build scripts, initramfs `init`, host tools, rootfs overlay units/configs, and documentation authored in this repository are licensed under the [GNU Affero General Public License v3.0 only (`AGPL-3.0-only`)](LICENSE).
+- **Kernel patches (`kernel/patches/`):** Patches targeting the Linux kernel are licensed under **GPL-2.0-only**, matching the Linux kernel.
+- **Published binary artifacts (CI & GitHub Releases):** Prebuilt boot bundles (`headless-phone-boot-<device>.tar.zst`) and Debian rootfs images (`userdata-<device>.simg.zst`) redistribute third-party open-source software under their respective licenses, accompanied by complete corresponding source archives from the same download location:
+  - **Linux kernel, DTBs, and kernel modules (`GPL-2.0-only`):** Built from pinned GrapheneOS `kernel_pixel_6.1` and `kernel_common-6.1` commits plus `kernel/patches/` and `kernel/headless.fragment`. Every CI boot artifact and GitHub Release uploads the complete patched kernel + out-of-tree module + Kleaf build source archive (`kernel-source-<device>.tar.zst`, including resolved `kernel.config`, `build-info.txt`, `VERSIONS.env`, `headless.fragment`, and `patches/`), alongside `SOURCES-AND-LICENSES-boot-<device>.txt` (also embedded inside the boot bundle).
+  - **BusyBox (`GPL-2.0-only` / `GPL-2.0`):** Initramfs embeds Ubuntu Ports `busybox-static:arm64`; its exact matching Debian/Ubuntu source package (`busybox-source-<device>.tar.zst`, containing `.dsc`, `.orig.tar.*`, and `.debian.tar.*`) is uploaded alongside every boot bundle artifact and attached to every GitHub Release.
+  - **Debian 13 (`trixie`) & Docker Engine (`GPL`/`LGPL`/`Apache-2.0`/`MIT`/`BSD`, plus Debian `non-free-firmware` for `firmware-realtek`):** Every rootfs artifact and GitHub Release includes `rootfs-debian-source-<device>.tar` containing the exact matching Debian `main` source packages (`.dsc`, `.orig.tar.*`, `.debian.tar.*`) for every installed Debian `main` package, plus `SOURCES-AND-LICENSES-rootfs-<device>.txt` containing the complete installed `dpkg` binary-to-source package manifest, Debian `deb-src` URLs, and Apache-2.0 Docker CE upstream source repositories.
+  - **Proprietary Android `/vendor` firmware is never redistributed:** stock `/vendor` blobs remain on the device's own `super` partition and are mounted block-level read-only at runtime.
