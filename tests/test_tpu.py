@@ -1,0 +1,1128 @@
+#!/usr/bin/env python3
+"""Unit tests for rootfs/overlay/usr/local/bin/headless-tpu.py."""
+
+from __future__ import annotations
+
+import base64
+import contextlib
+import importlib.util
+import io
+import json
+import math
+import os
+import pathlib
+import struct
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
+SCRIPT_PATH = REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / "bin" / "headless-tpu.py"
+
+_spec = importlib.util.spec_from_file_location("headless_tpu", SCRIPT_PATH)
+assert _spec and _spec.loader
+tpu = importlib.util.module_from_spec(_spec)
+sys.modules[_spec.name] = tpu
+_spec.loader.exec_module(tpu)
+
+
+# ---------------------------------------------------------------------------
+# Minimal FlatBuffer builder for constructing synthetic TFLite v3 test models
+# ---------------------------------------------------------------------------
+
+
+class _MiniFB:
+    """Bottom-up FlatBuffer builder matching the TFLite v3 binary schema."""
+
+    def __init__(self) -> None:
+        self.buf = bytearray()
+
+    def _pad(self, align: int) -> None:
+        rem = len(self.buf) % align
+        if rem:
+            self.buf.extend(b"\x00" * (align - rem))
+
+    def add_bytes_vec(self, data: bytes) -> int:
+        self._pad(4)
+        off = len(self.buf)
+        self.buf.extend(struct.pack("<I", len(data)))
+        self.buf.extend(data)
+        self._pad(4)
+        return off
+
+    def add_str(self, s: str) -> int:
+        raw = s.encode("utf-8")
+        self._pad(4)
+        off = len(self.buf)
+        self.buf.extend(struct.pack("<I", len(raw)))
+        self.buf.extend(raw + b"\x00")
+        self._pad(4)
+        return off
+
+    def add_i32_vec(self, vals: list[int]) -> int:
+        self._pad(4)
+        off = len(self.buf)
+        self.buf.extend(struct.pack("<I", len(vals)))
+        for v in vals:
+            self.buf.extend(struct.pack("<i", v))
+        return off
+
+    def add_f32_vec(self, vals: list[float]) -> int:
+        self._pad(4)
+        off = len(self.buf)
+        self.buf.extend(struct.pack("<I", len(vals)))
+        for v in vals:
+            self.buf.extend(struct.pack("<f", v))
+        return off
+
+    def add_i64_vec(self, vals: list[int]) -> int:
+        self._pad(8)
+        off = len(self.buf)
+        self.buf.extend(struct.pack("<I", len(vals)))
+        for v in vals:
+            self.buf.extend(struct.pack("<q", v))
+        return off
+
+    def add_table_vec(self, target_offs: list[int]) -> int:
+        self._pad(4)
+        off = len(self.buf)
+        self.buf.extend(struct.pack("<I", len(target_offs)))
+        for tgt in target_offs:
+            slot = len(self.buf)
+            # In FlatBuffers, uoffset32 is forward from slot, so ensure targets are written AFTER vectors
+            # OR write vectors first and patch targets below.
+            self.buf.extend(struct.pack("<I", tgt - slot))
+        return off
+
+    def add_table(self, num_fields: int, fields: dict[int, tuple[str, int]]) -> int:
+        """Emit a FlatBuffer table where `fields` maps field_idx -> (kind, value).
+
+        Kinds: 'u8', 'u32', 'i32', 'off' (uoffset32 to target >= table_end).
+        """
+        self._pad(4)
+        vtable_off = len(self.buf)
+        vtable_size = 4 + 2 * num_fields
+        self.buf.extend(b"\x00" * vtable_size)
+        self._pad(4)
+        tbl_off = len(self.buf)
+        self.buf.extend(struct.pack("<i", tbl_off - vtable_off))
+
+        field_offsets = [0] * num_fields
+        for fi in range(num_fields):
+            if fi not in fields:
+                continue
+            kind, val = fields[fi]
+            if kind == "u8":
+                field_offsets[fi] = len(self.buf) - tbl_off
+                self.buf.append(val & 0xFF)
+            elif kind == "u32":
+                self._pad(4)
+                field_offsets[fi] = len(self.buf) - tbl_off
+                self.buf.extend(struct.pack("<I", val))
+            elif kind == "i32":
+                self._pad(4)
+                field_offsets[fi] = len(self.buf) - tbl_off
+                self.buf.extend(struct.pack("<i", val))
+            elif kind == "off":
+                self._pad(4)
+                slot = len(self.buf)
+                field_offsets[fi] = slot - tbl_off
+                self.buf.extend(struct.pack("<I", val - slot))
+            else:
+                raise ValueError(kind)
+
+        self._pad(4)
+        obj_size = len(self.buf) - tbl_off
+        struct.pack_into("<HH", self.buf, vtable_off, vtable_size, obj_size)
+        for fi, fo in enumerate(field_offsets):
+            struct.pack_into("<H", self.buf, vtable_off + 4 + 2 * fi, fo)
+        return tbl_off
+
+
+def _build_flexbuffers_map(entries: dict[str, object]) -> bytes:
+    """Build a valid FlatBuffers FlexBuffers root Map (4-byte element width)."""
+    buf = bytearray()
+    items = sorted(entries.items(), key=lambda kv: kv[0])
+
+    # 1. NUL-terminated key strings
+    key_offs: list[int] = []
+    for k, _ in items:
+        key_offs.append(len(buf))
+        buf.extend(k.encode("utf-8") + b"\x00")
+
+    # 2. String value payloads (u32 length prefix followed by UTF-8 + NUL)
+    str_offs: dict[int, int] = {}
+    for idx, (_, v) in enumerate(items):
+        if isinstance(v, str):
+            rem = len(buf) % 4
+            if rem:
+                buf.extend(b"\x00" * (4 - rem))
+            raw = v.encode("utf-8")
+            buf.extend(struct.pack("<I", len(raw)))
+            str_offs[idx] = len(buf)
+            buf.extend(raw + b"\x00")
+
+    def pad4() -> None:
+        rem = len(buf) % 4
+        if rem:
+            buf.extend(b"\x00" * (4 - rem))
+
+    # 3. Keys typed vector: [u32 count] [u32 rel_off_0] ...
+    pad4()
+    buf.extend(struct.pack("<I", len(items)))
+    keys_off = len(buf)
+    for k_off in key_offs:
+        slot = len(buf)
+        buf.extend(struct.pack("<I", slot - k_off))
+
+    # 4. Map header: [keys_rel_off, keys_width=4, count]
+    pad4()
+    keys_slot = len(buf)
+    buf.extend(struct.pack("<III", keys_slot - keys_off, 4, len(items)))
+    map_off = len(buf)
+
+    # 5. Values vector (elem_width=4) + packed type bytes
+    type_bytes = bytearray()
+    for idx, (_, v) in enumerate(items):
+        if isinstance(v, bool):
+            buf.extend(struct.pack("<I", 1 if v else 0))
+            type_bytes.append((tpu._FBT_BOOL << 2) | 0)
+        elif isinstance(v, int):
+            buf.extend(struct.pack("<i", v))
+            type_bytes.append((tpu._FBT_INT << 2) | 2)
+        elif isinstance(v, float):
+            buf.extend(struct.pack("<f", v))
+            type_bytes.append((tpu._FBT_FLOAT << 2) | 2)
+        elif isinstance(v, str):
+            slot = len(buf)
+            buf.extend(struct.pack("<I", slot - str_offs[idx]))
+            type_bytes.append((tpu._FBT_STRING << 2) | 2)
+        elif v is None:
+            buf.extend(struct.pack("<I", 0))
+            type_bytes.append((tpu._FBT_NULL << 2) | 0)
+        else:
+            raise TypeError(f"unsupported test FlexBuffers value type: {type(v)!r}")
+    buf.extend(type_bytes)
+
+    # 6. Root trailer: [u32 rel_off to map] [packed_type=(FBT_MAP<<2)|2] [parent_width=4]
+    pad4()
+    root_off = len(buf)
+    buf.extend(struct.pack("<IBB", root_off - map_off, (tpu._FBT_MAP << 2) | 2, 4))
+    return bytes(buf)
+
+
+def build_synthetic_ssd_tflite(
+    *,
+    anchors: list[tuple[float, float, float, float]],
+    include_postprocess: bool = True,
+    share_box_dequant: bool = False,
+    score_channels: int = 91,
+    include_custom_options: bool = True,
+    postprocess_options: dict[str, object] | None = None,
+) -> bytes:
+    """Build a valid minimal TFLite v3 SSD FlatBuffer matching MobileDet's graph structure.
+
+    Tensors:
+      0: input          UINT8  [1, 320, 320, 3]
+      1: anchors        F32    [N, 4]  (buffer 1)
+      2: boxes_u8       UINT8  [1, N, 4]  (scale=0.1, zp=128)
+      3: boxes_f32      F32    [1, N, 4]
+      4: scores_u8      UINT8  [1, N, score_channels] (scale=1/256, zp=0)
+      5: scores_f32     F32    [1, N, score_channels]
+      6..9: postprocess outputs F32 []
+    Ops:
+      0: CONV_2D (builtin=3)           0 -> 2
+      1: DEQUANTIZE (builtin=6)        2 -> 3
+      2: LOGISTIC (builtin=14)         0 -> 4   (or uses 3 if share_box_dequant)
+      3: DEQUANTIZE (builtin=6)        4 -> 5
+      4: CUSTOM TFLite_Detection_PostProcess [3, 5, 1] -> [6, 7, 8, 9]
+    """
+    # Use a two-pass layout with flatbuffers-style forward offsets by building from leaves upward
+    # in reverse? Even cleaner: write placeholders at start and fill payload after!
+    # Wait: _FlatBufReader uses UNSIGNED u32 forward offsets (pos + u32(pos)), so every referenced
+    # child MUST live at a HIGHER offset than the table/vector slot referencing it!
+    fb = _MiniFB()
+    # Header: u32 root_offset, char[4] "TFL3"
+    fb.buf.extend(struct.pack("<I4s", 0, b"TFL3"))
+
+    # Reserve root table + vectors using a simple patch helper:
+    patches: list[tuple[int, str]] = []
+    targets: dict[str, int] = {}
+
+    def emit_table_patched(name: str, num_fields: int, fields: dict[int, tuple[str, object]]) -> int:
+        fb._pad(4)
+        vtable_off = len(fb.buf)
+        vtable_size = 4 + 2 * num_fields
+        fb.buf.extend(b"\x00" * vtable_size)
+        fb._pad(4)
+        tbl_off = len(fb.buf)
+        targets[name] = tbl_off
+        fb.buf.extend(struct.pack("<i", tbl_off - vtable_off))
+        foffs = [0] * num_fields
+        for fi in range(num_fields):
+            if fi not in fields:
+                continue
+            kind, val = fields[fi]
+            if kind == "u8":
+                foffs[fi] = len(fb.buf) - tbl_off
+                fb.buf.append(int(val) & 0xFF)
+            elif kind == "u32":
+                fb._pad(4)
+                foffs[fi] = len(fb.buf) - tbl_off
+                fb.buf.extend(struct.pack("<I", int(val)))
+            elif kind == "i32":
+                fb._pad(4)
+                foffs[fi] = len(fb.buf) - tbl_off
+                fb.buf.extend(struct.pack("<i", int(val)))
+            elif kind == "ref":
+                fb._pad(4)
+                slot = len(fb.buf)
+                foffs[fi] = slot - tbl_off
+                patches.append((slot, str(val)))
+                fb.buf.extend(struct.pack("<I", 0))
+        fb._pad(4)
+        obj_size = len(fb.buf) - tbl_off
+        struct.pack_into("<HH", fb.buf, vtable_off, vtable_size, obj_size)
+        for fi, fo in enumerate(foffs):
+            struct.pack_into("<H", fb.buf, vtable_off + 4 + 2 * fi, fo)
+        return tbl_off
+
+    def emit_ref_vec(name: str, item_names: list[str]) -> int:
+        fb._pad(4)
+        off = len(fb.buf)
+        targets[name] = off
+        fb.buf.extend(struct.pack("<I", len(item_names)))
+        for item in item_names:
+            slot = len(fb.buf)
+            patches.append((slot, item))
+            fb.buf.extend(struct.pack("<I", 0))
+        return off
+
+    # 1. Root Model table (fields: 0=version, 1=opcodes, 2=subgraphs, 4=buffers, 7=signature_defs)
+    root_off = emit_table_patched(
+        "root",
+        8,
+        {
+            0: ("u32", 3),
+            1: ("ref", "opcodes_vec"),
+            2: ("ref", "subgraphs_vec"),
+            4: ("ref", "buffers_vec"),
+            7: ("ref", "sig_vec"),
+        },
+    )
+    struct.pack_into("<I", fb.buf, 0, root_off)
+
+    # 2. Top-level vectors (written BEFORE their referenced tables so all u32 offsets are positive!)
+    emit_ref_vec("opcodes_vec", ["oc0", "oc1", "oc2", "oc3"])
+    emit_ref_vec("subgraphs_vec", ["sg0"])
+    emit_ref_vec("buffers_vec", ["buf0", "buf1"])
+    emit_ref_vec("sig_vec", ["sig0"])
+
+    # 3. Subgraph 0
+    emit_table_patched(
+        "sg0",
+        5,
+        {
+            0: ("ref", "tensors_vec"),
+            1: ("ref", "sg_in"),
+            2: ("ref", "sg_out"),
+            3: ("ref", "ops_vec"),
+        },
+    )
+    emit_ref_vec("tensors_vec", [f"t{i}" for i in range(10)])
+    op_names = ["op0", "op1", "op2", "op3"] + (["op4"] if include_postprocess else [])
+    emit_ref_vec("ops_vec", op_names)
+
+    # 4. Operator codes (0: CONV=3, 1: DEQUANT=6, 2: LOGISTIC=14, 3: CUSTOM=32)
+    emit_table_patched("oc0", 4, {0: ("u8", 3), 3: ("i32", 3)})
+    emit_table_patched("oc1", 4, {0: ("u8", 6), 3: ("i32", 6)})
+    emit_table_patched("oc2", 4, {0: ("u8", 14), 3: ("i32", 14)})
+    emit_table_patched("oc3", 4, {0: ("u8", 32), 1: ("ref", "pp_code_str"), 3: ("i32", 32)})
+
+    # 5. Buffers (buf0=empty, buf1=anchors float32)
+    emit_table_patched("buf0", 1, {})
+    emit_table_patched("buf1", 1, {0: ("ref", "anchors_bytes")})
+    emit_table_patched("sig0", 1, {})
+
+    # 6. Tensors
+    n = len(anchors)
+    tensor_specs = [
+        (0, "input", [1, 320, 320, 3], 3, 0, None),
+        (1, "anchors", [n, 4], 0, 1, None),
+        (2, "boxes_u8", [1, n, 4], 3, 0, (0.1, 128)),
+        (3, "boxes_f32", [1, n, 4], 0, 0, None),
+        (4, "scores_u8", [1, n, score_channels], 3, 0, (1.0 / 256.0, 0)),
+        (5, "scores_f32", [1, n, score_channels], 0, 0, None),
+        (6, "pp_0", [], 0, 0, None),
+        (7, "pp_1", [], 0, 0, None),
+        (8, "pp_2", [], 0, 0, None),
+        (9, "pp_3", [], 0, 0, None),
+    ]
+    for idx, nm, sh, ty, bi, q in tensor_specs:
+        fields: dict[int, tuple[str, object]] = {
+            0: ("ref", f"t{idx}_sh"),
+            1: ("u8", ty),
+            2: ("u32", bi),
+            3: ("ref", f"t{idx}_nm"),
+        }
+        if q is not None:
+            fields[4] = ("ref", f"t{idx}_q")
+        emit_table_patched(f"t{idx}", 5, fields)
+
+    for idx, _, _, _, _, q in tensor_specs:
+        if q is not None:
+            emit_table_patched(f"t{idx}_q", 4, {2: ("ref", f"t{idx}_qsc"), 3: ("ref", f"t{idx}_qzp")})
+
+    # 7. Operators
+    op_defs = [
+        ("op0", 0, [0], [2]),
+        ("op1", 1, [2], [3]),
+        ("op2", 2, [3] if share_box_dequant else [0], [4]),
+        ("op3", 1, [4], [5]),
+    ]
+    if include_postprocess:
+        op_defs.append(("op4", 3, [3, 5, 1], [6, 7, 8, 9]))
+    for oname, oc_i, _, _ in op_defs:
+        op_fields: dict[int, tuple[str, object]] = {
+            0: ("u32", oc_i),
+            1: ("ref", f"{oname}_in"),
+            2: ("ref", f"{oname}_out"),
+        }
+        num_op_fields = 3
+        if oname == "op4" and include_custom_options:
+            op_fields[5] = ("ref", "pp_custom_opts")
+            num_op_fields = 6
+        emit_table_patched(oname, num_op_fields, op_fields)
+
+    # 8. Leaf vectors & strings
+    targets["sg_in"] = fb.add_i32_vec([0])
+    targets["sg_out"] = fb.add_i32_vec([6, 7, 8, 9] if include_postprocess else [3, 5])
+    targets["pp_code_str"] = fb.add_str(tpu.POSTPROCESS_CUSTOM_CODE)
+    if include_postprocess and include_custom_options:
+        opts = (
+            postprocess_options
+            if postprocess_options is not None
+            else {
+                "y_scale": 10.0,
+                "x_scale": 10.0,
+                "h_scale": 5.0,
+                "w_scale": 5.0,
+                "num_classes": score_channels - 1 if score_channels > 1 else score_channels,
+                "max_detections": 10,
+                "use_regular_nms": False,
+            }
+        )
+        targets["pp_custom_opts"] = fb.add_bytes_vec(_build_flexbuffers_map(opts))
+    anc_raw = b"".join(struct.pack("<4f", *a) for a in anchors)
+    targets["anchors_bytes"] = fb.add_bytes_vec(anc_raw)
+    for idx, nm, sh, _, _, q in tensor_specs:
+        targets[f"t{idx}_sh"] = fb.add_i32_vec(sh)
+        targets[f"t{idx}_nm"] = fb.add_str(nm)
+        if q is not None:
+            targets[f"t{idx}_qsc"] = fb.add_f32_vec([q[0]])
+            targets[f"t{idx}_qzp"] = fb.add_i64_vec([q[1]])
+    for oname, _, ins, outs in op_defs:
+        targets[f"{oname}_in"] = fb.add_i32_vec(ins)
+        targets[f"{oname}_out"] = fb.add_i32_vec(outs)
+
+    for slot, tgt_name in patches:
+        tgt = targets[tgt_name]
+        assert tgt > slot, f"non-forward offset for {tgt_name}: {tgt} <= {slot}"
+        struct.pack_into("<I", fb.buf, slot, tgt - slot)
+
+    return bytes(fb.buf)
+
+
+class TestSsdStripper(unittest.TestCase):
+    def test_strip_ssd_removes_postprocess_and_dequantize_and_clears_signature_defs(self) -> None:
+        anchors = [(0.5, 0.5, 0.4, 0.4), (0.25, 0.25, 0.2, 0.2)]
+        raw = build_synthetic_ssd_tflite(anchors=anchors, include_postprocess=True)
+
+        patched, meta = tpu.strip_ssd_postprocess(raw)
+
+        # Verify stripped metadata
+        self.assertEqual(meta["format"], "headless-tpu-ssd-v1")
+        self.assertEqual(meta["num_anchors"], 2)
+        self.assertEqual(meta["num_classes"], 91)
+        self.assertEqual(meta["postprocess_num_classes"], 90)
+        self.assertTrue(meta["has_background_class"])
+        self.assertEqual(meta["scales"], {"y": 10.0, "x": 10.0, "h": 5.0, "w": 5.0})
+        self.assertEqual(meta["postprocess"]["max_detections"], 10)
+        self.assertFalse(meta["postprocess"]["use_regular_nms"])
+        self.assertEqual(meta["boxes"]["name"], "boxes_u8")
+        self.assertEqual(meta["boxes"]["dtype"], "uint8")
+        self.assertAlmostEqual(meta["boxes"]["scale"], 0.1, places=5)
+        self.assertEqual(meta["boxes"]["zero_point"], 128)
+        self.assertEqual(meta["scores"]["name"], "scores_u8")
+        self.assertEqual(meta["scores"]["dtype"], "uint8")
+        self.assertAlmostEqual(meta["scores"]["scale"], 1.0 / 256.0, places=6)
+        self.assertEqual(meta["scores"]["zero_point"], 0)
+        self.assertEqual(meta["stripped_op_indices"], [1, 3, 4])
+
+        decoded_anc = struct.unpack("<8f", base64.b64decode(meta["anchors_f32_b64"]))
+        self.assertAlmostEqual(decoded_anc[0], 0.5, places=5)
+        self.assertAlmostEqual(decoded_anc[7], 0.2, places=5)
+
+        # Verify patched FlatBuffer structure directly via _FlatBufReader
+        r = tpu._FlatBufReader(patched)
+        root = r.u32(0)
+        self.assertEqual(r.table_field(root, 7), 0)  # signature_defs cleared
+        sg = r.read_table_vec(r.table_field(root, 2))[0][0]
+        outs, _ = r.read_i32_vec(r.table_field(sg, 2))
+        ops, _ = r.read_table_vec(r.table_field(sg, 3))
+        self.assertEqual(outs, [2, 4])  # boxes_u8, scores_u8
+        self.assertEqual(len(ops), 2)   # only CONV_2D (op0) and LOGISTIC (op2) remain
+
+        # Confirm shifted operator table offset still resolves cleanly to op2 (LOGISTIC, oc=2)
+        oc_idx = r.u32(r.table_field(ops[1], 0))
+        self.assertEqual(oc_idx, 2)
+
+    def test_strip_ssd_preserves_shared_dequantize(self) -> None:
+        raw = build_synthetic_ssd_tflite(
+            anchors=[(0.5, 0.5, 0.4, 0.4)],
+            include_postprocess=True,
+            share_box_dequant=True,
+        )
+        patched, meta = tpu.strip_ssd_postprocess(raw)
+        # op1 (box DEQUANTIZE) feeds op2, so only op3 (score DEQUANTIZE) and op4 (PostProcess) may be dropped!
+        self.assertEqual(meta["stripped_op_indices"], [3, 4])
+        self.assertEqual(meta["boxes"]["name"], "boxes_f32")
+        self.assertEqual(meta["scores"]["name"], "scores_u8")
+
+        r = tpu._FlatBufReader(patched)
+        sg = r.read_table_vec(r.table_field(r.u32(0), 2))[0][0]
+        outs, _ = r.read_i32_vec(r.table_field(sg, 2))
+        self.assertEqual(outs, [3, 4])
+
+    def test_strip_ssd_rejects_invalid_and_non_ssd_models(self) -> None:
+        with self.assertRaises(ValueError):
+            tpu.strip_ssd_postprocess(b"not-a-tflite")
+        non_ssd = build_synthetic_ssd_tflite(anchors=[(0.5, 0.5, 0.2, 0.2)], include_postprocess=False)
+        with self.assertRaises(ValueError):
+            tpu.strip_ssd_postprocess(non_ssd)
+
+    def test_strip_ssd_reads_custom_scales_and_no_background_class(self) -> None:
+        raw = build_synthetic_ssd_tflite(
+            anchors=[(0.5, 0.5, 0.4, 0.4)],
+            score_channels=20,
+            postprocess_options={
+                "y_scale": 12.5,
+                "x_scale": 8.0,
+                "h_scale": 6.0,
+                "w_scale": 4.0,
+                "num_classes": 20,
+            },
+        )
+        _, meta = tpu.strip_ssd_postprocess(raw)
+        self.assertEqual(meta["num_classes"], 20)
+        self.assertEqual(meta["postprocess_num_classes"], 20)
+        self.assertFalse(meta["has_background_class"])
+        self.assertAlmostEqual(meta["scales"]["y"], 12.5, places=5)
+        self.assertAlmostEqual(meta["scales"]["x"], 8.0, places=5)
+        self.assertAlmostEqual(meta["scales"]["h"], 6.0, places=5)
+        self.assertAlmostEqual(meta["scales"]["w"], 4.0, places=5)
+
+        # Decode with has_background_class=False -> class index 0 stays class_id 0!
+        boxes_u8 = bytes([128, 128, 128, 128])
+        scores_u8 = bytearray(20)
+        scores_u8[0] = 220
+        dets = tpu.decode_ssd_detections(boxes_u8, bytes(scores_u8), meta, score_threshold=0.5)
+        self.assertEqual(len(dets), 1)
+        self.assertEqual(dets[0]["class_id"], 0)
+
+    def test_strip_ssd_rejects_missing_or_invalid_postprocess_options(self) -> None:
+        anchors = [(0.5, 0.5, 0.2, 0.2)]
+        no_opts = build_synthetic_ssd_tflite(anchors=anchors, include_custom_options=False)
+        with self.assertRaisesRegex(ValueError, "custom_options"):
+            tpu.strip_ssd_postprocess(no_opts)
+
+        missing_scale = build_synthetic_ssd_tflite(
+            anchors=anchors,
+            postprocess_options={"x_scale": 10.0, "h_scale": 5.0, "w_scale": 5.0, "num_classes": 90},
+        )
+        with self.assertRaisesRegex(ValueError, "y_scale"):
+            tpu.strip_ssd_postprocess(missing_scale)
+
+        bool_nc = build_synthetic_ssd_tflite(
+            anchors=anchors,
+            score_channels=2,
+            postprocess_options={
+                "y_scale": 10.0,
+                "x_scale": 10.0,
+                "h_scale": 5.0,
+                "w_scale": 5.0,
+                "num_classes": True,
+            },
+        )
+        with self.assertRaisesRegex(ValueError, "num_classes"):
+            tpu.strip_ssd_postprocess(bool_nc)
+
+        mismatch_nc = build_synthetic_ssd_tflite(
+            anchors=anchors,
+            score_channels=91,
+            postprocess_options={
+                "y_scale": 10.0,
+                "x_scale": 10.0,
+                "h_scale": 5.0,
+                "w_scale": 5.0,
+                "num_classes": 80,
+            },
+        )
+        with self.assertRaisesRegex(ValueError, "does not match"):
+            tpu.strip_ssd_postprocess(mismatch_nc)
+
+
+class TestFlexBuffersAndBounds(unittest.TestCase):
+    def test_parse_flexbuffers_map_scalars_and_errors(self) -> None:
+        payload = _build_flexbuffers_map(
+            {
+                "y_scale": 10.5,
+                "num_classes": 90,
+                "use_regular_nms": True,
+                "label": "coco",
+                "empty": None,
+            }
+        )
+        parsed = tpu.parse_flexbuffers_map(payload)
+        self.assertAlmostEqual(parsed["y_scale"], 10.5, places=5)
+        self.assertEqual(parsed["num_classes"], 90)
+        self.assertIs(parsed["use_regular_nms"], True)
+        self.assertEqual(parsed["label"], "coco")
+        self.assertIsNone(parsed["empty"])
+
+        # Truncated / bad root width / non-Map / out-of-bounds indirect offset -> ValueError
+        for bad in (
+            b"",
+            b"\x01\x02",
+            b"\x00\x00\x00\x00\x26\x03",  # invalid parent_width=3
+            b"\x00\x00\x00\x00\x06\x04",  # root_type=1 (INT, not MAP)
+            b"\xff\x00\x00\x00\x26\x04",  # indirect target < 0
+            payload[:-2] + bytes([payload[-2], 8]),  # root width exceeds payload
+        ):
+            with self.assertRaises(ValueError):
+                tpu.parse_flexbuffers_map(bad)
+
+    def test_flatbuf_reader_rejects_corrupt_and_out_of_bounds(self) -> None:
+        # Valid TFL3 header with out-of-range root table offset
+        bad_root = struct.pack("<I4sQ", 0x10000, b"TFL3", 0)
+        with self.assertRaises(ValueError):
+            tpu.strip_ssd_postprocess(bad_root)
+
+        # Corrupt vtable offset pointing outside buffer
+        corrupt_vt = bytearray(build_synthetic_ssd_tflite(anchors=[(0.5, 0.5, 0.2, 0.2)]))
+        root = struct.unpack_from("<I", corrupt_vt, 0)[0]
+        struct.pack_into("<i", corrupt_vt, root, 0x7FFFFFF)
+        with self.assertRaises(ValueError):
+            tpu.strip_ssd_postprocess(bytes(corrupt_vt))
+
+        # Truncated string / bytes / vector claims longer than buffer
+        r = tpu._FlatBufReader(struct.pack("<II", 4, 1000))
+        with self.assertRaises(ValueError):
+            r.read_str(0)
+        with self.assertRaises(ValueError):
+            r.read_bytes_vec(0)
+        with self.assertRaises(ValueError):
+            r.read_i32_vec(0)
+        with self.assertRaises(ValueError):
+            r.read_table_vec(0)
+
+        # Negative tensor index in subgraph inputs must raise ValueError, not index from end
+        neg_in = bytearray(build_synthetic_ssd_tflite(anchors=[(0.5, 0.5, 0.2, 0.2)]))
+        rr = tpu._FlatBufReader(neg_in)
+        sg = rr.read_table_vec(rr.table_field(rr.u32(0), 2))[0][0]
+        _, in_vec_off = rr.read_i32_vec(rr.table_field(sg, 1))
+        struct.pack_into("<i", neg_in, in_vec_off + 4, -1)
+        with self.assertRaises(ValueError):
+            tpu.strip_ssd_postprocess(bytes(neg_in))
+
+    def test_flatbuf_reader_reads_multi_element_i64_vec(self) -> None:
+        buf = bytearray()
+        buf.extend(struct.pack("<I", 4))  # field offset -> vector at offset 4
+        buf.extend(struct.pack("<Iqq", 2, -128, 0x0102030405060708))
+        r = tpu._FlatBufReader(buf)
+        self.assertEqual(r.read_i64_vec(0), [-128, 0x0102030405060708])
+
+
+class TestSsdDecodeAndNms(unittest.TestCase):
+    def test_iou_and_nms_per_class(self) -> None:
+        self.assertAlmostEqual(tpu.compute_iou((0.0, 0.0, 1.0, 1.0), (0.0, 0.0, 1.0, 1.0)), 1.0)
+        self.assertAlmostEqual(tpu.compute_iou((0.0, 0.0, 0.4, 0.4), (0.5, 0.5, 0.9, 0.9)), 0.0)
+        self.assertAlmostEqual(tpu.compute_iou((0.0, 0.0, 0.5, 0.5), (0.25, 0.0, 0.75, 0.5)), 1.0 / 3.0)
+
+        # 3 anchors:
+        #   0: bird @ [0.1..0.9, 0.1..0.9] score ~0.85
+        #   1: bird overlapping anchor 0 strongly -> suppressed by NMS
+        #   2: person overlapping anchor 0 strongly -> DIFFERENT class, must be kept!
+        anchors = [
+            (0.5, 0.5, 0.8, 0.8),
+            (0.51, 0.51, 0.8, 0.8),
+            (0.5, 0.5, 0.8, 0.8),
+        ]
+        meta = {
+            "num_anchors": 3,
+            "num_classes": 91,
+            "has_background_class": True,
+            "scales": {"y": 10.0, "x": 10.0, "h": 5.0, "w": 5.0},
+            "boxes": {"dtype": "uint8", "scale": 0.1, "zero_point": 128},
+            "scores": {"dtype": "uint8", "scale": 1.0 / 256.0, "zero_point": 0},
+            "anchors_f32_b64": base64.b64encode(
+                b"".join(struct.pack("<4f", *a) for a in anchors)
+            ).decode("ascii"),
+        }
+        boxes_u8 = bytes([128] * (3 * 4))  # ty=tx=th=tw=0 -> exact anchor boxes
+        scores_u8 = bytearray(3 * 91)
+        # class 16 (index 16 -> cls_id 15 = bird)
+        scores_u8[0 * 91 + 16] = 218  # 0.8516
+        scores_u8[1 * 91 + 16] = 190  # 0.7422 (suppressed duplicate bird)
+        # class 1 (index 1 -> cls_id 0 = person)
+        scores_u8[2 * 91 + 1] = 180   # 0.7031 (kept different class)
+
+        labels = {0: "person", 15: "bird"}
+        dets = tpu.decode_ssd_detections(
+            boxes_u8,
+            bytes(scores_u8),
+            meta,
+            score_threshold=0.5,
+            iou_threshold=0.5,
+            labels=labels,
+        )
+        self.assertEqual(len(dets), 2)
+        self.assertEqual(dets[0]["class_id"], 15)
+        self.assertEqual(dets[0]["label"], "bird")
+        self.assertAlmostEqual(dets[0]["score"], 218 / 256.0, places=3)
+        self.assertEqual(dets[0]["box"], [0.1, 0.1, 0.9, 0.9])
+        self.assertEqual(dets[1]["class_id"], 0)
+        self.assertEqual(dets[1]["label"], "person")
+
+    def test_load_label_map_numbered_and_plain(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p1 = pathlib.Path(td) / "numbered.txt"
+            p1.write_text("0  person\n15  bird\n\n", encoding="utf-8")
+            self.assertEqual(tpu.load_label_map(p1), {0: "person", 15: "bird"})
+
+            p2 = pathlib.Path(td) / "plain.txt"
+            p2.write_text("background\nmacaw\n", encoding="utf-8")
+            self.assertEqual(tpu.load_label_map(p2), {0: "background", 1: "macaw"})
+
+
+class TestRuntimeHelpersAndCli(unittest.TestCase):
+    def test_resolve_system_extents_prefers_active_slot_and_falls_back(self) -> None:
+        fake_vendor = mock.Mock()
+        # Active slot _b empty, falls back to _a
+        fake_vendor.parse_lp_slot_with_backup.side_effect = [
+            {"vendor_b": [(100, 0, 4096)]},
+            {"system_a": [(2048, 0, 8192)]},
+        ]
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            name, exts = tpu.resolve_system_extents(fake_vendor, pathlib.Path("/dev/sda99"), "_b")
+        self.assertEqual(name, "system_a")
+        self.assertEqual(exts, [(2048, 0, 8192)])
+        self.assertIn("falling back to metadata slot 0", stderr.getvalue())
+
+        # Both slots invalid -> RuntimeError
+        fake_vendor.parse_lp_slot_with_backup.side_effect = ValueError("bad super")
+        with self.assertRaises(RuntimeError):
+            tpu.resolve_system_extents(fake_vendor, pathlib.Path("/dev/sda99"), "_a")
+
+    def test_build_worker_command_checks_files_and_builds_namespaced_invocation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            rt = root / "rt"
+            lib = root / "lib"
+            (rt / "bionic").mkdir(parents=True)
+            (lib / "shim").mkdir(parents=True)
+
+            # Missing files -> clear error
+            with self.assertRaises(RuntimeError):
+                tpu.build_worker_command(["infer", "m.dgc"], runtime_dir=rt, lib_dir=lib)
+
+            (rt / "bionic" / "linker64").write_bytes(b"ELF")
+            (lib / "headless-tpu-worker").write_bytes(b"ELF")
+            (lib / "shim" / "libedgetpu_client.google.so").write_bytes(b"ELF")
+            (lib / "shim" / "libmetrics_logger.so").write_bytes(b"ELF")
+
+            cmd = tpu.build_worker_command(
+                ["serve", "/models/det.dgc", "--power-state", "7"],
+                runtime_dir=rt,
+                lib_dir=lib,
+                vendor_dir=pathlib.Path("/vendor/lib64"),
+            )
+            self.assertEqual(cmd[:3], ["unshare", "-m", "sh"])
+            self.assertEqual(cmd[3], "-c")
+            script = cmd[4]
+            self.assertIn("mount --bind", script)
+            self.assertIn("/vendor/lib64/libedgetpu_client.google.so", script)
+            self.assertIn("/vendor/lib64/libmetrics_logger.so", script)
+            self.assertIn("LD_LIBRARY_PATH=", script)
+            self.assertIn("headless-tpu-worker", script)
+            self.assertIn("serve", script)
+
+    def test_cli_status_and_strip_ssd_end_to_end(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            in_tflite = root / "ssd.tflite"
+            out_tflite = root / "ssd_tpu.tflite"
+            meta_json = root / "ssd_tpu.json"
+            in_tflite.write_bytes(build_synthetic_ssd_tflite(anchors=[(0.5, 0.5, 0.3, 0.3)]))
+
+            stdout = io.StringIO()
+            with contextlib.redirect_stdout(stdout):
+                rc = tpu.main(["strip-ssd", str(in_tflite), str(out_tflite), "--meta", str(meta_json)])
+            self.assertEqual(rc, 0)
+            payload = json.loads(stdout.getvalue())
+            self.assertEqual(payload["status"], "ok")
+            self.assertEqual(payload["num_anchors"], 1)
+            self.assertTrue(out_tflite.is_file())
+            self.assertTrue(meta_json.is_file())
+
+            stdout2 = io.StringIO()
+            with contextlib.redirect_stdout(stdout2):
+                rc2 = tpu.main(["--runtime-dir", str(root / "rt"), "--lib-dir", str(root / "lib"), "status"])
+            self.assertEqual(rc2, 0)
+            st = json.loads(stdout2.getvalue())
+            self.assertFalse(st["runtime_ready"])
+            self.assertFalse(st["worker_present"])
+
+    @unittest.skipIf(os.name != "posix", "atomic directory symlink replacement requires POSIX")
+    def test_publish_bionic_generation_atomic_swap_and_prunes_old(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            rt = pathlib.Path(td) / "rt"
+            rt.mkdir()
+            old_gen = rt / ".bionic.1.1"
+            old_gen.mkdir()
+            for _, fname, _ in tpu.BIONIC_FILES:
+                (old_gen / fname).write_bytes(b"OLD")
+
+            tpu._publish_bionic_generation(rt, old_gen)
+            self.assertTrue((rt / "bionic").is_symlink())
+            self.assertTrue(tpu.is_runtime_ready(rt))
+            self.assertEqual((rt / "bionic" / "linker64").read_bytes(), b"OLD")
+
+            new_gen = rt / ".bionic.2.2"
+            new_gen.mkdir()
+            for _, fname, _ in tpu.BIONIC_FILES:
+                (new_gen / fname).write_bytes(b"NEW")
+
+            tpu._publish_bionic_generation(rt, new_gen)
+            self.assertTrue((rt / "bionic").is_symlink())
+            self.assertEqual((rt / "bionic" / "linker64").read_bytes(), b"NEW")
+            self.assertFalse(old_gen.exists())
+            self.assertTrue(new_gen.exists())
+
+            # Refuses to overwrite an unrelated symlink (live or dangling) at `bionic`
+            live_target = rt / "other_target"
+            live_target.mkdir()
+            for idx, bad_target in enumerate((str(live_target), "/nonexistent/dangling-target")):
+                rt2 = pathlib.Path(td) / f"rt_bad_{idx}"
+                rt2.mkdir()
+                gen_ok = rt2 / ".bionic.3.3"
+                gen_ok.mkdir()
+                for _, fname, _ in tpu.BIONIC_FILES:
+                    (gen_ok / fname).write_bytes(b"ELF")
+                os.symlink(bad_target, rt2 / "bionic")
+                if idx == 0:
+                    self.assertTrue((rt2 / "bionic").exists())
+                else:
+                    self.assertFalse((rt2 / "bionic").exists())
+                with self.assertRaisesRegex(RuntimeError, "refusing to replace non-runtime path"):
+                    tpu._publish_bionic_generation(rt2, gen_ok)
+                self.assertEqual(os.readlink(rt2 / "bionic"), bad_target)
+
+    def test_setup_runtime_preserves_stage_dir_and_reports_error_when_umount_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            rt = pathlib.Path(td) / "rt"
+            fake_vendor = mock.Mock()
+            fake_vendor.find_unique_part_block_device.return_value = pathlib.Path("/dev/sda99")
+            fake_vendor.read_slot_suffix.return_value = "_b"
+            fake_vendor.parse_lp_slot_with_backup.return_value = {"system_b": [(100, 0, 4096)]}
+            fake_vendor.build_dm_table.return_value = "0 4096 linear /dev/sda99 100\n"
+            fake_vendor.verify_readonly_dm.return_value = True
+            fake_vendor.get_mount_entry.return_value = ("/dev/mapper/headless-tpu-sys", "/mnt", "ext4", "ro")
+
+            dm_calls: list[list[str]] = []
+
+            def fake_run(cmd: list[str], **_kwargs: object) -> mock.Mock:
+                dm_calls.append(cmd)
+                if cmd[0] == "dmsetup" and cmd[1] == "create":
+                    return mock.Mock(returncode=0, stdout="", stderr="")
+                if cmd[0] == "umount":
+                    return mock.Mock(returncode=32, stdout="", stderr="target is busy")
+                return mock.Mock(returncode=0, stdout="", stderr="")
+
+            with (
+                mock.patch.object(tpu, "_require_root"),
+                mock.patch.object(tpu, "_load_vendor_lp_module", return_value=fake_vendor),
+                mock.patch.object(tpu, "_mount_readonly"),
+                mock.patch.object(tpu, "is_mountpoint_active", return_value=True),
+                mock.patch.object(tpu.subprocess, "run", side_effect=fake_run),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "cleanup failed.*preserving stage directory"):
+                    tpu.setup_runtime(rt, force=True)
+
+            # dmsetup remove must NOT be invoked while sys_mnt is still mounted
+            self.assertFalse(any(c[:2] == ["dmsetup", "remove"] for c in dm_calls))
+            # Stage directory must still exist (never rmtree'd over an active mount!)
+            stage_dirs = [p for p in rt.iterdir() if p.name.startswith(".stage-")]
+            self.assertEqual(len(stage_dirs), 1)
+            self.assertTrue((stage_dirs[0] / "sys").is_dir())
+            self.assertTrue((stage_dirs[0] / tpu.STAGE_DM_NAME_FILE).is_file())
+            self.assertFalse(tpu.is_runtime_ready(rt))
+
+    def test_teardown_and_setup_ownership_guards_preserve_unrelated_files_and_lock_inode(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            # 1. Unrelated directory with lookalike names (`.stage-notes`, `.bionic.foo`, `.bionic.1.2` with
+            #    extra file, unowned `cache`, unowned `bionic`): teardown must touch NOTHING and not create `.lock`.
+            unrelated = pathlib.Path(td) / "unrelated"
+            unrelated.mkdir()
+            (unrelated / "keep.txt").write_text("precious", encoding="utf-8")
+            (unrelated / ".stage-notes").write_text("my notes", encoding="utf-8")
+            (unrelated / ".stage-unrelated").mkdir()
+            (unrelated / ".stage-unrelated" / "work.txt").write_text("keep", encoding="utf-8")
+            (unrelated / ".bionic.1.2").mkdir()
+            (unrelated / ".bionic.1.2" / "user.txt").write_text("not-bionic", encoding="utf-8")
+            (unrelated / "cache").mkdir()
+            (unrelated / "cache" / "app.dat").write_text("app", encoding="utf-8")
+            (unrelated / "bionic").mkdir()
+            (unrelated / "bionic" / "user_file.txt").write_text("not-tpu", encoding="utf-8")
+
+            tpu.teardown_runtime(unrelated)
+            self.assertEqual((unrelated / "keep.txt").read_text(encoding="utf-8"), "precious")
+            self.assertEqual((unrelated / ".stage-notes").read_text(encoding="utf-8"), "my notes")
+            self.assertEqual((unrelated / ".stage-unrelated" / "work.txt").read_text(encoding="utf-8"), "keep")
+            self.assertEqual((unrelated / ".bionic.1.2" / "user.txt").read_text(encoding="utf-8"), "not-bionic")
+            self.assertEqual((unrelated / "cache" / "app.dat").read_text(encoding="utf-8"), "app")
+            self.assertEqual((unrelated / "bionic" / "user_file.txt").read_text(encoding="utf-8"), "not-tpu")
+            self.assertFalse((unrelated / ".lock").exists())
+
+            # setup_runtime must refuse to claim a non-empty directory with an unowned `cache/`
+            with mock.patch.object(tpu, "_require_root"):
+                with self.assertRaisesRegex(RuntimeError, "refusing to claim"):
+                    tpu.setup_runtime(unrelated)
+            self.assertFalse((unrelated / ".lock").exists())
+            self.assertFalse((unrelated / tpu.RUNTIME_MARKER_FILE).exists())
+            self.assertEqual((unrelated / "cache" / "app.dat").read_text(encoding="utf-8"), "app")
+
+            # 2. Owned runtime directory with mixed unrelated files: removes ONLY verified owned artifacts
+            #    and preserves unrelated files, unowned `.bionic.*`, and `.lock` inode.
+            rt = pathlib.Path(td) / "rt"
+            rt.mkdir()
+            lock_file = rt / ".lock"
+            lock_file.write_bytes(b"")
+            lock_ino_before = lock_file.stat().st_ino
+            (rt / tpu.RUNTIME_MARKER_FILE).write_text(tpu.RUNTIME_MARKER_CONTENT, encoding="utf-8")
+            gen = rt / ".bionic.42.999"
+            gen.mkdir()
+            for _, fname, _ in tpu.BIONIC_FILES:
+                (gen / fname).write_bytes(b"ELF")
+            foreign_bionic = rt / ".bionic.99.100"
+            foreign_bionic.mkdir()
+            (foreign_bionic / "extra_user_file").write_text("do-not-delete", encoding="utf-8")
+            if os.name == "posix":
+                os.symlink(gen.name, rt / "bionic")
+            else:
+                (rt / "bionic").mkdir()
+                for _, fname, _ in tpu.BIONIC_FILES:
+                    (rt / "bionic" / fname).write_bytes(b"ELF")
+            (rt / "cache").mkdir()
+            (rt / "cache" / tpu.CACHE_MARKER_FILE).write_text(tpu.CACHE_MARKER_CONTENT, encoding="utf-8")
+            (rt / "cache" / "model.dgc").write_bytes(b"DGC")
+            (rt / "unrelated_note.txt").write_text("keep", encoding="utf-8")
+            (rt / "other_dir").mkdir()
+            (rt / "other_dir" / "item").write_text("safe", encoding="utf-8")
+
+            tpu.teardown_runtime(rt)
+            self.assertFalse((rt / "bionic").exists() or (rt / "bionic").is_symlink())
+            self.assertFalse(gen.exists())
+            self.assertFalse((rt / "cache").exists())
+            self.assertFalse((rt / tpu.RUNTIME_MARKER_FILE).exists())
+            self.assertEqual((foreign_bionic / "extra_user_file").read_text(encoding="utf-8"), "do-not-delete")
+            self.assertEqual((rt / "unrelated_note.txt").read_text(encoding="utf-8"), "keep")
+            self.assertEqual((rt / "other_dir" / "item").read_text(encoding="utf-8"), "safe")
+            self.assertTrue(lock_file.exists())
+            self.assertEqual(lock_file.stat().st_ino, lock_ino_before)
+
+    def test_is_mountpoint_active_handles_relative_escaped_paths_and_unreadable_mounts(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            spaced_dir = pathlib.Path(td) / "my tpu dir" / ".stage-abc"
+            sys_mnt = spaced_dir / "sys"
+            sys_mnt.mkdir(parents=True)
+            abs_sys = os.path.realpath(str(sys_mnt))
+            escaped_sys = abs_sys.replace("\\", "\\134").replace(" ", "\\040")
+
+            proc_mounts = pathlib.Path(td) / "proc_mounts"
+            proc_mounts.write_text(
+                f"/dev/mapper/headless-tpu-sys-1 {escaped_sys} ext4 ro,relatime 0 0\n",
+                encoding="utf-8",
+            )
+
+            # Exact match via escaped space path, AND relative path match, AND parent-dir check
+            self.assertTrue(tpu.is_mountpoint_active(sys_mnt, proc_mounts=proc_mounts))
+            self.assertTrue(tpu.is_mountpoint_active(spaced_dir, proc_mounts=proc_mounts))
+            old_cwd = os.getcwd()
+            try:
+                os.chdir(td)
+                rel_sys = pathlib.Path("my tpu dir") / ".stage-abc" / "sys"
+                self.assertTrue(tpu.is_mountpoint_active(rel_sys, proc_mounts=proc_mounts))
+            finally:
+                os.chdir(old_cwd)
+
+            # Unreadable /proc/mounts must raise OSError, and _cleanup_stage_dir must fail closed & preserve stage
+            missing_mounts = pathlib.Path(td) / "no_such_proc_mounts"
+            with self.assertRaises(OSError):
+                tpu.is_mountpoint_active(sys_mnt, proc_mounts=missing_mounts)
+
+            (spaced_dir / tpu.STAGE_MARKER_FILE).write_text(tpu.STAGE_MARKER_CONTENT, encoding="utf-8")
+            with mock.patch.object(tpu, "is_mountpoint_active", side_effect=OSError("procfs unavailable")):
+                errs = tpu._cleanup_stage_dir(spaced_dir)
+            self.assertTrue(any("cannot verify mount state" in e for e in errs))
+            self.assertTrue(any("preserving stage directory" in e for e in errs))
+            self.assertTrue(spaced_dir.is_dir())
+
+    def test_cleanup_stage_skips_dm_remove_on_apex_failure_or_other_stage_mount(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            # Case 1: apex unmount fails while sys unmounts -> dmsetup remove MUST NOT run
+            st1 = pathlib.Path(td) / ".stage-1"
+            (st1 / "apex").mkdir(parents=True)
+            (st1 / "sys").mkdir(parents=True)
+            (st1 / tpu.STAGE_MARKER_FILE).write_text(tpu.STAGE_MARKER_CONTENT, encoding="utf-8")
+            (st1 / tpu.STAGE_DM_NAME_FILE).write_text("headless-tpu-sys-101\n", encoding="utf-8")
+
+            calls1: list[list[str]] = []
+
+            def run1(cmd: list[str], **_kw: object) -> mock.Mock:
+                calls1.append(cmd)
+                if cmd[0] == "umount" and cmd[1].endswith("apex"):
+                    return mock.Mock(returncode=32, stdout="", stderr="busy")
+                return mock.Mock(returncode=0, stdout="", stderr="")
+
+            def active1(p: pathlib.Path) -> bool:
+                return p.name == "apex"
+
+            with (
+                mock.patch.object(tpu.subprocess, "run", side_effect=run1),
+                mock.patch.object(tpu, "is_mountpoint_active", side_effect=active1),
+            ):
+                errs1 = tpu._cleanup_stage_dir(
+                    st1,
+                    known_dm_name="headless-tpu-sys-101",
+                    assume_mounted_apex=True,
+                    assume_mounted_sys=True,
+                )
+            self.assertFalse(any(c[:2] == ["dmsetup", "remove"] for c in calls1))
+            self.assertTrue(any("skipping dmsetup remove" in e for e in errs1))
+            self.assertTrue(st1.is_dir())
+
+            # Case 2: apex and sys are unmounted, but another mount exists elsewhere under stage_dir
+            st2 = pathlib.Path(td) / ".stage-2"
+            (st2 / "apex").mkdir(parents=True)
+            (st2 / "sys").mkdir(parents=True)
+            (st2 / "extra").mkdir(parents=True)
+            (st2 / tpu.STAGE_MARKER_FILE).write_text(tpu.STAGE_MARKER_CONTENT, encoding="utf-8")
+            (st2 / tpu.STAGE_DM_NAME_FILE).write_text("headless-tpu-sys-202\n", encoding="utf-8")
+
+            calls2: list[list[str]] = []
+
+            def run2(cmd: list[str], **_kw: object) -> mock.Mock:
+                calls2.append(cmd)
+                return mock.Mock(returncode=0, stdout="", stderr="")
+
+            def active2(p: pathlib.Path) -> bool:
+                # Only stage_dir itself reports an active child mount (e.g. under st2/extra)
+                return os.path.abspath(str(p)) == os.path.abspath(str(st2))
+
+            with (
+                mock.patch.object(tpu.subprocess, "run", side_effect=run2),
+                mock.patch.object(tpu, "is_mountpoint_active", side_effect=active2),
+            ):
+                errs2 = tpu._cleanup_stage_dir(st2, known_dm_name="headless-tpu-sys-202")
+            self.assertFalse(any(c[:2] == ["dmsetup", "remove"] for c in calls2))
+            self.assertTrue(any("skipping dmsetup remove" in e for e in errs2))
+            self.assertTrue(st2.is_dir())
+
+    def test_setup_cleanup_failure_skips_publish_and_teardown_recovers_mounts_and_dm(self) -> None:
+        import zipfile as _zf
+
+        with tempfile.TemporaryDirectory() as td:
+            rt = pathlib.Path(td) / "rt"
+            fake_vendor = mock.Mock()
+            fake_vendor.find_unique_part_block_device.return_value = pathlib.Path("/dev/sda99")
+            fake_vendor.read_slot_suffix.return_value = "_b"
+            fake_vendor.parse_lp_slot_with_backup.return_value = {"system_b": [(100, 0, 4096)]}
+            fake_vendor.build_dm_table.return_value = "0 4096 linear /dev/sda99 100\n"
+            fake_vendor.verify_readonly_dm.return_value = True
+
+            # Track active mock mounts and DM mappings
+            active_mounts: set[str] = set()
+            active_dms: set[str] = set()
+            umount_should_fail = True
+
+            def fake_mount(src: pathlib.Path, target: pathlib.Path, *, loop: bool = False) -> None:
+                active_mounts.add(os.path.abspath(str(target)))
+                if not loop:
+                    apex_path = target / "system" / "apex" / "com.android.runtime.apex"
+                    apex_path.parent.mkdir(parents=True, exist_ok=True)
+                    with _zf.ZipFile(apex_path, "w") as zf:
+                        zf.writestr("apex_payload.img", b"IMG")
+                else:
+                    for rel_src, _, _ in tpu.BIONIC_FILES:
+                        f = target / rel_src
+                        f.parent.mkdir(parents=True, exist_ok=True)
+                        f.write_bytes(b"ELF")
+
+            def fake_is_mounted(target: pathlib.Path) -> bool:
+                t = os.path.abspath(str(target))
+                return any(m == t or m.startswith(t + os.sep) for m in active_mounts)
+
+            def fake_run(cmd: list[str], **_kwargs: object) -> mock.Mock:
+                if cmd[:2] == ["dmsetup", "create"]:
+                    active_dms.add(cmd[3])
+                    return mock.Mock(returncode=0, stdout="", stderr="")
+                if cmd[:2] == ["dmsetup", "info"]:
+                    return mock.Mock(returncode=0 if cmd[2] in active_dms else 1, stdout="", stderr="")
+                if cmd[:2] == ["dmsetup", "remove"]:
+                    if cmd[2] in active_dms:
+                        active_dms.remove(cmd[2])
+                        return mock.Mock(returncode=0, stdout="", stderr="")
+                    return mock.Mock(returncode=1, stdout="", stderr="not found")
+                if cmd[0] == "umount":
+                    if umount_should_fail:
+                        return mock.Mock(returncode=32, stdout="", stderr="target is busy")
+                    active_mounts.discard(os.path.abspath(cmd[1]))
+                    return mock.Mock(returncode=0, stdout="", stderr="")
+                return mock.Mock(returncode=0, stdout="", stderr="")
+
+            with (
+                mock.patch.object(tpu, "_require_root"),
+                mock.patch.object(tpu, "_load_vendor_lp_module", return_value=fake_vendor),
+                mock.patch.object(tpu, "_mount_readonly", side_effect=fake_mount),
+                mock.patch.object(tpu, "is_mountpoint_active", side_effect=fake_is_mounted),
+                mock.patch.object(tpu.subprocess, "run", side_effect=fake_run),
+            ):
+                # 1. Extraction succeeds, but umount fails -> must NOT publish bionic!
+                with self.assertRaisesRegex(RuntimeError, "setup cleanup failed"):
+                    tpu.setup_runtime(rt, force=True)
+
+                self.assertFalse(tpu.is_runtime_ready(rt))
+                self.assertFalse((rt / "bionic").exists() or (rt / "bionic").is_symlink())
+                self.assertEqual([p for p in rt.iterdir() if p.name.startswith(".bionic.")], [])
+                self.assertEqual(len(active_dms), 1)
+                self.assertEqual(len(active_mounts), 2)
+
+                # 2. Teardown while still busy must fail and preserve stage dir + DM
+                with self.assertRaisesRegex(RuntimeError, "teardown cleanup failed"):
+                    tpu.teardown_runtime(rt)
+                self.assertEqual(len([p for p in rt.iterdir() if p.name.startswith(".stage-")]), 1)
+                self.assertEqual(len(active_dms), 1)
+
+                # 3. Once mounts can unmount, teardown unmounts, removes DM, and deletes stage dir
+                umount_should_fail = False
+                tpu.teardown_runtime(rt)
+                self.assertEqual(active_mounts, set())
+                self.assertEqual(active_dms, set())
+                self.assertEqual([p for p in rt.iterdir() if p.name.startswith(".stage-")], [])
+
+
+if __name__ == "__main__":
+    unittest.main()

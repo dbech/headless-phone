@@ -1,0 +1,1106 @@
+#!/usr/bin/env python3
+"""Unit tests for rootfs/overlay/usr/local/bin/headless-mfc-encode.py."""
+
+from __future__ import annotations
+
+from collections import deque
+import contextlib
+import ctypes
+import errno
+import importlib.util
+import io
+import json
+import mmap
+import pathlib
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
+SCRIPT_PATH = REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / "bin" / "headless-mfc-encode.py"
+
+_spec = importlib.util.spec_from_file_location("headless_mfc_encode", SCRIPT_PATH)
+assert _spec and _spec.loader
+mfc = importlib.util.module_from_spec(_spec)
+sys.modules[_spec.name] = mfc
+_spec.loader.exec_module(mfc)
+
+
+class _FakeMmap:
+    """In-memory stand-in for a DMA-BUF mmap with explicit close tracking."""
+
+    def __init__(self, size: int) -> None:
+        self.buf = bytearray(size)
+        self.closed = False
+
+    def __getitem__(self, key: slice) -> bytes:
+        if self.closed:
+            raise ValueError("mmap closed")
+        return bytes(self.buf[key])
+
+    def __setitem__(self, key: slice, value: bytes | bytearray | memoryview) -> None:
+        if self.closed:
+            raise ValueError("mmap closed")
+        self.buf[key] = value
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class _FakeMfcDriver:
+    """Simulates Samsung Exynos MFC v14 (/dev/video7) + /dev/dma_heap/system."""
+
+    def __init__(
+        self,
+        *,
+        stride_pad: int = 32,
+        pipeline_delay: int = 2,
+        reject_ctrl_ids: set[int] | None = None,
+        stop_errno: int | None = None,
+        eos_mode: str = "flag_last",  # "flag_last" | "empty_last" | "zero_bytes_no_last" | "epipe" | "no_eos"
+        fail_alloc_on_call: int | None = None,
+        fail_qbuf_out_on_frame: int | None = None,
+        flag_error_on_out_frame: int | None = None,
+        flag_error_on_cap_packet: int | None = None,
+        pollerr_on_drain: bool = False,
+    ) -> None:
+        self.stride_pad = stride_pad
+        self.pipeline_delay = pipeline_delay
+        self.reject_ctrl_ids = set(reject_ctrl_ids or ())
+        self.stop_errno = stop_errno
+        self.eos_mode = eos_mode
+        self.fail_alloc_on_call = fail_alloc_on_call
+        self.fail_qbuf_out_on_frame = fail_qbuf_out_on_frame
+        self.flag_error_on_out_frame = flag_error_on_out_frame
+        self.flag_error_on_cap_packet = flag_error_on_cap_packet
+        self.pollerr_on_drain = pollerr_on_drain
+        self._out_dq_count = 0
+        self._cap_dq_count = 0
+
+        self.video_fd = 100
+        self.heap_fd = 101
+        self._next_dmabuf_fd = 200
+        self._alloc_calls = 0
+
+        self.open_fds: set[int] = set()
+        self.closed_fds: list[int] = []
+        self.mmaps_by_fd: dict[int, _FakeMmap] = {}
+        self.dmabuf_sizes: dict[int, int] = {}
+
+        self.events: list[tuple[str, object]] = []
+        self.ctrls_set: dict[int, int] = {}
+        self.out_fmt_set = False
+        self.cap_fmt_set = False
+        self.width = 0
+        self.height = 0
+        self.y_stride = 0
+        self.uv_stride = 0
+        self.out_streaming = False
+        self.cap_streaming = False
+        self.stop_cmd_received = False
+
+        self.out_q_count = 0
+        self.cap_q_count = 0
+        self.queued_cap_slots: deque[tuple[int, int]] = deque()  # (index, fd)
+        self.ready_out_indices: deque[int] = deque()
+        self.pending_frames: deque[bytes] = deque()
+        self.ready_cap_packets: deque[tuple[bytes, bool]] = deque()
+        self.captured_input_y_rows: list[bytes] = []
+        self.frames_queued = 0
+        self._epipe_armed = False
+
+    def open(self, path: str, flags: int) -> int:
+        if path == mfc.DEFAULT_DEVICE or path.startswith("/dev/video"):
+            fd = self.video_fd
+        elif path == mfc.DEFAULT_DMA_HEAP or "dma_heap" in path:
+            fd = self.heap_fd
+        else:
+            raise OSError(errno.ENOENT, f"unexpected device {path}")
+        self.open_fds.add(fd)
+        self.events.append(("open", path))
+        return fd
+
+    def close(self, fd: int) -> None:
+        self.open_fds.discard(fd)
+        self.closed_fds.append(fd)
+        self.events.append(("close", fd))
+
+    def mmap(self, fd: int, size: int) -> _FakeMmap:
+        if fd not in self.open_fds:
+            raise OSError(errno.EBADF, "bad dmabuf fd")
+        if size > self.dmabuf_sizes[fd]:
+            raise OSError(errno.EINVAL, "mmap larger than dmabuf")
+        mm = _FakeMmap(size)
+        self.mmaps_by_fd[fd] = mm
+        return mm
+
+    def poll(self, fd: int, events: int, timeout_ms: int) -> int:
+        revents = 0
+        if self.ready_out_indices:
+            revents |= mfc.POLLOUT
+        if self.ready_cap_packets or self._epipe_armed:
+            revents |= mfc.POLLIN
+        if self.pollerr_on_drain and self.stop_cmd_received and not self.ready_cap_packets:
+            revents |= mfc.POLLERR
+        return revents
+
+    def _emit_packet_for(self, token: bytes, is_last: bool) -> None:
+        self.ready_cap_packets.append((token, is_last))
+
+    def ioctl(self, fd: int, req: int, arg: object) -> int:
+        if req == mfc.DMA_BUF_IOCTL_SYNC:
+            return 0
+
+        if fd == self.heap_fd:
+            if req != mfc.DMA_HEAP_IOCTL_ALLOC:
+                raise OSError(errno.ENOTTY, "unexpected heap ioctl")
+            assert isinstance(arg, mfc.DmaHeapAllocationData)
+            self._alloc_calls += 1
+            if self.fail_alloc_on_call == self._alloc_calls:
+                raise OSError(errno.ENOMEM, "simulated heap exhaustion")
+            if arg.len == 0 or (arg.len % mfc.PAGE_SIZE) != 0:
+                raise OSError(errno.EINVAL, "dma-buf size must be page-aligned")
+            dmabuf_fd = self._next_dmabuf_fd
+            self._next_dmabuf_fd += 1
+            arg.fd = dmabuf_fd
+            self.open_fds.add(dmabuf_fd)
+            self.dmabuf_sizes[dmabuf_fd] = int(arg.len)
+            self.events.append(("DMA_HEAP_ALLOC", int(arg.len)))
+            return 0
+
+        if fd != self.video_fd:
+            raise OSError(errno.EBADF, f"unknown fd {fd}")
+
+        if req == mfc.VIDIOC_QUERYCAP:
+            assert isinstance(arg, mfc.V4L2Capability)
+            arg.driver = b"exynos-mfc"
+            arg.card = b"s5p-mfc-enc"
+            self.events.append(("QUERYCAP", None))
+            return 0
+
+        if req == mfc.VIDIOC_S_FMT:
+            assert isinstance(arg, mfc.V4L2Format)
+            if arg.type == mfc.V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE:
+                if arg.fmt.pix_mp.pixelformat != mfc.PIX_FMT_NV12M:
+                    raise OSError(errno.EINVAL, "expected NM12 on OUT_MPLANE")
+                self.width = int(arg.fmt.pix_mp.width)
+                self.height = int(arg.fmt.pix_mp.height)
+                self.y_stride = self.width + self.stride_pad
+                self.uv_stride = self.width + self.stride_pad
+                self.out_fmt_set = True
+                self.events.append(("S_FMT", "OUT"))
+                return 0
+            if arg.type == mfc.V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE:
+                # Strict MFC v14 ordering check!
+                if not self.out_fmt_set:
+                    raise OSError(errno.EINVAL, "MFC requires OUT_MPLANE S_FMT before CAP_MPLANE S_FMT")
+                self.cap_fmt_set = True
+                self.events.append(("S_FMT", "CAP"))
+                return 0
+            raise OSError(errno.EINVAL, f"unexpected S_FMT type {arg.type}")
+
+        if req == mfc.VIDIOC_G_FMT:
+            assert isinstance(arg, mfc.V4L2Format)
+            if arg.type != mfc.V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE or not self.out_fmt_set:
+                raise OSError(errno.EINVAL, "G_FMT requires configured OUT_MPLANE")
+            arg.fmt.pix_mp.width = self.width
+            arg.fmt.pix_mp.height = self.height
+            arg.fmt.pix_mp.pixelformat = mfc.PIX_FMT_NV12M
+            arg.fmt.pix_mp.num_planes = 2
+            arg.fmt.pix_mp.plane_fmt[0].bytesperline = self.y_stride
+            arg.fmt.pix_mp.plane_fmt[0].sizeimage = self.y_stride * self.height
+            arg.fmt.pix_mp.plane_fmt[1].bytesperline = self.uv_stride
+            arg.fmt.pix_mp.plane_fmt[1].sizeimage = self.uv_stride * (self.height // 2)
+            self.events.append(("G_FMT", "OUT"))
+            return 0
+
+        if req == mfc.VIDIOC_S_PARM:
+            assert isinstance(arg, mfc.V4L2StreamParm)
+            self.events.append(
+                (
+                    "S_PARM",
+                    (arg.parm.output.timeperframe.numerator, arg.parm.output.timeperframe.denominator),
+                )
+            )
+            return 0
+
+        if req == mfc.VIDIOC_S_CTRL:
+            assert isinstance(arg, mfc.V4L2Control)
+            if arg.id in self.reject_ctrl_ids:
+                raise OSError(errno.EINVAL, f"unsupported control {arg.id:#x}")
+            self.ctrls_set[int(arg.id)] = int(arg.value)
+            self.events.append(("S_CTRL", (int(arg.id), int(arg.value))))
+            return 0
+
+        if req == mfc.VIDIOC_REQBUFS:
+            assert isinstance(arg, mfc.V4L2RequestBuffers)
+            if arg.memory != mfc.V4L2_MEMORY_DMABUF:
+                raise OSError(errno.EINVAL, "MFC rejects non-DMABUF memory type")
+            if arg.type == mfc.V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE:
+                self.out_q_count = int(arg.count)
+                self.events.append(("REQBUFS", ("OUT", int(arg.memory), int(arg.count))))
+                return 0
+            if arg.type == mfc.V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE:
+                self.cap_q_count = int(arg.count)
+                self.events.append(("REQBUFS", ("CAP", int(arg.memory), int(arg.count))))
+                return 0
+            raise OSError(errno.EINVAL, "bad REQBUFS type")
+
+        if req == mfc.VIDIOC_STREAMON:
+            assert isinstance(arg, ctypes.c_int32)
+            if arg.value == mfc.V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE:
+                self.cap_streaming = True
+                self.events.append(("STREAMON", "CAP"))
+                return 0
+            if arg.value == mfc.V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE:
+                self.out_streaming = True
+                self.events.append(("STREAMON", "OUT"))
+                return 0
+            raise OSError(errno.EINVAL, "bad STREAMON type")
+
+        if req == mfc.VIDIOC_STREAMOFF:
+            assert isinstance(arg, ctypes.c_int32)
+            if arg.value == mfc.V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE:
+                self.cap_streaming = False
+                self.events.append(("STREAMOFF", "CAP"))
+                return 0
+            if arg.value == mfc.V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE:
+                self.out_streaming = False
+                self.events.append(("STREAMOFF", "OUT"))
+                return 0
+            raise OSError(errno.EINVAL, "bad STREAMOFF type")
+
+        if req == mfc.VIDIOC_QBUF:
+            assert isinstance(arg, mfc.V4L2Buffer)
+            if arg.memory != mfc.V4L2_MEMORY_DMABUF:
+                raise OSError(errno.EINVAL, "QBUF requires V4L2_MEMORY_DMABUF")
+            if arg.type == mfc.V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE:
+                cap_fd = int(arg.m.planes[0].m.fd)
+                self.queued_cap_slots.append((int(arg.index), cap_fd))
+                return 0
+            if arg.type == mfc.V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE:
+                self.frames_queued += 1
+                if self.fail_qbuf_out_on_frame == self.frames_queued:
+                    raise OSError(errno.EIO, "simulated hardware hang on QBUF")
+                y_fd = int(arg.m.planes[0].m.fd)
+                y_mm = self.mmaps_by_fd[y_fd]
+                # Verify first row of Y plane from strided DMA-BUF
+                first_row = y_mm[0 : self.width]
+                self.captured_input_y_rows.append(first_row)
+                frame_id = self.frames_queued - 1
+                self.pending_frames.append(f"PKT[{frame_id:03d}:{first_row[0]:02x}]".encode("ascii"))
+                self.ready_out_indices.append(int(arg.index))
+                if len(self.pending_frames) > self.pipeline_delay:
+                    self._emit_packet_for(self.pending_frames.popleft(), is_last=False)
+                return 0
+            raise OSError(errno.EINVAL, "bad QBUF type")
+
+        if req == mfc.VIDIOC_DQBUF:
+            assert isinstance(arg, mfc.V4L2Buffer)
+            if arg.type == mfc.V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE:
+                if not self.ready_out_indices:
+                    raise OSError(errno.EAGAIN, "no OUT buffer ready")
+                arg.index = self.ready_out_indices.popleft()
+                self._out_dq_count += 1
+                arg.flags = (
+                    mfc.V4L2_BUF_FLAG_ERROR
+                    if self.flag_error_on_out_frame == self._out_dq_count
+                    else 0
+                )
+                return 0
+            if arg.type == mfc.V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE:
+                if not self.ready_cap_packets:
+                    if self._epipe_armed:
+                        raise OSError(errno.EPIPE, "EOS reached")
+                    raise OSError(errno.EAGAIN, "no CAP buffer ready")
+                if not self.queued_cap_slots:
+                    raise OSError(errno.EAGAIN, "no CAP buffer queued")
+                payload, is_last = self.ready_cap_packets.popleft()
+                cap_idx, cap_fd = self.queued_cap_slots.popleft()
+                cap_mm = self.mmaps_by_fd[cap_fd]
+                if payload:
+                    cap_mm[0 : len(payload)] = payload
+                arg.index = cap_idx
+                self._cap_dq_count += 1
+                arg.flags = mfc.V4L2_BUF_FLAG_LAST if is_last else 0
+                if self.flag_error_on_cap_packet == self._cap_dq_count:
+                    arg.flags |= mfc.V4L2_BUF_FLAG_ERROR
+                arg.m.planes[0].bytesused = len(payload)
+                arg.m.planes[0].data_offset = 0
+                if not self.ready_cap_packets and self.stop_cmd_received and self.eos_mode == "epipe":
+                    self._epipe_armed = True
+                return 0
+            raise OSError(errno.EINVAL, "bad DQBUF type")
+
+        if req == mfc.VIDIOC_ENCODER_CMD:
+            assert isinstance(arg, mfc.V4L2EncoderCmd)
+            self.events.append(("ENCODER_CMD", int(arg.cmd)))
+            if self.stop_errno is not None:
+                # Even if ENCODER_CMD is rejected, flush pending packets so timeout-drain gets them
+                while self.pending_frames:
+                    self._emit_packet_for(self.pending_frames.popleft(), is_last=False)
+                raise OSError(self.stop_errno, "ENCODER_CMD unsupported")
+            if arg.cmd != mfc.V4L2_ENC_CMD_STOP:
+                raise OSError(errno.EINVAL, f"unexpected encoder cmd {arg.cmd}")
+            self.stop_cmd_received = True
+            pending = list(self.pending_frames)
+            self.pending_frames.clear()
+            if self.eos_mode == "flag_last":
+                for i, pkt in enumerate(pending):
+                    self._emit_packet_for(pkt, is_last=(i == len(pending) - 1))
+                if not pending:
+                    self._emit_packet_for(b"", is_last=True)
+            elif self.eos_mode == "empty_last":
+                for pkt in pending:
+                    self._emit_packet_for(pkt, is_last=False)
+                self._emit_packet_for(b"", is_last=True)
+            elif self.eos_mode == "zero_bytes_no_last":
+                for pkt in pending:
+                    self._emit_packet_for(pkt, is_last=False)
+                self._emit_packet_for(b"", is_last=False)
+            elif self.eos_mode == "no_eos":
+                for pkt in pending:
+                    self._emit_packet_for(pkt, is_last=False)
+            elif self.eos_mode == "epipe":
+                for pkt in pending:
+                    self._emit_packet_for(pkt, is_last=False)
+                if not pending:
+                    self._epipe_armed = True
+            return 0
+
+        raise OSError(errno.ENOTTY, f"unhandled ioctl {req:#x}")
+
+
+class TestAbiAndHelpers(unittest.TestCase):
+    @unittest.skipIf(ctypes.sizeof(ctypes.c_void_p) != 8, "64-bit V4L2 ABI test requires 64-bit pointers")
+    def test_v4l2_and_dmabuf_struct_sizes_and_offsets(self) -> None:
+        mfc.verify_v4l2_abi_sizes()
+        self.assertEqual(ctypes.sizeof(mfc.DmaHeapAllocationData), 24)
+        self.assertEqual(ctypes.sizeof(mfc.V4L2Capability), 104)
+        self.assertEqual(ctypes.sizeof(mfc.V4L2PlanePixFormat), 20)
+        self.assertEqual(ctypes.sizeof(mfc.V4L2PixFormatMplane), 192)
+        self.assertEqual(ctypes.sizeof(mfc.V4L2Format), 208)
+        self.assertEqual(ctypes.sizeof(mfc.V4L2RequestBuffers), 20)
+        self.assertEqual(ctypes.sizeof(mfc.V4L2Plane), 64)
+        self.assertEqual(ctypes.sizeof(mfc.V4L2Buffer), 88)
+        self.assertEqual(ctypes.sizeof(mfc.V4L2Control), 8)
+        self.assertEqual(ctypes.sizeof(mfc.V4L2StreamParm), 204)
+        self.assertEqual(ctypes.sizeof(mfc.V4L2EncoderCmd), 40)
+
+        # Verify ioctl numbers match _IOC(dir, type, nr, sizeof(struct))
+        def _ioc(direction: int, typ: str, nr: int, size: int) -> int:
+            return (direction << 30) | (size << 16) | (ord(typ) << 8) | nr
+
+        self.assertEqual(mfc.DMA_HEAP_IOCTL_ALLOC, _ioc(3, "H", 0, ctypes.sizeof(mfc.DmaHeapAllocationData)))
+        self.assertEqual(mfc.VIDIOC_QUERYCAP, _ioc(2, "V", 0, ctypes.sizeof(mfc.V4L2Capability)))
+        self.assertEqual(mfc.VIDIOC_G_FMT, _ioc(3, "V", 4, ctypes.sizeof(mfc.V4L2Format)))
+        self.assertEqual(mfc.VIDIOC_S_FMT, _ioc(3, "V", 5, ctypes.sizeof(mfc.V4L2Format)))
+        self.assertEqual(mfc.VIDIOC_REQBUFS, _ioc(3, "V", 8, ctypes.sizeof(mfc.V4L2RequestBuffers)))
+        self.assertEqual(mfc.VIDIOC_QBUF, _ioc(3, "V", 15, ctypes.sizeof(mfc.V4L2Buffer)))
+        self.assertEqual(mfc.VIDIOC_DQBUF, _ioc(3, "V", 17, ctypes.sizeof(mfc.V4L2Buffer)))
+        self.assertEqual(mfc.VIDIOC_STREAMON, _ioc(1, "V", 18, 4))
+        self.assertEqual(mfc.VIDIOC_STREAMOFF, _ioc(1, "V", 19, 4))
+        self.assertEqual(mfc.VIDIOC_S_PARM, _ioc(3, "V", 22, ctypes.sizeof(mfc.V4L2StreamParm)))
+        self.assertEqual(mfc.VIDIOC_S_CTRL, _ioc(3, "V", 28, ctypes.sizeof(mfc.V4L2Control)))
+        self.assertEqual(mfc.VIDIOC_ENCODER_CMD, _ioc(3, "V", 77, ctypes.sizeof(mfc.V4L2EncoderCmd)))
+
+    def test_fourcc_helpers(self) -> None:
+        self.assertEqual(mfc.fourcc("NM12"), 0x32314D4E)
+        self.assertEqual(mfc.fourcc_to_str(mfc.PIX_FMT_NV12M), "NM12")
+        self.assertEqual(mfc.fourcc_to_str(mfc.CODEC_FOURCC["h264"]), "H264")
+        self.assertEqual(mfc.fourcc_to_str(mfc.CODEC_FOURCC["hevc"]), "HEVC")
+        self.assertEqual(mfc.fourcc_to_str(mfc.CODEC_FOURCC["vp8"]), "VP80")
+        self.assertEqual(mfc.fourcc_to_str(mfc.CODEC_FOURCC["vp9"]), "VP90")
+        with self.assertRaises(ValueError):
+            mfc.fourcc("H26")
+        with self.assertRaises(ValueError):
+            mfc.fourcc("H2645")
+        with self.assertRaises(ValueError):
+            mfc.fourcc("H26\u00e9")
+
+    def test_mfc_256_byte_padding_and_capture_sizing(self) -> None:
+        # Driver reports raw w*h without trailing 256B pad -> must enforce +256 and >= +4096 page-aligned alloc.
+        y_sz, uv_sz, y_alloc, uv_alloc = mfc.compute_mfc_plane_sizes(
+            width=1920,
+            height=1080,
+            y_stride=1920,
+            uv_stride=1920,
+            driver_y_sizeimage=1920 * 1080,
+            driver_uv_sizeimage=1920 * 540,
+        )
+        self.assertEqual(y_sz, 1920 * 1080 + 256)
+        self.assertEqual(uv_sz, 1920 * 540 + 256)
+        self.assertEqual(y_alloc % 4096, 0)
+        self.assertEqual(uv_alloc % 4096, 0)
+        self.assertGreaterEqual(y_alloc, y_sz + 4096)
+        self.assertGreaterEqual(uv_alloc, uv_sz + 4096)
+
+        # Driver reports larger MB-aligned sizeimage (e.g. 1920*1088+256) -> honor larger driver sizeimage.
+        y_sz2, uv_sz2, y_alloc2, uv_alloc2 = mfc.compute_mfc_plane_sizes(
+            width=1920,
+            height=1080,
+            y_stride=1920,
+            uv_stride=1920,
+            driver_y_sizeimage=1920 * 1088 + 256,
+            driver_uv_sizeimage=1920 * 544 + 256,
+        )
+        self.assertEqual(y_sz2, 1920 * 1088 + 256)
+        self.assertEqual(uv_sz2, 1920 * 544 + 256)
+        self.assertGreaterEqual(y_alloc2, y_sz2 + 4096)
+        self.assertGreaterEqual(uv_alloc2, uv_sz2 + 4096)
+
+        # Capture buffer sizing: >= 2 MiB for 1080p, >= 8 MiB for 4K.
+        cap_1080p = mfc.compute_capture_buf_size(1920, 1080)
+        self.assertGreaterEqual(cap_1080p, 2 * 1024 * 1024)
+        self.assertEqual(cap_1080p % 4096, 0)
+
+        cap_4k = mfc.compute_capture_buf_size(3840, 2160)
+        self.assertGreaterEqual(cap_4k, 8 * 1024 * 1024)
+        self.assertGreaterEqual(cap_4k, 3840 * 2160)
+        self.assertEqual(cap_4k % 4096, 0)
+
+    def test_pack_nv12_fast_path_and_strided_path(self) -> None:
+        w, h = 32, 32
+        y_src = bytes(bytearray((row * 7 + col) & 0xFF for row in range(h) for col in range(w)))
+        uv_src = bytes(bytearray((0x80 + row * 3 + col) & 0xFF for row in range(h // 2) for col in range(w)))
+        frame = y_src + uv_src
+
+        # Fast path (stride == width) with anonymous mmap objects
+        with mmap.mmap(-1, w * h + 512) as y_mm, mmap.mmap(-1, w * (h // 2) + 512) as uv_mm:
+            mfc.pack_nv12_planes(frame, w, h, y_mm, w, uv_mm, w)
+            self.assertEqual(y_mm[0 : w * h], y_src)
+            self.assertEqual(uv_mm[0 : w * (h // 2)], uv_src)
+
+        # Padded strided path (y_stride=48, uv_stride=40)
+        y_stride, uv_stride = 48, 40
+        y_dst = bytearray(b"\xEE" * (y_stride * h + 256))
+        uv_dst = bytearray(b"\xDD" * (uv_stride * (h // 2) + 256))
+        mfc.pack_nv12_planes(frame, w, h, y_dst, y_stride, uv_dst, uv_stride)
+
+        for row in range(h):
+            off = row * y_stride
+            self.assertEqual(bytes(y_dst[off : off + w]), y_src[row * w : (row + 1) * w])
+            self.assertEqual(bytes(y_dst[off + w : off + y_stride]), b"\xEE" * (y_stride - w))
+
+        for row in range(h // 2):
+            off = row * uv_stride
+            self.assertEqual(bytes(uv_dst[off : off + w]), uv_src[row * w : (row + 1) * w])
+            self.assertEqual(bytes(uv_dst[off + w : off + uv_stride]), b"\xDD" * (uv_stride - w))
+
+        with self.assertRaises(ValueError):
+            mfc.pack_nv12_planes(frame[:-1], w, h, y_dst, y_stride, uv_dst, uv_stride)
+        with self.assertRaises(ValueError):
+            mfc.pack_nv12_planes(frame, w, h, y_dst, w - 2, uv_dst, uv_stride)
+
+
+class TestCliValidationAndFfmpegBuilders(unittest.TestCase):
+    def test_cli_validation_rejects_invalid_inputs(self) -> None:
+        parser = mfc.build_arg_parser()
+
+        # Odd width or height
+        with self.assertRaises(ValueError):
+            mfc.validate_args(parser.parse_args(["--raw-nv12", "-i", "-", "-o", "-", "--width", "641", "--height", "480"]))
+        with self.assertRaises(ValueError):
+            mfc.validate_args(parser.parse_args(["--raw-nv12", "-i", "-", "-o", "-", "--width", "640", "--height", "481"]))
+
+        # Dimensions < 32
+        with self.assertRaises(ValueError):
+            mfc.validate_args(parser.parse_args(["--raw-nv12", "-i", "-", "-o", "-", "--width", "30", "--height", "32"]))
+        with self.assertRaises(ValueError):
+            mfc.validate_args(parser.parse_args(["--raw-nv12", "-i", "-", "-o", "-", "--width", "64", "--height", "16"]))
+
+        # Invalid codec rejected by argparse and validate_args
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit):
+                parser.parse_args(["--test-pattern", "-o", "out.mp4", "--codec", "av1"])
+        bad_ns = parser.parse_args(["--test-pattern", "-o", "out.mp4"])
+        bad_ns.codec = "mpeg2"
+        with self.assertRaises(ValueError):
+            mfc.validate_args(bad_ns)
+
+        # --raw-nv12 requires --width, --height, and --input
+        with self.assertRaises(ValueError):
+            mfc.validate_args(parser.parse_args(["--raw-nv12", "-i", "in.nv12", "-o", "out.h264"]))
+        with self.assertRaises(ValueError):
+            mfc.validate_args(parser.parse_args(["--raw-nv12", "-o", "out.h264", "--width", "64", "--height", "64"]))
+        with self.assertRaises(ValueError):
+            mfc.validate_args(
+                parser.parse_args(["--raw-nv12", "--test-pattern", "-o", "out.h264", "--width", "64", "--height", "64"])
+            )
+
+        # --test-pattern valid with --duration; invalid with --duration <= 0 or --input
+        ok_tp = parser.parse_args(["--test-pattern", "--duration", "4", "--width", "1280", "--height", "720", "-o", "t.mp4"])
+        self.assertEqual(mfc.validate_args(ok_tp), 4_000_000)
+
+        with self.assertRaises(ValueError):
+            mfc.validate_args(parser.parse_args(["--test-pattern", "--duration", "0", "-o", "t.mp4"]))
+        with self.assertRaises(ValueError):
+            mfc.validate_args(parser.parse_args(["--test-pattern", "-i", "in.mp4", "-o", "t.mp4"]))
+
+        # Bitrate suffixes & invalid values
+        self.assertEqual(mfc.parse_bitrate("4M"), 4_000_000)
+        self.assertEqual(mfc.parse_bitrate("2.5m"), 2_500_000)
+        self.assertEqual(mfc.parse_bitrate("512k"), 512_000)
+        with self.assertRaises(ValueError):
+            mfc.parse_bitrate("0")
+        with self.assertRaises(ValueError):
+            mfc.parse_bitrate("-1M")
+
+        # main() returns exit code 2 on validation errors
+        stderr_buf = io.StringIO()
+        with contextlib.redirect_stderr(stderr_buf):
+            rc = mfc.main(["--raw-nv12", "-i", "-", "-o", "-", "--width", "63", "--height", "64"])
+        self.assertEqual(rc, 2)
+        self.assertIn("even integer", stderr_buf.getvalue())
+
+    def test_ffmpeg_decode_and_mux_command_builders(self) -> None:
+        # Test pattern decode command
+        tp_cmd = mfc.build_ffmpeg_decode_cmd(
+            input_path=None,
+            width=1280,
+            height=720,
+            fps=60.0,
+            test_pattern=True,
+            duration=4.0,
+        )
+        self.assertIn("lavfi", tp_cmd)
+        self.assertIn("testsrc2=size=1280x720:rate=60:duration=4", tp_cmd)
+        self.assertEqual(tp_cmd[-5:], ["-pix_fmt", "nv12", "-f", "rawvideo", "pipe:1"])
+
+        # RTSP decode command with explicit -map 0:v:0, scale & duration
+        rtsp_cmd = mfc.build_ffmpeg_decode_cmd(
+            input_path="rtsp://192.0.2.5/live",
+            width=640,
+            height=360,
+            fps=15.0,
+            duration=10.0,
+            scale=True,
+            force_fps=True,
+        )
+        self.assertIn("-rtsp_transport", rtsp_cmd)
+        self.assertIn("tcp", rtsp_cmd)
+        self.assertIn("-map", rtsp_cmd)
+        self.assertEqual(rtsp_cmd[rtsp_cmd.index("-map") + 1], "0:v:0")
+        self.assertIn("-vf", rtsp_cmd)
+        self.assertIn("scale=640:360,fps=15", rtsp_cmd)
+        self.assertIn("-t", rtsp_cmd)
+
+        # Container mux with audio copy from local file (.mp4 -> +faststart)
+        mux_mp4 = mfc.build_ffmpeg_mux_cmd(
+            codec="h264",
+            fps=30.0,
+            output_path="out.mp4",
+            copy_audio_from="clip.mp4",
+        )
+        self.assertIn("-f", mux_mp4)
+        self.assertEqual(mux_mp4[mux_mp4.index("-f") + 1], "h264")
+        self.assertIn("-i", mux_mp4)
+        self.assertIn("clip.mp4", mux_mp4)
+        self.assertIn("1:a?", mux_mp4)
+        self.assertIn("-c:a", mux_mp4)
+        self.assertIn("-movflags", mux_mp4)
+        self.assertIn("+faststart", mux_mp4)
+        self.assertEqual(mux_mp4[-1], "out.mp4")
+
+        # Container mux without audio copy (.mkv -> no +faststart, no 1:a?)
+        mux_mkv = mfc.build_ffmpeg_mux_cmd(
+            codec="hevc",
+            fps=24.0,
+            output_path="out.mkv",
+            copy_audio_from=None,
+        )
+        self.assertEqual(mux_mkv[mux_mkv.index("-f") + 1], "hevc")
+        self.assertNotIn("1:a?", mux_mkv)
+        self.assertNotIn("-movflags", mux_mkv)
+        self.assertEqual(mux_mkv[-1], "out.mkv")
+
+        # Container vs raw bitstream detection
+        for p in ("a.mp4", "a.mkv", "a.ts"):
+            self.assertTrue(mfc.is_container_output(p))
+        for p in ("a.h264", "a.hevc", "a.264", "a.265", "a.ivf", "-"):
+            self.assertFalse(mfc.is_container_output(p))
+
+        # Local file vs URL detection
+        self.assertTrue(mfc.is_local_file_input("video.mp4"))
+        self.assertFalse(mfc.is_local_file_input("rtsp://host/stream"))
+        self.assertFalse(mfc.is_local_file_input("-"))
+        self.assertFalse(mfc.is_local_file_input(None))
+
+    def test_probe_media_parses_rational_fps_and_fallbacks(self) -> None:
+        fake_stdout = json.dumps(
+            {
+                "streams": [
+                    {
+                        "width": 1920,
+                        "height": 1080,
+                        "avg_frame_rate": "0/0",
+                        "r_frame_rate": "30000/1001",
+                    }
+                ]
+            }
+        )
+        fake_res = mock.Mock(returncode=0, stdout=fake_stdout, stderr="")
+        with mock.patch.object(mfc.subprocess, "run", return_value=fake_res):
+            w, h, fps = mfc.probe_media("sample.mp4")
+        self.assertEqual((w, h), (1920, 1080))
+        self.assertAlmostEqual(fps, 30000 / 1001, places=4)
+
+
+class TestMockedMfcEncodeLifecycle(unittest.TestCase):
+    def _run_with_driver(self, drv: _FakeMfcDriver):
+        stack = contextlib.ExitStack()
+        stack.enter_context(mock.patch.object(mfc.os, "open", side_effect=drv.open))
+        stack.enter_context(mock.patch.object(mfc.os, "close", side_effect=drv.close))
+        stack.enter_context(mock.patch.object(mfc, "_ioctl", side_effect=drv.ioctl))
+        stack.enter_context(mock.patch.object(mfc, "_mmap_dmabuf", side_effect=drv.mmap))
+        stack.enter_context(mock.patch.object(mfc, "_poll_fd", side_effect=drv.poll))
+        return stack
+
+    def test_full_lifecycle_strict_ordering_eos_drain_and_cleanup(self) -> None:
+        drv = _FakeMfcDriver(
+            stride_pad=32,
+            pipeline_delay=3,
+            reject_ctrl_ids={mfc.V4L2_CID_MPEG_VIDEO_GOP_SIZE},  # best-effort warning, never fatal
+            eos_mode="flag_last",
+        )
+        w, h = 64, 32
+        frame_count = 12
+        y_len = w * h
+        uv_len = w * (h // 2)
+        frames = [bytes([i & 0xFF]) * y_len + bytes([0x80]) * uv_len for i in range(frame_count)]
+        out_buf = io.BytesIO()
+        stderr_buf = io.StringIO()
+
+        with self._run_with_driver(drv), contextlib.redirect_stderr(stderr_buf):
+            with mfc.ExynosMfcEncoder(w, h, "h264", bitrate=2_000_000, gop=30, fps=30.0) as enc:
+                self.assertEqual(enc.y_stride, w + 32)
+                self.assertEqual(enc.uv_stride, w + 32)
+                for fr in frames:
+                    enc.encode_frame(fr, out_buf)
+                enc.flush(out_buf)
+                self.assertEqual(enc.frames_submitted, frame_count)
+                self.assertEqual(enc.packets_emitted, frame_count)
+
+        # Strict MFC v14 ordering: OUT S_FMT -> OUT G_FMT -> CAP S_FMT
+        sfmt_out_idx = drv.events.index(("S_FMT", "OUT"))
+        gfmt_out_idx = drv.events.index(("G_FMT", "OUT"))
+        sfmt_cap_idx = drv.events.index(("S_FMT", "CAP"))
+        self.assertLess(sfmt_out_idx, gfmt_out_idx)
+        self.assertLess(gfmt_out_idx, sfmt_cap_idx)
+
+        # V4L2_MEMORY_DMABUF requested for both queues
+        self.assertIn(("REQBUFS", ("OUT", mfc.V4L2_MEMORY_DMABUF, 4)), drv.events)
+        self.assertIn(("REQBUFS", ("CAP", mfc.V4L2_MEMORY_DMABUF, 4)), drv.events)
+
+        # Controls: bitrate & prepend SPS/PPS set; rejected GOP logged warning and continued
+        self.assertEqual(drv.ctrls_set[mfc.V4L2_CID_MPEG_VIDEO_BITRATE], 2_000_000)
+        self.assertEqual(drv.ctrls_set[mfc.V4L2_CID_MPEG_VIDEO_PREPEND_SPSPPS_TO_IDR], 1)
+        self.assertIn("gop_size", stderr_buf.getvalue())
+
+        # EOS stop issued and all 12/12 frames emitted (not 9/12 or 11/12!)
+        self.assertIn(("ENCODER_CMD", mfc.V4L2_ENC_CMD_STOP), drv.events)
+        expected_stream = b"".join(f"PKT[{i:03d}:{i:02x}]".encode("ascii") for i in range(frame_count))
+        self.assertEqual(out_buf.getvalue(), expected_stream)
+
+        # Both queues stopped, every mmap closed, and every fd (dmabufs + heap + video) closed
+        self.assertIn(("STREAMOFF", "OUT"), drv.events)
+        self.assertIn(("STREAMOFF", "CAP"), drv.events)
+        self.assertFalse(drv.out_streaming)
+        self.assertFalse(drv.cap_streaming)
+        self.assertEqual(drv.open_fds, set())
+        self.assertTrue(all(mm.closed for mm in drv.mmaps_by_fd.values()))
+        self.assertIn(drv.video_fd, drv.closed_fds)
+        self.assertIn(drv.heap_fd, drv.closed_fds)
+        # 4 OUT * 2 planes + 4 CAP = 12 DMA-BUFs + heap_fd + video_fd = 14 fds closed
+        self.assertEqual(len(drv.closed_fds), 14)
+
+    def test_eos_variants_empty_last_epipe_enotty_and_error_enforcement(self) -> None:
+        w, h = 32, 32
+        frame = b"\x11" * (w * h) + b"\x80" * (w * (h // 2))
+
+        for label, kwargs in (
+            ("empty_last", {"eos_mode": "empty_last"}),
+            ("epipe", {"eos_mode": "epipe"}),
+            ("enotty_fallback", {"stop_errno": errno.ENOTTY}),
+        ):
+            with self.subTest(eos=label):
+                drv = _FakeMfcDriver(pipeline_delay=2, **kwargs)
+                out_buf = io.BytesIO()
+                with self._run_with_driver(drv), contextlib.redirect_stderr(io.StringIO()):
+                    with mfc.ExynosMfcEncoder(w, h, "hevc") as enc:
+                        for _ in range(5):
+                            enc.encode_frame(frame, out_buf)
+                        enc.flush(out_buf, idle_timeout_s=0.02)
+                        self.assertEqual(enc.packets_emitted, 5)
+                self.assertEqual(drv.open_fds, set())
+                self.assertTrue(all(mm.closed for mm in drv.mmaps_by_fd.values()))
+
+        # Strict EOS failure cases: empty buffer without LAST, missing EOS timeout, POLLERR, BUF_FLAG_ERROR
+        for label, kwargs in (
+            ("zero_bytes_no_last", {"eos_mode": "zero_bytes_no_last"}),
+            ("no_eos_timeout", {"eos_mode": "no_eos"}),
+            ("pollerr_before_eos", {"eos_mode": "no_eos", "pollerr_on_drain": True}),
+            ("cap_buf_error", {"eos_mode": "flag_last", "flag_error_on_cap_packet": 1}),
+            ("out_buf_error", {"eos_mode": "flag_last", "flag_error_on_out_frame": 1}),
+        ):
+            with self.subTest(fail_case=label):
+                drv = _FakeMfcDriver(pipeline_delay=1, **kwargs)
+                out_buf = io.BytesIO()
+                with self._run_with_driver(drv), contextlib.redirect_stderr(io.StringIO()):
+                    with self.assertRaises(RuntimeError):
+                        with mfc.ExynosMfcEncoder(w, h, "h264", poll_timeout_s=0.02) as enc:
+                            for _ in range(3):
+                                enc.encode_frame(frame, out_buf)
+                            enc.flush(out_buf, idle_timeout_s=0.02)
+                self.assertEqual(drv.open_fds, set())
+
+    def test_vp8_and_vp9_emit_ivf_file_and_frame_headers(self) -> None:
+        w, h = 64, 32
+        frames = [bytes([i + 1]) * (w * h) + b"\x80" * (w * (h // 2)) for i in range(3)]
+        for codec, want_fourcc in (("vp8", b"VP80"), ("vp9", b"VP90")):
+            with self.subTest(codec=codec):
+                drv = _FakeMfcDriver(stride_pad=0, pipeline_delay=1)
+                out_buf = io.BytesIO()
+                with self._run_with_driver(drv):
+                    with mfc.ExynosMfcEncoder(w, h, codec, fps=30.0) as enc:
+                        for fr in frames:
+                            enc.encode_frame(fr, out_buf)
+                        enc.flush(out_buf)
+                        raw = out_buf.getvalue()
+                        self.assertEqual(enc.bytes_written, len(raw))
+                # Verify 32-byte DKIF IVF file header
+                self.assertGreaterEqual(len(raw), 32)
+                self.assertEqual(raw[0:4], b"DKIF")
+                self.assertEqual(raw[8:12], want_fourcc)
+                # Walk 3 IVF frames (12-byte header + payload each)
+                pos = 32
+                parsed_pkts = []
+                for idx in range(3):
+                    sz = int.from_bytes(raw[pos : pos + 4], "little")
+                    pts = int.from_bytes(raw[pos + 4 : pos + 12], "little")
+                    self.assertEqual(pts, idx)
+                    pos += 12
+                    parsed_pkts.append(raw[pos : pos + sz])
+                    pos += sz
+                self.assertEqual(pos, len(raw))
+                self.assertEqual(
+                    parsed_pkts,
+                    [f"PKT[{i:03d}:{i + 1:02x}]".encode("ascii") for i in range(3)],
+                )
+
+    def test_rejects_same_input_and_output_and_preserves_input_on_open_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            f = pathlib.Path(td) / "clip.nv12"
+            original = b"\xAB" * (32 * 32 * 3 // 2)
+            f.write_bytes(original)
+
+            # Direct identical path rejected before opening/truncating
+            stderr_buf = io.StringIO()
+            with contextlib.redirect_stderr(stderr_buf):
+                rc = mfc.main(["--raw-nv12", "-i", str(f), "-o", str(f), "--width", "32", "--height", "32"])
+            self.assertEqual(rc, 1)
+            self.assertIn("same file", stderr_buf.getvalue())
+            self.assertEqual(f.read_bytes(), original)
+
+            # Hardware open failure must not truncate an existing separate output file
+            out_existing = pathlib.Path(td) / "existing.h264"
+            out_existing.write_bytes(b"KEEPME")
+            drv = _FakeMfcDriver(fail_alloc_on_call=1)
+            with self._run_with_driver(drv), contextlib.redirect_stderr(io.StringIO()):
+                rc2 = mfc.main(
+                    ["--raw-nv12", "-i", str(f), "-o", str(out_existing), "--width", "32", "--height", "32"]
+                )
+            self.assertEqual(rc2, 1)
+            self.assertEqual(out_existing.read_bytes(), b"KEEPME")
+
+    def test_cleanup_on_exception_during_encode_and_partial_open(self) -> None:
+        # Case 1: Hardware error mid-encode -> STREAMOFF + close all mmaps & fds
+        drv1 = _FakeMfcDriver(fail_qbuf_out_on_frame=3)
+        w, h = 32, 32
+        frame = b"\x42" * (w * h * 3 // 2)
+        with self._run_with_driver(drv1):
+            with self.assertRaises(OSError):
+                with mfc.ExynosMfcEncoder(w, h, "vp8") as enc:
+                    for _ in range(5):
+                        enc.encode_frame(frame, io.BytesIO())
+
+        self.assertIn(("STREAMOFF", "OUT"), drv1.events)
+        self.assertIn(("STREAMOFF", "CAP"), drv1.events)
+        self.assertEqual(drv1.open_fds, set())
+        self.assertTrue(all(mm.closed for mm in drv1.mmaps_by_fd.values()))
+        # VP8 must not request H.264/HEVC SPS/PPS prepend control
+        self.assertNotIn(mfc.V4L2_CID_MPEG_VIDEO_PREPEND_SPSPPS_TO_IDR, drv1.ctrls_set)
+
+        # Case 2: Heap allocation fails partway through open() -> all prior fds & mmaps closed
+        drv2 = _FakeMfcDriver(fail_alloc_on_call=4)
+        with self._run_with_driver(drv2):
+            with self.assertRaises(OSError):
+                with mfc.ExynosMfcEncoder(w, h, "h264"):
+                    pass  # pragma: no cover
+
+        self.assertEqual(drv2.open_fds, set())
+        self.assertEqual(len(drv2.mmaps_by_fd), 3)
+        self.assertTrue(all(mm.closed for mm in drv2.mmaps_by_fd.values()))
+        self.assertIn(drv2.video_fd, drv2.closed_fds)
+        self.assertIn(drv2.heap_fd, drv2.closed_fds)
+
+    def test_cli_raw_nv12_end_to_end_and_summary_stderr(self) -> None:
+        drv = _FakeMfcDriver(stride_pad=16, pipeline_delay=1)
+        w, h = 32, 32
+        n_frames = 4
+        raw_data = b"".join(bytes([i + 1]) * (w * h) + b"\x80" * (w * (h // 2)) for i in range(n_frames))
+
+        with tempfile.TemporaryDirectory() as td:
+            in_file = pathlib.Path(td) / "in.nv12"
+            out_file = pathlib.Path(td) / "out.h264"
+            in_file.write_bytes(raw_data)
+
+            stderr_buf = io.StringIO()
+            with self._run_with_driver(drv), contextlib.redirect_stderr(stderr_buf):
+                rc = mfc.main(
+                    [
+                        "--raw-nv12",
+                        "--input",
+                        str(in_file),
+                        "--output",
+                        str(out_file),
+                        "--width",
+                        str(w),
+                        "--height",
+                        str(h),
+                        "--codec",
+                        "h264",
+                        "--bitrate",
+                        "2M",
+                    ]
+                )
+
+            self.assertEqual(rc, 0)
+            out_bytes = out_file.read_bytes()
+            expected = b"".join(f"PKT[{i:03d}:{i + 1:02x}]".encode("ascii") for i in range(n_frames))
+            self.assertEqual(out_bytes, expected)
+
+            summary = stderr_buf.getvalue()
+            self.assertIn("codec=h264", summary)
+            self.assertIn("32x32", summary)
+            self.assertIn(f"frames={n_frames}", summary)
+            self.assertIn(f"bytes={len(expected)}", summary)
+            self.assertIn("elapsed=", summary)
+            self.assertIn("avg_fps=", summary)
+            self.assertEqual(drv.open_fds, set())
+
+    def test_cli_ffmpeg_container_transcode_pipes_decode_mfc_and_mux(self) -> None:
+        drv = _FakeMfcDriver(stride_pad=0, pipeline_delay=2)
+        w, h = 64, 32
+        n_frames = 3
+        raw_nv12 = b"".join(bytes([0x20 + i]) * (w * h) + b"\x80" * (w * (h // 2)) for i in range(n_frames))
+        mux_captured = io.BytesIO()
+        spawned_cmds: list[list[str]] = []
+
+        class _FakeProc:
+            def __init__(self, *, stdout: io.BytesIO | None = None, stdin: io.BytesIO | None = None) -> None:
+                self.stdout = stdout
+                self.stdin = stdin
+                self.returncode: int | None = None
+
+            def poll(self) -> int | None:
+                return self.returncode
+
+            def wait(self, timeout: float | None = None) -> int:
+                self.returncode = 0
+                return 0
+
+            def terminate(self) -> None:
+                self.returncode = -15
+
+            def kill(self) -> None:
+                self.returncode = -9
+
+        def fake_popen(cmd: list[str], **kwargs: object) -> _FakeProc:
+            spawned_cmds.append(list(cmd))
+            if kwargs.get("stdout") == mfc.subprocess.PIPE:
+                return _FakeProc(stdout=io.BytesIO(raw_nv12))
+            if kwargs.get("stdin") == mfc.subprocess.PIPE:
+                # Keep captured bytes readable even after close()
+                class _KeepBytesIO(io.BytesIO):
+                    def close(self) -> None:
+                        mux_captured.write(self.getvalue())
+                        super().close()
+
+                return _FakeProc(stdin=_KeepBytesIO())
+            raise AssertionError(f"unexpected Popen kwargs: {kwargs}")
+
+        stderr_buf = io.StringIO()
+        with (
+            self._run_with_driver(drv),
+            mock.patch.object(mfc.shutil, "which", side_effect=lambda name: f"/usr/bin/{name}"),
+            mock.patch.object(mfc, "probe_media", return_value=(w, h, 30.0)),
+            mock.patch.object(mfc.subprocess, "Popen", side_effect=fake_popen),
+            contextlib.redirect_stderr(stderr_buf),
+        ):
+            rc = mfc.main(["--input", "clip.mp4", "--output", "encoded.mp4", "--codec", "hevc"])
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(spawned_cmds), 2)
+        self.assertIn("clip.mp4", spawned_cmds[0])
+        self.assertIn("nv12", spawned_cmds[0])
+        self.assertIn("hevc", spawned_cmds[1])
+        self.assertIn("1:a?", spawned_cmds[1])
+        expected = b"".join(f"PKT[{i:03d}:{0x20 + i:02x}]".encode("ascii") for i in range(n_frames))
+        self.assertEqual(mux_captured.getvalue(), expected)
+        self.assertIn("codec=hevc", stderr_buf.getvalue())
+        self.assertIn("frames=3", stderr_buf.getvalue())
+        self.assertEqual(drv.open_fds, set())
+
+    def test_redact_url_credentials_in_probe_and_verbose_logs(self) -> None:
+        self.assertEqual(
+            mfc.redact_url_credentials("rtsp://admin:s3cr3t@192.0.2.5:554/live"),
+            "rtsp://***@192.0.2.5:554/live",
+        )
+        self.assertEqual(
+            mfc.redact_url_credentials("rtsp://admin:p@ss!@192.0.2.5/stream?a=b@c"),
+            "rtsp://***@192.0.2.5/stream?a=b@c",
+        )
+        self.assertEqual(
+            mfc.redact_url_credentials("rtsp://user@[2001:db8::1]:554/live"),
+            "rtsp://***@[2001:db8::1]:554/live",
+        )
+        self.assertEqual(
+            mfc.redact_url_credentials("rtsp://192.0.2.5:554/live@2"),
+            "rtsp://192.0.2.5:554/live@2",
+        )
+        self.assertEqual(
+            mfc.redact_url_credentials("/tmp/foo@bar/clip.mp4"),
+            "/tmp/foo@bar/clip.mp4",
+        )
+
+        # probe_media must redact credentials from both URL and ffprobe stderr
+        bad_res = mock.Mock(
+            returncode=1,
+            stdout="",
+            stderr="rtsp://camuser:topsecret@192.0.2.5/live: 401 Unauthorized",
+        )
+        with mock.patch.object(mfc.subprocess, "run", return_value=bad_res):
+            with self.assertRaises(RuntimeError) as ctx:
+                mfc.probe_media("rtsp://camuser:topsecret@192.0.2.5/live")
+        msg = str(ctx.exception)
+        self.assertNotIn("camuser", msg)
+        self.assertNotIn("topsecret", msg)
+        self.assertIn("rtsp://***@192.0.2.5/live", msg)
+
+        # Verbose decode command logging must not leak URL credentials
+        drv = _FakeMfcDriver(stride_pad=0, pipeline_delay=1)
+        w, h = 64, 32
+        raw_nv12 = b"\x20" * (w * h) + b"\x80" * (w * (h // 2))
+
+        class _SimpleProc:
+            def __init__(self) -> None:
+                self.stdout = io.BytesIO(raw_nv12)
+                self.returncode: int | None = None
+
+            def poll(self) -> int | None:
+                return self.returncode
+
+            def wait(self, timeout: float | None = None) -> int:
+                self.returncode = 0
+                return 0
+
+        with tempfile.TemporaryDirectory() as td:
+            out_h264 = pathlib.Path(td) / "out.h264"
+            stderr_buf = io.StringIO()
+            with (
+                self._run_with_driver(drv),
+                mock.patch.object(mfc.shutil, "which", side_effect=lambda name: f"/usr/bin/{name}"),
+                mock.patch.object(mfc.subprocess, "Popen", return_value=_SimpleProc()),
+                contextlib.redirect_stderr(stderr_buf),
+            ):
+                rc = mfc.main(
+                    [
+                        "-v",
+                        "-i",
+                        "rtsp://camuser:topsecret@192.0.2.5:554/live",
+                        "-o",
+                        str(out_h264),
+                        "--width",
+                        str(w),
+                        "--height",
+                        str(h),
+                        "--fps",
+                        "30",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            err_text = stderr_buf.getvalue()
+            self.assertNotIn("camuser", err_text)
+            self.assertNotIn("topsecret", err_text)
+            self.assertIn("rtsp://***@192.0.2.5:554/live", err_text)
+
+    def test_elementary_output_close_error_fails_before_reporting_success(self) -> None:
+        w, h = 64, 32
+        raw_nv12 = b"\x20" * (w * h) + b"\x80" * (w * (h // 2))
+
+        class _FailCloseBuf(io.BytesIO):
+            def close(self) -> None:
+                super().close()
+                raise OSError(errno.ENOSPC, "No space left on device")
+
+        class _SimpleProc:
+            def __init__(self) -> None:
+                self.stdout = io.BytesIO(raw_nv12)
+                self.returncode: int | None = None
+
+            def poll(self) -> int | None:
+                return self.returncode
+
+            def wait(self, timeout: float | None = None) -> int:
+                self.returncode = 0
+                return 0
+
+        real_open = open
+
+        with tempfile.TemporaryDirectory() as td:
+            out_h264 = pathlib.Path(td) / "full.h264"
+
+            def fake_open(path: object, mode: str = "r", *args: object, **kwargs: object) -> object:
+                if str(path) == str(out_h264) and "w" in mode:
+                    return _FailCloseBuf()
+                return real_open(path, mode, *args, **kwargs)  # type: ignore[arg-type]
+
+            # Case 1: FFmpeg-input mode writing elementary .h264
+            drv1 = _FakeMfcDriver(stride_pad=0, pipeline_delay=1)
+            stderr1 = io.StringIO()
+            with (
+                self._run_with_driver(drv1),
+                mock.patch.object(mfc.shutil, "which", side_effect=lambda name: f"/usr/bin/{name}"),
+                mock.patch.object(mfc.subprocess, "Popen", return_value=_SimpleProc()),
+                mock.patch("builtins.open", side_effect=fake_open),
+                contextlib.redirect_stderr(stderr1),
+            ):
+                rc1 = mfc.main(
+                    ["-i", "in.mp4", "-o", str(out_h264), "--width", str(w), "--height", str(h), "--fps", "30"]
+                )
+            self.assertEqual(rc1, 1)
+            self.assertIn("No space left on device", stderr1.getvalue())
+            self.assertNotIn("done:", stderr1.getvalue())
+
+            # Case 2: Raw NV12 mode writing elementary .h264
+            in_nv12 = pathlib.Path(td) / "in.nv12"
+            in_nv12.write_bytes(raw_nv12)
+            drv2 = _FakeMfcDriver(stride_pad=0, pipeline_delay=1)
+            stderr2 = io.StringIO()
+            with (
+                self._run_with_driver(drv2),
+                mock.patch("builtins.open", side_effect=fake_open),
+                contextlib.redirect_stderr(stderr2),
+            ):
+                rc2 = mfc.main(
+                    ["--raw-nv12", "-i", str(in_nv12), "-o", str(out_h264), "--width", str(w), "--height", str(h)]
+                )
+            self.assertEqual(rc2, 1)
+            self.assertIn("No space left on device", stderr2.getvalue())
+            self.assertNotIn("done:", stderr2.getvalue())
+
+
+if __name__ == "__main__":
+    unittest.main()

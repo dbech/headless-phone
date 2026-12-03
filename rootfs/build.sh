@@ -35,11 +35,13 @@ source "${DEVICE_ENV}"
 OUT_DIR="${OUT_DIR:-${REPO_ROOT}/out/${DEVICE}}"
 ROOTFS_OUT="${OUT_DIR}/rootfs"
 STAGE_DIR=""
+TPU_STAGE=""
 ROOTFS_SIZE="${ROOTFS_SIZE:-2048M}"
 BOOTSTRAP_MODE="${BOOTSTRAP_MODE:-auto}"
 DEFAULT_USER="${DEFAULT_USER:-pixel}"
 DEFAULT_PASS="${DEFAULT_PASS:-headless}"
 INSTALL_DOCKER="${INSTALL_DOCKER:-1}"
+BUILD_TPU_RUNTIME="${BUILD_TPU_RUNTIME:-1}"
 
 if [[ "${BOOTSTRAP_MODE}" == "auto" ]]; then
   if [[ "$(id -u)" -eq 0 ]]; then
@@ -81,7 +83,7 @@ mkdir -p "${ROOTFS_OUT}"
 STAGE_DIR="$(mktemp -d "/tmp/headless-rootfs-${DEVICE}-XXXXXX")"
 TMP_RAW_IMG="${ROOTFS_OUT}/.rootfs-${DEVICE}.ext4.tmp"
 TMP_DOCKER_KEY=""
-trap 'rm -rf "${STAGE_DIR}" "${TMP_RAW_IMG}" "${TMP_DOCKER_KEY}"' EXIT
+trap 'rm -rf "${STAGE_DIR}" "${TPU_STAGE}" "${TMP_RAW_IMG}" "${TMP_DOCKER_KEY}"' EXIT
 
 # Note: Debian trixie ships systemd-networkd inside systemd, and netplan.io renders
 # cloud-init v2 network-config (static IP + Wi-Fi) cleanly to networkd + wpa_supplicant.
@@ -126,6 +128,7 @@ PACKAGES=(
 EXTRA_MIRRORS=()
 DOCKER_HOOKS=()
 MODPROBE_HOOKS=()
+TPU_HOOKS=()
 USER_GROUPS="sudo,dialout,plugdev"
 ENABLE_SERVICES="systemd-networkd.service systemd-resolved.service ssh.service avahi-daemon.service headless-firstboot.service headless-mount-vendor.service headless-mark-boot-ok.service headless-usb-role.service headless-charge-limit.service"
 
@@ -170,6 +173,18 @@ if [[ "${INSTALL_DOCKER}" == "1" ]]; then
   )
 fi
 
+if [[ "${BUILD_TPU_RUNTIME}" == "1" ]]; then
+  # Build pure-bionic arm64 Tensor Edge TPU shims + worker from tools/tpu/ (zero Android blobs).
+  # Keep stage dir 0755 outside 0700 STAGE_DIR so mmdebstrap --mode=unshare hooks can read it.
+  TPU_STAGE="$(mktemp -d /tmp/headless-tpu-build-XXXXXX)"
+  chmod 0755 "${TPU_STAGE}"
+  bash "${REPO_ROOT}/tools/tpu/build.sh" "${TPU_STAGE}"
+  chmod 0755 "${TPU_STAGE}" "${TPU_STAGE}/shim"
+  TPU_HOOKS+=(
+    --customize-hook="install -d -m 0755 \"\$1/usr/local/lib/headless-tpu/shim\" && install -m 0755 '${TPU_STAGE}/headless-tpu-worker' \"\$1/usr/local/lib/headless-tpu/headless-tpu-worker\" && install -m 0755 '${TPU_STAGE}/shim/libedgetpu_client.google.so' \"\$1/usr/local/lib/headless-tpu/shim/libedgetpu_client.google.so\" && install -m 0755 '${TPU_STAGE}/shim/libmetrics_logger.so' \"\$1/usr/local/lib/headless-tpu/shim/libmetrics_logger.so\" && install -m 0755 '${TPU_STAGE}/shim/liblog.so' \"\$1/usr/local/lib/headless-tpu/shim/liblog.so\""
+  )
+fi
+
 PKG_CSV="$(IFS=,; echo "${PACKAGES[*]}")"
 
 echo "=== Bootstrapping Debian ${DEBIAN_SUITE} (arm64, mode=${BOOTSTRAP_MODE}, docker=${INSTALL_DOCKER}) for ${DEVICE} ==="
@@ -187,7 +202,7 @@ mmdebstrap \
   --customize-hook="printf '%s:%s\n' '${DEFAULT_USER}' '${DEFAULT_PASS}' | chroot \"\$1\" chpasswd" \
   --customize-hook="printf '%s ALL=(ALL) NOPASSWD:ALL\n' '${DEFAULT_USER}' > \"\$1/etc/sudoers.d/90-headless-phone\" && chmod 0440 \"\$1/etc/sudoers.d/90-headless-phone\"" \
   --customize-hook="chroot \"\$1\" passwd -l root" \
-  --customize-hook="chmod 0755 \"\$1/usr/local/sbin/headless-firstboot.sh\" \"\$1/usr/local/sbin/headless-mark-boot-ok.py\" \"\$1/usr/local/sbin/headless-mount-vendor.py\" \"\$1/usr/local/sbin/headless-display-off.py\" \"\$1/usr/local/sbin/headless-power-metrics.py\" \"\$1/usr/local/sbin/headless-usb-role.sh\" \"\$1/usr/local/sbin/headless-charge-limit.sh\"" \
+  --customize-hook="chmod 0755 \"\$1/usr/local/bin/headless-mfc-encode.py\" \"\$1/usr/local/bin/headless-tpu.py\" \"\$1/usr/local/sbin/headless-firstboot.sh\" \"\$1/usr/local/sbin/headless-mark-boot-ok.py\" \"\$1/usr/local/sbin/headless-mount-vendor.py\" \"\$1/usr/local/sbin/headless-display-off.py\" \"\$1/usr/local/sbin/headless-power-metrics.py\" \"\$1/usr/local/sbin/headless-usb-role.sh\" \"\$1/usr/local/sbin/headless-charge-limit.sh\"" \
   --customize-hook="rm -f \"\$1/etc/ssh/ssh_host_\"*_key \"\$1/etc/ssh/ssh_host_\"*_key.pub" \
   --customize-hook="rm -f \"\$1/etc/machine-id\" \"\$1/var/lib/dbus/machine-id\" && : > \"\$1/etc/machine-id\"" \
   --customize-hook="install -d -m 0700 -o 0 -g 0 \"\$1/var/lib/cloud/seed/nocloud\"" \
@@ -197,6 +212,7 @@ mmdebstrap \
   --customize-hook="printf 'deb [signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] %s %s main non-free-firmware\ndeb [signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] %s %s-updates main non-free-firmware\ndeb [signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] https://security.debian.org/debian-security %s-security main non-free-firmware\n' '${DEBIAN_MIRROR}' '${DEBIAN_SUITE}' '${DEBIAN_MIRROR}' '${DEBIAN_SUITE}' '${DEBIAN_SUITE}' > \"\$1/etc/apt/sources.list\" && chmod 0644 \"\$1/etc/apt/sources.list\"" \
   "${MODPROBE_HOOKS[@]}" \
   "${DOCKER_HOOKS[@]}" \
+  "${TPU_HOOKS[@]}" \
   --customize-hook="test -L \"\$1/lib\" && chroot \"\$1\" test -e /lib/ld-linux-aarch64.so.1 && chroot \"\$1\" sh -c 'ls /lib/modules/*/modules.dep >/dev/null'" \
   --customize-hook="test ! -s \"\$1/etc/machine-id\"" \
   --customize-hook="test \"\$(readlink \"\$1/etc/resolv.conf\")\" = /run/systemd/resolve/stub-resolv.conf" \

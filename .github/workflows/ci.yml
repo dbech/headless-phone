@@ -97,7 +97,7 @@ jobs:
                 echo "  (none)"
               fi
               set +e
-              git diff --quiet "${GITHUB_EVENT_BEFORE}" HEAD -- kernel/ initramfs/ rootfs/ devices/ ci/ .github/workflows/
+              git diff --quiet "${GITHUB_EVENT_BEFORE}" HEAD -- kernel/ initramfs/ rootfs/ devices/ tools/tpu/ .github/workflows/
               diff_rc=$?
               set -e
               if [[ "${diff_rc}" -eq 1 ]]; then
@@ -124,7 +124,7 @@ jobs:
                 echo "  (none)"
               fi
               set +e
-              git diff --quiet "${BASE}" HEAD -- kernel/ initramfs/ rootfs/ devices/ ci/ .github/workflows/
+              git diff --quiet "${BASE}" HEAD -- kernel/ initramfs/ rootfs/ devices/ tools/tpu/ .github/workflows/
               diff_rc=$?
               set -e
               if [[ "${diff_rc}" -eq 1 ]]; then
@@ -357,7 +357,7 @@ jobs:
             printf 'BUSYBOX_BIN_SHA256=%q\n' "$(sha256sum /opt/headless-phone/arm64/busybox | awk '{print $1}')"
           } > "${BB_SRC_STAGE}/busybox-meta.env"
 
-          # Pin Docker's official kernel config checker (moby/moby) matching ci/image/Dockerfile.
+          # Pin Docker's official kernel config checker (moby/moby).
           sudo curl -fsSL --retry 3 \
             "https://raw.githubusercontent.com/moby/moby/${MOBY_CHECK_CONFIG_COMMIT}/contrib/check-config.sh" \
             -o /opt/headless-phone/check-config.sh
@@ -728,6 +728,8 @@ jobs:
             mmdebstrap \
             e2fsprogs \
             android-sdk-libsparse-utils \
+            gcc \
+            binutils \
             zstd \
             curl \
             ca-certificates \
@@ -797,6 +799,20 @@ jobs:
           SYSCTL_CFG="$(debugfs -R 'cat /etc/sysctl.d/90-headless-phone.conf' "${RAW_IMG}")"
           echo "${SYSCTL_CFG}"
           grep -Fq 'net.ipv4.ping_group_range = 0 2147483647' <<<"${SYSCTL_CFG}"
+
+          echo "--- Checking MFC and Tensor Edge TPU userland tools ---"
+          for tool_path in \
+            /usr/local/bin/headless-mfc-encode.py \
+            /usr/local/bin/headless-tpu.py \
+            /usr/local/lib/headless-tpu/headless-tpu-worker \
+            /usr/local/lib/headless-tpu/shim/libedgetpu_client.google.so \
+            /usr/local/lib/headless-tpu/shim/libmetrics_logger.so \
+            /usr/local/lib/headless-tpu/shim/liblog.so; do
+            TOOL_STAT="$(debugfs -R "stat ${tool_path}" "${RAW_IMG}")"
+            echo "${tool_path}: $(grep -E 'Type:|Mode:' <<<"${TOOL_STAT}" | tr '\n' ' ')"
+            grep -Eq 'Type:[[:space:]]+regular' <<<"${TOOL_STAT}"
+            grep -Eq 'Mode:[[:space:]]+0755' <<<"${TOOL_STAT}"
+          done
 
           if [[ "${INSTALL_DOCKER}" == "1" ]]; then
             echo "--- Checking /usr/bin/docker and Docker APT source ---"
@@ -1046,11 +1062,13 @@ jobs:
           - Signed Linux kernel modules (/lib/modules/*, GPL-2.0-only) match the companion
             boot-bundle-${DEVICE} artifact; complete patched kernel and module source is
             provided in kernel-source-${DEVICE}.tar.zst (see SOURCES-AND-LICENSES-boot-${DEVICE}.txt).
-          - Original headless-phone overlay scripts, systemd units, and configs are licensed
-            under the GNU Affero General Public License, version 3 only (AGPL-3.0-only;
-            see LICENSE in the headless-phone repository).
-          - No proprietary Android /vendor blobs are redistributed in this image; stock /vendor
-            is mounted read-only at runtime from the device's own super partition.
+          - Original headless-phone overlay scripts, systemd units, configs, and the pure-C
+            Edge TPU runtime shims/worker under /usr/local/lib/headless-tpu/ (compiled from
+            tools/tpu/ in this repository) are licensed under the GNU Affero General Public
+            License, version 3 only (AGPL-3.0-only; see LICENSE in the headless-phone repository).
+          - No proprietary Android /vendor or super binaries are redistributed in this image;
+            stock /vendor and bionic runtime files are read at runtime from the device's own
+            read-only super partition.
 
           1. Debian ${DEBIAN_SUITE} Corresponding Source Archive (GPLv2 §3(a) / GPLv3 §6(d))
           ----------------------------------------------------------------------------------

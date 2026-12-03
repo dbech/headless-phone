@@ -12,8 +12,8 @@ Turn cracked-screen or retired Pixel phones into silent, low-power Linux servers
 - **0.22 W idle** with OLED CRTC shut off via DRM KMS (`VSYS_PWR_DISPLAY = 0.00 mW`, 5× lower than ABL splash)
 - **936 Mbps wired Gigabit Ethernet** over USB-C docks (`r8152`, USB 3.0 hubs, simultaneous PD power sink) and **Wi-Fi 6** (`bcmdhd4389` over standard `nl80211` / `wpa_supplicant`)
 - **First-class Docker** — `docker-ce`, `containerd`, `buildx`, and `compose` on cgroups v2, OverlayFS, and `iptables-nft`
-- **Zero proprietary blobs redistributed** — stock `/vendor` firmware is mounted block-level read-only (`dm-linear` with AOSP `liblp` SHA-256 verification) directly from the device's own `super` partition at runtime
-- **Hardware extras on pure Linux** — 16-rail `s2mpg10/11-odpm` power telemetry (`headless-power-metrics.py` + Prometheus export), V4L2 M2M hardware video/JPEG codecs (`exynos_mfc`, `exynos-jpeg`), AoC DSP + UWB (`wpan0`), and deep sleep (`mem`) with RTC wake
+- **Zero proprietary Android blobs redistributed** — stock `/vendor` firmware and bionic runtime libraries remain on the device's own `super` partition and are accessed strictly read-only (`dm-linear` with AOSP `liblp` SHA-256 verification) at runtime (the Debian rootfs includes Debian's redistributable `non-free-firmware` `firmware-realtek` package for USB-C Ethernet NICs)
+- **Hardware extras on pure Linux** — 16-rail `s2mpg10/11-odpm` power telemetry (`headless-power-metrics.py` + Prometheus export), **4K hardware H.264/HEVC/VP8/VP9 video encoding** (`headless-mfc-encode.py`, up to 84.8 FPS 4K HEVC at 0.67 W SoC), **Google Tensor Edge TPU inference** (`headless-tpu.py`, Binder-free on-device TFLite compiler + DarwiNN runtime running SSD MobileDet COCO at 1.24 ms TPU / 3.3 ms persistent pipe = ~300 FPS at 0.31 W TPU rail), AoC DSP + 8 GHz UWB 6LoWPAN (`wpan0`), and deep sleep (`mem`) with RTC wake
 
 ## Supported Devices
 
@@ -72,7 +72,7 @@ simg2img userdata-raven.simg rootfs-raven.ext4
 
 #### Option 2: Build locally on Linux
 
-Build from source on a Linux host (userns or root + `qemu-user-static` on x86_64):
+Build from source on a Linux host (userns or root, `gcc` on arm64 or `gcc-aarch64-linux-gnu` + `qemu-user-static` on x86_64):
 
 ```bash
 # 1. Build pinned GrapheneOS 6.1 kernel + headless.fragment + signed modules
@@ -172,6 +172,44 @@ You can also pass `--config node.yaml` (or generate standalone seed files with `
     --slot b
   ```
 
+## Hardware Acceleration *(Pixel 6 Pro `raven`)*
+
+Both accelerators are preinstalled in the Debian rootfs image and redistribute **no proprietary Android `/vendor` or `super` binaries** (stock `/vendor` and `com.android.runtime.apex` files are read at runtime from the phone's own read-only `super` partition; the base Debian rootfs does include Debian's redistributable `non-free-firmware` `firmware-realtek` package for USB-C Ethernet NICs).
+
+> **Note:** The `--test-pattern`, container muxing (`.mp4`/`.mkv`), and JPEG/PNG auto-resize examples below use `ffmpeg` (`sudo apt install ffmpeg`). Raw `--raw-nv12` piping and raw `.rgb` tensor inference work with zero extra packages.
+
+### 4K Hardware Video Encoding (`headless-mfc-encode.py`)
+
+Uses zero-copy `DMA-BUF` (`/dev/dma_heap/system` + `V4L2_MEMORY_DMABUF`) on Samsung Exynos MFC (`/dev/video7`):
+
+```bash
+# Hardware-encode a synthetic 4K HEVC MP4 test clip (or pass -i input.mp4 / rtsp://...)
+sudo headless-mfc-encode.py --test-pattern --width 3840 --height 2160 --fps 30 --duration 5 --codec hevc --bitrate 15M -o out_4k.mp4
+
+# Raw NV12 pipe mode (zero ffmpeg wrapper overhead)
+ffmpeg -i input.mp4 -pix_fmt nv12 -f rawvideo pipe:1 \
+  | sudo headless-mfc-encode.py --raw-nv12 -i - --width 1920 --height 1080 --codec h264 -o out.h264
+```
+
+### Google Tensor Edge TPU (`headless-tpu.py`)
+
+Compiles standard INT8 `.tflite` models on-device for Abrolhos (`chip_type=5`) and runs inference directly over `/dev/abrolhos` without Android Binder or `servicemanager`:
+
+```bash
+# Check TPU status & firmware counters
+headless-tpu.py status
+
+# Prepare a Coral/Frigate SSD model (strips trailing CPU TFLite_Detection_PostProcess + DEQUANTIZE)
+headless-tpu.py strip-ssd ssdlite_mobiledet_coco_qat_postprocess.tflite mobiledet_tpu.tflite --meta mobiledet_tpu.json
+
+# Precompile once to an Abrolhos .dgc executable (~0.8 s) and run object detection + NMS
+sudo headless-tpu.py compile mobiledet_tpu.tflite mobiledet_tpu.dgc
+sudo headless-tpu.py detect-ssd mobiledet_tpu.dgc --meta mobiledet_tpu.json --input photo.jpg --labels coco_labels.txt
+
+# Or launch persistent stdin/stdout binary-frame worker (~3.3 ms/frame, ready for Frigate custom detectors)
+sudo headless-tpu.py serve mobiledet_tpu.dgc --power-state 6
+```
+
 ## Safety & Recovery
 
 - **A/B slot preservation:** Flash `headless-phone` to one slot (`a` or `b`) while keeping the opposite slot as a known-good boot fallback during kernel iteration. Note that `userdata` is shared across slots — returning to stock Android requires wiping/restoring `userdata` with a factory image.
@@ -186,7 +224,7 @@ You can also pass `--config node.yaml` (or generate standalone seed files with `
 - [docs/plan.md](docs/plan.md) — Bring-up milestones, verification log, and hardware roadmap
 - `devices/<codename>/` — Per-device kernel/boot profiles (`device.env`, `modules.boot`)
 - `kernel/`, `initramfs/`, `rootfs/` — Reproducible kernel, Header v4 boot image, and Debian rootfs builders
-- `tools/` — Cross-platform host tools (`flash.py`, `mkconfig.py`, `update-firmware.py`)
+- `tools/` — Cross-platform host tools (`flash.py`, `mkconfig.py`, `update-firmware.py`) and pure-C Tensor Edge TPU Binder-free shims/worker (`tools/tpu/`)
 - `tests/` — Unit test suite (`python -m unittest discover -s tests -v`)
 
 ## Licensing
@@ -197,4 +235,4 @@ You can also pass `--config node.yaml` (or generate standalone seed files with `
   - **Linux kernel, DTBs, and kernel modules (`GPL-2.0-only`):** Built from pinned GrapheneOS `kernel_pixel_6.1` and `kernel_common-6.1` commits plus `kernel/patches/` and `kernel/headless.fragment`. Every CI boot artifact and GitHub Release uploads the complete patched kernel + out-of-tree module + Kleaf build source archive (`kernel-source-<device>.tar.zst`, including resolved `kernel.config`, `build-info.txt`, `VERSIONS.env`, `headless.fragment`, and `patches/`), alongside `SOURCES-AND-LICENSES-boot-<device>.txt` (also embedded inside the boot bundle).
   - **BusyBox (`GPL-2.0-only` / `GPL-2.0`):** Initramfs embeds Ubuntu Ports `busybox-static:arm64`; its exact matching Debian/Ubuntu source package (`busybox-source-<device>.tar.zst`, containing `.dsc`, `.orig.tar.*`, and `.debian.tar.*`) is uploaded alongside every boot bundle artifact and attached to every GitHub Release.
   - **Debian 13 (`trixie`) & Docker Engine (`GPL`/`LGPL`/`Apache-2.0`/`MIT`/`BSD`, plus Debian `non-free-firmware` for `firmware-realtek`):** Every rootfs artifact and GitHub Release includes `rootfs-debian-source-<device>.tar` containing the exact matching Debian `main` source packages (`.dsc`, `.orig.tar.*`, `.debian.tar.*`) for every installed Debian `main` package, plus `SOURCES-AND-LICENSES-rootfs-<device>.txt` containing the complete installed `dpkg` binary-to-source package manifest, Debian `deb-src` URLs, and Apache-2.0 Docker CE upstream source repositories.
-  - **Proprietary Android `/vendor` firmware is never redistributed:** stock `/vendor` blobs remain on the device's own `super` partition and are mounted block-level read-only at runtime.
+  - **Proprietary Android `/vendor` and `super` binaries are never redistributed:** stock `/vendor` firmware and bionic runtime files remain on the device's own `super` partition and are read strictly read-only at runtime.
