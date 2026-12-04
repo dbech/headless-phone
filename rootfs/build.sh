@@ -19,6 +19,10 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 DEVICE="${1:-raven}"
+if ! [[ "${DEVICE}" =~ ^[A-Za-z0-9._-]+$ ]]; then
+  echo "ERROR: invalid device name '${DEVICE}'" >&2
+  exit 1
+fi
 DEVICE_ENV="${REPO_ROOT}/devices/${DEVICE}/device.env"
 VERSIONS_ENV="${REPO_ROOT}/kernel/VERSIONS.env"
 
@@ -35,6 +39,7 @@ source "${DEVICE_ENV}"
 OUT_DIR="${OUT_DIR:-${REPO_ROOT}/out/${DEVICE}}"
 ROOTFS_OUT="${OUT_DIR}/rootfs"
 STAGE_DIR=""
+CONF_STAGE=""
 TPU_STAGE=""
 CAMERA_STAGE=""
 GPU_STAGE=""
@@ -45,11 +50,15 @@ BOOTSTRAP_MODE="${BOOTSTRAP_MODE:-auto}"
 DEFAULT_USER="${DEFAULT_USER:-pixel}"
 DEFAULT_PASS="${DEFAULT_PASS:-headless}"
 INSTALL_DOCKER="${INSTALL_DOCKER:-1}"
-BUILD_TPU_RUNTIME="${BUILD_TPU_RUNTIME:-1}"
-BUILD_CAMERA_RUNTIME="${BUILD_CAMERA_RUNTIME:-1}"
-BUILD_GPU_RUNTIME="${BUILD_GPU_RUNTIME:-1}"
-BUILD_SENSORS_RUNTIME="${BUILD_SENSORS_RUNTIME:-1}"
-BUILD_GNSS_RUNTIME="${BUILD_GNSS_RUNTIME:-1}"
+DEFAULT_GS101_RUNTIME="0"
+if [[ "${DEVICE_SOC:-}" == "gs101" ]]; then
+  DEFAULT_GS101_RUNTIME="1"
+fi
+BUILD_TPU_RUNTIME="${BUILD_TPU_RUNTIME:-${DEFAULT_GS101_RUNTIME}}"
+BUILD_CAMERA_RUNTIME="${BUILD_CAMERA_RUNTIME:-${DEFAULT_GS101_RUNTIME}}"
+BUILD_GPU_RUNTIME="${BUILD_GPU_RUNTIME:-${DEFAULT_GS101_RUNTIME}}"
+BUILD_SENSORS_RUNTIME="${BUILD_SENSORS_RUNTIME:-${DEFAULT_GS101_RUNTIME}}"
+BUILD_GNSS_RUNTIME="${BUILD_GNSS_RUNTIME:-${DEFAULT_GS101_RUNTIME}}"
 
 if [[ "${BOOTSTRAP_MODE}" == "auto" ]]; then
   if [[ "$(id -u)" -eq 0 ]]; then
@@ -89,9 +98,11 @@ fi
 rm -rf "${ROOTFS_OUT}"
 mkdir -p "${ROOTFS_OUT}"
 STAGE_DIR="$(mktemp -d "/tmp/headless-rootfs-${DEVICE}-XXXXXX")"
+CONF_STAGE="$(mktemp -d "/tmp/headless-conf-${DEVICE}-XXXXXX")"
+chmod 0755 "${CONF_STAGE}"
 TMP_RAW_IMG="${ROOTFS_OUT}/.rootfs-${DEVICE}.ext4.tmp"
 TMP_DOCKER_KEY=""
-trap 'rm -rf "${STAGE_DIR}" "${TPU_STAGE}" "${CAMERA_STAGE}" "${GPU_STAGE}" "${SENSORS_STAGE}" "${GNSS_STAGE}" "${TMP_RAW_IMG}" "${TMP_DOCKER_KEY}"' EXIT
+trap 'rm -rf "${STAGE_DIR}" "${CONF_STAGE}" "${TPU_STAGE}" "${CAMERA_STAGE}" "${GPU_STAGE}" "${SENSORS_STAGE}" "${GNSS_STAGE}" "${TMP_RAW_IMG}" "${TMP_DOCKER_KEY}"' EXIT
 
 # Note: Debian trixie ships systemd-networkd inside systemd, and netplan.io renders
 # cloud-init v2 network-config (static IP + Wi-Fi) cleanly to networkd + wpa_supplicant.
@@ -146,16 +157,39 @@ GNSS_HOOKS=()
 USER_GROUPS="sudo,dialout,plugdev,kvm,audio,video"
 ENABLE_SERVICES="systemd-networkd.service systemd-resolved.service ssh.service avahi-daemon.service headless-firstboot.service headless-mount-vendor.service headless-mark-boot-ok.service headless-usb-role.service headless-charge-limit.service"
 
+# Stage device metadata and modprobe files directly on the host so arbitrary characters
+# (e.g. apostrophes in DEVICE_NAME) are never interpolated into mmdebstrap hook shell strings.
+printf '%s\n' "${DEVICE}" > "${CONF_STAGE}/device"
+{
+  printf 'DEVICE_CODENAME=%s\n' "${DEVICE}"
+  printf 'DEVICE_NAME=%s\n' "${DEVICE_NAME:-${DEVICE}}"
+  printf 'DEVICE_SOC=%s\n' "${DEVICE_SOC:-unknown}"
+  printf 'KERNEL_BACKEND=%s\n' "${KERNEL_BACKEND:-unknown}"
+} > "${CONF_STAGE}/device.conf"
+{
+  printf 'BOOTCTRL_BACKEND=%s\n' "${BOOTCTRL_BACKEND:-none}"
+  printf 'BOOT_DEVICE=%s\n' "${BOOT_DEVICE:-}"
+  printf 'BOOTCTRL_ALLOW_BOOTLOADERS=%s\n' "${BOOTCTRL_ALLOW_BOOTLOADERS:-}"
+} > "${CONF_STAGE}/bootctrl.conf"
+{
+  printf 'WIFI_MODULE=%s\n' "${WIFI_MODULE:-}"
+  printf 'VENDOR_MODULES=%s\n' "${VENDOR_MODULES:-}"
+} > "${CONF_STAGE}/vendor.conf"
+chmod 0644 "${CONF_STAGE}/device" "${CONF_STAGE}/device.conf" "${CONF_STAGE}/bootctrl.conf" "${CONF_STAGE}/vendor.conf"
+
 if [[ -n "${VENDOR_BLACKLIST_MODULES:-}" || -n "${VENDOR_MODPROBE_OPTIONS:-}" ]]; then
-  MODPROBE_CONTENT="# Generated from devices/${DEVICE}/device.env: defer /vendor firmware modules until headless-mount-vendor.service.\n"
-  for mod in ${VENDOR_BLACKLIST_MODULES:-}; do
-    MODPROBE_CONTENT="${MODPROBE_CONTENT}blacklist ${mod}\n"
-  done
-  if [[ -n "${VENDOR_MODPROBE_OPTIONS:-}" ]]; then
-    MODPROBE_CONTENT="${MODPROBE_CONTENT}${VENDOR_MODPROBE_OPTIONS}\n"
-  fi
+  {
+    printf '# Generated from devices/%s/device.env: defer /vendor firmware modules until headless-mount-vendor.service.\n' "${DEVICE}"
+    for mod in ${VENDOR_BLACKLIST_MODULES:-}; do
+      printf 'blacklist %s\n' "${mod}"
+    done
+    if [[ -n "${VENDOR_MODPROBE_OPTIONS:-}" ]]; then
+      printf '%s\n' "${VENDOR_MODPROBE_OPTIONS}"
+    fi
+  } > "${CONF_STAGE}/90-headless-vendor-fw.conf"
+  chmod 0644 "${CONF_STAGE}/90-headless-vendor-fw.conf"
   MODPROBE_HOOKS+=(
-    --customize-hook="install -d -m 0755 \"\$1/etc/modprobe.d\" && printf '%b' '${MODPROBE_CONTENT}' > \"\$1/etc/modprobe.d/90-headless-vendor-fw.conf\" && chmod 0644 \"\$1/etc/modprobe.d/90-headless-vendor-fw.conf\""
+    --customize-hook="install -d -m 0755 \"\$1/etc/modprobe.d\" && install -m 0644 '${CONF_STAGE}/90-headless-vendor-fw.conf' \"\$1/etc/modprobe.d/90-headless-vendor-fw.conf\""
   )
 fi
 
@@ -253,7 +287,7 @@ mmdebstrap \
   --components="main,non-free-firmware" \
   --include="${PKG_CSV}" \
   --customize-hook="set -eu; tar -C '${REPO_ROOT}/rootfs/overlay' --exclude='__pycache__' --exclude='*.pyc' -cf - . | tar --keep-directory-symlink --no-same-owner --no-same-permissions -C \"\$1\" -xf -; for d in \"\$1/etc/headless-phone\" \"\$1/etc/cloud/cloud.cfg.d\" \"\$1/etc/ssh/sshd_config.d\" \"\$1/etc/sysctl.d\" \"\$1/etc/systemd\" \"\$1/etc/tmpfiles.d\" \"\$1/etc/udev/rules.d\" \"\$1/etc/modules-load.d\"; do if [ -d \"\$d\" ]; then find \"\$d\" -type f -exec chmod 0644 {} +; fi; done" \
-  --customize-hook="mkdir -p \"\$1/etc/headless-phone\" && printf '%s\n' '${DEVICE}' > \"\$1/etc/headless-phone/device\" && printf 'BOOTCTRL_BACKEND=%s\nBOOT_DEVICE=%s\nBOOTCTRL_ALLOW_BOOTLOADERS=%s\n' '${BOOTCTRL_BACKEND:-none}' '${BOOT_DEVICE:-}' '${BOOTCTRL_ALLOW_BOOTLOADERS:-}' > \"\$1/etc/headless-phone/bootctrl.conf\" && printf 'WIFI_MODULE=%s\nVENDOR_MODULES=%s\n' '${WIFI_MODULE:-}' '${VENDOR_MODULES:-}' > \"\$1/etc/headless-phone/vendor.conf\"" \
+  --customize-hook="install -d -m 0755 \"\$1/etc/headless-phone\" && install -m 0644 '${CONF_STAGE}/device' \"\$1/etc/headless-phone/device\" && install -m 0644 '${CONF_STAGE}/device.conf' \"\$1/etc/headless-phone/device.conf\" && install -m 0644 '${CONF_STAGE}/bootctrl.conf' \"\$1/etc/headless-phone/bootctrl.conf\" && install -m 0644 '${CONF_STAGE}/vendor.conf' \"\$1/etc/headless-phone/vendor.conf\"" \
   --customize-hook="printf '%s\n' 'headless-phone' > \"\$1/etc/hostname\"" \
   --customize-hook="tar --keep-directory-symlink --zstd -xf '${MODULES_TAR}' -C \"\$1\"" \
   --customize-hook="chroot \"\$1\" sh -c 'for g in plugdev kvm audio video; do getent group \"\$g\" >/dev/null || groupadd -r \"\$g\"; done; useradd -m -s /bin/bash -G ${USER_GROUPS} \"${DEFAULT_USER}\"'" \

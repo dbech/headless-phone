@@ -13,6 +13,12 @@ Supported backends (configured via /etc/headless-phone/bootctrl.conf):
     images below that level will no longer boot on either slot. Keep both A/B
     slots on the same pinned bootloader and gate writes with
     `BOOTCTRL_ALLOW_BOOTLOADERS`.
+  - `gpt-ab`: Qualcomm AOSP GPT partition-attribute A/B backend (`boot_a`/`boot_b`
+    entries on the UFS/eMMC LUN GPT: bit 50 ACTIVE, bit 54 BOOT_SUCCESSFUL,
+    bit 55 UNBOOTABLE, bits 48..49 PRIORITY, bits 51..53 TRIES_REMAINING).
+    Validates both primary and backup GPT headers + partition entry arrays
+    (CRC32 + exact equality), updates backup then primary atomically with
+    read-back verification, and gates writes with `BOOTCTRL_ALLOW_BOOTLOADERS`.
   - `bcb`: Standard AOSP `misc` partition BCB (`struct bootloader_control` at
     offset 2048, magic `0x42414342` + CRC32).
   - `none`: Read-only / disabled (safe default until verified on hardware).
@@ -56,6 +62,22 @@ DEVINFO_FLAG_UNBOOTABLE = 1 << 0
 DEVINFO_FLAG_SUCCESSFUL = 1 << 1
 DEVINFO_FLAG_ACTIVE = 1 << 2
 DEVINFO_FLAG_FASTBOOT_OK = 1 << 3
+
+# Qualcomm AOSP GPT A/B attribute constants (hardware/qcom/bootctrl / gpt-utils)
+GPT_HEADER_SIGNATURE = b"EFI PART"
+GPT_MIN_HEADER_SIZE = 92
+GPT_MIN_ENTRY_SIZE = 128
+GPT_MAX_ENTRY_SIZE = 1024
+GPT_MAX_ENTRIES = 4096
+GPT_ATTR_OFFSET = 48
+GPT_AB_FLAG_OFFSET = GPT_ATTR_OFFSET + 6  # Byte 54 of GPT entry (bits 48..55)
+GPT_AB_PRIORITY_MASK = 0x03               # bits 48..49
+GPT_AB_FLAG_ACTIVE = 1 << 2               # bit 50 (0x04)
+GPT_AB_TRIES_SHIFT = 3                    # bits 51..53
+GPT_AB_TRIES_MASK = 0x07
+GPT_AB_FLAG_SUCCESSFUL = 1 << 6           # bit 54 (0x40)
+GPT_AB_FLAG_UNBOOTABLE = 1 << 7           # bit 55 (0x80)
+BLKSSZGET = 0x1268                        # Linux ioctl: logical block (sector) size
 
 SLOT_SUFFIX_RE = re.compile(r'(?:^|\s)androidboot\.slot_suffix\s*=\s*"?([^"\s]+)"?(?=$|\s)')
 BOOTLOADER_RE = re.compile(r'(?:^|\s)androidboot\.bootloader\s*=\s*"?([^"\s]+)"?(?=$|\s)')
@@ -476,10 +498,705 @@ def mark_bcb(slot: int, boot_device: str, inspect_only: bool) -> int:
         os.close(fd)
 
 
+def _parse_gpt_header_crc_only(raw: bytes, sector_size: int) -> tuple[dict | None, str]:
+    """Verify ONLY GPT signature, header_size sector bounds, and CRC32.
+
+    Separates cryptographic/checksum validity from geometry/format validation so
+    recovery paths never misclassify a CRC-valid conflicting header (e.g. wrong
+    my_lba, unsupported num_entries/entry_size, or non-zero reserved field) as
+    a torn sector write.
+    """
+    if len(raw) < GPT_MIN_HEADER_SIZE:
+        return None, f"short GPT header ({len(raw)} bytes)"
+    if raw[:8] != GPT_HEADER_SIGNATURE:
+        return None, "missing EFI PART signature"
+    rev, hdr_size, stored_crc, reserved = struct.unpack_from("<IIII", raw, 8)
+    if hdr_size < GPT_MIN_HEADER_SIZE or hdr_size > min(len(raw), sector_size):
+        return None, f"invalid GPT header_size={hdr_size} (sector_size={sector_size})"
+
+    hdr_check = bytearray(raw[:hdr_size])
+    hdr_check[16:20] = b"\x00\x00\x00\x00"
+    calc_crc = zlib.crc32(hdr_check) & 0xFFFFFFFF
+    if stored_crc != calc_crc:
+        return None, f"GPT header CRC mismatch (stored=0x{stored_crc:08x}, calc=0x{calc_crc:08x})"
+
+    my_lba, alt_lba, first_usable, last_usable = struct.unpack_from("<QQQQ", raw, 24)
+    disk_guid = raw[56:72]
+    part_lba, num_entries, entry_size, entries_crc = struct.unpack_from("<QIII", raw, 72)
+
+    return (
+        {
+            "revision": rev,
+            "header_size": hdr_size,
+            "header_crc32": stored_crc,
+            "reserved": reserved,
+            "my_lba": my_lba,
+            "alternate_lba": alt_lba,
+            "first_usable_lba": first_usable,
+            "last_usable_lba": last_usable,
+            "disk_guid": disk_guid,
+            "partition_entry_lba": part_lba,
+            "num_entries": num_entries,
+            "entry_size": entry_size,
+            "entries_crc32": entries_crc,
+        },
+        "ok",
+    )
+
+
+def parse_gpt_header(raw: bytes, sector_size: int, expected_lba: int | None = None) -> tuple[dict | None, str]:
+    """Validate and unpack a standard UEFI 1.0 (92-byte) GPT header sector."""
+    hdr, err = _parse_gpt_header_crc_only(raw, sector_size=sector_size)
+    if hdr is None:
+        return None, err
+    if hdr["revision"] != 0x00010000:
+        return None, f"unsupported GPT revision=0x{hdr['revision']:08x} (expected 0x00010000)"
+    if hdr["header_size"] != GPT_MIN_HEADER_SIZE:
+        return None, f"unsupported GPT header_size={hdr['header_size']} (expected {GPT_MIN_HEADER_SIZE})"
+    if hdr["reserved"] != 0:
+        return None, f"non-zero GPT reserved field (0x{hdr['reserved']:08x})"
+    if expected_lba is not None and hdr["my_lba"] != expected_lba:
+        return None, f"GPT my_lba={hdr['my_lba']} != expected {expected_lba}"
+    if hdr["num_entries"] < 2 or hdr["num_entries"] > GPT_MAX_ENTRIES:
+        return None, f"unsupported GPT num_entries={hdr['num_entries']}"
+    if hdr["entry_size"] < GPT_MIN_ENTRY_SIZE or hdr["entry_size"] > GPT_MAX_ENTRY_SIZE or (hdr["entry_size"] % 8) != 0:
+        return None, f"unsupported GPT entry_size={hdr['entry_size']}"
+    return hdr, "ok"
+
+
+def detect_gpt_sector_size(fd: int, disk_path: pathlib.Path | None = None) -> int | None:
+    """Detect logical sector size via BLKSSZGET, sysfs logical_block_size, or GPT header probe."""
+    st = os.fstat(fd)
+    if stat.S_ISBLK(st.st_mode):
+        try:
+            buf = fcntl.ioctl(fd, BLKSSZGET, b"\x00\x00\x00\x00")
+            ssz = struct.unpack("<I", buf)[0]
+            if ssz in (512, 4096):
+                return ssz
+        except OSError:
+            pass
+        if disk_path is not None:
+            sys_lbs = pathlib.Path("/sys/class/block") / disk_path.name / "queue" / "logical_block_size"
+            if sys_lbs.is_file():
+                try:
+                    ssz = int(sys_lbs.read_text(encoding="utf-8").strip())
+                    if ssz in (512, 4096):
+                        return ssz
+                except (OSError, ValueError):
+                    pass
+
+    # Fallback (and regular disk image files in tests): probe primary LBA 1, then backup last LBA.
+    disk_size = os.lseek(fd, 0, os.SEEK_END)
+    for cand in (4096, 512):
+        if disk_size < cand * 6 or (disk_size % cand) != 0:
+            continue
+        os.lseek(fd, cand, os.SEEK_SET)
+        sec = os.read(fd, cand)
+        hdr, _ = parse_gpt_header(sec, sector_size=cand, expected_lba=1)
+        if hdr is not None:
+            return cand
+        last_lba = (disk_size // cand) - 1
+        os.lseek(fd, last_lba * cand, os.SEEK_SET)
+        bsec = os.read(fd, cand)
+        bhdr, _ = parse_gpt_header(bsec, sector_size=cand, expected_lba=last_lba)
+        if bhdr is not None:
+            return cand
+    return None
+
+
+def find_parent_disk_for_part(part_dev: pathlib.Path) -> pathlib.Path | None:
+    """Resolve a partition device (e.g. /dev/sde14) to its whole-disk parent (/dev/sde)."""
+    sys_part = pathlib.Path("/sys/class/block") / part_dev.name
+    if not (sys_part / "partition").is_file():
+        return None
+    try:
+        parent_name = sys_part.resolve().parent.name
+    except OSError:
+        return None
+    parent_dev = pathlib.Path("/dev") / parent_name
+    if not parent_dev.exists():
+        return None
+    return parent_dev
+
+
+def _decode_gpt_entry_name(entry_bytes: bytes) -> str:
+    raw_name = entry_bytes[56:128]
+    text = raw_name.decode("utf-16-le", errors="replace")
+    return text.split("\x00", 1)[0]
+
+
+def _build_gpt_header_sector(
+    template: dict,
+    *,
+    sector_size: int,
+    my_lba: int,
+    alternate_lba: int,
+    partition_entry_lba: int,
+    entries_crc32: int,
+) -> bytearray:
+    hdr = bytearray(sector_size)
+    header_size = template["header_size"]
+    struct.pack_into("<8sIIII", hdr, 0, GPT_HEADER_SIGNATURE, template["revision"], header_size, 0, 0)
+    struct.pack_into(
+        "<QQQQ",
+        hdr,
+        24,
+        my_lba,
+        alternate_lba,
+        template["first_usable_lba"],
+        template["last_usable_lba"],
+    )
+    hdr[56:72] = template["disk_guid"]
+    struct.pack_into(
+        "<QIII",
+        hdr,
+        72,
+        partition_entry_lba,
+        template["num_entries"],
+        template["entry_size"],
+        entries_crc32 & 0xFFFFFFFF,
+    )
+    hcrc = zlib.crc32(hdr[:header_size]) & 0xFFFFFFFF
+    struct.pack_into("<I", hdr, 16, hcrc)
+    return hdr
+
+
+def _validate_gpt_copy(
+    fd: int,
+    *,
+    is_primary: bool,
+    sector_size: int,
+    total_sectors: int,
+) -> tuple[dict | None, str]:
+    """Read and strictly validate one GPT copy (header CRC, end-of-disk LBA, usable bounds, entry CRC)."""
+    last_disk_lba = total_sectors - 1
+    expected_lba = 1 if is_primary else last_disk_lba
+    expected_alt = last_disk_lba if is_primary else 1
+    side = "primary" if is_primary else "backup"
+
+    os.lseek(fd, expected_lba * sector_size, os.SEEK_SET)
+    hdr_raw = bytearray(os.read(fd, sector_size))
+    hdr, err = parse_gpt_header(bytes(hdr_raw), sector_size=sector_size, expected_lba=expected_lba)
+    if hdr is None:
+        return None, f"{side} GPT header invalid: {err}"
+
+    if hdr["alternate_lba"] != expected_alt:
+        return (
+            None,
+            f"{side} GPT alternate_lba={hdr['alternate_lba']} != expected {expected_alt} (end-of-disk={last_disk_lba})",
+        )
+
+    num_entries = hdr["num_entries"]
+    entry_size = hdr["entry_size"]
+    array_size = num_entries * entry_size
+    arr_sectors = (array_size + sector_size - 1) // sector_size
+    first_usable = hdr["first_usable_lba"]
+    last_usable = hdr["last_usable_lba"]
+
+    if first_usable > last_usable:
+        return None, f"{side} GPT invalid usable range ({first_usable}..{last_usable})"
+    if first_usable < 2 + arr_sectors:
+        return None, f"{side} GPT first_usable_lba={first_usable} overlaps primary GPT metadata (need >= {2 + arr_sectors})"
+    if last_usable > last_disk_lba - 1 - arr_sectors:
+        return (
+            None,
+            f"{side} GPT last_usable_lba={last_usable} overlaps backup GPT metadata (max {last_disk_lba - 1 - arr_sectors})",
+        )
+
+    arr_lba = hdr["partition_entry_lba"]
+    if is_primary:
+        if arr_lba < 2 or arr_lba + arr_sectors > first_usable:
+            return (
+                None,
+                f"primary GPT entry array [{arr_lba}..{arr_lba + arr_sectors - 1}] falls outside metadata region [2..{first_usable - 1}]",
+            )
+    else:
+        if arr_lba <= last_usable or arr_lba + arr_sectors > last_disk_lba:
+            return (
+                None,
+                f"backup GPT entry array [{arr_lba}..{arr_lba + arr_sectors - 1}] falls outside metadata region [{last_usable + 1}..{last_disk_lba - 1}]",
+            )
+
+    arr_off = arr_lba * sector_size
+    os.lseek(fd, arr_off, os.SEEK_SET)
+    entries = bytearray(os.read(fd, array_size))
+    if len(entries) != array_size:
+        return None, f"short read of {side} GPT entry array ({len(entries)}/{array_size})"
+    if (zlib.crc32(entries) & 0xFFFFFFFF) != hdr["entries_crc32"]:
+        return None, f"{side} GPT entry array CRC mismatch"
+
+    slot_indices: dict[int, list[int]] = {0: [], 1: []}
+    for idx in range(num_entries):
+        off = idx * entry_size
+        entry = entries[off : off + entry_size]
+        if entry[:16] == b"\x00" * 16:
+            continue
+        p_first, p_last = struct.unpack_from("<QQ", entry, 32)
+        if p_first < first_usable or p_last > last_usable or p_first > p_last:
+            return (
+                None,
+                f"{side} GPT partition entry {idx} [{p_first}..{p_last}] lies outside usable LBAs [{first_usable}..{last_usable}]",
+            )
+        pname = _decode_gpt_entry_name(entry)
+        if pname == "boot_a":
+            slot_indices[0].append(idx)
+        elif pname == "boot_b":
+            slot_indices[1].append(idx)
+
+    if len(slot_indices[0]) != 1 or len(slot_indices[1]) != 1:
+        return (
+            None,
+            f"{side} GPT missing unique boot_a/boot_b entries (boot_a={slot_indices[0]}, boot_b={slot_indices[1]})",
+        )
+
+    return (
+        {
+            "hdr_raw": hdr_raw,
+            "hdr": hdr,
+            "entries": entries,
+            "arr_lba": arr_lba,
+            "arr_off": arr_off,
+            "arr_sectors": arr_sectors,
+            "slot_indices": slot_indices,
+        },
+        "ok",
+    )
+
+
+def _check_gpt_slot_invariants(copy: dict, slot: int, label: str) -> tuple[bool, int]:
+    """Print slot states and verify booted slot is uniquely active and bootable."""
+    hdr = copy["hdr"]
+    entries = copy["entries"]
+    entry_size = hdr["entry_size"]
+    slot_indices = copy["slot_indices"]
+
+    active_slots: list[int] = []
+    for s_idx in (0, 1):
+        e_off = slot_indices[s_idx][0] * entry_size
+        fb = entries[e_off + GPT_AB_FLAG_OFFSET]
+        prio = fb & GPT_AB_PRIORITY_MASK
+        active = bool(fb & GPT_AB_FLAG_ACTIVE)
+        tries = (fb >> GPT_AB_TRIES_SHIFT) & GPT_AB_TRIES_MASK
+        ok = bool(fb & GPT_AB_FLAG_SUCCESSFUL)
+        unbootable = bool(fb & GPT_AB_FLAG_UNBOOTABLE)
+        if active:
+            active_slots.append(s_idx)
+        print(
+            f"[headless-boot-ok] gpt-ab slot {s_idx} (boot_{'a' if s_idx == 0 else 'b'}): "
+            f"priority={prio} tries_remaining={tries} active={int(active)} "
+            f"successful={int(ok)} unbootable={int(unbootable)}"
+        )
+
+    if active_slots != [slot]:
+        print(
+            f"[headless-boot-ok] ERROR: GPT active slots {active_slots} do not uniquely match booted slot {slot} on {label}",
+            file=sys.stderr,
+        )
+        return False, -1
+
+    target_off = slot_indices[slot][0] * entry_size + GPT_AB_FLAG_OFFSET
+    if entries[target_off] & GPT_AB_FLAG_UNBOOTABLE:
+        print(f"[headless-boot-ok] ERROR: GPT slot {slot} is marked unbootable on {label}", file=sys.stderr)
+        return False, -1
+
+    return True, target_off
+
+
+def _write_and_verify_gpt_region(fd: int, offset: int, payload: bytes, what: str, label: str) -> bool:
+    os.lseek(fd, offset, os.SEEK_SET)
+    written = os.write(fd, payload)
+    if written != len(payload):
+        print(f"[headless-boot-ok] ERROR: short write for {what} on {label} ({written}/{len(payload)})", file=sys.stderr)
+        return False
+    os.fsync(fd)
+    os.lseek(fd, offset, os.SEEK_SET)
+    got = os.read(fd, len(payload))
+    if got != payload:
+        print(f"[headless-boot-ok] ERROR: read-back mismatch for {what} on {label}", file=sys.stderr)
+        return False
+    return True
+
+
+def mark_gpt_ab_fd(
+    fd: int,
+    slot: int,
+    inspect_only: bool,
+    sector_size: int,
+    label: str = "<disk>",
+) -> int:
+    """Validate and optionally mark Qualcomm GPT A/B boot_a/boot_b slot successful on an open fd.
+
+    Enforces strict UEFI placement bounds (entry arrays outside usable LBAs, backup header
+    at last disk LBA), verifies backup before touching primary, and safely recovers from an
+    interrupted previous update across any write boundary.
+    """
+    disk_size = os.lseek(fd, 0, os.SEEK_END)
+    if disk_size < sector_size * 6 or (disk_size % sector_size) != 0:
+        print(
+            f"[headless-boot-ok] ERROR: invalid disk size {disk_size} for sector_size={sector_size} on {label}",
+            file=sys.stderr,
+        )
+        return 1
+    total_sectors = disk_size // sector_size
+    last_disk_lba = total_sectors - 1
+
+    pri, pri_err = _validate_gpt_copy(fd, is_primary=True, sector_size=sector_size, total_sectors=total_sectors)
+    bak, bak_err = _validate_gpt_copy(fd, is_primary=False, sector_size=sector_size, total_sectors=total_sectors)
+
+    if pri is None and bak is None:
+        print(f"[headless-boot-ok] ERROR: both GPT copies invalid on {label}: {pri_err}; {bak_err}", file=sys.stderr)
+        return 1
+
+    # Read-only inspect requires both copies to be valid and identical.
+    if inspect_only:
+        if pri is None:
+            print(f"[headless-boot-ok] ERROR: {pri_err} on {label}", file=sys.stderr)
+            return 1
+        if bak is None:
+            print(f"[headless-boot-ok] ERROR: {bak_err} on {label}", file=sys.stderr)
+            return 1
+
+    base_copy = pri if pri is not None else bak
+    assert base_copy is not None
+    base_hdr = base_copy["hdr"]
+    print(
+        f"[headless-boot-ok] gpt-ab ({label}): sector_size={sector_size} entries={base_hdr['num_entries']}x{base_hdr['entry_size']} "
+        f"pri_lba=1 bak_lba={last_disk_lba}"
+    )
+
+    write_backup = False
+    write_primary = False
+    new_entries: bytearray
+    pri_arr_lba = 2
+    bak_arr_lba = last_disk_lba - base_copy["arr_sectors"]
+
+    if pri is not None and bak is not None:
+        for k in ("revision", "disk_guid", "first_usable_lba", "last_usable_lba", "num_entries", "entry_size", "header_size"):
+            if pri["hdr"][k] != bak["hdr"][k]:
+                print(f"[headless-boot-ok] ERROR: primary and backup GPT {k} disagree on {label}", file=sys.stderr)
+                return 1
+        pri_arr_lba = pri["arr_lba"]
+        bak_arr_lba = bak["arr_lba"]
+
+        if pri["entries"] == bak["entries"]:
+            ok, target_off = _check_gpt_slot_invariants(pri, slot, label)
+            if not ok:
+                return 1
+            if inspect_only or (pri["entries"][target_off] & GPT_AB_FLAG_SUCCESSFUL):
+                return 0
+            new_entries = bytearray(pri["entries"])
+            new_entries[target_off] |= GPT_AB_FLAG_SUCCESSFUL
+            write_backup = True
+            write_primary = True
+        else:
+            if inspect_only:
+                print(f"[headless-boot-ok] ERROR: primary and backup GPT entry arrays differ on {label}", file=sys.stderr)
+                return 1
+            # Recover ONLY when backup differs from primary solely by setting SUCCESSFUL on booted slot
+            # (interrupted between backup header commit and primary commit).
+            ok, target_off = _check_gpt_slot_invariants(pri, slot, label)
+            if not ok:
+                return 1
+            expected_bak = bytearray(pri["entries"])
+            expected_bak[target_off] |= GPT_AB_FLAG_SUCCESSFUL
+            if bytes(expected_bak) != bytes(bak["entries"]):
+                print(
+                    f"[headless-boot-ok] ERROR: primary and backup GPT entry arrays diverge beyond booted slot successful bit on {label}",
+                    file=sys.stderr,
+                )
+                return 1
+            print(f"[headless-boot-ok] recovering interrupted GPT update on {label} (backup committed; syncing primary)")
+            new_entries = expected_bak
+            write_backup = False
+            write_primary = True
+    elif pri is not None and bak is None:
+        # Backup invalid while primary is valid: recover ONLY when on-disk backup bytes
+        # prove an interrupted backup commit from this updater (never overwrite unrelated
+        # backup metadata or a CRC-valid conflicting backup header).
+        pri_hdr = pri["hdr"]
+        pri_entries = pri["entries"]
+        pri_arr_lba = pri["arr_lba"]
+        ok, target_off = _check_gpt_slot_invariants(pri, slot, label)
+        if not ok:
+            return 1
+        if pri_entries[target_off] & GPT_AB_FLAG_SUCCESSFUL:
+            print(
+                f"[headless-boot-ok] ERROR: backup GPT invalid ({bak_err}) while primary already shows successful=1 for slot {slot} on {label}; refusing overwrite of unrelated corruption",
+                file=sys.stderr,
+            )
+            return 1
+
+        post_entries = bytearray(pri_entries)
+        post_entries[target_off] |= GPT_AB_FLAG_SUCCESSFUL
+        post_crc = zlib.crc32(post_entries) & 0xFFFFFFFF
+        arr_size = len(pri_entries)
+        arr_sectors = pri["arr_sectors"]
+
+        os.lseek(fd, last_disk_lba * sector_size, os.SEEK_SET)
+        raw_bak_hdr = os.read(fd, sector_size)
+        # Verify checksum independently of geometry so ANY CRC-valid header with conflicting
+        # geometry (my_lba, num_entries, entry_size, reserved, revision, etc.) stops recovery.
+        parsed_bak_hdr, _ = _parse_gpt_header_crc_only(raw_bak_hdr, sector_size=sector_size)
+
+        if parsed_bak_hdr is not None:
+            # A CRC-valid backup header exists: static geometry MUST match primary.
+            bak_hdr_matches_static = (
+                parsed_bak_hdr["reserved"] == 0
+                and parsed_bak_hdr["my_lba"] == last_disk_lba
+                and parsed_bak_hdr["alternate_lba"] == 1
+                and all(
+                    parsed_bak_hdr[k] == pri_hdr[k]
+                    for k in (
+                        "revision",
+                        "disk_guid",
+                        "first_usable_lba",
+                        "last_usable_lba",
+                        "num_entries",
+                        "entry_size",
+                        "header_size",
+                    )
+                )
+                and parsed_bak_hdr["partition_entry_lba"] > pri_hdr["last_usable_lba"]
+                and parsed_bak_hdr["partition_entry_lba"] + arr_sectors <= last_disk_lba
+            )
+            if not bak_hdr_matches_static:
+                print(
+                    f"[headless-boot-ok] ERROR: CRC-valid backup GPT header static geometry disagrees with primary on {label}; refusing recovery",
+                    file=sys.stderr,
+                )
+                return 1
+            if parsed_bak_hdr["entries_crc32"] not in (pri_hdr["entries_crc32"], post_crc):
+                print(
+                    f"[headless-boot-ok] ERROR: backup GPT entries_crc32 does not match pre- or post-update transaction on {label}",
+                    file=sys.stderr,
+                )
+                return 1
+            bak_arr_lba = parsed_bak_hdr["partition_entry_lba"]
+            os.lseek(fd, bak_arr_lba * sector_size, os.SEEK_SET)
+            raw_bak_entries = os.read(fd, arr_size)
+            if len(raw_bak_entries) != arr_size:
+                print(f"[headless-boot-ok] ERROR: short read of backup GPT entry array on {label}", file=sys.stderr)
+                return 1
+            if (
+                raw_bak_entries[:target_off] != bytes(pri_entries[:target_off])
+                or raw_bak_entries[target_off + 1 :] != bytes(pri_entries[target_off + 1 :])
+                or raw_bak_entries[target_off] not in (pri_entries[target_off], post_entries[target_off])
+            ):
+                print(
+                    f"[headless-boot-ok] ERROR: backup GPT entry array differs from primary outside booted slot successful bit on {label}; refusing recovery",
+                    file=sys.stderr,
+                )
+                return 1
+        else:
+            # Backup header itself was torn mid-sector write: require on-disk backup entry array
+            # at standard end-of-disk location to match post-update entries 100% byte-for-byte.
+            bak_arr_lba = last_disk_lba - arr_sectors
+            if bak_arr_lba <= pri_hdr["last_usable_lba"]:
+                print(f"[headless-boot-ok] ERROR: cannot safely locate backup GPT entry array on {label}", file=sys.stderr)
+                return 1
+            os.lseek(fd, bak_arr_lba * sector_size, os.SEEK_SET)
+            raw_bak_entries = os.read(fd, arr_size)
+            if raw_bak_entries != bytes(post_entries):
+                print(
+                    f"[headless-boot-ok] ERROR: backup GPT header is corrupt and backup entry array does not match interrupted update on {label}; refusing recovery",
+                    file=sys.stderr,
+                )
+                return 1
+
+        print(f"[headless-boot-ok] recovering interrupted backup GPT on {label} ({bak_err})")
+        new_entries = post_entries
+        write_backup = True
+        write_primary = True
+    else:
+        # Primary invalid while backup is valid: recover ONLY when on-disk primary bytes
+        # prove an interrupted primary commit from this updater (never overwrite an unrelated
+        # primary partition difference or a CRC-valid conflicting primary header).
+        assert bak is not None
+        bak_hdr = bak["hdr"]
+        bak_entries = bak["entries"]
+        bak_arr_lba = bak["arr_lba"]
+        ok, target_off = _check_gpt_slot_invariants(bak, slot, label)
+        if not ok:
+            return 1
+        if not (bak_entries[target_off] & GPT_AB_FLAG_SUCCESSFUL):
+            print(
+                f"[headless-boot-ok] ERROR: primary GPT invalid ({pri_err}) and backup does not show a committed update for slot {slot} on {label}",
+                file=sys.stderr,
+            )
+            return 1
+
+        # Verify on-disk primary matches our exact transaction before allowing recovery.
+        pre_update_entries = bytearray(bak_entries)
+        pre_update_entries[target_off] &= ~GPT_AB_FLAG_SUCCESSFUL
+        pre_update_crc = zlib.crc32(pre_update_entries) & 0xFFFFFFFF
+
+        os.lseek(fd, sector_size, os.SEEK_SET)
+        raw_pri_hdr = os.read(fd, sector_size)
+        # Verify checksum independently of geometry so ANY CRC-valid header with conflicting
+        # geometry (my_lba, num_entries, entry_size, reserved, revision, etc.) stops recovery.
+        parsed_pri_hdr, _ = _parse_gpt_header_crc_only(raw_pri_hdr, sector_size=sector_size)
+        arr_size = len(bak_entries)
+        arr_sectors = bak["arr_sectors"]
+
+        if parsed_pri_hdr is not None:
+            # A CRC-valid primary header exists: static geometry MUST match backup.
+            pri_hdr_matches_static = (
+                parsed_pri_hdr["reserved"] == 0
+                and parsed_pri_hdr["my_lba"] == 1
+                and parsed_pri_hdr["alternate_lba"] == last_disk_lba
+                and all(
+                    parsed_pri_hdr[k] == bak_hdr[k]
+                    for k in (
+                        "revision",
+                        "disk_guid",
+                        "first_usable_lba",
+                        "last_usable_lba",
+                        "num_entries",
+                        "entry_size",
+                        "header_size",
+                    )
+                )
+                and parsed_pri_hdr["partition_entry_lba"] >= 2
+                and parsed_pri_hdr["partition_entry_lba"] + arr_sectors <= bak_hdr["first_usable_lba"]
+            )
+            if not pri_hdr_matches_static:
+                print(
+                    f"[headless-boot-ok] ERROR: CRC-valid primary GPT header static geometry disagrees with backup on {label}; refusing recovery",
+                    file=sys.stderr,
+                )
+                return 1
+            pri_arr_lba = parsed_pri_hdr["partition_entry_lba"]
+            if parsed_pri_hdr["entries_crc32"] not in (pre_update_crc, bak_hdr["entries_crc32"]):
+                print(
+                    f"[headless-boot-ok] ERROR: primary GPT entries_crc32 does not match pre- or post-update transaction on {label}",
+                    file=sys.stderr,
+                )
+                return 1
+            os.lseek(fd, pri_arr_lba * sector_size, os.SEEK_SET)
+            raw_pri_entries = os.read(fd, arr_size)
+            if len(raw_pri_entries) != arr_size:
+                print(f"[headless-boot-ok] ERROR: short read of primary GPT entry array on {label}", file=sys.stderr)
+                return 1
+            if (
+                raw_pri_entries[:target_off] != bytes(bak_entries[:target_off])
+                or raw_pri_entries[target_off + 1 :] != bytes(bak_entries[target_off + 1 :])
+                or raw_pri_entries[target_off] not in (bak_entries[target_off], pre_update_entries[target_off])
+            ):
+                print(
+                    f"[headless-boot-ok] ERROR: primary GPT entry array differs from backup outside booted slot successful bit on {label}; refusing recovery",
+                    file=sys.stderr,
+                )
+                return 1
+        else:
+            # Primary header itself was torn mid-sector write: require on-disk primary entry array
+            # at standard LBA 2 to match backup 100% byte-for-byte before rewriting primary header.
+            pri_arr_lba = 2
+            if pri_arr_lba + arr_sectors > bak_hdr["first_usable_lba"]:
+                print(f"[headless-boot-ok] ERROR: cannot safely locate primary GPT entry array on {label}", file=sys.stderr)
+                return 1
+            os.lseek(fd, pri_arr_lba * sector_size, os.SEEK_SET)
+            raw_pri_entries = os.read(fd, arr_size)
+            if raw_pri_entries != bytes(bak_entries):
+                print(
+                    f"[headless-boot-ok] ERROR: primary GPT header is corrupt and primary entry array does not match committed backup on {label}; refusing recovery",
+                    file=sys.stderr,
+                )
+                return 1
+
+        print(f"[headless-boot-ok] recovering interrupted primary GPT on {label} from committed backup ({pri_err})")
+        new_entries = bytearray(bak_entries)
+        write_backup = False
+        write_primary = True
+
+    new_entries_crc = zlib.crc32(new_entries) & 0xFFFFFFFF
+    pri_hdr_raw = _build_gpt_header_sector(
+        base_hdr,
+        sector_size=sector_size,
+        my_lba=1,
+        alternate_lba=last_disk_lba,
+        partition_entry_lba=pri_arr_lba,
+        entries_crc32=new_entries_crc,
+    )
+    bak_hdr_raw = _build_gpt_header_sector(
+        base_hdr,
+        sector_size=sector_size,
+        my_lba=last_disk_lba,
+        alternate_lba=1,
+        partition_entry_lba=bak_arr_lba,
+        entries_crc32=new_entries_crc,
+    )
+
+    # Crash-safe write order: commit & read-back verify backup completely BEFORE touching primary.
+    if write_backup:
+        if not _write_and_verify_gpt_region(fd, bak_arr_lba * sector_size, bytes(new_entries), "backup GPT entry array", label):
+            return 1
+        if not _write_and_verify_gpt_region(fd, last_disk_lba * sector_size, bytes(bak_hdr_raw), "backup GPT header", label):
+            return 1
+
+    if write_primary:
+        if not _write_and_verify_gpt_region(fd, pri_arr_lba * sector_size, bytes(new_entries), "primary GPT entry array", label):
+            return 1
+        if not _write_and_verify_gpt_region(fd, sector_size, bytes(pri_hdr_raw), "primary GPT header", label):
+            return 1
+
+    # Final end-to-end validation of both primary and backup copies on disk.
+    post_pri, post_pri_err = _validate_gpt_copy(fd, is_primary=True, sector_size=sector_size, total_sectors=total_sectors)
+    post_bak, post_bak_err = _validate_gpt_copy(fd, is_primary=False, sector_size=sector_size, total_sectors=total_sectors)
+    if post_pri is None or post_bak is None or post_pri["entries"] != post_bak["entries"]:
+        print(
+            f"[headless-boot-ok] ERROR: post-write GPT verification failed on {label} ({post_pri_err}; {post_bak_err})",
+            file=sys.stderr,
+        )
+        return 1
+
+    print(f"[headless-boot-ok] marked gpt-ab slot {slot} successful=1 (entries_crc=0x{new_entries_crc:08x}, verified)")
+    return 0
+
+
+def mark_gpt_ab(slot: int, boot_device: str, inspect_only: bool) -> int:
+    boot_a = find_unique_part_block_device("boot_a", boot_device=boot_device)
+    boot_b = find_unique_part_block_device("boot_b", boot_device=boot_device)
+    if boot_a is None or boot_b is None:
+        return 1
+
+    disk_a = find_parent_disk_for_part(boot_a)
+    disk_b = find_parent_disk_for_part(boot_b)
+    if disk_a is None or disk_b is None:
+        print(f"[headless-boot-ok] ERROR: could not resolve parent disk for {boot_a}/{boot_b}", file=sys.stderr)
+        return 1
+    if disk_a != disk_b:
+        print(
+            f"[headless-boot-ok] ERROR: boot_a ({disk_a}) and boot_b ({disk_b}) reside on different disks",
+            file=sys.stderr,
+        )
+        return 1
+
+    flags = os.O_RDONLY if inspect_only else (os.O_RDWR | os.O_DSYNC)
+    fd = os.open(str(disk_a), flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISBLK(st.st_mode):
+            print(f"[headless-boot-ok] ERROR: {disk_a} is not a block device", file=sys.stderr)
+            return 1
+
+        fcntl.flock(fd, fcntl.LOCK_SH if inspect_only else fcntl.LOCK_EX)
+        sector_size = detect_gpt_sector_size(fd, disk_path=disk_a)
+        if sector_size is None:
+            print(f"[headless-boot-ok] ERROR: could not determine GPT sector size on {disk_a}", file=sys.stderr)
+            return 1
+        return mark_gpt_ab_fd(fd, slot=slot, inspect_only=inspect_only, sector_size=sector_size, label=str(disk_a))
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        os.close(fd)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Inspect or mark Android A/B slot boot-successful.")
     parser.add_argument("--inspect", action="store_true", help="Read-only inspection of slot and metadata")
-    parser.add_argument("--backend", default=None, help="Override BOOTCTRL_BACKEND (none | devinfo | bcb)")
+    parser.add_argument("--backend", default=None, help="Override BOOTCTRL_BACKEND (none | devinfo | gpt-ab | bcb)")
     parser.add_argument("--boot-device", default=None, help="Override expected internal storage device (e.g. 14700000.ufs)")
     parser.add_argument("--allow-bootloaders", default=None, help="Override comma-separated verified bootloader allowlist")
     parser.add_argument(
@@ -505,16 +1222,21 @@ def main(argv: list[str] | None = None) -> int:
     )
     print(f"[headless-boot-ok] slot_suffix={suffix or '<unknown>'} backend={backend} boot_device={boot_device or '<any>'}")
 
+    if backend == "none":
+        print("[headless-boot-ok] backend=none (disabled or non-A/B device); no write performed")
+        return 0
+
+    if backend not in ("devinfo", "gpt-ab", "bcb"):
+        print(f"[headless-boot-ok] ERROR: unsupported backend '{backend}'", file=sys.stderr)
+        return 1
+
     if suffix is None:
         print("[headless-boot-ok] ERROR: valid unambiguous androidboot.slot_suffix not found", file=sys.stderr)
         return 1
 
     slot = 0 if suffix == "_a" else 1
-    if backend == "none":
-        print("[headless-boot-ok] backend=none (disabled until hardware verification); no write performed")
-        return 0
 
-    if backend == "devinfo" and not args.inspect:
+    if backend in ("devinfo", "gpt-ab") and not args.inspect:
         bl_ok, bl_reason = check_bootloader_allowlist(
             allow_bootloaders,
             read_bootloader_version(),
@@ -534,6 +1256,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if backend == "devinfo":
         return mark_devinfo(slot, boot_device=boot_device, inspect_only=args.inspect)
+    if backend == "gpt-ab":
+        return mark_gpt_ab(slot, boot_device=boot_device, inspect_only=args.inspect)
     if backend == "bcb":
         return mark_bcb(slot, boot_device=boot_device, inspect_only=args.inspect)
 

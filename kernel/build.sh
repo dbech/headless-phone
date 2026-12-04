@@ -1,16 +1,23 @@
 #!/usr/bin/env bash
 # Build kernel, modules, DTBs, and DTBO for a target device profile.
 #
+# Supported KERNEL_BACKEND values (set in devices/<device>/device.env):
+#   - grapheneos-6.1  : Kleaf Bazel build against GrapheneOS 6.1 Pixel kernel (Pixels 6-9 + 10a)
+#   - grapheneos-6.18 : Kleaf Bazel build against GrapheneOS 6.18 Pixel kernel (Pixel 10 / laguna)
+#   - mainline        : Standard arm64 kbuild (`make ARCH=arm64`) for mainline/postmarketOS phones
+#
 # Usage:
 #   kernel/build.sh <device>
 #
 # Environment variables:
-#   BUILD_MODE       custom (default, applies kernel/headless.fragment) | baseline (unmodified GrapheneOS)
-#   BUILD_WORKDIR    Scratch dir for kernel source + Bazel cache (default: /tmp/headless-build)
+#   BUILD_MODE       custom (default, applies kernel/headless.fragment) | baseline (unmodified)
+#   BUILD_WORKDIR    Scratch dir for kernel source + Bazel/kbuild cache (default: /tmp/headless-build)
+#   KERNEL_SRC_DIR   Optional existing local kernel source tree (used by mainline backend)
 #   OUT_DIR          Output directory for dist artifacts (default: <repo>/out/<device>)
-#   CI_JOBS          Parallel Bazel jobs (default: nproc, capped at 8)
-#   LTO_MODE         thin (default) | full | none
+#   CI_JOBS          Parallel jobs (default: nproc, capped at 8)
+#   LTO_MODE         thin (default on 6.1) | none (default on 6.18) | full (Kleaf backends)
 #   KLEAF_LOCAL      1 (default in CI: --config=local --spawn_strategy=local) | 0
+#   CROSS_COMPILE    Optional arm64 cross-compiler prefix for mainline (auto-detected on non-arm64)
 
 set -euo pipefail
 
@@ -35,7 +42,14 @@ OUT_DIR="${OUT_DIR:-${REPO_ROOT}/out/${DEVICE}}"
 DEFAULT_JOBS="$(nproc)"
 if [[ "${DEFAULT_JOBS}" -gt 8 ]]; then DEFAULT_JOBS=8; fi
 CI_JOBS="${CI_JOBS:-${DEFAULT_JOBS}}"
-LTO_MODE="${LTO_MODE:-thin}"
+if [[ -z "${LTO_MODE:-}" ]]; then
+  # GrapheneOS disables LTO on 6.18 Pixel builds (Rust/BTF incompatibility); keep thin on 6.1.
+  if [[ "${KERNEL_BACKEND}" == "grapheneos-6.18" ]]; then
+    LTO_MODE="none"
+  else
+    LTO_MODE="thin"
+  fi
+fi
 KLEAF_LOCAL="${KLEAF_LOCAL:-1}"
 
 KERNEL_OUT="${OUT_DIR}/kernel"
@@ -44,285 +58,618 @@ mkdir -p "${BUILD_WORKDIR}" "${KERNEL_OUT}"
 echo "=== headless-phone kernel build ==="
 echo "  device       : ${DEVICE} (${DEVICE_NAME})"
 echo "  backend      : ${KERNEL_BACKEND}"
-echo "  kleaf target : ${KLEAF_TARGET}"
 echo "  mode         : ${BUILD_MODE}"
-echo "  lto / jobs   : ${LTO_MODE} / ${CI_JOBS}"
+echo "  jobs         : ${CI_JOBS}"
 echo "  workdir      : ${BUILD_WORKDIR}"
 echo "  out          : ${KERNEL_OUT}"
 
-if [[ "${KERNEL_BACKEND}" != "grapheneos-6.1" ]]; then
-  echo "ERROR: KERNEL_BACKEND='${KERNEL_BACKEND}' is not implemented yet in kernel/build.sh" >&2
-  exit 1
-fi
-
-SRC_DIR="${BUILD_WORKDIR}/kernel_pixel_6.1"
-BAZEL_HOME="${BUILD_WORKDIR}/home"
-mkdir -p "${BAZEL_HOME}"
-
-# Shallow-clone pinned GrapheneOS 6.1 Pixel kernel + common/ack submodule.
-# Force HTTP/1.1 with retry to avoid GitLab HAProxy HTTP/2 sideband disconnects on large packs.
-if [[ ! -d "${SRC_DIR}/.git" ]]; then
-  echo "--- Cloning ${GRAPHENEOS_KERNEL_6_1_REPO} (${GRAPHENEOS_KERNEL_6_1_BRANCH}) ---"
-  CLONED=0
-  for attempt in 1 2 3; do
-    rm -rf "${SRC_DIR}"
-    if git \
-      -c http.version=HTTP/1.1 \
-      -c http.lowSpeedLimit=1000 \
-      -c http.lowSpeedTime=120 \
-      clone --depth 1 --single-branch -b "${GRAPHENEOS_KERNEL_6_1_BRANCH}" \
-      "${GRAPHENEOS_KERNEL_6_1_REPO}" "${SRC_DIR}"; then
-      CLONED=1
-      break
+clone_or_checkout_git() {
+  local repo="$1" branch="$2" commit="$3" dest="$4"
+  if [[ -d "${dest}/.git" ]]; then
+    local cur_origin
+    cur_origin="$(git -C "${dest}" remote get-url origin 2>/dev/null || true)"
+    if [[ "${cur_origin}" != "${repo}" ]]; then
+      echo "--- Cached repo origin (${cur_origin:-none}) differs from ${repo}; re-cloning ---"
+      rm -rf "${dest}"
     fi
-    echo "WARN: git clone attempt ${attempt}/3 failed; retrying in 10s..." >&2
-    sleep 10
-  done
-  if [[ "${CLONED}" != "1" ]]; then
-    echo "ERROR: failed to clone ${GRAPHENEOS_KERNEL_6_1_REPO} after 3 attempts" >&2
+  fi
+
+  if [[ ! -d "${dest}/.git" ]]; then
+    echo "--- Cloning ${repo} (${branch:-default}) ---"
+    local cloned=0
+    for attempt in 1 2 3; do
+      rm -rf "${dest}"
+      local clone_args=(clone --depth 1)
+      if [[ -n "${branch}" ]]; then
+        clone_args+=(--single-branch -b "${branch}")
+      fi
+      if git \
+        -c http.version=HTTP/1.1 \
+        -c http.lowSpeedLimit=1000 \
+        -c http.lowSpeedTime=120 \
+        "${clone_args[@]}" "${repo}" "${dest}"; then
+        cloned=1
+        break
+      fi
+      echo "WARN: git clone attempt ${attempt}/3 failed; retrying in 10s..." >&2
+      sleep 10
+    done
+    if [[ "${cloned}" != "1" ]]; then
+      echo "ERROR: failed to clone ${repo} after 3 attempts" >&2
+      return 1
+    fi
+  fi
+
+  if [[ -n "${commit}" ]]; then
+    local cur_sha
+    cur_sha="$(git -C "${dest}" rev-parse HEAD)"
+    if [[ "${cur_sha}" != "${commit}" ]]; then
+      echo "--- Fetching pinned commit ${commit} ---"
+      git -C "${dest}" -c http.version=HTTP/1.1 fetch --depth 1 origin "${commit}"
+      git -C "${dest}" checkout --detach "${commit}"
+    fi
+  elif [[ -n "${branch}" ]]; then
+    local cur_branch cur_sha ls_refs head_sha tag_sha
+    cur_branch="$(git -C "${dest}" symbolic-ref --short -q HEAD || true)"
+    cur_sha="$(git -C "${dest}" rev-parse HEAD)"
+    # Resolve namespace explicitly before fetching so a branch and tag sharing the same name
+    # always match `git clone -b` (which prefers refs/heads/<name> over refs/tags/<name>).
+    if ! ls_refs="$(git -C "${dest}" -c http.version=HTTP/1.1 ls-remote origin "refs/heads/${branch}" "refs/tags/${branch}" "refs/tags/${branch}^{}")"; then
+      echo "ERROR: failed to query remote ${repo} for ref '${branch}'" >&2
+      return 1
+    fi
+    head_sha="$(printf '%s\n' "${ls_refs}" | awk -v ref="refs/heads/${branch}" '$2 == ref {print $1; exit}')"
+    if [[ -n "${head_sha}" ]]; then
+      if [[ "${cur_branch}" != "${branch}" || "${cur_sha}" != "${head_sha}" ]]; then
+        echo "--- Switching cached checkout to branch ${branch} ---"
+        git -C "${dest}" -c http.version=HTTP/1.1 fetch --depth 1 origin "refs/heads/${branch}"
+        git -C "${dest}" checkout -B "${branch}" FETCH_HEAD
+      fi
+    else
+      tag_sha="$(printf '%s\n' "${ls_refs}" | awk -v ref="refs/tags/${branch}" '$2 == ref "^{}" {peeled=$1} $2 == ref {direct=$1} END {print (peeled ? peeled : direct)}')"
+      if [[ -z "${tag_sha}" ]]; then
+        echo "ERROR: remote ${repo} has neither branch nor tag '${branch}'" >&2
+        return 1
+      fi
+      if [[ "${cur_sha}" != "${tag_sha}" || -n "${cur_branch}" ]]; then
+        echo "--- Switching cached checkout to tag ${branch} ---"
+        git -C "${dest}" -c http.version=HTTP/1.1 fetch --depth 1 origin "refs/tags/${branch}"
+        git -C "${dest}" checkout --detach FETCH_HEAD
+      fi
+    fi
+  else
+    local cur_branch cur_sha ls_head default_ref default_branch head_sha
+    cur_branch="$(git -C "${dest}" symbolic-ref --short -q HEAD || true)"
+    cur_sha="$(git -C "${dest}" rev-parse HEAD)"
+    if ! ls_head="$(git -C "${dest}" -c http.version=HTTP/1.1 ls-remote --symref origin HEAD)"; then
+      echo "ERROR: failed to resolve default HEAD from remote ${repo}" >&2
+      return 1
+    fi
+    default_ref="$(printf '%s\n' "${ls_head}" | awk '$1 == "ref:" && $3 == "HEAD" {print $2; exit}')"
+    head_sha="$(printf '%s\n' "${ls_head}" | awk '$2 == "HEAD" {print $1; exit}')"
+    if [[ -n "${default_ref}" && "${default_ref}" == refs/heads/* ]]; then
+      default_branch="${default_ref#refs/heads/}"
+      if [[ "${cur_branch}" != "${default_branch}" || ( -n "${head_sha}" && "${cur_sha}" != "${head_sha}" ) ]]; then
+        echo "--- Switching cached checkout to default branch ${default_branch} ---"
+        git -C "${dest}" -c http.version=HTTP/1.1 fetch --depth 1 origin "refs/heads/${default_branch}"
+        git -C "${dest}" checkout -B "${default_branch}" FETCH_HEAD
+      fi
+    elif [[ -n "${head_sha}" ]]; then
+      if [[ "${cur_sha}" != "${head_sha}" || -n "${cur_branch}" ]]; then
+        echo "--- Switching cached checkout to detached remote HEAD (${head_sha}) ---"
+        git -C "${dest}" -c http.version=HTTP/1.1 fetch --depth 1 origin HEAD
+        git -C "${dest}" checkout --detach FETCH_HEAD
+      fi
+    else
+      echo "ERROR: remote ${repo} did not advertise a default HEAD commit" >&2
+      return 1
+    fi
+  fi
+}
+
+build_mainline() {
+  local src_dir="${KERNEL_SRC_DIR:-${BUILD_WORKDIR}/kernel_mainline_${DEVICE}}"
+  local kbuild_out="${BUILD_WORKDIR}/kbuild_${DEVICE}"
+  local defconfig="${MAINLINE_DEFCONFIG:-defconfig}"
+  local host_arch
+  host_arch="$(uname -m)"
+
+  local img_target="Image.gz"
+  case "${KERNEL_IMAGE:-Image.gz}" in
+    Image)     img_target="Image" ;;
+    Image.gz)  img_target="Image.gz" ;;
+    Image.lz4) img_target="Image" ;;
+    *)
+      echo "ERROR: unsupported KERNEL_IMAGE='${KERNEL_IMAGE}' (expected Image, Image.gz, or Image.lz4)" >&2
+      exit 1
+      ;;
+  esac
+
+  if [[ -z "${KERNEL_SRC_DIR:-}" ]]; then
+    local repo="${DEVICE_KERNEL_REPO:-${MAINLINE_KERNEL_REPO:-}}"
+    local branch="${DEVICE_KERNEL_BRANCH:-${MAINLINE_KERNEL_BRANCH:-}}"
+    local commit="${DEVICE_KERNEL_COMMIT:-${MAINLINE_KERNEL_COMMIT:-}}"
+    if [[ -z "${repo}" ]]; then
+      echo "ERROR: KERNEL_BACKEND=mainline requires KERNEL_SRC_DIR, DEVICE_KERNEL_REPO, or MAINLINE_KERNEL_REPO" >&2
+      exit 1
+    fi
+    clone_or_checkout_git "${repo}" "${branch}" "${commit}" "${src_dir}"
+  elif [[ ! -d "${src_dir}" ]]; then
+    echo "ERROR: KERNEL_SRC_DIR does not exist: ${src_dir}" >&2
     exit 1
   fi
-fi
 
-cd "${SRC_DIR}"
-
-if [[ -n "${GRAPHENEOS_KERNEL_6_1_COMMIT:-}" ]]; then
-  CUR_SHA="$(git rev-parse HEAD)"
-  if [[ "${CUR_SHA}" != "${GRAPHENEOS_KERNEL_6_1_COMMIT}" ]]; then
-    echo "--- Fetching pinned commit ${GRAPHENEOS_KERNEL_6_1_COMMIT} ---"
-    git -c http.version=HTTP/1.1 fetch --depth 1 origin "${GRAPHENEOS_KERNEL_6_1_COMMIT}"
-    git checkout --detach "${GRAPHENEOS_KERNEL_6_1_COMMIT}"
+  local cross="${CROSS_COMPILE:-}"
+  if [[ -z "${cross}" && "${host_arch}" != "aarch64" ]]; then
+    if command -v aarch64-linux-gnu-gcc >/dev/null 2>&1; then
+      cross="aarch64-linux-gnu-"
+    else
+      echo "ERROR: non-arm64 host (${host_arch}) requires aarch64-linux-gnu-gcc or CROSS_COMPILE" >&2
+      exit 1
+    fi
   fi
-fi
 
-echo "--- Syncing submodule common/ack (shallow) ---"
-SUB_OK=0
-for attempt in 1 2 3; do
-  if git -c http.version=HTTP/1.1 submodule update --init --depth 1 --jobs "${CI_JOBS}" common/ack; then
-    SUB_OK=1
-    break
-  fi
-  echo "WARN: submodule update attempt ${attempt}/3 failed; retrying in 10s..." >&2
-  sleep 10
-done
-if [[ "${SUB_OK}" != "1" ]]; then
-  echo "ERROR: failed to sync submodule common/ack after 3 attempts" >&2
-  exit 1
-fi
-
-echo "  kernel_pixel_6.1 SHA : $(git rev-parse HEAD)"
-echo "  common/ack SHA       : $(git -C common/ack rev-parse HEAD)"
-
-# Reset only build-managed paths in common/ack (defconfig, BUILD.bazel, and files touched
-# by kernel/patches/*.patch) so baseline/custom switches stay clean without discarding
-# unrelated local developer edits in a reused checkout.
-MANAGED_PATHS=("arch/arm64/configs/gki_defconfig" "BUILD.bazel")
-if [[ -d "${REPO_ROOT}/kernel/patches" ]]; then
-  while IFS= read -r patched_file; do
-    [[ -n "${patched_file}" ]] && MANAGED_PATHS+=("${patched_file}")
-  done < <(
-    for pf in "${REPO_ROOT}/kernel/patches"/*.patch; do
-      [[ -f "${pf}" ]] || continue
-      sed -n 's|^+++ b/||p' "${pf}"
-    done | sort -u
+  local make_args=(
+    -C "${src_dir}"
+    "O=${kbuild_out}"
+    "ARCH=${DEVICE_ARCH:-arm64}"
+    "-j${CI_JOBS}"
   )
-fi
-git -C common/ack checkout -- "${MANAGED_PATHS[@]}"
-rm -f "${SRC_DIR}/common/ack/headless_defconfig"
-
-if [[ "${BUILD_MODE}" == "custom" && -d "${REPO_ROOT}/kernel/patches" ]]; then
-  for patch_file in "${REPO_ROOT}/kernel/patches"/*.patch; do
-    [[ -f "${patch_file}" ]] || continue
-    echo "--- Applying kernel patch: $(basename "${patch_file}") ---"
-    git -C "${SRC_DIR}/common/ack" apply --check "${patch_file}"
-    git -C "${SRC_DIR}/common/ack" apply "${patch_file}"
-  done
-fi
-
-BAZEL_ARGS=(
-  "--lto=${LTO_MODE}"
-  "--jobs=${CI_JOBS}"
-)
-
-if [[ "${KLEAF_LOCAL}" == "1" ]]; then
-  # Use --config=local for heavy kernel actions and processwrapper-sandbox for
-  # actions like KernelUapiHeaders that require a sandbox (no mount/userns caps needed).
-  BAZEL_ARGS+=("--config=local" "--spawn_strategy=processwrapper-sandbox,local")
-fi
-
-if [[ "${BUILD_MODE}" == "custom" ]]; then
-  echo "--- Registering kernel/headless.fragment as Kleaf --defconfig_fragment ---"
-  cp "${REPO_ROOT}/kernel/headless.fragment" "${SRC_DIR}/common/ack/headless_defconfig"
-  printf '\nexports_files(["headless_defconfig"], visibility = ["//visibility:public"])\n' >> "${SRC_DIR}/common/ack/BUILD.bazel"
-
-  # Use Kleaf's native --defconfig_fragment so upstream gki_defconfig stays untouched
-  # (passing check_defconfig) while Kleaf merges & verifies every requested symbol.
-  # Disable KMI ABI strict checks & symbol trimming since GKI + all vendor modules
-  # are compiled and signed together from source in this build.
-  BAZEL_ARGS+=(
-    "--defconfig_fragment=//common/ack:headless_defconfig"
-    "--notrim"
-    "--nokmi_symbol_list_strict_mode"
-    "--nokmi_symbol_list_violations_check"
-  )
-elif [[ "${BUILD_MODE}" == "baseline" ]]; then
-  echo "--- Building unmodified GrapheneOS baseline ---"
-else
-  echo "ERROR: invalid BUILD_MODE='${BUILD_MODE}' (expected custom or baseline)" >&2
-  exit 1
-fi
-
-echo "--- Running Kleaf bazel dist for ${KLEAF_TARGET}: ${BAZEL_ARGS[*]} ---"
-HOME="${BAZEL_HOME}" KLEAF_REPO_MANIFEST=aosp_manifest.xml \
-  "${SRC_DIR}/tools/bazel" run \
-  --config=stamp \
-  --config="${KLEAF_TARGET}" \
-  "//private/devices/google/${KLEAF_TARGET}:${KLEAF_TARGET}/dist" \
-  "${BAZEL_ARGS[@]}"
-
-DIST_DIR="${SRC_DIR}/out/${KLEAF_TARGET}/dist"
-if [[ ! -d "${DIST_DIR}" ]]; then
-  echo "ERROR: expected Kleaf dist directory missing: ${DIST_DIR}" >&2
-  exit 1
-fi
-
-echo "--- Staging kernel dist artifacts -> ${KERNEL_OUT} ---"
-rm -rf "${KERNEL_OUT:?}"/*
-cp -a "${DIST_DIR}/." "${KERNEL_OUT}/"
-
-# Sign all out-of-tree modules using the exact GKI (common/ack) signing key embedded in Image.lz4.
-# (Upstream build_dist.sh uses `find out/ -name signing_key.pem`, which breaks under --config=local
-# when multiple signing_key.pem copies exist across out/cache and out/bazel.)
-echo "--- Signing kernel modules with GKI (common/ack) key ---"
-SIGN_KEY=""
-while IFS= read -r cand; do
-  [[ -z "${cand}" ]] && continue
-  if [[ -f "${cand}" && -f "$(dirname "${cand}")/signing_key.x509" ]]; then
-    SIGN_KEY="${cand}"
-    break
+  if [[ -n "${cross}" ]]; then
+    make_args+=("CROSS_COMPILE=${cross}")
   fi
-done < <(
-  printf '%s\n' "${SRC_DIR}/bazel-bin/common/ack/kernel_aarch64/certs/signing_key.pem"
-  find "${SRC_DIR}/out/cache" "${SRC_DIR}/out/bazel" -path '*/common/ack/*' -name 'signing_key.pem' 2>/dev/null | sort || true
-)
-if [[ -z "${SIGN_KEY}" ]]; then
-  echo "ERROR: could not locate common/ack signing_key.pem + signing_key.x509" >&2
-  find "${SRC_DIR}/out" -name 'signing_key.*' 2>/dev/null >&2 || true
-  exit 1
-fi
-SIGN_X509="$(dirname "${SIGN_KEY}")/signing_key.x509"
-echo "  GKI signing key  : ${SIGN_KEY}"
-echo "  GKI signing x509 : ${SIGN_X509} (sha256: $(sha256sum "${SIGN_X509}" | awk '{print $1}'))"
+  if [[ -n "${LLVM:-}" ]]; then
+    make_args+=("LLVM=${LLVM}")
+  fi
 
-SIGN_BIN="$(mktemp)"
-trap 'rm -f -- "${SIGN_BIN}"' EXIT
-gcc "${SRC_DIR}/common/ack/scripts/sign-file.c" -lssl -lcrypto -o "${SIGN_BIN}"
+  mkdir -p "${kbuild_out}"
+  echo "--- Configuring mainline kernel (${defconfig}, mode=${BUILD_MODE}) ---"
+  make "${make_args[@]}" "${defconfig}"
 
-SIGNED_NOW=0
-ALREADY_SIGNED=0
-TOTAL_KO=0
-while IFS= read -r ko; do
-  TOTAL_KO=$((TOTAL_KO + 1))
-  if tail -c 28 "${ko}" | grep -qa "Module signature appended"; then
-    ALREADY_SIGNED=$((ALREADY_SIGNED + 1))
+  if [[ "${BUILD_MODE}" == "custom" ]]; then
+    local frags=("${REPO_ROOT}/kernel/headless.fragment")
+    if [[ -f "${REPO_ROOT}/devices/${DEVICE}/kernel.fragment" ]]; then
+      frags+=("${REPO_ROOT}/devices/${DEVICE}/kernel.fragment")
+    fi
+    for frag in "${frags[@]}"; do
+      echo "--- Merging fragment: ${frag} ---"
+      python3 "${REPO_ROOT}/kernel/merge_fragment.py" \
+        "${kbuild_out}/.config" \
+        "${frag}" \
+        --output "${kbuild_out}/.config"
+    done
+    make "${make_args[@]}" olddefconfig
+  elif [[ "${BUILD_MODE}" != "baseline" ]]; then
+    echo "ERROR: invalid BUILD_MODE='${BUILD_MODE}' (expected custom or baseline)" >&2
+    exit 1
+  fi
+
+  echo "--- Building mainline ${img_target}, dtbs, and modules ---"
+  make "${make_args[@]}" "${img_target}" dtbs modules
+
+  local kver
+  kver="$(make -s "${make_args[@]}" kernelrelease)"
+  echo "  kernelrelease : ${kver}"
+
+  echo "--- Staging mainline kernel artifacts -> ${KERNEL_OUT} ---"
+  rm -rf "${KERNEL_OUT:?}"/*
+  printf '%s\n' "${kver}" > "${KERNEL_OUT}/kernel.release"
+  cp "${kbuild_out}/.config" "${KERNEL_OUT}/kernel.config"
+  if [[ -f "${kbuild_out}/System.map" ]]; then
+    cp "${kbuild_out}/System.map" "${KERNEL_OUT}/System.map"
+  fi
+
+  local boot_img_dir="${kbuild_out}/arch/${DEVICE_ARCH:-arm64}/boot"
+  if [[ "${KERNEL_IMAGE:-Image.gz}" == "Image.lz4" ]]; then
+    lz4 -l -12 --favor-decSpeed -c "${boot_img_dir}/Image" > "${KERNEL_OUT}/Image.lz4"
   else
-    "${SIGN_BIN}" sha256 "${SIGN_KEY}" "${SIGN_X509}" "${ko}"
-    SIGNED_NOW=$((SIGNED_NOW + 1))
+    cp "${boot_img_dir}/${img_target}" "${KERNEL_OUT}/${KERNEL_IMAGE:-${img_target}}"
   fi
-done < <(find "${KERNEL_OUT}" -maxdepth 1 -name '*.ko' | sort)
-echo "  Signed ${SIGNED_NOW} modules (${ALREADY_SIGNED} already signed by Kleaf, total ${TOTAL_KO})"
 
-# Verify every single built .ko module has an appended module signature.
-echo "--- Verifying module signatures ---"
-UNSIGNED_COUNT=0
-while IFS= read -r ko; do
-  if ! tail -c 28 "${ko}" | grep -qa "Module signature appended"; then
-    echo "ERROR: module is NOT signed: ${ko}" >&2
-    UNSIGNED_COUNT=$((UNSIGNED_COUNT + 1))
+  # Copy requested DTBs cleanly (preserving basename in KERNEL_OUT and relative path in KERNEL_OUT/dtbs/)
+  mkdir -p "${KERNEL_OUT}/dtbs"
+  for dtb in ${DTB_FILES:-}; do
+    local dtb_src="${boot_img_dir}/dts/${dtb}"
+    if [[ ! -f "${dtb_src}" ]]; then
+      dtb_src="$(find "${boot_img_dir}/dts" -name "$(basename "${dtb}")" -print -quit 2>/dev/null || true)"
+    fi
+    if [[ -z "${dtb_src}" || ! -f "${dtb_src}" ]]; then
+      echo "ERROR: built DTB not found: ${dtb}" >&2
+      exit 1
+    fi
+    mkdir -p "${KERNEL_OUT}/dtbs/$(dirname "${dtb}")"
+    cp "${dtb_src}" "${KERNEL_OUT}/dtbs/${dtb}"
+    cp "${dtb_src}" "${KERNEL_OUT}/$(basename "${dtb}")"
+  done
+
+  # Stage optional DTBO image when profile requires HAS_DTBO=1.
+  if [[ "${HAS_DTBO:-0}" == "1" ]]; then
+    if [[ -z "${DTBO_FILE:-}" ]]; then
+      echo "ERROR: HAS_DTBO=1 requires non-empty DTBO_FILE" >&2
+      exit 1
+    fi
+    if [[ -n "${PREBUILT_DTBO:-}" ]]; then
+      if [[ ! -f "${PREBUILT_DTBO}" ]]; then
+        echo "ERROR: PREBUILT_DTBO does not exist: ${PREBUILT_DTBO}" >&2
+        exit 1
+      fi
+      cp "${PREBUILT_DTBO}" "${KERNEL_OUT}/${DTBO_FILE}"
+    elif [[ -n "${DTBO_FILES:-}" ]]; then
+      local dtbo_inputs=()
+      for ovl in ${DTBO_FILES}; do
+        local ovl_src="${boot_img_dir}/dts/${ovl}"
+        if [[ ! -f "${ovl_src}" ]]; then
+          ovl_src="$(find "${boot_img_dir}/dts" -name "$(basename "${ovl}")" -print -quit 2>/dev/null || true)"
+        fi
+        if [[ -z "${ovl_src}" || ! -f "${ovl_src}" ]]; then
+          echo "ERROR: built DTBO overlay not found: ${ovl}" >&2
+          exit 1
+        fi
+        dtbo_inputs+=("${ovl_src}")
+      done
+      if command -v mkdtimg >/dev/null 2>&1; then
+        mkdtimg create "${KERNEL_OUT}/${DTBO_FILE}" "${dtbo_inputs[@]}"
+      elif command -v mkdtboimg.py >/dev/null 2>&1; then
+        mkdtboimg.py create "${KERNEL_OUT}/${DTBO_FILE}" "${dtbo_inputs[@]}"
+      else
+        echo "ERROR: HAS_DTBO=1 with DTBO_FILES requires mkdtimg or mkdtboimg.py" >&2
+        exit 1
+      fi
+    else
+      echo "ERROR: KERNEL_BACKEND=mainline with HAS_DTBO=1 requires PREBUILT_DTBO or DTBO_FILES (or set HAS_DTBO=0)" >&2
+      exit 1
+    fi
   fi
-done < <(find "${KERNEL_OUT}" -maxdepth 1 -name '*.ko' | sort)
 
-if [[ "${TOTAL_KO}" -eq 0 ]]; then
-  echo "ERROR: zero .ko modules found in ${KERNEL_OUT}" >&2
-  exit 1
-fi
-if [[ "${UNSIGNED_COUNT}" -gt 0 ]]; then
-  echo "ERROR: ${UNSIGNED_COUNT}/${TOTAL_KO} modules are unsigned (sign-file failed)" >&2
-  exit 1
-fi
-echo "  Verified ${TOTAL_KO}/${TOTAL_KO} signed .ko modules"
+  make "${make_args[@]}" "INSTALL_MOD_PATH=${KERNEL_OUT}" INSTALL_MOD_STRIP=1 modules_install
+  rm -f "${KERNEL_OUT}/lib/modules/${kver}/build" "${KERNEL_OUT}/lib/modules/${kver}/source"
 
-# Stage full tools/mkbootimg directory (including gki/ helper package) + preflight check.
-if [[ ! -d "${SRC_DIR}/tools/mkbootimg" ]]; then
-  echo "ERROR: expected tools/mkbootimg directory in ${SRC_DIR}" >&2
-  exit 1
-fi
-cp -a "${SRC_DIR}/tools/mkbootimg" "${KERNEL_OUT}/mkbootimg"
-python3 "${KERNEL_OUT}/mkbootimg/mkbootimg.py" --help >/dev/null
-python3 "${KERNEL_OUT}/mkbootimg/unpack_bootimg.py" --help >/dev/null
+  local mod_cnt
+  mod_cnt="$(find "${KERNEL_OUT}/lib/modules/${kver}" -name '*.ko*' 2>/dev/null | wc -l | tr -d '[:space:]')"
 
-# Capture modules.builtin* from bazel-bin so depmod knows built-in symbols accurately.
-for bfile in modules.builtin modules.builtin.modinfo; do
-  FOUND_B="$(find "${SRC_DIR}/bazel-bin/common/ack" "${SRC_DIR}/bazel-bin/private/devices/google/${KLEAF_TARGET}" -name "${bfile}" -print -quit 2>/dev/null || true)"
-  if [[ -n "${FOUND_B}" ]]; then
-    cp -a "${FOUND_B}" "${KERNEL_OUT}/${bfile}"
-  fi
-done
-
-# Capture both resolved GKI and device .config files if present.
-GKI_CFG=""
-DEV_CFG=""
-while IFS= read -r cand; do
-  [[ -z "${cand}" ]] && continue
-  if [[ -f "${cand}" ]]; then
-    GKI_CFG="${cand}"
-    break
-  fi
-done < <(
-  printf '%s\n' \
-    "${SRC_DIR}/bazel-bin/common/ack/kernel_aarch64/.config" \
-    "${SRC_DIR}/bazel-bin/common/ack/kernel_aarch64_config/.config"
-  find "${SRC_DIR}/out/cache" "${SRC_DIR}/out/bazel" -path '*/common/ack/.config' 2>/dev/null | sort || true
-)
-for cand in \
-  "${KERNEL_OUT}/.config" \
-  "${SRC_DIR}/bazel-bin/private/devices/google/${KLEAF_TARGET}/${KLEAF_TARGET}/kernel/.config"; do
-  if [[ -f "${cand}" ]]; then
-    DEV_CFG="${cand}"
-    break
-  fi
-done
-
-[[ -n "${GKI_CFG}" ]] && cp "${GKI_CFG}" "${KERNEL_OUT}/gki.config"
-[[ -n "${DEV_CFG}" ]] && cp "${DEV_CFG}" "${KERNEL_OUT}/device.config"
-
-RESOLVED_CFG="${GKI_CFG:-${DEV_CFG}}"
-if [[ -n "${RESOLVED_CFG}" ]]; then
-  cp "${RESOLVED_CFG}" "${KERNEL_OUT}/kernel.config"
-  echo "--- Saved resolved kernel config: ${KERNEL_OUT}/kernel.config (from ${RESOLVED_CFG}) ---"
-
-  CHECK_CFG="${CHECK_CONFIG_SH:-/opt/headless-phone/check-config.sh}"
-  if [[ -x "${CHECK_CFG}" ]]; then
+  local check_cfg="${CHECK_CONFIG_SH:-/opt/headless-phone/check-config.sh}"
+  if [[ -x "${check_cfg}" ]]; then
     echo "--- Running Docker check-config.sh ---"
-    "${CHECK_CFG}" "${KERNEL_OUT}/kernel.config" > "${KERNEL_OUT}/check-config.txt" 2>&1 || true
+    "${check_cfg}" "${KERNEL_OUT}/kernel.config" > "${KERNEL_OUT}/check-config.txt" 2>&1 || true
     cat "${KERNEL_OUT}/check-config.txt"
   fi
-else
-  echo "WARN: resolved .config not found in dist or bazel-bin" >&2
-fi
 
-# Record build provenance and scratch disk footprint.
-SCRATCH_KB="$(du -sk "${BUILD_WORKDIR}" 2>/dev/null | awk '{print $1}' || echo 0)"
-cat > "${KERNEL_OUT}/build-info.txt" <<EOF
+  local src_sha="local"
+  if [[ -d "${src_dir}/.git" ]]; then
+    src_sha="$(git -C "${src_dir}" rev-parse HEAD)"
+  fi
+  local scratch_kb
+  scratch_kb="$(du -sk "${BUILD_WORKDIR}" 2>/dev/null | awk '{print $1}' || echo 0)"
+  cat > "${KERNEL_OUT}/build-info.txt" <<EOF
 DEVICE=${DEVICE}
+KERNEL_BACKEND=${KERNEL_BACKEND}
+MAINLINE_DEFCONFIG=${defconfig}
+BUILD_MODE=${BUILD_MODE}
+KERNEL_RELEASE=${kver}
+KERNEL_SHA=${src_sha}
+MODULE_COUNT=${mod_cnt}
+SCRATCH_MIB=$((scratch_kb / 1024))
+EOF
+  echo "=== Kernel build complete ==="
+  cat "${KERNEL_OUT}/build-info.txt"
+}
+
+build_kleaf_grapheneos() {
+  local repo="$1" branch="$2" commit="$3" dir_name="$4" sync_mode="$5" default_ack_rel="$6"
+  if [[ -z "${KERNEL_SRC_DIR:-}" && -z "${repo}" ]]; then
+    echo "ERROR: ${KERNEL_BACKEND} requires KERNEL_SRC_DIR or repository configured in kernel/VERSIONS.env (e.g. GRAPHENEOS_KERNEL_6_18_REPO)" >&2
+    exit 1
+  fi
+  echo "  kleaf target : ${KLEAF_TARGET}"
+  echo "  lto          : ${LTO_MODE}"
+  echo "  sync mode    : ${sync_mode}"
+
+  local src_dir="${KERNEL_SRC_DIR:-${BUILD_WORKDIR}/${dir_name}}"
+  local bazel_home="${BUILD_WORKDIR}/home"
+  mkdir -p "${bazel_home}"
+
+  if [[ -z "${KERNEL_SRC_DIR:-}" ]]; then
+    clone_or_checkout_git "${repo}" "${branch}" "${commit}" "${src_dir}"
+  elif [[ ! -d "${src_dir}" ]]; then
+    echo "ERROR: KERNEL_SRC_DIR does not exist: ${src_dir}" >&2
+    exit 1
+  fi
+  cd "${src_dir}"
+
+  if [[ "${sync_mode}" == "sync-script" ]]; then
+    # GrapheneOS 6.18 (10th-gen Pixel / muzel / rango) syncs common + vendor trees via sync.sh
+    if [[ "${SKIP_SYNC:-0}" != "1" ]]; then
+      if [[ ! -f "${src_dir}/sync.sh" ]]; then
+        echo "ERROR: expected ${src_dir}/sync.sh for ${KERNEL_BACKEND} checkout" >&2
+        exit 1
+      fi
+      echo "--- Running ${src_dir}/sync.sh ---"
+      (cd "${src_dir}" && bash "${src_dir}/sync.sh")
+    fi
+  elif [[ "${sync_mode}" == "submodule-ack" ]]; then
+    if [[ -f "${src_dir}/.gitmodules" ]] && grep -q "common/ack" "${src_dir}/.gitmodules"; then
+      echo "--- Syncing submodule common/ack (shallow) ---"
+      local sub_ok=0
+      for attempt in 1 2 3; do
+        if git -c http.version=HTTP/1.1 submodule update --init --depth 1 --jobs "${CI_JOBS}" common/ack; then
+          sub_ok=1
+          break
+        fi
+        echo "WARN: submodule update attempt ${attempt}/3 failed; retrying in 10s..." >&2
+        sleep 10
+      done
+      if [[ "${sub_ok}" != "1" ]]; then
+        echo "ERROR: failed to sync submodule common/ack after 3 attempts" >&2
+        exit 1
+      fi
+    fi
+  else
+    echo "ERROR: unknown sync_mode='${sync_mode}'" >&2
+    exit 1
+  fi
+
+  local ack_rel="${KLEAF_ACK_DIR:-${default_ack_rel}}"
+  local ack_dir="${src_dir}/${ack_rel}"
+  if [[ ! -d "${ack_dir}" || ! -f "${ack_dir}/BUILD.bazel" ]]; then
+    echo "ERROR: expected common kernel tree missing after sync: ${ack_dir}" >&2
+    exit 1
+  fi
+  echo "  kernel repo SHA      : $(git rev-parse HEAD 2>/dev/null || echo local)"
+  if [[ -d "${ack_dir}/.git" || -f "${ack_dir}/.git" ]]; then
+    echo "  ${ack_rel} SHA       : $(git -C "${ack_dir}" rev-parse HEAD)"
+  fi
+
+  # Collect patches scoped to this backend:
+  #   - grapheneos-6.1 uses top-level kernel/patches/*.patch (plus optional kernel/patches/grapheneos-6.1/*.patch)
+  #   - newer backends (e.g. grapheneos-6.18) use kernel/patches/<backend>/*.patch only so 6.1-specific patches
+  #     never fail git-apply against newer ACK trees.
+  local patch_files=()
+  shopt -s nullglob
+  if [[ "${KERNEL_BACKEND}" == "grapheneos-6.1" ]]; then
+    for pf in "${REPO_ROOT}/kernel/patches"/*.patch; do
+      patch_files+=("${pf}")
+    done
+  fi
+  if [[ -d "${REPO_ROOT}/kernel/patches/${KERNEL_BACKEND}" ]]; then
+    for pf in "${REPO_ROOT}/kernel/patches/${KERNEL_BACKEND}"/*.patch; do
+      patch_files+=("${pf}")
+    done
+  fi
+  shopt -u nullglob
+
+  # Reset only build-managed paths in ACK so baseline/custom switches stay clean.
+  local managed_paths=("arch/arm64/configs/gki_defconfig" "BUILD.bazel")
+  if [[ "${#patch_files[@]}" -gt 0 ]]; then
+    while IFS= read -r patched_file; do
+      [[ -n "${patched_file}" ]] && managed_paths+=("${patched_file}")
+    done < <(
+      for pf in "${patch_files[@]}"; do
+        sed -n 's|^+++ b/||p' "${pf}"
+      done | sort -u
+    )
+  fi
+  git -C "${ack_dir}" checkout -- "${managed_paths[@]}"
+  rm -f "${ack_dir}/headless_defconfig"
+
+  if [[ "${BUILD_MODE}" == "custom" && "${#patch_files[@]}" -gt 0 ]]; then
+    for patch_file in "${patch_files[@]}"; do
+      echo "--- Applying kernel patch: $(basename "${patch_file}") ---"
+      git -C "${ack_dir}" apply --check "${patch_file}"
+      git -C "${ack_dir}" apply "${patch_file}"
+    done
+  fi
+
+  local bazel_args=(
+    "--lto=${LTO_MODE}"
+    "--jobs=${CI_JOBS}"
+  )
+  if [[ "${KLEAF_LOCAL}" == "1" ]]; then
+    bazel_args+=("--config=local" "--spawn_strategy=processwrapper-sandbox,local")
+  fi
+
+  if [[ "${BUILD_MODE}" == "custom" ]]; then
+    echo "--- Registering kernel/headless.fragment as Kleaf --defconfig_fragment ---"
+    cp "${REPO_ROOT}/kernel/headless.fragment" "${ack_dir}/headless_defconfig"
+    if [[ -f "${REPO_ROOT}/devices/${DEVICE}/kernel.fragment" ]]; then
+      cat "${REPO_ROOT}/devices/${DEVICE}/kernel.fragment" >> "${ack_dir}/headless_defconfig"
+    fi
+    printf '\nexports_files(["headless_defconfig"], visibility = ["//visibility:public"])\n' >> "${ack_dir}/BUILD.bazel"
+
+    bazel_args+=(
+      "--defconfig_fragment=//${ack_rel}:headless_defconfig"
+      "--notrim"
+      "--nokmi_symbol_list_strict_mode"
+      "--nokmi_symbol_list_violations_check"
+    )
+  elif [[ "${BUILD_MODE}" == "baseline" ]]; then
+    echo "--- Building unmodified GrapheneOS baseline ---"
+  else
+    echo "ERROR: invalid BUILD_MODE='${BUILD_MODE}' (expected custom or baseline)" >&2
+    exit 1
+  fi
+
+  local kleaf_pkg="${KLEAF_PACKAGE:-//private/devices/google/${KLEAF_TARGET}}"
+  local kleaf_dist="${KLEAF_DIST_TARGET:-${kleaf_pkg}:${KLEAF_TARGET}/dist}"
+  echo "--- Running Kleaf bazel dist for ${KLEAF_TARGET}: ${bazel_args[*]} ---"
+  HOME="${bazel_home}" KLEAF_REPO_MANIFEST="${KLEAF_REPO_MANIFEST:-aosp_manifest.xml}" \
+    "${src_dir}/tools/bazel" run \
+    --config=stamp \
+    --config="${KLEAF_TARGET}" \
+    "${kleaf_dist}" \
+    "${bazel_args[@]}"
+
+  local dist_dir="${src_dir}/out/${KLEAF_TARGET}/dist"
+  if [[ ! -d "${dist_dir}" ]]; then
+    echo "ERROR: expected Kleaf dist directory missing: ${dist_dir}" >&2
+    exit 1
+  fi
+
+  echo "--- Staging kernel dist artifacts -> ${KERNEL_OUT} ---"
+  rm -rf "${KERNEL_OUT:?}"/*
+  cp -a "${dist_dir}/." "${KERNEL_OUT}/"
+
+  echo "--- Signing kernel modules with GKI (${ack_rel}) key ---"
+  local sign_key=""
+  while IFS= read -r cand; do
+    [[ -z "${cand}" ]] && continue
+    if [[ -f "${cand}" && -f "$(dirname "${cand}")/signing_key.x509" ]]; then
+      sign_key="${cand}"
+      break
+    fi
+  done < <(
+    printf '%s\n' "${src_dir}/bazel-bin/${ack_rel}/kernel_aarch64/certs/signing_key.pem"
+    find "${src_dir}/out/cache" "${src_dir}/out/bazel" -path "*/${ack_rel}/*" -name 'signing_key.pem' 2>/dev/null | sort || true
+  )
+  if [[ -z "${sign_key}" ]]; then
+    echo "ERROR: could not locate ${ack_rel} signing_key.pem + signing_key.x509" >&2
+    find "${src_dir}/out" -name 'signing_key.*' 2>/dev/null >&2 || true
+    exit 1
+  fi
+  local sign_x509
+  sign_x509="$(dirname "${sign_key}")/signing_key.x509"
+  echo "  GKI signing key  : ${sign_key}"
+  echo "  GKI signing x509 : ${sign_x509} (sha256: $(sha256sum "${sign_x509}" | awk '{print $1}'))"
+
+  SIGN_BIN="$(mktemp)"
+  trap 'rm -f -- "${SIGN_BIN:-}"' EXIT
+  gcc "${ack_dir}/scripts/sign-file.c" -lssl -lcrypto -o "${SIGN_BIN}"
+
+  local signed_now=0 already_signed=0 total_ko=0
+  while IFS= read -r ko; do
+    total_ko=$((total_ko + 1))
+    if tail -c 28 "${ko}" | grep -qa "Module signature appended"; then
+      already_signed=$((already_signed + 1))
+    else
+      "${SIGN_BIN}" sha256 "${sign_key}" "${sign_x509}" "${ko}"
+      signed_now=$((signed_now + 1))
+    fi
+  done < <(find "${KERNEL_OUT}" -maxdepth 1 -name '*.ko' | sort)
+  echo "  Signed ${signed_now} modules (${already_signed} already signed by Kleaf, total ${total_ko})"
+
+  echo "--- Verifying module signatures ---"
+  local unsigned_count=0
+  while IFS= read -r ko; do
+    if ! tail -c 28 "${ko}" | grep -qa "Module signature appended"; then
+      echo "ERROR: module is NOT signed: ${ko}" >&2
+      unsigned_count=$((unsigned_count + 1))
+    fi
+  done < <(find "${KERNEL_OUT}" -maxdepth 1 -name '*.ko' | sort)
+
+  if [[ "${total_ko}" -eq 0 ]]; then
+    echo "ERROR: zero .ko modules found in ${KERNEL_OUT}" >&2
+    exit 1
+  fi
+  if [[ "${unsigned_count}" -gt 0 ]]; then
+    echo "ERROR: ${unsigned_count}/${total_ko} modules are unsigned (sign-file failed)" >&2
+    exit 1
+  fi
+  echo "  Verified ${total_ko}/${total_ko} signed .ko modules"
+
+  if [[ -d "${src_dir}/tools/mkbootimg" ]]; then
+    cp -a "${src_dir}/tools/mkbootimg" "${KERNEL_OUT}/mkbootimg"
+    python3 "${KERNEL_OUT}/mkbootimg/mkbootimg.py" --help >/dev/null
+    python3 "${KERNEL_OUT}/mkbootimg/unpack_bootimg.py" --help >/dev/null
+  elif [[ "${KERNEL_BACKEND}" == "grapheneos-6.1" ]]; then
+    echo "ERROR: expected tools/mkbootimg directory in ${src_dir}" >&2
+    exit 1
+  else
+    echo "NOTE: ${src_dir}/tools/mkbootimg not present in ${KERNEL_BACKEND} checkout; initramfs/build.sh will use MKBOOTIMG/host mkbootimg"
+  fi
+
+  for bfile in modules.builtin modules.builtin.modinfo; do
+    local found_b
+    found_b="$(find "${src_dir}/bazel-bin/${ack_rel}" "${src_dir}/bazel-bin/private/devices/google/${KLEAF_TARGET}" -name "${bfile}" -print -quit 2>/dev/null || true)"
+    if [[ -n "${found_b}" ]]; then
+      cp -a "${found_b}" "${KERNEL_OUT}/${bfile}"
+    fi
+  done
+
+  local gki_cfg="" dev_cfg=""
+  while IFS= read -r cand; do
+    [[ -z "${cand}" ]] && continue
+    if [[ -f "${cand}" ]]; then
+      gki_cfg="${cand}"
+      break
+    fi
+  done < <(
+    printf '%s\n' \
+      "${src_dir}/bazel-bin/${ack_rel}/kernel_aarch64/.config" \
+      "${src_dir}/bazel-bin/${ack_rel}/kernel_aarch64_config/.config"
+    find "${src_dir}/out/cache" "${src_dir}/out/bazel" -path "*/${ack_rel}/.config" 2>/dev/null | sort || true
+  )
+  for cand in \
+    "${KERNEL_OUT}/.config" \
+    "${src_dir}/bazel-bin/private/devices/google/${KLEAF_TARGET}/${KLEAF_TARGET}/kernel/.config"; do
+    if [[ -f "${cand}" ]]; then
+      dev_cfg="${cand}"
+      break
+    fi
+  done
+
+  [[ -n "${gki_cfg}" ]] && cp "${gki_cfg}" "${KERNEL_OUT}/gki.config"
+  [[ -n "${dev_cfg}" ]] && cp "${dev_cfg}" "${KERNEL_OUT}/device.config"
+
+  local resolved_cfg="${gki_cfg:-${dev_cfg}}"
+  if [[ -n "${resolved_cfg}" ]]; then
+    cp "${resolved_cfg}" "${KERNEL_OUT}/kernel.config"
+    echo "--- Saved resolved kernel config: ${KERNEL_OUT}/kernel.config (from ${resolved_cfg}) ---"
+
+    local check_cfg="${CHECK_CONFIG_SH:-/opt/headless-phone/check-config.sh}"
+    if [[ -x "${check_cfg}" ]]; then
+      echo "--- Running Docker check-config.sh ---"
+      "${check_cfg}" "${KERNEL_OUT}/kernel.config" > "${KERNEL_OUT}/check-config.txt" 2>&1 || true
+      cat "${KERNEL_OUT}/check-config.txt"
+    fi
+  else
+    echo "WARN: resolved .config not found in dist or bazel-bin" >&2
+  fi
+
+  local scratch_kb
+  scratch_kb="$(du -sk "${BUILD_WORKDIR}" 2>/dev/null | awk '{print $1}' || echo 0)"
+  local common_sha=""
+  if [[ -d "${ack_dir}/.git" || -f "${ack_dir}/.git" ]]; then
+    common_sha="$(git -C "${ack_dir}" rev-parse HEAD)"
+  fi
+  cat > "${KERNEL_OUT}/build-info.txt" <<EOF
+DEVICE=${DEVICE}
+KERNEL_BACKEND=${KERNEL_BACKEND}
 KLEAF_TARGET=${KLEAF_TARGET}
 BUILD_MODE=${BUILD_MODE}
 LTO_MODE=${LTO_MODE}
 KERNEL_PIXEL_SHA=$(git rev-parse HEAD)
-KERNEL_COMMON_SHA=$(git -C common/ack rev-parse HEAD)
-MODULE_COUNT=${TOTAL_KO}
-SCRATCH_MIB=$((SCRATCH_KB / 1024))
+KERNEL_COMMON_SHA=${common_sha}
+MODULE_COUNT=${total_ko}
+SCRATCH_MIB=$((scratch_kb / 1024))
 EOF
 
-echo "=== Kernel build complete ==="
-cat "${KERNEL_OUT}/build-info.txt"
+  echo "=== Kernel build complete ==="
+  cat "${KERNEL_OUT}/build-info.txt"
+}
+
+case "${KERNEL_BACKEND}" in
+  grapheneos-6.1)
+    build_kleaf_grapheneos \
+      "${GRAPHENEOS_KERNEL_6_1_REPO}" \
+      "${GRAPHENEOS_KERNEL_6_1_BRANCH}" \
+      "${GRAPHENEOS_KERNEL_6_1_COMMIT:-}" \
+      "kernel_pixel_6.1" \
+      "submodule-ack" \
+      "common/ack"
+    ;;
+  grapheneos-6.18)
+    build_kleaf_grapheneos \
+      "${GRAPHENEOS_KERNEL_6_18_REPO:-}" \
+      "${GRAPHENEOS_KERNEL_6_18_BRANCH:-}" \
+      "${GRAPHENEOS_KERNEL_6_18_COMMIT:-}" \
+      "kernel_pixel_6.18" \
+      "sync-script" \
+      "common"
+    ;;
+  mainline)
+    build_mainline
+    ;;
+  *)
+    echo "ERROR: unsupported KERNEL_BACKEND='${KERNEL_BACKEND}' (expected grapheneos-6.1, grapheneos-6.18, or mainline)" >&2
+    exit 1
+    ;;
+esac

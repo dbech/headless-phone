@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-"""Pixel 6 / 6 Pro (GS101) unified bare-metal hardware status dashboard CLI.
+"""Headless-phone unified bare-metal hardware status dashboard CLI.
 
-Audits every onboard hardware subsystem (compute, media codecs, cameras,
-wireless radios, audio/haptics, AoC sensors, optics, wireless power, and I/O)
-using lightweight kernel/sysfs/devnode probes without disturbing active workloads.
+Audits onboard hardware subsystems using lightweight kernel/sysfs/devnode probes
+without disturbing active workloads. On GS101 (Pixel 6 / 6 Pro) emits the full
+22-subsystem GS101 hardware matrix; on other SoCs (e.g. Qualcomm SM8150 Pixel 4,
+Tensor G5 Laguna Pixel 10) emits portable Linux subsystem checks driven by
+`/etc/headless-phone/device.conf`.
 
 License: AGPL-3.0-only
 """
@@ -25,6 +27,23 @@ def _read_text(path: pathlib.Path) -> str | None:
         return None
 
 
+def _read_device_conf(root: pathlib.Path) -> dict[str, str]:
+    info: dict[str, str] = {}
+    conf = root / "etc" / "headless-phone" / "device.conf"
+    if conf.is_file():
+        for line in conf.read_text(encoding="utf-8", errors="replace").splitlines():
+            s = line.strip()
+            if not s or s.startswith("#") or "=" not in s:
+                continue
+            k, v = s.split("=", 1)
+            info[k.strip()] = v.strip().strip('"').strip("'")
+    if "DEVICE_CODENAME" not in info:
+        dev_name = _read_text(root / "etc" / "headless-phone" / "device")
+        if dev_name:
+            info["DEVICE_CODENAME"] = dev_name
+    return info
+
+
 def _find_input_by_name(substr: str, input_sysfs: pathlib.Path) -> str | None:
     if not input_sysfs.is_dir():
         return None
@@ -36,14 +55,24 @@ def _find_input_by_name(substr: str, input_sysfs: pathlib.Path) -> str | None:
     return None
 
 
+def _find_input_by_any_name(substrs: tuple[str, ...], input_sysfs: pathlib.Path) -> tuple[str | None, str | None]:
+    if not input_sysfs.is_dir():
+        return None, None
+    needles = tuple(s.upper() for s in substrs)
+    for entry in sorted(input_sysfs.glob("event*")):
+        name = _read_text(entry / "device" / "name")
+        if name and any(n in name.upper() for n in needles):
+            return f"/dev/input/{entry.name}", name
+    return None, None
+
+
 def _has_net_iface(prefix_list: tuple[str, ...], net_sysfs: pathlib.Path) -> list[str]:
     if not net_sysfs.is_dir():
         return []
     return sorted(e.name for e in net_sysfs.iterdir() if e.name.startswith(prefix_list))
 
 
-def collect_hardware_status(root: pathlib.Path = pathlib.Path("/")) -> dict[str, Any]:
-    """Collect non-invasive readiness status across all Pixel 6 / 6 Pro subsystems."""
+def _collect_gs101_status(root: pathlib.Path, dev_info: dict[str, str]) -> dict[str, Any]:
     dev = root / "dev"
     sysfs = root / "sys"
     proc = root / "proc"
@@ -172,8 +201,130 @@ def collect_hardware_status(root: pathlib.Path = pathlib.Path("/")) -> dict[str,
     }
 
 
+def _collect_generic_status(root: pathlib.Path, dev_info: dict[str, str]) -> dict[str, Any]:
+    dev = root / "dev"
+    sysfs = root / "sys"
+    proc = root / "proc"
+
+    wifi_ifaces = _has_net_iface(("wlan", "wlp"), sysfs / "class" / "net")
+    eth_ifaces = _has_net_iface(("eth", "enx", "enp"), sysfs / "class" / "net")
+    bt_hci = sorted(e.name for e in (sysfs / "class" / "bluetooth").iterdir()) if (sysfs / "class" / "bluetooth").is_dir() else []
+
+    drm_cards = sorted(p.name for p in (dev / "dri").glob("card*")) if (dev / "dri").is_dir() else []
+    drm_renders = sorted(p.name for p in (dev / "dri").glob("renderD*")) if (dev / "dri").is_dir() else []
+
+    v4l2_nodes: list[str] = []
+    v4l2_sysfs = sysfs / "class" / "video4linux"
+    if v4l2_sysfs.is_dir():
+        for entry in sorted(v4l2_sysfs.glob("video*")):
+            vname = _read_text(entry / "name")
+            v4l2_nodes.append(f"{entry.name}({vname})" if vname else entry.name)
+
+    asound_text = _read_text(proc / "asound" / "cards") or ""
+    alsa_ok = bool(asound_text) and "no soundcards" not in asound_text.lower()
+
+    udc_names = sorted(e.name for e in (sysfs / "class" / "udc").iterdir()) if (sysfs / "class" / "udc").is_dir() else []
+    typec_ports = sorted(e.name for e in (sysfs / "class" / "typec").glob("port*")) if (sysfs / "class" / "typec").is_dir() else []
+
+    bat_detail = "no battery power_supply"
+    bat_ok = False
+    ps_sysfs = sysfs / "class" / "power_supply"
+    if ps_sysfs.is_dir():
+        for ps in sorted(ps_sysfs.iterdir()):
+            ptype = _read_text(ps / "type")
+            if ptype == "Battery" or ps.name == "battery":
+                cap = _read_text(ps / "capacity")
+                status = _read_text(ps / "status")
+                bat_ok = True
+                bat_detail = f"{ps.name} ({cap or '?'}%, {status or 'unknown'})"
+                break
+
+    vib_present = (sysfs / "class" / "leds" / "vibrator" / "activate").exists() or (
+        sysfs / "class" / "leds" / "vibrator" / "trigger"
+    ).exists()
+    btn_path, btn_name = _find_input_by_any_name(
+        ("gpio_keys", "gpio-keys", "pm8941_pwrkey", "pon", "volume", "pwrkey"),
+        sysfs / "class" / "input",
+    )
+
+    subsystems: dict[str, dict[str, Any]] = {
+        "kvm": {
+            "ready": (dev / "kvm").exists(),
+            "detail": "/dev/kvm (ARM64 EL2 hypervisor)",
+        },
+        "hwrng": {
+            "ready": (dev / "hwrng").exists(),
+            "detail": "/dev/hwrng",
+        },
+        "wifi": {
+            "ready": bool(wifi_ifaces),
+            "detail": ", ".join(wifi_ifaces) if wifi_ifaces else "no wlan interface",
+        },
+        "ethernet": {
+            "ready": bool(eth_ifaces),
+            "detail": ", ".join(eth_ifaces) if eth_ifaces else "no wired NIC attached",
+        },
+        "bluetooth": {
+            "ready": bool(bt_hci),
+            "detail": ", ".join(bt_hci) if bt_hci else "no HCI adapter active",
+        },
+        "drm_gpu": {
+            "ready": bool(drm_renders or drm_cards),
+            "detail": ", ".join(drm_renders + drm_cards) if (drm_renders or drm_cards) else "no /dev/dri nodes",
+        },
+        "v4l2_media": {
+            "ready": bool(v4l2_nodes),
+            "detail": ", ".join(v4l2_nodes[:6]) + (" ..." if len(v4l2_nodes) > 6 else "")
+            if v4l2_nodes
+            else "no /dev/video* nodes",
+        },
+        "audio": {
+            "ready": alsa_ok,
+            "detail": asound_text.splitlines()[0].strip() if alsa_ok else "no ALSA soundcards",
+        },
+        "usb_typec": {
+            "ready": bool(udc_names or typec_ports),
+            "detail": f"udc={','.join(udc_names) or 'none'} typec={','.join(typec_ports) or 'none'}",
+        },
+        "battery": {
+            "ready": bat_ok,
+            "detail": bat_detail,
+        },
+        "haptics": {
+            "ready": vib_present,
+            "detail": "/sys/class/leds/vibrator" if vib_present else "no vibrator sysfs node",
+        },
+        "buttons": {
+            "ready": btn_path is not None,
+            "detail": f"{btn_name} ({btn_path})" if btn_path else "no power/volume key input node",
+        },
+    }
+
+    ready_count = sum(1 for item in subsystems.values() if item["ready"])
+    return {
+        "device": {
+            "codename": dev_info.get("DEVICE_CODENAME", "unknown"),
+            "name": dev_info.get("DEVICE_NAME", dev_info.get("DEVICE_CODENAME", "Unknown")),
+            "soc": dev_info.get("DEVICE_SOC", "unknown"),
+            "kernel_backend": dev_info.get("KERNEL_BACKEND", "unknown"),
+        },
+        "ready_count": ready_count,
+        "total_count": len(subsystems),
+        "subsystems": subsystems,
+    }
+
+
+def collect_hardware_status(root: pathlib.Path = pathlib.Path("/")) -> dict[str, Any]:
+    """Collect non-invasive readiness status across hardware subsystems for the current device."""
+    dev_info = _read_device_conf(root)
+    soc = dev_info.get("DEVICE_SOC", "").lower()
+    if not soc or soc == "gs101":
+        return _collect_gs101_status(root, dev_info)
+    return _collect_generic_status(root, dev_info)
+
+
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Pixel 6 / 6 Pro unified hardware status dashboard")
+    parser = argparse.ArgumentParser(description="Headless-phone unified hardware status dashboard")
     parser.add_argument("--json", action="store_true", help="Emit JSON output")
     args = parser.parse_args(argv)
 
@@ -182,7 +333,12 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(report, indent=2))
         return 0
 
-    print(f"Headless Phone Hardware Status: {report['ready_count']}/{report['total_count']} subsystems ready\n")
+    dev_meta = report.get("device")
+    if isinstance(dev_meta, dict):
+        dev_label = f"{dev_meta.get('name', 'Headless Phone')} ({dev_meta.get('soc', 'unknown')})"
+        print(f"Headless Phone Hardware Status [{dev_label}]: {report['ready_count']}/{report['total_count']} subsystems ready\n")
+    else:
+        print(f"Headless Phone Hardware Status: {report['ready_count']}/{report['total_count']} subsystems ready\n")
     for name, info in report["subsystems"].items():
         badge = "[ OK ]" if info["ready"] else "[ -- ]"
         print(f"  {badge} {name:16s} {info['detail']}")

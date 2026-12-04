@@ -1,21 +1,106 @@
 #!/usr/bin/env python3
-"""Phase 0 hardware triage & baseline capture tool for headless-phone.
+"""Phase 0 hardware triage, non-destructive capture, and profile draft kit for headless-phone.
 
 Auto-discovers adb and fastboot (PATH or Android SDK), inspects any connected
-device(s), prints unlock/slot/firmware status, and optionally saves a full
-baseline snapshot (getvar all / getprop) under build/triage/<serial>/.
+device(s), parses stock Android boot images (Header v0-v4, init_boot,
+vendor_boot, vendor_kernel_boot, dtbo, including Google/GrapheneOS factory zips),
+and optionally saves full read-only snapshots + a draft `device.env.draft`
+under `build/triage/<id>/` without modifying the device.
 """
 
 from __future__ import annotations
 
 import argparse
+import io
+import json
 import os
 import platform
+import re
 import shutil
+import struct
 import subprocess
 import sys
+import tempfile
+import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any, BinaryIO
+
+BOOT_MAGIC = b"ANDROID!"
+VENDOR_BOOT_MAGIC = b"VNDRBOOT"
+DTBO_MAGIC = 0xD7B7AB1E
+AVB_MAGIC = b"AVB0"
+BOOT_V3_PAGESIZE = 4096
+VENDOR_RAMDISK_NAME_SIZE = 32
+VENDOR_RAMDISK_BOARD_ID_WORDS = 16
+VENDOR_RAMDISK_TYPES = {
+    0: "none",
+    1: "platform",
+    2: "recovery",
+    3: "dlkm",
+}
+
+BOOT_IMAGE_FILENAMES = (
+    "boot.img",
+    "init_boot.img",
+    "vendor_boot.img",
+    "vendor_kernel_boot.img",
+    "dtbo.img",
+    "vbmeta.img",
+)
+
+TWO_PART_FASTBOOT_RE = re.compile(
+    r"^(partition-size|partition-type|has-slot|slot-successful|slot-unbootable|"
+    r"slot-retry-count|is-logical|logical-block-size|erase-block-size):([^:]+):(.*)$",
+    re.IGNORECASE,
+)
+
+# Read-only ADB shell probes for --capture-profile (all tolerate SELinux EACCES gracefully).
+ADB_CAPTURE_PROBES: tuple[tuple[str, str], ...] = (
+    ("proc-cmdline.txt", "cat /proc/cmdline 2>&1 || true"),
+    ("proc-bootconfig.txt", "cat /proc/bootconfig 2>&1 || true"),
+    ("proc-version.txt", "cat /proc/version 2>&1 || true"),
+    ("proc-modules.txt", "cat /proc/modules 2>&1 || lsmod 2>&1 || true"),
+    ("proc-asound-cards.txt", "cat /proc/asound/cards 2>&1 || true"),
+    (
+        "block-devices.txt",
+        "ls -la /dev/block/by-name /dev/block/bootdevice/by-name 2>&1 || true; "
+        "echo '--- sys/class/block ---'; "
+        "for u in /sys/class/block/*/uevent; do "
+        "  [ -r \"$u\" ] || continue; "
+        "  printf '=== %s ===\\n' \"$u\"; cat \"$u\" 2>/dev/null || true; "
+        "done",
+    ),
+    (
+        "sysfs-classes.txt",
+        "for cls in udc typec power_supply drm video4linux net bluetooth; do "
+        "  printf '=== /sys/class/%s ===\\n' \"$cls\"; "
+        "  ls -la \"/sys/class/$cls\" 2>&1 || true; "
+        "done; "
+        "echo '=== power_supply knobs ==='; "
+        "for p in /sys/class/power_supply/* /sys/devices/platform/google,charger; do "
+        "  [ -d \"$p\" ] || continue; "
+        "  printf '--- %s ---\\n' \"$p\"; "
+        "  ls \"$p\" 2>/dev/null | grep -E 'charge|current|voltage|suspend|status|capacity|type' || true; "
+        "done; "
+        "echo '=== video4linux names ==='; "
+        "for v in /sys/class/video4linux/video*/name; do "
+        "  [ -r \"$v\" ] || continue; "
+        "  printf '%s: %s\\n' \"$v\" \"$(cat \"$v\" 2>/dev/null || true)\"; "
+        "done",
+    ),
+    (
+        "vendor-modules.txt",
+        "for d in /vendor/lib/modules /vendor_dlkm/lib/modules /system/lib/modules /system_dlkm/lib/modules; do "
+        "  printf '=== %s ===\\n' \"$d\"; "
+        "  ls -la \"$d\" 2>&1 || true; "
+        "  for f in \"$d\"/modules.load*; do "
+        "    [ -r \"$f\" ] || continue; "
+        "    printf '--- %s ---\\n' \"$f\"; cat \"$f\" 2>/dev/null || true; "
+        "  done; "
+        "done",
+    ),
+)
 
 
 def find_platform_tool(name: str) -> str | None:
@@ -55,6 +140,549 @@ def run(cmd: list[str], timeout: int = 15) -> subprocess.CompletedProcess[str]:
     )
 
 
+def _cstr(raw: bytes) -> str:
+    return raw.split(b"\x00", 1)[0].decode("utf-8", errors="replace")
+
+
+def _read_exact(fp: BinaryIO, n: int, name: str) -> bytes:
+    buf = fp.read(n)
+    if len(buf) != n:
+        raise ValueError(f"{name or 'image'}: truncated header (wanted {n} bytes, got {len(buf)})")
+    return buf
+
+
+def _validate_page_size(page_size: int, name: str) -> int:
+    if page_size < 512 or page_size > 65536 or (page_size & (page_size - 1)) != 0:
+        raise ValueError(f"{name or 'image'}: invalid page_size={page_size}")
+    return page_size
+
+
+def _num_pages(size: int, page_size: int) -> int:
+    if size <= 0 or page_size <= 0:
+        return 0
+    return (size + page_size - 1) // page_size
+
+
+def _decode_os_version_patch_level(val: int) -> tuple[str, str]:
+    os_ver = val >> 11
+    patch = val & 0x7FF
+    a = (os_ver >> 14) & 0x7F
+    b = (os_ver >> 7) & 0x7F
+    c = os_ver & 0x7F
+    year = ((patch >> 4) & 0x7F) + 2000
+    month = patch & 0x0F
+    os_str = f"{a}.{b}.{c}" if os_ver else ""
+    patch_str = f"{year:04d}-{month:02d}" if patch else ""
+    return os_str, patch_str
+
+
+def detect_compression(magic: bytes) -> str:
+    if len(magic) < 2:
+        return "none"
+    if magic[:4] in (b"\x02\x21\x4c\x18", b"\x04\x22\x4d\x18"):
+        return "lz4"
+    if magic[:2] == b"\x1f\x8b":
+        return "gzip"
+    if magic[:4] == b"\x28\xb5\x2f\xfd":
+        return "zstd"
+    if magic[:6] == b"\xfd7zXZ\x00":
+        return "xz"
+    if magic[:4] == b"0707":
+        return "raw-cpio"
+    if magic[:4] == b"\xd0\x0d\xfe\xed":
+        return "dtb"
+    return "unknown"
+
+
+def _peek_magic(fp: BinaryIO, offset: int, size: int, total_size: int) -> bytes:
+    if size <= 0 or offset < 0 or offset >= total_size:
+        return b""
+    fp.seek(offset)
+    return fp.read(min(8, size, total_size - offset))
+
+
+def parse_boot_image_stream(fp: BinaryIO, name: str = "") -> dict[str, Any]:
+    """Parse Android boot/init_boot (v0-v4), vendor_boot/vendor_kernel_boot (v3-v4), dtbo, or vbmeta."""
+    label = name or "image"
+    fp.seek(0, io.SEEK_END)
+    total_size = fp.tell()
+    fp.seek(0)
+    magic8 = fp.read(8)
+
+    if len(magic8) < 4:
+        raise ValueError(f"{label}: file too short ({total_size} bytes)")
+
+    if magic8 == BOOT_MAGIC:
+        hdr_words = struct.unpack("<9I", _read_exact(fp, 36, label))
+        header_version = hdr_words[8]
+        if header_version > 4:
+            raise ValueError(f"{label}: unsupported ANDROID! header_version={header_version}")
+
+        result: dict[str, Any] = {
+            "format": "boot",
+            "magic": "ANDROID!",
+            "header_version": header_version,
+            "file_size": total_size,
+        }
+        if header_version < 3:
+            (
+                kernel_size,
+                kernel_addr,
+                ramdisk_size,
+                ramdisk_addr,
+                second_size,
+                second_addr,
+                tags_addr,
+                page_size,
+                _,
+            ) = hdr_words
+            _validate_page_size(page_size, label)
+            min_hdr_size = 1632 if header_version == 0 else (1648 if header_version == 1 else 1660)
+            if page_size < min_hdr_size:
+                raise ValueError(
+                    f"{label}: page_size={page_size} smaller than ANDROID! v{header_version} header ({min_hdr_size} bytes)"
+                )
+            os_val = struct.unpack("<I", _read_exact(fp, 4, label))[0]
+            product_name = _cstr(_read_exact(fp, 16, label))
+            cmdline = _cstr(_read_exact(fp, 512, label))
+            _read_exact(fp, 32, label)  # id/sha
+            extra_cmdline = _cstr(_read_exact(fp, 1024, label))
+            raw_cmdline = cmdline + extra_cmdline
+            full_cmdline = raw_cmdline.strip()
+            rec_dtbo_size = 0
+            rec_dtbo_offset = 0
+            header_size = 0
+            dtb_size = 0
+            dtb_addr = 0
+            if header_version in (1, 2):
+                rec_dtbo_size, rec_dtbo_offset, header_size = struct.unpack("<IQI", _read_exact(fp, 16, label))
+            if header_version == 2:
+                dtb_size, dtb_addr = struct.unpack("<IQ", _read_exact(fp, 12, label))
+            if header_version == 1 and header_size != 1648:
+                raise ValueError(f"{label}: invalid ANDROID! v1 header_size={header_size} (expected 1648)")
+            if header_version == 2 and header_size != 1660:
+                raise ValueError(f"{label}: invalid ANDROID! v2 header_size={header_size} (expected 1660)")
+
+            os_ver, os_patch = _decode_os_version_patch_level(os_val)
+            k_off = page_size
+            k_pages = _num_pages(kernel_size, page_size)
+            r_off = page_size * (1 + k_pages)
+            r_pages = _num_pages(ramdisk_size, page_size)
+            s_off = page_size * (1 + k_pages + r_pages)
+            s_pages = _num_pages(second_size, page_size)
+            expected_rdtbo_off = page_size * (1 + k_pages + r_pages + s_pages)
+            rdtbo_pages = _num_pages(rec_dtbo_size, page_size)
+            dtb_off = page_size * (1 + k_pages + r_pages + s_pages + rdtbo_pages)
+
+            min_size = max(header_size, page_size)
+            if kernel_size > 0:
+                min_size = max(min_size, k_off + kernel_size)
+            if ramdisk_size > 0:
+                min_size = max(min_size, r_off + ramdisk_size)
+            if second_size > 0:
+                min_size = max(min_size, s_off + second_size)
+            if rec_dtbo_size > 0:
+                if rec_dtbo_offset != expected_rdtbo_off:
+                    raise ValueError(
+                        f"{label}: recovery_dtbo_offset={rec_dtbo_offset} does not match AOSP section layout (expected {expected_rdtbo_off})"
+                    )
+                min_size = max(min_size, rec_dtbo_offset + rec_dtbo_size)
+            if dtb_size > 0:
+                min_size = max(min_size, dtb_off + dtb_size)
+            if total_size < min_size:
+                raise ValueError(
+                    f"{label}: truncated ANDROID! v{header_version} image (size={total_size}, need>={min_size})"
+                )
+
+            result.update(
+                {
+                    "page_size": page_size,
+                    "header_size": header_size,
+                    "kernel_size": kernel_size,
+                    "ramdisk_size": ramdisk_size,
+                    "second_size": second_size,
+                    "recovery_dtbo_size": rec_dtbo_size,
+                    "recovery_dtbo_offset": rec_dtbo_offset,
+                    "dtb_size": dtb_size,
+                    "kernel_addr": kernel_addr,
+                    "ramdisk_addr": ramdisk_addr,
+                    "second_addr": second_addr,
+                    "tags_addr": tags_addr,
+                    "dtb_addr": dtb_addr,
+                    "os_version": os_ver,
+                    "os_patch_level": os_patch,
+                    "product_name": product_name,
+                    "cmdline": full_cmdline,
+                    "raw_cmdline": raw_cmdline,
+                    "kernel_compression": detect_compression(_peek_magic(fp, k_off, kernel_size, total_size)),
+                    "ramdisk_compression": detect_compression(_peek_magic(fp, r_off, ramdisk_size, total_size)),
+                }
+            )
+            return result
+
+        # Header v3 / v4
+        kernel_size = hdr_words[0]
+        ramdisk_size = hdr_words[1]
+        os_val = hdr_words[2]
+        header_size = hdr_words[3]
+        expected_hdr_size = 1580 if header_version == 3 else 1584
+        if header_size != expected_hdr_size:
+            raise ValueError(
+                f"{label}: invalid ANDROID! v{header_version} header_size={header_size} (expected {expected_hdr_size})"
+            )
+        cmdline = _cstr(_read_exact(fp, 1536, label))
+        sig_size = struct.unpack("<I", _read_exact(fp, 4, label))[0] if header_version >= 4 else 0
+        os_ver, os_patch = _decode_os_version_patch_level(os_val)
+        page_size = BOOT_V3_PAGESIZE
+        k_off = page_size
+        k_pages = _num_pages(kernel_size, page_size)
+        r_off = page_size * (1 + k_pages)
+        r_pages = _num_pages(ramdisk_size, page_size)
+        sig_off = page_size * (1 + k_pages + r_pages)
+        min_size = max(header_size, 1580)
+        if kernel_size > 0:
+            min_size = max(min_size, k_off + kernel_size)
+        if ramdisk_size > 0:
+            min_size = max(min_size, r_off + ramdisk_size)
+        if sig_size > 0:
+            min_size = max(min_size, sig_off + sig_size)
+        if total_size < min_size:
+            raise ValueError(
+                f"{label}: truncated ANDROID! v{header_version} image (size={total_size}, need>={min_size})"
+            )
+
+        result.update(
+            {
+                "page_size": page_size,
+                "header_size": header_size,
+                "kernel_size": kernel_size,
+                "ramdisk_size": ramdisk_size,
+                "boot_signature_size": sig_size,
+                "os_version": os_ver,
+                "os_patch_level": os_patch,
+                "cmdline": cmdline.strip(),
+                "raw_cmdline": cmdline,
+                "kernel_compression": detect_compression(_peek_magic(fp, k_off, kernel_size, total_size)),
+                "ramdisk_compression": detect_compression(_peek_magic(fp, r_off, ramdisk_size, total_size)),
+            }
+        )
+        return result
+
+    if magic8 == VENDOR_BOOT_MAGIC:
+        (
+            header_version,
+            page_size,
+            kernel_addr,
+            ramdisk_addr,
+            vendor_ramdisk_size,
+        ) = struct.unpack("<5I", _read_exact(fp, 20, label))
+        if header_version not in (3, 4):
+            raise ValueError(f"{label}: unsupported VNDRBOOT header_version={header_version}")
+        _validate_page_size(page_size, label)
+        cmdline = _cstr(_read_exact(fp, 2048, label))
+        tags_addr = struct.unpack("<I", _read_exact(fp, 4, label))[0]
+        product_name = _cstr(_read_exact(fp, 16, label))
+        header_size, dtb_size, dtb_addr = struct.unpack("<IIQ", _read_exact(fp, 16, label))
+        expected_vhdr_size = 2112 if header_version == 3 else 2128
+        if header_size != expected_vhdr_size:
+            raise ValueError(
+                f"{label}: invalid VNDRBOOT v{header_version} header_size={header_size} (expected {expected_vhdr_size})"
+            )
+
+        hdr_pages = _num_pages(header_size, page_size)
+        rd_pages = _num_pages(vendor_ramdisk_size, page_size)
+        dtb_pages = _num_pages(dtb_size, page_size)
+        rd_base = page_size * hdr_pages
+        dtb_off = page_size * (hdr_pages + rd_pages)
+
+        min_size = header_size
+        if vendor_ramdisk_size > 0:
+            min_size = max(min_size, rd_base + vendor_ramdisk_size)
+        if dtb_size > 0:
+            min_size = max(min_size, dtb_off + dtb_size)
+
+        table_entries: list[dict[str, Any]] = []
+        bootconfig_text = ""
+        bootconfig_size = 0
+        if header_version >= 4:
+            table_size, entry_num, entry_size, bootconfig_size = struct.unpack("<4I", _read_exact(fp, 16, label))
+            table_pages = _num_pages(table_size, page_size)
+            table_off = page_size * (hdr_pages + rd_pages + dtb_pages)
+            min_entry = 12 + VENDOR_RAMDISK_NAME_SIZE + 4 * VENDOR_RAMDISK_BOARD_ID_WORDS
+            if entry_num > 256:
+                raise ValueError(f"{label}: excessive vendor_ramdisk_table_entry_num={entry_num}")
+            if entry_num > 0 and (entry_size < min_entry or entry_num * entry_size > table_size):
+                raise ValueError(
+                    f"{label}: invalid vendor ramdisk table geometry (num={entry_num}, entry_size={entry_size}, table_size={table_size})"
+                )
+            if table_size > 0:
+                min_size = max(min_size, table_off + table_size)
+            bc_off = page_size * (hdr_pages + rd_pages + dtb_pages + table_pages)
+            if bootconfig_size > 1024 * 1024:
+                raise ValueError(f"{label}: excessive bootconfig_size={bootconfig_size}")
+            if bootconfig_size > 0:
+                min_size = max(min_size, bc_off + bootconfig_size)
+            if total_size < min_size:
+                raise ValueError(
+                    f"{label}: truncated VNDRBOOT v{header_version} image (size={total_size}, need>={min_size})"
+                )
+
+            for idx in range(entry_num):
+                e_off = table_off + idx * entry_size
+                fp.seek(e_off)
+                r_size, r_off, r_type = struct.unpack("<3I", _read_exact(fp, 12, label))
+                r_name = _cstr(_read_exact(fp, VENDOR_RAMDISK_NAME_SIZE, label))
+                if r_off + r_size > vendor_ramdisk_size:
+                    raise ValueError(
+                        f"{label}: vendor ramdisk entry {idx} out of bounds ({r_off}+{r_size} > {vendor_ramdisk_size})"
+                    )
+                comp = detect_compression(_peek_magic(fp, rd_base + r_off, r_size, total_size))
+                table_entries.append(
+                    {
+                        "index": idx,
+                        "size": r_size,
+                        "offset": r_off,
+                        "type": r_type,
+                        "type_name": VENDOR_RAMDISK_TYPES.get(r_type, f"type_{r_type}"),
+                        "name": r_name,
+                        "compression": comp,
+                    }
+                )
+            if bootconfig_size > 0:
+                fp.seek(bc_off)
+                bootconfig_text = (
+                    _read_exact(fp, bootconfig_size, label).rstrip(b"\x00").decode("utf-8", errors="replace").strip()
+                )
+        else:
+            if total_size < min_size:
+                raise ValueError(
+                    f"{label}: truncated VNDRBOOT v{header_version} image (size={total_size}, need>={min_size})"
+                )
+
+        rd_comp = (
+            table_entries[0]["compression"]
+            if table_entries
+            else detect_compression(_peek_magic(fp, rd_base, vendor_ramdisk_size, total_size))
+        )
+        return {
+            "format": "vendor_boot",
+            "magic": "VNDRBOOT",
+            "header_version": header_version,
+            "file_size": total_size,
+            "page_size": page_size,
+            "header_size": header_size,
+            "kernel_addr": kernel_addr,
+            "ramdisk_addr": ramdisk_addr,
+            "tags_addr": tags_addr,
+            "dtb_addr": dtb_addr,
+            "dtb_size": dtb_size,
+            "vendor_ramdisk_size": vendor_ramdisk_size,
+            "ramdisk_compression": rd_comp,
+            "product_name": product_name,
+            "cmdline": cmdline.strip(),
+            "ramdisk_table": table_entries,
+            "bootconfig_size": bootconfig_size,
+            "bootconfig": bootconfig_text,
+        }
+
+    if struct.unpack(">I", magic8[:4])[0] == DTBO_MAGIC:
+        if total_size < 32:
+            raise ValueError(f"{label}: truncated DTBO header ({total_size} bytes)")
+        fp.seek(0)
+        magic_be, dtbo_total, hdr_sz, entry_sz, entry_cnt, entries_off, page_sz, ver = struct.unpack(
+            ">8I", _read_exact(fp, 32, label)
+        )
+        if hdr_sz < 32 or dtbo_total < hdr_sz or total_size < dtbo_total:
+            raise ValueError(
+                f"{label}: invalid/truncated DTBO image (total_size={total_size}, dtbo_total={dtbo_total}, hdr_sz={hdr_sz})"
+            )
+        if entry_cnt > 4096:
+            raise ValueError(f"{label}: excessive DTBO entry_count={entry_cnt}")
+        if entry_cnt > 0 and (entry_sz < 32 or entries_off < hdr_sz or entries_off + entry_cnt * entry_sz > dtbo_total):
+            raise ValueError(
+                f"{label}: invalid DTBO table bounds (entries_off={entries_off}, count={entry_cnt}, entry_sz={entry_sz}, total={dtbo_total})"
+            )
+        min_payload_off = entries_off + entry_cnt * entry_sz
+        for idx in range(entry_cnt):
+            fp.seek(entries_off + idx * entry_sz)
+            dt_size, dt_offset = struct.unpack(">2I", _read_exact(fp, 8, label))
+            if dt_size == 0 or dt_offset < min_payload_off or dt_offset + dt_size > dtbo_total or dt_offset + dt_size > total_size:
+                raise ValueError(
+                    f"{label}: DTBO entry {idx} payload out of bounds (offset={dt_offset}, size={dt_size}, total={dtbo_total}, file={total_size})"
+                )
+        return {
+            "format": "dtbo",
+            "magic": f"0x{magic_be:08x}",
+            "version": ver,
+            "file_size": total_size,
+            "table_total_size": dtbo_total,
+            "header_size": hdr_sz,
+            "entry_size": entry_sz,
+            "entry_count": entry_cnt,
+            "entries_offset": entries_off,
+            "page_size": page_sz,
+        }
+
+    if magic8[:4] == AVB_MAGIC:
+        # Per AOSP libavb/avb_vbmeta_image.h: AvbVBMetaImageHeader is 256 bytes, big-endian.
+        if total_size < 256:
+            raise ValueError(f"{label}: truncated AVB0 vbmeta header ({total_size} bytes, need >=256)")
+        fp.seek(0)
+        avb_hdr = _read_exact(fp, 256, label)
+        (
+            _magic,
+            req_major,
+            req_minor,
+            auth_sz,
+            aux_sz,
+            algo_type,
+            hash_off,
+            hash_sz,
+            sig_off,
+            sig_sz,
+            pk_off,
+            pk_sz,
+            pkm_off,
+            pkm_sz,
+            desc_off,
+            desc_sz,
+        ) = struct.unpack_from(">4sIIQQIQQQQQQQQQQ", avb_hdr, 0)
+        if (auth_sz % 64) != 0 or (aux_sz % 64) != 0:
+            raise ValueError(f"{label}: AVB0 block sizes not 64-byte aligned (auth={auth_sz}, aux={aux_sz})")
+        need_size = 256 + auth_sz + aux_sz
+        if total_size < need_size:
+            raise ValueError(f"{label}: truncated AVB0 vbmeta image (size={total_size}, need>={need_size})")
+        if hash_off + hash_sz > auth_sz or sig_off + sig_sz > auth_sz:
+            raise ValueError(f"{label}: AVB0 auth block offsets out of bounds")
+        if pk_off + pk_sz > aux_sz or pkm_off + pkm_sz > aux_sz or desc_off + desc_sz > aux_sz:
+            raise ValueError(f"{label}: AVB0 aux block offsets out of bounds")
+        return {
+            "format": "vbmeta",
+            "magic": "AVB0",
+            "required_libavb_version": f"{req_major}.{req_minor}",
+            "algorithm_type": algo_type,
+            "auth_data_block_size": auth_sz,
+            "aux_data_block_size": aux_sz,
+            "file_size": total_size,
+        }
+
+    raise ValueError(f"{label}: unrecognized Android image magic {magic8!r}")
+
+
+def parse_boot_image_bytes(data: bytes, name: str = "") -> dict[str, Any]:
+    return parse_boot_image_stream(io.BytesIO(data), name=name)
+
+
+def _inspect_zip_archive(
+    zf: zipfile.ZipFile,
+    out: dict[str, Any],
+    hints: set[str],
+    archive_hint: str = "",
+) -> bool:
+    """Inspect boot images in zf. Returns True if this archive contributed any selected image."""
+    contributed = False
+    names = zf.namelist()
+    for member in names:
+        base = Path(member).name
+        if base in BOOT_IMAGE_FILENAMES and base not in out:
+            contributed = True
+            try:
+                with zf.open(member) as src_fp, tempfile.TemporaryFile() as spool:
+                    shutil.copyfileobj(src_fp, spool, length=1024 * 1024)
+                    spool.seek(0)
+                    out[base] = parse_boot_image_stream(spool, name=base)
+            except (ValueError, struct.error, OSError, zipfile.BadZipFile) as exc:
+                out[base] = {"format": "unknown", "error": str(exc)}
+
+    if contributed and archive_hint:
+        hints.add(archive_hint)
+
+    # Spool nested Google/GrapheneOS image-<device>-*.zip to a temp file on disk (never RAM!).
+    # Record the nested archive's codename hint ONLY when it actually contributes selected image(s).
+    for member in names:
+        base = Path(member).name
+        if base.startswith("image-") and base.endswith(".zip"):
+            m_img = re.match(r"^image-([a-z0-9_]+)-.+\.zip$", base, re.IGNORECASE)
+            nested_hint = m_img.group(1).lower() if m_img else ""
+            try:
+                with zf.open(member) as src_fp, tempfile.TemporaryFile() as nested_spool:
+                    shutil.copyfileobj(src_fp, nested_spool, length=1024 * 1024)
+                    nested_spool.seek(0)
+                    with zipfile.ZipFile(nested_spool) as nested_zf:
+                        if _inspect_zip_archive(nested_zf, out, hints, archive_hint=nested_hint):
+                            contributed = True
+            except (zipfile.BadZipFile, OSError) as exc:
+                out[base] = {"format": "unknown", "error": f"nested zip error: {exc}"}
+    return contributed
+
+
+def extract_image_product_hints(images: dict[str, Any], source_path: Path | None = None) -> set[str]:
+    """Extract normalized product/codename hints from parsed boot images and archive/dir names."""
+    hints: set[str] = set()
+    meta = images.get("_meta")
+    if isinstance(meta, dict):
+        for h in meta.get("product_hints") or []:
+            if isinstance(h, str) and h.strip():
+                hints.add(h.strip().lower())
+
+    if source_path is not None:
+        stem = source_path.name.lower()
+        for pat in (
+            r"^image-([a-z0-9_]+)-",
+            r"^([a-z0-9_]+)-(?:install|factory|ota)-",
+            r"^([a-z0-9_]+)-(?:boot|init_boot|vendor_boot|vendor_kernel_boot|dtbo)\.img$",
+            r"^phase\d+-([a-z0-9_]+)$",
+        ):
+            m = re.match(pat, stem)
+            if m:
+                hints.add(m.group(1))
+
+    for key, info in images.items():
+        if key.startswith("_") or not isinstance(info, dict):
+            continue
+        pname = str(info.get("product_name") or "").strip().lower()
+        if pname and re.fullmatch(r"[a-z0-9_-]{2,32}", pname):
+            hints.add(pname)
+        for text_key in ("cmdline", "bootconfig"):
+            txt = str(info.get(text_key) or "")
+            for m in re.finditer(r'androidboot\.hardware\s*=\s*"?([a-zA-Z0-9_-]+)"?', txt):
+                hw = m.group(1).lower()
+                if hw not in ("android", "pixel"):
+                    hints.add(hw)
+    return hints
+
+
+def inspect_image_source(path: Path) -> dict[str, Any]:
+    """Inspect a boot image file, a directory of boot images, or a factory zip (spooled on disk)."""
+    images: dict[str, Any] = {}
+    hints: set[str] = set()
+    if path.is_dir():
+        for fname in BOOT_IMAGE_FILENAMES:
+            cand = path / fname
+            if cand.is_file():
+                with cand.open("rb") as fp:
+                    try:
+                        images[fname] = parse_boot_image_stream(fp, name=fname)
+                    except (ValueError, struct.error, OSError) as exc:
+                        images[fname] = {"format": "unknown", "error": str(exc), "file_size": cand.stat().st_size}
+    elif path.is_file() and path.suffix.lower() == ".zip":
+        with zipfile.ZipFile(path) as zf:
+            _inspect_zip_archive(zf, images, hints)
+    elif path.is_file():
+        with path.open("rb") as fp:
+            try:
+                images[path.name] = parse_boot_image_stream(fp, name=path.name)
+            except (ValueError, struct.error, OSError) as exc:
+                images[path.name] = {"format": "unknown", "error": str(exc), "file_size": path.stat().st_size}
+    else:
+        raise FileNotFoundError(f"Image source not found: {path}")
+
+    all_hints = sorted(hints | extract_image_product_hints(images, source_path=path))
+    if all_hints:
+        images["_meta"] = {"source": str(path), "product_hints": all_hints}
+    return images
+
+
 def list_adb_devices(adb: str) -> list[tuple[str, str]]:
     res = run([adb, "devices", "-l"])
     devices: list[tuple[str, str]] = []
@@ -82,9 +710,7 @@ def list_fastboot_devices(fastboot: str) -> list[tuple[str, str]]:
 
 
 def parse_fastboot_getvar(output: str) -> dict[str, str]:
-    # Pixel/Android fastboot prints "(bootloader) key:value" or "(bootloader) key: value"
-    # where keys can contain colons (e.g. "partition-size:boot_a:0x4000000").
-    # Split on the LAST colon so multi-colon keys stay intact.
+    """Parse `fastboot getvar all` lines while preserving colons inside values."""
     parsed: dict[str, str] = {}
     for line in output.splitlines():
         line = line.strip()
@@ -92,21 +718,504 @@ def parse_fastboot_getvar(output: str) -> dict[str, str]:
             line = line[len("(bootloader)") :].strip()
         if not line or line.startswith("all:") or line.startswith("Finished"):
             continue
-        if ":" in line:
-            key, val = line.rsplit(":", 1)
+        m = TWO_PART_FASTBOOT_RE.match(line)
+        if m:
+            key = f"{m.group(1).lower()}:{m.group(2).strip()}"
+            parsed[key] = m.group(3).strip()
+        elif ":" in line:
+            key, val = line.split(":", 1)
             parsed[key.strip()] = val.strip()
     return parsed
 
 
-def inspect_adb_device(adb: str, serial: str, out_dir: Path | None) -> None:
+def _parse_int_size(raw: str | None) -> int | None:
+    if not raw:
+        return None
+    text = raw.strip()
+    try:
+        return int(text, 16) if text.lower().startswith("0x") else int(text, 10)
+    except ValueError:
+        if re.fullmatch(r"[0-9a-fA-F]+", text):
+            try:
+                return int(text, 16)
+            except ValueError:
+                return None
+        return None
+
+
+def classify_fastboot_layout(kv: dict[str, str]) -> dict[str, Any]:
+    """Infer boot partition layout, sizes, A/B slot scheme, and bootctrl hint from fastboot getvar all."""
+    part_sizes: dict[str, int] = {}
+    part_types: dict[str, str] = {}
+    has_slot_map: dict[str, bool] = {}
+    for k, v in kv.items():
+        if k.startswith("partition-size:"):
+            pname = k.split(":", 1)[1].strip()
+            sz = _parse_int_size(v)
+            if sz is not None:
+                part_sizes[pname] = sz
+        elif k.startswith("partition-type:"):
+            pname = k.split(":", 1)[1].strip()
+            vclean = v.strip()
+            if vclean:
+                part_types[pname] = vclean
+        elif k.startswith("has-slot:"):
+            pname = k.split(":", 1)[1].strip()
+            vlow = v.strip().lower()
+            if vlow in ("yes", "true", "1"):
+                has_slot_map[pname] = True
+            elif vlow in ("no", "false", "0"):
+                has_slot_map[pname] = False
+
+    def part_size(*candidates: str) -> int | None:
+        for cand in candidates:
+            sz = part_sizes.get(cand)
+            if sz is not None and sz > 0:
+                return sz
+        return None
+
+    def part_present(base: str) -> bool:
+        candidates = (f"{base}_a", f"{base}_b", base)
+        return (
+            any(part_sizes.get(c, 0) > 0 for c in candidates)
+            or any(c in part_types for c in candidates)
+            or has_slot_map.get(base) is True
+        )
+
+    current_slot_norm = str(kv.get("current-slot") or "").strip().lstrip("_").lower()
+    has_valid_current_slot = current_slot_norm in ("a", "b")
+    slot_count_raw = _parse_int_size(kv.get("slot-count"))
+    has_ab = bool(
+        (slot_count_raw is not None and slot_count_raw >= 2)
+        or has_valid_current_slot
+        or any(has_slot_map.values())
+        or any(p.endswith(("_a", "_b")) and sz > 0 for p, sz in part_sizes.items())
+        or any(p.endswith(("_a", "_b")) for p in part_types)
+    )
+
+    boot_sz = part_size("boot_a", "boot_b", "boot")
+    init_boot_sz = part_size("init_boot_a", "init_boot_b", "init_boot")
+    vendor_boot_sz = part_size("vendor_boot_a", "vendor_boot_b", "vendor_boot")
+    vendor_kboot_sz = part_size("vendor_kernel_boot_a", "vendor_kernel_boot_b", "vendor_kernel_boot")
+    dtbo_sz = part_size("dtbo_a", "dtbo_b", "dtbo")
+
+    has_part_table = bool(part_sizes) or bool(part_types) or bool(has_slot_map)
+    boot_present = part_present("boot")
+    init_boot_present = part_present("init_boot")
+    vendor_boot_present = part_present("vendor_boot")
+    vendor_kboot_present = part_present("vendor_kernel_boot")
+    dtbo_present = part_present("dtbo")
+    has_super = part_present("super")
+    has_devinfo = part_present("devinfo")
+    has_misc = part_present("misc")
+
+    if vendor_kboot_present and init_boot_present:
+        layout = "header-v4-5part"
+        inferred_hdr = 4
+    elif vendor_kboot_present:
+        layout = "header-v4-vendor-kernel-boot"
+        inferred_hdr = 4
+    elif init_boot_present and vendor_boot_present:
+        layout = "header-v4-init-boot"
+        inferred_hdr = 4
+    elif vendor_boot_present:
+        layout = "header-v4-classic"
+        inferred_hdr = 4
+    elif boot_present:
+        layout = "header-v2-legacy"
+        inferred_hdr = 2
+    else:
+        layout = "unknown"
+        inferred_hdr = 4
+
+    if not has_ab:
+        bootctrl_hint = "none"
+    elif has_devinfo:
+        bootctrl_hint = "devinfo (or verify gpt-ab/bcb)"
+    elif has_misc:
+        bootctrl_hint = "gpt-ab or bcb"
+    else:
+        bootctrl_hint = "gpt-ab"
+
+    return {
+        "product": kv.get("product", ""),
+        "variant": kv.get("variant", ""),
+        "hw_revision": kv.get("hw-revision", ""),
+        "bootloader": kv.get("version-bootloader", ""),
+        "baseband": kv.get("version-baseband", ""),
+        "unlocked": kv.get("unlocked", ""),
+        "secure": kv.get("secure", ""),
+        "current_slot": kv.get("current-slot", ""),
+        "slot_count": slot_count_raw or (2 if has_ab else 0),
+        "has_ab": has_ab,
+        "has_super": has_super,
+        "has_devinfo": has_devinfo,
+        "has_misc": has_misc,
+        "has_init_boot": init_boot_present if has_part_table else None,
+        "has_vendor_boot": vendor_boot_present if has_part_table else None,
+        "has_vendor_kernel_boot": vendor_kboot_present if has_part_table else None,
+        "has_dtbo": dtbo_present if has_part_table else None,
+        "layout": layout,
+        "inferred_header_version": inferred_hdr,
+        "bootctrl_hint": bootctrl_hint,
+        "partition_sizes": {
+            "boot": boot_sz,
+            "init_boot": init_boot_sz,
+            "vendor_boot": vendor_boot_sz,
+            "vendor_kernel_boot": vendor_kboot_sz,
+            "dtbo": dtbo_sz,
+            "super": part_size("super"),
+            "userdata": part_size("userdata"),
+        },
+        "all_partition_sizes": part_sizes,
+        "all_partition_types": part_types,
+        "has_slot": has_slot_map,
+    }
+
+
+def _extract_boot_device(cmdline: str, bootconfig: str, props: dict[str, str]) -> str:
+    if props.get("ro.boot.boot_devices"):
+        return props["ro.boot.boot_devices"].split(",")[0].strip()
+    for text in (bootconfig, cmdline):
+        m = re.search(r'androidboot\.boot_devices\s*=\s*"?([^\s"]+)"?', text)
+        if m:
+            return m.group(1).split(",")[0].strip()
+    return ""
+
+
+def _split_base_offset(addr: int | None, base: int) -> str:
+    if addr is None:
+        return "0x00000000"
+    if addr >= base:
+        return f"0x{addr - base:08x}"
+    return f"0x{addr:08x}"
+
+
+def _shell_quote_double(val: str) -> str:
+    return val.replace("\\", "\\\\").replace('"', '\\"').replace("$", "\\$").replace("`", "\\`")
+
+
+def _infer_device_codename(adb_info: dict[str, Any] | None, fastboot_info: dict[str, Any] | None) -> str:
+    fb_prod = (fastboot_info or {}).get("product") or ""
+    if fb_prod:
+        return str(fb_prod).strip().lower()
+    props = (adb_info or {}).get("props") or {}
+    for key in ("ro.product.device", "ro.build.product"):
+        if props.get(key):
+            return str(props[key]).strip().lower()
+    return ""
+
+
+def generate_device_env_draft(
+    *,
+    adb_info: dict[str, Any] | None = None,
+    fastboot_info: dict[str, Any] | None = None,
+    image_info: dict[str, Any] | None = None,
+) -> str:
+    """Synthesize a safe, bash-sourceable draft device.env from triage/image evidence."""
+    props = (adb_info or {}).get("props") or {}
+    fb = fastboot_info or {}
+    imgs = image_info or {}
+
+    codename = _infer_device_codename(adb_info, fastboot_info)
+    if not codename and imgs:
+        img_hints = extract_image_product_hints(imgs)
+        if len(img_hints) == 1:
+            codename = next(iter(img_hints))
+    codename = codename or "unknown"
+    model = (props.get("ro.product.model") or f"Unknown ({codename})").strip()
+    soc = (
+        props.get("ro.soc.model")
+        or props.get("ro.board.platform")
+        or props.get("ro.hardware")
+        or "unknown"
+    ).strip().lower()
+
+    boot_img: dict[str, Any] = imgs.get("boot.img") or {}
+    init_boot_img: dict[str, Any] = imgs.get("init_boot.img") or {}
+    vendor_boot_img: dict[str, Any] = imgs.get("vendor_boot.img") or {}
+    vendor_kboot_img: dict[str, Any] = imgs.get("vendor_kernel_boot.img") or {}
+    has_dtbo_img = isinstance(imgs.get("dtbo.img"), dict) and imgs["dtbo.img"].get("format") == "dtbo"
+
+    # Support renamed standalone images (e.g. flame-boot.img) by falling back to parsed image role.
+    for fname, info in imgs.items():
+        if fname.startswith("_") or not isinstance(info, dict):
+            continue
+        fmt = info.get("format")
+        if fmt == "boot":
+            if info.get("kernel_size", 0) > 0 and not boot_img:
+                boot_img = info
+            elif (
+                info.get("header_version") == 4
+                and info.get("kernel_size", 0) == 0
+                and info.get("ramdisk_size", 0) > 0
+                and not init_boot_img
+            ):
+                init_boot_img = info
+        elif fmt == "vendor_boot":
+            if "vendor_kernel_boot" in fname.lower():
+                if not vendor_kboot_img:
+                    vendor_kboot_img = info
+            elif not vendor_boot_img:
+                vendor_boot_img = info
+        elif fmt == "dtbo":
+            has_dtbo_img = True
+
+    valid_boot = boot_img if (boot_img.get("format") == "boot" and boot_img.get("kernel_size", 0) > 0) else {}
+    valid_init_boot = (
+        init_boot_img
+        if (
+            init_boot_img.get("format") == "boot"
+            and init_boot_img.get("header_version") == 4
+            and init_boot_img.get("kernel_size", 0) == 0
+            and init_boot_img.get("ramdisk_size", 0) > 0
+        )
+        else {}
+    )
+    draft_warnings: list[str] = []
+    if init_boot_img and not valid_init_boot:
+        err_detail = init_boot_img.get("error") or (
+            f"header_version={init_boot_img.get('header_version')}, "
+            f"kernel_size={init_boot_img.get('kernel_size')}, "
+            f"ramdisk_size={init_boot_img.get('ramdisk_size')}"
+        )
+        draft_warnings.append(
+            f"ignored invalid init_boot.img ({err_detail}; requires ANDROID! v4 with kernel_size=0 and ramdisk_size>0)"
+        )
+
+    valid_vkboot = vendor_kboot_img if vendor_kboot_img.get("format") == "vendor_boot" else {}
+    valid_vboot = vendor_boot_img if vendor_boot_img.get("format") == "vendor_boot" else {}
+    if valid_vkboot and (
+        not valid_vboot
+        or valid_vkboot.get("dtb_size")
+        or valid_vkboot.get("cmdline")
+        or valid_vkboot.get("bootconfig")
+    ):
+        primary_vboot = valid_vkboot
+    else:
+        primary_vboot = valid_vboot
+
+    header_ver = (
+        valid_boot.get("header_version")
+        if isinstance(valid_boot.get("header_version"), int)
+        else fb.get("inferred_header_version", 4)
+    )
+    boot_has_ramdisk = bool(valid_boot and valid_boot.get("ramdisk_size", 0) > 0)
+    if boot_has_ramdisk and (bool(valid_init_boot) or fb.get("has_init_boot") is True):
+        draft_warnings.append(
+            f"conflict: boot.img carries a ramdisk (ramdisk_size={valid_boot['ramdisk_size']}) alongside init_boot; "
+            'keeping HAS_INIT_BOOT="0" — verify partition layout before building'
+        )
+        has_init_boot = 0
+    else:
+        has_init_boot = 1 if (header_ver >= 4 and (fb.get("has_init_boot") is True or bool(valid_init_boot))) else 0
+    has_vendor_kboot = 1 if (header_ver >= 3 and (fb.get("has_vendor_kernel_boot") or bool(valid_vkboot))) else 0
+    has_vendor_boot = (
+        1
+        if (
+            header_ver >= 3
+            and (
+                fb.get("has_vendor_boot")
+                or bool(valid_vboot)
+                or (not has_vendor_kboot and fb.get("has_vendor_boot") is None)
+            )
+        )
+        else 0
+    )
+
+    if soc == "gs101":
+        kernel_backend = "grapheneos-6.1"
+    elif soc in ("laguna", "g5", "tensor g5") or codename in ("frankel", "blazer", "mustang", "rango"):
+        kernel_backend = "grapheneos-6.18"
+    elif header_ver <= 2 or soc.startswith(("sm", "sdm", "msm", "qcom")):
+        kernel_backend = "mainline"
+    else:
+        kernel_backend = "grapheneos-6.1"
+
+    # Upstream/postmarketOS mainline kernels typically bundle hardware into a single DTB
+    # rather than building an Android vendor DTBO overlay image. Keep explicit fastboot
+    # absence (`has_dtbo=False`) distinct from missing evidence (`None` / omitted).
+    if kernel_backend == "mainline":
+        has_dtbo = 0
+    elif has_dtbo_img:
+        has_dtbo = 1
+    elif fb.get("has_dtbo") is True:
+        has_dtbo = 1
+    elif fb.get("has_dtbo") is False:
+        has_dtbo = 0
+    else:
+        has_dtbo = 1 if header_ver >= 4 else 0
+
+    if codename in ("frankel", "blazer", "mustang"):
+        kleaf_target = "muzel"
+    elif codename in ("raven", "oriole"):
+        kleaf_target = "raviole"
+    else:
+        kleaf_target = codename
+
+    rd_comp_candidates = (
+        primary_vboot.get("ramdisk_compression"),
+        valid_init_boot.get("ramdisk_compression") if has_init_boot else "",
+        valid_boot.get("ramdisk_compression"),
+    )
+    rd_comp = next((c for c in rd_comp_candidates if c in ("lz4", "gzip")), "gzip" if header_ver <= 2 else "lz4")
+
+    k_comp = boot_img.get("kernel_compression", "")
+    kernel_image = "Image.gz" if (k_comp == "gzip" or kernel_backend == "mainline") else "Image.lz4"
+
+    part_sizes = fb.get("partition_sizes") or {}
+    boot_part_sz = part_sizes.get("boot") or 67108864
+    init_boot_part_sz = part_sizes.get("init_boot") or 8388608
+    vboot_part_sz = part_sizes.get("vendor_boot") or 67108864
+    vkboot_part_sz = part_sizes.get("vendor_kernel_boot") or 67108864
+    dtbo_part_sz = part_sizes.get("dtbo") or 16777216
+
+    addr_src = primary_vboot if primary_vboot else boot_img
+    boot_page_size = boot_img.get("page_size") or 4096
+    vendor_page_size = (
+        valid_vkboot.get("page_size")
+        or valid_vboot.get("page_size")
+        or (2048 if header_ver >= 3 else boot_page_size)
+    )
+    k_addr = addr_src.get("kernel_addr")
+    r_addr = addr_src.get("ramdisk_addr")
+    t_addr = addr_src.get("tags_addr")
+    d_addr = addr_src.get("dtb_addr")
+    base_val = 0x00000000 if k_addr is not None else 0x10000000
+    k_off = _split_base_offset(k_addr, base_val) if k_addr is not None else "0x00008000"
+    r_off = _split_base_offset(r_addr, base_val) if r_addr is not None else "0x01000000"
+    t_off = _split_base_offset(t_addr, base_val) if t_addr is not None else "0x00000100"
+    d_off = _split_base_offset(d_addr, base_val) if d_addr is not None else "0x01f00000"
+
+    stock_cmdline = (
+        primary_vboot.get("cmdline")
+        or boot_img.get("cmdline")
+        or (adb_info or {}).get("cmdline", "")
+    ).strip()
+    if stock_cmdline:
+        cleaned = " ".join(tok for tok in stock_cmdline.split() if tok != "cgroup.memory=nokmem")
+        for extra in ("systemd.unified_cgroup_hierarchy=1", "selinux=0"):
+            if extra not in cleaned.split():
+                cleaned = f"{cleaned} {extra}".strip()
+        if header_ver >= 4 and "bootconfig" not in cleaned.split():
+            cleaned = f"{cleaned} bootconfig".strip()
+        cmdline_val = cleaned
+    else:
+        cmdline_val = "systemd.unified_cgroup_hierarchy=1 selinux=0" + (" bootconfig" if header_ver >= 4 else "")
+
+    bootconfig_val = (primary_vboot.get("bootconfig") or (adb_info or {}).get("bootconfig") or "").strip()
+    boot_dev = _extract_boot_device(stock_cmdline, bootconfig_val, props)
+    if not bootconfig_val and header_ver >= 4 and boot_dev:
+        bootconfig_val = f"androidboot.boot_devices={boot_dev}"
+
+    is_gs101 = soc == "gs101"
+    rt_flag = "1" if is_gs101 else "0"
+    bootloader = fb.get("bootloader") or props.get("ro.bootloader") or ""
+    bootctrl_hint = fb.get("bootctrl_hint") or "none"
+
+    lines = [
+        "# DRAFT device profile generated by tools/triage.py — review all TODOs before flashing!",
+        f"# Target: {model} ({codename} / SoC: {soc})",
+        f"# Observed bootloader: {bootloader or '<unknown>'} | Suggested bootctrl after live verification: {bootctrl_hint}",
+        *[f"# WARNING: {w}" for w in draft_warnings],
+        "",
+        f'DEVICE_CODENAME="{_shell_quote_double(codename)}"',
+        f'DEVICE_NAME="{_shell_quote_double(model)}"',
+        'DEVICE_ARCH="arm64"',
+        f'DEVICE_SOC="{_shell_quote_double(soc)}"',
+        "",
+        "# Kernel backend: grapheneos-6.1 | grapheneos-6.18 | mainline",
+        f'KERNEL_BACKEND="{kernel_backend}"',
+        f'KLEAF_TARGET="{_shell_quote_double(kleaf_target)}"  # TODO: verify upstream Kleaf target',
+        'MAINLINE_DEFCONFIG="defconfig"  # Used only when KERNEL_BACKEND="mainline"',
+        "",
+        f"# Boot image geometry (detected layout: {fb.get('layout', 'image-inferred')})",
+        f'BOOT_HEADER_VERSION="{header_ver}"',
+        f'HAS_INIT_BOOT="{has_init_boot}"',
+        f'HAS_VENDOR_BOOT="{has_vendor_boot}"',
+        f'HAS_VENDOR_KERNEL_BOOT="{has_vendor_kboot}"',
+        f'HAS_DTBO="{has_dtbo}"',
+        f'RAMDISK_COMPRESSION="{rd_comp}"',
+        f'BOOT_PARTITION_SIZE="{boot_part_sz}"',
+        f'INIT_BOOT_PARTITION_SIZE="{init_boot_part_sz}"',
+        f'VENDOR_BOOT_PARTITION_SIZE="{vboot_part_sz}"',
+        f'VENDOR_KERNEL_BOOT_PARTITION_SIZE="{vkboot_part_sz}"',
+        f'DTBO_PARTITION_SIZE="{dtbo_part_sz}"',
+        f'BOOT_PAGESIZE="{boot_page_size}"',
+        f'VENDOR_BOOT_PAGESIZE="{vendor_page_size}"',
+        f'KERNEL_BASE="0x{base_val:08x}"',
+        f'KERNEL_OFFSET="{k_off}"',
+        f'RAMDISK_OFFSET="{r_off}"',
+        f'TAGS_OFFSET="{t_off}"',
+        f'DTB_OFFSET="{d_off}"',
+        "",
+        "# Kernel artifacts (TODO: fill exact DTB filenames produced by kernel/build.sh)",
+        'DTB_FILES=""  # TODO: e.g. qcom/sm8150-google-flame.dtb or laguna-*.dtb',
+        f'DTBO_FILE="{"dtbo.img" if has_dtbo else ""}"  # For mainline with DTBO, set PREBUILT_DTBO or DTBO_FILES',
+        f'KERNEL_IMAGE="{kernel_image}"',
+        "",
+        "# Storage / partitions",
+        'ROOTFS_PARTITION="userdata"',
+        'ROOTFS_LABEL="headless-root"',
+        f'BOOT_DEVICE="{_shell_quote_double(boot_dev)}"',
+        "",
+        "# Kernel command line (derived from captured stock header/device; verify before flashing)",
+        f'KERNEL_CMDLINE="{_shell_quote_double(cmdline_val)}"',
+        "",
+        "# Bootconfig entries (Header v4 vendor_boot / vendor_kernel_boot)",
+        f'VENDOR_BOOTCONFIG="{_shell_quote_double(bootconfig_val)}"',
+        "",
+        "# Hardware modules & optional GS101 Bionic HAL bridges (disabled by default on non-GS101)",
+        'WIFI_MODULE=""',
+        'VENDOR_MODULES=""',
+        'VENDOR_BLACKLIST_MODULES=""',
+        'VENDOR_MODPROBE_OPTIONS=""',
+        f'BUILD_TPU_RUNTIME="${{BUILD_TPU_RUNTIME:-{rt_flag}}}"',
+        f'BUILD_CAMERA_RUNTIME="${{BUILD_CAMERA_RUNTIME:-{rt_flag}}}"',
+        f'BUILD_GPU_RUNTIME="${{BUILD_GPU_RUNTIME:-{rt_flag}}}"',
+        f'BUILD_SENSORS_RUNTIME="${{BUILD_SENSORS_RUNTIME:-{rt_flag}}}"',
+        f'BUILD_GNSS_RUNTIME="${{BUILD_GNSS_RUNTIME:-{rt_flag}}}"',
+        "",
+        "# Anti-rollback safety policy: ALWAYS keep none until live-verified on real hardware!",
+        'BOOTCTRL_BACKEND="none"',
+        'BOOTCTRL_ALLOW_BOOTLOADERS=""',
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def parse_adb_getprop(output: str) -> dict[str, str]:
+    """Parse `adb shell getprop` lines of the form `[key]: [value]`."""
+    props: dict[str, str] = {}
+    for line in output.splitlines():
+        m = re.match(r"^\[([^\]]+)\]:\s*\[(.*)\]$", line.strip())
+        if m:
+            props[m.group(1)] = m.group(2)
+    return props
+
+
+def inspect_adb_device(
+    adb: str,
+    serial: str,
+    out_dir: Path | None,
+    capture_profile: bool = False,
+) -> dict[str, Any]:
     print(f"\n=== ADB device: {serial} ===")
-    props = [
+    props_list = [
         "ro.product.device",
         "ro.product.model",
+        "ro.product.board",
+        "ro.board.platform",
+        "ro.hardware",
+        "ro.soc.manufacturer",
+        "ro.soc.model",
         "ro.build.display.id",
         "ro.build.fingerprint",
         "ro.build.version.release",
         "ro.build.version.security_patch",
+        "ro.build.ab_update",
+        "ro.boot.dynamic_partitions",
+        "ro.boot.boot_devices",
         "ro.boot.slot_suffix",
         "ro.boot.verifiedbootstate",
         "ro.boot.flash.locked",
@@ -115,27 +1224,58 @@ def inspect_adb_device(adb: str, serial: str, out_dir: Path | None) -> None:
         "ro.bootloader",
         "gsm.version.baseband",
     ]
-    for prop in props:
-        res = run([adb, "-s", serial, "shell", "getprop", prop])
-        val = res.stdout.strip() if res.returncode == 0 else f"<err: {res.stderr.strip()}>"
+    full = run([adb, "-s", serial, "shell", "getprop"], timeout=20)
+    if full.returncode != 0:
+        err = (full.stderr or full.stdout).strip() or f"exit code {full.returncode}"
+        print(f"  ADB shell unavailable ({err}); skipping shell inspection.")
+        return {"serial": serial, "props": {}, "kernel": "", "cmdline": "", "bootconfig": "", "error": err}
+
+    all_props = parse_adb_getprop(full.stdout)
+    collected_props: dict[str, str] = {}
+    for prop in props_list:
+        val = all_props.get(prop, "")
+        if val:
+            collected_props[prop] = val
         print(f"  {prop:32s}: {val}")
 
-    uname = run([adb, "-s", serial, "shell", "uname", "-a"])
-    if uname.returncode == 0:
-        print(f"  {'kernel':32s}: {uname.stdout.strip()}")
+    uname_res = run([adb, "-s", serial, "shell", "uname", "-a"])
+    kernel_uname = uname_res.stdout.strip() if uname_res.returncode == 0 else ""
+    if kernel_uname:
+        print(f"  {'kernel':32s}: {kernel_uname}")
+
+    info: dict[str, Any] = {
+        "serial": serial,
+        "props": collected_props,
+        "kernel": kernel_uname,
+        "cmdline": "",
+        "bootconfig": "",
+    }
 
     if out_dir is not None:
         target = out_dir / serial
         target.mkdir(parents=True, exist_ok=True)
         ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-        full = run([adb, "-s", serial, "shell", "getprop"], timeout=20)
-        if full.returncode == 0:
-            p = target / f"adb-getprop-{ts}.txt"
-            p.write_text(full.stdout, encoding="utf-8")
-            print(f"  Saved full getprop -> {p}")
+        p = target / f"adb-getprop-{ts}.txt"
+        p.write_text(full.stdout, encoding="utf-8")
+        print(f"  Saved full getprop -> {p}")
+
+        if capture_profile:
+            cap_dir = target / f"adb-capture-{ts}"
+            cap_dir.mkdir(parents=True, exist_ok=True)
+            for fname, shell_cmd in ADB_CAPTURE_PROBES:
+                pres = run([adb, "-s", serial, "shell", shell_cmd], timeout=25)
+                body = (pres.stdout or "") + (("\n[stderr]\n" + pres.stderr) if pres.stderr else "")
+                (cap_dir / fname).write_text(body, encoding="utf-8")
+                if fname == "proc-cmdline.txt" and pres.returncode == 0 and "Permission denied" not in body:
+                    info["cmdline"] = body.strip()
+                elif fname == "proc-bootconfig.txt" and pres.returncode == 0 and "Permission denied" not in body:
+                    info["bootconfig"] = body.strip()
+            print(f"  Saved read-only ADB probes -> {cap_dir}")
+
+    return info
 
 
-def inspect_fastboot_device(fastboot: str, serial: str, out_dir: Path | None) -> None:
+def inspect_fastboot_device(fastboot: str, serial: str, out_dir: Path | None) -> dict[str, Any] | None:
     print(f"\n=== Fastboot device: {serial} ===")
     res = run([fastboot, "-s", serial, "getvar", "all"], timeout=20)
     combined = (res.stdout + "\n" + res.stderr).strip()
@@ -143,8 +1283,9 @@ def inspect_fastboot_device(fastboot: str, serial: str, out_dir: Path | None) ->
         print(f"  ERROR: fastboot getvar all exited with code {res.returncode}")
         if combined:
             print(combined)
-        return
+        return None
     kv = parse_fastboot_getvar(combined)
+    layout = classify_fastboot_layout(kv)
 
     summary_keys = [
         "product",
@@ -164,10 +1305,20 @@ def inspect_fastboot_device(fastboot: str, serial: str, out_dir: Path | None) ->
         "slot-retry-count:a",
         "slot-retry-count:b",
         "is-userspace",
+        "partition-size:boot",
         "partition-size:boot_a",
-        "partition-size:vendor_boot_a",
+        "partition-size:boot_b",
         "partition-size:init_boot_a",
+        "partition-size:init_boot_b",
+        "partition-size:vendor_boot_a",
+        "partition-size:vendor_boot_b",
+        "partition-size:vendor_kernel_boot_a",
+        "partition-size:vendor_kernel_boot_b",
+        "partition-size:dtbo",
         "partition-size:dtbo_a",
+        "partition-size:dtbo_b",
+        "partition-size:devinfo",
+        "partition-size:misc",
         "partition-size:super",
         "partition-size:userdata",
         "partition-size:metadata",
@@ -175,6 +1326,8 @@ def inspect_fastboot_device(fastboot: str, serial: str, out_dir: Path | None) ->
     for key in summary_keys:
         if key in kv:
             print(f"  {key:32s}: {kv[key]}")
+    print(f"  {'inferred-boot-layout':32s}: {layout['layout']} (header v{layout['inferred_header_version']})")
+    print(f"  {'inferred-bootctrl-hint':32s}: {layout['bootctrl_hint']}")
 
     if out_dir is not None:
         target = out_dir / serial
@@ -184,43 +1337,243 @@ def inspect_fastboot_device(fastboot: str, serial: str, out_dir: Path | None) ->
         p.write_text(combined + "\n", encoding="utf-8")
         print(f"  Saved full getvar all -> {p}")
 
+    return layout
 
-def main() -> int:
-    parser = argparse.ArgumentParser(description="Inspect connected Pixel/Android devices for headless-phone triage.")
+
+def print_image_summary(images: dict[str, Any]) -> None:
+    print("\n=== Boot Image Header Summary ===")
+    for name, info in images.items():
+        if name.startswith("_") or not isinstance(info, dict):
+            continue
+        fmt = info.get("format", "unknown")
+        if fmt == "boot":
+            print(
+                f"  {name:24s}: ANDROID! v{info['header_version']} "
+                f"page={info['page_size']} kernel={info['kernel_size']}({info['kernel_compression']}) "
+                f"ramdisk={info['ramdisk_size']}({info['ramdisk_compression']}) "
+                f"os={info.get('os_version') or '-'} patch={info.get('os_patch_level') or '-'}"
+            )
+            if info.get("dtb_size"):
+                print(f"    dtb_size={info['dtb_size']} dtb_addr=0x{info['dtb_addr']:08x}")
+        elif fmt == "vendor_boot":
+            frags = ", ".join(
+                f"{e['type_name']}:{e['name'] or 'default'}({e['size']})" for e in info.get("ramdisk_table", [])
+            )
+            print(
+                f"  {name:24s}: VNDRBOOT v{info['header_version']} "
+                f"page={info['page_size']} dtb={info['dtb_size']} "
+                f"bootconfig={info['bootconfig_size']} frags=[{frags or 'single'}]"
+            )
+        elif fmt == "dtbo":
+            print(f"  {name:24s}: DTBO v{info['version']} entries={info['entry_count']} size={info['file_size']}")
+        else:
+            err = f" ({info['error']})" if info.get("error") else ""
+            print(f"  {name:24s}: {fmt} size={info.get('file_size', 0)}{err}")
+
+
+def validate_image_device_match(
+    *,
+    device_codename: str,
+    image_info: dict[str, Any],
+    allow_mismatch: bool = False,
+) -> tuple[bool, str]:
+    """Require explicit product agreement before merging stock images with a connected device."""
+    if allow_mismatch:
+        return True, "image mismatch check bypassed (--allow-image-mismatch)"
+    if not device_codename:
+        return False, "cannot verify image-to-device match because connected device codename is unknown"
+    hints = extract_image_product_hints(image_info)
+    if not hints:
+        return (
+            False,
+            f"images contain no product/codename hints to verify against connected device '{device_codename}' "
+            "(pass --allow-image-mismatch to combine explicitly)",
+        )
+    if len(hints) > 1:
+        return (
+            False,
+            f"images contain conflicting product hints {sorted(hints)}; cannot verify single identity for '{device_codename}'",
+        )
+    if device_codename.lower() not in hints:
+        return (
+            False,
+            f"image product hints {sorted(hints)} do not match connected device '{device_codename}'",
+        )
+    return True, f"verified image product match for '{device_codename}'"
+
+
+def write_profile_bundle(
+    dest_dir: Path,
+    adb_info: dict[str, Any] | None,
+    fastboot_info: dict[str, Any] | None,
+    image_info: dict[str, Any] | None,
+    *,
+    allow_image_mismatch: bool = False,
+) -> None:
+    """Write triage-summary.json + device.env.draft, preserving prior ADB/fastboot/image sections."""
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    summary_path = dest_dir / "triage-summary.json"
+    existing: dict[str, Any] = {}
+    if summary_path.is_file():
+        try:
+            loaded = json.loads(summary_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                existing = loaded
+        except (OSError, json.JSONDecodeError):
+            existing = {}
+
+    prev_codename = _infer_device_codename(existing.get("adb"), existing.get("fastboot"))
+    new_codename = _infer_device_codename(adb_info, fastboot_info)
+    if prev_codename and new_codename and prev_codename != new_codename:
+        raise SystemExit(
+            f"ERROR: existing capture in {dest_dir} is for '{prev_codename}', "
+            f"refusing to merge with '{new_codename}'"
+        )
+
+    merged_adb = adb_info if (adb_info and not adb_info.get("error")) else existing.get("adb")
+    merged_fb = fastboot_info if fastboot_info is not None else existing.get("fastboot")
+    merged_imgs = image_info if image_info is not None else existing.get("images")
+
+    final_codename = _infer_device_codename(merged_adb, merged_fb)
+    if merged_imgs is not None and (merged_adb is not None or merged_fb is not None):
+        ok, reason = validate_image_device_match(
+            device_codename=final_codename,
+            image_info=merged_imgs,
+            allow_mismatch=allow_image_mismatch,
+        )
+        if not ok:
+            raise SystemExit(f"ERROR: refusing to merge images with device capture: {reason}")
+
+    summary = {
+        "captured_at": datetime.now(timezone.utc).isoformat(),
+        "adb": merged_adb,
+        "fastboot": merged_fb,
+        "images": merged_imgs,
+    }
+    summary_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    draft_text = generate_device_env_draft(
+        adb_info=merged_adb,
+        fastboot_info=merged_fb,
+        image_info=merged_imgs,
+    )
+    draft_path = dest_dir / "device.env.draft"
+    draft_path.write_text(draft_text, encoding="utf-8", newline="\n")
+    print(f"  Saved triage summary -> {summary_path}")
+    print(f"  Saved draft profile  -> {draft_path}")
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Inspect connected Android devices and/or stock boot images for headless-phone triage."
+    )
     parser.add_argument(
         "--save",
         action="store_true",
         help="Save full getprop / fastboot getvar all snapshots under build/triage/<serial>/",
     )
-    args = parser.parse_args()
-
-    adb = find_platform_tool("adb")
-    fastboot = find_platform_tool("fastboot")
-    print(f"adb      : {adb or 'NOT FOUND'}")
-    print(f"fastboot : {fastboot or 'NOT FOUND'}")
+    parser.add_argument(
+        "--capture-profile",
+        action="store_true",
+        help="Run full read-only ADB/fastboot capture and emit triage-summary.json + device.env.draft",
+    )
+    parser.add_argument(
+        "--inspect-images",
+        type=Path,
+        default=None,
+        help="Inspect stock boot images from a .img file, directory, or factory .zip (works offline too)",
+    )
+    parser.add_argument(
+        "--allow-image-mismatch",
+        action="store_true",
+        help="Allow merging --inspect-images even when image product hints are absent or differ",
+    )
+    parser.add_argument(
+        "--serial",
+        default=None,
+        help="Optional ADB/fastboot serial filter when multiple devices are connected",
+    )
+    parser.add_argument(
+        "--out",
+        type=Path,
+        default=None,
+        help="Override output directory for --save / --capture-profile (default: build/triage)",
+    )
+    args = parser.parse_args(argv)
 
     repo_root = Path(__file__).resolve().parent.parent
-    out_dir = (repo_root / "build" / "triage") if args.save else None
+    save_enabled = bool(args.save or args.capture_profile or args.out is not None)
+    out_dir = (args.out if args.out is not None else (repo_root / "build" / "triage")) if save_enabled else None
+
+    image_info: dict[str, Any] | None = None
+    if args.inspect_images is not None:
+        image_info = inspect_image_source(args.inspect_images)
+        print_image_summary(image_info)
+
+    probe_devices = args.inspect_images is None or args.capture_profile or args.serial is not None
+    adb = find_platform_tool("adb") if probe_devices else None
+    fastboot = find_platform_tool("fastboot") if probe_devices else None
+    if probe_devices:
+        print(f"adb      : {adb or 'NOT FOUND'}")
+        print(f"fastboot : {fastboot or 'NOT FOUND'}")
+
+    adb_results: dict[str, dict[str, Any]] = {}
+    fb_results: dict[str, dict[str, Any]] = {}
 
     found_any = False
     if adb:
-        adb_devs = list_adb_devices(adb)
-        for serial, info in adb_devs:
+        for serial, info in list_adb_devices(adb):
+            if args.serial and serial != args.serial:
+                continue
             found_any = True
             state = info.split()[0]
             if state == "device":
-                inspect_adb_device(adb, serial, out_dir)
+                adb_results[serial] = inspect_adb_device(
+                    adb,
+                    serial,
+                    out_dir,
+                    capture_profile=args.capture_profile,
+                )
             else:
                 print(f"\n=== ADB device: {serial} ({info}) ===")
                 print("  Not authorized / not ready for shell inspection.")
 
     if fastboot:
-        fb_devs = list_fastboot_devices(fastboot)
-        for serial, info in fb_devs:
+        for serial, _info in list_fastboot_devices(fastboot):
+            if args.serial and serial != args.serial:
+                continue
             found_any = True
-            inspect_fastboot_device(fastboot, serial, out_dir)
+            fb = inspect_fastboot_device(fastboot, serial, out_dir)
+            if fb is not None:
+                fb_results[serial] = fb
 
-    if not found_any:
+    if args.capture_profile or (image_info is not None and out_dir is not None):
+        assert out_dir is not None
+        all_serials = sorted(set(adb_results) | set(fb_results))
+        if all_serials:
+            if image_info is not None and len(all_serials) > 1 and not args.serial:
+                raise SystemExit(
+                    f"ERROR: multiple devices connected ({', '.join(all_serials)}) with --inspect-images; "
+                    "pass --serial to specify which device owns these images"
+                )
+            for serial in all_serials:
+                write_profile_bundle(
+                    out_dir / serial,
+                    adb_results.get(serial),
+                    fb_results.get(serial),
+                    image_info,
+                    allow_image_mismatch=args.allow_image_mismatch,
+                )
+        elif image_info is not None:
+            label = re.sub(r"[^A-Za-z0-9._-]+", "_", args.inspect_images.stem) if args.inspect_images else "images"
+            write_profile_bundle(
+                out_dir / label,
+                None,
+                None,
+                image_info,
+                allow_image_mismatch=args.allow_image_mismatch,
+            )
+
+    if not found_any and image_info is None:
         print("\nNo devices detected in adb or fastboot mode.")
         return 1
     return 0

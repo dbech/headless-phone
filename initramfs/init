@@ -170,19 +170,30 @@ setup_usb_acm_gadget() {
     fi
     log "bound USB ACM gadget to UDC $UDC"
 
-    # On GS101 dwc3-exynos, tcpci_max77759 may have already fired EXTCON_USB=1 before
-    # $G/UDC was bound (making dwc3_otg_start_gadget time out waiting for gadget_driver).
-    # Writing high-speed to force_speed toggles dwc3_exynos_device_event(0 -> 1) cleanly
-    # while gadget_driver is bound, forcing D+ pull-up and clean USB 2.0 HS enumeration.
-    if [ -w /sys/devices/platform/11110000.usb/usb_data_enabled ]; then
-        echo 1 > /sys/devices/platform/11110000.usb/usb_data_enabled 2>/dev/null || true
-    fi
-    if [ -w /sys/devices/platform/11110000.usb/force_speed ]; then
-        echo high-speed > /sys/devices/platform/11110000.usb/force_speed 2>/dev/null || true
-    fi
-    if [ -w /sys/class/typec/port0/device/update_sdp_enum_timeout ]; then
-        echo 0x1 > /sys/class/typec/port0/device/update_sdp_enum_timeout 2>/dev/null || true
-    fi
+    # On Exynos/GS101 dwc3, tcpci may have already fired EXTCON_USB=1 before $G/UDC
+    # was bound (making dwc3_otg_start_gadget time out waiting for gadget_driver).
+    # Dynamically probe the bound UDC's sysfs device ancestry (plus GS101 fallback)
+    # and apply optional dwc3-exynos / typec knobs only when present.
+    udc_dev="$(readlink -f "/sys/class/udc/$UDC/device" 2>/dev/null || true)"
+    udc_parent=""
+    udc_grand=""
+    [ -n "$udc_dev" ] && udc_parent="$(dirname "$udc_dev")"
+    [ -n "$udc_parent" ] && udc_grand="$(dirname "$udc_parent")"
+    for cand in "$udc_dev" "$udc_parent" "$udc_grand" /sys/devices/platform/11110000.usb; do
+        [ -n "$cand" ] || continue
+        if [ -w "$cand/usb_data_enabled" ]; then
+            echo 1 > "$cand/usb_data_enabled" 2>/dev/null || true
+        fi
+        if [ -w "$cand/force_speed" ]; then
+            echo high-speed > "$cand/force_speed" 2>/dev/null || true
+            break
+        fi
+    done
+    for tc in /sys/class/typec/port*/device/update_sdp_enum_timeout; do
+        if [ -w "$tc" ]; then
+            echo 0x1 > "$tc" 2>/dev/null || true
+        fi
+    done
 
     # Wait up to 5s for ttyGS0 (create node from sysfs if running without devtmpfs).
     j=0
@@ -244,14 +255,29 @@ if [ -z "$ROOT_DEV" ]; then
     start_usb_acm_shell
 fi
 
-log "mounting $ROOT_DEV -> /mnt/root"
-if ! mount -t ext4 "$ROOT_DEV" /mnt/root; then
-    log "ERROR: failed to mount $ROOT_DEV as ext4; dropping to recovery shell"
+log "probing $ROOT_DEV read-only (no journal replay) -> /mnt/root"
+if ! mount -t ext4 -o ro,noload "$ROOT_DEV" /mnt/root; then
+    log "ERROR: failed to probe $ROOT_DEV read-only as ext4; dropping to recovery shell"
     start_usb_acm_shell
 fi
 
-if [ ! -x /mnt/root/sbin/init ]; then
-    log "ERROR: /mnt/root/sbin/init missing or not executable; dropping to recovery shell"
+HAS_DEBIAN_INIT=0
+if [ -x /mnt/root/sbin/init ]; then
+    HAS_DEBIAN_INIT=1
+fi
+if ! umount /mnt/root; then
+    log "ERROR: failed to unmount read-only probe mount /mnt/root; dropping to recovery shell"
+    start_usb_acm_shell
+fi
+
+if [ "$HAS_DEBIAN_INIT" != "1" ]; then
+    log "ERROR: /mnt/root/sbin/init missing or not executable; leaving storage untouched and dropping to recovery shell"
+    start_usb_acm_shell
+fi
+
+log "mounting verified Debian rootfs $ROOT_DEV -> /mnt/root"
+if ! mount -t ext4 "$ROOT_DEV" /mnt/root; then
+    log "ERROR: failed to mount $ROOT_DEV read-write; dropping to recovery shell"
     start_usb_acm_shell
 fi
 

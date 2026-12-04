@@ -85,15 +85,27 @@ bind_gadget() {
     echo "" > "${G}/UDC" || true
   fi
   echo "${UDC}" > "${G}/UDC"
-  if [[ -w /sys/devices/platform/11110000.usb/usb_data_enabled ]]; then
-    echo 1 > /sys/devices/platform/11110000.usb/usb_data_enabled 2>/dev/null || true
-  fi
-  if [[ -w /sys/devices/platform/11110000.usb/force_speed ]]; then
-    echo high-speed > /sys/devices/platform/11110000.usb/force_speed 2>/dev/null || true
-  fi
-  if [[ -w /sys/class/typec/port0/device/update_sdp_enum_timeout ]]; then
-    echo 0x1 > /sys/class/typec/port0/device/update_sdp_enum_timeout 2>/dev/null || true
-  fi
+  # Dynamically probe bound UDC sysfs ancestry (plus GS101 fallback) for optional dwc3-exynos knobs.
+  udc_dev="$(readlink -f "/sys/class/udc/${UDC}/device" 2>/dev/null || true)"
+  udc_parent=""
+  udc_grand=""
+  [[ -n "${udc_dev}" ]] && udc_parent="$(dirname "${udc_dev}")"
+  [[ -n "${udc_parent}" ]] && udc_grand="$(dirname "${udc_parent}")"
+  for cand in "${udc_dev}" "${udc_parent}" "${udc_grand}" /sys/devices/platform/11110000.usb; do
+    [[ -n "${cand}" ]] || continue
+    if [[ -w "${cand}/usb_data_enabled" ]]; then
+      echo 1 > "${cand}/usb_data_enabled" 2>/dev/null || true
+    fi
+    if [[ -w "${cand}/force_speed" ]]; then
+      echo high-speed > "${cand}/force_speed" 2>/dev/null || true
+      break
+    fi
+  done
+  for tc in /sys/class/typec/port*/device/update_sdp_enum_timeout; do
+    if [[ -w "${tc}" ]]; then
+      echo 0x1 > "${tc}" 2>/dev/null || true
+    fi
+  done
   echo "[headless-usb-role] bound cdc_acm gadget to UDC ${UDC}"
 }
 
