@@ -34,7 +34,7 @@ mount_early_fs() {
     [ -c /dev/ptmx ]    || mknod -m 0666 /dev/ptmx c 5 2
     mkdir -p /dev/pts /dev/shm
     mount -t devpts devpts /dev/pts
-    mount -t tmpfs tmpfs /run
+    mount -t tmpfs -o mode=0755,nosuid,nodev tmpfs /run
     if [ -d /sys/fs/pstore ]; then
         mount -t pstore pstore /sys/fs/pstore 2>/dev/null || true
     fi
@@ -264,7 +264,7 @@ if ! (mount --move /dev /mnt/root/dev \
     mount -t proc proc /proc 2>/dev/null || true
     mount -t sysfs sysfs /sys 2>/dev/null || true
     mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
-    mount -t tmpfs tmpfs /run 2>/dev/null || true
+    mount -t tmpfs -o mode=0755,nosuid,nodev tmpfs /run 2>/dev/null || true
     start_usb_acm_shell
 fi
 

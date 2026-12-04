@@ -1,0 +1,80 @@
+# Frigate NVR example configuration for Pixel 6 / 6 Pro (headless-phone)
+#
+# Uses:
+#   - Google Tensor Edge TPU (/dev/abrolhos) via Frigate's built-in `zmq` IPC
+#     detector plugin (zero custom Docker image, zero container privileges).
+#   - The phone's own internal camera ISP (headless-camera.py) hardware-encoded
+#     to H.264 on Samsung Exynos MFC (/dev/video7) and published to Frigate's
+#     built-in go2rtc server over local RTSP.
+
+mqtt:
+  enabled: false
+
+detectors:
+  tensor_tpu:
+    type: zmq
+    endpoint: ipc:///run/headless-frigate/zmq_detector
+    request_timeout_ms: 500
+
+# Stock 320x320 INT8 MobileDet COCO model shipped inside the Frigate image.
+# On first startup, Frigate transfers /cpu_model.tflite over ZMQ to
+# tpu-zmq-bridge.py, which strips CPU post-processing and compiles it natively
+# onto the Pixel 6 / 6 Pro Tensor Edge TPU (~0.7s one-time compile, cached).
+model:
+  path: /cpu_model.tflite
+  width: 320
+  height: 320
+  labelmap_path: /labelmap.txt
+
+go2rtc:
+  streams:
+    # Populated via RTSP publish by headless-frigate-camera.service.
+    pixel_cam: ""
+
+cameras:
+  pixel_cam:
+    enabled: true
+    ffmpeg:
+      inputs:
+        - path: rtsp://127.0.0.1:8554/pixel_cam
+          input_args: preset-rtsp-restream
+          roles:
+            - detect
+            - record
+    detect:
+      enabled: true
+      width: 1280
+      height: 720
+      fps: 5
+    objects:
+      track:
+        - person
+        - cat
+        - dog
+        - car
+    record:
+      enabled: true
+      motion:
+        days: 3
+    snapshots:
+      enabled: true
+      bounding_box: true
+      retain:
+        default: 7
+
+  # Optional: add external LAN RTSP cameras alongside the phone's camera.
+  # front_door:
+  #   enabled: true
+  #   ffmpeg:
+  #     inputs:
+  #       - path: rtsp://username:password@camera.example.invalid:554/stream1
+  #         roles:
+  #           - detect
+  #           - record
+  #   detect:
+  #     enabled: true
+  #     width: 1280
+  #     height: 720
+  #     fps: 5
+
+version: 0.18-0

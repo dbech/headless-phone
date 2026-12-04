@@ -36,12 +36,14 @@ OUT_DIR="${OUT_DIR:-${REPO_ROOT}/out/${DEVICE}}"
 ROOTFS_OUT="${OUT_DIR}/rootfs"
 STAGE_DIR=""
 TPU_STAGE=""
+CAMERA_STAGE=""
 ROOTFS_SIZE="${ROOTFS_SIZE:-2048M}"
 BOOTSTRAP_MODE="${BOOTSTRAP_MODE:-auto}"
 DEFAULT_USER="${DEFAULT_USER:-pixel}"
 DEFAULT_PASS="${DEFAULT_PASS:-headless}"
 INSTALL_DOCKER="${INSTALL_DOCKER:-1}"
 BUILD_TPU_RUNTIME="${BUILD_TPU_RUNTIME:-1}"
+BUILD_CAMERA_RUNTIME="${BUILD_CAMERA_RUNTIME:-1}"
 
 if [[ "${BOOTSTRAP_MODE}" == "auto" ]]; then
   if [[ "$(id -u)" -eq 0 ]]; then
@@ -83,7 +85,7 @@ mkdir -p "${ROOTFS_OUT}"
 STAGE_DIR="$(mktemp -d "/tmp/headless-rootfs-${DEVICE}-XXXXXX")"
 TMP_RAW_IMG="${ROOTFS_OUT}/.rootfs-${DEVICE}.ext4.tmp"
 TMP_DOCKER_KEY=""
-trap 'rm -rf "${STAGE_DIR}" "${TPU_STAGE}" "${TMP_RAW_IMG}" "${TMP_DOCKER_KEY}"' EXIT
+trap 'rm -rf "${STAGE_DIR}" "${TPU_STAGE}" "${CAMERA_STAGE}" "${TMP_RAW_IMG}" "${TMP_DOCKER_KEY}"' EXIT
 
 # Note: Debian trixie ships systemd-networkd inside systemd, and netplan.io renders
 # cloud-init v2 network-config (static IP + Wi-Fi) cleanly to networkd + wpa_supplicant.
@@ -129,6 +131,7 @@ EXTRA_MIRRORS=()
 DOCKER_HOOKS=()
 MODPROBE_HOOKS=()
 TPU_HOOKS=()
+CAMERA_HOOKS=()
 USER_GROUPS="sudo,dialout,plugdev"
 ENABLE_SERVICES="systemd-networkd.service systemd-resolved.service ssh.service avahi-daemon.service headless-firstboot.service headless-mount-vendor.service headless-mark-boot-ok.service headless-usb-role.service headless-charge-limit.service"
 
@@ -185,6 +188,17 @@ if [[ "${BUILD_TPU_RUNTIME}" == "1" ]]; then
   )
 fi
 
+if [[ "${BUILD_CAMERA_RUNTIME}" == "1" ]]; then
+  # Build pure-bionic arm64 Pixel camera HAL shims + capture worker from tools/camera/ (zero Android blobs).
+  CAMERA_STAGE="$(mktemp -d /tmp/headless-camera-build-XXXXXX)"
+  chmod 0755 "${CAMERA_STAGE}"
+  bash "${REPO_ROOT}/tools/camera/build.sh" "${CAMERA_STAGE}"
+  chmod 0755 "${CAMERA_STAGE}" "${CAMERA_STAGE}/shim"
+  CAMERA_HOOKS+=(
+    --customize-hook="install -d -m 0755 \"\$1/usr/local/lib/headless-camera/shim\" && install -m 0755 '${CAMERA_STAGE}/headless-camera-worker' \"\$1/usr/local/lib/headless-camera/headless-camera-worker\" && install -m 0755 '${CAMERA_STAGE}/shim/usf_spectral_api.so' \"\$1/usr/local/lib/headless-camera/shim/usf_spectral_api.so\" && install -m 0755 '${CAMERA_STAGE}/shim/libheadless_catpipe_shim.so' \"\$1/usr/local/lib/headless-camera/shim/libheadless_catpipe_shim.so\""
+  )
+fi
+
 PKG_CSV="$(IFS=,; echo "${PACKAGES[*]}")"
 
 echo "=== Bootstrapping Debian ${DEBIAN_SUITE} (arm64, mode=${BOOTSTRAP_MODE}, docker=${INSTALL_DOCKER}) for ${DEVICE} ==="
@@ -194,7 +208,7 @@ mmdebstrap \
   --variant=minbase \
   --components="main,non-free-firmware" \
   --include="${PKG_CSV}" \
-  --customize-hook="set -eu; tar -C '${REPO_ROOT}/rootfs/overlay' --exclude='__pycache__' --exclude='*.pyc' -cf - . | tar --keep-directory-symlink --no-same-owner --no-same-permissions -C \"\$1\" -xf -; for d in \"\$1/etc/headless-phone\" \"\$1/etc/cloud/cloud.cfg.d\" \"\$1/etc/ssh/sshd_config.d\" \"\$1/etc/sysctl.d\" \"\$1/etc/systemd\" \"\$1/etc/udev/rules.d\" \"\$1/etc/modules-load.d\"; do if [ -d \"\$d\" ]; then find \"\$d\" -type f -exec chmod 0644 {} +; fi; done" \
+  --customize-hook="set -eu; tar -C '${REPO_ROOT}/rootfs/overlay' --exclude='__pycache__' --exclude='*.pyc' -cf - . | tar --keep-directory-symlink --no-same-owner --no-same-permissions -C \"\$1\" -xf -; for d in \"\$1/etc/headless-phone\" \"\$1/etc/cloud/cloud.cfg.d\" \"\$1/etc/ssh/sshd_config.d\" \"\$1/etc/sysctl.d\" \"\$1/etc/systemd\" \"\$1/etc/tmpfiles.d\" \"\$1/etc/udev/rules.d\" \"\$1/etc/modules-load.d\"; do if [ -d \"\$d\" ]; then find \"\$d\" -type f -exec chmod 0644 {} +; fi; done" \
   --customize-hook="mkdir -p \"\$1/etc/headless-phone\" && printf '%s\n' '${DEVICE}' > \"\$1/etc/headless-phone/device\" && printf 'BOOTCTRL_BACKEND=%s\nBOOT_DEVICE=%s\nBOOTCTRL_ALLOW_BOOTLOADERS=%s\n' '${BOOTCTRL_BACKEND:-none}' '${BOOT_DEVICE:-}' '${BOOTCTRL_ALLOW_BOOTLOADERS:-}' > \"\$1/etc/headless-phone/bootctrl.conf\" && printf 'WIFI_MODULE=%s\nVENDOR_MODULES=%s\n' '${WIFI_MODULE:-}' '${VENDOR_MODULES:-}' > \"\$1/etc/headless-phone/vendor.conf\"" \
   --customize-hook="printf '%s\n' 'headless-phone' > \"\$1/etc/hostname\"" \
   --customize-hook="tar --keep-directory-symlink --zstd -xf '${MODULES_TAR}' -C \"\$1\"" \
@@ -202,7 +216,7 @@ mmdebstrap \
   --customize-hook="printf '%s:%s\n' '${DEFAULT_USER}' '${DEFAULT_PASS}' | chroot \"\$1\" chpasswd" \
   --customize-hook="printf '%s ALL=(ALL) NOPASSWD:ALL\n' '${DEFAULT_USER}' > \"\$1/etc/sudoers.d/90-headless-phone\" && chmod 0440 \"\$1/etc/sudoers.d/90-headless-phone\"" \
   --customize-hook="chroot \"\$1\" passwd -l root" \
-  --customize-hook="chmod 0755 \"\$1/usr/local/bin/headless-mfc-encode.py\" \"\$1/usr/local/bin/headless-tpu.py\" \"\$1/usr/local/sbin/headless-firstboot.sh\" \"\$1/usr/local/sbin/headless-mark-boot-ok.py\" \"\$1/usr/local/sbin/headless-mount-vendor.py\" \"\$1/usr/local/sbin/headless-display-off.py\" \"\$1/usr/local/sbin/headless-power-metrics.py\" \"\$1/usr/local/sbin/headless-usb-role.sh\" \"\$1/usr/local/sbin/headless-charge-limit.sh\"" \
+  --customize-hook="chmod 0755 \"\$1/usr/local/bin/headless-camera.py\" \"\$1/usr/local/bin/headless-mfc-encode.py\" \"\$1/usr/local/bin/headless-tpu.py\" \"\$1/usr/local/sbin/headless-firstboot.sh\" \"\$1/usr/local/sbin/headless-mark-boot-ok.py\" \"\$1/usr/local/sbin/headless-mount-vendor.py\" \"\$1/usr/local/sbin/headless-display-off.py\" \"\$1/usr/local/sbin/headless-power-metrics.py\" \"\$1/usr/local/sbin/headless-usb-role.sh\" \"\$1/usr/local/sbin/headless-charge-limit.sh\"" \
   --customize-hook="rm -f \"\$1/etc/ssh/ssh_host_\"*_key \"\$1/etc/ssh/ssh_host_\"*_key.pub" \
   --customize-hook="rm -f \"\$1/etc/machine-id\" \"\$1/var/lib/dbus/machine-id\" && : > \"\$1/etc/machine-id\"" \
   --customize-hook="install -d -m 0700 -o 0 -g 0 \"\$1/var/lib/cloud/seed/nocloud\"" \
@@ -213,6 +227,7 @@ mmdebstrap \
   "${MODPROBE_HOOKS[@]}" \
   "${DOCKER_HOOKS[@]}" \
   "${TPU_HOOKS[@]}" \
+  "${CAMERA_HOOKS[@]}" \
   --customize-hook="test -L \"\$1/lib\" && chroot \"\$1\" test -e /lib/ld-linux-aarch64.so.1 && chroot \"\$1\" sh -c 'ls /lib/modules/*/modules.dep >/dev/null'" \
   --customize-hook="test ! -s \"\$1/etc/machine-id\"" \
   --customize-hook="test \"\$(readlink \"\$1/etc/resolv.conf\")\" = /run/systemd/resolve/stub-resolv.conf" \

@@ -1,0 +1,465 @@
+#!/usr/bin/env python3
+"""Unit tests for rootfs/overlay/usr/local/bin/headless-camera.py."""
+
+from __future__ import annotations
+
+import importlib.util
+import os
+import pathlib
+import sys
+import tempfile
+import unittest
+import zipfile
+from unittest import mock
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
+SCRIPT_PATH = REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / "bin" / "headless-camera.py"
+
+_spec = importlib.util.spec_from_file_location("headless_camera", SCRIPT_PATH)
+assert _spec and _spec.loader
+cam = importlib.util.module_from_spec(_spec)
+sys.modules[_spec.name] = cam
+_spec.loader.exec_module(cam)
+
+
+class TestPropertyParsing(unittest.TestCase):
+    def test_parse_bootconfig_and_build_prop(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            bc = root / "bootconfig"
+            bc.write_text(
+                'androidboot.hw.soc.rev = "3"\n'
+                'androidboot.revision = "MP1.0"\n'
+                'androidboot.hardware.sku = "TESTSKU"\n'
+                "# ignored comment\n",
+                encoding="utf-8",
+            )
+            vp = root / "build.prop"
+            vp.write_text(
+                "# vendor props\n"
+                "ro.board.platform=gs101\n"
+                "ro.product.vendor.device=oriole\n"
+                "ro.product.vendor.model=Pixel 6\n"
+                "ro.vendor.build.version.sdk=37\n"
+                "ro.product.first_api_level=31\n"
+                "ro.board.api_level=202604\n"
+                "ro.hardware.egl=mali\n"
+                "ro.hardware.vulkan=mali\n",
+                encoding="utf-8",
+            )
+            env = cam.build_worker_prop_env(bootconfig_path=bc, vendor_prop_path=vp)
+            self.assertEqual(env["HEADLESS_CAMERA_PLATFORM"], "gs101")
+            self.assertEqual(env["HEADLESS_CAMERA_DEVICE"], "oriole")
+            self.assertEqual(env["HEADLESS_CAMERA_MODEL"], "Pixel 6")
+            self.assertEqual(env["HEADLESS_CAMERA_SOC_REV"], "3")
+            self.assertEqual(env["HEADLESS_CAMERA_REVISION"], "MP1.0")
+            self.assertEqual(env["HEADLESS_CAMERA_SKU"], "TESTSKU")
+            self.assertEqual(env["HEADLESS_CAMERA_SDK"], "37")
+
+    def test_missing_files_fall_back_to_gs101_defaults(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            missing = pathlib.Path(td) / "nonexistent"
+            env = cam.build_worker_prop_env(bootconfig_path=missing, vendor_prop_path=missing)
+            self.assertEqual(env["HEADLESS_CAMERA_PLATFORM"], "gs101")
+            self.assertEqual(env["HEADLESS_CAMERA_SOC_REV"], "3")
+            self.assertEqual(env["HEADLESS_CAMERA_EGL"], "mali")
+
+
+class TestApexPayloadSpan(unittest.TestCase):
+    def test_find_stored_apex_payload_span(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ap = pathlib.Path(td) / "test.apex"
+            payload = b"EXT4_SUPERBLOCK_PAYLOAD_" * 256
+            with zipfile.ZipFile(ap, "w", compression=zipfile.ZIP_STORED) as zf:
+                zf.writestr("apex_manifest.pb", b"\x0a\x04test")
+                zf.writestr("apex_payload.img", payload)
+            off, sz = cam.find_apex_payload_span(ap)
+            self.assertEqual(sz, len(payload))
+            with ap.open("rb") as f:
+                f.seek(off)
+                self.assertEqual(f.read(sz), payload)
+
+    def test_rejects_compressed_apex_payload(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ap = pathlib.Path(td) / "compressed.apex"
+            with zipfile.ZipFile(ap, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr("apex_payload.img", b"A" * 4096)
+            with self.assertRaisesRegex(RuntimeError, "compressed"):
+                cam.find_apex_payload_span(ap)
+
+
+class TestMountAndOwnershipSafety(unittest.TestCase):
+    def test_is_mountpoint_active_handles_octal_spaces_and_child_mounts(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td) / "my runtime"
+            child = base / ".stage-1" / "sys"
+            child.mkdir(parents=True)
+            mounts = pathlib.Path(td) / "mounts"
+            escaped = os.path.realpath(str(child)).replace(" ", r"\040")
+            mounts.write_text(f"/dev/mapper/headless-cam-sys-1 {escaped} ext4 ro 0 0\n", encoding="utf-8")
+            self.assertTrue(cam.is_mountpoint_active(base, proc_mounts=mounts))
+            self.assertTrue(cam.is_mountpoint_active(child, proc_mounts=mounts))
+            other = pathlib.Path(td) / "other"
+            other.mkdir()
+            self.assertFalse(cam.is_mountpoint_active(other, proc_mounts=mounts))
+
+    def test_validate_claimable_refuses_unrelated_files(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = pathlib.Path(td) / "unrelated"
+            d.mkdir()
+            (d / "important.txt").write_text("keep", encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "refusing to claim"):
+                cam._validate_claimable_runtime_dir(d)
+
+    def test_teardown_refuses_unmarked_dir_and_preserves_unrelated_files(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = pathlib.Path(td) / "mistyped"
+            d.mkdir()
+            (d / "notes.txt").write_text("do not delete", encoding="utf-8")
+            (d / ".stage-notes").write_text("plain file", encoding="utf-8")
+            with mock.patch.object(cam, "_require_root"):
+                with self.assertRaisesRegex(RuntimeError, "refusing to tear down"):
+                    cam.teardown_runtime(d)
+            self.assertTrue((d / "notes.txt").exists())
+            self.assertFalse((d / ".lock").exists())
+
+    @unittest.skipIf(os.name != "posix", "symlink ownership checks require POSIX")
+    def test_publish_runtime_generation_refuses_unrelated_live_and_dangling_symlinks(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            live_target = root / "other_target"
+            live_target.mkdir()
+            for idx, bad_target in enumerate((str(live_target), "/nonexistent/dangling-target")):
+                rt = root / f"rt_{idx}"
+                rt.mkdir()
+                gen = rt / ".runtime.10.20"
+                gen.mkdir()
+                (gen / cam.GEN_MARKER_FILE).write_text(cam.GEN_MARKER_CONTENT, encoding="utf-8")
+                os.symlink(bad_target, rt / "runtime")
+                with self.assertRaisesRegex(RuntimeError, "refusing to replace non-runtime path"):
+                    cam._publish_runtime_generation(rt, gen)
+                self.assertEqual(os.readlink(rt / "runtime"), bad_target)
+
+    @unittest.skipIf(os.name != "posix", "teardown symlink + lock inode test requires POSIX")
+    def test_teardown_removes_owned_artifacts_and_preserves_lock_and_foreign(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            rt = pathlib.Path(td) / "rt"
+            rt.mkdir()
+            (rt / cam.RUNTIME_MARKER_FILE).write_text(cam.RUNTIME_MARKER_CONTENT, encoding="utf-8")
+            lock = rt / ".lock"
+            lock.write_text("", encoding="utf-8")
+            lock_ino = lock.stat().st_ino
+            gen = rt / ".runtime.1.2"
+            gen.mkdir()
+            (gen / cam.GEN_MARKER_FILE).write_text(cam.GEN_MARKER_CONTENT, encoding="utf-8")
+            os.symlink(gen.name, rt / "runtime")
+            foreign = rt / "keep.txt"
+            foreign.write_text("safe", encoding="utf-8")
+
+            with (
+                mock.patch.object(cam, "_require_root"),
+                mock.patch.object(cam, "is_mountpoint_active", return_value=False),
+            ):
+                cam.teardown_runtime(rt)
+
+            self.assertFalse(gen.exists())
+            self.assertFalse((rt / "runtime").is_symlink())
+            self.assertFalse((rt / cam.RUNTIME_MARKER_FILE).exists())
+            self.assertTrue(foreign.is_file())
+            self.assertTrue(lock.is_file())
+            self.assertEqual(lock.stat().st_ino, lock_ino)
+
+    def test_cleanup_stage_dir_skips_dmsetup_remove_when_mounts_active(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            stage = pathlib.Path(td) / ".stage-abc"
+            stage.mkdir()
+            (stage / cam.STAGE_MARKER_FILE).write_text(cam.STAGE_MARKER_CONTENT, encoding="utf-8")
+            (stage / cam.STAGE_DM_NAME_FILE).write_text("headless-cam-sys-99\n", encoding="utf-8")
+            (stage / "apex").mkdir()
+            (stage / "sys").mkdir()
+
+            calls: list[list[str]] = []
+
+            def fake_run(cmd: list[str], **_kw: object) -> mock.Mock:
+                calls.append(cmd)
+                if cmd[0] == "umount":
+                    return mock.Mock(returncode=32, stdout="", stderr="busy")
+                return mock.Mock(returncode=0, stdout="", stderr="")
+
+            with (
+                mock.patch.object(cam, "is_mountpoint_active", return_value=True),
+                mock.patch.object(cam.subprocess, "run", side_effect=fake_run),
+            ):
+                errs = cam._cleanup_stage_dir(stage, assume_mounted_apex=True, assume_mounted_sys=True)
+
+            self.assertTrue(errs)
+            self.assertTrue(stage.exists())
+            self.assertFalse(any(c[0] == "dmsetup" and c[1] == "remove" for c in calls))
+
+    def test_verify_apex_loop_mount_checks_ro_backing_offset_and_size(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            apex_dir = root / "apex"
+            apex_dir.mkdir()
+            vendor_apex = root / "cam.apex"
+            vendor_apex.write_bytes(b"APEX")
+            other_file = root / "other.img"
+            other_file.write_bytes(b"OTHER")
+
+            sys_block = root / "sys_block"
+            loop_dir = sys_block / "loop7" / "loop"
+            loop_dir.mkdir(parents=True)
+            (loop_dir / "backing_file").write_text(str(vendor_apex) + "\n", encoding="utf-8")
+            (loop_dir / "offset").write_text("4096\n", encoding="utf-8")
+            (loop_dir / "sizelimit").write_text("65536\n", encoding="utf-8")
+
+            mounts = root / "mounts"
+            mounts.write_text(f"/dev/loop7 {apex_dir} ext4 ro,relatime 0 0\n", encoding="utf-8")
+
+            ok, reason = cam.verify_apex_loop_mount(
+                apex_dir, vendor_apex, 4096, 65536, proc_mounts=mounts, sys_block_dir=sys_block
+            )
+            self.assertTrue(ok, reason)
+
+            # Reject rw mount
+            mounts.write_text(f"/dev/loop7 {apex_dir} ext4 rw,relatime 0 0\n", encoding="utf-8")
+            ok_rw, _ = cam.verify_apex_loop_mount(
+                apex_dir, vendor_apex, 4096, 65536, proc_mounts=mounts, sys_block_dir=sys_block
+            )
+            self.assertFalse(ok_rw)
+
+            # Reject non-loop mount
+            mounts.write_text(f"/dev/sda1 {apex_dir} ext4 ro,relatime 0 0\n", encoding="utf-8")
+            ok_nonloop, _ = cam.verify_apex_loop_mount(
+                apex_dir, vendor_apex, 4096, 65536, proc_mounts=mounts, sys_block_dir=sys_block
+            )
+            self.assertFalse(ok_nonloop)
+
+            # Reject mismatched backing_file, offset, or sizelimit
+            mounts.write_text(f"/dev/loop7 {apex_dir} ext4 ro,relatime 0 0\n", encoding="utf-8")
+            (loop_dir / "backing_file").write_text(str(other_file) + "\n", encoding="utf-8")
+            self.assertFalse(
+                cam.verify_apex_loop_mount(
+                    apex_dir, vendor_apex, 4096, 65536, proc_mounts=mounts, sys_block_dir=sys_block
+                )[0]
+            )
+            (loop_dir / "backing_file").write_text(str(vendor_apex) + "\n", encoding="utf-8")
+            (loop_dir / "offset").write_text("8192\n", encoding="utf-8")
+            self.assertFalse(
+                cam.verify_apex_loop_mount(
+                    apex_dir, vendor_apex, 4096, 65536, proc_mounts=mounts, sys_block_dir=sys_block
+                )[0]
+            )
+
+    @unittest.skipIf(os.name != "posix", "POSIX permissions and O_NOFOLLOW checks require POSIX")
+    def test_verify_trusted_path_and_nofollow_lock(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            rt = root / "rt"
+            rt.mkdir(mode=0o755)
+            # Group/world-writable or sticky runtime leaf dir rejected
+            os.chmod(rt, 0o775)
+            with self.assertRaises(PermissionError):
+                cam.verify_trusted_path(rt, expect_dir=True, strict_ancestors=False)
+            os.chmod(rt, 0o1777)
+            with self.assertRaises(PermissionError):
+                cam.verify_trusted_path(rt, expect_dir=True, strict_ancestors=False)
+            os.chmod(rt, 0o755)
+            cam.verify_trusted_path(rt, expect_dir=True, strict_ancestors=False)
+
+            # Sticky owned ancestor is allowed, while non-sticky writable ancestor is rejected
+            sticky_parent = root / "sticky_parent"
+            sticky_parent.mkdir(mode=0o755)
+            os.chmod(sticky_parent, 0o1777)
+            sticky_leaf = sticky_parent / "rt"
+            sticky_leaf.mkdir(mode=0o755)
+
+            writable_parent = root / "writable_parent"
+            writable_parent.mkdir(mode=0o755)
+            os.chmod(writable_parent, 0o777)
+            writable_leaf = writable_parent / "rt"
+            writable_leaf.mkdir(mode=0o755)
+
+            real_lstat = os.lstat
+            my_uid = os.geteuid()
+
+            def _fake_lstat(p: object) -> os.stat_result:
+                st = real_lstat(p)
+                if st.st_uid == 0 and my_uid != 0:
+                    return os.stat_result(
+                        (
+                            st.st_mode,
+                            st.st_ino,
+                            st.st_dev,
+                            st.st_nlink,
+                            my_uid,
+                            st.st_gid,
+                            st.st_size,
+                            st.st_atime,
+                            st.st_mtime,
+                            st.st_ctime,
+                        )
+                    )
+                return st
+
+            try:
+                with mock.patch("os.lstat", side_effect=_fake_lstat):
+                    cam.verify_trusted_path(sticky_leaf, expect_dir=True, strict_ancestors=True)
+                    with self.assertRaises(PermissionError):
+                        cam.verify_trusted_path(writable_leaf, expect_dir=True, strict_ancestors=True)
+            finally:
+                os.chmod(sticky_parent, 0o755)
+                os.chmod(writable_parent, 0o755)
+
+            # Symlinked .lock rejected via O_NOFOLLOW
+            victim = root / "victim"
+            victim.write_text("keep", encoding="utf-8")
+            os.symlink(str(victim), rt / ".lock")
+            with self.assertRaises(OSError):
+                with cam._runtime_lock(rt):
+                    pass
+
+    @unittest.skipIf(os.name != "posix", "generation tree permission checks require POSIX")
+    def test_validate_generation_tree_rejects_writable_or_unexpected_files(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            gen = pathlib.Path(td) / ".runtime.1.2"
+            (gen / "bionic").mkdir(parents=True, mode=0o755)
+            (gen / "syslib64" / "bootstrap").mkdir(parents=True, mode=0o755)
+            (gen / cam.GEN_MARKER_FILE).write_text(cam.GEN_MARKER_CONTENT, encoding="utf-8")
+            for _, fn, mode in cam.BIONIC_FILES:
+                f = gen / "bionic" / fn
+                f.write_bytes(b"ELF")
+                os.chmod(f, mode)
+            for rel in cam.SYSTEM_LIB64_FILES:
+                f = gen / "syslib64" / rel
+                f.write_bytes(b"SO")
+                os.chmod(f, 0o644)
+
+            cam._validate_generation_tree_trusted(gen)
+
+            # World-writable linker64 must be rejected
+            os.chmod(gen / "bionic" / "linker64", 0o777)
+            with self.assertRaises(PermissionError):
+                cam._validate_generation_tree_trusted(gen)
+            os.chmod(gen / "bionic" / "linker64", 0o755)
+
+            # Extra unexpected file in bionic must be rejected
+            (gen / "bionic" / "evil.so").write_bytes(b"BAD")
+            with self.assertRaisesRegex(RuntimeError, "unexpected files"):
+                cam._validate_generation_tree_trusted(gen)
+
+    def test_teardown_preserves_marker_when_unverified_apex_mount_present(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            rt = pathlib.Path(td) / "rt"
+            rt.mkdir(mode=0o755)
+            marker = rt / cam.RUNTIME_MARKER_FILE
+            marker.write_text(cam.RUNTIME_MARKER_CONTENT, encoding="utf-8")
+            apex = rt / "apex"
+            apex.mkdir(mode=0o755)
+            fake_vendor_apex = pathlib.Path(td) / "cam.apex"
+            with zipfile.ZipFile(fake_vendor_apex, "w", compression=zipfile.ZIP_STORED) as zf:
+                zf.writestr("apex_payload.img", b"X" * 4096)
+
+            umount_called = False
+
+            def fake_umount(_target: pathlib.Path):
+                nonlocal umount_called
+                umount_called = True
+                return None
+
+            with (
+                mock.patch.object(cam, "_require_root"),
+                mock.patch.object(cam, "is_mountpoint_active", return_value=True),
+                mock.patch.object(cam, "verify_apex_loop_mount", return_value=(False, "unrelated mount")),
+                mock.patch.object(cam, "_umount_checked", side_effect=fake_umount),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "refusing to unmount unverified mount"):
+                    cam.teardown_runtime(rt, vendor_apex=fake_vendor_apex)
+
+            self.assertFalse(umount_called)
+            # Marker must remain intact when teardown fails!
+            self.assertTrue(marker.is_file())
+
+
+class TestWorkerCommandBuilder(unittest.TestCase):
+    def test_build_worker_command_contains_rprivate_mounts_and_shims(self) -> None:
+        rt = pathlib.Path("/run/headless-camera")
+        lib = pathlib.Path("/usr/local/lib/headless-camera")
+        cmd, env = cam.build_worker_command(
+            ["--camera", "1", "--width", "1280", "--height", "720"],
+            runtime_dir=rt,
+            lib_dir=lib,
+            skip_cat_types="11",
+            prop_env={"HEADLESS_CAMERA_SOC_REV": "3"},
+        )
+        self.assertEqual(cmd[:3], ["unshare", "-m", "sh"])
+        script = cmd[4]
+        self.assertIn("mount --make-rprivate /", script)
+        self.assertIn("usf_spectral_api.so", script)
+        self.assertIn("libheadless_catpipe_shim.so", script)
+        self.assertIn("HEADLESS_CAMERA_SKIP_CAT_TYPES=11", script)
+        self.assertIn("cd /", script)
+        self.assertIn("headless-camera-worker", script)
+        self.assertEqual(env["HEADLESS_CAMERA_SOC_REV"], "3")
+
+    def test_rejects_dotdot_traversal_and_normalizes_relative_paths(self) -> None:
+        # Reject '..' parent traversal in verify_trusted_path and build_worker_command
+        with self.assertRaises(PermissionError):
+            cam.verify_trusted_path(pathlib.Path("/tmp/sym/../other"), expect_dir=True)
+        with self.assertRaises(PermissionError):
+            cam.build_worker_command(
+                ["--list-cameras"],
+                runtime_dir=pathlib.Path("/run/sym/../headless-camera"),
+                lib_dir=pathlib.Path("/usr/local/lib/headless-camera"),
+                prop_env={},
+            )
+        with self.assertRaises(PermissionError):
+            cam.build_worker_command(
+                ["--list-cameras"],
+                runtime_dir=pathlib.Path("/run/headless-camera"),
+                lib_dir=pathlib.Path("/usr/local/sym/../lib"),
+                prop_env={},
+            )
+
+        # Relative runtime/lib paths are converted to absolute paths before `cd /`
+        rel_rt = pathlib.Path("rel_runtime_dir")
+        rel_lib = pathlib.Path("rel_lib_dir")
+        cmd, _ = cam.build_worker_command(
+            ["--list-cameras"],
+            runtime_dir=rel_rt,
+            lib_dir=rel_lib,
+            prop_env={},
+        )
+        script = cmd[4]
+        expected_rt = pathlib.Path(os.getcwd()) / rel_rt
+        expected_lib = pathlib.Path(os.getcwd()) / rel_lib
+        self.assertIn(str(expected_rt / "apex"), script)
+        self.assertIn(str(expected_lib / "headless-camera-worker"), script)
+        self.assertIn(str(expected_lib / "shim" / "usf_spectral_api.so"), script)
+
+        # cmd_list_cameras must pass verified canonical paths from _verify_runtime_and_assets
+        verified_rt = pathlib.Path("/verified/rt")
+        verified_lib = pathlib.Path("/verified/lib")
+        args = cam.build_parser().parse_args(
+            ["--runtime-dir", "raw_rt", "--lib-dir", "raw_lib", "list-cameras"]
+        )
+        seen_kwargs: dict[str, object] = {}
+
+        def fake_build(worker_args, **kwargs):
+            seen_kwargs.update(kwargs)
+            return (["true"], {})
+
+        with (
+            mock.patch.object(cam, "_require_root"),
+            mock.patch.object(cam, "_verify_runtime_and_assets", return_value=(verified_rt, verified_lib)),
+            mock.patch.object(cam, "build_worker_command", side_effect=fake_build),
+            mock.patch.object(cam.subprocess, "run", return_value=mock.Mock(returncode=0)),
+        ):
+            rc = cam.cmd_list_cameras(args)
+        self.assertEqual(rc, 0)
+        self.assertEqual(seen_kwargs["runtime_dir"], verified_rt)
+        self.assertEqual(seen_kwargs["lib_dir"], verified_lib)
+
+
+if __name__ == "__main__":
+    unittest.main()

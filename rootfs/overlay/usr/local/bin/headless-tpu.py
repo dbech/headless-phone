@@ -985,18 +985,20 @@ def _read_tensor_info(r: _FlatBufReader, tensor_tbl: int) -> dict[str, Any]:
     q_f = r.table_field(tensor_tbl, 4)
     scale = 1.0
     zero_point = 0
+    quant_scales: list[float] = []
+    quant_zero_points: list[int] = []
     if q_f:
         q_tbl = r._deref_offset(q_f)
         sc_f = r.table_field(q_tbl, 2)
         zp_f = r.table_field(q_tbl, 3)
         if sc_f:
-            scales = r.read_f32_vec(sc_f)
-            if scales:
-                scale = float(scales[0])
+            quant_scales = [float(s) for s in r.read_f32_vec(sc_f)]
+            if quant_scales:
+                scale = quant_scales[0]
         if zp_f:
-            zps = r.read_i64_vec(zp_f)
-            if zps:
-                zero_point = int(zps[0])
+            quant_zero_points = [int(z) for z in r.read_i64_vec(zp_f)]
+            if quant_zero_points:
+                zero_point = quant_zero_points[0]
     return {
         "name": name,
         "shape": shape,
@@ -1005,6 +1007,8 @@ def _read_tensor_info(r: _FlatBufReader, tensor_tbl: int) -> dict[str, Any]:
         "buffer": buffer_idx,
         "scale": scale,
         "zero_point": zero_point,
+        "quant_scales": quant_scales,
+        "quant_zero_points": quant_zero_points,
     }
 
 
@@ -1149,17 +1153,40 @@ def strip_ssd_postprocess(tflite_bytes: bytes) -> tuple[bytes, dict[str, Any]]:
     if len(sg_outputs) < 2:
         raise ValueError(f"expected >= 2 subgraph outputs to patch in-place, got {len(sg_outputs)}")
 
-    # Extract anchors raw float32 bytes.
+    # Extract anchors as canonical float32 bytes (dequantizing uint8/int8 anchors if quantized).
     anchor_info = _read_tensor_info(r, tensors[anchor_t_idx])
     anc_buf_idx = _checked_index(int(anchor_info["buffer"]), len(buffers), "anchors buffer")
     anc_buf_tbl = buffers[anc_buf_idx]
     anc_data_f = r.table_field(anc_buf_tbl, 0)
     if not anc_data_f:
         raise ValueError("anchors tensor buffer is empty")
-    anc_bytes = r.read_bytes_vec(anc_data_f)
-    if len(anc_bytes) == 0 or (len(anc_bytes) % 16) != 0:
-        raise ValueError(f"unexpected anchors byte size: {len(anc_bytes)}")
-    num_anchors = len(anc_bytes) // 16
+    raw_anc_bytes = r.read_bytes_vec(anc_data_f)
+    anc_dtype = str(anchor_info.get("dtype", "float32"))
+    if anc_dtype == "float32":
+        if len(raw_anc_bytes) == 0 or (len(raw_anc_bytes) % 16) != 0:
+            raise ValueError(f"unexpected float32 anchors byte size: {len(raw_anc_bytes)}")
+        anc_bytes = raw_anc_bytes
+        num_anchors = len(anc_bytes) // 16
+    elif anc_dtype in ("uint8", "int8"):
+        if len(raw_anc_bytes) == 0 or (len(raw_anc_bytes) % 4) != 0:
+            raise ValueError(f"unexpected {anc_dtype} anchors byte size: {len(raw_anc_bytes)}")
+        anc_scales = anchor_info.get("quant_scales") or []
+        anc_zps = anchor_info.get("quant_zero_points") or []
+        if len(anc_scales) != 1 or len(anc_zps) != 1:
+            raise ValueError(
+                f"quantized {anc_dtype} anchors require per-tensor quantization "
+                f"(got {len(anc_scales)} scales, {len(anc_zps)} zero_points)"
+            )
+        anc_scale = float(anc_scales[0])
+        if not math.isfinite(anc_scale) or anc_scale <= 0.0:
+            raise ValueError(f"invalid quantized anchors scale: {anc_scale!r}")
+        anc_zp = int(anc_zps[0])
+        fmt = f"<{len(raw_anc_bytes)}B" if anc_dtype == "uint8" else f"<{len(raw_anc_bytes)}b"
+        vals = struct.unpack(fmt, raw_anc_bytes)
+        anc_bytes = struct.pack(f"<{len(vals)}f", *((v - anc_zp) * anc_scale for v in vals))
+        num_anchors = len(vals) // 4
+    else:
+        raise ValueError(f"unsupported anchors tensor dtype: {anc_dtype!r}")
 
     input_info = _read_tensor_info(r, tensors[sg_inputs[0]]) if sg_inputs else {}
     box_info = _read_tensor_info(r, tensors[box_t_idx])

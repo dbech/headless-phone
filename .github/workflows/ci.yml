@@ -97,7 +97,7 @@ jobs:
                 echo "  (none)"
               fi
               set +e
-              git diff --quiet "${GITHUB_EVENT_BEFORE}" HEAD -- kernel/ initramfs/ rootfs/ devices/ tools/tpu/ .github/workflows/
+              git diff --quiet "${GITHUB_EVENT_BEFORE}" HEAD -- kernel/ initramfs/ rootfs/ devices/ tools/tpu/ tools/camera/ .github/workflows/
               diff_rc=$?
               set -e
               if [[ "${diff_rc}" -eq 1 ]]; then
@@ -124,7 +124,7 @@ jobs:
                 echo "  (none)"
               fi
               set +e
-              git diff --quiet "${BASE}" HEAD -- kernel/ initramfs/ rootfs/ devices/ tools/tpu/ .github/workflows/
+              git diff --quiet "${BASE}" HEAD -- kernel/ initramfs/ rootfs/ devices/ tools/tpu/ tools/camera/ .github/workflows/
               diff_rc=$?
               set -e
               if [[ "${diff_rc}" -eq 1 ]]; then
@@ -800,10 +800,14 @@ jobs:
           echo "${SYSCTL_CFG}"
           grep -Fq 'net.ipv4.ping_group_range = 0 2147483647' <<<"${SYSCTL_CFG}"
 
-          echo "--- Checking MFC and Tensor Edge TPU userland tools ---"
+          echo "--- Checking MFC, Camera, and Tensor Edge TPU userland tools ---"
           for tool_path in \
+            /usr/local/bin/headless-camera.py \
             /usr/local/bin/headless-mfc-encode.py \
             /usr/local/bin/headless-tpu.py \
+            /usr/local/lib/headless-camera/headless-camera-worker \
+            /usr/local/lib/headless-camera/shim/usf_spectral_api.so \
+            /usr/local/lib/headless-camera/shim/libheadless_catpipe_shim.so \
             /usr/local/lib/headless-tpu/headless-tpu-worker \
             /usr/local/lib/headless-tpu/shim/libedgetpu_client.google.so \
             /usr/local/lib/headless-tpu/shim/libmetrics_logger.so \

@@ -215,6 +215,8 @@ def _build_flexbuffers_map(entries: dict[str, object]) -> bytes:
 def build_synthetic_ssd_tflite(
     *,
     anchors: list[tuple[float, float, float, float]],
+    anchor_dtype: str = "float32",
+    anchor_quant: tuple[float, int] | tuple[list[float], list[int]] | None = None,
     include_postprocess: bool = True,
     share_box_dequant: bool = False,
     score_channels: int = 91,
@@ -347,9 +349,10 @@ def build_synthetic_ssd_tflite(
 
     # 6. Tensors
     n = len(anchors)
+    anc_ty = {"float32": 0, "uint8": 3, "int8": 9}[anchor_dtype]
     tensor_specs = [
         (0, "input", [1, 320, 320, 3], 3, 0, None),
-        (1, "anchors", [n, 4], 0, 1, None),
+        (1, "anchors", [n, 4], anc_ty, 1, anchor_quant),
         (2, "boxes_u8", [1, n, 4], 3, 0, (0.1, 128)),
         (3, "boxes_f32", [1, n, 4], 0, 0, None),
         (4, "scores_u8", [1, n, score_channels], 3, 0, (1.0 / 256.0, 0)),
@@ -414,14 +417,31 @@ def build_synthetic_ssd_tflite(
             }
         )
         targets["pp_custom_opts"] = fb.add_bytes_vec(_build_flexbuffers_map(opts))
-    anc_raw = b"".join(struct.pack("<4f", *a) for a in anchors)
+    if anchor_dtype == "float32":
+        anc_raw = b"".join(struct.pack("<4f", *a) for a in anchors)
+    elif anchor_dtype == "uint8":
+        if anchor_quant is not None and not isinstance(anchor_quant[0], list):
+            sc, zp = float(anchor_quant[0]), int(anchor_quant[1])
+        else:
+            sc, zp = 1.0 / 255.0, 0
+        anc_raw = bytes(max(0, min(255, round(v / sc + zp))) for a in anchors for v in a)
+    elif anchor_dtype == "int8":
+        if anchor_quant is not None and not isinstance(anchor_quant[0], list):
+            sc, zp = float(anchor_quant[0]), int(anchor_quant[1])
+        else:
+            sc, zp = 1.0 / 127.0, 0
+        anc_raw = b"".join(struct.pack("<b", max(-128, min(127, round(v / sc + zp)))) for a in anchors for v in a)
+    else:
+        raise ValueError(anchor_dtype)
     targets["anchors_bytes"] = fb.add_bytes_vec(anc_raw)
     for idx, nm, sh, _, _, q in tensor_specs:
         targets[f"t{idx}_sh"] = fb.add_i32_vec(sh)
         targets[f"t{idx}_nm"] = fb.add_str(nm)
         if q is not None:
-            targets[f"t{idx}_qsc"] = fb.add_f32_vec([q[0]])
-            targets[f"t{idx}_qzp"] = fb.add_i64_vec([q[1]])
+            q_scales = q[0] if isinstance(q[0], list) else [q[0]]
+            q_zps = q[1] if isinstance(q[1], list) else [q[1]]
+            targets[f"t{idx}_qsc"] = fb.add_f32_vec([float(x) for x in q_scales])
+            targets[f"t{idx}_qzp"] = fb.add_i64_vec([int(x) for x in q_zps])
     for oname, _, ins, outs in op_defs:
         targets[f"{oname}_in"] = fb.add_i32_vec(ins)
         targets[f"{oname}_out"] = fb.add_i32_vec(outs)
@@ -494,6 +514,36 @@ class TestSsdStripper(unittest.TestCase):
         sg = r.read_table_vec(r.table_field(r.u32(0), 2))[0][0]
         outs, _ = r.read_i32_vec(r.table_field(sg, 2))
         self.assertEqual(outs, [3, 4])
+
+    def test_strip_ssd_dequantizes_uint8_and_int8_anchors(self) -> None:
+        want = [(0.5, 0.25, 0.4, 0.2), (0.75, 0.6, 0.3, 0.1)]
+        for dtype, q in (("uint8", (0.005, 0)), ("int8", (0.01, -10))):
+            with self.subTest(anchor_dtype=dtype):
+                raw = build_synthetic_ssd_tflite(
+                    anchors=want,
+                    anchor_dtype=dtype,
+                    anchor_quant=q,
+                )
+                _, meta = tpu.strip_ssd_postprocess(raw)
+                self.assertEqual(meta["num_anchors"], 2)
+                anc_f32 = struct.unpack("<8f", base64.b64decode(meta["anchors_f32_b64"]))
+                flat_want = [v for tup in want for v in tup]
+                for got_v, want_v in zip(anc_f32, flat_want):
+                    self.assertAlmostEqual(got_v, want_v, delta=q[0])
+
+        # Missing quantization parameters on quantized anchors must fail explicitly
+        missing_q = build_synthetic_ssd_tflite(anchors=want, anchor_dtype="uint8", anchor_quant=None)
+        with self.assertRaisesRegex(ValueError, "per-tensor quantization"):
+            tpu.strip_ssd_postprocess(missing_q)
+
+        # Per-axis quantization (multiple scales/zero_points) must fail explicitly
+        per_axis_q = build_synthetic_ssd_tflite(
+            anchors=want,
+            anchor_dtype="uint8",
+            anchor_quant=([0.005, 0.01], [0, 0]),
+        )
+        with self.assertRaisesRegex(ValueError, "per-tensor quantization"):
+            tpu.strip_ssd_postprocess(per_axis_q)
 
     def test_strip_ssd_rejects_invalid_and_non_ssd_models(self) -> None:
         with self.assertRaises(ValueError):

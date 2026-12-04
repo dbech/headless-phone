@@ -133,6 +133,7 @@ V4L2_ENC_CMD_STOP = 1
 # V4L2 MPEG/codec encoder controls (uapi/linux/v4l2-controls.h)
 V4L2_CID_MPEG_VIDEO_GOP_SIZE = 0x009909CB
 V4L2_CID_MPEG_VIDEO_BITRATE = 0x009909CF
+V4L2_CID_MPEG_VIDEO_FRAME_RC_ENABLE = 0x009909D7
 V4L2_CID_MPEG_VIDEO_PREPEND_SPSPPS_TO_IDR = 0x00990A84
 
 POLLIN = getattr(select, "POLLIN", 0x0001)
@@ -937,6 +938,7 @@ class ExynosMfcEncoder:
                 else:
                     raise
 
+            self._set_ctrl_best_effort(V4L2_CID_MPEG_VIDEO_FRAME_RC_ENABLE, 1, "frame_rc_enable")
             self._set_ctrl_best_effort(V4L2_CID_MPEG_VIDEO_BITRATE, self.bitrate, "bitrate")
             self._set_ctrl_best_effort(V4L2_CID_MPEG_VIDEO_GOP_SIZE, self.gop, "gop_size")
             if self.codec in ("h264", "hevc"):
@@ -1068,6 +1070,8 @@ class ExynosMfcEncoder:
                 out_stream.write(slot.mm[data_offset : data_offset + payload_len])
             finally:
                 _sync_dmabuf(slot.fd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ)
+            if not out_stream.seekable():
+                out_stream.flush()
             self.bytes_written += payload_len
             self.packets_emitted += 1
 

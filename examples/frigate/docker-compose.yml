@@ -1,0 +1,27 @@
+# Vanilla, unprivileged Frigate NVR container for Pixel 6 / 6 Pro (headless-phone).
+#
+# Hardware acceleration runs outside the container in dedicated host systemd services:
+#   - headless-frigate-tpu.service    -> Google Tensor Edge TPU (/dev/abrolhos) via ZMQ IPC
+#   - headless-frigate-camera.service -> Internal camera ISP + Exynos MFC H.264 -> go2rtc RTSP
+
+services:
+  frigate:
+    container_name: frigate
+    image: ghcr.io/blakeblackshear/frigate:stable
+    restart: unless-stopped
+    stop_grace_period: 30s
+    shm_size: "256mb"
+    volumes:
+      - /etc/localtime:/etc/localtime:ro
+      - /var/lib/headless-frigate/config:/config
+      - /var/lib/headless-frigate/media:/media/frigate
+      - /run/headless-frigate:/run/headless-frigate
+      - type: tmpfs
+        target: /tmp/cache
+        tmpfs:
+          size: 134217728
+    ports:
+      - "8971:8971"             # Authenticated HTTPS Web UI & API
+      - "127.0.0.1:8554:8554"   # Loopback-only go2rtc RTSP ingest for camera-mfc-publisher.py
+      - "8555:8555/tcp"         # WebRTC live view over TCP
+      - "8555:8555/udp"         # WebRTC live view over UDP

@@ -814,6 +814,39 @@ class TestMockedMfcEncodeLifecycle(unittest.TestCase):
             self.assertEqual(rc2, 1)
             self.assertEqual(out_existing.read_bytes(), b"KEEPME")
 
+    def test_enables_frame_rc_before_bitrate_and_flushes_non_seekable_stream(self) -> None:
+        w, h = 64, 32
+        frame = b"\x40" * (w * h) + b"\x80" * (w * (h // 2))
+        drv = _FakeMfcDriver(stride_pad=0, pipeline_delay=0)
+
+        class _PipeOut(io.BytesIO):
+            def __init__(self) -> None:
+                super().__init__()
+                self.flush_calls = 0
+
+            def seekable(self) -> bool:
+                return False
+
+            def flush(self) -> None:
+                self.flush_calls += 1
+                super().flush()
+
+        pipe_out = _PipeOut()
+        with self._run_with_driver(drv):
+            with mfc.ExynosMfcEncoder(w, h, "h264", bitrate=2_000_000) as enc:
+                enc.encode_frame(frame, pipe_out)
+                enc.encode_frame(frame, pipe_out)
+                enc.flush(pipe_out)
+
+        self.assertEqual(drv.ctrls_set.get(mfc.V4L2_CID_MPEG_VIDEO_FRAME_RC_ENABLE), 1)
+        self.assertEqual(drv.ctrls_set.get(mfc.V4L2_CID_MPEG_VIDEO_BITRATE), 2_000_000)
+        ctrl_events = [ev[1][0] for ev in drv.events if ev[0] == "S_CTRL"]
+        self.assertLess(
+            ctrl_events.index(mfc.V4L2_CID_MPEG_VIDEO_FRAME_RC_ENABLE),
+            ctrl_events.index(mfc.V4L2_CID_MPEG_VIDEO_BITRATE),
+        )
+        self.assertGreaterEqual(pipe_out.flush_calls, 2)
+
     def test_cleanup_on_exception_during_encode_and_partial_open(self) -> None:
         # Case 1: Hardware error mid-encode -> STREAMOFF + close all mmaps & fds
         drv1 = _FakeMfcDriver(fail_qbuf_out_on_frame=3)

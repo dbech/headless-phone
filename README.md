@@ -13,7 +13,7 @@ Turn cracked-screen or retired Pixel phones into silent, low-power Linux servers
 - **936 Mbps wired Gigabit Ethernet** over USB-C docks (`r8152`, USB 3.0 hubs, simultaneous PD power sink) and **Wi-Fi 6** (`bcmdhd4389` over standard `nl80211` / `wpa_supplicant`)
 - **First-class Docker** — `docker-ce`, `containerd`, `buildx`, and `compose` on cgroups v2, OverlayFS, and `iptables-nft`
 - **Zero proprietary Android blobs redistributed** — stock `/vendor` firmware and bionic runtime libraries remain on the device's own `super` partition and are accessed strictly read-only (`dm-linear` with AOSP `liblp` SHA-256 verification) at runtime (the Debian rootfs includes Debian's redistributable `non-free-firmware` `firmware-realtek` package for USB-C Ethernet NICs)
-- **Hardware extras on pure Linux** — 16-rail `s2mpg10/11-odpm` power telemetry (`headless-power-metrics.py` + Prometheus export), **4K hardware H.264/HEVC/VP8/VP9 video encoding** (`headless-mfc-encode.py`, up to 84.8 FPS 4K HEVC at 0.67 W SoC), **Google Tensor Edge TPU inference** (`headless-tpu.py`, Binder-free on-device TFLite compiler + DarwiNN runtime running SSD MobileDet COCO at 1.24 ms TPU / 3.3 ms persistent pipe = ~300 FPS at 0.31 W TPU rail), AoC DSP + 8 GHz UWB 6LoWPAN (`wpan0`), and deep sleep (`mem`) with RTC wake
+- **Hardware extras on pure Linux** — 16-rail `s2mpg10/11-odpm` power telemetry (`headless-power-metrics.py` + Prometheus export), **4K hardware H.264/HEVC/VP8/VP9 video encoding** (`headless-mfc-encode.py`, up to 84.8 FPS 4K HEVC at 0.67 W SoC), **internal camera ISP capture** (`headless-camera.py`, rear 50 MP GN1 & front 11 MP IMX663 NV12 streaming/snapshots with zero Android init), **Google Tensor Edge TPU inference** (`headless-tpu.py`, Binder-free on-device TFLite compiler + DarwiNN runtime running SSD MobileDet COCO at 1.24 ms TPU / 3.3 ms persistent pipe = ~300 FPS at 0.31 W TPU rail), **turnkey Frigate NVR example** ([examples/frigate/](examples/frigate/)), AoC DSP + 8 GHz UWB 6LoWPAN (`wpan0`), and deep sleep (`mem`) with RTC wake
 
 ## Supported Devices
 
@@ -174,7 +174,7 @@ You can also pass `--config node.yaml` (or generate standalone seed files with `
 
 ## Hardware Acceleration *(Pixel 6 Pro `raven`)*
 
-Both accelerators are preinstalled in the Debian rootfs image and redistribute **no proprietary Android `/vendor` or `super` binaries** (stock `/vendor` and `com.android.runtime.apex` files are read at runtime from the phone's own read-only `super` partition; the base Debian rootfs does include Debian's redistributable `non-free-firmware` `firmware-realtek` package for USB-C Ethernet NICs).
+All three accelerators are preinstalled in the Debian rootfs image and redistribute **no proprietary Android `/vendor` or `super` binaries** (stock `/vendor` and `com.android.runtime.apex` files are read at runtime from the phone's own read-only `super` partition; the base Debian rootfs does include Debian's redistributable `non-free-firmware` `firmware-realtek` package for USB-C Ethernet NICs).
 
 > **Note:** The `--test-pattern`, container muxing (`.mp4`/`.mkv`), and JPEG/PNG auto-resize examples below use `ffmpeg` (`sudo apt install ffmpeg`). Raw `--raw-nv12` piping and raw `.rgb` tensor inference work with zero extra packages.
 
@@ -210,6 +210,33 @@ sudo headless-tpu.py detect-ssd mobiledet_tpu.dgc --meta mobiledet_tpu.json --in
 sudo headless-tpu.py serve mobiledet_tpu.dgc --power-state 6
 ```
 
+### Internal Camera ISP Capture (`headless-camera.py`)
+
+Drives the phone's rear (`--camera 0`) and front (`--camera 1`) cameras directly through the GS101 hardware ISP (`/dev/lwis-*`) using in-place read-only loop mounting of the phone's own camera HAL APEX — with zero Android init, zero `servicemanager`, and zero proprietary binary redistribution:
+
+```bash
+# Prepare ephemeral /run/headless-camera runtime + in-place APEX loop mount
+sudo headless-camera.py setup
+
+# List cameras and supported YUV_420_888 resolutions (up to 4080x3072 rear / 3264x2448 front)
+sudo headless-camera.py list-cameras
+
+# Capture a single JPEG snapshot (or .nv12 without ffmpeg)
+sudo headless-camera.py snapshot --camera 0 --width 1280 --height 720 -o photo.jpg
+
+# Pipe live 720p NV12 frames directly into hardware Exynos MFC H.264 encoding
+sudo headless-camera.py stream --camera 0 --width 1280 --height 720 --fps 15 \
+  | sudo headless-mfc-encode.py --raw-nv12 -i - --width 1280 --height 720 --fps 15 --bitrate 2M --codec h264 -o live.h264
+```
+
+### Example Project: All-in-One Frigate NVR ([examples/frigate/](examples/frigate/))
+
+Turn a single Pixel 6 / 6 Pro into a sub-watt AI NVR running stock, unprivileged `ghcr.io/blakeblackshear/frigate:stable`:
+
+- Uses **Google Tensor Edge TPU (`/dev/abrolhos`)** via Frigate's built-in `type: zmq` IPC detector (`tpu-zmq-bridge.py`), auto-compiling Frigate's bundled `/cpu_model.tflite` on-device in 0.71 s (3.68 ms burst / ~272 FPS).
+- Streams the **phone's own internal camera** via `headless-camera.py` → Exynos MFC H.264 (`/dev/video7`) → Frigate's built-in `go2rtc` RTSP server, drawing **0.78 W** total SoC ODPM power while running live detection, recording, and Web UI.
+- See [examples/frigate/README.md](examples/frigate/README.md) for architecture, benchmarks, and one-command deployment (`sudo bash examples/frigate/setup.sh`).
+
 ## Safety & Recovery
 
 - **A/B slot preservation:** Flash `headless-phone` to one slot (`a` or `b`) while keeping the opposite slot as a known-good boot fallback during kernel iteration. Note that `userdata` is shared across slots — returning to stock Android requires wiping/restoring `userdata` with a factory image.
@@ -224,7 +251,8 @@ sudo headless-tpu.py serve mobiledet_tpu.dgc --power-state 6
 - [docs/plan.md](docs/plan.md) — Bring-up milestones, verification log, and hardware roadmap
 - `devices/<codename>/` — Per-device kernel/boot profiles (`device.env`, `modules.boot`)
 - `kernel/`, `initramfs/`, `rootfs/` — Reproducible kernel, Header v4 boot image, and Debian rootfs builders
-- `tools/` — Cross-platform host tools (`flash.py`, `mkconfig.py`, `update-firmware.py`) and pure-C Tensor Edge TPU Binder-free shims/worker (`tools/tpu/`)
+- `tools/` — Cross-platform host tools (`flash.py`, `mkconfig.py`, `update-firmware.py`) and pure-C Binder-free shims/workers for Tensor Edge TPU (`tools/tpu/`) and Pixel camera ISP (`tools/camera/`)
+- `examples/` — End-to-end example projects, including [Frigate NVR on Tensor Edge TPU + internal camera](examples/frigate/)
 - `tests/` — Unit test suite (`python -m unittest discover -s tests -v`)
 
 ## Licensing
