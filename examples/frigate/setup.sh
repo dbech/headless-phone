@@ -26,6 +26,12 @@
 #   --height H        Camera capture height (default: 720)
 #   --fps F           Camera capture & MFC encode FPS (default: 15)
 #   --bitrate BPS     MFC H.264 bitrate in bps per stream (default: 2000000)
+#   --night-mode M    Color night-vision AE: off (default), auto, or on
+#   --max-exposure-ms N Max shutter ms in night mode 33..500 (default: 200)
+#   --max-iso N       Max sensor ISO in night mode 400..10000 (default: 4800)
+#   --night-target-luma N Target mean luma in night mode 20..180 (default: 75)
+#   --ev-comp N       HAL AE bias in 1/6 EV steps -24..24 (default: 0)
+#   --focus-distance D Optional manual focus lock in diopters 0.0..15.0 (0=infinity)
 #   --power-state N   Tensor Edge TPU DVFS power state 0..7 (default: 6)
 #   --force-config    Overwrite existing /var/lib/headless-frigate/config/config.yml
 #   --teardown        Stop and remove Frigate container + host systemd services
@@ -44,6 +50,13 @@ WIDTH="1280"
 HEIGHT="720"
 FPS="15"
 BITRATE="2000000"
+NIGHT_MODE="off"
+MAX_EXPOSURE_MS="200"
+MAX_ISO="4800"
+NIGHT_TARGET_LUMA="75"
+EV_COMP="0"
+FOCUS_DISTANCE=""
+HAS_EXPOSURE_FOCUS_FLAG="0"
 POWER_STATE="6"
 FORCE_CONFIG="0"
 DO_TEARDOWN="0"
@@ -80,13 +93,19 @@ while [[ $# -gt 0 ]]; do
     --width)        WIDTH="${2:?--width requires a value}"; shift 2 ;;
     --height)       HEIGHT="${2:?--height requires a value}"; shift 2 ;;
     --fps)          FPS="${2:?--fps requires a value}"; shift 2 ;;
-    --bitrate)      BITRATE="${2:?--bitrate requires a value}"; shift 2 ;;
-    --power-state)  POWER_STATE="${2:?--power-state requires a value}"; shift 2 ;;
+    --bitrate)           BITRATE="${2:?--bitrate requires a value}"; shift 2 ;;
+    --night-mode)        NIGHT_MODE="${2:?--night-mode requires a value}"; HAS_EXPOSURE_FOCUS_FLAG="1"; shift 2 ;;
+    --max-exposure-ms)   MAX_EXPOSURE_MS="${2:?--max-exposure-ms requires a value}"; HAS_EXPOSURE_FOCUS_FLAG="1"; shift 2 ;;
+    --max-iso)           MAX_ISO="${2:?--max-iso requires a value}"; HAS_EXPOSURE_FOCUS_FLAG="1"; shift 2 ;;
+    --night-target-luma) NIGHT_TARGET_LUMA="${2:?--night-target-luma requires a value}"; HAS_EXPOSURE_FOCUS_FLAG="1"; shift 2 ;;
+    --ev-comp)           EV_COMP="${2:?--ev-comp requires a value}"; HAS_EXPOSURE_FOCUS_FLAG="1"; shift 2 ;;
+    --focus-distance)    FOCUS_DISTANCE="${2:?--focus-distance requires a value}"; HAS_EXPOSURE_FOCUS_FLAG="1"; shift 2 ;;
+    --power-state)       POWER_STATE="${2:?--power-state requires a value}"; shift 2 ;;
     --no-camera)    HAS_NO_CAMERA_FLAG="1"; shift ;;
     --force-config) FORCE_CONFIG="1"; shift ;;
     --teardown)     DO_TEARDOWN="1"; shift ;;
     -h|--help)
-      sed -n '2,32p' "$0"
+      sed -n '2,37p' "$0"
       exit 0
       ;;
     *)
@@ -148,14 +167,80 @@ if [[ "${HAS_NO_CAMERA_FLAG}" == "1" ]]; then
   ENABLE_CAMERA="0"
 fi
 
-for kv in "width:${WIDTH}" "height:${HEIGHT}" "fps:${FPS}" "bitrate:${BITRATE}" "power-state:${POWER_STATE}"; do
-  k="${kv%%:*}"
-  v="${kv#*:}"
-  if [[ ! "${v}" =~ ^[0-9]+$ ]]; then
-    echo "ERROR: --${k} must be a non-negative integer (got '${v}')" >&2
+normalize_uint() {
+  local raw="$1"
+  if [[ ! "${raw}" =~ ^[0-9]+$ ]]; then
+    return 1
+  fi
+  local stripped="${raw#"${raw%%[!0]*}"}"
+  if [[ -z "${stripped}" ]]; then
+    stripped="0"
+  fi
+  if (( ${#stripped} > 10 )); then
+    return 1
+  fi
+  printf '%s\n' "${stripped}"
+}
+
+normalize_int() {
+  local raw="$1"
+  if [[ ! "${raw}" =~ ^-?[0-9]+$ ]]; then
+    return 1
+  fi
+  local sign=""
+  local body="${raw}"
+  if [[ "${body}" == -* ]]; then
+    sign="-"
+    body="${body#-}"
+  fi
+  local stripped="${body#"${body%%[!0]*}"}"
+  if [[ -z "${stripped}" ]]; then
+    printf '0\n'
+    return 0
+  fi
+  if (( ${#stripped} > 10 )); then
+    return 1
+  fi
+  printf '%s%s\n' "${sign}" "${stripped}"
+}
+
+# Normalize integer options to canonical base-10 before range checks and systemd forwarding
+# so leading zeros (e.g. --power-state 06 or --max-exposure-ms 0700) are never parsed as octal.
+for opt_var in \
+  "width:WIDTH" \
+  "height:HEIGHT" \
+  "fps:FPS" \
+  "bitrate:BITRATE" \
+  "max-exposure-ms:MAX_EXPOSURE_MS" \
+  "max-iso:MAX_ISO" \
+  "night-target-luma:NIGHT_TARGET_LUMA" \
+  "power-state:POWER_STATE"; do
+  opt_name="${opt_var%%:*}"
+  var_name="${opt_var#*:}"
+  raw_val="${!var_name}"
+  if ! norm_val="$(normalize_uint "${raw_val}")"; then
+    echo "ERROR: --${opt_name} must be a non-negative integer (got '${raw_val}')" >&2
     exit 2
   fi
+  printf -v "${var_name}" '%s' "${norm_val}"
 done
+if ! norm_ev="$(normalize_int "${EV_COMP}")" || (( norm_ev < -24 || norm_ev > 24 )); then
+  echo "ERROR: --ev-comp must be an integer -24..24 (got '${EV_COMP}')" >&2
+  exit 2
+fi
+EV_COMP="${norm_ev}"
+if (( MAX_EXPOSURE_MS < 33 || MAX_EXPOSURE_MS > 500 )); then
+  echo "ERROR: --max-exposure-ms must be 33..500 (got ${MAX_EXPOSURE_MS})" >&2
+  exit 2
+fi
+if (( MAX_ISO < 400 || MAX_ISO > 10000 )); then
+  echo "ERROR: --max-iso must be 400..10000 (got ${MAX_ISO})" >&2
+  exit 2
+fi
+if (( NIGHT_TARGET_LUMA < 20 || NIGHT_TARGET_LUMA > 180 )); then
+  echo "ERROR: --night-target-luma must be 20..180 (got ${NIGHT_TARGET_LUMA})" >&2
+  exit 2
+fi
 if (( WIDTH < 160 || WIDTH > 4096 || (WIDTH % 2) != 0 || HEIGHT < 120 || HEIGHT > 3072 || (HEIGHT % 2) != 0 )); then
   echo "ERROR: --width/--height must be even integers within 160x120..4096x3072 (got ${WIDTH}x${HEIGHT})" >&2
   exit 2
@@ -172,9 +257,55 @@ if (( POWER_STATE > 7 )); then
   echo "ERROR: --power-state must be 0..7 (got ${POWER_STATE})" >&2
   exit 2
 fi
+case "${NIGHT_MODE}" in
+  off|auto|on) ;;
+  *)
+    echo "ERROR: --night-mode must be off, auto, or on (got '${NIGHT_MODE}')" >&2
+    exit 2
+    ;;
+esac
+if [[ -n "${FOCUS_DISTANCE}" ]]; then
+  if [[ ! "${FOCUS_DISTANCE}" =~ ^[0-9]+(\.[0-9]+)?$ ]] || ! python3 -c "from decimal import Decimal; import sys; v=Decimal(sys.argv[1]); sys.exit(0 if v == 0 or Decimal('1e-6') <= v <= Decimal('15') else 1)" "${FOCUS_DISTANCE}"; then
+    echo "ERROR: --focus-distance must be 0 or 0.000001..15.0 diopters (got '${FOCUS_DISTANCE}')" >&2
+    exit 2
+  fi
+fi
+
+if [[ "${ENABLE_CAMERA}" == "1" && "${HAS_EXPOSURE_FOCUS_FLAG}" == "1" ]]; then
+  if [[ -x /usr/local/bin/headless-camera.py ]]; then
+    CAM_HELP="$(/usr/local/bin/headless-camera.py stream --help 2>&1 || true)"
+    for req_flag in --night-mode --max-exposure-ms --max-iso --night-target-luma --ev-comp --focus-distance; do
+      if [[ "${CAM_HELP}" != *"${req_flag}"* ]]; then
+        echo "ERROR: installed /usr/local/bin/headless-camera.py does not support ${req_flag}; update headless-camera.py and headless-camera-worker first" >&2
+        exit 2
+      fi
+    done
+  fi
+  WORKER_BIN="/usr/local/lib/headless-camera/headless-camera-worker"
+  if [[ ! -f "${WORKER_BIN}" || ! -r "${WORKER_BIN}" ]] || ! python3 - "${WORKER_BIN}" <<'PYEOF'
+import pathlib, sys
+try:
+    blob = pathlib.Path(sys.argv[1]).read_bytes()
+except OSError as exc:
+    sys.stderr.write(f"ERROR: cannot read {sys.argv[1]}: {exc}\n")
+    sys.exit(2)
+flags = ["--night-mode", "--max-exposure-ms", "--max-iso", "--night-target-luma", "--ev-comp", "--focus-distance"]
+missing = [f for f in flags if (f.encode("ascii") + b"\x00") not in blob]
+if missing:
+    sys.stderr.write("ERROR: installed headless-camera-worker does not support " + ", ".join(missing) + "; rebuild/update headless-camera-worker first\n")
+    sys.exit(2)
+PYEOF
+  then
+    if [[ ! -f "${WORKER_BIN}" || ! -r "${WORKER_BIN}" ]]; then
+      echo "ERROR: required worker binary missing or unreadable: ${WORKER_BIN}; build/install headless-camera-worker first" >&2
+    fi
+    exit 2
+  fi
+fi
 
 # Validate camera selection and build publisher --stream args before mutating system state.
 CAMERA_NAMES=()
+CAMERA_SPECS=()
 STREAM_ARGS=()
 if [[ "${ENABLE_CAMERA}" == "1" ]]; then
   if [[ "${SINGLE_CAMERA_ONLY}" == "1" && "${CAMERAS_SPEC}" == *","* ]]; then
@@ -185,11 +316,96 @@ if [[ "${ENABLE_CAMERA}" == "1" ]]; then
   while IFS='=' read -r cam_name cam_spec; do
     [[ -n "${cam_name}" ]] || continue
     CAMERA_NAMES+=("${cam_name}")
+    CAMERA_SPECS+=("${cam_spec}")
     STREAM_ARGS+=(--stream "${cam_spec}=rtsp://127.0.0.1:8554/${cam_name}")
   done <<< "${RESOLVED_LINES}"
   if [[ "${SINGLE_CAMERA_ONLY}" == "1" && "${#CAMERA_NAMES[@]}" -ne 1 ]]; then
     echo "ERROR: --camera accepts a single camera only (got ${#CAMERA_NAMES[@]})" >&2
     exit 2
+  fi
+fi
+
+NEED_POSITIVE_FOCUS_CHECK="0"
+FOCUS_VALIDATED="0"
+if [[ "${ENABLE_CAMERA}" == "1" && -n "${FOCUS_DISTANCE}" ]]; then
+  if python3 -c "from decimal import Decimal; import sys; sys.exit(0 if Decimal(sys.argv[1]) > 0 else 1)" "${FOCUS_DISTANCE}"; then
+    NEED_POSITIVE_FOCUS_CHECK="1"
+  fi
+fi
+
+# Returns 0 if selected camera(s) support positive FOCUS_DISTANCE, 2 if unsupported,
+# or 1 if list-cameras could not query hardware yet (e.g. runtime not ready or ISP busy).
+check_focus_capabilities() {
+  local cam_json=""
+  if ! cam_json="$(/usr/local/bin/headless-camera.py list-cameras 2>/dev/null)"; then
+    return 1
+  fi
+  CAM_JSON="${cam_json}" python3 - "${FOCUS_DISTANCE}" "${CAMERA_SPECS[@]}" <<'PYEOF'
+from decimal import Decimal
+import json, os, struct, sys
+
+def _f32(val: float) -> float:
+    return struct.unpack("f", struct.pack("f", val))[0]
+
+req_dec = Decimal(sys.argv[1])
+# Match the exact 6-decimal formatting and float32 comparison used by publisher/CLI/worker.c.
+req_fd_f32 = _f32(float(f"{float(req_dec):.6f}"))
+specs = sys.argv[2:]
+try:
+    data = json.loads(os.environ.get("CAM_JSON", ""))
+except Exception as exc:
+    sys.stderr.write(f"ERROR: failed to parse headless-camera.py list-cameras JSON: {exc}\n")
+    sys.exit(2)
+
+focus_by_spec = {}
+for cam in data.get("cameras", []):
+    sp = str(cam.get("spec", ""))
+    if sp:
+        focus_by_spec[sp] = cam.get("min_focus_distance")
+    for pcam in cam.get("physical_cameras", []):
+        psp = str(pcam.get("spec", ""))
+        if psp:
+            focus_by_spec[psp] = pcam.get("min_focus_distance")
+
+sessions = {}
+for sp in specs:
+    if sp not in focus_by_spec:
+        sys.stderr.write(f"ERROR: camera spec '{sp}' not found in list-cameras output\n")
+        sys.exit(2)
+    mfd = focus_by_spec[sp]
+    if mfd is None:
+        sys.stderr.write(
+            f"ERROR: camera '{sp}' did not report min_focus_distance; rebuild/update headless-camera-worker first\n"
+        )
+        sys.exit(2)
+    logical = sp.split(".", 1)[0]
+    sessions.setdefault(logical, []).append((sp, _f32(float(mfd))))
+
+for logical, entries in sessions.items():
+    adjustable = [mfd for _, mfd in entries if mfd > 0.0]
+    if not adjustable:
+        names = ",".join(sp for sp, _ in entries)
+        sys.stderr.write(
+            f"ERROR: camera session {logical} ({names}) has only fixed-focus lens(es); cannot honor --focus-distance {req_dec}\n"
+        )
+        sys.exit(2)
+    max_diopters = min(adjustable)
+    if req_fd_f32 > max_diopters:
+        sys.stderr.write(
+            f"ERROR: --focus-distance {req_dec} exceeds camera session {logical} maximum {max_diopters:.9g} diopters\n"
+        )
+        sys.exit(2)
+PYEOF
+}
+
+if [[ "${NEED_POSITIVE_FOCUS_CHECK}" == "1" && -x /usr/local/bin/headless-camera.py ]]; then
+  if check_focus_capabilities; then
+    FOCUS_VALIDATED="1"
+  else
+    fc_rc=$?
+    if [[ "${fc_rc}" -eq 2 ]]; then
+      exit 2
+    fi
   fi
 fi
 
@@ -225,6 +441,117 @@ fi
 if ! command -v docker >/dev/null 2>&1; then
   echo "ERROR: docker is not installed" >&2
   exit 1
+fi
+
+# Complete positive --focus-distance hardware capability check BEFORE installing bridge
+# files, rendering/overwriting config.yml, or modifying any systemd units.
+if [[ "${NEED_POSITIVE_FOCUS_CHECK}" == "1" && "${FOCUS_VALIDATED}" == "0" ]]; then
+  /usr/local/bin/headless-camera.py setup
+  PAUSED_CAM_SVC="0"
+  FOCUS_PROBE_PID=""
+  FOCUS_PROBE_LAUNCHING="0"
+  PENDING_FOCUS_SIG=""
+  restore_paused_cam_svc() {
+    if [[ "${PAUSED_CAM_SVC}" == "1" ]]; then
+      if systemctl start headless-frigate-camera.service; then
+        PAUSED_CAM_SVC="0"
+      else
+        return 1
+      fi
+    fi
+  }
+  cleanup_focus_probe_pgid() {
+    local pgid="$1"
+    if [[ -n "${pgid}" ]]; then
+      kill -TERM -- "-${pgid}" 2>/dev/null || kill -TERM "${pgid}" 2>/dev/null || true
+      wait "${pgid}" 2>/dev/null || true
+      # Wait until every process in the probe process group (including native worker) exits
+      # so the camera ISP is completely released before restarting headless-frigate-camera.service.
+      local wait_ticks=0
+      while kill -0 -- "-${pgid}" 2>/dev/null; do
+        if (( wait_ticks >= 50 )); then
+          kill -KILL -- "-${pgid}" 2>/dev/null || true
+        fi
+        sleep 0.1
+        wait_ticks=$((wait_ticks + 1))
+        if (( wait_ticks >= 80 )); then
+          break
+        fi
+      done
+    fi
+  }
+  on_focus_probe_exit() {
+    trap '' INT TERM HUP
+    trap - EXIT
+    local pgid="${FOCUS_PROBE_PID}"
+    FOCUS_PROBE_PID=""
+    cleanup_focus_probe_pgid "${pgid}"
+    restore_paused_cam_svc || true
+  }
+  on_focus_probe_signal() {
+    local sig="$1"
+    if [[ "${FOCUS_PROBE_LAUNCHING}" == "1" ]]; then
+      if [[ -z "${PENDING_FOCUS_SIG}" ]]; then
+        PENDING_FOCUS_SIG="${sig}"
+      fi
+      return 0
+    fi
+    on_focus_probe_exit
+    trap - "${sig}"
+    kill -s "${sig}" "$$" 2>/dev/null || exit 143
+  }
+  trap 'on_focus_probe_exit' EXIT
+  trap 'on_focus_probe_signal INT' INT
+  trap 'on_focus_probe_signal TERM' TERM
+  trap 'on_focus_probe_signal HUP' HUP
+
+  if systemctl is-active --quiet headless-frigate-camera.service 2>/dev/null; then
+    PAUSED_CAM_SVC="1"
+    if ! systemctl stop headless-frigate-camera.service; then
+      echo "ERROR: failed to pause headless-frigate-camera.service for focus capability probe; attempting to restore it" >&2
+      if ! restore_paused_cam_svc; then
+        echo "ERROR: failed to restore headless-frigate-camera.service after pause failure" >&2
+      fi
+      trap - EXIT INT TERM HUP
+      exit 1
+    fi
+  fi
+
+  fc_rc=0
+  FOCUS_PROBE_LAUNCHING="1"
+  if [[ -z "${PENDING_FOCUS_SIG}" ]]; then
+    set -m
+    check_focus_capabilities &
+    FOCUS_PROBE_PID=$!
+    set +m
+  fi
+  if [[ -n "${PENDING_FOCUS_SIG}" ]]; then
+    trap '' INT TERM HUP
+    FOCUS_PROBE_LAUNCHING="0"
+    on_focus_probe_signal "${PENDING_FOCUS_SIG}"
+  fi
+  FOCUS_PROBE_LAUNCHING="0"
+  if [[ -n "${PENDING_FOCUS_SIG}" ]]; then
+    on_focus_probe_signal "${PENDING_FOCUS_SIG}"
+  fi
+  wait "${FOCUS_PROBE_PID}" || fc_rc=$?
+  FOCUS_PROBE_PID=""
+
+  restore_rc=0
+  restore_paused_cam_svc || restore_rc=$?
+  trap - EXIT INT TERM HUP
+
+  if [[ "${restore_rc}" -ne 0 ]]; then
+    echo "ERROR: failed to restore headless-frigate-camera.service after focus capability probe; aborting before installation" >&2
+    exit 1
+  fi
+  if [[ "${fc_rc}" -ne 0 ]]; then
+    if [[ "${fc_rc}" -eq 1 ]]; then
+      echo "ERROR: could not query camera focus capability via headless-camera.py list-cameras; refusing to configure --focus-distance ${FOCUS_DISTANCE}" >&2
+    fi
+    exit 2
+  fi
+  FOCUS_VALIDATED="1"
 fi
 
 echo "=== Installing host Python/FFmpeg dependencies ==="
@@ -293,6 +620,25 @@ if [[ "${ENABLE_CAMERA}" == "1" ]]; then
   for ((idx = 0; idx < ${#STREAM_ARGS[@]}; idx += 2)); do
     STREAM_EXEC_LINES+="  ${STREAM_ARGS[$idx]} ${STREAM_ARGS[$((idx + 1))]} \\"$'\n'
   done
+  EXTRA_CAM_LINES=""
+  if [[ "${NIGHT_MODE}" != "off" ]]; then
+    EXTRA_CAM_LINES+="  --night-mode ${NIGHT_MODE} \\"$'\n'
+    if [[ "${MAX_EXPOSURE_MS}" != "200" ]]; then
+      EXTRA_CAM_LINES+="  --max-exposure-ms ${MAX_EXPOSURE_MS} \\"$'\n'
+    fi
+    if [[ "${MAX_ISO}" != "4800" ]]; then
+      EXTRA_CAM_LINES+="  --max-iso ${MAX_ISO} \\"$'\n'
+    fi
+    if [[ "${NIGHT_TARGET_LUMA}" != "75" ]]; then
+      EXTRA_CAM_LINES+="  --night-target-luma ${NIGHT_TARGET_LUMA} \\"$'\n'
+    fi
+  fi
+  if [[ "${EV_COMP}" != "0" ]]; then
+    EXTRA_CAM_LINES+="  --ev-comp ${EV_COMP} \\"$'\n'
+  fi
+  if [[ -n "${FOCUS_DISTANCE}" ]]; then
+    EXTRA_CAM_LINES+="  --focus-distance ${FOCUS_DISTANCE} \\"$'\n'
+  fi
   cat > /etc/systemd/system/headless-frigate-camera.service <<EOF
 [Unit]
 Description=Frigate NVR Pixel Internal Camera + Exynos MFC H.264 Publisher
@@ -306,9 +652,10 @@ ${STREAM_EXEC_LINES}  --width ${WIDTH} \\
   --height ${HEIGHT} \\
   --fps ${FPS} \\
   --bitrate ${BITRATE} \\
-  --gop $((FPS * 2))
+${EXTRA_CAM_LINES}  --gop $((FPS * 2))
 Restart=always
 RestartSec=3
+RestartPreventExitStatus=2
 
 [Install]
 WantedBy=multi-user.target

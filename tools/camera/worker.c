@@ -76,6 +76,8 @@ extern int close(int fd);
 extern int usleep(unsigned usec);
 extern int *__errno(void);
 extern int sigaction(int signum, const void *act, void *oldact);
+extern int pthread_create(unsigned long *thread, const void *attr, void *(*start_routine)(void *), void *arg);
+extern int pthread_join(unsigned long thread, void **retval);
 extern void _exit(int status);
 
 struct timespec_ll {
@@ -493,12 +495,20 @@ typedef struct {
 } capture_req_t;
 
 typedef struct {
+    uint32_t physical_camera_id;
+    uint32_t _pad0;
+    void *metadata;
+} phys_cam_meta_t;
+
+typedef struct {
     uint32_t frame_number;
     uint32_t _pad0;
     void *result_metadata;
     cpp_vec_t output_buffers;
     cpp_vec_t input_buffers;
     uint32_t partial_result;
+    uint32_t _pad1;
+    cpp_vec_t physical_metadata;
 } capture_res_t;
 
 typedef struct { int32_t left, top, right, bottom; } rect_t;
@@ -530,6 +540,54 @@ typedef struct {
 /* Multi-stream state & synchronized buffer rings                            */
 /* ------------------------------------------------------------------------- */
 
+/* Verified Pixel 6 / 6 Pro (GS101) Camera2 metadata tag IDs */
+#define TAG_CONTROL_AE_EXPOSURE_COMPENSATION   0x00010001U /* int32[1] */
+#define TAG_CONTROL_AE_MODE                    0x00010003U /* uint8[1]: 0=OFF, 1=ON */
+#define TAG_CONTROL_AE_TARGET_FPS_RANGE        0x00010005U /* int32[2] */
+#define TAG_CONTROL_AF_MODE                    0x00010007U /* uint8[1]: 0=OFF, 3=CONT_VIDEO, 4=CONT_PIC */
+#define TAG_CONTROL_AE_COMPENSATION_RANGE            0x00010015U /* int32[2] */
+#define TAG_CONTROL_POST_RAW_SENSITIVITY_BOOST_RANGE 0x00010027U /* int32[2] */
+#define TAG_CONTROL_POST_RAW_SENSITIVITY_BOOST       0x00010028U /* int32[1]: 100=1.0x */
+#define TAG_LENS_FOCUS_DISTANCE                0x00080003U /* float[1] diopters (0.0 = infinity) */
+#define TAG_LENS_INFO_MIN_FOCUS_DISTANCE       0x00090005U /* float[1] max diopters */
+#define TAG_NOISE_REDUCTION_MODE               0x000A0000U /* uint8[1]: 1=FAST, 2=HIGH_QUALITY */
+#define TAG_SENSOR_EXPOSURE_TIME               0x000E0000U /* int64[1] ns */
+#define TAG_SENSOR_FRAME_DURATION              0x000E0001U /* int64[1] ns */
+#define TAG_SENSOR_SENSITIVITY                 0x000E0002U /* int32[1] ISO */
+#define TAG_SENSOR_MAX_ANALOG_SENSITIVITY      0x000E000DU /* int32[1] ISO */
+#define TAG_SENSOR_INFO_SENSITIVITY_RANGE      0x000F0001U /* int32[2] */
+#define TAG_SENSOR_INFO_EXPOSURE_TIME_RANGE    0x000F0003U /* int64[2] */
+
+#define NIGHT_MODE_OFF  0
+#define NIGHT_MODE_AUTO 1
+#define NIGHT_MODE_ON   2
+
+#define LUMA_LIMITED_BLACK 16.0
+
+#define CONV_MODE_NONE          0
+#define CONV_MODE_DAY_BRIGHT    1
+#define CONV_MODE_NIGHT_TARGET  2
+#define CONV_MODE_NIGHT_SAT_MAX 3
+#define CONV_MODE_NIGHT_SAT_MIN 4
+#define PACK_CONV_STATE(ep, mode) ((((uint64_t)(ep)) << 8) | ((uint64_t)(mode) & 0xFFULL))
+
+#define TELEMETRY_RING_SLOTS 16
+
+typedef struct {
+    uint32_t fn;
+    uint32_t mean_y;
+    uint32_t bright_pct;
+} meter_slot_t;
+
+typedef struct {
+    uint32_t fn;
+    uint32_t mask; /* bit0=exp, bit1=iso, bit2=boost, bit3=ae_mode */
+    int64_t exp_ns;
+    int32_t iso;
+    int32_t boost;
+    int32_t ae_mode;
+} res_meta_slot_t;
+
 typedef struct {
     uint32_t logical_id;
     uint8_t  is_physical;
@@ -543,6 +601,12 @@ typedef struct {
     volatile uint64_t frames_seen;
     volatile uint64_t frames_emitted;
     volatile int cb_lock;
+    /* Per-stream luma metering ring indexed by capture frame_number */
+    volatile int meter_lock;
+    meter_slot_t meter_ring[TELEMETRY_RING_SLOTS];
+    /* Per-physical-stream exposure telemetry ring (protected by parent session res_lock) */
+    res_meta_slot_t phys_res_ring[TELEMETRY_RING_SLOTS];
+    int seen_phys_meta;
 } stream_ctx_t;
 
 typedef struct {
@@ -555,6 +619,44 @@ typedef struct {
     uint32_t frame_number;
     libcxx_func_t cbs[7];
     libcxx_func_t th_cbs[2];
+    /* Hardware exposure & focus limits queried from camera characteristics */
+    int32_t hw_min_iso;
+    int32_t hw_max_iso;
+    int32_t hw_max_analog_iso;
+    int64_t hw_min_exp_ns;
+    int64_t hw_max_exp_ns;
+    int32_t hw_ev_min;
+    int32_t hw_ev_max;
+    int32_t hw_max_boost;
+    int hw_has_boost_range;
+    int hw_has_adjustable_focus;
+    float hw_max_diopters;
+    int32_t def_fps_range[2];
+    /* Synchronized per-frame capture result telemetry ring (callback -> submit thread) */
+    volatile int res_lock;
+    res_meta_slot_t res_ring[TELEMETRY_RING_SLOTS];
+    /* Auto night-vision exposure controller state (submit thread only) */
+    int night_active;
+    int dark_streak;
+    int underexp_streak;
+    int bright_streak;
+    int day_bright_streak;
+    volatile uint64_t night_converged_state; /* (epoch << 8) | CONV_MODE_* */
+    int64_t prev_hal_exp_ns;
+    int32_t prev_hal_iso;
+    int32_t prev_hal_boost;
+    volatile uint32_t settings_epoch_fn;
+    uint32_t last_eval_frame_num;
+    uint32_t frames_since_adjust;
+    double night_entry_hal_e;
+    double night_entry_stream_e[MAX_STREAMS];
+    double night_exposure_e;
+    int64_t cur_exp_ns;
+    int32_t cur_iso;
+    int32_t cur_boost;
+    int meta_dirty;
+    unsigned long submit_tid;
+    int submit_thread_started;
 } session_ctx_t;
 
 static int g_stdout_fd = 1;
@@ -566,7 +668,11 @@ static int g_num_sessions = 0;
 static volatile int g_stop = 0;
 static volatile int g_write_failed = 0;
 static volatile int g_fence_error = 0;
+static volatile int g_submit_failed = 0;
 static volatile int g_cb_active = 0;
+
+static int (*g_proc_req)(void *, const cpp_vec_t *, uint32_t *) = NULL;
+static uint64_t g_base_interval_ns = 66666666ULL;
 
 static uint32_t g_width = 1280;
 static uint32_t g_height = 720;
@@ -574,9 +680,28 @@ static uint32_t g_warmup = 15;
 static uint64_t g_target_frames = 0; /* 0 = continuous */
 static size_t g_nv12_size = 0;
 
+static int g_night_mode = NIGHT_MODE_OFF;
+static int g_wait_night_converge = 0;
+static uint32_t g_max_exposure_ms = 200;
+static uint32_t g_max_iso = 4800;
+static uint32_t g_night_target_luma = 75;
+static int32_t g_ev_comp = 0;
+static int g_has_focus_distance = 0;
+static float g_focus_distance = 0.0f;
+
 static void *g_mapper = NULL;
 static int (*g_lock_ycbcr)(void *, const void *, uint32_t, const rect_t *, android_ycbcr_t *) = NULL;
 static int (*g_unlock)(void *, const void *, int *) = NULL;
+
+static size_t (*g_md_count)(const void *) = NULL;
+static int (*g_md_ro_entry)(const void *, size_t, cam_md_entry_t *) = NULL;
+static int (*g_md_find_ro)(const void *, uint32_t, cam_md_entry_t *) = NULL;
+static const char *(*g_md_tag_name)(uint32_t) = NULL;
+static const void *(*g_hal_md_raw)(const void *) = NULL;
+static int (*g_hal_md_set_u8)(void *, uint32_t, const uint8_t *, uint32_t) = NULL;
+static int (*g_hal_md_set_i32)(void *, uint32_t, const int32_t *, uint32_t) = NULL;
+static int (*g_hal_md_set_i64)(void *, uint32_t, const int64_t *, uint32_t) = NULL;
+static int (*g_hal_md_set_f)(void *, uint32_t, const float *, uint32_t) = NULL;
 
 static void on_signal(int sig) {
     (void)sig;
@@ -603,11 +728,12 @@ static int all_targets_met(void) {
     return 1;
 }
 
+/* Returns 0 on complete write, 1 if cancelled by g_stop, or -1 on actual write/pipe error. */
 static int write_all_cancellable(int fd, const uint8_t *buf, size_t len) {
     size_t off = 0;
     while (off < len) {
         if (g_stop) {
-            return -1;
+            return 1;
         }
         long w = write(fd, buf + off, len - off);
         if (w > 0) {
@@ -649,8 +775,20 @@ static void return_buffer_token(stream_ctx_t *sc, uint8_t idx) {
     }
 }
 
-static int take_buffer_token(stream_ctx_t *sc, uint8_t *out_idx) {
-    while (!g_stop) {
+static int session_targets_met(const session_ctx_t *sctx) {
+    if (g_target_frames == 0) {
+        return 0;
+    }
+    for (int j = 0; j < sctx->n_streams; j++) {
+        if (__sync_fetch_and_add(&g_streams[sctx->stream_indices[j]].frames_emitted, 0) < g_target_frames) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int take_buffer_token(const session_ctx_t *sctx, stream_ctx_t *sc, uint8_t *out_idx) {
+    while (!g_stop && !session_targets_met(sctx)) {
         struct pollfd_ll pfd;
         pfd.fd = sc->free_pipe[0];
         pfd.events = POLLIN;
@@ -664,6 +802,17 @@ static int take_buffer_token(stream_ctx_t *sc, uint8_t *out_idx) {
         }
     }
     return -1;
+}
+
+static uint64_t session_frame_interval_ns(const session_ctx_t *sctx, uint64_t base_interval_ns) {
+    uint64_t iv = base_interval_ns;
+    if (sctx->night_active && sctx->cur_exp_ns > 0) {
+        uint64_t night_iv = (uint64_t)sctx->cur_exp_ns + 8000000ULL;
+        if (night_iv > iv) {
+            iv = night_iv;
+        }
+    }
+    return iv;
 }
 
 /* Wait for a Linux sync_file fence fd to signal. Returns 0 on signal, -1 on error/timeout. */
@@ -711,12 +860,287 @@ static int wait_release_fence(const native_handle_ll_t *fence) {
     if (!fence || fence->num_fds <= 0) {
         return 0;
     }
+    int timeout_ms = (g_night_mode != NIGHT_MODE_OFF) ? 1500 : 1000;
     for (int i = 0; i < fence->num_fds; i++) {
-        if (wait_fd_fence(fence->data[i], 1000) != 0) {
+        if (wait_fd_fence(fence->data[i], timeout_ms) != 0) {
             return -1;
         }
     }
     return 0;
+}
+
+static int md_find_tag(const void *raw, uint32_t tag, cam_md_entry_t *out) {
+    if (!raw || !out) {
+        return -1;
+    }
+    memset(out, 0, sizeof(*out));
+    if (g_md_find_ro) {
+        return g_md_find_ro(raw, tag, out);
+    }
+    if (!g_md_count || !g_md_ro_entry) {
+        return -1;
+    }
+    size_t n = g_md_count(raw);
+    for (size_t i = 0; i < n; i++) {
+        cam_md_entry_t e;
+        memset(&e, 0, sizeof(e));
+        if (g_md_ro_entry(raw, i, &e) == 0 && e.tag == tag) {
+            *out = e;
+            return 0;
+        }
+    }
+    return -1;
+}
+
+static void parse_result_meta_fields(
+    const void *result_metadata,
+    uint32_t *out_mask,
+    int64_t *out_exp_ns,
+    int32_t *out_iso,
+    int32_t *out_boost,
+    int32_t *out_ae_mode) {
+    *out_mask = 0;
+    *out_exp_ns = 0;
+    *out_iso = 0;
+    *out_boost = 100;
+    *out_ae_mode = -1;
+    if (!result_metadata || !g_hal_md_raw) {
+        return;
+    }
+    const void *raw = g_hal_md_raw(result_metadata);
+    if (!raw) {
+        return;
+    }
+    cam_md_entry_t e;
+    if (md_find_tag(raw, TAG_SENSOR_EXPOSURE_TIME, &e) == 0 && e.count >= 1 && e.data.p) {
+        *out_exp_ns = ((const int64_t *)e.data.p)[0];
+        *out_mask |= 0x01U;
+    }
+    if (md_find_tag(raw, TAG_SENSOR_SENSITIVITY, &e) == 0 && e.count >= 1 && e.data.i32) {
+        *out_iso = e.data.i32[0];
+        *out_mask |= 0x02U;
+    }
+    if (md_find_tag(raw, TAG_CONTROL_POST_RAW_SENSITIVITY_BOOST, &e) == 0 && e.count >= 1 && e.data.i32) {
+        *out_boost = e.data.i32[0];
+        *out_mask |= 0x04U;
+    }
+    if (md_find_tag(raw, TAG_CONTROL_AE_MODE, &e) == 0 && e.count >= 1 && e.data.u8) {
+        *out_ae_mode = (int32_t)e.data.u8[0];
+        *out_mask |= 0x08U;
+    }
+}
+
+static void merge_res_meta_slot(
+    res_meta_slot_t *slot,
+    uint32_t frame_num,
+    uint32_t mask,
+    int64_t exp_ns,
+    int32_t iso,
+    int32_t boost,
+    int32_t ae_mode) {
+    if (slot->fn > frame_num) {
+        return;
+    }
+    if (slot->fn != frame_num) {
+        slot->fn = frame_num;
+        slot->mask = 0;
+        slot->exp_ns = 0;
+        slot->iso = 0;
+        slot->boost = 100;
+        slot->ae_mode = -1;
+    }
+    if (mask & 0x01U) slot->exp_ns = exp_ns;
+    if (mask & 0x02U) slot->iso = iso;
+    if (mask & 0x04U) slot->boost = boost;
+    if (mask & 0x08U) slot->ae_mode = ae_mode;
+    slot->mask |= mask;
+}
+
+static void record_session_result_meta(session_ctx_t *sctx, uint32_t frame_num, const capture_res_t *res) {
+    if (!sctx || frame_num == 0 || !res || !g_hal_md_raw) {
+        return;
+    }
+    uint32_t lmask = 0;
+    int64_t lexp = 0;
+    int32_t liso = 0, lboost = 100, lae = -1;
+    if (res->result_metadata) {
+        parse_result_meta_fields(res->result_metadata, &lmask, &lexp, &liso, &lboost, &lae);
+    }
+
+    size_t np = 0;
+    const phys_cam_meta_t *pms = NULL;
+    if (res->physical_metadata.begin && res->physical_metadata.end > res->physical_metadata.begin) {
+        np = ((uint8_t *)res->physical_metadata.end - (uint8_t *)res->physical_metadata.begin)
+             / sizeof(phys_cam_meta_t);
+        pms = (const phys_cam_meta_t *)res->physical_metadata.begin;
+    }
+    if (lmask == 0 && np == 0) {
+        return;
+    }
+
+    uint32_t pmasks[MAX_STREAMS];
+    int64_t pexps[MAX_STREAMS];
+    int32_t pisos[MAX_STREAMS];
+    int32_t pboosts[MAX_STREAMS];
+    int32_t paes[MAX_STREAMS];
+    int p_matched[MAX_STREAMS];
+    memset(pmasks, 0, sizeof(pmasks));
+    memset(p_matched, 0, sizeof(p_matched));
+    for (size_t pi = 0; pi < np; pi++) {
+        if (!pms[pi].metadata) {
+            continue;
+        }
+        for (int j = 0; j < sctx->n_streams; j++) {
+            stream_ctx_t *sc = &g_streams[sctx->stream_indices[j]];
+            if (sc->is_physical && sc->physical_id == pms[pi].physical_camera_id) {
+                parse_result_meta_fields(
+                    pms[pi].metadata, &pmasks[j], &pexps[j], &pisos[j], &pboosts[j], &paes[j]);
+                if (pmasks[j] != 0) {
+                    p_matched[j] = 1;
+                }
+            }
+        }
+    }
+
+    while (__sync_lock_test_and_set(&sctx->res_lock, 1)) {
+        __asm__ volatile("yield" ::: "memory");
+    }
+    if (lmask != 0) {
+        merge_res_meta_slot(
+            &sctx->res_ring[frame_num % TELEMETRY_RING_SLOTS],
+            frame_num, lmask, lexp, liso, lboost, lae);
+    }
+    for (int j = 0; j < sctx->n_streams; j++) {
+        if (p_matched[j]) {
+            stream_ctx_t *sc = &g_streams[sctx->stream_indices[j]];
+            merge_res_meta_slot(
+                &sc->phys_res_ring[frame_num % TELEMETRY_RING_SLOTS],
+                frame_num, pmasks[j], pexps[j], pisos[j], pboosts[j], paes[j]);
+            if ((pmasks[j] & 0x03U) == 0x03U) {
+                sc->seen_phys_meta = 1;
+            }
+        }
+    }
+    __sync_lock_release(&sctx->res_lock);
+}
+
+static void meter_y_plane(
+    stream_ctx_t *sc,
+    uint32_t frame_num,
+    const uint8_t *yp,
+    size_t ystride,
+    uint32_t *out_mean_y,
+    uint32_t *out_bright_pct) {
+    if (out_mean_y) *out_mean_y = 0;
+    if (out_bright_pct) *out_bright_pct = 0;
+    if (!sc || frame_num == 0 || !yp || g_width == 0 || g_height == 0) {
+        return;
+    }
+    uint64_t sum = 0;
+    uint64_t bright = 0;
+    uint64_t count = 0;
+    uint32_t step = 16;
+    for (uint32_t row = 8; row < g_height; row += step) {
+        const uint8_t *rptr = yp + (size_t)row * ystride;
+        for (uint32_t col = 8; col < g_width; col += step) {
+            uint8_t y = rptr[col];
+            sum += y;
+            if (y >= 235) {
+                bright++;
+            }
+            count++;
+        }
+    }
+    if (count == 0) {
+        return;
+    }
+    uint32_t mean_y = (uint32_t)(sum / count);
+    uint32_t bright_pct = (uint32_t)((bright * 100ULL) / count);
+    if (out_mean_y) *out_mean_y = mean_y;
+    if (out_bright_pct) *out_bright_pct = bright_pct;
+    while (__sync_lock_test_and_set(&sc->meter_lock, 1)) {
+        __asm__ volatile("yield" ::: "memory");
+    }
+    meter_slot_t *ms = &sc->meter_ring[frame_num % TELEMETRY_RING_SLOTS];
+    if (frame_num >= ms->fn) {
+        ms->fn = frame_num;
+        ms->mean_y = mean_y;
+        ms->bright_pct = bright_pct;
+    }
+    __sync_lock_release(&sc->meter_lock);
+}
+
+/* Compute daytime dark-entry threshold and nighttime target deadband accounting for
+ * limited-range NV12 black level (Y=16) so low targets (e.g. 20) never treat black frames as converged. */
+static void compute_luma_thresholds(
+    double target,
+    double *out_dark_thresh,
+    double *out_night_lo,
+    double *out_night_hi) {
+    double dark_margin = target * 0.25;
+    if (dark_margin < 6.0) dark_margin = 6.0;
+    if (dark_margin > 18.0) dark_margin = 18.0;
+    double dark_thresh = target - dark_margin;
+
+    double night_lo = target - 6.0;
+    double night_hi = target + 8.0;
+
+    if (target > LUMA_LIMITED_BLACK) {
+        double above_black = target - LUMA_LIMITED_BLACK;
+        double max_lo_margin = above_black * 0.5;
+        if (target - night_lo > max_lo_margin) {
+            night_lo = target - max_lo_margin;
+        }
+        double min_dark_floor = LUMA_LIMITED_BLACK + (above_black * 0.25);
+        if (dark_thresh < min_dark_floor) {
+            dark_thresh = min_dark_floor;
+        }
+        if (dark_thresh > night_lo) {
+            dark_thresh = night_lo;
+        }
+    }
+
+    if (out_dark_thresh) *out_dark_thresh = dark_thresh;
+    if (out_night_lo) *out_night_lo = night_lo;
+    if (out_night_hi) *out_night_hi = night_hi;
+}
+
+static int candidate_frame_matches_convergence(
+    session_ctx_t *sctx,
+    uint32_t frame_num,
+    uint32_t mean_y,
+    uint32_t bright_pct) {
+    if (!sctx) {
+        return 1;
+    }
+    uint64_t conv_st = __sync_fetch_and_add(&sctx->night_converged_state, 0ULL);
+    uint32_t conv_ep = (uint32_t)(conv_st >> 8);
+    int mode = (int)(conv_st & 0xFFULL);
+    uint32_t cur_ep = __sync_fetch_and_add(&sctx->settings_epoch_fn, 0U);
+    if (conv_ep == 0U || conv_ep != cur_ep || frame_num < conv_ep || mode == CONV_MODE_NONE) {
+        return 0;
+    }
+    double dark_thresh = 0.0, night_lo = 0.0, night_hi = 0.0;
+    compute_luma_thresholds((double)g_night_target_luma, &dark_thresh, &night_lo, &night_hi);
+    double luma = (double)mean_y;
+    int ok = 0;
+    if (mode == CONV_MODE_DAY_BRIGHT) {
+        int cand_dark = (luma < dark_thresh && bright_pct < 15U);
+        ok = !cand_dark;
+    } else if (mode == CONV_MODE_NIGHT_TARGET) {
+        ok = (mean_y < 210U) && (bright_pct < 15U) &&
+             !(luma < night_lo && bright_pct < 12U) &&
+             !(luma > night_hi);
+    } else if (mode == CONV_MODE_NIGHT_SAT_MAX) {
+        ok = (mean_y < 210U) && (bright_pct < 15U) && !(luma > night_hi);
+    } else if (mode == CONV_MODE_NIGHT_SAT_MIN) {
+        ok = !(luma < night_lo && bright_pct < 12U);
+    }
+    if (!ok) {
+        /* This candidate frame invalidates the prior convergence state; let the controller react. */
+        __sync_lock_test_and_set(&sctx->night_converged_state, 0ULL);
+    }
+    return ok;
 }
 
 static int find_stream_for_callback(int sess_idx, int32_t hal_stream_id) {
@@ -730,7 +1154,7 @@ static int find_stream_for_callback(int sess_idx, int32_t hal_stream_id) {
 
 static int on_capture_result(void *self, void *res_uptr_arg, void *a1, void *a2) {
     (void)a1; (void)a2;
-    if (!self || !res_uptr_arg) {
+    if (!self || !res_uptr_arg || g_stop) {
         return 0;
     }
     int sess_idx = ((libcxx_func_t *)self)->slot_id;
@@ -738,13 +1162,20 @@ static int on_capture_result(void *self, void *res_uptr_arg, void *a1, void *a2)
     if (!res) {
         return 0;
     }
+
+    __sync_add_and_fetch(&g_cb_active, 1);
+
+    if (g_night_mode != NIGHT_MODE_OFF &&
+        sess_idx >= 0 && sess_idx < g_num_sessions) {
+        record_session_result_meta(&g_sessions[sess_idx], res->frame_number, res);
+    }
+
     size_t nb = ((uint8_t *)res->output_buffers.end - (uint8_t *)res->output_buffers.begin)
                 / sizeof(stream_buf_t);
     if (nb == 0) {
+        __sync_sub_and_fetch(&g_cb_active, 1);
         return 0;
     }
-
-    __sync_add_and_fetch(&g_cb_active, 1);
 
     stream_buf_t *sbs = (stream_buf_t *)res->output_buffers.begin;
     for (size_t bi = 0; bi < nb; bi++) {
@@ -772,7 +1203,9 @@ static int on_capture_result(void *self, void *res_uptr_arg, void *a1, void *a2)
 
         if (sbs[bi].status == 0 && sbs[bi].buffer && !g_stop && g_mapper && g_lock_ycbcr && sc->nv12_buf) {
             uint64_t seen = __sync_add_and_fetch(&sc->frames_seen, 1);
-            if (seen > (uint64_t)g_warmup) {
+            int want_emit = (seen > (uint64_t)g_warmup);
+            int need_meter = (g_night_mode != NIGHT_MODE_OFF);
+            if (want_emit || need_meter) {
                 while (__sync_lock_test_and_set(&sc->cb_lock, 1)) {
                     __asm__ volatile("yield" ::: "memory");
                 }
@@ -789,37 +1222,53 @@ static int on_capture_result(void *self, void *res_uptr_arg, void *a1, void *a2)
                 int lrc = g_lock_ycbcr(g_mapper, sbs[bi].buffer, 0x3, &r, &yuv);
                 int copied = 0;
                 int recycle_ok = 1;
+                int emit_this = want_emit;
                 if (lrc == 0 && yuv.y && yuv.cb && yuv.cr) {
                     const uint8_t *yp = (const uint8_t *)yuv.y;
-                    uint8_t *dst_y = sc->nv12_buf;
-                    for (uint32_t row = 0; row < g_height; row++) {
-                        memcpy(dst_y + (size_t)row * g_width, yp + (size_t)row * yuv.ystride, g_width);
-                    }
-                    uint8_t *dst_uv = sc->nv12_buf + (size_t)g_width * g_height;
-                    const uint8_t *cbp = (const uint8_t *)yuv.cb;
-                    const uint8_t *crp = (const uint8_t *)yuv.cr;
-                    uint32_t half_h = g_height / 2;
-                    uint32_t half_w = g_width / 2;
-                    size_t cstride = yuv.cstride;
-                    size_t cstep = yuv.chroma_step;
-                    if (cstep == 2 && crp == cbp + 1) {
-                        /* Already packed NV12 */
-                        for (uint32_t row = 0; row < half_h; row++) {
-                            memcpy(dst_uv + (size_t)row * g_width, cbp + (size_t)row * cstride, g_width);
-                        }
-                    } else {
-                        /* De-interleave NV21 / planar YUV into packed NV12 */
-                        for (uint32_t row = 0; row < half_h; row++) {
-                            uint8_t *drow = dst_uv + (size_t)row * g_width;
-                            const uint8_t *cbrow = cbp + (size_t)row * cstride;
-                            const uint8_t *crrow = crp + (size_t)row * cstride;
-                            for (uint32_t col = 0; col < half_w; col++) {
-                                drow[2 * col]     = cbrow[(size_t)col * cstep];
-                                drow[2 * col + 1] = crrow[(size_t)col * cstep];
+                    uint32_t cand_mean_y = 0;
+                    uint32_t cand_bright_pct = 0;
+                    if (need_meter) {
+                        meter_y_plane(sc, res->frame_number, yp, yuv.ystride, &cand_mean_y, &cand_bright_pct);
+                        if (emit_this && g_wait_night_converge && seen <= (uint64_t)g_warmup + 100ULL) {
+                            session_ctx_t *sc_sess = (sc->session_idx >= 0 && sc->session_idx < g_num_sessions)
+                                ? &g_sessions[sc->session_idx] : NULL;
+                            if (!candidate_frame_matches_convergence(
+                                    sc_sess, res->frame_number, cand_mean_y, cand_bright_pct)) {
+                                emit_this = 0;
                             }
                         }
                     }
-                    copied = 1;
+                    if (emit_this) {
+                        uint8_t *dst_y = sc->nv12_buf;
+                        for (uint32_t row = 0; row < g_height; row++) {
+                            memcpy(dst_y + (size_t)row * g_width, yp + (size_t)row * yuv.ystride, g_width);
+                        }
+                        uint8_t *dst_uv = sc->nv12_buf + (size_t)g_width * g_height;
+                        const uint8_t *cbp = (const uint8_t *)yuv.cb;
+                        const uint8_t *crp = (const uint8_t *)yuv.cr;
+                        uint32_t half_h = g_height / 2;
+                        uint32_t half_w = g_width / 2;
+                        size_t cstride = yuv.cstride;
+                        size_t cstep = yuv.chroma_step;
+                        if (cstep == 2 && crp == cbp + 1) {
+                            /* Already packed NV12 */
+                            for (uint32_t row = 0; row < half_h; row++) {
+                                memcpy(dst_uv + (size_t)row * g_width, cbp + (size_t)row * cstride, g_width);
+                            }
+                        } else {
+                            /* De-interleave NV21 / planar YUV into packed NV12 */
+                            for (uint32_t row = 0; row < half_h; row++) {
+                                uint8_t *drow = dst_uv + (size_t)row * g_width;
+                                const uint8_t *cbrow = cbp + (size_t)row * cstride;
+                                const uint8_t *crrow = crp + (size_t)row * cstride;
+                                for (uint32_t col = 0; col < half_w; col++) {
+                                    drow[2 * col]     = cbrow[(size_t)col * cstep];
+                                    drow[2 * col + 1] = crrow[(size_t)col * cstep];
+                                }
+                            }
+                        }
+                        copied = 1;
+                    }
                 }
                 if (lrc == 0 && g_unlock) {
                     int fence = -1;
@@ -849,11 +1298,12 @@ static int on_capture_result(void *self, void *res_uptr_arg, void *a1, void *a2)
                 }
                 valid_idx = 0;
 
-                if (copied && recycle_ok && !g_stop) {
-                    if (write_all_cancellable(sc->out_fd, sc->nv12_buf, g_nv12_size) != 0) {
+                if (emit_this && copied && recycle_ok && !g_stop) {
+                    int wrc = write_all_cancellable(sc->out_fd, sc->nv12_buf, g_nv12_size);
+                    if (wrc < 0) {
                         g_write_failed = 1;
                         g_stop = 1;
-                    } else {
+                    } else if (wrc == 0) {
                         __sync_add_and_fetch(&sc->frames_emitted, 1);
                         if (all_targets_met()) {
                             g_stop = 1;
@@ -914,6 +1364,87 @@ static int parse_u32(const char *s, uint32_t *out) {
         return -1;
     }
     return parse_u32_range(s, s + strlen(s), out);
+}
+
+static int parse_i32(const char *s, int32_t *out) {
+    if (!s || s[0] == '\0') {
+        return -1;
+    }
+    int neg = 0;
+    if (*s == '-') {
+        neg = 1;
+        s++;
+    } else if (*s == '+') {
+        s++;
+    }
+    if (*s == '\0') {
+        return -1;
+    }
+    uint64_t v = 0;
+    for (const char *p = s; *p; p++) {
+        if (*p < '0' || *p > '9') {
+            return -1;
+        }
+        v = v * 10 + (uint64_t)(*p - '0');
+        if (v > 0x80000000ULL) {
+            return -1;
+        }
+    }
+    if (neg) {
+        if (v > 0x80000000ULL) {
+            return -1;
+        }
+        *out = (v == 0x80000000ULL) ? (-2147483647 - 1) : -(int32_t)v;
+    } else {
+        if (v > 0x7FFFFFFFULL) {
+            return -1;
+        }
+        *out = (int32_t)v;
+    }
+    return 0;
+}
+
+static int parse_nonneg_float(const char *s, float *out) {
+    if (!s || s[0] == '\0') {
+        return -1;
+    }
+    double int_part = 0.0;
+    double frac_part = 0.0;
+    double frac_div = 1.0;
+    int saw_digit = 0;
+    int saw_nonzero = 0;
+    int saw_dot = 0;
+    for (const char *p = s; *p; p++) {
+        if (*p == '.') {
+            if (saw_dot) return -1;
+            saw_dot = 1;
+            continue;
+        }
+        if (*p < '0' || *p > '9') {
+            return -1;
+        }
+        saw_digit = 1;
+        int d = *p - '0';
+        if (d != 0) {
+            saw_nonzero = 1;
+        }
+        if (!saw_dot) {
+            int_part = int_part * 10.0 + (double)d;
+            if (int_part > 1000.0) return -1;
+        } else if (frac_div < 1e7) {
+            frac_part = frac_part * 10.0 + (double)d;
+            frac_div *= 10.0;
+        }
+    }
+    if (!saw_digit) {
+        return -1;
+    }
+    double val = int_part + frac_part / frac_div;
+    if (saw_nonzero && val < 1e-6) {
+        return -1;
+    }
+    *out = (float)val;
+    return 0;
 }
 
 static int parse_u64(const char *s, uint64_t *out) {
@@ -1021,6 +1552,8 @@ static void emit_camera_meta_fields(
     const char *facing = "unknown";
     float focal = 0.0f;
     int has_focal = 0;
+    float min_focus_dist = 0.0f;
+    int has_min_focus = 0;
     int32_t arr_w = 0, arr_h = 0;
     int has_arr = 0;
     int has_yuv = 0;
@@ -1038,6 +1571,10 @@ static void emit_camera_meta_fields(
             memset(&e, 0, sizeof(e));
             if (get_md(raw, i, &e) != 0) {
                 continue;
+            }
+            if (e.tag == TAG_LENS_INFO_MIN_FOCUS_DISTANCE && e.count >= 1 && e.data.f) {
+                min_focus_dist = e.data.f[0];
+                has_min_focus = 1;
             }
             const char *tn = name_md(e.tag);
             if (!tn) {
@@ -1075,6 +1612,11 @@ static void emit_camera_meta_fields(
     } else {
         dprintf(out_fd, ",\"focal_length_mm\":null");
     }
+    if (has_min_focus) {
+        dprintf(out_fd, ",\"min_focus_distance\":%.9g", (double)min_focus_dist);
+    } else {
+        dprintf(out_fd, ",\"min_focus_distance\":null");
+    }
     if (has_arr) {
         dprintf(out_fd, ",\"active_array\":[%d,%d]", arr_w, arr_h);
     } else {
@@ -1093,6 +1635,686 @@ static void emit_camera_meta_fields(
         }
     }
     dprintf(out_fd, "]");
+}
+
+/* ------------------------------------------------------------------------- */
+/* Automatic low-light slow-shutter exposure controller                      */
+/* ------------------------------------------------------------------------- */
+
+static void merge_session_hw_limits(session_ctx_t *sctx, const void *raw, int include_focus) {
+    if (!sctx || !raw) {
+        return;
+    }
+    cam_md_entry_t e;
+    if (md_find_tag(raw, TAG_SENSOR_INFO_SENSITIVITY_RANGE, &e) == 0 && e.count >= 2 && e.data.i32) {
+        if (e.data.i32[0] > sctx->hw_min_iso) sctx->hw_min_iso = e.data.i32[0];
+        if (e.data.i32[1] > 0 && e.data.i32[1] < sctx->hw_max_iso) sctx->hw_max_iso = e.data.i32[1];
+    }
+    if (md_find_tag(raw, TAG_SENSOR_MAX_ANALOG_SENSITIVITY, &e) == 0 && e.count >= 1 && e.data.i32) {
+        if (e.data.i32[0] > 0 && e.data.i32[0] < sctx->hw_max_analog_iso) {
+            sctx->hw_max_analog_iso = e.data.i32[0];
+        }
+    }
+    if (md_find_tag(raw, TAG_SENSOR_INFO_EXPOSURE_TIME_RANGE, &e) == 0 && e.count >= 2 && e.data.p) {
+        const int64_t *r = (const int64_t *)e.data.p;
+        if (r[0] > sctx->hw_min_exp_ns) sctx->hw_min_exp_ns = r[0];
+        if (r[1] > 0 && r[1] < sctx->hw_max_exp_ns) sctx->hw_max_exp_ns = r[1];
+    }
+    if (md_find_tag(raw, TAG_CONTROL_AE_COMPENSATION_RANGE, &e) == 0 && e.count >= 2 && e.data.i32) {
+        if (e.data.i32[0] > sctx->hw_ev_min) sctx->hw_ev_min = e.data.i32[0];
+        if (e.data.i32[1] < sctx->hw_ev_max) sctx->hw_ev_max = e.data.i32[1];
+    }
+    if (md_find_tag(raw, TAG_CONTROL_POST_RAW_SENSITIVITY_BOOST_RANGE, &e) == 0 && e.count >= 2 && e.data.i32) {
+        int32_t hi = e.data.i32[1];
+        if (hi < 100) hi = 100;
+        if (!sctx->hw_has_boost_range) {
+            sctx->hw_max_boost = hi;
+            sctx->hw_has_boost_range = 1;
+        } else if (hi < sctx->hw_max_boost) {
+            sctx->hw_max_boost = hi;
+        }
+    }
+    if (include_focus && md_find_tag(raw, TAG_LENS_INFO_MIN_FOCUS_DISTANCE, &e) == 0 && e.count >= 1 && e.data.f) {
+        /* 0.0 denotes a fixed-focus lens; track adjustable lenses separately so pairing
+         * fixed-focus ultrawide with adjustable telephoto does not clamp telephoto to 0. */
+        if (e.data.f[0] > 0.0f) {
+            if (!sctx->hw_has_adjustable_focus || e.data.f[0] < sctx->hw_max_diopters) {
+                sctx->hw_max_diopters = e.data.f[0];
+            }
+            sctx->hw_has_adjustable_focus = 1;
+        }
+    }
+}
+
+typedef struct {
+    double hw_min_exp_ms;
+    double min_exp_ms;
+    double max_exp_ms;
+    int32_t min_iso;
+    int32_t base_iso;
+    int32_t max_iso;
+    int32_t max_boost;
+    double e_min;
+    double e_max;
+} eff_night_limits_t;
+
+static void compute_effective_night_limits(const session_ctx_t *sctx, eff_night_limits_t *out) {
+    int32_t min_iso = sctx->hw_min_iso;
+    if (min_iso < 1) min_iso = 1;
+
+    int32_t max_iso = (int32_t)g_max_iso;
+    if (max_iso > sctx->hw_max_iso) max_iso = sctx->hw_max_iso;
+    if (max_iso < min_iso) max_iso = min_iso;
+
+    int32_t base_iso = sctx->hw_max_analog_iso;
+    if (base_iso > max_iso) base_iso = max_iso;
+    if (base_iso < min_iso) base_iso = min_iso;
+
+    double hw_min_ms = (double)sctx->hw_min_exp_ns / 1000000.0;
+    if (hw_min_ms < 0.01) hw_min_ms = 0.01;
+    double hw_max_ms = (double)sctx->hw_max_exp_ns / 1000000.0;
+    double min_exp_ms = (hw_min_ms > 10.0) ? hw_min_ms : 10.0;
+    double max_exp_ms = (double)g_max_exposure_ms;
+    if (hw_max_ms > 0.0 && max_exp_ms > hw_max_ms) {
+        max_exp_ms = hw_max_ms;
+    }
+    if (max_exp_ms < min_exp_ms) {
+        max_exp_ms = min_exp_ms;
+    }
+    if (hw_min_ms > min_exp_ms) {
+        hw_min_ms = min_exp_ms;
+    }
+
+    int32_t max_boost = sctx->hw_max_boost;
+    if (max_boost > 250) max_boost = 250;
+    if (max_boost < 100) max_boost = 100;
+
+    out->hw_min_exp_ms = hw_min_ms;
+    out->min_exp_ms = min_exp_ms;
+    out->max_exp_ms = max_exp_ms;
+    out->min_iso = min_iso;
+    out->base_iso = base_iso;
+    out->max_iso = max_iso;
+    out->max_boost = max_boost;
+    out->e_min = hw_min_ms * (double)min_iso;
+    out->e_max = max_exp_ms * (double)max_iso * ((double)max_boost / 100.0);
+}
+
+static void split_night_exposure(
+    const session_ctx_t *sctx,
+    double target_e,
+    int64_t *out_exp_ns,
+    int32_t *out_iso,
+    int32_t *out_boost) {
+    eff_night_limits_t lim;
+    compute_effective_night_limits(sctx, &lim);
+
+    if (target_e < lim.e_min) target_e = lim.e_min;
+    if (target_e > lim.e_max) target_e = lim.e_max;
+
+    double exp_ms;
+    double iso_f;
+    double boost_f = 100.0;
+
+    /* Exposure-first split: below 10ms*base_iso drop ISO then shutter cleanly down to hardware min;
+     * above that grow real shutter photons -> sensor ISO -> mild post-RAW boost (<=lim.max_boost). */
+    double stage0a_cap = lim.min_exp_ms * (double)lim.min_iso;
+    double stage0b_cap = lim.min_exp_ms * (double)lim.base_iso;
+    double stage1_cap = lim.max_exp_ms * (double)lim.base_iso;
+    double stage2_cap = lim.max_exp_ms * (double)lim.max_iso;
+    if (target_e <= stage0a_cap) {
+        iso_f = (double)lim.min_iso;
+        exp_ms = target_e / iso_f;
+        if (exp_ms < lim.hw_min_exp_ms) exp_ms = lim.hw_min_exp_ms;
+    } else if (target_e <= stage0b_cap) {
+        exp_ms = lim.min_exp_ms;
+        iso_f = target_e / exp_ms;
+    } else if (target_e <= stage1_cap) {
+        exp_ms = target_e / (double)lim.base_iso;
+        if (exp_ms < lim.min_exp_ms) exp_ms = lim.min_exp_ms;
+        iso_f = (double)lim.base_iso;
+    } else if (target_e <= stage2_cap) {
+        exp_ms = lim.max_exp_ms;
+        iso_f = target_e / lim.max_exp_ms;
+    } else {
+        exp_ms = lim.max_exp_ms;
+        iso_f = (double)lim.max_iso;
+        boost_f = (target_e / stage2_cap) * 100.0;
+        if (boost_f < 100.0) boost_f = 100.0;
+        if (boost_f > (double)lim.max_boost) boost_f = (double)lim.max_boost;
+    }
+
+    int64_t exp_ns = (int64_t)(exp_ms * 1000000.0);
+    if (exp_ns < sctx->hw_min_exp_ns) exp_ns = sctx->hw_min_exp_ns;
+    if (exp_ns > sctx->hw_max_exp_ns) exp_ns = sctx->hw_max_exp_ns;
+
+    int32_t iso = (int32_t)(iso_f + 0.5);
+    if (iso < lim.min_iso) iso = lim.min_iso;
+    if (iso > lim.max_iso) iso = lim.max_iso;
+
+    int32_t boost = (int32_t)(boost_f + 0.5);
+    if (boost < 100) boost = 100;
+    if (boost > lim.max_boost) boost = lim.max_boost;
+
+    *out_exp_ns = exp_ns;
+    *out_iso = iso;
+    *out_boost = boost;
+}
+
+static int apply_session_meta_controls(
+    session_ctx_t *sctx,
+    int want_night_active,
+    int64_t want_exp_ns,
+    int32_t want_iso,
+    int32_t want_boost) {
+    if (!sctx || !sctx->initial_meta || !g_hal_md_set_u8 || !g_hal_md_set_i32 || !g_hal_md_set_i64) {
+        return -1;
+    }
+    if (g_night_mode != NIGHT_MODE_OFF) {
+        uint8_t nr_hq = 2; /* ANDROID_NOISE_REDUCTION_MODE_HIGH_QUALITY */
+        if (g_hal_md_set_u8(sctx->initial_meta, TAG_NOISE_REDUCTION_MODE, &nr_hq, 1) != 0) {
+            fprintf(stderr, "headless-camera-worker: warning: cam=%u failed to set NOISE_REDUCTION_MODE=HQ\n",
+                    sctx->logical_id);
+        }
+    }
+    if (g_has_focus_distance) {
+        if (!g_hal_md_set_f) {
+            return -1;
+        }
+        uint8_t af_off = 0; /* ANDROID_CONTROL_AF_MODE_OFF */
+        float fd = g_focus_distance;
+        if (fd < 0.0f) fd = 0.0f;
+        /* Set focus distance before disabling AF so a failed write never leaves AF off at the wrong distance. */
+        if (g_hal_md_set_f(sctx->initial_meta, TAG_LENS_FOCUS_DISTANCE, &fd, 1) != 0 ||
+            g_hal_md_set_u8(sctx->initial_meta, TAG_CONTROL_AF_MODE, &af_off, 1) != 0) {
+            fprintf(stderr, "headless-camera-worker: cam=%u failed to set manual focus metadata\n",
+                    sctx->logical_id);
+            fflush(stderr);
+            return -1;
+        }
+    }
+    if (want_night_active) {
+        uint8_t ae_off = 0;
+        int64_t fd_ns = want_exp_ns + 5000000LL;
+        if (g_hal_md_set_i64(sctx->initial_meta, TAG_SENSOR_EXPOSURE_TIME, &want_exp_ns, 1) != 0 ||
+            g_hal_md_set_i64(sctx->initial_meta, TAG_SENSOR_FRAME_DURATION, &fd_ns, 1) != 0 ||
+            g_hal_md_set_i32(sctx->initial_meta, TAG_SENSOR_SENSITIVITY, &want_iso, 1) != 0 ||
+            (sctx->hw_has_boost_range &&
+             g_hal_md_set_i32(sctx->initial_meta, TAG_CONTROL_POST_RAW_SENSITIVITY_BOOST, &want_boost, 1) != 0) ||
+            g_hal_md_set_u8(sctx->initial_meta, TAG_CONTROL_AE_MODE, &ae_off, 1) != 0) {
+            fprintf(stderr, "headless-camera-worker: cam=%u failed to set manual slow-shutter AE metadata\n",
+                    sctx->logical_id);
+            fflush(stderr);
+            return -1;
+        }
+    } else {
+        uint8_t ae_on = 1;
+        int32_t ev = g_ev_comp;
+        if (ev < sctx->hw_ev_min) ev = sctx->hw_ev_min;
+        if (ev > sctx->hw_ev_max) ev = sctx->hw_ev_max;
+        int32_t boost_1x = 100;
+        if (g_hal_md_set_i32(sctx->initial_meta, TAG_CONTROL_AE_EXPOSURE_COMPENSATION, &ev, 1) != 0 ||
+            (sctx->hw_has_boost_range &&
+             g_hal_md_set_i32(sctx->initial_meta, TAG_CONTROL_POST_RAW_SENSITIVITY_BOOST, &boost_1x, 1) != 0) ||
+            (sctx->def_fps_range[0] > 0 && sctx->def_fps_range[1] >= sctx->def_fps_range[0] &&
+             g_hal_md_set_i32(sctx->initial_meta, TAG_CONTROL_AE_TARGET_FPS_RANGE, sctx->def_fps_range, 2) != 0) ||
+            g_hal_md_set_u8(sctx->initial_meta, TAG_CONTROL_AE_MODE, &ae_on, 1) != 0) {
+            fprintf(stderr, "headless-camera-worker: cam=%u failed to set HAL AE metadata\n",
+                    sctx->logical_id);
+            fflush(stderr);
+            return -1;
+        }
+    }
+    sctx->night_active = want_night_active;
+    sctx->cur_exp_ns = want_exp_ns;
+    sctx->cur_iso = want_iso;
+    sctx->cur_boost = want_boost;
+    __sync_lock_test_and_set(&sctx->night_converged_state, 0ULL);
+    __sync_lock_test_and_set(&sctx->settings_epoch_fn, sctx->frame_number + 1U);
+    sctx->meta_dirty = 1;
+    return 0;
+}
+
+static void update_session_night_controller(session_ctx_t *sctx) {
+    if (g_night_mode == NIGHT_MODE_OFF || !sctx || sctx->n_streams <= 0) {
+        return;
+    }
+
+    uint32_t hi_fn = sctx->frame_number;
+    uint32_t lo_fn = sctx->settings_epoch_fn;
+    if (sctx->last_eval_frame_num >= lo_fn) {
+        lo_fn = sctx->last_eval_frame_num + 1U;
+    }
+    if (lo_fn == 0U) {
+        lo_fn = 1U;
+    }
+    if (hi_fn < lo_fn) {
+        return;
+    }
+    if (hi_fn - lo_fn >= (uint32_t)TELEMETRY_RING_SLOTS) {
+        lo_fn = hi_fn - (uint32_t)TELEMETRY_RING_SLOTS + 1U;
+    }
+
+    /* Snapshot logical + physical result telemetry rings atomically under res_lock. */
+    res_meta_slot_t res_snap[TELEMETRY_RING_SLOTS];
+    res_meta_slot_t phys_snap[MAX_STREAMS][TELEMETRY_RING_SLOTS];
+    int seen_phys[MAX_STREAMS];
+    while (__sync_lock_test_and_set(&sctx->res_lock, 1)) {
+        __asm__ volatile("yield" ::: "memory");
+    }
+    memcpy(res_snap, sctx->res_ring, sizeof(res_snap));
+    for (int j = 0; j < sctx->n_streams; j++) {
+        stream_ctx_t *sc = &g_streams[sctx->stream_indices[j]];
+        memcpy(phys_snap[j], sc->phys_res_ring, sizeof(phys_snap[j]));
+        seen_phys[j] = sc->seen_phys_meta;
+    }
+    __sync_lock_release(&sctx->res_lock);
+
+    meter_slot_t meter_snap[MAX_STREAMS][TELEMETRY_RING_SLOTS];
+    for (int j = 0; j < sctx->n_streams; j++) {
+        stream_ctx_t *sc = &g_streams[sctx->stream_indices[j]];
+        while (__sync_lock_test_and_set(&sc->meter_lock, 1)) {
+            __asm__ volatile("yield" ::: "memory");
+        }
+        memcpy(meter_snap[j], sc->meter_ring, sizeof(meter_snap[j]));
+        __sync_lock_release(&sc->meter_lock);
+    }
+
+    /* Find the newest capture frame_number present in telemetry AND every stream in this session. */
+    int want_ae = sctx->night_active ? 0 : 1;
+    uint32_t eval_fn = 0;
+    for (uint32_t fn = hi_fn; fn >= lo_fn; fn--) {
+        const res_meta_slot_t *rs = &res_snap[fn % TELEMETRY_RING_SLOTS];
+        if (rs->fn != fn || (rs->mask & 0x0BU) != 0x0BU || rs->ae_mode != want_ae) {
+            if (fn == lo_fn) break;
+            continue;
+        }
+        int all_streams_match = 1;
+        for (int j = 0; j < sctx->n_streams; j++) {
+            stream_ctx_t *sc = &g_streams[sctx->stream_indices[j]];
+            if (meter_snap[j][fn % TELEMETRY_RING_SLOTS].fn != fn) {
+                all_streams_match = 0;
+                break;
+            }
+            if (sc->is_physical) {
+                const res_meta_slot_t *ps = &phys_snap[j][fn % TELEMETRY_RING_SLOTS];
+                int has_phys_exp = (ps->fn == fn && (ps->mask & 0x03U) == 0x03U);
+                if (!has_phys_exp && (seen_phys[j] || fn + 2U > hi_fn)) {
+                    all_streams_match = 0;
+                    break;
+                }
+            }
+        }
+        if (all_streams_match) {
+            eval_fn = fn;
+            break;
+        }
+        if (fn == lo_fn) break;
+    }
+    if (eval_fn == 0) {
+        return;
+    }
+
+    eff_night_limits_t lim;
+    compute_effective_night_limits(sctx, &lim);
+
+    const res_meta_slot_t *matched_res = &res_snap[eval_fn % TELEMETRY_RING_SLOTS];
+    int32_t log_boost = (matched_res->mask & 0x04U) ? matched_res->boost : 100;
+    if (log_boost < 100) log_boost = 100;
+
+    uint32_t luma[MAX_STREAMS];
+    int64_t s_exp[MAX_STREAMS];
+    int32_t s_iso[MAX_STREAMS];
+    int32_t s_boost[MAX_STREAMS];
+    double s_e[MAX_STREAMS];
+    uint32_t max_luma = 0;
+    uint32_t max_bright = 0;
+    int bright_idx = 0;
+    int dark_idx = 0;
+
+    double fallback_cur_e = (sctx->cur_exp_ns > 0 && sctx->cur_iso > 0)
+        ? (((double)sctx->cur_exp_ns / 1000000.0) * (double)sctx->cur_iso *
+           ((double)(sctx->cur_boost >= 100 ? sctx->cur_boost : 100) / 100.0))
+        : (66.7 * (double)lim.base_iso);
+
+    for (int j = 0; j < sctx->n_streams; j++) {
+        stream_ctx_t *sc = &g_streams[sctx->stream_indices[j]];
+        const meter_slot_t *ms = &meter_snap[j][eval_fn % TELEMETRY_RING_SLOTS];
+        luma[j] = ms->mean_y;
+        if (ms->mean_y > max_luma) max_luma = ms->mean_y;
+        if (ms->bright_pct > max_bright) max_bright = ms->bright_pct;
+
+        const res_meta_slot_t *ps = &phys_snap[j][eval_fn % TELEMETRY_RING_SLOTS];
+        int use_phys = (sc->is_physical && ps->fn == eval_fn && (ps->mask & 0x03U) == 0x03U);
+        s_exp[j] = use_phys ? ps->exp_ns : matched_res->exp_ns;
+        s_iso[j] = use_phys ? ps->iso : matched_res->iso;
+        s_boost[j] = (use_phys && (ps->mask & 0x04U)) ? ps->boost : log_boost;
+        if (s_boost[j] < 100) s_boost[j] = 100;
+        if (s_iso[j] < sctx->hw_min_iso) s_iso[j] = lim.base_iso;
+        s_e[j] = (s_exp[j] > 0 && s_iso[j] > 0)
+            ? (((double)s_exp[j] / 1000000.0) * (double)s_iso[j] * ((double)s_boost[j] / 100.0))
+            : fallback_cur_e;
+        if (s_e[j] < 1.0) s_e[j] = 1.0;
+    }
+    if (sctx->n_streams == 2) {
+        if (luma[1] > luma[0]) {
+            bright_idx = 1;
+            dark_idx = 0;
+        } else {
+            bright_idx = 0;
+            dark_idx = 1;
+        }
+    }
+
+    sctx->last_eval_frame_num = eval_fn;
+
+    /* Highlight-safe multi-stream blend: 75% brighter stream, 25% darker stream. */
+    double eff_luma = (sctx->n_streams == 1)
+        ? (double)luma[0]
+        : (0.75 * (double)luma[bright_idx] + 0.25 * (double)luma[dark_idx]);
+    double blended_e = (sctx->n_streams == 1)
+        ? s_e[0]
+        : (0.75 * s_e[bright_idx] + 0.25 * s_e[dark_idx]);
+    double target = (double)g_night_target_luma;
+    double dark_thresh = 0.0, night_lo = 0.0, night_hi = 0.0;
+    compute_luma_thresholds(target, &dark_thresh, &night_lo, &night_hi);
+
+    int64_t rexp = s_exp[bright_idx];
+    int32_t riso = s_iso[bright_idx];
+    int32_t rbst = s_boost[bright_idx];
+
+    if (!sctx->night_active) {
+        /* NIGHT_MODE_AUTO in DAY_HAL_AE: watch for Google AE pegging at dark floor. */
+        if (g_night_mode != NIGHT_MODE_AUTO) {
+            return;
+        }
+
+        int64_t hal_floor_ns = (sctx->def_fps_range[0] > 0)
+            ? (900000000LL / (int64_t)sctx->def_fps_range[0])
+            : 60000000LL;
+        if (hal_floor_ns > 60000000LL) hal_floor_ns = 60000000LL;
+        if (hal_floor_ns < 28000000LL) hal_floor_ns = 28000000LL;
+
+        int hal_pegged = (rexp >= 60000000LL) ||
+                         (rexp >= hal_floor_ns && riso >= lim.base_iso) ||
+                         (rexp >= 30000000LL && riso >= lim.base_iso && rbst >= lim.max_boost);
+
+        int dark_scene = (eff_luma < dark_thresh && max_bright < 15U);
+
+        if (!dark_scene) {
+            sctx->day_bright_streak++;
+            if (sctx->day_bright_streak >= 6) {
+                uint32_t ep = __sync_fetch_and_add(&sctx->settings_epoch_fn, 0U);
+                __sync_lock_test_and_set(&sctx->night_converged_state, PACK_CONV_STATE(ep ? ep : 1U, CONV_MODE_DAY_BRIGHT));
+            }
+        } else {
+            sctx->day_bright_streak = 0;
+            __sync_lock_test_and_set(&sctx->night_converged_state, 0ULL);
+        }
+
+        if (hal_pegged && dark_scene) {
+            sctx->dark_streak++;
+        } else if (sctx->dark_streak > 0) {
+            sctx->dark_streak--;
+        }
+
+        /* Sustained-underexposure fallback when HAL AE stalls below its nominal floor/boost limits. */
+        int hal_stalled = (sctx->prev_hal_exp_ns > 0) &&
+                          (rexp <= sctx->prev_hal_exp_ns + sctx->prev_hal_exp_ns / 20LL) &&
+                          (riso <= sctx->prev_hal_iso + sctx->prev_hal_iso / 20) &&
+                          (rbst <= sctx->prev_hal_boost + 10);
+        if (dark_scene && hal_stalled) {
+            sctx->underexp_streak++;
+        } else if (!dark_scene) {
+            sctx->underexp_streak = 0;
+        } else if (sctx->underexp_streak > 0) {
+            sctx->underexp_streak--;
+        }
+        sctx->prev_hal_exp_ns = rexp;
+        sctx->prev_hal_iso = riso;
+        sctx->prev_hal_boost = rbst;
+
+        if (sctx->dark_streak >= 8 || sctx->underexp_streak >= 24) {
+            double cur_e = (rexp >= 60000000LL && blended_e < 66.7 * (double)lim.base_iso)
+                ? (66.7 * (double)lim.base_iso)
+                : (blended_e * 1.25);
+            if (cur_e < lim.e_min) cur_e = lim.e_min;
+            if (cur_e > lim.e_max) cur_e = lim.e_max;
+            int64_t next_exp = 0;
+            int32_t next_iso = 0;
+            int32_t next_boost = 100;
+            split_night_exposure(sctx, cur_e, &next_exp, &next_iso, &next_boost);
+            if (apply_session_meta_controls(sctx, 1, next_exp, next_iso, next_boost) == 0) {
+                sctx->dark_streak = 0;
+                sctx->underexp_streak = 0;
+                sctx->bright_streak = 0;
+                sctx->day_bright_streak = 0;
+                sctx->prev_hal_exp_ns = 0;
+                sctx->prev_hal_iso = 0;
+                sctx->prev_hal_boost = 0;
+                sctx->frames_since_adjust = 0;
+                sctx->night_entry_hal_e = blended_e;
+                for (int j = 0; j < sctx->n_streams; j++) {
+                    sctx->night_entry_stream_e[j] = s_e[j];
+                }
+                sctx->night_exposure_e = cur_e;
+                fprintf(stderr,
+                        "headless-camera-worker: [night cam=%u] entering slow-shutter AE (luma=%.1f -> exp=%.1fms iso=%d boost=%d%%)\n",
+                        sctx->logical_id, eff_luma, (double)sctx->cur_exp_ns / 1000000.0,
+                        sctx->cur_iso, sctx->cur_boost);
+                fflush(stderr);
+            }
+        }
+        return;
+    }
+
+    /* NIGHT_SLOW_AE active: allow 2-3 frames pipeline latency between updates unless sudden flash. */
+    sctx->frames_since_adjust++;
+    int emergency_bright = (max_luma >= 210U);
+    if (!emergency_bright && sctx->frames_since_adjust < 3U) {
+        return;
+    }
+    sctx->frames_since_adjust = 0;
+
+    double ratio = 1.0;
+    if (emergency_bright) {
+        ratio = 0.55;
+    } else if (max_bright >= 15U) {
+        ratio = 0.85;
+    } else if (eff_luma < night_lo && max_bright < 12U) {
+        double raw_r = target / (eff_luma > 3.0 ? eff_luma : 3.0);
+        ratio = 1.0 + 0.5 * (raw_r - 1.0);
+        if (ratio < 1.03) ratio = 1.03;
+        if (ratio > 1.30) ratio = 1.30;
+    } else if (eff_luma > night_hi) {
+        double raw_r = target / (eff_luma > 3.0 ? eff_luma : 3.0);
+        ratio = 1.0 + 0.5 * (raw_r - 1.0);
+        if (ratio < 0.75) ratio = 0.75;
+        if (ratio > 0.97) ratio = 0.97;
+    }
+
+    double new_e = sctx->night_exposure_e;
+    if (ratio != 1.0) {
+        new_e = sctx->night_exposure_e * ratio;
+        if (new_e < lim.e_min) new_e = lim.e_min;
+        if (new_e > lim.e_max) new_e = lim.e_max;
+    }
+
+    int64_t next_exp = 0;
+    int32_t next_iso = 0;
+    int32_t next_boost = 100;
+    split_night_exposure(sctx, new_e, &next_exp, &next_iso, &next_boost);
+
+    /* Daylight handoff in NIGHT_MODE_AUTO only when scene brightness has risen enough for HAL AE
+     * to reach target without re-stalling at its entry exposure, or when sustained over-target
+     * metering occurs at the minimum night exposure floor, and exposure fits under 15 fps floor. */
+    if (g_night_mode == NIGHT_MODE_AUTO) {
+        double pred_luma[MAX_STREAMS];
+        for (int j = 0; j < sctx->n_streams; j++) {
+            double ref_e = (sctx->night_entry_stream_e[j] > 0.0)
+                ? sctx->night_entry_stream_e[j]
+                : sctx->night_entry_hal_e;
+            pred_luma[j] = (ref_e > 0.0) ? ((double)luma[j] * (ref_e / s_e[j])) : (double)luma[j];
+        }
+        double pred_hal_luma = (sctx->n_streams == 1)
+            ? pred_luma[0]
+            : (0.75 * pred_luma[bright_idx] + 0.25 * pred_luma[dark_idx]);
+
+        int at_min_overexposed = (new_e <= lim.e_min * 1.02) &&
+                                 (ratio < 1.0 || emergency_bright || max_bright >= 15U || eff_luma > night_hi);
+        int scene_brightened_for_hal = 1;
+        if (sctx->night_entry_hal_e > 0.0) {
+            scene_brightened_for_hal =
+                at_min_overexposed ||
+                ((pred_hal_luma >= target) &&
+                 (new_e <= sctx->night_entry_hal_e * 0.90 || eff_luma >= (target + 25.0) || emergency_bright));
+        }
+        int scene_lit = (eff_luma >= night_lo) || emergency_bright || (max_bright >= 15U);
+        if (next_exp <= 55000000LL && next_iso <= lim.base_iso && next_boost <= 100 &&
+            ratio <= 1.0 && scene_lit && scene_brightened_for_hal) {
+            sctx->bright_streak += emergency_bright ? 4 : 1;
+        } else if (sctx->bright_streak > 0) {
+            sctx->bright_streak--;
+        }
+        if (sctx->bright_streak >= 8) {
+            if (apply_session_meta_controls(sctx, 0, 0, 0, 100) == 0) {
+                sctx->bright_streak = 0;
+                sctx->dark_streak = 0;
+                sctx->underexp_streak = 0;
+                sctx->day_bright_streak = 0;
+                sctx->prev_hal_exp_ns = 0;
+                sctx->prev_hal_iso = 0;
+                sctx->prev_hal_boost = 0;
+                sctx->night_entry_hal_e = 0.0;
+                for (int j = 0; j < MAX_STREAMS; j++) {
+                    sctx->night_entry_stream_e[j] = 0.0;
+                }
+                fprintf(stderr,
+                        "headless-camera-worker: [night cam=%u] returning to HAL auto-exposure (luma=%.1f)\n",
+                        sctx->logical_id, eff_luma);
+                fflush(stderr);
+                return;
+            }
+        }
+    }
+
+    if (next_exp != sctx->cur_exp_ns || next_iso != sctx->cur_iso || next_boost != sctx->cur_boost) {
+        if (apply_session_meta_controls(sctx, 1, next_exp, next_iso, next_boost) == 0) {
+            sctx->night_exposure_e = new_e;
+        }
+    } else {
+        sctx->night_exposure_e = new_e;
+        if (sctx->bright_streak > 0) {
+            __sync_lock_test_and_set(&sctx->night_converged_state, 0ULL);
+        } else {
+            int conv_mode = CONV_MODE_NIGHT_TARGET;
+            if (ratio > 1.0) {
+                conv_mode = CONV_MODE_NIGHT_SAT_MAX;
+            } else if (ratio < 1.0) {
+                conv_mode = CONV_MODE_NIGHT_SAT_MIN;
+            }
+            uint32_t ep = __sync_fetch_and_add(&sctx->settings_epoch_fn, 0U);
+            __sync_lock_test_and_set(&sctx->night_converged_state, PACK_CONV_STATE(ep ? ep : 1U, conv_mode));
+        }
+    }
+}
+
+/* Dedicated per-session submission loop so synchronous ProcessCaptureRequest calls
+ * on one logical camera session can never stall another independent logical session. */
+static void session_submit_loop(session_ctx_t *sctx) {
+    uint64_t next_submit_ns = monotonic_ns();
+    uint64_t submit_count = 0;
+
+    while (!g_stop && !session_targets_met(sctx)) {
+        uint64_t frame_interval_ns = session_frame_interval_ns(sctx, g_base_interval_ns);
+        if (submit_count >= (uint64_t)g_warmup) {
+            uint64_t now = monotonic_ns();
+            while (!g_stop && !session_targets_met(sctx) && now < next_submit_ns) {
+                uint64_t rem_us = (next_submit_ns - now) / 1000ULL;
+                if (rem_us > 20000ULL) {
+                    rem_us = 20000ULL;
+                }
+                usleep((unsigned)rem_us);
+                now = monotonic_ns();
+            }
+            if (g_stop || session_targets_met(sctx)) {
+                break;
+            }
+            if (now > next_submit_ns + frame_interval_ns * 4ULL) {
+                next_submit_ns = now + frame_interval_ns;
+            } else {
+                next_submit_ns += frame_interval_ns;
+            }
+        } else {
+            next_submit_ns = monotonic_ns() + frame_interval_ns;
+        }
+
+        update_session_night_controller(sctx);
+
+        uint8_t buf_idxs[MAX_STREAMS];
+        int acquired = 0;
+        for (int j = 0; j < sctx->n_streams; j++) {
+            stream_ctx_t *sc = &g_streams[sctx->stream_indices[j]];
+            if (take_buffer_token(sctx, sc, &buf_idxs[j]) != 0) {
+                for (int r = 0; r < acquired; r++) {
+                    return_buffer_token(&g_streams[sctx->stream_indices[r]], buf_idxs[r]);
+                }
+                acquired = -1;
+                break;
+            }
+            acquired++;
+        }
+        if (acquired < 0 || g_stop || session_targets_met(sctx)) {
+            if (acquired > 0) {
+                for (int r = 0; r < acquired; r++) {
+                    return_buffer_token(&g_streams[sctx->stream_indices[r]], buf_idxs[r]);
+                }
+            }
+            break;
+        }
+
+        sctx->frame_number++;
+        stream_buf_t sbs[MAX_STREAMS];
+        memset(sbs, 0, sizeof(sbs));
+        for (int j = 0; j < sctx->n_streams; j++) {
+            int sidx = sctx->stream_indices[j];
+            stream_ctx_t *sc = &g_streams[sidx];
+            sbs[j].stream_id = sc->hal_stream_id;
+            sbs[j].buffer_id = (uint64_t)sidx * (uint64_t)NUM_BUFFERS + (uint64_t)buf_idxs[j] + 1ULL;
+            sbs[j].buffer = sc->handles[buf_idxs[j]];
+        }
+
+        capture_req_t req;
+        memset(&req, 0, sizeof(req));
+        req.frame_number = sctx->frame_number;
+        req.settings = (sctx->frame_number == 1 || sctx->meta_dirty) ? sctx->initial_meta : NULL;
+        sctx->meta_dirty = 0;
+        req.output_buffers.begin = sbs;
+        req.output_buffers.end = sbs + sctx->n_streams;
+        req.output_buffers.cap = sbs + sctx->n_streams;
+        req.max_load_factor = 1.0f;
+
+        cpp_vec_t rvec = { &req, &req + 1, &req + 1 };
+        uint32_t num_proc = 0;
+        int rc = g_proc_req(sctx->sess, &rvec, &num_proc);
+        if (rc != 0 || num_proc != 1) {
+            fprintf(stderr, "headless-camera-worker: ProcessCaptureRequest(cam=%u, fn=%u) failed rc=%d\n",
+                    sctx->logical_id, sctx->frame_number, rc);
+            fflush(stderr);
+            for (int j = 0; j < sctx->n_streams; j++) {
+                return_buffer_token(&g_streams[sctx->stream_indices[j]], buf_idxs[j]);
+            }
+            g_submit_failed = 1;
+            g_stop = 1;
+            break;
+        }
+        submit_count++;
+    }
+}
+
+static void *session_submit_thread(void *arg) {
+    session_submit_loop((session_ctx_t *)arg);
+    return NULL;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -1176,6 +2398,46 @@ int main(int argc, char **argv) {
                 fprintf(stderr, "headless-camera-worker: invalid --warmup value (0..240)\n");
                 return 2;
             }
+        } else if (strcmp(argv[i], "--wait-night-converge") == 0) {
+            g_wait_night_converge = 1;
+        } else if (strcmp(argv[i], "--night-mode") == 0 && i + 1 < argc) {
+            const char *nm = argv[++i];
+            if (strcmp(nm, "off") == 0) {
+                g_night_mode = NIGHT_MODE_OFF;
+            } else if (strcmp(nm, "auto") == 0) {
+                g_night_mode = NIGHT_MODE_AUTO;
+            } else if (strcmp(nm, "on") == 0) {
+                g_night_mode = NIGHT_MODE_ON;
+            } else {
+                fprintf(stderr, "headless-camera-worker: invalid --night-mode '%s' (expected off|auto|on)\n", nm);
+                return 2;
+            }
+        } else if (strcmp(argv[i], "--max-exposure-ms") == 0 && i + 1 < argc) {
+            if (parse_u32(argv[++i], &g_max_exposure_ms) != 0 || g_max_exposure_ms < 33 || g_max_exposure_ms > 500) {
+                fprintf(stderr, "headless-camera-worker: invalid --max-exposure-ms (33..500)\n");
+                return 2;
+            }
+        } else if (strcmp(argv[i], "--max-iso") == 0 && i + 1 < argc) {
+            if (parse_u32(argv[++i], &g_max_iso) != 0 || g_max_iso < 400 || g_max_iso > 10000) {
+                fprintf(stderr, "headless-camera-worker: invalid --max-iso (400..10000)\n");
+                return 2;
+            }
+        } else if (strcmp(argv[i], "--night-target-luma") == 0 && i + 1 < argc) {
+            if (parse_u32(argv[++i], &g_night_target_luma) != 0 || g_night_target_luma < 20 || g_night_target_luma > 180) {
+                fprintf(stderr, "headless-camera-worker: invalid --night-target-luma (20..180)\n");
+                return 2;
+            }
+        } else if (strcmp(argv[i], "--ev-comp") == 0 && i + 1 < argc) {
+            if (parse_i32(argv[++i], &g_ev_comp) != 0 || g_ev_comp < -24 || g_ev_comp > 24) {
+                fprintf(stderr, "headless-camera-worker: invalid --ev-comp (-24..24)\n");
+                return 2;
+            }
+        } else if (strcmp(argv[i], "--focus-distance") == 0 && i + 1 < argc) {
+            if (parse_nonneg_float(argv[++i], &g_focus_distance) != 0 || g_focus_distance > 15.0f) {
+                fprintf(stderr, "headless-camera-worker: invalid --focus-distance (0 or 0.000001..15.0 diopters)\n");
+                return 2;
+            }
+            g_has_focus_distance = 1;
         } else {
             fprintf(stderr, "headless-camera-worker: unknown or incomplete arg '%s'\n", argv[i]);
             return 2;
@@ -1237,12 +2499,15 @@ int main(int argc, char **argv) {
         }
     }
 
-    /* Install clean shutdown handlers (SIGINT, SIGTERM) and ignore SIGPIPE. */
+    /* Install clean shutdown handlers (SIGINT, SIGTERM) for streaming and ignore SIGPIPE.
+     * In --list-cameras mode, keep default SIGINT/SIGTERM so cancellation exits immediately. */
     bionic_sigaction_t sa;
     memset(&sa, 0, sizeof(sa));
-    sa.sa_handler = on_signal;
-    sigaction(SIGINT, &sa, NULL);
-    sigaction(SIGTERM, &sa, NULL);
+    if (!list_cameras) {
+        sa.sa_handler = on_signal;
+        sigaction(SIGINT, &sa, NULL);
+        sigaction(SIGTERM, &sa, NULL);
+    }
     sa.sa_handler = (void (*)(int))1; /* SIG_IGN */
     sigaction(SIGPIPE, &sa, NULL);
 
@@ -1331,19 +2596,39 @@ int main(int argc, char **argv) {
         return 13;
     }
 
+    void *hcm = dlopen("libcamera_metadata.so", RTLD_NOW);
+    void *hgu = dlopen("/apex/com.google.pixel.camera.hal/lib64/libgooglecamerahalutils.so", RTLD_NOW);
+    g_md_count = hcm ? (size_t (*)(const void *))dlsym(hcm, "get_camera_metadata_entry_count") : NULL;
+    g_md_ro_entry = hcm ? (int (*)(const void *, size_t, cam_md_entry_t *))dlsym(hcm, "get_camera_metadata_ro_entry") : NULL;
+    g_md_find_ro = hcm ? (int (*)(const void *, uint32_t, cam_md_entry_t *))dlsym(hcm, "find_camera_metadata_ro_entry") : NULL;
+    g_md_tag_name = hcm ? (const char *(*)(uint32_t))dlsym(hcm, "get_camera_metadata_tag_name") : NULL;
+    g_hal_md_raw = hgu ? (const void *(*)(const void *))dlsym(
+                             hgu, "_ZNK7android17google_camera_hal17HalCameraMetadata20GetRawCameraMetadataEv")
+                       : NULL;
+    g_hal_md_set_u8 = hgu ? (int (*)(void *, uint32_t, const uint8_t *, uint32_t))dlsym(
+                                hgu, "_ZN7android17google_camera_hal17HalCameraMetadata3SetEjPKhj")
+                          : NULL;
+    g_hal_md_set_i32 = hgu ? (int (*)(void *, uint32_t, const int32_t *, uint32_t))dlsym(
+                                 hgu, "_ZN7android17google_camera_hal17HalCameraMetadata3SetEjPKij")
+                           : NULL;
+    g_hal_md_set_i64 = hgu ? (int (*)(void *, uint32_t, const int64_t *, uint32_t))dlsym(
+                                 hgu, "_ZN7android17google_camera_hal17HalCameraMetadata3SetEjPKlj")
+                           : NULL;
+    g_hal_md_set_f = hgu ? (int (*)(void *, uint32_t, const float *, uint32_t))dlsym(
+                               hgu, "_ZN7android17google_camera_hal17HalCameraMetadata3SetEjPKfj")
+                         : NULL;
+
+    if ((g_night_mode != NIGHT_MODE_OFF || g_ev_comp != 0 || g_has_focus_distance) &&
+        (!g_hal_md_raw || !g_hal_md_set_u8 || !g_hal_md_set_i32 || !g_hal_md_set_i64 || !g_hal_md_set_f)) {
+        fprintf(stderr, "headless-camera-worker: missing HalCameraMetadata::Set symbols required for exposure/focus control\n");
+        return 11;
+    }
+
     if (list_cameras) {
-        void *hcm = dlopen("libcamera_metadata.so", RTLD_NOW);
-        void *hgu = dlopen("/apex/com.google.pixel.camera.hal/lib64/libgooglecamerahalutils.so", RTLD_NOW);
-        size_t (*cnt_md)(const void *) =
-            hcm ? (size_t (*)(const void *))dlsym(hcm, "get_camera_metadata_entry_count") : NULL;
-        int (*get_md)(const void *, size_t, cam_md_entry_t *) =
-            hcm ? (int (*)(const void *, size_t, cam_md_entry_t *))dlsym(hcm, "get_camera_metadata_ro_entry") : NULL;
-        const char *(*name_md)(uint32_t) =
-            hcm ? (const char *(*)(uint32_t))dlsym(hcm, "get_camera_metadata_tag_name") : NULL;
-        const void *(*get_raw)(const void *) =
-            hgu ? (const void *(*)(const void *))dlsym(
-                      hgu, "_ZNK7android17google_camera_hal17HalCameraMetadata20GetRawCameraMetadataEv")
-                : NULL;
+        size_t (*cnt_md)(const void *) = g_md_count;
+        int (*get_md)(const void *, size_t, cam_md_entry_t *) = g_md_ro_entry;
+        const char *(*name_md)(uint32_t) = g_md_tag_name;
+        const void *(*get_raw)(const void *) = g_hal_md_raw;
 
         cpp_vec_t id_vec = { NULL, NULL, NULL };
         if (!get_cam_ids || get_cam_ids(prov, &id_vec) != 0) {
@@ -1502,6 +2787,91 @@ int main(int argc, char **argv) {
                     sctx->logical_id, rc);
             _exit(22);
         }
+
+        /* Initialize conservative hardware exposure/focus bounds and refine from camera characteristics. */
+        sctx->hw_min_iso = 50;
+        sctx->hw_max_iso = 10000;
+        sctx->hw_max_analog_iso = 700;
+        sctx->hw_min_exp_ns = 100000LL;
+        sctx->hw_max_exp_ns = 500000000LL;
+        sctx->hw_ev_min = -24;
+        sctx->hw_ev_max = 24;
+        sctx->hw_max_boost = 100;
+        sctx->hw_has_boost_range = 0;
+        sctx->hw_has_adjustable_focus = 0;
+        sctx->hw_max_diopters = 0.0f;
+        sctx->def_fps_range[0] = 15;
+        sctx->def_fps_range[1] = 30;
+        sctx->settings_epoch_fn = 1U;
+        if (g_hal_md_raw) {
+            cam_md_entry_t fe;
+            const void *def_raw = g_hal_md_raw(sctx->initial_meta);
+            if (def_raw && md_find_tag(def_raw, TAG_CONTROL_AE_TARGET_FPS_RANGE, &fe) == 0 &&
+                fe.count >= 2 && fe.data.i32) {
+                sctx->def_fps_range[0] = fe.data.i32[0];
+                sctx->def_fps_range[1] = fe.data.i32[1];
+            }
+            int has_logical_stream = 0;
+            for (int j = 0; j < sctx->n_streams; j++) {
+                if (!g_streams[sctx->stream_indices[j]].is_physical) {
+                    has_logical_stream = 1;
+                }
+            }
+            if (get_chars) {
+                void *cmeta = NULL;
+                if (get_chars(sctx->dev, &cmeta) == 0 && cmeta) {
+                    merge_session_hw_limits(sctx, g_hal_md_raw(cmeta), has_logical_stream || !get_pchars);
+                }
+            }
+            if (get_pchars) {
+                for (int j = 0; j < sctx->n_streams; j++) {
+                    stream_ctx_t *sc = &g_streams[sctx->stream_indices[j]];
+                    if (sc->is_physical) {
+                        void *pmeta = NULL;
+                        if (get_pchars(sctx->dev, sc->physical_id, &pmeta) == 0 && pmeta) {
+                            merge_session_hw_limits(sctx, g_hal_md_raw(pmeta), 1);
+                        }
+                    }
+                }
+            }
+        }
+        if (g_has_focus_distance && g_focus_distance > 0.0f) {
+            if (!sctx->hw_has_adjustable_focus) {
+                fprintf(stderr,
+                        "headless-camera-worker: cam=%u has only fixed-focus lens(es); cannot honor --focus-distance %.6f\n",
+                        sctx->logical_id, (double)g_focus_distance);
+                _exit(2);
+            }
+            if (g_focus_distance > sctx->hw_max_diopters) {
+                fprintf(stderr,
+                        "headless-camera-worker: --focus-distance %.6f exceeds cam=%u maximum %.6f diopters\n",
+                        (double)g_focus_distance, sctx->logical_id, (double)sctx->hw_max_diopters);
+                _exit(2);
+            }
+        }
+        if (g_night_mode == NIGHT_MODE_ON) {
+            eff_night_limits_t lim;
+            compute_effective_night_limits(sctx, &lim);
+            double init_e = 150.0 * (double)lim.base_iso * 2.0;
+            if (init_e < lim.e_min) init_e = lim.e_min;
+            if (init_e > lim.e_max) init_e = lim.e_max;
+            int64_t init_exp = 0;
+            int32_t init_iso = 0;
+            int32_t init_boost = 100;
+            split_night_exposure(sctx, init_e, &init_exp, &init_iso, &init_boost);
+            if (apply_session_meta_controls(sctx, 1, init_exp, init_iso, init_boost) != 0) {
+                fprintf(stderr, "headless-camera-worker: failed to apply initial slow-shutter AE metadata on cam=%u\n",
+                        sctx->logical_id);
+                _exit(22);
+            }
+            sctx->night_exposure_e = init_e;
+        } else if (g_night_mode == NIGHT_MODE_AUTO || g_ev_comp != 0 || g_has_focus_distance) {
+            if (apply_session_meta_controls(sctx, 0, 0, 0, 100) != 0) {
+                fprintf(stderr, "headless-camera-worker: failed to apply initial exposure/focus metadata on cam=%u\n",
+                        sctx->logical_id);
+                _exit(22);
+            }
+        }
     }
 
     void *allocator = malloc(128);
@@ -1546,96 +2916,32 @@ int main(int argc, char **argv) {
     fprintf(stderr, "\n");
     fflush(stderr);
 
-    const uint64_t frame_interval_ns = 1000000000ULL / (uint64_t)fps;
-    uint64_t next_submit_ns = monotonic_ns();
-    uint64_t tick_count = 0;
+    g_proc_req = proc_req;
+    g_base_interval_ns = 1000000000ULL / (uint64_t)fps;
 
-    while (!g_stop) {
-        if (tick_count >= g_warmup) {
-            uint64_t now = monotonic_ns();
-            while (!g_stop && now < next_submit_ns) {
-                uint64_t rem_us = (next_submit_ns - now) / 1000ULL;
-                if (rem_us > 20000ULL) {
-                    rem_us = 20000ULL;
-                }
-                usleep((unsigned)rem_us);
-                now = monotonic_ns();
-            }
-            if (g_stop) {
-                break;
-            }
-            if (now > next_submit_ns + frame_interval_ns * 4ULL) {
-                next_submit_ns = now + frame_interval_ns;
-            } else {
-                next_submit_ns += frame_interval_ns;
-            }
-        } else {
-            next_submit_ns = monotonic_ns() + frame_interval_ns;
-        }
-
-        int submit_failed = 0;
-        for (int s = 0; s < g_num_sessions && !g_stop; s++) {
-            session_ctx_t *sctx = &g_sessions[s];
-            uint8_t buf_idxs[MAX_STREAMS];
-            int acquired = 0;
-            for (int j = 0; j < sctx->n_streams; j++) {
-                stream_ctx_t *sc = &g_streams[sctx->stream_indices[j]];
-                if (take_buffer_token(sc, &buf_idxs[j]) != 0) {
-                    for (int r = 0; r < acquired; r++) {
-                        return_buffer_token(&g_streams[sctx->stream_indices[r]], buf_idxs[r]);
-                    }
-                    acquired = -1;
-                    break;
-                }
-                acquired++;
-            }
-            if (acquired < 0 || g_stop) {
-                if (acquired > 0) {
-                    for (int r = 0; r < acquired; r++) {
-                        return_buffer_token(&g_streams[sctx->stream_indices[r]], buf_idxs[r]);
-                    }
-                }
-                break;
-            }
-
-            sctx->frame_number++;
-            stream_buf_t sbs[MAX_STREAMS];
-            memset(sbs, 0, sizeof(sbs));
-            for (int j = 0; j < sctx->n_streams; j++) {
-                int sidx = sctx->stream_indices[j];
-                stream_ctx_t *sc = &g_streams[sidx];
-                sbs[j].stream_id = sc->hal_stream_id;
-                sbs[j].buffer_id = (uint64_t)sidx * (uint64_t)NUM_BUFFERS + (uint64_t)buf_idxs[j] + 1ULL;
-                sbs[j].buffer = sc->handles[buf_idxs[j]];
-            }
-
-            capture_req_t req;
-            memset(&req, 0, sizeof(req));
-            req.frame_number = sctx->frame_number;
-            req.settings = (sctx->frame_number == 1) ? sctx->initial_meta : NULL;
-            req.output_buffers.begin = sbs;
-            req.output_buffers.end = sbs + sctx->n_streams;
-            req.output_buffers.cap = sbs + sctx->n_streams;
-            req.max_load_factor = 1.0f;
-
-            cpp_vec_t rvec = { &req, &req + 1, &req + 1 };
-            uint32_t num_proc = 0;
-            int rc = proc_req(sctx->sess, &rvec, &num_proc);
-            if (rc != 0 || num_proc != 1) {
-                fprintf(stderr, "headless-camera-worker: ProcessCaptureRequest(cam=%u, fn=%u) failed rc=%d\n",
-                        sctx->logical_id, sctx->frame_number, rc);
-                fflush(stderr);
-                for (int j = 0; j < sctx->n_streams; j++) {
-                    return_buffer_token(&g_streams[sctx->stream_indices[j]], buf_idxs[j]);
-                }
-                submit_failed = 1;
-                break;
-            }
-        }
-        if (submit_failed) {
+    int thread_spawn_failed = 0;
+    for (int s = 1; s < g_num_sessions; s++) {
+        int trc = pthread_create(&g_sessions[s].submit_tid, NULL, session_submit_thread, &g_sessions[s]);
+        if (trc != 0) {
+            fprintf(stderr, "headless-camera-worker: pthread_create(cam=%u) failed rc=%d\n",
+                    g_sessions[s].logical_id, trc);
+            fflush(stderr);
+            thread_spawn_failed = 1;
+            g_submit_failed = 1;
+            g_stop = 1;
             break;
         }
-        tick_count++;
+        g_sessions[s].submit_thread_started = 1;
+    }
+
+    if (!thread_spawn_failed && g_num_sessions > 0) {
+        session_submit_loop(&g_sessions[0]);
+    }
+
+    for (int s = 1; s < g_num_sessions; s++) {
+        if (g_sessions[s].submit_thread_started) {
+            pthread_join(g_sessions[s].submit_tid, NULL);
+        }
     }
 
     g_stop = 1;
@@ -1650,6 +2956,8 @@ int main(int argc, char **argv) {
     int exit_code = 0;
     if (g_fence_error) {
         exit_code = 24;
+    } else if (g_submit_failed) {
+        exit_code = 23;
     } else if (g_target_frames > 0 && !all_targets_met()) {
         exit_code = g_write_failed ? 0 : 23;
     }

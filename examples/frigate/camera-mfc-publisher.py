@@ -27,6 +27,8 @@ License: AGPL-3.0-only
 from __future__ import annotations
 
 import argparse
+from decimal import Decimal, InvalidOperation
+import math
 import os
 import pathlib
 import re
@@ -171,6 +173,74 @@ def _build_encode_publish_pair(
     return mfc_cmd, ff_cmd
 
 
+def parse_focus_distance(raw: str) -> float:
+    """Parse CLI --focus-distance via Decimal before float conversion to prevent underflow to 0."""
+    text = raw.strip()
+    if not text or "_" in text:
+        raise argparse.ArgumentTypeError(f"invalid focus_distance: {raw!r}")
+    try:
+        dec = Decimal(text)
+    except InvalidOperation as exc:
+        raise argparse.ArgumentTypeError(f"invalid focus_distance: {raw!r}") from exc
+    if not dec.is_finite() or dec < 0 or dec > Decimal("15"):
+        raise argparse.ArgumentTypeError(
+            f"focus_distance must be 0 or 0.000001..15.0 diopters, got {raw!r}"
+        )
+    if dec.is_zero():
+        return 0.0
+    if dec < Decimal("1e-6"):
+        raise argparse.ArgumentTypeError(
+            f"positive focus_distance must be >= 0.000001 diopters (use 0 for infinity), got {raw!r}"
+        )
+    return float(dec)
+
+
+def _validate_exposure_focus_params(
+    *,
+    night_mode: str = "off",
+    max_exposure_ms: int = 200,
+    max_iso: int = 4800,
+    night_target_luma: int = 75,
+    ev_comp: int = 0,
+    focus_distance: float | None = None,
+) -> list[str]:
+    if night_mode not in ("off", "auto", "on"):
+        raise ValueError(f"night_mode must be off, auto, or on, got {night_mode!r}")
+    if not (33 <= max_exposure_ms <= 500):
+        raise ValueError(f"max_exposure_ms must be 33..500, got {max_exposure_ms}")
+    if not (400 <= max_iso <= 10000):
+        raise ValueError(f"max_iso must be 400..10000, got {max_iso}")
+    if not (20 <= night_target_luma <= 180):
+        raise ValueError(f"night_target_luma must be 20..180, got {night_target_luma}")
+    if not (-24 <= ev_comp <= 24):
+        raise ValueError(f"ev_comp must be -24..24, got {ev_comp}")
+    if focus_distance is not None:
+        if not math.isfinite(focus_distance) or not (0.0 <= focus_distance <= 15.0):
+            raise ValueError(f"focus_distance must be finite 0.0..15.0 diopters, got {focus_distance}")
+        if 0.0 < focus_distance < 1e-6:
+            raise ValueError(
+                f"positive focus_distance must be >= 0.000001 diopters (use 0 for infinity), got {focus_distance}"
+            )
+    extra: list[str] = []
+    if night_mode != "off":
+        extra.extend(["--night-mode", night_mode])
+        if max_exposure_ms != 200:
+            extra.extend(["--max-exposure-ms", str(max_exposure_ms)])
+        if max_iso != 4800:
+            extra.extend(["--max-iso", str(max_iso)])
+        if night_target_luma != 75:
+            extra.extend(["--night-target-luma", str(night_target_luma)])
+    if ev_comp != 0:
+        extra.extend(["--ev-comp", str(ev_comp)])
+    if focus_distance is not None:
+        if focus_distance == 0.0:
+            fd_str = "0"
+        else:
+            fd_str = f"{focus_distance:.6f}".rstrip("0").rstrip(".")
+        extra.extend(["--focus-distance", fd_str])
+    return extra
+
+
 def build_pipeline_commands(
     *,
     camera_cli: pathlib.Path,
@@ -184,9 +254,23 @@ def build_pipeline_commands(
     gop: int,
     warmup: int,
     rtsp_url: str,
+    night_mode: str = "off",
+    max_exposure_ms: int = 200,
+    max_iso: int = 4800,
+    night_target_luma: int = 75,
+    ev_comp: int = 0,
+    focus_distance: float | None = None,
 ) -> tuple[list[str], list[str], list[str]]:
     """Build exact argv lists for single-camera capture, MFC H.264 encode, and ffmpeg RTSP publish."""
     _validate_video_params(width, height, fps, bitrate, gop)
+    extra_cam_args = _validate_exposure_focus_params(
+        night_mode=night_mode,
+        max_exposure_ms=max_exposure_ms,
+        max_iso=max_iso,
+        night_target_luma=night_target_luma,
+        ev_comp=ev_comp,
+        focus_distance=focus_distance,
+    )
     _, _, cam_spec = parse_camera_spec(camera_id)
     parse_rtsp_host_port(rtsp_url)
 
@@ -200,6 +284,7 @@ def build_pipeline_commands(
         "--fps", str(fps),
         "--warmup", str(warmup),
         "--frames", "0",
+        *extra_cam_args,
     ]
     mfc_cmd, ff_cmd = _build_encode_publish_pair(
         mfc_cli=mfc_cli,
@@ -226,9 +311,23 @@ def build_multi_pipeline_commands(
     bitrate: int,
     gop: int,
     warmup: int,
+    night_mode: str = "off",
+    max_exposure_ms: int = 200,
+    max_iso: int = 4800,
+    night_target_luma: int = 75,
+    ev_comp: int = 0,
+    focus_distance: float | None = None,
 ) -> tuple[list[str], list[tuple[list[str], list[str]]]]:
     """Build argv lists for one multi-stream camera process plus per-stream (MFC, ffmpeg) pairs."""
     _validate_video_params(width, height, fps, bitrate, gop)
+    extra_cam_args = _validate_exposure_focus_params(
+        night_mode=night_mode,
+        max_exposure_ms=max_exposure_ms,
+        max_iso=max_iso,
+        night_target_luma=night_target_luma,
+        ev_comp=ev_comp,
+        focus_distance=focus_distance,
+    )
     validated = validate_stream_targets([(spec, url) for spec, _, url in streams_with_fds])
     fds = [fd for _, fd, _ in streams_with_fds]
     if len(set(fds)) != len(fds) or any(fd < 3 for fd in fds):
@@ -257,6 +356,7 @@ def build_multi_pipeline_commands(
             "--fps", str(fps),
             "--warmup", str(warmup),
             "--frames", "0",
+            *extra_cam_args,
         ]
     )
     return cam_cmd, pairs
@@ -339,6 +439,12 @@ def run_once_multi(
     gop: int,
     warmup: int,
     stop_flag: list[bool],
+    night_mode: str = "off",
+    max_exposure_ms: int = 200,
+    max_iso: int = 4800,
+    night_target_luma: int = 75,
+    ev_comp: int = 0,
+    focus_distance: float | None = None,
 ) -> list[int]:
     """Launch one multi-stream camera process feeding per-stream MFC + ffmpeg pipelines."""
     if len(targets) == 1:
@@ -355,6 +461,12 @@ def run_once_multi(
             gop=gop,
             warmup=warmup,
             rtsp_url=url,
+            night_mode=night_mode,
+            max_exposure_ms=max_exposure_ms,
+            max_iso=max_iso,
+            night_target_luma=night_target_luma,
+            ev_comp=ev_comp,
+            focus_distance=focus_distance,
         )
         return list(run_once(cam_cmd, mfc_cmd, ff_cmd, stop_flag))
 
@@ -395,6 +507,12 @@ def run_once_multi(
             bitrate=bitrate,
             gop=gop,
             warmup=warmup,
+            night_mode=night_mode,
+            max_exposure_ms=max_exposure_ms,
+            max_iso=max_iso,
+            night_target_luma=night_target_luma,
+            ev_comp=ev_comp,
+            focus_distance=focus_distance,
         )
 
         p_cam = subprocess.Popen(
@@ -458,6 +576,22 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--bitrate", type=int, default=2_000_000, help="MFC H.264 target bitrate bps per stream (default: 2000000).")
     p.add_argument("--gop", type=int, default=30, help="MFC H.264 GOP size in frames (default: 30).")
     p.add_argument("--warmup", type=int, default=15, help="Camera 3A warmup frames (default: 15).")
+    p.add_argument(
+        "--night-mode",
+        choices=("off", "auto", "on"),
+        default="off",
+        help="Color night-vision slow-shutter AE: off, auto (day/night switch), or on.",
+    )
+    p.add_argument("--max-exposure-ms", type=int, default=200, help="Night mode max shutter ms 33..500 (default: 200).")
+    p.add_argument("--max-iso", type=int, default=4800, help="Night mode max sensor ISO 400..10000 (default: 4800).")
+    p.add_argument("--night-target-luma", type=int, default=75, help="Night mode target mean luma 20..180 (default: 75).")
+    p.add_argument("--ev-comp", type=int, default=0, help="HAL AE bias in 1/6 EV steps -24..24 (default: 0).")
+    p.add_argument(
+        "--focus-distance",
+        type=parse_focus_distance,
+        default=None,
+        help="Lock manual focus in diopters 0 or 0.000001..15.0 (0=infinity).",
+    )
     p.add_argument("--rtsp-url", default=DEFAULT_RTSP_URL, help=f"Destination RTSP URL for --camera mode (default: {DEFAULT_RTSP_URL}).")
     p.add_argument("--camera-cli", type=pathlib.Path, default=DEFAULT_CAMERA_CLI)
     p.add_argument("--mfc-cli", type=pathlib.Path, default=DEFAULT_MFC_CLI)
@@ -489,6 +623,14 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         _validate_video_params(args.width, args.height, args.fps, args.bitrate, args.gop)
+        _validate_exposure_focus_params(
+            night_mode=args.night_mode,
+            max_exposure_ms=args.max_exposure_ms,
+            max_iso=args.max_iso,
+            night_target_luma=args.night_target_luma,
+            ev_comp=args.ev_comp,
+            focus_distance=args.focus_distance,
+        )
         targets = resolve_cli_targets(args)
     except ValueError as exc:
         print(f"[camera-mfc-publisher] ERROR: {exc}", file=sys.stderr, flush=True)
@@ -539,6 +681,12 @@ def main(argv: list[str] | None = None) -> int:
             gop=args.gop,
             warmup=args.warmup,
             stop_flag=stop_flag,
+            night_mode=args.night_mode,
+            max_exposure_ms=args.max_exposure_ms,
+            max_iso=args.max_iso,
+            night_target_luma=args.night_target_luma,
+            ev_comp=args.ev_comp,
+            focus_distance=args.focus_distance,
         )
         if stop_flag[0]:
             return 0
@@ -548,6 +696,13 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
             flush=True,
         )
+        if rcs and rcs[0] == 2:
+            print(
+                "[camera-mfc-publisher] ERROR: camera CLI rejected configuration (exit code 2); not retrying",
+                file=sys.stderr,
+                flush=True,
+            )
+            return 2
         if args.once:
             return 0 if all(rc == 0 for rc in rcs) else 1
 

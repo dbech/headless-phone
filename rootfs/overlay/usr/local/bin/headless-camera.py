@@ -22,8 +22,10 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+from decimal import Decimal, InvalidOperation
 import importlib.util
 import json
+import math
 import os
 import pathlib
 import re
@@ -1434,16 +1436,137 @@ def cmd_list_cameras(args: argparse.Namespace) -> int:
     worker_args = ["--list-cameras"]
     if args.verbose:
         worker_args.append("--verbose")
-    with _camera_hw_lock(args.runtime_dir):
+    lock_fds = _acquire_camera_locks(args.runtime_dir, inheritable=True)
+    try:
         runtime_dir, lib_dir = _verify_runtime_and_assets(args.runtime_dir, args.lib_dir)
         cmd, env = build_worker_command(worker_args, runtime_dir=runtime_dir, lib_dir=lib_dir)
-        res = subprocess.run(cmd, env=env, check=False)
-    return res.returncode
+        os.execvpe(cmd[0], cmd, env)
+    except BaseException:
+        _release_lock_fds(lock_fds)
+        raise
+    return 0
+
+
+def parse_focus_distance(raw: str) -> float:
+    """Parse CLI --focus-distance via Decimal before float conversion to prevent underflow to 0."""
+    text = raw.strip()
+    if not text or "_" in text:
+        raise argparse.ArgumentTypeError(f"invalid focus_distance: {raw!r}")
+    try:
+        dec = Decimal(text)
+    except InvalidOperation as exc:
+        raise argparse.ArgumentTypeError(f"invalid focus_distance: {raw!r}") from exc
+    if not dec.is_finite() or dec < 0 or dec > Decimal("15"):
+        raise argparse.ArgumentTypeError(
+            f"focus_distance must be 0 or 0.000001..15.0 diopters, got {raw!r}"
+        )
+    if dec.is_zero():
+        return 0.0
+    if dec < Decimal("1e-6"):
+        raise argparse.ArgumentTypeError(
+            f"positive focus_distance must be >= 0.000001 diopters (use 0 for infinity), got {raw!r}"
+        )
+    return float(dec)
+
+
+def validate_exposure_focus_args(
+    *,
+    night_mode: str = "off",
+    max_exposure_ms: int = 200,
+    max_iso: int = 4800,
+    night_target_luma: int = 75,
+    ev_comp: int = 0,
+    focus_distance: float | None = None,
+) -> list[str]:
+    """Validate optional low-light AE and manual focus controls and build worker argv."""
+    if night_mode not in ("off", "auto", "on"):
+        raise ValueError(f"night_mode must be off, auto, or on, got {night_mode!r}")
+    if not (33 <= max_exposure_ms <= 500):
+        raise ValueError(f"max_exposure_ms must be 33..500, got {max_exposure_ms}")
+    if not (400 <= max_iso <= 10000):
+        raise ValueError(f"max_iso must be 400..10000, got {max_iso}")
+    if not (20 <= night_target_luma <= 180):
+        raise ValueError(f"night_target_luma must be 20..180, got {night_target_luma}")
+    if not (-24 <= ev_comp <= 24):
+        raise ValueError(f"ev_comp must be -24..24 (1/6 EV steps), got {ev_comp}")
+    if focus_distance is not None:
+        if not math.isfinite(focus_distance) or not (0.0 <= focus_distance <= 15.0):
+            raise ValueError(f"focus_distance must be finite 0.0..15.0 diopters, got {focus_distance}")
+        if 0.0 < focus_distance < 1e-6:
+            raise ValueError(
+                f"positive focus_distance must be >= 0.000001 diopters (use 0 for infinity), got {focus_distance}"
+            )
+
+    extra: list[str] = []
+    if night_mode != "off":
+        extra.extend(["--night-mode", night_mode])
+        if max_exposure_ms != 200:
+            extra.extend(["--max-exposure-ms", str(max_exposure_ms)])
+        if max_iso != 4800:
+            extra.extend(["--max-iso", str(max_iso)])
+        if night_target_luma != 75:
+            extra.extend(["--night-target-luma", str(night_target_luma)])
+    if ev_comp != 0:
+        extra.extend(["--ev-comp", str(ev_comp)])
+    if focus_distance is not None:
+        if focus_distance == 0.0:
+            fd_str = "0"
+        else:
+            fd_str = f"{focus_distance:.6f}".rstrip("0").rstrip(".")
+        extra.extend(["--focus-distance", fd_str])
+    return extra
+
+
+def _add_exposure_focus_cli_args(sp: argparse.ArgumentParser) -> None:
+    sp.add_argument(
+        "--night-mode",
+        choices=("off", "auto", "on"),
+        default="off",
+        help="Color night-vision slow-shutter AE: off (HAL AE), auto (day/night switch), on (always slow-shutter).",
+    )
+    sp.add_argument(
+        "--max-exposure-ms",
+        type=int,
+        default=200,
+        help="Max shutter duration in ms for night mode 33..500 (default: 200).",
+    )
+    sp.add_argument(
+        "--max-iso",
+        type=int,
+        default=4800,
+        help="Max sensor ISO for night mode 400..10000 (default: 4800).",
+    )
+    sp.add_argument(
+        "--night-target-luma",
+        type=int,
+        default=75,
+        help="Target frame mean luma (0..255) in night mode 20..180 (default: 75).",
+    )
+    sp.add_argument(
+        "--ev-comp",
+        type=int,
+        default=0,
+        help="HAL auto-exposure bias in 1/6 EV steps -24..24 (e.g. 6=+1 EV, default: 0).",
+    )
+    sp.add_argument(
+        "--focus-distance",
+        type=parse_focus_distance,
+        default=None,
+        help="Lock manual focus in diopters 0 or 0.000001..15.0 (0=infinity, 0.2=5m, omits AF hunting on fixed mounts).",
+    )
 
 
 def cmd_stream(args: argparse.Namespace) -> int:
     _require_root("stream")
     _, _, cam_spec = parse_camera_spec(args.camera)
+    extra_args = validate_exposure_focus_args(
+        night_mode=args.night_mode,
+        max_exposure_ms=args.max_exposure_ms,
+        max_iso=args.max_iso,
+        night_target_luma=args.night_target_luma,
+        ev_comp=args.ev_comp,
+        focus_distance=args.focus_distance,
+    )
     worker_args = [
         "--camera", cam_spec,
         "--width", str(args.width),
@@ -1451,6 +1574,7 @@ def cmd_stream(args: argparse.Namespace) -> int:
         "--fps", str(args.fps),
         "--warmup", str(args.warmup),
         "--frames", str(args.frames),
+        *extra_args,
     ]
     if args.verbose:
         worker_args.append("--verbose")
@@ -1489,6 +1613,14 @@ def cmd_stream_multi(args: argparse.Namespace) -> int:
     worker_args: list[str] = []
     for spec, fd in zip(specs, fds):
         worker_args.extend(["--stream", f"{spec}:{fd}"])
+    extra_args = validate_exposure_focus_args(
+        night_mode=args.night_mode,
+        max_exposure_ms=args.max_exposure_ms,
+        max_iso=args.max_iso,
+        night_target_luma=args.night_target_luma,
+        ev_comp=args.ev_comp,
+        focus_distance=args.focus_distance,
+    )
     worker_args.extend(
         [
             "--width", str(args.width),
@@ -1496,6 +1628,7 @@ def cmd_stream_multi(args: argparse.Namespace) -> int:
             "--fps", str(args.fps),
             "--warmup", str(args.warmup),
             "--frames", str(args.frames),
+            *extra_args,
         ]
     )
     if args.verbose:
@@ -1516,19 +1649,40 @@ def cmd_stream_multi(args: argparse.Namespace) -> int:
     return 0
 
 
+def build_snapshot_warmup_args(warmup: int | None, night_mode: str) -> list[str]:
+    """Build worker warmup argv for snapshot, waiting for night-AE convergence by default."""
+    if warmup is not None:
+        if not (0 <= warmup <= 240):
+            raise ValueError(f"warmup must be 0..240, got {warmup}")
+        return ["--warmup", str(warmup)]
+    if night_mode != "off":
+        return ["--warmup", "20", "--wait-night-converge"]
+    return ["--warmup", "20"]
+
+
 def cmd_snapshot(args: argparse.Namespace) -> int:
     _require_root("snapshot")
     _, _, cam_spec = parse_camera_spec(args.camera)
     out_path = pathlib.Path(args.output)
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
+    extra_args = validate_exposure_focus_args(
+        night_mode=args.night_mode,
+        max_exposure_ms=args.max_exposure_ms,
+        max_iso=args.max_iso,
+        night_target_luma=args.night_target_luma,
+        ev_comp=args.ev_comp,
+        focus_distance=args.focus_distance,
+    )
+    warmup_args = build_snapshot_warmup_args(args.warmup, args.night_mode)
     worker_args = [
         "--camera", cam_spec,
         "--width", str(args.width),
         "--height", str(args.height),
         "--fps", "15",
-        "--warmup", str(args.warmup),
+        *warmup_args,
         "--frames", "1",
+        *extra_args,
     ]
     if args.verbose:
         worker_args.append("--verbose")
@@ -1641,6 +1795,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_stream.add_argument("--warmup", type=int, default=15, help="Warmup frames before emitting (default: 15).")
     sp_stream.add_argument("--frames", type=int, default=0, help="Frames to emit (0=continuous).")
     sp_stream.add_argument("--skip-cat-types", default="11", help="Comma-separated CatNode IDs to bypass (default: 11=Segmenter).")
+    _add_exposure_focus_cli_args(sp_stream)
     sp_stream.add_argument("--verbose", action="store_true", help="Enable HAL stderr logs.")
     sp_stream.set_defaults(func=cmd_stream)
 
@@ -1660,6 +1815,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_multi.add_argument("--warmup", type=int, default=15, help="Warmup frames before emitting (default: 15).")
     sp_multi.add_argument("--frames", type=int, default=0, help="Frames to emit per stream (0=continuous).")
     sp_multi.add_argument("--skip-cat-types", default="11", help="Comma-separated CatNode IDs to bypass (default: 11=Segmenter).")
+    _add_exposure_focus_cli_args(sp_multi)
     sp_multi.add_argument("--verbose", action="store_true", help="Enable HAL stderr logs.")
     sp_multi.set_defaults(func=cmd_stream_multi)
 
@@ -1668,9 +1824,15 @@ def build_parser() -> argparse.ArgumentParser:
     sp_snap.add_argument("--camera", default="0", help="Camera spec N or N.P (e.g. 0=rear, 1=front, 0.2=wide, 0.3=ultrawide, 0.4=telephoto).")
     sp_snap.add_argument("--width", type=int, default=1280, help="Frame width (default: 1280).")
     sp_snap.add_argument("--height", type=int, default=720, help="Frame height (default: 720).")
-    sp_snap.add_argument("--warmup", type=int, default=20, help="Warmup frames for 3A convergence (default: 20).")
+    sp_snap.add_argument(
+        "--warmup",
+        type=int,
+        default=None,
+        help="Warmup frames before emitting (default: 20, plus night-AE convergence wait when --night-mode is auto/on).",
+    )
     sp_snap.add_argument("--quality", type=int, default=3, help="JPEG quality 2..31 for ffmpeg (default: 3).")
     sp_snap.add_argument("--skip-cat-types", default="11", help="Comma-separated CatNode IDs to bypass (default: 11=Segmenter).")
+    _add_exposure_focus_cli_args(sp_snap)
     sp_snap.add_argument("--verbose", action="store_true", help="Enable HAL stderr logs.")
     sp_snap.set_defaults(func=cmd_snapshot)
 

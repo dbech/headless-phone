@@ -12,6 +12,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -690,6 +691,612 @@ class TestCameraMfcPublisher(unittest.TestCase):
         )
         with self.assertRaises(ValueError):
             pub_mod.resolve_cli_targets(args_conflict)
+
+        # Night mode & manual focus forwarding
+        cam_cmd_night, _ = pub_mod.build_multi_pipeline_commands(
+            camera_cli=pathlib.Path("/usr/local/bin/headless-camera.py"),
+            mfc_cli=pathlib.Path("/usr/local/bin/headless-mfc-encode.py"),
+            ffmpeg_bin="/usr/bin/ffmpeg",
+            streams_with_fds=[
+                ("0.2", 5, "rtsp://127.0.0.1:8554/pixel_wide"),
+                ("0.4", 7, "rtsp://127.0.0.1:8554/pixel_telephoto"),
+            ],
+            width=1280,
+            height=720,
+            fps=15,
+            bitrate=2_000_000,
+            gop=30,
+            warmup=15,
+            night_mode="auto",
+            max_exposure_ms=180,
+            focus_distance=0.0,
+        )
+        self.assertIn("--night-mode", cam_cmd_night)
+        self.assertIn("auto", cam_cmd_night)
+        self.assertIn("--max-exposure-ms", cam_cmd_night)
+        self.assertIn("180", cam_cmd_night)
+        self.assertIn("--focus-distance", cam_cmd_night)
+        self.assertIn("0", cam_cmd_night)
+        # Signed negative zero must normalize to "0"; small positive distances must stay positive
+        cam_cmd_neg0, _, _ = pub_mod.build_pipeline_commands(
+            camera_cli=pathlib.Path("/usr/local/bin/headless-camera.py"),
+            mfc_cli=pathlib.Path("/usr/local/bin/headless-mfc-encode.py"),
+            ffmpeg_bin="/usr/bin/ffmpeg",
+            camera_id="0.2",
+            width=1280,
+            height=720,
+            fps=15,
+            bitrate=2_000_000,
+            gop=30,
+            warmup=15,
+            rtsp_url="rtsp://127.0.0.1:8554/pixel_wide",
+            focus_distance=-0.0,
+        )
+        idx_fd = cam_cmd_neg0.index("--focus-distance")
+        self.assertEqual(cam_cmd_neg0[idx_fd + 1], "0")
+
+        cam_cmd_small, _, _ = pub_mod.build_pipeline_commands(
+            camera_cli=pathlib.Path("/usr/local/bin/headless-camera.py"),
+            mfc_cli=pathlib.Path("/usr/local/bin/headless-mfc-encode.py"),
+            ffmpeg_bin="/usr/bin/ffmpeg",
+            camera_id="0.2",
+            width=1280,
+            height=720,
+            fps=15,
+            bitrate=2_000_000,
+            gop=30,
+            warmup=15,
+            rtsp_url="rtsp://127.0.0.1:8554/pixel_wide",
+            focus_distance=0.00001,
+        )
+        idx_fd_small = cam_cmd_small.index("--focus-distance")
+        self.assertEqual(cam_cmd_small[idx_fd_small + 1], "0.00001")
+
+        with self.assertRaises(ValueError):
+            pub_mod.build_pipeline_commands(
+                camera_cli=pathlib.Path("/usr/local/bin/headless-camera.py"),
+                mfc_cli=pathlib.Path("/usr/local/bin/headless-mfc-encode.py"),
+                ffmpeg_bin="/usr/bin/ffmpeg",
+                camera_id="0.2",
+                width=1280,
+                height=720,
+                fps=15,
+                bitrate=2_000_000,
+                gop=30,
+                warmup=15,
+                rtsp_url="rtsp://127.0.0.1:8554/pixel_wide",
+                focus_distance=1e-7,
+            )
+
+        # CLI Decimal parser must reject underflowing nonzero strings before float conversion
+        pub_parser = pub_mod.build_parser()
+        for ok_str, expected in (("0", 0.0), ("-0", 0.0), ("0.00001", 1e-5), ("15", 15.0)):
+            ns = pub_parser.parse_args([f"--focus-distance={ok_str}"])
+            self.assertEqual(ns.focus_distance, expected)
+        for bad_str in ("1e-1000", "-1e-1000", "1e-1000000000", "0.0000001", "15.000000000000000001", "nan", "inf", "1_0"):
+            with self.assertRaises(SystemExit):
+                pub_parser.parse_args([f"--focus-distance={bad_str}"])
+
+        # Verify setup.sh supports all 6 exposure/focus flags and keeps default night-mode off
+        setup_path = REPO_ROOT / "examples" / "frigate" / "setup.sh"
+        setup_text = setup_path.read_text(encoding="utf-8")
+        self.assertIn('NIGHT_MODE="off"', setup_text)
+        for flag in (
+            "--night-mode",
+            "--max-exposure-ms",
+            "--max-iso",
+            "--night-target-luma",
+            "--ev-comp",
+            "--focus-distance",
+        ):
+            self.assertIn(flag, setup_text)
+
+        if os.name == "posix":
+            with tempfile.TemporaryDirectory() as td:
+                fake_bin = pathlib.Path(td) / "bin"
+                fake_bin.mkdir()
+                fake_id = fake_bin / "id"
+                fake_id.write_text("#!/bin/sh\necho 0\n", encoding="utf-8")
+                os.chmod(fake_id, 0o755)
+                env_fake = dict(os.environ)
+                env_fake["PATH"] = f"{fake_bin}:{env_fake.get('PATH', '')}"
+
+                # Out-of-range octal traps (0700 -> 700 > 500, 030 -> 30 > 24), overflow, and sub-1e-6 focus must be rejected
+                for bad_args in (
+                    ["--cameras", "wide", "--max-exposure-ms", "0700"],
+                    ["--cameras", "wide", "--max-exposure-ms", "18446744073709551716"],
+                    ["--cameras", "wide", "--max-iso", "0300"],
+                    ["--cameras", "wide", "--ev-comp", "030"],
+                    ["--cameras", "wide", "--ev-comp", "-030"],
+                    ["--cameras", "wide", "--focus-distance", "0.0000001"],
+                ):
+                    r_bad = subprocess.run(
+                        ["bash", str(setup_path), *bad_args],
+                        env=env_fake,
+                        capture_output=True,
+                        text=True,
+                    )
+                    self.assertEqual(r_bad.returncode, 2, f"expected rc=2 for {bad_args}, stderr={r_bad.stderr}")
+
+                # Verify compatibility preflight catches BOTH old CLI wrapper AND updated wrapper + old worker
+                old_cam = pathlib.Path(td) / "old-headless-camera.py"
+                old_cam.write_text("#!/bin/sh\necho 'usage: headless-camera.py stream --camera'\n", encoding="utf-8")
+                os.chmod(old_cam, 0o755)
+
+                new_cam = pathlib.Path(td) / "new-headless-camera.py"
+                new_cam.write_text(
+                    "#!/bin/sh\necho 'usage: --night-mode --max-exposure-ms --max-iso --night-target-luma --ev-comp --focus-distance'\n",
+                    encoding="utf-8",
+                )
+                os.chmod(new_cam, 0o755)
+
+                old_worker = pathlib.Path(td) / "old-worker"
+                old_worker.write_bytes(b"\x7fELF\x00--camera\x00--width\x00")
+                new_worker = pathlib.Path(td) / "new-worker"
+                new_worker.write_bytes(
+                    b"\x7fELF\x00--night-mode\x00--max-exposure-ms\x00--max-iso\x00"
+                    b"--night-target-luma\x00--ev-comp\x00--focus-distance\x00"
+                )
+
+                preflight_end = setup_text.index("# Validate camera selection and build publisher --stream args")
+                preflight_tpl = (
+                    setup_text[:preflight_end]
+                    + '\necho "PREFLIGHT_OK ps=${POWER_STATE} exp=${MAX_EXPOSURE_MS} ev=${EV_COMP}"\n'
+                )
+
+                def run_preflight(cam_bin: pathlib.Path, worker_bin: pathlib.Path, cli_args: list[str]):
+                    pf = pathlib.Path(td) / "pf.sh"
+                    txt = preflight_tpl.replace("/usr/local/bin/headless-camera.py", str(cam_bin)).replace(
+                        "/usr/local/lib/headless-camera/headless-camera-worker", str(worker_bin)
+                    )
+                    pf.write_text(txt, encoding="utf-8")
+                    os.chmod(pf, 0o755)
+                    return subprocess.run(["bash", str(pf), *cli_args], env=env_fake, capture_output=True, text=True)
+
+                # Previously valid leading-zero args (e.g. --power-state 06, --max-exposure-ms 080, --ev-comp -0)
+                # must still be accepted and normalized to canonical decimal
+                r_ps06 = run_preflight(old_cam, old_worker, ["--no-camera", "--power-state", "06"])
+                self.assertEqual(r_ps06.returncode, 0, r_ps06.stderr)
+                self.assertIn("PREFLIGHT_OK ps=6", r_ps06.stdout)
+
+                r_norm = run_preflight(
+                    new_cam,
+                    new_worker,
+                    ["--cameras", "wide", "--night-mode", "auto", "--max-exposure-ms", "080", "--ev-comp", "-0"],
+                )
+                self.assertEqual(r_norm.returncode, 0, r_norm.stderr)
+                self.assertIn("PREFLIGHT_OK ps=6 exp=80 ev=0", r_norm.stdout)
+
+                # Old wrapper rejected for ANY explicitly supplied exposure/focus option
+                for opt_args in (
+                    ["--cameras", "wide", "--night-mode", "off"],
+                    ["--cameras", "wide", "--ev-comp", "0"],
+                    ["--cameras", "wide", "--max-iso", "3200"],
+                    ["--cameras", "wide", "--focus-distance", "0"],
+                ):
+                    r_old = run_preflight(old_cam, new_worker, opt_args)
+                    self.assertEqual(r_old.returncode, 2, f"expected rc=2 for {opt_args}, out={r_old.stdout}, err={r_old.stderr}")
+                    self.assertIn("does not support", r_old.stderr)
+
+                # Updated wrapper paired with OLD worker must ALSO fail preflight
+                r_old_worker = run_preflight(new_cam, old_worker, ["--cameras", "wide", "--night-mode", "auto"])
+                self.assertEqual(r_old_worker.returncode, 2, r_old_worker.stderr)
+                self.assertIn("headless-camera-worker does not support", r_old_worker.stderr)
+
+                # Updated wrapper paired with UPDATED worker succeeds
+                r_new_both = run_preflight(new_cam, new_worker, ["--cameras", "wide", "--night-mode", "auto", "--focus-distance", "0"])
+                self.assertEqual(r_new_both.returncode, 0, r_new_both.stderr)
+                self.assertIn("PREFLIGHT_OK", r_new_both.stdout)
+
+                # Omitting all 6 options still passes preflight on an older CLI + older worker
+                r_compat = run_preflight(old_cam, old_worker, ["--cameras", "wide"])
+                self.assertEqual(r_compat.returncode, 0, r_compat.stderr)
+                self.assertIn("PREFLIGHT_OK", r_compat.stdout)
+
+                # Verify setup.sh focus capability preflight rejects fixed-focus & over-max diopters
+                # and accepts mixed fixed+adjustable session (0.3+0.4) before replacing services
+                focus_cam = pathlib.Path(td) / "focus-headless-camera.py"
+                focus_cam.write_text(
+                    "#!/bin/sh\n"
+                    'if [ "$1" = "list-cameras" ]; then\n'
+                    '  cat <<"JSONEOF"\n'
+                    '{"cameras":[{"id":0,"spec":"0","facing":"back","min_focus_distance":10.0,"physical_cameras":['
+                    '{"id":2,"spec":"0.2","min_focus_distance":10.0},'
+                    '{"id":3,"spec":"0.3","min_focus_distance":0.0},'
+                    '{"id":4,"spec":"0.4","min_focus_distance":1.23456764}'
+                    ']},{"id":1,"spec":"1","facing":"front","min_focus_distance":0.0,"physical_cameras":[]}]}\n'
+                    "JSONEOF\n"
+                    "  exit 0\n"
+                    "fi\n"
+                    "echo 'usage: --night-mode --max-exposure-ms --max-iso --night-target-luma --ev-comp --focus-distance'\n",
+                    encoding="utf-8",
+                )
+                os.chmod(focus_cam, 0o755)
+                focus_end = setup_text.index("# Validate or reconcile an existing config.yml")
+                focus_tpl = (
+                    setup_text[:focus_end]
+                    .replace('SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"', f'SCRIPT_DIR="{REPO_ROOT / "examples" / "frigate"}"')
+                    .replace("/usr/local/bin/headless-camera.py", str(focus_cam))
+                    .replace("/usr/local/lib/headless-camera/headless-camera-worker", str(new_worker))
+                    + '\necho "FOCUS_OK validated=${FOCUS_VALIDATED}"\n'
+                )
+                focus_script = pathlib.Path(td) / "focus_preflight.sh"
+                focus_script.write_text(focus_tpl, encoding="utf-8")
+                os.chmod(focus_script, 0o755)
+
+                # Fixed-focus ultrawide (0.3) rejects positive focus distance
+                r_ff = subprocess.run(
+                    ["bash", str(focus_script), "--cameras", "ultrawide", "--focus-distance", "0.2"],
+                    env=env_fake,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(r_ff.returncode, 2, r_ff.stderr)
+                self.assertIn("fixed-focus", r_ff.stderr)
+
+                # Telephoto (0.4, max 1.23456764) rejects rounded-up 1.234568 and accepts 1.234567
+                r_over = subprocess.run(
+                    ["bash", str(focus_script), "--cameras", "wide,telephoto", "--focus-distance", "1.234568"],
+                    env=env_fake,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(r_over.returncode, 2, r_over.stderr)
+                self.assertIn("exceeds", r_over.stderr)
+
+                r_exact = subprocess.run(
+                    ["bash", str(focus_script), "--cameras", "wide,telephoto", "--focus-distance", "1.234567"],
+                    env=env_fake,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(r_exact.returncode, 0, r_exact.stderr)
+                self.assertIn("FOCUS_OK validated=1", r_exact.stdout)
+
+                # Mixed ultrawide (0.3, fixed) + telephoto (0.4, max 1.25) accepts 0.2 diopters
+                r_mix = subprocess.run(
+                    ["bash", str(focus_script), "--cameras", "ultrawide,telephoto", "--focus-distance", "0.2"],
+                    env=env_fake,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(r_mix.returncode, 0, r_mix.stderr)
+                self.assertIn("FOCUS_OK validated=1", r_mix.stdout)
+
+                # When an active publisher initially holds the ISP lock, a rejected --force-config
+                # --focus-distance must fail BEFORE rewriting config.yml or bridge files and restore the service
+                state_dir = pathlib.Path(td) / "frigate-state"
+                (state_dir / "config").mkdir(parents=True)
+                orig_cfg = "cameras:\n  pixel_wide:\n    enabled: true\n"
+                cfg_file = state_dir / "config" / "config.yml"
+                cfg_file.write_text(orig_cfg, encoding="utf-8")
+                install_lib = pathlib.Path(td) / "install-lib"
+                lock_flag = pathlib.Path(td) / "svc_running"
+                lock_flag.write_text("1", encoding="utf-8")
+                svc_log = pathlib.Path(td) / "svc.log"
+
+                busy_cam = pathlib.Path(td) / "busy-headless-camera.py"
+                busy_cam.write_text(
+                    "#!/bin/sh\n"
+                    'if [ "$1" = "setup" ]; then exit 0; fi\n'
+                    'if [ "$1" = "list-cameras" ]; then\n'
+                    f'  if [ -f "{lock_flag}" ]; then echo "busy" >&2; exit 1; fi\n'
+                    '  cat <<"JSONEOF"\n'
+                    '{"cameras":[{"id":0,"spec":"0","facing":"back","min_focus_distance":10.0,"physical_cameras":['
+                    '{"id":2,"spec":"0.2","min_focus_distance":10.0},'
+                    '{"id":3,"spec":"0.3","min_focus_distance":0.0},'
+                    '{"id":4,"spec":"0.4","min_focus_distance":1.25}'
+                    ']}]}\n'
+                    "JSONEOF\n"
+                    "  exit 0\n"
+                    "fi\n"
+                    "echo 'usage: --night-mode --max-exposure-ms --max-iso --night-target-luma --ev-comp --focus-distance'\n",
+                    encoding="utf-8",
+                )
+                os.chmod(busy_cam, 0o755)
+                for req_tool in ("tpu-stub", "mfc-stub"):
+                    tp = pathlib.Path(td) / req_tool
+                    tp.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                    os.chmod(tp, 0o755)
+                fake_docker = fake_bin / "docker"
+                fake_docker.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                os.chmod(fake_docker, 0o755)
+                fake_systemctl = fake_bin / "systemctl"
+                fake_systemctl.write_text(
+                    "#!/bin/sh\n"
+                    f'echo "$@" >> "{svc_log}"\n'
+                    'case "$1" in\n'
+                    f'  is-active) [ -f "{lock_flag}" ] ;;\n'
+                    f'  stop) rm -f "{lock_flag}" ;;\n'
+                    f'  start) touch "{lock_flag}" ;;\n'
+                    "esac\n",
+                    encoding="utf-8",
+                )
+                os.chmod(fake_systemctl, 0o755)
+
+                busy_end = setup_text.index('echo "=== Installing host Python/FFmpeg dependencies ==="')
+                busy_tpl = (
+                    setup_text[:busy_end]
+                    .replace('SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"', f'SCRIPT_DIR="{REPO_ROOT / "examples" / "frigate"}"')
+                    .replace('INSTALL_LIB="/usr/local/lib/headless-frigate"', f'INSTALL_LIB="{install_lib}"')
+                    .replace('STATE_DIR="/var/lib/headless-frigate"', f'STATE_DIR="{state_dir}"')
+                    .replace("/usr/local/bin/headless-camera.py", str(busy_cam))
+                    .replace("/usr/local/bin/headless-tpu.py", str(pathlib.Path(td) / "tpu-stub"))
+                    .replace("/usr/local/bin/headless-mfc-encode.py", str(pathlib.Path(td) / "mfc-stub"))
+                    .replace("/usr/local/lib/headless-camera/headless-camera-worker", str(new_worker))
+                    + "\necho REACHED_MUTATION\n"
+                )
+                busy_script = pathlib.Path(td) / "busy_focus_test.sh"
+                busy_script.write_text(busy_tpl, encoding="utf-8")
+                os.chmod(busy_script, 0o755)
+
+                r_busy_ff = subprocess.run(
+                    ["bash", str(busy_script), "--force-config", "--cameras", "ultrawide", "--focus-distance", "0.2"],
+                    env=env_fake,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(r_busy_ff.returncode, 2, r_busy_ff.stderr)
+                self.assertIn("fixed-focus", r_busy_ff.stderr)
+                self.assertNotIn("REACHED_MUTATION", r_busy_ff.stdout)
+                self.assertEqual(cfg_file.read_text(encoding="utf-8"), orig_cfg)
+                self.assertFalse(install_lib.exists())
+                # Active service must have been restored after rejecting the bad focus distance
+                self.assertTrue(lock_flag.exists())
+                svc_actions = svc_log.read_text(encoding="utf-8")
+                self.assertIn("stop headless-frigate-camera.service", svc_actions)
+                self.assertIn("start headless-frigate-camera.service", svc_actions)
+
+                # Path 1: SIGTERM during the focus probe must wait for a slow-exiting native worker
+                # to finish BEFORE restarting headless-frigate-camera.service (strict ordering!)
+                probe_started = pathlib.Path(td) / "probe_started"
+                order_log = pathlib.Path(td) / "order.log"
+                order_log.write_text("", encoding="utf-8")
+                mock_worker = pathlib.Path(td) / "slow_mock_worker.sh"
+                mock_worker.write_text(
+                    "#!/bin/sh\n"
+                    f'trap "sleep 0.5; echo WORKER_EXITED >> \\"{order_log}\\"; exit 0" TERM\n'
+                    f'touch "{probe_started}"\n'
+                    "while true; do sleep 0.05; done\n",
+                    encoding="utf-8",
+                )
+                os.chmod(mock_worker, 0o755)
+                slow_cam = pathlib.Path(td) / "slow-headless-camera.py"
+                slow_cam.write_text(
+                    "#!/bin/sh\n"
+                    'if [ "$1" = "setup" ]; then exit 0; fi\n'
+                    'if [ "$1" = "list-cameras" ]; then\n'
+                    f'  if [ -f "{lock_flag}" ]; then echo "busy" >&2; exit 1; fi\n'
+                    f'  sh "{mock_worker}" &\n'
+                    "  wait\n"
+                    "  exit 0\n"
+                    "fi\n"
+                    "echo 'usage: --night-mode --max-exposure-ms --max-iso --night-target-luma --ev-comp --focus-distance'\n",
+                    encoding="utf-8",
+                )
+                os.chmod(slow_cam, 0o755)
+                fake_systemctl.write_text(
+                    "#!/bin/sh\n"
+                    f'echo "$@" >> "{svc_log}"\n'
+                    'case "$1" in\n'
+                    f'  is-active) [ -f "{lock_flag}" ] ;;\n'
+                    f'  stop) rm -f "{lock_flag}" ;;\n'
+                    f'  start) echo SERVICE_STARTED >> "{order_log}"; touch "{lock_flag}" ;;\n'
+                    "esac\n",
+                    encoding="utf-8",
+                )
+                os.chmod(fake_systemctl, 0o755)
+                slow_script = pathlib.Path(td) / "slow_focus_test.sh"
+                slow_script.write_text(busy_tpl.replace(str(busy_cam), str(slow_cam)), encoding="utf-8")
+                os.chmod(slow_script, 0o755)
+                svc_log.write_text("", encoding="utf-8")
+                lock_flag.write_text("1", encoding="utf-8")
+
+                proc_sig = subprocess.Popen(
+                    ["bash", str(slow_script), "--force-config", "--cameras", "wide", "--focus-distance", "0.2"],
+                    env=env_fake,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+                deadline = time.monotonic() + 5.0
+                while not probe_started.exists() and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                self.assertTrue(probe_started.exists(), "slow focus probe did not start in time")
+                proc_sig.terminate()
+                out_sig, err_sig = proc_sig.communicate(timeout=5)
+                self.assertNotEqual(proc_sig.returncode, 0)
+                self.assertNotIn("REACHED_MUTATION", out_sig)
+                self.assertTrue(lock_flag.exists(), f"service not restored on SIGTERM: {err_sig}")
+                self.assertIn("start headless-frigate-camera.service", svc_log.read_text(encoding="utf-8"))
+                order_lines = [ln.strip() for ln in order_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
+                self.assertIn("WORKER_EXITED", order_lines, f"worker exit not recorded: {order_lines}")
+                self.assertIn("SERVICE_STARTED", order_lines, f"service start not recorded: {order_lines}")
+                self.assertLess(
+                    order_lines.index("WORKER_EXITED"),
+                    order_lines.index("SERVICE_STARTED"),
+                    f"service restarted before native worker exited: {order_lines}",
+                )
+
+                # Path 2: Failed systemctl start after a passing probe must abort BEFORE installation
+                fail_start_flag = pathlib.Path(td) / "fail_start"
+                fail_start_flag.write_text("1", encoding="utf-8")
+                fake_systemctl.write_text(
+                    "#!/bin/sh\n"
+                    f'echo "$@" >> "{svc_log}"\n'
+                    'case "$1" in\n'
+                    f'  is-active) [ -f "{lock_flag}" ] ;;\n'
+                    f'  stop) rm -f "{lock_flag}" ;;\n'
+                    f'  start) if [ -f "{fail_start_flag}" ]; then exit 1; fi; touch "{lock_flag}" ;;\n'
+                    "esac\n",
+                    encoding="utf-8",
+                )
+                os.chmod(fake_systemctl, 0o755)
+                lock_flag.write_text("1", encoding="utf-8")
+                r_fail_restore = subprocess.run(
+                    ["bash", str(busy_script), "--force-config", "--cameras", "wide", "--focus-distance", "0.2"],
+                    env=env_fake,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(r_fail_restore.returncode, 1, r_fail_restore.stderr)
+                self.assertIn("failed to restore", r_fail_restore.stderr)
+                self.assertNotIn("REACHED_MUTATION", r_fail_restore.stdout)
+                self.assertEqual(cfg_file.read_text(encoding="utf-8"), orig_cfg)
+                self.assertFalse(install_lib.exists())
+
+                # Path 3: SIGTERM arriving AFTER `check_focus_capabilities &` launches and BEFORE
+                # `FOCUS_PROBE_PID=$!` is assigned must defer cleanup until FOCUS_PROBE_PID is
+                # recorded, wait for the probe's real flock to be released, and only then restart.
+                isp_lock = pathlib.Path(td) / "isp.lock"
+                launch_order_log = pathlib.Path(td) / "launch_order.log"
+                launch_order_log.write_text("", encoding="utf-8")
+                flock_worker = pathlib.Path(td) / "flock_worker.sh"
+                flock_worker.write_text(
+                    "#!/usr/bin/env bash\n"
+                    f'exec 9>"{isp_lock}"\n'
+                    "flock -x 9\n"
+                    f'trap "sleep 0.4; echo WORKER_EXITED >> \\"{launch_order_log}\\"; exit 0" TERM\n'
+                    f'touch "{probe_started}"\n'
+                    "while true; do sleep 0.05; done\n",
+                    encoding="utf-8",
+                )
+                os.chmod(flock_worker, 0o755)
+                flock_cam = pathlib.Path(td) / "flock-headless-camera.py"
+                flock_cam.write_text(
+                    "#!/bin/sh\n"
+                    'if [ "$1" = "setup" ]; then exit 0; fi\n'
+                    'if [ "$1" = "list-cameras" ]; then\n'
+                    f'  if [ -f "{lock_flag}" ]; then echo "busy" >&2; exit 1; fi\n'
+                    f'  exec bash "{flock_worker}"\n'
+                    "fi\n"
+                    "echo 'usage: --night-mode --max-exposure-ms --max-iso --night-target-luma --ev-comp --focus-distance'\n",
+                    encoding="utf-8",
+                )
+                os.chmod(flock_cam, 0o755)
+                fake_systemctl.write_text(
+                    "#!/bin/sh\n"
+                    f'echo "$@" >> "{svc_log}"\n'
+                    'case "$1" in\n'
+                    f'  is-active) [ -f "{lock_flag}" ] ;;\n'
+                    f'  stop) rm -f "{lock_flag}" ;;\n'
+                    f'  start)\n'
+                    f'    if ! flock -n "{isp_lock}" true; then\n'
+                    f'      echo LOCK_BUSY >> "{launch_order_log}"\n'
+                    "      exit 1\n"
+                    "    fi\n"
+                    f'    echo SERVICE_STARTED >> "{launch_order_log}"\n'
+                    f'    touch "{lock_flag}"\n'
+                    "    ;;\n"
+                    "esac\n",
+                    encoding="utf-8",
+                )
+                os.chmod(fake_systemctl, 0o755)
+                # Deterministically deliver SIGTERM in the exact window between
+                # `check_focus_capabilities &` and `FOCUS_PROBE_PID=$!` (also proving
+                # the deferred signal handler preserves Bash's `$!`).
+                launch_window_hook = (
+                    "    check_focus_capabilities &\n"
+                    f'    for _i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do [ -f "{probe_started}" ] && break; sleep 0.05; done\n'
+                    '    kill -TERM "$$"\n'
+                    "    FOCUS_PROBE_PID=$!\n"
+                )
+                self.assertIn(
+                    "    check_focus_capabilities &\n    FOCUS_PROBE_PID=$!\n",
+                    busy_tpl,
+                )
+                launch_race_script = pathlib.Path(td) / "launch_race_test.sh"
+                launch_race_script.write_text(
+                    busy_tpl.replace(str(busy_cam), str(flock_cam)).replace(
+                        "    check_focus_capabilities &\n    FOCUS_PROBE_PID=$!\n",
+                        launch_window_hook,
+                    ),
+                    encoding="utf-8",
+                )
+                os.chmod(launch_race_script, 0o755)
+                probe_started.unlink(missing_ok=True)
+                svc_log.write_text("", encoding="utf-8")
+                lock_flag.write_text("1", encoding="utf-8")
+
+                r_launch_race = subprocess.run(
+                    ["bash", str(launch_race_script), "--force-config", "--cameras", "wide", "--focus-distance", "0.2"],
+                    env=env_fake,
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                self.assertNotEqual(r_launch_race.returncode, 0)
+                self.assertNotIn("REACHED_MUTATION", r_launch_race.stdout)
+                self.assertTrue(lock_flag.exists(), f"service not restored after launch-window SIGTERM: {r_launch_race.stderr}")
+                launch_lines = [ln.strip() for ln in launch_order_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
+                self.assertNotIn("LOCK_BUSY", launch_lines, f"service restarted while probe still held flock: {launch_lines}")
+                self.assertIn("WORKER_EXITED", launch_lines, f"worker exit not recorded: {launch_lines}")
+                self.assertIn("SERVICE_STARTED", launch_lines, f"service start not recorded: {launch_lines}")
+                self.assertLess(
+                    launch_lines.index("WORKER_EXITED"),
+                    launch_lines.index("SERVICE_STARTED"),
+                    f"service restarted before flock worker exited: {launch_lines}",
+                )
+
+                # Path 4: Failed `systemctl stop` that actually stops the service must keep
+                # restoration armed and restart the previously active service before exiting.
+                fake_systemctl.write_text(
+                    "#!/bin/sh\n"
+                    f'echo "$@" >> "{svc_log}"\n'
+                    'case "$1" in\n'
+                    f'  is-active) [ -f "{lock_flag}" ] ;;\n'
+                    f'  stop) rm -f "{lock_flag}"; exit 1 ;;\n'
+                    f'  start) touch "{lock_flag}" ;;\n'
+                    "esac\n",
+                    encoding="utf-8",
+                )
+                os.chmod(fake_systemctl, 0o755)
+                svc_log.write_text("", encoding="utf-8")
+                lock_flag.write_text("1", encoding="utf-8")
+                r_fail_stop = subprocess.run(
+                    ["bash", str(busy_script), "--force-config", "--cameras", "wide", "--focus-distance", "0.2"],
+                    env=env_fake,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(r_fail_stop.returncode, 1, r_fail_stop.stderr)
+                self.assertIn("failed to pause", r_fail_stop.stderr)
+                self.assertNotIn("REACHED_MUTATION", r_fail_stop.stdout)
+                self.assertEqual(cfg_file.read_text(encoding="utf-8"), orig_cfg)
+                self.assertFalse(install_lib.exists())
+                self.assertTrue(lock_flag.exists(), f"previously active service left offline after failed stop: {r_fail_stop.stderr}")
+                self.assertIn("start headless-frigate-camera.service", svc_log.read_text(encoding="utf-8"))
+
+        # Publisher must fail fast with exit code 2 without retrying when camera CLI exits with code 2
+        call_count = [0]
+
+        def fake_run_once(**_kwargs):
+            call_count[0] += 1
+            return [2, 0, 0]
+
+        with (
+            mock.patch.object(pub_mod.shutil, "which", return_value="/usr/bin/ffmpeg"),
+            mock.patch.object(pub_mod, "is_tcp_reachable", return_value=True),
+            mock.patch.object(pub_mod, "run_once_multi", side_effect=fake_run_once),
+        ):
+            rc = pub_mod.main(["--stream", "0.3=rtsp://127.0.0.1:8554/pixel_ultrawide", "--focus-distance", "0.2"])
+        self.assertEqual(rc, 2)
+        self.assertEqual(call_count[0], 1)
+
+        with self.assertRaises(ValueError):
+            pub_mod.build_multi_pipeline_commands(
+                camera_cli=pathlib.Path("/usr/local/bin/headless-camera.py"),
+                mfc_cli=pathlib.Path("/usr/local/bin/headless-mfc-encode.py"),
+                ffmpeg_bin="/usr/bin/ffmpeg",
+                streams_with_fds=[("0.2", 5, "rtsp://127.0.0.1:8554/pixel_wide")],
+                width=1280,
+                height=720,
+                fps=15,
+                bitrate=2_000_000,
+                gop=30,
+                warmup=15,
+                night_mode="bogus",
+            )
 
 
 if __name__ == "__main__":

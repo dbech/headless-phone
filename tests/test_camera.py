@@ -6,6 +6,8 @@ from __future__ import annotations
 import importlib.util
 import os
 import pathlib
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -451,10 +453,11 @@ class TestWorkerCommandBuilder(unittest.TestCase):
 
         with (
             mock.patch.object(cam, "_require_root"),
+            mock.patch.object(cam, "_acquire_camera_locks", return_value=[]),
+            mock.patch.object(cam, "_release_lock_fds"),
             mock.patch.object(cam, "_verify_runtime_and_assets", return_value=(verified_rt, verified_lib)),
-            mock.patch.object(cam, "_camera_hw_lock"),
             mock.patch.object(cam, "build_worker_command", side_effect=fake_build),
-            mock.patch.object(cam.subprocess, "run", return_value=mock.Mock(returncode=0)),
+            mock.patch.object(cam.os, "execvpe"),
         ):
             rc = cam.cmd_list_cameras(args)
         self.assertEqual(rc, 0)
@@ -603,6 +606,176 @@ class TestWorkerCommandBuilder(unittest.TestCase):
             finally:
                 for fd in (r0, w0, r1, w1):
                     os.close(fd)
+
+    def test_exposure_and_focus_args_validation_and_forwarding(self) -> None:
+        self.assertEqual(cam.validate_exposure_focus_args(), [])
+        self.assertEqual(
+            cam.validate_exposure_focus_args(
+                night_mode="auto",
+                max_exposure_ms=180,
+                max_iso=3200,
+                night_target_luma=80,
+                ev_comp=6,
+                focus_distance=0.0,
+            ),
+            [
+                "--night-mode", "auto",
+                "--max-exposure-ms", "180",
+                "--max-iso", "3200",
+                "--night-target-luma", "80",
+                "--ev-comp", "6",
+                "--focus-distance", "0",
+            ],
+        )
+        self.assertEqual(
+            cam.validate_exposure_focus_args(focus_distance=0.25),
+            ["--focus-distance", "0.25"],
+        )
+        # Signed negative zero must normalize to "0" so freestanding worker accepts it
+        self.assertEqual(
+            cam.validate_exposure_focus_args(focus_distance=-0.0),
+            ["--focus-distance", "0"],
+        )
+        # Small positive distances must preserve precision and never round down to "0"
+        self.assertEqual(
+            cam.validate_exposure_focus_args(focus_distance=0.00001),
+            ["--focus-distance", "0.00001"],
+        )
+        self.assertEqual(
+            cam.validate_exposure_focus_args(focus_distance=0.000001),
+            ["--focus-distance", "0.000001"],
+        )
+        for bad_kw in (
+            {"night_mode": "invalid"},
+            {"max_exposure_ms": 10},
+            {"max_exposure_ms": 600},
+            {"max_iso": 100},
+            {"max_iso": 20000},
+            {"night_target_luma": 5},
+            {"night_target_luma": 250},
+            {"ev_comp": 25},
+            {"ev_comp": -25},
+            {"focus_distance": -0.1},
+            {"focus_distance": 1e-7},
+            {"focus_distance": 1e-9},
+            {"focus_distance": 16.0},
+            {"focus_distance": float("nan")},
+            {"focus_distance": float("inf")},
+        ):
+            with self.assertRaises(ValueError):
+                cam.validate_exposure_focus_args(**bad_kw)
+
+        # CLI Decimal parser must reject underflowing nonzero strings before float conversion
+        parser = cam.build_parser()
+        for ok_str, expected in (("0", 0.0), ("-0", 0.0), ("0.00001", 1e-5), ("15", 15.0)):
+            ns = parser.parse_args(["stream", f"--focus-distance={ok_str}"])
+            self.assertEqual(ns.focus_distance, expected)
+        for bad_str in ("1e-1000", "-1e-1000", "1e-1000000000", "0.0000001", "15.000000000000000001", "nan", "inf", "1_0"):
+            with self.assertRaises(SystemExit):
+                parser.parse_args(["stream", f"--focus-distance={bad_str}"])
+
+        # Default snapshot waits for night-AE convergence when night-mode is auto/on while preserving explicit --warmup
+        self.assertEqual(cam.build_snapshot_warmup_args(None, "off"), ["--warmup", "20"])
+        self.assertEqual(cam.build_snapshot_warmup_args(None, "on"), ["--warmup", "20", "--wait-night-converge"])
+        self.assertEqual(cam.build_snapshot_warmup_args(None, "auto"), ["--warmup", "20", "--wait-night-converge"])
+        self.assertEqual(cam.build_snapshot_warmup_args(10, "auto"), ["--warmup", "10"])
+        with self.assertRaises(ValueError):
+            cam.build_snapshot_warmup_args(300, "auto")
+        snap_ns = parser.parse_args(["snapshot", "-o", "/tmp/x.jpg", "--night-mode", "auto"])
+        self.assertIsNone(snap_ns.warmup)
+
+    def test_worker_luma_thresholds_handle_limited_range_black_at_target_20(self) -> None:
+        worker_src = (REPO_ROOT / "tools" / "camera" / "worker.c").read_text(encoding="utf-8")
+        fn_start = worker_src.index("static void compute_luma_thresholds(")
+        fn_end = worker_src.index("static int candidate_frame_matches_convergence(", fn_start)
+        fn_code = worker_src[fn_start:fn_end]
+        self.assertIn("#define LUMA_LIMITED_BLACK 16.0", worker_src)
+
+        gcc = shutil.which("gcc")
+        if gcc:
+            with tempfile.TemporaryDirectory() as td:
+                src_c = pathlib.Path(td) / "test_thresh.c"
+                bin_c = pathlib.Path(td) / "test_thresh"
+                src_c.write_text(
+                    "#include <stdio.h>\n"
+                    "#define LUMA_LIMITED_BLACK 16.0\n"
+                    + fn_code
+                    + "\nint main(void) {\n"
+                    "  double dt=0, nlo=0, nhi=0;\n"
+                    "  compute_luma_thresholds(20.0, &dt, &nlo, &nhi);\n"
+                    "  /* Y=16 (limited-range black) must be strictly below both dark_thresh and night_lo */\n"
+                    "  if (!(16.0 < dt && 16.0 < nlo && nlo < 20.0 && nhi == 28.0)) {\n"
+                    "    fprintf(stderr, \"target=20 failed: dt=%.3f nlo=%.3f nhi=%.3f\\n\", dt, nlo, nhi);\n"
+                    "    return 1;\n"
+                    "  }\n"
+                    "  compute_luma_thresholds(75.0, &dt, &nlo, &nhi);\n"
+                    "  if (!(dt == 57.0 && nlo == 69.0 && nhi == 83.0)) {\n"
+                    "    fprintf(stderr, \"target=75 failed: dt=%.3f nlo=%.3f nhi=%.3f\\n\", dt, nlo, nhi);\n"
+                    "    return 2;\n"
+                    "  }\n"
+                    "  return 0;\n"
+                    "}\n",
+                    encoding="utf-8",
+                )
+                rc_comp = subprocess.run([gcc, "-Wall", "-Wextra", str(src_c), "-o", str(bin_c)], capture_output=True, text=True)
+                self.assertEqual(rc_comp.returncode, 0, rc_comp.stderr)
+                rc_run = subprocess.run([str(bin_c)], capture_output=True, text=True)
+                self.assertEqual(rc_run.returncode, 0, rc_run.stderr)
+
+    @unittest.skipIf(os.name != "posix", "SIGTERM lock-release ordering test requires POSIX")
+    def test_cmd_list_cameras_holds_isp_lock_until_worker_exits_on_sigterm(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            isp_lock = root / "host-isp.lock"
+            rt = root / "rt"
+            rt.mkdir(mode=0o755)
+            (rt / cam.RUNTIME_MARKER_FILE).write_text(cam.RUNTIME_MARKER_CONTENT, encoding="utf-8")
+            ready_file = root / "worker_ready"
+            exited_file = root / "worker_exited"
+            slow_worker = root / "slow_worker.sh"
+            slow_worker.write_text(
+                "#!/bin/sh\n"
+                f'trap "sleep 0.4; touch \\"{exited_file}\\"; exit 0" TERM\n'
+                f'touch "{ready_file}"\n'
+                "while true; do sleep 0.05; done\n",
+                encoding="utf-8",
+            )
+            os.chmod(slow_worker, 0o755)
+
+            runner = root / "run_list.py"
+            runner.write_text(
+                "import os, pathlib, sys\n"
+                "from unittest import mock\n"
+                f"sys.path.insert(0, {str(REPO_ROOT / 'tests')!r})\n"
+                "import test_camera as tc\n"
+                "cam = tc.cam\n"
+                f"rt = pathlib.Path({str(rt)!r})\n"
+                f"isp = pathlib.Path({str(isp_lock)!r})\n"
+                f"args = cam.build_parser().parse_args(['--runtime-dir', str(rt), 'list-cameras'])\n"
+                "with mock.patch.object(cam, 'DEFAULT_ISP_LOCK_PATH', isp), \\\n"
+                "     mock.patch.object(cam, '_require_root'), \\\n"
+                "     mock.patch.object(cam, '_verify_runtime_and_assets', return_value=(rt, rt)), \\\n"
+                f"     mock.patch.object(cam, 'build_worker_command', return_value=([{(shutil.which('sh') or '/bin/sh')!r}, {str(slow_worker)!r}], dict(os.environ))):\n"
+                "    raise SystemExit(cam.cmd_list_cameras(args))\n",
+                encoding="utf-8",
+            )
+
+            proc = subprocess.Popen([sys.executable, str(runner)])
+            import time as _time
+            deadline = _time.monotonic() + 5.0
+            while not ready_file.exists() and _time.monotonic() < deadline:
+                _time.sleep(0.05)
+            self.assertTrue(ready_file.exists(), "slow worker did not start")
+            proc.terminate()
+            # While slow worker is still cleaning up (0.4s), the ISP lock must remain held!
+            _time.sleep(0.1)
+            with self.assertRaisesRegex(RuntimeError, "busy"):
+                cam._acquire_file_lock_nb(isp_lock, label="isp")
+            proc.wait(timeout=5)
+            self.assertTrue(exited_file.exists(), "wrapper exited before slow worker finished")
+            # Once wrapper returns, lock must be released
+            fd = cam._acquire_file_lock_nb(isp_lock, label="isp")
+            os.close(fd)
 
 
 if __name__ == "__main__":

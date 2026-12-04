@@ -65,6 +65,8 @@ int usleep(void) { return 0; }
 int poll(void) { return 0; }
 int clock_gettime(void) { return 0; }
 int sigaction(void) { return 0; }
+int pthread_create(void) { return 0; }
+int pthread_join(void) { return 0; }
 void _exit(void) {}
 int *__errno(void) { return 0; }
 void *malloc(void) { return 0; }
