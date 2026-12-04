@@ -212,30 +212,30 @@ sudo headless-tpu.py serve mobiledet_tpu.dgc --power-state 6
 
 ### Internal Camera ISP Capture (`headless-camera.py`)
 
-Drives the phone's rear (`--camera 0`) and front (`--camera 1`) cameras directly through the GS101 hardware ISP (`/dev/lwis-*`) using in-place read-only loop mounting of the phone's own camera HAL APEX — with zero Android init, zero `servicemanager`, and zero proprietary binary redistribution:
+Drives the phone's rear (`0`, plus physical lenses `0.2` Wide / `0.3` Ultrawide / `0.4` 4× Telephoto on Pixel 6 Pro) and front (`1`) cameras directly through the GS101 hardware ISP (`/dev/lwis-*`) using in-place read-only loop mounting of the phone's own camera HAL APEX — with zero Android init, zero `servicemanager`, zero proprietary binary redistribution, a cross-process ISP hardware lock (`.hw.lock`), and up to **2 concurrent camera streams** inside a single `CameraProvider` process (`stream-multi`):
 
 ```bash
 # Prepare ephemeral /run/headless-camera runtime + in-place APEX loop mount
 sudo headless-camera.py setup
 
-# List cameras and supported YUV_420_888 resolutions (up to 4080x3072 rear / 3264x2448 front)
+# List logical & physical lenses (facing, focal length, active array, YUV resolutions)
 sudo headless-camera.py list-cameras
 
-# Capture a single JPEG snapshot (or .nv12 without ffmpeg)
-sudo headless-camera.py snapshot --camera 0 --width 1280 --height 720 -o photo.jpg
+# Capture a single JPEG snapshot from any lens (e.g. 0.3 ultrawide, 0.4 telephoto, or 1 front)
+sudo headless-camera.py snapshot --camera 0.3 --width 1280 --height 720 -o photo.jpg
 
 # Pipe live 720p NV12 frames directly into hardware Exynos MFC H.264 encoding
-sudo headless-camera.py stream --camera 0 --width 1280 --height 720 --fps 15 \
+sudo headless-camera.py stream --camera 0.3 --width 1280 --height 720 --fps 15 \
   | sudo headless-mfc-encode.py --raw-nv12 -i - --width 1280 --height 720 --fps 15 --bitrate 2M --codec h264 -o live.h264
 ```
 
 ### Example Project: All-in-One Frigate NVR ([examples/frigate/](examples/frigate/))
 
-Turn a single Pixel 6 / 6 Pro into a sub-watt AI NVR running stock, unprivileged `ghcr.io/blakeblackshear/frigate:stable`:
+Turn a single Pixel 6 / 6 Pro into a ~1 W AI NVR running stock, unprivileged `ghcr.io/blakeblackshear/frigate:stable`:
 
 - Uses **Google Tensor Edge TPU (`/dev/abrolhos`)** via Frigate's built-in `type: zmq` IPC detector (`tpu-zmq-bridge.py`), auto-compiling Frigate's bundled `/cpu_model.tflite` on-device in 0.71 s (3.68 ms burst / ~272 FPS).
-- Streams the **phone's own internal camera** via `headless-camera.py` → Exynos MFC H.264 (`/dev/video7`) → Frigate's built-in `go2rtc` RTSP server, drawing **0.78 W** total SoC ODPM power while running live detection, recording, and Web UI.
-- See [examples/frigate/README.md](examples/frigate/README.md) for architecture, benchmarks, and one-command deployment (`sudo bash examples/frigate/setup.sh`).
+- Streams **1 or 2 user-chosen internal phone cameras simultaneously** (e.g. `--cameras ultrawide,telephoto` or `--cameras rear,front`, or `--no-camera` for external RTSP only) via `headless-camera.py stream-multi` → 2× Exynos MFC H.264 (`/dev/video7`) → Frigate's built-in `go2rtc` RTSP server, drawing **0.78 W** (1 camera) or **1.30 W** (2 simultaneous cameras) total SoC ODPM power while running live detection, recording, and Web UI.
+- See [examples/frigate/README.md](examples/frigate/README.md) for sensor specs, benchmarks, and deployment (`sudo bash examples/frigate/setup.sh --cameras ultrawide,telephoto`).
 
 ## Safety & Recovery
 

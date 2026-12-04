@@ -452,6 +452,7 @@ class TestWorkerCommandBuilder(unittest.TestCase):
         with (
             mock.patch.object(cam, "_require_root"),
             mock.patch.object(cam, "_verify_runtime_and_assets", return_value=(verified_rt, verified_lib)),
+            mock.patch.object(cam, "_camera_hw_lock"),
             mock.patch.object(cam, "build_worker_command", side_effect=fake_build),
             mock.patch.object(cam.subprocess, "run", return_value=mock.Mock(returncode=0)),
         ):
@@ -459,6 +460,149 @@ class TestWorkerCommandBuilder(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(seen_kwargs["runtime_dir"], verified_rt)
         self.assertEqual(seen_kwargs["lib_dir"], verified_lib)
+
+    def test_parse_and_validate_camera_specs(self) -> None:
+        self.assertEqual(cam.parse_camera_spec("0"), (0, None, "0"))
+        self.assertEqual(cam.parse_camera_spec("0.3"), (0, 3, "0.3"))
+        self.assertEqual(cam.parse_camera_spec("0.4"), (0, 4, "0.4"))
+        for bad in ("", "01", "0.", ".3", "-1", "0.2.3", "abc"):
+            with self.assertRaises(ValueError):
+                cam.parse_camera_spec(bad)
+
+        self.assertEqual(cam.validate_camera_specs(["0.3", "0.4"]), ["0.3", "0.4"])
+        self.assertEqual(cam.validate_camera_specs(["0", "1"]), ["0", "1"])
+        for bad_list in (
+            [],
+            ["0.2", "0.3", "0.4"],
+            ["0.3", "0.3"],
+            ["0", "0.3"],
+            ["0.3", "1"],
+        ):
+            with self.assertRaises(ValueError):
+                cam.validate_camera_specs(bad_list)
+
+        self.assertEqual(cam.parse_stream_fd_spec("0.3:4"), ("0.3", 4))
+        for bad_sfd in ("0.3", "0.3:1", "0.3:2", "0.3:abc", "bad:4"):
+            with self.assertRaises(ValueError):
+                cam.parse_stream_fd_spec(bad_sfd)
+
+    @unittest.skipIf(os.name != "posix", "flock ISP hardware lock tests require POSIX")
+    def test_hw_lock_blocks_concurrent_holder_and_teardown(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            isp_lock = root / "host-isp.lock"
+            rt1 = root / "rt1"
+            rt2 = root / "rt2"
+            rt1.mkdir(mode=0o755)
+            rt2.mkdir(mode=0o755)
+            (rt1 / cam.RUNTIME_MARKER_FILE).write_text(cam.RUNTIME_MARKER_CONTENT, encoding="utf-8")
+            (rt2 / cam.RUNTIME_MARKER_FILE).write_text(cam.RUNTIME_MARKER_CONTENT, encoding="utf-8")
+
+            with mock.patch.object(cam, "DEFAULT_ISP_LOCK_PATH", isp_lock):
+                with cam._camera_hw_lock(rt1):
+                    # Second holder on same runtime dir is blocked
+                    with self.assertRaisesRegex(RuntimeError, "camera ISP hardware is busy"):
+                        with cam._camera_hw_lock(rt1):
+                            pass
+                    # Second holder on a DIFFERENT --runtime-dir is ALSO blocked by host-wide ISP lock
+                    with self.assertRaisesRegex(RuntimeError, "camera ISP hardware is busy"):
+                        with cam._camera_hw_lock(rt2):
+                            pass
+                    # Teardown on active runtime dir is blocked
+                    with mock.patch.object(cam, "_require_root"):
+                        with self.assertRaisesRegex(RuntimeError, "camera runtime is busy"):
+                            cam.teardown_runtime(rt1)
+
+                # Teardown ALWAYS acquires .hw.lock even when .hw.lock has never existed yet (rt2)
+                self.assertFalse((rt2 / cam.HW_LOCK_FILE).exists())
+                with mock.patch.object(cam, "_require_root"):
+                    cam.teardown_runtime(rt2)
+                self.assertTrue((rt2 / cam.HW_LOCK_FILE).is_file())
+
+                # Once released, teardown on rt1 succeeds and preserves .hw.lock inode
+                hw_ino = (rt1 / cam.HW_LOCK_FILE).stat().st_ino
+                with mock.patch.object(cam, "_require_root"):
+                    cam.teardown_runtime(rt1)
+                self.assertTrue((rt1 / cam.HW_LOCK_FILE).is_file())
+                self.assertEqual((rt1 / cam.HW_LOCK_FILE).stat().st_ino, hw_ino)
+
+    @unittest.skipIf(os.name != "posix", "pipe fd inheritance tests require POSIX")
+    def test_cmd_stream_multi_validates_fds_and_passes_streams_to_worker(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            isp_lock = root / "host-isp.lock"
+            rt = root / "rt"
+            rt.mkdir(mode=0o755)
+            (rt / cam.RUNTIME_MARKER_FILE).write_text(cam.RUNTIME_MARKER_CONTENT, encoding="utf-8")
+            r0, w0 = os.pipe()
+            r1, w1 = os.pipe()
+            try:
+                args = cam.build_parser().parse_args(
+                    [
+                        "--runtime-dir", str(rt),
+                        "stream-multi",
+                        "--stream", f"0.3:{w0}",
+                        "--stream", f"0.4:{w1}",
+                        "--width", "1280",
+                        "--height", "720",
+                        "--fps", "15",
+                    ]
+                )
+                captured_args: list[str] = []
+                lock_held_during_verify = False
+
+                def fake_verify(rdir, ldir):
+                    nonlocal lock_held_during_verify
+                    # Confirm BOTH locks are already held when _verify_runtime_and_assets runs
+                    with self.assertRaisesRegex(RuntimeError, "busy"):
+                        cam._acquire_file_lock_nb(isp_lock, label="isp")
+                    with self.assertRaisesRegex(RuntimeError, "busy"):
+                        cam._acquire_file_lock_nb(rt / cam.HW_LOCK_FILE, label="rt")
+                    lock_held_during_verify = True
+                    return (rt, pathlib.Path("/lib"))
+
+                def fake_build(worker_args, **kwargs):
+                    captured_args.extend(worker_args)
+                    return (["true"], {})
+
+                exec_called = False
+
+                def fake_execvpe(file, cmd, env):
+                    nonlocal exec_called
+                    exec_called = True
+                    # Simulate execvpe failure to ensure lock fds get closed cleanly
+                    raise RuntimeError("stop-before-exec")
+
+                with (
+                    mock.patch.object(cam, "DEFAULT_ISP_LOCK_PATH", isp_lock),
+                    mock.patch.object(cam, "_require_root"),
+                    mock.patch.object(cam, "_verify_runtime_and_assets", side_effect=fake_verify),
+                    mock.patch.object(cam, "build_worker_command", side_effect=fake_build),
+                    mock.patch.object(cam.os, "execvpe", side_effect=fake_execvpe),
+                ):
+                    with self.assertRaisesRegex(RuntimeError, "stop-before-exec"):
+                        cam.cmd_stream_multi(args)
+
+                    self.assertTrue(lock_held_during_verify)
+                    self.assertTrue(exec_called)
+                    self.assertIn("--stream", captured_args)
+                    self.assertIn(f"0.3:{w0}", captured_args)
+                    self.assertIn(f"0.4:{w1}", captured_args)
+                    # Verify both locks were released cleanly after exec failure
+                    with cam._camera_hw_lock(rt):
+                        pass
+
+                    # Closed fd must be rejected cleanly before opening locks
+                    closed_fd = os.dup(w0)
+                    os.close(closed_fd)
+                    bad_args = cam.build_parser().parse_args(
+                        ["--runtime-dir", str(rt), "stream-multi", "--stream", f"0.3:{closed_fd}"]
+                    )
+                    with self.assertRaisesRegex(RuntimeError, "not open"):
+                        cam.cmd_stream_multi(bad_args)
+            finally:
+                for fd in (r0, w0, r1, w1):
+                    os.close(fd)
 
 
 if __name__ == "__main__":

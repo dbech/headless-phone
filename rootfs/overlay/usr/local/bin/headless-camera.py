@@ -44,6 +44,7 @@ except ImportError:  # Non-POSIX hosts running unit tests
     fcntl = None  # type: ignore[assignment]
 
 DEFAULT_RUNTIME_DIR = pathlib.Path("/run/headless-camera")
+DEFAULT_ISP_LOCK_PATH = pathlib.Path("/run/headless-camera-isp.lock")
 DEFAULT_LIB_DIR = pathlib.Path("/usr/local/lib/headless-camera")
 DEFAULT_VENDOR_APEX = pathlib.Path("/vendor/apex/com.google.pixel.camera.hal.apex")
 DEFAULT_VENDOR_BUILD_PROP = pathlib.Path("/vendor/build.prop")
@@ -88,6 +89,9 @@ SYSTEM_LIB64_NAMES: frozenset[str] = frozenset(SYSTEM_LIB64_FILES)
 
 RUNTIME_MARKER_FILE = ".headless-camera-runtime"
 RUNTIME_MARKER_CONTENT = "headless-camera-runtime-v1\n"
+HW_LOCK_FILE = ".hw.lock"
+MAX_CONCURRENT_STREAMS = 2
+_CAM_SPEC_RE = re.compile(r"^(0|[1-9][0-9]*)(?:\.(0|[1-9][0-9]*))?$")
 STAGE_MARKER_FILE = ".headless-camera-stage"
 STAGE_MARKER_CONTENT = "headless-camera-stage-v1\n"
 GEN_MARKER_FILE = ".headless-camera-gen"
@@ -238,6 +242,156 @@ def _runtime_lock(runtime_dir: pathlib.Path) -> Iterator[None]:
             os.close(fd)
         except OSError:
             pass
+
+
+def _release_lock_fds(fds: tuple[int, ...] | list[int]) -> None:
+    for fd in reversed(fds):
+        if fcntl is not None:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def _acquire_file_lock_nb(
+    lock_path: pathlib.Path,
+    *,
+    label: str,
+    inheritable: bool = False,
+) -> int:
+    """Open and acquire a non-blocking exclusive flock on a trusted lock file."""
+    lock_path = verify_trusted_path(lock_path, expect_dir=False, allow_missing_leaf=True)
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    fd = os.open(str(lock_path), flags, 0o600)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise RuntimeError(f"refusing non-regular lock file {lock_path}")
+        _check_trusted_stat(st, lock_path, expected_uid=_trusted_uid_for_current_process())
+        if fcntl is not None:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise RuntimeError(
+                    f"{label} is busy ({lock_path} is held by another headless-camera process); "
+                    f"stop the active camera process or use 'stream-multi' inside a single process"
+                ) from exc
+        if inheritable:
+            os.set_inheritable(fd, True)
+        return fd
+    except BaseException:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
+
+
+def _acquire_camera_locks(
+    runtime_dir: pathlib.Path,
+    *,
+    isp_lock_path: pathlib.Path | None = None,
+    inheritable: bool = False,
+) -> tuple[int, int]:
+    """Acquire both host-wide ISP lock and per-runtime usage lock (non-blocking).
+
+    Held from before `_verify_runtime_and_assets()` through worker exit so:
+      1. Two processes using different `--runtime-dir`s never contend on `/dev/lwis-*`.
+      2. `teardown_runtime()` never races a first capture during verification or startup.
+    """
+    runtime_dir = verify_trusted_path(runtime_dir, expect_dir=True, allow_missing_leaf=False)
+    if not _is_valid_marker(runtime_dir / RUNTIME_MARKER_FILE, RUNTIME_MARKER_CONTENT):
+        raise RuntimeError(
+            f"unverified camera runtime directory {runtime_dir}; run 'sudo headless-camera.py setup' first"
+        )
+    host_isp_lock = DEFAULT_ISP_LOCK_PATH if isp_lock_path is None else isp_lock_path
+    isp_fd = _acquire_file_lock_nb(
+        host_isp_lock, label="camera ISP hardware", inheritable=inheritable
+    )
+    try:
+        rt_hw_fd = _acquire_file_lock_nb(
+            runtime_dir / HW_LOCK_FILE, label="camera runtime", inheritable=inheritable
+        )
+    except BaseException:
+        _release_lock_fds((isp_fd,))
+        raise
+    return isp_fd, rt_hw_fd
+
+
+@contextlib.contextmanager
+def _camera_hw_lock(
+    runtime_dir: pathlib.Path,
+    *,
+    isp_lock_path: pathlib.Path | None = None,
+) -> Iterator[None]:
+    """Context manager holding host-wide ISP lock and per-runtime usage lock."""
+    fds = _acquire_camera_locks(runtime_dir, isp_lock_path=isp_lock_path, inheritable=False)
+    try:
+        yield
+    finally:
+        _release_lock_fds(fds)
+
+
+def parse_camera_spec(raw: str) -> tuple[int, int | None, str]:
+    """Parse camera spec '<logical>' or '<logical>.<physical>' (e.g. '0', '1', '0.3', '0.4')."""
+    text = str(raw).strip()
+    m = _CAM_SPEC_RE.match(text)
+    if not m:
+        raise ValueError(f"invalid camera spec {raw!r} (expected N or N.P, e.g. '0', '1', '0.3', '0.4')")
+    logical = int(m.group(1))
+    phys = int(m.group(2)) if m.group(2) is not None else None
+    if logical > 0xFFFFFFFF or (phys is not None and phys > 0xFFFFFFFF):
+        raise ValueError(f"camera ID out of range in {raw!r}")
+    canon = f"{logical}.{phys}" if phys is not None else str(logical)
+    return logical, phys, canon
+
+
+def validate_camera_specs(specs: list[str]) -> list[str]:
+    """Validate 1..2 concurrent camera specs against GS101 ISP/HAL topology rules."""
+    if not specs:
+        raise ValueError("at least one camera spec is required")
+    if len(specs) > MAX_CONCURRENT_STREAMS:
+        raise ValueError(
+            f"at most {MAX_CONCURRENT_STREAMS} concurrent cameras are supported on GS101 ISP "
+            f"(requested {len(specs)}: {', '.join(specs)})"
+        )
+    parsed = [parse_camera_spec(s) for s in specs]
+    canons = [p[2] for p in parsed]
+    if len(set(canons)) != len(canons):
+        raise ValueError(f"duplicate camera spec in {canons}")
+    if len(parsed) == 2:
+        (l0, p0, c0), (l1, p1, c1) = parsed
+        if l0 == l1:
+            if p0 is None or p1 is None:
+                raise ValueError(
+                    f"concurrent streams from the same logical camera {l0} must use explicit physical IDs "
+                    f"(e.g. '{l0}.3' and '{l0}.4'), got {c0!r} and {c1!r}"
+                )
+        elif p0 is not None or p1 is not None:
+            raise ValueError(
+                f"concurrent streams across different logical cameras ({l0} and {l1}) cannot use "
+                f"physical sub-IDs on GS101 HAL (use '{l0}' and '{l1}'), got {c0!r} and {c1!r}"
+            )
+    return canons
+
+
+def parse_stream_fd_spec(raw: str) -> tuple[str, int]:
+    """Parse '<camera_spec>:<fd>' for stream-multi (fd >= 3)."""
+    text = str(raw).strip()
+    if ":" not in text:
+        raise ValueError(f"invalid --stream value {raw!r} (expected '<spec>:<fd>', e.g. '0.3:3')")
+    spec_part, fd_part = text.rsplit(":", 1)
+    _, _, canon = parse_camera_spec(spec_part)
+    if not fd_part.isdigit():
+        raise ValueError(f"invalid fd in --stream {raw!r}")
+    fd = int(fd_part)
+    if fd < 3 or fd > 1048576:
+        raise ValueError(f"stream fd must be >= 3 in --stream {raw!r}")
+    return canon, fd
 
 
 # ---------------------------------------------------------------------------
@@ -714,7 +868,7 @@ def _validate_claimable_runtime_dir(runtime_dir: pathlib.Path) -> None:
         return
     foreign: list[str] = []
     for entry in runtime_dir.iterdir():
-        if entry.name == ".lock" and not entry.is_symlink() and entry.is_file():
+        if entry.name in (".lock", HW_LOCK_FILE) and not entry.is_symlink() and entry.is_file():
             continue
         if _is_owned_runtime_link(entry) or _is_owned_generation_dir(entry) or _is_owned_stage_dir(entry):
             continue
@@ -1051,56 +1205,64 @@ def teardown_runtime(
 
     errors: list[str] = []
     with _runtime_lock(runtime_dir):
-        apex_dir = runtime_dir / "apex"
-        if apex_dir.exists() and not apex_dir.is_symlink():
-            try:
-                if is_mountpoint_active(apex_dir):
-                    if not vendor_apex.is_file():
-                        errors.append(
-                            f"refusing to unmount {apex_dir}: cannot verify provenance without {vendor_apex}"
-                        )
-                    else:
-                        data_off, data_sz = find_apex_payload_span(vendor_apex)
-                        ok_mnt, reason = verify_apex_loop_mount(apex_dir, vendor_apex, data_off, data_sz)
-                        if not ok_mnt:
-                            errors.append(f"refusing to unmount unverified mount at {apex_dir}: {reason}")
+        # Always acquire the per-runtime usage lock (creating .hw.lock if absent) so
+        # teardown can never race a first capture passing runtime verification.
+        hw_lock_fd = _acquire_file_lock_nb(
+            runtime_dir / HW_LOCK_FILE, label="camera runtime", inheritable=False
+        )
+        try:
+            apex_dir = runtime_dir / "apex"
+            if apex_dir.exists() and not apex_dir.is_symlink():
+                try:
+                    if is_mountpoint_active(apex_dir):
+                        if not vendor_apex.is_file():
+                            errors.append(
+                                f"refusing to unmount {apex_dir}: cannot verify provenance without {vendor_apex}"
+                            )
                         else:
-                            err = _umount_checked(apex_dir)
-                            if err:
-                                errors.append(err)
-                if not errors and not is_mountpoint_active(apex_dir):
+                            data_off, data_sz = find_apex_payload_span(vendor_apex)
+                            ok_mnt, reason = verify_apex_loop_mount(apex_dir, vendor_apex, data_off, data_sz)
+                            if not ok_mnt:
+                                errors.append(f"refusing to unmount unverified mount at {apex_dir}: {reason}")
+                            else:
+                                err = _umount_checked(apex_dir)
+                                if err:
+                                    errors.append(err)
+                    if not errors and not is_mountpoint_active(apex_dir):
+                        try:
+                            apex_dir.rmdir()
+                        except OSError:
+                            pass
+                except (OSError, RuntimeError) as exc:
+                    errors.append(f"cannot verify APEX mount state for {apex_dir}: {exc}")
+
+            errors.extend(_cleanup_stale_stages(runtime_dir))
+
+            marker_entry: pathlib.Path | None = None
+            for entry in sorted(runtime_dir.iterdir()):
+                if entry.name in (".lock", HW_LOCK_FILE):
+                    continue
+                if entry.name == RUNTIME_MARKER_FILE and _is_valid_marker(entry, RUNTIME_MARKER_CONTENT):
+                    marker_entry = entry
+                elif _is_owned_runtime_link(entry):
                     try:
-                        apex_dir.rmdir()
-                    except OSError:
-                        pass
-            except (OSError, RuntimeError) as exc:
-                errors.append(f"cannot verify APEX mount state for {apex_dir}: {exc}")
+                        entry.unlink()
+                    except OSError as exc:
+                        errors.append(f"failed to remove link {entry}: {exc}")
+                elif _is_owned_generation_dir(entry):
+                    try:
+                        shutil.rmtree(entry)
+                    except OSError as exc:
+                        errors.append(f"failed to remove generation {entry}: {exc}")
 
-        errors.extend(_cleanup_stale_stages(runtime_dir))
-
-        marker_entry: pathlib.Path | None = None
-        for entry in sorted(runtime_dir.iterdir()):
-            if entry.name == ".lock":
-                continue
-            if entry.name == RUNTIME_MARKER_FILE and _is_valid_marker(entry, RUNTIME_MARKER_CONTENT):
-                marker_entry = entry
-            elif _is_owned_runtime_link(entry):
+            # Only drop the ownership marker once all mounts, stages, and generations cleaned up cleanly.
+            if marker_entry is not None and not errors:
                 try:
-                    entry.unlink()
+                    marker_entry.unlink()
                 except OSError as exc:
-                    errors.append(f"failed to remove link {entry}: {exc}")
-            elif _is_owned_generation_dir(entry):
-                try:
-                    shutil.rmtree(entry)
-                except OSError as exc:
-                    errors.append(f"failed to remove generation {entry}: {exc}")
-
-        # Only drop the ownership marker once all mounts, stages, and generations cleaned up cleanly.
-        if marker_entry is not None and not errors:
-            try:
-                marker_entry.unlink()
-            except OSError as exc:
-                errors.append(f"failed to remove marker {marker_entry}: {exc}")
+                    errors.append(f"failed to remove marker {marker_entry}: {exc}")
+        finally:
+            _release_lock_fds((hw_lock_fd,))
 
     if errors:
         raise RuntimeError(f"teardown encountered errors: {'; '.join(errors)}")
@@ -1269,20 +1431,21 @@ def cmd_status(args: argparse.Namespace) -> int:
 
 def cmd_list_cameras(args: argparse.Namespace) -> int:
     _require_root("list-cameras")
-    runtime_dir, lib_dir = _verify_runtime_and_assets(args.runtime_dir, args.lib_dir)
     worker_args = ["--list-cameras"]
     if args.verbose:
         worker_args.append("--verbose")
-    cmd, env = build_worker_command(worker_args, runtime_dir=runtime_dir, lib_dir=lib_dir)
-    res = subprocess.run(cmd, env=env, check=False)
+    with _camera_hw_lock(args.runtime_dir):
+        runtime_dir, lib_dir = _verify_runtime_and_assets(args.runtime_dir, args.lib_dir)
+        cmd, env = build_worker_command(worker_args, runtime_dir=runtime_dir, lib_dir=lib_dir)
+        res = subprocess.run(cmd, env=env, check=False)
     return res.returncode
 
 
 def cmd_stream(args: argparse.Namespace) -> int:
     _require_root("stream")
-    runtime_dir, lib_dir = _verify_runtime_and_assets(args.runtime_dir, args.lib_dir)
+    _, _, cam_spec = parse_camera_spec(args.camera)
     worker_args = [
-        "--camera", str(args.camera),
+        "--camera", cam_spec,
         "--width", str(args.width),
         "--height", str(args.height),
         "--fps", str(args.fps),
@@ -1291,24 +1454,76 @@ def cmd_stream(args: argparse.Namespace) -> int:
     ]
     if args.verbose:
         worker_args.append("--verbose")
-    cmd, env = build_worker_command(
-        worker_args,
-        runtime_dir=runtime_dir,
-        lib_dir=lib_dir,
-        skip_cat_types=args.skip_cat_types,
+    lock_fds = _acquire_camera_locks(args.runtime_dir, inheritable=True)
+    try:
+        runtime_dir, lib_dir = _verify_runtime_and_assets(args.runtime_dir, args.lib_dir)
+        cmd, env = build_worker_command(
+            worker_args,
+            runtime_dir=runtime_dir,
+            lib_dir=lib_dir,
+            skip_cat_types=args.skip_cat_types,
+        )
+        os.execvpe(cmd[0], cmd, env)
+    except BaseException:
+        _release_lock_fds(lock_fds)
+        raise
+    return 0
+
+
+def cmd_stream_multi(args: argparse.Namespace) -> int:
+    _require_root("stream-multi")
+    parsed_pairs = [parse_stream_fd_spec(raw) for raw in (args.stream or [])]
+    specs = validate_camera_specs([p[0] for p in parsed_pairs])
+    fds = [p[1] for p in parsed_pairs]
+    if len(set(fds)) != len(fds):
+        raise ValueError(f"duplicate output fd in --stream arguments: {fds}")
+    # Verify every inherited stream fd is already open before acquiring locks so
+    # lock fds can never collide with any caller-specified stream fd.
+    if fcntl is not None:
+        for fd in fds:
+            try:
+                fcntl.fcntl(fd, fcntl.F_GETFL)
+            except OSError as exc:
+                raise RuntimeError(f"stream output fd {fd} is not open: {exc}") from exc
+
+    worker_args: list[str] = []
+    for spec, fd in zip(specs, fds):
+        worker_args.extend(["--stream", f"{spec}:{fd}"])
+    worker_args.extend(
+        [
+            "--width", str(args.width),
+            "--height", str(args.height),
+            "--fps", str(args.fps),
+            "--warmup", str(args.warmup),
+            "--frames", str(args.frames),
+        ]
     )
-    os.execvpe(cmd[0], cmd, env)
+    if args.verbose:
+        worker_args.append("--verbose")
+    lock_fds = _acquire_camera_locks(args.runtime_dir, inheritable=True)
+    try:
+        runtime_dir, lib_dir = _verify_runtime_and_assets(args.runtime_dir, args.lib_dir)
+        cmd, env = build_worker_command(
+            worker_args,
+            runtime_dir=runtime_dir,
+            lib_dir=lib_dir,
+            skip_cat_types=args.skip_cat_types,
+        )
+        os.execvpe(cmd[0], cmd, env)
+    except BaseException:
+        _release_lock_fds(lock_fds)
+        raise
     return 0
 
 
 def cmd_snapshot(args: argparse.Namespace) -> int:
     _require_root("snapshot")
-    runtime_dir, lib_dir = _verify_runtime_and_assets(args.runtime_dir, args.lib_dir)
+    _, _, cam_spec = parse_camera_spec(args.camera)
     out_path = pathlib.Path(args.output)
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
     worker_args = [
-        "--camera", str(args.camera),
+        "--camera", cam_spec,
         "--width", str(args.width),
         "--height", str(args.height),
         "--fps", "15",
@@ -1317,14 +1532,16 @@ def cmd_snapshot(args: argparse.Namespace) -> int:
     ]
     if args.verbose:
         worker_args.append("--verbose")
-    cmd, env = build_worker_command(
-        worker_args,
-        runtime_dir=runtime_dir,
-        lib_dir=lib_dir,
-        skip_cat_types=args.skip_cat_types,
-    )
     expected_bytes = args.width * args.height * 3 // 2
-    res = subprocess.run(cmd, env=env, stdout=subprocess.PIPE, check=False)
+    with _camera_hw_lock(args.runtime_dir):
+        runtime_dir, lib_dir = _verify_runtime_and_assets(args.runtime_dir, args.lib_dir)
+        cmd, env = build_worker_command(
+            worker_args,
+            runtime_dir=runtime_dir,
+            lib_dir=lib_dir,
+            skip_cat_types=args.skip_cat_types,
+        )
+        res = subprocess.run(cmd, env=env, stdout=subprocess.PIPE, check=False)
     if res.returncode != 0:
         raise RuntimeError(f"camera capture failed with exit code {res.returncode}")
     if len(res.stdout) < expected_bytes:
@@ -1416,8 +1633,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp_ls.add_argument("--verbose", action="store_true", help="Enable HAL stderr logs.")
     sp_ls.set_defaults(func=cmd_list_cameras)
 
-    sp_stream = sub.add_parser("stream", help="Stream packed NV12 frames to stdout.")
-    sp_stream.add_argument("--camera", type=int, default=0, help="Camera ID (0=rear wide, 1=front).")
+    sp_stream = sub.add_parser("stream", help="Stream packed NV12 frames from one camera to stdout.")
+    sp_stream.add_argument("--camera", default="0", help="Camera spec N or N.P (e.g. 0=rear, 1=front, 0.2=wide, 0.3=ultrawide, 0.4=telephoto).")
     sp_stream.add_argument("--width", type=int, default=1280, help="Frame width (default: 1280).")
     sp_stream.add_argument("--height", type=int, default=720, help="Frame height (default: 720).")
     sp_stream.add_argument("--fps", type=int, default=15, help="Target frame rate 1..60 (default: 15).")
@@ -1427,9 +1644,28 @@ def build_parser() -> argparse.ArgumentParser:
     sp_stream.add_argument("--verbose", action="store_true", help="Enable HAL stderr logs.")
     sp_stream.set_defaults(func=cmd_stream)
 
+    sp_multi = sub.add_parser(
+        "stream-multi",
+        help="Stream up to 2 cameras concurrently to inherited pipe fds inside one CameraProvider.",
+    )
+    sp_multi.add_argument(
+        "--stream",
+        action="append",
+        required=True,
+        help="Repeatable '<spec>:<fd>' (e.g. --stream 0.3:3 --stream 0.4:4 or --stream 0:3 --stream 1:4).",
+    )
+    sp_multi.add_argument("--width", type=int, default=1280, help="Frame width (default: 1280).")
+    sp_multi.add_argument("--height", type=int, default=720, help="Frame height (default: 720).")
+    sp_multi.add_argument("--fps", type=int, default=15, help="Target frame rate 1..60 (default: 15).")
+    sp_multi.add_argument("--warmup", type=int, default=15, help="Warmup frames before emitting (default: 15).")
+    sp_multi.add_argument("--frames", type=int, default=0, help="Frames to emit per stream (0=continuous).")
+    sp_multi.add_argument("--skip-cat-types", default="11", help="Comma-separated CatNode IDs to bypass (default: 11=Segmenter).")
+    sp_multi.add_argument("--verbose", action="store_true", help="Enable HAL stderr logs.")
+    sp_multi.set_defaults(func=cmd_stream_multi)
+
     sp_snap = sub.add_parser("snapshot", help="Capture a single frame to .jpg/.png/.nv12.")
     sp_snap.add_argument("-o", "--output", required=True, help="Output file path (.jpg, .png, or .nv12).")
-    sp_snap.add_argument("--camera", type=int, default=0, help="Camera ID (0=rear wide, 1=front).")
+    sp_snap.add_argument("--camera", default="0", help="Camera spec N or N.P (e.g. 0=rear, 1=front, 0.2=wide, 0.3=ultrawide, 0.4=telephoto).")
     sp_snap.add_argument("--width", type=int, default=1280, help="Frame width (default: 1280).")
     sp_snap.add_argument("--height", type=int, default=720, help="Frame height (default: 720).")
     sp_snap.add_argument("--warmup", type=int, default=20, help="Warmup frames for 3A convergence (default: 20).")

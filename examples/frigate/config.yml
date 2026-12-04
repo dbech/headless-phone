@@ -1,11 +1,10 @@
-# Frigate NVR example configuration for Pixel 6 / 6 Pro (headless-phone)
+# Example Frigate NVR configuration for Pixel 6 / 6 Pro (headless-phone)
 #
-# Uses:
-#   - Google Tensor Edge TPU (/dev/abrolhos) via Frigate's built-in `zmq` IPC
-#     detector plugin (zero custom Docker image, zero container privileges).
-#   - The phone's own internal camera ISP (headless-camera.py) hardware-encoded
-#     to H.264 on Samsung Exynos MFC (/dev/video7) and published to Frigate's
-#     built-in go2rtc server over local RTSP.
+# setup.sh renders /var/lib/headless-frigate/config/config.yml dynamically for
+# whichever 1 or 2 camera(s) you pass to `--cameras` (for example
+# `--cameras ultrawide,telephoto`, `--cameras rear,front`, or `--no-camera`).
+# This file is a reference template showing dual-lens Rear Ultrawide + Rear 4x
+# Telephoto with the Google Tensor Edge TPU ZMQ detector.
 
 mqtt:
   enabled: false
@@ -28,15 +27,16 @@ model:
 
 go2rtc:
   streams:
-    # Populated via RTSP publish by headless-frigate-camera.service.
-    pixel_cam: ""
+    # Populated via loopback RTSP publish by headless-frigate-camera.service.
+    pixel_ultrawide: ""  # headless-frigate-camera sensor 0.3
+    pixel_telephoto: ""  # headless-frigate-camera sensor 0.4
 
 cameras:
-  pixel_cam:
+  pixel_ultrawide:  # headless-frigate-camera sensor 0.3
     enabled: true
     ffmpeg:
       inputs:
-        - path: rtsp://127.0.0.1:8554/pixel_cam
+        - path: rtsp://127.0.0.1:8554/pixel_ultrawide
           input_args: preset-rtsp-restream
           roles:
             - detect
@@ -62,7 +62,37 @@ cameras:
       retain:
         default: 7
 
-  # Optional: add external LAN RTSP cameras alongside the phone's camera.
+  pixel_telephoto:  # headless-frigate-camera sensor 0.4
+    enabled: true
+    ffmpeg:
+      inputs:
+        - path: rtsp://127.0.0.1:8554/pixel_telephoto
+          input_args: preset-rtsp-restream
+          roles:
+            - detect
+            - record
+    detect:
+      enabled: true
+      width: 1280
+      height: 720
+      fps: 5
+    objects:
+      track:
+        - person
+        - cat
+        - dog
+        - car
+    record:
+      enabled: true
+      motion:
+        days: 3
+    snapshots:
+      enabled: true
+      bounding_box: true
+      retain:
+        default: 7
+
+  # Optional: add external LAN RTSP cameras alongside (or instead of) the phone cameras.
   # front_door:
   #   enabled: true
   #   ffmpeg:

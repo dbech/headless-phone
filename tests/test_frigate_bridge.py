@@ -18,6 +18,7 @@ from unittest import mock
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 BRIDGE_PATH = REPO_ROOT / "examples" / "frigate" / "tpu-zmq-bridge.py"
 PUB_PATH = REPO_ROOT / "examples" / "frigate" / "camera-mfc-publisher.py"
+CFG_PATH = REPO_ROOT / "examples" / "frigate" / "frigate_config.py"
 
 
 def _load_module(name: str, path: pathlib.Path):
@@ -31,6 +32,7 @@ def _load_module(name: str, path: pathlib.Path):
 
 bridge_mod = _load_module("frigate_tpu_zmq_bridge", BRIDGE_PATH)
 pub_mod = _load_module("frigate_camera_mfc_publisher", PUB_PATH)
+cfg_mod = _load_module("frigate_config_helper", CFG_PATH)
 
 
 def _sample_ssd_meta() -> dict:
@@ -262,49 +264,229 @@ class TestTpuZmqBridge(unittest.TestCase):
         self.assertIn("systemctl restart headless-frigate-camera.service", setup_text)
         self.assertIn('docker compose -f "${STATE_DIR}/docker-compose.yml" restart frigate', setup_text)
 
-        # Extract the exact --no-camera Python config reconciler embedded in setup.sh
-        start_marker = "  if python3 - \"${STATE_DIR}/config/config.yml\" <<'PY'\n"
-        end_marker = "\nPY\n  then"
-        self.assertIn(start_marker, setup_text)
-        py_src = setup_text.split(start_marker, 1)[1].split(end_marker, 1)[0]
+        # User-chosen camera resolution (aliases, raw specs, custom names, topology guardrails)
+        self.assertEqual(
+            cfg_mod.resolve_camera_selection("ultrawide,telephoto"),
+            [("pixel_ultrawide", "0.3"), ("pixel_telephoto", "0.4")],
+        )
+        self.assertEqual(
+            cfg_mod.resolve_camera_selection("rear,front"),
+            [("pixel_rear", "0"), ("pixel_front", "1")],
+        )
+        self.assertEqual(
+            cfg_mod.resolve_camera_selection("yard=ultrawide,gate=0.4"),
+            [("yard", "0.3"), ("gate", "0.4")],
+        )
+        for bad_sel in (
+            "",
+            "wide,ultrawide,telephoto",
+            "ultrawide,front",
+            "rear,ultrawide",
+            "ultrawide,ultrawide",
+            "same=0.3,same=0.4",
+            "1bad=0.3",
+        ):
+            with self.assertRaises(ValueError):
+                cfg_mod.resolve_camera_selection(bad_sel)
+
+        # Rendered dual-camera config contains both go2rtc streams and Frigate cameras
+        rendered = cfg_mod.render_config_yml(
+            [("pixel_ultrawide", "0.3"), ("pixel_telephoto", "0.4")],
+            width=1280,
+            height=720,
+        )
+        self.assertIn('pixel_ultrawide: ""', rendered)
+        self.assertIn('pixel_telephoto: ""', rendered)
+        self.assertIn("rtsp://127.0.0.1:8554/pixel_ultrawide", rendered)
+        self.assertIn("rtsp://127.0.0.1:8554/pixel_telephoto", rendered)
+        self.assertEqual(cfg_mod.render_config_yml([]).count("cameras: {}"), 1)
 
         with tempfile.TemporaryDirectory() as td:
             cfg = pathlib.Path(td) / "config.yml"
-            # 1. Stock config.yml -> flips pixel_cam.enabled to false (rc=10), idempotent second run (rc=0)
+            # 1. Stock dual-camera config.yml -> disables both pixel_ultrawide and pixel_telephoto (rc=10), idempotent (rc=0)
             stock = (REPO_ROOT / "examples" / "frigate" / "config.yml").read_text(encoding="utf-8")
             cfg.write_text(stock, encoding="utf-8")
-            r1 = subprocess.run([sys.executable, "-c", py_src, str(cfg)], capture_output=True, text=True)
+            r1 = subprocess.run([sys.executable, str(CFG_PATH), "disable-internal", str(cfg)], capture_output=True, text=True)
             self.assertEqual(r1.returncode, 10, r1.stderr)
             updated = cfg.read_text(encoding="utf-8")
-            self.assertIn("  pixel_cam:\n    enabled: false\n", updated)
+            self.assertIn("  pixel_ultrawide:  # headless-frigate-camera sensor 0.3\n    enabled: false\n", updated)
+            self.assertIn("  pixel_telephoto:  # headless-frigate-camera sensor 0.4\n    enabled: false\n", updated)
             self.assertIn("tensor_tpu:", updated)
-            r2 = subprocess.run([sys.executable, "-c", py_src, str(cfg)], capture_output=True, text=True)
+            r2 = subprocess.run([sys.executable, str(CFG_PATH), "disable-internal", str(cfg)], capture_output=True, text=True)
             self.assertEqual(r2.returncode, 0, r2.stderr)
 
-            # 2. Existing config with custom camera & pixel_cam missing enabled: -> inserts enabled: false
+            # 2. External go2rtc-restreamed cameras (string URL, indented list, or indentless list) stay enabled
             cfg.write_text(
-                "cameras:\n  front_door:\n    enabled: true\n  pixel_cam:\n    ffmpeg:\n      inputs: []\n",
+                "go2rtc:\n"
+                "  streams:\n"
+                "    driveway: rtsp://cam.example.invalid:554/stream1\n"
+                "    side_yard:\n"
+                "      - rtsp://cam2.example.invalid:554/stream1\n"
+                "    porch:\n"
+                "    - rtsp://cam3.example.invalid:554/live\n"
+                '    yard: ""  # headless-frigate-camera sensor 0.3\n'
+                "cameras:\n"
+                "  driveway:\n"
+                "    enabled: true\n"
+                "    ffmpeg:\n"
+                "      inputs:\n"
+                "        - path: rtsp://127.0.0.1:8554/driveway\n"
+                "  side_yard:\n"
+                "    enabled: true\n"
+                "    ffmpeg:\n"
+                "      inputs:\n"
+                "        - path: rtsp://127.0.0.1:8554/side_yard\n"
+                "  porch:\n"
+                "    enabled: true\n"
+                "    ffmpeg:\n"
+                "      inputs:\n"
+                "        - path: rtsp://127.0.0.1:8554/porch\n"
+                "  pixel_cam:\n"
+                "    ffmpeg:\n"
+                "      inputs: []\n"
+                "  yard:\n"
+                "    enabled: true\n"
+                "    ffmpeg:\n"
+                "      inputs:\n"
+                "        - path: rtsp://127.0.0.1:8554/yard\n",
                 encoding="utf-8",
             )
-            r3 = subprocess.run([sys.executable, "-c", py_src, str(cfg)], capture_output=True, text=True)
+            r3 = subprocess.run([sys.executable, str(CFG_PATH), "disable-internal", str(cfg)], capture_output=True, text=True)
             self.assertEqual(r3.returncode, 10, r3.stderr)
             out3 = cfg.read_text(encoding="utf-8")
-            self.assertIn("  front_door:\n    enabled: true\n", out3)
+            self.assertIn("  driveway:\n    enabled: true\n", out3)
+            self.assertIn("  side_yard:\n    enabled: true\n", out3)
+            self.assertIn("  porch:\n    enabled: true\n", out3)
             self.assertIn("  pixel_cam:\n    enabled: false\n    ffmpeg:\n", out3)
+            self.assertIn("  yard:\n    enabled: false\n", out3)
 
-            # 3. Existing config where user already removed pixel_cam -> no-op (rc=0)
+            # 3. Existing config where user already removed internal cameras -> no-op (rc=0)
             custom_only = "cameras:\n  front_door:\n    enabled: true\n"
             cfg.write_text(custom_only, encoding="utf-8")
-            r4 = subprocess.run([sys.executable, "-c", py_src, str(cfg)], capture_output=True, text=True)
+            r4 = subprocess.run([sys.executable, str(CFG_PATH), "disable-internal", str(cfg)], capture_output=True, text=True)
             self.assertEqual(r4.returncode, 0, r4.stderr)
             self.assertEqual(cfg.read_text(encoding="utf-8"), custom_only)
 
-            # 4. Inline flow mapping for pixel_cam -> fails non-zero before stopping publisher
-            inline_cfg = "cameras:\n  pixel_cam: {enabled: true}\n"
-            cfg.write_text(inline_cfg, encoding="utf-8")
-            r5 = subprocess.run([sys.executable, "-c", py_src, str(cfg)], capture_output=True, text=True)
-            self.assertEqual(r5.returncode, 2)
-            self.assertEqual(cfg.read_text(encoding="utf-8"), inline_cfg)
+            # 4. check-cameras validates presence, enabled state, loopback RTSP routing, and publish-only go2rtc slot
+            cfg.write_text(rendered, encoding="utf-8")
+            self.assertEqual(cfg_mod.verify_cameras_ready_in_yaml(cfg, ["pixel_ultrawide", "pixel_telephoto"]), [])
+            # Missing cameras rejected
+            missing_issues = cfg_mod.verify_cameras_ready_in_yaml(cfg, ["pixel_rear", "pixel_front"])
+            self.assertEqual(len(missing_issues), 2)
+            # Disabled cameras after disable-internal MUST be rejected by check-cameras
+            r_dis = subprocess.run([sys.executable, str(CFG_PATH), "disable-internal", str(cfg)], capture_output=True, text=True)
+            self.assertEqual(r_dis.returncode, 10)
+            r_chk_dis = subprocess.run(
+                [sys.executable, str(CFG_PATH), "check-cameras", "--cameras", "ultrawide,telephoto", str(cfg)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r_chk_dis.returncode, 2)
+            self.assertIn("is disabled", r_chk_dis.stderr)
+            # External go2rtc source collision rejected by check-cameras
+            cfg.write_text(
+                "go2rtc:\n  streams:\n    pixel_front: rtsp://external.example.invalid/live\n"
+                "cameras:\n  pixel_front:\n    enabled: true\n    ffmpeg:\n      inputs:\n"
+                "        - path: rtsp://127.0.0.1:8554/pixel_front\n",
+                encoding="utf-8",
+            )
+            ext_issues = cfg_mod.verify_cameras_ready_in_yaml(cfg, ["pixel_front"])
+            self.assertTrue(any("external source" in s for s in ext_issues))
+            # Loopback URL appearing only under live.streams (NOT ffmpeg.inputs[].path) must be rejected
+            cfg.write_text(
+                'go2rtc:\n  streams:\n    pixel_rear: ""\n'
+                "cameras:\n  pixel_rear:\n    enabled: true\n"
+                "    ffmpeg:\n      inputs:\n        - path: rtsp://external.example.invalid/live\n"
+                "    live:\n      streams:\n        main: rtsp://127.0.0.1:8554/pixel_rear\n",
+                encoding="utf-8",
+            )
+            r_live_only = subprocess.run(
+                [sys.executable, str(CFG_PATH), "check-cameras", "--cameras", "rear", str(cfg)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r_live_only.returncode, 2)
+            self.assertIn("ffmpeg.inputs", r_live_only.stderr)
+            # Valid indentless YAML sequences under ffmpeg.inputs and roles must work for check-cameras
+            cfg.write_text(
+                'go2rtc:\n  streams:\n    pixel_rear: ""\n'
+                "cameras:\n  pixel_rear:\n    enabled: true\n"
+                "    ffmpeg:\n      inputs:\n"
+                "      - roles:\n"
+                "        - detect\n"
+                "        path: rtsp://127.0.0.1:8554/pixel_rear\n",
+                encoding="utf-8",
+            )
+            r_indentless_in = subprocess.run(
+                [sys.executable, str(CFG_PATH), "check-cameras", "--cameras", "rear", str(cfg)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r_indentless_in.returncode, 0, r_indentless_in.stderr)
+            # Unquoted key without space after ':' (`- path:rtsp://...`) is a YAML string, NOT a mapping
+            cfg.write_text(
+                'go2rtc:\n  streams:\n    pixel_rear: ""\n'
+                "cameras:\n  pixel_rear:\n    enabled: true\n"
+                "    ffmpeg:\n      inputs:\n"
+                "        - path:rtsp://127.0.0.1:8554/pixel_rear\n",
+                encoding="utf-8",
+            )
+            r_no_space_colon = subprocess.run(
+                [sys.executable, str(CFG_PATH), "check-cameras", "--cameras", "rear", str(cfg)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r_no_space_colon.returncode, 2)
+            # External camera reusing reserved name `pixel_rear` with indentless go2rtc source must be preserved
+            cfg.write_text(
+                "go2rtc:\n  streams:\n    pixel_rear:\n    - rtsp://external.example.invalid/live\n"
+                "cameras:\n  pixel_rear:\n    enabled: true\n"
+                "    ffmpeg:\n      inputs:\n        - path: rtsp://127.0.0.1:8554/pixel_rear\n"
+                "...\n",
+                encoding="utf-8",
+            )
+            r_ext_reserved = subprocess.run(
+                [sys.executable, str(CFG_PATH), "disable-internal", str(cfg)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r_ext_reserved.returncode, 0, r_ext_reserved.stderr)
+            self.assertIn("enabled: true", cfg.read_text(encoding="utf-8"))
+            # Unrelated external go2rtc stream with same name must NOT exempt camera whose input points elsewhere
+            cfg.write_text(
+                "go2rtc:\n  streams:\n    pixel_rear:\n    - rtsp://external.example.invalid/live\n"
+                "cameras:\n  pixel_rear:\n    enabled: true\n"
+                "    ffmpeg:\n      inputs:\n        - path: rtsp://127.0.0.1:8554/pixel_front\n",
+                encoding="utf-8",
+            )
+            r_ext_mismatch = subprocess.run(
+                [sys.executable, str(CFG_PATH), "disable-internal", str(cfg)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r_ext_mismatch.returncode, 10, r_ext_mismatch.stderr)
+            self.assertIn("enabled: false", cfg.read_text(encoding="utf-8"))
+            # Valid YAML document ending with `...` after final `cameras:` block works for both commands
+            cfg.write_text(
+                'go2rtc:\n  streams:\n    pixel_rear: ""\n'
+                "cameras:\n  pixel_rear:\n    enabled: true\n"
+                "    ffmpeg:\n      inputs:\n        - path: rtsp://127.0.0.1:8554/pixel_rear\n"
+                "...\n",
+                encoding="utf-8",
+            )
+            r_doc_end_chk = subprocess.run(
+                [sys.executable, str(CFG_PATH), "check-cameras", "--cameras", "rear", str(cfg)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r_doc_end_chk.returncode, 0, r_doc_end_chk.stderr)
+            r_doc_end_dis = subprocess.run(
+                [sys.executable, str(CFG_PATH), "disable-internal", str(cfg)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r_doc_end_dis.returncode, 10, r_doc_end_dis.stderr)
+            self.assertIn("enabled: false", cfg.read_text(encoding="utf-8"))
 
             # 5. Quoted YAML keys ("cameras", "pixel_cam", "enabled" / single-quoted) disabled in place without duplicate keys
             for q_cfg in (
@@ -312,7 +494,7 @@ class TestTpuZmqBridge(unittest.TestCase):
                 "'cameras':\n  'pixel_cam':\n    'enabled': True\n",
             ):
                 cfg.write_text(q_cfg, encoding="utf-8")
-                rq = subprocess.run([sys.executable, "-c", py_src, str(cfg)], capture_output=True, text=True)
+                rq = subprocess.run([sys.executable, str(CFG_PATH), "disable-internal", str(cfg)], capture_output=True, text=True)
                 self.assertEqual(rq.returncode, 10, rq.stderr)
                 out_q = cfg.read_text(encoding="utf-8")
                 self.assertIn("    enabled: false", out_q)
@@ -321,13 +503,17 @@ class TestTpuZmqBridge(unittest.TestCase):
                     self.assertIn("# keep comment", out_q)
                 self.assertNotIn('"enabled": true', out_q)
                 self.assertNotIn("'enabled': True", out_q)
-                # Idempotent second run
-                rq2 = subprocess.run([sys.executable, "-c", py_src, str(cfg)], capture_output=True, text=True)
+                rq2 = subprocess.run([sys.executable, str(CFG_PATH), "disable-internal", str(cfg)], capture_output=True, text=True)
                 self.assertEqual(rq2.returncode, 0, rq2.stderr)
 
-            # 6. Non-block root JSON, complex YAML key, multiline/block-scalar, or invalid/unmatched-quote enabled: fails closed
+            # 6. Inline flow, root JSON, escaped/complex YAML keys, multiline/block-scalar, duplicate keys, or bad quotes fail closed
             for unsupported in (
+                "cameras:\n  pixel_cam: {enabled: true}\n",
                 '{"cameras": {"pixel_cam": {"enabled": true}}}\n',
+                '"camer\\x61s":\n  pixel_cam:\n    enabled: true\n',
+                'cameras:\n  "pix\\x65l_cam":\n    enabled: true\n',
+                'cameras:\n  pixel_cam:\n    "en\\x61bled": true\n',
+                'cameras:\n  pixel_cam:\n    enabled: true\n  porch:\n    "en\\x61bled": true\n',
                 "cameras:\n  ? pixel_cam\n  : {enabled: true}\n",
                 "cameras:\n  pixel_cam:\n    enabled: |-\n      true\n",
                 "cameras:\n  pixel_cam:\n    enabled: >\n      true\n",
@@ -335,16 +521,22 @@ class TestTpuZmqBridge(unittest.TestCase):
                 'cameras:\n  pixel_cam:\n    enabled: "true # still inside the quotes"\n',
                 'cameras:\n  pixel_cam:\n    enabled: "true\n',
                 'cameras:\n  pixel_cam:\n    enabled: \'true"\n',
+                "cameras:\n  pixel_cam:\n    enabled: true\n    enabled: false\n",
+                "cameras:\n  pixel_cam:\n    enabled: true\n  pixel_cam:\n    enabled: false\n",
+                "go2rtc:\n  streams:\n    porch: \"\"\n    porch: rtsp://cam.example.invalid/live\ncameras:\n  porch:\n    enabled: true\n",
+                "go2rtc:\n  streams:\n    porch: \"\"\n    - rtsp://cam.example.invalid/live\ncameras:\n  porch:\n    enabled: true\n",
+                "cameras:\n  pixel_cam:\n    enabled: true\n    ffmpeg:\n      inputs:\n        - path:\n            rtsp://127.0.0.1:8554/pixel_cam\n",
+                "cameras:\n  pixel_cam:\n    enabled: true\ncameras:\n  other:\n    enabled: true\n",
             ):
                 cfg.write_text(unsupported, encoding="utf-8")
-                ru = subprocess.run([sys.executable, "-c", py_src, str(cfg)], capture_output=True, text=True)
-                self.assertEqual(ru.returncode, 2)
+                ru = subprocess.run([sys.executable, str(CFG_PATH), "disable-internal", str(cfg)], capture_output=True, text=True)
+                self.assertEqual(ru.returncode, 2, f"expected rc=2 for {unsupported!r}, got {ru.returncode}")
                 self.assertEqual(cfg.read_text(encoding="utf-8"), unsupported)
 
-            # 7. Verify setup.sh's actual bash control flow aborts with rc=2 before any service stop
+            # 7. Verify setup.sh's actual bash control flow aborts with rc=2 before any service stop and rejects multi-cam --camera
             if os.name == "posix":
-                block_start = setup_text.index('if [[ "${ENABLE_CAMERA}" == "0" ]]; then\n')
-                block_end = setup_text.index("\necho \"=== Preparing Tensor Edge TPU", block_start)
+                block_start = setup_text.index('if [[ "${FORCE_CONFIG}" == "0" && -f "${CONFIG_PATH}" ]]; then\n')
+                block_end = setup_text.index("\nfor req in /usr/local/bin/headless-tpu.py", block_start)
                 reconcile_bash = setup_text[block_start:block_end]
                 stop_block_start = setup_text.index("else\n  systemctl disable --now headless-frigate-camera.service")
                 self.assertLess(block_start, stop_block_start)
@@ -357,8 +549,10 @@ class TestTpuZmqBridge(unittest.TestCase):
                 marker_file = pathlib.Path(td) / "service_stopped"
                 harness = (
                     "set -euo pipefail\n"
+                    f"SCRIPT_DIR={REPO_ROOT / 'examples' / 'frigate'}\n"
+                    "FORCE_CONFIG=0\n"
                     "ENABLE_CAMERA=0\n"
-                    f"STATE_DIR={state_dir}\n"
+                    f"CONFIG_PATH={cfg_file}\n"
                     "systemctl() { touch " + str(marker_file) + "; }\n"
                     + reconcile_bash
                     + "\nsystemctl disable --now headless-frigate-camera.service\n"
@@ -367,6 +561,23 @@ class TestTpuZmqBridge(unittest.TestCase):
                 self.assertEqual(rb.returncode, 2, rb.stderr)
                 self.assertEqual(cfg_file.read_text(encoding="utf-8"), block_scalar_cfg)
                 self.assertFalse(marker_file.exists())
+
+                # Verify --camera rejects a two-camera list via actual setup.sh arg parsing (with stubbed id=0)
+                fake_bin = pathlib.Path(td) / "bin"
+                fake_bin.mkdir()
+                fake_id = fake_bin / "id"
+                fake_id.write_text("#!/bin/sh\necho 0\n", encoding="utf-8")
+                os.chmod(fake_id, 0o755)
+                env_fake = dict(os.environ)
+                env_fake["PATH"] = f"{fake_bin}:{env_fake.get('PATH', '')}"
+                r_single = subprocess.run(
+                    ["bash", str(setup_path), "--camera", "rear,front"],
+                    env=env_fake,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(r_single.returncode, 2)
+                self.assertIn("single camera only", r_single.stderr)
 
 
 class TestCameraMfcPublisher(unittest.TestCase):
@@ -383,17 +594,18 @@ class TestCameraMfcPublisher(unittest.TestCase):
             camera_cli=pathlib.Path("/usr/local/bin/headless-camera.py"),
             mfc_cli=pathlib.Path("/usr/local/bin/headless-mfc-encode.py"),
             ffmpeg_bin="/usr/bin/ffmpeg",
-            camera_id=1,
+            camera_id="0.3",
             width=1280,
             height=720,
             fps=15,
             bitrate=2_000_000,
             gop=30,
             warmup=15,
-            rtsp_url="rtsp://127.0.0.1:8554/pixel_cam",
+            rtsp_url="rtsp://127.0.0.1:8554/pixel_ultrawide",
         )
         self.assertIn("stream", cam_cmd)
         self.assertIn("--camera", cam_cmd)
+        self.assertIn("0.3", cam_cmd)
         self.assertIn("--raw-nv12", mfc_cmd)
         self.assertIn("-o", mfc_cmd)
         self.assertEqual(mfc_cmd[-1], "-")
@@ -401,7 +613,7 @@ class TestCameraMfcPublisher(unittest.TestCase):
         self.assertIn("copy", ff_cmd)
         self.assertIn("-use_wallclock_as_timestamps", ff_cmd)
         self.assertTrue(any("setts=" in arg for arg in ff_cmd))
-        self.assertEqual(ff_cmd[-1], "rtsp://127.0.0.1:8554/pixel_cam")
+        self.assertEqual(ff_cmd[-1], "rtsp://127.0.0.1:8554/pixel_ultrawide")
 
         with self.assertRaises(ValueError):
             pub_mod.build_pipeline_commands(
@@ -417,6 +629,67 @@ class TestCameraMfcPublisher(unittest.TestCase):
                 warmup=15,
                 rtsp_url="rtsp://127.0.0.1:8554/pixel_cam",
             )
+
+    def test_multi_stream_targets_and_command_builder(self) -> None:
+        t0 = pub_mod.parse_stream_target("0.3=rtsp://127.0.0.1:8554/pixel_ultrawide")
+        t1 = pub_mod.parse_stream_target("0.4=rtsp://127.0.0.1:8554/pixel_telephoto")
+        self.assertEqual(pub_mod.validate_stream_targets([t0, t1]), [t0, t1])
+        self.assertEqual(
+            pub_mod.validate_stream_targets(
+                [("0", "rtsp://127.0.0.1:8554/pixel_rear"), ("1", "rtsp://127.0.0.1:8554/pixel_front")]
+            ),
+            [("0", "rtsp://127.0.0.1:8554/pixel_rear"), ("1", "rtsp://127.0.0.1:8554/pixel_front")],
+        )
+        # Reject unsupported topologies, duplicates, and >2 streams
+        for bad in (
+            [],
+            [t0, t0],
+            [("0.3", "rtsp://127.0.0.1:8554/same"), ("0.4", "rtsp://127.0.0.1:8554/same")],
+            [("0", "rtsp://127.0.0.1:8554/a"), ("0.3", "rtsp://127.0.0.1:8554/b")],
+            [("0.3", "rtsp://127.0.0.1:8554/a"), ("1", "rtsp://127.0.0.1:8554/b")],
+            [
+                ("0.2", "rtsp://127.0.0.1:8554/a"),
+                ("0.3", "rtsp://127.0.0.1:8554/b"),
+                ("0.4", "rtsp://127.0.0.1:8554/c"),
+            ],
+        ):
+            with self.assertRaises(ValueError):
+                pub_mod.validate_stream_targets(bad)
+
+        cam_cmd, pairs = pub_mod.build_multi_pipeline_commands(
+            camera_cli=pathlib.Path("/usr/local/bin/headless-camera.py"),
+            mfc_cli=pathlib.Path("/usr/local/bin/headless-mfc-encode.py"),
+            ffmpeg_bin="/usr/bin/ffmpeg",
+            streams_with_fds=[
+                ("0.3", 5, "rtsp://127.0.0.1:8554/pixel_ultrawide"),
+                ("0.4", 7, "rtsp://127.0.0.1:8554/pixel_telephoto"),
+            ],
+            width=1280,
+            height=720,
+            fps=15,
+            bitrate=2_000_000,
+            gop=30,
+            warmup=15,
+        )
+        self.assertIn("stream-multi", cam_cmd)
+        self.assertIn("0.3:5", cam_cmd)
+        self.assertIn("0.4:7", cam_cmd)
+        self.assertEqual(len(pairs), 2)
+        self.assertEqual(pairs[0][1][-1], "rtsp://127.0.0.1:8554/pixel_ultrawide")
+        self.assertEqual(pairs[1][1][-1], "rtsp://127.0.0.1:8554/pixel_telephoto")
+
+        args_multi = pub_mod.build_parser().parse_args(
+            [
+                "--stream", "0.3=rtsp://127.0.0.1:8554/pixel_ultrawide",
+                "--stream", "0.4=rtsp://127.0.0.1:8554/pixel_telephoto",
+            ]
+        )
+        self.assertEqual(pub_mod.resolve_cli_targets(args_multi), [t0, t1])
+        args_conflict = pub_mod.build_parser().parse_args(
+            ["--camera", "0", "--stream", "0.3=rtsp://127.0.0.1:8554/pixel_ultrawide"]
+        )
+        with self.assertRaises(ValueError):
+            pub_mod.resolve_cli_targets(args_conflict)
 
 
 if __name__ == "__main__":
