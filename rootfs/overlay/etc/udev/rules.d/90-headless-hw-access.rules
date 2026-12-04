@@ -1,0 +1,8 @@
+# Hardware accelerator device permissions for headless-phone (Pixel 6 / 6 Pro)
+#
+# - /dev/kvm: allow users in the `kvm` group to run ARM64 hardware-virtualized VMs.
+# - /dev/video8..11: Exynos MFC DRM-secure codec nodes; keep root-only (0600) so
+#   regular `video`-group tools never accidentally probe secure nodes before /dev/video6..7.
+
+KERNEL=="kvm", SUBSYSTEM=="misc", GROUP="kvm", MODE="0660"
+SUBSYSTEM=="video4linux", DRIVERS=="s5p-mfc", ATTR{name}=="*-secure*", OWNER="root", GROUP="root", MODE="0600"

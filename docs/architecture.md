@@ -206,16 +206,18 @@ First-boot usability is a hard requirement: a user must be able to flash an imag
 
 ---
 
-### 7. Wishlist Hardware Roadmap (Post-MVP)
+### 7. Hardware Subsystems & Zero-Blob Bionic Architecture
 
-All kernel drivers below are compiled in GrapheneOS 6.1's `raviole` build. Each subsystem starts with a single discovery/probe test before committing to an Android container:
+All Pixel 6 Pro (`raven`) hardware subsystems are accessible directly on vanilla Debian 13 arm64 without Android `init`, `servicemanager`, or redistributing proprietary binaries. Subsystems fall into two clean tiers:
 
-| Hardware | Kernel Driver(s) | Discovery Test & User-Space Path |
-|---|---|---|
-| **Cameras** | `lwis.ko` | Confirm `/dev/lwis-*` + sensor power/clocks; user-space needs Android camera HALs, matching firmware, vendor/ODM libs, HAL manifests, and `libhybris` + minimal Android vendor container (Droidian/Halium model). Keeping Debian (`glibc`) + intact stock `vendor` partition enables this cleanly. |
-| **Tensor Edge TPU (NPU)** | `abrolhos.ko` | Confirm `/dev/abrolhos` + firmware load (`edgetpu-rio`/`google-edgetpu` firmware in `/vendor/firmware`); user-space is Google's proprietary Pixel Tensor/DarwiNN/NNAPI vendor runtime (not Coral's `libedgetpu`), realistically via the same Android vendor container / bionic shim. |
-| **Always-On Context Sensors (IMU, baro, mic)** | `aoc_core.ko`, `aoc_char_dev.ko` | Confirm `/vendor/firmware/aoc.bin` boots AoC and `/dev/acd-*` / `/dev/aoc*` nodes appear; expose via `libhybris` or a lightweight character-device bridge. |
-| **Novel sensors (direct Linux)** | `dw3000.ko` (UWB / IEEE 802.15.4), `stmvl53l1.ko` (laser ToF), `odpm-whi.ko` (power rails), `exynos_mfc.ko` + `bigwave.ko` (V4L2 HW video codecs), `gsc-spi.ko` (Titan M2) | Accessible directly from Linux without Android HALs (test sysfs / `/dev/video*` / `wpan` nodes individually). |
+1. **Pure Linux kernel interfaces (zero Android libraries):**
+   - **Exynos MFC (`/dev/video6` decode, `/dev/video7` encode) & SMFC JPEG (`/dev/video12`):** Direct V4L2 M2M (`DMA-BUF` on MFC, `USERPTR` on SMFC) loading `/vendor/firmware/mfc_fw.bin`.
+   - **Stereo Audio (`google,aoc-snd-card`) & Haptics (`CS40L25A`):** Deferred module loading (`aoc_channel_dev`, `aoc_char_dev`, `aoc_control_dev`, `haptics_cs40l2x`, `snd_soc_cs40l2x`, `aoc_alsa_dev`) after `/vendor` mounts enables ALSA MMAP playback/capture on dual `CS35L41` speakers + 3× MEMS mics and precision LRA haptics.
+   - **Wireless Radios:** `bcmdhd4389` Wi-Fi 6E (`nl80211`), `BCM4389C1` Bluetooth 5.2 (`/dev/ttySAC16` FastDownload `BCM.hcd` → native `hci0`), `ST21NFC` bare-metal NCI 2.0 (`/dev/st21nfc`), and Qorvo `DW3000` 8 GHz UWB (`wpan0` 6LoWPAN + `mcps802154_region_fira`).
+   - **Optics, Power & Platform:** ST `VL53L3` laser ToF (`stmvl53l1` → `/dev/ispolin_ranging1` + `/dev/input/event*`), TI `LM3644TT` dual-LED torch (`/dev/lwis-flash-lm3644` LWIS ioctl), Renesas `P9412` Qi RX/TX (`p9221`), 16-rail `s2mpg10/11-odpm` power meters, `/dev/kvm` EL2 virtualization, `/dev/hwrng`, and `gpio_keys` physical buttons.
+2. **Ephemeral read-only bionic runtime (zero Android init / zero blob redistribution):**
+   - Subsystems with proprietary vendor userspace libraries (**Edge TPU** `tools/tpu/`, **Camera ISP** `tools/camera/`, **Mali-G78 MP20 OpenCL 3.0** `tools/gpu/`, **AoC Context Hub 38 Sensors** `tools/sensors/`, and **BCM47765 L1+L5 GNSS** `tools/gnss/`) extract only `linker64`, `libc.so`, `libm.so`, `libdl.so` (from `com.android.runtime.apex`) plus ~490 KiB–1.2 MiB of read-only `/system/lib64/*.so` libraries directly from the device's own `super` partition into `/run/headless-{tpu,camera,bionic}` at runtime, then immediately tear down all temporary DM/loop mounts. Tiny pure-C freestanding shims compiled from open source in `tools/` replace Binder/wakelock/RIL/metrics calls so vendor HALs execute natively under Debian.
+   - **Critical AoC module ordering:** `aoc_channel_dev` **must** load before `aoc_char_dev` (enforced in `devices/{raven,oriole}/device.env`) so `com.google.usf` binds to the `aoc_chan` channel-multiplexer driver (`AOCC_CMD_OPEN_CHANNEL`) rather than the catch-all `aoc_char` driver.
 
 ---
 

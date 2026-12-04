@@ -37,6 +37,9 @@ ROOTFS_OUT="${OUT_DIR}/rootfs"
 STAGE_DIR=""
 TPU_STAGE=""
 CAMERA_STAGE=""
+GPU_STAGE=""
+SENSORS_STAGE=""
+GNSS_STAGE=""
 ROOTFS_SIZE="${ROOTFS_SIZE:-2048M}"
 BOOTSTRAP_MODE="${BOOTSTRAP_MODE:-auto}"
 DEFAULT_USER="${DEFAULT_USER:-pixel}"
@@ -44,6 +47,9 @@ DEFAULT_PASS="${DEFAULT_PASS:-headless}"
 INSTALL_DOCKER="${INSTALL_DOCKER:-1}"
 BUILD_TPU_RUNTIME="${BUILD_TPU_RUNTIME:-1}"
 BUILD_CAMERA_RUNTIME="${BUILD_CAMERA_RUNTIME:-1}"
+BUILD_GPU_RUNTIME="${BUILD_GPU_RUNTIME:-1}"
+BUILD_SENSORS_RUNTIME="${BUILD_SENSORS_RUNTIME:-1}"
+BUILD_GNSS_RUNTIME="${BUILD_GNSS_RUNTIME:-1}"
 
 if [[ "${BOOTSTRAP_MODE}" == "auto" ]]; then
   if [[ "$(id -u)" -eq 0 ]]; then
@@ -85,7 +91,7 @@ mkdir -p "${ROOTFS_OUT}"
 STAGE_DIR="$(mktemp -d "/tmp/headless-rootfs-${DEVICE}-XXXXXX")"
 TMP_RAW_IMG="${ROOTFS_OUT}/.rootfs-${DEVICE}.ext4.tmp"
 TMP_DOCKER_KEY=""
-trap 'rm -rf "${STAGE_DIR}" "${TPU_STAGE}" "${CAMERA_STAGE}" "${TMP_RAW_IMG}" "${TMP_DOCKER_KEY}"' EXIT
+trap 'rm -rf "${STAGE_DIR}" "${TPU_STAGE}" "${CAMERA_STAGE}" "${GPU_STAGE}" "${SENSORS_STAGE}" "${GNSS_STAGE}" "${TMP_RAW_IMG}" "${TMP_DOCKER_KEY}"' EXIT
 
 # Note: Debian trixie ships systemd-networkd inside systemd, and netplan.io renders
 # cloud-init v2 network-config (static IP + Wi-Fi) cleanly to networkd + wpa_supplicant.
@@ -117,6 +123,8 @@ PACKAGES=(
   wpasupplicant
   iw
   rfkill
+  alsa-utils
+  wpan-tools
   firmware-realtek
   python3
   python3-yaml
@@ -132,7 +140,10 @@ DOCKER_HOOKS=()
 MODPROBE_HOOKS=()
 TPU_HOOKS=()
 CAMERA_HOOKS=()
-USER_GROUPS="sudo,dialout,plugdev"
+GPU_HOOKS=()
+SENSORS_HOOKS=()
+GNSS_HOOKS=()
+USER_GROUPS="sudo,dialout,plugdev,kvm,audio,video"
 ENABLE_SERVICES="systemd-networkd.service systemd-resolved.service ssh.service avahi-daemon.service headless-firstboot.service headless-mount-vendor.service headless-mark-boot-ok.service headless-usb-role.service headless-charge-limit.service"
 
 if [[ -n "${VENDOR_BLACKLIST_MODULES:-}" || -n "${VENDOR_MODPROBE_OPTIONS:-}" ]]; then
@@ -199,6 +210,39 @@ if [[ "${BUILD_CAMERA_RUNTIME}" == "1" ]]; then
   )
 fi
 
+if [[ "${BUILD_GPU_RUNTIME}" == "1" ]]; then
+  # Build pure-bionic arm64 Mali-G78 MP20 OpenCL 3.0 worker from tools/gpu/ (zero Android blobs).
+  GPU_STAGE="$(mktemp -d /tmp/headless-gpu-build-XXXXXX)"
+  chmod 0755 "${GPU_STAGE}"
+  bash "${REPO_ROOT}/tools/gpu/build.sh" "${GPU_STAGE}"
+  chmod 0755 "${GPU_STAGE}"
+  GPU_HOOKS+=(
+    --customize-hook="install -d -m 0755 \"\$1/usr/local/lib/headless-gpu\" && install -m 0755 '${GPU_STAGE}/headless-gpu-worker' \"\$1/usr/local/lib/headless-gpu/headless-gpu-worker\""
+  )
+fi
+
+if [[ "${BUILD_SENSORS_RUNTIME}" == "1" ]]; then
+  # Build pure-bionic arm64 AoC Context Hub USF sensor worker + shim from tools/sensors/ (zero Android blobs).
+  SENSORS_STAGE="$(mktemp -d /tmp/headless-sensors-build-XXXXXX)"
+  chmod 0755 "${SENSORS_STAGE}"
+  bash "${REPO_ROOT}/tools/sensors/build.sh" "${SENSORS_STAGE}"
+  chmod 0755 "${SENSORS_STAGE}" "${SENSORS_STAGE}/shim"
+  SENSORS_HOOKS+=(
+    --customize-hook="install -d -m 0755 \"\$1/usr/local/lib/headless-sensors/shim\" && install -m 0755 '${SENSORS_STAGE}/headless-sensors-worker' \"\$1/usr/local/lib/headless-sensors/headless-sensors-worker\" && install -m 0755 '${SENSORS_STAGE}/shim/libheadless_nobinder.so' \"\$1/usr/local/lib/headless-sensors/shim/libheadless_nobinder.so\""
+  )
+fi
+
+if [[ "${BUILD_GNSS_RUNTIME}" == "1" ]]; then
+  # Build pure-bionic arm64 Broadcom BCM47765 GNSS standalone shims from tools/gnss/ (zero Android blobs).
+  GNSS_STAGE="$(mktemp -d /tmp/headless-gnss-build-XXXXXX)"
+  chmod 0755 "${GNSS_STAGE}"
+  bash "${REPO_ROOT}/tools/gnss/build.sh" "${GNSS_STAGE}"
+  chmod 0755 "${GNSS_STAGE}" "${GNSS_STAGE}/shim"
+  GNSS_HOOKS+=(
+    --customize-hook="install -d -m 0755 \"\$1/usr/local/lib/headless-gnss/shim\" && install -m 0755 '${GNSS_STAGE}/shim/libheadless_gnss_stubs.so' \"\$1/usr/local/lib/headless-gnss/shim/libheadless_gnss_stubs.so\" && install -m 0755 '${GNSS_STAGE}/shim/libcom.android.tethering.connectivity_native.so' \"\$1/usr/local/lib/headless-gnss/shim/libcom.android.tethering.connectivity_native.so\""
+  )
+fi
+
 PKG_CSV="$(IFS=,; echo "${PACKAGES[*]}")"
 
 echo "=== Bootstrapping Debian ${DEBIAN_SUITE} (arm64, mode=${BOOTSTRAP_MODE}, docker=${INSTALL_DOCKER}) for ${DEVICE} ==="
@@ -212,11 +256,11 @@ mmdebstrap \
   --customize-hook="mkdir -p \"\$1/etc/headless-phone\" && printf '%s\n' '${DEVICE}' > \"\$1/etc/headless-phone/device\" && printf 'BOOTCTRL_BACKEND=%s\nBOOT_DEVICE=%s\nBOOTCTRL_ALLOW_BOOTLOADERS=%s\n' '${BOOTCTRL_BACKEND:-none}' '${BOOT_DEVICE:-}' '${BOOTCTRL_ALLOW_BOOTLOADERS:-}' > \"\$1/etc/headless-phone/bootctrl.conf\" && printf 'WIFI_MODULE=%s\nVENDOR_MODULES=%s\n' '${WIFI_MODULE:-}' '${VENDOR_MODULES:-}' > \"\$1/etc/headless-phone/vendor.conf\"" \
   --customize-hook="printf '%s\n' 'headless-phone' > \"\$1/etc/hostname\"" \
   --customize-hook="tar --keep-directory-symlink --zstd -xf '${MODULES_TAR}' -C \"\$1\"" \
-  --customize-hook="chroot \"\$1\" sh -c 'getent group plugdev >/dev/null || groupadd -r plugdev; useradd -m -s /bin/bash -G ${USER_GROUPS} \"${DEFAULT_USER}\"'" \
+  --customize-hook="chroot \"\$1\" sh -c 'for g in plugdev kvm audio video; do getent group \"\$g\" >/dev/null || groupadd -r \"\$g\"; done; useradd -m -s /bin/bash -G ${USER_GROUPS} \"${DEFAULT_USER}\"'" \
   --customize-hook="printf '%s:%s\n' '${DEFAULT_USER}' '${DEFAULT_PASS}' | chroot \"\$1\" chpasswd" \
   --customize-hook="printf '%s ALL=(ALL) NOPASSWD:ALL\n' '${DEFAULT_USER}' > \"\$1/etc/sudoers.d/90-headless-phone\" && chmod 0440 \"\$1/etc/sudoers.d/90-headless-phone\"" \
   --customize-hook="chroot \"\$1\" passwd -l root" \
-  --customize-hook="chmod 0755 \"\$1/usr/local/bin/headless-camera.py\" \"\$1/usr/local/bin/headless-mfc-encode.py\" \"\$1/usr/local/bin/headless-tpu.py\" \"\$1/usr/local/sbin/headless-firstboot.sh\" \"\$1/usr/local/sbin/headless-mark-boot-ok.py\" \"\$1/usr/local/sbin/headless-mount-vendor.py\" \"\$1/usr/local/sbin/headless-display-off.py\" \"\$1/usr/local/sbin/headless-power-metrics.py\" \"\$1/usr/local/sbin/headless-usb-role.sh\" \"\$1/usr/local/sbin/headless-charge-limit.sh\"" \
+  --customize-hook="chmod 0644 \"\$1/usr/local/lib/headless_bionic.py\" && chmod 0755 \"\$1/usr/local/bin/\"headless-*.py \"\$1/usr/local/sbin/headless-firstboot.sh\" \"\$1/usr/local/sbin/headless-mark-boot-ok.py\" \"\$1/usr/local/sbin/headless-mount-vendor.py\" \"\$1/usr/local/sbin/headless-display-off.py\" \"\$1/usr/local/sbin/headless-power-metrics.py\" \"\$1/usr/local/sbin/headless-usb-role.sh\" \"\$1/usr/local/sbin/headless-charge-limit.sh\"" \
   --customize-hook="rm -f \"\$1/etc/ssh/ssh_host_\"*_key \"\$1/etc/ssh/ssh_host_\"*_key.pub" \
   --customize-hook="rm -f \"\$1/etc/machine-id\" \"\$1/var/lib/dbus/machine-id\" && : > \"\$1/etc/machine-id\"" \
   --customize-hook="install -d -m 0700 -o 0 -g 0 \"\$1/var/lib/cloud/seed/nocloud\"" \
@@ -228,6 +272,9 @@ mmdebstrap \
   "${DOCKER_HOOKS[@]}" \
   "${TPU_HOOKS[@]}" \
   "${CAMERA_HOOKS[@]}" \
+  "${GPU_HOOKS[@]}" \
+  "${SENSORS_HOOKS[@]}" \
+  "${GNSS_HOOKS[@]}" \
   --customize-hook="test -L \"\$1/lib\" && chroot \"\$1\" test -e /lib/ld-linux-aarch64.so.1 && chroot \"\$1\" sh -c 'ls /lib/modules/*/modules.dep >/dev/null'" \
   --customize-hook="test ! -s \"\$1/etc/machine-id\"" \
   --customize-hook="test \"\$(readlink \"\$1/etc/resolv.conf\")\" = /run/systemd/resolve/stub-resolv.conf" \

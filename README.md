@@ -13,7 +13,7 @@ Turn cracked-screen or retired Pixel phones into silent, low-power Linux servers
 - **936 Mbps wired Gigabit Ethernet** over USB-C docks (`r8152`, USB 3.0 hubs, simultaneous PD power sink) and **Wi-Fi 6** (`bcmdhd4389` over standard `nl80211` / `wpa_supplicant`)
 - **First-class Docker** — `docker-ce`, `containerd`, `buildx`, and `compose` on cgroups v2, OverlayFS, and `iptables-nft`
 - **Zero proprietary Android blobs redistributed** — stock `/vendor` firmware and bionic runtime libraries remain on the device's own `super` partition and are accessed strictly read-only (`dm-linear` with AOSP `liblp` SHA-256 verification) at runtime (the Debian rootfs includes Debian's redistributable `non-free-firmware` `firmware-realtek` package for USB-C Ethernet NICs)
-- **Hardware extras on pure Linux** — 16-rail `s2mpg10/11-odpm` power telemetry (`headless-power-metrics.py` + Prometheus export), **4K hardware H.264/HEVC/VP8/VP9 video encoding** (`headless-mfc-encode.py`, up to 84.8 FPS 4K HEVC at 0.67 W SoC), **internal camera ISP capture** (`headless-camera.py`, rear 50 MP GN1 & front 11 MP IMX663 NV12 streaming/snapshots with zero Android init), **Google Tensor Edge TPU inference** (`headless-tpu.py`, Binder-free on-device TFLite compiler + DarwiNN runtime running SSD MobileDet COCO at 1.24 ms TPU / 3.3 ms persistent pipe = ~300 FPS at 0.31 W TPU rail), **turnkey Frigate NVR example** ([examples/frigate/](examples/frigate/)), AoC DSP + 8 GHz UWB 6LoWPAN (`wpan0`), and deep sleep (`mem`) with RTC wake
+- **Full onboard hardware unlocked on pure Linux (22/22 subsystems verified live via `headless-hw-status.py`)** — 16-rail `s2mpg10/11-odpm` power telemetry (`headless-power-metrics.py`), **4K hardware H.264/HEVC/VP8/VP9/AV1 video decode & encode** (`headless-mfc-decode.py` up to 464.7 FPS 1080p H.264 / 156.6 FPS 4K HEVC; `headless-mfc-encode.py` up to 84.8 FPS 4K HEVC at 0.67 W SoC), **hardware JPEG codec** (`headless-jpeg.py`, 720p in 3.7 ms / 4K in 28.5 ms), **Mali-G78 MP20 OpenCL 3.0 GPU compute** (`headless-gpu.py`, 20 CUs @ 848 MHz, **549.7 GFLOPS** FP32 / **21.5 GB/s** SAXPY), **Google Tensor Edge TPU** (`headless-tpu.py`, ~300 FPS MobileDet COCO at 0.31 W TPU rail), **internal 4-lens camera ISP capture** (`headless-camera.py`), **38 AoC Context Hub sensors** (`headless-sensors.py`: IMU, barometer, magnetometer, light, proximity, temperatures), **stereo CS35L41 speakers + 3× MEMS mics** (`headless-audio.py`), **CS40L25A precision haptics** (`headless-haptics.py`), **Bluetooth 5.2/BLE** (`headless-bt.py`), **NFC NCI 2.0** (`headless-nfc.py`), **8 GHz UWB 6LoWPAN + FiRa** (`headless-uwb.py`), **dual-frequency L1+L5 GNSS + 1PPS** (`headless-gnss.py`), **VL53L3 laser ToF** (`headless-tof.py`), **LM3644TT dual-LED torch** (`headless-torch.py`), **Qi wireless RX & reverse Battery Share TX** (`headless-wireless-power.py`), **`/dev/kvm` EL2 hypervisor**, physical buttons (`headless-buttons.py`), and a **turnkey Frigate NVR example** ([examples/frigate/](examples/frigate/))
 
 ## Supported Devices
 
@@ -172,11 +172,34 @@ You can also pass `--config node.yaml` (or generate standalone seed files with `
     --slot b
   ```
 
-## Hardware Acceleration *(Pixel 6 Pro `raven`)*
+## Hardware Acceleration & Onboard Peripherals *(Pixel 6 Pro `raven`)*
 
-All three accelerators are preinstalled in the Debian rootfs image and redistribute **no proprietary Android `/vendor` or `super` binaries** (stock `/vendor` and `com.android.runtime.apex` files are read at runtime from the phone's own read-only `super` partition; the base Debian rootfs does include Debian's redistributable `non-free-firmware` `firmware-realtek` package for USB-C Ethernet NICs).
+Every hardware CLI below is preinstalled in the Debian rootfs image and redistributes **zero proprietary Android `/vendor` or `super` binaries** (stock `/vendor` firmware and bionic runtime libraries remain on the phone's own read-only `super` partition and are extracted ephemerally at runtime into `/run/headless-*`; the base Debian rootfs includes Debian's redistributable `non-free-firmware` `firmware-realtek` package for USB-C Ethernet NICs).
 
-> **Note:** The `--test-pattern`, container muxing (`.mp4`/`.mkv`), and JPEG/PNG auto-resize examples below use `ffmpeg` (`sudo apt install ffmpeg`). Raw `--raw-nv12` piping and raw `.rgb` tensor inference work with zero extra packages.
+Run **`sudo headless-hw-status.py`** (or `--json`) for a single-command health dashboard across all **22** onboard subsystems:
+
+| Subsystem | Hardware / Kernel Node | CLI Tool | Verified Live Result (`raven`) |
+|---|---|---|---|
+| **Edge TPU (NPU)** | Google Tensor Abrolhos (`/dev/abrolhos`) | `headless-tpu.py` | On-device TFLite → DGC compiler; MobileDet COCO 1.24 ms TPU / 3.3 ms pipe (~300 FPS, 0.31 W) |
+| **GPU Compute** | ARM Mali-G78 MP20 (`/dev/mali0`) | `headless-gpu.py` | OpenCL 3.0, 20 CUs @ 848 MHz, 11.5 GiB global mem, **549.7 GFLOPS** FP32, **21.5 GB/s** SAXPY |
+| **Video Decode** | Exynos MFC (`/dev/video6`) | `headless-mfc-decode.py` | Zero-copy DMA-BUF H.264/HEVC/VP8/VP9/AV1: **464.7 FPS** 1080p H.264, **156.6 FPS** 4K HEVC |
+| **Video Encode** | Exynos MFC (`/dev/video7`) | `headless-mfc-encode.py` | Zero-copy DMA-BUF H.264/HEVC/VP8/VP9: **251 FPS** 1080p H.264, **84.8 FPS** 4K HEVC (0.67 W) |
+| **JPEG Codec** | Exynos SMFC (`/dev/video12`) | `headless-jpeg.py` | V4L2 USERPTR hardware JPEG encode/decode: 720p **3.7 ms** enc / **4.6 ms** dec, 4K **28.5 ms** enc |
+| **Cameras (ISP)** | 4 sensors (`/dev/lwis-*`, APEX) | `headless-camera.py` | Rear Wide (`0.2`), Ultrawide (`0.3`), 4× Tele (`0.4`), Front (`1`); 2-camera simultaneous `stream-multi` |
+| **AoC Sensors** | AoC Context Hub (`/dev/acd-com.google.usf`) | `headless-sensors.py` | **38 sensors**: LSM6DSR IMU, ICP-10101 baro, MMC56X3X mag, TMD3719 ALS/prox, VD6282 rear ALS, temps |
+| **Stereo Audio** | Dual CS35L41 + 3× MEMS mics (ALSA) | `headless-audio.py` | `google,aoc-snd-card` MMAP playback & capture; 880 Hz acoustic loopback **498.2× SNR** |
+| **Haptics (LRA)** | Cirrus CS40L25A (`/sys/class/leds/vibrator`) | `headless-haptics.py` | Firmware 10.7.9, 11 ROM waveforms + timed buzz with fail-safe `activate=0` teardown |
+| **Bluetooth 5.2** | Broadcom BCM4389C1 (`/dev/ttySAC16`) | `headless-bt.py` | 3 Mbps FastDownload (`BCM.hcd` in 1.69 s), native Linux `hci0` (`headless-bt.service`) + BLE scan |
+| **NFC Reader** | ST21NFC (`/dev/st21nfc`) | `headless-nfc.py` | Zero-blob pure NCI 2.0 controller init & NFC-A/B/F/V RF discovery |
+| **UWB (8 GHz)** | Qorvo DW3000 (`wpan0` / `phy0`) | `headless-uwb.py` | 6LoWPAN IPv6 mesh (2.13 ms RTT on ch 9 @ 7.99 GHz), FiRa region status, 136 calibration keys |
+| **Dual-Freq GNSS** | Broadcom BCM47765 (`/dev/ttyBCM`, 1PPS) | `headless-gnss.py` | L1+L5 GPS/GLONASS/Galileo/BeiDou/QZSS/NavIC NMEA streaming + hardware `bbd_pps` 1PPS |
+| **Laser ToF** | ST VL53L3 (`/dev/ispolin_ranging1`) | `headless-tof.py` | 30 Hz multi-object millimeter laser ranging with sigma, SPAD, signal/ambient MCPS |
+| **Dual-LED Torch** | TI LM3644TT (`/dev/lwis-flash-lm3644`) | `headless-torch.py` | Independent dual-tone LED1/LED2 mA brightness control, blink, fail-safe auto-off on close |
+| **Qi Wireless** | Renesas P9412 (`p9221` `8-003c`) | `headless-wireless-power.py` | Qi RX telemetry + Reverse Battery Share TX (`rtx on/off` with battery SOC guard) |
+| **Virtualization** | ARM64 EL2 KVM (`/dev/kvm`) | `90-headless-hw-access.rules` | `KVM_API_VERSION=12` (`kvm` group `0660`), DRM-secure MFC nodes locked `0600 root` |
+| **Buttons / Power** | `gpio_keys`, `s2mpg10/11-odpm` | `headless-buttons.py`, `headless-power-metrics.py` | Power/Vol+/Vol- short & long-press triggers; 16-rail ODPM mW + Prometheus exporter |
+
+> **Note:** The `--test-pattern`, container muxing (`.mp4`/`.mkv`), and JPEG/PNG auto-resize examples below use `ffmpeg` (`sudo apt install ffmpeg`). Raw `--raw-nv12` piping, SMFC JPEG, OpenCL GPU compute, AoC sensors, audio, haptics, radios, and raw `.rgb` TPU inference work out of the box.
 
 ### 4K Hardware Video Encoding (`headless-mfc-encode.py`)
 
@@ -229,6 +252,38 @@ sudo headless-camera.py stream --camera 0.3 --width 1280 --height 720 --fps 15 \
   | sudo headless-mfc-encode.py --raw-nv12 -i - --width 1280 --height 720 --fps 15 --bitrate 2M --codec h264 -o live.h264
 ```
 
+### Mali-G78 MP20 OpenCL 3.0 GPU, AoC Sensors, GNSS, Codecs & Peripherals
+
+```bash
+# Unified 22-subsystem hardware dashboard
+sudo headless-hw-status.py
+
+# Mali-G78 MP20 GPU: info, SAXPY + FP32 FMA GFLOPS benchmark, or custom .cl kernel
+sudo headless-gpu.py info
+sudo headless-gpu.py bench
+sudo headless-gpu.py run my_kernel.cl --kernel my_fn --size 65536
+
+# AoC Context Hub: list all 38 sensors or sample IMU / barometer / light / temps
+sudo headless-sensors.py list
+sudo headless-sensors.py read --sensors accel,gyro,mag,baro,light,prox,imu_temp,baro_temp
+
+# Exynos MFC hardware video decode & SMFC hardware JPEG
+sudo headless-mfc-decode.py -i clip.mp4 --benchmark
+sudo headless-jpeg.py encode -i frame.ppm -o frame.jpg --quality 90
+
+# Radios, audio, optics & power
+sudo headless-bt.py scan --duration 6               # Bluetooth 5.2 / BLE passive scan (or `attach` for hci0)
+sudo headless-nfc.py poll --duration 10             # Zero-blob NCI 2.0 NFC tag polling
+sudo headless-uwb.py mesh-up --channel 9 --ipv6 fd00:dead::1/64
+sudo headless-gnss.py fix --timeout 15              # Dual-frequency L1+L5 GNSS + 1PPS
+sudo headless-audio.py loopback-test --gain 8       # Dual CS35L41 speakers + 3x MEMS mics
+sudo headless-haptics.py effect 1 --gain 25         # CS40L25A LRA crisp click
+sudo headless-tof.py read --samples 5               # ST VL53L3 laser distance (mm)
+sudo headless-torch.py on --brightness 20 --duration 5
+sudo headless-wireless-power.py status              # Qi RX & Battery Share RTX
+sudo headless-buttons.py watch                      # Power / Vol+ / Vol- events
+```
+
 ### Example Project: All-in-One Frigate NVR ([examples/frigate/](examples/frigate/))
 
 Turn a single Pixel 6 / 6 Pro into a ~1 W AI NVR running stock, unprivileged `ghcr.io/blakeblackshear/frigate:stable`:
@@ -251,7 +306,7 @@ Turn a single Pixel 6 / 6 Pro into a ~1 W AI NVR running stock, unprivileged `gh
 - [docs/plan.md](docs/plan.md) — Bring-up milestones, verification log, and hardware roadmap
 - `devices/<codename>/` — Per-device kernel/boot profiles (`device.env`, `modules.boot`)
 - `kernel/`, `initramfs/`, `rootfs/` — Reproducible kernel, Header v4 boot image, and Debian rootfs builders
-- `tools/` — Cross-platform host tools (`flash.py`, `mkconfig.py`, `update-firmware.py`) and pure-C Binder-free shims/workers for Tensor Edge TPU (`tools/tpu/`) and Pixel camera ISP (`tools/camera/`)
+- `tools/` — Cross-platform host tools (`flash.py`, `mkconfig.py`, `update-firmware.py`) and pure-C Binder-free shims/workers for Tensor Edge TPU (`tools/tpu/`), Pixel camera ISP (`tools/camera/`), Mali-G78 OpenCL (`tools/gpu/`), AoC USF sensors (`tools/sensors/`), and BCM47765 GNSS (`tools/gnss/`)
 - `examples/` — End-to-end example projects, including [Frigate NVR on Tensor Edge TPU + internal camera](examples/frigate/)
 - `tests/` — Unit test suite (`python -m unittest discover -s tests -v`)
 
