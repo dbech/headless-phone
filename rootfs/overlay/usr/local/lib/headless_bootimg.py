@@ -1,0 +1,1430 @@
+#!/usr/bin/env python3
+"""Shared pure-Python Android boot image inspector and A/B slot classifier.
+
+Parses and validates:
+  - Android boot / init_boot images (`ANDROID!` Header v0..v4, especially v2/v3/v4)
+  - Android vendor_boot / vendor_kernel_boot images (`VNDRBOOT` Header v3/v4)
+  - Android DTBO table images (`0xd7b7ab1e`)
+  - AVB vbmeta headers (`AVB0`, including `flags` at offset 120)
+  - AVB partition footers (`AVBf`, 64-byte footer at partition/image tail)
+  - Bounded Linux initramfs decompression (legacy LZ4 `0x184c2102`, gzip, raw CPIO
+    `070701`/`070702`) with `/init` inspection and fail-closed slot classification
+    (`headless-phone` | `android` | `empty` | `unknown`).
+
+Zero third-party dependencies (Python 3.11+ stdlib only).
+
+License: AGPL-3.0-only
+"""
+
+from __future__ import annotations
+
+import io
+import os
+import pathlib
+import struct
+import zlib
+from typing import Any, BinaryIO
+
+BOOT_MAGIC = b"ANDROID!"
+VENDOR_BOOT_MAGIC = b"VNDRBOOT"
+DTBO_MAGIC = 0xD7B7AB1E
+AVB_MAGIC = b"AVB0"
+AVB_FOOTER_MAGIC = b"AVBf"
+AVB_HEADER_SIZE = 256
+AVB_FOOTER_SIZE = 64
+AVB_VBMETA_FLAGS_OFFSET = 120
+AVB_VBMETA_IMAGE_FLAGS_HASHTREE_DISABLED = 1 << 0
+AVB_VBMETA_IMAGE_FLAGS_VERIFICATION_DISABLED = 1 << 1
+
+BOOT_V3_PAGESIZE = 4096
+VENDOR_RAMDISK_NAME_SIZE = 32
+VENDOR_RAMDISK_BOARD_ID_WORDS = 16
+VENDOR_RAMDISK_TYPES = {
+    0: "none",
+    1: "platform",
+    2: "recovery",
+    3: "dlkm",
+}
+
+MAX_INITRAMFS_DECOMPRESSED = 64 * 1024 * 1024
+MAX_RAMDISK_READ_BYTES = 64 * 1024 * 1024
+MAX_HEADLESS_INIT_BYTES = 256 * 1024
+LZ4_LEGACY_MAGIC = 0x184C2102
+LZ4_LEGACY_BLOCK_MAX = 8 * 1024 * 1024
+LZ4_LEGACY_COMPRESS_BOUND = LZ4_LEGACY_BLOCK_MAX + (LZ4_LEGACY_BLOCK_MAX // 255) + 16
+EMPTY_PROBE_BYTES = 4096
+EMPTY_CHUNK_BYTES = 1024 * 1024
+
+
+def _cstr(raw: bytes) -> str:
+    return raw.split(b"\x00", 1)[0].decode("utf-8", errors="replace")
+
+
+def _read_exact(fp: BinaryIO, n: int, name: str) -> bytes:
+    buf = fp.read(n)
+    if len(buf) != n:
+        raise ValueError(f"{name or 'image'}: truncated header (wanted {n} bytes, got {len(buf)})")
+    return buf
+
+
+def _validate_page_size(page_size: int, name: str) -> int:
+    if page_size < 512 or page_size > 65536 or (page_size & (page_size - 1)) != 0:
+        raise ValueError(f"{name or 'image'}: invalid page_size={page_size}")
+    return page_size
+
+
+def _num_pages(size: int, page_size: int) -> int:
+    if size <= 0 or page_size <= 0:
+        return 0
+    return (size + page_size - 1) // page_size
+
+
+def _decode_os_version_patch_level(val: int) -> tuple[str, str]:
+    os_ver = val >> 11
+    patch = val & 0x7FF
+    a = (os_ver >> 14) & 0x7F
+    b = (os_ver >> 7) & 0x7F
+    c = os_ver & 0x7F
+    year = ((patch >> 4) & 0x7F) + 2000
+    month = patch & 0x0F
+    os_str = f"{a}.{b}.{c}" if os_ver else ""
+    patch_str = f"{year:04d}-{month:02d}" if patch else ""
+    return os_str, patch_str
+
+
+def detect_compression(magic: bytes) -> str:
+    if len(magic) < 2:
+        return "none"
+    if magic[:4] in (b"\x02\x21\x4c\x18", b"\x04\x22\x4d\x18"):
+        return "lz4"
+    if magic[:2] == b"\x1f\x8b":
+        return "gzip"
+    if magic[:4] == b"\x28\xb5\x2f\xfd":
+        return "zstd"
+    if magic[:6] == b"\xfd7zXZ\x00":
+        return "xz"
+    if magic[:4] == b"0707":
+        return "raw-cpio"
+    if magic[:4] == b"\xd0\x0d\xfe\xed":
+        return "dtb"
+    return "unknown"
+
+
+def _peek_magic(fp: BinaryIO, offset: int, size: int, total_size: int) -> bytes:
+    if size <= 0 or offset < 0 or offset >= total_size:
+        return b""
+    fp.seek(offset)
+    return fp.read(min(8, size, total_size - offset))
+
+
+def parse_boot_image_stream(fp: BinaryIO, name: str = "") -> dict[str, Any]:
+    """Parse Android boot/init_boot (v0-v4), vendor_boot/vendor_kernel_boot (v3-v4), dtbo, or vbmeta."""
+    label = name or "image"
+    fp.seek(0, io.SEEK_END)
+    total_size = fp.tell()
+    fp.seek(0)
+    magic8 = fp.read(8)
+
+    if len(magic8) < 4:
+        raise ValueError(f"{label}: file too short ({total_size} bytes)")
+
+    if magic8 == BOOT_MAGIC:
+        hdr_words = struct.unpack("<9I", _read_exact(fp, 36, label))
+        header_version = hdr_words[8]
+        if header_version > 4:
+            raise ValueError(f"{label}: unsupported ANDROID! header_version={header_version}")
+
+        result: dict[str, Any] = {
+            "format": "boot",
+            "magic": "ANDROID!",
+            "header_version": header_version,
+            "file_size": total_size,
+        }
+        if header_version < 3:
+            (
+                kernel_size,
+                kernel_addr,
+                ramdisk_size,
+                ramdisk_addr,
+                second_size,
+                second_addr,
+                tags_addr,
+                page_size,
+                _,
+            ) = hdr_words
+            _validate_page_size(page_size, label)
+            min_hdr_size = 1632 if header_version == 0 else (1648 if header_version == 1 else 1660)
+            if page_size < min_hdr_size:
+                raise ValueError(
+                    f"{label}: page_size={page_size} smaller than ANDROID! v{header_version} header ({min_hdr_size} bytes)"
+                )
+            os_val = struct.unpack("<I", _read_exact(fp, 4, label))[0]
+            product_name = _cstr(_read_exact(fp, 16, label))
+            cmdline = _cstr(_read_exact(fp, 512, label))
+            _read_exact(fp, 32, label)  # id/sha
+            extra_cmdline = _cstr(_read_exact(fp, 1024, label))
+            raw_cmdline = cmdline + extra_cmdline
+            full_cmdline = raw_cmdline.strip()
+            rec_dtbo_size = 0
+            rec_dtbo_offset = 0
+            header_size = 0
+            dtb_size = 0
+            dtb_addr = 0
+            if header_version in (1, 2):
+                rec_dtbo_size, rec_dtbo_offset, header_size = struct.unpack("<IQI", _read_exact(fp, 16, label))
+            if header_version == 2:
+                dtb_size, dtb_addr = struct.unpack("<IQ", _read_exact(fp, 12, label))
+            if header_version == 1 and header_size != 1648:
+                raise ValueError(f"{label}: invalid ANDROID! v1 header_size={header_size} (expected 1648)")
+            if header_version == 2 and header_size != 1660:
+                raise ValueError(f"{label}: invalid ANDROID! v2 header_size={header_size} (expected 1660)")
+
+            os_ver, os_patch = _decode_os_version_patch_level(os_val)
+            k_off = page_size
+            k_pages = _num_pages(kernel_size, page_size)
+            r_off = page_size * (1 + k_pages)
+            r_pages = _num_pages(ramdisk_size, page_size)
+            s_off = page_size * (1 + k_pages + r_pages)
+            s_pages = _num_pages(second_size, page_size)
+            expected_rdtbo_off = page_size * (1 + k_pages + r_pages + s_pages)
+            rdtbo_pages = _num_pages(rec_dtbo_size, page_size)
+            dtb_off = page_size * (1 + k_pages + r_pages + s_pages + rdtbo_pages)
+            dtb_pages = _num_pages(dtb_size, page_size)
+
+            min_size = max(header_size, page_size)
+            if kernel_size > 0:
+                min_size = max(min_size, k_off + kernel_size)
+            if ramdisk_size > 0:
+                min_size = max(min_size, r_off + ramdisk_size)
+            if second_size > 0:
+                min_size = max(min_size, s_off + second_size)
+            if rec_dtbo_size > 0:
+                if rec_dtbo_offset != expected_rdtbo_off:
+                    raise ValueError(
+                        f"{label}: recovery_dtbo_offset={rec_dtbo_offset} does not match AOSP section layout (expected {expected_rdtbo_off})"
+                    )
+                min_size = max(min_size, rec_dtbo_offset + rec_dtbo_size)
+            if dtb_size > 0:
+                min_size = max(min_size, dtb_off + dtb_size)
+            if total_size < min_size:
+                raise ValueError(
+                    f"{label}: truncated ANDROID! v{header_version} image (size={total_size}, need>={min_size})"
+                )
+
+            image_end = page_size * (1 + k_pages + r_pages + s_pages + rdtbo_pages + dtb_pages)
+            result.update(
+                {
+                    "page_size": page_size,
+                    "header_size": header_size,
+                    "kernel_size": kernel_size,
+                    "kernel_offset": k_off,
+                    "ramdisk_size": ramdisk_size,
+                    "ramdisk_offset": r_off,
+                    "second_size": second_size,
+                    "recovery_dtbo_size": rec_dtbo_size,
+                    "recovery_dtbo_offset": rec_dtbo_offset,
+                    "dtb_size": dtb_size,
+                    "dtb_offset": dtb_off,
+                    "image_end_offset": min(image_end, total_size),
+                    "kernel_addr": kernel_addr,
+                    "ramdisk_addr": ramdisk_addr,
+                    "second_addr": second_addr,
+                    "tags_addr": tags_addr,
+                    "dtb_addr": dtb_addr,
+                    "os_version": os_ver,
+                    "os_patch_level": os_patch,
+                    "product_name": product_name,
+                    "cmdline": full_cmdline,
+                    "raw_cmdline": raw_cmdline,
+                    "kernel_compression": detect_compression(_peek_magic(fp, k_off, kernel_size, total_size)),
+                    "ramdisk_compression": detect_compression(_peek_magic(fp, r_off, ramdisk_size, total_size)),
+                }
+            )
+            return result
+
+        # Header v3 / v4
+        kernel_size = hdr_words[0]
+        ramdisk_size = hdr_words[1]
+        os_val = hdr_words[2]
+        header_size = hdr_words[3]
+        expected_hdr_size = 1580 if header_version == 3 else 1584
+        if header_size != expected_hdr_size:
+            raise ValueError(
+                f"{label}: invalid ANDROID! v{header_version} header_size={header_size} (expected {expected_hdr_size})"
+            )
+        cmdline = _cstr(_read_exact(fp, 1536, label))
+        sig_size = struct.unpack("<I", _read_exact(fp, 4, label))[0] if header_version >= 4 else 0
+        os_ver, os_patch = _decode_os_version_patch_level(os_val)
+        page_size = BOOT_V3_PAGESIZE
+        k_off = page_size
+        k_pages = _num_pages(kernel_size, page_size)
+        r_off = page_size * (1 + k_pages)
+        r_pages = _num_pages(ramdisk_size, page_size)
+        sig_off = page_size * (1 + k_pages + r_pages)
+        sig_pages = _num_pages(sig_size, page_size)
+        min_size = max(header_size, 1580)
+        if kernel_size > 0:
+            min_size = max(min_size, k_off + kernel_size)
+        if ramdisk_size > 0:
+            min_size = max(min_size, r_off + ramdisk_size)
+        if sig_size > 0:
+            min_size = max(min_size, sig_off + sig_size)
+        if total_size < min_size:
+            raise ValueError(
+                f"{label}: truncated ANDROID! v{header_version} image (size={total_size}, need>={min_size})"
+            )
+
+        image_end = page_size * (1 + k_pages + r_pages + sig_pages)
+        result.update(
+            {
+                "page_size": page_size,
+                "header_size": header_size,
+                "kernel_size": kernel_size,
+                "kernel_offset": k_off,
+                "ramdisk_size": ramdisk_size,
+                "ramdisk_offset": r_off,
+                "boot_signature_size": sig_size,
+                "image_end_offset": min(image_end, total_size),
+                "os_version": os_ver,
+                "os_patch_level": os_patch,
+                "cmdline": cmdline.strip(),
+                "raw_cmdline": cmdline,
+                "kernel_compression": detect_compression(_peek_magic(fp, k_off, kernel_size, total_size)),
+                "ramdisk_compression": detect_compression(_peek_magic(fp, r_off, ramdisk_size, total_size)),
+            }
+        )
+        return result
+
+    if magic8 == VENDOR_BOOT_MAGIC:
+        (
+            header_version,
+            page_size,
+            kernel_addr,
+            ramdisk_addr,
+            vendor_ramdisk_size,
+        ) = struct.unpack("<5I", _read_exact(fp, 20, label))
+        if header_version not in (3, 4):
+            raise ValueError(f"{label}: unsupported VNDRBOOT header_version={header_version}")
+        _validate_page_size(page_size, label)
+        cmdline = _cstr(_read_exact(fp, 2048, label))
+        tags_addr = struct.unpack("<I", _read_exact(fp, 4, label))[0]
+        product_name = _cstr(_read_exact(fp, 16, label))
+        header_size, dtb_size, dtb_addr = struct.unpack("<IIQ", _read_exact(fp, 16, label))
+        expected_vhdr_size = 2112 if header_version == 3 else 2128
+        if header_size != expected_vhdr_size:
+            raise ValueError(
+                f"{label}: invalid VNDRBOOT v{header_version} header_size={header_size} (expected {expected_vhdr_size})"
+            )
+
+        hdr_pages = _num_pages(header_size, page_size)
+        rd_pages = _num_pages(vendor_ramdisk_size, page_size)
+        dtb_pages = _num_pages(dtb_size, page_size)
+        rd_base = page_size * hdr_pages
+        dtb_off = page_size * (hdr_pages + rd_pages)
+
+        min_size = header_size
+        if vendor_ramdisk_size > 0:
+            min_size = max(min_size, rd_base + vendor_ramdisk_size)
+        if dtb_size > 0:
+            min_size = max(min_size, dtb_off + dtb_size)
+
+        table_entries: list[dict[str, Any]] = []
+        bootconfig_text = ""
+        bootconfig_size = 0
+        total_pages = hdr_pages + rd_pages + dtb_pages
+        if header_version >= 4:
+            table_size, entry_num, entry_size, bootconfig_size = struct.unpack("<4I", _read_exact(fp, 16, label))
+            table_pages = _num_pages(table_size, page_size)
+            table_off = page_size * (hdr_pages + rd_pages + dtb_pages)
+            min_entry = 12 + VENDOR_RAMDISK_NAME_SIZE + 4 * VENDOR_RAMDISK_BOARD_ID_WORDS
+            if entry_num > 256:
+                raise ValueError(f"{label}: excessive vendor_ramdisk_table_entry_num={entry_num}")
+            if entry_num > 0 and (entry_size < min_entry or entry_num * entry_size > table_size):
+                raise ValueError(
+                    f"{label}: invalid vendor ramdisk table geometry (num={entry_num}, entry_size={entry_size}, table_size={table_size})"
+                )
+            if table_size > 0:
+                min_size = max(min_size, table_off + table_size)
+            bc_off = page_size * (hdr_pages + rd_pages + dtb_pages + table_pages)
+            bc_pages = _num_pages(bootconfig_size, page_size)
+            total_pages += table_pages + bc_pages
+            if bootconfig_size > 1024 * 1024:
+                raise ValueError(f"{label}: excessive bootconfig_size={bootconfig_size}")
+            if bootconfig_size > 0:
+                min_size = max(min_size, bc_off + bootconfig_size)
+            if total_size < min_size:
+                raise ValueError(
+                    f"{label}: truncated VNDRBOOT v{header_version} image (size={total_size}, need>={min_size})"
+                )
+
+            for idx in range(entry_num):
+                e_off = table_off + idx * entry_size
+                fp.seek(e_off)
+                r_size, r_off, r_type = struct.unpack("<3I", _read_exact(fp, 12, label))
+                r_name = _cstr(_read_exact(fp, VENDOR_RAMDISK_NAME_SIZE, label))
+                if r_off + r_size > vendor_ramdisk_size:
+                    raise ValueError(
+                        f"{label}: vendor ramdisk entry {idx} out of bounds ({r_off}+{r_size} > {vendor_ramdisk_size})"
+                    )
+                comp = detect_compression(_peek_magic(fp, rd_base + r_off, r_size, total_size))
+                table_entries.append(
+                    {
+                        "index": idx,
+                        "size": r_size,
+                        "offset": r_off,
+                        "type": r_type,
+                        "type_name": VENDOR_RAMDISK_TYPES.get(r_type, f"type_{r_type}"),
+                        "name": r_name,
+                        "compression": comp,
+                    }
+                )
+            if bootconfig_size > 0:
+                fp.seek(bc_off)
+                bootconfig_text = (
+                    _read_exact(fp, bootconfig_size, label).rstrip(b"\x00").decode("utf-8", errors="replace").strip()
+                )
+        else:
+            if total_size < min_size:
+                raise ValueError(
+                    f"{label}: truncated VNDRBOOT v{header_version} image (size={total_size}, need>={min_size})"
+                )
+
+        rd_comp = (
+            table_entries[0]["compression"]
+            if table_entries
+            else detect_compression(_peek_magic(fp, rd_base, vendor_ramdisk_size, total_size))
+        )
+        return {
+            "format": "vendor_boot",
+            "magic": "VNDRBOOT",
+            "header_version": header_version,
+            "file_size": total_size,
+            "page_size": page_size,
+            "header_size": header_size,
+            "kernel_addr": kernel_addr,
+            "ramdisk_addr": ramdisk_addr,
+            "tags_addr": tags_addr,
+            "dtb_addr": dtb_addr,
+            "dtb_size": dtb_size,
+            "vendor_ramdisk_size": vendor_ramdisk_size,
+            "vendor_ramdisk_offset": rd_base,
+            "image_end_offset": min(page_size * total_pages, total_size),
+            "ramdisk_compression": rd_comp,
+            "product_name": product_name,
+            "cmdline": cmdline.strip(),
+            "raw_cmdline": cmdline,
+            "ramdisk_table": table_entries,
+            "bootconfig_size": bootconfig_size,
+            "bootconfig": bootconfig_text,
+        }
+
+    if struct.unpack(">I", magic8[:4])[0] == DTBO_MAGIC:
+        if total_size < 32:
+            raise ValueError(f"{label}: truncated DTBO header ({total_size} bytes)")
+        fp.seek(0)
+        magic_be, dtbo_total, hdr_sz, entry_sz, entry_cnt, entries_off, page_sz, ver = struct.unpack(
+            ">8I", _read_exact(fp, 32, label)
+        )
+        if hdr_sz < 32 or dtbo_total < hdr_sz or total_size < dtbo_total:
+            raise ValueError(
+                f"{label}: invalid/truncated DTBO image (total_size={total_size}, dtbo_total={dtbo_total}, hdr_sz={hdr_sz})"
+            )
+        if entry_cnt > 4096:
+            raise ValueError(f"{label}: excessive DTBO entry_count={entry_cnt}")
+        if entry_cnt > 0 and (entry_sz < 32 or entries_off < hdr_sz or entries_off + entry_cnt * entry_sz > dtbo_total):
+            raise ValueError(
+                f"{label}: invalid DTBO table bounds (entries_off={entries_off}, count={entry_cnt}, entry_sz={entry_sz}, total={dtbo_total})"
+            )
+        min_payload_off = entries_off + entry_cnt * entry_sz
+        for idx in range(entry_cnt):
+            fp.seek(entries_off + idx * entry_sz)
+            dt_size, dt_offset = struct.unpack(">2I", _read_exact(fp, 8, label))
+            if dt_size == 0 or dt_offset < min_payload_off or dt_offset + dt_size > dtbo_total or dt_offset + dt_size > total_size:
+                raise ValueError(
+                    f"{label}: DTBO entry {idx} payload out of bounds (offset={dt_offset}, size={dt_size}, total={dtbo_total}, file={total_size})"
+                )
+        return {
+            "format": "dtbo",
+            "magic": f"0x{magic_be:08x}",
+            "version": ver,
+            "file_size": total_size,
+            "table_total_size": dtbo_total,
+            "image_end_offset": dtbo_total,
+            "header_size": hdr_sz,
+            "entry_size": entry_sz,
+            "entry_count": entry_cnt,
+            "entries_offset": entries_off,
+            "page_size": page_sz,
+        }
+
+    if magic8[:4] == AVB_MAGIC:
+        # Per AOSP libavb/avb_vbmeta_image.h: AvbVBMetaImageHeader is 256 bytes, big-endian.
+        # `flags` (uint32_t) is at byte offset 120:
+        #   bit 0 (0x1): AVB_VBMETA_IMAGE_FLAGS_HASHTREE_DISABLED
+        #   bit 1 (0x2): AVB_VBMETA_IMAGE_FLAGS_VERIFICATION_DISABLED
+        if total_size < AVB_HEADER_SIZE:
+            raise ValueError(f"{label}: truncated AVB0 vbmeta header ({total_size} bytes, need >={AVB_HEADER_SIZE})")
+        fp.seek(0)
+        avb_hdr = _read_exact(fp, AVB_HEADER_SIZE, label)
+        (
+            _magic,
+            req_major,
+            req_minor,
+            auth_sz,
+            aux_sz,
+            algo_type,
+            hash_off,
+            hash_sz,
+            sig_off,
+            sig_sz,
+            pk_off,
+            pk_sz,
+            pkm_off,
+            pkm_sz,
+            desc_off,
+            desc_sz,
+            rollback_index,
+            avb_flags,
+            rollback_index_location,
+        ) = struct.unpack_from(">4sIIQQIQQQQQQQQQQQII", avb_hdr, 0)
+        if (auth_sz % 64) != 0 or (aux_sz % 64) != 0:
+            raise ValueError(f"{label}: AVB0 block sizes not 64-byte aligned (auth={auth_sz}, aux={aux_sz})")
+        need_size = AVB_HEADER_SIZE + auth_sz + aux_sz
+        if total_size < need_size:
+            raise ValueError(f"{label}: truncated AVB0 vbmeta image (size={total_size}, need>={need_size})")
+        if hash_off + hash_sz > auth_sz or sig_off + sig_sz > auth_sz:
+            raise ValueError(f"{label}: AVB0 auth block offsets out of bounds")
+        if pk_off + pk_sz > aux_sz or pkm_off + pkm_sz > aux_sz or desc_off + desc_sz > aux_sz:
+            raise ValueError(f"{label}: AVB0 aux block offsets out of bounds")
+        release_string = _cstr(avb_hdr[128:176])
+        return {
+            "format": "vbmeta",
+            "magic": "AVB0",
+            "required_libavb_version": f"{req_major}.{req_minor}",
+            "algorithm_type": algo_type,
+            "auth_data_block_size": auth_sz,
+            "aux_data_block_size": aux_sz,
+            "rollback_index": rollback_index,
+            "flags": avb_flags,
+            "hashtree_disabled": bool(avb_flags & AVB_VBMETA_IMAGE_FLAGS_HASHTREE_DISABLED),
+            "verification_disabled": bool(avb_flags & AVB_VBMETA_IMAGE_FLAGS_VERIFICATION_DISABLED),
+            "rollback_index_location": rollback_index_location,
+            "release_string": release_string,
+            "file_size": total_size,
+            "image_end_offset": need_size,
+        }
+
+    raise ValueError(f"{label}: unrecognized Android image magic {magic8!r}")
+
+
+def parse_boot_image_bytes(data: bytes, name: str = "") -> dict[str, Any]:
+    return parse_boot_image_stream(io.BytesIO(data), name=name)
+
+
+def parse_boot_image_file(path: pathlib.Path) -> dict[str, Any]:
+    with path.open("rb") as fp:
+        return parse_boot_image_stream(fp, name=path.name)
+
+
+def parse_avb_footer_bytes(raw: bytes) -> dict[str, Any] | None:
+    """Parse a 64-byte AOSP AvbFooter (`AVBf`), returning None if magic does not match."""
+    if len(raw) < AVB_FOOTER_SIZE:
+        return None
+    tail = raw[-AVB_FOOTER_SIZE:]
+    if tail[:4] != AVB_FOOTER_MAGIC:
+        return None
+    _magic, ver_major, ver_minor, orig_img_size, vbmeta_off, vbmeta_sz = struct.unpack_from(">4sIIQQQ", tail, 0)
+    return {
+        "magic": "AVBf",
+        "version_major": ver_major,
+        "version_minor": ver_minor,
+        "original_image_size": orig_img_size,
+        "vbmeta_offset": vbmeta_off,
+        "vbmeta_size": vbmeta_sz,
+    }
+
+
+def parse_avb_footer_stream(fp: BinaryIO) -> dict[str, Any] | None:
+    fp.seek(0, io.SEEK_END)
+    total_size = fp.tell()
+    if total_size < AVB_FOOTER_SIZE:
+        return None
+    fp.seek(total_size - AVB_FOOTER_SIZE)
+    raw = fp.read(AVB_FOOTER_SIZE)
+    return parse_avb_footer_bytes(raw)
+
+
+def has_avb_footer(path_or_fp: pathlib.Path | BinaryIO) -> bool:
+    if isinstance(path_or_fp, pathlib.Path):
+        try:
+            with path_or_fp.open("rb") as fp:
+                return parse_avb_footer_stream(fp) is not None
+        except OSError:
+            return False
+    return parse_avb_footer_stream(path_or_fp) is not None
+
+
+def inspect_vbmeta(path: pathlib.Path) -> dict[str, Any]:
+    """Fail-closed inspection of a vbmeta partition or image file."""
+    try:
+        info = parse_boot_image_file(path)
+    except (ValueError, struct.error, OSError) as exc:
+        return {
+            "valid": False,
+            "path": str(path),
+            "flags": None,
+            "hashtree_disabled": False,
+            "verification_disabled": False,
+            "error": str(exc),
+        }
+    if info.get("format") != "vbmeta":
+        return {
+            "valid": False,
+            "path": str(path),
+            "flags": None,
+            "hashtree_disabled": False,
+            "verification_disabled": False,
+            "error": f"expected AVB0 vbmeta image, got {info.get('format')}",
+        }
+    return {
+        "valid": True,
+        "path": str(path),
+        "flags": info["flags"],
+        "hashtree_disabled": info["hashtree_disabled"],
+        "verification_disabled": info["verification_disabled"],
+        "required_libavb_version": info["required_libavb_version"],
+        "rollback_index": info["rollback_index"],
+        "release_string": info["release_string"],
+        "error": None,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Linux kernel cmdline parsing
+# ---------------------------------------------------------------------------
+
+
+def parse_linux_cmdline(cmdline: str) -> tuple[list[tuple[str, str | None, str]], bool]:
+    """Parse a Linux kernel command line following lib/cmdline.c next_arg().
+
+    Returns (args, has_unclosed_quote) where each entry is (param, val, raw_token).
+    """
+    out: list[tuple[str, str | None, str]] = []
+    n = len(cmdline)
+    pos = 0
+    unclosed = False
+
+    while pos < n:
+        while pos < n and cmdline[pos] in " \t\n\r\v\f":
+            pos += 1
+        if pos >= n:
+            break
+
+        raw_start = pos
+        quoted = False
+        in_quote = False
+        if cmdline[pos] == '"':
+            pos += 1
+            quoted = True
+            in_quote = True
+
+        arg_start = pos
+        equals = -1
+        while pos < n:
+            ch = cmdline[pos]
+            if ch in " \t\n\r\v\f" and not in_quote:
+                break
+            if equals < 0 and ch == "=":
+                equals = pos - arg_start
+            if ch == '"':
+                in_quote = not in_quote
+            pos += 1
+
+        if in_quote:
+            unclosed = True
+
+        raw_token = cmdline[raw_start:pos]
+        arg = cmdline[arg_start:pos]
+        if equals < 0:
+            if quoted and arg.endswith('"'):
+                arg = arg[:-1]
+            out.append((arg, None, raw_token))
+        else:
+            param = arg[:equals]
+            val = arg[equals + 1 :]
+            if val.startswith('"'):
+                val = val[1:]
+                if val.endswith('"'):
+                    val = val[:-1]
+            elif quoted and val.endswith('"'):
+                val = val[:-1]
+            out.append((param, val, raw_token))
+
+    return out, unclosed
+
+
+def has_shell_mode_flag(cmdline: str) -> bool:
+    """Return True if cmdline sets headless.shell=1 (conservative on unclosed quotes)."""
+    if not cmdline:
+        return False
+    args, _ = parse_linux_cmdline(cmdline)
+    for param, val, raw_token in args:
+        if raw_token == "headless.shell=1" or (param == "headless.shell" and val == "1"):
+            return True
+    return False
+
+
+# ---------------------------------------------------------------------------
+# Bounded LZ4 legacy / gzip / raw CPIO initramfs inspection
+# ---------------------------------------------------------------------------
+
+
+def lz4_decompress_block(src: bytes, max_output: int) -> bytes | None:
+    """Pure-Python LZ4_decompress_safe enforcing max_output DURING decompression
+    and Linux lib/lz4/lz4_decompress.c block-end constraints (LASTLITERALS=5, MFLIMIT=12)."""
+    out = bytearray()
+    i = 0
+    n = len(src)
+    if n == 0:
+        return None
+    has_match = False
+    while i < n:
+        token = src[i]
+        i += 1
+
+        lit_len = token >> 4
+        if lit_len == 15:
+            while True:
+                if i >= n:
+                    return None
+                b = src[i]
+                i += 1
+                lit_len += b
+                if len(out) + lit_len > max_output:
+                    return None
+                if b != 255:
+                    break
+        if i + lit_len > n or len(out) + lit_len > max_output:
+            return None
+        out.extend(src[i : i + lit_len])
+        i += lit_len
+
+        if i == n:
+            if (token & 0x0F) != 0:
+                return None
+            if has_match and lit_len < 5:
+                return None
+            return bytes(out)
+
+        if (n - i) < 8 or len(out) > LZ4_LEGACY_BLOCK_MAX - 12:
+            return None
+
+        offset = src[i] | (src[i + 1] << 8)
+        i += 2
+        if offset == 0 or offset > len(out):
+            return None
+
+        match_len = (token & 0x0F) + 4
+        if (token & 0x0F) == 15:
+            while True:
+                if i >= n:
+                    return None
+                b = src[i]
+                i += 1
+                match_len += b
+                if len(out) + match_len > max_output:
+                    return None
+                if b != 255:
+                    break
+        if (n - i) < 6 or len(out) + match_len > min(max_output, LZ4_LEGACY_BLOCK_MAX - 5):
+            return None
+
+        start = len(out) - offset
+        if offset >= match_len:
+            out.extend(out[start : start + match_len])
+        else:
+            pattern = bytes(out[start:])
+            reps, rem = divmod(match_len, offset)
+            out.extend(pattern * reps)
+            if rem:
+                out.extend(pattern[:rem])
+        has_match = True
+    return None
+
+
+def decompress_lz4_legacy_stream(
+    raw_rd: bytes,
+    start_pos: int,
+    max_output: int,
+) -> tuple[bytes, int] | None:
+    """Decompress a Linux legacy LZ4 (0x184c2102) initramfs member matching lib/decompress_unlz4.c."""
+    total = len(raw_rd)
+    if start_pos + 4 > total or struct.unpack_from("<I", raw_rd, start_pos)[0] != LZ4_LEGACY_MAGIC:
+        return None
+    p = start_pos + 4
+    chunks: list[bytes] = []
+    out_len = 0
+    decoded_blocks = 0
+
+    while p < total:
+        if total - p < 4:
+            break
+        chunksize = struct.unpack_from("<I", raw_rd, p)[0]
+        if chunksize == LZ4_LEGACY_MAGIC:
+            p += 4
+            continue
+        p += 4
+        if chunksize == 0:
+            break
+        if chunksize > LZ4_LEGACY_COMPRESS_BOUND or p + chunksize > total:
+            return None
+        rem_budget = max_output - out_len
+        if rem_budget <= 0:
+            return None
+        blk_cap = min(LZ4_LEGACY_BLOCK_MAX, rem_budget)
+        dec = lz4_decompress_block(raw_rd[p : p + chunksize], blk_cap)
+        if dec is None:
+            return None
+        out_len += len(dec)
+        chunks.append(dec)
+        decoded_blocks += 1
+        p += chunksize
+
+    if decoded_blocks == 0:
+        return None
+    return b"".join(chunks), p
+
+
+def decompress_gzip_member_bounded(
+    raw_rd: bytes,
+    start_pos: int,
+    max_output: int,
+) -> tuple[bytes, int] | None:
+    """Decompress one gzip member with strict streaming output cap enforcement."""
+    decomp = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    chunks: list[bytes] = []
+    out_len = 0
+    cur = start_pos
+    total = len(raw_rd)
+
+    try:
+        while not decomp.eof:
+            if decomp.unconsumed_tail:
+                src = decomp.unconsumed_tail
+            else:
+                if cur >= total:
+                    return None
+                src = raw_rd[cur : cur + 65536]
+                cur += len(src)
+            budget = max_output - out_len
+            if budget < 0:
+                return None
+            piece = decomp.decompress(src, budget + 1)
+            out_len += len(piece)
+            if out_len > max_output:
+                return None
+            if piece:
+                chunks.append(piece)
+            if decomp.unconsumed_tail and not decomp.eof:
+                return None
+    except zlib.error:
+        return None
+
+    end_pos = cur - len(decomp.unused_data)
+    if end_pos <= start_pos:
+        return None
+    return b"".join(chunks), end_pos
+
+
+def _parse_cpio_stream(cpio_bytes: bytes, start_pos: int, state: dict[str, Any]) -> int | None:
+    """Parse one complete SVR4 newc (`070701`) / crc (`070702`) CPIO archive through TRAILER!!!."""
+    pos = start_pos
+    total = len(cpio_bytes)
+    while pos + 110 <= total:
+        magic = cpio_bytes[pos : pos + 6]
+        if magic not in (b"070701", b"070702"):
+            return None
+        try:
+            mode = int(cpio_bytes[pos + 14 : pos + 22], 16)
+            nlink = int(cpio_bytes[pos + 38 : pos + 46], 16)
+            filesize = int(cpio_bytes[pos + 54 : pos + 62], 16)
+            namesize = int(cpio_bytes[pos + 94 : pos + 102], 16)
+            c_check = int(cpio_bytes[pos + 102 : pos + 110], 16)
+        except ValueError:
+            return None
+        if namesize <= 0 or pos + 110 + namesize > total:
+            return None
+        if cpio_bytes[pos + 110 + namesize - 1] != 0:
+            return None
+        raw_name = cpio_bytes[pos + 110 : pos + 110 + namesize - 1]
+        if b"\x00" in raw_name:
+            return None
+        name = raw_name.decode("utf-8", errors="surrogateescape")
+        data_start = pos + ((110 + namesize + 3) & ~3)
+        data_end = data_start + filesize
+        if data_end > total:
+            return None
+        next_pos = data_start + ((filesize + 3) & ~3)
+        if next_pos > total:
+            if filesize != 0:
+                return None
+            next_pos = total
+
+        if magic == b"070702" and (mode & 0o170000) == 0o100000:
+            if (sum(cpio_bytes[data_start:data_end]) & 0xFFFFFFFF) != c_check:
+                return None
+
+        if name == "TRAILER!!!":
+            if filesize != 0:
+                return None
+            return next_pos
+
+        if name == ".":
+            if (mode & 0o170000) != 0o040000:
+                state["strict_ok"] = False
+            pos = next_pos
+            continue
+
+        clean = name[2:] if name.startswith("./") else name
+        if not clean or clean.startswith("/") or clean.endswith("/"):
+            state["strict_ok"] = False
+            clean = clean.strip("/")
+        parts = [p for p in clean.split("/") if p]
+        if not parts or any(p in (".", "..") for p in parts):
+            state["strict_ok"] = False
+            pos = next_pos
+            continue
+
+        symlinks: set[str] = state["symlinks"]
+        for depth in range(1, len(parts)):
+            if "/".join(parts[:depth]) in symlinks:
+                state["strict_ok"] = False
+                break
+
+        entry_path = "/".join(parts)
+        ftype = mode & 0o170000
+        is_regular = ftype == 0o100000
+        is_symlink = ftype == 0o120000
+        is_exec = (mode & 0o111) != 0
+
+        if is_symlink:
+            symlinks.add(entry_path)
+
+        # Record kernel module release directories (`lib/modules/<kver>/...`).
+        if len(parts) >= 3 and parts[0] == "lib" and parts[1] == "modules" and parts[2] != "modules.boot":
+            state["module_kvers"].add(parts[2])
+
+        # Record stock Android indicators.
+        if entry_path == "init.rc":
+            state["android_markers"].add("init_rc")
+        elif entry_path == "sepolicy":
+            state["android_markers"].add("sepolicy")
+        elif entry_path == "prop.default" or entry_path == "default.prop":
+            state["android_markers"].add("prop_default")
+        elif entry_path == "system/bin/init":
+            if is_regular and cpio_bytes[data_start : data_start + 4] == b"\x7fELF":
+                state["android_markers"].add("system_bin_init")
+        elif parts[0] == "first_stage_ramdisk" and len(parts) >= 2:
+            if parts[1].startswith("fstab."):
+                state["android_markers"].add("fstab")
+
+        if parts[0] == "init":
+            if len(parts) > 1:
+                state["strict_ok"] = False
+            else:
+                state["init_count"] += 1
+                if state["init_count"] > 1:
+                    state["strict_ok"] = False
+                state["init_mode"] = mode
+                state["init_is_regular"] = is_regular
+                state["init_is_exec"] = is_exec
+                state["init_is_symlink"] = is_symlink
+                state["init_nlink"] = nlink
+                if is_regular:
+                    payload = cpio_bytes[data_start:data_end]
+                    state["init_bytes"] = payload
+                    if payload.startswith(b"\x7fELF"):
+                        state["is_elf_init"] = True
+                        state["android_markers"].add("elf_init")
+                elif is_symlink:
+                    tgt = cpio_bytes[data_start:data_end].decode("utf-8", errors="replace").strip()
+                    state["init_bytes"] = None
+                    state["init_symlink_target"] = tgt
+                    if tgt.endswith("system/bin/init"):
+                        state["android_markers"].add("init_symlink_system_bin_init")
+                else:
+                    state["init_bytes"] = None
+
+        pos = next_pos
+    return None
+
+
+def _consume_cpio_buffer(buf: bytes, state: dict[str, Any]) -> bool:
+    pos = 0
+    total = len(buf)
+    if total < 6 or buf[:6] not in (b"070701", b"070702"):
+        return False
+    found_any = False
+    while pos < total:
+        if found_any:
+            while pos < total and buf[pos] == 0:
+                pos += 1
+            if pos >= total:
+                break
+            if (pos & 3) != 0:
+                return False
+        if buf[pos : pos + 6] not in (b"070701", b"070702"):
+            return False
+        nxt = _parse_cpio_stream(buf, pos, state)
+        if nxt is None or nxt <= pos:
+            return False
+        found_any = True
+        pos = nxt
+    return found_any
+
+
+def _is_headless_init_payload(payload: bytes) -> bool:
+    """Return True iff payload is a valid headless-phone shell `/init` script."""
+    if not payload or len(payload) > MAX_HEADLESS_INIT_BYTES:
+        return False
+    if payload.startswith(b"\x7fELF"):
+        return False
+    if not payload.startswith(b"#!"):
+        return False
+    if b"\x00" in payload:
+        return False
+    try:
+        text = payload.decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+    has_root_part = "headless.root_part=" in text
+    has_marker = ("headless-init" in text) or ("headless-phone" in text) or ("headless.shell=" in text)
+    has_switch_root = "switch_root" in text
+    return has_root_part and has_marker and has_switch_root
+
+
+def inspect_initramfs(
+    raw_rd: bytes,
+    *,
+    max_decompressed: int = MAX_INITRAMFS_DECOMPRESSED,
+) -> dict[str, Any]:
+    """Decode and inspect a Linux initramfs buffer (raw CPIO, gzip, legacy LZ4) with strict memory caps."""
+    state: dict[str, Any] = {
+        "strict_ok": True,
+        "init_bytes": None,
+        "init_mode": 0,
+        "init_is_regular": False,
+        "init_is_exec": False,
+        "init_is_symlink": False,
+        "init_symlink_target": None,
+        "init_nlink": 0,
+        "init_count": 0,
+        "is_elf_init": False,
+        "symlinks": set(),
+        "android_markers": set(),
+        "module_kvers": set(),
+    }
+
+    pos = 0
+    total = len(raw_rd)
+    parsed_any = False
+    total_decompressed = 0
+    error: str | None = None
+
+    while pos < total:
+        while pos < total and raw_rd[pos] == 0:
+            pos += 1
+        if pos >= total:
+            break
+
+        if raw_rd[pos : pos + 6] in (b"070701", b"070702"):
+            if (pos & 3) != 0:
+                error = "misaligned raw CPIO archive header"
+                parsed_any = False
+                break
+            nxt = _parse_cpio_stream(raw_rd, pos, state)
+            if nxt is None or nxt <= pos:
+                error = "malformed raw CPIO archive"
+                parsed_any = False
+                break
+            parsed_any = True
+            pos = nxt
+            continue
+
+        if raw_rd[pos : pos + 2] == b"\x1f\x8b":
+            rem_cap = max_decompressed - total_decompressed
+            res = decompress_gzip_member_bounded(raw_rd, pos, rem_cap)
+            if res is None:
+                error = "gzip initramfs decompression failed or exceeded bound"
+                parsed_any = False
+                break
+            payload, end_pos = res
+            total_decompressed += len(payload)
+            if not _consume_cpio_buffer(payload, state):
+                error = "malformed CPIO inside gzip initramfs"
+                parsed_any = False
+                break
+            parsed_any = True
+            pos = end_pos
+            continue
+
+        if raw_rd[pos : pos + 4] == b"\x02\x21\x4c\x18":
+            rem_cap = max_decompressed - total_decompressed
+            res = decompress_lz4_legacy_stream(raw_rd, pos, rem_cap)
+            if res is None:
+                error = "legacy LZ4 initramfs decompression failed or exceeded bound"
+                parsed_any = False
+                break
+            payload, end_pos = res
+            total_decompressed += len(payload)
+            if not _consume_cpio_buffer(payload, state):
+                error = "malformed CPIO inside legacy LZ4 initramfs"
+                parsed_any = False
+                break
+            parsed_any = True
+            pos = end_pos
+            continue
+
+        error = f"unsupported or corrupt initramfs member magic {raw_rd[pos : pos + 4]!r}"
+        parsed_any = False
+        break
+
+    valid_strict = bool(parsed_any and error is None and state["strict_ok"])
+    init_bytes = state["init_bytes"]
+    is_headless = bool(
+        valid_strict
+        and state["init_count"] == 1
+        and state["init_is_regular"]
+        and state["init_is_exec"]
+        and state["init_nlink"] == 1
+        and isinstance(init_bytes, bytes)
+        and _is_headless_init_payload(init_bytes)
+        and not state["android_markers"]
+    )
+
+    if not parsed_any:
+        init_kind: str | None = "unreadable"
+    elif is_headless:
+        init_kind = "headless-script"
+    elif state["is_elf_init"]:
+        init_kind = "elf"
+    elif state["init_is_symlink"]:
+        init_kind = "symlink"
+    elif isinstance(init_bytes, bytes) and init_bytes.startswith(b"#!"):
+        init_kind = "script"
+    elif state["init_count"] == 0:
+        init_kind = "missing"
+    else:
+        init_kind = "other"
+
+    return {
+        "parsed": parsed_any and error is None,
+        "valid_strict": valid_strict,
+        "error": error,
+        "init_bytes": init_bytes if (parsed_any and error is None) else None,
+        "init_kind": init_kind,
+        "init_count": state["init_count"],
+        "is_elf_init": bool(parsed_any and error is None and state["is_elf_init"]),
+        "is_headless_init": is_headless,
+        "android_markers": sorted(state["android_markers"]) if (parsed_any and error is None) else [],
+        "module_kvers": sorted(state["module_kvers"]) if (parsed_any and error is None) else [],
+    }
+
+
+def _is_region_empty(path: pathlib.Path, chunk_size: int = EMPTY_CHUNK_BYTES) -> bool:
+    """Return True iff file/partition is 0-length or EVERY byte across the entire partition is 0x00 or 0xFF."""
+    if chunk_size <= 0:
+        chunk_size = EMPTY_CHUNK_BYTES
+    try:
+        with path.open("rb") as fp:
+            first_chunk = fp.read(chunk_size)
+            if not first_chunk:
+                return True
+            fill = first_chunk[0]
+            if fill not in (0x00, 0xFF):
+                return False
+            fill_byte = bytes([fill])
+            if first_chunk.strip(fill_byte):
+                return False
+            while True:
+                buf = fp.read(chunk_size)
+                if not buf:
+                    break
+                if buf.strip(fill_byte):
+                    return False
+            return True
+    except OSError:
+        return False
+
+
+def _read_slice(path: pathlib.Path, offset: int, size: int) -> bytes | None:
+    if size <= 0 or size > MAX_RAMDISK_READ_BYTES:
+        return None
+    try:
+        with path.open("rb") as fp:
+            fp.seek(offset)
+            data = fp.read(size)
+    except OSError:
+        return None
+    if len(data) != size:
+        return None
+    return data
+
+
+def extract_ramdisk_kvers(
+    *,
+    boot_path: pathlib.Path | None = None,
+    vendor_boot_path: pathlib.Path | None = None,
+    vendor_kernel_boot_path: pathlib.Path | None = None,
+) -> set[str]:
+    """Extract kernel release names from `lib/modules/<kver>/` inside slot ramdisk(s)."""
+    kvers: set[str] = set()
+    for vpath in (vendor_kernel_boot_path, vendor_boot_path):
+        if vpath is None or not vpath.exists() or _is_region_empty(vpath):
+            continue
+        try:
+            vinfo = parse_boot_image_file(vpath)
+        except (ValueError, struct.error, OSError):
+            continue
+        if vinfo.get("format") != "vendor_boot":
+            continue
+        rd_base = int(vinfo.get("vendor_ramdisk_offset") or 0)
+        rd_total = int(vinfo.get("vendor_ramdisk_size") or 0)
+        table = vinfo.get("ramdisk_table") or []
+        if table:
+            for entry in table:
+                esize = int(entry.get("size") or 0)
+                eoff = int(entry.get("offset") or 0)
+                raw = _read_slice(vpath, rd_base + eoff, esize)
+                if raw:
+                    rd = inspect_initramfs(raw)
+                    kvers.update(rd["module_kvers"])
+        elif rd_total > 0:
+            raw = _read_slice(vpath, rd_base, rd_total)
+            if raw:
+                rd = inspect_initramfs(raw)
+                kvers.update(rd["module_kvers"])
+
+    if boot_path is not None and boot_path.exists() and not _is_region_empty(boot_path):
+        try:
+            binfo = parse_boot_image_file(boot_path)
+        except (ValueError, struct.error, OSError):
+            binfo = None
+        if binfo and binfo.get("format") == "boot" and int(binfo.get("ramdisk_size") or 0) > 0:
+            raw = _read_slice(boot_path, int(binfo["ramdisk_offset"]), int(binfo["ramdisk_size"]))
+            if raw:
+                rd = inspect_initramfs(raw)
+                kvers.update(rd["module_kvers"])
+    return kvers
+
+
+def classify_slot(
+    *,
+    boot_path: pathlib.Path | None = None,
+    init_boot_path: pathlib.Path | None = None,
+    vendor_boot_path: pathlib.Path | None = None,
+    vendor_kernel_boot_path: pathlib.Path | None = None,
+) -> dict[str, Any]:
+    """Classify an Android A/B slot as `headless-phone` | `android` | `empty` | `unknown` (fail-closed)."""
+    result: dict[str, Any] = {
+        "classification": "unknown",
+        "reason": "",
+        "boot": None,
+        "init_boot": None,
+        "vendor_boot": None,
+        "vendor_kernel_boot": None,
+        "init_kind": None,
+        "has_avb_footer": False,
+        "shell_mode": False,
+        "cmdline": "",
+        "module_kvers": [],
+    }
+
+    if boot_path is None or not boot_path.exists():
+        result["reason"] = "boot partition path missing or unreadable"
+        return result
+
+    companions = [
+        ("init_boot", init_boot_path),
+        ("vendor_boot", vendor_boot_path),
+        ("vendor_kernel_boot", vendor_kernel_boot_path),
+    ]
+
+    if _is_region_empty(boot_path):
+        non_empty_companions = [
+            name for name, p in companions if p is not None and p.exists() and not _is_region_empty(p)
+        ]
+        if not non_empty_companions:
+            result["classification"] = "empty"
+            result["reason"] = "boot partition is completely erased/zeroed"
+            return result
+        result["reason"] = f"boot partition is empty but companion partition(s) {non_empty_companions} are non-empty"
+        return result
+
+    try:
+        boot_info = parse_boot_image_file(boot_path)
+    except (ValueError, struct.error, OSError) as exc:
+        result["reason"] = f"boot partition failed header validation: {exc}"
+        return result
+    if boot_info.get("format") != "boot":
+        result["reason"] = f"boot partition is not an ANDROID! image (got {boot_info.get('format')})"
+        return result
+    result["boot"] = boot_info
+
+    avb_footer_present = has_avb_footer(boot_path)
+
+    if init_boot_path is not None and init_boot_path.exists() and not _is_region_empty(init_boot_path):
+        try:
+            ib_info = parse_boot_image_file(init_boot_path)
+        except (ValueError, struct.error, OSError) as exc:
+            result["reason"] = f"init_boot partition failed header validation: {exc}"
+            return result
+        if ib_info.get("format") != "boot" or ib_info.get("header_version") != 4:
+            result["reason"] = "init_boot partition is not a valid ANDROID! v4 image"
+            return result
+        result["init_boot"] = ib_info
+        if has_avb_footer(init_boot_path):
+            avb_footer_present = True
+
+    for key, vpath in (("vendor_boot", vendor_boot_path), ("vendor_kernel_boot", vendor_kernel_boot_path)):
+        if vpath is not None and vpath.exists() and not _is_region_empty(vpath):
+            try:
+                vinfo = parse_boot_image_file(vpath)
+            except (ValueError, struct.error, OSError) as exc:
+                result["reason"] = f"{key} partition failed header validation: {exc}"
+                return result
+            if vinfo.get("format") != "vendor_boot":
+                result["reason"] = f"{key} partition is not a valid VNDRBOOT image"
+                return result
+            result[key] = vinfo
+
+    result["has_avb_footer"] = avb_footer_present
+
+    cmd_parts = [
+        str(boot_info.get("cmdline") or ""),
+        str((result["vendor_boot"] or {}).get("cmdline") or ""),
+        str((result["vendor_kernel_boot"] or {}).get("cmdline") or ""),
+    ]
+    combined_cmdline = " ".join(part for part in cmd_parts if part).strip()
+    result["cmdline"] = combined_cmdline
+    result["shell_mode"] = has_shell_mode_flag(combined_cmdline)
+
+    # Inspect ALL present non-empty generic ramdisks (`boot` AND `init_boot`) so mixed boot+init_boot cannot spoof.
+    ramdisk_sources: list[tuple[str, pathlib.Path, int, int]] = []
+    if int(boot_info.get("ramdisk_size") or 0) > 0:
+        ramdisk_sources.append(
+            ("boot", boot_path, int(boot_info["ramdisk_offset"]), int(boot_info["ramdisk_size"]))
+        )
+    if result["init_boot"] is not None:
+        assert init_boot_path is not None
+        ib_rd_size = int(result["init_boot"].get("ramdisk_size") or 0)
+        if ib_rd_size <= 0:
+            result["classification"] = "unknown"
+            result["reason"] = "non-empty init_boot partition has ramdisk_size=0"
+            return result
+        ramdisk_sources.append(
+            ("init_boot", init_boot_path, int(result["init_boot"]["ramdisk_offset"]), ib_rd_size)
+        )
+
+    if not ramdisk_sources:
+        if avb_footer_present:
+            result["classification"] = "android"
+            result["reason"] = "valid ANDROID! kernel-only boot image with AVBf footer (no headless ramdisk)"
+            return result
+        result["reason"] = "valid ANDROID! boot image has no inspectable generic ramdisk"
+        return result
+
+    inspected: list[tuple[str, dict[str, Any] | None, str | None]] = []
+    kvers: set[str] = set()
+    for src_name, rd_path, rd_offset, rd_size in ramdisk_sources:
+        raw_rd = _read_slice(rd_path, rd_offset, rd_size)
+        if raw_rd is None:
+            inspected.append((src_name, None, f"unable to read {src_name} generic ramdisk ({rd_size} bytes) within safety bound"))
+            continue
+        rd_info = inspect_initramfs(raw_rd)
+        inspected.append((src_name, rd_info, rd_info.get("error")))
+        kvers.update(rd_info["module_kvers"])
+
+    if len(inspected) == 1:
+        _, only_info, only_err = inspected[0]
+        result["init_kind"] = only_info["init_kind"] if (only_info is not None and not only_err) else "unreadable"
+    else:
+        if any(info is None or not info["parsed"] or bool(err) for _, info, err in inspected):
+            result["init_kind"] = "unreadable"
+        elif all(info is not None and info["is_headless_init"] for _, info, _ in inspected):
+            result["init_kind"] = "headless-script"
+        elif any(info is not None and info["is_elf_init"] for _, info, _ in inspected):
+            result["init_kind"] = "elf"
+        else:
+            result["init_kind"] = "mixed"
+
+    # Collect kernel release directories from vendor_boot/vendor_kernel_boot ramdisks as well.
+    if result["vendor_boot"] is not None or result["vendor_kernel_boot"] is not None:
+        kvers.update(
+            extract_ramdisk_kvers(
+                boot_path=None,
+                vendor_boot_path=vendor_boot_path if result["vendor_boot"] is not None else None,
+                vendor_kernel_boot_path=vendor_kernel_boot_path if result["vendor_kernel_boot"] is not None else None,
+            )
+        )
+    result["module_kvers"] = sorted(kvers)
+
+    any_unreadable = any(info is None or not info["parsed"] or bool(err) for _, info, err in inspected)
+    any_headless = any(info is not None and info["is_headless_init"] for _, info, _ in inspected)
+    all_headless = all(info is not None and info["is_headless_init"] for _, info, _ in inspected)
+    elf_sources = [src for src, info, _ in inspected if info is not None and info["is_elf_init"]]
+    android_markers = sorted(
+        {m for _, info, _ in inspected if info is not None for m in info["android_markers"]}
+    )
+
+    # Fail closed if ANY present non-empty generic ramdisk failed read/decompression/CPIO parsing!
+    # NEVER classify a partially unreadable slot as 'android' (which would allow cleanup to prune modules).
+    if any_unreadable:
+        result["classification"] = "unknown"
+        errs = [
+            f"{src}: {err or 'unreadable'}"
+            for src, info, err in inspected
+            if info is None or not info["parsed"] or bool(err)
+        ]
+        result["reason"] = f"initramfs inspection failed ({'; '.join(errs)})"
+        return result
+
+    # Conflicting / mixed signals or Android markers in ANY generic ramdisk NEVER classify as headless-phone!
+    if elf_sources or android_markers:
+        if any_headless:
+            result["classification"] = "unknown"
+            markers_str = ", ".join(android_markers) if android_markers else "elf_init"
+            result["reason"] = (
+                f"conflicting generic ramdisks across {[s for s, _, _ in inspected]}: "
+                f"headless-phone /init alongside Android markers ({markers_str})"
+            )
+            return result
+        result["classification"] = "android"
+        if elf_sources:
+            result["reason"] = f"generic ramdisk ({', '.join(elf_sources)}) /init is an ELF binary (stock Android/GrapheneOS)"
+        else:
+            result["reason"] = f"generic ramdisk contains Android markers: {', '.join(android_markers)}"
+        return result
+
+    # Strict positive match for headless-phone: EVERY present generic ramdisk verified headless + cmdline marker.
+    if all_headless and int(boot_info.get("kernel_size") or 0) > 0:
+        if "headless.root_part=" not in combined_cmdline:
+            result["classification"] = "unknown"
+            result["reason"] = (
+                "ramdisk contains headless-phone /init, but slot cmdline lacks headless.root_part= "
+                "(possible mixed/partial flash)"
+            )
+            return result
+        result["classification"] = "headless-phone"
+        result["reason"] = "verified ANDROID! boot image with headless-phone /init script"
+        return result
+
+    if avb_footer_present:
+        result["classification"] = "android"
+        result["reason"] = "valid ANDROID! image carries AVBf signature footer and non-headless ramdisk"
+        return result
+
+    result["classification"] = "unknown"
+    kinds = [f"{src}={info['init_kind'] if info else 'unreadable'}" for src, info, _ in inspected]
+    result["reason"] = f"unrecognized non-headless /init ({', '.join(kinds)})"
+    return result

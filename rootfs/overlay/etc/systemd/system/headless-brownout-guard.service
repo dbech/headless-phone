@@ -1,0 +1,29 @@
+# Low-battery and weak-charger brownout protection daemon for headless-phone.
+#
+# Prevents battery depletion and voltage collapse under heavy workloads (e.g.
+# 5V/500mA USB-SDP net battery drain) by shedding active configured systemd
+# units before hardware brownout and optionally resuming them once power recovers.
+#
+# Disable brownout protection cleanly (and re-enable anytime):
+#   sudo systemctl disable --now headless-brownout-guard.service
+#   sudo systemctl enable --now headless-brownout-guard.service
+#
+# Optional configuration (KEY=VALUE, safely parsed without shell evaluation):
+#   /etc/headless-phone/brownout-guard.conf
+#
+# Inspect status or manually resume shed units:
+#   headless-brownout-guard.py --status
+#   sudo headless-brownout-guard.py --resume
+
+[Unit]
+Description=Headless-phone low-battery and weak-charger brownout protection guard
+After=headless-charge-limit.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/headless-brownout-guard.py
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

@@ -139,6 +139,7 @@ PACKAGES=(
   firmware-realtek
   python3
   python3-yaml
+  zstd
   locales
   tzdata
   htop
@@ -155,7 +156,7 @@ GPU_HOOKS=()
 SENSORS_HOOKS=()
 GNSS_HOOKS=()
 USER_GROUPS="sudo,dialout,plugdev,kvm,audio,video"
-ENABLE_SERVICES="systemd-networkd.service systemd-resolved.service ssh.service avahi-daemon.service headless-firstboot.service headless-mount-vendor.service headless-mark-boot-ok.service headless-usb-role.service headless-charge-limit.service"
+ENABLE_SERVICES="systemd-networkd.service systemd-resolved.service ssh.service avahi-daemon.service headless-firstboot.service headless-mount-vendor.service headless-mark-boot-ok.service headless-usb-role.service headless-charge-limit.service headless-brownout-guard.service"
 
 # Stage device metadata and modprobe files directly on the host so arbitrary characters
 # (e.g. apostrophes in DEVICE_NAME) are never interpolated into mmdebstrap hook shell strings.
@@ -277,6 +278,29 @@ if [[ "${BUILD_GNSS_RUNTIME}" == "1" ]]; then
   )
 fi
 
+SYSTEM_BUNDLE_ARGS=(
+  --device "${DEVICE}"
+  --overlay-dir "${REPO_ROOT}/rootfs/overlay"
+  --conf-stage "${CONF_STAGE}"
+  --output-tar "${ROOTFS_OUT}/headless-phone-system-${DEVICE}.tar.zst"
+  --output-manifest "${CONF_STAGE}/installed-system-manifest.json"
+)
+if [[ -n "${HEADLESS_VERSION:-}" ]]; then
+  SYSTEM_BUNDLE_ARGS+=(--version "${HEADLESS_VERSION}")
+fi
+if [[ -n "${GITHUB_SHA:-}" ]]; then
+  SYSTEM_BUNDLE_ARGS+=(--git-sha "${GITHUB_SHA}")
+fi
+if [[ -n "${TPU_STAGE}" ]]; then SYSTEM_BUNDLE_ARGS+=(--tpu-stage "${TPU_STAGE}"); fi
+if [[ -n "${CAMERA_STAGE}" ]]; then SYSTEM_BUNDLE_ARGS+=(--camera-stage "${CAMERA_STAGE}"); fi
+if [[ -n "${GPU_STAGE}" ]]; then SYSTEM_BUNDLE_ARGS+=(--gpu-stage "${GPU_STAGE}"); fi
+if [[ -n "${SENSORS_STAGE}" ]]; then SYSTEM_BUNDLE_ARGS+=(--sensors-stage "${SENSORS_STAGE}"); fi
+if [[ -n "${GNSS_STAGE}" ]]; then SYSTEM_BUNDLE_ARGS+=(--gnss-stage "${GNSS_STAGE}"); fi
+
+echo "=== Packaging headless-phone-system-${DEVICE}.tar.zst OTA bundle ==="
+python3 "${REPO_ROOT}/rootfs/build_system_bundle.py" "${SYSTEM_BUNDLE_ARGS[@]}"
+chmod 0644 "${CONF_STAGE}/installed-system-manifest.json"
+
 PKG_CSV="$(IFS=,; echo "${PACKAGES[*]}")"
 
 echo "=== Bootstrapping Debian ${DEBIAN_SUITE} (arm64, mode=${BOOTSTRAP_MODE}, docker=${INSTALL_DOCKER}) for ${DEVICE} ==="
@@ -294,7 +318,7 @@ mmdebstrap \
   --customize-hook="printf '%s:%s\n' '${DEFAULT_USER}' '${DEFAULT_PASS}' | chroot \"\$1\" chpasswd" \
   --customize-hook="printf '%s ALL=(ALL) NOPASSWD:ALL\n' '${DEFAULT_USER}' > \"\$1/etc/sudoers.d/90-headless-phone\" && chmod 0440 \"\$1/etc/sudoers.d/90-headless-phone\"" \
   --customize-hook="chroot \"\$1\" passwd -l root" \
-  --customize-hook="chmod 0644 \"\$1/usr/local/lib/headless_bionic.py\" && chmod 0755 \"\$1/usr/local/bin/\"headless-*.py \"\$1/usr/local/sbin/headless-cloud-init.py\" \"\$1/usr/local/sbin/headless-firstboot.sh\" \"\$1/usr/local/sbin/headless-mark-boot-ok.py\" \"\$1/usr/local/sbin/headless-mount-vendor.py\" \"\$1/usr/local/sbin/headless-display-off.py\" \"\$1/usr/local/sbin/headless-power-metrics.py\" \"\$1/usr/local/sbin/headless-usb-role.sh\" \"\$1/usr/local/sbin/headless-charge-limit.sh\" && ln -sf /usr/local/sbin/headless-cloud-init.py \"\$1/usr/local/bin/cloud-init\"" \
+  --customize-hook="chmod 0644 \"\$1/usr/local/lib/\"headless_*.py && chmod 0755 \"\$1/usr/local/bin/\"headless-*.py \"\$1/usr/local/sbin/\"headless-* && ln -sf /usr/local/sbin/headless-cloud-init.py \"\$1/usr/local/bin/cloud-init\" && ln -sf /usr/local/sbin/headless-update.py \"\$1/usr/local/sbin/headless-update\" && ln -sf /usr/local/sbin/headless-brownout-guard.py \"\$1/usr/local/sbin/headless-brownout-guard\" && install -d -m 0755 \"\$1/var/lib/headless-phone\" && install -m 0644 '${CONF_STAGE}/installed-system-manifest.json' \"\$1/var/lib/headless-phone/installed-system-manifest.json\"" \
   --customize-hook="rm -f \"\$1/etc/ssh/ssh_host_\"*_key \"\$1/etc/ssh/ssh_host_\"*_key.pub" \
   --customize-hook="rm -f \"\$1/etc/machine-id\" \"\$1/var/lib/dbus/machine-id\" && : > \"\$1/etc/machine-id\"" \
   --customize-hook="install -d -m 0700 -o 0 -g 0 \"\$1/var/lib/cloud/seed/nocloud\"" \
@@ -313,6 +337,9 @@ mmdebstrap \
   --customize-hook="test ! -s \"\$1/etc/machine-id\"" \
   --customize-hook="test \"\$(readlink \"\$1/etc/resolv.conf\")\" = /run/systemd/resolve/stub-resolv.conf" \
   --customize-hook="test \"\$(readlink \"\$1/usr/local/bin/cloud-init\")\" = /usr/local/sbin/headless-cloud-init.py" \
+  --customize-hook="test \"\$(readlink \"\$1/usr/local/sbin/headless-update\")\" = /usr/local/sbin/headless-update.py" \
+  --customize-hook="test \"\$(readlink \"\$1/usr/local/sbin/headless-brownout-guard\")\" = /usr/local/sbin/headless-brownout-guard.py" \
+  --customize-hook="test -s \"\$1/var/lib/headless-phone/installed-system-manifest.json\"" \
   "${DEBIAN_SUITE}" \
   "${STAGE_DIR}/rootfs.tar" \
   "${DEBIAN_MIRROR}" \

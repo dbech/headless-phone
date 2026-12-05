@@ -1,0 +1,373 @@
+#!/usr/bin/env python3
+"""Build a headless-phone-system-<device>.tar.zst OTA bundle and Schema v1 manifest.
+
+Packages the managed overlay tree (`rootfs/overlay/`), device-generated
+`/etc/headless-phone/*` and `/etc/modprobe.d/90-headless-vendor-fw.conf`,
+compiled pure-bionic workers/shims, and canonical symlinks into a tiny
+deterministic `.tar.zst` archive consumable by `headless-update apply --system-bundle`.
+
+Also writes `installed-system-manifest.json` so `rootfs/build.sh` pre-seeds
+`/var/lib/headless-phone/installed-system-manifest.json` on fresh ext4 images.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime
+import hashlib
+import importlib.util
+import io
+import json
+import pathlib
+import shutil
+import subprocess
+import sys
+import tarfile
+from typing import Any, Sequence
+
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
+
+
+def _load_headless_update():
+    mod_path = REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / "sbin" / "headless-update.py"
+    spec = importlib.util.spec_from_file_location("headless_update_validator", mod_path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"failed to load {mod_path}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+DEFAULT_ENABLED_SERVICES: tuple[str, ...] = (
+    "headless-firstboot.service",
+    "headless-mount-vendor.service",
+    "headless-mark-boot-ok.service",
+    "headless-usb-role.service",
+    "headless-charge-limit.service",
+    "headless-brownout-guard.service",
+)
+
+DEFAULT_LIVE_RESTART_SERVICES: tuple[str, ...] = (
+    "headless-charge-limit.service",
+    "headless-brownout-guard.service",
+)
+
+MANAGED_SYMLINKS: tuple[tuple[str, str], ...] = (
+    ("/usr/local/bin/cloud-init", "/usr/local/sbin/headless-cloud-init.py"),
+    ("/usr/local/sbin/headless-update", "/usr/local/sbin/headless-update.py"),
+    ("/usr/local/sbin/headless-brownout-guard", "/usr/local/sbin/headless-brownout-guard.py"),
+)
+
+
+def _canonical_mode(abs_posix_path: str) -> int:
+    if abs_posix_path.startswith("/usr/local/bin/") or abs_posix_path.startswith("/usr/local/sbin/"):
+        return 0o755
+    if abs_posix_path.startswith("/usr/local/lib/headless-"):
+        return 0o755
+    return 0o644
+
+
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _collect_staged_files(
+    *,
+    overlay_dir: pathlib.Path,
+    conf_stage: pathlib.Path,
+    tpu_stage: pathlib.Path | None = None,
+    camera_stage: pathlib.Path | None = None,
+    gpu_stage: pathlib.Path | None = None,
+    sensors_stage: pathlib.Path | None = None,
+    gnss_stage: pathlib.Path | None = None,
+) -> dict[str, tuple[bytes, int]]:
+    """Return {abs_posix_path: (content_bytes, mode)} for all regular managed files."""
+    files: dict[str, tuple[bytes, int]] = {}
+
+    if not overlay_dir.is_dir():
+        raise RuntimeError(f"overlay directory missing: {overlay_dir}")
+
+    for src in sorted(overlay_dir.rglob("*")):
+        rel_parts = src.relative_to(overlay_dir).parts
+        if "__pycache__" in rel_parts or src.suffix == ".pyc":
+            continue
+        if src.is_dir():
+            continue
+        if src.is_symlink():
+            raise RuntimeError(f"unexpected symlink in overlay tree: {src}")
+        abs_path = "/" + "/".join(rel_parts)
+        files[abs_path] = (src.read_bytes(), _canonical_mode(abs_path))
+
+    # Required device-generated config files from CONF_STAGE.
+    for fname, dest in (
+        ("device", "/etc/headless-phone/device"),
+        ("device.conf", "/etc/headless-phone/device.conf"),
+        ("bootctrl.conf", "/etc/headless-phone/bootctrl.conf"),
+        ("vendor.conf", "/etc/headless-phone/vendor.conf"),
+    ):
+        src = conf_stage / fname
+        if not src.is_file():
+            raise RuntimeError(f"required staged config file missing: {src}")
+        files[dest] = (src.read_bytes(), 0o644)
+
+    modprobe_src = conf_stage / "90-headless-vendor-fw.conf"
+    if modprobe_src.is_file():
+        files["/etc/modprobe.d/90-headless-vendor-fw.conf"] = (modprobe_src.read_bytes(), 0o644)
+
+    runtime_specs: list[tuple[pathlib.Path | None, list[tuple[str, str]]]] = [
+        (
+            tpu_stage,
+            [
+                ("headless-tpu-worker", "/usr/local/lib/headless-tpu/headless-tpu-worker"),
+                ("shim/libedgetpu_client.google.so", "/usr/local/lib/headless-tpu/shim/libedgetpu_client.google.so"),
+                ("shim/libmetrics_logger.so", "/usr/local/lib/headless-tpu/shim/libmetrics_logger.so"),
+                ("shim/liblog.so", "/usr/local/lib/headless-tpu/shim/liblog.so"),
+            ],
+        ),
+        (
+            camera_stage,
+            [
+                ("headless-camera-worker", "/usr/local/lib/headless-camera/headless-camera-worker"),
+                ("shim/usf_spectral_api.so", "/usr/local/lib/headless-camera/shim/usf_spectral_api.so"),
+                ("shim/libheadless_catpipe_shim.so", "/usr/local/lib/headless-camera/shim/libheadless_catpipe_shim.so"),
+            ],
+        ),
+        (
+            gpu_stage,
+            [
+                ("headless-gpu-worker", "/usr/local/lib/headless-gpu/headless-gpu-worker"),
+            ],
+        ),
+        (
+            sensors_stage,
+            [
+                ("headless-sensors-worker", "/usr/local/lib/headless-sensors/headless-sensors-worker"),
+                ("shim/libheadless_nobinder.so", "/usr/local/lib/headless-sensors/shim/libheadless_nobinder.so"),
+            ],
+        ),
+        (
+            gnss_stage,
+            [
+                ("shim/libheadless_gnss_stubs.so", "/usr/local/lib/headless-gnss/shim/libheadless_gnss_stubs.so"),
+                (
+                    "shim/libcom.android.tethering.connectivity_native.so",
+                    "/usr/local/lib/headless-gnss/shim/libcom.android.tethering.connectivity_native.so",
+                ),
+            ],
+        ),
+    ]
+
+    for stage_dir, entries in runtime_specs:
+        if stage_dir is None:
+            continue
+        for rel_src, dest in entries:
+            src = stage_dir / pathlib.PurePosixPath(rel_src)
+            if not src.is_file():
+                raise RuntimeError(f"expected built runtime artifact missing: {src}")
+            files[dest] = (src.read_bytes(), 0o755)
+
+    return files
+
+
+def build_system_bundle(
+    *,
+    device: str,
+    version: str,
+    git_sha: str,
+    overlay_dir: pathlib.Path,
+    conf_stage: pathlib.Path,
+    output_tar: pathlib.Path,
+    output_manifest: pathlib.Path | None = None,
+    tpu_stage: pathlib.Path | None = None,
+    camera_stage: pathlib.Path | None = None,
+    gpu_stage: pathlib.Path | None = None,
+    sensors_stage: pathlib.Path | None = None,
+    gnss_stage: pathlib.Path | None = None,
+    default_enabled_services: Sequence[str] = DEFAULT_ENABLED_SERVICES,
+    live_restart_services: Sequence[str] = DEFAULT_LIVE_RESTART_SERVICES,
+    built_at: str | None = None,
+) -> dict[str, Any]:
+    """Assemble Schema v1 `system-manifest.json` and compressed `.tar.zst` bundle."""
+    updater = _load_headless_update()
+    zstd_bin = shutil.which("zstd")
+    if not zstd_bin:
+        raise RuntimeError("zstd binary is required to compress headless-phone-system bundle")
+
+    files_map = _collect_staged_files(
+        overlay_dir=overlay_dir,
+        conf_stage=conf_stage,
+        tpu_stage=tpu_stage,
+        camera_stage=camera_stage,
+        gpu_stage=gpu_stage,
+        sensors_stage=sensors_stage,
+        gnss_stage=gnss_stage,
+    )
+
+    manifest_entries: list[dict[str, Any]] = []
+    sha_lines: list[tuple[str, str]] = []
+
+    for abs_path in sorted(files_map):
+        ok, reason = updater.validate_managed_path(abs_path)
+        if not ok:
+            raise RuntimeError(f"overlay path violates headless-update policy: {abs_path} ({reason})")
+        data, mode = files_map[abs_path]
+        digest = _sha256_bytes(data)
+        manifest_entries.append(
+            {
+                "path": abs_path,
+                "type": "file",
+                "mode": f"{mode:04o}",
+                "sha256": digest,
+                "size": len(data),
+                "conffile": abs_path.startswith("/etc/"),
+            }
+        )
+        sha_lines.append((f"payload/{abs_path.lstrip('/')}", digest))
+
+    for link_path, target in sorted(MANAGED_SYMLINKS):
+        ok_l, reason_l = updater.validate_managed_path(link_path)
+        if not ok_l:
+            raise RuntimeError(f"symlink path violates headless-update policy: {link_path} ({reason_l})")
+        ok_t, reason_t = updater.validate_managed_path(target)
+        if not ok_t:
+            raise RuntimeError(f"symlink target violates headless-update policy: {target} ({reason_t})")
+        if link_path in files_map:
+            raise RuntimeError(f"symlink path collides with regular file: {link_path}")
+        if target not in files_map:
+            raise RuntimeError(f"symlink target missing from staged bundle: {link_path} -> {target}")
+        manifest_entries.append(
+            {
+                "path": link_path,
+                "type": "symlink",
+                "target": target,
+            }
+        )
+
+    ts = built_at or datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    manifest: dict[str, Any] = {
+        "schema_version": 1,
+        "device": device,
+        "version": version,
+        "git_sha": git_sha,
+        "built_at": ts,
+        "payload_prefix": "payload",
+        "files": manifest_entries,
+        "default_enabled_services": list(default_enabled_services),
+        "live_restart_services": list(live_restart_services),
+    }
+
+    manifest_bytes = (json.dumps(manifest, indent=2, sort_keys=False) + "\n").encode("utf-8")
+    all_sums = [("system-manifest.json", _sha256_bytes(manifest_bytes)), *sha_lines]
+    all_sums.sort(key=lambda pair: pair[0])
+    sums_bytes = "".join(f"{digest}  {rel}\n" for rel, digest in all_sums).encode("utf-8")
+
+    # Build deterministic uncompressed tar in memory, then compress with zstd.
+    tar_buf = io.BytesIO()
+    with tarfile.open(fileobj=tar_buf, mode="w", format=tarfile.PAX_FORMAT) as tf:
+        def _add_bytes(arcname: str, payload: bytes, mode: int) -> None:
+            ti = tarfile.TarInfo(name=arcname)
+            ti.size = len(payload)
+            ti.mode = mode
+            ti.uid = 0
+            ti.gid = 0
+            ti.uname = "root"
+            ti.gname = "root"
+            ti.mtime = 0
+            tf.addfile(ti, io.BytesIO(payload))
+
+        _add_bytes("SHA256SUMS.txt", sums_bytes, 0o644)
+        _add_bytes("system-manifest.json", manifest_bytes, 0o644)
+        for abs_path in sorted(files_map):
+            data, mode = files_map[abs_path]
+            _add_bytes(f"payload/{abs_path.lstrip('/')}", data, mode)
+
+    output_tar.parent.mkdir(parents=True, exist_ok=True)
+    tmp_tar = output_tar.parent / f".{output_tar.name}.tmp"
+    try:
+        proc = subprocess.run(
+            [zstd_bin, "-q", "-19", "-T0", "-f", "-o", str(tmp_tar)],
+            input=tar_buf.getvalue(),
+            capture_output=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            err = proc.stderr.decode("utf-8", errors="replace").strip()
+            raise RuntimeError(f"zstd compression failed (rc={proc.returncode}): {err}")
+        tmp_tar.replace(output_tar)
+    finally:
+        tmp_tar.unlink(missing_ok=True)
+
+    if output_manifest is not None:
+        output_manifest.parent.mkdir(parents=True, exist_ok=True)
+        installed_manifest = dict(manifest)
+        installed_manifest.pop("payload_prefix", None)
+        output_manifest.write_text(
+            json.dumps(installed_manifest, indent=2, sort_keys=False) + "\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+
+    return manifest
+
+
+def _default_git_sha() -> str:
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(REPO_ROOT), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            return proc.stdout.strip()
+    except OSError:
+        pass
+    return "local"
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Package headless-phone-system-<device>.tar.zst and Schema v1 manifest."
+    )
+    parser.add_argument("--device", required=True)
+    parser.add_argument("--version", default="")
+    parser.add_argument("--git-sha", default="")
+    parser.add_argument("--overlay-dir", type=pathlib.Path, default=REPO_ROOT / "rootfs" / "overlay")
+    parser.add_argument("--conf-stage", required=True, type=pathlib.Path)
+    parser.add_argument("--tpu-stage", type=pathlib.Path, default=None)
+    parser.add_argument("--camera-stage", type=pathlib.Path, default=None)
+    parser.add_argument("--gpu-stage", type=pathlib.Path, default=None)
+    parser.add_argument("--sensors-stage", type=pathlib.Path, default=None)
+    parser.add_argument("--gnss-stage", type=pathlib.Path, default=None)
+    parser.add_argument("--output-tar", required=True, type=pathlib.Path)
+    parser.add_argument("--output-manifest", type=pathlib.Path, default=None)
+
+    args = parser.parse_args(argv)
+    git_sha = args.git_sha.strip() or _default_git_sha()
+    version = args.version.strip() or (f"git-{git_sha[:12]}" if git_sha != "local" else "local")
+
+    manifest = build_system_bundle(
+        device=args.device,
+        version=version,
+        git_sha=git_sha,
+        overlay_dir=args.overlay_dir,
+        conf_stage=args.conf_stage,
+        output_tar=args.output_tar,
+        output_manifest=args.output_manifest,
+        tpu_stage=args.tpu_stage,
+        camera_stage=args.camera_stage,
+        gpu_stage=args.gpu_stage,
+        sensors_stage=args.sensors_stage,
+        gnss_stage=args.gnss_stage,
+    )
+    print(
+        f"[build-system-bundle] wrote {args.output_tar} "
+        f"(device={manifest['device']}, version={manifest['version']}, entries={len(manifest['files'])})"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
