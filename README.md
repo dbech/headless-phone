@@ -110,7 +110,7 @@ python tools/flash.py \
   --reboot
 ```
 
-Ships with `openssh-server`, DHCPv4/IPv6 SLAAC, mDNS, and default credentials `pixel` / `headless` (change on first login).
+Ships with `openssh-server`, DHCPv4/IPv6 SLAAC, mDNS, NTP (`systemd-timesyncd`), and default credentials `pixel` / `headless` (change on first login).
 
 #### Option B: Wi-Fi + SSH key via flash-time NoCloud seed *(keeps password fallback)*
 
@@ -173,6 +173,7 @@ You can also pass `--config node.yaml` (or generate standalone seed files with `
   ```bash
   sudo apt update && sudo apt upgrade
   ```
+  *(On devices flashed from older images before `systemd-timesyncd` was baked in, if `apt update` fails OpenPGP/TLS date checks due to clock skew, set the UTC clock once with `sudo date -u -s "YYYY-MM-DD HH:MM:SS"` and run `sudo apt update && sudo apt install -y systemd-timesyncd`.)*
 - **Stock bootloader, radio & `/vendor` firmware blobs:** Use `tools/update-firmware.py` with an unpacked, signature-verified GrapheneOS or Google factory image directory. It updates `bootloader` across both A/B slots safely (`--slot=other` + `reboot-bootloader`), updates `radio`, and refreshes `super` **without touching `userdata`, `metadata`, `boot`, `vendor_boot`, or `dtbo`**:
   ```bash
   # Always preview the plan first with --dry-run

@@ -7,7 +7,7 @@ Status: rev 3, 2026-12-03 (updated with live hardware verification on Pixel 6 Pr
 Turn headless / broken-screen phones into Raspberry Pi-like Linux servers — starting with **Google Pixel 6 Pro (`raven`, Tensor `gs101`)**, designed from day one to support the **full GrapheneOS Pixel family (Pixel 6 through 10+)** and stay clean enough for **mainline-capable devices** (such as Pixel 4 `flame` / `sm8150` or future mainline GS101):
 
 - **No desktop environment, no Android user space** (for core operation)
-- **Single device-agnostic Debian arm64 rootfs** (`systemd`, `bash`, OpenSSH, `systemd-networkd`, mDNS) paired with small per-device profiles (`devices/<codename>/`)
+- **Single device-agnostic Debian arm64 rootfs** (`systemd`, `bash`, OpenSSH, `systemd-networkd`, `systemd-timesyncd`, mDNS) paired with small per-device profiles (`devices/<codename>/`)
 - **Zero-config wired networking over USB-C** (DHCP by default via standard USB-C Ethernet adapters and PD docks)
 - **Optional pre-first-boot configuration** (Wi-Fi credentials, hostname, SSH keys/password, static IP) injected at flash time without rebuilding the base OS image
 - **First-class Docker support** (namespaces, cgroups v2, OverlayFS, `iptables-nft`)
@@ -40,6 +40,7 @@ The codebase is split into a **device-agnostic Debian rootfs + provisioning laye
 │  │  Debian arm64 rootfs (userdata partition, ext4)                │  │
 │  │  • systemd + bash + openssh-server + avahi-daemon              │  │
 │  │  • systemd-networkd (DHCP on r8152 / USB NICs / wlan0)         │  │
+│  │  • systemd-resolved + systemd-timesyncd (DNS & NTP clock sync) │  │
 │  │  • cloud-init (optional NoCloud seed injected at flash time)   │  │
 │  │  • A/B slot-success marker service (prevents rollback)         │  │
 │  │  • Docker Engine (cgroups v2, OverlayFS, iptables-nft)         │  │

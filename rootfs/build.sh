@@ -111,10 +111,13 @@ trap 'rm -rf "${STAGE_DIR}" "${CONF_STAGE}" "${TPU_STAGE}" "${CAMERA_STAGE}" "${
 
 # Note: Debian trixie ships systemd-networkd inside systemd, and netplan.io renders
 # cloud-init v2 network-config (static IP + Wi-Fi) cleanly to networkd + wpa_supplicant.
+# mmdebstrap --variant=minbase skips Recommends, so include systemd-timesyncd explicitly
+# for non-blocking NTP clock sync on boot (systemd-time-wait-sync.service stays disabled).
 PACKAGES=(
   systemd
   systemd-sysv
   systemd-resolved
+  systemd-timesyncd
   netplan.io
   dbus
   udev
@@ -162,7 +165,7 @@ SENSORS_HOOKS=()
 GNSS_HOOKS=()
 BTOP_HOOKS=()
 USER_GROUPS="sudo,dialout,plugdev,kvm,audio,video"
-ENABLE_SERVICES="systemd-networkd.service systemd-resolved.service ssh.service avahi-daemon.service firstboot-setup.service mount-vendor.service mark-boot-ok.service usb-role.service charge-limit.service brownout-guard.service apt-repo-sync.service"
+ENABLE_SERVICES="systemd-networkd.service systemd-resolved.service systemd-timesyncd.service ssh.service avahi-daemon.service firstboot-setup.service mount-vendor.service mark-boot-ok.service usb-role.service charge-limit.service brownout-guard.service apt-repo-sync.service"
 
 # Stage device metadata and modprobe files directly on the host so arbitrary characters
 # (e.g. apostrophes in DEVICE_NAME) are never interpolated into mmdebstrap hook shell strings.
@@ -373,6 +376,10 @@ mmdebstrap \
   --customize-hook="test -L \"\$1/lib\" && chroot \"\$1\" test -e /lib/ld-linux-aarch64.so.1 && chroot \"\$1\" sh -c 'ls /lib/modules/*/modules.dep >/dev/null'" \
   --customize-hook="test ! -s \"\$1/etc/machine-id\"" \
   --customize-hook="test \"\$(readlink \"\$1/etc/resolv.conf\")\" = /run/systemd/resolve/stub-resolv.conf" \
+  --customize-hook="test -x \"\$1/usr/lib/systemd/systemd-timesyncd\" && test -f \"\$1/usr/lib/systemd/system/systemd-timesyncd.service\" && test -f \"\$1/etc/systemd/timesyncd.conf\"" \
+  --customize-hook="test \"\$(readlink \"\$1/etc/systemd/system/sysinit.target.wants/systemd-timesyncd.service\")\" = /usr/lib/systemd/system/systemd-timesyncd.service" \
+  --customize-hook="test \"\$(readlink \"\$1/etc/systemd/system/dbus-org.freedesktop.timesync1.service\")\" = /usr/lib/systemd/system/systemd-timesyncd.service" \
+  --customize-hook="test ! -e \"\$1/etc/systemd/system/sysinit.target.wants/systemd-time-wait-sync.service\" && test ! -L \"\$1/etc/systemd/system/sysinit.target.wants/systemd-time-wait-sync.service\"" \
   --customize-hook="test \"\$(readlink \"\$1/usr/local/bin/cloud-init\")\" = /usr/local/sbin/cloud-init-lite" \
   --customize-hook="test -x \"\$1/usr/local/sbin/os-upgrade\" && test -x \"\$1/usr/local/sbin/brownout-guard\"" \
   --customize-hook="test -s \"\$1/var/lib/headless-phone/installed-system-manifest.json\"" \
