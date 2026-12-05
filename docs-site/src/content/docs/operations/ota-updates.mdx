@@ -8,10 +8,14 @@ import { Aside, Steps, Tabs, TabItem } from '@astrojs/starlight/components';
 `os-upgrade` (`/usr/local/sbin/os-upgrade`) lets you update an already-flashed `headless-phone` device directly over SSH or offline — **without** using `fastboot` or wiping `/home`, `/root`, Docker volumes, network configs, SSH host keys, or your customized `/etc/headless-phone/*.conf` files.
 
 <Aside type="caution" title="Required image & release compatibility">
-  `os-upgrade`, the descriptive CLI naming scheme, and the `headless-phone-system-<device>.tar.zst` release asset were introduced after `v0.2.0`:
-  - The rootfs running on the phone must be built from a release after `v0.2.0` (images from `v0.2.0` and earlier do not include `os-upgrade`).
-  - Default online `apply --release latest` expects **both** `headless-phone-boot-<device>.tar.zst` and `headless-phone-system-<device>.tar.zst` in the target GitHub Release (older releases like `v0.2.0` lack the system bundle; pass `--kernel-only` if targeting a boot-only release).
-  - Until the next tagged release is published, build both bundles locally (`kernel/build.sh`, `initramfs/build.sh`, `rootfs/build.sh`) and apply offline via `--boot-bundle` / `--system-bundle` / `--bundle-dir`.
+  - **`v0.2.0` and earlier:** Do not include an on-device OTA updater or `headless-phone-system-<device>.tar.zst`; flash a newer image via WebUSB or `tools/flash.py` (or pass `--kernel-only` when pulling boot-only releases).
+  - **Pre-rename PR #3 builds** *(e.g. `pr3-*`)*: Ship the updater under its earlier name **`headless-update`**. Run `sudo headless-update apply ...` once to install the renamed system overlay; after that upgrade completes, use `os-upgrade`.
+  - **Post-rename builds:** Ship `os-upgrade` directly. Default online `apply --release latest` expects **both** `headless-phone-boot-<device>.tar.zst` and `headless-phone-system-<device>.tar.zst` in the target GitHub Release.
+  - **Offline local builds (before the next tagged release):** `rootfs/build.sh` writes `out/<device>/rootfs/headless-phone-system-<device>.tar.zst` directly. For the boot bundle, either download the matching CI `headless-phone-boot-<device>.tar.zst` artifact or package `out/<device>/boot/` with its required inner `SHA256SUMS.txt`:
+    ```bash
+    (cd out/raven/boot && find . -type f ! -name 'SHA256SUMS.txt' -printf '%P\0' | LC_ALL=C sort -z | xargs -0 sha256sum > SHA256SUMS.txt)
+    tar --zstd -cf out/raven/headless-phone-boot-raven.tar.zst -C out/raven/boot .
+    ```
 </Aside>
 
 <Aside type="note" title="Debian packages & Docker updates">
@@ -181,6 +185,10 @@ When an updated managed file under `/etc/` differs from the previously installed
 - By default, `os-upgrade` **preserves your file untouched** and writes the new upstream version alongside it as `<path>.headless-new` so you can diff and merge at your leisure.
 - Pass `--overwrite-configs` if you explicitly want to replace locally modified managed `/etc/` files.
 - Masked systemd units stay masked across updates, orphaned files removed from newer overlays are pruned cleanly, and critical transport/runtime services (`ssh`, `systemd-networkd`, `systemd-resolved`, `wpa_supplicant`, `usb-role`, `mount-vendor`, `docker`, `containerd`) are **never** live-restarted during an SSH session. Safe services (`charge-limit.service`, `brownout-guard.service`) are restarted unless `--no-restart` is passed.
+
+<Aside type="caution" title="Migrating existing Frigate installs across the CLI rename">
+  Because user-installed Frigate units are preserved across system overlay updates while legacy `/usr/local/bin/headless-*.py` paths are removed by the clean-break rename, an older `headless-frigate-*` installation can fail on its next restart. Immediately after upgrading across the rename, rerun the matching `sudo bash examples/frigate/setup.sh` with your existing `--cameras` (or `--no-camera`) flags to migrate to `frigate-camera.service` / `frigate-tpu.service` and the new CLI paths (your `/var/lib/headless-frigate/` config, recordings, and models stay intact).
+</Aside>
 
 ## Configuring `/etc/headless-phone/update.conf`
 
