@@ -40,13 +40,14 @@ The base image already locks the `root` password (`passwd -l root`), sets `Permi
 
 ### 1. Lock Down SSH to Keys Only
 
-If you didn't pass `--disable-password-auth` at flash time, add your public key first, verify key login in a second terminal, and then disable password authentication via a high-priority drop-in (OpenSSH uses **first-match-wins**, so `50-*` overrides `90-headless-phone.conf`):
+If you didn't pass `--disable-password-auth` at flash time, add your public key first, verify key login in a second terminal, and then disable password authentication via an early drop-in (OpenSSH uses **first-match-wins**, so `00-*` overrides both `50-cloud-init.conf` and `90-headless-phone.conf`):
 
 ```bash
-sudo tee /etc/ssh/sshd_config.d/50-key-only.conf >/dev/null <<'EOF'
+sudo tee /etc/ssh/sshd_config.d/00-key-only.conf >/dev/null <<'EOF'
 PasswordAuthentication no
 EOF
 sudo sshd -t && sudo systemctl reload ssh
+sudo sshd -T | grep -i passwordauthentication  # should print: passwordauthentication no
 ```
 
 Also change or lock the default `pixel` password (`passwd pixel` or `sudo passwd -l pixel` if you don't need serial `ttyGS0` password login).
