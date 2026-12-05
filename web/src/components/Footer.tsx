@@ -1,7 +1,8 @@
-import { DEVICE_CATALOG } from "../types/devices";
+import { DEVICE_CATALOG, DOCS_URL } from "../types/devices";
 
 export function Footer() {
   const links: Array<[string, string]> = [
+    ["Docs", DOCS_URL],
     ["GitHub", DEVICE_CATALOG.repoUrl],
     ["Releases", `${DEVICE_CATALOG.repoUrl}/releases`],
     ["WASM licenses", "/licenses/WASM-SOURCES-AND-LICENSES.txt"],

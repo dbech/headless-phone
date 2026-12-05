@@ -1,6 +1,6 @@
 # headless-phone Documentation Site (`docs-site/`)
 
-Static documentation site for [`dbech/headless-phone`](https://github.com/dbech/headless-phone), built with **Astro Starlight** and configured for **Cloudflare Pages** (target hostname: `docs.headless-phone.funnyhat.club`).
+Static documentation site for [`dbech/headless-phone`](https://github.com/dbech/headless-phone), built with **Astro Starlight** and hosted on **Cloudflare Pages** at [`docs.headless-phone.funnyhat.club`](https://docs.headless-phone.funnyhat.club/).
 
 ## Local Development
 
