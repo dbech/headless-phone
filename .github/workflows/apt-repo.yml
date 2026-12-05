@@ -477,7 +477,7 @@ jobs:
     needs: [sign-and-stage]
     if: ${{ !cancelled() && github.ref == 'refs/heads/master' && needs.sign-and-stage.result == 'success' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 20
     permissions:
       pages: write
       id-token: write
@@ -498,22 +498,28 @@ jobs:
           set -euo pipefail
           test -n "${EXPECTED_INRELEASE_SHA256}"
           LIVE_INRELEASE="https://dbech.github.io/headless-phone/apt/dists/trixie/InRelease"
-          for attempt in $(seq 1 24); do
-            BODY_FILE="$(mktemp /tmp/live-inrelease-XXXXXX)"
-            HTTP_CODE="$(curl -sS --max-time 15 -H 'Cache-Control: no-cache' -o "${BODY_FILE}" -w '%{http_code}' "${LIVE_INRELEASE}?cb=${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${attempt}" || echo "000")"
+          BODY_FILE="$(mktemp /tmp/live-inrelease-XXXXXX)"
+          trap 'rm -f "${BODY_FILE}"' EXIT
+          # GitHub Pages serves Cache-Control: max-age=600 on Fastly edges, so poll up to
+          # 660s (44 x 15s) to cover a recently warmed edge while passing immediately on a miss.
+          MAX_ATTEMPTS=44
+          for attempt in $(seq 1 "${MAX_ATTEMPTS}"); do
+            if ! HTTP_CODE="$(curl -sS --max-time 15 -H 'Cache-Control: no-cache' -o "${BODY_FILE}" -w '%{http_code}' "${LIVE_INRELEASE}?cb=${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${attempt}")"; then
+              HTTP_CODE="000"
+            fi
             if [[ "${HTTP_CODE}" == "200" ]]; then
               GOT_SHA256="$(sha256sum "${BODY_FILE}" | awk '{print $1}')"
-              rm -f "${BODY_FILE}"
               if [[ "${GOT_SHA256}" == "${EXPECTED_INRELEASE_SHA256}" ]]; then
                 echo "Verified live InRelease matches staged SHA-256 (${GOT_SHA256}) on attempt ${attempt}."
                 exit 0
               fi
-              echo "Attempt ${attempt}/24: live InRelease SHA-256 ${GOT_SHA256} != expected ${EXPECTED_INRELEASE_SHA256} (waiting for CDN propagation)..."
+              echo "Attempt ${attempt}/${MAX_ATTEMPTS}: live InRelease SHA-256 ${GOT_SHA256} != expected ${EXPECTED_INRELEASE_SHA256} (waiting for CDN propagation)..."
             else
-              rm -f "${BODY_FILE}"
-              echo "Attempt ${attempt}/24: live InRelease returned HTTP ${HTTP_CODE} (waiting for Pages propagation)..."
+              echo "Attempt ${attempt}/${MAX_ATTEMPTS}: live InRelease returned HTTP ${HTTP_CODE} (waiting for Pages propagation)..."
             fi
-            sleep 5
+            if [[ "${attempt}" -lt "${MAX_ATTEMPTS}" ]]; then
+              sleep 15
+            fi
           done
-          echo "ERROR: live ${LIVE_INRELEASE} did not match staged SHA-256 ${EXPECTED_INRELEASE_SHA256} within 120s." >&2
+          echo "ERROR: live ${LIVE_INRELEASE} did not match staged SHA-256 ${EXPECTED_INRELEASE_SHA256} within 660s." >&2
           exit 1
