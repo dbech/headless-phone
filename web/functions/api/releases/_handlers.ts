@@ -1,0 +1,361 @@
+/**
+ * Pure Web-Standard HTTP handlers for /api/releases and /api/releases/:tag/:asset.
+ * Separated from Cloudflare Pages `onRequest` adapters so Vitest/Node unit tests and
+ * Cloudflare Workers runtime both typecheck strictly without DOM vs Workers type collisions.
+ */
+
+import {
+  ASSET_RE,
+  CACHE_BUST_RE,
+  GITHUB_OWNER,
+  GITHUB_REPO,
+  TAG_RE,
+  USER_AGENT,
+  applyFunctionSecurityHeaders,
+  fetchWithValidatedRedirects,
+  jsonError,
+  type PagesEnv,
+} from "./_shared";
+
+interface GitHubReleaseAsset {
+  id: number;
+  name: string;
+  size: number;
+  updated_at: string;
+  browser_download_url: string;
+  digest?: string | null;
+}
+
+interface GitHubRelease {
+  id: number;
+  tag_name: string;
+  name: string | null;
+  draft: boolean;
+  prerelease: boolean;
+  published_at: string;
+  html_url: string;
+  target_commitish: string;
+  assets: GitHubReleaseAsset[];
+}
+
+export interface NormalizedAsset {
+  id: number;
+  name: string;
+  size: number;
+  updatedAt: string;
+  proxyUrl: string;
+  githubUrl: string;
+  digest: string | null;
+}
+
+export interface NormalizedDeviceRelease {
+  codename: string;
+  bootBundle: NormalizedAsset | null;
+  rootfs: NormalizedAsset | null;
+  licenseDocs: NormalizedAsset[];
+  sourceArchives: Array<{ name: string; size: number; githubUrl: string }>;
+}
+
+export interface NormalizedRelease {
+  tag: string;
+  name: string;
+  prerelease: boolean;
+  publishedAt: string;
+  htmlUrl: string;
+  targetCommitish: string;
+  checksums: NormalizedAsset | null;
+  devices: Record<string, NormalizedDeviceRelease>;
+}
+
+const BOOT_RE = /^headless-phone-boot-([a-z0-9_-]+)\.tar\.zst$/;
+const ROOTFS_RE = /^userdata-([a-z0-9_-]+)\.simg\.zst$/;
+const LICENSE_RE = /^SOURCES-AND-LICENSES-(?:boot|rootfs)-([a-z0-9_-]+)\.txt$/;
+const SOURCE_RE = /^(?:kernel-source|busybox-source|rootfs-debian-source)-([a-z0-9_-]+)\.tar(?:\.zst)?$/;
+
+function toProxyAsset(tag: string, a: GitHubReleaseAsset): NormalizedAsset {
+  const updatedMs = Date.parse(a.updated_at);
+  const versionStamp = `${a.id}-${Number.isFinite(updatedMs) ? Math.floor(updatedMs / 1000) : 0}`;
+  return {
+    id: a.id,
+    name: a.name,
+    size: a.size,
+    updatedAt: a.updated_at,
+    proxyUrl: `/api/releases/${encodeURIComponent(tag)}/${encodeURIComponent(a.name)}?v=${versionStamp}`,
+    githubUrl: a.browser_download_url,
+    digest: a.digest ?? null,
+  };
+}
+
+export function normalizeGitHubReleases(raw: GitHubRelease[]): NormalizedRelease[] {
+  const out: NormalizedRelease[] = [];
+
+  for (const rel of raw) {
+    if (rel.draft || !TAG_RE.test(rel.tag_name)) continue;
+
+    let checksums: NormalizedAsset | null = null;
+    const devices: Record<string, NormalizedDeviceRelease> = {};
+
+    const ensureDev = (codename: string): NormalizedDeviceRelease => {
+      let entry = devices[codename];
+      if (!entry) {
+        entry = {
+          codename,
+          bootBundle: null,
+          rootfs: null,
+          licenseDocs: [],
+          sourceArchives: [],
+        };
+        devices[codename] = entry;
+      }
+      return entry;
+    };
+
+    for (const asset of rel.assets ?? []) {
+      if (asset.name === "SHA256SUMS.txt" && ASSET_RE.test(asset.name)) {
+        checksums = toProxyAsset(rel.tag_name, asset);
+        continue;
+      }
+      const mBoot = BOOT_RE.exec(asset.name);
+      if (mBoot && ASSET_RE.test(asset.name)) {
+        ensureDev(mBoot[1]!).bootBundle = toProxyAsset(rel.tag_name, asset);
+        continue;
+      }
+      const mRoot = ROOTFS_RE.exec(asset.name);
+      if (mRoot && ASSET_RE.test(asset.name)) {
+        ensureDev(mRoot[1]!).rootfs = toProxyAsset(rel.tag_name, asset);
+        continue;
+      }
+      const mLic = LICENSE_RE.exec(asset.name);
+      if (mLic && ASSET_RE.test(asset.name)) {
+        ensureDev(mLic[1]!).licenseDocs.push(toProxyAsset(rel.tag_name, asset));
+        continue;
+      }
+      const mSrc = SOURCE_RE.exec(asset.name);
+      if (mSrc) {
+        ensureDev(mSrc[1]!).sourceArchives.push({
+          name: asset.name,
+          size: asset.size,
+          githubUrl: asset.browser_download_url,
+        });
+      }
+    }
+
+    if (Object.keys(devices).length > 0) {
+      out.push({
+        tag: rel.tag_name,
+        name: rel.name || `headless-phone ${rel.tag_name}`,
+        prerelease: Boolean(rel.prerelease),
+        publishedAt: rel.published_at,
+        htmlUrl: rel.html_url,
+        targetCommitish: rel.target_commitish,
+        checksums,
+        devices,
+      });
+    }
+  }
+
+  return out;
+}
+
+export async function handleReleasesIndex(
+  request: Request,
+  env: PagesEnv,
+  deps?: {
+    fetchImpl?: typeof fetch;
+    cache?: Cache | null;
+    waitUntil?: (p: Promise<unknown>) => void;
+  }
+): Promise<Response> {
+  if (request.method !== "GET" && request.method !== "HEAD") {
+    const resp = jsonError(405, "Method Not Allowed");
+    resp.headers.set("Allow", "GET, HEAD");
+    return resp;
+  }
+
+  const cache =
+    deps?.cache !== undefined
+      ? deps.cache
+      : typeof caches !== "undefined"
+        ? ((caches as unknown as { default?: Cache }).default ?? null)
+        : null;
+  const canonicalCacheKey = new Request("https://headless-phone-cache.internal/api/releases/v1", {
+    method: "GET",
+  });
+
+  if (cache && request.method === "GET") {
+    const hit = await cache.match(canonicalCacheKey);
+    if (hit) {
+      return hit;
+    }
+  }
+
+  const ghHeaders = new Headers({
+    Accept: "application/vnd.github+json",
+    "User-Agent": USER_AGENT,
+    "X-GitHub-Api-Version": "2022-11-28",
+  });
+  // GITHUB_TOKEN is strictly isolated to api.github.com metadata calls.
+  if (env.GITHUB_TOKEN) {
+    ghHeaders.set("Authorization", `Bearer ${env.GITHUB_TOKEN}`);
+  }
+
+  const doFetch = deps?.fetchImpl ?? fetch;
+  const upstreamUrl = `https://api.github.com/repos/${GITHUB_OWNER}/${GITHUB_REPO}/releases?per_page=15`;
+  // Manual redirect mode ensures GITHUB_TOKEN is never automatically forwarded across redirects.
+  const upstream = await doFetch(upstreamUrl, {
+    method: "GET",
+    redirect: "manual",
+    headers: ghHeaders,
+  });
+
+  if (upstream.status >= 300 && upstream.status < 400) {
+    await upstream.body?.cancel().catch(() => undefined);
+    return jsonError(502, "Unexpected redirect from GitHub Releases API");
+  }
+
+  if (!upstream.ok) {
+    return jsonError(
+      upstream.status === 403 || upstream.status === 429 ? 503 : 502,
+      `GitHub Releases API returned HTTP ${upstream.status}`
+    );
+  }
+
+  const raw = (await upstream.json()) as GitHubRelease[];
+  const releases = normalizeGitHubReleases(Array.isArray(raw) ? raw : []);
+  const payload = JSON.stringify({
+    repository: `${GITHUB_OWNER}/${GITHUB_REPO}`,
+    fetchedAt: new Date().toISOString(),
+    releases,
+  });
+
+  const headers = applyFunctionSecurityHeaders(
+    new Headers({
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": "public, max-age=300, must-revalidate",
+    })
+  );
+
+  const response = new Response(request.method === "HEAD" ? null : payload, {
+    status: 200,
+    headers,
+  });
+
+  if (cache && request.method === "GET") {
+    const putPromise = cache.put(canonicalCacheKey, response.clone());
+    if (deps?.waitUntil) {
+      deps.waitUntil(putPromise);
+    } else {
+      await putPromise;
+    }
+  }
+
+  return response;
+}
+
+export async function handleReleaseAsset(
+  request: Request,
+  params: { tag?: string; asset?: string },
+  deps?: {
+    fetchImpl?: typeof fetch;
+    useFixedLengthStream?: boolean;
+  }
+): Promise<Response> {
+  if (request.method !== "GET" && request.method !== "HEAD") {
+    const resp = jsonError(405, "Method Not Allowed");
+    resp.headers.set("Allow", "GET, HEAD");
+    return resp;
+  }
+
+  const tag = params.tag ?? "";
+  const asset = params.asset ?? "";
+
+  if (!TAG_RE.test(tag)) {
+    return jsonError(400, "Invalid release tag");
+  }
+  if (!ASSET_RE.test(asset)) {
+    return jsonError(400, "Requested asset is not in the release allowlist");
+  }
+
+  const reqUrl = new URL(request.url);
+  const versionParam = reqUrl.searchParams.get("v");
+  if (versionParam !== null && !CACHE_BUST_RE.test(versionParam)) {
+    return jsonError(400, "Invalid version query parameter");
+  }
+
+  const targetUrl = `https://github.com/${GITHUB_OWNER}/${GITHUB_REPO}/releases/download/${encodeURIComponent(tag)}/${encodeURIComponent(asset)}`;
+
+  let upstream: Response;
+  try {
+    upstream = await fetchWithValidatedRedirects(targetUrl, {
+      method: request.method,
+      fetchImpl: deps?.fetchImpl,
+    });
+  } catch (err) {
+    return jsonError(502, err instanceof Error ? err.message : "Upstream redirect validation failed");
+  }
+
+  if (!upstream.ok) {
+    await upstream.body?.cancel().catch(() => undefined);
+    return jsonError(
+      upstream.status === 404 ? 404 : 502,
+      `Upstream release asset returned HTTP ${upstream.status}`
+    );
+  }
+
+  const isText = asset.endsWith(".txt");
+  const rawLength = upstream.headers.get("Content-Length");
+  const parsedLength = rawLength && /^[0-9]+$/.test(rawLength.trim()) ? Number.parseInt(rawLength.trim(), 10) : null;
+  const trustedLength =
+    parsedLength !== null && Number.isSafeInteger(parsedLength) && parsedLength >= 0 ? parsedLength : null;
+
+  const headers = applyFunctionSecurityHeaders(
+    new Headers({
+      "Content-Type": isText ? "text/plain; charset=utf-8" : "application/octet-stream",
+      "Accept-Ranges": "none",
+      // Because CI supports `gh release upload --clobber` on mutable tag URLs, avoid edge-caching
+      // replacement bytes under older `?v=` URLs (upstream GitHub CDN already serves assets fast).
+      "Cache-Control": "no-store",
+    })
+  );
+
+  const etag = upstream.headers.get("ETag");
+  if (etag) headers.set("ETag", etag);
+  if (trustedLength !== null) {
+    headers.set("X-Expected-Content-Length", String(trustedLength));
+  }
+
+  if (request.method === "HEAD") {
+    await upstream.body?.cancel().catch(() => undefined);
+    if (trustedLength !== null) {
+      headers.set("Content-Length", String(trustedLength));
+    }
+    return new Response(null, { status: 200, headers });
+  }
+
+  if (!upstream.body) {
+    return jsonError(502, "Upstream returned empty response body");
+  }
+
+  // On Cloudflare Workers, pipe through FixedLengthStream so Content-Length is preserved without buffering.
+  const FixedStreamCtor = (
+    globalThis as unknown as {
+      FixedLengthStream?: new (expectedLength: number) => TransformStream<Uint8Array, Uint8Array>;
+    }
+  ).FixedLengthStream;
+  const canUseFixed =
+    deps?.useFixedLengthStream !== false &&
+    trustedLength !== null &&
+    trustedLength > 0 &&
+    typeof FixedStreamCtor === "function";
+
+  if (canUseFixed && FixedStreamCtor) {
+    const fixed = new FixedStreamCtor(trustedLength);
+    upstream.body.pipeTo(fixed.writable).catch(() => undefined);
+    return new Response(fixed.readable, { status: 200, headers });
+  }
+
+  if (trustedLength !== null) {
+    headers.set("Content-Length", String(trustedLength));
+  }
+  return new Response(upstream.body, { status: 200, headers });
+}

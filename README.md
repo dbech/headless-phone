@@ -29,6 +29,8 @@ Turn cracked-screen or retired Pixel phones into silent, low-power Linux servers
 
 ## Quick Start
 
+> **Browser WebUSB Installer (`web/`):** On Chromium desktop browsers (Chrome, Edge, Brave), you can flash GitHub Releases or local builds directly over WebUSB with Raspberry Pi Imager-style `cloud-init` setup (client-side SHA-256 verification + WASM `libext2fs` seed injection, zero native tool installs). See [web/README.md](web/README.md) for local dev and Cloudflare Pages deployment.
+
 ### 1. Prerequisites
 
 - A supported Pixel with an **unlocked bootloader** and stock GrapheneOS / factory firmware installed across **both** A/B slots (so `super`/`vendor` firmware blobs and matched bootloaders are present).
@@ -307,6 +309,7 @@ Turn a single Pixel 6 / 6 Pro into a ~1 W AI NVR running stock, unprivileged `gh
 - `devices/<codename>/` — Per-device kernel/boot profiles (`device.env`, `modules.boot`)
 - `kernel/`, `initramfs/`, `rootfs/` — Reproducible kernel, Header v4 boot image, and Debian rootfs builders
 - `tools/` — Cross-platform host tools (`flash.py`, `mkconfig.py`, `update-firmware.py`) and pure-C Binder-free shims/workers for Tensor Edge TPU (`tools/tpu/`), Pixel camera ISP (`tools/camera/`), Mali-G78 OpenCL (`tools/gpu/`), AoC USF sensors (`tools/sensors/`), and BCM47765 GNSS (`tools/gnss/`)
+- `web/` — WebUSB browser flasher, first-boot setup installer, reproducible WASM `libext2fs`/`zstd` modules, and Cloudflare Pages Functions release proxy ([web/README.md](web/README.md))
 - `examples/` — End-to-end example projects, including [Frigate NVR on Tensor Edge TPU + internal camera](examples/frigate/)
 - `tests/` — Unit test suite (`python -m unittest discover -s tests -v`)
 

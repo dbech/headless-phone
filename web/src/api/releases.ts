@@ -1,0 +1,96 @@
+/**
+ * Client for same-origin Cloudflare Pages Functions (/api/releases and /api/releases/:tag/:asset).
+ */
+
+import { parseSha256Sums } from "../crypto/sha256";
+
+export interface ReleaseAssetInfo {
+  id: number;
+  name: string;
+  size: number;
+  updatedAt: string;
+  proxyUrl: string;
+  githubUrl: string;
+  digest: string | null;
+}
+
+export interface DeviceReleaseBundle {
+  codename: string;
+  bootBundle: ReleaseAssetInfo | null;
+  rootfs: ReleaseAssetInfo | null;
+  licenseDocs: ReleaseAssetInfo[];
+  sourceArchives: Array<{ name: string; size: number; githubUrl: string }>;
+}
+
+export interface ReleaseSummary {
+  tag: string;
+  name: string;
+  prerelease: boolean;
+  publishedAt: string;
+  htmlUrl: string;
+  targetCommitish: string;
+  checksums: ReleaseAssetInfo | null;
+  devices: Record<string, DeviceReleaseBundle>;
+}
+
+export interface ReleasesResponse {
+  repository: string;
+  fetchedAt: string;
+  releases: ReleaseSummary[];
+}
+
+export async function fetchReleases(): Promise<ReleasesResponse> {
+  const resp = await fetch("/api/releases", {
+    method: "GET",
+    credentials: "same-origin",
+    headers: { Accept: "application/json" },
+  });
+  if (!resp.ok) {
+    let detail = `HTTP ${resp.status}`;
+    try {
+      const body = (await resp.json()) as { error?: string };
+      if (body.error) detail = body.error;
+    } catch {
+      // ignore non-JSON error
+    }
+    throw new Error(`Could not load GitHub Releases (${detail}). You can still use Local Build files.`);
+  }
+  return (await resp.json()) as ReleasesResponse;
+}
+
+export async function fetchReleaseSha256Map(
+  checksumsAsset: ReleaseAssetInfo,
+  signal?: AbortSignal
+): Promise<Map<string, string>> {
+  const resp = await fetch(checksumsAsset.proxyUrl, {
+    method: "GET",
+    credentials: "same-origin",
+    signal,
+  });
+  if (!resp.ok) {
+    throw new Error(`Failed to fetch release SHA256SUMS.txt (HTTP ${resp.status})`);
+  }
+  const text = await resp.text();
+  return parseSha256Sums(text);
+}
+
+/**
+ * Determine if a release tag is known to predate the Frigate example & TPU/MFC/camera rootfs helpers.
+ * Note: the actual rootfs ext4 is ALSO probed via ext4-seed.wasm before injecting a Frigate bootstrap.
+ */
+export function isKnownFrigateIncompatibleTag(tag: string): boolean {
+  return tag === "v0.1.0";
+}
+
+export function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 0) return "0 B";
+  if (bytes < 1024) return `${bytes} B`;
+  const units = ["KiB", "MiB", "GiB", "TiB"];
+  let val = bytes / 1024;
+  let u = 0;
+  while (val >= 1024 && u < units.length - 1) {
+    val /= 1024;
+    u += 1;
+  }
+  return `${val.toFixed(val >= 100 ? 0 : val >= 10 ? 1 : 2)} ${units[u]}`;
+}

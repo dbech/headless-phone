@@ -1,0 +1,363 @@
+import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
+import { fetchReleases, isKnownFrigateIncompatibleTag, type ReleaseSummary } from "./api/releases";
+import { CliExportDialog } from "./components/CliExport";
+import { ConfigureStep } from "./components/ConfigureStep";
+import { ConnectStep } from "./components/ConnectStep";
+import { EnvironmentNotice, canFlashInBrowser, useBrowserEnvironment } from "./components/Environment";
+import { withDerivedCustomize } from "./components/FirstBootSettings";
+import { Footer } from "./components/Footer";
+import { InstallStep, type FlashOutcomeSummary } from "./components/InstallStep";
+import { StepIndicator } from "./components/StepIndicator";
+import { createDefaultConfig, validateHeadlessConfig, type HeadlessConfig } from "./config/schema";
+import { WebUsbFastbootClient, type FastbootLogEntry } from "./fastboot/client";
+import type { SlotName } from "./fastboot/guardrails";
+import type { PreflightReport } from "./fastboot/preflight";
+import { DEVICE_CATALOG, type DeviceProfile } from "./types/devices";
+import {
+  createInitialImageFlowState,
+  findSelectedRelease,
+  imageFlowReducer,
+  imageSelectionProblem,
+} from "./types/image-selection";
+import { ImagePipelineClient } from "./workers/client";
+
+const DEFAULT_DEVICE: DeviceProfile =
+  DEVICE_CATALOG.devices.find((d) => d.verificationStatus === "verified") ?? DEVICE_CATALOG.devices[0]!;
+
+export function App() {
+  const env = useBrowserEnvironment();
+  const webUsbSupported = canFlashInBrowser(env);
+
+  const [step, setStep] = useState(0);
+  const [formKey, setFormKey] = useState(0);
+  const [cliExportOpen, setCliExportOpen] = useState(false);
+
+  const [selectedDevice, setSelectedDevice] = useState<DeviceProfile>(DEFAULT_DEVICE);
+  const selectedDeviceRef = useRef<DeviceProfile>(DEFAULT_DEVICE);
+  selectedDeviceRef.current = selectedDevice;
+  const [showExperimental, setShowExperimental] = useState(false);
+  const [releases, setReleases] = useState<ReleaseSummary[]>([]);
+  const [releasesLoading, setReleasesLoading] = useState(false);
+  const [releasesError, setReleasesError] = useState<string | null>(null);
+
+  const [imageFlow, dispatchImage] = useReducer(imageFlowReducer, undefined, createInitialImageFlowState);
+  const { selection: imageSelection, sharedUserdataAcked, vbmetaAttested } = imageFlow;
+  const configDefaults = useMemo(createDefaultConfig, []);
+  const [config, setConfig] = useState<HeadlessConfig>(createDefaultConfig);
+
+  const [preflight, setPreflight] = useState<PreflightReport | null>(null);
+  const preflightEpochRef = useRef(0);
+  const [isConnecting, setIsConnecting] = useState(false);
+  const [targetSlot, setTargetSlot] = useState<SlotName>("b");
+  const [dualSlotAttested, setDualSlotAttested] = useState(false);
+  const [experimentalDeviceAcked, setExperimentalDeviceAcked] = useState(false);
+
+  const [logs, setLogs] = useState<FastbootLogEntry[]>([]);
+  const [flashOutcome, setFlashOutcome] = useState<FlashOutcomeSummary | null>(null);
+  const [isFlashing, setIsFlashing] = useState(false);
+
+  const appendLog = useCallback((entry: FastbootLogEntry) => {
+    setLogs((prev) => [...prev.slice(-299), entry]);
+  }, []);
+
+  const fastbootClient = useMemo(() => new WebUsbFastbootClient({ onLog: appendLog }), [appendLog]);
+
+  // ── Safety gates ──────────────────────────────────────────────────────────
+  const hasConsentedVbmeta = Boolean(imageSelection.vbmeta.bytes && imageSelection.vbmeta.consented);
+  const needsVbmetaGate = !hasConsentedVbmeta;
+  const needsDualSlotGate = preflight !== null && selectedDevice.bootctrlBackend === "devinfo";
+  const needsExperimentalGate = selectedDevice.verificationStatus === "experimental";
+  const includeUserdata = !imageSelection.bootOnly;
+  const preflightMatchesSession =
+    preflight !== null &&
+    preflight.deviceCodename === selectedDevice.codename &&
+    preflight.product.toLowerCase() === selectedDevice.codename.toLowerCase() &&
+    preflight.usbSessionId > 0 &&
+    preflight.usbSessionId === fastbootClient.sessionId &&
+    fastbootClient.sessionState === "connected";
+  const preflightGatesSatisfied =
+    preflightMatchesSession &&
+    preflight.blockingErrors.length === 0 &&
+    (!needsDualSlotGate || dualSlotAttested) &&
+    (!needsVbmetaGate || vbmetaAttested) &&
+    (!includeUserdata || sharedUserdataAcked) &&
+    (!needsExperimentalGate || experimentalDeviceAcked);
+
+  const selectedReleaseTag =
+    imageSelection.mode === "release"
+      ? (findSelectedRelease(releases, selectedDevice, imageSelection.selectedReleaseTag)?.tag ?? null)
+      : null;
+  const frigateBlockedTag =
+    selectedReleaseTag && isKnownFrigateIncompatibleTag(selectedReleaseTag) ? selectedReleaseTag : null;
+
+  const validation = useMemo(
+    () =>
+      validateHeadlessConfig(config, {
+        allowedCameraIds: selectedDevice.cameras.map((c) => c.id),
+        frigateSupported: !frigateBlockedTag,
+      }),
+    [config, selectedDevice.cameras, frigateBlockedTag]
+  );
+
+  const configureBlocker =
+    imageSelectionProblem(imageSelection, selectedDevice, releases, releasesLoading) ??
+    (!imageSelection.bootOnly && config.customize && !validation.valid ? "Fix the first-boot settings above." : null);
+
+  const workerRef = useRef<ImagePipelineClient | null>(null);
+  const getWorkerClient = useCallback((): ImagePipelineClient => {
+    if (!workerRef.current) workerRef.current = new ImagePipelineClient();
+    return workerRef.current;
+  }, []);
+
+  const abortWorkerClient = useCallback(() => {
+    if (workerRef.current) {
+      workerRef.current.abortAndTerminate("Cancelled by user");
+      workerRef.current = null;
+    }
+  }, []);
+
+  const sweepScratch = useCallback(async () => {
+    if (!env.opfsSupported) return;
+    await getWorkerClient()
+      .sweepStaleScratch()
+      .catch(() => undefined);
+  }, [env.opfsSupported, getWorkerClient]);
+
+  // Sweep stale OPFS scratch files from prior crashed sessions on startup.
+  useEffect(() => {
+    if (!env.opfsSupported) return;
+    const wc = getWorkerClient();
+    wc.sweepStaleScratch().catch(() => undefined);
+    return () => {
+      wc.cleanup().catch(() => undefined);
+      wc.terminate();
+      workerRef.current = null;
+    };
+  }, [env.opfsSupported, getWorkerClient]);
+
+  const loadReleases = useCallback(async () => {
+    setReleasesLoading(true);
+    setReleasesError(null);
+    try {
+      const data = await fetchReleases();
+      setReleases(data.releases);
+      const latest = data.releases.find((r) => Boolean(r.devices[selectedDeviceRef.current.codename]?.bootBundle));
+      if (latest) {
+        dispatchImage({ type: "set_release_tag", tag: latest.tag, onlyIfEmpty: true });
+      }
+    } catch (err) {
+      setReleasesError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setReleasesLoading(false);
+    }
+  }, [selectedDevice.codename]);
+
+  useEffect(() => {
+    void loadReleases();
+  }, [loadReleases]);
+
+  // Turn the Frigate preset off whenever a known-incompatible release (v0.1.0) is selected.
+  useEffect(() => {
+    if (frigateBlockedTag && config.frigate.enabled) {
+      setConfig((prev) => withDerivedCustomize({ ...prev, frigate: { ...prev.frigate, enabled: false } }, configDefaults));
+    }
+  }, [frigateBlockedTag, config.frigate.enabled, configDefaults]);
+
+  const invalidatePreflight = useCallback(() => {
+    preflightEpochRef.current += 1;
+    setPreflight(null);
+    setDualSlotAttested(false);
+    setExperimentalDeviceAcked(false);
+    dispatchImage({ type: "reset_acks" });
+  }, []);
+
+  const beginPreflightAttempt = useCallback((): number => {
+    preflightEpochRef.current += 1;
+    setPreflight(null);
+    setDualSlotAttested(false);
+    setExperimentalDeviceAcked(false);
+    dispatchImage({ type: "reset_acks" });
+    return preflightEpochRef.current;
+  }, []);
+
+  const commitPreflightAttempt = useCallback(
+    (epoch: number, expectedCodename: string, report: PreflightReport): boolean => {
+      if (
+        epoch !== preflightEpochRef.current ||
+        selectedDeviceRef.current.codename !== expectedCodename ||
+        report.deviceCodename !== expectedCodename ||
+        fastbootClient.sessionState !== "connected" ||
+        fastbootClient.sessionId !== report.usbSessionId
+      ) {
+        return false;
+      }
+      setPreflight(report);
+      setTargetSlot(report.recommendedSlot);
+      return true;
+    },
+    [fastbootClient]
+  );
+
+  const handleSelectDevice = (dev: DeviceProfile) => {
+    setSelectedDevice(dev);
+    invalidatePreflight();
+    setConfig((prev) => ({ ...prev, frigate: { ...prev.frigate, cameras: dev.cameras[0]?.id ?? "rear,front" } }));
+    const latest = releases.find((r) => Boolean(r.devices[dev.codename]?.bootBundle));
+    dispatchImage({ type: "select_device", releaseTag: latest?.tag ?? "" });
+  };
+
+  const handleShowExperimental = (show: boolean) => {
+    setShowExperimental(show);
+    if (!show && selectedDevice.verificationStatus !== "verified") handleSelectDevice(DEFAULT_DEVICE);
+  };
+
+  const handleTargetSlotChange = (slot: SlotName) => {
+    if (slot !== targetSlot) dispatchImage({ type: "set_vbmeta_attested", attested: false });
+    setTargetSlot(slot);
+  };
+
+  const handleConfigChange = (next: HeadlessConfig) => setConfig(withDerivedCustomize(next, configDefaults));
+
+  const goToStep = (next: number) => {
+    if (isFlashing || isConnecting) return;
+    setStep(next);
+  };
+
+  const handleReset = async () => {
+    invalidatePreflight();
+    await fastbootClient.disconnect();
+    await workerRef.current?.cleanup().catch(() => undefined);
+    setFlashOutcome(null);
+    setLogs([]);
+    setIsFlashing(false);
+    setIsConnecting(false);
+    setConfig(createDefaultConfig());
+    const latest = releases.find((r) => Boolean(r.devices[selectedDevice.codename]?.bootBundle));
+    dispatchImage({ type: "reset_all", releaseTag: latest?.tag ?? "" });
+    setTargetSlot("b");
+    setFormKey((k) => k + 1);
+    setStep(0);
+  };
+
+  return (
+    <div className="mx-auto flex min-h-screen w-full max-w-[700px] flex-col px-4 sm:px-6">
+      <header className="flex items-center justify-between py-5">
+        <span className="font-mono text-[15px] font-semibold tracking-tight">headless-phone</span>
+        <a href={DEVICE_CATALOG.repoUrl} target="_blank" rel="noreferrer" className="text-sm text-muted no-underline hover:text-fg">
+          GitHub
+        </a>
+      </header>
+
+      <main className="flex-1 space-y-8 pt-4">
+        <EnvironmentNotice env={env} onOpenCliExport={() => setCliExportOpen(true)} />
+
+        <StepIndicator
+          current={step}
+          locked={isFlashing || isConnecting || flashOutcome !== null}
+          flashing={isFlashing}
+          onSelect={goToStep}
+        />
+
+        <div key={`${formKey}-${step}`}>
+          {step === 0 && (
+            <ConfigureStep
+              device={selectedDevice}
+              onSelectDevice={handleSelectDevice}
+              showExperimental={showExperimental}
+              onShowExperimentalChange={handleShowExperimental}
+              releases={releases}
+              releasesLoading={releasesLoading}
+              releasesError={releasesError}
+              onRetryReleases={() => void loadReleases()}
+              selection={imageSelection}
+              onDispatchImage={dispatchImage}
+              config={config}
+              onConfigChange={handleConfigChange}
+              validation={validation}
+              frigateBlockedTag={frigateBlockedTag}
+              blocker={configureBlocker}
+              onOpenCliExport={() => setCliExportOpen(true)}
+              onContinue={() => goToStep(1)}
+            />
+          )}
+
+          {step === 1 && (
+            <ConnectStep
+              device={selectedDevice}
+              env={env}
+              webUsbSupported={webUsbSupported}
+              client={fastbootClient}
+              preflight={preflight}
+              targetSlot={targetSlot}
+              includeUserdata={includeUserdata}
+              needsDualSlotGate={needsDualSlotGate}
+              needsVbmetaGate={needsVbmetaGate}
+              needsExperimentalGate={needsExperimentalGate}
+              gatesSatisfied={preflightGatesSatisfied}
+              dualSlotAttested={dualSlotAttested}
+              vbmetaAttested={vbmetaAttested}
+              sharedUserdataAcked={sharedUserdataAcked}
+              experimentalDeviceAcked={experimentalDeviceAcked}
+              onBusyChange={setIsConnecting}
+              onBeginPreflight={beginPreflightAttempt}
+              onCommitPreflight={commitPreflightAttempt}
+              onInvalidatePreflight={invalidatePreflight}
+              onTargetSlotChange={handleTargetSlotChange}
+              onDualSlotAttestedChange={setDualSlotAttested}
+              onVbmetaAttestedChange={(attested) => dispatchImage({ type: "set_vbmeta_attested", attested })}
+              onSharedUserdataAckedChange={(acked) => dispatchImage({ type: "set_shared_userdata_acked", acked })}
+              onExperimentalDeviceAckedChange={setExperimentalDeviceAcked}
+              onOpenCliExport={() => setCliExportOpen(true)}
+              onBack={() => goToStep(0)}
+              onNext={() => {
+                if (preflightGatesSatisfied) goToStep(2);
+              }}
+            />
+          )}
+
+          {step === 2 && (
+            <InstallStep
+              device={selectedDevice}
+              releases={releases}
+              imageSelection={imageSelection}
+              config={config}
+              preflight={preflight}
+              preflightGatesSatisfied={preflightGatesSatisfied}
+              targetSlot={targetSlot}
+              client={fastbootClient}
+              workerClient={getWorkerClient}
+              onAbortWorker={abortWorkerClient}
+              onSweepScratch={sweepScratch}
+              logs={logs}
+              outcome={flashOutcome}
+              onFlashingChange={setIsFlashing}
+              onAppendLog={appendLog}
+              onUncertainDisconnect={invalidatePreflight}
+              onComplete={(outcome) => {
+                setIsFlashing(false);
+                setFlashOutcome(outcome);
+              }}
+              onBack={() => goToStep(1)}
+              onReset={() => void handleReset()}
+            />
+          )}
+        </div>
+      </main>
+
+      <Footer />
+
+      <CliExportDialog
+        open={cliExportOpen}
+        onClose={() => setCliExportOpen(false)}
+        device={selectedDevice}
+        config={config}
+        bootOnly={imageSelection.bootOnly}
+        includeVbmeta={Boolean(imageSelection.vbmeta.bytes && imageSelection.vbmeta.consented)}
+        targetSlot={targetSlot}
+        frigateSupported={!frigateBlockedTag}
+      />
+    </div>
+  );
+}
+
+export default App;
