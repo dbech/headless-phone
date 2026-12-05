@@ -404,10 +404,26 @@ jobs:
             exit 1
           fi
           cp -a "${DEV_OUT}/kernel/kernel.config" "${KERNEL_CFG_META}/"
+          # shellcheck source=/dev/null
+          source "${DEV_OUT}/kernel/build-info.txt"
+          if [[ -f "${DEV_OUT}/kernel/patches-manifest.tsv" ]]; then
+            cp -a "${DEV_OUT}/kernel/patches-manifest.tsv" "${KERNEL_CFG_META}/"
+          fi
           shopt -s nullglob
-          kpatches=(kernel/patches/*.patch)
-          if [[ "${#kpatches[@]}" -gt 0 ]]; then
-            cp -a "${kpatches[@]}" "${KERNEL_CFG_META}/patches/"
+          kpatch_rels=()
+          if [[ "${KERNEL_BACKEND:-grapheneos-6.1}" == "grapheneos-6.1" ]]; then
+            for pf in kernel/patches/*.patch; do
+              kpatch_rels+=("${pf#kernel/patches/}")
+            done
+          fi
+          if [[ -n "${KERNEL_BACKEND:-}" && -d "kernel/patches/${KERNEL_BACKEND}" ]]; then
+            for pf in "kernel/patches/${KERNEL_BACKEND}"/*.patch; do
+              kpatch_rels+=("${pf#kernel/patches/}")
+            done
+          fi
+          shopt -u nullglob
+          if [[ "${#kpatch_rels[@]}" -gt 0 ]]; then
+            (cd kernel/patches && cp -a --parents "${kpatch_rels[@]}" "${KERNEL_CFG_META}/patches/")
           fi
 
           tar --exclude='.git' -cf - -C "${BUILD_WORKDIR}" kernel_pixel_6.1 \
@@ -524,15 +540,37 @@ jobs:
           cp -a "kernel/headless.fragment" "${BUNDLE_STAGE}/sources/"
 
           shopt -s nullglob
-          patch_files=(kernel/patches/*.patch)
+          patch_rels=()
+          if [[ "${KERNEL_BACKEND:-grapheneos-6.1}" == "grapheneos-6.1" ]]; then
+            for pf in kernel/patches/*.patch; do
+              patch_rels+=("${pf#kernel/patches/}")
+            done
+          fi
+          if [[ -n "${KERNEL_BACKEND:-}" && -d "kernel/patches/${KERNEL_BACKEND}" ]]; then
+            for pf in "kernel/patches/${KERNEL_BACKEND}"/*.patch; do
+              patch_rels+=("${pf#kernel/patches/}")
+            done
+          fi
+          shopt -u nullglob
           PATCH_LIST_TEXT=""
-          if [[ "${#patch_files[@]}" -gt 0 ]]; then
-            cp -a "${patch_files[@]}" "${BUNDLE_STAGE}/sources/patches/"
-            for pf in "${patch_files[@]}"; do
-              if [[ "${BUILD_MODE}" == "custom" ]]; then
-                PATCH_LIST_TEXT+="  - sources/patches/$(basename "${pf}") (applied to common/ack)"$'\n'
+          if [[ "${#patch_rels[@]}" -gt 0 ]]; then
+            (cd kernel/patches && cp -a --parents "${patch_rels[@]}" "${BUNDLE_STAGE}/sources/patches/")
+          fi
+          if [[ -s "${DEV_OUT}/kernel/patches-manifest.tsv" ]]; then
+            while IFS=$'\t' read -r p_name p_target p_status; do
+              [[ -z "${p_name}" ]] && continue
+              if [[ "${p_status}" == "applied" ]]; then
+                PATCH_LIST_TEXT+="  - sources/patches/${p_name} (applied to ${p_target})"$'\n'
               else
-                PATCH_LIST_TEXT+="  - sources/patches/$(basename "${pf}") (not applied; BUILD_MODE=${BUILD_MODE})"$'\n'
+                PATCH_LIST_TEXT+="  - sources/patches/${p_name} (not applied; target ${p_target}, BUILD_MODE=${BUILD_MODE})"$'\n'
+              fi
+            done < "${DEV_OUT}/kernel/patches-manifest.tsv"
+          elif [[ "${#patch_rels[@]}" -gt 0 ]]; then
+            for p_rel in "${patch_rels[@]}"; do
+              if [[ "${BUILD_MODE}" == "custom" ]]; then
+                PATCH_LIST_TEXT+="  - sources/patches/${p_rel} (applied)"$'\n'
+              else
+                PATCH_LIST_TEXT+="  - sources/patches/${p_rel} (not applied; BUILD_MODE=${BUILD_MODE})"$'\n'
               fi
             done
           else

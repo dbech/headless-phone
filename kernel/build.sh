@@ -437,27 +437,21 @@ build_kleaf_grapheneos() {
   fi
   shopt -u nullglob
 
-  # Reset only build-managed paths in ACK so baseline/custom switches stay clean.
-  local managed_paths=("arch/arm64/configs/gki_defconfig" "BUILD.bazel")
-  if [[ "${#patch_files[@]}" -gt 0 ]]; then
-    while IFS= read -r patched_file; do
-      [[ -n "${patched_file}" ]] && managed_paths+=("${patched_file}")
-    done < <(
-      for pf in "${patch_files[@]}"; do
-        sed -n 's|^+++ b/||p' "${pf}"
-      done | sort -u
-    )
-  fi
-  git -C "${ack_dir}" checkout -- "${managed_paths[@]}"
+  # Reset managed paths in both ACK and the kernel super-repo so baseline/custom
+  # switches stay clean, then route and apply each patch to its owning Git repo.
+  local patch_manifest="${BUILD_WORKDIR}/patches-manifest-${DEVICE}.tsv"
   rm -f "${ack_dir}/headless_defconfig"
-
-  if [[ "${BUILD_MODE}" == "custom" && "${#patch_files[@]}" -gt 0 ]]; then
-    for patch_file in "${patch_files[@]}"; do
-      echo "--- Applying kernel patch: $(basename "${patch_file}") ---"
-      git -C "${ack_dir}" apply --check "${patch_file}"
-      git -C "${ack_dir}" apply "${patch_file}"
-    done
-  fi
+  python3 "${REPO_ROOT}/kernel/apply_patches.py" \
+    --ack-dir "${ack_dir}" \
+    --src-dir "${src_dir}" \
+    --ack-label "${ack_rel}" \
+    --src-label "${dir_name}" \
+    --mode "${BUILD_MODE}" \
+    --patches-root "${REPO_ROOT}/kernel/patches" \
+    --ack-reset-path "arch/arm64/configs/gki_defconfig" \
+    --ack-reset-path "BUILD.bazel" \
+    --manifest "${patch_manifest}" \
+    -- ${patch_files[@]+"${patch_files[@]}"}
 
   local bazel_args=(
     "--lto=${LTO_MODE}"
@@ -629,6 +623,9 @@ build_kleaf_grapheneos() {
   local common_sha=""
   if [[ -d "${ack_dir}/.git" || -f "${ack_dir}/.git" ]]; then
     common_sha="$(git -C "${ack_dir}" rev-parse HEAD)"
+  fi
+  if [[ -f "${patch_manifest}" ]]; then
+    cp -a "${patch_manifest}" "${KERNEL_OUT}/patches-manifest.tsv"
   fi
   cat > "${KERNEL_OUT}/build-info.txt" <<EOF
 DEVICE=${DEVICE}
