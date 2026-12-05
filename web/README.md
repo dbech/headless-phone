@@ -1,6 +1,6 @@
 # headless-phone Web Installer (`web/`)
 
-Browser-based **WebUSB fastboot flasher** and **Raspberry Pi Imager-style setup wizard** for [`dbech/headless-phone`](https://github.com/dbech/headless-phone), targeting **Cloudflare Pages**.
+Browser-based **WebUSB fastboot flasher** and **Raspberry Pi Imager-style setup wizard** for [`dbech/headless-phone`](https://github.com/dbech/headless-phone), hosted on **Cloudflare Pages** at [`headless-phone.funnyhat.club`](https://headless-phone.funnyhat.club/).
 
 ## Features
 
