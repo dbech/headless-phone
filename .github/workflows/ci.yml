@@ -1024,6 +1024,38 @@ jobs:
           grep -Fq 'Pin: release o=headless-phone' <<<"${HP_APT_PIN}"
           grep -Fq 'Pin-Priority: 900' <<<"${HP_APT_PIN}"
 
+          echo "--- Checking systemd-timesyncd binary, unit, config, and non-blocking enablement ---"
+          TIMESYNCD_BIN_STAT="$(debugfs -R 'stat /usr/lib/systemd/systemd-timesyncd' "${RAW_IMG}")"
+          echo "/usr/lib/systemd/systemd-timesyncd: $(grep -E 'Type:|Mode:' <<<"${TIMESYNCD_BIN_STAT}" | tr '\n' ' ')"
+          grep -Eq 'Type:[[:space:]]+regular' <<<"${TIMESYNCD_BIN_STAT}"
+          grep -Eq 'Mode:[[:space:]]+0755' <<<"${TIMESYNCD_BIN_STAT}"
+
+          for ts_file in \
+            /usr/lib/systemd/system/systemd-timesyncd.service \
+            /etc/systemd/timesyncd.conf; do
+            TS_FILE_STAT="$(debugfs -R "stat ${ts_file}" "${RAW_IMG}")"
+            echo "${ts_file}: $(grep -E 'Type:|Mode:' <<<"${TS_FILE_STAT}" | tr '\n' ' ')"
+            grep -Eq 'Type:[[:space:]]+regular' <<<"${TS_FILE_STAT}"
+            grep -Eq 'Mode:[[:space:]]+0644' <<<"${TS_FILE_STAT}"
+          done
+
+          for ts_link in \
+            /etc/systemd/system/sysinit.target.wants/systemd-timesyncd.service \
+            /etc/systemd/system/dbus-org.freedesktop.timesync1.service; do
+            TS_LINK_STAT="$(debugfs -R "stat ${ts_link}" "${RAW_IMG}")"
+            echo "${ts_link}: $(grep -E 'Type:|Fast link dest:' <<<"${TS_LINK_STAT}" | tr '\n' ' ')"
+            grep -Eq 'Type:[[:space:]]+symlink' <<<"${TS_LINK_STAT}"
+            grep -Fq 'Fast link dest: "/usr/lib/systemd/system/systemd-timesyncd.service"' <<<"${TS_LINK_STAT}"
+          done
+
+          WAIT_SYNC_STAT="$(debugfs -R 'stat /etc/systemd/system/sysinit.target.wants/systemd-time-wait-sync.service' "${RAW_IMG}" 2>&1)"
+          if grep -Eq 'Type:[[:space:]]+' <<<"${WAIT_SYNC_STAT}"; then
+            echo "ERROR: systemd-time-wait-sync.service must remain disabled so offline boots do not block" >&2
+            echo "${WAIT_SYNC_STAT}" >&2
+            exit 1
+          fi
+          grep -Fq 'File not found' <<<"${WAIT_SYNC_STAT}"
+
           if [[ "${INSTALL_DOCKER}" == "1" ]]; then
             echo "--- Checking /usr/bin/docker and Docker APT source ---"
             DOCKER_STAT="$(debugfs -R 'stat /usr/bin/docker' "${RAW_IMG}")"
