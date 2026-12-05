@@ -44,7 +44,7 @@ The browser installer at [**headless-phone.funnyhat.club**](https://headless-pho
      - `balanced`: **60%–80%**
      - `extended`: **75%–90%**
      - `custom`: any integer pair with `20 <= start < stop <= 100`
-   - **Optional Frigate NVR Bootstrap:** Pre-configure internal camera selection (`wide`, `ultrawide`, `telephoto`, `rear`, `front` — up to 2 concurrent streams) or external-RTSP-only mode, resolution, FPS, bitrate, and Edge TPU power state (`0..7`). Installs a non-blocking `frigate-bootstrap.timer` (`OnBootSec=10s`; named `headless-frigate-bootstrap.timer` on pre-rename installs) pinned to a release tag/SHA and verified archive SHA-256.
+   - **Optional Frigate NVR Bootstrap:** Pre-configure internal camera selection (`wide`, `ultrawide`, `telephoto`, `rear`, `front` — up to 2 concurrent streams) or external-RTSP-only mode, resolution, FPS, bitrate, and Edge TPU power state (`0..7`). Installs a non-blocking `headless-frigate-bootstrap.timer` (`OnBootSec=10s`; becoming `frigate-bootstrap.timer` once `refactor/descriptive-cli-names` deploys) pinned to a release tag/SHA and verified archive SHA-256.
 
 4. **Connect & run preflight checks**
 
