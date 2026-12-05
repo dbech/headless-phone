@@ -82,11 +82,11 @@ Hard command guardrails forbid `erase`, `format`, `oem`, `flashing`, `update`, `
 
 ---
 
-## A/B Slot-Success Marking & Tensor Anti-Rollback (`headless-mark-boot-ok.py`)
+## A/B Slot-Success Marking & Tensor Anti-Rollback (`mark-boot-ok`)
 
-When you switch A/B slots via `fastboot --set-active=<slot>` or [`headless-update`](/operations/ota-updates/), `slot-successful:<slot>` resets to `no` and ABL decrements `slot-retry-count` on every reboot until userspace marks the slot healthy.
+When you switch A/B slots via `fastboot --set-active=<slot>` or [`os-upgrade`](/operations/ota-updates/), `slot-successful:<slot>` resets to `no` and ABL decrements `slot-retry-count` on every reboot until userspace marks the slot healthy.
 
-`headless-mark-boot-ok.service` handles this automatically — **only after verifying real remote reachability**:
+`mark-boot-ok.service` handles this automatically — **only after verifying real remote reachability**:
 - `ssh.service` is active, **and**
 - A carrier-up (`LOWER_UP`) network uplink has a non-tentative, non-`dadfailed` `scope global` IP (preferring the default-route interface; routerless static-IP LAN fallback ignores loopback and virtual container/tunnel interfaces like `docker*`, `br-*`, `veth*`, `wg*`, `tailscale*`).
 
@@ -104,7 +104,7 @@ If networking isn't up yet within `--wait-seconds 30`, the script exits with cod
 
 ```bash
 # Read-only inspection (uses O_RDONLY + LOCK_SH; never writes)
-sudo headless-mark-boot-ok.py --inspect
+sudo mark-boot-ok --inspect
 ```
 
 ### Supported Boot Control Backends (`headless_bootctrl.py`)
@@ -118,7 +118,7 @@ Configured in `/etc/headless-phone/bootctrl.conf` (`BOOTCTRL_BACKEND`, `BOOT_DEV
 | **`bcb`** | Standard AOSP `misc` BCB devices | `misc` partition offset `2048` (`0x42414342` magic + CRC32). |
 | **`none`** | Unverified devices (`oriole`) | Read-only / disabled (no-op exit `0`). |
 
-### Manual `headless-mark-boot-ok.py` Flags
+### Manual `mark-boot-ok` Flags
 
 | Flag | Description |
 |---|---|
@@ -150,10 +150,10 @@ If `systemd` freezes for 30 seconds, the hardware watchdog resets the phone auto
 
 | Partition | Purpose | Rule |
 |---|---|---|
-| `boot_{a,b}`, `vendor_boot_{a,b}`, `dtbo_{a,b}` | Per-slot Linux kernel, initramfs, DTB/DTBO | Safe to flash on your Linux slot (`flash.py`, WebUSB, `headless-update`). |
-| `vbmeta_{a,b}` | Per-slot AVB verification header | Flashed on first install (`flash.py --vbmeta` or WebUSB); inspected read-only by `headless-update` (never overwritten by OTA). |
-| `userdata` | Shared ext4 Debian rootfs (~110+ GiB) | Shared across A/B slots; never touched by `update-firmware.py` or `headless-update`. |
+| `boot_{a,b}`, `vendor_boot_{a,b}`, `dtbo_{a,b}` | Per-slot Linux kernel, initramfs, DTB/DTBO | Safe to flash on your Linux slot (`flash.py`, WebUSB, `os-upgrade`). |
+| `vbmeta_{a,b}` | Per-slot AVB verification header | Flashed on first install (`flash.py --vbmeta` or WebUSB); inspected read-only by `os-upgrade` (never overwritten by OTA). |
+| `userdata` | Shared ext4 Debian rootfs (~110+ GiB) | Shared across A/B slots; never touched by `update-firmware.py` or `os-upgrade`. |
 | `super` | Android dynamic partitions (including `/vendor`) | Mounted strictly read-only at runtime; update only via `update-firmware.py`. |
 | `metadata` | Android metadata encryption keys (16 MiB) | **Never erase or overwrite.** |
 | `misc` | AOSP BCB (`bootonce-bootloader`, 1 MiB) | Keep intact (used for `reboot bootloader` and BCB backends). |
-| `devinfo` | Tensor A/B slot state (4 MiB, `sdd1`) | Only updated atomically by `headless_bootctrl.py` (`headless-mark-boot-ok` / `headless-update`). |
+| `devinfo` | Tensor A/B slot state (4 MiB, `sdd1`) | Only updated atomically by `headless_bootctrl.py` (`mark-boot-ok` / `os-upgrade`). |

@@ -1,15 +1,15 @@
 ---
 title: Camera ISP & Multi-Lens Capture
-description: Drive all 4 Pixel 6 Pro cameras directly through the GS101 hardware ISP with headless-camera.py — snapshots, continuous NV12 streaming, 2-camera stream-multi, slow-shutter night mode, and manual focus control.
+description: Drive all 4 Pixel 6 Pro cameras directly through the GS101 hardware ISP with camera-ctl — snapshots, continuous NV12 streaming, 2-camera stream-multi, slow-shutter night mode, and manual focus control.
 ---
 
 import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
 
-`headless-camera.py` drives the Pixel's internal cameras directly through the GS101 hardware ISP (`/dev/lwis-*`) by mounting the device's own `/vendor/apex/com.google.pixel.camera.hal.apex` read-only in-place inside an isolated mount namespace — with zero Android init, zero `servicemanager`, and zero proprietary binaries redistributed.
+`camera-ctl` drives the Pixel's internal cameras directly through the GS101 hardware ISP (`/dev/lwis-*`) by mounting the device's own `/vendor/apex/com.google.pixel.camera.hal.apex` read-only in-place inside an isolated mount namespace — with zero Android init, zero `servicemanager`, and zero proprietary binaries redistributed.
 
 ## Pixel 6 Pro (`raven`) Camera Sensors
 
-Run `sudo headless-camera.py list-cameras` to inspect logical and physical lenses on your device:
+Run `sudo camera-ctl list-cameras` to inspect logical and physical lenses on your device:
 
 | Camera ID | Lens / Alias | Sensor | Focal Length / Facing | Max YUV Resolution |
 |---|---|---|---|---|
@@ -23,16 +23,16 @@ Run `sudo headless-camera.py list-cameras` to inspect logical and physical lense
 
 ```bash
 # Prepare ephemeral /run/headless-camera runtime, binderfs, and RO APEX loop mount
-sudo headless-camera.py setup
+sudo camera-ctl setup
 
 # Check status as JSON (unprivileged)
-headless-camera.py status
+camera-ctl status
 
 # List logical & physical cameras + supported YUV_420_888 resolutions
-sudo headless-camera.py list-cameras
+sudo camera-ctl list-cameras
 
 # Cleanly unmount APEX and remove ephemeral staging files
-sudo headless-camera.py teardown
+sudo camera-ctl teardown
 ```
 
 Top-level options (must precede subcommand): `--runtime-dir <PATH>` (default `/run/headless-camera`), `--lib-dir <PATH>` (default `/usr/local/lib/headless-camera`).
@@ -45,23 +45,23 @@ Top-level options (must precede subcommand): `--runtime-dir <PATH>` (default `/r
 
     ```bash
     # Capture a 720p JPEG from the ultrawide lens
-    sudo headless-camera.py snapshot --camera 0.3 --width 1280 --height 720 -o ultrawide.jpg
+    sudo camera-ctl snapshot --camera 0.3 --width 1280 --height 720 -o ultrawide.jpg
 
     # High-quality 4x telephoto snapshot
-    sudo headless-camera.py snapshot --camera 0.4 --width 1920 --height 1080 --quality 2 -o tele.jpg
+    sudo camera-ctl snapshot --camera 0.4 --width 1920 --height 1080 --quality 2 -o tele.jpg
 
     # Raw NV12 frame (zero ffmpeg dependency)
-    sudo headless-camera.py snapshot --camera 0.2 --width 1280 --height 720 -o frame.nv12
+    sudo camera-ctl snapshot --camera 0.2 --width 1280 --height 720 -o frame.nv12
     ```
   </TabItem>
 
   <TabItem label="Pipe to Hardware H.264/HEVC">
-    `stream` writes raw packed NV12 frames straight to stdout so you can pipe directly into [`headless-mfc-encode.py`](/hardware/video-and-jpeg/#hardware-video-encoding-headless-mfc-encodepy) with zero CPU color conversion:
+    `stream` writes raw packed NV12 frames straight to stdout so you can pipe directly into [`mfc-encode`](/hardware/video-and-jpeg/#hardware-video-encoding-mfc-encode) with zero CPU color conversion:
 
     ```bash
     # Record 10 seconds (150 frames @ 15 fps) of 720p H.264 on Exynos MFC
-    sudo headless-camera.py stream --camera 0.3 --width 1280 --height 720 --fps 15 --frames 150 \
-      | sudo headless-mfc-encode.py --raw-nv12 -i - --width 1280 --height 720 --fps 15 --bitrate 2M --codec h264 -o live.h264
+    sudo camera-ctl stream --camera 0.3 --width 1280 --height 720 --fps 15 --frames 150 \
+      | sudo mfc-encode --raw-nv12 -i - --width 1280 --height 720 --fps 15 --bitrate 2M --codec h264 -o live.h264
     ```
 
     Pass `--frames 0` (the default) for continuous unbounded streaming.
@@ -74,7 +74,7 @@ Top-level options (must precede subcommand): `--runtime-dir <PATH>` (default `/r
 
 ```bash
 # Slow-shutter color night-vision snapshot (auto-waits for night AE convergence)
-sudo headless-camera.py snapshot \
+sudo camera-ctl snapshot \
   --camera 0.2 \
   --width 1280 --height 720 \
   --night-mode auto \
@@ -84,15 +84,15 @@ sudo headless-camera.py snapshot \
   -o night.jpg
 
 # Force night mode continuously + brighten by +1 EV (+6 in 1/6 EV steps)
-sudo headless-camera.py stream \
+sudo camera-ctl stream \
   --camera 0.3 --width 1280 --height 720 --fps 15 \
   --night-mode on --max-exposure-ms 200 --max-iso 4800 --ev-comp 6
 
 # Lock focus at infinity (0 diopters) — ideal for fixed security/outdoor cameras
-sudo headless-camera.py snapshot --camera 0.2 --focus-distance 0 -o infinity.jpg
+sudo camera-ctl snapshot --camera 0.2 --focus-distance 0 -o infinity.jpg
 
 # Macro / fixed close focus (~20 cm = 5.0 diopters, where diopters = 1 / meters)
-sudo headless-camera.py snapshot --camera 0.2 --focus-distance 5.0 -o macro.jpg
+sudo camera-ctl snapshot --camera 0.2 --focus-distance 5.0 -o macro.jpg
 ```
 
 ### Exposure & Focus Flag Reference
@@ -131,7 +131,7 @@ os.set_inheritable(w1, True)
 
 cam = subprocess.Popen(
     [
-        "/usr/local/bin/headless-camera.py", "stream-multi",
+        "/usr/local/bin/camera-ctl", "stream-multi",
         "--stream", f"0.3:{w0}",
         "--stream", f"0.4:{w1}",
         "--width", "1280", "--height", "720", "--fps", "15", "--frames", "0",
@@ -143,12 +143,12 @@ os.close(w1)
 
 # Drain both pipes concurrently (e.g. one Exynos MFC encoder subprocess per pipe)
 enc0 = subprocess.Popen(
-    ["/usr/local/bin/headless-mfc-encode.py", "--raw-nv12", "-i", "-",
+    ["/usr/local/bin/mfc-encode", "--raw-nv12", "-i", "-",
      "--width", "1280", "--height", "720", "--fps", "15", "--codec", "h264", "-o", "ultrawide.h264"],
     stdin=r0,
 )
 enc1 = subprocess.Popen(
-    ["/usr/local/bin/headless-mfc-encode.py", "--raw-nv12", "-i", "-",
+    ["/usr/local/bin/mfc-encode", "--raw-nv12", "-i", "-",
      "--width", "1280", "--height", "720", "--fps", "15", "--codec", "h264", "-o", "telephoto.h264"],
     stdin=r1,
 )

@@ -101,6 +101,6 @@ Before flashing a device, confirm you have:
 
 ## Zero Proprietary Blob Redistribution
 
-`headless-phone` never redistributes proprietary Android `/vendor` firmware or binary libraries. Instead, `headless-mount-vendor.service` parses the device's own `super` partition via AOSP `liblp` SHA-256 verification and mounts `/vendor` **strictly read-only** through a `dm-linear` mapping at boot. All hardware CLIs load stock runtimes ephemerally into `/run/headless-*` using open-source C shims.
+`headless-phone` never redistributes proprietary Android `/vendor` firmware or binary libraries. Instead, `mount-vendor.service` parses the device's own `super` partition via AOSP `liblp` SHA-256 verification and mounts `/vendor` **strictly read-only** through a `dm-linear` mapping at boot. All hardware CLIs load stock runtimes ephemerally into `/run/headless-*` using open-source C shims.
 
 *(The Debian rootfs includes Debian's redistributable `non-free-firmware` package `firmware-realtek` for external USB-C Ethernet NICs.)*

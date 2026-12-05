@@ -27,7 +27,7 @@ Rather than passing `--privileged`, prefer either **host IPC bridges** (like [Fr
 
 | Capability | Recommended Container Pattern |
 |---|---|
-| **Edge TPU / Cameras / MFC** | Keep `headless-tpu.py serve` or `headless-camera.py` in a host systemd unit and bind-mount a `0600` Unix socket (or loopback TCP) into an unprivileged container. |
+| **Edge TPU / Cameras / MFC** | Keep `tpu-ctl serve` or `camera-ctl` in a host systemd unit and bind-mount a `0600` Unix socket (or loopback TCP) into an unprivileged container. |
 | **ARM64 KVM virtual machines** | Pass `--device /dev/kvm` (`/dev/kvm` is `0660 root:kvm`). |
 | **USB serial / Zigbee / Thread dongles** | Pass `--device /dev/serial/by-id/...` (plugged into your USB-C dock/hub). |
 | **Unprivileged ICMP ping in containers** | Already enabled host-wide via `/etc/sysctl.d/90-headless-phone.conf` (`net.ipv4.ping_group_range = 0 2147483647`). |
@@ -120,7 +120,7 @@ sudo systemctl enable --now headless-firewall.service
 
 ### 3. Monitor Power & Thermals with Prometheus
 
-Combine [`headless-power-metrics.py`](/operations/power-and-brownout/#16-rail-odpm-power-telemetry-headless-power-metricspy) with a systemd timer writing atomically to `prometheus-node-exporter`'s textfile collector:
+Combine [`power-metrics`](/operations/power-and-brownout/#16-rail-odpm-power-telemetry-power-metrics) with a systemd timer writing atomically to `prometheus-node-exporter`'s textfile collector:
 
 ```ini title="/etc/systemd/system/headless-power-prom.service"
 [Unit]
@@ -128,7 +128,7 @@ Description=Export headless-phone ODPM and battery metrics for Prometheus
 
 [Service]
 Type=oneshot
-ExecStart=/usr/local/sbin/headless-power-metrics.py --interval 5 --prom-file /var/lib/prometheus/node-exporter/headless_power.prom
+ExecStart=/usr/local/sbin/power-metrics --interval 5 --prom-file /var/lib/prometheus/node-exporter/headless_power.prom
 ```
 
 ```ini title="/etc/systemd/system/headless-power-prom.timer"
@@ -151,7 +151,7 @@ sudo systemctl enable --now headless-power-prom.timer
 ### 4. Keep Unattended Updates Clean & Safe
 
 - **Debian & Docker security updates:** Install `unattended-upgrades` (`sudo apt install unattended-upgrades`) or run `sudo apt update && sudo apt upgrade` periodically.
-- **Kernel & `headless-phone` overlay updates:** Run `headless-update check` and `sudo headless-update apply --release latest --dry-run` before applying over SSH. See [On-Device OTA Updates](/operations/ota-updates/).
+- **Kernel & `headless-phone` overlay updates:** Run `os-upgrade check` and `sudo os-upgrade apply --release latest --dry-run` before applying over SSH. See [On-Device OTA Updates](/operations/ota-updates/).
 
 <Aside type="tip" title="Thermal headroom under sustained CPU load">
   Idle power with OLED off is **0.22 W** and dual-camera Frigate AI NVR draws **1.30 W** (~34 °C). Full 8-core sustained CPU loads can draw **~5.7 W** and warm the SoC quickly on a sealed chassis — ensure reasonable airflow around the phone (avoid insulating cases) and use a USB-C PD power supply.

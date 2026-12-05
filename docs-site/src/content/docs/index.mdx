@@ -55,7 +55,7 @@ import { Card, CardGrid, LinkCard } from '@astrojs/starlight/components';
     Flash straight from Chrome, Edge, or Brave at <a href="https://headless-phone.funnyhat.club">headless-phone.funnyhat.club</a> with client-side SHA-256 verification and WASM <code>libext2fs</code> cloud-init injection — or flash offline with <code>tools/flash.py</code>.
   </Card>
   <Card title="A/B Slot Safety & On-Device OTA" icon="approve-check-circle">
-    Flash onto the inactive A/B boot slot while keeping your opposite boot slot untouched as a fallback (note: Android shares one <code>userdata</code> partition across slots). Update kernels and system overlays over SSH or offline with <code>headless-update</code>, 3-way <code>/etc/</code> config preservation, and crash-safe rollback.
+    Flash onto the inactive A/B boot slot while keeping your opposite boot slot untouched as a fallback (note: Android shares one <code>userdata</code> partition across slots). Update kernels and system overlays over SSH or offline with <code>os-upgrade</code>, 3-way <code>/etc/</code> config preservation, and crash-safe rollback.
   </Card>
   <Card title="Built for 24/7 Unattended Operation" icon="setting">
     OLED shutoff via DRM KMS, hardware watchdog handoff, 55%–70% battery charge capping to prevent swelling, and a toggleable brownout protection daemon for weak 5 V / 500 mA chargers.
@@ -75,12 +75,12 @@ import { Card, CardGrid, LinkCard } from '@astrojs/starlight/components';
   />
   <LinkCard
     title="On-Device OTA Updates"
-    description="Use headless-update to inspect status, pull GitHub Releases or offline bundles, preserve /etc/ configs, and roll back safely."
+    description="Use os-upgrade to inspect status, pull GitHub Releases or offline bundles, preserve /etc/ configs, and roll back safely."
     href="/operations/ota-updates/"
   />
   <LinkCard
     title="Power, Charging & Brownout Guard"
-    description="Configure headless-brownout-guard.service, battery charge caps, 16-rail ODPM power metrics, OLED shutoff, and USB-C role switching."
+    description="Configure brownout-guard.service, battery charge caps, 16-rail ODPM power metrics, OLED shutoff, and USB-C role switching."
     href="/operations/power-and-brownout/"
   />
   <LinkCard

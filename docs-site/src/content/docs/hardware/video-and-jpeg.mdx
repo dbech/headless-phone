@@ -17,7 +17,7 @@ Google Tensor GS101 includes Samsung's **Exynos MFC v14** hardware video codec e
 
 ---
 
-## Hardware Video Encoding (`headless-mfc-encode.py`)
+## Hardware Video Encoding (`mfc-encode`)
 
 Allocates zero-copy `V4L2_MEMORY_DMABUF` buffers from `/dev/dma_heap/system` (requires `sudo` because `/dev/dma_heap/system` is root-only by default), automatically enables frame rate control, GOP sizing, SPS/PPS prepending on H.264/HEVC IDR frames, and IVF framing for VP8/VP9.
 
@@ -27,32 +27,32 @@ Allocates zero-copy `V4L2_MEMORY_DMABUF` buffers from `/dev/dma_heap/system` (re
 
     ```bash
     # Transcode a file to hardware HEVC MP4
-    sudo headless-mfc-encode.py -i input.mp4 --codec hevc --bitrate 8M -o out_hevc.mp4
+    sudo mfc-encode -i input.mp4 --codec hevc --bitrate 8M -o out_hevc.mp4
 
     # Synthetic 4K HEVC test pattern (5s @ 30 fps)
-    sudo headless-mfc-encode.py \
+    sudo mfc-encode \
       --test-pattern --width 3840 --height 2160 --fps 30 --duration 5 \
       --codec hevc --bitrate 15M -o out_4k.mp4
     ```
   </TabItem>
 
   <TabItem label="Raw NV12 Pipe (Zero Wrapper Overhead)">
-    Works with zero `ffmpeg` dependency — ideal for piping directly from [`headless-camera.py`](/hardware/camera/):
+    Works with zero `ffmpeg` dependency — ideal for piping directly from [`camera-ctl`](/hardware/camera/):
 
     ```bash
     # Camera NV12 -> hardware H.264 raw bitstream
-    sudo headless-camera.py stream --camera 0.3 --width 1280 --height 720 --fps 15 --frames 150 \
-      | sudo headless-mfc-encode.py --raw-nv12 -i - --width 1280 --height 720 --fps 15 --bitrate 2M --codec h264 -o live.h264
+    sudo camera-ctl stream --camera 0.3 --width 1280 --height 720 --fps 15 --frames 150 \
+      | sudo mfc-encode --raw-nv12 -i - --width 1280 --height 720 --fps 15 --bitrate 2M --codec h264 -o live.h264
 
     # Pipe output bitstream to stdout (-o -) for downstream RTSP remuxing
-    sudo headless-camera.py stream --camera 0.2 --width 1280 --height 720 --fps 15 \
-      | sudo headless-mfc-encode.py --raw-nv12 -i - --width 1280 --height 720 --fps 15 --bitrate 2M --gop 30 --codec h264 -o - \
+    sudo camera-ctl stream --camera 0.2 --width 1280 --height 720 --fps 15 \
+      | sudo mfc-encode --raw-nv12 -i - --width 1280 --height 720 --fps 15 --bitrate 2M --gop 30 --codec h264 -o - \
       | ffmpeg -f h264 -framerate 15 -i pipe:0 -c:v copy -f rtsp -rtsp_transport tcp rtsp://127.0.0.1:8554/cam
     ```
   </TabItem>
 </Tabs>
 
-### `headless-mfc-encode.py` Flags
+### `mfc-encode` Flags
 
 | Flag | Default | Description |
 |---|---|---|
@@ -73,22 +73,22 @@ Allocates zero-copy `V4L2_MEMORY_DMABUF` buffers from `/dev/dma_heap/system` (re
 
 ---
 
-## Hardware Video Decoding (`headless-mfc-decode.py`)
+## Hardware Video Decoding (`mfc-decode`)
 
 Decodes raw Annex-B/IVF bitstreams or container files (`.mp4/.mkv/.ts/.m2ts/.mov/.webm/.avi`, demuxed with `ffmpeg -c:v copy` — zero CPU video decoding) into cropped visible NV12 frames via `/dev/video6` and `/dev/dma_heap/system`.
 
 ```bash
 # Benchmark hardware decode throughput without writing pixels
-sudo headless-mfc-decode.py clip.mp4 --null --json
+sudo mfc-decode clip.mp4 --null --json
 
 # Decode first 100 frames of a 4K HEVC bitstream to raw NV12
-sudo headless-mfc-decode.py clip.hevc --codec hevc --max-frames 100 -o decoded.nv12
+sudo mfc-decode clip.hevc --codec hevc --max-frames 100 -o decoded.nv12
 
 # Stream decoded NV12 to stdout while logging JSON stats to stderr
-sudo headless-mfc-decode.py clip.mp4 -o - --json > frames.nv12
+sudo mfc-decode clip.mp4 -o - --json > frames.nv12
 ```
 
-### `headless-mfc-decode.py` Flags
+### `mfc-decode` Flags
 
 | Flag / Argument | Default | Description |
 |---|---|---|
@@ -106,26 +106,26 @@ sudo headless-mfc-decode.py clip.mp4 -o - --json > frames.nv12
 
 ---
 
-## Hardware JPEG Codec (`headless-jpeg.py`)
+## Hardware JPEG Codec (`hw-jpeg`)
 
-Drives Samsung Exynos SMFC (`/dev/video12`) via `V4L2_MEMORY_USERPTR`. Because `/dev/video12` is accessible to the `video` group, `headless-jpeg.py` works **without `sudo`** for the default user.
+Drives Samsung Exynos SMFC (`/dev/video12`) via `V4L2_MEMORY_USERPTR`. Because `/dev/video12` is accessible to the `video` group, `hw-jpeg` works **without `sudo`** for the default user.
 
 ```bash
 # Encode a P6 PPM image to hardware JPEG (auto-detects dimensions & rgb24)
-headless-jpeg.py encode frame.ppm -o frame.jpg --quality 90
+hw-jpeg encode frame.ppm -o frame.jpg --quality 90
 
-# Encode raw NV12 pixels from headless-camera.py snapshot
-headless-jpeg.py encode frame.nv12 -o frame.jpg --pix-fmt nv12 --width 1280 --height 720 -q 85
+# Encode raw NV12 pixels from camera-ctl snapshot
+hw-jpeg encode frame.nv12 -o frame.jpg --pix-fmt nv12 --width 1280 --height 720 -q 85
 
 # Decode a baseline JFIF JPEG back to P6 PPM or raw NV12
-headless-jpeg.py decode frame.jpg -o decoded.ppm
-headless-jpeg.py decode frame.jpg -o decoded.nv12 --pix-fmt nv12
+hw-jpeg decode frame.jpg -o decoded.ppm
+hw-jpeg decode frame.jpg -o decoded.nv12 --pix-fmt nv12
 
 # Run an in-memory hardware encode + decode round-trip benchmark
-headless-jpeg.py benchmark --width 3840 --height 2160 --pix-fmt nv12 --iters 20 --json
+hw-jpeg benchmark --width 3840 --height 2160 --pix-fmt nv12 --iters 20 --json
 ```
 
-### `headless-jpeg.py` Subcommands & Flags
+### `hw-jpeg` Subcommands & Flags
 
 Top-level option: `--device <PATH>` (default `/dev/video12`). Supported `--pix-fmt`: `nv12`, `rgb24`, `bgr24`, `yuyv`. Dimensions: `16..16384`. Baseline SOF0 JFIF only (progressive SOF2 JPEGs are explicitly rejected).
 

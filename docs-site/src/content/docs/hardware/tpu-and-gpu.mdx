@@ -1,6 +1,6 @@
 ---
 title: Tensor Edge TPU & Mali-G78 GPU
-description: Compile and run INT8 TFLite models on the Google Tensor Edge TPU (Abrolhos, ~300 FPS at 0.31 W) with headless-tpu.py and execute OpenCL 3.0 kernels on Mali-G78 MP20 (549.7 GFLOPS) with headless-gpu.py.
+description: Compile and run INT8 TFLite models on the Google Tensor Edge TPU (Abrolhos, ~300 FPS at 0.31 W) with tpu-ctl and execute OpenCL 3.0 kernels on Mali-G78 MP20 (549.7 GFLOPS) with gpu-ctl.
 ---
 
 import { Aside, Steps, Tabs, TabItem } from '@astrojs/starlight/components';
@@ -9,9 +9,9 @@ Google Tensor GS101 packs two major compute accelerators: the **Abrolhos Edge TP
 
 ---
 
-## Google Tensor Edge TPU (`headless-tpu.py`)
+## Google Tensor Edge TPU (`tpu-ctl`)
 
-`headless-tpu.py` compiles standard INT8 `.tflite` models **directly on the phone** into Abrolhos `.dgc` executables (`chip_type=5`) and runs inference over `/dev/abrolhos` with zero Android Binder or `servicemanager`.
+`tpu-ctl` compiles standard INT8 `.tflite` models **directly on the phone** into Abrolhos `.dgc` executables (`chip_type=5`) and runs inference over `/dev/abrolhos` with zero Android Binder or `servicemanager`.
 
 - **Verified live (`raven`):** MobileDet COCO 320×320 compiles in **~0.71–0.8 s** and runs at **1.24 ms** pure TPU / **3.3 ms** persistent pipe (**~300 FPS** at **0.31 W** on the TPU power rail).
 
@@ -22,7 +22,7 @@ Google Tensor GS101 packs two major compute accelerators: the **Abrolhos Edge TP
 1. **Check Edge TPU status & firmware counters** *(unprivileged)*
 
    ```bash
-   headless-tpu.py status
+   tpu-ctl status
    ```
 
    Reports `/dev/abrolhos` presence, runtime readiness, firmware type/version, and hardware sysfs counters (`inference_count`, `tpu_active_cycle_count`, `firmware_crash_count`).
@@ -32,7 +32,7 @@ Google Tensor GS101 packs two major compute accelerators: the **Abrolhos Edge TP
    Most Coral/Frigate SSD `.tflite` models append a CPU-only `TFLite_Detection_PostProcess` custom op plus `DEQUANTIZE` layers. `strip-ssd` patches the FlatBuffer in pure Python, extracts quantized anchors into a sidecar JSON file, and leaves a pure INT8 subgraph ready for the TPU compiler:
 
    ```bash
-   headless-tpu.py strip-ssd \
+   tpu-ctl strip-ssd \
      ssdlite_mobiledet_coco_qat_postprocess.tflite \
      mobiledet_tpu.tflite \
      --meta mobiledet_tpu.json
@@ -41,21 +41,21 @@ Google Tensor GS101 packs two major compute accelerators: the **Abrolhos Edge TP
 3. **Compile once to an Abrolhos `.dgc` executable**
 
    ```bash
-   sudo headless-tpu.py compile mobiledet_tpu.tflite mobiledet_tpu.dgc
+   sudo tpu-ctl compile mobiledet_tpu.tflite mobiledet_tpu.dgc
    ```
 
 4. **Run single-image detection or persistent worker mode**
 
    ```bash
    # Single-shot SSD object detection + NMS on a JPEG/PNG (uses ffmpeg) or raw .rgb
-   sudo headless-tpu.py detect-ssd mobiledet_tpu.dgc \
+   sudo tpu-ctl detect-ssd mobiledet_tpu.dgc \
      --meta mobiledet_tpu.json \
      --input photo.jpg \
      --labels coco_labels.txt \
      --threshold 0.4
 
    # Benchmark raw inference speed (10 warmup + 200 timed iterations)
-   sudo headless-tpu.py infer mobiledet_tpu.dgc --warmup 10 --iters 200 --power-state 7
+   sudo tpu-ctl infer mobiledet_tpu.dgc --warmup 10 --iters 200 --power-state 7
    ```
 
 </Steps>
@@ -65,13 +65,13 @@ Google Tensor GS101 packs two major compute accelerators: the **Abrolhos Edge TP
 For high-throughput daemons like [Frigate NVR](/recipes/frigate-nvr/), `serve` keeps the `.dgc` loaded in TPU memory and speaks a dead-simple binary stdin/stdout framing protocol (~3.3 ms/frame):
 
 ```bash
-sudo headless-tpu.py serve mobiledet_tpu.dgc --power-state 6
+sudo tpu-ctl serve mobiledet_tpu.dgc --power-state 6
 ```
 
 1. Writes one newline-terminated JSON readiness line to stdout containing `status`, `power_state`, `dgc_bytes`, `compile_ms`, `inputs`, and `outputs` (exact byte sizes and shapes).
 2. Loops reading exact concatenated input tensor bytes from stdin and writing exact concatenated output tensor bytes to stdout until clean EOF.
 
-### `headless-tpu.py` Flag Reference
+### `tpu-ctl` Flag Reference
 
 Top-level options (must precede subcommand): `--runtime-dir <PATH>` (default `/run/headless-tpu`), `--lib-dir <PATH>` (default `/usr/local/lib/headless-tpu`), `-v/--verbose`.
 
@@ -90,9 +90,9 @@ Top-level options (must precede subcommand): `--runtime-dir <PATH>` (default `/r
 
 ---
 
-## Mali-G78 MP20 OpenCL 3.0 GPU (`headless-gpu.py`)
+## Mali-G78 MP20 OpenCL 3.0 GPU (`gpu-ctl`)
 
-`headless-gpu.py` exposes the phone's **ARM Mali-G78 MP20** (`/dev/mali0`) over stock `/vendor/lib64/libOpenCL.so` using the shared `/run/headless-bionic` runtime.
+`gpu-ctl` exposes the phone's **ARM Mali-G78 MP20** (`/dev/mali0`) over stock `/vendor/lib64/libOpenCL.so` using the shared `/run/headless-bionic` runtime.
 
 - **Verified live (`raven`):** OpenCL 3.0, **20 Compute Units @ 848 MHz**, **11.5 GiB** global memory, **549.7 GFLOPS** FP32 FMA compute, **21.5 GB/s** verified SAXPY memory bandwidth.
 
@@ -100,14 +100,14 @@ Top-level options (must precede subcommand): `--runtime-dir <PATH>` (default `/r
 
 ```bash
 # Check driver/worker/DVFS readiness (unprivileged)
-headless-gpu.py status
+gpu-ctl status
 
 # Query OpenCL 3.0 device capabilities + live Mali DVFS telemetry
-sudo headless-gpu.py info
-sudo headless-gpu.py --json info
+sudo gpu-ctl info
+sudo gpu-ctl --json info
 
 # Run verified SAXPY memory bandwidth + FP32 FMA GFLOPS benchmark
-sudo headless-gpu.py bench --elements 1048576 --iters 20
+sudo gpu-ctl bench --elements 1048576 --iters 20
 ```
 
 #### Running Your Own `.cl` Compute Kernel
@@ -124,10 +124,10 @@ __kernel void scale(__global const float *in, __global float *out) {
 Execute it directly on Mali-G78 (`--input` defaults to `in[i] = (float)i` when omitted):
 
 ```bash
-sudo headless-gpu.py run scale.cl --kernel scale --size 65536 --output result.bin
+sudo gpu-ctl run scale.cl --kernel scale --size 65536 --output result.bin
 ```
 
-### `headless-gpu.py` Flag Reference
+### `gpu-ctl` Flag Reference
 
 Top-level options (must precede subcommand): `--runtime-dir /run/headless-bionic`, `--lib-dir /usr/local/lib/headless-gpu`, `--json`.
 

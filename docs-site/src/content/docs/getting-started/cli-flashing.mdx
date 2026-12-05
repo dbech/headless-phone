@@ -20,7 +20,7 @@ Every GitHub Release publishes:
 
 - `headless-phone-boot-<device>.tar.zst` — matched `boot.img`, `vendor_boot.img`, `dtbo.img`, `boot-manifest.json`, `modules-*.tar.zst`, `kernel.config`, and `SOURCES-AND-LICENSES.txt`
 - `userdata-<device>.simg.zst` — Zstandard-compressed Android sparse ext4 Debian 13 + Docker rootfs
-- `headless-phone-system-<device>.tar.zst` *(releases built with [PR #3](https://github.com/dbech/headless-phone/pull/3) / post-`v0.2.0`)* — on-device OTA system overlay bundle (used later by [`headless-update`](/operations/ota-updates/))
+- `headless-phone-system-<device>.tar.zst` *(releases built with [PR #3](https://github.com/dbech/headless-phone/pull/3) / post-`v0.2.0`)* — on-device OTA system overlay bundle (used later by [`os-upgrade`](/operations/ota-updates/))
 - Combined `SHA256SUMS.txt` (GitHub Actions CI artifacts instead place a separate `SHA256SUMS.txt` inside each artifact folder)
 
 ```bash
@@ -132,7 +132,7 @@ Always preview your plan with `--dry-run` before writing.
   </TabItem>
 
   <TabItem label="Boot-Only Update (Keep userdata)">
-    Flashes only the matched boot images to `<inactive-slot>` without modifying `userdata` (useful when iterating on kernels on an already-flashed Debian phone; also install the matching `modules-*.tar.zst` into `/lib/modules/` or use [`headless-update`](/operations/ota-updates/) instead):
+    Flashes only the matched boot images to `<inactive-slot>` without modifying `userdata` (useful when iterating on kernels on an already-flashed Debian phone; also install the matching `modules-*.tar.zst` into `/lib/modules/` or use [`os-upgrade`](/operations/ota-updates/) instead):
 
     ```bash
     python tools/flash.py \

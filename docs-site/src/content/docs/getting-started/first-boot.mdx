@@ -15,19 +15,19 @@ On first boot, `headless-phone` turns a generic, secret-free Debian rootfs into 
 
    Loads SoC, UFS storage, USB-C/TCPCI, thermal, and hardware watchdog (`s3c2410_wdt`) modules, resolves `PARTNAME=userdata` via `/sys/class/block/*/uevent`, performs a non-destructive read-only probe (`mount -t ext4 -o ro,noload`) checking for `/sbin/init`, then mounts read-write and executes `switch_root`.
 
-2. **Read-Only `/vendor` Mount (`headless-mount-vendor.service`)**
+2. **Read-Only `/vendor` Mount (`mount-vendor.service`)**
 
    Runs before `sysinit.target` and `cloud-init-local.service`. Parses the device's `super` partition LP metadata with SHA-256 verification, exposes `vendor` as read-only `/dev/mapper/headless-vendor` mounted at `/vendor`, and loads vendor firmware kernel modules (e.g., Wi-Fi `bcmdhd4389`) so `wlan0` is ready before networking starts.
 
-3. **Local `cloud-init` Provisioning (`headless-cloud-init.py`)**
+3. **Local `cloud-init` Provisioning (`cloud-init-lite`)**
 
    Configured via `/etc/cloud/cloud.cfg.d/90-headless-nocloud.cfg` (`datasource_list: [ NoCloud, None ]`) so it never stalls waiting for cloud metadata endpoints. Reads `/var/lib/cloud/seed/nocloud/` if injected at flash time, applying hostname, user accounts, SSH keys, `ssh_pwauth`, Netplan Wi-Fi/static IP config, and `runcmd`.
 
-   <Aside type="note" title="Why headless-cloud-init.py wraps /usr/bin/cloud-init">
-     Upstream `cloud-init <= 25.1.4` (Debian 13) crashes with `EISDIR` (`IsADirectoryError`) when enumerating stacked non-PCI netdevs like Qorvo DW3000 UWB `wpan0`, whose `/sys/class/net/wpan0/device/device` is a directory (`spi10.0`). `headless-cloud-init.py` (symlinked at `/usr/local/bin/cloud-init` and wired into `cloud-init-main.service` and `cloud-init-hotplugd.service` drop-ins) patches `cloudinit.net.read_sys_net` in-process before delegating to `/usr/bin/cloud-init`, surviving Debian APT upgrades cleanly.
+   <Aside type="note" title="Why cloud-init-lite wraps /usr/bin/cloud-init">
+     Upstream `cloud-init <= 25.1.4` (Debian 13) crashes with `EISDIR` (`IsADirectoryError`) when enumerating stacked non-PCI netdevs like Qorvo DW3000 UWB `wpan0`, whose `/sys/class/net/wpan0/device/device` is a directory (`spi10.0`). `cloud-init-lite` (symlinked at `/usr/local/bin/cloud-init` and wired into `cloud-init-main.service` and `cloud-init-hotplugd.service` drop-ins) patches `cloudinit.net.read_sys_net` in-process before delegating to `/usr/bin/cloud-init`, surviving Debian APT upgrades cleanly.
    </Aside>
 
-4. **Idempotent First-Boot Identity & Resize (`headless-firstboot.sh`)**
+4. **Idempotent First-Boot Identity & Resize (`firstboot-setup`)**
 
    Runs before `systemd-networkd`, `ssh.service`, and `avahi-daemon`:
    - **Online ext4 resize:** Expands `/` via `resize2fs` to fill the entire `userdata` partition (stamps `/var/lib/headless-phone/resize-done` only on success so failures retry cleanly).
@@ -37,9 +37,9 @@ On first boot, `headless-phone` turns a generic, secret-free Debian rootfs into 
 5. **Networking, Power & Slot-Success Confirmation**
 
    - `systemd-networkd` brings up wired Ethernet (fallback `/etc/systemd/network/90-wired-dhcp.network`, overridden by Netplan `10-netplan-*` when seeded) and Wi-Fi.
-   - `headless-display-off@.service` shuts off the OLED CRTC via DRM KMS as soon as `/dev/dri/card*` appears.
-   - `headless-charge-limit.service` caps battery charge at **55%–70%** and `headless-brownout-guard.service` starts monitoring battery/charger health.
-   - Once `ssh.service` and a carrier-up global IP uplink are confirmed, `headless-mark-boot-ok.service` marks the A/B slot successful (on verified, allowlisted bootloaders).
+   - `display-off@.service` shuts off the OLED CRTC via DRM KMS as soon as `/dev/dri/card*` appears.
+   - `charge-limit.service` caps battery charge at **55%–70%** and `brownout-guard.service` starts monitoring battery/charger health.
+   - Once `ssh.service` and a carrier-up global IP uplink are confirmed, `mark-boot-ok.service` marks the A/B slot successful (on verified, allowlisted bootloaders).
 
 </Steps>
 
@@ -60,7 +60,7 @@ ssh pixel@raven-a1b2c3.local
 
 ### Over USB-C Recovery Console (`ttyGS0`)
 
-Whenever the phone is plugged directly into a PC (USB-C Device / UFP role), `headless-usb-role.service` binds a Linux `configfs` **CDC ACM serial gadget** (`0525:a4a7`) and spawns `serial-getty@ttyGS0.service`.
+Whenever the phone is plugged directly into a PC (USB-C Device / UFP role), `usb-role.service` binds a Linux `configfs` **CDC ACM serial gadget** (`0525:a4a7`) and spawns `serial-getty@ttyGS0.service`.
 
 - **Linux:** `/dev/ttyACM0` — e.g. `screen /dev/ttyACM0 115200` or `picocom -b 115200 /dev/ttyACM0`
 - **macOS:** `/dev/cu.usbmodem*`
@@ -107,4 +107,4 @@ runcmd:
 
 1. **Fastboot Recovery:** Hold **Volume Down** while rebooting to enter fastboot. From there you can switch to the opposite A/B boot slot (`fastboot --set-active=<a|b>`) or re-flash a boot image set. Note that `userdata` is shared across slots — switching back to a stock Android boot slot only restores Android's boot chain; booting stock Android again requires wiping/restoring `userdata` with a factory image.
 2. **Stage 1 Initramfs USB Shell (`headless.shell=1`):** If `userdata` fails to mount, lacks `/sbin/init`, or the boot image was built with `SHELL_MODE=1`, Stage 1 initramfs automatically brings up the `0525:a4a7` CDC ACM gadget (`product="headless-initramfs-serial"`) and drops into an interactive BusyBox recovery shell (`headless-initramfs# `) on `/dev/ttyGS0` (`115200 8N1`). You can also RAM-boot a `SHELL_MODE=1` image non-destructively with `python tools/flash.py --boot-dir <dir> --ram-boot`.
-3. **Automatic Rollback:** If a newly flashed kernel fails to reach SSH + network uplink, `headless-mark-boot-ok.service` never marks the slot successful, and ABL automatically falls back after retry count exhaustion. See [Firmware, Watchdog & A/B Safety](/operations/firmware-and-ab/).
+3. **Automatic Rollback:** If a newly flashed kernel fails to reach SSH + network uplink, `mark-boot-ok.service` never marks the slot successful, and ABL automatically falls back after retry count exhaustion. See [Firmware, Watchdog & A/B Safety](/operations/firmware-and-ab/).

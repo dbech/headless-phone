@@ -1,21 +1,21 @@
 ---
 title: On-Device OTA Updates
-description: Update the headless-phone kernel, boot images, and system overlay over SSH or offline with headless-update, A/B slot preservation, 3-way /etc/ conffile protection, and crash-safe rollback.
+description: Update the headless-phone kernel, boot images, and system overlay over SSH or offline with os-upgrade, A/B slot preservation, 3-way /etc/ conffile protection, and crash-safe rollback.
 ---
 
 import { Aside, Steps, Tabs, TabItem } from '@astrojs/starlight/components';
 
-`headless-update` (`/usr/local/sbin/headless-update` → `headless-update.py`, introduced in [PR #3](https://github.com/dbech/headless-phone/pull/3)) lets you update an already-flashed `headless-phone` device directly over SSH or offline — **without** using `fastboot` or wiping `/home`, `/root`, Docker volumes, network configs, SSH host keys, or your customized `/etc/headless-phone/*.conf` files.
+`os-upgrade` (`/usr/local/sbin/os-upgrade`) lets you update an already-flashed `headless-phone` device directly over SSH or offline — **without** using `fastboot` or wiping `/home`, `/root`, Docker volumes, network configs, SSH host keys, or your customized `/etc/headless-phone/*.conf` files.
 
 <Aside type="caution" title="Required image & release compatibility">
-  `headless-update` and the `headless-phone-system-<device>.tar.zst` release asset were introduced in [PR #3](https://github.com/dbech/headless-phone/pull/3) (after `v0.2.0`):
-  - The rootfs running on the phone must be built from PR #3 or a subsequent release (images from `v0.2.0` and earlier do not include `headless-update`).
+  `os-upgrade`, the descriptive CLI naming scheme, and the `headless-phone-system-<device>.tar.zst` release asset were introduced after `v0.2.0`:
+  - The rootfs running on the phone must be built from a release after `v0.2.0` (images from `v0.2.0` and earlier do not include `os-upgrade`).
   - Default online `apply --release latest` expects **both** `headless-phone-boot-<device>.tar.zst` and `headless-phone-system-<device>.tar.zst` in the target GitHub Release (older releases like `v0.2.0` lack the system bundle; pass `--kernel-only` if targeting a boot-only release).
-  - Until a tagged release including PR #3 is published, build both bundles locally from the PR #3 branch (`kernel/build.sh`, `initramfs/build.sh`, `rootfs/build.sh`) and apply offline via `--boot-bundle` / `--system-bundle` / `--bundle-dir`.
+  - Until the next tagged release is published, build both bundles locally (`kernel/build.sh`, `initramfs/build.sh`, `rootfs/build.sh`) and apply offline via `--boot-bundle` / `--system-bundle` / `--bundle-dir`.
 </Aside>
 
 <Aside type="note" title="Debian packages & Docker updates">
-  `headless-update` manages the `headless-phone` **boot/kernel bundle** (`headless-phone-boot-<device>.tar.zst`) and **system overlay bundle** (`headless-phone-system-<device>.tar.zst`: scripts, C shims/workers, systemd units, udev rules). Keep Debian OS packages and Docker Engine updated separately using standard `sudo apt update && sudo apt upgrade`.
+  `os-upgrade` manages the `headless-phone` **boot/kernel bundle** (`headless-phone-boot-<device>.tar.zst`) and **system overlay bundle** (`headless-phone-system-<device>.tar.zst`: scripts, C shims/workers, systemd units, udev rules). Keep Debian OS packages and Docker Engine updated separately using standard `sudo apt update && sudo apt upgrade`.
 </Aside>
 
 ## Quick Workflow
@@ -25,10 +25,10 @@ import { Aside, Steps, Tabs, TabItem } from '@astrojs/starlight/components';
 1. **Inspect current device & slot state**
 
    ```bash
-   sudo headless-update status
+   sudo os-upgrade status
 
    # Machine-readable JSON output for automation
-   sudo headless-update status --json
+   sudo os-upgrade status --json
    ```
 
    Displays device codename, running kernel, A/B slot flags, inactive-slot classification (`headless-phone`, `android`, `empty`, or `unknown`), `vbmeta` AVB status, battery telemetry, installed system manifest version, stored backups, and a preview of what `--slot-policy auto` will choose.
@@ -36,9 +36,9 @@ import { Aside, Steps, Tabs, TabItem } from '@astrojs/starlight/components';
 2. **Inspect the latest GitHub Release**
 
    ```bash
-   headless-update check
+   os-upgrade check
    # Include prereleases or query a custom fork:
-   headless-update check --prerelease --repo owner/headless-phone
+   os-upgrade check --prerelease --repo owner/headless-phone
    ```
 
    `check` queries the GitHub Releases API to report the latest release tag, whether the device's boot/system/checksum assets exist in that release, and whether `installed_version != latest_tag` (it is a release inspection rather than a semantic-version or downgrade-order check).
@@ -46,7 +46,7 @@ import { Aside, Steps, Tabs, TabItem } from '@astrojs/starlight/components';
 3. **Dry-run the update first**
 
    ```bash
-   sudo headless-update apply --release latest --dry-run
+   sudo os-upgrade apply --release latest --dry-run
    ```
 
    Runs all pre-flight checks, downloads & verifies `SHA256SUMS.txt`, inspects boot image headers and `vbmeta`, and prints the exact slot and conffile plan with **zero mutations**.
@@ -54,7 +54,7 @@ import { Aside, Steps, Tabs, TabItem } from '@astrojs/starlight/components';
 4. **Apply and reboot**
 
    ```bash
-   sudo headless-update apply --release latest --reboot
+   sudo os-upgrade apply --release latest --reboot
    ```
 
    Schedules a clean 2-second delayed reboot after writing and verifying everything.
@@ -69,16 +69,16 @@ import { Aside, Steps, Tabs, TabItem } from '@astrojs/starlight/components';
 
     ```bash
     # Latest stable release (boot + system overlay; requires a PR #3+ release)
-    sudo headless-update apply --release latest --reboot
+    sudo os-upgrade apply --release latest --reboot
 
     # Pin a specific release tag
-    sudo headless-update apply --release <release-tag> --reboot
+    sudo os-upgrade apply --release <release-tag> --reboot
 
     # System scripts/units/shims only (no kernel flash, no reboot needed)
-    sudo headless-update apply --release latest --system-only
+    sudo os-upgrade apply --release latest --system-only
 
     # Kernel & boot partitions only
-    sudo headless-update apply --release latest --kernel-only --reboot
+    sudo os-upgrade apply --release latest --kernel-only --reboot
     ```
 
     Set `GITHUB_TOKEN` in the environment if you hit unauthenticated GitHub API rate limits.
@@ -91,17 +91,17 @@ import { Aside, Steps, Tabs, TabItem } from '@astrojs/starlight/components';
     # Directory containing headless-phone-boot-<dev>.tar.zst,
     # headless-phone-system-<dev>.tar.zst, and SHA256SUMS.txt
     # (SHA256SUMS.txt is required whenever --require-checksums is passed)
-    sudo headless-update apply --bundle-dir /tmp/release --require-checksums --reboot
+    sudo os-upgrade apply --bundle-dir /tmp/release --require-checksums --reboot
 
     # Explicit individual bundle paths
-    sudo headless-update apply \
+    sudo os-upgrade apply \
       --boot-bundle /tmp/headless-phone-boot-raven.tar.zst \
       --system-bundle /tmp/headless-phone-system-raven.tar.zst \
       --checksums /tmp/SHA256SUMS.txt \
       --reboot
 
     # System overlay only from a local build
-    sudo headless-update apply \
+    sudo os-upgrade apply \
       --system-only \
       --system-bundle /tmp/headless-phone-system-raven.tar.zst
     ```
@@ -110,7 +110,7 @@ import { Aside, Steps, Tabs, TabItem } from '@astrojs/starlight/components';
 
 ## Slot Policies (`auto`, `same-slot`, `inactive-ab`)
 
-`headless-update` inspects the inactive slot's boot image (via `headless_bootimg.py` bounded initramfs inspection) and chooses how to flash boot partitions **without accidentally overwriting stock Android**:
+`os-upgrade` inspects the inactive slot's boot image (via `headless_bootimg.py` bounded initramfs inspection) and chooses how to flash boot partitions **without accidentally overwriting stock Android**:
 
 | Policy | Behavior | When It Is Chosen / Hard Limits |
 |---|---|---|
@@ -126,13 +126,13 @@ import { Aside, Steps, Tabs, TabItem } from '@astrojs/starlight/components';
   - `--allow-shell-mode` — permit flashing a `headless.shell=1` recovery boot image.
 </Aside>
 
-If a previous `inactive-ab` update already switched the active slot and you have not rebooted yet, `headless-update` detects the pending slot switch and blocks further updates until you reboot or run `headless-update rollback`.
+If a previous `inactive-ab` update already switched the active slot and you have not rebooted yet, `os-upgrade` detects the pending slot switch and blocks further updates until you reboot or run `os-upgrade rollback`.
 
 ## Safety Gates, Crash Recovery & Rollback
 
 ### Dual-Point Battery & Voltage Gates
 
-Before flashing raw boot partitions (and again right before writing), `headless-update apply` and `rollback` check both battery state of charge and instantaneous voltage:
+Before flashing raw boot partitions (and again right before writing), `os-upgrade apply` and `rollback` check both battery state of charge and instantaneous voltage:
 
 - Default minimum SOC: **`--min-battery 15`** (15%)
 - Default minimum voltage: **`--min-voltage-uv 3550000`** (3.55 V)
@@ -149,19 +149,19 @@ Before flashing raw boot partitions (and again right before writing), `headless-
 
 ```bash
 # Preview rollback of the most recent boot/kernel update
-sudo headless-update rollback --dry-run
+sudo os-upgrade rollback --dry-run
 
 # Roll back (switches active slot back on inactive-ab, or restores backed-up
 # partitions + /lib/modules/<kver> on same-slot) and reboot
-sudo headless-update rollback --reboot
+sudo os-upgrade rollback --reboot
 
-# Roll back to a specific backup ID listed by `headless-update status`
-sudo headless-update rollback --backup <backup-id> --reboot
+# Roll back to a specific backup ID listed by `os-upgrade status`
+sudo os-upgrade rollback --backup <backup-id> --reboot
 
 # Prune old backups (default keeps 2 newest) and unused /lib/modules/<kver> trees
 # (never deletes the running kernel's or the other slot's modules)
-sudo headless-update cleanup --dry-run
-sudo headless-update cleanup --keep-backups 2
+sudo os-upgrade cleanup --dry-run
+sudo os-upgrade cleanup --keep-backups 2
 ```
 
 ## System Overlay Updates & 3-Way `/etc/` Protection
@@ -170,21 +170,21 @@ The system overlay bundle (`headless-phone-system-<device>.tar.zst`, built by `r
 
 ### Protected User Data (Never Touched)
 
-`headless-update` hard-denies writing or deleting any path in:
-- `/home/`, `/root/`, `/var/lib/docker/`, `/var/lib/cloud/`, `/var/lib/headless-phone/`, `/etc/netplan/`, `/etc/ssh/ssh_host_*`, `/etc/systemd/system/headless-frigate-*`, `/etc/sudoers.d/`
+`os-upgrade` hard-denies writing or deleting any path in:
+- `/home/`, `/root/`, `/var/lib/docker/`, `/var/lib/cloud/`, `/var/lib/headless-phone/`, `/etc/netplan/`, `/etc/ssh/ssh_host_*`, `/etc/systemd/system/frigate-*`, `/etc/sudoers.d/`
 - `/etc/hostname`, `/etc/hosts`, `/etc/machine-id`, `/etc/resolv.conf`, `/etc/fstab`, `/etc/passwd`, `/etc/shadow`, `/etc/group`, `/etc/gshadow`, `/etc/sudoers`
 - User config files: `/etc/headless-phone/charge-limit.conf`, `/etc/headless-phone/brownout-guard.conf`, `/etc/headless-phone/update.conf`
 
 ### 3-Way `/etc/` Conffile Preservation
 
 When an updated managed file under `/etc/` differs from the previously installed manifest hash on disk (meaning you edited it locally):
-- By default, `headless-update` **preserves your file untouched** and writes the new upstream version alongside it as `<path>.headless-new` so you can diff and merge at your leisure.
+- By default, `os-upgrade` **preserves your file untouched** and writes the new upstream version alongside it as `<path>.headless-new` so you can diff and merge at your leisure.
 - Pass `--overwrite-configs` if you explicitly want to replace locally modified managed `/etc/` files.
-- Masked systemd units stay masked across updates, orphaned files removed from newer overlays are pruned cleanly, and critical transport/runtime services (`ssh`, `systemd-networkd`, `systemd-resolved`, `wpa_supplicant`, `headless-usb-role`, `headless-mount-vendor`, `docker`, `containerd`) are **never** live-restarted during an SSH session. Safe services (`headless-charge-limit.service`, `headless-brownout-guard.service`) are restarted unless `--no-restart` is passed.
+- Masked systemd units stay masked across updates, orphaned files removed from newer overlays are pruned cleanly, and critical transport/runtime services (`ssh`, `systemd-networkd`, `systemd-resolved`, `wpa_supplicant`, `usb-role`, `mount-vendor`, `docker`, `containerd`) are **never** live-restarted during an SSH session. Safe services (`charge-limit.service`, `brownout-guard.service`) are restarted unless `--no-restart` is passed.
 
 ## Configuring `/etc/headless-phone/update.conf`
 
-To point `headless-update check` and `apply` at a custom fork by default without repeating `--repo`:
+To point `os-upgrade check` and `apply` at a custom fork by default without repeating `--repo`:
 
 ```ini title="/etc/headless-phone/update.conf"
 UPDATE_REPO=your-org/headless-phone

@@ -18,14 +18,14 @@ import { Aside, Steps, Tabs, TabItem } from '@astrojs/starlight/components';
     </defs>
 
     <rect x="14" y="18" width="210" height="82" rx="8" fill="var(--sl-color-black)" stroke="var(--sl-color-gray-4)" stroke-width="1.5" />
-    <text x="119" y="42" text-anchor="middle" fill="var(--sl-color-white)" font-size="12.5" font-weight="600">headless-frigate-camera</text>
+    <text x="119" y="42" text-anchor="middle" fill="var(--sl-color-white)" font-size="12.5" font-weight="600">frigate-camera</text>
     <text x="119" y="61" text-anchor="middle" fill="var(--sl-color-gray-2)" font-size="10.5">1–2 ISP lenses (stream-multi)</text>
     <text x="119" y="78" text-anchor="middle" fill="var(--sl-color-gray-3)" font-size="10">→ Exynos MFC H.264 → ffmpeg</text>
 
     <rect x="14" y="122" width="210" height="82" rx="8" fill="var(--sl-color-black)" stroke="var(--sl-color-gray-4)" stroke-width="1.5" />
-    <text x="119" y="146" text-anchor="middle" fill="var(--sl-color-white)" font-size="12.5" font-weight="600">headless-frigate-tpu</text>
+    <text x="119" y="146" text-anchor="middle" fill="var(--sl-color-white)" font-size="12.5" font-weight="600">frigate-tpu</text>
     <text x="119" y="165" text-anchor="middle" fill="var(--sl-color-gray-2)" font-size="10.5">tpu-zmq-bridge.py (host)</text>
-    <text x="119" y="182" text-anchor="middle" fill="var(--sl-color-gray-3)" font-size="10">headless-tpu.py serve (/dev/abrolhos)</text>
+    <text x="119" y="182" text-anchor="middle" fill="var(--sl-color-gray-3)" font-size="10">tpu-ctl serve (/dev/abrolhos)</text>
 
     <line x1="224" y1="59" x2="364" y2="59" stroke="var(--sl-color-accent)" stroke-width="1.8" marker-end="url(#fr-arrow)" />
     <text x="294" y="49" text-anchor="middle" fill="var(--sl-color-gray-2)" font-size="10">rtsp://127.0.0.1:8554</text>
@@ -46,8 +46,8 @@ import { Aside, Steps, Tabs, TabItem } from '@astrojs/starlight/components';
   <figcaption>Two host systemd bridges own the ISP, MFC, and Edge TPU while Frigate runs completely unprivileged in Docker.</figcaption>
 </figure>
 
-1. **`headless-frigate-tpu.service`** runs `/usr/local/lib/headless-frigate/tpu-zmq-bridge.py` over `ipc:///run/headless-frigate/zmq_detector` (`0600`). On first startup, Frigate uploads its bundled `/cpu_model.tflite` (320×320 INT8 MobileDet COCO) over the local socket; the bridge strips CPU post-processing, compiles it on-device to an Abrolhos `.dgc` in **0.71 s**, caches it under `/var/lib/headless-frigate/models/`, and runs inference at **~272 FPS** burst (3.68 ms) with **0.15 ms** vectorized NumPy SSD decoding & NMS.
-2. **`headless-frigate-camera.service`** (optional) runs `/usr/local/lib/headless-frigate/camera-mfc-publisher.py`, capturing 1–2 internal lenses via `headless-camera.py`, hardware-encoding H.264 on Exynos MFC (`/dev/video7`), and remuxing with `ffmpeg -c:v copy` (zero CPU re-encoding) into Frigate's loopback `go2rtc` server (`rtsp://127.0.0.1:8554/<name>`).
+1. **`frigate-tpu.service`** runs `/usr/local/lib/headless-frigate/tpu-zmq-bridge.py` over `ipc:///run/headless-frigate/zmq_detector` (`0600`). On first startup, Frigate uploads its bundled `/cpu_model.tflite` (320×320 INT8 MobileDet COCO) over the local socket; the bridge strips CPU post-processing, compiles it on-device to an Abrolhos `.dgc` in **0.71 s**, caches it under `/var/lib/headless-frigate/models/`, and runs inference at **~272 FPS** burst (3.68 ms) with **0.15 ms** vectorized NumPy SSD decoding & NMS.
+2. **`frigate-camera.service`** (optional) runs `/usr/local/lib/headless-frigate/camera-mfc-publisher.py`, capturing 1–2 internal lenses via `camera-ctl`, hardware-encoding H.264 on Exynos MFC (`/dev/video7`), and remuxing with `ffmpeg -c:v copy` (zero CPU re-encoding) into Frigate's loopback `go2rtc` server (`rtsp://127.0.0.1:8554/<name>`).
 
 ## Verified Live Performance *(Pixel 6 Pro `raven`)*
 
@@ -148,10 +148,10 @@ Copy `examples/frigate/` to the phone (or clone the repo on the phone) and run `
 
 ## Interaction with Brownout Guard
 
-By default, [`headless-brownout-guard.service`](/operations/power-and-brownout/#brownout-protection-guard-headless-brownout-guard) sets `SHED_UNITS=headless-frigate-camera.service`. Regardless of charger type, if active battery drain reaches **`<= 15%` SOC** (sustained 60 s) or battery voltage sags **`<= 3450 mV`** (sustained 15 s) — for example on an unplugged phone or a weak 5 V / 500 mA USB-SDP port — the guard gracefully stops the camera/MFC publisher to prevent hardware brownout and automatically resumes it once power recovers.
+By default, [`brownout-guard.service`](/operations/power-and-brownout/#brownout-protection-guard-brownout-guard) sets `SHED_UNITS=frigate-camera.service`. Regardless of charger type, if active battery drain reaches **`<= 15%` SOC** (sustained 60 s) or battery voltage sags **`<= 3450 mV`** (sustained 15 s) — for example on an unplugged phone or a weak 5 V / 500 mA USB-SDP port — the guard gracefully stops the camera/MFC publisher to prevent hardware brownout and automatically resumes it once power recovers.
 
 If you want to shed the TPU bridge too, add both to `/etc/headless-phone/brownout-guard.conf`:
 
 ```ini title="/etc/headless-phone/brownout-guard.conf"
-SHED_UNITS=headless-frigate-camera.service,headless-frigate-tpu.service
+SHED_UNITS=frigate-camera.service,frigate-tpu.service
 ```
