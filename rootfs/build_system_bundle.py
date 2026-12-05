@@ -49,11 +49,13 @@ DEFAULT_ENABLED_SERVICES: tuple[str, ...] = (
     "usb-role.service",
     "charge-limit.service",
     "brownout-guard.service",
+    "apt-repo-sync.service",
 )
 
 DEFAULT_LIVE_RESTART_SERVICES: tuple[str, ...] = (
     "charge-limit.service",
     "brownout-guard.service",
+    "apt-repo-sync.service",
 )
 
 DEFAULT_RENAMED_SERVICES: dict[str, str] = {

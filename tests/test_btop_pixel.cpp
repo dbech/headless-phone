@@ -1,0 +1,561 @@
+// Standalone C++23 unit tests for packages/btop/src/btop_pixel.hpp.
+// Exercises ODPM power rails, Mali-G78 GPU, Tensor Edge TPU, cluster thermals,
+// SoC detection, and USB-PD status against synthetic temporary sysfs/proc trees.
+
+#include "../packages/btop/src/btop_pixel.hpp"
+
+#include <cmath>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <unistd.h>
+
+namespace fs = std::filesystem;
+
+namespace {
+
+int g_failures = 0;
+
+void check_impl(bool cond, const char* expr, int line) {
+	if (not cond) {
+		std::cerr << "FAIL [line " << line << "]: " << expr << "\n";
+		++g_failures;
+	}
+}
+
+void check_near_impl(double actual, double expected, double tol, const char* expr, int line) {
+	if (std::fabs(actual - expected) > tol) {
+		std::cerr << "FAIL [line " << line << "]: " << expr
+				  << " (actual=" << actual << ", expected=" << expected << ", tol=" << tol << ")\n";
+		++g_failures;
+	}
+}
+
+#define CHECK(expr) check_impl(static_cast<bool>(expr), #expr, __LINE__)
+#define CHECK_NEAR(actual, expected, tol) check_near_impl((actual), (expected), (tol), #actual " ~= " #expected, __LINE__)
+
+struct TempDir {
+	fs::path path;
+	explicit TempDir(const std::string& tag) {
+		const auto base = fs::temp_directory_path() / ("headless-btop-test-" + tag + "-" + std::to_string(getpid()));
+		std::error_code ec;
+		fs::remove_all(base, ec);
+		fs::create_directories(base);
+		path = base;
+	}
+	~TempDir() {
+		std::error_code ec;
+		fs::remove_all(path, ec);
+	}
+};
+
+void write_file(const fs::path& p, const std::string& content) {
+	fs::create_directories(p.parent_path());
+	std::ofstream f(p, std::ios::out | std::ios::binary | std::ios::trunc);
+	if (not f.is_open()) throw std::runtime_error("failed to write " + p.string());
+	f.write(content.data(), static_cast<std::streamsize>(content.size()));
+}
+
+void test_odpm_reader() {
+	TempDir tmp("odpm");
+	const fs::path sys = tmp.path / "sys";
+
+	// Non-ODPM IIO device must be ignored
+	write_file(sys / "bus/iio/devices/iio:device9/name", "lsm6dsr_accel\n");
+
+	// s2mpg10-odpm (CPU, TPU, MIF, INT, Modem, Cellular)
+	const fs::path d10 = sys / "bus/iio/devices/iio:device1";
+	write_file(d10 / "name", "s2mpg10-odpm\n");
+	write_file(d10 / "enabled_rails",
+		"CH0[S10M_VDD_TPU]:TPU\n"
+		"CH1[VSYS_PWR_MODEM]:Modem\n"
+		"CH3[S2M_VDD_CPUCL2]:CPU(BIG)\n"
+		"CH4[S3M_VDD_CPUCL1]:CPU(MID)\n"
+		"CH5[S4M_VDD_CPUCL0]:CPU(LITTLE)\n"
+		"CH7[S1M_VDD_MIF]:MIF\n"
+		"malformed_line_ignored\n");
+	write_file(d10 / "energy_value",
+		"t=1000\n"
+		"CH0(T=1000)[S10M_VDD_TPU], 100000\n"
+		"CH1(T=1000)[VSYS_PWR_MODEM], 50000\n"
+		"CH3(T=1000)[S2M_VDD_CPUCL2], 300000\n"
+		"CH4(T=1000)[S3M_VDD_CPUCL1], 200000\n"
+		"CH5(T=1000)[S4M_VDD_CPUCL0], 500000\n"
+		"CH7(T=1000)[S1M_VDD_MIF], 150000\n");
+
+	// s2mpg11-odpm (GPU, DDR, Display)
+	const fs::path d11 = sys / "bus/iio/devices/iio:device0";
+	write_file(d11 / "name", "s2mpg11-odpm\n");
+	write_file(d11 / "enabled_rails",
+		"CH5[S4S_VDD2H_MEM]:DDR\n"
+		"CH6[S2S_VDD_G3D]:GPU\n"
+		"CH7[VSYS_PWR_DISPLAY]:Display\n");
+	write_file(d11 / "energy_value",
+		"t=1000\n"
+		"CH5(T=1000)[S4S_VDD2H_MEM], 250000\n"
+		"CH6(T=1000)[S2S_VDD_G3D], 400000\n"
+		"CH7(T=1000)[VSYS_PWR_DISPLAY], 10000\n");
+
+	Pixel::OdpmReader odpm;
+	CHECK(odpm.init(sys));
+	CHECK(odpm.available());
+	CHECK(odpm.has_cpu());
+	CHECK(odpm.has_gpu());
+	CHECK(odpm.has_tpu());
+	CHECK(odpm.has_ddr());
+	CHECK(odpm.rail_count() == 9);
+	CHECK(not odpm.has_sample());
+
+	// Advance +1000 ms: delta_uJ / 1000 ms == mW
+	write_file(d10 / "energy_value",
+		"t=2000\n"
+		"CH0(T=2000)[S10M_VDD_TPU], 250000\n"     // 150 mW
+		"CH1(T=2000)[VSYS_PWR_MODEM], 80000\n"    //  30 mW
+		"CH3(T=2000)[S2M_VDD_CPUCL2], 800000\n"   // 500 mW
+		"CH4(T=2000)[S3M_VDD_CPUCL1], 450000\n"   // 250 mW
+		"CH5(T=2000)[S4M_VDD_CPUCL0], 1000000\n"  // 500 mW  -> CPU = 1250 mW
+		"CH7(T=2000)[S1M_VDD_MIF], 450000\n");    // 300 mW
+	write_file(d11 / "energy_value",
+		"t=2000\n"
+		"CH5(T=2000)[S4S_VDD2H_MEM], 450000\n"    // 200 mW  -> DDR+MIF = 500 mW
+		"CH6(T=2000)[S2S_VDD_G3D], 1200000\n"     // 800 mW  -> GPU = 800 mW
+		"CH7(T=2000)[VSYS_PWR_DISPLAY], 15000\n"); //  5 mW  -> Total = 2735 mW
+
+	CHECK(odpm.sample(/*force=*/true));
+	CHECK(odpm.has_sample());
+	CHECK_NEAR(odpm.cpu_mw(), 1250.0, 0.01);
+	CHECK_NEAR(odpm.gpu_mw(), 800.0, 0.01);
+	CHECK_NEAR(odpm.tpu_mw(), 150.0, 0.01);
+	CHECK_NEAR(odpm.ddr_mw(), 500.0, 0.01);
+	CHECK_NEAR(odpm.total_mw(), 2735.0, 0.01);
+
+	// Zero dt must preserve previous valid mW instead of emitting 0 or NaN
+	CHECK(odpm.sample(/*force=*/true));
+	CHECK_NEAR(odpm.cpu_mw(), 1250.0, 0.01);
+	CHECK_NEAR(odpm.gpu_mw(), 800.0, 0.01);
+
+	// Counter reset (energy decreases) must re-baseline cleanly without emitting stale power or a wrapped spike
+	write_file(d11 / "energy_value",
+		"t=3000\n"
+		"CH5(T=3000)[S4S_VDD2H_MEM], 650000\n"    // 200 mW
+		"CH6(T=3000)[S2S_VDD_G3D], 1000\n"        // reset -> invalid until next advancing tick
+		"CH7(T=3000)[VSYS_PWR_DISPLAY], 20000\n"); // 5 mW
+	CHECK(not odpm.sample(/*force=*/true));
+	CHECK(not odpm.has_valid_gpu());
+	CHECK(not odpm.has_valid_total());
+	CHECK(odpm.has_valid_cpu());
+	CHECK(odpm.has_valid_ddr());
+
+	// Next advancing tick after counter reset recovers GPU and total cleanly from the new baseline
+	write_file(d11 / "energy_value",
+		"t=4000\n"
+		"CH5(T=4000)[S4S_VDD2H_MEM], 850000\n"     // 200 mW
+		"CH6(T=4000)[S2S_VDD_G3D], 301000\n"       // 300 mW from 1000 uJ baseline
+		"CH7(T=4000)[VSYS_PWR_DISPLAY], 25000\n"); // 5 mW
+	CHECK(odpm.sample(/*force=*/true));
+	CHECK(odpm.has_valid_gpu());
+	CHECK(odpm.has_valid_total());
+	CHECK_NEAR(odpm.gpu_mw(), 300.0, 0.01);
+
+	// Single-meter failure (s2mpg11 removed/corrupted): total and GPU/DDR become invalid,
+	// while healthy s2mpg10 domains (CPU, TPU) remain valid (never emitting partial total!).
+	fs::remove(d11 / "energy_value");
+	write_file(d10 / "energy_value",
+		"t=3000\n"
+		"CH0(T=3000)[S10M_VDD_TPU], 400000\n"     // 150 mW
+		"CH1(T=3000)[VSYS_PWR_MODEM], 110000\n"   //  30 mW
+		"CH3(T=3000)[S2M_VDD_CPUCL2], 1300000\n"  // 500 mW
+		"CH4(T=3000)[S3M_VDD_CPUCL1], 700000\n"   // 250 mW
+		"CH5(T=3000)[S4M_VDD_CPUCL0], 1500000\n"  // 500 mW
+		"CH7(T=3000)[S1M_VDD_MIF], 750000\n");    // 300 mW
+	CHECK(not odpm.sample(/*force=*/true));
+	CHECK(not odpm.has_valid_total());
+	CHECK(not odpm.has_valid_gpu());
+	CHECK(not odpm.has_valid_ddr()); // DDR spans both meters (MIF on s2mpg10, DDR on s2mpg11)
+	CHECK(odpm.has_valid_cpu());
+	CHECK(odpm.has_valid_tpu());
+	CHECK_NEAR(odpm.cpu_mw(), 1250.0, 0.01);
+	CHECK_NEAR(odpm.tpu_mw(), 150.0, 0.01);
+	CHECK_NEAR(odpm.total_mw(), 0.0, 0.01);
+
+	// All-meter failure must suppress all stale domain readings
+	fs::remove(d10 / "energy_value");
+	CHECK(not odpm.sample(/*force=*/true));
+	CHECK(not odpm.has_valid_total());
+	CHECK(not odpm.has_valid_cpu());
+	CHECK(not odpm.has_valid_gpu());
+	CHECK(not odpm.has_valid_tpu());
+	CHECK(not odpm.has_valid_ddr());
+
+	// Recovery when both meters become readable again
+	write_file(d10 / "energy_value",
+		"t=4000\n"
+		"CH0(T=4000)[S10M_VDD_TPU], 550000\n"
+		"CH1(T=4000)[VSYS_PWR_MODEM], 140000\n"
+		"CH3(T=4000)[S2M_VDD_CPUCL2], 1800000\n"
+		"CH4(T=4000)[S3M_VDD_CPUCL1], 950000\n"
+		"CH5(T=4000)[S4M_VDD_CPUCL0], 2000000\n"
+		"CH7(T=4000)[S1M_VDD_MIF], 1050000\n");
+	write_file(d11 / "energy_value",
+		"t=5000\n"
+		"CH5(T=5000)[S4S_VDD2H_MEM], 1050000\n"
+		"CH6(T=5000)[S2S_VDD_G3D], 1101000\n"
+		"CH7(T=5000)[VSYS_PWR_DISPLAY], 30000\n");
+	CHECK(odpm.sample(/*force=*/true));
+	CHECK(odpm.has_valid_total());
+	CHECK(odpm.has_valid_cpu());
+	CHECK(odpm.has_valid_gpu());
+	CHECK(odpm.has_valid_tpu());
+	CHECK(odpm.has_valid_ddr());
+	CHECK_NEAR(odpm.gpu_mw(), 800.0, 0.01);
+	CHECK_NEAR(odpm.total_mw(), 2735.0, 0.01);
+
+	// Empty sysfs must gracefully report unavailable
+	Pixel::OdpmReader empty_odpm;
+	CHECK(not empty_odpm.init(tmp.path / "nonexistent"));
+	CHECK(not empty_odpm.available());
+}
+
+void test_mali_reader() {
+	CHECK(Pixel::MaliReader::parse_gpu_name("Mali-G78 20 cores r0p1 0x09020002") == "Mali-G78 MP20");
+	CHECK(Pixel::MaliReader::parse_gpu_name("Mali-G710 10 cores r0p0\n") == "Mali-G710 MP10");
+	CHECK(Pixel::MaliReader::parse_gpu_name("   ") == "ARM Mali GPU");
+
+	TempDir tmp("mali");
+	const fs::path sys = tmp.path / "sys";
+	const fs::path mali = sys / "devices/platform/1c500000.mali";
+	write_file(mali / "gpuinfo", "Mali-G78 20 cores r0p1 0x09020002\n");
+	write_file(mali / "utilization", "64\n");
+	write_file(mali / "cur_freq", "762000\n");
+	write_file(mali / "total_gpu_mem", "15417344\n");
+
+	write_file(sys / "class/devfreq/17000010.devfreq_mif/cur_freq", "1716000\n");
+
+	const fs::path tz3 = sys / "class/thermal/thermal_zone3";
+	write_file(tz3 / "type", "G3D\n");
+	write_file(tz3 / "temp", "71000\n");
+	write_file(tz3 / "trip_point_0_type", "passive\n");
+	write_file(tz3 / "trip_point_0_temp", "90000\n");
+	write_file(tz3 / "trip_point_1_type", "hot\n");
+	write_file(tz3 / "trip_point_1_temp", "115000\n");
+
+	Pixel::MaliReader reader;
+	CHECK(reader.init(sys));
+	CHECK(reader.available());
+	CHECK(reader.name() == "Mali-G78 MP20");
+	CHECK(reader.has_util());
+	CHECK(reader.has_freq());
+	CHECK(reader.has_mem());
+	CHECK(reader.has_mif_freq());
+	CHECK(reader.has_temp());
+	CHECK(reader.read_util_percent() == 64);
+	CHECK(reader.read_clock_mhz() == 762);
+	CHECK(reader.read_mem_used_bytes() == 15417344);
+	CHECK(reader.read_mem_clock_mhz() == 1716);
+	CHECK(reader.read_temp_c().value_or(-1) == 71);
+	CHECK(reader.temp_max_c() == 115);
+
+	// Hz normalization & utilization clamping
+	write_file(mali / "cur_freq", "848000000\n");
+	write_file(mali / "utilization", "140\n");
+	CHECK(reader.read_clock_mhz() == 848);
+	CHECK(reader.read_util_percent() == 100);
+
+	// Non-Pixel sysfs returns false
+	Pixel::MaliReader absent;
+	CHECK(not absent.init(tmp.path / "empty"));
+}
+
+void test_edgetpu_reader() {
+	TempDir tmp("tpu");
+	const fs::path sys = tmp.path / "sys";
+	const fs::path tpu = sys / "devices/platform/1ce00000.abrolhos";
+	write_file(tpu / "tpu_utilization", "37\n");
+	write_file(tpu / "device_utilization", "60\n");
+	write_file(tpu / "tpu_usage",
+		"uid: 226000 1180000 1024000 836000 627000\n"
+		"0: 0 0 19810978 0 0\n");
+	write_file(tpu / "groups",
+		"group 0 context mbox 1 vcid 1\n"
+		"client abrolhos 2464:2464\n"
+		"mappings 7 6275072B\n"
+		"group 1 context detached\n"
+		"mappings 2 1048576B\n");
+	write_file(tpu / "power/runtime_status", "active\n");
+
+	// Duplicate class symlinks pointing to same platform device must deduplicate
+	fs::create_directories(sys / "class/edgetpu/abrolhos");
+	fs::create_directories(sys / "class/edgetpu/edgetpu-soc");
+	fs::create_directory_symlink(tpu, sys / "class/edgetpu/abrolhos/device");
+	fs::create_directory_symlink(tpu, sys / "class/edgetpu/edgetpu-soc/device");
+
+	const fs::path tz5 = sys / "class/thermal/thermal_zone5";
+	write_file(tz5 / "type", "TPU\n");
+	write_file(tz5 / "temp", "72000\n");
+	write_file(tz5 / "trip_point_0_type", "hot\n");
+	write_file(tz5 / "trip_point_0_temp", "115000\n");
+
+	Pixel::EdgeTpuReader reader;
+	CHECK(reader.init(sys));
+	CHECK(reader.available());
+	CHECK(reader.name() == "Tensor Edge TPU");
+	CHECK(reader.read_util_percent() == 37);
+	CHECK(reader.read_mem_used_bytes() == 7323648);
+	CHECK(reader.read_temp_c().value_or(-1) == 72);
+	CHECK(reader.temp_max_c() == 115);
+
+	// Initial sample has no delta yet, so dominant cumulative OPP (1024 MHz) is reported
+	CHECK(reader.read_clock_mhz(37) == 1024);
+
+	// Next sample with delta on 1180000 column switches active clock to 1180 MHz
+	write_file(tpu / "tpu_usage",
+		"uid: 226000 1180000 1024000 836000 627000\n"
+		"0: 0 50000 19810978 0 0\n"
+		"1000: 0 10000 0 0 0\n");
+	CHECK(reader.read_clock_mhz(50) == 1180);
+
+	// When suspended with zero delta, clock reports 0 MHz
+	write_file(tpu / "power/runtime_status", "suspended\n");
+	CHECK(reader.read_clock_mhz(0) == 0);
+}
+
+void test_thermal_and_clusters() {
+	CHECK(Pixel::is_non_temperature_zone("soc"));
+	CHECK(Pixel::is_non_temperature_zone("battery_cycle"));
+	CHECK(Pixel::is_non_temperature_zone("usbc-therm-adc"));
+	CHECK(not Pixel::is_non_temperature_zone("BIG"));
+	CHECK(not Pixel::is_valid_temp_mc(30));
+	CHECK(not Pixel::is_valid_temp_mc(905));
+	CHECK(Pixel::is_valid_temp_mc(79000));
+
+	TempDir tmp("clusters");
+	const fs::path sys = tmp.path / "sys";
+	write_file(sys / "devices/system/cpu/cpufreq/policy0/related_cpus", "0 1 2 3\n");
+	write_file(sys / "devices/system/cpu/cpufreq/policy0/cpuinfo_max_freq", "1803000\n");
+	write_file(sys / "devices/system/cpu/cpufreq/policy4/related_cpus", "4 5\n");
+	write_file(sys / "devices/system/cpu/cpufreq/policy4/cpuinfo_max_freq", "2253000\n");
+	write_file(sys / "devices/system/cpu/cpufreq/policy6/related_cpus", "6 7\n");
+	write_file(sys / "devices/system/cpu/cpufreq/policy6/cpuinfo_max_freq", "2802000\n");
+
+	auto cmap = Pixel::map_cpu_cluster_thermals(sys, "thermal2/LITTLE", "thermal1/MID", "thermal0/BIG");
+	CHECK(cmap.cluster_sensor_keys.size() == 3);
+	CHECK(cmap.cluster_sensor_keys[0] == "thermal2/LITTLE");
+	CHECK(cmap.cluster_sensor_keys[1] == "thermal1/MID");
+	CHECK(cmap.cluster_sensor_keys[2] == "thermal0/BIG");
+	CHECK(cmap.core_to_cluster.size() == 8);
+	CHECK(cmap.core_to_cluster[0] == 0);
+	CHECK(cmap.core_to_cluster[3] == 0);
+	CHECK(cmap.core_to_cluster[4] == 1);
+	CHECK(cmap.core_to_cluster[5] == 1);
+	CHECK(cmap.core_to_cluster[6] == 2);
+	CHECK(cmap.core_to_cluster[7] == 2);
+}
+
+void test_soc_name_and_usb_pd() {
+	TempDir tmp("dev");
+	const fs::path proc = tmp.path / "proc";
+	const fs::path sys = tmp.path / "sys";
+
+	std::string compat_gs101("google,GS101 Raven\0google,GS101\0", 32);
+	write_file(proc / "device-tree/compatible", compat_gs101);
+	write_file(proc / "device-tree/model", "Raven DVT\0");
+	CHECK(Pixel::is_tensor_soc(proc));
+	CHECK(Pixel::detect_soc_name(proc) == "Google Tensor GS101");
+
+	std::string compat_zuma("google,zuma\0", 12);
+	write_file(proc / "device-tree/compatible", compat_zuma);
+	CHECK(Pixel::is_tensor_soc(proc));
+	CHECK(Pixel::detect_soc_name(proc) == "Google Tensor G3");
+
+	std::string compat_other("raspberrypi,5-model-b\0", 22);
+	write_file(proc / "device-tree/compatible", compat_other);
+	write_file(proc / "device-tree/model", "Raspberry Pi 5 Model B");
+	CHECK(not Pixel::is_tensor_soc(proc));
+	CHECK(Pixel::detect_soc_name(proc) == "Raspberry Pi 5 Model B");
+
+	// USB-PD online via tcpm-source-psy
+	const fs::path tcpm = sys / "class/power_supply/tcpm-source-psy-i2c-max77759tcpc";
+	write_file(tcpm / "type", "USB\n");
+	write_file(tcpm / "online", "1\n");
+	write_file(tcpm / "voltage_now", "9000000\n");
+	write_file(tcpm / "current_now", "2200000\n");
+	write_file(tcpm / "usb_type", "C [PD] PD_PPS\n");
+
+	const fs::path usb = sys / "class/power_supply/usb";
+	write_file(usb / "type", "USB\n");
+	write_file(usb / "online", "1\n");
+	write_file(usb / "voltage_now", "5000000\n");
+	write_file(usb / "usb_type", "Unknown SDP CDP [DCP]\n");
+
+	auto pd = Pixel::read_usb_pd_status(sys);
+	CHECK(pd.ac_online);
+	CHECK(pd.is_pd);
+	CHECK(pd.voltage_mv == 9000);
+	CHECK(pd.current_ma == 2200);
+	CHECK(pd.label == "PD 9V");
+
+	// USB-PD PPS active: Linux TCPM reports online=2
+	write_file(tcpm / "online", "2\n");
+	write_file(tcpm / "voltage_now", "9000000\n");
+	write_file(tcpm / "current_now", "2200000\n");
+	write_file(tcpm / "usb_type", "C PD [PD_PPS]\n");
+	auto pps = Pixel::read_usb_pd_status(sys);
+	CHECK(pps.ac_online);
+	CHECK(pps.is_pd);
+	CHECK(pps.voltage_mv == 9000);
+	CHECK(pps.label == "PD 9V");
+
+	// Out-of-range corrupted USB-PD voltage must not overflow narrowing cast
+	write_file(tcpm / "voltage_now", "999999999999999999\n");
+	write_file(tcpm / "current_now", "999999999999999999\n");
+	auto bad_pd = Pixel::read_usb_pd_status(sys);
+	CHECK(bad_pd.ac_online);
+	CHECK(bad_pd.voltage_mv == 0);
+	CHECK(bad_pd.current_ma == 0);
+	CHECK(bad_pd.label == "AC");
+
+	// Offline state
+	write_file(tcpm / "online", "0\n");
+	write_file(usb / "online", "0\n");
+	auto off = Pixel::read_usb_pd_status(sys);
+	CHECK(not off.ac_online);
+	CHECK(off.label.empty());
+}
+
+void test_odpm_startup_unreadable_and_per_rail_staleness() {
+	// 1. Meter unreadable at startup must be retained, suppress partial totals, and recover once readable.
+	{
+		TempDir tmp("odpm_startup_unreadable");
+		const fs::path sys = tmp.path / "sys";
+		const fs::path d0 = sys / "bus/iio/devices/iio:device0";
+		const fs::path d1 = sys / "bus/iio/devices/iio:device1";
+
+		write_file(d0 / "name", "s2mpg10-odpm\n");
+		write_file(d0 / "enabled_rails", "CH0[S2M_VDD_CPUCL2]:CPU(BIG)\n");
+		write_file(d0 / "energy_value",
+			"t=1000\n"
+			"CH0(T=1000)[S2M_VDD_CPUCL2], 100000\n");
+
+		// Second meter is discovered by name, but energy_value and enabled_rails do not exist yet at init().
+		write_file(d1 / "name", "s2mpg11-odpm\n");
+
+		Pixel::OdpmReader odpm;
+		CHECK(odpm.init(sys));
+		CHECK(odpm.has_unknown_devices());
+
+		// Advance d0 while d1 is still unreadable: MUST NOT report partial total or valid CPU (unknown domains on d1).
+		write_file(d0 / "energy_value",
+			"t=2000\n"
+			"CH0(T=2000)[S2M_VDD_CPUCL2], 600000\n");
+		CHECK(not odpm.sample(true, 0));
+		CHECK(not odpm.has_valid_total());
+		CHECK(not odpm.has_valid_cpu());
+
+		// Now d1 becomes readable: first sample loads d1 baseline (still no delta on d1 -> total still invalid).
+		write_file(d1 / "enabled_rails", "CH0[S2S_VDD_G3D]:GPU\n");
+		write_file(d1 / "energy_value",
+			"t=2000\n"
+			"CH0(T=2000)[S2S_VDD_G3D], 50000\n");
+		write_file(d0 / "energy_value",
+			"t=3000\n"
+			"CH0(T=3000)[S2M_VDD_CPUCL2], 1100000\n");
+		CHECK(not odpm.sample(true, 0));
+		CHECK(not odpm.has_unknown_devices());
+		CHECK(not odpm.has_valid_total());
+		CHECK(not odpm.has_valid_gpu());
+		CHECK(odpm.has_valid_cpu()); // d1's domains are now known (GPU only), so d0's CPU reading is valid
+
+		// Next tick advances both meters: full combined total and GPU recover!
+		write_file(d0 / "energy_value",
+			"t=4000\n"
+			"CH0(T=4000)[S2M_VDD_CPUCL2], 1600000\n");
+		write_file(d1 / "energy_value",
+			"t=4000\n"
+			"CH0(T=4000)[S2S_VDD_G3D], 450000\n");
+		CHECK(odpm.sample(true, 0));
+		CHECK(odpm.has_valid_total());
+		CHECK(odpm.has_valid_cpu());
+		CHECK(odpm.has_valid_gpu());
+		CHECK_NEAR(odpm.cpu_mw(), 500.0, 1e-6);
+		CHECK_NEAR(odpm.gpu_mw(), 200.0, 1e-6);
+		CHECK_NEAR(odpm.total_mw(), 700.0, 1e-6);
+	}
+
+	// 2. Single stalled rail on the SAME meter as an advancing CPU rail must expire per-rail!
+	{
+		TempDir tmp("odpm_per_rail_stale");
+		const fs::path sys = tmp.path / "sys";
+		const fs::path d0 = sys / "bus/iio/devices/iio:device0";
+
+		write_file(d0 / "name", "s2mpg10-odpm\n");
+		write_file(d0 / "enabled_rails",
+			"CH0[S2M_VDD_CPUCL2]:CPU(BIG)\n"
+			"CH1[S2S_VDD_G3D]:GPU\n");
+		write_file(d0 / "energy_value",
+			"t=1000\n"
+			"CH0(T=1000)[S2M_VDD_CPUCL2], 100000\n"
+			"CH1(T=1000)[S2S_VDD_G3D], 200000\n");
+
+		Pixel::OdpmReader odpm;
+		CHECK(odpm.init(sys));
+
+		// Both rails advance -> both valid (CPU 500 mW, GPU 200 mW, total 700 mW)
+		write_file(d0 / "energy_value",
+			"t=2000\n"
+			"CH0(T=2000)[S2M_VDD_CPUCL2], 600000\n"
+			"CH1(T=2000)[S2S_VDD_G3D], 400000\n");
+		CHECK(odpm.sample(true, 0, 15));
+		CHECK(odpm.has_valid_cpu());
+		CHECK(odpm.has_valid_gpu());
+		CHECK(odpm.has_valid_total());
+		CHECK_NEAR(odpm.gpu_mw(), 200.0, 1e-6);
+
+		// Sleep past max_stale_ms (15 ms), then advance ONLY CPU rail while GPU rail stays frozen at T=2000!
+		std::this_thread::sleep_for(std::chrono::milliseconds(30));
+		write_file(d0 / "energy_value",
+			"t=3000\n"
+			"CH0(T=3000)[S2M_VDD_CPUCL2], 1100000\n"
+			"CH1(T=2000)[S2S_VDD_G3D], 400000\n");
+		CHECK(not odpm.sample(true, 0, 15));
+		CHECK(odpm.has_valid_cpu());
+		CHECK_NEAR(odpm.cpu_mw(), 500.0, 1e-6);
+		CHECK(not odpm.has_valid_gpu());
+		CHECK_NEAR(odpm.gpu_mw(), 0.0, 1e-6);
+		CHECK(not odpm.has_valid_total());
+		CHECK_NEAR(odpm.total_mw(), 0.0, 1e-6);
+
+		// When GPU rail resumes advancing, GPU and total recover cleanly
+		write_file(d0 / "energy_value",
+			"t=4000\n"
+			"CH0(T=4000)[S2M_VDD_CPUCL2], 1600000\n"
+			"CH1(T=4000)[S2S_VDD_G3D], 700000\n");
+		CHECK(odpm.sample(true, 0, 15));
+		CHECK(odpm.has_valid_gpu());
+		CHECK(odpm.has_valid_total());
+		CHECK_NEAR(odpm.gpu_mw(), 150.0, 1e-6);
+		CHECK_NEAR(odpm.total_mw(), 650.0, 1e-6);
+	}
+}
+
+} // namespace
+
+int main() {
+	test_odpm_reader();
+	test_mali_reader();
+	test_edgetpu_reader();
+	test_thermal_and_clusters();
+	test_soc_name_and_usb_pd();
+	test_odpm_startup_unreadable_and_per_rail_staleness();
+
+	if (g_failures > 0) {
+		std::cerr << g_failures << " test check(s) FAILED.\n";
+		return 1;
+	}
+	std::cout << "All Pixel btop telemetry C++ unit tests PASSED.\n";
+	return 0;
+}

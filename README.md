@@ -77,7 +77,7 @@ simg2img userdata-raven.simg rootfs-raven.ext4
 
 #### Option 2: Build locally on Linux
 
-Build from source on a Linux host (userns or root, `gcc` on arm64 or `gcc-aarch64-linux-gnu` + `qemu-user-static` on x86_64):
+Build from source on a Linux host (userns or root, `gcc` + `g++-14` on arm64, or `gcc-aarch64-linux-gnu` + `g++-14-aarch64-linux-gnu` + `qemu-user-static` on x86_64):
 
 ```bash
 # 1. Build pinned GrapheneOS 6.1 kernel + headless.fragment + signed modules
@@ -169,7 +169,7 @@ You can also pass `--config node.yaml` (or generate standalone seed files with `
   > - `v0.2.0` predates `os-upgrade` — either re-flash via the Web Installer / `tools/flash.py`, or copy `os-upgrade` + `headless_{bootctrl,bootimg}.py` onto the node to apply a release system bundle once.
   > - Applying the renamed system bundle over an unmanifested `v0.2.0` rootfs migrates systemd units, udev rules, and cloud-init drop-ins in place, while leaving the old unused `headless-*` executables in `/usr/local/{bin,sbin}` untouched because no prior system manifest exists to orphan-clean them safely.
   > - On pre-rename `master` builds (`4e84a77`) that shipped `headless-update.py`, the first upgrade hop runs the pre-rename updater binary (which does not yet carry over optional `headless-bt.service` enablement or preserve legacy Frigate CLIs). Either invoke the new `os-upgrade` directly for the rename hop, or re-enable `bt-init.service` and re-run `sudo bash examples/frigate/setup.sh ...` right after upgrading.
-- **Debian OS & Docker Engine:** Standard APT updates directly on the phone:
+- **Debian OS, Docker Engine & Pixel-aware `btop`:** Standard APT updates directly on the phone. Fresh rootfs images preinstall Pixel-aware `btop` and preconfigure the GPG-signed `headless-phone` APT repository at `https://dbech.github.io/headless-phone/apt/` with a `btop`-scoped `Pin-Priority: 900`; OTA updates on existing devices configure the repository and pin automatically, so `sudo apt update && sudo apt install btop` installs or upgrades to the Pixel hardware telemetry build (and `sudo apt upgrade` prefers it over Debian's default archive). To opt out of automatic APT repo syncing on a device, create `/etc/headless-phone/apt/disabled` or run `sudo systemctl disable --now apt-repo-sync.service`:
   ```bash
   sudo apt update && sudo apt upgrade
   ```
@@ -214,7 +214,7 @@ Run **`sudo hw-status`** (or `--json`) for a single-command health dashboard acr
 | **Dual-LED Torch** | TI LM3644TT (`/dev/lwis-flash-lm3644`) | `flashlight` | Independent dual-tone LED1/LED2 mA brightness control, blink, fail-safe auto-off on close |
 | **Qi Wireless** | Renesas P9412 (`p9221` `8-003c`) | `wireless-power` | Qi RX telemetry + Reverse Battery Share TX (`rtx on/off` with battery SOC guard) |
 | **Virtualization** | ARM64 EL2 KVM (`/dev/kvm`) | `90-headless-hw-access.rules` | `KVM_API_VERSION=12` (`kvm` group `0660`), DRM-secure MFC nodes locked `0600 root` |
-| **Buttons / Power** | `gpio_keys`, `s2mpg10/11-odpm` | `hw-buttons`, `power-metrics` | Power/Vol+/Vol- short & long-press triggers; 16-rail ODPM mW + Prometheus exporter |
+| **Buttons / Power** | `gpio_keys`, `s2mpg10/11-odpm` | `hw-buttons`, `power-metrics`, `btop` | Power/Vol+/Vol- short & long-press triggers; 16-rail ODPM mW + Prometheus exporter; Pixel-aware `btop` (Mali-G78, Edge TPU, ODPM W, cluster temps, USB-PD) |
 
 > **Note:** The `--test-pattern`, container muxing (`.mp4`/`.mkv`), and JPEG/PNG auto-resize examples below use `ffmpeg` (`sudo apt install ffmpeg`). Raw `--raw-nv12` piping, SMFC JPEG, OpenCL GPU compute, AoC sensors, audio, haptics, radios, and raw `.rgb` TPU inference work out of the box.
 
@@ -324,6 +324,7 @@ Turn a single Pixel 6 / 6 Pro into a ~1 W AI NVR running stock, unprivileged `gh
 - [docs/plan.md](docs/plan.md) — Bring-up milestones, verification log, and hardware roadmap
 - `devices/<codename>/` — Per-device kernel/boot profiles (`device.env`, `modules.boot`)
 - `kernel/`, `initramfs/`, `rootfs/` — Reproducible kernel, Header v4 boot image, and Debian rootfs builders
+- `packages/`, `apt/` — Pixel-aware Debian arm64 package builders (`packages/btop/` patched from upstream `btop v1.4.8` with Mali GPU, Edge TPU, ODPM rail watts, cluster thermal, and USB-PD telemetry) and GPG-signed static APT repository builder (`apt/build_repo.py`) published to GitHub Pages
 - `tools/` — Cross-platform host tools (`flash.py`, `mkconfig.py`, `update-firmware.py`) and pure-C Binder-free shims/workers for Tensor Edge TPU (`tools/tpu/`), Pixel camera ISP (`tools/camera/`), Mali-G78 OpenCL (`tools/gpu/`), AoC USF sensors (`tools/sensors/`), and BCM47765 GNSS (`tools/gnss/`)
 - `web/` — WebUSB browser flasher, first-boot setup installer, reproducible WASM `libext2fs`/`zstd` modules, and Cloudflare Pages Functions release proxy ([web/README.md](web/README.md))
 - `examples/` — End-to-end example projects, including [Frigate NVR on Tensor Edge TPU + internal camera](examples/frigate/)
@@ -337,4 +338,5 @@ Turn a single Pixel 6 / 6 Pro into a ~1 W AI NVR running stock, unprivileged `gh
   - **Linux kernel, DTBs, and kernel modules (`GPL-2.0-only`):** Built from pinned GrapheneOS `kernel_pixel_6.1` and `kernel_common-6.1` commits plus `kernel/patches/` and `kernel/headless.fragment`. Every CI boot artifact and GitHub Release uploads the complete patched kernel + out-of-tree module + Kleaf build source archive (`kernel-source-<device>.tar.zst`, including resolved `kernel.config`, `build-info.txt`, `VERSIONS.env`, `headless.fragment`, and `patches/`), alongside `SOURCES-AND-LICENSES-boot-<device>.txt` (also embedded inside the boot bundle).
   - **BusyBox (`GPL-2.0-only` / `GPL-2.0`):** Initramfs embeds Ubuntu Ports `busybox-static:arm64`; its exact matching Debian/Ubuntu source package (`busybox-source-<device>.tar.zst`, containing `.dsc`, `.orig.tar.*`, and `.debian.tar.*`) is uploaded alongside every boot bundle artifact and attached to every GitHub Release.
   - **Debian 13 (`trixie`) & Docker Engine (`GPL`/`LGPL`/`Apache-2.0`/`MIT`/`BSD`, plus Debian `non-free-firmware` for `firmware-realtek`):** Every rootfs artifact and GitHub Release includes `rootfs-debian-source-<device>.tar` containing the exact matching Debian `main` source packages (`.dsc`, `.orig.tar.*`, `.debian.tar.*`) for every installed Debian `main` package, plus `SOURCES-AND-LICENSES-rootfs-<device>.txt` containing the complete installed `dpkg` binary-to-source package manifest, Debian `deb-src` URLs, and Apache-2.0 Docker CE upstream source repositories.
+  - **Pixel-aware `btop` (`Apache-2.0`):** Preinstalled in fresh rootfs images and published via the GPG-signed `headless-phone` APT repository (`https://dbech.github.io/headless-phone/apt/`). Built from pinned upstream `aristocratos/btop` (`v1.4.8`) plus `packages/btop/src/btop_pixel.hpp` and `packages/btop/patches/` (all `Apache-2.0`).
   - **Proprietary Android `/vendor` and `super` binaries are never redistributed:** stock `/vendor` firmware and bionic runtime files remain on the device's own `super` partition and are read strictly read-only at runtime.

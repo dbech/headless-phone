@@ -1,0 +1,3 @@
+Package: btop
+Pin: release o=headless-phone
+Pin-Priority: 900

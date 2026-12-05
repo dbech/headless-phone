@@ -97,7 +97,7 @@ jobs:
                 echo "  (none)"
               fi
               set +e
-              git diff --quiet "${GITHUB_EVENT_BEFORE}" HEAD -- kernel/ initramfs/ rootfs/ devices/ tools/tpu/ tools/camera/ tools/gpu/ tools/sensors/ tools/gnss/ .github/workflows/ci.yml
+              git diff --quiet "${GITHUB_EVENT_BEFORE}" HEAD -- kernel/ initramfs/ rootfs/ devices/ packages/ apt/ tools/tpu/ tools/camera/ tools/gpu/ tools/sensors/ tools/gnss/ .github/workflows/ci.yml
               diff_rc=$?
               set -e
               if [[ "${diff_rc}" -eq 1 ]]; then
@@ -124,7 +124,7 @@ jobs:
                 echo "  (none)"
               fi
               set +e
-              git diff --quiet "${BASE}" HEAD -- kernel/ initramfs/ rootfs/ devices/ tools/tpu/ tools/camera/ tools/gpu/ tools/sensors/ tools/gnss/ .github/workflows/ci.yml
+              git diff --quiet "${BASE}" HEAD -- kernel/ initramfs/ rootfs/ devices/ packages/ apt/ tools/tpu/ tools/camera/ tools/gpu/ tools/sensors/ tools/gnss/ .github/workflows/ci.yml
               diff_rc=$?
               set -e
               if [[ "${diff_rc}" -eq 1 ]]; then
@@ -163,6 +163,16 @@ jobs:
 
           echo "sh -n initramfs/init"
           sh -n initramfs/init
+
+          echo "sourcing packages/btop/VERSIONS.env"
+          bash -c 'set -euo pipefail; source "$1"' _ packages/btop/VERSIONS.env
+
+          echo "compiling & running tests/test_btop_pixel.cpp"
+          CXX_CHECK="g++-14"
+          command -v "${CXX_CHECK}" >/dev/null 2>&1 || CXX_CHECK="g++"
+          "${CXX_CHECK}" -std=c++23 -Wall -Wextra -Wpedantic -Werror -O2 tests/test_btop_pixel.cpp -o /tmp/test_btop_pixel
+          /tmp/test_btop_pixel
+          rm -f /tmp/test_btop_pixel
 
           shopt -s nullglob
           env_files=(devices/*/device.env)
@@ -779,9 +789,15 @@ jobs:
             e2fsprogs \
             android-sdk-libsparse-utils \
             gcc \
+            g++-14 \
+            make \
+            patch \
+            file \
+            dpkg-dev \
             binutils \
             zstd \
             curl \
+            gnupg \
             ca-certificates \
             debian-archive-keyring
 
@@ -813,10 +829,35 @@ jobs:
         run: |
           set -euo pipefail
 
+          # shellcheck source=/dev/null
+          source packages/btop/VERSIONS.env
+
           INSTALL_DOCKER="${INPUT_INSTALL_DOCKER:-1}"
           HEADLESS_VERSION=""
+          BTOP_DEB_PATH=""
+          LIVE_APT_TMP=""
+          trap 'rm -rf "${LIVE_APT_TMP}"' EXIT
+
           if [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
             HEADLESS_VERSION="${GITHUB_REF_NAME}"
+            # On release tags, consume the exact GPG-verified btop .deb from the live
+            # signed APT repository so released rootfs images and the APT repo always
+            # ship byte-for-byte identical package bytes.
+            LIVE_APT_TMP="$(mktemp -d /tmp/ci-live-apt-XXXXXX)"
+            chmod 0700 "${LIVE_APT_TMP}"
+            python3 apt/build_repo.py \
+              --fetch-live-url "https://dbech.github.io/headless-phone/apt" \
+              --public-key "${PWD}/rootfs/overlay/etc/headless-phone/apt/headless-phone.asc" \
+              --output-dir "${LIVE_APT_TMP}" \
+              --suite trixie \
+              --component main \
+              --arch arm64 \
+              --require-unexpired
+            BTOP_DEB_PATH="${LIVE_APT_TMP}/debs/btop_${BTOP_DEB_VERSION}_arm64.deb"
+            if [[ ! -s "${BTOP_DEB_PATH}" ]]; then
+              echo "ERROR: live signed APT repo does not contain btop_${BTOP_DEB_VERSION}_arm64.deb; publish APT repo before tagging release." >&2
+              exit 1
+            fi
           elif [[ -n "${GITHUB_SHA:-}" ]]; then
             HEADLESS_VERSION="git-${GITHUB_SHA:0:12}"
           fi
@@ -824,6 +865,7 @@ jobs:
             OUT_DIR="${PWD}/out/${DEVICE}" \
             BOOTSTRAP_MODE=root \
             INSTALL_DOCKER="${INSTALL_DOCKER}" \
+            BTOP_DEB_PATH="${BTOP_DEB_PATH}" \
             GITHUB_SHA="${GITHUB_SHA:-}" \
             HEADLESS_VERSION="${HEADLESS_VERSION}" \
             bash rootfs/build.sh "${DEVICE}"
@@ -848,6 +890,11 @@ jobs:
           grep -Fqx 'SHA256SUMS.txt' <<<"${SYS_LIST}"
           grep -Fqx 'payload/usr/local/sbin/os-upgrade' <<<"${SYS_LIST}"
           grep -Fqx 'payload/usr/local/sbin/brownout-guard' <<<"${SYS_LIST}"
+          grep -Fqx 'payload/usr/local/sbin/apt-repo-sync' <<<"${SYS_LIST}"
+          grep -Fqx 'payload/etc/systemd/system/apt-repo-sync.service' <<<"${SYS_LIST}"
+          grep -Fqx 'payload/etc/headless-phone/apt/headless-phone.asc' <<<"${SYS_LIST}"
+          grep -Fqx 'payload/etc/headless-phone/apt/headless-phone.sources' <<<"${SYS_LIST}"
+          grep -Fqx 'payload/etc/headless-phone/apt/90-headless-phone' <<<"${SYS_LIST}"
 
           echo "--- Running e2fsck -fn ---"
           e2fsck -fn "${RAW_IMG}"
@@ -887,6 +934,7 @@ jobs:
             /usr/local/bin/tpu-ctl \
             /usr/local/bin/uwb-ctl \
             /usr/local/bin/wireless-power \
+            /usr/local/sbin/apt-repo-sync \
             /usr/local/sbin/brownout-guard \
             /usr/local/sbin/charge-limit \
             /usr/local/sbin/cloud-init-lite \
@@ -921,6 +969,7 @@ jobs:
           for cfg_path in \
             /etc/systemd/system/cloud-init-main.service.d/10-headless-eisdir.conf \
             /etc/systemd/system/cloud-init-hotplugd.service.d/10-headless-eisdir.conf \
+            /etc/systemd/system/apt-repo-sync.service \
             /etc/systemd/system/brownout-guard.service \
             /etc/systemd/system/bt-init.service \
             /etc/systemd/system/charge-limit.service \
@@ -929,6 +978,7 @@ jobs:
             /etc/systemd/system/mark-boot-ok.service \
             /etc/systemd/system/mount-vendor.service \
             /etc/systemd/system/usb-role.service \
+            /var/lib/headless-phone/apt-managed.sha256 \
             /var/lib/headless-phone/installed-system-manifest.json; do
             CFG_STAT="$(debugfs -R "stat ${cfg_path}" "${RAW_IMG}")"
             echo "${cfg_path}: $(grep -E 'Type:|Mode:' <<<"${CFG_STAT}" | tr '\n' ' ')"
@@ -946,6 +996,34 @@ jobs:
           ZSTD_STAT="$(debugfs -R 'stat /usr/bin/zstd' "${RAW_IMG}")"
           grep -Eq 'Type:[[:space:]]+regular' <<<"${ZSTD_STAT}"
 
+          echo "--- Checking Pixel-aware btop binary and headless-phone APT repo config ---"
+          BTOP_STAT="$(debugfs -R 'stat /usr/bin/btop' "${RAW_IMG}")"
+          echo "${BTOP_STAT}"
+          grep -Eq 'Type:[[:space:]]+regular' <<<"${BTOP_STAT}"
+          grep -Eq 'Mode:[[:space:]]+0755' <<<"${BTOP_STAT}"
+
+          for apt_path in \
+            /etc/headless-phone/apt/headless-phone.asc \
+            /etc/headless-phone/apt/headless-phone.sources \
+            /etc/headless-phone/apt/90-headless-phone \
+            /etc/apt/keyrings/headless-phone.asc \
+            /etc/apt/sources.list.d/headless-phone.sources \
+            /etc/apt/preferences.d/90-headless-phone; do
+            APT_STAT="$(debugfs -R "stat ${apt_path}" "${RAW_IMG}")"
+            echo "${apt_path}: $(grep -E 'Type:|Mode:' <<<"${APT_STAT}" | tr '\n' ' ')"
+            grep -Eq 'Type:[[:space:]]+regular' <<<"${APT_STAT}"
+            grep -Eq 'Mode:[[:space:]]+0644' <<<"${APT_STAT}"
+          done
+          HP_APT_SRC="$(debugfs -R 'cat /etc/apt/sources.list.d/headless-phone.sources' "${RAW_IMG}")"
+          echo "${HP_APT_SRC}"
+          grep -Fq 'https://dbech.github.io/headless-phone/apt' <<<"${HP_APT_SRC}"
+          grep -Fq 'Signed-By: /etc/apt/keyrings/headless-phone.asc' <<<"${HP_APT_SRC}"
+          HP_APT_PIN="$(debugfs -R 'cat /etc/apt/preferences.d/90-headless-phone' "${RAW_IMG}")"
+          echo "${HP_APT_PIN}"
+          grep -Fq 'Package: btop' <<<"${HP_APT_PIN}"
+          grep -Fq 'Pin: release o=headless-phone' <<<"${HP_APT_PIN}"
+          grep -Fq 'Pin-Priority: 900' <<<"${HP_APT_PIN}"
+
           if [[ "${INSTALL_DOCKER}" == "1" ]]; then
             echo "--- Checking /usr/bin/docker and Docker APT source ---"
             DOCKER_STAT="$(debugfs -R 'stat /usr/bin/docker' "${RAW_IMG}")"
@@ -960,6 +1038,8 @@ jobs:
 
           # shellcheck source=/dev/null
           source "kernel/VERSIONS.env"
+          # shellcheck source=/dev/null
+          source "packages/btop/VERSIONS.env"
           # shellcheck source=/dev/null
           source "devices/${DEVICE}/device.env"
           if [[ -n "${VENDOR_BLACKLIST_MODULES:-}" || -n "${VENDOR_MODPROBE_OPTIONS:-}" ]]; then
@@ -991,6 +1071,8 @@ jobs:
 
           # shellcheck source=/dev/null
           source "kernel/VERSIONS.env"
+          # shellcheck source=/dev/null
+          source "packages/btop/VERSIONS.env"
 
           TMP_DPKG="$(mktemp -d /tmp/rootfs-dpkg-XXXXXX)"
           trap 'rm -rf "${TMP_DPKG}"' EXIT
@@ -1004,8 +1086,8 @@ jobs:
           test "${PKG_COUNT}" -gt 0
 
           # Collect every unique Debian main source package (+ Built-Using GPL/LGPL static deps).
-          # Docker CE packages are Apache-2.0 (documented below); non-free-firmware is proprietary blobs.
-          python3 - "${TMP_DPKG}/manifest.tsv" "${TMP_DPKG}/debian-source-specs.tsv" <<'PY'
+          # Docker CE and custom btop packages are Apache-2.0 (documented below); non-free-firmware is proprietary blobs.
+          python3 - "${TMP_DPKG}/manifest.tsv" "${TMP_DPKG}/debian-source-specs.tsv" "${BTOP_DEB_VERSION}" <<'PY'
           import pathlib, re, sys
 
           DOCKER_PKGS = {
@@ -1017,21 +1099,28 @@ jobs:
           }
           BUILT_USING_RE = re.compile(r"([a-z0-9][a-z0-9+.-]*)\s*\(\s*=\s*([^)\s]+)\s*\)")
 
+          btop_deb_version = sys.argv[3]
+          saw_custom_btop = False
           specs: set[tuple[str, str]] = set()
           for raw in pathlib.Path(sys.argv[1]).read_text(encoding="utf-8").splitlines():
               parts = raw.split("\t")
               if len(parts) < 7:
                   raise SystemExit(f"ERROR: unexpected manifest row: {raw!r}")
-              pkg, _arch, _ver, section, src_pkg, src_ver, built_using = parts[:7]
+              pkg, _arch, ver, section, src_pkg, src_ver, built_using = parts[:7]
+              if built_using.strip():
+                  for m in BUILT_USING_RE.finditer(built_using):
+                      specs.add((m.group(1), m.group(2)))
+              if pkg == "btop" and ver == btop_deb_version:
+                  saw_custom_btop = True
+                  continue
               if pkg in DOCKER_PKGS or "non-free" in section:
                   continue
               if not src_pkg or not src_ver:
                   raise SystemExit(f"ERROR: missing source metadata for package {pkg!r}")
               specs.add((src_pkg, src_ver))
-              if built_using.strip():
-                  for m in BUILT_USING_RE.finditer(built_using):
-                      specs.add((m.group(1), m.group(2)))
 
+          if not saw_custom_btop:
+              raise SystemExit(f"ERROR: expected custom btop={btop_deb_version} in rootfs manifest")
           if not specs:
               raise SystemExit("ERROR: zero Debian main source packages resolved from manifest")
 
@@ -1215,9 +1304,14 @@ jobs:
             deb-src ${DEBIAN_MIRROR} ${DEBIAN_SUITE}-updates main
             deb-src https://security.debian.org/debian-security ${DEBIAN_SUITE}-security main
 
-          2. Docker CE Upstream Source Repositories (Apache-2.0)
-          ------------------------------------------------------
+          2. Docker CE & headless-phone APT Upstream Source Repositories (Apache-2.0)
+          ---------------------------------------------------------------------------
           ${DOCKER_VERSIONS_SECTION}
+
+          headless-phone Signed APT Repository (Apache-2.0):
+            APT binary repo         : https://dbech.github.io/headless-phone/apt (${DEBIAN_SUITE} main, arm64)
+            btop                    : ${BTOP_DEB_VERSION} -> https://github.com/aristocratos/btop (tag ${BTOP_UPSTREAM_TAG}, commit ${BTOP_UPSTREAM_COMMIT}, tarball SHA-256 ${BTOP_UPSTREAM_TARBALL_SHA256})
+            Pixel telemetry patches : ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/tree/${GITHUB_SHA}/packages/btop
 
           3. Complete Installed Package Manifest (from /var/lib/dpkg/status)
           ------------------------------------------------------------------
@@ -1228,6 +1322,8 @@ jobs:
 
           zstd -T0 -c "${SPARSE_IMG}" > "${STAGE}/userdata-${DEVICE}.simg.zst"
           cp -a "${SYS_BUNDLE_SRC}" "${STAGE}/${SYS_BUNDLE_NAME}"
+          test -s "${PWD}/out/${DEVICE}/rootfs/btop-deb.sha256"
+          cp -a "${PWD}/out/${DEVICE}/rootfs/btop-deb.sha256" "${STAGE}/btop-deb.sha256"
           (
             cd "${STAGE}"
             LC_ALL=C sha256sum \
@@ -1235,6 +1331,7 @@ jobs:
               "${SYS_BUNDLE_NAME}" \
               "${ROOTFS_SRC_ARCHIVE}" \
               "${ROOTFS_NOTICE_NAME}" \
+              "btop-deb.sha256" \
               > SHA256SUMS.txt
           )
 
@@ -1287,10 +1384,70 @@ jobs:
     permissions:
       contents: write
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
       - name: Download build artifacts
         uses: actions/download-artifact@v8
         with:
           path: release-artifacts
+
+      - name: Verify live signed APT repository & rootfs btop digest parity
+        run: |
+          set -euo pipefail
+
+          # shellcheck source=/dev/null
+          source packages/btop/VERSIONS.env
+
+          if ! command -v gpg >/dev/null 2>&1; then
+            sudo apt-get -o Acquire::Retries=3 update -qq
+            sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends gnupg
+          fi
+
+          APT_URL="https://dbech.github.io/headless-phone/apt"
+          PUB_KEY="${PWD}/rootfs/overlay/etc/headless-phone/apt/headless-phone.asc"
+          TMP_VER="$(mktemp -d /tmp/release-apt-check-XXXXXX)"
+          trap 'rm -rf "${TMP_VER}"' EXIT
+          chmod 0700 "${TMP_VER}"
+
+          echo "Authenticating live signed APT repository at ${APT_URL} for btop=${BTOP_DEB_VERSION}..."
+          python3 apt/build_repo.py \
+            --fetch-live-url "${APT_URL}" \
+            --public-key "${PUB_KEY}" \
+            --output-dir "${TMP_VER}" \
+            --suite trixie \
+            --component main \
+            --arch arm64 \
+            --require-unexpired
+
+          LIVE_DEB="${TMP_VER}/debs/btop_${BTOP_DEB_VERSION}_arm64.deb"
+          if [[ ! -s "${LIVE_DEB}" ]]; then
+            echo "ERROR: live signed APT repo does not publish btop_${BTOP_DEB_VERSION}_arm64.deb; run/wait for 'APT Repository (arm64)' before releasing." >&2
+            exit 1
+          fi
+          LIVE_SHA="$(sha256sum "${LIVE_DEB}" | awk '{print $1}')"
+
+          shopt -s nullglob
+          rootfs_dirs=(release-artifacts/rootfs-*)
+          test "${#rootfs_dirs[@]}" -gt 0
+          for dir in "${rootfs_dirs[@]}"; do
+            [[ -d "${dir}" ]] || continue
+            (cd "${dir}" && sha256sum -c SHA256SUMS.txt)
+            DIGEST_FILE="${dir}/btop-deb.sha256"
+            if [[ ! -s "${DIGEST_FILE}" ]]; then
+              echo "ERROR: missing ${DIGEST_FILE} in rootfs artifact" >&2
+              exit 1
+            fi
+            BAKED_SHA="$(awk '{print $1}' "${DIGEST_FILE}")"
+            BAKED_NAME="$(awk '{print $2}' "${DIGEST_FILE}")"
+            if [[ "${BAKED_NAME}" != "btop_${BTOP_DEB_VERSION}_arm64.deb" || "${BAKED_SHA}" != "${LIVE_SHA}" ]]; then
+              echo "ERROR: rootfs ${dir} baked btop digest mismatch against live signed APT repo!" >&2
+              echo "  rootfs : ${BAKED_NAME} (${BAKED_SHA})" >&2
+              echo "  live   : btop_${BTOP_DEB_VERSION}_arm64.deb (${LIVE_SHA})" >&2
+              exit 1
+            fi
+            echo "Verified exact btop .deb SHA-256 parity for ${dir}: ${LIVE_SHA}"
+          done
 
       - name: Verify artifact checksums and stage release assets
         run: |
