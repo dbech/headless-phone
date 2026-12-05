@@ -10,7 +10,7 @@ import {
 } from "../fastboot/client";
 import type { SlotName } from "../fastboot/guardrails";
 import { validateImageSizesAgainstPartitions, type PreflightReport } from "../fastboot/preflight";
-import { patchVbmetaDisableVerityAndVerification } from "../fastboot/vbmeta";
+import { createEmptyDisabledVbmeta, patchVbmetaDisableVerityAndVerification } from "../fastboot/vbmeta";
 import type { DeviceProfile } from "../types/devices";
 import { detectLocalUserdataFormat, findSelectedRelease, type ImageSelectionState } from "../types/image-selection";
 import type { ImagePipelineClient } from "../workers/client";
@@ -110,7 +110,7 @@ export function InstallStep(props: Props) {
     imageSelection.mode === "release" ? findSelectedRelease(releases, device, imageSelection.selectedReleaseTag) : null;
 
   const plannedPartitions: string[] = [];
-  if (imageSelection.vbmeta.bytes && imageSelection.vbmeta.consented) plannedPartitions.push(`vbmeta_${targetSlot}`);
+  if (imageSelection.vbmeta.mode !== "skip") plannedPartitions.push(`vbmeta_${targetSlot}`);
   plannedPartitions.push(`boot_${targetSlot}`);
   if (device.hasInitBoot || imageSelection.local.initBootImgFile) plannedPartitions.push(`init_boot_${targetSlot}`);
   plannedPartitions.push(`vendor_boot_${targetSlot}`, `dtbo_${targetSlot}`);
@@ -314,7 +314,15 @@ export function InstallStep(props: Props) {
       const steps: FlashStepSpec[] = [];
       const sizeChecks: Array<{ partition: string; byteLength: number }> = [];
 
-      if (imageSelection.vbmeta.bytes && imageSelection.vbmeta.consented) {
+      if (imageSelection.vbmeta.mode === "auto") {
+        const vbPart = `vbmeta_${targetSlot}`;
+        const bytes = createEmptyDisabledVbmeta();
+        steps.push({ partition: vbPart, label: `${vbPart} (AVB disabled)`, totalBytes: bytes.byteLength, rawBytes: bytes });
+        sizeChecks.push({ partition: vbPart, byteLength: bytes.byteLength });
+      } else if (imageSelection.vbmeta.mode === "custom") {
+        if (!imageSelection.vbmeta.bytes || !imageSelection.vbmeta.consented) {
+          throw new Error("Custom vbmeta.img is missing or unconsented. Go back to Configure.");
+        }
         const vbPart = `vbmeta_${targetSlot}`;
         const { patched } = patchVbmetaDisableVerityAndVerification(imageSelection.vbmeta.bytes, pf.partitionSizes[vbPart]);
         steps.push({ partition: vbPart, label: `${vbPart} (AVB disabled)`, totalBytes: patched.byteLength, rawBytes: patched });
@@ -526,6 +534,14 @@ export function InstallStep(props: Props) {
           <dd className="font-mono">{targetSlot}</dd>
           <dt>Writes</dt>
           <dd className="font-mono">{plannedPartitions.join(", ")}</dd>
+          <dt>Verified Boot</dt>
+          <dd>
+            {imageSelection.vbmeta.mode === "auto"
+              ? `Disabled on slot ${targetSlot} (replaces stock vbmeta with empty AVB0 header)`
+              : imageSelection.vbmeta.mode === "custom"
+                ? `Disabled on slot ${targetSlot} (patched stock vbmeta.img)`
+                : `Unchanged on slot ${targetSlot}`}
+          </dd>
           <dt>First boot</dt>
           <dd>
             {imageSelection.bootOnly

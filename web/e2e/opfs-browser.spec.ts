@@ -74,6 +74,14 @@ test("renders the 3-step installer, gates experimental devices and Frigate, expo
 
   // Experimental devices stay hidden until explicitly opted into.
   await page.getByText("Image options", { exact: true }).click();
+  // Verified Boot defaults to automatic (browser-generated empty AVB0 header); custom mode requires a file.
+  const vbmetaSelect = page.getByRole("combobox", { name: "Verified Boot (vbmeta)", exact: true });
+  await expect(vbmetaSelect).toHaveValue("auto");
+  await vbmetaSelect.selectOption("custom");
+  await expect(page.getByRole("button", { name: "Continue to Connect" })).toBeDisabled();
+  await vbmetaSelect.selectOption("auto");
+  await expect(page.getByRole("button", { name: "Continue to Connect" })).toBeEnabled();
+
   await page.getByLabel("Show experimental devices").check();
   const deviceSelect = page.getByRole("combobox", { name: "Phone", exact: true });
   await expect(deviceSelect.locator("option", { hasText: "Google Pixel 6 (oriole)" })).toHaveCount(1);

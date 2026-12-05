@@ -8,12 +8,16 @@ import {
 } from "../src/fastboot/guardrails";
 import { evaluatePreflight, predictFallbackHostname } from "../src/fastboot/preflight";
 import {
+  AVB_EMPTY_RELEASE_STRING,
+  AVB_EMPTY_VBMETA_SIZE,
+  AVB_FLAGS_DISABLE_BOTH,
   AVB_VBMETA_FLAGS_OFFSET,
+  createEmptyDisabledVbmeta,
   inspectVbmetaImage,
   patchVbmetaDisableVerityAndVerification,
 } from "../src/fastboot/vbmeta";
 import { getDeviceProfile } from "../src/types/devices";
-import { createInitialImageFlowState, imageFlowReducer } from "../src/types/image-selection";
+import { createInitialImageFlowState, imageFlowReducer, imageSelectionProblem } from "../src/types/image-selection";
 
 function makeFakeVbmeta(size = 4096, flags = 0): Uint8Array {
   const buf = new Uint8Array(size);
@@ -102,6 +106,32 @@ describe("AVB0 vbmeta header validation & flag patching", () => {
     expect(raw[123]).toBe(0);
     expect(patched[123]).toBe(3);
     expect(new DataView(patched.buffer).getUint32(AVB_VBMETA_FLAGS_OFFSET, false)).toBe(3);
+  });
+
+  it("generates a 4 KiB empty AVB0 vbmeta with flags=0x03 and zero proprietary bytes", () => {
+    const bytes = createEmptyDisabledVbmeta();
+    const inspection = inspectVbmetaImage(bytes, 65536);
+    expect(bytes.byteLength).toBe(AVB_EMPTY_VBMETA_SIZE);
+    expect(new TextDecoder("ascii").decode(bytes.subarray(0, 4))).toBe("AVB0");
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    expect(view.getUint32(4, false)).toBe(1);
+    expect(view.getUint32(8, false)).toBe(0);
+    expect(view.getBigUint64(12, false)).toBe(0n);
+    expect(view.getBigUint64(20, false)).toBe(0n);
+    expect(view.getUint32(28, false)).toBe(0);
+    expect(view.getBigUint64(112, false)).toBe(0n);
+    expect(view.getUint32(AVB_VBMETA_FLAGS_OFFSET, false)).toBe(AVB_FLAGS_DISABLE_BOTH);
+    expect(view.getUint32(124, false)).toBe(0);
+    expect(inspection.valid).toBe(true);
+    expect(inspection.avbVersionMajor).toBe(1);
+    expect(inspection.avbVersionMinor).toBe(0);
+    expect(inspection.algorithmType).toBe(0);
+    expect(inspection.originalFlags).toBe(3);
+    expect(inspection.patchedFlags).toBe(3);
+    expect(inspection.releaseString).toBe(AVB_EMPTY_RELEASE_STRING);
+    // All padding bytes after the 256-byte header must be zero.
+    expect(bytes.subarray(256).every((b) => b === 0)).toBe(true);
+    expect(() => inspectVbmetaImage(bytes, 2048)).toThrow(/exceeds/);
   });
 
   it("rejects non-AVB0, truncated, and oversized vbmeta images", () => {
@@ -380,7 +410,7 @@ describe("Preflight & anti-rollback evaluation", () => {
     expect(predictFallbackHostname("oriole", "AB-123456")).toBe("oriole-123456");
   });
 
-  it("applies field-level image reducer updates without clobbering concurrent fields and binds vbmeta consent to its file", () => {
+  it("defaults vbmeta to auto, guards mode switches, and binds custom vbmeta consent to its file", () => {
     const fileA = new File(["vbmeta-a"], "vbmeta-a.img");
     const fileB = new File(["vbmeta-b"], "vbmeta-b.img");
     const bytesA = makeFakeVbmeta();
@@ -389,7 +419,22 @@ describe("Preflight & anti-rollback evaluation", () => {
     const inspB = inspectVbmetaImage(bytesB);
 
     let state = createInitialImageFlowState();
+    expect(state.selection.vbmeta.mode).toBe("auto");
+
+    // Stale set_vbmeta and set_vbmeta_attested are ignored in auto mode
+    state = imageFlowReducer(state, {
+      type: "set_vbmeta",
+      vbmeta: { file: fileA, bytes: bytesA, inspection: inspA, error: null, consented: false },
+    });
+    expect(state.selection.vbmeta.file).toBeNull();
+    state = imageFlowReducer(state, { type: "set_vbmeta_attested", attested: true });
+    expect(state.vbmetaAttested).toBe(false);
+
+    // Switch to custom mode: blocks Configure until a valid stock vbmeta.img is selected and consented
     state = imageFlowReducer(state, { type: "set_release_tag", tag: "v0.1.0", onlyIfEmpty: true });
+    state = imageFlowReducer(state, { type: "set_vbmeta_mode", mode: "custom" });
+    expect(imageSelectionProblem(state.selection, raven, [], false)).toMatch(/stock vbmeta\.img/i);
+
     state = imageFlowReducer(state, {
       type: "set_vbmeta",
       vbmeta: { file: fileA, bytes: bytesA, inspection: inspA, error: null, consented: false },
@@ -398,6 +443,7 @@ describe("Preflight & anti-rollback evaluation", () => {
     expect(state.selection.selectedReleaseTag).toBe("v0.1.0");
     expect(state.selection.vbmeta.file).toBe(fileA);
     expect(state.selection.bootOnly).toBe(true);
+    expect(imageSelectionProblem(state.selection, raven, [], false)).toMatch(/consent/i);
 
     // Switching back from boot-only clears sharedUserdataAcked
     state = imageFlowReducer(state, { type: "set_shared_userdata_acked", acked: true });
@@ -412,12 +458,38 @@ describe("Preflight & anti-rollback evaluation", () => {
     state = imageFlowReducer(state, { type: "set_vbmeta_consent", file: fileA, consented: true });
     expect(state.selection.vbmeta.consented).toBe(false);
 
-    // Consent for active fileB succeeds and clearing consent resets vbmetaAttested
-    state = imageFlowReducer(state, { type: "set_vbmeta_attested", attested: true });
+    // Consent for active fileB succeeds
     state = imageFlowReducer(state, { type: "set_vbmeta_consent", file: fileB, consented: true });
     expect(state.selection.vbmeta.consented).toBe(true);
-    state = imageFlowReducer(state, { type: "set_vbmeta_consent", file: fileB, consented: false });
+
+    // Switching to skip clears custom vbmeta file/consent and allows vbmetaAttested
+    state = imageFlowReducer(state, { type: "set_vbmeta_mode", mode: "skip" });
+    expect(state.selection.vbmeta.file).toBeNull();
+    expect(state.selection.vbmeta.bytes).toBeNull();
     expect(state.selection.vbmeta.consented).toBe(false);
+    expect(state.vbmetaAttested).toBe(false);
+    state = imageFlowReducer(state, { type: "set_vbmeta_attested", attested: true });
+    expect(state.vbmetaAttested).toBe(true);
+
+    // Switching devices preserves skip mode while clearing attestation
+    state = imageFlowReducer(state, { type: "select_device", releaseTag: "v0.2.0" });
+    expect(state.selection.vbmeta.mode).toBe("skip");
+    expect(state.vbmetaAttested).toBe(false);
+
+    // Switching devices in custom mode preserves mode while clearing device-specific file/consent
+    state = imageFlowReducer(state, { type: "set_vbmeta_mode", mode: "custom" });
+    state = imageFlowReducer(state, {
+      type: "set_vbmeta",
+      vbmeta: { file: fileB, bytes: bytesB, inspection: inspB, error: null, consented: false },
+    });
+    state = imageFlowReducer(state, { type: "set_vbmeta_consent", file: fileB, consented: true });
+    state = imageFlowReducer(state, { type: "select_device", releaseTag: "v0.2.0" });
+    expect(state.selection.vbmeta.mode).toBe("custom");
+    expect(state.selection.vbmeta.file).toBeNull();
+    expect(state.selection.vbmeta.consented).toBe(false);
+
+    // Switching back to auto clears vbmetaAttested
+    state = imageFlowReducer(state, { type: "set_vbmeta_mode", mode: "auto" });
     expect(state.vbmetaAttested).toBe(false);
   });
 });
