@@ -231,11 +231,11 @@ jobs:
           retention-days: 14
           if-no-files-found: error
 
-  sign-and-deploy:
-    name: Sign Production APT Repo & Deploy GitHub Pages
+  sign-and-stage:
+    name: Sign & Stage Production APT Repo
     needs: [build-and-verify]
     if: >-
-      always() &&
+      !cancelled() &&
       github.ref == 'refs/heads/master' &&
       (
         needs.build-and-verify.result == 'success' ||
@@ -251,11 +251,9 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: read
-      pages: write
-      id-token: write
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
+    outputs:
+      artifact_name: ${{ steps.stage.outputs.artifact_name }}
+      inrelease_sha256: ${{ steps.stage.outputs.inrelease_sha256 }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -275,6 +273,7 @@ jobs:
             ca-certificates curl dpkg-dev gnupg debian-archive-keyring python3
 
       - name: Sign production APT repository and verify against committed public key
+        id: stage
         env:
           APT_GPG_PRIVATE_KEY: ${{ secrets.APT_GPG_PRIVATE_KEY }}
           INPUT_BOOTSTRAP: ${{ inputs.bootstrap }}
@@ -382,7 +381,6 @@ jobs:
           rm -rf "${GPG_WORK_DIR}"
           unset GNUPGHOME
 
-          touch "${PWD}/site/.nojekyll"
           cat > "${PWD}/site/index.html" <<'HTML'
           <!DOCTYPE html>
           <html lang="en">
@@ -464,14 +462,58 @@ jobs:
           grep -Fq "${VERIFY_VER} 900" <<<"${POLICY}"
           grep -Fq "file:${PWD}/site/apt" <<<"${POLICY}"
 
-      - name: Configure GitHub Pages
-        uses: actions/configure-pages@v5
+          INRELEASE_SHA256="$(sha256sum "${PWD}/site/apt/dists/trixie/InRelease" | awk '{print $1}')"
+          echo "inrelease_sha256=${INRELEASE_SHA256}" >> "${GITHUB_OUTPUT}"
+          echo "artifact_name=github-pages-${GITHUB_RUN_ATTEMPT}" >> "${GITHUB_OUTPUT}"
 
       - name: Upload GitHub Pages artifact
-        uses: actions/upload-pages-artifact@v3
+        uses: actions/upload-pages-artifact@v5
         with:
+          name: ${{ steps.stage.outputs.artifact_name }}
           path: site
 
+  deploy-pages:
+    name: Deploy GitHub Pages
+    needs: [sign-and-stage]
+    if: ${{ !cancelled() && github.ref == 'refs/heads/master' && needs.sign-and-stage.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
       - name: Deploy to GitHub Pages
         id: deployment
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@v5
+        with:
+          artifact_name: ${{ needs.sign-and-stage.outputs.artifact_name }}
+
+      - name: Verify live GitHub Pages InRelease matches staged artifact
+        env:
+          EXPECTED_INRELEASE_SHA256: ${{ needs.sign-and-stage.outputs.inrelease_sha256 }}
+        run: |
+          set -euo pipefail
+          test -n "${EXPECTED_INRELEASE_SHA256}"
+          LIVE_INRELEASE="https://dbech.github.io/headless-phone/apt/dists/trixie/InRelease"
+          for attempt in $(seq 1 24); do
+            BODY_FILE="$(mktemp /tmp/live-inrelease-XXXXXX)"
+            HTTP_CODE="$(curl -sS --max-time 15 -H 'Cache-Control: no-cache' -o "${BODY_FILE}" -w '%{http_code}' "${LIVE_INRELEASE}?cb=${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${attempt}" || echo "000")"
+            if [[ "${HTTP_CODE}" == "200" ]]; then
+              GOT_SHA256="$(sha256sum "${BODY_FILE}" | awk '{print $1}')"
+              rm -f "${BODY_FILE}"
+              if [[ "${GOT_SHA256}" == "${EXPECTED_INRELEASE_SHA256}" ]]; then
+                echo "Verified live InRelease matches staged SHA-256 (${GOT_SHA256}) on attempt ${attempt}."
+                exit 0
+              fi
+              echo "Attempt ${attempt}/24: live InRelease SHA-256 ${GOT_SHA256} != expected ${EXPECTED_INRELEASE_SHA256} (waiting for CDN propagation)..."
+            else
+              rm -f "${BODY_FILE}"
+              echo "Attempt ${attempt}/24: live InRelease returned HTTP ${HTTP_CODE} (waiting for Pages propagation)..."
+            fi
+            sleep 5
+          done
+          echo "ERROR: live ${LIVE_INRELEASE} did not match staged SHA-256 ${EXPECTED_INRELEASE_SHA256} within 120s." >&2
+          exit 1
