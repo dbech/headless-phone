@@ -77,10 +77,6 @@ export function assertValidSlot(slot: string): asserts slot is SlotName {
   }
 }
 
-export function otherSlot(slot: SlotName): SlotName {
-  return slot === "a" ? "b" : "a";
-}
-
 export function assertAllowedFlashPartition(partition: string): void {
   const lowered = partition.toLowerCase();
   if (FORBIDDEN_PARTITIONS.has(lowered) || !ALLOWED_FLASH_PARTITIONS.has(partition)) {

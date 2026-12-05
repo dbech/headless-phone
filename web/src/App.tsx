@@ -49,7 +49,7 @@ export function App() {
   const preflightEpochRef = useRef(0);
   const [isConnecting, setIsConnecting] = useState(false);
   const [targetSlot, setTargetSlot] = useState<SlotName>("b");
-  const [dualSlotAttested, setDualSlotAttested] = useState(false);
+  const [bootloaderRiskAcked, setBootloaderRiskAcked] = useState(false);
   const [experimentalDeviceAcked, setExperimentalDeviceAcked] = useState(false);
 
   const [logs, setLogs] = useState<FastbootLogEntry[]>([]);
@@ -66,7 +66,11 @@ export function App() {
   const customVbmetaReady =
     imageSelection.vbmeta.mode !== "custom" || Boolean(imageSelection.vbmeta.bytes && imageSelection.vbmeta.consented);
   const needsVbmetaGate = imageSelection.vbmeta.mode === "skip";
-  const needsDualSlotGate = preflight !== null && selectedDevice.bootctrlBackend === "devinfo";
+  const isSwitchingSlot =
+    preflight !== null && preflight.currentSlot !== null && targetSlot !== preflight.currentSlot;
+  const isBootloaderMismatched =
+    preflight !== null && preflight.bootloaderAllowlistStatus === "mismatched";
+  const needsBootloaderGate = isSwitchingSlot || isBootloaderMismatched;
   const needsExperimentalGate = selectedDevice.verificationStatus === "experimental";
   const includeUserdata = !imageSelection.bootOnly;
   const preflightMatchesSession =
@@ -80,7 +84,7 @@ export function App() {
     preflightMatchesSession &&
     preflight.blockingErrors.length === 0 &&
     customVbmetaReady &&
-    (!needsDualSlotGate || dualSlotAttested) &&
+    (!needsBootloaderGate || bootloaderRiskAcked) &&
     (!needsVbmetaGate || vbmetaAttested) &&
     (!includeUserdata || sharedUserdataAcked) &&
     (!needsExperimentalGate || experimentalDeviceAcked);
@@ -168,7 +172,7 @@ export function App() {
   const invalidatePreflight = useCallback(() => {
     preflightEpochRef.current += 1;
     setPreflight(null);
-    setDualSlotAttested(false);
+    setBootloaderRiskAcked(false);
     setExperimentalDeviceAcked(false);
     dispatchImage({ type: "reset_acks" });
   }, []);
@@ -176,7 +180,7 @@ export function App() {
   const beginPreflightAttempt = useCallback((): number => {
     preflightEpochRef.current += 1;
     setPreflight(null);
-    setDualSlotAttested(false);
+    setBootloaderRiskAcked(false);
     setExperimentalDeviceAcked(false);
     dispatchImage({ type: "reset_acks" });
     return preflightEpochRef.current;
@@ -214,7 +218,10 @@ export function App() {
   };
 
   const handleTargetSlotChange = (slot: SlotName) => {
-    if (slot !== targetSlot) dispatchImage({ type: "set_vbmeta_attested", attested: false });
+    if (slot !== targetSlot) {
+      dispatchImage({ type: "set_vbmeta_attested", attested: false });
+      setBootloaderRiskAcked(false);
+    }
     setTargetSlot(slot);
   };
 
@@ -292,11 +299,12 @@ export function App() {
               preflight={preflight}
               targetSlot={targetSlot}
               includeUserdata={includeUserdata}
-              needsDualSlotGate={needsDualSlotGate}
+              isSwitchingSlot={isSwitchingSlot}
+              needsBootloaderGate={needsBootloaderGate}
               needsVbmetaGate={needsVbmetaGate}
               needsExperimentalGate={needsExperimentalGate}
               gatesSatisfied={preflightGatesSatisfied}
-              dualSlotAttested={dualSlotAttested}
+              bootloaderRiskAcked={bootloaderRiskAcked}
               vbmetaAttested={vbmetaAttested}
               sharedUserdataAcked={sharedUserdataAcked}
               experimentalDeviceAcked={experimentalDeviceAcked}
@@ -305,7 +313,7 @@ export function App() {
               onCommitPreflight={commitPreflightAttempt}
               onInvalidatePreflight={invalidatePreflight}
               onTargetSlotChange={handleTargetSlotChange}
-              onDualSlotAttestedChange={setDualSlotAttested}
+              onBootloaderRiskAckedChange={setBootloaderRiskAcked}
               onVbmetaAttestedChange={(attested) => dispatchImage({ type: "set_vbmeta_attested", attested })}
               onSharedUserdataAckedChange={(acked) => dispatchImage({ type: "set_shared_userdata_acked", acked })}
               onExperimentalDeviceAckedChange={setExperimentalDeviceAcked}
