@@ -1,17 +1,18 @@
 /**
- * Fastboot preflight inspection and anti-rollback bootloader verification.
+ * Fastboot preflight inspection and bootloader verification.
  *
  * Addresses key safety invariants on Google Tensor (GS101) A/B devices:
  *   - Verifies product == selected device, unlocked == yes, slot-count == 2, is-userspace != yes.
  *   - Reads live max-download-size and live partition sizes before flashing.
- *   - Checks active slot version-bootloader against BOOTCTRL_ALLOW_BOOTLOADERS AND highlights
- *     that fastboot getvar version-bootloader only inspects the active slot (requiring explicit
- *     user attestation for both slots rather than mutating A/B metadata via set_active).
+ *   - Recommends the currently active slot (whose bootloader was just verified in fastboot)
+ *     so installs don't jump onto an unverified inactive slot.
+ *   - Checks active slot version-bootloader against the device's tested bootloader list without
+ *     mutating A/B metadata via set_active.
  *   - Computes predicted unseeded mDNS hostname locally from serialno (never leaves the browser).
  */
 
 import type { DeviceProfile } from "../types/devices";
-import { otherSlot, type SlotName } from "./guardrails";
+import type { SlotName } from "./guardrails";
 import type { WebUsbFastbootClient } from "./client";
 
 export interface SlotStatus {
@@ -117,7 +118,7 @@ export function evaluatePreflight(input: PreflightEvalInput): PreflightReport {
   if (device.bootctrlBackend === "none" || device.allowedBootloaders.length === 0) {
     bootloaderAllowlistStatus = "unverified_device";
     warnings.push(
-      `${device.name} (${device.codename}) is an experimental profile with BOOTCTRL_BACKEND="none". Automatic slot-success marking is disabled, so slot-retry-count will decrement across reboots until slot-success is marked manually.`
+      `${device.name} (${device.codename}) is an experimental profile without automatic boot-success marking. Reboots will count down slot retries until marked successful manually.`
     );
   } else {
     const allowedLower = new Set(device.allowedBootloaders.map((v) => v.toLowerCase()));
@@ -127,18 +128,15 @@ export function evaluatePreflight(input: PreflightEvalInput): PreflightReport {
 
     if (activeMatched) {
       bootloaderAllowlistStatus = "matched";
-      warnings.push(
-        `Active slot bootloader (${input.versionBootloader}) matches BOOTCTRL_ALLOW_BOOTLOADERS, but fastboot only reports the currently booted slot. Because marking a slot successful on Tensor GS101 advances device-wide one-way anti-rollback counters, confirm both A/B slots already run ${device.allowedBootloaders.join(", ")} (for example via tools/update-firmware.py).`
-      );
     } else {
       bootloaderAllowlistStatus = "mismatched";
       warnings.push(
-        `Running bootloader '${input.versionBootloader || "<unknown>"}' is NOT in BOOTCTRL_ALLOW_BOOTLOADERS [${device.allowedBootloaders.join(", ")}]. On boot, headless-mark-boot-ok.py will refuse to mark the slot successful (so retries will count down after reboots) until both A/B slots are updated via tools/update-firmware.py.`
+        `This phone's bootloader (${input.versionBootloader || "unknown"}) isn't on the tested list (${device.allowedBootloaders.join(", ")}). Automatic boot-success marking won't run, so the phone may fail to boot or roll back after a few reboots. Update to a supported firmware version and reconnect to re-check before installing.`
       );
     }
   }
 
-  const recommendedSlot: SlotName = input.currentSlot ? otherSlot(input.currentSlot) : "b";
+  const recommendedSlot: SlotName = input.currentSlot ?? "b";
 
   return {
     deviceCodename: device.codename,

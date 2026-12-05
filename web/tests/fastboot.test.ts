@@ -377,15 +377,27 @@ describe("Preflight & anti-rollback evaluation", () => {
     serialno: "1A2B3C99F0E1",
   };
 
-  it("warns that fastboot only reports the active slot bootloader and binds device/session metadata", () => {
-    const singleSlot = evaluatePreflight(baseInput);
-    expect(singleSlot.blockingErrors).toEqual([]);
-    expect(singleSlot.deviceCodename).toBe("raven");
-    expect(singleSlot.usbSessionId).toBe(42);
-    expect(singleSlot.bootloaderAllowlistStatus).toBe("matched");
-    expect(singleSlot.warnings.some((w) => w.includes("only reports the currently booted slot"))).toBe(true);
-    expect(singleSlot.recommendedSlot).toBe("b");
-    expect(singleSlot.predictedFallbackHostname).toBe("raven-99f0e1");
+  it("recommends the verified active slot with no warnings when bootloader matches", () => {
+    const matched = evaluatePreflight(baseInput);
+    expect(matched.blockingErrors).toEqual([]);
+    expect(matched.warnings).toEqual([]);
+    expect(matched.deviceCodename).toBe("raven");
+    expect(matched.usbSessionId).toBe(42);
+    expect(matched.bootloaderAllowlistStatus).toBe("matched");
+    expect(matched.recommendedSlot).toBe("a");
+    expect(matched.predictedFallbackHostname).toBe("raven-99f0e1");
+  });
+
+  it("warns in plain language when active bootloader does not match tested versions", () => {
+    const mismatched = evaluatePreflight({
+      ...baseInput,
+      versionBootloader: "slider-16.0-11111111",
+    });
+    expect(mismatched.blockingErrors).toEqual([]);
+    expect(mismatched.bootloaderAllowlistStatus).toBe("mismatched");
+    expect(mismatched.warnings.length).toBe(1);
+    expect(mismatched.warnings[0]).toMatch(/slider-16\.0-11111111/);
+    expect(mismatched.warnings[0]).not.toMatch(/BOOTCTRL_ALLOW_BOOTLOADERS|update-firmware\.py/);
   });
 
   it("blocks product mismatch, locked bootloader, and userspace fastbootd", () => {
@@ -398,7 +410,7 @@ describe("Preflight & anti-rollback evaluation", () => {
     expect(bad.blockingErrors.length).toBe(3);
   });
 
-  it("flags oriole as experimental with BOOTCTRL_BACKEND=none warning", () => {
+  it("flags oriole as experimental without automatic boot-success marking", () => {
     const report = evaluatePreflight({
       ...baseInput,
       device: oriole,
@@ -406,7 +418,7 @@ describe("Preflight & anti-rollback evaluation", () => {
     });
     expect(report.blockingErrors).toEqual([]);
     expect(report.bootloaderAllowlistStatus).toBe("unverified_device");
-    expect(report.warnings.some((w) => w.includes("BOOTCTRL_BACKEND"))).toBe(true);
+    expect(report.warnings.some((w) => w.includes("experimental profile"))).toBe(true);
     expect(predictFallbackHostname("oriole", "AB-123456")).toBe("oriole-123456");
   });
 

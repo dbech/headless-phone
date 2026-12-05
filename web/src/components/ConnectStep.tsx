@@ -14,11 +14,12 @@ interface Props {
   preflight: PreflightReport | null;
   targetSlot: SlotName;
   includeUserdata: boolean;
-  needsDualSlotGate: boolean;
+  isSwitchingSlot: boolean;
+  needsBootloaderGate: boolean;
   needsVbmetaGate: boolean;
   needsExperimentalGate: boolean;
   gatesSatisfied: boolean;
-  dualSlotAttested: boolean;
+  bootloaderRiskAcked: boolean;
   vbmetaAttested: boolean;
   sharedUserdataAcked: boolean;
   experimentalDeviceAcked: boolean;
@@ -27,7 +28,7 @@ interface Props {
   onCommitPreflight: (epoch: number, expectedCodename: string, report: PreflightReport) => boolean;
   onInvalidatePreflight: () => void;
   onTargetSlotChange: (slot: SlotName) => void;
-  onDualSlotAttestedChange: (val: boolean) => void;
+  onBootloaderRiskAckedChange: (val: boolean) => void;
   onVbmetaAttestedChange: (val: boolean) => void;
   onSharedUserdataAckedChange: (val: boolean) => void;
   onExperimentalDeviceAckedChange: (val: boolean) => void;
@@ -44,11 +45,12 @@ export function ConnectStep({
   preflight,
   targetSlot,
   includeUserdata,
-  needsDualSlotGate,
+  isSwitchingSlot,
+  needsBootloaderGate,
   needsVbmetaGate,
   needsExperimentalGate,
   gatesSatisfied,
-  dualSlotAttested,
+  bootloaderRiskAcked,
   vbmetaAttested,
   sharedUserdataAcked,
   experimentalDeviceAcked,
@@ -57,7 +59,7 @@ export function ConnectStep({
   onCommitPreflight,
   onInvalidatePreflight,
   onTargetSlotChange,
-  onDualSlotAttestedChange,
+  onBootloaderRiskAckedChange,
   onVbmetaAttestedChange,
   onSharedUserdataAckedChange,
   onExperimentalDeviceAckedChange,
@@ -144,9 +146,7 @@ export function ConnectStep({
           </li>
           <li>Connect it to this computer with a USB-C data cable.</li>
         </ol>
-        <p className="text-sm text-faint">
-          The bootloader must be unlocked, with matching stock firmware on both slots.
-        </p>
+        <p className="text-sm text-faint">The bootloader must be unlocked.</p>
 
         <Disclosure summary="USB driver help">
           <div className="space-y-4 text-sm text-muted">
@@ -251,14 +251,11 @@ export function ConnectStep({
               </CheckRow>
               <CheckRow status={preflight.bootloaderAllowlistStatus === "matched" ? "pass" : "warn"}>
                 {preflight.bootloaderAllowlistStatus === "matched"
-                  ? "Active slot bootloader is known-good"
+                  ? `Bootloader version is supported (${preflight.versionBootloader})`
                   : preflight.bootloaderAllowlistStatus === "mismatched"
-                    ? "Bootloader version is not on the known-good list"
-                    : "No known-good bootloader list for this device"}
+                    ? `Bootloader version (${preflight.versionBootloader || "unknown"}) is untested`
+                    : "Experimental device — no verified bootloader list"}
               </CheckRow>
-              {device.bootctrlBackend === "devinfo" && (
-                <CheckRow status="warn">Fastboot only reports the active slot's bootloader — confirm both slots below</CheckRow>
-              )}
             </ul>
 
             {preflight.blockingErrors.length > 0 && (
@@ -287,14 +284,31 @@ export function ConnectStep({
             )}
           </section>
 
-          {(needsDualSlotGate || needsVbmetaGate || needsExperimentalGate || includeUserdata) && (
+          {(needsBootloaderGate || needsVbmetaGate || needsExperimentalGate || includeUserdata) && (
             <section className="border-t border-line pt-6">
               <h2 className="mb-4 text-base font-semibold">Confirm</h2>
               <div className="space-y-4">
-                {needsDualSlotGate && (
-                  <Check checked={dualSlotAttested} onChange={onDualSlotAttestedChange}>
-                    Both A/B slots already hold a matching rollback-compatible bootloader (for example via{" "}
-                    <code>tools/update-firmware.py</code>), or I accept the bootloader mismatch risk.
+                {needsBootloaderGate && (
+                  <Check checked={bootloaderRiskAcked} onChange={onBootloaderRiskAckedChange}>
+                    {isSwitchingSlot && preflight.bootloaderAllowlistStatus === "mismatched" ? (
+                      <>
+                        Slot <code>{targetSlot}</code> isn't the active slot (its bootloader couldn't be checked and it
+                        may fail to boot) and the active bootloader (
+                        <code>{preflight.versionBootloader || "unknown"}</code>) is untested. Keep slot{" "}
+                        <code>{preflight.currentSlot}</code> selected if you're unsure, or continue anyway.
+                      </>
+                    ) : isSwitchingSlot ? (
+                      <>
+                        Slot <code>{targetSlot}</code> isn't the active slot, so its bootloader couldn't be checked and
+                        it may fail to boot. Keep slot <code>{preflight.currentSlot}</code> selected if you're unsure,
+                        or continue anyway.
+                      </>
+                    ) : (
+                      <>
+                        Continue with untested bootloader (<code>{preflight.versionBootloader || "unknown"}</code>);
+                        the phone may fail to boot or roll back after a few reboots.
+                      </>
+                    )}
                   </Check>
                 )}
                 {needsVbmetaGate && (
@@ -306,15 +320,14 @@ export function ConnectStep({
                 )}
                 {needsExperimentalGate && (
                   <Check checked={experimentalDeviceAcked} onChange={onExperimentalDeviceAckedChange}>
-                    {device.name} ({device.codename}) is an experimental profile with{" "}
-                    <code>BOOTCTRL_BACKEND="none"</code>; slot retry counters will decrement across reboots until slot
-                    success is marked manually.
+                    {device.name} ({device.codename}) is an experimental profile without automatic boot-success marking;
+                    reboots will count down slot retries until marked successful manually.
                   </Check>
                 )}
                 {includeUserdata && (
                   <Check checked={sharedUserdataAcked} onChange={onSharedUserdataAckedChange}>
-                    Installing erases <code>userdata</code>, which both slots share. Android data is lost and the other
-                    slot's Android won't boot until a stock factory image is restored.
+                    Installing erases all data on the phone (<code>userdata</code>). Android won't boot again until you
+                    restore a stock factory image.
                   </Check>
                 )}
               </div>

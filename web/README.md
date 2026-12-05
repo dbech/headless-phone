@@ -14,7 +14,7 @@ Browser-based **WebUSB fastboot flasher** and **Raspberry Pi Imager-style setup 
   - Resplits sparse chunks strictly `<= max-download-size` with full-partition leading/internal/trailing `DONT_CARE` headers (matching AOSP `libsparse`).
 - **Safety & Anti-Rollback Guardrails:**
   - Hard partition allowlist (`vbmeta_{a,b}`, `boot_{a,b}`, `init_boot_{a,b}`, `vendor_boot_{a,b}`, `dtbo_{a,b}`, `userdata`); hard-refuses `super`, `metadata`, `misc`, `devinfo`, `bootloader`, `radio`, `erase`, `format`, `oem`, `flashing`.
-  - Preflight checks `product`, `unlocked`, `is-userspace`, `slot-count`, A/B slot states, `version-bootloader` vs `BOOTCTRL_ALLOW_BOOTLOADERS`, and requires explicit dual-slot firmware attestation for `raven` anti-rollback safety without mutating A/B slot flags.
+  - Preflight checks `product`, `unlocked`, `is-userspace`, `slot-count`, A/B slot states, and active `version-bootloader` without mutating A/B slot flags; defaults to installing on the verified active slot so installs don't jump onto an unverified inactive slot.
   - Browser-generated 4 KiB empty AVB0 `vbmeta` (`flags = 0x03`, `algorithm_type = 0`, zero proprietary blobs redistributed) flashed to `vbmeta_<slot>` automatically by default — with optional stock `vbmeta.img` flag patching (`flags |= 0x03`) or skip overrides under Image options.
 
 ## Local Development
