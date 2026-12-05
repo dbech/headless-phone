@@ -29,12 +29,15 @@ interface Ext4WasmExports {
   headless_last_error_len(): number;
 }
 
+export type FrigateCliLayout = "descriptive" | "legacy" | "mixed" | "none";
+
 export interface RootfsCapabilities {
   hasTpu: boolean;
   hasMfc: boolean;
   hasCamera: boolean;
   hasDockerCompose: boolean;
   hasDocker: boolean;
+  cliLayout: FrigateCliLayout;
   supportsFrigateExternalOnly: boolean;
   supportsFrigateInternalCamera: boolean;
 }
@@ -164,14 +167,37 @@ export class Ext4SeedWasm {
       const hasCamera = (mask & 4) !== 0;
       const hasDockerCompose = (mask & 8) !== 0;
       const hasDocker = (mask & 16) !== 0;
+      const hasTpuNew = (mask & 32) !== 0;
+      const hasMfcNew = (mask & 64) !== 0;
+      const hasCameraNew = (mask & 128) !== 0;
+      const hasTpuLegacy = (mask & 256) !== 0;
+      const hasMfcLegacy = (mask & 512) !== 0;
+      const hasCameraLegacy = (mask & 1024) !== 0;
+
+      const hasAnyNew = hasTpuNew || hasMfcNew || hasCameraNew;
+      const hasAnyLegacy = hasTpuLegacy || hasMfcLegacy || hasCameraLegacy;
+      const cliLayout: FrigateCliLayout =
+        hasAnyNew && hasAnyLegacy ? "mixed" : hasAnyNew ? "descriptive" : hasAnyLegacy ? "legacy" : "none";
+
+      const hasDockerStack = hasDocker && hasDockerCompose;
+      const supportsFrigateExternalOnly =
+        hasDockerStack &&
+        ((cliLayout === "descriptive" && hasTpuNew && hasMfcNew) ||
+          (cliLayout === "legacy" && hasTpuLegacy && hasMfcLegacy));
+      const supportsFrigateInternalCamera =
+        hasDockerStack &&
+        ((cliLayout === "descriptive" && hasTpuNew && hasMfcNew && hasCameraNew) ||
+          (cliLayout === "legacy" && hasTpuLegacy && hasMfcLegacy && hasCameraLegacy));
+
       return {
         hasTpu,
         hasMfc,
         hasCamera,
         hasDockerCompose,
         hasDocker,
-        supportsFrigateExternalOnly: hasTpu && hasMfc && hasDocker && hasDockerCompose,
-        supportsFrigateInternalCamera: hasTpu && hasMfc && hasCamera && hasDocker && hasDockerCompose,
+        cliLayout,
+        supportsFrigateExternalOnly,
+        supportsFrigateInternalCamera,
       };
     } finally {
       this.activeStore = null;

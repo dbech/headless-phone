@@ -7,7 +7,7 @@ Extracts Android's read-only `linker64`, `libc.so`, `libm.so`, `libdl.so` (from
 `/run/headless-bionic`, then immediately tears down all temporary device-mapper
 and loop mounts.
 
-Security & mount-safety guarantees (matching headless-camera.py):
+Security & mount-safety guarantees (matching camera-ctl):
   - Rejects symlinked or group/world-writable runtime directories and ancestors.
   - Refuses to claim an existing non-empty directory that lacks our exact
     ownership marker (created via `O_CREAT | O_EXCL | O_NOFOLLOW`).
@@ -28,6 +28,7 @@ License: AGPL-3.0-only
 from __future__ import annotations
 
 import contextlib
+import importlib.machinery
 import importlib.util
 import json
 import os
@@ -93,17 +94,18 @@ _PROC_MOUNT_OCTAL_RE = re.compile(r"\\([0-7]{3})")
 
 def _load_vendor_lp_module() -> Any:
     candidates = [
-        pathlib.Path(__file__).resolve().parent.parent / "sbin" / "headless-mount-vendor.py",
-        pathlib.Path("/usr/local/sbin/headless-mount-vendor.py"),
+        pathlib.Path(__file__).resolve().parent.parent / "sbin" / "mount-vendor",
+        pathlib.Path("/usr/local/sbin/mount-vendor"),
     ]
     for path in candidates:
         if path.is_file():
-            spec = importlib.util.spec_from_file_location("headless_mount_vendor", path)
+            loader = importlib.machinery.SourceFileLoader("headless_mount_vendor", str(path))
+            spec = importlib.util.spec_from_file_location("headless_mount_vendor", path, loader=loader)
             if spec and spec.loader:
                 mod = importlib.util.module_from_spec(spec)
                 spec.loader.exec_module(mod)
                 return mod
-    raise RuntimeError("unable to locate headless-mount-vendor.py for LP super metadata parsing")
+    raise RuntimeError("unable to locate mount-vendor for LP super metadata parsing")
 
 
 def require_root(action: str) -> None:

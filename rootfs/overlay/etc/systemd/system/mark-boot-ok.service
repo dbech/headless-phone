@@ -1,0 +1,19 @@
+[Unit]
+Description=Mark active Android A/B slot boot-successful once SSH and network are up
+Requires=ssh.service
+After=network-online.target ssh.service
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+ExecStartPre=/usr/bin/systemctl is-active --quiet ssh.service
+ExecStart=/usr/bin/python3 /usr/local/sbin/mark-boot-ok --wait-seconds 30
+RemainAfterExit=yes
+Restart=on-failure
+RestartForceExitStatus=75
+RestartPreventExitStatus=1
+RestartSec=15
+
+[Install]
+WantedBy=multi-user.target

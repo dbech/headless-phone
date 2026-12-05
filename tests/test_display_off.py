@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Unit tests for rootfs/overlay/usr/local/sbin/headless-display-off.py."""
+"""Unit tests for rootfs/overlay/usr/local/sbin/display-off."""
 
 from __future__ import annotations
 
 import ctypes
+import importlib.machinery
 import importlib.util
 import os
 import pathlib
@@ -12,10 +13,11 @@ import unittest
 from unittest import mock
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
-SCRIPT_PATH = REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / "sbin" / "headless-display-off.py"
+SCRIPT_PATH = REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / "sbin" / "display-off"
 
 if os.name == "posix":
-    _spec = importlib.util.spec_from_file_location("headless_display_off", SCRIPT_PATH)
+    _loader = importlib.machinery.SourceFileLoader("headless_display_off", str(SCRIPT_PATH))
+    _spec = importlib.util.spec_from_file_location("headless_display_off", SCRIPT_PATH, loader=_loader)
     assert _spec and _spec.loader
     hdo = importlib.util.module_from_spec(_spec)
     _spec.loader.exec_module(hdo)
@@ -23,7 +25,7 @@ else:
     hdo = None
 
 
-@unittest.skipIf(os.name != "posix", "headless-display-off.py requires POSIX fcntl")
+@unittest.skipIf(os.name != "posix", "display-off requires POSIX fcntl")
 class TestHeadlessDisplayOff(unittest.TestCase):
     def test_power_off_connector_cleans_up_on_setcrtc_failure(self) -> None:
         calls: list[int] = []
@@ -136,7 +138,7 @@ class TestHeadlessDisplayOff(unittest.TestCase):
             mock_dis.assert_not_called()
         self.assertEqual(closed_fds, [10])
 
-        # Per-card invocation targets strictly the requested card (for headless-display-off@%i.service).
+        # Per-card invocation targets strictly the requested card (for display-off@%i.service).
         mode0 = bytearray(68)
         struct.pack_into("<IHHHHHH", mode0, 0, 298620, 1440, 0, 0, 0, 0, 3120)
         opened_cards: list[str] = []

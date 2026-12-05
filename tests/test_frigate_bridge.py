@@ -250,7 +250,7 @@ class TestTpuZmqBridge(unittest.TestCase):
             with mock.patch.object(
                 bridge_mod.subprocess,
                 "run",
-                side_effect=bridge_mod.subprocess.TimeoutExpired(cmd=["headless-tpu.py"], timeout=5),
+                side_effect=bridge_mod.subprocess.TimeoutExpired(cmd=["tpu-ctl"], timeout=5),
             ):
                 with self.assertRaisesRegex(RuntimeError, "timed out"):
                     bridge_mod.compile_ssd_model_on_device(
@@ -260,9 +260,11 @@ class TestTpuZmqBridge(unittest.TestCase):
     def test_setup_script_restarts_services_and_reconciles_no_camera_config(self) -> None:
         setup_path = REPO_ROOT / "examples" / "frigate" / "setup.sh"
         setup_text = setup_path.read_text(encoding="utf-8")
-        # Re-running setup.sh must restart updated systemd units and Frigate on in-place upgrades
-        self.assertIn("systemctl restart headless-frigate-tpu.service", setup_text)
-        self.assertIn("systemctl restart headless-frigate-camera.service", setup_text)
+        # Re-running setup.sh must retire legacy pre-rename units, restart updated systemd units, and restart Frigate
+        self.assertIn("systemctl disable --now headless-frigate-camera.service", setup_text)
+        self.assertIn("systemctl disable --now headless-frigate-tpu.service", setup_text)
+        self.assertIn("systemctl restart frigate-tpu.service", setup_text)
+        self.assertIn("systemctl restart frigate-camera.service", setup_text)
         self.assertIn('docker compose -f "${STATE_DIR}/docker-compose.yml" restart frigate', setup_text)
 
         # User-chosen camera resolution (aliases, raw specs, custom names, topology guardrails)
@@ -537,9 +539,9 @@ class TestTpuZmqBridge(unittest.TestCase):
             # 7. Verify setup.sh's actual bash control flow aborts with rc=2 before any service stop and rejects multi-cam --camera
             if os.name == "posix":
                 block_start = setup_text.index('if [[ "${FORCE_CONFIG}" == "0" && -f "${CONFIG_PATH}" ]]; then\n')
-                block_end = setup_text.index("\nfor req in /usr/local/bin/headless-tpu.py", block_start)
+                block_end = setup_text.index("\nfor req in /usr/local/bin/tpu-ctl", block_start)
                 reconcile_bash = setup_text[block_start:block_end]
-                stop_block_start = setup_text.index("else\n  systemctl disable --now headless-frigate-camera.service")
+                stop_block_start = setup_text.index("else\n  systemctl disable --now frigate-camera.service")
                 self.assertLess(block_start, stop_block_start)
 
                 state_dir = pathlib.Path(td) / "state"
@@ -556,7 +558,7 @@ class TestTpuZmqBridge(unittest.TestCase):
                     f"CONFIG_PATH={cfg_file}\n"
                     "systemctl() { touch " + str(marker_file) + "; }\n"
                     + reconcile_bash
-                    + "\nsystemctl disable --now headless-frigate-camera.service\n"
+                    + "\nsystemctl disable --now frigate-camera.service\n"
                 )
                 rb = subprocess.run(["bash", "-c", harness], capture_output=True, text=True)
                 self.assertEqual(rb.returncode, 2, rb.stderr)
@@ -592,8 +594,8 @@ class TestCameraMfcPublisher(unittest.TestCase):
 
     def test_build_pipeline_commands(self) -> None:
         cam_cmd, mfc_cmd, ff_cmd = pub_mod.build_pipeline_commands(
-            camera_cli=pathlib.Path("/usr/local/bin/headless-camera.py"),
-            mfc_cli=pathlib.Path("/usr/local/bin/headless-mfc-encode.py"),
+            camera_cli=pathlib.Path("/usr/local/bin/camera-ctl"),
+            mfc_cli=pathlib.Path("/usr/local/bin/mfc-encode"),
             ffmpeg_bin="/usr/bin/ffmpeg",
             camera_id="0.3",
             width=1280,
@@ -618,8 +620,8 @@ class TestCameraMfcPublisher(unittest.TestCase):
 
         with self.assertRaises(ValueError):
             pub_mod.build_pipeline_commands(
-                camera_cli=pathlib.Path("/usr/local/bin/headless-camera.py"),
-                mfc_cli=pathlib.Path("/usr/local/bin/headless-mfc-encode.py"),
+                camera_cli=pathlib.Path("/usr/local/bin/camera-ctl"),
+                mfc_cli=pathlib.Path("/usr/local/bin/mfc-encode"),
                 ffmpeg_bin="/usr/bin/ffmpeg",
                 camera_id=0,
                 width=1281,
@@ -658,8 +660,8 @@ class TestCameraMfcPublisher(unittest.TestCase):
                 pub_mod.validate_stream_targets(bad)
 
         cam_cmd, pairs = pub_mod.build_multi_pipeline_commands(
-            camera_cli=pathlib.Path("/usr/local/bin/headless-camera.py"),
-            mfc_cli=pathlib.Path("/usr/local/bin/headless-mfc-encode.py"),
+            camera_cli=pathlib.Path("/usr/local/bin/camera-ctl"),
+            mfc_cli=pathlib.Path("/usr/local/bin/mfc-encode"),
             ffmpeg_bin="/usr/bin/ffmpeg",
             streams_with_fds=[
                 ("0.3", 5, "rtsp://127.0.0.1:8554/pixel_ultrawide"),
@@ -694,8 +696,8 @@ class TestCameraMfcPublisher(unittest.TestCase):
 
         # Night mode & manual focus forwarding
         cam_cmd_night, _ = pub_mod.build_multi_pipeline_commands(
-            camera_cli=pathlib.Path("/usr/local/bin/headless-camera.py"),
-            mfc_cli=pathlib.Path("/usr/local/bin/headless-mfc-encode.py"),
+            camera_cli=pathlib.Path("/usr/local/bin/camera-ctl"),
+            mfc_cli=pathlib.Path("/usr/local/bin/mfc-encode"),
             ffmpeg_bin="/usr/bin/ffmpeg",
             streams_with_fds=[
                 ("0.2", 5, "rtsp://127.0.0.1:8554/pixel_wide"),
@@ -719,8 +721,8 @@ class TestCameraMfcPublisher(unittest.TestCase):
         self.assertIn("0", cam_cmd_night)
         # Signed negative zero must normalize to "0"; small positive distances must stay positive
         cam_cmd_neg0, _, _ = pub_mod.build_pipeline_commands(
-            camera_cli=pathlib.Path("/usr/local/bin/headless-camera.py"),
-            mfc_cli=pathlib.Path("/usr/local/bin/headless-mfc-encode.py"),
+            camera_cli=pathlib.Path("/usr/local/bin/camera-ctl"),
+            mfc_cli=pathlib.Path("/usr/local/bin/mfc-encode"),
             ffmpeg_bin="/usr/bin/ffmpeg",
             camera_id="0.2",
             width=1280,
@@ -736,8 +738,8 @@ class TestCameraMfcPublisher(unittest.TestCase):
         self.assertEqual(cam_cmd_neg0[idx_fd + 1], "0")
 
         cam_cmd_small, _, _ = pub_mod.build_pipeline_commands(
-            camera_cli=pathlib.Path("/usr/local/bin/headless-camera.py"),
-            mfc_cli=pathlib.Path("/usr/local/bin/headless-mfc-encode.py"),
+            camera_cli=pathlib.Path("/usr/local/bin/camera-ctl"),
+            mfc_cli=pathlib.Path("/usr/local/bin/mfc-encode"),
             ffmpeg_bin="/usr/bin/ffmpeg",
             camera_id="0.2",
             width=1280,
@@ -754,8 +756,8 @@ class TestCameraMfcPublisher(unittest.TestCase):
 
         with self.assertRaises(ValueError):
             pub_mod.build_pipeline_commands(
-                camera_cli=pathlib.Path("/usr/local/bin/headless-camera.py"),
-                mfc_cli=pathlib.Path("/usr/local/bin/headless-mfc-encode.py"),
+                camera_cli=pathlib.Path("/usr/local/bin/camera-ctl"),
+                mfc_cli=pathlib.Path("/usr/local/bin/mfc-encode"),
                 ffmpeg_bin="/usr/bin/ffmpeg",
                 camera_id="0.2",
                 width=1280,
@@ -846,7 +848,7 @@ class TestCameraMfcPublisher(unittest.TestCase):
 
                 def run_preflight(cam_bin: pathlib.Path, worker_bin: pathlib.Path, cli_args: list[str]):
                     pf = pathlib.Path(td) / "pf.sh"
-                    txt = preflight_tpl.replace("/usr/local/bin/headless-camera.py", str(cam_bin)).replace(
+                    txt = preflight_tpl.replace("/usr/local/bin/camera-ctl", str(cam_bin)).replace(
                         "/usr/local/lib/headless-camera/headless-camera-worker", str(worker_bin)
                     )
                     pf.write_text(txt, encoding="utf-8")
@@ -916,7 +918,7 @@ class TestCameraMfcPublisher(unittest.TestCase):
                 focus_tpl = (
                     setup_text[:focus_end]
                     .replace('SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"', f'SCRIPT_DIR="{REPO_ROOT / "examples" / "frigate"}"')
-                    .replace("/usr/local/bin/headless-camera.py", str(focus_cam))
+                    .replace("/usr/local/bin/camera-ctl", str(focus_cam))
                     .replace("/usr/local/lib/headless-camera/headless-camera-worker", str(new_worker))
                     + '\necho "FOCUS_OK validated=${FOCUS_VALIDATED}"\n'
                 )
@@ -1020,9 +1022,9 @@ class TestCameraMfcPublisher(unittest.TestCase):
                     .replace('SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"', f'SCRIPT_DIR="{REPO_ROOT / "examples" / "frigate"}"')
                     .replace('INSTALL_LIB="/usr/local/lib/headless-frigate"', f'INSTALL_LIB="{install_lib}"')
                     .replace('STATE_DIR="/var/lib/headless-frigate"', f'STATE_DIR="{state_dir}"')
-                    .replace("/usr/local/bin/headless-camera.py", str(busy_cam))
-                    .replace("/usr/local/bin/headless-tpu.py", str(pathlib.Path(td) / "tpu-stub"))
-                    .replace("/usr/local/bin/headless-mfc-encode.py", str(pathlib.Path(td) / "mfc-stub"))
+                    .replace("/usr/local/bin/camera-ctl", str(busy_cam))
+                    .replace("/usr/local/bin/tpu-ctl", str(pathlib.Path(td) / "tpu-stub"))
+                    .replace("/usr/local/bin/mfc-encode", str(pathlib.Path(td) / "mfc-stub"))
                     .replace("/usr/local/lib/headless-camera/headless-camera-worker", str(new_worker))
                     + "\necho REACHED_MUTATION\n"
                 )
@@ -1044,11 +1046,11 @@ class TestCameraMfcPublisher(unittest.TestCase):
                 # Active service must have been restored after rejecting the bad focus distance
                 self.assertTrue(lock_flag.exists())
                 svc_actions = svc_log.read_text(encoding="utf-8")
-                self.assertIn("stop headless-frigate-camera.service", svc_actions)
-                self.assertIn("start headless-frigate-camera.service", svc_actions)
+                self.assertIn("stop frigate-camera.service", svc_actions)
+                self.assertIn("start frigate-camera.service", svc_actions)
 
                 # Path 1: SIGTERM during the focus probe must wait for a slow-exiting native worker
-                # to finish BEFORE restarting headless-frigate-camera.service (strict ordering!)
+                # to finish BEFORE restarting frigate-camera.service (strict ordering!)
                 probe_started = pathlib.Path(td) / "probe_started"
                 order_log = pathlib.Path(td) / "order.log"
                 order_log.write_text("", encoding="utf-8")
@@ -1108,7 +1110,7 @@ class TestCameraMfcPublisher(unittest.TestCase):
                 self.assertNotEqual(proc_sig.returncode, 0)
                 self.assertNotIn("REACHED_MUTATION", out_sig)
                 self.assertTrue(lock_flag.exists(), f"service not restored on SIGTERM: {err_sig}")
-                self.assertIn("start headless-frigate-camera.service", svc_log.read_text(encoding="utf-8"))
+                self.assertIn("start frigate-camera.service", svc_log.read_text(encoding="utf-8"))
                 order_lines = [ln.strip() for ln in order_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
                 self.assertIn("WORKER_EXITED", order_lines, f"worker exit not recorded: {order_lines}")
                 self.assertIn("SERVICE_STARTED", order_lines, f"service start not recorded: {order_lines}")
@@ -1265,7 +1267,7 @@ class TestCameraMfcPublisher(unittest.TestCase):
                 self.assertEqual(cfg_file.read_text(encoding="utf-8"), orig_cfg)
                 self.assertFalse(install_lib.exists())
                 self.assertTrue(lock_flag.exists(), f"previously active service left offline after failed stop: {r_fail_stop.stderr}")
-                self.assertIn("start headless-frigate-camera.service", svc_log.read_text(encoding="utf-8"))
+                self.assertIn("start frigate-camera.service", svc_log.read_text(encoding="utf-8"))
 
         # Publisher must fail fast with exit code 2 without retrying when camera CLI exits with code 2
         call_count = [0]
@@ -1285,8 +1287,8 @@ class TestCameraMfcPublisher(unittest.TestCase):
 
         with self.assertRaises(ValueError):
             pub_mod.build_multi_pipeline_commands(
-                camera_cli=pathlib.Path("/usr/local/bin/headless-camera.py"),
-                mfc_cli=pathlib.Path("/usr/local/bin/headless-mfc-encode.py"),
+                camera_cli=pathlib.Path("/usr/local/bin/camera-ctl"),
+                mfc_cli=pathlib.Path("/usr/local/bin/mfc-encode"),
                 ffmpeg_bin="/usr/bin/ffmpeg",
                 streams_with_fds=[("0.2", 5, "rtsp://127.0.0.1:8554/pixel_wide")],
                 width=1280,

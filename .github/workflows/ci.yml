@@ -149,6 +149,12 @@ jobs:
           set -euo pipefail
 
           mapfile -t sh_files < <(git ls-files '*.sh')
+          while IFS= read -r overlay_script; do
+            first_line="$(head -n 1 "${overlay_script}" || true)"
+            if [[ "${first_line}" == *bash* ]]; then
+              sh_files+=("${overlay_script}")
+            fi
+          done < <(git ls-files 'rootfs/overlay/usr/local/bin/*' 'rootfs/overlay/usr/local/sbin/*')
           test "${#sh_files[@]}" -gt 0
           for f in "${sh_files[@]}"; do
             echo "bash -n ${f}"
@@ -172,6 +178,12 @@ jobs:
           set -euo pipefail
 
           mapfile -t py_files < <(git ls-files '*.py')
+          while IFS= read -r overlay_script; do
+            first_line="$(head -n 1 "${overlay_script}" || true)"
+            if [[ "${first_line}" == *python3* ]]; then
+              py_files+=("${overlay_script}")
+            fi
+          done < <(git ls-files 'rootfs/overlay/usr/local/bin/*' 'rootfs/overlay/usr/local/sbin/*')
           test "${#py_files[@]}" -gt 0
           python3 -m py_compile "${py_files[@]}"
 
@@ -834,8 +846,8 @@ jobs:
           SYS_LIST="$(tar --zstd -tf "${SYS_BUNDLE}")"
           grep -Fqx 'system-manifest.json' <<<"${SYS_LIST}"
           grep -Fqx 'SHA256SUMS.txt' <<<"${SYS_LIST}"
-          grep -Fqx 'payload/usr/local/sbin/headless-update.py' <<<"${SYS_LIST}"
-          grep -Fqx 'payload/usr/local/sbin/headless-brownout-guard.py' <<<"${SYS_LIST}"
+          grep -Fqx 'payload/usr/local/sbin/os-upgrade' <<<"${SYS_LIST}"
+          grep -Fqx 'payload/usr/local/sbin/brownout-guard' <<<"${SYS_LIST}"
 
           echo "--- Running e2fsck -fn ---"
           e2fsck -fn "${RAW_IMG}"
@@ -857,27 +869,34 @@ jobs:
 
           echo "--- Checking hardware acceleration, radio, sensor, and compute tools ---"
           for tool_path in \
-            /usr/local/bin/headless-audio.py \
-            /usr/local/bin/headless-bt.py \
-            /usr/local/bin/headless-buttons.py \
-            /usr/local/bin/headless-camera.py \
-            /usr/local/bin/headless-gnss.py \
-            /usr/local/bin/headless-gpu.py \
-            /usr/local/bin/headless-haptics.py \
-            /usr/local/bin/headless-hw-status.py \
-            /usr/local/bin/headless-jpeg.py \
-            /usr/local/bin/headless-mfc-decode.py \
-            /usr/local/bin/headless-mfc-encode.py \
-            /usr/local/bin/headless-nfc.py \
-            /usr/local/bin/headless-sensors.py \
-            /usr/local/bin/headless-tof.py \
-            /usr/local/bin/headless-torch.py \
-            /usr/local/bin/headless-tpu.py \
-            /usr/local/bin/headless-uwb.py \
-            /usr/local/bin/headless-wireless-power.py \
-            /usr/local/sbin/headless-cloud-init.py \
-            /usr/local/sbin/headless-brownout-guard.py \
-            /usr/local/sbin/headless-update.py \
+            /usr/local/bin/audio-ctl \
+            /usr/local/bin/bt-ctl \
+            /usr/local/bin/camera-ctl \
+            /usr/local/bin/flashlight \
+            /usr/local/bin/gnss-ctl \
+            /usr/local/bin/gpu-ctl \
+            /usr/local/bin/haptics-ctl \
+            /usr/local/bin/hw-buttons \
+            /usr/local/bin/hw-jpeg \
+            /usr/local/bin/hw-status \
+            /usr/local/bin/mfc-decode \
+            /usr/local/bin/mfc-encode \
+            /usr/local/bin/nfc-ctl \
+            /usr/local/bin/sensors-ctl \
+            /usr/local/bin/tof-range \
+            /usr/local/bin/tpu-ctl \
+            /usr/local/bin/uwb-ctl \
+            /usr/local/bin/wireless-power \
+            /usr/local/sbin/brownout-guard \
+            /usr/local/sbin/charge-limit \
+            /usr/local/sbin/cloud-init-lite \
+            /usr/local/sbin/display-off \
+            /usr/local/sbin/firstboot-setup \
+            /usr/local/sbin/mark-boot-ok \
+            /usr/local/sbin/mount-vendor \
+            /usr/local/sbin/os-upgrade \
+            /usr/local/sbin/power-metrics \
+            /usr/local/sbin/usb-role \
             /usr/local/lib/headless-camera/headless-camera-worker \
             /usr/local/lib/headless-camera/shim/usf_spectral_api.so \
             /usr/local/lib/headless-camera/shim/libheadless_catpipe_shim.so \
@@ -898,21 +917,18 @@ jobs:
           CLOUD_INIT_LINK_STAT="$(debugfs -R 'stat /usr/local/bin/cloud-init' "${RAW_IMG}")"
           echo "/usr/local/bin/cloud-init: $(grep -E 'Type:|Fast link dest:' <<<"${CLOUD_INIT_LINK_STAT}" | tr '\n' ' ')"
           grep -Eq 'Type:[[:space:]]+symlink' <<<"${CLOUD_INIT_LINK_STAT}"
-          grep -Fq '/usr/local/sbin/headless-cloud-init.py' <<<"${CLOUD_INIT_LINK_STAT}"
-          for link_spec in \
-            "/usr/local/sbin/headless-update:/usr/local/sbin/headless-update.py" \
-            "/usr/local/sbin/headless-brownout-guard:/usr/local/sbin/headless-brownout-guard.py"; do
-            link_path="${link_spec%%:*}"
-            link_want="${link_spec#*:}"
-            LINK_STAT="$(debugfs -R "stat ${link_path}" "${RAW_IMG}")"
-            echo "${link_path}: $(grep -E 'Type:|Fast link dest:' <<<"${LINK_STAT}" | tr '\n' ' ')"
-            grep -Eq 'Type:[[:space:]]+symlink' <<<"${LINK_STAT}"
-            grep -Fq "${link_want}" <<<"${LINK_STAT}"
-          done
+          grep -Fq '/usr/local/sbin/cloud-init-lite' <<<"${CLOUD_INIT_LINK_STAT}"
           for cfg_path in \
             /etc/systemd/system/cloud-init-main.service.d/10-headless-eisdir.conf \
             /etc/systemd/system/cloud-init-hotplugd.service.d/10-headless-eisdir.conf \
-            /etc/systemd/system/headless-brownout-guard.service \
+            /etc/systemd/system/brownout-guard.service \
+            /etc/systemd/system/bt-init.service \
+            /etc/systemd/system/charge-limit.service \
+            /etc/systemd/system/display-off@.service \
+            /etc/systemd/system/firstboot-setup.service \
+            /etc/systemd/system/mark-boot-ok.service \
+            /etc/systemd/system/mount-vendor.service \
+            /etc/systemd/system/usb-role.service \
             /var/lib/headless-phone/installed-system-manifest.json; do
             CFG_STAT="$(debugfs -R "stat ${cfg_path}" "${RAW_IMG}")"
             echo "${cfg_path}: $(grep -E 'Type:|Mode:' <<<"${CFG_STAT}" | tr '\n' ' ')"

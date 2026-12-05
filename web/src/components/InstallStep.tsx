@@ -252,10 +252,19 @@ export function InstallStep(props: Props) {
         const maxLogical = pf.partitionSizes.userdata
           ? Math.min(pf.partitionSizes.userdata, 4 * 1024 * 1024 * 1024)
           : 4 * 1024 * 1024 * 1024;
-        const seedFiles = config.customize ? buildNoCloudSeed(config, { frigateSupported: true, maskSecrets: false }) : undefined;
+        const seedFiles = config.customize
+          ? buildNoCloudSeed(config, {
+              frigateSupported: true,
+              selectedReleaseTag: imageSelection.mode === "release" ? selectedRelease?.tag ?? null : null,
+              maskSecrets: false,
+            })
+          : undefined;
         const requireFrigateCaps =
           config.customize && config.frigate.enabled
-            ? { internalCamera: config.frigate.cameraMode === "internal" }
+            ? {
+                internalCamera: config.frigate.cameraMode === "internal",
+                pinnedRef: config.frigate.pinnedRef.trim(),
+              }
             : undefined;
 
         if (imageSelection.mode === "release" && devBundle?.rootfs) {
@@ -766,7 +775,7 @@ function Completion({ device, config, outcome, onReset }: Props & { outcome: Fla
           <li>Hold Volume Down while it restarts to get back to Fastboot Mode.</li>
           {config.customize && config.frigate.enabled && seeded && (
             <li>
-              Frigate installs in the background after SSH is up: <code>tail -f /var/log/headless-frigate-bootstrap.log</code>
+              Frigate installs in the background after SSH is up: <code>tail -f /var/log/frigate-bootstrap.log</code>
             </li>
           )}
         </ul>

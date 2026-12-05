@@ -36,9 +36,10 @@ interface Props {
   onChange: (next: HeadlessConfig) => void;
   validation: ConfigValidationResult;
   frigateBlockedTag: string | null;
+  selectedReleaseTag?: string | null;
 }
 
-export function FirstBootSettings({ device, config, onChange, validation, frigateBlockedTag }: Props) {
+export function FirstBootSettings({ device, config, onChange, validation, frigateBlockedTag, selectedReleaseTag }: Props) {
   const set = <K extends keyof HeadlessConfig>(key: K, value: HeadlessConfig[K]) => onChange({ ...config, [key]: value });
   const setFrigate = (patch: Partial<HeadlessConfig["frigate"]>) =>
     onChange({ ...config, frigate: { ...config.frigate, ...patch } });
@@ -398,12 +399,16 @@ export function FirstBootSettings({ device, config, onChange, validation, frigat
                       </select>
                     </Field>
                   )}
-                  <Field id="cfg-frig-ref" label="Pinned tag or commit">
+                  <Field
+                    id="cfg-frig-ref"
+                    label="Pinned tag or commit"
+                    hint="Must match the selected rootfs release series (v0.2.x vs v0.3.0+)."
+                  >
                     <input
                       id="cfg-frig-ref"
                       className="input font-mono"
                       spellCheck={false}
-                      placeholder="v0.2.0"
+                      placeholder={selectedReleaseTag || "v0.3.0"}
                       value={config.frigate.pinnedRef}
                       onChange={(e) => setFrigate({ pinnedRef: e.target.value })}
                     />

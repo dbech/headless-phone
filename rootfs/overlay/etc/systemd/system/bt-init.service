@@ -1,0 +1,14 @@
+[Unit]
+Description=Attach Pixel 6 / 6 Pro Broadcom BCM4389 Bluetooth 5.2 controller (hci0)
+After=mount-vendor.service
+Requires=mount-vendor.service
+Conflicts=headless-bt.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /usr/local/bin/bt-ctl attach
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

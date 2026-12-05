@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import errno
+import importlib.machinery
 import importlib.util
 import io
 import os
@@ -16,12 +17,13 @@ from contextlib import redirect_stderr
 from unittest import mock
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
-CLOUD_INIT_SHIM_PATH = REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / "sbin" / "headless-cloud-init.py"
+CLOUD_INIT_SHIM_PATH = REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / "sbin" / "cloud-init-lite"
 ROOTFS_BUILD_PATH = REPO_ROOT / "rootfs" / "build.sh"
 
 
 def _load_module(name: str, path: pathlib.Path) -> types.ModuleType:
-    spec = importlib.util.spec_from_file_location(name, path)
+    loader = importlib.machinery.SourceFileLoader(name, str(path))
+    spec = importlib.util.spec_from_file_location(name, path, loader=loader)
     assert spec and spec.loader
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
@@ -442,16 +444,27 @@ class TestCloudInitFirstBootPackaging(unittest.TestCase):
 
         main_txt = main_dropin.read_text(encoding="utf-8")
         self.assertIn("ExecStart=\n", main_txt)
-        self.assertIn("ExecStart=/usr/bin/python3 /usr/local/sbin/headless-cloud-init.py --all-stages", main_txt)
+        self.assertIn("ExecStart=/usr/bin/python3 /usr/local/sbin/cloud-init-lite --all-stages", main_txt)
 
         hotplug_txt = hotplug_dropin.read_text(encoding="utf-8")
         self.assertIn("ExecStart=\n", hotplug_txt)
         self.assertIn("read args <&3", hotplug_txt)
-        self.assertIn("/usr/local/sbin/headless-cloud-init.py devel hotplug-hook $args", hotplug_txt)
+        self.assertIn("/usr/local/sbin/cloud-init-lite devel hotplug-hook $args", hotplug_txt)
 
         build_txt = ROOTFS_BUILD_PATH.read_text(encoding="utf-8")
-        self.assertIn("/usr/local/sbin/headless-cloud-init.py", build_txt)
-        self.assertIn("ln -sf /usr/local/sbin/headless-cloud-init.py", build_txt)
+        self.assertIn("/usr/local/sbin/cloud-init-lite", build_txt)
+        self.assertIn("ln -sf /usr/local/sbin/cloud-init-lite", build_txt)
+
+    def test_gitattributes_pins_lf_for_extensionless_overlay_scripts(self) -> None:
+        gitattr = (REPO_ROOT / ".gitattributes").read_text(encoding="utf-8")
+        self.assertIn("rootfs/overlay/usr/local/bin/* text eol=lf", gitattr)
+        self.assertIn("rootfs/overlay/usr/local/sbin/* text eol=lf", gitattr)
+        for sub in ("bin", "sbin"):
+            d = REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / sub
+            scripts = sorted(p for p in d.iterdir() if p.is_file())
+            self.assertGreater(len(scripts), 0)
+            for script in scripts:
+                self.assertNotIn(b"\r", script.read_bytes(), f"{script} must use Unix LF line endings")
 
 
 if __name__ == "__main__":

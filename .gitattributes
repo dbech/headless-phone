@@ -18,3 +18,5 @@
 Dockerfile text eol=lf
 initramfs/init text eol=lf
 LICENSE text eol=lf
+rootfs/overlay/usr/local/bin/* text eol=lf
+rootfs/overlay/usr/local/sbin/* text eol=lf

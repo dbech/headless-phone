@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Unit tests for rootfs/overlay/usr/local/sbin/headless-mark-boot-ok.py."""
+"""Unit tests for rootfs/overlay/usr/local/sbin/mark-boot-ok."""
 
 from __future__ import annotations
 
+import importlib.machinery
 import importlib.util
 import json
 import os
@@ -14,10 +15,11 @@ import unittest
 from unittest import mock
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
-SCRIPT_PATH = REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / "sbin" / "headless-mark-boot-ok.py"
+SCRIPT_PATH = REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / "sbin" / "mark-boot-ok"
 
 if os.name == "posix":
-    _spec = importlib.util.spec_from_file_location("headless_mark_boot_ok", SCRIPT_PATH)
+    _loader = importlib.machinery.SourceFileLoader("headless_mark_boot_ok", str(SCRIPT_PATH))
+    _spec = importlib.util.spec_from_file_location("headless_mark_boot_ok", SCRIPT_PATH, loader=_loader)
     assert _spec and _spec.loader
     hmb = importlib.util.module_from_spec(_spec)
     _spec.loader.exec_module(hmb)
@@ -94,7 +96,7 @@ ADDR_USER_BRIDGE_READY = [
 ]
 
 
-@unittest.skipIf(os.name != "posix", "headless-mark-boot-ok.py requires POSIX fcntl")
+@unittest.skipIf(os.name != "posix", "mark-boot-ok requires POSIX fcntl")
 class TestHeadlessMarkBootOk(unittest.TestCase):
     def test_slot_suffix_requires_exact_match_and_agreement(self) -> None:
         with tempfile.TemporaryDirectory() as td:

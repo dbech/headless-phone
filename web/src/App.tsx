@@ -101,8 +101,9 @@ export function App() {
       validateHeadlessConfig(config, {
         allowedCameraIds: selectedDevice.cameras.map((c) => c.id),
         frigateSupported: !frigateBlockedTag,
+        selectedReleaseTag,
       }),
-    [config, selectedDevice.cameras, frigateBlockedTag]
+    [config, selectedDevice.cameras, frigateBlockedTag, selectedReleaseTag]
   );
 
   const configureBlocker =
@@ -284,6 +285,7 @@ export function App() {
               onConfigChange={handleConfigChange}
               validation={validation}
               frigateBlockedTag={frigateBlockedTag}
+              selectedReleaseTag={selectedReleaseTag}
               blocker={configureBlocker}
               onOpenCliExport={() => setCliExportOpen(true)}
               onContinue={() => goToStep(1)}
@@ -365,6 +367,7 @@ export function App() {
         includeVbmeta={imageSelection.vbmeta.mode !== "skip"}
         targetSlot={targetSlot}
         frigateSupported={!frigateBlockedTag}
+        selectedReleaseTag={selectedReleaseTag}
       />
     </div>
   );

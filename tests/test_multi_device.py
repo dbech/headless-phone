@@ -6,6 +6,7 @@ device-aware hw-status."""
 from __future__ import annotations
 
 import gzip
+import importlib.machinery
 import importlib.util
 import io
 import json
@@ -30,17 +31,19 @@ if str(TOOLS_DIR) not in sys.path:
 import flash as flash_mod  # noqa: E402
 import triage as triage_mod  # noqa: E402
 
-HW_STATUS_PATH = REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / "bin" / "headless-hw-status.py"
-_hw_spec = importlib.util.spec_from_file_location("headless_hw_status_multi", HW_STATUS_PATH)
+HW_STATUS_PATH = REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / "bin" / "hw-status"
+_hw_loader = importlib.machinery.SourceFileLoader("headless_hw_status_multi", str(HW_STATUS_PATH))
+_hw_spec = importlib.util.spec_from_file_location("headless_hw_status_multi", HW_STATUS_PATH, loader=_hw_loader)
 assert _hw_spec and _hw_spec.loader
 hw_status_mod = importlib.util.module_from_spec(_hw_spec)
 _hw_spec.loader.exec_module(hw_status_mod)
 
-CHARGE_LIMIT_SH = REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / "sbin" / "headless-charge-limit.sh"
-MARK_BOOT_OK_PATH = REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / "sbin" / "headless-mark-boot-ok.py"
+CHARGE_LIMIT_SH = REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / "sbin" / "charge-limit"
+MARK_BOOT_OK_PATH = REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / "sbin" / "mark-boot-ok"
 
 if os.name == "posix":
-    _hmb_spec = importlib.util.spec_from_file_location("headless_mark_boot_ok_multi", MARK_BOOT_OK_PATH)
+    _hmb_loader = importlib.machinery.SourceFileLoader("headless_mark_boot_ok_multi", str(MARK_BOOT_OK_PATH))
+    _hmb_spec = importlib.util.spec_from_file_location("headless_mark_boot_ok_multi", MARK_BOOT_OK_PATH, loader=_hmb_loader)
     assert _hmb_spec and _hmb_spec.loader
     hmb_mod = importlib.util.module_from_spec(_hmb_spec)
     _hmb_spec.loader.exec_module(hmb_mod)

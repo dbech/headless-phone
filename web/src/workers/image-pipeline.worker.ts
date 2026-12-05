@@ -7,6 +7,7 @@
  */
 
 import { StreamingTarExtractor } from "../archive/tar";
+import { expectedFrigateCliLayoutForRef } from "../config/schema";
 import { assertSha256Match, parseSha256Sums, sha256Hex, StreamingSha256 } from "../crypto/sha256";
 import { assertBootBundleDeviceMatch } from "../fastboot/guardrails";
 import {
@@ -415,12 +416,32 @@ async function handlePrepareUserdata(
     const capabilities = ext4.probeCapabilities(store);
 
     if (req.requireFrigateCaps) {
+      if (capabilities.cliLayout === "mixed") {
+        throw new Error(
+          "Selected rootfs image mixes legacy headless-*.py tools and renamed CLI tools; refusing Frigate bootstrap."
+        );
+      }
       const ok = req.requireFrigateCaps.internalCamera
         ? capabilities.supportsFrigateInternalCamera
         : capabilities.supportsFrigateExternalOnly;
       if (!ok) {
         throw new Error(
-          "Selected rootfs image does not include headless-tpu.py, headless-mfc-encode.py, headless-camera.py, and Docker Compose required for the Frigate NVR example preset."
+          "Selected rootfs image does not include tpu-ctl, mfc-encode, camera-ctl (or a matching legacy v0.2.x set), and Docker Compose required for the Frigate NVR example preset."
+        );
+      }
+      const pinnedRef = req.requireFrigateCaps.pinnedRef?.trim() ?? "";
+      const expectedLayout = pinnedRef ? expectedFrigateCliLayoutForRef(pinnedRef) : null;
+      if (expectedLayout && capabilities.cliLayout !== expectedLayout) {
+        const pinDesc =
+          expectedLayout === "legacy"
+            ? "legacy v0.2.x CLIs (headless-tpu.py / headless-mfc-encode.py / headless-camera.py)"
+            : "v0.3.0+ descriptive CLIs (tpu-ctl / mfc-encode / camera-ctl)";
+        const imgDesc =
+          capabilities.cliLayout === "legacy"
+            ? "legacy v0.2.x CLIs (headless-*.py)"
+            : "v0.3.0+ descriptive CLIs (tpu-ctl / mfc-encode / camera-ctl)";
+        throw new Error(
+          `Incompatible Frigate pin '${pinnedRef}': archive expects ${pinDesc}, but the selected rootfs image contains ${imgDesc}. Pin a release tag or commit matching this rootfs image.`
         );
       }
     }

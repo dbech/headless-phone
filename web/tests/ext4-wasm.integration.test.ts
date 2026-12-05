@@ -221,13 +221,10 @@ describe("WASM zstd-stream.wasm & ext4-seed.wasm real-world integration", () => 
       expect(() => ext4.injectNoCloudSeed(dirtyStore, seed2)).toThrow();
       dirtyStore.close();
 
-      // 5. Capability probe on full Frigate-capable rootfs
-      fs.writeFileSync(path.join(treeDir, "usr", "local", "bin", "headless-tpu.py"), "#!/usr/bin/env python3\n");
-      fs.writeFileSync(
-        path.join(treeDir, "usr", "local", "bin", "headless-mfc-encode.py"),
-        "#!/usr/bin/env python3\n"
-      );
-      fs.writeFileSync(path.join(treeDir, "usr", "local", "bin", "headless-camera.py"), "#!/usr/bin/env python3\n");
+      // 5. Capability probe on full Frigate-capable rootfs (current descriptive CLI names)
+      fs.writeFileSync(path.join(treeDir, "usr", "local", "bin", "tpu-ctl"), "#!/usr/bin/env python3\n");
+      fs.writeFileSync(path.join(treeDir, "usr", "local", "bin", "mfc-encode"), "#!/usr/bin/env python3\n");
+      fs.writeFileSync(path.join(treeDir, "usr", "local", "bin", "camera-ctl"), "#!/usr/bin/env python3\n");
       fs.writeFileSync(path.join(treeDir, "usr", "bin", "docker"), "bin");
       fs.writeFileSync(path.join(treeDir, "usr", "libexec", "docker", "cli-plugins", "docker-compose"), "bin");
 
@@ -252,8 +249,70 @@ describe("WASM zstd-stream.wasm & ext4-seed.wasm real-world integration", () => 
       expect(capsAfter.hasCamera).toBe(true);
       expect(capsAfter.hasDocker).toBe(true);
       expect(capsAfter.hasDockerCompose).toBe(true);
+      expect(capsAfter.cliLayout).toBe("descriptive");
       expect(capsAfter.supportsFrigateExternalOnly).toBe(true);
       expect(capsAfter.supportsFrigateInternalCamera).toBe(true);
+
+      // 5b. Capability probe also recognizes legacy v0.2.0 rootfs CLI names and reports cliLayout="legacy"
+      const legacyTree = path.join(tmpDir, "legacy-tree");
+      fs.mkdirSync(path.join(legacyTree, "usr", "local", "bin"), { recursive: true });
+      fs.mkdirSync(path.join(legacyTree, "usr", "bin"), { recursive: true });
+      fs.mkdirSync(path.join(legacyTree, "usr", "libexec", "docker", "cli-plugins"), { recursive: true });
+      fs.writeFileSync(path.join(legacyTree, "usr", "local", "bin", "headless-tpu.py"), "#!/usr/bin/env python3\n");
+      fs.writeFileSync(path.join(legacyTree, "usr", "local", "bin", "headless-mfc-encode.py"), "#!/usr/bin/env python3\n");
+      fs.writeFileSync(path.join(legacyTree, "usr", "local", "bin", "headless-camera.py"), "#!/usr/bin/env python3\n");
+      fs.writeFileSync(path.join(legacyTree, "usr", "bin", "docker"), "bin");
+      fs.writeFileSync(path.join(legacyTree, "usr", "libexec", "docker", "cli-plugins", "docker-compose"), "bin");
+
+      const legacyImg = path.join(tmpDir, "rootfs-legacy.ext4");
+      fs.writeFileSync(legacyImg, "");
+      fs.truncateSync(legacyImg, 16 * 1024 * 1024);
+      const mkfsLegacy = runLinuxTool("mkfs.ext4", [
+        "-q",
+        "-F",
+        "-b",
+        "4096",
+        "-d",
+        toToolPath(legacyTree),
+        toToolPath(legacyImg),
+      ]);
+      expect(mkfsLegacy.status).toBe(0);
+      const legacyBytes = fs.readFileSync(legacyImg);
+      const legacyStore = ingestRawExt4Chunks(legacyBytes.byteLength, new MemoryBackingStore(), [legacyBytes]);
+      const capsLegacy = ext4.probeCapabilities(legacyStore);
+      expect(capsLegacy.cliLayout).toBe("legacy");
+      expect(capsLegacy.supportsFrigateInternalCamera).toBe(true);
+      legacyStore.close();
+
+      // 5c. Mixed CLI layouts (partial old + new tools) are flagged as "mixed" and rejected
+      const mixedTree = path.join(tmpDir, "mixed-tree");
+      fs.mkdirSync(path.join(mixedTree, "usr", "local", "bin"), { recursive: true });
+      fs.mkdirSync(path.join(mixedTree, "usr", "bin"), { recursive: true });
+      fs.mkdirSync(path.join(mixedTree, "usr", "libexec", "docker", "cli-plugins"), { recursive: true });
+      fs.writeFileSync(path.join(mixedTree, "usr", "local", "bin", "tpu-ctl"), "#!/usr/bin/env python3\n");
+      fs.writeFileSync(path.join(mixedTree, "usr", "local", "bin", "headless-mfc-encode.py"), "#!/usr/bin/env python3\n");
+      fs.writeFileSync(path.join(mixedTree, "usr", "bin", "docker"), "bin");
+      fs.writeFileSync(path.join(mixedTree, "usr", "libexec", "docker", "cli-plugins", "docker-compose"), "bin");
+      const mixedImg = path.join(tmpDir, "rootfs-mixed.ext4");
+      fs.writeFileSync(mixedImg, "");
+      fs.truncateSync(mixedImg, 16 * 1024 * 1024);
+      const mkfsMixed = runLinuxTool("mkfs.ext4", [
+        "-q",
+        "-F",
+        "-b",
+        "4096",
+        "-d",
+        toToolPath(mixedTree),
+        toToolPath(mixedImg),
+      ]);
+      expect(mkfsMixed.status).toBe(0);
+      const mixedBytes = fs.readFileSync(mixedImg);
+      const mixedStore = ingestRawExt4Chunks(mixedBytes.byteLength, new MemoryBackingStore(), [mixedBytes]);
+      const capsMixed = ext4.probeCapabilities(mixedStore);
+      expect(capsMixed.cliLayout).toBe("mixed");
+      expect(capsMixed.supportsFrigateExternalOnly).toBe(false);
+      expect(capsMixed.supportsFrigateInternalCamera).toBe(false);
+      mixedStore.close();
 
       // 6. Full filesystem (ENOSPC) returns structured error without crashing WASM
       const tinyImg = path.join(tmpDir, "tiny.ext4");

@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Unit tests for rootfs/overlay/usr/local/bin/headless-tpu.py."""
+"""Unit tests for rootfs/overlay/usr/local/bin/tpu-ctl."""
 
 from __future__ import annotations
 
 import base64
 import contextlib
+import importlib.machinery
 import importlib.util
 import io
 import json
@@ -18,9 +19,10 @@ import unittest
 from unittest import mock
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
-SCRIPT_PATH = REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / "bin" / "headless-tpu.py"
+SCRIPT_PATH = REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / "bin" / "tpu-ctl"
 
-_spec = importlib.util.spec_from_file_location("headless_tpu", SCRIPT_PATH)
+_loader = importlib.machinery.SourceFileLoader("headless_tpu", str(SCRIPT_PATH))
+_spec = importlib.util.spec_from_file_location("headless_tpu", SCRIPT_PATH, loader=_loader)
 assert _spec and _spec.loader
 tpu = importlib.util.module_from_spec(_spec)
 sys.modules[_spec.name] = tpu

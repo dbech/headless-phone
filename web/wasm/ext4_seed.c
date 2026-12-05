@@ -715,13 +715,33 @@ static errcode_t verify_seed_file(
 
 /*
  * Probe the ext4 rootfs image read-only for optional accelerator & Docker capabilities.
+ * Accepts both current descriptive CLI names (tpu-ctl, mfc-encode, camera-ctl) and
+ * legacy v0.2.0 names (headless-tpu.py, headless-mfc-encode.py, headless-camera.py),
+ * and reports per-era presence bits so callers can reject mismatched archive pins.
  * Bitmask return (>= 0 on success, < 0 on error):
- *   bit 0 (1): /usr/local/bin/headless-tpu.py exists (regular file)
- *   bit 1 (2): /usr/local/bin/headless-mfc-encode.py exists
- *   bit 2 (4): /usr/local/bin/headless-camera.py exists
- *   bit 3 (8): /usr/libexec/docker/cli-plugins/docker-compose exists
- *   bit 4 (16): /usr/bin/docker exists
+ *   bit 0  (1):    TPU CLI present (tpu-ctl OR headless-tpu.py)
+ *   bit 1  (2):    MFC encode CLI present (mfc-encode OR headless-mfc-encode.py)
+ *   bit 2  (4):    Camera CLI present (camera-ctl OR headless-camera.py)
+ *   bit 3  (8):    /usr/libexec/docker/cli-plugins/docker-compose exists
+ *   bit 4  (16):   /usr/bin/docker exists
+ *   bit 5  (32):   /usr/local/bin/tpu-ctl exists (descriptive layout)
+ *   bit 6  (64):   /usr/local/bin/mfc-encode exists (descriptive layout)
+ *   bit 7  (128):  /usr/local/bin/camera-ctl exists (descriptive layout)
+ *   bit 8  (256):  /usr/local/bin/headless-tpu.py exists (legacy v0.2.x layout)
+ *   bit 9  (512):  /usr/local/bin/headless-mfc-encode.py exists (legacy v0.2.x layout)
+ *   bit 10 (1024): /usr/local/bin/headless-camera.py exists (legacy v0.2.x layout)
  */
+static int probe_regular_file(ext2_filsys fs, const char *path) {
+    ext2_ino_t ino = 0;
+    if (ext2fs_namei(fs, EXT2_ROOT_INO, EXT2_ROOT_INO, path, &ino) == 0) {
+        struct ext2_inode inode;
+        if (ext2fs_read_inode(fs, ino, &inode) == 0 && LINUX_S_ISREG(inode.i_mode)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 int32_t headless_probe_rootfs_capabilities(void) {
     clear_err();
     initialize_ext2_error_table();
@@ -733,24 +753,25 @@ int32_t headless_probe_rootfs_capabilities(void) {
         return -1;
     }
 
-    static const char *const paths[5] = {
-        "/usr/local/bin/headless-tpu.py",
-        "/usr/local/bin/headless-mfc-encode.py",
-        "/usr/local/bin/headless-camera.py",
-        "/usr/libexec/docker/cli-plugins/docker-compose",
-        "/usr/bin/docker",
-    };
-
     int32_t mask = 0;
-    for (int i = 0; i < 5; i++) {
-        ext2_ino_t ino = 0;
-        if (ext2fs_namei(fs, EXT2_ROOT_INO, EXT2_ROOT_INO, paths[i], &ino) == 0) {
-            struct ext2_inode inode;
-            if (ext2fs_read_inode(fs, ino, &inode) == 0 && LINUX_S_ISREG(inode.i_mode)) {
-                mask |= (1 << i);
-            }
-        }
-    }
+    int tpu_new = probe_regular_file(fs, "/usr/local/bin/tpu-ctl");
+    int mfc_new = probe_regular_file(fs, "/usr/local/bin/mfc-encode");
+    int cam_new = probe_regular_file(fs, "/usr/local/bin/camera-ctl");
+    int tpu_old = probe_regular_file(fs, "/usr/local/bin/headless-tpu.py");
+    int mfc_old = probe_regular_file(fs, "/usr/local/bin/headless-mfc-encode.py");
+    int cam_old = probe_regular_file(fs, "/usr/local/bin/headless-camera.py");
+
+    if (tpu_new || tpu_old) mask |= (1 << 0);
+    if (mfc_new || mfc_old) mask |= (1 << 1);
+    if (cam_new || cam_old) mask |= (1 << 2);
+    if (probe_regular_file(fs, "/usr/libexec/docker/cli-plugins/docker-compose")) mask |= (1 << 3);
+    if (probe_regular_file(fs, "/usr/bin/docker")) mask |= (1 << 4);
+    if (tpu_new) mask |= (1 << 5);
+    if (mfc_new) mask |= (1 << 6);
+    if (cam_new) mask |= (1 << 7);
+    if (tpu_old) mask |= (1 << 8);
+    if (mfc_old) mask |= (1 << 9);
+    if (cam_old) mask |= (1 << 10);
 
     ext2fs_close_free(&fs);
     return mask;

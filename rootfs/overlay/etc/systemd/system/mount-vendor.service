@@ -1,0 +1,14 @@
+[Unit]
+Description=Mount stock Android vendor partition read-only at /vendor and load Wi-Fi firmware driver
+DefaultDependencies=no
+After=local-fs.target systemd-udevd.service
+Before=sysinit.target network-pre.target cloud-init-local.service
+
+[Service]
+Type=oneshot
+TimeoutStartSec=30
+ExecStart=/usr/bin/python3 /usr/local/sbin/mount-vendor
+RemainAfterExit=yes
+
+[Install]
+WantedBy=sysinit.target

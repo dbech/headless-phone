@@ -2,8 +2,8 @@
 """Supervises Pixel 6 / 6 Pro internal camera(s) -> Exynos MFC H.264 -> RTSP publish.
 
 Pipes live NV12 frames from 1 or 2 concurrent internal phone cameras via a single
-`headless-camera.py` CameraProvider process into dedicated zero-copy DMA-BUF
-hardware H.264 encoders (`headless-mfc-encode.py` on `/dev/video7`), then remuxes
+`camera-ctl` CameraProvider process into dedicated zero-copy DMA-BUF
+hardware H.264 encoders (`mfc-encode` on `/dev/video7`), then remuxes
 (`-c:v copy`, zero CPU re-encoding) via `ffmpeg` into Frigate's built-in `go2rtc`
 RTSP server (`rtsp://127.0.0.1:8554/<stream>`).
 
@@ -42,8 +42,8 @@ import urllib.parse
 from typing import Any
 
 
-DEFAULT_CAMERA_CLI = pathlib.Path("/usr/local/bin/headless-camera.py")
-DEFAULT_MFC_CLI = pathlib.Path("/usr/local/bin/headless-mfc-encode.py")
+DEFAULT_CAMERA_CLI = pathlib.Path("/usr/local/bin/camera-ctl")
+DEFAULT_MFC_CLI = pathlib.Path("/usr/local/bin/mfc-encode")
 DEFAULT_RTSP_URL = "rtsp://127.0.0.1:8554/pixel_cam"
 MAX_CONCURRENT_STREAMS = 2
 _CAM_SPEC_RE = re.compile(r"^(0|[1-9][0-9]*)(?:\.(0|[1-9][0-9]*))?$")

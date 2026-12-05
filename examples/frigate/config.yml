@@ -27,7 +27,7 @@ model:
 
 go2rtc:
   streams:
-    # Populated via loopback RTSP publish by headless-frigate-camera.service.
+    # Populated via loopback RTSP publish by frigate-camera.service.
     pixel_ultrawide: ""  # headless-frigate-camera sensor 0.3
     pixel_telephoto: ""  # headless-frigate-camera sensor 0.4
 

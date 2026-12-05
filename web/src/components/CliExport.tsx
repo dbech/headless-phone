@@ -24,11 +24,22 @@ interface Props {
   includeVbmeta: boolean;
   targetSlot: SlotName;
   frigateSupported: boolean;
+  selectedReleaseTag?: string | null;
 }
 
 const SEED_FILES = ["meta-data", "user-data", "network-config"] as const;
 
-export function CliExportDialog({ open, onClose, device, config, bootOnly, includeVbmeta, targetSlot, frigateSupported }: Props) {
+export function CliExportDialog({
+  open,
+  onClose,
+  device,
+  config,
+  bootOnly,
+  includeVbmeta,
+  targetSlot,
+  frigateSupported,
+  selectedReleaseTag,
+}: Props) {
   const ref = useRef<HTMLDialogElement | null>(null);
   const [revealSecrets, setRevealSecrets] = useState(false);
 
@@ -42,8 +53,12 @@ export function CliExportDialog({ open, onClose, device, config, bootOnly, inclu
   const customize = config.customize && !bootOnly;
   const validation = useMemo(
     () =>
-      validateHeadlessConfig(config, { allowedCameraIds: device.cameras.map((c) => c.id), frigateSupported }),
-    [config, device.cameras, frigateSupported]
+      validateHeadlessConfig(config, {
+        allowedCameraIds: device.cameras.map((c) => c.id),
+        frigateSupported,
+        selectedReleaseTag,
+      }),
+    [config, device.cameras, frigateSupported, selectedReleaseTag]
   );
 
   const seed = useMemo(() => {
@@ -52,12 +67,13 @@ export function CliExportDialog({ open, onClose, device, config, bootOnly, inclu
       return buildNoCloudSeed(config, {
         instanceId: "headless-preview0000",
         frigateSupported,
+        selectedReleaseTag,
         maskSecrets: !revealSecrets,
       });
     } catch {
       return null;
     }
-  }, [open, customize, validation.valid, config, frigateSupported, revealSecrets]);
+  }, [open, customize, validation.valid, config, frigateSupported, selectedReleaseTag, revealSecrets]);
 
   const nodeYaml = useMemo(
     () => (open && customize ? buildFlashPyNodeYaml(config, { maskSecrets: !revealSecrets }) : null),

@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Unit tests for rootfs/overlay/usr/local/sbin/headless-power-metrics.py."""
+"""Unit tests for rootfs/overlay/usr/local/sbin/power-metrics."""
 
 from __future__ import annotations
 
 import contextlib
+import importlib.machinery
 import importlib.util
 import io
 import os
@@ -13,9 +14,10 @@ import unittest
 from unittest import mock
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
-SCRIPT_PATH = REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / "sbin" / "headless-power-metrics.py"
+SCRIPT_PATH = REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / "sbin" / "power-metrics"
 
-_spec = importlib.util.spec_from_file_location("headless_power_metrics", SCRIPT_PATH)
+_loader = importlib.machinery.SourceFileLoader("headless_power_metrics", str(SCRIPT_PATH))
+_spec = importlib.util.spec_from_file_location("headless_power_metrics", SCRIPT_PATH, loader=_loader)
 assert _spec and _spec.loader
 hpm = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(hpm)
