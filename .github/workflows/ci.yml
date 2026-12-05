@@ -820,6 +820,7 @@ jobs:
             /usr/local/bin/headless-tpu.py \
             /usr/local/bin/headless-uwb.py \
             /usr/local/bin/headless-wireless-power.py \
+            /usr/local/sbin/headless-cloud-init.py \
             /usr/local/lib/headless-camera/headless-camera-worker \
             /usr/local/lib/headless-camera/shim/usf_spectral_api.so \
             /usr/local/lib/headless-camera/shim/libheadless_catpipe_shim.so \
@@ -836,6 +837,18 @@ jobs:
             echo "${tool_path}: $(grep -E 'Type:|Mode:' <<<"${TOOL_STAT}" | tr '\n' ' ')"
             grep -Eq 'Type:[[:space:]]+regular' <<<"${TOOL_STAT}"
             grep -Eq 'Mode:[[:space:]]+0755' <<<"${TOOL_STAT}"
+          done
+          CLOUD_INIT_LINK_STAT="$(debugfs -R 'stat /usr/local/bin/cloud-init' "${RAW_IMG}")"
+          echo "/usr/local/bin/cloud-init: $(grep -E 'Type:|Fast link dest:' <<<"${CLOUD_INIT_LINK_STAT}" | tr '\n' ' ')"
+          grep -Eq 'Type:[[:space:]]+symlink' <<<"${CLOUD_INIT_LINK_STAT}"
+          grep -Fq '/usr/local/sbin/headless-cloud-init.py' <<<"${CLOUD_INIT_LINK_STAT}"
+          for dropin_path in \
+            /etc/systemd/system/cloud-init-main.service.d/10-headless-eisdir.conf \
+            /etc/systemd/system/cloud-init-hotplugd.service.d/10-headless-eisdir.conf; do
+            DROPIN_STAT="$(debugfs -R "stat ${dropin_path}" "${RAW_IMG}")"
+            echo "${dropin_path}: $(grep -E 'Type:|Mode:' <<<"${DROPIN_STAT}" | tr '\n' ' ')"
+            grep -Eq 'Type:[[:space:]]+regular' <<<"${DROPIN_STAT}"
+            grep -Eq 'Mode:[[:space:]]+0644' <<<"${DROPIN_STAT}"
           done
           BIONIC_LIB_STAT="$(debugfs -R 'stat /usr/local/lib/headless_bionic.py' "${RAW_IMG}")"
           grep -Eq 'Type:[[:space:]]+regular' <<<"${BIONIC_LIB_STAT}"
