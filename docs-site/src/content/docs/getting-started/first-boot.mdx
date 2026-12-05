@@ -1,0 +1,110 @@
+---
+title: First Boot, Cloud-Init & Recovery
+description: What happens on first boot, NoCloud cloud-init configuration schema, connecting over mDNS or USB serial console, and emergency recovery.
+---
+
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+On first boot, `headless-phone` turns a generic, secret-free Debian rootfs into a unique host with its own identity, SSH keys, networking, and full-disk root partition — completely offline.
+
+## First-Boot Lifecycle
+
+<Steps>
+
+1. **Stage 1 Initramfs (`initramfs/init`)**
+
+   Loads SoC, UFS storage, USB-C/TCPCI, thermal, and hardware watchdog (`s3c2410_wdt`) modules, resolves `PARTNAME=userdata` via `/sys/class/block/*/uevent`, performs a non-destructive read-only probe (`mount -t ext4 -o ro,noload`) checking for `/sbin/init`, then mounts read-write and executes `switch_root`.
+
+2. **Read-Only `/vendor` Mount (`headless-mount-vendor.service`)**
+
+   Runs before `sysinit.target` and `cloud-init-local.service`. Parses the device's `super` partition LP metadata with SHA-256 verification, exposes `vendor` as read-only `/dev/mapper/headless-vendor` mounted at `/vendor`, and loads vendor firmware kernel modules (e.g., Wi-Fi `bcmdhd4389`) so `wlan0` is ready before networking starts.
+
+3. **Local `cloud-init` Provisioning (`headless-cloud-init.py`)**
+
+   Configured via `/etc/cloud/cloud.cfg.d/90-headless-nocloud.cfg` (`datasource_list: [ NoCloud, None ]`) so it never stalls waiting for cloud metadata endpoints. Reads `/var/lib/cloud/seed/nocloud/` if injected at flash time, applying hostname, user accounts, SSH keys, `ssh_pwauth`, Netplan Wi-Fi/static IP config, and `runcmd`.
+
+   <Aside type="note" title="Why headless-cloud-init.py wraps /usr/bin/cloud-init">
+     Upstream `cloud-init <= 25.1.4` (Debian 13) crashes with `EISDIR` (`IsADirectoryError`) when enumerating stacked non-PCI netdevs like Qorvo DW3000 UWB `wpan0`, whose `/sys/class/net/wpan0/device/device` is a directory (`spi10.0`). `headless-cloud-init.py` (symlinked at `/usr/local/bin/cloud-init` and wired into `cloud-init-main.service` and `cloud-init-hotplugd.service` drop-ins) patches `cloudinit.net.read_sys_net` in-process before delegating to `/usr/bin/cloud-init`, surviving Debian APT upgrades cleanly.
+   </Aside>
+
+4. **Idempotent First-Boot Identity & Resize (`headless-firstboot.sh`)**
+
+   Runs before `systemd-networkd`, `ssh.service`, and `avahi-daemon`:
+   - **Online ext4 resize:** Expands `/` via `resize2fs` to fill the entire `userdata` partition (stamps `/var/lib/headless-phone/resize-done` only on success so failures retry cleanly).
+   - **Unique fallback hostname:** If `/etc/hostname` is empty or `headless-phone` (i.e. not overridden by `cloud-init`), sets `<codename>-<last-6-of-serial>` (e.g. `raven-a1b2c3`), updates `/etc/hosts`, and stamps `/var/lib/headless-phone/hostname-done`.
+   - **Unique SSH host keys:** Generates fresh `/etc/ssh/ssh_host_*_key` files via `ssh-keygen -A` (base image ships with zero host keys and an empty `/etc/machine-id`).
+
+5. **Networking, Power & Slot-Success Confirmation**
+
+   - `systemd-networkd` brings up wired Ethernet (fallback `/etc/systemd/network/90-wired-dhcp.network`, overridden by Netplan `10-netplan-*` when seeded) and Wi-Fi.
+   - `headless-display-off@.service` shuts off the OLED CRTC via DRM KMS as soon as `/dev/dri/card*` appears.
+   - `headless-charge-limit.service` caps battery charge at **55%–70%** and `headless-brownout-guard.service` starts monitoring battery/charger health.
+   - Once `ssh.service` and a carrier-up global IP uplink are confirmed, `headless-mark-boot-ok.service` marks the A/B slot successful (on verified, allowlisted bootloaders).
+
+</Steps>
+
+## Connecting to Your Phone
+
+### Over the Network (mDNS or IP)
+
+```bash
+# Seeded install (custom hostname)
+ssh pixel@pixel-node1.local
+
+# Unseeded install (auto-generated from codename + last 6 chars of serial)
+ssh pixel@raven-a1b2c3.local
+```
+
+- **Default credentials** (when unseeded): user `pixel`, password `headless` (passwordless `sudo` enabled via `/etc/sudoers.d/90-headless-phone`; root login is locked and `PermitRootLogin no` is enforced).
+- **Wired Ethernet:** Plug into any USB-C Gigabit Ethernet adapter or USB-C PD dock (`r8152`, `r8153_ecm`, `cdc_ncm`, `cdc_ether` are preloaded via `/etc/modules-load.d/headless-phone.conf`).
+
+### Over USB-C Recovery Console (`ttyGS0`)
+
+Whenever the phone is plugged directly into a PC (USB-C Device / UFP role), `headless-usb-role.service` binds a Linux `configfs` **CDC ACM serial gadget** (`0525:a4a7`) and spawns `serial-getty@ttyGS0.service`.
+
+- **Linux:** `/dev/ttyACM0` — e.g. `screen /dev/ttyACM0 115200` or `picocom -b 115200 /dev/ttyACM0`
+- **macOS:** `/dev/cu.usbmodem*`
+- **Windows:** Standard COM port using inbox `usbser.sys` (no driver install needed; connect with PuTTY, Tera Term, or Windows Terminal + `plink`)
+
+Use this offline console anytime to check IP addresses, fix Wi-Fi credentials, or inspect `journalctl`.
+
+## Complete YAML Provisioning Schema (`--config node.yaml`)
+
+Both `tools/flash.py --config` and `tools/mkconfig.py --config` accept a YAML mapping with the following fields:
+
+```yaml title="node.yaml"
+hostname: pixel-node1
+user: ops                         # Default: pixel. Non-pixel locks the factory pixel account.
+# password: "initial-password"    # Optional cleartext chpasswd override
+ssh_authorized_keys:
+  - "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI... daniel@workstation"
+disable_password_auth: true       # Requires >= 1 valid SSH key; sets ssh_pwauth: false
+instance_id: pixel-node1-v1       # Optional explicit NoCloud instance-id
+
+# Optional Wi-Fi (wlan0, DHCPv4, optional: true)
+wifi_ssid: "MyHomeWiFi"
+wifi_psk: "MyWifiPassphrase"      # Omit for open networks
+
+# Optional static IPv4 for wired Ethernet (matches both en* and eth*)
+static_ip: "192.168.1.50/24"
+gateway: "192.168.1.1"
+dns:
+  - "1.1.1.1"
+  - "9.9.9.9"
+
+# Optional extra first-boot commands (YAML-only; runs after adding user to docker group)
+runcmd:
+  - "timedatectl set-timezone Australia/Perth"
+  - "apt-get update && apt-get install -y tmux jq"
+```
+
+<Aside type="caution" title="Lockout prevention">
+  - `user: root` is rejected (root is locked and `PermitRootLogin no` is enforced).
+  - If you enable `disable_password_auth: true` with `user: pixel` and leave no password set, the WebUSB installer optionally locks the factory `headless` password too (`passwd -l pixel`). Note that locking the account password also blocks password login on the `ttyGS0` USB serial console — keep a backup password or confirm SSH access first if you rely on serial console login.
+</Aside>
+
+## Emergency Recovery Modes
+
+1. **Fastboot Recovery:** Hold **Volume Down** while rebooting to enter fastboot. From there you can switch to the opposite A/B boot slot (`fastboot --set-active=<a|b>`) or re-flash a boot image set. Note that `userdata` is shared across slots — switching back to a stock Android boot slot only restores Android's boot chain; booting stock Android again requires wiping/restoring `userdata` with a factory image.
+2. **Stage 1 Initramfs USB Shell (`headless.shell=1`):** If `userdata` fails to mount, lacks `/sbin/init`, or the boot image was built with `SHELL_MODE=1`, Stage 1 initramfs automatically brings up the `0525:a4a7` CDC ACM gadget (`product="headless-initramfs-serial"`) and drops into an interactive BusyBox recovery shell (`headless-initramfs# `) on `/dev/ttyGS0` (`115200 8N1`). You can also RAM-boot a `SHELL_MODE=1` image non-destructively with `python tools/flash.py --boot-dir <dir> --ram-boot`.
+3. **Automatic Rollback:** If a newly flashed kernel fails to reach SSH + network uplink, `headless-mark-boot-ok.service` never marks the slot successful, and ABL automatically falls back after retry count exhaustion. See [Firmware, Watchdog & A/B Safety](/operations/firmware-and-ab/).

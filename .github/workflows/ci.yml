@@ -97,7 +97,7 @@ jobs:
                 echo "  (none)"
               fi
               set +e
-              git diff --quiet "${GITHUB_EVENT_BEFORE}" HEAD -- kernel/ initramfs/ rootfs/ devices/ tools/tpu/ tools/camera/ tools/gpu/ tools/sensors/ tools/gnss/ .github/workflows/
+              git diff --quiet "${GITHUB_EVENT_BEFORE}" HEAD -- kernel/ initramfs/ rootfs/ devices/ tools/tpu/ tools/camera/ tools/gpu/ tools/sensors/ tools/gnss/ .github/workflows/ci.yml
               diff_rc=$?
               set -e
               if [[ "${diff_rc}" -eq 1 ]]; then
@@ -124,7 +124,7 @@ jobs:
                 echo "  (none)"
               fi
               set +e
-              git diff --quiet "${BASE}" HEAD -- kernel/ initramfs/ rootfs/ devices/ tools/tpu/ tools/camera/ tools/gpu/ tools/sensors/ tools/gnss/ .github/workflows/
+              git diff --quiet "${BASE}" HEAD -- kernel/ initramfs/ rootfs/ devices/ tools/tpu/ tools/camera/ tools/gpu/ tools/sensors/ tools/gnss/ .github/workflows/ci.yml
               diff_rc=$?
               set -e
               if [[ "${diff_rc}" -eq 1 ]]; then

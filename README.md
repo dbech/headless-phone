@@ -6,6 +6,9 @@
 
 Turn cracked-screen or retired Pixel phones into silent, low-power Linux servers that behave like a Raspberry Pi and plug cleanly into USB-C docks or USB-C to Ethernet adaptors.
 
+- **Documentation:** [`docs-site/`](docs-site/README.md) *(Astro Starlight site for `docs.headless-phone.funnyhat.club`)*
+- **WebUSB Installer:** [headless-phone.funnyhat.club](https://headless-phone.funnyhat.club/) ([`web/`](web/README.md))
+
 ## Highlights *(verified live on Pixel 6 Pro `raven`)*
 
 - **14.7 s cold boot** to full `systemd`, Docker Engine, SSH, and Wi-Fi 6 (10.7 s on wired USB-C dock)
@@ -270,12 +273,12 @@ sudo headless-sensors.py list
 sudo headless-sensors.py read --sensors accel,gyro,mag,baro,light,prox,imu_temp,baro_temp
 
 # Exynos MFC hardware video decode & SMFC hardware JPEG
-sudo headless-mfc-decode.py -i clip.mp4 --benchmark
-sudo headless-jpeg.py encode -i frame.ppm -o frame.jpg --quality 90
+sudo headless-mfc-decode.py clip.mp4 --null
+headless-jpeg.py encode frame.ppm -o frame.jpg --quality 90
 
 # Radios, audio, optics & power
 sudo headless-bt.py scan --duration 6               # Bluetooth 5.2 / BLE passive scan (or `attach` for hci0)
-sudo headless-nfc.py poll --duration 10             # Zero-blob NCI 2.0 NFC tag polling
+sudo headless-nfc.py poll --timeout 10              # Zero-blob NCI 2.0 NFC tag polling
 sudo headless-uwb.py mesh-up --channel 9 --ipv6 fd00:dead::1/64
 sudo headless-gnss.py fix --timeout 15              # Dual-frequency L1+L5 GNSS + 1PPS
 sudo headless-audio.py loopback-test --gain 8       # Dual CS35L41 speakers + 3x MEMS mics
@@ -304,6 +307,7 @@ Turn a single Pixel 6 / 6 Pro into a ~1 W AI NVR running stock, unprivileged `gh
 
 ## Documentation & Layout
 
+- **[`docs-site/`](docs-site/README.md)** — Full project documentation site (Astro Starlight, Cloudflare Pages target `docs.headless-phone.funnyhat.club`): quickstart, OTA updates, brownout guard, all 22 verified hardware subsystems, Frigate NVR, and porting guides
 - [docs/architecture.md](docs/architecture.md) — System design, multi-device strategy, boot chain, and hardware notes
 - [docs/plan.md](docs/plan.md) — Bring-up milestones, verification log, and hardware roadmap
 - `devices/<codename>/` — Per-device kernel/boot profiles (`device.env`, `modules.boot`)

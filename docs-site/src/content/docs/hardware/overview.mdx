@@ -1,0 +1,65 @@
+---
+title: Hardware Overview & Zero-Blob Model
+description: How headless-phone unlocks all 22 onboard Pixel hardware subsystems on pure Debian Linux without redistributing proprietary Android blobs, plus headless-hw-status.py and permissions.
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+Every hardware CLI under `/usr/local/bin/headless-*.py` is preinstalled in the Debian rootfs image and redistributes **zero proprietary Android `/vendor` or `super` binaries**.
+
+## Zero-Blob Runtime Architecture
+
+How do Tensor Edge TPU, Mali-G78 OpenCL, the 4-lens camera ISP, AoC Context Hub sensors, and BCM47765 GNSS work on pure Debian glibc Linux without Android `init`, Binder `servicemanager`, or redistributed vendor blobs?
+
+1. **Read-only `/vendor` mount:** On boot, `headless-mount-vendor.service` parses the device's own `super` partition (AOSP `liblp` SHA-256 verification) and mounts `/dev/mapper/headless-vendor` read-only at `/vendor`.
+2. **Ephemeral bionic extraction (`headless_bionic.py`):** Hardware CLIs that talk to vendor bionic libraries (`headless-gpu.py`, `headless-sensors.py`, `headless-gnss.py`) share `/usr/local/lib/headless_bionic.py`, which extracts `linker64`, `libc.so`, `libm.so`, `libdl.so` (via RO loop mount of `com.android.runtime.apex`) and 9 tiny `/system/lib64` support libs (~490 KiB via temporary RO `dmsetup` of `system_<slot>`) into `/run/headless-bionic` with atomic generation symlinks and `flock` locking. (`headless-camera.py` and `headless-tpu.py` manage their own isolated extractors under `/run/headless-camera` and `/run/headless-tpu`.)
+3. **Open-source Binder-free C shims & workers:** Pure-C arm64 workers and tiny shim `.so` libraries compiled from `tools/{tpu,camera,gpu,sensors,gnss}/` live in `/usr/local/lib/headless-*/` and run inside private mount namespaces (`unshare -m`) so the Debian host filesystem stays spotless.
+4. **Native kernel subsystems everywhere else:** Exynos MFC video encode/decode, SMFC JPEG, ALSA stereo audio, CS40L25A haptics, BCM4389 Bluetooth, ST21NFC, Qorvo DW3000 UWB, VL53L3 ToF, TI LM3644TT torch, Renesas P9412 Qi wireless power, ODPM power telemetry, buttons, and `/dev/kvm` talk straight to Linux kernel interfaces with zero bionic dependency.
+
+## Single-Command Hardware Dashboard (`headless-hw-status.py`)
+
+Run a non-invasive health audit across all subsystems anytime (works without `sudo`):
+
+```bash
+# Human-readable matrix
+headless-hw-status.py
+
+# Machine-readable JSON
+headless-hw-status.py --json
+```
+
+On **GS101** (`raven` / `oriole`), `headless-hw-status.py` checks all **22** subsystems. On non-GS101 SoCs, it automatically switches to a **12-subsystem portable matrix** (`kvm`, `hwrng`, `wifi`, `ethernet`, `bluetooth`, `drm_gpu`, `v4l2_media`, `audio`, `usb_typec`, `battery`, `haptics`, `buttons`) plus device metadata from `/etc/headless-phone/device.conf`.
+
+## 22 / 22 Verified Subsystems *(Pixel 6 Pro `raven`)*
+
+| Subsystem | Hardware / Kernel Node | CLI Tool | Verified Live Result |
+|---|---|---|---|
+| **Edge TPU (NPU)** | Tensor Abrolhos (`/dev/abrolhos`) | [`headless-tpu.py`](/hardware/tpu-and-gpu/#google-tensor-edge-tpu-headless-tpupy) | On-device TFLite → DGC; MobileDet COCO 1.24 ms TPU / 3.3 ms pipe (~300 FPS, 0.31 W) |
+| **GPU Compute** | ARM Mali-G78 MP20 (`/dev/mali0`) | [`headless-gpu.py`](/hardware/tpu-and-gpu/#mali-g78-mp20-opencl-30-gpu-headless-gpupy) | OpenCL 3.0, 20 CUs @ 848 MHz, 11.5 GiB global mem, **549.7 GFLOPS** FP32, **21.5 GB/s** SAXPY |
+| **Video Decode** | Exynos MFC (`/dev/video6`) | [`headless-mfc-decode.py`](/hardware/video-and-jpeg/#hardware-video-decoding-headless-mfc-decodepy) | Zero-copy DMA-BUF H.264/HEVC/VP8/VP9/AV1: **464.7 FPS** 1080p H.264, **156.6 FPS** 4K HEVC |
+| **Video Encode** | Exynos MFC (`/dev/video7`) | [`headless-mfc-encode.py`](/hardware/video-and-jpeg/#hardware-video-encoding-headless-mfc-encodepy) | Zero-copy DMA-BUF H.264/HEVC/VP8/VP9: **251 FPS** 1080p H.264, **84.8 FPS** 4K HEVC (0.67 W) |
+| **JPEG Codec** | Exynos SMFC (`/dev/video12`) | [`headless-jpeg.py`](/hardware/video-and-jpeg/#hardware-jpeg-codec-headless-jpegpy) | V4L2 USERPTR hardware JPEG: 720p **3.7 ms** enc / **4.6 ms** dec, 4K **28.5 ms** enc |
+| **Cameras (ISP)** | 4 sensors (`/dev/lwis-*`, APEX) | [`headless-camera.py`](/hardware/camera/) | Wide (`0.2`), Ultrawide (`0.3`), 4× Tele (`0.4`), Front (`1`); 2-cam `stream-multi`, night mode, manual focus |
+| **AoC Sensors** | Context Hub (`/dev/acd-com.google.usf`) | [`headless-sensors.py`](/hardware/audio-haptics-sensors/#aoc-context-hub-sensors-headless-sensorspy) | **38 sensors**: IMU, barometer, magnetometer, light, proximity, temperatures |
+| **Stereo Audio** | Dual CS35L41 + 3× MEMS mics | [`headless-audio.py`](/hardware/audio-haptics-sensors/#stereo-audio--mems-microphones-headless-audiopy) | `google,aoc-snd-card` MMAP playback & capture; 880 Hz loopback **498.2× SNR** |
+| **Haptics (LRA)** | Cirrus CS40L25A (`/sys/class/leds/vibrator`) | [`headless-haptics.py`](/hardware/audio-haptics-sensors/#precision-haptics-headless-hapticspy) | 11 ROM waveforms + timed buzz/patterns with fail-safe `activate=0` teardown |
+| **Bluetooth 5.2** | Broadcom BCM4389C1 (`/dev/ttySAC16`) | [`headless-bt.py`](/hardware/radios-and-gnss/#bluetooth-52--ble-headless-btpy--headless-btservice) | 3 Mbps FastDownload (`BCM.hcd` in 1.69 s), native Linux `hci0` (`headless-bt.service`) + BLE scan |
+| **NFC Reader** | ST21NFC (`/dev/st21nfc`) | [`headless-nfc.py`](/hardware/radios-and-gnss/#nfc-reader-headless-nfcpy) | Zero-blob pure NCI 2.0 init & NFC-A/B/F/V tag polling |
+| **UWB (8 GHz)** | Qorvo DW3000 (`wpan0` / `phy0`) | [`headless-uwb.py`](/hardware/radios-and-gnss/#8-ghz-uwb-6lowpan--fira-headless-uwbpy) | 6LoWPAN IPv6 mesh (2.13 ms RTT on ch 9 @ 7.99 GHz), FiRa region, 136 calibration keys |
+| **Dual-Freq GNSS** | Broadcom BCM47765 (`/dev/ttyBCM`, 1PPS) | [`headless-gnss.py`](/hardware/radios-and-gnss/#dual-frequency-gnss--1pps-headless-gnsspy) | L1+L5 multi-constellation NMEA streaming + hardware `bbd_pps` 1PPS |
+| **Laser ToF** | ST VL53L3 (`/dev/ispolin_ranging1`) | [`headless-tof.py`](/hardware/audio-haptics-sensors/#laser-time-of-flight-headless-tofpy) | 30 Hz multi-object millimeter ranging with sigma, SPAD, signal/ambient MCPS |
+| **Dual-LED Torch** | TI LM3644TT (`/dev/lwis-flash-lm3644`) | [`headless-torch.py`](/hardware/audio-haptics-sensors/#dual-led-rear-torch-headless-torchpy) | Independent LED1/LED2 mA brightness, blink, fail-safe auto-off on close |
+| **Qi Wireless** | Renesas P9412 (`p9221` `8-003c`) | [`headless-wireless-power.py`](/operations/power-and-brownout/#qi-wireless-charging--reverse-battery-share) | Qi RX telemetry + Reverse Battery Share TX (`rtx on/off` with SOC guard) |
+| **Virtualization** | ARM64 EL2 KVM (`/dev/kvm`) | `90-headless-hw-access.rules` | `KVM_API_VERSION=12` (`kvm` group `0660`) |
+| **Power & Buttons** | `s2mpg10/11-odpm`, `gpio_keys`, `hwrng`, Wi-Fi 6, GigE | [`headless-power-metrics.py`](/operations/power-and-brownout/#16-rail-odpm-power-telemetry-headless-power-metricspy), [`headless-buttons.py`](/hardware/audio-haptics-sensors/#physical-buttons-headless-buttonspy) | 16-rail mW telemetry + Prometheus; Power/Vol+/Vol- short & long press |
+
+## Permissions & CLI Conventions
+
+<Aside type="tip" title="Group access vs. sudo & --json flag placement">
+  - **Works without `sudo` (default user `pixel` is in `kvm,audio,video,dialout,plugdev`):** `headless-hw-status.py`, `headless-jpeg.py`, `headless-audio.py`, `/dev/kvm`, and read-only `status`/`info`/`calib-info`/`strip-ssd` subcommands (except `headless-torch.py info`, which opens `/dev/lwis-flash-lm3644` `O_RDWR`).
+  - **Requires `sudo`:** Hardware actions touching `/dev/dma_heap/system` (MFC encode/decode), `/dev/abrolhos` (TPU), `/dev/mali0` (GPU), `/dev/lwis-*` (camera/torch), `/dev/st21nfc` (NFC), `/dev/ispolin_ranging1` (ToF), `/dev/input/event*` (buttons, unless added to `input` group), `unshare -m` / `dmsetup` runtime setup, `rfkill`, or sysfs writes (`haptics`, `rtx`).
+  - **`--json` flag position:**
+    - **Before subcommand** (`tool --json <cmd>`): `headless-gpu.py`, `headless-sensors.py`, `headless-gnss.py`, `headless-tof.py`, `headless-torch.py`, `headless-wireless-power.py`, `headless-buttons.py`.
+    - **After subcommand** (`tool <cmd> --json`): `headless-jpeg.py benchmark`, `headless-audio.py status|loopback-test`, `headless-haptics.py info`, `headless-bt.py status|scan`, `headless-nfc.py info|poll`, `headless-uwb.py status|calib-info`.
+    - **Single-command tools:** `headless-hw-status.py --json`, `headless-mfc-decode.py <in> --null --json`.
+</Aside>

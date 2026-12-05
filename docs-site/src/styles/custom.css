@@ -1,0 +1,118 @@
+/*
+ * headless-phone documentation theme.
+ * Mirrors the clean, high-contrast system-font aesthetic of headless-phone.funnyhat.club
+ * paired with the signature #ea580c orange brand badge.
+ */
+
+:root {
+  --sl-font:
+    'Segoe UI Variable Text', 'Segoe UI', ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, Roboto,
+    'Helvetica Neue', sans-serif;
+  --sl-font-mono:
+    ui-monospace, 'Cascadia Mono', SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace;
+
+  /* Dark mode palette (Starlight default theme) */
+  --sl-color-accent-low: #3a1908;
+  --sl-color-accent: #ea580c;
+  --sl-color-accent-high: #fdba74;
+  --sl-color-white: #f3f4f6;
+  --sl-color-gray-1: #e5e7eb;
+  --sl-color-gray-2: #a1a7b0;
+  --sl-color-gray-3: #7b818b;
+  --sl-color-gray-4: #343a42;
+  --sl-color-gray-5: #23272e;
+  --sl-color-gray-6: #16191e;
+  --sl-color-black: #0e1013;
+}
+
+:root[data-theme='light'] {
+  --sl-color-accent-low: #ffedd5;
+  --sl-color-accent: #c2410c;
+  --sl-color-accent-high: #7c2d12;
+  --sl-color-white: #111827;
+  --sl-color-gray-1: #1f2937;
+  --sl-color-gray-2: #4b5563;
+  --sl-color-gray-3: #6b7280;
+  --sl-color-gray-4: #9ca3af;
+  --sl-color-gray-5: #e5e7eb;
+  --sl-color-gray-6: #f8f9fa;
+  --sl-color-gray-7: #f3f4f6;
+  --sl-color-black: #ffffff;
+}
+
+/* Crisp inline code styling */
+.sl-markdown-content :not(pre) > code {
+  border: 1px solid var(--sl-color-gray-5);
+  border-radius: 0.3rem;
+  padding: 0.1rem 0.35rem;
+  font-size: 0.875em;
+}
+
+/* Tabular metrics and cleaner table spacing */
+.sl-markdown-content table {
+  font-variant-numeric: tabular-nums;
+  font-size: 0.92rem;
+}
+
+.sl-markdown-content th {
+  white-space: nowrap;
+}
+
+/* Landing page metric strip */
+.hp-metrics {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(11.5rem, 1fr));
+  gap: 0.85rem;
+  margin: 1.5rem 0 2.25rem;
+}
+
+.hp-metric {
+  border: 1px solid var(--sl-color-gray-5);
+  border-radius: 0.65rem;
+  background: var(--sl-color-gray-6);
+  padding: 1rem 1.1rem;
+}
+
+.hp-metric-value {
+  font-size: 1.55rem;
+  font-weight: 700;
+  line-height: 1.15;
+  color: var(--sl-color-white);
+  font-variant-numeric: tabular-nums;
+}
+
+.hp-metric-label {
+  margin-top: 0.35rem;
+  font-size: 0.84rem;
+  color: var(--sl-color-gray-2);
+  line-height: 1.35;
+}
+
+/* Subtle hero radial accent */
+[data-has-hero] .hero {
+  padding-block: clamp(2.5rem, 5vw, 4.25rem);
+}
+
+/* Reusable inline SVG diagram container */
+.hp-diagram {
+  margin: 1.5rem 0;
+  padding: 1.1rem;
+  border: 1px solid var(--sl-color-gray-5);
+  border-radius: 0.65rem;
+  background: var(--sl-color-gray-6);
+  overflow-x: auto;
+}
+
+.hp-diagram svg {
+  display: block;
+  margin: 0 auto;
+  max-width: 100%;
+  height: auto;
+}
+
+.hp-diagram figcaption {
+  margin-top: 0.75rem;
+  text-align: center;
+  font-size: 0.84rem;
+  color: var(--sl-color-gray-2);
+}
