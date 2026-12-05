@@ -208,6 +208,9 @@
   .input[aria-invalid="true"] {
     border-color: var(--danger);
   }
+  .input-password::-ms-reveal {
+    display: none;
+  }
   textarea.input {
     resize: vertical;
     font-family: var(--font-mono);

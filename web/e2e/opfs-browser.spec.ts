@@ -94,9 +94,32 @@ test("renders the 3-step installer, gates experimental devices and Frigate, expo
   await expect(page.getByText("headless-phone-boot-raven.tar.zst")).toBeVisible();
   await expect(page.getByText("userdata-raven.simg.zst")).toBeVisible();
 
-  // First-boot settings + Frigate gate for v0.1.0 inside More options.
+  // First-boot settings + password visibility toggles + Frigate gate for v0.1.0 inside More options.
   await page.getByLabel("Hostname").fill("raven-e2e");
+  await page.getByRole("switch", { name: "Wi-Fi" }).check();
+  const pskInput = page.getByLabel("Passphrase", { exact: true });
+  await pskInput.fill("sample-wifi-pass");
+  await expect(pskInput).toHaveAttribute("type", "password");
+  await page.getByRole("button", { name: "Show Wi-Fi passphrase" }).click();
+  await expect(pskInput).toHaveAttribute("type", "text");
+  await expect(pskInput).toHaveValue("sample-wifi-pass");
+  await page.getByRole("button", { name: "Hide Wi-Fi passphrase" }).click();
+  await expect(pskInput).toHaveAttribute("type", "password");
+  await expect(pskInput).toHaveValue("sample-wifi-pass");
+  await pskInput.fill("");
+  await page.getByRole("switch", { name: "Wi-Fi" }).uncheck();
+
   await page.getByText("More options", { exact: true }).click();
+  const sshPassInput = page.getByLabel("Password", { exact: true });
+  await sshPassInput.fill("sample-ssh-pass");
+  await expect(sshPassInput).toHaveAttribute("type", "password");
+  await page.getByRole("button", { name: "Show SSH password" }).click();
+  await expect(sshPassInput).toHaveAttribute("type", "text");
+  await expect(sshPassInput).toHaveValue("sample-ssh-pass");
+  await page.getByRole("button", { name: "Hide SSH password" }).click();
+  await expect(sshPassInput).toHaveAttribute("type", "password");
+  await expect(sshPassInput).toHaveValue("sample-ssh-pass");
+  await sshPassInput.fill("");
   await expect(page.getByText(/Unavailable on v0\.1\.0/)).toBeVisible();
   await expect(page.getByRole("switch", { name: /Set up Frigate NVR/ })).toBeDisabled();
 

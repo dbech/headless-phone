@@ -9,7 +9,7 @@ import {
   type HeadlessConfig,
 } from "../config/schema";
 import type { DeviceProfile } from "../types/devices";
-import { Check, Disclosure, Field, Section, Switch } from "./ui";
+import { Check, Disclosure, Field, PasswordInput, Section, Switch } from "./ui";
 
 /**
  * The form has no "customise" switch: first-boot seeding is enabled as soon as any setting differs from the
@@ -163,14 +163,12 @@ export function FirstBootSettings({ device, config, onChange, validation, frigat
               </Field>
               {config.wifiSecurity !== "open" && (
                 <Field id="cfg-psk" label="Passphrase">
-                  <input
+                  <PasswordInput
                     id="cfg-psk"
-                    type="password"
-                    autoComplete="new-password"
-                    className="input"
+                    labelName="Wi-Fi passphrase"
                     placeholder="8–63 characters"
                     value={config.wifiPsk}
-                    onChange={(e) => set("wifiPsk", e.target.value)}
+                    onChange={(v) => set("wifiPsk", v)}
                   />
                 </Field>
               )}
@@ -206,13 +204,11 @@ export function FirstBootSettings({ device, config, onChange, validation, frigat
 
             <Group title="SSH">
               <Field id="cfg-pass" label="Password" hint="Blank keeps the default (headless) or key-only login." className="sm:max-w-xs">
-                <input
+                <PasswordInput
                   id="cfg-pass"
-                  type="password"
-                  autoComplete="new-password"
-                  className="input"
+                  labelName="SSH password"
                   value={config.password}
-                  onChange={(e) => set("password", e.target.value)}
+                  onChange={(v) => set("password", v)}
                 />
               </Field>
               <Check
