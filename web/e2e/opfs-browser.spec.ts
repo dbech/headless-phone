@@ -67,6 +67,14 @@ test("renders the 3-step installer, gates experimental devices and Frigate, expo
 
   await page.goto("/");
 
+  // Header navigation and footer landmark expose live Docs links.
+  await expect(
+    page.getByRole("navigation", { name: "External links" }).getByRole("link", { name: "Docs", exact: true })
+  ).toHaveAttribute("href", "https://docs.headless-phone.funnyhat.club/");
+  await expect(
+    page.getByRole("contentinfo").getByRole("link", { name: "Docs", exact: true })
+  ).toHaveAttribute("href", "https://docs.headless-phone.funnyhat.club/");
+
   // Step 1: Configure. Only the verified device is offered by default.
   await expect(page.getByRole("heading", { name: "Configure", exact: true })).toBeVisible();
   await expect(page.getByText("Google Pixel 6 Pro", { exact: true })).toBeVisible();

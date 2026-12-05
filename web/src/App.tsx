@@ -12,7 +12,7 @@ import { createDefaultConfig, validateHeadlessConfig, type HeadlessConfig } from
 import { WebUsbFastbootClient, type FastbootLogEntry } from "./fastboot/client";
 import type { SlotName } from "./fastboot/guardrails";
 import type { PreflightReport } from "./fastboot/preflight";
-import { DEVICE_CATALOG, type DeviceProfile } from "./types/devices";
+import { DEVICE_CATALOG, DOCS_URL, type DeviceProfile } from "./types/devices";
 import {
   createInitialImageFlowState,
   findSelectedRelease,
@@ -253,9 +253,14 @@ export function App() {
     <div className="mx-auto flex min-h-screen w-full max-w-[700px] flex-col px-4 sm:px-6">
       <header className="flex items-center justify-between py-5">
         <span className="font-mono text-[15px] font-semibold tracking-tight">headless-phone</span>
-        <a href={DEVICE_CATALOG.repoUrl} target="_blank" rel="noreferrer" className="text-sm text-muted no-underline hover:text-fg">
-          GitHub
-        </a>
+        <nav aria-label="External links" className="flex items-center gap-4">
+          <a href={DOCS_URL} target="_blank" rel="noreferrer" className="text-sm text-muted no-underline hover:text-fg">
+            Docs
+          </a>
+          <a href={DEVICE_CATALOG.repoUrl} target="_blank" rel="noreferrer" className="text-sm text-muted no-underline hover:text-fg">
+            GitHub
+          </a>
+        </nav>
       </header>
 
       <main className="flex-1 space-y-8 pt-4">

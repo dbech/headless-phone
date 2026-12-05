@@ -6,7 +6,7 @@
 
 Turn cracked-screen or retired Pixel phones into silent, low-power Linux servers that behave like a Raspberry Pi and plug cleanly into USB-C docks or USB-C to Ethernet adaptors.
 
-- **Documentation:** [`docs-site/`](docs-site/README.md) *(Astro Starlight site for `docs.headless-phone.funnyhat.club`)*
+- **Documentation:** [docs.headless-phone.funnyhat.club](https://docs.headless-phone.funnyhat.club/) ([`docs-site/`](docs-site/README.md))
 - **WebUSB Installer:** [headless-phone.funnyhat.club](https://headless-phone.funnyhat.club/) ([`web/`](web/README.md))
 
 ## Highlights *(verified live on Pixel 6 Pro `raven`)*
@@ -320,7 +320,7 @@ Turn a single Pixel 6 / 6 Pro into a ~1 W AI NVR running stock, unprivileged `gh
 
 ## Documentation & Layout
 
-- **[`docs-site/`](docs-site/README.md)** — Full project documentation site (Astro Starlight, Cloudflare Pages target `docs.headless-phone.funnyhat.club`): quickstart, OTA updates, brownout guard, all 22 verified hardware subsystems, Frigate NVR, and porting guides
+- **[docs.headless-phone.funnyhat.club](https://docs.headless-phone.funnyhat.club/)** ([`docs-site/`](docs-site/README.md)) — Full project documentation site (Astro Starlight on Cloudflare Pages): quickstart, OTA updates, brownout guard, all 22 verified hardware subsystems, Frigate NVR, and porting guides
 - [docs/architecture.md](docs/architecture.md) — System design, multi-device strategy, boot chain, and hardware notes
 - [docs/plan.md](docs/plan.md) — Bring-up milestones, verification log, and hardware roadmap
 - `devices/<codename>/` — Per-device kernel/boot profiles (`device.env`, `modules.boot`)
