@@ -44,6 +44,7 @@ export interface DeviceCatalog {
 }
 
 export const DEVICE_CATALOG: DeviceCatalog = rawCatalog as DeviceCatalog;
+export const DOCS_URL = "https://docs.headless-phone.funnyhat.club/";
 
 export function getDeviceProfile(codename: string): DeviceProfile | undefined {
   return DEVICE_CATALOG.devices.find((d) => d.codename === codename.toLowerCase());
