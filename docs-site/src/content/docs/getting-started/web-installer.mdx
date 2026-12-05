@@ -50,12 +50,12 @@ The browser installer at [**headless-phone.funnyhat.club**](https://headless-pho
 
    Click **Connect device** and select your Pixel in the browser USB picker. The installer queries bootloader variables without mutating anything:
    - Verifies `product` matches the selected device, `unlocked == yes`, `is-userspace != yes` (bootloader fastboot, not `fastbootd`), and `slot-count == 2`.
-   - Recommends the **inactive A/B slot** (`otherSlot(current-slot)`) so your currently active slot's boot partitions remain untouched as a fallback.
-   - Checks `version-bootloader` against `BOOTCTRL_ALLOW_BOOTLOADERS` and prompts for explicit dual-slot firmware attestation on `raven` to protect against Tensor anti-rollback surprises.
+   - Defaults to installing on the **currently active slot** whose `version-bootloader` was just verified in fastboot (so installs don't jump onto an unverified inactive slot); you can still manually pick the other slot if desired, in which case the installer warns that the inactive slot's bootloader couldn't be verified.
+   - Checks active `version-bootloader` against `BOOTCTRL_ALLOW_BOOTLOADERS` and warns if the bootloader is untested or the device profile is experimental (`BOOTCTRL_BACKEND="none"`).
    - Predicts your fallback mDNS hostname locally (`<codename>-<last-6-of-serial>.local`) — the serial never leaves your browser.
 
    <Aside type="caution" title="Back up Android data before a full install (shared userdata)">
-     Although flashing targets the inactive A/B boot slot and leaves the opposite slot's boot partitions untouched, Android devices share a **single `userdata` partition** across both slots. A **full install** overwrites `userdata` with the Debian rootfs (destroying existing Android user data — the installer requires you to explicitly acknowledge this before flashing).
+     Android devices share a **single `userdata` partition** across both A/B slots. A **full install** erases `userdata` to write the Debian rootfs (the installer requires you to explicitly acknowledge this before flashing; Android won't boot again until you restore a stock factory image).
 
      If your phone is already running `headless-phone` and you only want to update or test a kernel/boot bundle without touching Debian data, choose **Boot-only** mode in the Image step.
    </Aside>
