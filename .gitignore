@@ -28,3 +28,9 @@ web/public/licenses/
 web/wasm/build/
 web/playwright-report/
 web/test-results/
+
+# Documentation site build outputs
+docs-site/node_modules/
+docs-site/dist/
+docs-site/.astro/
+docs-site/.wrangler/

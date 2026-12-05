@@ -1,0 +1,106 @@
+---
+title: Overview & Supported Devices
+description: What headless-phone is, supported hardware, prerequisites, and how the bare-metal Linux stack boots on Pixel phones.
+---
+
+import { Aside, Card, CardGrid, LinkCard } from '@astrojs/starlight/components';
+
+**headless-phone** turns retired or cracked-screen smartphones into silent, low-power **bare-metal Debian 13 (`trixie`) arm64 + Docker** servers. It boots a custom-configured Linux kernel and minimal BusyBox initramfs directly into standard Debian `systemd` — no Android userspace, no VM, and no emulation.
+
+## Supported Devices
+
+`headless-phone` separates a **device-agnostic Debian arm64 rootfs** from small, declarative per-device profiles under `devices/<codename>/`:
+
+| Device | Codename | SoC / Kernel Backend | Status | Key Notes |
+|---|---|---|---|---|
+| **Google Pixel 6 Pro** | `raven` | Tensor GS101 / `grapheneos-6.1` (`raviole`) | **Verified live** | Wired GigE, Wi-Fi 6, Docker, `devinfo` A/B slot-success (`slider-17.0-15681480`), OLED off, charge cap, watchdog, 22/22 hardware subsystems |
+| **Google Pixel 6** | `oriole` | Tensor GS101 / `grapheneos-6.1` (`raviole`) | **Profile ready** | Shares `raviole` Kleaf target & Android Header v4 layout; awaiting hardware verification (`BOOTCTRL_BACKEND="none"`) |
+| **Pixel 7–9 & 10a** | `pantah`, `lynx`, `shusky`, `akita`, `caimito`, `tegu`, … | Tensor GS201–G4 / `grapheneos-6.1` | Planned | Same `kernel_pixel_6.1` tree & fragment; Header v4 with separate `init_boot` |
+| **Pixel 10 series** | `rango`, `mustang`, `blazer`, `frankel` | Tensor G5 / `grapheneos-6.18` | Planned | Kleaf 6.18 backend with `init_boot` |
+| **Mainline Linux phones** | e.g. `flame` (Pixel 4), future mainline `gs101` | Upstream Linux (`mainline`) | Planned | Standard `Image.gz` + DTBs sharing the same Debian rootfs and flasher |
+
+Want to bring up another device? See [Adding & Porting New Devices](/porting/adding-new-devices/).
+
+## How the Boot Chain Works
+
+<figure class="hp-diagram">
+  <svg viewBox="0 0 760 250" width="760" height="250" role="img" aria-label="headless-phone bare-metal boot chain">
+    <defs>
+      <marker id="hp-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--sl-color-accent)" />
+      </marker>
+    </defs>
+    <rect x="14" y="24" width="160" height="90" rx="8" fill="var(--sl-color-black)" stroke="var(--sl-color-gray-4)" stroke-width="1.5" />
+    <text x="94" y="52" text-anchor="middle" fill="var(--sl-color-white)" font-size="13" font-weight="600">ABL Bootloader</text>
+    <text x="94" y="72" text-anchor="middle" fill="var(--sl-color-gray-2)" font-size="11">Active A/B Slot</text>
+    <text x="94" y="90" text-anchor="middle" fill="var(--sl-color-gray-3)" font-size="10.5">vbmeta + Header v4</text>
+
+    <line x1="174" y1="69" x2="206" y2="69" stroke="var(--sl-color-accent)" stroke-width="2" marker-end="url(#hp-arrow)" />
+
+    <rect x="208" y="24" width="174" height="90" rx="8" fill="var(--sl-color-black)" stroke="var(--sl-color-gray-4)" stroke-width="1.5" />
+    <text x="295" y="52" text-anchor="middle" fill="var(--sl-color-white)" font-size="13" font-weight="600">Stage 1 Initramfs</text>
+    <text x="295" y="72" text-anchor="middle" fill="var(--sl-color-gray-2)" font-size="11">GrapheneOS 6.1 LTS</text>
+    <text x="295" y="90" text-anchor="middle" fill="var(--sl-color-gray-3)" font-size="10.5">UFS + s3c2410_wdt + switch_root</text>
+
+    <line x1="382" y1="69" x2="414" y2="69" stroke="var(--sl-color-accent)" stroke-width="2" marker-end="url(#hp-arrow)" />
+
+    <rect x="416" y="14" width="330" height="110" rx="8" fill="var(--sl-color-black)" stroke="var(--sl-color-accent)" stroke-width="1.8" />
+    <text x="581" y="40" text-anchor="middle" fill="var(--sl-color-white)" font-size="13.5" font-weight="600">Stage 2: Debian 13 (trixie) arm64</text>
+    <text x="581" y="60" text-anchor="middle" fill="var(--sl-color-gray-2)" font-size="11">systemd · Docker Engine · OpenSSH · Avahi · cloud-init</text>
+    <text x="581" y="79" text-anchor="middle" fill="var(--sl-color-gray-2)" font-size="11">OLED DRM KMS off · Charge Cap · Brownout Guard · OTA</text>
+    <text x="581" y="98" text-anchor="middle" fill="var(--sl-color-gray-3)" font-size="10.5">Mounted from userdata (ext4) · expanded online on first boot</text>
+
+    <rect x="416" y="156" width="156" height="74" rx="8" fill="var(--sl-color-black)" stroke="var(--sl-color-gray-4)" stroke-width="1.5" />
+    <text x="494" y="182" text-anchor="middle" fill="var(--sl-color-white)" font-size="12" font-weight="600">Stock super → /vendor</text>
+    <text x="494" y="200" text-anchor="middle" fill="var(--sl-color-gray-2)" font-size="10.5">Read-only dm-linear</text>
+    <text x="494" y="216" text-anchor="middle" fill="var(--sl-color-gray-3)" font-size="10">Firmware &amp; bionic libs</text>
+
+    <rect x="590" y="156" width="156" height="74" rx="8" fill="var(--sl-color-black)" stroke="var(--sl-color-gray-4)" stroke-width="1.5" />
+    <text x="668" y="182" text-anchor="middle" fill="var(--sl-color-white)" font-size="12" font-weight="600">USB-C Dual-Role</text>
+    <text x="668" y="200" text-anchor="middle" fill="var(--sl-color-gray-2)" font-size="10.5">Host: GigE / PD Dock</text>
+    <text x="668" y="216" text-anchor="middle" fill="var(--sl-color-gray-3)" font-size="10">Device: ttyGS0 Console</text>
+
+    <line x1="494" y1="156" x2="494" y2="126" stroke="var(--sl-color-accent)" stroke-width="1.6" marker-end="url(#hp-arrow)" />
+    <line x1="668" y1="126" x2="668" y2="154" stroke="var(--sl-color-accent)" stroke-width="1.6" marker-end="url(#hp-arrow)" />
+
+    <rect x="14" y="156" width="368" height="74" rx="8" fill="var(--sl-color-black)" stroke="var(--sl-color-gray-4)" stroke-width="1.5" stroke-dasharray="5 4" />
+    <text x="198" y="182" text-anchor="middle" fill="var(--sl-color-white)" font-size="12" font-weight="600">Inactive A/B Slot (Preserved by Default)</text>
+    <text x="198" y="200" text-anchor="middle" fill="var(--sl-color-gray-2)" font-size="10.5">Stock Android / GrapheneOS boot set stays untouched</text>
+    <text x="198" y="216" text-anchor="middle" fill="var(--sl-color-gray-3)" font-size="10">Note: userdata is shared across slots on Android devices</text>
+  </svg>
+  <figcaption>End-to-end boot flow: stock bootloader → custom Linux kernel &amp; Stage 1 initramfs → full Debian 13 rootfs with read-only /vendor access.</figcaption>
+</figure>
+
+## Prerequisites
+
+Before flashing a device, confirm you have:
+
+1. **An unlocked bootloader** on a supported device (`fastboot flashing unlock` completed).
+2. **Stock GrapheneOS or Google factory firmware installed on both A/B slots** so the device's `super` partition (`/vendor` firmware and bionic runtimes) and matched bootloaders exist across slots.
+3. **A reliable USB-C cable** connected directly to your computer for initial fastboot flashing.
+4. **Power considerations for 24/7 operation:** For continuous heavy workloads (cameras, MFC encoding, Edge TPU), use a USB-C Power Delivery (PD) charger or PD dock rather than a 5 V / 500 mA USB-SDP port. See [Power, Charging & Brownout Guard](/operations/power-and-brownout/).
+
+<Aside type="caution" title="A/B slots and shared userdata">
+  Flashing `headless-phone` targets a single A/B slot (`a` or `b`) and leaves the opposite slot's boot partitions untouched as a known-good fallback. However, Android devices share a **single `userdata` partition** across both slots — writing the Debian rootfs replaces Android's `userdata`. Returning to stock Android later requires wiping or restoring `userdata` with a factory image.
+</Aside>
+
+## Choose Your Installation Path
+
+<CardGrid>
+  <LinkCard
+    title="WebUSB Browser Installer (Fastest)"
+    description="Flash directly from Chrome, Edge, or Brave at headless-phone.funnyhat.club with zero local CLI installs and interactive cloud-init configuration."
+    href="/getting-started/web-installer/"
+  />
+  <LinkCard
+    title="Offline CLI Flashing (tools/flash.py)"
+    description="Scriptable Python flasher for Linux, macOS, or Windows/WSL — supports dry-runs, YAML configs, local builds, and RAM-only recovery boots."
+    href="/getting-started/cli-flashing/"
+  />
+</CardGrid>
+
+## Zero Proprietary Blob Redistribution
+
+`headless-phone` never redistributes proprietary Android `/vendor` firmware or binary libraries. Instead, `mount-vendor.service` parses the device's own `super` partition via AOSP `liblp` SHA-256 verification and mounts `/vendor` **strictly read-only** through a `dm-linear` mapping at boot. All hardware CLIs load stock runtimes ephemerally into `/run/headless-*` using open-source C shims.
+
+*(The Debian rootfs includes Debian's redistributable `non-free-firmware` package `firmware-realtek` for external USB-C Ethernet NICs.)*

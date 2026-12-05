@@ -1,0 +1,101 @@
+---
+title: Documentation
+description: Bare-metal Debian 13 (trixie) arm64 + Docker directly on repurposed smartphones — no VM, no emulation, no Android userspace.
+template: splash
+hero:
+  title: Repurposed Pixels as bare-metal Linux servers
+  tagline: Boot Debian 13 (trixie) arm64 and Docker directly on retired or cracked-screen Google Pixel phones — with 0.22 W idle draw, WebUSB flashing, on-device OTA updates, brownout protection, and 22/22 onboard hardware subsystems unlocked.
+  actions:
+    - text: Quick Start
+      link: /getting-started/overview/
+      icon: right-arrow
+    - text: Open WebUSB Installer
+      link: https://headless-phone.funnyhat.club
+      icon: external
+      variant: secondary
+    - text: GitHub Repository
+      link: https://github.com/dbech/headless-phone
+      icon: github
+      variant: minimal
+---
+
+import { Card, CardGrid, LinkCard } from '@astrojs/starlight/components';
+
+<div class="hp-metrics">
+  <div class="hp-metric">
+    <div class="hp-metric-value">14.7 s</div>
+    <div class="hp-metric-label">Cold boot to systemd, Docker, SSH &amp; Wi-Fi 6 (10.7 s wired)</div>
+  </div>
+  <div class="hp-metric">
+    <div class="hp-metric-value">0.22 W</div>
+    <div class="hp-metric-label">Idle power with OLED CRTC off via DRM KMS</div>
+  </div>
+  <div class="hp-metric">
+    <div class="hp-metric-value">936 Mbps</div>
+    <div class="hp-metric-label">Wired Gigabit Ethernet over USB-C PD docks</div>
+  </div>
+  <div class="hp-metric">
+    <div class="hp-metric-value">22 / 22</div>
+    <div class="hp-metric-label">Onboard hardware subsystems verified on Pixel 6 Pro</div>
+  </div>
+  <div class="hp-metric">
+    <div class="hp-metric-value">~300 FPS</div>
+    <div class="hp-metric-label">Tensor Edge TPU MobileDet COCO at 0.31 W</div>
+  </div>
+  <div class="hp-metric">
+    <div class="hp-metric-value">0 blobs</div>
+    <div class="hp-metric-label">Proprietary Android binaries redistributed</div>
+  </div>
+</div>
+
+## Why headless-phone?
+
+<CardGrid>
+  <Card title="Zero-install WebUSB & Offline Flashing" icon="rocket">
+    Flash straight from Chrome, Edge, or Brave at <a href="https://headless-phone.funnyhat.club">headless-phone.funnyhat.club</a> with client-side SHA-256 verification and WASM <code>libext2fs</code> cloud-init injection — or flash offline with <code>tools/flash.py</code>.
+  </Card>
+  <Card title="A/B Slot Safety & On-Device OTA" icon="approve-check-circle">
+    WebUSB defaults to the active A/B slot whose bootloader it just checked, while <code>tools/flash.py</code> takes an explicit <code>--slot</code> (note: Android shares one <code>userdata</code> partition across slots). Update kernels and system overlays over SSH or offline with <code>os-upgrade</code>, 3-way <code>/etc/</code> config preservation, and crash-safe rollback.
+  </Card>
+  <Card title="Built for 24/7 Unattended Operation" icon="setting">
+    OLED shutoff via DRM KMS, hardware watchdog handoff, 55%–70% battery charge capping to prevent swelling, and a toggleable brownout protection daemon for weak 5 V / 500 mA chargers.
+  </Card>
+  <Card title="Full Onboard Hardware on Pure Linux" icon="puzzle">
+    Drive the 4-lens ISP camera, Exynos MFC 4K H.264/HEVC codecs, Tensor Edge TPU, Mali-G78 OpenCL 3.0 GPU, 38 AoC sensors, stereo audio, GNSS + 1PPS, BT 5.2, NFC, UWB, ToF, torch, and Qi wireless power from clean CLIs.
+  </Card>
+</CardGrid>
+
+## Explore the Documentation
+
+<CardGrid>
+  <LinkCard
+    title="Getting Started & Installation"
+    description="Supported devices, WebUSB browser flasher, offline tools/flash.py, A/B slot safety, and first-boot cloud-init provisioning."
+    href="/getting-started/overview/"
+  />
+  <LinkCard
+    title="On-Device OTA Updates"
+    description="Use os-upgrade to inspect status, pull GitHub Releases or offline bundles, preserve /etc/ configs, and roll back safely."
+    href="/operations/ota-updates/"
+  />
+  <LinkCard
+    title="Power, Charging & Brownout Guard"
+    description="Configure brownout-guard.service, battery charge caps, 16-rail ODPM power metrics, OLED shutoff, and USB-C role switching."
+    href="/operations/power-and-brownout/"
+  />
+  <LinkCard
+    title="Hardware & Peripheral CLIs"
+    description="Complete command reference for camera ISP, MFC video/JPEG codecs, Edge TPU, Mali GPU, audio, haptics, sensors, GNSS, and radios."
+    href="/hardware/overview/"
+  />
+  <LinkCard
+    title="Recipes: Frigate NVR & Docker"
+    description="Deploy a ~1 W all-in-one Frigate AI NVR with internal cameras and Edge TPU, plus Docker and headless server hardening guides."
+    href="/recipes/frigate-nvr/"
+  />
+  <LinkCard
+    title="Porting & Adding New Devices"
+    description="Triage hardware, author devices/<codename>/device.env profiles, route multi-repo kernel patches, and build images from source."
+    href="/porting/adding-new-devices/"
+  />
+</CardGrid>

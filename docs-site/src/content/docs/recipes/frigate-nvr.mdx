@@ -1,0 +1,157 @@
+---
+title: All-in-One Frigate AI NVR
+description: Turn a single Pixel 6 / 6 Pro into a ~1 W Frigate AI NVR using internal cameras, Exynos MFC hardware H.264 encoding, and the Google Tensor Edge TPU ZMQ detector bridge.
+---
+
+import { Aside, Steps, Tabs, TabItem } from '@astrojs/starlight/components';
+
+[`examples/frigate/`](https://github.com/dbech/headless-phone/tree/master/examples/frigate) turns a single Pixel 6 / 6 Pro into a **~0.8–1.3 W** self-contained AI NVR running upstream, **unprivileged** `ghcr.io/blakeblackshear/frigate:stable` (verified live on Frigate `0.18.3`) — with no custom Docker image, no `--privileged` flag, no `/dev/abrolhos` container passthrough, and no external model downloads.
+
+## Architecture
+
+<figure class="hp-diagram">
+  <svg viewBox="0 0 760 220" width="760" height="220" role="img" aria-label="Frigate NVR architecture on headless-phone">
+    <defs>
+      <marker id="fr-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--sl-color-accent)" />
+      </marker>
+    </defs>
+
+    <rect x="14" y="18" width="210" height="82" rx="8" fill="var(--sl-color-black)" stroke="var(--sl-color-gray-4)" stroke-width="1.5" />
+    <text x="119" y="42" text-anchor="middle" fill="var(--sl-color-white)" font-size="12.5" font-weight="600">frigate-camera</text>
+    <text x="119" y="61" text-anchor="middle" fill="var(--sl-color-gray-2)" font-size="10.5">1–2 ISP lenses (stream-multi)</text>
+    <text x="119" y="78" text-anchor="middle" fill="var(--sl-color-gray-3)" font-size="10">→ Exynos MFC H.264 → ffmpeg</text>
+
+    <rect x="14" y="122" width="210" height="82" rx="8" fill="var(--sl-color-black)" stroke="var(--sl-color-gray-4)" stroke-width="1.5" />
+    <text x="119" y="146" text-anchor="middle" fill="var(--sl-color-white)" font-size="12.5" font-weight="600">frigate-tpu</text>
+    <text x="119" y="165" text-anchor="middle" fill="var(--sl-color-gray-2)" font-size="10.5">tpu-zmq-bridge.py (host)</text>
+    <text x="119" y="182" text-anchor="middle" fill="var(--sl-color-gray-3)" font-size="10">tpu-ctl serve (/dev/abrolhos)</text>
+
+    <line x1="224" y1="59" x2="364" y2="59" stroke="var(--sl-color-accent)" stroke-width="1.8" marker-end="url(#fr-arrow)" />
+    <text x="294" y="49" text-anchor="middle" fill="var(--sl-color-gray-2)" font-size="10">rtsp://127.0.0.1:8554</text>
+
+    <line x1="364" y1="163" x2="226" y2="163" stroke="var(--sl-color-accent)" stroke-width="1.8" marker-end="url(#fr-arrow)" />
+    <line x1="226" y1="173" x2="364" y2="173" stroke="var(--sl-color-gray-3)" stroke-width="1.5" marker-end="url(#fr-arrow)" />
+    <text x="294" y="153" text-anchor="middle" fill="var(--sl-color-gray-2)" font-size="10">ZMQ IPC (0600)</text>
+
+    <rect x="366" y="18" width="380" height="186" rx="8" fill="var(--sl-color-black)" stroke="var(--sl-color-accent)" stroke-width="1.8" />
+    <text x="556" y="46" text-anchor="middle" fill="var(--sl-color-white)" font-size="13.5" font-weight="600">Frigate Container (unprivileged)</text>
+    <text x="556" y="66" text-anchor="middle" fill="var(--sl-color-gray-2)" font-size="11">ghcr.io/blakeblackshear/frigate:stable</text>
+    <text x="556" y="94" text-anchor="middle" fill="var(--sl-color-gray-2)" font-size="10.5">• Built-in go2rtc RTSP ingest (127.0.0.1:8554)</text>
+    <text x="556" y="114" text-anchor="middle" fill="var(--sl-color-gray-2)" font-size="10.5">• Built-in type: zmq detector (auto-uploads /cpu_model.tflite)</text>
+    <text x="556" y="134" text-anchor="middle" fill="var(--sl-color-gray-2)" font-size="10.5">• HTTPS Web UI on :8971 · WebRTC live view on :8555</text>
+    <text x="556" y="154" text-anchor="middle" fill="var(--sl-color-gray-2)" font-size="10.5">• Recording, motion, snapshots → /var/lib/headless-frigate/media</text>
+    <text x="556" y="180" text-anchor="middle" fill="var(--sl-color-gray-3)" font-size="10">Zero --privileged · Zero /dev passthrough · Auto-compiles .dgc in 0.71 s</text>
+  </svg>
+  <figcaption>Two host systemd bridges own the ISP, MFC, and Edge TPU while Frigate runs completely unprivileged in Docker.</figcaption>
+</figure>
+
+1. **`frigate-tpu.service`** runs `/usr/local/lib/headless-frigate/tpu-zmq-bridge.py` over `ipc:///run/headless-frigate/zmq_detector` (`0600`). On first startup, Frigate uploads its bundled `/cpu_model.tflite` (320×320 INT8 MobileDet COCO) over the local socket; the bridge strips CPU post-processing, compiles it on-device to an Abrolhos `.dgc` in **0.71 s**, caches it under `/var/lib/headless-frigate/models/`, and runs inference at **~272 FPS** burst (3.68 ms) with **0.15 ms** vectorized NumPy SSD decoding & NMS.
+2. **`frigate-camera.service`** (optional) runs `/usr/local/lib/headless-frigate/camera-mfc-publisher.py`, capturing 1–2 internal lenses via `camera-ctl`, hardware-encoding H.264 on Exynos MFC (`/dev/video7`), and remuxing with `ffmpeg -c:v copy` (zero CPU re-encoding) into Frigate's loopback `go2rtc` server (`rtsp://127.0.0.1:8554/<name>`).
+
+## Verified Live Performance *(Pixel 6 Pro `raven`)*
+
+| Workload | Total SoC Power (ODPM) | TPU Rail | Detect Speed | Temperature |
+|---|---|---|---|---|
+| **1 camera** (`front` 720p → MFC → Frigate + TPU @ 5 FPS) | **0.78 W** (`782 mW`) | `4.5 mW` | ~14 ms | `28.0 °C` |
+| **2 simultaneous cameras** (`ultrawide` + `telephoto` 720p → 2× MFC → Frigate + TPU) | **1.30 W** (`1305 mW`) | `4.5 mW` | `14.6 ms` (`0.0` skipped FPS) | `34.1 °C` |
+
+## Deployment
+
+Copy `examples/frigate/` to the phone (or clone the repo on the phone) and run `setup.sh` with your desired camera topology:
+
+<Tabs>
+  <TabItem label="2 Rear Cameras (Ultrawide + Telephoto)">
+    ```bash
+    sudo bash examples/frigate/setup.sh --cameras ultrawide,telephoto
+    ```
+  </TabItem>
+
+  <TabItem label="Rear + Front Simultaneous">
+    ```bash
+    # Works on both Pixel 6 Pro (raven) and Pixel 6 (oriole)
+    sudo bash examples/frigate/setup.sh --cameras rear,front
+    ```
+  </TabItem>
+
+  <TabItem label="Custom Camera Names + Night Vision">
+    ```bash
+    sudo bash examples/frigate/setup.sh \
+      --cameras yard=ultrawide,gate=telephoto \
+      --width 1280 --height 720 --fps 15 --bitrate 2000000 \
+      --night-mode auto --max-exposure-ms 200 --max-iso 4800 \
+      --focus-distance 0
+    ```
+  </TabItem>
+
+  <TabItem label="External RTSP Cameras Only (TPU NVR)">
+    ```bash
+    # Skips internal camera publisher; uses Tensor Edge TPU for LAN IP cameras
+    sudo bash examples/frigate/setup.sh --no-camera
+    ```
+
+    Then add your external LAN RTSP camera streams under `cameras:` in `/var/lib/headless-frigate/config/config.yml` (see the commented `front_door` template in `examples/frigate/config.yml`) and restart Frigate:
+
+    ```bash
+    sudo docker compose -f /var/lib/headless-frigate/docker-compose.yml restart frigate
+    ```
+
+    Because the Tensor Edge TPU sustains **~270 FPS** on MobileDet COCO, a single Pixel 6 / 6 Pro can serve object detection for dozens of 5 FPS LAN camera feeds.
+  </TabItem>
+</Tabs>
+
+*(You can also pre-enable Frigate bootstrap directly during first-boot provisioning in the [WebUSB Installer](/getting-started/web-installer/).)*
+
+### Accessing the Frigate Web UI
+
+- Open **`https://<phone-hostname>.local:8971`** (ports exposed: `8971` HTTPS UI/API, `8555/tcp` + `8555/udp` WebRTC; `8554` is bound to `127.0.0.1` only; unauthenticated port `5000` is intentionally not published).
+- Retrieve the auto-generated initial `admin` password:
+  ```bash
+  docker logs frigate | grep -A4 'Created a default user'
+  ```
+
+## Camera Aliases & Topology Rules
+
+| Alias | HAL Spec | Default Frigate Name | Sensor (`raven`) |
+|---|---|---|---|
+| `wide` | `0.2` | `pixel_wide` | Samsung GN1 (50 MP, `6.81 mm`) |
+| `ultrawide` | `0.3` | `pixel_ultrawide` | Sony IMX386 (12 MP, `2.35 mm`) |
+| `telephoto` / `tele` | `0.4` | `pixel_telephoto` | Sony IMX586 (48 MP 4× periscope, `19.00 mm`) |
+| `rear` | `0` | `pixel_rear` | Rear logical multi-cam |
+| `front` | `1` | `pixel_front` | Sony IMX663 (11 MP, `2.74 mm`) |
+
+<Aside type="caution" title="GS101 multi-camera rules">
+  Up to **2** internal cameras can run concurrently:
+  - 2 lenses on the **same** logical camera must use physical aliases (`wide,ultrawide`, `ultrawide,telephoto`, `wide,telephoto`).
+  - 2 lenses across **different** logical cameras must use logical aliases (`rear,front`).
+</Aside>
+
+## Complete `setup.sh` Option Reference
+
+| Flag | Default | Bounds / Notes |
+|---|---|---|
+| `--cameras <LIST>` | *(choose one)* | 1–2 comma-separated aliases, raw specs (`N`/`N.P`), or `name=spec` pairs. |
+| `--camera <SPEC>` | *(choose one)* | Single-camera shorthand. |
+| `--no-camera` | *(choose one)* | External LAN RTSP cameras only; disables internal publisher blocks in existing `config.yml` while preserving external `go2rtc` streams. |
+| `--width` / `--height` | `1280` / `720` | Even integers: `160..4096` and `120..3072`. |
+| `--fps` | `15` | `1..60` (also sets encoder `--gop $((FPS * 2))`). |
+| `--bitrate` | `2000000` | Target H.264 bitrate in bps (`> 0`). |
+| `--night-mode` | `off` | `off`, `auto`, or `on` slow-shutter color night vision. |
+| `--max-exposure-ms` | `200` | `33..500` ms. |
+| `--max-iso` | `4800` | `400..10000`. |
+| `--night-target-luma` | `75` | `20..180`. |
+| `--ev-comp` | `0` | `-24..24` (`1/6 EV` steps). |
+| `--focus-distance` | *(auto AF)* | `0` (infinity) or `0.000001..15.0` diopters (pre-validated against `min_focus_distance`). |
+| `--power-state` | `6` | `0..7` Edge TPU DarwiNN DVFS state. |
+| `--force-config` | Off | Overwrite an existing `/var/lib/headless-frigate/config/config.yml`. |
+| `--teardown` | Off | Stops & removes systemd services, brings down Docker Compose, removes `/usr/local/lib/headless-frigate`, while **preserving** `/var/lib/headless-frigate` (config, recordings, compiled models). |
+
+## Interaction with Brownout Guard
+
+By default, [`brownout-guard.service`](/operations/power-and-brownout/#brownout-protection-guard-brownout-guard) sets `SHED_UNITS=frigate-camera.service`. Regardless of charger type, if active battery drain reaches **`<= 15%` SOC** (sustained 60 s) or battery voltage sags **`<= 3450 mV`** (sustained 15 s) — for example on an unplugged phone or a weak 5 V / 500 mA USB-SDP port — the guard gracefully stops the camera/MFC publisher to prevent hardware brownout and automatically resumes it once power recovers.
+
+If you want to shed the TPU bridge too, add both to `/etc/headless-phone/brownout-guard.conf`:
+
+```ini title="/etc/headless-phone/brownout-guard.conf"
+SHED_UNITS=frigate-camera.service,frigate-tpu.service
+```
