@@ -49,6 +49,43 @@ export function Field({ id, label, hint, error, children, className }: FieldProp
   );
 }
 
+interface PasswordInputProps {
+  id: string;
+  value: string;
+  onChange: (value: string) => void;
+  placeholder?: string;
+  labelName: string;
+}
+
+export function PasswordInput({ id, value, onChange, placeholder, labelName }: PasswordInputProps) {
+  const [visible, setVisible] = useState(false);
+
+  return (
+    <div className="relative">
+      <input
+        id={id}
+        type={visible ? "text" : "password"}
+        autoComplete="new-password"
+        spellCheck={false}
+        autoCapitalize="none"
+        autoCorrect="off"
+        className="input input-password pr-14"
+        placeholder={placeholder}
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+      />
+      <button
+        type="button"
+        className="absolute top-1/2 right-2.5 -translate-y-1/2 cursor-pointer rounded px-1.5 py-0.5 text-xs font-medium text-muted hover:text-fg"
+        aria-label={visible ? `Hide ${labelName}` : `Show ${labelName}`}
+        onClick={() => setVisible((v) => !v)}
+      >
+        {visible ? "Hide" : "Show"}
+      </button>
+    </div>
+  );
+}
+
 interface CheckProps {
   checked: boolean;
   onChange: (checked: boolean) => void;
