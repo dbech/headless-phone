@@ -301,7 +301,7 @@ export function ConnectStep({
                   <Check checked={vbmetaAttested} onChange={onVbmetaAttestedChange}>
                     AVB verification is already disabled on slot <code>{targetSlot}</code> (for example from a previous{" "}
                     <code>headless-phone</code> install). For a first install over stock Android/GrapheneOS, go back and
-                    select the matching stock <code>vbmeta.img</code> under Image options.
+                    set Verified Boot to Automatic under Image options.
                   </Check>
                 )}
                 {needsExperimentalGate && (

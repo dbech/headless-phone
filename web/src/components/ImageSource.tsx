@@ -3,13 +3,13 @@ import { formatBytes, type ReleaseSummary } from "../api/releases";
 import { inspectVbmetaImage } from "../fastboot/vbmeta";
 import { DEVICE_CATALOG, type DeviceProfile } from "../types/devices";
 import {
-  createEmptyVbmetaSelection,
   detectLocalUserdataFormat,
   findSelectedRelease,
   releasesForDevice,
   type ImageFlowAction,
   type ImageSelectionState,
   type LocalImageSelection,
+  type VbmetaMode,
 } from "../types/image-selection";
 import { Check, Disclosure, Field, FileInput, Section, Switch } from "./ui";
 
@@ -162,13 +162,16 @@ function ImageOptions({
   const vbmetaReadSeqRef = useRef(0);
   const activeDeviceRef = useRef(device.codename);
   activeDeviceRef.current = device.codename;
+  const vb = selection.vbmeta;
+  const activeVbmetaModeRef = useRef<VbmetaMode>(vb.mode);
+  activeVbmetaModeRef.current = vb.mode;
 
   useEffect(() => {
     vbmetaReadSeqRef.current += 1;
     return () => {
       vbmetaReadSeqRef.current += 1;
     };
-  }, [device.codename]);
+  }, [device.codename, vb.mode]);
 
   const setLocalFile = (field: keyof LocalImageSelection, file: File | null) =>
     onDispatchImage({ type: "set_local_file", field, file });
@@ -177,7 +180,10 @@ function ImageOptions({
     const readSeq = ++vbmetaReadSeqRef.current;
     const expectedCodename = device.codename;
     if (!file) {
-      onDispatchImage({ type: "set_vbmeta", vbmeta: createEmptyVbmetaSelection() });
+      onDispatchImage({
+        type: "set_vbmeta",
+        vbmeta: { file: null, bytes: null, inspection: null, error: null, consented: false },
+      });
       return;
     }
     onDispatchImage({
@@ -186,14 +192,26 @@ function ImageOptions({
     });
     try {
       const bytes = new Uint8Array(await file.arrayBuffer());
-      if (vbmetaReadSeqRef.current !== readSeq || activeDeviceRef.current !== expectedCodename) return;
+      if (
+        vbmetaReadSeqRef.current !== readSeq ||
+        activeDeviceRef.current !== expectedCodename ||
+        activeVbmetaModeRef.current !== "custom"
+      ) {
+        return;
+      }
       const inspection = inspectVbmetaImage(bytes);
       onDispatchImage({
         type: "set_vbmeta",
         vbmeta: { file, bytes, inspection, error: null, consented: false },
       });
     } catch (err) {
-      if (vbmetaReadSeqRef.current !== readSeq || activeDeviceRef.current !== expectedCodename) return;
+      if (
+        vbmetaReadSeqRef.current !== readSeq ||
+        activeDeviceRef.current !== expectedCodename ||
+        activeVbmetaModeRef.current !== "custom"
+      ) {
+        return;
+      }
       onDispatchImage({
         type: "set_vbmeta",
         vbmeta: {
@@ -215,7 +233,6 @@ function ImageOptions({
   ];
 
   const userdataFormat = selection.local.userdataFile ? detectLocalUserdataFormat(selection.local.userdataFile) : null;
-  const vb = selection.vbmeta;
 
   return (
     <div className="space-y-5 border-l border-line pl-4 sm:pl-5">
@@ -294,35 +311,64 @@ function ImageOptions({
       </div>
 
       <div className="space-y-3">
-        <FileInput
-          id="vbmeta"
-          label={
-            <>
-              Stock <code>vbmeta.img</code> <span className="font-normal text-faint">(first install over Android only)</span>
-            </>
+        <Field
+          id="vbmeta-mode"
+          label="Verified Boot (vbmeta)"
+          hint={
+            vb.mode === "auto"
+              ? "Generates a minimal AVB0 header in your browser to disable verity and verification on the target slot. No stock vbmeta.img needed."
+              : vb.mode === "custom"
+                ? "Patches a matching stock or GrapheneOS vbmeta.img in your browser to disable verity and verification on the target slot."
+                : "Leaves vbmeta on the target slot untouched. Only use this if AVB is already disabled on that slot."
           }
-          accept=".img"
-          file={vb.file}
-          onFile={(f) => void handleVbmetaFile(f)}
-          hint="From the matching stock factory or GrapheneOS image. It is patched in the browser to disable verity and verification on the target slot."
-          error={vb.error ? `Rejected: ${vb.error}` : undefined}
-        />
-        {vb.inspection && vb.file && (
+        >
+          <select
+            id="vbmeta-mode"
+            className="input"
+            value={vb.mode}
+            onChange={(e) => {
+              vbmetaReadSeqRef.current += 1;
+              onDispatchImage({ type: "set_vbmeta_mode", mode: e.target.value as VbmetaMode });
+            }}
+          >
+            <option value="auto">Automatic — disable AVB on target slot (recommended)</option>
+            <option value="custom">Use a stock vbmeta.img file</option>
+            <option value="skip">Don't modify vbmeta (already disabled)</option>
+          </select>
+        </Field>
+
+        {vb.mode === "custom" && (
           <>
-            <p className="font-mono text-[13px] text-muted">
-              AVB0 v{vb.inspection.avbVersionMajor}.{vb.inspection.avbVersionMinor} · {formatBytes(vb.inspection.fileSize)}{" "}
-              · flags 0x{vb.inspection.originalFlags.toString(16)} → 0x{vb.inspection.patchedFlags.toString(16)}
-              {vb.inspection.releaseString ? ` · ${vb.inspection.releaseString}` : ""}
-            </p>
-            <Check
-              checked={vb.consented}
-              onChange={(consented) => {
-                if (vb.file) onDispatchImage({ type: "set_vbmeta_consent", file: vb.file, consented });
-              }}
-            >
-              This <code>vbmeta.img</code> matches the stock firmware on this phone, and I consent to disabling AVB
-              verity and verification on the target slot.
-            </Check>
+            <FileInput
+              id="vbmeta"
+              label={
+                <>
+                  Stock <code>vbmeta.img</code>
+                </>
+              }
+              accept=".img"
+              file={vb.file}
+              onFile={(f) => void handleVbmetaFile(f)}
+              error={vb.error ? `Rejected: ${vb.error}` : undefined}
+            />
+            {vb.inspection && vb.file && (
+              <>
+                <p className="font-mono text-[13px] text-muted">
+                  AVB0 v{vb.inspection.avbVersionMajor}.{vb.inspection.avbVersionMinor} · {formatBytes(vb.inspection.fileSize)}{" "}
+                  · flags 0x{vb.inspection.originalFlags.toString(16)} → 0x{vb.inspection.patchedFlags.toString(16)}
+                  {vb.inspection.releaseString ? ` · ${vb.inspection.releaseString}` : ""}
+                </p>
+                <Check
+                  checked={vb.consented}
+                  onChange={(consented) => {
+                    if (vb.file) onDispatchImage({ type: "set_vbmeta_consent", file: vb.file, consented });
+                  }}
+                >
+                  This <code>vbmeta.img</code> matches the stock firmware on this phone, and I consent to disabling AVB
+                  verity and verification on the target slot.
+                </Check>
+              </>
+            )}
           </>
         )}
       </div>

@@ -63,8 +63,9 @@ export function App() {
   const fastbootClient = useMemo(() => new WebUsbFastbootClient({ onLog: appendLog }), [appendLog]);
 
   // ── Safety gates ──────────────────────────────────────────────────────────
-  const hasConsentedVbmeta = Boolean(imageSelection.vbmeta.bytes && imageSelection.vbmeta.consented);
-  const needsVbmetaGate = !hasConsentedVbmeta;
+  const customVbmetaReady =
+    imageSelection.vbmeta.mode !== "custom" || Boolean(imageSelection.vbmeta.bytes && imageSelection.vbmeta.consented);
+  const needsVbmetaGate = imageSelection.vbmeta.mode === "skip";
   const needsDualSlotGate = preflight !== null && selectedDevice.bootctrlBackend === "devinfo";
   const needsExperimentalGate = selectedDevice.verificationStatus === "experimental";
   const includeUserdata = !imageSelection.bootOnly;
@@ -78,6 +79,7 @@ export function App() {
   const preflightGatesSatisfied =
     preflightMatchesSession &&
     preflight.blockingErrors.length === 0 &&
+    customVbmetaReady &&
     (!needsDualSlotGate || dualSlotAttested) &&
     (!needsVbmetaGate || vbmetaAttested) &&
     (!includeUserdata || sharedUserdataAcked) &&
@@ -352,7 +354,7 @@ export function App() {
         device={selectedDevice}
         config={config}
         bootOnly={imageSelection.bootOnly}
-        includeVbmeta={Boolean(imageSelection.vbmeta.bytes && imageSelection.vbmeta.consented)}
+        includeVbmeta={imageSelection.vbmeta.mode !== "skip"}
         targetSlot={targetSlot}
         frigateSupported={!frigateBlockedTag}
       />

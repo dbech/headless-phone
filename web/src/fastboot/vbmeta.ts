@@ -1,16 +1,18 @@
 /**
- * Client-side Android Verified Boot (AVB 2.0) vbmeta header validator & flag patcher.
+ * Client-side Android Verified Boot (AVB 2.0) vbmeta generator, validator & flag patcher.
  *
- * Mirrors `fastboot --disable-verity --disable-verification flash vbmeta_<slot> vbmeta.img`
- * without redistributing any stock Google/GrapheneOS vbmeta binaries: users supply their own
- * matching stock `vbmeta.img`, and we validate the AVB0 header bounds and set flags |= 0x03
- * (AVB_VBMETA_IMAGE_FLAGS_HASHTREE_DISABLED | AVB_VBMETA_IMAGE_FLAGS_VERIFICATION_DISABLED)
- * at big-endian uint32 offset 120.
+ * Generates a minimal 4 KiB empty AVB0 vbmeta header (`algorithm_type = 0`, `flags = 0x03`,
+ * zero proprietary bytes — equivalent to `avbtool make_vbmeta_image --flags 3 --padding_size 4096`)
+ * so first-time installers coming from stock Android/GrapheneOS don't need to extract a stock
+ * `vbmeta.img`. Also supports validating and patching (`flags |= 0x03`) a user-supplied stock
+ * `vbmeta.img`, mirroring `fastboot --disable-verity --disable-verification flash vbmeta_<slot>`.
  *
  * Reference: AOSP external/avb/libavb/avb_vbmeta_image.h (AvbVBMetaImageHeader, 256 bytes).
  */
 
 export const AVB_VBMETA_HEADER_SIZE = 256;
+export const AVB_EMPTY_VBMETA_SIZE = 4096;
+export const AVB_EMPTY_RELEASE_STRING = "headless-phone avb0";
 export const AVB_VBMETA_FLAGS_OFFSET = 120;
 export const AVB_FLAG_HASHTREE_DISABLED = 0x01;
 export const AVB_FLAG_VERIFICATION_DISABLED = 0x02;
@@ -92,6 +94,32 @@ export function inspectVbmetaImage(bytes: Uint8Array, partitionLimitBytes?: numb
     patchedFlags: (originalFlags | AVB_FLAGS_DISABLE_BOTH) >>> 0,
     releaseString,
   };
+}
+
+/**
+ * Build a 4 KiB empty AVB0 vbmeta image with HASHTREE_DISABLED | VERIFICATION_DISABLED (0x03)
+ * and AVB_ALGORITHM_TYPE_NONE (0), containing zero proprietary bytes.
+ */
+export function createEmptyDisabledVbmeta(): Uint8Array {
+  const bytes = new Uint8Array(AVB_EMPTY_VBMETA_SIZE);
+  // Offset 0..3: "AVB0" magic
+  bytes[0] = 0x41;
+  bytes[1] = 0x56;
+  bytes[2] = 0x42;
+  bytes[3] = 0x30;
+
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  // Offset 4..11: required_libavb_version_major = 1, minor = 0
+  view.setUint32(4, 1, false);
+  view.setUint32(8, 0, false);
+  // Offsets 12..119 remain 0 (auth_size=0, aux_size=0, algorithm_type=0, descriptors=0, rollback_index=0).
+  // Offset 120..123: flags = HASHTREE_DISABLED | VERIFICATION_DISABLED (0x03)
+  view.setUint32(AVB_VBMETA_FLAGS_OFFSET, AVB_FLAGS_DISABLE_BOTH, false);
+  // Offset 128..175: NUL-terminated ASCII release_string (48 bytes max)
+  const relBytes = new TextEncoder().encode(AVB_EMPTY_RELEASE_STRING);
+  bytes.set(relBytes.subarray(0, 47), 128);
+
+  return bytes;
 }
 
 /**

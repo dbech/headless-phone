@@ -13,7 +13,10 @@ export interface LocalImageSelection {
   userdataFile: File | null;
 }
 
+export type VbmetaMode = "auto" | "custom" | "skip";
+
 export interface VbmetaSelection {
+  mode: VbmetaMode;
   file: File | null;
   bytes: Uint8Array | null;
   inspection: VbmetaInspection | null;
@@ -29,8 +32,8 @@ export interface ImageSelectionState {
   vbmeta: VbmetaSelection;
 }
 
-export function createEmptyVbmetaSelection(): VbmetaSelection {
-  return { file: null, bytes: null, inspection: null, error: null, consented: false };
+export function createEmptyVbmetaSelection(mode: VbmetaMode = "auto"): VbmetaSelection {
+  return { mode, file: null, bytes: null, inspection: null, error: null, consented: false };
 }
 
 export function createInitialImageSelection(): ImageSelectionState {
@@ -61,7 +64,8 @@ export type ImageFlowAction =
   | { type: "set_release_tag"; tag: string; onlyIfEmpty?: boolean }
   | { type: "set_boot_only"; bootOnly: boolean }
   | { type: "set_local_file"; field: keyof LocalImageSelection; file: File | null }
-  | { type: "set_vbmeta"; vbmeta: VbmetaSelection }
+  | { type: "set_vbmeta_mode"; mode: VbmetaMode }
+  | { type: "set_vbmeta"; vbmeta: Omit<VbmetaSelection, "mode"> }
   | { type: "set_vbmeta_consent"; file: File; consented: boolean }
   | { type: "set_shared_userdata_acked"; acked: boolean }
   | { type: "set_vbmeta_attested"; attested: boolean }
@@ -75,10 +79,6 @@ export function createInitialImageFlowState(): ImageFlowState {
     sharedUserdataAcked: false,
     vbmetaAttested: false,
   };
-}
-
-function hasConsentedVbmeta(vb: VbmetaSelection): boolean {
-  return Boolean(vb.bytes && vb.consented);
 }
 
 export function imageFlowReducer(state: ImageFlowState, action: ImageFlowAction): ImageFlowState {
@@ -102,28 +102,34 @@ export function imageFlowReducer(state: ImageFlowState, action: ImageFlowAction)
           local: { ...state.selection.local, [action.field]: action.file },
         },
       };
-    case "set_vbmeta": {
-      const hadConsented = hasConsentedVbmeta(state.selection.vbmeta);
-      const nowConsented = hasConsentedVbmeta(action.vbmeta);
+    case "set_vbmeta_mode":
+      if (action.mode === state.selection.vbmeta.mode) return state;
       return {
         ...state,
-        selection: { ...state.selection, vbmeta: action.vbmeta },
-        vbmetaAttested: hadConsented && !nowConsented ? false : state.vbmetaAttested,
+        selection: { ...state.selection, vbmeta: createEmptyVbmetaSelection(action.mode) },
+        vbmetaAttested: false,
+      };
+    case "set_vbmeta": {
+      if (state.selection.vbmeta.mode !== "custom") return state;
+      return {
+        ...state,
+        selection: { ...state.selection, vbmeta: { ...action.vbmeta, mode: "custom" } },
+        vbmetaAttested: false,
       };
     }
     case "set_vbmeta_consent": {
       const cur = state.selection.vbmeta;
-      if (cur.file !== action.file || !cur.bytes || !cur.inspection) return state;
-      const nextVb = { ...cur, consented: action.consented };
+      if (cur.mode !== "custom" || cur.file !== action.file || !cur.bytes || !cur.inspection) return state;
       return {
         ...state,
-        selection: { ...state.selection, vbmeta: nextVb },
-        vbmetaAttested: hasConsentedVbmeta(cur) && !hasConsentedVbmeta(nextVb) ? false : state.vbmetaAttested,
+        selection: { ...state.selection, vbmeta: { ...cur, consented: action.consented } },
+        vbmetaAttested: false,
       };
     }
     case "set_shared_userdata_acked":
       return { ...state, sharedUserdataAcked: action.acked };
     case "set_vbmeta_attested":
+      if (action.attested && state.selection.vbmeta.mode !== "skip") return state;
       return { ...state, vbmetaAttested: action.attested };
     case "reset_acks":
       return { ...state, sharedUserdataAcked: false, vbmetaAttested: false };
@@ -132,7 +138,7 @@ export function imageFlowReducer(state: ImageFlowState, action: ImageFlowAction)
         selection: {
           ...state.selection,
           selectedReleaseTag: action.releaseTag,
-          vbmeta: createEmptyVbmetaSelection(),
+          vbmeta: createEmptyVbmetaSelection(state.selection.vbmeta.mode),
         },
         sharedUserdataAcked: false,
         vbmetaAttested: false,
@@ -174,7 +180,8 @@ export function imageSelectionProblem(
   releases: ReleaseSummary[],
   releasesLoading: boolean
 ): string | null {
-  if (selection.vbmeta.file) {
+  if (selection.vbmeta.mode === "custom") {
+    if (!selection.vbmeta.file) return "Select a stock vbmeta.img in Image options, or switch Verified Boot to Automatic.";
     if (selection.vbmeta.error) return "The selected vbmeta.img is not valid.";
     if (!selection.vbmeta.inspection) return "Reading vbmeta.img…";
     if (!selection.vbmeta.consented) return "Confirm the vbmeta.img consent in Image options.";
