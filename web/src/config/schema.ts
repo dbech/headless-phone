@@ -1,0 +1,309 @@
+import { parseSshKeysBlock, type ValidatedSshKey } from "./ssh-key";
+
+export const FACTORY_USER = "pixel";
+export const FACTORY_PASSWORD_DOC = "headless";
+export const DEFAULT_CHARGE_START = 55;
+export const DEFAULT_CHARGE_STOP = 70;
+
+export type WifiSecurityMode = "wpa2" | "wpa3" | "open";
+export type StaticIpTarget = "none" | "wired" | "wifi";
+export type ChargeLimitPreset = "server-safe" | "balanced" | "extended" | "custom";
+
+export interface FrigatePresetConfig {
+  enabled: boolean;
+  /** Either "--no-camera" or a validated comma-separated lens alias list (e.g., "ultrawide,telephoto"). */
+  cameraMode: "internal" | "external-only";
+  cameras: string;
+  width: number;
+  height: number;
+  fps: number;
+  bitrate: number;
+  powerState: number;
+  /** Pinned GitHub release tag or commit SHA + verified SHA-256 of its source archive. */
+  pinnedRef: string;
+  pinnedArchiveSha256: string;
+}
+
+export interface HeadlessConfig {
+  /** If false, flashes stock userdata with zero ext4 edits (wired DHCP + pixel/headless). */
+  customize: boolean;
+  hostname: string;
+  timezone: string;
+
+  username: string;
+  password: string;
+  sshKeysText: string;
+  disablePasswordAuth: boolean;
+  /** When disablePasswordAuth is true, keeping user=pixel, and password is empty: lock factory password. */
+  lockFactoryPassword: boolean;
+
+  wifiEnabled: boolean;
+  wifiSsid: string;
+  wifiSecurity: WifiSecurityMode;
+  wifiPsk: string;
+  wifiCountry: string;
+
+  staticIpTarget: StaticIpTarget;
+  /** Which Linux wired interface glob to bind static IP to when staticIpTarget === "wired". */
+  wiredMatchGlob: "en*" | "eth*";
+  staticIpCidr: string;
+  gateway: string;
+  dnsServers: string;
+
+  chargePreset: ChargeLimitPreset;
+  chargeStart: number;
+  chargeStop: number;
+
+  frigate: FrigatePresetConfig;
+}
+
+export function createDefaultConfig(): HeadlessConfig {
+  let detectedTz = "UTC";
+  try {
+    const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    if (tz && /^[A-Za-z0-9_+-]+(?:\/[A-Za-z0-9_+-]+)*$/.test(tz)) {
+      detectedTz = tz;
+    }
+  } catch {
+    detectedTz = "UTC";
+  }
+
+  return {
+    customize: false,
+    hostname: "",
+    timezone: detectedTz,
+    username: FACTORY_USER,
+    password: "",
+    sshKeysText: "",
+    disablePasswordAuth: false,
+    lockFactoryPassword: true,
+    wifiEnabled: false,
+    wifiSsid: "",
+    wifiSecurity: "wpa2",
+    wifiPsk: "",
+    wifiCountry: "",
+    staticIpTarget: "none",
+    wiredMatchGlob: "en*",
+    staticIpCidr: "",
+    gateway: "",
+    dnsServers: "",
+    chargePreset: "server-safe",
+    chargeStart: DEFAULT_CHARGE_START,
+    chargeStop: DEFAULT_CHARGE_STOP,
+    frigate: {
+      enabled: false,
+      cameraMode: "internal",
+      cameras: "ultrawide,telephoto",
+      width: 1280,
+      height: 720,
+      fps: 15,
+      bitrate: 2000000,
+      powerState: 6,
+      pinnedRef: "",
+      pinnedArchiveSha256: "",
+    },
+  };
+}
+
+export const CHARGE_PRESET_VALUES: Record<Exclude<ChargeLimitPreset, "custom">, { start: number; stop: number; label: string }> = {
+  "server-safe": { start: 55, stop: 70, label: "24/7 Server Safe (55%–70%, built-in default)" },
+  balanced: { start: 60, stop: 80, label: "Balanced (60%–80%)" },
+  extended: { start: 75, stop: 90, label: "Extended Reserve (75%–90%)" },
+};
+
+const HOSTNAME_RE = /^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$/;
+const USERNAME_RE = /^[a-z_][a-z0-9_-]{0,31}$/;
+const TIMEZONE_RE = /^[A-Za-z0-9_+-]+(?:\/[A-Za-z0-9_+-]+)*$/;
+const COUNTRY_RE = /^[A-Z]{2}$/;
+const IPV4_RE = /^(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)$/;
+const CIDR4_RE = /^(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\/(?:3[0-2]|[12]?\d)$/;
+const CAMERA_TOKEN_RE = /^(?:wide|ultrawide|telephoto|tele|rear|front|0|1|0\.2|0\.3|0\.4)$/;
+const PINNED_REF_RE = /^(?:v[0-9A-Za-z._-]{1,63}|[0-9a-f]{40})$/;
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
+
+export interface ConfigValidationResult {
+  valid: boolean;
+  errors: string[];
+  warnings: string[];
+  parsedSshKeys: ValidatedSshKey[];
+  parsedDns: string[];
+}
+
+export function validateHeadlessConfig(
+  cfg: HeadlessConfig,
+  options?: { allowedCameraIds?: string[]; frigateSupported?: boolean }
+): ConfigValidationResult {
+  const errors: string[] = [];
+  const warnings: string[] = [];
+  const { validKeys, errors: sshKeyErrors } = parseSshKeysBlock(cfg.sshKeysText);
+  const parsedDns: string[] = [];
+
+  if (!cfg.customize) {
+    return { valid: true, errors: [], warnings: [], parsedSshKeys: [], parsedDns: [] };
+  }
+
+  const host = cfg.hostname.trim();
+  if (host && !HOSTNAME_RE.test(host)) {
+    errors.push("Hostname must be 1–63 ASCII letters, digits, or hyphens (cannot start or end with a hyphen).");
+  }
+
+  const tz = cfg.timezone.trim();
+  if (tz && !TIMEZONE_RE.test(tz)) {
+    errors.push(`Invalid timezone format: ${JSON.stringify(tz)}`);
+  }
+
+  const user = (cfg.username.trim() || FACTORY_USER);
+  if (user === "root") {
+    errors.push(
+      "Username 'root' is not allowed because sshd ships with PermitRootLogin no and the root account is locked; choose a non-root sudo user (e.g. 'pixel' or 'ops')."
+    );
+  } else if (!USERNAME_RE.test(user)) {
+    errors.push(`Invalid Linux username '${user}' (must match ^[a-z_][a-z0-9_-]{0,31}$).`);
+  }
+
+  for (const e of sshKeyErrors) {
+    errors.push(`SSH key error — ${e}`);
+  }
+
+  if (cfg.disablePasswordAuth && validKeys.length === 0) {
+    errors.push("Disabling SSH password authentication requires at least one valid SSH public key.");
+  }
+
+  // Prevent locking out the user when replacing the factory `pixel` account.
+  if (user !== FACTORY_USER && !cfg.password && validKeys.length === 0) {
+    errors.push(
+      `Creating custom admin user '${user}' locks the default 'pixel' account — provide a password or at least one valid SSH public key so you can log in.`
+    );
+  }
+
+  if (cfg.disablePasswordAuth && user === FACTORY_USER && !cfg.password) {
+    if (cfg.lockFactoryPassword) {
+      warnings.push(
+        "Factory password for 'pixel' will be locked (key-only SSH + passwordless sudo remain active; USB ttyGS0 serial console will not accept a password login)."
+      );
+    } else {
+      warnings.push(
+        "SSH password auth is disabled, but the factory 'pixel' password ('headless') remains active for USB ttyGS0 serial login unless you set a new password or lock it."
+      );
+    }
+  }
+
+  if (cfg.wifiEnabled) {
+    const ssid = cfg.wifiSsid.trim();
+    if (!ssid) {
+      errors.push("Wi-Fi SSID is required when Wi-Fi is enabled.");
+    } else if (new TextEncoder().encode(ssid).byteLength > 32) {
+      errors.push("Wi-Fi SSID cannot exceed 32 UTF-8 bytes.");
+    }
+    if (cfg.wifiSecurity !== "open") {
+      if (!cfg.wifiPsk) {
+        errors.push("Wi-Fi passphrase is required for WPA2/WPA3 networks.");
+      } else if (cfg.wifiPsk.length < 8 || cfg.wifiPsk.length > 63) {
+        errors.push("WPA2/WPA3 passphrase must be 8–63 characters.");
+      }
+    }
+    const cc = cfg.wifiCountry.trim().toUpperCase();
+    if (cc && !COUNTRY_RE.test(cc)) {
+      errors.push("Wi-Fi country code must be a 2-letter ISO-3166-1 alpha-2 code (e.g. US, AU, GB, DE).");
+    }
+  }
+
+  if (cfg.staticIpTarget === "wifi" && !cfg.wifiEnabled) {
+    errors.push("Static IP target is set to Wi-Fi, but Wi-Fi is disabled.");
+  }
+
+  if (cfg.staticIpTarget !== "none") {
+    const cidr = cfg.staticIpCidr.trim();
+    if (!CIDR4_RE.test(cidr)) {
+      errors.push("Static IP must be a valid IPv4 CIDR (for example: 192.168.88.50/24).");
+    }
+    const gw = cfg.gateway.trim();
+    if (gw && !IPV4_RE.test(gw)) {
+      errors.push("Default gateway must be a valid IPv4 address (for example: 192.168.88.1).");
+    }
+    const rawDns = cfg.dnsServers
+      .split(/[\s,]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    for (const d of rawDns) {
+      if (!IPV4_RE.test(d)) {
+        errors.push(`Invalid DNS IPv4 address: '${d}'`);
+      } else {
+        parsedDns.push(d);
+      }
+    }
+  }
+
+  // Charge limit thresholds (matches headless-charge-limit.sh: 20 <= start < stop <= 100)
+  const { start, stop } = resolveChargeThresholds(cfg);
+  if (!Number.isInteger(start) || !Number.isInteger(stop)) {
+    errors.push("Battery charge start/stop levels must be whole integers.");
+  } else if (start < 20 || stop > 100 || start >= stop) {
+    errors.push(`Battery charge thresholds must satisfy 20 <= start < stop <= 100 (got ${start}%–${stop}%).`);
+  }
+
+  if (cfg.frigate.enabled) {
+    if (options?.frigateSupported === false) {
+      errors.push(
+        "The selected release/rootfs does not include headless-tpu.py, headless-mfc-encode.py, and Docker Compose required by the Frigate NVR example."
+      );
+    }
+    if (!PINNED_REF_RE.test(cfg.frigate.pinnedRef.trim())) {
+      errors.push("Frigate example bootstrap requires a pinned release tag or 40-char commit SHA.");
+    }
+    if (!SHA256_HEX_RE.test(cfg.frigate.pinnedArchiveSha256.trim())) {
+      errors.push("Frigate example bootstrap requires a verified SHA-256 digest for the pinned repository archive.");
+    }
+    if (cfg.frigate.cameraMode === "internal") {
+      const tokens = cfg.frigate.cameras
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean);
+      if (tokens.length < 1 || tokens.length > 2) {
+        errors.push("GS101 ISP supports 1 or 2 concurrent internal cameras for Frigate.");
+      }
+      for (const tok of tokens) {
+        if (!CAMERA_TOKEN_RE.test(tok)) {
+          errors.push(`Unsupported Frigate camera alias: '${tok}'`);
+        }
+      }
+      if (options?.allowedCameraIds && !options.allowedCameraIds.includes(cfg.frigate.cameras)) {
+        warnings.push(
+          `Custom camera combination '${cfg.frigate.cameras}' is outside the curated presets for this device; verify sensor IDs with 'headless-camera.py list-cameras'.`
+        );
+      }
+    }
+    const { width, height, fps, bitrate, powerState } = cfg.frigate;
+    if (!Number.isInteger(width) || width < 160 || width > 4096 || width % 2 !== 0) {
+      errors.push("Frigate camera width must be an even integer in 160..4096.");
+    }
+    if (!Number.isInteger(height) || height < 120 || height > 3072 || height % 2 !== 0) {
+      errors.push("Frigate camera height must be an even integer in 120..3072.");
+    }
+    if (!Number.isInteger(fps) || fps < 1 || fps > 60) {
+      errors.push("Frigate FPS must be an integer in 1..60.");
+    }
+    if (!Number.isInteger(bitrate) || bitrate < 100_000 || bitrate > 50_000_000) {
+      errors.push("Frigate bitrate must be between 100,000 and 50,000,000 bps.");
+    }
+    if (!Number.isInteger(powerState) || powerState < 0 || powerState > 7) {
+      errors.push("Tensor Edge TPU power state must be an integer in 0..7.");
+    }
+  }
+
+  return {
+    valid: errors.length === 0,
+    errors,
+    warnings,
+    parsedSshKeys: validKeys,
+    parsedDns,
+  };
+}
+
+export function resolveChargeThresholds(cfg: HeadlessConfig): { start: number; stop: number } {
+  if (cfg.chargePreset === "custom") {
+    return { start: cfg.chargeStart, stop: cfg.chargeStop };
+  }
+  const preset = CHARGE_PRESET_VALUES[cfg.chargePreset];
+  return { start: preset.start, stop: preset.stop };
+}

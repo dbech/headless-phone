@@ -1,0 +1,457 @@
+import type { ReactNode } from "react";
+import { parseSshKeysBlock } from "../config/ssh-key";
+import {
+  CHARGE_PRESET_VALUES,
+  FACTORY_USER,
+  resolveChargeThresholds,
+  type ChargeLimitPreset,
+  type ConfigValidationResult,
+  type HeadlessConfig,
+} from "../config/schema";
+import type { DeviceProfile } from "../types/devices";
+import { Check, Disclosure, Field, Section, Switch } from "./ui";
+
+/**
+ * The form has no "customise" switch: first-boot seeding is enabled as soon as any setting differs from the
+ * stock image defaults, so an untouched form still flashes the pristine rootfs (wired DHCP, pixel / headless).
+ */
+export function withDerivedCustomize(cfg: HeadlessConfig, defaults: HeadlessConfig): HeadlessConfig {
+  const customize =
+    cfg.hostname.trim() !== "" ||
+    (cfg.username.trim() || FACTORY_USER) !== FACTORY_USER ||
+    cfg.password !== "" ||
+    cfg.sshKeysText.trim() !== "" ||
+    cfg.disablePasswordAuth ||
+    cfg.wifiEnabled ||
+    cfg.staticIpTarget !== "none" ||
+    cfg.timezone.trim() !== defaults.timezone ||
+    cfg.chargePreset !== defaults.chargePreset ||
+    cfg.frigate.enabled;
+  return cfg.customize === customize ? cfg : { ...cfg, customize };
+}
+
+interface Props {
+  device: DeviceProfile;
+  config: HeadlessConfig;
+  onChange: (next: HeadlessConfig) => void;
+  validation: ConfigValidationResult;
+  frigateBlockedTag: string | null;
+}
+
+export function FirstBootSettings({ device, config, onChange, validation, frigateBlockedTag }: Props) {
+  const set = <K extends keyof HeadlessConfig>(key: K, value: HeadlessConfig[K]) => onChange({ ...config, [key]: value });
+  const setFrigate = (patch: Partial<HeadlessConfig["frigate"]>) =>
+    onChange({ ...config, frigate: { ...config.frigate, ...patch } });
+
+  const ssh = parseSshKeysBlock(config.sshKeysText);
+  const keyCount = ssh.validKeys.length;
+  const otherErrors = config.customize ? validation.errors.filter((e) => !e.startsWith("SSH key error")) : [];
+
+  const handleChargePreset = (preset: ChargeLimitPreset) => {
+    if (preset === "custom") {
+      onChange({ ...config, chargePreset: "custom" });
+    } else {
+      const vals = CHARGE_PRESET_VALUES[preset];
+      onChange({ ...config, chargePreset: preset, chargeStart: vals.start, chargeStop: vals.stop });
+    }
+  };
+  const thresholds = resolveChargeThresholds(config);
+
+  return (
+    <Section title="First boot">
+      <p className="-mt-2 mb-5 text-sm text-muted">
+        Leave these empty to boot the stock image: wired Ethernet with DHCP, login <code>pixel</code> /{" "}
+        <code>headless</code>. Settings are written into the image in your browser.
+      </p>
+
+      <div className="space-y-5">
+        <div className="grid gap-5 sm:grid-cols-2">
+          <Field
+            id="cfg-hostname"
+            label="Hostname"
+            hint={
+              <>
+                Blank: <code>{device.codename}-&lt;serial&gt;</code>
+              </>
+            }
+          >
+            <input
+              id="cfg-hostname"
+              className="input font-mono"
+              spellCheck={false}
+              autoCapitalize="none"
+              autoCorrect="off"
+              placeholder={`${device.codename}-node1`}
+              value={config.hostname}
+              onChange={(e) => set("hostname", e.target.value)}
+            />
+          </Field>
+          <Field
+            id="cfg-user"
+            label="Username"
+            hint={config.username.trim() && config.username.trim() !== FACTORY_USER ? "The pixel account will be locked." : undefined}
+          >
+            <input
+              id="cfg-user"
+              className="input font-mono"
+              spellCheck={false}
+              autoCapitalize="none"
+              autoCorrect="off"
+              placeholder={FACTORY_USER}
+              value={config.username}
+              onChange={(e) => set("username", e.target.value)}
+            />
+          </Field>
+        </div>
+
+        <Field
+          id="cfg-ssh-keys"
+          label="SSH public key"
+          error={ssh.errors.length > 0 ? ssh.errors.join(" ") : undefined}
+          hint={
+            keyCount > 0 ? (
+              <span className="text-ok">
+                {keyCount} valid key{keyCount === 1 ? "" : "s"}
+              </span>
+            ) : (
+              "One key per line, e.g. the contents of ~/.ssh/id_ed25519.pub"
+            )
+          }
+        >
+          <textarea
+            id="cfg-ssh-keys"
+            rows={3}
+            className="input break-all"
+            spellCheck={false}
+            placeholder="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA… you@laptop"
+            aria-invalid={ssh.errors.length > 0}
+            value={config.sshKeysText}
+            onChange={(e) => set("sshKeysText", e.target.value)}
+          />
+        </Field>
+
+        <div className="space-y-4">
+          <Switch
+            checked={config.wifiEnabled}
+            onChange={(v) => set("wifiEnabled", v)}
+            description={config.wifiEnabled ? undefined : "Off: wired Ethernet with DHCP."}
+          >
+            Wi-Fi
+          </Switch>
+          {config.wifiEnabled && (
+            <div className="grid gap-5 sm:grid-cols-2">
+              <Field id="cfg-ssid" label="Network name (SSID)">
+                <input
+                  id="cfg-ssid"
+                  className="input"
+                  spellCheck={false}
+                  value={config.wifiSsid}
+                  onChange={(e) => set("wifiSsid", e.target.value)}
+                />
+              </Field>
+              <Field id="cfg-wifi-sec" label="Security">
+                <select
+                  id="cfg-wifi-sec"
+                  className="input"
+                  value={config.wifiSecurity}
+                  onChange={(e) => set("wifiSecurity", e.target.value as HeadlessConfig["wifiSecurity"])}
+                >
+                  <option value="wpa2">WPA2 / WPA3 transition</option>
+                  <option value="wpa3">WPA3 only</option>
+                  <option value="open">Open</option>
+                </select>
+              </Field>
+              {config.wifiSecurity !== "open" && (
+                <Field id="cfg-psk" label="Passphrase">
+                  <input
+                    id="cfg-psk"
+                    type="password"
+                    autoComplete="new-password"
+                    className="input"
+                    placeholder="8–63 characters"
+                    value={config.wifiPsk}
+                    onChange={(e) => set("wifiPsk", e.target.value)}
+                  />
+                </Field>
+              )}
+              <Field id="cfg-cc" label="Country" hint="Two-letter code, e.g. US, AU, DE">
+                <input
+                  id="cfg-cc"
+                  className="input font-mono uppercase placeholder:normal-case"
+                  maxLength={2}
+                  spellCheck={false}
+                  placeholder="Optional"
+                  value={config.wifiCountry}
+                  onChange={(e) => set("wifiCountry", e.target.value.toUpperCase())}
+                />
+              </Field>
+            </div>
+          )}
+        </div>
+
+        <Disclosure summary="More options">
+          <div className="space-y-6 border-l border-line pl-4 sm:pl-5">
+            <Group title="Locale">
+              <Field id="cfg-tz" label="Timezone" className="sm:max-w-xs">
+                <input
+                  id="cfg-tz"
+                  className="input font-mono"
+                  spellCheck={false}
+                  placeholder="UTC"
+                  value={config.timezone}
+                  onChange={(e) => set("timezone", e.target.value)}
+                />
+              </Field>
+            </Group>
+
+            <Group title="SSH">
+              <Field id="cfg-pass" label="Password" hint="Blank keeps the default (headless) or key-only login." className="sm:max-w-xs">
+                <input
+                  id="cfg-pass"
+                  type="password"
+                  autoComplete="new-password"
+                  className="input"
+                  value={config.password}
+                  onChange={(e) => set("password", e.target.value)}
+                />
+              </Field>
+              <Check
+                checked={config.disablePasswordAuth}
+                disabled={keyCount === 0 && !config.disablePasswordAuth}
+                onChange={(v) => set("disablePasswordAuth", v)}
+                description={keyCount === 0 ? "Add an SSH public key first." : undefined}
+              >
+                Disable SSH password login
+              </Check>
+              {config.disablePasswordAuth && (config.username.trim() || FACTORY_USER) === FACTORY_USER && !config.password && (
+                <Check
+                  checked={config.lockFactoryPassword}
+                  onChange={(v) => set("lockFactoryPassword", v)}
+                  description="Also stops the default password working on the USB serial console."
+                >
+                  Lock the factory <code>pixel</code> password
+                </Check>
+              )}
+            </Group>
+
+            <Group title="Static IPv4">
+              <div className="grid gap-5 sm:grid-cols-2">
+                <Field id="cfg-static-target" label="Address">
+                  <select
+                    id="cfg-static-target"
+                    className="input"
+                    value={config.staticIpTarget}
+                    onChange={(e) => set("staticIpTarget", e.target.value as HeadlessConfig["staticIpTarget"])}
+                  >
+                    <option value="none">DHCP</option>
+                    <option value="wired">Static on Ethernet</option>
+                    <option value="wifi" disabled={!config.wifiEnabled}>
+                      Static on Wi-Fi
+                    </option>
+                  </select>
+                </Field>
+                {config.staticIpTarget === "wired" && (
+                  <Field id="cfg-wired-glob" label="Interface">
+                    <select
+                      id="cfg-wired-glob"
+                      className="input font-mono"
+                      value={config.wiredMatchGlob}
+                      onChange={(e) => set("wiredMatchGlob", e.target.value as "en*" | "eth*")}
+                    >
+                      <option value="en*">en*</option>
+                      <option value="eth*">eth*</option>
+                    </select>
+                  </Field>
+                )}
+              </div>
+              {config.staticIpTarget !== "none" && (
+                <div className="grid gap-5 sm:grid-cols-3">
+                  <Field id="cfg-cidr" label="Address / prefix">
+                    <input
+                      id="cfg-cidr"
+                      className="input font-mono"
+                      spellCheck={false}
+                      placeholder="192.168.1.50/24"
+                      value={config.staticIpCidr}
+                      onChange={(e) => set("staticIpCidr", e.target.value)}
+                    />
+                  </Field>
+                  <Field id="cfg-gw" label="Gateway">
+                    <input
+                      id="cfg-gw"
+                      className="input font-mono"
+                      spellCheck={false}
+                      placeholder="192.168.1.1"
+                      value={config.gateway}
+                      onChange={(e) => set("gateway", e.target.value)}
+                    />
+                  </Field>
+                  <Field id="cfg-dns" label="DNS">
+                    <input
+                      id="cfg-dns"
+                      className="input font-mono"
+                      spellCheck={false}
+                      placeholder="1.1.1.1, 9.9.9.9"
+                      value={config.dnsServers}
+                      onChange={(e) => set("dnsServers", e.target.value)}
+                    />
+                  </Field>
+                </div>
+              )}
+            </Group>
+
+            <Group title="Battery">
+              <Field
+                id="cfg-charge"
+                label="Charge limit"
+                hint="Keeps the battery healthy while the phone stays plugged in."
+                className="sm:max-w-xs"
+              >
+                <select
+                  id="cfg-charge"
+                  className="input"
+                  value={config.chargePreset}
+                  onChange={(e) => handleChargePreset(e.target.value as ChargeLimitPreset)}
+                >
+                  {(Object.keys(CHARGE_PRESET_VALUES) as Array<Exclude<ChargeLimitPreset, "custom">>).map((p) => (
+                    <option key={p} value={p}>
+                      {CHARGE_PRESET_VALUES[p].start}–{CHARGE_PRESET_VALUES[p].stop}%
+                      {p === "server-safe" ? " (default)" : ""}
+                    </option>
+                  ))}
+                  <option value="custom">Custom</option>
+                </select>
+              </Field>
+              {config.chargePreset === "custom" && (
+                <div className="grid max-w-sm grid-cols-2 gap-5">
+                  <Field id="cfg-cstart" label="Start at %">
+                    <input
+                      id="cfg-cstart"
+                      type="number"
+                      min={20}
+                      max={99}
+                      className="input font-mono"
+                      value={thresholds.start}
+                      onChange={(e) => set("chargeStart", Number.parseInt(e.target.value, 10) || 20)}
+                    />
+                  </Field>
+                  <Field id="cfg-cstop" label="Stop at %">
+                    <input
+                      id="cfg-cstop"
+                      type="number"
+                      min={21}
+                      max={100}
+                      className="input font-mono"
+                      value={thresholds.stop}
+                      onChange={(e) => set("chargeStop", Number.parseInt(e.target.value, 10) || 70)}
+                    />
+                  </Field>
+                </div>
+              )}
+            </Group>
+
+            <Group title="Workloads">
+              <p className="text-sm text-muted">Docker CE is preinstalled.</p>
+              <Switch
+                checked={!frigateBlockedTag && config.frigate.enabled}
+                disabled={Boolean(frigateBlockedTag)}
+                onChange={(enabled) => setFrigate({ enabled })}
+                description={
+                  frigateBlockedTag ? (
+                    <>
+                      Unavailable on {frigateBlockedTag}: this release predates the Frigate example and the camera, TPU
+                      and encoder helpers it needs. Choose v0.2.0 or later, or a current local build.
+                    </>
+                  ) : (
+                    "Pulls the upstream Frigate container on first boot, after SSH is up."
+                  )
+                }
+              >
+                Set up Frigate NVR
+              </Switch>
+              <p className="text-[13px] text-faint">
+                Frigate is a third-party MIT-licensed project, not affiliated with headless-phone. No Frigate binaries are
+                redistributed here.
+              </p>
+              {!frigateBlockedTag && config.frigate.enabled && (
+                <div className="grid gap-5 sm:grid-cols-2">
+                  <Field id="cfg-frig-mode" label="Cameras">
+                    <select
+                      id="cfg-frig-mode"
+                      className="input"
+                      value={config.frigate.cameraMode}
+                      onChange={(e) => setFrigate({ cameraMode: e.target.value as "internal" | "external-only" })}
+                    >
+                      <option value="internal">Phone cameras</option>
+                      <option value="external-only">External RTSP only</option>
+                    </select>
+                  </Field>
+                  {config.frigate.cameraMode === "internal" && (
+                    <Field id="cfg-frig-cams" label="Lenses">
+                      <select
+                        id="cfg-frig-cams"
+                        className="input"
+                        value={config.frigate.cameras}
+                        onChange={(e) => setFrigate({ cameras: e.target.value })}
+                      >
+                        {device.cameras.map((cam) => (
+                          <option key={cam.id} value={cam.id}>
+                            {cam.label}
+                          </option>
+                        ))}
+                      </select>
+                    </Field>
+                  )}
+                  <Field id="cfg-frig-ref" label="Pinned tag or commit">
+                    <input
+                      id="cfg-frig-ref"
+                      className="input font-mono"
+                      spellCheck={false}
+                      placeholder="v0.2.0"
+                      value={config.frigate.pinnedRef}
+                      onChange={(e) => setFrigate({ pinnedRef: e.target.value })}
+                    />
+                  </Field>
+                  <Field id="cfg-frig-sha" label="Source archive SHA-256">
+                    <input
+                      id="cfg-frig-sha"
+                      className="input font-mono"
+                      spellCheck={false}
+                      placeholder="64 hex characters"
+                      value={config.frigate.pinnedArchiveSha256}
+                      onChange={(e) => setFrigate({ pinnedArchiveSha256: e.target.value })}
+                    />
+                  </Field>
+                </div>
+              )}
+            </Group>
+          </div>
+        </Disclosure>
+
+        {otherErrors.length > 0 && (
+          <ul role="alert" className="space-y-1 text-sm text-danger">
+            {otherErrors.map((e) => (
+              <li key={e}>{e}</li>
+            ))}
+          </ul>
+        )}
+        {config.customize && validation.warnings.length > 0 && (
+          <ul className="space-y-1 text-sm text-warn">
+            {validation.warnings.map((w) => (
+              <li key={w}>{w}</li>
+            ))}
+          </ul>
+        )}
+      </div>
+    </Section>
+  );
+}
+
+function Group({ title, children }: { title: string; children: ReactNode }) {
+  return (
+    <fieldset className="min-w-0 space-y-4">
+      <legend className="mb-3 text-[13px] font-semibold tracking-wide text-faint uppercase">{title}</legend>
+      {children}
+    </fieldset>
+  );
+}

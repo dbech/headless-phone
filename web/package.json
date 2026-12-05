@@ -1,0 +1,41 @@
+{
+  "name": "headless-phone-web",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "license": "AGPL-3.0-only",
+  "packageManager": "pnpm@12.15.0",
+  "scripts": {
+    "sync-devices": "node scripts/sync-devices.mjs",
+    "dev": "pnpm run sync-devices && vite",
+    "dev:pages": "pnpm run build && wrangler pages dev dist --port 8788",
+    "typecheck": "pnpm run sync-devices && tsc -p tsconfig.json --noEmit && tsc -p tsconfig.functions.json --noEmit",
+    "build": "pnpm run sync-devices && tsc -p tsconfig.json --noEmit && tsc -p tsconfig.functions.json --noEmit && vite build",
+    "preview": "vite preview",
+    "test": "pnpm run sync-devices && vitest run",
+    "test:browser": "pnpm run build && playwright test"
+  },
+  "dependencies": {
+    "@noble/hashes": "^1.8.0",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20250529.0",
+    "@playwright/test": "^1.52.0",
+    "@tailwindcss/vite": "^4.1.8",
+    "@testing-library/jest-dom": "^6.6.3",
+    "@testing-library/react": "^16.3.0",
+    "@types/node": "^22.15.29",
+    "@types/react": "^19.1.6",
+    "@types/react-dom": "^19.1.5",
+    "@types/w3c-web-usb": "^1.0.14",
+    "@vitejs/plugin-react": "^4.5.1",
+    "jsdom": "^26.1.0",
+    "tailwindcss": "^4.1.8",
+    "typescript": "^5.8.3",
+    "vite": "^6.3.5",
+    "vitest": "^3.2.1",
+    "wrangler": "^4.19.1"
+  }
+}

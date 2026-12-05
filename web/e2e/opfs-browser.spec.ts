@@ -1,0 +1,150 @@
+import { expect, test } from "@playwright/test";
+
+test("renders the 3-step installer, gates experimental devices and Frigate, exports CLI config, and exercises OPFS in Chromium", async ({
+  page,
+}) => {
+  await page.route("**/api/releases", async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        repository: "dbech/headless-phone",
+        fetchedAt: "2026-12-04T00:00:00Z",
+        releases: [
+          {
+            tag: "v0.1.0",
+            name: "headless-phone v0.1.0",
+            prerelease: false,
+            publishedAt: "2026-12-03T18:12:27Z",
+            htmlUrl: "https://github.com/dbech/headless-phone/releases/tag/v0.1.0",
+            targetCommitish: "master",
+            checksums: {
+              id: 1,
+              name: "SHA256SUMS.txt",
+              size: 682,
+              updatedAt: "2026-12-03T18:12:27Z",
+              proxyUrl: "/api/releases/v0.1.0/SHA256SUMS.txt?v=1-1",
+              githubUrl: "https://github.com/dbech/headless-phone/releases/download/v0.1.0/SHA256SUMS.txt",
+              digest: null,
+            },
+            devices: {
+              raven: {
+                codename: "raven",
+                bootBundle: {
+                  id: 2,
+                  name: "headless-phone-boot-raven.tar.zst",
+                  size: 34256257,
+                  updatedAt: "2026-12-03T18:12:27Z",
+                  proxyUrl: "/api/releases/v0.1.0/headless-phone-boot-raven.tar.zst?v=2-1",
+                  githubUrl:
+                    "https://github.com/dbech/headless-phone/releases/download/v0.1.0/headless-phone-boot-raven.tar.zst",
+                  digest: null,
+                },
+                rootfs: {
+                  id: 3,
+                  name: "userdata-raven.simg.zst",
+                  size: 232103288,
+                  updatedAt: "2026-12-03T18:12:27Z",
+                  proxyUrl: "/api/releases/v0.1.0/userdata-raven.simg.zst?v=3-1",
+                  githubUrl:
+                    "https://github.com/dbech/headless-phone/releases/download/v0.1.0/userdata-raven.simg.zst",
+                  digest: null,
+                },
+                licenseDocs: [],
+                sourceArchives: [],
+              },
+            },
+          },
+        ],
+      }),
+    });
+  });
+
+  const consoleErrors: string[] = [];
+  page.on("console", (msg) => {
+    if (msg.type() === "error") consoleErrors.push(msg.text());
+  });
+
+  await page.goto("/");
+
+  // Step 1: Configure. Only the verified device is offered by default.
+  await expect(page.getByRole("heading", { name: "Configure", exact: true })).toBeVisible();
+  await expect(page.getByText("Google Pixel 6 Pro", { exact: true })).toBeVisible();
+  await expect(page.getByText(/Google Pixel 6 \(oriole\)|Google Pixel 6$/)).toHaveCount(0);
+
+  // Experimental devices stay hidden until explicitly opted into.
+  await page.getByText("Image options", { exact: true }).click();
+  await page.getByLabel("Show experimental devices").check();
+  const deviceSelect = page.getByRole("combobox", { name: "Phone", exact: true });
+  await expect(deviceSelect.locator("option", { hasText: "Google Pixel 6 (oriole)" })).toHaveCount(1);
+  await expect(deviceSelect).toHaveValue("raven");
+  await page.getByLabel("Show experimental devices").uncheck();
+  await expect(deviceSelect).toHaveCount(0);
+
+  // Latest release loads and is selected.
+  await expect(page.getByRole("combobox", { name: "Release", exact: true })).toHaveValue("v0.1.0");
+  await expect(page.getByText("headless-phone-boot-raven.tar.zst")).toBeVisible();
+  await expect(page.getByText("userdata-raven.simg.zst")).toBeVisible();
+
+  // First-boot settings + Frigate gate for v0.1.0 inside More options.
+  await page.getByLabel("Hostname").fill("raven-e2e");
+  await page.getByText("More options", { exact: true }).click();
+  await expect(page.getByText(/Unavailable on v0\.1\.0/)).toBeVisible();
+  await expect(page.getByRole("switch", { name: /Set up Frigate NVR/ })).toBeDisabled();
+
+  // CLI export.
+  await page.getByRole("button", { name: "Export for CLI" }).click();
+  const dialog = page.getByRole("dialog", { name: "Export for CLI" });
+  await expect(dialog.getByText('local-hostname: "raven-e2e"')).toBeVisible();
+  await expect(dialog.getByText(/simg2img userdata-raven\.simg rootfs-raven\.ext4/)).toBeVisible();
+  await dialog.getByRole("button", { name: "Close" }).click();
+  await expect(dialog).toBeHidden();
+
+  // Step 2: Connect.
+  await page.getByRole("button", { name: "Continue to Connect" }).click();
+  await expect(page.getByRole("heading", { name: "Connect", exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Connect Pixel" })).toBeEnabled();
+  await expect(page.getByRole("button", { name: "Continue to Install" })).toBeDisabled();
+
+  expect(consoleErrors).toEqual([]);
+
+  // Verify real Chromium OPFS SyncAccessHandle works inside a dedicated Web Worker
+  const opfsWorkerResult = await page.evaluate(async () => {
+    const workerCode = `
+      self.onmessage = async () => {
+        try {
+          const root = await navigator.storage.getDirectory();
+          const name = "headless-scratch-e2e-check.bin";
+          const fh = await root.getFileHandle(name, { create: true });
+          const sync = await fh.createSyncAccessHandle();
+          const sample = new Uint8Array(4096);
+          sample[0] = 0x53; sample[1] = 0xef; sample[4095] = 0x42;
+          const wrote = sync.write(sample, { at: 0 });
+          sync.flush();
+          const readBack = new Uint8Array(4096);
+          const got = sync.read(readBack, { at: 0 });
+          sync.close();
+          await root.removeEntry(name);
+          self.postMessage({ ok: wrote === 4096 && got === 4096 && readBack[0] === 0x53 && readBack[4095] === 0x42 });
+        } catch (err) {
+          self.postMessage({ ok: false, error: String(err) });
+        }
+      };
+    `;
+    const blobUrl = URL.createObjectURL(new Blob([workerCode], { type: "application/javascript" }));
+    try {
+      return await new Promise<{ ok: boolean; error?: string }>((resolve) => {
+        const w = new Worker(blobUrl);
+        w.onmessage = (e) => {
+          w.terminate();
+          resolve(e.data);
+        };
+        w.postMessage("run");
+      });
+    } finally {
+      URL.revokeObjectURL(blobUrl);
+    }
+  });
+
+  expect(opfsWorkerResult.ok, opfsWorkerResult.error).toBe(true);
+});

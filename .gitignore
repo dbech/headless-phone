@@ -18,3 +18,13 @@ node*.yaml
 __pycache__/
 *.pyc
 .DS_Store
+
+# Web installer build outputs (compiled deterministic WASM under web/src/wasm/ stays tracked)
+web/node_modules/
+web/dist/
+web/.wrangler/
+web/src/generated/
+web/public/licenses/
+web/wasm/build/
+web/playwright-report/
+web/test-results/

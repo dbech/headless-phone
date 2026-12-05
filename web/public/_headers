@@ -1,0 +1,19 @@
+# Cloudflare Pages static asset security headers (Pages Functions set their own headers in code).
+# Note: CSP is defense-in-depth alongside end-to-end SHA-256 verification; browser extensions can still inspect active tabs.
+
+/*
+  Content-Security-Policy: default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; worker-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'
+  X-Content-Type-Options: nosniff
+  X-Frame-Options: DENY
+  Referrer-Policy: no-referrer
+  Cross-Origin-Resource-Policy: same-origin
+
+/
+  Permissions-Policy: usb=(self), camera=(), microphone=(), geolocation=(), payment=()
+
+/index.html
+  Permissions-Policy: usb=(self), camera=(), microphone=(), geolocation=(), payment=()
+
+# Immutable long-term cache applies ONLY to Vite content-fingerprinted bundles (JS, CSS, and hashed .wasm assets).
+/assets/*
+  Cache-Control: public, max-age=31536000, immutable

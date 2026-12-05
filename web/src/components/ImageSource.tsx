@@ -1,0 +1,339 @@
+import { useEffect, useRef } from "react";
+import { formatBytes, type ReleaseSummary } from "../api/releases";
+import { inspectVbmetaImage } from "../fastboot/vbmeta";
+import { DEVICE_CATALOG, type DeviceProfile } from "../types/devices";
+import {
+  createEmptyVbmetaSelection,
+  detectLocalUserdataFormat,
+  findSelectedRelease,
+  releasesForDevice,
+  type ImageFlowAction,
+  type ImageSelectionState,
+  type LocalImageSelection,
+} from "../types/image-selection";
+import { Check, Disclosure, Field, FileInput, Section, Switch } from "./ui";
+
+interface Props {
+  device: DeviceProfile;
+  onSelectDevice: (device: DeviceProfile) => void;
+  showExperimental: boolean;
+  onShowExperimentalChange: (show: boolean) => void;
+  releases: ReleaseSummary[];
+  releasesLoading: boolean;
+  releasesError: string | null;
+  onRetryReleases: () => void;
+  selection: ImageSelectionState;
+  onDispatchImage: (action: ImageFlowAction) => void;
+}
+
+export function ImageSource({
+  device,
+  onSelectDevice,
+  showExperimental,
+  onShowExperimentalChange,
+  releases,
+  releasesLoading,
+  releasesError,
+  onRetryReleases,
+  selection,
+  onDispatchImage,
+}: Props) {
+  const visibleDevices = DEVICE_CATALOG.devices.filter(
+    (d) => d.verificationStatus === "verified" || showExperimental || d.codename === device.codename
+  );
+  const deviceReleases = releasesForDevice(releases, device);
+  const release = findSelectedRelease(releases, device, selection.selectedReleaseTag);
+  const bundle = release?.devices[device.codename] ?? null;
+
+  return (
+    <Section title="Phone and image">
+      <div className="grid gap-5 sm:grid-cols-2">
+        <Field id="device" label="Phone">
+          {visibleDevices.length > 1 ? (
+            <select
+              id="device"
+              className="input"
+              value={device.codename}
+              onChange={(e) => {
+                const next = DEVICE_CATALOG.devices.find((d) => d.codename === e.target.value);
+                if (next) onSelectDevice(next);
+              }}
+            >
+              {visibleDevices.map((d) => (
+                <option key={d.codename} value={d.codename}>
+                  {d.name} ({d.codename}){d.verificationStatus === "experimental" ? " — experimental" : ""}
+                </option>
+              ))}
+            </select>
+          ) : (
+            <p id="device" className="flex min-h-9 items-center">
+              <span>{device.name}</span>
+              <span className="ml-2 font-mono text-[13px] text-faint">{device.codename}</span>
+            </p>
+          )}
+        </Field>
+
+        <Field id="release" label="Release">
+          {selection.mode === "local" ? (
+            <p id="release" className="flex min-h-9 items-center text-muted">
+              Local image files
+            </p>
+          ) : deviceReleases.length > 0 && release ? (
+            <select
+              id="release"
+              className="input"
+              value={release.tag}
+              onChange={(e) => onDispatchImage({ type: "set_release_tag", tag: e.target.value })}
+            >
+              {deviceReleases.map((r, idx) => (
+                <option key={r.tag} value={r.tag}>
+                  {r.tag}
+                  {idx === 0 ? " (latest)" : ""}
+                  {r.prerelease ? " — pre-release" : ""}
+                </option>
+              ))}
+            </select>
+          ) : (
+            <div id="release" className="flex min-h-9 items-center gap-3 text-sm text-muted">
+              {releasesLoading ? (
+                "Loading releases…"
+              ) : releasesError ? (
+                <>
+                  <span className="text-danger">Couldn't load releases.</span>
+                  <button type="button" className="btn btn-secondary btn-sm" onClick={onRetryReleases}>
+                    Retry
+                  </button>
+                </>
+              ) : (
+                `No releases for ${device.codename} yet.`
+              )}
+            </div>
+          )}
+        </Field>
+      </div>
+
+      {device.verificationStatus === "experimental" && (
+        <p className="mt-3 text-sm text-warn">{device.statusSummary}</p>
+      )}
+
+      {selection.mode === "release" && bundle?.bootBundle && (
+        <ul className="mt-3 space-y-0.5 text-[13px] text-faint">
+          <li>
+            <span className="font-mono">{bundle.bootBundle.name}</span> · {formatBytes(bundle.bootBundle.size)}
+          </li>
+          {!selection.bootOnly &&
+            (bundle.rootfs ? (
+              <li>
+                <span className="font-mono">{bundle.rootfs.name}</span> · {formatBytes(bundle.rootfs.size)}
+              </li>
+            ) : (
+              <li className="text-warn">This release has no rootfs image for {device.codename}.</li>
+            ))}
+          {!release?.checksums && <li className="text-danger">SHA256SUMS.txt is missing; this release can't be verified.</li>}
+        </ul>
+      )}
+
+      <Disclosure summary="Image options" className="mt-5">
+        <ImageOptions
+          device={device}
+          selection={selection}
+          onDispatchImage={onDispatchImage}
+          showExperimental={showExperimental}
+          onShowExperimentalChange={onShowExperimentalChange}
+        />
+      </Disclosure>
+    </Section>
+  );
+}
+
+function ImageOptions({
+  device,
+  selection,
+  onDispatchImage,
+  showExperimental,
+  onShowExperimentalChange,
+}: {
+  device: DeviceProfile;
+  selection: ImageSelectionState;
+  onDispatchImage: (action: ImageFlowAction) => void;
+  showExperimental: boolean;
+  onShowExperimentalChange: (show: boolean) => void;
+}) {
+  const vbmetaReadSeqRef = useRef(0);
+  const activeDeviceRef = useRef(device.codename);
+  activeDeviceRef.current = device.codename;
+
+  useEffect(() => {
+    vbmetaReadSeqRef.current += 1;
+    return () => {
+      vbmetaReadSeqRef.current += 1;
+    };
+  }, [device.codename]);
+
+  const setLocalFile = (field: keyof LocalImageSelection, file: File | null) =>
+    onDispatchImage({ type: "set_local_file", field, file });
+
+  const handleVbmetaFile = async (file: File | null) => {
+    const readSeq = ++vbmetaReadSeqRef.current;
+    const expectedCodename = device.codename;
+    if (!file) {
+      onDispatchImage({ type: "set_vbmeta", vbmeta: createEmptyVbmetaSelection() });
+      return;
+    }
+    onDispatchImage({
+      type: "set_vbmeta",
+      vbmeta: { file, bytes: null, inspection: null, error: null, consented: false },
+    });
+    try {
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      if (vbmetaReadSeqRef.current !== readSeq || activeDeviceRef.current !== expectedCodename) return;
+      const inspection = inspectVbmetaImage(bytes);
+      onDispatchImage({
+        type: "set_vbmeta",
+        vbmeta: { file, bytes, inspection, error: null, consented: false },
+      });
+    } catch (err) {
+      if (vbmetaReadSeqRef.current !== readSeq || activeDeviceRef.current !== expectedCodename) return;
+      onDispatchImage({
+        type: "set_vbmeta",
+        vbmeta: {
+          file,
+          bytes: null,
+          inspection: null,
+          error: err instanceof Error ? err.message : String(err),
+          consented: false,
+        },
+      });
+    }
+  };
+
+  const looseBootFields: Array<[keyof LocalImageSelection, string]> = [
+    ["bootImgFile", "boot.img"],
+    ["vendorBootImgFile", "vendor_boot.img"],
+    ["dtboImgFile", "dtbo.img"],
+    ...(device.hasInitBoot ? ([["initBootImgFile", "init_boot.img"]] as Array<[keyof LocalImageSelection, string]>) : []),
+  ];
+
+  const userdataFormat = selection.local.userdataFile ? detectLocalUserdataFormat(selection.local.userdataFile) : null;
+  const vb = selection.vbmeta;
+
+  return (
+    <div className="space-y-5 border-l border-line pl-4 sm:pl-5">
+      <Check
+        checked={selection.bootOnly}
+        onChange={(bootOnly) => onDispatchImage({ type: "set_boot_only", bootOnly })}
+        description="Updates the kernel and initramfs on a phone that already runs headless-phone."
+      >
+        Boot images only (keep existing userdata)
+      </Check>
+
+      <div className="space-y-4">
+        <Switch
+          checked={selection.mode === "local"}
+          onChange={(local) => onDispatchImage({ type: "set_mode", mode: local ? "local" : "release" })}
+          description={
+            <>
+              Your own <code>out/{device.codename}/</code> build. Files are read locally and never uploaded.
+            </>
+          }
+        >
+          Use local image files
+        </Switch>
+
+        {selection.mode === "local" && (
+          <div className="space-y-4">
+            <FileInput
+              id="local-boot-bundle"
+              label={
+                <>
+                  Boot bundle <span className="font-normal text-faint">(headless-phone-boot-{device.codename}.tar.zst)</span>
+                </>
+              }
+              accept=".zst,.tar.zst"
+              file={selection.local.bootBundleFile}
+              onFile={(f) => setLocalFile("bootBundleFile", f)}
+            />
+
+            {!selection.local.bootBundleFile && (
+              <Disclosure summary="Or select individual partition images">
+                <div className="grid gap-4 sm:grid-cols-2">
+                  {looseBootFields.map(([field, name]) => (
+                    <FileInput
+                      key={field}
+                      id={`local-${field}`}
+                      label={<code>{name}</code>}
+                      accept=".img"
+                      file={selection.local[field]}
+                      onFile={(f) => setLocalFile(field, f)}
+                    />
+                  ))}
+                </div>
+              </Disclosure>
+            )}
+
+            {!selection.bootOnly && (
+              <FileInput
+                id="local-userdata"
+                label={
+                  <>
+                    Rootfs image <span className="font-normal text-faint">(.simg.zst, .simg or .ext4)</span>
+                  </>
+                }
+                accept=".zst,.simg,.ext4,.img"
+                file={selection.local.userdataFile}
+                onFile={(f) => setLocalFile("userdataFile", f)}
+                error={
+                  selection.local.userdataFile && !userdataFormat
+                    ? "Unrecognised extension. Use .simg.zst, .simg or .ext4."
+                    : undefined
+                }
+              />
+            )}
+          </div>
+        )}
+      </div>
+
+      <div className="space-y-3">
+        <FileInput
+          id="vbmeta"
+          label={
+            <>
+              Stock <code>vbmeta.img</code> <span className="font-normal text-faint">(first install over Android only)</span>
+            </>
+          }
+          accept=".img"
+          file={vb.file}
+          onFile={(f) => void handleVbmetaFile(f)}
+          hint="From the matching stock factory or GrapheneOS image. It is patched in the browser to disable verity and verification on the target slot."
+          error={vb.error ? `Rejected: ${vb.error}` : undefined}
+        />
+        {vb.inspection && vb.file && (
+          <>
+            <p className="font-mono text-[13px] text-muted">
+              AVB0 v{vb.inspection.avbVersionMajor}.{vb.inspection.avbVersionMinor} · {formatBytes(vb.inspection.fileSize)}{" "}
+              · flags 0x{vb.inspection.originalFlags.toString(16)} → 0x{vb.inspection.patchedFlags.toString(16)}
+              {vb.inspection.releaseString ? ` · ${vb.inspection.releaseString}` : ""}
+            </p>
+            <Check
+              checked={vb.consented}
+              onChange={(consented) => {
+                if (vb.file) onDispatchImage({ type: "set_vbmeta_consent", file: vb.file, consented });
+              }}
+            >
+              This <code>vbmeta.img</code> matches the stock firmware on this phone, and I consent to disabling AVB
+              verity and verification on the target slot.
+            </Check>
+          </>
+        )}
+      </div>
+
+      <Check
+        checked={showExperimental}
+        onChange={onShowExperimentalChange}
+        description="Unverified device profiles. Only use these if you know how to recover the phone."
+      >
+        Show experimental devices
+      </Check>
+    </div>
+  );
+}

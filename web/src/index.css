@@ -1,0 +1,381 @@
+@import "tailwindcss";
+
+/*
+ * headless-phone installer. System fonts only (CSP: font-src 'self'), no images, no gradients.
+ * Colour tokens follow the OS light/dark preference; Tailwind utilities read them via @theme.
+ */
+
+:root {
+  color-scheme: light dark;
+  --canvas: #ffffff;
+  --subtle: #f8f9fa;
+  --fg: #111827;
+  --muted: #4b5563;
+  --faint: #6b7280;
+  --line: #e5e7eb;
+  --line-strong: #d1d5db;
+  --accent: #2563eb;
+  --accent-hover: #1d4ed8;
+  --accent-soft: rgb(37 99 235 / 0.08);
+  --ok: #15803d;
+  --warn: #b45309;
+  --warn-soft: #fffbeb;
+  --warn-line: #fcd34d;
+  --danger: #b91c1c;
+  --danger-soft: #fef2f2;
+  --danger-line: #fca5a5;
+  --ring: rgb(37 99 235 / 0.35);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --canvas: #0e1013;
+    --subtle: #16191e;
+    --fg: #f3f4f6;
+    --muted: #a1a7b0;
+    --faint: #7b818b;
+    --line: #23272e;
+    --line-strong: #343a42;
+    --accent: #3b82f6;
+    --accent-hover: #60a5fa;
+    --accent-soft: rgb(59 130 246 / 0.12);
+    --ok: #4ade80;
+    --warn: #fbbf24;
+    --warn-soft: rgb(251 191 36 / 0.07);
+    --warn-line: rgb(251 191 36 / 0.35);
+    --danger: #f87171;
+    --danger-soft: rgb(248 113 113 / 0.08);
+    --danger-line: rgb(248 113 113 / 0.4);
+    --ring: rgb(59 130 246 / 0.45);
+  }
+}
+
+@theme inline {
+  --font-sans:
+    "Segoe UI Variable Text", "Segoe UI", ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, Roboto,
+    "Helvetica Neue", sans-serif;
+  --font-mono: ui-monospace, "Cascadia Mono", SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+
+  --color-canvas: var(--canvas);
+  --color-subtle: var(--subtle);
+  --color-fg: var(--fg);
+  --color-muted: var(--muted);
+  --color-faint: var(--faint);
+  --color-line: var(--line);
+  --color-line-strong: var(--line-strong);
+  --color-accent: var(--accent);
+  --color-ok: var(--ok);
+  --color-warn: var(--warn);
+  --color-danger: var(--danger);
+}
+
+@layer base {
+  html {
+    -webkit-text-size-adjust: 100%;
+    accent-color: var(--accent);
+  }
+
+  body {
+    margin: 0;
+    background: var(--canvas);
+    color: var(--fg);
+    font-family: var(--font-sans);
+    font-size: 15px;
+    line-height: 1.55;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  code,
+  pre,
+  kbd {
+    font-family: var(--font-mono);
+    font-variant-ligatures: none;
+  }
+
+  :not(pre) > code {
+    font-size: 0.9em;
+    overflow-wrap: anywhere;
+  }
+
+  a {
+    color: var(--accent);
+    text-underline-offset: 3px;
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+
+  ::selection {
+    background: var(--accent-soft);
+  }
+}
+
+@layer components {
+  /* Buttons */
+  .btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.4rem;
+    min-height: 2.25rem;
+    padding: 0.4rem 0.9rem;
+    border: 1px solid transparent;
+    border-radius: 6px;
+    font-size: 14px;
+    font-weight: 500;
+    line-height: 1.25;
+    cursor: pointer;
+    white-space: nowrap;
+    transition:
+      background-color 120ms,
+      border-color 120ms,
+      color 120ms;
+  }
+  .btn:disabled {
+    cursor: not-allowed;
+    opacity: 0.45;
+  }
+  .btn-primary {
+    background: var(--accent);
+    color: #fff;
+  }
+  .btn-primary:not(:disabled):hover {
+    background: var(--accent-hover);
+  }
+  .btn-secondary {
+    background: var(--canvas);
+    border-color: var(--line-strong);
+    color: var(--fg);
+  }
+  .btn-secondary:not(:disabled):hover {
+    background: var(--subtle);
+  }
+  .btn-text {
+    min-height: 0;
+    padding: 0;
+    background: none;
+    color: var(--accent);
+    font-weight: 500;
+  }
+  .btn-text:not(:disabled):hover {
+    text-decoration: underline;
+  }
+  .btn-sm {
+    min-height: 1.875rem;
+    padding: 0.25rem 0.65rem;
+    font-size: 13px;
+  }
+
+  /* Form controls */
+  .label {
+    display: block;
+    margin-bottom: 0.35rem;
+    font-size: 14px;
+    font-weight: 500;
+  }
+  .hint {
+    margin-top: 0.35rem;
+    font-size: 13px;
+    color: var(--faint);
+  }
+  .input {
+    display: block;
+    width: 100%;
+    min-height: 2.25rem;
+    padding: 0.4rem 0.7rem;
+    border: 1px solid var(--line-strong);
+    border-radius: 6px;
+    background: var(--canvas);
+    color: var(--fg);
+    font: inherit;
+    font-size: 14px;
+  }
+  .input::placeholder {
+    color: var(--faint);
+    opacity: 0.8;
+  }
+  .input:focus {
+    outline: none;
+    border-color: var(--accent);
+    box-shadow: 0 0 0 3px var(--ring);
+  }
+  .input:disabled {
+    opacity: 0.55;
+    cursor: not-allowed;
+  }
+  .input[aria-invalid="true"] {
+    border-color: var(--danger);
+  }
+  textarea.input {
+    resize: vertical;
+    font-family: var(--font-mono);
+    font-size: 12.5px;
+    line-height: 1.5;
+  }
+  select.input {
+    cursor: pointer;
+  }
+
+  .check {
+    display: flex;
+    align-items: flex-start;
+    gap: 0.6rem;
+    font-size: 14px;
+    cursor: pointer;
+  }
+  .check > input {
+    flex-shrink: 0;
+    width: 1rem;
+    height: 1rem;
+    margin-top: 0.2rem;
+    cursor: inherit;
+  }
+  .check:has(input:disabled) {
+    cursor: not-allowed;
+    color: var(--faint);
+  }
+
+  .switch {
+    appearance: none;
+    position: relative;
+    flex-shrink: 0;
+    width: 2.1rem;
+    height: 1.2rem;
+    margin: 0.1rem 0 0;
+    border-radius: 999px;
+    background: var(--line-strong);
+    cursor: pointer;
+    transition: background-color 150ms;
+  }
+  .switch::before {
+    content: "";
+    position: absolute;
+    top: 0.15rem;
+    left: 0.15rem;
+    width: 0.9rem;
+    height: 0.9rem;
+    border-radius: 999px;
+    background: #fff;
+    transition: transform 150ms;
+  }
+  .switch:checked {
+    background: var(--accent);
+  }
+  .switch:checked::before {
+    transform: translateX(0.9rem);
+  }
+  .switch:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+
+  /* Disclosure (native <details>) */
+  .disclosure > summary {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    width: fit-content;
+    font-size: 14px;
+    font-weight: 500;
+    color: var(--fg);
+    cursor: pointer;
+    list-style: none;
+    user-select: none;
+  }
+  .disclosure > summary::-webkit-details-marker {
+    display: none;
+  }
+  .disclosure > summary::before {
+    content: "";
+    width: 0.4rem;
+    height: 0.4rem;
+    margin: 0 0.15rem;
+    border-right: 1.5px solid var(--faint);
+    border-bottom: 1.5px solid var(--faint);
+    transform: rotate(-45deg);
+    transition: transform 150ms;
+  }
+  .disclosure[open] > summary::before {
+    transform: rotate(45deg);
+  }
+  .disclosure > summary:hover {
+    color: var(--accent);
+  }
+
+  /* Inline notices: only for real warnings / errors */
+  .notice {
+    padding: 0.75rem 0.9rem;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    font-size: 14px;
+  }
+  .notice-warn {
+    border-color: var(--warn-line);
+    background: var(--warn-soft);
+  }
+  .notice-danger {
+    border-color: var(--danger-line);
+    background: var(--danger-soft);
+  }
+
+  /* Key-value table */
+  .kv {
+    display: grid;
+    grid-template-columns: minmax(8rem, max-content) minmax(0, 1fr);
+    font-size: 14px;
+  }
+  .kv > dt,
+  .kv > dd {
+    margin: 0;
+    padding: 0.5rem 0;
+    border-top: 1px solid var(--line);
+  }
+  .kv > dt {
+    padding-right: 1.5rem;
+    color: var(--muted);
+  }
+  .kv > dd {
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+
+  .codeblock {
+    margin: 0;
+    padding: 0.75rem 0.9rem;
+    overflow-x: auto;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    background: var(--subtle);
+    font-size: 12.5px;
+    line-height: 1.6;
+    white-space: pre;
+  }
+
+  .progress {
+    height: 6px;
+    overflow: hidden;
+    border-radius: 999px;
+    background: var(--line);
+  }
+  .progress > span {
+    display: block;
+    height: 100%;
+    background: var(--accent);
+    transition: width 200ms ease-out;
+  }
+
+  dialog.sheet {
+    width: min(760px, calc(100vw - 2rem));
+    max-height: calc(100dvh - 3rem);
+    padding: 0;
+    border: 1px solid var(--line-strong);
+    border-radius: 10px;
+    background: var(--canvas);
+    color: var(--fg);
+  }
+  dialog.sheet::backdrop {
+    background: rgb(0 0 0 / 0.45);
+  }
+}
