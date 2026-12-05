@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Unit tests for headless-audio.py and headless-haptics.py (cross-platform, no hardware required)."""
+"""Unit tests for audio-ctl and haptics-ctl (cross-platform, no hardware required)."""
 
 from __future__ import annotations
 
+import importlib.machinery
 import importlib.util
 import pathlib
 import tempfile
@@ -10,12 +11,13 @@ import unittest
 
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
-AUDIO_PATH = REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / "bin" / "headless-audio.py"
-HAPTICS_PATH = REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / "bin" / "headless-haptics.py"
+AUDIO_PATH = REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / "bin" / "audio-ctl"
+HAPTICS_PATH = REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / "bin" / "haptics-ctl"
 
 
 def _load(name: str, path: pathlib.Path):
-    spec = importlib.util.spec_from_file_location(name, path)
+    loader = importlib.machinery.SourceFileLoader(name, str(path))
+    spec = importlib.util.spec_from_file_location(name, path, loader=loader)
     assert spec and spec.loader
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)

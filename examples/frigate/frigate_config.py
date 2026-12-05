@@ -159,7 +159,7 @@ def render_config_yml(
         "# Uses:",
         "#   - Google Tensor Edge TPU (/dev/abrolhos) via Frigate's built-in `zmq` IPC",
         "#     detector plugin (zero custom Docker image, zero container privileges).",
-        "#   - Internal camera ISP (headless-camera.py) hardware-encoded to H.264 on",
+        "#   - Internal camera ISP (camera-ctl) hardware-encoded to H.264 on",
         "#     Samsung Exynos MFC (/dev/video7) and published to local go2rtc RTSP.",
         "",
         "mqtt:",
@@ -186,7 +186,7 @@ def render_config_yml(
     if cameras:
         lines.append("go2rtc:")
         lines.append("  streams:")
-        lines.append("    # Populated via loopback RTSP publish by headless-frigate-camera.service.")
+        lines.append("    # Populated via loopback RTSP publish by frigate-camera.service.")
         for name, spec in cameras:
             lines.append(f'    {name}: ""  # {PUBLISHER_MARKER} sensor {spec}')
         lines.append("")
@@ -351,7 +351,7 @@ def _parse_go2rtc_publish_only_streams(
     """Inspect `go2rtc.streams` and return (publish_only_streams, external_source_streams).
 
     A publish-only stream has an empty value (`""`, `''`, or empty with no nested items)
-    representing a slot fed by `headless-frigate-camera.service`, whereas a non-empty
+    representing a slot fed by `frigate-camera.service`, whereas a non-empty
     value or list of URLs indicates an external upstream restream managed by go2rtc.
     """
     top = _scan_top_level_blocks(lines, path)

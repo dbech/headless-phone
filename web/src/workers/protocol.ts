@@ -50,7 +50,7 @@ export type WorkerRequest =
       maxLogicalBytes: number;
       maxDownloadSize: number;
       seedFiles?: NoCloudSeedFiles;
-      requireFrigateCaps?: { internalCamera: boolean };
+      requireFrigateCaps?: { internalCamera: boolean; pinnedRef?: string };
     }
   | {
       id: number;

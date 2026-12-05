@@ -2,7 +2,7 @@
 # Deploy Frigate NVR on a headless-phone Pixel 6 / 6 Pro using:
 #   - Google Tensor Edge TPU (/dev/abrolhos) via Frigate's built-in ZMQ detector
 #   - User-chosen phone internal camera(s) (1 or 2 concurrent sensors) via
-#     headless-camera.py + Exynos MFC hardware H.264 -> go2rtc local RTSP
+#     camera-ctl + Exynos MFC hardware H.264 -> go2rtc local RTSP
 #
 # Usage:
 #   sudo bash examples/frigate/setup.sh --cameras LIST [options]
@@ -120,16 +120,71 @@ if [[ "$(id -u)" -ne 0 ]]; then
   exit 1
 fi
 
+cleanup_retained_legacy_frigate_clis() {
+  # Remove pre-rename Frigate dependency CLIs temporarily preserved by os-upgrade
+  # once no unmasked legacy headless-frigate-*.service units remain installed.
+  local unit
+  for unit in headless-frigate-tpu.service headless-frigate-camera.service; do
+    if [[ -e "/etc/systemd/system/${unit}" ]]; then
+      if [[ -L "/etc/systemd/system/${unit}" && "$(readlink "/etc/systemd/system/${unit}" 2>/dev/null || true)" == "/dev/null" ]]; then
+        continue
+      fi
+      return 0
+    fi
+  done
+  python3 - <<'PY' || true
+import json
+import pathlib
+
+manifest_path = pathlib.Path("/var/lib/headless-phone/installed-system-manifest.json")
+if not manifest_path.is_file():
+    raise SystemExit(0)
+try:
+    doc = json.loads(manifest_path.read_text(encoding="utf-8"))
+except (OSError, json.JSONDecodeError):
+    raise SystemExit(0)
+tracked = {
+    item["path"]
+    for item in doc.get("files", [])
+    if isinstance(item, dict) and isinstance(item.get("path"), str)
+}
+pairs = (
+    ("/usr/local/bin/headless-tpu.py", "/usr/local/bin/tpu-ctl"),
+    ("/usr/local/bin/headless-camera.py", "/usr/local/bin/camera-ctl"),
+    ("/usr/local/bin/headless-mfc-encode.py", "/usr/local/bin/mfc-encode"),
+    ("/usr/local/sbin/headless-mount-vendor.py", "/usr/local/sbin/mount-vendor"),
+)
+removed = []
+for legacy_str, modern_str in pairs:
+    if legacy_str in tracked:
+        continue
+    legacy = pathlib.Path(legacy_str)
+    modern = pathlib.Path(modern_str)
+    if (legacy.is_file() or legacy.is_symlink()) and modern.is_file():
+        try:
+            legacy.unlink()
+            removed.append(legacy_str)
+        except OSError:
+            pass
+if removed:
+    print("Removed retained legacy Frigate CLI(s): " + ", ".join(removed))
+PY
+}
+
 if [[ "${DO_TEARDOWN}" == "1" ]]; then
   echo "=== Stopping Frigate NVR and host accelerator services ==="
+  systemctl disable --now frigate-camera.service 2>/dev/null || true
+  systemctl disable --now frigate-tpu.service 2>/dev/null || true
   systemctl disable --now headless-frigate-camera.service 2>/dev/null || true
   systemctl disable --now headless-frigate-tpu.service 2>/dev/null || true
   if [[ -f "${STATE_DIR}/docker-compose.yml" ]]; then
     docker compose -f "${STATE_DIR}/docker-compose.yml" down 2>/dev/null || true
   fi
-  rm -f /etc/systemd/system/headless-frigate-camera.service /etc/systemd/system/headless-frigate-tpu.service
+  rm -f /etc/systemd/system/frigate-camera.service /etc/systemd/system/frigate-tpu.service \
+        /etc/systemd/system/headless-frigate-camera.service /etc/systemd/system/headless-frigate-tpu.service
   systemctl daemon-reload
   rm -rf "${INSTALL_LIB}"
+  cleanup_retained_legacy_frigate_clis
   echo "Stopped services and removed systemd units. Media/config preserved under ${STATE_DIR}."
   exit 0
 fi
@@ -144,7 +199,7 @@ if [[ "${HAS_CAMERA_FLAG}" == "0" && "${HAS_NO_CAMERA_FLAG}" == "0" ]]; then
 ERROR: choose which camera(s) to configure (or pass --no-camera for external RTSP only).
 
 Inspect the sensors on this phone:
-  sudo headless-camera.py setup && sudo headless-camera.py list-cameras
+  sudo camera-ctl setup && sudo camera-ctl list-cameras
 
 Examples:
   # Rear Ultrawide + Rear 4x Telephoto simultaneously (Pixel 6 Pro):
@@ -272,11 +327,11 @@ if [[ -n "${FOCUS_DISTANCE}" ]]; then
 fi
 
 if [[ "${ENABLE_CAMERA}" == "1" && "${HAS_EXPOSURE_FOCUS_FLAG}" == "1" ]]; then
-  if [[ -x /usr/local/bin/headless-camera.py ]]; then
-    CAM_HELP="$(/usr/local/bin/headless-camera.py stream --help 2>&1 || true)"
+  if [[ -x /usr/local/bin/camera-ctl ]]; then
+    CAM_HELP="$(/usr/local/bin/camera-ctl stream --help 2>&1 || true)"
     for req_flag in --night-mode --max-exposure-ms --max-iso --night-target-luma --ev-comp --focus-distance; do
       if [[ "${CAM_HELP}" != *"${req_flag}"* ]]; then
-        echo "ERROR: installed /usr/local/bin/headless-camera.py does not support ${req_flag}; update headless-camera.py and headless-camera-worker first" >&2
+        echo "ERROR: installed /usr/local/bin/camera-ctl does not support ${req_flag}; update camera-ctl and headless-camera-worker first" >&2
         exit 2
       fi
     done
@@ -337,7 +392,7 @@ fi
 # or 1 if list-cameras could not query hardware yet (e.g. runtime not ready or ISP busy).
 check_focus_capabilities() {
   local cam_json=""
-  if ! cam_json="$(/usr/local/bin/headless-camera.py list-cameras 2>/dev/null)"; then
+  if ! cam_json="$(/usr/local/bin/camera-ctl list-cameras 2>/dev/null)"; then
     return 1
   fi
   CAM_JSON="${cam_json}" python3 - "${FOCUS_DISTANCE}" "${CAMERA_SPECS[@]}" <<'PYEOF'
@@ -354,7 +409,7 @@ specs = sys.argv[2:]
 try:
     data = json.loads(os.environ.get("CAM_JSON", ""))
 except Exception as exc:
-    sys.stderr.write(f"ERROR: failed to parse headless-camera.py list-cameras JSON: {exc}\n")
+    sys.stderr.write(f"ERROR: failed to parse camera-ctl list-cameras JSON: {exc}\n")
     sys.exit(2)
 
 focus_by_spec = {}
@@ -398,7 +453,7 @@ for logical, entries in sessions.items():
 PYEOF
 }
 
-if [[ "${NEED_POSITIVE_FOCUS_CHECK}" == "1" && -x /usr/local/bin/headless-camera.py ]]; then
+if [[ "${NEED_POSITIVE_FOCUS_CHECK}" == "1" && -x /usr/local/bin/camera-ctl ]]; then
   if check_focus_capabilities; then
     FOCUS_VALIDATED="1"
   else
@@ -428,14 +483,14 @@ if [[ "${FORCE_CONFIG}" == "0" && -f "${CONFIG_PATH}" ]]; then
   fi
 fi
 
-for req in /usr/local/bin/headless-tpu.py /usr/local/bin/headless-mfc-encode.py; do
+for req in /usr/local/bin/tpu-ctl /usr/local/bin/mfc-encode; do
   if [[ ! -x "${req}" ]]; then
     echo "ERROR: required tool missing: ${req}" >&2
     exit 1
   fi
 done
-if [[ "${ENABLE_CAMERA}" == "1" && ! -x /usr/local/bin/headless-camera.py ]]; then
-  echo "ERROR: required camera tool missing: /usr/local/bin/headless-camera.py" >&2
+if [[ "${ENABLE_CAMERA}" == "1" && ! -x /usr/local/bin/camera-ctl ]]; then
+  echo "ERROR: required camera tool missing: /usr/local/bin/camera-ctl" >&2
   exit 1
 fi
 if ! command -v docker >/dev/null 2>&1; then
@@ -446,15 +501,15 @@ fi
 # Complete positive --focus-distance hardware capability check BEFORE installing bridge
 # files, rendering/overwriting config.yml, or modifying any systemd units.
 if [[ "${NEED_POSITIVE_FOCUS_CHECK}" == "1" && "${FOCUS_VALIDATED}" == "0" ]]; then
-  /usr/local/bin/headless-camera.py setup
-  PAUSED_CAM_SVC="0"
+  /usr/local/bin/camera-ctl setup
+  PAUSED_CAM_SVC=""
   FOCUS_PROBE_PID=""
   FOCUS_PROBE_LAUNCHING="0"
   PENDING_FOCUS_SIG=""
   restore_paused_cam_svc() {
-    if [[ "${PAUSED_CAM_SVC}" == "1" ]]; then
-      if systemctl start headless-frigate-camera.service; then
-        PAUSED_CAM_SVC="0"
+    if [[ -n "${PAUSED_CAM_SVC}" ]]; then
+      if systemctl start "${PAUSED_CAM_SVC}"; then
+        PAUSED_CAM_SVC=""
       else
         return 1
       fi
@@ -466,7 +521,7 @@ if [[ "${NEED_POSITIVE_FOCUS_CHECK}" == "1" && "${FOCUS_VALIDATED}" == "0" ]]; t
       kill -TERM -- "-${pgid}" 2>/dev/null || kill -TERM "${pgid}" 2>/dev/null || true
       wait "${pgid}" 2>/dev/null || true
       # Wait until every process in the probe process group (including native worker) exits
-      # so the camera ISP is completely released before restarting headless-frigate-camera.service.
+      # so the camera ISP is completely released before restarting frigate-camera.service.
       local wait_ticks=0
       while kill -0 -- "-${pgid}" 2>/dev/null; do
         if (( wait_ticks >= 50 )); then
@@ -505,17 +560,20 @@ if [[ "${NEED_POSITIVE_FOCUS_CHECK}" == "1" && "${FOCUS_VALIDATED}" == "0" ]]; t
   trap 'on_focus_probe_signal TERM' TERM
   trap 'on_focus_probe_signal HUP' HUP
 
-  if systemctl is-active --quiet headless-frigate-camera.service 2>/dev/null; then
-    PAUSED_CAM_SVC="1"
-    if ! systemctl stop headless-frigate-camera.service; then
-      echo "ERROR: failed to pause headless-frigate-camera.service for focus capability probe; attempting to restore it" >&2
-      if ! restore_paused_cam_svc; then
-        echo "ERROR: failed to restore headless-frigate-camera.service after pause failure" >&2
+  for cam_svc in frigate-camera.service headless-frigate-camera.service; do
+    if systemctl is-active --quiet "${cam_svc}" 2>/dev/null; then
+      PAUSED_CAM_SVC="${cam_svc}"
+      if ! systemctl stop "${cam_svc}"; then
+        echo "ERROR: failed to pause ${cam_svc} for focus capability probe; attempting to restore it" >&2
+        if ! restore_paused_cam_svc; then
+          echo "ERROR: failed to restore ${cam_svc} after pause failure" >&2
+        fi
+        trap - EXIT INT TERM HUP
+        exit 1
       fi
-      trap - EXIT INT TERM HUP
-      exit 1
+      break
     fi
-  fi
+  done
 
   fc_rc=0
   FOCUS_PROBE_LAUNCHING="1"
@@ -542,12 +600,12 @@ if [[ "${NEED_POSITIVE_FOCUS_CHECK}" == "1" && "${FOCUS_VALIDATED}" == "0" ]]; t
   trap - EXIT INT TERM HUP
 
   if [[ "${restore_rc}" -ne 0 ]]; then
-    echo "ERROR: failed to restore headless-frigate-camera.service after focus capability probe; aborting before installation" >&2
+    echo "ERROR: failed to restore frigate-camera.service after focus capability probe; aborting before installation" >&2
     exit 1
   fi
   if [[ "${fc_rc}" -ne 0 ]]; then
     if [[ "${fc_rc}" -eq 1 ]]; then
-      echo "ERROR: could not query camera focus capability via headless-camera.py list-cameras; refusing to configure --focus-distance ${FOCUS_DISTANCE}" >&2
+      echo "ERROR: could not query camera focus capability via camera-ctl list-cameras; refusing to configure --focus-distance ${FOCUS_DISTANCE}" >&2
     fi
     exit 2
   fi
@@ -585,16 +643,16 @@ if [[ "${FORCE_CONFIG}" == "1" || ! -f "${CONFIG_PATH}" ]]; then
 fi
 
 echo "=== Preparing Tensor Edge TPU and camera runtimes ==="
-/usr/local/bin/headless-tpu.py setup
+/usr/local/bin/tpu-ctl setup
 if [[ "${ENABLE_CAMERA}" == "1" ]]; then
-  /usr/local/bin/headless-camera.py setup
+  /usr/local/bin/camera-ctl setup
 fi
 
 echo "=== Installing systemd units ==="
-cat > /etc/systemd/system/headless-frigate-tpu.service <<EOF
+cat > /etc/systemd/system/frigate-tpu.service <<EOF
 [Unit]
 Description=Frigate NVR Google Tensor Edge TPU ZMQ Detector Bridge
-After=headless-mount-vendor.service
+After=mount-vendor.service
 Before=docker.service
 
 [Service]
@@ -602,7 +660,7 @@ Type=simple
 RuntimeDirectory=headless-frigate
 RuntimeDirectoryMode=0700
 RuntimeDirectoryPreserve=yes
-ExecStartPre=/usr/local/bin/headless-tpu.py setup
+ExecStartPre=/usr/local/bin/tpu-ctl setup
 ExecStart=/usr/bin/python3 ${INSTALL_LIB}/tpu-zmq-bridge.py \\
   --endpoint ipc:///run/headless-frigate/zmq_detector \\
   --socket-mode 0600 \\
@@ -639,14 +697,14 @@ if [[ "${ENABLE_CAMERA}" == "1" ]]; then
   if [[ -n "${FOCUS_DISTANCE}" ]]; then
     EXTRA_CAM_LINES+="  --focus-distance ${FOCUS_DISTANCE} \\"$'\n'
   fi
-  cat > /etc/systemd/system/headless-frigate-camera.service <<EOF
+  cat > /etc/systemd/system/frigate-camera.service <<EOF
 [Unit]
 Description=Frigate NVR Pixel Internal Camera + Exynos MFC H.264 Publisher
-After=headless-mount-vendor.service docker.service
+After=mount-vendor.service docker.service
 
 [Service]
 Type=simple
-ExecStartPre=/usr/local/bin/headless-camera.py setup
+ExecStartPre=/usr/local/bin/camera-ctl setup
 ExecStart=/usr/bin/python3 ${INSTALL_LIB}/camera-mfc-publisher.py \\
 ${STREAM_EXEC_LINES}  --width ${WIDTH} \\
   --height ${HEIGHT} \\
@@ -664,9 +722,14 @@ fi
 
 OLD_CID="$(docker inspect -f '{{.Id}}' frigate 2>/dev/null || true)"
 
+# Retire any legacy pre-rename Frigate units so they cannot conflict on ZMQ or camera ISP locks.
+systemctl disable --now headless-frigate-camera.service 2>/dev/null || true
+systemctl disable --now headless-frigate-tpu.service 2>/dev/null || true
+rm -f /etc/systemd/system/headless-frigate-camera.service /etc/systemd/system/headless-frigate-tpu.service
+
 systemctl daemon-reload
-systemctl enable headless-frigate-tpu.service
-systemctl restart headless-frigate-tpu.service
+systemctl enable frigate-tpu.service
+systemctl restart frigate-tpu.service
 
 echo "=== Starting Frigate NVR container ==="
 docker compose -f "${STATE_DIR}/docker-compose.yml" up -d
@@ -678,13 +741,15 @@ if [[ -n "${OLD_CID}" && "${OLD_CID}" == "${NEW_CID}" ]]; then
 fi
 
 if [[ "${ENABLE_CAMERA}" == "1" ]]; then
-  systemctl enable headless-frigate-camera.service
-  systemctl restart headless-frigate-camera.service
+  systemctl enable frigate-camera.service
+  systemctl restart frigate-camera.service
 else
-  systemctl disable --now headless-frigate-camera.service 2>/dev/null || true
-  rm -f /etc/systemd/system/headless-frigate-camera.service
+  systemctl disable --now frigate-camera.service 2>/dev/null || true
+  rm -f /etc/systemd/system/frigate-camera.service
   systemctl daemon-reload
 fi
+
+cleanup_retained_legacy_frigate_clis
 
 LAN_IP="$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src"){print $(i+1); exit}}')"
 if [[ -z "${LAN_IP}" ]]; then
@@ -697,8 +762,8 @@ if [[ "${ENABLE_CAMERA}" == "1" ]]; then
 fi
 echo "Initial admin credentials (first start): docker logs frigate | grep -A4 'Created a default user'"
 echo "Inspect status:"
-echo "  systemctl status headless-frigate-tpu.service"
+echo "  systemctl status frigate-tpu.service"
 if [[ "${ENABLE_CAMERA}" == "1" ]]; then
-  echo "  systemctl status headless-frigate-camera.service"
+  echo "  systemctl status frigate-camera.service"
 fi
 echo "  docker exec frigate curl -s http://127.0.0.1:5000/api/stats | python3 -m json.tool"

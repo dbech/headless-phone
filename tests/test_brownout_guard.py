@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Unit tests for headless-brownout-guard.py and headless-brownout-guard.service."""
+"""Unit tests for brownout-guard and brownout-guard.service."""
 
 from __future__ import annotations
 
 import contextlib
 import errno
+import importlib.machinery
 import importlib.util
 import io
 import json
@@ -20,11 +21,12 @@ import unittest
 from unittest import mock
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
-SCRIPT_PATH = REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / "sbin" / "headless-brownout-guard.py"
-SERVICE_PATH = REPO_ROOT / "rootfs" / "overlay" / "etc" / "systemd" / "system" / "headless-brownout-guard.service"
+SCRIPT_PATH = REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / "sbin" / "brownout-guard"
+SERVICE_PATH = REPO_ROOT / "rootfs" / "overlay" / "etc" / "systemd" / "system" / "brownout-guard.service"
 TEST_PATH = pathlib.Path(__file__).resolve()
 
-_spec = importlib.util.spec_from_file_location("headless_brownout_guard", SCRIPT_PATH)
+_loader = importlib.machinery.SourceFileLoader("headless_brownout_guard", str(SCRIPT_PATH))
+_spec = importlib.util.spec_from_file_location("headless_brownout_guard", SCRIPT_PATH, loader=_loader)
 assert _spec and _spec.loader
 hbg = importlib.util.module_from_spec(_spec)
 sys.modules["headless_brownout_guard"] = hbg
@@ -159,15 +161,16 @@ class TestFilesAndSystemdUnit(unittest.TestCase):
         self.assertIn("[Service]", text)
         self.assertIn("[Install]", text)
         self.assertIn("Type=simple", text)
-        self.assertIn("ExecStart=/usr/local/sbin/headless-brownout-guard.py", text)
+        self.assertIn("ExecStart=/usr/local/sbin/brownout-guard", text)
         self.assertIn("Restart=on-failure", text)
         self.assertIn("RestartSec=10", text)
         self.assertIn("WantedBy=multi-user.target", text)
         # Avoid ordering cycle with WantedBy=multi-user.target
         self.assertNotIn("After=multi-user.target", text)
-        self.assertIn("After=headless-charge-limit.service", text)
+        self.assertIn("After=charge-limit.service", text)
+        self.assertIn("Conflicts=headless-brownout-guard.service", text)
         # Documentation comments for disabling and configuring
-        self.assertIn("systemctl disable --now headless-brownout-guard.service", text)
+        self.assertIn("systemctl disable --now brownout-guard.service", text)
         self.assertIn("/etc/headless-phone/brownout-guard.conf", text)
 
 
@@ -185,7 +188,7 @@ class TestConfigurationAndValidation(unittest.TestCase):
             self.assertEqual(cfg.voltage_sustained_seconds, 15)
             self.assertEqual(cfg.recover_seconds, 30)
             self.assertEqual(cfg.poll_interval_seconds, 15)
-            self.assertEqual(cfg.shed_units, ("headless-frigate-camera.service",))
+            self.assertEqual(cfg.shed_units, ("frigate-camera.service", "headless-frigate-camera.service"))
             self.assertTrue(cfg.resume_on_recover)
             self.assertTrue(cfg.warn_weak_charger)
             self.assertEqual(cfg.discharge_current_ua, 50000)
@@ -210,7 +213,7 @@ class TestConfigurationAndValidation(unittest.TestCase):
                 "VOLTAGE_SUSTAINED_SECONDS=10\n"
                 "RECOVER_SECONDS=20\n"
                 "POLL_INTERVAL_SECONDS=5\n"
-                'SHED_UNITS="headless-frigate-camera.service, docker.service headless-frigate-camera.service"\n'
+                'SHED_UNITS="frigate-camera.service, docker.service frigate-camera.service"\n'
                 "RESUME_ON_RECOVER=0\n"
                 "WARN_WEAK_CHARGER=0\n"
                 "DISCHARGE_CURRENT_UA=75000\n",
@@ -231,7 +234,7 @@ class TestConfigurationAndValidation(unittest.TestCase):
             self.assertEqual(cfg.voltage_sustained_seconds, 10)
             self.assertEqual(cfg.recover_seconds, 20)
             self.assertEqual(cfg.poll_interval_seconds, 12)  # CLI overrides file
-            self.assertEqual(cfg.shed_units, ("headless-frigate-camera.service", "docker.service"))
+            self.assertEqual(cfg.shed_units, ("frigate-camera.service", "docker.service"))
             self.assertTrue(cfg.resume_on_recover)  # env overrides file
             self.assertFalse(cfg.warn_weak_charger)  # from file
             self.assertEqual(cfg.discharge_current_ua, 75000)
@@ -269,9 +272,9 @@ class TestConfigurationAndValidation(unittest.TestCase):
 
     def test_unit_name_validation(self) -> None:
         valid_units = [
-            "headless-frigate-camera.service",
+            "frigate-camera.service",
             "docker.service",
-            "headless-display-off@card0.service",
+            "display-off@card0.service",
             "my_worker:1.timer",
             "containerd.socket",
             "foo.target",
@@ -293,7 +296,7 @@ class TestConfigurationAndValidation(unittest.TestCase):
             "$(id).service",
             "foo",
             "foo.unknown",
-            "headless-display-off@.service",
+            "display-off@.service",
             "a" * 250 + ".service",
         ]
         for bad in invalid_units:
@@ -528,10 +531,10 @@ class TestGuardStateMachine(unittest.TestCase):
             clock = FakeClock(1000.0)
             logger, records = _make_logger()
             ctrl = FakeController(
-                active={"headless-frigate-camera.service"},
+                active={"frigate-camera.service"},
                 # docker.service is inactive (stopped by user) -> MUST NOT be stopped or later started!
                 enabled_states={
-                    "headless-frigate-camera.service": "enabled",
+                    "frigate-camera.service": "enabled",
                     "docker.service": "enabled",
                 },
             )
@@ -543,7 +546,7 @@ class TestGuardStateMachine(unittest.TestCase):
                 sustained_seconds=60,
                 voltage_sustained_seconds=15,
                 recover_seconds=30,
-                shed_units=("headless-frigate-camera.service", "docker.service"),
+                shed_units=("frigate-camera.service", "docker.service"),
             )
 
             # Plugged into weak 5V/500mA USB-SDP at 14% SOC, healthy voltage (3550 mV)
@@ -584,12 +587,12 @@ class TestGuardStateMachine(unittest.TestCase):
             self.assertEqual(ctrl.stop_calls, [])
             self.assertFalse(guard.state.shed_active)
 
-            # t=1060 (elapsed 60s): sheds ONLY active unit (headless-frigate-camera.service)
+            # t=1060 (elapsed 60s): sheds ONLY active unit (frigate-camera.service)
             clock.advance(1.0)
             guard.step()
-            self.assertEqual(ctrl.stop_calls, ["headless-frigate-camera.service"])
+            self.assertEqual(ctrl.stop_calls, ["frigate-camera.service"])
             self.assertTrue(guard.state.shed_active)
-            self.assertEqual(guard.state.shed_units, ["headless-frigate-camera.service"])
+            self.assertEqual(guard.state.shed_units, ["frigate-camera.service"])
             self.assertEqual(guard.state.shed_reason, "low_soc_drain")
 
             # Verify atomic state file written cleanly with no lingering temp files
@@ -597,7 +600,7 @@ class TestGuardStateMachine(unittest.TestCase):
             self.assertEqual(list(state_file.parent.glob("*.tmp")), [])
             saved = json.loads(state_file.read_text(encoding="utf-8"))
             self.assertTrue(saved["shed_active"])
-            self.assertEqual(saved["shed_units"], ["headless-frigate-camera.service"])
+            self.assertEqual(saved["shed_units"], ["frigate-camera.service"])
 
             # Simulate daemon restart: new BrownoutGuard reloads state from disk
             guard2 = hbg.BrownoutGuard(
@@ -609,7 +612,7 @@ class TestGuardStateMachine(unittest.TestCase):
                 logger=logger,
             )
             self.assertTrue(guard2.state.shed_active)
-            self.assertEqual(guard2.state.shed_units, ["headless-frigate-camera.service"])
+            self.assertEqual(guard2.state.shed_units, ["frigate-camera.service"])
 
             # Plug in USB-PD charger, SOC=20% (<25%), V=3750mV -> hysteresis keeps shed
             _write_sysfs(
@@ -669,10 +672,10 @@ class TestGuardStateMachine(unittest.TestCase):
             guard2.step()
             self.assertEqual(ctrl.start_calls, [])
 
-            # At 30s -> resumes ONLY previously active headless-frigate-camera.service (NEVER docker.service!)
+            # At 30s -> resumes ONLY previously active frigate-camera.service (NEVER docker.service!)
             clock.advance(1.0)
             guard2.step()
-            self.assertEqual(ctrl.start_calls, ["headless-frigate-camera.service"])
+            self.assertEqual(ctrl.start_calls, ["frigate-camera.service"])
             self.assertFalse(guard2.state.shed_active)
             self.assertEqual(guard2.state.shed_units, [])
             saved_after = json.loads(state_file.read_text(encoding="utf-8"))
@@ -691,7 +694,7 @@ class TestGuardStateMachine(unittest.TestCase):
             state_file = root / "state.json"
             clock = FakeClock(2000.0)
             logger, _ = _make_logger()
-            ctrl = FakeController(active={"headless-frigate-camera.service"})
+            ctrl = FakeController(active={"frigate-camera.service"})
             cfg = hbg.GuardConfig(sustained_seconds=60, voltage_sustained_seconds=15)
 
             # 1) Transient low-SOC drain for 45s (<60s), then recovers -> timer resets
@@ -757,7 +760,7 @@ class TestGuardStateMachine(unittest.TestCase):
             guard.step()
             clock.advance(15.0)
             guard.step()
-            self.assertEqual(ctrl.stop_calls, ["headless-frigate-camera.service"])
+            self.assertEqual(ctrl.stop_calls, ["frigate-camera.service"])
             self.assertEqual(guard.state.shed_reason, "critical_voltage")
 
     def test_skip_disabled_masked_and_not_found_units_on_resume_but_resume_static(self) -> None:
@@ -881,8 +884,8 @@ class TestGuardStateMachine(unittest.TestCase):
             clock = FakeClock(5000.0)
             logger, _ = _make_logger()
             ctrl = FakeController(
-                active={"headless-frigate-camera.service"},
-                fail_stop={"headless-frigate-camera.service"},
+                active={"frigate-camera.service"},
+                fail_stop={"frigate-camera.service"},
             )
             cfg = hbg.GuardConfig(sustained_seconds=0)
             _write_sysfs(
@@ -899,7 +902,7 @@ class TestGuardStateMachine(unittest.TestCase):
             clock.advance(15.0)
             guard.step()
             self.assertTrue(guard.state.shed_active)
-            self.assertEqual(guard.state.shed_units, ["headless-frigate-camera.service"])
+            self.assertEqual(guard.state.shed_units, ["frigate-camera.service"])
             self.assertEqual(len(ctrl.stop_calls), 2)
 
     def test_empty_shed_pass_continues_enforcing_newly_active_units_until_recovery(self) -> None:
@@ -1075,7 +1078,7 @@ class TestGuardStateMachine(unittest.TestCase):
             state_file = root / "run" / "state.json"
             clock = FakeClock(5300.0)
             logger, _ = _make_logger()
-            ctrl = FakeController(active={"headless-frigate-camera.service"})
+            ctrl = FakeController(active={"frigate-camera.service"})
             cfg = hbg.GuardConfig(
                 shed_soc=15,
                 recover_soc=25,
@@ -1083,7 +1086,7 @@ class TestGuardStateMachine(unittest.TestCase):
                 recover_voltage_mv=3650,
                 sustained_seconds=60,
                 recover_seconds=30,
-                shed_units=("headless-frigate-camera.service",),
+                shed_units=("frigate-camera.service",),
             )
             # Unsigned-magnitude gauge: Discharging with positive +800mA while USB is online
             _write_sysfs(
@@ -1120,7 +1123,7 @@ class TestGuardStateMachine(unittest.TestCase):
             # t=60: sheds active unit
             clock.advance(1.0)
             guard.step()
-            self.assertEqual(ctrl.stop_calls, ["headless-frigate-camera.service"])
+            self.assertEqual(ctrl.stop_calls, ["frigate-camera.service"])
             self.assertTrue(guard.state.shed_active)
             self.assertEqual(guard.state.shed_reason, "low_soc_drain")
 
@@ -1160,7 +1163,7 @@ class TestGuardStateMachine(unittest.TestCase):
             self.assertEqual(ctrl.start_calls, [])
             clock.advance(30.0)
             guard.step()
-            self.assertEqual(ctrl.start_calls, ["headless-frigate-camera.service"])
+            self.assertEqual(ctrl.start_calls, ["frigate-camera.service"])
             self.assertFalse(guard.state.shed_active)
 
     def test_dry_run_during_active_shed_and_recovery_never_mutates_state_or_calls_systemctl(self) -> None:
@@ -1324,7 +1327,7 @@ class TestGuardStateMachine(unittest.TestCase):
             state_file = root / "run" / "state.json"
             clock = FakeClock(9000.0)
             logger, _ = _make_logger()
-            ctrl = FakeController(active={"headless-frigate-camera.service"})
+            ctrl = FakeController(active={"frigate-camera.service"})
             cfg = hbg.GuardConfig(
                 shed_soc=15,
                 recover_soc=25,
@@ -1334,7 +1337,7 @@ class TestGuardStateMachine(unittest.TestCase):
                 voltage_sustained_seconds=15,
                 recover_seconds=30,
                 resume_on_recover=False,
-                shed_units=("headless-frigate-camera.service", "worker.service"),
+                shed_units=("frigate-camera.service", "worker.service"),
             )
 
             # 1) Sustained low-SOC drain triggers shed
@@ -1355,8 +1358,8 @@ class TestGuardStateMachine(unittest.TestCase):
             guard.step()
             self.assertTrue(guard.state.shed_active)
             self.assertFalse(guard.state.awaiting_manual_resume)
-            self.assertEqual(ctrl.stop_calls, ["headless-frigate-camera.service"])
-            self.assertEqual(guard.state.shed_units, ["headless-frigate-camera.service"])
+            self.assertEqual(ctrl.stop_calls, ["frigate-camera.service"])
+            self.assertEqual(guard.state.shed_units, ["frigate-camera.service"])
 
             # 2) Battery recovers and holds for full 30s with RESUME_ON_RECOVER=0
             _write_sysfs(
@@ -1380,12 +1383,12 @@ class TestGuardStateMachine(unittest.TestCase):
             # Recovery completed: no longer actively shedding, but shed_units preserved for manual --resume
             self.assertFalse(guard.state.shed_active)
             self.assertTrue(guard.state.awaiting_manual_resume)
-            self.assertEqual(guard.state.shed_units, ["headless-frigate-camera.service"])
+            self.assertEqual(guard.state.shed_units, ["frigate-camera.service"])
             self.assertEqual(ctrl.start_calls, [])
             saved_recovered = json.loads(state_file.read_text(encoding="utf-8"))
             self.assertFalse(saved_recovered["shed_active"])
             self.assertTrue(saved_recovered["awaiting_manual_resume"])
-            self.assertEqual(saved_recovered["shed_units"], ["headless-frigate-camera.service"])
+            self.assertEqual(saved_recovered["shed_units"], ["frigate-camera.service"])
 
             # Verify status output reflects awaiting manual resume cleanly
             report = hbg.build_status_report(cfg, sysfs_root=sysfs, state_file=state_file, clock=clock, logger=logger)
@@ -1402,7 +1405,7 @@ class TestGuardStateMachine(unittest.TestCase):
                     "--state-file",
                     str(state_file),
                     "--shed-units",
-                    "headless-frigate-camera.service,worker.service",
+                    "frigate-camera.service,worker.service",
                 ],
                 env={},
                 controller=ctrl,
@@ -1410,8 +1413,8 @@ class TestGuardStateMachine(unittest.TestCase):
                 logger=logger,
             )
             self.assertEqual(rc, 0)
-            self.assertEqual(ctrl.start_calls, ["headless-frigate-camera.service"])
-            self.assertIn("headless-frigate-camera.service", ctrl.active)
+            self.assertEqual(ctrl.start_calls, ["frigate-camera.service"])
+            self.assertIn("frigate-camera.service", ctrl.active)
             saved_resumed = json.loads(state_file.read_text(encoding="utf-8"))
             self.assertFalse(saved_resumed["shed_active"])
             self.assertFalse(saved_resumed["awaiting_manual_resume"])
@@ -1434,8 +1437,8 @@ class TestGuardStateMachine(unittest.TestCase):
             self.assertFalse(guard.state.shed_active)
             self.assertFalse(guard.state.awaiting_manual_resume)
             self.assertEqual(guard.state.shed_units, [])
-            self.assertEqual(ctrl.stop_calls, ["headless-frigate-camera.service"])
-            self.assertIn("headless-frigate-camera.service", ctrl.active)
+            self.assertEqual(ctrl.stop_calls, ["frigate-camera.service"])
+            self.assertIn("frigate-camera.service", ctrl.active)
 
             # 5) Also verify: while awaiting_manual_resume=True (before --resume), a healthy discharge does NOT
             # re-shed newly started units, AND a subsequent sustained brownout merges remaining shed_units.
@@ -1454,7 +1457,7 @@ class TestGuardStateMachine(unittest.TestCase):
             clock.advance(60.0)
             guard.step()
             self.assertTrue(guard.state.shed_active)
-            self.assertEqual(guard.state.shed_units, ["headless-frigate-camera.service"])
+            self.assertEqual(guard.state.shed_units, ["frigate-camera.service"])
 
             # Complete recovery again with RESUME_ON_RECOVER=0 -> awaiting_manual_resume=True
             _write_sysfs(
@@ -1491,7 +1494,7 @@ class TestGuardStateMachine(unittest.TestCase):
             self.assertIn("worker.service", ctrl.active)
             self.assertFalse(guard.state.shed_active)
             self.assertTrue(guard.state.awaiting_manual_resume)
-            self.assertEqual(guard.state.shed_units, ["headless-frigate-camera.service"])
+            self.assertEqual(guard.state.shed_units, ["frigate-camera.service"])
 
             # Fresh sustained low-SOC drain stops worker.service and merges with preserved shed_units
             _write_sysfs(
@@ -1511,7 +1514,7 @@ class TestGuardStateMachine(unittest.TestCase):
             self.assertTrue(guard.state.shed_active)
             self.assertFalse(guard.state.awaiting_manual_resume)
             self.assertNotIn("worker.service", ctrl.active)
-            self.assertEqual(guard.state.shed_units, ["headless-frigate-camera.service", "worker.service"])
+            self.assertEqual(guard.state.shed_units, ["frigate-camera.service", "worker.service"])
 
     def test_external_manual_resume_or_state_delete_during_active_shed_syncs_daemon(self) -> None:
         """Test B: Daemon sheds -> external CLI --resume (or state deletion) without recovery -> daemon syncs."""
@@ -1521,7 +1524,7 @@ class TestGuardStateMachine(unittest.TestCase):
             state_file = root / "run" / "state.json"
             clock = FakeClock(9500.0)
             logger, _ = _make_logger()
-            ctrl = FakeController(active={"headless-frigate-camera.service"})
+            ctrl = FakeController(active={"frigate-camera.service"})
             cfg = hbg.GuardConfig(
                 shed_soc=15,
                 recover_soc=25,
@@ -1531,7 +1534,7 @@ class TestGuardStateMachine(unittest.TestCase):
                 voltage_sustained_seconds=15,
                 recover_seconds=30,
                 resume_on_recover=True,
-                shed_units=("headless-frigate-camera.service",),
+                shed_units=("frigate-camera.service",),
             )
 
             # 1) Daemon sheds (active shed, recovery has NOT completed)
@@ -1550,8 +1553,8 @@ class TestGuardStateMachine(unittest.TestCase):
             clock.advance(60.0)
             guard.step()
             self.assertTrue(guard.state.shed_active)
-            self.assertEqual(ctrl.stop_calls, ["headless-frigate-camera.service"])
-            self.assertNotIn("headless-frigate-camera.service", ctrl.active)
+            self.assertEqual(ctrl.stop_calls, ["frigate-camera.service"])
+            self.assertNotIn("frigate-camera.service", ctrl.active)
 
             # 2) External CLI --resume runs while daemon still has cached shed_active=True
             rc = hbg.main(
@@ -1562,7 +1565,7 @@ class TestGuardStateMachine(unittest.TestCase):
                 logger=logger,
             )
             self.assertEqual(rc, 0)
-            self.assertIn("headless-frigate-camera.service", ctrl.active)
+            self.assertIn("frigate-camera.service", ctrl.active)
             self.assertTrue(guard.state.shed_active)  # daemon cache not yet polled
 
             # 3) Daemon's next step() sees healthy SOC/voltage + single discharge reading:
@@ -1585,8 +1588,8 @@ class TestGuardStateMachine(unittest.TestCase):
             self.assertIsNone(guard.state.recover_since_mono)
             self.assertIsNone(guard.state.low_soc_since_mono)
             self.assertIsNone(guard.state.voltage_since_mono)
-            self.assertEqual(ctrl.stop_calls, ["headless-frigate-camera.service"])
-            self.assertIn("headless-frigate-camera.service", ctrl.active)
+            self.assertEqual(ctrl.stop_calls, ["frigate-camera.service"])
+            self.assertIn("frigate-camera.service", ctrl.active)
 
             # 4) Also verify deleting state_file externally while daemon has cached shed_active=True
             _write_sysfs(
@@ -1607,7 +1610,7 @@ class TestGuardStateMachine(unittest.TestCase):
             self.assertEqual(len(ctrl.stop_calls), 2)
 
             state_file.unlink()
-            ctrl.active.add("headless-frigate-camera.service")
+            ctrl.active.add("frigate-camera.service")
             _write_sysfs(
                 sysfs,
                 battery={
@@ -1624,7 +1627,7 @@ class TestGuardStateMachine(unittest.TestCase):
             self.assertFalse(guard.state.awaiting_manual_resume)
             self.assertEqual(guard.state.shed_units, [])
             self.assertEqual(len(ctrl.stop_calls), 2)
-            self.assertIn("headless-frigate-camera.service", ctrl.active)
+            self.assertIn("frigate-camera.service", ctrl.active)
 
     def test_shed_enforced_continuously_through_recovery_hold(self) -> None:
         """Test C: Unit started during 30s recovery hold is stopped/recorded immediately, resumed after full 30s."""
@@ -1761,7 +1764,7 @@ class TestGuardStateMachine(unittest.TestCase):
             state_file = root / "run" / "state.json"
             clock = FakeClock(11000.0)
             logger, records = _make_logger()
-            ctrl = FakeController(active={"headless-frigate-camera.service"})
+            ctrl = FakeController(active={"frigate-camera.service"})
             cfg = hbg.GuardConfig(
                 shed_soc=15,
                 recover_soc=25,
@@ -1771,7 +1774,7 @@ class TestGuardStateMachine(unittest.TestCase):
                 voltage_sustained_seconds=15,
                 recover_seconds=30,
                 resume_on_recover=True,
-                shed_units=("headless-frigate-camera.service",),
+                shed_units=("frigate-camera.service",),
             )
 
             # Part A: state_file already exists on disk with pre-shed stale state (low_soc timer only)
@@ -1812,10 +1815,10 @@ class TestGuardStateMachine(unittest.TestCase):
 
             with mock.patch.object(hbg, "save_state", side_effect=_flaky_save_state):
                 guard.step()
-                self.assertEqual(ctrl.stop_calls, ["headless-frigate-camera.service"])
-                self.assertNotIn("headless-frigate-camera.service", ctrl.active)
+                self.assertEqual(ctrl.stop_calls, ["frigate-camera.service"])
+                self.assertNotIn("frigate-camera.service", ctrl.active)
                 self.assertTrue(guard.state.shed_active)
-                self.assertEqual(guard.state.shed_units, ["headless-frigate-camera.service"])
+                self.assertEqual(guard.state.shed_units, ["frigate-camera.service"])
                 self.assertTrue(guard._state_dirty)
                 self.assertEqual(save_attempts, 1)
                 self.assertEqual(state_file.read_bytes(), stale_disk_bytes)
@@ -1825,7 +1828,7 @@ class TestGuardStateMachine(unittest.TestCase):
                 clock.advance(15.0)
                 guard.step()
                 self.assertTrue(guard.state.shed_active)
-                self.assertEqual(guard.state.shed_units, ["headless-frigate-camera.service"])
+                self.assertEqual(guard.state.shed_units, ["frigate-camera.service"])
                 self.assertTrue(guard._state_dirty)
                 self.assertEqual(save_attempts, 2)
                 self.assertEqual(state_file.read_bytes(), stale_disk_bytes)
@@ -1835,13 +1838,13 @@ class TestGuardStateMachine(unittest.TestCase):
                 clock.advance(15.0)
                 guard.step()
                 self.assertTrue(guard.state.shed_active)
-                self.assertEqual(guard.state.shed_units, ["headless-frigate-camera.service"])
+                self.assertEqual(guard.state.shed_units, ["frigate-camera.service"])
                 self.assertFalse(guard._state_dirty)
                 self.assertEqual(save_attempts, 3)
 
             persisted = json.loads(state_file.read_text(encoding="utf-8"))
             self.assertTrue(persisted["shed_active"])
-            self.assertEqual(persisted["shed_units"], ["headless-frigate-camera.service"])
+            self.assertEqual(persisted["shed_units"], ["frigate-camera.service"])
             warns = [r.getMessage() for r in records if r.levelno == logging.WARNING]
             self.assertTrue(any("retry on next poll" in m for m in warns))
 
@@ -1854,8 +1857,8 @@ class TestGuardStateMachine(unittest.TestCase):
                 logger=logger,
             )
             self.assertEqual(rc, 0)
-            self.assertEqual(ctrl.start_calls, ["headless-frigate-camera.service"])
-            self.assertIn("headless-frigate-camera.service", ctrl.active)
+            self.assertEqual(ctrl.start_calls, ["frigate-camera.service"])
+            self.assertIn("frigate-camera.service", ctrl.active)
             resumed_disk = json.loads(state_file.read_text(encoding="utf-8"))
             self.assertFalse(resumed_disk["shed_active"])
             self.assertEqual(resumed_disk["shed_units"], [])
@@ -1877,8 +1880,8 @@ class TestGuardStateMachine(unittest.TestCase):
             self.assertFalse(guard.state.awaiting_manual_resume)
             self.assertEqual(guard.state.shed_units, [])
             self.assertFalse(guard._state_dirty)
-            self.assertEqual(ctrl.stop_calls, ["headless-frigate-camera.service"])
-            self.assertIn("headless-frigate-camera.service", ctrl.active)
+            self.assertEqual(ctrl.stop_calls, ["frigate-camera.service"])
+            self.assertIn("frigate-camera.service", ctrl.active)
 
             # Part B: state_file initially absent when ENOSPC hits after stop; daemon retains shed unit
             # across polls and still resumes it on power recovery, then flushes cleared state once space returns
@@ -1963,7 +1966,7 @@ class TestEdgeCasesAndCLI(unittest.TestCase):
             empty_sysfs.mkdir()
             state_file = root / "state.json"
             logger, records = _make_logger()
-            ctrl = FakeController(active={"headless-frigate-camera.service"})
+            ctrl = FakeController(active={"frigate-camera.service"})
 
             # Missing /sys/class/power_supply/battery -> --once exits 0, no units touched
             rc = hbg.main(
@@ -2006,7 +2009,7 @@ class TestEdgeCasesAndCLI(unittest.TestCase):
             state_file = root / "state.json"
             state_file.write_text("{corrupt json", encoding="utf-8")
             logger, records = _make_logger()
-            ctrl = FakeController(active={"headless-frigate-camera.service"})
+            ctrl = FakeController(active={"frigate-camera.service"})
 
             guard = hbg.BrownoutGuard(
                 hbg.GuardConfig(sustained_seconds=0, voltage_sustained_seconds=0),
@@ -2066,7 +2069,7 @@ class TestEdgeCasesAndCLI(unittest.TestCase):
                 typec_partner_pd="no",
             )
             state_file = root / "state.json"
-            ctrl = FakeController(active={"headless-frigate-camera.service"})
+            ctrl = FakeController(active={"frigate-camera.service"})
             logger, _ = _make_logger()
             clock = FakeClock(7000.0)
 
@@ -2138,7 +2141,7 @@ class TestEdgeCasesAndCLI(unittest.TestCase):
                 battery={"present": "1", "capacity": "13", "status": "Not charging", "current_now": "-900000", "voltage_now": "3600000"},
             )
             state_file = root / "state.json"
-            ctrl = FakeController(active={"headless-frigate-camera.service"})
+            ctrl = FakeController(active={"frigate-camera.service"})
             logger, _ = _make_logger()
             clock = FakeClock(8000.0)
 
@@ -2161,7 +2164,7 @@ class TestEdgeCasesAndCLI(unittest.TestCase):
                 logger=logger,
             )
             self.assertEqual(rc2, 0)
-            self.assertEqual(ctrl.stop_calls, ["headless-frigate-camera.service"])
+            self.assertEqual(ctrl.stop_calls, ["frigate-camera.service"])
 
     def test_daemon_clean_stop_via_event(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -2232,24 +2235,24 @@ class TestEdgeCasesAndCLI(unittest.TestCase):
         def _fake_run(cmd, **kwargs):
             self.assertFalse(kwargs.get("shell", False))
             if cmd[1] == "is-active":
-                self.assertEqual(cmd, ["systemctl", "is-active", "--quiet", "--", "headless-frigate-camera.service"])
+                self.assertEqual(cmd, ["systemctl", "is-active", "--quiet", "--", "frigate-camera.service"])
                 return subprocess.CompletedProcess(cmd, 0, "", "")
             if cmd[1] == "is-enabled":
-                self.assertEqual(cmd, ["systemctl", "is-enabled", "--", "headless-frigate-camera.service"])
+                self.assertEqual(cmd, ["systemctl", "is-enabled", "--", "frigate-camera.service"])
                 return subprocess.CompletedProcess(cmd, 1, "masked\n", "")
             if cmd[1] == "stop":
-                self.assertEqual(cmd, ["systemctl", "stop", "--", "headless-frigate-camera.service"])
+                self.assertEqual(cmd, ["systemctl", "stop", "--", "frigate-camera.service"])
                 return subprocess.CompletedProcess(cmd, 0, "", "")
             if cmd[1] == "start":
-                self.assertEqual(cmd, ["systemctl", "start", "--", "headless-frigate-camera.service"])
+                self.assertEqual(cmd, ["systemctl", "start", "--", "frigate-camera.service"])
                 return subprocess.CompletedProcess(cmd, 1, "", "Unit failed")
             raise AssertionError(f"unexpected cmd: {cmd}")
 
         with mock.patch.object(hbg.subprocess, "run", side_effect=_fake_run):
-            self.assertTrue(ctrl.is_active("headless-frigate-camera.service"))
-            self.assertEqual(ctrl.is_enabled_state("headless-frigate-camera.service"), "masked")
-            self.assertEqual(ctrl.stop("headless-frigate-camera.service"), (True, ""))
-            ok, err = ctrl.start("headless-frigate-camera.service")
+            self.assertTrue(ctrl.is_active("frigate-camera.service"))
+            self.assertEqual(ctrl.is_enabled_state("frigate-camera.service"), "masked")
+            self.assertEqual(ctrl.stop("frigate-camera.service"), (True, ""))
+            ok, err = ctrl.start("frigate-camera.service")
             self.assertFalse(ok)
             self.assertIn("Unit failed", err)
 

@@ -1,0 +1,13 @@
+[Unit]
+Description=headless-phone first-boot setup (resizefs, fallback unique hostname & SSH host keys)
+DefaultDependencies=no
+After=local-fs.target systemd-machine-id-commit.service cloud-init-local.service
+Before=network-pre.target systemd-networkd.service ssh.service avahi-daemon.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/firstboot-setup
+RemainAfterExit=yes
+
+[Install]
+WantedBy=sysinit.target

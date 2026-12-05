@@ -2,7 +2,7 @@
 """Comprehensive unit tests for Phase 1 on-device OTA updater:
   - rootfs/overlay/usr/local/lib/headless_bootimg.py
   - rootfs/overlay/usr/local/lib/headless_bootctrl.py
-  - rootfs/overlay/usr/local/sbin/headless-update.py
+  - rootfs/overlay/usr/local/sbin/os-upgrade
 
 Designed to pass 100% (with zero skips) on both Windows and Linux/WSL.
 """
@@ -13,6 +13,7 @@ import contextlib
 import errno
 import gzip
 import hashlib
+import importlib.machinery
 import importlib.util
 import io
 import json
@@ -36,7 +37,8 @@ SBIN_DIR = REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / "sbin"
 
 
 def _load_mod(name: str, path: pathlib.Path):
-    spec = importlib.util.spec_from_file_location(name, path)
+    loader = importlib.machinery.SourceFileLoader(name, str(path))
+    spec = importlib.util.spec_from_file_location(name, path, loader=loader)
     assert spec and spec.loader
     mod = importlib.util.module_from_spec(spec)
     sys.modules[name] = mod
@@ -46,7 +48,7 @@ def _load_mod(name: str, path: pathlib.Path):
 
 bootctrl = _load_mod("headless_bootctrl", LIB_DIR / "headless_bootctrl.py")
 bootimg = _load_mod("headless_bootimg", LIB_DIR / "headless_bootimg.py")
-hupd = _load_mod("headless_update", SBIN_DIR / "headless-update.py")
+hupd = _load_mod("headless_update", SBIN_DIR / "os-upgrade")
 
 HAS_REAL_ZSTD = shutil.which("zstd") is not None
 _FAKE_ZSTD_DC_CODE = "import sys, zlib; sys.stdout.buffer.write(zlib.decompress(open(sys.argv[1], 'rb').read()))"
@@ -682,7 +684,7 @@ class FakeDeviceHarness:
             self.bootctrl_file.write_bytes(b"\x00" * 128)
 
         self.commands: list[list[str]] = []
-        self.active_services: set[str] = {"headless-charge-limit.service", "ssh.service"}
+        self.active_services: set[str] = {"charge-limit.service", "ssh.service"}
         self.unit_enabled_states: dict[str, tuple[int, str]] = {}
         self.unit_show_outputs: dict[str, str] = {}
 
@@ -1456,7 +1458,7 @@ class TestHeadlessBootCtrl(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
-# 3. headless-update.py Pre-flight, Slot Policies, Flashing, Rollback & Cleanup
+# 3. os-upgrade Pre-flight, Slot Policies, Flashing, Rollback & Cleanup
 # ---------------------------------------------------------------------------
 
 
@@ -2173,7 +2175,7 @@ class TestHeadlessUpdateBootAndPolicies(unittest.TestCase):
                     "Authorization": "Bearer super-secret-token",
                     "Proxy-Authorization": "Basic c2VjcmV0",
                     "Cookie": "session=abc123",
-                    "User-Agent": "headless-update/1",
+                    "User-Agent": "os-upgrade/1",
                 },
             )
             req.add_unredirected_header("Authorization", "Bearer unredir-secret")
@@ -3048,6 +3050,7 @@ class TestHeadlessUpdateSystemOverlay(unittest.TestCase):
             "/etc/headless-phone/charge-limit.conf",
             "/etc/headless-phone/brownout-guard.conf",
             "/etc/headless-phone/update.conf",
+            "/etc/systemd/system/frigate-camera.service",
             "/etc/systemd/system/headless-frigate-bridge.service",
             "/usr/bin/python3",
             "/usr/local/bin/../../etc/passwd",
@@ -3058,12 +3061,12 @@ class TestHeadlessUpdateSystemOverlay(unittest.TestCase):
             self.assertFalse(ok, f"expected rejection for {bad!r}")
 
         allowed_paths = [
-            "/usr/local/bin/headless-tpu.py",
-            "/usr/local/sbin/headless-update.py",
+            "/usr/local/bin/tpu-ctl",
+            "/usr/local/sbin/os-upgrade",
             "/usr/local/lib/headless_bootctrl.py",
             "/usr/local/lib/headless-tpu/headless-tpu-worker",
             "/etc/headless-phone/device.conf",
-            "/etc/systemd/system/headless-charge-limit.service",
+            "/etc/systemd/system/charge-limit.service",
             "/etc/sysctl.d/90-headless-phone.conf",
             "/etc/udev/rules.d/90-headless-usb-role.rules",
         ]
@@ -3105,11 +3108,11 @@ class TestHeadlessUpdateSystemOverlay(unittest.TestCase):
                     "/etc/headless-phone/vendor.conf": (b"WIFI_MODULE=bcmdhd4389\n", "0644"),
                     "/etc/udev/rules.d/90-old-unmodified.rules": (b"# old default\n", "0644"),
                     "/etc/udev/rules.d/90-old-edited.rules": (b"# old default\n", "0644"),
-                    "/etc/systemd/system/headless-charge-limit.service": (b"[Unit]\nDescription=v1\n", "0644"),
+                    "/etc/systemd/system/charge-limit.service": (b"[Unit]\nDescription=v1\n", "0644"),
                 },
-                symlinks={"/usr/local/bin/cloud-init": "/usr/local/sbin/headless-cloud-init.py"},
-                default_enabled_services=["headless-charge-limit.service"],
-                live_restart_services=["headless-charge-limit.service"],
+                symlinks={"/usr/local/bin/cloud-init": "/usr/local/sbin/cloud-init-lite"},
+                default_enabled_services=["charge-limit.service"],
+                live_restart_services=["charge-limit.service"],
             )
             with contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(hupd.main(["apply", "--system-bundle", str(tar_v1), "--system-only"], ctx=h.ctx), 0)
@@ -3123,9 +3126,9 @@ class TestHeadlessUpdateSystemOverlay(unittest.TestCase):
 
             self.assertEqual(tool_p.read_bytes(), b"#!/usr/bin/env python3\n# v1\n")
             self.assertTrue((h.root / "usr" / "local" / "bin" / "cloud-init").is_symlink())
-            self.assertIn(["systemctl", "enable", "headless-charge-limit.service"], h.commands)
+            self.assertIn(["systemctl", "enable", "charge-limit.service"], h.commands)
 
-            # Simulate user editing sysctl + 90-old-edited.rules, and disabling headless-charge-limit.service!
+            # Simulate user editing sysctl + 90-old-edited.rules, and disabling charge-limit.service!
             sysctl_p.write_bytes(b"# USER CUSTOM\nnet.ipv4.ping_group_range = 0 2147483647\n")
             old_edited_p.write_bytes(b"# USER CUSTOM RULE\n")
             h.commands.clear()
@@ -3148,17 +3151,17 @@ class TestHeadlessUpdateSystemOverlay(unittest.TestCase):
                         "/usr/local/bin/headless-tool.py": (b"#!/usr/bin/env python3\n# v2\n", "0755"),
                         "/etc/sysctl.d/90-headless-phone.conf": (b"net.ipv4.ping_group_range = 0 999999\n", "0644"),
                         "/etc/headless-phone/vendor.conf": (b"WIFI_MODULE=bcmdhd4389\nVENDOR_MODULES=aoc_core\n", "0644"),
-                        "/etc/systemd/system/headless-charge-limit.service": (b"[Unit]\nDescription=v2\n", "0644"),
+                        "/etc/systemd/system/charge-limit.service": (b"[Unit]\nDescription=v2\n", "0644"),
                         "/etc/systemd/system/headless-new.service": (b"[Unit]\nDescription=new\n", "0644"),
                     },
-                    symlinks={"/usr/local/bin/cloud-init": "/usr/local/sbin/headless-cloud-init.py"},
-                    default_enabled_services=["headless-charge-limit.service", "headless-new.service"],
+                    symlinks={"/usr/local/bin/cloud-init": "/usr/local/sbin/cloud-init-lite"},
+                    default_enabled_services=["charge-limit.service", "headless-new.service"],
                     live_restart_services=[
-                        "headless-charge-limit.service",
+                        "charge-limit.service",
                         "ssh.service",
                         "systemd-networkd.service",
-                        "headless-usb-role.service",
-                        "headless-mount-vendor.service",
+                        "usb-role.service",
+                        "mount-vendor.service",
                     ],
                 )
                 with (
@@ -3175,7 +3178,7 @@ class TestHeadlessUpdateSystemOverlay(unittest.TestCase):
                     open_fh.close()
 
             self.assertTrue(
-                any(src.parent == tool_p.parent and src.name.startswith(".headless-update.") and dst == tool_p for src, dst in replaced_pairs),
+                any(src.parent == tool_p.parent and src.name.startswith(".os-upgrade.") and dst == tool_p for src, dst in replaced_pairs),
                 f"expected same-dir atomic os.replace for {tool_p}, saw {replaced_pairs}",
             )
 
@@ -3202,10 +3205,10 @@ class TestHeadlessUpdateSystemOverlay(unittest.TestCase):
             self.assertIn(["systemctl", "daemon-reload"], h.commands)
             # Only newly introduced unit enabled; existing unit NOT re-enabled!
             self.assertIn(["systemctl", "enable", "headless-new.service"], h.commands)
-            self.assertNotIn(["systemctl", "enable", "headless-charge-limit.service"], h.commands)
+            self.assertNotIn(["systemctl", "enable", "charge-limit.service"], h.commands)
             # Safe active service restarted; dangerous services NEVER restarted!
-            self.assertIn(["systemctl", "restart", "headless-charge-limit.service"], h.commands)
-            for forbidden in ("ssh.service", "systemd-networkd.service", "headless-usb-role.service", "headless-mount-vendor.service"):
+            self.assertIn(["systemctl", "restart", "charge-limit.service"], h.commands)
+            for forbidden in ("ssh.service", "systemd-networkd.service", "usb-role.service", "mount-vendor.service"):
                 self.assertNotIn(["systemctl", "restart", forbidden], h.commands)
 
             # --overwrite-configs overrides user-modified conffile, and --no-restart suppresses restarts
@@ -3325,27 +3328,27 @@ class TestHeadlessUpdateSystemOverlay(unittest.TestCase):
             self.assertTrue(out_tar.is_file())
             self.assertTrue(out_manifest.is_file())
 
-            # First apply on a legacy node without headless-brownout-guard.service:
-            # enables AND starts headless-brownout-guard.service immediately!
+            # First apply on a legacy node without brownout-guard.service:
+            # enables AND starts brownout-guard.service immediately!
             h = FakeDeviceHarness(base / "node", inactive_kind="android")
-            h.active_services.discard("headless-brownout-guard.service")
+            h.active_services.discard("brownout-guard.service")
             with contextlib.redirect_stdout(io.StringIO()):
                 rc1 = hupd.main(["apply", "--system-bundle", str(out_tar), "--system-only"], ctx=h.ctx)
             self.assertEqual(rc1, 0)
-            self.assertIn(["systemctl", "enable", "headless-brownout-guard.service"], h.commands)
-            self.assertIn(["systemctl", "restart", "headless-brownout-guard.service"], h.commands)
-            self.assertTrue((h.root / "usr" / "local" / "sbin" / "headless-update.py").is_file())
-            self.assertTrue((h.root / "usr" / "local" / "sbin" / "headless-brownout-guard.py").is_file())
+            self.assertIn(["systemctl", "enable", "brownout-guard.service"], h.commands)
+            self.assertIn(["systemctl", "restart", "brownout-guard.service"], h.commands)
+            self.assertTrue((h.root / "usr" / "local" / "sbin" / "os-upgrade").is_file())
+            self.assertTrue((h.root / "usr" / "local" / "sbin" / "brownout-guard").is_file())
 
-            # Second apply after user disables & stops headless-brownout-guard.service:
+            # Second apply after user disables & stops brownout-guard.service:
             # must NOT re-enable or restart it!
             h.commands.clear()
-            h.active_services.discard("headless-brownout-guard.service")
+            h.active_services.discard("brownout-guard.service")
             with contextlib.redirect_stdout(io.StringIO()):
                 rc2 = hupd.main(["apply", "--system-bundle", str(out_tar), "--system-only"], ctx=h.ctx)
             self.assertEqual(rc2, 0)
-            self.assertNotIn(["systemctl", "enable", "headless-brownout-guard.service"], h.commands)
-            self.assertNotIn(["systemctl", "restart", "headless-brownout-guard.service"], h.commands)
+            self.assertNotIn(["systemctl", "enable", "brownout-guard.service"], h.commands)
+            self.assertNotIn(["systemctl", "restart", "brownout-guard.service"], h.commands)
 
     def test_systemd_mask_preservation_disabled_units_and_protected_aliases(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -3895,7 +3898,7 @@ class TestHeadlessUpdateSystemOverlay(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             base = pathlib.Path(td)
             h = FakeDeviceHarness(base / "retry-enable")
-            # Seed a v1 manifest without headless-brownout-guard.service.
+            # Seed a v1 manifest without brownout-guard.service.
             v1_bundle = make_system_bundle_tar(
                 base / "sys-v1",
                 version="v0.1.0",
@@ -3907,19 +3910,19 @@ class TestHeadlessUpdateSystemOverlay(unittest.TestCase):
                 b1 = hupd.validate_system_bundle_dir(pathlib.Path(s1), installed_device="raven", ctx=h.ctx)
                 hupd.apply_system_bundle(h.ctx, b1)
 
-            # v2 introduces headless-brownout-guard.service.
+            # v2 introduces brownout-guard.service.
             v2_bundle = make_system_bundle_tar(
                 base / "sys-v2",
                 version="v0.2.0",
                 files={
                     "/etc/systemd/system/existing.service": (b"[Unit]\nDescription=Existing\n", "0644"),
-                    "/etc/systemd/system/headless-brownout-guard.service": (b"[Unit]\nDescription=Guard\n", "0644"),
+                    "/etc/systemd/system/brownout-guard.service": (b"[Unit]\nDescription=Guard\n", "0644"),
                 },
-                default_enabled_services=["existing.service", "headless-brownout-guard.service"],
-                live_restart_services=["headless-brownout-guard.service"],
+                default_enabled_services=["existing.service", "brownout-guard.service"],
+                live_restart_services=["brownout-guard.service"],
             )
 
-            # Run 1: systemctl enable headless-brownout-guard.service transiently fails (rc=1)!
+            # Run 1: systemctl enable brownout-guard.service transiently fails (rc=1)!
             enable_calls_r1: list[str] = []
 
             def run_cmd_r1(cmd, **kwargs):
@@ -3935,12 +3938,12 @@ class TestHeadlessUpdateSystemOverlay(unittest.TestCase):
                 hupd.extract_tar_zst(v2_bundle, pathlib.Path(s2), ctx=h.ctx)
                 b2 = hupd.validate_system_bundle_dir(pathlib.Path(s2), installed_device="raven", ctx=h.ctx)
                 res1 = hupd.apply_system_bundle(h.ctx, b2)
-            self.assertEqual(enable_calls_r1, ["headless-brownout-guard.service"])
+            self.assertEqual(enable_calls_r1, ["brownout-guard.service"])
             self.assertEqual(res1["newly_enabled_services"], [])
-            self.assertEqual(res1["failed_enable_services"], ["headless-brownout-guard.service"])
+            self.assertEqual(res1["failed_enable_services"], ["brownout-guard.service"])
             manifest_r1 = hupd.load_installed_system_manifest(h.ctx)
             assert manifest_r1 is not None
-            self.assertEqual(manifest_r1.get("pending_enable_services"), ["headless-brownout-guard.service"])
+            self.assertEqual(manifest_r1.get("pending_enable_services"), ["brownout-guard.service"])
 
             # Run 2: retry exact same v2 bundle with systemctl enable succeeding -> MUST enable & start guard!
             enable_calls_r2: list[str] = []
@@ -3960,10 +3963,10 @@ class TestHeadlessUpdateSystemOverlay(unittest.TestCase):
                 hupd.extract_tar_zst(v2_bundle, pathlib.Path(s3), ctx=h.ctx)
                 b2_retry = hupd.validate_system_bundle_dir(pathlib.Path(s3), installed_device="raven", ctx=h.ctx)
                 res2 = hupd.apply_system_bundle(h.ctx, b2_retry)
-            self.assertEqual(enable_calls_r2, ["headless-brownout-guard.service"])
-            self.assertEqual(res2["newly_enabled_services"], ["headless-brownout-guard.service"])
+            self.assertEqual(enable_calls_r2, ["brownout-guard.service"])
+            self.assertEqual(res2["newly_enabled_services"], ["brownout-guard.service"])
             self.assertEqual(res2["failed_enable_services"], [])
-            self.assertEqual(restart_calls_r2, ["headless-brownout-guard.service"])
+            self.assertEqual(restart_calls_r2, ["brownout-guard.service"])
             manifest_r2 = hupd.load_installed_system_manifest(h.ctx)
             assert manifest_r2 is not None
             self.assertEqual(manifest_r2.get("pending_enable_services"), [])
@@ -3987,7 +3990,7 @@ class TestHeadlessUpdateSystemOverlay(unittest.TestCase):
                 res3 = hupd.apply_system_bundle(h.ctx, b2_again)
             self.assertEqual(enable_calls_r3, [])
             self.assertEqual(res3["newly_enabled_services"], [])
-            self.assertIn("headless-brownout-guard.service", res3["skipped_restart_services"])
+            self.assertIn("brownout-guard.service", res3["skipped_restart_services"])
 
     def test_rollback_explicit_backup_reconciles_uncommitted_pending_update_first(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -4218,7 +4221,7 @@ class TestHeadlessUpdateSystemOverlay(unittest.TestCase):
             idx_pending = next(i for i, (k, _) in enumerate(events) if k == "save_pending_update")
             self.assertLess(idx_bak_sync, idx_pending)
             # 2. Replacement staged module tree MUST be synced before bootctrl.set_active_slot("b").
-            idx_stage_sync = next(i for i, (k, v) in enumerate(events) if k == "sync_tree" and ".headless-update-" in v)
+            idx_stage_sync = next(i for i, (k, v) in enumerate(events) if k == "sync_tree" and ".os-upgrade-" in v)
             idx_sw_b = next(i for i, (k, v) in enumerate(events) if k == "set_active_slot" and v == "b")
             self.assertLess(idx_stage_sync, idx_sw_b)
             # 3. Rollback snapshot MUST be synced before pending-rollback.json is published.
@@ -4283,8 +4286,8 @@ class TestHeadlessUpdateSystemOverlay(unittest.TestCase):
             v1_bundle = make_system_bundle_tar(
                 base / "sys-v1",
                 version="v0.1.0",
-                files={"/etc/systemd/system/headless-brownout-guard.service": (b"[Unit]\nDescription=Guard\n", "0644")},
-                default_enabled_services=["headless-brownout-guard.service"],
+                files={"/etc/systemd/system/brownout-guard.service": (b"[Unit]\nDescription=Guard\n", "0644")},
+                default_enabled_services=["brownout-guard.service"],
             )
             with tempfile.TemporaryDirectory() as s1:
                 hupd.extract_tar_zst(v1_bundle, pathlib.Path(s1), ctx=h_a.ctx)
@@ -4298,11 +4301,11 @@ class TestHeadlessUpdateSystemOverlay(unittest.TestCase):
                         hupd.apply_system_bundle(h_a.ctx, b1)
 
             # Unit file is already on disk, manifest is still absent, but pending-enable-services.json recorded intent!
-            self.assertTrue((h_a.root / "etc" / "systemd" / "system" / "headless-brownout-guard.service").is_file())
+            self.assertTrue((h_a.root / "etc" / "systemd" / "system" / "brownout-guard.service").is_file())
             self.assertIsNone(hupd.load_installed_system_manifest(h_a.ctx))
             self.assertTrue((h_a.state / "pending-enable-services.json").is_file())
 
-            # Retry exact same bundle -> MUST STILL enable headless-brownout-guard.service!
+            # Retry exact same bundle -> MUST STILL enable brownout-guard.service!
             enables_a: list[str] = []
 
             def run_cmd_a(cmd, **kwargs):
@@ -4315,8 +4318,8 @@ class TestHeadlessUpdateSystemOverlay(unittest.TestCase):
                 hupd.extract_tar_zst(v1_bundle, pathlib.Path(s2), ctx=h_a.ctx)
                 b1_retry = hupd.validate_system_bundle_dir(pathlib.Path(s2), installed_device="raven", ctx=h_a.ctx)
                 res_a = hupd.apply_system_bundle(h_a.ctx, b1_retry)
-            self.assertEqual(enables_a, ["headless-brownout-guard.service"])
-            self.assertEqual(res_a["newly_enabled_services"], ["headless-brownout-guard.service"])
+            self.assertEqual(enables_a, ["brownout-guard.service"])
+            self.assertEqual(res_a["newly_enabled_services"], ["brownout-guard.service"])
             self.assertFalse((h_a.state / "pending-enable-services.json").exists())
 
             # Subtest B: Completion manifest write fails AFTER systemctl enable succeeds -> MUST raise UpdateError!
@@ -4345,7 +4348,7 @@ class TestHeadlessUpdateSystemOverlay(unittest.TestCase):
                 with mock.patch.object(hupd, "_persist_installed_system_manifest", side_effect=fail_second_persist):
                     with self.assertRaises(hupd.UpdateError):
                         hupd.apply_system_bundle(h_b.ctx, b_b)
-            self.assertEqual(enables_b, ["headless-brownout-guard.service"])
+            self.assertEqual(enables_b, ["brownout-guard.service"])
             self.assertEqual(persist_calls, 2)
 
     def test_same_slot_protects_fallback_slot_modules_and_restores_preexisting_tree_on_rollback(self) -> None:
@@ -4589,8 +4592,8 @@ class TestHeadlessUpdateSystemOverlay(unittest.TestCase):
             v1_bundle = make_system_bundle_tar(
                 base / "sys-v1",
                 version="v0.1.0",
-                files={"/etc/systemd/system/headless-brownout-guard.service": (b"[Unit]\nDescription=Guard\n", "0644")},
-                default_enabled_services=["headless-brownout-guard.service"],
+                files={"/etc/systemd/system/brownout-guard.service": (b"[Unit]\nDescription=Guard\n", "0644")},
+                default_enabled_services=["brownout-guard.service"],
             )
             enables_r1: list[str] = []
 
@@ -4614,7 +4617,7 @@ class TestHeadlessUpdateSystemOverlay(unittest.TestCase):
                     with self.assertRaises(hupd.UpdateError):
                         hupd.apply_system_bundle(h.ctx, b1)
 
-            self.assertEqual(enables_r1, ["headless-brownout-guard.service"])
+            self.assertEqual(enables_r1, ["brownout-guard.service"])
             self.assertTrue((h.state / "pending-enable-services.json").is_file())
             m1 = hupd.load_installed_system_manifest(h.ctx)
             assert m1 is not None
@@ -4862,6 +4865,697 @@ class TestHeadlessUpdateSystemOverlay(unittest.TestCase):
             with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
                 self.assertEqual(hupd.main(["rollback"], ctx=h_s.ctx), 0)
             self.assertNotIn(b"STAGE_V2", h_s.part_map["boot_a"].read_bytes())
+
+    def test_renamed_services_migration_preserves_admin_choices_masks_and_handoff(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+
+            # A. Admin explicitly disabled headless-brownout-guard.service before rename:
+            #    brownout-guard.service MUST stay disabled and NOT be started, while old unit & links are retired!
+            h_dis = FakeDeviceHarness(base / "disabled-rename")
+            old_guard_bytes = b"[Unit]\nDescription=Old Guard\n"
+            old_charge_bytes = b"[Unit]\nDescription=Old Charge\n"
+            old_usb_bytes = b"[Unit]\nDescription=Old USB\n"
+            tar_old = make_system_bundle_tar(
+                base / "old-a",
+                version="v-old",
+                files={
+                    "/etc/systemd/system/headless-brownout-guard.service": (old_guard_bytes, "0644"),
+                    "/etc/systemd/system/headless-charge-limit.service": (old_charge_bytes, "0644"),
+                    "/etc/systemd/system/headless-usb-role.service": (old_usb_bytes, "0644"),
+                },
+                default_enabled_services=[
+                    "headless-brownout-guard.service",
+                    "headless-charge-limit.service",
+                    "headless-usb-role.service",
+                ],
+                live_restart_services=["headless-brownout-guard.service", "headless-charge-limit.service"],
+            )
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(hupd.main(["apply", "--system-bundle", str(tar_old), "--system-only"], ctx=h_dis.ctx), 0)
+
+            # Simulate admin disabling headless-brownout-guard.service while leaving charge-limit & usb-role enabled.
+            h_dis.active_services = {"headless-charge-limit.service", "headless-usb-role.service", "ssh.service"}
+            h_dis.unit_enabled_states["headless-brownout-guard.service"] = (1, "disabled\n")
+            h_dis.unit_enabled_states["headless-charge-limit.service"] = (0, "enabled\n")
+            h_dis.unit_enabled_states["headless-usb-role.service"] = (0, "enabled\n")
+            wants_dir = h_dis.root / "etc" / "systemd" / "system" / "multi-user.target.wants"
+            wants_dir.mkdir(parents=True, exist_ok=True)
+            os.symlink("/etc/systemd/system/headless-charge-limit.service", wants_dir / "headless-charge-limit.service")
+            os.symlink("/etc/systemd/system/headless-usb-role.service", wants_dir / "headless-usb-role.service")
+            h_dis.commands.clear()
+
+            tar_new = make_system_bundle_tar(
+                base / "new-a",
+                version="v-new",
+                files={
+                    "/etc/systemd/system/brownout-guard.service": (b"[Unit]\nDescription=New Guard\n", "0644"),
+                    "/etc/systemd/system/charge-limit.service": (b"[Unit]\nDescription=New Charge\n", "0644"),
+                    "/etc/systemd/system/usb-role.service": (b"[Unit]\nDescription=New USB\n", "0644"),
+                },
+                default_enabled_services=[
+                    "brownout-guard.service",
+                    "charge-limit.service",
+                    "usb-role.service",
+                ],
+                live_restart_services=["brownout-guard.service", "charge-limit.service", "headless-usb-role.service"],
+            )
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(hupd.main(["apply", "--system-bundle", str(tar_new), "--system-only"], ctx=h_dis.ctx), 0)
+
+            # Admin-disabled brownout-guard MUST NOT be enabled or restarted!
+            self.assertNotIn(["systemctl", "enable", "brownout-guard.service"], h_dis.commands)
+            self.assertNotIn(["systemctl", "restart", "brownout-guard.service"], h_dis.commands)
+            # Enabled units carry over cleanly!
+            self.assertIn(["systemctl", "enable", "charge-limit.service"], h_dis.commands)
+            self.assertIn(["systemctl", "enable", "usb-role.service"], h_dis.commands)
+            # Legacy retired units disabled and dangling .wants symlinks pruned!
+            self.assertIn(["systemctl", "disable", "headless-brownout-guard.service"], h_dis.commands)
+            self.assertIn(["systemctl", "disable", "headless-charge-limit.service"], h_dis.commands)
+            self.assertIn(["systemctl", "disable", "headless-usb-role.service"], h_dis.commands)
+            self.assertFalse((wants_dir / "headless-charge-limit.service").is_symlink())
+            self.assertFalse((wants_dir / "headless-usb-role.service").is_symlink())
+            # Legacy protected unit MUST NEVER be stopped or restarted!
+            self.assertNotIn(["systemctl", "stop", "headless-usb-role.service"], h_dis.commands)
+            self.assertNotIn(["systemctl", "restart", "headless-usb-role.service"], h_dis.commands)
+
+            # B. Active & enabled headless-brownout-guard.service -> stopped BEFORE brownout-guard.service starts!
+            h_act = FakeDeviceHarness(base / "active-handoff")
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(hupd.main(["apply", "--system-bundle", str(tar_old), "--system-only"], ctx=h_act.ctx), 0)
+            h_act.active_services = {"headless-brownout-guard.service", "ssh.service"}
+            h_act.unit_enabled_states["headless-brownout-guard.service"] = (0, "enabled\n")
+            wants_act = h_act.root / "etc" / "systemd" / "system" / "multi-user.target.wants"
+            wants_act.mkdir(parents=True, exist_ok=True)
+            os.symlink("/etc/systemd/system/headless-brownout-guard.service", wants_act / "headless-brownout-guard.service")
+            h_act.commands.clear()
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(hupd.main(["apply", "--system-bundle", str(tar_new), "--system-only"], ctx=h_act.ctx), 0)
+            idx_en_new = h_act.commands.index(["systemctl", "enable", "brownout-guard.service"])
+            idx_stop_old = h_act.commands.index(["systemctl", "stop", "headless-brownout-guard.service"])
+            idx_dis_old = h_act.commands.index(["systemctl", "disable", "headless-brownout-guard.service"])
+            idx_rst_new = h_act.commands.index(["systemctl", "restart", "brownout-guard.service"])
+            reload_indices = [i for i, c in enumerate(h_act.commands) if c == ["systemctl", "daemon-reload"]]
+            self.assertGreaterEqual(len(reload_indices), 2)
+            # Successor is enabled BEFORE predecessor is disabled, while old daemon is stopped BEFORE new daemon starts!
+            self.assertLess(reload_indices[0], idx_en_new)
+            self.assertLess(idx_en_new, idx_dis_old)
+            self.assertLess(idx_stop_old, reload_indices[-1])
+            self.assertLess(idx_dis_old, reload_indices[-1])
+            self.assertLess(reload_indices[-1], idx_rst_new)
+            self.assertFalse((wants_act / "headless-brownout-guard.service").is_symlink())
+            self.assertFalse((h_act.root / "etc" / "systemd" / "system" / "headless-brownout-guard.service").exists())
+
+            # C. Masked headless-brownout-guard.service -> /dev/null carries mask over to brownout-guard.service!
+            h_msk = FakeDeviceHarness(base / "masked-rename")
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(hupd.main(["apply", "--system-bundle", str(tar_old), "--system-only"], ctx=h_msk.ctx), 0)
+            old_guard_p = h_msk.root / "etc" / "systemd" / "system" / "headless-brownout-guard.service"
+            old_guard_p.unlink()
+            os.symlink("/dev/null", old_guard_p)
+            h_msk.commands.clear()
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(hupd.main(["apply", "--system-bundle", str(tar_new), "--system-only"], ctx=h_msk.ctx), 0)
+            new_guard_p = h_msk.root / "etc" / "systemd" / "system" / "brownout-guard.service"
+            self.assertTrue(new_guard_p.is_symlink())
+            self.assertEqual(os.readlink(new_guard_p), "/dev/null")
+            self.assertFalse(old_guard_p.is_symlink())
+            self.assertNotIn(["systemctl", "enable", "brownout-guard.service"], h_msk.commands)
+            self.assertNotIn(["systemctl", "restart", "brownout-guard.service"], h_msk.commands)
+
+            # D. v0.2.0-style upgrade without prev_manifest:
+            #    headless-charge-limit.service exists on disk (retired), headless-brownout-guard.service absent (enabled & started),
+            #    and legacy headless-frigate-camera.service triggers migration warning!
+            h_v2 = FakeDeviceHarness(base / "v020-upgrade")
+            sys_dir_v2 = h_v2.root / "etc" / "systemd" / "system"
+            sys_dir_v2.mkdir(parents=True, exist_ok=True)
+            (sys_dir_v2 / "headless-charge-limit.service").write_text("[Unit]\nDescription=v0.2.0\n", encoding="utf-8")
+            (sys_dir_v2 / "headless-frigate-camera.service").write_text("[Unit]\nDescription=Legacy Frigate\n", encoding="utf-8")
+            wants_v2 = sys_dir_v2 / "multi-user.target.wants"
+            wants_v2.mkdir(parents=True, exist_ok=True)
+            os.symlink("/etc/systemd/system/headless-charge-limit.service", wants_v2 / "headless-charge-limit.service")
+            h_v2.unit_enabled_states["headless-charge-limit.service"] = (0, "enabled\n")
+            tar_v3 = make_system_bundle_tar(
+                base / "v3-d",
+                version="v0.3.0",
+                files={
+                    "/usr/local/bin/camera-ctl": (b"#!/usr/bin/env python3\n", "0755"),
+                    "/etc/systemd/system/brownout-guard.service": (b"[Unit]\nDescription=Guard\n", "0644"),
+                    "/etc/systemd/system/charge-limit.service": (b"[Unit]\nDescription=Charge\n", "0644"),
+                },
+                default_enabled_services=["brownout-guard.service", "charge-limit.service"],
+                live_restart_services=["brownout-guard.service", "charge-limit.service"],
+            )
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err_v2:
+                self.assertEqual(hupd.main(["apply", "--system-bundle", str(tar_v3), "--system-only"], ctx=h_v2.ctx), 0)
+            self.assertIn(["systemctl", "disable", "headless-charge-limit.service"], h_v2.commands)
+            self.assertFalse((wants_v2 / "headless-charge-limit.service").is_symlink())
+            self.assertIn(["systemctl", "enable", "charge-limit.service"], h_v2.commands)
+            self.assertIn(["systemctl", "enable", "brownout-guard.service"], h_v2.commands)
+            self.assertIn(["systemctl", "restart", "brownout-guard.service"], h_v2.commands)
+            self.assertIn("legacy Frigate systemd unit(s)", err_v2.getvalue())
+
+    def test_renamed_optional_service_carries_over_enable_and_active_handoff(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            tar_old = make_system_bundle_tar(
+                base / "bt-old",
+                version="v-old",
+                files={
+                    "/etc/systemd/system/headless-bt.service": (b"[Unit]\nDescription=Old BT\n", "0644"),
+                    "/etc/systemd/system/headless-charge-limit.service": (b"[Unit]\nDescription=Old Charge\n", "0644"),
+                },
+                default_enabled_services=["headless-charge-limit.service"],
+                live_restart_services=["headless-charge-limit.service"],
+            )
+            tar_new = make_system_bundle_tar(
+                base / "bt-new",
+                version="v-new",
+                files={
+                    "/etc/systemd/system/bt-init.service": (b"[Unit]\nDescription=New BT\n", "0644"),
+                    "/etc/systemd/system/charge-limit.service": (b"[Unit]\nDescription=New Charge\n", "0644"),
+                },
+                default_enabled_services=["charge-limit.service"],
+                live_restart_services=["charge-limit.service"],
+            )
+
+            # A. Enabled + active optional headless-bt.service -> bt-init.service MUST be enabled AND started!
+            h_on = FakeDeviceHarness(base / "bt-on")
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(hupd.main(["apply", "--system-bundle", str(tar_old), "--system-only"], ctx=h_on.ctx), 0)
+            h_on.active_services = {"headless-bt.service", "headless-charge-limit.service", "ssh.service"}
+            h_on.unit_enabled_states["headless-bt.service"] = (0, "enabled\n")
+            h_on.unit_enabled_states["headless-charge-limit.service"] = (0, "enabled\n")
+            wants_on = h_on.root / "etc" / "systemd" / "system" / "multi-user.target.wants"
+            wants_on.mkdir(parents=True, exist_ok=True)
+            os.symlink("/etc/systemd/system/headless-bt.service", wants_on / "headless-bt.service")
+            h_on.commands.clear()
+
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(hupd.main(["apply", "--system-bundle", str(tar_new), "--system-only"], ctx=h_on.ctx), 0)
+            idx_en = h_on.commands.index(["systemctl", "enable", "bt-init.service"])
+            idx_stop = h_on.commands.index(["systemctl", "stop", "headless-bt.service"])
+            idx_dis = h_on.commands.index(["systemctl", "disable", "headless-bt.service"])
+            idx_rst = h_on.commands.index(["systemctl", "restart", "bt-init.service"])
+            reload_indices = [i for i, c in enumerate(h_on.commands) if c == ["systemctl", "daemon-reload"]]
+            self.assertGreaterEqual(len(reload_indices), 2)
+            # bt-init.service is enabled BEFORE headless-bt.service is disabled; old daemon stops BEFORE new starts!
+            self.assertLess(reload_indices[0], idx_en)
+            self.assertLess(idx_en, idx_dis)
+            self.assertLess(idx_stop, reload_indices[-1])
+            self.assertLess(reload_indices[-1], idx_rst)
+            self.assertFalse((wants_on / "headless-bt.service").is_symlink())
+            self.assertFalse((h_on.root / "etc" / "systemd" / "system" / "headless-bt.service").exists())
+            self.assertFalse((h_on.state / "pending-enable-services.json").exists())
+
+            # B. Disabled + inactive optional headless-bt.service -> bt-init.service stays disabled & inactive.
+            h_off = FakeDeviceHarness(base / "bt-off")
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(hupd.main(["apply", "--system-bundle", str(tar_old), "--system-only"], ctx=h_off.ctx), 0)
+            h_off.active_services = {"ssh.service"}
+            h_off.unit_enabled_states["headless-bt.service"] = (1, "disabled\n")
+            h_off.commands.clear()
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(hupd.main(["apply", "--system-bundle", str(tar_new), "--system-only"], ctx=h_off.ctx), 0)
+            self.assertNotIn(["systemctl", "enable", "bt-init.service"], h_off.commands)
+            self.assertNotIn(["systemctl", "restart", "bt-init.service"], h_off.commands)
+            self.assertFalse((h_off.state / "pending-enable-services.json").exists())
+
+            # C. Disabled + manually active headless-bt.service -> NOT enabled, DOES start bt-init.service!
+            h_man = FakeDeviceHarness(base / "bt-manual")
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(hupd.main(["apply", "--system-bundle", str(tar_old), "--system-only"], ctx=h_man.ctx), 0)
+            h_man.active_services = {"headless-bt.service", "ssh.service"}
+            h_man.unit_enabled_states["headless-bt.service"] = (1, "disabled\n")
+            h_man.commands.clear()
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(hupd.main(["apply", "--system-bundle", str(tar_new), "--system-only"], ctx=h_man.ctx), 0)
+            self.assertIn(["systemctl", "stop", "headless-bt.service"], h_man.commands)
+            self.assertNotIn(["systemctl", "enable", "bt-init.service"], h_man.commands)
+            self.assertIn(["systemctl", "restart", "bt-init.service"], h_man.commands)
+
+    def test_interrupted_rename_upgrade_preserves_admin_disable_and_bt_handoff_on_retry(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            tar_old = make_system_bundle_tar(
+                base / "int-old",
+                version="v-old",
+                files={
+                    "/etc/systemd/system/headless-mount-vendor.service": (b"[Unit]\nDescription=Old Mount\n", "0644"),
+                    "/etc/systemd/system/headless-brownout-guard.service": (b"[Unit]\nDescription=Old Guard\n", "0644"),
+                    "/etc/systemd/system/headless-bt.service": (b"[Unit]\nDescription=Old BT\n", "0644"),
+                },
+                default_enabled_services=["headless-mount-vendor.service", "headless-brownout-guard.service"],
+                live_restart_services=["headless-brownout-guard.service"],
+            )
+            tar_new = make_system_bundle_tar(
+                base / "int-new",
+                version="v-new",
+                files={
+                    "/etc/systemd/system/mount-vendor.service": (b"[Unit]\nDescription=New Mount\n", "0644"),
+                    "/etc/systemd/system/brownout-guard.service": (b"[Unit]\nDescription=New Guard\n", "0644"),
+                    "/etc/systemd/system/bt-init.service": (b"[Unit]\nDescription=New BT\n", "0644"),
+                },
+                default_enabled_services=["mount-vendor.service", "brownout-guard.service"],
+                live_restart_services=["brownout-guard.service"],
+            )
+
+            # A. Crash AFTER replacement units landed and legacy units were retired, BEFORE manifest commit!
+            #    Use a symlink-creating fake systemctl so we assert real on-disk .wants/ state AT the crash point!
+            h_a = FakeDeviceHarness(base / "crash-before-manifest")
+            wants_a = h_a.root / "etc" / "systemd" / "system" / "multi-user.target.wants"
+            wants_a.mkdir(parents=True, exist_ok=True)
+            base_run_a = h_a.ctx.run_cmd
+
+            def stateful_systemctl_a(cmd: list[str], **kwargs):
+                res = base_run_a(cmd, **kwargs)
+                if cmd[:2] == ["systemctl", "enable"] and len(cmd) >= 3 and res.returncode == 0:
+                    u = cmd[2]
+                    link = wants_a / u
+                    if not link.is_symlink():
+                        os.symlink(f"/etc/systemd/system/{u}", link)
+                elif cmd[:2] == ["systemctl", "disable"] and len(cmd) >= 3:
+                    u = cmd[2]
+                    link = wants_a / u
+                    if link.is_symlink():
+                        link.unlink()
+                return res
+
+            h_a.ctx.run_cmd = stateful_systemctl_a
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(hupd.main(["apply", "--system-bundle", str(tar_old), "--system-only"], ctx=h_a.ctx), 0)
+            os.symlink("/etc/systemd/system/headless-bt.service", wants_a / "headless-bt.service")
+            (wants_a / "headless-brownout-guard.service").unlink()
+            h_a.active_services = {"headless-mount-vendor.service", "headless-bt.service", "ssh.service"}
+            h_a.unit_enabled_states["headless-mount-vendor.service"] = (0, "enabled\n")
+            h_a.unit_enabled_states["headless-brownout-guard.service"] = (1, "disabled\n")
+            h_a.unit_enabled_states["headless-bt.service"] = (0, "enabled\n")
+            h_a.commands.clear()
+
+            with tempfile.TemporaryDirectory() as s1:
+                hupd.extract_tar_zst(tar_new, pathlib.Path(s1), ctx=h_a.ctx)
+                b1 = hupd.validate_system_bundle_dir(pathlib.Path(s1), installed_device="raven", ctx=h_a.ctx)
+                with mock.patch.object(
+                    hupd,
+                    "_persist_installed_system_manifest",
+                    side_effect=hupd.UpdateError("simulated crash before manifest commit"),
+                ):
+                    with self.assertRaises(hupd.UpdateError):
+                        hupd.apply_system_bundle(h_a.ctx, b1)
+
+            # AT THE CRASH POINT: boot-critical mount-vendor.service and optional bt-init.service are
+            # ALREADY enabled on disk (reboot-safe!), while admin-disabled brownout-guard.service is NOT!
+            self.assertTrue((h_a.root / "etc" / "systemd" / "system" / "mount-vendor.service").is_file())
+            self.assertTrue((h_a.root / "etc" / "systemd" / "system" / "brownout-guard.service").is_file())
+            self.assertTrue((wants_a / "mount-vendor.service").is_symlink())
+            self.assertTrue((wants_a / "bt-init.service").is_symlink())
+            self.assertFalse((wants_a / "brownout-guard.service").is_symlink())
+            self.assertFalse((h_a.root / "etc" / "systemd" / "system" / "headless-mount-vendor.service").exists())
+            self.assertFalse((h_a.root / "etc" / "systemd" / "system" / "headless-brownout-guard.service").exists())
+            self.assertFalse((h_a.root / "etc" / "systemd" / "system" / "headless-bt.service").exists())
+            self.assertTrue((h_a.state / "pending-enable-services.json").is_file())
+
+            # Simulate headless-bt already stopped on retry -> retry MUST still honor admin disable on
+            # brownout-guard AND complete active start handoff to bt-init!
+            h_a.active_services = {"ssh.service"}
+            h_a.unit_enabled_states["brownout-guard.service"] = (1, "disabled\n")
+            h_a.commands.clear()
+            with tempfile.TemporaryDirectory() as s2:
+                hupd.extract_tar_zst(tar_new, pathlib.Path(s2), ctx=h_a.ctx)
+                b2 = hupd.validate_system_bundle_dir(pathlib.Path(s2), installed_device="raven", ctx=h_a.ctx)
+                hupd.apply_system_bundle(h_a.ctx, b2)
+
+            self.assertNotIn(["systemctl", "enable", "brownout-guard.service"], h_a.commands)
+            self.assertNotIn(["systemctl", "restart", "brownout-guard.service"], h_a.commands)
+            self.assertFalse((wants_a / "brownout-guard.service").is_symlink())
+            self.assertTrue((wants_a / "mount-vendor.service").is_symlink())
+            self.assertTrue((wants_a / "bt-init.service").is_symlink())
+            self.assertIn(["systemctl", "restart", "bt-init.service"], h_a.commands)
+            self.assertFalse((h_a.state / "pending-enable-services.json").exists())
+
+            # B. No prior manifest (v0.2.0-style) crash mid-Step 1 right after writing brownout-guard.service
+            #    while headless-brownout-guard.service is still on disk -> retry MUST NOT enable/start it!
+            h_b = FakeDeviceHarness(base / "crash-mid-step1")
+            sys_b = h_b.root / "etc" / "systemd" / "system"
+            sys_b.mkdir(parents=True, exist_ok=True)
+            (sys_b / "headless-brownout-guard.service").write_text("[Unit]\nDescription=Old Guard\n", encoding="utf-8")
+            h_b.active_services = {"ssh.service"}
+            h_b.unit_enabled_states["headless-brownout-guard.service"] = (1, "disabled\n")
+
+            real_atomic = hupd.atomic_write_bytes
+            wrote_guard = False
+
+            def fail_after_guard(dst: pathlib.Path, data: bytes, mode: int, **kwargs):
+                nonlocal wrote_guard
+                real_atomic(dst, data, mode, **kwargs)
+                if dst.name == "brownout-guard.service":
+                    wrote_guard = True
+                    raise hupd.UpdateError("simulated mid-Step-1 crash after brownout-guard.service")
+
+            with tempfile.TemporaryDirectory() as s3:
+                hupd.extract_tar_zst(tar_new, pathlib.Path(s3), ctx=h_b.ctx)
+                b3 = hupd.validate_system_bundle_dir(pathlib.Path(s3), installed_device="raven", ctx=h_b.ctx)
+                with mock.patch.object(hupd, "atomic_write_bytes", side_effect=fail_after_guard):
+                    with self.assertRaises(hupd.UpdateError):
+                        hupd.apply_system_bundle(h_b.ctx, b3)
+            self.assertTrue(wrote_guard)
+            self.assertTrue((sys_b / "brownout-guard.service").is_file())
+            self.assertTrue((sys_b / "headless-brownout-guard.service").is_file())
+
+            h_b.unit_enabled_states["brownout-guard.service"] = (1, "disabled\n")
+            h_b.commands.clear()
+            with tempfile.TemporaryDirectory() as s4:
+                hupd.extract_tar_zst(tar_new, pathlib.Path(s4), ctx=h_b.ctx)
+                b4 = hupd.validate_system_bundle_dir(pathlib.Path(s4), installed_device="raven", ctx=h_b.ctx)
+                hupd.apply_system_bundle(h_b.ctx, b4)
+            self.assertNotIn(["systemctl", "enable", "brownout-guard.service"], h_b.commands)
+            self.assertNotIn(["systemctl", "restart", "brownout-guard.service"], h_b.commands)
+            self.assertIn(["systemctl", "disable", "headless-brownout-guard.service"], h_b.commands)
+            self.assertFalse((h_b.state / "pending-enable-services.json").exists())
+
+    def test_legacy_frigate_executables_preserved_until_migration_and_deleted_when_absent(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            tar_old = make_system_bundle_tar(
+                base / "frig-old",
+                version="v-old",
+                files={
+                    "/usr/local/bin/headless-tpu.py": (b"#!/usr/bin/env python3\n", "0755"),
+                    "/usr/local/bin/headless-camera.py": (b"#!/usr/bin/env python3\n", "0755"),
+                    "/usr/local/bin/headless-mfc-encode.py": (b"#!/usr/bin/env python3\n", "0755"),
+                    "/usr/local/sbin/headless-mount-vendor.py": (b"#!/usr/bin/env python3\n", "0755"),
+                    "/usr/local/bin/headless-status.py": (b"#!/usr/bin/env python3\n", "0755"),
+                },
+            )
+            tar_new = make_system_bundle_tar(
+                base / "frig-new",
+                version="v-new",
+                files={
+                    "/usr/local/bin/tpu-ctl": (b"#!/usr/bin/env python3\n", "0755"),
+                    "/usr/local/bin/camera-ctl": (b"#!/usr/bin/env python3\n", "0755"),
+                    "/usr/local/bin/mfc-encode": (b"#!/usr/bin/env python3\n", "0755"),
+                    "/usr/local/sbin/mount-vendor": (b"#!/usr/bin/env python3\n", "0755"),
+                    "/usr/local/bin/hw-status": (b"#!/usr/bin/env python3\n", "0755"),
+                },
+            )
+
+            # A. Legacy Frigate unit present -> preserve the 4 Frigate dependency CLIs, delete unrelated orphans!
+            h_frig = FakeDeviceHarness(base / "with-frigate")
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(hupd.main(["apply", "--system-bundle", str(tar_old), "--system-only"], ctx=h_frig.ctx), 0)
+            sys_f = h_frig.root / "etc" / "systemd" / "system"
+            sys_f.mkdir(parents=True, exist_ok=True)
+            (sys_f / "headless-frigate-camera.service").write_text("[Unit]\nDescription=Legacy Frigate\n", encoding="utf-8")
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err_f:
+                self.assertEqual(hupd.main(["apply", "--system-bundle", str(tar_new), "--system-only"], ctx=h_frig.ctx), 0)
+            for kept in (
+                "usr/local/bin/headless-tpu.py",
+                "usr/local/bin/headless-camera.py",
+                "usr/local/bin/headless-mfc-encode.py",
+                "usr/local/sbin/headless-mount-vendor.py",
+            ):
+                self.assertTrue((h_frig.root / kept).is_file(), f"expected {kept} to be preserved")
+            self.assertFalse((h_frig.root / "usr/local/bin/headless-status.py").exists())
+            self.assertIn("preserving legacy Frigate dependency", err_f.getvalue())
+
+            # B. No legacy Frigate units (only completed bootstrap unit with done stamp) -> all 4 deleted cleanly!
+            h_clean = FakeDeviceHarness(base / "without-frigate")
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(hupd.main(["apply", "--system-bundle", str(tar_old), "--system-only"], ctx=h_clean.ctx), 0)
+            sys_c = h_clean.root / "etc" / "systemd" / "system"
+            sys_c.mkdir(parents=True, exist_ok=True)
+            (sys_c / "headless-frigate-bootstrap.service").write_text("[Unit]\nDescription=Done\n", encoding="utf-8")
+            (h_clean.state / "frigate-bootstrap-done").write_text("", encoding="utf-8")
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(hupd.main(["apply", "--system-bundle", str(tar_new), "--system-only"], ctx=h_clean.ctx), 0)
+            for gone in (
+                "usr/local/bin/headless-tpu.py",
+                "usr/local/bin/headless-camera.py",
+                "usr/local/bin/headless-mfc-encode.py",
+                "usr/local/sbin/headless-mount-vendor.py",
+                "usr/local/bin/headless-status.py",
+            ):
+                self.assertFalse((h_clean.root / gone).exists(), f"expected {gone} to be deleted")
+
+    def test_v020_stock_and_customized_udev_rule_usb_role_migration(self) -> None:
+        stock_usb_rule = (
+            b"# Serialize typec and udc role events through systemd (never block udev workers).\n"
+            b'ACTION=="change|add", SUBSYSTEM=="typec", RUN+="/usr/bin/systemctl start --no-block headless-usb-role.service"\n'
+            b'ACTION=="change|add", SUBSYSTEM=="udc",   RUN+="/usr/bin/systemctl start --no-block headless-usb-role.service"\n'
+            b"\n"
+            b"# Tie serial-getty@ttyGS0 lifecycle directly to the USB ACM gadget tty device.\n"
+            b'SUBSYSTEM=="tty", KERNEL=="ttyGS0", TAG+="systemd", ENV{SYSTEMD_WANTS}+="serial-getty@ttyGS0.service"\n'
+        )
+        stock_disp_rule = (
+            b"# Trigger a dedicated per-card systemd unit for every DRM card char device\n"
+            b'# (ENV{DEVTYPE}=="drm_minor" excludes connector sysfs nodes like card0-DSI-1).\n'
+            b'# Match add|change so systemd keeps TAG+="systemd" across DRM hotplug change events.\n'
+            b'ACTION=="add|change", SUBSYSTEM=="drm", ENV{DEVTYPE}=="drm_minor", KERNEL=="card[0-9]*", '
+            b'TAG+="systemd", ENV{SYSTEMD_WANTS}+="headless-display-off@%k.service"\n'
+        )
+        stock_ci_dropin = (
+            b"[Service]\n"
+            b"# Work around cloud-init <= 25.1.4 crashing with IsADirectoryError (EISDIR)\n"
+            b"# when reading /sys/class/net/<iface>/device/device on stacked netdevs (e.g. wpan0).\n"
+            b"ExecStart=\n"
+            b"ExecStart=/usr/bin/python3 /usr/local/sbin/headless-cloud-init.py --all-stages\n"
+        )
+        stock_usb_unit = (
+            b"[Unit]\n"
+            b"Description=Reconcile USB-C Dual-Role gadget state (host vs laptop recovery console)\n"
+            b"After=sys-kernel-config.mount\n"
+            b"# USB-C PD docks emit bursts of >5 typec change uevents within 2 seconds during\n"
+            b"# plug-in and DR_Swap; never throttle reconciliation with systemd's default burst limit.\n"
+            b"StartLimitIntervalSec=0\n"
+            b"\n"
+            b"[Service]\n"
+            b"Type=oneshot\n"
+            b"ExecStart=/usr/local/sbin/headless-usb-role.sh\n"
+            b"\n"
+            b"[Install]\n"
+            b"WantedBy=multi-user.target\n"
+        )
+        stock_disp_unit = (
+            b"[Unit]\n"
+            b"Description=Power off bootloader splash display panel on /dev/dri/%i via DRM KMS\n"
+            b"After=dev-dri-%i.device\n"
+            b"\n"
+            b"[Service]\n"
+            b"Type=oneshot\n"
+            b"TimeoutStartSec=30\n"
+            b"ExecStart=/usr/bin/python3 /usr/local/sbin/headless-display-off.py --card /dev/dri/%i\n"
+        )
+        new_usb_rule = stock_usb_rule.replace(b"headless-usb-role.service", b"usb-role.service")
+        new_disp_rule = stock_disp_rule.replace(b"headless-display-off@%k.service", b"display-off@%k.service")
+        new_ci_dropin = stock_ci_dropin.replace(b"/usr/local/sbin/headless-cloud-init.py", b"/usr/local/sbin/cloud-init-lite")
+        new_usb_unit = stock_usb_unit.replace(b"/usr/local/sbin/headless-usb-role.sh", b"/usr/local/sbin/usb-role")
+        new_disp_unit = stock_disp_unit.replace(b"/usr/local/sbin/headless-display-off.py", b"/usr/local/sbin/display-off")
+
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            tar_new = make_system_bundle_tar(
+                base / "v030",
+                version="v0.3.0",
+                files={
+                    "/etc/udev/rules.d/90-headless-usb-role.rules": (new_usb_rule, "0644"),
+                    "/etc/udev/rules.d/90-headless-display-off.rules": (new_disp_rule, "0644"),
+                    "/etc/systemd/system/cloud-init-main.service.d/10-headless-eisdir.conf": (new_ci_dropin, "0644"),
+                    "/etc/systemd/system/usb-role.service": (new_usb_unit, "0644"),
+                    "/etc/systemd/system/display-off@.service": (new_disp_unit, "0644"),
+                },
+                default_enabled_services=["usb-role.service"],
+                live_restart_services=[],
+            )
+
+            # A. Stock v0.2.0 (no prior manifest) -> upgrades stock rules/drop-ins in-place & removes legacy units!
+            h_stock = FakeDeviceHarness(base / "stock-v020")
+            udev_s = h_stock.root / "etc" / "udev" / "rules.d"
+            sys_s = h_stock.root / "etc" / "systemd" / "system"
+            ci_s = sys_s / "cloud-init-main.service.d"
+            udev_s.mkdir(parents=True, exist_ok=True)
+            ci_s.mkdir(parents=True, exist_ok=True)
+            (udev_s / "90-headless-usb-role.rules").write_bytes(stock_usb_rule)
+            (udev_s / "90-headless-display-off.rules").write_bytes(stock_disp_rule)
+            (ci_s / "10-headless-eisdir.conf").write_bytes(stock_ci_dropin)
+            (sys_s / "headless-usb-role.service").write_bytes(stock_usb_unit)
+            (sys_s / "headless-display-off@.service").write_bytes(stock_disp_unit)
+
+            with tempfile.TemporaryDirectory() as s1:
+                hupd.extract_tar_zst(tar_new, pathlib.Path(s1), ctx=h_stock.ctx)
+                b_stock = hupd.validate_system_bundle_dir(pathlib.Path(s1), installed_device="raven", ctx=h_stock.ctx)
+                res_stock = hupd.apply_system_bundle(h_stock.ctx, b_stock)
+
+            self.assertEqual(res_stock["conffile_new_files"], [])
+            self.assertEqual((udev_s / "90-headless-usb-role.rules").read_bytes(), new_usb_rule)
+            self.assertEqual((udev_s / "90-headless-display-off.rules").read_bytes(), new_disp_rule)
+            self.assertEqual((ci_s / "10-headless-eisdir.conf").read_bytes(), new_ci_dropin)
+            self.assertFalse((sys_s / "headless-usb-role.service").exists())
+            self.assertFalse((sys_s / "headless-display-off@.service").exists())
+            self.assertIn(["udevadm", "control", "--reload-rules"], h_stock.commands)
+            self.assertIn(["systemctl", "enable", "usb-role.service"], h_stock.commands)
+
+            # B. Customized v0.2.0 udev rule -> preserves user's rule, writes .headless-new, AND replaces
+            #    stock headless-usb-role.service with alias symlink -> usb-role.service to serialize!
+            h_cust = FakeDeviceHarness(base / "custom-v020")
+            udev_c = h_cust.root / "etc" / "udev" / "rules.d"
+            sys_c = h_cust.root / "etc" / "systemd" / "system"
+            udev_c.mkdir(parents=True, exist_ok=True)
+            sys_c.mkdir(parents=True, exist_ok=True)
+            custom_usb_rule = stock_usb_rule + b"# user custom rule\n"
+            (udev_c / "90-headless-usb-role.rules").write_bytes(custom_usb_rule)
+            (sys_c / "headless-usb-role.service").write_bytes(stock_usb_unit)
+
+            with tempfile.TemporaryDirectory() as s2:
+                hupd.extract_tar_zst(tar_new, pathlib.Path(s2), ctx=h_cust.ctx)
+                b_cust = hupd.validate_system_bundle_dir(pathlib.Path(s2), installed_device="raven", ctx=h_cust.ctx)
+                with contextlib.redirect_stderr(io.StringIO()):
+                    res_cust = hupd.apply_system_bundle(h_cust.ctx, b_cust)
+
+            self.assertEqual((udev_c / "90-headless-usb-role.rules").read_bytes(), custom_usb_rule)
+            self.assertIn("/etc/udev/rules.d/90-headless-usb-role.rules.headless-new", res_cust["conffile_new_files"])
+            self.assertTrue((sys_c / "headless-usb-role.service").is_symlink())
+            self.assertEqual(os.readlink(sys_c / "headless-usb-role.service"), "usb-role.service")
+            self.assertEqual(res_cust["aliased_legacy_services"], ["headless-usb-role.service->usb-role.service"])
+
+            # Once the operator merges the udev rule and re-applies, the alias symlink is removed cleanly
+            # WITHOUT calling `systemctl disable headless-usb-role.service` (which would disable usb-role.service)!
+            (udev_c / "90-headless-usb-role.rules").write_bytes(new_usb_rule)
+            h_cust.commands.clear()
+            with tempfile.TemporaryDirectory() as s3:
+                hupd.extract_tar_zst(tar_new, pathlib.Path(s3), ctx=h_cust.ctx)
+                b_cust2 = hupd.validate_system_bundle_dir(pathlib.Path(s3), installed_device="raven", ctx=h_cust.ctx)
+                res_cust2 = hupd.apply_system_bundle(h_cust.ctx, b_cust2)
+            self.assertFalse((sys_c / "headless-usb-role.service").exists())
+            self.assertFalse((sys_c / "headless-usb-role.service").is_symlink())
+            self.assertIn("/etc/systemd/system/headless-usb-role.service", res_cust2["removed_orphans"])
+            self.assertNotIn(["systemctl", "disable", "headless-usb-role.service"], h_cust.commands)
+            self.assertNotIn(["systemctl", "stop", "headless-usb-role.service"], h_cust.commands)
+
+    def test_critical_service_enable_failure_aborts_before_retiring_or_switching_slot(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            # A. Renamed boot-critical mount-vendor.service fails `systemctl enable` during inactive-ab apply ->
+            #    MUST abort with non-zero rc, leave headless-mount-vendor.service enabled & intact,
+            #    keep legacy executable on disk, and NEVER switch A/B slot!
+            boot_v2 = make_boot_bundle_tar(base / "boot-v2", kver="6.1.99-headless-v2", kernel_tag=b"CRIT_V2")
+            tar_old = make_system_bundle_tar(
+                base / "crit-old",
+                version="v-old",
+                files={
+                    "/usr/local/sbin/headless-mount-vendor.py": (b"#!/usr/bin/env python3\n", "0755"),
+                    "/etc/systemd/system/headless-mount-vendor.service": (b"[Unit]\nDescription=Old Mount\n", "0644"),
+                },
+                default_enabled_services=["headless-mount-vendor.service"],
+            )
+            tar_new = make_system_bundle_tar(
+                base / "crit-new",
+                version="v-new",
+                files={
+                    "/usr/local/sbin/mount-vendor": (b"#!/usr/bin/env python3\n", "0755"),
+                    "/etc/systemd/system/mount-vendor.service": (b"[Unit]\nDescription=New Mount\n", "0644"),
+                },
+                default_enabled_services=["mount-vendor.service"],
+            )
+
+            h = FakeDeviceHarness(base / "crit-fail", inactive_kind="headless-phone", vbmeta_inactive_flags=0x2)
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(hupd.main(["apply", "--system-bundle", str(tar_old), "--system-only"], ctx=h.ctx), 0)
+            wants_c = h.root / "etc" / "systemd" / "system" / "sysinit.target.wants"
+            wants_c.mkdir(parents=True, exist_ok=True)
+            os.symlink("/etc/systemd/system/headless-mount-vendor.service", wants_c / "headless-mount-vendor.service")
+            h.unit_enabled_states["headless-mount-vendor.service"] = (0, "enabled\n")
+            base_run = h.ctx.run_cmd
+
+            def fail_mount_vendor_enable(cmd: list[str], **kwargs):
+                if cmd[:3] == ["systemctl", "enable", "mount-vendor.service"]:
+                    return subprocess.CompletedProcess(cmd, 1, "", "simulated enable failure")
+                return base_run(cmd, **kwargs)
+
+            h.ctx.run_cmd = fail_mount_vendor_enable
+            h.commands.clear()
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err_c:
+                rc = hupd.main(
+                    ["apply", "--boot-bundle", str(boot_v2), "--system-bundle", str(tar_new)],
+                    ctx=h.ctx,
+                )
+            self.assertNotEqual(rc, 0)
+            self.assertIn("failed to enable boot-critical service(s)", err_c.getvalue())
+            # Legacy unit, its enable symlink, and its executable remain intact!
+            self.assertTrue((h.root / "etc" / "systemd" / "system" / "headless-mount-vendor.service").is_file())
+            self.assertTrue((wants_c / "headless-mount-vendor.service").is_symlink())
+            self.assertTrue((h.root / "usr" / "local" / "sbin" / "headless-mount-vendor.py").is_file())
+            self.assertNotIn(["systemctl", "disable", "headless-mount-vendor.service"], h.commands)
+            # Active A/B slot MUST NOT have switched to 'b' (slot 1)!
+            ab_state = bootctrl.inspect("devinfo", device_path=h.bootctrl_file, require_blkdev=False)
+            self.assertEqual(ab_state["active_slot"], 0)
+
+    def test_stock_hash_table_validity_stale_legacy_mask_and_edited_legacy_unit(self) -> None:
+        # 1. Every digest in KNOWN_STOCK_PRE_MANIFEST_SHA256 must be a valid 64-char lowercase hex SHA-256!
+        for path, hashes in hupd.KNOWN_STOCK_PRE_MANIFEST_SHA256.items():
+            self.assertTrue(hashes, f"empty hash set for {path}")
+            for digest in hashes:
+                self.assertRegex(digest, r"^[0-9a-f]{64}$", f"invalid SHA-256 digest for {path}: {digest!r}")
+
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+
+            # 2. Stale legacy mask left behind next to an already-installed unmasked successor
+            #    (e.g. first hop ran old headless-update) must be dropped cleanly instead of freezing successor!
+            h_stale = FakeDeviceHarness(base / "stale-mask")
+            tar_v1 = make_system_bundle_tar(
+                base / "stale-v1",
+                version="v1",
+                files={"/etc/systemd/system/brownout-guard.service": (b"[Unit]\nDescription=Guard v1\n", "0644")},
+                default_enabled_services=["brownout-guard.service"],
+            )
+            tar_v2 = make_system_bundle_tar(
+                base / "stale-v2",
+                version="v2",
+                files={"/etc/systemd/system/brownout-guard.service": (b"[Unit]\nDescription=Guard v2\n", "0644")},
+                default_enabled_services=["brownout-guard.service"],
+            )
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(hupd.main(["apply", "--system-bundle", str(tar_v1), "--system-only"], ctx=h_stale.ctx), 0)
+            old_mask = h_stale.root / "etc" / "systemd" / "system" / "headless-brownout-guard.service"
+            os.symlink("/dev/null", old_mask)
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err_s:
+                self.assertEqual(hupd.main(["apply", "--system-bundle", str(tar_v2), "--system-only"], ctx=h_stale.ctx), 0)
+            self.assertFalse(old_mask.is_symlink())
+            self.assertEqual(
+                (h_stale.root / "etc" / "systemd" / "system" / "brownout-guard.service").read_bytes(),
+                b"[Unit]\nDescription=Guard v2\n",
+            )
+            self.assertIn("removing stale legacy systemd mask", err_s.getvalue())
+
+            # 3. User-edited legacy renamed unit on manifest-backed upgrade MUST be retired on Run 1
+            #    (disabled + .wants/ pruned) while still preserving the edited unit file on disk!
+            h_ed = FakeDeviceHarness(base / "edited-legacy")
+            tar_ed_old = make_system_bundle_tar(
+                base / "ed-old",
+                version="v-old",
+                files={"/etc/systemd/system/headless-charge-limit.service": (b"[Unit]\nDescription=Old\n", "0644")},
+                default_enabled_services=["headless-charge-limit.service"],
+            )
+            tar_ed_new = make_system_bundle_tar(
+                base / "ed-new",
+                version="v-new",
+                files={"/etc/systemd/system/charge-limit.service": (b"[Unit]\nDescription=New\n", "0644")},
+                default_enabled_services=["charge-limit.service"],
+            )
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(hupd.main(["apply", "--system-bundle", str(tar_ed_old), "--system-only"], ctx=h_ed.ctx), 0)
+            old_u_file = h_ed.root / "etc" / "systemd" / "system" / "headless-charge-limit.service"
+            old_u_file.write_bytes(b"[Unit]\nDescription=User Edited\n")
+            wants_ed = h_ed.root / "etc" / "systemd" / "system" / "multi-user.target.wants"
+            wants_ed.mkdir(parents=True, exist_ok=True)
+            os.symlink("/etc/systemd/system/headless-charge-limit.service", wants_ed / "headless-charge-limit.service")
+            h_ed.commands.clear()
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(hupd.main(["apply", "--system-bundle", str(tar_ed_new), "--system-only"], ctx=h_ed.ctx), 0)
+            self.assertTrue(old_u_file.is_file())
+            self.assertEqual(old_u_file.read_bytes(), b"[Unit]\nDescription=User Edited\n")
+            self.assertIn(["systemctl", "disable", "headless-charge-limit.service"], h_ed.commands)
+            self.assertFalse((wants_ed / "headless-charge-limit.service").is_symlink())
 
 
 if __name__ == "__main__":

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { buildFlashPyCliCommands, buildFlashPyNodeYaml, getNodeYamlUnsupportedSettings } from "../src/config/cli-export";
-import { createDefaultConfig, validateHeadlessConfig } from "../src/config/schema";
+import { createDefaultConfig, expectedFrigateCliLayoutForRef, validateHeadlessConfig } from "../src/config/schema";
 import { buildNoCloudSeed } from "../src/config/seed";
 import { validateSshPublicKey } from "../src/config/ssh-key";
 
@@ -183,14 +183,49 @@ describe("cloud-init NoCloud seed generation (tools/mkconfig.py parity + extensi
     expect(() => buildNoCloudSeed(cfg, { frigateSupported: false })).toThrow(/does not include/i);
 
     // Succeeds when supported
-    const seed = buildNoCloudSeed(cfg, { frigateSupported: true, instanceId: "headless-test05" });
-    expect(seed["user-data"]).toContain("/etc/systemd/system/headless-frigate-bootstrap.timer");
+    const seed = buildNoCloudSeed(cfg, { frigateSupported: true, selectedReleaseTag: "v0.2.0", instanceId: "headless-test05" });
+    expect(seed["user-data"]).toContain("/etc/systemd/system/frigate-bootstrap.timer");
     expect(seed["user-data"]).toContain("Type=simple");
     expect(seed["user-data"]).toContain("EXPECTED_SHA256=");
+    expect(seed["user-data"]).toContain('grep -q "/usr/local/bin/tpu-ctl"');
     expect(seed["user-data"]).toContain("test -S /run/headless-frigate/zmq_detector");
-    expect(seed["user-data"]).toContain("systemctl is-active --quiet headless-frigate-camera.service");
+    expect(seed["user-data"]).toContain("systemctl is-active --quiet frigate-camera.service");
     expect(seed["user-data"]).toContain("http://127.0.0.1:5000/api/version");
-    expect(seed["user-data"]).toContain("systemctl enable --now --no-block headless-frigate-bootstrap.timer");
+    expect(seed["user-data"]).toContain("systemctl enable --now --no-block frigate-bootstrap.timer");
+
+    // Rejects mismatched CLI era between selected rootfs release and pinned Frigate archive
+    expect(expectedFrigateCliLayoutForRef("v0.2.0")).toBe("legacy");
+    expect(expectedFrigateCliLayoutForRef("v0.3.0")).toBe("descriptive");
+    expect(expectedFrigateCliLayoutForRef("a".repeat(40))).toBeNull();
+    expect(() =>
+      buildNoCloudSeed(cfg, { frigateSupported: true, selectedReleaseTag: "v0.3.0" })
+    ).toThrow(/incompatible/i);
+    expect(() =>
+      buildNoCloudSeed(cfg, { frigateSupported: true, rootfsCliLayout: "descriptive" })
+    ).toThrow(/incompatible/i);
+
+    const cfgV3 = createDefaultConfig();
+    cfgV3.customize = true;
+    cfgV3.frigate.enabled = true;
+    cfgV3.frigate.pinnedRef = "v0.3.0";
+    cfgV3.frigate.pinnedArchiveSha256 = "b".repeat(64);
+    expect(() =>
+      buildNoCloudSeed(cfgV3, { frigateSupported: true, selectedReleaseTag: "v0.2.0" })
+    ).toThrow(/incompatible/i);
+    expect(() =>
+      buildNoCloudSeed(cfgV3, { frigateSupported: true, rootfsCliLayout: "legacy" })
+    ).toThrow(/incompatible/i);
+    expect(validateHeadlessConfig(cfgV3, { frigateSupported: true, selectedReleaseTag: "v0.3.0" }).valid).toBe(true);
+
+    // Raw 40-char commit SHA emits an explicit compatibility warning
+    const cfgSha = createDefaultConfig();
+    cfgSha.customize = true;
+    cfgSha.frigate.enabled = true;
+    cfgSha.frigate.pinnedRef = "0123456789abcdef0123456789abcdef01234567";
+    cfgSha.frigate.pinnedArchiveSha256 = "c".repeat(64);
+    const vSha = validateHeadlessConfig(cfgSha, { frigateSupported: true, selectedReleaseTag: "v0.3.0" });
+    expect(vSha.valid).toBe(true);
+    expect(vSha.warnings.some((w) => w.includes("commit SHA"))).toBe(true);
   });
 
   it("reports node.yaml gaps explicitly when wizard options exceed tools/mkconfig.py schema", () => {

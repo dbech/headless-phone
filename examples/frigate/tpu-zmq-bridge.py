@@ -2,7 +2,7 @@
 """ZeroMQ IPC detector bridge for Frigate NVR on Google Tensor Edge TPU (/dev/abrolhos).
 
 Implements Frigate's built-in `type: zmq` detector protocol (`zmq_ipc.py`) over
-a local ZMQ REP IPC socket, backed by a persistent `headless-tpu.py serve` worker
+a local ZMQ REP IPC socket, backed by a persistent `tpu-ctl serve` worker
 process running on the Pixel 6 / 6 Pro Google Tensor Edge TPU.
 
 Highlights:
@@ -50,7 +50,7 @@ except ImportError:  # Allowed for unit tests exercising pure-Python protocol he
 
 DEFAULT_ENDPOINT = "ipc:///run/headless-frigate/zmq_detector"
 DEFAULT_CACHE_DIR = pathlib.Path("/var/lib/headless-frigate/models")
-DEFAULT_TPU_CLI = pathlib.Path("/usr/local/bin/headless-tpu.py")
+DEFAULT_TPU_CLI = pathlib.Path("/usr/local/bin/tpu-ctl")
 DEFAULT_POWER_STATE = 6
 DEFAULT_SCORE_THRESHOLD = 0.10
 DEFAULT_IOU_THRESHOLD = 0.50
@@ -342,7 +342,7 @@ class SsdDecoder:
 
 
 # ---------------------------------------------------------------------------
-# Persistent `headless-tpu.py serve` subprocess wrapper
+# Persistent `tpu-ctl serve` subprocess wrapper
 # ---------------------------------------------------------------------------
 
 
@@ -357,7 +357,7 @@ def _read_exact(stream: Any, nbytes: int) -> bytes:
 
 
 class TpuServeClient:
-    """Manages a persistent `headless-tpu.py serve <model.dgc>` worker process."""
+    """Manages a persistent `tpu-ctl serve <model.dgc>` worker process."""
 
     def __init__(
         self,
@@ -398,17 +398,17 @@ class TpuServeClient:
         ready_line = proc.stdout.readline()
         if not ready_line:
             rc = proc.wait(timeout=5)
-            raise RuntimeError(f"headless-tpu serve exited before ready (rc={rc})")
+            raise RuntimeError(f"tpu-ctl serve exited before ready (rc={rc})")
         try:
             header = json.loads(ready_line.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             proc.terminate()
             proc.wait(timeout=5)
-            raise RuntimeError(f"invalid readiness header from headless-tpu serve: {ready_line!r}") from exc
+            raise RuntimeError(f"invalid readiness header from tpu-ctl serve: {ready_line!r}") from exc
         if header.get("status") != "ready":
             proc.terminate()
             proc.wait(timeout=5)
-            raise RuntimeError(f"unexpected readiness status from headless-tpu serve: {header!r}")
+            raise RuntimeError(f"unexpected readiness status from tpu-ctl serve: {header!r}")
 
         inputs = header.get("inputs") or []
         outputs = header.get("outputs") or []
@@ -530,9 +530,9 @@ def compile_ssd_model_on_device(
                     check=False,
                 )
             except subprocess.TimeoutExpired as exc:
-                raise RuntimeError(f"headless-tpu strip-ssd timed out after {strip_timeout_s}s") from exc
+                raise RuntimeError(f"tpu-ctl strip-ssd timed out after {strip_timeout_s}s") from exc
             if r_strip.returncode != 0:
-                raise RuntimeError(f"headless-tpu strip-ssd failed: {(r_strip.stderr or r_strip.stdout).strip()}")
+                raise RuntimeError(f"tpu-ctl strip-ssd failed: {(r_strip.stderr or r_strip.stdout).strip()}")
 
             try:
                 r_comp = subprocess.run(
@@ -543,9 +543,9 @@ def compile_ssd_model_on_device(
                     check=False,
                 )
             except subprocess.TimeoutExpired as exc:
-                raise RuntimeError(f"headless-tpu compile timed out after {compile_timeout_s}s") from exc
+                raise RuntimeError(f"tpu-ctl compile timed out after {compile_timeout_s}s") from exc
             if r_comp.returncode != 0:
-                raise RuntimeError(f"headless-tpu compile failed: {(r_comp.stderr or r_comp.stdout).strip()}")
+                raise RuntimeError(f"tpu-ctl compile failed: {(r_comp.stderr or r_comp.stdout).strip()}")
 
             os.replace(tmp_dgc, dgc_path)
             os.replace(tmp_meta, meta_path)
@@ -784,7 +784,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--model", type=pathlib.Path, default=None, help="Optional precompiled .dgc model to load at startup.")
     p.add_argument("--meta", type=pathlib.Path, default=None, help="Optional SSD metadata .json path (defaults to <model>.json).")
-    p.add_argument("--tpu-cli", type=pathlib.Path, default=DEFAULT_TPU_CLI, help=f"Path to headless-tpu.py (default: {DEFAULT_TPU_CLI}).")
+    p.add_argument("--tpu-cli", type=pathlib.Path, default=DEFAULT_TPU_CLI, help=f"Path to tpu-ctl (default: {DEFAULT_TPU_CLI}).")
     p.add_argument("--power-state", type=int, default=DEFAULT_POWER_STATE, help=f"TPU DVFS state 0..7 (default: {DEFAULT_POWER_STATE}).")
     p.add_argument("--score-threshold", type=float, default=DEFAULT_SCORE_THRESHOLD, help=f"Minimum SSD score before NMS (default: {DEFAULT_SCORE_THRESHOLD}).")
     p.add_argument("--iou-threshold", type=float, default=DEFAULT_IOU_THRESHOLD, help=f"Per-class NMS IoU threshold (default: {DEFAULT_IOU_THRESHOLD}).")

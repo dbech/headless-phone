@@ -12,6 +12,7 @@ interface Props extends ImageSourceProps {
   onConfigChange: (next: HeadlessConfig) => void;
   validation: ConfigValidationResult;
   frigateBlockedTag: string | null;
+  selectedReleaseTag?: string | null;
   /** Why Continue is disabled, or null when ready. */
   blocker: string | null;
   onOpenCliExport: () => void;
@@ -23,6 +24,7 @@ export function ConfigureStep({
   onConfigChange,
   validation,
   frigateBlockedTag,
+  selectedReleaseTag,
   blocker,
   onOpenCliExport,
   onContinue,
@@ -50,6 +52,7 @@ export function ConfigureStep({
           onChange={onConfigChange}
           validation={validation}
           frigateBlockedTag={frigateBlockedTag}
+          selectedReleaseTag={selectedReleaseTag}
         />
       )}
 

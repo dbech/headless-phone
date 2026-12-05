@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Unit tests for rootfs/overlay/usr/local/sbin/headless-mount-vendor.py."""
+"""Unit tests for rootfs/overlay/usr/local/sbin/mount-vendor."""
 
 from __future__ import annotations
 
 import errno
 import hashlib
+import importlib.machinery
 import importlib.util
 import io
 import pathlib
@@ -15,9 +16,10 @@ import unittest
 from unittest import mock
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
-SCRIPT_PATH = REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / "sbin" / "headless-mount-vendor.py"
+SCRIPT_PATH = REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / "sbin" / "mount-vendor"
 
-spec = importlib.util.spec_from_file_location("headless_mount_vendor", SCRIPT_PATH)
+_loader = importlib.machinery.SourceFileLoader("headless_mount_vendor", str(SCRIPT_PATH))
+spec = importlib.util.spec_from_file_location("headless_mount_vendor", SCRIPT_PATH, loader=_loader)
 assert spec and spec.loader
 hmv = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(hmv)

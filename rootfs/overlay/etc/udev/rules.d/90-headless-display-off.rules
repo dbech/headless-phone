@@ -1,4 +1,4 @@
 # Trigger a dedicated per-card systemd unit for every DRM card char device
 # (ENV{DEVTYPE}=="drm_minor" excludes connector sysfs nodes like card0-DSI-1).
 # Match add|change so systemd keeps TAG+="systemd" across DRM hotplug change events.
-ACTION=="add|change", SUBSYSTEM=="drm", ENV{DEVTYPE}=="drm_minor", KERNEL=="card[0-9]*", TAG+="systemd", ENV{SYSTEMD_WANTS}+="headless-display-off@%k.service"
+ACTION=="add|change", SUBSYSTEM=="drm", ENV{DEVTYPE}=="drm_minor", KERNEL=="card[0-9]*", TAG+="systemd", ENV{SYSTEMD_WANTS}+="display-off@%k.service"

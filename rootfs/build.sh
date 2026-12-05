@@ -156,7 +156,7 @@ GPU_HOOKS=()
 SENSORS_HOOKS=()
 GNSS_HOOKS=()
 USER_GROUPS="sudo,dialout,plugdev,kvm,audio,video"
-ENABLE_SERVICES="systemd-networkd.service systemd-resolved.service ssh.service avahi-daemon.service headless-firstboot.service headless-mount-vendor.service headless-mark-boot-ok.service headless-usb-role.service headless-charge-limit.service headless-brownout-guard.service"
+ENABLE_SERVICES="systemd-networkd.service systemd-resolved.service ssh.service avahi-daemon.service firstboot-setup.service mount-vendor.service mark-boot-ok.service usb-role.service charge-limit.service brownout-guard.service"
 
 # Stage device metadata and modprobe files directly on the host so arbitrary characters
 # (e.g. apostrophes in DEVICE_NAME) are never interpolated into mmdebstrap hook shell strings.
@@ -180,7 +180,7 @@ chmod 0644 "${CONF_STAGE}/device" "${CONF_STAGE}/device.conf" "${CONF_STAGE}/boo
 
 if [[ -n "${VENDOR_BLACKLIST_MODULES:-}" || -n "${VENDOR_MODPROBE_OPTIONS:-}" ]]; then
   {
-    printf '# Generated from devices/%s/device.env: defer /vendor firmware modules until headless-mount-vendor.service.\n' "${DEVICE}"
+    printf '# Generated from devices/%s/device.env: defer /vendor firmware modules until mount-vendor.service.\n' "${DEVICE}"
     for mod in ${VENDOR_BLACKLIST_MODULES:-}; do
       printf 'blacklist %s\n' "${mod}"
     done
@@ -318,7 +318,7 @@ mmdebstrap \
   --customize-hook="printf '%s:%s\n' '${DEFAULT_USER}' '${DEFAULT_PASS}' | chroot \"\$1\" chpasswd" \
   --customize-hook="printf '%s ALL=(ALL) NOPASSWD:ALL\n' '${DEFAULT_USER}' > \"\$1/etc/sudoers.d/90-headless-phone\" && chmod 0440 \"\$1/etc/sudoers.d/90-headless-phone\"" \
   --customize-hook="chroot \"\$1\" passwd -l root" \
-  --customize-hook="chmod 0644 \"\$1/usr/local/lib/\"headless_*.py && chmod 0755 \"\$1/usr/local/bin/\"headless-*.py \"\$1/usr/local/sbin/\"headless-* && ln -sf /usr/local/sbin/headless-cloud-init.py \"\$1/usr/local/bin/cloud-init\" && ln -sf /usr/local/sbin/headless-update.py \"\$1/usr/local/sbin/headless-update\" && ln -sf /usr/local/sbin/headless-brownout-guard.py \"\$1/usr/local/sbin/headless-brownout-guard\" && install -d -m 0755 \"\$1/var/lib/headless-phone\" && install -m 0644 '${CONF_STAGE}/installed-system-manifest.json' \"\$1/var/lib/headless-phone/installed-system-manifest.json\"" \
+  --customize-hook="chmod 0644 \"\$1/usr/local/lib/\"headless_*.py && find \"\$1/usr/local/bin\" \"\$1/usr/local/sbin\" -maxdepth 1 -type f -exec chmod 0755 {} + && ln -sf /usr/local/sbin/cloud-init-lite \"\$1/usr/local/bin/cloud-init\" && install -d -m 0755 \"\$1/var/lib/headless-phone\" && install -m 0644 '${CONF_STAGE}/installed-system-manifest.json' \"\$1/var/lib/headless-phone/installed-system-manifest.json\"" \
   --customize-hook="rm -f \"\$1/etc/ssh/ssh_host_\"*_key \"\$1/etc/ssh/ssh_host_\"*_key.pub" \
   --customize-hook="rm -f \"\$1/etc/machine-id\" \"\$1/var/lib/dbus/machine-id\" && : > \"\$1/etc/machine-id\"" \
   --customize-hook="install -d -m 0700 -o 0 -g 0 \"\$1/var/lib/cloud/seed/nocloud\"" \
@@ -336,9 +336,8 @@ mmdebstrap \
   --customize-hook="test -L \"\$1/lib\" && chroot \"\$1\" test -e /lib/ld-linux-aarch64.so.1 && chroot \"\$1\" sh -c 'ls /lib/modules/*/modules.dep >/dev/null'" \
   --customize-hook="test ! -s \"\$1/etc/machine-id\"" \
   --customize-hook="test \"\$(readlink \"\$1/etc/resolv.conf\")\" = /run/systemd/resolve/stub-resolv.conf" \
-  --customize-hook="test \"\$(readlink \"\$1/usr/local/bin/cloud-init\")\" = /usr/local/sbin/headless-cloud-init.py" \
-  --customize-hook="test \"\$(readlink \"\$1/usr/local/sbin/headless-update\")\" = /usr/local/sbin/headless-update.py" \
-  --customize-hook="test \"\$(readlink \"\$1/usr/local/sbin/headless-brownout-guard\")\" = /usr/local/sbin/headless-brownout-guard.py" \
+  --customize-hook="test \"\$(readlink \"\$1/usr/local/bin/cloud-init\")\" = /usr/local/sbin/cloud-init-lite" \
+  --customize-hook="test -x \"\$1/usr/local/sbin/os-upgrade\" && test -x \"\$1/usr/local/sbin/brownout-guard\"" \
   --customize-hook="test -s \"\$1/var/lib/headless-phone/installed-system-manifest.json\"" \
   "${DEBIAN_SUITE}" \
   "${STAGE_DIR}/rootfs.tar" \

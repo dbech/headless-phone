@@ -57,8 +57,8 @@ export function parseFastbootSize(raw: string | null, fallback: number): number 
 }
 
 /**
- * Predict headless-firstboot.sh's unseeded fallback hostname (`<codename>-<last6-alnum-lower>`).
- * Mirrors rootfs/overlay/usr/local/sbin/headless-firstboot.sh line 42 exactly.
+ * Predict firstboot-setup's unseeded fallback hostname (`<codename>-<last6-alnum-lower>`).
+ * Mirrors rootfs/overlay/usr/local/sbin/firstboot-setup line 42 exactly.
  */
 export function predictFallbackHostname(codename: string, serialno: string): string {
   const alnum = serialno.replace(/[^A-Za-z0-9]/g, "").toLowerCase();

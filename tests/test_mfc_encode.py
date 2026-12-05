@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit tests for rootfs/overlay/usr/local/bin/headless-mfc-encode.py."""
+"""Unit tests for rootfs/overlay/usr/local/bin/mfc-encode."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ from collections import deque
 import contextlib
 import ctypes
 import errno
+import importlib.machinery
 import importlib.util
 import io
 import json
@@ -18,9 +19,10 @@ import unittest
 from unittest import mock
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
-SCRIPT_PATH = REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / "bin" / "headless-mfc-encode.py"
+SCRIPT_PATH = REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / "bin" / "mfc-encode"
 
-_spec = importlib.util.spec_from_file_location("headless_mfc_encode", SCRIPT_PATH)
+_loader = importlib.machinery.SourceFileLoader("headless_mfc_encode", str(SCRIPT_PATH))
+_spec = importlib.util.spec_from_file_location("headless_mfc_encode", SCRIPT_PATH, loader=_loader)
 assert _spec and _spec.loader
 mfc = importlib.util.module_from_spec(_spec)
 sys.modules[_spec.name] = mfc

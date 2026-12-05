@@ -73,19 +73,21 @@ function buildFrigateBootstrapScript(cfg: HeadlessConfig): string {
     "  sleep 5",
     "done",
     'if [[ "${READY}" != "1" ]]; then',
-    '  echo "[headless-frigate-bootstrap] network unreachable after 120s; will retry on next boot" >&2',
+    '  echo "[frigate-bootstrap] network unreachable after 120s; will retry on next boot" >&2',
     "  exit 1",
     "fi",
     "",
     "# Verify required rootfs accelerators + Docker Compose exist before downloading anything.",
-    "for req in /usr/local/bin/headless-tpu.py /usr/local/bin/headless-mfc-encode.py; do",
-    '  if [[ ! -x "${req}" ]]; then',
-    '    echo "[headless-frigate-bootstrap] ERROR: missing ${req} in rootfs" >&2',
-    "    exit 1",
-    "  fi",
-    "done",
+    "if [[ ! -x /usr/local/bin/tpu-ctl && ! -x /usr/local/bin/headless-tpu.py ]]; then",
+    '  echo "[frigate-bootstrap] ERROR: missing tpu-ctl in rootfs" >&2',
+    "  exit 1",
+    "fi",
+    "if [[ ! -x /usr/local/bin/mfc-encode && ! -x /usr/local/bin/headless-mfc-encode.py ]]; then",
+    '  echo "[frigate-bootstrap] ERROR: missing mfc-encode in rootfs" >&2',
+    "  exit 1",
+    "fi",
     "if ! docker compose version >/dev/null 2>&1; then",
-    '  echo "[headless-frigate-bootstrap] ERROR: docker compose plugin not available" >&2',
+    '  echo "[frigate-bootstrap] ERROR: docker compose plugin not available" >&2',
     "  exit 1",
     "fi",
     "",
@@ -97,17 +99,47 @@ function buildFrigateBootstrapScript(cfg: HeadlessConfig): string {
     'curl -fsSL --retry 3 --connect-timeout 10 --max-time 120 "${ARCHIVE_URL}" -o "${TMP_DIR}/repo.tar.gz"',
     'GOT_SHA256="$(sha256sum "${TMP_DIR}/repo.tar.gz" | awk \'{print $1}\')"',
     'if [[ "${GOT_SHA256}" != "${EXPECTED_SHA256}" ]]; then',
-    '  echo "[headless-frigate-bootstrap] ERROR: SHA-256 mismatch (got ${GOT_SHA256}, want ${EXPECTED_SHA256})" >&2',
+    '  echo "[frigate-bootstrap] ERROR: SHA-256 mismatch (got ${GOT_SHA256}, want ${EXPECTED_SHA256})" >&2',
     "  exit 1",
     "fi",
     "",
     'tar -xzf "${TMP_DIR}/repo.tar.gz" -C "${TMP_DIR}" --strip-components=1',
+    "# Verify pinned archive's setup.sh CLI naming matches the flashed rootfs before executing it.",
+    'if grep -q "/usr/local/bin/tpu-ctl" "${TMP_DIR}/examples/frigate/setup.sh"; then',
+    '  if [[ ! -x /usr/local/bin/tpu-ctl || ! -x /usr/local/bin/mfc-encode ]]; then',
+    `    echo "[frigate-bootstrap] ERROR: pinned archive '${ref}' requires renamed CLIs (tpu-ctl, mfc-encode) not present in this rootfs" >&2`,
+    "    exit 1",
+    "  fi",
+    ...(f.cameraMode === "internal"
+      ? [
+          '  if [[ ! -x /usr/local/bin/camera-ctl ]]; then',
+          `    echo "[frigate-bootstrap] ERROR: pinned archive '${ref}' requires /usr/local/bin/camera-ctl not present in this rootfs" >&2`,
+          "    exit 1",
+          "  fi",
+        ]
+      : []),
+    'elif grep -q "/usr/local/bin/headless-tpu.py" "${TMP_DIR}/examples/frigate/setup.sh"; then',
+    '  if [[ ! -x /usr/local/bin/headless-tpu.py || ! -x /usr/local/bin/headless-mfc-encode.py ]]; then',
+    `    echo "[frigate-bootstrap] ERROR: pinned archive '${ref}' requires legacy v0.2.x CLIs (headless-tpu.py, headless-mfc-encode.py) not present in this rootfs" >&2`,
+    "    exit 1",
+    "  fi",
+    ...(f.cameraMode === "internal"
+      ? [
+          '  if [[ ! -x /usr/local/bin/headless-camera.py ]]; then',
+          `    echo "[frigate-bootstrap] ERROR: pinned archive '${ref}' requires /usr/local/bin/headless-camera.py not present in this rootfs" >&2`,
+          "    exit 1",
+          "  fi",
+        ]
+      : []),
+    "fi",
     `bash "\${TMP_DIR}/examples/frigate/setup.sh" ${cameraArgs} --power-state ${f.powerState}`,
     "",
     "# Health-check TPU bridge, optional internal camera publisher, and Frigate HTTP readiness before marking done.",
-    "systemctl is-active --quiet headless-frigate-tpu.service",
+    "systemctl is-active --quiet frigate-tpu.service || systemctl is-active --quiet headless-frigate-tpu.service",
     'test -S /run/headless-frigate/zmq_detector',
-    ...(f.cameraMode === "internal" ? ["systemctl is-active --quiet headless-frigate-camera.service"] : []),
+    ...(f.cameraMode === "internal"
+      ? ["systemctl is-active --quiet frigate-camera.service || systemctl is-active --quiet headless-frigate-camera.service"]
+      : []),
     "FRIGATE_READY=0",
     "for _ in $(seq 1 30); do",
     '  if docker exec frigate curl -fsS --max-time 3 http://127.0.0.1:5000/api/version >/dev/null 2>&1; then',
@@ -117,13 +149,13 @@ function buildFrigateBootstrapScript(cfg: HeadlessConfig): string {
     "  sleep 2",
     "done",
     'if [[ "${FRIGATE_READY}" != "1" ]]; then',
-    '  echo "[headless-frigate-bootstrap] ERROR: Frigate HTTP API did not become ready within 60s" >&2',
+    '  echo "[frigate-bootstrap] ERROR: Frigate HTTP API did not become ready within 60s" >&2',
     "  exit 1",
     "fi",
     "mkdir -p /var/lib/headless-phone",
     'touch "${STAMP}"',
-    "systemctl disable headless-frigate-bootstrap.timer 2>/dev/null || true",
-    'echo "[headless-frigate-bootstrap] completed and verified"',
+    "systemctl disable frigate-bootstrap.timer 2>/dev/null || true",
+    'echo "[frigate-bootstrap] completed and verified"',
   ].join("\n") + "\n";
 }
 
@@ -131,14 +163,14 @@ function buildFrigateServiceUnit(): string {
   return [
     "[Unit]",
     "Description=Optional headless-phone Frigate NVR example first-boot setup",
-    "After=network-online.target ssh.service docker.service headless-mount-vendor.service",
+    "After=network-online.target ssh.service docker.service mount-vendor.service headless-mount-vendor.service",
     "Wants=network-online.target",
     "ConditionPathExists=!/var/lib/headless-phone/frigate-bootstrap-done",
     "",
     "[Service]",
     "Type=simple",
-    "ExecStart=/usr/local/sbin/headless-frigate-bootstrap.sh",
-    "StandardOutput=append:/var/log/headless-frigate-bootstrap.log",
+    "ExecStart=/usr/local/sbin/frigate-bootstrap",
+    "StandardOutput=append:/var/log/frigate-bootstrap.log",
     "StandardError=inherit",
     "Restart=no",
   ].join("\n") + "\n";
@@ -147,13 +179,13 @@ function buildFrigateServiceUnit(): string {
 function buildFrigateTimerUnit(): string {
   return [
     "[Unit]",
-    "Description=Deferred non-blocking trigger for headless-frigate-bootstrap.service",
+    "Description=Deferred non-blocking trigger for frigate-bootstrap.service",
     "ConditionPathExists=!/var/lib/headless-phone/frigate-bootstrap-done",
     "",
     "[Timer]",
     "OnBootSec=10s",
     "AccuracySec=2s",
-    "Unit=headless-frigate-bootstrap.service",
+    "Unit=frigate-bootstrap.service",
     "",
     "[Install]",
     "WantedBy=timers.target",
@@ -162,9 +194,19 @@ function buildFrigateTimerUnit(): string {
 
 export function buildNoCloudSeed(
   cfg: HeadlessConfig,
-  options?: { instanceId?: string; frigateSupported?: boolean; maskSecrets?: boolean }
+  options?: {
+    instanceId?: string;
+    frigateSupported?: boolean;
+    selectedReleaseTag?: string | null;
+    rootfsCliLayout?: "descriptive" | "legacy" | "mixed" | "none";
+    maskSecrets?: boolean;
+  }
 ): NoCloudSeedFiles {
-  const validation = validateHeadlessConfig(cfg, { frigateSupported: options?.frigateSupported });
+  const validation = validateHeadlessConfig(cfg, {
+    frigateSupported: options?.frigateSupported,
+    selectedReleaseTag: options?.selectedReleaseTag,
+    rootfsCliLayout: options?.rootfsCliLayout,
+  });
   if (!validation.valid) {
     throw new Error(`Invalid configuration:\n- ${validation.errors.join("\n- ")}`);
   }
@@ -218,7 +260,7 @@ export function buildNoCloudSeed(
     ud.push("      type: text");
   }
 
-  // Non-deferred write_files (executed in cloud-config.service, before headless-charge-limit.service).
+  // Non-deferred write_files (executed in cloud-config.service, before charge-limit.service).
   const writeFiles: Array<{ path: string; permissions: string; owner: string; content: string }> = [];
   const { start, stop } = resolveChargeThresholds(cfg);
   if (start !== DEFAULT_CHARGE_START || stop !== DEFAULT_CHARGE_STOP) {
@@ -232,19 +274,19 @@ export function buildNoCloudSeed(
 
   if (cfg.frigate.enabled) {
     writeFiles.push({
-      path: "/usr/local/sbin/headless-frigate-bootstrap.sh",
+      path: "/usr/local/sbin/frigate-bootstrap",
       permissions: "0755",
       owner: "root:root",
       content: buildFrigateBootstrapScript(cfg),
     });
     writeFiles.push({
-      path: "/etc/systemd/system/headless-frigate-bootstrap.service",
+      path: "/etc/systemd/system/frigate-bootstrap.service",
       permissions: "0644",
       owner: "root:root",
       content: buildFrigateServiceUnit(),
     });
     writeFiles.push({
-      path: "/etc/systemd/system/headless-frigate-bootstrap.timer",
+      path: "/etc/systemd/system/frigate-bootstrap.timer",
       permissions: "0644",
       owner: "root:root",
       content: buildFrigateTimerUnit(),
@@ -271,7 +313,7 @@ export function buildNoCloudSeed(
   }
   if (cfg.frigate.enabled) {
     runcmd.push(
-      "systemctl daemon-reload && systemctl enable --now --no-block headless-frigate-bootstrap.timer"
+      "systemctl daemon-reload && systemctl enable --now --no-block frigate-bootstrap.timer"
     );
   }
 

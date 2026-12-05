@@ -4,7 +4,7 @@
 Packages the managed overlay tree (`rootfs/overlay/`), device-generated
 `/etc/headless-phone/*` and `/etc/modprobe.d/90-headless-vendor-fw.conf`,
 compiled pure-bionic workers/shims, and canonical symlinks into a tiny
-deterministic `.tar.zst` archive consumable by `headless-update apply --system-bundle`.
+deterministic `.tar.zst` archive consumable by `os-upgrade apply --system-bundle`.
 
 Also writes `installed-system-manifest.json` so `rootfs/build.sh` pre-seeds
 `/var/lib/headless-phone/installed-system-manifest.json` on fresh ext4 images.
@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import datetime
 import hashlib
+import importlib.machinery
 import importlib.util
 import io
 import json
@@ -23,15 +24,16 @@ import shutil
 import subprocess
 import sys
 import tarfile
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 
 
-def _load_headless_update():
-    mod_path = REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / "sbin" / "headless-update.py"
-    spec = importlib.util.spec_from_file_location("headless_update_validator", mod_path)
+def _load_os_upgrade():
+    mod_path = REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / "sbin" / "os-upgrade"
+    loader = importlib.machinery.SourceFileLoader("os_upgrade_validator", str(mod_path))
+    spec = importlib.util.spec_from_file_location("os_upgrade_validator", mod_path, loader=loader)
     if spec is None or spec.loader is None:
         raise RuntimeError(f"failed to load {mod_path}")
     mod = importlib.util.module_from_spec(spec)
@@ -41,23 +43,32 @@ def _load_headless_update():
 
 
 DEFAULT_ENABLED_SERVICES: tuple[str, ...] = (
-    "headless-firstboot.service",
-    "headless-mount-vendor.service",
-    "headless-mark-boot-ok.service",
-    "headless-usb-role.service",
-    "headless-charge-limit.service",
-    "headless-brownout-guard.service",
+    "firstboot-setup.service",
+    "mount-vendor.service",
+    "mark-boot-ok.service",
+    "usb-role.service",
+    "charge-limit.service",
+    "brownout-guard.service",
 )
 
 DEFAULT_LIVE_RESTART_SERVICES: tuple[str, ...] = (
-    "headless-charge-limit.service",
-    "headless-brownout-guard.service",
+    "charge-limit.service",
+    "brownout-guard.service",
 )
 
+DEFAULT_RENAMED_SERVICES: dict[str, str] = {
+    "headless-firstboot.service": "firstboot-setup.service",
+    "headless-mount-vendor.service": "mount-vendor.service",
+    "headless-mark-boot-ok.service": "mark-boot-ok.service",
+    "headless-usb-role.service": "usb-role.service",
+    "headless-charge-limit.service": "charge-limit.service",
+    "headless-brownout-guard.service": "brownout-guard.service",
+    "headless-bt.service": "bt-init.service",
+    "headless-display-off@.service": "display-off@.service",
+}
+
 MANAGED_SYMLINKS: tuple[tuple[str, str], ...] = (
-    ("/usr/local/bin/cloud-init", "/usr/local/sbin/headless-cloud-init.py"),
-    ("/usr/local/sbin/headless-update", "/usr/local/sbin/headless-update.py"),
-    ("/usr/local/sbin/headless-brownout-guard", "/usr/local/sbin/headless-brownout-guard.py"),
+    ("/usr/local/bin/cloud-init", "/usr/local/sbin/cloud-init-lite"),
 )
 
 
@@ -187,10 +198,11 @@ def build_system_bundle(
     gnss_stage: pathlib.Path | None = None,
     default_enabled_services: Sequence[str] = DEFAULT_ENABLED_SERVICES,
     live_restart_services: Sequence[str] = DEFAULT_LIVE_RESTART_SERVICES,
+    renamed_services: Mapping[str, str] = DEFAULT_RENAMED_SERVICES,
     built_at: str | None = None,
 ) -> dict[str, Any]:
     """Assemble Schema v1 `system-manifest.json` and compressed `.tar.zst` bundle."""
-    updater = _load_headless_update()
+    updater = _load_os_upgrade()
     zstd_bin = shutil.which("zstd")
     if not zstd_bin:
         raise RuntimeError("zstd binary is required to compress headless-phone-system bundle")
@@ -211,7 +223,7 @@ def build_system_bundle(
     for abs_path in sorted(files_map):
         ok, reason = updater.validate_managed_path(abs_path)
         if not ok:
-            raise RuntimeError(f"overlay path violates headless-update policy: {abs_path} ({reason})")
+            raise RuntimeError(f"overlay path violates os-upgrade policy: {abs_path} ({reason})")
         data, mode = files_map[abs_path]
         digest = _sha256_bytes(data)
         manifest_entries.append(
@@ -229,10 +241,10 @@ def build_system_bundle(
     for link_path, target in sorted(MANAGED_SYMLINKS):
         ok_l, reason_l = updater.validate_managed_path(link_path)
         if not ok_l:
-            raise RuntimeError(f"symlink path violates headless-update policy: {link_path} ({reason_l})")
+            raise RuntimeError(f"symlink path violates os-upgrade policy: {link_path} ({reason_l})")
         ok_t, reason_t = updater.validate_managed_path(target)
         if not ok_t:
-            raise RuntimeError(f"symlink target violates headless-update policy: {target} ({reason_t})")
+            raise RuntimeError(f"symlink target violates os-upgrade policy: {target} ({reason_t})")
         if link_path in files_map:
             raise RuntimeError(f"symlink path collides with regular file: {link_path}")
         if target not in files_map:
@@ -256,6 +268,7 @@ def build_system_bundle(
         "files": manifest_entries,
         "default_enabled_services": list(default_enabled_services),
         "live_restart_services": list(live_restart_services),
+        "renamed_services": dict(renamed_services),
     }
 
     manifest_bytes = (json.dumps(manifest, indent=2, sort_keys=False) + "\n").encode("utf-8")

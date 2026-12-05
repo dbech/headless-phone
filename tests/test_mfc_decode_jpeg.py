@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Unit tests for headless-mfc-decode.py and headless-jpeg.py (cross-platform, no hardware required)."""
+"""Unit tests for mfc-decode and hw-jpeg (cross-platform, no hardware required)."""
 
 from __future__ import annotations
 
+import importlib.machinery
 import importlib.util
 import pathlib
 import struct
@@ -11,12 +12,13 @@ import unittest
 
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
-DEC_PATH = REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / "bin" / "headless-mfc-decode.py"
-JPG_PATH = REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / "bin" / "headless-jpeg.py"
+DEC_PATH = REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / "bin" / "mfc-decode"
+JPG_PATH = REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / "bin" / "hw-jpeg"
 
 
 def _load(name: str, path: pathlib.Path):
-    spec = importlib.util.spec_from_file_location(name, path)
+    loader = importlib.machinery.SourceFileLoader(name, str(path))
+    spec = importlib.util.spec_from_file_location(name, path, loader=loader)
     assert spec and spec.loader
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)

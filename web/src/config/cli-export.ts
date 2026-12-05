@@ -110,7 +110,7 @@ export function buildFlashPyNodeYaml(cfg: HeadlessConfig, options?: { maskSecret
   const { start, stop } = resolveChargeThresholds(cfg);
   if (start !== DEFAULT_CHARGE_START || stop !== DEFAULT_CHARGE_STOP) {
     extraRuncmd.push(
-      `printf 'CHARGE_START=${start}\\nCHARGE_STOP=${stop}\\n' > /etc/headless-phone/charge-limit.conf && systemctl restart headless-charge-limit.service`
+      `printf 'CHARGE_START=${start}\\nCHARGE_STOP=${stop}\\n' > /etc/headless-phone/charge-limit.conf && (systemctl restart charge-limit.service 2>/dev/null || systemctl restart headless-charge-limit.service)`
     );
   }
   if (extraRuncmd.length > 0) {

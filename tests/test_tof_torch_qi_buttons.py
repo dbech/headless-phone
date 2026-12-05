@@ -1,3 +1,4 @@
+import importlib.machinery
 import importlib.util
 import pathlib
 import sys
@@ -10,7 +11,8 @@ BIN_DIR = REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / "bin"
 
 def _load(name: str, filename: str):
     path = BIN_DIR / filename
-    spec = importlib.util.spec_from_file_location(name, path)
+    loader = importlib.machinery.SourceFileLoader(name, str(path))
+    spec = importlib.util.spec_from_file_location(name, path, loader=loader)
     assert spec and spec.loader
     mod = importlib.util.module_from_spec(spec)
     sys.modules[name] = mod
@@ -18,10 +20,10 @@ def _load(name: str, filename: str):
     return mod
 
 
-tof = _load("headless_tof", "headless-tof.py")
-torch = _load("headless_torch", "headless-torch.py")
-qi = _load("headless_wireless_power", "headless-wireless-power.py")
-buttons = _load("headless_buttons", "headless-buttons.py")
+tof = _load("headless_tof", "tof-range")
+torch = _load("headless_torch", "flashlight")
+qi = _load("headless_wireless_power", "wireless-power")
+buttons = _load("headless_buttons", "hw-buttons")
 
 
 class TestToF(unittest.TestCase):
@@ -91,6 +93,33 @@ class TestTorch(unittest.TestCase):
                 torch._validate_duration(bad)
         self.assertFalse(torch._is_torch_holder_process(0, None))
         self.assertFalse(torch._is_torch_holder_process(-1, None))
+
+    def test_holder_process_matches_new_and_legacy_names_with_starttime_guard(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            fake_cmdline = pathlib.Path(td) / "cmdline"
+            orig_path_cls = torch.pathlib.Path
+
+            def _fake_path(arg):
+                if str(arg) == "/proc/4242/cmdline":
+                    return fake_cmdline
+                return orig_path_cls(arg)
+
+            with mock.patch.object(torch.pathlib, "Path", side_effect=_fake_path):
+                with mock.patch.object(torch, "_read_proc_starttime", return_value="12345"):
+                    fake_cmdline.write_bytes(b"/usr/bin/python3\x00/usr/local/bin/flashlight\x00on\x00--daemon\x00")
+                    self.assertTrue(torch._is_torch_holder_process(4242, "12345"))
+                    # Start-time mismatch must still reject PID reuse
+                    self.assertFalse(torch._is_torch_holder_process(4242, "99999"))
+
+                    # Pre-upgrade legacy holder process must also be recognized
+                    fake_cmdline.write_bytes(b"/usr/bin/python3\x00/usr/local/bin/headless-torch.py\x00on\x00--daemon\x00")
+                    self.assertTrue(torch._is_torch_holder_process(4242, "12345"))
+
+                    # Unrelated process must be rejected
+                    fake_cmdline.write_bytes(b"/usr/bin/python3\x00/usr/local/bin/other-tool\x00")
+                    self.assertFalse(torch._is_torch_holder_process(4242, "12345"))
 
     def test_timed_out_holder_preserves_pidfile(self) -> None:
         from unittest import mock

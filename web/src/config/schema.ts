@@ -120,6 +120,25 @@ const CIDR4_RE = /^(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d
 const CAMERA_TOKEN_RE = /^(?:wide|ultrawide|telephoto|tele|rear|front|0|1|0\.2|0\.3|0\.4)$/;
 const PINNED_REF_RE = /^(?:v[0-9A-Za-z._-]{1,63}|[0-9a-f]{40})$/;
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
+const COMMIT_SHA_RE = /^[0-9a-f]{40}$/;
+
+export type ExpectedFrigateCliLayout = "descriptive" | "legacy" | null;
+
+/**
+ * Infer expected on-device CLI naming layout from a release tag:
+ *   - v0.2.x -> legacy (`headless-tpu.py`, `headless-mfc-encode.py`, `headless-camera.py`)
+ *   - v0.3.0+ -> descriptive (`tpu-ctl`, `mfc-encode`, `camera-ctl`)
+ * Returns null for commit SHAs or tags earlier than v0.2.0.
+ */
+export function expectedFrigateCliLayoutForRef(ref: string): ExpectedFrigateCliLayout {
+  const m = /^v(\d+)\.(\d+)(?:\.(\d+))?(?:[-+].*)?$/.exec(ref.trim());
+  if (!m) return null;
+  const major = Number.parseInt(m[1]!, 10);
+  const minor = Number.parseInt(m[2]!, 10);
+  if (major === 0 && minor < 2) return null;
+  if (major === 0 && minor === 2) return "legacy";
+  return "descriptive";
+}
 
 export interface ConfigValidationResult {
   valid: boolean;
@@ -131,7 +150,12 @@ export interface ConfigValidationResult {
 
 export function validateHeadlessConfig(
   cfg: HeadlessConfig,
-  options?: { allowedCameraIds?: string[]; frigateSupported?: boolean }
+  options?: {
+    allowedCameraIds?: string[];
+    frigateSupported?: boolean;
+    selectedReleaseTag?: string | null;
+    rootfsCliLayout?: "descriptive" | "legacy" | "mixed" | "none";
+  }
 ): ConfigValidationResult {
   const errors: string[] = [];
   const warnings: string[] = [];
@@ -234,7 +258,7 @@ export function validateHeadlessConfig(
     }
   }
 
-  // Charge limit thresholds (matches headless-charge-limit.sh: 20 <= start < stop <= 100)
+  // Charge limit thresholds (matches charge-limit: 20 <= start < stop <= 100)
   const { start, stop } = resolveChargeThresholds(cfg);
   if (!Number.isInteger(start) || !Number.isInteger(stop)) {
     errors.push("Battery charge start/stop levels must be whole integers.");
@@ -245,11 +269,41 @@ export function validateHeadlessConfig(
   if (cfg.frigate.enabled) {
     if (options?.frigateSupported === false) {
       errors.push(
-        "The selected release/rootfs does not include headless-tpu.py, headless-mfc-encode.py, and Docker Compose required by the Frigate NVR example."
+        "The selected release/rootfs does not include tpu-ctl, mfc-encode, and Docker Compose required by the Frigate NVR example."
       );
     }
-    if (!PINNED_REF_RE.test(cfg.frigate.pinnedRef.trim())) {
+    const pinnedRef = cfg.frigate.pinnedRef.trim();
+    if (!PINNED_REF_RE.test(pinnedRef)) {
       errors.push("Frigate example bootstrap requires a pinned release tag or 40-char commit SHA.");
+    } else {
+      const pinLayout = expectedFrigateCliLayoutForRef(pinnedRef);
+      const imageLayout =
+        options?.rootfsCliLayout ??
+        (options?.selectedReleaseTag ? expectedFrigateCliLayoutForRef(options.selectedReleaseTag) : null);
+      if (options?.rootfsCliLayout === "mixed") {
+        errors.push(
+          "Selected rootfs image mixes legacy headless-*.py tools and renamed CLI tools; use a single clean release image."
+        );
+      } else if (
+        pinLayout &&
+        imageLayout &&
+        (imageLayout === "legacy" || imageLayout === "descriptive") &&
+        pinLayout !== imageLayout
+      ) {
+        const pinDesc =
+          pinLayout === "legacy"
+            ? "legacy v0.2.x CLIs (headless-tpu.py, headless-mfc-encode.py, headless-camera.py)"
+            : "v0.3.0+ descriptive CLIs (tpu-ctl, mfc-encode, camera-ctl)";
+        const imgDesc =
+          imageLayout === "legacy" ? "legacy v0.2.x rootfs image" : "v0.3.0+ renamed rootfs image";
+        errors.push(
+          `Pinned Frigate archive '${pinnedRef}' expects ${pinDesc}, which is incompatible with the selected ${imgDesc}. Pin a tag or commit matching the selected rootfs release.`
+        );
+      } else if (COMMIT_SHA_RE.test(pinnedRef)) {
+        warnings.push(
+          "Frigate pin is a raw commit SHA: ensure its examples/frigate/setup.sh matches the selected rootfs image's CLI era (v0.2.x headless-*.py vs v0.3.0+ tpu-ctl/mfc-encode/camera-ctl)."
+        );
+      }
     }
     if (!SHA256_HEX_RE.test(cfg.frigate.pinnedArchiveSha256.trim())) {
       errors.push("Frigate example bootstrap requires a verified SHA-256 digest for the pinned repository archive.");
@@ -269,7 +323,7 @@ export function validateHeadlessConfig(
       }
       if (options?.allowedCameraIds && !options.allowedCameraIds.includes(cfg.frigate.cameras)) {
         warnings.push(
-          `Custom camera combination '${cfg.frigate.cameras}' is outside the curated presets for this device; verify sensor IDs with 'headless-camera.py list-cameras'.`
+          `Custom camera combination '${cfg.frigate.cameras}' is outside the curated presets for this device; verify sensor IDs with 'camera-ctl list-cameras'.`
         );
       }
     }

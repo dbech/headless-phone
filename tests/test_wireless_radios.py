@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Unit tests for headless-bt.py, headless-nfc.py, and headless-uwb.py (cross-platform)."""
+"""Unit tests for bt-ctl, nfc-ctl, and uwb-ctl (cross-platform)."""
 
 from __future__ import annotations
 
+import importlib.machinery
 import importlib.util
 import pathlib
 import struct
@@ -10,13 +11,14 @@ import unittest
 
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
-BT_PATH = REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / "bin" / "headless-bt.py"
-NFC_PATH = REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / "bin" / "headless-nfc.py"
-UWB_PATH = REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / "bin" / "headless-uwb.py"
+BT_PATH = REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / "bin" / "bt-ctl"
+NFC_PATH = REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / "bin" / "nfc-ctl"
+UWB_PATH = REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / "bin" / "uwb-ctl"
 
 
 def _load(name: str, path: pathlib.Path):
-    spec = importlib.util.spec_from_file_location(name, path)
+    loader = importlib.machinery.SourceFileLoader(name, str(path))
+    spec = importlib.util.spec_from_file_location(name, path, loader=loader)
     assert spec and spec.loader
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)

@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Unit tests for rootfs/overlay/usr/local/bin/headless-camera.py."""
+"""Unit tests for rootfs/overlay/usr/local/bin/camera-ctl."""
 
 from __future__ import annotations
 
+import importlib.machinery
 import importlib.util
 import os
 import pathlib
@@ -15,9 +16,10 @@ import zipfile
 from unittest import mock
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
-SCRIPT_PATH = REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / "bin" / "headless-camera.py"
+SCRIPT_PATH = REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / "bin" / "camera-ctl"
 
-_spec = importlib.util.spec_from_file_location("headless_camera", SCRIPT_PATH)
+_loader = importlib.machinery.SourceFileLoader("headless_camera", str(SCRIPT_PATH))
+_spec = importlib.util.spec_from_file_location("headless_camera", SCRIPT_PATH, loader=_loader)
 assert _spec and _spec.loader
 cam = importlib.util.module_from_spec(_spec)
 sys.modules[_spec.name] = cam

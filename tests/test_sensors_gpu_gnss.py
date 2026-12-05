@@ -1,3 +1,4 @@
+import importlib.machinery
 import importlib.util
 import pathlib
 import sys
@@ -10,7 +11,8 @@ LIB_DIR = REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / "lib"
 
 
 def _load(name: str, path: pathlib.Path):
-    spec = importlib.util.spec_from_file_location(name, path)
+    loader = importlib.machinery.SourceFileLoader(name, str(path))
+    spec = importlib.util.spec_from_file_location(name, path, loader=loader)
     assert spec and spec.loader
     mod = importlib.util.module_from_spec(spec)
     sys.modules[name] = mod
@@ -19,10 +21,10 @@ def _load(name: str, path: pathlib.Path):
 
 
 bionic = _load("headless_bionic_mod", LIB_DIR / "headless_bionic.py")
-sensors = _load("headless_sensors", BIN_DIR / "headless-sensors.py")
-gpu = _load("headless_gpu", BIN_DIR / "headless-gpu.py")
-gnss = _load("headless_gnss", BIN_DIR / "headless-gnss.py")
-hw_status = _load("headless_hw_status", BIN_DIR / "headless-hw-status.py")
+sensors = _load("headless_sensors", BIN_DIR / "sensors-ctl")
+gpu = _load("headless_gpu", BIN_DIR / "gpu-ctl")
+gnss = _load("headless_gnss", BIN_DIR / "gnss-ctl")
+hw_status = _load("headless_hw_status", BIN_DIR / "hw-status")
 
 
 class TestHwStatus(unittest.TestCase):

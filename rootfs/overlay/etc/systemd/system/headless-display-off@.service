@@ -1,8 +1,0 @@
-[Unit]
-Description=Power off bootloader splash display panel on /dev/dri/%i via DRM KMS
-After=dev-dri-%i.device
-
-[Service]
-Type=oneshot
-TimeoutStartSec=30
-ExecStart=/usr/bin/python3 /usr/local/sbin/headless-display-off.py --card /dev/dri/%i
