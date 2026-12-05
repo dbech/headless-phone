@@ -1,0 +1,1038 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 2cbbccd..4dff47c 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1,4 +1,5 @@
+ # SPDX-License-Identifier: Apache-2.0
++# Modified 2026 by headless-phone contributors for Google Tensor / Pixel hardware telemetry.
+ #
+ # CMake configuration for btop
+ #
+@@ -76,8 +77,9 @@ elseif(CMAKE_SYSTEM_NAME STREQUAL "NetBSD")
+   target_sources(libbtop PRIVATE src/netbsd/btop_collect.cpp)
+ elseif(LINUX)
+   target_sources(libbtop PRIVATE src/linux/btop_collect.cpp)
+-  if(BTOP_GPU)
++  if(BTOP_GPU AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|i.86)$")
+     add_subdirectory(src/linux/intel_gpu_top)
++    target_compile_definitions(libbtop PUBLIC INTEL_GPU_SUPPORT)
+   endif()
+ else()
+   message(FATAL_ERROR "${CMAKE_SYSTEM_NAME} is not supported")
+diff --git a/Makefile b/Makefile
+index d08b59a..9642801 100644
+--- a/Makefile
++++ b/Makefile
+@@ -1,4 +1,5 @@
+ #* Btop++ makefile
++#* Modified 2026 by headless-phone contributors for Google Tensor / Pixel hardware telemetry.
+ 
+ MAKEFILE_VERSION = 1.6
+ 
+@@ -99,6 +100,16 @@ ifeq ($(PLATFORM_LC)$(ARCH),linuxx86_64)
+ 		INTEL_GPU_SUPPORT := true
+ 	endif
+ endif
++ifeq ($(PLATFORM_LC)$(ARCH),linuxaarch64)
++	ifneq ($(STATIC),true)
++		GPU_SUPPORT := true
++	endif
++endif
++ifeq ($(PLATFORM_LC)$(ARCH),linuxarm64)
++	ifneq ($(STATIC),true)
++		GPU_SUPPORT := true
++	endif
++endif
+ ifeq ($(PLATFORM_LC)$(ARCH),macosarm64)
+ 	GPU_SUPPORT := true
+ endif
+@@ -108,6 +119,9 @@ endif
+ 
+ ifeq ($(GPU_SUPPORT),true)
+ 	override ADDFLAGS += -DGPU_SUPPORT
++	ifeq ($(INTEL_GPU_SUPPORT),true)
++		override ADDFLAGS += -DINTEL_GPU_SUPPORT
++	endif
+ 	ifeq ($(PLATFORM_LC),linux)
+ 		override LDFLAGS += -ldl
+ 	endif
+diff --git a/src/btop.cpp b/src/btop.cpp
+index 01e20d9..23e762f 100644
+--- a/src/btop.cpp
++++ b/src/btop.cpp
+@@ -1,4 +1,5 @@
+ /* Copyright 2021 Aristocratos (jakob@qvantnet.com)
++   Modified 2026 by headless-phone contributors for Google Tensor / Pixel hardware telemetry.
+ 
+    Licensed under the Apache License, Version 2.0 (the "License");
+    you may not use this file except in compliance with the License.
+@@ -212,26 +213,40 @@ void clean_quit(int sig) {
+ 	if (Global::quitting) return;
+ 	Global::quitting = true;
+ 	Runner::stop();
++	bool runner_joined = true;
+ 	if (Global::_runner_started) {
+ 	#if defined __APPLE__ || defined __OpenBSD__ || defined __NetBSD__
+ 		if (pthread_join(Runner::runner_id, nullptr) != 0) {
++			runner_joined = false;
+ 			Logger::warning("Failed to join _runner thread on exit!");
+ 		}
+ 	#else
+-		constexpr struct timespec ts { .tv_sec = 5, .tv_nsec = 0 };
+-		if (pthread_timedjoin_np(Runner::runner_id, nullptr, &ts) != 0) {
++		struct timespec ts {};
++		if (clock_gettime(CLOCK_REALTIME, &ts) == 0) {
++			ts.tv_sec += 5;
++			if (pthread_timedjoin_np(Runner::runner_id, nullptr, &ts) != 0) {
++				runner_joined = false;
++				Logger::warning("Failed to join _runner thread on exit!");
++			}
++		} else if (pthread_join(Runner::runner_id, nullptr) != 0) {
++			runner_joined = false;
+ 			Logger::warning("Failed to join _runner thread on exit!");
+ 		}
+ 	#endif
+ 	}
+ 
+ #ifdef GPU_SUPPORT
+-	Gpu::Nvml::shutdown();
+-	Gpu::Rsmi::shutdown();
+-	Gpu::Asysfs::shutdown();
+-	#ifdef __APPLE__
+-	Gpu::AppleSilicon::shutdown();
+-	#endif
++	if (runner_joined) {
++		Gpu::Nvml::shutdown();
++		Gpu::Rsmi::shutdown();
++		Gpu::Asysfs::shutdown();
++		#ifdef __linux__
++		Gpu::Pixel::shutdown();
++		#endif
++		#ifdef __APPLE__
++		Gpu::AppleSilicon::shutdown();
++		#endif
++	}
+ #endif
+ 
+ 
+diff --git a/src/btop_config.cpp b/src/btop_config.cpp
+index 3f0b0b0..c07cb2b 100644
+--- a/src/btop_config.cpp
++++ b/src/btop_config.cpp
+@@ -1,4 +1,5 @@
+ /* Copyright 2021 Aristocratos (jakob@qvantnet.com)
++   Modified 2026 by headless-phone contributors for Google Tensor / Pixel hardware telemetry.
+ 
+    Licensed under the Apache License, Version 2.0 (the "License");
+    you may not use this file except in compliance with the License.
+@@ -260,7 +261,7 @@ namespace Config {
+ 		{"rsmi_measure_pcie_speeds",
+ 								"#* Measure PCIe throughput on AMD cards, may impact performance on certain cards."},
+ 		{"gpu_mirror_graph",	"#* Horizontally mirror the GPU graph."},
+-		{"shown_gpus",			"#* Set which GPU vendors to show. Available values are \"nvidia amd intel apple\""},
++		{"shown_gpus",			"#* Set which GPU vendors to show. Available values are \"nvidia amd intel apple pixel\""},
+ 		{"custom_gpu_name0",	"#* Custom gpu0 model name, empty string to disable."},
+ 		{"custom_gpu_name1",	"#* Custom gpu1 model name, empty string to disable."},
+ 		{"custom_gpu_name2",	"#* Custom gpu2 model name, empty string to disable."},
+@@ -309,7 +310,7 @@ namespace Config {
+ 		{"custom_gpu_name4", ""},
+ 		{"custom_gpu_name5", ""},
+ 		{"show_gpu_info", "Auto"},
+-		{"shown_gpus", "nvidia amd intel apple"}
++		{"shown_gpus", "nvidia amd intel apple pixel"}
+ 	#endif
+ 	};
+ 	std::unordered_map<std::string_view, string> stringsTmp;
+@@ -779,8 +780,14 @@ namespace Config {
+ 			valid_names.reserve(descriptions.size());
+ 			for (const auto &n : descriptions)
+ 				valid_names.push_back(n[0]);
+-			if (string v_string; cread.peek() != '#' or (getline(cread, v_string, '\n') and not v_string.contains(Global::Version)))
++			bool is_pre_pixel_config = true;
++			if (cread.peek() != '#') {
+ 				write_new = true;
++			}
++			else if (string v_string; getline(cread, v_string, '\n')) {
++				if (v_string.contains("headless-pixel")) is_pre_pixel_config = false;
++				if (not v_string.contains(Global::Version) or is_pre_pixel_config) write_new = true;
++			}
+ 			while (not cread.eof()) {
+ 				cread >> std::ws;
+ 				if (cread.peek() == '#') {
+@@ -829,6 +836,15 @@ namespace Config {
+ 				cread.ignore(SSmax, '\n');
+ 			}
+ 
++		#ifdef GPU_SUPPORT
++			if (is_pre_pixel_config) {
++				auto& sg = strings.at("shown_gpus");
++				if (sg == "nvidia amd intel apple" or sg == "nvidia amd intel") {
++					sg = "nvidia amd intel apple pixel";
++					write_new = true;
++				}
++			}
++		#endif
+ 			if (not load_warnings.empty()) write_new = true;
+ 		}
+ 	}
+@@ -876,7 +892,7 @@ namespace Config {
+ 
+ 	auto current_config() -> std::string {
+ 		auto buffer = std::string {};
+-		fmt::format_to(std::back_inserter(buffer), "#? Config file for btop v.{}\n", Global::Version);
++		fmt::format_to(std::back_inserter(buffer), "#? Config file for btop v.{} (headless-pixel)\n", Global::Version);
+ 
+ 		for (const auto& [name, description] : descriptions) {
+ 			// Write a description comment if available.
+diff --git a/src/btop_draw.cpp b/src/btop_draw.cpp
+index 1c3b1bc..53d1bc1 100644
+--- a/src/btop_draw.cpp
++++ b/src/btop_draw.cpp
+@@ -1,4 +1,5 @@
+ /* Copyright 2021 Aristocratos (jakob@qvantnet.com)
++   Modified 2026 by headless-phone contributors for Google Tensor / Pixel hardware telemetry.
+ 
+    Licensed under the Apache License, Version 2.0 (the "License");
+    you may not use this file except in compliance with the License.
+@@ -768,24 +769,29 @@ namespace Cpu {
+ 			static long old_seconds{};  // defaults to = 0
+ 			static float old_watts{};	// defaults to = 0
+ 			static string old_status;
++			static string old_extra;
+ 			static Draw::Meter bat_meter {10, "cpu", true};
+ 			static const std::unordered_map<string, string> bat_symbols = {
+ 				{"charging", "▲"},
+ 				{"discharging", "▼"},
+ 				{"full", "■"},
++				{"ac", "■"},
+ 				{"unknown", "○"}
+ 			};
+ 
+ 			const auto& [percent, watts, seconds, status] = current_bat;
+ 
+-			if (redraw or percent != old_percent or (watts != old_watts and Config::getB("show_battery_watts")) or seconds != old_seconds or status != old_status) {
++			if (redraw or percent != old_percent or ((watts != old_watts or bat_extra_label != old_extra) and Config::getB("show_battery_watts")) or seconds != old_seconds or status != old_status) {
+ 				old_percent = percent;
+ 				old_watts = watts;
+ 				old_seconds = seconds;
+ 				old_status = status;
++				old_extra = bat_extra_label;
+ 				const string str_time = (seconds > 0 ? sec_to_dhms(seconds, false, true) : "");
+ 				const string str_percent = to_string(percent) + '%';
+-				const string str_watts = (watts != -1 and Config::getB("show_battery_watts") ? fmt::format("{:.2f}", watts) + 'W' : "");
++				const string str_watts = (status == "ac" and not bat_extra_label.empty() and Config::getB("show_battery_watts") and watts >= 0.0f and watts < 0.15f)
++					? bat_extra_label
++					: (watts != -1 and Config::getB("show_battery_watts") ? fmt::format("{:.2f}", watts) + 'W' : "");
+ 				const auto& bat_symbol = bat_symbols.at((bat_symbols.contains(status) ? status : "unknown"));
+ 				const int current_len = (Term::width >= 100 ? 11 : 0) + str_time.size() + str_percent.size() + str_watts.size() + to_string(Config::getI("update_ms")).size();
+ 				const int current_pos = Term::width - current_len - 17;
+@@ -824,9 +830,10 @@ namespace Cpu {
+ 								continue;
+ 							}
+ 							if (Gpu::count - (gpu_auto ? Gpu::shown : 0) > 1) {
+-								auto i_str = to_string(i);
+-								out += Mv::l(max(0, graph_width-1)) + Mv::u(graph_height/2) + (graph_width > 5 ? "GPU" : "") + i_str
+-									+ Mv::d(graph_height/2) + Mv::r(max(0, (int)(graph_width - 1 - (graph_width > 5)*3 - i_str.size())));
++								const bool is_tpu = (i < Gpu::gpu_names.size() and Gpu::gpu_names[i].contains("TPU"));
++								const string lbl = is_tpu ? (graph_width > 5 ? "TPU" : "T") : ((graph_width > 5 ? "GPU" : "") + to_string(i));
++								out += Mv::l(max(0, graph_width-1)) + Mv::u(graph_height/2) + lbl
++									+ Mv::d(graph_height/2) + Mv::r(max(0, (int)(graph_width - 1 - lbl.size())));
+ 							}
+ 
+ 							if (++gpu_drawn < Gpu::count - (gpu_auto ? Gpu::shown : 0))
+@@ -884,12 +891,16 @@ namespace Cpu {
+ 			}
+ 
+ 			if (show_watts) {
+-				const auto clamped_watts = clamp(cpu.usage_watts, 0.0f, 999.0f);
+-				string cwatts = fmt::format(" {:>4.{}f}", clamped_watts, clamped_watts < 9.995f ? 2 : clamped_watts < 99.95f ? 1 : 0);
+-				string cwatts_post = "W";
++				if (cpu.usage_watts >= 0.0f and std::isfinite(cpu.usage_watts)) {
++					const auto clamped_watts = clamp(cpu.usage_watts, 0.0f, 999.0f);
++					string cwatts = fmt::format(" {:>4.{}f}", clamped_watts, clamped_watts < 9.995f ? 2 : clamped_watts < 99.95f ? 1 : 0);
++					string cwatts_post = "W";
+ 
+-				max_observed_pwr = max(max_observed_pwr, clamped_watts);
+-				out += Theme::g("cached").at(clamp(clamped_watts / max_observed_pwr * 100.0f, 0.0f, 100.0f)) + cwatts + Theme::c("main_fg") + cwatts_post;
++					max_observed_pwr = max(max_observed_pwr, clamped_watts);
++					out += Theme::g("cached").at(clamp(clamped_watts / max_observed_pwr * 100.0f, 0.0f, 100.0f)) + cwatts + Theme::c("main_fg") + cwatts_post;
++				} else {
++					out += Theme::c("inactive_fg") + "   --W" + Theme::c("main_fg");
++				}
+ 			}
+ 
+ 				out += Theme::c("div_line") + Symbols::v_line;
+@@ -969,7 +980,23 @@ namespace Cpu {
+ 			}
+ 
+ 			int len = load_avg_pre.size() + load_avg.size();
+-			out += Mv::to(b_y + cy, b_x + 1) + string(max(b_width - len - 2, 0), ' ') + Theme::c("main_fg") + Fx::b + load_avg_pre + Fx::ub + load_avg;
++			int avail = max(b_width - len - 2, 0);
++			string soc_str;
++			if (cpu.soc_watts >= 0.0f) {
++				const string soc_full = (cpu.ddr_watts >= 0.0f)
++					? fmt::format("SoC: {:.2f}W (DDR {:.2f}W)", cpu.soc_watts, cpu.ddr_watts)
++					: fmt::format("SoC: {:.2f}W", cpu.soc_watts);
++				const string soc_short = fmt::format("SoC: {:.2f}W", cpu.soc_watts);
++				if (avail >= static_cast<int>(soc_full.size()) + 2) soc_str = soc_full;
++				else if (avail >= static_cast<int>(soc_short.size()) + 2) soc_str = soc_short;
++			}
++			if (not soc_str.empty()) {
++				const int soc_grad = static_cast<int>(clamp(std::isfinite(cpu.soc_watts) ? cpu.soc_watts * 10.0f : 0.0f, 0.0f, 100.0f));
++				out += Mv::to(b_y + cy, b_x + 1) + Theme::c("main_fg") + Fx::b + soc_str.substr(0, 4) + Fx::ub + Theme::g("cached").at(soc_grad) + soc_str.substr(4)
++					+ string(avail - static_cast<int>(soc_str.size()), ' ') + Theme::c("main_fg") + Fx::b + load_avg_pre + Fx::ub + load_avg;
++			} else {
++				out += Mv::to(b_y + cy, b_x + 1) + string(avail, ' ') + Theme::c("main_fg") + Fx::b + load_avg_pre + Fx::ub + load_avg;
++			}
+ 		}
+ 
+ 	#ifdef GPU_SUPPORT
+@@ -978,8 +1005,9 @@ namespace Cpu {
+ 			for (unsigned long i = 0; i < gpus.size(); ++i) {
+ 				if (gpu_auto and v_contains(Gpu::shown_panels, i))
+ 					continue;
+-				out += Mv::to(b_y + ++cy, b_x + 1) + Theme::c("main_fg") + Fx::b + "GPU";
+-				if (gpus.size() > 1) out += rjust(to_string(i), 1 + (gpus.size() > 9));
++				const bool is_tpu = (i < Gpu::gpu_names.size() and Gpu::gpu_names[i].contains("TPU"));
++				out += Mv::to(b_y + ++cy, b_x + 1) + Theme::c("main_fg") + Fx::b + (is_tpu ? "TPU" : "GPU");
++				if (gpus.size() > 1) out += is_tpu ? string(1 + (gpus.size() > 9), ' ') : rjust(to_string(i), 1 + (gpus.size() > 9));
+ 				if (gpus[i].supported_functions.gpu_utilization) {
+ 					out += ' ';
+ 					if (b_columns > 1) {
+@@ -1011,8 +1039,12 @@ namespace Cpu {
+ 					out += rjust(to_string(temp), 3) + Theme::c("main_fg") + unit;
+ 				}
+ 				if (gpus[i].supported_functions.pwr_usage) {
+-					out += ' ' + Theme::g("cached").at(clamp(safeVal(gpus[i].gpu_percent, "gpu-pwr-totals"s).back(), 0ll, 100ll))
+-						+ fmt::format("{:>4.{}f}", gpus[i].pwr_usage / 1000.0, gpus[i].pwr_usage < 10'000 ? 2 : gpus[i].pwr_usage < 100'000 ? 1 : 0) + Theme::c("main_fg") + 'W';
++					if (gpus[i].pwr_usage >= 0) {
++						out += ' ' + Theme::g("cached").at(clamp(safeVal(gpus[i].gpu_percent, "gpu-pwr-totals"s).back(), 0ll, 100ll))
++							+ fmt::format("{:>4.{}f}", gpus[i].pwr_usage / 1000.0, gpus[i].pwr_usage < 10'000 ? 2 : gpus[i].pwr_usage < 100'000 ? 1 : 0) + Theme::c("main_fg") + 'W';
++					} else {
++						out += ' ' + Theme::c("inactive_fg") + "  --W" + Theme::c("main_fg");
++					}
+ 				}
+ 
+ 				if (cy > b_height - 1) break;
+@@ -1109,6 +1141,7 @@ namespace Gpu {
+ 
+ 
+ 		//* General GPU info
++		const bool is_tpu_panel = (index < shown_panels.size() and static_cast<size_t>(shown_panels[index]) < gpu_names.size() and gpu_names[shown_panels[index]].contains("TPU"));
+ 		int rows_used = 1;
+ 		//? Gpu graph, meter & clock speed
+ 		if (gpu.supported_functions.gpu_utilization) {
+@@ -1116,7 +1149,7 @@ namespace Gpu {
+ 			if (not single_graph)
+ 				out += Mv::to(y + rows_used + graph_up_height, x + 1) + graph_lower(safeVal(gpu.gpu_percent, "gpu-totals"s), (data_same or redraw[index]));
+ 
+-			out += Mv::to(b_y + rows_used, b_x + 1) + Theme::c("main_fg") + Fx::b + "GPU " + gpu_meter(safeVal(gpu.gpu_percent, "gpu-totals"s).back())
++			out += Mv::to(b_y + rows_used, b_x + 1) + Theme::c("main_fg") + Fx::b + (is_tpu_panel ? "TPU " : "GPU ") + gpu_meter(safeVal(gpu.gpu_percent, "gpu-totals"s).back())
+ 				+ Theme::g("cpu").at(clamp(safeVal(gpu.gpu_percent, "gpu-totals"s).back(), 0ll, 100ll)) + rjust(to_string(safeVal(gpu.gpu_percent, "gpu-totals"s).back()), 5) + Theme::c("main_fg") + '%';
+ 
+ 			//? Temperature graph, I assume the device supports utilization if it supports temperature
+@@ -1138,9 +1171,13 @@ namespace Gpu {
+ 
+ 		//? Power usage meter, power state
+ 		if (gpu.supported_functions.pwr_usage) {
+-			out += Mv::to(b_y + rows_used, b_x + 1) + Theme::c("main_fg") + Fx::b + "PWR " + pwr_meter(safeVal(gpu.gpu_percent, "gpu-pwr-totals"s).back())
+-				+ Theme::g("cached").at(clamp(safeVal(gpu.gpu_percent, "gpu-pwr-totals"s).back(), 0ll, 100ll))
+-				+ fmt::format("{:>5.{}f}", gpu.pwr_usage / 1000.0, gpu.pwr_usage < 10'000 ? 2 : gpu.pwr_usage < 100'000 ? 1 : 0) + Theme::c("main_fg") + 'W';
++			out += Mv::to(b_y + rows_used, b_x + 1) + Theme::c("main_fg") + Fx::b + "PWR " + pwr_meter(gpu.pwr_usage >= 0 ? safeVal(gpu.gpu_percent, "gpu-pwr-totals"s).back() : 0ll);
++			if (gpu.pwr_usage >= 0) {
++				out += Theme::g("cached").at(clamp(safeVal(gpu.gpu_percent, "gpu-pwr-totals"s).back(), 0ll, 100ll))
++					+ fmt::format("{:>5.{}f}", gpu.pwr_usage / 1000.0, gpu.pwr_usage < 10'000 ? 2 : gpu.pwr_usage < 100'000 ? 1 : 0) + Theme::c("main_fg") + 'W';
++			} else {
++				out += Theme::c("inactive_fg") + "   --W" + Theme::c("main_fg");
++			}
+ 			if (gpu.supported_functions.pwr_state and gpu.pwr_state != 32) // NVML_PSTATE_UNKNOWN; unsupported or non-nvidia card
+ 				out += std::string(" P-state: ") + (gpu.pwr_state > 9 ? "" : " ") + 'P' + Theme::g("cached").at(clamp(gpu.pwr_state, 0ll, 100ll)) + to_string(gpu.pwr_state);
+ 			rows_used++;
+@@ -1189,7 +1226,7 @@ namespace Gpu {
+ 				out += Theme::c("main_fg") + Mv::r(1);
+ 				if (gpu.supported_functions.mem_total)
+ 					out += "VRAM total:" + rjust(floating_humanizer(gpu.mem_total), b_width/(1 + gpu.supported_functions.mem_clock)-14);
+-				else out += "VRAM usage:" + rjust(floating_humanizer(gpu.mem_used), b_width/(1 + gpu.supported_functions.mem_clock)-14);
++				else out += (is_tpu_panel ? "Mem usage: " : "VRAM usage:") + rjust(floating_humanizer(gpu.mem_used), b_width/(1 + gpu.supported_functions.mem_clock)-14);
+ 
+ 				if (gpu.supported_functions.mem_clock)
+ 					out += "   VRAM clock:" + rjust(to_string(gpu.mem_clock_speed) + " MHz", b_width/2-13);
+diff --git a/src/btop_menu.cpp b/src/btop_menu.cpp
+index bcb64bf..d24be6b 100644
+--- a/src/btop_menu.cpp
++++ b/src/btop_menu.cpp
+@@ -1,4 +1,5 @@
+ /* Copyright 2021 Aristocratos (jakob@qvantnet.com)
++   Modified 2026 by headless-phone contributors for Google Tensor / Pixel hardware telemetry.
+ 
+    Licensed under the Apache License, Version 2.0 (the "License");
+    you may not use this file except in compliance with the License.
+@@ -603,7 +604,7 @@ namespace Menu {
+ 				"",
+ 				"Available values are",
+ 				"\"nvidia\", \"amd\", \"intel\",",
+-				"and \"apple\".",
++				"\"apple\", and \"pixel\".",
+ 				"Separate values with whitespace.",
+ 				"",
+ 				"A restart is required to apply changes."},
+diff --git a/src/btop_shared.cpp b/src/btop_shared.cpp
+index 5549016..6a6f935 100644
+--- a/src/btop_shared.cpp
++++ b/src/btop_shared.cpp
+@@ -1,4 +1,5 @@
+ /* Copyright 2021 Aristocratos (jakob@qvantnet.com)
++   Modified 2026 by headless-phone contributors for Google Tensor / Pixel hardware telemetry.
+ 
+    Licensed under the Apache License, Version 2.0 (the "License");
+    you may not use this file except in compliance with the License.
+@@ -33,6 +34,7 @@ namespace rng = std::ranges;
+ using namespace Tools;
+ 
+ namespace Cpu {
++    string bat_extra_label;
+     std::optional<std::string> container_engine;
+ 
+ 	string trim_name(string name) {
+diff --git a/src/btop_shared.hpp b/src/btop_shared.hpp
+index 0abd18c..47b51e1 100644
+--- a/src/btop_shared.hpp
++++ b/src/btop_shared.hpp
+@@ -1,4 +1,5 @@
+ /* Copyright 2021 Aristocratos (jakob@qvantnet.com)
++   Modified 2026 by headless-phone contributors for Google Tensor / Pixel hardware telemetry.
+ 
+    Licensed under the Apache License, Version 2.0 (the "License");
+    you may not use this file except in compliance with the License.
+@@ -190,6 +191,11 @@ namespace Gpu {
+ 	namespace Asysfs {
+ 		extern bool shutdown();
+ 	}
++	#ifdef __linux__
++	namespace Pixel {
++		extern bool shutdown();
++	}
++	#endif
+ 	#ifdef __APPLE__
+ 	namespace AppleSilicon {
+ 		extern bool shutdown();
+@@ -213,6 +219,7 @@ namespace Cpu {
+ 	extern vector<string> available_fields;
+ 	extern vector<string> available_sensors;
+ 	extern tuple<int, float, long, string> current_bat;
++	extern string bat_extra_label;
+ 	extern std::optional<std::string> container_engine;
+ 
+ 	struct cpu_info {
+@@ -234,6 +241,8 @@ namespace Cpu {
+ 		long long temp_max = 0;
+ 		array<double, 3> load_avg;
+ 		float usage_watts = 0;
++		float soc_watts = -1.0f;
++		float ddr_watts = -1.0f;
+ 		std::optional<std::vector<std::int32_t>> active_cpus;
+ 	};
+ 
+diff --git a/src/linux/btop_collect.cpp b/src/linux/btop_collect.cpp
+index fe4c8ba..bed6256 100644
+--- a/src/linux/btop_collect.cpp
++++ b/src/linux/btop_collect.cpp
+@@ -1,4 +1,5 @@
+ /* Copyright 2021 Aristocratos (jakob@qvantnet.com)
++   Modified 2026 by headless-phone contributors for Google Tensor / Pixel hardware telemetry.
+ 
+    Licensed under the Apache License, Version 2.0 (the "License");
+    you may not use this file except in compliance with the License.
+@@ -55,8 +56,9 @@ tab-size = 4
+ #include "../btop_log.hpp"
+ #include "../btop_shared.hpp"
+ #include "../btop_tools.hpp"
++#include "btop_pixel.hpp"
+ 
+-#if defined(GPU_SUPPORT)
++#if defined(GPU_SUPPORT) && defined(INTEL_GPU_SUPPORT)
+ 	// Redefining C++ keywords fortunately has a warning in clang, however it's unavoidable here
+ 	// since the C library uses "class" as a struct member and keywords are not allowed to be used
+ 	// as identifiers in C++.
+@@ -169,6 +171,9 @@ namespace Cpu {
+ 	string cpu_sensor;
+ 	vector<string> core_sensors;
+ 	std::unordered_map<int, int> core_mapping;
++	::Pixel::OdpmReader pixel_odpm;
++	vector<string> pixel_cluster_sensors;
++	std::unordered_map<int, int> pixel_core_mapping;
+ }
+ 
+ #if defined(GPU_SUPPORT)
+@@ -285,8 +290,10 @@ namespace Gpu {
+ 
+ 	//? Intel data collection
+ 	namespace Intel {
++	#if defined(INTEL_GPU_SUPPORT)
+ 		const char* device = "i915";
+ 		struct engines *engines = nullptr;
++	#endif
+ 
+ 		bool initialized = false;
+ 		bool init();
+@@ -317,6 +324,17 @@ namespace Gpu {
+ 		uint32_t device_count = 0;
+ 		vector<device_paths> devices;
+ 	}
++
++	//? Google Pixel / Tensor SoC accelerators (Mali GPU + Edge TPU + ODPM rail power)
++	namespace Pixel {
++		bool initialized = false;
++		bool init();
++		bool shutdown();
++		template <bool is_init> bool collect(gpu_info* gpus_slice);
++		uint32_t device_count = 0;
++		::Pixel::MaliReader mali;
++		::Pixel::EdgeTpuReader tpu;
++	}
+ }
+ 
+ #endif // GPU_SUPPORT
+@@ -375,6 +393,7 @@ namespace Shared {
+ 			}
+ 		}
+ 
++		Cpu::pixel_odpm.init();
+ 		Cpu::collect();
+ 		if (Runner::coreNum_reset) Runner::coreNum_reset = false;
+ 		for (auto& [field, vec] : Cpu::current_cpu.cpu_percent) {
+@@ -405,6 +424,10 @@ namespace Shared {
+ 			Gpu::Intel::init();
+ 		}
+ 
++		if (shown_gpus.contains("pixel") or shown_gpus.contains("mali")) {
++			Gpu::Pixel::init();
++		}
++
+ 		if (not Gpu::gpu_names.empty()) {
+ 			for (auto const& [key, _] : Gpu::gpus[0].gpu_percent)
+ 				Cpu::available_fields.push_back(key);
+@@ -468,6 +491,9 @@ namespace Cpu {
+ 				cpuinfo.ignore(1);
+ 				getline(cpuinfo, name);
+ 			}
++			else if (string dt_name = ::Pixel::detect_soc_name(Shared::procPath); not dt_name.empty()) {
++				return trim_name(dt_name);
++			}
+ 			else if (fs::exists("/sys/devices")) {
+ 				for (const auto& d : fs::directory_iterator("/sys/devices")) {
+ 					if (string(d.path().filename()).starts_with("arm")) {
+@@ -568,27 +594,63 @@ namespace Cpu {
+ 				}
+ 			}
+ 			//? If no good candidate for cpu temp has been found scan /sys/class/thermal
++			const bool is_pixel_tensor = ::Pixel::is_tensor_soc(Shared::procPath) or pixel_odpm.available();
++			string pixel_little_key, pixel_mid_key, pixel_big_key;
+ 			if (not got_cpu and fs::exists(fs::path("/sys/class/thermal"))) {
+ 				const string rootpath = fs::path("/sys/class/thermal/thermal_zone");
+ 				for (int i = 0; fs::exists(fs::path(rootpath + to_string(i))); i++) {
+-					const fs::path basepath = rootpath + to_string(i);
+-					if (not fs::exists(basepath / "temp")) continue;
+-					const string label = readfile(basepath / "type", "temp" + to_string(i));
+-					const string sensor_name = "thermal" + to_string(i) + "/" + label;
+-					const int64_t temp = stol(readfile(basepath / "temp", "0")) / 1000;
++					try {
++						const fs::path basepath = rootpath + to_string(i);
++						if (not fs::exists(basepath / "temp")) continue;
++						const string label = readfile(basepath / "type", "temp" + to_string(i));
++						if (is_pixel_tensor and ::Pixel::is_non_temperature_zone(label)) continue;
++						auto raw_mc = ::Pixel::detail::read_int_file<int64_t>(basepath / "temp");
++						if (not raw_mc) continue;
++						if (is_pixel_tensor and not ::Pixel::is_valid_temp_mc(*raw_mc)) continue;
++						const string sensor_name = "thermal" + to_string(i) + "/" + label;
++						const int64_t temp = *raw_mc / 1000;
++						int64_t crit = 0;
++						if (is_pixel_tensor) {
++							crit = ::Pixel::read_trip_crit_c(basepath, 95);
++						} else {
++							int64_t high = 0;
++							for (int ii = 0; fs::exists(basepath / fmt::format("trip_point_{}_temp", ii)); ii++) {
++								const string trip_type = readfile(basepath / fmt::format("trip_point_{}_type", ii));
++								if (not is_in(trip_type, "high", "critical")) continue;
++								auto& val = (trip_type == "high" ? high : crit);
++								val = stol(readfile(basepath / fmt::format("trip_point_{}_temp", ii), "0")) / 1000;
++							}
++							if (high < 1) high = 80;
++							if (crit < 1) crit = 95;
++						}
+ 
+-					int64_t high = 0;
+-					int64_t crit = 0;
+-					for (int ii = 0; fs::exists(basepath / fmt::format("trip_point_{}_temp", ii)); ii++) {
+-						const string trip_type = readfile(basepath / fmt::format("trip_point_{}_type", ii));
+-						if (not is_in(trip_type, "high", "critical")) continue;
+-						auto& val = (trip_type == "high" ? high : crit);
+-						val = stol(readfile(basepath / fmt::format("trip_point_{}_temp", ii), "0")) / 1000;
++						found_sensors[sensor_name] = Sensor { basepath / "temp", temp, crit };
++
++						if (is_pixel_tensor) {
++							const string label_lc = str_to_lower(label);
++							if (label_lc == "little" and pixel_little_key.empty()) pixel_little_key = sensor_name;
++							else if (label_lc == "mid" and pixel_mid_key.empty()) pixel_mid_key = sensor_name;
++							else if (label_lc == "big" and pixel_big_key.empty()) pixel_big_key = sensor_name;
++						}
++					}
++					catch (...) {
++						continue;
+ 					}
+-					if (high < 1) high = 80;
+-					if (crit < 1) crit = 95;
++				}
++			}
+ 
+-					found_sensors[sensor_name] = Sensor { basepath / "temp", temp, crit };
++			//? Map Pixel/Tensor CPU cluster thermal zones (LITTLE/MID/BIG) to per-core temperatures
++			if (is_pixel_tensor and not got_coretemp and (not pixel_little_key.empty() or not pixel_mid_key.empty() or not pixel_big_key.empty())) {
++				auto cmap = ::Pixel::map_cpu_cluster_thermals("/sys", pixel_little_key, pixel_mid_key, pixel_big_key);
++				if (not cmap.core_to_cluster.empty() and not cmap.cluster_sensor_keys.empty()) {
++					got_coretemp = true;
++					core_sensors = cmap.cluster_sensor_keys;
++					pixel_cluster_sensors = cmap.cluster_sensor_keys;
++					pixel_core_mapping = std::move(cmap.core_to_cluster);
++				}
++				if (cpu_sensor.empty()) {
++					cpu_sensor = not pixel_big_key.empty() ? pixel_big_key
++						: (not pixel_mid_key.empty() ? pixel_mid_key : pixel_little_key);
+ 				}
+ 			}
+ 
+@@ -598,7 +660,7 @@ namespace Cpu {
+ 		if (not got_coretemp or core_sensors.empty()) {
+ 			cpu_temp_only = true;
+ 		}
+-		else {
++		else if (pixel_cluster_sensors.empty()) {
+ 			rng::sort(core_sensors, rng::less{});
+ 			rng::stable_sort(core_sensors, [](const auto& a, const auto& b){
+ 				return a.size() < b.size();
+@@ -624,17 +686,36 @@ namespace Cpu {
+ 	static void update_sensors() {
+ 		if (cpu_sensor.empty()) return;
+ 
+-		const auto& cpu_sensor = (not Config::getS("cpu_sensor").empty() and found_sensors.contains(Config::getS("cpu_sensor")) ? Config::getS("cpu_sensor") : Cpu::cpu_sensor);
++		const auto& cfg_sensor = Config::getS("cpu_sensor");
++		const bool custom_sensor = not cfg_sensor.empty() and found_sensors.contains(cfg_sensor);
++		const auto& active_sensor = custom_sensor ? cfg_sensor : Cpu::cpu_sensor;
+ 
+-		found_sensors.at(cpu_sensor).temp = stol(readfile(found_sensors.at(cpu_sensor).path, "0")) / 1000;
+-		current_cpu.temp.at(0).push_back(found_sensors.at(cpu_sensor).temp);
+-		current_cpu.temp_max = found_sensors.at(cpu_sensor).crit;
++		if (auto raw = ::Pixel::detail::read_int_file<int64_t>(found_sensors.at(active_sensor).path)) {
++			found_sensors.at(active_sensor).temp = *raw / 1000;
++		}
++		int64_t pkg_temp = found_sensors.at(active_sensor).temp;
++		int64_t pkg_crit = found_sensors.at(active_sensor).crit;
++
++		if (not custom_sensor and not pixel_cluster_sensors.empty()) {
++			for (const auto& sensor : pixel_cluster_sensors) {
++				if (auto raw = ::Pixel::detail::read_int_file<int64_t>(found_sensors.at(sensor).path)) {
++					found_sensors.at(sensor).temp = *raw / 1000;
++				}
++				pkg_temp = std::max(pkg_temp, found_sensors.at(sensor).temp);
++				pkg_crit = std::max(pkg_crit, found_sensors.at(sensor).crit);
++			}
++		}
++
++		current_cpu.temp.at(0).push_back(pkg_temp);
++		current_cpu.temp_max = pkg_crit;
+ 		if (current_cpu.temp.at(0).size() > 20) current_cpu.temp.at(0).pop_front();
+ 
+ 		if (Config::getB("show_coretemp") and not cpu_temp_only) {
+ 			for (vector<string_view> done; const auto& sensor : core_sensors) {
+ 				if (v_contains(done, sensor)) continue;
+-				found_sensors.at(sensor).temp = stol(readfile(found_sensors.at(sensor).path, "0")) / 1000;
++				if (auto raw = ::Pixel::detail::read_int_file<int64_t>(found_sensors.at(sensor).path)) {
++					found_sensors.at(sensor).temp = *raw / 1000;
++				}
+ 				done.push_back(sensor);
+ 			}
+ 			for (const auto& [core, temp] : core_mapping) {
+@@ -763,45 +844,50 @@ namespace Cpu {
+ 
+ 		const int num_sensors = core_sensors.size();
+ 
+-		//? Try to get core mapping from /proc/cpuinfo
+-		ifstream cpuinfo(Shared::procPath / "cpuinfo");
+-		if (cpuinfo.good()) {
+-			int cpu{};
+-			int core{};
+-			int max_core{};
+-			std::unordered_map<int, int> cpu_to_core;
+-			for (string instr; cpuinfo >> instr;) {
+-				if (instr == "processor") {
+-					cpuinfo.ignore(SSmax, ':');
+-					cpuinfo >> cpu;
+-				}
+-				else if (instr.starts_with("core")) {
+-					cpuinfo.ignore(SSmax, ':');
+-					cpuinfo >> core;
+-					cpu_to_core[cpu] = core;
+-					max_core = std::max(max_core, core);
++		if (not pixel_core_mapping.empty() and static_cast<long>(pixel_core_mapping.size()) >= Shared::coreCount) {
++			core_map = pixel_core_mapping;
++		}
++		else {
++			//? Try to get core mapping from /proc/cpuinfo
++			ifstream cpuinfo(Shared::procPath / "cpuinfo");
++			if (cpuinfo.good()) {
++				int cpu{};
++				int core{};
++				int max_core{};
++				std::unordered_map<int, int> cpu_to_core;
++				for (string instr; cpuinfo >> instr;) {
++					if (instr == "processor") {
++						cpuinfo.ignore(SSmax, ':');
++						cpuinfo >> cpu;
++					}
++					else if (instr.starts_with("core")) {
++						cpuinfo.ignore(SSmax, ':');
++						cpuinfo >> core;
++						cpu_to_core[cpu] = core;
++						max_core = std::max(max_core, core);
++					}
++					cpuinfo.ignore(SSmax, '\n');
+ 				}
+-				cpuinfo.ignore(SSmax, '\n');
++				if (not cpu_to_core.empty())
++					//? Divide core ID space evenly across sensors (handles AMD multi-CCD, e.g. 5950x: IDs 0-7 -> Tccd1, 8-15 -> Tccd2)
++					for (const auto& [cpu_id, core_id] : cpu_to_core) {
++						core_map[cpu_id] = core_id * num_sensors / (max_core + 1);
++					}
+ 			}
+-			if (not cpu_to_core.empty())
+-				//? Divide core ID space evenly across sensors (handles AMD multi-CCD, e.g. 5950x: IDs 0-7 -> Tccd1, 8-15 -> Tccd2)
+-				for (const auto& [cpu_id, core_id] : cpu_to_core) {
+-					core_map[cpu_id] = core_id * num_sensors / (max_core + 1);
+-				}
+-		}
+ 
+-		//? If core mapping from cpuinfo was incomplete try to guess remainder, if missing completely, map 0-0 1-1 2-2 etc.
+-		if (cmp_less(core_map.size(), Shared::coreCount)) {
+-			if (Shared::coreCount % 2 == 0 and (long)core_map.size() == Shared::coreCount / 2) {
+-				//? SMT siblings mirror their first half of cores.
+-				for (int i = 0; i < Shared::coreCount / 2; i++) {
+-					core_map[Shared::coreCount / 2 + i] = core_map.count(i) ? core_map.at(i) : (i % num_sensors);
++			//? If core mapping from cpuinfo was incomplete try to guess remainder, if missing completely, map 0-0 1-1 2-2 etc.
++			if (cmp_less(core_map.size(), Shared::coreCount)) {
++				if (Shared::coreCount % 2 == 0 and (long)core_map.size() == Shared::coreCount / 2) {
++					//? SMT siblings mirror their first half of cores.
++					for (int i = 0; i < Shared::coreCount / 2; i++) {
++						core_map[Shared::coreCount / 2 + i] = core_map.count(i) ? core_map.at(i) : (i % num_sensors);
++					}
+ 				}
+-			}
+-			else {
+-				core_map.clear();
+-				for (int i = 0; i < Shared::coreCount; i++) {
+-					core_map[i] = (i * num_sensors) / Shared::coreCount;
++				else {
++					core_map.clear();
++					for (int i = 0; i < Shared::coreCount; i++) {
++						core_map[i] = (i * num_sensors) / Shared::coreCount;
++					}
+ 				}
+ 			}
+ 		}
+@@ -866,6 +952,7 @@ namespace Cpu {
+ 
+ 						if (fs::exists(bat_dir / "energy_now")) new_bat.energy_now = bat_dir / "energy_now";
+ 						else if (fs::exists(bat_dir / "charge_now")) new_bat.charge_now = bat_dir / "charge_now";
++						else if (fs::exists(bat_dir / "charge_counter")) new_bat.charge_now = bat_dir / "charge_counter";
+ 						else new_bat.use_energy_or_charge = false;
+ 
+ 						if (fs::exists(bat_dir / "energy_full")) new_bat.energy_full = bat_dir / "energy_full";
+@@ -951,6 +1038,13 @@ namespace Cpu {
+ 
+ 		//? Get charging/discharging status
+ 		string status = str_to_lower(readfile(b.base_dir / "status", "unknown"));
++		bat_extra_label.clear();
++		if (status == "not charging") {
++			if (auto pd = ::Pixel::read_usb_pd_status(); pd.ac_online) {
++				status = "ac";
++				bat_extra_label = pd.label;
++			}
++		}
+ 		if (status == "unknown" and not b.online.empty()) {
+ 			const auto online = readfile(b.online, "0");
+ 			if (online == "1" and percent < 100) status = "charging";
+@@ -959,7 +1053,7 @@ namespace Cpu {
+ 		}
+ 
+ 		//? Get seconds to empty
+-		if (not is_in(status, "charging", "full")) {
++		if (not is_in(status, "charging", "full", "ac")) {
+ 			if (b.use_energy_or_charge ) {
+ 				if (not b.power_now.empty()) {
+ 					try {
+@@ -1018,7 +1112,7 @@ namespace Cpu {
+ 			}
+ 			else if (not b.voltage_now.empty() and not b.current_now.empty()) {
+ 				try {
+-					watts = stof(readfile(b.current_now, "-1")) / 1000000.0F * stof(readfile(b.voltage_now, "1")) / 1000000.0F;
++					watts = std::fabs(stof(readfile(b.current_now, "0")) / 1000000.0F * stof(readfile(b.voltage_now, "0")) / 1000000.0F);
+ 				}
+ 				catch (const std::invalid_argument&) { }
+ 				catch (const std::out_of_range&) { }
+@@ -1045,12 +1139,25 @@ namespace Cpu {
+ 	{
+ 		static long long previous_usage = 0;
+ 		static long long previous_timestamp = 0;
++		static bool use_odpm = false;
+ 
+-		if (previous_usage == 0)
++		if (previous_usage == 0 and !use_odpm)
+ 		{
+ 			previous_usage = get_cpuConsumptionUJoules();
+ 			previous_timestamp = get_monotonicTimeUSec();
+-			supports_watts = (previous_usage > 0);
++			if (previous_usage > 0)
++			{
++				supports_watts = true;
++				return 0;
++			}
++			if (pixel_odpm.has_cpu() or pixel_odpm.has_unknown_devices())
++			{
++				use_odpm = true;
++				supports_watts = true;
++				pixel_odpm.sample();
++				return pixel_odpm.has_valid_cpu() ? static_cast<float>(pixel_odpm.cpu_mw() / 1000.0) : -1.0f;
++			}
++			supports_watts = false;
+ 			return 0;
+ 		}
+ 
+@@ -1059,6 +1166,12 @@ namespace Cpu {
+ 			return -1;
+ 		}
+ 
++		if (use_odpm)
++		{
++			pixel_odpm.sample();
++			return pixel_odpm.has_valid_cpu() ? static_cast<float>(pixel_odpm.cpu_mw() / 1000.0) : -1.0f;
++		}
++
+ 		auto current_timestamp = get_monotonicTimeUSec();
+ 		auto current_usage = get_cpuConsumptionUJoules();
+ 
+@@ -1241,6 +1354,12 @@ namespace Cpu {
+ 		if (Config::getB("show_cpu_watts") and supports_watts)
+ 			current_cpu.usage_watts = get_cpuConsumptionWatts();
+ 
++		if (pixel_odpm.available()) {
++			pixel_odpm.sample();
++			current_cpu.soc_watts = pixel_odpm.has_valid_total() ? static_cast<float>(pixel_odpm.total_mw() / 1000.0) : -1.0f;
++			current_cpu.ddr_watts = pixel_odpm.has_valid_ddr() ? static_cast<float>(pixel_odpm.ddr_mw() / 1000.0) : -1.0f;
++		}
++
+ 		cpu.active_cpus = std::make_optional(detect_active_cpus());
+ 
+ 		return cpu;
+@@ -1908,6 +2027,7 @@ namespace Gpu {
+ 	}
+ 
+ 	namespace Intel {
++	#if defined(INTEL_GPU_SUPPORT)
+ 		bool init() {
+ 			if (initialized) return false;
+ 
+@@ -2024,6 +2144,13 @@ namespace Gpu {
+ 
+ 			return true;
+ 		}
++	#else
++		bool init() { return false; }
++		bool shutdown() { return false; }
++		template <bool is_init> bool collect(gpu_info*) { return false; }
++		template bool collect<0>(gpu_info*);
++		template bool collect<1>(gpu_info*);
++	#endif
+ 	}
+ 
+ 	namespace Asysfs {
+@@ -2211,6 +2338,173 @@ namespace Gpu {
+ 		template bool collect<1>(gpu_info*);
+ 	}
+ 
++	namespace Pixel {
++		bool init() {
++			if (initialized) return false;
++			mali.init();
++			tpu.init();
++
++			device_count = (mali.available() ? 1U : 0U) + (tpu.available() ? 1U : 0U);
++			if (device_count == 0) {
++				Logger::debug("Pixel telemetry: no Mali GPU or Edge TPU sysfs nodes detected");
++				return false;
++			}
++
++			const size_t offset = gpus.size();
++			gpus.resize(offset + device_count);
++			gpu_names.resize(offset + device_count);
++			size_t idx = offset;
++			if (mali.available()) gpu_names[idx++] = mali.name();
++			if (tpu.available()) gpu_names[idx++] = tpu.name();
++
++			initialized = true;
++			Logger::info("Using Pixel hardware telemetry backend ({} accelerator(s): mali={}, tpu={}, odpm_rails={})",
++				device_count, mali.available(), tpu.available(), Cpu::pixel_odpm.rail_count());
++			Pixel::collect<true>(gpus.data() + offset);
++			return true;
++		}
++
++		bool shutdown() {
++			if (not initialized) return false;
++			mali.reset();
++			tpu.reset();
++			device_count = 0;
++			initialized = false;
++			return true;
++		}
++
++		template <bool is_init> bool collect(gpu_info* gpus_slice) {
++			if (not initialized) return false;
++			if (Cpu::pixel_odpm.available()) Cpu::pixel_odpm.sample();
++
++			size_t idx = 0;
++
++			if (mali.available()) {
++				gpu_info& gpu = gpus_slice[idx++];
++				if constexpr (is_init) {
++					gpu.supported_functions = {
++						.gpu_utilization = mali.has_util(),
++						.mem_utilization = false,
++						.gpu_clock = mali.has_freq(),
++						.mem_clock = mali.has_mif_freq(),
++						.pwr_usage = Cpu::pixel_odpm.has_gpu() or Cpu::pixel_odpm.has_unknown_devices(),
++						.pwr_state = false,
++						.temp_info = mali.has_temp(),
++						.mem_total = false,
++						.mem_used = mali.has_mem(),
++						.pcie_txrx = false,
++						.encoder_utilization = false,
++						.decoder_utilization = false
++					};
++					gpu.temp_max = mali.temp_max_c();
++					gpu.pwr_max_usage = 5000; //? 5W mobile GPU baseline, auto-grows
++					if (gpu.supported_functions.pwr_usage) {
++						gpu_pwr_total_max += gpu.pwr_max_usage;
++					}
++				}
++
++				if (gpu.supported_functions.gpu_utilization) {
++					gpu.gpu_percent.at("gpu-totals").push_back(mali.read_util_percent());
++				}
++				if (gpu.supported_functions.gpu_clock) {
++					gpu.gpu_clock_speed = mali.read_clock_mhz();
++				}
++				if (gpu.supported_functions.mem_used) {
++					gpu.mem_used = mali.read_mem_used_bytes();
++				}
++				if (gpu.supported_functions.mem_clock) {
++					gpu.mem_clock_speed = mali.read_mem_clock_mhz();
++				}
++				if (gpu.supported_functions.temp_info and Config::getB("check_temp")) {
++					if (auto tc = mali.read_temp_c()) {
++						if constexpr (is_init) gpu.temp = {*tc};
++						else gpu.temp.push_back(*tc);
++					}
++				}
++				if (gpu.supported_functions.pwr_usage) {
++					if (Cpu::pixel_odpm.has_valid_gpu()) {
++						gpu.pwr_usage = static_cast<long long>(std::llround(Cpu::pixel_odpm.gpu_mw()));
++						if (gpu.pwr_usage > gpu.pwr_max_usage) {
++							gpu_pwr_total_max += (gpu.pwr_usage - gpu.pwr_max_usage);
++							gpu.pwr_max_usage = gpu.pwr_usage;
++						}
++						const long long pwr_pct = gpu.pwr_max_usage > 0
++							? clamp(static_cast<long long>(round(static_cast<double>(gpu.pwr_usage) * 100.0 / static_cast<double>(gpu.pwr_max_usage))), 0LL, 100LL)
++							: 0LL;
++						gpu.gpu_percent.at("gpu-pwr-totals").push_back(pwr_pct);
++					} else {
++						gpu.pwr_usage = -1LL;
++						gpu.gpu_percent.at("gpu-pwr-totals").push_back(0LL);
++					}
++				}
++			}
++
++			if (tpu.available()) {
++				gpu_info& gpu = gpus_slice[idx++];
++				if constexpr (is_init) {
++					gpu.supported_functions = {
++						.gpu_utilization = tpu.has_util(),
++						.mem_utilization = false,
++						.gpu_clock = tpu.has_clock(),
++						.mem_clock = false,
++						.pwr_usage = Cpu::pixel_odpm.has_tpu() or Cpu::pixel_odpm.has_unknown_devices(),
++						.pwr_state = false,
++						.temp_info = tpu.has_temp(),
++						.mem_total = false,
++						.mem_used = tpu.has_mem(),
++						.pcie_txrx = false,
++						.encoder_utilization = false,
++						.decoder_utilization = false
++					};
++					gpu.temp_max = tpu.temp_max_c();
++					gpu.pwr_max_usage = 3000; //? 3W Edge TPU baseline, auto-grows
++					if (gpu.supported_functions.pwr_usage) {
++						gpu_pwr_total_max += gpu.pwr_max_usage;
++					}
++				}
++
++				long long util = 0;
++				if (gpu.supported_functions.gpu_utilization) {
++					util = tpu.read_util_percent();
++					gpu.gpu_percent.at("gpu-totals").push_back(util);
++				}
++				if (gpu.supported_functions.gpu_clock) {
++					gpu.gpu_clock_speed = tpu.read_clock_mhz(util);
++				}
++				if (gpu.supported_functions.mem_used) {
++					gpu.mem_used = tpu.read_mem_used_bytes();
++				}
++				if (gpu.supported_functions.temp_info and Config::getB("check_temp")) {
++					if (auto tc = tpu.read_temp_c()) {
++						if constexpr (is_init) gpu.temp = {*tc};
++						else gpu.temp.push_back(*tc);
++					}
++				}
++				if (gpu.supported_functions.pwr_usage) {
++					if (Cpu::pixel_odpm.has_valid_tpu()) {
++						gpu.pwr_usage = static_cast<long long>(std::llround(Cpu::pixel_odpm.tpu_mw()));
++						if (gpu.pwr_usage > gpu.pwr_max_usage) {
++							gpu_pwr_total_max += (gpu.pwr_usage - gpu.pwr_max_usage);
++							gpu.pwr_max_usage = gpu.pwr_usage;
++						}
++						const long long pwr_pct = gpu.pwr_max_usage > 0
++							? clamp(static_cast<long long>(round(static_cast<double>(gpu.pwr_usage) * 100.0 / static_cast<double>(gpu.pwr_max_usage))), 0LL, 100LL)
++							: 0LL;
++						gpu.gpu_percent.at("gpu-pwr-totals").push_back(pwr_pct);
++					} else {
++						gpu.pwr_usage = -1LL;
++						gpu.gpu_percent.at("gpu-pwr-totals").push_back(0LL);
++					}
++				}
++			}
++
++			return true;
++		}
++
++		template bool collect<false>(gpu_info*);
++		template bool collect<true>(gpu_info*);
++	}
++
+ 	//? Collect data from GPU-specific libraries
+ 	auto collect(bool no_update) -> vector<gpu_info>& {
+ 		if (Runner::stopping or (no_update and not gpus.empty())) return gpus;
+@@ -2222,6 +2516,7 @@ namespace Gpu {
+ 		Rsmi::collect<0>(gpus.data() + Nvml::device_count); // size = Rsmi::device_count
+ 		Asysfs::collect<0>(gpus.data() + Nvml::device_count + Rsmi::device_count); // size = Asysfs::device_count
+ 		Intel::collect<0>(gpus.data() + Nvml::device_count + Rsmi::device_count + Asysfs::device_count); // size = Intel::device_count
++		Pixel::collect<0>(gpus.data() + Nvml::device_count + Rsmi::device_count + Asysfs::device_count + Intel::device_count); // size = Pixel::device_count
+ 
+ 		//* Calculate average usage
+ 		long long avg = 0;

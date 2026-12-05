@@ -34,6 +34,8 @@ fi
 # shellcheck source=/dev/null
 source "${VERSIONS_ENV}"
 # shellcheck source=/dev/null
+source "${REPO_ROOT}/packages/btop/VERSIONS.env"
+# shellcheck source=/dev/null
 source "${DEVICE_ENV}"
 
 OUT_DIR="${OUT_DIR:-${REPO_ROOT}/out/${DEVICE}}"
@@ -45,11 +47,14 @@ CAMERA_STAGE=""
 GPU_STAGE=""
 SENSORS_STAGE=""
 GNSS_STAGE=""
+BTOP_STAGE=""
 ROOTFS_SIZE="${ROOTFS_SIZE:-2048M}"
 BOOTSTRAP_MODE="${BOOTSTRAP_MODE:-auto}"
 DEFAULT_USER="${DEFAULT_USER:-pixel}"
 DEFAULT_PASS="${DEFAULT_PASS:-headless}"
 INSTALL_DOCKER="${INSTALL_DOCKER:-1}"
+INSTALL_BTOP="${INSTALL_BTOP:-1}"
+BTOP_DEB_PATH="${BTOP_DEB_PATH:-}"
 DEFAULT_GS101_RUNTIME="0"
 if [[ "${DEVICE_SOC:-}" == "gs101" ]]; then
   DEFAULT_GS101_RUNTIME="1"
@@ -102,7 +107,7 @@ CONF_STAGE="$(mktemp -d "/tmp/headless-conf-${DEVICE}-XXXXXX")"
 chmod 0755 "${CONF_STAGE}"
 TMP_RAW_IMG="${ROOTFS_OUT}/.rootfs-${DEVICE}.ext4.tmp"
 TMP_DOCKER_KEY=""
-trap 'rm -rf "${STAGE_DIR}" "${CONF_STAGE}" "${TPU_STAGE}" "${CAMERA_STAGE}" "${GPU_STAGE}" "${SENSORS_STAGE}" "${GNSS_STAGE}" "${TMP_RAW_IMG}" "${TMP_DOCKER_KEY}"' EXIT
+trap 'rm -rf "${STAGE_DIR}" "${CONF_STAGE}" "${TPU_STAGE}" "${CAMERA_STAGE}" "${GPU_STAGE}" "${SENSORS_STAGE}" "${GNSS_STAGE}" "${BTOP_STAGE}" "${TMP_RAW_IMG}" "${TMP_DOCKER_KEY}"' EXIT
 
 # Note: Debian trixie ships systemd-networkd inside systemd, and netplan.io renders
 # cloud-init v2 network-config (static IP + Wi-Fi) cleanly to networkd + wpa_supplicant.
@@ -155,8 +160,9 @@ CAMERA_HOOKS=()
 GPU_HOOKS=()
 SENSORS_HOOKS=()
 GNSS_HOOKS=()
+BTOP_HOOKS=()
 USER_GROUPS="sudo,dialout,plugdev,kvm,audio,video"
-ENABLE_SERVICES="systemd-networkd.service systemd-resolved.service ssh.service avahi-daemon.service firstboot-setup.service mount-vendor.service mark-boot-ok.service usb-role.service charge-limit.service brownout-guard.service"
+ENABLE_SERVICES="systemd-networkd.service systemd-resolved.service ssh.service avahi-daemon.service firstboot-setup.service mount-vendor.service mark-boot-ok.service usb-role.service charge-limit.service brownout-guard.service apt-repo-sync.service"
 
 # Stage device metadata and modprobe files directly on the host so arbitrary characters
 # (e.g. apostrophes in DEVICE_NAME) are never interpolated into mmdebstrap hook shell strings.
@@ -278,6 +284,36 @@ if [[ "${BUILD_GNSS_RUNTIME}" == "1" ]]; then
   )
 fi
 
+if [[ "${INSTALL_BTOP}" == "1" ]]; then
+  # Build (or reuse prebuilt) Pixel-aware arm64 btop .deb and bake it into fresh rootfs images.
+  BTOP_STAGE="$(mktemp -d /tmp/headless-btop-stage-XXXXXX)"
+  chmod 0755 "${BTOP_STAGE}"
+  if [[ -n "${BTOP_DEB_PATH}" ]]; then
+    if [[ ! -f "${BTOP_DEB_PATH}" ]]; then
+      echo "ERROR: BTOP_DEB_PATH does not exist: ${BTOP_DEB_PATH}" >&2
+      exit 1
+    fi
+    install -m 0644 "${BTOP_DEB_PATH}" "${BTOP_STAGE}/btop.deb"
+  else
+    bash "${REPO_ROOT}/packages/btop/build-deb.sh" "${BTOP_STAGE}"
+    BUILT_BTOP_DEB="${BTOP_STAGE}/btop_${BTOP_DEB_VERSION}_arm64.deb"
+    if [[ ! -f "${BUILT_BTOP_DEB}" ]]; then
+      echo "ERROR: expected built btop .deb missing: ${BUILT_BTOP_DEB}" >&2
+      exit 1
+    fi
+    install -m 0644 "${BUILT_BTOP_DEB}" "${BTOP_STAGE}/btop.deb"
+  fi
+  chmod 0644 "${BTOP_STAGE}/btop.deb"
+  BTOP_DEB_SHA256="$(sha256sum "${BTOP_STAGE}/btop.deb" | awk '{print $1}')"
+  printf '%s  btop_%s_arm64.deb\n' "${BTOP_DEB_SHA256}" "${BTOP_DEB_VERSION}" > "${ROOTFS_OUT}/btop-deb.sha256"
+  chmod 0644 "${ROOTFS_OUT}/btop-deb.sha256"
+  BTOP_HOOKS+=(
+    --customize-hook="install -m 0644 '${BTOP_STAGE}/btop.deb' \"\$1/tmp/headless-btop.deb\" && chroot \"\$1\" dpkg -i /tmp/headless-btop.deb && rm -f \"\$1/tmp/headless-btop.deb\""
+    --customize-hook="test \"\$(chroot \"\$1\" dpkg-query -W -f='\${Version}' btop)\" = '${BTOP_DEB_VERSION}'"
+    --customize-hook="audit_out=\"\$(chroot \"\$1\" dpkg --audit)\" && test -z \"\${audit_out}\""
+  )
+fi
+
 SYSTEM_BUNDLE_ARGS=(
   --device "${DEVICE}"
   --overlay-dir "${REPO_ROOT}/rootfs/overlay"
@@ -310,7 +346,7 @@ mmdebstrap \
   --variant=minbase \
   --components="main,non-free-firmware" \
   --include="${PKG_CSV}" \
-  --customize-hook="set -eu; tar -C '${REPO_ROOT}/rootfs/overlay' --exclude='__pycache__' --exclude='*.pyc' -cf - . | tar --keep-directory-symlink --no-same-owner --no-same-permissions -C \"\$1\" -xf -; for d in \"\$1/etc/headless-phone\" \"\$1/etc/cloud/cloud.cfg.d\" \"\$1/etc/ssh/sshd_config.d\" \"\$1/etc/sysctl.d\" \"\$1/etc/systemd\" \"\$1/etc/tmpfiles.d\" \"\$1/etc/udev/rules.d\" \"\$1/etc/modules-load.d\"; do if [ -d \"\$d\" ]; then find \"\$d\" -type f -exec chmod 0644 {} +; fi; done" \
+  --customize-hook="set -eu; tar -C '${REPO_ROOT}/rootfs/overlay' --exclude='__pycache__' --exclude='*.pyc' -cf - . | tar --keep-directory-symlink --no-same-owner --no-same-permissions -C \"\$1\" -xf -; for d in \"\$1/etc/headless-phone\" \"\$1/etc/cloud/cloud.cfg.d\" \"\$1/etc/ssh/sshd_config.d\" \"\$1/etc/sysctl.d\" \"\$1/etc/systemd\" \"\$1/etc/tmpfiles.d\" \"\$1/etc/udev/rules.d\" \"\$1/etc/modules-load.d\"; do if [ -d \"\$d\" ]; then find \"\$d\" -type f -exec chmod 0644 {} +; fi; done; bash '${REPO_ROOT}/rootfs/overlay/usr/local/sbin/apt-repo-sync' --root \"\$1\"" \
   --customize-hook="install -d -m 0755 \"\$1/etc/headless-phone\" && install -m 0644 '${CONF_STAGE}/device' \"\$1/etc/headless-phone/device\" && install -m 0644 '${CONF_STAGE}/device.conf' \"\$1/etc/headless-phone/device.conf\" && install -m 0644 '${CONF_STAGE}/bootctrl.conf' \"\$1/etc/headless-phone/bootctrl.conf\" && install -m 0644 '${CONF_STAGE}/vendor.conf' \"\$1/etc/headless-phone/vendor.conf\"" \
   --customize-hook="printf '%s\n' 'headless-phone' > \"\$1/etc/hostname\"" \
   --customize-hook="tar --keep-directory-symlink --zstd -xf '${MODULES_TAR}' -C \"\$1\"" \
@@ -333,6 +369,7 @@ mmdebstrap \
   "${GPU_HOOKS[@]}" \
   "${SENSORS_HOOKS[@]}" \
   "${GNSS_HOOKS[@]}" \
+  "${BTOP_HOOKS[@]}" \
   --customize-hook="test -L \"\$1/lib\" && chroot \"\$1\" test -e /lib/ld-linux-aarch64.so.1 && chroot \"\$1\" sh -c 'ls /lib/modules/*/modules.dep >/dev/null'" \
   --customize-hook="test ! -s \"\$1/etc/machine-id\"" \
   --customize-hook="test \"\$(readlink \"\$1/etc/resolv.conf\")\" = /run/systemd/resolve/stub-resolv.conf" \

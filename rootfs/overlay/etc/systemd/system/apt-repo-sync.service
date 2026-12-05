@@ -1,0 +1,12 @@
+[Unit]
+Description=Install and sync headless-phone signed APT repository configuration
+After=local-fs.target
+Before=apt-daily.service apt-daily-upgrade.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/apt-repo-sync
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,477 @@
+name: APT Repository (arm64)
+
+on:
+  push:
+    branches:
+      - master
+    paths:
+      - 'packages/**'
+      - 'apt/**'
+      - 'rootfs/overlay/etc/headless-phone/apt/**'
+      - 'tests/test_btop_pixel.cpp'
+      - 'tests/test_apt_repo.py'
+      - '.github/workflows/apt-repo.yml'
+  pull_request:
+    paths:
+      - 'packages/**'
+      - 'apt/**'
+      - 'rootfs/overlay/etc/headless-phone/apt/**'
+      - 'tests/test_btop_pixel.cpp'
+      - 'tests/test_apt_repo.py'
+      - '.github/workflows/apt-repo.yml'
+  schedule:
+    # Weekly signature renewal using the verified published .deb bytes (no rebuild)
+    # so Release Valid-Until (180 days) stays continuously fresh.
+    - cron: '17 3 * * 1'
+  workflow_dispatch:
+    inputs:
+      bootstrap:
+        description: 'Initial GitHub Pages APT repository bootstrap (refuses if live repo already exists)'
+        type: boolean
+        default: false
+      renew_signatures_only:
+        description: 'Renew GPG signatures on currently published .deb packages without rebuilding'
+        type: boolean
+        default: false
+
+# Least-privilege default; Pages & OIDC permissions are granted strictly on the deployment job.
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/master' }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build-and-verify:
+    name: Build arm64 .deb & Verify APT Repo (PR/Unprivileged)
+    if: github.event_name != 'schedule' && !(github.event_name == 'workflow_dispatch' && inputs.renew_signatures_only == true)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install host APT and GPG verification tools
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = "aarch64"
+          sudo apt-get -o Acquire::Retries=3 update -qq
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
+            ca-certificates curl file dpkg-dev gnupg \
+            debian-archive-keyring python3
+
+      - name: Run APT repo Python unit tests
+        run: |
+          set -euo pipefail
+          python3 -m unittest tests/test_apt_repo.py -v
+
+      - name: Run C++23 tests and build Pixel-aware btop arm64 .deb in pinned Debian trixie container
+        run: |
+          set -euo pipefail
+          # shellcheck source=/dev/null
+          source packages/btop/VERSIONS.env
+
+          mkdir -p "${PWD}/out/packages/btop"
+          HOST_UID="$(id -u)"
+          HOST_GID="$(id -g)"
+
+          docker run --rm \
+            -v "${PWD}:/work" \
+            -e HOST_UID="${HOST_UID}" \
+            -e HOST_GID="${HOST_GID}" \
+            "${BTOP_BUILD_CONTAINER_IMAGE}" \
+            bash -euo pipefail -c '
+              export DEBIAN_FRONTEND=noninteractive
+              apt-get -o Acquire::Retries=3 update -qq
+              apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
+                ca-certificates curl file make patch python3 \
+                g++-14 binutils dpkg-dev >/dev/null
+
+              echo "=== C++23 Pixel btop unit tests ==="
+              g++-14 -std=c++23 -Wall -Wextra -Wpedantic -Werror -O2 \
+                /work/tests/test_btop_pixel.cpp -o /tmp/test_btop_pixel
+              /tmp/test_btop_pixel
+              rm -f /tmp/test_btop_pixel
+
+              echo "=== Building arm64 .deb natively in pinned Debian trixie ==="
+              bash /work/packages/btop/build-deb.sh /work/out/packages/btop
+              chown -R "${HOST_UID}:${HOST_GID}" /work/out/packages/btop
+            '
+
+          # Smoke-test built arm64 binary natively on the ARM64 runner
+          TMP_EXT="$(mktemp -d /tmp/btop-smoke-XXXXXX)"
+          trap 'rm -rf "${TMP_EXT}"' EXIT
+          DEB_FILE="${PWD}/out/packages/btop/btop_${BTOP_DEB_VERSION}_arm64.deb"
+          test -s "${DEB_FILE}"
+          dpkg-deb -x "${DEB_FILE}" "${TMP_EXT}"
+          VER_OUT="$("${TMP_EXT}/usr/bin/btop" --version)"
+          echo "${VER_OUT}"
+          grep -Fq "GPU_SUPPORT=true" <<<"${VER_OUT}"
+
+      - name: Verify signed APT repo & scoped Pin-Priority 900 with ephemeral key
+        run: |
+          set -euo pipefail
+          # shellcheck source=/dev/null
+          source packages/btop/VERSIONS.env
+
+          GPG_WORK_DIR="$(mktemp -d /tmp/apt-pr-gpg-XXXXXX)"
+          TEST_APT="$(mktemp -d /tmp/apt-pr-verify-XXXXXX)"
+          REPO_DIR="$(mktemp -d /tmp/apt-pr-repo-XXXXXX)"
+          trap 'rm -rf "${GPG_WORK_DIR}" "${TEST_APT}" "${REPO_DIR}"' EXIT
+          chmod 0700 "${GPG_WORK_DIR}"
+          export GNUPGHOME="${GPG_WORK_DIR}"
+
+          cat <<'BATCH' | gpg --batch --gen-key >/dev/null 2>&1
+          %no-protection
+          Key-Type: RSA
+          Key-Length: 2048
+          Key-Usage: sign
+          Name-Real: headless-phone PR Ephemeral Key
+          Name-Email: pr-test@headless-phone.invalid
+          Expire-Date: 0
+          %commit
+          BATCH
+          FPR="$(gpg --list-secret-keys --with-colons | awk -F: '$1 == "fpr" {print $10; exit}')"
+          test -n "${FPR}"
+          PUB_KEY="${TEST_APT}/pr-test.asc"
+          gpg --batch --armor --export "${FPR}" > "${PUB_KEY}"
+
+          python3 apt/build_repo.py \
+            --deb-dir "${PWD}/out/packages" \
+            --output-dir "${REPO_DIR}" \
+            --suite trixie \
+            --component main \
+            --origin headless-phone \
+            --label headless-phone \
+            --public-key "${PUB_KEY}" \
+            --gpg-key-id "${FPR}" \
+            --gpg-homedir "${GPG_WORK_DIR}"
+
+          mkdir -p \
+            "${TEST_APT}/etc/apt/apt.conf.d" \
+            "${TEST_APT}/etc/apt/keyrings" \
+            "${TEST_APT}/etc/apt/preferences.d" \
+            "${TEST_APT}/etc/apt/sources.list.d" \
+            "${TEST_APT}/state/lists/partial" \
+            "${TEST_APT}/cache/archives/partial" \
+            "${TEST_APT}/log"
+          : > "${TEST_APT}/etc/apt/apt.conf"
+          : > "${TEST_APT}/status"
+
+          cp "${PUB_KEY}" "${TEST_APT}/etc/apt/keyrings/headless-phone.asc"
+          chmod 0644 "${TEST_APT}/etc/apt/keyrings/headless-phone.asc"
+          cp "${PWD}/rootfs/overlay/etc/headless-phone/apt/90-headless-phone" \
+            "${TEST_APT}/etc/apt/preferences.d/90-headless-phone"
+
+          cat > "${TEST_APT}/etc/apt/sources.list.d/debian-trixie.sources" <<'EOF'
+          Types: deb
+          URIs: https://deb.debian.org/debian
+          Suites: trixie
+          Components: main
+          Architectures: arm64
+          Signed-By: /usr/share/keyrings/debian-archive-keyring.gpg
+          EOF
+
+          cat > "${TEST_APT}/etc/apt/sources.list.d/headless-phone.sources" <<EOF
+          Types: deb
+          URIs: file://${REPO_DIR}
+          Suites: trixie
+          Components: main
+          Architectures: arm64
+          Signed-By: ${TEST_APT}/etc/apt/keyrings/headless-phone.asc
+          EOF
+
+          cat > "${TEST_APT}/apt.conf" <<EOF
+          APT::Architecture "arm64";
+          APT::Architectures { "arm64"; };
+          Acquire::Retries "3";
+          Acquire::Languages "none";
+          Dir::Etc "${TEST_APT}/etc/apt";
+          Dir::Etc::main "${TEST_APT}/etc/apt/apt.conf";
+          Dir::Etc::parts "${TEST_APT}/etc/apt/apt.conf.d";
+          Dir::Etc::sourcelist "/dev/null";
+          Dir::Etc::sourceparts "${TEST_APT}/etc/apt/sources.list.d";
+          Dir::Etc::preferences "/dev/null";
+          Dir::Etc::preferencesparts "${TEST_APT}/etc/apt/preferences.d";
+          Dir::State "${TEST_APT}/state";
+          Dir::State::status "${TEST_APT}/status";
+          Dir::Cache "${TEST_APT}/cache";
+          Dir::Log "${TEST_APT}/log";
+          EOF
+
+          APT_CONFIG="${TEST_APT}/apt.conf" apt-get update -qq
+          POLICY="$(APT_CONFIG="${TEST_APT}/apt.conf" apt-cache policy btop)"
+          echo "${POLICY}"
+          grep -Fq "Candidate: ${BTOP_DEB_VERSION}" <<<"${POLICY}"
+          # Specific-package pins (Package: btop) attach priority 900 to the package version line
+          grep -Fq "${BTOP_DEB_VERSION} 900" <<<"${POLICY}"
+          grep -Fq "file:${REPO_DIR}" <<<"${POLICY}"
+          # Verify pin is scoped to btop (unrelated packages stay at Debian priority 500)
+          HTOP_POLICY="$(APT_CONFIG="${TEST_APT}/apt.conf" apt-cache policy htop)"
+          echo "${HTOP_POLICY}"
+          grep -Eq "^[[:space:]]+500 https://deb\.debian\.org/debian" <<<"${HTOP_POLICY}"
+          if grep -Eq '[[:space:]]900$' <<<"${HTOP_POLICY}"; then
+            echo "ERROR: APT pin leaked to unrelated package htop" >&2
+            exit 1
+          fi
+          echo "Verified ephemeral-signed APT repo, by-hash index, and scoped Pin-Priority 900."
+
+      - name: Upload built arm64 .deb artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: apt-packages-arm64
+          path: out/packages/btop
+          retention-days: 14
+          if-no-files-found: error
+
+  sign-and-deploy:
+    name: Sign Production APT Repo & Deploy GitHub Pages
+    needs: [build-and-verify]
+    if: >-
+      always() &&
+      github.ref == 'refs/heads/master' &&
+      (
+        needs.build-and-verify.result == 'success' ||
+        (
+          needs.build-and-verify.result == 'skipped' &&
+          (
+            github.event_name == 'schedule' ||
+            (github.event_name == 'workflow_dispatch' && inputs.renew_signatures_only == true)
+          )
+        )
+      )
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Download built arm64 .deb artifact
+        if: needs.build-and-verify.result == 'success'
+        uses: actions/download-artifact@v8
+        with:
+          name: apt-packages-arm64
+          path: out/packages/btop
+
+      - name: Install GPG and APT verification tools
+        run: |
+          set -euo pipefail
+          sudo apt-get -o Acquire::Retries=3 update -qq
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
+            ca-certificates curl dpkg-dev gnupg debian-archive-keyring python3
+
+      - name: Sign production APT repository and verify against committed public key
+        env:
+          APT_GPG_PRIVATE_KEY: ${{ secrets.APT_GPG_PRIVATE_KEY }}
+          INPUT_BOOTSTRAP: ${{ inputs.bootstrap }}
+          INPUT_RENEW_ONLY: ${{ inputs.renew_signatures_only }}
+        run: |
+          set -euo pipefail
+          # shellcheck source=/dev/null
+          source packages/btop/VERSIONS.env
+
+          if [[ -z "${APT_GPG_PRIVATE_KEY}" ]]; then
+            echo "ERROR: APT_GPG_PRIVATE_KEY secret is not configured" >&2
+            exit 1
+          fi
+
+          IS_BOOTSTRAP="false"
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" && "${INPUT_BOOTSTRAP}" == "true" ]]; then
+            IS_BOOTSTRAP="true"
+          fi
+          IS_RENEW_ONLY="false"
+          if [[ "${GITHUB_EVENT_NAME}" == "schedule" ]] || \
+             [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" && "${INPUT_RENEW_ONLY}" == "true" ]]; then
+            IS_RENEW_ONLY="true"
+          fi
+          if [[ "${IS_BOOTSTRAP}" == "true" && "${IS_RENEW_ONLY}" == "true" ]]; then
+            echo "ERROR: bootstrap and renew_signatures_only cannot both be true" >&2
+            exit 1
+          fi
+
+          # Keep cleanup path in GPG_WORK_DIR so unsetting GNUPGHOME after signing
+          # never triggers an unbound-variable error in the EXIT trap under set -u.
+          GPG_WORK_DIR="$(mktemp -d /tmp/apt-prod-gpg-XXXXXX)"
+          TEST_APT="$(mktemp -d /tmp/apt-prod-verify-XXXXXX)"
+          LIVE_SNAP="$(mktemp -d /tmp/apt-live-snap-XXXXXX)"
+          trap 'rm -rf "${GPG_WORK_DIR}" "${TEST_APT}" "${LIVE_SNAP}"' EXIT
+          chmod 0700 "${GPG_WORK_DIR}"
+          export GNUPGHOME="${GPG_WORK_DIR}"
+
+          # Import signing key, then immediately unset the raw secret env var so no
+          # subsequent command or subprocess inherits it.
+          gpg --batch --no-tty --import <<<"${APT_GPG_PRIVATE_KEY}" >/dev/null 2>&1
+          unset APT_GPG_PRIVATE_KEY
+
+          FPR="$(gpg --list-secret-keys --with-colons | awk -F: '$1 == "fpr" {print $10; exit}')"
+          test -n "${FPR}"
+
+          PUB_KEY="${PWD}/rootfs/overlay/etc/headless-phone/apt/headless-phone.asc"
+          LIVE_URL="https://dbech.github.io/headless-phone/apt"
+
+          BUILD_EXTRA_ARGS=()
+          DEB_INPUT_DIR="${PWD}/out/packages/btop"
+
+          if [[ "${IS_BOOTSTRAP}" == "true" ]]; then
+            # Refuse bootstrap if a live repo already exists (or on non-404 errors)
+            # so pool immutability can never be bypassed accidentally.
+            PROBE_CODE="$(curl -sS -o /dev/null -w '%{http_code}' "${LIVE_URL}/dists/trixie/InRelease" || echo "000")"
+            if [[ "${PROBE_CODE}" != "404" ]]; then
+              echo "ERROR: bootstrap=true refused because ${LIVE_URL}/dists/trixie/InRelease returned HTTP ${PROBE_CODE} (expected 404 for uninitialized Pages site)." >&2
+              exit 1
+            fi
+            echo "Verified initial bootstrap state (HTTP 404 on live InRelease)."
+          else
+            # Fail-closed authenticated fetch of the currently published repository:
+            # verifies InRelease GPG VALIDSIG, Packages/index SHA-256 & SHA-512,
+            # every published .deb SHA-256, and previous 2 by-hash generations.
+            if ! python3 apt/build_repo.py \
+              --fetch-live-url "${LIVE_URL}" \
+              --public-key "${PUB_KEY}" \
+              --output-dir "${LIVE_SNAP}" \
+              --suite trixie \
+              --component main \
+              --arch arm64 \
+              --retain-by-hash-generations 2; then
+              echo "ERROR: failed to fetch & authenticate live APT repository at ${LIVE_URL}." >&2
+              echo "If this is the very first deployment to GitHub Pages, trigger workflow_dispatch with bootstrap=true." >&2
+              exit 1
+            fi
+            BUILD_EXTRA_ARGS+=(
+              --carry-forward-dir "${LIVE_SNAP}"
+              --existing-packages "${LIVE_SNAP}/dists/trixie/main/binary-arm64/Packages"
+              --retain-by-hash-generations 2
+            )
+            if [[ "${IS_RENEW_ONLY}" == "true" ]]; then
+              echo "Signature-renewal mode: re-signing verified published .deb bytes without rebuilding."
+              DEB_INPUT_DIR="${LIVE_SNAP}/debs"
+            fi
+          fi
+
+          rm -rf "${PWD}/site"
+          mkdir -p "${PWD}/site/apt"
+          python3 apt/build_repo.py \
+            --deb-dir "${DEB_INPUT_DIR}" \
+            --output-dir "${PWD}/site/apt" \
+            --suite trixie \
+            --component main \
+            --origin headless-phone \
+            --label headless-phone \
+            --repo-url "${LIVE_URL}" \
+            --public-key "${PUB_KEY}" \
+            --gpg-key-id "${FPR}" \
+            --gpg-homedir "${GPG_WORK_DIR}" \
+            --valid-days 180 \
+            "${BUILD_EXTRA_ARGS[@]}"
+
+          # Immediately shred temporary private keyring before verification/upload steps.
+          rm -rf "${GPG_WORK_DIR}"
+          unset GNUPGHOME
+
+          touch "${PWD}/site/.nojekyll"
+          cat > "${PWD}/site/index.html" <<'HTML'
+          <!DOCTYPE html>
+          <html lang="en">
+          <head>
+          <meta charset="utf-8">
+          <meta http-equiv="refresh" content="0; url=./apt/">
+          <title>headless-phone APT Repository</title>
+          </head>
+          <body>
+          <p>Redirecting to <a href="./apt/">headless-phone APT Repository</a>…</p>
+          </body>
+          </html>
+          HTML
+
+          # Verify the production signed repository with isolated apt-get against Debian trixie
+          mkdir -p \
+            "${TEST_APT}/etc/apt/apt.conf.d" \
+            "${TEST_APT}/etc/apt/keyrings" \
+            "${TEST_APT}/etc/apt/preferences.d" \
+            "${TEST_APT}/etc/apt/sources.list.d" \
+            "${TEST_APT}/state/lists/partial" \
+            "${TEST_APT}/cache/archives/partial" \
+            "${TEST_APT}/log"
+          : > "${TEST_APT}/etc/apt/apt.conf"
+          : > "${TEST_APT}/status"
+
+          cp "${PWD}/site/apt/headless-phone.asc" "${TEST_APT}/etc/apt/keyrings/headless-phone.asc"
+          chmod 0644 "${TEST_APT}/etc/apt/keyrings/headless-phone.asc"
+          cp "${PWD}/rootfs/overlay/etc/headless-phone/apt/90-headless-phone" \
+            "${TEST_APT}/etc/apt/preferences.d/90-headless-phone"
+
+          cat > "${TEST_APT}/etc/apt/sources.list.d/debian-trixie.sources" <<'EOF'
+          Types: deb
+          URIs: https://deb.debian.org/debian
+          Suites: trixie
+          Components: main
+          Architectures: arm64
+          Signed-By: /usr/share/keyrings/debian-archive-keyring.gpg
+          EOF
+
+          cat > "${TEST_APT}/etc/apt/sources.list.d/headless-phone.sources" <<EOF
+          Types: deb
+          URIs: file://${PWD}/site/apt
+          Suites: trixie
+          Components: main
+          Architectures: arm64
+          Signed-By: ${TEST_APT}/etc/apt/keyrings/headless-phone.asc
+          EOF
+
+          cat > "${TEST_APT}/apt.conf" <<EOF
+          APT::Architecture "arm64";
+          APT::Architectures { "arm64"; };
+          Acquire::Retries "3";
+          Acquire::Languages "none";
+          Dir::Etc "${TEST_APT}/etc/apt";
+          Dir::Etc::main "${TEST_APT}/etc/apt/apt.conf";
+          Dir::Etc::parts "${TEST_APT}/etc/apt/apt.conf.d";
+          Dir::Etc::sourcelist "/dev/null";
+          Dir::Etc::sourceparts "${TEST_APT}/etc/apt/sources.list.d";
+          Dir::Etc::preferences "/dev/null";
+          Dir::Etc::preferencesparts "${TEST_APT}/etc/apt/preferences.d";
+          Dir::State "${TEST_APT}/state";
+          Dir::State::status "${TEST_APT}/status";
+          Dir::Cache "${TEST_APT}/cache";
+          Dir::Log "${TEST_APT}/log";
+          EOF
+
+          APT_CONFIG="${TEST_APT}/apt.conf" apt-get update -qq
+          POLICY="$(APT_CONFIG="${TEST_APT}/apt.conf" apt-cache policy btop)"
+          echo "${POLICY}"
+          VERIFY_VER="${BTOP_DEB_VERSION}"
+          if [[ "${IS_RENEW_ONLY}" == "true" ]]; then
+            # In renew-only mode, verify the highest published btop version from the live index
+            VERIFY_VER="$(awk '/^Package: btop$/{in_b=1; next} /^$/{in_b=0} in_b && /^Version: /{print $2}' \
+              "${PWD}/site/apt/dists/trixie/main/binary-arm64/Packages" | sort -V | tail -n 1)"
+            test -n "${VERIFY_VER}"
+          fi
+          grep -Fq "Candidate: ${VERIFY_VER}" <<<"${POLICY}"
+          grep -Fq "${VERIFY_VER} 900" <<<"${POLICY}"
+          grep -Fq "file:${PWD}/site/apt" <<<"${POLICY}"
+
+      - name: Configure GitHub Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload GitHub Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

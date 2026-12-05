@@ -1,0 +1,6 @@
+Types: deb
+URIs: https://dbech.github.io/headless-phone/apt
+Suites: trixie
+Components: main
+Architectures: arm64
+Signed-By: /etc/apt/keyrings/headless-phone.asc

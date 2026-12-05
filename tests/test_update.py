@@ -3328,27 +3328,58 @@ class TestHeadlessUpdateSystemOverlay(unittest.TestCase):
             self.assertTrue(out_tar.is_file())
             self.assertTrue(out_manifest.is_file())
 
-            # First apply on a legacy node without brownout-guard.service:
-            # enables AND starts brownout-guard.service immediately!
+            # First apply on a legacy node without brownout-guard.service or apt-repo-sync.service:
+            # enables AND starts both services immediately under unmodified SYSTEM_ALLOWLIST_PREFIXES!
             h = FakeDeviceHarness(base / "node", inactive_kind="android")
             h.active_services.discard("brownout-guard.service")
+            h.active_services.discard("apt-repo-sync.service")
             with contextlib.redirect_stdout(io.StringIO()):
                 rc1 = hupd.main(["apply", "--system-bundle", str(out_tar), "--system-only"], ctx=h.ctx)
             self.assertEqual(rc1, 0)
             self.assertIn(["systemctl", "enable", "brownout-guard.service"], h.commands)
             self.assertIn(["systemctl", "restart", "brownout-guard.service"], h.commands)
+            self.assertIn(["systemctl", "enable", "apt-repo-sync.service"], h.commands)
+            self.assertIn(["systemctl", "restart", "apt-repo-sync.service"], h.commands)
             self.assertTrue((h.root / "usr" / "local" / "sbin" / "os-upgrade").is_file())
             self.assertTrue((h.root / "usr" / "local" / "sbin" / "brownout-guard").is_file())
+            self.assertTrue((h.root / "usr" / "local" / "sbin" / "apt-repo-sync").is_file())
+            self.assertTrue((h.root / "etc" / "headless-phone" / "apt" / "headless-phone.asc").is_file())
+            self.assertTrue((h.root / "etc" / "headless-phone" / "apt" / "headless-phone.sources").is_file())
+            self.assertTrue((h.root / "etc" / "headless-phone" / "apt" / "90-headless-phone").is_file())
 
-            # Second apply after user disables & stops brownout-guard.service:
-            # must NOT re-enable or restart it!
+            # Second apply after user disables & stops both services:
+            # must NOT re-enable or restart them!
             h.commands.clear()
             h.active_services.discard("brownout-guard.service")
+            h.active_services.discard("apt-repo-sync.service")
             with contextlib.redirect_stdout(io.StringIO()):
                 rc2 = hupd.main(["apply", "--system-bundle", str(out_tar), "--system-only"], ctx=h.ctx)
             self.assertEqual(rc2, 0)
             self.assertNotIn(["systemctl", "enable", "brownout-guard.service"], h.commands)
             self.assertNotIn(["systemctl", "restart", "brownout-guard.service"], h.commands)
+            self.assertNotIn(["systemctl", "enable", "apt-repo-sync.service"], h.commands)
+            self.assertNotIn(["systemctl", "restart", "apt-repo-sync.service"], h.commands)
+
+    def test_overlay_tree_respects_deployed_ota_allowlist_and_apt_staging(self) -> None:
+        from rootfs import build_system_bundle as bsb
+
+        overlay_dir = REPO_ROOT / "rootfs" / "overlay"
+        staged_paths = []
+        for src in sorted(overlay_dir.rglob("*")):
+            if src.is_dir() or "__pycache__" in src.parts or src.suffix == ".pyc":
+                continue
+            abs_path = "/" + "/".join(src.relative_to(overlay_dir).parts)
+            staged_paths.append(abs_path)
+            ok, reason = hupd.validate_managed_path(abs_path)
+            self.assertTrue(ok, f"overlay path {abs_path} rejected by deployed OTA allowlist: {reason}")
+
+        self.assertIn("/etc/headless-phone/apt/headless-phone.asc", staged_paths)
+        self.assertIn("/etc/headless-phone/apt/headless-phone.sources", staged_paths)
+        self.assertIn("/etc/headless-phone/apt/90-headless-phone", staged_paths)
+        self.assertIn("/usr/local/sbin/apt-repo-sync", staged_paths)
+        self.assertIn("/etc/systemd/system/apt-repo-sync.service", staged_paths)
+        self.assertIn("apt-repo-sync.service", bsb.DEFAULT_ENABLED_SERVICES)
+        self.assertIn("apt-repo-sync.service", bsb.DEFAULT_LIVE_RESTART_SERVICES)
 
     def test_systemd_mask_preservation_disabled_units_and_protected_aliases(self) -> None:
         with tempfile.TemporaryDirectory() as td:
