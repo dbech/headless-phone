@@ -802,10 +802,18 @@ jobs:
           set -euo pipefail
 
           INSTALL_DOCKER="${INPUT_INSTALL_DOCKER:-1}"
+          HEADLESS_VERSION=""
+          if [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
+            HEADLESS_VERSION="${GITHUB_REF_NAME}"
+          elif [[ -n "${GITHUB_SHA:-}" ]]; then
+            HEADLESS_VERSION="git-${GITHUB_SHA:0:12}"
+          fi
           sudo env \
             OUT_DIR="${PWD}/out/${DEVICE}" \
             BOOTSTRAP_MODE=root \
             INSTALL_DOCKER="${INSTALL_DOCKER}" \
+            GITHUB_SHA="${GITHUB_SHA:-}" \
+            HEADLESS_VERSION="${HEADLESS_VERSION}" \
             bash rootfs/build.sh "${DEVICE}"
           sudo chown -R "$(id -u):$(id -g)" "out/${DEVICE}/rootfs"
 
@@ -815,10 +823,19 @@ jobs:
 
           RAW_IMG="out/${DEVICE}/rootfs/rootfs-${DEVICE}.ext4"
           SPARSE_IMG="out/${DEVICE}/rootfs/userdata-${DEVICE}.simg"
+          SYS_BUNDLE="out/${DEVICE}/rootfs/headless-phone-system-${DEVICE}.tar.zst"
           INSTALL_DOCKER="${INPUT_INSTALL_DOCKER:-1}"
 
           test -f "${RAW_IMG}"
           test -f "${SPARSE_IMG}"
+          test -s "${SYS_BUNDLE}"
+
+          echo "--- Checking headless-phone-system-${DEVICE}.tar.zst bundle layout ---"
+          SYS_LIST="$(tar --zstd -tf "${SYS_BUNDLE}")"
+          grep -Fqx 'system-manifest.json' <<<"${SYS_LIST}"
+          grep -Fqx 'SHA256SUMS.txt' <<<"${SYS_LIST}"
+          grep -Fqx 'payload/usr/local/sbin/headless-update.py' <<<"${SYS_LIST}"
+          grep -Fqx 'payload/usr/local/sbin/headless-brownout-guard.py' <<<"${SYS_LIST}"
 
           echo "--- Running e2fsck -fn ---"
           e2fsck -fn "${RAW_IMG}"
@@ -859,6 +876,8 @@ jobs:
             /usr/local/bin/headless-uwb.py \
             /usr/local/bin/headless-wireless-power.py \
             /usr/local/sbin/headless-cloud-init.py \
+            /usr/local/sbin/headless-brownout-guard.py \
+            /usr/local/sbin/headless-update.py \
             /usr/local/lib/headless-camera/headless-camera-worker \
             /usr/local/lib/headless-camera/shim/usf_spectral_api.so \
             /usr/local/lib/headless-camera/shim/libheadless_catpipe_shim.so \
@@ -880,17 +899,36 @@ jobs:
           echo "/usr/local/bin/cloud-init: $(grep -E 'Type:|Fast link dest:' <<<"${CLOUD_INIT_LINK_STAT}" | tr '\n' ' ')"
           grep -Eq 'Type:[[:space:]]+symlink' <<<"${CLOUD_INIT_LINK_STAT}"
           grep -Fq '/usr/local/sbin/headless-cloud-init.py' <<<"${CLOUD_INIT_LINK_STAT}"
-          for dropin_path in \
-            /etc/systemd/system/cloud-init-main.service.d/10-headless-eisdir.conf \
-            /etc/systemd/system/cloud-init-hotplugd.service.d/10-headless-eisdir.conf; do
-            DROPIN_STAT="$(debugfs -R "stat ${dropin_path}" "${RAW_IMG}")"
-            echo "${dropin_path}: $(grep -E 'Type:|Mode:' <<<"${DROPIN_STAT}" | tr '\n' ' ')"
-            grep -Eq 'Type:[[:space:]]+regular' <<<"${DROPIN_STAT}"
-            grep -Eq 'Mode:[[:space:]]+0644' <<<"${DROPIN_STAT}"
+          for link_spec in \
+            "/usr/local/sbin/headless-update:/usr/local/sbin/headless-update.py" \
+            "/usr/local/sbin/headless-brownout-guard:/usr/local/sbin/headless-brownout-guard.py"; do
+            link_path="${link_spec%%:*}"
+            link_want="${link_spec#*:}"
+            LINK_STAT="$(debugfs -R "stat ${link_path}" "${RAW_IMG}")"
+            echo "${link_path}: $(grep -E 'Type:|Fast link dest:' <<<"${LINK_STAT}" | tr '\n' ' ')"
+            grep -Eq 'Type:[[:space:]]+symlink' <<<"${LINK_STAT}"
+            grep -Fq "${link_want}" <<<"${LINK_STAT}"
           done
-          BIONIC_LIB_STAT="$(debugfs -R 'stat /usr/local/lib/headless_bionic.py' "${RAW_IMG}")"
-          grep -Eq 'Type:[[:space:]]+regular' <<<"${BIONIC_LIB_STAT}"
-          grep -Eq 'Mode:[[:space:]]+0644' <<<"${BIONIC_LIB_STAT}"
+          for cfg_path in \
+            /etc/systemd/system/cloud-init-main.service.d/10-headless-eisdir.conf \
+            /etc/systemd/system/cloud-init-hotplugd.service.d/10-headless-eisdir.conf \
+            /etc/systemd/system/headless-brownout-guard.service \
+            /var/lib/headless-phone/installed-system-manifest.json; do
+            CFG_STAT="$(debugfs -R "stat ${cfg_path}" "${RAW_IMG}")"
+            echo "${cfg_path}: $(grep -E 'Type:|Mode:' <<<"${CFG_STAT}" | tr '\n' ' ')"
+            grep -Eq 'Type:[[:space:]]+regular' <<<"${CFG_STAT}"
+            grep -Eq 'Mode:[[:space:]]+0644' <<<"${CFG_STAT}"
+          done
+          for py_lib in \
+            /usr/local/lib/headless_bionic.py \
+            /usr/local/lib/headless_bootctrl.py \
+            /usr/local/lib/headless_bootimg.py; do
+            PY_LIB_STAT="$(debugfs -R "stat ${py_lib}" "${RAW_IMG}")"
+            grep -Eq 'Type:[[:space:]]+regular' <<<"${PY_LIB_STAT}"
+            grep -Eq 'Mode:[[:space:]]+0644' <<<"${PY_LIB_STAT}"
+          done
+          ZSTD_STAT="$(debugfs -R 'stat /usr/bin/zstd' "${RAW_IMG}")"
+          grep -Eq 'Type:[[:space:]]+regular' <<<"${ZSTD_STAT}"
 
           if [[ "${INSTALL_DOCKER}" == "1" ]]; then
             echo "--- Checking /usr/bin/docker and Docker APT source ---"
@@ -929,6 +967,8 @@ jobs:
           INSTALL_DOCKER="${INPUT_INSTALL_DOCKER:-1}"
           RAW_IMG="${PWD}/out/${DEVICE}/rootfs/rootfs-${DEVICE}.ext4"
           SPARSE_IMG="${PWD}/out/${DEVICE}/rootfs/userdata-${DEVICE}.simg"
+          SYS_BUNDLE_SRC="${PWD}/out/${DEVICE}/rootfs/headless-phone-system-${DEVICE}.tar.zst"
+          SYS_BUNDLE_NAME="headless-phone-system-${DEVICE}.tar.zst"
           STAGE="${PWD}/out/ci/rootfs-${DEVICE}"
           ROOTFS_NOTICE_NAME="SOURCES-AND-LICENSES-rootfs-${DEVICE}.txt"
           ROOTFS_SRC_ARCHIVE="rootfs-debian-source-${DEVICE}.tar"
@@ -1171,10 +1211,12 @@ jobs:
           } > "${STAGE}/${ROOTFS_NOTICE_NAME}"
 
           zstd -T0 -c "${SPARSE_IMG}" > "${STAGE}/userdata-${DEVICE}.simg.zst"
+          cp -a "${SYS_BUNDLE_SRC}" "${STAGE}/${SYS_BUNDLE_NAME}"
           (
             cd "${STAGE}"
             LC_ALL=C sha256sum \
               "userdata-${DEVICE}.simg.zst" \
+              "${SYS_BUNDLE_NAME}" \
               "${ROOTFS_SRC_ARCHIVE}" \
               "${ROOTFS_NOTICE_NAME}" \
               > SHA256SUMS.txt
@@ -1186,6 +1228,7 @@ jobs:
           RAW_SZ="$(stat -c%s "${RAW_IMG}")"
           SPARSE_SZ="$(stat -c%s "${SPARSE_IMG}")"
           ZST_SZ="$(stat -c%s "${STAGE}/userdata-${DEVICE}.simg.zst")"
+          SYS_SZ="$(stat -c%s "${STAGE}/${SYS_BUNDLE_NAME}")"
           ROOTFS_SRC_SZ="$(stat -c%s "${STAGE}/${ROOTFS_SRC_ARCHIVE}")"
           if [[ "${INSTALL_DOCKER}" == "1" ]]; then
             DOCKER_DESC="enabled (\`docker-ce=${DOCKER_CE_VERSION}\`)"
@@ -1204,6 +1247,7 @@ jobs:
           | Raw ext4 | ${RAW_SZ} bytes |
           | Android sparse (\`.simg\`) | ${SPARSE_SZ} bytes |
           | Compressed artifact (\`.simg.zst\`) | ${ZST_SZ} bytes |
+          | System OTA bundle | \`${SYS_BUNDLE_NAME}\` (${SYS_SZ} bytes) |
           | Debian source archive | \`${ROOTFS_SRC_ARCHIVE}\` (${DEBIAN_SRC_COUNT} source pkgs, ${ROOTFS_SRC_SZ} bytes) |
           | Source & license notice | \`${ROOTFS_NOTICE_NAME}\` |
           | Verification | \`e2fsck -fn\` + \`debugfs\` spot-checks + \`.dsc\` SHA-256 audit PASS |
@@ -1250,6 +1294,7 @@ jobs:
           bb_src_tars=(release-artifacts/boot-bundle-*/busybox-source-*.tar.zst)
           boot_license_docs=(release-artifacts/boot-bundle-*/SOURCES-AND-LICENSES*.txt)
           rootfs_imgs=(release-artifacts/rootfs-*/userdata-*.simg.zst)
+          system_tars=(release-artifacts/rootfs-*/headless-phone-system-*.tar.zst)
           rootfs_src_tars=(release-artifacts/rootfs-*/rootfs-debian-source-*.tar)
           rootfs_license_docs=(release-artifacts/rootfs-*/SOURCES-AND-LICENSES*.txt)
           test "${#boot_tars[@]}" -gt 0
@@ -1257,6 +1302,7 @@ jobs:
           test "${#bb_src_tars[@]}" -gt 0
           test "${#boot_license_docs[@]}" -gt 0
           test "${#rootfs_imgs[@]}" -gt 0
+          test "${#system_tars[@]}" -gt 0
           test "${#rootfs_src_tars[@]}" -gt 0
           test "${#rootfs_license_docs[@]}" -gt 0
 
@@ -1266,6 +1312,7 @@ jobs:
             "${bb_src_tars[@]}" \
             "${boot_license_docs[@]}" \
             "${rootfs_imgs[@]}" \
+            "${system_tars[@]}" \
             "${rootfs_src_tars[@]}" \
             "${rootfs_license_docs[@]}" \
             release-dist/
@@ -1273,6 +1320,7 @@ jobs:
             cd release-dist
             LC_ALL=C sha256sum \
               headless-phone-boot-*.tar.zst \
+              headless-phone-system-*.tar.zst \
               kernel-source-*.tar.zst \
               busybox-source-*.tar.zst \
               userdata-*.simg.zst \
