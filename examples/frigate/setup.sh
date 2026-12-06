@@ -22,10 +22,12 @@
 #   --no-camera       Skip internal camera publisher (external LAN RTSP cameras only)
 #
 # Other options:
-#   --width W         Camera capture width (default: 1280)
-#   --height H        Camera capture height (default: 720)
-#   --fps F           Camera capture & MFC encode FPS (default: 15)
-#   --bitrate BPS     MFC H.264 bitrate in bps per stream (default: 2000000)
+#   --width W         Camera capture width (default: 1600)
+#   --height H        Camera capture height (default: 1200)
+#   --detect-width W  Frigate detect width (default: auto 960x720 at 1600x1200; <= --width)
+#   --detect-height H Frigate detect height (default: auto aspect-preserving; <= --height)
+#   --fps F           Camera capture & MFC encode FPS (default: 10)
+#   --bitrate BPS     MFC H.264 bitrate in bps per stream (default: 3000000)
 #   --night-mode M    Color night-vision AE: off (default), auto, or on
 #   --max-exposure-ms N Max shutter ms in night mode 33..500 (default: 200)
 #   --max-iso N       Max sensor ISO in night mode 400..10000 (default: 4800)
@@ -48,10 +50,12 @@ CAMERAS_SPEC=""
 HAS_CAMERA_FLAG="0"
 SINGLE_CAMERA_ONLY="0"
 HAS_NO_CAMERA_FLAG="0"
-WIDTH="1280"
-HEIGHT="720"
-FPS="15"
-BITRATE="2000000"
+WIDTH="1600"
+HEIGHT="1200"
+DETECT_WIDTH=""
+DETECT_HEIGHT=""
+FPS="10"
+BITRATE="3000000"
 NIGHT_MODE="off"
 MAX_EXPOSURE_MS="200"
 MAX_ISO="4800"
@@ -96,6 +100,8 @@ while [[ $# -gt 0 ]]; do
       ;;
     --width)        WIDTH="${2:?--width requires a value}"; shift 2 ;;
     --height)       HEIGHT="${2:?--height requires a value}"; shift 2 ;;
+    --detect-width)  DETECT_WIDTH="${2:?--detect-width requires a value}"; shift 2 ;;
+    --detect-height) DETECT_HEIGHT="${2:?--detect-height requires a value}"; shift 2 ;;
     --fps)          FPS="${2:?--fps requires a value}"; shift 2 ;;
     --bitrate)           BITRATE="${2:?--bitrate requires a value}"; shift 2 ;;
     --night-mode)        NIGHT_MODE="${2:?--night-mode requires a value}"; HAS_EXPOSURE_FOCUS_FLAG="1"; shift 2 ;;
@@ -109,7 +115,7 @@ while [[ $# -gt 0 ]]; do
     --force-config) FORCE_CONFIG="1"; shift ;;
     --teardown)     DO_TEARDOWN="1"; shift ;;
     -h|--help)
-      sed -n '2,39p' "$0"
+      awk 'NR>1 { if (/^#/) print; else exit }' "$0"
       exit 0
       ;;
     *)
@@ -303,6 +309,41 @@ fi
 if (( WIDTH < 160 || WIDTH > 4096 || (WIDTH % 2) != 0 || HEIGHT < 120 || HEIGHT > 3072 || (HEIGHT % 2) != 0 )); then
   echo "ERROR: --width/--height must be even integers within 160x120..4096x3072 (got ${WIDTH}x${HEIGHT})" >&2
   exit 2
+fi
+if [[ "${ENABLE_CAMERA}" == "0" && (-n "${DETECT_WIDTH}" || -n "${DETECT_HEIGHT}") ]]; then
+  echo "ERROR: --detect-width/--detect-height cannot be combined with --no-camera" >&2
+  exit 2
+fi
+if [[ (-n "${DETECT_WIDTH}" && -z "${DETECT_HEIGHT}") || (-z "${DETECT_WIDTH}" && -n "${DETECT_HEIGHT}") ]]; then
+  echo "ERROR: --detect-width and --detect-height must be specified together" >&2
+  exit 2
+fi
+if [[ -n "${DETECT_WIDTH}" ]]; then
+  if ! norm_dw="$(normalize_uint "${DETECT_WIDTH}")"; then
+    echo "ERROR: --detect-width must be a non-negative integer (got '${DETECT_WIDTH}')" >&2
+    exit 2
+  fi
+  if ! norm_dh="$(normalize_uint "${DETECT_HEIGHT}")"; then
+    echo "ERROR: --detect-height must be a non-negative integer (got '${DETECT_HEIGHT}')" >&2
+    exit 2
+  fi
+  DETECT_WIDTH="${norm_dw}"
+  DETECT_HEIGHT="${norm_dh}"
+  if (( DETECT_WIDTH < 160 || DETECT_WIDTH > 4096 || (DETECT_WIDTH % 2) != 0 || DETECT_HEIGHT < 120 || DETECT_HEIGHT > 3072 || (DETECT_HEIGHT % 2) != 0 )); then
+    echo "ERROR: --detect-width/--detect-height must be even integers within 160x120..4096x3072 (got ${DETECT_WIDTH}x${DETECT_HEIGHT})" >&2
+    exit 2
+  fi
+  if (( DETECT_WIDTH > WIDTH || DETECT_HEIGHT > HEIGHT )); then
+    echo "ERROR: --detect-width/--detect-height (${DETECT_WIDTH}x${DETECT_HEIGHT}) cannot exceed capture --width/--height (${WIDTH}x${HEIGHT})" >&2
+    exit 2
+  fi
+  aspect_diff=$(( DETECT_WIDTH * HEIGHT - DETECT_HEIGHT * WIDTH ))
+  if (( aspect_diff < 0 )); then
+    aspect_diff=$(( -aspect_diff ))
+  fi
+  if (( aspect_diff * 100 > 5 * DETECT_HEIGHT * WIDTH )); then
+    echo "WARNING: --detect-width/--detect-height (${DETECT_WIDTH}x${DETECT_HEIGHT}) aspect ratio differs from capture --width/--height (${WIDTH}x${HEIGHT}); Frigate will stretch detection frames" >&2
+  fi
 fi
 if (( FPS < 1 || FPS > 60 )); then
   echo "ERROR: --fps must be 1..60 (got ${FPS})" >&2
@@ -598,7 +639,16 @@ if [[ "${FORCE_CONFIG}" == "0" && -f "${CONFIG_PATH}" ]]; then
       fi
     fi
   else
-    python3 "${SCRIPT_DIR}/frigate_config.py" check-cameras --cameras "${CAMERAS_SPEC}" "${CONFIG_PATH}"
+    if [[ -n "${DETECT_WIDTH}" ]]; then
+      echo "ERROR: --detect-width/--detect-height cannot update existing ${CONFIG_PATH} without --force-config" >&2
+      echo "Pass --force-config to regenerate config.yml, or update detect.width/height manually." >&2
+      exit 2
+    fi
+    python3 "${SCRIPT_DIR}/frigate_config.py" check-cameras \
+      --cameras "${CAMERAS_SPEC}" \
+      --width "${WIDTH}" \
+      --height "${HEIGHT}" \
+      "${CONFIG_PATH}"
   fi
 fi
 
@@ -753,10 +803,16 @@ install -d -m 0755 "${STATE_DIR}/config" "${STATE_DIR}/media" "${STATE_DIR}/mode
 install -d -m 0700 /run/headless-frigate
 install -m 0644 "${SCRIPT_DIR}/docker-compose.yml" "${STATE_DIR}/docker-compose.yml"
 if [[ "${FORCE_CONFIG}" == "1" || ! -f "${CONFIG_PATH}" ]]; then
+  RENDER_ARGS=(
+    --cameras "${CAMERAS_SPEC}"
+    --width "${WIDTH}"
+    --height "${HEIGHT}"
+  )
+  if [[ -n "${DETECT_WIDTH}" ]]; then
+    RENDER_ARGS+=(--detect-width "${DETECT_WIDTH}" --detect-height "${DETECT_HEIGHT}")
+  fi
   python3 "${SCRIPT_DIR}/frigate_config.py" render \
-    --cameras "${CAMERAS_SPEC}" \
-    --width "${WIDTH}" \
-    --height "${HEIGHT}" \
+    "${RENDER_ARGS[@]}" \
     -o "${CONFIG_PATH}"
   chmod 0644 "${CONFIG_PATH}"
 fi

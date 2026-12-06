@@ -20,7 +20,7 @@ The Pixel 6 Pro (`raven`) exposes 4 physical image sensors through the GS101 Goo
 | `rear` | `0` | Rear logical multi-cam | Rear (auto-select) | `4080×3072` |
 | `front` | `1` | Sony IMX663 (11 MP) | Front (`2.74 mm`) | `3264×2448` |
 
-**GS101 ISP concurrency limit:** The hardware ISP supports **up to 2 simultaneous active sensors** inside a single `CameraProvider` process (attempting 3+ sensors is rejected by the HAL, and two separate OS processes cannot share `/dev/lwis-*` — enforced by `/run/headless-camera/.hw.lock`). Every 2-camera combination below is verified live at `1280×720`:
+**GS101 ISP concurrency limit:** The hardware ISP supports **up to 2 simultaneous active sensors** inside a single `CameraProvider` process (attempting 3+ sensors is rejected by the HAL, and two separate OS processes cannot share `/dev/lwis-*` — enforced by `/run/headless-camera/.hw.lock`). Every 2-camera combination below is verified live on GS101 (originally at `1280×720`; full-sensor 4:3 `1600×1200 @ 10 fps` with H.264 High+CABAC and decoupled `960×720` detection is now the default):
 
 - **Rear Ultrawide + Rear 4× Telephoto:** `--cameras ultrawide,telephoto` (`0.3` + `0.4` — wide room/yard overview + zoomed 4× close-up from the same mounted side)
 - **Rear + Front:** `--cameras rear,front` (`0` + `1` — both sides of the phone simultaneously; also works on Pixel 6 `oriole`)
@@ -41,8 +41,8 @@ The Pixel 6 Pro (`raven`) exposes 4 physical image sensors through the GS101 Goo
 |                                                                             |
 |  [Host: frigate-camera.service]                                    |
 |    Internal Camera ISP (/dev/lwis-*) — 1 CameraProvider, 1-2 sensors        |
-|      -> camera-ctl stream-multi (1280x720 NV12 per stream pipe)     |
-|      -> 1-2x mfc-encode (/dev/video7 DMA-BUF H.264)             |
+|      -> camera-ctl stream-multi (1600x1200 NV12 @ 10fps per pipe)           |
+|      -> 1-2x mfc-encode (/dev/video7 DMA-BUF H.264 High+CABAC)              |
 |      -> 1-2x ffmpeg (-c:v copy, monotonic wall-clock RTSP push)             |
 |            |                                                                |
 |            v  rtsp://127.0.0.1:8554/<camera_name> (loopback only)           |
@@ -70,7 +70,7 @@ The Pixel 6 Pro (`raven`) exposes 4 physical image sensors through the GS101 Goo
 
 ## Measured Performance (Pixel 6 Pro / `raven`, 512 GiB UFS)
 
-Measured live on Frigate `0.18.3` with stock `/cpu_model.tflite` compiled on-device to `/dev/abrolhos` and `1280×720` Exynos MFC H.264 streams:
+Measured live on Frigate `0.18.3` with stock `/cpu_model.tflite` compiled on-device to `/dev/abrolhos` in short indoor `1280×720` benchmark runs (power from ODPM, battery/ambient temperature baseline; see below for sustained 24/7 dual-stream SoC thermals):
 
 | Metric | Measured Result |
 | --- | --- |
@@ -80,6 +80,23 @@ Measured live on Frigate `0.18.3` with stock `/cpu_model.tflite` compiled on-dev
 | NumPy SSD box decode + per-class NMS | **0.15 ms / frame** |
 | Single camera (`front` 720p → MFC → Frigate + TPU @ 5 FPS) | **0.78 W** (`782 mW`) total SoC ODPM, `4.5 mW` TPU, `28.0 °C` |
 | Dual cameras (`ultrawide` `0.3` + `telephoto` `0.4` 720p → 2× MFC → Frigate + TPU) | **1.30 W** (`1305 mW`) total SoC ODPM, `4.5 mW` TPU, `14.6 ms` detect, `0.0` skipped FPS, `34.1 °C` |
+
+### Default 4:3 Capture, Decoupled Detection & Thermal Trade-offs
+
+By default, `setup.sh` captures and encodes at full-sensor 4:3 **`1600×1200 @ 10 fps`** (**`3 Mbps`**, `gop = 20`, H.264 High Profile + CABAC + 8×8 DCT, leaving B-frames disabled for low-latency WebRTC/MSE) and decouples Frigate's `detect` stream to exact-4:3 **`960×720 @ 5 fps`** (`--detect-width` / `--detect-height`). Live view and recordings keep the full `1600×1200` sensor frame (+56% pixels vs `1280×960`, with no 16:9 vertical crop), while decoupled detection cuts `frigate.process` CPU ~35–40% and keeps snapshots and object crops crisp. Compared to higher-rate dual-stream configs (`15 fps` / full-frame detection at ~91–93 °C), this drops sustained dual-stream Pixel 6 Pro SoC junction temperatures to ~77–79 °C.
+
+When custom capture dimensions are passed without `--detect-width` / `--detect-height`, `setup.sh` auto-derives an even aspect-preserving detect size (matching capture dimensions if `<= 960` wide, or scaling width to `960` otherwise).
+
+| Mode (Dual-Stream) | Capture / Record | Default Detect | Notes & Thermal Trade-off |
+| --- | --- | --- | --- |
+| Cool / low-bandwidth | `1280×960 @ 10 fps` | `960×720` | Lowest ISP + MFC load and coolest operation while keeping full 4:3 vertical FOV. |
+| **Default sweet spot** | **`1600×1200 @ 10 fps`** (`3 Mbps`) | **`960×720`** | +56% pixels vs `1280×960`; sustained dual-stream Pixel 6 Pro SoC ~77–79 °C (down from ~91–93 °C at higher capture/detect loads). |
+| Smoother motion | `1600×1200 @ 12 fps` | `960×720` | Same 4:3 detail with 20% higher cadence (`gop = 24`) and modestly warmer sustained thermals. |
+| High-detail inspection | `2048×1536 @ 10 fps` | `960×720` | Highest detail for distant subjects; substantially warmer in dual-stream mode — best for single-camera setups or active/heatsink cooling. |
+
+> **Upgrading from older `1280×720` installs:** Re-running `setup.sh` preserves an existing `/var/lib/headless-frigate/config/config.yml` unless `--force-config` is passed. When upgrading to the 4:3 defaults, pass `--force-config` (or manually update `detect.width: 960` / `detect.height: 720` in `config.yml`) so detection frames match the 4:3 stream instead of stretching to 16:9.
+>
+> **Frigate 0.18 Live Dashboard note:** Frigate 0.18 snaps 4:3 camera tiles into 16:9 boxes on the Live Dashboard (addressed upstream in [`blakeblackshear/frigate#23153`](https://github.com/blakeblackshear/frigate/issues/23153) for post-0.18 releases). Single-camera live views, snapshots, and recordings render the full native 4:3 frame without cropping.
 
 ---
 
@@ -120,8 +137,10 @@ Then open the authenticated Frigate Web UI in a browser on your LAN:
 ### Useful Options
 
 ```bash
-# Custom resolution / framerate / bitrate per stream:
-sudo bash examples/frigate/setup.sh --cameras ultrawide,telephoto --width 1280 --height 720 --fps 15 --bitrate 2000000
+# Custom resolution / detect resolution / framerate / bitrate per stream:
+sudo bash examples/frigate/setup.sh --cameras ultrawide,telephoto \
+  --width 1600 --height 1200 --detect-width 960 --detect-height 720 \
+  --fps 10 --bitrate 3000000
 
 # Check service and detector health:
 systemctl status frigate-tpu.service frigate-camera.service

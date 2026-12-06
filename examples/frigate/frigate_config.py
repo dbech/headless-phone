@@ -19,6 +19,15 @@ import sys
 
 MAX_CONCURRENT_CAMERAS = 2
 PUBLISHER_MARKER = "headless-frigate-camera"
+DEFAULT_CAPTURE_WIDTH = 1600
+DEFAULT_CAPTURE_HEIGHT = 1200
+DEFAULT_DETECT_MAX_WIDTH = 960
+DEFAULT_DETECT_WIDTH = 960
+DEFAULT_DETECT_HEIGHT = 720
+MIN_CAPTURE_WIDTH = 160
+MAX_CAPTURE_WIDTH = 4096
+MIN_CAPTURE_HEIGHT = 120
+MAX_CAPTURE_HEIGHT = 3072
 
 # Friendly lens aliases for Pixel 6 / 6 Pro (GS101 Google Camera HAL).
 CAMERA_ALIASES: dict[str, tuple[str, str]] = {
@@ -60,6 +69,79 @@ _ENABLED_VAL_RE = re.compile(
     re.IGNORECASE,
 )
 _FALSE_TOKENS = frozenset({"false", "no", "off", "0"})
+
+
+def _validate_even_dimensions(width: int, height: int, *, label: str) -> None:
+    if (
+        not isinstance(width, int)
+        or isinstance(width, bool)
+        or not isinstance(height, int)
+        or isinstance(height, bool)
+        or width < MIN_CAPTURE_WIDTH
+        or width > MAX_CAPTURE_WIDTH
+        or (width % 2) != 0
+        or height < MIN_CAPTURE_HEIGHT
+        or height > MAX_CAPTURE_HEIGHT
+        or (height % 2) != 0
+    ):
+        raise ValueError(
+            f"{label} must be even integers within "
+            f"{MIN_CAPTURE_WIDTH}x{MIN_CAPTURE_HEIGHT}..{MAX_CAPTURE_WIDTH}x{MAX_CAPTURE_HEIGHT} "
+            f"(got {width}x{height})"
+        )
+
+
+def default_detect_dimensions(
+    capture_width: int,
+    capture_height: int,
+    *,
+    max_width: int = DEFAULT_DETECT_MAX_WIDTH,
+) -> tuple[int, int]:
+    """Compute aspect-preserving even Frigate detect dimensions from capture dimensions.
+
+    Matches capture dimensions when already <= max_width (default 960) wide; otherwise
+    scales width to max_width and height to the nearest even integer preserving aspect
+    ratio (e.g. 1600x1200 -> 960x720, 1280x720 -> 960x540, 2048x1536 -> 960x720).
+    For extreme ultra-wide aspect ratios (>8:1), height is clamped to at least
+    MIN_CAPTURE_HEIGHT (120, or capture_height if smaller) to remain within valid
+    Frigate detect bounds.
+    """
+    _validate_even_dimensions(capture_width, capture_height, label="capture width/height")
+    if (
+        not isinstance(max_width, int)
+        or isinstance(max_width, bool)
+        or max_width < MIN_CAPTURE_WIDTH
+        or (max_width % 2) != 0
+    ):
+        raise ValueError(f"max_width must be an even integer >= {MIN_CAPTURE_WIDTH}, got {max_width}")
+    if capture_width <= max_width:
+        return capture_width, capture_height
+    detect_w = max_width
+    detect_h = 2 * ((capture_height * detect_w + capture_width) // (2 * capture_width))
+    detect_h = max(min(capture_height, MIN_CAPTURE_HEIGHT), min(capture_height, detect_h))
+    return detect_w, detect_h
+
+
+def resolve_detect_dimensions(
+    capture_width: int,
+    capture_height: int,
+    detect_width: int | None = None,
+    detect_height: int | None = None,
+) -> tuple[int, int]:
+    """Validate and resolve Frigate detect (width, height) against capture dimensions."""
+    _validate_even_dimensions(capture_width, capture_height, label="capture width/height")
+    if (detect_width is None) != (detect_height is None):
+        raise ValueError("--detect-width and --detect-height must be specified together")
+    if detect_width is None and detect_height is None:
+        return default_detect_dimensions(capture_width, capture_height)
+    assert detect_width is not None and detect_height is not None
+    _validate_even_dimensions(detect_width, detect_height, label="detect width/height")
+    if detect_width > capture_width or detect_height > capture_height:
+        raise ValueError(
+            f"detect resolution ({detect_width}x{detect_height}) cannot exceed "
+            f"capture resolution ({capture_width}x{capture_height})"
+        )
+    return detect_width, detect_height
 
 
 def parse_camera_spec(raw: str) -> tuple[int, int | None, str]:
@@ -236,11 +318,16 @@ def resolve_focus_distance(raw_focus: str, selected_cameras: list[tuple[str, str
 def render_config_yml(
     cameras: list[tuple[str, str]],
     *,
-    width: int = 1280,
-    height: int = 720,
+    width: int = DEFAULT_CAPTURE_WIDTH,
+    height: int = DEFAULT_CAPTURE_HEIGHT,
+    detect_width: int | None = None,
+    detect_height: int | None = None,
     detect_fps: int = 5,
 ) -> str:
     """Render a Frigate 0.18 config.yml for the user's chosen camera(s) (or empty if none)."""
+    detect_w, detect_h = resolve_detect_dimensions(width, height, detect_width, detect_height)
+    if not isinstance(detect_fps, int) or isinstance(detect_fps, bool) or detect_fps < 1:
+        raise ValueError(f"detect_fps must be an integer >= 1, got {detect_fps}")
     lines: list[str] = [
         "# Frigate NVR configuration for Pixel 6 / 6 Pro (headless-phone)",
         "#",
@@ -293,8 +380,8 @@ def render_config_yml(
                     "            - record",
                     "    detect:",
                     "      enabled: true",
-                    f"      width: {width}",
-                    f"      height: {height}",
+                    f"      width: {detect_w}",
+                    f"      height: {detect_h}",
                     f"      fps: {detect_fps}",
                     "    objects:",
                     "      track:",
@@ -1016,6 +1103,97 @@ def verify_cameras_ready_in_yaml(path: pathlib.Path, expected_names: list[str]) 
     return issues
 
 
+def _camera_detect_dimensions(
+    lines: list[str], start: int, end: int
+) -> tuple[int, int] | None:
+    """Best-effort extraction of integer `cameras.<name>.detect.{width,height}` values."""
+    child_indent: int | None = None
+    det_span: tuple[int, int] | None = None
+    top_children: list[tuple[str, int, str]] = []
+    for i in range(start + 1, end):
+        raw = lines[i]
+        sc = _strip_comment(raw)
+        if not sc.strip():
+            continue
+        indent = len(raw) - len(raw.lstrip(" "))
+        if child_indent is None:
+            child_indent = indent
+        if indent == child_indent:
+            key, rest = _parse_block_key(sc.lstrip(" "))
+            if key is not None:
+                top_children.append((key, i, rest))
+    for idx, (key, st_idx, rest) in enumerate(top_children):
+        if key == "detect" and not rest:
+            nxt = top_children[idx + 1][1] if idx + 1 < len(top_children) else end
+            det_span = (st_idx, nxt)
+            break
+    if det_span is None:
+        return None
+    det_start, det_end = det_span
+    det_indent: int | None = None
+    det_w: int | None = None
+    det_h: int | None = None
+    for i in range(det_start + 1, det_end):
+        raw = lines[i]
+        sc = _strip_comment(raw)
+        if not sc.strip():
+            continue
+        indent = len(raw) - len(raw.lstrip(" "))
+        if det_indent is None:
+            det_indent = indent
+        if indent == det_indent:
+            key, rest = _parse_block_key(sc.lstrip(" "))
+            if key in ("width", "height") and rest.isdigit():
+                val = int(rest)
+                if val > 0:
+                    if key == "width":
+                        det_w = val
+                    else:
+                        det_h = val
+    if det_w is not None and det_h is not None:
+        return det_w, det_h
+    return None
+
+
+def check_detect_dimensions_warnings(
+    path: pathlib.Path,
+    expected_names: list[str],
+    capture_width: int,
+    capture_height: int,
+) -> list[str]:
+    """Return non-fatal warnings when existing camera detect dims conflict with capture dims."""
+    _validate_even_dimensions(capture_width, capture_height, label="capture width/height")
+    rec_w, rec_h = default_detect_dimensions(capture_width, capture_height)
+    lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
+    cam_idx, cam_end = _find_top_level_cameras_block(lines, path)
+    if cam_idx is None:
+        return []
+    blocks = {
+        name: (start, end)
+        for name, start, end, _indent in _list_camera_blocks(lines, cam_idx, cam_end, path)
+    }
+    warnings: list[str] = []
+    for name in expected_names:
+        span = blocks.get(name)
+        if span is None:
+            continue
+        dims = _camera_detect_dimensions(lines, span[0], span[1])
+        if dims is None:
+            continue
+        det_w, det_h = dims
+        if det_w > capture_width or det_h > capture_height:
+            warnings.append(
+                f"camera '{name}' has detect {det_w}x{det_h} exceeding capture {capture_width}x{capture_height} "
+                f"(recommended detect: {rec_w}x{rec_h})"
+            )
+        elif abs(det_w * capture_height - det_h * capture_width) * 100 > 5 * det_h * capture_width:
+            warnings.append(
+                f"camera '{name}' has detect {det_w}x{det_h} whose aspect ratio does not match "
+                f"capture {capture_width}x{capture_height} (recommended detect: {rec_w}x{rec_h})"
+            )
+    return warnings
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="frigate_config.py")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -1032,8 +1210,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     sp_gen = sub.add_parser("render", help="Render Frigate config.yml to a target path.")
     sp_gen.add_argument("--cameras", default="")
-    sp_gen.add_argument("--width", type=int, default=1280)
-    sp_gen.add_argument("--height", type=int, default=720)
+    sp_gen.add_argument("--width", type=int, default=DEFAULT_CAPTURE_WIDTH)
+    sp_gen.add_argument("--height", type=int, default=DEFAULT_CAPTURE_HEIGHT)
+    sp_gen.add_argument("--detect-width", type=int, default=None)
+    sp_gen.add_argument("--detect-height", type=int, default=None)
     sp_gen.add_argument("--detect-fps", type=int, default=5)
     sp_gen.add_argument("-o", "--output", type=pathlib.Path, required=True)
 
@@ -1042,6 +1222,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     sp_chk = sub.add_parser("check-cameras", help="Verify chosen cameras are enabled and wired in config.yml.")
     sp_chk.add_argument("--cameras", required=True)
+    sp_chk.add_argument("--width", type=int, default=None)
+    sp_chk.add_argument("--height", type=int, default=None)
     sp_chk.add_argument("config", type=pathlib.Path)
     return p
 
@@ -1061,7 +1243,12 @@ def main(argv: list[str] | None = None) -> int:
         if args.cmd == "render":
             pairs = resolve_camera_selection(args.cameras) if args.cameras.strip() else []
             text = render_config_yml(
-                pairs, width=args.width, height=args.height, detect_fps=args.detect_fps
+                pairs,
+                width=args.width,
+                height=args.height,
+                detect_width=args.detect_width,
+                detect_height=args.detect_height,
+                detect_fps=args.detect_fps,
             )
             args.output.write_text(text, encoding="utf-8")
             return 0
@@ -1072,8 +1259,11 @@ def main(argv: list[str] | None = None) -> int:
                 return 10
             return 0
         if args.cmd == "check-cameras":
+            if (args.width is None) != (args.height is None):
+                raise ValueError("--width and --height must be specified together")
             pairs = resolve_camera_selection(args.cameras)
-            issues = verify_cameras_ready_in_yaml(args.config, [n for n, _ in pairs])
+            names = [n for n, _ in pairs]
+            issues = verify_cameras_ready_in_yaml(args.config, names)
             if issues:
                 sys.stderr.write(
                     f"ERROR: existing {args.config} does not match selected camera(s):\n"
@@ -1081,6 +1271,17 @@ def main(argv: list[str] | None = None) -> int:
                     + "Pass --force-config to regenerate config.yml, or update config.yml manually.\n"
                 )
                 return 2
+            if args.width is not None and args.height is not None:
+                warnings = check_detect_dimensions_warnings(
+                    args.config, names, args.width, args.height
+                )
+                if warnings:
+                    sys.stderr.write(
+                        f"WARNING: existing {args.config} detect settings may be stale for "
+                        f"{args.width}x{args.height} capture:\n"
+                        + "".join(f"  - {item}\n" for item in warnings)
+                        + "Pass --force-config to regenerate config.yml, or update detect.width/height manually.\n"
+                    )
             return 0
     except ValueError as exc:
         sys.stderr.write(f"ERROR: {exc}\n")

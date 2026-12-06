@@ -4,7 +4,8 @@
 # whichever 1 or 2 camera(s) you pass to `--cameras` (for example
 # `--cameras ultrawide,telephoto`, `--cameras rear,front`, or `--no-camera`).
 # This file is a reference template showing dual-lens Rear Ultrawide + Rear 4x
-# Telephoto with the Google Tensor Edge TPU ZMQ detector.
+# Telephoto with the Google Tensor Edge TPU ZMQ detector, full-sensor 4:3
+# 1600x1200@10fps capture/recording, and decoupled 960x720 detection.
 
 mqtt:
   enabled: false
@@ -43,7 +44,7 @@ cameras:
             - record
     detect:
       enabled: true
-      width: 1280
+      width: 960
       height: 720
       fps: 5
     objects:
@@ -73,7 +74,7 @@ cameras:
             - record
     detect:
       enabled: true
-      width: 1280
+      width: 960
       height: 720
       fps: 5
     objects:

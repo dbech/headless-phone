@@ -47,14 +47,32 @@ import { Aside, Steps, Tabs, TabItem } from '@astrojs/starlight/components';
 </figure>
 
 1. **`frigate-tpu.service`** runs `/usr/local/lib/headless-frigate/tpu-zmq-bridge.py` over `ipc:///run/headless-frigate/zmq_detector` (`0600`). On first startup, Frigate uploads its bundled `/cpu_model.tflite` (320×320 INT8 MobileDet COCO) over the local socket; the bridge strips CPU post-processing, compiles it on-device to an Abrolhos `.dgc` in **0.71 s**, caches it under `/var/lib/headless-frigate/models/`, and runs inference at **~272 FPS** burst (3.68 ms) with **0.15 ms** vectorized NumPy SSD decoding & NMS.
-2. **`frigate-camera.service`** (optional) runs `/usr/local/lib/headless-frigate/camera-mfc-publisher.py`, capturing 1–2 internal lenses via `camera-ctl`, hardware-encoding H.264 on Exynos MFC (`/dev/video7`), and remuxing with `ffmpeg -c:v copy` (zero CPU re-encoding) into Frigate's loopback `go2rtc` server (`rtsp://127.0.0.1:8554/<name>`).
+2. **`frigate-camera.service`** (optional) runs `/usr/local/lib/headless-frigate/camera-mfc-publisher.py`, capturing 1–2 internal lenses at full-sensor 4:3 (default `1600×1200 @ 10 fps`) via `camera-ctl`, hardware-encoding H.264 High Profile + CABAC + 8×8 DCT (0 B-frames) on Exynos MFC (`/dev/video7`), and remuxing with `ffmpeg -c:v copy` (zero CPU re-encoding) into Frigate's loopback `go2rtc` server (`rtsp://127.0.0.1:8554/<name>`).
 
-## Verified Live Performance *(Pixel 6 Pro `raven`)*
+## Verified Live Performance *(Pixel 6 Pro `raven`, short indoor 720p ODPM baseline)*
 
-| Workload | Total SoC Power (ODPM) | TPU Rail | Detect Speed | Temperature |
+| Workload | Total SoC Power (ODPM) | TPU Rail | Detect Speed | Battery/Ambient Temp |
 |---|---|---|---|---|
 | **1 camera** (`front` 720p → MFC → Frigate + TPU @ 5 FPS) | **0.78 W** (`782 mW`) | `4.5 mW` | ~14 ms | `28.0 °C` |
 | **2 simultaneous cameras** (`ultrawide` + `telephoto` 720p → 2× MFC → Frigate + TPU) | **1.30 W** (`1305 mW`) | `4.5 mW` | `14.6 ms` (`0.0` skipped FPS) | `34.1 °C` |
+
+## 4:3 Capture Defaults, Decoupled Detection & Thermal Trade-offs
+
+By default, `setup.sh` captures and records full-sensor 4:3 **`1600×1200 @ 10 fps`** (`3 Mbps`, `gop = 20`, H.264 High Profile + CABAC + 8×8 DCT, leaving B-frames disabled for low-latency WebRTC/MSE) while decoupling Frigate's `detect` stream to exact-4:3 **`960×720 @ 5 fps`**. Using the native 4:3 sensor delivers **+56% more pixels than `1280×960`** without the vertical crop of 16:9 modes, cuts `frigate.process` CPU **~35–40%**, and keeps live views, recordings, snapshots, and crops at crisp full capture resolution. Compared to higher-rate dual-stream configs (`15 fps` / full-frame detection at ~91–93 °C), sustained 24/7 dual-stream Pixel 6 Pro SoC junction temperatures drop to **~77–79 °C**.
+
+When you specify custom `--width` / `--height` without `--detect-width` / `--detect-height`, `setup.sh` automatically chooses an even, aspect-preserving detect size (matching capture dimensions if `<= 960` px wide, or scaling width to `960` otherwise).
+
+| Operating Point | Capture / Record | Default Detect | Trade-off |
+|---|---|---|---|
+| Cool / low-bandwidth | `1280×960 @ 10 fps` | `960×720` | Lowest ISP/MFC load and coolest operation while preserving full 4:3 vertical field of view. |
+| **Default sweet spot** | **`1600×1200 @ 10 fps`** (`3 Mbps`) | **`960×720`** | Best balance of sharpness and sustained dual-stream SoC junction thermals (~77–79 °C on Pixel 6 Pro, down from ~91–93 °C at higher loads). |
+| Smoother motion | `1600×1200 @ 12 fps` | `960×720` | 20% higher frame cadence (`gop = 24`) at the same 4:3 detail with slightly higher sustained heat. |
+| High-detail inspection | `2048×1536 @ 10 fps` | `960×720` | Maximum detail for distant subjects; runs significantly hotter in dual-stream mode — best for single-camera deployments or active/heatsink cooling. |
+
+<Aside type="note" title="Upgrading from 1280×720 and Frigate 0.18 4:3 dashboard tiles">
+  - **Upgrading existing installs:** `setup.sh` preserves an existing `/var/lib/headless-frigate/config/config.yml` unless `--force-config` is passed. When upgrading from older `1280×720` defaults, pass `--force-config` (or manually update `detect.width: 960` / `detect.height: 720`) so detection frames match the 4:3 stream.
+  - **Frigate `0.18` Live Dashboard:** Frigate `0.18` snaps 4:3 camera tiles into 16:9 boxes on the Live Dashboard (addressed upstream in [`blakeblackshear/frigate#23153`](https://github.com/blakeblackshear/frigate/issues/23153) for post-0.18 releases). Opening an individual camera, snapshots, or recordings shows the full uncropped 4:3 frame.
+</Aside>
 
 ## Deployment
 
@@ -98,6 +116,18 @@ Copy `examples/frigate/` to the phone (or clone the repo on the phone) and run `
 
     Because the Tensor Edge TPU sustains **~270 FPS** on MobileDet COCO, a single Pixel 6 / 6 Pro can serve object detection for dozens of 5 FPS LAN camera feeds.
   </TabItem>
+
+  <TabItem label="Custom Resolution & Detect Override">
+    ```bash
+    # Override capture and decoupled detect resolution explicitly (--force-config regenerates config.yml):
+    sudo bash examples/frigate/setup.sh \
+      --cameras ultrawide,telephoto \
+      --width 1600 --height 1200 \
+      --detect-width 960 --detect-height 720 \
+      --fps 10 --bitrate 3000000 \
+      --force-config
+    ```
+  </TabItem>
 </Tabs>
 
 *(You can also pre-enable Frigate bootstrap directly during first-boot provisioning in the [WebUSB Installer](/getting-started/web-installer/).)*
@@ -133,9 +163,10 @@ Copy `examples/frigate/` to the phone (or clone the repo on the phone) and run `
 | `--cameras <LIST>` | *(choose one)* | 1–2 comma-separated aliases, raw specs (`N`/`N.P`), or `name=spec` pairs. |
 | `--camera <SPEC>` | *(choose one)* | Single-camera shorthand. |
 | `--no-camera` | *(choose one)* | External LAN RTSP cameras only; disables internal publisher blocks in existing `config.yml` while preserving external `go2rtc` streams. |
-| `--width` / `--height` | `1280` / `720` | Even integers: `160..4096` and `120..3072`. |
-| `--fps` | `15` | `1..60` (also sets encoder `--gop $((FPS * 2))`). |
-| `--bitrate` | `2000000` | Target H.264 bitrate in bps (`> 0`). |
+| `--width` / `--height` | `1600` / `1200` | Even integers: `160..4096` and `120..3072` (full-sensor 4:3 capture/record/live). |
+| `--detect-width` / `--detect-height` | `960` / `720` *(auto)* | Optional even integers (`160..4096` / `120..3072`, `<=` capture dims; must be given together; requires `--force-config` if `config.yml` already exists; incompatible with `--no-camera`). Defaults to aspect-preserving `<= 960` px wide. |
+| `--fps` | `10` | `1..60` (also sets encoder `--gop $((FPS * 2))`, i.e. 2 s IDR cadence). |
+| `--bitrate` | `3000000` | Target H.264 High+CABAC bitrate in bps (`> 0`). |
 | `--night-mode` | `off` | `off`, `auto`, or `on` slow-shutter color night vision. |
 | `--max-exposure-ms` | `200` | `33..500` ms. |
 | `--max-iso` | `4800` | `400..10000`. |
