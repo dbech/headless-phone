@@ -187,6 +187,7 @@ describe("cloud-init NoCloud seed generation (tools/mkconfig.py parity + extensi
     expect(seed["user-data"]).toContain("/etc/systemd/system/frigate-bootstrap.timer");
     expect(seed["user-data"]).toContain("Type=simple");
     expect(seed["user-data"]).toContain("EXPECTED_SHA256=");
+    expect(seed["user-data"]).toContain("--cameras ultrawide,telephoto --width 1600 --height 1200 --fps 10 --bitrate 3000000");
     expect(seed["user-data"]).toContain('grep -q "/usr/local/bin/tpu-ctl"');
     expect(seed["user-data"]).toContain("test -S /run/headless-frigate/zmq_detector");
     expect(seed["user-data"]).toContain("systemctl is-active --quiet frigate-camera.service");

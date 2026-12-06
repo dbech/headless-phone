@@ -45,6 +45,7 @@ DEFAULT_DMA_HEAP = "/dev/dma_heap/system"
 DEFAULT_BITRATE = 4_000_000
 DEFAULT_GOP = 60
 DEFAULT_FPS = 30.0
+DEFAULT_H264_PROFILE = "high"
 DEFAULT_TEST_WIDTH = 1920
 DEFAULT_TEST_HEIGHT = 1080
 DEFAULT_TEST_DURATION = 5.0
@@ -137,10 +138,28 @@ V4L2_CID_MPEG_VIDEO_GOP_CLOSURE = 0x009909CC
 V4L2_CID_MPEG_VIDEO_BITRATE = 0x009909CF
 V4L2_CID_MPEG_VIDEO_FRAME_RC_ENABLE = 0x009909D7
 V4L2_CID_MPEG_VIDEO_HEADER_MODE = 0x009909D8
+V4L2_CID_MPEG_VIDEO_H264_8X8_TRANSFORM = 0x00990A63
+V4L2_CID_MPEG_VIDEO_H264_ENTROPY_MODE = 0x00990A65
+V4L2_CID_MPEG_VIDEO_H264_PROFILE = 0x00990A6B
 V4L2_CID_MPEG_VIDEO_PREPEND_SPSPPS_TO_IDR = 0x00990A84
 
 V4L2_MPEG_VIDEO_HEADER_MODE_SEPARATE = 0
 V4L2_MPEG_VIDEO_HEADER_MODE_JOINED_WITH_1ST_FRAME = 1
+
+V4L2_MPEG_VIDEO_H264_ENTROPY_MODE_CAVLC = 0
+V4L2_MPEG_VIDEO_H264_ENTROPY_MODE_CABAC = 1
+
+V4L2_MPEG_VIDEO_H264_PROFILE_BASELINE = 0
+V4L2_MPEG_VIDEO_H264_PROFILE_MAIN = 2
+V4L2_MPEG_VIDEO_H264_PROFILE_HIGH = 4
+
+# H.264 profile presets: (V4L2 profile enum, entropy mode, 8x8 DCT transform).
+# B-frames are intentionally left at 0 so live MSE/WebRTC pipelines stay low-latency.
+H264_PROFILES: dict[str, tuple[int, int, int]] = {
+    "baseline": (V4L2_MPEG_VIDEO_H264_PROFILE_BASELINE, V4L2_MPEG_VIDEO_H264_ENTROPY_MODE_CAVLC, 0),
+    "main": (V4L2_MPEG_VIDEO_H264_PROFILE_MAIN, V4L2_MPEG_VIDEO_H264_ENTROPY_MODE_CABAC, 0),
+    "high": (V4L2_MPEG_VIDEO_H264_PROFILE_HIGH, V4L2_MPEG_VIDEO_H264_ENTROPY_MODE_CABAC, 1),
+}
 
 # Samsung Exynos MFC custom V4L2 encoder controls (verified via VIDIOC_QUERYCTRL
 # and live bitstream inspection on GS101 /dev/video7)
@@ -789,6 +808,8 @@ class ExynosMfcEncoder:
         bitrate: int = DEFAULT_BITRATE,
         gop: int = DEFAULT_GOP,
         fps: float = DEFAULT_FPS,
+        h264_profile: str = DEFAULT_H264_PROFILE,
+        warn_h264_profile: bool = False,
         out_buffers: int = DEFAULT_OUT_BUFFERS,
         cap_buffers: int = DEFAULT_CAP_BUFFERS,
         poll_timeout_s: float = 5.0,
@@ -797,6 +818,10 @@ class ExynosMfcEncoder:
         validate_dimensions(width, height)
         if codec not in CODEC_FOURCC:
             raise ValueError(f"unsupported codec {codec!r}; expected one of {', '.join(CODEC_FOURCC)}")
+        if h264_profile not in H264_PROFILES:
+            raise ValueError(
+                f"unsupported h264_profile {h264_profile!r}; expected one of {', '.join(H264_PROFILES)}"
+            )
         if bitrate <= 0:
             raise ValueError(f"bitrate must be positive, got {bitrate}")
         if gop < 1:
@@ -808,6 +833,8 @@ class ExynosMfcEncoder:
         self.width = width
         self.height = height
         self.codec = codec
+        self.h264_profile = h264_profile
+        self.warn_h264_profile = warn_h264_profile
         self.device = device
         self.dma_heap = dma_heap
         self.bitrate = bitrate
@@ -1023,9 +1050,31 @@ class ExynosMfcEncoder:
             if self.codec == "h264":
                 # Exynos MFC encodes only frame 0 as IDR (NAL 5) and subsequent GOP boundaries as
                 # non-IDR I-slices unless GOP_CLOSURE=1 is explicitly set (despite QUERYCTRL def=1).
-                # Gate strictly to H.264 because Exynos MFC's GOP_CLOSURE setter writes into
-                # `codec.h264.open_gop` inside a shared codec union (clobbering HEVC/VP8/VP9 fields).
+                # Gate strictly to H.264 because Exynos MFC's H.264 setters write into
+                # `codec.h264.*` inside a shared codec union (clobbering HEVC/VP8/VP9 fields).
                 self._set_ctrl_best_effort(V4L2_CID_MPEG_VIDEO_GOP_CLOSURE, 1, "gop_closure")
+                # Configure H.264 profile (default High + CABAC + 8x8 DCT, 0 B-frames for
+                # low-latency MSE/WebRTC). Gate entropy & 8x8 transform on profile acceptance
+                # so a Baseline-only driver never gets mismatched CABAC/8x8 settings.
+                profile_val, entropy_val, transform_8x8 = H264_PROFILES[self.h264_profile]
+                if self._set_ctrl_best_effort(
+                    V4L2_CID_MPEG_VIDEO_H264_PROFILE,
+                    profile_val,
+                    "h264_profile",
+                    warn=self.warn_h264_profile,
+                ):
+                    self._set_ctrl_best_effort(
+                        V4L2_CID_MPEG_VIDEO_H264_ENTROPY_MODE,
+                        entropy_val,
+                        "h264_entropy_mode",
+                        warn=self.warn_h264_profile,
+                    )
+                    self._set_ctrl_best_effort(
+                        V4L2_CID_MPEG_VIDEO_H264_8X8_TRANSFORM,
+                        transform_8x8,
+                        "h264_8x8_transform",
+                        warn=self.warn_h264_profile,
+                    )
             elif self.codec == "hevc" and is_mfc:
                 # On GS101 MFC, HEVC emits non-IDR TRAIL_R I-slices after frame 0 unless
                 # HEVC_REFRESH_TYPE=2 (IDR_N_LP, NAL 20) and HEVC_REFRESH_PERIOD=0 (every I-frame).
@@ -1618,6 +1667,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
         choices=tuple(CODEC_FOURCC.keys()),
         help="Target hardware video codec (default: h264).",
     )
+    parser.add_argument(
+        "--h264-profile",
+        default=None,
+        choices=tuple(H264_PROFILES.keys()),
+        help=(
+            f"H.264 profile: baseline (CAVLC), main (CABAC), or high (CABAC + 8x8 DCT); "
+            f"default: {DEFAULT_H264_PROFILE} (--codec h264 only, 0 B-frames)."
+        ),
+    )
     parser.add_argument("--width", type=int, default=None, help="Video width (even integer >= 32).")
     parser.add_argument("--height", type=int, default=None, help="Video height (even integer >= 32).")
     parser.add_argument("--fps", type=float, default=None, help="Framerate in frames/sec (default: probed or 30).")
@@ -1668,6 +1726,15 @@ def validate_args(args: argparse.Namespace) -> int:
     """Validate parsed CLI arguments and return normalized bitrate in bps."""
     if args.codec not in CODEC_FOURCC:
         raise ValueError(f"unsupported codec {args.codec!r}")
+
+    h264_profile = getattr(args, "h264_profile", None)
+    if h264_profile is not None:
+        if h264_profile not in H264_PROFILES:
+            raise ValueError(
+                f"unsupported --h264-profile {h264_profile!r}; expected one of {', '.join(H264_PROFILES)}"
+            )
+        if args.codec != "h264":
+            raise ValueError(f"--h264-profile is only supported with --codec h264 (got --codec {args.codec})")
 
     bitrate = parse_bitrate(args.bitrate)
 
@@ -1749,6 +1816,8 @@ def _run_raw_nv12(args: argparse.Namespace, bitrate: int) -> int:
             bitrate=bitrate,
             gop=args.gop,
             fps=fps,
+            h264_profile=getattr(args, "h264_profile", None) or DEFAULT_H264_PROFILE,
+            warn_h264_profile=getattr(args, "h264_profile", None) is not None,
             out_buffers=args.out_buffers,
             cap_buffers=args.cap_buffers,
             verbose=args.verbose,
@@ -1882,6 +1951,8 @@ def _run_ffmpeg_mode(args: argparse.Namespace, bitrate: int) -> int:
             bitrate=bitrate,
             gop=args.gop,
             fps=fps,
+            h264_profile=getattr(args, "h264_profile", None) or DEFAULT_H264_PROFILE,
+            warn_h264_profile=getattr(args, "h264_profile", None) is not None,
             out_buffers=args.out_buffers,
             cap_buffers=args.cap_buffers,
             verbose=args.verbose,

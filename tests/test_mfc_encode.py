@@ -28,6 +28,8 @@ mfc = importlib.util.module_from_spec(_spec)
 sys.modules[_spec.name] = mfc
 _spec.loader.exec_module(mfc)
 
+V4L2_CID_MPEG_VIDEO_B_FRAMES = 0x009909CA
+
 
 class _FakeMmap:
     """In-memory stand-in for a DMA-BUF mmap with explicit close tracking."""
@@ -423,6 +425,14 @@ class TestAbiAndHelpers(unittest.TestCase):
         self.assertEqual(mfc.V4L2_CID_MPEG_VIDEO_BITRATE, 0x009909CF)
         self.assertEqual(mfc.V4L2_CID_MPEG_VIDEO_FRAME_RC_ENABLE, 0x009909D7)
         self.assertEqual(mfc.V4L2_CID_MPEG_VIDEO_HEADER_MODE, 0x009909D8)
+        self.assertEqual(mfc.V4L2_CID_MPEG_VIDEO_H264_8X8_TRANSFORM, 0x00990A63)
+        self.assertEqual(mfc.V4L2_CID_MPEG_VIDEO_H264_ENTROPY_MODE, 0x00990A65)
+        self.assertEqual(mfc.V4L2_CID_MPEG_VIDEO_H264_PROFILE, 0x00990A6B)
+        self.assertEqual(mfc.V4L2_MPEG_VIDEO_H264_ENTROPY_MODE_CAVLC, 0)
+        self.assertEqual(mfc.V4L2_MPEG_VIDEO_H264_ENTROPY_MODE_CABAC, 1)
+        self.assertEqual(mfc.V4L2_MPEG_VIDEO_H264_PROFILE_BASELINE, 0)
+        self.assertEqual(mfc.V4L2_MPEG_VIDEO_H264_PROFILE_MAIN, 2)
+        self.assertEqual(mfc.V4L2_MPEG_VIDEO_H264_PROFILE_HIGH, 4)
         self.assertEqual(mfc.V4L2_CID_MPEG_VIDEO_PREPEND_SPSPPS_TO_IDR, 0x00990A84)
         self.assertEqual(mfc.V4L2_CID_MPEG_MFC_H264_FPS, 0x00992015)
         self.assertEqual(mfc.V4L2_CID_MPEG_MFC_H264_PREPEND_SPSPPS_TO_IDR, 0x0099202E)
@@ -546,6 +556,38 @@ class TestCliValidationAndFfmpegBuilders(unittest.TestCase):
         bad_ns.codec = "mpeg2"
         with self.assertRaises(ValueError):
             mfc.validate_args(bad_ns)
+
+        # --h264-profile validation: accepts baseline/main/high for h264, rejects invalid names and non-h264 codecs
+        for prof in ("baseline", "main", "high"):
+            ok_prof = parser.parse_args(["--test-pattern", "-o", "out.mp4", "--h264-profile", prof])
+            self.assertEqual(mfc.validate_args(ok_prof), 4_000_000)
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit):
+                parser.parse_args(["--test-pattern", "-o", "out.mp4", "--h264-profile", "high10"])
+        bad_prof_ns = parser.parse_args(["--test-pattern", "-o", "out.mp4"])
+        bad_prof_ns.h264_profile = "extended"
+        with self.assertRaises(ValueError):
+            mfc.validate_args(bad_prof_ns)
+        with self.assertRaises(ValueError):
+            mfc.ExynosMfcEncoder(64, 32, "h264", h264_profile="extended")
+        for non_h264 in ("hevc", "vp8", "vp9"):
+            # Omitting --h264-profile is valid for non-H.264 codecs
+            self.assertEqual(
+                mfc.validate_args(parser.parse_args(["--test-pattern", "-o", "out.mkv", "--codec", non_h264])),
+                4_000_000,
+            )
+            # Explicitly passing --h264-profile with a non-H.264 codec is rejected (rc=2 via main)
+            with self.assertRaises(ValueError):
+                mfc.validate_args(
+                    parser.parse_args(
+                        ["--test-pattern", "-o", "out.mkv", "--codec", non_h264, "--h264-profile", "high"]
+                    )
+                )
+        err_prof = io.StringIO()
+        with contextlib.redirect_stderr(err_prof):
+            rc_prof = mfc.main(["--test-pattern", "-o", "out.mkv", "--codec", "hevc", "--h264-profile", "main"])
+        self.assertEqual(rc_prof, 2)
+        self.assertIn("--h264-profile", err_prof.getvalue())
 
         # --raw-nv12 requires --width, --height, and --input
         with self.assertRaises(ValueError):
@@ -721,10 +763,20 @@ class TestMockedMfcEncodeLifecycle(unittest.TestCase):
         self.assertIn(("REQBUFS", ("OUT", mfc.V4L2_MEMORY_DMABUF, 4)), drv.events)
         self.assertIn(("REQBUFS", ("CAP", mfc.V4L2_MEMORY_DMABUF, 4)), drv.events)
 
-        # Controls: bitrate, closed GOP, joined headers & Exynos H.264 prepend SPS/PPS set;
-        # rejected GOP logged warning and continued
+        # Controls: bitrate, closed GOP, High+CABAC+8x8, joined headers & Exynos H.264 prepend SPS/PPS set;
+        # rejected GOP logged warning and continued; B-frames remain unset (0 B-frames for low latency)
         self.assertEqual(drv.ctrls_set[mfc.V4L2_CID_MPEG_VIDEO_BITRATE], 2_000_000)
         self.assertEqual(drv.ctrls_set[mfc.V4L2_CID_MPEG_VIDEO_GOP_CLOSURE], 1)
+        self.assertEqual(
+            drv.ctrls_set[mfc.V4L2_CID_MPEG_VIDEO_H264_PROFILE],
+            mfc.V4L2_MPEG_VIDEO_H264_PROFILE_HIGH,
+        )
+        self.assertEqual(
+            drv.ctrls_set[mfc.V4L2_CID_MPEG_VIDEO_H264_ENTROPY_MODE],
+            mfc.V4L2_MPEG_VIDEO_H264_ENTROPY_MODE_CABAC,
+        )
+        self.assertEqual(drv.ctrls_set[mfc.V4L2_CID_MPEG_VIDEO_H264_8X8_TRANSFORM], 1)
+        self.assertNotIn(V4L2_CID_MPEG_VIDEO_B_FRAMES, drv.ctrls_set)
         self.assertEqual(
             drv.ctrls_set[mfc.V4L2_CID_MPEG_VIDEO_HEADER_MODE],
             mfc.V4L2_MPEG_VIDEO_HEADER_MODE_JOINED_WITH_1ST_FRAME,
@@ -897,8 +949,11 @@ class TestMockedMfcEncodeLifecycle(unittest.TestCase):
         self.assertIn(("STREAMOFF", "CAP"), drv1.events)
         self.assertEqual(drv1.open_fds, set())
         self.assertTrue(all(mm.closed for mm in drv1.mmaps_by_fd.values()))
-        # VP8 must not request H.264/HEVC GOP_CLOSURE, header mode, or SPS/PPS prepend controls
+        # VP8 must not request H.264/HEVC GOP_CLOSURE, H.264 profile/CABAC/8x8, header mode, or SPS/PPS prepend controls
         self.assertNotIn(mfc.V4L2_CID_MPEG_VIDEO_GOP_CLOSURE, drv1.ctrls_set)
+        self.assertNotIn(mfc.V4L2_CID_MPEG_VIDEO_H264_PROFILE, drv1.ctrls_set)
+        self.assertNotIn(mfc.V4L2_CID_MPEG_VIDEO_H264_ENTROPY_MODE, drv1.ctrls_set)
+        self.assertNotIn(mfc.V4L2_CID_MPEG_VIDEO_H264_8X8_TRANSFORM, drv1.ctrls_set)
         self.assertNotIn(mfc.V4L2_CID_MPEG_VIDEO_HEADER_MODE, drv1.ctrls_set)
         self.assertNotIn(mfc.V4L2_CID_MPEG_VIDEO_PREPEND_SPSPPS_TO_IDR, drv1.ctrls_set)
         self.assertNotIn(mfc.V4L2_CID_MPEG_MFC_H264_PREPEND_SPSPPS_TO_IDR, drv1.ctrls_set)
@@ -1208,12 +1263,16 @@ class TestMockedMfcEncodeLifecycle(unittest.TestCase):
                 (mfc.V4L2_CID_MPEG_MFC_H264_FPS, 15),
                 (mfc.V4L2_CID_MPEG_VIDEO_GOP_SIZE, 30),
                 (mfc.V4L2_CID_MPEG_VIDEO_GOP_CLOSURE, 1),
+                (mfc.V4L2_CID_MPEG_VIDEO_H264_PROFILE, mfc.V4L2_MPEG_VIDEO_H264_PROFILE_HIGH),
+                (mfc.V4L2_CID_MPEG_VIDEO_H264_ENTROPY_MODE, mfc.V4L2_MPEG_VIDEO_H264_ENTROPY_MODE_CABAC),
+                (mfc.V4L2_CID_MPEG_VIDEO_H264_8X8_TRANSFORM, 1),
                 (mfc.V4L2_CID_MPEG_VIDEO_HEADER_MODE, mfc.V4L2_MPEG_VIDEO_HEADER_MODE_JOINED_WITH_1ST_FRAME),
                 (mfc.V4L2_CID_MPEG_MFC_H264_PREPEND_SPSPPS_TO_IDR, 1),
             ],
         )
-        # Mainline prepend CID and QoS operating_framerate (0x0099202D) must not be attempted
+        # Mainline prepend CID, B-frames, and QoS operating_framerate (0x0099202D) must not be attempted
         attempted_ids = [cid for cid, _ in drv.ctrl_attempts]
+        self.assertNotIn(V4L2_CID_MPEG_VIDEO_B_FRAMES, attempted_ids)
         self.assertNotIn(0x0099202D, attempted_ids)
         self.assertNotIn(mfc.V4L2_CID_MPEG_VIDEO_PREPEND_SPSPPS_TO_IDR, attempted_ids)
         self.assertNotIn(mfc.V4L2_CID_MPEG_MFC_HEVC_REFRESH_TYPE, attempted_ids)
@@ -1403,8 +1462,20 @@ class TestMockedMfcEncodeLifecycle(unittest.TestCase):
                 self.assertEqual(exynos_attempts, [])
                 if codec == "h264":
                     self.assertEqual(drv.ctrls_set[mfc.V4L2_CID_MPEG_VIDEO_GOP_CLOSURE], 1)
+                    self.assertEqual(
+                        drv.ctrls_set[mfc.V4L2_CID_MPEG_VIDEO_H264_PROFILE],
+                        mfc.V4L2_MPEG_VIDEO_H264_PROFILE_HIGH,
+                    )
+                    self.assertEqual(
+                        drv.ctrls_set[mfc.V4L2_CID_MPEG_VIDEO_H264_ENTROPY_MODE],
+                        mfc.V4L2_MPEG_VIDEO_H264_ENTROPY_MODE_CABAC,
+                    )
+                    self.assertEqual(drv.ctrls_set[mfc.V4L2_CID_MPEG_VIDEO_H264_8X8_TRANSFORM], 1)
                 else:
                     self.assertNotIn(mfc.V4L2_CID_MPEG_VIDEO_GOP_CLOSURE, attempted_ids)
+                    self.assertNotIn(mfc.V4L2_CID_MPEG_VIDEO_H264_PROFILE, attempted_ids)
+                    self.assertNotIn(mfc.V4L2_CID_MPEG_VIDEO_H264_ENTROPY_MODE, attempted_ids)
+                    self.assertNotIn(mfc.V4L2_CID_MPEG_VIDEO_H264_8X8_TRANSFORM, attempted_ids)
                 if codec in ("h264", "hevc"):
                     self.assertEqual(drv.ctrls_set[mfc.V4L2_CID_MPEG_VIDEO_HEADER_MODE], 1)
                     self.assertEqual(drv.ctrls_set[mfc.V4L2_CID_MPEG_VIDEO_PREPEND_SPSPPS_TO_IDR], 1)
@@ -1473,6 +1544,180 @@ class TestMockedMfcEncodeLifecycle(unittest.TestCase):
                 ns.fps = bad_fps
                 with self.assertRaises(ValueError):
                     mfc.validate_args(ns)
+
+    def test_h264_profile_presets_cli_forwarding_and_best_effort_rejection(self) -> None:
+        # 1. Verify all three H.264 profile presets configure exact V4L2 profile/entropy/8x8 values (0 B-frames)
+        expected_presets = {
+            "high": (mfc.V4L2_MPEG_VIDEO_H264_PROFILE_HIGH, mfc.V4L2_MPEG_VIDEO_H264_ENTROPY_MODE_CABAC, 1),
+            "main": (mfc.V4L2_MPEG_VIDEO_H264_PROFILE_MAIN, mfc.V4L2_MPEG_VIDEO_H264_ENTROPY_MODE_CABAC, 0),
+            "baseline": (mfc.V4L2_MPEG_VIDEO_H264_PROFILE_BASELINE, mfc.V4L2_MPEG_VIDEO_H264_ENTROPY_MODE_CAVLC, 0),
+        }
+        w, h = 32, 32
+        frame = b"\x33" * (w * h) + b"\x80" * (w * (h // 2))
+        for prof_name, (want_prof, want_ent, want_8x8) in expected_presets.items():
+            with self.subTest(profile=prof_name), tempfile.TemporaryDirectory() as td:
+                in_file = pathlib.Path(td) / "in.nv12"
+                out_file = pathlib.Path(td) / "out.h264"
+                in_file.write_bytes(frame)
+                drv = _FakeMfcDriver(driver_name=b"MFC", card_name=b"encoder", stride_pad=0, pipeline_delay=0)
+                with self._run_with_driver(drv), contextlib.redirect_stderr(io.StringIO()):
+                    rc = mfc.main(
+                        [
+                            "--raw-nv12",
+                            "-i",
+                            str(in_file),
+                            "-o",
+                            str(out_file),
+                            "--width",
+                            str(w),
+                            "--height",
+                            str(h),
+                            "--codec",
+                            "h264",
+                            "--h264-profile",
+                            prof_name,
+                        ]
+                    )
+                self.assertEqual(rc, 0)
+                self.assertEqual(drv.ctrls_set[mfc.V4L2_CID_MPEG_VIDEO_H264_PROFILE], want_prof)
+                self.assertEqual(drv.ctrls_set[mfc.V4L2_CID_MPEG_VIDEO_H264_ENTROPY_MODE], want_ent)
+                self.assertEqual(drv.ctrls_set[mfc.V4L2_CID_MPEG_VIDEO_H264_8X8_TRANSFORM], want_8x8)
+                self.assertNotIn(V4L2_CID_MPEG_VIDEO_B_FRAMES, [cid for cid, _ in drv.ctrl_attempts])
+
+        # 2. Verify CLI --h264-profile forwarding in ffmpeg mode
+        drv_ff = _FakeMfcDriver(driver_name=b"MFC", card_name=b"encoder", stride_pad=0, pipeline_delay=0)
+
+        class _SimpleProc:
+            def __init__(self) -> None:
+                self.stdout = io.BytesIO(frame)
+                self.returncode: int | None = None
+
+            def poll(self) -> int | None:
+                return self.returncode
+
+            def wait(self, timeout: float | None = None) -> int:
+                self.returncode = 0
+                return 0
+
+        with tempfile.TemporaryDirectory() as td:
+            out_h264 = pathlib.Path(td) / "out.h264"
+            with (
+                self._run_with_driver(drv_ff),
+                mock.patch.object(mfc.shutil, "which", side_effect=lambda name: f"/usr/bin/{name}"),
+                mock.patch.object(mfc.subprocess, "Popen", return_value=_SimpleProc()),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                rc_ff = mfc.main(
+                    [
+                        "-i",
+                        "in.mp4",
+                        "-o",
+                        str(out_h264),
+                        "--width",
+                        str(w),
+                        "--height",
+                        str(h),
+                        "--fps",
+                        "10",
+                        "--h264-profile",
+                        "main",
+                    ]
+                )
+            self.assertEqual(rc_ff, 0)
+            self.assertEqual(drv_ff.ctrls_set[mfc.V4L2_CID_MPEG_VIDEO_H264_PROFILE], mfc.V4L2_MPEG_VIDEO_H264_PROFILE_MAIN)
+            self.assertEqual(drv_ff.ctrls_set[mfc.V4L2_CID_MPEG_VIDEO_H264_ENTROPY_MODE], mfc.V4L2_MPEG_VIDEO_H264_ENTROPY_MODE_CABAC)
+            self.assertEqual(drv_ff.ctrls_set[mfc.V4L2_CID_MPEG_VIDEO_H264_8X8_TRANSFORM], 0)
+
+        # 3. Driver rejecting H264_PROFILE: non-fatal, quiet unless verbose, skips CABAC/8x8 to avoid mismatched state
+        drv_rej_prof = _FakeMfcDriver(
+            driver_name=b"vicodec",
+            card_name=b"vicodec",
+            reject_ctrl_ids={mfc.V4L2_CID_MPEG_VIDEO_H264_PROFILE},
+        )
+        stderr_quiet = io.StringIO()
+        with self._run_with_driver(drv_rej_prof), contextlib.redirect_stderr(stderr_quiet):
+            with mfc.ExynosMfcEncoder(64, 32, "h264"):
+                pass
+        self.assertEqual(stderr_quiet.getvalue(), "")
+        attempted_rej = [cid for cid, _ in drv_rej_prof.ctrl_attempts]
+        self.assertIn(mfc.V4L2_CID_MPEG_VIDEO_H264_PROFILE, attempted_rej)
+        self.assertNotIn(mfc.V4L2_CID_MPEG_VIDEO_H264_ENTROPY_MODE, attempted_rej)
+        self.assertNotIn(mfc.V4L2_CID_MPEG_VIDEO_H264_8X8_TRANSFORM, attempted_rej)
+
+        # 4. Driver accepting H264_PROFILE but rejecting H264_ENTROPY_MODE still sets 8x8 transform quietly
+        drv_rej_ent = _FakeMfcDriver(
+            driver_name=b"MFC",
+            card_name=b"encoder",
+            reject_ctrl_ids={mfc.V4L2_CID_MPEG_VIDEO_H264_ENTROPY_MODE},
+        )
+        stderr_verbose = io.StringIO()
+        with self._run_with_driver(drv_rej_ent), contextlib.redirect_stderr(stderr_verbose):
+            with mfc.ExynosMfcEncoder(64, 32, "h264", verbose=True):
+                pass
+        self.assertEqual(drv_rej_ent.ctrls_set[mfc.V4L2_CID_MPEG_VIDEO_H264_PROFILE], mfc.V4L2_MPEG_VIDEO_H264_PROFILE_HIGH)
+        self.assertNotIn(mfc.V4L2_CID_MPEG_VIDEO_H264_ENTROPY_MODE, drv_rej_ent.ctrls_set)
+        self.assertEqual(drv_rej_ent.ctrls_set[mfc.V4L2_CID_MPEG_VIDEO_H264_8X8_TRANSFORM], 1)
+        self.assertIn("h264_entropy_mode", stderr_verbose.getvalue())
+        self.assertIn("0x990a65=1", stderr_verbose.getvalue())
+
+        # 5. Explicit CLI --h264-profile warns when the driver rejects the profile control,
+        # while omitting --h264-profile stays silent on rejection.
+        with tempfile.TemporaryDirectory() as td:
+            in_file = pathlib.Path(td) / "in.nv12"
+            out_file = pathlib.Path(td) / "out.h264"
+            in_file.write_bytes(frame)
+
+            drv_explicit_rej = _FakeMfcDriver(
+                driver_name=b"vicodec",
+                card_name=b"vicodec",
+                stride_pad=0,
+                pipeline_delay=0,
+                reject_ctrl_ids={mfc.V4L2_CID_MPEG_VIDEO_H264_PROFILE},
+            )
+            err_explicit = io.StringIO()
+            with self._run_with_driver(drv_explicit_rej), contextlib.redirect_stderr(err_explicit):
+                rc_exp = mfc.main(
+                    [
+                        "--raw-nv12",
+                        "-i",
+                        str(in_file),
+                        "-o",
+                        str(out_file),
+                        "--width",
+                        str(w),
+                        "--height",
+                        str(h),
+                        "--h264-profile",
+                        "high",
+                    ]
+                )
+            self.assertEqual(rc_exp, 0)
+            self.assertIn("WARNING: control h264_profile", err_explicit.getvalue())
+
+            drv_default_rej = _FakeMfcDriver(
+                driver_name=b"vicodec",
+                card_name=b"vicodec",
+                stride_pad=0,
+                pipeline_delay=0,
+                reject_ctrl_ids={mfc.V4L2_CID_MPEG_VIDEO_H264_PROFILE},
+            )
+            err_default = io.StringIO()
+            with self._run_with_driver(drv_default_rej), contextlib.redirect_stderr(err_default):
+                rc_def = mfc.main(
+                    [
+                        "--raw-nv12",
+                        "-i",
+                        str(in_file),
+                        "-o",
+                        str(out_file),
+                        "--width",
+                        str(w),
+                        "--height",
+                        str(h),
+                    ]
+                )
+            self.assertEqual(rc_def, 0)
+            self.assertNotIn("WARNING:", err_default.getvalue())
 
 
 if __name__ == "__main__":

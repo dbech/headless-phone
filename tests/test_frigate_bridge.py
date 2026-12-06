@@ -582,6 +582,309 @@ class TestTpuZmqBridge(unittest.TestCase):
                 self.assertEqual(r_single.returncode, 2)
                 self.assertIn("single camera only", r_single.stderr)
 
+    def test_detect_dimension_scaling_and_validation(self) -> None:
+        # Stock config.yml ships decoupled exact-4:3 960x720 detection
+        stock = (REPO_ROOT / "examples" / "frigate" / "config.yml").read_text(encoding="utf-8")
+        self.assertEqual(stock.count("    detect:\n      enabled: true\n      width: 960\n      height: 720\n      fps: 5\n"), 2)
+
+        # Aspect-preserving auto detect scaling across common 4:3, 16:9, <=960, and extreme capture dims
+        cases = (
+            ((1600, 1200), (960, 720)),
+            ((1280, 960), (960, 720)),
+            ((2048, 1536), (960, 720)),
+            ((4080, 3072), (960, 722)),
+            ((1280, 720), (960, 540)),
+            ((1920, 1080), (960, 540)),
+            ((1366, 768), (960, 540)),
+            ((960, 720), (960, 720)),
+            ((800, 600), (800, 600)),
+            ((640, 480), (640, 480)),
+            ((4096, 120), (960, 120)),
+        )
+        for (cap_w, cap_h), expected in cases:
+            with self.subTest(capture=(cap_w, cap_h)):
+                got = cfg_mod.default_detect_dimensions(cap_w, cap_h)
+                self.assertEqual(got, expected)
+                self.assertEqual(got[0] % 2, 0)
+                self.assertEqual(got[1] % 2, 0)
+
+        # Explicit detect overrides and validation guardrails
+        self.assertEqual(cfg_mod.resolve_detect_dimensions(1600, 1200), (960, 720))
+        self.assertEqual(cfg_mod.resolve_detect_dimensions(1600, 1200, 640, 480), (640, 480))
+        self.assertEqual(cfg_mod.resolve_detect_dimensions(1600, 1200, 1600, 1200), (1600, 1200))
+        for bad_args in (
+            (1600, 1200, 640, None),
+            (1600, 1200, None, 480),
+            (1280, 720, 1600, 720),
+            (1280, 720, 960, 722),
+            (1600, 1200, 641, 480),
+            (1600, 1200, 640, 481),
+            (1600, 1200, 158, 120),
+            (1600, 1200, 160, 118),
+            (1601, 1200, None, None),
+        ):
+            with self.subTest(bad_args=bad_args):
+                with self.assertRaises(ValueError):
+                    cfg_mod.resolve_detect_dimensions(*bad_args)
+
+        # render_config_yml defaults to 1600x1200 capture -> 960x720 detect, scales custom capture dims,
+        # and honors explicit detect_width / detect_height overrides
+        cams = [("pixel_wide", "0.2")]
+        rendered_default = cfg_mod.render_config_yml(cams)
+        self.assertIn("    detect:\n      enabled: true\n      width: 960\n      height: 720\n      fps: 5\n", rendered_default)
+
+        rendered_720p = cfg_mod.render_config_yml(cams, width=1280, height=720)
+        self.assertIn("    detect:\n      enabled: true\n      width: 960\n      height: 540\n      fps: 5\n", rendered_720p)
+
+        rendered_small = cfg_mod.render_config_yml(cams, width=640, height=480)
+        self.assertIn("    detect:\n      enabled: true\n      width: 640\n      height: 480\n      fps: 5\n", rendered_small)
+
+        rendered_explicit = cfg_mod.render_config_yml(cams, width=1600, height=1200, detect_width=640, detect_height=480)
+        self.assertIn("    detect:\n      enabled: true\n      width: 640\n      height: 480\n      fps: 5\n", rendered_explicit)
+
+        # CLI `frigate_config.py render` end-to-end checks
+        with tempfile.TemporaryDirectory() as td:
+            out_cfg = pathlib.Path(td) / "config.yml"
+            r_def = subprocess.run(
+                [sys.executable, str(CFG_PATH), "render", "--cameras", "wide", "-o", str(out_cfg)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r_def.returncode, 0, r_def.stderr)
+            self.assertIn("width: 960\n      height: 720\n", out_cfg.read_text(encoding="utf-8"))
+
+            r_ovr = subprocess.run(
+                [
+                    sys.executable,
+                    str(CFG_PATH),
+                    "render",
+                    "--cameras",
+                    "wide",
+                    "--width",
+                    "2048",
+                    "--height",
+                    "1536",
+                    "--detect-width",
+                    "1024",
+                    "--detect-height",
+                    "768",
+                    "-o",
+                    str(out_cfg),
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r_ovr.returncode, 0, r_ovr.stderr)
+            self.assertIn("width: 1024\n      height: 768\n", out_cfg.read_text(encoding="utf-8"))
+
+            for bad_cli in (
+                ["render", "--cameras", "wide", "--detect-width", "640", "-o", str(out_cfg)],
+                ["render", "--cameras", "wide", "--detect-width", "1920", "--detect-height", "1080", "-o", str(out_cfg)],
+            ):
+                r_err = subprocess.run(
+                    [sys.executable, str(CFG_PATH), *bad_cli],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(r_err.returncode, 2, f"expected rc=2 for {bad_cli}")
+
+    def test_check_cameras_warns_on_stale_detect_dimensions(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cfg = pathlib.Path(td) / "config.yml"
+            # Matching 4:3 detect (960x720) for 1600x1200 capture -> zero warnings
+            cfg.write_text(cfg_mod.render_config_yml([("pixel_wide", "0.2")]), encoding="utf-8")
+            r_ok = subprocess.run(
+                [sys.executable, str(CFG_PATH), "check-cameras", "--cameras", "wide", "--width", "1600", "--height", "1200", str(cfg)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
+            self.assertEqual(r_ok.stderr, "")
+
+            # Legacy 16:9 detect (1280x720) with 1600x1200 capture -> non-fatal warning on stderr
+            cfg.write_text(
+                cfg_mod.render_config_yml([("pixel_wide", "0.2")], width=1280, height=720, detect_width=1280, detect_height=720),
+                encoding="utf-8",
+            )
+            r_warn = subprocess.run(
+                [sys.executable, str(CFG_PATH), "check-cameras", "--cameras", "wide", "--width", "1600", "--height", "1200", str(cfg)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r_warn.returncode, 0, r_warn.stderr)
+            self.assertIn("WARNING:", r_warn.stderr)
+            self.assertIn("1280x720", r_warn.stderr)
+            self.assertIn("960x720", r_warn.stderr)
+
+            # Existing detect exceeding smaller capture -> non-fatal warning on stderr
+            r_exceed = subprocess.run(
+                [sys.executable, str(CFG_PATH), "check-cameras", "--cameras", "wide", "--width", "960", "--height", "540", str(cfg)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r_exceed.returncode, 0, r_exceed.stderr)
+            self.assertIn("exceeding capture", r_exceed.stderr)
+
+            # Non-ASCII digits or huge values in detect: must be skipped silently without failing check-cameras
+            cfg.write_text(
+                'go2rtc:\n  streams:\n    pixel_wide: ""\n'
+                "cameras:\n  pixel_wide:\n    enabled: true\n"
+                "    ffmpeg:\n      inputs:\n        - path: rtsp://127.0.0.1:8554/pixel_wide\n"
+                "    detect:\n      width: \u00b2\n      height: " + ("9" * 5000) + "\n",
+                encoding="utf-8",
+            )
+            r_weird = subprocess.run(
+                [sys.executable, str(CFG_PATH), "check-cameras", "--cameras", "wide", "--width", "1600", "--height", "1200", str(cfg)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r_weird.returncode, 0, r_weird.stderr)
+            self.assertEqual(r_weird.stderr, "")
+
+            # Unpaired --width without --height rejected (rc=2)
+            r_half = subprocess.run(
+                [sys.executable, str(CFG_PATH), "check-cameras", "--cameras", "wide", "--width", "1600", str(cfg)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r_half.returncode, 2)
+
+    def test_setup_sh_4x3_defaults_detect_flags_and_render_plumbing(self) -> None:
+        setup_path = REPO_ROOT / "examples" / "frigate" / "setup.sh"
+        setup_text = setup_path.read_text(encoding="utf-8")
+        self.assertIn("--detect-width", setup_text)
+        self.assertIn("--detect-height", setup_text)
+        self.assertIn("--gop $((FPS * 2))", setup_text)
+
+        if os.name != "posix":
+            return
+
+        with tempfile.TemporaryDirectory() as td:
+            fake_bin = pathlib.Path(td) / "bin"
+            fake_bin.mkdir()
+            fake_id = fake_bin / "id"
+            fake_id.write_text("#!/bin/sh\necho 0\n", encoding="utf-8")
+            os.chmod(fake_id, 0o755)
+            env_fake = dict(os.environ)
+            env_fake["PATH"] = f"{fake_bin}:{env_fake.get('PATH', '')}"
+
+            r_help = subprocess.run(["bash", str(setup_path), "--help"], capture_output=True, text=True)
+            self.assertEqual(r_help.returncode, 0, r_help.stderr)
+            self.assertIn("--detect-width", r_help.stdout)
+            self.assertIn("--detect-height", r_help.stdout)
+            self.assertIn("default: 1600", r_help.stdout)
+            self.assertIn("default: 3000000", r_help.stdout)
+
+            for bad_setup_args in (
+                ["--cameras", "wide", "--detect-width", "640"],
+                ["--cameras", "wide", "--detect-height", "480"],
+                ["--no-camera", "--detect-width", "640", "--detect-height", "480"],
+                ["--cameras", "wide", "--detect-width", "641", "--detect-height", "480"],
+                ["--cameras", "wide", "--detect-width", "07000", "--detect-height", "480"],
+                ["--cameras", "wide", "--width", "1280", "--height", "960", "--detect-width", "1600", "--detect-height", "960"],
+            ):
+                r_bad = subprocess.run(
+                    ["bash", str(setup_path), *bad_setup_args],
+                    env=env_fake,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(r_bad.returncode, 2, f"expected rc=2 for {bad_setup_args}, err={r_bad.stderr}")
+
+            # Exercise arg normalization, aspect-mismatch warning, existing-config reconciliation,
+            # and actual RENDER_ARGS plumbing into frigate_config.py render.
+            preflight_end = setup_text.index("# Validate camera selection and build publisher --stream args")
+            pf = pathlib.Path(td) / "detect_pf.sh"
+            pf.write_text(
+                setup_text[:preflight_end]
+                + '\necho "OK w=${WIDTH} h=${HEIGHT} dw=${DETECT_WIDTH} dh=${DETECT_HEIGHT} fps=${FPS} br=${BITRATE}"\n',
+                encoding="utf-8",
+            )
+            os.chmod(pf, 0o755)
+            r_def_pf = subprocess.run(["bash", str(pf), "--cameras", "wide"], env=env_fake, capture_output=True, text=True)
+            self.assertEqual(r_def_pf.returncode, 0, r_def_pf.stderr)
+            self.assertIn("OK w=1600 h=1200 dw= dh= fps=10 br=3000000", r_def_pf.stdout)
+
+            r_norm_pf = subprocess.run(
+                ["bash", str(pf), "--cameras", "wide", "--detect-width", "0640", "--detect-height", "0480"],
+                env=env_fake,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r_norm_pf.returncode, 0, r_norm_pf.stderr)
+            self.assertIn("OK w=1600 h=1200 dw=640 dh=480 fps=10 br=3000000", r_norm_pf.stdout)
+            self.assertEqual(r_norm_pf.stderr, "")
+
+            # Mismatched explicit aspect (16:9 detect on 4:3 capture) warns without failing
+            r_aspect_warn = subprocess.run(
+                ["bash", str(pf), "--cameras", "wide", "--detect-width", "640", "--detect-height", "360"],
+                env=env_fake,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r_aspect_warn.returncode, 0, r_aspect_warn.stderr)
+            self.assertIn("WARNING:", r_aspect_warn.stderr)
+            self.assertIn("aspect ratio differs", r_aspect_warn.stderr)
+
+            # Existing config.yml reconciliation + RENDER_ARGS plumbing harness
+            reconcile_start = setup_text.index("# Validate or reconcile an existing config.yml")
+            reconcile_end = setup_text.index("\nfor req in /usr/local/bin/tpu-ctl", reconcile_start)
+            render_start = setup_text.index('if [[ "${FORCE_CONFIG}" == "1" || ! -f "${CONFIG_PATH}" ]]; then')
+            render_end = setup_text.index('echo "=== Preparing Tensor Edge TPU and camera runtimes ==="', render_start)
+
+            state_dir = pathlib.Path(td) / "state"
+            (state_dir / "config").mkdir(parents=True)
+            render_harness = pathlib.Path(td) / "render_harness.sh"
+            render_harness.write_text(
+                setup_text[:preflight_end]
+                .replace('SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"', f'SCRIPT_DIR="{REPO_ROOT / "examples" / "frigate"}"')
+                .replace('STATE_DIR="/var/lib/headless-frigate"', f'STATE_DIR="{state_dir}"')
+                + "\n"
+                + setup_text[reconcile_start:reconcile_end]
+                + "\n"
+                + setup_text[render_start:render_end],
+                encoding="utf-8",
+            )
+            os.chmod(render_harness, 0o755)
+            cfg_file = state_dir / "config" / "config.yml"
+
+            # Fresh render with defaults -> 960x720 detect
+            r_fresh = subprocess.run(["bash", str(render_harness), "--cameras", "wide"], env=env_fake, capture_output=True, text=True)
+            self.assertEqual(r_fresh.returncode, 0, r_fresh.stderr)
+            self.assertIn("width: 960\n      height: 720\n", cfg_file.read_text(encoding="utf-8"))
+
+            # Re-run with explicit --detect-* WITHOUT --force-config -> rejected (rc=2), file preserved
+            r_no_force = subprocess.run(
+                ["bash", str(render_harness), "--cameras", "wide", "--detect-width", "640", "--detect-height", "480"],
+                env=env_fake,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r_no_force.returncode, 2, r_no_force.stderr)
+            self.assertIn("--force-config", r_no_force.stderr)
+            self.assertIn("width: 960\n      height: 720\n", cfg_file.read_text(encoding="utf-8"))
+
+            # Re-run with explicit --detect-* WITH --force-config -> forwards RENDER_ARGS and writes 640x480
+            r_force = subprocess.run(
+                ["bash", str(render_harness), "--cameras", "wide", "--detect-width", "640", "--detect-height", "480", "--force-config"],
+                env=env_fake,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r_force.returncode, 0, r_force.stderr)
+            self.assertIn("width: 640\n      height: 480\n", cfg_file.read_text(encoding="utf-8"))
+
+            # Existing legacy 1280x720 config without --force-config -> warns on stderr during upgrade
+            cfg_file.write_text(
+                cfg_mod.render_config_yml([("pixel_wide", "0.2")], width=1280, height=720, detect_width=1280, detect_height=720),
+                encoding="utf-8",
+            )
+            r_upgrade = subprocess.run(["bash", str(render_harness), "--cameras", "wide"], env=env_fake, capture_output=True, text=True)
+            self.assertEqual(r_upgrade.returncode, 0, r_upgrade.stderr)
+            self.assertIn("WARNING:", r_upgrade.stderr)
+            self.assertIn("1280x720", r_upgrade.stderr)
+            self.assertIn("960x720", r_upgrade.stderr)
+
 
 class TestCameraMfcPublisher(unittest.TestCase):
     def test_parse_rtsp_host_port(self) -> None:
@@ -632,6 +935,45 @@ class TestCameraMfcPublisher(unittest.TestCase):
                 warmup=15,
                 rtsp_url="rtsp://127.0.0.1:8554/pixel_cam",
             )
+
+    def test_defaults_4x3_and_dynamic_gop_in_main(self) -> None:
+        args = pub_mod.build_parser().parse_args([])
+        self.assertEqual(args.width, 1600)
+        self.assertEqual(args.height, 1200)
+        self.assertEqual(args.fps, 10)
+        self.assertEqual(args.bitrate, 3_000_000)
+        self.assertIsNone(args.gop)
+
+        captured: list[dict[str, object]] = []
+
+        def fake_run_once(**kwargs):
+            captured.append(kwargs)
+            return [0, 0, 0]
+
+        with (
+            mock.patch.object(pub_mod.shutil, "which", return_value="/usr/bin/ffmpeg"),
+            mock.patch.object(pub_mod, "is_tcp_reachable", return_value=True),
+            mock.patch.object(pub_mod, "run_once_multi", side_effect=fake_run_once),
+        ):
+            rc_def = pub_mod.main(["--stream", "0.2=rtsp://127.0.0.1:8554/pixel_wide", "--once"])
+            self.assertEqual(rc_def, 0)
+            self.assertEqual(captured[-1]["width"], 1600)
+            self.assertEqual(captured[-1]["height"], 1200)
+            self.assertEqual(captured[-1]["fps"], 10)
+            self.assertEqual(captured[-1]["bitrate"], 3_000_000)
+            self.assertEqual(captured[-1]["gop"], 20)
+
+            rc_12 = pub_mod.main(["--stream", "0.2=rtsp://127.0.0.1:8554/pixel_wide", "--fps", "12", "--once"])
+            self.assertEqual(rc_12, 0)
+            self.assertEqual(captured[-1]["fps"], 12)
+            self.assertEqual(captured[-1]["gop"], 24)
+
+            rc_exp = pub_mod.main(["--stream", "0.2=rtsp://127.0.0.1:8554/pixel_wide", "--fps", "12", "--gop", "36", "--once"])
+            self.assertEqual(rc_exp, 0)
+            self.assertEqual(captured[-1]["gop"], 36)
+
+            rc_bad_gop = pub_mod.main(["--stream", "0.2=rtsp://127.0.0.1:8554/pixel_wide", "--gop", "0", "--once"])
+            self.assertEqual(rc_bad_gop, 2)
 
     def test_multi_stream_targets_and_command_builder(self) -> None:
         t0 = pub_mod.parse_stream_target("0.3=rtsp://127.0.0.1:8554/pixel_ultrawide")

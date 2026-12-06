@@ -662,11 +662,16 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Single-camera shorthand spec N or N.P (used with --rtsp-url when --stream is omitted).",
     )
-    p.add_argument("--width", type=int, default=1280, help="Frame width (default: 1280).")
-    p.add_argument("--height", type=int, default=720, help="Frame height (default: 720).")
-    p.add_argument("--fps", type=int, default=15, help="Target FPS 1..60 (default: 15).")
-    p.add_argument("--bitrate", type=int, default=2_000_000, help="MFC H.264 target bitrate bps per stream (default: 2000000).")
-    p.add_argument("--gop", type=int, default=30, help="MFC H.264 GOP size in frames (default: 30).")
+    p.add_argument("--width", type=int, default=1600, help="Frame width (default: 1600).")
+    p.add_argument("--height", type=int, default=1200, help="Frame height (default: 1200).")
+    p.add_argument("--fps", type=int, default=10, help="Target FPS 1..60 (default: 10).")
+    p.add_argument("--bitrate", type=int, default=3_000_000, help="MFC H.264 target bitrate bps per stream (default: 3000000).")
+    p.add_argument(
+        "--gop",
+        type=int,
+        default=None,
+        help="MFC H.264 GOP size in frames (default: 2 * fps, i.e. 20 at 10 fps).",
+    )
     p.add_argument("--warmup", type=int, default=15, help="Camera 3A warmup frames (default: 15).")
     p.add_argument(
         "--night-mode",
@@ -707,6 +712,8 @@ def resolve_cli_targets(args: argparse.Namespace) -> list[tuple[str, str]]:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.gop is None:
+        args.gop = args.fps * 2
 
     ffmpeg_bin = shutil.which("ffmpeg")
     if not ffmpeg_bin:
