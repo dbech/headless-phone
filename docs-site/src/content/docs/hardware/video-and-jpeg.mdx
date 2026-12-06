@@ -19,7 +19,7 @@ Google Tensor GS101 includes Samsung's **Exynos MFC v14** hardware video codec e
 
 ## Hardware Video Encoding (`mfc-encode`)
 
-Allocates zero-copy `V4L2_MEMORY_DMABUF` buffers from `/dev/dma_heap/system` (requires `sudo` because `/dev/dma_heap/system` is root-only by default), automatically enables frame rate control (including Exynos MFC framerate CIDs when `VIDIOC_S_PARM` is unsupported), periodic closed-GOP IDR keyframes with repeated SPS/PPS (and HEVC VPS) headers on supported H.264/HEVC drivers (verified on GS101 Exynos MFC), and IVF framing for VP8/VP9.
+Allocates zero-copy `V4L2_MEMORY_DMABUF` buffers from `/dev/dma_heap/system` (requires `sudo` because `/dev/dma_heap/system` is root-only by default), automatically enables frame rate control (including Exynos MFC framerate CIDs when `VIDIOC_S_PARM` is unsupported), H.264 High Profile + CABAC + 8×8 DCT while leaving B-frames disabled for low-latency streaming (configurable via `--h264-profile`), periodic closed-GOP IDR keyframes with repeated SPS/PPS (and HEVC VPS) headers on supported H.264/HEVC drivers (verified on GS101 Exynos MFC), and IVF framing for VP8/VP9.
 
 <Tabs>
   <TabItem label="Transcode File or RTSP">
@@ -61,6 +61,7 @@ Allocates zero-copy `V4L2_MEMORY_DMABUF` buffers from `/dev/dma_heap/system` (re
 | `--raw-nv12` | Off | Read packed NV12 frames directly without `ffmpeg` (requires `--input`, `--width`, `--height`). |
 | `--test-pattern` | Off | Generate synthetic `ffmpeg` `testsrc2` input (defaults: `1920×1080`, `30.0` fps, `5.0` s). |
 | `--codec` | `h264` | `h264`, `hevc`, `vp8`, or `vp9`. |
+| `--h264-profile` | `high` | `baseline` (CAVLC), `main` (CABAC), or `high` (CABAC + 8×8 DCT, 0 B-frames); `--codec h264` only. |
 | `--width`, `--height` | Auto / `1920×1080` | Even integers `>= 32` (must be given together). |
 | `--fps <FLOAT>` | Probed / `30.0` | Frame rate. |
 | `--duration <FLOAT>` | Full / `5.0` | Optional duration cap in seconds (`ffmpeg` / `--test-pattern` mode). |
