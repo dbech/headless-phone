@@ -772,12 +772,104 @@ class TestCameraMfcPublisher(unittest.TestCase):
 
         # CLI Decimal parser must reject underflowing nonzero strings before float conversion
         pub_parser = pub_mod.build_parser()
-        for ok_str, expected in (("0", 0.0), ("-0", 0.0), ("0.00001", 1e-5), ("15", 15.0)):
+        for ok_str, expected in (
+            ("0", 0.0),
+            ("-0", 0.0),
+            ("0.00001", 1e-5),
+            ("15", 15.0),
+            ("auto", "auto"),
+            ("0.4=0.5", "0.4=0.5"),
+            ("0.4=0.5,0.2=auto", "0.4=0.5,0.2=auto"),
+            ("0.4=-0,0.2=AUTO", "0.4=0,0.2=auto"),
+            ("0.2=0.55,0.4=0.45", "0.2=0.55,0.4=0.45"),
+        ):
             ns = pub_parser.parse_args([f"--focus-distance={ok_str}"])
             self.assertEqual(ns.focus_distance, expected)
-        for bad_str in ("1e-1000", "-1e-1000", "1e-1000000000", "0.0000001", "15.000000000000000001", "nan", "inf", "1_0"):
-            with self.assertRaises(SystemExit):
+        for bad_str in (
+            "1e-1000",
+            "-1e-1000",
+            "1e-1000000000",
+            "0.0000001",
+            "15.000000000000000001",
+            "nan",
+            "inf",
+            "1_0",
+            "0.4=0.5,0.4=0.3",
+            "0.2=0.5,0.3=0.5,0.4=0.5",
+            "0.4=0.0000001",
+            "0.4=",
+            "bogus=0.5",
+        ):
+            with self.assertRaises(SystemExit, msg=f"expected rejection for {bad_str!r}"):
                 pub_parser.parse_args([f"--focus-distance={bad_str}"])
+
+        # Per-camera focus forwarding and target matching in publisher builders
+        cam_cmd_per, _ = pub_mod.build_multi_pipeline_commands(
+            camera_cli=pathlib.Path("/usr/local/bin/camera-ctl"),
+            mfc_cli=pathlib.Path("/usr/local/bin/mfc-encode"),
+            ffmpeg_bin="/usr/bin/ffmpeg",
+            streams_with_fds=[
+                ("0.2", 5, "rtsp://127.0.0.1:8554/pixel_wide"),
+                ("0.4", 7, "rtsp://127.0.0.1:8554/pixel_telephoto"),
+            ],
+            width=1280,
+            height=720,
+            fps=15,
+            bitrate=2_000_000,
+            gop=30,
+            warmup=15,
+            focus_distance="0.4=0.5,0.2=auto",
+        )
+        idx_pfd = cam_cmd_per.index("--focus-distance")
+        self.assertEqual(cam_cmd_per[idx_pfd + 1], "0.4=0.5,0.2=auto")
+
+        cam_cmd_auto, _, _ = pub_mod.build_pipeline_commands(
+            camera_cli=pathlib.Path("/usr/local/bin/camera-ctl"),
+            mfc_cli=pathlib.Path("/usr/local/bin/mfc-encode"),
+            ffmpeg_bin="/usr/bin/ffmpeg",
+            camera_id="0.2",
+            width=1280,
+            height=720,
+            fps=15,
+            bitrate=2_000_000,
+            gop=30,
+            warmup=15,
+            rtsp_url="rtsp://127.0.0.1:8554/pixel_wide",
+            focus_distance="auto",
+        )
+        self.assertNotIn("--focus-distance", cam_cmd_auto)
+
+        with self.assertRaisesRegex(ValueError, "does not match active camera stream"):
+            pub_mod.build_multi_pipeline_commands(
+                camera_cli=pathlib.Path("/usr/local/bin/camera-ctl"),
+                mfc_cli=pathlib.Path("/usr/local/bin/mfc-encode"),
+                ffmpeg_bin="/usr/bin/ffmpeg",
+                streams_with_fds=[
+                    ("0.2", 5, "rtsp://127.0.0.1:8554/pixel_wide"),
+                    ("0.4", 7, "rtsp://127.0.0.1:8554/pixel_telephoto"),
+                ],
+                width=1280,
+                height=720,
+                fps=15,
+                bitrate=2_000_000,
+                gop=30,
+                warmup=15,
+                focus_distance="0.3=0.5",
+            )
+
+        # frigate_config.resolve_focus_distance resolves aliases, custom names, and HAL specs
+        sel_wt = cfg_mod.resolve_camera_selection("wide,telephoto")
+        self.assertEqual(cfg_mod.resolve_focus_distance("0.5", sel_wt), "0.5")
+        self.assertEqual(cfg_mod.resolve_focus_distance("-0", sel_wt), "0")
+        self.assertEqual(cfg_mod.resolve_focus_distance("AUTO", sel_wt), "auto")
+        self.assertEqual(cfg_mod.resolve_focus_distance("telephoto=0.5,wide=auto", sel_wt), "0.4=0.5,0.2=auto")
+        self.assertEqual(cfg_mod.resolve_focus_distance("tele=0.45", sel_wt), "0.4=0.45")
+        self.assertEqual(cfg_mod.resolve_focus_distance("0.4=0.5,0.2=0.55", sel_wt), "0.4=0.5,0.2=0.55")
+        sel_custom = cfg_mod.resolve_camera_selection("yard=wide,gate=telephoto")
+        self.assertEqual(cfg_mod.resolve_focus_distance("gate=0.5,yard=auto", sel_custom), "0.4=0.5,0.2=auto")
+        for bad_foc in ("ultrawide=0.5", "tele=0.5,0.4=0.3", "gate=0.5,telephoto=0.3", "0.4=0.0000001", "0.4=16"):
+            with self.assertRaises(ValueError, msg=f"expected resolve_focus_distance rejection for {bad_foc!r}"):
+                cfg_mod.resolve_focus_distance(bad_foc, sel_custom)
 
         # Verify setup.sh supports all 6 exposure/focus flags and keeps default night-mode off
         setup_path = REPO_ROOT / "examples" / "frigate" / "setup.sh"
@@ -890,6 +982,47 @@ class TestCameraMfcPublisher(unittest.TestCase):
                 self.assertEqual(r_new_both.returncode, 0, r_new_both.stderr)
                 self.assertIn("PREFLIGHT_OK", r_new_both.stdout)
 
+                # Per-camera --focus-distance MUST fail preflight against scalar-only CLI/worker
+                # and succeed against per-camera-capable CLI + worker
+                per_cam_cli = pathlib.Path(td) / "per-cam-cli"
+                per_cam_cli.write_text(
+                    "#!/bin/sh\necho 'usage: --night-mode --max-exposure-ms --max-iso --night-target-luma --ev-comp --focus-distance SPEC=D|auto'\n",
+                    encoding="utf-8",
+                )
+                os.chmod(per_cam_cli, 0o755)
+                per_cam_worker = pathlib.Path(td) / "per-cam-worker"
+                per_cam_worker.write_bytes(
+                    b"\x7fELF\x00--night-mode\x00--max-exposure-ms\x00--max-iso\x00"
+                    b"--night-target-luma\x00--ev-comp\x00--focus-distance\x00SPEC=D|auto\x00"
+                )
+                r_old_cli_per = run_preflight(
+                    new_cam, per_cam_worker, ["--cameras", "wide,telephoto", "--focus-distance", "telephoto=0.5,wide=auto"]
+                )
+                self.assertEqual(r_old_cli_per.returncode, 2, r_old_cli_per.stderr)
+                self.assertIn("per-camera --focus-distance", r_old_cli_per.stderr)
+
+                r_old_wrk_per = run_preflight(
+                    per_cam_cli, new_worker, ["--cameras", "wide,telephoto", "--focus-distance", "telephoto=0.5,wide=auto"]
+                )
+                self.assertEqual(r_old_wrk_per.returncode, 2, r_old_wrk_per.stderr)
+                self.assertIn("per-camera --focus-distance", r_old_wrk_per.stderr)
+
+                r_new_per = run_preflight(
+                    per_cam_cli, per_cam_worker, ["--cameras", "wide,telephoto", "--focus-distance", "telephoto=0.5,wide=auto"]
+                )
+                self.assertEqual(r_new_per.returncode, 0, r_new_per.stderr)
+                self.assertIn("PREFLIGHT_OK", r_new_per.stdout)
+
+                # Explicit scalar 'auto' is omitted from the rendered service command, so it
+                # must pass preflight on older installs (both old CLI/worker and scalar-only worker)
+                for cli_bin, wrk_bin, fd_val in (
+                    (old_cam, old_worker, "auto"),
+                    (new_cam, new_worker, "AUTO"),
+                ):
+                    r_auto_compat = run_preflight(cli_bin, wrk_bin, ["--cameras", "wide", "--focus-distance", fd_val])
+                    self.assertEqual(r_auto_compat.returncode, 0, r_auto_compat.stderr)
+                    self.assertIn("PREFLIGHT_OK", r_auto_compat.stdout)
+
                 # Omitting all 6 options still passes preflight on an older CLI + older worker
                 r_compat = run_preflight(old_cam, old_worker, ["--cameras", "wide"])
                 self.assertEqual(r_compat.returncode, 0, r_compat.stderr)
@@ -910,7 +1043,7 @@ class TestCameraMfcPublisher(unittest.TestCase):
                     "JSONEOF\n"
                     "  exit 0\n"
                     "fi\n"
-                    "echo 'usage: --night-mode --max-exposure-ms --max-iso --night-target-luma --ev-comp --focus-distance'\n",
+                    "echo 'usage: --night-mode --max-exposure-ms --max-iso --night-target-luma --ev-comp --focus-distance SPEC=D|auto'\n",
                     encoding="utf-8",
                 )
                 os.chmod(focus_cam, 0o755)
@@ -919,8 +1052,8 @@ class TestCameraMfcPublisher(unittest.TestCase):
                     setup_text[:focus_end]
                     .replace('SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"', f'SCRIPT_DIR="{REPO_ROOT / "examples" / "frigate"}"')
                     .replace("/usr/local/bin/camera-ctl", str(focus_cam))
-                    .replace("/usr/local/lib/headless-camera/headless-camera-worker", str(new_worker))
-                    + '\necho "FOCUS_OK validated=${FOCUS_VALIDATED}"\n'
+                    .replace("/usr/local/lib/headless-camera/headless-camera-worker", str(per_cam_worker))
+                    + '\necho "FOCUS_OK validated=${FOCUS_VALIDATED} resolved=${RESOLVED_FOCUS_DISTANCE}"\n'
                 )
                 focus_script = pathlib.Path(td) / "focus_preflight.sh"
                 focus_script.write_text(focus_tpl, encoding="utf-8")
@@ -964,6 +1097,66 @@ class TestCameraMfcPublisher(unittest.TestCase):
                 )
                 self.assertEqual(r_mix.returncode, 0, r_mix.stderr)
                 self.assertIn("FOCUS_OK validated=1", r_mix.stdout)
+
+                # Per-camera focus: wide=2.0 (> tele max 1.23) + telephoto=0.5 succeeds (validated per lens!)
+                r_per_ok = subprocess.run(
+                    ["bash", str(focus_script), "--cameras", "wide,telephoto", "--focus-distance", "wide=2.0,telephoto=0.5"],
+                    env=env_fake,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(r_per_ok.returncode, 0, r_per_ok.stderr)
+                self.assertIn("FOCUS_OK validated=1 resolved=0.2=2,0.4=0.5", r_per_ok.stdout)
+
+                # Per-camera focus: custom Frigate names + mixed auto/manual
+                r_per_custom = subprocess.run(
+                    ["bash", str(focus_script), "--cameras", "yard=wide,gate=telephoto", "--focus-distance", "gate=0.5,yard=auto"],
+                    env=env_fake,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(r_per_custom.returncode, 0, r_per_custom.stderr)
+                self.assertIn("FOCUS_OK validated=1 resolved=0.4=0.5,0.2=auto", r_per_custom.stdout)
+
+                # Per-camera focus: rear=0.5 + front=auto passes even though front (1) is fixed-focus
+                r_per_rf = subprocess.run(
+                    ["bash", str(focus_script), "--cameras", "rear,front", "--focus-distance", "rear=0.5,front=auto"],
+                    env=env_fake,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(r_per_rf.returncode, 0, r_per_rf.stderr)
+                self.assertIn("FOCUS_OK validated=1 resolved=0=0.5,1=auto", r_per_rf.stdout)
+
+                # Per-camera focus: explicit positive focus on fixed-focus ultrawide (0.3) is rejected
+                r_per_ff = subprocess.run(
+                    ["bash", str(focus_script), "--cameras", "ultrawide,telephoto", "--focus-distance", "ultrawide=0.5,telephoto=0.5"],
+                    env=env_fake,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(r_per_ff.returncode, 2, r_per_ff.stderr)
+                self.assertIn("fixed-focus", r_per_ff.stderr)
+
+                # Per-camera focus: telephoto exceeding its own max (1.23456764) is rejected
+                r_per_over = subprocess.run(
+                    ["bash", str(focus_script), "--cameras", "wide,telephoto", "--focus-distance", "wide=2.0,telephoto=1.5"],
+                    env=env_fake,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(r_per_over.returncode, 2, r_per_over.stderr)
+                self.assertIn("exceeds camera '0.4'", r_per_over.stderr)
+
+                # Per-camera focus: targeting an unselected camera fails fast with rc=2
+                r_per_unmatched = subprocess.run(
+                    ["bash", str(focus_script), "--cameras", "wide,telephoto", "--focus-distance", "ultrawide=0.5"],
+                    env=env_fake,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(r_per_unmatched.returncode, 2, r_per_unmatched.stderr)
+                self.assertIn("not in selected camera", r_per_unmatched.stderr)
 
                 # When an active publisher initially holds the ISP lock, a rejected --force-config
                 # --focus-distance must fail BEFORE rewriting config.yml or bridge files and restore the service

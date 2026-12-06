@@ -173,26 +173,92 @@ def _build_encode_publish_pair(
     return mfc_cmd, ff_cmd
 
 
-def parse_focus_distance(raw: str) -> float:
-    """Parse CLI --focus-distance via Decimal before float conversion to prevent underflow to 0."""
+def _parse_single_focus_diopter(raw: str) -> float:
+    """Parse a single non-negative diopter value via Decimal to prevent underflow to 0."""
     text = raw.strip()
     if not text or "_" in text:
-        raise argparse.ArgumentTypeError(f"invalid focus_distance: {raw!r}")
+        raise ValueError(f"invalid focus_distance: {raw!r}")
     try:
         dec = Decimal(text)
     except InvalidOperation as exc:
-        raise argparse.ArgumentTypeError(f"invalid focus_distance: {raw!r}") from exc
+        raise ValueError(f"invalid focus_distance: {raw!r}") from exc
     if not dec.is_finite() or dec < 0 or dec > Decimal("15"):
-        raise argparse.ArgumentTypeError(
-            f"focus_distance must be 0 or 0.000001..15.0 diopters, got {raw!r}"
-        )
+        raise ValueError(f"focus_distance must be 0 or 0.000001..15.0 diopters, got {raw!r}")
     if dec.is_zero():
         return 0.0
     if dec < Decimal("1e-6"):
-        raise argparse.ArgumentTypeError(
+        raise ValueError(
             f"positive focus_distance must be >= 0.000001 diopters (use 0 for infinity), got {raw!r}"
         )
     return float(dec)
+
+
+def _format_focus_diopter(val: float) -> str:
+    if val == 0.0:
+        return "0"
+    return f"{val:.6f}".rstrip("0").rstrip(".")
+
+
+def _parse_focus_distance_value(raw: str) -> tuple[str, float | list[tuple[str, float | None]]]:
+    """Parse scalar diopter, 'auto', or per-camera 'SPEC=D|auto,...' mapping."""
+    text = raw.strip()
+    if not text:
+        raise ValueError(f"invalid focus_distance: {raw!r}")
+    if "=" not in text and "," not in text:
+        if text.lower() == "auto":
+            return ("auto", [])
+        return ("scalar", _parse_single_focus_diopter(text))
+
+    entries: list[tuple[str, float | None]] = []
+    seen_specs: set[str] = set()
+    parts = text.split(",")
+    if len(parts) > MAX_CONCURRENT_STREAMS:
+        raise ValueError(
+            f"at most {MAX_CONCURRENT_STREAMS} per-camera focus entries supported, got {raw!r}"
+        )
+    for part in parts:
+        item = part.strip()
+        if not item or "=" not in item:
+            raise ValueError(
+                f"invalid per-camera focus entry {part!r} in {raw!r} (expected SPEC=D|auto, e.g. '0.4=0.5,0.2=auto')"
+            )
+        cam_raw, val_raw = item.split("=", 1)
+        if "=" in val_raw:
+            raise ValueError(f"invalid per-camera focus entry {part!r} in {raw!r}")
+        _, _, canon_spec = parse_camera_spec(cam_raw)
+        if canon_spec in seen_specs:
+            raise ValueError(f"duplicate camera spec {canon_spec!r} in focus_distance {raw!r}")
+        seen_specs.add(canon_spec)
+        val_text = val_raw.strip()
+        if not val_text:
+            raise ValueError(f"missing focus value for camera {canon_spec!r} in {raw!r}")
+        if val_text.lower() == "auto":
+            entries.append((canon_spec, None))
+        else:
+            entries.append((canon_spec, _parse_single_focus_diopter(val_text)))
+    return ("map", entries)
+
+
+def _format_focus_map(entries: list[tuple[str, float | None]]) -> str:
+    return ",".join(
+        f"{spec}=auto" if val is None else f"{spec}={_format_focus_diopter(val)}"
+        for spec, val in entries
+    )
+
+
+def parse_focus_distance(raw: str) -> float | str:
+    """Parse CLI --focus-distance: scalar diopter (float), 'auto', or canonical 'SPEC=D|auto,...'."""
+    try:
+        kind, payload = _parse_focus_distance_value(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+    if kind == "scalar":
+        assert isinstance(payload, float)
+        return payload
+    if kind == "auto":
+        return "auto"
+    assert isinstance(payload, list)
+    return _format_focus_map(payload)
 
 
 def _validate_exposure_focus_params(
@@ -202,7 +268,8 @@ def _validate_exposure_focus_params(
     max_iso: int = 4800,
     night_target_luma: int = 75,
     ev_comp: int = 0,
-    focus_distance: float | None = None,
+    focus_distance: float | str | None = None,
+    camera_specs: list[str] | None = None,
 ) -> list[str]:
     if night_mode not in ("off", "auto", "on"):
         raise ValueError(f"night_mode must be off, auto, or on, got {night_mode!r}")
@@ -214,13 +281,40 @@ def _validate_exposure_focus_params(
         raise ValueError(f"night_target_luma must be 20..180, got {night_target_luma}")
     if not (-24 <= ev_comp <= 24):
         raise ValueError(f"ev_comp must be -24..24, got {ev_comp}")
+
+    fd_arg: str | None = None
     if focus_distance is not None:
-        if not math.isfinite(focus_distance) or not (0.0 <= focus_distance <= 15.0):
-            raise ValueError(f"focus_distance must be finite 0.0..15.0 diopters, got {focus_distance}")
-        if 0.0 < focus_distance < 1e-6:
-            raise ValueError(
-                f"positive focus_distance must be >= 0.000001 diopters (use 0 for infinity), got {focus_distance}"
-            )
+        if isinstance(focus_distance, bool):
+            raise ValueError(f"invalid focus_distance: {focus_distance!r}")
+        if isinstance(focus_distance, (int, float)):
+            fval = float(focus_distance)
+            if not math.isfinite(fval) or not (0.0 <= fval <= 15.0):
+                raise ValueError(f"focus_distance must be finite 0.0..15.0 diopters, got {focus_distance}")
+            if 0.0 < fval < 1e-6:
+                raise ValueError(
+                    f"positive focus_distance must be >= 0.000001 diopters (use 0 for infinity), got {focus_distance}"
+                )
+            fd_arg = _format_focus_diopter(fval)
+        elif isinstance(focus_distance, str):
+            kind, payload = _parse_focus_distance_value(focus_distance)
+            if kind == "scalar":
+                assert isinstance(payload, float)
+                fd_arg = _format_focus_diopter(payload)
+            elif kind == "auto":
+                fd_arg = None
+            else:
+                assert isinstance(payload, list)
+                if camera_specs is not None:
+                    active = {parse_camera_spec(sp)[2] for sp in camera_specs}
+                    for spec, _ in payload:
+                        if spec not in active:
+                            raise ValueError(
+                                f"focus_distance target {spec!r} does not match active camera stream(s): {sorted(active)}"
+                            )
+                fd_arg = _format_focus_map(payload)
+        else:
+            raise ValueError(f"invalid focus_distance type: {type(focus_distance).__name__}")
+
     extra: list[str] = []
     if night_mode != "off":
         extra.extend(["--night-mode", night_mode])
@@ -232,12 +326,8 @@ def _validate_exposure_focus_params(
             extra.extend(["--night-target-luma", str(night_target_luma)])
     if ev_comp != 0:
         extra.extend(["--ev-comp", str(ev_comp)])
-    if focus_distance is not None:
-        if focus_distance == 0.0:
-            fd_str = "0"
-        else:
-            fd_str = f"{focus_distance:.6f}".rstrip("0").rstrip(".")
-        extra.extend(["--focus-distance", fd_str])
+    if fd_arg is not None:
+        extra.extend(["--focus-distance", fd_arg])
     return extra
 
 
@@ -259,10 +349,12 @@ def build_pipeline_commands(
     max_iso: int = 4800,
     night_target_luma: int = 75,
     ev_comp: int = 0,
-    focus_distance: float | None = None,
+    focus_distance: float | str | None = None,
 ) -> tuple[list[str], list[str], list[str]]:
     """Build exact argv lists for single-camera capture, MFC H.264 encode, and ffmpeg RTSP publish."""
     _validate_video_params(width, height, fps, bitrate, gop)
+    _, _, cam_spec = parse_camera_spec(camera_id)
+    parse_rtsp_host_port(rtsp_url)
     extra_cam_args = _validate_exposure_focus_params(
         night_mode=night_mode,
         max_exposure_ms=max_exposure_ms,
@@ -270,9 +362,8 @@ def build_pipeline_commands(
         night_target_luma=night_target_luma,
         ev_comp=ev_comp,
         focus_distance=focus_distance,
+        camera_specs=[cam_spec],
     )
-    _, _, cam_spec = parse_camera_spec(camera_id)
-    parse_rtsp_host_port(rtsp_url)
 
     cam_cmd = [
         sys.executable,
@@ -316,10 +407,11 @@ def build_multi_pipeline_commands(
     max_iso: int = 4800,
     night_target_luma: int = 75,
     ev_comp: int = 0,
-    focus_distance: float | None = None,
+    focus_distance: float | str | None = None,
 ) -> tuple[list[str], list[tuple[list[str], list[str]]]]:
     """Build argv lists for one multi-stream camera process plus per-stream (MFC, ffmpeg) pairs."""
     _validate_video_params(width, height, fps, bitrate, gop)
+    validated = validate_stream_targets([(spec, url) for spec, _, url in streams_with_fds])
     extra_cam_args = _validate_exposure_focus_params(
         night_mode=night_mode,
         max_exposure_ms=max_exposure_ms,
@@ -327,8 +419,8 @@ def build_multi_pipeline_commands(
         night_target_luma=night_target_luma,
         ev_comp=ev_comp,
         focus_distance=focus_distance,
+        camera_specs=[spec for spec, _ in validated],
     )
-    validated = validate_stream_targets([(spec, url) for spec, _, url in streams_with_fds])
     fds = [fd for _, fd, _ in streams_with_fds]
     if len(set(fds)) != len(fds) or any(fd < 3 for fd in fds):
         raise ValueError(f"invalid or duplicate pipe fds: {fds}")
@@ -444,7 +536,7 @@ def run_once_multi(
     max_iso: int = 4800,
     night_target_luma: int = 75,
     ev_comp: int = 0,
-    focus_distance: float | None = None,
+    focus_distance: float | str | None = None,
 ) -> list[int]:
     """Launch one multi-stream camera process feeding per-stream MFC + ffmpeg pipelines."""
     if len(targets) == 1:
@@ -590,7 +682,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--focus-distance",
         type=parse_focus_distance,
         default=None,
-        help="Lock manual focus in diopters 0 or 0.000001..15.0 (0=infinity).",
+        help="Manual focus in diopters (0 or 0.000001..15.0), 'auto', or per-camera 'SPEC=D|auto,...' (e.g. '0.4=0.5,0.2=auto').",
     )
     p.add_argument("--rtsp-url", default=DEFAULT_RTSP_URL, help=f"Destination RTSP URL for --camera mode (default: {DEFAULT_RTSP_URL}).")
     p.add_argument("--camera-cli", type=pathlib.Path, default=DEFAULT_CAMERA_CLI)
@@ -623,6 +715,7 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         _validate_video_params(args.width, args.height, args.fps, args.bitrate, args.gop)
+        targets = resolve_cli_targets(args)
         _validate_exposure_focus_params(
             night_mode=args.night_mode,
             max_exposure_ms=args.max_exposure_ms,
@@ -630,8 +723,8 @@ def main(argv: list[str] | None = None) -> int:
             night_target_luma=args.night_target_luma,
             ev_comp=args.ev_comp,
             focus_distance=args.focus_distance,
+            camera_specs=[spec for spec, _ in targets],
         )
-        targets = resolve_cli_targets(args)
     except ValueError as exc:
         print(f"[camera-mfc-publisher] ERROR: {exc}", file=sys.stderr, flush=True)
         return 2

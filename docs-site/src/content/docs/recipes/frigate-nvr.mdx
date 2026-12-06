@@ -74,13 +74,13 @@ Copy `examples/frigate/` to the phone (or clone the repo on the phone) and run `
     ```
   </TabItem>
 
-  <TabItem label="Custom Camera Names + Night Vision">
+  <TabItem label="Custom Camera Names + Night Vision + Per-Lens Focus">
     ```bash
     sudo bash examples/frigate/setup.sh \
-      --cameras yard=ultrawide,gate=telephoto \
+      --cameras yard=wide,gate=telephoto \
       --width 1280 --height 720 --fps 15 --bitrate 2000000 \
       --night-mode auto --max-exposure-ms 200 --max-iso 4800 \
-      --focus-distance 0
+      --focus-distance gate=0.5,yard=auto
     ```
   </TabItem>
 
@@ -141,10 +141,16 @@ Copy `examples/frigate/` to the phone (or clone the repo on the phone) and run `
 | `--max-iso` | `4800` | `400..10000`. |
 | `--night-target-luma` | `75` | `20..180`. |
 | `--ev-comp` | `0` | `-24..24` (`1/6 EV` steps). |
-| `--focus-distance` | *(auto AF)* | `0` (infinity) or `0.000001..15.0` diopters (pre-validated against `min_focus_distance`). |
+| `--focus-distance` | *(auto AF)* | Scalar diopter (`0` or `0.000001..15.0`), `auto`, or per-camera `CAM=D\|auto,...` using aliases (`telephoto=0.5,wide=auto`), custom camera names (`gate=0.5,yard=auto`), or HAL specs (`0.4=0.5,0.2=auto`). Unspecified cameras remain on Auto AF; positive values are pre-validated per lens against `min_focus_distance`. |
 | `--power-state` | `6` | `0..7` Edge TPU DarwiNN DVFS state. |
 | `--force-config` | Off | Overwrite an existing `/var/lib/headless-frigate/config/config.yml`. |
 | `--teardown` | Off | Stops & removes systemd services, brings down Docker Compose, removes `/usr/local/lib/headless-frigate`, while **preserving** `/var/lib/headless-frigate` (config, recordings, compiled models). |
+
+<Aside type="caution" title="Calibrating manual focus (--focus-distance) for distant outdoor views">
+  Avoid passing `--focus-distance 0` blindly for infinity on Pixel 6 / 6 Pro VCM lenses (`wide` `0.2` and, on Pixel 6 Pro, `telephoto` `0.4`): `0.0` diopters pushes the actuator to its mechanical stop **past** optical infinity (due to factory calibration margin and vertical mount gravity offset), making distant objects noticeably soft.
+
+  Before locking focus in Frigate, run a quick diopter sweep (`0.3`–`0.6`) with `sudo camera-ctl snapshot --camera 0.4 --focus-distance <D> -o test.jpg` (Pixel 6 Pro telephoto; use `--camera 0.2` for the wide lens) to find the sharpest setting for your mount. In dual-lens setups such as `--cameras wide,telephoto`, use per-camera focus to combine modes — for example, `--focus-distance telephoto=0.5,wide=auto` keeps the wide lens on continuous autofocus while locking telephoto past foreground foliage or window glass, or `--focus-distance wide=0.55,telephoto=0.45` locks both lenses to independent diopters.
+</Aside>
 
 ## Interaction with Brownout Guard
 

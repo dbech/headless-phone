@@ -671,12 +671,79 @@ class TestWorkerCommandBuilder(unittest.TestCase):
 
         # CLI Decimal parser must reject underflowing nonzero strings before float conversion
         parser = cam.build_parser()
-        for ok_str, expected in (("0", 0.0), ("-0", 0.0), ("0.00001", 1e-5), ("15", 15.0)):
+        for ok_str, expected in (
+            ("0", 0.0),
+            ("-0", 0.0),
+            ("0.00001", 1e-5),
+            ("15", 15.0),
+            ("auto", "auto"),
+            ("AUTO", "auto"),
+            ("0.4=0.5", "0.4=0.5"),
+            ("0.4=0.5,0.2=auto", "0.4=0.5,0.2=auto"),
+            ("0.4=-0, 0.2=AUTO", "0.4=0,0.2=auto"),
+            ("0.2=0.5500,0.4=0.45", "0.2=0.55,0.4=0.45"),
+            ("0=0.5,1=auto", "0=0.5,1=auto"),
+        ):
             ns = parser.parse_args(["stream", f"--focus-distance={ok_str}"])
             self.assertEqual(ns.focus_distance, expected)
-        for bad_str in ("1e-1000", "-1e-1000", "1e-1000000000", "0.0000001", "15.000000000000000001", "nan", "inf", "1_0"):
-            with self.assertRaises(SystemExit):
+        for bad_str in (
+            "1e-1000",
+            "-1e-1000",
+            "1e-1000000000",
+            "0.0000001",
+            "15.000000000000000001",
+            "nan",
+            "inf",
+            "1_0",
+            "",
+            ",",
+            "0.4=",
+            "=0.5",
+            "0.4=0.5,",
+            ",0.4=0.5",
+            "0.4=0.5,,0.2=auto",
+            "0.4=0.5=0.6",
+            "0.4=0.5,0.4=0.3",
+            "0.2=0.5,0.3=0.5,0.4=0.5",
+            "bogus=0.5",
+            "0.4=1e-7",
+            "0.4=1e-1000",
+            "0.4=-0.1",
+            "0.4=16",
+            "0.4=nan",
+            "0.4=0.5,0.2",
+        ):
+            with self.assertRaises(SystemExit, msg=f"expected rejection for {bad_str!r}"):
                 parser.parse_args(["stream", f"--focus-distance={bad_str}"])
+
+        # Per-stream focus validation & forwarding against active camera specs
+        self.assertEqual(cam.validate_exposure_focus_args(focus_distance="auto"), [])
+        self.assertEqual(
+            cam.validate_exposure_focus_args(focus_distance="0.4=0.5", camera_specs=["0.2", "0.4"]),
+            ["--focus-distance", "0.4=0.5"],
+        )
+        self.assertEqual(
+            cam.validate_exposure_focus_args(focus_distance="0.4=0.5,0.2=auto", camera_specs=["0.2", "0.4"]),
+            ["--focus-distance", "0.4=0.5,0.2=auto"],
+        )
+        self.assertEqual(
+            cam.validate_exposure_focus_args(focus_distance="0.2=0.55,0.4=0.45", camera_specs=["0.2", "0.4"]),
+            ["--focus-distance", "0.2=0.55,0.4=0.45"],
+        )
+        with self.assertRaisesRegex(ValueError, "does not match active camera stream"):
+            cam.validate_exposure_focus_args(focus_distance="0.3=0.5", camera_specs=["0.2", "0.4"])
+        with self.assertRaises(ValueError):
+            cam.validate_exposure_focus_args(focus_distance=True)
+
+        # Help output must advertise SPEC=D|auto for setup.sh compatibility preflight
+        multi_help = parser.format_help()
+        self.assertIn("stream-multi", multi_help)
+        sp_multi_help = next(
+            a.choices["stream-multi"].format_help()
+            for a in parser._actions
+            if hasattr(a, "choices") and isinstance(a.choices, dict) and "stream-multi" in a.choices
+        )
+        self.assertIn("SPEC=D|auto", sp_multi_help)
 
         # Default snapshot waits for night-AE convergence when night-mode is auto/on while preserving explicit --warmup
         self.assertEqual(cam.build_snapshot_warmup_args(None, "off"), ["--warmup", "20"])
@@ -717,6 +784,136 @@ class TestWorkerCommandBuilder(unittest.TestCase):
                     "    fprintf(stderr, \"target=75 failed: dt=%.3f nlo=%.3f nhi=%.3f\\n\", dt, nlo, nhi);\n"
                     "    return 2;\n"
                     "  }\n"
+                    "  return 0;\n"
+                    "}\n",
+                    encoding="utf-8",
+                )
+                rc_comp = subprocess.run([gcc, "-Wall", "-Wextra", str(src_c), "-o", str(bin_c)], capture_output=True, text=True)
+                self.assertEqual(rc_comp.returncode, 0, rc_comp.stderr)
+                rc_run = subprocess.run([str(bin_c)], capture_output=True, text=True)
+                self.assertEqual(rc_run.returncode, 0, rc_run.stderr)
+
+    def test_worker_per_stream_focus_parser_and_libcxx_map_abi(self) -> None:
+        worker_src = (REPO_ROOT / "tools" / "camera" / "worker.c").read_text(encoding="utf-8")
+        # Verify ABI & capability markers relied on by HAL and setup.sh preflight
+        self.assertIn("SPEC=D|auto", worker_src)
+        self.assertIn("_ZN7android17google_camera_hal17HalCameraMetadata6CreateEmm", worker_src)
+        self.assertIn('_Static_assert(sizeof(capture_req_t) == 0x88', worker_src)
+        self.assertIn('_Static_assert(offsetof(capture_req_t, phys_settings) == 0x58', worker_src)
+
+        roles_start = worker_src.index("typedef struct {\n    const char *lead;")
+        roles_end = worker_src.index("static const char *env_or_default(", roles_start)
+        roles_code = worker_src[roles_start:roles_end]
+
+        map_start = worker_src.index("typedef struct libcxx_hash_node libcxx_hash_node_t;")
+        map_end = worker_src.index("typedef struct {\n    uint32_t physical_camera_id;", map_start)
+        map_code = worker_src[map_start:map_end]
+
+        parse_start = worker_src.index("static int parse_u32_range(")
+        parse_end = worker_src.index("static const char *facing_str(", parse_start)
+        parse_code = worker_src[parse_start:parse_end]
+
+        gcc = shutil.which("gcc")
+        if gcc:
+            with tempfile.TemporaryDirectory() as td:
+                src_c = pathlib.Path(td) / "test_focus.c"
+                bin_c = pathlib.Path(td) / "test_focus"
+                src_c.write_text(
+                    "#include <stddef.h>\n"
+                    "#include <stdint.h>\n"
+                    "#include <stdio.h>\n"
+                    "#include <string.h>\n"
+                    "#define MAX_STREAMS 2\n"
+                    "#define FOCUS_MODE_AUTO 0\n"
+                    "#define FOCUS_MODE_MANUAL 1\n"
+                    "typedef struct { void *begin; void *end; void *cap; } cpp_vec_t;\n"
+                    "typedef struct {\n"
+                    "  uint32_t logical_id; uint8_t is_physical; uint32_t physical_id;\n"
+                    "  int mode; float distance;\n"
+                    "} focus_entry_t;\n"
+                    "static int g_focus_has_global = 0;\n"
+                    "static int g_focus_global_mode = FOCUS_MODE_AUTO;\n"
+                    "static float g_focus_global_distance = 0.0f;\n"
+                    "static focus_entry_t g_focus_entries[MAX_STREAMS];\n"
+                    "static int g_num_focus_entries = 0;\n"
+                    + roles_code
+                    + "\n"
+                    + map_code
+                    + "\n"
+                    + parse_code
+                    + "\nstatic void *libcxx_find(const libcxx_u32_ptr_map_t *m, uint32_t key) {\n"
+                    "  size_t b = ((size_t)key) & (m->bucket_count - 1);\n"
+                    "  libcxx_hash_node_base_t *pred = (libcxx_hash_node_base_t *)m->bucket_ptr[b];\n"
+                    "  if (!pred) return NULL;\n"
+                    "  for (libcxx_hash_node_t *n = pred->next; n; n = n->base.next) {\n"
+                    "    if ((n->hash & (m->bucket_count - 1)) != b) break;\n"
+                    "    if (n->key == key) return n->value;\n"
+                    "  }\n"
+                    "  return NULL;\n"
+                    "}\n"
+                    "int main(void) {\n"
+                    "  void *buckets[8];\n"
+                    "  libcxx_u32_ptr_map_t m;\n"
+                    "  libcxx_hash_node_t n0, n1, n2;\n"
+                    "  int v2 = 2, v4 = 4, v10 = 10, init_meta = 99;\n"
+                    "  /* Distinct buckets (2 and 4) */\n"
+                    "  phys_map_init(&m, buckets, 8);\n"
+                    "  phys_map_put(&m, &n0, 4, &v4);\n"
+                    "  phys_map_put(&m, &n1, 2, &v2);\n"
+                    "  if (m.size != 2 || libcxx_find(&m, 4) != &v4 || libcxx_find(&m, 2) != &v2 || libcxx_find(&m, 3) != NULL) return 1;\n"
+                    "  /* Colliding bucket (10 collides with 2 mod 8) + distinct bucket (4) */\n"
+                    "  phys_map_put(&m, &n2, 10, &v10);\n"
+                    "  if (m.size != 3 || libcxx_find(&m, 10) != &v10 || libcxx_find(&m, 2) != &v2 || libcxx_find(&m, 4) != &v4) return 2;\n"
+                    "  /* Verify singly-linked list iteration sees all 3 entries */\n"
+                    "  int cnt = 0; for (libcxx_hash_node_t *p = m.p1.next; p; p = p->base.next) cnt++;\n"
+                    "  if (cnt != 3) return 3;\n"
+                    "  /* Multi-frame request attachment: physical focus attaches BOTH settings and phys_settings on every frame */\n"
+                    "  uint32_t pids[1] = {4}; void *pmetas[1] = {&v4};\n"
+                    "  for (uint32_t fn = 1; fn <= 3; fn++) {\n"
+                    "    capture_req_t req; libcxx_hash_node_t pnodes[MAX_STREAMS];\n"
+                    "    memset(&req, 0, sizeof(req));\n"
+                    "    populate_capture_req_focus_meta(&req, fn, 1, 0, &init_meta, 1, pids, pmetas, buckets, 8, pnodes);\n"
+                    "    if (req.frame_number != fn || req.settings != &init_meta || req.phys_settings.size != 1 || libcxx_find(&req.phys_settings, 4) != &v4) return 40 + (int)fn;\n"
+                    "  }\n"
+                    "  /* Non-physical focus attaches settings only on frame 1 or meta_dirty */\n"
+                    "  capture_req_t r1, r2, r3; libcxx_hash_node_t pnodes[MAX_STREAMS];\n"
+                    "  memset(&r1, 0, sizeof(r1)); memset(&r2, 0, sizeof(r2)); memset(&r3, 0, sizeof(r3));\n"
+                    "  populate_capture_req_focus_meta(&r1, 1, 0, 0, &init_meta, 0, NULL, NULL, buckets, 8, pnodes);\n"
+                    "  populate_capture_req_focus_meta(&r2, 2, 0, 0, &init_meta, 0, NULL, NULL, buckets, 8, pnodes);\n"
+                    "  populate_capture_req_focus_meta(&r3, 3, 0, 1, &init_meta, 0, NULL, NULL, buckets, 8, pnodes);\n"
+                    "  if (r1.settings != &init_meta || r2.settings != NULL || r3.settings != &init_meta) return 45;\n"
+                    "  /* Focus distance parser tests (including exact decimal upper/lower bounds) */\n"
+                    "  if (parse_focus_distance_arg(\"0.5\") != 0 || !g_focus_has_global || g_focus_global_mode != FOCUS_MODE_MANUAL) return 4;\n"
+                    "  if (parse_focus_distance_arg(\"15.00000000\") != 0 || g_focus_global_distance != 15.0f) return 46;\n"
+                    "  if (parse_focus_distance_arg(\"14.9999999\") != 0 || g_focus_global_distance > 15.0f) return 47;\n"
+                    "  if (parse_focus_distance_arg(\"0.000001\") != 0 || g_focus_global_distance <= 0.0f) return 48;\n"
+                    "  if (parse_focus_distance_arg(\"AUTO\") != 0 || !g_focus_has_global || g_focus_global_mode != FOCUS_MODE_AUTO) return 5;\n"
+                    "  if (parse_focus_distance_arg(\"0.4=0.5,0.2=auto\") != 0 || g_focus_has_global || g_num_focus_entries != 2) return 6;\n"
+                    "  if (g_focus_entries[0].logical_id != 0 || !g_focus_entries[0].is_physical || g_focus_entries[0].physical_id != 4 || g_focus_entries[0].mode != FOCUS_MODE_MANUAL) return 7;\n"
+                    "  if (g_focus_entries[1].logical_id != 0 || !g_focus_entries[1].is_physical || g_focus_entries[1].physical_id != 2 || g_focus_entries[1].mode != FOCUS_MODE_AUTO) return 8;\n"
+                    "  if (parse_focus_distance_arg(\"0=0.5,1=auto\") != 0 || g_num_focus_entries != 2 || g_focus_entries[0].is_physical || g_focus_entries[1].logical_id != 1) return 9;\n"
+                    "  const char *bad[] = {\"\", \",\", \"0.4=\", \"=0.5\", \"0.4=0.5,\", \"0.4=0.5,0.4=0.3\", \"0.2=0.5,0.3=0.5,0.4=0.5\", \"0.4=0.0000001\", \"0.4=0.000000999\", \"15.00000001\", \"0.4=15.00000001\", \"0.4=15.0000001\", \"0.4=15.1\", \"0.4=0.5,0.2\", \"-0.1\"};\n"
+                    "  for (size_t i = 0; i < sizeof(bad)/sizeof(bad[0]); i++) {\n"
+                    "    if (parse_focus_distance_arg(bad[i]) == 0) { fprintf(stderr, \"unexpectedly accepted %s\\n\", bad[i]); return 10 + (int)i; }\n"
+                    "  }\n"
+                    "  /* Lyric multicam role resolution for mixed Auto + Manual dual-physical streams */\n"
+                    "  if (strcmp(lyric_rear_cam_name_from_focal(2.35f), \"Ultrawide\") != 0) return 30;\n"
+                    "  if (strcmp(lyric_rear_cam_name_from_focal(6.81f), \"Wide\") != 0) return 31;\n"
+                    "  if (strcmp(lyric_rear_cam_name_from_focal(19.0f), \"Tele\") != 0) return 32;\n"
+                    "  if (lyric_rear_cam_name_from_focal(0.0f) != NULL) return 33;\n"
+                    "  const multicam_roles_t *roles = NULL;\n"
+                    "  /* Unknown auto caps must fail (-1) */\n"
+                    "  if (resolve_mixed_multicam_roles(1, 1, 0, 0, 6.81f, 19.0f, &roles) != -1 || roles != NULL) return 50;\n"
+                    "  /* Confirmed fixed-focus auto lens (0.3) needs no override (0, NULL) */\n"
+                    "  if (resolve_mixed_multicam_roles(1, 1, 1, 0, 2.35f, 19.0f, &roles) != 0 || roles != NULL) return 51;\n"
+                    "  /* Adjustable Wide auto + Tele manual resolves immutable Wide/Tele pair */\n"
+                    "  if (resolve_mixed_multicam_roles(1, 1, 1, 1, 6.81f, 19.0f, &roles) != 0 || !roles || strcmp(roles->lead, \"Wide\") != 0 || strcmp(roles->follower, \"Tele\") != 0) return 52;\n"
+                    "  /* Reverse: Tele auto + Wide manual */\n"
+                    "  if (resolve_mixed_multicam_roles(1, 1, 1, 1, 19.0f, 6.81f, &roles) != 0 || !roles || strcmp(roles->lead, \"Tele\") != 0 || strcmp(roles->follower, \"Wide\") != 0) return 53;\n"
+                    "  /* Unresolvable or identical focal lengths must fail (-2) */\n"
+                    "  if (resolve_mixed_multicam_roles(1, 1, 1, 1, 0.0f, 19.0f, &roles) != -2) return 54;\n"
+                    "  if (resolve_mixed_multicam_roles(1, 1, 1, 1, 6.81f, 6.81f, &roles) != -2) return 55;\n"
+                    "  (void)g_multicam_roles;\n"
                     "  return 0;\n"
                     "}\n",
                     encoding="utf-8",

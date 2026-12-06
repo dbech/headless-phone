@@ -88,12 +88,24 @@ sudo camera-ctl stream \
   --camera 0.3 --width 1280 --height 720 --fps 15 \
   --night-mode on --max-exposure-ms 200 --max-iso 4800 --ev-comp 6
 
-# Lock focus at infinity (0 diopters) — ideal for fixed security/outdoor cameras
-sudo camera-ctl snapshot --camera 0.2 --focus-distance 0 -o infinity.jpg
+# Quick distant-focus sweep on 4x telephoto (Pixel 6 Pro; find sharpest lock for your mount)
+for d in 0.3 0.35 0.45 0.5 0.6; do
+  sudo camera-ctl snapshot --camera 0.4 --focus-distance "$d" -o "tele_${d}.jpg"
+done
 
 # Macro / fixed close focus (~20 cm = 5.0 diopters, where diopters = 1 / meters)
 sudo camera-ctl snapshot --camera 0.2 --focus-distance 5.0 -o macro.jpg
+
+# Independent per-stream focus on dual rear lenses (Pixel 6 Pro):
+# wide on Auto AF, 4x telephoto locked at 0.5 D (captures 1 NV12 frame per stream)
+sudo sh -c 'camera-ctl stream-multi --stream 0.2:3 --stream 0.4:4 --frames 1 --focus-distance 0.4=0.5,0.2=auto 3>wide.nv12 4>tele.nv12'
 ```
+
+<Aside type="caution" title="Avoid blindly using --focus-distance 0 for infinity">
+  On Pixel 6 / 6 Pro VCM lenses (`0.2` wide and, on Pixel 6 Pro, `0.4` 4× telephoto), `--focus-distance 0` drives the voice-coil actuator to its mechanical hard-stop **past** true optical infinity (due to factory calibration margin and vertical-mount gravity offset), which can make distant subjects (25–30 m) 4–12× softer than optimal.
+
+  For fixed outdoor or window-mounted cameras, run a quick diopter sweep between **`0.3` and `0.6`** with `camera-ctl snapshot` to pick the sharpest value for your lens and mounting orientation. When streaming two lenses together (`0.2` + `0.4`), you can leave wide on Auto AF while locking telephoto past foreground foliage or glass with `--focus-distance 0.4=0.5,0.2=auto` (or lock both to independent diopters such as `--focus-distance 0.2=0.55,0.4=0.45`).
+</Aside>
 
 ### Exposure & Focus Flag Reference
 
@@ -104,7 +116,7 @@ sudo camera-ctl snapshot --camera 0.2 --focus-distance 5.0 -o macro.jpg
 | `--max-iso` | `4800` | `400..10000` maximum sensor ISO gain (forwarded when `--night-mode != off`). |
 | `--night-target-luma` | `75` | `20..180` target frame luminance for night AE (forwarded when `--night-mode != off`). |
 | `--ev-comp` | `0` | `-24..24` in `1/6 EV` steps (e.g. `6` = `+1.0 EV`, `-12` = `-2.0 EV`). |
-| `--focus-distance` | *(auto AF)* | `0` (infinity) or `0.000001..15.0` diopters (`1 / distance_in_meters`). Omit for continuous autofocus. |
+| `--focus-distance` | *(auto AF)* | Scalar diopter (`0` or `0.000001..15.0`, `1 / distance_in_meters`), `auto`, or comma-separated per-camera `SPEC=D\|auto,...` (e.g. `0.4=0.5,0.2=auto`, `0.2=0.55,0.4=0.45`, `0=0.5,1=auto`). Unspecified streams stay on continuous autofocus; dual physical streams use `CaptureRequest::physical_camera_settings` per lens. |
 
 <Aside type="note" title="Snapshot warmup & night convergence">
   On `snapshot`, omitting `--warmup` passes `--warmup 20` and automatically enables `--wait-night-converge` when `--night-mode` is `auto` or `on`. Passing an explicit `--warmup <0..240>` skips waiting for night convergence and captures after exactly that many frames.
@@ -132,9 +144,10 @@ os.set_inheritable(w1, True)
 cam = subprocess.Popen(
     [
         "/usr/local/bin/camera-ctl", "stream-multi",
-        "--stream", f"0.3:{w0}",
+        "--stream", f"0.2:{w0}",
         "--stream", f"0.4:{w1}",
         "--width", "1280", "--height", "720", "--fps", "15", "--frames", "0",
+        "--focus-distance", "0.4=0.5,0.2=auto",
     ],
     pass_fds=(w0, w1),
 )
@@ -144,7 +157,7 @@ os.close(w1)
 # Drain both pipes concurrently (e.g. one Exynos MFC encoder subprocess per pipe)
 enc0 = subprocess.Popen(
     ["/usr/local/bin/mfc-encode", "--raw-nv12", "-i", "-",
-     "--width", "1280", "--height", "720", "--fps", "15", "--codec", "h264", "-o", "ultrawide.h264"],
+     "--width", "1280", "--height", "720", "--fps", "15", "--codec", "h264", "-o", "wide.h264"],
     stdin=r0,
 )
 enc1 = subprocess.Popen(
