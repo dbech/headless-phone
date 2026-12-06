@@ -24,7 +24,8 @@
 # Other options:
 #   --width W         Camera capture width (default: 1600)
 #   --height H        Camera capture height (default: 1200)
-#   --detect-width W  Frigate detect width (default: auto 960x720 at 1600x1200; <= --width)
+#   --detect-width W  Frigate detect width (default: auto 960x720 at 1600x1200; <= --width;
+#                     requires --force-config if config.yml already exists)
 #   --detect-height H Frigate detect height (default: auto aspect-preserving; <= --height)
 #   --fps F           Camera capture & MFC encode FPS (default: 10)
 #   --bitrate BPS     MFC H.264 bitrate in bps per stream (default: 3000000)

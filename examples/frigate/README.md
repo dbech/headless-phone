@@ -137,10 +137,10 @@ Then open the authenticated Frigate Web UI in a browser on your LAN:
 ### Useful Options
 
 ```bash
-# Custom resolution / detect resolution / framerate / bitrate per stream:
+# Custom resolution / detect resolution / framerate / bitrate per stream (--force-config updates existing config.yml):
 sudo bash examples/frigate/setup.sh --cameras ultrawide,telephoto \
   --width 1600 --height 1200 --detect-width 960 --detect-height 720 \
-  --fps 10 --bitrate 3000000
+  --fps 10 --bitrate 3000000 --force-config
 
 # Check service and detector health:
 systemctl status frigate-tpu.service frigate-camera.service

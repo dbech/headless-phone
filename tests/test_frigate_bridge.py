@@ -725,6 +725,22 @@ class TestTpuZmqBridge(unittest.TestCase):
             self.assertEqual(r_exceed.returncode, 0, r_exceed.stderr)
             self.assertIn("exceeding capture", r_exceed.stderr)
 
+            # Non-ASCII digits or huge values in detect: must be skipped silently without failing check-cameras
+            cfg.write_text(
+                'go2rtc:\n  streams:\n    pixel_wide: ""\n'
+                "cameras:\n  pixel_wide:\n    enabled: true\n"
+                "    ffmpeg:\n      inputs:\n        - path: rtsp://127.0.0.1:8554/pixel_wide\n"
+                "    detect:\n      width: \u00b2\n      height: " + ("9" * 5000) + "\n",
+                encoding="utf-8",
+            )
+            r_weird = subprocess.run(
+                [sys.executable, str(CFG_PATH), "check-cameras", "--cameras", "wide", "--width", "1600", "--height", "1200", str(cfg)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r_weird.returncode, 0, r_weird.stderr)
+            self.assertEqual(r_weird.stderr, "")
+
             # Unpaired --width without --height rejected (rc=2)
             r_half = subprocess.run(
                 [sys.executable, str(CFG_PATH), "check-cameras", "--cameras", "wide", "--width", "1600", str(cfg)],

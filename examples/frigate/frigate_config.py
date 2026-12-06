@@ -1143,7 +1143,7 @@ def _camera_detect_dimensions(
             det_indent = indent
         if indent == det_indent:
             key, rest = _parse_block_key(sc.lstrip(" "))
-            if key in ("width", "height") and rest.isdigit():
+            if key in ("width", "height") and re.fullmatch(r"[0-9]{1,5}", rest):
                 val = int(rest)
                 if val > 0:
                     if key == "width":
