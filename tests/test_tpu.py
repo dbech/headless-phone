@@ -1175,6 +1175,65 @@ class TestRuntimeHelpersAndCli(unittest.TestCase):
                 self.assertEqual(active_dms, set())
                 self.assertEqual([p for p in rt.iterdir() if p.name.startswith(".stage-")], [])
 
+    def test_inspect_tflite_model_and_cli(self) -> None:
+        ssd_raw = build_synthetic_ssd_tflite(
+            anchors=[(0.5, 0.5, 0.2, 0.2), (0.2, 0.8, 0.1, 0.1)],
+            include_postprocess=True,
+        )
+        ssd_info = tpu.inspect_tflite_model(ssd_raw)
+        self.assertEqual(ssd_info["format"], "headless-tpu-tflite-v1")
+        self.assertTrue(ssd_info["has_ssd_postprocess"])
+        self.assertFalse(ssd_info["has_edgetpu_custom_op"])
+        self.assertIn(tpu.POSTPROCESS_CUSTOM_CODE, ssd_info["custom_ops"])
+        self.assertEqual(len(ssd_info["inputs"]), 1)
+        self.assertEqual(ssd_info["inputs"][0]["shape"], [1, 320, 320, 3])
+        self.assertEqual(ssd_info["inputs"][0]["dtype"], "uint8")
+
+        non_ssd = build_synthetic_ssd_tflite(
+            anchors=[(0.5, 0.5, 0.2, 0.2)],
+            include_postprocess=False,
+        )
+        non_ssd_info = tpu.inspect_tflite_model(non_ssd)
+        self.assertFalse(non_ssd_info["has_ssd_postprocess"])
+        self.assertFalse(non_ssd_info["has_edgetpu_custom_op"])
+        self.assertEqual(non_ssd_info["custom_ops"], [])
+
+        # Detect Coral edgetpu-custom-op (same custom op name check)
+        edgetpu_raw = ssd_raw.replace(
+            tpu.POSTPROCESS_CUSTOM_CODE.encode("ascii"),
+            tpu.EDGETPU_CUSTOM_CODE.encode("ascii") + b"\x00" * (len(tpu.POSTPROCESS_CUSTOM_CODE) - len(tpu.EDGETPU_CUSTOM_CODE)),
+        )
+        # Note: FlatBuffer string length prefix still covers original length; verify cleanly via helper test
+        # Build a clean edgetpu-custom-op FlatBuffer by swapping the string length prefix too.
+        old_s = tpu.POSTPROCESS_CUSTOM_CODE.encode("ascii")
+        new_s = tpu.EDGETPU_CUSTOM_CODE.encode("ascii")
+        pos = ssd_raw.index(struct.pack("<I", len(old_s)) + old_s)
+        edgetpu_buf = bytearray(ssd_raw)
+        struct.pack_into("<I", edgetpu_buf, pos, len(new_s))
+        edgetpu_buf[pos + 4 : pos + 4 + len(new_s) + 1] = new_s + b"\x00"
+        etpu_info = tpu.inspect_tflite_model(bytes(edgetpu_buf))
+        self.assertFalse(etpu_info["has_ssd_postprocess"])
+        self.assertTrue(etpu_info["has_edgetpu_custom_op"])
+
+        with self.assertRaises(ValueError):
+            tpu.inspect_tflite_model(b"NOT_A_TFLITE")
+
+        # Verify `tpu-ctl inspect <in.tflite> --meta <out.json>` CLI
+        with tempfile.TemporaryDirectory() as td:
+            td_path = pathlib.Path(td)
+            in_p = td_path / "model.tflite"
+            meta_p = td_path / "inspect.json"
+            in_p.write_bytes(non_ssd)
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = tpu.main(["inspect", str(in_p), "--meta", str(meta_p)])
+            self.assertEqual(rc, 0)
+            out_json = json.loads(buf.getvalue())
+            self.assertEqual(out_json["status"], "ok")
+            self.assertFalse(out_json["has_ssd_postprocess"])
+            self.assertTrue(meta_p.is_file())
+            self.assertEqual(json.loads(meta_p.read_text(encoding="utf-8"))["format"], "headless-tpu-tflite-v1")
+
 
 if __name__ == "__main__":
     unittest.main()
