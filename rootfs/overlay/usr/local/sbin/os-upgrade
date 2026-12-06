@@ -181,6 +181,11 @@ DEFAULT_RENAMED_SERVICES: dict[str, str] = {
 # installed-system-manifest.json upgrade unmodified shipped rules/drop-ins in-place
 # and cleanly retire unmodified legacy unit files instead of leaving duplicates active.
 KNOWN_STOCK_PRE_MANIFEST_SHA256: dict[str, frozenset[str]] = {
+    "/etc/sysctl.d/90-headless-phone.conf": frozenset(
+        {
+            "4665a323a549ebdf614f98f408fcaac179a6cd88dbf32bfe2649fd3010fdb3bd",
+        }
+    ),
     "/etc/udev/rules.d/90-headless-usb-role.rules": frozenset(
         {
             "6e2b0248ae44c313babe2992d8369fef4ffc97e147edc8b8f98382a22eedc26e",
@@ -460,6 +465,82 @@ def _sync_tree(tree_root: pathlib.Path) -> None:
     for dp in reversed(dirs_to_sync):
         _fsync_dir(dp, strict=True)
     _fsync_dir(tree_root.parent, strict=True)
+
+
+SYSCTL_BIN_CANDIDATES: tuple[str, ...] = (
+    "/usr/sbin/sysctl",
+    "/sbin/sysctl",
+)
+SYSTEMD_SYSCTL_BINS: tuple[str, ...] = (
+    "/usr/lib/systemd/systemd-sysctl",
+    "/lib/systemd/systemd-sysctl",
+)
+SYSCTL_MANAGED_CONF = "/etc/sysctl.d/90-headless-phone.conf"
+
+
+def _is_live_root(root_dir: pathlib.Path) -> bool:
+    """Return True only on POSIX when root_dir explicitly names the live root ('/')."""
+    if os.name != "posix":
+        return False
+    raw = str(root_dir)
+    return bool(raw) and all(ch == "/" for ch in raw)
+
+
+def _find_sysctl_reload_cmd(
+    *,
+    which: Callable[..., str | None] = shutil.which,
+    is_exec: Callable[[str], bool] | None = None,
+) -> list[str] | None:
+    """Locate sysctl (checking Debian's /usr/sbin and /sbin) or systemd-sysctl."""
+    check_exec = is_exec if is_exec is not None else (lambda p: os.path.isfile(p) and os.access(p, os.X_OK))
+    for cand in SYSCTL_BIN_CANDIDATES:
+        if check_exec(cand):
+            return [cand, "--system"]
+    found = which("sysctl")
+    if found:
+        return [found, "--system"]
+    for cand in SYSTEMD_SYSCTL_BINS:
+        if check_exec(cand):
+            return [cand]
+    found_sd = which("systemd-sysctl")
+    if found_sd:
+        return [found_sd]
+    return None
+
+
+def _reload_live_sysctls(
+    ctx: UpdateContext,
+    *,
+    dry_run: bool = False,
+) -> bool:
+    """Reload kernel sysctls on a live '/' root after /etc/sysctl.d/ updates.
+
+    Skips safely during --dry-run, non-root execution (when ctx.require_root is
+    enabled), or offline/test staging where ctx.root_dir is not '/'.
+    """
+    if dry_run:
+        return False
+    if not _is_live_root(ctx.root_dir):
+        _log(f"skipping live sysctl reload for non-root target {ctx.root_dir}")
+        return False
+    if ctx.require_root and os.name == "posix" and not _is_posix_root():
+        _warn("skipping live sysctl reload: root privileges required")
+        return False
+    cmd = _find_sysctl_reload_cmd()
+    if cmd is None:
+        _warn("unable to reload sysctls: neither /usr/sbin/sysctl, /sbin/sysctl, nor systemd-sysctl found")
+        return False
+    try:
+        res = ctx.run_cmd(cmd, capture_output=True, text=True, check=False)
+    except OSError as exc:
+        _warn(f"failed to execute {' '.join(cmd)}: {exc}")
+        return False
+    if res.returncode != 0:
+        detail = (res.stderr or res.stdout or "").strip()
+        _warn(f"{' '.join(cmd)} returned rc={res.returncode}: {detail}")
+        return False
+    _log(f"reloaded kernel sysctls via {' '.join(cmd)}")
+    return True
 
 
 def _is_posix_root() -> bool:
@@ -2400,6 +2481,75 @@ def _clear_pending_enable_services(ctx: UpdateContext, *, strict: bool = True) -
     _fsync_dir(ctx.state_dir, strict=strict)
 
 
+def _has_pending_sysctl_reload_marker(ctx: UpdateContext) -> bool:
+    return (ctx.state_dir / "pending-sysctl-reload.json").is_file()
+
+
+def _save_pending_sysctl_reload(ctx: UpdateContext) -> None:
+    ctx.state_dir.mkdir(parents=True, exist_ok=True)
+    doc = {
+        "schema_version": 1,
+        "updated_at": _utc_now_iso(),
+    }
+    try:
+        atomic_write_bytes(
+            ctx.state_dir / "pending-sysctl-reload.json",
+            (json.dumps(doc, indent=2) + "\n").encode("utf-8"),
+            0o644,
+            strict_dir_fsync=True,
+        )
+    except OSError as exc:
+        raise UpdateError(f"failed to write pending-sysctl-reload.json: {exc}") from exc
+
+
+def _clear_pending_sysctl_reload(ctx: UpdateContext, *, strict: bool = True) -> None:
+    p = ctx.state_dir / "pending-sysctl-reload.json"
+    try:
+        p.unlink()
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        if strict:
+            raise UpdateError(f"failed to clear {p}: {exc}") from exc
+        return
+    _fsync_dir(ctx.state_dir, strict=strict)
+
+
+def _has_preserved_sysctl_conffile_marker(ctx: UpdateContext) -> bool:
+    return (ctx.state_dir / "preserved-sysctl-conffile.json").is_file()
+
+
+def _save_preserved_sysctl_conffile(ctx: UpdateContext) -> None:
+    ctx.state_dir.mkdir(parents=True, exist_ok=True)
+    doc = {
+        "schema_version": 1,
+        "path": SYSCTL_MANAGED_CONF,
+        "updated_at": _utc_now_iso(),
+    }
+    try:
+        atomic_write_bytes(
+            ctx.state_dir / "preserved-sysctl-conffile.json",
+            (json.dumps(doc, indent=2) + "\n").encode("utf-8"),
+            0o644,
+            strict_dir_fsync=True,
+        )
+    except OSError as exc:
+        raise UpdateError(f"failed to write preserved-sysctl-conffile.json: {exc}") from exc
+
+
+def _clear_preserved_sysctl_conffile(ctx: UpdateContext, *, strict: bool = False) -> None:
+    p = ctx.state_dir / "preserved-sysctl-conffile.json"
+    try:
+        p.unlink()
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        if strict:
+            raise UpdateError(f"failed to clear {p}: {exc}") from exc
+        return
+    _fsync_dir(ctx.state_dir, strict=strict)
+
+
 def _persist_installed_system_manifest(
     ctx: UpdateContext,
     sys_bundle: dict[str, Any],
@@ -2407,6 +2557,7 @@ def _persist_installed_system_manifest(
     pending_enable_services: list[str] | None = None,
     pending_handoff_services: list[str] | None = None,
     enable_txn_seq: int = 0,
+    pending_sysctl_reload: bool = False,
 ) -> None:
     ctx.state_dir.mkdir(parents=True, exist_ok=True)
     record_files: list[dict[str, Any]] = []
@@ -2442,6 +2593,7 @@ def _persist_installed_system_manifest(
         "pending_enable_services": list(pending_enable_services or []),
         "pending_handoff_services": list(pending_handoff_services or []),
         "enable_txn_seq": int(enable_txn_seq),
+        "pending_sysctl_reload": bool(pending_sysctl_reload),
         "live_restart_services": sys_bundle["live_restart_services"],
     }
     try:
@@ -2551,6 +2703,14 @@ def apply_system_bundle(
 ) -> dict[str, Any]:
     """Apply validated system overlay with atomic replace, 3-way conffiles, orphan cleanup, and service mgmt."""
     prev_manifest = load_installed_system_manifest(ctx)
+    prev_pending_sysctl_marker_exists = _has_pending_sysctl_reload_marker(ctx)
+    prev_preserved_sysctl_marker_exists = _has_preserved_sysctl_conffile_marker(ctx)
+    prev_pending_sysctl_reload = prev_pending_sysctl_marker_exists or (
+        bool(prev_manifest.get("pending_sysctl_reload", False)) if prev_manifest else False
+    )
+    prev_manifest_is_legacy_pre_sysctl = (
+        prev_manifest is not None and "pending_sysctl_reload" not in prev_manifest
+    )
     prev_files_by_path: dict[str, dict[str, Any]] = {}
     if prev_manifest and isinstance(prev_manifest.get("files"), list):
         for item in prev_manifest["files"]:
@@ -2638,6 +2798,15 @@ def apply_system_bundle(
     touched_sysctl = False
     touched_tmpfiles = False
     touched_systemd = False
+    sysctl_reloaded = False
+    sysctl_journal_written = prev_pending_sysctl_marker_exists
+    preserved_sysctl_marker_written = prev_preserved_sysctl_marker_exists
+
+    def _record_pending_sysctl_before_mutation() -> None:
+        nonlocal sysctl_journal_written
+        if not dry_run and not sysctl_journal_written and _is_live_root(ctx.root_dir):
+            _save_pending_sysctl_reload(ctx)
+            sysctl_journal_written = True
 
     # Inspect renamed predecessor units purely read-only BEFORE mutating any unit files or
     # persisting the write-ahead migration journal, so retries after any crash preserve
@@ -2813,11 +2982,15 @@ def apply_system_bundle(
                 unchanged_files.append(mpath)
                 continue
             if not dry_run:
+                if mpath.startswith("/etc/sysctl.d/"):
+                    _record_pending_sysctl_before_mutation()
                 dst = _enforce_managed_write_target(ctx.root_dir, mpath, create_parent=True)
                 atomic_write_symlink(dst, entry["target"])
             updated_files.append(mpath)
             if mpath.startswith("/etc/systemd/"):
                 touched_systemd = True
+            elif mpath.startswith("/etc/sysctl.d/"):
+                touched_sysctl = True
             continue
 
         # Regular file with 3-way conffile protection for /etc/ files.
@@ -2838,11 +3011,35 @@ def apply_system_bundle(
             continue
 
         write_sidecar = False
+        stale_stock_sidecar_path: str | None = None
         if is_conffile and cur_sha is not None and not overwrite_configs:
-            matches_stock_pre_manifest = (
-                prev_manifest is None
-                and cur_sha in KNOWN_STOCK_PRE_MANIFEST_SHA256.get(mpath, ())
-            )
+            known_stock_hashes = KNOWN_STOCK_PRE_MANIFEST_SHA256.get(mpath, ())
+            matches_stock_pre_manifest = prev_manifest is None and cur_sha in known_stock_hashes
+            if (
+                not matches_stock_pre_manifest
+                and mpath == SYSCTL_MANAGED_CONF
+                and prev_manifest_is_legacy_pre_sysctl
+                and not prev_preserved_sysctl_marker_exists
+                and old_sha is not None
+                and cur_sha in known_stock_hashes
+            ):
+                # Recover once when an older pre-update os-upgrade (whose manifest lacks
+                # 'pending_sysctl_reload') ran on a pre-manifest device without this stock hash,
+                # stranding the unmodified stock 90-headless-phone.conf beside .headless-new.
+                # Deliberate user reverts under the current updater record a write-ahead
+                # preserved-sysctl-conffile.json marker before writing .headless-new and persist
+                # 'pending_sysctl_reload' in the manifest, so they are never overwritten.
+                cand_sidecar_path = mpath + ".headless-new"
+                ok_sc_sym, _ = check_no_symlink_escape(ctx.root_dir, cand_sidecar_path)
+                if ok_sc_sym:
+                    cand_sidecar_dst = _resolve_under_root(ctx.root_dir, cand_sidecar_path)
+                    if (
+                        cand_sidecar_dst.is_file()
+                        and not cand_sidecar_dst.is_symlink()
+                        and sha256_file(cand_sidecar_dst) == old_sha
+                    ):
+                        matches_stock_pre_manifest = True
+                        stale_stock_sidecar_path = cand_sidecar_path
             # 3-way merge check: if user modified the file (or no previous manifest hash matches
             # and it is not a known shipped pre-manifest stock file), preserve user's config and
             # write <path>.headless-new!
@@ -2853,6 +3050,9 @@ def apply_system_bundle(
         if write_sidecar:
             sidecar_path = mpath + ".headless-new"
             if not dry_run:
+                if mpath == SYSCTL_MANAGED_CONF and prev_manifest_is_legacy_pre_sysctl:
+                    _save_preserved_sysctl_conffile(ctx)
+                    preserved_sysctl_marker_written = True
                 sidecar_dst = _enforce_managed_write_target(ctx.root_dir, sidecar_path, create_parent=True)
                 atomic_write_bytes(sidecar_dst, data, mode_int)
             else:
@@ -2861,8 +3061,15 @@ def apply_system_bundle(
             _warn(f"preserved user-modified config {mpath}; wrote new default to {sidecar_path}")
         else:
             if not dry_run:
+                if mpath.startswith("/etc/sysctl.d/"):
+                    _record_pending_sysctl_before_mutation()
                 dst = _enforce_managed_write_target(ctx.root_dir, mpath, create_parent=True)
                 atomic_write_bytes(dst, data, mode_int)
+                if stale_stock_sidecar_path is not None:
+                    sc_dst = _enforce_managed_write_target(ctx.root_dir, stale_stock_sidecar_path, create_parent=False)
+                    with contextlib.suppress(FileNotFoundError):
+                        sc_dst.unlink()
+                        _fsync_dir(sc_dst.parent)
             updated_files.append(mpath)
             if mpath.startswith("/etc/udev/rules.d/"):
                 touched_udev = True
@@ -3081,11 +3288,15 @@ def apply_system_bundle(
             continue
 
         if not dry_run:
+            if old_path.startswith("/etc/sysctl.d/"):
+                _record_pending_sysctl_before_mutation()
             dst = _enforce_managed_write_target(ctx.root_dir, old_path, create_parent=False)
             dst.unlink()
             _fsync_dir(dst.parent)
             if old_path.startswith("/etc/systemd/"):
                 touched_systemd = True
+            elif old_path.startswith("/etc/sysctl.d/"):
+                touched_sysctl = True
         removed_orphans.append(old_path)
 
     # Retire any renamed legacy units not in prev_files_by_path (e.g. upgrading from v0.2.0
@@ -3150,6 +3361,17 @@ def apply_system_bundle(
     #    cleanly after transient failures or crashes while still honoring prior admin disables.
     post_manifest_enables = [u for u in units_to_enable if u not in pre_retire_enables]
     manifest_pending_enables_snapshot = list(remaining_pending_enables)
+    legacy_unverified_sysctl = (
+        (prev_manifest is None or prev_manifest_is_legacy_pre_sysctl)
+        and any(p.startswith("/etc/sysctl.d/") for p in unchanged_files)
+    )
+    needs_sysctl_reload = (
+        touched_sysctl or prev_pending_sysctl_reload or legacy_unverified_sysctl
+    ) and _is_live_root(ctx.root_dir)
+    if needs_sysctl_reload:
+        _record_pending_sysctl_before_mutation()
+    manifest_pending_sysctl_snapshot = needs_sysctl_reload
+    remaining_pending_sysctl_reload = needs_sysctl_reload
     restart_candidates: list[str] = list(sys_bundle["live_restart_services"])
     for unit in sorted(handoff_new_units):
         if unit in new_unit_set and not _is_systemd_template(unit) and unit not in restart_candidates:
@@ -3162,7 +3384,10 @@ def apply_system_bundle(
             pending_enable_services=remaining_pending_enables,
             pending_handoff_services=remaining_pending_handoffs,
             enable_txn_seq=cur_enable_txn_seq,
+            pending_sysctl_reload=remaining_pending_sysctl_reload,
         )
+        if preserved_sysctl_marker_written:
+            _clear_preserved_sysctl_conffile(ctx, strict=False)
 
     # 5. Systemd / udev / sysctl / tmpfiles management & live service handoff/restarts.
     if not dry_run:
@@ -3182,8 +3407,13 @@ def apply_system_bundle(
                     _warn(f"systemctl enable {unit} failed (rc={res.returncode}): {res.stderr.strip()}")
             if touched_udev:
                 ctx.run_cmd(["udevadm", "control", "--reload-rules"], capture_output=True, text=True, check=False)
-            if touched_sysctl:
-                ctx.run_cmd(["sysctl", "--system"], capture_output=True, text=True, check=False)
+            if needs_sysctl_reload:
+                sysctl_reloaded = _reload_live_sysctls(ctx, dry_run=dry_run)
+                if sysctl_reloaded:
+                    remaining_pending_sysctl_reload = False
+                    _clear_pending_sysctl_reload(ctx, strict=False)
+            elif touched_sysctl:
+                _log(f"skipping live sysctl reload for non-root target {ctx.root_dir}")
             if touched_tmpfiles:
                 ctx.run_cmd(["systemd-tmpfiles", "--create"], capture_output=True, text=True, check=False)
 
@@ -3228,10 +3458,11 @@ def apply_system_bundle(
                     else:
                         _warn(f"systemctl restart {unit} failed (rc={rst.returncode}): {rst.stderr.strip()}")
         except BaseException:
-            if (
+            service_pending_changed = (
                 remaining_pending_enables != manifest_pending_enables_snapshot
                 or remaining_pending_handoffs != initial_pending_handoffs
-            ):
+            )
+            if service_pending_changed or remaining_pending_sysctl_reload != manifest_pending_sysctl_snapshot:
                 with contextlib.suppress(OSError, UpdateError):
                     _persist_installed_system_manifest(
                         ctx,
@@ -3239,7 +3470,9 @@ def apply_system_bundle(
                         pending_enable_services=remaining_pending_enables,
                         pending_handoff_services=remaining_pending_handoffs,
                         enable_txn_seq=cur_enable_txn_seq,
+                        pending_sysctl_reload=remaining_pending_sysctl_reload,
                     )
+            if service_pending_changed:
                 with contextlib.suppress(OSError, UpdateError):
                     if remaining_pending_enables or remaining_pending_handoffs:
                         _save_pending_enable_services(
@@ -3256,9 +3489,12 @@ def apply_system_bundle(
             raise
 
         # Surface any completion-write failure instead of silently returning success with stale pending state.
-        pending_changed = (
+        service_pending_changed = (
             remaining_pending_enables != manifest_pending_enables_snapshot
             or remaining_pending_handoffs != initial_pending_handoffs
+        )
+        pending_changed = service_pending_changed or (
+            remaining_pending_sysctl_reload != manifest_pending_sysctl_snapshot
         )
         if pending_changed:
             try:
@@ -3268,13 +3504,19 @@ def apply_system_bundle(
                     pending_enable_services=remaining_pending_enables,
                     pending_handoff_services=remaining_pending_handoffs,
                     enable_txn_seq=cur_enable_txn_seq,
+                    pending_sysctl_reload=remaining_pending_sysctl_reload,
                 )
             except (OSError, UpdateError) as exc:
                 raise UpdateError(
-                    f"failed to persist service enable completion state to installed-system-manifest.json: {exc}"
+                    f"failed to persist completion state to installed-system-manifest.json: {exc}"
                 ) from exc
+        if not remaining_pending_sysctl_reload and (sysctl_journal_written or prev_pending_sysctl_marker_exists):
+            try:
+                _clear_pending_sysctl_reload(ctx, strict=True)
+            except (OSError, UpdateError) as exc:
+                raise UpdateError(f"failed to clear pending-sysctl-reload.json: {exc}") from exc
         if remaining_pending_enables or remaining_pending_handoffs:
-            if pending_changed:
+            if service_pending_changed:
                 try:
                     _save_pending_enable_services(
                         ctx,
@@ -3343,6 +3585,7 @@ def apply_system_bundle(
         "failed_enable_services": failed_enable,
         "restarted_services": restarted,
         "skipped_restart_services": skipped_restart,
+        "sysctl_reloaded": sysctl_reloaded,
     }
 
 

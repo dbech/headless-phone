@@ -895,6 +895,7 @@ jobs:
           grep -Fqx 'payload/etc/headless-phone/apt/headless-phone.asc' <<<"${SYS_LIST}"
           grep -Fqx 'payload/etc/headless-phone/apt/headless-phone.sources' <<<"${SYS_LIST}"
           grep -Fqx 'payload/etc/headless-phone/apt/90-headless-phone' <<<"${SYS_LIST}"
+          grep -Fqx 'payload/etc/sysctl.d/90-headless-phone.conf' <<<"${SYS_LIST}"
 
           echo "--- Running e2fsck -fn ---"
           e2fsck -fn "${RAW_IMG}"
@@ -912,7 +913,9 @@ jobs:
           echo "--- Checking /etc/sysctl.d/90-headless-phone.conf ---"
           SYSCTL_CFG="$(debugfs -R 'cat /etc/sysctl.d/90-headless-phone.conf' "${RAW_IMG}")"
           echo "${SYSCTL_CFG}"
-          grep -Fq 'net.ipv4.ping_group_range = 0 2147483647' <<<"${SYSCTL_CFG}"
+          grep -Fqx 'net.ipv4.ping_group_range = 0 2147483647' <<<"${SYSCTL_CFG}"
+          grep -Fqx 'kernel.pid_max = 32768' <<<"${SYSCTL_CFG}"
+          grep -Fqx 'vm.max_map_count = 1048576' <<<"${SYSCTL_CFG}"
 
           echo "--- Checking hardware acceleration, radio, sensor, and compute tools ---"
           for tool_path in \

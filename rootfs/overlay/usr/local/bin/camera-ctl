@@ -130,6 +130,39 @@ def _load_vendor_lp_module() -> Any:
     raise RuntimeError("unable to locate mount-vendor for LP super metadata parsing")
 
 
+_BIONIC_HELPER_MOD: Any | None = None
+
+
+def _load_bionic_helper() -> Any | None:
+    global _BIONIC_HELPER_MOD
+    if _BIONIC_HELPER_MOD is not None:
+        return _BIONIC_HELPER_MOD
+    candidates = [
+        pathlib.Path(__file__).resolve().parent.parent / "lib" / "headless_bionic.py",
+        pathlib.Path("/usr/local/lib/headless_bionic.py"),
+    ]
+    for path in candidates:
+        if path.is_file():
+            spec = importlib.util.spec_from_file_location("_camera_headless_bionic", path)
+            if spec and spec.loader:
+                mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(mod)
+                _BIONIC_HELPER_MOD = mod
+                return mod
+    return None
+
+
+def _warn_android_compat_sysctls() -> list[str]:
+    try:
+        bio = _load_bionic_helper()
+    except Exception:
+        return []
+    warn_fn = getattr(bio, "warn_android_compat_sysctls", None)
+    if not callable(warn_fn):
+        return []
+    return warn_fn("camera-ctl")
+
+
 def _require_root(action: str) -> None:
     if hasattr(os, "geteuid") and os.geteuid() != 0:
         raise PermissionError(
@@ -1442,6 +1475,7 @@ def cmd_list_cameras(args: argparse.Namespace) -> int:
     try:
         runtime_dir, lib_dir = _verify_runtime_and_assets(args.runtime_dir, args.lib_dir)
         cmd, env = build_worker_command(worker_args, runtime_dir=runtime_dir, lib_dir=lib_dir)
+        _warn_android_compat_sysctls()
         os.execvpe(cmd[0], cmd, env)
     except BaseException:
         _release_lock_fds(lock_fds)
@@ -1589,6 +1623,7 @@ def cmd_stream(args: argparse.Namespace) -> int:
             lib_dir=lib_dir,
             skip_cat_types=args.skip_cat_types,
         )
+        _warn_android_compat_sysctls()
         os.execvpe(cmd[0], cmd, env)
     except BaseException:
         _release_lock_fds(lock_fds)
@@ -1644,6 +1679,7 @@ def cmd_stream_multi(args: argparse.Namespace) -> int:
             lib_dir=lib_dir,
             skip_cat_types=args.skip_cat_types,
         )
+        _warn_android_compat_sysctls()
         os.execvpe(cmd[0], cmd, env)
     except BaseException:
         _release_lock_fds(lock_fds)
@@ -1697,6 +1733,7 @@ def cmd_snapshot(args: argparse.Namespace) -> int:
             lib_dir=lib_dir,
             skip_cat_types=args.skip_cat_types,
         )
+        _warn_android_compat_sysctls()
         res = subprocess.run(cmd, env=env, stdout=subprocess.PIPE, check=False)
     if res.returncode != 0:
         raise RuntimeError(f"camera capture failed with exit code {res.returncode}")

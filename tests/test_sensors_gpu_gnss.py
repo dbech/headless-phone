@@ -1,9 +1,13 @@
+import contextlib
 import importlib.machinery
 import importlib.util
+import io
+import json
 import pathlib
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 BIN_DIR = REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / "bin"
@@ -269,6 +273,122 @@ class TestBionicHelper(unittest.TestCase):
             self.assertTrue((rt / "runtime").is_symlink())
             self.assertEqual((rt / "runtime").resolve(), new_gen.resolve())
 
+    def test_android_compat_sysctl_preflight_checks_and_stderr_warnings(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ps = pathlib.Path(td) / "proc_sys"
+            (ps / "kernel").mkdir(parents=True)
+            (ps / "vm").mkdir(parents=True)
+
+            # 1. Healthy Android-compatible values + 5-digit boundary -> zero warnings
+            (ps / "kernel" / "pid_max").write_text("32768\n", encoding="utf-8")
+            (ps / "vm" / "max_map_count").write_text("1048576\n", encoding="utf-8")
+            self.assertEqual(bionic.check_android_compat_sysctls(proc_sys_root=ps, current_pid=1234), [])
+
+            (ps / "kernel" / "pid_max").write_text("99999\n", encoding="utf-8")
+            (ps / "vm" / "max_map_count").write_text("262144\n", encoding="utf-8")
+            self.assertEqual(bionic.check_android_compat_sysctls(proc_sys_root=ps, current_pid=99999), [])
+
+            # 2. Debian defaults (pid_max=4194304, max_map_count=65530) -> both actionable warnings on stderr only
+            (ps / "kernel" / "pid_max").write_text("4194304\n", encoding="utf-8")
+            (ps / "vm" / "max_map_count").write_text("65530\n", encoding="utf-8")
+            buf_err = io.StringIO()
+            buf_out = io.StringIO()
+            with contextlib.redirect_stdout(buf_out):
+                warns = bionic.warn_android_compat_sysctls(
+                    "gpu-ctl", proc_sys_root=ps, current_pid=4200, stream=buf_err
+                )
+            self.assertEqual(len(warns), 2)
+            self.assertEqual(buf_out.getvalue(), "")
+            err_txt = buf_err.getvalue()
+            self.assertIn("[gpu-ctl] WARNING:", err_txt)
+            self.assertIn("kernel.pid_max=4194304", err_txt)
+            self.assertIn("malitl_%d_%p", err_txt)
+            self.assertIn("CL_OUT_OF_HOST_MEMORY", err_txt)
+            self.assertIn("kernel.pid_max = 32768", err_txt)
+            self.assertIn("vm.max_map_count=65530", err_txt)
+            self.assertIn("vm.max_map_count = 1048576", err_txt)
+
+            # 3. Safe pid_max=32768, safe max_map_count, but current PID > 99999 -> warns about 6-digit PID
+            (ps / "kernel" / "pid_max").write_text("32768\n", encoding="utf-8")
+            (ps / "vm" / "max_map_count").write_text("1048576\n", encoding="utf-8")
+            warns_pid = bionic.check_android_compat_sysctls(proc_sys_root=ps, current_pid=100000)
+            self.assertEqual(len(warns_pid), 1)
+            self.assertIn("current PID=100000", warns_pid[0])
+            self.assertIn("malitl_%d_%p", warns_pid[0])
+
+            # 4. Both pid_max > 99999 and current_pid > 99999 -> single combined Mali PID warning
+            (ps / "kernel" / "pid_max").write_text("4194304\n", encoding="utf-8")
+            warns_both = bionic.check_android_compat_sysctls(proc_sys_root=ps, current_pid=150000)
+            self.assertEqual(len(warns_both), 1)
+            self.assertIn("kernel.pid_max=4194304", warns_both[0])
+            self.assertIn("current PID=150000", warns_both[0])
+
+            # 5. Missing proc_sys_root with default current_pid=None stays silent on non-Linux,
+            #    while on Linux with missing /proc/sys and 6-digit os.getpid() still warns!
+            missing_ps = pathlib.Path(td) / "no_proc_sys"
+            with mock.patch.object(bionic.sys, "platform", "win32"):
+                self.assertEqual(bionic.check_android_compat_sysctls(proc_sys_root=missing_ps), [])
+            with (
+                mock.patch.object(bionic.sys, "platform", "linux"),
+                mock.patch.object(bionic.os, "getpid", return_value=100000),
+            ):
+                warns_hidden_proc = bionic.check_android_compat_sysctls(proc_sys_root=missing_ps)
+                self.assertEqual(len(warns_hidden_proc), 1)
+                self.assertIn("current PID=100000", warns_hidden_proc[0])
+
+            # 6. Missing stderr (None) never leaks to stdout; BrokenPipeError on stderr never aborts launch
+            (ps / "kernel" / "pid_max").write_text("4194304\n", encoding="utf-8")
+            (ps / "vm" / "max_map_count").write_text("65530\n", encoding="utf-8")
+            buf_none_out = io.StringIO()
+            with (
+                mock.patch.object(bionic.sys, "stderr", None),
+                contextlib.redirect_stdout(buf_none_out),
+            ):
+                warns_none = bionic.warn_android_compat_sysctls("gpu-ctl", proc_sys_root=ps, current_pid=1234)
+            self.assertEqual(len(warns_none), 2)
+            self.assertEqual(buf_none_out.getvalue(), "")
+
+            class _BrokenStream:
+                def write(self, _s: str) -> int:
+                    raise BrokenPipeError("closed stderr pipe")
+
+                def flush(self) -> None:
+                    raise BrokenPipeError("closed stderr pipe")
+
+            warns_broken = bionic.warn_android_compat_sysctls(
+                "gpu-ctl",
+                proc_sys_root=ps,
+                current_pid=1234,
+                stream=_BrokenStream(),  # type: ignore[arg-type]
+            )
+            self.assertEqual(len(warns_broken), 2)
+
+            # 7. Real subprocess with closed stderr pipe must still exit 0 (not 120) with clean JSON stdout
+            import os
+            import subprocess
+
+            r_err, w_err = os.pipe()
+            os.close(r_err)
+            try:
+                child_code = (
+                    "import importlib.util, json, pathlib; "
+                    f"spec = importlib.util.spec_from_file_location('hb', {str(LIB_DIR / 'headless_bionic.py')!r}); "
+                    "mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod); "
+                    f"mod.warn_android_compat_sysctls('gpu-ctl', proc_sys_root=pathlib.Path({str(ps)!r}), current_pid=1234); "
+                    "print(json.dumps({'ok': True}))"
+                )
+                proc = subprocess.run(
+                    [sys.executable, "-c", child_code],
+                    stdout=subprocess.PIPE,
+                    stderr=w_err,
+                    text=True,
+                    check=False,
+                )
+            finally:
+                os.close(w_err)
+            self.assertEqual(proc.returncode, 0, f"expected rc=0 with closed stderr pipe, got {proc.returncode}")
+            self.assertEqual(json.loads(proc.stdout), {"ok": True})
+
 
 class TestSensors(unittest.TestCase):
     def test_select_sensor_handles_and_formatting(self) -> None:
@@ -305,6 +425,108 @@ class TestGPU(unittest.TestCase):
             self.assertEqual(st["max_freq_mhz"], 848.0)
             self.assertEqual(st["utilization_pct"], 12)
             self.assertIn("Mali-G78", st["gpuinfo"])
+
+    def test_gpu_info_json_preflight_warns_on_stderr_without_polluting_stdout(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            ps = root / "proc_sys"
+            (ps / "kernel").mkdir(parents=True)
+            (ps / "vm").mkdir(parents=True)
+            (ps / "kernel" / "pid_max").write_text("4194304\n", encoding="utf-8")
+            (ps / "vm" / "max_map_count").write_text("65530\n", encoding="utf-8")
+
+            lib_dir = root / "lib"
+            lib_dir.mkdir()
+            (lib_dir / "headless-gpu-worker").write_bytes(b"\x7fELF")
+
+            fake_paths = {
+                "runtime_dir": root / "rt",
+                "bionic_dir": root / "rt" / "bionic",
+                "syslib_dir": root / "rt" / "syslib64",
+                "linker": root / "rt" / "bionic" / "linker64",
+            }
+            worker_payload = {
+                "device_name": "Mali-G78",
+                "device_vendor": "ARM",
+                "device_version": "OpenCL 3.0",
+                "opencl_c_version": "OpenCL C 3.0",
+                "compute_units": 20,
+                "max_clock_mhz": 848,
+                "global_mem_bytes": 12 * 1024 * 1024 * 1024,
+                "local_mem_bytes": 32 * 1024,
+                "max_work_group_size": 512,
+            }
+
+            @contextlib.contextmanager
+            def fake_use_runtime(_rt, **_kw):
+                yield fake_paths
+
+            args = gpu.build_parser().parse_args(
+                ["--runtime-dir", str(root / "rt"), "--lib-dir", str(lib_dir), "--json", "info"]
+            )
+            fake_proc = mock.Mock(returncode=0, stdout=json.dumps(worker_payload), stderr="")
+
+            buf_out = io.StringIO()
+            buf_err = io.StringIO()
+            with (
+                mock.patch.object(gpu, "_load_bionic_helper", return_value=bionic),
+                mock.patch.object(bionic, "DEFAULT_PROC_SYS_ROOT", ps),
+                mock.patch.object(bionic.os, "getpid", return_value=1234),
+                mock.patch.object(bionic, "verify_trusted_path", side_effect=lambda p, **_kw: p),
+                mock.patch.object(bionic, "use_runtime", side_effect=fake_use_runtime),
+                mock.patch.object(gpu.subprocess, "run", return_value=fake_proc),
+                mock.patch.object(gpu, "read_mali_sysfs", return_value={"sysfs_present": False}),
+                contextlib.redirect_stdout(buf_out),
+                contextlib.redirect_stderr(buf_err),
+            ):
+                rc = gpu.cmd_info(args)
+
+            self.assertEqual(rc, 0)
+            parsed = json.loads(buf_out.getvalue())
+            self.assertEqual(parsed["device_name"], "Mali-G78")
+            self.assertIn("[gpu-ctl] WARNING:", buf_err.getvalue())
+            self.assertIn("malitl_%d_%p", buf_err.getvalue())
+            self.assertIn("kernel.pid_max = 32768", buf_err.getvalue())
+            self.assertIn("vm.max_map_count=65530", buf_err.getvalue())
+
+            # Safe sysctls -> zero warnings on stderr and clean JSON stdout
+            (ps / "kernel" / "pid_max").write_text("32768\n", encoding="utf-8")
+            (ps / "vm" / "max_map_count").write_text("1048576\n", encoding="utf-8")
+            buf_out_ok = io.StringIO()
+            buf_err_ok = io.StringIO()
+            with (
+                mock.patch.object(gpu, "_load_bionic_helper", return_value=bionic),
+                mock.patch.object(bionic, "DEFAULT_PROC_SYS_ROOT", ps),
+                mock.patch.object(bionic.os, "getpid", return_value=1234),
+                mock.patch.object(bionic, "verify_trusted_path", side_effect=lambda p, **_kw: p),
+                mock.patch.object(bionic, "use_runtime", side_effect=fake_use_runtime),
+                mock.patch.object(gpu.subprocess, "run", return_value=fake_proc),
+                mock.patch.object(gpu, "read_mali_sysfs", return_value={"sysfs_present": False}),
+                contextlib.redirect_stdout(buf_out_ok),
+                contextlib.redirect_stderr(buf_err_ok),
+            ):
+                rc_ok = gpu.cmd_info(args)
+            self.assertEqual(rc_ok, 0)
+            self.assertEqual(buf_err_ok.getvalue(), "")
+            self.assertEqual(json.loads(buf_out_ok.getvalue())["device_name"], "Mali-G78")
+
+            # Partial-upgrade compatibility: older headless_bionic lacking warn_android_compat_sysctls
+            # must NOT block worker launch with AttributeError.
+            class _LegacyBionic:
+                verify_trusted_path = staticmethod(lambda p, **_kw: p)
+                use_runtime = staticmethod(fake_use_runtime)
+                build_ld_library_path = staticmethod(bionic.build_ld_library_path)
+
+            buf_out_legacy = io.StringIO()
+            with (
+                mock.patch.object(gpu, "_load_bionic_helper", return_value=_LegacyBionic()),
+                mock.patch.object(gpu.subprocess, "run", return_value=fake_proc),
+                mock.patch.object(gpu, "read_mali_sysfs", return_value={"sysfs_present": False}),
+                contextlib.redirect_stdout(buf_out_legacy),
+            ):
+                rc_legacy = gpu.cmd_info(args)
+            self.assertEqual(rc_legacy, 0)
+            self.assertEqual(json.loads(buf_out_legacy.getvalue())["device_name"], "Mali-G78")
 
 
 class TestGNSS(unittest.TestCase):

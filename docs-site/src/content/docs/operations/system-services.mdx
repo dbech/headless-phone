@@ -91,9 +91,21 @@ If the active slot has no populated `vendor` extents (common when stock Android 
 | `/etc/headless-phone/brownout-guard.conf` | Brownout guard thresholds, hysteresis, and `SHED_UNITS` | Never overwritten (denylisted) |
 | `/etc/headless-phone/update.conf` | Custom default `UPDATE_REPO=owner/repo` for `os-upgrade` | Never overwritten (denylisted) |
 | `/etc/ssh/sshd_config.d/90-headless-phone.conf` | Base SSH policy (`PermitRootLogin no`, `KbdInteractiveAuthentication no`; overridden by `50-cloud-init.conf` when key-only) | 3-way conffile protected |
-| `/etc/sysctl.d/90-headless-phone.conf` | `net.ipv4.ping_group_range = 0 2147483647` (unprivileged ping) | 3-way conffile protected |
+| `/etc/sysctl.d/90-headless-phone.conf` | `net.ipv4.ping_group_range = 0 2147483647` (unprivileged ping), `kernel.pid_max = 32768` (Mali OpenCL 5-digit PID limit), and `vm.max_map_count = 1048576` (GrapheneOS Bionic `hardened_malloc` guard-VMA headroom) | 3-way conffile protected |
 | `/etc/modules-load.d/headless-phone.conf` | Preloads USB-C Ethernet drivers (`r8152`, `r8153_ecm`, `cdc_ncm`, `cdc_ether`) | 3-way conffile protected |
 | `/etc/tmpfiles.d/90-headless-run.conf` | Ensures `/run` permissions are `0755 root:root` | 3-way conffile protected |
+
+## Kernel Sysctls & Android Compatibility
+
+`/etc/sysctl.d/90-headless-phone.conf` ships three kernel tuning parameters needed for unprivileged containers and long-lived Android Bionic/Mali vendor workers on vanilla Debian:
+
+| Sysctl | Value | Why It Is Required |
+|---|---|---|
+| `net.ipv4.ping_group_range` | `0 2147483647` | Allows unprivileged users (such as `pixel`) and rootless containers to use ICMP `ping` sockets without SUID root or `CAP_NET_RAW` xattrs. |
+| `kernel.pid_max` | `32768` | Matches stock Android's PID cap. ARM's proprietary `/vendor/lib64/egl/libGLES_mali.so` formats sync timeline names with `snprintf(buf, 32, "malitl_%d_%p", getpid(), ctx)` (31-char limit). With ARM64 TBI-tagged heap pointers (`0xb400…`, 18 chars), only 5-digit PIDs (`<= 99999`) fit; Debian's default `4194304` causes `CL_OUT_OF_HOST_MEMORY` (`-6`) in `gpu-ctl` and `camera-ctl` (`HdrnetV2Node`) once PIDs cross `99999`. |
+| `vm.max_map_count` | `1048576` | Matches GrapheneOS VMA headroom. On devices whose extracted Bionic runtime comes from GrapheneOS (which integrates `hardened_malloc`, unlike stock AOSP's Scudo allocator), slabs are wrapped in `PROT_NONE` guard VMAs (~20,000+ VMAs per long-lived worker), exhausting Linux's default `65530` limit during multi-hour camera streaming (`malloc()` returning `NULL` / `SIGABRT`). |
+
+When `os-upgrade` updates `/etc/sysctl.d/90-headless-phone.conf` on a live system (`/`), it automatically reloads sysctls immediately via `/usr/sbin/sysctl --system` (falling back to `systemd-sysctl`). To reload manually after local edits, run `sudo /usr/sbin/sysctl --system`.
 
 ## Single-Command Health Check
 

@@ -101,6 +101,9 @@ def _run_worker(args: argparse.Namespace, worker_args: list[str]) -> dict[str, A
     lib_dir = bio.verify_trusted_path(pathlib.Path(args.lib_dir), expect_dir=True, allow_missing_leaf=False)
     worker = bio.verify_trusted_path(lib_dir / "headless-gpu-worker", expect_dir=False, strict_ancestors=False)
     with bio.use_runtime(runtime_dir, auto_setup=True) as paths:
+        warn_fn = getattr(bio, "warn_android_compat_sysctls", None)
+        if callable(warn_fn):
+            warn_fn("gpu-ctl")
         env = dict(os.environ)
         env["LD_LIBRARY_PATH"] = bio.build_ld_library_path(runtime_dir, paths=paths)
         proc = subprocess.run(

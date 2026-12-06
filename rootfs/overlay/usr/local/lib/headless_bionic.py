@@ -38,10 +38,11 @@ import re
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 import zipfile
-from typing import Any, Iterator
+from typing import Any, Iterator, TextIO
 
 try:
     import fcntl
@@ -49,6 +50,21 @@ except ImportError:  # Non-POSIX hosts running unit tests
     fcntl = None  # type: ignore[assignment]
 
 DEFAULT_RUNTIME_DIR = pathlib.Path("/run/headless-bionic")
+DEFAULT_PROC_SYS_ROOT = pathlib.Path("/proc/sys")
+
+# ARM libGLES_mali.so formats sync timeline names with
+# snprintf(buf, 32, "malitl_%d_%p", getpid(), ctx) and fails with
+# CL_OUT_OF_HOST_MEMORY (-6) when length > 31. With ARM64 TBI-tagged heap
+# pointers ("0xb400...", 18 chars) + "malitl_" + "_" (8 chars), at most a
+# 5-digit PID (<= 99999) fits; Android caps kernel.pid_max = 32768.
+MALI_MAX_SAFE_PID = 99_999
+RECOMMENDED_PID_MAX = 32_768
+
+# GrapheneOS Bionic integrates hardened_malloc, which wraps slabs in PROT_NONE
+# guard VMAs (~20k+ VMAs per long-lived worker) and exhausts Linux's default
+# 65530 limit (standard AOSP uses Scudo); 1048576 matches GrapheneOS headroom.
+MIN_SAFE_MAX_MAP_COUNT = 262_144
+RECOMMENDED_MAX_MAP_COUNT = 1_048_576
 
 BIONIC_FILES: tuple[tuple[str, str, int], ...] = (
     ("bin/linker64", "linker64", 0o755),
@@ -106,6 +122,139 @@ def _load_vendor_lp_module() -> Any:
                 spec.loader.exec_module(mod)
                 return mod
     raise RuntimeError("unable to locate mount-vendor for LP super metadata parsing")
+
+
+def _read_proc_sys_int(path: pathlib.Path) -> int | None:
+    try:
+        raw = path.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return None
+    if not raw:
+        return None
+    try:
+        return int(raw.split()[0], 10)
+    except ValueError:
+        return None
+
+
+def check_android_compat_sysctls(
+    *,
+    check_mali_pid: bool = True,
+    check_vma_limit: bool = True,
+    proc_sys_root: pathlib.Path | None = None,
+    current_pid: int | None = None,
+) -> list[str]:
+    """Return non-fatal warnings if host sysctls conflict with Android Bionic/Mali blobs."""
+    root = DEFAULT_PROC_SYS_ROOT if proc_sys_root is None else proc_sys_root
+    if not sys.platform.startswith("linux") and current_pid is None and not root.is_dir():
+        return []
+
+    warnings: list[str] = []
+    if check_mali_pid:
+        pid_max = _read_proc_sys_int(root / "kernel" / "pid_max")
+        pid = (
+            current_pid
+            if current_pid is not None
+            else (os.getpid() if (sys.platform.startswith("linux") or root.is_dir()) else None)
+        )
+        pid_max_too_high = pid_max is not None and pid_max > MALI_MAX_SAFE_PID
+        cur_pid_too_high = pid is not None and pid > MALI_MAX_SAFE_PID
+        if pid_max_too_high:
+            lead = (
+                f"kernel.pid_max={pid_max} and current PID={pid} exceed {MALI_MAX_SAFE_PID}"
+                if cur_pid_too_high
+                else f"kernel.pid_max={pid_max} exceeds {MALI_MAX_SAFE_PID}"
+            )
+            warnings.append(
+                f"{lead}: ARM libGLES_mali.so formats sync timeline names into a 32-byte buffer "
+                f"('malitl_%d_%p', 31-char limit with ARM64 TBI pointers) and fails with "
+                f"CL_OUT_OF_HOST_MEMORY (-6) once PIDs exceed 5 digits. "
+                f"Set 'kernel.pid_max = {RECOMMENDED_PID_MAX}' in /etc/sysctl.d/90-headless-phone.conf "
+                f"and run 'sudo /usr/sbin/sysctl --system'."
+            )
+        elif cur_pid_too_high:
+            pid_max_note = f" (kernel.pid_max={pid_max})" if pid_max is not None else ""
+            warnings.append(
+                f"current PID={pid} exceeds {MALI_MAX_SAFE_PID}{pid_max_note}: ARM libGLES_mali.so "
+                f"formats sync timeline names into a 32-byte buffer ('malitl_%d_%p', 31-char limit "
+                f"with ARM64 TBI pointers) and fails with CL_OUT_OF_HOST_MEMORY (-6) for 6-digit PIDs. "
+                f"Ensure 'kernel.pid_max = {RECOMMENDED_PID_MAX}' is active and re-launch in a fresh process."
+            )
+
+    if check_vma_limit:
+        max_map_count = _read_proc_sys_int(root / "vm" / "max_map_count")
+        if max_map_count is not None and max_map_count < MIN_SAFE_MAX_MAP_COUNT:
+            warnings.append(
+                f"vm.max_map_count={max_map_count} is below {MIN_SAFE_MAX_MAP_COUNT}: Bionic "
+                f"runtimes using GrapheneOS hardened_malloc wrap slabs in PROT_NONE guard VMAs "
+                f"and may hit VMA exhaustion (malloc() -> NULL / SIGABRT) on long-lived workers. "
+                f"Set 'vm.max_map_count = {RECOMMENDED_MAX_MAP_COUNT}' in "
+                f"/etc/sysctl.d/90-headless-phone.conf and run 'sudo /usr/sbin/sysctl --system'."
+            )
+
+    return warnings
+
+
+def _write_warning_line_unbuffered(target: TextIO, line: str) -> bool:
+    """Write one warning line without leaving unflushed bytes in Python's stderr buffer.
+
+    Avoids BrokenPipeError during interpreter shutdown (exit code 120) if stderr
+    is connected to a closed pipe.
+    """
+    fd: int | None = None
+    try:
+        raw_fd = target.fileno()
+        if isinstance(raw_fd, int) and raw_fd >= 0:
+            fd = raw_fd
+    except (AttributeError, OSError, ValueError):
+        fd = None
+
+    if fd is not None:
+        try:
+            target.flush()
+            payload = line.encode("utf-8", errors="replace")
+            view = memoryview(payload)
+            written = 0
+            while written < len(view):
+                n = os.write(fd, view[written:])
+                if n <= 0:
+                    return False
+                written += n
+            return True
+        except (OSError, ValueError):
+            return False
+
+    try:
+        target.write(line)
+        target.flush()
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def warn_android_compat_sysctls(
+    tool_name: str,
+    *,
+    check_mali_pid: bool = True,
+    check_vma_limit: bool = True,
+    proc_sys_root: pathlib.Path | None = None,
+    current_pid: int | None = None,
+    stream: TextIO | None = None,
+) -> list[str]:
+    """Check Android/Mali sysctls and print any warnings to stderr (never stdout)."""
+    warnings = check_android_compat_sysctls(
+        check_mali_pid=check_mali_pid,
+        check_vma_limit=check_vma_limit,
+        proc_sys_root=proc_sys_root,
+        current_pid=current_pid,
+    )
+    target = sys.stderr if stream is None else stream
+    if target is None or not warnings:
+        return warnings
+    for msg in warnings:
+        if not _write_warning_line_unbuffered(target, f"[{tool_name}] WARNING: {msg}\n"):
+            break
+    return warnings
 
 
 def require_root(action: str) -> None:
