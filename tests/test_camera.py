@@ -110,7 +110,8 @@ class TestMountAndOwnershipSafety(unittest.TestCase):
     def test_validate_claimable_refuses_unrelated_files(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             d = pathlib.Path(td) / "unrelated"
-            d.mkdir()
+            d.mkdir(mode=0o755)
+            os.chmod(d, 0o755)
             (d / "important.txt").write_text("keep", encoding="utf-8")
             with self.assertRaisesRegex(RuntimeError, "refusing to claim"):
                 cam._validate_claimable_runtime_dir(d)
@@ -118,7 +119,8 @@ class TestMountAndOwnershipSafety(unittest.TestCase):
     def test_teardown_refuses_unmarked_dir_and_preserves_unrelated_files(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             d = pathlib.Path(td) / "mistyped"
-            d.mkdir()
+            d.mkdir(mode=0o755)
+            os.chmod(d, 0o755)
             (d / "notes.txt").write_text("do not delete", encoding="utf-8")
             (d / ".stage-notes").write_text("plain file", encoding="utf-8")
             with mock.patch.object(cam, "_require_root"):
@@ -148,14 +150,21 @@ class TestMountAndOwnershipSafety(unittest.TestCase):
     def test_teardown_removes_owned_artifacts_and_preserves_lock_and_foreign(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             rt = pathlib.Path(td) / "rt"
-            rt.mkdir()
-            (rt / cam.RUNTIME_MARKER_FILE).write_text(cam.RUNTIME_MARKER_CONTENT, encoding="utf-8")
+            rt.mkdir(mode=0o755)
+            os.chmod(rt, 0o755)
+            rt_marker = rt / cam.RUNTIME_MARKER_FILE
+            rt_marker.write_text(cam.RUNTIME_MARKER_CONTENT, encoding="utf-8")
+            os.chmod(rt_marker, 0o644)
             lock = rt / ".lock"
             lock.write_text("", encoding="utf-8")
+            os.chmod(lock, 0o644)
             lock_ino = lock.stat().st_ino
             gen = rt / ".runtime.1.2"
-            gen.mkdir()
-            (gen / cam.GEN_MARKER_FILE).write_text(cam.GEN_MARKER_CONTENT, encoding="utf-8")
+            gen.mkdir(mode=0o755)
+            os.chmod(gen, 0o755)
+            gen_marker = gen / cam.GEN_MARKER_FILE
+            gen_marker.write_text(cam.GEN_MARKER_CONTENT, encoding="utf-8")
+            os.chmod(gen_marker, 0o644)
             os.symlink(gen.name, rt / "runtime")
             foreign = rt / "keep.txt"
             foreign.write_text("safe", encoding="utf-8")
@@ -327,9 +336,12 @@ class TestMountAndOwnershipSafety(unittest.TestCase):
     def test_validate_generation_tree_rejects_writable_or_unexpected_files(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             gen = pathlib.Path(td) / ".runtime.1.2"
-            (gen / "bionic").mkdir(parents=True, mode=0o755)
-            (gen / "syslib64" / "bootstrap").mkdir(parents=True, mode=0o755)
-            (gen / cam.GEN_MARKER_FILE).write_text(cam.GEN_MARKER_CONTENT, encoding="utf-8")
+            for d in (gen, gen / "bionic", gen / "syslib64", gen / "syslib64" / "bootstrap"):
+                d.mkdir(mode=0o755)
+                os.chmod(d, 0o755)
+            gen_marker = gen / cam.GEN_MARKER_FILE
+            gen_marker.write_text(cam.GEN_MARKER_CONTENT, encoding="utf-8")
+            os.chmod(gen_marker, 0o644)
             for _, fn, mode in cam.BIONIC_FILES:
                 f = gen / "bionic" / fn
                 f.write_bytes(b"ELF")
@@ -348,7 +360,9 @@ class TestMountAndOwnershipSafety(unittest.TestCase):
             os.chmod(gen / "bionic" / "linker64", 0o755)
 
             # Extra unexpected file in bionic must be rejected
-            (gen / "bionic" / "evil.so").write_bytes(b"BAD")
+            evil = gen / "bionic" / "evil.so"
+            evil.write_bytes(b"BAD")
+            os.chmod(evil, 0o644)
             with self.assertRaisesRegex(RuntimeError, "unexpected files"):
                 cam._validate_generation_tree_trusted(gen)
 
@@ -356,10 +370,13 @@ class TestMountAndOwnershipSafety(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             rt = pathlib.Path(td) / "rt"
             rt.mkdir(mode=0o755)
+            os.chmod(rt, 0o755)
             marker = rt / cam.RUNTIME_MARKER_FILE
             marker.write_text(cam.RUNTIME_MARKER_CONTENT, encoding="utf-8")
+            os.chmod(marker, 0o644)
             apex = rt / "apex"
             apex.mkdir(mode=0o755)
+            os.chmod(apex, 0o755)
             fake_vendor_apex = pathlib.Path(td) / "cam.apex"
             with zipfile.ZipFile(fake_vendor_apex, "w", compression=zipfile.ZIP_STORED) as zf:
                 zf.writestr("apex_payload.img", b"X" * 4096)
