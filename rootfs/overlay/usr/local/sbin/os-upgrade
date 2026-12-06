@@ -475,7 +475,6 @@ SYSTEMD_SYSCTL_BINS: tuple[str, ...] = (
     "/usr/lib/systemd/systemd-sysctl",
     "/lib/systemd/systemd-sysctl",
 )
-SYSCTL_MANAGED_CONF = "/etc/sysctl.d/90-headless-phone.conf"
 
 
 def _is_live_root(root_dir: pathlib.Path) -> bool:
@@ -2515,41 +2514,6 @@ def _clear_pending_sysctl_reload(ctx: UpdateContext, *, strict: bool = True) -> 
     _fsync_dir(ctx.state_dir, strict=strict)
 
 
-def _has_preserved_sysctl_conffile_marker(ctx: UpdateContext) -> bool:
-    return (ctx.state_dir / "preserved-sysctl-conffile.json").is_file()
-
-
-def _save_preserved_sysctl_conffile(ctx: UpdateContext) -> None:
-    ctx.state_dir.mkdir(parents=True, exist_ok=True)
-    doc = {
-        "schema_version": 1,
-        "path": SYSCTL_MANAGED_CONF,
-        "updated_at": _utc_now_iso(),
-    }
-    try:
-        atomic_write_bytes(
-            ctx.state_dir / "preserved-sysctl-conffile.json",
-            (json.dumps(doc, indent=2) + "\n").encode("utf-8"),
-            0o644,
-            strict_dir_fsync=True,
-        )
-    except OSError as exc:
-        raise UpdateError(f"failed to write preserved-sysctl-conffile.json: {exc}") from exc
-
-
-def _clear_preserved_sysctl_conffile(ctx: UpdateContext, *, strict: bool = False) -> None:
-    p = ctx.state_dir / "preserved-sysctl-conffile.json"
-    try:
-        p.unlink()
-    except FileNotFoundError:
-        return
-    except OSError as exc:
-        if strict:
-            raise UpdateError(f"failed to clear {p}: {exc}") from exc
-        return
-    _fsync_dir(ctx.state_dir, strict=strict)
-
-
 def _persist_installed_system_manifest(
     ctx: UpdateContext,
     sys_bundle: dict[str, Any],
@@ -2704,7 +2668,6 @@ def apply_system_bundle(
     """Apply validated system overlay with atomic replace, 3-way conffiles, orphan cleanup, and service mgmt."""
     prev_manifest = load_installed_system_manifest(ctx)
     prev_pending_sysctl_marker_exists = _has_pending_sysctl_reload_marker(ctx)
-    prev_preserved_sysctl_marker_exists = _has_preserved_sysctl_conffile_marker(ctx)
     prev_pending_sysctl_reload = prev_pending_sysctl_marker_exists or (
         bool(prev_manifest.get("pending_sysctl_reload", False)) if prev_manifest else False
     )
@@ -2800,7 +2763,6 @@ def apply_system_bundle(
     touched_systemd = False
     sysctl_reloaded = False
     sysctl_journal_written = prev_pending_sysctl_marker_exists
-    preserved_sysctl_marker_written = prev_preserved_sysctl_marker_exists
 
     def _record_pending_sysctl_before_mutation() -> None:
         nonlocal sysctl_journal_written
@@ -3011,35 +2973,11 @@ def apply_system_bundle(
             continue
 
         write_sidecar = False
-        stale_stock_sidecar_path: str | None = None
         if is_conffile and cur_sha is not None and not overwrite_configs:
-            known_stock_hashes = KNOWN_STOCK_PRE_MANIFEST_SHA256.get(mpath, ())
-            matches_stock_pre_manifest = prev_manifest is None and cur_sha in known_stock_hashes
-            if (
-                not matches_stock_pre_manifest
-                and mpath == SYSCTL_MANAGED_CONF
-                and prev_manifest_is_legacy_pre_sysctl
-                and not prev_preserved_sysctl_marker_exists
-                and old_sha is not None
-                and cur_sha in known_stock_hashes
-            ):
-                # Recover once when an older pre-update os-upgrade (whose manifest lacks
-                # 'pending_sysctl_reload') ran on a pre-manifest device without this stock hash,
-                # stranding the unmodified stock 90-headless-phone.conf beside .headless-new.
-                # Deliberate user reverts under the current updater record a write-ahead
-                # preserved-sysctl-conffile.json marker before writing .headless-new and persist
-                # 'pending_sysctl_reload' in the manifest, so they are never overwritten.
-                cand_sidecar_path = mpath + ".headless-new"
-                ok_sc_sym, _ = check_no_symlink_escape(ctx.root_dir, cand_sidecar_path)
-                if ok_sc_sym:
-                    cand_sidecar_dst = _resolve_under_root(ctx.root_dir, cand_sidecar_path)
-                    if (
-                        cand_sidecar_dst.is_file()
-                        and not cand_sidecar_dst.is_symlink()
-                        and sha256_file(cand_sidecar_dst) == old_sha
-                    ):
-                        matches_stock_pre_manifest = True
-                        stale_stock_sidecar_path = cand_sidecar_path
+            matches_stock_pre_manifest = (
+                prev_manifest is None
+                and cur_sha in KNOWN_STOCK_PRE_MANIFEST_SHA256.get(mpath, ())
+            )
             # 3-way merge check: if user modified the file (or no previous manifest hash matches
             # and it is not a known shipped pre-manifest stock file), preserve user's config and
             # write <path>.headless-new!
@@ -3050,9 +2988,6 @@ def apply_system_bundle(
         if write_sidecar:
             sidecar_path = mpath + ".headless-new"
             if not dry_run:
-                if mpath == SYSCTL_MANAGED_CONF and prev_manifest_is_legacy_pre_sysctl:
-                    _save_preserved_sysctl_conffile(ctx)
-                    preserved_sysctl_marker_written = True
                 sidecar_dst = _enforce_managed_write_target(ctx.root_dir, sidecar_path, create_parent=True)
                 atomic_write_bytes(sidecar_dst, data, mode_int)
             else:
@@ -3065,11 +3000,6 @@ def apply_system_bundle(
                     _record_pending_sysctl_before_mutation()
                 dst = _enforce_managed_write_target(ctx.root_dir, mpath, create_parent=True)
                 atomic_write_bytes(dst, data, mode_int)
-                if stale_stock_sidecar_path is not None:
-                    sc_dst = _enforce_managed_write_target(ctx.root_dir, stale_stock_sidecar_path, create_parent=False)
-                    with contextlib.suppress(FileNotFoundError):
-                        sc_dst.unlink()
-                        _fsync_dir(sc_dst.parent)
             updated_files.append(mpath)
             if mpath.startswith("/etc/udev/rules.d/"):
                 touched_udev = True
@@ -3386,8 +3316,6 @@ def apply_system_bundle(
             enable_txn_seq=cur_enable_txn_seq,
             pending_sysctl_reload=remaining_pending_sysctl_reload,
         )
-        if preserved_sysctl_marker_written:
-            _clear_preserved_sysctl_conffile(ctx, strict=False)
 
     # 5. Systemd / udev / sysctl / tmpfiles management & live service handoff/restarts.
     if not dry_run:

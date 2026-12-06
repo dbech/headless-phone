@@ -139,8 +139,6 @@ def _read_proc_sys_int(path: pathlib.Path) -> int | None:
 
 def check_android_compat_sysctls(
     *,
-    check_mali_pid: bool = True,
-    check_vma_limit: bool = True,
     proc_sys_root: pathlib.Path | None = None,
     current_pid: int | None = None,
 ) -> list[str]:
@@ -150,47 +148,45 @@ def check_android_compat_sysctls(
         return []
 
     warnings: list[str] = []
-    if check_mali_pid:
-        pid_max = _read_proc_sys_int(root / "kernel" / "pid_max")
-        pid = (
-            current_pid
-            if current_pid is not None
-            else (os.getpid() if (sys.platform.startswith("linux") or root.is_dir()) else None)
+    pid_max = _read_proc_sys_int(root / "kernel" / "pid_max")
+    pid = (
+        current_pid
+        if current_pid is not None
+        else (os.getpid() if (sys.platform.startswith("linux") or root.is_dir()) else None)
+    )
+    pid_max_too_high = pid_max is not None and pid_max > MALI_MAX_SAFE_PID
+    cur_pid_too_high = pid is not None and pid > MALI_MAX_SAFE_PID
+    if pid_max_too_high:
+        lead = (
+            f"kernel.pid_max={pid_max} and current PID={pid} exceed {MALI_MAX_SAFE_PID}"
+            if cur_pid_too_high
+            else f"kernel.pid_max={pid_max} exceeds {MALI_MAX_SAFE_PID}"
         )
-        pid_max_too_high = pid_max is not None and pid_max > MALI_MAX_SAFE_PID
-        cur_pid_too_high = pid is not None and pid > MALI_MAX_SAFE_PID
-        if pid_max_too_high:
-            lead = (
-                f"kernel.pid_max={pid_max} and current PID={pid} exceed {MALI_MAX_SAFE_PID}"
-                if cur_pid_too_high
-                else f"kernel.pid_max={pid_max} exceeds {MALI_MAX_SAFE_PID}"
-            )
-            warnings.append(
-                f"{lead}: ARM libGLES_mali.so formats sync timeline names into a 32-byte buffer "
-                f"('malitl_%d_%p', 31-char limit with ARM64 TBI pointers) and fails with "
-                f"CL_OUT_OF_HOST_MEMORY (-6) once PIDs exceed 5 digits. "
-                f"Set 'kernel.pid_max = {RECOMMENDED_PID_MAX}' in /etc/sysctl.d/90-headless-phone.conf "
-                f"and run 'sudo /usr/sbin/sysctl --system'."
-            )
-        elif cur_pid_too_high:
-            pid_max_note = f" (kernel.pid_max={pid_max})" if pid_max is not None else ""
-            warnings.append(
-                f"current PID={pid} exceeds {MALI_MAX_SAFE_PID}{pid_max_note}: ARM libGLES_mali.so "
-                f"formats sync timeline names into a 32-byte buffer ('malitl_%d_%p', 31-char limit "
-                f"with ARM64 TBI pointers) and fails with CL_OUT_OF_HOST_MEMORY (-6) for 6-digit PIDs. "
-                f"Ensure 'kernel.pid_max = {RECOMMENDED_PID_MAX}' is active and re-launch in a fresh process."
-            )
+        warnings.append(
+            f"{lead}: ARM libGLES_mali.so formats sync timeline names into a 32-byte buffer "
+            f"('malitl_%d_%p', 31-char limit with ARM64 TBI pointers) and fails with "
+            f"CL_OUT_OF_HOST_MEMORY (-6) once PIDs exceed 5 digits. "
+            f"Set 'kernel.pid_max = {RECOMMENDED_PID_MAX}' in /etc/sysctl.d/90-headless-phone.conf "
+            f"and run 'sudo /usr/sbin/sysctl --system'."
+        )
+    elif cur_pid_too_high:
+        pid_max_note = f" (kernel.pid_max={pid_max})" if pid_max is not None else ""
+        warnings.append(
+            f"current PID={pid} exceeds {MALI_MAX_SAFE_PID}{pid_max_note}: ARM libGLES_mali.so "
+            f"formats sync timeline names into a 32-byte buffer ('malitl_%d_%p', 31-char limit "
+            f"with ARM64 TBI pointers) and fails with CL_OUT_OF_HOST_MEMORY (-6) for 6-digit PIDs. "
+            f"Ensure 'kernel.pid_max = {RECOMMENDED_PID_MAX}' is active and re-launch in a fresh process."
+        )
 
-    if check_vma_limit:
-        max_map_count = _read_proc_sys_int(root / "vm" / "max_map_count")
-        if max_map_count is not None and max_map_count < MIN_SAFE_MAX_MAP_COUNT:
-            warnings.append(
-                f"vm.max_map_count={max_map_count} is below {MIN_SAFE_MAX_MAP_COUNT}: Bionic "
-                f"runtimes using GrapheneOS hardened_malloc wrap slabs in PROT_NONE guard VMAs "
-                f"and may hit VMA exhaustion (malloc() -> NULL / SIGABRT) on long-lived workers. "
-                f"Set 'vm.max_map_count = {RECOMMENDED_MAX_MAP_COUNT}' in "
-                f"/etc/sysctl.d/90-headless-phone.conf and run 'sudo /usr/sbin/sysctl --system'."
-            )
+    max_map_count = _read_proc_sys_int(root / "vm" / "max_map_count")
+    if max_map_count is not None and max_map_count < MIN_SAFE_MAX_MAP_COUNT:
+        warnings.append(
+            f"vm.max_map_count={max_map_count} is below {MIN_SAFE_MAX_MAP_COUNT}: Bionic "
+            f"runtimes using GrapheneOS hardened_malloc wrap slabs in PROT_NONE guard VMAs "
+            f"and may hit VMA exhaustion (malloc() -> NULL / SIGABRT) on long-lived workers. "
+            f"Set 'vm.max_map_count = {RECOMMENDED_MAX_MAP_COUNT}' in "
+            f"/etc/sysctl.d/90-headless-phone.conf and run 'sudo /usr/sbin/sysctl --system'."
+        )
 
     return warnings
 
@@ -235,16 +231,12 @@ def _write_warning_line_unbuffered(target: TextIO, line: str) -> bool:
 def warn_android_compat_sysctls(
     tool_name: str,
     *,
-    check_mali_pid: bool = True,
-    check_vma_limit: bool = True,
     proc_sys_root: pathlib.Path | None = None,
     current_pid: int | None = None,
     stream: TextIO | None = None,
 ) -> list[str]:
     """Check Android/Mali sysctls and print any warnings to stderr (never stdout)."""
     warnings = check_android_compat_sysctls(
-        check_mali_pid=check_mali_pid,
-        check_vma_limit=check_vma_limit,
         proc_sys_root=proc_sys_root,
         current_pid=current_pid,
     )

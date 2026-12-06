@@ -5650,16 +5650,16 @@ class TestHeadlessUpdateSystemOverlay(unittest.TestCase):
             self.assertEqual(res_cust["conffile_new_files"], ["/etc/sysctl.d/90-headless-phone.conf.headless-new"])
             self.assertFalse(res_cust["sysctl_reloaded"])
 
-            # Recovery from Run 1 by an older pre-update os-upgrade that lacked the stock hash:
-            # stock 3-line file left on disk, .headless-new matches manifest old_sha -> Run 2
-            # upgrades in-place, cleans up stale .headless-new, and reloads sysctls on live root.
-            h_rec = FakeDeviceHarness(base / "recover-run2")
-            dst_rec = h_rec.root / "etc" / "sysctl.d" / "90-headless-phone.conf"
-            sc_rec = h_rec.root / "etc" / "sysctl.d" / "90-headless-phone.conf.headless-new"
-            dst_rec.parent.mkdir(parents=True, exist_ok=True)
-            dst_rec.write_bytes(old_stock_sysctl)
-            sc_rec.write_bytes(raw)
-            (h_rec.state / "installed-system-manifest.json").write_text(
+            # Manifest-backed device where an admin restored the legacy 3-line file beside a
+            # staged .headless-new sidecar MUST keep the active file untouched (never clobbering
+            # a deliberate local revert); --overwrite-configs explicitly adopts the staged defaults.
+            h_rev = FakeDeviceHarness(base / "preserve-revert-with-sidecar")
+            dst_rev = h_rev.root / "etc" / "sysctl.d" / "90-headless-phone.conf"
+            sc_rev = h_rev.root / "etc" / "sysctl.d" / "90-headless-phone.conf.headless-new"
+            dst_rev.parent.mkdir(parents=True, exist_ok=True)
+            dst_rev.write_bytes(old_stock_sysctl)
+            sc_rev.write_bytes(raw)
+            (h_rev.state / "installed-system-manifest.json").write_text(
                 json.dumps(
                     {
                         "schema_version": 1,
@@ -5689,166 +5689,31 @@ class TestHeadlessUpdateSystemOverlay(unittest.TestCase):
                 encoding="utf-8",
             )
             with (
-                tempfile.TemporaryDirectory() as s3,
+                tempfile.TemporaryDirectory() as s_r1,
+                mock.patch.object(hupd, "_is_live_root", return_value=True),
+                mock.patch.object(hupd, "_find_sysctl_reload_cmd", return_value=["/usr/sbin/sysctl", "--system"]),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                hupd.extract_tar_zst(tar_new, pathlib.Path(s_r1), ctx=h_rev.ctx)
+                b_r1 = hupd.validate_system_bundle_dir(pathlib.Path(s_r1), installed_device="raven", ctx=h_rev.ctx)
+                res_r1 = hupd.apply_system_bundle(h_rev.ctx, b_r1)
+            self.assertEqual(dst_rev.read_bytes(), old_stock_sysctl)
+            self.assertEqual(res_r1["conffile_new_files"], ["/etc/sysctl.d/90-headless-phone.conf.headless-new"])
+            self.assertTrue(sc_rev.is_file())
+            self.assertFalse(res_r1["sysctl_reloaded"])
+
+            with (
+                tempfile.TemporaryDirectory() as s_r2,
                 mock.patch.object(hupd, "_is_live_root", return_value=True),
                 mock.patch.object(hupd, "_find_sysctl_reload_cmd", return_value=["/usr/sbin/sysctl", "--system"]),
                 contextlib.redirect_stdout(io.StringIO()),
             ):
-                hupd.extract_tar_zst(tar_new, pathlib.Path(s3), ctx=h_rec.ctx)
-                b3 = hupd.validate_system_bundle_dir(pathlib.Path(s3), installed_device="raven", ctx=h_rec.ctx)
-                res_rec = hupd.apply_system_bundle(h_rec.ctx, b3)
-            self.assertEqual(res_rec["conffile_new_files"], [])
-            self.assertEqual(dst_rec.read_bytes(), raw)
-            self.assertFalse(sc_rec.exists())
-            self.assertTrue(res_rec["sysctl_reloaded"])
-            self.assertIn(["/usr/sbin/sysctl", "--system"], h_rec.commands)
-
-            # Deliberate user revert (manifest tracks new hash with pending_sysctl_reload present)
-            # MUST remain preserved across BOTH Apply #1 AND Apply #2 (never treating the current
-            # updater's own .headless-new sidecar as a stranded legacy upgrade)!
-            dst_rec.write_bytes(old_stock_sysctl)
-            for run_idx in (1, 2):
-                h_rec.commands.clear()
-                with (
-                    tempfile.TemporaryDirectory() as s_rev,
-                    mock.patch.object(hupd, "_is_live_root", return_value=True),
-                    mock.patch.object(hupd, "_find_sysctl_reload_cmd", return_value=["/usr/sbin/sysctl", "--system"]),
-                    contextlib.redirect_stderr(io.StringIO()),
-                ):
-                    hupd.extract_tar_zst(tar_new, pathlib.Path(s_rev), ctx=h_rec.ctx)
-                    b_rev = hupd.validate_system_bundle_dir(pathlib.Path(s_rev), installed_device="raven", ctx=h_rec.ctx)
-                    res_rev = hupd.apply_system_bundle(h_rec.ctx, b_rev)
-                self.assertEqual(dst_rec.read_bytes(), old_stock_sysctl, f"revert clobbered on apply #{run_idx}")
-                self.assertEqual(
-                    res_rev["conffile_new_files"],
-                    ["/etc/sysctl.d/90-headless-phone.conf.headless-new"],
-                    f"expected sidecar on apply #{run_idx}",
-                )
-                self.assertTrue(sc_rec.is_file(), f"sidecar removed on apply #{run_idx}")
-                self.assertFalse(res_rev["sysctl_reloaded"], f"unexpected sysctl reload on apply #{run_idx}")
-
-            # Interrupted apply on a legacy manifest after deliberate revert:
-            # write-ahead preserved-sysctl-conffile.json prevents retry from misidentifying the
-            # current updater's sidecar as a legacy one and overwriting the revert.
-            h_int_rev = FakeDeviceHarness(base / "interrupted-revert")
-            dst_ir = h_int_rev.root / "etc" / "sysctl.d" / "90-headless-phone.conf"
-            sc_ir = h_int_rev.root / "etc" / "sysctl.d" / "90-headless-phone.conf.headless-new"
-            dst_ir.parent.mkdir(parents=True, exist_ok=True)
-            dst_ir.write_bytes(old_stock_sysctl)
-            (h_int_rev.state / "installed-system-manifest.json").write_text(
-                json.dumps(
-                    {
-                        "schema_version": 1,
-                        "device": "raven",
-                        "version": "v0.4.0",
-                        "git_sha": "abcdef123456",
-                        "built_at": "2026-12-05T04:00:00Z",
-                        "installed_at": "2026-12-06T00:00:00Z",
-                        "files": [
-                            {
-                                "path": "/etc/sysctl.d/90-headless-phone.conf",
-                                "type": "file",
-                                "mode": "0644",
-                                "sha256": hashlib.sha256(raw).hexdigest(),
-                                "size": len(raw),
-                                "conffile": True,
-                            }
-                        ],
-                        "default_enabled_services": [],
-                        "pending_enable_services": [],
-                        "pending_handoff_services": [],
-                        "enable_txn_seq": 0,
-                        "live_restart_services": [],
-                    }
-                )
-                + "\n",
-                encoding="utf-8",
-            )
-            with (
-                tempfile.TemporaryDirectory() as s_ir1,
-                mock.patch.object(
-                    hupd,
-                    "_persist_installed_system_manifest",
-                    side_effect=hupd.UpdateError("simulated interruption before manifest write"),
-                ),
-                contextlib.redirect_stderr(io.StringIO()),
-            ):
-                hupd.extract_tar_zst(tar_new, pathlib.Path(s_ir1), ctx=h_int_rev.ctx)
-                b_ir1 = hupd.validate_system_bundle_dir(pathlib.Path(s_ir1), installed_device="raven", ctx=h_int_rev.ctx)
-                with self.assertRaisesRegex(hupd.UpdateError, "simulated interruption"):
-                    hupd.apply_system_bundle(h_int_rev.ctx, b_ir1)
-            self.assertTrue(sc_ir.is_file())
-            self.assertTrue((h_int_rev.state / "preserved-sysctl-conffile.json").is_file())
-
-            with (
-                tempfile.TemporaryDirectory() as s_ir2,
-                mock.patch.object(hupd, "_is_live_root", return_value=True),
-                mock.patch.object(hupd, "_find_sysctl_reload_cmd", return_value=["/usr/sbin/sysctl", "--system"]),
-                contextlib.redirect_stderr(io.StringIO()),
-            ):
-                hupd.extract_tar_zst(tar_new, pathlib.Path(s_ir2), ctx=h_int_rev.ctx)
-                b_ir2 = hupd.validate_system_bundle_dir(pathlib.Path(s_ir2), installed_device="raven", ctx=h_int_rev.ctx)
-                res_ir2 = hupd.apply_system_bundle(h_int_rev.ctx, b_ir2)
-            self.assertEqual(dst_ir.read_bytes(), old_stock_sysctl)
-            self.assertEqual(res_ir2["conffile_new_files"], ["/etc/sysctl.d/90-headless-phone.conf.headless-new"])
-            self.assertFalse(res_ir2["sysctl_reloaded"])
-            self.assertFalse((h_int_rev.state / "preserved-sysctl-conffile.json").exists())
-
-            # Unrelated conffile (e.g. restored legacy udev rule with sidecar) MUST NOT be
-            # overwritten by the 90-headless-phone.conf-scoped sidecar recovery!
-            old_usb_rule = (
-                b'SUBSYSTEM=="typec", ACTION=="add|change", TAG+="systemd", ENV{SYSTEMD_WANTS}="headless-usb-role.service"\n'
-                b'SUBSYSTEM=="udc", ACTION=="add|change", TAG+="systemd", ENV{SYSTEMD_WANTS}="headless-usb-role.service"\n'
-                b'SUBSYSTEM=="tty", KERNEL=="ttyGS0", ACTION=="add|change", TAG+="systemd", ENV{SYSTEMD_WANTS}="serial-getty@ttyGS0.service"\n'
-            )
-            new_usb_rule = old_usb_rule.replace(b"headless-usb-role.service", b"usb-role.service")
-            h_udev = FakeDeviceHarness(base / "unrelated-udev")
-            udev_p = h_udev.root / "etc" / "udev" / "rules.d" / "90-headless-usb-role.rules"
-            udev_sc = h_udev.root / "etc" / "udev" / "rules.d" / "90-headless-usb-role.rules.headless-new"
-            udev_p.parent.mkdir(parents=True, exist_ok=True)
-            udev_p.write_bytes(old_usb_rule)
-            udev_sc.write_bytes(new_usb_rule)
-            (h_udev.state / "installed-system-manifest.json").write_text(
-                json.dumps(
-                    {
-                        "schema_version": 1,
-                        "device": "raven",
-                        "version": "v0.4.0",
-                        "git_sha": "abcdef123456",
-                        "built_at": "2026-12-05T04:00:00Z",
-                        "installed_at": "2026-12-06T00:00:00Z",
-                        "files": [
-                            {
-                                "path": "/etc/udev/rules.d/90-headless-usb-role.rules",
-                                "type": "file",
-                                "mode": "0644",
-                                "sha256": hashlib.sha256(new_usb_rule).hexdigest(),
-                                "size": len(new_usb_rule),
-                                "conffile": True,
-                            }
-                        ],
-                        "default_enabled_services": [],
-                        "pending_enable_services": [],
-                        "pending_handoff_services": [],
-                        "enable_txn_seq": 0,
-                        "live_restart_services": [],
-                    }
-                )
-                + "\n",
-                encoding="utf-8",
-            )
-            tar_udev = make_system_bundle_tar(
-                base / "udev-bundle",
-                version="v0.4.0",
-                files={"/etc/udev/rules.d/90-headless-usb-role.rules": (new_usb_rule, "0644")},
-            )
-            with tempfile.TemporaryDirectory() as s_ud, contextlib.redirect_stderr(io.StringIO()):
-                hupd.extract_tar_zst(tar_udev, pathlib.Path(s_ud), ctx=h_udev.ctx)
-                b_ud = hupd.validate_system_bundle_dir(pathlib.Path(s_ud), installed_device="raven", ctx=h_udev.ctx)
-                res_ud = hupd.apply_system_bundle(h_udev.ctx, b_ud)
-            self.assertEqual(udev_p.read_bytes(), old_usb_rule)
-            self.assertTrue(udev_sc.is_file())
-            self.assertEqual(res_ud["conffile_new_files"], ["/etc/udev/rules.d/90-headless-usb-role.rules.headless-new"])
+                hupd.extract_tar_zst(tar_new, pathlib.Path(s_r2), ctx=h_rev.ctx)
+                b_r2 = hupd.validate_system_bundle_dir(pathlib.Path(s_r2), installed_device="raven", ctx=h_rev.ctx)
+                res_r2 = hupd.apply_system_bundle(h_rev.ctx, b_r2, overwrite_configs=True)
+            self.assertEqual(dst_rev.read_bytes(), raw)
+            self.assertTrue(res_r2["sysctl_reloaded"])
+            self.assertIn(["/usr/sbin/sysctl", "--system"], h_rev.commands)
 
     def test_sysctl_live_reload_resolution_guards_and_error_handling(self) -> None:
         # 1. Binary lookup checks Debian /usr/sbin/sysctl, /sbin/sysctl, PATH, then systemd-sysctl

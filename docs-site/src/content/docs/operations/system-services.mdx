@@ -105,7 +105,7 @@ If the active slot has no populated `vendor` extents (common when stock Android 
 | `kernel.pid_max` | `32768` | Matches stock Android's PID cap. ARM's proprietary `/vendor/lib64/egl/libGLES_mali.so` formats sync timeline names with `snprintf(buf, 32, "malitl_%d_%p", getpid(), ctx)` (31-char limit). With ARM64 TBI-tagged heap pointers (`0xb400…`, 18 chars), only 5-digit PIDs (`<= 99999`) fit; Debian's default `4194304` causes `CL_OUT_OF_HOST_MEMORY` (`-6`) in `gpu-ctl` and `camera-ctl` (`HdrnetV2Node`) once PIDs cross `99999`. |
 | `vm.max_map_count` | `1048576` | Matches GrapheneOS VMA headroom. On devices whose extracted Bionic runtime comes from GrapheneOS (which integrates `hardened_malloc`, unlike stock AOSP's Scudo allocator), slabs are wrapped in `PROT_NONE` guard VMAs (~20,000+ VMAs per long-lived worker), exhausting Linux's default `65530` limit during multi-hour camera streaming (`malloc()` returning `NULL` / `SIGABRT`). |
 
-When `os-upgrade` updates `/etc/sysctl.d/90-headless-phone.conf` on a live system (`/`), it automatically reloads sysctls immediately via `/usr/sbin/sysctl --system` (falling back to `systemd-sysctl`). To reload manually after local edits, run `sudo /usr/sbin/sysctl --system`.
+When `os-upgrade` updates `/etc/sysctl.d/90-headless-phone.conf` on a live system (`/`), it automatically reloads sysctls immediately via `/usr/sbin/sysctl --system` (falling back to `systemd-sysctl`). If an older updater or local edit left `/etc/sysctl.d/90-headless-phone.conf.headless-new` staged (`sysctl --system` ignores `.headless-new` files), merge the new defaults into `/etc/sysctl.d/90-headless-phone.conf` and reload with `sudo /usr/sbin/sysctl --system`.
 
 ## Single-Command Health Check
 
