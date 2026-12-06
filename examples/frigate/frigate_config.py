@@ -11,6 +11,7 @@ License: AGPL-3.0-only
 from __future__ import annotations
 
 import argparse
+from decimal import Decimal, InvalidOperation
 import pathlib
 import re
 import sys
@@ -143,6 +144,93 @@ def resolve_camera_selection(raw_list: str) -> list[tuple[str, str]]:
                 f"on GS101 HAL — use 'rear,front' (0,1) instead of {c0!r} and {c1!r}"
             )
     return resolved
+
+
+def _parse_single_focus_diopter(raw: str) -> str:
+    """Validate a single non-negative diopter via Decimal and return canonical decimal string."""
+    text = raw.strip()
+    if not text or "_" in text:
+        raise ValueError(f"invalid --focus-distance value {raw!r}")
+    try:
+        dec = Decimal(text)
+    except InvalidOperation as exc:
+        raise ValueError(f"invalid --focus-distance value {raw!r}") from exc
+    if not dec.is_finite() or dec < 0 or dec > Decimal("15"):
+        raise ValueError(f"--focus-distance must be 0 or 0.000001..15.0 diopters (got {raw!r})")
+    if dec.is_zero():
+        return "0"
+    if dec < Decimal("1e-6"):
+        raise ValueError(
+            f"positive --focus-distance must be >= 0.000001 diopters (use 0 for infinity, got {raw!r})"
+        )
+    return f"{float(dec):.6f}".rstrip("0").rstrip(".")
+
+
+def resolve_focus_distance(raw_focus: str, selected_cameras: list[tuple[str, str]]) -> str:
+    """Resolve scalar or per-camera --focus-distance (aliases, custom names, or HAL specs) to canonical form.
+
+    Accepts:
+      - Scalar diopter: '0.5', '0'
+      - Scalar auto: 'auto'
+      - Per-camera mapping: '0.4=0.5,0.2=auto', 'telephoto=0.5,wide=auto', 'gate=0.5,yard=auto'
+    """
+    text = raw_focus.strip()
+    if not text:
+        raise ValueError("--focus-distance cannot be empty")
+    if "=" not in text and "," not in text:
+        if text.lower() == "auto":
+            return "auto"
+        return _parse_single_focus_diopter(text)
+
+    name_to_spec = {name: spec for name, spec in selected_cameras}
+    active_specs = {spec for _, spec in selected_cameras}
+    active_desc = ", ".join(f"{name}={spec}" for name, spec in selected_cameras)
+
+    parts = text.split(",")
+    if len(parts) > MAX_CONCURRENT_CAMERAS:
+        raise ValueError(
+            f"at most {MAX_CONCURRENT_CAMERAS} per-camera --focus-distance entries are supported (got {raw_focus!r})"
+        )
+
+    out_entries: list[str] = []
+    seen_specs: set[str] = set()
+    for part in parts:
+        item = part.strip()
+        if not item or "=" not in item:
+            raise ValueError(
+                f"invalid --focus-distance entry {part!r} (expected CAM=D|auto, e.g. 'telephoto=0.5,wide=auto')"
+            )
+        key_raw, val_raw = item.split("=", 1)
+        if "=" in val_raw:
+            raise ValueError(f"invalid --focus-distance entry {part!r}")
+        key = key_raw.strip()
+        val = val_raw.strip()
+        if not key or not val:
+            raise ValueError(f"invalid --focus-distance entry {part!r}")
+
+        if key in name_to_spec:
+            canon_spec = name_to_spec[key]
+        else:
+            alias_hit = CAMERA_ALIASES.get(key.lower())
+            if alias_hit is not None:
+                canon_spec = alias_hit[0]
+            else:
+                canon_spec = parse_camera_spec(key)[2]
+
+        if canon_spec not in active_specs:
+            raise ValueError(
+                f"--focus-distance target {key!r} (sensor {canon_spec}) is not in selected camera(s): {active_desc}"
+            )
+        if canon_spec in seen_specs:
+            raise ValueError(f"duplicate --focus-distance target for sensor {canon_spec} in {raw_focus!r}")
+        seen_specs.add(canon_spec)
+
+        if val.lower() == "auto":
+            out_entries.append(f"{canon_spec}=auto")
+        else:
+            out_entries.append(f"{canon_spec}={_parse_single_focus_diopter(val)}")
+
+    return ",".join(out_entries)
 
 
 def render_config_yml(
@@ -935,6 +1023,13 @@ def build_parser() -> argparse.ArgumentParser:
     sp_res = sub.add_parser("resolve", help="Validate --cameras selection and print 'name=spec' lines.")
     sp_res.add_argument("--cameras", required=True)
 
+    sp_foc = sub.add_parser(
+        "resolve-focus",
+        help="Validate and resolve --focus-distance (scalar or per-camera aliases/names/specs) against --cameras.",
+    )
+    sp_foc.add_argument("--cameras", required=True)
+    sp_foc.add_argument("--focus-distance", required=True)
+
     sp_gen = sub.add_parser("render", help="Render Frigate config.yml to a target path.")
     sp_gen.add_argument("--cameras", default="")
     sp_gen.add_argument("--width", type=int, default=1280)
@@ -958,6 +1053,10 @@ def main(argv: list[str] | None = None) -> int:
             pairs = resolve_camera_selection(args.cameras)
             for name, spec in pairs:
                 print(f"{name}={spec}")
+            return 0
+        if args.cmd == "resolve-focus":
+            pairs = resolve_camera_selection(args.cameras)
+            print(resolve_focus_distance(args.focus_distance, pairs))
             return 0
         if args.cmd == "render":
             pairs = resolve_camera_selection(args.cameras) if args.cameras.strip() else []

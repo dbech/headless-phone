@@ -31,7 +31,9 @@
 #   --max-iso N       Max sensor ISO in night mode 400..10000 (default: 4800)
 #   --night-target-luma N Target mean luma in night mode 20..180 (default: 75)
 #   --ev-comp N       HAL AE bias in 1/6 EV steps -24..24 (default: 0)
-#   --focus-distance D Optional manual focus lock in diopters 0.0..15.0 (0=infinity)
+#   --focus-distance V Optional focus control: diopters 0 or 0.000001..15.0, 'auto',
+#                      or per-camera 'CAM=D|auto,...' using aliases, custom names, or HAL specs
+#                      (e.g. 'telephoto=0.5,wide=auto' or '0.4=0.5,0.2=auto')
 #   --power-state N   Tensor Edge TPU DVFS power state 0..7 (default: 6)
 #   --force-config    Overwrite existing /var/lib/headless-frigate/config/config.yml
 #   --teardown        Stop and remove Frigate container + host systemd services
@@ -56,6 +58,8 @@ MAX_ISO="4800"
 NIGHT_TARGET_LUMA="75"
 EV_COMP="0"
 FOCUS_DISTANCE=""
+RESOLVED_FOCUS_DISTANCE=""
+IS_PER_CAMERA_FOCUS="0"
 HAS_EXPOSURE_FOCUS_FLAG="0"
 POWER_STATE="6"
 FORCE_CONFIG="0"
@@ -99,13 +103,13 @@ while [[ $# -gt 0 ]]; do
     --max-iso)           MAX_ISO="${2:?--max-iso requires a value}"; HAS_EXPOSURE_FOCUS_FLAG="1"; shift 2 ;;
     --night-target-luma) NIGHT_TARGET_LUMA="${2:?--night-target-luma requires a value}"; HAS_EXPOSURE_FOCUS_FLAG="1"; shift 2 ;;
     --ev-comp)           EV_COMP="${2:?--ev-comp requires a value}"; HAS_EXPOSURE_FOCUS_FLAG="1"; shift 2 ;;
-    --focus-distance)    FOCUS_DISTANCE="${2:?--focus-distance requires a value}"; HAS_EXPOSURE_FOCUS_FLAG="1"; shift 2 ;;
+    --focus-distance)    FOCUS_DISTANCE="${2:?--focus-distance requires a value}"; shift 2 ;;
     --power-state)       POWER_STATE="${2:?--power-state requires a value}"; shift 2 ;;
     --no-camera)    HAS_NO_CAMERA_FLAG="1"; shift ;;
     --force-config) FORCE_CONFIG="1"; shift ;;
     --teardown)     DO_TEARDOWN="1"; shift ;;
     -h|--help)
-      sed -n '2,37p' "$0"
+      sed -n '2,39p' "$0"
       exit 0
       ;;
     *)
@@ -320,9 +324,67 @@ case "${NIGHT_MODE}" in
     ;;
 esac
 if [[ -n "${FOCUS_DISTANCE}" ]]; then
-  if [[ ! "${FOCUS_DISTANCE}" =~ ^[0-9]+(\.[0-9]+)?$ ]] || ! python3 -c "from decimal import Decimal; import sys; v=Decimal(sys.argv[1]); sys.exit(0 if v == 0 or Decimal('1e-6') <= v <= Decimal('15') else 1)" "${FOCUS_DISTANCE}"; then
-    echo "ERROR: --focus-distance must be 0 or 0.000001..15.0 diopters (got '${FOCUS_DISTANCE}')" >&2
+  if ! FOCUS_KIND="$(python3 - "${FOCUS_DISTANCE}" <<'PYEOF'
+from decimal import Decimal, InvalidOperation
+import re, sys
+
+raw = sys.argv[1].strip()
+if not raw:
+    sys.exit(2)
+
+cam_spec_re = re.compile(r"^(0|[1-9][0-9]*)(?:\.(0|[1-9][0-9]*))?$")
+cam_name_re = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,63}$")
+
+def valid_diopter(s: str) -> bool:
+    t = s.strip()
+    if not t or "_" in t or not re.match(r"^-?[0-9]+(?:\.[0-9]+)?$", t):
+        return False
+    try:
+        v = Decimal(t)
+    except InvalidOperation:
+        return False
+    if not v.is_finite() or v < 0 or v > Decimal("15"):
+        return False
+    if v == 0:
+        return True
+    return v >= Decimal("1e-6")
+
+if "=" not in raw and "," not in raw:
+    if raw.lower() == "auto":
+        print("auto")
+        sys.exit(0)
+    if valid_diopter(raw):
+        print("scalar")
+        sys.exit(0)
+    sys.exit(2)
+
+parts = raw.split(",")
+if len(parts) > 2:
+    sys.exit(2)
+for part in parts:
+    item = part.strip()
+    if not item or "=" not in item:
+        sys.exit(2)
+    k, v = item.split("=", 1)
+    if "=" in v:
+        sys.exit(2)
+    k = k.strip()
+    v = v.strip()
+    if not (cam_spec_re.match(k) or cam_name_re.match(k)):
+        sys.exit(2)
+    if v.lower() != "auto" and not valid_diopter(v):
+        sys.exit(2)
+print("per")
+PYEOF
+  )"; then
+    echo "ERROR: --focus-distance must be 0, 0.000001..15.0, auto, or CAM=D|auto,... (got '${FOCUS_DISTANCE}')" >&2
     exit 2
+  fi
+  if [[ "${FOCUS_KIND}" == "per" ]]; then
+    IS_PER_CAMERA_FOCUS="1"
+    HAS_EXPOSURE_FOCUS_FLAG="1"
+  elif [[ "${FOCUS_KIND}" == "scalar" ]]; then
+    HAS_EXPOSURE_FOCUS_FLAG="1"
   fi
 fi
 
@@ -335,9 +397,16 @@ if [[ "${ENABLE_CAMERA}" == "1" && "${HAS_EXPOSURE_FOCUS_FLAG}" == "1" ]]; then
         exit 2
       fi
     done
+    if [[ "${IS_PER_CAMERA_FOCUS}" == "1" ]]; then
+      CAM_MULTI_HELP="$(/usr/local/bin/camera-ctl stream-multi --help 2>&1 || true)"
+      if [[ "${CAM_MULTI_HELP}" != *"SPEC=D|auto"* ]]; then
+        echo "ERROR: installed /usr/local/bin/camera-ctl does not support per-camera --focus-distance; update camera-ctl and headless-camera-worker first" >&2
+        exit 2
+      fi
+    fi
   fi
   WORKER_BIN="/usr/local/lib/headless-camera/headless-camera-worker"
-  if [[ ! -f "${WORKER_BIN}" || ! -r "${WORKER_BIN}" ]] || ! python3 - "${WORKER_BIN}" <<'PYEOF'
+  if [[ ! -f "${WORKER_BIN}" || ! -r "${WORKER_BIN}" ]] || ! python3 - "${WORKER_BIN}" "${IS_PER_CAMERA_FOCUS}" <<'PYEOF'
 import pathlib, sys
 try:
     blob = pathlib.Path(sys.argv[1]).read_bytes()
@@ -348,6 +417,9 @@ flags = ["--night-mode", "--max-exposure-ms", "--max-iso", "--night-target-luma"
 missing = [f for f in flags if (f.encode("ascii") + b"\x00") not in blob]
 if missing:
     sys.stderr.write("ERROR: installed headless-camera-worker does not support " + ", ".join(missing) + "; rebuild/update headless-camera-worker first\n")
+    sys.exit(2)
+if sys.argv[2] == "1" and b"SPEC=D|auto" not in blob:
+    sys.stderr.write("ERROR: installed headless-camera-worker does not support per-camera --focus-distance; rebuild/update headless-camera-worker first\n")
     sys.exit(2)
 PYEOF
   then
@@ -378,33 +450,46 @@ if [[ "${ENABLE_CAMERA}" == "1" ]]; then
     echo "ERROR: --camera accepts a single camera only (got ${#CAMERA_NAMES[@]})" >&2
     exit 2
   fi
+  if [[ -n "${FOCUS_DISTANCE}" ]]; then
+    RESOLVED_FOCUS_DISTANCE="$(python3 "${SCRIPT_DIR}/frigate_config.py" resolve-focus --cameras "${CAMERAS_SPEC}" --focus-distance "${FOCUS_DISTANCE}")"
+  fi
 fi
 
 NEED_POSITIVE_FOCUS_CHECK="0"
 FOCUS_VALIDATED="0"
-if [[ "${ENABLE_CAMERA}" == "1" && -n "${FOCUS_DISTANCE}" ]]; then
-  if python3 -c "from decimal import Decimal; import sys; sys.exit(0 if Decimal(sys.argv[1]) > 0 else 1)" "${FOCUS_DISTANCE}"; then
+if [[ "${ENABLE_CAMERA}" == "1" && -n "${RESOLVED_FOCUS_DISTANCE}" && "${RESOLVED_FOCUS_DISTANCE}" != "auto" ]]; then
+  if python3 - "${RESOLVED_FOCUS_DISTANCE}" <<'PYEOF'
+from decimal import Decimal
+import sys
+spec = sys.argv[1]
+if "=" not in spec:
+    sys.exit(0 if Decimal(spec) > 0 else 1)
+for part in spec.split(","):
+    _, val = part.split("=", 1)
+    if val != "auto" and Decimal(val) > 0:
+        sys.exit(0)
+sys.exit(1)
+PYEOF
+  then
     NEED_POSITIVE_FOCUS_CHECK="1"
   fi
 fi
 
-# Returns 0 if selected camera(s) support positive FOCUS_DISTANCE, 2 if unsupported,
+# Returns 0 if selected camera(s) support positive RESOLVED_FOCUS_DISTANCE, 2 if unsupported,
 # or 1 if list-cameras could not query hardware yet (e.g. runtime not ready or ISP busy).
 check_focus_capabilities() {
   local cam_json=""
   if ! cam_json="$(/usr/local/bin/camera-ctl list-cameras 2>/dev/null)"; then
     return 1
   fi
-  CAM_JSON="${cam_json}" python3 - "${FOCUS_DISTANCE}" "${CAMERA_SPECS[@]}" <<'PYEOF'
+  CAM_JSON="${cam_json}" python3 - "${RESOLVED_FOCUS_DISTANCE}" "${CAMERA_SPECS[@]}" <<'PYEOF'
 from decimal import Decimal
 import json, os, struct, sys
 
 def _f32(val: float) -> float:
     return struct.unpack("f", struct.pack("f", val))[0]
 
-req_dec = Decimal(sys.argv[1])
-# Match the exact 6-decimal formatting and float32 comparison used by publisher/CLI/worker.c.
-req_fd_f32 = _f32(float(f"{float(req_dec):.6f}"))
+focus_spec = sys.argv[1]
 specs = sys.argv[2:]
 try:
     data = json.loads(os.environ.get("CAM_JSON", ""))
@@ -422,6 +507,40 @@ for cam in data.get("cameras", []):
         if psp:
             focus_by_spec[psp] = pcam.get("min_focus_distance")
 
+if "=" in focus_spec:
+    for part in focus_spec.split(","):
+        sp, val = part.split("=", 1)
+        if val == "auto":
+            continue
+        req_dec = Decimal(val)
+        if req_dec <= 0:
+            continue
+        if sp not in focus_by_spec:
+            sys.stderr.write(f"ERROR: camera spec '{sp}' not found in list-cameras output\n")
+            sys.exit(2)
+        mfd = focus_by_spec[sp]
+        if mfd is None:
+            sys.stderr.write(
+                f"ERROR: camera '{sp}' did not report min_focus_distance; rebuild/update headless-camera-worker first\n"
+            )
+            sys.exit(2)
+        mfd_f32 = _f32(float(mfd))
+        req_fd_f32 = _f32(float(f"{float(req_dec):.6f}"))
+        if mfd_f32 <= 0.0:
+            sys.stderr.write(
+                f"ERROR: camera '{sp}' is fixed-focus; cannot honor --focus-distance {sp}={req_dec}\n"
+            )
+            sys.exit(2)
+        if req_fd_f32 > mfd_f32:
+            sys.stderr.write(
+                f"ERROR: --focus-distance {sp}={req_dec} exceeds camera '{sp}' maximum {mfd_f32:.9g} diopters\n"
+            )
+            sys.exit(2)
+    sys.exit(0)
+
+req_dec = Decimal(focus_spec)
+# Match the exact 6-decimal formatting and float32 comparison used by publisher/CLI/worker.c.
+req_fd_f32 = _f32(float(f"{float(req_dec):.6f}"))
 sessions = {}
 for sp in specs:
     if sp not in focus_by_spec:
@@ -694,8 +813,8 @@ if [[ "${ENABLE_CAMERA}" == "1" ]]; then
   if [[ "${EV_COMP}" != "0" ]]; then
     EXTRA_CAM_LINES+="  --ev-comp ${EV_COMP} \\"$'\n'
   fi
-  if [[ -n "${FOCUS_DISTANCE}" ]]; then
-    EXTRA_CAM_LINES+="  --focus-distance ${FOCUS_DISTANCE} \\"$'\n'
+  if [[ -n "${RESOLVED_FOCUS_DISTANCE}" && "${RESOLVED_FOCUS_DISTANCE}" != "auto" ]]; then
+    EXTRA_CAM_LINES+="  --focus-distance ${RESOLVED_FOCUS_DISTANCE} \\"$'\n'
   fi
   cat > /etc/systemd/system/frigate-camera.service <<EOF
 [Unit]

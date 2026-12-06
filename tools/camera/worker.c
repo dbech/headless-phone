@@ -122,6 +122,36 @@ typedef struct {
 /* System property shim (strictly bounded to Bionic's PROP_VALUE_MAX = 92)   */
 /* ------------------------------------------------------------------------- */
 
+typedef struct {
+    const char *lead;
+    const char *follower;
+} multicam_roles_t;
+
+static const multicam_roles_t g_multicam_role_pairs[] = {
+    { "Wide", "Tele" },
+    { "Tele", "Wide" },
+    { "Wide", "Ultrawide" },
+    { "Ultrawide", "Wide" },
+    { "Tele", "Ultrawide" },
+    { "Ultrawide", "Tele" },
+};
+static const multicam_roles_t *g_multicam_roles = NULL;
+
+static const multicam_roles_t *find_multicam_role_pair(
+    const char *lead,
+    const char *follower) {
+    if (!lead || !follower) {
+        return NULL;
+    }
+    for (size_t i = 0; i < sizeof(g_multicam_role_pairs) / sizeof(g_multicam_role_pairs[0]); i++) {
+        if (strcmp(g_multicam_role_pairs[i].lead, lead) == 0 &&
+            strcmp(g_multicam_role_pairs[i].follower, follower) == 0) {
+            return &g_multicam_role_pairs[i];
+        }
+    }
+    return NULL;
+}
+
 static const char *env_or_default(const char *env_key, const char *fallback) {
     const char *v = getenv(env_key);
     return (v && v[0] != '\0') ? v : fallback;
@@ -194,6 +224,15 @@ static const char *lookup_prop(const char *name) {
         strcmp(name, "persist.vendor.camera.ghawb.segmentation_awb") == 0) {
         return "0";
     }
+    const multicam_roles_t *roles = __atomic_load_n(&g_multicam_roles, __ATOMIC_ACQUIRE);
+    if (roles) {
+        if (strcmp(name, "vendor.camera.debug.multicam.lead_cam") == 0) {
+            return roles->lead;
+        }
+        if (strcmp(name, "vendor.camera.debug.multicam.follower_cam") == 0) {
+            return roles->follower;
+        }
+    }
     return NULL;
 }
 
@@ -238,11 +277,33 @@ static void call_x8_1arg(void *fn, void *arg0, void **out_slot) {
     register void *r9 __asm__("x9") = fn;
     __asm__ volatile(
         "blr %2"
-        : "+r"(r0)
-        : "r"(r8), "r"(r9)
+        : "+r"(r0), "+r"(r8), "+r"(r9)
+        :
         : "x1", "x2", "x3", "x4", "x5", "x6", "x7",
           "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17",
-          "x30", "memory");
+          "x30", "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7",
+          "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15",
+          "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23",
+          "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31",
+          "cc", "memory");
+}
+
+static void call_x8_2arg(void *fn, size_t arg0, size_t arg1, void **out_slot) {
+    register size_t r0 __asm__("x0") = arg0;
+    register size_t r1 __asm__("x1") = arg1;
+    register void *r8 __asm__("x8") = out_slot;
+    register void *r9 __asm__("x9") = fn;
+    __asm__ volatile(
+        "blr %3"
+        : "+r"(r0), "+r"(r1), "+r"(r8), "+r"(r9)
+        :
+        : "x2", "x3", "x4", "x5", "x6", "x7",
+          "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17",
+          "x30", "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7",
+          "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15",
+          "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23",
+          "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31",
+          "cc", "memory");
 }
 
 static void *g_alloc_binder = NULL;
@@ -481,18 +542,106 @@ typedef struct {
     const native_handle_ll_t *release_fence;
 } stream_buf_t;
 
+/* Verified Android Bionic libc++ std::__1::unordered_map<uint32_t, std::unique_ptr<HalCameraMetadata>>
+ * layout (40 bytes) inside google_camera_hal::CaptureRequest (0x88 bytes total). */
+typedef struct libcxx_hash_node libcxx_hash_node_t;
 typedef struct {
-    uint32_t frame_number;
-    uint32_t _pad0;
-    void *settings;
-    cpp_vec_t input_buffers;
-    cpp_vec_t input_buffer_meta;
-    cpp_vec_t output_buffers;
-    uint8_t phys_settings[32];
-    float max_load_factor;
-    uint32_t _pad1;
-    uint64_t extra;
+    libcxx_hash_node_t *next;
+} libcxx_hash_node_base_t;
+
+struct libcxx_hash_node {
+    libcxx_hash_node_base_t base; /* +0x00: __next_ */
+    size_t hash;                  /* +0x08: __hash_ == (size_t)key for std::hash<uint32_t> */
+    uint32_t key;                 /* +0x10: physical_camera_id */
+    uint32_t _pad;                /* +0x14 */
+    void *value;                  /* +0x18: HalCameraMetadata* */
+};
+
+typedef struct {
+    void **bucket_ptr;            /* +0x00: __bucket_list_.__ptr_ */
+    size_t bucket_count;          /* +0x08: __bucket_list_.__size_ */
+    libcxx_hash_node_base_t p1;   /* +0x10: __p1_.__value_.__next_ (before_begin) */
+    size_t size;                  /* +0x18: __p2_.__value_ */
+    float max_load_factor;        /* +0x20: __p3_.__value_ */
+    uint32_t _pad;                /* +0x24 */
+} libcxx_u32_ptr_map_t;
+
+typedef struct {
+    uint32_t frame_number;              /* +0x00 */
+    uint32_t _pad0;                     /* +0x04 */
+    void *settings;                     /* +0x08 */
+    cpp_vec_t input_buffers;            /* +0x10 */
+    cpp_vec_t input_buffer_meta;        /* +0x28 */
+    cpp_vec_t output_buffers;           /* +0x40 */
+    libcxx_u32_ptr_map_t phys_settings; /* +0x58 (40 bytes) */
+    uint32_t input_width;               /* +0x80 */
+    uint32_t input_height;              /* +0x84 */
 } capture_req_t;
+
+_Static_assert(sizeof(capture_req_t) == 0x88, "capture_req_t ABI size mismatch");
+_Static_assert(offsetof(capture_req_t, phys_settings) == 0x58, "phys_settings ABI offset mismatch");
+_Static_assert(offsetof(capture_req_t, input_width) == 0x80, "input_width ABI offset mismatch");
+
+static void phys_map_init(libcxx_u32_ptr_map_t *m, void **buckets, size_t nbuckets) {
+    memset(m, 0, sizeof(*m));
+    memset(buckets, 0, nbuckets * sizeof(void *));
+    m->bucket_ptr = buckets;
+    m->bucket_count = nbuckets;
+    m->max_load_factor = 1.0f;
+}
+
+static void phys_map_put(libcxx_u32_ptr_map_t *m, libcxx_hash_node_t *node, uint32_t key, void *val) {
+    size_t mask = m->bucket_count - 1;
+    size_t h = (size_t)key;
+    size_t b = h & mask;
+    node->hash = h;
+    node->key = key;
+    node->_pad = 0;
+    node->value = val;
+    if (m->bucket_ptr[b] == NULL) {
+        libcxx_hash_node_t *old_head = m->p1.next;
+        node->base.next = old_head;
+        m->p1.next = node;
+        m->bucket_ptr[b] = &m->p1;
+        if (old_head != NULL) {
+            size_t old_b = old_head->hash & mask;
+            m->bucket_ptr[old_b] = &node->base;
+        }
+    } else {
+        libcxx_hash_node_base_t *pred = (libcxx_hash_node_base_t *)m->bucket_ptr[b];
+        node->base.next = pred->next;
+        pred->next = node;
+    }
+    m->size++;
+}
+
+static void populate_capture_req_focus_meta(
+    capture_req_t *req,
+    uint32_t frame_number,
+    int use_phys_focus,
+    int meta_dirty,
+    void *initial_meta,
+    int n_phys_entries,
+    const uint32_t *phys_ids,
+    void *const *phys_metas,
+    void **phys_buckets,
+    size_t n_buckets,
+    libcxx_hash_node_t *phys_nodes) {
+    req->frame_number = frame_number;
+    if (use_phys_focus) {
+        /* Lyric HAL requires BOTH logical req.settings and physical_camera_settings
+         * on every frame when physical focus overrides are active; omitting either
+         * causes Lyric to revert the manual lens or cross-lock the auto lens. */
+        req->settings = initial_meta;
+        phys_map_init(&req->phys_settings, phys_buckets, n_buckets);
+        for (int j = 0; j < n_phys_entries; j++) {
+            phys_map_put(&req->phys_settings, &phys_nodes[j], phys_ids[j], phys_metas[j]);
+        }
+    } else {
+        req->settings = (frame_number == 1 || meta_dirty) ? initial_meta : NULL;
+        req->phys_settings.max_load_factor = 1.0f;
+    }
+}
 
 typedef struct {
     uint32_t physical_camera_id;
@@ -549,6 +698,7 @@ typedef struct {
 #define TAG_CONTROL_POST_RAW_SENSITIVITY_BOOST_RANGE 0x00010027U /* int32[2] */
 #define TAG_CONTROL_POST_RAW_SENSITIVITY_BOOST       0x00010028U /* int32[1]: 100=1.0x */
 #define TAG_LENS_FOCUS_DISTANCE                0x00080003U /* float[1] diopters (0.0 = infinity) */
+#define TAG_LENS_INFO_AVAILABLE_FOCAL_LENGTHS  0x00090002U /* float[1] mm */
 #define TAG_LENS_INFO_MIN_FOCUS_DISTANCE       0x00090005U /* float[1] max diopters */
 #define TAG_NOISE_REDUCTION_MODE               0x000A0000U /* uint8[1]: 1=FAST, 2=HIGH_QUALITY */
 #define TAG_SENSOR_EXPOSURE_TIME               0x000E0000U /* int64[1] ns */
@@ -561,6 +711,17 @@ typedef struct {
 #define NIGHT_MODE_OFF  0
 #define NIGHT_MODE_AUTO 1
 #define NIGHT_MODE_ON   2
+
+#define FOCUS_MODE_AUTO   0
+#define FOCUS_MODE_MANUAL 1
+
+typedef struct {
+    uint32_t logical_id;
+    uint8_t  is_physical;
+    uint32_t physical_id;
+    int      mode;     /* FOCUS_MODE_AUTO or FOCUS_MODE_MANUAL */
+    float    distance; /* valid when mode == FOCUS_MODE_MANUAL */
+} focus_entry_t;
 
 #define LUMA_LIMITED_BLACK 16.0
 
@@ -607,6 +768,15 @@ typedef struct {
     /* Per-physical-stream exposure telemetry ring (protected by parent session res_lock) */
     res_meta_slot_t phys_res_ring[TELEMETRY_RING_SLOTS];
     int seen_phys_meta;
+    /* Per-stream focus control & lens characteristics */
+    int      focus_mode;
+    int      focus_explicit;
+    float    focus_distance;
+    int      hw_focus_caps_known;
+    int      hw_has_adjustable_focus;
+    float    hw_max_diopters;
+    float    hw_focal_length_mm;
+    void    *phys_focus_meta;
 } stream_ctx_t;
 
 typedef struct {
@@ -655,6 +825,9 @@ typedef struct {
     int32_t cur_iso;
     int32_t cur_boost;
     int meta_dirty;
+    int use_phys_focus;
+    int session_manual_focus;
+    float session_focus_distance;
     unsigned long submit_tid;
     int submit_thread_started;
 } session_ctx_t;
@@ -686,8 +859,12 @@ static uint32_t g_max_exposure_ms = 200;
 static uint32_t g_max_iso = 4800;
 static uint32_t g_night_target_luma = 75;
 static int32_t g_ev_comp = 0;
-static int g_has_focus_distance = 0;
-static float g_focus_distance = 0.0f;
+static int g_focus_has_global = 0;
+static int g_focus_global_mode = FOCUS_MODE_AUTO;
+static float g_focus_global_distance = 0.0f;
+static focus_entry_t g_focus_entries[MAX_STREAMS];
+static int g_num_focus_entries = 0;
+static int g_focus_any_manual = 0;
 
 static void *g_mapper = NULL;
 static int (*g_lock_ycbcr)(void *, const void *, uint32_t, const rect_t *, android_ycbcr_t *) = NULL;
@@ -698,6 +875,7 @@ static int (*g_md_ro_entry)(const void *, size_t, cam_md_entry_t *) = NULL;
 static int (*g_md_find_ro)(const void *, uint32_t, cam_md_entry_t *) = NULL;
 static const char *(*g_md_tag_name)(uint32_t) = NULL;
 static const void *(*g_hal_md_raw)(const void *) = NULL;
+static void *g_hal_md_create = NULL;
 static int (*g_hal_md_set_u8)(void *, uint32_t, const uint8_t *, uint32_t) = NULL;
 static int (*g_hal_md_set_i32)(void *, uint32_t, const int32_t *, uint32_t) = NULL;
 static int (*g_hal_md_set_i64)(void *, uint32_t, const int64_t *, uint32_t) = NULL;
@@ -1404,17 +1582,21 @@ static int parse_i32(const char *s, int32_t *out) {
     return 0;
 }
 
-static int parse_nonneg_float(const char *s, float *out) {
-    if (!s || s[0] == '\0') {
+/* Parse a non-negative decimal focus distance enforcing exact decimal bounds
+ * (0 or [1e-6, 15.0]) before truncation or float conversion. */
+static int parse_focus_diopter_range(const char *s, const char *end, float *out) {
+    if (!s || s >= end) {
         return -1;
     }
-    double int_part = 0.0;
-    double frac_part = 0.0;
-    double frac_div = 1.0;
+    uint64_t int_part = 0;
+    uint64_t frac_u6 = 0;
+    int frac_digits = 0;
+    int saw_tail_nonzero = 0;
+    double extra_frac = 0.0;
+    double extra_div = 1e6;
     int saw_digit = 0;
-    int saw_nonzero = 0;
     int saw_dot = 0;
-    for (const char *p = s; *p; p++) {
+    for (const char *p = s; p < end; p++) {
         if (*p == '.') {
             if (saw_dot) return -1;
             saw_dot = 1;
@@ -1424,27 +1606,67 @@ static int parse_nonneg_float(const char *s, float *out) {
             return -1;
         }
         saw_digit = 1;
-        int d = *p - '0';
-        if (d != 0) {
-            saw_nonzero = 1;
-        }
+        uint64_t d = (uint64_t)(*p - '0');
         if (!saw_dot) {
-            int_part = int_part * 10.0 + (double)d;
-            if (int_part > 1000.0) return -1;
-        } else if (frac_div < 1e7) {
-            frac_part = frac_part * 10.0 + (double)d;
-            frac_div *= 10.0;
+            int_part = int_part * 10ULL + d;
+            if (int_part > 15ULL) {
+                return -1;
+            }
+        } else if (frac_digits < 6) {
+            frac_u6 = frac_u6 * 10ULL + d;
+            frac_digits++;
+        } else {
+            if (d != 0) {
+                saw_tail_nonzero = 1;
+            }
+            if (extra_div < 1e12) {
+                extra_div *= 10.0;
+                extra_frac += (double)d / extra_div;
+            }
         }
     }
     if (!saw_digit) {
         return -1;
     }
-    double val = int_part + frac_part / frac_div;
-    if (saw_nonzero && val < 1e-6) {
+    while (frac_digits < 6) {
+        frac_u6 *= 10ULL;
+        frac_digits++;
+    }
+    uint64_t total_u6 = int_part * 1000000ULL + frac_u6;
+    if (total_u6 == 0ULL) {
+        if (saw_tail_nonzero) {
+            /* Strictly between 0 and 1e-6. */
+            return -1;
+        }
+        *out = 0.0f;
+        return 0;
+    }
+    if (total_u6 > 15000000ULL || (total_u6 == 15000000ULL && saw_tail_nonzero)) {
         return -1;
     }
-    *out = (float)val;
+    float val = (float)(((double)total_u6 / 1000000.0) + extra_frac);
+    if (val > 15.0f) {
+        val = 15.0f;
+    }
+    *out = val;
     return 0;
+}
+
+static int range_eq_ci(const char *s, const char *end, const char *lit) {
+    size_t len = (size_t)(end - s);
+    if (len != strlen(lit)) {
+        return 0;
+    }
+    for (size_t i = 0; i < len; i++) {
+        char a = s[i];
+        char b = lit[i];
+        if (a >= 'A' && a <= 'Z') a = (char)(a + ('a' - 'A'));
+        if (b >= 'A' && b <= 'Z') b = (char)(b + ('a' - 'A'));
+        if (a != b) {
+            return 0;
+        }
+    }
+    return 1;
 }
 
 static int parse_u64(const char *s, uint64_t *out) {
@@ -1530,6 +1752,156 @@ static int parse_stream_arg(
         return -1;
     }
     *out_fd = (int)fd_u32;
+    return 0;
+}
+
+/* Parse --focus-distance value: scalar `D` / `auto`, or comma-separated `SPEC=D|auto`. */
+static int parse_focus_distance_arg(const char *arg) {
+    if (!arg || arg[0] == '\0') {
+        return -1;
+    }
+    size_t len = strlen(arg);
+    const char *end = arg + len;
+    int has_eq_or_comma = 0;
+    for (const char *p = arg; p < end; p++) {
+        if (*p == '=' || *p == ',') {
+            has_eq_or_comma = 1;
+            break;
+        }
+    }
+    if (!has_eq_or_comma) {
+        if (range_eq_ci(arg, end, "auto")) {
+            g_focus_has_global = 1;
+            g_focus_global_mode = FOCUS_MODE_AUTO;
+            g_focus_global_distance = 0.0f;
+            g_num_focus_entries = 0;
+            return 0;
+        }
+        float fd = 0.0f;
+        if (parse_focus_diopter_range(arg, end, &fd) != 0) {
+            return -1;
+        }
+        g_focus_has_global = 1;
+        g_focus_global_mode = FOCUS_MODE_MANUAL;
+        g_focus_global_distance = fd;
+        g_num_focus_entries = 0;
+        return 0;
+    }
+
+    focus_entry_t parsed[MAX_STREAMS];
+    int count = 0;
+    const char *tok = arg;
+    for (;;) {
+        const char *comma = tok;
+        while (comma < end && *comma != ',') {
+            comma++;
+        }
+        if (tok >= comma) {
+            return -1;
+        }
+        const char *eq = NULL;
+        for (const char *p = tok; p < comma; p++) {
+            if (*p == '=') {
+                if (eq != NULL) {
+                    return -1;
+                }
+                eq = p;
+            }
+        }
+        if (!eq || eq == tok || eq + 1 >= comma) {
+            return -1;
+        }
+        if (count >= MAX_STREAMS) {
+            return -1;
+        }
+        focus_entry_t ent;
+        memset(&ent, 0, sizeof(ent));
+        if (parse_cam_spec(tok, eq, &ent.logical_id, &ent.is_physical, &ent.physical_id) != 0) {
+            return -1;
+        }
+        for (int k = 0; k < count; k++) {
+            if (parsed[k].logical_id == ent.logical_id &&
+                parsed[k].is_physical == ent.is_physical &&
+                parsed[k].physical_id == ent.physical_id) {
+                return -1;
+            }
+        }
+        const char *vstart = eq + 1;
+        if (range_eq_ci(vstart, comma, "auto")) {
+            ent.mode = FOCUS_MODE_AUTO;
+            ent.distance = 0.0f;
+        } else {
+            float fd = 0.0f;
+            if (parse_focus_diopter_range(vstart, comma, &fd) != 0) {
+                return -1;
+            }
+            ent.mode = FOCUS_MODE_MANUAL;
+            ent.distance = fd;
+        }
+        parsed[count++] = ent;
+        if (comma == end) {
+            break;
+        }
+        tok = comma + 1;
+        if (tok >= end) {
+            return -1;
+        }
+    }
+
+    g_focus_has_global = 0;
+    g_num_focus_entries = count;
+    for (int k = 0; k < count; k++) {
+        g_focus_entries[k] = parsed[k];
+    }
+    return 0;
+}
+
+/* Map physical rear focal length to Lyric's vendor.camera.debug.multicam.* camera name. */
+static const char *lyric_rear_cam_name_from_focal(float focal_mm) {
+    if (focal_mm <= 0.0f) {
+        return NULL;
+    }
+    if (focal_mm < 4.0f) {
+        return "Ultrawide";
+    }
+    if (focal_mm < 11.0f) {
+        return "Wide";
+    }
+    return "Tele";
+}
+
+/* Resolve required Lyric multicam lead/follower roles for a dual-physical-stream
+ * session mixing Auto AF (auto_*) with manual focus (man_*).
+ * Returns:
+ *   0  if valid (*out_roles is non-NULL when Lyric overrides are required, or NULL
+ *      when the auto lens is confirmed fixed-focus and has no VCM to cross-lock),
+ *  -1  if the auto lens's focus capability could not be determined,
+ *  -2  if distinct Lyric lead/follower names could not be resolved for both lenses. */
+static int resolve_mixed_multicam_roles(
+    int auto_is_physical,
+    int man_is_physical,
+    int auto_caps_known,
+    int auto_has_adjustable_focus,
+    float auto_focal_mm,
+    float man_focal_mm,
+    const multicam_roles_t **out_roles) {
+    *out_roles = NULL;
+    if (!auto_is_physical || !man_is_physical) {
+        return 0;
+    }
+    if (!auto_caps_known) {
+        return -1;
+    }
+    if (!auto_has_adjustable_focus) {
+        return 0;
+    }
+    const char *auto_name = lyric_rear_cam_name_from_focal(auto_focal_mm);
+    const char *man_name = lyric_rear_cam_name_from_focal(man_focal_mm);
+    const multicam_roles_t *pair = find_multicam_role_pair(auto_name, man_name);
+    if (!pair) {
+        return -2;
+    }
+    *out_roles = pair;
     return 0;
 }
 
@@ -1817,12 +2189,12 @@ static int apply_session_meta_controls(
                     sctx->logical_id);
         }
     }
-    if (g_has_focus_distance) {
+    if (sctx->session_manual_focus) {
         if (!g_hal_md_set_f) {
             return -1;
         }
         uint8_t af_off = 0; /* ANDROID_CONTROL_AF_MODE_OFF */
-        float fd = g_focus_distance;
+        float fd = sctx->session_focus_distance;
         if (fd < 0.0f) fd = 0.0f;
         /* Set focus distance before disabling AF so a failed write never leaves AF off at the wrong distance. */
         if (g_hal_md_set_f(sctx->initial_meta, TAG_LENS_FOCUS_DISTANCE, &fd, 1) != 0 ||
@@ -2285,14 +2657,38 @@ static void session_submit_loop(session_ctx_t *sctx) {
         }
 
         capture_req_t req;
+        void *phys_buckets[8];
+        libcxx_hash_node_t phys_nodes[MAX_STREAMS];
+        uint32_t phys_ids[MAX_STREAMS];
+        void *phys_metas[MAX_STREAMS];
+        int n_phys_entries = 0;
+        if (sctx->use_phys_focus) {
+            for (int j = 0; j < sctx->n_streams; j++) {
+                stream_ctx_t *sc = &g_streams[sctx->stream_indices[j]];
+                if (sc->is_physical && sc->phys_focus_meta) {
+                    phys_ids[n_phys_entries] = sc->physical_id;
+                    phys_metas[n_phys_entries] = sc->phys_focus_meta;
+                    n_phys_entries++;
+                }
+            }
+        }
         memset(&req, 0, sizeof(req));
-        req.frame_number = sctx->frame_number;
-        req.settings = (sctx->frame_number == 1 || sctx->meta_dirty) ? sctx->initial_meta : NULL;
+        populate_capture_req_focus_meta(
+            &req,
+            sctx->frame_number,
+            sctx->use_phys_focus,
+            sctx->meta_dirty,
+            sctx->initial_meta,
+            n_phys_entries,
+            phys_ids,
+            phys_metas,
+            phys_buckets,
+            8,
+            phys_nodes);
         sctx->meta_dirty = 0;
         req.output_buffers.begin = sbs;
         req.output_buffers.end = sbs + sctx->n_streams;
         req.output_buffers.cap = sbs + sctx->n_streams;
-        req.max_load_factor = 1.0f;
 
         cpp_vec_t rvec = { &req, &req + 1, &req + 1 };
         uint32_t num_proc = 0;
@@ -2433,11 +2829,11 @@ int main(int argc, char **argv) {
                 return 2;
             }
         } else if (strcmp(argv[i], "--focus-distance") == 0 && i + 1 < argc) {
-            if (parse_nonneg_float(argv[++i], &g_focus_distance) != 0 || g_focus_distance > 15.0f) {
-                fprintf(stderr, "headless-camera-worker: invalid --focus-distance (0 or 0.000001..15.0 diopters)\n");
+            const char *farg = argv[++i];
+            if (parse_focus_distance_arg(farg) != 0) {
+                fprintf(stderr, "headless-camera-worker: invalid --focus-distance '%s' (expected 0, 0.000001..15.0, auto, or SPEC=D|auto,...)\n", farg);
                 return 2;
             }
-            g_has_focus_distance = 1;
         } else {
             fprintf(stderr, "headless-camera-worker: unknown or incomplete arg '%s'\n", argv[i]);
             return 2;
@@ -2495,6 +2891,44 @@ int main(int argc, char **argv) {
                             g_streams[i].logical_id, g_streams[j].logical_id);
                     return 2;
                 }
+            }
+        }
+        /* Bind parsed --focus-distance settings onto active streams before opening HAL/ISP. */
+        g_focus_any_manual = 0;
+        for (int i = 0; i < g_num_streams; i++) {
+            g_streams[i].focus_mode = g_focus_has_global ? g_focus_global_mode : FOCUS_MODE_AUTO;
+            g_streams[i].focus_distance = g_focus_has_global ? g_focus_global_distance : 0.0f;
+            g_streams[i].focus_explicit = 0;
+        }
+        if (!g_focus_has_global && g_num_focus_entries > 0) {
+            for (int k = 0; k < g_num_focus_entries; k++) {
+                int matched = -1;
+                for (int i = 0; i < g_num_streams; i++) {
+                    if (g_streams[i].logical_id == g_focus_entries[k].logical_id &&
+                        g_streams[i].is_physical == g_focus_entries[k].is_physical &&
+                        g_streams[i].physical_id == g_focus_entries[k].physical_id) {
+                        matched = i;
+                        break;
+                    }
+                }
+                if (matched < 0) {
+                    if (g_focus_entries[k].is_physical) {
+                        fprintf(stderr, "headless-camera-worker: --focus-distance target %u.%u does not match any active stream\n",
+                                g_focus_entries[k].logical_id, g_focus_entries[k].physical_id);
+                    } else {
+                        fprintf(stderr, "headless-camera-worker: --focus-distance target %u does not match any active stream\n",
+                                g_focus_entries[k].logical_id);
+                    }
+                    return 2;
+                }
+                g_streams[matched].focus_mode = g_focus_entries[k].mode;
+                g_streams[matched].focus_distance = g_focus_entries[k].distance;
+                g_streams[matched].focus_explicit = 1;
+            }
+        }
+        for (int i = 0; i < g_num_streams; i++) {
+            if (g_streams[i].focus_mode == FOCUS_MODE_MANUAL) {
+                g_focus_any_manual = 1;
             }
         }
     }
@@ -2605,6 +3039,9 @@ int main(int argc, char **argv) {
     g_hal_md_raw = hgu ? (const void *(*)(const void *))dlsym(
                              hgu, "_ZNK7android17google_camera_hal17HalCameraMetadata20GetRawCameraMetadataEv")
                        : NULL;
+    g_hal_md_create = hgu ? dlsym(
+                                hgu, "_ZN7android17google_camera_hal17HalCameraMetadata6CreateEmm")
+                          : NULL;
     g_hal_md_set_u8 = hgu ? (int (*)(void *, uint32_t, const uint8_t *, uint32_t))dlsym(
                                 hgu, "_ZN7android17google_camera_hal17HalCameraMetadata3SetEjPKhj")
                           : NULL;
@@ -2618,7 +3055,7 @@ int main(int argc, char **argv) {
                                hgu, "_ZN7android17google_camera_hal17HalCameraMetadata3SetEjPKfj")
                          : NULL;
 
-    if ((g_night_mode != NIGHT_MODE_OFF || g_ev_comp != 0 || g_has_focus_distance) &&
+    if ((g_night_mode != NIGHT_MODE_OFF || g_ev_comp != 0 || g_focus_any_manual) &&
         (!g_hal_md_raw || !g_hal_md_set_u8 || !g_hal_md_set_i32 || !g_hal_md_set_i64 || !g_hal_md_set_f)) {
         fprintf(stderr, "headless-camera-worker: missing HalCameraMetadata::Set symbols required for exposure/focus control\n");
         return 11;
@@ -2717,7 +3154,7 @@ int main(int argc, char **argv) {
         sess_ctx->stream_indices[sess_ctx->n_streams++] = i;
     }
 
-    /* Open devices, create sessions, bind callbacks, and configure streams. */
+    /* Open devices, query lens capabilities, configure sessions, and prepare per-stream focus. */
     for (int s = 0; s < g_num_sessions; s++) {
         session_ctx_t *sctx = &g_sessions[s];
         int rc = create_dev(prov, sctx->logical_id, &sctx->dev);
@@ -2726,6 +3163,210 @@ int main(int argc, char **argv) {
                     sctx->logical_id, rc);
             _exit(17);
         }
+
+        /* Initialize conservative hardware exposure/focus bounds and refine from camera characteristics
+         * BEFORE ConfigureStreams so focus limits are validated fail-fast and Lyric multicam
+         * lead/follower selection is known prior to stream graph creation. */
+        sctx->hw_min_iso = 50;
+        sctx->hw_max_iso = 10000;
+        sctx->hw_max_analog_iso = 700;
+        sctx->hw_min_exp_ns = 100000LL;
+        sctx->hw_max_exp_ns = 500000000LL;
+        sctx->hw_ev_min = -24;
+        sctx->hw_ev_max = 24;
+        sctx->hw_max_boost = 100;
+        sctx->hw_has_boost_range = 0;
+        sctx->hw_has_adjustable_focus = 0;
+        sctx->hw_max_diopters = 0.0f;
+        sctx->def_fps_range[0] = 15;
+        sctx->def_fps_range[1] = 30;
+        sctx->settings_epoch_fn = 1U;
+        sctx->use_phys_focus = 0;
+        sctx->session_manual_focus = 0;
+        sctx->session_focus_distance = 0.0f;
+
+        if (g_hal_md_raw) {
+            int has_logical_stream = 0;
+            for (int j = 0; j < sctx->n_streams; j++) {
+                if (!g_streams[sctx->stream_indices[j]].is_physical) {
+                    has_logical_stream = 1;
+                }
+            }
+            if (get_chars) {
+                void *cmeta = NULL;
+                if (get_chars(sctx->dev, &cmeta) == 0 && cmeta) {
+                    const void *craw = g_hal_md_raw(cmeta);
+                    merge_session_hw_limits(sctx, craw, has_logical_stream || !get_pchars);
+                    cam_md_entry_t me;
+                    int caps_known = 0;
+                    int has_adj = 0;
+                    float mfd = 0.0f;
+                    if (craw && md_find_tag(craw, TAG_LENS_INFO_MIN_FOCUS_DISTANCE, &me) == 0 &&
+                        me.count >= 1 && me.data.f) {
+                        caps_known = 1;
+                        if (me.data.f[0] > 0.0f) {
+                            has_adj = 1;
+                            mfd = me.data.f[0];
+                        }
+                    }
+                    for (int j = 0; j < sctx->n_streams; j++) {
+                        stream_ctx_t *sc = &g_streams[sctx->stream_indices[j]];
+                        if (!sc->is_physical) {
+                            sc->hw_focus_caps_known = caps_known;
+                            sc->hw_has_adjustable_focus = has_adj;
+                            sc->hw_max_diopters = mfd;
+                        }
+                    }
+                }
+            }
+            if (get_pchars) {
+                for (int j = 0; j < sctx->n_streams; j++) {
+                    stream_ctx_t *sc = &g_streams[sctx->stream_indices[j]];
+                    if (sc->is_physical) {
+                        void *pmeta = NULL;
+                        if (get_pchars(sctx->dev, sc->physical_id, &pmeta) == 0 && pmeta) {
+                            const void *praw = g_hal_md_raw(pmeta);
+                            merge_session_hw_limits(sctx, praw, 1);
+                            cam_md_entry_t pe;
+                            if (praw && md_find_tag(praw, TAG_LENS_INFO_MIN_FOCUS_DISTANCE, &pe) == 0 &&
+                                pe.count >= 1 && pe.data.f) {
+                                sc->hw_focus_caps_known = 1;
+                                if (pe.data.f[0] > 0.0f) {
+                                    sc->hw_has_adjustable_focus = 1;
+                                    sc->hw_max_diopters = pe.data.f[0];
+                                }
+                            }
+                            if (praw && md_find_tag(praw, TAG_LENS_INFO_AVAILABLE_FOCAL_LENGTHS, &pe) == 0 &&
+                                pe.count >= 1 && pe.data.f) {
+                                sc->hw_focal_length_mm = pe.data.f[0];
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        /* Validate requested focus distance(s) against hardware lens min_focus_distance. */
+        if (g_focus_has_global) {
+            if (g_focus_global_mode == FOCUS_MODE_MANUAL && g_focus_global_distance > 0.0f) {
+                if (!sctx->hw_has_adjustable_focus) {
+                    fprintf(stderr,
+                            "headless-camera-worker: cam=%u has only fixed-focus lens(es); cannot honor --focus-distance %.6f\n",
+                            sctx->logical_id, (double)g_focus_global_distance);
+                    _exit(2);
+                }
+                if (g_focus_global_distance > sctx->hw_max_diopters) {
+                    fprintf(stderr,
+                            "headless-camera-worker: --focus-distance %.6f exceeds cam=%u maximum %.6f diopters\n",
+                            (double)g_focus_global_distance, sctx->logical_id, (double)sctx->hw_max_diopters);
+                    _exit(2);
+                }
+            }
+        } else {
+            for (int j = 0; j < sctx->n_streams; j++) {
+                stream_ctx_t *sc = &g_streams[sctx->stream_indices[j]];
+                if (sc->focus_mode == FOCUS_MODE_MANUAL && sc->focus_distance > 0.0f) {
+                    if (!sc->hw_focus_caps_known) {
+                        if (sc->is_physical) {
+                            fprintf(stderr,
+                                    "headless-camera-worker: cannot determine focus capability for camera %u.%u; cannot honor --focus-distance %.6f\n",
+                                    sc->logical_id, sc->physical_id, (double)sc->focus_distance);
+                        } else {
+                            fprintf(stderr,
+                                    "headless-camera-worker: cannot determine focus capability for camera %u; cannot honor --focus-distance %.6f\n",
+                                    sc->logical_id, (double)sc->focus_distance);
+                        }
+                        _exit(11);
+                    }
+                    if (!sc->hw_has_adjustable_focus) {
+                        if (sc->is_physical) {
+                            fprintf(stderr,
+                                    "headless-camera-worker: camera %u.%u is fixed-focus; cannot honor --focus-distance %.6f\n",
+                                    sc->logical_id, sc->physical_id, (double)sc->focus_distance);
+                        } else {
+                            fprintf(stderr,
+                                    "headless-camera-worker: camera %u is fixed-focus; cannot honor --focus-distance %.6f\n",
+                                    sc->logical_id, (double)sc->focus_distance);
+                        }
+                        _exit(2);
+                    }
+                    if (sc->focus_distance > sc->hw_max_diopters) {
+                        if (sc->is_physical) {
+                            fprintf(stderr,
+                                    "headless-camera-worker: --focus-distance %.6f exceeds camera %u.%u maximum %.6f diopters\n",
+                                    (double)sc->focus_distance, sc->logical_id, sc->physical_id,
+                                    (double)sc->hw_max_diopters);
+                        } else {
+                            fprintf(stderr,
+                                    "headless-camera-worker: --focus-distance %.6f exceeds camera %u maximum %.6f diopters\n",
+                                    (double)sc->focus_distance, sc->logical_id, (double)sc->hw_max_diopters);
+                        }
+                        _exit(2);
+                    }
+                }
+            }
+        }
+
+        /* Determine whether this session uses uniform logical manual focus or per-physical-camera
+         * physical_camera_settings overrides. */
+        if (sctx->n_streams == 1) {
+            stream_ctx_t *sc0 = &g_streams[sctx->stream_indices[0]];
+            if (sc0->focus_mode == FOCUS_MODE_MANUAL) {
+                sctx->session_manual_focus = 1;
+                sctx->session_focus_distance = sc0->focus_distance;
+            }
+        } else if (sctx->n_streams == 2) {
+            stream_ctx_t *sc0 = &g_streams[sctx->stream_indices[0]];
+            stream_ctx_t *sc1 = &g_streams[sctx->stream_indices[1]];
+            int m0 = (sc0->focus_mode == FOCUS_MODE_MANUAL);
+            int m1 = (sc1->focus_mode == FOCUS_MODE_MANUAL);
+            if (g_focus_has_global && g_focus_global_mode == FOCUS_MODE_MANUAL) {
+                sctx->session_manual_focus = 1;
+                sctx->session_focus_distance = g_focus_global_distance;
+            } else if (m0 && m1 && sc0->focus_distance == sc1->focus_distance) {
+                sctx->session_manual_focus = 1;
+                sctx->session_focus_distance = sc0->focus_distance;
+            } else if (m0 || m1) {
+                if (!g_hal_md_create) {
+                    fprintf(stderr, "headless-camera-worker: missing HalCameraMetadata::Create symbol required for per-stream focus\n");
+                    _exit(11);
+                }
+                /* When mixing Auto AF on one adjustable physical lens with manual focus on the
+                 * other, lock Lyric's multicam lead camera to the Auto AF lens and follower to
+                 * the manual lens so Auto AF never stalls copying the manual lens's diopter. */
+                if (m0 != m1) {
+                    stream_ctx_t *sc_auto = m0 ? sc1 : sc0;
+                    stream_ctx_t *sc_man = m0 ? sc0 : sc1;
+                    const multicam_roles_t *roles = NULL;
+                    int rrc = resolve_mixed_multicam_roles(
+                        sc_auto->is_physical,
+                        sc_man->is_physical,
+                        sc_auto->hw_focus_caps_known,
+                        sc_auto->hw_has_adjustable_focus,
+                        sc_auto->hw_focal_length_mm,
+                        sc_man->hw_focal_length_mm,
+                        &roles);
+                    if (rrc == -1) {
+                        fprintf(stderr,
+                                "headless-camera-worker: cannot determine focus capability for auto stream %u.%u required for mixed per-stream focus\n",
+                                sc_auto->logical_id, sc_auto->physical_id);
+                        _exit(11);
+                    }
+                    if (rrc == -2) {
+                        fprintf(stderr,
+                                "headless-camera-worker: cannot resolve distinct Lyric lead/follower camera names for mixed per-stream focus (%u.%u focal=%.2fmm, %u.%u focal=%.2fmm)\n",
+                                sc_auto->logical_id, sc_auto->physical_id, (double)sc_auto->hw_focal_length_mm,
+                                sc_man->logical_id, sc_man->physical_id, (double)sc_man->hw_focal_length_mm);
+                        _exit(2);
+                    }
+                    if (roles) {
+                        __atomic_store_n(&g_multicam_roles, roles, __ATOMIC_RELEASE);
+                    }
+                }
+                sctx->use_phys_focus = 1;
+            }
+        }
+
         rc = create_sess(sctx->dev, &sctx->sess);
         if (rc != 0 || !sctx->sess) {
             fprintf(stderr, "headless-camera-worker: CreateCameraDeviceSession(%u) failed rc=%d\n",
@@ -2788,21 +3429,6 @@ int main(int argc, char **argv) {
             _exit(22);
         }
 
-        /* Initialize conservative hardware exposure/focus bounds and refine from camera characteristics. */
-        sctx->hw_min_iso = 50;
-        sctx->hw_max_iso = 10000;
-        sctx->hw_max_analog_iso = 700;
-        sctx->hw_min_exp_ns = 100000LL;
-        sctx->hw_max_exp_ns = 500000000LL;
-        sctx->hw_ev_min = -24;
-        sctx->hw_ev_max = 24;
-        sctx->hw_max_boost = 100;
-        sctx->hw_has_boost_range = 0;
-        sctx->hw_has_adjustable_focus = 0;
-        sctx->hw_max_diopters = 0.0f;
-        sctx->def_fps_range[0] = 15;
-        sctx->def_fps_range[1] = 30;
-        sctx->settings_epoch_fn = 1U;
         if (g_hal_md_raw) {
             cam_md_entry_t fe;
             const void *def_raw = g_hal_md_raw(sctx->initial_meta);
@@ -2811,44 +3437,48 @@ int main(int argc, char **argv) {
                 sctx->def_fps_range[0] = fe.data.i32[0];
                 sctx->def_fps_range[1] = fe.data.i32[1];
             }
-            int has_logical_stream = 0;
+        }
+
+        if (sctx->use_phys_focus) {
+            uint8_t af_off = 0; /* ANDROID_CONTROL_AF_MODE_OFF */
             for (int j = 0; j < sctx->n_streams; j++) {
-                if (!g_streams[sctx->stream_indices[j]].is_physical) {
-                    has_logical_stream = 1;
-                }
-            }
-            if (get_chars) {
-                void *cmeta = NULL;
-                if (get_chars(sctx->dev, &cmeta) == 0 && cmeta) {
-                    merge_session_hw_limits(sctx, g_hal_md_raw(cmeta), has_logical_stream || !get_pchars);
-                }
-            }
-            if (get_pchars) {
-                for (int j = 0; j < sctx->n_streams; j++) {
-                    stream_ctx_t *sc = &g_streams[sctx->stream_indices[j]];
-                    if (sc->is_physical) {
-                        void *pmeta = NULL;
-                        if (get_pchars(sctx->dev, sc->physical_id, &pmeta) == 0 && pmeta) {
-                            merge_session_hw_limits(sctx, g_hal_md_raw(pmeta), 1);
-                        }
+                stream_ctx_t *sc = &g_streams[sctx->stream_indices[j]];
+                if (sc->is_physical && sc->focus_mode == FOCUS_MODE_MANUAL) {
+                    void *pm = NULL;
+                    call_x8_2arg(g_hal_md_create, 16, 128, &pm);
+                    if (!pm) {
+                        fprintf(stderr, "headless-camera-worker: HalCameraMetadata::Create failed for camera %u.%u\n",
+                                sc->logical_id, sc->physical_id);
+                        _exit(22);
                     }
+                    float fd = sc->focus_distance;
+                    if (fd < 0.0f) fd = 0.0f;
+                    if (g_hal_md_set_f(pm, TAG_LENS_FOCUS_DISTANCE, &fd, 1) != 0 ||
+                        g_hal_md_set_u8(pm, TAG_CONTROL_AF_MODE, &af_off, 1) != 0) {
+                        fprintf(stderr, "headless-camera-worker: failed to set per-stream focus metadata on camera %u.%u\n",
+                                sc->logical_id, sc->physical_id);
+                        _exit(22);
+                    }
+                    sc->phys_focus_meta = pm;
                 }
             }
-        }
-        if (g_has_focus_distance && g_focus_distance > 0.0f) {
-            if (!sctx->hw_has_adjustable_focus) {
-                fprintf(stderr,
-                        "headless-camera-worker: cam=%u has only fixed-focus lens(es); cannot honor --focus-distance %.6f\n",
-                        sctx->logical_id, (double)g_focus_distance);
-                _exit(2);
+            fprintf(stderr, "headless-camera-worker: per-stream focus active on cam=%u", sctx->logical_id);
+            const multicam_roles_t *active_roles = __atomic_load_n(&g_multicam_roles, __ATOMIC_ACQUIRE);
+            if (active_roles) {
+                fprintf(stderr, " (lead=%s follower=%s)", active_roles->lead, active_roles->follower);
             }
-            if (g_focus_distance > sctx->hw_max_diopters) {
-                fprintf(stderr,
-                        "headless-camera-worker: --focus-distance %.6f exceeds cam=%u maximum %.6f diopters\n",
-                        (double)g_focus_distance, sctx->logical_id, (double)sctx->hw_max_diopters);
-                _exit(2);
+            for (int j = 0; j < sctx->n_streams; j++) {
+                stream_ctx_t *sc = &g_streams[sctx->stream_indices[j]];
+                if (sc->focus_mode == FOCUS_MODE_MANUAL) {
+                    fprintf(stderr, " %u.%u=%.6gD", sc->logical_id, sc->physical_id, (double)sc->focus_distance);
+                } else {
+                    fprintf(stderr, " %u.%u=auto", sc->logical_id, sc->physical_id);
+                }
             }
+            fprintf(stderr, "\n");
+            fflush(stderr);
         }
+
         if (g_night_mode == NIGHT_MODE_ON) {
             eff_night_limits_t lim;
             compute_effective_night_limits(sctx, &lim);
@@ -2865,7 +3495,7 @@ int main(int argc, char **argv) {
                 _exit(22);
             }
             sctx->night_exposure_e = init_e;
-        } else if (g_night_mode == NIGHT_MODE_AUTO || g_ev_comp != 0 || g_has_focus_distance) {
+        } else if (g_night_mode == NIGHT_MODE_AUTO || g_ev_comp != 0 || sctx->session_manual_focus) {
             if (apply_session_meta_controls(sctx, 0, 0, 0, 100) != 0) {
                 fprintf(stderr, "headless-camera-worker: failed to apply initial exposure/focus metadata on cam=%u\n",
                         sctx->logical_id);
@@ -2991,6 +3621,7 @@ int main(int argc, char **argv) {
         close(g_stdout_fd);
     }
     _exit(exit_code);
+    return exit_code;
 }
 
 __asm__(
