@@ -19,7 +19,7 @@ Google Tensor GS101 includes Samsung's **Exynos MFC v14** hardware video codec e
 
 ## Hardware Video Encoding (`mfc-encode`)
 
-Allocates zero-copy `V4L2_MEMORY_DMABUF` buffers from `/dev/dma_heap/system` (requires `sudo` because `/dev/dma_heap/system` is root-only by default), automatically enables frame rate control, GOP sizing, SPS/PPS prepending on H.264/HEVC IDR frames, and IVF framing for VP8/VP9.
+Allocates zero-copy `V4L2_MEMORY_DMABUF` buffers from `/dev/dma_heap/system` (requires `sudo` because `/dev/dma_heap/system` is root-only by default), automatically enables frame rate control (including Exynos MFC framerate CIDs when `VIDIOC_S_PARM` is unsupported), periodic closed-GOP IDR keyframes with repeated SPS/PPS (and HEVC VPS) headers on supported H.264/HEVC drivers (verified on GS101 Exynos MFC), and IVF framing for VP8/VP9.
 
 <Tabs>
   <TabItem label="Transcode File or RTSP">
@@ -65,7 +65,7 @@ Allocates zero-copy `V4L2_MEMORY_DMABUF` buffers from `/dev/dma_heap/system` (re
 | `--fps <FLOAT>` | Probed / `30.0` | Frame rate. |
 | `--duration <FLOAT>` | Full / `5.0` | Optional duration cap in seconds (`ffmpeg` / `--test-pattern` mode). |
 | `--bitrate <STR>` | `4000000` | Target bitrate in bps, or with `k`/`M` suffix (e.g. `2.5M`, `500k`). |
-| `--gop <INT>` | `60` | Keyframe interval (`>= 1`). |
+| `--gop <INT>` | `60` | Keyframe interval (`>= 1`; periodic IDR on supported H.264/HEVC drivers, keyframe interval on VP8/VP9). |
 | `--no-audio` | Off | Omit audio copy when muxing local container files. |
 | `--device` / `--dma-heap` | `/dev/video7` / `/dev/dma_heap/system` | V4L2 encoder node and DMA-BUF heap path. |
 | `--out-buffers` / `--cap-buffers` | `4` / `4` | V4L2 output and capture queue depths (`>= 1`). |

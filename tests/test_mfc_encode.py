@@ -56,9 +56,12 @@ class _FakeMfcDriver:
     def __init__(
         self,
         *,
+        driver_name: bytes = b"exynos-mfc",
+        card_name: bytes = b"s5p-mfc-enc",
         stride_pad: int = 32,
         pipeline_delay: int = 2,
         reject_ctrl_ids: set[int] | None = None,
+        s_parm_errno: int | None = None,
         stop_errno: int | None = None,
         eos_mode: str = "flag_last",  # "flag_last" | "empty_last" | "zero_bytes_no_last" | "epipe" | "no_eos"
         fail_alloc_on_call: int | None = None,
@@ -67,9 +70,12 @@ class _FakeMfcDriver:
         flag_error_on_cap_packet: int | None = None,
         pollerr_on_drain: bool = False,
     ) -> None:
+        self.driver_name = driver_name
+        self.card_name = card_name
         self.stride_pad = stride_pad
         self.pipeline_delay = pipeline_delay
         self.reject_ctrl_ids = set(reject_ctrl_ids or ())
+        self.s_parm_errno = s_parm_errno
         self.stop_errno = stop_errno
         self.eos_mode = eos_mode
         self.fail_alloc_on_call = fail_alloc_on_call
@@ -92,6 +98,7 @@ class _FakeMfcDriver:
 
         self.events: list[tuple[str, object]] = []
         self.ctrls_set: dict[int, int] = {}
+        self.ctrl_attempts: list[tuple[int, int]] = []
         self.out_fmt_set = False
         self.cap_fmt_set = False
         self.width = 0
@@ -176,8 +183,8 @@ class _FakeMfcDriver:
 
         if req == mfc.VIDIOC_QUERYCAP:
             assert isinstance(arg, mfc.V4L2Capability)
-            arg.driver = b"exynos-mfc"
-            arg.card = b"s5p-mfc-enc"
+            arg.driver = self.driver_name
+            arg.card = self.card_name
             self.events.append(("QUERYCAP", None))
             return 0
 
@@ -225,10 +232,13 @@ class _FakeMfcDriver:
                     (arg.parm.output.timeperframe.numerator, arg.parm.output.timeperframe.denominator),
                 )
             )
+            if self.s_parm_errno is not None:
+                raise OSError(self.s_parm_errno, "S_PARM unsupported")
             return 0
 
         if req == mfc.VIDIOC_S_CTRL:
             assert isinstance(arg, mfc.V4L2Control)
+            self.ctrl_attempts.append((int(arg.id), int(arg.value)))
             if arg.id in self.reject_ctrl_ids:
                 raise OSError(errno.EINVAL, f"unsupported control {arg.id:#x}")
             self.ctrls_set[int(arg.id)] = int(arg.value)
@@ -406,6 +416,22 @@ class TestAbiAndHelpers(unittest.TestCase):
         self.assertEqual(mfc.VIDIOC_S_PARM, _ioc(3, "V", 22, ctypes.sizeof(mfc.V4L2StreamParm)))
         self.assertEqual(mfc.VIDIOC_S_CTRL, _ioc(3, "V", 28, ctypes.sizeof(mfc.V4L2Control)))
         self.assertEqual(mfc.VIDIOC_ENCODER_CMD, _ioc(3, "V", 77, ctypes.sizeof(mfc.V4L2EncoderCmd)))
+
+        # Verify standard V4L2 and GS101 Exynos MFC encoder CID constants
+        self.assertEqual(mfc.V4L2_CID_MPEG_VIDEO_GOP_SIZE, 0x009909CB)
+        self.assertEqual(mfc.V4L2_CID_MPEG_VIDEO_GOP_CLOSURE, 0x009909CC)
+        self.assertEqual(mfc.V4L2_CID_MPEG_VIDEO_BITRATE, 0x009909CF)
+        self.assertEqual(mfc.V4L2_CID_MPEG_VIDEO_FRAME_RC_ENABLE, 0x009909D7)
+        self.assertEqual(mfc.V4L2_CID_MPEG_VIDEO_HEADER_MODE, 0x009909D8)
+        self.assertEqual(mfc.V4L2_CID_MPEG_VIDEO_PREPEND_SPSPPS_TO_IDR, 0x00990A84)
+        self.assertEqual(mfc.V4L2_CID_MPEG_MFC_H264_FPS, 0x00992015)
+        self.assertEqual(mfc.V4L2_CID_MPEG_MFC_H264_PREPEND_SPSPPS_TO_IDR, 0x0099202E)
+        self.assertEqual(mfc.V4L2_CID_MPEG_MFC_VP8_FPS, 0x0099203D)
+        self.assertEqual(mfc.V4L2_CID_MPEG_MFC_HEVC_FPS, 0x0099207A)
+        self.assertEqual(mfc.V4L2_CID_MPEG_MFC_HEVC_REFRESH_TYPE, 0x00992082)
+        self.assertEqual(mfc.V4L2_CID_MPEG_MFC_HEVC_REFRESH_PERIOD, 0x00992083)
+        self.assertEqual(mfc.V4L2_CID_MPEG_MFC_HEVC_PREPEND_SPSPPS_TO_IDR, 0x00992099)
+        self.assertEqual(mfc.V4L2_CID_MPEG_MFC_VP9_FPS, 0x009920A4)
 
     def test_fourcc_helpers(self) -> None:
         self.assertEqual(mfc.fourcc("NM12"), 0x32314D4E)
@@ -695,9 +721,16 @@ class TestMockedMfcEncodeLifecycle(unittest.TestCase):
         self.assertIn(("REQBUFS", ("OUT", mfc.V4L2_MEMORY_DMABUF, 4)), drv.events)
         self.assertIn(("REQBUFS", ("CAP", mfc.V4L2_MEMORY_DMABUF, 4)), drv.events)
 
-        # Controls: bitrate & prepend SPS/PPS set; rejected GOP logged warning and continued
+        # Controls: bitrate, closed GOP, joined headers & Exynos H.264 prepend SPS/PPS set;
+        # rejected GOP logged warning and continued
         self.assertEqual(drv.ctrls_set[mfc.V4L2_CID_MPEG_VIDEO_BITRATE], 2_000_000)
-        self.assertEqual(drv.ctrls_set[mfc.V4L2_CID_MPEG_VIDEO_PREPEND_SPSPPS_TO_IDR], 1)
+        self.assertEqual(drv.ctrls_set[mfc.V4L2_CID_MPEG_VIDEO_GOP_CLOSURE], 1)
+        self.assertEqual(
+            drv.ctrls_set[mfc.V4L2_CID_MPEG_VIDEO_HEADER_MODE],
+            mfc.V4L2_MPEG_VIDEO_HEADER_MODE_JOINED_WITH_1ST_FRAME,
+        )
+        self.assertEqual(drv.ctrls_set[mfc.V4L2_CID_MPEG_MFC_H264_PREPEND_SPSPPS_TO_IDR], 1)
+        self.assertNotIn(mfc.V4L2_CID_MPEG_VIDEO_PREPEND_SPSPPS_TO_IDR, drv.ctrls_set)
         self.assertIn("gop_size", stderr_buf.getvalue())
 
         # EOS stop issued and all 12/12 frames emitted (not 9/12 or 11/12!)
@@ -864,8 +897,12 @@ class TestMockedMfcEncodeLifecycle(unittest.TestCase):
         self.assertIn(("STREAMOFF", "CAP"), drv1.events)
         self.assertEqual(drv1.open_fds, set())
         self.assertTrue(all(mm.closed for mm in drv1.mmaps_by_fd.values()))
-        # VP8 must not request H.264/HEVC SPS/PPS prepend control
+        # VP8 must not request H.264/HEVC GOP_CLOSURE, header mode, or SPS/PPS prepend controls
+        self.assertNotIn(mfc.V4L2_CID_MPEG_VIDEO_GOP_CLOSURE, drv1.ctrls_set)
+        self.assertNotIn(mfc.V4L2_CID_MPEG_VIDEO_HEADER_MODE, drv1.ctrls_set)
         self.assertNotIn(mfc.V4L2_CID_MPEG_VIDEO_PREPEND_SPSPPS_TO_IDR, drv1.ctrls_set)
+        self.assertNotIn(mfc.V4L2_CID_MPEG_MFC_H264_PREPEND_SPSPPS_TO_IDR, drv1.ctrls_set)
+        self.assertNotIn(mfc.V4L2_CID_MPEG_MFC_HEVC_PREPEND_SPSPPS_TO_IDR, drv1.ctrls_set)
 
         # Case 2: Heap allocation fails partway through open() -> all prior fds & mmaps closed
         drv2 = _FakeMfcDriver(fail_alloc_on_call=4)
@@ -1135,6 +1172,307 @@ class TestMockedMfcEncodeLifecycle(unittest.TestCase):
             self.assertEqual(rc2, 1)
             self.assertIn("No space left on device", stderr2.getvalue())
             self.assertNotIn("done:", stderr2.getvalue())
+
+    def test_is_exynos_mfc_driver_detection(self) -> None:
+        self.assertTrue(mfc.is_exynos_mfc_driver("MFC", "encoder"))
+        self.assertTrue(mfc.is_exynos_mfc_driver("mfc", ""))
+        self.assertTrue(mfc.is_exynos_mfc_driver("exynos-mfc", "s5p-mfc-enc"))
+        self.assertTrue(mfc.is_exynos_mfc_driver("s5p-mfc", "s5p-mfc-enc"))
+        self.assertTrue(mfc.is_exynos_mfc_driver("exynos_mfc", "encoder"))
+        self.assertFalse(mfc.is_exynos_mfc_driver("vicodec", "vicodec"))
+        self.assertFalse(mfc.is_exynos_mfc_driver("bcm2835-codec", "bcm2835-codec-encode"))
+        self.assertFalse(mfc.is_exynos_mfc_driver("qcom-venus", "Qualcomm Venus"))
+        self.assertFalse(mfc.is_exynos_mfc_driver("custom-mfc-like", "generic"))
+        self.assertFalse(mfc.is_exynos_mfc_driver("", ""))
+
+    def test_exynos_mfc_h264_controls_order_and_s_parm_fps_fallback(self) -> None:
+        drv = _FakeMfcDriver(
+            driver_name=b"MFC",
+            card_name=b"encoder",
+            stride_pad=0,
+            pipeline_delay=0,
+            s_parm_errno=errno.ENOTTY,
+            reject_ctrl_ids={mfc.V4L2_CID_MPEG_VIDEO_PREPEND_SPSPPS_TO_IDR},
+        )
+        stderr_buf = io.StringIO()
+        with self._run_with_driver(drv), contextlib.redirect_stderr(stderr_buf):
+            with mfc.ExynosMfcEncoder(64, 32, "h264", bitrate=2_000_000, gop=30, fps=15.0):
+                pass
+
+        self.assertEqual(stderr_buf.getvalue(), "")
+        self.assertEqual(
+            drv.ctrl_attempts,
+            [
+                (mfc.V4L2_CID_MPEG_VIDEO_FRAME_RC_ENABLE, 1),
+                (mfc.V4L2_CID_MPEG_VIDEO_BITRATE, 2_000_000),
+                (mfc.V4L2_CID_MPEG_MFC_H264_FPS, 15),
+                (mfc.V4L2_CID_MPEG_VIDEO_GOP_SIZE, 30),
+                (mfc.V4L2_CID_MPEG_VIDEO_GOP_CLOSURE, 1),
+                (mfc.V4L2_CID_MPEG_VIDEO_HEADER_MODE, mfc.V4L2_MPEG_VIDEO_HEADER_MODE_JOINED_WITH_1ST_FRAME),
+                (mfc.V4L2_CID_MPEG_MFC_H264_PREPEND_SPSPPS_TO_IDR, 1),
+            ],
+        )
+        # Mainline prepend CID and QoS operating_framerate (0x0099202D) must not be attempted
+        attempted_ids = [cid for cid, _ in drv.ctrl_attempts]
+        self.assertNotIn(0x0099202D, attempted_ids)
+        self.assertNotIn(mfc.V4L2_CID_MPEG_VIDEO_PREPEND_SPSPPS_TO_IDR, attempted_ids)
+        self.assertNotIn(mfc.V4L2_CID_MPEG_MFC_HEVC_REFRESH_TYPE, attempted_ids)
+        # All S_CTRL calls must precede REQBUFS
+        last_ctrl_idx = max(i for i, ev in enumerate(drv.events) if ev[0] == "S_CTRL")
+        first_reqbufs_idx = min(i for i, ev in enumerate(drv.events) if ev[0] == "REQBUFS")
+        self.assertLess(last_ctrl_idx, first_reqbufs_idx)
+
+    def test_exynos_mfc_hevc_controls_periodic_idr_prepend_and_fps(self) -> None:
+        drv = _FakeMfcDriver(
+            driver_name=b"MFC",
+            card_name=b"encoder",
+            stride_pad=0,
+            pipeline_delay=0,
+            s_parm_errno=errno.ENOTTY,
+            reject_ctrl_ids={mfc.V4L2_CID_MPEG_VIDEO_PREPEND_SPSPPS_TO_IDR},
+        )
+        stderr_buf = io.StringIO()
+        with self._run_with_driver(drv), contextlib.redirect_stderr(stderr_buf):
+            with mfc.ExynosMfcEncoder(64, 32, "hevc", bitrate=4_000_000, gop=15, fps=29.97):
+                pass
+
+        self.assertEqual(stderr_buf.getvalue(), "")
+        # GOP_CLOSURE must NOT be written for HEVC (on GS101 MFC it aliases codec.hevc.rc_b_frame_qp_max)
+        self.assertEqual(
+            drv.ctrl_attempts,
+            [
+                (mfc.V4L2_CID_MPEG_VIDEO_FRAME_RC_ENABLE, 1),
+                (mfc.V4L2_CID_MPEG_VIDEO_BITRATE, 4_000_000),
+                (mfc.V4L2_CID_MPEG_MFC_HEVC_FPS, 30),
+                (mfc.V4L2_CID_MPEG_VIDEO_GOP_SIZE, 15),
+                (mfc.V4L2_CID_MPEG_MFC_HEVC_REFRESH_TYPE, mfc.MFC_HEVC_REFRESH_TYPE_IDR),
+                (mfc.V4L2_CID_MPEG_MFC_HEVC_REFRESH_PERIOD, 0),
+                (mfc.V4L2_CID_MPEG_VIDEO_HEADER_MODE, mfc.V4L2_MPEG_VIDEO_HEADER_MODE_JOINED_WITH_1ST_FRAME),
+                (mfc.V4L2_CID_MPEG_MFC_HEVC_PREPEND_SPSPPS_TO_IDR, 1),
+            ],
+        )
+        self.assertNotIn(mfc.V4L2_CID_MPEG_VIDEO_GOP_CLOSURE, [cid for cid, _ in drv.ctrl_attempts])
+
+    def test_exynos_mfc_vp8_and_vp9_codec_gating_and_fps_fallback(self) -> None:
+        for codec, expected_fps_cid in (
+            ("vp8", mfc.V4L2_CID_MPEG_MFC_VP8_FPS),
+            ("vp9", mfc.V4L2_CID_MPEG_MFC_VP9_FPS),
+        ):
+            with self.subTest(codec=codec):
+                drv = _FakeMfcDriver(
+                    driver_name=b"MFC",
+                    card_name=b"encoder",
+                    stride_pad=0,
+                    pipeline_delay=0,
+                    s_parm_errno=errno.ENOTTY,
+                )
+                stderr_buf = io.StringIO()
+                with self._run_with_driver(drv), contextlib.redirect_stderr(stderr_buf):
+                    with mfc.ExynosMfcEncoder(64, 32, codec, bitrate=1_500_000, gop=20, fps=24.0):
+                        pass
+
+                self.assertEqual(stderr_buf.getvalue(), "")
+                # GOP_CLOSURE must NOT be written for VP8/VP9 (on GS101 MFC it aliases filter_level / golden_frame_refresh_period)
+                self.assertEqual(
+                    drv.ctrl_attempts,
+                    [
+                        (mfc.V4L2_CID_MPEG_VIDEO_FRAME_RC_ENABLE, 1),
+                        (mfc.V4L2_CID_MPEG_VIDEO_BITRATE, 1_500_000),
+                        (expected_fps_cid, 24),
+                        (mfc.V4L2_CID_MPEG_VIDEO_GOP_SIZE, 20),
+                    ],
+                )
+
+    def test_prepend_fallback_to_mainline_and_non_mfc_driver_isolation(self) -> None:
+        # Case 1: Mainline s5p-mfc accepts S_PARM and rejects downstream custom CIDs ->
+        # best-effort fallback to mainline PREPEND_SPSPPS_TO_IDR (which mainline s5p-mfc
+        # wires for HEVC, and other V4L2 drivers may support for H.264) and skips custom FPS CIDs.
+        for codec, custom_prepend_cid in (
+            ("h264", mfc.V4L2_CID_MPEG_MFC_H264_PREPEND_SPSPPS_TO_IDR),
+            ("hevc", mfc.V4L2_CID_MPEG_MFC_HEVC_PREPEND_SPSPPS_TO_IDR),
+        ):
+            with self.subTest(case="mainline_mfc_fallback", codec=codec):
+                drv = _FakeMfcDriver(
+                    driver_name=b"s5p-mfc",
+                    card_name=b"s5p-mfc-enc",
+                    stride_pad=0,
+                    pipeline_delay=0,
+                    s_parm_errno=None,
+                    reject_ctrl_ids={
+                        custom_prepend_cid,
+                        mfc.V4L2_CID_MPEG_MFC_HEVC_REFRESH_TYPE,
+                        mfc.V4L2_CID_MPEG_MFC_HEVC_REFRESH_PERIOD,
+                    },
+                )
+                stderr_buf = io.StringIO()
+                with self._run_with_driver(drv), contextlib.redirect_stderr(stderr_buf):
+                    with mfc.ExynosMfcEncoder(64, 32, codec, bitrate=2_000_000, gop=30, fps=30.0):
+                        pass
+
+                self.assertEqual(stderr_buf.getvalue(), "")
+                attempted_ids = [cid for cid, _ in drv.ctrl_attempts]
+                self.assertNotIn(mfc.V4L2_CID_MPEG_MFC_H264_FPS, attempted_ids)
+                self.assertNotIn(mfc.V4L2_CID_MPEG_MFC_HEVC_FPS, attempted_ids)
+                self.assertLess(
+                    attempted_ids.index(custom_prepend_cid),
+                    attempted_ids.index(mfc.V4L2_CID_MPEG_VIDEO_PREPEND_SPSPPS_TO_IDR),
+                )
+                self.assertEqual(drv.ctrls_set[mfc.V4L2_CID_MPEG_VIDEO_PREPEND_SPSPPS_TO_IDR], 1)
+
+        # Case 2: Both custom and mainline prepend CIDs rejected -> non-fatal, no stderr warning,
+        # verbose mode logs each rejected CID in its own entry.
+        for codec, custom_prepend_cid, custom_prepend_name in (
+            ("h264", mfc.V4L2_CID_MPEG_MFC_H264_PREPEND_SPSPPS_TO_IDR, "mfc_h264_prepend_spspps_to_idr"),
+            ("hevc", mfc.V4L2_CID_MPEG_MFC_HEVC_PREPEND_SPSPPS_TO_IDR, "mfc_hevc_prepend_spspps_to_idr"),
+        ):
+            with self.subTest(case="both_prepend_rejected", codec=codec):
+                drv = _FakeMfcDriver(
+                    driver_name=b"MFC",
+                    card_name=b"encoder",
+                    stride_pad=0,
+                    pipeline_delay=0,
+                    s_parm_errno=errno.ENOTTY,
+                    reject_ctrl_ids={
+                        custom_prepend_cid,
+                        mfc.V4L2_CID_MPEG_VIDEO_PREPEND_SPSPPS_TO_IDR,
+                    },
+                )
+                stderr_quiet = io.StringIO()
+                with self._run_with_driver(drv), contextlib.redirect_stderr(stderr_quiet):
+                    with mfc.ExynosMfcEncoder(64, 32, codec, bitrate=2_000_000, gop=30, fps=15.0):
+                        pass
+                self.assertEqual(stderr_quiet.getvalue(), "")
+                attempted_ids = [cid for cid, _ in drv.ctrl_attempts]
+                self.assertIn(custom_prepend_cid, attempted_ids)
+                self.assertIn(mfc.V4L2_CID_MPEG_VIDEO_PREPEND_SPSPPS_TO_IDR, attempted_ids)
+                self.assertNotIn(custom_prepend_cid, drv.ctrls_set)
+                self.assertNotIn(mfc.V4L2_CID_MPEG_VIDEO_PREPEND_SPSPPS_TO_IDR, drv.ctrls_set)
+
+                drv_v = _FakeMfcDriver(
+                    driver_name=b"MFC",
+                    card_name=b"encoder",
+                    stride_pad=0,
+                    pipeline_delay=0,
+                    s_parm_errno=errno.ENOTTY,
+                    reject_ctrl_ids={
+                        custom_prepend_cid,
+                        mfc.V4L2_CID_MPEG_VIDEO_PREPEND_SPSPPS_TO_IDR,
+                    },
+                )
+                stderr_verbose = io.StringIO()
+                with self._run_with_driver(drv_v), contextlib.redirect_stderr(stderr_verbose):
+                    with mfc.ExynosMfcEncoder(64, 32, codec, bitrate=2_000_000, gop=30, fps=15.0, verbose=True):
+                        pass
+                verbose_lines = stderr_verbose.getvalue().splitlines()
+                self.assertTrue(
+                    any(
+                        ln.startswith(f"[mfc-encode] optional control {custom_prepend_name} ({custom_prepend_cid:#x}=1)")
+                        for ln in verbose_lines
+                    ),
+                    verbose_lines,
+                )
+                self.assertTrue(
+                    any(
+                        ln.startswith(
+                            f"[mfc-encode] optional control prepend_spspps_to_idr "
+                            f"({mfc.V4L2_CID_MPEG_VIDEO_PREPEND_SPSPPS_TO_IDR:#x}=1)"
+                        )
+                        for ln in verbose_lines
+                    ),
+                    verbose_lines,
+                )
+
+        # Case 3: Non-Exynos V4L2 encoder (even when S_PARM fails) must NEVER touch Exynos 0x009920xx CIDs.
+        for codec in ("h264", "hevc", "vp8", "vp9"):
+            with self.subTest(case="non_mfc_driver", codec=codec):
+                drv = _FakeMfcDriver(
+                    driver_name=b"vicodec",
+                    card_name=b"vicodec",
+                    stride_pad=0,
+                    pipeline_delay=0,
+                    s_parm_errno=errno.ENOTTY,
+                )
+                stderr_buf = io.StringIO()
+                with self._run_with_driver(drv), contextlib.redirect_stderr(stderr_buf):
+                    with mfc.ExynosMfcEncoder(64, 32, codec, bitrate=2_000_000, gop=30, fps=15.0):
+                        pass
+
+                self.assertEqual(stderr_buf.getvalue(), "")
+                attempted_ids = [cid for cid, _ in drv.ctrl_attempts]
+                exynos_attempts = [cid for cid in attempted_ids if 0x00992000 <= cid < 0x00993000]
+                self.assertEqual(exynos_attempts, [])
+                if codec == "h264":
+                    self.assertEqual(drv.ctrls_set[mfc.V4L2_CID_MPEG_VIDEO_GOP_CLOSURE], 1)
+                else:
+                    self.assertNotIn(mfc.V4L2_CID_MPEG_VIDEO_GOP_CLOSURE, attempted_ids)
+                if codec in ("h264", "hevc"):
+                    self.assertEqual(drv.ctrls_set[mfc.V4L2_CID_MPEG_VIDEO_HEADER_MODE], 1)
+                    self.assertEqual(drv.ctrls_set[mfc.V4L2_CID_MPEG_VIDEO_PREPEND_SPSPPS_TO_IDR], 1)
+                else:
+                    self.assertNotIn(mfc.V4L2_CID_MPEG_VIDEO_HEADER_MODE, attempted_ids)
+                    self.assertNotIn(mfc.V4L2_CID_MPEG_VIDEO_PREPEND_SPSPPS_TO_IDR, attempted_ids)
+
+    def test_fps_clamping_timeperframe_bounds_and_nonfinite_rejection(self) -> None:
+        # Low sub-1 fps: S_PARM must never produce a 0 denominator (e.g. 0.00004 -> 25000/1)
+        self.assertEqual(mfc.fps_to_timeperframe(0.00004), (25_000, 1))
+        self.assertEqual(mfc.fps_to_timeperframe(0.5), (2, 1))
+        self.assertEqual(mfc.fps_to_timeperframe(30000 / 1001), (1001, 30000))
+        self.assertEqual(mfc.fps_to_timeperframe(float(mfc.UINT32_MAX)), (1, mfc.UINT32_MAX))
+        self.assertEqual(mfc.fps_to_timeperframe(mfc.UINT32_MAX - 0.5), (1, mfc.UINT32_MAX - 1))
+        self.assertEqual(mfc.fps_to_timeperframe(1.0 / mfc.UINT32_MAX), (mfc.UINT32_MAX, 1))
+
+        drv_tiny = _FakeMfcDriver(driver_name=b"MFC", card_name=b"encoder", s_parm_errno=errno.ENOTTY)
+        with self._run_with_driver(drv_tiny):
+            with mfc.ExynosMfcEncoder(64, 32, "h264", fps=0.00004):
+                pass
+        s_parm_ev = [ev[1] for ev in drv_tiny.events if ev[0] == "S_PARM"][0]
+        self.assertEqual(s_parm_ev, (25_000, 1))
+        self.assertEqual(drv_tiny.ctrls_set[mfc.V4L2_CID_MPEG_MFC_H264_FPS], 1)
+
+        # Sub-1 fps clamps integer codec fps to >= 1 without setting QoS operating_framerate
+        drv_low = _FakeMfcDriver(driver_name=b"MFC", card_name=b"encoder", s_parm_errno=errno.ENOTTY)
+        with self._run_with_driver(drv_low):
+            with mfc.ExynosMfcEncoder(64, 32, "h264", fps=0.5):
+                pass
+        self.assertEqual(drv_low.ctrls_set[mfc.V4L2_CID_MPEG_MFC_H264_FPS], 1)
+        self.assertNotIn(0x0099202D, drv_low.ctrls_set)
+
+        # High fps clamps all Exynos codec FPS CIDs to <= 10000 so `10000 / rc_framerate >= 1`
+        for codec, fps_cid in (
+            ("h264", mfc.V4L2_CID_MPEG_MFC_H264_FPS),
+            ("hevc", mfc.V4L2_CID_MPEG_MFC_HEVC_FPS),
+            ("vp8", mfc.V4L2_CID_MPEG_MFC_VP8_FPS),
+            ("vp9", mfc.V4L2_CID_MPEG_MFC_VP9_FPS),
+        ):
+            with self.subTest(high_fps_codec=codec):
+                drv_hi = _FakeMfcDriver(driver_name=b"MFC", card_name=b"encoder", s_parm_errno=errno.ENOTTY)
+                with self._run_with_driver(drv_hi):
+                    with mfc.ExynosMfcEncoder(64, 32, codec, fps=100_000_000.0):
+                        pass
+                self.assertEqual(drv_hi.ctrls_set[fps_cid], mfc.MFC_MAX_RC_FPS)
+                self.assertNotIn(0x0099202D, drv_hi.ctrls_set)
+
+        # Out-of-uint32-range and non-finite fps rejected everywhere (no uint32 wrap or OverflowError)
+        parser = mfc.build_arg_parser()
+        for bad_fps in (
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+            0.0,
+            -1.0,
+            1e-12,
+            float(mfc.UINT32_MAX + 1),
+            1e308,
+        ):
+            with self.subTest(bad_fps=bad_fps):
+                with self.assertRaises(ValueError):
+                    mfc.fps_to_timeperframe(bad_fps)
+                with self.assertRaises(ValueError):
+                    mfc.ExynosMfcEncoder(64, 32, "h264", fps=bad_fps)
+                ns = parser.parse_args(["--test-pattern", "-o", "out.mp4"])
+                ns.fps = bad_fps
+                with self.assertRaises(ValueError):
+                    mfc.validate_args(ns)
 
 
 if __name__ == "__main__":
