@@ -3,8 +3,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import importlib.machinery
 import importlib.util
+import io
 import os
 import pathlib
 import shutil
@@ -778,6 +780,121 @@ class TestWorkerCommandBuilder(unittest.TestCase):
             # Once wrapper returns, lock must be released
             fd = cam._acquire_file_lock_nb(isp_lock, label="isp")
             os.close(fd)
+
+    def test_worker_preflight_warns_on_stderr_for_high_pid_max_and_low_max_map_count(self) -> None:
+        bio = cam._load_bionic_helper()
+        self.assertIsNotNone(bio)
+        assert bio is not None
+
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            ps = root / "proc_sys"
+            (ps / "kernel").mkdir(parents=True)
+            (ps / "vm").mkdir(parents=True)
+            (ps / "kernel" / "pid_max").write_text("4194304\n", encoding="utf-8")
+            (ps / "vm" / "max_map_count").write_text("65530\n", encoding="utf-8")
+
+            rt = root / "rt"
+            lib = root / "lib"
+
+            # 1. cmd_stream: warns on stderr before execvpe, leaves NV12 stdout untouched
+            stream_args = cam.build_parser().parse_args(
+                ["--runtime-dir", str(rt), "--lib-dir", str(lib), "stream", "--camera", "0.3"]
+            )
+            buf_out = io.StringIO()
+            buf_err = io.StringIO()
+            with (
+                mock.patch.object(bio, "DEFAULT_PROC_SYS_ROOT", ps),
+                mock.patch.object(bio.os, "getpid", return_value=2345),
+                mock.patch.object(cam, "_require_root"),
+                mock.patch.object(cam, "_acquire_camera_locks", return_value=[]),
+                mock.patch.object(cam, "_release_lock_fds"),
+                mock.patch.object(cam, "_verify_runtime_and_assets", return_value=(rt, lib)),
+                mock.patch.object(cam, "build_worker_command", return_value=(["true"], {})),
+                mock.patch.object(cam.os, "execvpe") as exec_mock,
+                contextlib.redirect_stdout(buf_out),
+                contextlib.redirect_stderr(buf_err),
+            ):
+                rc = cam.cmd_stream(stream_args)
+            self.assertEqual(rc, 0)
+            exec_mock.assert_called_once()
+            self.assertEqual(buf_out.getvalue(), "")
+            self.assertIn("[camera-ctl] WARNING:", buf_err.getvalue())
+            self.assertIn("malitl_%d_%p", buf_err.getvalue())
+            self.assertIn("kernel.pid_max = 32768", buf_err.getvalue())
+            self.assertIn("vm.max_map_count=65530", buf_err.getvalue())
+
+            # 2. cmd_snapshot: warns non-fatally on stderr and still writes .nv12 frame
+            snap_out = root / "snap.nv12"
+            snap_args = cam.build_parser().parse_args(
+                [
+                    "--runtime-dir", str(rt),
+                    "--lib-dir", str(lib),
+                    "snapshot",
+                    "-o", str(snap_out),
+                    "--width", "4",
+                    "--height", "4",
+                ]
+            )
+            frame_bytes = b"\x80" * (4 * 4 * 3 // 2)
+            buf_snap_out = io.StringIO()
+            buf_snap_err = io.StringIO()
+            with (
+                mock.patch.object(bio, "DEFAULT_PROC_SYS_ROOT", ps),
+                mock.patch.object(bio.os, "getpid", return_value=2345),
+                mock.patch.object(cam, "_require_root"),
+                mock.patch.object(cam, "_camera_hw_lock", side_effect=lambda *_a, **_kw: contextlib.nullcontext()),
+                mock.patch.object(cam, "_verify_runtime_and_assets", return_value=(rt, lib)),
+                mock.patch.object(cam, "build_worker_command", return_value=(["true"], {})),
+                mock.patch.object(
+                    cam.subprocess,
+                    "run",
+                    return_value=subprocess.CompletedProcess(["true"], 0, stdout=frame_bytes, stderr=b""),
+                ),
+                contextlib.redirect_stdout(buf_snap_out),
+                contextlib.redirect_stderr(buf_snap_err),
+            ):
+                rc_snap = cam.cmd_snapshot(snap_args)
+            self.assertEqual(rc_snap, 0)
+            self.assertEqual(snap_out.read_bytes(), frame_bytes)
+            self.assertIn("[camera-ctl] WARNING:", buf_snap_err.getvalue())
+            self.assertIn("kernel.pid_max = 32768", buf_snap_err.getvalue())
+
+            # 3. Safe Android-compatible sysctls + 5-digit PID -> zero warnings on stderr
+            (ps / "kernel" / "pid_max").write_text("32768\n", encoding="utf-8")
+            (ps / "vm" / "max_map_count").write_text("1048576\n", encoding="utf-8")
+            buf_ok_err = io.StringIO()
+            with (
+                mock.patch.object(bio, "DEFAULT_PROC_SYS_ROOT", ps),
+                mock.patch.object(bio.os, "getpid", return_value=2345),
+                mock.patch.object(cam, "_require_root"),
+                mock.patch.object(cam, "_acquire_camera_locks", return_value=[]),
+                mock.patch.object(cam, "_release_lock_fds"),
+                mock.patch.object(cam, "_verify_runtime_and_assets", return_value=(rt, lib)),
+                mock.patch.object(cam, "build_worker_command", return_value=(["true"], {})),
+                mock.patch.object(cam.os, "execvpe"),
+                contextlib.redirect_stderr(buf_ok_err),
+            ):
+                rc_ok = cam.cmd_stream(stream_args)
+            self.assertEqual(rc_ok, 0)
+            self.assertEqual(buf_ok_err.getvalue(), "")
+
+            # 4. Partial-upgrade compatibility: older headless_bionic lacking warn_android_compat_sysctls
+            #    or a failing helper load must NOT block camera worker launch.
+            with (
+                mock.patch.object(cam, "_load_bionic_helper", return_value=object()),
+                mock.patch.object(cam, "_require_root"),
+                mock.patch.object(cam, "_acquire_camera_locks", return_value=[]),
+                mock.patch.object(cam, "_release_lock_fds"),
+                mock.patch.object(cam, "_verify_runtime_and_assets", return_value=(rt, lib)),
+                mock.patch.object(cam, "build_worker_command", return_value=(["true"], {})),
+                mock.patch.object(cam.os, "execvpe") as exec_legacy,
+            ):
+                self.assertEqual(cam.cmd_stream(stream_args), 0)
+            exec_legacy.assert_called_once()
+
+            with mock.patch.object(cam, "_load_bionic_helper", side_effect=ImportError("broken helper")):
+                self.assertEqual(cam._warn_android_compat_sysctls(), [])
 
 
 if __name__ == "__main__":

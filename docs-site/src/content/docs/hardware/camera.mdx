@@ -167,3 +167,11 @@ os.close(r1)
 | `snapshot` | `-o/--output <PATH>` *(required)*, `--camera 0`, `--width 1280`, `--height 720`, `--warmup <auto\|0..240>`, `--quality 3` (`2..31`), `--skip-cat-types 11`, exposure & focus flags, `--verbose` |
 | `stream` | `--camera 0`, `--width 1280`, `--height 720`, `--fps 15` (`1..60`), `--warmup 15`, `--frames 0`, `--skip-cat-types 11`, exposure & focus flags, `--verbose` |
 | `stream-multi` | `--stream SPEC:FD` *(required, 1–2 repeatable)*, `--width 1280`, `--height 720`, `--fps 15`, `--warmup 15`, `--frames 0`, `--skip-cat-types 11`, exposure & focus flags, `--verbose` |
+
+## Troubleshooting Android/Mali Compatibility Sysctls
+
+<Aside type="note" title="Required kernel sysctls for long-running camera streams">
+  Google's Camera HAL relies on Mali OpenCL (`HdrnetV2Node`, which calls ARM `libGLES_mali.so` and fails with `CL_OUT_OF_HOST_MEMORY` once process PIDs exceed 5 digits / `99999`), and on devices whose extracted Bionic runtime comes from GrapheneOS (`hardened_malloc`, as opposed to stock AOSP's Scudo allocator) it also allocates tens of thousands of `PROT_NONE` guard VMAs over hours of continuous streaming.
+
+  `headless-phone` ships `kernel.pid_max = 32768` and `vm.max_map_count = 1048576` in `/etc/sysctl.d/90-headless-phone.conf` (see [System Services & Customization](/operations/system-services/#kernel-sysctls--android-compatibility)). Before launching the camera worker, `camera-ctl` checks `/proc/sys/kernel/pid_max`, the current PID, and `/proc/sys/vm/max_map_count` and prints a non-fatal warning to `stderr` if either value is unsafe. On older installs, after running `os-upgrade`, check whether `/etc/sysctl.d/90-headless-phone.conf.headless-new` was staged alongside the active config (`sysctl --system` ignores `.headless-new` files); merge `kernel.pid_max = 32768` and `vm.max_map_count = 1048576` into `/etc/sysctl.d/90-headless-phone.conf`, then apply immediately with `sudo /usr/sbin/sysctl --system`.
+</Aside>

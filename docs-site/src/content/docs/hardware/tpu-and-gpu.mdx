@@ -139,3 +139,9 @@ Top-level options (must precede subcommand): `--runtime-dir /run/headless-bionic
 | `info` | *(none)* | OpenCL 3.0 platform/device specs + sysfs frequency/utilization. |
 | `bench` | `--elements 1048576` (`1..67108864`), `--iters 20` (`1..10000`) | Exits `0` iff `saxpy_verify_errors == 0`. |
 | `run` | `<kernel_file> --kernel <NAME> [--size 1024] [--input <PATH>] [--output <PATH>]` | `--size` up to `67108864` `float32` elements. |
+
+<Aside type="note" title="Mali OpenCL PID limit (CL_OUT_OF_HOST_MEMORY) & Bionic VMA headroom">
+  ARM's proprietary `/vendor/lib64/egl/libGLES_mali.so` formats its sync timeline name into a 32-byte buffer (`snprintf(buf, 32, "malitl_%d_%p", getpid(), ctx)`). With ARM64 TBI-tagged heap pointers, any PID above `99999` overflows the 31-character limit and causes OpenCL initialization to fail with `CL_OUT_OF_HOST_MEMORY` (`-6`).
+
+  `headless-phone` sets `kernel.pid_max = 32768` (matching stock Android) and `vm.max_map_count = 1048576` (matching GrapheneOS VMA headroom for `hardened_malloc` Bionic runtimes) in `/etc/sysctl.d/90-headless-phone.conf`. `gpu-ctl` emits a non-fatal warning on `stderr` (never polluting `--json` `stdout`) before launching the worker if `kernel.pid_max > 99999`, the current PID exceeds `99999`, or `vm.max_map_count < 262144`. Apply immediately with `sudo /usr/sbin/sysctl --system`.
+</Aside>

@@ -318,6 +318,7 @@ def build_system_bundle(
         output_manifest.parent.mkdir(parents=True, exist_ok=True)
         installed_manifest = dict(manifest)
         installed_manifest.pop("payload_prefix", None)
+        installed_manifest["pending_sysctl_reload"] = False
         output_manifest.write_text(
             json.dumps(installed_manifest, indent=2, sort_keys=False) + "\n",
             encoding="utf-8",

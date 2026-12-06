@@ -5588,6 +5588,399 @@ class TestHeadlessUpdateSystemOverlay(unittest.TestCase):
             self.assertIn(["systemctl", "disable", "headless-charge-limit.service"], h_ed.commands)
             self.assertFalse((wants_ed / "headless-charge-limit.service").is_symlink())
 
+    def test_android_compat_sysctl_overlay_ci_and_pre_manifest_upgrade(self) -> None:
+        sysctl_file = REPO_ROOT / "rootfs" / "overlay" / "etc" / "sysctl.d" / "90-headless-phone.conf"
+        raw = sysctl_file.read_bytes()
+        self.assertNotIn(b"\r\n", raw, "CRLF detected in 90-headless-phone.conf")
+        lines = raw.decode("utf-8").splitlines()
+        self.assertIn("net.ipv4.ping_group_range = 0 2147483647", lines)
+        self.assertIn("kernel.pid_max = 32768", lines)
+        self.assertIn("vm.max_map_count = 1048576", lines)
+
+        ci_txt = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        self.assertIn("payload/etc/sysctl.d/90-headless-phone.conf", ci_txt)
+        self.assertIn("net.ipv4.ping_group_range = 0 2147483647", ci_txt)
+        self.assertIn("kernel.pid_max = 32768", ci_txt)
+        self.assertIn("vm.max_map_count = 1048576", ci_txt)
+
+        old_stock_sysctl = (
+            b"# Allow unprivileged users (e.g. pixel) and rootless containers to open ICMP\n"
+            b"# echo sockets via ping without needing SUID root or CAP_NET_RAW file xattrs.\n"
+            b"net.ipv4.ping_group_range = 0 2147483647\n"
+        )
+        self.assertIn(
+            hashlib.sha256(old_stock_sysctl).hexdigest(),
+            hupd.KNOWN_STOCK_PRE_MANIFEST_SHA256["/etc/sysctl.d/90-headless-phone.conf"],
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            tar_new = make_system_bundle_tar(
+                base / "sysctl-bundle",
+                version="v0.4.0",
+                files={"/etc/sysctl.d/90-headless-phone.conf": (raw, "0644")},
+            )
+
+            # Pre-manifest stock file upgrades in-place without writing .headless-new
+            h_stock = FakeDeviceHarness(base / "stock")
+            dst_stock = h_stock.root / "etc" / "sysctl.d" / "90-headless-phone.conf"
+            dst_stock.parent.mkdir(parents=True, exist_ok=True)
+            dst_stock.write_bytes(old_stock_sysctl)
+            with tempfile.TemporaryDirectory() as s1, contextlib.redirect_stdout(io.StringIO()):
+                hupd.extract_tar_zst(tar_new, pathlib.Path(s1), ctx=h_stock.ctx)
+                b1 = hupd.validate_system_bundle_dir(pathlib.Path(s1), installed_device="raven", ctx=h_stock.ctx)
+                res_stock = hupd.apply_system_bundle(h_stock.ctx, b1)
+            self.assertEqual(res_stock["conffile_new_files"], [])
+            self.assertEqual(dst_stock.read_bytes(), raw)
+            # Non-root staging harness MUST NOT execute host sysctl
+            self.assertFalse(res_stock["sysctl_reloaded"])
+            self.assertFalse(any("sysctl" in (c[0] if c else "") for c in h_stock.commands))
+
+            # Pre-manifest user-edited file is preserved untouched and writes .headless-new
+            h_cust = FakeDeviceHarness(base / "cust")
+            dst_cust = h_cust.root / "etc" / "sysctl.d" / "90-headless-phone.conf"
+            dst_cust.parent.mkdir(parents=True, exist_ok=True)
+            custom_bytes = old_stock_sysctl + b"# local edit\n"
+            dst_cust.write_bytes(custom_bytes)
+            with tempfile.TemporaryDirectory() as s2, contextlib.redirect_stderr(io.StringIO()):
+                hupd.extract_tar_zst(tar_new, pathlib.Path(s2), ctx=h_cust.ctx)
+                b2 = hupd.validate_system_bundle_dir(pathlib.Path(s2), installed_device="raven", ctx=h_cust.ctx)
+                res_cust = hupd.apply_system_bundle(h_cust.ctx, b2)
+            self.assertEqual(dst_cust.read_bytes(), custom_bytes)
+            self.assertEqual(res_cust["conffile_new_files"], ["/etc/sysctl.d/90-headless-phone.conf.headless-new"])
+            self.assertFalse(res_cust["sysctl_reloaded"])
+
+            # Manifest-backed device where an admin restored the legacy 3-line file beside a
+            # staged .headless-new sidecar MUST keep the active file untouched (never clobbering
+            # a deliberate local revert); --overwrite-configs explicitly adopts the staged defaults.
+            h_rev = FakeDeviceHarness(base / "preserve-revert-with-sidecar")
+            dst_rev = h_rev.root / "etc" / "sysctl.d" / "90-headless-phone.conf"
+            sc_rev = h_rev.root / "etc" / "sysctl.d" / "90-headless-phone.conf.headless-new"
+            dst_rev.parent.mkdir(parents=True, exist_ok=True)
+            dst_rev.write_bytes(old_stock_sysctl)
+            sc_rev.write_bytes(raw)
+            (h_rev.state / "installed-system-manifest.json").write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "device": "raven",
+                        "version": "v0.4.0",
+                        "git_sha": "abcdef123456",
+                        "built_at": "2026-12-05T04:00:00Z",
+                        "installed_at": "2026-12-06T00:00:00Z",
+                        "files": [
+                            {
+                                "path": "/etc/sysctl.d/90-headless-phone.conf",
+                                "type": "file",
+                                "mode": "0644",
+                                "sha256": hashlib.sha256(raw).hexdigest(),
+                                "size": len(raw),
+                                "conffile": True,
+                            }
+                        ],
+                        "default_enabled_services": [],
+                        "pending_enable_services": [],
+                        "pending_handoff_services": [],
+                        "enable_txn_seq": 0,
+                        "live_restart_services": [],
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            with (
+                tempfile.TemporaryDirectory() as s_r1,
+                mock.patch.object(hupd, "_is_live_root", return_value=True),
+                mock.patch.object(hupd, "_find_sysctl_reload_cmd", return_value=["/usr/sbin/sysctl", "--system"]),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                hupd.extract_tar_zst(tar_new, pathlib.Path(s_r1), ctx=h_rev.ctx)
+                b_r1 = hupd.validate_system_bundle_dir(pathlib.Path(s_r1), installed_device="raven", ctx=h_rev.ctx)
+                res_r1 = hupd.apply_system_bundle(h_rev.ctx, b_r1)
+            self.assertEqual(dst_rev.read_bytes(), old_stock_sysctl)
+            self.assertEqual(res_r1["conffile_new_files"], ["/etc/sysctl.d/90-headless-phone.conf.headless-new"])
+            self.assertTrue(sc_rev.is_file())
+            self.assertFalse(res_r1["sysctl_reloaded"])
+
+            with (
+                tempfile.TemporaryDirectory() as s_r2,
+                mock.patch.object(hupd, "_is_live_root", return_value=True),
+                mock.patch.object(hupd, "_find_sysctl_reload_cmd", return_value=["/usr/sbin/sysctl", "--system"]),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                hupd.extract_tar_zst(tar_new, pathlib.Path(s_r2), ctx=h_rev.ctx)
+                b_r2 = hupd.validate_system_bundle_dir(pathlib.Path(s_r2), installed_device="raven", ctx=h_rev.ctx)
+                res_r2 = hupd.apply_system_bundle(h_rev.ctx, b_r2, overwrite_configs=True)
+            self.assertEqual(dst_rev.read_bytes(), raw)
+            self.assertTrue(res_r2["sysctl_reloaded"])
+            self.assertIn(["/usr/sbin/sysctl", "--system"], h_rev.commands)
+
+    def test_sysctl_live_reload_resolution_guards_and_error_handling(self) -> None:
+        # 1. Binary lookup checks Debian /usr/sbin/sysctl, /sbin/sysctl, PATH, then systemd-sysctl
+        self.assertEqual(
+            hupd._find_sysctl_reload_cmd(which=lambda _n: None, is_exec=lambda p: p == "/usr/sbin/sysctl"),
+            ["/usr/sbin/sysctl", "--system"],
+        )
+        self.assertEqual(
+            hupd._find_sysctl_reload_cmd(which=lambda _n: None, is_exec=lambda p: p == "/sbin/sysctl"),
+            ["/sbin/sysctl", "--system"],
+        )
+        self.assertEqual(
+            hupd._find_sysctl_reload_cmd(
+                which=lambda n: "/opt/bin/sysctl" if n == "sysctl" else None,
+                is_exec=lambda _p: False,
+            ),
+            ["/opt/bin/sysctl", "--system"],
+        )
+        self.assertEqual(
+            hupd._find_sysctl_reload_cmd(
+                which=lambda _n: None,
+                is_exec=lambda p: p == "/usr/lib/systemd/systemd-sysctl",
+            ),
+            ["/usr/lib/systemd/systemd-sysctl"],
+        )
+        self.assertIsNone(hupd._find_sysctl_reload_cmd(which=lambda _n: None, is_exec=lambda _p: False))
+
+        # 1b. _is_live_root strictly rejects Windows and non-'/' paths (including symlink aliases)
+        with mock.patch.object(hupd.os, "name", "nt"):
+            self.assertFalse(hupd._is_live_root(pathlib.Path("/")))
+        with mock.patch.object(hupd.os, "name", "posix"):
+            self.assertTrue(hupd._is_live_root(pathlib.PurePosixPath("/")))  # type: ignore[arg-type]
+            self.assertFalse(hupd._is_live_root(pathlib.PurePosixPath("/tmp/staging")))  # type: ignore[arg-type]
+            self.assertFalse(hupd._is_live_root(pathlib.PurePosixPath("/tmp/link-to-root")))  # type: ignore[arg-type]
+
+        # 2. Direct _reload_live_sysctls guards: non-root target, dry-run, unprivileged POSIX, rc!=0, OSError
+        ran: list[list[str]] = []
+
+        def ok_run(cmd: list[str], **_kwargs):
+            ran.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        with tempfile.TemporaryDirectory() as td:
+            non_root_ctx = hupd.UpdateContext(root_dir=pathlib.Path(td), require_root=False, run_cmd=ok_run)
+            with (
+                mock.patch.object(hupd, "_find_sysctl_reload_cmd", return_value=["/usr/sbin/sysctl", "--system"]),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                self.assertFalse(hupd._reload_live_sysctls(non_root_ctx, dry_run=False))
+            self.assertEqual(ran, [])
+
+        live_ctx = hupd.UpdateContext(root_dir=pathlib.Path("/"), require_root=False, run_cmd=ok_run)
+        with (
+            mock.patch.object(hupd, "_is_live_root", return_value=True),
+            mock.patch.object(hupd, "_find_sysctl_reload_cmd", return_value=["/usr/sbin/sysctl", "--system"]),
+        ):
+            self.assertFalse(hupd._reload_live_sysctls(live_ctx, dry_run=True))
+            self.assertEqual(ran, [])
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertTrue(hupd._reload_live_sysctls(live_ctx, dry_run=False))
+            self.assertEqual(ran, [["/usr/sbin/sysctl", "--system"]])
+
+        # Unprivileged POSIX execution when require_root=True skips cleanly without running sysctl
+        ran.clear()
+        priv_ctx = hupd.UpdateContext(root_dir=pathlib.Path("/"), require_root=True, run_cmd=ok_run)
+        with (
+            mock.patch.object(hupd, "_is_live_root", return_value=True),
+            mock.patch.object(hupd.os, "name", "posix"),
+            mock.patch.object(hupd, "_is_posix_root", return_value=False),
+            mock.patch.object(hupd, "_find_sysctl_reload_cmd", return_value=["/usr/sbin/sysctl", "--system"]),
+            contextlib.redirect_stderr(io.StringIO()) as err_unpriv,
+        ):
+            self.assertFalse(hupd._reload_live_sysctls(priv_ctx, dry_run=False))
+        self.assertEqual(ran, [])
+        self.assertIn("root privileges required", err_unpriv.getvalue())
+
+        # Non-zero exit code and OSError warn cleanly without raising
+        fail_ctx = hupd.UpdateContext(
+            root_dir=pathlib.Path("/"),
+            require_root=False,
+            run_cmd=lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 1, stdout="", stderr="permission denied"),
+        )
+        with (
+            mock.patch.object(hupd, "_is_live_root", return_value=True),
+            mock.patch.object(hupd, "_find_sysctl_reload_cmd", return_value=["/usr/sbin/sysctl", "--system"]),
+            contextlib.redirect_stderr(io.StringIO()) as err_rc,
+        ):
+            self.assertFalse(hupd._reload_live_sysctls(fail_ctx, dry_run=False))
+        self.assertIn("rc=1", err_rc.getvalue())
+
+        def raise_enoent(_cmd, **_kw):
+            raise FileNotFoundError("no sysctl")
+
+        err_ctx = hupd.UpdateContext(root_dir=pathlib.Path("/"), require_root=False, run_cmd=raise_enoent)
+        with (
+            mock.patch.object(hupd, "_is_live_root", return_value=True),
+            mock.patch.object(hupd, "_find_sysctl_reload_cmd", return_value=["/usr/sbin/sysctl", "--system"]),
+            contextlib.redirect_stderr(io.StringIO()) as err_exc,
+        ):
+            self.assertFalse(hupd._reload_live_sysctls(err_ctx, dry_run=False))
+        self.assertIn("failed to execute", err_exc.getvalue())
+
+        # 3. End-to-end apply_system_bundle triggers sysctl reload ONLY when live root & sysctl file updated
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            h = FakeDeviceHarness(base / "live-sim")
+            tar_v1 = make_system_bundle_tar(
+                base / "v1",
+                version="v1",
+                files={"/etc/sysctl.d/90-headless-phone.conf": (b"kernel.pid_max = 32768\n", "0644")},
+            )
+            with (
+                mock.patch.object(hupd, "_is_live_root", return_value=True),
+                mock.patch.object(hupd, "_find_sysctl_reload_cmd", return_value=["/usr/sbin/sysctl", "--system"]),
+            ):
+                # Dry-run must NOT reload sysctls
+                with tempfile.TemporaryDirectory() as s_dry, contextlib.redirect_stdout(io.StringIO()):
+                    hupd.extract_tar_zst(tar_v1, pathlib.Path(s_dry), ctx=h.ctx)
+                    b_dry = hupd.validate_system_bundle_dir(pathlib.Path(s_dry), installed_device="raven", ctx=h.ctx)
+                    res_dry = hupd.apply_system_bundle(h.ctx, b_dry, dry_run=True)
+                self.assertFalse(res_dry["sysctl_reloaded"])
+                self.assertNotIn(["/usr/sbin/sysctl", "--system"], h.commands)
+
+                # Real apply reloads sysctls immediately
+                with tempfile.TemporaryDirectory() as s_live, contextlib.redirect_stdout(io.StringIO()):
+                    hupd.extract_tar_zst(tar_v1, pathlib.Path(s_live), ctx=h.ctx)
+                    b_live = hupd.validate_system_bundle_dir(pathlib.Path(s_live), installed_device="raven", ctx=h.ctx)
+                    res_live = hupd.apply_system_bundle(h.ctx, b_live, dry_run=False)
+                self.assertTrue(res_live["sysctl_reloaded"])
+                self.assertIn(["/usr/sbin/sysctl", "--system"], h.commands)
+
+                # Re-applying unchanged bundle does NOT reload sysctls again
+                h.commands.clear()
+                with tempfile.TemporaryDirectory() as s_same, contextlib.redirect_stdout(io.StringIO()):
+                    hupd.extract_tar_zst(tar_v1, pathlib.Path(s_same), ctx=h.ctx)
+                    b_same = hupd.validate_system_bundle_dir(pathlib.Path(s_same), installed_device="raven", ctx=h.ctx)
+                    res_same = hupd.apply_system_bundle(h.ctx, b_same, dry_run=False)
+                self.assertFalse(res_same["sysctl_reloaded"])
+                self.assertNotIn(["/usr/sbin/sysctl", "--system"], h.commands)
+
+                # 4. Failed live sysctl reload records pending_sysctl_reload=True so retry reloads even when file is unchanged!
+                h_retry = FakeDeviceHarness(base / "retry-sysctl")
+                base_retry_run = h_retry.ctx.run_cmd
+                fail_first = {"should_fail": True}
+
+                def flaky_sysctl_run(cmd: list[str], **kwargs):
+                    h_retry.commands.append(list(cmd))
+                    if cmd == ["/usr/sbin/sysctl", "--system"]:
+                        if fail_first["should_fail"]:
+                            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="transient failure")
+                        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+                    return base_retry_run(cmd, **kwargs)
+
+                h_retry.ctx.run_cmd = flaky_sysctl_run
+                with tempfile.TemporaryDirectory() as s_r1, contextlib.redirect_stderr(io.StringIO()):
+                    hupd.extract_tar_zst(tar_v1, pathlib.Path(s_r1), ctx=h_retry.ctx)
+                    b_r1 = hupd.validate_system_bundle_dir(pathlib.Path(s_r1), installed_device="raven", ctx=h_retry.ctx)
+                    res_r1 = hupd.apply_system_bundle(h_retry.ctx, b_r1, dry_run=False)
+                self.assertFalse(res_r1["sysctl_reloaded"])
+                manifest_r1 = hupd.load_installed_system_manifest(h_retry.ctx)
+                assert manifest_r1 is not None
+                self.assertTrue(manifest_r1.get("pending_sysctl_reload"))
+
+                # Retry with working sysctl -> retries reload despite unchanged file and clears pending flag
+                fail_first["should_fail"] = False
+                h_retry.commands.clear()
+                with tempfile.TemporaryDirectory() as s_r2, contextlib.redirect_stdout(io.StringIO()):
+                    hupd.extract_tar_zst(tar_v1, pathlib.Path(s_r2), ctx=h_retry.ctx)
+                    b_r2 = hupd.validate_system_bundle_dir(pathlib.Path(s_r2), installed_device="raven", ctx=h_retry.ctx)
+                    res_r2 = hupd.apply_system_bundle(h_retry.ctx, b_r2, dry_run=False)
+                self.assertTrue(res_r2["sysctl_reloaded"])
+                self.assertIn(["/usr/sbin/sysctl", "--system"], h_retry.commands)
+                manifest_r2 = hupd.load_installed_system_manifest(h_retry.ctx)
+                assert manifest_r2 is not None
+                self.assertFalse(manifest_r2.get("pending_sysctl_reload"))
+
+                # Third apply after successful retry does NOT reload again
+                h_retry.commands.clear()
+                with tempfile.TemporaryDirectory() as s_r3, contextlib.redirect_stdout(io.StringIO()):
+                    hupd.extract_tar_zst(tar_v1, pathlib.Path(s_r3), ctx=h_retry.ctx)
+                    b_r3 = hupd.validate_system_bundle_dir(pathlib.Path(s_r3), installed_device="raven", ctx=h_retry.ctx)
+                    res_r3 = hupd.apply_system_bundle(h_retry.ctx, b_r3, dry_run=False)
+                self.assertFalse(res_r3["sysctl_reloaded"])
+                self.assertNotIn(["/usr/sbin/sysctl", "--system"], h_retry.commands)
+                self.assertFalse((h_retry.state / "pending-sysctl-reload.json").exists())
+
+                # 5. Interruption / failure at manifest write AFTER writing /etc/sysctl.d/90-headless-phone.conf:
+                #    write-ahead pending-sysctl-reload.json ensures retry reloads even though file is unchanged!
+                h_crash = FakeDeviceHarness(base / "crash-before-manifest")
+                with (
+                    tempfile.TemporaryDirectory() as s_c1,
+                    mock.patch.object(
+                        hupd,
+                        "_persist_installed_system_manifest",
+                        side_effect=hupd.UpdateError("simulated crash during manifest write"),
+                    ),
+                ):
+                    hupd.extract_tar_zst(tar_v1, pathlib.Path(s_c1), ctx=h_crash.ctx)
+                    b_c1 = hupd.validate_system_bundle_dir(pathlib.Path(s_c1), installed_device="raven", ctx=h_crash.ctx)
+                    with self.assertRaisesRegex(hupd.UpdateError, "simulated crash during manifest write"):
+                        hupd.apply_system_bundle(h_crash.ctx, b_c1, dry_run=False)
+                self.assertTrue((h_crash.root / "etc" / "sysctl.d" / "90-headless-phone.conf").is_file())
+                self.assertTrue((h_crash.state / "pending-sysctl-reload.json").is_file())
+                self.assertNotIn(["/usr/sbin/sysctl", "--system"], h_crash.commands)
+
+                # Retry succeeds, reloads sysctls despite unchanged file, and removes write-ahead marker
+                h_crash.commands.clear()
+                with tempfile.TemporaryDirectory() as s_c2, contextlib.redirect_stdout(io.StringIO()):
+                    hupd.extract_tar_zst(tar_v1, pathlib.Path(s_c2), ctx=h_crash.ctx)
+                    b_c2 = hupd.validate_system_bundle_dir(pathlib.Path(s_c2), installed_device="raven", ctx=h_crash.ctx)
+                    res_c2 = hupd.apply_system_bundle(h_crash.ctx, b_c2, dry_run=False)
+                self.assertTrue(res_c2["sysctl_reloaded"])
+                self.assertIn(["/usr/sbin/sysctl", "--system"], h_crash.commands)
+                self.assertFalse((h_crash.state / "pending-sysctl-reload.json").exists())
+
+                # 6. Legacy pre-sysctl updater wrote the matching sysctl file + legacy manifest
+                #    (lacking pending_sysctl_reload) and failed to reload sysctls: first live run
+                #    of the new updater performs a one-time reload, then subsequent applies skip it.
+                h_leg = FakeDeviceHarness(base / "legacy-missed-reload")
+                leg_p = h_leg.root / "etc" / "sysctl.d" / "90-headless-phone.conf"
+                leg_p.parent.mkdir(parents=True, exist_ok=True)
+                leg_p.write_bytes(b"kernel.pid_max = 32768\n")
+                (h_leg.state / "installed-system-manifest.json").write_text(
+                    json.dumps(
+                        {
+                            "schema_version": 1,
+                            "device": "raven",
+                            "version": "v1",
+                            "git_sha": "abcdef123456",
+                            "built_at": "2026-12-05T04:00:00Z",
+                            "installed_at": "2026-12-06T00:00:00Z",
+                            "files": [
+                                {
+                                    "path": "/etc/sysctl.d/90-headless-phone.conf",
+                                    "type": "file",
+                                    "mode": "0644",
+                                    "sha256": hashlib.sha256(b"kernel.pid_max = 32768\n").hexdigest(),
+                                    "size": len(b"kernel.pid_max = 32768\n"),
+                                    "conffile": True,
+                                }
+                            ],
+                            "default_enabled_services": [],
+                            "pending_enable_services": [],
+                            "pending_handoff_services": [],
+                            "enable_txn_seq": 0,
+                            "live_restart_services": [],
+                        }
+                    )
+                    + "\n",
+                    encoding="utf-8",
+                )
+                with tempfile.TemporaryDirectory() as s_l1, contextlib.redirect_stdout(io.StringIO()):
+                    hupd.extract_tar_zst(tar_v1, pathlib.Path(s_l1), ctx=h_leg.ctx)
+                    b_l1 = hupd.validate_system_bundle_dir(pathlib.Path(s_l1), installed_device="raven", ctx=h_leg.ctx)
+                    res_l1 = hupd.apply_system_bundle(h_leg.ctx, b_l1, dry_run=False)
+                self.assertTrue(res_l1["sysctl_reloaded"])
+                self.assertIn(["/usr/sbin/sysctl", "--system"], h_leg.commands)
+                self.assertFalse((h_leg.state / "pending-sysctl-reload.json").exists())
+
+                h_leg.commands.clear()
+                with tempfile.TemporaryDirectory() as s_l2, contextlib.redirect_stdout(io.StringIO()):
+                    hupd.extract_tar_zst(tar_v1, pathlib.Path(s_l2), ctx=h_leg.ctx)
+                    b_l2 = hupd.validate_system_bundle_dir(pathlib.Path(s_l2), installed_device="raven", ctx=h_leg.ctx)
+                    res_l2 = hupd.apply_system_bundle(h_leg.ctx, b_l2, dry_run=False)
+                self.assertFalse(res_l2["sysctl_reloaded"])
+                self.assertNotIn(["/usr/sbin/sysctl", "--system"], h_leg.commands)
+
 
 if __name__ == "__main__":
     unittest.main()
