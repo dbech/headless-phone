@@ -5,8 +5,9 @@ import {
   assertBootBundleDeviceMatch,
   assertSafeFastbootCommand,
   FastbootGuardrailError,
+  validateLooseBootImages,
 } from "../src/fastboot/guardrails";
-import { evaluatePreflight, predictFallbackHostname } from "../src/fastboot/preflight";
+import { evaluatePreflight, isFastbootUnlocked, predictFallbackHostname, runFastbootPreflight } from "../src/fastboot/preflight";
 import {
   AVB_EMPTY_RELEASE_STRING,
   AVB_EMPTY_VBMETA_SIZE,
@@ -503,5 +504,269 @@ describe("Preflight & anti-rollback evaluation", () => {
     // Switching back to auto clears vbmetaAttested
     state = imageFlowReducer(state, { type: "set_vbmeta_mode", mode: "auto" });
     expect(state.vbmetaAttested).toBe(false);
+  });
+
+  it("loads malmo with Motorola unlock metadata and enforces verification invariants across catalog", () => {
+    const malmo = getDeviceProfile("malmo");
+    expect(malmo).toBeDefined();
+    expect(malmo!.usbVendorId).toBe("22b8");
+    expect(malmo!.unlockMethod).toBe("motorola-portal");
+    expect(malmo!.hasInitBoot).toBe(true);
+    expect(malmo!.hasVendorBoot).toBe(true);
+    expect(malmo!.hasDtbo).toBe(true);
+    expect(malmo!.cameras).toEqual([]);
+    expect(malmo!.hardwareVerified).toBe(malmo!.verificationStatus === "verified");
+
+    expect(raven.verificationStatus).toBe("verified");
+    expect(raven.hardwareVerified).toBe(true);
+    expect(raven.hardwareVerificationDate).toBe("2026-12-03");
+    expect(raven.usbVendorId).toBe("18d1");
+    expect(raven.unlockMethod).toBe("standard-fastboot");
+  });
+
+  it("clears local files when switching devices and validates loose boot image headers", () => {
+    const fakeBoot = new File([new Uint8Array(64)], "boot.img");
+    const fakeUserdata = new File([new Uint8Array(64)], "userdata.simg");
+    let state = createInitialImageFlowState();
+    state = imageFlowReducer(state, { type: "set_mode", mode: "local" });
+    state = imageFlowReducer(state, { type: "set_local_file", field: "bootImgFile", file: fakeBoot });
+    state = imageFlowReducer(state, { type: "set_local_file", field: "userdataFile", file: fakeUserdata });
+    expect(state.selection.local.bootImgFile).toBe(fakeBoot);
+    expect(state.selection.local.userdataFile).toBe(fakeUserdata);
+
+    // Switching devices MUST clear device-specific local boot/userdata files
+    state = imageFlowReducer(state, { type: "select_device", releaseTag: "" });
+    expect(state.selection.local.bootImgFile).toBeNull();
+    expect(state.selection.local.userdataFile).toBeNull();
+
+    const makeAndroidHdr = (headerVer: number, kSize: number, rdSize: number) => {
+      const buf = new Uint8Array(4096);
+      buf.set(new TextEncoder().encode("ANDROID!"), 0);
+      const v = new DataView(buf.buffer);
+      v.setUint32(8, kSize, true);
+      v.setUint32(12, rdSize, true);
+      v.setUint32(40, headerVer, true);
+      return buf;
+    };
+    const makeVbootHdr = (headerVer: number) => {
+      const buf = new Uint8Array(4096);
+      buf.set(new TextEncoder().encode("VNDRBOOT"), 0);
+      new DataView(buf.buffer).setUint32(8, headerVer, true);
+      return buf;
+    };
+    const makeDtbo = () => {
+      const buf = new Uint8Array(64);
+      new DataView(buf.buffer).setUint32(0, 0xd7b7ab1e, false);
+      return buf;
+    };
+
+    const malmo = getDeviceProfile("malmo")!;
+    // Pixel raven boot.img (has ramdisk) MUST be rejected for malmo (split init_boot)
+    expect(() =>
+      validateLooseBootImages(malmo, {
+        bootImg: makeAndroidHdr(4, 1024, 512),
+        initBootImg: makeAndroidHdr(4, 0, 512),
+        vendorBootImg: makeVbootHdr(4),
+        dtboImg: makeDtbo(),
+      })
+    ).toThrow(/split init_boot/);
+
+    // Valid malmo loose image set passes
+    expect(() =>
+      validateLooseBootImages(malmo, {
+        bootImg: makeAndroidHdr(4, 1024, 0),
+        initBootImg: makeAndroidHdr(4, 0, 512),
+        vendorBootImg: makeVbootHdr(4),
+        dtboImg: makeDtbo(),
+      })
+    ).not.toThrow();
+  });
+
+  it("evaluates AOSP unlocked and Motorola securestate fail-closed (scoped and non-contradictory)", async () => {
+    expect(isFastbootUnlocked("yes", null)).toBe(true);
+    expect(isFastbootUnlocked("no", "flashing_unlocked", { allowMotorolaSecurestate: true })).toBe(false);
+    // Contradictory unlocked=yes + securestate=oem_locked MUST fail closed
+    expect(isFastbootUnlocked("yes", "oem_locked", { allowMotorolaSecurestate: true })).toBe(false);
+    // Motorola fallback refused unless explicitly scoped
+    expect(isFastbootUnlocked(null, "flashing_unlocked")).toBe(false);
+    expect(isFastbootUnlocked(null, "flashing_unlocked", { allowMotorolaSecurestate: true })).toBe(true);
+    expect(isFastbootUnlocked("", "unlocked", { allowMotorolaSecurestate: true })).toBe(true);
+    expect(isFastbootUnlocked(null, "oem_locked", { allowMotorolaSecurestate: true })).toBe(false);
+
+    const malmo = getDeviceProfile("malmo")!;
+    const locked = evaluatePreflight({
+      ...baseInput,
+      device: malmo,
+      product: "malmo",
+      unlocked: false,
+      securestate: "oem_locked",
+    });
+    expect(locked.blockingErrors.some((e) => e.includes("Motorola Bootloader Unlock Portal"))).toBe(true);
+    expect(locked.blockingErrors.some((e) => e.includes("fastboot oem get_unlock_data"))).toBe(true);
+
+    // Live runFastbootPreflight against a mock Motorola device that returns FAILnot found for unlocked
+    const { device } = createMockUsbDevice({
+      responses: [
+        "OKAYmalmo", // product
+        "FAILnot found", // is-userspace
+        "FAILnot found", // unlocked (unsupported on Motorola MBM)
+        "OKAYflashing_unlocked", // securestate
+        "OKAY2", // slot-count
+        "OKAYa", // current-slot
+        "OKAYyes", // slot-successful:a
+        "OKAYno", // slot-unbootable:a
+        "OKAY7", // slot-retry-count:a
+        "OKAYyes", // slot-successful:b
+        "OKAYno", // slot-unbootable:b
+        "OKAY7", // slot-retry-count:b
+        "OKAYMBM-3.0-malmo-test", // version-bootloader
+        "OKAYM6375", // version-baseband
+        "OKAYZY22MALMO1", // serialno
+        "OKAY0x10000000", // max-download-size
+        "OKAY0x6000000", // boot_a
+        "OKAY0x6000000", // boot_b
+        "OKAY0x6000000", // vendor_boot_a
+        "OKAY0x6000000", // vendor_boot_b
+        "OKAY0x800000", // dtbo_a
+        "OKAY0x800000", // dtbo_b
+        "OKAY0x10000", // vbmeta_a
+        "OKAY0x10000", // vbmeta_b
+        "OKAY0x1000000000", // userdata
+        "OKAY0x800000", // init_boot_a
+        "OKAY0x800000", // init_boot_b
+      ],
+    });
+    const client = new WebUsbFastbootClient();
+    await client.connectDevice(device);
+    const report = await runFastbootPreflight(client, malmo);
+    expect(report.product).toBe("malmo");
+    expect(report.unlocked).toBe(true);
+    expect(report.securestate).toBe("flashing_unlocked");
+    expect(report.blockingErrors).toEqual([]);
+    expect(report.bootloaderAllowlistStatus).toBe("unverified_device");
+    expect(report.partitionSizes.init_boot_a).toBe(0x800000);
+    expect(report.predictedFallbackHostname).toBe("malmo-malmo1");
+
+    // Non-unsupported FAIL error on getvar:unlocked MUST stay locked (never fall back to securestate!)
+    const { device: errDev } = createMockUsbDevice({
+      responses: [
+        "OKAYmalmo",
+        "FAILnot found",
+        "FAILinternal command error", // NOT an unsupported-variable response!
+        "OKAYflashing_unlocked",
+        "OKAY2",
+        "OKAYa",
+        "OKAYyes", "OKAYno", "OKAY7",
+        "OKAYyes", "OKAYno", "OKAY7",
+        "OKAYMBM-3.0-malmo-test",
+        "OKAYM6375",
+        "OKAYZY22MALMO1",
+        "OKAY0x10000000",
+      ],
+    });
+    const errClient = new WebUsbFastbootClient();
+    await errClient.connectDevice(errDev);
+    const errReport = await runFastbootPreflight(errClient, malmo);
+    expect(errReport.unlocked).toBe(false);
+    expect(errReport.blockingErrors.some((e) => e.includes("locked"))).toBe(true);
+  });
+
+  it("enforces strict env grammar and hardware-verification gate in web/scripts/sync-devices.mjs", async () => {
+    const syncMod = await import("../scripts/sync-devices.mjs");
+
+    // Rejects `export` and duplicate assignments in device.env
+    expect(() =>
+      syncMod.parseEnvFile('BOOTCTRL_BACKEND="devinfo"\nexport BOOTCTRL_BACKEND=bcb\n')
+    ).toThrow(/invalid variable name/);
+    expect(() =>
+      syncMod.parseEnvFile('BOOTCTRL_BACKEND="devinfo"\nBOOTCTRL_BACKEND="bcb"\n')
+    ).toThrow(/duplicate assignment/);
+
+    // Rejects backend mismatch, untested bootloader, array device, and non-A/B verified bypass
+    const errs = syncMod.validateHardwareVerificationRecord(
+      {
+        schema_version: 1,
+        device: ["malmo"],
+        verified_on_real_hardware: false,
+        verified_date: "2026-12-05",
+        verified_by: "TODO",
+        hardware_units: "Unit 1",
+        kernel_backend: "grapheneos-6.1",
+        kernel_commit: "deadbeef",
+        is_ab_device: true,
+        boot_header_version: 4,
+        bootctrl_backend: "gpt-ab",
+        bootloader_versions: ["MBM-3.0-1"],
+        fastboot_product: "malmo",
+        kernel_release: "6.1.145",
+        required_checks: {
+          bootloader_unlocked: true,
+          stage1_initramfs_boot: true,
+          debian_cold_boot_ssh: true,
+          networking_verified: true,
+          usb_recovery_console: true,
+          ab_bootctrl_verified: true,
+          docker_verified: false,
+        },
+        notes: "Pending",
+      },
+      {
+        codename: "malmo",
+        kernelBackend: "motorola-6.1",
+        expectedKernelCommit: "e84e985ceaffdd728f2c71e0b551ad3ce13a05ea",
+        bootHeaderVersion: 4,
+        bootctrlBackend: "bcb",
+        allowedBootloaders: ["MBM-3.0-1", "MBM-3.0-untested"],
+        isAb: true,
+      }
+    );
+    expect(errs.some((e) => e.includes("device must be a string"))).toBe(true);
+    expect(errs.some((e) => e.includes("verified_on_real_hardware"))).toBe(true);
+    expect(errs.some((e) => e.includes("placeholder"))).toBe(true);
+    expect(errs.some((e) => e.includes("kernel_backend"))).toBe(true);
+    expect(errs.some((e) => e.includes("kernel_commit"))).toBe(true);
+    expect(errs.some((e) => e.includes("bootctrl_backend"))).toBe(true);
+    expect(errs.some((e) => e.includes("docker_verified"))).toBe(true);
+    expect(errs.some((e) => e.includes("BOOTCTRL_ALLOW_BOOTLOADERS must exactly match"))).toBe(true);
+
+    // Non-A/B (isAb: false) cannot be marked verified on the WebUSB installer
+    const nonAbErrs = syncMod.validateHardwareVerificationRecord(
+      {
+        schema_version: 1,
+        device: "malmo",
+        verified_on_real_hardware: true,
+        verified_date: "2026-12-05",
+        verified_by: "tester",
+        hardware_units: "Unit 1",
+        kernel_backend: "motorola-6.1",
+        kernel_commit: "e84e985ceaffdd728f2c71e0b551ad3ce13a05ea",
+        is_ab_device: false,
+        boot_header_version: 4,
+        bootctrl_backend: "none",
+        bootloader_versions: [],
+        fastboot_product: "malmo",
+        kernel_release: "6.1.145",
+        required_checks: {
+          bootloader_unlocked: true,
+          stage1_initramfs_boot: true,
+          debian_cold_boot_ssh: true,
+          networking_verified: true,
+          usb_recovery_console: true,
+          ab_bootctrl_verified: true,
+          docker_verified: true,
+        },
+        notes: "Tested.",
+      },
+      {
+        codename: "malmo",
+        kernelBackend: "motorola-6.1",
+        expectedKernelCommit: "e84e985ceaffdd728f2c71e0b551ad3ce13a05ea",
+        bootHeaderVersion: 4,
+        bootctrlBackend: "none",
+        allowedBootloaders: [],
+        isAb: false,
+      }
+    );
+    expect(nonAbErrs.some((e) => e.includes("IS_AB_DEVICE=0"))).toBe(true);
   });
 });

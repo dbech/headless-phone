@@ -27,6 +27,9 @@ if [[ ! -f "${DEVICE_ENV}" ]]; then
   exit 1
 fi
 
+# Clear profile-owned layout keys so ambient shell exports cannot override device.env.
+unset VENDOR_RAMDISK_MODE
+
 # shellcheck source=/dev/null
 source "${VERSIONS_ENV}"
 # shellcheck source=/dev/null
@@ -56,8 +59,29 @@ fi
 HAS_VENDOR_KERNEL_BOOT="${HAS_VENDOR_KERNEL_BOOT:-0}"
 HAS_DTBO="${HAS_DTBO:-1}"
 RAMDISK_COMPRESSION="${RAMDISK_COMPRESSION:-lz4}"
+# Default only when unset so explicit VENDOR_RAMDISK_MODE="" fails closed (matches verify_device_profiles.py).
+VENDOR_RAMDISK_MODE="${VENDOR_RAMDISK_MODE-split}"
 BOOT_PAGESIZE="${BOOT_PAGESIZE:-4096}"
 VENDOR_BOOT_PAGESIZE="${VENDOR_BOOT_PAGESIZE:-2048}"
+
+if [[ "${VENDOR_RAMDISK_MODE}" != "split" && "${VENDOR_RAMDISK_MODE}" != "single-platform" ]]; then
+  echo "ERROR: unsupported VENDOR_RAMDISK_MODE='${VENDOR_RAMDISK_MODE}' (expected 'split' or 'single-platform')" >&2
+  exit 1
+fi
+if [[ "${VENDOR_RAMDISK_MODE}" == "single-platform" ]]; then
+  if [[ "${BOOT_HEADER_VERSION}" -ne 4 ]]; then
+    echo "ERROR: VENDOR_RAMDISK_MODE='single-platform' requires BOOT_HEADER_VERSION=4 (got ${BOOT_HEADER_VERSION})" >&2
+    exit 1
+  fi
+  if [[ "${HAS_VENDOR_BOOT}" != "1" ]]; then
+    echo "ERROR: VENDOR_RAMDISK_MODE='single-platform' requires HAS_VENDOR_BOOT=1" >&2
+    exit 1
+  fi
+  if [[ "${HAS_VENDOR_KERNEL_BOOT}" == "1" ]]; then
+    echo "ERROR: VENDOR_RAMDISK_MODE='single-platform' is incompatible with HAS_VENDOR_KERNEL_BOOT=1" >&2
+    exit 1
+  fi
+fi
 
 # Strict profile geometry validation before building any images.
 if [[ -z "${BOOT_PARTITION_SIZE:-}" ]]; then
@@ -525,19 +549,32 @@ if [[ "${BOOT_HEADER_VERSION}" -lt 3 ]]; then
   run_mkbootimg "${BOOT_ARGS[@]}"
   MANIFEST_ENTRIES+=("boot:boot.img")
 else
-  # Header v3 / v4: build vendor DLKM + minimal platform ramdisks
-  (
-    cd "${VEN}"
-    find . -mindepth 1 -printf '%P\0' | LC_ALL=C sort -z | cpio --null -o -H newc --owner 0:0 --quiet
-  ) | compress_ramdisk > "${STAGE_DIR}/vendor_dlkm_ramdisk.cpio.${RD_EXT}"
+  # Header v3 / v4: build vendor ramdisk fragment(s)
+  #   - split (default, Pixel 6/7/8/9/10): minimal platform fragment + separate dlkm fragment
+  #   - single-platform (e.g. Motorola malmo): single platform fragment carrying both
+  #     /first_stage_ramdisk and /lib/modules (matches stock 1-entry vendor_boot ramdisk table)
+  if [[ "${VENDOR_RAMDISK_MODE}" == "single-platform" ]]; then
+    mkdir -p "${VEN}/first_stage_ramdisk"
+    chmod 0755 "${VEN}/first_stage_ramdisk"
+    (
+      cd "${VEN}"
+      find . -mindepth 1 -printf '%P\0' | LC_ALL=C sort -z | cpio --null -o -H newc --owner 0:0 --quiet
+    ) | compress_ramdisk > "${STAGE_DIR}/vendor_plat_ramdisk.cpio.${RD_EXT}"
+    cp "${STAGE_DIR}/vendor_plat_ramdisk.cpio.${RD_EXT}" "${STAGE_DIR}/vendor_dlkm_ramdisk.cpio.${RD_EXT}"
+  else
+    (
+      cd "${VEN}"
+      find . -mindepth 1 -printf '%P\0' | LC_ALL=C sort -z | cpio --null -o -H newc --owner 0:0 --quiet
+    ) | compress_ramdisk > "${STAGE_DIR}/vendor_dlkm_ramdisk.cpio.${RD_EXT}"
 
-  PLAT="${STAGE_DIR}/platform"
-  mkdir -p "${PLAT}/first_stage_ramdisk"
-  chmod 0755 "${PLAT}" "${PLAT}/first_stage_ramdisk"
-  (
-    cd "${PLAT}"
-    find . -mindepth 1 -printf '%P\0' | LC_ALL=C sort -z | cpio --null -o -H newc --owner 0:0 --quiet
-  ) | compress_ramdisk > "${STAGE_DIR}/vendor_plat_ramdisk.cpio.${RD_EXT}"
+    PLAT="${STAGE_DIR}/platform"
+    mkdir -p "${PLAT}/first_stage_ramdisk"
+    chmod 0755 "${PLAT}" "${PLAT}/first_stage_ramdisk"
+    (
+      cd "${PLAT}"
+      find . -mindepth 1 -printf '%P\0' | LC_ALL=C sort -z | cpio --null -o -H newc --owner 0:0 --quiet
+    ) | compress_ramdisk > "${STAGE_DIR}/vendor_plat_ramdisk.cpio.${RD_EXT}"
+  fi
 
   if [[ "${BOOT_HEADER_VERSION}" -ge 4 ]]; then
     # Zero-pad v4 vendor ramdisk fragments to 16 bytes (>=4 trailing zeros for unlz4/gunzip boundary).
@@ -582,7 +619,7 @@ PY
 
   pack_vendor_boot_image() {
     local out_img="$1"
-    local mode="$2" # full | dlkm_only | plat_only
+    local mode="$2" # full | single_platform | dlkm_only | plat_only
     local vargs=(
       --header_version "${BOOT_HEADER_VERSION}"
       --pagesize "${VENDOR_BOOT_PAGESIZE}"
@@ -602,7 +639,7 @@ PY
       if [[ "${mode}" != "plat_only" ]]; then
         vargs+=(--vendor_bootconfig "${BOOTCONFIG_FILE}")
       fi
-      if [[ "${mode}" == "full" || "${mode}" == "plat_only" ]]; then
+      if [[ "${mode}" == "full" || "${mode}" == "plat_only" || "${mode}" == "single_platform" ]]; then
         vargs+=(
           --ramdisk_type platform
           --ramdisk_name ""
@@ -631,7 +668,11 @@ PY
       MANIFEST_ENTRIES+=("vendor_boot:vendor_boot.img")
     fi
   elif [[ "${HAS_VENDOR_BOOT}" == "1" ]]; then
-    pack_vendor_boot_image "${BOOT_OUT}/vendor_boot.img" "full"
+    if [[ "${VENDOR_RAMDISK_MODE}" == "single-platform" ]]; then
+      pack_vendor_boot_image "${BOOT_OUT}/vendor_boot.img" "single_platform"
+    else
+      pack_vendor_boot_image "${BOOT_OUT}/vendor_boot.img" "full"
+    fi
     MANIFEST_ENTRIES+=("vendor_boot:vendor_boot.img")
   fi
 fi

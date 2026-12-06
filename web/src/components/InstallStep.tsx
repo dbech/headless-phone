@@ -8,7 +8,7 @@ import {
   type FlashStepSpec,
   type WebUsbFastbootClient,
 } from "../fastboot/client";
-import type { SlotName } from "../fastboot/guardrails";
+import { validateLooseBootImages, type SlotName } from "../fastboot/guardrails";
 import { validateImageSizesAgainstPartitions, type PreflightReport } from "../fastboot/preflight";
 import { createEmptyDisabledVbmeta, patchVbmetaDisableVerityAndVerification } from "../fastboot/vbmeta";
 import type { DeviceProfile } from "../types/devices";
@@ -228,13 +228,23 @@ export function InstallStep(props: Props) {
         const vb = imageSelection.local.vendorBootImgFile;
         const dt = imageSelection.local.dtboImgFile;
         const ib = imageSelection.local.initBootImgFile;
-        if (!b || !vb || !dt) throw new Error("Missing required local boot.img, vendor_boot.img, or dtbo.img.");
-        report("local-boot", "Reading boot images…");
-        bootResult = {
+        if (!b || !vb || !dt || (device.hasInitBoot && !ib)) {
+          throw new Error(
+            device.hasInitBoot
+              ? "Missing required local boot.img, init_boot.img, vendor_boot.img, or dtbo.img."
+              : "Missing required local boot.img, vendor_boot.img, or dtbo.img."
+          );
+        }
+        report("local-boot", "Reading & verifying local boot images…");
+        const looseImgs = {
           bootImg: new Uint8Array(await b.arrayBuffer()),
           vendorBootImg: new Uint8Array(await vb.arrayBuffer()),
           dtboImg: new Uint8Array(await dt.arrayBuffer()),
           initBootImg: ib ? new Uint8Array(await ib.arrayBuffer()) : undefined,
+        };
+        validateLooseBootImages(device, looseImgs);
+        bootResult = {
+          ...looseImgs,
           innerVerified: false,
           innerSha256: {},
         };

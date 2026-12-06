@@ -4,16 +4,18 @@
 # Supported KERNEL_BACKEND values (set in devices/<device>/device.env):
 #   - grapheneos-6.1  : Kleaf Bazel build against GrapheneOS 6.1 Pixel kernel (Pixels 6-9 + 10a)
 #   - grapheneos-6.18 : Kleaf Bazel build against GrapheneOS 6.18 Pixel kernel (Pixel 10 / laguna)
+#   - motorola-6.1    : LLVM/Clang arm64 kbuild against Motorola Linux 6.1 GKI + kernel-devicetree
 #   - mainline        : Standard arm64 kbuild (`make ARCH=arm64`) for mainline/postmarketOS phones
 #
 # Usage:
 #   kernel/build.sh <device>
 #
 # Environment variables:
-#   BUILD_MODE       custom (default, applies kernel/headless.fragment) | baseline (unmodified)
-#   BUILD_WORKDIR    Scratch dir for kernel source + Bazel/kbuild cache (default: /tmp/headless-build)
-#   KERNEL_SRC_DIR   Optional existing local kernel source tree (used by mainline backend)
-#   OUT_DIR          Output directory for dist artifacts (default: <repo>/out/<device>)
+#   BUILD_MODE        custom (default, applies kernel/headless.fragment) | baseline (unmodified)
+#   BUILD_WORKDIR     Scratch dir for kernel source + Bazel/kbuild cache (default: /tmp/headless-build)
+#   KERNEL_SRC_DIR    Optional existing local kernel source tree (used by mainline / motorola-6.1)
+#   KERNEL_DT_SRC_DIR Optional existing local vendor devicetree checkout (used by motorola-6.1)
+#   OUT_DIR           Output directory for dist artifacts (default: <repo>/out/<device>)
 #   CI_JOBS          Parallel jobs (default: nproc, capped at 8)
 #   LTO_MODE         thin (default on 6.1) | none (default on 6.18) | full (Kleaf backends)
 #   KLEAF_LOCAL      1 (default in CI: --config=local --spawn_strategy=local) | 0
@@ -168,7 +170,10 @@ clone_or_checkout_git() {
 }
 
 build_mainline() {
-  local src_dir="${KERNEL_SRC_DIR:-${BUILD_WORKDIR}/kernel_mainline_${DEVICE}}"
+  local src_label="kernel_${KERNEL_BACKEND}_${DEVICE}"
+  local src_dir="${KERNEL_SRC_DIR:-${BUILD_WORKDIR}/${src_label}}"
+  local dt_label="dt_${KERNEL_BACKEND}_${DEVICE}"
+  local dt_dir=""
   local kbuild_out="${BUILD_WORKDIR}/kbuild_${DEVICE}"
   local defconfig="${MAINLINE_DEFCONFIG:-defconfig}"
   local host_arch
@@ -190,7 +195,7 @@ build_mainline() {
     local branch="${DEVICE_KERNEL_BRANCH:-${MAINLINE_KERNEL_BRANCH:-}}"
     local commit="${DEVICE_KERNEL_COMMIT:-${MAINLINE_KERNEL_COMMIT:-}}"
     if [[ -z "${repo}" ]]; then
-      echo "ERROR: KERNEL_BACKEND=mainline requires KERNEL_SRC_DIR, DEVICE_KERNEL_REPO, or MAINLINE_KERNEL_REPO" >&2
+      echo "ERROR: KERNEL_BACKEND=${KERNEL_BACKEND} requires KERNEL_SRC_DIR, DEVICE_KERNEL_REPO, or MAINLINE_KERNEL_REPO" >&2
       exit 1
     fi
     clone_or_checkout_git "${repo}" "${branch}" "${commit}" "${src_dir}"
@@ -199,8 +204,75 @@ build_mainline() {
     exit 1
   fi
 
+  if [[ -n "${KERNEL_DT_SRC_DIR:-}" || -n "${DEVICE_DT_REPO:-}" ]]; then
+    dt_dir="${KERNEL_DT_SRC_DIR:-${BUILD_WORKDIR}/${dt_label}}"
+    if [[ -z "${KERNEL_DT_SRC_DIR:-}" ]]; then
+      clone_or_checkout_git "${DEVICE_DT_REPO}" "${DEVICE_DT_BRANCH:-}" "${DEVICE_DT_COMMIT:-}" "${dt_dir}"
+    elif [[ ! -d "${dt_dir}" ]]; then
+      echo "ERROR: KERNEL_DT_SRC_DIR does not exist: ${dt_dir}" >&2
+      exit 1
+    fi
+    local dt_subdir="${DEVICE_DT_SUBDIR:-arch/${DEVICE_ARCH:-arm64}/boot/dts/vendor}"
+    local dt_mount="${src_dir}/${dt_subdir}"
+    if [[ -e "${dt_mount}" && ! -L "${dt_mount}" ]]; then
+      echo "ERROR: refusing to replace existing non-symlink directory ${dt_mount} with vendor devicetree" >&2
+      exit 1
+    fi
+    mkdir -p "$(dirname "${dt_mount}")"
+    local rel_dt
+    rel_dt="$(python3 -c 'import os, sys; print(os.path.relpath(sys.argv[1], sys.argv[2]))' "${dt_dir}" "$(dirname "${dt_mount}")")"
+    ln -sfn "${rel_dt}" "${dt_mount}"
+    echo "  vendor DT    : ${dt_mount} -> ${rel_dt}"
+  fi
+
+  local patch_files=()
+  local patch_manifest="${BUILD_WORKDIR}/patches-manifest-${DEVICE}.tsv"
+  rm -f "${patch_manifest}"
+  shopt -s nullglob
+  if [[ -d "${REPO_ROOT}/kernel/patches/${KERNEL_BACKEND}" ]]; then
+    for pf in "${REPO_ROOT}/kernel/patches/${KERNEL_BACKEND}"/*.patch; do
+      patch_files+=("${pf}")
+    done
+  fi
+  shopt -u nullglob
+
+  local src_is_git=0 dt_is_git=1
+  if [[ -d "${src_dir}/.git" || -f "${src_dir}/.git" ]]; then
+    src_is_git=1
+  fi
+  if [[ -n "${dt_dir}" && ! -d "${dt_dir}/.git" && ! -f "${dt_dir}/.git" ]]; then
+    dt_is_git=0
+  fi
+  if [[ "${src_is_git}" == "1" && "${dt_is_git}" == "1" ]]; then
+    local patch_src_dir="${dt_dir:-${src_dir}}"
+    local patch_src_label="${dt_dir:+${dt_label}}"
+    patch_src_label="${patch_src_label:-${src_label}}"
+    python3 "${REPO_ROOT}/kernel/apply_patches.py" \
+      --ack-dir "${src_dir}" \
+      --src-dir "${patch_src_dir}" \
+      --ack-label "${src_label}" \
+      --src-label "${patch_src_label}" \
+      --mode "${BUILD_MODE}" \
+      --patches-root "${REPO_ROOT}/kernel/patches" \
+      --manifest "${patch_manifest}" \
+      -- ${patch_files[@]+"${patch_files[@]}"}
+  elif [[ "${#patch_files[@]}" -gt 0 && "${BUILD_MODE}" == "custom" ]]; then
+    echo "ERROR: ${KERNEL_BACKEND} has ${#patch_files[@]} patch(es) under kernel/patches/${KERNEL_BACKEND}/, which requires Git checkouts for KERNEL_SRC_DIR${dt_dir:+ and KERNEL_DT_SRC_DIR}" >&2
+    exit 1
+  fi
+
+  local use_llvm="${KERNEL_USE_LLVM:-0}"
+  if [[ -n "${LLVM:-}" && "${LLVM}" != "0" ]]; then
+    use_llvm="1"
+  fi
+
   local cross="${CROSS_COMPILE:-}"
-  if [[ -z "${cross}" && "${host_arch}" != "aarch64" ]]; then
+  if [[ "${use_llvm}" == "1" ]]; then
+    if ! command -v clang >/dev/null 2>&1 || ! command -v ld.lld >/dev/null 2>&1; then
+      echo "ERROR: KERNEL_BACKEND=${KERNEL_BACKEND} with LLVM requires clang and ld.lld (install clang lld llvm)" >&2
+      exit 1
+    fi
+  elif [[ -z "${cross}" && "${host_arch}" != "aarch64" ]]; then
     if command -v aarch64-linux-gnu-gcc >/dev/null 2>&1; then
       cross="aarch64-linux-gnu-"
     else
@@ -218,13 +290,30 @@ build_mainline() {
   if [[ -n "${cross}" ]]; then
     make_args+=("CROSS_COMPILE=${cross}")
   fi
-  if [[ -n "${LLVM:-}" ]]; then
-    make_args+=("LLVM=${LLVM}")
+  if [[ "${use_llvm}" == "1" ]]; then
+    make_args+=("LLVM=${LLVM:-1}" "LLVM_IAS=1")
   fi
 
   mkdir -p "${kbuild_out}"
-  echo "--- Configuring mainline kernel (${defconfig}, mode=${BUILD_MODE}) ---"
+  echo "--- Configuring ${KERNEL_BACKEND} kernel (${defconfig}, mode=${BUILD_MODE}) ---"
   make "${make_args[@]}" "${defconfig}"
+
+  if [[ -n "${KERNEL_BASE_FRAGMENTS:-}" ]]; then
+    local cfg_root="${src_dir}/arch/${DEVICE_ARCH:-arm64}/configs"
+    for bfrag in ${KERNEL_BASE_FRAGMENTS}; do
+      local bfrag_path="${cfg_root}/${bfrag}"
+      if [[ ! -f "${bfrag_path}" ]]; then
+        echo "ERROR: KERNEL_BASE_FRAGMENTS entry not found: ${bfrag_path}" >&2
+        exit 1
+      fi
+      echo "--- Merging base vendor config: ${bfrag} ---"
+      python3 "${REPO_ROOT}/kernel/merge_fragment.py" \
+        "${kbuild_out}/.config" \
+        "${bfrag_path}" \
+        --output "${kbuild_out}/.config"
+    done
+    make "${make_args[@]}" olddefconfig
+  fi
 
   if [[ "${BUILD_MODE}" == "custom" ]]; then
     local frags=("${REPO_ROOT}/kernel/headless.fragment")
@@ -244,19 +333,44 @@ build_mainline() {
     exit 1
   fi
 
-  echo "--- Building mainline ${img_target}, dtbs, and modules ---"
-  make "${make_args[@]}" "${img_target}" dtbs modules
+  if [[ "${KERNEL_BACKEND}" == "motorola-6.1" ]] && grep -q '^CONFIG_WERROR=y$' "${kbuild_out}/.config"; then
+    # Older Qualcomm/Android 6.1 vendor drivers (e.g. kernel/sched/walt/walt.c) were compiled
+    # with AOSP Clang 17 and emit -Wformat warnings that fail -Werror under distro Clang 18+.
+    echo "--- Disabling CONFIG_WERROR for ${KERNEL_BACKEND} (distro Clang compatibility) ---"
+    bash "${src_dir}/scripts/config" --file "${kbuild_out}/.config" --disable WERROR
+    make "${make_args[@]}" olddefconfig
+  fi
+
+  local dtc_env_flags="${DTC_FLAGS:-}"
+  if [[ "${HAS_DTBO:-0}" == "1" || "${KERNEL_BACKEND}" == "motorola-6.1" ]]; then
+    # Pass -@ via environment (not a Make CLI override) so Kbuild's `DTC_FLAGS += ...`
+    # preserves default/per-target flags while emitting /__symbols__ for DTBO overlays.
+    case " ${dtc_env_flags} " in
+      *" -@ "*) ;;
+      *) dtc_env_flags="${dtc_env_flags:+${dtc_env_flags} }-@" ;;
+    esac
+  fi
+
+  echo "--- Building ${KERNEL_BACKEND} ${img_target}, dtbs, and modules ---"
+  if [[ -n "${dtc_env_flags}" ]]; then
+    DTC_FLAGS="${dtc_env_flags}" make "${make_args[@]}" "${img_target}" dtbs modules
+  else
+    make "${make_args[@]}" "${img_target}" dtbs modules
+  fi
 
   local kver
   kver="$(make -s "${make_args[@]}" kernelrelease)"
   echo "  kernelrelease : ${kver}"
 
-  echo "--- Staging mainline kernel artifacts -> ${KERNEL_OUT} ---"
+  echo "--- Staging ${KERNEL_BACKEND} kernel artifacts -> ${KERNEL_OUT} ---"
   rm -rf "${KERNEL_OUT:?}"/*
   printf '%s\n' "${kver}" > "${KERNEL_OUT}/kernel.release"
   cp "${kbuild_out}/.config" "${KERNEL_OUT}/kernel.config"
   if [[ -f "${kbuild_out}/System.map" ]]; then
     cp "${kbuild_out}/System.map" "${KERNEL_OUT}/System.map"
+  fi
+  if [[ -f "${patch_manifest}" ]]; then
+    cp -a "${patch_manifest}" "${KERNEL_OUT}/patches-manifest.tsv"
   fi
 
   local boot_img_dir="${kbuild_out}/arch/${DEVICE_ARCH:-arm64}/boot"
@@ -307,16 +421,19 @@ build_mainline() {
         fi
         dtbo_inputs+=("${ovl_src}")
       done
+      local dtbo_page_size="${DTBO_PAGESIZE:-4096}"
       if command -v mkdtimg >/dev/null 2>&1; then
-        mkdtimg create "${KERNEL_OUT}/${DTBO_FILE}" "${dtbo_inputs[@]}"
+        mkdtimg create "${KERNEL_OUT}/${DTBO_FILE}" "--page_size=${dtbo_page_size}" "${dtbo_inputs[@]}"
       elif command -v mkdtboimg.py >/dev/null 2>&1; then
-        mkdtboimg.py create "${KERNEL_OUT}/${DTBO_FILE}" "${dtbo_inputs[@]}"
+        mkdtboimg.py create "${KERNEL_OUT}/${DTBO_FILE}" "--page_size=${dtbo_page_size}" "${dtbo_inputs[@]}"
+      elif [[ -f "${REPO_ROOT}/tools/mkdtboimg.py" ]]; then
+        python3 "${REPO_ROOT}/tools/mkdtboimg.py" create "${KERNEL_OUT}/${DTBO_FILE}" "--page_size=${dtbo_page_size}" "${dtbo_inputs[@]}"
       else
-        echo "ERROR: HAS_DTBO=1 with DTBO_FILES requires mkdtimg or mkdtboimg.py" >&2
+        echo "ERROR: HAS_DTBO=1 with DTBO_FILES requires mkdtimg, mkdtboimg.py, or tools/mkdtboimg.py" >&2
         exit 1
       fi
     else
-      echo "ERROR: KERNEL_BACKEND=mainline with HAS_DTBO=1 requires PREBUILT_DTBO or DTBO_FILES (or set HAS_DTBO=0)" >&2
+      echo "ERROR: KERNEL_BACKEND=${KERNEL_BACKEND} with HAS_DTBO=1 requires PREBUILT_DTBO or DTBO_FILES (or set HAS_DTBO=0)" >&2
       exit 1
     fi
   fi
@@ -325,7 +442,29 @@ build_mainline() {
   rm -f "${KERNEL_OUT}/lib/modules/${kver}/build" "${KERNEL_OUT}/lib/modules/${kver}/source"
 
   local mod_cnt
-  mod_cnt="$(find "${KERNEL_OUT}/lib/modules/${kver}" -name '*.ko*' 2>/dev/null | wc -l | tr -d '[:space:]')"
+  mod_cnt="$(find "${KERNEL_OUT}/lib/modules/${kver}" -type f \( -name '*.ko' -o -name '*.ko.*' \) 2>/dev/null | wc -l | tr -d '[:space:]')"
+
+  if [[ "${mod_cnt}" -gt 0 ]] && grep -q '^CONFIG_MODULE_SIG_ALL=y$' "${KERNEL_OUT}/kernel.config"; then
+    echo "--- Checking module signature trailers (CONFIG_MODULE_SIG_ALL=y) ---"
+    local unsigned_count=0 compressed_count=0 checked_count=0
+    while IFS= read -r ko; do
+      if [[ "${ko}" != *.ko ]]; then
+        echo "ERROR: cannot inspect signature trailer on compressed module: ${ko}" >&2
+        compressed_count=$((compressed_count + 1))
+        continue
+      fi
+      checked_count=$((checked_count + 1))
+      if ! tail -c 28 "${ko}" | grep -qa "Module signature appended"; then
+        echo "ERROR: module is missing signature trailer: ${ko}" >&2
+        unsigned_count=$((unsigned_count + 1))
+      fi
+    done < <(find "${KERNEL_OUT}/lib/modules/${kver}" -type f \( -name '*.ko' -o -name '*.ko.*' \) | sort)
+    if [[ "${compressed_count}" -gt 0 || "${unsigned_count}" -gt 0 ]]; then
+      echo "ERROR: module signature check failed (unsigned=${unsigned_count}, compressed=${compressed_count}, total=${mod_cnt})" >&2
+      exit 1
+    fi
+    echo "  Verified ${checked_count}/${mod_cnt} .ko modules carry appended signature trailer"
+  fi
 
   local check_cfg="${CHECK_CONFIG_SH:-/opt/headless-phone/check-config.sh}"
   if [[ -x "${check_cfg}" ]]; then
@@ -334,9 +473,23 @@ build_mainline() {
     cat "${KERNEL_OUT}/check-config.txt"
   fi
 
+  local effective_lto="none"
+  if grep -q '^CONFIG_LTO_CLANG_FULL=y$' "${KERNEL_OUT}/kernel.config"; then
+    effective_lto="full"
+  elif grep -q '^CONFIG_LTO_CLANG_THIN=y$' "${KERNEL_OUT}/kernel.config"; then
+    effective_lto="thin"
+  fi
+
   local src_sha="local"
-  if [[ -d "${src_dir}/.git" ]]; then
+  if [[ -d "${src_dir}/.git" || -f "${src_dir}/.git" ]]; then
     src_sha="$(git -C "${src_dir}" rev-parse HEAD)"
+  fi
+  local dt_sha=""
+  if [[ -n "${dt_dir}" ]]; then
+    dt_sha="local"
+    if [[ -d "${dt_dir}/.git" || -f "${dt_dir}/.git" ]]; then
+      dt_sha="$(git -C "${dt_dir}" rev-parse HEAD)"
+    fi
   fi
   local scratch_kb
   scratch_kb="$(du -sk "${BUILD_WORKDIR}" 2>/dev/null | awk '{print $1}' || echo 0)"
@@ -345,11 +498,14 @@ DEVICE=${DEVICE}
 KERNEL_BACKEND=${KERNEL_BACKEND}
 MAINLINE_DEFCONFIG=${defconfig}
 BUILD_MODE=${BUILD_MODE}
+LTO_MODE=${effective_lto}
 KERNEL_RELEASE=${kver}
 KERNEL_SHA=${src_sha}
+${dt_sha:+KERNEL_DT_SHA=${dt_sha}}
 MODULE_COUNT=${mod_cnt}
 SCRATCH_MIB=$((scratch_kb / 1024))
 EOF
+  sed -i '/^$/d' "${KERNEL_OUT}/build-info.txt"
   echo "=== Kernel build complete ==="
   cat "${KERNEL_OUT}/build-info.txt"
 }
@@ -662,11 +818,11 @@ case "${KERNEL_BACKEND}" in
       "sync-script" \
       "common"
     ;;
-  mainline)
+  mainline|motorola-6.1)
     build_mainline
     ;;
   *)
-    echo "ERROR: unsupported KERNEL_BACKEND='${KERNEL_BACKEND}' (expected grapheneos-6.1, grapheneos-6.18, or mainline)" >&2
+    echo "ERROR: unsupported KERNEL_BACKEND='${KERNEL_BACKEND}' (expected grapheneos-6.1, grapheneos-6.18, motorola-6.1, or mainline)" >&2
     exit 1
     ;;
 esac

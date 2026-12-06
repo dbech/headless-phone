@@ -34,6 +34,12 @@ export interface FastbootLogEntry {
   message: string;
 }
 
+export type FastbootVarResult =
+  | { status: "ok"; value: string }
+  | { status: "unsupported" | "fail"; reason: string };
+
+const UNSUPPORTED_VAR_RE = /^\s*$|not\s*found|unknown|unsupported|not\s*supported|invalid\s*argument/i;
+
 export class FastbootProtocolError extends Error {
   readonly code: "FAIL" | "TIMEOUT" | "USB_IO" | "UNCERTAIN" | "PROTOCOL";
   constructor(
@@ -78,10 +84,10 @@ export function describeWebUsbError(err: unknown): string {
       return "No fastboot device was selected in the browser USB picker.";
     }
     if (err.name === "SecurityError") {
-      return "USB permission denied. On Linux, install udev rules for Google Vendor ID 18d1; on Windows, ensure Google USB Driver / WinUSB is bound via Zadig.";
+      return "USB permission denied. On Linux, install udev rules for your phone's USB vendor ID (18d1 for Google Pixel, 22b8 for Motorola); on Windows, bind WinUSB via the vendor driver or Zadig.";
     }
     if (err.name === "NetworkError") {
-      return "Failed to claim the USB interface. Close any other program using the phone (native fastboot, adb, Android Studio) or install WinUSB / Google USB Driver on Windows.";
+      return "Failed to claim the USB interface. Close any other program using the phone (native fastboot, adb, Android Studio) or install WinUSB / the vendor USB driver on Windows.";
     }
     if (err.name === "InvalidStateError") {
       return "USB device was disconnected or reset. Reconnect the cable and click Connect Device again.";
@@ -232,7 +238,7 @@ export class WebUsbFastbootClient {
     this.activeSessionId = this.nextSessionId++;
     this.log(
       "ok",
-      `Connected WebUSB fastboot device (${device.manufacturerName ?? "Google"} ${device.productName ?? "Fastboot"})`
+      `Connected WebUSB fastboot device (${device.manufacturerName ?? "Unknown"} ${device.productName ?? "Fastboot"})`
     );
   }
 
@@ -395,16 +401,27 @@ export class WebUsbFastbootClient {
     return resp.payload;
   }
 
-  async getVar(name: string): Promise<string | null> {
+  async getVarDetailed(name: string): Promise<FastbootVarResult> {
     try {
       const val = await this.runCommand(`getvar:${name}`);
-      return val.trim();
+      return { status: "ok", value: val.trim() };
     } catch (err) {
       if (err instanceof FastbootProtocolError && err.code === "FAIL") {
-        return null;
+        // Extract raw bootloader reason after "Fastboot FAIL (...): "
+        const colonIdx = err.message.indexOf("): ");
+        const reason = colonIdx >= 0 ? err.message.slice(colonIdx + 3).trim() : err.message.trim();
+        return {
+          status: UNSUPPORTED_VAR_RE.test(reason) ? "unsupported" : "fail",
+          reason,
+        };
       }
       throw err;
     }
+  }
+
+  async getVar(name: string): Promise<string | null> {
+    const res = await this.getVarDetailed(name);
+    return res.status === "ok" ? res.value : null;
   }
 
   async downloadStream(

@@ -23,12 +23,12 @@ The browser installer at [**headless-phone.funnyhat.club**](https://headless-pho
    Power off or reboot the phone while holding **Volume Down** until the bootloader screen appears. Connect the phone to your computer with a USB-C data cable.
 
    <Aside type="note" title="Windows USB driver">
-     If Windows does not expose the fastboot interface to WebUSB, install the Google USB Driver (or bind WinUSB via Zadig) for the `Android Bootloader Interface` (`class 0xff / subclass 0x42 / protocol 0x03`).
+     If Windows does not expose the fastboot interface to WebUSB, install your vendor's USB driver (Google USB Driver for vendor ID `18d1`, or Motorola Device Manager for vendor ID `22b8`) or bind WinUSB via Zadig for the `Android Bootloader Interface` (`class 0xff / subclass 0x42 / protocol 0x03`).
    </Aside>
 
 2. **Open [headless-phone.funnyhat.club](https://headless-phone.funnyhat.club/) and select your device & image source**
 
-   Pick your device (e.g., Pixel 6 Pro `raven`). Device profiles in `web/` are auto-synced from `devices/*/device.env` so partition sizes, `HAS_INIT_BOOT`, `BOOTCTRL_BACKEND`, and `BOOTCTRL_ALLOW_BOOTLOADERS` always match the repository.
+   Pick your device (e.g., Pixel 6 Pro `raven`; unverified profiles such as `oriole` and Moto G85 5G `malmo` stay hidden under **Show experimental devices** until tested on real hardware with a validated `hardware-verification.json`). Device profiles in `web/` are auto-synced from `devices/*/device.env` so partition sizes, `HAS_INIT_BOOT`, `USB_VENDOR_ID`, `DEVICE_UNLOCK_METHOD`, `BOOTCTRL_BACKEND`, and `BOOTCTRL_ALLOW_BOOTLOADERS` always match the repository.
 
    Choose either:
    - **GitHub Release** (streamed through the same-origin Cloudflare Pages Functions proxy `/api/releases/*`), or
@@ -48,8 +48,8 @@ The browser installer at [**headless-phone.funnyhat.club**](https://headless-pho
 
 4. **Connect & run preflight checks**
 
-   Click **Connect device** and select your Pixel in the browser USB picker. The installer queries bootloader variables without mutating anything:
-   - Verifies `product` matches the selected device, `unlocked == yes`, `is-userspace != yes` (bootloader fastboot, not `fastbootd`), and `slot-count == 2`.
+   Click **Connect phone** and select your device in the browser USB picker. The installer queries bootloader variables without mutating anything:
+   - Verifies `product` matches the selected device, bootloader unlock state (`unlocked == yes`, or Motorola `securestate == flashing_unlocked` when `unlocked` is omitted), `is-userspace != yes` (bootloader fastboot, not `fastbootd`), and `slot-count == 2`.
    - Defaults to installing on the **currently active slot** whose `version-bootloader` was just verified in fastboot (so installs don't jump onto an unverified inactive slot); you can still manually pick the other slot if desired, in which case the installer warns that the inactive slot's bootloader couldn't be verified.
    - Checks active `version-bootloader` against `BOOTCTRL_ALLOW_BOOTLOADERS` and warns if the bootloader is untested or the device profile is experimental (`BOOTCTRL_BACKEND="none"`).
    - Predicts your fallback mDNS hostname locally (`<codename>-<last-6-of-serial>.local`) — the serial never leaves your browser.

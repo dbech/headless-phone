@@ -188,3 +188,87 @@ export function assertBootBundleDeviceMatch(
     );
   }
 }
+
+export interface LooseBootImageSet {
+  bootImg: Uint8Array;
+  vendorBootImg: Uint8Array;
+  dtboImg: Uint8Array;
+  initBootImg?: Uint8Array;
+}
+
+function readAscii(bytes: Uint8Array, offset: number, len: number): string {
+  return new TextDecoder("ascii").decode(bytes.subarray(offset, offset + len));
+}
+
+/**
+ * Validate binary headers of loose local boot images against the selected device profile's
+ * boot header version and split-init_boot layout before flashing.
+ */
+export function validateLooseBootImages(
+  device: { codename: string; bootHeaderVersion: number; hasInitBoot: boolean },
+  images: LooseBootImageSet
+): void {
+  const { bootImg, vendorBootImg, dtboImg, initBootImg } = images;
+
+  if (bootImg.byteLength < 64 || readAscii(bootImg, 0, 8) !== "ANDROID!") {
+    throw new FastbootGuardrailError("Local boot.img is not a valid ANDROID! boot image.");
+  }
+  const bootView = new DataView(bootImg.buffer, bootImg.byteOffset, bootImg.byteLength);
+  const bootKernelSize = bootView.getUint32(8, true);
+  const bootRamdiskSize = bootView.getUint32(12, true);
+  const bootHeaderVer = bootView.getUint32(40, true);
+  if (bootHeaderVer !== device.bootHeaderVersion) {
+    throw new FastbootGuardrailError(
+      `Local boot.img has Android boot header v${bootHeaderVer}, but '${device.codename}' requires v${device.bootHeaderVersion}.`
+    );
+  }
+  if (bootKernelSize === 0) {
+    throw new FastbootGuardrailError("Local boot.img has kernel_size=0 (did you select init_boot.img by mistake?).");
+  }
+  if (device.hasInitBoot && bootRamdiskSize > 0) {
+    throw new FastbootGuardrailError(
+      `Local boot.img carries a ramdisk (${bootRamdiskSize} B), but '${device.codename}' uses split init_boot (kernel-only boot.img).`
+    );
+  }
+  if (!device.hasInitBoot && bootRamdiskSize === 0) {
+    throw new FastbootGuardrailError(
+      `Local boot.img has ramdisk_size=0, but '${device.codename}' does not use init_boot and requires the ramdisk in boot.img.`
+    );
+  }
+
+  if (device.hasInitBoot) {
+    if (!initBootImg || initBootImg.byteLength < 64 || readAscii(initBootImg, 0, 8) !== "ANDROID!") {
+      throw new FastbootGuardrailError(
+        `Local init_boot.img is missing or not a valid ANDROID! image (required by '${device.codename}').`
+      );
+    }
+    const ibView = new DataView(initBootImg.buffer, initBootImg.byteOffset, initBootImg.byteLength);
+    const ibKernelSize = ibView.getUint32(8, true);
+    const ibRamdiskSize = ibView.getUint32(12, true);
+    const ibHeaderVer = ibView.getUint32(40, true);
+    if (ibHeaderVer !== 4 || ibKernelSize !== 0 || ibRamdiskSize === 0) {
+      throw new FastbootGuardrailError(
+        `Local init_boot.img has invalid Header v4 layout (ver=${ibHeaderVer}, kernel_size=${ibKernelSize}, ramdisk_size=${ibRamdiskSize}).`
+      );
+    }
+  }
+
+  if (vendorBootImg.byteLength < 64 || readAscii(vendorBootImg, 0, 8) !== "VNDRBOOT") {
+    throw new FastbootGuardrailError("Local vendor_boot.img is not a valid VNDRBOOT image.");
+  }
+  const vbView = new DataView(vendorBootImg.buffer, vendorBootImg.byteOffset, vendorBootImg.byteLength);
+  const vbHeaderVer = vbView.getUint32(8, true);
+  if (vbHeaderVer !== device.bootHeaderVersion) {
+    throw new FastbootGuardrailError(
+      `Local vendor_boot.img has VNDRBOOT v${vbHeaderVer}, but '${device.codename}' requires v${device.bootHeaderVersion}.`
+    );
+  }
+
+  if (dtboImg.byteLength < 32) {
+    throw new FastbootGuardrailError("Local dtbo.img is too short to be a valid DTBO image.");
+  }
+  const dtboView = new DataView(dtboImg.buffer, dtboImg.byteOffset, dtboImg.byteLength);
+  if (dtboView.getUint32(0, false) !== 0xd7b7ab1e) {
+    throw new FastbootGuardrailError("Local dtbo.img is not a valid AOSP DTBO image (bad magic).");
+  }
+}

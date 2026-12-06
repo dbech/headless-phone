@@ -1,0 +1,33 @@
+From: headless-phone <headless-phone@local>
+Subject: [PATCH] arm64: dts: qcom: blair-moto: allow Docker memory cgroups and permissive fw_devlink
+
+Motorola's base devicetree for blair (qcom/blair-moto-common-base.dtsi)
+hardcodes two Android-only kernel parameters in /chosen/bootargs:
+
+  1. `cgroup.memory=nokmem,nosocket`, which disables kernel memory and socket
+     memory accounting required by Docker CE and systemd cgroup v2 containers.
+  2. `fw_devlink.strict=1`, which can stall probe of in-tree drivers (such as
+     UFS, USB-C, or PMIC consumers) when out-of-tree Android vendor modules
+     are not loaded in a minimal Linux initramfs.
+
+Drop `cgroup.memory=nokmem,nosocket` and switch `fw_devlink.strict=1` to
+`fw_devlink=permissive` so headless Debian and Docker boot reliably on
+Motorola blair devices (including Moto G85 5G / malmo).
+
+SPDX-License-Identifier: GPL-2.0-only
+---
+ qcom/blair-moto-common-base.dtsi | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/qcom/blair-moto-common-base.dtsi b/qcom/blair-moto-common-base.dtsi
+index 111111111111..222222222222 100644
+--- a/qcom/blair-moto-common-base.dtsi
++++ b/qcom/blair-moto-common-base.dtsi
+@@ -51,6 +51,6 @@
+ /* bootargs originally copied from blair.dtsi by removing <loglevel=6 log_buf_len=256K> */
+ /* override bootargs in order to config loglevel and log_buf_len based on build variant */
+ &chosen {
+-	bootargs = "console=ttyMSM0,115200n8 earlycon=qcom_geni,0x04C8C000 qcom_geni_serial.con_enabled=1 swiotlb=noforce kernel.panic_on_rcu_stall=1 rcupdate.rcu_expedited=1 fw_devlink.strict=1 service_locator.enable=1 rcu_nocbs=0-7 kpti=off irqaffinity=0-1 cpufreq.default_governor=performance sysctl.kernel.sched_pelt_multiplier=4 no-steal-acc cgroup.memory=nokmem,nosocket printk.console_no_auto_verbose=1 kasan=off loop.max_part=7 can.stats_timer=0  firmware_class.path=/vendor/firmware_mnt/image pcie_ports=compat disable_dma32=on";
++	bootargs = "console=ttyMSM0,115200n8 earlycon=qcom_geni,0x04C8C000 qcom_geni_serial.con_enabled=1 swiotlb=noforce kernel.panic_on_rcu_stall=1 rcupdate.rcu_expedited=1 fw_devlink=permissive service_locator.enable=1 rcu_nocbs=0-7 kpti=off irqaffinity=0-1 cpufreq.default_governor=performance sysctl.kernel.sched_pelt_multiplier=4 no-steal-acc printk.console_no_auto_verbose=1 kasan=off loop.max_part=7 can.stats_timer=0  firmware_class.path=/vendor/firmware_mnt/image pcie_ports=compat disable_dma32=on";
+ };
+ 

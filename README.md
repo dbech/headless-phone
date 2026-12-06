@@ -25,10 +25,13 @@ Turn cracked-screen or retired Pixel phones into silent, low-power Linux servers
 | Device | Codename | SoC / Kernel Backend | Status | Notes |
 |---|---|---|---|---|
 | **Google Pixel 6 Pro** | `raven` | Tensor GS101 / `grapheneos-6.1` (`raviole`) | **Verified live** | Wired GigE, Wi-Fi 6, Docker, `devinfo` A/B slot-success, OLED off, charge cap, watchdog |
-| **Google Pixel 6** | `oriole` | Tensor GS101 / `grapheneos-6.1` (`raviole`) | **Profile ready** | Shares `raviole` Kleaf target & Header v4 layout; awaiting hardware verification (`BOOTCTRL_BACKEND="none"`) |
+| **Google Pixel 6** | `oriole` | Tensor GS101 / `grapheneos-6.1` (`raviole`) | **Experimental** | Shares `raviole` Kleaf target & Header v4 layout; awaiting hardware verification (`BOOTCTRL_BACKEND="none"`) |
+| **Motorola Moto G85 5G** | `malmo` | Snapdragon 6s Gen 3 (`sm6375`) / `motorola-6.1` | **Experimental** | Header v4 (`init_boot` + `vendor_boot` + `dtbo`), Motorola Unlock Portal required, USB 2.0 Ethernet; awaiting hardware bring-up ([bring-up guide](devices/malmo/BRINGUP-GUIDE.md)) |
 | **Pixel 7–9 & 10a** | `pantah`, `lynx`, `shusky`, `akita`, `caimito`, `tegu`, ... | Tensor GS201–G4 / `grapheneos-6.1` | Planned | Same kernel tree & fragment; Header v4 with separate `init_boot` |
 | **Pixel 10 series** | `rango`, `mustang`, `blazer`, `frankel` | Tensor G5 / `grapheneos-6.18` | Planned | Kleaf 6.18 backend with `init_boot` |
 | **Mainline Linux phones** | e.g. `flame` (Pixel 4), future mainline `gs101` | Upstream Linux (`mainline`) | Planned | Standard `Image.gz` + DTBs sharing the same Debian rootfs and flasher |
+
+> **Hardware-verification gate:** Devices stay marked **Experimental** on the website and in `web/` until tested on real hardware with a validated `devices/<codename>/hardware-verification.json` record enforced by `python3 tools/verify_device_profiles.py` and CI.
 
 ## Quick Start
 
@@ -36,7 +39,7 @@ Turn cracked-screen or retired Pixel phones into silent, low-power Linux servers
 
 ### 1. Prerequisites
 
-- A supported Pixel with an **unlocked bootloader** and stock GrapheneOS / factory firmware installed across **both** A/B slots (so `super`/`vendor` firmware blobs and matched bootloaders are present).
+- A supported phone with an **unlocked bootloader** and stock firmware installed across **both** A/B slots (so `super`/`vendor` firmware blobs and matched bootloaders are present). Note: Google Pixels unlock with `fastboot flashing unlock`; Motorola devices require Motorola's Bootloader Unlock Portal (`fastboot oem get_unlock_data` + `fastboot oem unlock <KEY>`) — see [devices/malmo/BRINGUP-GUIDE.md](devices/malmo/BRINGUP-GUIDE.md).
 - Host machine (Linux or Windows) with:
   - Android Platform Tools (`fastboot` ≥ 35.0.1)
   - Python 3.10+

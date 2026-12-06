@@ -376,14 +376,16 @@ export function FirstBootSettings({ device, config, onChange, validation, frigat
                     <select
                       id="cfg-frig-mode"
                       className="input"
-                      value={config.frigate.cameraMode}
+                      value={device.cameras.length === 0 ? "external-only" : config.frigate.cameraMode}
                       onChange={(e) => setFrigate({ cameraMode: e.target.value as "internal" | "external-only" })}
                     >
-                      <option value="internal">Phone cameras</option>
+                      <option value="internal" disabled={device.cameras.length === 0}>
+                        Phone cameras{device.cameras.length === 0 ? " (unsupported on this device)" : ""}
+                      </option>
                       <option value="external-only">External RTSP only</option>
                     </select>
                   </Field>
-                  {config.frigate.cameraMode === "internal" && (
+                  {config.frigate.cameraMode === "internal" && device.cameras.length > 0 && (
                     <Field id="cfg-frig-cams" label="Lenses">
                       <select
                         id="cfg-frig-cams"

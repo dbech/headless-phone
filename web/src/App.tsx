@@ -208,7 +208,14 @@ export function App() {
   const handleSelectDevice = (dev: DeviceProfile) => {
     setSelectedDevice(dev);
     invalidatePreflight();
-    setConfig((prev) => ({ ...prev, frigate: { ...prev.frigate, cameras: dev.cameras[0]?.id ?? "rear,front" } }));
+    setConfig((prev) => ({
+      ...prev,
+      frigate: {
+        ...prev.frigate,
+        cameraMode: dev.cameras.length === 0 ? "external-only" : prev.frigate.cameraMode,
+        cameras: dev.cameras[0]?.id ?? "rear,front",
+      },
+    }));
     const latest = releases.find((r) => Boolean(r.devices[dev.codename]?.bootBundle));
     dispatchImage({ type: "select_device", releaseTag: latest?.tag ?? "" });
   };
@@ -241,7 +248,13 @@ export function App() {
     setLogs([]);
     setIsFlashing(false);
     setIsConnecting(false);
-    setConfig(createDefaultConfig());
+    const resetCfg = createDefaultConfig();
+    if (selectedDevice.cameras.length === 0) {
+      resetCfg.frigate.cameraMode = "external-only";
+    } else {
+      resetCfg.frigate.cameras = selectedDevice.cameras[0]!.id;
+    }
+    setConfig(resetCfg);
     const latest = releases.find((r) => Boolean(r.devices[selectedDevice.codename]?.bootBundle));
     dispatchImage({ type: "reset_all", releaseTag: latest?.tag ?? "" });
     setTargetSlot("b");

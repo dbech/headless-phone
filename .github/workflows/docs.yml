@@ -4,10 +4,16 @@ on:
   push:
     paths:
       - 'docs-site/**'
+      - 'devices/*/device.env'
+      - 'devices/*/hardware-verification.json'
+      - 'tools/verify_device_profiles.py'
       - '.github/workflows/docs.yml'
   pull_request:
     paths:
       - 'docs-site/**'
+      - 'devices/*/device.env'
+      - 'devices/*/hardware-verification.json'
+      - 'tools/verify_device_profiles.py'
       - '.github/workflows/docs.yml'
   workflow_dispatch:
 
@@ -38,6 +44,9 @@ jobs:
           node-version: '>=22.23.4 <23'
           cache: pnpm
           cache-dependency-path: docs-site/pnpm-lock.yaml
+
+      - name: Verify hardware-verification gate & docs status tables
+        run: python3 tools/verify_device_profiles.py
 
       - name: Install docs dependencies
         working-directory: docs-site

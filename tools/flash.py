@@ -33,10 +33,13 @@ from mkconfig import build_seed, load_yaml_config, write_seed_dir
 from triage import (
     _parse_int_size,
     classify_fastboot_layout,
+    find_fastboot_getvar_conflicts,
+    is_fastboot_unlocked,
     list_fastboot_devices,
     parse_boot_image_stream,
     parse_fastboot_getvar,
 )
+from verify_device_profiles import parse_env_file as parse_device_env_file
 
 SEED_EXT4_DIR = "/var/lib/cloud/seed/nocloud"
 ALLOWED_BOOT_PARTITIONS = ("boot", "init_boot", "vendor_boot", "vendor_kernel_boot", "dtbo")
@@ -812,6 +815,20 @@ def _probe_fastboot_getvar(fastboot: str, serial: str, var_name: str) -> tuple[b
     return True, parse_fastboot_getvar(combined)
 
 
+def _resolve_device_unlock_method(expected_device: str) -> str:
+    """Resolve DEVICE_UNLOCK_METHOD from devices/<codename>/device.env (defaults to standard-fastboot)."""
+    if not expected_device:
+        return "standard-fastboot"
+    env_path = Path(__file__).resolve().parent.parent / "devices" / expected_device / "device.env"
+    if not env_path.is_file():
+        return "standard-fastboot"
+    try:
+        parsed = parse_device_env_file(env_path.read_text(encoding="utf-8"), source_label=str(env_path), strict=False)
+    except (OSError, ValueError):
+        return "standard-fastboot"
+    return parsed.get("DEVICE_UNLOCK_METHOD", "standard-fastboot").strip()
+
+
 def preflight_fastboot_device(
     *,
     fastboot: str,
@@ -836,12 +853,19 @@ def preflight_fastboot_device(
         raise SystemExit(f"ERROR: fastboot -s {serial} getvar all failed (rc={res.returncode}): {combined}")
 
     kv = parse_fastboot_getvar(combined)
-    layout = classify_fastboot_layout(kv)
-
-    unlocked = str(layout.get("unlocked") or "").strip().lower()
-    if unlocked != "yes":
+    conflicts = find_fastboot_getvar_conflicts(combined)
+    if conflicts:
+        conflict_desc = ", ".join(f"{k}={vals}" for k, vals in sorted(conflicts.items()))
         raise SystemExit(
-            f"ERROR: device {serial} bootloader is not unlocked (unlocked={unlocked or '<unknown>'}); refusing operation"
+            f"ERROR: device {serial} reported conflicting fastboot variables ({conflict_desc}); refusing operation"
+        )
+    layout = classify_fastboot_layout(kv, conflicts=conflicts)
+
+    is_userspace = str(layout.get("is_userspace") or "").strip().lower()
+    if is_userspace == "yes":
+        raise SystemExit(
+            f"ERROR: device {serial} is in userspace fastbootd (is-userspace=yes); "
+            "reboot into bootloader fastboot (`fastboot reboot bootloader`) before flashing"
         )
 
     actual_product = str(layout.get("product") or "").strip()
@@ -853,6 +877,16 @@ def preflight_fastboot_device(
     if actual_product != expected_device:
         raise SystemExit(
             f"ERROR: connected device product {actual_product!r} does not match bundle device {expected_device!r}"
+        )
+
+    unlock_method = _resolve_device_unlock_method(expected_device)
+    allow_moto_ss = unlock_method == "motorola-portal"
+    if not is_fastboot_unlocked(layout, allow_motorola_securestate=allow_moto_ss):
+        unlocked = str(layout.get("unlocked") or "").strip().lower()
+        securestate = str(layout.get("securestate") or "").strip().lower()
+        raise SystemExit(
+            f"ERROR: device {serial} bootloader is not unlocked "
+            f"(unlocked={unlocked or '<unknown>'}, securestate={securestate or '<unknown>'}); refusing operation"
         )
 
     if ram_boot:
@@ -1133,6 +1167,16 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Optional vbmeta.img to flash with --disable-verity --disable-verification on the target slot",
     )
+    parser.add_argument(
+        "--vbmeta-system",
+        type=Path,
+        default=None,
+        help=(
+            "Optional matching stock vbmeta_system.img to flash as-is on the target slot "
+            "(AOSP fastboot skips flag rewrites on vbmeta_system and libavb rejects nonzero flags "
+            "on chained VBMeta; use --vbmeta to disable verification at top-level vbmeta)"
+        ),
+    )
     parser.add_argument("--config", type=Path, default=None, help="Optional YAML node config for pre-first-boot cloud-init seed")
     parser.add_argument("--hostname", default=None, help="Optional pre-first-boot hostname")
     parser.add_argument("--user", default=None, help="Optional admin username (default: pixel; non-default locks pixel)")
@@ -1159,8 +1203,10 @@ def main(argv: list[str] | None = None) -> int:
         )
 
     if args.ram_boot:
-        if args.userdata is not None or args.vbmeta is not None:
-            raise SystemExit("ERROR: --ram-boot is non-destructive and cannot be combined with --userdata or --vbmeta")
+        if args.userdata is not None or args.vbmeta is not None or args.vbmeta_system is not None:
+            raise SystemExit(
+                "ERROR: --ram-boot is non-destructive and cannot be combined with --userdata, --vbmeta, or --vbmeta-system"
+            )
         if args.slot is not None:
             raise SystemExit("ERROR: --ram-boot does not flash a slot; omit --slot")
         multi_vendor = any(p in ("vendor_boot", "vendor_kernel_boot", "init_boot") for p, _ in plan)
@@ -1186,6 +1232,19 @@ def main(argv: list[str] | None = None) -> int:
         vinfo = _parse_image_file(args.vbmeta)
         if vinfo.get("format") != "vbmeta":
             raise SystemExit(f"ERROR: {args.vbmeta} is not a valid AVB0 vbmeta image")
+
+    if args.vbmeta_system is not None and not args.vbmeta_system.is_file():
+        raise SystemExit(f"ERROR: missing vbmeta_system image: {args.vbmeta_system}")
+    if args.vbmeta_system is not None:
+        vsinfo = _parse_image_file(args.vbmeta_system)
+        if vsinfo.get("format") != "vbmeta":
+            raise SystemExit(f"ERROR: {args.vbmeta_system} is not a valid AVB0 vbmeta image")
+        if vsinfo.get("flags", 0) != 0:
+            raise SystemExit(
+                f"ERROR: {args.vbmeta_system} has nonzero AVB flags={vsinfo['flags']:#x}; "
+                "AOSP libavb rejects nonzero flags on chained vbmeta_system partitions — "
+                "pass an unmodified stock vbmeta_system.img (flags=0) and use --vbmeta for top-level verification disable"
+            )
 
     if args.userdata is not None and not args.userdata.is_file():
         raise SystemExit(f"ERROR: missing userdata image: {args.userdata}")
@@ -1277,6 +1336,8 @@ def main(argv: list[str] | None = None) -> int:
         flash_targets: list[tuple[str, Path]] = []
         if args.vbmeta is not None:
             flash_targets.append((part_name("vbmeta"), args.vbmeta))
+        if args.vbmeta_system is not None:
+            flash_targets.append((part_name("vbmeta_system"), args.vbmeta_system))
         for part, fpath in plan:
             flash_targets.append((part_name(part), fpath))
         if userdata_to_flash is not None:
@@ -1301,6 +1362,16 @@ def main(argv: list[str] | None = None) -> int:
                 fastboot,
                 pinned_serial,
                 ["--disable-verity", "--disable-verification", "flash", part_name("vbmeta"), str(args.vbmeta)],
+                args.dry_run,
+            )
+        if args.vbmeta_system is not None:
+            # Chained VBMeta partitions must be flashed as-is: AOSP fastboot ignores
+            # --disable-verity/--disable-verification on vbmeta_system, and libavb rejects
+            # nonzero flags on chained VBMeta (verification is disabled via top-level --vbmeta).
+            run_fb(
+                fastboot,
+                pinned_serial,
+                ["flash", part_name("vbmeta_system"), str(args.vbmeta_system)],
                 args.dry_run,
             )
 

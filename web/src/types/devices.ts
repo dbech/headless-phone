@@ -13,21 +13,29 @@ export interface DevicePartitionLimits {
   init_boot: number;
 }
 
+export type DeviceUnlockMethod = "standard-fastboot" | "motorola-portal";
+
 export interface DeviceProfile {
   codename: string;
   name: string;
   arch: string;
   soc: string;
+  usbVendorId: string;
+  unlockMethod: DeviceUnlockMethod;
   kernelBackend: string;
   kleafTarget: string;
   bootHeaderVersion: number;
   hasInitBoot: boolean;
+  hasVendorBoot: boolean;
+  hasDtbo: boolean;
   rootfsPartition: string;
   rootfsLabel: string;
   partitionLimits: DevicePartitionLimits;
   bootctrlBackend: string;
   allowedBootloaders: string[];
   verificationStatus: "verified" | "experimental";
+  hardwareVerified: boolean;
+  hardwareVerificationDate: string | null;
   statusLabel: string;
   statusSummary: string;
   cameras: CameraPresetOption[];

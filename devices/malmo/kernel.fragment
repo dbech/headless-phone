@@ -1,0 +1,15 @@
+# Device-specific Kconfig fragment for Motorola Moto G85 5G (malmo / SM6375 / blair)
+# Applied on top of gki_defconfig + vendor/blair_GKI.config + moto-blair*.config +
+# kernel/headless.fragment during BUILD_MODE=custom builds.
+
+# Sign all modules during `make modules_install` (blair_GKI.config unsets MODULE_SIG_ALL
+# because Android Kleaf signs modules externally; standalone kbuild signs them here).
+CONFIG_MODULE_SIG_ALL=y
+
+# Keep the Qualcomm hardware watchdog petted by the kernel if ABL enabled it pre-boot,
+# until systemd RuntimeWatchdogSec takes over.
+CONFIG_WATCHDOG_HANDLE_BOOT_ENABLED=y
+
+# Broaden USB-C Ethernet dongle coverage (in addition to r8152 / cdc_ncm / cdc_ether in headless.fragment).
+CONFIG_USB_NET_AX88179_178A=m
+CONFIG_USB_NET_AX8817X=m

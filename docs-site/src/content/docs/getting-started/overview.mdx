@@ -14,10 +14,15 @@ import { Aside, Card, CardGrid, LinkCard } from '@astrojs/starlight/components';
 | Device | Codename | SoC / Kernel Backend | Status | Key Notes |
 |---|---|---|---|---|
 | **Google Pixel 6 Pro** | `raven` | Tensor GS101 / `grapheneos-6.1` (`raviole`) | **Verified live** | Wired GigE, Wi-Fi 6, Docker, `devinfo` A/B slot-success (`slider-17.0-15681480`), OLED off, charge cap, watchdog, 22/22 hardware subsystems |
-| **Google Pixel 6** | `oriole` | Tensor GS101 / `grapheneos-6.1` (`raviole`) | **Profile ready** | Shares `raviole` Kleaf target & Android Header v4 layout; awaiting hardware verification (`BOOTCTRL_BACKEND="none"`) |
+| **Google Pixel 6** | `oriole` | Tensor GS101 / `grapheneos-6.1` (`raviole`) | **Experimental** | Shares `raviole` Kleaf target & Android Header v4 layout; awaiting hardware verification (`BOOTCTRL_BACKEND="none"`) |
+| **Motorola Moto G85 5G** | `malmo` | Snapdragon 6s Gen 3 (`sm6375`) / `motorola-6.1` | **Experimental** | Header v4 (`init_boot` + `vendor_boot` + `dtbo`), Motorola Unlock Portal required, USB 2.0 Ethernet; awaiting hardware verification (`BOOTCTRL_BACKEND="none"`) |
 | **Pixel 7–9 & 10a** | `pantah`, `lynx`, `shusky`, `akita`, `caimito`, `tegu`, … | Tensor GS201–G4 / `grapheneos-6.1` | Planned | Same `kernel_pixel_6.1` tree & fragment; Header v4 with separate `init_boot` |
 | **Pixel 10 series** | `rango`, `mustang`, `blazer`, `frankel` | Tensor G5 / `grapheneos-6.18` | Planned | Kleaf 6.18 backend with `init_boot` |
 | **Mainline Linux phones** | e.g. `flame` (Pixel 4), future mainline `gs101` | Upstream Linux (`mainline`) | Planned | Standard `Image.gz` + DTBs sharing the same Debian rootfs and flasher |
+
+<Aside type="note" title="Hardware-verification promotion gate">
+  Devices remain listed as **Experimental** in the repository and WebUSB installer until live hardware bring-up is complete and recorded in `devices/<codename>/hardware-verification.json` (enforced in CI by `tools/verify_device_profiles.py` and `web/scripts/sync-devices.mjs`).
+</Aside>
 
 Want to bring up another device? See [Adding & Porting New Devices](/porting/adding-new-devices/).
 
@@ -75,7 +80,7 @@ Want to bring up another device? See [Adding & Porting New Devices](/porting/add
 
 Before flashing a device, confirm you have:
 
-1. **An unlocked bootloader** on a supported device (`fastboot flashing unlock` completed).
+1. **An unlocked bootloader** on a supported device (`fastboot flashing unlock` on Google Pixel; on Motorola devices such as the Moto G85 5G, unlock via Motorola's Bootloader Unlock Portal with `fastboot oem get_unlock_data` + `fastboot oem unlock <KEY>` — never re-lock while modified images are flashed).
 2. **Stock GrapheneOS or Google factory firmware installed on both A/B slots** so the device's `super` partition (`/vendor` firmware and bionic runtimes) and matched bootloaders exist across slots.
 3. **A reliable USB-C cable** connected directly to your computer for initial fastboot flashing.
 4. **Power considerations for 24/7 operation:** For continuous heavy workloads (cameras, MFC encoding, Edge TPU), use a USB-C Power Delivery (PD) charger or PD dock rather than a 5 V / 500 mA USB-SDP port. See [Power, Charging & Brownout Guard](/operations/power-and-brownout/).

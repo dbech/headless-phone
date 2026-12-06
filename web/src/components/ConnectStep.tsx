@@ -125,7 +125,9 @@ export function ConnectStep({
     setErrorMsg(null);
   };
 
-  const connectLabel = preflight ? "Reconnect" : "Connect Pixel";
+  const connectLabel = preflight ? "Reconnect" : "Connect phone";
+  const isMotorola = device.unlockMethod === "motorola-portal" || device.usbVendorId === "22b8";
+  const vendorId = device.usbVendorId || "18d1";
   const hint = gatesSatisfied
     ? null
     : !preflight
@@ -147,18 +149,39 @@ export function ConnectStep({
           <li>Connect it to this computer with a USB-C data cable.</li>
         </ol>
         <p className="text-sm text-faint">The bootloader must be unlocked.</p>
+        {device.unlockMethod === "motorola-portal" && (
+          <Notice tone="warn" title="Motorola bootloader unlock required">
+            Motorola devices cannot be unlocked with <code>fastboot flashing unlock</code>. Unlocking requires a
+            carrier-eligible retail unit, enabling OEM Unlocking in Android Developer Options (which can take up to 5–7
+            days online on a new or wiped phone), requesting an unlock key from Motorola's Bootloader Unlock Portal with{" "}
+            <code>fastboot oem get_unlock_data</code>, and running <code>fastboot oem unlock &lt;KEY&gt;</code>. Never
+            re-lock the bootloader while modified partitions are flashed.
+          </Notice>
+        )}
 
         <Disclosure summary="USB driver help">
           <div className="space-y-4 text-sm text-muted">
             <DriverNote title="Windows" detected={env.os === "windows"}>
-              Install the Google USB Driver, or use Zadig to bind WinUSB to <code>Android Bootloader Interface</code>{" "}
-              (<code>18d1:4ee0</code>). Close <code>adb</code>, <code>fastboot</code> and Android Studio so they don't hold
-              the device.
+              {isMotorola ? (
+                <>
+                  For Chromium WebUSB, use Zadig to bind <code>WinUSB</code> to the fastboot interface (vendor ID{" "}
+                  <code>{vendorId}</code>) — Chromium requires WinUSB and cannot use Motorola Device Manager's vendor
+                  driver directly (Motorola Device Manager is for native CLI <code>fastboot</code>). Close{" "}
+                  <code>adb</code>, <code>fastboot</code> and Android Studio so they don't hold the device.
+                </>
+              ) : (
+                <>
+                  Install the Google USB Driver, or use Zadig to bind WinUSB to <code>Android Bootloader Interface</code>{" "}
+                  (<code>18d1:4ee0</code>). Close <code>adb</code>, <code>fastboot</code> and Android Studio so they
+                  don't hold the device.
+                </>
+              )}
             </DriverNote>
             <DriverNote title="Linux" detected={env.os === "linux"}>
-              Allow your user to access Google's vendor ID, then reload udev and replug the phone:
+              Allow your user to access {isMotorola ? "Motorola's" : "Google's"} USB vendor ID (<code>{vendorId}</code>
+              ), then reload udev and replug the phone:
               <pre className="codeblock mt-2">
-                {'SUBSYSTEM=="usb", ATTR{idVendor}=="18d1", MODE="0666", GROUP="plugdev"'}
+                {`SUBSYSTEM=="usb", ATTR{idVendor}=="${vendorId}", MODE="0666", GROUP="plugdev"`}
               </pre>
             </DriverNote>
             <DriverNote title="macOS" detected={env.os === "macos"}>
@@ -235,7 +258,12 @@ export function ConnectStep({
               <dt>Bootloader</dt>
               <dd className="font-mono">{preflight.versionBootloader || "unknown"}</dd>
               <dt>Unlocked</dt>
-              <dd>{preflight.unlocked ? "Yes" : "No"}</dd>
+              <dd>
+                {preflight.unlocked ? "Yes" : "No"}
+                {preflight.securestate && (
+                  <span className="ml-2 font-mono text-xs text-faint">({preflight.securestate})</span>
+                )}
+              </dd>
             </dl>
           </section>
 

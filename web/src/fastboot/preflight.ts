@@ -1,8 +1,10 @@
 /**
  * Fastboot preflight inspection and bootloader verification.
  *
- * Addresses key safety invariants on Google Tensor (GS101) A/B devices:
- *   - Verifies product == selected device, unlocked == yes, slot-count == 2, is-userspace != yes.
+ * Addresses key safety invariants on supported A/B devices:
+ *   - Verifies product == selected device, unlocked state (`unlocked=yes` or Motorola
+ *     `securestate=flashing_unlocked` when `unlocked` is omitted), slot-count == 2,
+ *     and is-userspace != yes.
  *   - Reads live max-download-size and live partition sizes before flashing.
  *   - Recommends the currently active slot (whose bootloader was just verified in fastboot)
  *     so installs don't jump onto an unverified inactive slot.
@@ -30,6 +32,7 @@ export interface PreflightReport {
   product: string;
   isUserspace: boolean;
   unlocked: boolean;
+  securestate: string;
   slotCount: number;
   currentSlot: SlotName | null;
   recommendedSlot: SlotName;
@@ -66,12 +69,40 @@ export function predictFallbackHostname(codename: string, serialno: string): str
   return `${codename.toLowerCase()}-${suffix}`;
 }
 
+const MOTOROLA_UNLOCKED_SECURESTATES = new Set(["flashing_unlocked", "unlocked"]);
+
+/**
+ * Fail-closed bootloader unlock check supporting AOSP `unlocked` and optional Motorola `securestate`.
+ * - Rejects contradictory `unlocked === "yes"` alongside a locked `securestate` (e.g. `oem_locked`).
+ * - Any explicit non-`"yes"` `unlocked` value (e.g. `"no"`) stays locked.
+ * - Falls back to Motorola `securestate` (`flashing_unlocked` or `unlocked`) ONLY when
+ *   `options.allowMotorolaSecurestate === true` AND `unlocked` is empty/unsupported.
+ */
+export function isFastbootUnlocked(
+  unlockedRaw: string | null | undefined,
+  securestateRaw?: string | null,
+  options?: { allowMotorolaSecurestate?: boolean }
+): boolean {
+  const unlocked = (unlockedRaw ?? "").trim().toLowerCase();
+  const securestate = (securestateRaw ?? "").trim().toLowerCase();
+  if (unlocked === "yes") {
+    if (securestate.length > 0 && !MOTOROLA_UNLOCKED_SECURESTATES.has(securestate)) {
+      return false;
+    }
+    return true;
+  }
+  if (unlocked.length > 0) return false;
+  if (!options?.allowMotorolaSecurestate) return false;
+  return MOTOROLA_UNLOCKED_SECURESTATES.has(securestate);
+}
+
 export interface PreflightEvalInput {
   device: DeviceProfile;
   usbSessionId?: number;
   product: string;
   isUserspace: boolean;
   unlocked: boolean;
+  securestate?: string;
   slotCount: number;
   currentSlot: SlotName | null;
   slots: Record<SlotName, SlotStatus>;
@@ -102,9 +133,15 @@ export function evaluatePreflight(input: PreflightEvalInput): PreflightReport {
   }
 
   if (!input.unlocked) {
-    blockingErrors.push(
-      "Bootloader is locked (unlocked != yes). Enable OEM unlocking in Android Developer Options and run `fastboot flashing unlock` first."
-    );
+    if (device.unlockMethod === "motorola-portal") {
+      blockingErrors.push(
+        "Bootloader is locked. Enable OEM unlocking in Android Developer Options, run `fastboot oem get_unlock_data` (or `python3 tools/triage.py --format-moto-unlock-data live`), request your unlock key from the Motorola Bootloader Unlock Portal, and run `fastboot oem unlock <KEY>` first. Never re-lock the bootloader while modified partitions are flashed."
+      );
+    } else {
+      blockingErrors.push(
+        "Bootloader is locked (unlocked != yes). Enable OEM unlocking in Android Developer Options and run `fastboot flashing unlock` first."
+      );
+    }
   }
 
   if (input.slotCount !== 2 || !input.currentSlot) {
@@ -144,6 +181,7 @@ export function evaluatePreflight(input: PreflightEvalInput): PreflightReport {
     product: input.product,
     isUserspace: input.isUserspace,
     unlocked: input.unlocked,
+    securestate: input.securestate ?? "",
     slotCount: input.slotCount,
     currentSlot: input.currentSlot,
     recommendedSlot,
@@ -167,7 +205,20 @@ export async function runFastbootPreflight(
   const usbSessionId = client.sessionId;
   const product = (await client.getVar("product")) ?? "";
   const isUserspace = ((await client.getVar("is-userspace")) ?? "no").toLowerCase() === "yes";
-  const unlocked = ((await client.getVar("unlocked")) ?? "no").toLowerCase() === "yes";
+  const unlockedRes = await client.getVarDetailed("unlocked");
+  const securestate = (await client.getVar("securestate")) ?? "";
+  const allowMotorolaFallback =
+    device.unlockMethod === "motorola-portal" &&
+    product.toLowerCase() === device.codename.toLowerCase() &&
+    (unlockedRes.status === "unsupported" || (unlockedRes.status === "ok" && unlockedRes.value === ""));
+  const unlocked =
+    unlockedRes.status === "fail"
+      ? false
+      : isFastbootUnlocked(
+          unlockedRes.status === "ok" ? unlockedRes.value : null,
+          securestate,
+          { allowMotorolaSecurestate: allowMotorolaFallback }
+        );
   const slotCount = parseFastbootSize(await client.getVar("slot-count"), 0);
   const rawCurrentSlot = ((await client.getVar("current-slot")) ?? "").replace(/^_/, "").toLowerCase();
   const currentSlot: SlotName | null = rawCurrentSlot === "a" || rawCurrentSlot === "b" ? rawCurrentSlot : null;
@@ -223,6 +274,7 @@ export async function runFastbootPreflight(
     product,
     isUserspace,
     unlocked,
+    securestate,
     slotCount,
     currentSlot,
     slots,

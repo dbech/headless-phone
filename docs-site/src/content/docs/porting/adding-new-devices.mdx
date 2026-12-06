@@ -25,7 +25,7 @@ import { Aside, Steps } from '@astrojs/starlight/components';
    python tools/triage.py --capture-profile --inspect-images path/to/factory-image.zip
    ```
 
-   `tools/triage.py` inspects `ANDROID!` (v0–v4), `VNDRBOOT` (v3–v4 + ramdisk fragments + bootconfig), `DTBO`, and `AVB0` headers, classifies the partition layout (`header-v4-5part`, `header-v4-init-boot`, `header-v4-classic`, `header-v2-legacy`), infers `KERNEL_BACKEND` (`grapheneos-6.1`, `grapheneos-6.18`, or `mainline`), and writes `triage-summary.json` plus a ready-to-review **`device.env.draft`** (safely keeping `BOOTCTRL_BACKEND="none"` and `BOOTCTRL_ALLOW_BOOTLOADERS=""` until hardware-verified).
+   `tools/triage.py` inspects `ANDROID!` (v0–v4), `VNDRBOOT` (v3–v4 + ramdisk fragments + bootconfig), `DTBO`, and `AVB0` headers, classifies the partition layout (`header-v4-5part`, `header-v4-init-boot`, `header-v4-classic`, `header-v2-legacy`), infers `KERNEL_BACKEND` (`grapheneos-6.1`, `grapheneos-6.18`, `motorola-6.1`, or `mainline`), and writes `triage-summary.json` plus a ready-to-review **`device.env.draft`** (safely keeping `DEVICE_VERIFICATION_STATUS="experimental"`, `BOOTCTRL_BACKEND="none"`, and `BOOTCTRL_ALLOW_BOOTLOADERS=""` until hardware-verified).
 
 2. **Create `devices/<codename>/device.env` and `modules.boot`**
 
@@ -45,9 +45,13 @@ import { Aside, Steps } from '@astrojs/starlight/components';
 
    Run the full custom build (`kernel/build.sh`, `initramfs/build.sh`, `rootfs/build.sh`), test live on hardware, and verify the WebUSB installer's auto-synced device catalog (`cd web && pnpm run sync-devices && pnpm run test`).
 
-5. **Verify A/B boot control last (anti-rollback safety)**
+5. **Verify A/B boot control & pass the hardware-verification promotion gate**
 
-   Keep `BOOTCTRL_BACKEND="none"` and `BOOTCTRL_ALLOW_BOOTLOADERS=""` while iterating. Only after confirming clean multi-reboot stability and matching bootloaders on both slots should you enable `devinfo`, `gpt-ab`, or `bcb` and pin `BOOTCTRL_ALLOW_BOOTLOADERS`.
+   Keep `DEVICE_VERIFICATION_STATUS="experimental"`, `BOOTCTRL_BACKEND="none"`, and `BOOTCTRL_ALLOW_BOOTLOADERS=""` while iterating. Only after completing live hardware testing (including clean multi-reboot stability and matching bootloaders on both slots) should you:
+   - enable `devinfo`, `gpt-ab`, or `bcb` and pin `BOOTCTRL_ALLOW_BOOTLOADERS`,
+   - commit `devices/<codename>/hardware-verification.json` with all required live checks set to `true` (see `devices/raven/hardware-verification.json`),
+   - set `DEVICE_VERIFICATION_STATUS="verified"` in `devices/<codename>/device.env`, and
+   - verify with `python3 tools/verify_device_profiles.py` and `cd web && pnpm run sync-devices && pnpm run test`.
 
 </Steps>
 
@@ -60,8 +64,11 @@ DEVICE_CODENAME="raven"
 DEVICE_NAME="Google Pixel 6 Pro"
 DEVICE_ARCH="arm64"
 DEVICE_SOC="gs101"
+USB_VENDOR_ID="18d1"                        # 18d1 for Google Pixel, 22b8 for Motorola
+DEVICE_UNLOCK_METHOD="standard-fastboot"    # standard-fastboot | motorola-portal
+DEVICE_VERIFICATION_STATUS="verified"       # Keep "experimental" until hardware-verified!
 
-# Kernel backend: grapheneos-6.1 | grapheneos-6.18 | mainline
+# Kernel backend: grapheneos-6.1 | grapheneos-6.18 | motorola-6.1 | mainline
 KERNEL_BACKEND="grapheneos-6.1"
 KLEAF_TARGET="raviole"
 KLEAF_BUILD_SCRIPT="build_raviole.sh"
@@ -108,7 +115,8 @@ WATCHDOG_MODULE="s3c2410_wdt"
 | Layout | Devices | Partitions Built |
 |---|---|---|
 | **Header v4 Classic** | Pixel 6 (`raven`, `oriole`, `bluejay`) | `boot.img` (kernel + generic ramdisk), `vendor_boot.img` (`platform` + `dlkm` + DTB + bootconfig), `dtbo.img` |
-| **Header v4 Split `init_boot`** | Pixel 7–10 (`pantah`, `shusky`, `caimito`, `rango`, …) | `boot.img` (kernel only), `init_boot.img` (generic ramdisk), `vendor_kernel_boot.img` (`dlkm` + DTB + bootconfig), optional `vendor_boot.img`, `dtbo.img` |
+| **Header v4 Split `init_boot` + `vendor_boot`** | Motorola Moto G85 5G (`malmo`) and similar GKI 2.0 Android 13–16 devices | `boot.img` (kernel only), `init_boot.img` (generic ramdisk), `vendor_boot.img` (`platform` + `dlkm` + DTB + bootconfig), `dtbo.img` |
+| **Header v4 Split `init_boot` + `vendor_kernel_boot`** | Pixel 7–10 (`pantah`, `shusky`, `caimito`, `rango`, …) | `boot.img` (kernel only), `init_boot.img` (generic ramdisk), `vendor_kernel_boot.img` (`dlkm` + DTB + bootconfig), optional `vendor_boot.img`, `dtbo.img` |
 | **Header v3** | Android 11–12 GKI devices | `boot.img`, `vendor_boot.img` (single vendor ramdisk), `dtbo.img` |
 | **Header v2 Legacy / Mainline** | Pixel 4 (`flame`), upstream mainline phones | Monolithic `boot.img` (merged ramdisk + `--dtb`), optional `dtbo.img` |
 
@@ -132,6 +140,21 @@ GrapheneOS Kleaf trees split kernel code across **two separate Git repositories*
 |---|---|---|
 | `0001-allow-standard-linux-inet-sockets.patch` | `common/ack` (ACK) | Replaces Android's `CONFIG_ANDROID_PARANOID_NETWORK` `AID_INET` GID 3003 check in `af_inet.c` / `af_inet6.c` so non-root Linux daemons (`avahi-daemon`, `_apt`) and Docker containers can open standard IPv4/IPv6 sockets. |
 | `0002-bcmdhd-fix-non-dhd-netdev-type-confusion.patch` | `kernel_pixel_6.1` (super-repo) | Guards `dhd_ioctl_entry_local()` and `wl_cfg80211_dump_station()` across `bcm4383`/`4389`/`4390`/`4398` so `systemd-networkd`/`iw` querying hidden `aware_nmi0`/`p2p0` netdevs never triggers a kernel Oops. |
+| `motorola-6.1/0001-blair-dts-docker-bootargs.patch` | `dt_motorola-6.1_malmo` (`kernel-devicetree`) | Removes Motorola's hardcoded `cgroup.memory=nokmem,nosocket` (required for Docker memory cgroups) and switches `fw_devlink.strict=1` to `fw_devlink=permissive` in `qcom/blair-moto-common-base.dtsi`. |
+
+## Hardware-Verification Promotion Gate (`tools/verify_device_profiles.py`)
+
+Both CI (`.github/workflows/ci.yml`, `.github/workflows/web.yml`) and the WebUSB catalog sync (`web/scripts/sync-devices.mjs`) enforce a fail-closed rule: **no device may be promoted from `experimental` to `verified` on the website without tested real hardware evidence.**
+
+To promote a device profile:
+1. Complete live hardware verification on a physical unit and commit `devices/<codename>/hardware-verification.json` (`schema_version: 1`, `verified_on_real_hardware: true`, valid ISO `verified_date`, non-placeholder operator/unit/kernel metadata, `kernel_backend`, `kernel_commit`, `is_ab_device`, `boot_header_version`, `bootctrl_backend`, exact tested `bootloader_versions` matching `BOOTCTRL_ALLOW_BOOTLOADERS`, `fastboot_product` matching the codename, and all 7 `required_checks` set to boolean `true`).
+2. For A/B devices, verify and enable `BOOTCTRL_BACKEND` (`!= "none"`) and pin the exact tested `bootloader_versions` in `BOOTCTRL_ALLOW_BOOTLOADERS`.
+3. Update `DEVICE_VERIFICATION_STATUS="verified"` in `devices/<codename>/device.env`, update the status tables in `README.md` and `docs-site/src/content/docs/getting-started/overview.mdx`, and verify `python3 tools/verify_device_profiles.py` passes cleanly.
+
+## Bootloader Unlocking Notes (Non-Pixel Devices)
+
+- **Google Pixel (`DEVICE_UNLOCK_METHOD="standard-fastboot"`):** Enable OEM Unlocking in Developer Options and run `fastboot flashing unlock`.
+- **Motorola (`DEVICE_UNLOCK_METHOD="motorola-portal"`):** Motorola MBM-3.0 bootloaders require a carrier-eligible retail unit (carrier-locked SKUs are often blocked, and new/wiped units may require up to 5–7 days online before OEM Unlocking activates), requesting an unlock key from Motorola's Bootloader Unlock Portal using `python3 tools/triage.py --format-moto-unlock-data live`, and running `fastboot oem unlock <KEY>`. Unlocked Motorola devices often omit `getvar unlocked` and report `securestate: flashing_unlocked`, which `triage.py`, `flash.py`, and the WebUSB installer handle fail-closed. **Never re-lock a Motorola bootloader while modified partitions are flashed.** See `devices/malmo/BRINGUP-GUIDE.md` for the full Moto G85 5G workflow.
 
 ## Syncing Device Profiles to the WebUSB Installer
 
@@ -152,5 +175,6 @@ pnpm run test
 | `--capture-profile` | Run all 8 read-only ADB probes + fastboot capture, emitting merged `triage-summary.json` and `device.env.draft`. |
 | `--inspect-images <PATH>` | Parse a standalone `.img`, directory, or nested factory `.zip` offline. |
 | `--allow-image-mismatch` | Bypass strict product-hint verification when combining `--inspect-images` with a live device. |
+| `--format-moto-unlock-data [FILE\|-\|live]` | Scrub Motorola `fastboot oem get_unlock_data` output (from a file, stdin, or read-only live fastboot query) into the single-line Motorola Unlock Portal string. |
 | `--serial <SERIAL>` | Target a specific device when multiple ADB/fastboot devices are attached. |
 | `--out <PATH>` | Output directory (default `build/triage`). |

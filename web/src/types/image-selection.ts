@@ -138,6 +138,7 @@ export function imageFlowReducer(state: ImageFlowState, action: ImageFlowAction)
         selection: {
           ...state.selection,
           selectedReleaseTag: action.releaseTag,
+          local: createInitialImageSelection().local,
           vbmeta: createEmptyVbmetaSelection(state.selection.vbmeta.mode),
         },
         sharedUserdataAcked: false,

@@ -55,6 +55,10 @@ TWO_PART_FASTBOOT_RE = re.compile(
     re.IGNORECASE,
 )
 
+MOTOROLA_UNLOCKED_SECURESTATES = frozenset({"flashing_unlocked", "unlocked"})
+MOTOROLA_UNLOCK_DATA_RE = re.compile(r"^[0-9A-Fa-f]+(?:#[0-9A-Fa-f]+){4}$")
+SAFETY_CRITICAL_GETVAR_KEYS = frozenset({"unlocked", "securestate", "product", "is-userspace", "current-slot"})
+
 # Read-only ADB shell probes for --capture-profile (all tolerate SELinux EACCES gracefully).
 ADB_CAPTURE_PROBES: tuple[tuple[str, str], ...] = (
     ("proc-cmdline.txt", "cat /proc/cmdline 2>&1 || true"),
@@ -556,6 +560,7 @@ def parse_boot_image_stream(fp: BinaryIO, name: str = "") -> dict[str, Any]:
             raise ValueError(f"{label}: AVB0 auth block offsets out of bounds")
         if pk_off + pk_sz > aux_sz or pkm_off + pkm_sz > aux_sz or desc_off + desc_sz > aux_sz:
             raise ValueError(f"{label}: AVB0 aux block offsets out of bounds")
+        rollback_idx, avb_flags, rollback_idx_loc = struct.unpack_from(">QII", avb_hdr, 112)
         return {
             "format": "vbmeta",
             "magic": "AVB0",
@@ -563,6 +568,9 @@ def parse_boot_image_stream(fp: BinaryIO, name: str = "") -> dict[str, Any]:
             "algorithm_type": algo_type,
             "auth_data_block_size": auth_sz,
             "aux_data_block_size": aux_sz,
+            "rollback_index": rollback_idx,
+            "rollback_index_location": rollback_idx_loc,
+            "flags": avb_flags,
             "file_size": total_size,
         }
 
@@ -743,7 +751,105 @@ def _parse_int_size(raw: str | None) -> int | None:
         return None
 
 
-def classify_fastboot_layout(kv: dict[str, str]) -> dict[str, Any]:
+def find_fastboot_getvar_conflicts(output: str) -> dict[str, list[str]]:
+    """Detect conflicting duplicate values for safety-critical keys in `fastboot getvar all`."""
+    seen: dict[str, list[str]] = {}
+    for line in output.splitlines():
+        line = line.strip()
+        if line.startswith("(bootloader)"):
+            line = line[len("(bootloader)") :].strip()
+        if not line or line.startswith("all:") or line.startswith("Finished"):
+            continue
+        if TWO_PART_FASTBOOT_RE.match(line):
+            continue
+        if ":" in line:
+            key, val = line.split(":", 1)
+            k = key.strip().lower()
+            if k in SAFETY_CRITICAL_GETVAR_KEYS:
+                v = val.strip().lower()
+                vals = seen.setdefault(k, [])
+                if v not in vals:
+                    vals.append(v)
+    return {k: vals for k, vals in seen.items() if len(vals) > 1}
+
+
+def is_fastboot_unlocked(
+    info: dict[str, Any],
+    *,
+    allow_motorola_securestate: bool = True,
+) -> bool:
+    """Fail-closed unlock check supporting AOSP `unlocked` and optional Motorola `securestate`.
+
+    - Rejects contradictory duplicate reports in `getvar_conflicts` (`unlocked` / `securestate`).
+    - Rejects contradictory combinations where `unlocked == "yes"` alongside a locked `securestate`
+      (e.g. `securestate == "oem_locked"`).
+    - Explicit non-`"yes"` `unlocked` values (e.g. `"no"`) always stay locked.
+    - When `unlocked` is absent/empty, falls back to Motorola `securestate` (`flashing_unlocked`
+      or `unlocked`) ONLY when `allow_motorola_securestate` is True.
+    """
+    conflicts = info.get("getvar_conflicts")
+    if isinstance(conflicts, dict) and ("unlocked" in conflicts or "securestate" in conflicts):
+        return False
+
+    unlocked = str(info.get("unlocked") or "").strip().lower()
+    securestate = str(info.get("securestate") or "").strip().lower()
+    if unlocked == "yes":
+        if securestate and securestate not in MOTOROLA_UNLOCKED_SECURESTATES:
+            return False
+        return True
+    if unlocked:
+        return False
+    if not allow_motorola_securestate:
+        return False
+    return securestate in MOTOROLA_UNLOCKED_SECURESTATES
+
+
+def format_motorola_unlock_data(raw_output: str) -> str:
+    """Scrub `fastboot oem get_unlock_data` output into the single-line Motorola portal string.
+
+    Strips `(bootloader)` / `INFO` prefixes, header/footer lines, whitespace, and newlines,
+    then validates that the output matches Motorola's 5-segment `#`-delimited hex format.
+    """
+    chunks: list[str] = []
+    for raw_line in raw_output.splitlines():
+        line = raw_line.strip()
+        while line:
+            if line.startswith("(bootloader)"):
+                line = line[len("(bootloader)") :].strip()
+            elif line.startswith("INFO"):
+                line = line[len("INFO") :].strip()
+            else:
+                break
+        if not line:
+            continue
+        line = re.sub(r"^unlock\s+data\s*:\s*", "", line, flags=re.IGNORECASE).strip()
+        if not line:
+            continue
+        low = line.lower()
+        if low.startswith(("okay", "finished.", "total time:")):
+            continue
+        if low.startswith(("failed", "error")):
+            raise ValueError(f"Motorola unlock data output reports an error: {line}")
+        compact = re.sub(r"\s+", "", line)
+        if not re.fullmatch(r"[0-9A-Fa-f#]+", compact):
+            raise ValueError(f"Unexpected non-hex text in Motorola unlock data line: {line!r}")
+        chunks.append(compact)
+
+    joined = "".join(chunks)
+    if not MOTOROLA_UNLOCK_DATA_RE.fullmatch(joined):
+        raise ValueError(
+            "Could not parse 5 '#'-separated hex segments from Motorola unlock data "
+            f"(got {len(joined)} chars, {joined.count('#')} '#' delimiters). "
+            "Pass the full output of `fastboot oem get_unlock_data`."
+        )
+    return joined
+
+
+def classify_fastboot_layout(
+    kv: dict[str, str],
+    *,
+    conflicts: dict[str, list[str]] | None = None,
+) -> dict[str, Any]:
     """Infer boot partition layout, sizes, A/B slot scheme, and bootctrl hint from fastboot getvar all."""
     part_sizes: dict[str, int] = {}
     part_types: dict[str, str] = {}
@@ -837,6 +943,7 @@ def classify_fastboot_layout(kv: dict[str, str]) -> dict[str, Any]:
     else:
         bootctrl_hint = "gpt-ab"
 
+    conflict_map = dict(conflicts or {})
     return {
         "product": kv.get("product", ""),
         "variant": kv.get("variant", ""),
@@ -844,7 +951,17 @@ def classify_fastboot_layout(kv: dict[str, str]) -> dict[str, Any]:
         "bootloader": kv.get("version-bootloader", ""),
         "baseband": kv.get("version-baseband", ""),
         "unlocked": kv.get("unlocked", ""),
+        "securestate": kv.get("securestate", ""),
+        "is_userspace": kv.get("is-userspace", ""),
+        "getvar_conflicts": conflict_map,
+        "is_unlocked": is_fastboot_unlocked({**kv, "getvar_conflicts": conflict_map}),
         "secure": kv.get("secure", ""),
+        "cid": kv.get("cid", ""),
+        "ro_carrier": kv.get("ro.carrier", ""),
+        "iswarrantyvoid": kv.get("iswarrantyvoid", ""),
+        "cpu": kv.get("cpu", ""),
+        "board": kv.get("board", ""),
+        "max_download_size": kv.get("max-download-size", ""),
         "current_slot": kv.get("current-slot", ""),
         "slot_count": slot_count_raw or (2 if has_ab else 0),
         "has_ab": has_ab,
@@ -1023,14 +1140,32 @@ def generate_device_env_draft(
         else 0
     )
 
+    manufacturer = (props.get("ro.product.manufacturer") or "").strip().lower()
+    is_motorola = bool(
+        codename == "malmo"
+        or manufacturer == "motorola"
+        or fb.get("cid")
+        or fb.get("securestate")
+        or props.get("ro.mot.build.customerid")
+    )
+
     if soc == "gs101":
         kernel_backend = "grapheneos-6.1"
     elif soc in ("laguna", "g5", "tensor g5") or codename in ("frankel", "blazer", "mustang", "rango"):
         kernel_backend = "grapheneos-6.18"
+    elif is_motorola and (
+        codename == "malmo"
+        or soc in ("blair", "holi", "sm6375", "sm6375-ac", "sm_strait")
+        or header_ver >= 4
+    ):
+        kernel_backend = "motorola-6.1"
     elif header_ver <= 2 or soc.startswith(("sm", "sdm", "msm", "qcom")):
         kernel_backend = "mainline"
     else:
         kernel_backend = "grapheneos-6.1"
+
+    usb_vendor_id = "22b8" if is_motorola else "18d1"
+    unlock_method = "motorola-portal" if is_motorola else "standard-fastboot"
 
     # Upstream/postmarketOS mainline kernels typically bundle hardware into a single DTB
     # rather than building an Android vendor DTBO overlay image. Keep explicit fastboot
@@ -1061,7 +1196,16 @@ def generate_device_env_draft(
     rd_comp = next((c for c in rd_comp_candidates if c in ("lz4", "gzip")), "gzip" if header_ver <= 2 else "lz4")
 
     k_comp = boot_img.get("kernel_compression", "")
-    kernel_image = "Image.gz" if (k_comp == "gzip" or kernel_backend == "mainline") else "Image.lz4"
+    if k_comp == "gzip":
+        kernel_image = "Image.gz"
+    elif k_comp == "lz4":
+        kernel_image = "Image.lz4"
+    elif kernel_backend == "motorola-6.1":
+        kernel_image = "Image"
+    elif kernel_backend == "mainline":
+        kernel_image = "Image.gz"
+    else:
+        kernel_image = "Image.lz4"
 
     part_sizes = fb.get("partition_sizes") or {}
     boot_part_sz = part_sizes.get("boot") or 67108864
@@ -1093,7 +1237,11 @@ def generate_device_env_draft(
         or (adb_info or {}).get("cmdline", "")
     ).strip()
     if stock_cmdline:
-        cleaned = " ".join(tok for tok in stock_cmdline.split() if tok != "cgroup.memory=nokmem")
+        cleaned = " ".join(
+            tok
+            for tok in stock_cmdline.split()
+            if tok not in ("cgroup.memory=nokmem", "cgroup.memory=nokmem,nosocket")
+        )
         for extra in ("systemd.unified_cgroup_hierarchy=1", "selinux=0"):
             if extra not in cleaned.split():
                 cleaned = f"{cleaned} {extra}".strip()
@@ -1123,8 +1271,11 @@ def generate_device_env_draft(
         f'DEVICE_NAME="{_shell_quote_double(model)}"',
         'DEVICE_ARCH="arm64"',
         f'DEVICE_SOC="{_shell_quote_double(soc)}"',
+        f'USB_VENDOR_ID="{usb_vendor_id}"',
+        f'DEVICE_UNLOCK_METHOD="{unlock_method}"',
+        'DEVICE_VERIFICATION_STATUS="experimental"',
         "",
-        "# Kernel backend: grapheneos-6.1 | grapheneos-6.18 | mainline",
+        "# Kernel backend: grapheneos-6.1 | grapheneos-6.18 | motorola-6.1 | mainline",
         f'KERNEL_BACKEND="{kernel_backend}"',
         f'KLEAF_TARGET="{_shell_quote_double(kleaf_target)}"  # TODO: verify upstream Kleaf target',
         'MAINLINE_DEFCONFIG="defconfig"  # Used only when KERNEL_BACKEND="mainline"',
@@ -1224,6 +1375,13 @@ def inspect_adb_device(
         "ro.bootloader",
         "gsm.version.baseband",
     ]
+    optional_vendor_props = [
+        "ro.product.manufacturer",
+        "ro.carrier",
+        "ro.boot.cid",
+        "ro.boot.carrier",
+        "ro.mot.build.customerid",
+    ]
     full = run([adb, "-s", serial, "shell", "getprop"], timeout=20)
     if full.returncode != 0:
         err = (full.stderr or full.stdout).strip() or f"exit code {full.returncode}"
@@ -1237,6 +1395,11 @@ def inspect_adb_device(
         if val:
             collected_props[prop] = val
         print(f"  {prop:32s}: {val}")
+    for prop in optional_vendor_props:
+        val = all_props.get(prop, "")
+        if val:
+            collected_props[prop] = val
+            print(f"  {prop:32s}: {val}")
 
     uname_res = run([adb, "-s", serial, "shell", "uname", "-a"])
     kernel_uname = uname_res.stdout.strip() if uname_res.returncode == 0 else ""
@@ -1285,7 +1448,8 @@ def inspect_fastboot_device(fastboot: str, serial: str, out_dir: Path | None) ->
             print(combined)
         return None
     kv = parse_fastboot_getvar(combined)
-    layout = classify_fastboot_layout(kv)
+    conflicts = find_fastboot_getvar_conflicts(combined)
+    layout = classify_fastboot_layout(kv, conflicts=conflicts)
 
     summary_keys = [
         "product",
@@ -1296,6 +1460,13 @@ def inspect_fastboot_device(fastboot: str, serial: str, out_dir: Path | None) ->
         "serialno",
         "secure",
         "unlocked",
+        "securestate",
+        "cid",
+        "ro.carrier",
+        "iswarrantyvoid",
+        "cpu",
+        "board",
+        "max-download-size",
         "current-slot",
         "slot-count",
         "slot-successful:a",
@@ -1317,6 +1488,12 @@ def inspect_fastboot_device(fastboot: str, serial: str, out_dir: Path | None) ->
         "partition-size:dtbo",
         "partition-size:dtbo_a",
         "partition-size:dtbo_b",
+        "partition-size:vbmeta",
+        "partition-size:vbmeta_a",
+        "partition-size:vbmeta_b",
+        "partition-size:vbmeta_system",
+        "partition-size:vbmeta_system_a",
+        "partition-size:vbmeta_system_b",
         "partition-size:devinfo",
         "partition-size:misc",
         "partition-size:super",
@@ -1326,6 +1503,7 @@ def inspect_fastboot_device(fastboot: str, serial: str, out_dir: Path | None) ->
     for key in summary_keys:
         if key in kv:
             print(f"  {key:32s}: {kv[key]}")
+    print(f"  {'effective-unlocked':32s}: {'yes' if layout['is_unlocked'] else 'no'}")
     print(f"  {'inferred-boot-layout':32s}: {layout['layout']} (header v{layout['inferred_header_version']})")
     print(f"  {'inferred-bootctrl-hint':32s}: {layout['bootctrl_hint']}")
 
@@ -1355,6 +1533,8 @@ def print_image_summary(images: dict[str, Any]) -> None:
             )
             if info.get("dtb_size"):
                 print(f"    dtb_size={info['dtb_size']} dtb_addr=0x{info['dtb_addr']:08x}")
+            if info.get("cmdline"):
+                print(f"    cmdline={info['cmdline']}")
         elif fmt == "vendor_boot":
             frags = ", ".join(
                 f"{e['type_name']}:{e['name'] or 'default'}({e['size']})" for e in info.get("ramdisk_table", [])
@@ -1364,6 +1544,11 @@ def print_image_summary(images: dict[str, Any]) -> None:
                 f"page={info['page_size']} dtb={info['dtb_size']} "
                 f"bootconfig={info['bootconfig_size']} frags=[{frags or 'single'}]"
             )
+            if info.get("cmdline"):
+                print(f"    cmdline={info['cmdline']}")
+            if info.get("bootconfig"):
+                bc_inline = " | ".join(line.strip() for line in str(info["bootconfig"]).splitlines() if line.strip())
+                print(f"    bootconfig={bc_inline}")
         elif fmt == "dtbo":
             print(f"  {name:24s}: DTBO v{info['version']} entries={info['entry_count']} size={info['file_size']}")
         else:
@@ -1493,12 +1678,78 @@ def main(argv: list[str] | None = None) -> int:
         help="Optional ADB/fastboot serial filter when multiple devices are connected",
     )
     parser.add_argument(
+        "--format-moto-unlock-data",
+        nargs="?",
+        const="-",
+        default=None,
+        metavar="FILE_OR_LIVE",
+        help=(
+            "Format Motorola `fastboot oem get_unlock_data` output into the single-line string "
+            "for the Motorola Unlock Portal. Pass a file path, '-' for stdin, or 'live' to run "
+            "read-only `fastboot oem get_unlock_data` against a connected device."
+        ),
+    )
+    parser.add_argument(
         "--out",
         type=Path,
         default=None,
         help="Override output directory for --save / --capture-profile (default: build/triage)",
     )
     args = parser.parse_args(argv)
+
+    if args.format_moto_unlock_data is not None:
+        src = args.format_moto_unlock_data
+        if src == "live":
+            fastboot_bin = find_platform_tool("fastboot")
+            if not fastboot_bin:
+                print("ERROR: fastboot not found on PATH or Android SDK.", file=sys.stderr)
+                return 1
+            devs = list_fastboot_devices(fastboot_bin)
+            if args.serial:
+                serials = [s for s, _ in devs if s == args.serial]
+                if not serials:
+                    print(f"ERROR: fastboot device {args.serial!r} not found.", file=sys.stderr)
+                    return 1
+                target_serial = serials[0]
+            else:
+                if not devs:
+                    print("ERROR: no fastboot device connected.", file=sys.stderr)
+                    return 1
+                if len(devs) > 1:
+                    print(
+                        f"ERROR: multiple fastboot devices connected ({', '.join(s for s, _ in devs)}); pass --serial",
+                        file=sys.stderr,
+                    )
+                    return 1
+                target_serial = devs[0][0]
+            res = run([fastboot_bin, "-s", target_serial, "oem", "get_unlock_data"], timeout=20)
+            raw_text = (res.stdout + "\n" + res.stderr).strip()
+            if res.returncode != 0:
+                err_lines = [
+                    l.strip()
+                    for l in raw_text.splitlines()
+                    if any(tok in l.lower() for tok in ("failed", "error", "not allowed", "denied"))
+                ]
+                err_hint = "; ".join(err_lines[:2]) if err_lines else "command failed (device output omitted)"
+                print(
+                    f"ERROR: fastboot -s {target_serial} oem get_unlock_data failed (rc={res.returncode}): {err_hint}",
+                    file=sys.stderr,
+                )
+                return 1
+        elif src == "-":
+            raw_text = sys.stdin.read()
+        else:
+            try:
+                raw_text = Path(src).read_text(encoding="utf-8")
+            except OSError as exc:
+                print(f"ERROR: could not read unlock data file {src!r}: {exc}", file=sys.stderr)
+                return 1
+        try:
+            print(format_motorola_unlock_data(raw_text))
+        except ValueError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
+        return 0
 
     repo_root = Path(__file__).resolve().parent.parent
     save_enabled = bool(args.save or args.capture_profile or args.out is not None)
