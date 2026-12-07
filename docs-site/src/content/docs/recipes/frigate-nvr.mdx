@@ -46,7 +46,7 @@ import { Aside, Steps, Tabs, TabItem } from '@astrojs/starlight/components';
   <figcaption>Two host systemd bridges own the ISP, MFC, and Edge TPU while Frigate runs completely unprivileged in Docker.</figcaption>
 </figure>
 
-1. **`frigate-tpu.service`** runs `/usr/local/lib/headless-frigate/tpu-zmq-bridge.py` over `ipc:///run/headless-frigate/zmq_detector` (`0600`). On first startup, Frigate uploads its bundled `/cpu_model.tflite` (320×320 INT8 MobileDet COCO) over the local socket; the bridge strips CPU post-processing, compiles it on-device to an Abrolhos `.dgc` in **0.71 s**, caches it under `/var/lib/headless-frigate/models/`, and runs inference at **~272 FPS** burst (3.68 ms) with **0.15 ms** vectorized NumPy SSD decoding & NMS.
+1. **`frigate-tpu.service`** runs `/usr/local/lib/headless-frigate/tpu-zmq-bridge.py` over `ipc:///run/headless-frigate/zmq_detector` (`0600`). On first startup, Frigate uploads its configured `.tflite` model (either bundled `/cpu_model.tflite` MobileDet COCO or a custom uncompiled INT8 YOLO model) over the local socket; the bridge inspects the FlatBuffer, compiles it on-device to an Abrolhos `.dgc` (**0.71 s** for MobileDet, **~2.1 s** for YOLOv9-s), caches it under `/var/lib/headless-frigate/models/`, and runs hardware TPU inference at **~270–300 FPS** burst with **`<0.5 ms`** vectorized NumPy SSD/YOLO decoding & NMS.
 2. **`frigate-camera.service`** (optional) runs `/usr/local/lib/headless-frigate/camera-mfc-publisher.py`, capturing 1–2 internal lenses at full-sensor 4:3 (default `1600×1200 @ 10 fps`) via `camera-ctl`, hardware-encoding H.264 High Profile + CABAC + 8×8 DCT (0 B-frames) on Exynos MFC (`/dev/video7`), and remuxing with `ffmpeg -c:v copy` (zero CPU re-encoding) into Frigate's loopback `go2rtc` server (`rtsp://127.0.0.1:8554/<name>`).
 
 ## Verified Live Performance *(Pixel 6 Pro `raven`, short indoor 720p ODPM baseline)*
@@ -182,6 +182,37 @@ Copy `examples/frigate/` to the phone (or clone the repo on the phone) and run `
 
   Before locking focus in Frigate, run a quick diopter sweep (`0.3`–`0.6`) with `sudo camera-ctl snapshot --camera 0.4 --focus-distance <D> -o test.jpg` (Pixel 6 Pro telephoto; use `--camera 0.2` for the wide lens) to find the sharpest setting for your mount. In dual-lens setups such as `--cameras wide,telephoto`, use per-camera focus to combine modes — for example, `--focus-distance telephoto=0.5,wide=auto` keeps the wide lens on continuous autofocus while locking telephoto past foreground foliage or window glass, or `--focus-distance wide=0.55,telephoto=0.45` locks both lenses to independent diopters.
 </Aside>
+
+## Custom INT8 YOLO Models (YOLOv9 / YOLOv8 / YOLO11)
+
+In addition to Frigate's bundled MobileDet SSD model, `tpu-zmq-bridge.py` automatically detects and compiles **uncompiled full-INT8 YOLO `.tflite`** models onto `/dev/abrolhos` via `tpu-ctl inspect` — with automatic `uint8` ↔ `int8` input quantization conversion and zero-restart hot-swapping when you change `model.path` in `config.yml` (unless `--model` is pinned).
+
+- **Verified live (`raven`, 320×320 INT8 `yolov9-s-relu6`):** compiles natively in **2.1 s** (`6.9 MiB` `.dgc`, 100% TPU), runs at **1.40 ms** pure TPU / **3.38 ms** wall (**296 FPS**), and **~12.8 ms** Frigate end-to-end — faster than stock MobileDet while drastically reducing false positives (e.g., swaying garden foliage).
+- **Supported YOLO output layouts** *(auto-detects logits vs `[0, 1]` probabilities on split heads)*:
+  - `split_dist` — 2/3-tensor grid-unit LTRB distances (`[1, N, 4]`, scaled by strides `8, 16, 32`) + `[1, N, C]` classes + optional `[1, N, 1]` tensor (multiplied as objectness when named `*obj*`, otherwise ignored)
+  - `split_dfl` — 2/3-tensor 16-bin DFL boxes (`[1, N, 64]`) + `[1, N, C]` classes + optional `[1, N, 1]` objectness/auxiliary tensor
+  - `split_6t` — 6-tensor per-scale NHWC heads (`strides 8, 16, 32`)
+  - `single` — 1-tensor anchor-free pre-NMS Ultralytics exports (`[1, 4+C, N]` or `[1, N, 4+C]`; end-to-end NMS `[1, 300, 6]` and YOLOv5 exports are rejected)
+
+<Aside type="caution" title="Use uncompiled INT8 .tflite — not Coral *_edgetpu.tflite">
+  Google Tensor Abrolhos compiles standard full-INT8 `.tflite` graphs natively on-device. Models pre-compiled for USB Coral (`*_edgetpu.tflite`) wrap ops in `edgetpu-custom-op` and will be rejected. Verify any model beforehand with `tpu-ctl inspect /path/to/model.tflite`.
+</Aside>
+
+Place your uncompiled INT8 `.tflite` and label file in `/var/lib/headless-frigate/config/models/`, update `model:` in `/var/lib/headless-frigate/config/config.yml`, and restart Frigate:
+
+```yaml title="/var/lib/headless-frigate/config/config.yml"
+model:
+  path: /config/models/yolov9-s-relu6_320_int8.tflite
+  width: 320
+  height: 320
+  labelmap_path: /config/models/labels.txt
+```
+
+```bash
+sudo docker compose -f /var/lib/headless-frigate/docker-compose.yml restart frigate
+```
+
+*(Note: cached `.dgc`/`.json` files under `/var/lib/headless-frigate/models/` are keyed by filename. When replacing a model with retrained weights, give it a versioned filename or remove `/var/lib/headless-frigate/models/<stem>.*` before restarting Frigate so the updated `.tflite` is uploaded and compiled.)*
 
 ## Interaction with Brownout Guard
 

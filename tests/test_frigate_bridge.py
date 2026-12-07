@@ -6,6 +6,7 @@ from __future__ import annotations
 import base64
 import importlib.util
 import json
+import math
 import os
 import pathlib
 import struct
@@ -884,6 +885,538 @@ class TestTpuZmqBridge(unittest.TestCase):
             self.assertIn("WARNING:", r_upgrade.stderr)
             self.assertIn("1280x720", r_upgrade.stderr)
             self.assertIn("960x720", r_upgrade.stderr)
+
+    def test_build_yolo_meta_from_inspect_layouts_and_guards(self) -> None:
+        in_u8 = {"name": "images", "shape": [1, 320, 320, 3], "dtype": "uint8", "scale": 1.0 / 255.0, "zero_point": 0}
+        # 1. Split DistLite (2 outputs: 4ch boxes + 18ch logits, like v2.2 yolov9-s-relu6)
+        meta_dist = bridge_mod.build_yolo_meta_from_inspect({
+            "inputs": [in_u8],
+            "outputs": [
+                {"name": "PartitionedCall:1", "shape": [1, 2100, 18], "dtype": "int8", "scale": 0.03, "zero_point": 13},
+                {"name": "PartitionedCall:0", "shape": [1, 2100, 4], "dtype": "int8", "scale": 0.07, "zero_point": -127},
+            ],
+            "has_ssd_postprocess": False,
+            "has_edgetpu_custom_op": False,
+        })
+        self.assertEqual(meta_dist["format"], "headless-tpu-yolo-v1")
+        self.assertEqual(meta_dist["layout"], "split_dist")
+        self.assertEqual(meta_dist["num_anchors"], 2100)
+        self.assertEqual(meta_dist["num_classes"], 18)
+        self.assertEqual(meta_dist["boxes"]["name"], "PartitionedCall:0")
+        self.assertEqual(meta_dist["scores"]["name"], "PartitionedCall:1")
+
+        # 2. Split DFL (3 outputs: 64ch DFL + 80ch logits + 1ch auxiliary max score)
+        meta_dfl = bridge_mod.build_yolo_meta_from_inspect({
+            "inputs": [{**in_u8, "dtype": "int8", "zero_point": -128}],
+            "outputs": [
+                {"name": "dfl_boxes", "shape": [1, 2100, 64], "dtype": "int8", "scale": 0.1, "zero_point": 0},
+                {"name": "cls_logits", "shape": [1, 2100, 80], "dtype": "int8", "scale": 0.05, "zero_point": 0},
+                {"name": "max_score", "shape": [1, 2100, 1], "dtype": "int8", "scale": 0.05, "zero_point": 0},
+            ],
+            "has_ssd_postprocess": False,
+            "has_edgetpu_custom_op": False,
+        })
+        self.assertEqual(meta_dfl["layout"], "split_dfl")
+        self.assertEqual(meta_dfl["reg_max"], 16)
+        self.assertEqual(meta_dfl["num_classes"], 80)
+        self.assertEqual(len(meta_dfl["outputs"]), 3)
+
+        # 3. Single-tensor standard Ultralytics [1, 84, 2100] (channels-first)
+        meta_single = bridge_mod.build_yolo_meta_from_inspect({
+            "inputs": [in_u8],
+            "outputs": [
+                {"name": "output0", "shape": [1, 84, 2100], "dtype": "int8", "scale": 0.004, "zero_point": -128},
+            ],
+            "has_ssd_postprocess": False,
+            "has_edgetpu_custom_op": False,
+        })
+        self.assertEqual(meta_single["layout"], "single")
+        self.assertTrue(meta_single["channels_first"])
+        self.assertEqual(meta_single["num_classes"], 80)
+        self.assertEqual(meta_single["num_anchors"], 2100)
+
+        # 4. Split 6-tensor per-scale NHWC (box + cls at 40x40, 20x20, 10x10)
+        meta_6t = bridge_mod.build_yolo_meta_from_inspect({
+            "inputs": [in_u8],
+            "outputs": [
+                {"name": "b32", "shape": [1, 10, 10, 4], "dtype": "int8", "scale": 0.1, "zero_point": -127},
+                {"name": "c8", "shape": [1, 40, 40, 18], "dtype": "int8", "scale": 0.03, "zero_point": 0},
+                {"name": "b8", "shape": [1, 40, 40, 4], "dtype": "int8", "scale": 0.1, "zero_point": -127},
+                {"name": "c32", "shape": [1, 10, 10, 18], "dtype": "int8", "scale": 0.03, "zero_point": 0},
+                {"name": "b16", "shape": [1, 20, 20, 4], "dtype": "int8", "scale": 0.1, "zero_point": -127},
+                {"name": "c16", "shape": [1, 20, 20, 18], "dtype": "int8", "scale": 0.03, "zero_point": 0},
+            ],
+            "has_ssd_postprocess": False,
+            "has_edgetpu_custom_op": False,
+        })
+        self.assertEqual(meta_6t["layout"], "split_6t")
+        self.assertEqual(meta_6t["box_mode"], "dist")
+        self.assertEqual([o["name"] for o in meta_6t["box_outputs"]], ["b8", "b16", "b32"])
+        self.assertEqual([o["name"] for o in meta_6t["score_outputs"]], ["c8", "c16", "c32"])
+
+        # 5. Coral edgetpu-custom-op rejected with actionable message
+        with self.assertRaisesRegex(ValueError, "edgetpu-custom-op"):
+            bridge_mod.build_yolo_meta_from_inspect({
+                "inputs": [in_u8],
+                "outputs": [{"name": "out", "shape": [1, 84, 2100], "dtype": "int8"}],
+                "has_ssd_postprocess": False,
+                "has_edgetpu_custom_op": True,
+            })
+
+        # 6. End-to-end NMS ([1, 300, 6]) and anchor-based YOLOv5 ([1, 25200, 85]) rejected (H1)
+        with self.assertRaisesRegex(ValueError, "end-to-end NMS"):
+            bridge_mod.build_yolo_meta_from_inspect({
+                "inputs": [in_u8],
+                "outputs": [{"name": "out", "shape": [1, 300, 6], "dtype": "int8"}],
+                "has_ssd_postprocess": False,
+                "has_edgetpu_custom_op": False,
+            })
+        with self.assertRaisesRegex(ValueError, "YOLOv5"):
+            bridge_mod.build_yolo_meta_from_inspect({
+                "inputs": [{**in_u8, "shape": [1, 640, 640, 3]}],
+                "outputs": [{"name": "out", "shape": [1, 25200, 85], "dtype": "int8"}],
+                "has_ssd_postprocess": False,
+                "has_edgetpu_custom_op": False,
+            })
+
+        # 7. Generic ":0" suffix alone must NOT disambiguate 4-class split_dist (L1)
+        with self.assertRaisesRegex(ValueError, "ambiguous"):
+            bridge_mod.build_yolo_meta_from_inspect({
+                "inputs": [in_u8],
+                "outputs": [
+                    {"name": "PartitionedCall:0", "shape": [1, 2100, 4], "dtype": "int8", "scale": 0.1, "zero_point": 0},
+                    {"name": "PartitionedCall:1", "shape": [1, 2100, 4], "dtype": "int8", "scale": 0.1, "zero_point": 0},
+                ],
+                "has_ssd_postprocess": False,
+                "has_edgetpu_custom_op": False,
+            })
+
+        # 8. Ambiguous (64, 4) pair without box/cls name hints rejected in both 2-tensor and 6-tensor (L2)
+        with self.assertRaisesRegex(ValueError, "ambiguous"):
+            bridge_mod.build_yolo_meta_from_inspect({
+                "inputs": [in_u8],
+                "outputs": [
+                    {"name": "out0", "shape": [1, 2100, 64], "dtype": "int8", "scale": 0.1, "zero_point": 0},
+                    {"name": "out1", "shape": [1, 2100, 4], "dtype": "int8", "scale": 0.1, "zero_point": 0},
+                ],
+                "has_ssd_postprocess": False,
+                "has_edgetpu_custom_op": False,
+            })
+        with self.assertRaisesRegex(ValueError, "ambiguous"):
+            bridge_mod.build_yolo_meta_from_inspect({
+                "inputs": [in_u8],
+                "outputs": [
+                    {"name": "a8", "shape": [1, 40, 40, 64], "dtype": "int8"},
+                    {"name": "b8", "shape": [1, 40, 40, 4], "dtype": "int8"},
+                    {"name": "a16", "shape": [1, 20, 20, 64], "dtype": "int8"},
+                    {"name": "b16", "shape": [1, 20, 20, 4], "dtype": "int8"},
+                    {"name": "a32", "shape": [1, 10, 10, 64], "dtype": "int8"},
+                    {"name": "b32", "shape": [1, 10, 10, 4], "dtype": "int8"},
+                ],
+                "has_ssd_postprocess": False,
+                "has_edgetpu_custom_op": False,
+            })
+
+        # 9. Non-standard int8 input quantization emits warning (M3)
+        meta_warn = bridge_mod.build_yolo_meta_from_inspect({
+            "inputs": [{"name": "in", "shape": [1, 320, 320, 3], "dtype": "int8", "scale": 1.0 / 255.0, "zero_point": -80}],
+            "outputs": [
+                {"name": "boxes", "shape": [1, 2100, 4], "dtype": "int8", "scale": 0.1, "zero_point": -128},
+                {"name": "scores", "shape": [1, 2100, 18], "dtype": "int8", "scale": 0.03, "zero_point": 0},
+            ],
+            "has_ssd_postprocess": False,
+            "has_edgetpu_custom_op": False,
+        })
+        self.assertIn("input_quant_warning", meta_warn)
+        self.assertNotIn("input_quant_warning", meta_dfl)
+
+    def test_yolo_decoder_split_dist_dfl_6t_and_single_numpy_python_parity(self) -> None:
+        # Use compact 32x32 input -> strides (8, 16, 32) -> 4x4 + 2x2 + 1x1 = 21 anchors
+        in_spec = {"name": "in", "shape": [1, 32, 32, 3], "dtype": "int8", "scale": 1.0 / 255.0, "zero_point": -128}
+        n_anc = 21
+        nc = 5
+
+        def _assert_parity(dec: bridge_mod.YoloDecoder, raw_outs: list[bytes]) -> list[tuple[float, ...]]:
+            py_b = dec._decode_python(raw_outs)
+            self.assertEqual(len(py_b), bridge_mod.FRIGATE_OUTPUT_BYTES)
+            rows_py = [struct.unpack_from("<6f", py_b, i * 24) for i in range(20)]
+            if bridge_mod.np is not None:
+                np_b = dec._decode_numpy(raw_outs)
+                rows_np = [struct.unpack_from("<6f", np_b, i * 24) for i in range(20)]
+                for rp, rn in zip(rows_py, rows_np):
+                    for a, b in zip(rp, rn):
+                        self.assertAlmostEqual(a, b, places=4)
+            return rows_py
+
+        # 1. split_dist: anchor 20 is stride 32, center (0.5, 0.5) -> LTRB = (0.25, 0.25, 0.25, 0.25) -> [0.25, 0.25, 0.75, 0.75]
+        # Quantized int8: boxes scale=0.25, zp=0 -> q=1 => 0.25; scores scale=0.5, zp=0 -> q=6 => logit 3.0 -> sigmoid ~0.9526
+        dist_meta = bridge_mod.build_yolo_meta_from_inspect({
+            "inputs": [in_spec],
+            "outputs": [
+                {"name": "boxes", "shape": [1, n_anc, 4], "dtype": "int8", "scale": 0.25, "zero_point": 0},
+                {"name": "scores", "shape": [1, n_anc, nc], "dtype": "int8", "scale": 0.5, "zero_point": 0},
+            ],
+            "has_ssd_postprocess": False,
+            "has_edgetpu_custom_op": False,
+        })
+        dec_dist = bridge_mod.decoder_from_meta(dist_meta, score_threshold=0.2, iou_threshold=0.5)
+        self.assertIsInstance(dec_dist, bridge_mod.YoloDecoder)
+        # Verify uint8 -> int8 XOR-128 conversion on input
+        self.assertEqual(dec_dist.prepare_input_bytes(bytes([0, 128, 255]), "uint8"), bytes([128, 0, 127]))
+        self.assertEqual(dec_dist.prepare_input_bytes(bytes([128, 0, 127]), "int8"), bytes([128, 0, 127]))
+
+        b_vals = [0] * (n_anc * 4)
+        b_vals[20 * 4 : 20 * 4 + 4] = [1, 1, 1, 1]  # 0.25 stride units on all 4 sides
+        s_vals = [-10] * (n_anc * nc)  # logit -5.0 -> prob 0.0067
+        s_vals[20 * nc + 2] = 6        # cls 2, logit 3.0 -> prob 0.95257
+        rows = _assert_parity(dec_dist, [struct.pack(f"<{len(b_vals)}b", *b_vals), struct.pack(f"<{len(s_vals)}b", *s_vals)])
+        self.assertEqual(int(rows[0][0]), 2)
+        self.assertAlmostEqual(rows[0][1], 1.0 / (1.0 + math.exp(-3.0)), places=4)
+        self.assertAlmostEqual(rows[0][2], 0.25, places=4)
+        self.assertAlmostEqual(rows[0][3], 0.25, places=4)
+        self.assertAlmostEqual(rows[0][4], 0.75, places=4)
+        self.assertAlmostEqual(rows[0][5], 0.75, places=4)
+        self.assertEqual(rows[1], (0.0, 0.0, 0.0, 0.0, 0.0, 0.0))
+
+        # 2. split_dfl: anchor 20 stride 32, put massive logit on bin 1 for l,t,r,b? Use bin 0 -> 0.0, or bin 1 on stride 8!
+        # Anchor 5 is stride 8 grid (x=1, y=1) -> center (1.5, 1.5); bin 1 -> dist=1.0 -> (0.5..2.5)*8/32 = [0.125, 0.125, 0.625, 0.625]
+        dfl_meta = bridge_mod.build_yolo_meta_from_inspect({
+            "inputs": [{**in_spec, "dtype": "uint8", "zero_point": 0}],
+            "outputs": [
+                {"name": "dfl", "shape": [1, n_anc, 64], "dtype": "int8", "scale": 1.0, "zero_point": 0},
+                {"name": "cls", "shape": [1, n_anc, nc], "dtype": "int8", "scale": 0.5, "zero_point": 0},
+                {"name": "maxs", "shape": [1, n_anc, 1], "dtype": "int8", "scale": 0.5, "zero_point": 0},
+            ],
+            "has_ssd_postprocess": False,
+            "has_edgetpu_custom_op": False,
+        })
+        dec_dfl = bridge_mod.decoder_from_meta(dfl_meta, score_threshold=0.2, iou_threshold=0.5)
+        dfl_vals = [-20] * (n_anc * 64)
+        for side in range(4):
+            dfl_vals[5 * 64 + side * 16 + 1] = 20  # sharp peak on bin 1 -> distance 1.0
+        s_dfl = [-10] * (n_anc * nc)
+        s_dfl[5 * nc + 3] = 4  # cls 3, logit 2.0 -> prob ~0.8808
+        rows_dfl = _assert_parity(
+            dec_dfl,
+            [struct.pack(f"<{len(dfl_vals)}b", *dfl_vals), struct.pack(f"<{len(s_dfl)}b", *s_dfl), bytes(n_anc)],
+        )
+        self.assertEqual(int(rows_dfl[0][0]), 3)
+        self.assertAlmostEqual(rows_dfl[0][1], 1.0 / (1.0 + math.exp(-2.0)), places=4)
+        self.assertAlmostEqual(rows_dfl[0][2], 0.125, places=4)
+        self.assertAlmostEqual(rows_dfl[0][3], 0.125, places=4)
+        self.assertAlmostEqual(rows_dfl[0][4], 0.625, places=4)
+        self.assertAlmostEqual(rows_dfl[0][5], 0.625, places=4)
+
+        # 3. split_6t (3 box scales + 3 cls scales)
+        meta_6t = bridge_mod.build_yolo_meta_from_inspect({
+            "inputs": [{**in_spec, "dtype": "uint8", "zero_point": 0}],
+            "outputs": [
+                {"name": "b8", "shape": [1, 4, 4, 4], "dtype": "int8", "scale": 0.25, "zero_point": 0},
+                {"name": "b16", "shape": [1, 2, 2, 4], "dtype": "int8", "scale": 0.25, "zero_point": 0},
+                {"name": "b32", "shape": [1, 1, 1, 4], "dtype": "int8", "scale": 0.25, "zero_point": 0},
+                {"name": "c8", "shape": [1, 4, 4, nc], "dtype": "int8", "scale": 0.5, "zero_point": 0},
+                {"name": "c16", "shape": [1, 2, 2, nc], "dtype": "int8", "scale": 0.5, "zero_point": 0},
+                {"name": "c32", "shape": [1, 1, 1, nc], "dtype": "int8", "scale": 0.5, "zero_point": 0},
+            ],
+            "has_ssd_postprocess": False,
+            "has_edgetpu_custom_op": False,
+        })
+        dec_6t = bridge_mod.decoder_from_meta(meta_6t, score_threshold=0.2, iou_threshold=0.5)
+        rows_6t = _assert_parity(
+            dec_6t,
+            [
+                struct.pack("<64b", *([0] * 64)),
+                struct.pack("<16b", *([0] * 16)),
+                struct.pack("<4b", 1, 1, 1, 1),
+                struct.pack(f"<{16 * nc}b", *([-10] * (16 * nc))),
+                struct.pack(f"<{4 * nc}b", *([-10] * (4 * nc))),
+                struct.pack(f"<{nc}b", -10, -10, 6, -10, -10),
+            ],
+        )
+        self.assertEqual(int(rows_6t[0][0]), 2)
+        self.assertAlmostEqual(rows_6t[0][2], 0.25, places=4)
+        self.assertAlmostEqual(rows_6t[0][4], 0.75, places=4)
+
+        # 4. single-tensor [1, 4+C, N] with pixel coords + overlapping box suppressed by NMS
+        single_meta = bridge_mod.build_yolo_meta_from_inspect({
+            "inputs": [{**in_spec, "dtype": "uint8", "zero_point": 0}],
+            "outputs": [
+                {"name": "output0", "shape": [1, 4 + nc, n_anc], "dtype": "float32", "scale": 1.0, "zero_point": 0},
+            ],
+            "has_ssd_postprocess": False,
+            "has_edgetpu_custom_op": False,
+        })
+        dec_single = bridge_mod.decoder_from_meta(single_meta, score_threshold=0.2, iou_threshold=0.5)
+        grid = [0.0] * ((4 + nc) * n_anc)
+        # Anchor 0: pixel box cx=16, cy=16, w=16, h=16 -> [0.25, 0.25, 0.75, 0.75], cls 1 score 0.90
+        grid[0 * n_anc + 0] = 16.0
+        grid[1 * n_anc + 0] = 16.0
+        grid[2 * n_anc + 0] = 16.0
+        grid[3 * n_anc + 0] = 16.0
+        grid[(4 + 1) * n_anc + 0] = 0.90
+        # Anchor 1: overlapping cls 1 score 0.70 -> suppressed by NMS
+        grid[0 * n_anc + 1] = 16.5
+        grid[1 * n_anc + 1] = 16.5
+        grid[2 * n_anc + 1] = 16.0
+        grid[3 * n_anc + 1] = 16.0
+        grid[(4 + 1) * n_anc + 1] = 0.70
+        rows_s = _assert_parity(dec_single, [struct.pack(f"<{len(grid)}f", *grid)])
+        self.assertEqual(int(rows_s[0][0]), 1)
+        self.assertAlmostEqual(rows_s[0][1], 0.90, places=4)
+        self.assertAlmostEqual(rows_s[0][2], 0.25, places=4)
+        self.assertAlmostEqual(rows_s[0][3], 0.25, places=4)
+        self.assertAlmostEqual(rows_s[0][4], 0.75, places=4)
+        self.assertAlmostEqual(rows_s[0][5], 0.75, places=4)
+        self.assertEqual(rows_s[1], (0.0, 0.0, 0.0, 0.0, 0.0, 0.0))
+
+        # 5. Pure-Python XOR-128 input conversion fallback matches NumPy byte-for-byte
+        sample_rgb = bytes(range(256))
+        np_xored = bridge_mod._prepare_quant_input_bytes(sample_rgb, "uint8", "int8")
+        with mock.patch.object(bridge_mod, "np", None):
+            py_xored = bridge_mod._prepare_quant_input_bytes(sample_rgb, "uint8", "int8")
+        self.assertEqual(py_xored, np_xored)
+        self.assertEqual(py_xored[0], 128)
+        self.assertEqual(py_xored[128], 0)
+        self.assertEqual(py_xored[255], 127)
+
+        # 6. Split heads with probability outputs [0, 1] (H2): all-zero scores must yield 0 detections, NOT 20x 0.5!
+        prob_meta = bridge_mod.build_yolo_meta_from_inspect({
+            "inputs": [{**in_spec, "dtype": "uint8", "zero_point": 0}],
+            "outputs": [
+                {"name": "boxes", "shape": [1, n_anc, 4], "dtype": "int8", "scale": 0.25, "zero_point": 0},
+                {"name": "cls_probs", "shape": [1, n_anc, nc], "dtype": "uint8", "scale": 1.0 / 255.0, "zero_point": 0},
+            ],
+            "has_ssd_postprocess": False,
+            "has_edgetpu_custom_op": False,
+        })
+        dec_prob = bridge_mod.decoder_from_meta(prob_meta, score_threshold=0.10, iou_threshold=0.5)
+        self.assertTrue(dec_prob._scores_are_probs)
+        zero_boxes = struct.pack(f"<{n_anc * 4}b", *([1] * (n_anc * 4)))
+        zero_probs = bytes(n_anc * nc)  # all 0.0
+        rows_zero = _assert_parity(dec_prob, [zero_boxes, zero_probs])
+        self.assertEqual(rows_zero[0], (0.0, 0.0, 0.0, 0.0, 0.0, 0.0))
+
+        # High probability on anchor 20, cls 4 -> q=204 => 204/255 = 0.80 exact (not sigmoid(0.80)!)
+        one_prob = bytearray(n_anc * nc)
+        one_prob[20 * nc + 4] = 204
+        rows_prob = _assert_parity(dec_prob, [struct.pack(f"<{len(b_vals)}b", *b_vals), bytes(one_prob)])
+        self.assertEqual(int(rows_prob[0][0]), 4)
+        self.assertAlmostEqual(rows_prob[0][1], 204.0 / 255.0, places=4)
+        self.assertEqual(rows_prob[1], (0.0, 0.0, 0.0, 0.0, 0.0, 0.0))
+
+        # Same probability handling on split_6t
+        meta_6t_prob = bridge_mod.build_yolo_meta_from_inspect({
+            "inputs": [{**in_spec, "dtype": "uint8", "zero_point": 0}],
+            "outputs": [
+                {"name": "b8", "shape": [1, 4, 4, 4], "dtype": "int8", "scale": 0.25, "zero_point": 0},
+                {"name": "b16", "shape": [1, 2, 2, 4], "dtype": "int8", "scale": 0.25, "zero_point": 0},
+                {"name": "b32", "shape": [1, 1, 1, 4], "dtype": "int8", "scale": 0.25, "zero_point": 0},
+                {"name": "c8", "shape": [1, 4, 4, nc], "dtype": "uint8", "scale": 1.0 / 255.0, "zero_point": 0},
+                {"name": "c16", "shape": [1, 2, 2, nc], "dtype": "uint8", "scale": 1.0 / 255.0, "zero_point": 0},
+                {"name": "c32", "shape": [1, 1, 1, nc], "dtype": "uint8", "scale": 1.0 / 255.0, "zero_point": 0},
+            ],
+            "has_ssd_postprocess": False,
+            "has_edgetpu_custom_op": False,
+        })
+        dec_6t_prob = bridge_mod.decoder_from_meta(meta_6t_prob, score_threshold=0.10, iou_threshold=0.5)
+        self.assertTrue(dec_6t_prob._scores_are_probs)
+        rows_6t_zero = _assert_parity(
+            dec_6t_prob,
+            [
+                struct.pack("<64b", *([1] * 64)),
+                struct.pack("<16b", *([1] * 16)),
+                struct.pack("<4b", 1, 1, 1, 1),
+                bytes(16 * nc),
+                bytes(4 * nc),
+                bytes(nc),
+            ],
+        )
+        self.assertEqual(rows_6t_zero[0], (0.0, 0.0, 0.0, 0.0, 0.0, 0.0))
+
+        # 7. Split head with explicit objectness tensor (H3): score = prob(obj) * prob(cls)
+        obj_meta = bridge_mod.build_yolo_meta_from_inspect({
+            "inputs": [{**in_spec, "dtype": "uint8", "zero_point": 0}],
+            "outputs": [
+                {"name": "boxes", "shape": [1, n_anc, 4], "dtype": "int8", "scale": 0.25, "zero_point": 0},
+                {"name": "cls_probs", "shape": [1, n_anc, nc], "dtype": "uint8", "scale": 1.0 / 255.0, "zero_point": 0},
+                {"name": "objectness", "shape": [1, n_anc, 1], "dtype": "uint8", "scale": 1.0 / 255.0, "zero_point": 0},
+            ],
+            "has_ssd_postprocess": False,
+            "has_edgetpu_custom_op": False,
+        })
+        self.assertIn("objectness", obj_meta)
+        dec_obj = bridge_mod.decoder_from_meta(obj_meta, score_threshold=0.20, iou_threshold=0.5)
+        obj_bytes = bytearray(n_anc)
+        obj_bytes[20] = 128  # ~0.5020 * 0.80 = ~0.4016 (passes 0.20)
+        one_prob_obj = bytearray(one_prob)
+        one_prob_obj[0 * nc + 1] = 230  # high cls prob ~0.90 on anchor 0, but obj_bytes[0] == 0 -> suppressed!
+        rows_obj = _assert_parity(
+            dec_obj,
+            [struct.pack(f"<{len(b_vals)}b", *b_vals), bytes(one_prob_obj), bytes(obj_bytes)],
+        )
+        self.assertEqual(int(rows_obj[0][0]), 4)
+        self.assertAlmostEqual(rows_obj[0][1], (204.0 / 255.0) * (128.0 / 255.0), places=4)
+        self.assertEqual(rows_obj[1], (0.0, 0.0, 0.0, 0.0, 0.0, 0.0))
+
+        # 8. Channels-first split_dist ([1, 4, N] and [1, C, N]) parity test
+        cf_meta = bridge_mod.build_yolo_meta_from_inspect({
+            "inputs": [{**in_spec, "dtype": "uint8", "zero_point": 0}],
+            "outputs": [
+                {"name": "boxes", "shape": [1, 4, n_anc], "dtype": "int8", "scale": 0.25, "zero_point": 0},
+                {"name": "scores", "shape": [1, nc, n_anc], "dtype": "int8", "scale": 0.5, "zero_point": 0},
+            ],
+            "has_ssd_postprocess": False,
+            "has_edgetpu_custom_op": False,
+        })
+        self.assertTrue(cf_meta["boxes"]["channels_first"])
+        self.assertTrue(cf_meta["scores"]["channels_first"])
+        dec_cf = bridge_mod.decoder_from_meta(cf_meta, score_threshold=0.2, iou_threshold=0.5)
+        b_cf = [0] * (4 * n_anc)
+        for ch_i in range(4):
+            b_cf[ch_i * n_anc + 20] = 1
+        s_cf = [-10] * (nc * n_anc)
+        s_cf[2 * n_anc + 20] = 6
+        rows_cf = _assert_parity(dec_cf, [struct.pack(f"<{len(b_cf)}b", *b_cf), struct.pack(f"<{len(s_cf)}b", *s_cf)])
+        self.assertEqual(int(rows_cf[0][0]), 2)
+        self.assertAlmostEqual(rows_cf[0][1], 1.0 / (1.0 + math.exp(-3.0)), places=4)
+        self.assertAlmostEqual(rows_cf[0][2], 0.25, places=4)
+        self.assertAlmostEqual(rows_cf[0][4], 0.75, places=4)
+
+    def test_tpu_serve_client_match_outputs_multi_and_shuffled(self) -> None:
+        # 3-output shuffled with renamed outputs
+        rt3 = [
+            {"name": "darwinn_0", "bytes": 21},
+            {"name": "darwinn_1", "bytes": 105},
+            {"name": "darwinn_2", "bytes": 84},
+        ]
+        sizes3, map3 = bridge_mod.TpuServeClient._match_outputs(
+            rt3, [("boxes", 84), ("scores", 105), ("obj", 21)]
+        )
+        self.assertEqual(sizes3, [21, 105, 84])
+        self.assertEqual(map3, [2, 1, 0])
+
+        # 6-output shuffled with missing names (unique byte sizes across 3 scales x 2 heads)
+        rt6 = [
+            {"name": "", "bytes": 18},   # c32 (1x1x18)
+            {"name": "", "bytes": 16},   # b16 (2x2x4)
+            {"name": "", "bytes": 288},  # c8  (4x4x18)
+            {"name": "", "bytes": 4},    # b32 (1x1x4)
+            {"name": "", "bytes": 72},   # c16 (2x2x18)
+            {"name": "", "bytes": 64},   # b8  (4x4x4)
+        ]
+        exp6 = [("b8", 64), ("b16", 16), ("b32", 4), ("c8", 288), ("c16", 72), ("c32", 18)]
+        _, map6 = bridge_mod.TpuServeClient._match_outputs(rt6, exp6)
+        self.assertEqual(map6, [5, 1, 3, 2, 4, 0])
+
+        # Equal byte sizes where Pass 1 matches one by name and Pass 2 resolves the remaining one (L3)
+        rt_eq = [
+            {"name": "renamed_a", "bytes": 84},
+            {"name": "exact_b", "bytes": 84},
+        ]
+        _, map_eq = bridge_mod.TpuServeClient._match_outputs(rt_eq, [("orig_a", 84), ("exact_b", 84)])
+        self.assertEqual(map_eq, [0, 1])
+
+    def test_compile_model_on_device_routes_yolo_vs_ssd_and_hot_swap(self) -> None:
+        # Verify compile_model_on_device skips strip-ssd for YOLO and uses it for SSD
+        with tempfile.TemporaryDirectory() as td:
+            cache_dir = pathlib.Path(td)
+            calls: list[str] = []
+
+            def fake_run(cmd, **_kwargs):
+                subcmd = cmd[2]
+                calls.append(subcmd)
+                if subcmd == "inspect":
+                    meta_out = pathlib.Path(cmd[cmd.index("--meta") + 1])
+                    meta_out.write_text(json.dumps({
+                        "format": "headless-tpu-tflite-v1",
+                        "inputs": [{"name": "in", "shape": [1, 32, 32, 3], "dtype": "uint8", "scale": 1.0 / 255.0, "zero_point": 0}],
+                        "outputs": [
+                            {"name": "PartitionedCall:1", "shape": [1, 21, 5], "dtype": "int8", "scale": 0.5, "zero_point": 0},
+                            {"name": "PartitionedCall:0", "shape": [1, 21, 4], "dtype": "int8", "scale": 0.25, "zero_point": 0},
+                        ],
+                        "has_ssd_postprocess": False,
+                        "has_edgetpu_custom_op": False,
+                    }), encoding="utf-8")
+                elif subcmd == "compile":
+                    pathlib.Path(cmd[4]).write_bytes(b"DGC_YOLO")
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            with mock.patch.object(bridge_mod.subprocess, "run", side_effect=fake_run):
+                dgc_p, meta_p = bridge_mod.compile_model_on_device(b"TFL3YOLO", "yolov9_v22.tflite", cache_dir)
+            self.assertEqual(calls, ["inspect", "compile"])
+            meta = json.loads(meta_p.read_text(encoding="utf-8"))
+            self.assertEqual(meta["format"], "headless-tpu-yolo-v1")
+            self.assertEqual(meta["layout"], "split_dist")
+            self.assertTrue(dgc_p.is_file())
+
+            # Verify SSD inspect routes through inspect -> strip-ssd -> compile
+            ssd_calls: list[str] = []
+
+            def fake_run_ssd(cmd, **_kwargs):
+                subcmd = cmd[2]
+                ssd_calls.append(subcmd)
+                if subcmd == "inspect":
+                    meta_out = pathlib.Path(cmd[cmd.index("--meta") + 1])
+                    meta_out.write_text(json.dumps({
+                        "format": "headless-tpu-tflite-v1",
+                        "inputs": [{"name": "in", "shape": [1, 4, 4, 3], "dtype": "uint8", "scale": 1.0, "zero_point": 0}],
+                        "outputs": [],
+                        "has_ssd_postprocess": True,
+                        "has_edgetpu_custom_op": False,
+                    }), encoding="utf-8")
+                elif subcmd == "strip-ssd":
+                    pathlib.Path(cmd[4]).write_bytes(b"STRIPPED_SSD")
+                    meta_out = pathlib.Path(cmd[cmd.index("--meta") + 1])
+                    meta_out.write_text(json.dumps(_sample_ssd_meta()), encoding="utf-8")
+                elif subcmd == "compile":
+                    pathlib.Path(cmd[4]).write_bytes(b"DGC_SSD_COMPILED")
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            with mock.patch.object(bridge_mod.subprocess, "run", side_effect=fake_run_ssd):
+                ssd_dgc_p, ssd_meta_p = bridge_mod.compile_model_on_device(b"TFL3SSD", "mobiledet_ssd.tflite", cache_dir)
+            self.assertEqual(ssd_calls, ["inspect", "strip-ssd", "compile"])
+            self.assertTrue(ssd_dgc_p.is_file())
+            self.assertTrue(ssd_meta_p.is_file())
+
+            # Verify hot-swap on model_request: switching from cpu_model.tflite -> yolov9_v22.tflite loads cached YOLO
+            ssd_meta = _sample_ssd_meta()
+            (cache_dir / "cpu_model.dgc").write_bytes(b"DGC_SSD")
+            (cache_dir / "cpu_model.json").write_text(json.dumps(ssd_meta), encoding="utf-8")
+            (cache_dir / "broken.dgc").write_bytes(b"DGC_BROKEN")
+            (cache_dir / "broken.json").write_text(json.dumps(ssd_meta), encoding="utf-8")
+            created: list[tuple[str, str]] = []
+
+            def fake_factory(dgc_path, dec):
+                if dgc_path.name == "broken.dgc":
+                    raise RuntimeError("simulated TPU worker startup failure")
+                created.append((dgc_path.name, type(dec).__name__))
+                return _FakeTpuClient(bytes(12), bytes(15))
+
+            br = bridge_mod.FrigateZmqBridge(cache_dir=cache_dir, client_factory=fake_factory)
+            try:
+                r1 = br.handle_frames([json.dumps({"model_request": True, "model_name": "cpu_model.tflite"}).encode()])
+                self.assertEqual(json.loads(r1[0]), {"model_available": True, "model_loaded": True})
+                self.assertIsInstance(br.decoder, bridge_mod.SsdDecoder)
+
+                # Now request yolov9_v22.tflite -> hot-swaps to YoloDecoder from cache!
+                r2 = br.handle_frames([json.dumps({"model_request": True, "model_name": "yolov9_v22.tflite"}).encode()])
+                self.assertEqual(json.loads(r2[0]), {"model_available": True, "model_loaded": True})
+                self.assertIsInstance(br.decoder, bridge_mod.YoloDecoder)
+                active_client_before_fail = br.client
+
+                # Failed hot-swap rolls back cleanly: active client and loaded_model_name stay on yolov9_v22.tflite
+                r_fail = br.handle_frames([json.dumps({"model_request": True, "model_name": "broken.tflite"}).encode()])
+                self.assertEqual(json.loads(r_fail[0]), {"model_available": False, "model_loaded": False})
+                self.assertIs(br.client, active_client_before_fail)
+                self.assertEqual(br.loaded_model_name, "yolov9_v22.tflite")
+                self.assertFalse(active_client_before_fail.stopped)
+
+                # Requesting an uncached new model returns model_available=False so Frigate uploads it!
+                r3 = br.handle_frames([json.dumps({"model_request": True, "model_name": "brand_new.tflite"}).encode()])
+                self.assertEqual(json.loads(r3[0]), {"model_available": False, "model_loaded": False})
+                self.assertEqual(created, [("cpu_model.dgc", "SsdDecoder"), ("yolov9_v22.dgc", "YoloDecoder")])
+            finally:
+                br.close()
 
 
 class TestCameraMfcPublisher(unittest.TestCase):

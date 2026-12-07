@@ -80,6 +80,7 @@ Top-level options (must precede subcommand): `--runtime-dir <PATH>` (default `/r
 | `setup` | `--force` | Yes |
 | `teardown` | *(removes ephemeral `/run/headless-tpu` runtime & cache)* | Yes |
 | `status` | *(always emits JSON)* | No |
+| `inspect` | `<input_model> [--meta <PATH>]` | No |
 | `strip-ssd` | `<input_model> <output_model> [--meta <PATH>]` | No |
 | `compile` | `<input_model> <output_dgc> [--token headless_model] [--chip-type 5]` | Yes |
 | `infer` | `<model> [--input <PATH>] [--output-prefix <PATH>] [--power-state 6] [--iters 1] [--warmup 0] [--chip-type 5]` | Yes |

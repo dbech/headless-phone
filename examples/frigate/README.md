@@ -54,9 +54,9 @@ The Pixel 6 Pro (`raven`) exposes 4 physical image sensors through the GS101 Goo
 |                                    |  ZMQ REQ/REP (320x320 RGB -> 20x6 f32) |
 |                                    v                                        |
 |  [Host: frigate-tpu.service]                                       |
-|    tpu-zmq-bridge.py (auto-strips & compiles /cpu_model.tflite -> .dgc)     |
+|    tpu-zmq-bridge.py (auto-compiles SSD or INT8 YOLO .tflite -> .dgc)       |
 |      -> tpu-ctl serve (/dev/abrolhos Google Tensor Edge TPU)        |
-|      -> Vectorized NumPy SSD box decode + per-class NMS (<0.2 ms)           |
+|      -> Vectorized NumPy SSD / YOLO box decode + per-class NMS (<0.5 ms)    |
 +-----------------------------------------------------------------------------+
 ```
 
@@ -157,7 +157,41 @@ Edit `/var/lib/headless-frigate/config/config.yml` and add entries under `camera
 sudo docker compose -f /var/lib/headless-frigate/docker-compose.yml restart frigate
 ```
 
-Because the Google Tensor Edge TPU sustains **~270 FPS** on MobileDet COCO, a single Pixel 6 / 6 Pro can serve object detection for **dozens of 5 FPS camera feeds** simultaneously.
+Because the Google Tensor Edge TPU sustains **~270–300 FPS** on MobileDet COCO and INT8 YOLOv9-s, a single Pixel 6 / 6 Pro can serve object detection for **dozens of 5 FPS camera feeds** simultaneously.
+
+### Using Custom INT8 YOLO Models (YOLOv9 / YOLOv8 / YOLO11)
+
+`tpu-zmq-bridge.py` automatically inspects uploaded `.tflite` models with `tpu-ctl inspect` and supports both Frigate's bundled SSD MobileDet and **uncompiled full-INT8 YOLO** models — compiling them natively to Abrolhos `.dgc`, caching them under `/var/lib/headless-frigate/models/`, and hot-swapping cleanly when you change `model.path` in `config.yml` (no `frigate-tpu.service` restart needed unless `--model` is pinned).
+
+Supported INT8 YOLO output layouts (with automatic `uint8` ↔ `int8` input quantization conversion and automatic logit-vs-probability class score detection):
+
+- **Split direct-distance heads (`split_dist`):** 2 or 3 tensors — `[1, N, 4]` grid-unit LTRB distances (scaled by anchor strides `8, 16, 32`) + `[1, N, C]` class logits/probs (+ optional `[1, N, 1]` auxiliary tensor; multiplied as objectness when named `*obj*`, otherwise ignored), e.g., EdgeTPU-friendly `yolov9-s-relu6` / `DualDDetectSlim`.
+- **Split DFL heads (`split_dfl`):** 2 or 3 tensors — `[1, N, 64]` 16-bin DFL + `[1, N, C]` classes (+ optional `[1, N, 1]` objectness/auxiliary tensor).
+- **6-tensor multi-scale NHWC heads (`split_6t`):** 3 stride scales (`8, 16, 32`) with separate `[1, H, W, 4|64]` box and `[1, H, W, C]` class heads.
+- **Single-tensor Ultralytics exports (`single`):** anchor-free pre-NMS `[1, 4+C, N]` or `[1, N, 4+C]` (`cx, cy, w, h` + class scores). *(End-to-end NMS exports like `[1, 300, 6]` and anchor-based YOLOv5 exports are rejected.)*
+
+> **Important:** Provide an **uncompiled** full-INT8 `.tflite` model, **not** a USB Coral `*_edgetpu.tflite` file. Coral-compiled models wrap the graph in `edgetpu-custom-op`, which cannot compile for Google Tensor Abrolhos (and `tpu-zmq-bridge.py` rejects them with an explicit error). You can inspect any `.tflite` before deploying with `tpu-ctl inspect /path/to/model.tflite`.
+
+To switch Frigate to a custom INT8 YOLO model (verified live on Pixel 6 Pro with 320×320 INT8 `yolov9-s-relu6`: **2.1 s** compile, **1.40 ms** pure TPU / **3.38 ms** wall / **~296 FPS**, and **~12.8 ms** Frigate end-to-end — faster than MobileDet with dramatically fewer foliage/shadow false positives):
+
+1. Copy your uncompiled INT8 `.tflite` and matching label file into `/var/lib/headless-frigate/config/models/` (which is mounted at `/config/models/` inside the Frigate container).
+2. Point `model:` in `/var/lib/headless-frigate/config/config.yml` at them and restart Frigate:
+
+```yaml
+model:
+  path: /config/models/yolov9-s-relu6_320_int8.tflite
+  width: 320
+  height: 320
+  labelmap_path: /config/models/labels.txt
+```
+
+```bash
+sudo docker compose -f /var/lib/headless-frigate/docker-compose.yml restart frigate
+```
+
+Frigate transfers the new `.tflite` over the local ZMQ socket on startup, `frigate-tpu.service` compiles and loads it automatically, and subsequent restarts load straight from cache.
+
+*(Cache note: Frigate's ZMQ model handshake keys cached models by filename under `/var/lib/headless-frigate/models/`. If you retrain and overwrite a `.tflite` in place with the same filename, rename it with a new version suffix — recommended — or delete the matching `/var/lib/headless-frigate/models/<stem>.*` files before restarting Frigate so the new weights are uploaded and compiled.)*
 
 ---
 

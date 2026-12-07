@@ -16,6 +16,8 @@ Subcommands:
   setup       Prepare ephemeral /run/headless-tpu/bionic runtime from super (idempotent).
   teardown    Remove /run/headless-tpu ephemeral runtime and cache.
   status      Report Edge TPU hardware/sysfs counters and runtime readiness.
+  inspect     Inspect a .tflite model's input/output shapes, dtypes,
+              quantization parameters, and custom ops (JSON).
   strip-ssd   Strip trailing CPU TFLite_Detection_PostProcess + DEQUANTIZE ops
               from SSD object-detection models (e.g. Frigate MobileDet COCO) so
               the full network compiles 100% natively onto the Edge TPU.
@@ -86,6 +88,7 @@ _PROC_MOUNT_OCTAL_RE = re.compile(r"\\([0-7]{3})")
 TFLITE_BUILTIN_DEQUANTIZE = 6
 TFLITE_BUILTIN_CUSTOM = 32
 POSTPROCESS_CUSTOM_CODE = "TFLite_Detection_PostProcess"
+EDGETPU_CUSTOM_CODE = "edgetpu-custom-op"
 
 TFLITE_DTYPE_NAMES: dict[int, str] = {
     0: "float32",
@@ -1025,6 +1028,76 @@ def _read_opcode_info(r: _FlatBufReader, oc_tbl: int) -> tuple[int, str]:
     return builtin_code, custom_code
 
 
+def inspect_tflite_model(tflite_bytes: bytes) -> dict[str, Any]:
+    """Inspect a TFLite v3 FlatBuffer's subgraph 0 I/O tensors, quantization, and custom ops."""
+    if len(tflite_bytes) < 16 or tflite_bytes[4:8] != b"TFL3":
+        raise ValueError("input is not a valid TFLite v3 FlatBuffer (missing 'TFL3' magic)")
+
+    r = _FlatBufReader(tflite_bytes)
+    root = r.u32(0)
+    r._check_range(root, 4)
+
+    opcodes_f = r.table_field(root, 1)
+    subgraphs_f = r.table_field(root, 2)
+    if not (opcodes_f and subgraphs_f):
+        raise ValueError("TFLite model missing required operator_codes/subgraphs")
+
+    opcodes, _ = r.read_table_vec(opcodes_f)
+    subgraphs, _ = r.read_table_vec(subgraphs_f)
+    if not subgraphs:
+        raise ValueError("TFLite model contains no subgraphs")
+
+    sg = subgraphs[0]
+    tensors_f = r.table_field(sg, 0)
+    sg_in_f = r.table_field(sg, 1)
+    sg_out_f = r.table_field(sg, 2)
+    ops_f = r.table_field(sg, 3)
+    if not (tensors_f and sg_in_f and sg_out_f and ops_f):
+        raise ValueError("TFLite subgraph missing required tensors/inputs/outputs/operators")
+
+    tensors, _ = r.read_table_vec(tensors_f)
+    sg_inputs, _ = r.read_i32_vec(sg_in_f)
+    sg_outputs, _ = r.read_i32_vec(sg_out_f)
+    ops, _ = r.read_table_vec(ops_f)
+    if not ops:
+        raise ValueError("TFLite subgraph contains no operators")
+
+    inputs_info: list[dict[str, Any]] = []
+    for idx in sg_inputs:
+        _checked_index(idx, len(tensors), "subgraph input tensor")
+        inputs_info.append({**_read_tensor_info(r, tensors[idx]), "tensor_index": idx})
+
+    outputs_info: list[dict[str, Any]] = []
+    for idx in sg_outputs:
+        _checked_index(idx, len(tensors), "subgraph output tensor")
+        outputs_info.append({**_read_tensor_info(r, tensors[idx]), "tensor_index": idx})
+
+    custom_codes: list[str] = []
+    has_ssd_postprocess = False
+    has_edgetpu_custom_op = False
+    for op_i, op_tbl in enumerate(ops):
+        oc_f = r.table_field(op_tbl, 0)
+        oc_idx = _checked_index(r.u32(oc_f) if oc_f else 0, len(opcodes), "operator_code")
+        bc, custom_code = _read_opcode_info(r, opcodes[oc_idx])
+        if bc == TFLITE_BUILTIN_CUSTOM:
+            if custom_code and custom_code not in custom_codes:
+                custom_codes.append(custom_code)
+            if custom_code == POSTPROCESS_CUSTOM_CODE and op_i == len(ops) - 1:
+                has_ssd_postprocess = True
+            if custom_code == EDGETPU_CUSTOM_CODE:
+                has_edgetpu_custom_op = True
+
+    return {
+        "format": "headless-tpu-tflite-v1",
+        "inputs": inputs_info,
+        "outputs": outputs_info,
+        "num_operators": len(ops),
+        "has_ssd_postprocess": has_ssd_postprocess,
+        "has_edgetpu_custom_op": has_edgetpu_custom_op,
+        "custom_ops": custom_codes,
+    }
+
+
 def strip_ssd_postprocess(tflite_bytes: bytes) -> tuple[bytes, dict[str, Any]]:
     """Strip trailing TFLite_Detection_PostProcess (+ preceding DEQUANTIZE) from an SSD model.
 
@@ -1535,6 +1608,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     sub.add_parser("teardown", help="Remove ephemeral /run/headless-tpu runtime and cache.")
     sub.add_parser("status", help="Show Edge TPU device, firmware, counters, and runtime status as JSON.")
 
+    p_insp = sub.add_parser("inspect", help="Inspect TFLite v3 I/O tensors, quantization, and custom ops as JSON.")
+    p_insp.add_argument("input_model", type=pathlib.Path, help="Input .tflite file.")
+    p_insp.add_argument("--meta", type=pathlib.Path, default=None, help="Optional output metadata JSON path.")
+
     p_strip = sub.add_parser("strip-ssd", help="Strip TFLite_Detection_PostProcess + DEQUANTIZE from an SSD model.")
     p_strip.add_argument("input_model", type=pathlib.Path, help="Input SSD .tflite file.")
     p_strip.add_argument("output_model", type=pathlib.Path, help="Output TPU-ready .tflite file.")
@@ -1594,6 +1671,15 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "teardown":
             teardown_runtime(args.runtime_dir)
             print(json.dumps({"status": "ok", "removed": str(args.runtime_dir)}))
+            return 0
+
+        if args.command == "inspect":
+            raw = args.input_model.read_bytes()
+            meta = inspect_tflite_model(raw)
+            if args.meta is not None:
+                args.meta.parent.mkdir(parents=True, exist_ok=True)
+                args.meta.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+            print(json.dumps({"status": "ok", **meta}, indent=2))
             return 0
 
         if args.command == "strip-ssd":
