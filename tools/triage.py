@@ -218,14 +218,17 @@ def _peek_magic(fp: BinaryIO, offset: int, size: int, total_size: int) -> bytes:
     return fp.read(min(64, size, total_size - offset))
 
 
-def _is_valid_fdt_blob(fp: BinaryIO, offset: int, size: int, limit: int) -> bool:
-    """Return True iff [offset, offset+size) within limit starts with a structurally valid FDT header."""
-    if size < 40 or offset < 0 or offset + size > limit:
-        return False
-    fp.seek(offset)
-    hdr = fp.read(40)
-    if len(hdr) != 40:
-        return False
+MAX_FDT_VALIDATE_BYTES = 16 * 1024 * 1024
+
+
+def _validate_fdt_blob_bytes(buf: bytes, start: int, end: int) -> int | None:
+    """Validate one FDT blob in buf[start:end] (header, mem_rsvmap, non-overlap, structure tokens, strings).
+
+    Returns the FDT's totalsize on success, or None if malformed.
+    """
+    avail = end - start
+    if avail < 40 or start < 0 or end > len(buf):
+        return None
     (
         magic,
         totalsize,
@@ -237,22 +240,128 @@ def _is_valid_fdt_blob(fp: BinaryIO, offset: int, size: int, limit: int) -> bool
         _boot_cpuid,
         sz_strings,
         sz_struct,
-    ) = struct.unpack(">10I", hdr)
-    if magic != 0xD00DFEED or totalsize < 40 or totalsize > size:
+    ) = struct.unpack_from(">10I", buf, start)
+    if magic != 0xD00DFEED:
+        return None
+    if ver < 16 or last_ver > ver or last_ver > 17:
+        return None
+    hdr_sz = 40 if ver >= 17 else 36
+    if totalsize < hdr_sz or totalsize > avail:
+        return None
+    if (off_rsv & 7) != 0 or off_rsv < hdr_sz or off_rsv + 16 > totalsize:
+        return None
+    if (off_struct & 3) != 0 or off_struct < hdr_sz or off_struct >= totalsize:
+        return None
+    if off_strings < hdr_sz or off_strings > totalsize or off_strings + sz_strings > totalsize:
+        return None
+    if ver >= 17:
+        if (sz_struct & 3) != 0 or sz_struct < 4 or off_struct + sz_struct > totalsize:
+            return None
+        struct_end = off_struct + sz_struct
+    else:
+        struct_end = off_strings if off_strings > off_struct else totalsize
+
+    # Walk mem_rsvmap until (0, 0) terminator.
+    rpos = off_rsv
+    rsv_end: int | None = None
+    for _ in range(4096):
+        if rpos + 16 > totalsize:
+            return None
+        addr, rsz = struct.unpack_from(">QQ", buf, start + rpos)
+        rpos += 16
+        if addr == 0 and rsz == 0:
+            rsv_end = rpos
+            break
+    if rsv_end is None:
+        return None
+
+    # Ensure mem_rsvmap, structure block, and strings block do not overlap.
+    ranges = [(off_rsv, rsv_end), (off_struct, struct_end)]
+    if sz_strings > 0:
+        ranges.append((off_strings, off_strings + sz_strings))
+    ranges.sort()
+    for idx in range(1, len(ranges)):
+        if ranges[idx][0] < ranges[idx - 1][1]:
+            return None
+
+    # Walk structure tokens (FDT_BEGIN_NODE=1, FDT_END_NODE=2, FDT_PROP=3, FDT_NOP=4, FDT_END=9).
+    pos = off_struct
+    depth = 0
+    saw_root = False
+    saw_end = False
+    str_base = start + off_strings
+    str_end = str_base + sz_strings
+    while pos + 4 <= struct_end:
+        tag = struct.unpack_from(">I", buf, start + pos)[0]
+        pos += 4
+        if tag == 4:  # FDT_NOP
+            continue
+        if tag == 1:  # FDT_BEGIN_NODE
+            if saw_root and depth == 0:
+                return None
+            nul = buf.find(b"\x00", start + pos, start + struct_end)
+            if nul < 0:
+                return None
+            if depth == 0:
+                if nul != start + pos:
+                    return None
+                saw_root = True
+            pos = ((nul - start + 1) + 3) & ~3
+            if pos > struct_end:
+                return None
+            depth += 1
+        elif tag == 2:  # FDT_END_NODE
+            if depth <= 0:
+                return None
+            depth -= 1
+        elif tag == 3:  # FDT_PROP
+            if depth <= 0 or pos + 8 > struct_end:
+                return None
+            plen, nameoff = struct.unpack_from(">II", buf, start + pos)
+            pos += 8
+            if nameoff >= sz_strings:
+                return None
+            snul = buf.find(b"\x00", str_base + nameoff, str_end)
+            if snul <= str_base + nameoff:
+                return None
+            pos = ((pos + plen) + 3) & ~3
+            if pos > struct_end:
+                return None
+        elif tag == 9:  # FDT_END
+            if depth != 0 or not saw_root:
+                return None
+            saw_end = True
+            if ver >= 17 and pos != struct_end:
+                return None
+            break
+        else:
+            return None
+    if not (saw_root and saw_end and depth == 0):
+        return None
+    return totalsize
+
+
+def _is_valid_fdt_blob(fp: BinaryIO, offset: int, size: int, limit: int, *, allow_concatenated: bool = False) -> bool:
+    """Return True iff [offset, offset+size) within limit contains valid FDT blob(s)."""
+    if size < 40 or size > MAX_FDT_VALIDATE_BYTES or offset < 0 or offset + size > limit:
         return False
-    if ver < 16 or last_ver > ver:
+    fp.seek(offset)
+    buf = fp.read(size)
+    if len(buf) != size:
         return False
-    if off_rsv < 40 or off_rsv >= totalsize:
-        return False
-    if off_struct < 40 or off_struct >= totalsize:
-        return False
-    if off_strings < 40 or off_strings > totalsize:
-        return False
-    if off_strings + sz_strings > totalsize:
-        return False
-    if ver >= 17 and off_struct + sz_struct > totalsize:
-        return False
-    return True
+    if not allow_concatenated:
+        return _validate_fdt_blob_bytes(buf, 0, size) is not None
+    pos = 0
+    count = 0
+    while pos < size:
+        if all(b == 0 for b in buf[pos:]):
+            break
+        tsz = _validate_fdt_blob_bytes(buf, pos, size)
+        if tsz is None:
+            return False
+        count += 1
+        pos += tsz
+    return count > 0
 
 
 def _has_avb_footer(fp: BinaryIO, total_size: int) -> bool:
@@ -536,7 +645,7 @@ def parse_boot_image_stream(fp: BinaryIO, name: str = "", *, max_size: int | Non
             if table_entries
             else detect_compression(_peek_magic(fp, rd_base, vendor_ramdisk_size, total_size))
         )
-        dtb_valid = _is_valid_fdt_blob(fp, dtb_off, dtb_size, total_size)
+        dtb_valid = _is_valid_fdt_blob(fp, dtb_off, dtb_size, total_size, allow_concatenated=True)
         return {
             "format": "vendor_boot",
             "magic": "VNDRBOOT",

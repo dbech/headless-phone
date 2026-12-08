@@ -350,18 +350,20 @@ def mount_vendor(
     preferred_suffix: str | None,
     *,
     noexec: bool = False,
+    allow_slot_fallback: bool = True,
 ) -> bool:
     # Always resolve and validate the expected LP vendor extents first so even an
     # already-mounted /vendor is verified against the expected read-only DM device.
-    # Try booted slot's LP metadata first; if its vendor partition has no extents
-    # (common when factory Android flashed super to slot _a and Linux runs on slot _b),
-    # explicitly log and fall back to the opposite slot.
+    # On Pixel (allow_slot_fallback=True), fall back to the opposite LP metadata slot if the
+    # active slot has no vendor extents. On Qualcomm/Xperia firmware staging (allow_slot_fallback=False),
+    # require active-slot vendor extents so vendor/board-id never mix slots with modem/bluetooth.
     mount_opts = "ro,nosuid,nodev,noexec" if noexec else "ro"
     required_opts = {"ro", "nosuid", "nodev", "noexec"} if noexec else {"ro"}
     primary_slot = 1 if preferred_suffix == "_b" else 0
     slot_order = [(primary_slot, "_b" if primary_slot == 1 else "_a")]
-    other_slot = 1 - primary_slot
-    slot_order.append((other_slot, "_b" if other_slot == 1 else "_a"))
+    if allow_slot_fallback:
+        other_slot = 1 - primary_slot
+        slot_order.append((other_slot, "_b" if other_slot == 1 else "_a"))
 
     chosen_name: str | None = None
     chosen_exts: list[tuple[int, int, int]] = []
@@ -1060,38 +1062,62 @@ def stage_qcom_firmware(
             if not (valid_dst and valid_src):
                 print(f"[mount-vendor] WARN: ignoring unsafe QCOM_AUDIOREACH_TPLG={tplg_spec!r}", file=sys.stderr)
             else:
-                native_dst = firmware_root / dst_rel
+                native_candidates = (
+                    firmware_root / dst_rel,
+                    firmware_root / f"{dst_rel}.xz",
+                    firmware_root / f"{dst_rel}.zst",
+                )
+                has_native = any(_safe_regular_source(firmware_root, c) is not None for c in native_candidates)
                 updates_dst = updates_root / dst_rel
-                fallback_src = _safe_regular_source(firmware_root, firmware_root / src_rel)
-                if native_dst.is_file():
-                    # Remove our managed fallback symlink under /lib/firmware/updates so the
-                    # newly available native topology under /lib/firmware takes precedence.
-                    if updates_dst.is_symlink():
-                        try:
-                            link_target = updates_dst.readlink()
-                            expected_target = firmware_root / src_rel
-                            is_managed = (
-                                link_target == expected_target
-                                or (fallback_src is not None and link_target == fallback_src)
-                                or (
-                                    expected_target.exists()
-                                    and updates_dst.exists()
-                                    and updates_dst.resolve() == expected_target.resolve()
-                                )
+                updates_candidates = (
+                    updates_dst,
+                    updates_root / f"{dst_rel}.xz",
+                    updates_root / f"{dst_rel}.zst",
+                )
+                expected_target = firmware_root / src_rel
+                fallback_src = _safe_regular_source(firmware_root, expected_target)
+
+                def _is_managed_fallback(path: pathlib.Path) -> bool:
+                    if not path.is_symlink():
+                        return False
+                    try:
+                        link_target = path.readlink()
+                        return (
+                            link_target == expected_target
+                            or (fallback_src is not None and link_target == fallback_src)
+                            or (
+                                expected_target.exists()
+                                and path.exists()
+                                and path.resolve() == expected_target.resolve()
                             )
-                            if is_managed:
-                                updates_dst.unlink()
-                                print(
-                                    f"[mount-vendor] removed fallback AudioReach symlink {updates_dst}; "
-                                    f"using native {native_dst}"
-                                )
+                        )
+                    except OSError:
+                        return False
+
+                if has_native:
+                    # Remove only our managed fallback symlink under /lib/firmware/updates so the
+                    # native topology (plain, .xz, or .zst) takes precedence without touching user overrides.
+                    if _is_managed_fallback(updates_dst):
+                        try:
+                            updates_dst.unlink()
+                            print(
+                                f"[mount-vendor] removed fallback AudioReach symlink {updates_dst}; "
+                                f"using native {dst_rel}"
+                            )
                         except OSError as exc:
                             print(
                                 f"[mount-vendor] WARN: failed to remove fallback symlink {updates_dst}: {exc}",
                                 file=sys.stderr,
                             )
                 elif fallback_src is not None:
-                    _symlink_fw(fallback_src, updates_dst)
+                    # Preserve any existing non-managed override (regular file, custom symlink, or
+                    # compressed .xz/.zst topology) already installed under /lib/firmware/updates.
+                    has_user_override = any(
+                        (p.is_symlink() or p.exists()) and not (p == updates_dst and _is_managed_fallback(p))
+                        for p in updates_candidates
+                    )
+                    if not has_user_override:
+                        _symlink_fw(fallback_src, updates_dst)
 
 
 def _read_bt_addr_seed() -> str | None:
@@ -1283,7 +1309,14 @@ def main(argv: list[str] | None = None) -> int:
 
     suffix = read_slot_suffix()
     qcom_subdir = cfg.get("QCOM_FIRMWARE_SUBDIR", "").strip()
-    if not mount_vendor(super_dev, args.mountpoint, suffix, noexec=bool(qcom_subdir)):
+    is_qcom = bool(qcom_subdir)
+    if not mount_vendor(
+        super_dev,
+        args.mountpoint,
+        suffix,
+        noexec=is_qcom,
+        allow_slot_fallback=not is_qcom,
+    ):
         return 1
 
     if qcom_subdir:

@@ -253,7 +253,8 @@ class TestHeadlessMountVendorLifecycle(unittest.TestCase):
                 self.assertTrue(hmv.mount_vendor(sup_both, mp, "_b"))
             self.assertEqual(tables_seen, ["0 2000 linear 259:10 4096\n"])
 
-            # Case 2: slot _b lacks vendor_b -> falls back to slot 0 vendor_a (sector 2048, 1000 sectors).
+            # Case 2: slot _b lacks vendor_b -> Pixel (allow_slot_fallback=True) falls back to slot 0 vendor_a,
+            # while Xperia/Qualcomm (allow_slot_fallback=False) refuses cross-slot fallback!
             sup_a_only = self._make_two_slot_super(td, populate_b=False)
             tables_seen.clear()
             with (
@@ -264,6 +265,7 @@ class TestHeadlessMountVendorLifecycle(unittest.TestCase):
                 mock.patch.object(hmv.subprocess, "run", side_effect=fake_run),
             ):
                 self.assertTrue(hmv.mount_vendor(sup_a_only, mp, "_b"))
+                self.assertFalse(hmv.mount_vendor(sup_a_only, mp, "_b", noexec=True, allow_slot_fallback=False))
             self.assertEqual(tables_seen, ["0 1000 linear 259:10 2048\n"])
 
     def test_existing_mount_requires_verified_readonly_dm(self) -> None:
@@ -344,8 +346,8 @@ class TestHeadlessMountVendorLifecycle(unittest.TestCase):
                 self.assertFalse(hmv.mount_vendor(sup, mp, "_a", noexec=True))
             self.assertEqual([c[0] for c in cmds], ["dmsetup", "mount", "umount", "dmsetup"])
 
-            # main() enables noexec when QCOM_FIRMWARE_SUBDIR is configured and keeps Pixel ro when empty.
-            for qcom_subdir, expect_noexec in (("qcom/sm8450/Sony/pdx223", True), ("", False)):
+            # main() enables noexec + active-slot-only when QCOM_FIRMWARE_SUBDIR is set, and keeps Pixel ro + fallback when empty.
+            for qcom_subdir, expect_qcom in (("qcom/sm8450/Sony/pdx223", True), ("", False)):
                 with (
                     mock.patch.object(
                         hmv,
@@ -364,7 +366,13 @@ class TestHeadlessMountVendorLifecycle(unittest.TestCase):
                     mock.patch.object(hmv, "stage_qcom_firmware"),
                 ):
                     self.assertEqual(hmv.main(["--mountpoint", str(mp), "--no-modprobe"]), 0)
-                    mock_mv.assert_called_once_with(sup, mp, "_a", noexec=expect_noexec)
+                    mock_mv.assert_called_once_with(
+                        sup,
+                        mp,
+                        "_a",
+                        noexec=expect_qcom,
+                        allow_slot_fallback=not expect_qcom,
+                    )
 
     def test_refuses_writable_or_mismatched_existing_dm_without_removing_it(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -901,9 +909,58 @@ class TestHeadlessMountVendorLifecycle(unittest.TestCase):
                 self.assertTrue(linked.is_symlink())
                 self.assertEqual(linked.resolve(), fallback.resolve())
 
-                # Native topology takes precedence AND removes previously staged fallback symlink in the SAME updates dir!
+                # Compressed native topology (.xz or .zst) also removes managed fallback symlink in the SAME updates dir!
+                for ext in (".xz", ".zst"):
+                    native_comp = fw_root / f"qcom/sm8450/Sony-Xperia-1-IV-tplg.bin{ext}"
+                    native_comp.parent.mkdir(parents=True, exist_ok=True)
+                    native_comp.write_bytes(b"TPLG-NATIVE-COMP")
+                    hmv.stage_qcom_firmware(
+                        subdir="qcom/sm8450/Sony/nagara",
+                        vendor_mount=vendor_mnt,
+                        boot_device="1d84000.ufshc",
+                        preferred_suffix="_a",
+                        audioreach_tplg=spec,
+                        updates_root=updates,
+                        mount_base=root / "mnt",
+                        firmware_root=fw_root,
+                    )
+                    self.assertFalse(linked.exists() or linked.is_symlink())
+                    native_comp.unlink()
+                    # Re-stage fallback for next check
+                    hmv.stage_qcom_firmware(
+                        subdir="qcom/sm8450/Sony/nagara",
+                        vendor_mount=vendor_mnt,
+                        boot_device="1d84000.ufshc",
+                        preferred_suffix="_a",
+                        audioreach_tplg=spec,
+                        updates_root=updates,
+                        mount_base=root / "mnt",
+                        firmware_root=fw_root,
+                    )
+                    self.assertTrue(linked.is_symlink())
+
+                # Existing user regular file under /lib/firmware/updates MUST be preserved (not overwritten by fallback)!
+                updates_user = root / "updates_user"
+                user_tplg = updates_user / "qcom/sm8450/Sony-Xperia-1-IV-tplg.bin"
+                user_tplg.parent.mkdir(parents=True)
+                user_tplg.write_bytes(b"USER-CUSTOM-TPLG")
+                hmv.stage_qcom_firmware(
+                    subdir="qcom/sm8450/Sony/nagara",
+                    vendor_mount=vendor_mnt,
+                    boot_device="1d84000.ufshc",
+                    preferred_suffix="_a",
+                    audioreach_tplg=spec,
+                    updates_root=updates_user,
+                    mount_base=root / "mnt",
+                    firmware_root=fw_root,
+                )
+                self.assertFalse(user_tplg.is_symlink())
+                self.assertEqual(user_tplg.read_bytes(), b"USER-CUSTOM-TPLG")
+
+                # Native topology takes precedence AND removes previously staged fallback symlink in the SAME updates dir,
+                # while leaving the user's custom regular file in updates_user untouched!
                 native = fw_root / "qcom/sm8450/Sony-Xperia-1-IV-tplg.bin"
-                native.parent.mkdir(parents=True)
+                native.parent.mkdir(parents=True, exist_ok=True)
                 native.write_bytes(b"TPLG-NATIVE")
                 hmv.stage_qcom_firmware(
                     subdir="qcom/sm8450/Sony/nagara",
@@ -916,6 +973,17 @@ class TestHeadlessMountVendorLifecycle(unittest.TestCase):
                     firmware_root=fw_root,
                 )
                 self.assertFalse(linked.exists() or linked.is_symlink())
+                hmv.stage_qcom_firmware(
+                    subdir="qcom/sm8450/Sony/nagara",
+                    vendor_mount=vendor_mnt,
+                    boot_device="1d84000.ufshc",
+                    preferred_suffix="_a",
+                    audioreach_tplg=spec,
+                    updates_root=updates_user,
+                    mount_base=root / "mnt",
+                    firmware_root=fw_root,
+                )
+                self.assertEqual(user_tplg.read_bytes(), b"USER-CUSTOM-TPLG")
 
                 # Also stays absent on a fresh updates directory when native already exists
                 updates2 = root / "updates2"

@@ -178,8 +178,16 @@ def build_synthetic_boot_v4(
     return out
 
 
-def _make_valid_fdt(size: int = 64) -> bytes:
-    return struct.pack(">10I", 0xD00DFEED, size, 40, 56, 40, 17, 16, 0, 0, 16) + b"\x00" * (size - 40)
+# Real 72-byte FDT compiled by `dtc -I dts -O dtb` from `/dts-v1/; / {};`
+DTC_MINIMAL_FDT = bytes.fromhex(
+    "d00dfeed00000048000000380000004800000028000000110000001000000000"
+    "0000000000000010000000000000000000000000000000000000000100000000"
+    "0000000200000009"
+)
+
+
+def _make_valid_fdt() -> bytes:
+    return DTC_MINIMAL_FDT
 
 
 def build_synthetic_vendor_boot_v4(
@@ -193,7 +201,7 @@ def build_synthetic_vendor_boot_v4(
     dtb_payload: bytes | None = None,
 ) -> bytes:
     if dtb_payload is None:
-        dtb_payload = _make_valid_fdt(64)
+        dtb_payload = _make_valid_fdt()
     header_size = 2112 if header_version == 3 else 2128
     entry_size = 108
     table_size = entry_size
@@ -227,7 +235,7 @@ def build_synthetic_dtbo(entry_count: int = 4) -> bytes:
     entries_off = 32
     entry_sz = 32
     payload_start = entries_off + entry_count * entry_sz
-    blob = _make_valid_fdt(64)
+    blob = _make_valid_fdt()
     dtbo_total = payload_start + entry_count * len(blob)
     hdr = struct.pack(">8I", 0xD7B7AB1E, dtbo_total, 32, entry_sz, entry_count, entries_off, 4096, 0)
     entries = bytearray()

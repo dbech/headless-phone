@@ -43,16 +43,23 @@ def _make_minimal_boot_v4(path: Path) -> None:
     path.write_bytes(hdr_padded + kernel + ramdisk)
 
 
-def _make_valid_fdt(size: int = 64) -> bytes:
-    assert size >= 64
-    return struct.pack(">10I", 0xD00DFEED, size, 40, 56, 40, 17, 16, 0, 0, 16) + b"\x00" * (size - 40)
+# Real 72-byte FDT compiled by `dtc -I dts -O dtb` from `/dts-v1/; / {};`
+DTC_MINIMAL_FDT = bytes.fromhex(
+    "d00dfeed00000048000000380000004800000028000000110000001000000000"
+    "0000000000000010000000000000000000000000000000000000000100000000"
+    "0000000200000009"
+)
+
+
+def _make_valid_fdt() -> bytes:
+    return DTC_MINIMAL_FDT
 
 
 def _make_minimal_vendor_boot_v4(path: Path, *, dtb: bytes | None = None) -> None:
     """Create a minimal structurally valid Header v4 vendor_boot image for flasher tests."""
     page = 4096
     vramdisk = b"V" * 128
-    dtb_bytes = _make_valid_fdt(64) if dtb is None else dtb
+    dtb_bytes = _make_valid_fdt() if dtb is None else dtb
     table_entry = struct.pack("<III32s64s", len(vramdisk), 0, 1, b"", b"")
     buf = bytearray(page)
     struct.pack_into("<8sIIIII", buf, 0, b"VNDRBOOT", 4, page, 0x8000, 0x1000000, len(vramdisk))
@@ -179,7 +186,7 @@ class TestAvbFooter(unittest.TestCase):
 
 
 def _make_minimal_dtbo(path: Path, *, entry_count: int = 1, payload: bytes | None = None) -> None:
-    blob = _make_valid_fdt(64) if payload is None else payload
+    blob = _make_valid_fdt() if payload is None else payload
     entries_off = 32
     entry_sz = 32
     payload_start = entries_off + entry_count * entry_sz
@@ -218,7 +225,7 @@ class TestFastbootProductsAllowlist(unittest.TestCase):
             boot.write_bytes(bytes(b3))
             v3 = bytearray(4096 * 3)
             v3[0:8] = b"VNDRBOOT"
-            dtb3 = _make_valid_fdt(64)
+            dtb3 = _make_valid_fdt()
             struct.pack_into("<IIIII", v3, 8, 3, 4096, 0, 0, 4096)
             struct.pack_into("<IIQ", v3, 2096, 2112, len(dtb3), 0x1F00000)
             v3[8192 : 8192 + len(dtb3)] = dtb3
@@ -548,6 +555,26 @@ class TestFastbootProductsAllowlist(unittest.TestCase):
             avb_footer.add_hash_footer(image_path=dtbo_bad, partition_name="dtbo", partition_size=131072)
             mdata = json.loads(mpath.read_text(encoding="utf-8"))
             mdata["images"][2]["size"] = dtbo_bad.stat().st_size
+            mpath.write_text(json.dumps(mdata), encoding="utf-8")
+            with self.assertRaisesRegex(SystemExit, "invalid FDT overlay entry"):
+                flash.main(["--boot-dir", str(bdir), "--slot", "a", "--dry-run"])
+
+            # 6. Malformed FDT with valid header magic but overlapping mem_rsvmap/struct and no root node MUST fail closed!
+            malformed_fdt = struct.pack(">10I", 0xD00DFEED, 64, 40, 56, 40, 17, 16, 0, 0, 16) + b"\x00" * 24
+            self._build_bundle(bdir, fastboot_products=["pdx223", "XQ-CT72"], with_avb_footers=True)
+            _make_minimal_vendor_boot_v4(bdir / "vendor_boot.img", dtb=malformed_fdt)
+            avb_footer.add_hash_footer(image_path=bdir / "vendor_boot.img", partition_name="vendor_boot", partition_size=131072)
+            mdata = json.loads(mpath.read_text(encoding="utf-8"))
+            mdata["images"][1]["size"] = (bdir / "vendor_boot.img").stat().st_size
+            mpath.write_text(json.dumps(mdata), encoding="utf-8")
+            with self.assertRaisesRegex(SystemExit, "missing a valid base FDT DTB"):
+                flash.main(["--boot-dir", str(bdir), "--slot", "a", "--dry-run"])
+
+            self._build_bundle(bdir, fastboot_products=["pdx223", "XQ-CT72"], with_avb_footers=True)
+            _make_minimal_dtbo(bdir / "dtbo.img", entry_count=1, payload=malformed_fdt)
+            avb_footer.add_hash_footer(image_path=bdir / "dtbo.img", partition_name="dtbo", partition_size=131072)
+            mdata = json.loads(mpath.read_text(encoding="utf-8"))
+            mdata["images"][2]["size"] = (bdir / "dtbo.img").stat().st_size
             mpath.write_text(json.dumps(mdata), encoding="utf-8")
             with self.assertRaisesRegex(SystemExit, "invalid FDT overlay entry"):
                 flash.main(["--boot-dir", str(bdir), "--slot", "a", "--dry-run"])

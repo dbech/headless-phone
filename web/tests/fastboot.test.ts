@@ -75,35 +75,52 @@ function makeSyntheticBootImg(opts?: { headerVersion?: number; kernelSize?: numb
   return buf;
 }
 
-function writeValidFdtHeader(buf: Uint8Array, offset: number, size: number): void {
-  const view = new DataView(buf.buffer, buf.byteOffset + offset, 40);
-  view.setUint32(0, 0xd00dfeed, false);
-  view.setUint32(4, size, false);
-  view.setUint32(8, 40, false); // off_dt_struct
-  view.setUint32(12, 56, false); // off_dt_strings
-  view.setUint32(16, 40, false); // off_mem_rsvmap
-  view.setUint32(20, 17, false); // version
-  view.setUint32(24, 16, false); // last_comp_version
-  view.setUint32(28, 0, false); // boot_cpuid_phys
-  view.setUint32(32, 0, false); // size_dt_strings
-  view.setUint32(36, 16, false); // size_dt_struct
-}
+// Real 72-byte FDT compiled by `dtc -I dts -O dtb` from `/dts-v1/; / {};`
+const DTC_MINIMAL_FDT = new Uint8Array([
+  0xd0, 0x0d, 0xfe, 0xed, 0x00, 0x00, 0x00, 0x48, 0x00, 0x00, 0x00, 0x38, 0x00, 0x00, 0x00, 0x48,
+  0x00, 0x00, 0x00, 0x28, 0x00, 0x00, 0x00, 0x11, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00,
+  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
+  0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x09,
+]);
+
+// Malformed FDT with valid magic but overlapping mem_rsvmap/struct and no root node (libfdt FDT_ERR_BADSTRUCTURE)
+const MALFORMED_OVERLAPPING_FDT = (() => {
+  const b = new Uint8Array(64);
+  const v = new DataView(b.buffer);
+  v.setUint32(0, 0xd00dfeed, false);
+  v.setUint32(4, 64, false);
+  v.setUint32(8, 40, false);
+  v.setUint32(12, 56, false);
+  v.setUint32(16, 40, false);
+  v.setUint32(20, 17, false);
+  v.setUint32(24, 16, false);
+  v.setUint32(36, 16, false);
+  return b;
+})();
 
 function makeSyntheticVendorBootImg(opts?: {
   headerVersion?: number;
   pageSize?: number;
   dtbSize?: number;
   corruptDtb?: boolean;
+  malformedDtb?: boolean;
+  ramdiskTableEntry?: { size: number; offset: number };
 }): Uint8Array {
   const headerVersion = opts?.headerVersion ?? 4;
   const pageSize = opts?.pageSize ?? 4096;
   const headerSize = headerVersion === 3 ? 2112 : 2128;
   const hdrPages = Math.ceil(headerSize / pageSize);
   const rdSize = 128;
-  const dtbSize = opts?.dtbSize ?? 256;
+  const dtbBytes = opts?.malformedDtb ? MALFORMED_OVERLAPPING_FDT : DTC_MINIMAL_FDT;
+  const dtbSize = opts?.dtbSize ?? dtbBytes.byteLength;
   const rdPages = Math.ceil(rdSize / pageSize);
   const dtbPages = dtbSize > 0 ? Math.ceil(dtbSize / pageSize) : 0;
-  const total = pageSize * (hdrPages + rdPages + dtbPages);
+  const hasTable = headerVersion >= 4 && opts?.ramdiskTableEntry !== undefined;
+  const entrySize = 108;
+  const tableSize = hasTable ? entrySize : 0;
+  const tablePages = hasTable ? Math.ceil(tableSize / pageSize) : 0;
+  const total = pageSize * (hdrPages + rdPages + dtbPages + tablePages);
   const buf = new Uint8Array(total);
   buf.set(new TextEncoder().encode("VNDRBOOT"), 0);
   const view = new DataView(buf.buffer);
@@ -112,25 +129,35 @@ function makeSyntheticVendorBootImg(opts?: {
   view.setUint32(24, rdSize, true);
   view.setUint32(2096, headerSize, true);
   view.setUint32(2100, dtbSize, true);
+  if (hasTable) {
+    view.setUint32(2112, tableSize, true);
+    view.setUint32(2116, 1, true);
+    view.setUint32(2120, entrySize, true);
+    const tableOff = pageSize * (hdrPages + rdPages + dtbPages);
+    view.setUint32(tableOff, opts!.ramdiskTableEntry!.size, true);
+    view.setUint32(tableOff + 4, opts!.ramdiskTableEntry!.offset, true);
+    view.setUint32(tableOff + 8, 1, true);
+  }
   buf.fill(0x33, pageSize * hdrPages, pageSize * hdrPages + rdSize);
   if (dtbSize > 0) {
     const dtbOff = pageSize * (hdrPages + rdPages);
     if (opts?.corruptDtb) {
       buf.fill(0x44, dtbOff, dtbOff + dtbSize);
     } else {
-      writeValidFdtHeader(buf, dtbOff, dtbSize);
+      buf.set(dtbBytes.subarray(0, Math.min(dtbSize, dtbBytes.byteLength)), dtbOff);
     }
   }
   return buf;
 }
 
-function makeSyntheticDtboImg(opts?: { entryCount?: number; corruptFdt?: boolean }): Uint8Array {
+function makeSyntheticDtboImg(opts?: { entryCount?: number; corruptFdt?: boolean; malformedFdt?: boolean }): Uint8Array {
   const headerSize = 32;
   const entrySize = 32;
   const entryCount = opts?.entryCount ?? 1;
   const entriesOffset = 32;
   const payloadOffset = entriesOffset + entryCount * entrySize;
-  const payloadSize = 64;
+  const fdtBytes = opts?.malformedFdt ? MALFORMED_OVERLAPPING_FDT : DTC_MINIMAL_FDT;
+  const payloadSize = fdtBytes.byteLength;
   const dtboTotal = payloadOffset + entryCount * payloadSize;
   const buf = new Uint8Array(Math.max(4096, dtboTotal));
   const view = new DataView(buf.buffer);
@@ -150,7 +177,7 @@ function makeSyntheticDtboImg(opts?: { entryCount?: number; corruptFdt?: boolean
     if (opts?.corruptFdt) {
       buf.fill(0x77, pOff, pOff + payloadSize);
     } else {
-      writeValidFdtHeader(buf, pOff, payloadSize);
+      buf.set(fdtBytes, pOff);
     }
   }
   return buf;
@@ -1419,5 +1446,48 @@ describe("Pre-flash boot image, AVB v1.0 hash footer, live partition presence, a
         { slot: "a", livePartitionSizes: pdxSizes }
       )
     ).toThrow(/not a valid FDT overlay/i);
+
+    // Malformed FDT with valid header magic but overlapping mem_rsvmap/struct and no root node MUST fail closed!
+    const malformedDtbVendor = appendAvbHashFooter(
+      makeSyntheticVendorBootImg({ headerVersion: 4, malformedDtb: true }),
+      "vendor_boot",
+      partSize
+    );
+    const malformedDtbo = appendAvbHashFooter(
+      makeSyntheticDtboImg({ entryCount: 1, malformedFdt: true }),
+      "dtbo",
+      partSize
+    );
+    expect(() =>
+      assertValidBootImageSet(
+        pdx223,
+        { bootImg: goodPdxBoot, vendorBootImg: malformedDtbVendor, dtboImg: pdxDtbo },
+        { slot: "a", livePartitionSizes: pdxSizes }
+      )
+    ).toThrow(/not a valid FDT/i);
+    expect(() =>
+      assertValidBootImageSet(
+        pdx223,
+        { bootImg: goodPdxBoot, vendorBootImg: pdxVendor, dtboImg: malformedDtbo },
+        { slot: "a", livePartitionSizes: pdxSizes }
+      )
+    ).toThrow(/not a valid FDT overlay/i);
+
+    // Vendor ramdisk table entry out of bounds (offset 129 + size 1 > 128-byte ramdisk) MUST fail closed even with valid AVB footer!
+    const oobFragVendor = appendAvbHashFooter(
+      makeSyntheticVendorBootImg({
+        headerVersion: 4,
+        ramdiskTableEntry: { size: 1, offset: 129 },
+      }),
+      "vendor_boot",
+      partSize
+    );
+    expect(() =>
+      assertValidBootImageSet(
+        pdx223,
+        { bootImg: goodPdxBoot, vendorBootImg: oobFragVendor, dtboImg: pdxDtbo },
+        { slot: "a", livePartitionSizes: pdxSizes }
+      )
+    ).toThrow(/vendor ramdisk table entry 0 out of bounds/i);
   });
 });

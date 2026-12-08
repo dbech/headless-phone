@@ -565,11 +565,12 @@ export function verifyAvbHashFooter(
  *   - Structural header & section bounds
  *   - When `requireAvbHashFooter` is true, full AVB v1.0 footer + embedded `AVB0` SHA-256 hash verification
  */
-function isValidFdtBlob(bytes: Uint8Array, offset: number, size: number, limit: number): boolean {
-  if (size < 40 || offset < 0 || offset + size > limit || offset + 40 > bytes.byteLength) {
-    return false;
+function validateSingleFdtBlob(bytes: Uint8Array, start: number, end: number): number | null {
+  const avail = end - start;
+  if (avail < 40 || start < 0 || end > bytes.byteLength) {
+    return null;
   }
-  const view = new DataView(bytes.buffer, bytes.byteOffset + offset, 40);
+  const view = new DataView(bytes.buffer, bytes.byteOffset + start, avail);
   const magic = view.getUint32(0, false);
   const totalsize = view.getUint32(4, false);
   const offStruct = view.getUint32(8, false);
@@ -579,14 +580,145 @@ function isValidFdtBlob(bytes: Uint8Array, offset: number, size: number, limit: 
   const lastCompVersion = view.getUint32(24, false);
   const sizeStrings = view.getUint32(32, false);
   const sizeStruct = view.getUint32(36, false);
-  if (magic !== 0xd00dfeed || totalsize < 40 || totalsize > size) return false;
-  if (version < 16 || lastCompVersion > version) return false;
-  if (offRsv < 40 || offRsv >= totalsize) return false;
-  if (offStruct < 40 || offStruct >= totalsize) return false;
-  if (offStrings < 40 || offStrings > totalsize) return false;
-  if (offStrings + sizeStrings > totalsize) return false;
-  if (version >= 17 && offStruct + sizeStruct > totalsize) return false;
-  return true;
+
+  if (magic !== 0xd00dfeed) return null;
+  if (version < 16 || lastCompVersion > version || lastCompVersion > 17) return null;
+  const hdrSz = version >= 17 ? 40 : 36;
+  if (totalsize < hdrSz || totalsize > avail) return null;
+  if ((offRsv & 7) !== 0 || offRsv < hdrSz || offRsv + 16 > totalsize) return null;
+  if ((offStruct & 3) !== 0 || offStruct < hdrSz || offStruct >= totalsize) return null;
+  if (offStrings < hdrSz || offStrings > totalsize || offStrings + sizeStrings > totalsize) return null;
+
+  let structEnd: number;
+  if (version >= 17) {
+    if ((sizeStruct & 3) !== 0 || sizeStruct < 4 || offStruct + sizeStruct > totalsize) return null;
+    structEnd = offStruct + sizeStruct;
+  } else {
+    structEnd = offStrings > offStruct ? offStrings : totalsize;
+  }
+
+  // Walk mem_rsvmap until (0, 0) terminator.
+  let rpos = offRsv;
+  let rsvEnd: number | null = null;
+  for (let i = 0; i < 4096; i += 1) {
+    if (rpos + 16 > totalsize) return null;
+    const addrHi = view.getUint32(rpos, false);
+    const addrLo = view.getUint32(rpos + 4, false);
+    const szHi = view.getUint32(rpos + 8, false);
+    const szLo = view.getUint32(rpos + 12, false);
+    rpos += 16;
+    if (addrHi === 0 && addrLo === 0 && szHi === 0 && szLo === 0) {
+      rsvEnd = rpos;
+      break;
+    }
+  }
+  if (rsvEnd === null) return null;
+
+  // Ensure mem_rsvmap, structure block, and strings block are pairwise disjoint.
+  const ranges: Array<[number, number]> = [
+    [offRsv, rsvEnd],
+    [offStruct, structEnd],
+  ];
+  if (sizeStrings > 0) {
+    ranges.push([offStrings, offStrings + sizeStrings]);
+  }
+  ranges.sort((a, b) => a[0] - b[0]);
+  for (let i = 1; i < ranges.length; i += 1) {
+    if (ranges[i]![0] < ranges[i - 1]![1]) return null;
+  }
+
+  // Walk structure block tokens.
+  let pos = offStruct;
+  let depth = 0;
+  let sawRoot = false;
+  let sawEnd = false;
+  const stringsEnd = offStrings + sizeStrings;
+  while (pos + 4 <= structEnd) {
+    const tag = view.getUint32(pos, false);
+    pos += 4;
+    if (tag === 4) {
+      continue;
+    }
+    if (tag === 1) {
+      if (sawRoot && depth === 0) return null;
+      let nul = -1;
+      for (let p = pos; p < structEnd; p += 1) {
+        if (bytes[start + p] === 0) {
+          nul = p;
+          break;
+        }
+      }
+      if (nul < 0) return null;
+      if (depth === 0) {
+        if (nul !== pos) return null;
+        sawRoot = true;
+      }
+      pos = ((nul + 1) + 3) & ~3;
+      if (pos > structEnd) return null;
+      depth += 1;
+    } else if (tag === 2) {
+      if (depth <= 0) return null;
+      depth -= 1;
+    } else if (tag === 3) {
+      if (depth <= 0 || pos + 8 > structEnd) return null;
+      const plen = view.getUint32(pos, false);
+      const nameoff = view.getUint32(pos + 4, false);
+      pos += 8;
+      if (nameoff >= sizeStrings) return null;
+      let snul = -1;
+      for (let p = offStrings + nameoff; p < stringsEnd; p += 1) {
+        if (bytes[start + p] === 0) {
+          snul = p;
+          break;
+        }
+      }
+      if (snul <= offStrings + nameoff) return null;
+      pos = ((pos + plen) + 3) & ~3;
+      if (pos > structEnd) return null;
+    } else if (tag === 9) {
+      if (depth !== 0 || !sawRoot) return null;
+      sawEnd = true;
+      if (version >= 17 && pos !== structEnd) return null;
+      break;
+    } else {
+      return null;
+    }
+  }
+  if (!sawRoot || !sawEnd || depth !== 0) return null;
+  return totalsize;
+}
+
+function isValidFdtBlob(
+  bytes: Uint8Array,
+  offset: number,
+  size: number,
+  limit: number,
+  allowConcatenated = false
+): boolean {
+  if (size < 40 || offset < 0 || offset + size > limit || offset + size > bytes.byteLength) {
+    return false;
+  }
+  if (!allowConcatenated) {
+    return validateSingleFdtBlob(bytes, offset, offset + size) !== null;
+  }
+  let pos = offset;
+  const end = offset + size;
+  let count = 0;
+  while (pos < end) {
+    let allZero = true;
+    for (let p = pos; p < end; p += 1) {
+      if (bytes[p] !== 0) {
+        allZero = false;
+        break;
+      }
+    }
+    if (allZero) break;
+    const tsz = validateSingleFdtBlob(bytes, pos, end);
+    if (tsz === null) return false;
+    count += 1;
+    pos += tsz;
+  }
+  return count > 0;
 }
 
 export function assertValidBootImage(
@@ -771,10 +903,13 @@ export function assertValidBootImage(
     if (vendorRamdiskSize > 0) minSize = Math.max(minSize, pageSize * hdrPages + vendorRamdiskSize);
     if (dtbSize > 0) minSize = Math.max(minSize, pageSize * (hdrPages + rdPages) + dtbSize);
 
+    let tableOff = 0;
+    let entryNum = 0;
+    let entrySize = 0;
     if (headerVersion >= 4) {
       const tableSize = view.getUint32(2112, true);
-      const entryNum = view.getUint32(2116, true);
-      const entrySize = view.getUint32(2120, true);
+      entryNum = view.getUint32(2116, true);
+      entrySize = view.getUint32(2120, true);
       const bootconfigSize = view.getUint32(2124, true);
       if (entryNum > 256) {
         throw new FastbootGuardrailError(
@@ -786,8 +921,9 @@ export function assertValidBootImage(
           `Invalid vendor_boot image: invalid vendor ramdisk table geometry (num=${entryNum}, entry_size=${entrySize}, table_size=${tableSize}).`
         );
       }
+      tableOff = pageSize * (hdrPages + rdPages + dtbPages);
       const tablePages = numPages(tableSize, pageSize);
-      if (tableSize > 0) minSize = Math.max(minSize, pageSize * (hdrPages + rdPages + dtbPages) + tableSize);
+      if (tableSize > 0) minSize = Math.max(minSize, tableOff + tableSize);
       if (bootconfigSize > 0) {
         minSize = Math.max(minSize, pageSize * (hdrPages + rdPages + dtbPages + tablePages) + bootconfigSize);
       }
@@ -798,13 +934,25 @@ export function assertValidBootImage(
         `Truncated vendor_boot image: payload is ${payloadSize} bytes, header requires at least ${minSize} bytes.`
       );
     }
+    if (headerVersion >= 4 && entryNum > 0) {
+      for (let idx = 0; idx < entryNum; idx += 1) {
+        const eOff = tableOff + idx * entrySize;
+        const rSize = view.getUint32(eOff, true);
+        const rOff = view.getUint32(eOff + 4, true);
+        if (rOff + rSize > vendorRamdiskSize) {
+          throw new FastbootGuardrailError(
+            `Invalid vendor_boot image: vendor ramdisk table entry ${idx} out of bounds (${rOff}+${rSize} > ${vendorRamdiskSize}).`
+          );
+        }
+      }
+    }
     const dtbOffset = pageSize * (hdrPages + rdPages);
     if (options.requireDtb && dtbSize <= 0) {
       throw new FastbootGuardrailError(
         "Invalid vendor_boot image: dtb_size is 0 (missing required base FDT DTB)."
       );
     }
-    if ((options.requireDtb || dtbSize > 0) && !isValidFdtBlob(bytes, dtbOffset, dtbSize, payloadSize)) {
+    if ((options.requireDtb || dtbSize > 0) && !isValidFdtBlob(bytes, dtbOffset, dtbSize, payloadSize, true)) {
       throw new FastbootGuardrailError(
         "Invalid vendor_boot image: base DTB payload is not a valid FDT (0xd00dfeed)."
       );

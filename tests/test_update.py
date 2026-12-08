@@ -266,8 +266,16 @@ def build_boot_v3_v4(
     return out
 
 
-def _make_valid_fdt(size: int = 64) -> bytes:
-    return struct.pack(">10I", 0xD00DFEED, size, 40, 56, 40, 17, 16, 0, 0, 16) + b"\x00" * (size - 40)
+# Real 72-byte FDT compiled by `dtc -I dts -O dtb` from `/dts-v1/; / {};`
+DTC_MINIMAL_FDT = bytes.fromhex(
+    "d00dfeed00000048000000380000004800000028000000110000001000000000"
+    "0000000000000010000000000000000000000000000000000000000100000000"
+    "0000000200000009"
+)
+
+
+def _make_valid_fdt() -> bytes:
+    return DTC_MINIMAL_FDT
 
 
 def build_vendor_boot(
@@ -281,7 +289,7 @@ def build_vendor_boot(
     kver: str = "6.1.99-headless-v1",
 ) -> bytes:
     if dtb_payload is None:
-        dtb_payload = _make_valid_fdt(64)
+        dtb_payload = _make_valid_fdt()
     rd = dlkm_payload if dlkm_payload is not None else make_vendor_dlkm_ramdisk(kver)
     header_size = 2112 if header_version == 3 else 2128
     hdr = bytearray(_pad_to(b"\x00" * header_size, page_size))
@@ -306,7 +314,7 @@ def build_dtbo(entry_count: int = 2, payload: bytes | None = None) -> bytes:
     entries_off = 32
     entry_sz = 32
     payload_start = entries_off + entry_count * entry_sz
-    blob = _make_valid_fdt(64) if payload is None else payload
+    blob = _make_valid_fdt() if payload is None else payload
     total = payload_start + entry_count * len(blob)
     hdr = struct.pack(">8I", bootimg.DTBO_MAGIC, total, 32, entry_sz, entry_count, entries_off, 4096, 0)
     entries = bytearray()
@@ -6265,10 +6273,17 @@ class TestHeadlessUpdateSystemOverlay(unittest.TestCase):
 
             # Empty base DTB (dtb_size=0) in vendor_boot.img and 0-entry dtbo.img MUST also be rejected by OTA!
             good_boot_raw = build_boot_v3_v4(kernel_payload=b"\x02\x21\x4c\x18KERNEL_PDX")
+            malformed_fdt = struct.pack(">10I", 0xD00DFEED, 64, 40, 56, 40, 17, 16, 0, 0, 16) + b"\x00" * 24
             for case_name, vb_bytes, dt_bytes, err_substr in (
                 (
                     "empty-dtb",
                     build_vendor_boot(cmdline="bootconfig headless.root_part=userdata", dtb_payload=b"", kver="7.3.8-headless"),
+                    build_dtbo(entry_count=1),
+                    "missing a valid base FDT DTB",
+                ),
+                (
+                    "malformed-dtb-structure",
+                    build_vendor_boot(cmdline="bootconfig headless.root_part=userdata", dtb_payload=malformed_fdt, kver="7.3.8-headless"),
                     build_dtbo(entry_count=1),
                     "missing a valid base FDT DTB",
                 ),
@@ -6281,7 +6296,7 @@ class TestHeadlessUpdateSystemOverlay(unittest.TestCase):
                 (
                     "bad-dtbo-fdt",
                     build_vendor_boot(cmdline="bootconfig headless.root_part=userdata", kver="7.3.8-headless"),
-                    build_dtbo(entry_count=1, payload=b"NOT_FDT!" * 8),
+                    build_dtbo(entry_count=1, payload=malformed_fdt),
                     "invalid FDT overlay entry",
                 ),
             ):

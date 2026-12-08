@@ -58,7 +58,7 @@ The browser installer at [**headless-phone.funnyhat.club**](https://headless-pho
    <Aside type="caution" title="Back up Android data before a full install (shared userdata)">
      Android devices share a **single `userdata` partition** across both A/B slots. A **full install** erases `userdata` to write the Debian rootfs (the installer requires you to explicitly acknowledge this before flashing; Android won't boot again until you restore a stock factory image).
 
-     For routine kernel and OS upgrades on an already-installed phone, use **`sudo os-upgrade`** over SSH instead — it atomically installs the matching `/lib/modules/<kver>` tree alongside the boot images. **Boot-only** mode in the WebUSB installer flashes *only* the boot partitions (without updating `/lib/modules` on `userdata`), so only use it when the matching kernel modules are already installed on the phone (e.g., same-release recovery/testing); otherwise kernel modules such as `ath11k_pci` Wi-Fi cannot load after a kernel release change.
+     For routine kernel and OS upgrades on an already-installed phone, use **`sudo os-upgrade apply --release latest`** over SSH instead — it atomically installs the matching `/lib/modules/<kver>` tree alongside the boot images. **Boot-only** mode in the WebUSB installer flashes *only* the boot partitions (without updating `/lib/modules` on `userdata`), so only use it when the exact matching build's kernel modules are already installed on the phone; otherwise kernel modules such as `ath11k_pci` Wi-Fi cannot load after reboot.
    </Aside>
 
 5. **Flash and reboot**
