@@ -762,6 +762,107 @@ class TestTorch(unittest.TestCase):
                         if pipe is not None:
                             pipe.close()
 
+                # Three-pidfile replacement handoff: holder A exits and replacement holder B
+                # (using a different pidfile) acquires the LED lock while `off` (using a third
+                # pidfile) is waiting for the lock. `off` MUST re-discover and stop holder B
+                # within the same deadline and leave brightness at "0".
+                import contextlib
+                import io
+                from unittest import mock
+
+                pid_dir_c = pathlib.Path(td) / "pid_c"
+                pid_dir_c.mkdir()
+                holder_a = subprocess.Popen(
+                    [
+                        sys.executable,
+                        str(BIN_DIR / "flashlight"),
+                        "--device",
+                        str(white),
+                        "--pidfile",
+                        str(pid_dir_a / "a2.pid"),
+                        "on",
+                        "--duration",
+                        "0",
+                        "--brightness",
+                        "20",
+                    ],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+                holder_b: subprocess.Popen[str] | None = None
+                try:
+                    dl_a = time.monotonic() + 3.0
+                    while time.monotonic() < dl_a and bright.read_text(encoding="utf-8").strip() != "51":
+                        time.sleep(0.005)
+                    self.assertEqual(bright.read_text(encoding="utf-8").strip(), "51")
+
+                    real_kill = torch.os.kill
+                    handoff_done = False
+
+                    def _kill_then_spawn_replacement(pid: int, sig: int) -> None:
+                        nonlocal holder_b, handoff_done
+                        real_kill(pid, sig)
+                        if not handoff_done and pid == holder_a.pid:
+                            handoff_done = True
+                            holder_a.wait(timeout=3.0)
+                            holder_b = subprocess.Popen(
+                                [
+                                    sys.executable,
+                                    str(BIN_DIR / "flashlight"),
+                                    "--device",
+                                    str(white),
+                                    "--pidfile",
+                                    str(pid_dir_b / "b2.pid"),
+                                    "on",
+                                    "--duration",
+                                    "0",
+                                    "--brightness",
+                                    "20",
+                                ],
+                                stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE,
+                                text=True,
+                            )
+                            dl_b = time.monotonic() + 3.0
+                            while time.monotonic() < dl_b:
+                                entry = torch._read_pidfile_entry(torch._watchdog_lock_path(white))
+                                if entry is not None and entry[0] == holder_b.pid and bright.read_text(encoding="utf-8").strip() == "51":
+                                    break
+                                time.sleep(0.005)
+                            self.assertEqual(bright.read_text(encoding="utf-8").strip(), "51")
+
+                    off_args = torch.build_parser().parse_args(
+                        [
+                            "--device",
+                            str(white),
+                            "--pidfile",
+                            str(pid_dir_c / "c.pid"),
+                            "--json",
+                            "off",
+                        ]
+                    )
+                    out_buf = io.StringIO()
+                    with mock.patch.object(torch.os, "kill", side_effect=_kill_then_spawn_replacement):
+                        with contextlib.redirect_stdout(out_buf):
+                            rc_off = torch.cmd_off(off_args)
+                    self.assertEqual(rc_off, 0)
+                    self.assertTrue(handoff_done)
+                    self.assertTrue(json.loads(out_buf.getvalue().strip())["stopped_holder"])
+                    assert holder_b is not None
+                    holder_b.wait(timeout=3.0)
+                    self.assertEqual(bright.read_text(encoding="utf-8").strip(), "0")
+                finally:
+                    for proc in (holder_a, holder_b):
+                        if proc is None:
+                            continue
+                        if proc.poll() is None:
+                            proc.kill()
+                            proc.wait(timeout=2.0)
+                        for pipe in (proc.stdout, proc.stderr):
+                            if pipe is not None:
+                                pipe.close()
+
 
 class TestWirelessPower(unittest.TestCase):
     def test_status_and_rtx_soc_guard(self) -> None:

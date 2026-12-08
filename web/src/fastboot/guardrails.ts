@@ -1305,7 +1305,8 @@ function verifyOverlayMergesIntoBase(base: IndexedFdt, overlay: IndexedFdt, over
           setBasePhandleProp(bnid, pname, getVal(onid, pidx));
         }
       }
-      for (let i = oNode.children.length - 1; i >= 0; i -= 1) {
+      const nextPairs: Array<{ bnid: number; onid: number }> = [];
+      for (let i = 0; i < oNode.children.length; i += 1) {
         const ochild = oNode.children[i]!;
         const cname = ovlNodes[ochild]!.name;
         let bchild = fdtFindChild(baseNodes[bnid]!, cname);
@@ -1317,17 +1318,19 @@ function verifyOverlayMergesIntoBase(base: IndexedFdt, overlay: IndexedFdt, over
             firstChild: new Map<string, number>(),
             firstBaseChild: new Map<string, number>(),
           });
-          baseNodes[bnid]!.children.push(bchild);
-          if (!baseNodes[bnid]!.firstChild.has(cname)) baseNodes[bnid]!.firstChild.set(cname, bchild);
-          const cbname = fdtBaseName(cname);
-          if (!baseNodes[bnid]!.firstBaseChild.has(cbname)) {
-            baseNodes[bnid]!.firstBaseChild.set(cbname, bchild);
-          }
+          // libfdt's fdt_add_subnode_namelen inserts newly added children at the
+          // front of the parent's child list, making them the first match.
+          baseNodes[bnid]!.children.unshift(bchild);
+          baseNodes[bnid]!.firstChild.set(cname, bchild);
+          baseNodes[bnid]!.firstBaseChild.set(fdtBaseName(cname), bchild);
           basePhProp.push(null);
           baseLphProp.push(null);
           baseEffPh.push(0);
         }
-        mergeStack.push({ bnid: bchild, onid: ochild });
+        nextPairs.push({ bnid: bchild, onid: ochild });
+      }
+      for (let i = nextPairs.length - 1; i >= 0; i -= 1) {
+        mergeStack.push(nextPairs[i]!);
       }
     }
   }

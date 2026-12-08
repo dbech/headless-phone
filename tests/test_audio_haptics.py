@@ -726,6 +726,63 @@ class TestHeadlessAudio(unittest.TestCase):
             self.assertEqual(r_final["HPHR Switch"], "off")
             self.assertEqual(r_final["RX_HPH_PWR_MODE"], "0")
 
+            # 5. SIGTERM during `tone` mixer restore must unmask while _sigterm_as_interrupt()
+            # is still active so `tone`'s TemporaryDirectory cleans up instead of dying to SIG_DFL.
+            tone_tmp = td_path / "tone-tmp"
+            tone_tmp.mkdir()
+            rflag.unlink(missing_ok=True)
+            rstate.write_text(
+                json.dumps(
+                    {
+                        "RX_CODEC_DMA_RX_0 Audio Mixer MultiMedia1": "0,0",
+                        "HPHL Switch": "off",
+                        "HPHR Switch": "off",
+                        "RX_HPH_PWR_MODE": "0",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            tenv = dict(renv)
+            tenv["TMPDIR"] = str(tone_tmp)
+            tproc = subprocess.Popen(
+                [
+                    sys.executable,
+                    str(AUDIO_PATH),
+                    "--card",
+                    "0",
+                    "--backend",
+                    "qcom-audioreach",
+                    "tone",
+                    "--duration",
+                    "0.1",
+                ],
+                env=tenv,
+                start_new_session=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                tdl = time.monotonic() + 3.0
+                while time.monotonic() < tdl and not rflag.exists():
+                    time.sleep(0.01)
+                self.assertTrue(rflag.exists(), "amixer stub never entered tone restore")
+                os.killpg(tproc.pid, signal.SIGTERM)
+                tproc.communicate(timeout=5.0)
+            finally:
+                if tproc.poll() is None:
+                    tproc.kill()
+                    tproc.wait(timeout=2.0)
+
+            self.assertNotEqual(tproc.returncode, 0)
+            self.assertNotEqual(tproc.returncode, -signal.SIGTERM)
+            self.assertEqual(list(tone_tmp.glob("headless-audio-*")), [])
+            t_final = json.loads(rstate.read_text(encoding="utf-8"))
+            self.assertEqual(t_final["RX_CODEC_DMA_RX_0 Audio Mixer MultiMedia1"], "0,0")
+            self.assertEqual(t_final["HPHL Switch"], "off")
+            self.assertEqual(t_final["HPHR Switch"], "off")
+            self.assertEqual(t_final["RX_HPH_PWR_MODE"], "0")
+
 
 class TestHeadlessHaptics(unittest.TestCase):
     def test_gain_and_pattern_parsing(self) -> None:

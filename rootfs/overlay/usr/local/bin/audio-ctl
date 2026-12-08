@@ -702,69 +702,70 @@ def play_audio_file(
         disable_ctrls = build_speaker_disable_controls()
 
     saved_ctrls: list[tuple[str, str, str]] = []
-    prev_sigmask: set[int] | None = None
-    try:
-        with _sigterm_as_interrupt(), _card_lock(card):
-            try:
-                if backend == "qcom-audioreach":
-                    if optional_ctrls:
-                        apply_mixer_controls(
-                            card,
-                            optional_ctrls,
-                            best_effort=True,
-                            allow_sset_fallback=True,
-                            snapshot_out=saved_ctrls,
+    with _sigterm_as_interrupt():
+        prev_sigmask: set[int] | None = None
+        try:
+            with _card_lock(card):
+                try:
+                    if backend == "qcom-audioreach":
+                        if optional_ctrls:
+                            apply_mixer_controls(
+                                card,
+                                optional_ctrls,
+                                best_effort=True,
+                                allow_sset_fallback=True,
+                                snapshot_out=saved_ctrls,
+                            )
+                        apply_mixer_controls(card, strict_ctrls, snapshot_out=saved_ctrls)
+                    else:
+                        apply_mixer_controls(card, strict_ctrls)
+                    if _is_native_wav(path):
+                        proc = subprocess.run([*aplay_base, str(path)], check=False)
+                        if proc.returncode != 0:
+                            raise RuntimeError(f"aplay failed with exit code {proc.returncode}")
+                    else:
+                        ffmpeg = shutil.which("ffmpeg")
+                        if not ffmpeg:
+                            raise RuntimeError(
+                                f"{path} is not 48 kHz 16-bit stereo WAV and ffmpeg is not installed to resample it"
+                            )
+                        p_ff = subprocess.Popen(
+                            [
+                                ffmpeg,
+                                "-v",
+                                "error",
+                                "-i",
+                                str(path),
+                                "-f",
+                                "wav",
+                                "-acodec",
+                                "pcm_s16le",
+                                "-ar",
+                                str(DEFAULT_SAMPLE_RATE),
+                                "-ac",
+                                str(DEFAULT_CHANNELS),
+                                "pipe:1",
+                            ],
+                            stdout=subprocess.PIPE,
                         )
-                    apply_mixer_controls(card, strict_ctrls, snapshot_out=saved_ctrls)
-                else:
-                    apply_mixer_controls(card, strict_ctrls)
-                if _is_native_wav(path):
-                    proc = subprocess.run([*aplay_base, str(path)], check=False)
-                    if proc.returncode != 0:
-                        raise RuntimeError(f"aplay failed with exit code {proc.returncode}")
-                else:
-                    ffmpeg = shutil.which("ffmpeg")
-                    if not ffmpeg:
-                        raise RuntimeError(
-                            f"{path} is not 48 kHz 16-bit stereo WAV and ffmpeg is not installed to resample it"
-                        )
-                    p_ff = subprocess.Popen(
-                        [
-                            ffmpeg,
-                            "-v",
-                            "error",
-                            "-i",
-                            str(path),
-                            "-f",
-                            "wav",
-                            "-acodec",
-                            "pcm_s16le",
-                            "-ar",
-                            str(DEFAULT_SAMPLE_RATE),
-                            "-ac",
-                            str(DEFAULT_CHANNELS),
-                            "pipe:1",
-                        ],
-                        stdout=subprocess.PIPE,
-                    )
-                    try:
-                        p_ap = subprocess.run([*aplay_base, "-"], stdin=p_ff.stdout, check=False)
-                    finally:
-                        if p_ff.stdout is not None:
-                            p_ff.stdout.close()
-                        if p_ff.poll() is None:
-                            p_ff.terminate()
-                        rc_ff = p_ff.wait()
-                    if rc_ff != 0 or p_ap.returncode != 0:
-                        raise RuntimeError(f"audio playback pipeline failed (ffmpeg={rc_ff}, aplay={p_ap.returncode})")
-            finally:
-                prev_sigmask = _block_termination_signals()
-                if backend == "qcom-audioreach":
-                    restore_mixer_controls(card, saved_ctrls)
-                else:
-                    apply_mixer_controls(card, disable_ctrls, best_effort=True)
-    finally:
-        _restore_signal_mask(prev_sigmask)
+                        try:
+                            p_ap = subprocess.run([*aplay_base, "-"], stdin=p_ff.stdout, check=False)
+                        finally:
+                            if p_ff.stdout is not None:
+                                p_ff.stdout.close()
+                            if p_ff.poll() is None:
+                                p_ff.terminate()
+                            rc_ff = p_ff.wait()
+                        if rc_ff != 0 or p_ap.returncode != 0:
+                            raise RuntimeError(f"audio playback pipeline failed (ffmpeg={rc_ff}, aplay={p_ap.returncode})")
+                finally:
+                    prev_sigmask = _block_termination_signals()
+                    if backend == "qcom-audioreach":
+                        restore_mixer_controls(card, saved_ctrls)
+                    else:
+                        apply_mixer_controls(card, disable_ctrls, best_effort=True)
+        finally:
+            _restore_signal_mask(prev_sigmask)
 
 
 def record_audio_file(
@@ -795,47 +796,48 @@ def record_audio_file(
         disable_ctrls = build_mic_disable_controls()
 
     saved_ctrls: list[tuple[str, str, str]] = []
-    prev_sigmask: set[int] | None = None
-    try:
-        with _sigterm_as_interrupt(), _card_lock(card):
-            try:
-                if backend == "qcom-audioreach":
-                    if optional_ctrls:
-                        apply_mixer_controls(
-                            card,
-                            optional_ctrls,
-                            best_effort=True,
-                            allow_sset_fallback=True,
-                            snapshot_out=saved_ctrls,
-                        )
-                    apply_mixer_controls(card, strict_ctrls, snapshot_out=saved_ctrls)
-                else:
-                    apply_mixer_controls(card, strict_ctrls)
-                proc = subprocess.run(
-                    [
-                        *arecord_base,
-                        "-f",
-                        "S16_LE",
-                        "-r",
-                        str(sample_rate),
-                        "-c",
-                        str(channels),
-                        "-d",
-                        str(duration_s),
-                        str(output_path),
-                    ],
-                    check=False,
-                )
-                if proc.returncode != 0:
-                    raise RuntimeError(f"arecord failed with exit code {proc.returncode}")
-            finally:
-                prev_sigmask = _block_termination_signals()
-                if backend == "qcom-audioreach":
-                    restore_mixer_controls(card, saved_ctrls)
-                else:
-                    apply_mixer_controls(card, disable_ctrls, best_effort=True)
-    finally:
-        _restore_signal_mask(prev_sigmask)
+    with _sigterm_as_interrupt():
+        prev_sigmask: set[int] | None = None
+        try:
+            with _card_lock(card):
+                try:
+                    if backend == "qcom-audioreach":
+                        if optional_ctrls:
+                            apply_mixer_controls(
+                                card,
+                                optional_ctrls,
+                                best_effort=True,
+                                allow_sset_fallback=True,
+                                snapshot_out=saved_ctrls,
+                            )
+                        apply_mixer_controls(card, strict_ctrls, snapshot_out=saved_ctrls)
+                    else:
+                        apply_mixer_controls(card, strict_ctrls)
+                    proc = subprocess.run(
+                        [
+                            *arecord_base,
+                            "-f",
+                            "S16_LE",
+                            "-r",
+                            str(sample_rate),
+                            "-c",
+                            str(channels),
+                            "-d",
+                            str(duration_s),
+                            str(output_path),
+                        ],
+                        check=False,
+                    )
+                    if proc.returncode != 0:
+                        raise RuntimeError(f"arecord failed with exit code {proc.returncode}")
+                finally:
+                    prev_sigmask = _block_termination_signals()
+                    if backend == "qcom-audioreach":
+                        restore_mixer_controls(card, saved_ctrls)
+                    else:
+                        apply_mixer_controls(card, disable_ctrls, best_effort=True)
+        finally:
+            _restore_signal_mask(prev_sigmask)
 
 
 def run_loopback_test(
@@ -873,62 +875,63 @@ def run_loopback_test(
         cap_wav = pathlib.Path(td) / "cap.wav"
         generate_sine_wav(tone_wav, freq_hz=freq_hz, duration_s=0.6, amplitude=0.25)
         rec = None
-        prev_sigmask: set[int] | None = None
-        try:
-            with _sigterm_as_interrupt(), _card_lock(card):
-                try:
-                    if backend == "qcom-audioreach":
-                        if optional_ctrls:
-                            apply_mixer_controls(
-                                card,
-                                optional_ctrls,
-                                best_effort=True,
-                                allow_sset_fallback=True,
-                                snapshot_out=saved_ctrls,
-                            )
-                        apply_mixer_controls(card, strict_ctrls, snapshot_out=saved_ctrls)
-                    else:
-                        apply_mixer_controls(card, strict_ctrls)
-                    rec = subprocess.Popen(
-                        [
-                            *arecord_base,
-                            "-f",
-                            "S16_LE",
-                            "-r",
-                            str(DEFAULT_SAMPLE_RATE),
-                            "-c",
-                            str(DEFAULT_CHANNELS),
-                            "-d",
-                            "1",
-                            str(cap_wav),
-                        ]
-                    )
-                    time.sleep(0.15)
-                    play_rc = subprocess.run(
-                        [*aplay_base, str(tone_wav)],
-                        check=False,
-                    ).returncode
-                    rec_rc = rec.wait(timeout=5)
-                    if play_rc != 0 or rec_rc != 0:
-                        raise RuntimeError(f"loopback failed (aplay={play_rc}, arecord={rec_rc})")
-                finally:
-                    prev_sigmask = _block_termination_signals()
-                    if rec is not None and rec.poll() is None:
-                        try:
-                            rec.terminate()
-                            rec.wait(timeout=2)
-                        except Exception:
+        with _sigterm_as_interrupt():
+            prev_sigmask: set[int] | None = None
+            try:
+                with _card_lock(card):
+                    try:
+                        if backend == "qcom-audioreach":
+                            if optional_ctrls:
+                                apply_mixer_controls(
+                                    card,
+                                    optional_ctrls,
+                                    best_effort=True,
+                                    allow_sset_fallback=True,
+                                    snapshot_out=saved_ctrls,
+                                )
+                            apply_mixer_controls(card, strict_ctrls, snapshot_out=saved_ctrls)
+                        else:
+                            apply_mixer_controls(card, strict_ctrls)
+                        rec = subprocess.Popen(
+                            [
+                                *arecord_base,
+                                "-f",
+                                "S16_LE",
+                                "-r",
+                                str(DEFAULT_SAMPLE_RATE),
+                                "-c",
+                                str(DEFAULT_CHANNELS),
+                                "-d",
+                                "1",
+                                str(cap_wav),
+                            ]
+                        )
+                        time.sleep(0.15)
+                        play_rc = subprocess.run(
+                            [*aplay_base, str(tone_wav)],
+                            check=False,
+                        ).returncode
+                        rec_rc = rec.wait(timeout=5)
+                        if play_rc != 0 or rec_rc != 0:
+                            raise RuntimeError(f"loopback failed (aplay={play_rc}, arecord={rec_rc})")
+                    finally:
+                        prev_sigmask = _block_termination_signals()
+                        if rec is not None and rec.poll() is None:
                             try:
-                                rec.kill()
+                                rec.terminate()
                                 rec.wait(timeout=2)
                             except Exception:
-                                pass
-                    if backend == "qcom-audioreach":
-                        restore_mixer_controls(card, saved_ctrls)
-                    else:
-                        apply_mixer_controls(card, disable_ctrls, best_effort=True)
-        finally:
-            _restore_signal_mask(prev_sigmask)
+                                try:
+                                    rec.kill()
+                                    rec.wait(timeout=2)
+                                except Exception:
+                                    pass
+                        if backend == "qcom-audioreach":
+                            restore_mixer_controls(card, saved_ctrls)
+                        else:
+                            apply_mixer_controls(card, disable_ctrls, best_effort=True)
+            finally:
+                _restore_signal_mask(prev_sigmask)
         return analyze_wav_tone(cap_wav, target_hz=freq_hz)
 
 

@@ -789,7 +789,8 @@ def _verify_overlay_merges_into_base(
             for pidx, (pname, _orig) in enumerate(ovl_nodes[onid]["props"]):
                 if pname in ("phandle", "linux,phandle"):
                     _set_base_phandle_prop(bnid, pname, bytes(_get_val(onid, pidx)))
-            for ochild in reversed(ovl_nodes[onid]["children"]):
+            next_pairs: list[tuple[int, int]] = []
+            for ochild in ovl_nodes[onid]["children"]:
                 cname = ovl_nodes[ochild]["name"]
                 bchild = _fdt_find_child(base_nodes[bnid], cname)
                 if bchild is None:
@@ -802,13 +803,15 @@ def _verify_overlay_merges_into_base(
                             "first_base_child": {},
                         }
                     )
-                    base_nodes[bnid]["children"].append(bchild)
-                    base_nodes[bnid]["first_child"].setdefault(cname, bchild)
-                    base_nodes[bnid]["first_base_child"].setdefault(cname.split("@", 1)[0], bchild)
+                    base_nodes[bnid]["children"].insert(0, bchild)
+                    base_nodes[bnid]["first_child"][cname] = bchild
+                    base_nodes[bnid]["first_base_child"][cname.split("@", 1)[0]] = bchild
                     base_ph_prop.append(None)
                     base_lph_prop.append(None)
                     base_eff_ph.append(0)
-                merge_stack.append((bchild, ochild))
+                next_pairs.append((bchild, ochild))
+            for pair in reversed(next_pairs):
+                merge_stack.append(pair)
 
     ovsym_nid = _fdt_find_child(ovl_nodes[0], "__symbols__")
     if ovsym_nid is not None:
