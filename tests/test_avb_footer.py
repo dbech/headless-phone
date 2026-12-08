@@ -139,6 +139,68 @@ DTC_PDX223_BAD_OVL_SYM_FDT = bytes.fromhex(
     "696e6700"
 )
 
+# Real 406-byte base FDT where tlmm has phandle=<0> + linux,phandle=<5> (fdt_get_phandle returns 0 -> FDT_ERR_NOTFOUND).
+DTC_PDX223_TLMM_PHANDLE_ZERO_FDT = bytes.fromhex(
+    "d00dfeed00000196000000380000015c00000028000000110000001000000000"
+    "0000003a00000124000000000000000000000000000000000000000100000000"
+    "000000030000001800000000736f6e792c7064783232330071636f6d2c736d38"
+    "34353000000000016669726d776172650000000000000003000000040000000b"
+    "00000001000000020000000174696d657200000000000003000000040000000b"
+    "000000020000000200000001736f6340300000000000000170696e6374726c40"
+    "663130303030300000000003000000040000000b000000000000000300000004"
+    "00000013000000050000000200000002000000015f5f73796d626f6c735f5f00"
+    "000000030000000a000000212f6669726d776172650000000000000300000007"
+    "0000002a2f74696d657200000000000300000017000000352f736f6340302f70"
+    "696e6374726c40663130303030300000000000020000000200000009636f6d70"
+    "617469626c65007068616e646c65006c696e75782c7068616e646c6500666972"
+    "6d7761726500617263685f74696d657200746c6d6d00"
+)
+
+# Real 349-byte overlay FDT overwriting tlmm's phandle during merge while exporting /__symbols__/s (FDT_ERR_NOTFOUND).
+DTC_PDX223_OVL_OVERWRITE_PHANDLE_SYM_FDT = bytes.fromhex(
+    "d00dfeed0000015d000000380000013c00000028000000110000001000000000"
+    "0000002100000104000000000000000000000000000000000000000100000000"
+    "000000030000001800000000736f6e792c7064783232330071636f6d2c736d38"
+    "3435300000000001667261676d656e744030000000000003000000040000000b"
+    "ffffffff000000015f5f6f7665726c61795f5f00000000030000000400000012"
+    "00000002000000016368696c6400000000000002000000020000000200000001"
+    "5f5f6669787570735f5f000000000003000000150000001a2f667261676d656e"
+    "7440303a7461726765743a300000000000000002000000015f5f73796d626f6c"
+    "735f5f00000000030000001e0000001f2f667261676d656e7440302f5f5f6f76"
+    "65726c61795f5f2f6368696c64000000000000020000000200000009636f6d70"
+    "617469626c6500746172676574007068616e646c6500746c6d6d007300"
+)
+
+# Real 331-byte overlay FDT with /__symbols__/phandle string property (fdtoverlay FDT_ERR_BADPHANDLE).
+DTC_PDX223_OVL_SYM_NAMED_PHANDLE_FDT = bytes.fromhex(
+    "d00dfeed0000014b000000380000012c00000028000000110000001000000000"
+    "0000001f000000f4000000000000000000000000000000000000000100000000"
+    "000000030000001800000000736f6e792c7064783232330071636f6d2c736d38"
+    "3435300000000001667261676d656e744030000000000003000000040000000b"
+    "ffffffff000000015f5f6f7665726c61795f5f00000000016368696c64000000"
+    "000000020000000200000002000000015f5f6669787570735f5f000000000003"
+    "00000015000000122f667261676d656e7440303a7461726765743a3000000000"
+    "00000002000000015f5f73796d626f6c735f5f00000000030000001e00000017"
+    "2f667261676d656e7440302f5f5f6f7665726c61795f5f2f6368696c64000000"
+    "000000020000000200000009636f6d70617469626c650074617267657400746c"
+    "6d6d007068616e646c6500"
+)
+
+# Real 330-byte overlay FDT whose /__fixups__ mutates /__symbols__/s into invalid non-path bytes (fdtoverlay FDT_ERR_BADVALUE).
+DTC_PDX223_OVL_FIXUP_CORRUPTS_SYM_FDT = bytes.fromhex(
+    "d00dfeed0000014a000000380000012c00000028000000110000001000000000"
+    "0000001e000000f4000000000000000000000000000000000000000100000000"
+    "000000030000001800000000736f6e792c7064783232330071636f6d2c736d38"
+    "3435300000000001667261676d656e744030000000000003000000070000000b"
+    "2f736f6340300000000000015f5f6f7665726c61795f5f00000000016368696c"
+    "64000000000000020000000200000002000000015f5f6669787570735f5f0000"
+    "0000000300000011000000172f5f5f73796d626f6c735f5f3a733a3000000000"
+    "00000002000000015f5f73796d626f6c735f5f00000000030000001e0000001c"
+    "2f667261676d656e7440302f5f5f6f7665726c61795f5f2f6368696c64000000"
+    "000000020000000200000009636f6d70617469626c65007461726765742d7061"
+    "746800746c6d6d007300"
+)
+
 
 def _make_valid_fdt() -> bytes:
     return DTC_PDX223_BASE_FDT
@@ -873,6 +935,10 @@ class TestFastbootProductsAllowlist(unittest.TestCase):
                 ("unmergeable-overlay-fixup", DTC_PDX223_BASE_FDT, DTC_PDX223_BAD_OVERLAY_FDT, "unresolved /__fixups__ symbol 'missing_node'"),
                 ("base-tlmm-missing-phandle", DTC_PDX223_TLMM_NO_PHANDLE_FDT, DTC_PDX223_OVERLAY_FDT, "has no phandle"),
                 ("dangling-overlay-symbol", DTC_PDX223_BASE_FDT, DTC_PDX223_BAD_OVL_SYM_FDT, "points to missing fragment '/fragment@999'"),
+                ("base-tlmm-phandle-zero-over-linux-phandle", DTC_PDX223_TLMM_PHANDLE_ZERO_FDT, DTC_PDX223_OVERLAY_FDT, "has no phandle"),
+                ("overlay-overwrites-target-phandle-with-sym", DTC_PDX223_BASE_FDT, DTC_PDX223_OVL_OVERWRITE_PHANDLE_SYM_FDT, "does not resolve in base DTB"),
+                ("overlay-symbols-named-phandle", DTC_PDX223_BASE_FDT, DTC_PDX223_OVL_SYM_NAMED_PHANDLE_FDT, "invalid phandle length"),
+                ("overlay-fixup-corrupts-symbols", DTC_PDX223_BASE_FDT, DTC_PDX223_OVL_FIXUP_CORRUPTS_SYM_FDT, "malformed /__symbols__ entry"),
             ):
                 bdir = Path(td) / case_name
                 bdir.mkdir()
@@ -938,6 +1004,111 @@ class TestFastbootProductsAllowlist(unittest.TestCase):
                             planned_boot_parts={"boot", "vendor_boot", "dtbo"},
                             require_avb_footer=True,
                         )
+
+    def test_fdt_tree_first_occurrence_and_nop_before_root_match_libfdt(self) -> None:
+        sys.path.insert(0, str(REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / "lib"))
+        import headless_bootimg
+
+        def _raw_fdt(struct_bytes: bytes, strings_bytes: bytes) -> bytes:
+            rsv = struct.pack(">QQ", 0, 0)
+            off_struct = 56
+            off_strings = off_struct + len(struct_bytes)
+            total = off_strings + len(strings_bytes)
+            return (
+                struct.pack(
+                    ">10I",
+                    0xD00DFEED,
+                    total,
+                    off_struct,
+                    off_strings,
+                    40,
+                    17,
+                    16,
+                    0,
+                    len(strings_bytes),
+                    len(struct_bytes),
+                )
+                + rsv
+                + struct_bytes
+                + strings_bytes
+            )
+
+        def _begin(name: bytes) -> bytes:
+            raw = name + b"\x00"
+            raw += b"\x00" * ((4 - len(raw) % 4) % 4)
+            return struct.pack(">I", 1) + raw
+
+        def _prop(nameoff: int, val: bytes) -> bytes:
+            return struct.pack(">III", 3, len(val), nameoff) + val + (b"\x00" * ((4 - len(val) % 4) % 4))
+
+        end_node = struct.pack(">I", 2)
+        fdt_nop = struct.pack(">I", 4)
+        fdt_end = struct.pack(">I", 9)
+
+        # 1. FDT_NOP before root FDT_BEGIN_NODE MUST fail closed in both Python parsers.
+        nop_before_root = _raw_fdt(fdt_nop + _begin(b"") + end_node + fdt_end, b"")
+        for mod in (headless_bootimg, triage):
+            self.assertIsNone(mod._validate_fdt_blob_bytes(nop_before_root, 0, len(nop_before_root)))
+
+        # 2. Duplicate target property (first bad <999>, second good <3>) MUST fail closed (first-occurrence wins).
+        strings = b"target\x00target-path\x00status\x00"
+        dup_target_ovl = _raw_fdt(
+            _begin(b"")
+            + _begin(b"fragment@0")
+            + _prop(0, struct.pack(">I", 999))
+            + _prop(0, struct.pack(">I", 3))
+            + _begin(b"__overlay__")
+            + _prop(19, b"okay\x00")
+            + end_node
+            + end_node
+            + end_node
+            + fdt_end,
+            strings,
+        )
+        # 3. Duplicate fragment@0 sibling (first valid, second missing target) MUST fail closed.
+        dup_frag_ovl = _raw_fdt(
+            _begin(b"")
+            + _begin(b"fragment@0")
+            + _prop(7, b"/soc@0\x00")
+            + _begin(b"__overlay__")
+            + end_node
+            + end_node
+            + _begin(b"fragment@0")
+            + _begin(b"__overlay__")
+            + end_node
+            + end_node
+            + end_node
+            + fdt_end,
+            strings,
+        )
+        # 4. Node name containing '/' ("soc@0/tlmm") MUST NOT match path "/soc@0/tlmm".
+        slash_base = _raw_fdt(_begin(b"") + _begin(b"soc@0/tlmm") + end_node + end_node + fdt_end, b"a\x00")
+        slash_ovl = _raw_fdt(
+            _begin(b"")
+            + _begin(b"fragment@0")
+            + _prop(7, b"/soc@0/tlmm\x00")
+            + _begin(b"__overlay__")
+            + end_node
+            + end_node
+            + end_node
+            + fdt_end,
+            strings,
+        )
+
+        for mod in (headless_bootimg, triage):
+            base_idx = mod._index_fdt_blob(DTC_PDX223_BASE_FDT, 0, len(DTC_PDX223_BASE_FDT), index_all_props=False)
+            ovl_dup_prop = mod._index_fdt_blob(dup_target_ovl, 0, len(dup_target_ovl), index_all_props=True)
+            with self.assertRaisesRegex(ValueError, "does not resolve in base DTB"):
+                mod._verify_overlay_merges_into_base(base_idx, ovl_dup_prop, overlay_label="dup-prop")
+
+            ovl_dup_frag = mod._index_fdt_blob(dup_frag_ovl, 0, len(dup_frag_ovl), index_all_props=True)
+            with self.assertRaisesRegex(ValueError, "missing both 'target' and 'target-path'"):
+                mod._verify_overlay_merges_into_base(base_idx, ovl_dup_frag, overlay_label="dup-frag")
+
+            slash_base_idx = mod._index_fdt_blob(slash_base, 0, len(slash_base), index_all_props=False)
+            slash_ovl_idx = mod._index_fdt_blob(slash_ovl, 0, len(slash_ovl), index_all_props=True)
+            with self.assertRaisesRegex(ValueError, "not found in base DTB"):
+                mod._verify_overlay_merges_into_base(slash_base_idx, slash_ovl_idx, overlay_label="slash-node")
 
 
 class TestHwStatusEnodataResilience(unittest.TestCase):

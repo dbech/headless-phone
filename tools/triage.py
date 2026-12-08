@@ -296,6 +296,8 @@ def _validate_fdt_blob_bytes(buf: bytes, start: int, end: int) -> int | None:
         tag = struct.unpack_from(">I", buf, start + pos)[0]
         pos += 4
         if tag == 4:  # FDT_NOP
+            if not saw_root:
+                return None
             continue
         if tag == 1:  # FDT_BEGIN_NODE
             if saw_root and not node_has_children:
@@ -411,8 +413,41 @@ def _split_fdt_blobs(buf: bytes, *, allow_concatenated: bool) -> list[tuple[int,
     return spans
 
 
+def _fdt_effective_phandle(ph_prop: bytes | None, lph_prop: bytes | None) -> int:
+    """Return libfdt `fdt_get_phandle` value (`phandle` first, fallback to `linux,phandle` if missing or len != 4)."""
+    if ph_prop is not None and len(ph_prop) == 4:
+        return struct.unpack(">I", ph_prop)[0]
+    if lph_prop is not None and len(lph_prop) == 4:
+        return struct.unpack(">I", lph_prop)[0]
+    return 0
+
+
+def _fdt_find_child(node: dict[str, Any], seg: str) -> int | None:
+    """Resolve child node matching libfdt `fdt_subnode_offset_namelen` (`@` exact or first unit-address prefix)."""
+    if "@" in seg:
+        return node["first_child"].get(seg)
+    return node["first_base_child"].get(seg)
+
+
+def _fdt_resolve_path(nodes: list[dict[str, Any]], path: str) -> int | None:
+    """Resolve an absolute FDT path using libfdt first-match child lookup."""
+    if not path.startswith("/") or not nodes:
+        return None
+    if path == "/":
+        return 0
+    cur = 0
+    for seg in path[1:].split("/"):
+        if not seg:
+            return None
+        nxt = _fdt_find_child(nodes[cur], seg)
+        if nxt is None:
+            return None
+        cur = nxt
+    return cur
+
+
 def _index_fdt_blob(buf: bytes, start: int, end: int, *, index_all_props: bool = False) -> dict[str, Any]:
-    """Single-pass linear index of a structurally validated FDT blob `[start, end)`."""
+    """Single-pass linear tree index of a structurally validated FDT blob `[start, end)`."""
     (
         _magic,
         totalsize,
@@ -429,14 +464,13 @@ def _index_fdt_blob(buf: bytes, start: int, end: int, *, index_all_props: bool =
     str_base = start + off_strings
     str_end = str_base + sz_strings
 
-    nodes: dict[str, dict[str, bytes]] = {}
-    root_children: list[str] = []
-    phandles: dict[int, str] = {}
-    max_phandle = 0
-    invalid_phandle = False
+    nodes: list[dict[str, Any]] = []
+    node_stack: list[int] = []
+    first_symbols_id: int | None = None
     symbols: dict[str, str] = {}
     invalid_symbols: set[str] = set()
     compatibles: set[str] = set()
+    saw_root_compat = False
     name_cache: dict[int, str] = {}
 
     def _get_prop_name(nameoff: int) -> str:
@@ -448,8 +482,6 @@ def _index_fdt_blob(buf: bytes, start: int, end: int, *, index_all_props: bool =
         name_cache[nameoff] = decoded
         return decoded
 
-    path_stack: list[str] = []
-    cur_path = ""
     pos = off_struct
     while pos + 4 <= struct_end:
         tag = struct.unpack_from(">I", buf, start + pos)[0]
@@ -460,18 +492,31 @@ def _index_fdt_blob(buf: bytes, start: int, end: int, *, index_all_props: bool =
             nul = buf.find(b"\x00", start + pos, start + struct_end)
             node_name = buf[start + pos : nul].decode("utf-8", errors="replace")
             pos = ((nul - start + 1) + 3) & ~3
-            if not path_stack:
-                cur_path = "/"
-            elif path_stack[-1] == "/":
-                cur_path = "/" + node_name
-                root_children.append(node_name)
-            else:
-                cur_path = path_stack[-1] + "/" + node_name
-            path_stack.append(cur_path)
-            nodes.setdefault(cur_path, {})
+            cid = len(nodes)
+            nodes.append(
+                {
+                    "name": node_name,
+                    "children": [],
+                    "first_child": {},
+                    "first_base_child": {},
+                    "props": [],
+                    "first_prop_idx": {},
+                    "phandle_prop": None,
+                    "linux_phandle_prop": None,
+                }
+            )
+            if node_stack:
+                parent_id = node_stack[-1]
+                pnode = nodes[parent_id]
+                pnode["children"].append(cid)
+                pnode["first_child"].setdefault(node_name, cid)
+                bname = node_name.split("@", 1)[0]
+                pnode["first_base_child"].setdefault(bname, cid)
+                if parent_id == 0 and first_symbols_id is None and bname == "__symbols__":
+                    first_symbols_id = cid
+            node_stack.append(cid)
         elif tag == 2:  # FDT_END_NODE
-            path_stack.pop()
-            cur_path = path_stack[-1] if path_stack else ""
+            node_stack.pop()
         elif tag == 3:  # FDT_PROP
             plen, nameoff = struct.unpack_from(">II", buf, start + pos)
             pos += 8
@@ -479,56 +524,57 @@ def _index_fdt_blob(buf: bytes, start: int, end: int, *, index_all_props: bool =
             val_end = val_start + plen
             pos = ((pos + plen) + 3) & ~3
 
-            in_symbols = cur_path == "/__symbols__"
-            in_root = cur_path == "/"
+            cur_id = node_stack[-1]
+            in_symbols = cur_id == first_symbols_id
+            in_root = cur_id == 0
             need_decode = index_all_props or in_symbols
             if not need_decode:
                 b0 = buf[str_base + nameoff]
-                if b0 in (0x70, 0x6C) or (in_root and b0 == 0x63):  # 'p', 'l', 'c'
+                if b0 in (0x70, 0x6C) or (in_root and not saw_root_compat and b0 == 0x63):  # 'p', 'l', 'c'
                     need_decode = True
             if not need_decode:
                 continue
             pname = _get_prop_name(nameoff)
             pval = buf[val_start:val_end]
+            cur_node = nodes[cur_id]
             if index_all_props:
-                nodes[cur_path][pname] = pval
+                pidx = len(cur_node["props"])
+                cur_node["props"].append((pname, pval))
+                cur_node["first_prop_idx"].setdefault(pname, pidx)
             if in_symbols:
-                target = _parse_fdt_nul_path(pval)
-                if target is None:
-                    invalid_symbols.add(pname)
-                else:
-                    symbols[pname] = target
-            elif in_root and pname == "compatible":
+                if pname not in symbols and pname not in invalid_symbols:
+                    target = _parse_fdt_nul_path(pval)
+                    if target is None:
+                        invalid_symbols.add(pname)
+                    else:
+                        symbols[pname] = target
+            elif in_root and pname == "compatible" and not saw_root_compat:
+                saw_root_compat = True
                 for part in pval.split(b"\x00"):
                     if part:
                         compatibles.add(part.decode("utf-8", errors="replace"))
-            elif pname in ("phandle", "linux,phandle"):
-                is_meta = cur_path in ("/__symbols__", "/__fixups__", "/__local_fixups__") or cur_path.startswith(
-                    ("/__symbols__/", "/__fixups__/", "/__local_fixups__/")
-                )
-                if not is_meta:
-                    if len(pval) != 4:
-                        invalid_phandle = True
-                    else:
-                        ph = struct.unpack(">I", pval)[0]
-                        if ph == 0 or ph == 0xFFFFFFFF:
-                            invalid_phandle = True
-                        else:
-                            phandles[ph] = cur_path
-                            if ph > max_phandle:
-                                max_phandle = ph
+            if pname == "phandle" and cur_node["phandle_prop"] is None:
+                cur_node["phandle_prop"] = pval
+            elif pname == "linux,phandle" and cur_node["linux_phandle_prop"] is None:
+                cur_node["linux_phandle_prop"] = pval
         elif tag == 9:  # FDT_END
             break
 
+    eff_phandles = [_fdt_effective_phandle(n["phandle_prop"], n["linux_phandle_prop"]) for n in nodes]
+    max_phandle = max(eff_phandles, default=0)
+    ph_to_nid: dict[int, int] = {}
+    for nid, eff in enumerate(eff_phandles):
+        if eff not in (0, 0xFFFFFFFF):
+            ph_to_nid.setdefault(eff, nid)
+
     return {
         "nodes": nodes,
-        "root_children": root_children,
-        "phandles": phandles,
+        "eff_phandles": eff_phandles,
+        "ph_to_nid": ph_to_nid,
         "max_phandle": max_phandle,
-        "invalid_phandle": invalid_phandle,
         "symbols": symbols,
         "invalid_symbols": invalid_symbols,
-        "has_symbols_node": "/__symbols__" in nodes,
+        "has_symbols_node": first_symbols_id is not None,
         "compatibles": compatibles,
     }
 
@@ -539,88 +585,138 @@ def _verify_overlay_merges_into_base(
     *,
     overlay_label: str,
 ) -> None:
-    """Verify libfdt-compatible FDT overlay application (local fixups, fixups, fragments, symbols)."""
-    if overlay["invalid_phandle"]:
-        raise ValueError(f"{overlay_label}: contains invalid phandle (0, 0xffffffff, or non-4-byte)")
-    if overlay["invalid_symbols"]:
-        bad = ", ".join(sorted(overlay["invalid_symbols"]))
-        raise ValueError(f"{overlay_label}: malformed /__symbols__ entries: {bad}")
-
-    base_nodes: set[str] = set(base["nodes"].keys())
-    base_phandles: dict[int, str] = dict(base["phandles"])
-    base_path_to_ph: dict[str, int] = {p: ph for ph, p in base_phandles.items()}
+    """Verify libfdt-compatible FDT overlay application (phandle shift, local fixups, fixups, merge, symbols)."""
+    base_nodes: list[dict[str, Any]] = [
+        {
+            "name": n["name"],
+            "children": list(n["children"]),
+            "first_child": dict(n["first_child"]),
+            "first_base_child": dict(n["first_base_child"]),
+        }
+        for n in base["nodes"]
+    ]
+    base_ph_prop: list[bytes | None] = [n["phandle_prop"] for n in base["nodes"]]
+    base_lph_prop: list[bytes | None] = [n["linux_phandle_prop"] for n in base["nodes"]]
+    base_eff_ph: list[int] = list(base["eff_phandles"])
+    ph_to_base_nid: dict[int, int] = dict(base["ph_to_nid"])
     delta = int(base["max_phandle"])
-    max_phandle = delta
 
-    ovl_max_ph = int(overlay["max_phandle"])
-    if ovl_max_ph > 0:
-        if ovl_max_ph + delta > 0xFFFFFFFE:
-            raise ValueError(f"{overlay_label}: overlay phandle shift overflows 0xfffffffe")
-        max_phandle = max(max_phandle, ovl_max_ph + delta)
+    def _set_base_phandle_prop(bnid: int, pname: str, pval: bytes) -> None:
+        old_eff = base_eff_ph[bnid]
+        if pname == "phandle":
+            base_ph_prop[bnid] = pval
+        else:
+            base_lph_prop[bnid] = pval
+        new_eff = _fdt_effective_phandle(base_ph_prop[bnid], base_lph_prop[bnid])
+        if new_eff == old_eff:
+            return
+        base_eff_ph[bnid] = new_eff
+        if old_eff not in (0, 0xFFFFFFFF) and ph_to_base_nid.get(old_eff) == bnid:
+            replacement: int | None = None
+            for i, ph in enumerate(base_eff_ph):
+                if ph == old_eff:
+                    replacement = i
+                    break
+            if replacement is None:
+                ph_to_base_nid.pop(old_eff, None)
+            else:
+                ph_to_base_nid[old_eff] = replacement
+        if new_eff not in (0, 0xFFFFFFFF):
+            prev = ph_to_base_nid.get(new_eff)
+            if prev is None or bnid < prev:
+                ph_to_base_nid[new_eff] = bnid
 
-    ovl_nodes: dict[str, dict[str, bytes]] = overlay["nodes"]
-    patched: dict[tuple[str, str], bytearray] = {}
+    ovl_nodes: list[dict[str, Any]] = overlay["nodes"]
+    patched: dict[tuple[int, int], bytearray] = {}
 
-    def _get_mut(npath: str, pname: str) -> bytearray:
-        key = (npath, pname)
+    def _get_mut(nid: int, pidx: int) -> bytearray:
+        key = (nid, pidx)
         arr = patched.get(key)
         if arr is None:
-            arr = bytearray(ovl_nodes[npath][pname])
+            arr = bytearray(ovl_nodes[nid]["props"][pidx][1])
             patched[key] = arr
         return arr
 
-    def _get_val(npath: str, pname: str) -> bytes | bytearray:
-        key = (npath, pname)
-        return patched.get(key, ovl_nodes[npath][pname])
+    def _get_val(nid: int, pidx: int) -> bytes | bytearray:
+        key = (nid, pidx)
+        return patched.get(key, ovl_nodes[nid]["props"][pidx][1])
 
-    if "/__local_fixups__" in ovl_nodes:
-        for lf_path, lf_props in ovl_nodes.items():
-            if lf_path != "/__local_fixups__" and not lf_path.startswith("/__local_fixups__/"):
+    for nid, node in enumerate(ovl_nodes):
+        for pname in ("phandle", "linux,phandle"):
+            pidx = node["first_prop_idx"].get(pname)
+            if pidx is None:
                 continue
-            ovl_path = "/" if lf_path == "/__local_fixups__" else lf_path[len("/__local_fixups__") :]
-            if ovl_path not in ovl_nodes:
-                raise ValueError(f"{overlay_label}: /__local_fixups__ references missing overlay node '{ovl_path}'")
-            for pname, off_bytes in lf_props.items():
+            raw = _get_val(nid, pidx)
+            if len(raw) != 4:
+                raise ValueError(f"{overlay_label}: node '{node['name'] or '/'}' has invalid {pname} length {len(raw)}")
+            val = struct.unpack(">I", raw)[0]
+            if val == 0 or val == 0xFFFFFFFF:
+                raise ValueError(f"{overlay_label}: node '{node['name'] or '/'}' has invalid {pname} 0x{val:x}")
+            if val + delta > 0xFFFFFFFE:
+                raise ValueError(f"{overlay_label}: overlay {pname} shift overflows 0xfffffffe")
+            struct.pack_into(">I", _get_mut(nid, pidx), 0, val + delta)
+
+    lf_root = _fdt_find_child(ovl_nodes[0], "__local_fixups__")
+    if lf_root is not None:
+        lf_stack: list[tuple[int, int, str]] = [(0, lf_root, "/")]
+        while lf_stack:
+            tree_nid, lf_nid, tpath = lf_stack.pop()
+            tree_node = ovl_nodes[tree_nid]
+            lf_node = ovl_nodes[lf_nid]
+            for pidx, (pname, _orig) in enumerate(lf_node["props"]):
+                off_bytes = _get_val(lf_nid, pidx)
                 if len(off_bytes) == 0 or (len(off_bytes) % 4) != 0:
                     raise ValueError(
-                        f"{overlay_label}: /__local_fixups__ property '{ovl_path}:{pname}' has invalid offset table size {len(off_bytes)}"
+                        f"{overlay_label}: /__local_fixups__ property '{tpath}:{pname}' has invalid offset table size {len(off_bytes)}"
                     )
-                if pname not in ovl_nodes[ovl_path]:
+                target_pidx = tree_node["first_prop_idx"].get(pname)
+                if target_pidx is None:
                     raise ValueError(
-                        f"{overlay_label}: /__local_fixups__ references missing property '{ovl_path}:{pname}'"
+                        f"{overlay_label}: /__local_fixups__ references missing property '{tpath}:{pname}'"
                     )
-                pbytes = _get_mut(ovl_path, pname)
+                pbytes = _get_mut(tree_nid, target_pidx)
                 for idx in range(0, len(off_bytes), 4):
                     off = struct.unpack_from(">I", off_bytes, idx)[0]
                     if off + 4 > len(pbytes):
                         raise ValueError(
-                            f"{overlay_label}: /__local_fixups__ offset {off} out of bounds for '{ovl_path}:{pname}'"
+                            f"{overlay_label}: /__local_fixups__ offset {off} out of bounds for '{tpath}:{pname}'"
                         )
                     cur_ph = struct.unpack_from(">I", pbytes, off)[0]
                     if cur_ph == 0 or cur_ph == 0xFFFFFFFF or cur_ph + delta > 0xFFFFFFFE:
                         raise ValueError(
-                            f"{overlay_label}: /__local_fixups__ invalid local phandle 0x{cur_ph:x} at '{ovl_path}:{pname}:{off}'"
+                            f"{overlay_label}: /__local_fixups__ invalid local phandle 0x{cur_ph:x} at '{tpath}:{pname}:{off}'"
                         )
                     struct.pack_into(">I", pbytes, off, cur_ph + delta)
+            for lf_child in reversed(lf_node["children"]):
+                sub_name = ovl_nodes[lf_child]["name"]
+                child_path = ("/" + sub_name) if tpath == "/" else (tpath + "/" + sub_name)
+                tree_child = _fdt_find_child(tree_node, sub_name)
+                if tree_child is None:
+                    raise ValueError(
+                        f"{overlay_label}: /__local_fixups__ references missing overlay node '{child_path}'"
+                    )
+                lf_stack.append((tree_child, lf_child, child_path))
 
-    fixups = ovl_nodes.get("/__fixups__")
-    if fixups:
+    fixups_nid = _fdt_find_child(ovl_nodes[0], "__fixups__")
+    if fixups_nid is not None and ovl_nodes[fixups_nid]["props"]:
         if not base["has_symbols_node"]:
             raise ValueError(f"{overlay_label}: overlay has /__fixups__ but base DTB has no /__symbols__ node")
-        for sym_name, raw_fixup in fixups.items():
+        for pidx, (sym_name, _orig) in enumerate(ovl_nodes[fixups_nid]["props"]):
             target_path = base["symbols"].get(sym_name)
             if target_path is None:
                 raise ValueError(f"{overlay_label}: unresolved /__fixups__ symbol '{sym_name}' (missing in base /__symbols__)")
-            if target_path not in base_nodes:
+            base_target_nid = _fdt_resolve_path(base_nodes, target_path)
+            if base_target_nid is None:
                 raise ValueError(
                     f"{overlay_label}: base /__symbols__/{sym_name} points to missing node '{target_path}'"
                 )
-            target_ph = base_path_to_ph.get(target_path)
-            if target_ph is None:
+            target_ph = base_eff_ph[base_target_nid]
+            if target_ph == 0 or target_ph == 0xFFFFFFFF:
                 raise ValueError(
                     f"{overlay_label}: base node '{target_path}' for /__fixups__/{sym_name} has no phandle"
                 )
 
+            raw_fixup = bytes(_get_val(fixups_nid, pidx))
             if len(raw_fixup) < 2 or raw_fixup[-1] != 0:
                 raise ValueError(f"{overlay_label}: malformed /__fixups__ value for symbol '{sym_name}'")
             for raw_entry in raw_fixup[:-1].split(b"\x00"):
@@ -634,72 +730,119 @@ def _verify_overlay_merges_into_base(
                 if len(parts) != 3 or not parts[0].startswith("/") or not parts[1] or not (parts[2].isascii() and parts[2].isdigit()):
                     raise ValueError(f"{overlay_label}: malformed /__fixups__ entry {entry!r} for '{sym_name}'")
                 npath, pname, off_str = parts
-                if npath not in ovl_nodes or pname not in ovl_nodes[npath]:
+                ovl_target_nid = _fdt_resolve_path(ovl_nodes, npath)
+                if ovl_target_nid is None:
+                    raise ValueError(
+                        f"{overlay_label}: /__fixups__ entry {entry!r} references missing overlay property"
+                    )
+                target_pidx = ovl_nodes[ovl_target_nid]["first_prop_idx"].get(pname)
+                if target_pidx is None:
                     raise ValueError(
                         f"{overlay_label}: /__fixups__ entry {entry!r} references missing overlay property"
                     )
                 off = int(off_str, 10)
-                pbytes = _get_mut(npath, pname)
+                pbytes = _get_mut(ovl_target_nid, target_pidx)
                 if off + 4 > len(pbytes):
                     raise ValueError(
                         f"{overlay_label}: /__fixups__ entry {entry!r} offset out of bounds (len={len(pbytes)})"
                     )
                 struct.pack_into(">I", pbytes, off, target_ph)
 
-    resolved_fragments: set[str] = set()
-    for frag_name in overlay["root_children"]:
-        frag_path = "/" + frag_name
-        ovl_sub_path = frag_path + "/__overlay__"
-        if ovl_sub_path not in ovl_nodes:
-            continue
-        if frag_name in ("__symbols__", "__fixups__", "__local_fixups__"):
-            raise ValueError(f"{overlay_label}: reserved metadata node '{frag_path}' cannot carry __overlay__")
-        frag_props = ovl_nodes[frag_path]
-        if "target" in frag_props:
-            tbytes = _get_val(frag_path, "target")
+    def _resolve_fragment_target(frag_nid: int) -> int:
+        frag_node = ovl_nodes[frag_nid]
+        frag_path = "/" + frag_node["name"]
+        tidx = frag_node["first_prop_idx"].get("target")
+        if tidx is not None:
+            tbytes = _get_val(frag_nid, tidx)
             if len(tbytes) != 4:
                 raise ValueError(f"{overlay_label}: fragment '{frag_path}' has invalid target length {len(tbytes)}")
             tph = struct.unpack(">I", tbytes)[0]
-            if tph == 0 or tph == 0xFFFFFFFF or tph not in base_phandles:
+            target_nid = ph_to_base_nid.get(tph)
+            if tph == 0 or tph == 0xFFFFFFFF or target_nid is None:
                 raise ValueError(
                     f"{overlay_label}: fragment '{frag_path}' target phandle 0x{tph:x} does not resolve in base DTB"
                 )
-            target_base_path = base_phandles[tph]
-        elif "target-path" in frag_props:
-            tpbytes = _get_val(frag_path, "target-path")
-            target_base_path = _parse_fdt_nul_path(bytes(tpbytes)) or ""
-            if not target_base_path or target_base_path not in base_nodes:
+            return target_nid
+        tpidx = frag_node["first_prop_idx"].get("target-path")
+        if tpidx is not None:
+            tpbytes = bytes(_get_val(frag_nid, tpidx))
+            tpath = _parse_fdt_nul_path(tpbytes)
+            target_nid = _fdt_resolve_path(base_nodes, tpath) if tpath is not None else None
+            if target_nid is None:
                 raise ValueError(
-                    f"{overlay_label}: fragment '{frag_path}' target-path {target_base_path!r} not found in base DTB"
+                    f"{overlay_label}: fragment '{frag_path}' target-path {tpath or ''!r} not found in base DTB"
                 )
-        else:
-            raise ValueError(f"{overlay_label}: fragment '{frag_path}' missing both 'target' and 'target-path'")
+            return target_nid
+        raise ValueError(f"{overlay_label}: fragment '{frag_path}' missing both 'target' and 'target-path'")
 
-        resolved_fragments.add(frag_path)
-        sub_prefix = ovl_sub_path + "/"
-        for npath in ovl_nodes:
-            if npath.startswith(sub_prefix):
-                rel = npath[len(ovl_sub_path) :]
-                merged_path = rel if target_base_path == "/" else (target_base_path + rel)
-                base_nodes.add(merged_path)
+    for frag_nid in ovl_nodes[0]["children"]:
+        ovl_sub_nid = _fdt_find_child(ovl_nodes[frag_nid], "__overlay__")
+        if ovl_sub_nid is None:
+            continue
+        frag_name = ovl_nodes[frag_nid]["name"]
+        if frag_name.split("@", 1)[0] in ("__symbols__", "__fixups__", "__local_fixups__"):
+            raise ValueError(f"{overlay_label}: reserved metadata node '/{frag_name}' cannot carry __overlay__")
+        target_base_nid = _resolve_fragment_target(frag_nid)
+        merge_stack: list[tuple[int, int]] = [(target_base_nid, ovl_sub_nid)]
+        while merge_stack:
+            bnid, onid = merge_stack.pop()
+            for pidx, (pname, _orig) in enumerate(ovl_nodes[onid]["props"]):
+                if pname in ("phandle", "linux,phandle"):
+                    _set_base_phandle_prop(bnid, pname, bytes(_get_val(onid, pidx)))
+            for ochild in reversed(ovl_nodes[onid]["children"]):
+                cname = ovl_nodes[ochild]["name"]
+                bchild = _fdt_find_child(base_nodes[bnid], cname)
+                if bchild is None:
+                    bchild = len(base_nodes)
+                    base_nodes.append(
+                        {
+                            "name": cname,
+                            "children": [],
+                            "first_child": {},
+                            "first_base_child": {},
+                        }
+                    )
+                    base_nodes[bnid]["children"].append(bchild)
+                    base_nodes[bnid]["first_child"].setdefault(cname, bchild)
+                    base_nodes[bnid]["first_base_child"].setdefault(cname.split("@", 1)[0], bchild)
+                    base_ph_prop.append(None)
+                    base_lph_prop.append(None)
+                    base_eff_ph.append(0)
+                merge_stack.append((bchild, ochild))
 
-    for sym_name, sym_path in overlay["symbols"].items():
-        parts = sym_path[1:].split("/")
-        frag_name = parts[0] if parts else ""
-        frag_path = "/" + frag_name
-        if not frag_name or frag_path not in ovl_nodes:
-            raise ValueError(
-                f"{overlay_label}: /__symbols__/{sym_name} points to missing fragment '{frag_path}'"
-            )
-        if len(parts) >= 2 and parts[1] == "__overlay__":
-            if frag_path not in resolved_fragments:
+    ovsym_nid = _fdt_find_child(ovl_nodes[0], "__symbols__")
+    if ovsym_nid is not None:
+        for pidx, (sym_name, _orig) in enumerate(ovl_nodes[ovsym_nid]["props"]):
+            raw_sym = bytes(_get_val(ovsym_nid, pidx))
+            sym_path = _parse_fdt_nul_path(raw_sym)
+            if sym_path is None:
+                raise ValueError(f"{overlay_label}: malformed /__symbols__ entry '{sym_name}'")
+            parts = sym_path[1:].split("/")
+            frag_name = parts[0] if parts else ""
+            frag_nid = _fdt_find_child(ovl_nodes[0], frag_name) if frag_name else None
+            if frag_nid is None:
                 raise ValueError(
-                    f"{overlay_label}: /__symbols__/{sym_name} points to unresolved fragment '{frag_path}'"
+                    f"{overlay_label}: /__symbols__/{sym_name} points to missing fragment '/{frag_name}'"
                 )
-            if sym_path not in ovl_nodes:
-                raise ValueError(
-                    f"{overlay_label}: /__symbols__/{sym_name} points to missing overlay node '{sym_path}'"
-                )
+            if len(parts) >= 2 and parts[1] == "__overlay__":
+                ovl_sub_nid = _fdt_find_child(ovl_nodes[frag_nid], "__overlay__")
+                if ovl_sub_nid is None:
+                    raise ValueError(
+                        f"{overlay_label}: /__symbols__/{sym_name} points to unresolved fragment '/{frag_name}'"
+                    )
+                _resolve_fragment_target(frag_nid)
+                cur = ovl_sub_nid
+                for seg in parts[2:]:
+                    if not seg:
+                        raise ValueError(
+                            f"{overlay_label}: /__symbols__/{sym_name} points to missing overlay node '{sym_path}'"
+                        )
+                    nxt = _fdt_find_child(ovl_nodes[cur], seg)
+                    if nxt is None:
+                        raise ValueError(
+                            f"{overlay_label}: /__symbols__/{sym_name} points to missing overlay node '{sym_path}'"
+                        )
+                    cur = nxt
 
 
 def verify_dtb_and_overlays(
@@ -739,7 +882,7 @@ def verify_dtb_and_overlays(
                     raise ValueError(
                         f"{vendor_boot_path.name}: base DTB #{b_idx} missing required /__symbols__/{sym}"
                     )
-                if target not in base["nodes"]:
+                if _fdt_resolve_path(base["nodes"], target) is None:
                     raise ValueError(
                         f"{vendor_boot_path.name}: base DTB #{b_idx} /__symbols__/{sym} points to missing node '{target}'"
                     )

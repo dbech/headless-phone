@@ -644,6 +644,7 @@ function validateSingleFdtBlob(bytes: Uint8Array, start: number, end: number): n
     const tag = view.getUint32(pos, false);
     pos += 4;
     if (tag === 4) {
+      if (!sawRoot) return null;
       continue;
     }
     if (tag === 1) {
@@ -742,16 +743,64 @@ function isValidFdtBlob(
 const UTF8_DECODER = new TextDecoder("utf-8");
 const UTF8_FATAL_DECODER = new TextDecoder("utf-8", { fatal: true });
 
+interface FdtTreeNode {
+  name: string;
+  children: number[];
+  firstChild: Map<string, number>;
+  firstBaseChild: Map<string, number>;
+  props: Array<[string, Uint8Array]>;
+  firstPropIdx: Map<string, number>;
+  phandleProp: Uint8Array | null;
+  linuxPhandleProp: Uint8Array | null;
+}
+
 interface IndexedFdt {
-  nodes: Map<string, Map<string, Uint8Array>>;
-  rootChildren: string[];
-  phandles: Map<number, string>;
+  nodes: FdtTreeNode[];
+  effPhandles: number[];
+  phToNid: Map<number, number>;
   maxPhandle: number;
-  invalidPhandle: boolean;
   symbols: Map<string, string>;
   invalidSymbols: Set<string>;
   hasSymbolsNode: boolean;
   compatibles: Set<string>;
+}
+
+function fdtEffectivePhandle(phProp: Uint8Array | null, lphProp: Uint8Array | null): number {
+  if (phProp !== null && phProp.byteLength === 4) {
+    return new DataView(phProp.buffer, phProp.byteOffset, 4).getUint32(0, false);
+  }
+  if (lphProp !== null && lphProp.byteLength === 4) {
+    return new DataView(lphProp.buffer, lphProp.byteOffset, 4).getUint32(0, false);
+  }
+  return 0;
+}
+
+function fdtBaseName(name: string): string {
+  const at = name.indexOf("@");
+  return at >= 0 ? name.slice(0, at) : name;
+}
+
+function fdtFindChild(
+  node: Pick<FdtTreeNode, "firstChild" | "firstBaseChild">,
+  seg: string
+): number | undefined {
+  return seg.includes("@") ? node.firstChild.get(seg) : node.firstBaseChild.get(seg);
+}
+
+function fdtResolvePath(
+  nodes: ReadonlyArray<Pick<FdtTreeNode, "firstChild" | "firstBaseChild">>,
+  path: string
+): number | undefined {
+  if (!path.startsWith("/") || nodes.length === 0) return undefined;
+  if (path === "/") return 0;
+  let cur = 0;
+  for (const seg of path.slice(1).split("/")) {
+    if (!seg) return undefined;
+    const nxt = fdtFindChild(nodes[cur]!, seg);
+    if (nxt === undefined) return undefined;
+    cur = nxt;
+  }
+  return cur;
 }
 
 function parseFdtNulPath(raw: Uint8Array): string | null {
@@ -826,14 +875,13 @@ function indexFdtBlob(bytes: Uint8Array, start: number, _end: number, indexAllPr
   const strBase = start + offStrings;
   const strEnd = strBase + sizeStrings;
 
-  const nodes = new Map<string, Map<string, Uint8Array>>();
-  const rootChildren: string[] = [];
-  const phandles = new Map<number, string>();
-  let maxPhandle = 0;
-  let invalidPhandle = false;
+  const nodes: FdtTreeNode[] = [];
+  const nodeStack: number[] = [];
+  let firstSymbolsId: number | undefined;
   const symbols = new Map<string, string>();
   const invalidSymbols = new Set<string>();
   const compatibles = new Set<string>();
+  let sawRootCompat = false;
   const nameCache = new Map<number, string>();
 
   const getPropName = (nameoff: number): string => {
@@ -846,8 +894,6 @@ function indexFdtBlob(bytes: Uint8Array, start: number, _end: number, indexAllPr
     return decoded;
   };
 
-  const pathStack: string[] = [];
-  let curPath = "";
   let pos = offStruct;
   while (pos + 4 <= structEnd) {
     const tag = view.getUint32(pos, false);
@@ -861,21 +907,31 @@ function indexFdtBlob(bytes: Uint8Array, start: number, _end: number, indexAllPr
       const nodeName = UTF8_DECODER.decode(bytes.subarray(start + pos, start + nul));
       const nameSpan = nul - pos + 1;
       pos += nameSpan + ((4 - (nameSpan % 4)) % 4);
-      if (pathStack.length === 0) {
-        curPath = "/";
-      } else if (pathStack[pathStack.length - 1] === "/") {
-        curPath = "/" + nodeName;
-        rootChildren.push(nodeName);
-      } else {
-        curPath = pathStack[pathStack.length - 1] + "/" + nodeName;
+      const cid = nodes.length;
+      nodes.push({
+        name: nodeName,
+        children: [],
+        firstChild: new Map<string, number>(),
+        firstBaseChild: new Map<string, number>(),
+        props: [],
+        firstPropIdx: new Map<string, number>(),
+        phandleProp: null,
+        linuxPhandleProp: null,
+      });
+      if (nodeStack.length > 0) {
+        const parentId = nodeStack[nodeStack.length - 1]!;
+        const pnode = nodes[parentId]!;
+        pnode.children.push(cid);
+        if (!pnode.firstChild.has(nodeName)) pnode.firstChild.set(nodeName, cid);
+        const bname = fdtBaseName(nodeName);
+        if (!pnode.firstBaseChild.has(bname)) pnode.firstBaseChild.set(bname, cid);
+        if (parentId === 0 && firstSymbolsId === undefined && bname === "__symbols__") {
+          firstSymbolsId = cid;
+        }
       }
-      pathStack.push(curPath);
-      if (!nodes.has(curPath)) {
-        nodes.set(curPath, new Map<string, Uint8Array>());
-      }
+      nodeStack.push(cid);
     } else if (tag === 2) {
-      pathStack.pop();
-      curPath = pathStack.length > 0 ? pathStack[pathStack.length - 1]! : "";
+      nodeStack.pop();
     } else if (tag === 3) {
       const plen = view.getUint32(pos, false);
       const nameoff = view.getUint32(pos + 4, false);
@@ -884,29 +940,36 @@ function indexFdtBlob(bytes: Uint8Array, start: number, _end: number, indexAllPr
       const valEnd = valStart + plen;
       pos += plen + ((4 - (plen % 4)) % 4);
 
-      const inSymbols = curPath === "/__symbols__";
-      const inRoot = curPath === "/";
+      const curId = nodeStack[nodeStack.length - 1]!;
+      const inSymbols = curId === firstSymbolsId;
+      const inRoot = curId === 0;
       let needDecode = indexAllProps || inSymbols;
       if (!needDecode) {
         const b0 = bytes[strBase + nameoff];
-        if (b0 === 0x70 || b0 === 0x6c || (inRoot && b0 === 0x63)) {
+        if (b0 === 0x70 || b0 === 0x6c || (inRoot && !sawRootCompat && b0 === 0x63)) {
           needDecode = true;
         }
       }
       if (!needDecode) continue;
       const pname = getPropName(nameoff);
       const pval = bytes.subarray(valStart, valEnd);
+      const curNode = nodes[curId]!;
       if (indexAllProps) {
-        nodes.get(curPath)!.set(pname, pval);
+        const pidx = curNode.props.length;
+        curNode.props.push([pname, pval]);
+        if (!curNode.firstPropIdx.has(pname)) curNode.firstPropIdx.set(pname, pidx);
       }
       if (inSymbols) {
-        const target = parseFdtNulPath(pval);
-        if (target === null) {
-          invalidSymbols.add(pname);
-        } else {
-          symbols.set(pname, target);
+        if (!symbols.has(pname) && !invalidSymbols.has(pname)) {
+          const target = parseFdtNulPath(pval);
+          if (target === null) {
+            invalidSymbols.add(pname);
+          } else {
+            symbols.set(pname, target);
+          }
         }
-      } else if (inRoot && pname === "compatible") {
+      } else if (inRoot && pname === "compatible" && !sawRootCompat) {
+        sawRootCompat = true;
         let segStart = 0;
         for (let i = 0; i <= pval.byteLength; i += 1) {
           if (i === pval.byteLength || pval[i] === 0) {
@@ -916,159 +979,219 @@ function indexFdtBlob(bytes: Uint8Array, start: number, _end: number, indexAllPr
             segStart = i + 1;
           }
         }
-      } else if (pname === "phandle" || pname === "linux,phandle") {
-        const isMeta =
-          curPath === "/__symbols__" ||
-          curPath === "/__fixups__" ||
-          curPath === "/__local_fixups__" ||
-          curPath.startsWith("/__symbols__/") ||
-          curPath.startsWith("/__fixups__/") ||
-          curPath.startsWith("/__local_fixups__/");
-        if (!isMeta) {
-          if (pval.byteLength !== 4) {
-            invalidPhandle = true;
-          } else {
-            const ph = new DataView(pval.buffer, pval.byteOffset, 4).getUint32(0, false);
-            if (ph === 0 || ph === 0xffffffff) {
-              invalidPhandle = true;
-            } else {
-              phandles.set(ph, curPath);
-              if (ph > maxPhandle) maxPhandle = ph;
-            }
-          }
-        }
+      }
+      if (pname === "phandle" && curNode.phandleProp === null) {
+        curNode.phandleProp = pval;
+      } else if (pname === "linux,phandle" && curNode.linuxPhandleProp === null) {
+        curNode.linuxPhandleProp = pval;
       }
     } else if (tag === 9) {
       break;
     }
   }
 
+  const effPhandles: number[] = [];
+  let maxPhandle = 0;
+  const phToNid = new Map<number, number>();
+  for (let nid = 0; nid < nodes.length; nid += 1) {
+    const n = nodes[nid]!;
+    const eff = fdtEffectivePhandle(n.phandleProp, n.linuxPhandleProp);
+    effPhandles.push(eff);
+    if (eff > maxPhandle) maxPhandle = eff;
+    if (eff !== 0 && eff !== 0xffffffff && !phToNid.has(eff)) {
+      phToNid.set(eff, nid);
+    }
+  }
+
   return {
     nodes,
-    rootChildren,
-    phandles,
+    effPhandles,
+    phToNid,
     maxPhandle,
-    invalidPhandle,
     symbols,
     invalidSymbols,
-    hasSymbolsNode: nodes.has("/__symbols__"),
+    hasSymbolsNode: firstSymbolsId !== undefined,
     compatibles,
   };
 }
 
 function verifyOverlayMergesIntoBase(base: IndexedFdt, overlay: IndexedFdt, overlayLabel: string): void {
-  if (overlay.invalidPhandle) {
-    throw new FastbootGuardrailError(
-      `${overlayLabel}: contains invalid phandle (0, 0xffffffff, or non-4-byte).`
-    );
-  }
-  if (overlay.invalidSymbols.size > 0) {
-    throw new FastbootGuardrailError(
-      `${overlayLabel}: malformed /__symbols__ entries: ${Array.from(overlay.invalidSymbols).sort().join(", ")}.`
-    );
-  }
-
-  const baseNodes = new Set<string>(base.nodes.keys());
-  const basePhandles = new Map<number, string>(base.phandles);
-  const basePathToPh = new Map<string, number>();
-  for (const [ph, p] of basePhandles.entries()) {
-    basePathToPh.set(p, ph);
-  }
+  const baseNodes = base.nodes.map((n) => ({
+    name: n.name,
+    children: [...n.children],
+    firstChild: new Map(n.firstChild),
+    firstBaseChild: new Map(n.firstBaseChild),
+  }));
+  const basePhProp: Array<Uint8Array | null> = base.nodes.map((n) => n.phandleProp);
+  const baseLphProp: Array<Uint8Array | null> = base.nodes.map((n) => n.linuxPhandleProp);
+  const baseEffPh = [...base.effPhandles];
+  const phToBaseNid = new Map(base.phToNid);
   const delta = base.maxPhandle;
-  let maxPhandle = delta;
 
-  if (overlay.maxPhandle > 0) {
-    if (overlay.maxPhandle + delta > 0xfffffffe) {
-      throw new FastbootGuardrailError(`${overlayLabel}: overlay phandle shift overflows 0xfffffffe.`);
+  const setBasePhandleProp = (bnid: number, pname: string, pval: Uint8Array): void => {
+    const oldEff = baseEffPh[bnid]!;
+    if (pname === "phandle") {
+      basePhProp[bnid] = pval;
+    } else {
+      baseLphProp[bnid] = pval;
     }
-    maxPhandle = Math.max(maxPhandle, overlay.maxPhandle + delta);
-  }
+    const newEff = fdtEffectivePhandle(basePhProp[bnid]!, baseLphProp[bnid]!);
+    if (newEff === oldEff) return;
+    baseEffPh[bnid] = newEff;
+    if (oldEff !== 0 && oldEff !== 0xffffffff && phToBaseNid.get(oldEff) === bnid) {
+      let replacement: number | undefined;
+      for (let i = 0; i < baseEffPh.length; i += 1) {
+        if (baseEffPh[i] === oldEff) {
+          replacement = i;
+          break;
+        }
+      }
+      if (replacement === undefined) {
+        phToBaseNid.delete(oldEff);
+      } else {
+        phToBaseNid.set(oldEff, replacement);
+      }
+    }
+    if (newEff !== 0 && newEff !== 0xffffffff) {
+      const prev = phToBaseNid.get(newEff);
+      if (prev === undefined || bnid < prev) {
+        phToBaseNid.set(newEff, bnid);
+      }
+    }
+  };
 
+  const ovlNodes = overlay.nodes;
   const patched = new Map<string, Uint8Array>();
-  const propKey = (npath: string, pname: string) => `${npath}\0${pname}`;
-  const getMut = (npath: string, pname: string): Uint8Array => {
-    const k = propKey(npath, pname);
+  const propKey = (nid: number, pidx: number) => `${nid}:${pidx}`;
+  const getMut = (nid: number, pidx: number): Uint8Array => {
+    const k = propKey(nid, pidx);
     let arr = patched.get(k);
     if (!arr) {
-      const orig = overlay.nodes.get(npath)!.get(pname)!;
+      const orig = ovlNodes[nid]!.props[pidx]![1];
       arr = new Uint8Array(orig.byteLength);
       arr.set(orig);
       patched.set(k, arr);
     }
     return arr;
   };
-  const getVal = (npath: string, pname: string): Uint8Array => {
-    return patched.get(propKey(npath, pname)) ?? overlay.nodes.get(npath)!.get(pname)!;
+  const getVal = (nid: number, pidx: number): Uint8Array => {
+    return patched.get(propKey(nid, pidx)) ?? ovlNodes[nid]!.props[pidx]![1];
   };
 
-  if (overlay.nodes.has("/__local_fixups__")) {
-    for (const [lfPath, lfProps] of overlay.nodes.entries()) {
-      if (lfPath !== "/__local_fixups__" && !lfPath.startsWith("/__local_fixups__/")) continue;
-      const ovlPath = lfPath === "/__local_fixups__" ? "/" : lfPath.slice("/__local_fixups__".length);
-      const targetNode = overlay.nodes.get(ovlPath);
-      if (!targetNode) {
+  // Phase 1: overlay_adjust_local_phandles across ALL overlay nodes (including metadata nodes).
+  for (let nid = 0; nid < ovlNodes.length; nid += 1) {
+    const node = ovlNodes[nid]!;
+    for (const pname of ["phandle", "linux,phandle"] as const) {
+      const pidx = node.firstPropIdx.get(pname);
+      if (pidx === undefined) continue;
+      const raw = getVal(nid, pidx);
+      if (raw.byteLength !== 4) {
         throw new FastbootGuardrailError(
-          `${overlayLabel}: /__local_fixups__ references missing overlay node '${ovlPath}'.`
+          `${overlayLabel}: node '${node.name || "/"}' has invalid ${pname} length ${raw.byteLength}.`
         );
       }
-      for (const [pname, offBytes] of lfProps.entries()) {
+      const val = new DataView(raw.buffer, raw.byteOffset, 4).getUint32(0, false);
+      if (val === 0 || val === 0xffffffff) {
+        throw new FastbootGuardrailError(
+          `${overlayLabel}: node '${node.name || "/"}' has invalid ${pname} 0x${val.toString(16)}.`
+        );
+      }
+      if (val + delta > 0xfffffffe) {
+        throw new FastbootGuardrailError(`${overlayLabel}: overlay ${pname} shift overflows 0xfffffffe.`);
+      }
+      const mut = getMut(nid, pidx);
+      new DataView(mut.buffer, mut.byteOffset, 4).setUint32(0, val + delta, false);
+    }
+  }
+
+  // Phase 2: validate /__local_fixups__ (overlay_update_local_references).
+  const lfRoot = fdtFindChild(ovlNodes[0]!, "__local_fixups__");
+  if (lfRoot !== undefined) {
+    const lfStack: Array<{ treeNid: number; lfNid: number; tpath: string }> = [
+      { treeNid: 0, lfNid: lfRoot, tpath: "/" },
+    ];
+    while (lfStack.length > 0) {
+      const { treeNid, lfNid, tpath } = lfStack.pop()!;
+      const treeNode = ovlNodes[treeNid]!;
+      const lfNode = ovlNodes[lfNid]!;
+      for (let pidx = 0; pidx < lfNode.props.length; pidx += 1) {
+        const [pname] = lfNode.props[pidx]!;
+        const offBytes = getVal(lfNid, pidx);
         if (offBytes.byteLength === 0 || offBytes.byteLength % 4 !== 0) {
           throw new FastbootGuardrailError(
-            `${overlayLabel}: /__local_fixups__ property '${ovlPath}:${pname}' has invalid offset table size ${offBytes.byteLength}.`
+            `${overlayLabel}: /__local_fixups__ property '${tpath}:${pname}' has invalid offset table size ${offBytes.byteLength}.`
           );
         }
-        if (!targetNode.has(pname)) {
+        const targetPidx = treeNode.firstPropIdx.get(pname);
+        if (targetPidx === undefined) {
           throw new FastbootGuardrailError(
-            `${overlayLabel}: /__local_fixups__ references missing property '${ovlPath}:${pname}'.`
+            `${overlayLabel}: /__local_fixups__ references missing property '${tpath}:${pname}'.`
           );
         }
-        const pbytes = getMut(ovlPath, pname);
+        const pbytes = getMut(treeNid, targetPidx);
         const pview = new DataView(pbytes.buffer, pbytes.byteOffset, pbytes.byteLength);
         const oview = new DataView(offBytes.buffer, offBytes.byteOffset, offBytes.byteLength);
         for (let idx = 0; idx < offBytes.byteLength; idx += 4) {
           const off = oview.getUint32(idx, false);
           if (off + 4 > pbytes.byteLength) {
             throw new FastbootGuardrailError(
-              `${overlayLabel}: /__local_fixups__ offset ${off} out of bounds for '${ovlPath}:${pname}'.`
+              `${overlayLabel}: /__local_fixups__ offset ${off} out of bounds for '${tpath}:${pname}'.`
             );
           }
           const curPh = pview.getUint32(off, false);
           if (curPh === 0 || curPh === 0xffffffff || curPh + delta > 0xfffffffe) {
             throw new FastbootGuardrailError(
-              `${overlayLabel}: /__local_fixups__ invalid local phandle 0x${curPh.toString(16)} at '${ovlPath}:${pname}:${off}'.`
+              `${overlayLabel}: /__local_fixups__ invalid local phandle 0x${curPh.toString(16)} at '${tpath}:${pname}:${off}'.`
             );
           }
           pview.setUint32(off, curPh + delta, false);
         }
       }
+      for (let i = lfNode.children.length - 1; i >= 0; i -= 1) {
+        const lfChild = lfNode.children[i]!;
+        const subName = ovlNodes[lfChild]!.name;
+        const childPath = tpath === "/" ? "/" + subName : tpath + "/" + subName;
+        const treeChild = fdtFindChild(treeNode, subName);
+        if (treeChild === undefined) {
+          throw new FastbootGuardrailError(
+            `${overlayLabel}: /__local_fixups__ references missing overlay node '${childPath}'.`
+          );
+        }
+        lfStack.push({ treeNid: treeChild, lfNid: lfChild, tpath: childPath });
+      }
     }
   }
 
-  const fixups = overlay.nodes.get("/__fixups__");
-  if (fixups && fixups.size > 0) {
+  // Phase 3: resolve /__fixups__ against base /__symbols__ (overlay_fixup_phandles).
+  const fixupsNid = fdtFindChild(ovlNodes[0]!, "__fixups__");
+  if (fixupsNid !== undefined && ovlNodes[fixupsNid]!.props.length > 0) {
     if (!base.hasSymbolsNode) {
       throw new FastbootGuardrailError(
         `${overlayLabel}: overlay has /__fixups__ but base DTB has no /__symbols__ node.`
       );
     }
-    for (const [symName, rawFixup] of fixups.entries()) {
+    const fixupProps = ovlNodes[fixupsNid]!.props;
+    for (let pidx = 0; pidx < fixupProps.length; pidx += 1) {
+      const [symName] = fixupProps[pidx]!;
       const targetPath = base.symbols.get(symName);
       if (targetPath === undefined) {
         throw new FastbootGuardrailError(
           `${overlayLabel}: unresolved /__fixups__ symbol '${symName}' (missing in base /__symbols__).`
         );
       }
-      if (!baseNodes.has(targetPath)) {
+      const baseTargetNid = fdtResolvePath(baseNodes, targetPath);
+      if (baseTargetNid === undefined) {
         throw new FastbootGuardrailError(
           `${overlayLabel}: base /__symbols__/${symName} points to missing node '${targetPath}'.`
         );
       }
-      const targetPh = basePathToPh.get(targetPath);
-      if (targetPh === undefined) {
+      const targetPh = baseEffPh[baseTargetNid]!;
+      if (targetPh === 0 || targetPh === 0xffffffff) {
         throw new FastbootGuardrailError(
           `${overlayLabel}: base node '${targetPath}' for /__fixups__/${symName} has no phandle.`
         );
       }
+      const rawFixup = getVal(fixupsNid, pidx);
       if (rawFixup.byteLength < 2 || rawFixup[rawFixup.byteLength - 1] !== 0) {
         throw new FastbootGuardrailError(
           `${overlayLabel}: malformed /__fixups__ value for symbol '${symName}'.`
@@ -1103,14 +1226,16 @@ function verifyOverlayMergesIntoBase(base: IndexedFdt, overlay: IndexedFdt, over
           );
         }
         const [npath, pname, offStr] = parts as [string, string, string];
-        const targetOvlNode = overlay.nodes.get(npath);
-        if (!targetOvlNode || !targetOvlNode.has(pname)) {
+        const ovlTargetNid = fdtResolvePath(ovlNodes, npath);
+        const targetPidx =
+          ovlTargetNid !== undefined ? ovlNodes[ovlTargetNid]!.firstPropIdx.get(pname) : undefined;
+        if (ovlTargetNid === undefined || targetPidx === undefined) {
           throw new FastbootGuardrailError(
             `${overlayLabel}: /__fixups__ entry '${entry}' references missing overlay property.`
           );
         }
         const off = Number(offStr);
-        const pbytes = getMut(npath, pname);
+        const pbytes = getMut(ovlTargetNid, targetPidx);
         if (!Number.isSafeInteger(off) || off < 0 || off + 4 > pbytes.byteLength) {
           throw new FastbootGuardrailError(
             `${overlayLabel}: /__fixups__ entry '${entry}' offset out of bounds (len=${pbytes.byteLength}).`
@@ -1121,77 +1246,135 @@ function verifyOverlayMergesIntoBase(base: IndexedFdt, overlay: IndexedFdt, over
     }
   }
 
-  const resolvedFragments = new Set<string>();
-  for (const fragName of overlay.rootChildren) {
-    const fragPath = "/" + fragName;
-    const ovlSubPath = fragPath + "/__overlay__";
-    if (!overlay.nodes.has(ovlSubPath)) continue;
-    if (fragName === "__symbols__" || fragName === "__fixups__" || fragName === "__local_fixups__") {
-      throw new FastbootGuardrailError(
-        `${overlayLabel}: reserved metadata node '${fragPath}' cannot carry __overlay__.`
-      );
-    }
-    const fragProps = overlay.nodes.get(fragPath)!;
-    let targetBasePath: string;
-    if (fragProps.has("target")) {
-      const tbytes = getVal(fragPath, "target");
+  const resolveFragmentTarget = (fragNid: number): number => {
+    const fragNode = ovlNodes[fragNid]!;
+    const fragPath = "/" + fragNode.name;
+    const tidx = fragNode.firstPropIdx.get("target");
+    if (tidx !== undefined) {
+      const tbytes = getVal(fragNid, tidx);
       if (tbytes.byteLength !== 4) {
         throw new FastbootGuardrailError(
           `${overlayLabel}: fragment '${fragPath}' has invalid target length ${tbytes.byteLength}.`
         );
       }
       const tph = new DataView(tbytes.buffer, tbytes.byteOffset, 4).getUint32(0, false);
-      const resolved = basePhandles.get(tph);
+      const resolved = phToBaseNid.get(tph);
       if (tph === 0 || tph === 0xffffffff || resolved === undefined) {
         throw new FastbootGuardrailError(
           `${overlayLabel}: fragment '${fragPath}' target phandle 0x${tph.toString(16)} does not resolve in base DTB.`
         );
       }
-      targetBasePath = resolved;
-    } else if (fragProps.has("target-path")) {
-      const tpbytes = getVal(fragPath, "target-path");
+      return resolved;
+    }
+    const tpidx = fragNode.firstPropIdx.get("target-path");
+    if (tpidx !== undefined) {
+      const tpbytes = getVal(fragNid, tpidx);
       const parsed = parseFdtNulPath(tpbytes);
-      if (parsed === null || !baseNodes.has(parsed)) {
+      const resolved = parsed !== null ? fdtResolvePath(baseNodes, parsed) : undefined;
+      if (resolved === undefined) {
         throw new FastbootGuardrailError(
           `${overlayLabel}: fragment '${fragPath}' target-path '${parsed ?? ""}' not found in base DTB.`
         );
       }
-      targetBasePath = parsed;
-    } else {
+      return resolved;
+    }
+    throw new FastbootGuardrailError(
+      `${overlayLabel}: fragment '${fragPath}' missing both 'target' and 'target-path'.`
+    );
+  };
+
+  // Phase 4: validate and apply every fragment node with an __overlay__ subnode (overlay_merge).
+  for (const fragNid of ovlNodes[0]!.children) {
+    const ovlSubNid = fdtFindChild(ovlNodes[fragNid]!, "__overlay__");
+    if (ovlSubNid === undefined) continue;
+    const fragName = ovlNodes[fragNid]!.name;
+    const fragBase = fdtBaseName(fragName);
+    if (fragBase === "__symbols__" || fragBase === "__fixups__" || fragBase === "__local_fixups__") {
       throw new FastbootGuardrailError(
-        `${overlayLabel}: fragment '${fragPath}' missing both 'target' and 'target-path'.`
+        `${overlayLabel}: reserved metadata node '/${fragName}' cannot carry __overlay__.`
       );
     }
-
-    resolvedFragments.add(fragPath);
-    const subPrefix = ovlSubPath + "/";
-    for (const npath of overlay.nodes.keys()) {
-      if (npath.startsWith(subPrefix)) {
-        const rel = npath.slice(ovlSubPath.length);
-        baseNodes.add(targetBasePath === "/" ? rel : targetBasePath + rel);
+    const targetBaseNid = resolveFragmentTarget(fragNid);
+    const mergeStack: Array<{ bnid: number; onid: number }> = [{ bnid: targetBaseNid, onid: ovlSubNid }];
+    while (mergeStack.length > 0) {
+      const { bnid, onid } = mergeStack.pop()!;
+      const oNode = ovlNodes[onid]!;
+      for (let pidx = 0; pidx < oNode.props.length; pidx += 1) {
+        const [pname] = oNode.props[pidx]!;
+        if (pname === "phandle" || pname === "linux,phandle") {
+          setBasePhandleProp(bnid, pname, getVal(onid, pidx));
+        }
+      }
+      for (let i = oNode.children.length - 1; i >= 0; i -= 1) {
+        const ochild = oNode.children[i]!;
+        const cname = ovlNodes[ochild]!.name;
+        let bchild = fdtFindChild(baseNodes[bnid]!, cname);
+        if (bchild === undefined) {
+          bchild = baseNodes.length;
+          baseNodes.push({
+            name: cname,
+            children: [],
+            firstChild: new Map<string, number>(),
+            firstBaseChild: new Map<string, number>(),
+          });
+          baseNodes[bnid]!.children.push(bchild);
+          if (!baseNodes[bnid]!.firstChild.has(cname)) baseNodes[bnid]!.firstChild.set(cname, bchild);
+          const cbname = fdtBaseName(cname);
+          if (!baseNodes[bnid]!.firstBaseChild.has(cbname)) {
+            baseNodes[bnid]!.firstBaseChild.set(cbname, bchild);
+          }
+          basePhProp.push(null);
+          baseLphProp.push(null);
+          baseEffPh.push(0);
+        }
+        mergeStack.push({ bnid: bchild, onid: ochild });
       }
     }
   }
 
-  for (const [symName, symPath] of overlay.symbols.entries()) {
-    const parts = symPath.slice(1).split("/");
-    const fragName = parts[0] ?? "";
-    const fragPath = "/" + fragName;
-    if (!fragName || !overlay.nodes.has(fragPath)) {
-      throw new FastbootGuardrailError(
-        `${overlayLabel}: /__symbols__/${symName} points to missing fragment '${fragPath}'.`
-      );
-    }
-    if (parts.length >= 2 && parts[1] === "__overlay__") {
-      if (!resolvedFragments.has(fragPath)) {
+  // Phase 5: validate overlay /__symbols__ paths against resolved fragments & post-merge base (overlay_symbol_update).
+  const ovsymNid = fdtFindChild(ovlNodes[0]!, "__symbols__");
+  if (ovsymNid !== undefined) {
+    const symProps = ovlNodes[ovsymNid]!.props;
+    for (let pidx = 0; pidx < symProps.length; pidx += 1) {
+      const [symName] = symProps[pidx]!;
+      const rawSym = getVal(ovsymNid, pidx);
+      const symPath = parseFdtNulPath(rawSym);
+      if (symPath === null) {
+        throw new FastbootGuardrailError(`${overlayLabel}: malformed /__symbols__ entry '${symName}'.`);
+      }
+      const parts = symPath.slice(1).split("/");
+      const fragName = parts[0] ?? "";
+      const fragNid = fragName ? fdtFindChild(ovlNodes[0]!, fragName) : undefined;
+      if (fragNid === undefined) {
         throw new FastbootGuardrailError(
-          `${overlayLabel}: /__symbols__/${symName} points to unresolved fragment '${fragPath}'.`
+          `${overlayLabel}: /__symbols__/${symName} points to missing fragment '/${fragName}'.`
         );
       }
-      if (!overlay.nodes.has(symPath)) {
-        throw new FastbootGuardrailError(
-          `${overlayLabel}: /__symbols__/${symName} points to missing overlay node '${symPath}'.`
-        );
+      if (parts.length >= 2 && parts[1] === "__overlay__") {
+        const ovlSubNid = fdtFindChild(ovlNodes[fragNid]!, "__overlay__");
+        if (ovlSubNid === undefined) {
+          throw new FastbootGuardrailError(
+            `${overlayLabel}: /__symbols__/${symName} points to unresolved fragment '/${fragName}'.`
+          );
+        }
+        resolveFragmentTarget(fragNid);
+        let cur = ovlSubNid;
+        for (let i = 2; i < parts.length; i += 1) {
+          const seg = parts[i]!;
+          if (!seg) {
+            throw new FastbootGuardrailError(
+              `${overlayLabel}: /__symbols__/${symName} points to missing overlay node '${symPath}'.`
+            );
+          }
+          const nxt = fdtFindChild(ovlNodes[cur]!, seg);
+          if (nxt === undefined) {
+            throw new FastbootGuardrailError(
+              `${overlayLabel}: /__symbols__/${symName} points to missing overlay node '${symPath}'.`
+            );
+          }
+          cur = nxt;
+        }
       }
     }
   }
@@ -1229,7 +1412,7 @@ function verifyDtbAndOverlays(
             `Invalid vendor_boot image: base DTB #${bIdx} missing required /__symbols__/${sym}.`
           );
         }
-        if (!base.nodes.has(target)) {
+        if (fdtResolvePath(base.nodes, target) === undefined) {
           throw new FastbootGuardrailError(
             `Invalid vendor_boot image: base DTB #${bIdx} /__symbols__/${sym} points to missing node '${target}'.`
           );
