@@ -266,8 +266,10 @@ def _is_valid_fdt_blob(fp: BinaryIO, offset: int, size: int, limit: int, *, allo
     pos = 0
     count = 0
     while pos < size:
-        if all(b == 0 for b in buf[pos:]):
-            break
+        if buf[pos] == 0:
+            if buf.count(0, pos) == (size - pos):
+                break
+            return False
         tsz = _validate_fdt_blob_bytes(buf, pos, size)
         if tsz is None:
             return False

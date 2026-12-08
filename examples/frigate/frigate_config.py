@@ -470,9 +470,16 @@ def render_config_yml(
     if not isinstance(detect_fps, int) or isinstance(detect_fps, bool) or detect_fps < 1:
         raise ValueError(f"detect_fps must be an integer >= 1, got {detect_fps}")
 
+    cam_names: set[str] = set()
+    for name, _ in cameras:
+        if not _CAM_NAME_RE.match(name):
+            raise ValueError(f"invalid Frigate camera name {name!r}")
+        if name in cam_names:
+            raise ValueError(f"duplicate Frigate camera name {name!r}")
+        cam_names.add(name)
+
     ext_cameras: list[tuple[str, str]] = list(rtsp_cameras or [])
     if ext_cameras:
-        cam_names = {n for n, _ in cameras}
         seen_ext: set[str] = set()
         for name, url in ext_cameras:
             if not _CAM_NAME_RE.match(name):
@@ -589,7 +596,7 @@ def render_config_yml(
         lines.append("  streams:")
         lines.append("    # Populated via loopback RTSP publish by frigate-camera.service.")
         for name, spec in cameras:
-            lines.append(f'    {name}: ""  # {PUBLISHER_MARKER} sensor {spec}')
+            lines.append(f'    "{name}": ""  # {PUBLISHER_MARKER} sensor {spec}')
         lines.append("")
     else:
         lines.extend(
@@ -605,7 +612,7 @@ def render_config_yml(
         for name, spec in cameras:
             lines.extend(
                 [
-                    f"  {name}:  # {PUBLISHER_MARKER} sensor {spec}",
+                    f'  "{name}":  # {PUBLISHER_MARKER} sensor {spec}',
                     "    enabled: true",
                     "    ffmpeg:",
                     "      inputs:",
@@ -641,7 +648,7 @@ def render_config_yml(
             yaml_url = f'"{url}"' if "#" in url else url
             lines.extend(
                 [
-                    f"  {name}:",
+                    f'  "{name}":',
                     "    enabled: true",
                     "    ffmpeg:",
                     "      inputs:",

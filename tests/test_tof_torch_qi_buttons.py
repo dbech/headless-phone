@@ -495,6 +495,90 @@ class TestTorch(unittest.TestCase):
                     time.sleep(0.02)
             self.assertEqual(bright.read_text(encoding="utf-8").strip(), "0")
 
+            # 6. Suspending `flashlight blink` during pulse 1 past the watchdog deadline
+            # must extinguish the LED and refuse subsequent pulses after SIGCONT (even if
+            # the resumed process is then SIGKILLed).
+            if hasattr(signal, "SIGSTOP") and hasattr(signal, "SIGCONT"):
+                # Direct watchdog API check: once expired, set_brightness(>0) is rejected.
+                bright.write_text("0\n", encoding="utf-8")
+                wd_exp = torch.SysfsTorchWatchdog(white, duration=0.05, grace_s=0.05)
+                wd_exp.start()
+                wd_exp.set_brightness(51)
+                self.assertEqual(bright.read_text(encoding="utf-8").strip(), "51")
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline:
+                    if bright.read_text(encoding="utf-8").strip() == "0":
+                        break
+                    time.sleep(0.02)
+                self.assertEqual(bright.read_text(encoding="utf-8").strip(), "0")
+                with self.assertRaises(TimeoutError):
+                    wd_exp.set_brightness(51)
+                self.assertEqual(bright.read_text(encoding="utf-8").strip(), "0")
+                wd_exp.stop(clean=True)
+
+                # End-to-end CLI blink: SIGSTOP during pulse 1 until watchdog zeroes brightness,
+                # then SIGCONT must reject pulse 2 and never write 51 back to sysfs.
+                blink_pidfile = pathlib.Path(td) / "blink.pid"
+                bright.write_text("0\n", encoding="utf-8")
+                bproc = subprocess.Popen(
+                    [
+                        sys.executable,
+                        str(BIN_DIR / "flashlight"),
+                        "--device",
+                        str(white),
+                        "--pidfile",
+                        str(blink_pidfile),
+                        "blink",
+                        "--count",
+                        "2",
+                        "--on-ms",
+                        "150",
+                        "--off-ms",
+                        "50",
+                        "--brightness",
+                        "20",
+                    ],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+                try:
+                    lit_deadline = time.monotonic() + 3.0
+                    while time.monotonic() < lit_deadline:
+                        if bright.read_text(encoding="utf-8").strip() == "51":
+                            break
+                        time.sleep(0.01)
+                    self.assertEqual(bright.read_text(encoding="utf-8").strip(), "51")
+                    os.kill(bproc.pid, signal.SIGSTOP)
+                    exp_deadline = time.monotonic() + 3.0
+                    while time.monotonic() < exp_deadline:
+                        if bright.read_text(encoding="utf-8").strip() == "0":
+                            break
+                        time.sleep(0.02)
+                    self.assertEqual(bright.read_text(encoding="utf-8").strip(), "0")
+                    os.kill(bproc.pid, signal.SIGCONT)
+                    saw_nonzero = False
+                    wait_deadline = time.monotonic() + 3.0
+                    while time.monotonic() < wait_deadline:
+                        if bright.read_text(encoding="utf-8").strip() != "0":
+                            saw_nonzero = True
+                        if bproc.poll() is not None:
+                            break
+                        time.sleep(0.005)
+                    out_s, err_s = bproc.communicate(timeout=3.0)
+                    self.assertFalse(saw_nonzero, msg=f"brightness went non-zero after watchdog expiry (out={out_s!r}, err={err_s!r})")
+                    self.assertNotEqual(bproc.returncode, 0, msg="expected non-zero exit after watchdog expiry")
+                    self.assertIn("watchdog expired", err_s)
+                    self.assertEqual(bright.read_text(encoding="utf-8").strip(), "0")
+                finally:
+                    if bproc.poll() is None:
+                        try:
+                            os.kill(bproc.pid, signal.SIGCONT)
+                        except OSError:
+                            pass
+                        bproc.kill()
+                        bproc.wait(timeout=2.0)
+
 
 class TestWirelessPower(unittest.TestCase):
     def test_status_and_rtx_soc_guard(self) -> None:

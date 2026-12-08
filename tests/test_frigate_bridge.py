@@ -299,8 +299,8 @@ class TestTpuZmqBridge(unittest.TestCase):
             width=1280,
             height=720,
         )
-        self.assertIn('pixel_ultrawide: ""', rendered)
-        self.assertIn('pixel_telephoto: ""', rendered)
+        self.assertIn('"pixel_ultrawide": ""', rendered)
+        self.assertIn('"pixel_telephoto": ""', rendered)
         self.assertIn("rtsp://127.0.0.1:8554/pixel_ultrawide", rendered)
         self.assertIn("rtsp://127.0.0.1:8554/pixel_telephoto", rendered)
         self.assertEqual(cfg_mod.render_config_yml([]).count("cameras: {}"), 1)
@@ -1436,10 +1436,47 @@ class TestTpuZmqBridge(unittest.TestCase):
         )
         self.assertIn("detectors:\n  cpu1:\n    type: cpu\n    num_threads: 6\n", cpu_cfg)
         self.assertIn("path: /cpu_model.tflite\n", cpu_cfg)
-        self.assertIn("  front:\n", cpu_cfg)
+        self.assertIn('  "front":\n', cpu_cfg)
         self.assertIn("path: rtsp://user:pass@192.168.1.50:554/stream1\n", cpu_cfg)
         self.assertNotIn("tensor_tpu", cpu_cfg)
         self.assertNotIn("zmq_detector", cpu_cfg)
+
+        # 1b. YAML-ambiguous camera names (`true`, `True`, `yes`, `null`) must be quoted so
+        # PyYAML preserves each distinct string key instead of collapsing booleans.
+        import yaml
+
+        ambig_ext = cfg_mod.render_config_yml(
+            [],
+            rtsp_cameras=[
+                ("true", "rtsp://cam1.example.invalid:554/s1"),
+                ("True", "rtsp://cam2.example.invalid:554/s2"),
+                ("yes", "rtsp://cam3.example.invalid:554/s3"),
+                ("null", "rtsp://cam4.example.invalid:554/s4"),
+            ],
+            detector="cpu",
+        )
+        parsed_ext = yaml.safe_load(ambig_ext)
+        self.assertEqual(set(parsed_ext["cameras"].keys()), {"true", "True", "yes", "null"})
+        for k in parsed_ext["cameras"]:
+            self.assertIsInstance(k, str)
+        self.assertEqual(
+            parsed_ext["cameras"]["true"]["ffmpeg"]["inputs"][0]["path"],
+            "rtsp://cam1.example.invalid:554/s1",
+        )
+        self.assertEqual(
+            parsed_ext["cameras"]["True"]["ffmpeg"]["inputs"][0]["path"],
+            "rtsp://cam2.example.invalid:554/s2",
+        )
+
+        ambig_int = cfg_mod.render_config_yml(
+            [("true", "0.3"), ("True", "0.4")],
+            detector="tpu",
+        )
+        parsed_int = yaml.safe_load(ambig_int)
+        self.assertEqual(set(parsed_int["go2rtc"]["streams"].keys()), {"true", "True"})
+        self.assertEqual(set(parsed_int["cameras"].keys()), {"true", "True"})
+        for k in (*parsed_int["go2rtc"]["streams"].keys(), *parsed_int["cameras"].keys()):
+            self.assertIsInstance(k, str)
 
         # 2. ONNX detector rendering: standard Frigate onnx detector block, no ZMQ TPU detector
         onnx_cfg = cfg_mod.render_config_yml([], detector="onnx")

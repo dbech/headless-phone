@@ -324,6 +324,203 @@ class TestHeadlessAudio(unittest.TestCase):
                 self.assertEqual(rc, 1, msg=f"expected rc=1 for {cli_argv}")
                 self.assertIn("qcom-audioreach", err.getvalue())
 
+    def test_qcom_audioreach_overlapping_invocations_serialized_by_card_lock(self) -> None:
+        import json
+        import os
+        import subprocess
+        import sys
+        import threading
+        import time
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = pathlib.Path(td)
+            lock_dir = td_path / "locks"
+            wav = td_path / "test.wav"
+            rec_out = td_path / "rec.wav"
+            aud_mod.generate_sine_wav(wav, freq_hz=880.0, duration_s=0.1, amplitude=0.3)
+
+            # 1. In-process overlapping play + record + loopback on the same card must serialize
+            # from the first mixer read through final restoration, leaving every route at 0,0.
+            state_lock = threading.Lock()
+            cset_state: dict[str, str] = {
+                "RX_HPH_PWR_MODE": "0",
+                "HPHL Switch": "off",
+                "HPHR Switch": "off",
+                "RX_MACRO RX0 MUX": "0",
+                "RX_MACRO RX1 MUX": "0",
+                "RX INT0_1 MIX1 INP0": "0",
+                "RX INT1_1 MIX1 INP0": "0",
+                "RX_CODEC_DMA_RX_0 Audio Mixer MultiMedia1": "0,0",
+                "TX DEC0 MUX": "0",
+                "TX SMIC MUX0": "0",
+                "TX_AIF1_CAP Mixer DEC0": "off",
+                "MultiMedia3 Mixer TX_CODEC_DMA_TX_3": "0,0",
+            }
+            pb_history: list[str] = []
+            cap_history: list[str] = []
+            first_aplay_started = threading.Event()
+            pb_calls = 0
+
+            def fake_run(cmd, *args, **kwargs):
+                nonlocal pb_calls
+                if cmd[0] == "amixer":
+                    op = cmd[3]
+                    cname = cmd[4].removeprefix("name=")
+                    with state_lock:
+                        if op == "cget":
+                            if cname in cset_state:
+                                return mock.Mock(
+                                    returncode=0,
+                                    stdout=f"numid=1,name='{cname}'\n  : values={cset_state[cname]}\n",
+                                    stderr="",
+                                )
+                            return mock.Mock(returncode=1, stdout="", stderr="missing")
+                        if op == "cset":
+                            if cname in cset_state:
+                                cset_state[cname] = cmd[5]
+                                if cname == "RX_CODEC_DMA_RX_0 Audio Mixer MultiMedia1":
+                                    pb_history.append(cmd[5])
+                                elif cname == "MultiMedia3 Mixer TX_CODEC_DMA_TX_3":
+                                    cap_history.append(cmd[5])
+                                return mock.Mock(returncode=0, stdout="", stderr="")
+                            return mock.Mock(returncode=1, stdout="", stderr="missing")
+                    return mock.Mock(returncode=1, stdout="", stderr="missing")
+                if cmd[0] == "aplay":
+                    with state_lock:
+                        pb_calls += 1
+                        call_no = pb_calls
+                    if call_no == 1:
+                        first_aplay_started.set()
+                        time.sleep(0.15)
+                    return mock.Mock(returncode=0, stdout="", stderr="")
+                if cmd[0] == "arecord":
+                    time.sleep(0.05)
+                    return mock.Mock(returncode=0, stdout="", stderr="")
+                return mock.Mock(returncode=0, stdout="", stderr="")
+
+            def fake_popen(cmd, *args, **kwargs):
+                out_wav = pathlib.Path(cmd[-1])
+                aud_mod.generate_sine_wav(out_wav, freq_hz=880.0, duration_s=0.1, amplitude=0.3)
+                proc = mock.Mock()
+                proc.poll.return_value = 0
+                proc.wait.return_value = 0
+                return proc
+
+            errors: list[BaseException] = []
+
+            def run_second_play() -> None:
+                try:
+                    self.assertTrue(first_aplay_started.wait(timeout=3.0))
+                    aud_mod.play_audio_file(wav, card=0, backend="qcom-audioreach")
+                except BaseException as exc:
+                    errors.append(exc)
+
+            def run_record() -> None:
+                try:
+                    self.assertTrue(first_aplay_started.wait(timeout=3.0))
+                    aud_mod.record_audio_file(rec_out, card=0, backend="qcom-audioreach", duration_s=1)
+                except BaseException as exc:
+                    errors.append(exc)
+
+            def run_loopback() -> None:
+                try:
+                    self.assertTrue(first_aplay_started.wait(timeout=3.0))
+                    aud_mod.run_loopback_test(0, backend="qcom-audioreach")
+                except BaseException as exc:
+                    errors.append(exc)
+
+            with (
+                mock.patch.dict(os.environ, {"HEADLESS_AUDIO_LOCK_DIR": str(lock_dir)}),
+                mock.patch.object(aud_mod.shutil, "which", side_effect=lambda name: name),
+                mock.patch.object(aud_mod.subprocess, "run", side_effect=fake_run),
+                mock.patch.object(aud_mod.subprocess, "Popen", side_effect=fake_popen),
+            ):
+                threads = [
+                    threading.Thread(target=run_second_play),
+                    threading.Thread(target=run_record),
+                    threading.Thread(target=run_loopback),
+                ]
+                for t in threads:
+                    t.start()
+                aud_mod.play_audio_file(wav, card=0, backend="qcom-audioreach")
+                for t in threads:
+                    t.join(timeout=5.0)
+                    self.assertFalse(t.is_alive())
+
+            self.assertEqual(errors, [])
+            # Each playback invocation transitions 1,1 -> 0,0 cleanly (never 1,1 -> 1,1 -> 0,0 -> 1,1).
+            self.assertEqual(pb_history, ["1,1", "0,0", "1,1", "0,0", "1,1", "0,0"])
+            self.assertEqual(cap_history, ["1,1", "0,0", "1,1", "0,0"])
+            self.assertEqual(cset_state["RX_CODEC_DMA_RX_0 Audio Mixer MultiMedia1"], "0,0")
+            self.assertEqual(cset_state["MultiMedia3 Mixer TX_CODEC_DMA_TX_3"], "0,0")
+
+            # 2. Cross-process test with two concurrent `audio-ctl` subprocesses sharing a file-backed fake amixer
+            bin_dir = td_path / "bin"
+            bin_dir.mkdir()
+            mixer_state = td_path / "mixer_state.json"
+            mixer_state.write_text(
+                json.dumps({"RX_CODEC_DMA_RX_0 Audio Mixer MultiMedia1": "0,0"}),
+                encoding="utf-8",
+            )
+            started_flag = td_path / "aplay_started"
+            fake_amixer = bin_dir / "amixer"
+            fake_amixer.write_text(
+                f"#!{sys.executable}\n"
+                "import json, pathlib, sys\n"
+                f"state_p = pathlib.Path({str(mixer_state)!r})\n"
+                "st = json.loads(state_p.read_text())\n"
+                "op = sys.argv[3]\n"
+                "cname = sys.argv[4].removeprefix('name=')\n"
+                "if op == 'cget' and cname in st:\n"
+                "    print(f\"numid=1,name='{cname}'\\n  : values={st[cname]}\")\n"
+                "    sys.exit(0)\n"
+                "if op == 'cset' and cname in st:\n"
+                "    st[cname] = sys.argv[5]\n"
+                "    state_p.write_text(json.dumps(st))\n"
+                "    sys.exit(0)\n"
+                "sys.exit(1)\n",
+                encoding="utf-8",
+            )
+            fake_amixer.chmod(0o755)
+            fake_aplay = bin_dir / "aplay"
+            fake_aplay.write_text(
+                f"#!{sys.executable}\n"
+                "import pathlib, time\n"
+                f"flag = pathlib.Path({str(started_flag)!r})\n"
+                "if not flag.exists():\n"
+                "    flag.write_text('1')\n"
+                "    time.sleep(0.25)\n",
+                encoding="utf-8",
+            )
+            fake_aplay.chmod(0o755)
+
+            env = dict(os.environ)
+            env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+            env["HEADLESS_AUDIO_LOCK_DIR"] = str(lock_dir)
+            cmd = [
+                sys.executable,
+                str(AUDIO_PATH),
+                "--card",
+                "0",
+                "--backend",
+                "qcom-audioreach",
+                "play",
+                str(wav),
+            ]
+            p1 = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            wait_dl = time.monotonic() + 3.0
+            while time.monotonic() < wait_dl and not started_flag.exists():
+                time.sleep(0.01)
+            self.assertTrue(started_flag.exists(), "first audio-ctl process never reached aplay")
+            p2 = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            out1, err1 = p1.communicate(timeout=5.0)
+            out2, err2 = p2.communicate(timeout=5.0)
+            self.assertEqual(p1.returncode, 0, msg=err1)
+            self.assertEqual(p2.returncode, 0, msg=err2)
+            final_st = json.loads(mixer_state.read_text(encoding="utf-8"))
+            self.assertEqual(final_st["RX_CODEC_DMA_RX_0 Audio Mixer MultiMedia1"], "0,0")
+
 
 class TestHeadlessHaptics(unittest.TestCase):
     def test_gain_and_pattern_parsing(self) -> None:

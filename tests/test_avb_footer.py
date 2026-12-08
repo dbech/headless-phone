@@ -682,6 +682,39 @@ class TestFastbootProductsAllowlist(unittest.TestCase):
                         require_avb_footer=True,
                     )
 
+    def test_concatenated_fdt_validation_avoids_quadratic_copy(self) -> None:
+        import io
+        import time
+
+        sys.path.insert(0, str(REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / "lib"))
+        import headless_bootimg
+
+        # 5.76 MB multi-DTB section (80,000 real 72-byte FDT blobs + trailing zero padding)
+        count = 80_000
+        blob = DTC_MINIMAL_FDT * count + b"\x00" * 4096
+        self.assertGreater(len(blob), 5_700_000)
+
+        for label, mod in (("headless_bootimg", headless_bootimg), ("triage", triage)):
+            t0 = time.monotonic()
+            ok = mod._is_valid_fdt_blob(io.BytesIO(blob), 0, len(blob), len(blob), allow_concatenated=True)
+            elapsed = time.monotonic() - t0
+            self.assertTrue(ok, msg=f"{label} rejected valid concatenated multi-DTB blob")
+            self.assertLess(elapsed, 3.0, msg=f"{label} multi-DTB validation too slow ({elapsed:.2f}s)")
+
+            # Non-zero byte hidden inside trailing zero padding must still fail closed.
+            bad_tail = bytearray(DTC_MINIMAL_FDT * 4 + b"\x00" * 64)
+            bad_tail[-1] = 0x5A
+            self.assertFalse(
+                mod._is_valid_fdt_blob(
+                    io.BytesIO(bytes(bad_tail)),
+                    0,
+                    len(bad_tail),
+                    len(bad_tail),
+                    allow_concatenated=True,
+                ),
+                msg=f"{label} accepted non-zero trailing garbage after concatenated DTBs",
+            )
+
 
 class TestHwStatusEnodataResilience(unittest.TestCase):
     def test_read_text_handles_sysfs_enodata_and_type_error(self) -> None:

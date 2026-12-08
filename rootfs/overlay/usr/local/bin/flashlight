@@ -410,15 +410,49 @@ def _close_inherited_fds(keep_fds: set[int]) -> None:
                 pass
 
 
+def _write_all_fd(fd: int, data: bytes) -> None:
+    view = memoryview(data)
+    written = 0
+    while written < len(data):
+        try:
+            n = os.write(fd, view[written:])
+        except InterruptedError:
+            continue
+        if n <= 0:
+            raise BrokenPipeError("short write on watchdog pipe")
+        written += n
+
+
+def _read_line_fd(fd: int) -> bytes:
+    """Read a single '\\n'-terminated line from fd (returns b'' on EOF)."""
+    buf = bytearray()
+    while True:
+        try:
+            ch = os.read(fd, 1)
+        except InterruptedError:
+            continue
+        if not ch:
+            return bytes(buf)
+        buf.extend(ch)
+        if ch == b"\n":
+            return bytes(buf)
+
+
 class SysfsTorchWatchdog:
     """Out-of-process fail-safe supervisor for Linux LED class sysfs torch mode.
 
     Unlike Pixel LWIS (where closing the fd drops hardware power), Qualcomm
     `leds-qcom-flash` disables hardware timeout in torch mode. This supervisor
-    monitors the read end of an anonymous pipe from the holder process: if the
-    holder dies unexpectedly (SIGKILL, OOM kill, crash) or exceeds `duration`
-    without sending `"OK"`, the supervisor immediately writes `"0\\n"` to
-    `<led_dir>/brightness` and exits.
+    owns all torch brightness writes for a session over a synchronous request/
+    reply pipe pair:
+      - `SET <raw>\\n` writes `<raw>\\n` to `<led_dir>/brightness` only while
+        before `deadline` (rejecting any non-zero pulse once expired).
+      - `OK\\n` ends the session cleanly (still forcing `"0\\n"` if left lit).
+      - If the holder dies unexpectedly (SIGKILL, OOM kill, crash) or is
+        suspended past `deadline` (`SIGSTOP`/`SIGTSTP`), the supervisor
+        immediately writes `"0\\n"` to `<led_dir>/brightness`, closes its pipes,
+        and exits so a resumed holder cannot turn the LED back on without an
+        active watchdog.
     """
 
     def __init__(self, led_dir: pathlib.Path, duration: float = 0.0, *, grace_s: float = 0.5) -> None:
@@ -426,17 +460,23 @@ class SysfsTorchWatchdog:
         self.duration = duration
         self._grace_s = max(0.0, grace_s)
         self._pid: int | None = None
-        self._pipe_w: int | None = None
+        self._cmd_w: int | None = None
+        self._rep_r: int | None = None
+        self._expired = False
+
+    @property
+    def active(self) -> bool:
+        return self._pid is not None
 
     def start(self) -> None:
         if self._pid is not None or not hasattr(os, "fork"):
             return
-        pipe_r, pipe_w = os.pipe()
-        ack_r, ack_w = os.pipe()
+        cmd_r, cmd_w = os.pipe()
+        rep_r, rep_w = os.pipe()
         try:
             pid = os.fork()
         except BaseException:
-            for fd in (pipe_r, pipe_w, ack_r, ack_w):
+            for fd in (cmd_r, cmd_w, rep_r, rep_w):
                 try:
                     os.close(fd)
                 except OSError:
@@ -445,40 +485,44 @@ class SysfsTorchWatchdog:
 
         if pid == 0:
             try:
-                _close_inherited_fds({pipe_r, ack_w})
+                _close_inherited_fds({cmd_r, rep_w})
+                try:
+                    os.setsid()
+                except OSError:
+                    pass
                 try:
                     devnull = os.open(os.devnull, os.O_RDWR)
                     try:
                         for std_fd in (0, 1, 2):
-                            if std_fd not in (pipe_r, ack_w):
+                            if std_fd not in (cmd_r, rep_w):
                                 os.dup2(devnull, std_fd)
                     finally:
-                        if devnull not in (0, 1, 2, pipe_r, ack_w):
+                        if devnull not in (0, 1, 2, cmd_r, rep_w):
                             os.close(devnull)
                 except OSError:
                     pass
-                for sig_name in ("SIGINT", "SIGTERM", "SIGHUP"):
+                for sig_name in ("SIGINT", "SIGTERM", "SIGHUP", "SIGTSTP", "SIGTTIN", "SIGTTOU"):
                     sig = getattr(signal, sig_name, None)
                     if sig is not None:
                         try:
                             signal.signal(sig, signal.SIG_IGN)
                         except (OSError, ValueError):
                             pass
-                try:
-                    os.write(ack_w, b"R")
-                except OSError:
-                    pass
-                try:
-                    os.close(ack_w)
-                except OSError:
-                    pass
 
                 timeout = (self.duration + self._grace_s) if self.duration > 0 else None
                 deadline = (time.monotonic() + timeout) if timeout is not None else None
-                clean = False
-                buf = bytearray()
                 try:
-                    while True:
+                    _write_all_fd(rep_w, b"READY\n")
+                except OSError:
+                    os._exit(0)
+
+                clean = False
+                watchdog_lit = False
+                buf = bytearray()
+                brightness_path = self.led_dir / "brightness"
+                try:
+                    done = False
+                    while not done:
                         if deadline is not None:
                             rem = deadline - time.monotonic()
                             if rem <= 0:
@@ -486,7 +530,7 @@ class SysfsTorchWatchdog:
                         else:
                             rem = None
                         try:
-                            rlist, _, _ = select.select([pipe_r], [], [], rem)
+                            rlist, _, _ = select.select([cmd_r], [], [], rem)
                         except InterruptedError:
                             continue
                         except OSError:
@@ -494,7 +538,7 @@ class SysfsTorchWatchdog:
                         if not rlist:
                             break
                         try:
-                            chunk = os.read(pipe_r, 64)
+                            chunk = os.read(cmd_r, 256)
                         except InterruptedError:
                             continue
                         except OSError:
@@ -502,48 +546,151 @@ class SysfsTorchWatchdog:
                         if not chunk:
                             break
                         buf.extend(chunk)
-                        if b"OK" in buf:
-                            clean = True
-                            break
+                        while b"\n" in buf:
+                            nl = buf.index(b"\n")
+                            line = bytes(buf[:nl]).strip()
+                            del buf[: nl + 1]
+                            if not line:
+                                continue
+                            if line == b"OK":
+                                clean = True
+                                if watchdog_lit:
+                                    try:
+                                        brightness_path.write_text("0\n", encoding="utf-8")
+                                        watchdog_lit = False
+                                    except OSError:
+                                        pass
+                                try:
+                                    _write_all_fd(rep_w, b"OK\n")
+                                except OSError:
+                                    pass
+                                done = True
+                                break
+                            if line.startswith(b"SET "):
+                                try:
+                                    raw_val = int(line[4:].strip())
+                                    if raw_val < 0:
+                                        raise ValueError("negative brightness")
+                                except ValueError:
+                                    done = True
+                                    break
+                                if raw_val > 0 and deadline is not None and time.monotonic() >= deadline:
+                                    try:
+                                        brightness_path.write_text("0\n", encoding="utf-8")
+                                        watchdog_lit = False
+                                    except OSError:
+                                        pass
+                                    try:
+                                        _write_all_fd(rep_w, b"EXPIRED\n")
+                                    except OSError:
+                                        pass
+                                    done = True
+                                    break
+                                try:
+                                    brightness_path.write_text(f"{raw_val}\n", encoding="utf-8")
+                                except OSError as exc:
+                                    err_no = exc.errno if exc.errno is not None else 0
+                                    msg = str(exc).replace("\n", " ").encode("utf-8", errors="replace")
+                                    try:
+                                        _write_all_fd(rep_w, f"ERR:{err_no}:".encode("utf-8") + msg + b"\n")
+                                    except OSError:
+                                        done = True
+                                        break
+                                else:
+                                    watchdog_lit = raw_val > 0
+                                    try:
+                                        _write_all_fd(rep_w, b"OK\n")
+                                    except OSError:
+                                        done = True
+                                        break
+                            else:
+                                done = True
+                                break
                 finally:
-                    try:
-                        os.close(pipe_r)
-                    except OSError:
-                        pass
-
-                if not clean:
-                    try:
-                        (self.led_dir / "brightness").write_text("0\n", encoding="utf-8")
-                    except OSError:
-                        pass
+                    if not clean or watchdog_lit:
+                        try:
+                            brightness_path.write_text("0\n", encoding="utf-8")
+                        except OSError:
+                            pass
+                    for fd in (cmd_r, rep_w):
+                        try:
+                            os.close(fd)
+                        except OSError:
+                            pass
             finally:
                 os._exit(0)
 
-        os.close(pipe_r)
-        os.close(ack_w)
-        try:
+        os.close(cmd_r)
+        os.close(rep_w)
+        ready = _read_line_fd(rep_r)
+        if ready != b"READY\n":
+            for fd in (cmd_w, rep_r):
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
             while True:
                 try:
-                    os.read(ack_r, 1)
+                    os.waitpid(pid, 0)
                     break
                 except InterruptedError:
                     continue
-        finally:
-            os.close(ack_r)
+                except ChildProcessError:
+                    break
+            raise RuntimeError("sysfs torch watchdog failed to start")
         self._pid = pid
-        self._pipe_w = pipe_w
+        self._cmd_w = cmd_w
+        self._rep_r = rep_r
+        self._expired = False
+
+    def set_brightness(self, raw_val: int) -> None:
+        if raw_val < 0:
+            raise ValueError(f"brightness must be >= 0, got {raw_val}")
+        if self._expired or self._cmd_w is None or self._rep_r is None:
+            raise TimeoutError("sysfs torch watchdog expired; refusing to set brightness without active watchdog")
+        try:
+            _write_all_fd(self._cmd_w, f"SET {raw_val}\n".encode("utf-8"))
+            reply = _read_line_fd(self._rep_r)
+        except OSError as exc:
+            self._expired = True
+            raise TimeoutError(
+                "sysfs torch watchdog expired; refusing to set brightness without active watchdog"
+            ) from exc
+        if reply == b"OK\n":
+            return
+        if reply.startswith(b"ERR:"):
+            parts = reply[4:].decode("utf-8", errors="replace").strip().split(":", 1)
+            try:
+                err_no = int(parts[0])
+            except ValueError:
+                err_no = 0
+            msg = parts[1] if len(parts) > 1 else "sysfs write failed"
+            if err_no > 0:
+                raise OSError(err_no, msg)
+            raise OSError(msg)
+        self._expired = True
+        raise TimeoutError("sysfs torch watchdog expired; refusing to set brightness without active watchdog")
 
     def stop(self, *, clean: bool = True) -> None:
-        if self._pipe_w is not None:
-            pipe_w = self._pipe_w
-            self._pipe_w = None
-            if clean:
+        if self._cmd_w is not None:
+            cmd_w = self._cmd_w
+            self._cmd_w = None
+            if clean and not self._expired:
                 try:
-                    os.write(pipe_w, b"OK")
+                    _write_all_fd(cmd_w, b"OK\n")
+                    if self._rep_r is not None:
+                        _read_line_fd(self._rep_r)
                 except OSError:
                     pass
             try:
-                os.close(pipe_w)
+                os.close(cmd_w)
+            except OSError:
+                pass
+        if self._rep_r is not None:
+            rep_r = self._rep_r
+            self._rep_r = None
+            try:
+                os.close(rep_r)
             except OSError:
                 pass
         if self._pid is not None:
@@ -631,10 +778,13 @@ class SysfsFlash:
         if raw_val > 0:
             if self._watchdog is None:
                 self.start_watchdog(duration=self._watchdog_duration)
+            if self._watchdog is not None and self._watchdog.active:
+                self._watchdog.set_brightness(raw_val)
+            else:
+                (self.led_dir / "brightness").write_text(f"{raw_val}\n", encoding="utf-8")
             self._active = True
-        (self.led_dir / "brightness").write_text(f"{raw_val}\n", encoding="utf-8")
-        if raw_val == 0:
-            self._active = False
+        else:
+            self.set_off()
         return {
             "backend": "sysfs",
             "led": self.led_dir.name,
@@ -646,7 +796,13 @@ class SysfsFlash:
         }
 
     def set_off(self) -> None:
-        (self.led_dir / "brightness").write_text("0\n", encoding="utf-8")
+        if self._watchdog is not None and self._watchdog.active:
+            try:
+                self._watchdog.set_brightness(0)
+            except TimeoutError:
+                (self.led_dir / "brightness").write_text("0\n", encoding="utf-8")
+        else:
+            (self.led_dir / "brightness").write_text("0\n", encoding="utf-8")
         self._active = False
 
 
@@ -1087,11 +1243,11 @@ def cmd_blink(args: argparse.Namespace) -> int:
                 if hasattr(flash, "read_regs"):
                     regs = flash.read_regs([LM3644_REG_DEVICE_ID])
                     flash.chip_id = regs[LM3644_REG_DEVICE_ID] & 0x07
+                if isinstance(flash, SysfsFlash):
+                    blink_duration = (args.count * args.on_ms + max(0, args.count - 1) * args.off_ms) / 1000.0
+                    flash.start_watchdog(duration=blink_duration)
                 _write_pidfile_entry(pidfile, my_pid)
                 registered = True
-            if isinstance(flash, SysfsFlash):
-                blink_duration = (args.count * args.on_ms + max(0, args.count - 1) * args.off_ms) / 1000.0
-                flash.start_watchdog(duration=blink_duration)
             for i in range(args.count):
                 if stop:
                     break
