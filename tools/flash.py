@@ -38,6 +38,7 @@ from triage import (
     list_fastboot_devices,
     parse_boot_image_stream,
     parse_fastboot_getvar,
+    verify_dtb_and_overlays,
 )
 
 SEED_EXT4_DIR = "/var/lib/cloud/seed/nocloud"
@@ -1090,6 +1091,7 @@ def preflight_fastboot_device(
                 f"{', '.join(omitted)} — include them in the bundle or explicitly pass --keep-stock-partition <name>"
             )
 
+    avb_orig_sizes: dict[str, int] = {}
     for target_part, fpath in flash_targets:
         limit = part_sizes.get(target_part)
         if limit is None or limit <= 0:
@@ -1120,16 +1122,42 @@ def preflight_fastboot_device(
                     )
                 )
                 try:
-                    _verify_avb_bounded_image(
+                    avb_info = _verify_avb_bounded_image(
                         image_path=fpath,
                         expected_partition=base_part,
                         expected_partition_size=limit,
                         require_dtb=(base_part == "vendor_boot" and not has_vkb),
                     )
+                    avb_orig_sizes[base_part] = int(avb_info["original_image_size"])
                 except (ValueError, struct.error, OSError) as exc:
                     raise SystemExit(
                         f"ERROR: AVB hash footer check failed for {target_part!r} on {serial}: {exc}"
                     ) from exc
+
+    target_by_base = {
+        (tp[:-2] if tp.endswith(("_a", "_b")) else tp): fp
+        for tp, fp in flash_targets
+        if (tp[:-2] if tp.endswith(("_a", "_b")) else tp) in ALLOWED_BOOT_PARTITIONS
+    }
+    has_vkb_all = (
+        "vendor_kernel_boot" in planned_boot_parts
+        if planned_boot_parts is not None
+        else "vendor_kernel_boot" in target_by_base
+    )
+    req_dtb_syms = list(connected_profile["required_dtb_symbols"]) if connected_profile is not None else []
+    if "vendor_boot" in target_by_base and not has_vkb_all and (req_dtb_syms or "dtbo" in target_by_base):
+        try:
+            verify_dtb_and_overlays(
+                target_by_base["vendor_boot"],
+                target_by_base.get("dtbo"),
+                vendor_boot_max_size=avb_orig_sizes.get("vendor_boot"),
+                dtbo_max_size=avb_orig_sizes.get("dtbo"),
+                required_dtb_symbols=req_dtb_syms,
+            )
+        except (ValueError, struct.error, OSError) as exc:
+            raise SystemExit(
+                f"ERROR: DTB/DTBO validation failed for {actual_product or expected_device} on {serial}: {exc}"
+            ) from exc
 
     return layout
 
@@ -1219,6 +1247,7 @@ def _parse_profile_env(env_path: Path) -> dict[str, Any]:
     has_vendor_boot: bool | None = None
     has_vendor_kernel_boot = False
     has_dtbo: bool | None = None
+    required_dtb_symbols: list[str] = []
 
     def _extract(line: str, key: str) -> str | None:
         m = re.match(rf'^{key}\s*=\s*(?:"([^"]*)"|\'([^\']*)\'|([^\s#]+))', line)
@@ -1258,6 +1287,10 @@ def _parse_profile_env(env_path: Path) -> dict[str, Any]:
         if val is not None:
             has_dtbo = val == "1"
             continue
+        val = _extract(line, "REQUIRED_DTB_SYMBOLS")
+        if val is not None:
+            required_dtb_symbols = [tok for tok in re.split(r"[\s,]+", val) if tok]
+            continue
 
     if not products:
         products = [codename]
@@ -1287,6 +1320,7 @@ def _parse_profile_env(env_path: Path) -> dict[str, Any]:
         "boot_header_version": boot_header_version,
         "required_partitions": required_partitions,
         "allowed_partitions": allowed_partitions,
+        "required_dtb_symbols": required_dtb_symbols,
     }
 
 
@@ -1459,18 +1493,38 @@ def main(argv: list[str] | None = None) -> int:
             keep_stock_partitions=set(args.keep_stock_partition),
         )
 
+    main_avb_orig_sizes: dict[str, int] = {}
     if require_avb_footer and not args.ram_boot:
         has_vkb = any(p == "vendor_kernel_boot" for p, _ in plan)
         for part, fpath in plan:
             try:
-                _verify_avb_bounded_image(
+                avb_info = _verify_avb_bounded_image(
                     image_path=fpath,
                     expected_partition=part,
                     require_dtb=(part == "vendor_boot" and not has_vkb),
                 )
+                main_avb_orig_sizes[part] = int(avb_info["original_image_size"])
             except (ValueError, struct.error, OSError) as exc:
                 raise SystemExit(
                     f"ERROR: {expected_device or bundle_device} requires valid AVB v1.0 hash footers: {exc}"
+                ) from exc
+
+    if not args.ram_boot:
+        plan_by_part = dict(plan)
+        has_vkb_plan = "vendor_kernel_boot" in plan_by_part
+        req_dtb_syms_plan = list(active_profile["required_dtb_symbols"]) if active_profile is not None else []
+        if "vendor_boot" in plan_by_part and not has_vkb_plan and (req_dtb_syms_plan or "dtbo" in plan_by_part):
+            try:
+                verify_dtb_and_overlays(
+                    plan_by_part["vendor_boot"],
+                    plan_by_part.get("dtbo"),
+                    vendor_boot_max_size=main_avb_orig_sizes.get("vendor_boot"),
+                    dtbo_max_size=main_avb_orig_sizes.get("dtbo"),
+                    required_dtb_symbols=req_dtb_syms_plan,
+                )
+            except (ValueError, struct.error, OSError) as exc:
+                raise SystemExit(
+                    f"ERROR: DTB/DTBO validation failed for {expected_device or bundle_device or 'bundle'}: {exc}"
                 ) from exc
 
     if args.ram_boot:

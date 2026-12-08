@@ -1485,6 +1485,20 @@ class TestTpuZmqBridge(unittest.TestCase):
             "rtsp://camera.invalid/live:",
         )
 
+        # DEL (U+007F) and YAML-forbidden control characters must be rejected in BOTH
+        # resolve_rtsp_cameras and render_config_yml.
+        for bad_url in (
+            "rtsp://camera.invalid/live\x7f",
+            "rtsp://camera.invalid/live\x00",
+            "rtsp://camera.invalid/live\x07",
+            "rtsp://camera.invalid/live\x85",
+            "rtsp://camera.invalid/live\x9f",
+        ):
+            with self.assertRaises(ValueError):
+                cfg_mod.resolve_rtsp_cameras([f"yard={bad_url}"])
+            with self.assertRaises(ValueError):
+                cfg_mod.render_config_yml([], rtsp_cameras=[("yard", bad_url)], detector="cpu")
+
         ambig_int = cfg_mod.render_config_yml(
             [("true", "0.3"), ("True", "0.4")],
             detector="tpu",

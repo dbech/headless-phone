@@ -27,6 +27,7 @@ export interface DeviceProfile {
   hasVendorBoot: boolean;
   hasDtbo: boolean;
   avbHashFooter: boolean;
+  requiredDtbSymbols?: string[];
   rootfsPartition: string;
   rootfsLabel: string;
   partitionLimits: DevicePartitionLimits;

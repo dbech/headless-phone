@@ -84,6 +84,71 @@ const DTC_MINIMAL_FDT = new Uint8Array([
   0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x09,
 ]);
 
+function hexToBytes(hex: string): Uint8Array {
+  const out = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < out.length; i += 1) {
+    out[i] = Number.parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  }
+  return out;
+}
+
+// Real 376-byte pdx223 base FDT compiled by `dtc -@` with /__symbols__/{firmware,arch_timer,tlmm}.
+const DTC_PDX223_BASE_FDT = hexToBytes(
+  "d00dfeed00000178000000380000014c00000028000000110000001000000000" +
+    "0000002c00000114000000000000000000000000000000000000000100000000" +
+    "000000030000001800000000736f6e792c7064783232330071636f6d2c736d38" +
+    "34353000000000016669726d776172650000000000000003000000040000000b" +
+    "00000001000000020000000174696d657200000000000003000000040000000b" +
+    "000000020000000200000001736f6340300000000000000170696e6374726c40" +
+    "663130303030300000000003000000040000000b000000030000000200000002" +
+    "000000015f5f73796d626f6c735f5f00000000030000000a000000132f666972" +
+    "6d7761726500000000000003000000070000001c2f74696d6572000000000003" +
+    "00000017000000272f736f6340302f70696e6374726c40663130303030300000" +
+    "000000020000000200000009636f6d70617469626c65007068616e646c650066" +
+    "69726d7761726500617263685f74696d657200746c6d6d00"
+);
+
+// Real 279-byte pdx223 overlay FDT compiled by `dtc -@` targeting &tlmm via /__fixups__.
+const DTC_PDX223_OVERLAY_FDT = hexToBytes(
+  "d00dfeed0000011700000038000000ec00000028000000110000001000000000" +
+    "0000002b000000b4000000000000000000000000000000000000000100000000" +
+    "000000030000001800000000736f6e792c7064783232330071636f6d2c736d38" +
+    "3435300000000001667261676d656e744030000000000003000000040000000b" +
+    "ffffffff000000015f5f6f7665726c61795f5f00000000030000000300000012" +
+    "6f6b00000000000200000002000000015f5f6669787570735f5f000000000003" +
+    "00000015000000262f667261676d656e7440303a7461726765743a3000000000" +
+    "000000020000000200000009636f6d70617469626c6500746172676574006865" +
+    "61646c6573732d70686f6e652d6474626f00746c6d6d00"
+);
+
+// Real 327-byte pdx223 base FDT with /__symbols__/firmware removed (ABL-unbootable).
+const DTC_PDX223_NO_FIRMWARE_FDT = hexToBytes(
+  "d00dfeed00000147000000380000012400000028000000110000001000000000" +
+    "00000023000000ec000000000000000000000000000000000000000100000000" +
+    "000000030000001800000000736f6e792c7064783232330071636f6d2c736d38" +
+    "34353000000000016669726d7761726500000000000000020000000174696d65" +
+    "7200000000000003000000040000000b000000010000000200000001736f6340" +
+    "300000000000000170696e6374726c4066313030303030000000000300000004" +
+    "0000000b000000020000000200000002000000015f5f73796d626f6c735f5f00" +
+    "0000000300000007000000132f74696d6572000000000003000000170000001e" +
+    "2f736f6340302f70696e6374726c406631303030303000000000000200000002" +
+    "00000009636f6d70617469626c65007068616e646c6500617263685f74696d65" +
+    "7200746c6d6d00"
+);
+
+// Real 287-byte overlay FDT referencing nonexistent symbol &missing_node.
+const DTC_PDX223_BAD_OVERLAY_FDT = hexToBytes(
+  "d00dfeed0000011f00000038000000ec00000028000000110000001000000000" +
+    "00000033000000b4000000000000000000000000000000000000000100000000" +
+    "000000030000001800000000736f6e792c7064783232330071636f6d2c736d38" +
+    "3435300000000001667261676d656e744030000000000003000000040000000b" +
+    "ffffffff000000015f5f6f7665726c61795f5f00000000030000000400000012" +
+    "626164000000000200000002000000015f5f6669787570735f5f000000000003" +
+    "00000015000000262f667261676d656e7440303a7461726765743a3000000000" +
+    "000000020000000200000009636f6d70617469626c6500746172676574006865" +
+    "61646c6573732d70686f6e652d6474626f006d697373696e675f6e6f646500"
+);
+
 // Malformed FDT with valid magic but overlapping mem_rsvmap/struct and no root node (libfdt FDT_ERR_BADSTRUCTURE)
 const MALFORMED_OVERLAPPING_FDT = (() => {
   const b = new Uint8Array(64);
@@ -103,6 +168,7 @@ function makeSyntheticVendorBootImg(opts?: {
   headerVersion?: number;
   pageSize?: number;
   dtbSize?: number;
+  dtbBytes?: Uint8Array;
   corruptDtb?: boolean;
   malformedDtb?: boolean;
   ramdiskTableEntry?: { size: number; offset: number };
@@ -112,7 +178,7 @@ function makeSyntheticVendorBootImg(opts?: {
   const headerSize = headerVersion === 3 ? 2112 : 2128;
   const hdrPages = Math.ceil(headerSize / pageSize);
   const rdSize = 128;
-  const dtbBytes = opts?.malformedDtb ? MALFORMED_OVERLAPPING_FDT : DTC_MINIMAL_FDT;
+  const dtbBytes = opts?.dtbBytes ?? (opts?.malformedDtb ? MALFORMED_OVERLAPPING_FDT : DTC_MINIMAL_FDT);
   const dtbSize = opts?.dtbSize ?? dtbBytes.byteLength;
   const rdPages = Math.ceil(rdSize / pageSize);
   const dtbPages = dtbSize > 0 ? Math.ceil(dtbSize / pageSize) : 0;
@@ -150,13 +216,18 @@ function makeSyntheticVendorBootImg(opts?: {
   return buf;
 }
 
-function makeSyntheticDtboImg(opts?: { entryCount?: number; corruptFdt?: boolean; malformedFdt?: boolean }): Uint8Array {
+function makeSyntheticDtboImg(opts?: {
+  entryCount?: number;
+  fdtBytes?: Uint8Array;
+  corruptFdt?: boolean;
+  malformedFdt?: boolean;
+}): Uint8Array {
   const headerSize = 32;
   const entrySize = 32;
   const entryCount = opts?.entryCount ?? 1;
   const entriesOffset = 32;
   const payloadOffset = entriesOffset + entryCount * entrySize;
-  const fdtBytes = opts?.malformedFdt ? MALFORMED_OVERLAPPING_FDT : DTC_MINIMAL_FDT;
+  const fdtBytes = opts?.fdtBytes ?? (opts?.malformedFdt ? MALFORMED_OVERLAPPING_FDT : DTC_MINIMAL_FDT);
   const payloadSize = fdtBytes.byteLength;
   const dtboTotal = payloadOffset + entryCount * payloadSize;
   const buf = new Uint8Array(Math.max(4096, dtboTotal));
@@ -1069,8 +1140,12 @@ describe("Pre-flash boot image, AVB v1.0 hash footer, live partition presence, a
     const dtboPartSize = 16384;
 
     const rawBoot = makeSyntheticBootImg({ headerVersion: 4 });
-    const rawVendorBoot = makeSyntheticVendorBootImg({ headerVersion: 4, pageSize: 4096 });
-    const rawDtbo = makeSyntheticDtboImg();
+    const rawVendorBoot = makeSyntheticVendorBootImg({
+      headerVersion: 4,
+      pageSize: 4096,
+      dtbBytes: DTC_PDX223_BASE_FDT,
+    });
+    const rawDtbo = makeSyntheticDtboImg({ fdtBytes: DTC_PDX223_OVERLAY_FDT });
 
     const validBoot = appendAvbHashFooter(rawBoot, "boot", bootPartSize);
     const validVendorBoot = appendAvbHashFooter(rawVendorBoot, "vendor_boot", vendorBootPartSize);
@@ -1346,11 +1421,15 @@ describe("Pre-flash boot image, AVB v1.0 hash footer, live partition presence, a
       partSize
     );
     const pdxVendor = appendAvbHashFooter(
-      makeSyntheticVendorBootImg({ headerVersion: 4 }),
+      makeSyntheticVendorBootImg({ headerVersion: 4, dtbBytes: DTC_PDX223_BASE_FDT }),
       "vendor_boot",
       partSize
     );
-    const pdxDtbo = appendAvbHashFooter(makeSyntheticDtboImg(), "dtbo", partSize);
+    const pdxDtbo = appendAvbHashFooter(
+      makeSyntheticDtboImg({ fdtBytes: DTC_PDX223_OVERLAY_FDT }),
+      "dtbo",
+      partSize
+    );
     expect(() =>
       assertValidBootImageSet(
         pdx223,
@@ -1621,5 +1700,32 @@ describe("Pre-flash boot image, AVB v1.0 hash footer, live partition presence, a
       )
     ).not.toThrow();
     expect(performance.now() - tStart).toBeLessThan(500);
+
+    // pdx223 base DTB missing required /__symbols__/firmware OR unmergeable DTBO overlay MUST fail closed even with valid AVB footers!
+    const noFwVendor = appendAvbHashFooter(
+      makeSyntheticVendorBootImg({ headerVersion: 4, dtbBytes: DTC_PDX223_NO_FIRMWARE_FDT }),
+      "vendor_boot",
+      partSize
+    );
+    expect(() =>
+      assertValidBootImageSet(
+        pdx223,
+        { bootImg: goodPdxBoot, vendorBootImg: noFwVendor, dtboImg: pdxDtbo },
+        { slot: "a", livePartitionSizes: pdxSizes }
+      )
+    ).toThrow(/missing required \/__symbols__\/firmware/i);
+
+    const badOverlayDtbo = appendAvbHashFooter(
+      makeSyntheticDtboImg({ fdtBytes: DTC_PDX223_BAD_OVERLAY_FDT }),
+      "dtbo",
+      partSize
+    );
+    expect(() =>
+      assertValidBootImageSet(
+        pdx223,
+        { bootImg: goodPdxBoot, vendorBootImg: pdxVendor, dtboImg: badOverlayDtbo },
+        { slot: "a", livePartitionSizes: pdxSizes }
+      )
+    ).toThrow(/unresolved \/__fixups__ symbol 'missing_node'/i);
   });
 });

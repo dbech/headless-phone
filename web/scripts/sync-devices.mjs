@@ -248,6 +248,10 @@ export function buildDeviceCatalog() {
       parsed.HAS_VENDOR_BOOT !== undefined ? parsed.HAS_VENDOR_BOOT === "1" : bootHeaderVersion >= 3;
     const hasDtbo = parsed.HAS_DTBO !== undefined ? parsed.HAS_DTBO === "1" : true;
     const avbHashFooter = parsed.AVB_HASH_FOOTER === "1";
+    const requiredDtbSymbols = (parsed.REQUIRED_DTB_SYMBOLS || "")
+      .split(/[\s,]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
     const supportsChargeLimit = parsed.CHARGE_LIMIT_ENABLED !== "0";
 
     const extra = DEVICE_METADATA[codename] ?? {
@@ -278,6 +282,7 @@ export function buildDeviceCatalog() {
       hasVendorBoot,
       hasDtbo,
       avbHashFooter,
+      requiredDtbSymbols,
       rootfsPartition: parsed.ROOTFS_PARTITION || "userdata",
       rootfsLabel: parsed.ROOTFS_LABEL || "headless-root",
       partitionLimits: {

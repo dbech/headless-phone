@@ -366,6 +366,22 @@ def _redact_rtsp_url(url: str) -> str:
     return f"{scheme_prefix}{redacted_userinfo}@{hostport}{tail}"
 
 
+def _is_yaml_printable_char(ch: str) -> bool:
+    """Return True iff `ch` is permitted in a double-quoted YAML scalar by PyYAML/YAML 1.2."""
+    cp = ord(ch)
+    return (
+        0x20 <= cp <= 0x7E
+        or 0xA0 <= cp <= 0xD7FF
+        or 0xE000 <= cp <= 0xFFFD
+        or 0x10000 <= cp <= 0x10FFFF
+    )
+
+
+def _has_invalid_rtsp_url_char(url: str) -> bool:
+    """Reject whitespace, quotes/backslashes, DEL (0x7F), C0/C1 controls, and YAML-forbidden chars."""
+    return any(ch.isspace() or ch in "\"'\\" or not _is_yaml_printable_char(ch) for ch in url)
+
+
 def _validate_onnx_options(
     detector: str,
     onnx_model_path: str | None,
@@ -377,8 +393,12 @@ def _validate_onnx_options(
     if onnx_model_path is not None:
         if detector != "onnx":
             raise ValueError("--onnx-model-path can only be used with --detector onnx")
+        if any(not _is_yaml_printable_char(ch) for ch in onnx_model_path):
+            raise ValueError(f"invalid --onnx-model-path {onnx_model_path!r}")
         candidate = onnx_model_path.strip()
-        if not candidate or any(ch.isspace() or ch in "\"'\\#" or ord(ch) < 32 for ch in candidate):
+        if not candidate or any(
+            ch.isspace() or ch in "\"'\\#" or not _is_yaml_printable_char(ch) for ch in candidate
+        ):
             raise ValueError(f"invalid --onnx-model-path {onnx_model_path!r}")
         path_clean = candidate
 
@@ -410,6 +430,10 @@ def resolve_rtsp_cameras(
     resolved: list[tuple[str, str]] = []
     seen_names: set[str] = set(reserved_names or ())
     for raw in raw_items:
+        if any(not _is_yaml_printable_char(ch) for ch in raw):
+            raise ValueError(
+                f"invalid --rtsp-camera {_redact_rtsp_url(raw)!r} (contains non-printable control character)"
+            )
         item = raw.strip()
         if "=" not in item:
             raise ValueError(
@@ -427,7 +451,7 @@ def resolve_rtsp_cameras(
         if name in seen_names:
             raise ValueError(f"duplicate Frigate camera name {name!r} in --rtsp-camera")
         safe_url = _redact_rtsp_url(url)
-        if not url or any(ch.isspace() or ch in "\"'\\" or ord(ch) < 32 for ch in url):
+        if not url or _has_invalid_rtsp_url_char(url):
             raise ValueError(f"invalid RTSP URL {safe_url!r} for camera {name!r}")
         try:
             parsed = urlsplit(url)
@@ -487,7 +511,7 @@ def render_config_yml(
             if name in cam_names or name in seen_ext:
                 raise ValueError(f"duplicate Frigate camera name {name!r}")
             safe_url = _redact_rtsp_url(url)
-            if not url or any(ch.isspace() or ch in "\"'\\" or ord(ch) < 32 for ch in url):
+            if not url or _has_invalid_rtsp_url_char(url):
                 raise ValueError(f"invalid RTSP URL {safe_url!r} for camera {name!r}")
             seen_ext.add(name)
 

@@ -47,6 +47,7 @@ except ImportError:  # Non-POSIX hosts running unit tests
 DEFAULT_DEVICE = pathlib.Path("/dev/lwis-flash-lm3644")
 DEFAULT_LEDS_SYSFS = pathlib.Path("/sys/class/leds")
 DEFAULT_PIDFILE = pathlib.Path("/run/headless-torch.pid")
+DEFAULT_WATCHDOG_LOCK_DIR = pathlib.Path("/run")
 
 # Google LWIS ioctl ABI (#pragma pack(4) in lwis_commands.h)
 LWIS_CMD_PACKET = 0xC0104C64
@@ -444,8 +445,8 @@ def _is_sysfs_path(path: pathlib.Path) -> bool:
     return os.name == "posix" and len(path.parts) >= 2 and path.parts[0] == "/" and path.parts[1] == "sys"
 
 
-def _watchdog_lock_path(led_dir: pathlib.Path, pidfile: pathlib.Path | None = None) -> pathlib.Path:
-    """Resolve a canonical per-LED lock file serializing watchdog cleanup with off/replacement holders."""
+def _watchdog_lock_path(led_dir: pathlib.Path) -> pathlib.Path:
+    """Resolve a canonical per-LED lock file from the resolved LED and one fixed runtime directory."""
     try:
         resolved = led_dir.resolve()
     except OSError:
@@ -454,13 +455,8 @@ def _watchdog_lock_path(led_dir: pathlib.Path, pidfile: pathlib.Path | None = No
     fname = f".headless-torch-wd-{digest}.lock"
     if not _is_sysfs_path(resolved):
         return resolved.parent / fname
-    candidates: list[pathlib.Path] = []
-    if pidfile is not None:
-        candidates.append(pidfile.parent)
-    candidates.append(DEFAULT_PIDFILE.parent)
-    for cand in candidates:
-        if cand.is_dir() and os.access(cand, os.W_OK | os.X_OK):
-            return cand / fname
+    if DEFAULT_WATCHDOG_LOCK_DIR.is_dir() and os.access(DEFAULT_WATCHDOG_LOCK_DIR, os.W_OK | os.X_OK):
+        return DEFAULT_WATCHDOG_LOCK_DIR / fname
     return pathlib.Path(tempfile.gettempdir()) / fname
 
 
@@ -878,14 +874,13 @@ class SysfsFlash:
         led_dir: pathlib.Path,
         *,
         watchdog_duration: float = 0.0,
-        pidfile: pathlib.Path | None = None,
     ) -> None:
         self.led_dir = led_dir
         self.device = led_dir
         self.max_brightness = _read_sysfs_int(led_dir / "max_brightness") or 255
         self._active = False
         self._watchdog_duration = watchdog_duration
-        self.watchdog_lock_path = _watchdog_lock_path(led_dir, pidfile=pidfile)
+        self.watchdog_lock_path = _watchdog_lock_path(led_dir)
         self._watchdog: SysfsTorchWatchdog | None = None
 
     def __enter__(self) -> "SysfsFlash":
@@ -977,19 +972,17 @@ class SysfsFlash:
 
 def _open_flash_backend(args: argparse.Namespace) -> LWISFlash | SysfsFlash:
     """Select TI LM3644 LWIS backend or Linux LED class sysfs backend."""
-    raw_pidfile = getattr(args, "pidfile", None)
-    pidfile = pathlib.Path(raw_pidfile) if raw_pidfile else None
     if args.device:
         dev = pathlib.Path(args.device)
         if dev.is_dir() and (dev / "brightness").exists():
-            return SysfsFlash(dev, pidfile=pidfile)
+            return SysfsFlash(dev)
         return LWISFlash(dev)
     if DEFAULT_DEVICE.exists():
         return LWISFlash(DEFAULT_DEVICE)
     leds_sysfs = pathlib.Path(getattr(args, "leds_sysfs", DEFAULT_LEDS_SYSFS))
     sysfs_led = find_sysfs_flash_led(leds_sysfs)
     if sysfs_led is not None:
-        return SysfsFlash(sysfs_led, pidfile=pidfile)
+        return SysfsFlash(sysfs_led)
     return LWISFlash(DEFAULT_DEVICE)
 
 

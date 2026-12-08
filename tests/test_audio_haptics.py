@@ -641,6 +641,89 @@ class TestHeadlessAudio(unittest.TestCase):
                 self.assertEqual(restored["cset"]["MultiMedia3 Mixer TX_CODEC_DMA_TX_3"], "0,0")
                 self.assertEqual(restored["sset"]["ADC1_MIXER"], "off")
 
+            # 4. SIGTERM arriving DURING mixer restoration (at the first restore after playback)
+            # must be deferred until every control finishes restoring while holding the card lock.
+            rdir = td_path / "sigterm_restore"
+            rbin = rdir / "bin"
+            rbin.mkdir(parents=True)
+            rstate = rdir / "mixer_state.json"
+            rflag = rdir / "in_first_restore"
+            rstate.write_text(
+                json.dumps(
+                    {
+                        "RX_HPH_PWR_MODE": "0",
+                        "HPHL Switch": "off",
+                        "HPHR Switch": "off",
+                        "RX_CODEC_DMA_RX_0 Audio Mixer MultiMedia1": "0,0",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            ramixer = rbin / "amixer"
+            ramixer.write_text(
+                f"#!{sys.executable}\n"
+                "import json, pathlib, sys, time\n"
+                f"state_p = pathlib.Path({str(rstate)!r})\n"
+                f"flag_p = pathlib.Path({str(rflag)!r})\n"
+                "st = json.loads(state_p.read_text())\n"
+                "op = sys.argv[3]\n"
+                "cname = sys.argv[4].removeprefix('name=')\n"
+                "if op == 'cget' and cname in st:\n"
+                "    print(f\"numid=1,name='{cname}'\\n  : values={st[cname]}\")\n"
+                "    sys.exit(0)\n"
+                "if op == 'cset' and cname in st:\n"
+                "    val = sys.argv[5]\n"
+                "    if cname == 'RX_CODEC_DMA_RX_0 Audio Mixer MultiMedia1' and val == '0,0' and not flag_p.exists():\n"
+                "        flag_p.write_text('1')\n"
+                "        time.sleep(0.25)\n"
+                "    st[cname] = val\n"
+                "    state_p.write_text(json.dumps(st))\n"
+                "    sys.exit(0)\n"
+                "sys.exit(1)\n",
+                encoding="utf-8",
+            )
+            ramixer.chmod(0o755)
+            raplay = rbin / "aplay"
+            raplay.write_text(f"#!{sys.executable}\nimport sys\nsys.exit(0)\n", encoding="utf-8")
+            raplay.chmod(0o755)
+
+            renv = dict(os.environ)
+            renv["PATH"] = f"{rbin}:{renv.get('PATH', '')}"
+            renv["HEADLESS_AUDIO_LOCK_DIR"] = str(lock_dir)
+            rproc = subprocess.Popen(
+                [
+                    sys.executable,
+                    str(AUDIO_PATH),
+                    "--card",
+                    "0",
+                    "--backend",
+                    "qcom-audioreach",
+                    "play",
+                    str(wav),
+                ],
+                env=renv,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                rdl = time.monotonic() + 3.0
+                while time.monotonic() < rdl and not rflag.exists():
+                    time.sleep(0.01)
+                self.assertTrue(rflag.exists(), "amixer stub never entered first restore")
+                rproc.send_signal(signal.SIGTERM)
+                rproc.communicate(timeout=5.0)
+            finally:
+                if rproc.poll() is None:
+                    rproc.kill()
+                    rproc.wait(timeout=2.0)
+
+            r_final = json.loads(rstate.read_text(encoding="utf-8"))
+            self.assertEqual(r_final["RX_CODEC_DMA_RX_0 Audio Mixer MultiMedia1"], "0,0")
+            self.assertEqual(r_final["HPHL Switch"], "off")
+            self.assertEqual(r_final["HPHR Switch"], "off")
+            self.assertEqual(r_final["RX_HPH_PWR_MODE"], "0")
+
 
 class TestHeadlessHaptics(unittest.TestCase):
     def test_gain_and_pattern_parsing(self) -> None:

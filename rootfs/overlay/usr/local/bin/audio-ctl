@@ -446,6 +446,31 @@ def _sigterm_as_interrupt() -> Iterator[None]:
         signal.signal(signal.SIGTERM, prev)
 
 
+@contextlib.contextmanager
+def _defer_termination_signals() -> Iterator[None]:
+    """Defer SIGTERM/SIGINT while tearing down mixer routes so every control finishes restoring."""
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+
+    received: list[int] = []
+
+    def _record(signum: int, _frame) -> None:
+        if not received:
+            received.append(signum)
+
+    prev_handlers: list[tuple[int, object]] = []
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        prev_handlers.append((sig, signal.signal(sig, _record)))
+    try:
+        yield
+    finally:
+        for sig, prev in prev_handlers:
+            signal.signal(sig, prev)
+    if received:
+        raise KeyboardInterrupt()
+
+
 def _parse_amixer_cget_value(stdout: str) -> str | None:
     m = _CGET_VALUES_RE.search(stdout)
     return m.group(1).strip() if m else None
@@ -739,10 +764,11 @@ def play_audio_file(
                 if rc_ff != 0 or p_ap.returncode != 0:
                     raise RuntimeError(f"audio playback pipeline failed (ffmpeg={rc_ff}, aplay={p_ap.returncode})")
         finally:
-            if backend == "qcom-audioreach":
-                restore_mixer_controls(card, saved_ctrls)
-            else:
-                apply_mixer_controls(card, disable_ctrls, best_effort=True)
+            with _defer_termination_signals():
+                if backend == "qcom-audioreach":
+                    restore_mixer_controls(card, saved_ctrls)
+                else:
+                    apply_mixer_controls(card, disable_ctrls, best_effort=True)
 
 
 def record_audio_file(
@@ -805,10 +831,11 @@ def record_audio_file(
             if proc.returncode != 0:
                 raise RuntimeError(f"arecord failed with exit code {proc.returncode}")
         finally:
-            if backend == "qcom-audioreach":
-                restore_mixer_controls(card, saved_ctrls)
-            else:
-                apply_mixer_controls(card, disable_ctrls, best_effort=True)
+            with _defer_termination_signals():
+                if backend == "qcom-audioreach":
+                    restore_mixer_controls(card, saved_ctrls)
+                else:
+                    apply_mixer_controls(card, disable_ctrls, best_effort=True)
 
 
 def run_loopback_test(
@@ -883,20 +910,21 @@ def run_loopback_test(
                 if play_rc != 0 or rec_rc != 0:
                     raise RuntimeError(f"loopback failed (aplay={play_rc}, arecord={rec_rc})")
             finally:
-                if rec is not None and rec.poll() is None:
-                    try:
-                        rec.terminate()
-                        rec.wait(timeout=2)
-                    except Exception:
+                with _defer_termination_signals():
+                    if rec is not None and rec.poll() is None:
                         try:
-                            rec.kill()
+                            rec.terminate()
                             rec.wait(timeout=2)
                         except Exception:
-                            pass
-                if backend == "qcom-audioreach":
-                    restore_mixer_controls(card, saved_ctrls)
-                else:
-                    apply_mixer_controls(card, disable_ctrls, best_effort=True)
+                            try:
+                                rec.kill()
+                                rec.wait(timeout=2)
+                            except Exception:
+                                pass
+                    if backend == "qcom-audioreach":
+                        restore_mixer_controls(card, saved_ctrls)
+                    else:
+                        apply_mixer_controls(card, disable_ctrls, best_effort=True)
         return analyze_wav_tone(cap_wav, target_hz=freq_hz)
 
 

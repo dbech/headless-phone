@@ -50,9 +50,70 @@ DTC_MINIMAL_FDT = bytes.fromhex(
     "0000000200000009"
 )
 
+# Real 376-byte pdx223 base FDT compiled by `dtc -@` with /__symbols__/{firmware,arch_timer,tlmm}.
+DTC_PDX223_BASE_FDT = bytes.fromhex(
+    "d00dfeed00000178000000380000014c00000028000000110000001000000000"
+    "0000002c00000114000000000000000000000000000000000000000100000000"
+    "000000030000001800000000736f6e792c7064783232330071636f6d2c736d38"
+    "34353000000000016669726d776172650000000000000003000000040000000b"
+    "00000001000000020000000174696d657200000000000003000000040000000b"
+    "000000020000000200000001736f6340300000000000000170696e6374726c40"
+    "663130303030300000000003000000040000000b000000030000000200000002"
+    "000000015f5f73796d626f6c735f5f00000000030000000a000000132f666972"
+    "6d7761726500000000000003000000070000001c2f74696d6572000000000003"
+    "00000017000000272f736f6340302f70696e6374726c40663130303030300000"
+    "000000020000000200000009636f6d70617469626c65007068616e646c650066"
+    "69726d7761726500617263685f74696d657200746c6d6d00"
+)
+
+# Real 279-byte pdx223 overlay FDT compiled by `dtc -@` targeting &tlmm via /__fixups__.
+DTC_PDX223_OVERLAY_FDT = bytes.fromhex(
+    "d00dfeed0000011700000038000000ec00000028000000110000001000000000"
+    "0000002b000000b4000000000000000000000000000000000000000100000000"
+    "000000030000001800000000736f6e792c7064783232330071636f6d2c736d38"
+    "3435300000000001667261676d656e744030000000000003000000040000000b"
+    "ffffffff000000015f5f6f7665726c61795f5f00000000030000000300000012"
+    "6f6b00000000000200000002000000015f5f6669787570735f5f000000000003"
+    "00000015000000262f667261676d656e7440303a7461726765743a3000000000"
+    "000000020000000200000009636f6d70617469626c6500746172676574006865"
+    "61646c6573732d70686f6e652d6474626f00746c6d6d00"
+)
+
+# Real 327-byte pdx223 base FDT with /__symbols__/firmware removed (ABL-unbootable).
+DTC_PDX223_NO_FIRMWARE_FDT = bytes.fromhex(
+    "d00dfeed00000147000000380000012400000028000000110000001000000000"
+    "00000023000000ec000000000000000000000000000000000000000100000000"
+    "000000030000001800000000736f6e792c7064783232330071636f6d2c736d38"
+    "34353000000000016669726d7761726500000000000000020000000174696d65"
+    "7200000000000003000000040000000b000000010000000200000001736f6340"
+    "300000000000000170696e6374726c4066313030303030000000000300000004"
+    "0000000b000000020000000200000002000000015f5f73796d626f6c735f5f00"
+    "0000000300000007000000132f74696d6572000000000003000000170000001e"
+    "2f736f6340302f70696e6374726c406631303030303000000000000200000002"
+    "00000009636f6d70617469626c65007068616e646c6500617263685f74696d65"
+    "7200746c6d6d00"
+)
+
+# Real 287-byte overlay FDT referencing nonexistent symbol &missing_node.
+DTC_PDX223_BAD_OVERLAY_FDT = bytes.fromhex(
+    "d00dfeed0000011f00000038000000ec00000028000000110000001000000000"
+    "00000033000000b4000000000000000000000000000000000000000100000000"
+    "000000030000001800000000736f6e792c7064783232330071636f6d2c736d38"
+    "3435300000000001667261676d656e744030000000000003000000040000000b"
+    "ffffffff000000015f5f6f7665726c61795f5f00000000030000000400000012"
+    "626164000000000200000002000000015f5f6669787570735f5f000000000003"
+    "00000015000000262f667261676d656e7440303a7461726765743a3000000000"
+    "000000020000000200000009636f6d70617469626c6500746172676574006865"
+    "61646c6573732d70686f6e652d6474626f006d697373696e675f6e6f646500"
+)
+
 
 def _make_valid_fdt() -> bytes:
-    return DTC_MINIMAL_FDT
+    return DTC_PDX223_BASE_FDT
+
+
+def _make_valid_overlay_fdt() -> bytes:
+    return DTC_PDX223_OVERLAY_FDT
 
 
 def _make_minimal_vendor_boot_v4(path: Path, *, dtb: bytes | None = None) -> None:
@@ -186,7 +247,7 @@ class TestAvbFooter(unittest.TestCase):
 
 
 def _make_minimal_dtbo(path: Path, *, entry_count: int = 1, payload: bytes | None = None) -> None:
-    blob = _make_valid_fdt() if payload is None else payload
+    blob = _make_valid_overlay_fdt() if payload is None else payload
     entries_off = 32
     entry_sz = 32
     payload_start = entries_off + entry_count * entry_sz
@@ -771,6 +832,78 @@ class TestFastbootProductsAllowlist(unittest.TestCase):
                 mod._is_valid_fdt_blob(io.BytesIO(unterm_name_fdt), 0, len(unterm_name_fdt), len(unterm_name_fdt)),
                 msg=f"{label} accepted unterminated property name",
             )
+
+    def test_pdx223_required_dtb_symbols_and_overlay_merge_enforced_in_cli(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            part_sz = 131072
+            for case_name, vb_dtb, dtbo_ovl, err_pat in (
+                ("missing-firmware-symbol", DTC_PDX223_NO_FIRMWARE_FDT, DTC_PDX223_OVERLAY_FDT, "missing required /__symbols__/firmware"),
+                ("unmergeable-overlay-fixup", DTC_PDX223_BASE_FDT, DTC_PDX223_BAD_OVERLAY_FDT, "unresolved /__fixups__ symbol 'missing_node'"),
+            ):
+                bdir = Path(td) / case_name
+                bdir.mkdir()
+                boot = bdir / "boot.img"
+                vboot = bdir / "vendor_boot.img"
+                dtbo = bdir / "dtbo.img"
+                _make_minimal_boot_v4(boot)
+                _make_minimal_vendor_boot_v4(vboot, dtb=vb_dtb)
+                _make_minimal_dtbo(dtbo, entry_count=1, payload=dtbo_ovl)
+                avb_footer.add_hash_footer(image_path=boot, partition_name="boot", partition_size=part_sz)
+                avb_footer.add_hash_footer(image_path=vboot, partition_name="vendor_boot", partition_size=part_sz)
+                avb_footer.add_hash_footer(image_path=dtbo, partition_name="dtbo", partition_size=part_sz)
+                manifest = {
+                    "schema_version": 1,
+                    "device": "pdx223",
+                    "fastboot_products": ["pdx223", "XQ-CT72"],
+                    "boot_header_version": 4,
+                    "avb_hash_footer": True,
+                    "images": [
+                        {"partition": "boot", "file": "boot.img", "size": boot.stat().st_size},
+                        {"partition": "vendor_boot", "file": "vendor_boot.img", "size": vboot.stat().st_size},
+                        {"partition": "dtbo", "file": "dtbo.img", "size": dtbo.stat().st_size},
+                    ],
+                }
+                (bdir / "boot-manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+                # CLI dry-run MUST reject before flashing
+                with self.assertRaisesRegex(SystemExit, err_pat):
+                    flash.main(["--boot-dir", str(bdir), "--slot", "a", "--dry-run"])
+
+                # Live fastboot preflight MUST also reject before any fastboot write
+                plan, meta = flash.resolve_boot_plan(bdir)
+                targets = [(f"{p}_a", fp) for p, fp in plan]
+                fake_getvar = subprocess.CompletedProcess(
+                    ["fastboot"],
+                    0,
+                    "",
+                    "\n".join(
+                        [
+                            "(bootloader) product:XQ-CT72",
+                            "(bootloader) unlocked:yes",
+                            "(bootloader) slot-count:2",
+                            "(bootloader) current-slot:a",
+                            "(bootloader) has-slot:boot:yes",
+                            "(bootloader) has-slot:vendor_boot:yes",
+                            "(bootloader) has-slot:dtbo:yes",
+                            f"(bootloader) partition-size:boot_a:{hex(part_sz)}",
+                            f"(bootloader) partition-size:vendor_boot_a:{hex(part_sz)}",
+                            f"(bootloader) partition-size:dtbo_a:{hex(part_sz)}",
+                        ]
+                    ),
+                )
+                with mock.patch("flash.subprocess.run", return_value=fake_getvar):
+                    with self.assertRaisesRegex(SystemExit, err_pat):
+                        flash.preflight_fastboot_device(
+                            fastboot="fastboot",
+                            serial="QV7701SECG",
+                            expected_device=meta["device"],
+                            allowed_products=meta["fastboot_products"],
+                            slot="a",
+                            ram_boot=False,
+                            flash_targets=targets,
+                            planned_boot_parts={"boot", "vendor_boot", "dtbo"},
+                            require_avb_footer=True,
+                        )
 
 
 class TestHwStatusEnodataResilience(unittest.TestCase):

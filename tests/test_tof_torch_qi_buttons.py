@@ -560,7 +560,8 @@ class TestTorch(unittest.TestCase):
                     saw_nonzero = False
                     wait_deadline = time.monotonic() + 3.0
                     while time.monotonic() < wait_deadline:
-                        if bright.read_text(encoding="utf-8").strip() != "0":
+                        sample = bright.read_text(encoding="utf-8").strip()
+                        if sample and sample != "0":
                             saw_nonzero = True
                         if bproc.poll() is not None:
                             break
@@ -668,7 +669,8 @@ class TestTorch(unittest.TestCase):
                         saw_relight = False
                         dl3 = time.monotonic() + 3.0
                         while time.monotonic() < dl3:
-                            if bright.read_text(encoding="utf-8").strip() != "0":
+                            sample = bright.read_text(encoding="utf-8").strip()
+                            if sample and sample != "0":
                                 saw_relight = True
                             if off_proc.poll() is not None:
                                 break
@@ -690,6 +692,88 @@ class TestTorch(unittest.TestCase):
                     if bproc2.poll() is None:
                         bproc2.kill()
                         bproc2.wait(timeout=2.0)
+                    for pipe in (bproc2.stdout, bproc2.stderr):
+                        if pipe is not None:
+                            pipe.close()
+
+                # 8. Watchdog lock path must depend solely on the resolved LED and one fixed runtime
+                # directory (never --pidfile), so `off` with a different pidfile still serializes
+                # behind an active watchdog on the same LED.
+                self.assertEqual(
+                    torch._watchdog_lock_path(pathlib.Path("/sys/class/leds/white:flash")),
+                    torch._watchdog_lock_path(pathlib.Path("/sys/class/leds/white:flash/")),
+                )
+                pid_dir_a = pathlib.Path(td) / "pid_a"
+                pid_dir_b = pathlib.Path(td) / "pid_b"
+                pid_dir_a.mkdir()
+                pid_dir_b.mkdir()
+                bright.write_text("0\n", encoding="utf-8")
+                bproc3 = subprocess.Popen(
+                    [
+                        sys.executable,
+                        str(BIN_DIR / "flashlight"),
+                        "--device",
+                        str(white),
+                        "--pidfile",
+                        str(pid_dir_a / "custom.pid"),
+                        "blink",
+                        "--count",
+                        "2",
+                        "--on-ms",
+                        "120",
+                        "--off-ms",
+                        "120",
+                        "--brightness",
+                        "20",
+                    ],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+                try:
+                    dl_lit = time.monotonic() + 3.0
+                    while time.monotonic() < dl_lit:
+                        if bright.read_text(encoding="utf-8").strip() == "51":
+                            break
+                        time.sleep(0.005)
+                    self.assertEqual(bright.read_text(encoding="utf-8").strip(), "51")
+                    # Run `off` with a DIFFERENT --pidfile while bproc3's watchdog still owns `white`:
+                    # `off` must wait until bproc3's watchdog finishes instead of succeeding early.
+                    off_diff_pid = subprocess.Popen(
+                        [
+                            sys.executable,
+                            str(BIN_DIR / "flashlight"),
+                            "--device",
+                            str(white),
+                            "--pidfile",
+                            str(pid_dir_b / "default.pid"),
+                            "off",
+                        ],
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                    )
+                    try:
+                        time.sleep(0.08)
+                        self.assertIsNone(
+                            off_diff_pid.poll(),
+                            "flashlight off with a different --pidfile returned while blink watchdog was still active",
+                        )
+                        off_o, off_e = off_diff_pid.communicate(timeout=4.0)
+                        bproc3.wait(timeout=4.0)
+                        self.assertEqual(off_diff_pid.returncode, 0, msg=f"{off_o!r} {off_e!r}")
+                        self.assertEqual(bright.read_text(encoding="utf-8").strip(), "0")
+                    finally:
+                        if off_diff_pid.poll() is None:
+                            off_diff_pid.kill()
+                            off_diff_pid.wait(timeout=2.0)
+                finally:
+                    if bproc3.poll() is None:
+                        bproc3.kill()
+                        bproc3.wait(timeout=2.0)
+                    for pipe in (bproc3.stdout, bproc3.stderr):
+                        if pipe is not None:
+                            pipe.close()
 
 
 class TestWirelessPower(unittest.TestCase):
