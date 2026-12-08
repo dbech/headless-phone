@@ -566,6 +566,15 @@ class SysfsTorchWatchdog:
         if self._pid is not None or not hasattr(os, "fork"):
             return
         wd_lock_fd = _acquire_watchdog_lock(self._lock_path, timeout_s=self._lock_timeout_s)
+        if wd_lock_fd is not None:
+            try:
+                holder_pid = os.getpid()
+                holder_start = _read_proc_starttime(holder_pid) or ""
+                os.ftruncate(wd_lock_fd, 0)
+                os.lseek(wd_lock_fd, 0, os.SEEK_SET)
+                _write_all_fd(wd_lock_fd, f"{holder_pid} {holder_start}\n".encode("utf-8"))
+            except OSError:
+                pass
         try:
             cmd_r, cmd_w = os.pipe()
             try:
@@ -760,6 +769,10 @@ class SysfsTorchWatchdog:
                         except OSError:
                             pass
                     if wd_lock_fd is not None:
+                        try:
+                            os.ftruncate(wd_lock_fd, 0)
+                        except OSError:
+                            pass
                         try:
                             if fcntl is not None:
                                 fcntl.flock(wd_lock_fd, fcntl.LOCK_UN)
@@ -1157,6 +1170,30 @@ def _stop_existing_holder(pidfile: pathlib.Path) -> bool:
         return _stop_existing_holder_unlocked(pidfile)
 
 
+def _stop_existing_led_holder(lock_path: pathlib.Path, *, timeout_s: float = 2.0) -> bool:
+    """Stop any verified running torch holder recorded in the per-LED watchdog lock file."""
+    entry = _read_pidfile_entry(lock_path)
+    if entry is None:
+        return False
+    pid, start = entry
+    if not _is_torch_holder_process(pid, start):
+        return False
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return False
+    deadline = time.monotonic() + max(0.0, timeout_s)
+    while time.monotonic() < deadline:
+        if not _is_torch_holder_process(pid, start):
+            return True
+        time.sleep(0.05)
+    if not _is_torch_holder_process(pid, start):
+        return True
+    raise TimeoutError(
+        f"timed out waiting for existing LED torch holder (pid={pid}) to exit ({lock_path})"
+    )
+
+
 def _resolve_led_levels(args: argparse.Namespace) -> tuple[int, int]:
     if args.led1 is not None or args.led2 is not None:
         return (args.led1 or 0, args.led2 or 0)
@@ -1302,6 +1339,7 @@ def cmd_on(args: argparse.Namespace) -> int:
                     regs = flash.read_regs([LM3644_REG_DEVICE_ID])
                     flash.chip_id = regs[LM3644_REG_DEVICE_ID] & 0x07
                 if isinstance(flash, SysfsFlash):
+                    _stop_existing_led_holder(flash.watchdog_lock_path)
                     flash.start_watchdog(duration=args.duration)
                 state = flash.set_torch(led1_pct, led2_pct)
                 _write_pidfile_entry(pidfile, my_pid)
@@ -1360,6 +1398,8 @@ def cmd_off(args: argparse.Namespace) -> int:
         stopped = _stop_existing_holder_unlocked(pidfile)
         with _open_flash_backend(args) as flash:
             if isinstance(flash, SysfsFlash):
+                if _stop_existing_led_holder(flash.watchdog_lock_path):
+                    stopped = True
                 with _watchdog_cleanup_lock(flash.watchdog_lock_path):
                     flash.device_enable()
                     flash.set_off()
@@ -1414,6 +1454,7 @@ def cmd_blink(args: argparse.Namespace) -> int:
                     regs = flash.read_regs([LM3644_REG_DEVICE_ID])
                     flash.chip_id = regs[LM3644_REG_DEVICE_ID] & 0x07
                 if isinstance(flash, SysfsFlash):
+                    _stop_existing_led_holder(flash.watchdog_lock_path)
                     blink_duration = (args.count * args.on_ms + max(0, args.count - 1) * args.off_ms) / 1000.0
                     flash.start_watchdog(duration=blink_duration)
                 _write_pidfile_entry(pidfile, my_pid)

@@ -330,6 +330,38 @@ DTC_PDX223_BAD_OVERLAY_FDT = bytes.fromhex(
     "61646c6573732d70686f6e652d6474626f006d697373696e675f6e6f646500"
 )
 
+# Real 360-byte pdx223 base FDT with phandle deleted from /soc@0/pinctrl@f100000 (fdtoverlay FDT_ERR_NOTFOUND).
+DTC_PDX223_TLMM_NO_PHANDLE_FDT = bytes.fromhex(
+    "d00dfeed00000168000000380000013c00000028000000110000001000000000"
+    "0000002c00000104000000000000000000000000000000000000000100000000"
+    "000000030000001800000000736f6e792c7064783232330071636f6d2c736d38"
+    "34353000000000016669726d776172650000000000000003000000040000000b"
+    "00000001000000020000000174696d657200000000000003000000040000000b"
+    "000000020000000200000001736f6340300000000000000170696e6374726c40"
+    "66313030303030000000000200000002000000015f5f73796d626f6c735f5f00"
+    "000000030000000a000000132f6669726d776172650000000000000300000007"
+    "0000001c2f74696d657200000000000300000017000000272f736f6340302f70"
+    "696e6374726c40663130303030300000000000020000000200000009636f6d70"
+    "617469626c65007068616e646c65006669726d7761726500617263685f74696d"
+    "657200746c6d6d00"
+)
+
+# Real 356-byte overlay FDT with /__symbols__/dangling = "/fragment@999/__overlay__/absent" (fdtoverlay FDT_ERR_BADOVERLAY).
+DTC_PDX223_BAD_OVL_SYM_FDT = bytes.fromhex(
+    "d00dfeed00000164000000380000013000000028000000110000001000000000"
+    "00000034000000f8000000000000000000000000000000000000000100000000"
+    "000000030000001800000000736f6e792c7064783232330071636f6d2c736d38"
+    "3435300000000001667261676d656e744030000000000003000000040000000b"
+    "ffffffff000000015f5f6f7665726c61795f5f00000000030000000300000012"
+    "6f6b00000000000200000002000000015f5f6669787570735f5f000000000003"
+    "00000015000000262f667261676d656e7440303a7461726765743a3000000000"
+    "00000002000000015f5f73796d626f6c735f5f0000000003000000210000002b"
+    "2f667261676d656e74403939392f5f5f6f7665726c61795f5f2f616273656e74"
+    "00000000000000020000000200000009636f6d70617469626c65007461726765"
+    "7400686561646c6573732d70686f6e652d6474626f00746c6d6d0064616e676c"
+    "696e6700"
+)
+
 
 def _make_valid_fdt() -> bytes:
     return DTC_MINIMAL_FDT
@@ -6387,6 +6419,18 @@ class TestHeadlessUpdateSystemOverlay(unittest.TestCase):
                     build_vendor_boot(cmdline="bootconfig headless.root_part=userdata", dtb_payload=DTC_PDX223_BASE_FDT, kver="7.3.8-headless"),
                     build_dtbo(entry_count=1, payload=DTC_PDX223_BAD_OVERLAY_FDT),
                     "unresolved /__fixups__ symbol 'missing_node'",
+                ),
+                (
+                    "tlmm-missing-phandle",
+                    build_vendor_boot(cmdline="bootconfig headless.root_part=userdata", dtb_payload=DTC_PDX223_TLMM_NO_PHANDLE_FDT, kver="7.3.8-headless"),
+                    build_dtbo(entry_count=1, payload=DTC_PDX223_OVERLAY_FDT),
+                    "has no phandle",
+                ),
+                (
+                    "dangling-overlay-symbol",
+                    build_vendor_boot(cmdline="bootconfig headless.root_part=userdata", dtb_payload=DTC_PDX223_BASE_FDT, kver="7.3.8-headless"),
+                    build_dtbo(entry_count=1, payload=DTC_PDX223_BAD_OVL_SYM_FDT),
+                    "points to missing fragment '/fragment@999'",
                 ),
             ):
                 c_stage = base / f"pdx223-{case_name}"

@@ -696,9 +696,10 @@ class TestTorch(unittest.TestCase):
                         if pipe is not None:
                             pipe.close()
 
-                # 8. Watchdog lock path must depend solely on the resolved LED and one fixed runtime
-                # directory (never --pidfile), so `off` with a different pidfile still serializes
-                # behind an active watchdog on the same LED.
+                # 8. Watchdog lock and LED holder stop mechanism must depend solely on the resolved
+                # LED and one fixed runtime directory (never --pidfile):
+                #   (a) `on --duration 0 --pidfile a.pid` stopped cleanly by `off --pidfile b.pid`
+                #   (b) `off --pidfile b.pid` still waits behind a paused watchdog from `a.pid`
                 self.assertEqual(
                     torch._watchdog_lock_path(pathlib.Path("/sys/class/leds/white:flash")),
                     torch._watchdog_lock_path(pathlib.Path("/sys/class/leds/white:flash/")),
@@ -708,21 +709,17 @@ class TestTorch(unittest.TestCase):
                 pid_dir_a.mkdir()
                 pid_dir_b.mkdir()
                 bright.write_text("0\n", encoding="utf-8")
-                bproc3 = subprocess.Popen(
+                indef_proc = subprocess.Popen(
                     [
                         sys.executable,
                         str(BIN_DIR / "flashlight"),
                         "--device",
                         str(white),
                         "--pidfile",
-                        str(pid_dir_a / "custom.pid"),
-                        "blink",
-                        "--count",
-                        "2",
-                        "--on-ms",
-                        "120",
-                        "--off-ms",
-                        "120",
+                        str(pid_dir_a / "a.pid"),
+                        "on",
+                        "--duration",
+                        "0",
                         "--brightness",
                         "20",
                     ],
@@ -737,41 +734,31 @@ class TestTorch(unittest.TestCase):
                             break
                         time.sleep(0.005)
                     self.assertEqual(bright.read_text(encoding="utf-8").strip(), "51")
-                    # Run `off` with a DIFFERENT --pidfile while bproc3's watchdog still owns `white`:
-                    # `off` must wait until bproc3's watchdog finishes instead of succeeding early.
-                    off_diff_pid = subprocess.Popen(
+                    off_res = subprocess.run(
                         [
                             sys.executable,
                             str(BIN_DIR / "flashlight"),
                             "--device",
                             str(white),
                             "--pidfile",
-                            str(pid_dir_b / "default.pid"),
+                            str(pid_dir_b / "b.pid"),
+                            "--json",
                             "off",
                         ],
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.PIPE,
+                        capture_output=True,
                         text=True,
+                        timeout=4.0,
+                        check=False,
                     )
-                    try:
-                        time.sleep(0.08)
-                        self.assertIsNone(
-                            off_diff_pid.poll(),
-                            "flashlight off with a different --pidfile returned while blink watchdog was still active",
-                        )
-                        off_o, off_e = off_diff_pid.communicate(timeout=4.0)
-                        bproc3.wait(timeout=4.0)
-                        self.assertEqual(off_diff_pid.returncode, 0, msg=f"{off_o!r} {off_e!r}")
-                        self.assertEqual(bright.read_text(encoding="utf-8").strip(), "0")
-                    finally:
-                        if off_diff_pid.poll() is None:
-                            off_diff_pid.kill()
-                            off_diff_pid.wait(timeout=2.0)
+                    self.assertEqual(off_res.returncode, 0, msg=f"{off_res.stdout!r} {off_res.stderr!r}")
+                    self.assertTrue(json.loads(off_res.stdout.strip())["stopped_holder"])
+                    indef_proc.wait(timeout=3.0)
+                    self.assertEqual(bright.read_text(encoding="utf-8").strip(), "0")
                 finally:
-                    if bproc3.poll() is None:
-                        bproc3.kill()
-                        bproc3.wait(timeout=2.0)
-                    for pipe in (bproc3.stdout, bproc3.stderr):
+                    if indef_proc.poll() is None:
+                        indef_proc.kill()
+                        indef_proc.wait(timeout=2.0)
+                    for pipe in (indef_proc.stdout, indef_proc.stderr):
                         if pipe is not None:
                             pipe.close()
 

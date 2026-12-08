@@ -641,8 +641,9 @@ class TestHeadlessAudio(unittest.TestCase):
                 self.assertEqual(restored["cset"]["MultiMedia3 Mixer TX_CODEC_DMA_TX_3"], "0,0")
                 self.assertEqual(restored["sset"]["ADC1_MIXER"], "off")
 
-            # 4. SIGTERM arriving DURING mixer restoration (at the first restore after playback)
-            # must be deferred until every control finishes restoring while holding the card lock.
+            # 4. Process-group SIGTERM arriving DURING mixer restoration (at the first restore
+            # after playback) must be blocked across child `amixer` restores and only delivered
+            # after every control is restored and the card lock is released.
             rdir = td_path / "sigterm_restore"
             rbin = rdir / "bin"
             rbin.mkdir(parents=True)
@@ -702,6 +703,7 @@ class TestHeadlessAudio(unittest.TestCase):
                     str(wav),
                 ],
                 env=renv,
+                start_new_session=True,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
@@ -711,7 +713,7 @@ class TestHeadlessAudio(unittest.TestCase):
                 while time.monotonic() < rdl and not rflag.exists():
                     time.sleep(0.01)
                 self.assertTrue(rflag.exists(), "amixer stub never entered first restore")
-                rproc.send_signal(signal.SIGTERM)
+                os.killpg(rproc.pid, signal.SIGTERM)
                 rproc.communicate(timeout=5.0)
             finally:
                 if rproc.poll() is None:

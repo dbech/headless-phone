@@ -347,8 +347,16 @@ def _validate_detector_options(detector: str, cpu_threads: int) -> tuple[str, in
 
 
 def _redact_rtsp_url(url: str) -> str:
-    """Strip userinfo credentials from a URL (including malformed URLs) before error/log output."""
-    m = re.match(r"^(\s*[A-Za-z][A-Za-z0-9+.-]*://)(.*)$", url, re.DOTALL)
+    """Strip userinfo credentials from a URL (or NAME=URL spec) before error/log output."""
+    prefix = ""
+    target = url
+    if "://" in url:
+        eq_idx = url.find("=")
+        scheme_idx = url.find("://")
+        if 0 <= eq_idx < scheme_idx:
+            prefix = url[: eq_idx + 1]
+            target = url[eq_idx + 1 :]
+    m = re.match(r"^(\s*[A-Za-z][A-Za-z0-9+.-]*://)(.*)$", target, re.DOTALL)
     if not m:
         return url
     scheme_prefix, rest = m.group(1), m.group(2)
@@ -363,7 +371,7 @@ def _redact_rtsp_url(url: str) -> str:
         return url
     userinfo, hostport = authority.rsplit("@", 1)
     redacted_userinfo = "***:***" if ":" in userinfo else "***"
-    return f"{scheme_prefix}{redacted_userinfo}@{hostport}{tail}"
+    return f"{prefix}{scheme_prefix}{redacted_userinfo}@{hostport}{tail}"
 
 
 def _is_yaml_printable_char(ch: str) -> bool:
@@ -431,9 +439,7 @@ def resolve_rtsp_cameras(
     seen_names: set[str] = set(reserved_names or ())
     for raw in raw_items:
         if any(not _is_yaml_printable_char(ch) for ch in raw):
-            raise ValueError(
-                f"invalid --rtsp-camera {_redact_rtsp_url(raw)!r} (contains non-printable control character)"
-            )
+            raise ValueError("invalid --rtsp-camera entry (contains non-printable control character)")
         item = raw.strip()
         if "=" not in item:
             raise ValueError(

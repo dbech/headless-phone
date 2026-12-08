@@ -529,12 +529,9 @@ def _verify_overlay_merges_into_base(
                 )
             target_ph = base_path_to_ph.get(target_path)
             if target_ph is None:
-                max_phandle += 1
-                if max_phandle > 0xFFFFFFFE:
-                    raise ValueError(f"{overlay_label}: phandle allocation overflow while resolving '{sym_name}'")
-                target_ph = max_phandle
-                base_phandles[target_ph] = target_path
-                base_path_to_ph[target_path] = target_ph
+                raise ValueError(
+                    f"{overlay_label}: base node '{target_path}' for /__fixups__/{sym_name} has no phandle"
+                )
 
             if len(raw_fixup) < 2 or raw_fixup[-1] != 0:
                 raise ValueError(f"{overlay_label}: malformed /__fixups__ value for symbol '{sym_name}'")
@@ -562,6 +559,7 @@ def _verify_overlay_merges_into_base(
                 struct.pack_into(">I", pbytes, off, target_ph)
 
     # Phase 4: validate every fragment node with an __overlay__ subnode (overlay_merge).
+    resolved_fragments: set[str] = set()
     for frag_name in overlay["root_children"]:
         frag_path = "/" + frag_name
         ovl_sub_path = frag_path + "/__overlay__"
@@ -590,6 +588,7 @@ def _verify_overlay_merges_into_base(
         else:
             raise ValueError(f"{overlay_label}: fragment '{frag_path}' missing both 'target' and 'target-path'")
 
+        resolved_fragments.add(frag_path)
         # Record merged child nodes so subsequent fragments targeting newly-added nodes also validate.
         sub_prefix = ovl_sub_path + "/"
         for npath in ovl_nodes:
@@ -597,6 +596,25 @@ def _verify_overlay_merges_into_base(
                 rel = npath[len(ovl_sub_path) :]
                 merged_path = rel if target_base_path == "/" else (target_base_path + rel)
                 base_nodes.add(merged_path)
+
+    # Phase 5: validate overlay /__symbols__ paths against resolved fragments (overlay_symbol_update).
+    for sym_name, sym_path in overlay["symbols"].items():
+        parts = sym_path[1:].split("/")
+        frag_name = parts[0] if parts else ""
+        frag_path = "/" + frag_name
+        if not frag_name or frag_path not in ovl_nodes:
+            raise ValueError(
+                f"{overlay_label}: /__symbols__/{sym_name} points to missing fragment '{frag_path}'"
+            )
+        if len(parts) >= 2 and parts[1] == "__overlay__":
+            if frag_path not in resolved_fragments:
+                raise ValueError(
+                    f"{overlay_label}: /__symbols__/{sym_name} points to unresolved fragment '{frag_path}'"
+                )
+            if sym_path not in ovl_nodes:
+                raise ValueError(
+                    f"{overlay_label}: /__symbols__/{sym_name} points to missing overlay node '{sym_path}'"
+                )
 
 
 def verify_dtb_and_overlays(

@@ -1063,17 +1063,11 @@ function verifyOverlayMergesIntoBase(base: IndexedFdt, overlay: IndexedFdt, over
           `${overlayLabel}: base /__symbols__/${symName} points to missing node '${targetPath}'.`
         );
       }
-      let targetPh = basePathToPh.get(targetPath);
+      const targetPh = basePathToPh.get(targetPath);
       if (targetPh === undefined) {
-        maxPhandle += 1;
-        if (maxPhandle > 0xfffffffe) {
-          throw new FastbootGuardrailError(
-            `${overlayLabel}: phandle allocation overflow while resolving '${symName}'.`
-          );
-        }
-        targetPh = maxPhandle;
-        basePhandles.set(targetPh, targetPath);
-        basePathToPh.set(targetPath, targetPh);
+        throw new FastbootGuardrailError(
+          `${overlayLabel}: base node '${targetPath}' for /__fixups__/${symName} has no phandle.`
+        );
       }
       if (rawFixup.byteLength < 2 || rawFixup[rawFixup.byteLength - 1] !== 0) {
         throw new FastbootGuardrailError(
@@ -1127,6 +1121,7 @@ function verifyOverlayMergesIntoBase(base: IndexedFdt, overlay: IndexedFdt, over
     }
   }
 
+  const resolvedFragments = new Set<string>();
   for (const fragName of overlay.rootChildren) {
     const fragPath = "/" + fragName;
     const ovlSubPath = fragPath + "/__overlay__";
@@ -1168,11 +1163,35 @@ function verifyOverlayMergesIntoBase(base: IndexedFdt, overlay: IndexedFdt, over
       );
     }
 
+    resolvedFragments.add(fragPath);
     const subPrefix = ovlSubPath + "/";
     for (const npath of overlay.nodes.keys()) {
       if (npath.startsWith(subPrefix)) {
         const rel = npath.slice(ovlSubPath.length);
         baseNodes.add(targetBasePath === "/" ? rel : targetBasePath + rel);
+      }
+    }
+  }
+
+  for (const [symName, symPath] of overlay.symbols.entries()) {
+    const parts = symPath.slice(1).split("/");
+    const fragName = parts[0] ?? "";
+    const fragPath = "/" + fragName;
+    if (!fragName || !overlay.nodes.has(fragPath)) {
+      throw new FastbootGuardrailError(
+        `${overlayLabel}: /__symbols__/${symName} points to missing fragment '${fragPath}'.`
+      );
+    }
+    if (parts.length >= 2 && parts[1] === "__overlay__") {
+      if (!resolvedFragments.has(fragPath)) {
+        throw new FastbootGuardrailError(
+          `${overlayLabel}: /__symbols__/${symName} points to unresolved fragment '${fragPath}'.`
+        );
+      }
+      if (!overlay.nodes.has(symPath)) {
+        throw new FastbootGuardrailError(
+          `${overlayLabel}: /__symbols__/${symName} points to missing overlay node '${symPath}'.`
+        );
       }
     }
   }

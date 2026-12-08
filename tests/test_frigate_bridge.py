@@ -1499,6 +1499,22 @@ class TestTpuZmqBridge(unittest.TestCase):
             with self.assertRaises(ValueError):
                 cfg_mod.render_config_yml([], rtsp_cameras=[("yard", bad_url)], detector="cpu")
 
+        # Control-character error MUST NOT echo camera credentials to stderr
+        r_ctrl_cred = subprocess.run(
+            [
+                sys.executable,
+                str(CFG_PATH),
+                "resolve-rtsp",
+                "--rtsp-camera",
+                "front=rtsp://demo:dummy-secret@camera/live\x7f",
+            ],
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(r_ctrl_cred.returncode, 0)
+        self.assertNotIn("dummy-secret", r_ctrl_cred.stderr)
+        self.assertNotIn("dummy-secret", r_ctrl_cred.stdout)
+
         ambig_int = cfg_mod.render_config_yml(
             [("true", "0.3"), ("True", "0.4")],
             detector="tpu",
