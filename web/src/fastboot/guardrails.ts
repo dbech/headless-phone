@@ -572,6 +572,7 @@ export function assertValidBootImage(
     expectedHeaderVersion: number;
     requireAvbHashFooter: boolean;
     livePartitionSize?: number;
+    expectRamdisk?: boolean;
   }
 ): void {
   if (bytes.byteLength === 0) {
@@ -616,6 +617,16 @@ export function assertValidBootImage(
       if (kind === "boot" && kernelSize <= 0) {
         throw new FastbootGuardrailError(`Invalid boot image: kernel_size is 0.`);
       }
+      if (kind === "boot" && options.expectRamdisk === true && ramdiskSize <= 0) {
+        throw new FastbootGuardrailError(
+          `Invalid boot image: ramdisk_size is 0, but this device has no init_boot partition to supply a generic ramdisk.`
+        );
+      }
+      if (kind === "boot" && options.expectRamdisk === false && ramdiskSize > 0) {
+        throw new FastbootGuardrailError(
+          `Invalid boot image: ramdisk_size is ${ramdiskSize}, but this device supplies the generic ramdisk via init_boot.`
+        );
+      }
       if (kind === "init_boot" && (kernelSize !== 0 || ramdiskSize <= 0)) {
         throw new FastbootGuardrailError(
           `Invalid init_boot image: expected kernel_size=0 and ramdisk_size>0 (got kernel_size=${kernelSize}, ramdisk_size=${ramdiskSize}).`
@@ -649,6 +660,11 @@ export function assertValidBootImage(
       }
       if (kernelSize <= 0) {
         throw new FastbootGuardrailError(`Invalid boot image: kernel_size is 0.`);
+      }
+      if (options.expectRamdisk !== false && ramdiskSize <= 0) {
+        throw new FastbootGuardrailError(
+          `Invalid boot image: Header v${headerVersion} boot image has ramdisk_size=0.`
+        );
       }
       let recDtboSize = 0;
       let dtbSize = 0;
@@ -835,6 +851,12 @@ export function assertValidBootImageSet(
     { kind: "dtbo", bytes: images.dtboImg, required: device.hasDtbo },
   ];
 
+  if (device.hasInitBoot && device.bootHeaderVersion !== 4) {
+    throw new FastbootGuardrailError(
+      `Invalid device profile '${device.codename}': init_boot requires Android boot header version 4 (got ${device.bootHeaderVersion}).`
+    );
+  }
+
   for (const item of checks) {
     if (item.required && !item.bytes) {
       throw new FastbootGuardrailError(
@@ -871,6 +893,7 @@ export function assertValidBootImageSet(
       expectedHeaderVersion: device.bootHeaderVersion,
       requireAvbHashFooter: device.avbHashFooter,
       livePartitionSize,
+      expectRamdisk: item.kind === "boot" ? !device.hasInitBoot : undefined,
     });
 
     if (livePartitionSize !== undefined && item.bytes.byteLength > livePartitionSize) {

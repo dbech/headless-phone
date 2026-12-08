@@ -1277,5 +1277,58 @@ describe("Pre-flash boot image, AVB v1.0 hash footer, live partition presence, a
         dtboImg: makeSyntheticDtboImg(),
       })
     ).toThrow(/Missing required vendor_boot\.img/);
+
+    // Header v4 boot.img with ramdisk_size=0 MUST fail closed on pdx223 (hasInitBoot=false), even with valid AVB footers!
+    const partSize = 131072;
+    const noRamdiskBoot = appendAvbHashFooter(
+      makeSyntheticBootImg({ headerVersion: 4, kernelSize: 1024, ramdiskSize: 0 }),
+      "boot",
+      partSize
+    );
+    const pdxVendor = appendAvbHashFooter(
+      makeSyntheticVendorBootImg({ headerVersion: 4 }),
+      "vendor_boot",
+      partSize
+    );
+    const pdxDtbo = appendAvbHashFooter(makeSyntheticDtboImg(), "dtbo", partSize);
+    expect(() =>
+      assertValidBootImageSet(
+        pdx223,
+        { bootImg: noRamdiskBoot, vendorBootImg: pdxVendor, dtboImg: pdxDtbo },
+        {
+          slot: "a",
+          livePartitionSizes: { boot_a: partSize, vendor_boot_a: partSize, dtbo_a: partSize },
+        }
+      )
+    ).toThrow(/ramdisk_size is 0.*no init_boot/i);
+
+    // Conversely, a device with hasInitBoot=true accepts kernel-only boot.img + init_boot.img and rejects double-ramdisk boot.img!
+    const initBootProfile: DeviceProfile = {
+      ...raven,
+      codename: "split-initboot",
+      fastbootProducts: ["split-initboot"],
+      bootHeaderVersion: 4,
+      hasInitBoot: true,
+      hasVendorBoot: true,
+      hasDtbo: false,
+      avbHashFooter: false,
+    };
+    const kernelOnlyBoot = makeSyntheticBootImg({ headerVersion: 4, kernelSize: 1024, ramdiskSize: 0 });
+    const validInitBoot = makeSyntheticBootImg({ headerVersion: 4, kernelSize: 0, ramdiskSize: 512 });
+    const validVendorBoot = makeSyntheticVendorBootImg({ headerVersion: 4 });
+    expect(() =>
+      assertValidBootImageSet(initBootProfile, {
+        bootImg: kernelOnlyBoot,
+        initBootImg: validInitBoot,
+        vendorBootImg: validVendorBoot,
+      })
+    ).not.toThrow();
+    expect(() =>
+      assertValidBootImageSet(initBootProfile, {
+        bootImg: makeSyntheticBootImg({ headerVersion: 4, kernelSize: 1024, ramdiskSize: 512 }),
+        initBootImg: validInitBoot,
+        vendorBootImg: validVendorBoot,
+      })
+    ).toThrow(/supplies the generic ramdisk via init_boot/i);
   });
 });

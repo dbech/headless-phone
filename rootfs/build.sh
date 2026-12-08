@@ -187,12 +187,21 @@ fi
 # Stage device metadata and modprobe files directly on the host so arbitrary characters
 # (e.g. apostrophes in DEVICE_NAME) are never interpolated into mmdebstrap hook shell strings.
 printf '%s\n' "${DEVICE}" > "${CONF_STAGE}/device"
+DEFAULT_HAS_VENDOR_BOOT="0"
+if (( ${BOOT_HEADER_VERSION:-4} >= 3 )); then
+  DEFAULT_HAS_VENDOR_BOOT="1"
+fi
 {
   printf 'DEVICE_CODENAME=%s\n' "${DEVICE}"
   printf 'DEVICE_NAME=%s\n' "${DEVICE_NAME:-${DEVICE}}"
   printf 'DEVICE_SOC=%s\n' "${DEVICE_SOC:-unknown}"
   printf 'KERNEL_BACKEND=%s\n' "${KERNEL_BACKEND:-unknown}"
   printf 'AVB_HASH_FOOTER=%s\n' "${AVB_HASH_FOOTER:-0}"
+  printf 'BOOT_HEADER_VERSION=%s\n' "${BOOT_HEADER_VERSION:-4}"
+  printf 'HAS_INIT_BOOT=%s\n' "${HAS_INIT_BOOT:-0}"
+  printf 'HAS_VENDOR_BOOT=%s\n' "${HAS_VENDOR_BOOT:-${DEFAULT_HAS_VENDOR_BOOT}}"
+  printf 'HAS_VENDOR_KERNEL_BOOT=%s\n' "${HAS_VENDOR_KERNEL_BOOT:-0}"
+  printf 'HAS_DTBO=%s\n' "${HAS_DTBO:-1}"
   printf 'CHARGE_LIMIT_ENABLED=%s\n' "${CHARGE_LIMIT_ENABLED:-1}"
 } > "${CONF_STAGE}/device.conf"
 {

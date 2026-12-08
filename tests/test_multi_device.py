@@ -2579,11 +2579,12 @@ class PosixMultiDeviceTests(unittest.TestCase):
                 "kbuild_out": str(td_path),
             }
 
-            # 1. Valid PREBUILT_DTBO + required symbol passes cleanly
+            # 1. Valid PREBUILT_DTBO + required symbol passes cleanly and publishes dtbo.img
             ok = subprocess.run(["bash", str(runner)], env=common_env, capture_output=True, text=True)
             self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
+            self.assertTrue((kout / "dtbo.img").is_file())
 
-            # 2. Missing required symbol MUST fail even with PREBUILT_DTBO
+            # 2. Missing required symbol MUST fail even with PREBUILT_DTBO and MUST NOT leave dtbo.img behind
             bad_sym = subprocess.run(
                 ["bash", str(runner)],
                 env={**common_env, "REQUIRED_DTB_SYMBOLS": "firmware missing_sym"},
@@ -2592,8 +2593,9 @@ class PosixMultiDeviceTests(unittest.TestCase):
             )
             self.assertNotEqual(bad_sym.returncode, 0)
             self.assertIn("missing_sym", bad_sym.stderr)
+            self.assertFalse((kout / "dtbo.img").exists())
 
-            # 3. Missing fdtoverlay MUST fail closed (not warn and continue)
+            # 3. Missing fdtoverlay MUST fail closed (not warn and continue) and publish nothing
             no_ovl_bin = td_path / "bin_no_fdtoverlay"
             no_ovl_bin.mkdir()
             for tool in ("bash", "cp", "rm", "mkdir", "mktemp", "basename", "python3", "fdtget"):
@@ -2608,8 +2610,10 @@ class PosixMultiDeviceTests(unittest.TestCase):
             )
             self.assertNotEqual(no_fdto.returncode, 0)
             self.assertIn("fdtoverlay (device-tree-compiler) is required", no_fdto.stderr)
+            self.assertFalse((kout / "dtbo.img").exists())
 
             # 4. Incompatible PREBUILT_DTBO overlay referencing a nonexistent symbol MUST fail fdtoverlay
+            #    and MUST NOT leave a rejected dtbo.img in KERNEL_OUT!
             bad_ovl_dts = td_path / "bad_ovl.dts"
             bad_ovl_dts.write_text('/dts-v1/;\n/plugin/;\n&nonexistent_node {\n    status = "okay";\n};\n', encoding="utf-8")
             bad_ovl_dtbo = td_path / "bad_ovl.dtbo"
@@ -2629,6 +2633,7 @@ class PosixMultiDeviceTests(unittest.TestCase):
             )
             self.assertNotEqual(bad_merge.returncode, 0)
             self.assertIn("fdtoverlay failed", bad_merge.stderr)
+            self.assertFalse((kout / "dtbo.img").exists())
 
 
 class PortableHwStatusTests(unittest.TestCase):

@@ -534,6 +534,38 @@ class TestHeadlessMountVendorLifecycle(unittest.TestCase):
                 hmv.pil_squash(root / "miss.mdt", root / "out" / "miss.mbn")
             self.assertFalse((root / "out" / "miss.mbn.tmp").exists())
 
+            # Inline hash segment ((p_flags >> 24) & 7 == 2) embedded in .mdt with NO .b00/.b01
+            # AND preserved ELF headers even when phdr[0].p_filesz == 0!
+            hash_flags = 2 << 24
+            hash_data = b"HASH_SEG_PAYLOAD_INLINE!"
+            code_data = b"CODE_SEG_DATA"
+            inl = bytearray(52 + 3 * 32)
+            inl[0:4] = b"\x7fELF"
+            inl[4] = 1
+            struct.pack_into("<I", inl, 28, 52)
+            struct.pack_into("<HH", inl, 42, 32, 3)
+            # phdr[0]: p_filesz=0 (header only in .mdt); phdr[1]: inline hash segment @ 0x100; phdr[2]: .b02 @ 0x200
+            struct.pack_into("<8I", inl, 52, 0, 0, 0, 0, 0, 0, 0, 0)
+            struct.pack_into("<8I", inl, 52 + 32, 0, 0x100, 0, 0, len(hash_data), len(hash_data), hash_flags, 0)
+            struct.pack_into("<8I", inl, 52 + 64, 1, 0x200, 0, 0, len(code_data), len(code_data), 5, 0)
+            (root / "inline.mdt").write_bytes(bytes(inl) + hash_data)
+            (root / "inline.b02").write_bytes(code_data)
+            out_inl = root / "out" / "inline.mbn"
+            sz_inl = hmv.pil_squash(root / "inline.mdt", out_inl)
+            self.assertEqual(sz_inl, 0x200 + len(code_data))
+            got_inl = out_inl.read_bytes()
+            self.assertEqual(got_inl[: len(inl)], bytes(inl))
+            self.assertEqual(got_inl[0x100 : 0x100 + len(hash_data)], hash_data)
+            self.assertEqual(got_inl[0x200 : 0x200 + len(code_data)], code_data)
+
+            # Separate .b01 fallback when hash segment is NOT embedded in .mdt
+            (root / "sep.mdt").write_bytes(bytes(inl))
+            (root / "sep.b01").write_bytes(hash_data)
+            (root / "sep.b02").write_bytes(code_data)
+            out_sep = root / "out" / "sep.mbn"
+            self.assertEqual(hmv.pil_squash(root / "sep.mdt", out_sep), 0x200 + len(code_data))
+            self.assertEqual(out_sep.read_bytes(), got_inl)
+
     def test_stage_qcom_firmware_links_and_squashes_safely(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = pathlib.Path(td)
@@ -623,6 +655,25 @@ class TestHeadlessMountVendorLifecycle(unittest.TestCase):
             self.assertTrue((nagara / "modem.mbn").is_file())
             self.assertEqual((nagara / "adspr.jsn").read_text(encoding="utf-8"), '{"pd":"adsp"}')
             self.assertEqual((nagara / "adspr.jsn").stat().st_mode & 0o777, 0o644)
+
+            # Same-slot factory update that preserves exact file length AND mtime_ns MUST invalidate SHA-256 cache!
+            jsn_src = modem_mnt / "image" / "adspr.jsn"
+            orig_st = jsn_src.stat()
+            updated_jsn = '{"pd":"ADSP"}'  # Exact same byte length (13 bytes)
+            self.assertEqual(len(updated_jsn), len('{"pd":"adsp"}'))
+            jsn_src.write_text(updated_jsn, encoding="utf-8")
+            os.utime(jsn_src, ns=(orig_st.st_atime_ns, orig_st.st_mtime_ns))
+            with mock.patch.object(hmv, "_mount_readonly_part", side_effect=fake_mount_part):
+                hmv.stage_qcom_firmware(
+                    subdir="qcom/sm8450/Sony/nagara",
+                    vendor_mount=vendor_mnt,
+                    boot_device="1d84000.ufshc",
+                    preferred_suffix="_a",
+                    updates_root=updates,
+                    mount_base=root / "mnt",
+                    firmware_root=fw_root,
+                )
+            self.assertEqual((nagara / "adspr.jsn").read_text(encoding="utf-8"), updated_jsn)
             self.assertEqual((nagara / "a730_zap.mbn").resolve(), (vendor_mnt / "firmware" / "a730_zap.mbn").resolve())
             self.assertEqual((updates / "qcom/a730_sqe.fw").resolve(), (vendor_mnt / "firmware" / "a730_sqe.fw").resolve())
             self.assertEqual(

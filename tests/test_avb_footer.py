@@ -173,6 +173,13 @@ class TestAvbFooter(unittest.TestCase):
             self.assertNotEqual(ctx.exception.code, 0)
 
 
+def _make_minimal_dtbo(path: Path) -> None:
+    payload = b"\xd0\x0d\xfe\xed" + b"\x00" * 60
+    hdr = struct.pack(">8I", 0xD7B7AB1E, 64 + len(payload), 32, 32, 1, 32, 4096, 0)
+    ent = struct.pack(">8I", len(payload), 64, 0, 0, 0, 0, 0, 0)
+    path.write_bytes(hdr + ent + payload)
+
+
 class TestFastbootProductsAllowlist(unittest.TestCase):
     def _build_bundle(
         self,
@@ -180,26 +187,55 @@ class TestFastbootProductsAllowlist(unittest.TestCase):
         fastboot_products: list[str] | None = None,
         *,
         with_avb_footers: bool = True,
+        with_dtbo: bool = True,
+        header_version: int = 4,
         part_size: int = 131072,
     ) -> None:
         boot = bdir / "boot.img"
         vboot = bdir / "vendor_boot.img"
-        _make_minimal_boot_v4(boot)
-        _make_minimal_vendor_boot_v4(vboot)
+        if header_version == 4:
+            _make_minimal_boot_v4(boot)
+            _make_minimal_vendor_boot_v4(vboot)
+        elif header_version == 3:
+            b3 = bytearray(4096 * 3)
+            b3[0:8] = b"ANDROID!"
+            struct.pack_into("<IIIII", b3, 8, 4096, 4096, 0, 1580, 0)
+            struct.pack_into("<I", b3, 40, 3)
+            boot.write_bytes(bytes(b3))
+            v3 = bytearray(4096 * 2)
+            v3[0:8] = b"VNDRBOOT"
+            struct.pack_into("<IIIII", v3, 8, 3, 4096, 0, 0, 4096)
+            struct.pack_into("<IIQ", v3, 2096, 2112, 0, 0)
+            vboot.write_bytes(bytes(v3))
+        else:
+            raise ValueError(f"unsupported header_version {header_version}")
+
+        dtbo = bdir / "dtbo.img"
+        if with_dtbo:
+            _make_minimal_dtbo(dtbo)
+        elif dtbo.exists():
+            dtbo.unlink()
+
         if with_avb_footers:
             avb_footer.add_hash_footer(image_path=boot, partition_name="boot", partition_size=part_size)
             avb_footer.add_hash_footer(image_path=vboot, partition_name="vendor_boot", partition_size=part_size)
+            if with_dtbo:
+                avb_footer.add_hash_footer(image_path=dtbo, partition_name="dtbo", partition_size=part_size)
+
+        images: list[dict[str, object]] = [
+            {"partition": "boot", "file": "boot.img", "size": boot.stat().st_size},
+            {"partition": "vendor_boot", "file": "vendor_boot.img", "size": vboot.stat().st_size},
+        ]
+        if with_dtbo:
+            images.append({"partition": "dtbo", "file": "dtbo.img", "size": dtbo.stat().st_size})
         manifest: dict[str, object] = {
             "schema_version": 1,
             "device": "pdx223",
             "kernel_release": "7.3.8",
-            "boot_header_version": 4,
+            "boot_header_version": header_version,
             "ramdisk_compression": "lz4",
             "shell_mode": 0,
-            "images": [
-                {"partition": "boot", "file": "boot.img", "size": boot.stat().st_size},
-                {"partition": "vendor_boot", "file": "vendor_boot.img", "size": vboot.stat().st_size},
-            ],
+            "images": images,
         }
         if fastboot_products is not None:
             manifest["fastboot_products"] = fastboot_products
@@ -234,8 +270,10 @@ class TestFastbootProductsAllowlist(unittest.TestCase):
                         "(bootloader) current-slot:a",
                         "(bootloader) has-slot:boot:yes",
                         "(bootloader) has-slot:vendor_boot:yes",
+                        "(bootloader) has-slot:dtbo:yes",
                         f"(bootloader) partition-size:boot_a:{part_hex}",
                         f"(bootloader) partition-size:vendor_boot_a:{part_hex}",
+                        f"(bootloader) partition-size:dtbo_a:{part_hex}",
                     ]
                 )
                 return subprocess.CompletedProcess(["fastboot"], 0, "", out)
@@ -249,7 +287,7 @@ class TestFastbootProductsAllowlist(unittest.TestCase):
                     slot="a",
                     ram_boot=False,
                     flash_targets=targets,
-                    planned_boot_parts={"boot", "vendor_boot"},
+                    planned_boot_parts={"boot", "vendor_boot", "dtbo"},
                     require_avb_footer=True,
                 )
             self.assertEqual(layout["product"], "XQ-CT72")
@@ -265,7 +303,7 @@ class TestFastbootProductsAllowlist(unittest.TestCase):
                         slot="a",
                         ram_boot=False,
                         flash_targets=targets,
-                        planned_boot_parts={"boot", "vendor_boot"},
+                        planned_boot_parts={"boot", "vendor_boot", "dtbo"},
                         require_avb_footer=True,
                     )
 
@@ -279,7 +317,7 @@ class TestFastbootProductsAllowlist(unittest.TestCase):
                         slot="a",
                         ram_boot=False,
                         flash_targets=targets,
-                        planned_boot_parts={"boot", "vendor_boot"},
+                        planned_boot_parts={"boot", "vendor_boot", "dtbo"},
                     )
             self.assertIn("XQ-CT72", str(ctx.exception))
 
@@ -362,8 +400,10 @@ class TestFastbootProductsAllowlist(unittest.TestCase):
                         "(bootloader) current-slot:a",
                         "(bootloader) has-slot:boot:yes",
                         "(bootloader) has-slot:vendor_boot:yes",
+                        "(bootloader) has-slot:dtbo:yes",
                         "(bootloader) partition-size:boot_a:0x20000",
                         "(bootloader) partition-size:vendor_boot_a:0x20000",
+                        "(bootloader) partition-size:dtbo_a:0x20000",
                     ]
                 ),
             )
@@ -377,7 +417,7 @@ class TestFastbootProductsAllowlist(unittest.TestCase):
                         slot="a",
                         ram_boot=False,
                         flash_targets=targets,
-                        planned_boot_parts={"boot", "vendor_boot"},
+                        planned_boot_parts={"boot", "vendor_boot", "dtbo"},
                         require_avb_footer=False,
                     )
 
@@ -396,9 +436,71 @@ class TestFastbootProductsAllowlist(unittest.TestCase):
                         slot="a",
                         ram_boot=False,
                         flash_targets=targets_noavb,
-                        planned_boot_parts={"boot", "vendor_boot"},
+                        planned_boot_parts={"boot", "vendor_boot", "dtbo"},
                         require_avb_footer=False,
                     )
+
+    def test_trusted_profile_enforces_header_version_and_required_partitions(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            bdir = Path(td)
+            # 1. pdx223 bundle with Header v3 (even with valid AVB footers!) MUST fail closed in main() and preflight.
+            self._build_bundle(
+                bdir,
+                fastboot_products=["pdx223", "XQ-CT72"],
+                with_avb_footers=True,
+                header_version=3,
+            )
+            with self.assertRaisesRegex(SystemExit, "requires Android boot header_version=4"):
+                flash.main(["--boot-dir", str(bdir), "--slot", "a", "--dry-run"])
+
+            plan_v3, meta_v3 = flash.resolve_boot_plan(bdir)
+            targets_v3 = [(f"{p}_a", fp) for p, fp in plan_v3]
+            fake_getvar = subprocess.CompletedProcess(
+                ["fastboot"],
+                0,
+                "",
+                "\n".join(
+                    [
+                        "(bootloader) product:XQ-CT72",
+                        "(bootloader) unlocked:yes",
+                        "(bootloader) slot-count:2",
+                        "(bootloader) current-slot:a",
+                        "(bootloader) has-slot:boot:yes",
+                        "(bootloader) has-slot:vendor_boot:yes",
+                        "(bootloader) has-slot:dtbo:yes",
+                        "(bootloader) partition-size:boot_a:0x20000",
+                        "(bootloader) partition-size:vendor_boot_a:0x20000",
+                        "(bootloader) partition-size:dtbo_a:0x20000",
+                    ]
+                ),
+            )
+            with mock.patch("flash.subprocess.run", return_value=fake_getvar):
+                with self.assertRaisesRegex(SystemExit, "requires Android boot header_version=4"):
+                    flash.preflight_fastboot_device(
+                        fastboot="fastboot",
+                        serial="QV7701SECG",
+                        expected_device=meta_v3["device"],
+                        allowed_products=meta_v3["fastboot_products"],
+                        slot="a",
+                        ram_boot=False,
+                        flash_targets=targets_v3,
+                        planned_boot_parts={"boot", "vendor_boot", "dtbo"},
+                        require_avb_footer=True,
+                    )
+
+            # 2. pdx223 bundle omitting required dtbo.img MUST fail closed unless --keep-stock-partition dtbo is explicit.
+            self._build_bundle(
+                bdir,
+                fastboot_products=["pdx223", "XQ-CT72"],
+                with_avb_footers=True,
+                with_dtbo=False,
+            )
+            with self.assertRaisesRegex(SystemExit, "requires boot partition\\(s\\) missing from bundle: dtbo"):
+                flash.main(["--boot-dir", str(bdir), "--slot", "a", "--dry-run"])
+            self.assertEqual(
+                flash.main(["--boot-dir", str(bdir), "--slot", "a", "--keep-stock-partition", "dtbo", "--dry-run"]),
+                0,
+            )
 
     def test_avb_validation_rejects_sections_outside_original_image_size(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -449,8 +551,10 @@ class TestFastbootProductsAllowlist(unittest.TestCase):
                         "(bootloader) current-slot:a",
                         "(bootloader) has-slot:boot:yes",
                         "(bootloader) has-slot:vendor_boot:yes",
+                        "(bootloader) has-slot:dtbo:yes",
                         "(bootloader) partition-size:boot_a:0x20000",
                         "(bootloader) partition-size:vendor_boot_a:0x20000",
+                        "(bootloader) partition-size:dtbo_a:0x20000",
                     ]
                 ),
             )
@@ -464,7 +568,7 @@ class TestFastbootProductsAllowlist(unittest.TestCase):
                         slot="a",
                         ram_boot=False,
                         flash_targets=targets,
-                        planned_boot_parts={"boot", "vendor_boot"},
+                        planned_boot_parts={"boot", "vendor_boot", "dtbo"},
                         require_avb_footer=True,
                     )
 

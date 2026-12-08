@@ -341,17 +341,20 @@ build_mainline() {
       echo "ERROR: HAS_DTBO=1 requires non-empty DTBO_FILE" >&2
       exit 1
     fi
+    rm -f "${KERNEL_OUT}/${DTBO_FILE}"
     local dtbo_inputs=()
     local dtbo_unpack_dir=""
+    local staged_prebuilt_dtbo=""
     if [[ -n "${PREBUILT_DTBO:-}" ]]; then
       if [[ ! -f "${PREBUILT_DTBO}" ]]; then
         echo "ERROR: PREBUILT_DTBO does not exist: ${PREBUILT_DTBO}" >&2
         exit 1
       fi
-      cp "${PREBUILT_DTBO}" "${KERNEL_OUT}/${DTBO_FILE}"
       dtbo_unpack_dir="$(mktemp -d "${KERNEL_OUT}/dtbs/.prebuilt-dtbo-XXXXXX")"
+      staged_prebuilt_dtbo="${dtbo_unpack_dir}/staged-dtbo.img"
+      cp "${PREBUILT_DTBO}" "${staged_prebuilt_dtbo}"
       local unpack_list=""
-      if ! unpack_list="$(python3 - "${KERNEL_OUT}/${DTBO_FILE}" "${dtbo_unpack_dir}" <<'PY'
+      if ! unpack_list="$(python3 - "${staged_prebuilt_dtbo}" "${dtbo_unpack_dir}" <<'PY'
 import pathlib, struct, sys
 
 src = pathlib.Path(sys.argv[1]).read_bytes()
@@ -479,13 +482,16 @@ PY
         rm -f "${merged_check}"
       fi
     done
-    [[ -n "${dtbo_unpack_dir}" ]] && rm -rf "${dtbo_unpack_dir}"
     if [[ "${ovl_checked_dtbs}" -eq 0 ]]; then
+      [[ -n "${dtbo_unpack_dir}" ]] && rm -rf "${dtbo_unpack_dir}"
       echo "ERROR: HAS_DTBO=1 but no base DTB was found for fdtoverlay verification" >&2
       exit 1
     fi
 
-    if [[ -z "${PREBUILT_DTBO:-}" ]]; then
+    if [[ -n "${PREBUILT_DTBO:-}" ]]; then
+      cp "${staged_prebuilt_dtbo}" "${KERNEL_OUT}/${DTBO_FILE}"
+      rm -rf "${dtbo_unpack_dir}"
+    else
       if command -v mkdtimg >/dev/null 2>&1; then
         mkdtimg create "${KERNEL_OUT}/${DTBO_FILE}" "${dtbo_inputs[@]}"
       elif command -v mkdtboimg.py >/dev/null 2>&1; then

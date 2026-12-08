@@ -6177,6 +6177,90 @@ class TestHeadlessUpdateSystemOverlay(unittest.TestCase):
             self.assertIn("truncated ANDROID! v4 image", err.getvalue())
             self.assertEqual(h.part_map["boot_a"].read_bytes(), boot_a_before)
 
+            # End-to-end os-upgrade apply MUST also reject a pdx223 Header v3 bundle (even with valid AVB footers!)
+            # and a bundle omitting required dtbo.img before writing any partition.
+            v3_stage = base / "pdx223-v3-stage"
+            v3_stage.mkdir()
+            b3 = bytearray(4096 * 3)
+            b3[0:8] = b"ANDROID!"
+            struct.pack_into("<IIIII", b3, 8, 4096, 4096, 0, 1580, 0)
+            struct.pack_into("<I", b3, 40, 3)
+            v3_boot = v3_stage / "boot.img"
+            v3_boot.write_bytes(bytes(b3))
+            avb_footer.add_hash_footer(image_path=v3_boot, partition_name="boot", partition_size=part_sz)
+            v3_vb = bytearray(4096 * 2)
+            v3_vb[0:8] = b"VNDRBOOT"
+            struct.pack_into("<IIIII", v3_vb, 8, 3, 4096, 0, 0, 4096)
+            struct.pack_into("<IIQ", v3_vb, 2096, 2112, 0, 0)
+            v3_vboot = v3_stage / "vendor_boot.img"
+            v3_vboot.write_bytes(bytes(v3_vb))
+            avb_footer.add_hash_footer(image_path=v3_vboot, partition_name="vendor_boot", partition_size=vb_sz)
+            v3_dtbo = v3_stage / "dtbo.img"
+            v3_dtbo.write_bytes(build_dtbo(entry_count=1))
+            avb_footer.add_hash_footer(image_path=v3_dtbo, partition_name="dtbo", partition_size=dt_sz)
+            (v3_stage / "build-info.txt").write_text(
+                "DEVICE=pdx223\nKERNEL_RELEASE=7.3.8-headless\nBUILD_MODE=custom\n",
+                encoding="utf-8",
+            )
+            shutil.copy2(mod_tar, v3_stage / "modules-7.3.8-headless.tar.zst")
+            v3_manifest = {
+                "schema_version": 1,
+                "device": "pdx223",
+                "kernel_release": "7.3.8-headless",
+                "boot_header_version": 3,
+                "ramdisk_compression": "lz4",
+                "shell_mode": 0,
+                "images": [
+                    {"partition": "boot", "file": "boot.img", "size": v3_boot.stat().st_size},
+                    {"partition": "vendor_boot", "file": "vendor_boot.img", "size": v3_vboot.stat().st_size},
+                    {"partition": "dtbo", "file": "dtbo.img", "size": v3_dtbo.stat().st_size},
+                ],
+            }
+            (v3_stage / "boot-manifest.json").write_text(json.dumps(v3_manifest), encoding="utf-8")
+            v3_sums = [
+                f"{hashlib.sha256((v3_stage / fn).read_bytes()).hexdigest()}  {fn}"
+                for fn in (
+                    "boot.img",
+                    "vendor_boot.img",
+                    "dtbo.img",
+                    "modules-7.3.8-headless.tar.zst",
+                    "boot-manifest.json",
+                    "build-info.txt",
+                )
+            ]
+            (v3_stage / "SHA256SUMS.txt").write_text("\n".join(v3_sums) + "\n", encoding="utf-8")
+            v3_tar = base / "pdx223-v3-boot.tar.zst"
+            _pack_tar_zst(v3_stage, v3_tar)
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err_v3:
+                rc_v3 = hupd.main(["apply", "--boot-bundle", str(v3_tar), "--kernel-only"], ctx=h.ctx)
+            self.assertEqual(rc_v3, 1)
+            self.assertIn("expected header_version=4", err_v3.getvalue())
+            self.assertEqual(h.part_map["boot_a"].read_bytes(), boot_a_before)
+
+            # Missing required dtbo.img also rejected by OTA trusted device profile!
+            v3_manifest["boot_header_version"] = 4
+            v3_manifest["images"] = v3_manifest["images"][:2]
+            (v3_stage / "dtbo.img").unlink()
+            (v3_stage / "boot-manifest.json").write_text(json.dumps(v3_manifest), encoding="utf-8")
+            nodtbo_sums = [
+                f"{hashlib.sha256((v3_stage / fn).read_bytes()).hexdigest()}  {fn}"
+                for fn in (
+                    "boot.img",
+                    "vendor_boot.img",
+                    "modules-7.3.8-headless.tar.zst",
+                    "boot-manifest.json",
+                    "build-info.txt",
+                )
+            ]
+            (v3_stage / "SHA256SUMS.txt").write_text("\n".join(nodtbo_sums) + "\n", encoding="utf-8")
+            nodtbo_tar = base / "pdx223-nodtbo-boot.tar.zst"
+            _pack_tar_zst(v3_stage, nodtbo_tar)
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err_nd:
+                rc_nd = hupd.main(["apply", "--boot-bundle", str(nodtbo_tar), "--kernel-only"], ctx=h.ctx)
+            self.assertEqual(rc_nd, 1)
+            self.assertIn("missing required partition(s): dtbo", err_nd.getvalue())
+            self.assertEqual(h.part_map["boot_a"].read_bytes(), boot_a_before)
+
 
 if __name__ == "__main__":
     unittest.main()

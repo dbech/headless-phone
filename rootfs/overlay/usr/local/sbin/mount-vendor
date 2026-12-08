@@ -601,36 +601,58 @@ def extract_ath11k_bdf(board2_path: pathlib.Path, board_name: str, out_path: pat
     return len(found)
 
 
+def _sha256_file(path: pathlib.Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fp:
+        while True:
+            chunk = fp.read(1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
 def pil_squash(mdt_path: pathlib.Path, out_path: pathlib.Path) -> int:
-    """Squash a Qualcomm split PIL ELF image (<stem>.mdt + <stem>.bNN) into a monolithic .mbn."""
+    """Squash a Qualcomm split PIL ELF image (<stem>.mdt + <stem>.bNN) into a monolithic .mbn.
+
+    Preserves the ELF header and program headers from `<stem>.mdt` and reads Qualcomm hash
+    segments (`((p_flags >> 24) & 7) == 2`) inline from `<stem>.mdt` when present, falling
+    back to `<stem>.bNN` when stored separately (matching upstream linux-msm/pil-squasher).
+    """
     mdt = mdt_path.read_bytes()
     if len(mdt) < 52 or mdt[:4] != b"\x7fELF":
         raise ValueError(f"{mdt_path} is not a valid ELF .mdt image")
     ei_class = mdt[4]
     if ei_class == 1:
+        ehdr_sz = 52
         e_phoff = struct.unpack_from("<I", mdt, 28)[0]
         e_phentsize, e_phnum = struct.unpack_from("<HH", mdt, 42)
         min_entsz = 32
     elif ei_class == 2:
         if len(mdt) < 64:
             raise ValueError(f"{mdt_path} truncated ELF64 header")
+        ehdr_sz = 64
         e_phoff = struct.unpack_from("<Q", mdt, 32)[0]
         e_phentsize, e_phnum = struct.unpack_from("<HH", mdt, 54)
         min_entsz = 56
     else:
         raise ValueError(f"{mdt_path} unsupported ELF class {ei_class}")
 
-    if e_phentsize < min_entsz or e_phnum == 0 or e_phoff + e_phentsize * e_phnum > len(mdt):
+    phdr_table_end = e_phoff + e_phentsize * e_phnum
+    if e_phentsize < min_entsz or e_phnum == 0 or phdr_table_end > len(mdt):
         raise ValueError(f"{mdt_path} invalid ELF program header table")
 
     # Pre-validate segment offsets, total bounds, and non-overlap before writing.
-    segments: list[tuple[int, int, int]] = []
+    segments: list[tuple[int, int, int, int, int]] = []
+    phdr0_filesz = 0
     for i in range(e_phnum):
         off = e_phoff + i * e_phentsize
         if ei_class == 1:
-            _pt, p_off, _va, _pa, p_filesz, _msz, _pf, _al = struct.unpack_from("<8I", mdt, off)
+            p_type, p_off, _va, _pa, p_filesz, _msz, p_flags, _al = struct.unpack_from("<8I", mdt, off)
         else:
-            _pt, _pf, p_off, _va, _pa, p_filesz, _msz, _al = struct.unpack_from("<II6Q", mdt, off)
+            p_type, p_flags, p_off, _va, _pa, p_filesz, _msz, _al = struct.unpack_from("<II6Q", mdt, off)
+        if i == 0:
+            phdr0_filesz = p_filesz
         if p_filesz == 0:
             continue
         seg_end = p_off + p_filesz
@@ -638,12 +660,18 @@ def pil_squash(mdt_path: pathlib.Path, out_path: pathlib.Path) -> int:
             raise ValueError(
                 f"{mdt_path} segment {i} [{p_off}..{seg_end}) exceeds max PIL size {MAX_PIL_MBN_SIZE}"
             )
-        segments.append((p_off, seg_end, i))
+        segments.append((p_off, seg_end, i, p_type, p_flags))
 
     sorted_segs = sorted(segments)
+    header_bound = max(ehdr_sz, phdr_table_end)
+    for p_off, seg_end, i, _p_type, _p_flags in sorted_segs:
+        if i > 0 and p_off < header_bound:
+            raise ValueError(
+                f"{mdt_path} segment {i} [{p_off}..{seg_end}) overlaps ELF headers [0..{header_bound})"
+            )
     for prev_idx in range(1, len(sorted_segs)):
-        prev_start, prev_end, prev_i = sorted_segs[prev_idx - 1]
-        cur_start, _cur_end, cur_i = sorted_segs[prev_idx]
+        prev_start, prev_end, prev_i, _, _ = sorted_segs[prev_idx - 1]
+        cur_start, _cur_end, cur_i, _, _ = sorted_segs[prev_idx]
         if cur_start < prev_end:
             raise ValueError(
                 f"{mdt_path} overlapping ELF segments {prev_i} [{prev_start}..{prev_end}) and {cur_i} @{cur_start}"
@@ -655,7 +683,8 @@ def pil_squash(mdt_path: pathlib.Path, out_path: pathlib.Path) -> int:
     if out_path.is_dir() and not out_path.is_symlink():
         raise IsADirectoryError(f"refusing to replace directory {out_path}")
     tmp_path: pathlib.Path | None = None
-    max_end = 0
+    max_end = max(ehdr_sz, phdr_table_end)
+    hash_offset = phdr0_filesz if phdr0_filesz > 0 else phdr_table_end
     try:
         with tempfile.NamedTemporaryFile(
             prefix=f".{out_path.name}.",
@@ -664,16 +693,41 @@ def pil_squash(mdt_path: pathlib.Path, out_path: pathlib.Path) -> int:
             delete=False,
         ) as fp:
             tmp_path = pathlib.Path(fp.name)
-            for p_off, seg_end, i in segments:
+            # Always preserve the ELF header and program header table from .mdt.
+            fp.seek(0)
+            fp.write(mdt[:ehdr_sz])
+            fp.seek(e_phoff)
+            fp.write(mdt[e_phoff:phdr_table_end])
+
+            for p_off, seg_end, i, p_type, p_flags in segments:
                 p_filesz = seg_end - p_off
-                seg = pathlib.Path(f"{stem}.b{i:02d}")
-                if not seg.exists() and not seg.is_symlink():
-                    raise FileNotFoundError(str(seg))
-                if _safe_regular_source(mdt_root, seg) is None:
-                    raise ValueError(f"{seg}: unsafe segment file")
-                data = seg.read_bytes()
-                if len(data) != p_filesz:
-                    raise ValueError(f"{seg}: length {len(data)} != p_filesz {p_filesz}")
+                data: bytes | None = None
+
+                # Attempt to read Qualcomm hash segment (MI_PBT_HASH_SEGMENT == 2) inline from .mdt.
+                if ((p_flags >> 24) & 0x7) == 2 and hash_offset < len(mdt):
+                    inline = mdt[hash_offset : hash_offset + p_filesz]
+                    hash_offset += p_filesz
+                    if len(inline) != p_filesz:
+                        raise ValueError(
+                            f"{mdt_path}: truncated inline hash segment {i} (got {len(inline)}, need {p_filesz})"
+                        )
+                    data = inline
+
+                if data is None:
+                    seg = pathlib.Path(f"{stem}.b{i:02d}")
+                    if not seg.exists() and not seg.is_symlink():
+                        # If segment 0 is a PT_NULL header segment already present in .mdt, reuse it.
+                        if i == 0 and p_type == 0 and p_off == 0 and p_filesz == phdr_table_end:
+                            data = mdt[:p_filesz]
+                        else:
+                            raise FileNotFoundError(str(seg))
+                    else:
+                        if _safe_regular_source(mdt_root, seg) is None:
+                            raise ValueError(f"{seg}: unsafe segment file")
+                        data = seg.read_bytes()
+                        if len(data) != p_filesz:
+                            raise ValueError(f"{seg}: length {len(data)} != p_filesz {p_filesz}")
+
                 fp.seek(p_off)
                 fp.write(data)
                 max_end = max(max_end, seg_end)
@@ -814,11 +868,12 @@ def stage_qcom_firmware(
     modem_mnt = _mount_readonly_part("modem", boot_device, preferred_suffix, mount_base / "modem")
     bt_mnt = _mount_readonly_part("bluetooth", boot_device, preferred_suffix, mount_base / "bluetooth")
 
-    # Compute a slot + source-content fingerprint so switching A/B slots or receiving a
-    # factory OTA always invalidates cached .mbn/.jsn files (never reusing stale artifacts
-    # from the opposite slot even if mtimes are older or .jsn sizes match).
+    # Compute a slot + SHA-256 content fingerprint so switching A/B slots or receiving a
+    # factory OTA (even one preserving file sizes and mtimes) always invalidates cached
+    # .mbn/.jsn files and regenerates them from the installed firmware.
     stamp_path = target_dir / ".headless-stage-stamp.json"
     modem_entries: list[list[object]] = []
+    modem_hash_ok = True
     if modem_mnt is not None:
         modem_img = modem_mnt / "image"
         if modem_img.is_dir() and not modem_img.is_symlink():
@@ -829,13 +884,13 @@ def stage_qcom_firmware(
                     or any(name == f"{d}.mdt" or name.startswith(f"{d}.b") for d in ("adsp", "cdsp", "slpi", "modem"))
                 ):
                     continue
-                if _safe_regular_source(modem_mnt, cand) is None:
+                resolved = _safe_regular_source(modem_mnt, cand)
+                if resolved is None:
                     continue
                 try:
-                    st = os.lstat(cand)
-                    modem_entries.append([name, st.st_size, st.st_mtime_ns])
+                    modem_entries.append([name, resolved.stat().st_size, _sha256_file(resolved)])
                 except OSError:
-                    pass
+                    modem_hash_ok = False
 
     stamp_payload = json.dumps(
         {
@@ -845,11 +900,12 @@ def stage_qcom_firmware(
         sort_keys=True,
     )
     cache_valid = False
-    try:
-        if stamp_path.is_file() and not stamp_path.is_symlink():
-            cache_valid = stamp_path.read_text(encoding="utf-8") == stamp_payload
-    except OSError:
-        cache_valid = False
+    if modem_hash_ok:
+        try:
+            if stamp_path.is_file() and not stamp_path.is_symlink():
+                cache_valid = stamp_path.read_text(encoding="utf-8") == stamp_payload
+        except OSError:
+            cache_valid = False
 
     if not cache_valid:
         for stale in list(target_dir.iterdir()):
@@ -891,7 +947,7 @@ def stage_qcom_firmware(
                     stage_ok = False
                     print(f"[mount-vendor] WARN: failed to copy {jsn.name}: {exc}", file=sys.stderr)
 
-        if stage_ok and not cache_valid:
+        if stage_ok and modem_hash_ok and not cache_valid:
             try:
                 _atomic_write_bytes(stamp_path, stamp_payload.encode("utf-8"), mode=0o644)
             except OSError as exc:

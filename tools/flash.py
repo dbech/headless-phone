@@ -909,7 +909,7 @@ def preflight_fastboot_device(
         )
 
     # Resolve the connected product against trusted in-repo device profiles so an untrusted
-    # bundle cannot alias a known product (e.g. XQ-CT72) and bypass its compatibility or AVB footer checks.
+    # bundle cannot alias a known product (e.g. XQ-CT72) and bypass its compatibility, layout, or AVB footer checks.
     connected_profile = _load_trusted_profile(actual_product) if actual_product else None
     if connected_profile is not None:
         if expected_device not in connected_profile["products"]:
@@ -920,6 +920,28 @@ def preflight_fastboot_device(
             )
         if connected_profile["avb_hash_footer"]:
             require_avb_footer = True
+        if not ram_boot:
+            boot_targets = [
+                (tp[:-2] if tp.endswith(("_a", "_b")) else tp, fp)
+                for tp, fp in flash_targets
+                if (tp[:-2] if tp.endswith(("_a", "_b")) else tp) in ALLOWED_BOOT_PARTITIONS
+            ]
+            boot_by_part = dict(boot_targets)
+            boot_fp = boot_by_part.get("boot")
+            if boot_fp is None:
+                raise SystemExit(
+                    f"ERROR: trusted profile {connected_profile['codename']!r} requires a 'boot' partition image"
+                )
+            boot_hdr_ver = int(_parse_image_file(boot_fp)["header_version"])
+            actual_boot_parts = (
+                set(planned_boot_parts) if planned_boot_parts is not None else set(boot_by_part.keys())
+            )
+            _enforce_trusted_profile_layout(
+                connected_profile,
+                header_version=boot_hdr_ver,
+                planned_parts=actual_boot_parts,
+                keep_stock_partitions=keep_stock_partitions,
+            )
 
     if ram_boot:
         return layout
@@ -1167,26 +1189,110 @@ def _parse_profile_env(env_path: Path) -> dict[str, Any]:
     codename = env_path.parent.name
     products: list[str] = []
     avb_hash_footer = False
+    boot_header_version = 4
+    has_init_boot = False
+    has_vendor_boot: bool | None = None
+    has_vendor_kernel_boot = False
+    has_dtbo: bool | None = None
+
+    def _extract(line: str, key: str) -> str | None:
+        m = re.match(rf'^{key}\s*=\s*(?:"([^"]*)"|\'([^\']*)\'|([^\s#]+))', line)
+        if not m:
+            return None
+        return next(g for g in m.groups() if g is not None).strip()
+
     for raw_line in env_path.read_text(encoding="utf-8", errors="replace").splitlines():
         line = raw_line.strip()
         if not line or line.startswith("#"):
             continue
-        m = re.match(r'^FASTBOOT_PRODUCTS\s*=\s*(?:"([^"]*)"|\'([^\']*)\'|([^\s#]+))', line)
-        if m:
-            raw_val = next(g for g in m.groups() if g is not None)
-            products = [tok for tok in re.split(r"[\s,]+", raw_val.strip()) if tok]
+        val = _extract(line, "FASTBOOT_PRODUCTS")
+        if val is not None:
+            products = [tok for tok in re.split(r"[\s,]+", val) if tok]
             continue
-        m_avb = re.match(r'^AVB_HASH_FOOTER\s*=\s*(?:"([^"]*)"|\'([^\']*)\'|([^\s#]+))', line)
-        if m_avb:
-            raw_avb = next(g for g in m_avb.groups() if g is not None).strip()
-            avb_hash_footer = raw_avb == "1"
+        val = _extract(line, "AVB_HASH_FOOTER")
+        if val is not None:
+            avb_hash_footer = val == "1"
+            continue
+        val = _extract(line, "BOOT_HEADER_VERSION")
+        if val is not None and val.isdigit():
+            boot_header_version = int(val)
+            continue
+        val = _extract(line, "HAS_INIT_BOOT")
+        if val is not None:
+            has_init_boot = val == "1"
+            continue
+        val = _extract(line, "HAS_VENDOR_BOOT")
+        if val is not None:
+            has_vendor_boot = val == "1"
+            continue
+        val = _extract(line, "HAS_VENDOR_KERNEL_BOOT")
+        if val is not None:
+            has_vendor_kernel_boot = val == "1"
+            continue
+        val = _extract(line, "HAS_DTBO")
+        if val is not None:
+            has_dtbo = val == "1"
+            continue
+
     if not products:
         products = [codename]
+    if has_vendor_boot is None:
+        has_vendor_boot = boot_header_version >= 3
+    required_partitions: set[str] = {"boot"}
+    allowed_partitions: set[str] = {"boot"}
+    if has_init_boot:
+        required_partitions.add("init_boot")
+        allowed_partitions.add("init_boot")
+    if has_vendor_boot:
+        required_partitions.add("vendor_boot")
+        allowed_partitions.add("vendor_boot")
+    if has_vendor_kernel_boot:
+        required_partitions.add("vendor_kernel_boot")
+        allowed_partitions.add("vendor_kernel_boot")
+    if has_dtbo is True:
+        required_partitions.add("dtbo")
+        allowed_partitions.add("dtbo")
+    elif has_dtbo is None:
+        # When HAS_DTBO is omitted in device.env, allow dtbo and defer omission check to live fastboot preflight.
+        allowed_partitions.add("dtbo")
     return {
         "codename": codename,
         "products": list(dict.fromkeys([codename, *products])),
         "avb_hash_footer": avb_hash_footer,
+        "boot_header_version": boot_header_version,
+        "required_partitions": required_partitions,
+        "allowed_partitions": allowed_partitions,
     }
+
+
+def _enforce_trusted_profile_layout(
+    profile: dict[str, Any],
+    *,
+    header_version: int,
+    planned_parts: set[str],
+    keep_stock_partitions: set[str] | None = None,
+) -> None:
+    """Enforce a trusted device profile's boot header version and required/allowed partitions."""
+    expected_hdr = int(profile["boot_header_version"])
+    if header_version != expected_hdr:
+        raise SystemExit(
+            f"ERROR: trusted profile {profile['codename']!r} requires Android boot header_version={expected_hdr}, "
+            f"but bundle is header_version={header_version}"
+        )
+    req_parts: set[str] = set(profile["required_partitions"])
+    allowed_parts: set[str] = set(profile.get("allowed_partitions", req_parts))
+    keep = keep_stock_partitions or set()
+    missing = sorted(req_parts - planned_parts - keep)
+    if missing:
+        raise SystemExit(
+            f"ERROR: trusted profile {profile['codename']!r} requires boot partition(s) missing from bundle: "
+            f"{', '.join(missing)} (include them or explicitly pass --keep-stock-partition <name>)"
+        )
+    extra = sorted(planned_parts - allowed_parts)
+    if extra:
+        raise SystemExit(
+            f"ERROR: trusted profile {profile['codename']!r} does not use boot partition(s): {', '.join(extra)}"
+        )
 
 
 def _load_trusted_profile(device: str) -> dict[str, Any] | None:
@@ -1318,6 +1424,15 @@ def main(argv: list[str] | None = None) -> int:
         allowed_products = list(override_profile["products"])
     else:
         allowed_products = effective_products if (not args.device or args.device == bundle_device) else []
+
+    active_profile = trusted_profile or override_profile
+    if active_profile is not None and not args.ram_boot:
+        _enforce_trusted_profile_layout(
+            active_profile,
+            header_version=int(boot_meta["header_version"]),
+            planned_parts={p for p, _ in plan},
+            keep_stock_partitions=set(args.keep_stock_partition),
+        )
 
     if require_avb_footer and not args.ram_boot:
         for part, fpath in plan:

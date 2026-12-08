@@ -369,6 +369,13 @@ def _read_kv_file(path: pathlib.Path) -> dict[str, str]:
     return out
 
 
+_KNOWN_DEVICE_BOOT_PROFILES: dict[str, tuple[int, tuple[str, ...]]] = {
+    "raven": (4, ("boot", "vendor_boot", "dtbo")),
+    "oriole": (4, ("boot", "vendor_boot", "dtbo")),
+    "pdx223": (4, ("boot", "vendor_boot", "dtbo")),
+}
+
+
 def read_device_info(ctx: UpdateContext) -> dict[str, str]:
     conf = _read_kv_file(ctx.root_dir / "etc" / "headless-phone" / "device.conf")
     dev_file = _read_text(ctx.root_dir / "etc" / "headless-phone" / "device")
@@ -379,12 +386,46 @@ def read_device_info(ctx: UpdateContext) -> dict[str, str]:
         avb_val = "1" if codename == "pdx223" else "0"
     else:
         avb_val = "1" if avb_raw.strip() == "1" else "0"
+
+    known_profile = _KNOWN_DEVICE_BOOT_PROFILES.get(codename)
+    hdr_raw = conf.get("BOOT_HEADER_VERSION")
+    if hdr_raw is not None and hdr_raw.strip().isdigit():
+        boot_hdr_str = str(int(hdr_raw.strip()))
+    elif known_profile is not None:
+        boot_hdr_str = str(known_profile[0])
+    else:
+        boot_hdr_str = ""
+
+    has_layout_keys = any(
+        k in conf for k in ("HAS_INIT_BOOT", "HAS_VENDOR_BOOT", "HAS_VENDOR_KERNEL_BOOT", "HAS_DTBO")
+    )
+    if has_layout_keys:
+        req_parts = ["boot"]
+        hdr_num = int(boot_hdr_str) if boot_hdr_str.isdigit() else 4
+        if conf.get("HAS_INIT_BOOT", "0").strip() == "1":
+            req_parts.append("init_boot")
+        vb_raw = conf.get("HAS_VENDOR_BOOT")
+        if (vb_raw.strip() == "1") if vb_raw is not None else (hdr_num >= 3):
+            req_parts.append("vendor_boot")
+        if conf.get("HAS_VENDOR_KERNEL_BOOT", "0").strip() == "1":
+            req_parts.append("vendor_kernel_boot")
+        dtbo_raw = conf.get("HAS_DTBO")
+        if (dtbo_raw.strip() == "1") if dtbo_raw is not None else True:
+            req_parts.append("dtbo")
+        req_parts_str = ",".join(req_parts)
+    elif known_profile is not None:
+        req_parts_str = ",".join(known_profile[1])
+    else:
+        req_parts_str = ""
+
     return {
         "codename": codename,
         "name": conf.get("DEVICE_NAME", codename or "unknown"),
         "soc": conf.get("DEVICE_SOC", "unknown"),
         "kernel_backend": conf.get("KERNEL_BACKEND", "unknown"),
         "avb_hash_footer": avb_val,
+        "boot_header_version": boot_hdr_str,
+        "required_boot_partitions": req_parts_str,
     }
 
 
@@ -1780,6 +1821,33 @@ def inspect_boot_bundle_dir(
             raise UpdateError(
                 f"device mismatch: bundle {src_name} is for {dev_val!r}, "
                 f"but this device is {installed_device!r}"
+            )
+
+    dev_info = read_device_info(ctx)
+    trusted_hdr_str = dev_info.get("boot_header_version", "")
+    if trusted_hdr_str.isdigit():
+        trusted_hdr = int(trusted_hdr_str)
+        if expected_hdr_ver is not None and expected_hdr_ver != trusted_hdr:
+            raise UpdateError(
+                f"boot bundle header_version={expected_hdr_ver} does not match trusted device profile "
+                f"{installed_device!r} (expected header_version={trusted_hdr})"
+            )
+        expected_hdr_ver = trusted_hdr
+
+    req_parts_raw = dev_info.get("required_boot_partitions", "")
+    if req_parts_raw:
+        req_parts = {p for p in req_parts_raw.split(",") if p}
+        actual_parts = {p for p, _ in plan}
+        missing = sorted(req_parts - actual_parts)
+        if missing:
+            raise UpdateError(
+                f"boot bundle for {installed_device!r} is missing required partition(s): {', '.join(missing)}"
+            )
+        extra = sorted(actual_parts - req_parts)
+        if extra:
+            raise UpdateError(
+                f"boot bundle for {installed_device!r} includes unexpected partition(s) not in device profile: "
+                f"{', '.join(extra)}"
             )
 
     parsed_images = _validate_boot_images(plan, expected_hdr_ver=expected_hdr_ver)
