@@ -758,6 +758,30 @@ describe("Preflight & anti-rollback evaluation", () => {
       },
     });
     expect(report.blockingErrors).toEqual([]);
+    expect(report.recommendedSlot).toBe("a");
+
+    // Even when slot b is currently active (e.g. stock Android), pdx223 MUST still recommend slot a!
+    const reportSlotBActive = evaluatePreflight({
+      ...baseInput,
+      device: pdx223,
+      product: "XQ-CT72",
+      currentSlot: "b",
+      versionBootloader: "8450-0001_X_Boot_SM8450_LA2.0_U_200",
+      serialno: "QV7701SECG",
+      partitionSizes: {
+        boot_a: 100663296,
+        vendor_boot_a: 100663296,
+        dtbo_a: 25165824,
+        vbmeta_a: 65536,
+        userdata: 200 * 1024 * 1024 * 1024,
+      },
+    });
+    expect(reportSlotBActive.blockingErrors).toEqual([]);
+    expect(reportSlotBActive.recommendedSlot).toBe("a");
+
+    // Pixel (raven) continues to recommend the currently active slot (b when active).
+    const ravenSlotB = evaluatePreflight({ ...baseInput, currentSlot: "b" });
+    expect(ravenSlotB.recommendedSlot).toBe("b");
     expect(report.deviceCodename).toBe("pdx223");
     expect(report.product).toBe("XQ-CT72");
     expect(report.versionBootloader).toBe("8450-0001_X_Boot_SM8450_LA2.0_U_200");

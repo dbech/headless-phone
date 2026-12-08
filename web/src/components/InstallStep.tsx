@@ -284,6 +284,7 @@ export function InstallStep(props: Props) {
         const seedFiles = config.customize
           ? buildNoCloudSeed(config, {
               frigateSupported: device.supportsFrigate,
+              supportsChargeLimit: device.supportsChargeLimit,
               selectedReleaseTag: imageSelection.mode === "release" ? selectedRelease?.tag ?? null : null,
               maskSecrets: false,
             })

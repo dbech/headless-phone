@@ -118,12 +118,30 @@ def image_payload_size(path: Path) -> int:
     return raw_size
 
 
-def _parse_image_file(path: Path) -> dict[str, Any]:
+def _parse_image_file(path: Path, *, max_size: int | None = None) -> dict[str, Any]:
     try:
         with path.open("rb") as fp:
-            return parse_boot_image_stream(fp, name=path.name)
+            return parse_boot_image_stream(fp, name=path.name, max_size=max_size)
     except (ValueError, struct.error, OSError) as exc:
         raise SystemExit(f"ERROR: invalid image {path}: {exc}") from exc
+
+
+def _verify_avb_bounded_image(
+    *,
+    image_path: Path,
+    expected_partition: str,
+    expected_partition_size: int | None = None,
+) -> dict[str, int | str]:
+    """Verify AVB v1.0 hash footer AND ensure all declared Android image sections lie within original_image_size."""
+    avb_info = verify_hash_footer(
+        image_path=image_path,
+        expected_partition=expected_partition,
+        expected_partition_size=expected_partition_size,
+    )
+    orig_sz = int(avb_info["original_image_size"])
+    with image_path.open("rb") as fp:
+        parse_boot_image_stream(fp, name=image_path.name, max_size=orig_sz)
+    return avb_info
 
 
 def _validate_boot_plan_binaries(
@@ -890,6 +908,19 @@ def preflight_fastboot_device(
             f"(allowed products: {', '.join(accepted_products)})"
         )
 
+    # Resolve the connected product against trusted in-repo device profiles so an untrusted
+    # bundle cannot alias a known product (e.g. XQ-CT72) and bypass its compatibility or AVB footer checks.
+    connected_profile = _load_trusted_profile(actual_product) if actual_product else None
+    if connected_profile is not None:
+        if expected_device not in connected_profile["products"]:
+            raise SystemExit(
+                f"ERROR: connected device product {actual_product!r} belongs to trusted profile "
+                f"{connected_profile['codename']!r} (allowed: {', '.join(connected_profile['products'])}), "
+                f"which is incompatible with bundle device {expected_device!r}"
+            )
+        if connected_profile["avb_hash_footer"]:
+            require_avb_footer = True
+
     if ram_boot:
         return layout
 
@@ -1043,12 +1074,12 @@ def preflight_fastboot_device(
             base_part = target_part[:-2] if target_part.endswith(("_a", "_b")) else target_part
             if base_part in ALLOWED_BOOT_PARTITIONS:
                 try:
-                    verify_hash_footer(
+                    _verify_avb_bounded_image(
                         image_path=fpath,
                         expected_partition=base_part,
                         expected_partition_size=limit,
                     )
-                except (ValueError, OSError) as exc:
+                except (ValueError, struct.error, OSError) as exc:
                     raise SystemExit(
                         f"ERROR: AVB hash footer check failed for {target_part!r} on {serial}: {exc}"
                     ) from exc
@@ -1174,12 +1205,6 @@ def _load_trusted_profile(device: str) -> dict[str, Any] | None:
     return None
 
 
-def _load_trusted_profile_products(device: str) -> list[str] | None:
-    """Return allowed fastboot product IDs from the trusted in-repo devices/<device>/device.env, if present."""
-    prof = _load_trusted_profile(device)
-    return list(prof["products"]) if prof is not None else None
-
-
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Flash headless-phone boot set and/or rootfs via fastboot.")
     parser.add_argument(
@@ -1265,25 +1290,40 @@ def main(argv: list[str] | None = None) -> int:
         else:
             effective_products = trusted_products
     else:
+        for alias in bundle_products:
+            alias_profile = _load_trusted_profile(alias)
+            if alias_profile is not None:
+                raise SystemExit(
+                    f"ERROR: boot-manifest.json device {bundle_device or '<unset>'!r} is not a trusted profile "
+                    f"but lists fastboot_products alias {alias!r} belonging to trusted profile "
+                    f"{alias_profile['codename']!r}"
+                )
         effective_products = list(dict.fromkeys(([bundle_device] if bundle_device else []) + bundle_products))
 
     expected_device = (args.device or bundle_device or "").strip()
-    if not trusted_profile and expected_device:
-        override_profile = _load_trusted_profile(expected_device)
-        if override_profile is not None:
-            require_avb_footer = bool(override_profile["avb_hash_footer"])
+    override_profile = _load_trusted_profile(expected_device) if (not trusted_profile and expected_device) else None
+    if override_profile is not None:
+        if bundle_device and bundle_device not in override_profile["products"]:
+            raise SystemExit(
+                f"ERROR: --device {args.device!r} resolves to trusted profile {override_profile['codename']!r} "
+                f"and conflicts with boot-manifest.json device {bundle_device!r}"
+            )
+        require_avb_footer = bool(override_profile["avb_hash_footer"])
     if args.device and bundle_device:
         if args.device not in effective_products:
             raise SystemExit(
                 f"ERROR: --device {args.device!r} conflicts with boot-manifest.json device {bundle_device!r}"
             )
-    allowed_products = effective_products if (not args.device or args.device == bundle_device) else []
+    if override_profile is not None and not bundle_device:
+        allowed_products = list(override_profile["products"])
+    else:
+        allowed_products = effective_products if (not args.device or args.device == bundle_device) else []
 
     if require_avb_footer and not args.ram_boot:
         for part, fpath in plan:
             try:
-                verify_hash_footer(image_path=fpath, expected_partition=part)
-            except (ValueError, OSError) as exc:
+                _verify_avb_bounded_image(image_path=fpath, expected_partition=part)
+            except (ValueError, struct.error, OSError) as exc:
                 raise SystemExit(
                     f"ERROR: {expected_device or bundle_device} requires valid AVB v1.0 hash footers: {exc}"
                 ) from exc

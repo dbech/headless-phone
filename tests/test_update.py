@@ -6102,6 +6102,81 @@ class TestHeadlessUpdateSystemOverlay(unittest.TestCase):
             )
             self.assertEqual(hupd.read_device_info(h.ctx)["avb_hash_footer"], "1")
 
+            # Forged AVB image whose digest covers only the 4096-byte header while declaring
+            # kernel_size=4096 outside original_image_size must be rejected when bounded by original_image_size.
+            forged = base / "forged-boot.img"
+            hdr_only = bytearray(4096)
+            hdr_only[0:8] = b"ANDROID!"
+            struct.pack_into("<IIIII", hdr_only, 8, 4096, 4096, 0, 1584, 0)
+            struct.pack_into("<I", hdr_only, 40, 4)
+            forged.write_bytes(bytes(hdr_only))
+            avb_footer.add_hash_footer(image_path=forged, partition_name="boot", partition_size=part_size)
+            forged_avb = bootimg.verify_avb_hash_footer(forged, expected_partition="boot", expected_partition_size=part_size)
+            self.assertEqual(forged_avb["original_image_size"], 4096)
+            # Unbounded parse sees the 131072-byte padded file; bounded parse by original_image_size rejects it!
+            self.assertEqual(bootimg.parse_boot_image_file(forged)["kernel_size"], 4096)
+            with self.assertRaisesRegex(ValueError, "truncated ANDROID! v4 image"):
+                bootimg.parse_boot_image_file(forged, max_size=int(forged_avb["original_image_size"]))
+
+            # End-to-end os-upgrade apply MUST reject the forged header-only hashed boot.img BEFORE writing!
+            part_sz = h.part_map["boot_a"].stat().st_size
+            vb_sz = h.part_map["vendor_boot_a"].stat().st_size
+            dt_sz = h.part_map["dtbo_a"].stat().st_size
+            ota_stage = base / "pdx223-forged-stage"
+            ota_stage.mkdir()
+            forged_ota_boot = ota_stage / "boot.img"
+            forged_ota_boot.write_bytes(bytes(hdr_only))
+            avb_footer.add_hash_footer(image_path=forged_ota_boot, partition_name="boot", partition_size=part_sz)
+            vboot_ota = ota_stage / "vendor_boot.img"
+            vboot_ota.write_bytes(build_vendor_boot(cmdline="bootconfig headless.root_part=userdata", kver="7.3.8-headless"))
+            avb_footer.add_hash_footer(image_path=vboot_ota, partition_name="vendor_boot", partition_size=vb_sz)
+            dtbo_ota = ota_stage / "dtbo.img"
+            dtbo_ota.write_bytes(build_dtbo(entry_count=1))
+            avb_footer.add_hash_footer(image_path=dtbo_ota, partition_name="dtbo", partition_size=dt_sz)
+            (ota_stage / "build-info.txt").write_text(
+                "DEVICE=pdx223\nKERNEL_RELEASE=7.3.8-headless\nBUILD_MODE=custom\n",
+                encoding="utf-8",
+            )
+            mod_dir = base / "pdx223-mods" / "lib" / "modules" / "7.3.8-headless"
+            mod_dir.mkdir(parents=True)
+            (mod_dir / "modules.dep").write_text("", encoding="utf-8")
+            mod_tar = ota_stage / "modules-7.3.8-headless.tar.zst"
+            _pack_tar_zst(base / "pdx223-mods", mod_tar)
+            manifest = {
+                "schema_version": 1,
+                "device": "pdx223",
+                "kernel_release": "7.3.8-headless",
+                "boot_header_version": 4,
+                "ramdisk_compression": "lz4",
+                "shell_mode": 0,
+                "images": [
+                    {"partition": "boot", "file": "boot.img", "size": forged_ota_boot.stat().st_size},
+                    {"partition": "vendor_boot", "file": "vendor_boot.img", "size": vboot_ota.stat().st_size},
+                    {"partition": "dtbo", "file": "dtbo.img", "size": dtbo_ota.stat().st_size},
+                ],
+            }
+            (ota_stage / "boot-manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+            sums = []
+            for fn in (
+                "boot.img",
+                "vendor_boot.img",
+                "dtbo.img",
+                "modules-7.3.8-headless.tar.zst",
+                "boot-manifest.json",
+                "build-info.txt",
+            ):
+                digest = hashlib.sha256((ota_stage / fn).read_bytes()).hexdigest()
+                sums.append(f"{digest}  {fn}")
+            (ota_stage / "SHA256SUMS.txt").write_text("\n".join(sums) + "\n", encoding="utf-8")
+            forged_tar = base / "pdx223-forged-boot.tar.zst"
+            _pack_tar_zst(ota_stage, forged_tar)
+            boot_a_before = h.part_map["boot_a"].read_bytes()
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err:
+                rc = hupd.main(["apply", "--boot-bundle", str(forged_tar), "--kernel-only"], ctx=h.ctx)
+            self.assertEqual(rc, 1)
+            self.assertIn("truncated ANDROID! v4 image", err.getvalue())
+            self.assertEqual(h.part_map["boot_a"].read_bytes(), boot_a_before)
+
 
 if __name__ == "__main__":
     unittest.main()

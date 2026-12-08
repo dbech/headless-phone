@@ -178,7 +178,9 @@ export function evaluatePreflight(input: PreflightEvalInput): PreflightReport {
     }
   }
 
-  const recommendedSlot: SlotName = input.currentSlot ?? "b";
+  const recommendedSlot: SlotName = device.preferDefaultSlot
+    ? device.defaultSlot
+    : (input.currentSlot ?? device.defaultSlot);
 
   return {
     deviceCodename: device.codename,

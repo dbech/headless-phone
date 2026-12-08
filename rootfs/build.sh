@@ -193,6 +193,7 @@ printf '%s\n' "${DEVICE}" > "${CONF_STAGE}/device"
   printf 'DEVICE_SOC=%s\n' "${DEVICE_SOC:-unknown}"
   printf 'KERNEL_BACKEND=%s\n' "${KERNEL_BACKEND:-unknown}"
   printf 'AVB_HASH_FOOTER=%s\n' "${AVB_HASH_FOOTER:-0}"
+  printf 'CHARGE_LIMIT_ENABLED=%s\n' "${CHARGE_LIMIT_ENABLED:-1}"
 } > "${CONF_STAGE}/device.conf"
 {
   printf 'BOOTCTRL_BACKEND=%s\n' "${BOOTCTRL_BACKEND:-none}"
@@ -206,15 +207,6 @@ printf '%s\n' "${DEVICE}" > "${CONF_STAGE}/device"
   printf 'QCOM_AUDIOREACH_TPLG=%s\n' "${QCOM_AUDIOREACH_TPLG:-}"
 } > "${CONF_STAGE}/vendor.conf"
 chmod 0644 "${CONF_STAGE}/device" "${CONF_STAGE}/device.conf" "${CONF_STAGE}/bootctrl.conf" "${CONF_STAGE}/vendor.conf"
-
-CHARGE_LIMIT_HOOKS=()
-if [[ -n "${CHARGE_LIMIT_ENABLED:-}" ]]; then
-  printf 'CHARGE_LIMIT_ENABLED=%s\n' "${CHARGE_LIMIT_ENABLED}" > "${CONF_STAGE}/charge-limit.conf"
-  chmod 0644 "${CONF_STAGE}/charge-limit.conf"
-  CHARGE_LIMIT_HOOKS+=(
-    --customize-hook="install -d -m 0755 \"\$1/etc/headless-phone\" && install -m 0644 '${CONF_STAGE}/charge-limit.conf' \"\$1/etc/headless-phone/charge-limit.conf\""
-  )
-fi
 
 if [[ -n "${VENDOR_BLACKLIST_MODULES:-}" || -n "${VENDOR_MODPROBE_OPTIONS:-}" ]]; then
   {
@@ -405,7 +397,6 @@ mmdebstrap \
   --customize-hook="ln -sf /run/systemd/resolve/stub-resolv.conf \"\$1/etc/resolv.conf\"" \
   --customize-hook="printf 'deb [signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] %s %s main non-free-firmware\ndeb [signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] %s %s-updates main non-free-firmware\ndeb [signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] https://security.debian.org/debian-security %s-security main non-free-firmware\n' '${DEBIAN_MIRROR}' '${DEBIAN_SUITE}' '${DEBIAN_MIRROR}' '${DEBIAN_SUITE}' '${DEBIAN_SUITE}' > \"\$1/etc/apt/sources.list\" && chmod 0644 \"\$1/etc/apt/sources.list\"" \
   "${MODPROBE_HOOKS[@]}" \
-  "${CHARGE_LIMIT_HOOKS[@]}" \
   "${DOCKER_HOOKS[@]}" \
   "${TPU_HOOKS[@]}" \
   "${CAMERA_HOOKS[@]}" \

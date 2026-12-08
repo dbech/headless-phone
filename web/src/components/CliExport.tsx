@@ -70,17 +70,24 @@ export function CliExportDialog({
       return buildNoCloudSeed(config, {
         instanceId: "headless-preview0000",
         frigateSupported,
+        supportsChargeLimit: device.supportsChargeLimit,
         selectedReleaseTag,
         maskSecrets: !revealSecrets,
       });
     } catch {
       return null;
     }
-  }, [open, customize, validation.valid, config, frigateSupported, selectedReleaseTag, revealSecrets]);
+  }, [open, customize, validation.valid, config, frigateSupported, device.supportsChargeLimit, selectedReleaseTag, revealSecrets]);
 
   const nodeYaml = useMemo(
-    () => (open && customize ? buildFlashPyNodeYaml(config, { maskSecrets: !revealSecrets }) : null),
-    [open, customize, config, revealSecrets]
+    () =>
+      open && customize
+        ? buildFlashPyNodeYaml(config, {
+            maskSecrets: !revealSecrets,
+            supportsChargeLimit: device.supportsChargeLimit,
+          })
+        : null,
+    [open, customize, config, revealSecrets, device.supportsChargeLimit]
   );
   const gaps = useMemo(() => (customize ? getNodeYamlUnsupportedSettings(config) : []), [customize, config]);
   const commands = open
@@ -129,8 +136,15 @@ export function CliExportDialog({
                 <ExportBlock
                   title="node.yaml"
                   text={nodeYaml}
-                  copyText={() => buildFlashPyNodeYaml(config)}
-                  onDownload={() => downloadTextFile("node.yaml", buildFlashPyNodeYaml(config))}
+                  copyText={() =>
+                    buildFlashPyNodeYaml(config, { supportsChargeLimit: device.supportsChargeLimit })
+                  }
+                  onDownload={() =>
+                    downloadTextFile(
+                      "node.yaml",
+                      buildFlashPyNodeYaml(config, { supportsChargeLimit: device.supportsChargeLimit })
+                    )
+                  }
                 />
                 {gaps.length > 0 && (
                   <div className="text-sm text-warn">
@@ -152,9 +166,19 @@ export function CliExportDialog({
                         key={name}
                         title={`cloud-init ${name}`}
                         text={content}
-                        copyText={() => buildNoCloudSeed(config, { frigateSupported, maskSecrets: false })[name] ?? ""}
+                        copyText={() =>
+                          buildNoCloudSeed(config, {
+                            frigateSupported,
+                            supportsChargeLimit: device.supportsChargeLimit,
+                            maskSecrets: false,
+                          })[name] ?? ""
+                        }
                         onDownload={() => {
-                          const real = buildNoCloudSeed(config, { frigateSupported, maskSecrets: false })[name];
+                          const real = buildNoCloudSeed(config, {
+                            frigateSupported,
+                            supportsChargeLimit: device.supportsChargeLimit,
+                            maskSecrets: false,
+                          })[name];
                           if (real) downloadTextFile(name, real);
                         }}
                       />

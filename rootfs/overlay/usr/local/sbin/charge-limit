@@ -12,12 +12,29 @@
 
 set -euo pipefail
 
-CHARGE_LIMIT_ENABLED="${CHARGE_LIMIT_ENABLED:-1}"
+CHARGE_LIMIT_ENABLED="${CHARGE_LIMIT_ENABLED:-}"
 CHARGE_START="${CHARGE_START:-55}"
 CHARGE_STOP="${CHARGE_STOP:-70}"
 SYSFS_ROOT="${HEADLESS_SYSFS_ROOT:-/sys}"
 RETRY_SECONDS="${HEADLESS_CHARGE_LIMIT_RETRIES:-15}"
+DEVICE_CONF="${HEADLESS_DEVICE_CONF:-/etc/headless-phone/device.conf}"
 CHARGE_LIMIT_CONF="${HEADLESS_CHARGE_LIMIT_CONF:-/etc/headless-phone/charge-limit.conf}"
+
+# Hardware capability lives in device.conf (separate from user thresholds in charge-limit.conf)
+# so writing custom user thresholds cannot re-enable charge-limit on devices without hardware support.
+DEVICE_CHARGE_LIMIT_ENABLED=""
+if [[ -r "${DEVICE_CONF}" ]]; then
+  DEVICE_CHARGE_LIMIT_ENABLED="$(awk -F= '/^[[:space:]]*CHARGE_LIMIT_ENABLED[[:space:]]*=/{v=$2; gsub(/^[[:space:]"'"'"']+|[[:space:]"'"'"']+$/, "", v); print v}' "${DEVICE_CONF}" | tail -n 1)"
+fi
+
+if [[ "${CHARGE_LIMIT_ENABLED}" != "1" && "${DEVICE_CHARGE_LIMIT_ENABLED}" == "0" ]]; then
+  echo "[charge-limit] disabled by device profile (CHARGE_LIMIT_ENABLED=0 in ${DEVICE_CONF}); leaving defaults"
+  exit 0
+fi
+
+if [[ -z "${CHARGE_LIMIT_ENABLED}" ]]; then
+  CHARGE_LIMIT_ENABLED="${DEVICE_CHARGE_LIMIT_ENABLED:-1}"
+fi
 
 if [[ -r "${CHARGE_LIMIT_CONF}" ]]; then
   # shellcheck source=/dev/null

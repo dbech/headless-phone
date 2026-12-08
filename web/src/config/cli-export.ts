@@ -58,7 +58,10 @@ export function getNodeYamlUnsupportedSettings(cfg: HeadlessConfig): string[] {
  * Render a `node.yaml` file consumable directly by `python tools/flash.py --config node.yaml`
  * and `python tools/mkconfig.py --config node.yaml`.
  */
-export function buildFlashPyNodeYaml(cfg: HeadlessConfig, options?: { maskSecrets?: boolean }): string {
+export function buildFlashPyNodeYaml(
+  cfg: HeadlessConfig,
+  options?: { maskSecrets?: boolean; supportsChargeLimit?: boolean }
+): string {
   const mask = Boolean(options?.maskSecrets);
   const validation = validateHeadlessConfig(cfg);
   const gaps = getNodeYamlUnsupportedSettings(cfg);
@@ -116,7 +119,7 @@ export function buildFlashPyNodeYaml(cfg: HeadlessConfig, options?: { maskSecret
     extraRuncmd.push(`timedatectl set-timezone ${cfg.timezone.trim()} || true`);
   }
   const { start, stop } = resolveChargeThresholds(cfg);
-  if (start !== DEFAULT_CHARGE_START || stop !== DEFAULT_CHARGE_STOP) {
+  if (options?.supportsChargeLimit !== false && (start !== DEFAULT_CHARGE_START || stop !== DEFAULT_CHARGE_STOP)) {
     extraRuncmd.push(
       `printf 'CHARGE_START=${start}\\nCHARGE_STOP=${stop}\\n' > /etc/headless-phone/charge-limit.conf && (systemctl restart charge-limit.service 2>/dev/null || systemctl restart headless-charge-limit.service)`
     );

@@ -64,7 +64,12 @@ def _cstr(raw: bytes) -> str:
     return raw.split(b"\x00", 1)[0].decode("utf-8", errors="replace")
 
 
-def _read_exact(fp: BinaryIO, n: int, name: str) -> bytes:
+def _read_exact(fp: BinaryIO, n: int, name: str, limit: int | None = None) -> bytes:
+    if limit is not None and fp.tell() + n > limit:
+        avail = max(0, limit - fp.tell())
+        raise ValueError(
+            f"{name or 'image'}: truncated header (wanted {n} bytes, got {avail} within {limit}-byte bound)"
+        )
     buf = fp.read(n)
     if len(buf) != n:
         raise ValueError(f"{name or 'image'}: truncated header (wanted {n} bytes, got {len(buf)})")
@@ -121,19 +126,25 @@ def _peek_magic(fp: BinaryIO, offset: int, size: int, total_size: int) -> bytes:
     return fp.read(min(8, size, total_size - offset))
 
 
-def parse_boot_image_stream(fp: BinaryIO, name: str = "") -> dict[str, Any]:
+def parse_boot_image_stream(fp: BinaryIO, name: str = "", *, max_size: int | None = None) -> dict[str, Any]:
     """Parse Android boot/init_boot (v0-v4), vendor_boot/vendor_kernel_boot (v3-v4), dtbo, or vbmeta."""
     label = name or "image"
     fp.seek(0, io.SEEK_END)
-    total_size = fp.tell()
+    file_size = fp.tell()
+    if max_size is not None:
+        if max_size < 0 or max_size > file_size:
+            raise ValueError(f"{label}: invalid max_size={max_size} (file_size={file_size})")
+        total_size = max_size
+    else:
+        total_size = file_size
     fp.seek(0)
-    magic8 = fp.read(8)
+    magic8 = fp.read(min(8, total_size))
 
     if len(magic8) < 4:
         raise ValueError(f"{label}: file too short ({total_size} bytes)")
 
     if magic8 == BOOT_MAGIC:
-        hdr_words = struct.unpack("<9I", _read_exact(fp, 36, label))
+        hdr_words = struct.unpack("<9I", _read_exact(fp, 36, label, total_size))
         header_version = hdr_words[8]
         if header_version > 4:
             raise ValueError(f"{label}: unsupported ANDROID! header_version={header_version}")
@@ -162,11 +173,11 @@ def parse_boot_image_stream(fp: BinaryIO, name: str = "") -> dict[str, Any]:
                 raise ValueError(
                     f"{label}: page_size={page_size} smaller than ANDROID! v{header_version} header ({min_hdr_size} bytes)"
                 )
-            os_val = struct.unpack("<I", _read_exact(fp, 4, label))[0]
-            product_name = _cstr(_read_exact(fp, 16, label))
-            cmdline = _cstr(_read_exact(fp, 512, label))
-            _read_exact(fp, 32, label)  # id/sha
-            extra_cmdline = _cstr(_read_exact(fp, 1024, label))
+            os_val = struct.unpack("<I", _read_exact(fp, 4, label, total_size))[0]
+            product_name = _cstr(_read_exact(fp, 16, label, total_size))
+            cmdline = _cstr(_read_exact(fp, 512, label, total_size))
+            _read_exact(fp, 32, label, total_size)  # id/sha
+            extra_cmdline = _cstr(_read_exact(fp, 1024, label, total_size))
             raw_cmdline = cmdline + extra_cmdline
             full_cmdline = raw_cmdline.strip()
             rec_dtbo_size = 0
@@ -175,9 +186,11 @@ def parse_boot_image_stream(fp: BinaryIO, name: str = "") -> dict[str, Any]:
             dtb_size = 0
             dtb_addr = 0
             if header_version in (1, 2):
-                rec_dtbo_size, rec_dtbo_offset, header_size = struct.unpack("<IQI", _read_exact(fp, 16, label))
+                rec_dtbo_size, rec_dtbo_offset, header_size = struct.unpack(
+                    "<IQI", _read_exact(fp, 16, label, total_size)
+                )
             if header_version == 2:
-                dtb_size, dtb_addr = struct.unpack("<IQ", _read_exact(fp, 12, label))
+                dtb_size, dtb_addr = struct.unpack("<IQ", _read_exact(fp, 12, label, total_size))
             if header_version == 1 and header_size != 1648:
                 raise ValueError(f"{label}: invalid ANDROID! v1 header_size={header_size} (expected 1648)")
             if header_version == 2 and header_size != 1660:
@@ -256,8 +269,8 @@ def parse_boot_image_stream(fp: BinaryIO, name: str = "") -> dict[str, Any]:
             raise ValueError(
                 f"{label}: invalid ANDROID! v{header_version} header_size={header_size} (expected {expected_hdr_size})"
             )
-        cmdline = _cstr(_read_exact(fp, 1536, label))
-        sig_size = struct.unpack("<I", _read_exact(fp, 4, label))[0] if header_version >= 4 else 0
+        cmdline = _cstr(_read_exact(fp, 1536, label, total_size))
+        sig_size = struct.unpack("<I", _read_exact(fp, 4, label, total_size))[0] if header_version >= 4 else 0
         os_ver, os_patch = _decode_os_version_patch_level(os_val)
         page_size = BOOT_V3_PAGESIZE
         k_off = page_size
@@ -306,14 +319,14 @@ def parse_boot_image_stream(fp: BinaryIO, name: str = "") -> dict[str, Any]:
             kernel_addr,
             ramdisk_addr,
             vendor_ramdisk_size,
-        ) = struct.unpack("<5I", _read_exact(fp, 20, label))
+        ) = struct.unpack("<5I", _read_exact(fp, 20, label, total_size))
         if header_version not in (3, 4):
             raise ValueError(f"{label}: unsupported VNDRBOOT header_version={header_version}")
         _validate_page_size(page_size, label)
-        cmdline = _cstr(_read_exact(fp, 2048, label))
-        tags_addr = struct.unpack("<I", _read_exact(fp, 4, label))[0]
-        product_name = _cstr(_read_exact(fp, 16, label))
-        header_size, dtb_size, dtb_addr = struct.unpack("<IIQ", _read_exact(fp, 16, label))
+        cmdline = _cstr(_read_exact(fp, 2048, label, total_size))
+        tags_addr = struct.unpack("<I", _read_exact(fp, 4, label, total_size))[0]
+        product_name = _cstr(_read_exact(fp, 16, label, total_size))
+        header_size, dtb_size, dtb_addr = struct.unpack("<IIQ", _read_exact(fp, 16, label, total_size))
         expected_vhdr_size = 2112 if header_version == 3 else 2128
         if header_size != expected_vhdr_size:
             raise ValueError(
@@ -337,7 +350,7 @@ def parse_boot_image_stream(fp: BinaryIO, name: str = "") -> dict[str, Any]:
         bootconfig_size = 0
         total_pages = hdr_pages + rd_pages + dtb_pages
         if header_version >= 4:
-            table_size, entry_num, entry_size, bootconfig_size = struct.unpack("<4I", _read_exact(fp, 16, label))
+            table_size, entry_num, entry_size, bootconfig_size = struct.unpack("<4I", _read_exact(fp, 16, label, total_size))
             table_pages = _num_pages(table_size, page_size)
             table_off = page_size * (hdr_pages + rd_pages + dtb_pages)
             min_entry = 12 + VENDOR_RAMDISK_NAME_SIZE + 4 * VENDOR_RAMDISK_BOARD_ID_WORDS
@@ -364,8 +377,8 @@ def parse_boot_image_stream(fp: BinaryIO, name: str = "") -> dict[str, Any]:
             for idx in range(entry_num):
                 e_off = table_off + idx * entry_size
                 fp.seek(e_off)
-                r_size, r_off, r_type = struct.unpack("<3I", _read_exact(fp, 12, label))
-                r_name = _cstr(_read_exact(fp, VENDOR_RAMDISK_NAME_SIZE, label))
+                r_size, r_off, r_type = struct.unpack("<3I", _read_exact(fp, 12, label, total_size))
+                r_name = _cstr(_read_exact(fp, VENDOR_RAMDISK_NAME_SIZE, label, total_size))
                 if r_off + r_size > vendor_ramdisk_size:
                     raise ValueError(
                         f"{label}: vendor ramdisk entry {idx} out of bounds ({r_off}+{r_size} > {vendor_ramdisk_size})"
@@ -385,7 +398,7 @@ def parse_boot_image_stream(fp: BinaryIO, name: str = "") -> dict[str, Any]:
             if bootconfig_size > 0:
                 fp.seek(bc_off)
                 bootconfig_text = (
-                    _read_exact(fp, bootconfig_size, label).rstrip(b"\x00").decode("utf-8", errors="replace").strip()
+                    _read_exact(fp, bootconfig_size, label, total_size).rstrip(b"\x00").decode("utf-8", errors="replace").strip()
                 )
         else:
             if total_size < min_size:
@@ -427,7 +440,7 @@ def parse_boot_image_stream(fp: BinaryIO, name: str = "") -> dict[str, Any]:
             raise ValueError(f"{label}: truncated DTBO header ({total_size} bytes)")
         fp.seek(0)
         magic_be, dtbo_total, hdr_sz, entry_sz, entry_cnt, entries_off, page_sz, ver = struct.unpack(
-            ">8I", _read_exact(fp, 32, label)
+            ">8I", _read_exact(fp, 32, label, total_size)
         )
         if hdr_sz < 32 or dtbo_total < hdr_sz or total_size < dtbo_total:
             raise ValueError(
@@ -442,7 +455,7 @@ def parse_boot_image_stream(fp: BinaryIO, name: str = "") -> dict[str, Any]:
         min_payload_off = entries_off + entry_cnt * entry_sz
         for idx in range(entry_cnt):
             fp.seek(entries_off + idx * entry_sz)
-            dt_size, dt_offset = struct.unpack(">2I", _read_exact(fp, 8, label))
+            dt_size, dt_offset = struct.unpack(">2I", _read_exact(fp, 8, label, total_size))
             if dt_size == 0 or dt_offset < min_payload_off or dt_offset + dt_size > dtbo_total or dt_offset + dt_size > total_size:
                 raise ValueError(
                     f"{label}: DTBO entry {idx} payload out of bounds (offset={dt_offset}, size={dt_size}, total={dtbo_total}, file={total_size})"
@@ -469,7 +482,7 @@ def parse_boot_image_stream(fp: BinaryIO, name: str = "") -> dict[str, Any]:
         if total_size < AVB_HEADER_SIZE:
             raise ValueError(f"{label}: truncated AVB0 vbmeta header ({total_size} bytes, need >={AVB_HEADER_SIZE})")
         fp.seek(0)
-        avb_hdr = _read_exact(fp, AVB_HEADER_SIZE, label)
+        avb_hdr = _read_exact(fp, AVB_HEADER_SIZE, label, total_size)
         (
             _magic,
             req_major,
@@ -521,13 +534,13 @@ def parse_boot_image_stream(fp: BinaryIO, name: str = "") -> dict[str, Any]:
     raise ValueError(f"{label}: unrecognized Android image magic {magic8!r}")
 
 
-def parse_boot_image_bytes(data: bytes, name: str = "") -> dict[str, Any]:
-    return parse_boot_image_stream(io.BytesIO(data), name=name)
+def parse_boot_image_bytes(data: bytes, name: str = "", *, max_size: int | None = None) -> dict[str, Any]:
+    return parse_boot_image_stream(io.BytesIO(data), name=name, max_size=max_size)
 
 
-def parse_boot_image_file(path: pathlib.Path) -> dict[str, Any]:
+def parse_boot_image_file(path: pathlib.Path, *, max_size: int | None = None) -> dict[str, Any]:
     with path.open("rb") as fp:
-        return parse_boot_image_stream(fp, name=path.name)
+        return parse_boot_image_stream(fp, name=path.name, max_size=max_size)
 
 
 def parse_avb_footer_bytes(raw: bytes) -> dict[str, Any] | None:

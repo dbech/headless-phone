@@ -2465,6 +2465,171 @@ class PosixMultiDeviceTests(unittest.TestCase):
             self.assertNotEqual(r_bad_kimg.returncode, 0)
             self.assertIn("unsupported KERNEL_IMAGE='Image.zstd'", r_bad_kimg.stderr)
 
+    def test_charge_limit_device_conf_gating_survives_user_thresholds(self) -> None:
+        script = REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / "sbin" / "charge-limit"
+        with tempfile.TemporaryDirectory() as td:
+            td_path = pathlib.Path(td)
+            dev_conf = td_path / "device.conf"
+            user_conf = td_path / "charge-limit.conf"
+            fake_sys = td_path / "sys"
+            fake_sys.mkdir()
+
+            # Device profile disables charge-limit; even custom user thresholds cannot re-enable retries.
+            dev_conf.write_text("DEVICE_CODENAME=pdx223\nCHARGE_LIMIT_ENABLED=0\n", encoding="utf-8")
+            user_conf.write_text("CHARGE_START=60\nCHARGE_STOP=80\n", encoding="utf-8")
+            res = subprocess.run(
+                ["bash", str(script)],
+                env={
+                    **os.environ,
+                    "HEADLESS_DEVICE_CONF": str(dev_conf),
+                    "HEADLESS_CHARGE_LIMIT_CONF": str(user_conf),
+                    "HEADLESS_SYSFS_ROOT": str(fake_sys),
+                    "HEADLESS_CHARGE_LIMIT_RETRIES": "5",
+                },
+                capture_output=True,
+                text=True,
+                timeout=3,
+            )
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertIn("disabled by device profile", res.stdout)
+
+            # Device with capability enabled still lets user disable charge-limit in charge-limit.conf.
+            dev_conf.write_text("DEVICE_CODENAME=raven\nCHARGE_LIMIT_ENABLED=1\n", encoding="utf-8")
+            user_conf.write_text("CHARGE_LIMIT_ENABLED=0\n", encoding="utf-8")
+            res_user_off = subprocess.run(
+                ["bash", str(script)],
+                env={
+                    **os.environ,
+                    "HEADLESS_DEVICE_CONF": str(dev_conf),
+                    "HEADLESS_CHARGE_LIMIT_CONF": str(user_conf),
+                    "HEADLESS_SYSFS_ROOT": str(fake_sys),
+                    "HEADLESS_CHARGE_LIMIT_RETRIES": "5",
+                },
+                capture_output=True,
+                text=True,
+                timeout=3,
+            )
+            self.assertEqual(res_user_off.returncode, 0, res_user_off.stdout + res_user_off.stderr)
+            self.assertIn("disabled via CHARGE_LIMIT_ENABLED=0", res_user_off.stdout)
+
+    @unittest.skipUnless(
+        shutil.which("dtc") and shutil.which("fdtget") and shutil.which("fdtoverlay"),
+        "requires device-tree-compiler (dtc, fdtget, fdtoverlay)",
+    )
+    def test_kernel_build_prebuilt_dtbo_enforces_symbols_and_fdtoverlay(self) -> None:
+        build_sh_text = (REPO_ROOT / "kernel" / "build.sh").read_text(encoding="utf-8")
+        # Extract the exact HAS_DTBO=1 verification block from build_mainline() and run it directly.
+        start_marker = '  if [[ "${HAS_DTBO:-0}" == "1" ]]; then'
+        end_marker = '  make "${make_args[@]}" "INSTALL_MOD_PATH=${KERNEL_OUT}"'
+        s_idx = build_sh_text.index(start_marker)
+        e_idx = build_sh_text.index(end_marker, s_idx)
+        dtbo_block = build_sh_text[s_idx:e_idx]
+        harness = (
+            "#!/usr/bin/env bash\n"
+            "set -euo pipefail\n"
+            "run_block() {\n"
+            f"{dtbo_block}\n"
+            "}\n"
+            "run_block\n"
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = pathlib.Path(td)
+            runner = td_path / "run_dtbo.sh"
+            runner.write_text(harness, encoding="utf-8")
+
+            base_dts = td_path / "base.dts"
+            base_dts.write_text(
+                '/dts-v1/;\n/ {\n    compatible = "test,board";\n    firmware: firmware {\n    };\n};\n',
+                encoding="utf-8",
+            )
+            base_dtb = td_path / "test.dtb"
+            subprocess.run(["dtc", "-@", "-I", "dts", "-O", "dtb", "-o", str(base_dtb), str(base_dts)], check=True)
+
+            ovl_dts = td_path / "ovl.dts"
+            ovl_dts.write_text(
+                '/dts-v1/;\n/plugin/;\n&firmware {\n    test-prop = "ok";\n};\n',
+                encoding="utf-8",
+            )
+            ovl_dtbo = td_path / "ovl.dtbo"
+            subprocess.run(["dtc", "-@", "-I", "dts", "-O", "dtb", "-o", str(ovl_dtbo), str(ovl_dts)], check=True)
+            ovl_bytes = ovl_dtbo.read_bytes()
+
+            # Wrap single overlay blob in a valid DTBO table (0xd7b7ab1e)
+            dtbo_img = td_path / "prebuilt.dtbo.img"
+            hdr = struct.pack(">8I", 0xD7B7AB1E, 64 + len(ovl_bytes), 32, 32, 1, 32, 4096, 0)
+            ent = struct.pack(">8I", len(ovl_bytes), 64, 0, 0, 0, 0, 0, 0)
+            dtbo_img.write_bytes(hdr + ent + ovl_bytes)
+
+            kout = td_path / "kout"
+            (kout / "dtbs").mkdir(parents=True)
+            shutil.copy2(base_dtb, kout / "test.dtb")
+
+            common_env = {
+                **os.environ,
+                "HAS_DTBO": "1",
+                "DTBO_FILE": "dtbo.img",
+                "PREBUILT_DTBO": str(dtbo_img),
+                "DTB_FILES": "qcom/test.dtb",
+                "REQUIRED_DTB_SYMBOLS": "firmware",
+                "BUILD_MODE": "custom",
+                "KERNEL_OUT": str(kout),
+                "REPO_ROOT": str(REPO_ROOT),
+                "boot_img_dir": str(td_path),
+                "kbuild_out": str(td_path),
+            }
+
+            # 1. Valid PREBUILT_DTBO + required symbol passes cleanly
+            ok = subprocess.run(["bash", str(runner)], env=common_env, capture_output=True, text=True)
+            self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
+
+            # 2. Missing required symbol MUST fail even with PREBUILT_DTBO
+            bad_sym = subprocess.run(
+                ["bash", str(runner)],
+                env={**common_env, "REQUIRED_DTB_SYMBOLS": "firmware missing_sym"},
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(bad_sym.returncode, 0)
+            self.assertIn("missing_sym", bad_sym.stderr)
+
+            # 3. Missing fdtoverlay MUST fail closed (not warn and continue)
+            no_ovl_bin = td_path / "bin_no_fdtoverlay"
+            no_ovl_bin.mkdir()
+            for tool in ("bash", "cp", "rm", "mkdir", "mktemp", "basename", "python3", "fdtget"):
+                src_tool = shutil.which(tool)
+                if src_tool:
+                    (no_ovl_bin / tool).symlink_to(src_tool)
+            no_fdto = subprocess.run(
+                ["bash", str(runner)],
+                env={**common_env, "PATH": str(no_ovl_bin)},
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(no_fdto.returncode, 0)
+            self.assertIn("fdtoverlay (device-tree-compiler) is required", no_fdto.stderr)
+
+            # 4. Incompatible PREBUILT_DTBO overlay referencing a nonexistent symbol MUST fail fdtoverlay
+            bad_ovl_dts = td_path / "bad_ovl.dts"
+            bad_ovl_dts.write_text('/dts-v1/;\n/plugin/;\n&nonexistent_node {\n    status = "okay";\n};\n', encoding="utf-8")
+            bad_ovl_dtbo = td_path / "bad_ovl.dtbo"
+            subprocess.run(["dtc", "-@", "-I", "dts", "-O", "dtb", "-o", str(bad_ovl_dtbo), str(bad_ovl_dts)], check=True)
+            bad_bytes = bad_ovl_dtbo.read_bytes()
+            bad_img = td_path / "bad.dtbo.img"
+            bad_img.write_bytes(
+                struct.pack(">8I", 0xD7B7AB1E, 64 + len(bad_bytes), 32, 32, 1, 32, 4096, 0)
+                + struct.pack(">8I", len(bad_bytes), 64, 0, 0, 0, 0, 0, 0)
+                + bad_bytes
+            )
+            bad_merge = subprocess.run(
+                ["bash", str(runner)],
+                env={**common_env, "PREBUILT_DTBO": str(bad_img)},
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(bad_merge.returncode, 0)
+            self.assertIn("fdtoverlay failed", bad_merge.stderr)
+
 
 class PortableHwStatusTests(unittest.TestCase):
     def test_gs101_schema_and_generic_non_gs101_hardware_status(self) -> None:

@@ -344,12 +344,20 @@ def verify_readonly_dm(dm_name: str, expected_table: str) -> bool:
     return got_lines == want_lines
 
 
-def mount_vendor(super_dev: pathlib.Path, mountpoint: pathlib.Path, preferred_suffix: str | None) -> bool:
+def mount_vendor(
+    super_dev: pathlib.Path,
+    mountpoint: pathlib.Path,
+    preferred_suffix: str | None,
+    *,
+    noexec: bool = False,
+) -> bool:
     # Always resolve and validate the expected LP vendor extents first so even an
     # already-mounted /vendor is verified against the expected read-only DM device.
     # Try booted slot's LP metadata first; if its vendor partition has no extents
     # (common when factory Android flashed super to slot _a and Linux runs on slot _b),
     # explicitly log and fall back to the opposite slot.
+    mount_opts = "ro,nosuid,nodev,noexec" if noexec else "ro"
+    required_opts = {"ro", "nosuid", "nodev", "noexec"} if noexec else {"ro"}
     primary_slot = 1 if preferred_suffix == "_b" else 0
     slot_order = [(primary_slot, "_b" if primary_slot == 1 else "_a")]
     other_slot = 1 - primary_slot
@@ -390,14 +398,18 @@ def mount_vendor(super_dev: pathlib.Path, mountpoint: pathlib.Path, preferred_su
     existing_mount = get_mount_entry(mountpoint)
     if existing_mount is not None:
         src, opts = existing_mount
-        if "ro" not in opts or not same_block_device(pathlib.Path(src), dm_dev) or not verify_readonly_dm(DM_NAME, expected_table):
+        if (
+            not required_opts.issubset(set(opts))
+            or not same_block_device(pathlib.Path(src), dm_dev)
+            or not verify_readonly_dm(DM_NAME, expected_table)
+        ):
             print(
                 f"[mount-vendor] ERROR: existing mount on {mountpoint} ({src}, opts={','.join(opts)}) "
-                f"does not match verified read-only {dm_dev}; refusing reuse",
+                f"does not match verified read-only {dm_dev} (require {mount_opts}); refusing reuse",
                 file=sys.stderr,
             )
             return False
-        print(f"[mount-vendor] {mountpoint} is already mounted from verified read-only {dm_dev}")
+        print(f"[mount-vendor] {mountpoint} is already mounted from verified read-only {dm_dev} ({mount_opts})")
         return True
 
     created_dm = False
@@ -428,12 +440,29 @@ def mount_vendor(super_dev: pathlib.Path, mountpoint: pathlib.Path, preferred_su
             return False
 
         mountpoint.mkdir(parents=True, exist_ok=True)
-        res = subprocess.run(["mount", "-o", "ro", str(dm_dev), str(mountpoint)], capture_output=True, text=True, check=False)
+        res = subprocess.run(["mount", "-o", mount_opts, str(dm_dev), str(mountpoint)], capture_output=True, text=True, check=False)
         if res.returncode != 0:
             print(f"[mount-vendor] ERROR: mount {dm_dev} -> {mountpoint} failed: {res.stderr.strip()}", file=sys.stderr)
             if created_dm:
                 remove_dm_mapping(DM_NAME)
             return False
+        if noexec:
+            post_mount = get_mount_entry(mountpoint)
+            if (
+                post_mount is None
+                or not required_opts.issubset(set(post_mount[1]))
+                or not same_block_device(pathlib.Path(post_mount[0]), dm_dev)
+            ):
+                got_desc = f"{post_mount[0]}, opts={','.join(post_mount[1])}" if post_mount else "missing"
+                print(
+                    f"[mount-vendor] ERROR: post-mount verification failed on {mountpoint} "
+                    f"({got_desc}; require {mount_opts})",
+                    file=sys.stderr,
+                )
+                subprocess.run(["umount", str(mountpoint)], capture_output=True, text=True, check=False)
+                if created_dm:
+                    remove_dm_mapping(DM_NAME)
+                return False
     except Exception as exc:
         print(f"[mount-vendor] ERROR: unexpected failure while mounting {dm_dev}: {exc}", file=sys.stderr)
         if created_dm:
@@ -443,7 +472,7 @@ def mount_vendor(super_dev: pathlib.Path, mountpoint: pathlib.Path, preferred_su
     total_mib = sum(n for n, _, _ in chosen_exts) * SECTOR_SIZE // (1024 * 1024)
     print(
         f"[mount-vendor] mounted slot {chosen_slot} {chosen_name} "
-        f"({total_mib} MiB, {len(chosen_exts)} extent(s)) -> {mountpoint} (block-level ro)"
+        f"({total_mib} MiB, {len(chosen_exts)} extent(s)) -> {mountpoint} (block-level {mount_opts})"
     )
     return True
 
@@ -1149,10 +1178,10 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     suffix = read_slot_suffix()
-    if not mount_vendor(super_dev, args.mountpoint, suffix):
+    qcom_subdir = cfg.get("QCOM_FIRMWARE_SUBDIR", "").strip()
+    if not mount_vendor(super_dev, args.mountpoint, suffix, noexec=bool(qcom_subdir)):
         return 1
 
-    qcom_subdir = cfg.get("QCOM_FIRMWARE_SUBDIR", "").strip()
     if qcom_subdir:
         stage_qcom_firmware(
             subdir=qcom_subdir,

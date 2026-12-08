@@ -332,6 +332,142 @@ class TestFastbootProductsAllowlist(unittest.TestCase):
             with self.assertRaisesRegex(SystemExit, "refusing symlinked manifest image"):
                 flash.resolve_boot_plan(bdir)
 
+    def test_unknown_bundle_cannot_alias_trusted_profile_or_bypass_xperia_avb(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            bdir = Path(td)
+            # Untrusted bundle naming an unknown device but aliasing XQ-CT72 without AVB footers
+            self._build_bundle(bdir, fastboot_products=["evil-unknown", "XQ-CT72"], with_avb_footers=False)
+            mpath = bdir / "boot-manifest.json"
+            mdata = json.loads(mpath.read_text(encoding="utf-8"))
+            mdata["device"] = "evil-unknown"
+            mpath.write_text(json.dumps(mdata), encoding="utf-8")
+
+            with mock.patch("flash.subprocess.run") as mock_run:
+                with self.assertRaisesRegex(SystemExit, "belonging to trusted profile 'pdx223'"):
+                    flash.main(["--boot-dir", str(bdir), "--slot", "a"])
+                mock_run.assert_not_called()
+
+            # Direct preflight_fastboot_device call with untrusted device aliasing XQ-CT72 must fail closed
+            plan, meta = flash.resolve_boot_plan(bdir)
+            targets = [(f"{p}_a", fp) for p, fp in plan]
+            fake_getvar = subprocess.CompletedProcess(
+                ["fastboot"],
+                0,
+                "",
+                "\n".join(
+                    [
+                        "(bootloader) product:XQ-CT72",
+                        "(bootloader) unlocked:yes",
+                        "(bootloader) slot-count:2",
+                        "(bootloader) current-slot:a",
+                        "(bootloader) has-slot:boot:yes",
+                        "(bootloader) has-slot:vendor_boot:yes",
+                        "(bootloader) partition-size:boot_a:0x20000",
+                        "(bootloader) partition-size:vendor_boot_a:0x20000",
+                    ]
+                ),
+            )
+            with mock.patch("flash.subprocess.run", return_value=fake_getvar):
+                with self.assertRaisesRegex(SystemExit, "belongs to trusted profile 'pdx223'"):
+                    flash.preflight_fastboot_device(
+                        fastboot="fastboot",
+                        serial="QV7701SECG",
+                        expected_device=meta["device"],
+                        allowed_products=meta["fastboot_products"],
+                        slot="a",
+                        ram_boot=False,
+                        flash_targets=targets,
+                        planned_boot_parts={"boot", "vendor_boot"},
+                        require_avb_footer=False,
+                    )
+
+            # Even when caller passes require_avb_footer=False for pdx223 against live XQ-CT72,
+            # preflight must still enforce pdx223's trusted AVB hash-footer requirement.
+            self._build_bundle(bdir, fastboot_products=["pdx223", "XQ-CT72"], with_avb_footers=False)
+            plan_noavb, meta_noavb = flash.resolve_boot_plan(bdir)
+            targets_noavb = [(f"{p}_a", fp) for p, fp in plan_noavb]
+            with mock.patch("flash.subprocess.run", return_value=fake_getvar):
+                with self.assertRaisesRegex(SystemExit, "AVB hash footer check failed"):
+                    flash.preflight_fastboot_device(
+                        fastboot="fastboot",
+                        serial="QV7701SECG",
+                        expected_device=meta_noavb["device"],
+                        allowed_products=meta_noavb["fastboot_products"],
+                        slot="a",
+                        ram_boot=False,
+                        flash_targets=targets_noavb,
+                        planned_boot_parts={"boot", "vendor_boot"},
+                        require_avb_footer=False,
+                    )
+
+    def test_avb_validation_rejects_sections_outside_original_image_size(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            bdir = Path(td)
+            self._build_bundle(bdir, fastboot_products=["pdx223", "XQ-CT72"], with_avb_footers=True)
+
+            # Forge a boot.img whose AVB digest covers only the first 4096-byte header page while
+            # declaring kernel_size=4096 + ramdisk_size=4096 outside original_image_size.
+            hdr_only = bytearray(4096)
+            hdr_only[0:8] = b"ANDROID!"
+            struct.pack_into("<IIIII", hdr_only, 8, 4096, 4096, 0, 1584, 0)
+            struct.pack_into("<I", hdr_only, 40, 4)
+            forged_boot = bdir / "boot.img"
+            forged_boot.write_bytes(bytes(hdr_only))
+            avb_footer.add_hash_footer(
+                image_path=forged_boot,
+                partition_name="boot",
+                partition_size=131072,
+                salt=b"\x33" * 32,
+            )
+            # Confirm raw AVB footer alone passes, while bounded Android image parsing catches the truncation!
+            avb_info = avb_footer.verify_hash_footer(
+                image_path=forged_boot,
+                expected_partition="boot",
+                expected_partition_size=131072,
+            )
+            self.assertEqual(avb_info["original_image_size"], 4096)
+
+            mpath = bdir / "boot-manifest.json"
+            mdata = json.loads(mpath.read_text(encoding="utf-8"))
+            mdata["images"][0]["size"] = forged_boot.stat().st_size
+            mpath.write_text(json.dumps(mdata), encoding="utf-8")
+
+            with self.assertRaisesRegex(SystemExit, "truncated ANDROID! v4 image"):
+                flash.main(["--boot-dir", str(bdir), "--slot", "a", "--dry-run"])
+
+            plan, meta = flash.resolve_boot_plan(bdir)
+            targets = [(f"{p}_a", fp) for p, fp in plan]
+            fake_getvar = subprocess.CompletedProcess(
+                ["fastboot"],
+                0,
+                "",
+                "\n".join(
+                    [
+                        "(bootloader) product:XQ-CT72",
+                        "(bootloader) unlocked:yes",
+                        "(bootloader) slot-count:2",
+                        "(bootloader) current-slot:a",
+                        "(bootloader) has-slot:boot:yes",
+                        "(bootloader) has-slot:vendor_boot:yes",
+                        "(bootloader) partition-size:boot_a:0x20000",
+                        "(bootloader) partition-size:vendor_boot_a:0x20000",
+                    ]
+                ),
+            )
+            with mock.patch("flash.subprocess.run", return_value=fake_getvar):
+                with self.assertRaisesRegex(SystemExit, "truncated ANDROID! v4 image"):
+                    flash.preflight_fastboot_device(
+                        fastboot="fastboot",
+                        serial="QV7701SECG",
+                        expected_device=meta["device"],
+                        allowed_products=meta["fastboot_products"],
+                        slot="a",
+                        ram_boot=False,
+                        flash_targets=targets,
+                        planned_boot_parts={"boot", "vendor_boot"},
+                        require_avb_footer=True,
+                    )
+
 
 class TestHwStatusEnodataResilience(unittest.TestCase):
     def test_read_text_handles_sysfs_enodata_and_type_error(self) -> None:

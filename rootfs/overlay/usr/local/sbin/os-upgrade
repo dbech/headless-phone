@@ -41,6 +41,7 @@ import secrets
 import shutil
 import signal
 import stat
+import struct
 import subprocess
 import sys
 import tarfile
@@ -5019,12 +5020,16 @@ def cmd_apply(
                         )
                     if require_avb_footer:
                         try:
-                            bootimg.verify_avb_hash_footer(
+                            avb_info = bootimg.verify_avb_hash_footer(
                                 img["path"],
                                 expected_partition=img["partition"],
                                 expected_partition_size=part_size,
                             )
-                        except (ValueError, OSError) as exc:
+                            bootimg.parse_boot_image_file(
+                                img["path"],
+                                max_size=int(avb_info["original_image_size"]),
+                            )
+                        except (ValueError, struct.error, OSError) as exc:
                             raise UpdateError(f"AVB hash footer check failed for {partname}: {exc}") from exc
                     part_targets.append(
                         {

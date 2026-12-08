@@ -48,7 +48,7 @@ export function App() {
   const [preflight, setPreflight] = useState<PreflightReport | null>(null);
   const preflightEpochRef = useRef(0);
   const [isConnecting, setIsConnecting] = useState(false);
-  const [targetSlot, setTargetSlot] = useState<SlotName>("b");
+  const [targetSlot, setTargetSlot] = useState<SlotName>(DEFAULT_DEVICE.defaultSlot);
   const [bootloaderRiskAcked, setBootloaderRiskAcked] = useState(false);
   const [experimentalDeviceAcked, setExperimentalDeviceAcked] = useState(false);
 
@@ -68,9 +68,11 @@ export function App() {
   const needsVbmetaGate = imageSelection.vbmeta.mode === "skip";
   const isSwitchingSlot =
     preflight !== null && preflight.currentSlot !== null && targetSlot !== preflight.currentSlot;
+  const isNonDefaultSlot =
+    selectedDevice.preferDefaultSlot && targetSlot !== selectedDevice.defaultSlot;
   const isBootloaderMismatched =
     preflight !== null && preflight.bootloaderAllowlistStatus === "mismatched";
-  const needsBootloaderGate = isSwitchingSlot || isBootloaderMismatched;
+  const needsBootloaderGate = isSwitchingSlot || isBootloaderMismatched || isNonDefaultSlot;
   const needsExperimentalGate =
     selectedDevice.verificationStatus === "experimental" || selectedDevice.bootctrlBackend === "none";
   const includeUserdata = !imageSelection.bootOnly;
@@ -210,7 +212,23 @@ export function App() {
   const handleSelectDevice = (dev: DeviceProfile) => {
     setSelectedDevice(dev);
     invalidatePreflight();
-    setConfig((prev) => ({ ...prev, frigate: { ...prev.frigate, cameras: dev.cameras[0]?.id ?? "rear,front" } }));
+    setTargetSlot(dev.defaultSlot);
+    setConfig((prev) =>
+      withDerivedCustomize(
+        {
+          ...prev,
+          ...(dev.supportsChargeLimit
+            ? {}
+            : {
+                chargePreset: configDefaults.chargePreset,
+                chargeStart: configDefaults.chargeStart,
+                chargeStop: configDefaults.chargeStop,
+              }),
+          frigate: { ...prev.frigate, cameras: dev.cameras[0]?.id ?? "rear,front" },
+        },
+        configDefaults
+      )
+    );
     const latest = releases.find((r) => Boolean(r.devices[dev.codename]?.bootBundle));
     dispatchImage({ type: "select_device", releaseTag: latest?.tag ?? "" });
   };
@@ -246,7 +264,7 @@ export function App() {
     setConfig(createDefaultConfig());
     const latest = releases.find((r) => Boolean(r.devices[selectedDevice.codename]?.bootBundle));
     dispatchImage({ type: "reset_all", releaseTag: latest?.tag ?? "" });
-    setTargetSlot("b");
+    setTargetSlot(selectedDevice.defaultSlot);
     setFormKey((k) => k + 1);
     setStep(0);
   };

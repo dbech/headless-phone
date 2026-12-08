@@ -305,7 +305,20 @@ export function ConnectStep({
               <div className="space-y-4">
                 {needsBootloaderGate && (
                   <Check checked={bootloaderRiskAcked} onChange={onBootloaderRiskAckedChange}>
-                    {isSwitchingSlot && preflight.bootloaderAllowlistStatus === "mismatched" ? (
+                    {device.preferDefaultSlot && targetSlot !== device.defaultSlot ? (
+                      <>
+                        Slot <code>{targetSlot}</code> is kept as the stock Android fallback on {device.name} (
+                        <code>{device.codename}</code>). Select slot <code>{device.defaultSlot}</code> to keep stock
+                        Android intact, or continue anyway to intentionally overwrite slot <code>{targetSlot}</code>.
+                      </>
+                    ) : device.preferDefaultSlot && isSwitchingSlot ? (
+                      <>
+                        Slot <code>{targetSlot}</code> isn't the currently active slot (slot{" "}
+                        <code>{preflight.currentSlot}</code> is active). Installing to slot <code>{targetSlot}</code>{" "}
+                        preserves slot <code>{preflight.currentSlot}</code> as a stock fallback and activates slot{" "}
+                        <code>{targetSlot}</code> after flashing.
+                      </>
+                    ) : isSwitchingSlot && preflight.bootloaderAllowlistStatus === "mismatched" ? (
                       <>
                         Slot <code>{targetSlot}</code> isn't the active slot (its bootloader couldn't be checked and it
                         may fail to boot) and the active bootloader (

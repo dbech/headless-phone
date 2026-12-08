@@ -168,6 +168,8 @@ const DEVICE_METADATA = {
     statusLabel: "Verified live",
     statusSummary:
       "Hardware-verified: wired GigE, Wi-Fi 6, Docker CE, OLED KMS off (0.22 W idle), devinfo A/B slot-success, Tensor Edge TPU, MFC 4K encode, and 4-lens ISP.",
+    defaultSlot: "b",
+    preferDefaultSlot: false,
     supportsFrigate: true,
     ...DEFAULT_USB_METADATA,
     cameras: [
@@ -186,6 +188,8 @@ const DEVICE_METADATA = {
     statusLabel: "Verified live",
     statusSummary:
       "Hardware-verified on mainline Linux: UFS 3.1, OLED off, Wi-Fi 6E, Bluetooth 5.2, Adreno 730 headless GPU, Docker CE, and USB-C dual-role. Automatic A/B boot-success marking is not enabled yet, so reboots count down slot retries until marked successful manually.",
+    defaultSlot: "a",
+    preferDefaultSlot: true,
     supportsFrigate: false,
     usbVendorId: "0fce",
     usbProductId: "0dde",
@@ -203,6 +207,8 @@ const DEVICE_METADATA = {
     statusLabel: "Experimental (profile ready)",
     statusSummary:
       "Shares GS101 raviole kernel & Header v4 layout with raven; awaiting live hardware verification. Uses BOOTCTRL_BACKEND=none (slot-retry-count will decrement across reboots until slot-success is marked manually).",
+    defaultSlot: "b",
+    preferDefaultSlot: false,
     supportsFrigate: true,
     ...DEFAULT_USB_METADATA,
     cameras: [
@@ -242,11 +248,14 @@ export function buildDeviceCatalog() {
       parsed.HAS_VENDOR_BOOT !== undefined ? parsed.HAS_VENDOR_BOOT === "1" : bootHeaderVersion >= 3;
     const hasDtbo = parsed.HAS_DTBO !== undefined ? parsed.HAS_DTBO === "1" : true;
     const avbHashFooter = parsed.AVB_HASH_FOOTER === "1";
+    const supportsChargeLimit = parsed.CHARGE_LIMIT_ENABLED !== "0";
 
     const extra = DEVICE_METADATA[codename] ?? {
       verificationStatus: "experimental",
       statusLabel: "Experimental",
       statusSummary: "Device profile present under devices/.",
+      defaultSlot: "b",
+      preferDefaultSlot: false,
       supportsFrigate: parsed.BUILD_TPU_RUNTIME !== "0" && parsed.BUILD_CAMERA_RUNTIME !== "0",
       ...DEFAULT_USB_METADATA,
       cameras: [
@@ -286,6 +295,9 @@ export function buildDeviceCatalog() {
       verificationStatus: extra.verificationStatus,
       statusLabel: extra.statusLabel,
       statusSummary: extra.statusSummary,
+      defaultSlot: extra.defaultSlot,
+      preferDefaultSlot: extra.preferDefaultSlot,
+      supportsChargeLimit,
       supportsFrigate: extra.supportsFrigate,
       usbVendorId: extra.usbVendorId,
       usbProductId: extra.usbProductId,

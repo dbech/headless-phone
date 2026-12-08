@@ -341,14 +341,53 @@ build_mainline() {
       echo "ERROR: HAS_DTBO=1 requires non-empty DTBO_FILE" >&2
       exit 1
     fi
+    local dtbo_inputs=()
+    local dtbo_unpack_dir=""
     if [[ -n "${PREBUILT_DTBO:-}" ]]; then
       if [[ ! -f "${PREBUILT_DTBO}" ]]; then
         echo "ERROR: PREBUILT_DTBO does not exist: ${PREBUILT_DTBO}" >&2
         exit 1
       fi
       cp "${PREBUILT_DTBO}" "${KERNEL_OUT}/${DTBO_FILE}"
+      dtbo_unpack_dir="$(mktemp -d "${KERNEL_OUT}/dtbs/.prebuilt-dtbo-XXXXXX")"
+      local unpack_list=""
+      if ! unpack_list="$(python3 - "${KERNEL_OUT}/${DTBO_FILE}" "${dtbo_unpack_dir}" <<'PY'
+import pathlib, struct, sys
+
+src = pathlib.Path(sys.argv[1]).read_bytes()
+out_dir = pathlib.Path(sys.argv[2])
+if len(src) < 32:
+    raise SystemExit(f"ERROR: PREBUILT_DTBO too small ({len(src)} bytes)")
+magic, total_sz, hdr_sz, entry_sz, entry_cnt, entries_off, page_sz, ver = struct.unpack(">8I", src[:32])
+if (
+    magic != 0xD7B7AB1E
+    or hdr_sz < 32
+    or total_sz < hdr_sz
+    or total_sz > len(src)
+    or entry_cnt <= 0
+    or entry_sz < 32
+    or entries_off < hdr_sz
+    or entries_off + entry_cnt * entry_sz > total_sz
+):
+    raise SystemExit(
+        f"ERROR: invalid PREBUILT_DTBO header (magic=0x{magic:08x}, total={total_sz}, hdr={hdr_sz}, entries={entry_cnt})"
+    )
+min_payload_off = entries_off + entry_cnt * entry_sz
+for idx in range(entry_cnt):
+    e_off = entries_off + idx * entry_sz
+    sz, off = struct.unpack(">2I", src[e_off : e_off + 8])
+    if sz <= 0 or off < min_payload_off or off + sz > total_sz:
+        raise SystemExit(f"ERROR: PREBUILT_DTBO entry {idx} out of bounds ({off}+{sz} > {total_sz})")
+    p = out_dir / f"entry-{idx}.dtbo"
+    p.write_bytes(src[off : off + sz])
+    print(p)
+PY
+      )"; then
+        rm -rf "${dtbo_unpack_dir}"
+        exit 1
+      fi
+      mapfile -t dtbo_inputs <<< "${unpack_list}"
     elif [[ -n "${DTBO_FILES:-}" || -n "${DTBO_DTS_FILES:-}" ]]; then
-      local dtbo_inputs=()
       for ovl in ${DTBO_FILES:-}; do
         local ovl_src="${boot_img_dir}/dts/${ovl}"
         if [[ ! -f "${ovl_src}" ]]; then
@@ -381,37 +420,72 @@ build_mainline() {
         "${dtc_bin}" -@ -a 8 -I dts -O dtb -o "${ovl_out}" "${dts_src}"
         dtbo_inputs+=("${ovl_out}")
       done
-      if [[ "${BUILD_MODE}" != "baseline" && -n "${REQUIRED_DTB_SYMBOLS:-}" ]]; then
-        if ! command -v fdtget >/dev/null 2>&1; then
-          echo "ERROR: REQUIRED_DTB_SYMBOLS check requires fdtget (device-tree-compiler)" >&2
-          exit 1
+    else
+      echo "ERROR: KERNEL_BACKEND=mainline with HAS_DTBO=1 requires PREBUILT_DTBO, DTBO_FILES, or DTBO_DTS_FILES (or set HAS_DTBO=0)" >&2
+      exit 1
+    fi
+
+    if [[ "${BUILD_MODE}" != "baseline" && -n "${REQUIRED_DTB_SYMBOLS:-}" ]]; then
+      if ! command -v fdtget >/dev/null 2>&1; then
+        [[ -n "${dtbo_unpack_dir}" ]] && rm -rf "${dtbo_unpack_dir}"
+        echo "ERROR: REQUIRED_DTB_SYMBOLS check requires fdtget (device-tree-compiler)" >&2
+        exit 1
+      fi
+      local sym_checked_dtbs=0
+      for dtb in ${DTB_FILES:-}; do
+        local base_dtb="${KERNEL_OUT}/$(basename "${dtb}")"
+        if [[ -f "${base_dtb}" ]]; then
+          sym_checked_dtbs=$((sym_checked_dtbs + 1))
+          for sym in ${REQUIRED_DTB_SYMBOLS}; do
+            if ! fdtget -t s "${base_dtb}" /__symbols__ "${sym}" >/dev/null 2>&1; then
+              [[ -n "${dtbo_unpack_dir}" ]] && rm -rf "${dtbo_unpack_dir}"
+              echo "ERROR: required /__symbols__/${sym} missing in ${base_dtb}" >&2
+              exit 1
+            fi
+          done
         fi
-        for dtb in ${DTB_FILES:-}; do
-          local base_dtb="${KERNEL_OUT}/$(basename "${dtb}")"
-          if [[ -f "${base_dtb}" ]]; then
-            for sym in ${REQUIRED_DTB_SYMBOLS}; do
-              if ! fdtget -t s "${base_dtb}" /__symbols__ "${sym}" >/dev/null 2>&1; then
-                echo "ERROR: required /__symbols__/${sym} missing in ${base_dtb}" >&2
-                exit 1
-              fi
-            done
-          fi
-        done
+      done
+      if [[ "${sym_checked_dtbs}" -eq 0 ]]; then
+        [[ -n "${dtbo_unpack_dir}" ]] && rm -rf "${dtbo_unpack_dir}"
+        echo "ERROR: REQUIRED_DTB_SYMBOLS configured but no base DTB was found to verify" >&2
+        exit 1
       fi
-      if command -v fdtoverlay >/dev/null 2>&1; then
-        for dtb in ${DTB_FILES:-}; do
-          local base_dtb="${KERNEL_OUT}/$(basename "${dtb}")"
-          if [[ -f "${base_dtb}" ]]; then
-            local merged_check="${KERNEL_OUT}/dtbs/.fdtoverlay-check.dtb"
-            for ovl_in in "${dtbo_inputs[@]}"; do
-              fdtoverlay -i "${base_dtb}" -o "${merged_check}" "${ovl_in}"
-            done
+    fi
+
+    if ! command -v fdtoverlay >/dev/null 2>&1; then
+      [[ -n "${dtbo_unpack_dir}" ]] && rm -rf "${dtbo_unpack_dir}"
+      echo "ERROR: fdtoverlay (device-tree-compiler) is required to verify DTBO overlays" >&2
+      exit 1
+    fi
+    if [[ "${#dtbo_inputs[@]}" -eq 0 || -z "${dtbo_inputs[0]}" ]]; then
+      [[ -n "${dtbo_unpack_dir}" ]] && rm -rf "${dtbo_unpack_dir}"
+      echo "ERROR: no DTBO overlay entries found to verify for ${DTBO_FILE}" >&2
+      exit 1
+    fi
+    local ovl_checked_dtbs=0
+    for dtb in ${DTB_FILES:-}; do
+      local base_dtb="${KERNEL_OUT}/$(basename "${dtb}")"
+      if [[ -f "${base_dtb}" ]]; then
+        ovl_checked_dtbs=$((ovl_checked_dtbs + 1))
+        local merged_check="${KERNEL_OUT}/dtbs/.fdtoverlay-check.dtb"
+        for ovl_in in "${dtbo_inputs[@]}"; do
+          if ! fdtoverlay -i "${base_dtb}" -o "${merged_check}" "${ovl_in}"; then
             rm -f "${merged_check}"
+            [[ -n "${dtbo_unpack_dir}" ]] && rm -rf "${dtbo_unpack_dir}"
+            echo "ERROR: fdtoverlay failed applying ${ovl_in} onto ${base_dtb}" >&2
+            exit 1
           fi
         done
-      else
-        echo "WARN: fdtoverlay not found; skipping build-time DTBO merge verification" >&2
+        rm -f "${merged_check}"
       fi
+    done
+    [[ -n "${dtbo_unpack_dir}" ]] && rm -rf "${dtbo_unpack_dir}"
+    if [[ "${ovl_checked_dtbs}" -eq 0 ]]; then
+      echo "ERROR: HAS_DTBO=1 but no base DTB was found for fdtoverlay verification" >&2
+      exit 1
+    fi
+
+    if [[ -z "${PREBUILT_DTBO:-}" ]]; then
       if command -v mkdtimg >/dev/null 2>&1; then
         mkdtimg create "${KERNEL_OUT}/${DTBO_FILE}" "${dtbo_inputs[@]}"
       elif command -v mkdtboimg.py >/dev/null 2>&1; then
@@ -445,9 +519,6 @@ if rem:
 out_path.write_bytes(bytes(out))
 PY
       fi
-    else
-      echo "ERROR: KERNEL_BACKEND=mainline with HAS_DTBO=1 requires PREBUILT_DTBO, DTBO_FILES, or DTBO_DTS_FILES (or set HAS_DTBO=0)" >&2
-      exit 1
     fi
   fi
 

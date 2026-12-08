@@ -35,6 +35,9 @@ export interface DeviceProfile {
   verificationStatus: "verified" | "experimental";
   statusLabel: string;
   statusSummary: string;
+  defaultSlot: "a" | "b";
+  preferDefaultSlot: boolean;
+  supportsChargeLimit: boolean;
   supportsFrigate: boolean;
   usbVendorId: string;
   usbProductId: string;

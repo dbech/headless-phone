@@ -285,6 +285,86 @@ class TestHeadlessMountVendorLifecycle(unittest.TestCase):
                 mock.patch.object(hmv, "verify_readonly_dm", return_value=True),
             ):
                 self.assertTrue(hmv.mount_vendor(sup, mp, "_a"))
+                # Xperia firmware-staging path (noexec=True) MUST reject ro-only existing mounts!
+                self.assertFalse(hmv.mount_vendor(sup, mp, "_a", noexec=True))
+
+            with (
+                mock.patch.object(hmv, "build_dm_table", return_value="0 1000 linear 259:10 2048\n"),
+                mock.patch.object(
+                    hmv,
+                    "get_mount_entry",
+                    return_value=("/dev/dm-0", ["ro", "nosuid", "nodev", "noexec", "relatime"]),
+                ),
+                mock.patch.object(hmv, "same_block_device", return_value=True),
+                mock.patch.object(hmv, "verify_readonly_dm", return_value=True),
+            ):
+                self.assertTrue(hmv.mount_vendor(sup, mp, "_a", noexec=True))
+
+    def test_noexec_mount_enforces_and_verifies_ro_nosuid_nodev_noexec(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            sup = self._make_two_slot_super(td, populate_b=False)
+            mp = pathlib.Path(td) / "vendor"
+            cmds: list[list[str]] = []
+
+            def ok_run(cmd, **kwargs):
+                cmds.append(cmd)
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            # Happy path: fresh mount passes -o ro,nosuid,nodev,noexec and post-mount verifies all 4 flags.
+            with (
+                mock.patch.object(hmv, "build_dm_table", return_value="0 1000 linear 259:10 2048\n"),
+                mock.patch.object(
+                    hmv,
+                    "get_mount_entry",
+                    side_effect=[None, ("/dev/dm-0", ["ro", "nosuid", "nodev", "noexec", "relatime"])],
+                ),
+                mock.patch.object(hmv, "same_block_device", return_value=True),
+                mock.patch.object(hmv, "verify_readonly_dm", return_value=True),
+                mock.patch.object(pathlib.Path, "exists", return_value=False),
+                mock.patch.object(hmv.subprocess, "run", side_effect=ok_run),
+            ):
+                self.assertTrue(hmv.mount_vendor(sup, mp, "_a", noexec=True))
+            mount_cmds = [c for c in cmds if c[0] == "mount"]
+            self.assertEqual(mount_cmds, [["mount", "-o", "ro,nosuid,nodev,noexec", f"/dev/mapper/{hmv.DM_NAME}", str(mp)]])
+
+            # Post-mount missing noexec fails closed, unmounts, and removes newly created DM device.
+            cmds.clear()
+            with (
+                mock.patch.object(hmv, "build_dm_table", return_value="0 1000 linear 259:10 2048\n"),
+                mock.patch.object(
+                    hmv,
+                    "get_mount_entry",
+                    side_effect=[None, ("/dev/dm-0", ["ro", "relatime"])],
+                ),
+                mock.patch.object(hmv, "same_block_device", return_value=True),
+                mock.patch.object(hmv, "verify_readonly_dm", return_value=True),
+                mock.patch.object(pathlib.Path, "exists", return_value=False),
+                mock.patch.object(hmv.subprocess, "run", side_effect=ok_run),
+            ):
+                self.assertFalse(hmv.mount_vendor(sup, mp, "_a", noexec=True))
+            self.assertEqual([c[0] for c in cmds], ["dmsetup", "mount", "umount", "dmsetup"])
+
+            # main() enables noexec when QCOM_FIRMWARE_SUBDIR is configured and keeps Pixel ro when empty.
+            for qcom_subdir, expect_noexec in (("qcom/sm8450/Sony/pdx223", True), ("", False)):
+                with (
+                    mock.patch.object(
+                        hmv,
+                        "read_config",
+                        return_value={
+                            "BOOT_DEVICE": "1d84000.ufshc",
+                            "WIFI_MODULE": "",
+                            "VENDOR_MODULES": "",
+                            "QCOM_FIRMWARE_SUBDIR": qcom_subdir,
+                            "QCOM_AUDIOREACH_TPLG": "",
+                        },
+                    ),
+                    mock.patch.object(hmv, "wait_for_super_device", return_value=sup),
+                    mock.patch.object(hmv, "read_slot_suffix", return_value="_a"),
+                    mock.patch.object(hmv, "mount_vendor", return_value=True) as mock_mv,
+                    mock.patch.object(hmv, "stage_qcom_firmware"),
+                ):
+                    self.assertEqual(hmv.main(["--mountpoint", str(mp), "--no-modprobe"]), 0)
+                    mock_mv.assert_called_once_with(sup, mp, "_a", noexec=expect_noexec)
 
     def test_refuses_writable_or_mismatched_existing_dm_without_removing_it(self) -> None:
         with tempfile.TemporaryDirectory() as td:

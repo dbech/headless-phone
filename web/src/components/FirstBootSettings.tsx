@@ -297,55 +297,57 @@ export function FirstBootSettings({ device, config, onChange, validation, frigat
               )}
             </Group>
 
-            <Group title="Battery">
-              <Field
-                id="cfg-charge"
-                label="Charge limit"
-                hint="Keeps the battery healthy while the phone stays plugged in."
-                className="sm:max-w-xs"
-              >
-                <select
+            {device.supportsChargeLimit && (
+              <Group title="Battery">
+                <Field
                   id="cfg-charge"
-                  className="input"
-                  value={config.chargePreset}
-                  onChange={(e) => handleChargePreset(e.target.value as ChargeLimitPreset)}
+                  label="Charge limit"
+                  hint="Keeps the battery healthy while the phone stays plugged in."
+                  className="sm:max-w-xs"
                 >
-                  {(Object.keys(CHARGE_PRESET_VALUES) as Array<Exclude<ChargeLimitPreset, "custom">>).map((p) => (
-                    <option key={p} value={p}>
-                      {CHARGE_PRESET_VALUES[p].start}–{CHARGE_PRESET_VALUES[p].stop}%
-                      {p === "server-safe" ? " (default)" : ""}
-                    </option>
-                  ))}
-                  <option value="custom">Custom</option>
-                </select>
-              </Field>
-              {config.chargePreset === "custom" && (
-                <div className="grid max-w-sm grid-cols-2 gap-5">
-                  <Field id="cfg-cstart" label="Start at %">
-                    <input
-                      id="cfg-cstart"
-                      type="number"
-                      min={20}
-                      max={99}
-                      className="input font-mono"
-                      value={thresholds.start}
-                      onChange={(e) => set("chargeStart", Number.parseInt(e.target.value, 10) || 20)}
-                    />
-                  </Field>
-                  <Field id="cfg-cstop" label="Stop at %">
-                    <input
-                      id="cfg-cstop"
-                      type="number"
-                      min={21}
-                      max={100}
-                      className="input font-mono"
-                      value={thresholds.stop}
-                      onChange={(e) => set("chargeStop", Number.parseInt(e.target.value, 10) || 70)}
-                    />
-                  </Field>
-                </div>
-              )}
-            </Group>
+                  <select
+                    id="cfg-charge"
+                    className="input"
+                    value={config.chargePreset}
+                    onChange={(e) => handleChargePreset(e.target.value as ChargeLimitPreset)}
+                  >
+                    {(Object.keys(CHARGE_PRESET_VALUES) as Array<Exclude<ChargeLimitPreset, "custom">>).map((p) => (
+                      <option key={p} value={p}>
+                        {CHARGE_PRESET_VALUES[p].start}–{CHARGE_PRESET_VALUES[p].stop}%
+                        {p === "server-safe" ? " (default)" : ""}
+                      </option>
+                    ))}
+                    <option value="custom">Custom</option>
+                  </select>
+                </Field>
+                {config.chargePreset === "custom" && (
+                  <div className="grid max-w-sm grid-cols-2 gap-5">
+                    <Field id="cfg-cstart" label="Start at %">
+                      <input
+                        id="cfg-cstart"
+                        type="number"
+                        min={20}
+                        max={99}
+                        className="input font-mono"
+                        value={thresholds.start}
+                        onChange={(e) => set("chargeStart", Number.parseInt(e.target.value, 10) || 20)}
+                      />
+                    </Field>
+                    <Field id="cfg-cstop" label="Stop at %">
+                      <input
+                        id="cfg-cstop"
+                        type="number"
+                        min={21}
+                        max={100}
+                        className="input font-mono"
+                        value={thresholds.stop}
+                        onChange={(e) => set("chargeStop", Number.parseInt(e.target.value, 10) || 70)}
+                      />
+                    </Field>
+                  </div>
+                )}
+              </Group>
+            )}
 
             <Group title="Workloads">
               <p className="text-sm text-muted">Docker CE is preinstalled.</p>

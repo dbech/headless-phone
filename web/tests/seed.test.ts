@@ -172,6 +172,18 @@ describe("cloud-init NoCloud seed generation (tools/mkconfig.py parity + extensi
     expect(seed["user-data"]).toContain("defer: false");
     expect(seed["user-data"]).toContain("CHARGE_START=60");
     expect(seed["user-data"]).toContain("CHARGE_STOP=80");
+
+    // Devices without hardware charge-limit support (e.g. pdx223) never emit charge-limit.conf or runcmd writes
+    const seedUnsupported = buildNoCloudSeed(cfg, {
+      instanceId: "headless-test04b",
+      supportsChargeLimit: false,
+    });
+    expect(seedUnsupported["user-data"]).not.toContain("charge-limit.conf");
+    expect(seedUnsupported["user-data"]).not.toContain("CHARGE_START=");
+
+    const nodeYamlUnsupported = buildFlashPyNodeYaml(cfg, { supportsChargeLimit: false });
+    expect(nodeYamlUnsupported).not.toContain("charge-limit.conf");
+    expect(nodeYamlUnsupported).not.toContain("CHARGE_START=");
   });
 
   it("gates Frigate bootstrap on rootfs support and emits SHA-256 verified non-blocking timer", () => {

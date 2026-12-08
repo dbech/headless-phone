@@ -197,6 +197,7 @@ export function buildNoCloudSeed(
   options?: {
     instanceId?: string;
     frigateSupported?: boolean;
+    supportsChargeLimit?: boolean;
     selectedReleaseTag?: string | null;
     rootfsCliLayout?: "descriptive" | "legacy" | "mixed" | "none";
     maskSecrets?: boolean;
@@ -263,7 +264,7 @@ export function buildNoCloudSeed(
   // Non-deferred write_files (executed in cloud-config.service, before charge-limit.service).
   const writeFiles: Array<{ path: string; permissions: string; owner: string; content: string }> = [];
   const { start, stop } = resolveChargeThresholds(cfg);
-  if (start !== DEFAULT_CHARGE_START || stop !== DEFAULT_CHARGE_STOP) {
+  if (options?.supportsChargeLimit !== false && (start !== DEFAULT_CHARGE_START || stop !== DEFAULT_CHARGE_STOP)) {
     writeFiles.push({
       path: "/etc/headless-phone/charge-limit.conf",
       permissions: "0644",
