@@ -2,7 +2,7 @@ import { useEffect, useState, type ReactNode } from "react";
 import { describeWebUsbError, type WebUsbFastbootClient } from "../fastboot/client";
 import type { SlotName } from "../fastboot/guardrails";
 import { runFastbootPreflight, type PreflightReport } from "../fastboot/preflight";
-import type { DeviceProfile } from "../types/devices";
+import { matchesDeviceProduct, type DeviceProfile } from "../types/devices";
 import type { BrowserEnvironment } from "./Environment";
 import { Check, Disclosure, Notice, StepTitle, cx } from "./ui";
 
@@ -125,7 +125,8 @@ export function ConnectStep({
     setErrorMsg(null);
   };
 
-  const connectLabel = preflight ? "Reconnect" : "Connect Pixel";
+  const connectLabel = preflight ? "Reconnect" : "Connect phone";
+  const productMatched = preflight !== null && matchesDeviceProduct(preflight.product, device);
   const hint = gatesSatisfied
     ? null
     : !preflight
@@ -140,25 +141,33 @@ export function ConnectStep({
 
       <section className="space-y-4">
         <ol className="list-decimal space-y-1.5 pl-5 marker:text-faint">
-          <li>Power off the phone.</li>
-          <li>
-            Hold <strong className="font-medium">Volume Down + Power</strong> until Fastboot Mode appears.
-          </li>
-          <li>Connect it to this computer with a USB-C data cable.</li>
+          {device.fastbootEntrySteps.map((step) => (
+            <li key={step}>{step}</li>
+          ))}
         </ol>
         <p className="text-sm text-faint">The bootloader must be unlocked.</p>
 
         <Disclosure summary="USB driver help">
           <div className="space-y-4 text-sm text-muted">
             <DriverNote title="Windows" detected={env.os === "windows"}>
-              Install the Google USB Driver, or use Zadig to bind WinUSB to <code>Android Bootloader Interface</code>{" "}
-              (<code>18d1:4ee0</code>). Close <code>adb</code>, <code>fastboot</code> and Android Studio so they don't hold
-              the device.
+              {device.usbVendorId === "0fce" ? (
+                <>
+                  Install the Sony Xperia USB driver, or use Zadig to bind WinUSB to{" "}
+                  <code>{device.fastbootInterfaceLabel}</code> (<code>{device.usbVendorId}:{device.usbProductId}</code>
+                  ). Close <code>adb</code>, <code>fastboot</code> and Android Studio so they don't hold the device.
+                </>
+              ) : (
+                <>
+                  Install the Google USB Driver, or use Zadig to bind WinUSB to{" "}
+                  <code>{device.fastbootInterfaceLabel}</code> (<code>{device.usbVendorId}:{device.usbProductId}</code>
+                  ). Close <code>adb</code>, <code>fastboot</code> and Android Studio so they don't hold the device.
+                </>
+              )}
             </DriverNote>
             <DriverNote title="Linux" detected={env.os === "linux"}>
-              Allow your user to access Google's vendor ID, then reload udev and replug the phone:
+              Allow your user to access your phone's USB vendor ID, then reload udev and replug the phone:
               <pre className="codeblock mt-2">
-                {'SUBSYSTEM=="usb", ATTR{idVendor}=="18d1", MODE="0666", GROUP="plugdev"'}
+                {`SUBSYSTEM=="usb", ATTR{idVendor}=="${device.usbVendorId}", MODE="0666", GROUP="plugdev"`}
               </pre>
             </DriverNote>
             <DriverNote title="macOS" detected={env.os === "macos"}>
@@ -242,8 +251,12 @@ export function ConnectStep({
           <section className="border-t border-line pt-6">
             <h2 className="mb-3 text-base font-semibold">Checks</h2>
             <ul className="space-y-2 text-sm">
-              <CheckRow status={preflight.product.toLowerCase() === device.codename ? "pass" : "fail"}>
-                Phone is a {device.name} ({device.codename})
+              <CheckRow status={productMatched ? "pass" : "fail"}>
+                Phone is a {device.name} (
+                {productMatched && preflight.product.trim() !== device.codename
+                  ? `${device.codename} · ${preflight.product.trim()}`
+                  : device.codename}
+                )
               </CheckRow>
               <CheckRow status={preflight.unlocked ? "pass" : "fail"}>Bootloader is unlocked</CheckRow>
               <CheckRow status={preflight.isUserspace ? "fail" : "pass"}>
@@ -254,7 +267,9 @@ export function ConnectStep({
                   ? `Bootloader version is supported (${preflight.versionBootloader})`
                   : preflight.bootloaderAllowlistStatus === "mismatched"
                     ? `Bootloader version (${preflight.versionBootloader || "unknown"}) is untested`
-                    : "Experimental device — no verified bootloader list"}
+                    : device.verificationStatus === "verified"
+                      ? `Bootloader (${preflight.versionBootloader || "unknown"}) — automatic boot-success marking not enabled yet`
+                      : "Experimental device — no verified bootloader list"}
               </CheckRow>
             </ul>
 
@@ -314,14 +329,19 @@ export function ConnectStep({
                 {needsVbmetaGate && (
                   <Check checked={vbmetaAttested} onChange={onVbmetaAttestedChange}>
                     AVB verification is already disabled on slot <code>{targetSlot}</code> (for example from a previous{" "}
-                    <code>headless-phone</code> install). For a first install over stock Android/GrapheneOS, go back and
-                    set Verified Boot to Automatic under Image options.
+                    <code>headless-phone</code> install). For a first install over stock Android
+                    {device.soc === "gs101" ? "/GrapheneOS" : ""}, go back and set Verified Boot to Automatic under Image
+                    options.
+                    {device.avbHashFooter
+                      ? " Boot images for this device also require AVB hash footers (included in headless-phone builds)."
+                      : ""}
                   </Check>
                 )}
                 {needsExperimentalGate && (
                   <Check checked={experimentalDeviceAcked} onChange={onExperimentalDeviceAckedChange}>
-                    {device.name} ({device.codename}) is an experimental profile without automatic boot-success marking;
-                    reboots will count down slot retries until marked successful manually.
+                    {device.verificationStatus === "experimental"
+                      ? `${device.name} (${device.codename}) is an experimental profile without automatic boot-success marking; reboots will count down slot retries until marked successful manually.`
+                      : `${device.name} (${device.codename}) does not mark A/B slot success automatically yet; reboots will count down slot retries until marked successful manually.`}
                   </Check>
                 )}
                 {includeUserdata && (

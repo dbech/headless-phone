@@ -12,14 +12,21 @@
 
 set -euo pipefail
 
+CHARGE_LIMIT_ENABLED="${CHARGE_LIMIT_ENABLED:-1}"
 CHARGE_START="${CHARGE_START:-55}"
 CHARGE_STOP="${CHARGE_STOP:-70}"
 SYSFS_ROOT="${HEADLESS_SYSFS_ROOT:-/sys}"
 RETRY_SECONDS="${HEADLESS_CHARGE_LIMIT_RETRIES:-15}"
+CHARGE_LIMIT_CONF="${HEADLESS_CHARGE_LIMIT_CONF:-/etc/headless-phone/charge-limit.conf}"
 
-if [[ -r /etc/headless-phone/charge-limit.conf ]]; then
+if [[ -r "${CHARGE_LIMIT_CONF}" ]]; then
   # shellcheck source=/dev/null
-  source /etc/headless-phone/charge-limit.conf
+  source "${CHARGE_LIMIT_CONF}"
+fi
+
+if [[ "${CHARGE_LIMIT_ENABLED}" == "0" ]]; then
+  echo "[charge-limit] disabled via CHARGE_LIMIT_ENABLED=0; leaving defaults"
+  exit 0
 fi
 
 if ! [[ "${CHARGE_START}" =~ ^[0-9]+$ && "${CHARGE_STOP}" =~ ^[0-9]+$ ]]; then
@@ -100,6 +107,26 @@ apply_end_only_threshold() {
   return 1
 }
 
+detect_ready_battery_supply() {
+  local ps name ptype status_val
+  for ps in "${SYSFS_ROOT}/class/power_supply"/*; do
+    [[ -d "${ps}" ]] || continue
+    name="${ps##*/}"
+    ptype="$(tr -d '[:space:]' < "${ps}/type" 2>/dev/null || true)"
+    if [[ "${ptype,,}" != "battery" && "${name}" != "battery" && "${name}" != *-bat ]]; then
+      continue
+    fi
+    if [[ -r "${ps}/status" ]]; then
+      status_val="$(tr -d '[:space:]' < "${ps}/status" 2>/dev/null || true)"
+      if [[ -n "${status_val}" ]]; then
+        printf '%s\n' "${name}"
+        return 0
+      fi
+    fi
+  done
+  return 1
+}
+
 FOUND_TARGET=""
 LAST_ERR="no supported hardware charge-threshold sysfs node appeared"
 shopt -s nullglob
@@ -140,6 +167,18 @@ for attempt in $(seq 1 "${RETRY_SECONDS}"); do
   fi
 
   if [[ -z "${TARGET}" ]]; then
+    if [[ ! -d "${SYSFS_ROOT}/devices/platform/google,charger" ]]; then
+      ready_bat="$(detect_ready_battery_supply || true)"
+      if [[ -n "${ready_bat}" ]]; then
+        if [[ "${ready_bat}" == "qcom-battmgr-bat" || "${ready_bat}" == *-battmgr-bat ]]; then
+          echo "[charge-limit] battery supply ${ready_bat} is ready without hardware charge-threshold sysfs support; leaving defaults"
+          exit 0
+        elif (( attempt >= 3 )); then
+          echo "[charge-limit] battery supply ${ready_bat} is ready without hardware charge-threshold sysfs support after $((attempt - 1))s; leaving defaults"
+          exit 0
+        fi
+      fi
+    fi
     if (( attempt < RETRY_SECONDS )); then
       sleep 1
     fi

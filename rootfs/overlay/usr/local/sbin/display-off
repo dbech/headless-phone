@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import errno
 import fcntl
 import glob
 import os
@@ -172,7 +173,14 @@ def power_off_card(card_path: str) -> tuple[int, int]:
     failures = 0
     eligible = 0
     try:
-        crtcs, conns = get_resources(fd)
+        try:
+            crtcs, conns = get_resources(fd)
+        except OSError as exc:
+            if exc.errno in (errno.EOPNOTSUPP, errno.ENOTSUP):
+                # Render-only DRM GPU (e.g. Qualcomm Adreno with separate_gpu_kms=1)
+                # has no KMS display pipeline or connectors to power off.
+                return 0, 0
+            raise
         if not crtcs or not conns:
             return 0, 0
         for conn_id in conns:

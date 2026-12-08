@@ -12,7 +12,7 @@ import { createDefaultConfig, validateHeadlessConfig, type HeadlessConfig } from
 import { WebUsbFastbootClient, type FastbootLogEntry } from "./fastboot/client";
 import type { SlotName } from "./fastboot/guardrails";
 import type { PreflightReport } from "./fastboot/preflight";
-import { DEVICE_CATALOG, DOCS_URL, type DeviceProfile } from "./types/devices";
+import { DEVICE_CATALOG, DOCS_URL, matchesDeviceProduct, type DeviceProfile } from "./types/devices";
 import {
   createInitialImageFlowState,
   findSelectedRelease,
@@ -71,12 +71,13 @@ export function App() {
   const isBootloaderMismatched =
     preflight !== null && preflight.bootloaderAllowlistStatus === "mismatched";
   const needsBootloaderGate = isSwitchingSlot || isBootloaderMismatched;
-  const needsExperimentalGate = selectedDevice.verificationStatus === "experimental";
+  const needsExperimentalGate =
+    selectedDevice.verificationStatus === "experimental" || selectedDevice.bootctrlBackend === "none";
   const includeUserdata = !imageSelection.bootOnly;
   const preflightMatchesSession =
     preflight !== null &&
     preflight.deviceCodename === selectedDevice.codename &&
-    preflight.product.toLowerCase() === selectedDevice.codename.toLowerCase() &&
+    matchesDeviceProduct(preflight.product, selectedDevice) &&
     preflight.usbSessionId > 0 &&
     preflight.usbSessionId === fastbootClient.sessionId &&
     fastbootClient.sessionState === "connected";
@@ -95,15 +96,16 @@ export function App() {
       : null;
   const frigateBlockedTag =
     selectedReleaseTag && isKnownFrigateIncompatibleTag(selectedReleaseTag) ? selectedReleaseTag : null;
+  const frigateSupported = selectedDevice.supportsFrigate && !frigateBlockedTag;
 
   const validation = useMemo(
     () =>
       validateHeadlessConfig(config, {
         allowedCameraIds: selectedDevice.cameras.map((c) => c.id),
-        frigateSupported: !frigateBlockedTag,
+        frigateSupported,
         selectedReleaseTag,
       }),
-    [config, selectedDevice.cameras, frigateBlockedTag, selectedReleaseTag]
+    [config, selectedDevice.cameras, frigateSupported, selectedReleaseTag]
   );
 
   const configureBlocker =
@@ -163,12 +165,12 @@ export function App() {
     void loadReleases();
   }, [loadReleases]);
 
-  // Turn the Frigate preset off whenever a known-incompatible release (v0.1.0) is selected.
+  // Turn the Frigate preset off whenever an incompatible device or release (v0.1.0) is selected.
   useEffect(() => {
-    if (frigateBlockedTag && config.frigate.enabled) {
+    if (!frigateSupported && config.frigate.enabled) {
       setConfig((prev) => withDerivedCustomize({ ...prev, frigate: { ...prev.frigate, enabled: false } }, configDefaults));
     }
-  }, [frigateBlockedTag, config.frigate.enabled, configDefaults]);
+  }, [frigateSupported, config.frigate.enabled, configDefaults]);
 
   const invalidatePreflight = useCallback(() => {
     preflightEpochRef.current += 1;
@@ -369,9 +371,10 @@ export function App() {
         device={selectedDevice}
         config={config}
         bootOnly={imageSelection.bootOnly}
-        includeVbmeta={imageSelection.vbmeta.mode !== "skip"}
+        vbmetaMode={imageSelection.vbmeta.mode}
+        customVbmetaFileName={imageSelection.vbmeta.file?.name ?? null}
         targetSlot={targetSlot}
-        frigateSupported={!frigateBlockedTag}
+        frigateSupported={frigateSupported}
         selectedReleaseTag={selectedReleaseTag}
       />
     </div>

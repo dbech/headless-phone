@@ -30,6 +30,8 @@ BOOT_MAGIC = b"ANDROID!"
 VENDOR_BOOT_MAGIC = b"VNDRBOOT"
 DTBO_MAGIC = 0xD7B7AB1E
 AVB_MAGIC = b"AVB0"
+AVB_FOOTER_MAGIC = b"AVBf"
+AVB_FOOTER_SIZE = 64
 BOOT_V3_PAGESIZE = 4096
 VENDOR_RAMDISK_NAME_SIZE = 32
 VENDOR_RAMDISK_BOARD_ID_WORDS = 16
@@ -39,6 +41,14 @@ VENDOR_RAMDISK_TYPES = {
     2: "recovery",
     3: "dlkm",
 }
+GENERIC_HARDWARE_HINTS = frozenset({"android", "pixel", "qcom", "mtk", "exynos"})
+QCOM_PARTITIONS = ("xbl", "abl", "aop")
+QCOM_SOC_PREFIXES = ("sm", "sdm", "qcm", "sc", "qcs", "msm", "qcom")
+QCOM_SOC_RE = re.compile(
+    r"(?:^|[^A-Za-z0-9])((?:SM|SDM|QCM|SC|QCS)[0-9]{4}|SDM[0-9]{3})(?:[^A-Za-z0-9]|$)",
+    re.IGNORECASE,
+)
+QCOM_VARIANT_RE = re.compile(r"(?:^|[^A-Za-z0-9])(?:SM|SDM|QCM|QCS)_", re.IGNORECASE)
 
 BOOT_IMAGE_FILENAMES = (
     "boot.img",
@@ -191,6 +201,8 @@ def detect_compression(magic: bytes) -> str:
         return "raw-cpio"
     if magic[:4] == b"\xd0\x0d\xfe\xed":
         return "dtb"
+    if len(magic) >= 60 and magic[56:60] == b"ARM\x64":
+        return "uncompressed"
     return "unknown"
 
 
@@ -198,7 +210,15 @@ def _peek_magic(fp: BinaryIO, offset: int, size: int, total_size: int) -> bytes:
     if size <= 0 or offset < 0 or offset >= total_size:
         return b""
     fp.seek(offset)
-    return fp.read(min(8, size, total_size - offset))
+    return fp.read(min(64, size, total_size - offset))
+
+
+def _has_avb_footer(fp: BinaryIO, total_size: int) -> bool:
+    """Detect trailing 64-byte AVB footer (`AVBf` magic) at EOF."""
+    if total_size < AVB_FOOTER_SIZE:
+        return False
+    fp.seek(total_size - AVB_FOOTER_SIZE)
+    return fp.read(4) == AVB_FOOTER_MAGIC
 
 
 def parse_boot_image_stream(fp: BinaryIO, name: str = "") -> dict[str, Any]:
@@ -206,6 +226,7 @@ def parse_boot_image_stream(fp: BinaryIO, name: str = "") -> dict[str, Any]:
     label = name or "image"
     fp.seek(0, io.SEEK_END)
     total_size = fp.tell()
+    has_avb_footer = _has_avb_footer(fp, total_size)
     fp.seek(0)
     magic8 = fp.read(8)
 
@@ -223,6 +244,7 @@ def parse_boot_image_stream(fp: BinaryIO, name: str = "") -> dict[str, Any]:
             "magic": "ANDROID!",
             "header_version": header_version,
             "file_size": total_size,
+            "has_avb_footer": has_avb_footer,
         }
         if header_version < 3:
             (
@@ -469,6 +491,7 @@ def parse_boot_image_stream(fp: BinaryIO, name: str = "") -> dict[str, Any]:
             "magic": "VNDRBOOT",
             "header_version": header_version,
             "file_size": total_size,
+            "has_avb_footer": has_avb_footer,
             "page_size": page_size,
             "header_size": header_size,
             "kernel_addr": kernel_addr,
@@ -515,6 +538,7 @@ def parse_boot_image_stream(fp: BinaryIO, name: str = "") -> dict[str, Any]:
             "magic": f"0x{magic_be:08x}",
             "version": ver,
             "file_size": total_size,
+            "has_avb_footer": has_avb_footer,
             "table_total_size": dtbo_total,
             "header_size": hdr_sz,
             "entry_size": entry_sz,
@@ -564,6 +588,7 @@ def parse_boot_image_stream(fp: BinaryIO, name: str = "") -> dict[str, Any]:
             "auth_data_block_size": auth_sz,
             "aux_data_block_size": aux_sz,
             "file_size": total_size,
+            "has_avb_footer": has_avb_footer,
         }
 
     raise ValueError(f"{label}: unrecognized Android image magic {magic8!r}")
@@ -647,7 +672,7 @@ def extract_image_product_hints(images: dict[str, Any], source_path: Path | None
             txt = str(info.get(text_key) or "")
             for m in re.finditer(r'androidboot\.hardware\s*=\s*"?([a-zA-Z0-9_-]+)"?', txt):
                 hw = m.group(1).lower()
-                if hw not in ("android", "pixel"):
+                if hw not in GENERIC_HARDWARE_HINTS:
                     hints.add(hw)
     return hints
 
@@ -808,6 +833,17 @@ def classify_fastboot_layout(kv: dict[str, str]) -> dict[str, Any]:
     has_super = part_present("super")
     has_devinfo = part_present("devinfo")
     has_misc = part_present("misc")
+    has_qcom_parts = any(part_present(p) for p in QCOM_PARTITIONS)
+
+    bl_str = kv.get("version-bootloader", "")
+    variant_str = kv.get("variant", "")
+    detected_soc = ""
+    for text in (bl_str, variant_str):
+        m_soc = QCOM_SOC_RE.search(text)
+        if m_soc:
+            detected_soc = m_soc.group(1).lower()
+            break
+    is_qcom = bool(has_qcom_parts or detected_soc or QCOM_VARIANT_RE.search(variant_str))
 
     if vendor_kboot_present and init_boot_present:
         layout = "header-v4-5part"
@@ -830,6 +866,8 @@ def classify_fastboot_layout(kv: dict[str, str]) -> dict[str, Any]:
 
     if not has_ab:
         bootctrl_hint = "none"
+    elif is_qcom:
+        bootctrl_hint = "gpt-ab (verify on hardware; keep none initially)"
     elif has_devinfo:
         bootctrl_hint = "devinfo (or verify gpt-ab/bcb)"
     elif has_misc:
@@ -839,9 +877,9 @@ def classify_fastboot_layout(kv: dict[str, str]) -> dict[str, Any]:
 
     return {
         "product": kv.get("product", ""),
-        "variant": kv.get("variant", ""),
+        "variant": variant_str,
         "hw_revision": kv.get("hw-revision", ""),
-        "bootloader": kv.get("version-bootloader", ""),
+        "bootloader": bl_str,
         "baseband": kv.get("version-baseband", ""),
         "unlocked": kv.get("unlocked", ""),
         "secure": kv.get("secure", ""),
@@ -851,6 +889,8 @@ def classify_fastboot_layout(kv: dict[str, str]) -> dict[str, Any]:
         "has_super": has_super,
         "has_devinfo": has_devinfo,
         "has_misc": has_misc,
+        "is_qcom": is_qcom,
+        "detected_soc": detected_soc,
         "has_init_boot": init_boot_present if has_part_table else None,
         "has_vendor_boot": vendor_boot_present if has_part_table else None,
         "has_vendor_kernel_boot": vendor_kboot_present if has_part_table else None,
@@ -891,18 +931,68 @@ def _split_base_offset(addr: int | None, base: int) -> str:
     return f"0x{addr:08x}"
 
 
+DEVICES_DIR = Path(__file__).resolve().parent.parent / "devices"
+
+
 def _shell_quote_double(val: str) -> str:
     return val.replace("\\", "\\\\").replace('"', '\\"').replace("$", "\\$").replace("`", "\\`")
 
 
+def _load_known_device_aliases() -> dict[str, tuple[str, list[str]]]:
+    """Scan devices/*/device.env to map lowercase device/SKU aliases to (canonical_codename, known_aliases)."""
+    aliases: dict[str, tuple[str, list[str]]] = {}
+    if not DEVICES_DIR.is_dir():
+        return aliases
+    for env_path in sorted(DEVICES_DIR.glob("*/device.env")):
+        fields: dict[str, str] = {}
+        try:
+            text = env_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for raw_line in text.splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            m = re.match(r'^([A-Z0-9_]+)\s*=\s*(?:"([^"]*)"|\'([^\']*)\'|([^\s#]+))', line)
+            if m:
+                key = m.group(1)
+                val = next(g for g in m.groups()[1:] if g is not None)
+                fields[key] = val.strip()
+        codename = (fields.get("DEVICE_CODENAME") or env_path.parent.name).strip().lower()
+        if not codename:
+            continue
+        raw_products = [
+            tok.strip()
+            for tok in re.split(r"[\s,]+", fields.get("FASTBOOT_PRODUCTS", ""))
+            if tok.strip()
+        ]
+        known_aliases = list(dict.fromkeys([codename, *raw_products]))
+        for alias in known_aliases:
+            aliases[alias.lower()] = (codename, known_aliases)
+    return aliases
+
+
+def _canonicalize_device_codename(
+    name: str,
+    aliases: dict[str, tuple[str, list[str]]] | None = None,
+) -> str:
+    norm = name.strip().lower()
+    if not norm:
+        return ""
+    alias_map = _load_known_device_aliases() if aliases is None else aliases
+    hit = alias_map.get(norm)
+    return hit[0] if hit is not None else norm
+
+
 def _infer_device_codename(adb_info: dict[str, Any] | None, fastboot_info: dict[str, Any] | None) -> str:
+    aliases = _load_known_device_aliases()
     fb_prod = (fastboot_info or {}).get("product") or ""
     if fb_prod:
-        return str(fb_prod).strip().lower()
+        return _canonicalize_device_codename(str(fb_prod), aliases)
     props = (adb_info or {}).get("props") or {}
     for key in ("ro.product.device", "ro.build.product"):
         if props.get(key):
-            return str(props[key]).strip().lower()
+            return _canonicalize_device_codename(str(props[key]), aliases)
     return ""
 
 
@@ -916,20 +1006,60 @@ def generate_device_env_draft(
     props = (adb_info or {}).get("props") or {}
     fb = fastboot_info or {}
     imgs = image_info or {}
+    aliases = _load_known_device_aliases()
 
     codename = _infer_device_codename(adb_info, fastboot_info)
     if not codename and imgs:
-        img_hints = extract_image_product_hints(imgs)
+        img_hints = {_canonicalize_device_codename(h, aliases) for h in extract_image_product_hints(imgs)}
+        img_hints.discard("")
         if len(img_hints) == 1:
             codename = next(iter(img_hints))
     codename = codename or "unknown"
     model = (props.get("ro.product.model") or f"Unknown ({codename})").strip()
+
+    fb_soc = str(fb.get("detected_soc") or "").strip().lower()
+    if not fb_soc:
+        for text in (str(fb.get("bootloader") or ""), str(fb.get("variant") or "")):
+            m_soc = QCOM_SOC_RE.search(text)
+            if m_soc:
+                fb_soc = m_soc.group(1).lower()
+                break
+
+    def _has_qcom_hw_token(text: str) -> bool:
+        return bool(re.search(r'androidboot\.hardware\s*=\s*"?qcom"?\b', text, re.IGNORECASE))
+
+    is_qcom_from_imgs = any(
+        isinstance(info, dict)
+        and (
+            _has_qcom_hw_token(str(info.get("cmdline") or ""))
+            or _has_qcom_hw_token(str(info.get("bootconfig") or ""))
+        )
+        for k, info in imgs.items()
+        if not k.startswith("_")
+    )
+    is_qcom_from_adb = _has_qcom_hw_token(str((adb_info or {}).get("cmdline") or "")) or _has_qcom_hw_token(
+        str((adb_info or {}).get("bootconfig") or "")
+    )
+    is_qcom_from_fb = bool(
+        fb.get("is_qcom")
+        or fb_soc
+        or QCOM_VARIANT_RE.search(str(fb.get("variant") or ""))
+        or any(
+            any(f"{p}{sfx}" in (fb.get("all_partition_sizes") or {}) or f"{p}{sfx}" in (fb.get("all_partition_types") or {}) for sfx in ("_a", "_b", ""))
+            for p in QCOM_PARTITIONS
+        )
+    )
+    is_qcom_hint = bool(is_qcom_from_fb or is_qcom_from_imgs or is_qcom_from_adb)
+
     soc = (
         props.get("ro.soc.model")
         or props.get("ro.board.platform")
         or props.get("ro.hardware")
+        or fb_soc
+        or ("qcom" if is_qcom_hint else "")
         or "unknown"
     ).strip().lower()
+    is_qcom_soc = bool(is_qcom_hint or soc.startswith(QCOM_SOC_PREFIXES))
 
     boot_img: dict[str, Any] = imgs.get("boot.img") or {}
     init_boot_img: dict[str, Any] = imgs.get("init_boot.img") or {}
@@ -1027,21 +1157,19 @@ def generate_device_env_draft(
         kernel_backend = "grapheneos-6.1"
     elif soc in ("laguna", "g5", "tensor g5") or codename in ("frankel", "blazer", "mustang", "rango"):
         kernel_backend = "grapheneos-6.18"
-    elif header_ver <= 2 or soc.startswith(("sm", "sdm", "msm", "qcom")):
+    elif header_ver <= 2 or is_qcom_soc:
         kernel_backend = "mainline"
     else:
         kernel_backend = "grapheneos-6.1"
 
-    # Upstream/postmarketOS mainline kernels typically bundle hardware into a single DTB
-    # rather than building an Android vendor DTBO overlay image. Keep explicit fastboot
-    # absence (`has_dtbo=False`) distinct from missing evidence (`None` / omitted).
-    if kernel_backend == "mainline":
-        has_dtbo = 0
-    elif has_dtbo_img:
-        has_dtbo = 1
-    elif fb.get("has_dtbo") is True:
+    # Preserve DTBO when fastboot or dtbo.img proves a DTBO partition/image exists (e.g. Qualcomm
+    # ABL Header v4 devices such as Sony Xperia 1 IV / SM8450 that require DTBO matching on mainline).
+    # Keep explicit fastboot absence (`has_dtbo=False`) distinct from missing evidence (`None`).
+    if has_dtbo_img or fb.get("has_dtbo") is True:
         has_dtbo = 1
     elif fb.get("has_dtbo") is False:
+        has_dtbo = 0
+    elif kernel_backend == "mainline":
         has_dtbo = 0
     else:
         has_dtbo = 1 if header_ver >= 4 else 0
@@ -1060,8 +1188,19 @@ def generate_device_env_draft(
     )
     rd_comp = next((c for c in rd_comp_candidates if c in ("lz4", "gzip")), "gzip" if header_ver <= 2 else "lz4")
 
-    k_comp = boot_img.get("kernel_compression", "")
-    kernel_image = "Image.gz" if (k_comp == "gzip" or kernel_backend == "mainline") else "Image.lz4"
+    k_comp = valid_boot.get("kernel_compression", "")
+    if k_comp == "uncompressed":
+        kernel_image = "Image"
+    elif k_comp == "gzip":
+        kernel_image = "Image.gz"
+    elif k_comp == "lz4":
+        kernel_image = "Image.lz4"
+    elif is_qcom_soc and header_ver >= 3:
+        kernel_image = "Image"
+    elif kernel_backend == "mainline":
+        kernel_image = "Image.gz"
+    else:
+        kernel_image = "Image.lz4"
 
     part_sizes = fb.get("partition_sizes") or {}
     boot_part_sz = part_sizes.get("boot") or 67108864
@@ -1075,13 +1214,13 @@ def generate_device_env_draft(
     vendor_page_size = (
         valid_vkboot.get("page_size")
         or valid_vboot.get("page_size")
-        or (2048 if header_ver >= 3 else boot_page_size)
+        or (4096 if is_qcom_soc else (2048 if header_ver >= 3 else boot_page_size))
     )
     k_addr = addr_src.get("kernel_addr")
     r_addr = addr_src.get("ramdisk_addr")
     t_addr = addr_src.get("tags_addr")
     d_addr = addr_src.get("dtb_addr")
-    base_val = 0x00000000 if k_addr is not None else 0x10000000
+    base_val = 0x00000000 if (k_addr is not None or is_qcom_soc) else 0x10000000
     k_off = _split_base_offset(k_addr, base_val) if k_addr is not None else "0x00008000"
     r_off = _split_base_offset(r_addr, base_val) if r_addr is not None else "0x01000000"
     t_off = _split_base_offset(t_addr, base_val) if t_addr is not None else "0x00000100"
@@ -1111,7 +1250,44 @@ def generate_device_env_draft(
     is_gs101 = soc == "gs101"
     rt_flag = "1" if is_gs101 else "0"
     bootloader = fb.get("bootloader") or props.get("ro.bootloader") or ""
-    bootctrl_hint = fb.get("bootctrl_hint") or "none"
+    bootctrl_hint = fb.get("bootctrl_hint") or ("gpt-ab (verify on hardware; keep none initially)" if is_qcom_soc else "none")
+
+    fb_product_raw = str(fb.get("product") or "").strip()
+    adb_device_raw = str(props.get("ro.product.device") or "").strip()
+    known_aliases = aliases[codename][1] if codename in aliases else []
+    fastboot_products_list = list(
+        dict.fromkeys(
+            p
+            for p in (
+                codename if codename != "unknown" else "",
+                adb_device_raw,
+                fb_product_raw,
+                *known_aliases,
+            )
+            if p
+        )
+    )
+    emit_fastboot_products = bool(
+        (fb_product_raw and (fb_product_raw != codename or len(fastboot_products_list) > 1 or is_qcom_soc))
+        or len(fastboot_products_list) > 1
+    )
+
+    any_avb_footer = any(
+        isinstance(info, dict) and info.get("has_avb_footer") is True
+        for k, info in imgs.items()
+        if not k.startswith("_")
+    )
+    emit_avb_hash_footer = bool(any_avb_footer or (is_qcom_soc and header_ver >= 3))
+
+    vboot_table = primary_vboot.get("ramdisk_table") or []
+    detected_single_platform = len(vboot_table) == 1 and vboot_table[0].get("type_name") == "platform"
+    emit_single_platform_ramdisk = bool(
+        has_vendor_boot
+        and header_ver >= 4
+        and (detected_single_platform or (is_qcom_soc and not has_vendor_kboot and not vboot_table))
+    )
+
+    emit_dtbo_dts_files = bool(has_dtbo and kernel_backend == "mainline")
 
     lines = [
         "# DRAFT device profile generated by tools/triage.py — review all TODOs before flashing!",
@@ -1123,6 +1299,13 @@ def generate_device_env_draft(
         f'DEVICE_NAME="{_shell_quote_double(model)}"',
         'DEVICE_ARCH="arm64"',
         f'DEVICE_SOC="{_shell_quote_double(soc)}"',
+        *(
+            [
+                f'FASTBOOT_PRODUCTS="{_shell_quote_double(" ".join(fastboot_products_list))}"  # TODO: add codename/regional model aliases reported by fastboot getvar product'
+            ]
+            if emit_fastboot_products
+            else []
+        ),
         "",
         "# Kernel backend: grapheneos-6.1 | grapheneos-6.18 | mainline",
         f'KERNEL_BACKEND="{kernel_backend}"',
@@ -1150,9 +1333,18 @@ def generate_device_env_draft(
         f'DTB_OFFSET="{d_off}"',
         "",
         "# Kernel artifacts (TODO: fill exact DTB filenames produced by kernel/build.sh)",
-        'DTB_FILES=""  # TODO: e.g. qcom/sm8150-google-flame.dtb or laguna-*.dtb',
-        f'DTBO_FILE="{"dtbo.img" if has_dtbo else ""}"  # For mainline with DTBO, set PREBUILT_DTBO or DTBO_FILES',
+        'DTB_FILES=""  # TODO: e.g. qcom/sm8450-sony-xperia-nagara-pdx223.dtb or laguna-*.dtb',
+        *(
+            [
+                'DTBO_DTS_FILES=""  # TODO: mainline DTBO overlay .dts files (e.g. devices/<device>/dtbo-noop.dts) or set PREBUILT_DTBO'
+            ]
+            if emit_dtbo_dts_files
+            else []
+        ),
+        f'DTBO_FILE="{"dtbo.img" if has_dtbo else ""}"  # For mainline with DTBO, set PREBUILT_DTBO, DTBO_FILES, or DTBO_DTS_FILES',
         f'KERNEL_IMAGE="{kernel_image}"',
+        *(['AVB_HASH_FOOTER="1"'] if emit_avb_hash_footer else []),
+        *(['VENDOR_BOOT_SINGLE_PLATFORM_RAMDISK="1"'] if emit_single_platform_ramdisk else []),
         "",
         "# Storage / partitions",
         'ROOTFS_PARTITION="userdata"',
@@ -1347,11 +1539,12 @@ def print_image_summary(images: dict[str, Any]) -> None:
             continue
         fmt = info.get("format", "unknown")
         if fmt == "boot":
+            avb_tag = " avb_footer=yes" if info.get("has_avb_footer") else ""
             print(
                 f"  {name:24s}: ANDROID! v{info['header_version']} "
                 f"page={info['page_size']} kernel={info['kernel_size']}({info['kernel_compression']}) "
                 f"ramdisk={info['ramdisk_size']}({info['ramdisk_compression']}) "
-                f"os={info.get('os_version') or '-'} patch={info.get('os_patch_level') or '-'}"
+                f"os={info.get('os_version') or '-'} patch={info.get('os_patch_level') or '-'}{avb_tag}"
             )
             if info.get("dtb_size"):
                 print(f"    dtb_size={info['dtb_size']} dtb_addr=0x{info['dtb_addr']:08x}")
@@ -1359,13 +1552,15 @@ def print_image_summary(images: dict[str, Any]) -> None:
             frags = ", ".join(
                 f"{e['type_name']}:{e['name'] or 'default'}({e['size']})" for e in info.get("ramdisk_table", [])
             )
+            avb_tag = " avb_footer=yes" if info.get("has_avb_footer") else ""
             print(
                 f"  {name:24s}: VNDRBOOT v{info['header_version']} "
                 f"page={info['page_size']} dtb={info['dtb_size']} "
-                f"bootconfig={info['bootconfig_size']} frags=[{frags or 'single'}]"
+                f"bootconfig={info['bootconfig_size']} frags=[{frags or 'single'}]{avb_tag}"
             )
         elif fmt == "dtbo":
-            print(f"  {name:24s}: DTBO v{info['version']} entries={info['entry_count']} size={info['file_size']}")
+            avb_tag = " avb_footer=yes" if info.get("has_avb_footer") else ""
+            print(f"  {name:24s}: DTBO v{info['version']} entries={info['entry_count']} size={info['file_size']}{avb_tag}")
         else:
             err = f" ({info['error']})" if info.get("error") else ""
             print(f"  {name:24s}: {fmt} size={info.get('file_size', 0)}{err}")
@@ -1380,26 +1575,30 @@ def validate_image_device_match(
     """Require explicit product agreement before merging stock images with a connected device."""
     if allow_mismatch:
         return True, "image mismatch check bypassed (--allow-image-mismatch)"
-    if not device_codename:
+    aliases = _load_known_device_aliases()
+    canon_device = _canonicalize_device_codename(device_codename, aliases)
+    if not canon_device:
         return False, "cannot verify image-to-device match because connected device codename is unknown"
-    hints = extract_image_product_hints(image_info)
-    if not hints:
+    raw_hints = extract_image_product_hints(image_info)
+    if not raw_hints:
         return (
             False,
-            f"images contain no product/codename hints to verify against connected device '{device_codename}' "
+            f"images contain no product/codename hints to verify against connected device '{canon_device}' "
             "(pass --allow-image-mismatch to combine explicitly)",
         )
+    hints = {_canonicalize_device_codename(h, aliases) for h in raw_hints}
+    hints.discard("")
     if len(hints) > 1:
         return (
             False,
-            f"images contain conflicting product hints {sorted(hints)}; cannot verify single identity for '{device_codename}'",
+            f"images contain conflicting product hints {sorted(hints)}; cannot verify single identity for '{canon_device}'",
         )
-    if device_codename.lower() not in hints:
+    if canon_device not in hints:
         return (
             False,
-            f"image product hints {sorted(hints)} do not match connected device '{device_codename}'",
+            f"image product hints {sorted(hints)} do not match connected device '{canon_device}'",
         )
-    return True, f"verified image product match for '{device_codename}'"
+    return True, f"verified image product match for '{canon_device}'"
 
 
 def write_profile_bundle(
@@ -1422,15 +1621,23 @@ def write_profile_bundle(
         except (OSError, json.JSONDecodeError):
             existing = {}
 
+    valid_new_adb = adb_info if (adb_info and not adb_info.get("error")) else None
+    new_adb_codename = _infer_device_codename(valid_new_adb, None)
+    new_fb_codename = _infer_device_codename(None, fastboot_info)
+    if new_adb_codename and new_fb_codename and new_adb_codename != new_fb_codename:
+        raise SystemExit(
+            f"ERROR: ADB product '{new_adb_codename}' conflicts with fastboot product '{new_fb_codename}'"
+        )
+
     prev_codename = _infer_device_codename(existing.get("adb"), existing.get("fastboot"))
-    new_codename = _infer_device_codename(adb_info, fastboot_info)
+    new_codename = new_fb_codename or new_adb_codename
     if prev_codename and new_codename and prev_codename != new_codename:
         raise SystemExit(
             f"ERROR: existing capture in {dest_dir} is for '{prev_codename}', "
             f"refusing to merge with '{new_codename}'"
         )
 
-    merged_adb = adb_info if (adb_info and not adb_info.get("error")) else existing.get("adb")
+    merged_adb = valid_new_adb if valid_new_adb is not None else existing.get("adb")
     merged_fb = fastboot_info if fastboot_info is not None else existing.get("fastboot")
     merged_imgs = image_info if image_info is not None else existing.get("images")
 

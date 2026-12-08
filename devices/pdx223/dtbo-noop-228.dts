@@ -1,0 +1,21 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/*
+ * Minimal no-op DTBO overlay (entry 1: silicon ID 0x228) for
+ * Sony Xperia 1 IV (pdx223 / SM8450) mainline Linux.
+ */
+
+/dts-v1/;
+/plugin/;
+
+/ {
+	qcom,pmic-id = <0x2f 0x00 0x00 0x00 0x00 0x00 0x00 0x00 0x41 0x41>;
+	qcom,pmic-id-size = <0x0a>;
+	model = "Sony Xperia 1 IV (headless-phone mainline)";
+	compatible = "sony,pdx223", "qcom,sm8450", "somc,pdx223-generic", "qcom,waipio", "qcom,qrd";
+	qcom,msm-id = <0x228 0x10000>;
+	qcom,board-id = <0x1000b 0x00>;
+};
+
+&tlmm {
+	headless-phone-dtbo = "ok";
+};

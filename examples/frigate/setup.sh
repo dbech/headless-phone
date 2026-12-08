@@ -1,16 +1,17 @@
 #!/usr/bin/env bash
-# Deploy Frigate NVR on a headless-phone Pixel 6 / 6 Pro using:
-#   - Google Tensor Edge TPU (/dev/abrolhos) via Frigate's built-in ZMQ detector
-#   - User-chosen phone internal camera(s) (1 or 2 concurrent sensors) via
-#     camera-ctl + Exynos MFC hardware H.264 -> go2rtc local RTSP
+# Deploy Frigate NVR on headless-phone:
+#   - Pixel 6 / 6 Pro (GS101): Google Tensor Edge TPU (/dev/abrolhos) via Frigate's
+#     built-in ZMQ detector + 1-2 internal cameras via camera-ctl + Exynos MFC H.264
+#   - Non-GS101 devices (e.g. Sony Xperia 1 IV / pdx223): external LAN RTSP cameras
+#     with Frigate's built-in multi-core CPU or ONNX object detector (auto-detected)
 #
 # Usage:
 #   sudo bash examples/frigate/setup.sh --cameras LIST [options]
-#   sudo bash examples/frigate/setup.sh --no-camera [options]
+#   sudo bash examples/frigate/setup.sh --no-camera [--rtsp-camera NAME=URL ...] [options]
 #   sudo bash examples/frigate/setup.sh --teardown
 #
-# Camera selection (required unless --teardown):
-#   --cameras LIST    1 or 2 comma-separated cameras (aliases, raw specs, or name=spec):
+# Camera selection (required on Pixel GS101 unless --teardown; non-GS101 defaults to --no-camera):
+#   --cameras LIST    1 or 2 comma-separated Pixel internal cameras (aliases, raw specs, or name=spec):
 #                       Aliases (Pixel 6 Pro):
 #                         ultrawide (0.3), telephoto/tele (0.4), wide (0.2),
 #                         rear (0), front (1)
@@ -20,8 +21,21 @@
 #                         --cameras yard=ultrawide,gate=telephoto
 #   --camera SPEC     Single-camera shorthand for --cameras SPEC
 #   --no-camera       Skip internal camera publisher (external LAN RTSP cameras only)
+#   --rtsp-camera S   External RTSP camera as NAME=rtsp://... (repeatable; rendered into config.yml)
 #
-# Other options:
+# Detector options:
+#   --detector MODE   Detector backend: auto (default: tpu if /dev/abrolhos present, else cpu),
+#                     tpu, cpu, or onnx
+#   --cpu-threads N   CPU detector thread count 1..32 (default: 4; used with --detector cpu)
+#   --onnx-model-path P Container path to ONNX model (e.g. /config/model_cache/yolov9-t-320.onnx);
+#                     required for auto-starting Frigate with --detector onnx unless config.yml
+#                     already defines model.path
+#   --onnx-model-type T ONNX model_type (default: yolo-generic; used with --detector onnx)
+#   --onnx-width W    ONNX model input width 32..4096 (default: 320; used with --detector onnx)
+#   --onnx-height H   ONNX model input height 32..4096 (default: 320; used with --detector onnx)
+#   --power-state N   Tensor Edge TPU DVFS power state 0..7 (default: 6; TPU mode only)
+#
+# Pixel internal camera options:
 #   --width W         Camera capture width (default: 1600)
 #   --height H        Camera capture height (default: 1200)
 #   --detect-width W  Frigate detect width (default: auto 960x720 at 1600x1200; <= --width;
@@ -37,7 +51,8 @@
 #   --focus-distance V Optional focus control: diopters 0 or 0.000001..15.0, 'auto',
 #                      or per-camera 'CAM=D|auto,...' using aliases, custom names, or HAL specs
 #                      (e.g. 'telephoto=0.5,wide=auto' or '0.4=0.5,0.2=auto')
-#   --power-state N   Tensor Edge TPU DVFS power state 0..7 (default: 6)
+#
+# Other options:
 #   --force-config    Overwrite existing /var/lib/headless-frigate/config/config.yml
 #   --teardown        Stop and remove Frigate container + host systemd services
 
@@ -51,6 +66,17 @@ CAMERAS_SPEC=""
 HAS_CAMERA_FLAG="0"
 SINGLE_CAMERA_ONLY="0"
 HAS_NO_CAMERA_FLAG="0"
+RTSP_CAMERAS=()
+RTSP_RENDER_ARGS=()
+DETECTOR_MODE="auto"
+DETECTOR=""
+CPU_THREADS="4"
+ONNX_MODEL_PATH=""
+ONNX_MODEL_TYPE="yolo-generic"
+ONNX_WIDTH="320"
+ONNX_HEIGHT="320"
+HAS_ONNX_MODEL_OPT="0"
+SKIP_DOCKER_START="0"
 WIDTH="1600"
 HEIGHT="1200"
 DETECT_WIDTH=""
@@ -112,6 +138,13 @@ while [[ $# -gt 0 ]]; do
     --ev-comp)           EV_COMP="${2:?--ev-comp requires a value}"; HAS_EXPOSURE_FOCUS_FLAG="1"; shift 2 ;;
     --focus-distance)    FOCUS_DISTANCE="${2:?--focus-distance requires a value}"; shift 2 ;;
     --power-state)       POWER_STATE="${2:?--power-state requires a value}"; shift 2 ;;
+    --detector)          DETECTOR_MODE="${2:?--detector requires a value}"; shift 2 ;;
+    --cpu-threads)       CPU_THREADS="${2:?--cpu-threads requires a value}"; shift 2 ;;
+    --onnx-model-path)   ONNX_MODEL_PATH="${2:?--onnx-model-path requires a value}"; HAS_ONNX_MODEL_OPT="1"; shift 2 ;;
+    --onnx-model-type)   ONNX_MODEL_TYPE="${2:?--onnx-model-type requires a value}"; HAS_ONNX_MODEL_OPT="1"; shift 2 ;;
+    --onnx-width)        ONNX_WIDTH="${2:?--onnx-width requires a value}"; HAS_ONNX_MODEL_OPT="1"; shift 2 ;;
+    --onnx-height)       ONNX_HEIGHT="${2:?--onnx-height requires a value}"; HAS_ONNX_MODEL_OPT="1"; shift 2 ;;
+    --rtsp-camera)       RTSP_CAMERAS+=("${2:?--rtsp-camera requires a value}"); shift 2 ;;
     --no-camera)    HAS_NO_CAMERA_FLAG="1"; shift ;;
     --force-config) FORCE_CONFIG="1"; shift ;;
     --teardown)     DO_TEARDOWN="1"; shift ;;
@@ -127,7 +160,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 if [[ "$(id -u)" -ne 0 ]]; then
-  echo "ERROR: run with sudo (required for systemd, /dev/abrolhos, /dev/lwis-*, /dev/video7)" >&2
+  echo "ERROR: run with sudo (required for systemd and Docker setup)" >&2
   exit 1
 fi
 
@@ -200,12 +233,44 @@ if [[ "${DO_TEARDOWN}" == "1" ]]; then
   exit 0
 fi
 
+# Auto-detect Pixel GS101 hardware capabilities (Tensor Edge TPU and internal camera ISP + MFC).
+if [[ "${HEADLESS_FRIGATE_FORCE_GS101_TPU:-}" == "0" || "${HEADLESS_FRIGATE_FORCE_GS101_TPU:-}" == "1" ]]; then
+  HAS_GS101_TPU="${HEADLESS_FRIGATE_FORCE_GS101_TPU}"
+elif [[ -c /dev/abrolhos && -x /usr/local/lib/headless-tpu/headless-tpu-worker ]]; then
+  HAS_GS101_TPU="1"
+else
+  HAS_GS101_TPU="0"
+fi
+
+if [[ "${HEADLESS_FRIGATE_FORCE_GS101_CAMERA:-}" == "0" || "${HEADLESS_FRIGATE_FORCE_GS101_CAMERA:-}" == "1" ]]; then
+  HAS_GS101_CAMERA="${HEADLESS_FRIGATE_FORCE_GS101_CAMERA}"
+elif [[ -x /usr/local/lib/headless-camera/headless-camera-worker && -c /dev/video7 ]]; then
+  HAS_GS101_CAMERA="1"
+else
+  HAS_GS101_CAMERA="0"
+fi
+
 if [[ "${HAS_CAMERA_FLAG}" == "1" && "${HAS_NO_CAMERA_FLAG}" == "1" ]]; then
   echo "ERROR: cannot combine --cameras/--camera with --no-camera" >&2
   exit 2
 fi
 
-if [[ "${HAS_CAMERA_FLAG}" == "0" && "${HAS_NO_CAMERA_FLAG}" == "0" ]]; then
+ENABLE_CAMERA="1"
+if [[ "${HAS_CAMERA_FLAG}" == "1" ]]; then
+  if [[ "${HAS_GS101_CAMERA}" != "1" ]]; then
+    echo "ERROR: internal camera ISP capture (--cameras/--camera) requires Pixel GS101 hardware (/usr/local/lib/headless-camera/headless-camera-worker and /dev/video7)." >&2
+    echo "On this device, run with --no-camera and external LAN RTSP cameras (e.g. --no-camera --rtsp-camera front=rtsp://...)." >&2
+    exit 2
+  fi
+elif [[ "${HAS_NO_CAMERA_FLAG}" == "1" ]]; then
+  ENABLE_CAMERA="0"
+elif [[ "${HAS_GS101_CAMERA}" == "0" ]]; then
+  ENABLE_CAMERA="0"
+  echo "No Pixel GS101 internal camera ISP detected; automatically enabling --no-camera mode (external RTSP cameras)."
+elif [[ "${#RTSP_CAMERAS[@]}" -gt 0 ]]; then
+  ENABLE_CAMERA="0"
+  echo "External --rtsp-camera specified without --cameras; enabling --no-camera mode."
+else
   cat >&2 <<'EOF'
 ERROR: choose which camera(s) to configure (or pass --no-camera for external RTSP only).
 
@@ -226,11 +291,6 @@ Examples:
   sudo bash examples/frigate/setup.sh --no-camera
 EOF
   exit 2
-fi
-
-ENABLE_CAMERA="1"
-if [[ "${HAS_NO_CAMERA_FLAG}" == "1" ]]; then
-  ENABLE_CAMERA="0"
 fi
 
 normalize_uint() {
@@ -280,7 +340,10 @@ for opt_var in \
   "max-exposure-ms:MAX_EXPOSURE_MS" \
   "max-iso:MAX_ISO" \
   "night-target-luma:NIGHT_TARGET_LUMA" \
-  "power-state:POWER_STATE"; do
+  "power-state:POWER_STATE" \
+  "cpu-threads:CPU_THREADS" \
+  "onnx-width:ONNX_WIDTH" \
+  "onnx-height:ONNX_HEIGHT"; do
   opt_name="${opt_var%%:*}"
   var_name="${opt_var#*:}"
   raw_val="${!var_name}"
@@ -356,6 +419,50 @@ if (( BITRATE <= 0 )); then
 fi
 if (( POWER_STATE > 7 )); then
   echo "ERROR: --power-state must be 0..7 (got ${POWER_STATE})" >&2
+  exit 2
+fi
+if (( CPU_THREADS < 1 || CPU_THREADS > 32 )); then
+  echo "ERROR: --cpu-threads must be 1..32 (got ${CPU_THREADS})" >&2
+  exit 2
+fi
+if (( ONNX_WIDTH < 32 || ONNX_WIDTH > 4096 || ONNX_HEIGHT < 32 || ONNX_HEIGHT > 4096 )); then
+  echo "ERROR: --onnx-width/--onnx-height must be integers within 32..4096 (got ${ONNX_WIDTH}x${ONNX_HEIGHT})" >&2
+  exit 2
+fi
+if [[ ! "${ONNX_MODEL_TYPE}" =~ ^[A-Za-z0-9_.-]{1,64}$ ]]; then
+  echo "ERROR: invalid --onnx-model-type '${ONNX_MODEL_TYPE}' (expected letters, digits, '.', '_' or '-')" >&2
+  exit 2
+fi
+if [[ -n "${ONNX_MODEL_PATH}" ]]; then
+  if [[ "${ONNX_MODEL_PATH}" =~ [[:space:]\"\'\\#] ]] || [[ "${ONNX_MODEL_PATH}" =~ [[:cntrl:]] ]]; then
+    echo "ERROR: invalid --onnx-model-path '${ONNX_MODEL_PATH}'" >&2
+    exit 2
+  fi
+fi
+case "${DETECTOR_MODE}" in
+  auto|tpu|cpu|onnx) ;;
+  *)
+    echo "ERROR: --detector must be auto, tpu, cpu, or onnx (got '${DETECTOR_MODE}')" >&2
+    exit 2
+    ;;
+esac
+if [[ "${DETECTOR_MODE}" == "auto" ]]; then
+  if [[ "${HAS_GS101_TPU}" == "1" ]]; then
+    DETECTOR="tpu"
+  else
+    DETECTOR="cpu"
+    echo "No Tensor Edge TPU detected; using multi-core CPU detector (${CPU_THREADS} threads)"
+  fi
+else
+  DETECTOR="${DETECTOR_MODE}"
+  if [[ "${DETECTOR}" == "tpu" && "${HAS_GS101_TPU}" != "1" ]]; then
+    echo "ERROR: --detector tpu requires Google Tensor Edge TPU hardware (/dev/abrolhos and /usr/local/lib/headless-tpu/headless-tpu-worker)." >&2
+    echo "Re-run with --detector cpu (or --detector auto) on non-GS101 devices." >&2
+    exit 2
+  fi
+fi
+if [[ "${HAS_ONNX_MODEL_OPT}" == "1" && "${DETECTOR}" != "onnx" ]]; then
+  echo "ERROR: --onnx-model-path/--onnx-model-type/--onnx-width/--onnx-height can only be used with --detector onnx" >&2
   exit 2
 fi
 case "${NIGHT_MODE}" in
@@ -497,6 +604,18 @@ if [[ "${ENABLE_CAMERA}" == "1" ]]; then
   fi
 fi
 
+RTSP_RENDER_ARGS=()
+if [[ "${#RTSP_CAMERAS[@]}" -gt 0 ]]; then
+  for rtsp_entry in "${RTSP_CAMERAS[@]}"; do
+    RTSP_RENDER_ARGS+=(--rtsp-camera "${rtsp_entry}")
+  done
+  if [[ "${ENABLE_CAMERA}" == "1" ]]; then
+    python3 "${SCRIPT_DIR}/frigate_config.py" resolve-rtsp --cameras "${CAMERAS_SPEC}" "${RTSP_RENDER_ARGS[@]}" >/dev/null
+  else
+    python3 "${SCRIPT_DIR}/frigate_config.py" resolve-rtsp "${RTSP_RENDER_ARGS[@]}" >/dev/null
+  fi
+fi
+
 NEED_POSITIVE_FOCUS_CHECK="0"
 FOCUS_VALIDATED="0"
 if [[ "${ENABLE_CAMERA}" == "1" && -n "${RESOLVED_FOCUS_DISTANCE}" && "${RESOLVED_FOCUS_DISTANCE}" != "auto" ]]; then
@@ -628,6 +747,37 @@ fi
 # Validate or reconcile an existing config.yml before stopping/restarting any services.
 CONFIG_PATH="${STATE_DIR}/config/config.yml"
 if [[ "${FORCE_CONFIG}" == "0" && -f "${CONFIG_PATH}" ]]; then
+  CONFIG_DETECTOR="$(python3 "${SCRIPT_DIR}/frigate_config.py" inspect-detector "${CONFIG_PATH}")"
+  if [[ "${CONFIG_DETECTOR}" == "tpu" && "${DETECTOR:-}" != "tpu" ]]; then
+    echo "ERROR: existing ${CONFIG_PATH} is configured for detector 'tpu' (type: zmq), which conflicts with resolved detector '${DETECTOR:-cpu}'." >&2
+    if [[ "${DETECTOR_MODE:-auto}" == "auto" ]]; then
+      echo "Tensor Edge TPU hardware (/dev/abrolhos) is currently unavailable; continuing would stop frigate-tpu.service while config.yml still expects it." >&2
+      echo "Restore TPU access or re-run with --detector ${DETECTOR:-cpu} --force-config to rewrite ${CONFIG_PATH}." >&2
+    else
+      echo "Pass --force-config to rewrite ${CONFIG_PATH} for --detector ${DETECTOR:-cpu}, or match the existing detector." >&2
+    fi
+    exit 2
+  fi
+  if [[ "${DETECTOR_MODE:-auto}" != "auto" && "${CONFIG_DETECTOR}" != "${DETECTOR:-}" ]]; then
+    echo "ERROR: --detector ${DETECTOR:-} conflicts with existing ${CONFIG_PATH} (detected '${CONFIG_DETECTOR}')." >&2
+    echo "Pass --force-config to regenerate ${CONFIG_PATH} for --detector ${DETECTOR:-}, or omit --detector." >&2
+    exit 2
+  fi
+  if [[ "${CONFIG_DETECTOR}" != "unknown" && -n "${DETECTOR:-}" && "${CONFIG_DETECTOR}" != "${DETECTOR}" ]]; then
+    echo "ERROR: existing ${CONFIG_PATH} is configured for detector '${CONFIG_DETECTOR}', which conflicts with resolved detector '${DETECTOR}'." >&2
+    echo "Pass --detector ${CONFIG_DETECTOR} to keep the existing config, or pass --force-config to rewrite ${CONFIG_PATH} for '${DETECTOR}'." >&2
+    exit 2
+  fi
+  if [[ "${HAS_ONNX_MODEL_OPT:-0}" == "1" ]]; then
+    echo "ERROR: --onnx-* options cannot update existing ${CONFIG_PATH} without --force-config" >&2
+    echo "Pass --force-config to regenerate config.yml, or update model: manually." >&2
+    exit 2
+  fi
+  if [[ "${#RTSP_CAMERAS[@]}" -gt 0 ]]; then
+    echo "ERROR: --rtsp-camera cannot update existing ${CONFIG_PATH} without --force-config" >&2
+    echo "Pass --force-config to regenerate config.yml, or add external cameras manually." >&2
+    exit 2
+  fi
   if [[ "${ENABLE_CAMERA}" == "0" ]]; then
     if disabled="$(python3 "${SCRIPT_DIR}/frigate_config.py" disable-internal "${CONFIG_PATH}")"; then
       :
@@ -653,15 +803,20 @@ if [[ "${FORCE_CONFIG}" == "0" && -f "${CONFIG_PATH}" ]]; then
   fi
 fi
 
-for req in /usr/local/bin/tpu-ctl /usr/local/bin/mfc-encode; do
-  if [[ ! -x "${req}" ]]; then
-    echo "ERROR: required tool missing: ${req}" >&2
+# Verify required host tools for the active detector and camera mode.
+if [[ "${DETECTOR}" == "tpu" ]]; then
+  if [[ ! -x /usr/local/bin/tpu-ctl ]]; then
+    echo "ERROR: required tool missing: /usr/local/bin/tpu-ctl" >&2
     exit 1
   fi
-done
-if [[ "${ENABLE_CAMERA}" == "1" && ! -x /usr/local/bin/camera-ctl ]]; then
-  echo "ERROR: required camera tool missing: /usr/local/bin/camera-ctl" >&2
-  exit 1
+fi
+if [[ "${ENABLE_CAMERA}" == "1" ]]; then
+  for req in /usr/local/bin/mfc-encode /usr/local/bin/camera-ctl; do
+    if [[ ! -x "${req}" ]]; then
+      echo "ERROR: required camera tool missing: ${req}" >&2
+      exit 1
+    fi
+  done
 fi
 if ! command -v docker >/dev/null 2>&1; then
   echo "ERROR: docker is not installed" >&2
@@ -782,50 +937,90 @@ if [[ "${NEED_POSITIVE_FOCUS_CHECK}" == "1" && "${FOCUS_VALIDATED}" == "0" ]]; t
   FOCUS_VALIDATED="1"
 fi
 
-echo "=== Installing host Python/FFmpeg dependencies ==="
-MISSING_PKGS=()
-python3 -c 'import zmq' 2>/dev/null || MISSING_PKGS+=(python3-zmq)
-python3 -c 'import numpy' 2>/dev/null || MISSING_PKGS+=(python3-numpy)
-if [[ "${ENABLE_CAMERA}" == "1" ]]; then
-  command -v ffmpeg >/dev/null 2>&1 || MISSING_PKGS+=(ffmpeg)
-fi
-if [[ "${#MISSING_PKGS[@]}" -gt 0 ]]; then
-  DEBIAN_FRONTEND=noninteractive apt-get update -qq
-  DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${MISSING_PKGS[@]}"
+if [[ "${DETECTOR}" == "tpu" || "${ENABLE_CAMERA}" == "1" ]]; then
+  echo "=== Installing host Python/FFmpeg dependencies ==="
+  MISSING_PKGS=()
+  if [[ "${DETECTOR}" == "tpu" ]]; then
+    python3 -c 'import zmq' 2>/dev/null || MISSING_PKGS+=(python3-zmq)
+    python3 -c 'import numpy' 2>/dev/null || MISSING_PKGS+=(python3-numpy)
+  fi
+  if [[ "${ENABLE_CAMERA}" == "1" ]]; then
+    command -v ffmpeg >/dev/null 2>&1 || MISSING_PKGS+=(ffmpeg)
+  fi
+  if [[ "${#MISSING_PKGS[@]}" -gt 0 ]]; then
+    DEBIAN_FRONTEND=noninteractive apt-get update -qq
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${MISSING_PKGS[@]}"
+  fi
 fi
 
-echo "=== Installing Frigate host bridges to ${INSTALL_LIB} ==="
+echo "=== Installing Frigate helper files to ${INSTALL_LIB} ==="
 install -d -m 0755 "${INSTALL_LIB}"
-install -m 0755 "${SCRIPT_DIR}/tpu-zmq-bridge.py" "${INSTALL_LIB}/tpu-zmq-bridge.py"
-install -m 0755 "${SCRIPT_DIR}/camera-mfc-publisher.py" "${INSTALL_LIB}/camera-mfc-publisher.py"
+if [[ "${DETECTOR}" == "tpu" ]]; then
+  install -m 0755 "${SCRIPT_DIR}/tpu-zmq-bridge.py" "${INSTALL_LIB}/tpu-zmq-bridge.py"
+fi
+if [[ "${ENABLE_CAMERA}" == "1" ]]; then
+  install -m 0755 "${SCRIPT_DIR}/camera-mfc-publisher.py" "${INSTALL_LIB}/camera-mfc-publisher.py"
+fi
 install -m 0755 "${SCRIPT_DIR}/frigate_config.py" "${INSTALL_LIB}/frigate_config.py"
 
-install -d -m 0755 "${STATE_DIR}/config" "${STATE_DIR}/media" "${STATE_DIR}/models"
+install -d -m 0700 "${STATE_DIR}/config"
+chmod 0700 "${STATE_DIR}/config"
+install -d -m 0755 "${STATE_DIR}/media" "${STATE_DIR}/models"
 install -d -m 0700 /run/headless-frigate
 install -m 0644 "${SCRIPT_DIR}/docker-compose.yml" "${STATE_DIR}/docker-compose.yml"
 if [[ "${FORCE_CONFIG}" == "1" || ! -f "${CONFIG_PATH}" ]]; then
   RENDER_ARGS=(
     --cameras "${CAMERAS_SPEC}"
+    --detector "${DETECTOR}"
+    --cpu-threads "${CPU_THREADS}"
     --width "${WIDTH}"
     --height "${HEIGHT}"
   )
   if [[ -n "${DETECT_WIDTH}" ]]; then
     RENDER_ARGS+=(--detect-width "${DETECT_WIDTH}" --detect-height "${DETECT_HEIGHT}")
   fi
-  python3 "${SCRIPT_DIR}/frigate_config.py" render \
-    "${RENDER_ARGS[@]}" \
-    -o "${CONFIG_PATH}"
-  chmod 0644 "${CONFIG_PATH}"
+  if [[ "${#RTSP_RENDER_ARGS[@]}" -gt 0 ]]; then
+    RENDER_ARGS+=("${RTSP_RENDER_ARGS[@]}")
+  fi
+  if [[ -n "${ONNX_MODEL_PATH}" ]]; then
+    RENDER_ARGS+=(--onnx-model-path "${ONNX_MODEL_PATH}")
+  fi
+  if [[ "${DETECTOR}" == "onnx" ]]; then
+    RENDER_ARGS+=(
+      --onnx-model-type "${ONNX_MODEL_TYPE}"
+      --onnx-width "${ONNX_WIDTH}"
+      --onnx-height "${ONNX_HEIGHT}"
+    )
+  fi
+  (
+    umask 077
+    tmp_cfg="$(mktemp "${STATE_DIR}/config/.config.yml.XXXXXX")"
+    trap 'rm -f "${tmp_cfg}"' EXIT
+    chmod 0600 "${tmp_cfg}"
+    python3 "${SCRIPT_DIR}/frigate_config.py" render \
+      "${RENDER_ARGS[@]}" \
+      -o "${tmp_cfg}"
+    chmod 0600 "${tmp_cfg}"
+    mv -f "${tmp_cfg}" "${CONFIG_PATH}"
+    trap - EXIT
+  )
+elif [[ -f "${CONFIG_PATH}" ]]; then
+  chmod 0600 "${CONFIG_PATH}"
 fi
 
-echo "=== Preparing Tensor Edge TPU and camera runtimes ==="
-/usr/local/bin/tpu-ctl setup
-if [[ "${ENABLE_CAMERA}" == "1" ]]; then
-  /usr/local/bin/camera-ctl setup
+if [[ "${DETECTOR}" == "tpu" || "${ENABLE_CAMERA}" == "1" ]]; then
+  echo "=== Preparing Tensor Edge TPU and camera runtimes ==="
+  if [[ "${DETECTOR}" == "tpu" ]]; then
+    /usr/local/bin/tpu-ctl setup
+  fi
+  if [[ "${ENABLE_CAMERA}" == "1" ]]; then
+    /usr/local/bin/camera-ctl setup
+  fi
 fi
 
-echo "=== Installing systemd units ==="
-cat > /etc/systemd/system/frigate-tpu.service <<EOF
+echo "=== Configuring host systemd units ==="
+if [[ "${DETECTOR}" == "tpu" ]]; then
+  cat > /etc/systemd/system/frigate-tpu.service <<EOF
 [Unit]
 Description=Frigate NVR Google Tensor Edge TPU ZMQ Detector Bridge
 After=mount-vendor.service
@@ -848,6 +1043,7 @@ RestartSec=2
 [Install]
 WantedBy=multi-user.target
 EOF
+fi
 
 if [[ "${ENABLE_CAMERA}" == "1" ]]; then
   STREAM_EXEC_LINES=""
@@ -903,22 +1099,55 @@ systemctl disable --now headless-frigate-camera.service 2>/dev/null || true
 systemctl disable --now headless-frigate-tpu.service 2>/dev/null || true
 rm -f /etc/systemd/system/headless-frigate-camera.service /etc/systemd/system/headless-frigate-tpu.service
 
-systemctl daemon-reload
-systemctl enable frigate-tpu.service
-systemctl restart frigate-tpu.service
+if [[ "${DETECTOR}" == "tpu" ]]; then
+  systemctl daemon-reload
+  systemctl enable frigate-tpu.service
+  systemctl restart frigate-tpu.service
+else
+  systemctl disable --now frigate-tpu.service 2>/dev/null || true
+  rm -f /etc/systemd/system/frigate-tpu.service
+  systemctl daemon-reload
+fi
 
-echo "=== Starting Frigate NVR container ==="
-docker compose -f "${STATE_DIR}/docker-compose.yml" up -d
-NEW_CID="$(docker inspect -f '{{.Id}}' frigate 2>/dev/null || true)"
-if [[ -n "${OLD_CID}" && "${OLD_CID}" == "${NEW_CID}" ]]; then
-  # Restart Frigate so its ZMQ detector reconnects to the restarted TPU bridge
-  # and picks up any updated config.yml changes.
-  docker compose -f "${STATE_DIR}/docker-compose.yml" restart frigate
+SKIP_DOCKER_START="0"
+if [[ "${DETECTOR}" == "onnx" ]]; then
+  if python3 "${SCRIPT_DIR}/frigate_config.py" has-model-path "${CONFIG_PATH}" >/dev/null; then
+    :
+  else
+    rc=$?
+    if [[ "${rc}" -eq 1 ]]; then
+      SKIP_DOCKER_START="1"
+    else
+      exit "${rc}"
+    fi
+  fi
+fi
+
+if [[ "${SKIP_DOCKER_START}" == "1" ]]; then
+  echo "=== Skipping Frigate NVR container start (ONNX model not configured) ==="
+  echo "Rendered ONNX template config at ${CONFIG_PATH}, but Frigate requires an active model.path before starting."
+  echo "Next steps:"
+  echo "  1. Place your ONNX model under ${STATE_DIR}/config/model_cache/ (container path /config/model_cache/<model>.onnx)"
+  echo "     or under ${STATE_DIR}/models/ (mount into docker-compose.yml if storing models there)."
+  echo "  2. Uncomment and edit the 'model:' block in ${CONFIG_PATH}, then start Frigate:"
+  echo "       docker compose -f ${STATE_DIR}/docker-compose.yml up -d"
+  echo "  Or re-run setup.sh with --detector onnx --onnx-model-path /config/model_cache/<model>.onnx --force-config"
+else
+  echo "=== Starting Frigate NVR container ==="
+  docker compose -f "${STATE_DIR}/docker-compose.yml" up -d
+  NEW_CID="$(docker inspect -f '{{.Id}}' frigate 2>/dev/null || true)"
+  if [[ -n "${OLD_CID}" && "${OLD_CID}" == "${NEW_CID}" ]]; then
+    # Restart Frigate so it picks up any updated config.yml changes (and reconnects
+    # to the restarted TPU bridge when running in TPU mode).
+    docker compose -f "${STATE_DIR}/docker-compose.yml" restart frigate
+  fi
 fi
 
 if [[ "${ENABLE_CAMERA}" == "1" ]]; then
   systemctl enable frigate-camera.service
-  systemctl restart frigate-camera.service
+  if [[ "${SKIP_DOCKER_START}" == "0" ]]; then
+    systemctl restart frigate-camera.service
+  fi
 else
   systemctl disable --now frigate-camera.service 2>/dev/null || true
   rm -f /etc/systemd/system/frigate-camera.service
@@ -932,14 +1161,30 @@ if [[ -z "${LAN_IP}" ]]; then
   LAN_IP="$(hostname -I | awk '{print $1}')"
 fi
 echo "=== Done! ==="
-echo "Frigate Web UI (HTTPS, authenticated): https://${LAN_IP}:8971"
+if [[ "${SKIP_DOCKER_START}" == "1" ]]; then
+  echo "Frigate container: NOT started yet (add an ONNX model under ${STATE_DIR}/config/model_cache/ or ${STATE_DIR}/models/, then start Frigate)."
+else
+  echo "Frigate Web UI (HTTPS, authenticated): https://${LAN_IP}:8971"
+fi
+if [[ "${DETECTOR}" == "cpu" ]]; then
+  echo "Detector: cpu (${CPU_THREADS} threads)"
+else
+  echo "Detector: ${DETECTOR}"
+fi
 if [[ "${ENABLE_CAMERA}" == "1" ]]; then
   echo "Configured internal camera(s): ${CAMERA_NAMES[*]}"
 fi
-echo "Initial admin credentials (first start): docker logs frigate | grep -A4 'Created a default user'"
-echo "Inspect status:"
-echo "  systemctl status frigate-tpu.service"
-if [[ "${ENABLE_CAMERA}" == "1" ]]; then
-  echo "  systemctl status frigate-camera.service"
+if [[ "${#RTSP_CAMERAS[@]}" -gt 0 ]]; then
+  echo "Configured external RTSP camera(s): ${#RTSP_CAMERAS[@]}"
 fi
-echo "  docker exec frigate curl -s http://127.0.0.1:5000/api/stats | python3 -m json.tool"
+if [[ "${SKIP_DOCKER_START}" == "0" ]]; then
+  echo "Initial admin credentials (first start): docker logs frigate | grep -A4 'Created a default user'"
+  echo "Inspect status:"
+  if [[ "${DETECTOR}" == "tpu" ]]; then
+    echo "  systemctl status frigate-tpu.service"
+  fi
+  if [[ "${ENABLE_CAMERA}" == "1" ]]; then
+    echo "  systemctl status frigate-camera.service"
+  fi
+  echo "  docker exec frigate curl -s http://127.0.0.1:5000/api/stats | python3 -m json.tool"
+fi

@@ -185,6 +185,16 @@ build_mainline() {
       ;;
   esac
 
+  local patch_dir="${REPO_ROOT}/devices/${DEVICE}/patches"
+  local patch_manifest="${BUILD_WORKDIR}/patches-manifest-${DEVICE}.tsv"
+  rm -f "${patch_manifest}"
+  shopt -s nullglob
+  local device_patches=()
+  if [[ -d "${patch_dir}" ]]; then
+    device_patches=("${patch_dir}"/*.patch)
+  fi
+  shopt -u nullglob
+
   if [[ -z "${KERNEL_SRC_DIR:-}" ]]; then
     local repo="${DEVICE_KERNEL_REPO:-${MAINLINE_KERNEL_REPO:-}}"
     local branch="${DEVICE_KERNEL_BRANCH:-${MAINLINE_KERNEL_BRANCH:-}}"
@@ -193,10 +203,44 @@ build_mainline() {
       echo "ERROR: KERNEL_BACKEND=mainline requires KERNEL_SRC_DIR, DEVICE_KERNEL_REPO, or MAINLINE_KERNEL_REPO" >&2
       exit 1
     fi
+    # Reset cached clone BEFORE checkout when this device has patches (or switching to baseline)
+    # so bumping DEVICE_KERNEL_COMMIT never fails with "local changes would be overwritten".
+    if [[ -d "${src_dir}/.git" && ( "${#device_patches[@]}" -gt 0 || "${BUILD_MODE}" == "baseline" ) ]]; then
+      git -C "${src_dir}" checkout -- .
+      git -C "${src_dir}" clean -fd -- arch/ drivers/ include/ fs/ net/ kernel/
+    fi
     clone_or_checkout_git "${repo}" "${branch}" "${commit}" "${src_dir}"
   elif [[ ! -d "${src_dir}" ]]; then
     echo "ERROR: KERNEL_SRC_DIR does not exist: ${src_dir}" >&2
     exit 1
+  fi
+
+  if [[ "${BUILD_MODE}" == "custom" && "${#device_patches[@]}" -gt 0 ]]; then
+    echo "--- Applying ${#device_patches[@]} mainline device patch(es) from ${patch_dir} ---"
+    if [[ -n "${KERNEL_SRC_DIR:-}" ]] && cat "${device_patches[@]}" | git -C "${src_dir}" apply -R --check 2>/dev/null; then
+      echo "  full patch series already applied to ${src_dir}; skipping re-apply"
+      for p in "${device_patches[@]}"; do
+        printf '%s\t%s\t%s\n' "$(basename "${p}")" "mainline" "already-applied" >> "${patch_manifest}"
+      done
+    else
+      for p in "${device_patches[@]}"; do
+        local pname
+        pname="$(basename "${p}")"
+        if [[ -n "${KERNEL_SRC_DIR:-}" ]] && git -C "${src_dir}" apply -R --check "${p}" 2>/dev/null; then
+          echo "  already applied: ${pname}"
+          printf '%s\t%s\t%s\n' "${pname}" "mainline" "already-applied" >> "${patch_manifest}"
+          continue
+        fi
+        echo "  applying: ${pname}"
+        if ! git -C "${src_dir}" apply --check "${p}" 2>/dev/null; then
+          echo "ERROR: patch does not apply cleanly to ${src_dir}: ${p}" >&2
+          git -C "${src_dir}" apply --check "${p}" || true
+          exit 1
+        fi
+        git -C "${src_dir}" apply "${p}"
+        printf '%s\t%s\t%s\n' "${pname}" "mainline" "applied" >> "${patch_manifest}"
+      done
+    fi
   fi
 
   local cross="${CROSS_COMPILE:-}"
@@ -245,7 +289,16 @@ build_mainline() {
   fi
 
   echo "--- Building mainline ${img_target}, dtbs, and modules ---"
-  make "${make_args[@]}" "${img_target}" dtbs modules
+  local dtc_extra="${MAINLINE_DTC_FLAGS:-}"
+  if [[ -z "${dtc_extra}" && "${HAS_DTBO:-0}" == "1" ]]; then
+    dtc_extra="-@ -a 8"
+  fi
+  if [[ -n "${dtc_extra}" ]]; then
+    # Pass via environment so kbuild's `DTC_FLAGS += -Wno-...` lines are preserved.
+    DTC_FLAGS="${dtc_extra}" make "${make_args[@]}" "${img_target}" dtbs modules
+  else
+    make "${make_args[@]}" "${img_target}" dtbs modules
+  fi
 
   local kver
   kver="$(make -s "${make_args[@]}" kernelrelease)"
@@ -294,9 +347,9 @@ build_mainline() {
         exit 1
       fi
       cp "${PREBUILT_DTBO}" "${KERNEL_OUT}/${DTBO_FILE}"
-    elif [[ -n "${DTBO_FILES:-}" ]]; then
+    elif [[ -n "${DTBO_FILES:-}" || -n "${DTBO_DTS_FILES:-}" ]]; then
       local dtbo_inputs=()
-      for ovl in ${DTBO_FILES}; do
+      for ovl in ${DTBO_FILES:-}; do
         local ovl_src="${boot_img_dir}/dts/${ovl}"
         if [[ ! -f "${ovl_src}" ]]; then
           ovl_src="$(find "${boot_img_dir}/dts" -name "$(basename "${ovl}")" -print -quit 2>/dev/null || true)"
@@ -307,16 +360,93 @@ build_mainline() {
         fi
         dtbo_inputs+=("${ovl_src}")
       done
+      local dtc_bin="${kbuild_out}/scripts/dtc/dtc"
+      if [[ ! -x "${dtc_bin}" ]]; then
+        dtc_bin="$(command -v dtc 2>/dev/null || true)"
+      fi
+      for dts_rel in ${DTBO_DTS_FILES:-}; do
+        if [[ -z "${dtc_bin}" ]]; then
+          echo "ERROR: DTBO_DTS_FILES requires dtc (neither ${kbuild_out}/scripts/dtc/dtc nor host dtc found)" >&2
+          exit 1
+        fi
+        local dts_src="${dts_rel}"
+        if [[ ! -f "${dts_src}" && -f "${REPO_ROOT}/${dts_rel}" ]]; then
+          dts_src="${REPO_ROOT}/${dts_rel}"
+        fi
+        if [[ ! -f "${dts_src}" ]]; then
+          echo "ERROR: DTBO overlay source not found: ${dts_rel}" >&2
+          exit 1
+        fi
+        local ovl_out="${KERNEL_OUT}/dtbs/$(basename "${dts_src%.dts}.dtbo")"
+        "${dtc_bin}" -@ -a 8 -I dts -O dtb -o "${ovl_out}" "${dts_src}"
+        dtbo_inputs+=("${ovl_out}")
+      done
+      if [[ "${BUILD_MODE}" != "baseline" && -n "${REQUIRED_DTB_SYMBOLS:-}" ]]; then
+        if ! command -v fdtget >/dev/null 2>&1; then
+          echo "ERROR: REQUIRED_DTB_SYMBOLS check requires fdtget (device-tree-compiler)" >&2
+          exit 1
+        fi
+        for dtb in ${DTB_FILES:-}; do
+          local base_dtb="${KERNEL_OUT}/$(basename "${dtb}")"
+          if [[ -f "${base_dtb}" ]]; then
+            for sym in ${REQUIRED_DTB_SYMBOLS}; do
+              if ! fdtget -t s "${base_dtb}" /__symbols__ "${sym}" >/dev/null 2>&1; then
+                echo "ERROR: required /__symbols__/${sym} missing in ${base_dtb}" >&2
+                exit 1
+              fi
+            done
+          fi
+        done
+      fi
+      if command -v fdtoverlay >/dev/null 2>&1; then
+        for dtb in ${DTB_FILES:-}; do
+          local base_dtb="${KERNEL_OUT}/$(basename "${dtb}")"
+          if [[ -f "${base_dtb}" ]]; then
+            local merged_check="${KERNEL_OUT}/dtbs/.fdtoverlay-check.dtb"
+            for ovl_in in "${dtbo_inputs[@]}"; do
+              fdtoverlay -i "${base_dtb}" -o "${merged_check}" "${ovl_in}"
+            done
+            rm -f "${merged_check}"
+          fi
+        done
+      else
+        echo "WARN: fdtoverlay not found; skipping build-time DTBO merge verification" >&2
+      fi
       if command -v mkdtimg >/dev/null 2>&1; then
         mkdtimg create "${KERNEL_OUT}/${DTBO_FILE}" "${dtbo_inputs[@]}"
       elif command -v mkdtboimg.py >/dev/null 2>&1; then
         mkdtboimg.py create "${KERNEL_OUT}/${DTBO_FILE}" "${dtbo_inputs[@]}"
       else
-        echo "ERROR: HAS_DTBO=1 with DTBO_FILES requires mkdtimg or mkdtboimg.py" >&2
-        exit 1
+        python3 - "${KERNEL_OUT}/${DTBO_FILE}" "${dtbo_inputs[@]}" <<'PY'
+import pathlib, struct, sys
+
+out_path = pathlib.Path(sys.argv[1])
+blobs = [pathlib.Path(p).read_bytes() for p in sys.argv[2:]]
+header_size = 32
+entry_size = 32
+page_size = 4096
+version = 0
+entries_offset = header_size
+data_offset = header_size + entry_size * len(blobs)
+total_size = data_offset + sum(len(b) for b in blobs)
+
+out = bytearray()
+out += struct.pack(">8I", 0xD7B7AB1E, total_size, header_size, entry_size, len(blobs), entries_offset, page_size, version)
+cur_off = data_offset
+for blob in blobs:
+    # Match mkdtimg create default id/rev/custom = 0.
+    out += struct.pack(">8I", len(blob), cur_off, 0, 0, 0, 0, 0, 0)
+    cur_off += len(blob)
+for blob in blobs:
+    out += blob
+rem = len(out) % page_size
+if rem:
+    out += b"\x00" * (page_size - rem)
+out_path.write_bytes(bytes(out))
+PY
       fi
     else
-      echo "ERROR: KERNEL_BACKEND=mainline with HAS_DTBO=1 requires PREBUILT_DTBO or DTBO_FILES (or set HAS_DTBO=0)" >&2
+      echo "ERROR: KERNEL_BACKEND=mainline with HAS_DTBO=1 requires PREBUILT_DTBO, DTBO_FILES, or DTBO_DTS_FILES (or set HAS_DTBO=0)" >&2
       exit 1
     fi
   fi
@@ -334,6 +464,9 @@ build_mainline() {
     cat "${KERNEL_OUT}/check-config.txt"
   fi
 
+  if [[ -f "${patch_manifest}" ]]; then
+    cp -a "${patch_manifest}" "${KERNEL_OUT}/patches-manifest.tsv"
+  fi
   local src_sha="local"
   if [[ -d "${src_dir}/.git" ]]; then
     src_sha="$(git -C "${src_dir}" rev-parse HEAD)"

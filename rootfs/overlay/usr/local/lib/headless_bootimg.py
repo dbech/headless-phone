@@ -18,9 +18,12 @@ License: AGPL-3.0-only
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import io
 import os
 import pathlib
+import re
 import struct
 import zlib
 from typing import Any, BinaryIO
@@ -54,6 +57,7 @@ LZ4_LEGACY_BLOCK_MAX = 8 * 1024 * 1024
 LZ4_LEGACY_COMPRESS_BOUND = LZ4_LEGACY_BLOCK_MAX + (LZ4_LEGACY_BLOCK_MAX // 255) + 16
 EMPTY_PROBE_BYTES = 4096
 EMPTY_CHUNK_BYTES = 1024 * 1024
+_KVER_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]*$")
 
 
 def _cstr(raw: bytes) -> str:
@@ -564,6 +568,150 @@ def has_avb_footer(path_or_fp: pathlib.Path | BinaryIO) -> bool:
     return parse_avb_footer_stream(path_or_fp) is not None
 
 
+AVB_DESC_TAG_HASH = 2
+
+
+def verify_avb_hash_footer(
+    image_path: pathlib.Path,
+    *,
+    expected_partition: str,
+    expected_partition_size: int | None = None,
+) -> dict[str, Any]:
+    """Strictly verify a trailing AVB v1.0 AVBf hash footer, partition name, digest, and live size."""
+    total_size = image_path.stat().st_size
+    if expected_partition_size is not None and total_size != expected_partition_size:
+        raise ValueError(
+            f"{image_path.name}: AVB hash-footered image size ({total_size} bytes) does not equal "
+            f"target partition size ({expected_partition_size} bytes); footer would not land in final 64 bytes"
+        )
+    if total_size < AVB_HEADER_SIZE + AVB_FOOTER_SIZE:
+        raise ValueError(f"{image_path.name}: file too small ({total_size} bytes) to contain an AVBf hash footer")
+
+    with image_path.open("rb") as fp:
+        footer = parse_avb_footer_stream(fp)
+        if footer is None:
+            raise ValueError(f"{image_path.name}: missing required AVB v1.0 AVBf hash footer")
+        if (footer["version_major"], footer["version_minor"]) != (1, 0):
+            raise ValueError(
+                f"{image_path.name}: unsupported AVB footer version {footer['version_major']}.{footer['version_minor']}"
+            )
+        orig_sz = int(footer["original_image_size"])
+        vb_off = int(footer["vbmeta_offset"])
+        vb_sz = int(footer["vbmeta_size"])
+        if orig_sz <= 0 or vb_off < orig_sz or vb_sz < AVB_HEADER_SIZE or (vb_off + vb_sz) > (total_size - AVB_FOOTER_SIZE):
+            raise ValueError(
+                f"{image_path.name}: AVBf offsets out of bounds "
+                f"(orig={orig_sz}, vbmeta={vb_off}+{vb_sz}, total={total_size})"
+            )
+
+        fp.seek(vb_off)
+        vb_bytes = fp.read(vb_sz)
+        if len(vb_bytes) != vb_sz or vb_bytes[:4] != AVB_MAGIC:
+            raise ValueError(f"{image_path.name}: invalid AVB0 header at offset {vb_off}")
+        (
+            _magic,
+            req_maj,
+            req_min,
+            auth_sz,
+            aux_sz,
+            _alg,
+            _h_off,
+            _h_sz,
+            _s_off,
+            _s_sz,
+            _pk_off,
+            _pk_sz,
+            _pkm_off,
+            _pkm_sz,
+            desc_off,
+            desc_sz,
+            _rb_idx,
+            _flags,
+            _rb_loc,
+        ) = struct.unpack_from(">4sIIQQIQQQQQQQQQQQII", vb_bytes, 0)
+        if req_maj != 1 or req_min > 3:
+            raise ValueError(f"{image_path.name}: unsupported AVB0 version {req_maj}.{req_min}")
+        if (auth_sz % 64) != 0 or (aux_sz % 64) != 0 or (AVB_HEADER_SIZE + auth_sz + aux_sz) > vb_sz:
+            raise ValueError(f"{image_path.name}: AVB0 block sizes invalid or truncated")
+        if (desc_off + desc_sz) > aux_sz:
+            raise ValueError(f"{image_path.name}: AVB0 descriptor range out of bounds")
+
+        aux_start = AVB_HEADER_SIZE + auth_sz
+        desc_blob = vb_bytes[aux_start + desc_off : aux_start + desc_off + desc_sz]
+        pos = 0
+        matched_hash: dict[str, Any] | None = None
+        while pos + 16 <= len(desc_blob):
+            tag, num_following = struct.unpack_from(">QQ", desc_blob, pos)
+            pos += 16
+            if (num_following % 8) != 0 or pos + num_following > len(desc_blob):
+                raise ValueError(f"{image_path.name}: truncated or unaligned AVB descriptor at +{pos}")
+            body = desc_blob[pos : pos + num_following]
+            pos += num_following
+            if tag != AVB_DESC_TAG_HASH:
+                continue
+            if len(body) < 116:
+                raise ValueError(f"{image_path.name}: truncated AVB hash descriptor")
+            img_sz, alg_raw, pname_len, salt_len, dig_len, _dflags = struct.unpack_from(">Q32sIIII", body, 0)
+            var_off = 116
+            if var_off + pname_len + salt_len + dig_len > len(body):
+                raise ValueError(f"{image_path.name}: AVB hash descriptor fields exceed descriptor body")
+            alg = alg_raw.split(b"\x00", 1)[0].decode("ascii", errors="strict").lower()
+            pname = body[var_off : var_off + pname_len].decode("utf-8", errors="strict")
+            salt = body[var_off + pname_len : var_off + pname_len + salt_len]
+            digest = body[var_off + pname_len + salt_len : var_off + pname_len + salt_len + dig_len]
+            matched_hash = {
+                "image_size": img_sz,
+                "hash_algorithm": alg,
+                "partition_name": pname,
+                "salt": salt,
+                "digest": digest,
+            }
+            break
+
+        if matched_hash is None:
+            raise ValueError(f"{image_path.name}: AVB0 vbmeta contains no hash descriptor")
+        if matched_hash["partition_name"] != expected_partition:
+            raise ValueError(
+                f"{image_path.name}: AVB hash descriptor partition {matched_hash['partition_name']!r} "
+                f"does not match expected partition {expected_partition!r}"
+            )
+        if matched_hash["image_size"] != orig_sz:
+            raise ValueError(
+                f"{image_path.name}: AVB hash descriptor image_size ({matched_hash['image_size']}) "
+                f"!= footer original_image_size ({orig_sz})"
+            )
+        alg = str(matched_hash["hash_algorithm"])
+        if alg not in ("sha256", "sha512"):
+            raise ValueError(f"{image_path.name}: unsupported AVB hash algorithm {alg!r}")
+
+        h = hashlib.new(alg)
+        h.update(matched_hash["salt"])
+        fp.seek(0)
+        remaining = orig_sz
+        while remaining > 0:
+            chunk = fp.read(min(1024 * 1024, remaining))
+            if not chunk:
+                raise ValueError(f"{image_path.name}: unexpected EOF while hashing AVB payload")
+            h.update(chunk)
+            remaining -= len(chunk)
+        computed = h.digest()
+        if not hmac.compare_digest(computed, matched_hash["digest"]):
+            raise ValueError(
+                f"{image_path.name}: AVB {alg} digest mismatch "
+                f"(got {computed.hex()[:16]}..., want {matched_hash['digest'].hex()[:16]}...)"
+            )
+
+    return {
+        "partition_name": expected_partition,
+        "original_image_size": orig_sz,
+        "partition_size": total_size,
+        "vbmeta_offset": vb_off,
+        "vbmeta_size": vb_sz,
+        "hash_algorithm": alg,
+        "digest": computed.hex(),
+    }
+
+
 def inspect_vbmeta(path: pathlib.Path) -> dict[str, Any]:
     """Fail-closed inspection of a vbmeta partition or image file."""
     try:
@@ -913,6 +1061,16 @@ def _parse_cpio_stream(cpio_bytes: bytes, start_pos: int, state: dict[str, Any])
         # Record kernel module release directories (`lib/modules/<kver>/...`).
         if len(parts) >= 3 and parts[0] == "lib" and parts[1] == "modules" and parts[2] != "modules.boot":
             state["module_kvers"].add(parts[2])
+        # Also record explicit kver stamp (`etc/headless-kver`) for zero-module boot images.
+        elif entry_path == "etc/headless-kver" and is_regular and 0 < filesize <= 256:
+            raw_kver = cpio_bytes[data_start:data_end]
+            if b"\x00" not in raw_kver:
+                try:
+                    kver_tok = raw_kver.decode("utf-8").strip()
+                except UnicodeDecodeError:
+                    kver_tok = ""
+                if kver_tok and ".." not in kver_tok and _KVER_TOKEN_RE.fullmatch(kver_tok):
+                    state["module_kvers"].add(kver_tok)
 
         # Record stock Android indicators.
         if entry_path == "init.rc":

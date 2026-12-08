@@ -4,6 +4,7 @@ import { validateHeadlessConfig, type HeadlessConfig } from "../config/schema";
 import { buildNoCloudSeed } from "../config/seed";
 import type { SlotName } from "../fastboot/guardrails";
 import type { DeviceProfile } from "../types/devices";
+import type { VbmetaMode } from "../types/image-selection";
 import { CopyButton } from "./ui";
 
 function downloadTextFile(filename: string, content: string): void {
@@ -21,7 +22,8 @@ interface Props {
   device: DeviceProfile;
   config: HeadlessConfig;
   bootOnly: boolean;
-  includeVbmeta: boolean;
+  vbmetaMode: VbmetaMode;
+  customVbmetaFileName?: string | null;
   targetSlot: SlotName;
   frigateSupported: boolean;
   selectedReleaseTag?: string | null;
@@ -35,7 +37,8 @@ export function CliExportDialog({
   device,
   config,
   bootOnly,
-  includeVbmeta,
+  vbmetaMode,
+  customVbmetaFileName,
   targetSlot,
   frigateSupported,
   selectedReleaseTag,
@@ -85,8 +88,10 @@ export function CliExportDialog({
         device: device.codename,
         slot: targetSlot,
         customize,
-        includeVbmeta,
+        vbmetaMode,
+        customVbmetaFileName,
         includeUserdata: !bootOnly,
+        avbHashFooter: device.avbHashFooter,
       })
     : "";
 

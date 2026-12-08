@@ -26,6 +26,16 @@ detect_role() {
       return 0
     fi
   done
+  # Fallback for dual-role UDCs (e.g. Qualcomm dwc3 pre-ADSP) whose usb_role
+  # switch already reports device/host before /sys/class/typec/port* registers.
+  for r in /sys/class/usb_role/*/role; do
+    [[ -r "${r}" ]] || continue
+    val="$(tr -d '[:space:]' < "${r}" 2>/dev/null || true)"
+    if [[ "${val}" == "host" || "${val}" == "device" ]]; then
+      echo "${val}"
+      return 0
+    fi
+  done
   echo "unknown"
 }
 
@@ -66,7 +76,8 @@ bind_gadget() {
   echo "headless-debian" > "${G}/strings/0x409/product"
   hostname > "${G}/strings/0x409/serialnumber"
   echo "CDC ACM Console" > "${G}/configs/c.1/strings/0x409/configuration"
-  echo 500 > "${G}/configs/c.1/MaxPower"
+  # Request 896 mA (exact USB 3.0 8 mA-unit bMaxPower; composite.c clamps USB 2.0 to 500 mA).
+  echo 896 > "${G}/configs/c.1/MaxPower" 2>/dev/null || echo 500 > "${G}/configs/c.1/MaxPower"
   if [[ ! -L "${G}/configs/c.1/acm.usb0" ]]; then
     ln -s "${G}/functions/acm.usb0" "${G}/configs/c.1/acm.usb0"
   fi

@@ -1,0 +1,355 @@
+#!/usr/bin/env python3
+"""Unit tests for tools/avb_footer.py and FASTBOOT_PRODUCTS multi-product matching."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO_ROOT / "tools"))
+
+import avb_footer  # noqa: E402
+import flash  # noqa: E402
+import triage  # noqa: E402
+
+
+def _make_minimal_boot_v4(path: Path) -> None:
+    """Create a minimal structurally valid Header v4 boot image for flasher tests."""
+    page = 4096
+    kernel = b"K" * 4096
+    ramdisk = b"R" * 4096
+    # Header v4: magic(8), ksz(I), rsz(I), os_ver(I), hdr_sz(I), reserved(16), hdr_ver(I), cmdline(1536), sig_sz(I)
+    hdr = struct.pack(
+        "<8sIIII16sI1536sI",
+        b"ANDROID!",
+        len(kernel),
+        len(ramdisk),
+        0,
+        1584,
+        b"\x00" * 16,
+        4,
+        b"",
+        0,
+    )
+    hdr_padded = hdr + b"\x00" * (page - len(hdr))
+    path.write_bytes(hdr_padded + kernel + ramdisk)
+
+
+def _make_minimal_vendor_boot_v4(path: Path) -> None:
+    """Create a minimal structurally valid Header v4 vendor_boot image for flasher tests."""
+    page = 4096
+    vramdisk = b"V" * 128
+    dtb = struct.pack(">II", 0xD00DFEED, 64) + b"\x00" * 56
+    table_entry = struct.pack("<III32s64s", len(vramdisk), 0, 1, b"", b"")
+    buf = bytearray(page)
+    struct.pack_into("<8sIIIII", buf, 0, b"VNDRBOOT", 4, page, 0x8000, 0x1000000, len(vramdisk))
+    struct.pack_into(
+        "<I16sIIQIIII",
+        buf,
+        2076,
+        0x100,
+        b"",
+        2128,
+        len(dtb),
+        0x1F00000,
+        len(table_entry),
+        1,
+        len(table_entry),
+        0,
+    )
+    rd_block = vramdisk + b"\x00" * (page - len(vramdisk))
+    dtb_block = dtb + b"\x00" * (page - len(dtb))
+    tbl_block = table_entry + b"\x00" * (page - len(table_entry))
+    path.write_bytes(bytes(buf) + rd_block + dtb_block + tbl_block)
+
+
+class TestAvbFooter(unittest.TestCase):
+    def test_add_hash_footer_structure_and_digest(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            img = Path(td) / "boot.img"
+            payload = b"ANDROID!" + bytes(range(256)) * 32
+            img.write_bytes(payload)
+            salt = bytes.fromhex("ab" * 32)
+            part_size = 131072
+
+            info = avb_footer.add_hash_footer(
+                image_path=img,
+                partition_name="boot",
+                partition_size=part_size,
+                salt=salt,
+                props=[("com.android.build.boot.os_version", "17")],
+            )
+            data = img.read_bytes()
+            self.assertEqual(len(data), part_size)
+            self.assertEqual(data[: len(payload)], payload)
+
+            # Verify footer at end of partition
+            footer = data[-64:]
+            magic, maj, mino, orig_sz, vb_off, vb_sz = struct.unpack_from("!4s2LQQQ", footer, 0)
+            self.assertEqual(magic, b"AVBf")
+            self.assertEqual((maj, mino), (1, 0))
+            self.assertEqual(orig_sz, len(payload))
+            self.assertEqual(vb_off, 12288)
+            self.assertEqual(vb_sz, info["vbmeta_size"])
+
+            # Verify AVB0 header at vbmeta_offset
+            vb = data[vb_off : vb_off + vb_sz]
+            vb_magic, v_maj, v_min, auth_sz, aux_sz, alg = struct.unpack_from("!4s2L2QL", vb, 0)
+            self.assertEqual(vb_magic, b"AVB0")
+            self.assertEqual((v_maj, v_min), (1, 0))
+            self.assertEqual(auth_sz, 0)
+            self.assertEqual(alg, 0)
+            self.assertEqual(vb_sz, 256 + aux_sz)
+
+            # Verify digest inside hash descriptor
+            expected_digest = hashlib.sha256(salt + payload).digest()
+            self.assertEqual(info["digest"], expected_digest.hex())
+            self.assertIn(expected_digest, vb[256:])
+
+            # Verify verify_hash_footer catches missing, undersized, wrong-partition, and tampered images
+            info_v = avb_footer.verify_hash_footer(image_path=img, expected_partition="boot", expected_partition_size=part_size)
+            self.assertEqual(info_v["digest"], expected_digest.hex())
+            with self.assertRaisesRegex(ValueError, "does not equal target partition size"):
+                avb_footer.verify_hash_footer(image_path=img, expected_partition="boot", expected_partition_size=part_size + 4096)
+            with self.assertRaisesRegex(ValueError, "does not match expected partition"):
+                avb_footer.verify_hash_footer(image_path=img, expected_partition="vendor_boot", expected_partition_size=part_size)
+            tampered = Path(td) / "tampered.img"
+            raw_t = bytearray(img.read_bytes())
+            raw_t[16] ^= 0xFF
+            tampered.write_bytes(bytes(raw_t))
+            with self.assertRaisesRegex(ValueError, "digest mismatch"):
+                avb_footer.verify_hash_footer(image_path=tampered, expected_partition="boot", expected_partition_size=part_size)
+
+            # Double-footering must fail closed
+            with self.assertRaisesRegex(ValueError, "already contains an AVBf footer"):
+                avb_footer.add_hash_footer(image_path=img, partition_name="boot", partition_size=part_size)
+
+    def test_add_hash_footer_rejects_oversized_or_unaligned(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            img = Path(td) / "dtbo.img"
+            img.write_bytes(b"\xd7\xb7\xab\x1e" + b"\x00" * 8188)
+            with self.assertRaisesRegex(ValueError, "positive multiple of 4096"):
+                avb_footer.add_hash_footer(image_path=img, partition_name="dtbo", partition_size=12345)
+            with self.assertRaisesRegex(ValueError, "exceeding partition_size"):
+                avb_footer.add_hash_footer(image_path=img, partition_name="dtbo", partition_size=8192)
+
+    def test_make_vbmeta_disabled_cli_and_bad_salt_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td) / "vbmeta.img"
+            rc = avb_footer.main(["make-vbmeta-disabled", "--output", str(out), "--flags", "3", "--size", "4096"])
+            self.assertEqual(rc, 0)
+            self.assertEqual(out.stat().st_size, 4096)
+            with out.open("rb") as fp:
+                parsed = triage.parse_boot_image_stream(fp, name="vbmeta.img")
+            self.assertEqual(parsed["format"], "vbmeta")
+            self.assertEqual(parsed["magic"], "AVB0")
+            self.assertEqual(parsed["algorithm_type"], 0)
+            self.assertEqual(struct.unpack_from("!L", out.read_bytes(), 120)[0], 3)
+
+            img = Path(td) / "boot.img"
+            img.write_bytes(b"ANDROID!" + b"\x00" * 4088)
+            with self.assertRaises(SystemExit) as ctx:
+                avb_footer.main(
+                    [
+                        "add-hash-footer",
+                        "--image",
+                        str(img),
+                        "--partition-name",
+                        "boot",
+                        "--partition-size",
+                        "131072",
+                        "--salt",
+                        "not-hex!",
+                    ]
+                )
+            self.assertNotEqual(ctx.exception.code, 0)
+
+
+class TestFastbootProductsAllowlist(unittest.TestCase):
+    def _build_bundle(
+        self,
+        bdir: Path,
+        fastboot_products: list[str] | None = None,
+        *,
+        with_avb_footers: bool = True,
+        part_size: int = 131072,
+    ) -> None:
+        boot = bdir / "boot.img"
+        vboot = bdir / "vendor_boot.img"
+        _make_minimal_boot_v4(boot)
+        _make_minimal_vendor_boot_v4(vboot)
+        if with_avb_footers:
+            avb_footer.add_hash_footer(image_path=boot, partition_name="boot", partition_size=part_size)
+            avb_footer.add_hash_footer(image_path=vboot, partition_name="vendor_boot", partition_size=part_size)
+        manifest: dict[str, object] = {
+            "schema_version": 1,
+            "device": "pdx223",
+            "kernel_release": "7.3.8",
+            "boot_header_version": 4,
+            "ramdisk_compression": "lz4",
+            "shell_mode": 0,
+            "images": [
+                {"partition": "boot", "file": "boot.img", "size": boot.stat().st_size},
+                {"partition": "vendor_boot", "file": "vendor_boot.img", "size": vboot.stat().st_size},
+            ],
+        }
+        if fastboot_products is not None:
+            manifest["fastboot_products"] = fastboot_products
+        (bdir / "boot-manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    def test_resolve_boot_plan_accepts_and_validates_fastboot_products(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            bdir = Path(td)
+            self._build_bundle(bdir, fastboot_products=["pdx223", "XQ-CT72", "XQ-CT54"])
+            _plan, meta = flash.resolve_boot_plan(bdir)
+            self.assertEqual(meta["device"], "pdx223")
+            self.assertEqual(meta["fastboot_products"], ["pdx223", "XQ-CT72", "XQ-CT54"])
+
+            # Reject malformed empty fastboot_products
+            self._build_bundle(bdir, fastboot_products=[])
+            with self.assertRaises(SystemExit):
+                flash.resolve_boot_plan(bdir)
+
+    def test_preflight_allows_matching_product_alias_and_rejects_other_device(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            bdir = Path(td)
+            self._build_bundle(bdir, fastboot_products=["pdx223", "XQ-CT72", "XQ-CT54"])
+            plan, meta = flash.resolve_boot_plan(bdir)
+            targets = [(f"{p}_a", fp) for p, fp in plan]
+
+            def fake_getvar(product: str, part_hex: str = "0x20000") -> subprocess.CompletedProcess[str]:
+                out = "\n".join(
+                    [
+                        f"(bootloader) product:{product}",
+                        "(bootloader) unlocked:yes",
+                        "(bootloader) slot-count:2",
+                        "(bootloader) current-slot:a",
+                        "(bootloader) has-slot:boot:yes",
+                        "(bootloader) has-slot:vendor_boot:yes",
+                        f"(bootloader) partition-size:boot_a:{part_hex}",
+                        f"(bootloader) partition-size:vendor_boot_a:{part_hex}",
+                    ]
+                )
+                return subprocess.CompletedProcess(["fastboot"], 0, "", out)
+
+            with mock.patch("flash.subprocess.run", return_value=fake_getvar("XQ-CT72", "0x20000")):
+                layout = flash.preflight_fastboot_device(
+                    fastboot="fastboot",
+                    serial="QV7701SECG",
+                    expected_device=meta["device"],
+                    allowed_products=meta["fastboot_products"],
+                    slot="a",
+                    ram_boot=False,
+                    flash_targets=targets,
+                    planned_boot_parts={"boot", "vendor_boot"},
+                    require_avb_footer=True,
+                )
+            self.assertEqual(layout["product"], "XQ-CT72")
+
+            # Live partition larger than AVB-footered image must fail closed (footer wouldn't land at partition end)
+            with mock.patch("flash.subprocess.run", return_value=fake_getvar("XQ-CT72", "0x6000000")):
+                with self.assertRaisesRegex(SystemExit, "AVB hash footer check failed"):
+                    flash.preflight_fastboot_device(
+                        fastboot="fastboot",
+                        serial="QV7701SECG",
+                        expected_device=meta["device"],
+                        allowed_products=meta["fastboot_products"],
+                        slot="a",
+                        ram_boot=False,
+                        flash_targets=targets,
+                        planned_boot_parts={"boot", "vendor_boot"},
+                        require_avb_footer=True,
+                    )
+
+            with mock.patch("flash.subprocess.run", return_value=fake_getvar("raven")):
+                with self.assertRaises(SystemExit) as ctx:
+                    flash.preflight_fastboot_device(
+                        fastboot="fastboot",
+                        serial="OTHER",
+                        expected_device=meta["device"],
+                        allowed_products=meta["fastboot_products"],
+                        slot="a",
+                        ram_boot=False,
+                        flash_targets=targets,
+                        planned_boot_parts={"boot", "vendor_boot"},
+                    )
+            self.assertIn("XQ-CT72", str(ctx.exception))
+
+    def test_flash_main_device_override_pins_single_product_and_rejects_foreign_device(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            bdir = Path(td)
+            self._build_bundle(bdir, fastboot_products=["pdx223", "XQ-CT72", "XQ-CT54"])
+
+            # --device XQ-CT72 is accepted (alias of pdx223 bundle) in dry-run
+            self.assertEqual(
+                flash.main(["--boot-dir", str(bdir), "--device", "XQ-CT72", "--slot", "a", "--dry-run"]),
+                0,
+            )
+
+            # pdx223 bundle missing required AVB hash footers must fail closed BEFORE any write
+            self._build_bundle(bdir, fastboot_products=["pdx223", "XQ-CT72"], with_avb_footers=False)
+            with self.assertRaisesRegex(SystemExit, "requires valid AVB v1.0 hash footers"):
+                flash.main(["--boot-dir", str(bdir), "--slot", "a", "--dry-run"])
+            self._build_bundle(bdir, fastboot_products=["pdx223", "XQ-CT72", "XQ-CT54"])
+
+            # --device raven conflicts with pdx223 bundle and fails closed
+            with self.assertRaises(SystemExit):
+                flash.main(["--boot-dir", str(bdir), "--device", "raven", "--slot", "a", "--dry-run"])
+
+            # Untrusted manifest widening fastboot_products beyond trusted pdx223 profile must fail closed
+            self._build_bundle(bdir, fastboot_products=["pdx223", "XQ-CT72", "raven"])
+            with self.assertRaisesRegex(SystemExit, "widens trusted profile allowlist"):
+                flash.main(["--boot-dir", str(bdir), "--slot", "a", "--dry-run"])
+
+            # Explicit JSON null fastboot_products must fail closed
+            mpath = bdir / "boot-manifest.json"
+            mdata = json.loads(mpath.read_text(encoding="utf-8"))
+            mdata["fastboot_products"] = None
+            mpath.write_text(json.dumps(mdata), encoding="utf-8")
+            with self.assertRaisesRegex(SystemExit, "invalid fastboot_products"):
+                flash.resolve_boot_plan(bdir)
+
+            # Windows drive-qualified filename (e.g. D:boot.img) and symlinked images must fail closed
+            self._build_bundle(bdir, fastboot_products=["pdx223", "XQ-CT72"])
+            mdata = json.loads(mpath.read_text(encoding="utf-8"))
+            mdata["images"][0]["file"] = "D:boot.img"
+            mpath.write_text(json.dumps(mdata), encoding="utf-8")
+            with self.assertRaisesRegex(SystemExit, "unsafe image filename"):
+                flash.resolve_boot_plan(bdir)
+
+            self._build_bundle(bdir, fastboot_products=["pdx223", "XQ-CT72"])
+            outside = Path(td) / "outside-boot.img"
+            (bdir / "boot.img").replace(outside)
+            (bdir / "boot.img").symlink_to(outside)
+            with self.assertRaisesRegex(SystemExit, "refusing symlinked manifest image"):
+                flash.resolve_boot_plan(bdir)
+
+
+class TestHwStatusEnodataResilience(unittest.TestCase):
+    def test_read_text_handles_sysfs_enodata_and_type_error(self) -> None:
+        import importlib.machinery
+        import importlib.util
+
+        hw_path = REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / "bin" / "hw-status"
+        loader = importlib.machinery.SourceFileLoader("headless_hw_status_enodata", str(hw_path))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        assert spec is not None
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+
+        with mock.patch.object(Path, "read_bytes", side_effect=TypeError("can't concat NoneType to bytes")):
+            self.assertIsNone(mod._read_text(Path("/sys/class/power_supply/qcom-battmgr-bat/capacity")))
+        with mock.patch.object(Path, "read_bytes", side_effect=OSError(61, "No data available")):
+            self.assertIsNone(mod._read_text(Path("/sys/class/power_supply/qcom-battmgr-bat/capacity")))
+
+
+if __name__ == "__main__":
+    unittest.main()

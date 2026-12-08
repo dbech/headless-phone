@@ -555,7 +555,7 @@ index fe4c8ba..bed6256 100644
 +								const string trip_type = readfile(basepath / fmt::format("trip_point_{}_type", ii));
 +								if (not is_in(trip_type, "high", "critical")) continue;
 +								auto& val = (trip_type == "high" ? high : crit);
-+								val = stol(readfile(basepath / fmt::format("trip_point_{}_temp", ii), "0")) / 1000;
++								if (auto trip_mc = ::Pixel::detail::read_int_file<int64_t>(basepath / fmt::format("trip_point_{}_temp", ii)); trip_mc and *trip_mc > 0) val = *trip_mc / 1000;
 +							}
 +							if (high < 1) high = 80;
 +							if (crit < 1) crit = 95;

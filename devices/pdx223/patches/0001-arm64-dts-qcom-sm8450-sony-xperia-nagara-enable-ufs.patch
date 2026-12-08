@@ -1,0 +1,50 @@
+From b27ae7f8b663976b8b41473bd2aff0ff6e236cd1 Mon Sep 17 00:00:00 2001
+From: headless-phone <headless-phone@local>
+Date: Mon, 7 Dec 2026 18:28:00 +0000
+Subject: [PATCH] arm64: dts: qcom: sm8450-sony-xperia-nagara: enable UFS
+ storage
+
+Enable the SM8450 UFS host controller and QMP UFS PHY on Sony Xperia
+Nagara (Xperia 1 IV / pdx223, Xperia 5 IV / pdx224).
+
+The power rails match Sony's downstream Waipio QRD/Nagara configuration
+and the existing RPMh regulator definitions in this file:
+- vcc-supply: pm8350_l7 (2.504 V, max 1100 mA)
+- vccq-supply / vdd-hba-supply: pm8350_l9 (1.2 V, max 1200 mA)
+- PHY vdda-phy-supply: pm8350_l5 (0.88 V)
+- PHY vdda-pll-supply: pm8350_l6 (1.2 V)
+- reset-gpios: TLMM GPIO 210 (active low)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm8450-sony-xperia-nagara.dtsi b/arch/arm64/boot/dts/qcom/sm8450-sony-xperia-nagara.dtsi
+index 4fb5627d8..be01e792c 100644
+--- a/arch/arm64/boot/dts/qcom/sm8450-sony-xperia-nagara.dtsi
++++ b/arch/arm64/boot/dts/qcom/sm8450-sony-xperia-nagara.dtsi
+@@ -780,6 +780,25 @@ &uart7 {
+ 	status = "okay";
+ };
+ 
++&ufs_mem_hc {
++	reset-gpios = <&tlmm 210 GPIO_ACTIVE_LOW>;
++
++	vcc-supply = <&pm8350_l7>;
++	vcc-max-microamp = <1100000>;
++	vccq-supply = <&pm8350_l9>;
++	vccq-max-microamp = <1200000>;
++	vdd-hba-supply = <&pm8350_l9>;
++
++	status = "okay";
++};
++
++&ufs_mem_phy {
++	vdda-phy-supply = <&pm8350_l5>;
++	vdda-pll-supply = <&pm8350_l6>;
++
++	status = "okay";
++};
++
+ &usb_1 {
+ 	dr_mode = "peripheral";
+ 	status = "okay";
+-- 
+2.43.0
+

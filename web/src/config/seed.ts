@@ -306,7 +306,7 @@ export function buildNoCloudSeed(
   }
 
   const runcmd: string[] = [
-    `if getent group docker >/dev/null; then usermod -aG docker ${username}; fi`,
+    `for g in docker kvm audio video render; do if getent group "$g" >/dev/null; then usermod -aG "$g" ${username}; fi; done`,
   ];
   if (username !== FACTORY_USER || lockFactory) {
     runcmd.push(`passwd -l ${FACTORY_USER}`);

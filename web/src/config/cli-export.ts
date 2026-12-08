@@ -12,6 +12,14 @@ import {
   validateHeadlessConfig,
   type HeadlessConfig,
 } from "./schema";
+import type { VbmetaMode } from "../types/image-selection";
+
+function formatShellPathArg(raw: string | null | undefined, fallback: string): string {
+  const cleaned = (raw ?? "").replace(/[\r\n\0]/g, "").trim();
+  if (!cleaned) return fallback;
+  if (/^[A-Za-z0-9._/@:+-]+$/.test(cleaned)) return cleaned;
+  return `'${cleaned.replace(/'/g, "'\\''")}'`;
+}
 
 function yamlScalar(val: string): string {
   return JSON.stringify(val);
@@ -127,19 +135,23 @@ export function buildFlashPyCliCommands(params: {
   device: string;
   slot: "a" | "b";
   customize: boolean;
-  includeVbmeta: boolean;
+  vbmetaMode: VbmetaMode;
+  customVbmetaFileName?: string | null;
   includeUserdata: boolean;
+  avbHashFooter?: boolean;
 }): string {
-  const { device, slot, customize, includeVbmeta, includeUserdata } = params;
+  const { device, slot, customize, vbmetaMode, customVbmetaFileName, includeUserdata } = params;
   const cmds: string[] = [
     "# 1. Verify release checksums and extract matched boot bundle",
     "sha256sum -c --ignore-missing SHA256SUMS.txt",
     `mkdir -p boot-${device} && tar --zstd -xf headless-phone-boot-${device}.tar.zst -C boot-${device}/`,
   ];
 
+  let stepNum = 2;
   let userdataArg = "";
   if (includeUserdata) {
-    cmds.push("", "# 2. Decompress rootfs image");
+    cmds.push("", `# ${stepNum}. Decompress rootfs image`);
+    stepNum += 1;
     cmds.push(`zstd -d userdata-${device}.simg.zst`);
     if (customize) {
       cmds.push(
@@ -152,11 +164,23 @@ export function buildFlashPyCliCommands(params: {
     }
   }
 
-  const vbmetaArg = includeVbmeta ? " \\\n  --vbmeta path/to/stock-vbmeta.img" : "";
+  let vbmetaArg = "";
+  if (vbmetaMode === "auto") {
+    cmds.push(
+      "",
+      `# ${stepNum}. Generate unsigned AVB-disabled vbmeta.img (flags=3) for first-time flash`,
+      "python3 tools/avb_footer.py make-vbmeta-disabled --output vbmeta.img"
+    );
+    stepNum += 1;
+    vbmetaArg = " \\\n  --vbmeta vbmeta.img";
+  } else if (vbmetaMode === "custom") {
+    const customPath = formatShellPathArg(customVbmetaFileName, "path/to/stock-vbmeta.img");
+    vbmetaArg = ` \\\n  --vbmeta ${customPath}`;
+  }
 
   cmds.push(
     "",
-    "# 3. Preview with --dry-run, then remove --dry-run to flash",
+    `# ${stepNum}. Preview with --dry-run, then remove --dry-run to flash`,
     `python3 tools/flash.py \\`,
     `  --boot-dir boot-${device} \\`,
     `  --device ${device} \\`,

@@ -124,8 +124,11 @@ describe("cloud-init NoCloud seed generation (tools/mkconfig.py parity + extensi
 
     const seed = buildNoCloudSeed(cfg, { instanceId: "headless-test02" });
     expect(seed["user-data"]).toContain('name: "ops"');
+    expect(seed["user-data"]).toContain("groups: [sudo, dialout, plugdev]");
     expect(seed["user-data"]).toContain("ssh_pwauth: false");
-    expect(seed["user-data"]).toContain('"if getent group docker >/dev/null; then usermod -aG docker ops; fi"');
+    expect(seed["user-data"]).toContain(
+      '"for g in docker kvm audio video render; do if getent group \\"$g\\" >/dev/null; then usermod -aG \\"$g\\" ops; fi; done"'
+    );
     expect(seed["user-data"]).toContain('"passwd -l pixel"');
   });
 
@@ -244,25 +247,105 @@ describe("cloud-init NoCloud seed generation (tools/mkconfig.py parity + extensi
     expect(yaml).toContain("# WARNING:");
   });
 
-  it("generates CLI companion commands with simg2img conversion when customizing", () => {
+  it("generates CLI companion commands with simg2img conversion and all 3 vbmeta modes on raven", () => {
     const cfg = createDefaultConfig();
     cfg.customize = true;
     cfg.hostname = "raven-1";
     const yaml = buildFlashPyNodeYaml(cfg);
     expect(yaml).toContain('hostname: "raven-1"');
 
-    const cli = buildFlashPyCliCommands({
+    // auto mode generates unsigned disabled vbmeta.img via tools/avb_footer.py
+    const autoCli = buildFlashPyCliCommands({
       device: "raven",
       slot: "b",
       customize: true,
-      includeVbmeta: true,
+      vbmetaMode: "auto",
       includeUserdata: true,
+      avbHashFooter: false,
     });
-    expect(cli).toContain("zstd -d userdata-raven.simg.zst");
-    expect(cli).toContain("simg2img userdata-raven.simg rootfs-raven.ext4");
-    expect(cli).toContain("--device raven");
-    expect(cli).toContain("--userdata rootfs-raven.ext4");
-    expect(cli).toContain("--config node.yaml");
-    expect(cli).toContain("--vbmeta path/to/stock-vbmeta.img");
+    expect(autoCli).toContain("zstd -d userdata-raven.simg.zst");
+    expect(autoCli).toContain("simg2img userdata-raven.simg rootfs-raven.ext4");
+    expect(autoCli).toContain("python3 tools/avb_footer.py make-vbmeta-disabled --output vbmeta.img");
+    expect(autoCli).toContain("--device raven");
+    expect(autoCli).toContain("--userdata rootfs-raven.ext4");
+    expect(autoCli).toContain("--config node.yaml");
+    expect(autoCli).toContain("--vbmeta vbmeta.img");
+
+    // custom mode uses placeholder or selected file name without regenerating an empty vbmeta.img
+    const customFallback = buildFlashPyCliCommands({
+      device: "raven",
+      slot: "b",
+      customize: true,
+      vbmetaMode: "custom",
+      includeUserdata: true,
+      avbHashFooter: false,
+    });
+    expect(customFallback).not.toContain("avb_footer.py");
+    expect(customFallback).toContain("--vbmeta path/to/stock-vbmeta.img");
+
+    const customNamed = buildFlashPyCliCommands({
+      device: "raven",
+      slot: "b",
+      customize: false,
+      vbmetaMode: "custom",
+      customVbmetaFileName: "grapheneos-raven vbmeta.img",
+      includeUserdata: true,
+      avbHashFooter: false,
+    });
+    expect(customNamed).not.toContain("avb_footer.py");
+    expect(customNamed).toContain("--vbmeta 'grapheneos-raven vbmeta.img'");
+
+    // skip mode omits both avb_footer.py and --vbmeta
+    const skipCli = buildFlashPyCliCommands({
+      device: "raven",
+      slot: "b",
+      customize: false,
+      vbmetaMode: "skip",
+      includeUserdata: false,
+      avbHashFooter: false,
+    });
+    expect(skipCli).not.toContain("avb_footer.py");
+    expect(skipCli).not.toContain("--vbmeta");
+  });
+
+  it("generates pdx223 CLI commands across auto, custom, and skip vbmeta modes", () => {
+    const autoCli = buildFlashPyCliCommands({
+      device: "pdx223",
+      slot: "a",
+      customize: false,
+      vbmetaMode: "auto",
+      includeUserdata: true,
+      avbHashFooter: true,
+    });
+    expect(autoCli).toContain("headless-phone-boot-pdx223.tar.zst");
+    expect(autoCli).toContain("zstd -d userdata-pdx223.simg.zst");
+    expect(autoCli).toContain("python3 tools/avb_footer.py make-vbmeta-disabled --output vbmeta.img");
+    expect(autoCli).toContain("--device pdx223");
+    expect(autoCli).toContain("--slot a");
+    expect(autoCli).toContain("--vbmeta vbmeta.img");
+    expect(autoCli).toContain("--userdata userdata-pdx223.simg");
+
+    const customCli = buildFlashPyCliCommands({
+      device: "pdx223",
+      slot: "a",
+      customize: false,
+      vbmetaMode: "custom",
+      customVbmetaFileName: "sony-xq-ct72-vbmeta.img",
+      includeUserdata: true,
+      avbHashFooter: true,
+    });
+    expect(customCli).not.toContain("avb_footer.py");
+    expect(customCli).toContain("--vbmeta sony-xq-ct72-vbmeta.img");
+
+    const skipCli = buildFlashPyCliCommands({
+      device: "pdx223",
+      slot: "a",
+      customize: false,
+      vbmetaMode: "skip",
+      includeUserdata: false,
+      avbHashFooter: true,
+    });
+    expect(skipCli).not.toContain("avb_footer.py");
+    expect(skipCli).not.toContain("--vbmeta");
   });
 });

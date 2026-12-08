@@ -1,0 +1,68 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: headless-phone <headless-phone@local>
+Date: Tue, 8 Dec 2026 14:42:00 +0000
+Subject: [PATCH 9/10] ASoC: codecs: wcd-common: guard NULL regmap in
+ wcd_interrupt_callback()
+
+Qualcomm WCD937x/WCD938x/WCD939x SoundWire codecs only create a regmap on
+the TX SoundWire slave (`wcd->is_tx`), leaving `dev_get_regmap(&slave->dev,
+NULL)` as NULL on the RX SoundWire slave (`wcd_rx`). However, both RX and
+TX slaves share `wcd9380_interrupt_callback()` -> `wcd_interrupt_callback()`,
+and `wcd938x_bind()` assigns `slave_irq` to both slaves.
+
+When a SoundWire interrupt arrives on the RX slave during playback (e.g.,
+WCD9385 headphone PA activation on Sony Xperia 1 IV), `wcd_interrupt_callback()`
+dereferences a NULL `regmap` inside `regmap_read()`, crashing the SoundWire
+threaded IRQ handler while holding `slave->sdw_dev_lock` and deadlocking
+subsequent ALSA playback/mixer operations.
+
+Guard `slave_irq` and its virq mapping before dispatching `handle_nested_irq()`,
+break out of the status poll loop if the slave has no local regmap (the
+nested `regmap_irq` thread already services and clears the codec status via
+the TX regmap) or if `regmap_read()` fails, zero-initialize the status
+variables, and bound the raw-status poll loop so a masked status bit cannot
+livelock the SoundWire IRQ thread.
+---
+ sound/soc/codecs/wcd-common.c | 24 ++++++++++++++++++------
+ 1 file changed, 18 insertions(+), 6 deletions(-)
+
+diff --git a/sound/soc/codecs/wcd-common.c b/sound/soc/codecs/wcd-common.c
+index 111111111111..222222222222 100644
+--- a/sound/soc/codecs/wcd-common.c
++++ b/sound/soc/codecs/wcd-common.c
+@@ -126,15 +126,27 @@ int wcd_interrupt_callback(struct sdw_slave *slave, struct irq_domain *slave_irq
+ 		unsigned int wcd_intr_status2)
+ {
+ 	struct regmap *regmap = dev_get_regmap(&slave->dev, NULL);
+-	u32 sts1, sts2, sts3;
++	unsigned int virq;
++	u32 sts1 = 0, sts2 = 0, sts3 = 0;
++	int retries = 16;
++
++	if (!slave_irq)
++		return IRQ_NONE;
++
++	virq = irq_find_mapping(slave_irq, 0);
++	if (!virq)
++		return IRQ_NONE;
+ 
+ 	do {
+-		handle_nested_irq(irq_find_mapping(slave_irq, 0));
+-		regmap_read(regmap, wcd_intr_status0, &sts1);
+-		regmap_read(regmap, wcd_intr_status1, &sts2);
+-		regmap_read(regmap, wcd_intr_status2, &sts3);
++		handle_nested_irq(virq);
++		if (!regmap)
++			break;
++		if (regmap_read(regmap, wcd_intr_status0, &sts1) ||
++		    regmap_read(regmap, wcd_intr_status1, &sts2) ||
++		    regmap_read(regmap, wcd_intr_status2, &sts3))
++			break;
+ 
+-	} while (sts1 || sts2 || sts3);
++	} while ((sts1 || sts2 || sts3) && --retries);
+ 
+ 	return IRQ_HANDLED;
+ }
+-- 
+2.43.0

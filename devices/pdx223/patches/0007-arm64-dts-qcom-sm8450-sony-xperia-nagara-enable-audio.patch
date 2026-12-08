@@ -1,0 +1,214 @@
+From 42f172549fed8d5048947a3261ace7adf5016fa1 Mon Sep 17 00:00:00 2001
+From: headless-phone <headless-phone@local>
+Date: Tue, 8 Dec 2026 11:29:21 +0000
+Subject: [PATCH 7/9] arm64: dts: qcom: sm8450-sony-xperia-nagara: enable
+ WCD9385 and LPASS audio
+
+Enable &vamacro (providing the fsgen clock needed by rx/tx/wsa macros), SoundWire &swr1/&swr2 with the WCD9385 headset/mic codec, supplies on the CS35L41 stereo speaker amps, and the qcom,sm8450-sndcard ALSA card (keeping the model name in board-specific pdx223.dts so pdx224 does not inherit it).
+---
+ .../qcom/sm8450-sony-xperia-nagara-pdx223.dts |   4 +
+ .../dts/qcom/sm8450-sony-xperia-nagara.dtsi   | 141 ++++++++++++++++++
+ 2 files changed, 145 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm8450-sony-xperia-nagara-pdx223.dts b/arch/arm64/boot/dts/qcom/sm8450-sony-xperia-nagara-pdx223.dts
+index daf2f91f3..d8bb1860e 100644
+--- a/arch/arm64/boot/dts/qcom/sm8450-sony-xperia-nagara-pdx223.dts
++++ b/arch/arm64/boot/dts/qcom/sm8450-sony-xperia-nagara-pdx223.dts
+@@ -286,3 +286,7 @@ &tlmm {
+ 			  "CCI_I2C3_SDA",
+ 			  "CCI_I2C3_SCL";
+ };
++
++&sound {
++	model = "Sony-Xperia-1-IV";
++};
+diff --git a/arch/arm64/boot/dts/qcom/sm8450-sony-xperia-nagara.dtsi b/arch/arm64/boot/dts/qcom/sm8450-sony-xperia-nagara.dtsi
+index 056a23801..e6888c595 100644
+--- a/arch/arm64/boot/dts/qcom/sm8450-sony-xperia-nagara.dtsi
++++ b/arch/arm64/boot/dts/qcom/sm8450-sony-xperia-nagara.dtsi
+@@ -10,6 +10,7 @@
+ #include <dt-bindings/leds/common.h>
+ #include <dt-bindings/pinctrl/qcom,pmic-gpio.h>
+ #include <dt-bindings/regulator/qcom,rpmh-regulator.h>
++#include <dt-bindings/sound/qcom,q6dsp-lpass-ports.h>
+ #include "sm8450.dtsi"
+ #include "pm8350.dtsi"
+ #include "pm8350b.dtsi"
+@@ -155,6 +156,32 @@ vph_pwr: vph-pwr-regulator {
+ 		regulator-boot-on;
+ 	};
+ 
++	wcd938x: audio-codec {
++		compatible = "qcom,wcd9385-codec";
++
++		pinctrl-names = "default";
++		pinctrl-0 = <&wcd_default>;
++
++		qcom,micbias1-microvolt = <1800000>;
++		qcom,micbias2-microvolt = <1800000>;
++		qcom,micbias3-microvolt = <1800000>;
++		qcom,micbias4-microvolt = <1800000>;
++		qcom,mbhc-buttons-vthreshold-microvolt = <75000 150000 237000 500000 500000 500000 500000 500000>;
++		qcom,mbhc-headset-vthreshold-microvolt = <1700000>;
++		qcom,mbhc-headphone-vthreshold-microvolt = <50000>;
++		qcom,rx-device = <&wcd_rx>;
++		qcom,tx-device = <&wcd_tx>;
++
++		reset-gpios = <&tlmm 43 GPIO_ACTIVE_LOW>;
++
++		vdd-buck-supply = <&pm8350_s10>;
++		vdd-rxtx-supply = <&pm8350_s10>;
++		vdd-io-supply = <&pm8350_s10>;
++		vdd-mic-bias-supply = <&vreg_bob>;
++
++		#sound-dai-cells = <1>;
++	};
++
+ 	wcn6855-pmu {
+ 		compatible = "qcom,wcn6855-pmu";
+ 
+@@ -698,6 +725,9 @@ &i2c14 {
+ 	cs35l41_l: speaker-amp@40 {
+ 		compatible = "cirrus,cs35l41";
+ 		reg = <0x40>;
++		sound-name-prefix = "SpkrLeft";
++		VA-supply = <&pm8350_s10>;
++		VP-supply = <&vph_pwr>;
+ 		interrupt-parent = <&tlmm>;
+ 		interrupts = <182 IRQ_TYPE_LEVEL_LOW>;
+ 		reset-gpios = <&tlmm 183 GPIO_ACTIVE_HIGH>;
+@@ -713,6 +743,9 @@ cs35l41_l: speaker-amp@40 {
+ 	cs35l41_r: speaker-amp@41 {
+ 		compatible = "cirrus,cs35l41";
+ 		reg = <0x41>;
++		sound-name-prefix = "SpkrRight";
++		VA-supply = <&pm8350_s10>;
++		VP-supply = <&vph_pwr>;
+ 		interrupt-parent = <&tlmm>;
+ 		interrupts = <182 IRQ_TYPE_LEVEL_LOW>;
+ 		reset-gpios = <&tlmm 183 GPIO_ACTIVE_HIGH>;
+@@ -957,6 +990,106 @@ &sdhc_2 {
+ 	status = "okay";
+ };
+ 
++&sound {
++	compatible = "qcom,sm8450-sndcard";
++	audio-routing = "IN1_HPHL", "HPHL_OUT",
++			"IN2_HPHR", "HPHR_OUT",
++			"AMIC1", "MIC BIAS1",
++			"AMIC2", "MIC BIAS2",
++			"AMIC3", "MIC BIAS3",
++			"AMIC4", "MIC BIAS3",
++			"AMIC5", "MIC BIAS4",
++			"VA DMIC0", "MIC BIAS3",
++			"VA DMIC1", "MIC BIAS3",
++			"VA DMIC2", "MIC BIAS1",
++			"VA DMIC3", "MIC BIAS1",
++			"TX DMIC0", "MIC BIAS3",
++			"TX DMIC1", "MIC BIAS3",
++			"TX DMIC2", "MIC BIAS1",
++			"TX DMIC3", "MIC BIAS1",
++			"TX SWR_INPUT0", "ADC1_OUTPUT",
++			"TX SWR_INPUT1", "ADC2_OUTPUT",
++			"TX SWR_INPUT0", "ADC3_OUTPUT",
++			"TX SWR_INPUT1", "ADC4_OUTPUT";
++
++	wcd-playback-dai-link {
++		link-name = "WCD Playback";
++
++		cpu {
++			sound-dai = <&q6apmbedai RX_CODEC_DMA_RX_0>;
++		};
++
++		codec {
++			sound-dai = <&wcd938x 0>, <&swr1 0>, <&rxmacro 0>;
++		};
++
++		platform {
++			sound-dai = <&q6apm>;
++		};
++	};
++
++	wcd-capture-dai-link {
++		link-name = "WCD Capture";
++
++		cpu {
++			sound-dai = <&q6apmbedai TX_CODEC_DMA_TX_3>;
++		};
++
++		codec {
++			sound-dai = <&wcd938x 1>, <&swr2 0>, <&txmacro 0>;
++		};
++
++		platform {
++			sound-dai = <&q6apm>;
++		};
++	};
++
++	va-dai-link {
++		link-name = "VA Capture";
++
++		cpu {
++			sound-dai = <&q6apmbedai TX_CODEC_DMA_TX_3>;
++		};
++
++		codec {
++			sound-dai = <&vamacro 0>;
++		};
++
++		platform {
++			sound-dai = <&q6apm>;
++		};
++	};
++};
++
++&swr1 {
++	status = "okay";
++
++	wcd_rx: codec@0,4 {
++		compatible = "sdw20217010d00";
++		reg = <0 4>;
++		qcom,rx-port-mapping = <1 2 3 4 5>;
++	};
++};
++
++&swr2 {
++	status = "okay";
++
++	wcd_tx: codec@0,3 {
++		compatible = "sdw20217010d00";
++		reg = <0 3>;
++		qcom,tx-port-mapping = <1 1 2 3>;
++	};
++};
++
++&vamacro {
++	pinctrl-0 = <&dmic01_default>, <&dmic23_default>;
++	pinctrl-names = "default";
++	vdd-micb-supply = <&pm8350_s10>;
++	qcom,dmic-sample-rate = <600000>;
++
++	status = "okay";
++};
++
+ &spi10 {
+ 	status = "okay";
+ 
+@@ -1012,6 +1145,14 @@ wlan_en: wlan-en-state {
+ 		bias-pull-down;
+ 	};
+ 
++	wcd_default: wcd-reset-n-active-state {
++		pins = "gpio43";
++		function = "gpio";
++		drive-strength = <16>;
++		bias-disable;
++		output-low;
++	};
++
+ 	xo_clk_default: xo-clk-state {
+ 		pins = "gpio204";
+ 		function = "gpio";
+-- 
+2.43.0
+

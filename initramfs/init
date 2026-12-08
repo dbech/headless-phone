@@ -144,7 +144,8 @@ setup_usb_acm_gadget() {
     echo "headless-initramfs-serial" > "$G/strings/0x409/product" || return 1
     echo "0001" > "$G/strings/0x409/serialnumber" || return 1
     echo "CDC ACM" > "$G/configs/c.1/strings/0x409/configuration" || return 1
-    echo 500 > "$G/configs/c.1/MaxPower" || return 1
+    # Request 896 mA (exact USB 3.0 8 mA-unit bMaxPower; composite.c clamps USB 2.0 to 500 mA).
+    echo 896 > "$G/configs/c.1/MaxPower" 2>/dev/null || echo 500 > "$G/configs/c.1/MaxPower" || return 1
     if [ ! -e "$G/configs/c.1/acm.usb0" ]; then
         ln -s "$G/functions/acm.usb0" "$G/configs/c.1/acm.usb0" 2>>/run/headless-init.log || { log "ERROR: symlink acm.usb0 failed"; return 1; }
     fi

@@ -1,5 +1,5 @@
 [Unit]
-Description=Configure Pixel battery charge-limit for 24/7 headless safety
+Description=Configure battery charge-limit for 24/7 headless safety
 After=cloud-config.service systemd-udev-settle.service
 
 [Service]

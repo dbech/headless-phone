@@ -11,9 +11,21 @@
  *   - Computes predicted unseeded mDNS hostname locally from serialno (never leaves the browser).
  */
 
-import type { DeviceProfile } from "../types/devices";
-import type { SlotName } from "./guardrails";
-import type { WebUsbFastbootClient } from "./client";
+import {
+  getAcceptedFastbootProducts,
+  matchesDeviceProduct,
+  type DeviceProfile,
+} from "../types/devices";
+import {
+  assertValidBootImageSet,
+  assertValidSlot,
+  FastbootGuardrailError,
+  type BootImageSetPayloads,
+  type BootPartitionKind,
+  type SlotName,
+} from "./guardrails";
+import type { FlashStepSpec, SlotBoundFlashPlan, WebUsbFastbootClient } from "./client";
+import { inspectVbmetaImage } from "./vbmeta";
 
 export interface SlotStatus {
   slot: SlotName;
@@ -49,11 +61,31 @@ export interface PreflightReport {
 export function parseFastbootSize(raw: string | null, fallback: number): number {
   if (!raw) return fallback;
   const cleaned = raw.trim();
-  const parsed = cleaned.startsWith("0x") || cleaned.startsWith("0X")
-    ? Number.parseInt(cleaned.slice(2), 16)
-    : Number.parseInt(cleaned, 10);
+  let parsed: number;
+  if (/^0[xX][0-9a-fA-F]+$/.test(cleaned)) {
+    parsed = Number.parseInt(cleaned.slice(2), 16);
+  } else if (/^[0-9]+$/.test(cleaned)) {
+    parsed = Number.parseInt(cleaned, 10);
+  } else if (/^[0-9a-fA-F]+$/.test(cleaned)) {
+    parsed = Number.parseInt(cleaned, 16);
+  } else {
+    return fallback;
+  }
   if (!Number.isSafeInteger(parsed) || parsed <= 0) return fallback;
   return parsed;
+}
+
+/**
+ * Return the ordered boot partition kinds required by a device profile.
+ */
+export function getRequiredBootPartitions(
+  device: Pick<DeviceProfile, "hasInitBoot" | "hasVendorBoot" | "hasDtbo">
+): BootPartitionKind[] {
+  const parts: BootPartitionKind[] = ["boot"];
+  if (device.hasInitBoot) parts.push("init_boot");
+  if (device.hasVendorBoot) parts.push("vendor_boot");
+  if (device.hasDtbo) parts.push("dtbo");
+  return parts;
 }
 
 /**
@@ -86,12 +118,18 @@ export function evaluatePreflight(input: PreflightEvalInput): PreflightReport {
   const { device } = input;
   const blockingErrors: string[] = [];
   const warnings: string[] = [];
+  const product = input.product.trim();
 
-  if (!input.product) {
+  if (!product) {
     blockingErrors.push("Could not read fastboot variable 'product' from connected device.");
-  } else if (input.product.toLowerCase() !== device.codename.toLowerCase()) {
+  } else if (!matchesDeviceProduct(product, device)) {
+    const accepted = getAcceptedFastbootProducts(device);
+    const expectedDesc =
+      accepted.length > 1
+        ? `'${device.codename}' (${device.name}; accepted products: ${accepted.join(", ")})`
+        : `'${device.codename}' (${device.name})`;
     blockingErrors.push(
-      `Product mismatch: connected device reports '${input.product}', but you selected '${device.codename}' (${device.name}).`
+      `Product mismatch: connected device reports '${product}', but you selected ${expectedDesc}.`
     );
   }
 
@@ -102,9 +140,11 @@ export function evaluatePreflight(input: PreflightEvalInput): PreflightReport {
   }
 
   if (!input.unlocked) {
-    blockingErrors.push(
-      "Bootloader is locked (unlocked != yes). Enable OEM unlocking in Android Developer Options and run `fastboot flashing unlock` first."
-    );
+    const unlockHint =
+      device.usbVendorId === "0fce"
+        ? "Unlock the bootloader with Sony's unlock code (`fastboot oem unlock 0x<KEY>`) first."
+        : "Enable OEM unlocking in Android Developer Options and run `fastboot flashing unlock` first.";
+    blockingErrors.push(`Bootloader is locked (unlocked != yes). ${unlockHint}`);
   }
 
   if (input.slotCount !== 2 || !input.currentSlot) {
@@ -118,7 +158,9 @@ export function evaluatePreflight(input: PreflightEvalInput): PreflightReport {
   if (device.bootctrlBackend === "none" || device.allowedBootloaders.length === 0) {
     bootloaderAllowlistStatus = "unverified_device";
     warnings.push(
-      `${device.name} (${device.codename}) is an experimental profile without automatic boot-success marking. Reboots will count down slot retries until marked successful manually.`
+      device.verificationStatus === "experimental"
+        ? `${device.name} (${device.codename}) is an experimental profile without automatic boot-success marking. Reboots will count down slot retries until marked successful manually.`
+        : `${device.name} (${device.codename}) does not mark A/B slot success automatically yet. Reboots will count down slot retries until marked successful manually.`
     );
   } else {
     const allowedLower = new Set(device.allowedBootloaders.map((v) => v.toLowerCase()));
@@ -141,7 +183,7 @@ export function evaluatePreflight(input: PreflightEvalInput): PreflightReport {
   return {
     deviceCodename: device.codename,
     usbSessionId: input.usbSessionId ?? 0,
-    product: input.product,
+    product,
     isUserspace: input.isUserspace,
     unlocked: input.unlocked,
     slotCount: input.slotCount,
@@ -195,19 +237,9 @@ export async function runFastbootPreflight(
   );
 
   const partitionSizes: Partial<Record<string, number>> = {};
-  const partQueries = [
-    "boot_a",
-    "boot_b",
-    "vendor_boot_a",
-    "vendor_boot_b",
-    "dtbo_a",
-    "dtbo_b",
-    "vbmeta_a",
-    "vbmeta_b",
-    "userdata",
-  ];
-  if (device.hasInitBoot) {
-    partQueries.push("init_boot_a", "init_boot_b");
+  const partQueries = ["vbmeta_a", "vbmeta_b", "userdata"];
+  for (const kind of getRequiredBootPartitions(device)) {
+    partQueries.push(`${kind}_a`, `${kind}_b`);
   }
   for (const part of partQueries) {
     const sz = await client.getVar(`partition-size:${part}`);
@@ -235,7 +267,8 @@ export async function runFastbootPreflight(
 }
 
 /**
- * Validate that every image in a planned flash fits inside the live target partition sizes.
+ * Validate that every image in a planned flash has a live positive target partition size
+ * reported by the connected device (fail-closed) and fits within that partition.
  */
 export function validateImageSizesAgainstPartitions(
   report: PreflightReport,
@@ -245,11 +278,185 @@ export function validateImageSizesAgainstPartitions(
   const errors: string[] = [];
   for (const item of sizes) {
     const limit = report.partitionSizes[item.partition];
-    if (limit !== undefined && item.byteLength > limit) {
+    if (limit === undefined || !Number.isSafeInteger(limit) || limit <= 0) {
+      errors.push(
+        `Target partition '${item.partition}' was not reported by the connected device (missing live partition-size:${item.partition}). Refusing to flash on slot ${slot}.`
+      );
+      continue;
+    }
+    if (!Number.isSafeInteger(item.byteLength) || item.byteLength <= 0) {
+      errors.push(`Image for '${item.partition}' is empty or has invalid byte size (${item.byteLength}).`);
+      continue;
+    }
+    if (item.byteLength > limit) {
       errors.push(
         `Image for '${item.partition}' (${item.byteLength} bytes) exceeds live partition size (${limit} bytes) on slot ${slot}.`
       );
     }
   }
   return errors;
+}
+
+/**
+ * Verify that every target partition in a planned flash has a positive live partition-size
+ * reported by the connected device. Fails closed before downloads or USB writes begin.
+ */
+export function assertLivePartitionsPresent(
+  report: PreflightReport,
+  slot: SlotName,
+  partitions: readonly string[]
+): void {
+  const missing: string[] = [];
+  for (const part of partitions) {
+    const limit = report.partitionSizes[part];
+    if (limit === undefined || !Number.isSafeInteger(limit) || limit <= 0) {
+      missing.push(part);
+    }
+  }
+  if (missing.length > 0) {
+    throw new FastbootGuardrailError(
+      `Connected device did not report a live partition-size for: ${missing.join(", ")} (slot ${slot}). Refusing to flash.`
+    );
+  }
+}
+
+export interface BuildValidatedFlashPlanParams {
+  device: DeviceProfile;
+  preflight: PreflightReport;
+  slot: SlotName;
+  bootImages: BootImageSetPayloads;
+  vbmetaStep?: {
+    label: string;
+    rawBytes: Uint8Array;
+  };
+  userdataStep?: {
+    label: string;
+    logicalByteSize: number;
+    totalEncodedBytes: number;
+    sparsePieces: NonNullable<FlashStepSpec["sparsePieces"]>;
+  };
+  rebootAfter: boolean;
+}
+
+/**
+ * Assemble and strictly validate a slot-bound flash plan BEFORE any USB write occurs:
+ *   1. Confirms preflight matches the selected device and has zero blocking errors.
+ *   2. Validates all boot images (magic headers, Android boot header version, structural bounds,
+ *      profile partition requirements, static limits, live partition presence, and AVB v1.0
+ *      SHA-256 hash footers when `device.avbHashFooter` is true).
+ *   3. Validates vbmeta header bounds when flashing vbmeta.
+ *   4. Fails closed if ANY target partition (`vbmeta`, boot partitions, `userdata`) is missing a
+ *      live `partition-size` on the connected device or overflows live/static/max-download limits.
+ */
+export function buildValidatedSlotBoundFlashPlan(params: BuildValidatedFlashPlanParams): SlotBoundFlashPlan {
+  const { device, preflight, slot, bootImages, vbmetaStep, userdataStep, rebootAfter } = params;
+  assertValidSlot(slot);
+
+  if (
+    preflight.deviceCodename !== device.codename ||
+    !matchesDeviceProduct(preflight.product, device) ||
+    preflight.blockingErrors.length > 0
+  ) {
+    throw new FastbootGuardrailError(
+      "Preflight report does not match the selected device or has unresolved blocking errors."
+    );
+  }
+
+  // Validate every boot image's binary headers, AVB v1.0 hash footer (when required),
+  // static partitionLimits, and live partition presence/size before touching USB.
+  assertValidBootImageSet(device, bootImages, {
+    slot,
+    livePartitionSizes: preflight.partitionSizes,
+  });
+
+  const steps: FlashStepSpec[] = [];
+  const sizeChecks: Array<{ partition: string; byteLength: number }> = [];
+
+  if (vbmetaStep) {
+    const vbPart = `vbmeta_${slot}`;
+    const vbLimit = preflight.partitionSizes[vbPart];
+    if (vbLimit === undefined || !Number.isSafeInteger(vbLimit) || vbLimit <= 0) {
+      throw new FastbootGuardrailError(
+        `Target partition '${vbPart}' was not reported by the connected device (missing live partition-size:${vbPart}). Refusing to flash on slot ${slot}.`
+      );
+    }
+    inspectVbmetaImage(vbmetaStep.rawBytes, vbLimit);
+    steps.push({
+      partition: vbPart,
+      label: vbmetaStep.label,
+      totalBytes: vbmetaStep.rawBytes.byteLength,
+      rawBytes: vbmetaStep.rawBytes,
+    });
+    sizeChecks.push({ partition: vbPart, byteLength: vbmetaStep.rawBytes.byteLength });
+  }
+
+  const bootPayloadByKind: Record<BootPartitionKind, Uint8Array | undefined> = {
+    boot: bootImages.bootImg,
+    init_boot: bootImages.initBootImg,
+    vendor_boot: bootImages.vendorBootImg,
+    dtbo: bootImages.dtboImg,
+  };
+
+  for (const kind of getRequiredBootPartitions(device)) {
+    const rawBytes = bootPayloadByKind[kind];
+    if (!rawBytes) {
+      throw new FastbootGuardrailError(`Missing required ${kind}.img for device '${device.codename}'.`);
+    }
+    const partition = `${kind}_${slot}`;
+    steps.push({
+      partition,
+      label: partition,
+      totalBytes: rawBytes.byteLength,
+      rawBytes,
+    });
+    sizeChecks.push({ partition, byteLength: rawBytes.byteLength });
+  }
+
+  if (userdataStep) {
+    steps.push({
+      partition: "userdata",
+      label: userdataStep.label,
+      totalBytes: userdataStep.totalEncodedBytes,
+      sparsePieces: userdataStep.sparsePieces,
+    });
+    sizeChecks.push({ partition: "userdata", byteLength: userdataStep.logicalByteSize });
+  }
+
+  const staticLimits: Record<string, number> = {
+    [`boot_${slot}`]: device.partitionLimits.boot,
+    [`vendor_boot_${slot}`]: device.partitionLimits.vendor_boot,
+    [`dtbo_${slot}`]: device.partitionLimits.dtbo,
+    [`init_boot_${slot}`]: device.partitionLimits.init_boot,
+  };
+
+  for (const st of steps) {
+    if (st.rawBytes) {
+      if (st.rawBytes.byteLength === 0) {
+        throw new FastbootGuardrailError(`Refusing to flash empty (0-byte) image for '${st.partition}'.`);
+      }
+      const staticCap = staticLimits[st.partition];
+      if (staticCap !== undefined && st.rawBytes.byteLength > staticCap) {
+        throw new FastbootGuardrailError(
+          `Image for '${st.partition}' (${st.rawBytes.byteLength} B) exceeds device.env partition limit (${staticCap} B).`
+        );
+      }
+      if (st.rawBytes.byteLength > preflight.maxDownloadSize) {
+        throw new FastbootGuardrailError(
+          `Raw image for '${st.partition}' (${st.rawBytes.byteLength} B) exceeds live max-download-size (${preflight.maxDownloadSize} B).`
+        );
+      }
+    }
+  }
+
+  const sizeErrors = validateImageSizesAgainstPartitions(preflight, slot, sizeChecks);
+  if (sizeErrors.length > 0) {
+    throw new FastbootGuardrailError(sizeErrors.join(" "));
+  }
+
+  return {
+    slot,
+    steps,
+    rebootAfter,
+    maxDownloadSize: preflight.maxDownloadSize,
+  };
 }

@@ -300,7 +300,11 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="mark-boot-ok", description="Inspect or mark Android A/B slot boot-successful.")
     parser.add_argument("--inspect", action="store_true", help="Read-only inspection of slot and metadata")
     parser.add_argument("--backend", default=None, help="Override BOOTCTRL_BACKEND (none | devinfo | gpt-ab | bcb)")
-    parser.add_argument("--boot-device", default=None, help="Override expected internal storage device (e.g. 14700000.ufs)")
+    parser.add_argument(
+        "--boot-device",
+        default=None,
+        help="Override expected internal storage device (e.g. 14700000.ufs or 1d84000.ufshc)",
+    )
     parser.add_argument("--allow-bootloaders", default=None, help="Override comma-separated verified bootloader allowlist")
     parser.add_argument(
         "--allow-unverified-bootloader",

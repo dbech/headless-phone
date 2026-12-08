@@ -370,8 +370,9 @@ class TriageCaptureKitTests(unittest.TestCase):
         self.assertIn('KERNEL_BACKEND="mainline"', draft)
         self.assertIn('BOOT_HEADER_VERSION="2"', draft)
         self.assertIn('HAS_VENDOR_BOOT="0"', draft)
-        self.assertIn('HAS_DTBO="0"', draft)
-        self.assertIn('DTBO_FILE=""', draft)
+        self.assertIn('HAS_DTBO="1"', draft)
+        self.assertIn('DTBO_FILE="dtbo.img"', draft)
+        self.assertIn('DTBO_DTS_FILES=""', draft)
         self.assertIn('RAMDISK_COMPRESSION="gzip"', draft)
         self.assertIn('BOOTCTRL_BACKEND="none"', draft)
         self.assertIn('BUILD_TPU_RUNTIME="${BUILD_TPU_RUNTIME:-0}"', draft)
@@ -419,6 +420,8 @@ class TriageCaptureKitTests(unittest.TestCase):
             self.assertIn('DEVICE_CODENAME="flame"', standalone_draft)
             self.assertIn('BOOT_HEADER_VERSION="2"', standalone_draft)
             self.assertIn('KERNEL_BACKEND="mainline"', standalone_draft)
+            self.assertIn('HAS_DTBO="0"', standalone_draft)
+            self.assertIn('DTBO_FILE=""', standalone_draft)
 
             # Malformed images MUST fail binary validation (R3 P1-4):
             # 1) DTBO entry extending past EOF
@@ -688,6 +691,228 @@ class TriageCaptureKitTests(unittest.TestCase):
         self.assertEqual(parsed["ro.product.device"], "flame")
         self.assertEqual(parsed["ro.product.model"], "Pixel 4")
         self.assertEqual(parsed["ro.boot.boot_devices"], "soc/1d84000.ufshc")
+
+    def test_sm8450_xperia_triage_classification_avb_footer_and_draft(self) -> None:
+        # 1. Fastboot getvar all modeled on Sony Xperia 1 IV (XQ-CT72 / pdx223 / SM8450)
+        qcom_kv = triage_mod.parse_fastboot_getvar(
+            "(bootloader) product:XQ-CT72\n"
+            "(bootloader) variant:SM_ UFS\n"
+            "(bootloader) version-bootloader:8450-0001_X_Boot_SM8450_LA2.0_U_206\n"
+            "(bootloader) version-baseband:64.2.A.2.265\n"
+            "(bootloader) unlocked:yes\n"
+            "(bootloader) slot-count:2\n"
+            "(bootloader) current-slot:b\n"
+            "(bootloader) has-slot:boot:yes\n"
+            "(bootloader) partition-size:xbl_a: 0x762000\n"
+            "(bootloader) partition-size:abl_a: 0x180000\n"
+            "(bootloader) partition-size:aop_a: 0x80000\n"
+            "(bootloader) partition-size:boot_a: 0x6000000\n"
+            "(bootloader) partition-size:vendor_boot_a: 0x6000000\n"
+            "(bootloader) partition-size:dtbo_a: 0x1800000\n"
+            "(bootloader) partition-size:devinfo: 0x1000\n"
+            "(bootloader) partition-size:misc: 0x100000\n"
+            "(bootloader) partition-size:super: 0x360000000\n"
+        )
+        layout = triage_mod.classify_fastboot_layout(qcom_kv)
+        self.assertTrue(layout["is_qcom"])
+        self.assertEqual(layout["detected_soc"], "sm8450")
+        self.assertEqual(layout["layout"], "header-v4-classic")
+        self.assertEqual(layout["inferred_header_version"], 4)
+        self.assertTrue(layout["has_dtbo"])
+        self.assertEqual(layout["bootctrl_hint"], "gpt-ab (verify on hardware; keep none initially)")
+
+        # Fastboot-only draft resolves known SKU XQ-CT72 to canonical codename pdx223 while retaining raw XQ-CT72 in FASTBOOT_PRODUCTS
+        fb_only_draft = triage_mod.generate_device_env_draft(fastboot_info=layout)
+        self.assertIn('DEVICE_CODENAME="pdx223"', fb_only_draft)
+        self.assertIn('DEVICE_SOC="sm8450"', fb_only_draft)
+        self.assertIn('FASTBOOT_PRODUCTS="pdx223 XQ-CT72 XQ-CT54 XQ-CT62"', fb_only_draft)
+        self.assertIn('KERNEL_BACKEND="mainline"', fb_only_draft)
+        self.assertIn('HAS_DTBO="1"', fb_only_draft)
+        self.assertIn('DTBO_FILE="dtbo.img"', fb_only_draft)
+        self.assertIn('DTBO_DTS_FILES=""', fb_only_draft)
+        self.assertIn('VENDOR_BOOT_PAGESIZE="4096"', fb_only_draft)
+        self.assertIn('KERNEL_BASE="0x00000000"', fb_only_draft)
+        self.assertIn('KERNEL_IMAGE="Image"', fb_only_draft)
+        self.assertIn('AVB_HASH_FOOTER="1"', fb_only_draft)
+        self.assertIn('VENDOR_BOOT_SINGLE_PLATFORM_RAMDISK="1"', fb_only_draft)
+        self.assertIn("gpt-ab (verify on hardware; keep none initially)", fb_only_draft)
+
+        # 2. Uncompressed ARM64 Image + AVBf footer detection + generic androidboot.hardware filtering
+        arm64_image = bytearray(128)
+        arm64_image[0:2] = b"MZ"
+        arm64_image[56:60] = b"ARM\x64"
+        avb_footer = struct.pack("!4s2LQQQ28x", b"AVBf", 1, 0, 4096, 4096, 256)
+
+        raw_boot_no_avb = build_synthetic_boot_v4(kernel_payload=bytes(arm64_image), ramdisk_payload=b"\x02\x21\x4c\x18RD")
+        parsed_no_avb = triage_mod.parse_boot_image_bytes(raw_boot_no_avb, "boot.img")
+        self.assertEqual(parsed_no_avb["kernel_compression"], "uncompressed")
+        self.assertFalse(parsed_no_avb["has_avb_footer"])
+
+        raw_boot_avb = raw_boot_no_avb + (b"\x00" * (4096 - 64)) + avb_footer
+        parsed_boot_avb = triage_mod.parse_boot_image_bytes(raw_boot_avb, "boot.img")
+        self.assertTrue(parsed_boot_avb["has_avb_footer"])
+
+        raw_vboot_qcom = bytearray(
+            build_synthetic_vendor_boot_v4(
+                page_size=4096,
+                product_name="pdx223",
+                cmdline="console=ttyMSM0,115200n8",
+                bootconfig="androidboot.hardware=qcom\nandroidboot.boot_devices=1d84000.ufshc\n",
+            )
+        )
+        # Mark single vendor ramdisk table entry as type=1 (platform) instead of dlkm
+        hdr_pages = (2128 + 4095) // 4096
+        rd_pages = (len(b"\x02\x21\x4c\x18FAKE_DLKM_RD") + 4095) // 4096
+        dtb_pages = (len(b"\xd0\x0d\xfe\xedFAKE_LAGUNA_DTB") + 4095) // 4096
+        table_off = 4096 * (hdr_pages + rd_pages + dtb_pages)
+        struct.pack_into("<I", raw_vboot_qcom, table_off + 8, 1)  # type=1 (platform)
+        raw_vboot_avb = bytes(raw_vboot_qcom) + (b"\x00" * (4096 - 64)) + avb_footer
+        parsed_vboot_avb = triage_mod.parse_boot_image_bytes(raw_vboot_avb, "vendor_boot.img")
+        self.assertTrue(parsed_vboot_avb["has_avb_footer"])
+        self.assertEqual(parsed_vboot_avb["ramdisk_table"][0]["type_name"], "platform")
+
+        raw_dtbo_avb = build_synthetic_dtbo(entry_count=2) + (b"\x00" * 64) + avb_footer
+        parsed_dtbo_avb = triage_mod.parse_boot_image_bytes(raw_dtbo_avb, "dtbo.img")
+        self.assertTrue(parsed_dtbo_avb["has_avb_footer"])
+
+        # Generic androidboot.hardware tokens (qcom/mtk/exynos) must be filtered out of product hints
+        for generic_hw in ("qcom", "mtk", "exynos"):
+            vb_gen = triage_mod.parse_boot_image_bytes(
+                build_synthetic_vendor_boot_v4(
+                    product_name="pdx223",
+                    cmdline=f"androidboot.hardware={generic_hw}",
+                    bootconfig=f"androidboot.hardware={generic_hw}\n",
+                ),
+                "vendor_boot.img",
+            )
+            hints = triage_mod.extract_image_product_hints({"vendor_boot.img": vb_gen})
+            self.assertEqual(hints, {"pdx223"})
+            ok_match, _reason = triage_mod.validate_image_device_match(
+                device_codename="pdx223",
+                image_info={"vendor_boot.img": vb_gen},
+            )
+            self.assertTrue(ok_match)
+
+        # Combined draft with parsed images must source cleanly under bash
+        full_draft = triage_mod.generate_device_env_draft(
+            adb_info={"props": {"ro.product.device": "pdx223", "ro.product.model": "Sony Xperia 1 IV"}},
+            fastboot_info=layout,
+            image_info={
+                "boot.img": parsed_boot_avb,
+                "vendor_boot.img": parsed_vboot_avb,
+                "dtbo.img": parsed_dtbo_avb,
+            },
+        )
+        self.assertIn('DEVICE_CODENAME="pdx223"', full_draft)
+        self.assertIn('FASTBOOT_PRODUCTS="pdx223 XQ-CT72 XQ-CT54 XQ-CT62"', full_draft)
+        self.assertIn('KERNEL_IMAGE="Image"', full_draft)
+        self.assertIn('AVB_HASH_FOOTER="1"', full_draft)
+        self.assertIn('VENDOR_BOOT_SINGLE_PLATFORM_RAMDISK="1"', full_draft)
+        self.assertIn('BOOT_DEVICE="1d84000.ufshc"', full_draft)
+        if os.name == "posix":
+            with tempfile.TemporaryDirectory() as td:
+                dp = pathlib.Path(td) / "device.env"
+                dp.write_text(full_draft, encoding="utf-8")
+                r = subprocess.run(["bash", "-c", 'set -euo pipefail; source "$1"', "_", str(dp)], capture_output=True, text=True)
+                self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_triage_canonical_alias_resolution_and_cross_device_rejection(self) -> None:
+        aliases = triage_mod._load_known_device_aliases()
+        self.assertIn("xq-ct72", aliases)
+        self.assertEqual(aliases["xq-ct72"], ("pdx223", ["pdx223", "XQ-CT72", "XQ-CT54", "XQ-CT62"]))
+        self.assertEqual(aliases["pdx223"], ("pdx223", ["pdx223", "XQ-CT72", "XQ-CT54", "XQ-CT62"]))
+        self.assertEqual(aliases["xq-ct54"][0], "pdx223")
+        self.assertEqual(aliases["xq-ct62"][0], "pdx223")
+
+        qcom_fb = triage_mod.classify_fastboot_layout(
+            triage_mod.parse_fastboot_getvar(
+                "(bootloader) product:XQ-CT72\n"
+                "(bootloader) variant:SM_ UFS\n"
+                "(bootloader) version-bootloader:8450-0001_X_Boot_SM8450_LA2.0_U_206\n"
+                "(bootloader) slot-count:2\n"
+                "(bootloader) current-slot:a\n"
+                "(bootloader) partition-size:boot_a: 0x6000000\n"
+                "(bootloader) partition-size:vendor_boot_a: 0x6000000\n"
+                "(bootloader) partition-size:dtbo_a: 0x1800000\n"
+            )
+        )
+        adb_pdx = {
+            "serial": "QV7701SECG",
+            "props": {"ro.product.device": "pdx223", "ro.product.model": "Sony Xperia 1 IV"},
+            "cmdline": "",
+            "bootconfig": "",
+        }
+        pdx_vboot = triage_mod.parse_boot_image_bytes(
+            build_synthetic_vendor_boot_v4(
+                page_size=4096,
+                product_name="pdx223",
+                cmdline="console=ttyMSM0,115200n8",
+                bootconfig="androidboot.hardware=qcom\nandroidboot.boot_devices=1d84000.ufshc\n",
+            ),
+            "vendor_boot.img",
+        )
+        pdx_imgs = {"vendor_boot.img": pdx_vboot}
+
+        # validate_image_device_match matches fastboot SKU XQ-CT72 against pdx223 image hints
+        ok_alias, _ = triage_mod.validate_image_device_match(device_codename="XQ-CT72", image_info=pdx_imgs)
+        self.assertTrue(ok_alias)
+        # Mixed hints {'XQ-CT72', 'pdx223'} collapse to single canonical 'pdx223'
+        mixed_vboot = triage_mod.parse_boot_image_bytes(
+            build_synthetic_vendor_boot_v4(page_size=4096, product_name="XQ-CT72", cmdline="androidboot.hardware=pdx223"),
+            "vendor_boot.img",
+        )
+        ok_mixed, _ = triage_mod.validate_image_device_match(
+            device_codename="pdx223", image_info={"vendor_boot.img": mixed_vboot}
+        )
+        self.assertTrue(ok_mixed)
+        # Unrelated device (raven vs pdx223 / XQ-CT72) is still rejected
+        ok_wrong, _ = triage_mod.validate_image_device_match(device_codename="raven", image_info=pdx_imgs)
+        self.assertFalse(ok_wrong)
+
+        with tempfile.TemporaryDirectory() as td:
+            # 1. ADB=pdx223 saved first, then fastboot=XQ-CT72 + pdx223 images merges cleanly!
+            cap_dir = pathlib.Path(td) / "xperia_adb_then_fb"
+            triage_mod.write_profile_bundle(cap_dir, adb_pdx, None, None)
+            triage_mod.write_profile_bundle(cap_dir, None, qcom_fb, pdx_imgs)
+            draft = (cap_dir / "device.env.draft").read_text(encoding="utf-8")
+            self.assertIn('DEVICE_CODENAME="pdx223"', draft)
+            self.assertIn("XQ-CT72", draft)
+            self.assertIn('FASTBOOT_PRODUCTS="pdx223 XQ-CT72 XQ-CT54 XQ-CT62"', draft)
+
+            # 2. Fastboot=XQ-CT72 saved first, then ADB=pdx223 merges cleanly!
+            rev_dir = pathlib.Path(td) / "xperia_fb_then_adb"
+            triage_mod.write_profile_bundle(rev_dir, None, qcom_fb, pdx_imgs)
+            triage_mod.write_profile_bundle(rev_dir, adb_pdx, None, None)
+            rev_draft = (rev_dir / "device.env.draft").read_text(encoding="utf-8")
+            self.assertIn('DEVICE_CODENAME="pdx223"', rev_draft)
+            self.assertIn('FASTBOOT_PRODUCTS="pdx223 XQ-CT72 XQ-CT54 XQ-CT62"', rev_draft)
+
+            # 3. Unrelated saved capture (raven) + fastboot=XQ-CT72 MUST fail closed!
+            mismatch_dir = pathlib.Path(td) / "raven_vs_xperia"
+            adb_raven = {
+                "serial": "RAV1",
+                "props": {"ro.product.device": "raven", "ro.product.model": "Pixel 6 Pro"},
+                "cmdline": "",
+                "bootconfig": "",
+            }
+            triage_mod.write_profile_bundle(mismatch_dir, adb_raven, None, None)
+            with self.assertRaises(SystemExit) as ctx_prev:
+                triage_mod.write_profile_bundle(mismatch_dir, None, qcom_fb, None)
+            self.assertIn("raven", str(ctx_prev.exception))
+            self.assertIn("pdx223", str(ctx_prev.exception))
+
+            # 4. Simultaneous ADB=raven + fastboot=XQ-CT72 MUST fail closed!
+            with self.assertRaises(SystemExit) as ctx_sim:
+                triage_mod.write_profile_bundle(pathlib.Path(td) / "sim_conflict", adb_raven, qcom_fb, None)
+            self.assertIn("raven", str(ctx_sim.exception))
+            self.assertIn("pdx223", str(ctx_sim.exception))
+
+        # 5. Unknown Qualcomm SKU not in devices/*/device.env preserves raw codename + FASTBOOT_PRODUCTS
+        unk_fb = dict(qcom_fb)
+        unk_fb["product"] = "XQ-ZZ99"
+        unk_draft = triage_mod.generate_device_env_draft(fastboot_info=unk_fb)
+        self.assertIn('DEVICE_CODENAME="xq-zz99"', unk_draft)
+        self.assertIn('FASTBOOT_PRODUCTS="xq-zz99 XQ-ZZ99"', unk_draft)
 
 
 class FlashMultiLayoutTests(unittest.TestCase):

@@ -1,8 +1,12 @@
-# Vanilla, unprivileged Frigate NVR container for Pixel 6 / 6 Pro (headless-phone).
+# Vanilla, unprivileged Frigate NVR container for headless-phone.
 #
-# Hardware acceleration runs outside the container in dedicated host systemd services:
-#   - frigate-tpu.service    -> Google Tensor Edge TPU (/dev/abrolhos) via ZMQ IPC
-#   - frigate-camera.service -> Internal camera ISP + Exynos MFC H.264 -> go2rtc RTSP
+# - Pixel 6 / 6 Pro (GS101): hardware acceleration runs outside the container in
+#   dedicated host systemd services:
+#     - frigate-tpu.service    -> Google Tensor Edge TPU (/dev/abrolhos) via ZMQ IPC
+#     - frigate-camera.service -> Internal camera ISP + Exynos MFC H.264 -> go2rtc RTSP
+# - Non-GS101 devices (e.g. Sony Xperia 1 IV / pdx223): runs external LAN RTSP
+#   cameras with Frigate's built-in multi-core CPU or ONNX detector (no host
+#   accelerator units required; /run/headless-frigate stays harmlessly empty).
 
 services:
   frigate:

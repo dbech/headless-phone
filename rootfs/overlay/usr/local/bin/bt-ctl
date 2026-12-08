@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
-"""Bluetooth 5.2 / BLE bring-up and scanner CLI for Pixel 6 / 6 Pro (Broadcom BCM4389).
+"""Bluetooth 5.2 / BLE bring-up and scanner CLI.
 
-Powers the BCM4389 radio via `nitrous_bluetooth` rfkill (`rfkill0`), wakes UART
-LPM (`/proc/bluetooth/sleep/*`), downloads `/vendor/firmware/brcm/BCM.hcd` at
-3 Mbps (FastDownload, ~1.7s), sets a deterministic locally-administered BD_ADDR,
-and either:
-  - `attach`: attaches Linux `N_HCI` / `HCI_UART_H4` to create native `hci0` for
-              BlueZ / `bluetoothctl` / `bleak` / standard Linux Bluetooth tools.
-  - `scan`:   runs a standalone passive BLE scan (works even without BlueZ).
-  - `status`: reports rfkill, `hci0`, and BD_ADDR state.
+Supports both:
+  - Pixel 6 / 6 Pro (GS101) Broadcom BCM4389 UART bring-up: powers radio via
+    `nitrous_bluetooth` rfkill, wakes UART LPM, downloads `/vendor/firmware/brcm/BCM.hcd`
+    at 3 Mbps, sets a deterministic BD_ADDR, and attaches `hci0` or runs a
+    standalone UART BLE scan.
+  - Native Linux `hci0` controllers (e.g. Sony Xperia 1 IV `pdx223` Qualcomm
+    WCN6855 via mainline `hci_uart`/serdev, or an already-attached Pixel `hci0`):
+    queries controller info and runs passive BLE discovery directly over the
+    Linux kernel Bluetooth MGMT socket (`HCI_CHANNEL_CONTROL`) without BlueZ CLI hangs.
 """
 
 from __future__ import annotations
@@ -19,14 +20,16 @@ import hashlib
 import json
 import os
 import pathlib
+import re
 import select
+import shutil
 import signal
 import socket
 import struct
 import subprocess
 import sys
 import time
-from typing import Iterator
+from typing import Any, Iterator
 
 
 try:
@@ -45,10 +48,44 @@ TIOCSETD = 0x5423
 N_HCI = 15
 HCIUARTSETPROTO = 0x400455C8
 HCI_UART_H4 = 0
-AF_BLUETOOTH = 31
-BTPROTO_HCI = 1
+AF_BLUETOOTH = getattr(socket, "AF_BLUETOOTH", 31)
+BTPROTO_HCI = getattr(socket, "BTPROTO_HCI", 1)
 HCIDEVUP = 0x400448C9
 HCIDEVDOWN = 0x400448CA
+
+HCI_DEV_NONE = 0xFFFF
+HCI_CHANNEL_CONTROL = 3
+
+MGMT_OP_READ_INDEX_LIST = 0x0003
+MGMT_OP_READ_INFO = 0x0004
+MGMT_OP_SET_POWERED = 0x0005
+MGMT_OP_SET_LE = 0x000D
+MGMT_OP_START_DISCOVERY = 0x0023
+MGMT_OP_STOP_DISCOVERY = 0x0024
+
+MGMT_EV_CMD_COMPLETE = 0x0001
+MGMT_EV_CMD_STATUS = 0x0002
+MGMT_EV_DEVICE_FOUND = 0x0012
+MGMT_EV_DISCOVERING = 0x0013
+
+MGMT_SETTING_POWERED = 1 << 0
+MGMT_SETTING_LE = 1 << 9
+
+DISCOV_TYPE_BREDR = 1 << 0
+DISCOV_TYPE_LE = (1 << 1) | (1 << 2)  # 0x06: LE Public + LE Random
+DISCOV_TYPE_INTERLEAVED = DISCOV_TYPE_BREDR | DISCOV_TYPE_LE
+
+MGMT_STATUS_SUCCESS = 0x00
+MGMT_STATUS_BUSY = 0x0A
+MGMT_STATUS_REJECTED = 0x0B
+
+MGMT_ADDR_TYPE_NAMES: dict[int, str] = {
+    0: "bredr",
+    1: "public",
+    2: "random",
+}
+
+_HCICONFIG_BDADDR_RE = re.compile(r"BD Address:\s*([0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5})")
 
 
 def derive_bd_addr(machine_id: str) -> bytes:
@@ -150,6 +187,327 @@ def parse_le_adv_report(event: bytes) -> list[dict[str, object]]:
         entry.update(parse_ble_ad_structures(ad_raw))
         out.append(entry)
     return out
+
+
+def parse_mgmt_read_info(body: bytes) -> dict[str, object]:
+    """Parse a Bluetooth MGMT `MGMT_OP_READ_INFO` (0x0004) response body."""
+    if len(body) < 17:
+        raise ValueError(f"truncated MGMT READ_INFO response ({len(body)} bytes)")
+    bdaddr_le, version, mfr, sup_settings, cur_settings = struct.unpack_from("<6sBHII", body, 0)
+    dev_class = body[17:20].hex() if len(body) >= 20 else ""
+    name = body[20:269].split(b"\x00", 1)[0].decode("utf-8", errors="replace") if len(body) > 20 else ""
+    short_name = body[269:280].split(b"\x00", 1)[0].decode("utf-8", errors="replace") if len(body) > 269 else ""
+    return {
+        "bd_addr": format_bd_addr(bytes(reversed(bdaddr_le))),
+        "hci_version": version,
+        "manufacturer": f"0x{mfr:04x}",
+        "supported_settings": sup_settings,
+        "current_settings": cur_settings,
+        "powered": bool(cur_settings & MGMT_SETTING_POWERED),
+        "le_enabled": bool(cur_settings & MGMT_SETTING_LE),
+        "dev_class": dev_class,
+        "name": name,
+        "short_name": short_name,
+    }
+
+
+def parse_mgmt_device_found(body: bytes) -> dict[str, object] | None:
+    """Parse a Bluetooth MGMT `MGMT_EV_DEVICE_FOUND` (0x0012) event body."""
+    if len(body) < 14:
+        return None
+    addr_le, addr_type, rssi, flags, eir_len = struct.unpack_from("<6sBbIH", body, 0)
+    eir = body[14 : 14 + eir_len]
+    entry: dict[str, object] = {
+        "address": format_bd_addr(bytes(reversed(addr_le))),
+        "addr_type": MGMT_ADDR_TYPE_NAMES.get(addr_type, f"0x{addr_type:02x}"),
+        "rssi_dbm": rssi,
+        "flags": flags,
+    }
+    entry.update(parse_ble_ad_structures(eir))
+    return entry
+
+
+def _open_bt_mgmt_socket() -> socket.socket:
+    """Open and bind a Linux Bluetooth MGMT control socket (`HCI_CHANNEL_CONTROL`)."""
+    sock = socket.socket(AF_BLUETOOTH, socket.SOCK_RAW, BTPROTO_HCI)
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        addr = struct.pack("<HHH", AF_BLUETOOTH, HCI_DEV_NONE, HCI_CHANNEL_CONTROL)
+        if libc.bind(sock.fileno(), ctypes.c_char_p(addr), len(addr)) != 0:
+            err = ctypes.get_errno()
+            raise OSError(err, os.strerror(err))
+        sock.settimeout(2.0)
+        return sock
+    except Exception:
+        sock.close()
+        raise
+
+
+def _bt_mgmt_cmd(
+    sock: Any,
+    opcode: int,
+    index: int,
+    payload: bytes = b"",
+    *,
+    timeout: float = 2.0,
+    event_sink: list[tuple[int, int, bytes]] | None = None,
+) -> tuple[int, bytes]:
+    sock.send(struct.pack("<HHH", opcode, index, len(payload)) + payload)
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        pkt = sock.recv(1024)
+        if not pkt or len(pkt) < 6:
+            continue
+        ev, ev_idx, ev_len = struct.unpack_from("<HHH", pkt, 0)
+        body = pkt[6 : 6 + ev_len]
+        if ev == MGMT_EV_CMD_COMPLETE and len(body) >= 3:
+            cmd_op, status = struct.unpack_from("<HB", body, 0)
+            if cmd_op == opcode:
+                return status, body[3:]
+        elif ev == MGMT_EV_CMD_STATUS and len(body) >= 3:
+            cmd_op, status = struct.unpack_from("<HB", body, 0)
+            if cmd_op == opcode:
+                return status, b""
+        elif event_sink is not None:
+            event_sink.append((ev, ev_idx, body))
+    raise TimeoutError(f"BT MGMT opcode 0x{opcode:04x} timed out")
+
+
+def read_hci_info_mgmt(index: int = 0, *, sock: Any | None = None) -> dict[str, object] | None:
+    """Query controller metadata and BD_ADDR via kernel MGMT `READ_INFO` (0x0004)."""
+    owned = sock is None
+    if owned:
+        try:
+            sock = _open_bt_mgmt_socket()
+        except OSError:
+            return None
+    try:
+        status, body = _bt_mgmt_cmd(sock, MGMT_OP_READ_INFO, index, timeout=1.5)
+        if status != MGMT_STATUS_SUCCESS:
+            return None
+        return parse_mgmt_read_info(body)
+    except (OSError, TimeoutError, ValueError):
+        return None
+    finally:
+        if owned and sock is not None:
+            sock.close()
+
+
+def _read_hci_bdaddr(hci_name: str, bt_sysfs: pathlib.Path = pathlib.Path("/sys/class/bluetooth")) -> str:
+    addr_p = bt_sysfs / hci_name / "address"
+    if addr_p.exists():
+        try:
+            val = addr_p.read_text(encoding="utf-8", errors="replace").strip().upper()
+            if val and val != "00:00:00:00:00:00":
+                return val
+        except OSError:
+            pass
+    m = re.match(r"^hci(\d+)$", hci_name)
+    if m:
+        info = read_hci_info_mgmt(int(m.group(1)))
+        if info and info.get("bd_addr"):
+            return str(info["bd_addr"])
+    hciconfig = shutil.which("hciconfig")
+    if hciconfig:
+        try:
+            proc = subprocess.run([hciconfig, hci_name], capture_output=True, text=True, check=False, timeout=2.0)
+            if proc.returncode == 0:
+                mm = _HCICONFIG_BDADDR_RE.search(proc.stdout)
+                if mm:
+                    return mm.group(1).upper()
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return "?"
+
+
+def scan_native_hci_mgmt(
+    index: int = 0,
+    duration: float = 5.0,
+    *,
+    discov_type: int = DISCOV_TYPE_LE,
+    sock: Any | None = None,
+) -> tuple[dict[str, object], list[dict[str, object]]]:
+    """Run a passive BLE discovery scan on an active kernel `hciN` via MGMT socket."""
+    owned = sock is None
+    if owned:
+        sock = _open_bt_mgmt_socket()
+    devices: dict[str, dict[str, object]] = {}
+    pending_events: list[tuple[int, int, bytes]] = []
+    le_enabled_by_us = False
+    powered_by_us = False
+    discovery_started_by_us = False
+    stop = False
+
+    def _on_sig(_s: int, _f: Any) -> None:
+        nonlocal stop
+        stop = True
+
+    def _merge_event(ev: int, ev_idx: int, body: bytes) -> bool:
+        """Process one MGMT event; return True if discovery ended early."""
+        if ev_idx != index:
+            return False
+        if ev == MGMT_EV_DEVICE_FOUND:
+            rep = parse_mgmt_device_found(body)
+            if rep is not None:
+                addr = str(rep["address"])
+                prev = devices.get(addr, {})
+                merged = dict(prev)
+                merged.update({k: v for k, v in rep.items() if v is not None})
+                merged["seen_count"] = int(prev.get("seen_count", 0)) + 1
+                devices[addr] = merged
+        elif ev == MGMT_EV_DISCOVERING and len(body) >= 2 and body[1] == 0:
+            return True
+        return False
+
+    prev_handlers: list[tuple[int, Any]] = []
+    for sig_name in ("SIGINT", "SIGTERM", "SIGHUP"):
+        sig = getattr(signal, sig_name, None)
+        if sig is not None:
+            prev_handlers.append((sig, signal.signal(sig, _on_sig)))
+
+    try:
+        try:
+            st, info_body = _bt_mgmt_cmd(sock, MGMT_OP_READ_INFO, index, event_sink=pending_events)
+            if st != MGMT_STATUS_SUCCESS:
+                raise RuntimeError(f"BT MGMT READ_INFO failed on hci{index} (status=0x{st:02x})")
+            ctrl = parse_mgmt_read_info(info_body)
+            sup_settings = int(ctrl["supported_settings"])
+            cur_settings = int(ctrl["current_settings"])
+
+            if not stop and (sup_settings & MGMT_SETTING_LE) and not (cur_settings & MGMT_SETTING_LE):
+                st_le, _ = _bt_mgmt_cmd(sock, MGMT_OP_SET_LE, index, b"\x01", event_sink=pending_events)
+                if st_le == MGMT_STATUS_SUCCESS:
+                    le_enabled_by_us = True
+                elif st_le != MGMT_STATUS_REJECTED:
+                    raise RuntimeError(f"BT MGMT SET_LE failed on hci{index} (status=0x{st_le:02x})")
+
+            if not stop and not (cur_settings & MGMT_SETTING_POWERED):
+                st_pw, _ = _bt_mgmt_cmd(sock, MGMT_OP_SET_POWERED, index, b"\x01", event_sink=pending_events)
+                if st_pw != MGMT_STATUS_SUCCESS:
+                    raise RuntimeError(f"BT MGMT SET_POWERED failed on hci{index} (status=0x{st_pw:02x})")
+                powered_by_us = True
+
+            if not stop:
+                st_disc, _ = _bt_mgmt_cmd(
+                    sock,
+                    MGMT_OP_START_DISCOVERY,
+                    index,
+                    struct.pack("<B", discov_type),
+                    event_sink=pending_events,
+                )
+                if st_disc == MGMT_STATUS_SUCCESS:
+                    discovery_started_by_us = True
+                elif st_disc == MGMT_STATUS_BUSY:
+                    discovery_started_by_us = False
+                    raise RuntimeError(
+                        f"BT MGMT START_DISCOVERY on hci{index} failed: discovery session already active (BUSY)"
+                    )
+                else:
+                    raise RuntimeError(f"BT MGMT START_DISCOVERY failed on hci{index} (status=0x{st_disc:02x})")
+
+            for ev, ev_idx, body in pending_events:
+                _merge_event(ev, ev_idx, body)
+            pending_events.clear()
+
+            can_select = hasattr(sock, "fileno")
+            if can_select:
+                try:
+                    can_select = isinstance(sock.fileno(), int) and sock.fileno() >= 0
+                except Exception:
+                    can_select = False
+
+            end_t = time.monotonic() + max(0.05, duration)
+            while not stop and time.monotonic() < end_t:
+                rem = max(0.01, min(0.25, end_t - time.monotonic()))
+                if can_select:
+                    r, _, _ = select.select([sock], [], [], rem)
+                    if not r:
+                        continue
+                try:
+                    pkt = sock.recv(1024)
+                except (TimeoutError, BlockingIOError, socket.timeout):
+                    continue
+                if not pkt:
+                    break
+                if len(pkt) < 6:
+                    continue
+                ev, ev_idx, ev_len = struct.unpack_from("<HHH", pkt, 0)
+                body = pkt[6 : 6 + ev_len]
+                ended_early = _merge_event(ev, ev_idx, body)
+                if ended_early:
+                    discovery_started_by_us = False
+                if ended_early and not stop and time.monotonic() + 0.5 < end_t:
+                    try:
+                        st_re, _ = _bt_mgmt_cmd(
+                            sock,
+                            MGMT_OP_START_DISCOVERY,
+                            index,
+                            struct.pack("<B", discov_type),
+                            timeout=1.0,
+                            event_sink=pending_events,
+                        )
+                        if st_re == MGMT_STATUS_SUCCESS:
+                            discovery_started_by_us = True
+                        for pev, pev_idx, pbody in pending_events:
+                            _merge_event(pev, pev_idx, pbody)
+                        pending_events.clear()
+                    except (OSError, TimeoutError):
+                        pass
+        finally:
+            if discovery_started_by_us or powered_by_us or le_enabled_by_us:
+                try:
+                    if hasattr(sock, "settimeout"):
+                        sock.settimeout(0.5)
+                except Exception:
+                    pass
+            if discovery_started_by_us:
+                try:
+                    st_stop, _ = _bt_mgmt_cmd(
+                        sock, MGMT_OP_STOP_DISCOVERY, index, struct.pack("<B", discov_type), timeout=0.5
+                    )
+                    if st_stop != MGMT_STATUS_SUCCESS:
+                        print(
+                            f"[bt-ctl] warning: BT MGMT STOP_DISCOVERY on hci{index} returned status=0x{st_stop:02x}",
+                            file=sys.stderr,
+                        )
+                except Exception as exc_stop:
+                    print(f"[bt-ctl] warning: BT MGMT STOP_DISCOVERY failed on hci{index}: {exc_stop}", file=sys.stderr)
+            if powered_by_us:
+                try:
+                    st_pw_off, _ = _bt_mgmt_cmd(sock, MGMT_OP_SET_POWERED, index, b"\x00", timeout=0.5)
+                    if st_pw_off != MGMT_STATUS_SUCCESS:
+                        print(
+                            f"[bt-ctl] warning: BT MGMT SET_POWERED(0) on hci{index} returned status=0x{st_pw_off:02x}",
+                            file=sys.stderr,
+                        )
+                except Exception as exc_pw:
+                    print(f"[bt-ctl] warning: BT MGMT SET_POWERED(0) failed on hci{index}: {exc_pw}", file=sys.stderr)
+            if le_enabled_by_us:
+                try:
+                    st_le_off, _ = _bt_mgmt_cmd(sock, MGMT_OP_SET_LE, index, b"\x00", timeout=0.5)
+                    if st_le_off != MGMT_STATUS_SUCCESS:
+                        print(
+                            f"[bt-ctl] warning: BT MGMT SET_LE(0) on hci{index} returned status=0x{st_le_off:02x}",
+                            file=sys.stderr,
+                        )
+                except Exception as exc_le:
+                    print(f"[bt-ctl] warning: BT MGMT SET_LE(0) failed on hci{index}: {exc_le}", file=sys.stderr)
+            if owned and sock is not None:
+                sock.close()
+    finally:
+        for sig, prev in prev_handlers:
+            signal.signal(sig, prev)
+
+    controller_info: dict[str, object] = {
+        "backend": "native-hci",
+        "hci": f"hci{index}",
+        "fw_name": ctrl.get("name") or f"hci{index}",
+        "bd_addr": ctrl["bd_addr"],
+        "hci_version": ctrl["hci_version"],
+        "manufacturer": ctrl["manufacturer"],
+    }
+    ordered = sorted(devices.values(), key=lambda d: int(d.get("rssi_dbm", -127)), reverse=True)
+    return controller_info, ordered
 
 
 def find_bt_rfkill() -> pathlib.Path | None:
@@ -351,6 +709,15 @@ def boot_bcm4389(
 
 
 def cmd_attach(args: argparse.Namespace) -> int:
+    if os.path.isdir("/sys/class/bluetooth/hci0") and not os.path.exists(args.uart):
+        bd_addr = _read_hci_bdaddr("hci0")
+        print(
+            f"[bt-ctl] native hci0 (BD_ADDR={bd_addr}) is already managed by the kernel "
+            "(hci_uart/serdev); no manual UART attach required",
+            flush=True,
+        )
+        return 0
+
     stop = False
 
     def _handle(_sig, _frame) -> None:
@@ -399,9 +766,16 @@ def cmd_attach(args: argparse.Namespace) -> int:
 
 def cmd_scan(args: argparse.Namespace) -> int:
     if os.path.isdir("/sys/class/bluetooth/hci0"):
-        raise RuntimeError(
-            "hci0 is already attached; use `bluetoothctl scan on` / `hcitool lescan` or stop bt-init.service first"
-        )
+        info, ordered = scan_native_hci_mgmt(index=0, duration=args.duration)
+        if args.json:
+            print(json.dumps({"controller": info, "devices": ordered}, indent=2))
+        else:
+            print(f"[bt-ctl] {info['fw_name']} ({info['bd_addr']}) — {len(ordered)} BLE device(s) in {args.duration}s:")
+            for d in ordered:
+                nm = d.get("name") or d.get("company_id") or ""
+                print(f"  {d['address']}  {int(d['rssi_dbm']):>4d} dBm  ({d['addr_type']:<6})  {nm}")
+        return 0
+
     bd = parse_bd_addr(args.bdaddr) if args.bdaddr else None
     fd, info = boot_bcm4389(args.uart, args.firmware, baud=args.baud, bd_addr=bd)
     devices: dict[str, dict[str, object]] = {}
@@ -455,12 +829,14 @@ def cmd_scan(args: argparse.Namespace) -> int:
 
 def cmd_status(args: argparse.Namespace) -> int:
     rfk = find_bt_rfkill()
-    hci_devs = sorted(os.listdir("/sys/class/bluetooth")) if os.path.isdir("/sys/class/bluetooth") else []
+    bt_sysfs = pathlib.Path("/sys/class/bluetooth")
+    hci_devs = sorted(os.listdir(bt_sysfs)) if bt_sysfs.is_dir() else []
     hci_info: dict[str, str] = {}
     for h in hci_devs:
-        addr_p = pathlib.Path("/sys/class/bluetooth") / h / "address"
-        hci_info[h] = addr_p.read_text(encoding="utf-8").strip() if addr_p.exists() else "?"
+        hci_info[h] = _read_hci_bdaddr(h, bt_sysfs)
+    backend = "native-hci" if ("hci0" in hci_devs and not os.path.exists(args.uart)) else "bcm4389"
     status = {
+        "backend": backend,
         "uart": args.uart,
         "firmware_present": args.firmware.is_file(),
         "rfkill": str(rfk) if rfk else None,
@@ -471,7 +847,7 @@ def cmd_status(args: argparse.Namespace) -> int:
         print(json.dumps(status, indent=2))
     else:
         print(
-            f"[bt-ctl] uart={status['uart']} fw={status['firmware_present']} "
+            f"[bt-ctl] backend={status['backend']} uart={status['uart']} fw={status['firmware_present']} "
             f"rfkill_soft={status['rfkill_soft_blocked']} hci={status['hci_devices']}"
         )
     return 0
@@ -480,7 +856,7 @@ def cmd_status(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="bt-ctl",
-        description="Broadcom BCM4389 Bluetooth 5.2 / BLE bring-up and scanner for Pixel 6 / 6 Pro.",
+        description="Bluetooth 5.2 / BLE bring-up and scanner (Broadcom BCM4389 UART & native Linux hci0 MGMT).",
     )
     p.add_argument("--uart", default=DEFAULT_UART)
     p.add_argument("--firmware", type=pathlib.Path, default=DEFAULT_FIRMWARE)
@@ -488,12 +864,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--bdaddr", default="", help="Optional custom BD_ADDR (AA:BB:CC:DD:EE:FF)")
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    sp_st = sub.add_parser("status", help="Show Bluetooth rfkill and hci0 status")
+    sp_st = sub.add_parser("status", help="Show Bluetooth backend, rfkill, and hci0 status")
     sp_st.add_argument("--json", action="store_true")
 
-    sub.add_parser("attach", help="Boot BCM4389 firmware and attach native Linux hci0 (stays running)")
+    sub.add_parser("attach", help="Boot BCM4389 firmware and attach native Linux hci0 (no-op if native hci0 active)")
 
-    sp_sc = sub.add_parser("scan", help="Run standalone passive BLE scan without BlueZ")
+    sp_sc = sub.add_parser("scan", help="Run passive BLE scan (native hci0 MGMT or standalone BCM4389 UART)")
     sp_sc.add_argument("--duration", type=float, default=5.0, help="Scan duration in seconds (default: 5)")
     sp_sc.add_argument("--json", action="store_true")
     return p

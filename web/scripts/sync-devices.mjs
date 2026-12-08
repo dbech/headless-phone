@@ -21,7 +21,7 @@ const OUTPUT_PATH = path.join(WEB_ROOT, "src", "generated", "devices.json");
  * Parse a simple shell KEY="VALUE" env file, supporting multi-line double-quoted strings
  * and ${VAR:-default} / ${VAR} substitutions against a provided scope.
  */
-function parseEnvFile(text, baseScope = {}) {
+export function parseEnvFile(text, baseScope = {}) {
   const vars = { ...baseScope };
   const lines = text.replace(/\r\n/g, "\n").split("\n");
   let i = 0;
@@ -91,8 +91,76 @@ function parseIntStrict(raw, label, fallback) {
   return parsed;
 }
 
+const FASTBOOT_PRODUCT_TOKEN_RE = /^[A-Za-z0-9._+-]{1,64}$/;
+
+function assertValidProductToken(value, label) {
+  if (typeof value !== "string") {
+    throw new Error(`Invalid ${label} entry: expected non-empty string, got ${typeof value}`);
+  }
+  const trimmed = value.trim();
+  if (!trimmed || !FASTBOOT_PRODUCT_TOKEN_RE.test(trimmed)) {
+    throw new Error(`Invalid ${label} token: ${JSON.stringify(value)}`);
+  }
+  return trimmed;
+}
+
 /**
- * Per-device UI metadata that isn't encoded in device.env (camera lenses & hardware notes).
+ * Parse whitespace/comma-separated FASTBOOT_PRODUCTS from device.env (or a string array),
+ * always including `codename` first and deduplicating with exact case matching (mirroring
+ * `tools/flash.py`'s exact-case product allowlist). Rejects null/non-string/invalid tokens.
+ */
+export function parseFastbootProducts(raw, codename) {
+  const normalizedCodename = assertValidProductToken(codename, "codename");
+  let tokens = [];
+
+  if (raw === undefined) {
+    tokens = [];
+  } else if (typeof raw === "string") {
+    const trimmedRaw = raw.trim();
+    if (trimmedRaw.length > 0) {
+      tokens = trimmedRaw
+        .split(/[\s,]+/)
+        .map((s) => s.trim())
+        .filter(Boolean)
+        .map((t) => assertValidProductToken(t, "FASTBOOT_PRODUCTS"));
+      if (tokens.length === 0) {
+        throw new Error(`Invalid FASTBOOT_PRODUCTS value (no valid tokens): ${JSON.stringify(raw)}`);
+      }
+    }
+  } else if (Array.isArray(raw)) {
+    if (raw.length === 0) {
+      throw new Error("Invalid FASTBOOT_PRODUCTS array: cannot be empty");
+    }
+    tokens = raw.map((entry) => assertValidProductToken(entry, "FASTBOOT_PRODUCTS"));
+  } else {
+    throw new Error(`Invalid FASTBOOT_PRODUCTS value: expected string or string[], got ${raw === null ? "null" : typeof raw}`);
+  }
+
+  const seen = new Set();
+  const result = [];
+  for (const token of [normalizedCodename, ...tokens]) {
+    if (!seen.has(token)) {
+      seen.add(token);
+      result.push(token);
+    }
+  }
+  return result;
+}
+
+const DEFAULT_USB_METADATA = {
+  usbVendorId: "18d1",
+  usbProductId: "4ee0",
+  fastbootInterfaceLabel: "Android Bootloader Interface",
+  fastbootEntrySteps: [
+    "Power off the phone.",
+    "Hold Volume Down + Power until Fastboot Mode appears.",
+    "Connect it to this computer with a USB-C data cable.",
+  ],
+  fastbootReturnHint: "Hold Volume Down while it restarts to get back to Fastboot Mode.",
+};
+
+/**
+ * Per-device UI metadata that isn't encoded in device.env (camera lenses, USB/fastboot UX, and hardware notes).
  */
 const DEVICE_METADATA = {
   raven: {
@@ -100,6 +168,8 @@ const DEVICE_METADATA = {
     statusLabel: "Verified live",
     statusSummary:
       "Hardware-verified: wired GigE, Wi-Fi 6, Docker CE, OLED KMS off (0.22 W idle), devinfo A/B slot-success, Tensor Edge TPU, MFC 4K encode, and 4-lens ISP.",
+    supportsFrigate: true,
+    ...DEFAULT_USB_METADATA,
     cameras: [
       { id: "ultrawide,telephoto", label: "Rear Ultrawide + 4× Telephoto (0.3 + 0.4)", dual: true },
       { id: "rear,front", label: "Rear + Front (0 + 1)", dual: true },
@@ -111,11 +181,30 @@ const DEVICE_METADATA = {
       { id: "front", label: "Front only (1)", dual: false },
     ],
   },
+  pdx223: {
+    verificationStatus: "verified",
+    statusLabel: "Verified live",
+    statusSummary:
+      "Hardware-verified on mainline Linux: UFS 3.1, OLED off, Wi-Fi 6E, Bluetooth 5.2, Adreno 730 headless GPU, Docker CE, and USB-C dual-role. Automatic A/B boot-success marking is not enabled yet, so reboots count down slot retries until marked successful manually.",
+    supportsFrigate: false,
+    usbVendorId: "0fce",
+    usbProductId: "0dde",
+    fastbootInterfaceLabel: "S1Boot Fastboot",
+    fastbootEntrySteps: [
+      "Power off the phone.",
+      "Hold Volume Up while plugging in the USB-C data cable until the LED turns blue (Fastboot Mode).",
+    ],
+    fastbootReturnHint:
+      "Power off the phone, then hold Volume Up while plugging in USB-C to get back to Fastboot Mode.",
+    cameras: [],
+  },
   oriole: {
     verificationStatus: "experimental",
     statusLabel: "Experimental (profile ready)",
     statusSummary:
       "Shares GS101 raviole kernel & Header v4 layout with raven; awaiting live hardware verification. Uses BOOTCTRL_BACKEND=none (slot-retry-count will decrement across reboots until slot-success is marked manually).",
+    supportsFrigate: true,
+    ...DEFAULT_USB_METADATA,
     cameras: [
       { id: "rear,front", label: "Rear + Front (0 + 1)", dual: true },
       { id: "wide,ultrawide", label: "Rear Wide + Ultrawide (0.2 + 0.3)", dual: true },
@@ -126,20 +215,14 @@ const DEVICE_METADATA = {
   },
 };
 
-function main() {
+export function buildDeviceCatalog() {
   const versionsText = fs.readFileSync(VERSIONS_ENV_PATH, "utf8");
   const baseVersions = parseEnvFile(versionsText);
 
   const entries = fs
     .readdirSync(DEVICES_DIR, { withFileTypes: true })
     .filter((d) => d.isDirectory())
-    .map((d) => d.name)
-    .sort((a, b) => {
-      // Keep verified primary target raven first
-      if (a === "raven") return -1;
-      if (b === "raven") return 1;
-      return a.localeCompare(b);
-    });
+    .map((d) => d.name);
 
   const devices = [];
   for (const dirName of entries) {
@@ -153,11 +236,19 @@ function main() {
       .split(",")
       .map((s) => s.trim())
       .filter(Boolean);
+    const fastbootProducts = parseFastbootProducts(parsed.FASTBOOT_PRODUCTS, codename);
+    const bootHeaderVersion = parseIntStrict(parsed.BOOT_HEADER_VERSION, `${codename}.BOOT_HEADER_VERSION`, 4);
+    const hasVendorBoot =
+      parsed.HAS_VENDOR_BOOT !== undefined ? parsed.HAS_VENDOR_BOOT === "1" : bootHeaderVersion >= 3;
+    const hasDtbo = parsed.HAS_DTBO !== undefined ? parsed.HAS_DTBO === "1" : true;
+    const avbHashFooter = parsed.AVB_HASH_FOOTER === "1";
 
     const extra = DEVICE_METADATA[codename] ?? {
       verificationStatus: "experimental",
       statusLabel: "Experimental",
       statusSummary: "Device profile present under devices/.",
+      supportsFrigate: parsed.BUILD_TPU_RUNTIME !== "0" && parsed.BUILD_CAMERA_RUNTIME !== "0",
+      ...DEFAULT_USB_METADATA,
       cameras: [
         { id: "rear,front", label: "Rear + Front (0 + 1)", dual: true },
         { id: "rear", label: "Rear only (0)", dual: false },
@@ -170,10 +261,14 @@ function main() {
       name: parsed.DEVICE_NAME || codename,
       arch: parsed.DEVICE_ARCH || "arm64",
       soc: parsed.DEVICE_SOC || "unknown",
+      fastbootProducts,
       kernelBackend: parsed.KERNEL_BACKEND || "unknown",
       kleafTarget: parsed.KLEAF_TARGET || "",
-      bootHeaderVersion: parseIntStrict(parsed.BOOT_HEADER_VERSION, `${codename}.BOOT_HEADER_VERSION`, 4),
+      bootHeaderVersion,
       hasInitBoot: parsed.HAS_INIT_BOOT === "1",
+      hasVendorBoot,
+      hasDtbo,
+      avbHashFooter,
       rootfsPartition: parsed.ROOTFS_PARTITION || "userdata",
       rootfsLabel: parsed.ROOTFS_LABEL || "headless-root",
       partitionLimits: {
@@ -191,11 +286,27 @@ function main() {
       verificationStatus: extra.verificationStatus,
       statusLabel: extra.statusLabel,
       statusSummary: extra.statusSummary,
+      supportsFrigate: extra.supportsFrigate,
+      usbVendorId: extra.usbVendorId,
+      usbProductId: extra.usbProductId,
+      fastbootInterfaceLabel: extra.fastbootInterfaceLabel,
+      fastbootEntrySteps: extra.fastbootEntrySteps,
+      fastbootReturnHint: extra.fastbootReturnHint,
       cameras: extra.cameras,
     });
   }
 
-  const catalog = {
+  // Keep primary verified target raven first, then other verified devices, then experimental devices.
+  devices.sort((a, b) => {
+    if (a.codename === "raven") return -1;
+    if (b.codename === "raven") return 1;
+    if (a.verificationStatus !== b.verificationStatus) {
+      return a.verificationStatus === "verified" ? -1 : 1;
+    }
+    return a.codename.localeCompare(b.codename);
+  });
+
+  return {
     repository: "dbech/headless-phone",
     repoUrl: "https://github.com/dbech/headless-phone",
     debianSuite: baseVersions.DEBIAN_SUITE || "trixie",
@@ -204,6 +315,10 @@ function main() {
     ravenBootloaderVersion: baseVersions.RAVEN_BOOTLOADER_VERSION || "",
     devices,
   };
+}
+
+function main() {
+  const catalog = buildDeviceCatalog();
 
   fs.mkdirSync(path.dirname(OUTPUT_PATH), { recursive: true });
   const serialized = JSON.stringify(catalog, null, 2) + "\n";
@@ -213,7 +328,7 @@ function main() {
   if (existing !== serialized) {
     fs.writeFileSync(OUTPUT_PATH, serialized, "utf8");
   }
-  console.log(`Synced ${devices.length} device profile(s) -> ${path.relative(WEB_ROOT, OUTPUT_PATH)}`);
+  console.log(`Synced ${catalog.devices.length} device profile(s) -> ${path.relative(WEB_ROOT, OUTPUT_PATH)}`);
 
   // Bundle WASM license notices + verified checksums directly into public/licenses/ so deployed dist/ is self-contained.
   const wasmNoticePath = path.join(WEB_ROOT, "wasm", "SOURCES-AND-LICENSES.txt");
@@ -235,4 +350,6 @@ function main() {
   }
 }
 
-main();
+if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
+  main();
+}

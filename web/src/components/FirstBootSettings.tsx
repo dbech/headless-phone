@@ -350,11 +350,16 @@ export function FirstBootSettings({ device, config, onChange, validation, frigat
             <Group title="Workloads">
               <p className="text-sm text-muted">Docker CE is preinstalled.</p>
               <Switch
-                checked={!frigateBlockedTag && config.frigate.enabled}
-                disabled={Boolean(frigateBlockedTag)}
+                checked={device.supportsFrigate && !frigateBlockedTag && config.frigate.enabled}
+                disabled={!device.supportsFrigate || Boolean(frigateBlockedTag)}
                 onChange={(enabled) => setFrigate({ enabled })}
                 description={
-                  frigateBlockedTag ? (
+                  !device.supportsFrigate ? (
+                    <>
+                      Unavailable on {device.name} ({device.codename}): the Frigate NVR preset requires Google Tensor
+                      GS101 hardware acceleration (Edge TPU, MFC, ISP).
+                    </>
+                  ) : frigateBlockedTag ? (
                     <>
                       Unavailable on {frigateBlockedTag}: this release predates the Frigate example and the camera, TPU
                       and encoder helpers it needs. Choose v0.2.0 or later, or a current local build.
@@ -370,7 +375,7 @@ export function FirstBootSettings({ device, config, onChange, validation, frigat
                 Frigate is a third-party MIT-licensed project, not affiliated with headless-phone. No Frigate binaries are
                 redistributed here.
               </p>
-              {!frigateBlockedTag && config.frigate.enabled && (
+              {device.supportsFrigate && !frigateBlockedTag && config.frigate.enabled && (
                 <div className="grid gap-5 sm:grid-cols-2">
                   <Field id="cfg-frig-mode" label="Cameras">
                     <select

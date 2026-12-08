@@ -3,7 +3,7 @@ title: Building from Source
 description: Reproduce kernel, Android Header v4 boot images, Debian 13 arm64 rootfs, and OTA system bundles locally on Linux with full GPL/LGPL source compliance.
 ---
 
-import { Aside, Steps } from '@astrojs/starlight/components';
+import { Aside, Steps, Tabs, TabItem } from '@astrojs/starlight/components';
 
 Every official release artifact is built reproducibly from source using three scripts — `kernel/build.sh`, `initramfs/build.sh`, and `rootfs/build.sh` — plus `rootfs/build_system_bundle.py` for on-device OTA bundles.
 
@@ -12,39 +12,76 @@ Every official release artifact is built reproducibly from source using three sc
 - Linux x86_64 or arm64 host (Ubuntu 24.04 / Debian 13 recommended)
 - For cross-building arm64 on x86_64: `gcc-aarch64-linux-gnu`, `qemu-user-static` (`binfmt_misc` registered for `aarch64`)
 - Packages: `git`, `python3`, `python3-yaml`, `zstd`, `lz4`, `cpio`, `mmdebstrap`, `e2fsprogs`, `android-sdk-libsparse-utils`, `libssl-dev`, `curl`
+- Additional packages for `KERNEL_BACKEND="mainline"` (e.g. `pdx223`): `bc`, `bison`, `flex`, and `device-tree-compiler` (`dtc`, `fdtget`, `fdtoverlay`) for compiling `DTBO_DTS_FILES`, validating `REQUIRED_DTB_SYMBOLS`, and verifying DTBO merges at build time
 - **Static arm64 BusyBox** at `/opt/headless-phone/arm64/busybox` (or set `BUSYBOX_ARM64=/path/to/busybox`): on an arm64 host, install `busybox-static`; on x86_64, download `busybox-static:arm64` from Ubuntu Ports / Debian arm64 and extract `/usr/bin/busybox` (see the exact GPG-verified download step in [`.github/workflows/ci.yml`](https://github.com/dbech/headless-phone/blob/master/.github/workflows/ci.yml)).
-- **`mkbootimg` and `unpack_bootimg`:** Automatically staged into `out/<device>/kernel/mkbootimg/` by `kernel/build.sh` on Kleaf builds (`grapheneos-6.1` / `6.18`). On `mainline` or standalone `initramfs/build.sh` runs, install Android `mkbootimg` or pass `MKBOOTIMG=...` and `UNPACK_BOOTIMG=...`.
+- **`mkbootimg` and `unpack_bootimg`:** Automatically staged into `out/<device>/kernel/mkbootimg/` by `kernel/build.sh` on Kleaf builds (`grapheneos-6.1` / `6.18`). On `mainline` builds (such as `pdx223`) or standalone `initramfs/build.sh` runs, **do not rely on Ubuntu 24.04's apt `mkbootimg` package** (it omits the `gki` helper module and crashes with `ModuleNotFoundError: No module named 'gki'`); instead clone AOSP `platform/system/tools/mkbootimg` (matching the pinned revision in [`.github/workflows/ci.yml`](https://github.com/dbech/headless-phone/blob/master/.github/workflows/ci.yml)) and pass `MKBOOTIMG=/path/to/mkbootimg.py` and `UNPACK_BOOTIMG=/path/to/unpack_bootimg.py`. *(No AOSP `avbtool` is needed: `tools/avb_footer.py` is pure Python with zero external dependencies.)*
 - Rootless builds supported via `mmdebstrap --mode=unshare` (requires unprivileged user namespaces + `/etc/subuid`), or `BOOTSTRAP_MODE=root` under `sudo`
 
 ## Full 3-Stage Local Build
 
-<Steps>
+<Tabs>
+  <TabItem label="Google Pixel (raven / grapheneos-6.1)">
+    <Steps>
 
-1. **Build the pinned kernel + `headless.fragment` + signed modules**
+    1. **Build the pinned GrapheneOS 6.1 kernel + `headless.fragment` + signed modules**
 
-   ```bash
-   kernel/build.sh raven
-   ```
+       ```bash
+       kernel/build.sh raven
+       ```
 
-   For `grapheneos-6.1` (`raven` / `oriole`), this shallow-clones the pinned `GrapheneOS/kernel_pixel_6.1` commit (`kernel/VERSIONS.env`), updates `common/ack`, applies multi-repo patches via `kernel/apply_patches.py`, builds with Kleaf/Bazel (`--defconfig_fragment=//common/ack:headless_defconfig --notrim --nokmi_symbol_list_strict_mode --nokmi_symbol_list_violations_check`), compiles `scripts/sign-file.c`, signs every `.ko` module, and stages outputs in `out/raven/kernel/`.
+       Shallow-clones the pinned `GrapheneOS/kernel_pixel_6.1` commit (`kernel/VERSIONS.env`), updates `common/ack`, applies multi-repo patches via `kernel/apply_patches.py`, builds with Kleaf/Bazel (`--defconfig_fragment=//common/ack:headless_defconfig --notrim --nokmi_symbol_list_strict_mode --nokmi_symbol_list_violations_check`), compiles `scripts/sign-file.c`, signs every `.ko` module, and stages outputs in `out/raven/kernel/`.
 
-2. **Package matched Android boot images (`boot.img`, `vendor_boot.img`, `dtbo.img`)**
+    2. **Package matched Android boot images (`boot.img`, `vendor_boot.img`, `dtbo.img`)**
 
-   ```bash
-   initramfs/build.sh raven
-   ```
+       ```bash
+       initramfs/build.sh raven
+       ```
 
-   Resolves the strict transitive `depmod` closure of `devices/raven/modules.boot` + USB NIC/ACM modules, builds the BusyBox Stage 1 initramfs, validates image sizes against `<PART>_PARTITION_SIZE`, checks headers with `unpack_bootimg`, and outputs `boot.img`, `vendor_boot.img`, `dtbo.img`, `boot-manifest.json`, and `modules-<kver>.tar.zst` under `out/raven/boot/`.
+       Resolves the strict transitive `depmod` closure of `devices/raven/modules.boot` + USB NIC/ACM modules, builds the BusyBox Stage 1 initramfs, validates image sizes against `<PART>_PARTITION_SIZE`, checks headers with `unpack_bootimg`, and outputs `boot.img`, `vendor_boot.img`, `dtbo.img`, `boot-manifest.json`, and `modules-<kver>.tar.zst` under `out/raven/boot/`.
 
-3. **Build the secret-free Debian 13 arm64 + Docker rootfs & OTA system bundle**
+    3. **Build the secret-free Debian 13 arm64 + Docker rootfs & OTA system bundle**
 
-   ```bash
-   rootfs/build.sh raven
-   ```
+       ```bash
+       rootfs/build.sh raven
+       ```
 
-   Compiles the pure-C arm64 hardware shims/workers (`tools/{tpu,camera,gpu,sensors,gnss}/build.sh` on `gs101`), bootstraps Debian `trixie` + pinned Docker CE (verifying Docker's GPG key SHA-256), strips SSH host keys and `/etc/machine-id`, packages `headless-phone-system-raven.tar.zst` via `rootfs/build_system_bundle.py`, pre-seeds `/var/lib/headless-phone/installed-system-manifest.json`, and writes `rootfs-raven.ext4` + sparse `userdata-raven.simg` under `out/raven/rootfs/`.
+       Compiles the pure-C arm64 hardware shims/workers (`tools/{tpu,camera,gpu,sensors,gnss}/build.sh` on `gs101`), bootstraps Debian `trixie` + pinned Docker CE (verifying Docker's GPG key SHA-256), strips SSH host keys and `/etc/machine-id`, packages `headless-phone-system-raven.tar.zst` via `rootfs/build_system_bundle.py`, pre-seeds `/var/lib/headless-phone/installed-system-manifest.json`, and writes `rootfs-raven.ext4` + sparse `userdata-raven.simg` under `out/raven/rootfs/`.
 
-</Steps>
+    </Steps>
+  </TabItem>
+
+  <TabItem label="Sony Xperia 1 IV (pdx223 / mainline)">
+    <Steps>
+
+    1. **Build mainline Linux `v7.3.8` + device patches + DTBs + no-op DTBO**
+
+       ```bash
+       kernel/build.sh pdx223
+       ```
+
+       With `KERNEL_BACKEND="mainline"` in `devices/pdx223/device.env`, `kernel/build.sh` shallow-clones the pinned upstream Linux `v7.3.8` commit (`DEVICE_KERNEL_REPO` / `DEVICE_KERNEL_BRANCH` / `DEVICE_KERNEL_COMMIT`), applies ordered device patches from `devices/pdx223/patches/*.patch`, merges `kernel/headless.fragment` + `devices/pdx223/kernel.fragment` onto `defconfig` via `kernel/merge_fragment.py`, and builds uncompressed `Image`, DTBs (passing `DTC_FLAGS="-@ -a 8"` automatically when `HAS_DTBO=1`), and modules.
+
+       It then compiles `DTBO_DTS_FILES` (`dtbo-noop.dts` + `dtbo-noop-228.dts`), verifies every symbol listed in `REQUIRED_DTB_SYMBOLS` (`firmware arch_timer tlmm`) exists in `/__symbols__` via `fdtget`, tests overlay merging with `fdtoverlay`, and packs `out/pdx223/kernel/dtbo.img`.
+
+    2. **Package Header v4 boot images with AVB v1.0 SHA-256 hash footers**
+
+       ```bash
+       initramfs/build.sh pdx223
+       ```
+
+       Because all Stage 1 SM8450 storage, PMIC, and USB drivers are built-in (`devices/pdx223/modules.boot` has 0 `.ko` entries) and `VENDOR_BOOT_SINGLE_PLATFORM_RAMDISK=1`, `vendor_boot.img` carries a single `platform` ramdisk fragment alongside the base DTB and bootconfig. With `AVB_HASH_FOOTER=1`, `initramfs/build.sh` runs `tools/avb_footer.py add-hash-footer` to append AVB v1.0 SHA-256 hash footers padded to exact partition sizes on `boot.img` (96 MiB), `vendor_boot.img` (96 MiB), and `dtbo.img` (24 MiB), and records `FASTBOOT_PRODUCTS` (`pdx223`, `XQ-CT72`, `XQ-CT54`, `XQ-CT62`) in `boot-manifest.json`.
+
+    3. **Build Debian 13 arm64 + Docker rootfs with zero-blob Qualcomm staging**
+
+       ```bash
+       rootfs/build.sh pdx223
+       ```
+
+       Skips GS101-only bionic C shims (`BUILD_*_RUNTIME=0`), installs `EXTRA_ROOTFS_PACKAGES` (`firmware-qcom-soc`, `firmware-atheros`, `firmware-mediatek`, `wireless-regdb`, `protection-domain-mapper`, `qrtr-tools`, `bluez`, `rmtfs`, `tqftpserv`, `libqmi-utils`, `i2c-tools`), keeps `rmtfs.service` disabled by default (`DISABLE_SERVICES="rmtfs.service"`), writes `QCOM_FIRMWARE_SUBDIR` and `QCOM_AUDIOREACH_TPLG` into `/etc/headless-phone/vendor.conf` for boot-time zero-blob PIL/GPU/BT/AudioReach staging by `mount-vendor.service`, and outputs `rootfs-pdx223.ext4`, `userdata-pdx223.simg`, and `headless-phone-system-pdx223.tar.zst` under `out/pdx223/rootfs/`.
+
+    </Steps>
+  </TabItem>
+</Tabs>
 
 *(Substitute `oriole` for Pixel 6, or any custom profile under `devices/<codename>/`.)*
 
@@ -62,6 +99,7 @@ Every official release artifact is built reproducibly from source using three sc
 | `OUT_DIR` | `<repo>/out/<device>` | Output root directory. |
 | `KLEAF_LOCAL` | `1` | Enabled (`1`) by default, passing `--config=local --spawn_strategy=processwrapper-sandbox,local` (works cleanly in containers/CI); set `0` to disable local Kleaf sandboxing overrides. |
 | `CROSS_COMPILE` / `LLVM` | Auto | Cross-compiler prefix or LLVM toggle for `mainline` backend. |
+| `MAINLINE_DTC_FLAGS` | `-@ -a 8` *(when `HAS_DTBO=1`)* | Extra `DTC_FLAGS` passed to mainline kbuild `dtbs` (emits `/__symbols__` for bootloader overlay merging). |
 
 ### `initramfs/build.sh`
 
@@ -71,6 +109,8 @@ Every official release artifact is built reproducibly from source using three sc
 | `BUSYBOX_ARM64` | `/opt/headless-phone/arm64/busybox` | Path to static arm64 BusyBox binary. |
 | `OS_VERSION` / `OS_PATCH_LEVEL` | `17.0.0` / `2026-11` | Android boot header OS version & security patch metadata. |
 | `MKBOOTIMG` / `UNPACK_BOOTIMG` | Auto-discovered | Override Android `mkbootimg` tool paths. |
+| `AVB_HASH_FOOTER` | `0` *(or from `device.env`)* | Set `1` to append AVB v1.0 SHA-256 hash footers (via `tools/avb_footer.py add-hash-footer`) padded to `<PART>_PARTITION_SIZE` on `boot`, `init_boot`, `vendor_boot`, `vendor_kernel_boot`, and `dtbo`. |
+| `VENDOR_BOOT_SINGLE_PLATFORM_RAMDISK` | `0` *(or from `device.env`)* | Set `1` to omit the extra `dlkm` vendor ramdisk fragment when `modules.boot` has 0 `.ko` modules (used by `pdx223` for Sony SM8450 ABL). |
 
 ### `rootfs/build.sh`
 
@@ -81,6 +121,7 @@ Every official release artifact is built reproducibly from source using three sc
 | `ROOTFS_SIZE` | `2048M` | Initial ext4 image size (expanded online to fill `userdata` on first boot). |
 | `DEFAULT_USER` / `DEFAULT_PASS` | `pixel` / `headless` | Default admin credentials (override at flash time via `cloud-init`). |
 | `BUILD_{TPU,CAMERA,GPU,SENSORS,GNSS}_RUNTIME` | `1` on `gs101`, `0` otherwise | Toggle compiling pure-C arm64 bionic shims & workers. |
+| `EXTRA_ROOTFS_PACKAGES` / `QCOM_FIRMWARE_SUBDIR` | *(from `device.env`)* | Extra Debian packages installed in the rootfs and Qualcomm firmware staging subdirectory written to `/etc/headless-phone/vendor.conf` for `mount-vendor.service`. |
 | `HEADLESS_VERSION` / `GITHUB_SHA` | Auto from git | Version metadata embedded into `installed-system-manifest.json` and `headless-phone-system-<device>.tar.zst`. |
 
 ## Running the Test Suite

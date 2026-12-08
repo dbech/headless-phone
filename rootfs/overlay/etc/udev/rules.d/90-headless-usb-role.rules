@@ -1,6 +1,7 @@
-# Serialize typec and udc role events through systemd (never block udev workers).
-ACTION=="change|add", SUBSYSTEM=="typec", RUN+="/usr/bin/systemctl start --no-block usb-role.service"
-ACTION=="change|add", SUBSYSTEM=="udc",   RUN+="/usr/bin/systemctl start --no-block usb-role.service"
+# Serialize typec, usb_role, and udc role events through systemd (never block udev workers).
+ACTION=="change|add", SUBSYSTEM=="typec",    RUN+="/usr/bin/systemctl start --no-block usb-role.service"
+ACTION=="change|add", SUBSYSTEM=="usb_role", RUN+="/usr/bin/systemctl start --no-block usb-role.service"
+ACTION=="change|add", SUBSYSTEM=="udc",      RUN+="/usr/bin/systemctl start --no-block usb-role.service"
 
 # Tie serial-getty@ttyGS0 lifecycle directly to the USB ACM gadget tty device.
 SUBSYSTEM=="tty", KERNEL=="ttyGS0", TAG+="systemd", ENV{SYSTEMD_WANTS}+="serial-getty@ttyGS0.service"

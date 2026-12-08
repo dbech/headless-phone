@@ -15,15 +15,26 @@ from __future__ import annotations
 import argparse
 import json
 import pathlib
+import re
 import sys
 from typing import Any
 
+_TRAILING_NUM_RE = re.compile(r"(\d+)$")
+
+
+def _num_sort_key(path: pathlib.Path) -> tuple[int, str]:
+    m = _TRAILING_NUM_RE.search(path.name)
+    return (int(m.group(1)) if m else 1_000_000, path.name)
+
 
 def _read_text(path: pathlib.Path) -> str | None:
+    # Read raw bytes rather than read_text(): on Python 3.13, sysfs attributes
+    # that return -ENODATA mid-read (observed on qcom-battmgr-bat/capacity
+    # before ADSP finishes initializing) can surface as TypeError inside codecs.
     try:
-        val = path.read_text(encoding="utf-8", errors="replace").strip()
+        val = path.read_bytes().decode("utf-8", errors="replace").strip()
         return val if val else None
-    except OSError:
+    except (OSError, TypeError):
         return None
 
 
@@ -56,20 +67,43 @@ def _find_input_by_name(substr: str, input_sysfs: pathlib.Path) -> str | None:
 
 
 def _find_input_by_any_name(substrs: tuple[str, ...], input_sysfs: pathlib.Path) -> tuple[str | None, str | None]:
+    matches = _find_all_inputs_by_any_name(substrs, input_sysfs)
+    return matches[0] if matches else (None, None)
+
+
+def _find_all_inputs_by_any_name(
+    substrs: tuple[str, ...],
+    input_sysfs: pathlib.Path,
+) -> list[tuple[str, str]]:
     if not input_sysfs.is_dir():
-        return None, None
+        return []
     needles = tuple(s.upper() for s in substrs)
-    for entry in sorted(input_sysfs.glob("event*")):
+    matches: list[tuple[str, str]] = []
+    for entry in sorted(input_sysfs.glob("event*"), key=_num_sort_key):
         name = _read_text(entry / "device" / "name")
         if name and any(n in name.upper() for n in needles):
-            return f"/dev/input/{entry.name}", name
-    return None, None
+            matches.append((f"/dev/input/{entry.name}", name))
+    return matches
 
 
 def _has_net_iface(prefix_list: tuple[str, ...], net_sysfs: pathlib.Path) -> list[str]:
     if not net_sysfs.is_dir():
         return []
     return sorted(e.name for e in net_sysfs.iterdir() if e.name.startswith(prefix_list))
+
+
+def _is_removable_sd_host(host: pathlib.Path) -> bool:
+    """Return True if an `mmc_host` entry represents a removable SD/microSD slot (not eMMC/SDIO)."""
+    if (host / "device" / "of_node" / "non-removable").exists():
+        return False
+    slot_type = _read_text(host / "device" / "slot_type") or _read_text(host / "slot_type")
+    if slot_type and slot_type.lower() in ("embedded", "non-removable", "sdio", "emmc", "mmc"):
+        return False
+    for card in host.glob(f"{host.name}:*"):
+        ctype = _read_text(card / "type")
+        if ctype and ctype.upper() in ("MMC", "SDIO"):
+            return False
+    return True
 
 
 def _collect_gs101_status(root: pathlib.Path, dev_info: dict[str, str]) -> dict[str, Any]:
@@ -228,24 +262,65 @@ def _collect_generic_status(root: pathlib.Path, dev_info: dict[str, str]) -> dic
 
     bat_detail = "no battery power_supply"
     bat_ok = False
+    wls_psy: pathlib.Path | None = None
     ps_sysfs = sysfs / "class" / "power_supply"
     if ps_sysfs.is_dir():
         for ps in sorted(ps_sysfs.iterdir()):
             ptype = _read_text(ps / "type")
-            if ptype == "Battery" or ps.name == "battery":
+            if not bat_ok and (ptype == "Battery" or ps.name == "battery"):
                 cap = _read_text(ps / "capacity")
                 status = _read_text(ps / "status")
                 bat_ok = True
                 bat_detail = f"{ps.name} ({cap or '?'}%, {status or 'unknown'})"
-                break
+            if wls_psy is None and ((ptype and ptype.lower() == "wireless") or ps.name.lower() == "wireless"):
+                wls_psy = ps
 
     vib_present = (sysfs / "class" / "leds" / "vibrator" / "activate").exists() or (
         sysfs / "class" / "leds" / "vibrator" / "trigger"
     ).exists()
-    btn_path, btn_name = _find_input_by_any_name(
-        ("gpio_keys", "gpio-keys", "pm8941_pwrkey", "pon", "volume", "pwrkey"),
+    btn_matches = _find_all_inputs_by_any_name(
+        ("gpio_keys", "gpio-keys", "pmic_pwrkey", "pmic_resin", "pm8941_pwrkey", "pon", "volume", "pwrkey"),
         sysfs / "class" / "input",
     )
+    btn_detail = (
+        ", ".join(f"{bname} ({bpath})" for bpath, bname in btn_matches)
+        if btn_matches
+        else "no power/volume key input node"
+    )
+
+    nfc_nodes = sorted((sysfs / "class" / "nfc").glob("nfc*"), key=_num_sort_key) if (sysfs / "class" / "nfc").is_dir() else []
+    st21nfc_present = (dev / "st21nfc").exists()
+
+    leds_sysfs = sysfs / "class" / "leds"
+    torch_rgb_leds: list[str] = []
+    if leds_sysfs.is_dir():
+        for led in sorted(leds_sysfs.iterdir()):
+            if not led.is_dir():
+                continue
+            lname = led.name.lower()
+            if lname == "vibrator":
+                continue
+            is_flash = lname in ("white:flash", "white:torch") or lname.endswith((":flash", ":torch"))
+            is_rgb = lname == "rgb:status" or (led / "multi_intensity").exists()
+            if is_flash or is_rgb:
+                torch_rgb_leds.append(led.name)
+
+    mmc_hosts = (
+        [
+            host
+            for host in sorted((sysfs / "class" / "mmc_host").glob("mmc*"), key=_num_sort_key)
+            if _is_removable_sd_host(host)
+        ]
+        if (sysfs / "class" / "mmc_host").is_dir()
+        else []
+    )
+
+    rproc_nodes = (
+        sorted((sysfs / "class" / "remoteproc").glob("remoteproc*"), key=_num_sort_key)
+        if (sysfs / "class" / "remoteproc").is_dir()
+        else []
+    )
+    fastrpc_nodes = sorted(dev.glob("fastrpc-*")) if dev.is_dir() else []
 
     subsystems: dict[str, dict[str, Any]] = {
         "kvm": {
@@ -295,10 +370,61 @@ def _collect_generic_status(root: pathlib.Path, dev_info: dict[str, str]) -> dic
             "detail": "/sys/class/leds/vibrator" if vib_present else "no vibrator sysfs node",
         },
         "buttons": {
-            "ready": btn_path is not None,
-            "detail": f"{btn_name} ({btn_path})" if btn_path else "no power/volume key input node",
+            "ready": bool(btn_matches),
+            "detail": btn_detail,
         },
     }
+
+    if nfc_nodes or st21nfc_present:
+        nfc_parts: list[str] = []
+        for n in nfc_nodes:
+            drv_link = n / "device" / "driver"
+            drv = drv_link.resolve().name if drv_link.is_symlink() else _read_text(n / "device" / "name")
+            nfc_parts.append(f"{n.name} ({drv})" if drv else n.name)
+        if st21nfc_present:
+            nfc_parts.append("/dev/st21nfc")
+        subsystems["nfc"] = {
+            "ready": True,
+            "detail": ", ".join(nfc_parts),
+        }
+
+    if torch_rgb_leds:
+        subsystems["torch_leds"] = {
+            "ready": True,
+            "detail": ", ".join(torch_rgb_leds),
+        }
+
+    if mmc_hosts:
+        mmc_parts: list[str] = []
+        for host in mmc_hosts:
+            cards = list(host.glob(f"{host.name}:*"))
+            mmc_parts.append(f"{host.name} (card present)" if cards else f"{host.name} (SDHCI)")
+        subsystems["microsd"] = {
+            "ready": True,
+            "detail": ", ".join(mmc_parts),
+        }
+
+    if rproc_nodes or fastrpc_nodes:
+        rp_entries: list[tuple[str, str]] = []
+        for rp in rproc_nodes:
+            rname = _read_text(rp / "name") or rp.name
+            rstate = _read_text(rp / "state") or "unknown"
+            rp_entries.append((rname, rstate))
+        rp_ready = any(state == "running" for _, state in rp_entries) or bool(fastrpc_nodes)
+        rp_parts = [f"{rname}={rstate}" for rname, rstate in rp_entries]
+        if fastrpc_nodes:
+            rp_parts.append(f"{len(fastrpc_nodes)} fastrpc")
+        subsystems["remoteproc_dsp"] = {
+            "ready": rp_ready,
+            "detail": ", ".join(rp_parts),
+        }
+
+    if wls_psy is not None:
+        wls_online = _read_text(wls_psy / "online") == "1"
+        subsystems["wireless_power"] = {
+            "ready": True,
+            "detail": f"{wls_psy.name} ({'online' if wls_online else 'idle'})",
+        }
 
     ready_count = sum(1 for item in subsystems.values() if item["ready"])
     return {

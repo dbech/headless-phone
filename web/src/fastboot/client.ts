@@ -78,7 +78,7 @@ export function describeWebUsbError(err: unknown): string {
       return "No fastboot device was selected in the browser USB picker.";
     }
     if (err.name === "SecurityError") {
-      return "USB permission denied. On Linux, install udev rules for Google Vendor ID 18d1; on Windows, ensure Google USB Driver / WinUSB is bound via Zadig.";
+      return "USB permission denied. On Linux, install udev rules for your phone's USB vendor ID (18d1 for Google Pixel, 0fce for Sony Xperia); on Windows, ensure the USB driver / WinUSB is bound via Zadig.";
     }
     if (err.name === "NetworkError") {
       return "Failed to claim the USB interface. Close any other program using the phone (native fastboot, adb, Android Studio) or install WinUSB / Google USB Driver on Windows.";
@@ -232,7 +232,7 @@ export class WebUsbFastbootClient {
     this.activeSessionId = this.nextSessionId++;
     this.log(
       "ok",
-      `Connected WebUSB fastboot device (${device.manufacturerName ?? "Google"} ${device.productName ?? "Fastboot"})`
+      `Connected WebUSB fastboot device (${device.manufacturerName ?? "USB"} ${device.productName ?? "Fastboot"})`
     );
   }
 

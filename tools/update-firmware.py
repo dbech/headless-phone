@@ -35,7 +35,13 @@ Note on `slot-successful` after `--set-active`:
 Every fastboot command passes a strict allowlist/denylist guard that refuses
 `erase`, `format`, `-w`, `update`, or any operation targeting `userdata`,
 `metadata`, `boot*`, `vendor_boot*`, `init_boot*`, `dtbo*`, `vbmeta*`, `misc`,
-or `devinfo`.
+`devinfo`, or Sony/Qualcomm calibration/radio partitions (`ta`, `ltabel`,
+`ltalabel`, `modemst1`, `modemst2`, `fsg`, `fsc`).
+
+Note on non-Pixel / mainline devices (e.g. Sony Xperia 1 IV / `pdx223`):
+  This tool targets Pixel/GrapheneOS factory images (`bootloader` + `radio` +
+  `super`) only. Sony Xperia firmware must be updated via official Sony/Newflasher
+  tooling.
 """
 
 from __future__ import annotations
@@ -110,6 +116,14 @@ FORBIDDEN_PARTITIONS = frozenset(
         "pvmfw",
         "pvmfw_a",
         "pvmfw_b",
+        # Critical Sony/Qualcomm calibration, trim-area, and modem NV partitions (defense-in-depth).
+        "ta",
+        "ltabel",
+        "ltalabel",
+        "modemst1",
+        "modemst2",
+        "fsg",
+        "fsc",
     }
 )
 
@@ -146,7 +160,9 @@ SLOT_SUCCESSFUL_NOTE = (
     "  - On devices with BOOTCTRL_BACKEND=devinfo (e.g. raven), Linux marks the slot\n"
     "    successful again automatically on the next healthy boot.\n"
     "  - On devices with BOOTCTRL_BACKEND=none (e.g. oriole), `slot-retry-count` will\n"
-    "    decrement on reboot unless slot-success is marked manually."
+    "    decrement on reboot unless slot-success is marked manually.\n"
+    "  - Scope: Pixel/GrapheneOS factory images (bootloader + radio + super) only.\n"
+    "    Sony Xperia / mainline devices (e.g. pdx223) must use official Sony/Newflasher tooling."
 )
 
 
@@ -189,6 +205,97 @@ class FastbootStep:
     verify_slot_after: str | None = None
     verify_bootloader_version_after: bool = False
     verify_max_download_size_before: bool = False
+
+
+DEVICES_DIR = Path(__file__).resolve().parent.parent / "devices"
+
+
+def _parse_device_env_fields(env_path: Path) -> dict[str, str]:
+    fields: dict[str, str] = {}
+    for raw_line in env_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        m = re.match(r'^([A-Z0-9_]+)\s*=\s*(?:"([^"]*)"|\'([^\']*)\'|([^\s#]+))', line)
+        if m:
+            key = m.group(1)
+            val = next(g for g in m.groups()[1:] if g is not None)
+            fields[key] = val.strip()
+    return fields
+
+
+def _list_supported_firmware_devices() -> list[str]:
+    """Return sorted codenames of in-repo Pixel/GrapheneOS profiles (KERNEL_BACKEND=grapheneos-*)."""
+    if not DEVICES_DIR.is_dir():
+        return []
+    supported: list[str] = []
+    for env_path in sorted(DEVICES_DIR.glob("*/device.env")):
+        fields = _parse_device_env_fields(env_path)
+        backend = fields.get("KERNEL_BACKEND", "").strip().lower()
+        if backend.startswith("grapheneos-"):
+            codename = fields.get("DEVICE_CODENAME", env_path.parent.name).strip().lower()
+            if codename and codename not in supported:
+                supported.append(codename)
+    return supported
+
+
+def _resolve_device_profile(device: str | None) -> tuple[str, dict[str, str]] | None:
+    """Resolve a device codename or FASTBOOT_PRODUCTS alias against in-repo devices/*/device.env."""
+    if not device:
+        return None
+    norm = device.strip().lower()
+    if not norm or not re.fullmatch(r"[a-z0-9._-]+", norm):
+        return None
+    if not DEVICES_DIR.is_dir():
+        return None
+
+    direct = DEVICES_DIR / norm / "device.env"
+    if direct.is_file():
+        fields = _parse_device_env_fields(direct)
+        codename = fields.get("DEVICE_CODENAME", norm).strip().lower() or norm
+        return codename, fields
+
+    for env_path in sorted(DEVICES_DIR.glob("*/device.env")):
+        fields = _parse_device_env_fields(env_path)
+        codename = fields.get("DEVICE_CODENAME", env_path.parent.name).strip().lower()
+        products = [
+            tok.lower()
+            for tok in re.split(r"[\s,]+", fields.get("FASTBOOT_PRODUCTS", ""))
+            if tok
+        ]
+        if norm == codename or norm in products:
+            return codename, fields
+    return None
+
+
+def assert_supported_firmware_device(device: str | None) -> None:
+    """Strict allowlist gate: require an in-repo Pixel/GrapheneOS profile (KERNEL_BACKEND=grapheneos-*)."""
+    if not device or not device.strip():
+        raise SystemExit(
+            "ERROR: empty or missing target device for tools/update-firmware.py. "
+            "update-firmware.py targets only supported in-repo Pixel/GrapheneOS profiles "
+            "(devices/*/device.env with KERNEL_BACKEND=grapheneos-*)."
+        )
+    resolved = _resolve_device_profile(device)
+    if resolved is None:
+        supported = _list_supported_firmware_devices()
+        supported_str = ", ".join(supported) if supported else "<none>"
+        raise SystemExit(
+            f"ERROR: unknown/unsupported device '{device}' for tools/update-firmware.py. "
+            f"update-firmware.py targets only supported in-repo Pixel/GrapheneOS profiles "
+            f"(KERNEL_BACKEND=grapheneos-*: {supported_str}); "
+            "non-Pixel / Sony Xperia firmware must be updated via OEM/Newflasher tooling."
+        )
+    codename, fields = resolved
+    backend = fields.get("KERNEL_BACKEND", "").strip().lower()
+    if not backend.startswith("grapheneos-"):
+        dev_name = fields.get("DEVICE_NAME") or codename
+        raise SystemExit(
+            f"ERROR: device '{device}' (profile '{codename}' / {dev_name}, KERNEL_BACKEND={backend!r}) "
+            "is not supported by tools/update-firmware.py. "
+            "update-firmware.py targets Pixel/GrapheneOS factory images (bootloader + radio + super); "
+            "Sony Xperia / non-Pixel firmware must be updated via official Sony/Newflasher tooling."
+        )
 
 
 def other_slot(slot: str) -> str:
@@ -739,6 +846,8 @@ def validate_firmware_dir(
     super_count: int | None = None,
 ) -> FirmwareBundle:
     """Validate ALL firmware files, manifests, product agreement, bootloader version & super count BEFORE fastboot."""
+    if expected_device is not None:
+        assert_supported_firmware_device(expected_device)
     if not firmware_dir.is_dir():
         raise SystemExit(f"ERROR: firmware directory does not exist: {firmware_dir}")
     if super_count is not None and super_count < 1:
@@ -766,6 +875,8 @@ def validate_firmware_dir(
         radio_product=radio_product,
         expected_device=expected_device,
     )
+    for prod in expected_products:
+        assert_supported_firmware_device(prod)
 
     expected_bl_versions = _resolve_expected_bootloader_versions(
         android_info=android_info,
@@ -1160,6 +1271,7 @@ def verify_connected_device(
         raise SystemExit("ERROR: refusing to verify device without a pinned fastboot serial")
 
     product = query_fastboot_var(fastboot, serial, "product").strip().lower()
+    assert_supported_firmware_device(product)
     normalized_device = expected_device.strip().lower() if expected_device else None
     if normalized_device and product != normalized_device:
         raise SystemExit(
@@ -1357,7 +1469,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--product",
         dest="device",
         default=None,
-        help="Expected device codename (e.g. raven, oriole) to verify against bundle and fastboot",
+        help="Expected Pixel device codename (e.g. raven, oriole) to verify against bundle and fastboot (non-Pixel/mainline profiles such as pdx223 are rejected)",
     )
     parser.add_argument(
         "--expected-bootloader",
@@ -1436,6 +1548,10 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit(f"ERROR: --reboot-timeout must be >= 0 (got {args.reboot_timeout})")
     if args.super_count is not None and args.super_count < 1:
         raise SystemExit(f"ERROR: --super-count must be >= 1 (got {args.super_count})")
+
+    # 0. Strict Pixel/GrapheneOS allowlist check on explicit --device before touching anything.
+    if args.device is not None:
+        assert_supported_firmware_device(args.device)
 
     skip_super = bool(args.skip_super or args.only_bootloader_radio)
 

@@ -1,10 +1,10 @@
-# Frigate NVR on a Bare-Metal Pixel 6 / 6 Pro (Tensor Edge TPU + Internal Cameras)
+# Frigate NVR on `headless-phone` (Pixel GS101 TPU + Internal Cameras, or Non-Pixel External RTSP)
 
-Run a complete, self-contained **[Frigate NVR](https://frigate.video/)** on a single `headless-phone` Pixel 6 / 6 Pro — using:
+Run a complete, self-contained **[Frigate NVR](https://frigate.video/)** on `headless-phone` — both on **Pixel 6 / 6 Pro (GS101)** with hardware Tensor Edge TPU + internal cameras, and on **non-GS101 devices such as Sony Xperia 1 IV (`pdx223`)** running external LAN RTSP cameras with multi-core CPU or ONNX detection:
 
-1. **Google Tensor Edge TPU (`/dev/abrolhos`)** as a drop-in Coral TPU replacement via Frigate's built-in `type: zmq` IPC detector (`zmq_ipc.py`) — **no custom Docker image, no privileged container, no `/dev/abrolhos` device passthrough, and no external model downloads**.
-2. **Up to 2 simultaneous internal phone cameras** driven inside a single `CameraProvider` process (`camera-ctl`, zero Android init), each hardware-encoded to H.264 on its own **Samsung Exynos MFC (`/dev/video7`)** DMA-BUF context (`mfc-encode`), and published to Frigate's built-in `go2rtc` server over loopback RTSP.
-3. **Optional external LAN RTSP IP cameras** alongside (or instead of) the internal phone cameras.
+1. **Pixel 6 / 6 Pro (GS101) — Google Tensor Edge TPU (`/dev/abrolhos`)** as a drop-in Coral TPU replacement via Frigate's built-in `type: zmq` IPC detector (`zmq_ipc.py`) — **no custom Docker image, no privileged container, no `/dev/abrolhos` device passthrough, and no external model downloads**.
+2. **Pixel 6 / 6 Pro (GS101) — Up to 2 simultaneous internal phone cameras** driven inside a single `CameraProvider` process (`camera-ctl`, zero Android init), each hardware-encoded to H.264 on its own **Samsung Exynos MFC (`/dev/video7`)** DMA-BUF context (`mfc-encode`), and published to Frigate's built-in `go2rtc` server over loopback RTSP.
+3. **Any `headless-phone` device (including Sony Xperia 1 IV / `pdx223`) — External LAN RTSP IP cameras** using Frigate's built-in multi-core TFLite CPU detector (`--detector cpu`, auto-selected when `/dev/abrolhos` is absent, using Frigate's bundled `/cpu_model.tflite` with zero extra downloads) or ONNX (`--detector onnx`).
 
 ---
 
@@ -149,9 +149,42 @@ sudo tpu-ctl status
 sudo power-metrics --interval 3
 ```
 
+### Non-Pixel / Sony Xperia 1 IV (`pdx223`) External RTSP NVR
+
+On non-GS101 devices without a Google Tensor Edge TPU or GS101 internal camera HAL (such as the 8-core Snapdragon 8 Gen 1 Sony Xperia 1 IV / `pdx223`), `setup.sh` automatically detects the missing GS101 accelerators, skips `tpu-ctl`/`camera-ctl`/`mfc-encode` and host systemd bridges, enables `--no-camera` mode, and configures Frigate's built-in multi-core TFLite CPU detector (`type: cpu`, bundled `/cpu_model.tflite`, zero extra model downloads):
+
+```bash
+# Single external LAN RTSP camera (auto-selects CPU detector with 4 threads):
+sudo bash examples/frigate/setup.sh --no-camera \
+  --rtsp-camera front=rtsp://user:pass@192.168.1.50:554/stream1
+
+# Multiple external RTSP cameras with tuned CPU thread count (e.g. 6 threads on 8-core SM8450):
+sudo bash examples/frigate/setup.sh --no-camera \
+  --cpu-threads 6 \
+  --rtsp-camera front=rtsp://user:pass@192.168.1.50:554/stream1 \
+  --rtsp-camera backyard=rtsp://user:pass@192.168.1.51:554/stream1
+
+# Or use Frigate's ONNX detector plugin with an ONNX model already placed under
+# /var/lib/headless-frigate/config/model_cache/ (mounted at /config/model_cache/ inside the container):
+sudo bash examples/frigate/setup.sh --no-camera --detector onnx \
+  --onnx-model-path /config/model_cache/yolov9-t-320.onnx \
+  --onnx-model-type yolo-generic --onnx-width 320 --onnx-height 320 \
+  --rtsp-camera front=rtsp://user:pass@192.168.1.50:554/stream1
+
+# Running --detector onnx WITHOUT --onnx-model-path (and without an existing active model.path)
+# renders a template config.yml with a commented model: block and skips `docker compose up -d`
+# so Frigate does not crash-loop before you place your ONNX model:
+sudo bash examples/frigate/setup.sh --no-camera --detector onnx \
+  --rtsp-camera front=rtsp://user:pass@192.168.1.50:554/stream1
+```
+
+When `--detector onnx` stops in template mode, place your ONNX model under `/var/lib/headless-frigate/config/model_cache/` (container path `/config/model_cache/<model>.onnx`; or mount `/var/lib/headless-frigate/models/` if storing models there), uncomment the `model:` block in `/var/lib/headless-frigate/config/config.yml`, and run `sudo docker compose -f /var/lib/headless-frigate/docker-compose.yml up -d` — or re-run `setup.sh` with `--detector onnx --onnx-model-path /config/model_cache/<model>.onnx --force-config`.
+
+Re-run with `--force-config` whenever you add or change `--rtsp-camera`, `--detector`, `--cpu-threads`, or `--onnx-*` flags on an existing installation. To keep RTSP credentials private on the host, `setup.sh` restricts `/var/lib/headless-frigate/config` to `0700` and `/var/lib/headless-frigate/config/config.yml` to `0600`.
+
 ### Adding External LAN RTSP Cameras
 
-Edit `/var/lib/headless-frigate/config/config.yml` and add entries under `cameras:` (see the commented `front_door` template in [`config.yml`](config.yml)), then restart Frigate:
+You can pass `--rtsp-camera NAME=rtsp://...` (repeatable) directly to `setup.sh`, or edit `/var/lib/headless-frigate/config/config.yml` and add entries under `cameras:` (see the commented `front_door` template in [`config.yml`](config.yml)), then restart Frigate:
 
 ```bash
 sudo docker compose -f /var/lib/headless-frigate/docker-compose.yml restart frigate

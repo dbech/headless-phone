@@ -20,6 +20,7 @@ import argparse
 import json
 import os
 import platform
+import re
 import shutil
 import struct
 import subprocess
@@ -29,6 +30,7 @@ import zlib
 from pathlib import Path
 from typing import Any
 
+from avb_footer import verify_hash_footer
 from mkconfig import build_seed, load_yaml_config, write_seed_dir
 from triage import (
     _parse_int_size,
@@ -242,13 +244,17 @@ def resolve_boot_plan(boot_dir: Path) -> tuple[list[tuple[str, Path]], dict[str,
                 raise SystemExit(f"ERROR: unsupported partition {part!r} in boot-manifest.json")
             if part in seen_parts:
                 raise SystemExit(f"ERROR: duplicate partition {part!r} in boot-manifest.json")
-            if not fname or "/" in fname or "\\" in fname or fname in (".", ".."):
+            if not fname or "/" in fname or "\\" in fname or ":" in fname or fname in (".", ".."):
                 raise SystemExit(f"ERROR: unsafe image filename {fname!r} in boot-manifest.json")
             if type(expected_size) is not int or expected_size <= 0:
                 raise SystemExit(f"ERROR: manifest entry for {part!r} has invalid size={expected_size!r}")
             fpath = boot_dir / fname
+            if fpath.is_symlink():
+                raise SystemExit(f"ERROR: refusing symlinked manifest image: {fpath}")
             if not fpath.is_file():
                 raise SystemExit(f"ERROR: manifest image missing: {fpath}")
+            if not fpath.resolve().is_relative_to(boot_dir.resolve()):
+                raise SystemExit(f"ERROR: manifest image escapes boot-dir: {fpath}")
             actual_size = fpath.stat().st_size
             if actual_size != expected_size:
                 raise SystemExit(
@@ -259,8 +265,28 @@ def resolve_boot_plan(boot_dir: Path) -> tuple[list[tuple[str, Path]], dict[str,
 
         parsed = _validate_boot_plan_binaries(plan, expected_hdr_ver=hdr_ver)
         shell_mode = manifest.get("shell_mode")
+        device_raw = manifest.get("device")
+        if device_raw is not None and not isinstance(device_raw, str):
+            raise SystemExit(f"ERROR: invalid device in boot-manifest.json: {device_raw!r}")
+        device_name = (device_raw or "").strip()
+        fastboot_products: list[str] = []
+        if "fastboot_products" in manifest:
+            raw_products = manifest.get("fastboot_products")
+            if (
+                not isinstance(raw_products, list)
+                or not raw_products
+                or any(
+                    not isinstance(p, str)
+                    or not p.strip()
+                    or any(ch.isspace() or ch == "," for ch in p.strip())
+                    for p in raw_products
+                )
+            ):
+                raise SystemExit(f"ERROR: invalid fastboot_products in boot-manifest.json: {raw_products!r}")
+            fastboot_products = list(dict.fromkeys(p.strip() for p in raw_products))
         return plan, {
-            "device": str(manifest.get("device") or "").strip(),
+            "device": device_name,
+            "fastboot_products": fastboot_products,
             "header_version": hdr_ver,
             "shell_mode": int(shell_mode) if type(shell_mode) is int else None,
             "parsed": parsed,
@@ -299,6 +325,7 @@ def resolve_boot_plan(boot_dir: Path) -> tuple[list[tuple[str, Path]], dict[str,
     parsed = _validate_boot_plan_binaries(plan, expected_hdr_ver=hdr_ver)
     return plan, {
         "device": "",
+        "fastboot_products": [],
         "header_version": hdr_ver,
         "shell_mode": None,
         "parsed": parsed,
@@ -817,11 +844,13 @@ def preflight_fastboot_device(
     fastboot: str,
     serial: str,
     expected_device: str,
+    allowed_products: list[str] | None = None,
     slot: str | None,
     ram_boot: bool,
     flash_targets: list[tuple[str, Path]],
     planned_boot_parts: set[str] | None = None,
     keep_stock_partitions: set[str] | None = None,
+    require_avb_footer: bool = False,
 ) -> dict[str, Any]:
     """Validate unlock state, product, A/B slot scheme, partition completeness, and sizes BEFORE any write."""
     res = subprocess.run(
@@ -850,9 +879,15 @@ def preflight_fastboot_device(
             "ERROR: boot bundle has no device codename in boot-manifest.json; "
             f"pass --device <codename> to verify against connected device {serial} (product={actual_product or '<unknown>'})"
         )
-    if actual_product != expected_device:
+    accepted_products = list(dict.fromkeys([expected_device, *(p.strip() for p in (allowed_products or []) if p.strip())]))
+    if actual_product not in accepted_products:
+        if len(accepted_products) == 1:
+            raise SystemExit(
+                f"ERROR: connected device product {actual_product!r} does not match bundle device {expected_device!r}"
+            )
         raise SystemExit(
-            f"ERROR: connected device product {actual_product!r} does not match bundle device {expected_device!r}"
+            f"ERROR: connected device product {actual_product!r} does not match bundle device {expected_device!r} "
+            f"(allowed products: {', '.join(accepted_products)})"
         )
 
     if ram_boot:
@@ -1004,6 +1039,19 @@ def preflight_fastboot_device(
             raise SystemExit(
                 f"ERROR: image {fpath} ({need} bytes) exceeds partition {target_part!r} size ({limit} bytes) on {serial}"
             )
+        if require_avb_footer:
+            base_part = target_part[:-2] if target_part.endswith(("_a", "_b")) else target_part
+            if base_part in ALLOWED_BOOT_PARTITIONS:
+                try:
+                    verify_hash_footer(
+                        image_path=fpath,
+                        expected_partition=base_part,
+                        expected_partition_size=limit,
+                    )
+                except (ValueError, OSError) as exc:
+                    raise SystemExit(
+                        f"ERROR: AVB hash footer check failed for {target_part!r} on {serial}: {exc}"
+                    ) from exc
 
     return layout
 
@@ -1084,6 +1132,54 @@ def inject_seed_into_ext4(raw_ext4: Path, seed_dir: Path, files: dict[str, str])
     return work_ext4
 
 
+def _parse_profile_env(env_path: Path) -> dict[str, Any]:
+    codename = env_path.parent.name
+    products: list[str] = []
+    avb_hash_footer = False
+    for raw_line in env_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        m = re.match(r'^FASTBOOT_PRODUCTS\s*=\s*(?:"([^"]*)"|\'([^\']*)\'|([^\s#]+))', line)
+        if m:
+            raw_val = next(g for g in m.groups() if g is not None)
+            products = [tok for tok in re.split(r"[\s,]+", raw_val.strip()) if tok]
+            continue
+        m_avb = re.match(r'^AVB_HASH_FOOTER\s*=\s*(?:"([^"]*)"|\'([^\']*)\'|([^\s#]+))', line)
+        if m_avb:
+            raw_avb = next(g for g in m_avb.groups() if g is not None).strip()
+            avb_hash_footer = raw_avb == "1"
+    if not products:
+        products = [codename]
+    return {
+        "codename": codename,
+        "products": list(dict.fromkeys([codename, *products])),
+        "avb_hash_footer": avb_hash_footer,
+    }
+
+
+def _load_trusted_profile(device: str) -> dict[str, Any] | None:
+    """Return trusted metadata (products allowlist, avb_hash_footer) from devices/*/device.env, if present."""
+    if not device or not re.fullmatch(r"[A-Za-z0-9._-]+", device):
+        return None
+    devices_dir = Path(__file__).resolve().parent.parent / "devices"
+    direct = devices_dir / device / "device.env"
+    if direct.is_file():
+        return _parse_profile_env(direct)
+    if devices_dir.is_dir():
+        for env_path in sorted(devices_dir.glob("*/device.env")):
+            prof = _parse_profile_env(env_path)
+            if device in prof["products"]:
+                return prof
+    return None
+
+
+def _load_trusted_profile_products(device: str) -> list[str] | None:
+    """Return allowed fastboot product IDs from the trusted in-repo devices/<device>/device.env, if present."""
+    prof = _load_trusted_profile(device)
+    return list(prof["products"]) if prof is not None else None
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Flash headless-phone boot set and/or rootfs via fastboot.")
     parser.add_argument(
@@ -1152,11 +1248,45 @@ def main(argv: list[str] | None = None) -> int:
     boot_dir = args.boot_dir
     plan, boot_meta = resolve_boot_plan(boot_dir)
 
-    expected_device = (args.device or boot_meta.get("device") or "").strip()
-    if args.device and boot_meta.get("device") and args.device != boot_meta["device"]:
-        raise SystemExit(
-            f"ERROR: --device {args.device!r} conflicts with boot-manifest.json device {boot_meta['device']!r}"
-        )
+    bundle_device = str(boot_meta.get("device") or "").strip()
+    bundle_products: list[str] = list(boot_meta.get("fastboot_products") or [])
+    trusted_profile = _load_trusted_profile(bundle_device) if bundle_device else None
+    trusted_products = list(trusted_profile["products"]) if trusted_profile is not None else None
+    require_avb_footer = bool(trusted_profile["avb_hash_footer"]) if trusted_profile is not None else False
+    if trusted_products is not None:
+        if bundle_products:
+            untrusted = [p for p in bundle_products if p not in trusted_products]
+            if untrusted:
+                raise SystemExit(
+                    f"ERROR: boot-manifest.json fastboot_products {bundle_products!r} widens trusted "
+                    f"profile allowlist for {bundle_device!r} ({trusted_products!r}; unexpected: {untrusted!r})"
+                )
+            effective_products = list(dict.fromkeys([bundle_device, *bundle_products]))
+        else:
+            effective_products = trusted_products
+    else:
+        effective_products = list(dict.fromkeys(([bundle_device] if bundle_device else []) + bundle_products))
+
+    expected_device = (args.device or bundle_device or "").strip()
+    if not trusted_profile and expected_device:
+        override_profile = _load_trusted_profile(expected_device)
+        if override_profile is not None:
+            require_avb_footer = bool(override_profile["avb_hash_footer"])
+    if args.device and bundle_device:
+        if args.device not in effective_products:
+            raise SystemExit(
+                f"ERROR: --device {args.device!r} conflicts with boot-manifest.json device {bundle_device!r}"
+            )
+    allowed_products = effective_products if (not args.device or args.device == bundle_device) else []
+
+    if require_avb_footer and not args.ram_boot:
+        for part, fpath in plan:
+            try:
+                verify_hash_footer(image_path=fpath, expected_partition=part)
+            except (ValueError, OSError) as exc:
+                raise SystemExit(
+                    f"ERROR: {expected_device or bundle_device} requires valid AVB v1.0 hash footers: {exc}"
+                ) from exc
 
     if args.ram_boot:
         if args.userdata is not None or args.vbmeta is not None:
@@ -1218,6 +1348,7 @@ def main(argv: list[str] | None = None) -> int:
                 fastboot=fastboot,
                 serial=pinned_serial,
                 expected_device=expected_device,
+                allowed_products=allowed_products,
                 slot=None,
                 ram_boot=True,
                 flash_targets=[],
@@ -1289,11 +1420,13 @@ def main(argv: list[str] | None = None) -> int:
                 fastboot=fastboot,
                 serial=pinned_serial,
                 expected_device=expected_device,
+                allowed_products=allowed_products,
                 slot=slot,
                 ram_boot=False,
                 flash_targets=flash_targets,
                 planned_boot_parts={p for p, _ in plan},
                 keep_stock_partitions=set(args.keep_stock_partition),
+                require_avb_footer=require_avb_footer,
             )
 
         if args.vbmeta is not None:

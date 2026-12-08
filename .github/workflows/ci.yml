@@ -6,21 +6,23 @@ on:
   workflow_dispatch:
     inputs:
       device:
-        description: Target device profile under devices/
+        description: Target device profile under devices/ (or all)
         type: choice
         default: raven
         options:
           - raven
           - oriole
+          - pdx223
+          - all
       build_mode:
-        description: Kernel build mode (custom applies kernel/headless.fragment and patches)
+        description: Kernel build mode (custom applies kernel/headless.fragment, optional device fragment, and patches)
         type: choice
         default: custom
         options:
           - custom
           - baseline
       lto_mode:
-        description: Kernel LTO mode
+        description: Kernel LTO mode (Kleaf backends only)
         type: choice
         default: thin
         options:
@@ -71,14 +73,26 @@ jobs:
         id: plan
         env:
           INPUT_DEVICE: ${{ inputs.device }}
+          INPUT_BUILD_MODE: ${{ inputs.build_mode }}
           GITHUB_EVENT_BEFORE: ${{ github.event.before }}
         run: |
           set -euo pipefail
 
           if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" && -n "${INPUT_DEVICE}" ]]; then
-            DEVICES_JSON="[\"${INPUT_DEVICE}\"]"
+            if [[ "${INPUT_DEVICE}" == "all" ]]; then
+              DEVICES_JSON='["raven","oriole","pdx223"]'
+            else
+              DEVICES_JSON="[\"${INPUT_DEVICE}\"]"
+            fi
           else
-            DEVICES_JSON='["raven"]'
+            # Build & publish all hardware-verified devices on push/PR/tag releases
+            # (oriole remains selectable via workflow_dispatch while awaiting live verification).
+            DEVICES_JSON='["raven","pdx223"]'
+          fi
+
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" && "${INPUT_BUILD_MODE:-custom}" == "baseline" && "${DEVICES_JSON}" == *'"pdx223"'* ]]; then
+            echo "ERROR: build_mode=baseline cannot build a bootable pdx223 bundle (pdx223 requires UFS and Sony ABL/Gunyah DTS patches). Select build_mode=custom or target raven/oriole for baseline builds." >&2
+            exit 1
           fi
 
           RUN_BUILD="false"
@@ -97,7 +111,7 @@ jobs:
                 echo "  (none)"
               fi
               set +e
-              git diff --quiet "${GITHUB_EVENT_BEFORE}" HEAD -- kernel/ initramfs/ rootfs/ devices/ packages/ apt/ tools/tpu/ tools/camera/ tools/gpu/ tools/sensors/ tools/gnss/ .github/workflows/ci.yml
+              git diff --quiet "${GITHUB_EVENT_BEFORE}" HEAD -- kernel/ initramfs/ rootfs/ devices/ packages/ apt/ tools/avb_footer.py tools/tpu/ tools/camera/ tools/gpu/ tools/sensors/ tools/gnss/ .github/workflows/ci.yml
               diff_rc=$?
               set -e
               if [[ "${diff_rc}" -eq 1 ]]; then
@@ -124,7 +138,7 @@ jobs:
                 echo "  (none)"
               fi
               set +e
-              git diff --quiet "${BASE}" HEAD -- kernel/ initramfs/ rootfs/ devices/ packages/ apt/ tools/tpu/ tools/camera/ tools/gpu/ tools/sensors/ tools/gnss/ .github/workflows/ci.yml
+              git diff --quiet "${BASE}" HEAD -- kernel/ initramfs/ rootfs/ devices/ packages/ apt/ tools/avb_footer.py tools/tpu/ tools/camera/ tools/gpu/ tools/sensors/ tools/gnss/ .github/workflows/ci.yml
               diff_rc=$?
               set -e
               if [[ "${diff_rc}" -eq 1 ]]; then
@@ -230,7 +244,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        device: ${{ fromJson(needs.checks.outputs.devices || '["raven"]') }}
+        device: ${{ fromJson(needs.checks.outputs.devices || '["raven","pdx223"]') }}
     env:
       DEBIAN_FRONTEND: noninteractive
       DEVICE: ${{ matrix.device }}
@@ -238,6 +252,7 @@ jobs:
       INPUT_LTO_MODE: ${{ inputs.lto_mode }}
       INPUT_SHELL_MODE: ${{ inputs.shell_mode }}
       MOBY_CHECK_CONFIG_COMMIT: 01573380f945924cd2b4d99330fb233bc5117bb8
+      AOSP_MKBOOTIMG_COMMIT: d2bb0af5ba6d3198a3e99529c97eda1be0b5a093
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -275,21 +290,47 @@ jobs:
         run: |
           set -euo pipefail
 
-          sudo apt-get -o Acquire::Retries=3 update -qq
-          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
-            ca-certificates curl git git-lfs python3 python3-yaml \
-            gcc binutils libc6-dev libssl-dev \
-            lz4 cpio kmod \
+          # shellcheck source=/dev/null
+          source "kernel/VERSIONS.env"
+          # shellcheck source=/dev/null
+          source "devices/${DEVICE}/device.env"
+
+          APT_PKGS=(
+            ca-certificates curl git git-lfs python3 python3-yaml
+            gcc binutils libc6-dev libssl-dev
+            lz4 cpio kmod
             rsync xz-utils zstd bc bison flex perl file unzip
+          )
+          if [[ "${KERNEL_BACKEND:-}" == "mainline" ]]; then
+            APT_PKGS+=(make device-tree-compiler libelf-dev openssl)
+            if [[ "$(uname -m)" != "aarch64" ]]; then
+              APT_PKGS+=(gcc-aarch64-linux-gnu)
+            fi
+          fi
+
+          sudo apt-get -o Acquire::Retries=3 update -qq
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends "${APT_PKGS[@]}"
           sudo rm -rf /var/lib/apt/lists/*
+
+          if [[ "${KERNEL_BACKEND:-}" == "mainline" ]]; then
+            dtc --version
+            fdtget --version
+            fdtoverlay --version
+            if [[ "$(uname -m)" != "aarch64" ]]; then
+              aarch64-linux-gnu-gcc --version | head -n 1
+            else
+              gcc --version | head -n 1
+            fi
+          fi
 
           # Fetch GPG-verified arm64 static BusyBox AND its exact GPLv2 corresponding
           # source package from Ubuntu Ports (noble) using a fully isolated APT config
           # so host /etc/apt/apt.conf.d/* hooks and amd64-only repos are never loaded.
           BB_APT="$(mktemp -d /tmp/bb-apt-XXXXXX)"
           BB_TMP="$(mktemp -d /tmp/bb-dl-XXXXXX)"
+          MK_TMP=""
           BB_SRC_STAGE="${PWD}/out/ci/busybox-source-stage-${DEVICE}"
-          cleanup_bb() { rm -rf "${BB_APT}" "${BB_TMP}"; }
+          cleanup_bb() { rm -rf "${BB_APT}" "${BB_TMP}" "${MK_TMP}"; }
           trap cleanup_bb EXIT
 
           rm -rf "${BB_SRC_STAGE}"
@@ -385,6 +426,35 @@ jobs:
             -o /opt/headless-phone/check-config.sh
           sudo chmod 0755 /opt/headless-phone/check-config.sh
 
+          if [[ "${KERNEL_BACKEND:-}" != "grapheneos-6.1" ]]; then
+            # Ubuntu 24.04's apt mkbootimg package omits gki/generate_gki_certificate.py;
+            # stage pinned AOSP system/tools/mkbootimg where initramfs/build.sh auto-discovers it.
+            MK_TMP="$(mktemp -d /tmp/aosp-mkbootimg-XXXXXX)"
+            mk_ok=0
+            for attempt in 1 2 3; do
+              rm -rf "${MK_TMP}/mkbootimg"
+              git init -q "${MK_TMP}/mkbootimg"
+              if git -C "${MK_TMP}/mkbootimg" -c http.version=HTTP/1.1 fetch --depth 1 \
+                https://android.googlesource.com/platform/system/tools/mkbootimg "${AOSP_MKBOOTIMG_COMMIT}" && \
+                git -C "${MK_TMP}/mkbootimg" checkout -q FETCH_HEAD; then
+                mk_ok=1
+                break
+              fi
+              echo "WARN: AOSP mkbootimg fetch attempt ${attempt}/3 failed; retrying in 5s..." >&2
+              sleep 5
+            done
+            if [[ "${mk_ok}" != "1" ]]; then
+              echo "ERROR: failed to fetch pinned AOSP mkbootimg (${AOSP_MKBOOTIMG_COMMIT})" >&2
+              exit 1
+            fi
+            test "$(git -C "${MK_TMP}/mkbootimg" rev-parse HEAD)" = "${AOSP_MKBOOTIMG_COMMIT}"
+            rm -rf "${MK_TMP}/mkbootimg/.git"
+            sudo rm -rf /opt/headless-phone/mkbootimg
+            sudo mv "${MK_TMP}/mkbootimg" /opt/headless-phone/mkbootimg
+            python3 /opt/headless-phone/mkbootimg/mkbootimg.py --help >/dev/null
+            python3 /opt/headless-phone/mkbootimg/unpack_bootimg.py --help >/dev/null
+          fi
+
       - name: Build kernel, signed modules, DTBs, and DTBO
         run: |
           set -euo pipefail
@@ -405,29 +475,69 @@ jobs:
           BUILD_WORKDIR="${BUILD_WORKDIR}" \
             bash kernel/build.sh "${DEVICE}" 2>&1 | tee "${LOG_DIR}/kernel-build.log"
 
-          echo "=== Disk usage at Kleaf peak ==="
+          # shellcheck source=/dev/null
+          source "kernel/VERSIONS.env"
+          # shellcheck source=/dev/null
+          source "devices/${DEVICE}/device.env"
+          # shellcheck source=/dev/null
+          source "${DEV_OUT}/kernel/build-info.txt"
+
+          echo "=== Disk usage at build peak ==="
           df -h /tmp "${PWD}"
 
           echo "=== Archiving complete patched kernel corresponding source (GPL-2.0-only) ==="
-          # Reclaim Bazel/Kleaf build outputs and prebuilt host compiler toolchains before archiving source.
-          rm -rf \
-            "${BUILD_WORKDIR}/home" \
-            "${BUILD_WORKDIR}/kernel_pixel_6.1/out" \
-            "${BUILD_WORKDIR}/kernel_pixel_6.1/bazel-"* \
-            "${BUILD_WORKDIR}/kernel_pixel_6.1/prebuilts"
+          case "${KERNEL_BACKEND:-grapheneos-6.1}" in
+            grapheneos-6.1)
+              KERNEL_SRC_DIRNAME="kernel_pixel_6.1"
+              # Reclaim Bazel/Kleaf build outputs and prebuilt host compiler toolchains before archiving source.
+              rm -rf \
+                "${BUILD_WORKDIR}/home" \
+                "${BUILD_WORKDIR}/${KERNEL_SRC_DIRNAME}/out" \
+                "${BUILD_WORKDIR}/${KERNEL_SRC_DIRNAME}/bazel-"* \
+                "${BUILD_WORKDIR}/${KERNEL_SRC_DIRNAME}/prebuilts"
+              ;;
+            grapheneos-6.18)
+              KERNEL_SRC_DIRNAME="kernel_pixel_6.18"
+              rm -rf \
+                "${BUILD_WORKDIR}/home" \
+                "${BUILD_WORKDIR}/${KERNEL_SRC_DIRNAME}/out" \
+                "${BUILD_WORKDIR}/${KERNEL_SRC_DIRNAME}/bazel-"* \
+                "${BUILD_WORKDIR}/${KERNEL_SRC_DIRNAME}/prebuilts"
+              ;;
+            mainline)
+              KERNEL_SRC_DIRNAME="kernel_mainline_${DEVICE}"
+              # Reclaim out-of-tree kbuild objects before archiving corresponding source.
+              rm -rf "${BUILD_WORKDIR}/kbuild_${DEVICE}"
+              ;;
+            *)
+              echo "ERROR: unsupported KERNEL_BACKEND='${KERNEL_BACKEND}' for source archiving" >&2
+              exit 1
+              ;;
+          esac
 
-          KERNEL_CFG_META="${BUILD_WORKDIR}/kernel_pixel_6.1/headless-phone-config"
+          test -d "${BUILD_WORKDIR}/${KERNEL_SRC_DIRNAME}"
+          KERNEL_CFG_META="${BUILD_WORKDIR}/${KERNEL_SRC_DIRNAME}/headless-phone-config"
           rm -rf "${KERNEL_CFG_META}" "${KERNEL_SRC_STAGE}"
           mkdir -p "${KERNEL_CFG_META}/patches" "${KERNEL_SRC_STAGE}"
           cp -a "kernel/VERSIONS.env" "kernel/headless.fragment" "${KERNEL_CFG_META}/"
+          cp -a "devices/${DEVICE}/device.env" "${KERNEL_CFG_META}/"
+          if [[ -f "devices/${DEVICE}/kernel.fragment" ]]; then
+            cp -a "devices/${DEVICE}/kernel.fragment" "${KERNEL_CFG_META}/device-kernel.fragment"
+          fi
+          if [[ -n "${DTBO_DTS_FILES:-}" ]]; then
+            mkdir -p "${KERNEL_CFG_META}/dtbo"
+            for dts_rel in ${DTBO_DTS_FILES}; do
+              if [[ -f "${dts_rel}" ]]; then
+                cp -a "${dts_rel}" "${KERNEL_CFG_META}/dtbo/"
+              fi
+            done
+          fi
           cp -a "${DEV_OUT}/kernel/build-info.txt" "${KERNEL_CFG_META}/"
           if [[ ! -s "${DEV_OUT}/kernel/kernel.config" ]]; then
             echo "ERROR: resolved kernel.config missing or empty (required in both custom and baseline builds)" >&2
             exit 1
           fi
           cp -a "${DEV_OUT}/kernel/kernel.config" "${KERNEL_CFG_META}/"
-          # shellcheck source=/dev/null
-          source "${DEV_OUT}/kernel/build-info.txt"
           if [[ -f "${DEV_OUT}/kernel/patches-manifest.tsv" ]]; then
             cp -a "${DEV_OUT}/kernel/patches-manifest.tsv" "${KERNEL_CFG_META}/"
           fi
@@ -443,12 +553,21 @@ jobs:
               kpatch_rels+=("${pf#kernel/patches/}")
             done
           fi
+          dev_patches=()
+          if [[ "${KERNEL_BACKEND:-}" == "mainline" && -d "devices/${DEVICE}/patches" ]]; then
+            for pf in "devices/${DEVICE}/patches"/*.patch; do
+              dev_patches+=("${pf}")
+            done
+          fi
           shopt -u nullglob
           if [[ "${#kpatch_rels[@]}" -gt 0 ]]; then
             (cd kernel/patches && cp -a --parents "${kpatch_rels[@]}" "${KERNEL_CFG_META}/patches/")
           fi
+          if [[ "${#dev_patches[@]}" -gt 0 ]]; then
+            cp -a "${dev_patches[@]}" "${KERNEL_CFG_META}/patches/"
+          fi
 
-          tar --exclude='.git' -cf - -C "${BUILD_WORKDIR}" kernel_pixel_6.1 \
+          tar --exclude='.git' -cf - -C "${BUILD_WORKDIR}" "${KERNEL_SRC_DIRNAME}" \
             | zstd -T0 -o "${KERNEL_SRC_STAGE}/kernel-source-${DEVICE}.tar.zst"
           test -s "${KERNEL_SRC_STAGE}/kernel-source-${DEVICE}.tar.zst"
           ls -lh "${KERNEL_SRC_STAGE}/kernel-source-${DEVICE}.tar.zst"
@@ -471,6 +590,11 @@ jobs:
         run: |
           set -euo pipefail
 
+          # shellcheck source=/dev/null
+          source "kernel/VERSIONS.env"
+          # shellcheck source=/dev/null
+          source "devices/${DEVICE}/device.env"
+
           BUILD_MODE="${INPUT_BUILD_MODE:-custom}"
           KCFG="${PWD}/out/${DEVICE}/kernel/kernel.config"
           KCFG_STATUS="skipped (baseline)"
@@ -481,11 +605,16 @@ jobs:
           fi
 
           if [[ "${BUILD_MODE}" == "custom" ]]; then
-            KCFG_COUNT="$(python3 - "${PWD}/kernel/headless.fragment" "${KCFG}" <<'PY'
+            FRAG_ARGS=("${PWD}/kernel/headless.fragment")
+            if [[ -f "${PWD}/devices/${DEVICE}/kernel.fragment" ]]; then
+              FRAG_ARGS+=("${PWD}/devices/${DEVICE}/kernel.fragment")
+            fi
+            KCFG_COUNT="$(python3 - "${KERNEL_BACKEND:-grapheneos-6.1}" "${KCFG}" "${FRAG_ARGS[@]}" <<'PY'
           import pathlib, re, sys
 
-          frag = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+          backend = sys.argv[1]
           cfg_lines = pathlib.Path(sys.argv[2]).read_text(encoding="utf-8").splitlines()
+          frag_paths = [pathlib.Path(p) for p in sys.argv[3:]]
           actual: dict[str, str] = {}
           for line in cfg_lines:
               m = re.match(r"^(CONFIG_[A-Za-z0-9_]+)=(.*)$", line)
@@ -494,18 +623,30 @@ jobs:
               elif (m := re.match(r"^# (CONFIG_[A-Za-z0-9_]+) is not set$", line)):
                   actual[m.group(1)] = "n"
 
+          expected: dict[str, str] = {}
+          for fp in frag_paths:
+              for raw in fp.read_text(encoding="utf-8").splitlines():
+                  s = raw.strip()
+                  if not s:
+                      continue
+                  if (m := re.match(r"^(CONFIG_[A-Za-z0-9_]+)=(.*)$", s)):
+                      expected[m.group(1)] = m.group(2)
+                  elif (m := re.match(r"^# (CONFIG_[A-Za-z0-9_]+) is not set$", s)):
+                      expected[m.group(1)] = "n"
+
           mismatches = []
           checked = 0
-          for raw in frag.splitlines():
-              s = raw.strip()
-              if not s or s.startswith("#"):
+          for sym, want in expected.items():
+              # Linux 6.4+ removed CONFIG_SECURITY_SELINUX_BOOTPARAM, and mainline arm64
+              # defconfig does not enable SELinux; keep it strict on GKI/Kleaf builds.
+              if (
+                  backend == "mainline"
+                  and sym == "CONFIG_SECURITY_SELINUX_BOOTPARAM"
+                  and actual.get("CONFIG_SECURITY_SELINUX", "n") != "y"
+              ):
                   continue
-              m = re.match(r"^(CONFIG_[A-Za-z0-9_]+)=(.*)$", s)
-              if not m:
-                  continue
-              sym, want = m.group(1), m.group(2)
               checked += 1
-              got = actual.get(sym, "<absent>")
+              got = actual.get(sym, "n" if want == "n" else "<absent>")
               if got != want:
                   mismatches.append(f"{sym}: want={want}, got={got}")
 
@@ -550,6 +691,8 @@ jobs:
           # shellcheck source=/dev/null
           source "kernel/VERSIONS.env"
           # shellcheck source=/dev/null
+          source "devices/${DEVICE}/device.env"
+          # shellcheck source=/dev/null
           source "${DEV_OUT}/kernel/build-info.txt"
           # shellcheck source=/dev/null
           source "${BB_SRC_STAGE}/busybox-meta.env"
@@ -560,6 +703,21 @@ jobs:
           cp -a "${DEV_OUT}/kernel/build-info.txt" "${LOG_DIR}/"
           cp -a "kernel/VERSIONS.env" "${BUNDLE_STAGE}/sources/"
           cp -a "kernel/headless.fragment" "${BUNDLE_STAGE}/sources/"
+          cp -a "devices/${DEVICE}/device.env" "${BUNDLE_STAGE}/sources/"
+          EXTRA_BUNDLE_CFG_LINES=""
+          if [[ -f "devices/${DEVICE}/kernel.fragment" ]]; then
+            cp -a "devices/${DEVICE}/kernel.fragment" "${BUNDLE_STAGE}/sources/device-kernel.fragment"
+            EXTRA_BUNDLE_CFG_LINES+=$'  - sources/device-kernel.fragment (device Kconfig fragment; applied when BUILD_MODE=custom)\n'
+          fi
+          if [[ -n "${DTBO_DTS_FILES:-}" ]]; then
+            mkdir -p "${BUNDLE_STAGE}/sources/dtbo"
+            for dts_rel in ${DTBO_DTS_FILES}; do
+              if [[ -f "${dts_rel}" ]]; then
+                cp -a "${dts_rel}" "${BUNDLE_STAGE}/sources/dtbo/"
+              fi
+            done
+            EXTRA_BUNDLE_CFG_LINES+=$'  - sources/dtbo/ (DTBO overlay .dts sources compiled into dtbo.img)\n'
+          fi
 
           shopt -s nullglob
           patch_rels=()
@@ -573,26 +731,43 @@ jobs:
               patch_rels+=("${pf#kernel/patches/}")
             done
           fi
+          dev_patches=()
+          if [[ "${KERNEL_BACKEND:-}" == "mainline" && -d "devices/${DEVICE}/patches" ]]; then
+            for pf in "devices/${DEVICE}/patches"/*.patch; do
+              dev_patches+=("${pf}")
+            done
+          fi
           shopt -u nullglob
           PATCH_LIST_TEXT=""
           if [[ "${#patch_rels[@]}" -gt 0 ]]; then
             (cd kernel/patches && cp -a --parents "${patch_rels[@]}" "${BUNDLE_STAGE}/sources/patches/")
           fi
+          if [[ "${#dev_patches[@]}" -gt 0 ]]; then
+            cp -a "${dev_patches[@]}" "${BUNDLE_STAGE}/sources/patches/"
+          fi
           if [[ -s "${DEV_OUT}/kernel/patches-manifest.tsv" ]]; then
             while IFS=$'\t' read -r p_name p_target p_status; do
               [[ -z "${p_name}" ]] && continue
-              if [[ "${p_status}" == "applied" ]]; then
+              if [[ "${p_status}" == "applied" || "${p_status}" == "already-applied" ]]; then
                 PATCH_LIST_TEXT+="  - sources/patches/${p_name} (applied to ${p_target})"$'\n'
               else
                 PATCH_LIST_TEXT+="  - sources/patches/${p_name} (not applied; target ${p_target}, BUILD_MODE=${BUILD_MODE})"$'\n'
               fi
             done < "${DEV_OUT}/kernel/patches-manifest.tsv"
-          elif [[ "${#patch_rels[@]}" -gt 0 ]]; then
+          elif [[ "${#patch_rels[@]}" -gt 0 || "${#dev_patches[@]}" -gt 0 ]]; then
             for p_rel in "${patch_rels[@]}"; do
               if [[ "${BUILD_MODE}" == "custom" ]]; then
                 PATCH_LIST_TEXT+="  - sources/patches/${p_rel} (applied)"$'\n'
               else
                 PATCH_LIST_TEXT+="  - sources/patches/${p_rel} (not applied; BUILD_MODE=${BUILD_MODE})"$'\n'
+              fi
+            done
+            for p_dev in "${dev_patches[@]}"; do
+              p_base="$(basename "${p_dev}")"
+              if [[ "${BUILD_MODE}" == "custom" ]]; then
+                PATCH_LIST_TEXT+="  - sources/patches/${p_base} (applied)"$'\n'
+              else
+                PATCH_LIST_TEXT+="  - sources/patches/${p_base} (not applied; BUILD_MODE=${BUILD_MODE})"$'\n'
               fi
             done
           else
@@ -630,47 +805,109 @@ jobs:
           BUNDLE_NAME="headless-phone-boot-${DEVICE}.tar.zst"
           LICENSE_NOTICE_NAME="SOURCES-AND-LICENSES-boot-${DEVICE}.txt"
 
+          case "${KERNEL_BACKEND:-grapheneos-6.1}" in
+            mainline)
+              KERNEL_SRC_DIRNAME="kernel_mainline_${DEVICE}"
+              MAINLINE_REPO="${DEVICE_KERNEL_REPO:-${MAINLINE_KERNEL_REPO:-upstream}}"
+              MAINLINE_REF="${DEVICE_KERNEL_BRANCH:-${MAINLINE_KERNEL_BRANCH:-HEAD}}"
+              MAINLINE_SHA="${KERNEL_SHA:-unknown}"
+              TARGET_LINE="Device / Backend      : ${DEVICE} / mainline (${MAINLINE_DEFCONFIG:-defconfig}, kernel ${KERNEL_RELEASE:-unknown})"
+              MODE_LINE="Build mode            : ${BUILD_MODE} (initramfs shell=${SHELL_MODE})"
+              KERNEL_LICENSE_BULLET="- Linux kernel image (${KERNEL_IMAGE:-Image} inside boot.img), device trees (dtbo.img and
+            DTBs in vendor_boot.img), and kernel modules (modules-*.tar.zst) are distributed
+            under the GNU General Public License, version 2 only (GPL-2.0-only)."
+              PATCHES_LICENSE_BULLET="- Kernel patches under devices/${DEVICE}/patches/ (and kernel/patches/) are
+            licensed under GPL-2.0-only to match the Linux kernel."
+              KERNEL_SRC_DESC="Complete patched mainline Linux kernel source archive
+          (excluding VCS metadata and out-of-tree kbuild outputs):"
+              EMBEDDED_CFG_DESC="${KERNEL_SRC_DIRNAME}/headless-phone-config/ (kernel.config, build-info.txt, VERSIONS.env, device.env, headless.fragment, device-kernel.fragment, dtbo/, patches/)"
+              UPSTREAM_REPOS_TEXT="  linux mainline   : ${MAINLINE_REPO} (ref ${MAINLINE_REF}, SHA ${MAINLINE_SHA})"
+              SUMMARY_MODE_ROW="| Mode / Backend / Shell | \`${BUILD_MODE}\` / \`${KERNEL_BACKEND}\` / \`shell=${SHELL_MODE}\` |"
+              SUMMARY_SOURCE_ROW="| Kernel source | \`linux@${MAINLINE_REF}\` (\`${MAINLINE_SHA:0:12}\`, release \`${KERNEL_RELEASE:-unknown}\`) |"
+              SUMMARY_TARGET_ROW="| Defconfig | \`${MAINLINE_DEFCONFIG:-defconfig}\` |"
+              SUMMARY_MODULES_ROW="| Kernel modules | \`${MODULE_COUNT}\` (stripped via kbuild \`INSTALL_MOD_STRIP=1\`) |"
+              SUMMARY_SCRATCH_ROW="| Peak kbuild scratch | \`${SCRATCH_MIB:-0} MiB\` |"
+              ;;
+            grapheneos-6.18)
+              KERNEL_SRC_DIRNAME="kernel_pixel_6.18"
+              TARGET_LINE="Device / Kleaf target : ${DEVICE} / ${KLEAF_TARGET}"
+              MODE_LINE="Build mode / LTO      : ${BUILD_MODE} / ${LTO_MODE} (initramfs shell=${SHELL_MODE})"
+              KERNEL_LICENSE_BULLET="- Linux kernel image (${KERNEL_IMAGE:-Image.lz4} inside boot.img), device trees (dtbo.img and
+            DTBs in vendor_boot.img), and kernel modules (modules-*.tar.zst and first-stage
+            .ko modules in vendor_boot.img) are distributed under the GNU General Public
+            License, version 2 only (GPL-2.0-only)."
+              PATCHES_LICENSE_BULLET="- Kernel patches under kernel/patches/ are licensed under GPL-2.0-only to match
+            the Linux kernel."
+              KERNEL_SRC_DESC="Complete patched kernel + out-of-tree module + Kleaf build source archive
+          (excluding VCS metadata, build outputs, and prebuilt host compiler toolchains):"
+              EMBEDDED_CFG_DESC="${KERNEL_SRC_DIRNAME}/headless-phone-config/ (kernel.config, build-info.txt, VERSIONS.env, headless.fragment, patches/)"
+              UPSTREAM_REPOS_TEXT="  kernel_pixel_6.18: ${GRAPHENEOS_KERNEL_6_18_REPO:-upstream} (branch ${GRAPHENEOS_KERNEL_6_18_BRANCH:-HEAD}, SHA ${KERNEL_PIXEL_SHA:-unknown})
+            common           : (SHA ${KERNEL_COMMON_SHA:-unknown})"
+              SUMMARY_MODE_ROW="| Mode / LTO / Shell | \`${BUILD_MODE}\` / \`${LTO_MODE}\` / \`shell=${SHELL_MODE}\` |"
+              SUMMARY_SOURCE_ROW="| Kernel source | \`kernel_pixel_6.18@${KERNEL_PIXEL_SHA:0:12}\` + \`common@${KERNEL_COMMON_SHA:0:12}\` |"
+              SUMMARY_TARGET_ROW="| Kleaf target | \`${KLEAF_TARGET}\` |"
+              SUMMARY_MODULES_ROW="| Signed modules | \`${MODULE_COUNT}\` (signature verified on every \`.ko\`) |"
+              SUMMARY_SCRATCH_ROW="| Peak Kleaf scratch | \`${SCRATCH_MIB:-0} MiB\` |"
+              ;;
+            *)
+              KERNEL_SRC_DIRNAME="kernel_pixel_6.1"
+              TARGET_LINE="Device / Kleaf target : ${DEVICE} / ${KLEAF_TARGET}"
+              MODE_LINE="Build mode / LTO      : ${BUILD_MODE} / ${LTO_MODE} (initramfs shell=${SHELL_MODE})"
+              KERNEL_LICENSE_BULLET="- Linux kernel image (Image.lz4 inside boot.img), device trees (dtbo.img and
+            DTBs in vendor_boot.img), and kernel modules (modules-*.tar.zst and first-stage
+            .ko modules in vendor_boot.img) are distributed under the GNU General Public
+            License, version 2 only (GPL-2.0-only)."
+              PATCHES_LICENSE_BULLET="- Kernel patches under kernel/patches/ are licensed under GPL-2.0-only to match
+            the Linux kernel."
+              KERNEL_SRC_DESC="Complete patched kernel + out-of-tree module + Kleaf build source archive
+          (excluding VCS metadata, build outputs, and prebuilt host compiler toolchains):"
+              EMBEDDED_CFG_DESC="kernel_pixel_6.1/headless-phone-config/ (kernel.config, build-info.txt, VERSIONS.env, headless.fragment, patches/)"
+              UPSTREAM_REPOS_TEXT="  kernel_pixel_6.1 : ${GRAPHENEOS_KERNEL_6_1_REPO} (branch ${GRAPHENEOS_KERNEL_6_1_BRANCH}, SHA ${KERNEL_PIXEL_SHA})
+            common/ack       : https://github.com/GrapheneOS/kernel_common-6.1 (SHA ${KERNEL_COMMON_SHA})"
+              SUMMARY_MODE_ROW="| Mode / LTO / Shell | \`${BUILD_MODE}\` / \`${LTO_MODE}\` / \`shell=${SHELL_MODE}\` |"
+              SUMMARY_SOURCE_ROW="| Kernel source | \`kernel_pixel_6.1@${KERNEL_PIXEL_SHA:0:12}\` + \`kernel_common-6.1@${KERNEL_COMMON_SHA:0:12}\` |"
+              SUMMARY_TARGET_ROW="| Kleaf target | \`${KLEAF_TARGET}\` |"
+              SUMMARY_MODULES_ROW="| Signed modules | \`${MODULE_COUNT}\` (signature verified on every \`.ko\`) |"
+              SUMMARY_SCRATCH_ROW="| Peak Kleaf scratch | \`${SCRATCH_MIB:-0} MiB\` |"
+              ;;
+          esac
+
           cat > "${BUNDLE_STAGE}/SOURCES-AND-LICENSES.txt" <<EOF
           headless-phone Boot Bundle — Corresponding Source & License Notice
           ==================================================================
 
-          Device / Kleaf target : ${DEVICE} / ${KLEAF_TARGET}
-          Build mode / LTO      : ${BUILD_MODE} / ${LTO_MODE} (initramfs shell=${SHELL_MODE})
+          ${TARGET_LINE}
+          ${MODE_LINE}
           headless-phone repo   : ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}
           headless-phone commit : ${GITHUB_SHA}
 
           License Summary
           ---------------
-          - Linux kernel image (Image.lz4 inside boot.img), device trees (dtbo.img and
-            DTBs in vendor_boot.img), and kernel modules (modules-*.tar.zst and first-stage
-            .ko modules in vendor_boot.img) are distributed under the GNU General Public
-            License, version 2 only (GPL-2.0-only).
+          ${KERNEL_LICENSE_BULLET}
           - The statically linked BusyBox binary embedded in the initramfs is distributed
             under the GNU General Public License, version 2 (GPL-2.0-only / GPL-2.0).
           - Original headless-phone build scripts, initramfs/init, host tools, and
             documentation are licensed under the GNU Affero General Public License,
             version 3 only (AGPL-3.0-only; see LICENSE in repository).
-          - Kernel patches under kernel/patches/ are licensed under GPL-2.0-only to match
-            the Linux kernel.
+          ${PATCHES_LICENSE_BULLET}
 
           1. Linux Kernel Corresponding Source (GPL-2.0-only, §3(a))
           ----------------------------------------------------------
-          Complete patched kernel + out-of-tree module + Kleaf build source archive
-          (excluding VCS metadata, build outputs, and prebuilt host compiler toolchains):
+          ${KERNEL_SRC_DESC}
             Source archive   : ${KERNEL_SRC_ARCHIVE} (uploaded alongside ${BUNDLE_NAME} in CI artifacts and attached to GitHub Releases)
             Archive SHA-256  : ${KERNEL_SRC_ARCHIVE_SHA256}
-            Embedded config  : kernel_pixel_6.1/headless-phone-config/ (kernel.config, build-info.txt, VERSIONS.env, headless.fragment, patches/)
+            Embedded config  : ${EMBEDDED_CFG_DESC}
 
           Upstream base repositories:
-            kernel_pixel_6.1 : ${GRAPHENEOS_KERNEL_6_1_REPO} (branch ${GRAPHENEOS_KERNEL_6_1_BRANCH}, SHA ${KERNEL_PIXEL_SHA})
-            common/ack       : https://github.com/GrapheneOS/kernel_common-6.1 (SHA ${KERNEL_COMMON_SHA})
+          ${UPSTREAM_REPOS_TEXT}
 
           Configuration & modifications also copied inside ${BUNDLE_NAME}:
             - kernel.config (resolved Kconfig used for this build)
             - build-info.txt (exact build provenance)
             - sources/VERSIONS.env (pinned upstream revisions)
+            - sources/device.env (target device profile)
             - sources/headless.fragment (Kconfig fragment; applied when BUILD_MODE=custom)
-          Kernel patches included under sources/patches/:
+          ${EXTRA_BUNDLE_CFG_LINES}Kernel patches included under sources/patches/:
           ${PATCH_LIST_TEXT}
           2. BusyBox Corresponding Source (GPL-2.0, §3(a))
           ------------------------------------------------
@@ -712,29 +949,29 @@ jobs:
           cat "${ARTIFACT_DIR}/SHA256SUMS.txt"
 
           BOOT_SZ="$(stat -c%s "${DEV_OUT}/boot/boot.img")"
-          VBOOT_SZ="$(stat -c%s "${DEV_OUT}/boot/vendor_boot.img")"
-          DTBO_SZ="$(stat -c%s "${DEV_OUT}/boot/dtbo.img")"
+          BOOT_IMAGES_DESC="\`boot.img\` ${BOOT_SZ} B"
+          for opt_img in init_boot.img vendor_boot.img vendor_kernel_boot.img dtbo.img; do
+            if [[ -f "${DEV_OUT}/boot/${opt_img}" ]]; then
+              OPT_SZ="$(stat -c%s "${DEV_OUT}/boot/${opt_img}")"
+              BOOT_IMAGES_DESC+=", \`${opt_img}\` ${OPT_SZ} B"
+            fi
+          done
           BUNDLE_SZ="$(stat -c%s "${ARTIFACT_DIR}/${BUNDLE_NAME}")"
           KERNEL_SRC_SZ="$(stat -c%s "${ARTIFACT_DIR}/${KERNEL_SRC_ARCHIVE}")"
           BB_SRC_SZ="$(stat -c%s "${ARTIFACT_DIR}/${BB_SRC_ARCHIVE}")"
-          INIT_BOOT_LINE=""
-          if [[ -f "${DEV_OUT}/boot/init_boot.img" ]]; then
-            INIT_BOOT_SZ="$(stat -c%s "${DEV_OUT}/boot/init_boot.img")"
-            INIT_BOOT_LINE=", \`init_boot.img\` ${INIT_BOOT_SZ} B"
-          fi
 
           cat >> "${GITHUB_STEP_SUMMARY}" <<EOF
           ### Kernel & Boot Bundle (\`${DEVICE}\`)
 
           | Field | Value |
           |---|---|
-          | Mode / LTO / Shell | \`${BUILD_MODE}\` / \`${LTO_MODE}\` / \`shell=${SHELL_MODE}\` |
-          | Kernel source | \`kernel_pixel_6.1@${KERNEL_PIXEL_SHA:0:12}\` + \`kernel_common-6.1@${KERNEL_COMMON_SHA:0:12}\` |
-          | Kleaf target | \`${KLEAF_TARGET}\` |
-          | Signed modules | \`${MODULE_COUNT}\` (signature verified on every \`.ko\`) |
-          | Peak Kleaf scratch | \`${SCRATCH_MIB:-0} MiB\` |
+          ${SUMMARY_MODE_ROW}
+          ${SUMMARY_SOURCE_ROW}
+          ${SUMMARY_TARGET_ROW}
+          ${SUMMARY_MODULES_ROW}
+          ${SUMMARY_SCRATCH_ROW}
           | Kconfig audit | ${KCFG_STATUS} |
-          | Boot images | \`boot.img\` ${BOOT_SZ} B${INIT_BOOT_LINE}, \`vendor_boot.img\` ${VBOOT_SZ} B, \`dtbo.img\` ${DTBO_SZ} B |
+          | Boot images | ${BOOT_IMAGES_DESC} |
           | Bundle archive | \`${BUNDLE_NAME}\` (${BUNDLE_SZ} bytes) |
           | Kernel source archive | \`${KERNEL_SRC_ARCHIVE}\` (${KERNEL_SRC_SZ} bytes) |
           | BusyBox source archive | \`${BB_SRC_ARCHIVE}\` (\`${BUSYBOX_BINARY_VERSION}\`, ${BB_SRC_SZ} bytes) |
@@ -767,7 +1004,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        device: ${{ fromJson(needs.checks.outputs.devices || '["raven"]') }}
+        device: ${{ fromJson(needs.checks.outputs.devices || '["raven","pdx223"]') }}
     env:
       DEBIAN_FRONTEND: noninteractive
       DEVICE: ${{ matrix.device }}
@@ -875,6 +1112,23 @@ jobs:
         run: |
           set -euo pipefail
 
+          # shellcheck source=/dev/null
+          source "kernel/VERSIONS.env"
+          # shellcheck source=/dev/null
+          source "packages/btop/VERSIONS.env"
+          # shellcheck source=/dev/null
+          source "devices/${DEVICE}/device.env"
+
+          DEFAULT_GS101_RUNTIME="0"
+          if [[ "${DEVICE_SOC:-}" == "gs101" ]]; then
+            DEFAULT_GS101_RUNTIME="1"
+          fi
+          BUILD_TPU_RUNTIME="${BUILD_TPU_RUNTIME:-${DEFAULT_GS101_RUNTIME}}"
+          BUILD_CAMERA_RUNTIME="${BUILD_CAMERA_RUNTIME:-${DEFAULT_GS101_RUNTIME}}"
+          BUILD_GPU_RUNTIME="${BUILD_GPU_RUNTIME:-${DEFAULT_GS101_RUNTIME}}"
+          BUILD_SENSORS_RUNTIME="${BUILD_SENSORS_RUNTIME:-${DEFAULT_GS101_RUNTIME}}"
+          BUILD_GNSS_RUNTIME="${BUILD_GNSS_RUNTIME:-${DEFAULT_GS101_RUNTIME}}"
+
           RAW_IMG="out/${DEVICE}/rootfs/rootfs-${DEVICE}.ext4"
           SPARSE_IMG="out/${DEVICE}/rootfs/userdata-${DEVICE}.simg"
           SYS_BUNDLE="out/${DEVICE}/rootfs/headless-phone-system-${DEVICE}.tar.zst"
@@ -918,48 +1172,70 @@ jobs:
           grep -Fqx 'vm.max_map_count = 1048576' <<<"${SYSCTL_CFG}"
 
           echo "--- Checking hardware acceleration, radio, sensor, and compute tools ---"
-          for tool_path in \
-            /usr/local/bin/audio-ctl \
-            /usr/local/bin/bt-ctl \
-            /usr/local/bin/camera-ctl \
-            /usr/local/bin/flashlight \
-            /usr/local/bin/gnss-ctl \
-            /usr/local/bin/gpu-ctl \
-            /usr/local/bin/haptics-ctl \
-            /usr/local/bin/hw-buttons \
-            /usr/local/bin/hw-jpeg \
-            /usr/local/bin/hw-status \
-            /usr/local/bin/mfc-decode \
-            /usr/local/bin/mfc-encode \
-            /usr/local/bin/nfc-ctl \
-            /usr/local/bin/sensors-ctl \
-            /usr/local/bin/tof-range \
-            /usr/local/bin/tpu-ctl \
-            /usr/local/bin/uwb-ctl \
-            /usr/local/bin/wireless-power \
-            /usr/local/sbin/apt-repo-sync \
-            /usr/local/sbin/brownout-guard \
-            /usr/local/sbin/charge-limit \
-            /usr/local/sbin/cloud-init-lite \
-            /usr/local/sbin/display-off \
-            /usr/local/sbin/firstboot-setup \
-            /usr/local/sbin/mark-boot-ok \
-            /usr/local/sbin/mount-vendor \
-            /usr/local/sbin/os-upgrade \
-            /usr/local/sbin/power-metrics \
-            /usr/local/sbin/usb-role \
-            /usr/local/lib/headless-camera/headless-camera-worker \
-            /usr/local/lib/headless-camera/shim/usf_spectral_api.so \
-            /usr/local/lib/headless-camera/shim/libheadless_catpipe_shim.so \
-            /usr/local/lib/headless-tpu/headless-tpu-worker \
-            /usr/local/lib/headless-tpu/shim/libedgetpu_client.google.so \
-            /usr/local/lib/headless-tpu/shim/libmetrics_logger.so \
-            /usr/local/lib/headless-tpu/shim/liblog.so \
-            /usr/local/lib/headless-gpu/headless-gpu-worker \
-            /usr/local/lib/headless-sensors/headless-sensors-worker \
-            /usr/local/lib/headless-sensors/shim/libheadless_nobinder.so \
-            /usr/local/lib/headless-gnss/shim/libheadless_gnss_stubs.so \
-            /usr/local/lib/headless-gnss/shim/libcom.android.tethering.connectivity_native.so; do
+          tool_paths=(
+            /usr/local/bin/audio-ctl
+            /usr/local/bin/bt-ctl
+            /usr/local/bin/camera-ctl
+            /usr/local/bin/flashlight
+            /usr/local/bin/gnss-ctl
+            /usr/local/bin/gpu-ctl
+            /usr/local/bin/haptics-ctl
+            /usr/local/bin/hw-buttons
+            /usr/local/bin/hw-jpeg
+            /usr/local/bin/hw-status
+            /usr/local/bin/mfc-decode
+            /usr/local/bin/mfc-encode
+            /usr/local/bin/nfc-ctl
+            /usr/local/bin/sensors-ctl
+            /usr/local/bin/tof-range
+            /usr/local/bin/tpu-ctl
+            /usr/local/bin/uwb-ctl
+            /usr/local/bin/wireless-power
+            /usr/local/sbin/apt-repo-sync
+            /usr/local/sbin/brownout-guard
+            /usr/local/sbin/charge-limit
+            /usr/local/sbin/cloud-init-lite
+            /usr/local/sbin/display-off
+            /usr/local/sbin/firstboot-setup
+            /usr/local/sbin/mark-boot-ok
+            /usr/local/sbin/mount-vendor
+            /usr/local/sbin/os-upgrade
+            /usr/local/sbin/power-metrics
+            /usr/local/sbin/usb-role
+          )
+          if [[ "${BUILD_CAMERA_RUNTIME}" == "1" ]]; then
+            tool_paths+=(
+              /usr/local/lib/headless-camera/headless-camera-worker
+              /usr/local/lib/headless-camera/shim/usf_spectral_api.so
+              /usr/local/lib/headless-camera/shim/libheadless_catpipe_shim.so
+            )
+          fi
+          if [[ "${BUILD_TPU_RUNTIME}" == "1" ]]; then
+            tool_paths+=(
+              /usr/local/lib/headless-tpu/headless-tpu-worker
+              /usr/local/lib/headless-tpu/shim/libedgetpu_client.google.so
+              /usr/local/lib/headless-tpu/shim/libmetrics_logger.so
+              /usr/local/lib/headless-tpu/shim/liblog.so
+            )
+          fi
+          if [[ "${BUILD_GPU_RUNTIME}" == "1" ]]; then
+            tool_paths+=(
+              /usr/local/lib/headless-gpu/headless-gpu-worker
+            )
+          fi
+          if [[ "${BUILD_SENSORS_RUNTIME}" == "1" ]]; then
+            tool_paths+=(
+              /usr/local/lib/headless-sensors/headless-sensors-worker
+              /usr/local/lib/headless-sensors/shim/libheadless_nobinder.so
+            )
+          fi
+          if [[ "${BUILD_GNSS_RUNTIME}" == "1" ]]; then
+            tool_paths+=(
+              /usr/local/lib/headless-gnss/shim/libheadless_gnss_stubs.so
+              /usr/local/lib/headless-gnss/shim/libcom.android.tethering.connectivity_native.so
+            )
+          fi
+          for tool_path in "${tool_paths[@]}"; do
             TOOL_STAT="$(debugfs -R "stat ${tool_path}" "${RAW_IMG}")"
             echo "${tool_path}: $(grep -E 'Type:|Mode:' <<<"${TOOL_STAT}" | tr '\n' ' ')"
             grep -Eq 'Type:[[:space:]]+regular' <<<"${TOOL_STAT}"
@@ -998,6 +1274,17 @@ jobs:
           done
           ZSTD_STAT="$(debugfs -R 'stat /usr/bin/zstd' "${RAW_IMG}")"
           grep -Eq 'Type:[[:space:]]+regular' <<<"${ZSTD_STAT}"
+
+          if [[ -n "${DISABLE_SERVICES:-}" ]]; then
+            echo "--- Checking profile-disabled services (${DISABLE_SERVICES}) ---"
+            for dsvc in ${DISABLE_SERVICES}; do
+              if debugfs -R "stat /etc/systemd/system/multi-user.target.wants/${dsvc}" "${RAW_IMG}" 2>&1 | grep -Eq 'Type:[[:space:]]+(symlink|regular)'; then
+                echo "ERROR: disabled service ${dsvc} is still enabled in multi-user.target.wants" >&2
+                exit 1
+              fi
+              echo "  disabled OK: ${dsvc}"
+            done
+          fi
 
           echo "--- Checking Pixel-aware btop binary and headless-phone APT repo config ---"
           BTOP_STAT="$(debugfs -R 'stat /usr/bin/btop' "${RAW_IMG}")"
@@ -1071,12 +1358,6 @@ jobs:
             grep -Fq 'Signed-By: /etc/apt/keyrings/docker.asc' <<<"${DOCKER_SRC}"
           fi
 
-          # shellcheck source=/dev/null
-          source "kernel/VERSIONS.env"
-          # shellcheck source=/dev/null
-          source "packages/btop/VERSIONS.env"
-          # shellcheck source=/dev/null
-          source "devices/${DEVICE}/device.env"
           if [[ -n "${VENDOR_BLACKLIST_MODULES:-}" || -n "${VENDOR_MODPROBE_OPTIONS:-}" ]]; then
             echo "--- Checking /etc/modprobe.d/90-headless-vendor-fw.conf ---"
             MODPROBE_CFG="$(debugfs -R 'cat /etc/modprobe.d/90-headless-vendor-fw.conf' "${RAW_IMG}")"
@@ -1087,6 +1368,12 @@ jobs:
             if [[ -n "${VENDOR_MODPROBE_OPTIONS:-}" ]]; then
               grep -Fq "${VENDOR_MODPROBE_OPTIONS}" <<<"${MODPROBE_CFG}"
             fi
+          fi
+          if [[ -n "${QCOM_FIRMWARE_SUBDIR:-}" ]]; then
+            echo "--- Checking /etc/headless-phone/vendor.conf (QCOM_FIRMWARE_SUBDIR) ---"
+            VENDOR_CFG="$(debugfs -R 'cat /etc/headless-phone/vendor.conf' "${RAW_IMG}")"
+            echo "${VENDOR_CFG}"
+            grep -Fqx "QCOM_FIRMWARE_SUBDIR=${QCOM_FIRMWARE_SUBDIR}" <<<"${VENDOR_CFG}"
           fi
 
           echo "All rootfs verification checks passed."
@@ -1108,6 +1395,8 @@ jobs:
           source "kernel/VERSIONS.env"
           # shellcheck source=/dev/null
           source "packages/btop/VERSIONS.env"
+          # shellcheck source=/dev/null
+          source "devices/${DEVICE}/device.env"
 
           TMP_DPKG="$(mktemp -d /tmp/rootfs-dpkg-XXXXXX)"
           trap 'rm -rf "${TMP_DPKG}"' EXIT
@@ -1292,6 +1581,27 @@ jobs:
             DOCKER_VERSIONS_SECTION="Docker CE: not installed in this image (INSTALL_DOCKER=0)."
           fi
 
+          NONFREE_FW_PKGS="$(awk -F'\t' '$4 ~ /non-free/ {out = (out ? out ", " : "") $1} END {print out}' "${TMP_DPKG}/manifest.tsv")"
+          NONFREE_FW_PKGS="${NONFREE_FW_PKGS:-firmware-realtek}"
+          if [[ "${KERNEL_BACKEND:-grapheneos-6.1}" == "mainline" ]]; then
+            ROOTFS_KMOD_DESC="Linux kernel modules (/lib/modules/*, GPL-2.0-only)"
+            ROOTFS_OVERLAY_DESC="Original headless-phone overlay scripts, systemd units, and configs are licensed
+            under the GNU Affero General Public License, version 3 only (AGPL-3.0-only; see
+            LICENSE in the headless-phone repository)."
+            ROOTFS_PROPRIETARY_DESC="No proprietary Android, Qualcomm, or Sony partition blobs are redistributed in
+            this image; stock /vendor, modem, and bluetooth firmware files are read at runtime
+            from the device's own read-only partitions."
+          else
+            ROOTFS_KMOD_DESC="Signed Linux kernel modules (/lib/modules/*, GPL-2.0-only)"
+            ROOTFS_OVERLAY_DESC="Original headless-phone overlay scripts, systemd units, configs, and the pure-C
+            Edge TPU runtime shims/worker under /usr/local/lib/headless-tpu/ (compiled from
+            tools/tpu/ in this repository) are licensed under the GNU Affero General Public
+            License, version 3 only (AGPL-3.0-only; see LICENSE in the headless-phone repository)."
+            ROOTFS_PROPRIETARY_DESC="No proprietary Android /vendor or super binaries are redistributed in this image;
+            stock /vendor and bionic runtime files are read at runtime from the device's own
+            read-only super partition."
+          fi
+
           {
             cat <<EOF
           headless-phone Debian Rootfs — Corresponding Source & License Notice
@@ -1314,19 +1624,14 @@ jobs:
             .orig.tar.*, and .debian.tar.*) for every installed Debian main package and
             every Built-Using static dependency is provided alongside in
             ${ROOTFS_SRC_ARCHIVE}.
-          - Debian non-free-firmware (firmware-realtek) consists of redistributable device
-            firmware binaries (not copyleft); its license notice is present inside the
-            image under /usr/share/doc/firmware-realtek/copyright.
-          - Signed Linux kernel modules (/lib/modules/*, GPL-2.0-only) match the companion
+          - Debian non-free-firmware (${NONFREE_FW_PKGS}) consists of redistributable device
+            firmware binaries (not copyleft); per-package license notices are present inside
+            the image under /usr/share/doc/*/copyright.
+          - ${ROOTFS_KMOD_DESC} match the companion
             boot-bundle-${DEVICE} artifact; complete patched kernel and module source is
             provided in kernel-source-${DEVICE}.tar.zst (see SOURCES-AND-LICENSES-boot-${DEVICE}.txt).
-          - Original headless-phone overlay scripts, systemd units, configs, and the pure-C
-            Edge TPU runtime shims/worker under /usr/local/lib/headless-tpu/ (compiled from
-            tools/tpu/ in this repository) are licensed under the GNU Affero General Public
-            License, version 3 only (AGPL-3.0-only; see LICENSE in the headless-phone repository).
-          - No proprietary Android /vendor or super binaries are redistributed in this image;
-            stock /vendor and bionic runtime files are read at runtime from the device's own
-            read-only super partition.
+          - ${ROOTFS_OVERLAY_DESC}
+          - ${ROOTFS_PROPRIETARY_DESC}
 
           1. Debian ${DEBIAN_SUITE} Corresponding Source Archive (GPLv2 §3(a) / GPLv3 §6(d))
           ----------------------------------------------------------------------------------

@@ -58,6 +58,8 @@ HAS_DTBO="${HAS_DTBO:-1}"
 RAMDISK_COMPRESSION="${RAMDISK_COMPRESSION:-lz4}"
 BOOT_PAGESIZE="${BOOT_PAGESIZE:-4096}"
 VENDOR_BOOT_PAGESIZE="${VENDOR_BOOT_PAGESIZE:-2048}"
+AVB_HASH_FOOTER="${AVB_HASH_FOOTER:-0}"
+VENDOR_BOOT_SINGLE_PLATFORM_RAMDISK="${VENDOR_BOOT_SINGLE_PLATFORM_RAMDISK:-0}"
 
 # Strict profile geometry validation before building any images.
 if [[ -z "${BOOT_PARTITION_SIZE:-}" ]]; then
@@ -283,13 +285,14 @@ fi
 
 if [[ -f "${BOOT_MOD_LIST}" ]]; then
   # Resolve transitive module dependency closure strictly; fail on any missing required entry.
-  python3 - "${BOOT_MOD_LIST}" "${ALL_MOD_DIR}" "${VEN_MOD_DIR}" "${VEN}/lib/modules/modules.boot" <<'PY'
+  python3 - "${BOOT_MOD_LIST}" "${ALL_MOD_DIR}" "${VEN_MOD_DIR}" "${VEN}/lib/modules/modules.boot" "${VENDOR_BOOT_SINGLE_PLATFORM_RAMDISK}" <<'PY'
 import pathlib, shutil, sys
 
 boot_list_path = pathlib.Path(sys.argv[1])
 all_mod_dir = pathlib.Path(sys.argv[2])
 ven_mod_dir = pathlib.Path(sys.argv[3])
 out_boot_list = pathlib.Path(sys.argv[4])
+single_plat_rd = sys.argv[5] == "1"
 
 # Index all .ko files in all_mod_dir (supports both flat Kleaf and nested kbuild trees).
 ko_by_name: dict[str, pathlib.Path] = {}
@@ -325,7 +328,10 @@ if missing_req:
     sys.exit(1)
 
 optional_extras = ["r8152.ko", "r8153_ecm.ko", "cdc_ncm.ko", "cdc_ether.ko", "cdc-acm.ko"]
-seed = list(requested) + [m for m in optional_extras if m in ko_by_name]
+if single_plat_rd and not requested:
+    seed = []
+else:
+    seed = list(requested) + [m for m in optional_extras if m in ko_by_name]
 
 closure: list[str] = []
 seen: set[str] = set()
@@ -399,8 +405,8 @@ chmod 0755 "${VEN}" "${VEN}/lib" "${VEN}/lib/modules" "${VEN_MOD_DIR}"
 #    (for Header v2, also merges boot modules directly into the single ramdisk)
 # ---------------------------------------------------------------------------
 GEN="${STAGE_DIR}/generic"
-mkdir -p "${GEN}/bin" "${GEN}/sbin" "${GEN}/proc" "${GEN}/sys" "${GEN}/dev" "${GEN}/run" "${GEN}/mnt/root"
-chmod 0755 "${GEN}" "${GEN}/bin" "${GEN}/sbin" "${GEN}/proc" "${GEN}/sys" "${GEN}/dev" "${GEN}/run" "${GEN}/mnt" "${GEN}/mnt/root"
+mkdir -p "${GEN}/bin" "${GEN}/sbin" "${GEN}/etc" "${GEN}/proc" "${GEN}/sys" "${GEN}/dev" "${GEN}/run" "${GEN}/mnt/root"
+chmod 0755 "${GEN}" "${GEN}/bin" "${GEN}/sbin" "${GEN}/etc" "${GEN}/proc" "${GEN}/sys" "${GEN}/dev" "${GEN}/run" "${GEN}/mnt" "${GEN}/mnt/root"
 cp "${BUSYBOX_ARM64}" "${GEN}/bin/busybox"
 chmod 0755 "${GEN}/bin/busybox"
 
@@ -421,6 +427,11 @@ done
 
 cp "${REPO_ROOT}/initramfs/init" "${GEN}/init"
 chmod 0755 "${GEN}/init"
+
+# Stamp kernel release inside generic ramdisk so os-upgrade / headless_bootimg can
+# identify module_kvers even for zero-module boot images (all boot header versions v2/v3/v4).
+printf '%s\n' "${KVER}" > "${GEN}/etc/headless-kver"
+chmod 0644 "${GEN}/etc/headless-kver"
 
 if [[ "${BOOT_HEADER_VERSION}" -lt 3 ]]; then
   # Header v2 has a single ramdisk in boot.img: merge boot modules directly into GEN.
@@ -610,11 +621,15 @@ PY
         )
       fi
       if [[ "${mode}" == "full" || "${mode}" == "dlkm_only" ]]; then
-        vargs+=(
-          --ramdisk_type dlkm
-          --ramdisk_name "dlkm"
-          --vendor_ramdisk_fragment "${STAGE_DIR}/vendor_dlkm_ramdisk.cpio.${RD_EXT}"
-        )
+        if [[ "${mode}" == "full" && "${VENDOR_BOOT_SINGLE_PLATFORM_RAMDISK}" == "1" && "${VEN_KO_COUNT}" -eq 0 ]]; then
+          echo "  vendor_boot ramdisk  : single platform fragment (0 boot modules)"
+        else
+          vargs+=(
+            --ramdisk_type dlkm
+            --ramdisk_name "dlkm"
+            --vendor_ramdisk_fragment "${STAGE_DIR}/vendor_dlkm_ramdisk.cpio.${RD_EXT}"
+          )
+        fi
       fi
     else
       vargs+=(--vendor_ramdisk "${STAGE_DIR}/vendor_dlkm_ramdisk.cpio.${RD_EXT}")
@@ -660,6 +675,49 @@ if [[ -n "${UNPACK_BOOTIMG:-}" && -f "${UNPACK_BOOTIMG}" ]]; then
   cat "${BOOT_OUT}/bootimg-headers.txt"
 fi
 
+if [[ "${AVB_HASH_FOOTER}" == "1" ]]; then
+  AVB_TOOL="${REPO_ROOT}/tools/avb_footer.py"
+  if [[ ! -f "${AVB_TOOL}" ]]; then
+    echo "ERROR: AVB_HASH_FOOTER=1 requires ${AVB_TOOL}" >&2
+    exit 1
+  fi
+  echo "=== Appending AVB v1.0 SHA-256 hash footers ==="
+  AVB_PATCH_DATE="${OS_PATCH_LEVEL}"
+  if [[ "${AVB_PATCH_DATE}" =~ ^[0-9]{4}-[0-9]{2}$ ]]; then
+    AVB_PATCH_DATE="${AVB_PATCH_DATE}-01"
+  fi
+  python3 "${AVB_TOOL}" add-hash-footer \
+    --image "${BOOT_OUT}/boot.img" \
+    --partition-name boot \
+    --partition-size "${BOOT_PARTITION_SIZE}" \
+    --prop "com.android.build.boot.os_version:${OS_VERSION%%.*}" \
+    --prop "com.android.build.boot.security_patch:${AVB_PATCH_DATE}"
+  if [[ -f "${BOOT_OUT}/init_boot.img" && -n "${INIT_BOOT_PARTITION_SIZE:-}" ]]; then
+    python3 "${AVB_TOOL}" add-hash-footer \
+      --image "${BOOT_OUT}/init_boot.img" \
+      --partition-name init_boot \
+      --partition-size "${INIT_BOOT_PARTITION_SIZE}"
+  fi
+  if [[ -f "${BOOT_OUT}/vendor_boot.img" && -n "${VENDOR_BOOT_PARTITION_SIZE:-}" ]]; then
+    python3 "${AVB_TOOL}" add-hash-footer \
+      --image "${BOOT_OUT}/vendor_boot.img" \
+      --partition-name vendor_boot \
+      --partition-size "${VENDOR_BOOT_PARTITION_SIZE}"
+  fi
+  if [[ -f "${BOOT_OUT}/vendor_kernel_boot.img" && -n "${VENDOR_KERNEL_BOOT_PARTITION_SIZE:-}" ]]; then
+    python3 "${AVB_TOOL}" add-hash-footer \
+      --image "${BOOT_OUT}/vendor_kernel_boot.img" \
+      --partition-name vendor_kernel_boot \
+      --partition-size "${VENDOR_KERNEL_BOOT_PARTITION_SIZE}"
+  fi
+  if [[ -f "${BOOT_OUT}/dtbo.img" && -n "${DTBO_PARTITION_SIZE:-}" ]]; then
+    python3 "${AVB_TOOL}" add-hash-footer \
+      --image "${BOOT_OUT}/dtbo.img" \
+      --partition-name dtbo \
+      --partition-size "${DTBO_PARTITION_SIZE}"
+  fi
+fi
+
 check_size() {
   local file="$1" limit="$2" label="$3"
   local actual
@@ -686,10 +744,11 @@ if [[ -f "${BOOT_OUT}/dtbo.img" && -n "${DTBO_PARTITION_SIZE:-}" ]]; then
 fi
 
 # Emit boot-manifest.json so tools/flash.py knows the exact partition layout and fails closed.
-python3 - "${BOOT_OUT}" "${DEVICE}" "${KVER}" "${BOOT_HEADER_VERSION}" "${RAMDISK_COMPRESSION}" "${SHELL_MODE}" "${MANIFEST_ENTRIES[@]}" <<'PY'
+python3 - "${BOOT_OUT}" "${DEVICE}" "${KVER}" "${BOOT_HEADER_VERSION}" "${RAMDISK_COMPRESSION}" "${SHELL_MODE}" "${FASTBOOT_PRODUCTS:-}" "${MANIFEST_ENTRIES[@]}" <<'PY'
 import json, pathlib, sys
 
 boot_out = pathlib.Path(sys.argv[1])
+fastboot_products = [p for p in sys.argv[7].split() if p]
 manifest = {
     "schema_version": 1,
     "device": sys.argv[2],
@@ -699,7 +758,9 @@ manifest = {
     "shell_mode": int(sys.argv[6]),
     "images": [],
 }
-for item in sys.argv[7:]:
+if fastboot_products:
+    manifest["fastboot_products"] = fastboot_products
+for item in sys.argv[8:]:
     part, fname = item.split(":", 1)
     fp = boot_out / fname
     manifest["images"].append({"partition": part, "file": fname, "size": fp.stat().st_size})

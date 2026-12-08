@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build the Pixel-aware Debian arm64 btop .deb package reproducibly from
+# Build the headless-phone Debian arm64 btop .deb package reproducibly from
 # SHA-256-verified upstream btop sources + packages/btop/src/btop_pixel.hpp +
 # packages/btop/patches/.
 #
@@ -295,8 +295,9 @@ Upstream-Name: btop
 Upstream-Contact: Aristocratos <jakob@qvantnet.com>
 Source: https://github.com/aristocratos/btop (tag {tag}, commit {commit})
 Comment: Patched by headless-phone (https://github.com/dbech/headless-phone) with
- Google Tensor / Pixel hardware telemetry support (Mali GPU, Edge TPU, ODPM power
- rails, cluster thermal zones, and USB-PD battery telemetry).
+ ARM64 smartphone hardware telemetry support (Device-Tree SoC detection, USB-PD
+ battery reporting, Google Tensor Mali GPU, Edge TPU, ODPM power rails, and
+ cluster thermal zones).
 
 Files: *
 Copyright: 2021-2026 Aristocratos <jakob@qvantnet.com>
@@ -342,14 +343,15 @@ Depends: ${DEPENDS_LINE}
 Section: utils
 Priority: optional
 Homepage: https://github.com/dbech/headless-phone
-Description: Modern and colorful command line resource monitor (Pixel telemetry)
+Description: Modern and colorful command line resource monitor (headless-phone)
  Resource monitor that shows usage and stats for processor, memory, disks,
  network, and processes.
  .
  Packaged by headless-phone from upstream btop ${BTOP_UPSTREAM_VERSION} with
- GPU_SUPPORT enabled on arm64 and native Google Tensor / Pixel hardware
- telemetry: ARM Mali GPU, Tensor Edge TPU, S2MPG10/S2MPG11 ODPM power rails,
- CPU cluster thermal zones, and USB-PD battery reporting.
+ GPU_SUPPORT enabled on arm64 and smartphone hardware telemetry: Device-Tree
+ SoC identification (Google Tensor & Qualcomm Snapdragon), USB-PD battery
+ reporting, and native Google Tensor / Pixel accelerators (ARM Mali GPU,
+ Tensor Edge TPU, S2MPG10/S2MPG11 ODPM power rails, and cluster thermals).
 EOF
 chmod 0644 "${DEB_ROOT}/DEBIAN/control"
 

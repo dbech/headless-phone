@@ -15,10 +15,21 @@ from decimal import Decimal, InvalidOperation
 import pathlib
 import re
 import sys
+from urllib.parse import urlsplit
 
 
 MAX_CONCURRENT_CAMERAS = 2
 PUBLISHER_MARKER = "headless-frigate-camera"
+VALID_DETECTORS: tuple[str, ...] = ("tpu", "cpu", "onnx")
+DEFAULT_DETECTOR = "tpu"
+DEFAULT_CPU_THREADS = 4
+MIN_CPU_THREADS = 1
+MAX_CPU_THREADS = 32
+DEFAULT_ONNX_MODEL_TYPE = "yolo-generic"
+DEFAULT_ONNX_WIDTH = 320
+DEFAULT_ONNX_HEIGHT = 320
+MIN_ONNX_DIM = 32
+MAX_ONNX_DIM = 4096
 DEFAULT_CAPTURE_WIDTH = 1600
 DEFAULT_CAPTURE_HEIGHT = 1200
 DEFAULT_DETECT_MAX_WIDTH = 960
@@ -60,6 +71,7 @@ INTERNAL_CAMERA_NAMES: frozenset[str] = frozenset(
 
 _CAM_SPEC_RE = re.compile(r"^(0|[1-9][0-9]*)(?:\.(0|[1-9][0-9]*))?$")
 _CAM_NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,63}$")
+_ONNX_MODEL_TYPE_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 _INTERNAL_NAME_RE = re.compile(r"^pixel_cam_[0-9]+(?:_[0-9]+)?$")
 _LOCAL_RTSP_STREAM_RE = re.compile(
     r"^rtsp://(?:127\.0\.0\.1|localhost):8554/([A-Za-z0-9_.-]+)(?:[/?#].*)?$"
@@ -315,48 +327,260 @@ def resolve_focus_distance(raw_focus: str, selected_cameras: list[tuple[str, str
     return ",".join(out_entries)
 
 
+def _validate_detector_options(detector: str, cpu_threads: int) -> tuple[str, int]:
+    det = detector.strip().lower() if isinstance(detector, str) else ""
+    if det not in VALID_DETECTORS:
+        raise ValueError(
+            f"invalid --detector {detector!r} (expected one of: {', '.join(VALID_DETECTORS)})"
+        )
+    if (
+        not isinstance(cpu_threads, int)
+        or isinstance(cpu_threads, bool)
+        or cpu_threads < MIN_CPU_THREADS
+        or cpu_threads > MAX_CPU_THREADS
+    ):
+        raise ValueError(
+            f"--cpu-threads must be an integer within {MIN_CPU_THREADS}..{MAX_CPU_THREADS} "
+            f"(got {cpu_threads!r})"
+        )
+    return det, cpu_threads
+
+
+def _redact_rtsp_url(url: str) -> str:
+    """Strip userinfo credentials from a URL (including malformed URLs) before error/log output."""
+    m = re.match(r"^(\s*[A-Za-z][A-Za-z0-9+.-]*://)(.*)$", url, re.DOTALL)
+    if not m:
+        return url
+    scheme_prefix, rest = m.group(1), m.group(2)
+    end_auth = len(rest)
+    for sep in ("/", "?", "#"):
+        idx = rest.find(sep)
+        if idx != -1 and idx < end_auth:
+            end_auth = idx
+    authority = rest[:end_auth]
+    tail = rest[end_auth:]
+    if "@" not in authority:
+        return url
+    userinfo, hostport = authority.rsplit("@", 1)
+    redacted_userinfo = "***:***" if ":" in userinfo else "***"
+    return f"{scheme_prefix}{redacted_userinfo}@{hostport}{tail}"
+
+
+def _validate_onnx_options(
+    detector: str,
+    onnx_model_path: str | None,
+    onnx_model_type: str,
+    onnx_width: int,
+    onnx_height: int,
+) -> tuple[str | None, str, int, int]:
+    path_clean: str | None = None
+    if onnx_model_path is not None:
+        if detector != "onnx":
+            raise ValueError("--onnx-model-path can only be used with --detector onnx")
+        candidate = onnx_model_path.strip()
+        if not candidate or any(ch.isspace() or ch in "\"'\\#" or ord(ch) < 32 for ch in candidate):
+            raise ValueError(f"invalid --onnx-model-path {onnx_model_path!r}")
+        path_clean = candidate
+
+    if not isinstance(onnx_model_type, str) or not _ONNX_MODEL_TYPE_RE.match(onnx_model_type.strip()):
+        raise ValueError(
+            f"invalid --onnx-model-type {onnx_model_type!r} "
+            "(expected letters, digits, '.', '_' or '-')"
+        )
+    model_type_clean = onnx_model_type.strip()
+
+    for flag, val in (("--onnx-width", onnx_width), ("--onnx-height", onnx_height)):
+        if (
+            not isinstance(val, int)
+            or isinstance(val, bool)
+            or val < MIN_ONNX_DIM
+            or val > MAX_ONNX_DIM
+        ):
+            raise ValueError(f"{flag} must be an integer within {MIN_ONNX_DIM}..{MAX_ONNX_DIM} (got {val!r})")
+
+    return path_clean, model_type_clean, onnx_width, onnx_height
+
+
+def resolve_rtsp_cameras(
+    raw_items: list[str],
+    *,
+    reserved_names: set[str] | None = None,
+) -> list[tuple[str, str]]:
+    """Validate repeatable `--rtsp-camera NAME=rtsp://...` specs into [(name, url), ...]."""
+    resolved: list[tuple[str, str]] = []
+    seen_names: set[str] = set(reserved_names or ())
+    for raw in raw_items:
+        item = raw.strip()
+        if "=" not in item:
+            raise ValueError(
+                f"invalid --rtsp-camera {_redact_rtsp_url(raw)!r} "
+                "(expected NAME=rtsp://... e.g. 'front=rtsp://192.168.1.50:554/stream1')"
+            )
+        name, url = item.split("=", 1)
+        name = name.strip()
+        url = url.strip()
+        if not _CAM_NAME_RE.match(name):
+            raise ValueError(
+                f"invalid Frigate camera name {name!r} in --rtsp-camera "
+                f"(must start with a letter and contain only letters, digits, '_' or '-')"
+            )
+        if name in seen_names:
+            raise ValueError(f"duplicate Frigate camera name {name!r} in --rtsp-camera")
+        safe_url = _redact_rtsp_url(url)
+        if not url or any(ch.isspace() or ch in "\"'\\" for ch in url):
+            raise ValueError(f"invalid RTSP URL {safe_url!r} for camera {name!r}")
+        try:
+            parsed = urlsplit(url)
+            _ = parsed.port
+        except ValueError:
+            raise ValueError(
+                f"invalid RTSP URL {safe_url!r} for camera {name!r} (expected rtsp:// or rtsps:// with valid host/port)"
+            ) from None
+        if parsed.scheme.lower() not in ("rtsp", "rtsps") or not parsed.hostname:
+            raise ValueError(
+                f"invalid RTSP URL {safe_url!r} for camera {name!r} (expected rtsp:// or rtsps:// with host)"
+            )
+        seen_names.add(name)
+        resolved.append((name, url))
+    return resolved
+
+
 def render_config_yml(
     cameras: list[tuple[str, str]],
     *,
+    rtsp_cameras: list[tuple[str, str]] | None = None,
     width: int = DEFAULT_CAPTURE_WIDTH,
     height: int = DEFAULT_CAPTURE_HEIGHT,
     detect_width: int | None = None,
     detect_height: int | None = None,
     detect_fps: int = 5,
+    detector: str = DEFAULT_DETECTOR,
+    cpu_threads: int = DEFAULT_CPU_THREADS,
+    onnx_model_path: str | None = None,
+    onnx_model_type: str = DEFAULT_ONNX_MODEL_TYPE,
+    onnx_width: int = DEFAULT_ONNX_WIDTH,
+    onnx_height: int = DEFAULT_ONNX_HEIGHT,
 ) -> str:
-    """Render a Frigate 0.18 config.yml for the user's chosen camera(s) (or empty if none)."""
+    """Render a Frigate 0.18 config.yml for the user's chosen detector and camera(s)."""
+    det, threads = _validate_detector_options(detector, cpu_threads)
+    onnx_path, onnx_type, onnx_w, onnx_h = _validate_onnx_options(
+        det, onnx_model_path, onnx_model_type, onnx_width, onnx_height
+    )
     detect_w, detect_h = resolve_detect_dimensions(width, height, detect_width, detect_height)
     if not isinstance(detect_fps, int) or isinstance(detect_fps, bool) or detect_fps < 1:
         raise ValueError(f"detect_fps must be an integer >= 1, got {detect_fps}")
-    lines: list[str] = [
-        "# Frigate NVR configuration for Pixel 6 / 6 Pro (headless-phone)",
-        "#",
-        "# Uses:",
-        "#   - Google Tensor Edge TPU (/dev/abrolhos) via Frigate's built-in `zmq` IPC",
-        "#     detector plugin (zero custom Docker image, zero container privileges).",
-        "#   - Internal camera ISP (camera-ctl) hardware-encoded to H.264 on",
-        "#     Samsung Exynos MFC (/dev/video7) and published to local go2rtc RTSP.",
-        "",
-        "mqtt:",
-        "  enabled: false",
-        "",
-        "detectors:",
-        "  tensor_tpu:",
-        "    type: zmq",
-        "    endpoint: ipc:///run/headless-frigate/zmq_detector",
-        "    request_timeout_ms: 500",
-        "",
-        "# Stock 320x320 INT8 MobileDet COCO model shipped inside the Frigate image.",
-        "# On first startup, Frigate transfers /cpu_model.tflite over ZMQ to",
-        "# tpu-zmq-bridge.py, which strips CPU post-processing and compiles it natively",
-        "# onto the Pixel 6 / 6 Pro Tensor Edge TPU (~0.7s one-time compile, cached).",
-        "model:",
-        "  path: /cpu_model.tflite",
-        "  width: 320",
-        "  height: 320",
-        "  labelmap_path: /labelmap.txt",
-        "",
-    ]
+
+    ext_cameras: list[tuple[str, str]] = list(rtsp_cameras or [])
+    if ext_cameras:
+        cam_names = {n for n, _ in cameras}
+        seen_ext: set[str] = set()
+        for name, url in ext_cameras:
+            if not _CAM_NAME_RE.match(name):
+                raise ValueError(f"invalid Frigate camera name {name!r}")
+            if name in cam_names or name in seen_ext:
+                raise ValueError(f"duplicate Frigate camera name {name!r}")
+            safe_url = _redact_rtsp_url(url)
+            if not url or any(ch.isspace() or ch in "\"'\\" for ch in url):
+                raise ValueError(f"invalid RTSP URL {safe_url!r} for camera {name!r}")
+            seen_ext.add(name)
+
+    if det == "tpu":
+        lines: list[str] = [
+            "# Frigate NVR configuration for Pixel 6 / 6 Pro (headless-phone)",
+            "#",
+            "# Uses:",
+            "#   - Google Tensor Edge TPU (/dev/abrolhos) via Frigate's built-in `zmq` IPC",
+            "#     detector plugin (zero custom Docker image, zero container privileges).",
+            "#   - Internal camera ISP (camera-ctl) hardware-encoded to H.264 on",
+            "#     Samsung Exynos MFC (/dev/video7) and published to local go2rtc RTSP.",
+            "",
+            "mqtt:",
+            "  enabled: false",
+            "",
+            "detectors:",
+            "  tensor_tpu:",
+            "    type: zmq",
+            "    endpoint: ipc:///run/headless-frigate/zmq_detector",
+            "    request_timeout_ms: 500",
+            "",
+            "# Stock 320x320 INT8 MobileDet COCO model shipped inside the Frigate image.",
+            "# On first startup, Frigate transfers /cpu_model.tflite over ZMQ to",
+            "# tpu-zmq-bridge.py, which strips CPU post-processing and compiles it natively",
+            "# onto the Pixel 6 / 6 Pro Tensor Edge TPU (~0.7s one-time compile, cached).",
+            "model:",
+            "  path: /cpu_model.tflite",
+            "  width: 320",
+            "  height: 320",
+            "  labelmap_path: /labelmap.txt",
+            "",
+        ]
+    elif det == "cpu":
+        lines = [
+            "# Frigate NVR configuration for headless-phone (multi-core CPU detector)",
+            "#",
+            "# Uses Frigate's built-in TFLite CPU detector with the bundled /cpu_model.tflite",
+            "# model (zero custom Docker image, zero extra model downloads).",
+            "",
+            "mqtt:",
+            "  enabled: false",
+            "",
+            "detectors:",
+            "  cpu1:",
+            "    type: cpu",
+            f"    num_threads: {threads}",
+            "",
+            "# Stock 320x320 INT8 MobileDet COCO model shipped inside the Frigate image.",
+            "model:",
+            "  path: /cpu_model.tflite",
+            "  width: 320",
+            "  height: 320",
+            "  labelmap_path: /labelmap.txt",
+            "",
+        ]
+    else:  # onnx
+        lines = [
+            "# Frigate NVR configuration for headless-phone (ONNX detector)",
+            "#",
+            "# Uses Frigate's built-in ONNX detector plugin (zero custom Docker image).",
+            "",
+            "mqtt:",
+            "  enabled: false",
+            "",
+            "detectors:",
+            "  onnx:",
+            "    type: onnx",
+            "",
+        ]
+        if onnx_path is not None:
+            lines.extend(
+                [
+                    "model:",
+                    f"  path: {onnx_path}",
+                    f"  model_type: {onnx_type}",
+                    f"  width: {onnx_w}",
+                    f"  height: {onnx_h}",
+                    "  input_tensor: nchw",
+                    "  input_pixel_format: rgb",
+                    "  labelmap_path: /labelmap.txt",
+                    "",
+                ]
+            )
+        else:
+            lines.extend(
+                [
+                    "# Configure an ONNX model under /config/model_cache/ (see Frigate ONNX docs),",
+                    "# or re-run setup.sh with --detector onnx --onnx-model-path /config/model_cache/<model>.onnx --force-config:",
+                    "# model:",
+                    "#   path: /config/model_cache/yolov9-t-320.onnx",
+                    f"#   model_type: {onnx_type}",
+                    f"#   width: {onnx_w}",
+                    f"#   height: {onnx_h}",
+                    "#   input_tensor: nchw",
+                    "#   input_pixel_format: rgb",
+                    "#   labelmap_path: /labelmap.txt",
+                    "",
+                ]
+            )
 
     if cameras:
         lines.append("go2rtc:")
@@ -365,6 +589,16 @@ def render_config_yml(
         for name, spec in cameras:
             lines.append(f'    {name}: ""  # {PUBLISHER_MARKER} sensor {spec}')
         lines.append("")
+    else:
+        lines.extend(
+            [
+                "go2rtc:",
+                "  streams: {}",
+                "",
+            ]
+        )
+
+    if cameras or ext_cameras:
         lines.append("cameras:")
         for name, spec in cameras:
             lines.extend(
@@ -401,12 +635,42 @@ def render_config_yml(
                     "",
                 ]
             )
+        for name, url in ext_cameras:
+            yaml_url = f'"{url}"' if "#" in url else url
+            lines.extend(
+                [
+                    f"  {name}:",
+                    "    enabled: true",
+                    "    ffmpeg:",
+                    "      inputs:",
+                    f"        - path: {yaml_url}",
+                    "          roles:",
+                    "            - detect",
+                    "            - record",
+                    "    detect:",
+                    "      enabled: true",
+                    f"      fps: {detect_fps}",
+                    "    objects:",
+                    "      track:",
+                    "        - person",
+                    "        - cat",
+                    "        - dog",
+                    "        - car",
+                    "    record:",
+                    "      enabled: true",
+                    "      motion:",
+                    "        days: 3",
+                    "    snapshots:",
+                    "      enabled: true",
+                    "      bounding_box: true",
+                    "      retain:",
+                    "        default: 7",
+                    "",
+                ]
+            )
     else:
         lines.extend(
             [
-                "go2rtc:",
-                "  streams: {}",
-                "",
                 "cameras: {}",
                 "",
             ]
@@ -1194,6 +1458,175 @@ def check_detect_dimensions_warnings(
     return warnings
 
 
+def inspect_config_detector(path: pathlib.Path) -> str:
+    """Inspect top-level `detectors:` in `path` and return 'tpu', 'cpu', 'onnx', or 'unknown'.
+
+    Fails closed (raises ValueError) on unsupported/non-block YAML under `detectors:`.
+    """
+    lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
+    top = _scan_top_level_blocks(lines, path)
+    entry = top.get("detectors")
+    if entry is None:
+        return "unknown"
+    d_start, d_end, d_rest = entry
+    if d_rest == "{}":
+        return "unknown"
+    if d_rest:
+        raise ValueError(f"cannot inspect inline 'detectors:' mapping in {path}")
+
+    det_entries: list[tuple[str, int, str]] = []
+    det_indent: int | None = None
+    seen_names: set[str] = set()
+    for i in range(d_start + 1, d_end):
+        raw = lines[i]
+        sc = _strip_comment(raw)
+        if not sc.strip():
+            continue
+        indent = len(raw) - len(raw.lstrip(" "))
+        if det_indent is None:
+            det_indent = indent
+        if indent < det_indent:
+            raise ValueError(f"inconsistent indentation inside 'detectors:' at line {i + 1} in {path}")
+        if indent == det_indent:
+            stripped = sc.lstrip(" ")
+            if stripped.startswith(("?", "{", "[")):
+                raise ValueError(f"cannot inspect non-block entry inside 'detectors:' at line {i + 1} in {path}")
+            key, rest = _parse_block_key(stripped)
+            if key is None:
+                raise ValueError(f"cannot inspect unsupported detector key at line {i + 1} in {path}")
+            if rest and rest != "{}":
+                raise ValueError(f"cannot inspect inline detector '{key}:' mapping in {path}")
+            if key in seen_names:
+                raise ValueError(f"duplicate detector '{key}:' inside 'detectors:' at line {i + 1} in {path}")
+            seen_names.add(key)
+            det_entries.append((key, i, rest))
+
+    if not det_entries:
+        return "unknown"
+
+    found: set[str] = set()
+    for idx, (det_name, st_idx, rest) in enumerate(det_entries):
+        nxt_end = det_entries[idx + 1][1] if idx + 1 < len(det_entries) else d_end
+        if rest == "{}":
+            found.add("tpu" if det_name.lower() == "tensor_tpu" else "unknown")
+            continue
+        prop_indent: int | None = None
+        det_type = ""
+        det_endpoint = ""
+        for j in range(st_idx + 1, nxt_end):
+            raw = lines[j]
+            sc = _strip_comment(raw)
+            if not sc.strip():
+                continue
+            indent = len(raw) - len(raw.lstrip(" "))
+            if prop_indent is None:
+                prop_indent = indent
+            if indent < prop_indent:
+                raise ValueError(f"inconsistent indentation inside 'detectors.{det_name}:' at line {j + 1} in {path}")
+            if indent == prop_indent:
+                stripped = sc.lstrip(" ")
+                if stripped.startswith(("?", "{", "[")):
+                    raise ValueError(
+                        f"cannot inspect non-block entry inside 'detectors.{det_name}:' at line {j + 1} in {path}"
+                    )
+                pkey, prest = _parse_block_key(stripped)
+                if pkey is None:
+                    raise ValueError(
+                        f"cannot inspect unsupported key inside 'detectors.{det_name}:' at line {j + 1} in {path}"
+                    )
+                if pkey in ("type", "endpoint"):
+                    if not prest or prest[0] in "|>{[&*!":
+                        raise ValueError(
+                            f"unsupported '{pkey}:' value inside 'detectors.{det_name}:' at line {j + 1} in {path}"
+                        )
+                    for k in range(j + 1, nxt_end):
+                        nxt_sc = _strip_comment(lines[k])
+                        if not nxt_sc.strip():
+                            continue
+                        nxt_indent = len(lines[k]) - len(lines[k].lstrip(" "))
+                        if nxt_indent > prop_indent:
+                            raise ValueError(
+                                f"unsupported multi-line '{pkey}:' inside 'detectors.{det_name}:' at line {j + 1} in {path}"
+                            )
+                        break
+                    val = _unquote_yaml_scalar(prest, path, j + 1)
+                    if pkey == "type":
+                        det_type = val.strip().lower()
+                    else:
+                        det_endpoint = val.strip().lower()
+
+        if det_type == "zmq" or "zmq_detector" in det_endpoint or (not det_type and det_name.lower() == "tensor_tpu"):
+            found.add("tpu")
+        elif det_type == "cpu":
+            found.add("cpu")
+        elif det_type == "onnx":
+            found.add("onnx")
+        else:
+            found.add("unknown")
+
+    if "tpu" in found:
+        return "tpu"
+    if found == {"cpu"}:
+        return "cpu"
+    if found == {"onnx"}:
+        return "onnx"
+    return "unknown"
+
+
+def config_has_active_model_path(path: pathlib.Path) -> bool:
+    """Return True iff `path` has an active non-empty `model.path:` entry."""
+    lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
+    top = _scan_top_level_blocks(lines, path)
+    entry = top.get("model")
+    if entry is None:
+        return False
+    m_start, m_end, m_rest = entry
+    if m_rest == "{}":
+        return False
+    if m_rest:
+        raise ValueError(f"cannot inspect inline 'model:' mapping in {path}")
+
+    child_indent: int | None = None
+    for i in range(m_start + 1, m_end):
+        raw = lines[i]
+        sc = _strip_comment(raw)
+        if not sc.strip():
+            continue
+        indent = len(raw) - len(raw.lstrip(" "))
+        if child_indent is None:
+            child_indent = indent
+        if indent < child_indent:
+            raise ValueError(f"inconsistent indentation inside 'model:' at line {i + 1} in {path}")
+        if indent == child_indent:
+            stripped = sc.lstrip(" ")
+            if stripped.startswith(("?", "{", "[")):
+                raise ValueError(f"cannot inspect non-block entry inside 'model:' at line {i + 1} in {path}")
+            key, rest = _parse_block_key(stripped)
+            if key is None:
+                raise ValueError(f"cannot inspect unsupported key inside 'model:' at line {i + 1} in {path}")
+            if key == "path":
+                if not rest:
+                    return False
+                if rest[0] in "|>{[&*!":
+                    raise ValueError(f"unsupported 'model.path:' value at line {i + 1} in {path}")
+                for k in range(i + 1, m_end):
+                    nxt_sc = _strip_comment(lines[k])
+                    if not nxt_sc.strip():
+                        continue
+                    nxt_indent = len(lines[k]) - len(lines[k].lstrip(" "))
+                    if nxt_indent > child_indent:
+                        raise ValueError(f"unsupported multi-line 'model.path:' at line {i + 1} in {path}")
+                    break
+                is_quoted = rest[0] in ("'", '"')
+                val = _unquote_yaml_scalar(rest, path, i + 1).strip()
+                if not val:
+                    return False
+                if not is_quoted and val.lower() in ("null", "~"):
+                    return False
+                return True
+    return False
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="frigate_config.py")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -1208,14 +1641,41 @@ def build_parser() -> argparse.ArgumentParser:
     sp_foc.add_argument("--cameras", required=True)
     sp_foc.add_argument("--focus-distance", required=True)
 
+    sp_rtsp = sub.add_parser(
+        "resolve-rtsp",
+        help="Validate repeatable --rtsp-camera NAME=rtsp://... entries.",
+    )
+    sp_rtsp.add_argument("--cameras", default="")
+    sp_rtsp.add_argument("--rtsp-camera", action="append", required=True)
+
     sp_gen = sub.add_parser("render", help="Render Frigate config.yml to a target path.")
     sp_gen.add_argument("--cameras", default="")
+    sp_gen.add_argument("--rtsp-camera", action="append", default=[])
+    sp_gen.add_argument("--detector", choices=VALID_DETECTORS, default=DEFAULT_DETECTOR)
+    sp_gen.add_argument("--cpu-threads", type=int, default=DEFAULT_CPU_THREADS)
+    sp_gen.add_argument("--onnx-model-path", default=None)
+    sp_gen.add_argument("--onnx-model-type", default=DEFAULT_ONNX_MODEL_TYPE)
+    sp_gen.add_argument("--onnx-width", type=int, default=DEFAULT_ONNX_WIDTH)
+    sp_gen.add_argument("--onnx-height", type=int, default=DEFAULT_ONNX_HEIGHT)
     sp_gen.add_argument("--width", type=int, default=DEFAULT_CAPTURE_WIDTH)
     sp_gen.add_argument("--height", type=int, default=DEFAULT_CAPTURE_HEIGHT)
     sp_gen.add_argument("--detect-width", type=int, default=None)
     sp_gen.add_argument("--detect-height", type=int, default=None)
     sp_gen.add_argument("--detect-fps", type=int, default=5)
     sp_gen.add_argument("-o", "--output", type=pathlib.Path, required=True)
+
+    sp_det = sub.add_parser(
+        "inspect-detector",
+        aliases=["detect-config-detector"],
+        help="Inspect top-level detectors: in config.yml and print tpu, cpu, onnx, or unknown.",
+    )
+    sp_det.add_argument("config", type=pathlib.Path)
+
+    sp_mod = sub.add_parser(
+        "has-model-path",
+        help="Check whether config.yml defines an active non-empty model.path (exit 0 if present, 1 if absent).",
+    )
+    sp_mod.add_argument("config", type=pathlib.Path)
 
     sp_dis = sub.add_parser("disable-internal", help="Disable internal camera blocks in existing config.yml.")
     sp_dis.add_argument("config", type=pathlib.Path)
@@ -1240,18 +1700,43 @@ def main(argv: list[str] | None = None) -> int:
             pairs = resolve_camera_selection(args.cameras)
             print(resolve_focus_distance(args.focus_distance, pairs))
             return 0
+        if args.cmd == "resolve-rtsp":
+            reserved = {n for n, _ in resolve_camera_selection(args.cameras)} if args.cameras.strip() else set()
+            rtsp_pairs = resolve_rtsp_cameras(args.rtsp_camera, reserved_names=reserved)
+            for name, url in rtsp_pairs:
+                print(f"{name}={_redact_rtsp_url(url)}")
+            return 0
         if args.cmd == "render":
             pairs = resolve_camera_selection(args.cameras) if args.cameras.strip() else []
+            rtsp_pairs = (
+                resolve_rtsp_cameras(args.rtsp_camera, reserved_names={n for n, _ in pairs})
+                if args.rtsp_camera
+                else []
+            )
             text = render_config_yml(
                 pairs,
+                rtsp_cameras=rtsp_pairs,
                 width=args.width,
                 height=args.height,
                 detect_width=args.detect_width,
                 detect_height=args.detect_height,
                 detect_fps=args.detect_fps,
+                detector=args.detector,
+                cpu_threads=args.cpu_threads,
+                onnx_model_path=args.onnx_model_path,
+                onnx_model_type=args.onnx_model_type,
+                onnx_width=args.onnx_width,
+                onnx_height=args.onnx_height,
             )
             args.output.write_text(text, encoding="utf-8")
             return 0
+        if args.cmd in ("inspect-detector", "detect-config-detector"):
+            print(inspect_config_detector(args.config))
+            return 0
+        if args.cmd == "has-model-path":
+            has_path = config_has_active_model_path(args.config)
+            print("1" if has_path else "0")
+            return 0 if has_path else 1
         if args.cmd == "disable-internal":
             changed, disabled = disable_internal_cameras_in_yaml(args.config)
             if changed:

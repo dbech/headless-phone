@@ -112,7 +112,7 @@ export function ImageSource({
         </Field>
       </div>
 
-      {device.verificationStatus === "experimental" && (
+      {(device.verificationStatus === "experimental" || device.bootctrlBackend === "none") && (
         <p className="mt-3 text-sm text-warn">{device.statusSummary}</p>
       )}
 
@@ -227,8 +227,8 @@ function ImageOptions({
 
   const looseBootFields: Array<[keyof LocalImageSelection, string]> = [
     ["bootImgFile", "boot.img"],
-    ["vendorBootImgFile", "vendor_boot.img"],
-    ["dtboImgFile", "dtbo.img"],
+    ...(device.hasVendorBoot ? ([["vendorBootImgFile", "vendor_boot.img"]] as Array<[keyof LocalImageSelection, string]>) : []),
+    ...(device.hasDtbo ? ([["dtboImgFile", "dtbo.img"]] as Array<[keyof LocalImageSelection, string]>) : []),
     ...(device.hasInitBoot ? ([["initBootImgFile", "init_boot.img"]] as Array<[keyof LocalImageSelection, string]>) : []),
   ];
 
@@ -316,9 +316,13 @@ function ImageOptions({
           label="Verified Boot (vbmeta)"
           hint={
             vb.mode === "auto"
-              ? "Generates a minimal AVB0 header in your browser to disable verity and verification on the target slot. No stock vbmeta.img needed."
+              ? device.avbHashFooter
+                ? "Generates a 4 KiB AVB0 header (flags=3) in your browser to disable verity and verification on the target slot (required on first flash over stock firmware). No stock vbmeta.img needed."
+                : "Generates a minimal AVB0 header in your browser to disable verity and verification on the target slot. No stock vbmeta.img needed."
               : vb.mode === "custom"
-                ? "Patches a matching stock or GrapheneOS vbmeta.img in your browser to disable verity and verification on the target slot."
+                ? device.soc === "gs101"
+                  ? "Patches a matching stock or GrapheneOS vbmeta.img in your browser to disable verity and verification on the target slot."
+                  : "Patches a matching stock vbmeta.img in your browser to disable verity and verification on the target slot."
                 : "Leaves vbmeta on the target slot untouched. Only use this if AVB is already disabled on that slot."
           }
         >

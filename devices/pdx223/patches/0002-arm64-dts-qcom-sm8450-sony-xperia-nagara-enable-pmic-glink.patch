@@ -1,0 +1,157 @@
+From 6fdbacb3bcbd0c3ef17a8477863e4ac2e7f5d88c Mon Sep 17 00:00:00 2001
+From: headless-phone <headless-phone@local>
+Date: Mon, 7 Dec 2026 18:28:00 +0000
+Subject: [PATCH] arm64: dts: qcom: sm8450-sony-xperia-nagara: enable PMIC
+ GLINK USB-C and PMIC temp alarms
+
+Wire up PMIC GLINK (USB-C PD, orientation switch on TLMM GPIO 91, dual-role
+data/power switching with role-switch-default-mode = "peripheral", and
+qcom_battmgr battery/charger telemetry) plus PMK8350 VADC die-temperature
+channels and PM8350/PM8350B/PMR735A temp alarms on Sony Xperia Nagara.
+
+Verified on live Sony Xperia 1 IV (XQ-CT72 / pdx223):
+- orientation-gpios: TLMM GPIO 91 (USB_CC_DIR)
+- USB-C HS/SS endpoints: usb_1_dwc3_hs and usb_1_qmpphy_out
+- role-switch-default-mode = "peripheral" preserves pre-ADSP USB gadget
+  bring-up while enabling automatic USB-C host/device role switching once
+  ADSP and pmic_glink are online.
+
+diff --git a/arch/arm64/boot/dts/qcom/sm8450-sony-xperia-nagara.dtsi b/arch/arm64/boot/dts/qcom/sm8450-sony-xperia-nagara.dtsi
+index be01e792c..c1289d40a 100644
+--- a/arch/arm64/boot/dts/qcom/sm8450-sony-xperia-nagara.dtsi
++++ b/arch/arm64/boot/dts/qcom/sm8450-sony-xperia-nagara.dtsi
+@@ -3,6 +3,10 @@
+  * Copyright (c) 2022, Konrad Dybcio <konrad.dybcio@somainline.org>
+  */
+ 
++#include <dt-bindings/iio/qcom,spmi-adc7-pm8350.h>
++#include <dt-bindings/iio/qcom,spmi-adc7-pm8350b.h>
++#include <dt-bindings/iio/qcom,spmi-adc7-pmk8350.h>
++#include <dt-bindings/iio/qcom,spmi-adc7-pmr735a.h>
+ #include <dt-bindings/pinctrl/qcom,pmic-gpio.h>
+ #include <dt-bindings/regulator/qcom,rpmh-regulator.h>
+ #include "sm8450.dtsi"
+@@ -28,6 +32,41 @@ chosen {
+ 		stdout-path = "serial0:115200n8";
+ 	};
+ 
++	pmic-glink {
++		compatible = "qcom,sm8450-pmic-glink", "qcom,pmic-glink";
++		#address-cells = <1>;
++		#size-cells = <0>;
++		orientation-gpios = <&tlmm 91 GPIO_ACTIVE_HIGH>;
++
++		connector@0 {
++			compatible = "usb-c-connector";
++			reg = <0>;
++			power-role = "dual";
++			data-role = "dual";
++
++			ports {
++				#address-cells = <1>;
++				#size-cells = <0>;
++
++				port@0 {
++					reg = <0>;
++
++					pmic_glink_hs_in: endpoint {
++						remote-endpoint = <&usb_1_dwc3_hs>;
++					};
++				};
++
++				port@1 {
++					reg = <1>;
++
++					pmic_glink_ss_in: endpoint {
++						remote-endpoint = <&usb_1_qmpphy_out>;
++					};
++				};
++			};
++		};
++	};
++
+ 	gpio-keys {
+ 		compatible = "gpio-keys";
+ 		label = "gpio-keys";
+@@ -674,6 +713,16 @@ focus_n: focus-n-state {
+ 	};
+ };
+ 
++&pm8350_temp_alarm {
++	io-channels = <&pmk8350_vadc PM8350_ADC7_DIE_TEMP(1)>;
++	io-channel-names = "thermal";
++};
++
++&pm8350b_temp_alarm {
++	io-channels = <&pmk8350_vadc PM8350B_ADC7_DIE_TEMP>;
++	io-channel-names = "thermal";
++};
++
+ &pm8450_gpios {
+ 	gpio-line-names = "FP_LDO_EN", /* GPIO_1 */
+ 			  "",
+@@ -688,6 +737,35 @@ &pmk8350_gpios {
+ 			  "PMK8350_OPTION";
+ };
+ 
++&pmk8350_vadc {
++	status = "okay";
++
++	channel@3 {
++		reg = <PMK8350_ADC7_DIE_TEMP>;
++		label = "pmk8350_die_temp";
++	};
++
++	channel@103 {
++		reg = <PM8350_ADC7_DIE_TEMP(1)>;
++		label = "pm8350_die_temp";
++	};
++
++	channel@303 {
++		reg = <PM8350B_ADC7_DIE_TEMP>;
++		label = "pm8350b_die_temp";
++	};
++
++	channel@403 {
++		reg = <PMR735A_ADC7_DIE_TEMP>;
++		label = "pmr735a_die_temp";
++	};
++};
++
++&pmr735a_temp_alarm {
++	io-channels = <&pmk8350_vadc PMR735A_ADC7_DIE_TEMP>;
++	io-channel-names = "thermal";
++};
++
+ &pon_pwrkey {
+ 	status = "okay";
+ };
+@@ -800,10 +878,16 @@ &ufs_mem_phy {
+ };
+ 
+ &usb_1 {
+-	dr_mode = "peripheral";
++	dr_mode = "otg";
++	role-switch-default-mode = "peripheral";
++	usb-psy-name = "qcom-battmgr-usb";
+ 	status = "okay";
+ };
+ 
++&usb_1_dwc3_hs {
++	remote-endpoint = <&pmic_glink_hs_in>;
++};
++
+ &usb_1_hsphy {
+ 	vdda-pll-supply = <&pm8350_l5>;
+ 	vdda18-supply = <&pm8350c_l1>;
+@@ -816,3 +900,7 @@ &usb_1_qmpphy {
+ 	vdda-pll-supply = <&pm8350_l6>;
+ 	status = "okay";
+ };
++
++&usb_1_qmpphy_out {
++	remote-endpoint = <&pmic_glink_ss_in>;
++};
+-- 
+2.43.0
+

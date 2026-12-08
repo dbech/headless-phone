@@ -799,6 +799,47 @@ class TestHeadlessBootImg(unittest.TestCase):
         res_lz4 = bootimg.inspect_initramfs(rle_stream, max_decompressed=1024)
         self.assertFalse(res_lz4["parsed"])
 
+    def test_headless_kver_stamp_populates_module_kvers_without_lib_modules(self) -> None:
+        def _make_zero_mod_ramdisk(stamp: bytes, *, comp: str = "lz4") -> bytes:
+            cpio = build_cpio_newc(
+                [
+                    ("init", 0o100755, HEADLESS_INIT_SCRIPT, 1),
+                    ("etc", 0o040755, b"", 2),
+                    ("etc/headless-kver", 0o100644, stamp, 1),
+                ]
+            )
+            if comp == "lz4":
+                return encode_lz4_legacy(cpio)
+            if comp == "gzip":
+                return gzip.compress(cpio, mtime=0)
+            return cpio
+
+        for comp in ("lz4", "gzip", "raw"):
+            rd = _make_zero_mod_ramdisk(b"7.3.8-pdx223\n", comp=comp)
+            info = bootimg.inspect_initramfs(rd)
+            self.assertTrue(info["parsed"], comp)
+            self.assertTrue(info["is_headless_init"], comp)
+            self.assertEqual(info["module_kvers"], ["7.3.8-pdx223"], comp)
+
+        # Malformed or unsafe etc/headless-kver payloads must never enter module_kvers.
+        for bad_stamp in (b"../etc/passwd\n", b"7.3.8\nextra\n", b"7.3.8 bad\n", b"7.3..8\n", b""):
+            info_bad = bootimg.inspect_initramfs(_make_zero_mod_ramdisk(bad_stamp, comp="raw"))
+            self.assertTrue(info_bad["parsed"])
+            self.assertEqual(info_bad["module_kvers"], [])
+
+        # Zero-module Header v4 boot + single-platform vendor_boot (pdx223 layout) classifies cleanly
+        # with module_kvers populated from etc/headless-kver.
+        plat_only_rd = encode_lz4_legacy(build_cpio_newc([("first_stage_ramdisk", 0o040755, b"", 2)]))
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            b_pdx = base / "boot_pdx223.img"
+            vb_pdx = base / "vendor_boot_pdx223.img"
+            b_pdx.write_bytes(build_boot_v3_v4(ramdisk_payload=_make_zero_mod_ramdisk(b"7.3.8-pdx223\n", comp="lz4")))
+            vb_pdx.write_bytes(build_vendor_boot(dlkm_payload=plat_only_rd))
+            cls = bootimg.classify_slot(boot_path=b_pdx, vendor_boot_path=vb_pdx)
+            self.assertEqual(cls["classification"], "headless-phone")
+            self.assertEqual(cls["module_kvers"], ["7.3.8-pdx223"])
+
     def test_classify_slot_headless_android_empty_and_unknown_fail_closed(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             base = pathlib.Path(td)
@@ -1513,6 +1554,44 @@ class TestHeadlessUpdateBootAndPolicies(unittest.TestCase):
             with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
                 rc_sys = hupd.main(["apply", "--system-bundle", str(sys_tar), "--system-only"], ctx=h_sys.ctx)
             self.assertEqual(rc_sys, 0)
+
+    def test_enodata_typeerror_resilience_in_read_text_and_battery_gate(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            h = FakeDeviceHarness(base / "pdx223_enodata", battery_capacity=None, battery_voltage_uv=None, battery_present=None)
+            qbat = h.sysfs / "class" / "power_supply" / "qcom-battmgr-bat"
+            qbat.mkdir(parents=True, exist_ok=True)
+            (qbat / "type").write_text("Battery\n", encoding="utf-8")
+            (qbat / "present").write_text("1\n", encoding="utf-8")
+            (qbat / "capacity").write_text("78\n", encoding="utf-8")
+            (qbat / "voltage_now").write_text("4050000\n", encoding="utf-8")
+            (qbat / "status").write_text("Charging\n", encoding="utf-8")
+
+            orig_read_bytes = pathlib.Path.read_bytes
+
+            # Python 3.13 -ENODATA TypeError on optional status must not crash or fail the battery gate.
+            def fail_status(self_path: pathlib.Path) -> bytes:
+                if self_path == qbat / "status":
+                    raise TypeError("simulated Python 3.13 -ENODATA")
+                return orig_read_bytes(self_path)
+
+            with mock.patch.object(pathlib.Path, "read_bytes", fail_status):
+                self.assertIsNone(hupd._read_text(qbat / "status"))
+                gate_ok = hupd.check_battery_gate(h.ctx)
+            self.assertTrue(gate_ok["ok"])
+            self.assertEqual(gate_ok["capacity_percent"], 78)
+            self.assertIsNone(gate_ok["status"])
+
+            # Python 3.13 -ENODATA TypeError on required voltage_now must fail closed cleanly (no exception).
+            def fail_voltage(self_path: pathlib.Path) -> bytes:
+                if self_path == qbat / "voltage_now":
+                    raise TypeError("simulated Python 3.13 -ENODATA")
+                return orig_read_bytes(self_path)
+
+            with mock.patch.object(pathlib.Path, "read_bytes", fail_voltage):
+                gate_fail = hupd.check_battery_gate(h.ctx)
+            self.assertFalse(gate_fail["ok"])
+            self.assertIn("voltage_now unreadable", gate_fail["reason"])
 
     def test_missing_zstd_device_mismatch_shell_mode_and_checksum_preflight(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -5980,6 +6059,48 @@ class TestHeadlessUpdateSystemOverlay(unittest.TestCase):
                     res_l2 = hupd.apply_system_bundle(h_leg.ctx, b_l2, dry_run=False)
                 self.assertFalse(res_l2["sysctl_reloaded"])
                 self.assertNotIn(["/usr/sbin/sysctl", "--system"], h_leg.commands)
+
+    def test_verify_avb_hash_footer_and_ota_enforcement(self) -> None:
+        sys.path.insert(0, str(REPO_ROOT / "tools"))
+        import avb_footer  # noqa: E402
+
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            img = base / "boot.img"
+            img.write_bytes(b"ANDROID!" + b"\x11" * 8184)
+            part_size = 131072
+
+            # Missing footer rejected (when size matches partition)
+            with self.assertRaisesRegex(ValueError, "missing required AVB v1.0 AVBf hash footer"):
+                bootimg.verify_avb_hash_footer(img, expected_partition="boot", expected_partition_size=8192)
+
+            avb_footer.add_hash_footer(image_path=img, partition_name="boot", partition_size=part_size)
+            verified = bootimg.verify_avb_hash_footer(img, expected_partition="boot", expected_partition_size=part_size)
+            self.assertEqual(verified["partition_name"], "boot")
+            self.assertEqual(verified["partition_size"], part_size)
+
+            # Undersized image relative to live partition must fail closed (preventing tail-scrub of footer)
+            with self.assertRaisesRegex(ValueError, "does not equal target partition size"):
+                bootimg.verify_avb_hash_footer(img, expected_partition="boot", expected_partition_size=part_size * 2)
+
+            # Wrong partition name and corrupted payload must fail closed
+            with self.assertRaisesRegex(ValueError, "does not match expected partition"):
+                bootimg.verify_avb_hash_footer(img, expected_partition="dtbo", expected_partition_size=part_size)
+            corrupt = base / "corrupt.img"
+            raw = bytearray(img.read_bytes())
+            raw[32] ^= 0x55
+            corrupt.write_bytes(bytes(raw))
+            with self.assertRaisesRegex(ValueError, "digest mismatch"):
+                bootimg.verify_avb_hash_footer(corrupt, expected_partition="boot", expected_partition_size=part_size)
+
+            # Verify read_device_info reads trusted AVB_HASH_FOOTER flag from device.conf
+            h = FakeDeviceHarness(base / "avb-dev")
+            (h.root / "etc" / "headless-phone" / "device").write_text("pdx223\n", encoding="utf-8")
+            (h.root / "etc" / "headless-phone" / "device.conf").write_text(
+                "DEVICE_CODENAME=pdx223\nDEVICE_SOC=sm8450\nAVB_HASH_FOOTER=1\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(hupd.read_device_info(h.ctx)["avb_hash_footer"], "1")
 
 
 if __name__ == "__main__":

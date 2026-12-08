@@ -1,3 +1,4 @@
+import { FASTBOOT_PRODUCT_TOKEN_RE, normalizeFastbootProducts } from "../fastboot/guardrails";
 import rawCatalog from "../generated/devices.json";
 
 export interface CameraPresetOption {
@@ -18,10 +19,14 @@ export interface DeviceProfile {
   name: string;
   arch: string;
   soc: string;
+  fastbootProducts: string[];
   kernelBackend: string;
   kleafTarget: string;
   bootHeaderVersion: number;
   hasInitBoot: boolean;
+  hasVendorBoot: boolean;
+  hasDtbo: boolean;
+  avbHashFooter: boolean;
   rootfsPartition: string;
   rootfsLabel: string;
   partitionLimits: DevicePartitionLimits;
@@ -30,6 +35,12 @@ export interface DeviceProfile {
   verificationStatus: "verified" | "experimental";
   statusLabel: string;
   statusSummary: string;
+  supportsFrigate: boolean;
+  usbVendorId: string;
+  usbProductId: string;
+  fastbootInterfaceLabel: string;
+  fastbootEntrySteps: string[];
+  fastbootReturnHint: string;
   cameras: CameraPresetOption[];
 }
 
@@ -47,5 +58,39 @@ export const DEVICE_CATALOG: DeviceCatalog = rawCatalog as DeviceCatalog;
 export const DOCS_URL = "https://docs.headless-phone.funnyhat.club/";
 
 export function getDeviceProfile(codename: string): DeviceProfile | undefined {
-  return DEVICE_CATALOG.devices.find((d) => d.codename === codename.toLowerCase());
+  const normalized = codename.trim().toLowerCase();
+  if (!normalized) return undefined;
+  return DEVICE_CATALOG.devices.find((d) => d.codename.toLowerCase() === normalized);
+}
+
+/**
+ * Return deduplicated fastboot `product` identifiers accepted for a device profile,
+ * always including `device.codename` first with exact case preserved (mirroring `tools/flash.py`).
+ */
+export function getAcceptedFastbootProducts(
+  device: Pick<DeviceProfile, "codename"> & { fastbootProducts?: readonly string[] }
+): string[] {
+  return normalizeFastbootProducts(
+    device.fastbootProducts && device.fastbootProducts.length > 0 ? device.fastbootProducts : undefined,
+    device.codename
+  );
+}
+
+/**
+ * Exact-case match (after trimming whitespace) between a device's `getvar:product` value
+ * and a DeviceProfile's accepted `fastbootProducts` allowlist (with `codename` fallback),
+ * matching `tools/flash.py`'s allowlist semantics.
+ */
+export function matchesDeviceProduct(
+  product: string | null | undefined,
+  device: Pick<DeviceProfile, "codename"> & { fastbootProducts?: readonly string[] }
+): boolean {
+  if (typeof product !== "string") return false;
+  const trimmed = product.trim();
+  if (!trimmed || !FASTBOOT_PRODUCT_TOKEN_RE.test(trimmed)) return false;
+  return getAcceptedFastbootProducts(device).includes(trimmed);
+}
+
+export function findDeviceByFastbootProduct(product: string): DeviceProfile | undefined {
+  return DEVICE_CATALOG.devices.find((d) => matchesDeviceProduct(product, d));
 }

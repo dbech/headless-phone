@@ -1,6 +1,6 @@
 ---
 title: Overview & Supported Devices
-description: What headless-phone is, supported hardware, prerequisites, and how the bare-metal Linux stack boots on Pixel phones.
+description: What headless-phone is, supported Pixel and mainline Qualcomm hardware, prerequisites, and how the bare-metal Linux stack boots on repurposed smartphones.
 ---
 
 import { Aside, Card, CardGrid, LinkCard } from '@astrojs/starlight/components';
@@ -14,10 +14,16 @@ import { Aside, Card, CardGrid, LinkCard } from '@astrojs/starlight/components';
 | Device | Codename | SoC / Kernel Backend | Status | Key Notes |
 |---|---|---|---|---|
 | **Google Pixel 6 Pro** | `raven` | Tensor GS101 / `grapheneos-6.1` (`raviole`) | **Verified live** | Wired GigE, Wi-Fi 6, Docker, `devinfo` A/B slot-success (`slider-17.0-15681480`), OLED off, charge cap, watchdog, 22/22 hardware subsystems |
+| **Sony Xperia 1 IV** | `pdx223` | Snapdragon 8 Gen 1 (`sm8450`) / `mainline` (`v7.3.8`) | **Verified live** | Native mainline Linux `v7.3.8` + Debian 13 + Docker, UFS 3.1, OLED off, Wi-Fi 6E (`ath11k_pci`), Bluetooth 5.2/BLE (`hci0`), Adreno 730 headless GPU (`/dev/dri/renderD128`), USB-C dual-role (`pmic-glink`), PMK8350 VADC die temps, ADSP/CDSP/SLPI, `softdog` watchdog, zero-blob runtime PIL firmware staging |
 | **Google Pixel 6** | `oriole` | Tensor GS101 / `grapheneos-6.1` (`raviole`) | **Profile ready** | Shares `raviole` Kleaf target & Android Header v4 layout; awaiting hardware verification (`BOOTCTRL_BACKEND="none"`) |
 | **Pixel 7–9 & 10a** | `pantah`, `lynx`, `shusky`, `akita`, `caimito`, `tegu`, … | Tensor GS201–G4 / `grapheneos-6.1` | Planned | Same `kernel_pixel_6.1` tree & fragment; Header v4 with separate `init_boot` |
 | **Pixel 10 series** | `rango`, `mustang`, `blazer`, `frankel` | Tensor G5 / `grapheneos-6.18` | Planned | Kleaf 6.18 backend with `init_boot` |
-| **Mainline Linux phones** | e.g. `flame` (Pixel 4), future mainline `gs101` | Upstream Linux (`mainline`) | Planned | Standard `Image.gz` + DTBs sharing the same Debian rootfs and flasher |
+| **Other mainline Linux phones** | e.g. `flame` (Pixel 4), future mainline `gs101` | Upstream Linux (`mainline`) | Planned | Standard `Image` / `Image.gz` + DTBs sharing the same Debian rootfs and flasher |
+
+`headless-phone` supports **two kernel families** on top of the exact same Debian 13 (`trixie`) arm64 rootfs, `tools/flash.py`, and WebUSB installer:
+
+- **Google Pixel (Tensor GS101 / `grapheneos-6.1`):** Kleaf-built GrapheneOS 6.1 kernel with full 22-subsystem hardware support (`raven`, `oriole`).
+- **Mainline Linux Qualcomm (`sm8450` / `mainline`):** Upstream stable Linux (`v7.3.8` on Sony Xperia 1 IV `pdx223`) with native upstream drivers, Header v4 boot images with AVB v1.0 hash footers, and zero-blob runtime firmware staging from the phone's read-only `super`, `modem_<slot>`, and `bluetooth_<slot>` partitions.
 
 Want to bring up another device? See [Adding & Porting New Devices](/porting/adding-new-devices/).
 
@@ -39,8 +45,8 @@ Want to bring up another device? See [Adding & Porting New Devices](/porting/add
 
     <rect x="208" y="24" width="174" height="90" rx="8" fill="var(--sl-color-black)" stroke="var(--sl-color-gray-4)" stroke-width="1.5" />
     <text x="295" y="52" text-anchor="middle" fill="var(--sl-color-white)" font-size="13" font-weight="600">Stage 1 Initramfs</text>
-    <text x="295" y="72" text-anchor="middle" fill="var(--sl-color-gray-2)" font-size="11">GrapheneOS 6.1 LTS</text>
-    <text x="295" y="90" text-anchor="middle" fill="var(--sl-color-gray-3)" font-size="10.5">UFS + s3c2410_wdt + switch_root</text>
+    <text x="295" y="72" text-anchor="middle" fill="var(--sl-color-gray-2)" font-size="11">GrapheneOS 6.1 / Mainline</text>
+    <text x="295" y="90" text-anchor="middle" fill="var(--sl-color-gray-3)" font-size="10.5">UFS + watchdog + switch_root</text>
 
     <line x1="382" y1="69" x2="414" y2="69" stroke="var(--sl-color-accent)" stroke-width="2" marker-end="url(#hp-arrow)" />
 
@@ -75,8 +81,8 @@ Want to bring up another device? See [Adding & Porting New Devices](/porting/add
 
 Before flashing a device, confirm you have:
 
-1. **An unlocked bootloader** on a supported device (`fastboot flashing unlock` completed).
-2. **Stock GrapheneOS or Google factory firmware installed on both A/B slots** so the device's `super` partition (`/vendor` firmware and bionic runtimes) and matched bootloaders exist across slots.
+1. **An unlocked bootloader** on a supported device (`fastboot flashing unlock` on Pixel, or Sony's official bootloader unlock flow on Xperia 1 IV).
+2. **Stock firmware intact on the device** — GrapheneOS or Google factory firmware installed across **both** A/B slots on Pixel, or stock Sony Android firmware on Xperia 1 IV — so the device's `super` (`/vendor`) and firmware partitions (`modem_<slot>`, `bluetooth_<slot>` on Qualcomm) and matched bootloaders remain available.
 3. **A reliable USB-C cable** connected directly to your computer for initial fastboot flashing.
 4. **Power considerations for 24/7 operation:** For continuous heavy workloads (cameras, MFC encoding, Edge TPU), use a USB-C Power Delivery (PD) charger or PD dock rather than a 5 V / 500 mA USB-SDP port. See [Power, Charging & Brownout Guard](/operations/power-and-brownout/).
 
@@ -101,6 +107,6 @@ Before flashing a device, confirm you have:
 
 ## Zero Proprietary Blob Redistribution
 
-`headless-phone` never redistributes proprietary Android `/vendor` firmware or binary libraries. Instead, `mount-vendor.service` parses the device's own `super` partition via AOSP `liblp` SHA-256 verification and mounts `/vendor` **strictly read-only** through a `dm-linear` mapping at boot. All hardware CLIs load stock runtimes ephemerally into `/run/headless-*` using open-source C shims.
+`headless-phone` never redistributes proprietary Android `/vendor` or Qualcomm/Sony firmware binaries. Instead, `mount-vendor.service` parses the device's own `super` partition via AOSP `liblp` SHA-256 verification and mounts `/vendor` **strictly read-only** through a `dm-linear` mapping at boot. On Pixel GS101, hardware CLIs load stock runtimes ephemerally into `/run/headless-*` using open-source C shims. On mainline Qualcomm devices (`pdx223`), `mount-vendor.service` additionally mounts the active slot's stock `modem_<slot>` and `bluetooth_<slot>` partitions read-only to stage DSP (`adsp`/`cdsp`/`slpi`), Adreno GPU, and Bluetooth firmware at runtime.
 
-*(The Debian rootfs includes Debian's redistributable `non-free-firmware` package `firmware-realtek` for external USB-C Ethernet NICs.)*
+*(The Debian rootfs includes Debian's redistributable `non-free-firmware` packages: `firmware-realtek` for external USB-C Ethernet NICs, plus `firmware-atheros`, `firmware-qcom-soc`, and `wireless-regdb` on Qualcomm mainline targets.)*

@@ -345,9 +345,9 @@ def _utc_stamp() -> str:
 
 def _read_text(path: pathlib.Path) -> str | None:
     try:
-        val = path.read_text(encoding="utf-8", errors="replace").strip()
+        val = path.read_bytes().decode("utf-8", errors="replace").strip()
         return val if val else None
-    except OSError:
+    except (OSError, TypeError):
         return None
 
 
@@ -372,11 +372,18 @@ def read_device_info(ctx: UpdateContext) -> dict[str, str]:
     conf = _read_kv_file(ctx.root_dir / "etc" / "headless-phone" / "device.conf")
     dev_file = _read_text(ctx.root_dir / "etc" / "headless-phone" / "device")
     codename = dev_file or conf.get("DEVICE_CODENAME", "")
+    avb_raw = conf.get("AVB_HASH_FOOTER")
+    if avb_raw is None:
+        # Backward-compat fallback for pre-AVB_HASH_FOOTER pdx223 device.conf files.
+        avb_val = "1" if codename == "pdx223" else "0"
+    else:
+        avb_val = "1" if avb_raw.strip() == "1" else "0"
     return {
         "codename": codename,
         "name": conf.get("DEVICE_NAME", codename or "unknown"),
         "soc": conf.get("DEVICE_SOC", "unknown"),
         "kernel_backend": conf.get("KERNEL_BACKEND", "unknown"),
+        "avb_hash_footer": avb_val,
     }
 
 
@@ -4991,7 +4998,8 @@ def cmd_apply(
                         f"kver {running_kver} -> {boot_plan['new_kver']})"
                     )
 
-                # Resolve & verify size fit for EVERY target partition BEFORE writing anything.
+                # Resolve & verify size fit (and required AVB hash footers) for EVERY target partition BEFORE writing anything.
+                require_avb_footer = read_device_info(ctx).get("avb_hash_footer") == "1"
                 for img in boot_plan["images"]:
                     partname = f"{img['partition']}{target_suffix}"
                     dev_path = resolve_partition(ctx, partname, boot_device)
@@ -5009,6 +5017,15 @@ def cmd_apply(
                         raise UpdateError(
                             f"{img['file']} ({img['size']} bytes) exceeds target partition {partname} ({part_size} bytes)"
                         )
+                    if require_avb_footer:
+                        try:
+                            bootimg.verify_avb_hash_footer(
+                                img["path"],
+                                expected_partition=img["partition"],
+                                expected_partition_size=part_size,
+                            )
+                        except (ValueError, OSError) as exc:
+                            raise UpdateError(f"AVB hash footer check failed for {partname}: {exc}") from exc
                     part_targets.append(
                         {
                             "partition": img["partition"],

@@ -42,6 +42,22 @@ describe("Cloudflare Pages Functions: /api/releases & /api/releases/:tag/:asset"
                 browser_download_url:
                   "https://github.com/dbech/headless-phone/releases/download/v0.1.0/userdata-raven.simg.zst",
               },
+              {
+                id: 104,
+                name: "headless-phone-boot-pdx223.tar.zst",
+                size: 45123456,
+                updated_at: "2026-12-03T18:12:27Z",
+                browser_download_url:
+                  "https://github.com/dbech/headless-phone/releases/download/v0.1.0/headless-phone-boot-pdx223.tar.zst",
+              },
+              {
+                id: 105,
+                name: "userdata-pdx223.simg.zst",
+                size: 245000000,
+                updated_at: "2026-12-03T18:12:27Z",
+                browser_download_url:
+                  "https://github.com/dbech/headless-phone/releases/download/v0.1.0/userdata-pdx223.simg.zst",
+              },
             ],
           },
         ]),
@@ -61,11 +77,17 @@ describe("Cloudflare Pages Functions: /api/releases & /api/releases/:tag/:asset"
     expect(resp.headers.get("Content-Security-Policy")).toContain("default-src 'none'");
 
     const body = (await resp.json()) as {
-      releases: Array<{ tag: string; devices: Record<string, { bootBundle: { proxyUrl: string } }> }>;
+      releases: Array<{ tag: string; devices: Record<string, { bootBundle: { proxyUrl: string }; rootfs: { proxyUrl: string } }> }>;
     };
     expect(body.releases).toHaveLength(1);
     expect(body.releases[0]!.devices.raven!.bootBundle.proxyUrl).toMatch(
       /^\/api\/releases\/v0\.1\.0\/headless-phone-boot-raven\.tar\.zst\?v=102-\d+$/
+    );
+    expect(body.releases[0]!.devices.pdx223!.bootBundle.proxyUrl).toMatch(
+      /^\/api\/releases\/v0\.1\.0\/headless-phone-boot-pdx223\.tar\.zst\?v=104-\d+$/
+    );
+    expect(body.releases[0]!.devices.pdx223!.rootfs.proxyUrl).toMatch(
+      /^\/api\/releases\/v0\.1\.0\/userdata-pdx223\.simg\.zst\?v=105-\d+$/
     );
   });
 

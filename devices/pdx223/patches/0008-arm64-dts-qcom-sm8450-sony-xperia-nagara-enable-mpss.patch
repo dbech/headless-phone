@@ -1,0 +1,32 @@
+From ddf49888fbc437300538db8e0d2418a12174caca Mon Sep 17 00:00:00 2001
+From: headless-phone <headless-phone@local>
+Date: Tue, 8 Dec 2026 11:00:29 +0000
+Subject: [PATCH 8/9] arm64: dts: qcom: sm8450-sony-xperia-nagara: enable MPSS
+ remoteproc
+
+Enable &remoteproc_mpss pointing to qcom/sm8450/Sony/nagara/modem.mbn
+(ELF load bounds 0x8bc00000..0x9ee00000 match sm8450.dtsi mpss_mem;
+auto_boot=false so modem starts only on userspace request with rmtfs).
+---
+ arch/arm64/boot/dts/qcom/sm8450-sony-xperia-nagara.dtsi | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm8450-sony-xperia-nagara.dtsi b/arch/arm64/boot/dts/qcom/sm8450-sony-xperia-nagara.dtsi
+index 73ad0b35c..2d8202130 100644
+--- a/arch/arm64/boot/dts/qcom/sm8450-sony-xperia-nagara.dtsi
++++ b/arch/arm64/boot/dts/qcom/sm8450-sony-xperia-nagara.dtsi
+@@ -961,6 +961,11 @@ &remoteproc_cdsp {
+ 	status = "okay";
+ };
+ 
++&remoteproc_mpss {
++	firmware-name = "qcom/sm8450/Sony/nagara/modem.mbn";
++	status = "okay";
++};
++
+ &remoteproc_slpi {
+ 	firmware-name = "qcom/sm8450/Sony/nagara/slpi.mbn";
+ 	status = "okay";
+-- 
+2.43.0
+
