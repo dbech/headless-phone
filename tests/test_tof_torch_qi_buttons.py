@@ -579,6 +579,118 @@ class TestTorch(unittest.TestCase):
                         bproc.kill()
                         bproc.wait(timeout=2.0)
 
+                # 7. Pausing the watchdog between blink pulses, letting the holder queue the next SET,
+                # killing the holder, running `off`, and resuming the watchdog must:
+                #   (a) serialize `off` behind watchdog cleanup (never report success while paused), and
+                #   (b) discard the queued SET when the holder pipe closed (never writing 51 again).
+                wd_race_pidfile = pathlib.Path(td) / "wd_race.pid"
+                bright.write_text("0\n", encoding="utf-8")
+                bproc2 = subprocess.Popen(
+                    [
+                        sys.executable,
+                        str(BIN_DIR / "flashlight"),
+                        "--device",
+                        str(white),
+                        "--pidfile",
+                        str(wd_race_pidfile),
+                        "blink",
+                        "--count",
+                        "2",
+                        "--on-ms",
+                        "80",
+                        "--off-ms",
+                        "120",
+                        "--brightness",
+                        "20",
+                    ],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+                wd_pid: int | None = None
+                try:
+                    # Wait for pulse 1 to light (51) and discover watchdog child PID via /proc.
+                    dl1 = time.monotonic() + 3.0
+                    while time.monotonic() < dl1:
+                        if bright.read_text(encoding="utf-8").strip() == "51":
+                            break
+                        time.sleep(0.005)
+                    self.assertEqual(bright.read_text(encoding="utf-8").strip(), "51")
+                    for proc_entry in pathlib.Path("/proc").iterdir():
+                        if not proc_entry.name.isdigit():
+                            continue
+                        try:
+                            st_txt = (proc_entry / "status").read_text(encoding="utf-8", errors="replace")
+                        except OSError:
+                            continue
+                        if f"\nPPid:\t{bproc2.pid}\n" in st_txt:
+                            wd_pid = int(proc_entry.name)
+                            break
+                    self.assertIsNotNone(wd_pid, "could not locate SysfsTorchWatchdog child PID")
+                    assert wd_pid is not None
+
+                    # Wait for pulse 1 to turn off (entering off_ms gap between pulses).
+                    dl2 = time.monotonic() + 3.0
+                    while time.monotonic() < dl2:
+                        if bright.read_text(encoding="utf-8").strip() == "0":
+                            break
+                        time.sleep(0.005)
+                    self.assertEqual(bright.read_text(encoding="utf-8").strip(), "0")
+
+                    # Pause watchdog, let holder queue pulse 2's `SET 51\n`, then SIGKILL holder.
+                    os.kill(wd_pid, signal.SIGSTOP)
+                    time.sleep(0.20)
+                    os.kill(bproc2.pid, signal.SIGKILL)
+                    bproc2.wait(timeout=2.0)
+
+                    # Start `flashlight off`: must wait behind paused watchdog cleanup (not exit early).
+                    off_proc = subprocess.Popen(
+                        [
+                            sys.executable,
+                            str(BIN_DIR / "flashlight"),
+                            "--device",
+                            str(white),
+                            "--pidfile",
+                            str(wd_race_pidfile),
+                            "off",
+                        ],
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                    )
+                    try:
+                        time.sleep(0.15)
+                        self.assertIsNone(off_proc.poll(), "flashlight off returned before paused watchdog cleaned up")
+
+                        # Resume watchdog and monitor brightness continuously until `off` finishes:
+                        # queued `SET 51` must be discarded and brightness must NEVER become non-zero.
+                        os.kill(wd_pid, signal.SIGCONT)
+                        saw_relight = False
+                        dl3 = time.monotonic() + 3.0
+                        while time.monotonic() < dl3:
+                            if bright.read_text(encoding="utf-8").strip() != "0":
+                                saw_relight = True
+                            if off_proc.poll() is not None:
+                                break
+                            time.sleep(0.002)
+                        off_out, off_err = off_proc.communicate(timeout=3.0)
+                        self.assertEqual(off_proc.returncode, 0, msg=f"off failed: {off_out!r} {off_err!r}")
+                        self.assertFalse(saw_relight, "queued SET relit LED after holder died and off ran")
+                        self.assertEqual(bright.read_text(encoding="utf-8").strip(), "0")
+                    finally:
+                        if off_proc.poll() is None:
+                            off_proc.kill()
+                            off_proc.wait(timeout=2.0)
+                finally:
+                    if wd_pid is not None:
+                        try:
+                            os.kill(wd_pid, signal.SIGCONT)
+                        except OSError:
+                            pass
+                    if bproc2.poll() is None:
+                        bproc2.kill()
+                        bproc2.wait(timeout=2.0)
+
 
 class TestWirelessPower(unittest.TestCase):
     def test_status_and_rtx_soc_guard(self) -> None:

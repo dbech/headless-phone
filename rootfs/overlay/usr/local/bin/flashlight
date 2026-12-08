@@ -25,6 +25,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import ctypes
+import hashlib
 import json
 import math
 import os
@@ -34,6 +35,7 @@ import signal
 import stat
 import struct
 import sys
+import tempfile
 import time
 from typing import Any, Iterator
 
@@ -438,27 +440,123 @@ def _read_line_fd(fd: int) -> bytes:
             return bytes(buf)
 
 
+def _is_sysfs_path(path: pathlib.Path) -> bool:
+    return os.name == "posix" and len(path.parts) >= 2 and path.parts[0] == "/" and path.parts[1] == "sys"
+
+
+def _watchdog_lock_path(led_dir: pathlib.Path, pidfile: pathlib.Path | None = None) -> pathlib.Path:
+    """Resolve a canonical per-LED lock file serializing watchdog cleanup with off/replacement holders."""
+    try:
+        resolved = led_dir.resolve()
+    except OSError:
+        resolved = led_dir
+    digest = hashlib.sha256(resolved.as_posix().encode("utf-8")).hexdigest()[:16]
+    fname = f".headless-torch-wd-{digest}.lock"
+    if not _is_sysfs_path(resolved):
+        return resolved.parent / fname
+    candidates: list[pathlib.Path] = []
+    if pidfile is not None:
+        candidates.append(pidfile.parent)
+    candidates.append(DEFAULT_PIDFILE.parent)
+    for cand in candidates:
+        if cand.is_dir() and os.access(cand, os.W_OK | os.X_OK):
+            return cand / fname
+    return pathlib.Path(tempfile.gettempdir()) / fname
+
+
+def _acquire_watchdog_lock(lock_path: pathlib.Path, *, timeout_s: float = 2.0) -> int | None:
+    """Acquire an exclusive flock on `lock_path` within `timeout_s`, returning its fd."""
+    if fcntl is None:
+        return None
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    base_flags = getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR | base_flags, 0o600)
+    except PermissionError:
+        fd = os.open(str(lock_path), os.O_RDONLY | base_flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise RuntimeError(f"refusing non-regular watchdog lock file {lock_path}")
+        deadline = time.monotonic() + max(0.0, timeout_s)
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return fd
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(
+                        f"timed out waiting for existing torch watchdog cleanup ({lock_path})"
+                    ) from None
+                time.sleep(0.02)
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+@contextlib.contextmanager
+def _watchdog_cleanup_lock(lock_path: pathlib.Path, *, timeout_s: float = 2.0) -> Iterator[None]:
+    """Wait for any exiting/paused watchdog to finish cleanup and hold the LED lock across the block."""
+    fd = _acquire_watchdog_lock(lock_path, timeout_s=timeout_s)
+    try:
+        yield
+    finally:
+        if fd is not None:
+            try:
+                if fcntl is not None:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def _holder_pipe_closed(cmd_r: int, rep_w: int) -> bool:
+    """Return True iff the holder closed either pipe end (died or disconnected)."""
+    if hasattr(select, "poll"):
+        poller = select.poll()
+        poller.register(cmd_r, 0)
+        poller.register(rep_w, 0)
+        for _fd, ev in poller.poll(0):
+            if ev & (select.POLLHUP | select.POLLERR | select.POLLNVAL):
+                return True
+    return False
+
+
 class SysfsTorchWatchdog:
     """Out-of-process fail-safe supervisor for Linux LED class sysfs torch mode.
 
     Unlike Pixel LWIS (where closing the fd drops hardware power), Qualcomm
     `leds-qcom-flash` disables hardware timeout in torch mode. This supervisor
     owns all torch brightness writes for a session over a synchronous request/
-    reply pipe pair:
+    reply pipe pair and holds a per-LED lock until its final shutoff finishes:
       - `SET <raw>\\n` writes `<raw>\\n` to `<led_dir>/brightness` only while
-        before `deadline` (rejecting any non-zero pulse once expired).
+        before `deadline` and while the holder pipes remain open (discarding
+        any queued commands immediately if the holder dies).
       - `OK\\n` ends the session cleanly (still forcing `"0\\n"` if left lit).
       - If the holder dies unexpectedly (SIGKILL, OOM kill, crash) or is
         suspended past `deadline` (`SIGSTOP`/`SIGTSTP`), the supervisor
         immediately writes `"0\\n"` to `<led_dir>/brightness`, closes its pipes,
-        and exits so a resumed holder cannot turn the LED back on without an
-        active watchdog.
+        releases its per-LED cleanup lock, and exits so neither a resumed holder
+        nor a delayed watchdog can relight the LED after `off` or replacement.
     """
 
-    def __init__(self, led_dir: pathlib.Path, duration: float = 0.0, *, grace_s: float = 0.5) -> None:
+    def __init__(
+        self,
+        led_dir: pathlib.Path,
+        duration: float = 0.0,
+        *,
+        grace_s: float = 0.5,
+        lock_path: pathlib.Path | None = None,
+        lock_timeout_s: float = 2.0,
+    ) -> None:
         self.led_dir = led_dir
         self.duration = duration
         self._grace_s = max(0.0, grace_s)
+        self._lock_path = lock_path if lock_path is not None else _watchdog_lock_path(led_dir)
+        self._lock_timeout_s = max(0.0, lock_timeout_s)
         self._pid: int | None = None
         self._cmd_w: int | None = None
         self._rep_r: int | None = None
@@ -471,8 +569,23 @@ class SysfsTorchWatchdog:
     def start(self) -> None:
         if self._pid is not None or not hasattr(os, "fork"):
             return
-        cmd_r, cmd_w = os.pipe()
-        rep_r, rep_w = os.pipe()
+        wd_lock_fd = _acquire_watchdog_lock(self._lock_path, timeout_s=self._lock_timeout_s)
+        try:
+            cmd_r, cmd_w = os.pipe()
+            try:
+                rep_r, rep_w = os.pipe()
+            except BaseException:
+                os.close(cmd_r)
+                os.close(cmd_w)
+                raise
+        except BaseException:
+            if wd_lock_fd is not None:
+                try:
+                    os.close(wd_lock_fd)
+                except OSError:
+                    pass
+            raise
+
         try:
             pid = os.fork()
         except BaseException:
@@ -481,11 +594,19 @@ class SysfsTorchWatchdog:
                     os.close(fd)
                 except OSError:
                     pass
+            if wd_lock_fd is not None:
+                try:
+                    os.close(wd_lock_fd)
+                except OSError:
+                    pass
             raise
 
         if pid == 0:
             try:
-                _close_inherited_fds({cmd_r, rep_w})
+                keep_fds = {cmd_r, rep_w}
+                if wd_lock_fd is not None:
+                    keep_fds.add(wd_lock_fd)
+                _close_inherited_fds(keep_fds)
                 try:
                     os.setsid()
                 except OSError:
@@ -494,10 +615,10 @@ class SysfsTorchWatchdog:
                     devnull = os.open(os.devnull, os.O_RDWR)
                     try:
                         for std_fd in (0, 1, 2):
-                            if std_fd not in (cmd_r, rep_w):
+                            if std_fd not in keep_fds:
                                 os.dup2(devnull, std_fd)
                     finally:
-                        if devnull not in (0, 1, 2, cmd_r, rep_w):
+                        if devnull not in (0, 1, 2) and devnull not in keep_fds:
                             os.close(devnull)
                 except OSError:
                     pass
@@ -520,6 +641,10 @@ class SysfsTorchWatchdog:
                 watchdog_lit = False
                 buf = bytearray()
                 brightness_path = self.led_dir / "brightness"
+                poller = select.poll() if hasattr(select, "poll") else None
+                if poller is not None:
+                    poller.register(cmd_r, select.POLLIN)
+                    poller.register(rep_w, 0)
                 try:
                     done = False
                     while not done:
@@ -529,13 +654,28 @@ class SysfsTorchWatchdog:
                                 break
                         else:
                             rem = None
-                        try:
-                            rlist, _, _ = select.select([cmd_r], [], [], rem)
-                        except InterruptedError:
-                            continue
-                        except OSError:
-                            break
-                        if not rlist:
+                        if poller is not None:
+                            rem_ms = None if rem is None else max(0, int(math.ceil(rem * 1000.0)))
+                            try:
+                                events = poller.poll(rem_ms)
+                            except InterruptedError:
+                                continue
+                            except OSError:
+                                break
+                            if not events:
+                                break
+                            if any(ev & (select.POLLHUP | select.POLLERR | select.POLLNVAL) for _fd, ev in events):
+                                break
+                        else:
+                            try:
+                                rlist, _, _ = select.select([cmd_r], [], [], rem)
+                            except InterruptedError:
+                                continue
+                            except OSError:
+                                break
+                            if not rlist:
+                                break
+                        if _holder_pipe_closed(cmd_r, rep_w):
                             break
                         try:
                             chunk = os.read(cmd_r, 256)
@@ -547,6 +687,9 @@ class SysfsTorchWatchdog:
                             break
                         buf.extend(chunk)
                         while b"\n" in buf:
+                            if _holder_pipe_closed(cmd_r, rep_w):
+                                done = True
+                                break
                             nl = buf.index(b"\n")
                             line = bytes(buf[:nl]).strip()
                             del buf[: nl + 1]
@@ -572,6 +715,9 @@ class SysfsTorchWatchdog:
                                     if raw_val < 0:
                                         raise ValueError("negative brightness")
                                 except ValueError:
+                                    done = True
+                                    break
+                                if _holder_pipe_closed(cmd_r, rep_w):
                                     done = True
                                     break
                                 if raw_val > 0 and deadline is not None and time.monotonic() >= deadline:
@@ -617,11 +763,27 @@ class SysfsTorchWatchdog:
                             os.close(fd)
                         except OSError:
                             pass
+                    if wd_lock_fd is not None:
+                        try:
+                            if fcntl is not None:
+                                fcntl.flock(wd_lock_fd, fcntl.LOCK_UN)
+                        except OSError:
+                            pass
+                        try:
+                            os.close(wd_lock_fd)
+                        except OSError:
+                            pass
             finally:
                 os._exit(0)
 
         os.close(cmd_r)
         os.close(rep_w)
+        # Child retains the open file description holding the flock until exit.
+        if wd_lock_fd is not None:
+            try:
+                os.close(wd_lock_fd)
+            except OSError:
+                pass
         ready = _read_line_fd(rep_r)
         if ready != b"READY\n":
             for fd in (cmd_w, rep_r):
@@ -711,12 +873,19 @@ class SysfsFlash:
 
     backend = "sysfs"
 
-    def __init__(self, led_dir: pathlib.Path, *, watchdog_duration: float = 0.0) -> None:
+    def __init__(
+        self,
+        led_dir: pathlib.Path,
+        *,
+        watchdog_duration: float = 0.0,
+        pidfile: pathlib.Path | None = None,
+    ) -> None:
         self.led_dir = led_dir
         self.device = led_dir
         self.max_brightness = _read_sysfs_int(led_dir / "max_brightness") or 255
         self._active = False
         self._watchdog_duration = watchdog_duration
+        self.watchdog_lock_path = _watchdog_lock_path(led_dir, pidfile=pidfile)
         self._watchdog: SysfsTorchWatchdog | None = None
 
     def __enter__(self) -> "SysfsFlash":
@@ -742,7 +911,7 @@ class SysfsFlash:
         if self._watchdog is not None:
             return
         dur = self._watchdog_duration if duration is None else duration
-        wd = SysfsTorchWatchdog(self.led_dir, duration=dur)
+        wd = SysfsTorchWatchdog(self.led_dir, duration=dur, lock_path=self.watchdog_lock_path)
         wd.start()
         self._watchdog = wd
 
@@ -808,17 +977,19 @@ class SysfsFlash:
 
 def _open_flash_backend(args: argparse.Namespace) -> LWISFlash | SysfsFlash:
     """Select TI LM3644 LWIS backend or Linux LED class sysfs backend."""
+    raw_pidfile = getattr(args, "pidfile", None)
+    pidfile = pathlib.Path(raw_pidfile) if raw_pidfile else None
     if args.device:
         dev = pathlib.Path(args.device)
         if dev.is_dir() and (dev / "brightness").exists():
-            return SysfsFlash(dev)
+            return SysfsFlash(dev, pidfile=pidfile)
         return LWISFlash(dev)
     if DEFAULT_DEVICE.exists():
         return LWISFlash(DEFAULT_DEVICE)
     leds_sysfs = pathlib.Path(getattr(args, "leds_sysfs", DEFAULT_LEDS_SYSFS))
     sysfs_led = find_sysfs_flash_led(leds_sysfs)
     if sysfs_led is not None:
-        return SysfsFlash(sysfs_led)
+        return SysfsFlash(sysfs_led, pidfile=pidfile)
     return LWISFlash(DEFAULT_DEVICE)
 
 
@@ -1195,9 +1366,15 @@ def cmd_off(args: argparse.Namespace) -> int:
     with _pidfile_lock(pidfile):
         stopped = _stop_existing_holder_unlocked(pidfile)
         with _open_flash_backend(args) as flash:
-            flash.device_enable()
-            flash.set_off()
-            flash.device_disable()
+            if isinstance(flash, SysfsFlash):
+                with _watchdog_cleanup_lock(flash.watchdog_lock_path):
+                    flash.device_enable()
+                    flash.set_off()
+                    flash.device_disable()
+            else:
+                flash.device_enable()
+                flash.set_off()
+                flash.device_disable()
     if args.json:
         print(json.dumps({"status": "off", "stopped_holder": stopped}))
     else:

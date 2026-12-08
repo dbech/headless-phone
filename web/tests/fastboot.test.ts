@@ -1536,7 +1536,9 @@ describe("Pre-flash boot image, AVB v1.0 hash footer, live partition presence, a
       ],
       [0x70, 0x00] // "p\0"
     );
-    for (const badFdt of [wrapPropFdt, propAfterChildFdt]) {
+    const emptyPropNameFdt = buildCustomFdt([1, 0, 3, 0, 0, 2, 9], [0x00, 0x70, 0x00]);
+    const untermPropNameFdt = buildCustomFdt([1, 0, 3, 0, 2, 2, 9], [0x70, 0x00, 0x71, 0x72]);
+    for (const badFdt of [wrapPropFdt, propAfterChildFdt, emptyPropNameFdt, untermPropNameFdt]) {
       const dtboBad = new Uint8Array(4096);
       const dv = new DataView(dtboBad.buffer);
       const dtboTot = 64 + badFdt.byteLength;
@@ -1559,5 +1561,65 @@ describe("Pre-flash boot image, AVB v1.0 hash footer, live partition presence, a
         )
       ).toThrow(/not a valid FDT overlay/i);
     }
+
+    // 560 KB FDT with 4,000 properties sharing a single 512 KB NUL-terminated name must validate in linear time.
+    const propCount = 4000;
+    const longNameLen = 512 * 1024;
+    const heavyWords = new Array<number>(2 + propCount * 3 + 2);
+    heavyWords[0] = 1;
+    heavyWords[1] = 0;
+    for (let i = 0; i < propCount; i += 1) {
+      heavyWords[2 + i * 3] = 3;
+      heavyWords[2 + i * 3 + 1] = 0;
+      heavyWords[2 + i * 3 + 2] = 0;
+    }
+    heavyWords[2 + propCount * 3] = 2;
+    heavyWords[2 + propCount * 3 + 1] = 9;
+    const heavyOffRsv = 40;
+    const heavyOffStruct = 56;
+    const heavySzStruct = heavyWords.length * 4;
+    const heavyOffStrings = heavyOffStruct + heavySzStruct;
+    const heavySzStrings = longNameLen + 1;
+    const heavyTotal = heavyOffStrings + heavySzStrings;
+    const heavyFdt = new Uint8Array(heavyTotal);
+    const hv = new DataView(heavyFdt.buffer);
+    hv.setUint32(0, 0xd00dfeed, false);
+    hv.setUint32(4, heavyTotal, false);
+    hv.setUint32(8, heavyOffStruct, false);
+    hv.setUint32(12, heavyOffStrings, false);
+    hv.setUint32(16, heavyOffRsv, false);
+    hv.setUint32(20, 17, false);
+    hv.setUint32(24, 16, false);
+    hv.setUint32(32, heavySzStrings, false);
+    hv.setUint32(36, heavySzStruct, false);
+    for (let i = 0; i < heavyWords.length; i += 1) {
+      hv.setUint32(heavyOffStruct + i * 4, heavyWords[i]!, false);
+    }
+    heavyFdt.fill(0x61, heavyOffStrings, heavyOffStrings + longNameLen);
+    heavyFdt[heavyOffStrings + longNameLen] = 0;
+
+    const heavyPartSize = 1024 * 1024;
+    const heavyDtbo = new Uint8Array(Math.ceil((64 + heavyFdt.byteLength) / 4096) * 4096);
+    const hdv = new DataView(heavyDtbo.buffer);
+    hdv.setUint32(0, 0xd7b7ab1e, false);
+    hdv.setUint32(4, 64 + heavyFdt.byteLength, false);
+    hdv.setUint32(8, 32, false);
+    hdv.setUint32(12, 32, false);
+    hdv.setUint32(16, 1, false);
+    hdv.setUint32(20, 32, false);
+    hdv.setUint32(24, 4096, false);
+    hdv.setUint32(32, heavyFdt.byteLength, false);
+    hdv.setUint32(36, 64, false);
+    heavyDtbo.set(heavyFdt, 64);
+    const heavyDtboAvb = appendAvbHashFooter(heavyDtbo, "dtbo", heavyPartSize);
+    const tStart = performance.now();
+    expect(() =>
+      assertValidBootImageSet(
+        pdx223,
+        { bootImg: goodPdxBoot, vendorBootImg: pdxVendor, dtboImg: heavyDtboAvb },
+        { slot: "a", livePartitionSizes: { ...pdxSizes, dtbo_a: heavyPartSize } }
+      )
+    ).not.toThrow();
+    expect(performance.now() - tStart).toBeLessThan(500);
   });
 });

@@ -715,6 +715,63 @@ class TestFastbootProductsAllowlist(unittest.TestCase):
                 msg=f"{label} accepted non-zero trailing garbage after concatenated DTBs",
             )
 
+    def test_fdt_property_name_validation_is_constant_time_per_property(self) -> None:
+        import io
+        import time
+
+        sys.path.insert(0, str(REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / "lib"))
+        import headless_bootimg
+
+        def _build_fdt(struct_words: list[int], strings_bytes: bytes) -> bytes:
+            off_rsv = 40
+            off_struct = 56
+            sz_struct = len(struct_words) * 4
+            off_strings = off_struct + sz_struct
+            sz_strings = len(strings_bytes)
+            total = off_strings + sz_strings
+            hdr = struct.pack(
+                ">10I",
+                0xD00DFEED,
+                total,
+                off_struct,
+                off_strings,
+                off_rsv,
+                17,
+                16,
+                0,
+                sz_strings,
+                sz_struct,
+            )
+            rsv = b"\x00" * 16
+            body = struct.pack(f">{len(struct_words)}I", *struct_words)
+            return hdr + rsv + body + strings_bytes
+
+        # 560 KB fixture: 4,000 properties all referencing one 512 KB NUL-terminated name.
+        prop_count = 4000
+        long_name = b"a" * 512_000 + b"\x00"
+        words = [1, 0] + [3, 0, 0] * prop_count + [2, 9]
+        heavy_fdt = _build_fdt(words, long_name)
+        self.assertGreater(len(heavy_fdt), 550_000)
+
+        # Negative fixtures: empty name at NUL and unterminated name past last NUL.
+        empty_name_fdt = _build_fdt([1, 0, 3, 0, 0, 2, 9], b"\x00a\x00")
+        unterm_name_fdt = _build_fdt([1, 0, 3, 0, 2, 2, 9], b"a\x00unterm")
+
+        for label, mod in (("headless_bootimg", headless_bootimg), ("triage", triage)):
+            t0 = time.monotonic()
+            ok = mod._is_valid_fdt_blob(io.BytesIO(heavy_fdt), 0, len(heavy_fdt), len(heavy_fdt))
+            elapsed = time.monotonic() - t0
+            self.assertTrue(ok, msg=f"{label} rejected valid shared-long-name FDT")
+            self.assertLess(elapsed, 1.0, msg=f"{label} shared-long-name FDT too slow ({elapsed:.2f}s)")
+            self.assertFalse(
+                mod._is_valid_fdt_blob(io.BytesIO(empty_name_fdt), 0, len(empty_name_fdt), len(empty_name_fdt)),
+                msg=f"{label} accepted empty property name",
+            )
+            self.assertFalse(
+                mod._is_valid_fdt_blob(io.BytesIO(unterm_name_fdt), 0, len(unterm_name_fdt), len(unterm_name_fdt)),
+                msg=f"{label} accepted unterminated property name",
+            )
+
 
 class TestHwStatusEnodataResilience(unittest.TestCase):
     def test_read_text_handles_sysfs_enodata_and_type_error(self) -> None:

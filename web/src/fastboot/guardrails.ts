@@ -633,6 +633,13 @@ function validateSingleFdtBlob(bytes: Uint8Array, start: number, end: number): n
   let sawRoot = false;
   let sawEnd = false;
   const stringsEnd = offStrings + sizeStrings;
+  let lastStringsNul = -1;
+  for (let p = stringsEnd - 1; p >= offStrings; p -= 1) {
+    if (bytes[start + p] === 0) {
+      lastStringsNul = p;
+      break;
+    }
+  }
   while (pos + 4 <= structEnd) {
     const tag = view.getUint32(pos, false);
     pos += 4;
@@ -675,15 +682,14 @@ function validateSingleFdtBlob(bytes: Uint8Array, start: number, end: number): n
       const plen = view.getUint32(pos, false);
       const nameoff = view.getUint32(pos + 4, false);
       pos += 8;
-      if (plen > structEnd - pos || nameoff >= sizeStrings) return null;
-      let snul = -1;
-      for (let p = offStrings + nameoff; p < stringsEnd; p += 1) {
-        if (bytes[start + p] === 0) {
-          snul = p;
-          break;
-        }
+      if (
+        plen > structEnd - pos ||
+        nameoff >= sizeStrings ||
+        offStrings + nameoff >= lastStringsNul ||
+        bytes[start + offStrings + nameoff] === 0
+      ) {
+        return null;
       }
-      if (snul <= offStrings + nameoff) return null;
       const alignedProp = plen + ((4 - (plen % 4)) % 4);
       if (alignedProp > structEnd - pos) return null;
       pos += alignedProp;

@@ -291,6 +291,7 @@ def _validate_fdt_blob_bytes(buf: bytes, start: int, end: int) -> int | None:
     saw_end = False
     str_base = start + off_strings
     str_end = str_base + sz_strings
+    last_str_nul = buf.rfind(b"\x00", str_base, str_end) if sz_strings > 0 else -1
     while pos + 4 <= struct_end:
         tag = struct.unpack_from(">I", buf, start + pos)[0]
         pos += 4
@@ -323,10 +324,12 @@ def _validate_fdt_blob_bytes(buf: bytes, start: int, end: int) -> int | None:
                 return None
             plen, nameoff = struct.unpack_from(">II", buf, start + pos)
             pos += 8
-            if plen > struct_end - pos or nameoff >= sz_strings:
-                return None
-            snul = buf.find(b"\x00", str_base + nameoff, str_end)
-            if snul <= str_base + nameoff:
+            if (
+                plen > struct_end - pos
+                or nameoff >= sz_strings
+                or str_base + nameoff >= last_str_nul
+                or buf[str_base + nameoff] == 0
+            ):
                 return None
             pos = ((pos + plen) + 3) & ~3
             if pos > struct_end:

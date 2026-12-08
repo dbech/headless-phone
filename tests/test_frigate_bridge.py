@@ -1437,12 +1437,12 @@ class TestTpuZmqBridge(unittest.TestCase):
         self.assertIn("detectors:\n  cpu1:\n    type: cpu\n    num_threads: 6\n", cpu_cfg)
         self.assertIn("path: /cpu_model.tflite\n", cpu_cfg)
         self.assertIn('  "front":\n', cpu_cfg)
-        self.assertIn("path: rtsp://user:pass@192.168.1.50:554/stream1\n", cpu_cfg)
+        self.assertIn('path: "rtsp://user:pass@192.168.1.50:554/stream1"\n', cpu_cfg)
         self.assertNotIn("tensor_tpu", cpu_cfg)
         self.assertNotIn("zmq_detector", cpu_cfg)
 
-        # 1b. YAML-ambiguous camera names (`true`, `True`, `yes`, `null`) must be quoted so
-        # PyYAML preserves each distinct string key instead of collapsing booleans.
+        # 1b. YAML-ambiguous camera names (`true`, `True`, `yes`, `null`) and URLs with trailing
+        # colons or fragments must be quoted so PyYAML round-trips every camera and URL verbatim.
         import yaml
 
         ambig_ext = cfg_mod.render_config_yml(
@@ -1450,8 +1450,8 @@ class TestTpuZmqBridge(unittest.TestCase):
             rtsp_cameras=[
                 ("true", "rtsp://cam1.example.invalid:554/s1"),
                 ("True", "rtsp://cam2.example.invalid:554/s2"),
-                ("yes", "rtsp://cam3.example.invalid:554/s3"),
-                ("null", "rtsp://cam4.example.invalid:554/s4"),
+                ("yes", "rtsp://cam3.example.invalid/live:"),
+                ("null", "rtsp://cam4.example.invalid:554/s4#frag"),
             ],
             detector="cpu",
         )
@@ -1466,6 +1466,23 @@ class TestTpuZmqBridge(unittest.TestCase):
         self.assertEqual(
             parsed_ext["cameras"]["True"]["ffmpeg"]["inputs"][0]["path"],
             "rtsp://cam2.example.invalid:554/s2",
+        )
+        self.assertEqual(
+            parsed_ext["cameras"]["yes"]["ffmpeg"]["inputs"][0]["path"],
+            "rtsp://cam3.example.invalid/live:",
+        )
+        self.assertEqual(
+            parsed_ext["cameras"]["null"]["ffmpeg"]["inputs"][0]["path"],
+            "rtsp://cam4.example.invalid:554/s4#frag",
+        )
+
+        # CLI --rtsp-camera with trailing colon round-trips through PyYAML cleanly
+        colon_pairs = cfg_mod.resolve_rtsp_cameras(["yard=rtsp://camera.invalid/live:"])
+        colon_yml = cfg_mod.render_config_yml([], rtsp_cameras=colon_pairs, detector="cpu")
+        parsed_colon = yaml.safe_load(colon_yml)
+        self.assertEqual(
+            parsed_colon["cameras"]["yard"]["ffmpeg"]["inputs"][0]["path"],
+            "rtsp://camera.invalid/live:",
         )
 
         ambig_int = cfg_mod.render_config_yml(

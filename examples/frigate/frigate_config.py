@@ -427,7 +427,7 @@ def resolve_rtsp_cameras(
         if name in seen_names:
             raise ValueError(f"duplicate Frigate camera name {name!r} in --rtsp-camera")
         safe_url = _redact_rtsp_url(url)
-        if not url or any(ch.isspace() or ch in "\"'\\" for ch in url):
+        if not url or any(ch.isspace() or ch in "\"'\\" or ord(ch) < 32 for ch in url):
             raise ValueError(f"invalid RTSP URL {safe_url!r} for camera {name!r}")
         try:
             parsed = urlsplit(url)
@@ -487,7 +487,7 @@ def render_config_yml(
             if name in cam_names or name in seen_ext:
                 raise ValueError(f"duplicate Frigate camera name {name!r}")
             safe_url = _redact_rtsp_url(url)
-            if not url or any(ch.isspace() or ch in "\"'\\" for ch in url):
+            if not url or any(ch.isspace() or ch in "\"'\\" or ord(ch) < 32 for ch in url):
                 raise ValueError(f"invalid RTSP URL {safe_url!r} for camera {name!r}")
             seen_ext.add(name)
 
@@ -616,7 +616,7 @@ def render_config_yml(
                     "    enabled: true",
                     "    ffmpeg:",
                     "      inputs:",
-                    f"        - path: rtsp://127.0.0.1:8554/{name}",
+                    f'        - path: "rtsp://127.0.0.1:8554/{name}"',
                     "          input_args: preset-rtsp-restream",
                     "          roles:",
                     "            - detect",
@@ -645,7 +645,7 @@ def render_config_yml(
                 ]
             )
         for name, url in ext_cameras:
-            yaml_url = f'"{url}"' if "#" in url else url
+            yaml_url = f'"{url}"'
             lines.extend(
                 [
                     f'  "{name}":',

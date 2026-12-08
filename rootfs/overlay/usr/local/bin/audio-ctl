@@ -516,6 +516,10 @@ def apply_mixer_controls(
                 )
                 if p_get.returncode == 0:
                     prev_val = _parse_amixer_cget_value(p_get.stdout)
+                    pushed = False
+                    if prev_val is not None:
+                        snapshot_out.append((name, "cset", prev_val))
+                        pushed = True
                     p_set = subprocess.run(
                         [amixer, "-c", str(card), "cset", f"name={name}", value],
                         capture_output=True,
@@ -523,10 +527,10 @@ def apply_mixer_controls(
                         check=False,
                     )
                     if p_set.returncode == 0:
-                        if prev_val is not None:
-                            snapshot_out.append((name, "cset", prev_val))
                         applied = True
                     else:
+                        if pushed:
+                            snapshot_out.pop()
                         last_err = p_set.stderr.strip()
                 else:
                     last_err = p_get.stderr.strip()
@@ -542,6 +546,10 @@ def apply_mixer_controls(
                         )
                         if p_sw_get.returncode == 0:
                             prev_sw = _parse_amixer_cget_value(p_sw_get.stdout)
+                            pushed = False
+                            if prev_sw is not None:
+                                snapshot_out.append((sw_name, "cset", prev_sw))
+                                pushed = True
                             p_sw_set = subprocess.run(
                                 [amixer, "-c", str(card), "cset", f"name={sw_name}", value],
                                 capture_output=True,
@@ -549,10 +557,10 @@ def apply_mixer_controls(
                                 check=False,
                             )
                             if p_sw_set.returncode == 0:
-                                if prev_sw is not None:
-                                    snapshot_out.append((sw_name, "cset", prev_sw))
                                 applied = True
                             else:
+                                if pushed:
+                                    snapshot_out.pop()
                                 last_err = p_sw_set.stderr.strip()
 
                     if not applied:
@@ -564,6 +572,10 @@ def apply_mixer_controls(
                         )
                         if p_sget.returncode == 0:
                             prev_s = _parse_amixer_sget_value(p_sget.stdout, value)
+                            pushed = False
+                            if prev_s is not None:
+                                snapshot_out.append((name, "sset", prev_s))
+                                pushed = True
                             p_sset = subprocess.run(
                                 [amixer, "-c", str(card), "sset", name, value],
                                 capture_output=True,
@@ -578,10 +590,10 @@ def apply_mixer_controls(
                                     check=False,
                                 )
                             if p_sset.returncode == 0:
-                                if prev_s is not None:
-                                    snapshot_out.append((name, "sset", prev_s))
                                 applied = True
                             else:
+                                if pushed:
+                                    snapshot_out.pop()
                                 last_err = p_sset.stderr.strip()
 
                 if not applied and not best_effort:

@@ -521,6 +521,126 @@ class TestHeadlessAudio(unittest.TestCase):
             final_st = json.loads(mixer_state.read_text(encoding="utf-8"))
             self.assertEqual(final_st["RX_CODEC_DMA_RX_0 Audio Mixer MultiMedia1"], "0,0")
 
+            # 3. SIGTERM arriving DURING an AudioReach mixer write (cset or sset fallback) after
+            # the control was mutated must still restore the prior value before exiting.
+            import signal
+
+            for mode in ("cset", "sset"):
+                sig_dir = td_path / f"sigterm_{mode}"
+                sig_bin = sig_dir / "bin"
+                sig_bin.mkdir(parents=True)
+                sig_state = sig_dir / "mixer_state.json"
+                sig_flag = sig_dir / "wrote_control"
+                sig_state.write_text(
+                    json.dumps(
+                        {
+                            "cset": {
+                                "RX_CODEC_DMA_RX_0 Audio Mixer MultiMedia1": "0,0",
+                                "MultiMedia3 Mixer TX_CODEC_DMA_TX_3": "0,0",
+                            },
+                            "sset": {"ADC1_MIXER": "off"},
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                target_op = mode
+                sig_amixer = sig_bin / "amixer"
+                sig_amixer.write_text(
+                    f"#!{sys.executable}\n"
+                    "import json, pathlib, sys, time\n"
+                    f"state_p = pathlib.Path({str(sig_state)!r})\n"
+                    f"flag_p = pathlib.Path({str(sig_flag)!r})\n"
+                    f"pause_op = {target_op!r}\n"
+                    "st = json.loads(state_p.read_text())\n"
+                    "op = sys.argv[3]\n"
+                    "if op == 'cget':\n"
+                    "    cname = sys.argv[4].removeprefix('name=')\n"
+                    "    if cname in st['cset']:\n"
+                    "        print(f\"numid=1,name='{cname}'\\n  : values={st['cset'][cname]}\")\n"
+                    "        sys.exit(0)\n"
+                    "    sys.exit(1)\n"
+                    "if op == 'cset':\n"
+                    "    cname = sys.argv[4].removeprefix('name=')\n"
+                    "    if cname in st['cset']:\n"
+                    "        st['cset'][cname] = sys.argv[5]\n"
+                    "        state_p.write_text(json.dumps(st))\n"
+                    "        if pause_op == 'cset' and sys.argv[5] == '1,1' and not flag_p.exists():\n"
+                    "            flag_p.write_text('1')\n"
+                    "            time.sleep(2.0)\n"
+                    "        sys.exit(0)\n"
+                    "    sys.exit(1)\n"
+                    "if op == 'sget':\n"
+                    "    sname = sys.argv[4]\n"
+                    "    if sname in st['sset']:\n"
+                    "        print(f\"Simple mixer control '{sname}',0\\n  Mono: Capture [{st['sset'][sname]}]\")\n"
+                    "        sys.exit(0)\n"
+                    "    sys.exit(1)\n"
+                    "if op == 'sset':\n"
+                    "    sname = sys.argv[4]\n"
+                    "    if sname in st['sset']:\n"
+                    "        val = sys.argv[5]\n"
+                    "        st['sset'][sname] = 'on' if val in ('1', 'on') else 'off'\n"
+                    "        state_p.write_text(json.dumps(st))\n"
+                    "        if pause_op == 'sset' and val in ('1', 'on') and not flag_p.exists():\n"
+                    "            flag_p.write_text('1')\n"
+                    "            time.sleep(2.0)\n"
+                    "        sys.exit(0)\n"
+                    "    sys.exit(1)\n"
+                    "sys.exit(1)\n",
+                    encoding="utf-8",
+                )
+                sig_amixer.chmod(0o755)
+                for tool_name in ("aplay", "arecord"):
+                    tbin = sig_bin / tool_name
+                    tbin.write_text(f"#!{sys.executable}\nimport sys\nsys.exit(0)\n", encoding="utf-8")
+                    tbin.chmod(0o755)
+
+                sig_env = dict(os.environ)
+                sig_env["PATH"] = f"{sig_bin}:{sig_env.get('PATH', '')}"
+                sig_env["HEADLESS_AUDIO_LOCK_DIR"] = str(lock_dir)
+                if mode == "cset":
+                    sig_cmd = [
+                        sys.executable,
+                        str(AUDIO_PATH),
+                        "--card",
+                        "0",
+                        "--backend",
+                        "qcom-audioreach",
+                        "play",
+                        str(wav),
+                    ]
+                else:
+                    sig_cmd = [
+                        sys.executable,
+                        str(AUDIO_PATH),
+                        "--card",
+                        "0",
+                        "--backend",
+                        "qcom-audioreach",
+                        "record",
+                        "-o",
+                        str(sig_dir / "cap.wav"),
+                        "--duration",
+                        "1",
+                    ]
+                sp = subprocess.Popen(sig_cmd, env=sig_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                try:
+                    w_dl = time.monotonic() + 3.0
+                    while time.monotonic() < w_dl and not sig_flag.exists():
+                        time.sleep(0.01)
+                    self.assertTrue(sig_flag.exists(), f"{mode} amixer stub never reached paused write")
+                    sp.send_signal(signal.SIGTERM)
+                    sp.communicate(timeout=5.0)
+                finally:
+                    if sp.poll() is None:
+                        sp.kill()
+                        sp.wait(timeout=2.0)
+
+                restored = json.loads(sig_state.read_text(encoding="utf-8"))
+                self.assertEqual(restored["cset"]["RX_CODEC_DMA_RX_0 Audio Mixer MultiMedia1"], "0,0")
+                self.assertEqual(restored["cset"]["MultiMedia3 Mixer TX_CODEC_DMA_TX_3"], "0,0")
+                self.assertEqual(restored["sset"]["ADC1_MIXER"], "off")
+
 
 class TestHeadlessHaptics(unittest.TestCase):
     def test_gain_and_pattern_parsing(self) -> None:
