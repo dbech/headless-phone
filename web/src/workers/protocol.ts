@@ -5,8 +5,8 @@ import type { RootfsCapabilities } from "../wasm/ext4-seed";
 
 export interface BootBundleResult {
   bootImg: Uint8Array;
-  vendorBootImg: Uint8Array;
-  dtboImg: Uint8Array;
+  vendorBootImg?: Uint8Array;
+  dtboImg?: Uint8Array;
   initBootImg?: Uint8Array;
   buildInfoText?: string;
   outerSha256?: string;
@@ -38,7 +38,10 @@ export type WorkerRequest =
         | { kind: "url"; url: string; expectedSize?: number; expectedSha256?: string }
         | { kind: "file"; file: File; expectedSha256?: string };
       expectedDevice?: string;
+      connectedProduct?: string;
       partitionLimits: DevicePartitionLimits;
+      requireVendorBoot: boolean;
+      requireDtbo: boolean;
       requireInitBoot: boolean;
     }
   | {

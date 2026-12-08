@@ -1,11 +1,15 @@
 # Example Frigate NVR configuration for Pixel 6 / 6 Pro (headless-phone)
 #
 # setup.sh renders /var/lib/headless-frigate/config/config.yml dynamically for
-# whichever 1 or 2 camera(s) you pass to `--cameras` (for example
-# `--cameras ultrawide,telephoto`, `--cameras rear,front`, or `--no-camera`).
-# This file is a reference template showing dual-lens Rear Ultrawide + Rear 4x
-# Telephoto with the Google Tensor Edge TPU ZMQ detector, full-sensor 4:3
-# 1600x1200@10fps capture/recording, and decoupled 960x720 detection.
+# whichever detector and camera(s) match your device:
+#   - Pixel 6 / 6 Pro (GS101): Tensor Edge TPU ZMQ detector + 1-2 internal lenses
+#     (`--cameras ultrawide,telephoto`, `--cameras rear,front`, or `--no-camera`).
+#   - Non-GS101 devices (e.g. Sony Xperia 1 IV / pdx223): auto-selects Frigate's
+#     built-in multi-core CPU detector (`detectors.cpu1`, `type: cpu`) and
+#     `--no-camera` for external LAN RTSP cameras (`--rtsp-camera NAME=rtsp://...`).
+# This file is a reference template showing Pixel 6 Pro dual-lens Rear Ultrawide
+# + Rear 4x Telephoto with the Google Tensor Edge TPU ZMQ detector, full-sensor
+# 4:3 1600x1200@10fps capture/recording, and decoupled 960x720 detection.
 
 mqtt:
   enabled: false

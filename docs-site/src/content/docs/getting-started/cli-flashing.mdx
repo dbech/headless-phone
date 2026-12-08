@@ -38,11 +38,11 @@ zstd -d userdata-raven.simg.zst
 simg2img userdata-raven.simg rootfs-raven.ext4
 ```
 
-*(If you built locally with `kernel/build.sh`, `initramfs/build.sh`, and `rootfs/build.sh`, substitute `out/raven/boot` and `out/raven/rootfs/rootfs-raven.ext4`.)*
+*(If you built locally with `kernel/build.sh`, `initramfs/build.sh`, and `rootfs/build.sh`, substitute `out/<device>/boot` and `out/<device>/rootfs/rootfs-<device>.ext4` — for example `out/raven/...` or `out/pdx223/...`.)*
 
 ## 2. Choose Your Inactive Slot & Flash with `tools/flash.py`
 
-Boot the phone into fastboot mode (hold **Volume Down** during reboot) and check which A/B slot is currently active so you flash onto the **opposite (inactive) slot**:
+Boot the phone into fastboot mode (hold **Volume Down** during reboot on Pixel, or hold **Volume Up** while plugging in USB-C on Sony Xperia 1 IV until the LED turns solid **blue**) and check which A/B slot is currently active so you flash onto the **opposite (inactive) slot**:
 
 ```bash
 fastboot getvar current-slot
@@ -58,8 +58,14 @@ fastboot getvar current-slot
 
 Always preview your plan with `--dry-run` before writing.
 
-<Aside type="tip" title="First-time AVB verification">
-  If Android Verified Boot (AVB) verification is still enabled on the target slot, pass `--vbmeta path/to/stock-vbmeta.img` on your first CLI flash. `tools/flash.py` validates the `AVB0` header and flashes `vbmeta_<slot>` with `--disable-verity --disable-verification`. *(Alternatively, the [WebUSB Installer](/getting-started/web-installer/) generates an empty AVB0 `vbmeta` automatically without needing a stock file.)*
+<Aside type="tip" title="First-time AVB verification (stock vbmeta or generated disabled vbmeta)">
+  If Android Verified Boot (AVB) verification is still enabled on the target slot, pass `--vbmeta <path>` on your first CLI flash. You can either supply a stock `vbmeta.img` **or** generate a clean 4 KiB unsigned verification-disabled `AVB0` image (`flags = 3`, zero proprietary files) with the bundled pure-Python helper:
+
+  ```bash
+  python3 tools/avb_footer.py make-vbmeta-disabled --output vbmeta-disabled.img
+  ```
+
+  `tools/flash.py` validates the `AVB0` header and flashes `vbmeta_<slot>` with `--disable-verity --disable-verification`. *(Alternatively, the [WebUSB Installer](/getting-started/web-installer/) generates this empty AVB0 `vbmeta` automatically.)*
 </Aside>
 
 <Tabs>
@@ -143,15 +149,53 @@ Always preview your plan with `--dry-run` before writing.
   </TabItem>
 </Tabs>
 
+## Flashing Sony Xperia 1 IV (`pdx223`)
+
+Sony's SM8450 ABL (`8450-0001_X_Boot_SM8450_LA2.0`) disables `fastboot boot` (so `--ram-boot` is not supported) and requires AVB v1.0 SHA-256 hash footers on `boot`, `vendor_boot`, and `dtbo` — which `initramfs/build.sh pdx223` appends automatically via `AVB_HASH_FOOTER=1`.
+
+### Keeping Stock Sony Android Untouched on Slot `b`
+
+Flash `headless-phone` onto **Slot `a`** while leaving stock Sony Android's boot partitions untouched on **Slot `b`** (remember that `userdata` is still shared across slots on Android A/B devices, so back up Android data before passing `--userdata`):
+
+```bash
+# 1. First flash on a fresh slot: generate an unsigned 4 KiB disabled vbmeta (flags=3)
+python3 tools/avb_footer.py make-vbmeta-disabled --output vbmeta-disabled.img
+
+# 2. Preview the complete flash plan against Slot a
+python3 tools/flash.py \
+  --boot-dir out/pdx223/boot \
+  --slot a \
+  --vbmeta vbmeta-disabled.img \
+  --userdata out/pdx223/rootfs/userdata-pdx223.simg \
+  --dry-run
+
+# 3. Flash Slot a + userdata and reboot into Debian 13 (mainline Linux v7.3.8)
+python3 tools/flash.py \
+  --boot-dir out/pdx223/boot \
+  --slot a \
+  --vbmeta vbmeta-disabled.img \
+  --userdata out/pdx223/rootfs/userdata-pdx223.simg \
+  --reboot
+```
+
+*(For flash-time Wi-Fi/SSH `cloud-init` seeding, pass raw `out/pdx223/rootfs/rootfs-pdx223.ext4` with `--hostname`, `--wifi-ssid`, `--wifi-psk`, and `--ssh-key` just like Options B–D above. On subsequent kernel/boot updates to Slot `a`, omit `--vbmeta` and `--userdata`.)*
+
+### Regional Model Aliases (`--device` and `fastboot_products`)
+
+Sony Xperia 1 IV hardware reports regional fastboot product names (`XQ-CT72`, `XQ-CT54`, `XQ-CT62`, or `pdx223`) depending on market SKU. `initramfs/build.sh` embeds `FASTBOOT_PRODUCTS` from `devices/pdx223/device.env` into `boot-manifest.json` as `"fastboot_products": ["pdx223", "XQ-CT72", "XQ-CT54", "XQ-CT62"]`:
+
+- **Default (no `--device`, or `--device pdx223`):** `tools/flash.py` accepts any connected product in `boot-manifest.json`'s `fastboot_products` allowlist while rejecting unrelated devices.
+- **Pinned SKU check (e.g. `--device XQ-CT72`):** Narrows preflight strictly to that exact fastboot product string while still verifying it belongs to the bundle's `fastboot_products` list.
+
 ## `tools/flash.py` Flag Reference
 
 | Flag | Description |
 |---|---|
 | `--boot-dir <PATH>` *(required)* | Directory containing boot images and optional `boot-manifest.json`. |
-| `--device <CODENAME>` | Expected `fastboot` `product` codename (defaults to `boot-manifest.json`'s `device`). |
+| `--device <CODENAME>` | Expected `fastboot` `product` string (defaults to `boot-manifest.json`'s `device` and accepts any alias listed in `fastboot_products`, or pins one specific allowed alias such as `XQ-CT72`). |
 | `--slot {a,b,none}` | Target A/B slot (`a`/`b`), or `none` for non-A/B devices. Required unless `--ram-boot` is set. |
 | `--userdata <PATH>` | Debian rootfs image (`.simg` or raw `.ext4`). Must be raw `.ext4` when passing any seed option. |
-| `--vbmeta <PATH>` | Stock AVB0 `vbmeta.img` flashed to `vbmeta[_<slot>]` with `--disable-verity --disable-verification`. |
+| `--vbmeta <PATH>` | Stock AVB0 `vbmeta.img` or a generated disabled image from `tools/avb_footer.py make-vbmeta-disabled`, flashed to `vbmeta[_<slot>]` with `--disable-verity --disable-verification`. |
 | `--serial <STR>` | Pin a specific fastboot serial (required when >1 fastboot device is connected). |
 | `--config <PATH>` | YAML provisioning config file (requires `pyyaml`). CLI seed flags override YAML keys. |
 | `--hostname`, `--user`, `--password` | Override hostname, admin user (default `pixel`), or password. |
@@ -160,7 +204,7 @@ Always preview your plan with `--dry-run` before writing.
 | `--wifi-ssid`, `--wifi-psk` | Wi-Fi credentials for `wlan0` (omit `--wifi-psk` for open networks). |
 | `--static-ip <CIDR>`, `--gateway <IP>`, `--dns <IP>` | Static IPv4 config for wired interfaces (`en*` and `eth*`); `--dns` is repeatable. |
 | `--keep-stock-partition <PART>` | Repeatable (`init_boot`, `vendor_boot`, `vendor_kernel_boot`, `dtbo`). Explicitly allow omitting an existing device boot partition. |
-| `--ram-boot` | Non-destructive RAM-only boot (`fastboot boot boot.img`). Cannot combine with `--slot`, `--userdata`, or `--vbmeta`. |
+| `--ram-boot` | Non-destructive RAM-only boot (`fastboot boot boot.img`). Cannot combine with `--slot`, `--userdata`, or `--vbmeta` *(unsupported on bootloaders that disable `fastboot boot`, such as Sony SM8450 ABL)*. |
 | `--force-ram-boot` | Allow `--ram-boot` even when `vendor_boot`/`vendor_kernel_boot`/`init_boot` exist in `--boot-dir`. |
 | `--allow-storage-boot` | Allow `--ram-boot` with a non-shell image that may mount `userdata`. |
 | `--dry-run` | Validate all local files, binary headers, and seed config, then print fastboot commands without running them. |
@@ -171,7 +215,7 @@ Always preview your plan with `--dry-run` before writing.
 Before writing a single byte to flash, `tools/flash.py` enforces:
 
 1. **Boot-bundle integrity & binary headers:** Validates `boot-manifest.json` (`schema_version == 1`, exact byte sizes, safe filenames) plus binary magic headers (`ANDROID!` v0–v4, `VNDRBOOT`, DTBO, `AVB0`).
-2. **Device & slot verification:** Pins one serial, verifies `unlocked == yes` and `product == <device>`, refuses `--slot none` on A/B devices (requiring positive unslotted evidence), and refuses `--slot a|b` on non-A/B devices.
+2. **Device & slot verification:** Pins one serial, verifies `unlocked == yes` and `product` matches `device` (or a declared `fastboot_products` alias such as `XQ-CT72`), refuses `--slot none` on A/B devices (requiring positive unslotted evidence), and refuses `--slot a|b` on non-A/B devices.
 3. **Companion partition guard:** Detects existing `init_boot`, `vendor_boot`, `vendor_kernel_boot`, and `dtbo` partitions on the device and refuses to silently skip them unless included in `--boot-dir` or listed with `--keep-stock-partition`.
 4. **Partition size checks:** Verifies every image fits `partition-size:<target>` — for Android sparse `.simg` files (`0xED26FF3A`), checks the **uncompressed** size (`blk_sz * total_blks`), not compressed file size.
 5. **Safe execution order:** Flashes `vbmeta`, boot partitions, and `userdata` first, then calls `fastboot --set-active=<slot>` **only after every flash command succeeds**.

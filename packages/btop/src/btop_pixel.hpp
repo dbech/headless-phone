@@ -555,6 +555,7 @@ inline std::string detect_soc_name(const std::filesystem::path& proc_root = "/pr
 		if (lc.find("google,zumapro") != std::string::npos) return "Google Tensor G4";
 		if (lc.find("google,zuma") != std::string::npos) return "Google Tensor G3";
 		if (lc.find("google,laguna") != std::string::npos) return "Google Tensor G5";
+		if (lc.find("qcom,sm8450") != std::string::npos) return "Qualcomm Snapdragon 8 Gen 1";
 	}
 	if (auto model = detail::read_text_file(proc_root / "device-tree" / "model", 256)) {
 		std::string cleaned = detail::trim_copy(*model);
@@ -584,12 +585,19 @@ inline UsbPdStatus read_usb_pd_status(const std::filesystem::path& sysfs_root = 
 		auto type_raw = detail::read_text_file(entry / "type", 64);
 		const std::string ptype = type_raw ? detail::to_lower_ascii(detail::trim_copy(*type_raw)) : "";
 		const bool is_tcpm = fname.starts_with("tcpm-source-psy");
-		const bool is_ext = is_tcpm or ptype == "usb" or ptype == "mains" or fname == "usb" or fname == "main-charger";
+		const bool is_ext = is_tcpm
+			or ptype.starts_with("usb")
+			or ptype == "mains"
+			or fname == "usb"
+			or fname == "main-charger"
+			or fname.ends_with("-usb");
 		if (not is_ext) continue;
 
-		bool is_pd = false;
+		bool is_pd = ptype.starts_with("usb_pd");
 		if (auto usb_type = detail::read_text_file(entry / "usb_type", 128)) {
-			if (usb_type->find("[PD]") != std::string::npos or usb_type->find("[PD_PPS]") != std::string::npos) {
+			if (usb_type->find("[PD]") != std::string::npos
+				or usb_type->find("[PD_PPS]") != std::string::npos
+				or usb_type->find("[PD_DRP]") != std::string::npos) {
 				is_pd = true;
 			}
 		}

@@ -378,6 +378,12 @@ void test_soc_name_and_usb_pd() {
 	CHECK(not Pixel::is_tensor_soc(proc));
 	CHECK(Pixel::detect_soc_name(proc) == "Raspberry Pi 5 Model B");
 
+	std::string compat_sm8450("sony,pdx223\0qcom,sm8450\0", 24);
+	write_file(proc / "device-tree/compatible", compat_sm8450);
+	write_file(proc / "device-tree/model", "Sony Xperia 1 IV\0");
+	CHECK(not Pixel::is_tensor_soc(proc));
+	CHECK(Pixel::detect_soc_name(proc) == "Qualcomm Snapdragon 8 Gen 1");
+
 	// USB-PD online via tcpm-source-psy
 	const fs::path tcpm = sys / "class/power_supply/tcpm-source-psy-i2c-max77759tcpc";
 	write_file(tcpm / "type", "USB\n");
@@ -425,6 +431,39 @@ void test_soc_name_and_usb_pd() {
 	auto off = Pixel::read_usb_pd_status(sys);
 	CHECK(not off.ac_online);
 	CHECK(off.label.empty());
+
+	// Qualcomm SM8450 qcom-battmgr-usb (USB_PD_DRP, USB_PD_PPS, [PD_DRP], and -usb fallback)
+	TempDir tmp_qcom("qcom_usb");
+	const fs::path qsys = tmp_qcom.path / "sys";
+	const fs::path qusb = qsys / "class/power_supply/qcom-battmgr-usb";
+	write_file(qusb / "type", "USB_PD_DRP\n");
+	write_file(qusb / "online", "1\n");
+	write_file(qusb / "voltage_now", "9000000\n");
+	write_file(qusb / "current_now", "2000000\n");
+	auto qpd = Pixel::read_usb_pd_status(qsys);
+	CHECK(qpd.ac_online);
+	CHECK(qpd.is_pd);
+	CHECK(qpd.voltage_mv == 9000);
+	CHECK(qpd.current_ma == 2000);
+	CHECK(qpd.label == "PD 9V");
+
+	// [PD_DRP] in usb_type with generic USB type
+	write_file(qusb / "type", "USB\n");
+	write_file(qusb / "usb_type", "C SDP DCP [PD_DRP]\n");
+	auto qdrp = Pixel::read_usb_pd_status(qsys);
+	CHECK(qdrp.ac_online);
+	CHECK(qdrp.is_pd);
+	CHECK(qdrp.label == "PD 9V");
+
+	// Missing type file falls back to -usb filename suffix
+	fs::remove(qusb / "type");
+	write_file(qusb / "usb_type", "C [SDP] DCP\n");
+	write_file(qusb / "voltage_now", "5000000\n");
+	auto qfallback = Pixel::read_usb_pd_status(qsys);
+	CHECK(qfallback.ac_online);
+	CHECK(not qfallback.is_pd);
+	CHECK(qfallback.voltage_mv == 5000);
+	CHECK(qfallback.label == "USB 5V");
 }
 
 void test_odpm_startup_unreadable_and_per_rail_staleness() {

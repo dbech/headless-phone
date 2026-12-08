@@ -84,7 +84,10 @@ export class ImagePipelineClient {
         | { kind: "url"; url: string; expectedSize?: number; expectedSha256?: string }
         | { kind: "file"; file: File; expectedSha256?: string };
       expectedDevice?: string;
+      connectedProduct?: string;
       partitionLimits: DevicePartitionLimits;
+      requireVendorBoot: boolean;
+      requireDtbo: boolean;
       requireInitBoot: boolean;
     },
     onProgress?: (ev: WorkerProgressEvent) => void
@@ -94,7 +97,10 @@ export class ImagePipelineClient {
         type: "prepare_boot_bundle",
         source: params.source,
         expectedDevice: params.expectedDevice,
+        connectedProduct: params.connectedProduct,
         partitionLimits: params.partitionLimits,
+        requireVendorBoot: params.requireVendorBoot,
+        requireDtbo: params.requireDtbo,
         requireInitBoot: params.requireInitBoot,
       },
       onProgress

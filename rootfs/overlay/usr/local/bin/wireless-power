@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
-"""Pixel 6 / 6 Pro (GS101) Qi Wireless Charging & Reverse Battery Share CLI.
+"""Qi Wireless Charging & Reverse Battery Share CLI.
 
-Reads Qi wireless receiver telemetry and controls Renesas/IDT P9412 (`p9221`)
-reverse wireless power transmission (Battery Share / RTX) directly via sysfs.
+Reads Qi wireless receiver telemetry across standard Linux `power_supply`
+wireless supplies (e.g. Qualcomm `qcom-battmgr-wls` on Sony Xperia 1 IV
+`pdx223`, or Pixel 6 / 6 Pro `wireless`) and controls Renesas/IDT P9412
+(`p9221`) reverse wireless power transmission (Battery Share / RTX) when
+present.
 
 Subcommands:
   status   Show Qi RX telemetry, Battery Share TX state, and battery SOC.
@@ -20,16 +23,20 @@ import sys
 import time
 from typing import Any
 
+DEFAULT_PSY_SYSFS = pathlib.Path("/sys/class/power_supply")
 DEFAULT_WIRELESS_PSY = pathlib.Path("/sys/class/power_supply/wireless")
 DEFAULT_BATTERY_PSY = pathlib.Path("/sys/class/power_supply/battery")
 DEFAULT_P9221_FALLBACK = pathlib.Path("/sys/bus/i2c/devices/8-003c")
 
 
 def _read_text(path: pathlib.Path) -> str | None:
+    # Read raw bytes rather than read_text(): on Python 3.13, sysfs attributes
+    # that return -ENODATA mid-read (e.g. qcom-battmgr before ADSP is ready)
+    # can surface as TypeError inside incremental codecs.
     try:
-        val = path.read_text(encoding="utf-8", errors="replace").strip()
+        val = path.read_bytes().decode("utf-8", errors="replace").strip()
         return val if val != "" else None
-    except OSError:
+    except (OSError, TypeError):
         return None
 
 
@@ -46,32 +53,88 @@ def _read_int(path: pathlib.Path, *, reject_negative: bool = False) -> int | Non
     return val
 
 
+def discover_wireless_psy(psy_sysfs: pathlib.Path = DEFAULT_PSY_SYSFS) -> pathlib.Path | None:
+    """Locate a Linux wireless charging power_supply (`wireless` or `type == 'Wireless'`)."""
+    if not psy_sysfs.is_dir():
+        return None
+    preferred = psy_sysfs / "wireless"
+    if preferred.is_dir():
+        return preferred
+    for entry in sorted(psy_sysfs.iterdir()):
+        if not entry.is_dir():
+            continue
+        ptype = _read_text(entry / "type")
+        if (ptype and ptype.lower() == "wireless") or entry.name.lower() == "wireless":
+            return entry
+    return None
+
+
+def discover_battery_psy(psy_sysfs: pathlib.Path = DEFAULT_PSY_SYSFS) -> pathlib.Path | None:
+    """Locate a Linux battery power_supply (`battery` or `type == 'Battery'`)."""
+    if not psy_sysfs.is_dir():
+        return None
+    preferred = psy_sysfs / "battery"
+    if preferred.is_dir():
+        return preferred
+    for entry in sorted(psy_sysfs.iterdir()):
+        if not entry.is_dir():
+            continue
+        ptype = _read_text(entry / "type")
+        if (ptype and ptype.lower() == "battery") or entry.name.lower() == "battery":
+            return entry
+    return None
+
+
 def discover_p9221_dir(
     wireless_psy: pathlib.Path = DEFAULT_WIRELESS_PSY,
-    fallback: pathlib.Path = DEFAULT_P9221_FALLBACK,
+    fallback: pathlib.Path | None = DEFAULT_P9221_FALLBACK,
 ) -> pathlib.Path | None:
-    """Resolve the p9221/p9412 I2C sysfs directory."""
+    """Resolve the Renesas p9221/p9412 I2C sysfs directory (if present)."""
     dev_link = wireless_psy / "device"
     if dev_link.exists():
         resolved = dev_link.resolve()
         if (resolved / "rtx").exists():
             return resolved
-    if (fallback / "rtx").exists():
-        return fallback
+    if fallback is not None and (wireless_psy == DEFAULT_WIRELESS_PSY or fallback != DEFAULT_P9221_FALLBACK):
+        if (fallback / "rtx").exists():
+            return fallback
     return None
 
 
 def collect_status(
-    wireless_psy: pathlib.Path = DEFAULT_WIRELESS_PSY,
-    battery_psy: pathlib.Path = DEFAULT_BATTERY_PSY,
+    wireless_psy: pathlib.Path | None = None,
+    battery_psy: pathlib.Path | None = None,
     p9221_dir: pathlib.Path | None = None,
+    *,
+    psy_sysfs: pathlib.Path = DEFAULT_PSY_SYSFS,
 ) -> dict[str, Any]:
-    """Read Qi RX and Reverse Wireless TX telemetry."""
+    """Read Qi RX and (when supported by p9221) Reverse Wireless TX telemetry."""
+    if wireless_psy is None:
+        wireless_psy = discover_wireless_psy(psy_sysfs) or DEFAULT_WIRELESS_PSY
+    if battery_psy is None:
+        battery_psy = discover_battery_psy(psy_sysfs) or DEFAULT_BATTERY_PSY
     if p9221_dir is None:
         p9221_dir = discover_p9221_dir(wireless_psy)
 
+    wpsy_present = wireless_psy.is_dir()
+    if p9221_dir is not None:
+        backend: str | None = "p9221"
+        driver_present = True
+        rtx_supported = True
+    elif wpsy_present:
+        backend = "power_supply"
+        driver_present = True
+        rtx_supported = False
+    else:
+        backend = None
+        driver_present = False
+        rtx_supported = False
+
     rx_online = bool(_read_int(wireless_psy / "online") or 0)
-    rx_present = bool(_read_int(wireless_psy / "present") or 0)
+    rx_present_raw = _read_int(wireless_psy / "present")
+    rx_present: bool | None = (
+        bool(rx_present_raw) if rx_present_raw is not None else (True if rx_online else None)
+    )
     rx_voltage_uv = _read_int(wireless_psy / "voltage_now", reject_negative=True)
     rx_current_ua = _read_int(wireless_psy / "current_now", reject_negative=True)
     rx_temp_decidegc = _read_int(wireless_psy / "temp")
@@ -83,7 +146,11 @@ def collect_status(
     rtx_connected = bool(_read_int(p9221_dir / "is_rtx_connected") or 0) if p9221_dir else False
 
     return {
-        "driver_present": p9221_dir is not None,
+        "driver_present": driver_present,
+        "backend": backend,
+        "rtx_supported": rtx_supported,
+        "wireless_psy": str(wireless_psy) if wpsy_present else None,
+        "battery_psy": str(battery_psy) if battery_psy.is_dir() else None,
         "p9221_sysfs": str(p9221_dir) if p9221_dir else None,
         "battery_soc_pct": battery_soc,
         "rx": {
@@ -115,15 +182,25 @@ def set_rtx(
     *,
     min_soc: int = 20,
     force: bool = False,
-    wireless_psy: pathlib.Path = DEFAULT_WIRELESS_PSY,
-    battery_psy: pathlib.Path = DEFAULT_BATTERY_PSY,
+    wireless_psy: pathlib.Path | None = None,
+    battery_psy: pathlib.Path | None = None,
     p9221_dir: pathlib.Path | None = None,
+    psy_sysfs: pathlib.Path = DEFAULT_PSY_SYSFS,
     settle_s: float = 0.25,
 ) -> dict[str, Any]:
     """Turn Reverse Wireless Power Share (Battery Share TX) on or off safely."""
+    if wireless_psy is None:
+        wireless_psy = discover_wireless_psy(psy_sysfs) or DEFAULT_WIRELESS_PSY
+    if battery_psy is None:
+        battery_psy = discover_battery_psy(psy_sysfs) or DEFAULT_BATTERY_PSY
     if p9221_dir is None:
         p9221_dir = discover_p9221_dir(wireless_psy)
     if p9221_dir is None:
+        if wireless_psy.is_dir():
+            raise RuntimeError(
+                f"reverse wireless power share (RTX) is only supported on Renesas P9412 (p9221) controllers "
+                f"(detected RX-only wireless supply '{wireless_psy.name}')"
+            )
         raise FileNotFoundError("p9221/p9412 wireless charger controller not found in sysfs")
 
     if not (0 <= min_soc <= 100):
@@ -144,7 +221,7 @@ def set_rtx(
         f.write("1\n" if enable else "0\n")
     if settle_s > 0:
         time.sleep(settle_s)
-    return collect_status(wireless_psy, battery_psy, p9221_dir)
+    return collect_status(wireless_psy, battery_psy, p9221_dir, psy_sysfs=psy_sysfs)
 
 
 def _print_status(data: dict[str, Any], as_json: bool) -> None:
@@ -153,17 +230,26 @@ def _print_status(data: dict[str, Any], as_json: bool) -> None:
         return
     rx = data["rx"]
     rtx = data["rtx"]
-    print(f"Qi Wireless Controller: {data['p9221_sysfs'] or 'NOT FOUND'}")
+    if data.get("backend") == "p9221":
+        ctrl_desc = data["p9221_sysfs"]
+    elif data.get("backend") == "power_supply":
+        ctrl_desc = f"{data['wireless_psy']} (power_supply, RX-only)"
+    else:
+        ctrl_desc = "NOT FOUND"
+    print(f"Qi Wireless Controller: {ctrl_desc}")
     print(f"  Battery SOC: {data['battery_soc_pct']}%")
     print(
         f"  Wireless RX: {'ONLINE' if rx['online'] else 'idle'} "
         f"(present={rx['present']}, V={rx['voltage_v']}V, I={rx['current_ma']}mA, "
         f"temp={rx['temp_c']}C, fw={rx['fw_rev']})"
     )
-    print(
-        f"  Battery Share TX (RTX): {'ACTIVE' if rtx['enabled'] else 'off'} "
-        f"(status={rtx['status']}, connected={rtx['connected']}, err={rtx['err']})"
-    )
+    if data.get("rtx_supported", True):
+        print(
+            f"  Battery Share TX (RTX): {'ACTIVE' if rtx['enabled'] else 'off'} "
+            f"(status={rtx['status']}, connected={rtx['connected']}, err={rtx['err']})"
+        )
+    else:
+        print("  Battery Share TX (RTX): unsupported (only supported on Renesas P9412 p9221)")
 
 
 def cmd_status(args: argparse.Namespace) -> int:
@@ -183,15 +269,21 @@ def cmd_rtx(args: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="wireless-power", description="Pixel 6 / 6 Pro Qi Wireless RX & Reverse Battery Share CLI")
+    p = argparse.ArgumentParser(
+        prog="wireless-power",
+        description="Qi Wireless RX telemetry and Renesas P9412 Reverse Battery Share CLI",
+    )
     p.add_argument("--json", action="store_true", help="Emit JSON output")
     sub = p.add_subparsers(dest="command", required=True)
-    sub.add_parser("status", help="Show Qi RX and Reverse TX status").set_defaults(func=cmd_status)
+    p_status = sub.add_parser("status", help="Show Qi RX and Reverse TX status")
+    p_status.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+    p_status.set_defaults(func=cmd_status)
 
     p_rtx = sub.add_parser("rtx", help="Control Reverse Wireless Power Share (Battery Share)")
     p_rtx.add_argument("action", choices=("on", "off", "status"), help="Action to perform")
     p_rtx.add_argument("--min-soc", type=int, default=20, help="Refuse enabling TX below this battery %% (default: 20)")
     p_rtx.add_argument("--force", action="store_true", help="Ignore --min-soc guard")
+    p_rtx.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
     p_rtx.set_defaults(func=cmd_rtx)
     return p
 

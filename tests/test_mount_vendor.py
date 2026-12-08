@@ -8,6 +8,7 @@ import hashlib
 import importlib.machinery
 import importlib.util
 import io
+import os
 import pathlib
 import struct
 import subprocess
@@ -252,7 +253,8 @@ class TestHeadlessMountVendorLifecycle(unittest.TestCase):
                 self.assertTrue(hmv.mount_vendor(sup_both, mp, "_b"))
             self.assertEqual(tables_seen, ["0 2000 linear 259:10 4096\n"])
 
-            # Case 2: slot _b lacks vendor_b -> falls back to slot 0 vendor_a (sector 2048, 1000 sectors).
+            # Case 2: slot _b lacks vendor_b -> Pixel (allow_slot_fallback=True) falls back to slot 0 vendor_a,
+            # while Xperia/Qualcomm (allow_slot_fallback=False) refuses cross-slot fallback!
             sup_a_only = self._make_two_slot_super(td, populate_b=False)
             tables_seen.clear()
             with (
@@ -263,6 +265,9 @@ class TestHeadlessMountVendorLifecycle(unittest.TestCase):
                 mock.patch.object(hmv.subprocess, "run", side_effect=fake_run),
             ):
                 self.assertTrue(hmv.mount_vendor(sup_a_only, mp, "_b"))
+                self.assertFalse(hmv.mount_vendor(sup_a_only, mp, "_b", noexec=True, allow_slot_fallback=False))
+                # Missing/conflicting slot metadata (preferred_suffix=None) MUST fail closed when allow_slot_fallback=False!
+                self.assertFalse(hmv.mount_vendor(sup_a_only, mp, None, noexec=True, allow_slot_fallback=False))
             self.assertEqual(tables_seen, ["0 1000 linear 259:10 2048\n"])
 
     def test_existing_mount_requires_verified_readonly_dm(self) -> None:
@@ -284,6 +289,92 @@ class TestHeadlessMountVendorLifecycle(unittest.TestCase):
                 mock.patch.object(hmv, "verify_readonly_dm", return_value=True),
             ):
                 self.assertTrue(hmv.mount_vendor(sup, mp, "_a"))
+                # Xperia firmware-staging path (noexec=True) MUST reject ro-only existing mounts!
+                self.assertFalse(hmv.mount_vendor(sup, mp, "_a", noexec=True))
+
+            with (
+                mock.patch.object(hmv, "build_dm_table", return_value="0 1000 linear 259:10 2048\n"),
+                mock.patch.object(
+                    hmv,
+                    "get_mount_entry",
+                    return_value=("/dev/dm-0", ["ro", "nosuid", "nodev", "noexec", "relatime"]),
+                ),
+                mock.patch.object(hmv, "same_block_device", return_value=True),
+                mock.patch.object(hmv, "verify_readonly_dm", return_value=True),
+            ):
+                self.assertTrue(hmv.mount_vendor(sup, mp, "_a", noexec=True))
+
+    def test_noexec_mount_enforces_and_verifies_ro_nosuid_nodev_noexec(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            sup = self._make_two_slot_super(td, populate_b=False)
+            mp = pathlib.Path(td) / "vendor"
+            cmds: list[list[str]] = []
+
+            def ok_run(cmd, **kwargs):
+                cmds.append(cmd)
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            # Happy path: fresh mount passes -o ro,nosuid,nodev,noexec and post-mount verifies all 4 flags.
+            with (
+                mock.patch.object(hmv, "build_dm_table", return_value="0 1000 linear 259:10 2048\n"),
+                mock.patch.object(
+                    hmv,
+                    "get_mount_entry",
+                    side_effect=[None, ("/dev/dm-0", ["ro", "nosuid", "nodev", "noexec", "relatime"])],
+                ),
+                mock.patch.object(hmv, "same_block_device", return_value=True),
+                mock.patch.object(hmv, "verify_readonly_dm", return_value=True),
+                mock.patch.object(pathlib.Path, "exists", return_value=False),
+                mock.patch.object(hmv.subprocess, "run", side_effect=ok_run),
+            ):
+                self.assertTrue(hmv.mount_vendor(sup, mp, "_a", noexec=True))
+            mount_cmds = [c for c in cmds if c[0] == "mount"]
+            self.assertEqual(mount_cmds, [["mount", "-o", "ro,nosuid,nodev,noexec", f"/dev/mapper/{hmv.DM_NAME}", str(mp)]])
+
+            # Post-mount missing noexec fails closed, unmounts, and removes newly created DM device.
+            cmds.clear()
+            with (
+                mock.patch.object(hmv, "build_dm_table", return_value="0 1000 linear 259:10 2048\n"),
+                mock.patch.object(
+                    hmv,
+                    "get_mount_entry",
+                    side_effect=[None, ("/dev/dm-0", ["ro", "relatime"])],
+                ),
+                mock.patch.object(hmv, "same_block_device", return_value=True),
+                mock.patch.object(hmv, "verify_readonly_dm", return_value=True),
+                mock.patch.object(pathlib.Path, "exists", return_value=False),
+                mock.patch.object(hmv.subprocess, "run", side_effect=ok_run),
+            ):
+                self.assertFalse(hmv.mount_vendor(sup, mp, "_a", noexec=True))
+            self.assertEqual([c[0] for c in cmds], ["dmsetup", "mount", "umount", "dmsetup"])
+
+            # main() enables noexec + active-slot-only when QCOM_FIRMWARE_SUBDIR is set, and keeps Pixel ro + fallback when empty.
+            for qcom_subdir, expect_qcom in (("qcom/sm8450/Sony/pdx223", True), ("", False)):
+                with (
+                    mock.patch.object(
+                        hmv,
+                        "read_config",
+                        return_value={
+                            "BOOT_DEVICE": "1d84000.ufshc",
+                            "WIFI_MODULE": "",
+                            "VENDOR_MODULES": "",
+                            "QCOM_FIRMWARE_SUBDIR": qcom_subdir,
+                            "QCOM_AUDIOREACH_TPLG": "",
+                        },
+                    ),
+                    mock.patch.object(hmv, "wait_for_super_device", return_value=sup),
+                    mock.patch.object(hmv, "read_slot_suffix", return_value="_a"),
+                    mock.patch.object(hmv, "mount_vendor", return_value=True) as mock_mv,
+                    mock.patch.object(hmv, "stage_qcom_firmware"),
+                ):
+                    self.assertEqual(hmv.main(["--mountpoint", str(mp), "--no-modprobe"]), 0)
+                    mock_mv.assert_called_once_with(
+                        sup,
+                        mp,
+                        "_a",
+                        noexec=expect_qcom,
+                        allow_slot_fallback=not expect_qcom,
+                    )
 
     def test_refuses_writable_or_mismatched_existing_dm_without_removing_it(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -364,6 +455,702 @@ class TestHeadlessMountVendorLifecycle(unittest.TestCase):
             mock.patch.object(hmv, "wait_for_super_device", return_value=None),
         ):
             self.assertEqual(hmv.main(["--wait-seconds", "0"]), 0)
+
+    def test_pil_squash_elf32_and_elf64_and_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            # Build a minimal valid ELF32 .mdt with 2 program headers (b00 @ 0, b01 @ 0x100)
+            hdr32 = bytearray(52 + 2 * 32)
+            hdr32[0:4] = b"\x7fELF"
+            hdr32[4] = 1  # ELFCLASS32
+            struct.pack_into("<I", hdr32, 28, 52)  # e_phoff
+            struct.pack_into("<HH", hdr32, 42, 32, 2)  # e_phentsize, e_phnum
+            seg0 = bytes(hdr32)
+            seg1 = b"ADSP_PAYLOAD_DATA"
+            struct.pack_into("<8I", hdr32, 52, 0, 0, 0, 0, len(seg0), len(seg0), 0, 0)
+            struct.pack_into("<8I", hdr32, 52 + 32, 1, 0x100, 0, 0, len(seg1), len(seg1), 5, 0)
+            seg0 = bytes(hdr32)
+            (root / "adsp.mdt").write_bytes(seg0)
+            (root / "adsp.b00").write_bytes(seg0)
+            (root / "adsp.b01").write_bytes(seg1)
+
+            out_mbn = root / "out" / "adsp.mbn"
+            sz = hmv.pil_squash(root / "adsp.mdt", out_mbn)
+            self.assertEqual(sz, 0x100 + len(seg1))
+            got = out_mbn.read_bytes()
+            self.assertEqual(got[: len(seg0)], seg0)
+            self.assertEqual(got[0x100 : 0x100 + len(seg1)], seg1)
+
+            # ELF64 test
+            hdr64 = bytearray(64 + 2 * 56)
+            hdr64[0:4] = b"\x7fELF"
+            hdr64[4] = 2  # ELFCLASS64
+            struct.pack_into("<Q", hdr64, 32, 64)
+            struct.pack_into("<HH", hdr64, 54, 56, 2)
+            seg64_1 = b"ZAP64!"
+            struct.pack_into("<II6Q", hdr64, 64, 0, 0, 0, 0, 0, len(hdr64), len(hdr64), 0)
+            struct.pack_into("<II6Q", hdr64, 64 + 56, 1, 5, 0x200, 0, 0, len(seg64_1), len(seg64_1), 0)
+            seg64_0 = bytes(hdr64)
+            (root / "zap.mdt").write_bytes(seg64_0)
+            (root / "zap.b00").write_bytes(seg64_0)
+            (root / "zap.b01").write_bytes(seg64_1)
+            out_zap = root / "out" / "zap.mbn"
+            self.assertEqual(hmv.pil_squash(root / "zap.mdt", out_zap), 0x200 + len(seg64_1))
+            self.assertEqual(out_zap.read_bytes()[0x200:], seg64_1)
+
+            # Segment length mismatch fails closed
+            (root / "adsp.b01").write_bytes(b"SHORT")
+            with self.assertRaisesRegex(ValueError, "length"):
+                hmv.pil_squash(root / "adsp.mdt", out_mbn)
+
+            # Invalid magic fails closed
+            (root / "bad.mdt").write_bytes(b"NOPE" * 20)
+            with self.assertRaisesRegex(ValueError, "not a valid ELF"):
+                hmv.pil_squash(root / "bad.mdt", root / "out" / "bad.mbn")
+
+            # Hostile 64-bit offsets (both > MAX_PIL_MBN_SIZE and 2**63) fail closed without sparse blowup
+            for hostile_off in (1 << 40, 1 << 63):
+                h64 = bytearray(64 + 56)
+                h64[0:4] = b"\x7fELF"
+                h64[4] = 2
+                struct.pack_into("<Q", h64, 32, 64)
+                struct.pack_into("<HH", h64, 54, 56, 1)
+                struct.pack_into("<II6Q", h64, 64, 1, 5, hostile_off, 0, 0, 16, 16, 0)
+                (root / "hostile.mdt").write_bytes(bytes(h64))
+                with self.assertRaisesRegex(ValueError, "exceeds max PIL size"):
+                    hmv.pil_squash(root / "hostile.mdt", root / "out" / "hostile.mbn")
+
+            # Overlapping segments fail closed
+            ov32 = bytearray(52 + 2 * 32)
+            ov32[0:4] = b"\x7fELF"
+            ov32[4] = 1
+            struct.pack_into("<I", ov32, 28, 52)
+            struct.pack_into("<HH", ov32, 42, 32, 2)
+            struct.pack_into("<8I", ov32, 52, 1, 0x100, 0, 0, 64, 64, 5, 0)
+            struct.pack_into("<8I", ov32, 52 + 32, 1, 0x120, 0, 0, 64, 64, 5, 0)
+            (root / "ov.mdt").write_bytes(bytes(ov32))
+            with self.assertRaisesRegex(ValueError, "overlapping ELF segments"):
+                hmv.pil_squash(root / "ov.mdt", root / "out" / "ov.mbn")
+
+            # Missing .bNN segment raises FileNotFoundError and leaves no partial .tmp
+            miss32 = bytearray(52 + 32)
+            miss32[0:4] = b"\x7fELF"
+            miss32[4] = 1
+            struct.pack_into("<I", miss32, 28, 52)
+            struct.pack_into("<HH", miss32, 42, 32, 1)
+            struct.pack_into("<8I", miss32, 52, 1, 0, 0, 0, 16, 16, 5, 0)
+            (root / "miss.mdt").write_bytes(bytes(miss32))
+            with self.assertRaises(FileNotFoundError):
+                hmv.pil_squash(root / "miss.mdt", root / "out" / "miss.mbn")
+            self.assertFalse((root / "out" / "miss.mbn.tmp").exists())
+
+            # Inline hash segment ((p_flags >> 24) & 7 == 2) embedded in .mdt with NO .b00/.b01
+            # AND preserved ELF headers even when phdr[0].p_filesz == 0!
+            hash_flags = 2 << 24
+            hash_data = b"HASH_SEG_PAYLOAD_INLINE!"
+            code_data = b"CODE_SEG_DATA"
+            inl = bytearray(52 + 3 * 32)
+            inl[0:4] = b"\x7fELF"
+            inl[4] = 1
+            struct.pack_into("<I", inl, 28, 52)
+            struct.pack_into("<HH", inl, 42, 32, 3)
+            # phdr[0]: p_filesz=0 (header only in .mdt); phdr[1]: inline hash segment @ 0x100; phdr[2]: .b02 @ 0x200
+            struct.pack_into("<8I", inl, 52, 0, 0, 0, 0, 0, 0, 0, 0)
+            struct.pack_into("<8I", inl, 52 + 32, 0, 0x100, 0, 0, len(hash_data), len(hash_data), hash_flags, 0)
+            struct.pack_into("<8I", inl, 52 + 64, 1, 0x200, 0, 0, len(code_data), len(code_data), 5, 0)
+            (root / "inline.mdt").write_bytes(bytes(inl) + hash_data)
+            (root / "inline.b02").write_bytes(code_data)
+            out_inl = root / "out" / "inline.mbn"
+            sz_inl = hmv.pil_squash(root / "inline.mdt", out_inl)
+            self.assertEqual(sz_inl, 0x200 + len(code_data))
+            got_inl = out_inl.read_bytes()
+            self.assertEqual(got_inl[: len(inl)], bytes(inl))
+            self.assertEqual(got_inl[0x100 : 0x100 + len(hash_data)], hash_data)
+            self.assertEqual(got_inl[0x200 : 0x200 + len(code_data)], code_data)
+
+            # Separate .b01 fallback when hash segment is NOT embedded in .mdt
+            (root / "sep.mdt").write_bytes(bytes(inl))
+            (root / "sep.b01").write_bytes(hash_data)
+            (root / "sep.b02").write_bytes(code_data)
+            out_sep = root / "out" / "sep.mbn"
+            self.assertEqual(hmv.pil_squash(root / "sep.mdt", out_sep), 0x200 + len(code_data))
+            self.assertEqual(out_sep.read_bytes(), got_inl)
+
+            # Same-length corrupt .b00 overlapping .mdt ELF/program headers MUST be rejected!
+            corrupt_b00_hdr = bytearray(52 + 32)
+            corrupt_b00_hdr[0:4] = b"\x7fELF"
+            corrupt_b00_hdr[4] = 1
+            struct.pack_into("<I", corrupt_b00_hdr, 28, 52)
+            struct.pack_into("<HH", corrupt_b00_hdr, 42, 32, 1)
+            struct.pack_into("<8I", corrupt_b00_hdr, 52, 0, 0, 0, 0, len(corrupt_b00_hdr), len(corrupt_b00_hdr), 0, 0)
+            (root / "conflict.mdt").write_bytes(bytes(corrupt_b00_hdr))
+            (root / "conflict.b00").write_bytes(b"X" * len(corrupt_b00_hdr))
+            with self.assertRaisesRegex(ValueError, "conflicts with ELF/program headers"):
+                hmv.pil_squash(root / "conflict.mdt", root / "out" / "conflict.mbn")
+
+    def test_stage_qcom_firmware_links_and_squashes_safely(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            vendor_mnt = root / "vendor"
+            modem_mnt = root / "mnt" / "modem"
+            bt_mnt = root / "mnt" / "bluetooth"
+            updates = root / "updates"
+            (vendor_mnt / "firmware").mkdir(parents=True)
+            (vendor_mnt / "etc" / "wifi").mkdir(parents=True)
+            (modem_mnt / "image").mkdir(parents=True)
+            (bt_mnt / "image").mkdir(parents=True)
+
+            # Create minimal adsp.mdt + b00
+            hdr32 = bytearray(52 + 32)
+            hdr32[0:4] = b"\x7fELF"
+            hdr32[4] = 1
+            struct.pack_into("<I", hdr32, 28, 52)
+            struct.pack_into("<HH", hdr32, 42, 32, 1)
+            struct.pack_into("<8I", hdr32, 52, 0, 0, 0, 0, len(hdr32), len(hdr32), 0, 0)
+            (modem_mnt / "image" / "adsp.mdt").write_bytes(bytes(hdr32))
+            (modem_mnt / "image" / "adsp.b00").write_bytes(bytes(hdr32))
+            (modem_mnt / "image" / "modem.mdt").write_bytes(bytes(hdr32))
+            (modem_mnt / "image" / "modem.b00").write_bytes(bytes(hdr32))
+            (modem_mnt / "image" / "adspr.jsn").write_text('{"pd":"adsp"}', encoding="utf-8")
+
+            # Build a minimal valid board-2.bin container with the WCN6855 hw2.1 reference BDF
+            def _tlv(ie_id: int, val: bytes) -> bytes:
+                pad = (-len(val)) & 3
+                return struct.pack("<II", ie_id, len(val)) + val + (b"\x00" * pad)
+
+            fw_root = root / "lib_firmware"
+            (fw_root / "ath11k" / "WCN6855" / "hw2.1").mkdir(parents=True)
+            name_bytes = hmv.ATH11K_WCN6855_FALLBACK_BDF_NAME.encode("ascii") + b"\x00"
+            bdf_payload = b"\x7fELF_TEST_WCN6855_BDF"
+            board_ie = _tlv(hmv.ATH11K_BD_IE_BOARD_NAME, name_bytes) + _tlv(hmv.ATH11K_BD_IE_BOARD_DATA, bdf_payload)
+            magic = hmv.ATH11K_BOARD_MAGIC
+            magic_padded = magic + b"\x00" * ((-len(magic)) & 3)
+            (fw_root / "ath11k" / "WCN6855" / "hw2.1" / "board-2.bin").write_bytes(
+                magic_padded + _tlv(hmv.ATH11K_BD_IE_BOARD, board_ie)
+            )
+
+            # Vendor GPU + Wi-Fi board_id marker (use bdwlan.ee1 to ensure ".e" prefix is stripped, not lstrip!)
+            (vendor_mnt / "firmware" / "a730_zap.mbn").write_bytes(b"ZAP")
+            (vendor_mnt / "firmware" / "a730_sqe.fw").write_bytes(b"SQE")
+            (vendor_mnt / "firmware" / "gmu_gen70000.bin").write_bytes(b"GMU")
+            (vendor_mnt / "firmware" / "L-cs35l41-dsp1-spk-prot.wmfw").write_bytes(b"CS35L")
+            (vendor_mnt / "firmware" / "bdwlan.ee1").write_bytes(b"BDFE1")
+            (bt_mnt / "image" / "hpbtfw21.tlv").write_bytes(b"BTTLV")
+            (bt_mnt / "image" / "hpnv21.be1").write_bytes(b"BTNVE1")
+            (bt_mnt / "image" / "hpnv21.bin").write_bytes(b"BTNV")
+
+            # Seed stale symlinks (from older builds) to verify replacement/cleanup
+            stale_dir = updates / "ath11k" / "WCN6855" / "hw2.1"
+            stale_dir.mkdir(parents=True)
+            (stale_dir / "board.bin").symlink_to(vendor_mnt / "firmware" / "bdwlan.ee1")
+            (stale_dir / "regdb.bin").symlink_to(vendor_mnt / "etc" / "wifi" / "regdb.bin")
+
+            def fake_mount_part(part_base: str, _bdev: str, _sfx, _mp: pathlib.Path) -> pathlib.Path | None:
+                return modem_mnt if part_base == "modem" else bt_mnt
+
+            with mock.patch.object(hmv, "_mount_readonly_part", side_effect=fake_mount_part):
+                # Unsafe traversal subdir must be ignored cleanly
+                bad_updates = root / "bad_updates"
+                hmv.stage_qcom_firmware(
+                    subdir="../etc",
+                    vendor_mount=vendor_mnt,
+                    boot_device="1d84000.ufshc",
+                    preferred_suffix="_a",
+                    updates_root=bad_updates,
+                    mount_base=root / "mnt",
+                    firmware_root=fw_root,
+                )
+                self.assertFalse(bad_updates.exists())
+
+                hmv.stage_qcom_firmware(
+                    subdir="qcom/sm8450/Sony/nagara",
+                    vendor_mount=vendor_mnt,
+                    boot_device="1d84000.ufshc",
+                    preferred_suffix="_a",
+                    updates_root=updates,
+                    mount_base=root / "mnt",
+                    firmware_root=fw_root,
+                )
+
+            nagara = updates / "qcom/sm8450/Sony/nagara"
+            self.assertTrue((nagara / "adsp.mbn").is_file())
+            self.assertTrue((nagara / "modem.mbn").is_file())
+            self.assertEqual((nagara / "adspr.jsn").read_text(encoding="utf-8"), '{"pd":"adsp"}')
+            self.assertEqual((nagara / "adspr.jsn").stat().st_mode & 0o777, 0o644)
+
+            # Same-slot factory update that preserves exact file length AND mtime_ns MUST invalidate SHA-256 cache!
+            jsn_src = modem_mnt / "image" / "adspr.jsn"
+            orig_st = jsn_src.stat()
+            updated_jsn = '{"pd":"ADSP"}'  # Exact same byte length (13 bytes)
+            self.assertEqual(len(updated_jsn), len('{"pd":"adsp"}'))
+            jsn_src.write_text(updated_jsn, encoding="utf-8")
+            os.utime(jsn_src, ns=(orig_st.st_atime_ns, orig_st.st_mtime_ns))
+            with mock.patch.object(hmv, "_mount_readonly_part", side_effect=fake_mount_part):
+                hmv.stage_qcom_firmware(
+                    subdir="qcom/sm8450/Sony/nagara",
+                    vendor_mount=vendor_mnt,
+                    boot_device="1d84000.ufshc",
+                    preferred_suffix="_a",
+                    updates_root=updates,
+                    mount_base=root / "mnt",
+                    firmware_root=fw_root,
+                )
+            self.assertEqual((nagara / "adspr.jsn").read_text(encoding="utf-8"), updated_jsn)
+            self.assertEqual((nagara / "a730_zap.mbn").resolve(), (vendor_mnt / "firmware" / "a730_zap.mbn").resolve())
+            self.assertEqual((updates / "qcom/a730_sqe.fw").resolve(), (vendor_mnt / "firmware" / "a730_sqe.fw").resolve())
+            self.assertEqual(
+                (updates / "cirrus/L-cs35l41-dsp1-spk-prot.wmfw").resolve(),
+                (vendor_mnt / "firmware" / "L-cs35l41-dsp1-spk-prot.wmfw").resolve(),
+            )
+            extracted_bdf = updates / "ath11k/WCN6855/hw2.1/board.bin"
+            self.assertFalse(extracted_bdf.is_symlink())
+            self.assertEqual(extracted_bdf.read_bytes(), bdf_payload)
+            self.assertFalse((updates / "ath11k/WCN6855/hw2.1/regdb.bin").exists())
+            self.assertEqual(
+                (updates / "qca/wcnhpnv21.be1").resolve(),
+                (bt_mnt / "image" / "hpnv21.be1").resolve(),
+            )
+
+            # Best-effort symlink guard: existing real directory at symlink target must not crash staging
+            dir_clash = updates / "qcom" / "a730_sqe.fw"
+            dir_clash.unlink()
+            dir_clash.mkdir()
+            with mock.patch.object(hmv, "_mount_readonly_part", side_effect=fake_mount_part):
+                hmv.stage_qcom_firmware(
+                    subdir="qcom/sm8450/Sony/nagara",
+                    vendor_mount=vendor_mnt,
+                    boot_device="1d84000.ufshc",
+                    preferred_suffix="_a",
+                    updates_root=updates,
+                    mount_base=root / "mnt",
+                    firmware_root=fw_root,
+                )
+            self.assertTrue(dir_clash.is_dir())
+
+    def test_extract_ath11k_bdf_rejects_bad_magic_and_missing_entry(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            bad = root / "bad.bin"
+            bad.write_bytes(b"NOT-A-BOARD-FILE")
+            with self.assertRaisesRegex(ValueError, "invalid ath11k board-2.bin magic"):
+                hmv.extract_ath11k_bdf(bad, "bus=pci", root / "out.bin")
+
+            magic = hmv.ATH11K_BOARD_MAGIC
+            empty = root / "empty.bin"
+            empty.write_bytes(magic + b"\x00" * ((-len(magic)) & 3))
+            with self.assertRaisesRegex(ValueError, "has no BDF entry"):
+                hmv.extract_ath11k_bdf(empty, "bus=pci,missing", root / "out.bin")
+
+    def test_mount_readonly_part_active_slot_only_and_strict_options(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            mp = pathlib.Path(td) / "modem"
+            cmds: list[list[str]] = []
+
+            def fake_run(cmd, **kwargs):
+                cmds.append(cmd)
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            # Missing active slot modem_a must NOT fall back to modem_b
+            with mock.patch.object(hmv, "find_unique_part_block_device", return_value=None) as find_mock:
+                self.assertIsNone(hmv._mount_readonly_part("modem", "1d84000.ufshc", "_a", mp))
+            find_mock.assert_called_once_with("modem_a", boot_device="1d84000.ufshc")
+
+            # Existing mount with mismatched backing device must be refused
+            with (
+                mock.patch.object(hmv, "find_unique_part_block_device", return_value=pathlib.Path("/dev/sda65")),
+                mock.patch.object(hmv, "get_mount_entry", return_value=("/dev/sda99", ["ro", "nosuid", "nodev", "noexec"])),
+                mock.patch.object(hmv, "same_block_device", return_value=False),
+                mock.patch.object(hmv, "_is_block_device_ro", return_value=True),
+            ):
+                self.assertIsNone(hmv._mount_readonly_part("modem", "1d84000.ufshc", "_a", mp))
+
+            # Existing mount missing nosuid/nodev/noexec OR block-level ro=1 must be refused
+            with (
+                mock.patch.object(hmv, "find_unique_part_block_device", return_value=pathlib.Path("/dev/sda65")),
+                mock.patch.object(hmv, "get_mount_entry", return_value=("/dev/sda65", ["ro"])),
+                mock.patch.object(hmv, "same_block_device", return_value=True),
+                mock.patch.object(hmv, "_is_block_device_ro", return_value=True),
+            ):
+                self.assertIsNone(hmv._mount_readonly_part("modem", "1d84000.ufshc", "_a", mp))
+            with (
+                mock.patch.object(hmv, "find_unique_part_block_device", return_value=pathlib.Path("/dev/sda65")),
+                mock.patch.object(hmv, "get_mount_entry", return_value=("/dev/sda65", ["ro", "nosuid", "nodev", "noexec"])),
+                mock.patch.object(hmv, "same_block_device", return_value=True),
+                mock.patch.object(hmv, "_is_block_device_ro", return_value=False),
+            ):
+                self.assertIsNone(hmv._mount_readonly_part("modem", "1d84000.ufshc", "_a", mp))
+
+            # Fresh mount fails closed if blockdev --setro fails or sysfs ro stays 0
+            with (
+                mock.patch.object(hmv, "find_unique_part_block_device", return_value=pathlib.Path("/dev/sda65")),
+                mock.patch.object(hmv, "get_mount_entry", return_value=None),
+                mock.patch.object(hmv, "_is_block_device_ro", return_value=False),
+                mock.patch.object(hmv.shutil, "which", return_value="/sbin/blockdev"),
+                mock.patch.object(hmv.subprocess, "run", return_value=subprocess.CompletedProcess(["blockdev"], 1, "", "denied")),
+            ):
+                self.assertIsNone(hmv._mount_readonly_part("modem", "1d84000.ufshc", "_a", mp))
+
+            # Clean mount uses blockdev --setro + verified sysfs ro=1 + strict ro,nosuid,nodev,noexec,fmask=0333,dmask=0222
+            ro_states = iter([False, True])
+            with (
+                mock.patch.object(hmv, "find_unique_part_block_device", return_value=pathlib.Path("/dev/sda65")),
+                mock.patch.object(hmv, "get_mount_entry", return_value=None),
+                mock.patch.object(hmv, "_is_block_device_ro", side_effect=lambda _d: next(ro_states)),
+                mock.patch.object(hmv.shutil, "which", return_value="/sbin/blockdev"),
+                mock.patch.object(hmv.subprocess, "run", side_effect=fake_run),
+            ):
+                self.assertEqual(hmv._mount_readonly_part("modem", "1d84000.ufshc", "_a", mp), mp)
+            self.assertEqual(cmds[0], ["/sbin/blockdev", "--setro", "/dev/sda65"])
+            self.assertEqual(cmds[1][:5], ["mount", "-t", "vfat", "-o", "ro,nosuid,nodev,noexec,fmask=0333,dmask=0222"])
+
+    def test_configure_qcom_bt_addr_uses_unique_seed_and_skips_when_missing(self) -> None:
+        calls: list[tuple[int, int, bytes]] = []
+        fake_sock = mock.MagicMock()
+
+        def fake_cmd(_sock, opcode: int, index: int, payload: bytes = b"") -> tuple[int, bytes]:
+            calls.append((opcode, index, payload))
+            if opcode == hmv.MGMT_OP_READ_INDEX_LIST:
+                return 0, struct.pack("<H", 0)
+            if opcode == hmv.MGMT_OP_READ_UNCONF_INDEX_LIST:
+                return 0, struct.pack("<HH", 1, 0)
+            if opcode == hmv.MGMT_OP_SET_PUBLIC_ADDRESS:
+                return 0, b""
+            raise AssertionError(f"unexpected opcode 0x{opcode:04x}")
+
+        with (
+            mock.patch.object(pathlib.Path, "exists", return_value=True),
+            mock.patch.object(hmv, "_open_bt_mgmt_socket", return_value=fake_sock),
+            mock.patch.object(hmv, "_bt_mgmt_cmd", side_effect=fake_cmd),
+            mock.patch.object(hmv, "_read_bt_addr_seed", return_value="QV7701SECG"),
+        ):
+            hmv.configure_qcom_bt_addr()
+        self.assertEqual([c[0] for c in calls], [
+            hmv.MGMT_OP_READ_INDEX_LIST,
+            hmv.MGMT_OP_READ_UNCONF_INDEX_LIST,
+            hmv.MGMT_OP_SET_PUBLIC_ADDRESS,
+        ])
+        bdaddr_le = calls[2][2]
+        self.assertEqual(len(bdaddr_le), 6)
+        # Most-significant octet (last byte in LE bdaddr_t) must be locally administered, unicast.
+        self.assertEqual(bdaddr_le[-1] & 0x03, 0x02)
+        fake_sock.close.assert_called()
+
+        # Already-configured hci0 -> skips SET_PUBLIC_ADDRESS
+        calls.clear()
+
+        def fake_configured(_sock, opcode: int, index: int, payload: bytes = b"") -> tuple[int, bytes]:
+            calls.append((opcode, index, payload))
+            return 0, struct.pack("<HH", 1, 0)
+
+        with (
+            mock.patch.object(pathlib.Path, "exists", return_value=True),
+            mock.patch.object(hmv, "_open_bt_mgmt_socket", return_value=fake_sock),
+            mock.patch.object(hmv, "_bt_mgmt_cmd", side_effect=fake_configured),
+        ):
+            hmv.configure_qcom_bt_addr()
+        self.assertEqual([c[0] for c in calls], [hmv.MGMT_OP_READ_INDEX_LIST])
+
+        # Timeout on MGMT socket must not crash mount-vendor
+        with (
+            mock.patch.object(pathlib.Path, "exists", return_value=True),
+            mock.patch.object(hmv, "_open_bt_mgmt_socket", return_value=fake_sock),
+            mock.patch.object(hmv, "_bt_mgmt_cmd", side_effect=TimeoutError("timed out")),
+        ):
+            hmv.configure_qcom_bt_addr()
+
+        # No unique seed -> refuses to assign a shared default MAC
+        calls.clear()
+        with (
+            mock.patch.object(pathlib.Path, "exists", return_value=True),
+            mock.patch.object(hmv, "_open_bt_mgmt_socket", return_value=fake_sock),
+            mock.patch.object(hmv, "_bt_mgmt_cmd", side_effect=fake_cmd),
+            mock.patch.object(hmv, "_read_bt_addr_seed", return_value=None),
+        ):
+            hmv.configure_qcom_bt_addr()
+        self.assertEqual([c[0] for c in calls], [hmv.MGMT_OP_READ_INDEX_LIST, hmv.MGMT_OP_READ_UNCONF_INDEX_LIST])
+
+    def test_stage_qcom_firmware_audioreach_tplg_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            vendor_mnt = root / "vendor"
+            vendor_mnt.mkdir()
+            fw_root = root / "lib_firmware"
+            fallback = fw_root / "qcom/sm8550/SM8550-HDK-tplg.bin"
+            fallback.parent.mkdir(parents=True)
+            fallback.write_bytes(b"TPLG-HDK")
+            updates = root / "updates"
+
+            with mock.patch.object(hmv, "_mount_readonly_part", return_value=None):
+                # Traversal and malformed specs must be ignored safely
+                for bad in ("../evil.bin=qcom/sm8550/SM8550-HDK-tplg.bin", "no-equals-sign", "qcom/./a.bin=qcom/b.bin"):
+                    hmv.stage_qcom_firmware(
+                        subdir="qcom/sm8450/Sony/nagara",
+                        vendor_mount=vendor_mnt,
+                        boot_device="1d84000.ufshc",
+                        preferred_suffix="_a",
+                        audioreach_tplg=bad,
+                        updates_root=updates,
+                        mount_base=root / "mnt",
+                        firmware_root=fw_root,
+                    )
+                self.assertFalse((updates / "evil.bin").exists())
+
+                # Fallback link created when native topology is absent
+                spec = "qcom/sm8450/Sony-Xperia-1-IV-tplg.bin=qcom/sm8550/SM8550-HDK-tplg.bin"
+                hmv.stage_qcom_firmware(
+                    subdir="qcom/sm8450/Sony/nagara",
+                    vendor_mount=vendor_mnt,
+                    boot_device="1d84000.ufshc",
+                    preferred_suffix="_a",
+                    audioreach_tplg=spec,
+                    updates_root=updates,
+                    mount_base=root / "mnt",
+                    firmware_root=fw_root,
+                )
+                linked = updates / "qcom/sm8450/Sony-Xperia-1-IV-tplg.bin"
+                self.assertTrue(linked.is_symlink())
+                self.assertEqual(linked.resolve(), fallback.resolve())
+
+                # Compressed native topology (.xz or .zst) also removes managed fallback symlink in the SAME updates dir!
+                for ext in (".xz", ".zst"):
+                    native_comp = fw_root / f"qcom/sm8450/Sony-Xperia-1-IV-tplg.bin{ext}"
+                    native_comp.parent.mkdir(parents=True, exist_ok=True)
+                    native_comp.write_bytes(b"TPLG-NATIVE-COMP")
+                    hmv.stage_qcom_firmware(
+                        subdir="qcom/sm8450/Sony/nagara",
+                        vendor_mount=vendor_mnt,
+                        boot_device="1d84000.ufshc",
+                        preferred_suffix="_a",
+                        audioreach_tplg=spec,
+                        updates_root=updates,
+                        mount_base=root / "mnt",
+                        firmware_root=fw_root,
+                    )
+                    self.assertFalse(linked.exists() or linked.is_symlink())
+                    native_comp.unlink()
+                    # Re-stage fallback for next check
+                    hmv.stage_qcom_firmware(
+                        subdir="qcom/sm8450/Sony/nagara",
+                        vendor_mount=vendor_mnt,
+                        boot_device="1d84000.ufshc",
+                        preferred_suffix="_a",
+                        audioreach_tplg=spec,
+                        updates_root=updates,
+                        mount_base=root / "mnt",
+                        firmware_root=fw_root,
+                    )
+                    self.assertTrue(linked.is_symlink())
+
+                # Existing user regular file under /lib/firmware/updates MUST be preserved (not overwritten by fallback)!
+                updates_user = root / "updates_user"
+                user_tplg = updates_user / "qcom/sm8450/Sony-Xperia-1-IV-tplg.bin"
+                user_tplg.parent.mkdir(parents=True)
+                user_tplg.write_bytes(b"USER-CUSTOM-TPLG")
+                hmv.stage_qcom_firmware(
+                    subdir="qcom/sm8450/Sony/nagara",
+                    vendor_mount=vendor_mnt,
+                    boot_device="1d84000.ufshc",
+                    preferred_suffix="_a",
+                    audioreach_tplg=spec,
+                    updates_root=updates_user,
+                    mount_base=root / "mnt",
+                    firmware_root=fw_root,
+                )
+                self.assertFalse(user_tplg.is_symlink())
+                self.assertEqual(user_tplg.read_bytes(), b"USER-CUSTOM-TPLG")
+
+                # Adding a compressed user override (.xz / .zst) AFTER fallback symlink was staged MUST
+                # remove the uncompressed managed fallback symlink so Linux loads the user's compressed override!
+                for ext in (".xz", ".zst"):
+                    self.assertTrue(linked.is_symlink())
+                    user_comp = updates / f"qcom/sm8450/Sony-Xperia-1-IV-tplg.bin{ext}"
+                    user_comp.write_bytes(b"USER-COMPRESSED-TPLG")
+                    hmv.stage_qcom_firmware(
+                        subdir="qcom/sm8450/Sony/nagara",
+                        vendor_mount=vendor_mnt,
+                        boot_device="1d84000.ufshc",
+                        preferred_suffix="_a",
+                        audioreach_tplg=spec,
+                        updates_root=updates,
+                        mount_base=root / "mnt",
+                        firmware_root=fw_root,
+                    )
+                    self.assertFalse(linked.exists() or linked.is_symlink())
+                    self.assertEqual(user_comp.read_bytes(), b"USER-COMPRESSED-TPLG")
+                    user_comp.unlink()
+                    # Re-stage fallback for subsequent check
+                    hmv.stage_qcom_firmware(
+                        subdir="qcom/sm8450/Sony/nagara",
+                        vendor_mount=vendor_mnt,
+                        boot_device="1d84000.ufshc",
+                        preferred_suffix="_a",
+                        audioreach_tplg=spec,
+                        updates_root=updates,
+                        mount_base=root / "mnt",
+                        firmware_root=fw_root,
+                    )
+                    self.assertTrue(linked.is_symlink())
+
+                # Native topology takes precedence AND removes previously staged fallback symlink in the SAME updates dir,
+                # while leaving the user's custom regular file in updates_user untouched!
+                native = fw_root / "qcom/sm8450/Sony-Xperia-1-IV-tplg.bin"
+                native.parent.mkdir(parents=True, exist_ok=True)
+                native.write_bytes(b"TPLG-NATIVE")
+                hmv.stage_qcom_firmware(
+                    subdir="qcom/sm8450/Sony/nagara",
+                    vendor_mount=vendor_mnt,
+                    boot_device="1d84000.ufshc",
+                    preferred_suffix="_a",
+                    audioreach_tplg=spec,
+                    updates_root=updates,
+                    mount_base=root / "mnt",
+                    firmware_root=fw_root,
+                )
+                self.assertFalse(linked.exists() or linked.is_symlink())
+                hmv.stage_qcom_firmware(
+                    subdir="qcom/sm8450/Sony/nagara",
+                    vendor_mount=vendor_mnt,
+                    boot_device="1d84000.ufshc",
+                    preferred_suffix="_a",
+                    audioreach_tplg=spec,
+                    updates_root=updates_user,
+                    mount_base=root / "mnt",
+                    firmware_root=fw_root,
+                )
+                self.assertEqual(user_tplg.read_bytes(), b"USER-CUSTOM-TPLG")
+
+                # Also stays absent on a fresh updates directory when native already exists
+                updates2 = root / "updates2"
+                hmv.stage_qcom_firmware(
+                    subdir="qcom/sm8450/Sony/nagara",
+                    vendor_mount=vendor_mnt,
+                    boot_device="1d84000.ufshc",
+                    preferred_suffix="_a",
+                    audioreach_tplg=spec,
+                    updates_root=updates2,
+                    mount_base=root / "mnt",
+                    firmware_root=fw_root,
+                )
+                self.assertFalse((updates2 / "qcom/sm8450/Sony-Xperia-1-IV-tplg.bin").exists())
+
+    def test_stage_qcom_firmware_invalidates_slot_switch_and_rejects_escaping_symlinks(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            outside = root / "outside_secret.bin"
+            outside.write_bytes(b"SECRET")
+            vendor_mnt = root / "vendor"
+            (vendor_mnt / "firmware").mkdir(parents=True)
+            # Symlink escaping /vendor must be ignored
+            (vendor_mnt / "firmware" / "a730_sqe.fw").symlink_to(outside)
+
+            modem_a = root / "modem_a"
+            modem_b = root / "modem_b"
+            (modem_a / "image").mkdir(parents=True)
+            (modem_b / "image").mkdir(parents=True)
+
+            def _write_elf(d: pathlib.Path, name: str, tag: bytes) -> None:
+                hdr = bytearray(84)
+                hdr[0:4] = b"\x7fELF"
+                hdr[4] = 1
+                struct.pack_into("<I", hdr, 28, 52)
+                struct.pack_into("<HH", hdr, 42, 32, 1)
+                struct.pack_into("<8I", hdr, 52, 0, 0, 0, 0, len(hdr), len(hdr), 0, 0)
+                hdr[80:84] = tag
+                (d / f"{name}.mdt").write_bytes(bytes(hdr))
+                (d / f"{name}.b00").write_bytes(bytes(hdr))
+
+            _write_elf(modem_a / "image", "adsp", b"SLTA")
+            _write_elf(modem_a / "image", "slpi", b"SLTA")
+            (modem_a / "image" / "adspr.jsn").write_text('{"s":"A"}', encoding="utf-8")
+
+            # Slot B has older mtime, different same-size JSON, and no slpi.mdt
+            _write_elf(modem_b / "image", "adsp", b"SLTB")
+            (modem_b / "image" / "adspr.jsn").write_text('{"s":"B"}', encoding="utf-8")
+            os.utime(modem_b / "image" / "adsp.mdt", (1000000, 1000000))
+
+            updates = root / "updates"
+            fw_root = root / "fw"
+            fw_root.mkdir()
+
+            with mock.patch.object(hmv, "_mount_readonly_part", side_effect=lambda p, *_: modem_a if p == "modem" else None):
+                hmv.stage_qcom_firmware(
+                    subdir="qcom/sm8450/Sony/nagara",
+                    vendor_mount=vendor_mnt,
+                    boot_device="1d84000.ufshc",
+                    preferred_suffix="_a",
+                    updates_root=updates,
+                    mount_base=root / "mnt",
+                    firmware_root=fw_root,
+                )
+
+            nagara = updates / "qcom/sm8450/Sony/nagara"
+            self.assertFalse((updates / "qcom/a730_sqe.fw").exists())
+            self.assertEqual((nagara / "adsp.mbn").read_bytes()[80:84], b"SLTA")
+            self.assertTrue((nagara / "slpi.mbn").is_file())
+            self.assertEqual((nagara / "adspr.jsn").read_text(encoding="utf-8"), '{"s":"A"}')
+
+            # Switch to slot _b -> stale slot _a slpi.mbn removed, adsp.mbn + same-size adspr.jsn replaced!
+            with mock.patch.object(hmv, "_mount_readonly_part", side_effect=lambda p, *_: modem_b if p == "modem" else None):
+                hmv.stage_qcom_firmware(
+                    subdir="qcom/sm8450/Sony/nagara",
+                    vendor_mount=vendor_mnt,
+                    boot_device="1d84000.ufshc",
+                    preferred_suffix="_b",
+                    updates_root=updates,
+                    mount_base=root / "mnt",
+                    firmware_root=fw_root,
+                )
+
+            self.assertEqual((nagara / "adsp.mbn").read_bytes()[80:84], b"SLTB")
+            self.assertFalse((nagara / "slpi.mbn").exists())
+            self.assertEqual((nagara / "adspr.jsn").read_text(encoding="utf-8"), '{"s":"B"}')
+
+            # A -> B (partial failure on modem.mbn after staging B's adsp.mbn) -> A:
+            # old A stamp MUST be invalidated before mutating files so switching back to A
+            # never reuses B's partially-staged adsp.mbn!
+            _write_elf(modem_a / "image", "modem", b"SLTA")
+            with mock.patch.object(hmv, "_mount_readonly_part", side_effect=lambda p, *_: modem_a if p == "modem" else None):
+                hmv.stage_qcom_firmware(
+                    subdir="qcom/sm8450/Sony/nagara",
+                    vendor_mount=vendor_mnt,
+                    boot_device="1d84000.ufshc",
+                    preferred_suffix="_a",
+                    updates_root=updates,
+                    mount_base=root / "mnt",
+                    firmware_root=fw_root,
+                )
+            self.assertEqual((nagara / "adsp.mbn").read_bytes()[80:84], b"SLTA")
+            self.assertTrue((nagara / ".headless-stage-stamp.json").is_file())
+
+            # Corrupt modem.mdt on slot B so slot B stages adsp.mbn (SLTB) then fails on modem.mbn!
+            (modem_b / "image" / "modem.mdt").write_bytes(b"CORRUPT_ELF")
+            with mock.patch.object(hmv, "_mount_readonly_part", side_effect=lambda p, *_: modem_b if p == "modem" else None):
+                hmv.stage_qcom_firmware(
+                    subdir="qcom/sm8450/Sony/nagara",
+                    vendor_mount=vendor_mnt,
+                    boot_device="1d84000.ufshc",
+                    preferred_suffix="_b",
+                    updates_root=updates,
+                    mount_base=root / "mnt",
+                    firmware_root=fw_root,
+                )
+            self.assertEqual((nagara / "adsp.mbn").read_bytes()[80:84], b"SLTB")
+            self.assertFalse((nagara / ".headless-stage-stamp.json").exists())
+
+            # Switch back to slot A -> MUST re-stage A's adsp.mbn (NOT reuse B's adsp.mbn via stale A stamp!)
+            with mock.patch.object(hmv, "_mount_readonly_part", side_effect=lambda p, *_: modem_a if p == "modem" else None):
+                hmv.stage_qcom_firmware(
+                    subdir="qcom/sm8450/Sony/nagara",
+                    vendor_mount=vendor_mnt,
+                    boot_device="1d84000.ufshc",
+                    preferred_suffix="_a",
+                    updates_root=updates,
+                    mount_base=root / "mnt",
+                    firmware_root=fw_root,
+                )
+            self.assertEqual((nagara / "adsp.mbn").read_bytes()[80:84], b"SLTA")
+            self.assertEqual((nagara / "modem.mbn").read_bytes()[80:84], b"SLTA")
+            self.assertTrue((nagara / ".headless-stage-stamp.json").is_file())
 
 
 if __name__ == "__main__":

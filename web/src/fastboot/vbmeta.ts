@@ -12,7 +12,7 @@
 
 export const AVB_VBMETA_HEADER_SIZE = 256;
 export const AVB_EMPTY_VBMETA_SIZE = 4096;
-export const AVB_EMPTY_RELEASE_STRING = "headless-phone avb0";
+export const AVB_EMPTY_RELEASE_STRING = "headless-phone avb 1.0";
 export const AVB_VBMETA_FLAGS_OFFSET = 120;
 export const AVB_FLAG_HASHTREE_DISABLED = 0x01;
 export const AVB_FLAG_VERIFICATION_DISABLED = 0x02;

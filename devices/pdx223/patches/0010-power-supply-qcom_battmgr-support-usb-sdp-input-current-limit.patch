@@ -1,0 +1,572 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: headless-phone <headless-phone@local>
+Date: Tue, 8 Dec 2026 16:25:00 +0000
+Subject: [PATCH 10/11] power: supply: qcom_battmgr: support USB SDP input
+ current limit
+
+On Qualcomm SM8350/SM8450/SM8550 platforms using PMIC GLINK charger
+firmware (ADSP charger_pd), USB-C PD and dedicated wall chargers (DCP/CDP)
+negotiate input current autonomously, but Standard Downstream Ports (SDP,
+such as PC host USB ports) stay at 0 mA / pre-enumeration draw until the AP
+USB gadget controller (dwc3 via `usb-psy-name = "qcom-battmgr-usb"`) sets
+POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT via BATTMGR_USB_PROPERTY_SET (0x33) /
+USB_INPUT_CURR_LIMIT (5).
+
+Implement `.set_property` and `.property_is_writeable` for
+POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT on `sm8350_usb_psy_desc`:
+- Match GLINK reply opcodes (and echoed property IDs on property GET/SET)
+  under `req_lock` so late replies with a different opcode or property
+  cannot acknowledge a later request (note: same-opcode/same-property
+  late replies after a timeout remain indistinguishable at the protocol
+  layer).
+- Handle BATTMGR_USB_PROPERTY_SET responses (both 12-byte `intval` and
+  4-byte generic `result` payloads) in `qcom_battmgr_sm8350_callback()`.
+- Cache early host-granted limits before ADSP PDR is up and use a bounded
+  delayed retry (plus immediate kick on `NOTIF_USB_PROPERTY`) while
+  `USB_ONLINE` or BC1.2 `USB_TYPE_UNKNOWN` settles.
+- Gate writes to `POWER_SUPPLY_USB_TYPE_SDP` and clear cached SDP state on
+  non-SDP chargers so DCP/CDP/Type-C/USB-C PD chargers are not throttled
+  and stale grants are not replayed across charger transitions.
+- Allocate the PMIC GLINK client before power supplies/workqueues and
+  synchronize GLINK notification/PDR callbacks against shutdown under
+  `req_lock` before devres cancels work and unregisters supplies.
+---
+diff --git a/drivers/power/supply/qcom_battmgr.c b/drivers/power/supply/qcom_battmgr.c
+index 636d6f6..c64a82d 100644
+--- a/drivers/power/supply/qcom_battmgr.c
++++ b/drivers/power/supply/qcom_battmgr.c
+@@ -5,7 +5,9 @@
+  * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+  */
+ #include <linux/auxiliary_bus.h>
++#include <linux/cleanup.h>
+ #include <linux/devm-helpers.h>
++#include <linux/jiffies.h>
+ #include <linux/module.h>
+ #include <linux/mutex.h>
+ #include <linux/nvmem-consumer.h>
+@@ -14,6 +16,7 @@
+ #include <linux/property.h>
+ #include <linux/soc/qcom/pdr.h>
+ #include <linux/soc/qcom/pmic_glink.h>
++#include <linux/spinlock.h>
+ #include <linux/math.h>
+ #include <linux/units.h>
+ 
+@@ -105,6 +108,9 @@ enum qcom_battmgr_variant {
+ #define CHARGE_CTRL_END_THR_MAX		100
+ #define CHARGE_CTRL_DELTA_SOC		5
+ 
++#define USB_ICL_RETRY_DELAY_MS		250
++#define USB_ICL_MAX_RETRIES		8
++
+ struct qcom_battmgr_enable_request {
+ 	struct pmic_glink_hdr hdr;
+ 	__le32 battery_id;
+@@ -233,6 +239,7 @@ struct qcom_battmgr_message {
+ 		} status;
+ 		__le32 time;
+ 		__le32 notification;
++		__le32 result;
+ 	};
+ };
+ 
+@@ -323,8 +330,14 @@ struct qcom_battmgr {
+ 
+ 	int error;
+ 	struct completion ack;
++	spinlock_t req_lock;
++	bool req_pending;
++	bool has_expected_property;
++	u32 expected_opcode;
++	u32 expected_property;
+ 
+ 	bool service_up;
++	bool shutting_down;
+ 
+ 	struct qcom_battmgr_info info;
+ 	struct qcom_battmgr_status status;
+@@ -332,7 +345,12 @@ struct qcom_battmgr {
+ 	struct qcom_battmgr_usb usb;
+ 	struct qcom_battmgr_wireless wireless;
+ 
++	bool usb_icl_valid;
++	bool usb_icl_pending;
++	u32 usb_icl;
++	u8 usb_icl_retries;
+ 	struct work_struct enable_work;
++	struct delayed_work usb_icl_work;
+ 
+ 	/*
+ 	 * @lock is used to prevent concurrent power supply requests to the
+@@ -341,24 +359,45 @@ struct qcom_battmgr {
+ 	struct mutex lock;
+ };
+ 
+-static int qcom_battmgr_request(struct qcom_battmgr *battmgr, void *data, size_t len)
++static int qcom_battmgr_request_expect(struct qcom_battmgr *battmgr, void *data,
++				       size_t len, bool has_property, u32 property)
+ {
++	const struct pmic_glink_hdr *hdr = data;
++	unsigned long flags;
+ 	unsigned long left;
+ 	int ret;
+ 
++	spin_lock_irqsave(&battmgr->req_lock, flags);
+ 	reinit_completion(&battmgr->ack);
+-
+ 	battmgr->error = 0;
++	battmgr->expected_opcode = le32_to_cpu(hdr->opcode);
++	battmgr->expected_property = property;
++	battmgr->has_expected_property = has_property;
++	battmgr->req_pending = true;
++	spin_unlock_irqrestore(&battmgr->req_lock, flags);
+ 
+ 	ret = pmic_glink_send(battmgr->client, data, len);
+ 	if (ret < 0)
+-		return ret;
++		goto out_clear;
+ 
+ 	left = wait_for_completion_timeout(&battmgr->ack, HZ);
+-	if (!left)
+-		return -ETIMEDOUT;
++	if (!left) {
++		ret = -ETIMEDOUT;
++		goto out_clear;
++	}
++
++	ret = battmgr->error;
++out_clear:
++	spin_lock_irqsave(&battmgr->req_lock, flags);
++	battmgr->req_pending = false;
++	spin_unlock_irqrestore(&battmgr->req_lock, flags);
+ 
+-	return battmgr->error;
++	return ret;
++}
++
++static int qcom_battmgr_request(struct qcom_battmgr *battmgr, void *data, size_t len)
++{
++	return qcom_battmgr_request_expect(battmgr, data, len, false, 0);
+ }
+ 
+ static int qcom_battmgr_request_property(struct qcom_battmgr *battmgr, int opcode,
+@@ -373,7 +412,8 @@ static int qcom_battmgr_request_property(struct qcom_battmgr *battmgr, int opcod
+ 		.value = cpu_to_le32(value),
+ 	};
+ 
+-	return qcom_battmgr_request(battmgr, &request, sizeof(request));
++	return qcom_battmgr_request_expect(battmgr, &request, sizeof(request),
++					   true, property);
+ }
+ 
+ static int qcom_battmgr_update_status(struct qcom_battmgr *battmgr)
+@@ -1044,6 +1084,137 @@ static int qcom_battmgr_usb_get_property(struct power_supply *psy,
+ 	return 0;
+ }
+ 
++static void qcom_battmgr_usb_schedule_retry_locked(struct qcom_battmgr *battmgr)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&battmgr->req_lock, flags);
++	if (battmgr->shutting_down || battmgr->usb_icl == 0) {
++		battmgr->usb_icl_valid = false;
++		battmgr->usb_icl_pending = false;
++		spin_unlock_irqrestore(&battmgr->req_lock, flags);
++		return;
++	}
++
++	if (battmgr->usb_icl_retries < USB_ICL_MAX_RETRIES) {
++		battmgr->usb_icl_retries++;
++		battmgr->usb_icl_pending = true;
++		mod_delayed_work(system_wq, &battmgr->usb_icl_work,
++				 msecs_to_jiffies(USB_ICL_RETRY_DELAY_MS));
++	} else {
++		battmgr->usb_icl_valid = false;
++		battmgr->usb_icl_pending = false;
++	}
++	spin_unlock_irqrestore(&battmgr->req_lock, flags);
++}
++
++static int qcom_battmgr_usb_apply_icl_locked(struct qcom_battmgr *battmgr,
++					     bool *changed)
++{
++	int ret;
++
++	if (READ_ONCE(battmgr->shutting_down) || !READ_ONCE(battmgr->service_up))
++		return 0;
++
++	if (battmgr->variant == QCOM_BATTMGR_SC8280XP ||
++	    battmgr->variant == QCOM_BATTMGR_X1E80100)
++		return -EOPNOTSUPP;
++
++	ret = qcom_battmgr_request_property(battmgr, BATTMGR_USB_PROPERTY_GET,
++					    USB_ONLINE, 0);
++	if (ret) {
++		qcom_battmgr_usb_schedule_retry_locked(battmgr);
++		return ret > 0 ? -EIO : ret;
++	}
++
++	if (!battmgr->usb.online) {
++		qcom_battmgr_usb_schedule_retry_locked(battmgr);
++		return 0;
++	}
++
++	ret = qcom_battmgr_request_property(battmgr, BATTMGR_USB_PROPERTY_GET,
++					    USB_ADAP_TYPE, 0);
++	if (ret) {
++		qcom_battmgr_usb_schedule_retry_locked(battmgr);
++		return ret > 0 ? -EIO : ret;
++	}
++
++	if (battmgr->usb.usb_type == POWER_SUPPLY_USB_TYPE_UNKNOWN) {
++		/* BC1.2 adapter classification still settling; retry with backoff */
++		qcom_battmgr_usb_schedule_retry_locked(battmgr);
++		return 0;
++	}
++
++	/*
++	 * Gate USB_INPUT_CURR_LIMIT writes to SDP ports so DCP, CDP, Type-C,
++	 * and USB-C PD chargers/hubs are not throttled to gadget bMaxPower.
++	 * Clear usb_icl_valid on non-SDP chargers so PDR restarts cannot
++	 * replay a previous SDP grant onto another charger.
++	 */
++	if (battmgr->usb.usb_type != POWER_SUPPLY_USB_TYPE_SDP) {
++		battmgr->usb_icl_valid = false;
++		WRITE_ONCE(battmgr->usb_icl_pending, false);
++		return 0;
++	}
++
++	ret = qcom_battmgr_request_property(battmgr, BATTMGR_USB_PROPERTY_SET,
++					    USB_INPUT_CURR_LIMIT,
++					    battmgr->usb_icl);
++	if (ret)
++		return ret > 0 ? -EIO : ret;
++
++	battmgr->usb.current_limit = battmgr->usb_icl;
++	battmgr->usb_icl_retries = 0;
++	WRITE_ONCE(battmgr->usb_icl_pending, false);
++	*changed = true;
++	return 0;
++}
++
++static int qcom_battmgr_usb_set_property(struct power_supply *psy,
++					 enum power_supply_property psp,
++					 const union power_supply_propval *pval)
++{
++	struct qcom_battmgr *battmgr = power_supply_get_drvdata(psy);
++	bool changed = false;
++	int ret = 0;
++
++	if (psp != POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT || pval->intval < 0)
++		return -EINVAL;
++
++	mutex_lock(&battmgr->lock);
++	if (READ_ONCE(battmgr->shutting_down)) {
++		mutex_unlock(&battmgr->lock);
++		return -ENODEV;
++	}
++
++	battmgr->usb_icl = pval->intval;
++	battmgr->usb_icl_valid = pval->intval > 0;
++	battmgr->usb_icl_retries = 0;
++	if (READ_ONCE(battmgr->service_up)) {
++		WRITE_ONCE(battmgr->usb_icl_pending, true);
++		ret = qcom_battmgr_usb_apply_icl_locked(battmgr, &changed);
++	} else {
++		WRITE_ONCE(battmgr->usb_icl_pending, pval->intval > 0);
++	}
++	mutex_unlock(&battmgr->lock);
++
++	if (changed && !READ_ONCE(battmgr->shutting_down) && battmgr->usb_psy)
++		power_supply_changed(battmgr->usb_psy);
++
++	return ret;
++}
++
++static int qcom_battmgr_usb_is_writeable(struct power_supply *psy,
++					 enum power_supply_property psp)
++{
++	switch (psp) {
++	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
++		return 1;
++	default:
++		return 0;
++	}
++}
++
+ static const enum power_supply_property sc8280xp_usb_props[] = {
+ 	POWER_SUPPLY_PROP_ONLINE,
+ };
+@@ -1082,6 +1253,8 @@ static const struct power_supply_desc sm8350_usb_psy_desc = {
+ 	.properties = sm8350_usb_props,
+ 	.num_properties = ARRAY_SIZE(sm8350_usb_props),
+ 	.get_property = qcom_battmgr_usb_get_property,
++	.set_property = qcom_battmgr_usb_set_property,
++	.property_is_writeable = qcom_battmgr_usb_is_writeable,
+ 	.usb_types = BIT(POWER_SUPPLY_USB_TYPE_UNKNOWN) |
+ 		     BIT(POWER_SUPPLY_USB_TYPE_SDP)     |
+ 		     BIT(POWER_SUPPLY_USB_TYPE_DCP)     |
+@@ -1201,6 +1374,10 @@ static void qcom_battmgr_notification(struct qcom_battmgr *battmgr,
+ 		return;
+ 	}
+ 
++	guard(spinlock_irqsave)(&battmgr->req_lock);
++	if (battmgr->shutting_down)
++		return;
++
+ 	notification = le32_to_cpu(msg->notification);
+ 	notification &= 0xff;
+ 	switch (notification) {
+@@ -1213,6 +1390,8 @@ static void qcom_battmgr_notification(struct qcom_battmgr *battmgr,
+ 		power_supply_changed(battmgr->bat_psy);
+ 		break;
+ 	case NOTIF_USB_PROPERTY:
++		if (battmgr->usb_icl_pending)
++			mod_delayed_work(system_wq, &battmgr->usb_icl_work, 0);
+ 		power_supply_changed(battmgr->usb_psy);
+ 		break;
+ 	case NOTIF_WLS_PROPERTY:
+@@ -1288,6 +1467,13 @@ static void qcom_battmgr_sc8280xp_callback(struct qcom_battmgr *battmgr,
+ 		return;
+ 	}
+ 
++	guard(spinlock_irqsave)(&battmgr->req_lock);
++	if (battmgr->shutting_down || !battmgr->req_pending ||
++	    opcode != battmgr->expected_opcode) {
++		dev_dbg(battmgr->dev, "ignoring unexpected/late reply %#x\n", opcode);
++		return;
++	}
++
+ 	switch (opcode) {
+ 	case BATTMGR_REQUEST_NOTIFICATION:
+ 		battmgr->error = 0;
+@@ -1388,6 +1574,7 @@ static void qcom_battmgr_sc8280xp_callback(struct qcom_battmgr *battmgr,
+ 		break;
+ 	}
+ 
++	battmgr->req_pending = false;
+ 	complete(&battmgr->ack);
+ }
+ 
+@@ -1406,9 +1593,21 @@ static void qcom_battmgr_sm8350_callback(struct qcom_battmgr *battmgr,
+ 		return;
+ 	}
+ 
++	guard(spinlock_irqsave)(&battmgr->req_lock);
++	if (battmgr->shutting_down || !battmgr->req_pending ||
++	    opcode != battmgr->expected_opcode) {
++		dev_dbg(battmgr->dev, "ignoring unexpected/late reply %#x\n", opcode);
++		return;
++	}
++
+ 	switch (opcode) {
+ 	case BATTMGR_BAT_PROPERTY_GET:
+ 		property = le32_to_cpu(resp->intval.property);
++		if (battmgr->has_expected_property && property != battmgr->expected_property) {
++			dev_dbg(battmgr->dev, "ignoring stale battery property %#x (expected %#x)\n",
++				property, battmgr->expected_property);
++			return;
++		}
+ 		if (property == BATT_MODEL_NAME) {
+ 			if (payload_len != sizeof(resp->strval)) {
+ 				dev_warn(battmgr->dev,
+@@ -1509,6 +1708,11 @@ static void qcom_battmgr_sm8350_callback(struct qcom_battmgr *battmgr,
+ 		break;
+ 	case BATTMGR_USB_PROPERTY_GET:
+ 		property = le32_to_cpu(resp->intval.property);
++		if (battmgr->has_expected_property && property != battmgr->expected_property) {
++			dev_dbg(battmgr->dev, "ignoring stale USB property %#x (expected %#x)\n",
++				property, battmgr->expected_property);
++			return;
++		}
+ 		if (payload_len != sizeof(resp->intval)) {
+ 			dev_warn(battmgr->dev,
+ 				 "invalid payload length for %#x request: %zd\n",
+@@ -1550,6 +1754,11 @@ static void qcom_battmgr_sm8350_callback(struct qcom_battmgr *battmgr,
+ 		break;
+ 	case BATTMGR_WLS_PROPERTY_GET:
+ 		property = le32_to_cpu(resp->intval.property);
++		if (battmgr->has_expected_property && property != battmgr->expected_property) {
++			dev_dbg(battmgr->dev, "ignoring stale WLS property %#x (expected %#x)\n",
++				property, battmgr->expected_property);
++			return;
++		}
+ 		if (payload_len != sizeof(resp->intval)) {
+ 			dev_warn(battmgr->dev,
+ 				 "invalid payload length for %#x request: %zd\n",
+@@ -1583,6 +1792,26 @@ static void qcom_battmgr_sm8350_callback(struct qcom_battmgr *battmgr,
+ 			break;
+ 		}
+ 		break;
++	case BATTMGR_USB_PROPERTY_SET:
++		if (payload_len == sizeof(resp->intval)) {
++			property = le32_to_cpu(resp->intval.property);
++			if (battmgr->has_expected_property &&
++			    property != battmgr->expected_property) {
++				dev_dbg(battmgr->dev,
++					"ignoring stale USB set reply %#x (expected %#x)\n",
++					property, battmgr->expected_property);
++				return;
++			}
++			battmgr->error = (s32)le32_to_cpu(resp->intval.result);
++		} else if (payload_len == sizeof(resp->result)) {
++			battmgr->error = (s32)le32_to_cpu(resp->result);
++		} else {
++			dev_warn(battmgr->dev,
++				 "invalid payload length for USB set request: %zd\n",
++				 payload_len);
++			battmgr->error = -ENODATA;
++		}
++		break;
+ 	case BATTMGR_REQUEST_NOTIFICATION:
+ 	case BATTMGR_CHG_CTRL_LIMIT_EN:
+ 		battmgr->error = 0;
+@@ -1593,6 +1822,7 @@ static void qcom_battmgr_sm8350_callback(struct qcom_battmgr *battmgr,
+ 	}
+ 
+ out_complete:
++	battmgr->req_pending = false;
+ 	complete(&battmgr->ack);
+ }
+ 
+@@ -1611,6 +1841,26 @@ static void qcom_battmgr_callback(const void *data, size_t len, void *priv)
+ 		qcom_battmgr_sm8350_callback(battmgr, data, len);
+ }
+ 
++static void qcom_battmgr_usb_icl_worker(struct work_struct *work)
++{
++	struct qcom_battmgr *battmgr =
++		container_of(work, struct qcom_battmgr, usb_icl_work.work);
++	bool changed = false;
++	int ret;
++
++	mutex_lock(&battmgr->lock);
++	if (!READ_ONCE(battmgr->shutting_down) && READ_ONCE(battmgr->usb_icl_pending)) {
++		ret = qcom_battmgr_usb_apply_icl_locked(battmgr, &changed);
++		if (ret)
++			dev_dbg(battmgr->dev, "failed to apply pending USB ICL (%u uA): %d\n",
++				battmgr->usb_icl, ret);
++	}
++	mutex_unlock(&battmgr->lock);
++
++	if (changed && !READ_ONCE(battmgr->shutting_down) && battmgr->usb_psy)
++		power_supply_changed(battmgr->usb_psy);
++}
++
+ static void qcom_battmgr_enable_worker(struct work_struct *work)
+ {
+ 	struct qcom_battmgr *battmgr = container_of(work, struct qcom_battmgr, enable_work);
+@@ -1619,17 +1869,66 @@ static void qcom_battmgr_enable_worker(struct work_struct *work)
+ 		.hdr.type = cpu_to_le32(PMIC_GLINK_NOTIFY),
+ 		.hdr.opcode = cpu_to_le32(BATTMGR_REQUEST_NOTIFICATION),
+ 	};
++	bool changed = false;
+ 	int ret;
+ 
++	mutex_lock(&battmgr->lock);
++	if (READ_ONCE(battmgr->shutting_down) || !READ_ONCE(battmgr->service_up)) {
++		mutex_unlock(&battmgr->lock);
++		return;
++	}
++
+ 	ret = qcom_battmgr_request(battmgr, &req, sizeof(req));
+ 	if (ret)
+ 		dev_err(battmgr->dev, "failed to request power notifications\n");
++
++	if (READ_ONCE(battmgr->usb_icl_pending) || battmgr->usb_icl_valid) {
++		battmgr->usb_icl_retries = 0;
++		ret = qcom_battmgr_usb_apply_icl_locked(battmgr, &changed);
++		if (ret)
++			dev_dbg(battmgr->dev, "failed to apply USB ICL (%u uA) on service up: %d\n",
++				battmgr->usb_icl, ret);
++	}
++	mutex_unlock(&battmgr->lock);
++
++	if (changed && !READ_ONCE(battmgr->shutting_down) && battmgr->usb_psy)
++		power_supply_changed(battmgr->usb_psy);
++}
++
++static void qcom_battmgr_shutdown(void *data)
++{
++	struct qcom_battmgr *battmgr = data;
++	unsigned long flags;
++
++	/*
++	 * Synchronize with GLINK notification / PDR callbacks under req_lock
++	 * so no callback can schedule work or call power_supply_changed()
++	 * after devres begins cancelling work and unregistering supplies.
++	 */
++	spin_lock_irqsave(&battmgr->req_lock, flags);
++	battmgr->shutting_down = true;
++	battmgr->service_up = false;
++	battmgr->usb_icl_pending = false;
++	if (battmgr->req_pending) {
++		battmgr->error = -ENODEV;
++		battmgr->req_pending = false;
++		complete(&battmgr->ack);
++	}
++	spin_unlock_irqrestore(&battmgr->req_lock, flags);
++
++	/* Drain any in-flight setter or worker before devres tears down work/client */
++	mutex_lock(&battmgr->lock);
++	mutex_unlock(&battmgr->lock);
+ }
+ 
+ static void qcom_battmgr_pdr_notify(void *priv, int state)
+ {
+ 	struct qcom_battmgr *battmgr = priv;
+ 
++	guard(spinlock_irqsave)(&battmgr->req_lock);
++	if (battmgr->shutting_down)
++		return;
++
+ 	if (state == SERVREG_SERVICE_STATE_UP) {
+ 		battmgr->service_up = true;
+ 		schedule_work(&battmgr->enable_work);
+@@ -1677,8 +1976,20 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
+ 	psy_cfg_supply.num_supplicants = 1;
+ 
+ 	mutex_init(&battmgr->lock);
++	spin_lock_init(&battmgr->req_lock);
+ 	init_completion(&battmgr->ack);
+ 
++	/*
++	 * Allocate the PMIC GLINK client before power supplies and workqueues
++	 * so devres frees it last, after shutdown drains setters and workers.
++	 */
++	battmgr->client = devm_pmic_glink_client_alloc(dev, PMIC_GLINK_OWNER_BATTMGR,
++						       qcom_battmgr_callback,
++						       qcom_battmgr_pdr_notify,
++						       battmgr);
++	if (IS_ERR(battmgr->client))
++		return PTR_ERR(battmgr->client);
++
+ 	match = of_match_device(qcom_battmgr_of_variants, dev->parent);
+ 	if (match)
+ 		battmgr->variant = (unsigned long)match->data;
+@@ -1743,16 +2054,14 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
+ 	if (ret)
+ 		return ret;
+ 
+-	battmgr->client = devm_pmic_glink_client_alloc(dev, PMIC_GLINK_OWNER_BATTMGR,
+-						       qcom_battmgr_callback,
+-						       qcom_battmgr_pdr_notify,
+-						       battmgr);
+-	if (IS_ERR(battmgr->client))
+-		return PTR_ERR(battmgr->client);
++	ret = devm_delayed_work_autocancel(dev, &battmgr->usb_icl_work,
++					   qcom_battmgr_usb_icl_worker);
++	if (ret)
++		return ret;
+ 
+ 	pmic_glink_client_register(battmgr->client);
+ 
+-	return 0;
++	return devm_add_action_or_reset(dev, qcom_battmgr_shutdown, battmgr);
+ }
+ 
+ static const struct auxiliary_device_id qcom_battmgr_id_table[] = {
+-- 
+2.43.0

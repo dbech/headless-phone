@@ -317,7 +317,7 @@ def check_bootloader_allowlist(
     if allow_unverified:
         return True, f"bootloader allowlist bypassed (--allow-unverified-bootloader; running={bootloader or '<unknown>'})"
     if not allowed:
-        return False, "BOOTCTRL_ALLOW_BOOTLOADERS is empty; refusing devinfo write without verified bootloader allowlist"
+        return False, "BOOTCTRL_ALLOW_BOOTLOADERS is empty; refusing bootctrl write without verified bootloader allowlist"
     if not bootloader:
         return False, "androidboot.bootloader not found unambiguously in /proc/cmdline or /proc/bootconfig"
     if bootloader not in allowed:

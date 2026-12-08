@@ -1,0 +1,9 @@
+# Ensure external USB Wi-Fi adapters always take predictable MAC/path names
+# (wlx...) rather than squatting on wlan0 before deferred onboard Wi-Fi loads.
+[Match]
+Property=ID_BUS=usb
+Type=wlan
+
+[Link]
+NamePolicy=mac path
+AlternativeNamesPolicy=database onboard slot path mac

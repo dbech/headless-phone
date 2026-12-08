@@ -1,0 +1,83 @@
+From af07c7f79940724c193e3618b9e7d24e48c3dce9 Mon Sep 17 00:00:00 2001
+From: headless-phone <headless-phone@local>
+Date: Tue, 8 Dec 2026 11:29:22 +0000
+Subject: [PATCH 11/11] arm64: dts: qcom: sm8450-pdx223: add Sony ABL and Gunyah
+ HypOverlay compatibility
+
+Note: downstream Sony ABL + Gunyah Hypervisor compatibility patch (NOT intended for upstream Linux).
+
+Stock Sony SM8450 ABL (8450-0001_X_Boot_SM8450_LA2.0) performs three operations on the vendor_boot base DTB before launching Linux:
+1. Base DTB matching via qcom,msm-id (covering 0x1c9/0x1e2 and 0x228 SKUs matching both no-op DTBO entries) and qcom,board-id = <0 0>.
+2. Multi-overlay application via libufdt combining dtbo_<slot> AND the Gunyah Hypervisor overlay returned by GetVmData SCM call (HypOverlay DT). Gunyah's HypOverlay DT targets &__symbols__/firmware (injecting /firmware/qcom_scm) and &__symbols__/arch_timer (setting always-on). Without labels on /firmware and /timer, ufdt_do_one_fixup fails and Sony ABL aborts with "Your device is corrupt". Pre-declaring /firmware/qcom_scm as status = "disabled" lets Gunyah's overlay apply cleanly without creating a duplicate active qcom,scm device alongside mainline /firmware/scm.
+3. UpdateDeviceTree populates /memory (looked up strictly at path "/memory" rather than "/memory@a0000000"), /ddr-regions, /chosen/bootargs, and optionally /firmware/android/fstab.
+---
+ .../qcom/sm8450-sony-xperia-nagara-pdx223.dts | 53 +++++++++++++++++++
+ 1 file changed, 53 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm8450-sony-xperia-nagara-pdx223.dts b/arch/arm64/boot/dts/qcom/sm8450-sony-xperia-nagara-pdx223.dts
+index d8bb1860e..b72a126b8 100644
+--- a/arch/arm64/boot/dts/qcom/sm8450-sony-xperia-nagara-pdx223.dts
++++ b/arch/arm64/boot/dts/qcom/sm8450-sony-xperia-nagara-pdx223.dts
+@@ -11,6 +11,59 @@
+ / {
+ 	model = "Sony Xperia 1 IV";
+ 	compatible = "sony,pdx223", "qcom,sm8450";
++	qcom,msm-id = <0x1c9 0x20000>, <0x1c9 0x10000>, <0x1e2 0x20000>, <0x1e2 0x10000>, <0x228 0x20000>, <0x228 0x10000>;
++	qcom,board-id = <0x00 0x00>;
++	/delete-node/ memory@a0000000;
++
++	memory {
++		device_type = "memory";
++		reg = <0x0 0x0 0x0 0x0>;
++	};
++
++	chosen {
++		bootargs = "";
++	};
++
++	ddr-regions {
++	};
++
++	soc {
++	};
++
++	arch_timer: timer {
++	};
++
++	firmware: firmware {
++		/*
++		 * Gunyah HypOverlay targets &firmware and adds qcom_scm; keep it
++		 * disabled so mainline only probes /firmware/scm.
++		 */
++		qcom_scm {
++			status = "disabled";
++		};
++
++		android {
++			compatible = "android,firmware";
++
++			vbmeta {
++				compatible = "android,vbmeta";
++				parts = "vbmeta,boot,system,vendor,dtbo,recovery";
++			};
++
++			fstab {
++				compatible = "android,fstab";
++
++				vendor {
++					compatible = "android,vendor";
++					dev = "/dev/block/platform/soc/1d84000.ufshc/by-name/vendor";
++					type = "ext4";
++					mnt_flags = "ro,barrier=1,discard";
++					fsmgr_flags = "wait,slotselect,avb";
++					status = "ok";
++				};
++			};
++		};
++	};
+ 
+ 	imx316_lvdd_regulator: imx316-lvdd-regulator {
+ 		compatible = "regulator-fixed";
+-- 
+2.43.0
+

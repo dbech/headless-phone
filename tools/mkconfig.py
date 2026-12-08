@@ -103,9 +103,9 @@ def build_seed(cfg: dict) -> dict[str, str]:
         ud.append("      type: text")
 
     runcmd: list[str] = [
-        # Grant docker group only when Docker is actually installed in the image
-        # (consistent across INSTALL_DOCKER=1 and INSTALL_DOCKER=0 rootfs builds).
-        f"if getent group docker >/dev/null; then usermod -aG docker {username}; fi",
+        # Grant optional container/hardware groups only when present in the image
+        # (consistent across INSTALL_DOCKER=0/1 and devices with varying hardware groups).
+        f'for g in docker kvm audio video render; do if getent group "$g" >/dev/null; then usermod -aG "$g" {username}; fi; done',
     ]
     # If the operator creates a different admin username, lock the factory default account
     # so the default password does not remain active alongside the new account.
@@ -188,7 +188,7 @@ def main() -> int:
     parser.add_argument("--password", default=None, help="Admin password override")
     parser.add_argument("--ssh-key", action="append", default=[], help="SSH public key string or path to .pub file (repeatable)")
     parser.add_argument("--disable-password-auth", action="store_true", help="Opt-in: disable SSH password auth (requires --ssh-key)")
-    parser.add_argument("--wifi-ssid", default=None, help="Wi-Fi SSID (Phase 3+ once bcmdhd4389 is enabled)")
+    parser.add_argument("--wifi-ssid", default=None, help="Wi-Fi SSID")
     parser.add_argument("--wifi-psk", default=None, help="Wi-Fi WPA2/WPA3 passphrase")
     parser.add_argument("--static-ip", default=None, help="Optional wired CIDR (e.g. 192.168.88.50/24)")
     parser.add_argument("--gateway", default=None, help="Default gateway for --static-ip")

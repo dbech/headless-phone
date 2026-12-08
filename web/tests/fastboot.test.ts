@@ -1,12 +1,22 @@
 import { describe, expect, it } from "vitest";
+import { sha256Hex, StreamingSha256 } from "../src/crypto/sha256";
 import { FastbootProtocolError, WebUsbFastbootClient } from "../src/fastboot/client";
 import {
   assertAllowedFlashPartition,
   assertBootBundleDeviceMatch,
   assertSafeFastbootCommand,
+  assertValidBootImage,
+  assertValidBootImageSet,
   FastbootGuardrailError,
+  normalizeFastbootProducts,
+  verifyAvbHashFooter,
 } from "../src/fastboot/guardrails";
-import { evaluatePreflight, predictFallbackHostname } from "../src/fastboot/preflight";
+import {
+  buildValidatedSlotBoundFlashPlan,
+  evaluatePreflight,
+  predictFallbackHostname,
+  validateImageSizesAgainstPartitions,
+} from "../src/fastboot/preflight";
 import {
   AVB_EMPTY_RELEASE_STRING,
   AVB_EMPTY_VBMETA_SIZE,
@@ -16,8 +26,444 @@ import {
   inspectVbmetaImage,
   patchVbmetaDisableVerityAndVerification,
 } from "../src/fastboot/vbmeta";
-import { getDeviceProfile } from "../src/types/devices";
+import {
+  DEVICE_CATALOG,
+  findDeviceByFastbootProduct,
+  getAcceptedFastbootProducts,
+  getDeviceProfile,
+  matchesDeviceProduct,
+  type DeviceProfile,
+} from "../src/types/devices";
+import { parseEnvFile, parseFastbootProducts } from "../scripts/sync-devices.mjs";
 import { createInitialImageFlowState, imageFlowReducer, imageSelectionProblem } from "../src/types/image-selection";
+
+function roundUp(value: number, align: number): number {
+  const rem = value % align;
+  return rem === 0 ? value : value + (align - rem);
+}
+
+function makeSyntheticBootImg(opts?: { headerVersion?: number; kernelSize?: number; ramdiskSize?: number }): Uint8Array {
+  const headerVersion = opts?.headerVersion ?? 4;
+  const kernelSize = opts?.kernelSize ?? 1024;
+  const ramdiskSize = opts?.ramdiskSize ?? 512;
+  const pageSize = 4096;
+  const kPages = kernelSize > 0 ? Math.ceil(kernelSize / pageSize) : 0;
+  const rPages = ramdiskSize > 0 ? Math.ceil(ramdiskSize / pageSize) : 0;
+  const total = pageSize * (1 + kPages + rPages);
+  const buf = new Uint8Array(total);
+  buf.set(new TextEncoder().encode("ANDROID!"), 0);
+  const view = new DataView(buf.buffer);
+  if (headerVersion >= 3) {
+    view.setUint32(8, kernelSize, true);
+    view.setUint32(12, ramdiskSize, true);
+    view.setUint32(20, headerVersion === 3 ? 1580 : 1584, true);
+    view.setUint32(40, headerVersion, true);
+  } else {
+    view.setUint32(8, kernelSize, true);
+    view.setUint32(16, ramdiskSize, true);
+    view.setUint32(36, pageSize, true);
+    view.setUint32(40, headerVersion, true);
+    if (headerVersion >= 1) {
+      view.setUint32(1644, headerVersion === 1 ? 1648 : 1660, true);
+    }
+  }
+  // Fill deterministic non-zero kernel & ramdisk bytes
+  buf.fill(0x5a, pageSize, pageSize + kernelSize);
+  if (ramdiskSize > 0) {
+    buf.fill(0xa5, pageSize * (1 + kPages), pageSize * (1 + kPages) + ramdiskSize);
+  }
+  return buf;
+}
+
+// Real 72-byte FDT compiled by `dtc -I dts -O dtb` from `/dts-v1/; / {};`
+const DTC_MINIMAL_FDT = new Uint8Array([
+  0xd0, 0x0d, 0xfe, 0xed, 0x00, 0x00, 0x00, 0x48, 0x00, 0x00, 0x00, 0x38, 0x00, 0x00, 0x00, 0x48,
+  0x00, 0x00, 0x00, 0x28, 0x00, 0x00, 0x00, 0x11, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00,
+  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
+  0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x09,
+]);
+
+function hexToBytes(hex: string): Uint8Array {
+  const out = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < out.length; i += 1) {
+    out[i] = Number.parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  }
+  return out;
+}
+
+// Real 376-byte pdx223 base FDT compiled by `dtc -@` with /__symbols__/{firmware,arch_timer,tlmm}.
+const DTC_PDX223_BASE_FDT = hexToBytes(
+  "d00dfeed00000178000000380000014c00000028000000110000001000000000" +
+    "0000002c00000114000000000000000000000000000000000000000100000000" +
+    "000000030000001800000000736f6e792c7064783232330071636f6d2c736d38" +
+    "34353000000000016669726d776172650000000000000003000000040000000b" +
+    "00000001000000020000000174696d657200000000000003000000040000000b" +
+    "000000020000000200000001736f6340300000000000000170696e6374726c40" +
+    "663130303030300000000003000000040000000b000000030000000200000002" +
+    "000000015f5f73796d626f6c735f5f00000000030000000a000000132f666972" +
+    "6d7761726500000000000003000000070000001c2f74696d6572000000000003" +
+    "00000017000000272f736f6340302f70696e6374726c40663130303030300000" +
+    "000000020000000200000009636f6d70617469626c65007068616e646c650066" +
+    "69726d7761726500617263685f74696d657200746c6d6d00"
+);
+
+// Real 279-byte pdx223 overlay FDT compiled by `dtc -@` targeting &tlmm via /__fixups__.
+const DTC_PDX223_OVERLAY_FDT = hexToBytes(
+  "d00dfeed0000011700000038000000ec00000028000000110000001000000000" +
+    "0000002b000000b4000000000000000000000000000000000000000100000000" +
+    "000000030000001800000000736f6e792c7064783232330071636f6d2c736d38" +
+    "3435300000000001667261676d656e744030000000000003000000040000000b" +
+    "ffffffff000000015f5f6f7665726c61795f5f00000000030000000300000012" +
+    "6f6b00000000000200000002000000015f5f6669787570735f5f000000000003" +
+    "00000015000000262f667261676d656e7440303a7461726765743a3000000000" +
+    "000000020000000200000009636f6d70617469626c6500746172676574006865" +
+    "61646c6573732d70686f6e652d6474626f00746c6d6d00"
+);
+
+// Real 327-byte pdx223 base FDT with /__symbols__/firmware removed (ABL-unbootable).
+const DTC_PDX223_NO_FIRMWARE_FDT = hexToBytes(
+  "d00dfeed00000147000000380000012400000028000000110000001000000000" +
+    "00000023000000ec000000000000000000000000000000000000000100000000" +
+    "000000030000001800000000736f6e792c7064783232330071636f6d2c736d38" +
+    "34353000000000016669726d7761726500000000000000020000000174696d65" +
+    "7200000000000003000000040000000b000000010000000200000001736f6340" +
+    "300000000000000170696e6374726c4066313030303030000000000300000004" +
+    "0000000b000000020000000200000002000000015f5f73796d626f6c735f5f00" +
+    "0000000300000007000000132f74696d6572000000000003000000170000001e" +
+    "2f736f6340302f70696e6374726c406631303030303000000000000200000002" +
+    "00000009636f6d70617469626c65007068616e646c6500617263685f74696d65" +
+    "7200746c6d6d00"
+);
+
+// Real 287-byte overlay FDT referencing nonexistent symbol &missing_node.
+const DTC_PDX223_BAD_OVERLAY_FDT = hexToBytes(
+  "d00dfeed0000011f00000038000000ec00000028000000110000001000000000" +
+    "00000033000000b4000000000000000000000000000000000000000100000000" +
+    "000000030000001800000000736f6e792c7064783232330071636f6d2c736d38" +
+    "3435300000000001667261676d656e744030000000000003000000040000000b" +
+    "ffffffff000000015f5f6f7665726c61795f5f00000000030000000400000012" +
+    "626164000000000200000002000000015f5f6669787570735f5f000000000003" +
+    "00000015000000262f667261676d656e7440303a7461726765743a3000000000" +
+    "000000020000000200000009636f6d70617469626c6500746172676574006865" +
+    "61646c6573732d70686f6e652d6474626f006d697373696e675f6e6f646500"
+);
+
+// Real 360-byte pdx223 base FDT with phandle deleted from /soc@0/pinctrl@f100000 (fdtoverlay FDT_ERR_NOTFOUND).
+const DTC_PDX223_TLMM_NO_PHANDLE_FDT = hexToBytes(
+  "d00dfeed00000168000000380000013c00000028000000110000001000000000" +
+    "0000002c00000104000000000000000000000000000000000000000100000000" +
+    "000000030000001800000000736f6e792c7064783232330071636f6d2c736d38" +
+    "34353000000000016669726d776172650000000000000003000000040000000b" +
+    "00000001000000020000000174696d657200000000000003000000040000000b" +
+    "000000020000000200000001736f6340300000000000000170696e6374726c40" +
+    "66313030303030000000000200000002000000015f5f73796d626f6c735f5f00" +
+    "000000030000000a000000132f6669726d776172650000000000000300000007" +
+    "0000001c2f74696d657200000000000300000017000000272f736f6340302f70" +
+    "696e6374726c40663130303030300000000000020000000200000009636f6d70" +
+    "617469626c65007068616e646c65006669726d7761726500617263685f74696d" +
+    "657200746c6d6d00"
+);
+
+// Real 356-byte overlay FDT with /__symbols__/dangling = "/fragment@999/__overlay__/absent" (fdtoverlay FDT_ERR_BADOVERLAY).
+const DTC_PDX223_BAD_OVL_SYM_FDT = hexToBytes(
+  "d00dfeed00000164000000380000013000000028000000110000001000000000" +
+    "00000034000000f8000000000000000000000000000000000000000100000000" +
+    "000000030000001800000000736f6e792c7064783232330071636f6d2c736d38" +
+    "3435300000000001667261676d656e744030000000000003000000040000000b" +
+    "ffffffff000000015f5f6f7665726c61795f5f00000000030000000300000012" +
+    "6f6b00000000000200000002000000015f5f6669787570735f5f000000000003" +
+    "00000015000000262f667261676d656e7440303a7461726765743a3000000000" +
+    "00000002000000015f5f73796d626f6c735f5f0000000003000000210000002b" +
+    "2f667261676d656e74403939392f5f5f6f7665726c61795f5f2f616273656e74" +
+    "00000000000000020000000200000009636f6d70617469626c65007461726765" +
+    "7400686561646c6573732d70686f6e652d6474626f00746c6d6d0064616e676c" +
+    "696e6700"
+);
+
+// Real 406-byte base FDT where tlmm has phandle=<0> + linux,phandle=<5> (fdt_get_phandle returns 0 -> FDT_ERR_NOTFOUND).
+const DTC_PDX223_TLMM_PHANDLE_ZERO_FDT = hexToBytes(
+  "d00dfeed00000196000000380000015c00000028000000110000001000000000" +
+    "0000003a00000124000000000000000000000000000000000000000100000000" +
+    "000000030000001800000000736f6e792c7064783232330071636f6d2c736d38" +
+    "34353000000000016669726d776172650000000000000003000000040000000b" +
+    "00000001000000020000000174696d657200000000000003000000040000000b" +
+    "000000020000000200000001736f6340300000000000000170696e6374726c40" +
+    "663130303030300000000003000000040000000b000000000000000300000004" +
+    "00000013000000050000000200000002000000015f5f73796d626f6c735f5f00" +
+    "000000030000000a000000212f6669726d776172650000000000000300000007" +
+    "0000002a2f74696d657200000000000300000017000000352f736f6340302f70" +
+    "696e6374726c40663130303030300000000000020000000200000009636f6d70" +
+    "617469626c65007068616e646c65006c696e75782c7068616e646c6500666972" +
+    "6d7761726500617263685f74696d657200746c6d6d00"
+);
+
+// Real 349-byte overlay FDT overwriting tlmm's phandle during merge while exporting /__symbols__/s (FDT_ERR_NOTFOUND).
+const DTC_PDX223_OVL_OVERWRITE_PHANDLE_SYM_FDT = hexToBytes(
+  "d00dfeed0000015d000000380000013c00000028000000110000001000000000" +
+    "0000002100000104000000000000000000000000000000000000000100000000" +
+    "000000030000001800000000736f6e792c7064783232330071636f6d2c736d38" +
+    "3435300000000001667261676d656e744030000000000003000000040000000b" +
+    "ffffffff000000015f5f6f7665726c61795f5f00000000030000000400000012" +
+    "00000002000000016368696c6400000000000002000000020000000200000001" +
+    "5f5f6669787570735f5f000000000003000000150000001a2f667261676d656e" +
+    "7440303a7461726765743a300000000000000002000000015f5f73796d626f6c" +
+    "735f5f00000000030000001e0000001f2f667261676d656e7440302f5f5f6f76" +
+    "65726c61795f5f2f6368696c64000000000000020000000200000009636f6d70" +
+    "617469626c6500746172676574007068616e646c6500746c6d6d007300"
+);
+
+// Real 331-byte overlay FDT with /__symbols__/phandle string property (fdtoverlay FDT_ERR_BADPHANDLE).
+const DTC_PDX223_OVL_SYM_NAMED_PHANDLE_FDT = hexToBytes(
+  "d00dfeed0000014b000000380000012c00000028000000110000001000000000" +
+    "0000001f000000f4000000000000000000000000000000000000000100000000" +
+    "000000030000001800000000736f6e792c7064783232330071636f6d2c736d38" +
+    "3435300000000001667261676d656e744030000000000003000000040000000b" +
+    "ffffffff000000015f5f6f7665726c61795f5f00000000016368696c64000000" +
+    "000000020000000200000002000000015f5f6669787570735f5f000000000003" +
+    "00000015000000122f667261676d656e7440303a7461726765743a3000000000" +
+    "00000002000000015f5f73796d626f6c735f5f00000000030000001e00000017" +
+    "2f667261676d656e7440302f5f5f6f7665726c61795f5f2f6368696c64000000" +
+    "000000020000000200000009636f6d70617469626c650074617267657400746c" +
+    "6d6d007068616e646c6500"
+);
+
+// Real 330-byte overlay FDT whose /__fixups__ mutates /__symbols__/s into invalid non-path bytes (fdtoverlay FDT_ERR_BADVALUE).
+const DTC_PDX223_OVL_FIXUP_CORRUPTS_SYM_FDT = hexToBytes(
+  "d00dfeed0000014a000000380000012c00000028000000110000001000000000" +
+    "0000001e000000f4000000000000000000000000000000000000000100000000" +
+    "000000030000001800000000736f6e792c7064783232330071636f6d2c736d38" +
+    "3435300000000001667261676d656e744030000000000003000000070000000b" +
+    "2f736f6340300000000000015f5f6f7665726c61795f5f00000000016368696c" +
+    "64000000000000020000000200000002000000015f5f6669787570735f5f0000" +
+    "0000000300000011000000172f5f5f73796d626f6c735f5f3a733a3000000000" +
+    "00000002000000015f5f73796d626f6c735f5f00000000030000001e0000001c" +
+    "2f667261676d656e7440302f5f5f6f7665726c61795f5f2f6368696c64000000" +
+    "000000020000000200000009636f6d70617469626c65007461726765742d7061" +
+    "746800746c6d6d007300"
+);
+
+// Real 416-byte pdx223 base FDT with /device@0/oldchild for libfdt prepend-order verification.
+const DTC_PDX223_PREPEND_BASE_FDT = hexToBytes(
+  "d00dfeed000001a0000000380000017400000028000000110000001000000000" +
+    "0000002c0000013c000000000000000000000000000000000000000100000000" +
+    "000000030000001800000000736f6e792c7064783232330071636f6d2c736d38" +
+    "34353000000000016669726d776172650000000000000003000000040000000b" +
+    "00000001000000020000000174696d657200000000000003000000040000000b" +
+    "000000020000000200000001736f6340300000000000000170696e6374726c40" +
+    "663130303030300000000003000000040000000b000000030000000200000002" +
+    "00000001646576696365403000000000000000016f6c646368696c6400000000" +
+    "0000000200000002000000015f5f73796d626f6c735f5f00000000030000000a" +
+    "000000132f6669726d7761726500000000000003000000070000001c2f74696d" +
+    "657200000000000300000017000000272f736f6340302f70696e6374726c4066" +
+    "3130303030300000000000020000000200000009636f6d70617469626c650070" +
+    "68616e646c65006669726d7761726500617263685f74696d657200746c6d6d00"
+);
+
+// Real 318-byte overlay FDT: frag0 inserts device@1 { extra {}; }, frag1 targets /device/extra (fdtoverlay OK).
+const DTC_PDX223_PREPEND_OK_OVL_FDT = hexToBytes(
+  "d00dfeed0000013e000000380000012000000028000000110000001000000000" +
+    "0000001e000000e8000000000000000000000000000000000000000100000000" +
+    "000000030000001800000000736f6e792c7064783232330071636f6d2c736d38" +
+    "3435300000000001667261676d656e744030000000000003000000020000000b" +
+    "2f000000000000015f5f6f7665726c61795f5f00000000016465766963654031" +
+    "0000000000000001657874726100000000000002000000020000000200000002" +
+    "00000001667261676d656e7440310000000000030000000e0000000b2f646576" +
+    "6963652f6578747261000000000000015f5f6f7665726c61795f5f0000000003" +
+    "00000005000000176f6b61790000000000000002000000020000000200000009" +
+    "636f6d70617469626c65007461726765742d706174680073746174757300"
+);
+
+// Real 306-byte overlay FDT: frag0 inserts device@1 {}, shadowing device@0/oldchild; frag1 targets /device/oldchild (FDT_ERR_NOTFOUND).
+const DTC_PDX223_PREPEND_SHADOW_OVL_FDT = hexToBytes(
+  "d00dfeed00000132000000380000011400000028000000110000001000000000" +
+    "0000001e000000dc000000000000000000000000000000000000000100000000" +
+    "000000030000001800000000736f6e792c7064783232330071636f6d2c736d38" +
+    "3435300000000001667261676d656e744030000000000003000000020000000b" +
+    "2f000000000000015f5f6f7665726c61795f5f00000000016465766963654031" +
+    "0000000000000002000000020000000200000001667261676d656e7440310000" +
+    "00000003000000110000000b2f6465766963652f6f6c646368696c6400000000" +
+    "000000015f5f6f7665726c61795f5f000000000300000005000000176f6b6179" +
+    "0000000000000002000000020000000200000009636f6d70617469626c650074" +
+    "61726765742d706174680073746174757300"
+);
+
+// Malformed FDT with valid magic but overlapping mem_rsvmap/struct and no root node (libfdt FDT_ERR_BADSTRUCTURE)
+const MALFORMED_OVERLAPPING_FDT = (() => {
+  const b = new Uint8Array(64);
+  const v = new DataView(b.buffer);
+  v.setUint32(0, 0xd00dfeed, false);
+  v.setUint32(4, 64, false);
+  v.setUint32(8, 40, false);
+  v.setUint32(12, 56, false);
+  v.setUint32(16, 40, false);
+  v.setUint32(20, 17, false);
+  v.setUint32(24, 16, false);
+  v.setUint32(36, 16, false);
+  return b;
+})();
+
+function makeSyntheticVendorBootImg(opts?: {
+  headerVersion?: number;
+  pageSize?: number;
+  dtbSize?: number;
+  dtbBytes?: Uint8Array;
+  corruptDtb?: boolean;
+  malformedDtb?: boolean;
+  ramdiskTableEntry?: { size: number; offset: number };
+}): Uint8Array {
+  const headerVersion = opts?.headerVersion ?? 4;
+  const pageSize = opts?.pageSize ?? 4096;
+  const headerSize = headerVersion === 3 ? 2112 : 2128;
+  const hdrPages = Math.ceil(headerSize / pageSize);
+  const rdSize = 128;
+  const dtbBytes = opts?.dtbBytes ?? (opts?.malformedDtb ? MALFORMED_OVERLAPPING_FDT : DTC_MINIMAL_FDT);
+  const dtbSize = opts?.dtbSize ?? dtbBytes.byteLength;
+  const rdPages = Math.ceil(rdSize / pageSize);
+  const dtbPages = dtbSize > 0 ? Math.ceil(dtbSize / pageSize) : 0;
+  const hasTable = headerVersion >= 4 && opts?.ramdiskTableEntry !== undefined;
+  const entrySize = 108;
+  const tableSize = hasTable ? entrySize : 0;
+  const tablePages = hasTable ? Math.ceil(tableSize / pageSize) : 0;
+  const total = pageSize * (hdrPages + rdPages + dtbPages + tablePages);
+  const buf = new Uint8Array(total);
+  buf.set(new TextEncoder().encode("VNDRBOOT"), 0);
+  const view = new DataView(buf.buffer);
+  view.setUint32(8, headerVersion, true);
+  view.setUint32(12, pageSize, true);
+  view.setUint32(24, rdSize, true);
+  view.setUint32(2096, headerSize, true);
+  view.setUint32(2100, dtbSize, true);
+  if (hasTable) {
+    view.setUint32(2112, tableSize, true);
+    view.setUint32(2116, 1, true);
+    view.setUint32(2120, entrySize, true);
+    const tableOff = pageSize * (hdrPages + rdPages + dtbPages);
+    view.setUint32(tableOff, opts!.ramdiskTableEntry!.size, true);
+    view.setUint32(tableOff + 4, opts!.ramdiskTableEntry!.offset, true);
+    view.setUint32(tableOff + 8, 1, true);
+  }
+  buf.fill(0x33, pageSize * hdrPages, pageSize * hdrPages + rdSize);
+  if (dtbSize > 0) {
+    const dtbOff = pageSize * (hdrPages + rdPages);
+    if (opts?.corruptDtb) {
+      buf.fill(0x44, dtbOff, dtbOff + dtbSize);
+    } else {
+      buf.set(dtbBytes.subarray(0, Math.min(dtbSize, dtbBytes.byteLength)), dtbOff);
+    }
+  }
+  return buf;
+}
+
+function makeSyntheticDtboImg(opts?: {
+  entryCount?: number;
+  fdtBytes?: Uint8Array;
+  corruptFdt?: boolean;
+  malformedFdt?: boolean;
+}): Uint8Array {
+  const headerSize = 32;
+  const entrySize = 32;
+  const entryCount = opts?.entryCount ?? 1;
+  const entriesOffset = 32;
+  const payloadOffset = entriesOffset + entryCount * entrySize;
+  const fdtBytes = opts?.fdtBytes ?? (opts?.malformedFdt ? MALFORMED_OVERLAPPING_FDT : DTC_MINIMAL_FDT);
+  const payloadSize = fdtBytes.byteLength;
+  const dtboTotal = payloadOffset + entryCount * payloadSize;
+  const buf = new Uint8Array(Math.max(4096, dtboTotal));
+  const view = new DataView(buf.buffer);
+  view.setUint32(0, 0xd7b7ab1e, false);
+  view.setUint32(4, dtboTotal, false);
+  view.setUint32(8, headerSize, false);
+  view.setUint32(12, entrySize, false);
+  view.setUint32(16, entryCount, false);
+  view.setUint32(20, entriesOffset, false);
+  view.setUint32(24, 4096, false);
+  view.setUint32(28, 0, false);
+  for (let i = 0; i < entryCount; i += 1) {
+    const eOff = entriesOffset + i * entrySize;
+    const pOff = payloadOffset + i * payloadSize;
+    view.setUint32(eOff, payloadSize, false);
+    view.setUint32(eOff + 4, pOff, false);
+    if (opts?.corruptFdt) {
+      buf.fill(0x77, pOff, pOff + payloadSize);
+    } else {
+      buf.set(fdtBytes, pOff);
+    }
+  }
+  return buf;
+}
+
+function appendAvbHashFooter(
+  rawImg: Uint8Array,
+  partitionName: string,
+  partitionSize: number,
+  opts?: { corruptDigest?: boolean; overridePartitionName?: string; saltByte?: number }
+): Uint8Array {
+  const salt = new Uint8Array(32).fill(opts?.saltByte ?? 0x19);
+  const hasher = new StreamingSha256();
+  hasher.update(salt);
+  hasher.update(rawImg);
+  const digestHex = hasher.digestHex();
+  const digest = new Uint8Array(32);
+  for (let i = 0; i < 32; i += 1) {
+    digest[i] = Number.parseInt(digestHex.slice(i * 2, i * 2 + 2), 16);
+  }
+  if (opts?.corruptDigest) {
+    digest[0] = (digest[0]! ^ 0xff) & 0xff;
+  }
+
+  const partBytes = new TextEncoder().encode(opts?.overridePartitionName ?? partitionName);
+  const algBytes = new TextEncoder().encode("sha256");
+  const unpaddedBodyLen = 116 + partBytes.byteLength + salt.byteLength + digest.byteLength;
+  const paddedBodyLen = roundUp(unpaddedBodyLen, 8);
+  const desc = new Uint8Array(16 + paddedBodyLen);
+  const descView = new DataView(desc.buffer);
+  descView.setBigUint64(0, 2n, false); // AVB_DESC_TAG_HASH
+  descView.setBigUint64(8, BigInt(paddedBodyLen), false);
+  descView.setBigUint64(16, BigInt(rawImg.byteLength), false);
+  desc.set(algBytes, 24);
+  descView.setUint32(56, partBytes.byteLength, false);
+  descView.setUint32(60, salt.byteLength, false);
+  descView.setUint32(64, digest.byteLength, false);
+  descView.setUint32(68, 0, false);
+  let off = 16 + 116;
+  desc.set(partBytes, off);
+  off += partBytes.byteLength;
+  desc.set(salt, off);
+  off += salt.byteLength;
+  desc.set(digest, off);
+
+  const auxSize = roundUp(desc.byteLength, 64);
+  const vbmeta = new Uint8Array(256 + auxSize);
+  vbmeta.set(new TextEncoder().encode("AVB0"), 0);
+  const vbView = new DataView(vbmeta.buffer);
+  vbView.setUint32(4, 1, false);
+  vbView.setUint32(8, 0, false);
+  vbView.setBigUint64(12, 0n, false);
+  vbView.setBigUint64(20, BigInt(auxSize), false);
+  vbView.setUint32(28, 0, false);
+  vbView.setBigUint64(64, BigInt(desc.byteLength), false);
+  vbView.setBigUint64(80, BigInt(desc.byteLength), false);
+  vbView.setBigUint64(96, 0n, false);
+  vbView.setBigUint64(104, BigInt(desc.byteLength), false);
+  vbmeta.set(new TextEncoder().encode(AVB_EMPTY_RELEASE_STRING), 128);
+  vbmeta.set(desc, 256);
+
+  const vbOffset = roundUp(rawImg.byteLength, 4096);
+  const out = new Uint8Array(partitionSize);
+  out.set(rawImg, 0);
+  out.set(vbmeta, vbOffset);
+
+  const footerOff = partitionSize - 64;
+  out.set(new TextEncoder().encode("AVBf"), footerOff);
+  const outView = new DataView(out.buffer);
+  outView.setUint32(footerOff + 4, 1, false);
+  outView.setUint32(footerOff + 8, 0, false);
+  outView.setBigUint64(footerOff + 12, BigInt(rawImg.byteLength), false);
+  outView.setBigUint64(footerOff + 20, BigInt(vbOffset), false);
+  outView.setBigUint64(footerOff + 28, BigInt(vbmeta.byteLength), false);
+  return out;
+}
 
 function makeFakeVbmeta(size = 4096, flags = 0): Uint8Array {
   const buf = new Uint8Array(size);
@@ -81,6 +527,37 @@ describe("Fastboot safety guardrails", () => {
     expect(() =>
       assertBootBundleDeviceMatch("raven", '{"device":"raven"}', "DEVICE=raven\nKERNEL_BACKEND=grapheneos-6.1\n")
     ).not.toThrow();
+    expect(() =>
+      assertBootBundleDeviceMatch(
+        "pdx223",
+        '{"device":"pdx223","fastboot_products":["pdx223","XQ-CT72","XQ-CT54","XQ-CT62"]}',
+        "DEVICE=pdx223\nKERNEL_BACKEND=mainline\n",
+        "XQ-CT72"
+      )
+    ).not.toThrow();
+    expect(() =>
+      assertBootBundleDeviceMatch("pdx223", '{"device":"pdx223","fastboot_products":[]}', undefined)
+    ).toThrow(/invalid fastboot_products/);
+    expect(() =>
+      assertBootBundleDeviceMatch("pdx223", '{"device":"pdx223","fastboot_products":["pdx223","pdx223"]}', undefined)
+    ).toThrow(/duplicate fastboot_products/);
+    expect(() =>
+      assertBootBundleDeviceMatch("pdx223", '{"device":"pdx223","fastboot_products":["pdx223","XQ CT72"]}', undefined)
+    ).toThrow(/invalid fastboot_products/);
+    expect(() =>
+      assertBootBundleDeviceMatch("pdx223", '{"device":"pdx223","fastboot_products":["pdx223",null]}', undefined)
+    ).toThrow(/invalid fastboot_products/);
+    expect(() =>
+      assertBootBundleDeviceMatch(
+        "pdx223",
+        '{"device":"pdx223","fastboot_products":["pdx223","XQ-CT54"]}',
+        undefined,
+        "XQ-CT72"
+      )
+    ).toThrow(/do not match connected device product/);
+    expect(() => assertBootBundleDeviceMatch("raven", '{"device":"RAVEN"}', undefined)).toThrow(
+      /boot-manifest\.json targets 'RAVEN'/
+    );
     expect(() => assertBootBundleDeviceMatch("raven", undefined, undefined)).not.toThrow();
     expect(() => assertBootBundleDeviceMatch("raven", '{"device":"oriole"}', undefined)).toThrow(
       /boot-manifest\.json targets 'oriole'/
@@ -128,7 +605,20 @@ describe("AVB0 vbmeta header validation & flag patching", () => {
     expect(inspection.algorithmType).toBe(0);
     expect(inspection.originalFlags).toBe(3);
     expect(inspection.patchedFlags).toBe(3);
-    expect(inspection.releaseString).toBe(AVB_EMPTY_RELEASE_STRING);
+    expect(AVB_EMPTY_RELEASE_STRING).toBe("headless-phone avb 1.0");
+    expect(inspection.releaseString).toBe("headless-phone avb 1.0");
+    // Exact release_string bytes at offset 128..150 and byte-for-byte SHA-256 parity with
+    // `python3 tools/avb_footer.py make-vbmeta-disabled --output vbmeta.img` (flags=3, 4096 B).
+    const relExpected = new TextEncoder().encode("headless-phone avb 1.0");
+    expect(Array.from(bytes.subarray(128, 128 + relExpected.byteLength))).toEqual(Array.from(relExpected));
+    expect(bytes.subarray(128 + relExpected.byteLength, 176).every((b) => b === 0)).toBe(true);
+    expect(sha256Hex(bytes)).toBe("d8b5bf5885106f34223ef4f6977fda7b6c37ce08ca9a152b00771d48821f878d");
+    for (let off = 32; off < 120; off += 1) {
+      expect(bytes[off]).toBe(0);
+    }
+    for (let off = 176; off < 256; off += 1) {
+      expect(bytes[off]).toBe(0);
+    }
     // All padding bytes after the 256-byte header must be zero.
     expect(bytes.subarray(256).every((b) => b === 0)).toBe(true);
     expect(() => inspectVbmetaImage(bytes, 2048)).toThrow(/exceeds/);
@@ -354,9 +844,109 @@ describe("WebUSB fastboot protocol client & uncertain-state handling", () => {
   });
 });
 
+describe("Device catalog sync & multi-product matching (pdx223 / XQ-CT72)", () => {
+  it("syncs pdx223 device.env fields and partition limits accurately", () => {
+    const pdx223 = getDeviceProfile("pdx223");
+    expect(pdx223).toBeDefined();
+    expect(pdx223!.name).toBe("Sony Xperia 1 IV");
+    expect(pdx223!.soc).toBe("sm8450");
+    expect(pdx223!.kernelBackend).toBe("mainline");
+    expect(pdx223!.bootHeaderVersion).toBe(4);
+    expect(pdx223!.hasInitBoot).toBe(false);
+    expect(pdx223!.hasVendorBoot).toBe(true);
+    expect(pdx223!.hasDtbo).toBe(true);
+    expect(pdx223!.avbHashFooter).toBe(true);
+    expect(pdx223!.partitionLimits.boot).toBe(100663296);
+    expect(pdx223!.partitionLimits.vendor_boot).toBe(100663296);
+    expect(pdx223!.partitionLimits.dtbo).toBe(25165824);
+    expect(pdx223!.bootctrlBackend).toBe("none");
+    expect(pdx223!.allowedBootloaders).toEqual([]);
+    expect(pdx223!.fastbootProducts).toEqual(["pdx223", "XQ-CT72", "XQ-CT54", "XQ-CT62"]);
+    expect(pdx223!.supportsFrigate).toBe(false);
+    expect(pdx223!.usbVendorId).toBe("0fce");
+    expect(pdx223!.verificationStatus).toBe("verified");
+
+    // Default FASTBOOT_PRODUCTS for devices that omit it in device.env
+    const raven = getDeviceProfile("raven")!;
+    expect(raven.fastbootProducts).toEqual(["raven"]);
+    expect(raven.hasVendorBoot).toBe(true);
+    expect(raven.hasDtbo).toBe(true);
+    expect(raven.avbHashFooter).toBe(false);
+    expect(raven.supportsFrigate).toBe(true);
+
+    // Ordering keeps raven first, then verified devices (pdx223), then experimental (oriole)
+    expect(DEVICE_CATALOG.devices.map((d) => d.codename)).toEqual(["raven", "pdx223", "oriole"]);
+  });
+
+  it("parses FASTBOOT_PRODUCTS with codename fallback, exact-case dedup, and strict token validation", () => {
+    expect(parseFastbootProducts(undefined, "raven")).toEqual(["raven"]);
+    expect(parseFastbootProducts("", "oriole")).toEqual(["oriole"]);
+    expect(parseFastbootProducts("pdx223 XQ-CT72 XQ-CT54 XQ-CT62", "pdx223")).toEqual([
+      "pdx223",
+      "XQ-CT72",
+      "XQ-CT54",
+      "XQ-CT62",
+    ]);
+    expect(parseFastbootProducts("XQ-CT72, XQ-CT72  pdx223  XQ-CT54", "pdx223")).toEqual([
+      "pdx223",
+      "XQ-CT72",
+      "XQ-CT54",
+    ]);
+    // Exact case is preserved (matching tools/flash.py)
+    expect(parseFastbootProducts("XQ-CT72 xq-ct72", "pdx223")).toEqual(["pdx223", "XQ-CT72", "xq-ct72"]);
+
+    // Rejects null, non-string, empty array items, and malformed tokens
+    expect(() => parseFastbootProducts(null, "pdx223")).toThrow();
+    expect(() => parseFastbootProducts(42, "pdx223")).toThrow();
+    expect(() => parseFastbootProducts([], "pdx223")).toThrow();
+    expect(() => parseFastbootProducts(["XQ-CT72", ""], "pdx223")).toThrow();
+    expect(() => parseFastbootProducts(["XQ-CT72", null], "pdx223")).toThrow();
+    expect(() => parseFastbootProducts("XQ-CT72 bad/token", "pdx223")).toThrow();
+    expect(() => parseFastbootProducts(",,,", "pdx223")).toThrow();
+    expect(() => parseFastbootProducts("XQ-CT72", "")).toThrow();
+    expect(() => normalizeFastbootProducts(["XQ-CT72", "XQ-CT72"], "pdx223", { rejectDuplicates: true })).toThrow(
+      FastbootGuardrailError
+    );
+
+    const parsed = parseEnvFile(
+      'DEVICE_CODENAME="pdx223"\nFASTBOOT_PRODUCTS="pdx223 XQ-CT72"\nBOOT_PARTITION_SIZE="100663296" # 96 MiB\nAVB_HASH_FOOTER="1"\n'
+    );
+    expect(parsed.FASTBOOT_PRODUCTS).toBe("pdx223 XQ-CT72");
+    expect(parsed.BOOT_PARTITION_SIZE).toBe("100663296");
+    expect(parsed.AVB_HASH_FOOTER).toBe("1");
+  });
+
+  it("matches device fastboot products with exact-case parity to tools/flash.py and rejects wrong-case or unrelated products", () => {
+    const pdx223 = getDeviceProfile("pdx223")!;
+    const raven = getDeviceProfile("raven")!;
+
+    for (const alias of ["pdx223", "XQ-CT72", "XQ-CT54", "XQ-CT62", "  XQ-CT62 "]) {
+      expect(matchesDeviceProduct(alias, pdx223)).toBe(true);
+      expect(matchesDeviceProduct(alias, raven)).toBe(false);
+    }
+    // Wrong-case tokens do NOT match (exact-case allowlist parity with tools/flash.py)
+    for (const wrongCase of ["PDX223", "xq-ct72", "xq-ct54", "RAVEN"]) {
+      expect(matchesDeviceProduct(wrongCase, pdx223)).toBe(false);
+      expect(matchesDeviceProduct(wrongCase, raven)).toBe(false);
+    }
+    expect(matchesDeviceProduct("raven", pdx223)).toBe(false);
+    expect(matchesDeviceProduct("XQ-CT99", pdx223)).toBe(false);
+    expect(matchesDeviceProduct("", pdx223)).toBe(false);
+    expect(matchesDeviceProduct(null, pdx223)).toBe(false);
+
+    expect(getAcceptedFastbootProducts({ codename: "custom" })).toEqual(["custom"]);
+    expect(findDeviceByFastbootProduct("XQ-CT72")?.codename).toBe("pdx223");
+    expect(findDeviceByFastbootProduct("XQ-CT54")?.codename).toBe("pdx223");
+    expect(findDeviceByFastbootProduct("xq-ct54")).toBeUndefined();
+    expect(findDeviceByFastbootProduct("raven")?.codename).toBe("raven");
+    expect(findDeviceByFastbootProduct("unknown-phone")).toBeUndefined();
+  });
+});
+
 describe("Preflight & anti-rollback evaluation", () => {
   const raven = getDeviceProfile("raven")!;
   const oriole = getDeviceProfile("oriole")!;
+  const pdx223 = getDeviceProfile("pdx223")!;
 
   const baseInput = {
     device: raven,
@@ -420,6 +1010,85 @@ describe("Preflight & anti-rollback evaluation", () => {
     expect(report.bootloaderAllowlistStatus).toBe("unverified_device");
     expect(report.warnings.some((w) => w.includes("experimental profile"))).toBe(true);
     expect(predictFallbackHostname("oriole", "AB-123456")).toBe("oriole-123456");
+  });
+
+  it("accepts Sony Xperia 1 IV product aliases (XQ-CT72 / xq-ct54) and Sony bootloader strings", () => {
+    const report = evaluatePreflight({
+      ...baseInput,
+      device: pdx223,
+      product: "XQ-CT72",
+      versionBootloader: "8450-0001_X_Boot_SM8450_LA2.0_U_200",
+      serialno: "QV7701SECG",
+      partitionSizes: {
+        boot_a: 100663296,
+        vendor_boot_a: 100663296,
+        dtbo_a: 25165824,
+        vbmeta_a: 65536,
+        userdata: 200 * 1024 * 1024 * 1024,
+      },
+    });
+    expect(report.blockingErrors).toEqual([]);
+    expect(report.recommendedSlot).toBe("a");
+
+    // Even when slot b is currently active (e.g. stock Android), pdx223 MUST still recommend slot a!
+    const reportSlotBActive = evaluatePreflight({
+      ...baseInput,
+      device: pdx223,
+      product: "XQ-CT72",
+      currentSlot: "b",
+      versionBootloader: "8450-0001_X_Boot_SM8450_LA2.0_U_200",
+      serialno: "QV7701SECG",
+      partitionSizes: {
+        boot_a: 100663296,
+        vendor_boot_a: 100663296,
+        dtbo_a: 25165824,
+        vbmeta_a: 65536,
+        userdata: 200 * 1024 * 1024 * 1024,
+      },
+    });
+    expect(reportSlotBActive.blockingErrors).toEqual([]);
+    expect(reportSlotBActive.recommendedSlot).toBe("a");
+
+    // Pixel (raven) continues to recommend the currently active slot (b when active).
+    const ravenSlotB = evaluatePreflight({ ...baseInput, currentSlot: "b" });
+    expect(ravenSlotB.recommendedSlot).toBe("b");
+    expect(report.deviceCodename).toBe("pdx223");
+    expect(report.product).toBe("XQ-CT72");
+    expect(report.versionBootloader).toBe("8450-0001_X_Boot_SM8450_LA2.0_U_200");
+    expect(report.bootloaderAllowlistStatus).toBe("unverified_device");
+    expect(report.warnings).toHaveLength(1);
+    expect(report.warnings[0]).not.toMatch(/experimental profile/i);
+    expect(report.warnings[0]).toMatch(/slot retries/i);
+    expect(report.predictedFallbackHostname).toBe("pdx223-01secg");
+
+    // Exact-case product alias XQ-CT54 passes; wrong-case xq-ct54 is rejected (matching tools/flash.py)
+    const exactAlias = evaluatePreflight({
+      ...baseInput,
+      device: pdx223,
+      product: "XQ-CT54",
+    });
+    expect(exactAlias.blockingErrors).toEqual([]);
+
+    const lowerAlias = evaluatePreflight({
+      ...baseInput,
+      device: pdx223,
+      product: "xq-ct54",
+    });
+    expect(lowerAlias.blockingErrors.length).toBe(1);
+    expect(lowerAlias.blockingErrors[0]).toContain("Product mismatch");
+
+    // Foreign product fails with accepted products list and Sony unlock hint when locked
+    const mismatch = evaluatePreflight({
+      ...baseInput,
+      device: pdx223,
+      product: "raven",
+      unlocked: false,
+    });
+    expect(mismatch.blockingErrors).toHaveLength(2);
+    expect(mismatch.blockingErrors[0]).toContain("XQ-CT72");
+    expect(mismatch.blockingErrors[0]).toContain("XQ-CT54");
+    expect(mismatch.blockingErrors[0]).toContain("XQ-CT62");
+    expect(mismatch.blockingErrors[1]).toContain("fastboot oem unlock");
   });
 
   it("defaults vbmeta to auto, guards mode switches, and binds custom vbmeta consent to its file", () => {
@@ -503,5 +1172,835 @@ describe("Preflight & anti-rollback evaluation", () => {
     // Switching back to auto clears vbmetaAttested
     state = imageFlowReducer(state, { type: "set_vbmeta_mode", mode: "auto" });
     expect(state.vbmetaAttested).toBe(false);
+  });
+});
+
+describe("Pre-flash boot image, AVB v1.0 hash footer, live partition presence, and optional-image guardrails", () => {
+  const raven = getDeviceProfile("raven")!;
+  const pdx223 = getDeviceProfile("pdx223")!;
+
+  const makeSlots = () => ({
+    a: { slot: "a" as const, successful: "yes", unbootable: "no", retryCount: "7" },
+    b: { slot: "b" as const, successful: "yes", unbootable: "no", retryCount: "7" },
+  });
+
+  async function tryBuildAndFlash(
+    client: WebUsbFastbootClient,
+    params: Parameters<typeof buildValidatedSlotBoundFlashPlan>[0]
+  ): Promise<void> {
+    const plan = buildValidatedSlotBoundFlashPlan(params);
+    await client.executeSlotBoundFlashPlan(plan);
+  }
+
+  it("rejects a Pixel raven boot set (valid headers, no AVB hash footer) on connected pdx223 (XQ-CT72) with zero fastboot writes", async () => {
+    const ravenBootSet = {
+      bootImg: makeSyntheticBootImg({ headerVersion: 4 }),
+      vendorBootImg: makeSyntheticVendorBootImg({ headerVersion: 4, pageSize: 2048 }),
+      dtboImg: makeSyntheticDtboImg(),
+    };
+
+    // First prove the exact same Pixel boot set IS accepted on raven itself
+    const ravenPreflight = evaluatePreflight({
+      device: raven,
+      usbSessionId: 1,
+      product: "raven",
+      isUserspace: false,
+      unlocked: true,
+      slotCount: 2,
+      currentSlot: "b",
+      slots: makeSlots(),
+      versionBootloader: "slider-17.0-15681480",
+      versionBaseband: "g5123b",
+      maxDownloadSize: 256 * 1024 * 1024,
+      partitionSizes: {
+        vbmeta_b: 65536,
+        boot_b: 67108864,
+        vendor_boot_b: 67108864,
+        dtbo_b: 16777216,
+        userdata: 100 * 1024 * 1024 * 1024,
+      },
+      serialno: "1A2B3C99F0E1",
+    });
+    const ravenPlan = buildValidatedSlotBoundFlashPlan({
+      device: raven,
+      preflight: ravenPreflight,
+      slot: "b",
+      bootImages: ravenBootSet,
+      vbmetaStep: { label: "vbmeta_b (AVB disabled)", rawBytes: createEmptyDisabledVbmeta() },
+      rebootAfter: false,
+    });
+    expect(ravenPlan.steps.map((s) => s.partition)).toEqual(["vbmeta_b", "boot_b", "vendor_boot_b", "dtbo_b"]);
+
+    // Now attempt to flash the same Pixel raven boot set onto connected pdx223 (XQ-CT72)
+    const { device: mockUsb, sentCommands } = createMockUsbDevice({ responses: [] });
+    const client = new WebUsbFastbootClient();
+    await client.connectDevice(mockUsb);
+
+    const pdxPreflight = evaluatePreflight({
+      device: pdx223,
+      usbSessionId: client.sessionId,
+      product: "XQ-CT72",
+      isUserspace: false,
+      unlocked: true,
+      slotCount: 2,
+      currentSlot: "a",
+      slots: makeSlots(),
+      versionBootloader: "8450-0001_X_Boot_SM8450_LA2.0_U_200",
+      versionBaseband: "",
+      maxDownloadSize: 512 * 1024 * 1024,
+      partitionSizes: {
+        vbmeta_a: 65536,
+        boot_a: 100663296,
+        vendor_boot_a: 100663296,
+        dtbo_a: 25165824,
+        userdata: 200 * 1024 * 1024 * 1024,
+      },
+      serialno: "QV7701SECG",
+    });
+
+    await expect(
+      tryBuildAndFlash(client, {
+        device: pdx223,
+        preflight: pdxPreflight,
+        slot: "a",
+        bootImages: ravenBootSet,
+        vbmetaStep: { label: "vbmeta_a (AVB disabled)", rawBytes: createEmptyDisabledVbmeta() },
+        rebootAfter: false,
+      })
+    ).rejects.toThrow(/missing required AVB v1\.0 hash footer/i);
+
+    // Zero fastboot write calls (`download:` / `flash:` / `set_active:`) were issued
+    expect(sentCommands).toEqual([]);
+  });
+
+  it("verifies AVB v1.0 hash footers on pdx223 and rejects corrupted SHA-256 digests or mismatched partition names with zero writes", async () => {
+    const bootPartSize = 32768;
+    const vendorBootPartSize = 32768;
+    const dtboPartSize = 16384;
+
+    const rawBoot = makeSyntheticBootImg({ headerVersion: 4 });
+    const rawVendorBoot = makeSyntheticVendorBootImg({
+      headerVersion: 4,
+      pageSize: 4096,
+      dtbBytes: DTC_PDX223_BASE_FDT,
+    });
+    const rawDtbo = makeSyntheticDtboImg({ fdtBytes: DTC_PDX223_OVERLAY_FDT });
+
+    const validBoot = appendAvbHashFooter(rawBoot, "boot", bootPartSize);
+    const validVendorBoot = appendAvbHashFooter(rawVendorBoot, "vendor_boot", vendorBootPartSize);
+    const validDtbo = appendAvbHashFooter(rawDtbo, "dtbo", dtboPartSize);
+
+    const footerInfo = verifyAvbHashFooter(validBoot, "boot", bootPartSize);
+    expect(footerInfo.partitionName).toBe("boot");
+    expect(footerInfo.hashAlgorithm).toBe("sha256");
+    expect(footerInfo.originalImageSize).toBe(rawBoot.byteLength);
+
+    const { device: mockUsb, sentCommands } = createMockUsbDevice({ responses: [] });
+    const client = new WebUsbFastbootClient();
+    await client.connectDevice(mockUsb);
+
+    const pdxPreflight = evaluatePreflight({
+      device: pdx223,
+      usbSessionId: client.sessionId,
+      product: "XQ-CT72",
+      isUserspace: false,
+      unlocked: true,
+      slotCount: 2,
+      currentSlot: "a",
+      slots: makeSlots(),
+      versionBootloader: "8450-0001_X_Boot_SM8450_LA2.0_U_200",
+      versionBaseband: "",
+      maxDownloadSize: 512 * 1024 * 1024,
+      partitionSizes: {
+        vbmeta_a: 65536,
+        boot_a: bootPartSize,
+        vendor_boot_a: vendorBootPartSize,
+        dtbo_a: dtboPartSize,
+        userdata: 200 * 1024 * 1024 * 1024,
+      },
+      serialno: "QV7701SECG",
+    });
+
+    // Valid AVB-footered set builds cleanly
+    const validPlan = buildValidatedSlotBoundFlashPlan({
+      device: pdx223,
+      preflight: pdxPreflight,
+      slot: "a",
+      bootImages: { bootImg: validBoot, vendorBootImg: validVendorBoot, dtboImg: validDtbo },
+      vbmetaStep: { label: "vbmeta_a (AVB disabled)", rawBytes: createEmptyDisabledVbmeta() },
+      rebootAfter: false,
+    });
+    expect(validPlan.steps.map((s) => s.partition)).toEqual(["vbmeta_a", "boot_a", "vendor_boot_a", "dtbo_a"]);
+
+    // Corrupted AVB SHA-256 digest in boot.img -> rejected with zero USB writes
+    const badDigestBoot = appendAvbHashFooter(rawBoot, "boot", bootPartSize, { corruptDigest: true });
+    await expect(
+      tryBuildAndFlash(client, {
+        device: pdx223,
+        preflight: pdxPreflight,
+        slot: "a",
+        bootImages: { bootImg: badDigestBoot, vendorBootImg: validVendorBoot, dtboImg: validDtbo },
+        vbmetaStep: { label: "vbmeta_a (AVB disabled)", rawBytes: createEmptyDisabledVbmeta() },
+        rebootAfter: false,
+      })
+    ).rejects.toThrow(/SHA-256 mismatch/i);
+    expect(sentCommands).toEqual([]);
+
+    // Tampered payload byte after footer creation -> rejected with zero USB writes
+    const tamperedVendorBoot = validVendorBoot.slice();
+    tamperedVendorBoot[4096] = (tamperedVendorBoot[4096]! ^ 0x01) & 0xff;
+    await expect(
+      tryBuildAndFlash(client, {
+        device: pdx223,
+        preflight: pdxPreflight,
+        slot: "a",
+        bootImages: { bootImg: validBoot, vendorBootImg: tamperedVendorBoot, dtboImg: validDtbo },
+        vbmetaStep: { label: "vbmeta_a (AVB disabled)", rawBytes: createEmptyDisabledVbmeta() },
+        rebootAfter: false,
+      })
+    ).rejects.toThrow(/SHA-256 mismatch/i);
+    expect(sentCommands).toEqual([]);
+
+    // Mismatched AVB partition name (e.g. 'boot' footer attached to dtbo) -> rejected with zero USB writes
+    const wrongPartDtbo = appendAvbHashFooter(rawDtbo, "dtbo", dtboPartSize, { overridePartitionName: "boot" });
+    await expect(
+      tryBuildAndFlash(client, {
+        device: pdx223,
+        preflight: pdxPreflight,
+        slot: "a",
+        bootImages: { bootImg: validBoot, vendorBootImg: validVendorBoot, dtboImg: wrongPartDtbo },
+        vbmetaStep: { label: "vbmeta_a (AVB disabled)", rawBytes: createEmptyDisabledVbmeta() },
+        rebootAfter: false,
+      })
+    ).rejects.toThrow(/partition mismatch/i);
+    expect(sentCommands).toEqual([]);
+
+    // Mismatched AVB footer partition size (image padded for 16 KiB on 32 KiB live partition) -> rejected with zero writes
+    const wrongSizeBoot = appendAvbHashFooter(rawBoot, "boot", 24576);
+    await expect(
+      tryBuildAndFlash(client, {
+        device: pdx223,
+        preflight: pdxPreflight,
+        slot: "a",
+        bootImages: { bootImg: wrongSizeBoot, vendorBootImg: validVendorBoot, dtboImg: validDtbo },
+        vbmetaStep: { label: "vbmeta_a (AVB disabled)", rawBytes: createEmptyDisabledVbmeta() },
+        rebootAfter: false,
+      })
+    ).rejects.toThrow(/does not match live partition size/i);
+    expect(sentCommands).toEqual([]);
+
+    // Wrong magic / wrong Android boot header version -> rejected
+    expect(() =>
+      assertValidBootImage("boot", makeSyntheticVendorBootImg({ headerVersion: 4 }), {
+        expectedHeaderVersion: 4,
+        requireAvbHashFooter: false,
+      })
+    ).toThrow(/ANDROID!/);
+    expect(() =>
+      assertValidBootImage("boot", makeSyntheticBootImg({ headerVersion: 3 }), {
+        expectedHeaderVersion: 4,
+        requireAvbHashFooter: false,
+      })
+    ).toThrow(/header version is 3, expected 4/);
+    expect(() =>
+      assertValidBootImage("vendor_boot", makeSyntheticVendorBootImg({ headerVersion: 3 }), {
+        expectedHeaderVersion: 4,
+        requireAvbHashFooter: false,
+      })
+    ).toThrow(/header version is 3, expected 4/);
+    expect(() =>
+      assertValidBootImage("dtbo", new Uint8Array(64), {
+        expectedHeaderVersion: 4,
+        requireAvbHashFooter: false,
+      })
+    ).toThrow(/0xd7b7ab1e/);
+  });
+
+  it("fails closed when a live partition-size is missing or zero on the device before vbmeta or any partition is written", async () => {
+    const { device: mockUsb, sentCommands } = createMockUsbDevice({ responses: [] });
+    const client = new WebUsbFastbootClient();
+    await client.connectDevice(mockUsb);
+
+    const ravenBootSet = {
+      bootImg: makeSyntheticBootImg({ headerVersion: 4 }),
+      vendorBootImg: makeSyntheticVendorBootImg({ headerVersion: 4, pageSize: 2048 }),
+      dtboImg: makeSyntheticDtboImg(),
+    };
+
+    // Missing dtbo_b live partition size: must fail BEFORE vbmeta_b or boot_b is written
+    const missingDtboPreflight = evaluatePreflight({
+      device: raven,
+      usbSessionId: client.sessionId,
+      product: "raven",
+      isUserspace: false,
+      unlocked: true,
+      slotCount: 2,
+      currentSlot: "b",
+      slots: makeSlots(),
+      versionBootloader: "slider-17.0-15681480",
+      versionBaseband: "g5123b",
+      maxDownloadSize: 256 * 1024 * 1024,
+      partitionSizes: {
+        vbmeta_b: 65536,
+        boot_b: 67108864,
+        vendor_boot_b: 67108864,
+        // dtbo_b intentionally omitted!
+        userdata: 100 * 1024 * 1024 * 1024,
+      },
+      serialno: "1A2B3C99F0E1",
+    });
+
+    await expect(
+      tryBuildAndFlash(client, {
+        device: raven,
+        preflight: missingDtboPreflight,
+        slot: "b",
+        bootImages: ravenBootSet,
+        vbmetaStep: { label: "vbmeta_b (AVB disabled)", rawBytes: createEmptyDisabledVbmeta() },
+        rebootAfter: false,
+      })
+    ).rejects.toThrow(/missing live partition-size:dtbo_b/i);
+    expect(sentCommands).toEqual([]);
+
+    // Missing vbmeta_b live partition size also fails closed
+    const missingVbmetaPreflight = {
+      ...missingDtboPreflight,
+      partitionSizes: {
+        boot_b: 67108864,
+        vendor_boot_b: 67108864,
+        dtbo_b: 16777216,
+      },
+    };
+    await expect(
+      tryBuildAndFlash(client, {
+        device: raven,
+        preflight: missingVbmetaPreflight,
+        slot: "b",
+        bootImages: ravenBootSet,
+        vbmetaStep: { label: "vbmeta_b (AVB disabled)", rawBytes: createEmptyDisabledVbmeta() },
+        rebootAfter: false,
+      })
+    ).rejects.toThrow(/missing live partition-size:vbmeta_b/i);
+    expect(sentCommands).toEqual([]);
+
+    // validateImageSizesAgainstPartitions itself fails closed on missing or 0-byte live partition sizes
+    const sizeErrors = validateImageSizesAgainstPartitions(missingDtboPreflight, "b", [
+      { partition: "vbmeta_b", byteLength: 4096 },
+      { partition: "dtbo_b", byteLength: 4096 },
+    ]);
+    expect(sizeErrors).toHaveLength(1);
+    expect(sizeErrors[0]).toMatch(/missing live partition-size:dtbo_b/i);
+  });
+
+  it("propagates optional boot partitions (hasVendorBoot=false, hasDtbo=false) through validation and flash plan", () => {
+    const bootOnlyProfile: DeviceProfile = {
+      ...raven,
+      codename: "legacy-v2",
+      name: "Legacy Header v2 Device",
+      fastbootProducts: ["legacy-v2"],
+      bootHeaderVersion: 2,
+      hasVendorBoot: false,
+      hasDtbo: false,
+      hasInitBoot: false,
+      avbHashFooter: false,
+      bootctrlBackend: "none",
+      allowedBootloaders: [],
+    };
+    const v2Boot = makeSyntheticBootImg({ headerVersion: 2 });
+    const pf = evaluatePreflight({
+      device: bootOnlyProfile,
+      usbSessionId: 7,
+      product: "legacy-v2",
+      isUserspace: false,
+      unlocked: true,
+      slotCount: 2,
+      currentSlot: "a",
+      slots: makeSlots(),
+      versionBootloader: "bl-1.0",
+      versionBaseband: "",
+      maxDownloadSize: 128 * 1024 * 1024,
+      partitionSizes: {
+        vbmeta_a: 65536,
+        boot_a: 67108864,
+      },
+      serialno: "LEG123456",
+    });
+
+    const plan = buildValidatedSlotBoundFlashPlan({
+      device: bootOnlyProfile,
+      preflight: pf,
+      slot: "a",
+      bootImages: { bootImg: v2Boot },
+      vbmetaStep: { label: "vbmeta_a (AVB disabled)", rawBytes: createEmptyDisabledVbmeta() },
+      rebootAfter: false,
+    });
+    expect(plan.steps.map((s) => s.partition)).toEqual(["vbmeta_a", "boot_a"]);
+
+    // Passing an unexpected vendor_boot.img for a profile with hasVendorBoot=false fails closed
+    expect(() =>
+      assertValidBootImageSet(bootOnlyProfile, {
+        bootImg: v2Boot,
+        vendorBootImg: makeSyntheticVendorBootImg({ headerVersion: 4 }),
+      })
+    ).toThrow(/Unexpected vendor_boot\.img/);
+
+    // Omitting vendor_boot.img for raven (hasVendorBoot=true) fails closed
+    expect(() =>
+      assertValidBootImageSet(raven, {
+        bootImg: makeSyntheticBootImg({ headerVersion: 4 }),
+        dtboImg: makeSyntheticDtboImg(),
+      })
+    ).toThrow(/Missing required vendor_boot\.img/);
+
+    // Header v4 boot.img with ramdisk_size=0 MUST fail closed on pdx223 (hasInitBoot=false), even with valid AVB footers!
+    const partSize = 131072;
+    const noRamdiskBoot = appendAvbHashFooter(
+      makeSyntheticBootImg({ headerVersion: 4, kernelSize: 1024, ramdiskSize: 0 }),
+      "boot",
+      partSize
+    );
+    const pdxVendor = appendAvbHashFooter(
+      makeSyntheticVendorBootImg({ headerVersion: 4, dtbBytes: DTC_PDX223_BASE_FDT }),
+      "vendor_boot",
+      partSize
+    );
+    const pdxDtbo = appendAvbHashFooter(
+      makeSyntheticDtboImg({ fdtBytes: DTC_PDX223_OVERLAY_FDT }),
+      "dtbo",
+      partSize
+    );
+    expect(() =>
+      assertValidBootImageSet(
+        pdx223,
+        { bootImg: noRamdiskBoot, vendorBootImg: pdxVendor, dtboImg: pdxDtbo },
+        {
+          slot: "a",
+          livePartitionSizes: { boot_a: partSize, vendor_boot_a: partSize, dtbo_a: partSize },
+        }
+      )
+    ).toThrow(/ramdisk_size is 0.*no init_boot/i);
+
+    // Conversely, a device with hasInitBoot=true accepts kernel-only boot.img + init_boot.img and rejects double-ramdisk boot.img!
+    const initBootProfile: DeviceProfile = {
+      ...raven,
+      codename: "split-initboot",
+      fastbootProducts: ["split-initboot"],
+      bootHeaderVersion: 4,
+      hasInitBoot: true,
+      hasVendorBoot: true,
+      hasDtbo: false,
+      avbHashFooter: false,
+    };
+    const kernelOnlyBoot = makeSyntheticBootImg({ headerVersion: 4, kernelSize: 1024, ramdiskSize: 0 });
+    const validInitBoot = makeSyntheticBootImg({ headerVersion: 4, kernelSize: 0, ramdiskSize: 512 });
+    const validVendorBoot = makeSyntheticVendorBootImg({ headerVersion: 4 });
+    expect(() =>
+      assertValidBootImageSet(initBootProfile, {
+        bootImg: kernelOnlyBoot,
+        initBootImg: validInitBoot,
+        vendorBootImg: validVendorBoot,
+      })
+    ).not.toThrow();
+    expect(() =>
+      assertValidBootImageSet(initBootProfile, {
+        bootImg: makeSyntheticBootImg({ headerVersion: 4, kernelSize: 1024, ramdiskSize: 512 }),
+        initBootImg: validInitBoot,
+        vendorBootImg: validVendorBoot,
+      })
+    ).toThrow(/supplies the generic ramdisk via init_boot/i);
+
+    // pdx223 with empty base DTB (dtb_size=0), corrupt DTB, 0-entry DTBO, or non-FDT DTBO MUST fail closed even with valid AVB footers!
+    const goodPdxBoot = appendAvbHashFooter(
+      makeSyntheticBootImg({ headerVersion: 4, kernelSize: 1024, ramdiskSize: 512 }),
+      "boot",
+      partSize
+    );
+    const emptyDtbVendor = appendAvbHashFooter(
+      makeSyntheticVendorBootImg({ headerVersion: 4, dtbSize: 0 }),
+      "vendor_boot",
+      partSize
+    );
+    const corruptDtbVendor = appendAvbHashFooter(
+      makeSyntheticVendorBootImg({ headerVersion: 4, corruptDtb: true }),
+      "vendor_boot",
+      partSize
+    );
+    const zeroEntryDtbo = appendAvbHashFooter(
+      makeSyntheticDtboImg({ entryCount: 0 }),
+      "dtbo",
+      partSize
+    );
+    const corruptFdtDtbo = appendAvbHashFooter(
+      makeSyntheticDtboImg({ entryCount: 1, corruptFdt: true }),
+      "dtbo",
+      partSize
+    );
+    const pdxSizes = { boot_a: partSize, vendor_boot_a: partSize, dtbo_a: partSize };
+    expect(() =>
+      assertValidBootImageSet(
+        pdx223,
+        { bootImg: goodPdxBoot, vendorBootImg: emptyDtbVendor, dtboImg: pdxDtbo },
+        { slot: "a", livePartitionSizes: pdxSizes }
+      )
+    ).toThrow(/dtb_size is 0/i);
+    expect(() =>
+      assertValidBootImageSet(
+        pdx223,
+        { bootImg: goodPdxBoot, vendorBootImg: corruptDtbVendor, dtboImg: pdxDtbo },
+        { slot: "a", livePartitionSizes: pdxSizes }
+      )
+    ).toThrow(/not a valid FDT/i);
+    expect(() =>
+      assertValidBootImageSet(
+        pdx223,
+        { bootImg: goodPdxBoot, vendorBootImg: pdxVendor, dtboImg: zeroEntryDtbo },
+        { slot: "a", livePartitionSizes: pdxSizes }
+      )
+    ).toThrow(/entry_count is 0/i);
+    expect(() =>
+      assertValidBootImageSet(
+        pdx223,
+        { bootImg: goodPdxBoot, vendorBootImg: pdxVendor, dtboImg: corruptFdtDtbo },
+        { slot: "a", livePartitionSizes: pdxSizes }
+      )
+    ).toThrow(/not a valid FDT overlay/i);
+
+    // Malformed FDT with valid header magic but overlapping mem_rsvmap/struct and no root node MUST fail closed!
+    const malformedDtbVendor = appendAvbHashFooter(
+      makeSyntheticVendorBootImg({ headerVersion: 4, malformedDtb: true }),
+      "vendor_boot",
+      partSize
+    );
+    const malformedDtbo = appendAvbHashFooter(
+      makeSyntheticDtboImg({ entryCount: 1, malformedFdt: true }),
+      "dtbo",
+      partSize
+    );
+    expect(() =>
+      assertValidBootImageSet(
+        pdx223,
+        { bootImg: goodPdxBoot, vendorBootImg: malformedDtbVendor, dtboImg: pdxDtbo },
+        { slot: "a", livePartitionSizes: pdxSizes }
+      )
+    ).toThrow(/not a valid FDT/i);
+    expect(() =>
+      assertValidBootImageSet(
+        pdx223,
+        { bootImg: goodPdxBoot, vendorBootImg: pdxVendor, dtboImg: malformedDtbo },
+        { slot: "a", livePartitionSizes: pdxSizes }
+      )
+    ).toThrow(/not a valid FDT overlay/i);
+
+    // Vendor ramdisk table entry out of bounds (offset 129 + size 1 > 128-byte ramdisk) MUST fail closed even with valid AVB footer!
+    const oobFragVendor = appendAvbHashFooter(
+      makeSyntheticVendorBootImg({
+        headerVersion: 4,
+        ramdiskTableEntry: { size: 1, offset: 129 },
+      }),
+      "vendor_boot",
+      partSize
+    );
+    expect(() =>
+      assertValidBootImageSet(
+        pdx223,
+        { bootImg: goodPdxBoot, vendorBootImg: oobFragVendor, dtboImg: pdxDtbo },
+        { slot: "a", livePartitionSizes: pdxSizes }
+      )
+    ).toThrow(/vendor ramdisk table entry 0 out of bounds/i);
+
+    // FDT with oversized 0xffffffff property length (signed-32-bit wrap hazard) MUST fail closed!
+    const buildCustomFdt = (structWords: number[], stringsBytes: number[]): Uint8Array => {
+      const offRsv = 40;
+      const offStruct = 56;
+      const szStruct = structWords.length * 4;
+      const offStrings = offStruct + szStruct;
+      const szStrings = stringsBytes.length;
+      const total = offStrings + szStrings;
+      const b = new Uint8Array(total);
+      const v = new DataView(b.buffer);
+      v.setUint32(0, 0xd00dfeed, false);
+      v.setUint32(4, total, false);
+      v.setUint32(8, offStruct, false);
+      v.setUint32(12, offStrings, false);
+      v.setUint32(16, offRsv, false);
+      v.setUint32(20, 17, false);
+      v.setUint32(24, 16, false);
+      v.setUint32(32, szStrings, false);
+      v.setUint32(36, szStruct, false);
+      for (let i = 0; i < structWords.length; i += 1) {
+        v.setUint32(offStruct + i * 4, structWords[i]!, false);
+      }
+      b.set(stringsBytes, offStrings);
+      return b;
+    };
+
+    const wrapPropFdt = buildCustomFdt(
+      [
+        1, 0, // BEGIN_NODE ""
+        3, 0xffffffff, 0, // PROP len=0xffffffff, nameoff=0
+        2, // END_NODE
+        9, // FDT_END
+      ],
+      [0x70, 0x00] // "p\0"
+    );
+    const propAfterChildFdt = buildCustomFdt(
+      [
+        1, 0, // BEGIN_NODE ""
+        1, 0x63000000, // BEGIN_NODE "c"
+        2, // END_NODE ("c")
+        3, 0, 0, // PROP "p" on root AFTER child node!
+        2, // END_NODE ("")
+        9, // FDT_END
+      ],
+      [0x70, 0x00] // "p\0"
+    );
+    const emptyPropNameFdt = buildCustomFdt([1, 0, 3, 0, 0, 2, 9], [0x00, 0x70, 0x00]);
+    const untermPropNameFdt = buildCustomFdt([1, 0, 3, 0, 2, 2, 9], [0x70, 0x00, 0x71, 0x72]);
+    for (const badFdt of [wrapPropFdt, propAfterChildFdt, emptyPropNameFdt, untermPropNameFdt]) {
+      const dtboBad = new Uint8Array(4096);
+      const dv = new DataView(dtboBad.buffer);
+      const dtboTot = 64 + badFdt.byteLength;
+      dv.setUint32(0, 0xd7b7ab1e, false);
+      dv.setUint32(4, dtboTot, false);
+      dv.setUint32(8, 32, false);
+      dv.setUint32(12, 32, false);
+      dv.setUint32(16, 1, false);
+      dv.setUint32(20, 32, false);
+      dv.setUint32(24, 4096, false);
+      dv.setUint32(32, badFdt.byteLength, false);
+      dv.setUint32(36, 64, false);
+      dtboBad.set(badFdt, 64);
+      const dtboAvb = appendAvbHashFooter(dtboBad, "dtbo", partSize);
+      expect(() =>
+        assertValidBootImageSet(
+          pdx223,
+          { bootImg: goodPdxBoot, vendorBootImg: pdxVendor, dtboImg: dtboAvb },
+          { slot: "a", livePartitionSizes: pdxSizes }
+        )
+      ).toThrow(/not a valid FDT overlay/i);
+    }
+
+    // 560 KB FDT with 4,000 properties sharing a single 512 KB NUL-terminated name must validate in linear time.
+    const propCount = 4000;
+    const longNameLen = 512 * 1024;
+    const heavyWords = new Array<number>(2 + propCount * 3 + 2);
+    heavyWords[0] = 1;
+    heavyWords[1] = 0;
+    for (let i = 0; i < propCount; i += 1) {
+      heavyWords[2 + i * 3] = 3;
+      heavyWords[2 + i * 3 + 1] = 0;
+      heavyWords[2 + i * 3 + 2] = 0;
+    }
+    heavyWords[2 + propCount * 3] = 2;
+    heavyWords[2 + propCount * 3 + 1] = 9;
+    const heavyOffRsv = 40;
+    const heavyOffStruct = 56;
+    const heavySzStruct = heavyWords.length * 4;
+    const heavyOffStrings = heavyOffStruct + heavySzStruct;
+    const heavySzStrings = longNameLen + 1;
+    const heavyTotal = heavyOffStrings + heavySzStrings;
+    const heavyFdt = new Uint8Array(heavyTotal);
+    const hv = new DataView(heavyFdt.buffer);
+    hv.setUint32(0, 0xd00dfeed, false);
+    hv.setUint32(4, heavyTotal, false);
+    hv.setUint32(8, heavyOffStruct, false);
+    hv.setUint32(12, heavyOffStrings, false);
+    hv.setUint32(16, heavyOffRsv, false);
+    hv.setUint32(20, 17, false);
+    hv.setUint32(24, 16, false);
+    hv.setUint32(32, heavySzStrings, false);
+    hv.setUint32(36, heavySzStruct, false);
+    for (let i = 0; i < heavyWords.length; i += 1) {
+      hv.setUint32(heavyOffStruct + i * 4, heavyWords[i]!, false);
+    }
+    heavyFdt.fill(0x61, heavyOffStrings, heavyOffStrings + longNameLen);
+    heavyFdt[heavyOffStrings + longNameLen] = 0;
+
+    const heavyPartSize = 1024 * 1024;
+    const heavyDtbo = new Uint8Array(Math.ceil((64 + heavyFdt.byteLength) / 4096) * 4096);
+    const hdv = new DataView(heavyDtbo.buffer);
+    hdv.setUint32(0, 0xd7b7ab1e, false);
+    hdv.setUint32(4, 64 + heavyFdt.byteLength, false);
+    hdv.setUint32(8, 32, false);
+    hdv.setUint32(12, 32, false);
+    hdv.setUint32(16, 1, false);
+    hdv.setUint32(20, 32, false);
+    hdv.setUint32(24, 4096, false);
+    hdv.setUint32(32, heavyFdt.byteLength, false);
+    hdv.setUint32(36, 64, false);
+    heavyDtbo.set(heavyFdt, 64);
+    const heavyDtboAvb = appendAvbHashFooter(heavyDtbo, "dtbo", heavyPartSize);
+    const tStart = performance.now();
+    expect(() =>
+      assertValidBootImageSet(
+        pdx223,
+        { bootImg: goodPdxBoot, vendorBootImg: pdxVendor, dtboImg: heavyDtboAvb },
+        { slot: "a", livePartitionSizes: { ...pdxSizes, dtbo_a: heavyPartSize } }
+      )
+    ).not.toThrow();
+    expect(performance.now() - tStart).toBeLessThan(500);
+
+    // pdx223 base DTB missing required /__symbols__/firmware OR unmergeable DTBO overlay MUST fail closed even with valid AVB footers!
+    const noFwVendor = appendAvbHashFooter(
+      makeSyntheticVendorBootImg({ headerVersion: 4, dtbBytes: DTC_PDX223_NO_FIRMWARE_FDT }),
+      "vendor_boot",
+      partSize
+    );
+    expect(() =>
+      assertValidBootImageSet(
+        pdx223,
+        { bootImg: goodPdxBoot, vendorBootImg: noFwVendor, dtboImg: pdxDtbo },
+        { slot: "a", livePartitionSizes: pdxSizes }
+      )
+    ).toThrow(/missing required \/__symbols__\/firmware/i);
+
+    const badOverlayDtbo = appendAvbHashFooter(
+      makeSyntheticDtboImg({ fdtBytes: DTC_PDX223_BAD_OVERLAY_FDT }),
+      "dtbo",
+      partSize
+    );
+    expect(() =>
+      assertValidBootImageSet(
+        pdx223,
+        { bootImg: goodPdxBoot, vendorBootImg: pdxVendor, dtboImg: badOverlayDtbo },
+        { slot: "a", livePartitionSizes: pdxSizes }
+      )
+    ).toThrow(/unresolved \/__fixups__ symbol 'missing_node'/i);
+
+    const noPhandleVendor = appendAvbHashFooter(
+      makeSyntheticVendorBootImg({ headerVersion: 4, dtbBytes: DTC_PDX223_TLMM_NO_PHANDLE_FDT }),
+      "vendor_boot",
+      partSize
+    );
+    expect(() =>
+      assertValidBootImageSet(
+        pdx223,
+        { bootImg: goodPdxBoot, vendorBootImg: noPhandleVendor, dtboImg: pdxDtbo },
+        { slot: "a", livePartitionSizes: pdxSizes }
+      )
+    ).toThrow(/has no phandle/i);
+
+    const badOvlSymDtbo = appendAvbHashFooter(
+      makeSyntheticDtboImg({ fdtBytes: DTC_PDX223_BAD_OVL_SYM_FDT }),
+      "dtbo",
+      partSize
+    );
+    expect(() =>
+      assertValidBootImageSet(
+        pdx223,
+        { bootImg: goodPdxBoot, vendorBootImg: pdxVendor, dtboImg: badOvlSymDtbo },
+        { slot: "a", livePartitionSizes: pdxSizes }
+      )
+    ).toThrow(/points to missing fragment '\/fragment@999'/i);
+
+    const zeroPhandleVendor = appendAvbHashFooter(
+      makeSyntheticVendorBootImg({ headerVersion: 4, dtbBytes: DTC_PDX223_TLMM_PHANDLE_ZERO_FDT }),
+      "vendor_boot",
+      partSize
+    );
+    expect(() =>
+      assertValidBootImageSet(
+        pdx223,
+        { bootImg: goodPdxBoot, vendorBootImg: zeroPhandleVendor, dtboImg: pdxDtbo },
+        { slot: "a", livePartitionSizes: pdxSizes }
+      )
+    ).toThrow(/has no phandle/i);
+
+    const overwritePhandleSymDtbo = appendAvbHashFooter(
+      makeSyntheticDtboImg({ fdtBytes: DTC_PDX223_OVL_OVERWRITE_PHANDLE_SYM_FDT }),
+      "dtbo",
+      partSize
+    );
+    expect(() =>
+      assertValidBootImageSet(
+        pdx223,
+        { bootImg: goodPdxBoot, vendorBootImg: pdxVendor, dtboImg: overwritePhandleSymDtbo },
+        { slot: "a", livePartitionSizes: pdxSizes }
+      )
+    ).toThrow(/does not resolve in base DTB/i);
+
+    const symNamedPhandleDtbo = appendAvbHashFooter(
+      makeSyntheticDtboImg({ fdtBytes: DTC_PDX223_OVL_SYM_NAMED_PHANDLE_FDT }),
+      "dtbo",
+      partSize
+    );
+    expect(() =>
+      assertValidBootImageSet(
+        pdx223,
+        { bootImg: goodPdxBoot, vendorBootImg: pdxVendor, dtboImg: symNamedPhandleDtbo },
+        { slot: "a", livePartitionSizes: pdxSizes }
+      )
+    ).toThrow(/invalid phandle length/i);
+
+    const fixupCorruptsSymDtbo = appendAvbHashFooter(
+      makeSyntheticDtboImg({ fdtBytes: DTC_PDX223_OVL_FIXUP_CORRUPTS_SYM_FDT }),
+      "dtbo",
+      partSize
+    );
+    expect(() =>
+      assertValidBootImageSet(
+        pdx223,
+        { bootImg: goodPdxBoot, vendorBootImg: pdxVendor, dtboImg: fixupCorruptsSymDtbo },
+        { slot: "a", livePartitionSizes: pdxSizes }
+      )
+    ).toThrow(/malformed \/__symbols__ entry/i);
+
+    // FDT_NOP preceding root FDT_BEGIN_NODE violates libfdt and MUST fail closed.
+    const nopBeforeRoot = new Uint8Array(76);
+    const nv = new DataView(nopBeforeRoot.buffer);
+    nv.setUint32(0, 0xd00dfeed, false);
+    nv.setUint32(4, 76, false);
+    nv.setUint32(8, 56, false);
+    nv.setUint32(12, 76, false);
+    nv.setUint32(16, 40, false);
+    nv.setUint32(20, 17, false);
+    nv.setUint32(24, 16, false);
+    nv.setUint32(32, 0, false);
+    nv.setUint32(36, 20, false);
+    nv.setUint32(56, 4, false); // FDT_NOP before root!
+    nv.setUint32(60, 1, false);
+    nv.setUint32(64, 0, false);
+    nv.setUint32(68, 2, false);
+    nv.setUint32(72, 9, false);
+    const nopDtbo = appendAvbHashFooter(makeSyntheticDtboImg({ fdtBytes: nopBeforeRoot }), "dtbo", partSize);
+    expect(() =>
+      assertValidBootImageSet(
+        pdx223,
+        { bootImg: goodPdxBoot, vendorBootImg: pdxVendor, dtboImg: nopDtbo },
+        { slot: "a", livePartitionSizes: pdxSizes }
+      )
+    ).toThrow(/not a valid FDT overlay/i);
+
+    // libfdt fdt_add_subnode prepends new children: inserting device@1 makes /device resolve to device@1.
+    const prependVendor = appendAvbHashFooter(
+      makeSyntheticVendorBootImg({ headerVersion: 4, dtbBytes: DTC_PDX223_PREPEND_BASE_FDT }),
+      "vendor_boot",
+      partSize
+    );
+    const prependOkDtbo = appendAvbHashFooter(
+      makeSyntheticDtboImg({ fdtBytes: DTC_PDX223_PREPEND_OK_OVL_FDT }),
+      "dtbo",
+      partSize
+    );
+    expect(() =>
+      assertValidBootImageSet(
+        pdx223,
+        { bootImg: goodPdxBoot, vendorBootImg: prependVendor, dtboImg: prependOkDtbo },
+        { slot: "a", livePartitionSizes: pdxSizes }
+      )
+    ).not.toThrow();
+
+    const prependShadowDtbo = appendAvbHashFooter(
+      makeSyntheticDtboImg({ fdtBytes: DTC_PDX223_PREPEND_SHADOW_OVL_FDT }),
+      "dtbo",
+      partSize
+    );
+    expect(() =>
+      assertValidBootImageSet(
+        pdx223,
+        { bootImg: goodPdxBoot, vendorBootImg: prependVendor, dtboImg: prependShadowDtbo },
+        { slot: "a", livePartitionSizes: pdxSizes }
+      )
+    ).toThrow(/not found in base DTB/i);
   });
 });

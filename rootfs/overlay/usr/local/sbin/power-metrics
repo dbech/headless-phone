@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Read Google Tensor Pixel ODPM power-rail counters (s2mpg10/s2mpg11) and battery telemetry.
+"""Read ODPM power-rail counters (Google Tensor s2mpg10/s2mpg11), battery/charger
+power_supply telemetry, and Linux thermal zones.
 
-Supports both a human-readable live milliwatt breakdown and Prometheus textfile
+Supports both a human-readable live breakdown and Prometheus textfile
 collector output (e.g. for node_exporter `--collector.textfile.directory`).
 
 Units (verified against Google GS101 odpm-whi / s2mpg10-powermeter):
@@ -21,11 +22,52 @@ import tempfile
 import time
 
 IIO_ROOT = pathlib.Path("/sys/bus/iio/devices")
-BATTERY_ROOT = pathlib.Path("/sys/class/power_supply/battery")
+POWER_SUPPLY_ROOT = pathlib.Path("/sys/class/power_supply")
+_DEFAULT_BATTERY_ROOT = POWER_SUPPLY_ROOT / "battery"
+BATTERY_ROOT = _DEFAULT_BATTERY_ROOT
+THERMAL_ROOT = pathlib.Path("/sys/class/thermal")
 
 RAIL_META_RE = re.compile(r"^CH\d+\[([^\]]+)\]:(.+)$")
 ENERGY_HEADER_RE = re.compile(r"^t=\d+$")
 ENERGY_LINE_RE = re.compile(r"^CH\d+\(T=(\d+)\)\[([^\]]+)\],\s*(\d+)$")
+
+_CHARGER_SUPPLY_TYPES = frozenset(
+    {
+        "usb",
+        "usb_pd",
+        "usb_pd_drp",
+        "usb_pd_pps",
+        "usb_dcp",
+        "usb_cdp",
+        "usb_aca",
+        "usb_c",
+        "mains",
+        "wireless",
+    }
+)
+
+
+def _read_sysfs_raw(path: pathlib.Path) -> str:
+    """Read sysfs content via read_bytes() to avoid Python 3.13 -ENODATA TextIOWrapper TypeError."""
+    return path.read_bytes().decode("utf-8", errors="replace")
+
+
+def _read_sysfs_text(path: pathlib.Path) -> str | None:
+    try:
+        val = _read_sysfs_raw(path).strip()
+    except (OSError, TypeError, ValueError):
+        return None
+    return val if val else None
+
+
+def _read_sysfs_int(path: pathlib.Path) -> int | None:
+    raw = _read_sysfs_text(path)
+    if raw is None:
+        return None
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return None
 
 
 def parse_enabled_rails(text: str, errors: list[str] | None = None) -> dict[str, str]:
@@ -69,11 +111,8 @@ def discover_odpm_devices(iio_root: pathlib.Path | None = None) -> list[tuple[st
         energy_file = dev / "energy_value"
         if not name_file.is_file() or not energy_file.is_file():
             continue
-        try:
-            name = name_file.read_text(encoding="utf-8", errors="replace").strip()
-        except OSError:
-            continue
-        if "odpm" in name.lower():
+        name = _read_sysfs_text(name_file)
+        if name and "odpm" in name.lower():
             devices.append((name, dev))
     return devices
 
@@ -95,17 +134,17 @@ def sample_odpm(
             try:
                 rail_errors: list[str] = []
                 subsystems = parse_enabled_rails(
-                    enabled_file.read_text(encoding="utf-8", errors="replace"),
+                    _read_sysfs_raw(enabled_file),
                     errors=rail_errors,
                 )
                 if errors is not None:
                     errors.extend(f"{chip}: {e}" for e in rail_errors)
-            except OSError as exc:
+            except (OSError, TypeError) as exc:
                 if errors is not None:
                     errors.append(f"{chip}: failed to read enabled_rails: {exc}")
         try:
-            raw = (dev / "energy_value").read_text(encoding="utf-8", errors="replace")
-        except OSError as exc:
+            raw = _read_sysfs_raw(dev / "energy_value")
+        except (OSError, TypeError) as exc:
             if errors is not None:
                 errors.append(f"{chip}: failed to read energy_value: {exc}")
             continue
@@ -155,32 +194,74 @@ def compute_rail_power_mw(
     return rows
 
 
-def read_battery_telemetry(battery_root: pathlib.Path | None = None) -> dict[str, object]:
-    """Read Linux power_supply battery telemetry when present."""
-    root = BATTERY_ROOT if battery_root is None else battery_root
-    info: dict[str, object] = {}
+def discover_battery_supply(ps_root: pathlib.Path | None = None) -> pathlib.Path | None:
+    """Locate the primary battery power_supply directory (preferring `battery` for Pixel)."""
+    root = POWER_SUPPLY_ROOT if ps_root is None else ps_root
     if not root.is_dir():
+        return None
+    direct = root / "battery"
+    if direct.is_dir():
+        return direct
+    for entry in sorted(root.iterdir()):
+        if not entry.is_dir():
+            continue
+        ptype = _read_sysfs_text(entry / "type")
+        if ptype and ptype.lower() == "battery":
+            return entry
+    return None
+
+
+def discover_charger_supplies(ps_root: pathlib.Path | None = None) -> list[pathlib.Path]:
+    """Return sorted list of charger/external power_supply directories (USB, PD, wireless, mains)."""
+    root = POWER_SUPPLY_ROOT if ps_root is None else ps_root
+    if not root.is_dir():
+        return []
+    found: list[pathlib.Path] = []
+    for entry in sorted(root.iterdir()):
+        if not entry.is_dir():
+            continue
+        name_l = entry.name.lower()
+        ptype = (_read_sysfs_text(entry / "type") or "").lower()
+        if ptype == "battery" or name_l == "battery" or name_l.endswith("-bat"):
+            continue
+        if (
+            ptype in _CHARGER_SUPPLY_TYPES
+            or ptype.startswith("usb")
+            or name_l in ("usb", "wireless", "ac", "dc", "mains", "main-charger")
+            or name_l.startswith(("usb", "tcpm-source-psy"))
+            or name_l.endswith(("-usb", "-wls", "-wireless", "-ac"))
+            or "battmgr-usb" in name_l
+            or "battmgr-wls" in name_l
+        ):
+            found.append(entry)
+    return found
+
+
+def read_battery_telemetry(
+    battery_root: pathlib.Path | None = None,
+    ps_root: pathlib.Path | None = None,
+) -> dict[str, object]:
+    """Read Linux power_supply battery telemetry when present."""
+    if battery_root is not None:
+        root: pathlib.Path | None = battery_root
+    elif ps_root is not None:
+        root = discover_battery_supply(ps_root)
+    elif BATTERY_ROOT != _DEFAULT_BATTERY_ROOT:
+        root = BATTERY_ROOT
+    else:
+        root = discover_battery_supply(POWER_SUPPLY_ROOT)
+
+    info: dict[str, object] = {}
+    if root is None or not root.is_dir():
         return info
 
-    def _read_int(fname: str) -> int | None:
-        p = root / fname
-        if not p.is_file():
-            return None
-        try:
-            return int(p.read_text(encoding="utf-8").strip())
-        except (OSError, ValueError):
-            return None
-
-    cap = _read_int("capacity")
-    volt_uv = _read_int("voltage_now")
-    curr_ua = _read_int("current_now")
-    temp_d = _read_int("temp")
-    status_p = root / "status"
-    if status_p.is_file():
-        try:
-            info["status"] = status_p.read_text(encoding="utf-8", errors="replace").strip()
-        except OSError:
-            pass
+    cap = _read_sysfs_int(root / "capacity")
+    volt_uv = _read_sysfs_int(root / "voltage_now")
+    curr_ua = _read_sysfs_int(root / "current_now")
+    temp_d = _read_sysfs_int(root / "temp")
+    status = _read_sysfs_text(root / "status")
+    if status is not None:
+        info["status"] = status
     if cap is not None:
         info["capacity_percent"] = cap
     if volt_uv is not None:
@@ -191,14 +272,90 @@ def read_battery_telemetry(battery_root: pathlib.Path | None = None) -> dict[str
         info["power_mw"] = (volt_uv * curr_ua) / 1_000_000_000.0
     if temp_d is not None:
         info["temp_c"] = temp_d / 10.0
+    if info:
+        info["supply"] = root.name
     return info
+
+
+def read_charger_telemetry(ps_root: pathlib.Path | None = None) -> list[dict[str, object]]:
+    """Read Linux power_supply charger telemetry (USB, USB-PD, wireless, mains)."""
+    chargers: list[dict[str, object]] = []
+    for cdir in discover_charger_supplies(ps_root):
+        entry: dict[str, object] = {}
+        online = _read_sysfs_int(cdir / "online")
+        volt_uv = _read_sysfs_int(cdir / "voltage_now")
+        curr_ua = _read_sysfs_int(cdir / "current_now")
+        icl_ua = _read_sysfs_int(cdir / "input_current_limit")
+        if icl_ua is None:
+            icl_ua = _read_sysfs_int(cdir / "current_max")
+        usb_type = _read_sysfs_text(cdir / "usb_type")
+        ptype = _read_sysfs_text(cdir / "type")
+        if online is not None:
+            entry["online"] = 1 if online > 0 else 0
+        if volt_uv is not None and volt_uv >= 0:
+            entry["voltage_v"] = volt_uv / 1_000_000.0
+        if curr_ua is not None:
+            entry["current_ma"] = curr_ua / 1_000.0
+        if icl_ua is not None and icl_ua >= 0:
+            entry["input_current_limit_ma"] = icl_ua / 1_000.0
+        if usb_type is not None:
+            entry["usb_type"] = usb_type
+        if entry:
+            entry["name"] = cdir.name
+            entry["type"] = ptype or "unknown"
+            chargers.append(entry)
+    return chargers
+
+
+def _thermal_zone_sort_key(path: pathlib.Path) -> tuple[int, str]:
+    suffix = path.name.removeprefix("thermal_zone")
+    if suffix.isdigit():
+        return (int(suffix), path.name)
+    return (sys.maxsize, path.name)
+
+
+def read_thermal_zones(thermal_root: pathlib.Path | None = None) -> list[dict[str, object]]:
+    """Sample Linux /sys/class/thermal/thermal_zone* temperatures safely."""
+    root = THERMAL_ROOT if thermal_root is None else thermal_root
+    if not root.is_dir():
+        return []
+    zones: list[dict[str, object]] = []
+    seen_types: dict[str, int] = {}
+    for zdir in sorted(root.glob("thermal_zone*"), key=_thermal_zone_sort_key):
+        if not zdir.is_dir():
+            continue
+        ztype = _read_sysfs_text(zdir / "type")
+        if not ztype:
+            continue
+        temp_mc = _read_sysfs_int(zdir / "temp")
+        if temp_mc is None:
+            continue
+        if temp_mc < -50_000 or temp_mc > 200_000:
+            continue
+        count = seen_types.get(ztype, 0)
+        seen_types[ztype] = count + 1
+        label = ztype if count == 0 else f"{ztype}#{zdir.name}"
+        zones.append(
+            {
+                "id": zdir.name,
+                "zone": label,
+                "type": ztype,
+                "temp_c": temp_mc / 1000.0,
+            }
+        )
+    return zones
 
 
 def _prom_escape(val: str) -> str:
     return val.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
 
 
-def format_prometheus(rows: list[dict[str, object]], battery: dict[str, object]) -> str:
+def format_prometheus(
+    rows: list[dict[str, object]],
+    battery: dict[str, object],
+    chargers: list[dict[str, object]] | None = None,
+    thermals: list[dict[str, object]] | None = None,
+) -> str:
     lines: list[str] = []
     if rows:
         lines.append("# HELP headless_phone_rail_energy_microjoules Cumulative ODPM rail energy counter in microjoules.")
@@ -239,10 +396,51 @@ def format_prometheus(rows: list[dict[str, object]], battery: dict[str, object])
         lines.append("# HELP headless_phone_battery_temperature_celsius Battery temperature in degrees Celsius.")
         lines.append("# TYPE headless_phone_battery_temperature_celsius gauge")
         lines.append(f"headless_phone_battery_temperature_celsius {float(battery['temp_c']):.1f}")
+
+    if chargers:
+        online_rows = [c for c in chargers if "online" in c]
+        if online_rows:
+            lines.append("# HELP headless_phone_charger_online External charger supply online state (1 = online, 0 = offline).")
+            lines.append("# TYPE headless_phone_charger_online gauge")
+            for c in online_rows:
+                labels = (
+                    f'supply="{_prom_escape(str(c["name"]))}",'
+                    f'type="{_prom_escape(str(c.get("type", "unknown")))}"'
+                )
+                lines.append(f"headless_phone_charger_online{{{labels}}} {int(c['online'])}")
+        volt_rows = [c for c in chargers if "voltage_v" in c]
+        if volt_rows:
+            lines.append("# HELP headless_phone_charger_voltage_volts External charger supply voltage in volts.")
+            lines.append("# TYPE headless_phone_charger_voltage_volts gauge")
+            for c in volt_rows:
+                labels = f'supply="{_prom_escape(str(c["name"]))}"'
+                lines.append(f"headless_phone_charger_voltage_volts{{{labels}}} {float(c['voltage_v']):.4f}")
+        curr_rows = [c for c in chargers if "current_ma" in c]
+        if curr_rows:
+            lines.append("# HELP headless_phone_charger_current_milliamps External charger supply current in milliamps.")
+            lines.append("# TYPE headless_phone_charger_current_milliamps gauge")
+            for c in curr_rows:
+                labels = f'supply="{_prom_escape(str(c["name"]))}"'
+                lines.append(f"headless_phone_charger_current_milliamps{{{labels}}} {float(c['current_ma']):.1f}")
+
+    if thermals:
+        lines.append("# HELP headless_phone_thermal_zone_celsius Thermal zone temperature in degrees Celsius.")
+        lines.append("# TYPE headless_phone_thermal_zone_celsius gauge")
+        for tz in thermals:
+            labels = f'zone="{_prom_escape(str(tz["zone"]))}"'
+            lines.append(f"headless_phone_thermal_zone_celsius{{{labels}}} {float(tz['temp_c']):.1f}")
+
     return "\n".join(lines) + ("\n" if lines else "")
 
 
-def format_table(rows: list[dict[str, object]], battery: dict[str, object]) -> str:
+def format_table(
+    rows: list[dict[str, object]],
+    battery: dict[str, object],
+    chargers: list[dict[str, object]] | None = None,
+    thermals: list[dict[str, object]] | None = None,
+    *,
+    show_thermals: bool = False,
+) -> str:
     lines: list[str] = []
     if rows:
         lines.append(f"{'CHIP':<14} {'RAIL':<20} {'SUBSYSTEM':<12} {'POWER (mW)':>10} {'ENERGY (uJ)':>15}")
@@ -278,7 +476,39 @@ def format_table(rows: list[dict[str, object]], battery: dict[str, object]) -> s
             parts.append(f"p={float(battery['power_mw']):.1f}mW")
         if "temp_c" in battery:
             parts.append(f"temp={float(battery['temp_c']):.1f}C")
-        lines.append("Battery: " + " ".join(parts))
+        supply = battery.get("supply")
+        prefix = f"Battery ({supply}): " if (supply and supply != "battery") else "Battery: "
+        lines.append(prefix + " ".join(parts))
+
+    if chargers:
+        for c in chargers:
+            if c.get("online") == 0:
+                continue
+            cparts = []
+            if "type" in c:
+                cparts.append(f"type={c['type']}")
+            if "online" in c:
+                cparts.append(f"online={c['online']}")
+            if "voltage_v" in c:
+                cparts.append(f"v={float(c['voltage_v']):.3f}V")
+            if "current_ma" in c:
+                cparts.append(f"i={float(c['current_ma']):.1f}mA")
+            if "input_current_limit_ma" in c:
+                cparts.append(f"icl={float(c['input_current_limit_ma']):.0f}mA")
+            if "usb_type" in c:
+                cparts.append(f"usb_type={c['usb_type']}")
+            lines.append(f"Charger ({c['name']}): " + " ".join(cparts))
+
+    if thermals and (not rows or show_thermals):
+        ordered = sorted(thermals, key=lambda tz: (-float(tz["temp_c"]), str(tz["zone"])))
+        limit = len(ordered) if show_thermals else 12
+        shown = ordered[:limit]
+        lines.append(f"Thermal zones ({len(thermals)}):")
+        for tz in shown:
+            lines.append(f"  {str(tz['zone']):<30} {float(tz['temp_c']):5.1f} C")
+        if len(ordered) > limit:
+            lines.append(f"  ... ({len(ordered) - limit} more zones; pass --thermals to list all)")
+
     return "\n".join(lines) + "\n"
 
 
@@ -299,10 +529,14 @@ def atomic_write_text(dest: pathlib.Path, content: str) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="power-metrics", description="Sample Pixel ODPM power rails and battery telemetry.")
+    parser = argparse.ArgumentParser(
+        prog="power-metrics",
+        description="Sample ODPM power rails, battery/charger power_supply, and thermal zone telemetry.",
+    )
     parser.add_argument("--interval", type=float, default=1.0, help="Sampling window in seconds for mW calculation (default: 1.0)")
     parser.add_argument("--prometheus", action="store_true", help="Output Prometheus textfile collector format")
     parser.add_argument("--prom-file", type=pathlib.Path, default=None, help="Atomically write Prometheus metrics to this path")
+    parser.add_argument("--thermals", action="store_true", help="Include all thermal zones in table output even when ODPM rails are present")
     args = parser.parse_args(argv)
 
     errors: list[str] = []
@@ -325,18 +559,23 @@ def main(argv: list[str] | None = None) -> int:
 
     rows = compute_rail_power_mw(snap1, snap2)
     battery = read_battery_telemetry()
+    chargers = read_charger_telemetry()
+    thermals = read_thermal_zones()
 
     if args.prom_file is not None:
-        payload = format_prometheus(rows, battery)
+        payload = format_prometheus(rows, battery, chargers=chargers, thermals=thermals)
         if not payload:
-            print("[power-metrics] ERROR: no ODPM or battery metrics collected; refusing to write empty prom file", file=sys.stderr)
+            print(
+                "[power-metrics] ERROR: no ODPM, battery, charger, or thermal metrics collected; refusing to write empty prom file",
+                file=sys.stderr,
+            )
             return 1
         atomic_write_text(args.prom_file, payload)
         return 0
     if args.prometheus:
-        sys.stdout.write(format_prometheus(rows, battery))
+        sys.stdout.write(format_prometheus(rows, battery, chargers=chargers, thermals=thermals))
     else:
-        sys.stdout.write(format_table(rows, battery))
+        sys.stdout.write(format_table(rows, battery, chargers=chargers, thermals=thermals, show_thermals=args.thermals))
     return 0
 
 

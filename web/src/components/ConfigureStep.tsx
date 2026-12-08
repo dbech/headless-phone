@@ -33,7 +33,7 @@ export function ConfigureStep({
   return (
     <div className="space-y-8">
       <StepTitle title="Configure">
-        Install headless Debian {DEVICE_CATALOG.debianSuite} on your Pixel from this browser.
+        Install headless Debian {DEVICE_CATALOG.debianSuite} on your phone from this browser.
       </StepTitle>
 
       <ImageSource {...imageProps} />

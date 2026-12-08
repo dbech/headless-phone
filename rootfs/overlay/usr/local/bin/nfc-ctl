@@ -1,11 +1,16 @@
 #!/usr/bin/env python3
-"""Bare-metal NCI 2.0 NFC reader CLI for Pixel 6 / 6 Pro STMicroelectronics ST21NFC (/dev/st21nfc).
+"""NFC reader CLI supporting both bare-metal ST21NFC NCI 2.0 and Linux NFC Generic Netlink.
 
-Talks directly to `/dev/st21nfc` using standard NFC Forum NCI 2.0 packets — zero
-Android HAL or proprietary libraries required.
+Backends (auto-selected):
+  1. Pixel 6 / 6 Pro (GS101) STMicroelectronics ST21NFC (`/dev/st21nfc`) via
+     direct NFC Forum NCI 2.0 character device protocol.
+  2. Standard mainline Linux NFC subsystem (`/sys/class/nfc/nfc*`, e.g. Sony
+     Xperia 1 IV `pdx223` NXP SN1X0 `nxp-nci_i2c` at `4-0028`) via pure-Python
+     Linux Generic Netlink (`NETLINK_GENERIC`, family `"nfc"`) — zero external
+     packages required.
 
 Subcommands:
-  - info: hardware-reset ST21NFC, initialize NCI 2.0, and print controller/FW details
+  - info: initialize/query NFC controller details, supported protocols, and driver info
   - poll: activate RF polling (NFC-A / NFC-B / NFC-F / NFC-V) and report detected
           tags (technology, protocol, UID/NFCID, ATQA, SAK)
 """
@@ -14,12 +19,18 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import errno
 import json
 import os
+import pathlib
+import re
 import select
 import signal
+import socket
+import struct
 import sys
 import time
+from typing import Any, Iterator
 
 
 try:
@@ -29,11 +40,112 @@ except ImportError:
 
 
 DEFAULT_DEVICE = "/dev/st21nfc"
+DEFAULT_NFC_SYSFS = pathlib.Path("/sys/class/nfc")
 
 # drivers/nfc/st21nfc.h: _IOR(0xEA, nr, unsigned int)
 ST21NFC_GET_WAKEUP = 0x8004EA01
 ST21NFC_PULSE_RESET = 0x8004EA02
 ST21NFC_SET_POLARITY_RISING = 0x8004EA03
+
+# Linux Netlink / Generic Netlink UAPI constants (include/uapi/linux/{netlink,genetlink,nfc}.h)
+AF_NETLINK = getattr(socket, "AF_NETLINK", 16)
+NETLINK_GENERIC = getattr(socket, "NETLINK_GENERIC", 16)
+SOL_NETLINK = 270
+NETLINK_ADD_MEMBERSHIP = 1
+
+NLMSG_NOOP = 1
+NLMSG_ERROR = 2
+NLMSG_DONE = 3
+NLMSG_OVERRUN = 4
+
+NLM_F_REQUEST = 0x0001
+NLM_F_MULTI = 0x0002
+NLM_F_ACK = 0x0004
+NLM_F_ROOT = 0x0100
+NLM_F_MATCH = 0x0200
+NLM_F_DUMP = NLM_F_ROOT | NLM_F_MATCH
+
+GENL_ID_CTRL = 0x10
+CTRL_CMD_GETFAMILY = 3
+CTRL_ATTR_FAMILY_ID = 1
+CTRL_ATTR_FAMILY_NAME = 2
+CTRL_ATTR_MCAST_GROUPS = 7
+CTRL_ATTR_MCAST_GRP_NAME = 1
+CTRL_ATTR_MCAST_GRP_ID = 2
+
+NFC_GENL_NAME = "nfc"
+NFC_GENL_VERSION = 1
+NFC_GENL_MCAST_EVENT_NAME = "events"
+
+# Exact enum nfc_commands from include/uapi/linux/nfc.h
+NFC_CMD_UNSPEC = 0
+NFC_CMD_GET_DEVICE = 1
+NFC_CMD_DEV_UP = 2
+NFC_CMD_DEV_DOWN = 3
+NFC_CMD_DEP_LINK_UP = 4
+NFC_CMD_DEP_LINK_DOWN = 5
+NFC_CMD_START_POLL = 6
+NFC_CMD_STOP_POLL = 7
+NFC_CMD_GET_TARGET = 8
+NFC_EVENT_TARGETS_FOUND = 9
+NFC_EVENT_DEVICE_ADDED = 10
+NFC_EVENT_DEVICE_REMOVED = 11
+NFC_EVENT_TARGET_LOST = 12
+
+# Exact enum nfc_attrs from include/uapi/linux/nfc.h
+NFC_ATTR_UNSPEC = 0
+NFC_ATTR_DEVICE_INDEX = 1
+NFC_ATTR_DEVICE_NAME = 2
+NFC_ATTR_PROTOCOLS = 3
+NFC_ATTR_TARGET_INDEX = 4
+NFC_ATTR_TARGET_SENS_RES = 5
+NFC_ATTR_TARGET_SEL_RES = 6
+NFC_ATTR_TARGET_NFCID1 = 7
+NFC_ATTR_TARGET_SENSB_RES = 8
+NFC_ATTR_TARGET_SENSF_RES = 9
+NFC_ATTR_COMM_MODE = 10
+NFC_ATTR_RF_MODE = 11
+NFC_ATTR_DEVICE_POWERED = 12
+NFC_ATTR_IM_PROTOCOLS = 13
+NFC_ATTR_TM_PROTOCOLS = 14
+NFC_ATTR_FIRMWARE_NAME = 20
+NFC_ATTR_TARGET_ISO15693_DSFID = 26
+NFC_ATTR_TARGET_ISO15693_UID = 27
+NFC_ATTR_TARGET_ATS = 32
+
+# Exact protocol masks from include/uapi/linux/nfc.h
+NFC_PROTO_JEWEL_MASK = 1 << 1
+NFC_PROTO_MIFARE_MASK = 1 << 2
+NFC_PROTO_FELICA_MASK = 1 << 3
+NFC_PROTO_ISO14443_MASK = 1 << 4
+NFC_PROTO_NFC_DEP_MASK = 1 << 5
+NFC_PROTO_ISO14443_B_MASK = 1 << 6
+NFC_PROTO_ISO15693_MASK = 1 << 7
+NFC_PROTO_ALL_MASK = (
+    NFC_PROTO_JEWEL_MASK
+    | NFC_PROTO_MIFARE_MASK
+    | NFC_PROTO_FELICA_MASK
+    | NFC_PROTO_ISO14443_MASK
+    | NFC_PROTO_NFC_DEP_MASK
+    | NFC_PROTO_ISO14443_B_MASK
+    | NFC_PROTO_ISO15693_MASK
+)
+
+NFC_PROTO_MASK_NAMES: tuple[tuple[int, str], ...] = (
+    (NFC_PROTO_JEWEL_MASK, "T1T (Jewel)"),
+    (NFC_PROTO_MIFARE_MASK, "T2T (MIFARE/NTAG)"),
+    (NFC_PROTO_FELICA_MASK, "T3T (FeliCa)"),
+    (NFC_PROTO_ISO14443_MASK, "ISO-DEP (ISO 14443-A)"),
+    (NFC_PROTO_NFC_DEP_MASK, "NFC-DEP"),
+    (NFC_PROTO_ISO14443_B_MASK, "ISO 14443-B"),
+    (NFC_PROTO_ISO15693_MASK, "T5T (ISO 15693)"),
+)
+
+NFC_RF_MODE_NAMES: dict[int, str] = {
+    0: "initiator",
+    1: "target",
+    2: "none",
+}
 
 RF_TECH_NAMES: dict[int, str] = {
     0x00: "NFC-A (ISO 14443-A)",
@@ -56,6 +168,8 @@ MFR_NAMES: dict[int, str] = {
     0x04: "NXP Semiconductors",
     0x06: "Samsung",
 }
+
+_NFC_DEV_RE = re.compile(r"^nfc(\d+)$")
 
 
 def parse_core_reset_ntf(pkt: bytes) -> dict[str, object]:
@@ -253,15 +367,525 @@ class St21NfcClient:
             raise RuntimeError(f"RF_DISCOVER failed: {rsp_disc.hex()}")
 
 
+# --- Pure-Python Linux Generic Netlink (NETLINK_GENERIC, family "nfc") backend ---
+
+
+def nla_pack(attr_type: int, payload: bytes) -> bytes:
+    """Pack a single 4-byte-aligned Netlink attribute (`struct nlattr`)."""
+    nla_len = 4 + len(payload)
+    pad = (4 - (nla_len % 4)) % 4
+    return struct.pack("=HH", nla_len, attr_type) + payload + (b"\x00" * pad)
+
+
+def nla_pack_u32(attr_type: int, value: int) -> bytes:
+    return nla_pack(attr_type, struct.pack("=I", value))
+
+
+def nla_pack_str(attr_type: int, text: str) -> bytes:
+    return nla_pack(attr_type, text.encode("utf-8") + b"\x00")
+
+
+def nla_parse_list(data: bytes) -> list[tuple[int, bytes]]:
+    """Decode sequential Netlink attributes into `(attr_type, payload)` pairs."""
+    out: list[tuple[int, bytes]] = []
+    off = 0
+    n = len(data)
+    while off + 4 <= n:
+        nla_len, nla_type = struct.unpack_from("=HH", data, off)
+        if nla_len < 4 or off + nla_len > n:
+            break
+        out.append((nla_type & 0x3FFF, data[off + 4 : off + nla_len]))
+        off += (nla_len + 3) & ~3
+    return out
+
+
+def nla_parse(data: bytes) -> dict[int, bytes]:
+    return dict(nla_parse_list(data))
+
+
+def build_genl_msg(
+    msg_type: int,
+    flags: int,
+    seq: int,
+    cmd: int,
+    *,
+    version: int = 1,
+    attrs: bytes = b"",
+    pid: int = 0,
+) -> bytes:
+    """Build a complete `nlmsghdr + genlmsghdr + nlattrs` packet."""
+    genl_hdr = struct.pack("=BBH", cmd, version, 0)
+    total_len = 16 + len(genl_hdr) + len(attrs)
+    nl_hdr = struct.pack("=IHHII", total_len, msg_type, flags, seq, pid)
+    return nl_hdr + genl_hdr + attrs
+
+
+def iter_nlmsgs(buf: bytes) -> Iterator[tuple[int, int, int, int, bytes]]:
+    """Yield `(nlmsg_type, flags, seq, pid, payload)` for each netlink message in `buf`."""
+    off = 0
+    n = len(buf)
+    while off + 16 <= n:
+        nlmsg_len, nlmsg_type, flags, seq, pid = struct.unpack_from("=IHHII", buf, off)
+        if nlmsg_len < 16 or off + nlmsg_len > n:
+            break
+        yield nlmsg_type, flags, seq, pid, buf[off + 16 : off + nlmsg_len]
+        off += (nlmsg_len + 3) & ~3
+
+
+def parse_genl_family_reply(attrs: dict[int, bytes]) -> tuple[int, dict[str, int]]:
+    """Extract `(family_id, {mcast_group_name: group_id})` from `CTRL_CMD_GETFAMILY` attrs."""
+    if CTRL_ATTR_FAMILY_ID not in attrs or len(attrs[CTRL_ATTR_FAMILY_ID]) < 2:
+        raise RuntimeError("CTRL_CMD_GETFAMILY response missing CTRL_ATTR_FAMILY_ID")
+    family_id = struct.unpack_from("=H", attrs[CTRL_ATTR_FAMILY_ID], 0)[0]
+    mcast_groups: dict[str, int] = {}
+    if CTRL_ATTR_MCAST_GROUPS in attrs:
+        for _idx, grp_blob in nla_parse_list(attrs[CTRL_ATTR_MCAST_GROUPS]):
+            grp = nla_parse(grp_blob)
+            if CTRL_ATTR_MCAST_GRP_NAME in grp and CTRL_ATTR_MCAST_GRP_ID in grp and len(grp[CTRL_ATTR_MCAST_GRP_ID]) >= 4:
+                gname = grp[CTRL_ATTR_MCAST_GRP_NAME].split(b"\x00", 1)[0].decode("utf-8", errors="replace")
+                gid = struct.unpack_from("=I", grp[CTRL_ATTR_MCAST_GRP_ID], 0)[0]
+                mcast_groups[gname] = gid
+    return family_id, mcast_groups
+
+
+def decode_nfc_protocols(mask: int) -> list[str]:
+    return [label for bit, label in NFC_PROTO_MASK_NAMES if mask & bit]
+
+
+def _read_sysfs_nfc_metadata(dev_idx: int, nfc_sysfs: pathlib.Path = DEFAULT_NFC_SYSFS) -> dict[str, object]:
+    meta: dict[str, object] = {}
+    dev_dir = nfc_sysfs / f"nfc{dev_idx}" / "device"
+    if not dev_dir.exists():
+        return meta
+    try:
+        resolved = dev_dir.resolve()
+        meta["sysfs_device"] = str(resolved)
+        meta["bus_address"] = resolved.name
+    except OSError:
+        pass
+    drv_link = dev_dir / "driver"
+    if drv_link.is_symlink():
+        try:
+            meta["driver"] = drv_link.resolve().name
+        except OSError:
+            pass
+    for attr_name, key in (("name", "hw_name"), ("modalias", "modalias")):
+        p = dev_dir / attr_name
+        if p.is_file():
+            try:
+                val = p.read_bytes().decode("utf-8", errors="replace").strip()
+                if val:
+                    meta[key] = val
+            except (OSError, TypeError):
+                pass
+    return meta
+
+
+def decode_netlink_device(
+    attrs: dict[int, bytes],
+    *,
+    nfc_sysfs: pathlib.Path = DEFAULT_NFC_SYSFS,
+) -> dict[str, object]:
+    """Decode `NFC_CMD_GET_DEVICE` Netlink attributes into controller metadata."""
+    dev_idx = struct.unpack_from("=I", attrs[NFC_ATTR_DEVICE_INDEX], 0)[0] if NFC_ATTR_DEVICE_INDEX in attrs else 0
+    dev_name = (
+        attrs[NFC_ATTR_DEVICE_NAME].split(b"\x00", 1)[0].decode("utf-8", errors="replace")
+        if NFC_ATTR_DEVICE_NAME in attrs
+        else f"nfc{dev_idx}"
+    )
+    proto_mask = struct.unpack_from("=I", attrs[NFC_ATTR_PROTOCOLS], 0)[0] if NFC_ATTR_PROTOCOLS in attrs else 0
+    powered = bool(attrs[NFC_ATTR_DEVICE_POWERED][0]) if NFC_ATTR_DEVICE_POWERED in attrs and attrs[NFC_ATTR_DEVICE_POWERED] else False
+    rf_mode_id = attrs[NFC_ATTR_RF_MODE][0] if NFC_ATTR_RF_MODE in attrs and attrs[NFC_ATTR_RF_MODE] else 2
+
+    info: dict[str, object] = {
+        "backend": "netlink",
+        "device_index": dev_idx,
+        "device_name": dev_name,
+        "protocols_mask": proto_mask,
+        "protocols": decode_nfc_protocols(proto_mask),
+        "powered": powered,
+        "rf_mode_id": rf_mode_id,
+        "rf_mode": NFC_RF_MODE_NAMES.get(rf_mode_id, f"0x{rf_mode_id:02X}"),
+    }
+    if NFC_ATTR_FIRMWARE_NAME in attrs:
+        fw_name = attrs[NFC_ATTR_FIRMWARE_NAME].split(b"\x00", 1)[0].decode("utf-8", errors="replace")
+        if fw_name:
+            info["firmware_name"] = fw_name
+    info.update(_read_sysfs_nfc_metadata(dev_idx, nfc_sysfs))
+    return info
+
+
+def decode_netlink_target(attrs: dict[int, bytes]) -> dict[str, object]:
+    """Decode `NFC_CMD_GET_TARGET` Netlink attributes into a normalized tag dict."""
+    target_idx = struct.unpack_from("=I", attrs[NFC_ATTR_TARGET_INDEX], 0)[0] if NFC_ATTR_TARGET_INDEX in attrs else 0
+    proto_mask = struct.unpack_from("=I", attrs[NFC_ATTR_PROTOCOLS], 0)[0] if NFC_ATTR_PROTOCOLS in attrs else 0
+    protocols = decode_nfc_protocols(proto_mask)
+
+    tag: dict[str, object] = {
+        "backend": "netlink",
+        "target_index": target_idx,
+        "protocols_mask": proto_mask,
+        "protocols": protocols,
+        "protocol": ", ".join(protocols) if protocols else f"0x{proto_mask:02X}",
+        "technology": "unknown",
+    }
+
+    nfcid1 = attrs.get(NFC_ATTR_TARGET_NFCID1, b"")
+    sensb = attrs.get(NFC_ATTR_TARGET_SENSB_RES, b"")
+    sensf = attrs.get(NFC_ATTR_TARGET_SENSF_RES, b"")
+    iso_uid = attrs.get(NFC_ATTR_TARGET_ISO15693_UID, b"")
+
+    if nfcid1:
+        tag["technology"] = RF_TECH_NAMES[0x00]
+        tag["uid"] = ":".join(f"{b:02X}" for b in nfcid1)
+        if NFC_ATTR_TARGET_SENS_RES in attrs and len(attrs[NFC_ATTR_TARGET_SENS_RES]) >= 2:
+            sens_res = struct.unpack_from("=H", attrs[NFC_ATTR_TARGET_SENS_RES], 0)[0]
+            # Kernel stores NCI 2-byte SENS_RES with __le16_to_cpu; pack <H to restore wire ATQA order.
+            tag["atqa"] = struct.pack("<H", sens_res).hex().upper()
+        if NFC_ATTR_TARGET_SEL_RES in attrs and attrs[NFC_ATTR_TARGET_SEL_RES]:
+            tag["sak"] = f"0x{attrs[NFC_ATTR_TARGET_SEL_RES][0]:02X}"
+    elif iso_uid:
+        tag["technology"] = RF_TECH_NAMES[0x06]
+        tag["uid"] = ":".join(f"{b:02X}" for b in reversed(iso_uid))
+        if NFC_ATTR_TARGET_ISO15693_DSFID in attrs and attrs[NFC_ATTR_TARGET_ISO15693_DSFID]:
+            tag["dsfid"] = f"0x{attrs[NFC_ATTR_TARGET_ISO15693_DSFID][0]:02X}"
+    elif sensb:
+        tag["technology"] = RF_TECH_NAMES[0x01]
+        if len(sensb) >= 5:
+            tag["uid"] = ":".join(f"{b:02X}" for b in sensb[1:5])
+        tag["sensb_res_hex"] = sensb.hex()
+    elif sensf:
+        tag["technology"] = RF_TECH_NAMES[0x02]
+        if len(sensf) >= 10:
+            tag["uid"] = ":".join(f"{b:02X}" for b in sensf[2:10])
+        elif len(sensf) >= 8:
+            tag["uid"] = ":".join(f"{b:02X}" for b in sensf[:8])
+        tag["sensf_res_hex"] = sensf.hex()
+
+    if NFC_ATTR_TARGET_ATS in attrs and attrs[NFC_ATTR_TARGET_ATS]:
+        tag["ats_hex"] = attrs[NFC_ATTR_TARGET_ATS].hex()
+    return tag
+
+
+def find_sysfs_nfc_device(nfc_sysfs: pathlib.Path = DEFAULT_NFC_SYSFS) -> int | None:
+    """Return the lowest Linux `/sys/class/nfc/nfc<N>` index if present."""
+    if not nfc_sysfs.is_dir():
+        return None
+    indices: list[int] = []
+    for entry in nfc_sysfs.iterdir():
+        m = _NFC_DEV_RE.match(entry.name)
+        if m:
+            indices.append(int(m.group(1)))
+    return min(indices) if indices else None
+
+
+class LinuxNfcNetlinkClient:
+    """Pure-Python Linux Generic Netlink (`NETLINK_GENERIC`, family `nfc`) client."""
+
+    def __init__(
+        self,
+        dev_idx: int = 0,
+        *,
+        nfc_sysfs: pathlib.Path = DEFAULT_NFC_SYSFS,
+        sock: Any | None = None,
+    ) -> None:
+        self.dev_idx = dev_idx
+        self.nfc_sysfs = nfc_sysfs
+        self._injected_sock = sock
+        self._sock: Any | None = None
+        self._seq = 0
+        self.family_id = 0
+        self.mcast_groups: dict[str, int] = {}
+        self.events_mcast_id: int | None = None
+        self._pending_events: list[tuple[int, dict[int, bytes]]] = []
+        self._polling = False
+        self._powered_by_us = False
+
+    def __enter__(self) -> "LinuxNfcNetlinkClient":
+        if self._injected_sock is not None:
+            self._sock = self._injected_sock
+        else:
+            self._sock = socket.socket(AF_NETLINK, socket.SOCK_RAW, NETLINK_GENERIC)
+            self._sock.bind((0, 0))
+            self._sock.settimeout(2.0)
+        try:
+            self._resolve_family()
+        except BaseException:
+            if self._injected_sock is None and self._sock is not None:
+                self._sock.close()
+                self._sock = None
+            raise
+        return self
+
+    def close(self) -> None:
+        try:
+            if self._sock is not None:
+                if self._polling:
+                    try:
+                        self.stop_poll()
+                    except Exception:
+                        pass
+                if self._powered_by_us:
+                    try:
+                        self.dev_down()
+                    except Exception:
+                        pass
+        finally:
+            if self._injected_sock is None and self._sock is not None:
+                try:
+                    self._sock.close()
+                except OSError:
+                    pass
+            self._sock = None
+
+    def __exit__(self, *_exc) -> None:
+        self.close()
+
+    def _next_seq(self) -> int:
+        self._seq += 1
+        return self._seq
+
+    def _can_select(self) -> bool:
+        if self._sock is None or not hasattr(self._sock, "fileno"):
+            return False
+        try:
+            return isinstance(self._sock.fileno(), int) and self._sock.fileno() >= 0
+        except Exception:
+            return False
+
+    def _request(
+        self,
+        msg_type: int,
+        cmd: int,
+        attrs: bytes = b"",
+        *,
+        flags: int = NLM_F_REQUEST | NLM_F_ACK,
+        version: int = NFC_GENL_VERSION,
+        expect_reply: bool = False,
+        dump: bool = False,
+        timeout: float = 2.0,
+    ) -> list[tuple[int, dict[int, bytes]]]:
+        assert self._sock is not None
+        seq = self._next_seq()
+        req = build_genl_msg(msg_type, flags, seq, cmd, version=version, attrs=attrs)
+        self._sock.send(req)
+
+        replies: list[tuple[int, dict[int, bytes]]] = []
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if self._can_select():
+                rem = max(0.01, deadline - time.monotonic())
+                r, _, _ = select.select([self._sock], [], [], rem)
+                if not r:
+                    break
+            try:
+                raw = self._sock.recv(16384)
+            except (TimeoutError, BlockingIOError, socket.timeout):
+                continue
+            if not raw:
+                break
+
+            done = False
+            for nl_type, nl_flags, nl_seq, _nl_pid, payload in iter_nlmsgs(raw):
+                if nl_seq == 0 and nl_type == self.family_id and len(payload) >= 4:
+                    ev_cmd = payload[0]
+                    self._pending_events.append((ev_cmd, nla_parse(payload[4:])))
+                    continue
+                if nl_seq != seq:
+                    continue
+                if nl_type == NLMSG_NOOP:
+                    continue
+                if nl_type == NLMSG_ERROR:
+                    if len(payload) < 4:
+                        raise RuntimeError("truncated NLMSG_ERROR")
+                    err = struct.unpack_from("=i", payload, 0)[0]
+                    if err < 0:
+                        code = -err
+                        raise OSError(code, os.strerror(code))
+                    done = True
+                    break
+                if nl_type == NLMSG_DONE:
+                    done = True
+                    break
+                if nl_type == msg_type and len(payload) >= 4:
+                    rx_cmd = payload[0]
+                    replies.append((rx_cmd, nla_parse(payload[4:])))
+                    if expect_reply and not dump and not (nl_flags & NLM_F_MULTI) and not (flags & NLM_F_ACK):
+                        done = True
+                        break
+            if done:
+                return replies
+        raise TimeoutError(f"timeout waiting for netlink reply (type={msg_type}, cmd={cmd})")
+
+    def _resolve_family(self) -> None:
+        replies = self._request(
+            GENL_ID_CTRL,
+            CTRL_CMD_GETFAMILY,
+            nla_pack_str(CTRL_ATTR_FAMILY_NAME, NFC_GENL_NAME),
+            flags=NLM_F_REQUEST,
+            version=1,
+            expect_reply=True,
+        )
+        if not replies:
+            raise RuntimeError("Linux NFC Generic Netlink family 'nfc' not found (is nfc kernel module loaded?)")
+        self.family_id, self.mcast_groups = parse_genl_family_reply(replies[0][1])
+        self.events_mcast_id = self.mcast_groups.get(NFC_GENL_MCAST_EVENT_NAME)
+
+    def get_device(self) -> dict[str, object]:
+        replies = self._request(
+            self.family_id,
+            NFC_CMD_GET_DEVICE,
+            nla_pack_u32(NFC_ATTR_DEVICE_INDEX, self.dev_idx),
+            flags=NLM_F_REQUEST,
+            expect_reply=True,
+        )
+        if not replies:
+            raise RuntimeError(f"NFC device nfc{self.dev_idx} not found via netlink")
+        return decode_netlink_device(replies[0][1], nfc_sysfs=self.nfc_sysfs)
+
+    def dev_up(self) -> None:
+        try:
+            self._request(
+                self.family_id,
+                NFC_CMD_DEV_UP,
+                nla_pack_u32(NFC_ATTR_DEVICE_INDEX, self.dev_idx),
+                flags=NLM_F_REQUEST | NLM_F_ACK,
+            )
+        except OSError as exc:
+            if exc.errno != errno.EALREADY:
+                raise
+            return
+        self._powered_by_us = True
+
+    def dev_down(self) -> None:
+        try:
+            self._request(
+                self.family_id,
+                NFC_CMD_DEV_DOWN,
+                nla_pack_u32(NFC_ATTR_DEVICE_INDEX, self.dev_idx),
+                flags=NLM_F_REQUEST | NLM_F_ACK,
+                timeout=1.0,
+            )
+        except OSError as exc:
+            if exc.errno not in (errno.EALREADY, errno.ENODEV):
+                raise
+        finally:
+            self._powered_by_us = False
+
+    def subscribe_events(self) -> None:
+        if self.events_mcast_id is None:
+            raise RuntimeError("NFC Generic Netlink family did not advertise 'events' multicast group")
+        assert self._sock is not None
+        self._sock.setsockopt(SOL_NETLINK, NETLINK_ADD_MEMBERSHIP, struct.pack("=i", self.events_mcast_id))
+
+    def start_poll(self, protocols: int = NFC_PROTO_ALL_MASK) -> None:
+        attrs = (
+            nla_pack_u32(NFC_ATTR_DEVICE_INDEX, self.dev_idx)
+            + nla_pack_u32(NFC_ATTR_PROTOCOLS, protocols)
+            + nla_pack_u32(NFC_ATTR_IM_PROTOCOLS, protocols)
+        )
+        self._request(
+            self.family_id,
+            NFC_CMD_START_POLL,
+            attrs,
+            flags=NLM_F_REQUEST | NLM_F_ACK,
+        )
+        self._polling = True
+
+    def stop_poll(self) -> None:
+        try:
+            self._request(
+                self.family_id,
+                NFC_CMD_STOP_POLL,
+                nla_pack_u32(NFC_ATTR_DEVICE_INDEX, self.dev_idx),
+                flags=NLM_F_REQUEST | NLM_F_ACK,
+                timeout=1.0,
+            )
+        except OSError as exc:
+            if exc.errno not in (errno.EINVAL, errno.ENODEV):
+                raise
+        finally:
+            self._polling = False
+
+    def get_targets(self) -> list[dict[str, object]]:
+        replies = self._request(
+            self.family_id,
+            NFC_CMD_GET_TARGET,
+            nla_pack_u32(NFC_ATTR_DEVICE_INDEX, self.dev_idx),
+            flags=NLM_F_REQUEST | NLM_F_DUMP,
+            dump=True,
+        )
+        return [decode_netlink_target(attrs) for _cmd, attrs in replies]
+
+    def wait_targets_found(self, timeout: float = 0.25) -> bool:
+        """Wait up to `timeout` seconds for an `NFC_EVENT_TARGETS_FOUND` event for `self.dev_idx`."""
+        def _pop_matching() -> bool:
+            remaining: list[tuple[int, dict[int, bytes]]] = []
+            matched = False
+            for ev_cmd, ev_attrs in self._pending_events:
+                if not matched and ev_cmd == NFC_EVENT_TARGETS_FOUND:
+                    idx_raw = ev_attrs.get(NFC_ATTR_DEVICE_INDEX)
+                    ev_dev = struct.unpack_from("=I", idx_raw, 0)[0] if idx_raw and len(idx_raw) >= 4 else self.dev_idx
+                    if ev_dev == self.dev_idx:
+                        matched = True
+                        continue
+                remaining.append((ev_cmd, ev_attrs))
+            self._pending_events = remaining
+            return matched
+
+        if _pop_matching():
+            return True
+
+        assert self._sock is not None
+        deadline = time.monotonic() + max(0.01, timeout)
+        while time.monotonic() < deadline:
+            rem = max(0.01, deadline - time.monotonic())
+            if self._can_select():
+                r, _, _ = select.select([self._sock], [], [], rem)
+                if not r:
+                    return False
+            try:
+                raw = self._sock.recv(16384)
+            except (TimeoutError, BlockingIOError, socket.timeout):
+                return False
+            if not raw:
+                return False
+            for nl_type, _nl_flags, _nl_seq, _nl_pid, payload in iter_nlmsgs(raw):
+                if nl_type == self.family_id and len(payload) >= 4:
+                    self._pending_events.append((payload[0], nla_parse(payload[4:])))
+            if _pop_matching():
+                return True
+        return False
+
+
+def _select_backend(device_arg: str | None, nfc_sysfs: pathlib.Path = DEFAULT_NFC_SYSFS) -> tuple[str, str | int]:
+    """Choose `('st21nfc', '/dev/...')` or `('netlink', dev_idx)`."""
+    if device_arg:
+        m = _NFC_DEV_RE.match(os.path.basename(device_arg.rstrip("/")))
+        if m and (device_arg.startswith("nfc") or "/sys/class/nfc/" in device_arg):
+            return ("netlink", int(m.group(1)))
+        return ("st21nfc", device_arg)
+    if os.path.exists(DEFAULT_DEVICE):
+        return ("st21nfc", DEFAULT_DEVICE)
+    nl_idx = find_sysfs_nfc_device(nfc_sysfs)
+    if nl_idx is not None:
+        return ("netlink", nl_idx)
+    return ("st21nfc", DEFAULT_DEVICE)
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="nfc-ctl",
-        description="Bare-metal NCI 2.0 NFC reader for Pixel 6 / 6 Pro ST21NFC (/dev/st21nfc).",
+        description="NFC reader CLI (ST21NFC /dev/st21nfc NCI 2.0 or mainline Linux NFC Generic Netlink).",
     )
-    p.add_argument("--device", default=DEFAULT_DEVICE)
+    p.add_argument(
+        "--device",
+        default=None,
+        help="Explicit device path (/dev/st21nfc or nfc0; default: auto-detect)",
+    )
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    sp_i = sub.add_parser("info", help="Reset ST21NFC, initialize NCI 2.0, and print controller info")
+    sp_i = sub.add_parser("info", help="Query NFC controller info, protocols, and driver details")
     sp_i.add_argument("--json", action="store_true")
 
     sp_p = sub.add_parser("poll", help="Poll for NFC-A/B/F/V tags and print UIDs")
@@ -269,6 +893,17 @@ def build_parser() -> argparse.ArgumentParser:
     sp_p.add_argument("--once", action="store_true", help="Exit after detecting the first tag")
     sp_p.add_argument("--json", action="store_true")
     return p
+
+
+def _print_tag(tag: dict[str, object], as_json: bool) -> None:
+    if as_json:
+        print(json.dumps(tag), flush=True)
+    else:
+        print(
+            f"  TAG: {tag['technology']} proto={tag['protocol']} "
+            f"uid={tag.get('uid', '?')} atqa={tag.get('atqa', '-')} sak={tag.get('sak', '-')}",
+            flush=True,
+        )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -283,7 +918,64 @@ def main(argv: list[str] | None = None) -> int:
     signal.signal(signal.SIGTERM, _sig)
 
     try:
-        with St21NfcClient(args.device) as nfc:
+        backend, target = _select_backend(args.device)
+        if backend == "netlink":
+            assert isinstance(target, int)
+            with LinuxNfcNetlinkClient(dev_idx=target) as nfc:
+                info = nfc.get_device()
+                if args.cmd == "info":
+                    if args.json:
+                        print(json.dumps(info, indent=2))
+                    else:
+                        protos = ", ".join(info.get("protocols", [])) or "none"  # type: ignore[arg-type]
+                        drv = info.get("driver") or info.get("hw_name") or "linux-nfc"
+                        bus = f" ({info['bus_address']})" if info.get("bus_address") else ""
+                        print(
+                            f"[nfc-ctl] {info['device_name']} [{drv}{bus}] "
+                            f"powered={info['powered']} rf_mode={info['rf_mode']} protocols=[{protos}]"
+                        )
+                    return 0
+
+                if args.cmd == "poll":
+                    proto_mask = int(info.get("protocols_mask") or 0) or NFC_PROTO_ALL_MASK
+                    nfc.dev_up()
+                    nfc.subscribe_events()
+                    nfc.start_poll(proto_mask)
+                    if not args.json:
+                        print(
+                            f"[nfc-ctl] polling NFC-A/B/F/V on {info['device_name']} via netlink "
+                            f"(timeout={args.timeout}s)...",
+                            flush=True,
+                        )
+                    deadline = (time.monotonic() + args.timeout) if args.timeout > 0 else float("inf")
+                    found: list[dict[str, object]] = []
+                    try:
+                        while not stop and time.monotonic() < deadline:
+                            wait = min(0.25, max(0.05, deadline - time.monotonic()))
+                            if not nfc.wait_targets_found(wait):
+                                continue
+                            nfc._polling = False
+                            targets = nfc.get_targets()
+                            for tag in targets:
+                                found.append(tag)
+                                _print_tag(tag, args.json)
+                                if args.once:
+                                    break
+                            if args.once and found:
+                                break
+                            if not stop and time.monotonic() < deadline:
+                                time.sleep(min(0.25, max(0.0, deadline - time.monotonic())))
+                                if not stop and time.monotonic() < deadline:
+                                    nfc.start_poll(proto_mask)
+                    finally:
+                        nfc.stop_poll()
+                    if not found and not args.json:
+                        print("[nfc-ctl] no tag detected before timeout")
+                    return 0
+            return 0
+
+        assert isinstance(target, str)
+        with St21NfcClient(target) as nfc:
             info = nfc.initialize()
             if args.cmd == "info":
                 if args.json:
@@ -299,9 +991,9 @@ def main(argv: list[str] | None = None) -> int:
             if args.cmd == "poll":
                 nfc.start_discovery()
                 if not args.json:
-                    print(f"[nfc-ctl] polling NFC-A/B/F/V on {args.device} (timeout={args.timeout}s)...", flush=True)
+                    print(f"[nfc-ctl] polling NFC-A/B/F/V on {target} (timeout={args.timeout}s)...", flush=True)
                 deadline = (time.monotonic() + args.timeout) if args.timeout > 0 else float("inf")
-                found: list[dict[str, object]] = []
+                found_nci: list[dict[str, object]] = []
                 while not stop and time.monotonic() < deadline:
                     wait = min(0.25, max(0.05, deadline - time.monotonic()))
                     pkt = nfc.read_packet(wait)
@@ -309,20 +1001,13 @@ def main(argv: list[str] | None = None) -> int:
                         continue
                     if pkt[:2] == b"\x61\x05":
                         tag = parse_rf_intf_activated_ntf(pkt)
-                        found.append(tag)
-                        if args.json:
-                            print(json.dumps(tag), flush=True)
-                        else:
-                            print(
-                                f"  TAG: {tag['technology']} proto={tag['protocol']} "
-                                f"uid={tag.get('uid', '?')} atqa={tag.get('atqa', '-')} sak={tag.get('sak', '-')}",
-                                flush=True,
-                            )
+                        found_nci.append(tag)
+                        _print_tag(tag, args.json)
                         if args.once:
                             break
                         # Deactivate to discovery (0x03) so we can detect the next tag
                         nfc.send_cmd(0x21, 0x06, b"\x03", timeout=0.5)
-                if not found and not args.json:
+                if not found_nci and not args.json:
                     print("[nfc-ctl] no tag detected before timeout")
                 return 0
     except Exception as exc:

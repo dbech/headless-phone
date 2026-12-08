@@ -1,0 +1,100 @@
+# Sony Xperia 1 IV (`pdx223` / `XQ-CT72` / Qualcomm SM8450)
+
+Mainline Linux (`v7.3.8`) + bare-metal Debian 13 (`trixie`) arm64 + Docker profile for the Sony Xperia 1 IV (`nagara` platform, Snapdragon 8 Gen 1, 12 GiB RAM, 256 GiB UFS 3.1).
+
+## Patch Organization (Upstreamable vs Downstream)
+
+Patches under [`patches/`](patches/) are ordered so upstreamable Linux contributions stay cleanly separated from Sony bootloader compatibility (before submitting `0001`–`0010` upstream to `linux-arm-msm` / `alsa-devel` / `linux-pm`, replace the placeholder author with your real `Signed-off-by:`, run `make dtbs_check`, and split `0002` into USB-C vs VADC/thermal patches):
+
+1. [`0001-arm64-dts-qcom-sm8450-sony-xperia-nagara-enable-ufs.patch`](patches/0001-arm64-dts-qcom-sm8450-sony-xperia-nagara-enable-ufs.patch) — *(upstreamable)* Enable UFS 3.1 host controller and QMP UFS PHY (`pm8350_l7`/`l9`/`l5`/`l6`, TLMM GPIO 210).
+2. [`0002-arm64-dts-qcom-sm8450-sony-xperia-nagara-enable-pmic-glink.patch`](patches/0002-arm64-dts-qcom-sm8450-sony-xperia-nagara-enable-pmic-glink.patch) — *(upstreamable)* Enable PMIC GLINK USB-C dual-role (`role-switch-default-mode = "peripheral"`, `usb-psy-name = "qcom-battmgr-usb"`, orientation TLMM GPIO 91), `pmk8350_vadc` die-temp channels, and PM8350/PM8350B/PMR735A temp alarms.
+3. [`0003-arm64-dts-qcom-sm8450-sony-xperia-nagara-enable-wcn6855.patch`](patches/0003-arm64-dts-qcom-sm8450-sony-xperia-nagara-enable-wcn6855.patch) — *(upstreamable)* Enable WCN6855 power sequencing PMU (GPIOs 80/81/82/204 + RPMh rails + `pmr735a_l7` 2.8 V RF switch), PCIe0 Wi-Fi 6E (`pci17cb,1103`), and UART20 Bluetooth (`qcom,wcn6855-bt`).
+4. [`0004-arm64-dts-qcom-sm8450-sony-xperia-nagara-enable-gpu.patch`](patches/0004-arm64-dts-qcom-sm8450-sony-xperia-nagara-enable-gpu.patch) — *(upstreamable)* Enable Adreno 730 GPU (`&gpu`) and `gpu_zap_shader` (`qcom/sm8450/Sony/nagara/a730_zap.mbn`).
+5. [`0005-arm64-dts-qcom-sm8450-sony-xperia-nagara-enable-leds.patch`](patches/0005-arm64-dts-qcom-sm8450-sony-xperia-nagara-enable-leds.patch) — *(upstreamable)* Enable PM8350C rear camera flash/torch (`white:flash`, 500 mA torch / 1000 mA flash) and top-bezel RGB notification LED (`rgb:status`).
+6. [`0006-arm64-dts-qcom-sm8450-sony-xperia-nagara-enable-nfc.patch`](patches/0006-arm64-dts-qcom-sm8450-sony-xperia-nagara-enable-nfc.patch) — *(upstreamable)* Enable NXP SN1X0 NCI NFC controller (`nfc0` at `i2c-4/4-0028`, `PF_NFC`, GPIOs 34/45/46).
+7. [`0007-arm64-dts-qcom-sm8450-sony-xperia-nagara-enable-audio.patch`](patches/0007-arm64-dts-qcom-sm8450-sony-xperia-nagara-enable-audio.patch) — *(upstreamable)* Enable `&vamacro` (`fsgen`), SoundWire `&swr1`/`&swr2` + WCD9385 codec (3.5 mm jack & mics), CS35L41 stereo speaker amp supplies (`5-0040`/`5-0041`), and `qcom,sm8450-sndcard` (`Sony-Xperia-1-IV`).
+8. [`0008-arm64-dts-qcom-sm8450-sony-xperia-nagara-enable-mpss.patch`](patches/0008-arm64-dts-qcom-sm8450-sony-xperia-nagara-enable-mpss.patch) — *(upstreamable)* Enable MPSS cellular modem remoteproc (`remoteproc3`, `modem.mbn`, opt-in via `auto_boot = false` once `rmtfs`/`tqftpserv` are running).
+9. [`0009-ASoC-codecs-wcd-common-guard-NULL-regmap-in-wcd_interrupt_callback.patch`](patches/0009-ASoC-codecs-wcd-common-guard-NULL-regmap-in-wcd_interrupt_callback.patch) — *(upstreamable)* Guard NULL `regmap` and `slave_irq` in `wcd_interrupt_callback()` so WCD9385 RX SoundWire slave alerts do not crash the `soundwire_qcom` IRQ thread and deadlock ALSA during playback.
+10. [`0010-power-supply-qcom_battmgr-support-usb-sdp-input-current-limit.patch`](patches/0010-power-supply-qcom_battmgr-support-usb-sdp-input-current-limit.patch) — *(upstreamable)* Support `POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT` writes (`BATTMGR_USB_PROPERTY_SET` / `USB_INPUT_CURR_LIMIT`) on `qcom-battmgr-usb`, gating writes to `SDP` host ports (with early-boot caching, bounded `UNKNOWN`/offline retries, opcode/echoed-property reply matching — note same-opcode/same-property late replies after a timeout remain indistinguishable at the GLINK protocol layer — and synchronized devres shutdown).
+11. [`0011-arm64-dts-qcom-sm8450-pdx223-sony-abl-gunyah-compat.patch`](patches/0011-arm64-dts-qcom-sm8450-pdx223-sony-abl-gunyah-compat.patch) — *(downstream Sony ABL only)* Adds `qcom,msm-id`, `qcom,board-id`, `/memory`, `/chosen`, `/ddr-regions`, `/soc`, and `/__symbols__` labels (`firmware`, `arch_timer`) required by Sony ABL + Gunyah's `HypOverlay DT` multi-overlay pass (pre-declaring `/firmware/qcom_scm` as `status = "disabled"` so mainline only probes `/firmware/scm`).
+
+*(Note on battery charge limits: Sony's SM8450 ADSP firmware does not implement Qualcomm's SM8550 `BATTMGR_CHG_CTRL_LIMIT_EN` `0x48` opcode—it uses OEM `somc_battmngr` properties instead—so `qcom_battmgr` intentionally uses upstream's `QCOM_BATTMGR_SM8350` profile.)*
+
+## Sony SM8450 ABL Boot Requirements
+
+Stock Sony ABL (`8450-0001_X_Boot_SM8450_LA2.0`) disables `fastboot boot` and enforces:
+
+- **Android Boot Header v4**: uncompressed arm64 `Image` + LZ4 ramdisk in `boot_<slot>` (96 MiB), 4096-byte page `vendor_boot_<slot>` (96 MiB, single `platform` ramdisk fragment, base DTB + bootconfig), and 2-entry `dtbo_<slot>` (24 MiB, [`dtbo-noop.dts`](dtbo-noop.dts) + [`dtbo-noop-228.dts`](dtbo-noop-228.dts)).
+- **AVB v1.0 SHA-256 hash footers** on `boot`, `vendor_boot`, and `dtbo` (generated automatically by [`tools/avb_footer.py`](../../tools/avb_footer.py) via `AVB_HASH_FOOTER=1`), plus AVB verification disabled (`Flags: 3`) on `vbmeta_<slot>`.
+- **Gunyah `HypOverlay DT` symbols**: base DTB must be compiled with `DTC_FLAGS="-@ -a 8"` and export `/__symbols__/firmware`, `/__symbols__/arch_timer`, and `/__symbols__/tlmm`, otherwise ABL's `libufdt` multi-overlay merge fails with `"Your device is corrupt"`.
+- **OLED off from early boot**: omitting Sony's downstream `splash_region` / panel DTBO nodes and keeping `&dispcc` disabled keeps the OLED panel off; `options msm separate_gpu_kms=1` exposes Adreno 730 as a headless render-only DRM node.
+
+## Zero-Blob Runtime Firmware Staging
+
+No proprietary Qualcomm or Sony firmware blobs are redistributed in this repository. At boot, [`mount-vendor`](../../rootfs/overlay/usr/local/sbin/mount-vendor) (`QCOM_FIRMWARE_SUBDIR="qcom/sm8450/Sony/nagara"`) reads strictly from the device's own read-only partitions:
+
+- `super` (`vendor_a`/`vendor_b`, block-level read-only `dm-linear` ext4 at `/vendor`): links `a730_zap.mbn`, `a730_sqe.fw`, `gmu_gen70000.bin`, Cirrus `*cs35l41*` amp firmware (`updates/cirrus/`), and reads the OEM `bdwlan.eXX` board ID (`0x8d`) to select the matching Bluetooth NVM file.
+- Active-slot `modem_<slot>` (read-only VFAT, `nosuid,nodev,noexec`): squashes split PIL ELF `.mdt` + `.bNN` segments into `/lib/firmware/updates/qcom/sm8450/Sony/nagara/{adsp,cdsp,slpi,modem}.mbn` and copies `*.jsn` manifests for `protection-domain-mapper`.
+- Active-slot `bluetooth_<slot>` (read-only VFAT, `nosuid,nodev,noexec`): links `hpbtfw21.tlv` and board-matched `hpnv21.b8d` into `/lib/firmware/updates/qca/wcnhpbtfw21.tlv` and `/lib/firmware/updates/qca/wcnhpnv21.b8d`, then assigns a deterministic per-device BD_ADDR over the kernel Bluetooth MGMT socket (`HCI_CHANNEL_CONTROL`).
+
+Debian's redistributable `non-free-firmware` (`firmware-atheros`, `firmware-qcom-soc`, `firmware-mediatek`, `firmware-realtek`, `wireless-regdb`) supplies:
+- Mainline `ath11k` `WLAN.HSP.1.1` Wi-Fi firmware (`amss.bin`, `m3.bin`, `regdb.bin`) and `board-2.bin`; `mount-vendor` extracts the reference Qualcomm WCN6855 hw2.1 BDF (`qmi-board-id=255`) from `board-2.bin` to `/lib/firmware/updates/ath11k/WCN6855/hw2.1/board.bin` as a clean fallback for OEM `board_id=0x8d` (avoiding Android's `WLAN.HSP.2.0` BDFs, which crash `WLAN.HSP.1.1`). Onboard `ath11k_pci` is pinned to interface name `wlan0` via `10-qcom-wifi-wlan0.link` so flash-time `cloud-init` / WebUSB Wi-Fi provisioning works out of the box without affecting external USB Wi-Fi adapters.
+- AudioReach topology fallback (`QCOM_AUDIOREACH_TPLG`): symlinks `qcom/sm8550/SM8550-HDK-tplg.bin` to `/lib/firmware/updates/qcom/sm8450/Sony-Xperia-1-IV-tplg.bin` when an SM8450-specific topology is absent, enabling ALSA `Sony-Xperia-1-IV` playback & capture on boot.
+- External USB-C OTG Wi-Fi adapter firmware (`mt76x2u`, `mt7921u`, `mt7601u`, `mt7663u`, `mt76x0u`, `ath9k_htc`, `rt2800usb`, `rtw88_*`) for full monitor mode / packet injection (onboard WCN6855 does not expose raw monitor/injection in firmware).
+
+## Build and Flash
+
+```bash
+# 1. Build mainline Linux v7.3.8 kernel + DTBs + no-op DTBO
+kernel/build.sh pdx223
+
+# 2. Package Header v4 boot/vendor_boot/dtbo with AVB v1.0 hash footers
+initramfs/build.sh pdx223
+
+# 3. Build Debian 13 (trixie) arm64 + Docker rootfs
+rootfs/build.sh pdx223
+```
+
+### First-Time Install (Disables AVB on Slot `a` + Writes `userdata`)
+
+> **WARNING — Shared `userdata` partition:** Flashing `--userdata` wipes the phone's shared `userdata` partition (used by Android across both A/B slots). Keeping stock Android boot partitions untouched on slot `b` preserves a fastboot-switchable fallback kernel/OS, but returning to stock Android after writing Debian to `userdata` requires wiping/restoring `userdata`.
+
+On a fresh slot with stock AVB enabled, generate an unsigned verification-disabled `vbmeta.img` (`flags=3`) and pass `--vbmeta vbmeta.img` so Sony ABL accepts the custom boot set (or flash directly from Chromium using the WebUSB installer under [`web/`](../../web/)):
+
+```bash
+# Generate unsigned AVB0 verification-disabled vbmeta.img (4096 bytes, flags=3)
+python3 tools/avb_footer.py make-vbmeta-disabled --output out/pdx223/boot/vbmeta.img
+
+# Flash boot set + disabled vbmeta to slot a and Debian rootfs to userdata
+python3 tools/flash.py \
+  --boot-dir out/pdx223/boot \
+  --slot a \
+  --vbmeta out/pdx223/boot/vbmeta.img \
+  --userdata out/pdx223/rootfs/userdata-pdx223.simg \
+  --reboot
+```
+
+### Routine Kernel / OS Upgrades (Recommended)
+
+Once Debian is installed and running, perform routine kernel and OS upgrades with `sudo os-upgrade apply --release latest` (or offline via `sudo os-upgrade apply --boot-bundle headless-phone-boot-pdx223.tar.zst --kernel-only`). `os-upgrade` atomically installs the matching `/lib/modules/<kver>` tree alongside the AVB-verified `boot`, `vendor_boot`, and `dtbo` images so Wi-Fi (`ath11k_pci`) and other kernel modules stay in sync across kernel builds.
+
+### Manual Boot-Only Flash (Pre-Staged Exact-Build Modules Required)
+
+Manual boot-only flashing via `tools/flash.py` (without `--userdata`) updates **only** the boot partitions and does **not** touch `/lib/modules` on `userdata`. Even when two patched builds share the same `uname -r`, kernel module symbol versions can differ; always extract the matching `out/pdx223/boot/modules-<kver>.tar.zst` produced by that **exact** boot build onto the phone (`sudo tar --keep-directory-symlink --zstd -xf modules-<kver>.tar.zst -C /`) **before** rebooting into the new boot set — otherwise `mount-vendor` cannot load `ath11k_pci` and a Wi-Fi-only Xperia will lose network access.
+
+Once the exact build's matching modules are installed on `userdata` and `vbmeta_a` already has verification disabled:
+
+```bash
+python3 tools/flash.py \
+  --boot-dir out/pdx223/boot \
+  --slot a \
+  --reboot
+```
+
+### Optional MPSS Cellular Modem (`rmtfs`)
+
+The MPSS cellular modem (`remoteproc3`) is opt-in: `auto_boot = false` in DTS and Debian's `rmtfs.service` (whose `-s` flag auto-starts the modem) is disabled by default (`DISABLE_SERVICES="rmtfs.service"`). To enable cellular modem EFS + QMI on demand after boot:
+
+```bash
+sudo systemctl enable --now tqftpserv.service rmtfs.service
+```

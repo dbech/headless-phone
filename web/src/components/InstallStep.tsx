@@ -5,13 +5,17 @@ import { buildNoCloudSeed } from "../config/seed";
 import {
   FastbootProtocolError,
   type FastbootLogEntry,
-  type FlashStepSpec,
   type WebUsbFastbootClient,
 } from "../fastboot/client";
-import type { SlotName } from "../fastboot/guardrails";
-import { validateImageSizesAgainstPartitions, type PreflightReport } from "../fastboot/preflight";
+import { assertValidBootImageSet, type SlotName } from "../fastboot/guardrails";
+import {
+  assertLivePartitionsPresent,
+  buildValidatedSlotBoundFlashPlan,
+  getRequiredBootPartitions,
+  type PreflightReport,
+} from "../fastboot/preflight";
 import { createEmptyDisabledVbmeta, patchVbmetaDisableVerityAndVerification } from "../fastboot/vbmeta";
-import type { DeviceProfile } from "../types/devices";
+import { matchesDeviceProduct, type DeviceProfile } from "../types/devices";
 import { detectLocalUserdataFormat, findSelectedRelease, type ImageSelectionState } from "../types/image-selection";
 import type { ImagePipelineClient } from "../workers/client";
 import type { BootBundleResult, UserdataPrepareResult, WorkerProgressEvent as PipelineProgress } from "../workers/protocol";
@@ -111,9 +115,9 @@ export function InstallStep(props: Props) {
 
   const plannedPartitions: string[] = [];
   if (imageSelection.vbmeta.mode !== "skip") plannedPartitions.push(`vbmeta_${targetSlot}`);
-  plannedPartitions.push(`boot_${targetSlot}`);
-  if (device.hasInitBoot || imageSelection.local.initBootImgFile) plannedPartitions.push(`init_boot_${targetSlot}`);
-  plannedPartitions.push(`vendor_boot_${targetSlot}`, `dtbo_${targetSlot}`);
+  for (const kind of getRequiredBootPartitions(device)) {
+    plannedPartitions.push(`${kind}_${targetSlot}`);
+  }
   if (!imageSelection.bootOnly) plannedPartitions.push("userdata");
 
   const mark = (id: MilestoneId, status: MilestoneStatus) =>
@@ -152,7 +156,7 @@ export function InstallStep(props: Props) {
       !pf ||
       !preflightGatesSatisfied ||
       pf.deviceCodename !== device.codename ||
-      pf.product.toLowerCase() !== device.codename.toLowerCase() ||
+      !matchesDeviceProduct(pf.product, device) ||
       client.sessionState !== "connected" ||
       client.sessionId !== pf.usbSessionId
     ) {
@@ -175,6 +179,9 @@ export function InstallStep(props: Props) {
     const log = (level: FastbootLogEntry["level"], msg: string) => onAppendLog(makeLog(level, msg));
 
     try {
+      // 0. Fail closed before downloading or flashing if any planned partition size is missing on the device.
+      assertLivePartitionsPresent(pf, targetSlot, plannedPartitions);
+
       // 1. Release SHA256SUMS.txt
       let releaseSums: Map<string, string> | null = null;
       const devBundle = selectedRelease?.devices[device.codename] ?? null;
@@ -206,7 +213,10 @@ export function InstallStep(props: Props) {
               expectedSha256: expectedSha,
             },
             expectedDevice: device.codename,
+            connectedProduct: pf.product,
             partitionLimits: device.partitionLimits,
+            requireVendorBoot: device.hasVendorBoot,
+            requireDtbo: device.hasDtbo,
             requireInitBoot: device.hasInitBoot,
           },
           onPipelineProgress("boot images")
@@ -218,22 +228,32 @@ export function InstallStep(props: Props) {
           {
             source: { kind: "file", file: imageSelection.local.bootBundleFile },
             expectedDevice: device.codename,
+            connectedProduct: pf.product,
             partitionLimits: device.partitionLimits,
+            requireVendorBoot: device.hasVendorBoot,
+            requireDtbo: device.hasDtbo,
             requireInitBoot: device.hasInitBoot,
           },
           onPipelineProgress("boot images")
         );
       } else {
         const b = imageSelection.local.bootImgFile;
-        const vb = imageSelection.local.vendorBootImgFile;
-        const dt = imageSelection.local.dtboImgFile;
-        const ib = imageSelection.local.initBootImgFile;
-        if (!b || !vb || !dt) throw new Error("Missing required local boot.img, vendor_boot.img, or dtbo.img.");
+        const vb = device.hasVendorBoot ? imageSelection.local.vendorBootImgFile : null;
+        const dt = device.hasDtbo ? imageSelection.local.dtboImgFile : null;
+        const ib = device.hasInitBoot ? imageSelection.local.initBootImgFile : null;
+        const missingLocal: string[] = [];
+        if (!b) missingLocal.push("boot.img");
+        if (device.hasVendorBoot && !vb) missingLocal.push("vendor_boot.img");
+        if (device.hasDtbo && !dt) missingLocal.push("dtbo.img");
+        if (device.hasInitBoot && !ib) missingLocal.push("init_boot.img");
+        if (missingLocal.length > 0) {
+          throw new Error(`Missing required local boot image(s): ${missingLocal.join(", ")}.`);
+        }
         report("local-boot", "Reading boot images…");
         bootResult = {
-          bootImg: new Uint8Array(await b.arrayBuffer()),
-          vendorBootImg: new Uint8Array(await vb.arrayBuffer()),
-          dtboImg: new Uint8Array(await dt.arrayBuffer()),
+          bootImg: new Uint8Array(await b!.arrayBuffer()),
+          vendorBootImg: vb ? new Uint8Array(await vb.arrayBuffer()) : undefined,
+          dtboImg: dt ? new Uint8Array(await dt.arrayBuffer()) : undefined,
           initBootImg: ib ? new Uint8Array(await ib.arrayBuffer()) : undefined,
           innerVerified: false,
           innerSha256: {},
@@ -241,10 +261,19 @@ export function InstallStep(props: Props) {
       }
 
       if (cancelledRef.current) throw new Error("Cancelled by user");
-      log(
-        "ok",
-        `Boot set verified (boot.img=${formatBytes(bootResult.bootImg.byteLength)}, vendor_boot.img=${formatBytes(bootResult.vendorBootImg.byteLength)}, dtbo.img=${formatBytes(bootResult.dtboImg.byteLength)})`
-      );
+      report("boot:verify", "Validating boot image headers & AVB footers…");
+      assertValidBootImageSet(device, bootResult, {
+        slot: targetSlot,
+        livePartitionSizes: pf.partitionSizes,
+      });
+
+      const bootSummary = [
+        `boot.img=${formatBytes(bootResult.bootImg.byteLength)}`,
+        ...(bootResult.initBootImg ? [`init_boot.img=${formatBytes(bootResult.initBootImg.byteLength)}`] : []),
+        ...(bootResult.vendorBootImg ? [`vendor_boot.img=${formatBytes(bootResult.vendorBootImg.byteLength)}`] : []),
+        ...(bootResult.dtboImg ? [`dtbo.img=${formatBytes(bootResult.dtboImg.byteLength)}`] : []),
+      ].join(", ");
+      log("ok", `Boot set verified (${bootSummary})`);
 
       // 3. Userdata (+ optional NoCloud seed injection)
       let userdataResult: UserdataPrepareResult | null = null;
@@ -254,13 +283,14 @@ export function InstallStep(props: Props) {
           : 4 * 1024 * 1024 * 1024;
         const seedFiles = config.customize
           ? buildNoCloudSeed(config, {
-              frigateSupported: true,
+              frigateSupported: device.supportsFrigate,
+              supportsChargeLimit: device.supportsChargeLimit,
               selectedReleaseTag: imageSelection.mode === "release" ? selectedRelease?.tag ?? null : null,
               maskSecrets: false,
             })
           : undefined;
         const requireFrigateCaps =
-          config.customize && config.frigate.enabled
+          config.customize && config.frigate.enabled && device.supportsFrigate
             ? {
                 internalCamera: config.frigate.cameraMode === "internal",
                 pinnedRef: config.frigate.pinnedRef.trim(),
@@ -319,105 +349,43 @@ export function InstallStep(props: Props) {
       mark("prepare", "active");
       report("plan", "Checking partition sizes…");
 
-      // 4. Validate live partition sizes & assemble slot-bound flash plan
-      const steps: FlashStepSpec[] = [];
-      const sizeChecks: Array<{ partition: string; byteLength: number }> = [];
-
+      // 4. Validate live partition sizes, boot image headers/AVB footers & assemble slot-bound flash plan
+      let vbmetaStep: { label: string; rawBytes: Uint8Array } | undefined;
       if (imageSelection.vbmeta.mode === "auto") {
         const vbPart = `vbmeta_${targetSlot}`;
-        const bytes = createEmptyDisabledVbmeta();
-        steps.push({ partition: vbPart, label: `${vbPart} (AVB disabled)`, totalBytes: bytes.byteLength, rawBytes: bytes });
-        sizeChecks.push({ partition: vbPart, byteLength: bytes.byteLength });
+        vbmetaStep = { label: `${vbPart} (AVB disabled)`, rawBytes: createEmptyDisabledVbmeta() };
       } else if (imageSelection.vbmeta.mode === "custom") {
         if (!imageSelection.vbmeta.bytes || !imageSelection.vbmeta.consented) {
           throw new Error("Custom vbmeta.img is missing or unconsented. Go back to Configure.");
         }
         const vbPart = `vbmeta_${targetSlot}`;
         const { patched } = patchVbmetaDisableVerityAndVerification(imageSelection.vbmeta.bytes, pf.partitionSizes[vbPart]);
-        steps.push({ partition: vbPart, label: `${vbPart} (AVB disabled)`, totalBytes: patched.byteLength, rawBytes: patched });
-        sizeChecks.push({ partition: vbPart, byteLength: patched.byteLength });
+        vbmetaStep = { label: `${vbPart} (AVB disabled)`, rawBytes: patched };
       }
 
-      steps.push({
-        partition: `boot_${targetSlot}`,
-        label: `boot_${targetSlot}`,
-        totalBytes: bootResult.bootImg.byteLength,
-        rawBytes: bootResult.bootImg,
+      const userdataStep = userdataResult
+        ? {
+            label: "userdata (Debian rootfs)",
+            logicalByteSize: userdataResult.stats.logicalByteSize,
+            totalEncodedBytes: userdataResult.pieces.reduce((s, p) => s + p.encodedByteSize, 0),
+            sparsePieces: userdataResult.pieces.map((meta) => ({
+              index: meta.index,
+              totalPieces: meta.totalPieces,
+              encodedByteSize: meta.encodedByteSize,
+              getSlices: () => workerClient.streamResparsePiece(meta.index),
+            })),
+          }
+        : undefined;
+
+      const plan = buildValidatedSlotBoundFlashPlan({
+        device,
+        preflight: pf,
+        slot: targetSlot,
+        bootImages: bootResult,
+        vbmetaStep,
+        userdataStep,
+        rebootAfter,
       });
-      sizeChecks.push({ partition: `boot_${targetSlot}`, byteLength: bootResult.bootImg.byteLength });
-
-      if (bootResult.initBootImg) {
-        steps.push({
-          partition: `init_boot_${targetSlot}`,
-          label: `init_boot_${targetSlot}`,
-          totalBytes: bootResult.initBootImg.byteLength,
-          rawBytes: bootResult.initBootImg,
-        });
-        sizeChecks.push({ partition: `init_boot_${targetSlot}`, byteLength: bootResult.initBootImg.byteLength });
-      }
-
-      steps.push(
-        {
-          partition: `vendor_boot_${targetSlot}`,
-          label: `vendor_boot_${targetSlot}`,
-          totalBytes: bootResult.vendorBootImg.byteLength,
-          rawBytes: bootResult.vendorBootImg,
-        },
-        {
-          partition: `dtbo_${targetSlot}`,
-          label: `dtbo_${targetSlot}`,
-          totalBytes: bootResult.dtboImg.byteLength,
-          rawBytes: bootResult.dtboImg,
-        }
-      );
-      sizeChecks.push(
-        { partition: `vendor_boot_${targetSlot}`, byteLength: bootResult.vendorBootImg.byteLength },
-        { partition: `dtbo_${targetSlot}`, byteLength: bootResult.dtboImg.byteLength }
-      );
-
-      if (userdataResult) {
-        const totalEncoded = userdataResult.pieces.reduce((s, p) => s + p.encodedByteSize, 0);
-        steps.push({
-          partition: "userdata",
-          label: "userdata (Debian rootfs)",
-          totalBytes: totalEncoded,
-          sparsePieces: userdataResult.pieces.map((meta) => ({
-            index: meta.index,
-            totalPieces: meta.totalPieces,
-            encodedByteSize: meta.encodedByteSize,
-            getSlices: () => workerClient.streamResparsePiece(meta.index),
-          })),
-        });
-        sizeChecks.push({ partition: "userdata", byteLength: userdataResult.stats.logicalByteSize });
-      }
-
-      // Enforce non-empty payloads and static device.env partition limits even if bootloader omits partition-size:*
-      const staticLimits: Record<string, number> = {
-        [`boot_${targetSlot}`]: device.partitionLimits.boot,
-        [`vendor_boot_${targetSlot}`]: device.partitionLimits.vendor_boot,
-        [`dtbo_${targetSlot}`]: device.partitionLimits.dtbo,
-        [`init_boot_${targetSlot}`]: device.partitionLimits.init_boot,
-      };
-      for (const st of steps) {
-        if (!st.rawBytes) continue;
-        if (st.rawBytes.byteLength === 0) {
-          throw new Error(`Refusing to flash empty (0-byte) image for '${st.partition}'.`);
-        }
-        const staticCap = staticLimits[st.partition];
-        if (staticCap !== undefined && st.rawBytes.byteLength > staticCap) {
-          throw new Error(
-            `Image for '${st.partition}' (${st.rawBytes.byteLength} B) exceeds device.env partition limit (${staticCap} B).`
-          );
-        }
-        if (st.rawBytes.byteLength > pf.maxDownloadSize) {
-          throw new Error(
-            `Raw image for '${st.partition}' (${st.rawBytes.byteLength} B) exceeds live max-download-size (${pf.maxDownloadSize} B).`
-          );
-        }
-      }
-
-      const overflowErrors = validateImageSizesAgainstPartitions(pf, targetSlot, sizeChecks);
-      if (overflowErrors.length > 0) throw new Error(overflowErrors.join(" "));
 
       if (cancelledRef.current || !stagingAbortRef.current) throw new Error("Cancelled by user");
       if (client.sessionState !== "connected" || client.sessionId !== pf.usbSessionId) {
@@ -429,37 +397,34 @@ export function InstallStep(props: Props) {
       setPhase("flashing");
       mark("prepare", "done");
       mark("write", "active");
-      const totalPlanBytes = steps.reduce((s, st) => s + st.totalBytes, 0);
+      const totalPlanBytes = plan.steps.reduce((s, st) => s + st.totalBytes, 0);
       let completedBeforeStep = 0;
       let currentLabel = "Writing to phone…";
       report("write", currentLabel, 0, totalPlanBytes);
 
-      await client.executeSlotBoundFlashPlan(
-        { slot: targetSlot, steps, rebootAfter, maxDownloadSize: pf.maxDownloadSize },
-        {
-          onStepStart: (_idx, st) => {
-            currentLabel = `Flashing ${st.partition}…`;
-            report("write", currentLabel, completedBeforeStep, totalPlanBytes);
-          },
-          onStepProgress: (_idx, sent) => {
-            report("write", currentLabel, completedBeforeStep + sent, totalPlanBytes);
-          },
-          onStepComplete: (_idx, st) => {
-            completedBeforeStep += st.totalBytes;
-          },
-          onPhaseChange: (p) => {
-            if (p === "activating") {
-              activationAttemptedRef.current = true;
-              mark("write", "done");
-              mark("reboot", "active");
-              report("activate", `Activating slot ${targetSlot}…`);
-            } else if (p === "rebooting") {
-              activationAttemptedRef.current = true;
-              report("reboot", "Rebooting…");
-            }
-          },
-        }
-      );
+      await client.executeSlotBoundFlashPlan(plan, {
+        onStepStart: (_idx, st) => {
+          currentLabel = `Flashing ${st.partition}…`;
+          report("write", currentLabel, completedBeforeStep, totalPlanBytes);
+        },
+        onStepProgress: (_idx, sent) => {
+          report("write", currentLabel, completedBeforeStep + sent, totalPlanBytes);
+        },
+        onStepComplete: (_idx, st) => {
+          completedBeforeStep += st.totalBytes;
+        },
+        onPhaseChange: (p) => {
+          if (p === "activating") {
+            activationAttemptedRef.current = true;
+            mark("write", "done");
+            mark("reboot", "active");
+            report("activate", `Activating slot ${targetSlot}…`);
+          } else if (p === "rebooting") {
+            activationAttemptedRef.current = true;
+            report("reboot", "Rebooting…");
+          }
+        },
+      });
 
       mark("write", "done");
       mark("reboot", "done");
@@ -470,7 +435,7 @@ export function InstallStep(props: Props) {
 
       onComplete({
         slot: targetSlot,
-        flashedPartitions: steps.map((s) => s.partition),
+        flashedPartitions: plan.steps.map((s) => s.partition),
         rebooted: rebootAfter,
         seedInjected: Boolean(userdataResult?.seedInjected),
         bootSha256: bootResult.outerSha256,
@@ -535,7 +500,14 @@ export function InstallStep(props: Props) {
         <dl className="kv">
           <dt>Phone</dt>
           <dd>
-            {device.name} <span className="font-mono text-faint">{device.codename}</span>
+            {device.name}{" "}
+            <span className="font-mono text-faint">
+              {preflight?.product &&
+              matchesDeviceProduct(preflight.product, device) &&
+              preflight.product.trim() !== device.codename
+                ? `${device.codename} · ${preflight.product.trim()}`
+                : device.codename}
+            </span>
           </dd>
           <dt>Image</dt>
           <dd className="font-mono">{releaseLabel}</dd>
@@ -740,7 +712,9 @@ function Completion({ device, config, outcome, onReset }: Props & { outcome: Fla
       <StepTitle title="Installation complete">
         {outcome.rebooted
           ? `Slot ${outcome.slot} is active and the phone is booting Debian. First boot takes about a minute.`
-          : `Slot ${outcome.slot} is active. Select Start on the bootloader screen to boot Debian.`}
+          : device.usbVendorId === "0fce"
+            ? `Slot ${outcome.slot} is active. Reboot or power-cycle the phone to boot Debian.`
+            : `Slot ${outcome.slot} is active. Select Start on the bootloader screen to boot Debian.`}
       </StepTitle>
 
       <section className="space-y-2">
@@ -772,7 +746,7 @@ function Completion({ device, config, outcome, onReset }: Props & { outcome: Fla
             Not on the network? Plug it into a computer: a serial console appears as <code>/dev/ttyACM0</code> or a COM
             port.
           </li>
-          <li>Hold Volume Down while it restarts to get back to Fastboot Mode.</li>
+          <li>{device.fastbootReturnHint}</li>
           {config.customize && config.frigate.enabled && seeded && (
             <li>
               Frigate installs in the background after SSH is up: <code>tail -f /var/log/frigate-bootstrap.log</code>

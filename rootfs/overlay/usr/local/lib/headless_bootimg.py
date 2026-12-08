@@ -18,12 +18,15 @@ License: AGPL-3.0-only
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import io
 import os
 import pathlib
+import re
 import struct
 import zlib
-from typing import Any, BinaryIO
+from typing import Any, BinaryIO, Sequence
 
 BOOT_MAGIC = b"ANDROID!"
 VENDOR_BOOT_MAGIC = b"VNDRBOOT"
@@ -54,13 +57,19 @@ LZ4_LEGACY_BLOCK_MAX = 8 * 1024 * 1024
 LZ4_LEGACY_COMPRESS_BOUND = LZ4_LEGACY_BLOCK_MAX + (LZ4_LEGACY_BLOCK_MAX // 255) + 16
 EMPTY_PROBE_BYTES = 4096
 EMPTY_CHUNK_BYTES = 1024 * 1024
+_KVER_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]*$")
 
 
 def _cstr(raw: bytes) -> str:
     return raw.split(b"\x00", 1)[0].decode("utf-8", errors="replace")
 
 
-def _read_exact(fp: BinaryIO, n: int, name: str) -> bytes:
+def _read_exact(fp: BinaryIO, n: int, name: str, limit: int | None = None) -> bytes:
+    if limit is not None and fp.tell() + n > limit:
+        avail = max(0, limit - fp.tell())
+        raise ValueError(
+            f"{name or 'image'}: truncated header (wanted {n} bytes, got {avail} within {limit}-byte bound)"
+        )
     buf = fp.read(n)
     if len(buf) != n:
         raise ValueError(f"{name or 'image'}: truncated header (wanted {n} bytes, got {len(buf)})")
@@ -117,19 +126,763 @@ def _peek_magic(fp: BinaryIO, offset: int, size: int, total_size: int) -> bytes:
     return fp.read(min(8, size, total_size - offset))
 
 
-def parse_boot_image_stream(fp: BinaryIO, name: str = "") -> dict[str, Any]:
+MAX_FDT_VALIDATE_BYTES = 16 * 1024 * 1024
+
+
+def _validate_fdt_blob_bytes(buf: bytes, start: int, end: int) -> int | None:
+    """Validate one FDT blob in buf[start:end] (header, mem_rsvmap, non-overlap, structure tokens, strings).
+
+    Returns the FDT's totalsize on success, or None if malformed.
+    """
+    avail = end - start
+    if avail < 40 or start < 0 or end > len(buf):
+        return None
+    (
+        magic,
+        totalsize,
+        off_struct,
+        off_strings,
+        off_rsv,
+        ver,
+        last_ver,
+        _boot_cpuid,
+        sz_strings,
+        sz_struct,
+    ) = struct.unpack_from(">10I", buf, start)
+    if magic != 0xD00DFEED:
+        return None
+    if ver < 16 or last_ver > ver or last_ver > 17:
+        return None
+    hdr_sz = 40 if ver >= 17 else 36
+    if totalsize < hdr_sz or totalsize > avail:
+        return None
+    if (off_rsv & 7) != 0 or off_rsv < hdr_sz or off_rsv + 16 > totalsize:
+        return None
+    if (off_struct & 3) != 0 or off_struct < hdr_sz or off_struct >= totalsize:
+        return None
+    if off_strings < hdr_sz or off_strings > totalsize or off_strings + sz_strings > totalsize:
+        return None
+    if ver >= 17:
+        if (sz_struct & 3) != 0 or sz_struct < 4 or off_struct + sz_struct > totalsize:
+            return None
+        struct_end = off_struct + sz_struct
+    else:
+        struct_end = off_strings if off_strings > off_struct else totalsize
+
+    # Walk mem_rsvmap until (0, 0) terminator.
+    rpos = off_rsv
+    rsv_end: int | None = None
+    for _ in range(4096):
+        if rpos + 16 > totalsize:
+            return None
+        addr, rsz = struct.unpack_from(">QQ", buf, start + rpos)
+        rpos += 16
+        if addr == 0 and rsz == 0:
+            rsv_end = rpos
+            break
+    if rsv_end is None:
+        return None
+
+    # Ensure mem_rsvmap, structure block, and strings block do not overlap.
+    ranges = [(off_rsv, rsv_end), (off_struct, struct_end)]
+    if sz_strings > 0:
+        ranges.append((off_strings, off_strings + sz_strings))
+    ranges.sort()
+    for idx in range(1, len(ranges)):
+        if ranges[idx][0] < ranges[idx - 1][1]:
+            return None
+
+    # Walk structure tokens (FDT_BEGIN_NODE=1, FDT_END_NODE=2, FDT_PROP=3, FDT_NOP=4, FDT_END=9).
+    pos = off_struct
+    node_has_children: list[bool] = []
+    saw_root = False
+    saw_end = False
+    str_base = start + off_strings
+    str_end = str_base + sz_strings
+    last_str_nul = buf.rfind(b"\x00", str_base, str_end) if sz_strings > 0 else -1
+    while pos + 4 <= struct_end:
+        tag = struct.unpack_from(">I", buf, start + pos)[0]
+        pos += 4
+        if tag == 4:  # FDT_NOP
+            if not saw_root:
+                return None
+            continue
+        if tag == 1:  # FDT_BEGIN_NODE
+            if saw_root and not node_has_children:
+                return None
+            nul = buf.find(b"\x00", start + pos, start + struct_end)
+            if nul < 0:
+                return None
+            if not node_has_children:
+                if nul != start + pos:
+                    return None
+                saw_root = True
+            else:
+                if nul == start + pos:
+                    return None
+                node_has_children[-1] = True
+            pos = ((nul - start + 1) + 3) & ~3
+            if pos > struct_end:
+                return None
+            node_has_children.append(False)
+        elif tag == 2:  # FDT_END_NODE
+            if not node_has_children:
+                return None
+            node_has_children.pop()
+        elif tag == 3:  # FDT_PROP
+            if not node_has_children or node_has_children[-1] or pos + 8 > struct_end:
+                return None
+            plen, nameoff = struct.unpack_from(">II", buf, start + pos)
+            pos += 8
+            if (
+                plen > struct_end - pos
+                or nameoff >= sz_strings
+                or str_base + nameoff >= last_str_nul
+                or buf[str_base + nameoff] == 0
+            ):
+                return None
+            pos = ((pos + plen) + 3) & ~3
+            if pos > struct_end:
+                return None
+        elif tag == 9:  # FDT_END
+            if node_has_children or not saw_root:
+                return None
+            saw_end = True
+            if ver >= 17 and pos != struct_end:
+                return None
+            break
+        else:
+            return None
+    if not (saw_root and saw_end and not node_has_children):
+        return None
+    return totalsize
+
+
+def _is_valid_fdt_blob(fp: BinaryIO, offset: int, size: int, limit: int, *, allow_concatenated: bool = False) -> bool:
+    """Return True iff [offset, offset+size) within limit contains valid FDT blob(s)."""
+    if size < 40 or size > MAX_FDT_VALIDATE_BYTES or offset < 0 or offset + size > limit:
+        return False
+    fp.seek(offset)
+    buf = fp.read(size)
+    if len(buf) != size:
+        return False
+    if not allow_concatenated:
+        return _validate_fdt_blob_bytes(buf, 0, size) is not None
+    pos = 0
+    count = 0
+    while pos < size:
+        if buf[pos] == 0:
+            if buf.count(0, pos) == (size - pos):
+                break
+            return False
+        tsz = _validate_fdt_blob_bytes(buf, pos, size)
+        if tsz is None:
+            return False
+        count += 1
+        pos += tsz
+    return count > 0
+
+
+def _parse_fdt_nul_path(raw: bytes) -> str | None:
+    """Decode a single NUL-terminated absolute FDT path (must start with '/')."""
+    if len(raw) < 2 or raw[-1] != 0 or b"\x00" in raw[:-1]:
+        return None
+    try:
+        text = raw[:-1].decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    return text if text.startswith("/") else None
+
+
+def _split_fdt_blobs(buf: bytes, *, allow_concatenated: bool) -> list[tuple[int, int]]:
+    """Split a validated FDT buffer into `(start, end)` spans for each FDT blob."""
+    size = len(buf)
+    if size < 40:
+        raise ValueError("FDT section is empty or shorter than 40-byte header")
+    if not allow_concatenated:
+        tsz = _validate_fdt_blob_bytes(buf, 0, size)
+        if tsz is None:
+            raise ValueError("invalid FDT blob")
+        return [(0, tsz)]
+    spans: list[tuple[int, int]] = []
+    pos = 0
+    while pos < size:
+        if buf[pos] == 0:
+            if buf.count(0, pos) == (size - pos):
+                break
+            raise ValueError(f"non-zero trailing garbage in FDT section at offset {pos}")
+        tsz = _validate_fdt_blob_bytes(buf, pos, size)
+        if tsz is None:
+            raise ValueError(f"invalid FDT blob at offset {pos}")
+        spans.append((pos, pos + tsz))
+        pos += tsz
+    if not spans:
+        raise ValueError("FDT section contains no valid FDT blobs")
+    return spans
+
+
+def _fdt_effective_phandle(ph_prop: bytes | None, lph_prop: bytes | None) -> int:
+    """Return libfdt `fdt_get_phandle` value (`phandle` first, fallback to `linux,phandle` if missing or len != 4)."""
+    if ph_prop is not None and len(ph_prop) == 4:
+        return struct.unpack(">I", ph_prop)[0]
+    if lph_prop is not None and len(lph_prop) == 4:
+        return struct.unpack(">I", lph_prop)[0]
+    return 0
+
+
+def _fdt_find_child(node: dict[str, Any], seg: str) -> int | None:
+    """Resolve child node matching libfdt `fdt_subnode_offset_namelen` (`@` exact or first unit-address prefix)."""
+    if "@" in seg:
+        return node["first_child"].get(seg)
+    return node["first_base_child"].get(seg)
+
+
+def _fdt_resolve_path(nodes: list[dict[str, Any]], path: str) -> int | None:
+    """Resolve an absolute FDT path using libfdt first-match child lookup."""
+    if not path.startswith("/") or not nodes:
+        return None
+    if path == "/":
+        return 0
+    cur = 0
+    for seg in path[1:].split("/"):
+        if not seg:
+            return None
+        nxt = _fdt_find_child(nodes[cur], seg)
+        if nxt is None:
+            return None
+        cur = nxt
+    return cur
+
+
+def _index_fdt_blob(buf: bytes, start: int, end: int, *, index_all_props: bool = False) -> dict[str, Any]:
+    """Single-pass linear tree index of a structurally validated FDT blob `[start, end)`."""
+    (
+        _magic,
+        totalsize,
+        off_struct,
+        off_strings,
+        _off_rsv,
+        ver,
+        _last_ver,
+        _boot_cpuid,
+        sz_strings,
+        sz_struct,
+    ) = struct.unpack_from(">10I", buf, start)
+    struct_end = off_struct + sz_struct if ver >= 17 else (off_strings if off_strings > off_struct else totalsize)
+    str_base = start + off_strings
+    str_end = str_base + sz_strings
+
+    nodes: list[dict[str, Any]] = []
+    node_stack: list[int] = []
+    first_symbols_id: int | None = None
+    symbols: dict[str, str] = {}
+    invalid_symbols: set[str] = set()
+    compatibles: set[str] = set()
+    saw_root_compat = False
+    name_cache: dict[int, str] = {}
+
+    def _get_prop_name(nameoff: int) -> str:
+        cached = name_cache.get(nameoff)
+        if cached is not None:
+            return cached
+        snul = buf.find(b"\x00", str_base + nameoff, str_end)
+        decoded = buf[str_base + nameoff : snul].decode("utf-8", errors="replace")
+        name_cache[nameoff] = decoded
+        return decoded
+
+    pos = off_struct
+    while pos + 4 <= struct_end:
+        tag = struct.unpack_from(">I", buf, start + pos)[0]
+        pos += 4
+        if tag == 4:  # FDT_NOP
+            continue
+        if tag == 1:  # FDT_BEGIN_NODE
+            nul = buf.find(b"\x00", start + pos, start + struct_end)
+            node_name = buf[start + pos : nul].decode("utf-8", errors="replace")
+            pos = ((nul - start + 1) + 3) & ~3
+            cid = len(nodes)
+            nodes.append(
+                {
+                    "name": node_name,
+                    "children": [],
+                    "first_child": {},
+                    "first_base_child": {},
+                    "props": [],
+                    "first_prop_idx": {},
+                    "phandle_prop": None,
+                    "linux_phandle_prop": None,
+                }
+            )
+            if node_stack:
+                parent_id = node_stack[-1]
+                pnode = nodes[parent_id]
+                pnode["children"].append(cid)
+                pnode["first_child"].setdefault(node_name, cid)
+                bname = node_name.split("@", 1)[0]
+                pnode["first_base_child"].setdefault(bname, cid)
+                if parent_id == 0 and first_symbols_id is None and bname == "__symbols__":
+                    first_symbols_id = cid
+            node_stack.append(cid)
+        elif tag == 2:  # FDT_END_NODE
+            node_stack.pop()
+        elif tag == 3:  # FDT_PROP
+            plen, nameoff = struct.unpack_from(">II", buf, start + pos)
+            pos += 8
+            val_start = start + pos
+            val_end = val_start + plen
+            pos = ((pos + plen) + 3) & ~3
+
+            cur_id = node_stack[-1]
+            in_symbols = cur_id == first_symbols_id
+            in_root = cur_id == 0
+            need_decode = index_all_props or in_symbols
+            if not need_decode:
+                # Fast prefix check for phandle / linux,phandle / root compatible without decoding long names.
+                b0 = buf[str_base + nameoff]
+                if b0 in (0x70, 0x6C) or (in_root and not saw_root_compat and b0 == 0x63):  # 'p', 'l', 'c'
+                    need_decode = True
+            if not need_decode:
+                continue
+            pname = _get_prop_name(nameoff)
+            pval = buf[val_start:val_end]
+            cur_node = nodes[cur_id]
+            if index_all_props:
+                pidx = len(cur_node["props"])
+                cur_node["props"].append((pname, pval))
+                cur_node["first_prop_idx"].setdefault(pname, pidx)
+            if in_symbols:
+                if pname not in symbols and pname not in invalid_symbols:
+                    target = _parse_fdt_nul_path(pval)
+                    if target is None:
+                        invalid_symbols.add(pname)
+                    else:
+                        symbols[pname] = target
+            elif in_root and pname == "compatible" and not saw_root_compat:
+                saw_root_compat = True
+                for part in pval.split(b"\x00"):
+                    if part:
+                        compatibles.add(part.decode("utf-8", errors="replace"))
+            if pname == "phandle" and cur_node["phandle_prop"] is None:
+                cur_node["phandle_prop"] = pval
+            elif pname == "linux,phandle" and cur_node["linux_phandle_prop"] is None:
+                cur_node["linux_phandle_prop"] = pval
+        elif tag == 9:  # FDT_END
+            break
+
+    eff_phandles = [_fdt_effective_phandle(n["phandle_prop"], n["linux_phandle_prop"]) for n in nodes]
+    max_phandle = max(eff_phandles, default=0)
+    ph_to_nid: dict[int, int] = {}
+    for nid, eff in enumerate(eff_phandles):
+        if eff not in (0, 0xFFFFFFFF):
+            ph_to_nid.setdefault(eff, nid)
+
+    return {
+        "nodes": nodes,
+        "eff_phandles": eff_phandles,
+        "ph_to_nid": ph_to_nid,
+        "max_phandle": max_phandle,
+        "symbols": symbols,
+        "invalid_symbols": invalid_symbols,
+        "has_symbols_node": first_symbols_id is not None,
+        "compatibles": compatibles,
+    }
+
+
+def _verify_overlay_merges_into_base(
+    base: dict[str, Any],
+    overlay: dict[str, Any],
+    *,
+    overlay_label: str,
+) -> None:
+    """Verify libfdt-compatible FDT overlay application (phandle shift, local fixups, fixups, merge, symbols)."""
+    base_nodes: list[dict[str, Any]] = [
+        {
+            "name": n["name"],
+            "children": list(n["children"]),
+            "first_child": dict(n["first_child"]),
+            "first_base_child": dict(n["first_base_child"]),
+        }
+        for n in base["nodes"]
+    ]
+    base_ph_prop: list[bytes | None] = [n["phandle_prop"] for n in base["nodes"]]
+    base_lph_prop: list[bytes | None] = [n["linux_phandle_prop"] for n in base["nodes"]]
+    base_eff_ph: list[int] = list(base["eff_phandles"])
+    ph_to_base_nid: dict[int, int] = dict(base["ph_to_nid"])
+    delta = int(base["max_phandle"])
+
+    def _set_base_phandle_prop(bnid: int, pname: str, pval: bytes) -> None:
+        old_eff = base_eff_ph[bnid]
+        if pname == "phandle":
+            base_ph_prop[bnid] = pval
+        else:
+            base_lph_prop[bnid] = pval
+        new_eff = _fdt_effective_phandle(base_ph_prop[bnid], base_lph_prop[bnid])
+        if new_eff == old_eff:
+            return
+        base_eff_ph[bnid] = new_eff
+        if old_eff not in (0, 0xFFFFFFFF) and ph_to_base_nid.get(old_eff) == bnid:
+            replacement: int | None = None
+            for i, ph in enumerate(base_eff_ph):
+                if ph == old_eff:
+                    replacement = i
+                    break
+            if replacement is None:
+                ph_to_base_nid.pop(old_eff, None)
+            else:
+                ph_to_base_nid[old_eff] = replacement
+        if new_eff not in (0, 0xFFFFFFFF):
+            prev = ph_to_base_nid.get(new_eff)
+            if prev is None or bnid < prev:
+                ph_to_base_nid[new_eff] = bnid
+
+    ovl_nodes: list[dict[str, Any]] = overlay["nodes"]
+    patched: dict[tuple[int, int], bytearray] = {}
+
+    def _get_mut(nid: int, pidx: int) -> bytearray:
+        key = (nid, pidx)
+        arr = patched.get(key)
+        if arr is None:
+            arr = bytearray(ovl_nodes[nid]["props"][pidx][1])
+            patched[key] = arr
+        return arr
+
+    def _get_val(nid: int, pidx: int) -> bytes | bytearray:
+        key = (nid, pidx)
+        return patched.get(key, ovl_nodes[nid]["props"][pidx][1])
+
+    # Phase 1: overlay_adjust_local_phandles across ALL overlay nodes (including metadata nodes).
+    for nid, node in enumerate(ovl_nodes):
+        for pname in ("phandle", "linux,phandle"):
+            pidx = node["first_prop_idx"].get(pname)
+            if pidx is None:
+                continue
+            raw = _get_val(nid, pidx)
+            if len(raw) != 4:
+                raise ValueError(f"{overlay_label}: node '{node['name'] or '/'}' has invalid {pname} length {len(raw)}")
+            val = struct.unpack(">I", raw)[0]
+            if val == 0 or val == 0xFFFFFFFF:
+                raise ValueError(f"{overlay_label}: node '{node['name'] or '/'}' has invalid {pname} 0x{val:x}")
+            if val + delta > 0xFFFFFFFE:
+                raise ValueError(f"{overlay_label}: overlay {pname} shift overflows 0xfffffffe")
+            struct.pack_into(">I", _get_mut(nid, pidx), 0, val + delta)
+
+    # Phase 2: validate /__local_fixups__ (overlay_update_local_references).
+    lf_root = _fdt_find_child(ovl_nodes[0], "__local_fixups__")
+    if lf_root is not None:
+        lf_stack: list[tuple[int, int, str]] = [(0, lf_root, "/")]
+        while lf_stack:
+            tree_nid, lf_nid, tpath = lf_stack.pop()
+            tree_node = ovl_nodes[tree_nid]
+            lf_node = ovl_nodes[lf_nid]
+            for pidx, (pname, _orig) in enumerate(lf_node["props"]):
+                off_bytes = _get_val(lf_nid, pidx)
+                if len(off_bytes) == 0 or (len(off_bytes) % 4) != 0:
+                    raise ValueError(
+                        f"{overlay_label}: /__local_fixups__ property '{tpath}:{pname}' has invalid offset table size {len(off_bytes)}"
+                    )
+                target_pidx = tree_node["first_prop_idx"].get(pname)
+                if target_pidx is None:
+                    raise ValueError(
+                        f"{overlay_label}: /__local_fixups__ references missing property '{tpath}:{pname}'"
+                    )
+                pbytes = _get_mut(tree_nid, target_pidx)
+                for idx in range(0, len(off_bytes), 4):
+                    off = struct.unpack_from(">I", off_bytes, idx)[0]
+                    if off + 4 > len(pbytes):
+                        raise ValueError(
+                            f"{overlay_label}: /__local_fixups__ offset {off} out of bounds for '{tpath}:{pname}'"
+                        )
+                    cur_ph = struct.unpack_from(">I", pbytes, off)[0]
+                    if cur_ph == 0 or cur_ph == 0xFFFFFFFF or cur_ph + delta > 0xFFFFFFFE:
+                        raise ValueError(
+                            f"{overlay_label}: /__local_fixups__ invalid local phandle 0x{cur_ph:x} at '{tpath}:{pname}:{off}'"
+                        )
+                    struct.pack_into(">I", pbytes, off, cur_ph + delta)
+            for lf_child in reversed(lf_node["children"]):
+                sub_name = ovl_nodes[lf_child]["name"]
+                child_path = ("/" + sub_name) if tpath == "/" else (tpath + "/" + sub_name)
+                tree_child = _fdt_find_child(tree_node, sub_name)
+                if tree_child is None:
+                    raise ValueError(
+                        f"{overlay_label}: /__local_fixups__ references missing overlay node '{child_path}'"
+                    )
+                lf_stack.append((tree_child, lf_child, child_path))
+
+    # Phase 3: resolve /__fixups__ against base /__symbols__ (overlay_fixup_phandles).
+    fixups_nid = _fdt_find_child(ovl_nodes[0], "__fixups__")
+    if fixups_nid is not None and ovl_nodes[fixups_nid]["props"]:
+        if not base["has_symbols_node"]:
+            raise ValueError(f"{overlay_label}: overlay has /__fixups__ but base DTB has no /__symbols__ node")
+        for pidx, (sym_name, _orig) in enumerate(ovl_nodes[fixups_nid]["props"]):
+            target_path = base["symbols"].get(sym_name)
+            if target_path is None:
+                raise ValueError(f"{overlay_label}: unresolved /__fixups__ symbol '{sym_name}' (missing in base /__symbols__)")
+            base_target_nid = _fdt_resolve_path(base_nodes, target_path)
+            if base_target_nid is None:
+                raise ValueError(
+                    f"{overlay_label}: base /__symbols__/{sym_name} points to missing node '{target_path}'"
+                )
+            target_ph = base_eff_ph[base_target_nid]
+            if target_ph == 0 or target_ph == 0xFFFFFFFF:
+                raise ValueError(
+                    f"{overlay_label}: base node '{target_path}' for /__fixups__/{sym_name} has no phandle"
+                )
+
+            raw_fixup = bytes(_get_val(fixups_nid, pidx))
+            if len(raw_fixup) < 2 or raw_fixup[-1] != 0:
+                raise ValueError(f"{overlay_label}: malformed /__fixups__ value for symbol '{sym_name}'")
+            for raw_entry in raw_fixup[:-1].split(b"\x00"):
+                if not raw_entry:
+                    raise ValueError(f"{overlay_label}: empty /__fixups__ entry for symbol '{sym_name}'")
+                try:
+                    entry = raw_entry.decode("utf-8")
+                except UnicodeDecodeError as exc:
+                    raise ValueError(f"{overlay_label}: invalid UTF-8 in /__fixups__ for '{sym_name}'") from exc
+                parts = entry.split(":")
+                if len(parts) != 3 or not parts[0].startswith("/") or not parts[1] or not (parts[2].isascii() and parts[2].isdigit()):
+                    raise ValueError(f"{overlay_label}: malformed /__fixups__ entry {entry!r} for '{sym_name}'")
+                npath, pname, off_str = parts
+                ovl_target_nid = _fdt_resolve_path(ovl_nodes, npath)
+                if ovl_target_nid is None:
+                    raise ValueError(
+                        f"{overlay_label}: /__fixups__ entry {entry!r} references missing overlay property"
+                    )
+                target_pidx = ovl_nodes[ovl_target_nid]["first_prop_idx"].get(pname)
+                if target_pidx is None:
+                    raise ValueError(
+                        f"{overlay_label}: /__fixups__ entry {entry!r} references missing overlay property"
+                    )
+                off = int(off_str, 10)
+                pbytes = _get_mut(ovl_target_nid, target_pidx)
+                if off + 4 > len(pbytes):
+                    raise ValueError(
+                        f"{overlay_label}: /__fixups__ entry {entry!r} offset out of bounds (len={len(pbytes)})"
+                    )
+                struct.pack_into(">I", pbytes, off, target_ph)
+
+    def _resolve_fragment_target(frag_nid: int) -> int:
+        frag_node = ovl_nodes[frag_nid]
+        frag_path = "/" + frag_node["name"]
+        tidx = frag_node["first_prop_idx"].get("target")
+        if tidx is not None:
+            tbytes = _get_val(frag_nid, tidx)
+            if len(tbytes) != 4:
+                raise ValueError(f"{overlay_label}: fragment '{frag_path}' has invalid target length {len(tbytes)}")
+            tph = struct.unpack(">I", tbytes)[0]
+            target_nid = ph_to_base_nid.get(tph)
+            if tph == 0 or tph == 0xFFFFFFFF or target_nid is None:
+                raise ValueError(
+                    f"{overlay_label}: fragment '{frag_path}' target phandle 0x{tph:x} does not resolve in base DTB"
+                )
+            return target_nid
+        tpidx = frag_node["first_prop_idx"].get("target-path")
+        if tpidx is not None:
+            tpbytes = bytes(_get_val(frag_nid, tpidx))
+            tpath = _parse_fdt_nul_path(tpbytes)
+            target_nid = _fdt_resolve_path(base_nodes, tpath) if tpath is not None else None
+            if target_nid is None:
+                raise ValueError(
+                    f"{overlay_label}: fragment '{frag_path}' target-path {tpath or ''!r} not found in base DTB"
+                )
+            return target_nid
+        raise ValueError(f"{overlay_label}: fragment '{frag_path}' missing both 'target' and 'target-path'")
+
+    # Phase 4: validate and apply every fragment node with an __overlay__ subnode (overlay_merge).
+    for frag_nid in ovl_nodes[0]["children"]:
+        ovl_sub_nid = _fdt_find_child(ovl_nodes[frag_nid], "__overlay__")
+        if ovl_sub_nid is None:
+            continue
+        frag_name = ovl_nodes[frag_nid]["name"]
+        if frag_name.split("@", 1)[0] in ("__symbols__", "__fixups__", "__local_fixups__"):
+            raise ValueError(f"{overlay_label}: reserved metadata node '/{frag_name}' cannot carry __overlay__")
+        target_base_nid = _resolve_fragment_target(frag_nid)
+        merge_stack: list[tuple[int, int]] = [(target_base_nid, ovl_sub_nid)]
+        while merge_stack:
+            bnid, onid = merge_stack.pop()
+            for pidx, (pname, _orig) in enumerate(ovl_nodes[onid]["props"]):
+                if pname in ("phandle", "linux,phandle"):
+                    _set_base_phandle_prop(bnid, pname, bytes(_get_val(onid, pidx)))
+            next_pairs: list[tuple[int, int]] = []
+            for ochild in ovl_nodes[onid]["children"]:
+                cname = ovl_nodes[ochild]["name"]
+                bchild = _fdt_find_child(base_nodes[bnid], cname)
+                if bchild is None:
+                    bchild = len(base_nodes)
+                    base_nodes.append(
+                        {
+                            "name": cname,
+                            "children": [],
+                            "first_child": {},
+                            "first_base_child": {},
+                        }
+                    )
+                    # libfdt's fdt_add_subnode_namelen inserts newly added children at the
+                    # front of the parent's child list, making them the first match.
+                    base_nodes[bnid]["children"].insert(0, bchild)
+                    base_nodes[bnid]["first_child"][cname] = bchild
+                    base_nodes[bnid]["first_base_child"][cname.split("@", 1)[0]] = bchild
+                    base_ph_prop.append(None)
+                    base_lph_prop.append(None)
+                    base_eff_ph.append(0)
+                next_pairs.append((bchild, ochild))
+            for pair in reversed(next_pairs):
+                merge_stack.append(pair)
+
+    # Phase 5: validate overlay /__symbols__ paths against resolved fragments & post-merge base (overlay_symbol_update).
+    ovsym_nid = _fdt_find_child(ovl_nodes[0], "__symbols__")
+    if ovsym_nid is not None:
+        for pidx, (sym_name, _orig) in enumerate(ovl_nodes[ovsym_nid]["props"]):
+            raw_sym = bytes(_get_val(ovsym_nid, pidx))
+            sym_path = _parse_fdt_nul_path(raw_sym)
+            if sym_path is None:
+                raise ValueError(f"{overlay_label}: malformed /__symbols__ entry '{sym_name}'")
+            parts = sym_path[1:].split("/")
+            frag_name = parts[0] if parts else ""
+            frag_nid = _fdt_find_child(ovl_nodes[0], frag_name) if frag_name else None
+            if frag_nid is None:
+                raise ValueError(
+                    f"{overlay_label}: /__symbols__/{sym_name} points to missing fragment '/{frag_name}'"
+                )
+            if len(parts) >= 2 and parts[1] == "__overlay__":
+                ovl_sub_nid = _fdt_find_child(ovl_nodes[frag_nid], "__overlay__")
+                if ovl_sub_nid is None:
+                    raise ValueError(
+                        f"{overlay_label}: /__symbols__/{sym_name} points to unresolved fragment '/{frag_name}'"
+                    )
+                _resolve_fragment_target(frag_nid)
+                cur = ovl_sub_nid
+                for seg in parts[2:]:
+                    if not seg:
+                        raise ValueError(
+                            f"{overlay_label}: /__symbols__/{sym_name} points to missing overlay node '{sym_path}'"
+                        )
+                    nxt = _fdt_find_child(ovl_nodes[cur], seg)
+                    if nxt is None:
+                        raise ValueError(
+                            f"{overlay_label}: /__symbols__/{sym_name} points to missing overlay node '{sym_path}'"
+                        )
+                    cur = nxt
+
+
+def verify_dtb_and_overlays(
+    vendor_boot_path: pathlib.Path,
+    dtbo_path: pathlib.Path | None = None,
+    *,
+    vendor_boot_max_size: int | None = None,
+    dtbo_max_size: int | None = None,
+    required_dtb_symbols: Sequence[str] = (),
+) -> None:
+    """Verify base DTB `/__symbols__` requirements and DTBO overlay mergeability against `vendor_boot`."""
+    req_syms = [s.strip() for s in required_dtb_symbols if s and s.strip()]
+    if not req_syms and dtbo_path is None:
+        return
+
+    with vendor_boot_path.open("rb") as fp:
+        vb_info = parse_boot_image_stream(fp, name=vendor_boot_path.name, max_size=vendor_boot_max_size)
+        if vb_info.get("format") != "vendor_boot":
+            raise ValueError(f"{vendor_boot_path.name}: expected VNDRBOOT image")
+        dtb_off = int(vb_info.get("dtb_offset") or 0)
+        dtb_sz = int(vb_info.get("dtb_size") or 0)
+        if dtb_sz <= 0 or not vb_info.get("dtb_valid"):
+            raise ValueError(f"{vendor_boot_path.name}: missing or invalid base FDT DTB")
+        fp.seek(dtb_off)
+        dtb_raw = fp.read(dtb_sz)
+        if len(dtb_raw) != dtb_sz:
+            raise ValueError(f"{vendor_boot_path.name}: truncated base DTB section")
+
+    base_spans = _split_fdt_blobs(dtb_raw, allow_concatenated=True)
+    base_indices = [_index_fdt_blob(dtb_raw, s, e, index_all_props=False) for s, e in base_spans]
+
+    if req_syms:
+        for b_idx, base in enumerate(base_indices):
+            for sym in req_syms:
+                target = base["symbols"].get(sym)
+                if target is None:
+                    raise ValueError(
+                        f"{vendor_boot_path.name}: base DTB #{b_idx} missing required /__symbols__/{sym}"
+                    )
+                if _fdt_resolve_path(base["nodes"], target) is None:
+                    raise ValueError(
+                        f"{vendor_boot_path.name}: base DTB #{b_idx} /__symbols__/{sym} points to missing node '{target}'"
+                    )
+
+    if dtbo_path is None:
+        return
+
+    with dtbo_path.open("rb") as fp:
+        dtbo_info = parse_boot_image_stream(fp, name=dtbo_path.name, max_size=dtbo_max_size)
+        if dtbo_info.get("format") != "dtbo":
+            raise ValueError(f"{dtbo_path.name}: expected DTBO image")
+        entry_count = int(dtbo_info.get("entry_count") or 0)
+        if entry_count <= 0 or not dtbo_info.get("all_entries_valid_fdt"):
+            raise ValueError(f"{dtbo_path.name}: missing or invalid FDT overlay entries")
+        entries_off = int(dtbo_info["entries_offset"])
+        entry_sz = int(dtbo_info["entry_size"])
+        table_tot = int(dtbo_info["table_total_size"])
+        fp.seek(0)
+        dtbo_raw = fp.read(table_tot)
+        if len(dtbo_raw) != table_tot:
+            raise ValueError(f"{dtbo_path.name}: truncated DTBO table payload")
+
+    for idx in range(entry_count):
+        e_off = entries_off + idx * entry_sz
+        dt_sz, dt_off = struct.unpack_from(">II", dtbo_raw, e_off)
+        ovl_idx = _index_fdt_blob(dtbo_raw, dt_off, dt_off + dt_sz, index_all_props=True)
+        ovl_label = f"{dtbo_path.name} entry #{idx}"
+        if len(base_indices) == 1 or req_syms:
+            for b_idx, base in enumerate(base_indices):
+                try:
+                    _verify_overlay_merges_into_base(base, ovl_idx, overlay_label=ovl_label)
+                except ValueError as exc:
+                    raise ValueError(f"{exc} (against {vendor_boot_path.name} base DTB #{b_idx})") from exc
+        else:
+            ovl_compat = ovl_idx["compatibles"]
+            matching = [
+                (b_idx, base)
+                for b_idx, base in enumerate(base_indices)
+                if ovl_compat and (ovl_compat & base["compatibles"])
+            ]
+            if matching:
+                for b_idx, base in matching:
+                    try:
+                        _verify_overlay_merges_into_base(base, ovl_idx, overlay_label=ovl_label)
+                    except ValueError as exc:
+                        raise ValueError(f"{exc} (against {vendor_boot_path.name} base DTB #{b_idx})") from exc
+            else:
+                last_err: ValueError | None = None
+                merged_any = False
+                for base in base_indices:
+                    try:
+                        _verify_overlay_merges_into_base(base, ovl_idx, overlay_label=ovl_label)
+                        merged_any = True
+                        break
+                    except ValueError as exc:
+                        last_err = exc
+                if not merged_any:
+                    raise ValueError(
+                        f"{ovl_label}: failed to merge onto any base DTB in {vendor_boot_path.name}: {last_err}"
+                    )
+
+
+def parse_boot_image_stream(fp: BinaryIO, name: str = "", *, max_size: int | None = None) -> dict[str, Any]:
     """Parse Android boot/init_boot (v0-v4), vendor_boot/vendor_kernel_boot (v3-v4), dtbo, or vbmeta."""
     label = name or "image"
     fp.seek(0, io.SEEK_END)
-    total_size = fp.tell()
+    file_size = fp.tell()
+    if max_size is not None:
+        if max_size < 0 or max_size > file_size:
+            raise ValueError(f"{label}: invalid max_size={max_size} (file_size={file_size})")
+        total_size = max_size
+    else:
+        total_size = file_size
     fp.seek(0)
-    magic8 = fp.read(8)
+    magic8 = fp.read(min(8, total_size))
 
     if len(magic8) < 4:
         raise ValueError(f"{label}: file too short ({total_size} bytes)")
 
     if magic8 == BOOT_MAGIC:
-        hdr_words = struct.unpack("<9I", _read_exact(fp, 36, label))
+        hdr_words = struct.unpack("<9I", _read_exact(fp, 36, label, total_size))
         header_version = hdr_words[8]
         if header_version > 4:
             raise ValueError(f"{label}: unsupported ANDROID! header_version={header_version}")
@@ -158,11 +911,11 @@ def parse_boot_image_stream(fp: BinaryIO, name: str = "") -> dict[str, Any]:
                 raise ValueError(
                     f"{label}: page_size={page_size} smaller than ANDROID! v{header_version} header ({min_hdr_size} bytes)"
                 )
-            os_val = struct.unpack("<I", _read_exact(fp, 4, label))[0]
-            product_name = _cstr(_read_exact(fp, 16, label))
-            cmdline = _cstr(_read_exact(fp, 512, label))
-            _read_exact(fp, 32, label)  # id/sha
-            extra_cmdline = _cstr(_read_exact(fp, 1024, label))
+            os_val = struct.unpack("<I", _read_exact(fp, 4, label, total_size))[0]
+            product_name = _cstr(_read_exact(fp, 16, label, total_size))
+            cmdline = _cstr(_read_exact(fp, 512, label, total_size))
+            _read_exact(fp, 32, label, total_size)  # id/sha
+            extra_cmdline = _cstr(_read_exact(fp, 1024, label, total_size))
             raw_cmdline = cmdline + extra_cmdline
             full_cmdline = raw_cmdline.strip()
             rec_dtbo_size = 0
@@ -171,9 +924,11 @@ def parse_boot_image_stream(fp: BinaryIO, name: str = "") -> dict[str, Any]:
             dtb_size = 0
             dtb_addr = 0
             if header_version in (1, 2):
-                rec_dtbo_size, rec_dtbo_offset, header_size = struct.unpack("<IQI", _read_exact(fp, 16, label))
+                rec_dtbo_size, rec_dtbo_offset, header_size = struct.unpack(
+                    "<IQI", _read_exact(fp, 16, label, total_size)
+                )
             if header_version == 2:
-                dtb_size, dtb_addr = struct.unpack("<IQ", _read_exact(fp, 12, label))
+                dtb_size, dtb_addr = struct.unpack("<IQ", _read_exact(fp, 12, label, total_size))
             if header_version == 1 and header_size != 1648:
                 raise ValueError(f"{label}: invalid ANDROID! v1 header_size={header_size} (expected 1648)")
             if header_version == 2 and header_size != 1660:
@@ -252,8 +1007,8 @@ def parse_boot_image_stream(fp: BinaryIO, name: str = "") -> dict[str, Any]:
             raise ValueError(
                 f"{label}: invalid ANDROID! v{header_version} header_size={header_size} (expected {expected_hdr_size})"
             )
-        cmdline = _cstr(_read_exact(fp, 1536, label))
-        sig_size = struct.unpack("<I", _read_exact(fp, 4, label))[0] if header_version >= 4 else 0
+        cmdline = _cstr(_read_exact(fp, 1536, label, total_size))
+        sig_size = struct.unpack("<I", _read_exact(fp, 4, label, total_size))[0] if header_version >= 4 else 0
         os_ver, os_patch = _decode_os_version_patch_level(os_val)
         page_size = BOOT_V3_PAGESIZE
         k_off = page_size
@@ -302,14 +1057,14 @@ def parse_boot_image_stream(fp: BinaryIO, name: str = "") -> dict[str, Any]:
             kernel_addr,
             ramdisk_addr,
             vendor_ramdisk_size,
-        ) = struct.unpack("<5I", _read_exact(fp, 20, label))
+        ) = struct.unpack("<5I", _read_exact(fp, 20, label, total_size))
         if header_version not in (3, 4):
             raise ValueError(f"{label}: unsupported VNDRBOOT header_version={header_version}")
         _validate_page_size(page_size, label)
-        cmdline = _cstr(_read_exact(fp, 2048, label))
-        tags_addr = struct.unpack("<I", _read_exact(fp, 4, label))[0]
-        product_name = _cstr(_read_exact(fp, 16, label))
-        header_size, dtb_size, dtb_addr = struct.unpack("<IIQ", _read_exact(fp, 16, label))
+        cmdline = _cstr(_read_exact(fp, 2048, label, total_size))
+        tags_addr = struct.unpack("<I", _read_exact(fp, 4, label, total_size))[0]
+        product_name = _cstr(_read_exact(fp, 16, label, total_size))
+        header_size, dtb_size, dtb_addr = struct.unpack("<IIQ", _read_exact(fp, 16, label, total_size))
         expected_vhdr_size = 2112 if header_version == 3 else 2128
         if header_size != expected_vhdr_size:
             raise ValueError(
@@ -333,7 +1088,7 @@ def parse_boot_image_stream(fp: BinaryIO, name: str = "") -> dict[str, Any]:
         bootconfig_size = 0
         total_pages = hdr_pages + rd_pages + dtb_pages
         if header_version >= 4:
-            table_size, entry_num, entry_size, bootconfig_size = struct.unpack("<4I", _read_exact(fp, 16, label))
+            table_size, entry_num, entry_size, bootconfig_size = struct.unpack("<4I", _read_exact(fp, 16, label, total_size))
             table_pages = _num_pages(table_size, page_size)
             table_off = page_size * (hdr_pages + rd_pages + dtb_pages)
             min_entry = 12 + VENDOR_RAMDISK_NAME_SIZE + 4 * VENDOR_RAMDISK_BOARD_ID_WORDS
@@ -360,8 +1115,8 @@ def parse_boot_image_stream(fp: BinaryIO, name: str = "") -> dict[str, Any]:
             for idx in range(entry_num):
                 e_off = table_off + idx * entry_size
                 fp.seek(e_off)
-                r_size, r_off, r_type = struct.unpack("<3I", _read_exact(fp, 12, label))
-                r_name = _cstr(_read_exact(fp, VENDOR_RAMDISK_NAME_SIZE, label))
+                r_size, r_off, r_type = struct.unpack("<3I", _read_exact(fp, 12, label, total_size))
+                r_name = _cstr(_read_exact(fp, VENDOR_RAMDISK_NAME_SIZE, label, total_size))
                 if r_off + r_size > vendor_ramdisk_size:
                     raise ValueError(
                         f"{label}: vendor ramdisk entry {idx} out of bounds ({r_off}+{r_size} > {vendor_ramdisk_size})"
@@ -381,7 +1136,7 @@ def parse_boot_image_stream(fp: BinaryIO, name: str = "") -> dict[str, Any]:
             if bootconfig_size > 0:
                 fp.seek(bc_off)
                 bootconfig_text = (
-                    _read_exact(fp, bootconfig_size, label).rstrip(b"\x00").decode("utf-8", errors="replace").strip()
+                    _read_exact(fp, bootconfig_size, label, total_size).rstrip(b"\x00").decode("utf-8", errors="replace").strip()
                 )
         else:
             if total_size < min_size:
@@ -394,6 +1149,7 @@ def parse_boot_image_stream(fp: BinaryIO, name: str = "") -> dict[str, Any]:
             if table_entries
             else detect_compression(_peek_magic(fp, rd_base, vendor_ramdisk_size, total_size))
         )
+        dtb_valid = _is_valid_fdt_blob(fp, dtb_off, dtb_size, total_size, allow_concatenated=True)
         return {
             "format": "vendor_boot",
             "magic": "VNDRBOOT",
@@ -405,7 +1161,9 @@ def parse_boot_image_stream(fp: BinaryIO, name: str = "") -> dict[str, Any]:
             "ramdisk_addr": ramdisk_addr,
             "tags_addr": tags_addr,
             "dtb_addr": dtb_addr,
+            "dtb_offset": dtb_off,
             "dtb_size": dtb_size,
+            "dtb_valid": dtb_valid,
             "vendor_ramdisk_size": vendor_ramdisk_size,
             "vendor_ramdisk_offset": rd_base,
             "image_end_offset": min(page_size * total_pages, total_size),
@@ -423,7 +1181,7 @@ def parse_boot_image_stream(fp: BinaryIO, name: str = "") -> dict[str, Any]:
             raise ValueError(f"{label}: truncated DTBO header ({total_size} bytes)")
         fp.seek(0)
         magic_be, dtbo_total, hdr_sz, entry_sz, entry_cnt, entries_off, page_sz, ver = struct.unpack(
-            ">8I", _read_exact(fp, 32, label)
+            ">8I", _read_exact(fp, 32, label, total_size)
         )
         if hdr_sz < 32 or dtbo_total < hdr_sz or total_size < dtbo_total:
             raise ValueError(
@@ -436,13 +1194,17 @@ def parse_boot_image_stream(fp: BinaryIO, name: str = "") -> dict[str, Any]:
                 f"{label}: invalid DTBO table bounds (entries_off={entries_off}, count={entry_cnt}, entry_sz={entry_sz}, total={dtbo_total})"
             )
         min_payload_off = entries_off + entry_cnt * entry_sz
+        valid_fdt_entries = 0
+        dtbo_bound = min(dtbo_total, total_size)
         for idx in range(entry_cnt):
             fp.seek(entries_off + idx * entry_sz)
-            dt_size, dt_offset = struct.unpack(">2I", _read_exact(fp, 8, label))
+            dt_size, dt_offset = struct.unpack(">2I", _read_exact(fp, 8, label, total_size))
             if dt_size == 0 or dt_offset < min_payload_off or dt_offset + dt_size > dtbo_total or dt_offset + dt_size > total_size:
                 raise ValueError(
                     f"{label}: DTBO entry {idx} payload out of bounds (offset={dt_offset}, size={dt_size}, total={dtbo_total}, file={total_size})"
                 )
+            if _is_valid_fdt_blob(fp, dt_offset, dt_size, dtbo_bound):
+                valid_fdt_entries += 1
         return {
             "format": "dtbo",
             "magic": f"0x{magic_be:08x}",
@@ -453,6 +1215,8 @@ def parse_boot_image_stream(fp: BinaryIO, name: str = "") -> dict[str, Any]:
             "header_size": hdr_sz,
             "entry_size": entry_sz,
             "entry_count": entry_cnt,
+            "valid_fdt_entries": valid_fdt_entries,
+            "all_entries_valid_fdt": entry_cnt > 0 and valid_fdt_entries == entry_cnt,
             "entries_offset": entries_off,
             "page_size": page_sz,
         }
@@ -465,7 +1229,7 @@ def parse_boot_image_stream(fp: BinaryIO, name: str = "") -> dict[str, Any]:
         if total_size < AVB_HEADER_SIZE:
             raise ValueError(f"{label}: truncated AVB0 vbmeta header ({total_size} bytes, need >={AVB_HEADER_SIZE})")
         fp.seek(0)
-        avb_hdr = _read_exact(fp, AVB_HEADER_SIZE, label)
+        avb_hdr = _read_exact(fp, AVB_HEADER_SIZE, label, total_size)
         (
             _magic,
             req_major,
@@ -517,13 +1281,13 @@ def parse_boot_image_stream(fp: BinaryIO, name: str = "") -> dict[str, Any]:
     raise ValueError(f"{label}: unrecognized Android image magic {magic8!r}")
 
 
-def parse_boot_image_bytes(data: bytes, name: str = "") -> dict[str, Any]:
-    return parse_boot_image_stream(io.BytesIO(data), name=name)
+def parse_boot_image_bytes(data: bytes, name: str = "", *, max_size: int | None = None) -> dict[str, Any]:
+    return parse_boot_image_stream(io.BytesIO(data), name=name, max_size=max_size)
 
 
-def parse_boot_image_file(path: pathlib.Path) -> dict[str, Any]:
+def parse_boot_image_file(path: pathlib.Path, *, max_size: int | None = None) -> dict[str, Any]:
     with path.open("rb") as fp:
-        return parse_boot_image_stream(fp, name=path.name)
+        return parse_boot_image_stream(fp, name=path.name, max_size=max_size)
 
 
 def parse_avb_footer_bytes(raw: bytes) -> dict[str, Any] | None:
@@ -562,6 +1326,150 @@ def has_avb_footer(path_or_fp: pathlib.Path | BinaryIO) -> bool:
         except OSError:
             return False
     return parse_avb_footer_stream(path_or_fp) is not None
+
+
+AVB_DESC_TAG_HASH = 2
+
+
+def verify_avb_hash_footer(
+    image_path: pathlib.Path,
+    *,
+    expected_partition: str,
+    expected_partition_size: int | None = None,
+) -> dict[str, Any]:
+    """Strictly verify a trailing AVB v1.0 AVBf hash footer, partition name, digest, and live size."""
+    total_size = image_path.stat().st_size
+    if expected_partition_size is not None and total_size != expected_partition_size:
+        raise ValueError(
+            f"{image_path.name}: AVB hash-footered image size ({total_size} bytes) does not equal "
+            f"target partition size ({expected_partition_size} bytes); footer would not land in final 64 bytes"
+        )
+    if total_size < AVB_HEADER_SIZE + AVB_FOOTER_SIZE:
+        raise ValueError(f"{image_path.name}: file too small ({total_size} bytes) to contain an AVBf hash footer")
+
+    with image_path.open("rb") as fp:
+        footer = parse_avb_footer_stream(fp)
+        if footer is None:
+            raise ValueError(f"{image_path.name}: missing required AVB v1.0 AVBf hash footer")
+        if (footer["version_major"], footer["version_minor"]) != (1, 0):
+            raise ValueError(
+                f"{image_path.name}: unsupported AVB footer version {footer['version_major']}.{footer['version_minor']}"
+            )
+        orig_sz = int(footer["original_image_size"])
+        vb_off = int(footer["vbmeta_offset"])
+        vb_sz = int(footer["vbmeta_size"])
+        if orig_sz <= 0 or vb_off < orig_sz or vb_sz < AVB_HEADER_SIZE or (vb_off + vb_sz) > (total_size - AVB_FOOTER_SIZE):
+            raise ValueError(
+                f"{image_path.name}: AVBf offsets out of bounds "
+                f"(orig={orig_sz}, vbmeta={vb_off}+{vb_sz}, total={total_size})"
+            )
+
+        fp.seek(vb_off)
+        vb_bytes = fp.read(vb_sz)
+        if len(vb_bytes) != vb_sz or vb_bytes[:4] != AVB_MAGIC:
+            raise ValueError(f"{image_path.name}: invalid AVB0 header at offset {vb_off}")
+        (
+            _magic,
+            req_maj,
+            req_min,
+            auth_sz,
+            aux_sz,
+            _alg,
+            _h_off,
+            _h_sz,
+            _s_off,
+            _s_sz,
+            _pk_off,
+            _pk_sz,
+            _pkm_off,
+            _pkm_sz,
+            desc_off,
+            desc_sz,
+            _rb_idx,
+            _flags,
+            _rb_loc,
+        ) = struct.unpack_from(">4sIIQQIQQQQQQQQQQQII", vb_bytes, 0)
+        if req_maj != 1 or req_min > 3:
+            raise ValueError(f"{image_path.name}: unsupported AVB0 version {req_maj}.{req_min}")
+        if (auth_sz % 64) != 0 or (aux_sz % 64) != 0 or (AVB_HEADER_SIZE + auth_sz + aux_sz) > vb_sz:
+            raise ValueError(f"{image_path.name}: AVB0 block sizes invalid or truncated")
+        if (desc_off + desc_sz) > aux_sz:
+            raise ValueError(f"{image_path.name}: AVB0 descriptor range out of bounds")
+
+        aux_start = AVB_HEADER_SIZE + auth_sz
+        desc_blob = vb_bytes[aux_start + desc_off : aux_start + desc_off + desc_sz]
+        pos = 0
+        matched_hash: dict[str, Any] | None = None
+        while pos + 16 <= len(desc_blob):
+            tag, num_following = struct.unpack_from(">QQ", desc_blob, pos)
+            pos += 16
+            if (num_following % 8) != 0 or pos + num_following > len(desc_blob):
+                raise ValueError(f"{image_path.name}: truncated or unaligned AVB descriptor at +{pos}")
+            body = desc_blob[pos : pos + num_following]
+            pos += num_following
+            if tag != AVB_DESC_TAG_HASH:
+                continue
+            if len(body) < 116:
+                raise ValueError(f"{image_path.name}: truncated AVB hash descriptor")
+            img_sz, alg_raw, pname_len, salt_len, dig_len, _dflags = struct.unpack_from(">Q32sIIII", body, 0)
+            var_off = 116
+            if var_off + pname_len + salt_len + dig_len > len(body):
+                raise ValueError(f"{image_path.name}: AVB hash descriptor fields exceed descriptor body")
+            alg = alg_raw.split(b"\x00", 1)[0].decode("ascii", errors="strict").lower()
+            pname = body[var_off : var_off + pname_len].decode("utf-8", errors="strict")
+            salt = body[var_off + pname_len : var_off + pname_len + salt_len]
+            digest = body[var_off + pname_len + salt_len : var_off + pname_len + salt_len + dig_len]
+            matched_hash = {
+                "image_size": img_sz,
+                "hash_algorithm": alg,
+                "partition_name": pname,
+                "salt": salt,
+                "digest": digest,
+            }
+            break
+
+        if matched_hash is None:
+            raise ValueError(f"{image_path.name}: AVB0 vbmeta contains no hash descriptor")
+        if matched_hash["partition_name"] != expected_partition:
+            raise ValueError(
+                f"{image_path.name}: AVB hash descriptor partition {matched_hash['partition_name']!r} "
+                f"does not match expected partition {expected_partition!r}"
+            )
+        if matched_hash["image_size"] != orig_sz:
+            raise ValueError(
+                f"{image_path.name}: AVB hash descriptor image_size ({matched_hash['image_size']}) "
+                f"!= footer original_image_size ({orig_sz})"
+            )
+        alg = str(matched_hash["hash_algorithm"])
+        if alg not in ("sha256", "sha512"):
+            raise ValueError(f"{image_path.name}: unsupported AVB hash algorithm {alg!r}")
+
+        h = hashlib.new(alg)
+        h.update(matched_hash["salt"])
+        fp.seek(0)
+        remaining = orig_sz
+        while remaining > 0:
+            chunk = fp.read(min(1024 * 1024, remaining))
+            if not chunk:
+                raise ValueError(f"{image_path.name}: unexpected EOF while hashing AVB payload")
+            h.update(chunk)
+            remaining -= len(chunk)
+        computed = h.digest()
+        if not hmac.compare_digest(computed, matched_hash["digest"]):
+            raise ValueError(
+                f"{image_path.name}: AVB {alg} digest mismatch "
+                f"(got {computed.hex()[:16]}..., want {matched_hash['digest'].hex()[:16]}...)"
+            )
+
+    return {
+        "partition_name": expected_partition,
+        "original_image_size": orig_sz,
+        "partition_size": total_size,
+        "vbmeta_offset": vb_off,
+        "vbmeta_size": vb_sz,
+        "hash_algorithm": alg,
+        "digest": computed.hex(),
+    }
 
 
 def inspect_vbmeta(path: pathlib.Path) -> dict[str, Any]:
@@ -913,6 +1821,16 @@ def _parse_cpio_stream(cpio_bytes: bytes, start_pos: int, state: dict[str, Any])
         # Record kernel module release directories (`lib/modules/<kver>/...`).
         if len(parts) >= 3 and parts[0] == "lib" and parts[1] == "modules" and parts[2] != "modules.boot":
             state["module_kvers"].add(parts[2])
+        # Also record explicit kver stamp (`etc/headless-kver`) for zero-module boot images.
+        elif entry_path == "etc/headless-kver" and is_regular and 0 < filesize <= 256:
+            raw_kver = cpio_bytes[data_start:data_end]
+            if b"\x00" not in raw_kver:
+                try:
+                    kver_tok = raw_kver.decode("utf-8").strip()
+                except UnicodeDecodeError:
+                    kver_tok = ""
+                if kver_tok and ".." not in kver_tok and _KVER_TOKEN_RE.fullmatch(kver_tok):
+                    state["module_kvers"].add(kver_tok)
 
         # Record stock Android indicators.
         if entry_path == "init.rc":

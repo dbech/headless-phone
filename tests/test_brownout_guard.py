@@ -521,6 +521,116 @@ class TestTelemetryAndClassification(unittest.TestCase):
             assess = hbg.assess_power(tel, cfg)
             self.assertTrue(assess.is_weak_charger)
 
+    def test_qcom_battmgr_usb_pd_drp_pps_wls_and_enodata_typeerror(self) -> None:
+        cfg = hbg.GuardConfig()
+
+        # 1. SM8450 qcom-battmgr-bat + qcom-battmgr-usb (USB_PD_DRP / USB_PD_PPS)
+        for usb_supply_type in ("USB_PD_DRP", "USB_PD_PPS"):
+            with tempfile.TemporaryDirectory() as td:
+                sysfs = _write_sysfs(
+                    pathlib.Path(td),
+                    battery_name="qcom-battmgr-bat",
+                    battery={
+                        "type": "Battery",
+                        "present": "1",
+                        "capacity": "65",
+                        "status": "Charging",
+                        "current_now": "1200000",
+                        "voltage_now": "4100000",
+                        "temp": "300",
+                    },
+                    extra_ps={
+                        "qcom-battmgr-usb": {
+                            "type": usb_supply_type,
+                            "online": "1",
+                            "usb_type": "C [PD_PPS] PD_DRP",
+                            "input_current_limit": "3000000",
+                        },
+                        "qcom-battmgr-wls": {
+                            "type": "Wireless",
+                            "online": "0",
+                        },
+                    },
+                )
+                tel = hbg.read_power_telemetry(sysfs)
+                self.assertTrue(tel.battery_present)
+                self.assertEqual(tel.battery_supply, "qcom-battmgr-bat")
+                self.assertTrue(tel.usb_online)
+                self.assertTrue(tel.external_power_online)
+                self.assertEqual(tel.usb_supply, "qcom-battmgr-usb")
+                self.assertEqual(tel.usb_type, "PD_PPS")
+                self.assertEqual(tel.input_current_limit_ua, 3000000)
+                assess = hbg.assess_power(tel, cfg)
+                self.assertFalse(assess.is_draining)
+                self.assertTrue(assess.is_charging_or_stable)
+                self.assertFalse(assess.is_weak_charger)
+
+        # 2. Name-suffix fallback when charger `type` is missing/unreadable (-usb and -wls)
+        with tempfile.TemporaryDirectory() as td:
+            sysfs = _write_sysfs(
+                pathlib.Path(td),
+                battery_name="qcom-battmgr-bat",
+                battery={
+                    "type": "Battery",
+                    "present": "1",
+                    "capacity": "75",
+                    "status": "Not charging",
+                    "current_now": "0",
+                    "voltage_now": "4050000",
+                },
+                extra_ps={
+                    "qcom-battmgr-usb": {
+                        "online": "0",
+                    },
+                    "qcom-battmgr-wls": {
+                        "online": "1",
+                    },
+                },
+            )
+            tel = hbg.read_power_telemetry(sysfs)
+            self.assertFalse(tel.usb_online)
+            self.assertTrue(tel.external_power_online)
+            self.assertEqual(tel.usb_supply, "qcom-battmgr-usb")
+            assess = hbg.assess_power(tel, cfg)
+            self.assertTrue(assess.is_charging_or_stable)
+
+        # 3. Python 3.13 -ENODATA TypeError during sysfs read is caught cleanly without crashing
+        with tempfile.TemporaryDirectory() as td:
+            sysfs = _write_sysfs(
+                pathlib.Path(td),
+                battery_name="qcom-battmgr-bat",
+                battery={
+                    "type": "Battery",
+                    "present": "1",
+                    "capacity": "50",
+                    "status": "Discharging",
+                    "current_now": "-200000",
+                    "voltage_now": "3850000",
+                    "temp": "310",
+                },
+                extra_ps={
+                    "qcom-battmgr-usb": {
+                        "type": "USB_PD_DRP",
+                        "online": "0",
+                    },
+                },
+            )
+            bad_temp = sysfs / "class" / "power_supply" / "qcom-battmgr-bat" / "temp"
+            orig_read_bytes = pathlib.Path.read_bytes
+
+            def flaky_read_bytes(self_path: pathlib.Path) -> bytes:
+                if self_path == bad_temp:
+                    raise TypeError("simulated Python 3.13 -ENODATA")
+                return orig_read_bytes(self_path)
+
+            with mock.patch.object(pathlib.Path, "read_bytes", flaky_read_bytes):
+                tel = hbg.read_power_telemetry(sysfs)
+            self.assertTrue(tel.battery_present)
+            self.assertEqual(tel.capacity, 50)
+            self.assertEqual(tel.voltage_mv, 3850)
+            self.assertIsNone(tel.temp_decidegc)
+            self.assertTrue(any("qcom-battmgr-bat/temp" in err for err in tel.errors))
+
 
 class TestGuardStateMachine(unittest.TestCase):
     def test_sustained_low_soc_shed_only_active_units_and_hysteresis_recovery(self) -> None:

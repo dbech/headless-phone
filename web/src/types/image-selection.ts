@@ -203,8 +203,8 @@ export function imageSelectionProblem(
   const hasBoot =
     Boolean(local.bootBundleFile) ||
     (Boolean(local.bootImgFile) &&
-      Boolean(local.vendorBootImgFile) &&
-      Boolean(local.dtboImgFile) &&
+      (!device.hasVendorBoot || Boolean(local.vendorBootImgFile)) &&
+      (!device.hasDtbo || Boolean(local.dtboImgFile)) &&
       (!device.hasInitBoot || Boolean(local.initBootImgFile)));
   if (!hasBoot) return "Select a boot bundle or the complete set of boot images.";
   if (!selection.bootOnly) {

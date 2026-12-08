@@ -299,8 +299,8 @@ class TestTpuZmqBridge(unittest.TestCase):
             width=1280,
             height=720,
         )
-        self.assertIn('pixel_ultrawide: ""', rendered)
-        self.assertIn('pixel_telephoto: ""', rendered)
+        self.assertIn('"pixel_ultrawide": ""', rendered)
+        self.assertIn('"pixel_telephoto": ""', rendered)
         self.assertIn("rtsp://127.0.0.1:8554/pixel_ultrawide", rendered)
         self.assertIn("rtsp://127.0.0.1:8554/pixel_telephoto", rendered)
         self.assertEqual(cfg_mod.render_config_yml([]).count("cameras: {}"), 1)
@@ -540,7 +540,7 @@ class TestTpuZmqBridge(unittest.TestCase):
             # 7. Verify setup.sh's actual bash control flow aborts with rc=2 before any service stop and rejects multi-cam --camera
             if os.name == "posix":
                 block_start = setup_text.index('if [[ "${FORCE_CONFIG}" == "0" && -f "${CONFIG_PATH}" ]]; then\n')
-                block_end = setup_text.index("\nfor req in /usr/local/bin/tpu-ctl", block_start)
+                block_end = setup_text.index("\n# Verify required host tools", block_start)
                 reconcile_bash = setup_text[block_start:block_end]
                 stop_block_start = setup_text.index("else\n  systemctl disable --now frigate-camera.service")
                 self.assertLess(block_start, stop_block_start)
@@ -556,6 +556,7 @@ class TestTpuZmqBridge(unittest.TestCase):
                     f"SCRIPT_DIR={REPO_ROOT / 'examples' / 'frigate'}\n"
                     "FORCE_CONFIG=0\n"
                     "ENABLE_CAMERA=0\n"
+                    "RTSP_CAMERAS=()\n"
                     f"CONFIG_PATH={cfg_file}\n"
                     "systemctl() { touch " + str(marker_file) + "; }\n"
                     + reconcile_bash
@@ -574,6 +575,8 @@ class TestTpuZmqBridge(unittest.TestCase):
                 os.chmod(fake_id, 0o755)
                 env_fake = dict(os.environ)
                 env_fake["PATH"] = f"{fake_bin}:{env_fake.get('PATH', '')}"
+                env_fake["HEADLESS_FRIGATE_FORCE_GS101_TPU"] = "1"
+                env_fake["HEADLESS_FRIGATE_FORCE_GS101_CAMERA"] = "1"
                 r_single = subprocess.run(
                     ["bash", str(setup_path), "--camera", "rear,front"],
                     env=env_fake,
@@ -768,6 +771,8 @@ class TestTpuZmqBridge(unittest.TestCase):
             os.chmod(fake_id, 0o755)
             env_fake = dict(os.environ)
             env_fake["PATH"] = f"{fake_bin}:{env_fake.get('PATH', '')}"
+            env_fake["HEADLESS_FRIGATE_FORCE_GS101_TPU"] = "1"
+            env_fake["HEADLESS_FRIGATE_FORCE_GS101_CAMERA"] = "1"
 
             r_help = subprocess.run(["bash", str(setup_path), "--help"], capture_output=True, text=True)
             self.assertEqual(r_help.returncode, 0, r_help.stderr)
@@ -829,9 +834,12 @@ class TestTpuZmqBridge(unittest.TestCase):
 
             # Existing config.yml reconciliation + RENDER_ARGS plumbing harness
             reconcile_start = setup_text.index("# Validate or reconcile an existing config.yml")
-            reconcile_end = setup_text.index("\nfor req in /usr/local/bin/tpu-ctl", reconcile_start)
+            reconcile_end = setup_text.index("\n# Verify required host tools", reconcile_start)
             render_start = setup_text.index('if [[ "${FORCE_CONFIG}" == "1" || ! -f "${CONFIG_PATH}" ]]; then')
-            render_end = setup_text.index('echo "=== Preparing Tensor Edge TPU and camera runtimes ==="', render_start)
+            render_end = setup_text.index(
+                'if [[ "${DETECTOR}" == "tpu" || "${ENABLE_CAMERA}" == "1" ]]; then\n  echo "=== Preparing Tensor Edge TPU and camera runtimes ==="',
+                render_start,
+            )
 
             state_dir = pathlib.Path(td) / "state"
             (state_dir / "config").mkdir(parents=True)
@@ -1418,6 +1426,604 @@ class TestTpuZmqBridge(unittest.TestCase):
             finally:
                 br.close()
 
+    def test_non_gs101_detectors_rtsp_cameras_and_setup_capability_gating(self) -> None:
+        # 1. CPU detector rendering: built-in TFLite cpu1 with configurable num_threads, no ZMQ TPU detector
+        cpu_cfg = cfg_mod.render_config_yml(
+            [],
+            rtsp_cameras=[("front", "rtsp://user:pass@192.168.1.50:554/stream1")],
+            detector="cpu",
+            cpu_threads=6,
+        )
+        self.assertIn("detectors:\n  cpu1:\n    type: cpu\n    num_threads: 6\n", cpu_cfg)
+        self.assertIn("path: /cpu_model.tflite\n", cpu_cfg)
+        self.assertIn('  "front":\n', cpu_cfg)
+        self.assertIn('path: "rtsp://user:pass@192.168.1.50:554/stream1"\n', cpu_cfg)
+        self.assertNotIn("tensor_tpu", cpu_cfg)
+        self.assertNotIn("zmq_detector", cpu_cfg)
+
+        # 1b. YAML-ambiguous camera names (`true`, `True`, `yes`, `null`) and URLs with trailing
+        # colons or fragments must be quoted so PyYAML round-trips every camera and URL verbatim.
+        import yaml
+
+        ambig_ext = cfg_mod.render_config_yml(
+            [],
+            rtsp_cameras=[
+                ("true", "rtsp://cam1.example.invalid:554/s1"),
+                ("True", "rtsp://cam2.example.invalid:554/s2"),
+                ("yes", "rtsp://cam3.example.invalid/live:"),
+                ("null", "rtsp://cam4.example.invalid:554/s4#frag"),
+            ],
+            detector="cpu",
+        )
+        parsed_ext = yaml.safe_load(ambig_ext)
+        self.assertEqual(set(parsed_ext["cameras"].keys()), {"true", "True", "yes", "null"})
+        for k in parsed_ext["cameras"]:
+            self.assertIsInstance(k, str)
+        self.assertEqual(
+            parsed_ext["cameras"]["true"]["ffmpeg"]["inputs"][0]["path"],
+            "rtsp://cam1.example.invalid:554/s1",
+        )
+        self.assertEqual(
+            parsed_ext["cameras"]["True"]["ffmpeg"]["inputs"][0]["path"],
+            "rtsp://cam2.example.invalid:554/s2",
+        )
+        self.assertEqual(
+            parsed_ext["cameras"]["yes"]["ffmpeg"]["inputs"][0]["path"],
+            "rtsp://cam3.example.invalid/live:",
+        )
+        self.assertEqual(
+            parsed_ext["cameras"]["null"]["ffmpeg"]["inputs"][0]["path"],
+            "rtsp://cam4.example.invalid:554/s4#frag",
+        )
+
+        # CLI --rtsp-camera with trailing colon round-trips through PyYAML cleanly
+        colon_pairs = cfg_mod.resolve_rtsp_cameras(["yard=rtsp://camera.invalid/live:"])
+        colon_yml = cfg_mod.render_config_yml([], rtsp_cameras=colon_pairs, detector="cpu")
+        parsed_colon = yaml.safe_load(colon_yml)
+        self.assertEqual(
+            parsed_colon["cameras"]["yard"]["ffmpeg"]["inputs"][0]["path"],
+            "rtsp://camera.invalid/live:",
+        )
+
+        # DEL (U+007F) and YAML-forbidden control characters must be rejected in BOTH
+        # resolve_rtsp_cameras and render_config_yml.
+        for bad_url in (
+            "rtsp://camera.invalid/live\x7f",
+            "rtsp://camera.invalid/live\x00",
+            "rtsp://camera.invalid/live\x07",
+            "rtsp://camera.invalid/live\x85",
+            "rtsp://camera.invalid/live\x9f",
+        ):
+            with self.assertRaises(ValueError):
+                cfg_mod.resolve_rtsp_cameras([f"yard={bad_url}"])
+            with self.assertRaises(ValueError):
+                cfg_mod.render_config_yml([], rtsp_cameras=[("yard", bad_url)], detector="cpu")
+
+        # Control-character error MUST NOT echo camera credentials to stderr
+        r_ctrl_cred = subprocess.run(
+            [
+                sys.executable,
+                str(CFG_PATH),
+                "resolve-rtsp",
+                "--rtsp-camera",
+                "front=rtsp://demo:dummy-secret@camera/live\x7f",
+            ],
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(r_ctrl_cred.returncode, 0)
+        self.assertNotIn("dummy-secret", r_ctrl_cred.stderr)
+        self.assertNotIn("dummy-secret", r_ctrl_cred.stdout)
+
+        ambig_int = cfg_mod.render_config_yml(
+            [("true", "0.3"), ("True", "0.4")],
+            detector="tpu",
+        )
+        parsed_int = yaml.safe_load(ambig_int)
+        self.assertEqual(set(parsed_int["go2rtc"]["streams"].keys()), {"true", "True"})
+        self.assertEqual(set(parsed_int["cameras"].keys()), {"true", "True"})
+        for k in (*parsed_int["go2rtc"]["streams"].keys(), *parsed_int["cameras"].keys()):
+            self.assertIsInstance(k, str)
+
+        # 2. ONNX detector rendering: standard Frigate onnx detector block, no ZMQ TPU detector
+        onnx_cfg = cfg_mod.render_config_yml([], detector="onnx")
+        self.assertIn("detectors:\n  onnx:\n    type: onnx\n", onnx_cfg)
+        self.assertNotIn("tensor_tpu", onnx_cfg)
+        self.assertNotIn("zmq_detector", onnx_cfg)
+        self.assertNotIn("\nmodel:\n  path: /cpu_model.tflite\n", onnx_cfg)
+
+        # 3. CPU thread bounds & detector validation
+        for bad_threads in (0, -1, 33, True):
+            with self.assertRaises(ValueError):
+                cfg_mod.render_config_yml([], detector="cpu", cpu_threads=bad_threads)
+        with self.assertRaises(ValueError):
+            cfg_mod.render_config_yml([], detector="bogus")
+
+        # 4. External RTSP camera validation & CLI render
+        self.assertEqual(
+            cfg_mod.resolve_rtsp_cameras(
+                [
+                    "front=rtsp://192.168.1.50:554/stream1",
+                    "yard=rtsps://cam.lan:322/live",
+                ]
+            ),
+            [
+                ("front", "rtsp://192.168.1.50:554/stream1"),
+                ("yard", "rtsps://cam.lan:322/live"),
+            ],
+        )
+        for bad_rtsp in (
+            ["missing_equals"],
+            ["1bad=rtsp://cam/stream"],
+            ["front=http://cam/stream"],
+            ["front=rtsp:///missing-host"],
+            ["front=rtsp://cam/stream", "front=rtsp://cam2/stream"],
+        ):
+            with self.assertRaises(ValueError):
+                cfg_mod.resolve_rtsp_cameras(bad_rtsp)
+
+        with tempfile.TemporaryDirectory() as td:
+            out_cpu = pathlib.Path(td) / "cpu.yml"
+            r_cpu = subprocess.run(
+                [
+                    sys.executable,
+                    str(CFG_PATH),
+                    "render",
+                    "--detector",
+                    "cpu",
+                    "--cpu-threads",
+                    "8",
+                    "--rtsp-camera",
+                    "front=rtsp://192.168.1.50:554/stream1",
+                    "-o",
+                    str(out_cpu),
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r_cpu.returncode, 0, r_cpu.stderr)
+            cpu_text = out_cpu.read_text(encoding="utf-8")
+            self.assertIn("type: cpu\n    num_threads: 8\n", cpu_text)
+            self.assertIn("rtsp://192.168.1.50:554/stream1", cpu_text)
+            self.assertNotIn("zmq_detector", cpu_text)
+
+            out_onnx = pathlib.Path(td) / "onnx.yml"
+            r_onnx = subprocess.run(
+                [sys.executable, str(CFG_PATH), "render", "--detector", "onnx", "-o", str(out_onnx)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r_onnx.returncode, 0, r_onnx.stderr)
+            self.assertIn("detectors:\n  onnx:\n    type: onnx\n", out_onnx.read_text(encoding="utf-8"))
+
+            r_bad_threads = subprocess.run(
+                [sys.executable, str(CFG_PATH), "render", "--detector", "cpu", "--cpu-threads", "64", "-o", str(out_cpu)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r_bad_threads.returncode, 2)
+
+            if os.name == "posix":
+                setup_path = REPO_ROOT / "examples" / "frigate" / "setup.sh"
+                # Syntax check on setup.sh
+                r_syn = subprocess.run(["bash", "-n", str(setup_path)], capture_output=True, text=True)
+                self.assertEqual(r_syn.returncode, 0, r_syn.stderr)
+
+                setup_text = setup_path.read_text(encoding="utf-8")
+                self.assertIn("-c /dev/abrolhos && -x /usr/local/lib/headless-tpu/headless-tpu-worker", setup_text)
+                self.assertIn("-x /usr/local/lib/headless-camera/headless-camera-worker && -c /dev/video7", setup_text)
+
+                fake_bin = pathlib.Path(td) / "bin"
+                fake_bin.mkdir()
+                fake_id = fake_bin / "id"
+                fake_id.write_text("#!/bin/sh\necho 0\n", encoding="utf-8")
+                os.chmod(fake_id, 0o755)
+                env_pdx = dict(os.environ)
+                env_pdx["PATH"] = f"{fake_bin}:{env_pdx.get('PATH', '')}"
+                env_pdx["HEADLESS_FRIGATE_FORCE_GS101_TPU"] = "0"
+                env_pdx["HEADLESS_FRIGATE_FORCE_GS101_CAMERA"] = "0"
+
+                # Explicit --detector tpu without /dev/abrolhos fails early suggesting --detector cpu
+                r_tpu_err = subprocess.run(
+                    ["bash", str(setup_path), "--no-camera", "--detector", "tpu"],
+                    env=env_pdx,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(r_tpu_err.returncode, 2)
+                self.assertIn("--detector cpu", r_tpu_err.stderr)
+
+                # Explicit --cameras on non-GS101 fails early pointing to --no-camera + external RTSP
+                r_cam_err = subprocess.run(
+                    ["bash", str(setup_path), "--cameras", "wide"],
+                    env=env_pdx,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(r_cam_err.returncode, 2)
+                self.assertIn("--no-camera", r_cam_err.stderr)
+
+                # Omitting both --cameras and --no-camera on non-GS101 auto-enables --no-camera + cpu detector
+                preflight_end = setup_text.index("# Verify required host tools")
+                auto_pf = pathlib.Path(td) / "auto_pf.sh"
+                auto_pf.write_text(
+                    setup_text[:preflight_end]
+                    .replace('SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"', f'SCRIPT_DIR="{REPO_ROOT / "examples" / "frigate"}"')
+                    .replace('STATE_DIR="/var/lib/headless-frigate"', f'STATE_DIR="{pathlib.Path(td) / "state_auto"}"')
+                    + '\necho "AUTO_OK det=${DETECTOR} threads=${CPU_THREADS} cam=${ENABLE_CAMERA}"\n',
+                    encoding="utf-8",
+                )
+                os.chmod(auto_pf, 0o755)
+                r_auto = subprocess.run(["bash", str(auto_pf)], env=env_pdx, capture_output=True, text=True)
+                self.assertEqual(r_auto.returncode, 0, r_auto.stderr)
+                self.assertIn("No Tensor Edge TPU detected; using multi-core CPU detector (4 threads)", r_auto.stdout)
+                self.assertIn("automatically enabling --no-camera mode", r_auto.stdout)
+                self.assertIn("AUTO_OK det=cpu threads=4 cam=0", r_auto.stdout)
+
+                # End-to-end non-GS101 setup.sh execution without tpu-ctl/camera-ctl/mfc-encode or apt-get
+                state_dir = pathlib.Path(td) / "pdx_state"
+                install_lib = pathlib.Path(td) / "pdx_lib"
+                run_dir = pathlib.Path(td) / "pdx_run"
+                systemd_dir = pathlib.Path(td) / "pdx_systemd"
+                systemd_dir.mkdir()
+                svc_log = pathlib.Path(td) / "pdx_systemctl.log"
+                apt_marker = pathlib.Path(td) / "apt_called"
+                for name, body in (
+                    ("docker", "#!/bin/sh\nexit 0\n"),
+                    ("systemctl", f'#!/bin/sh\necho "$@" >> "{svc_log}"\nexit 0\n'),
+                    ("apt-get", f'#!/bin/sh\ntouch "{apt_marker}"\nexit 99\n'),
+                    ("ip", "#!/bin/sh\necho '1.1.1.1 src 192.168.1.99'\n"),
+                ):
+                    p = fake_bin / name
+                    p.write_text(body, encoding="utf-8")
+                    os.chmod(p, 0o755)
+
+                pdx_setup = pathlib.Path(td) / "pdx_setup.sh"
+                pdx_setup.write_text(
+                    setup_text
+                    .replace('SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"', f'SCRIPT_DIR="{REPO_ROOT / "examples" / "frigate"}"')
+                    .replace('INSTALL_LIB="/usr/local/lib/headless-frigate"', f'INSTALL_LIB="{install_lib}"')
+                    .replace('STATE_DIR="/var/lib/headless-frigate"', f'STATE_DIR="{state_dir}"')
+                    .replace("/run/headless-frigate", str(run_dir))
+                    .replace("/etc/systemd/system", str(systemd_dir)),
+                    encoding="utf-8",
+                )
+                os.chmod(pdx_setup, 0o755)
+                r_pdx = subprocess.run(
+                    [
+                        "bash",
+                        str(pdx_setup),
+                        "--no-camera",
+                        "--cpu-threads",
+                        "6",
+                        "--rtsp-camera",
+                        "front=rtsp://192.168.1.50:554/stream1",
+                    ],
+                    env=env_pdx,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(r_pdx.returncode, 0, r_pdx.stderr)
+                self.assertFalse(apt_marker.exists(), "apt-get should not run for CPU + --no-camera mode")
+                self.assertTrue(run_dir.is_dir())
+                rendered_pdx = (state_dir / "config" / "config.yml").read_text(encoding="utf-8")
+                self.assertIn("detectors:\n  cpu1:\n    type: cpu\n    num_threads: 6\n", rendered_pdx)
+                self.assertIn("rtsp://192.168.1.50:554/stream1", rendered_pdx)
+                self.assertNotIn("tensor_tpu", rendered_pdx)
+                self.assertNotIn("zmq_detector", rendered_pdx)
+                svc_actions = svc_log.read_text(encoding="utf-8")
+                self.assertIn("disable --now frigate-tpu.service", svc_actions)
+                self.assertIn("disable --now frigate-camera.service", svc_actions)
+                self.assertNotIn("enable frigate-tpu.service", svc_actions)
+                self.assertNotIn("enable frigate-camera.service", svc_actions)
+
+    def test_detector_conflict_guard_onnx_model_gate_permissions_and_rtsp_redaction(self) -> None:
+        # 1. URL credential redaction across helper, Python API errors, and CLI output/errors
+        self.assertEqual(
+            cfg_mod._redact_rtsp_url("rtsp://admin:SuperSecret123@192.168.1.50:554/stream1"),
+            "rtsp://***:***@192.168.1.50:554/stream1",
+        )
+        self.assertEqual(
+            cfg_mod._redact_rtsp_url("rtsps://admin:p@ss:word@192.168.1.50:322/live"),
+            "rtsps://***:***@192.168.1.50:322/live",
+        )
+        self.assertEqual(
+            cfg_mod._redact_rtsp_url("rtsp://admin@192.168.1.50:554/stream1"),
+            "rtsp://***@192.168.1.50:554/stream1",
+        )
+        self.assertEqual(
+            cfg_mod._redact_rtsp_url("rtsp://192.168.1.50:554/path@keep"),
+            "rtsp://192.168.1.50:554/path@keep",
+        )
+        secret = "SuperSecret123"
+        for bad_entry in (
+            f"rtsp://admin:{secret}@192.168.1.50:554/stream1",
+            f"front=http://admin:{secret}@192.168.1.50:554/stream1",
+            f"front=rtsp://admin:{secret}@192.168.1.50:554/bad path",
+            f"front=rtsp://admin:{secret}@192.168.1.50:99999/stream1",
+            f'front=rtsp://admin:{secret}@"bad"/stream1',
+        ):
+            with self.assertRaises(ValueError) as ctx:
+                cfg_mod.resolve_rtsp_cameras([bad_entry])
+            self.assertNotIn(secret, str(ctx.exception))
+            self.assertIn("***:***", str(ctx.exception))
+        with self.assertRaises(ValueError) as ctx_ren:
+            cfg_mod.render_config_yml([], rtsp_cameras=[("front", f"rtsp://admin:{secret}@bad host/s")])
+        self.assertNotIn(secret, str(ctx_ren.exception))
+        self.assertIn("***:***", str(ctx_ren.exception))
+
+        r_rtsp_cli = subprocess.run(
+            [sys.executable, str(CFG_PATH), "resolve-rtsp", "--rtsp-camera", f"front=rtsp://admin:{secret}@192.168.1.50:554/s"],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(r_rtsp_cli.returncode, 0, r_rtsp_cli.stderr)
+        self.assertNotIn(secret, r_rtsp_cli.stdout)
+        self.assertIn("rtsp://***:***@192.168.1.50:554/s", r_rtsp_cli.stdout)
+
+        # 2. inspect_config_detector & config_has_active_model_path
+        with tempfile.TemporaryDirectory() as td:
+            cfg = pathlib.Path(td) / "config.yml"
+            for content, expected_det in (
+                (cfg_mod.render_config_yml([("pixel_wide", "0.2")], detector="tpu"), "tpu"),
+                (cfg_mod.render_config_yml([], detector="cpu"), "cpu"),
+                (cfg_mod.render_config_yml([], detector="onnx"), "onnx"),
+                ("detectors:\n  custom_zmq:\n    type: zmq\n", "tpu"),
+                ("detectors:\n  tensor_tpu:\n    endpoint: ipc:///run/headless-frigate/zmq_detector\n", "tpu"),
+                ("detectors:\n  cpu1:\n    type: cpu\n  tensor_tpu:\n    type: zmq\n", "tpu"),
+                ("detectors:\n  coral:\n    type: edgetpu\n", "unknown"),
+                ("cameras: {}\n", "unknown"),
+            ):
+                cfg.write_text(content, encoding="utf-8")
+                self.assertEqual(cfg_mod.inspect_config_detector(cfg), expected_det)
+                r_det = subprocess.run(
+                    [sys.executable, str(CFG_PATH), "inspect-detector", str(cfg)],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(r_det.returncode, 0, r_det.stderr)
+                self.assertEqual(r_det.stdout.strip(), expected_det)
+
+            cfg.write_text("detectors: {tensor_tpu: {type: zmq}}\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                cfg_mod.inspect_config_detector(cfg)
+
+            # ONNX render with explicit --onnx-model-path emits complete active model: block
+            onnx_active = cfg_mod.render_config_yml(
+                [],
+                detector="onnx",
+                onnx_model_path="/config/model_cache/yolov9-t-320.onnx",
+                onnx_model_type="yolo-generic",
+                onnx_width=640,
+                onnx_height=640,
+            )
+            self.assertIn(
+                "model:\n"
+                "  path: /config/model_cache/yolov9-t-320.onnx\n"
+                "  model_type: yolo-generic\n"
+                "  width: 640\n"
+                "  height: 640\n"
+                "  input_tensor: nchw\n"
+                "  input_pixel_format: rgb\n"
+                "  input_dtype: float\n"
+                "  labelmap_path: /labelmap.txt\n",
+                onnx_active,
+            )
+            cfg.write_text(onnx_active, encoding="utf-8")
+            self.assertTrue(cfg_mod.config_has_active_model_path(cfg))
+            self.assertEqual(
+                subprocess.run([sys.executable, str(CFG_PATH), "has-model-path", str(cfg)], capture_output=True).returncode,
+                0,
+            )
+
+            # ONNX render without --onnx-model-path emits commented template (with input_dtype: float) -> has-model-path returns 1
+            onnx_tpl = cfg_mod.render_config_yml([], detector="onnx")
+            self.assertIn("#   input_dtype: float\n", onnx_tpl)
+            cfg.write_text(onnx_tpl, encoding="utf-8")
+            self.assertFalse(cfg_mod.config_has_active_model_path(cfg))
+            self.assertEqual(
+                subprocess.run([sys.executable, str(CFG_PATH), "has-model-path", str(cfg)], capture_output=True).returncode,
+                1,
+            )
+
+            with self.assertRaises(ValueError):
+                cfg_mod.render_config_yml([], detector="cpu", onnx_model_path="/config/model_cache/m.onnx")
+
+            # 3. End-to-end setup.sh checks: detector conflict fail-closed, ONNX template stop, 0700/0600 perms
+            if os.name == "posix":
+                setup_path = REPO_ROOT / "examples" / "frigate" / "setup.sh"
+                setup_text = setup_path.read_text(encoding="utf-8")
+
+                fake_bin = pathlib.Path(td) / "bin"
+                fake_bin.mkdir()
+                svc_log = pathlib.Path(td) / "systemctl.log"
+                docker_log = pathlib.Path(td) / "docker.log"
+                for name, body in (
+                    ("id", "#!/bin/sh\necho 0\n"),
+                    ("docker", f'#!/bin/sh\necho "$@" >> "{docker_log}"\nexit 0\n'),
+                    ("systemctl", f'#!/bin/sh\necho "$@" >> "{svc_log}"\nexit 0\n'),
+                    ("apt-get", "#!/bin/sh\nexit 99\n"),
+                    ("ip", "#!/bin/sh\necho '1.1.1.1 src 192.168.1.99'\n"),
+                ):
+                    p = fake_bin / name
+                    p.write_text(body, encoding="utf-8")
+                    os.chmod(p, 0o755)
+
+                state_dir = pathlib.Path(td) / "frigate_state"
+                install_lib = pathlib.Path(td) / "frigate_lib"
+                run_dir = pathlib.Path(td) / "frigate_run"
+                systemd_dir = pathlib.Path(td) / "frigate_systemd"
+                systemd_dir.mkdir()
+
+                harness_setup = pathlib.Path(td) / "harness_setup.sh"
+                harness_setup.write_text(
+                    setup_text
+                    .replace('SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"', f'SCRIPT_DIR="{REPO_ROOT / "examples" / "frigate"}"')
+                    .replace('INSTALL_LIB="/usr/local/lib/headless-frigate"', f'INSTALL_LIB="{install_lib}"')
+                    .replace('STATE_DIR="/var/lib/headless-frigate"', f'STATE_DIR="{state_dir}"')
+                    .replace("/run/headless-frigate", str(run_dir))
+                    .replace("/etc/systemd/system", str(systemd_dir)),
+                    encoding="utf-8",
+                )
+                os.chmod(harness_setup, 0o755)
+
+                env_non_gs101 = dict(os.environ)
+                env_non_gs101["PATH"] = f"{fake_bin}:{env_non_gs101.get('PATH', '')}"
+                env_non_gs101["HEADLESS_FRIGATE_FORCE_GS101_TPU"] = "0"
+                env_non_gs101["HEADLESS_FRIGATE_FORCE_GS101_CAMERA"] = "0"
+
+                # 3a. Retained TPU config.yml + lost /dev/abrolhos (auto -> cpu) WITHOUT --force-config MUST fail closed BEFORE any service/docker mutation!
+                (state_dir / "config").mkdir(parents=True)
+                os.chmod(state_dir / "config", 0o755)
+                cfg_path = state_dir / "config" / "config.yml"
+                tpu_yaml = cfg_mod.render_config_yml([], detector="tpu")
+                cfg_path.write_text(tpu_yaml, encoding="utf-8")
+                os.chmod(cfg_path, 0o644)
+
+                r_tpu_auto_conflict = subprocess.run(
+                    ["bash", str(harness_setup), "--no-camera"],
+                    env=env_non_gs101,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(r_tpu_auto_conflict.returncode, 2, r_tpu_auto_conflict.stderr)
+                self.assertIn("detector 'tpu'", r_tpu_auto_conflict.stderr)
+                self.assertIn("--force-config", r_tpu_auto_conflict.stderr)
+                self.assertFalse(svc_log.exists(), "systemctl must NOT run on detector mismatch")
+                self.assertFalse(docker_log.exists(), "docker must NOT run on detector mismatch")
+                self.assertEqual(cfg_path.read_text(encoding="utf-8"), tpu_yaml)
+
+                # 3b. Retained TPU config.yml + explicit --detector cpu WITHOUT --force-config MUST fail closed!
+                r_tpu_exp_conflict = subprocess.run(
+                    ["bash", str(harness_setup), "--no-camera", "--detector", "cpu"],
+                    env=env_non_gs101,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(r_tpu_exp_conflict.returncode, 2)
+                self.assertIn("--force-config", r_tpu_exp_conflict.stderr)
+                self.assertFalse(svc_log.exists())
+                self.assertFalse(docker_log.exists())
+
+                # 3c. Rewriting with --detector cpu --force-config succeeds, tightens dir to 0700 and config.yml to 0600!
+                r_cpu_force = subprocess.run(
+                    [
+                        "bash",
+                        str(harness_setup),
+                        "--no-camera",
+                        "--detector",
+                        "cpu",
+                        "--rtsp-camera",
+                        f"front=rtsp://admin:{secret}@192.168.1.50:554/stream1",
+                        "--force-config",
+                    ],
+                    env=env_non_gs101,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(r_cpu_force.returncode, 0, r_cpu_force.stderr)
+                self.assertEqual(os.stat(state_dir / "config").st_mode & 0o777, 0o700)
+                self.assertEqual(os.stat(cfg_path).st_mode & 0o777, 0o600)
+                self.assertEqual(list((state_dir / "config").glob(".config.yml.*")), [])
+                self.assertIn("compose", docker_log.read_text(encoding="utf-8"))
+
+                # 3d. Retained CPU config.yml + explicit --detector onnx WITHOUT --force-config MUST fail closed!
+                svc_log.unlink(missing_ok=True)
+                docker_log.unlink(missing_ok=True)
+                r_cpu_vs_onnx = subprocess.run(
+                    ["bash", str(harness_setup), "--no-camera", "--detector", "onnx"],
+                    env=env_non_gs101,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(r_cpu_vs_onnx.returncode, 2)
+                self.assertIn("--force-config", r_cpu_vs_onnx.stderr)
+                self.assertFalse(svc_log.exists())
+                self.assertFalse(docker_log.exists())
+
+                # 3e. Retained CPU config.yml re-run with matching --detector cpu tightens pre-existing 0644 -> 0600!
+                os.chmod(cfg_path, 0o644)
+                r_cpu_keep = subprocess.run(
+                    ["bash", str(harness_setup), "--no-camera", "--detector", "cpu"],
+                    env=env_non_gs101,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(r_cpu_keep.returncode, 0, r_cpu_keep.stderr)
+                self.assertEqual(os.stat(cfg_path).st_mode & 0o777, 0o600)
+
+                # 3f. --detector onnx WITHOUT --onnx-model-path renders template config.yml and SKIPS `docker compose up -d`!
+                svc_log.unlink(missing_ok=True)
+                docker_log.unlink(missing_ok=True)
+                r_onnx_tpl = subprocess.run(
+                    ["bash", str(harness_setup), "--no-camera", "--detector", "onnx", "--force-config"],
+                    env=env_non_gs101,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(r_onnx_tpl.returncode, 0, r_onnx_tpl.stderr)
+                self.assertIn("Skipping Frigate NVR container start", r_onnx_tpl.stdout)
+                self.assertIn("--onnx-model-path", r_onnx_tpl.stdout)
+                self.assertNotIn("up -d", docker_log.read_text(encoding="utf-8") if docker_log.exists() else "")
+                self.assertEqual(os.stat(cfg_path).st_mode & 0o777, 0o600)
+
+                # 3g. --detector onnx WITH --onnx-model-path emits active model: block AND starts Frigate!
+                docker_log.unlink(missing_ok=True)
+                r_onnx_active = subprocess.run(
+                    [
+                        "bash",
+                        str(harness_setup),
+                        "--no-camera",
+                        "--detector",
+                        "onnx",
+                        "--onnx-model-path",
+                        "/config/model_cache/yolov9-t-320.onnx",
+                        "--onnx-width",
+                        "640",
+                        "--onnx-height",
+                        "640",
+                        "--force-config",
+                    ],
+                    env=env_non_gs101,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(r_onnx_active.returncode, 0, r_onnx_active.stderr)
+                self.assertIn("up -d", docker_log.read_text(encoding="utf-8"))
+                onnx_text = cfg_path.read_text(encoding="utf-8")
+                self.assertIn("path: /config/model_cache/yolov9-t-320.onnx\n", onnx_text)
+                self.assertIn("width: 640\n", onnx_text)
+
+                # 3h. Re-running --detector onnx without --onnx-model-path when retained config.yml ALREADY has active model.path starts Frigate!
+                docker_log.unlink(missing_ok=True)
+                r_onnx_retained = subprocess.run(
+                    ["bash", str(harness_setup), "--no-camera", "--detector", "onnx"],
+                    env=env_non_gs101,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(r_onnx_retained.returncode, 0, r_onnx_retained.stderr)
+                self.assertIn("up -d", docker_log.read_text(encoding="utf-8"))
+
+                # 3i. Passing --onnx-model-path with --detector cpu fails early with rc=2!
+                r_onnx_wrong_det = subprocess.run(
+                    [
+                        "bash",
+                        str(harness_setup),
+                        "--no-camera",
+                        "--detector",
+                        "cpu",
+                        "--onnx-model-path",
+                        "/config/model_cache/m.onnx",
+                        "--force-config",
+                    ],
+                    env=env_non_gs101,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(r_onnx_wrong_det.returncode, 2)
+                self.assertIn("--detector onnx", r_onnx_wrong_det.stderr)
+
 
 class TestCameraMfcPublisher(unittest.TestCase):
     def test_parse_rtsp_host_port(self) -> None:
@@ -1769,6 +2375,8 @@ class TestCameraMfcPublisher(unittest.TestCase):
                 os.chmod(fake_id, 0o755)
                 env_fake = dict(os.environ)
                 env_fake["PATH"] = f"{fake_bin}:{env_fake.get('PATH', '')}"
+                env_fake["HEADLESS_FRIGATE_FORCE_GS101_TPU"] = "1"
+                env_fake["HEADLESS_FRIGATE_FORCE_GS101_CAMERA"] = "1"
 
                 # Out-of-range octal traps (0700 -> 700 > 500, 030 -> 30 > 24), overflow, and sub-1e-6 focus must be rejected
                 for bad_args in (
@@ -2084,7 +2692,9 @@ class TestCameraMfcPublisher(unittest.TestCase):
                 )
                 os.chmod(fake_systemctl, 0o755)
 
-                busy_end = setup_text.index('echo "=== Installing host Python/FFmpeg dependencies ==="')
+                busy_end = setup_text.index(
+                    'if [[ "${DETECTOR}" == "tpu" || "${ENABLE_CAMERA}" == "1" ]]; then\n  echo "=== Installing host Python/FFmpeg dependencies ==="'
+                )
                 busy_tpl = (
                     setup_text[:busy_end]
                     .replace('SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"', f'SCRIPT_DIR="{REPO_ROOT / "examples" / "frigate"}"')

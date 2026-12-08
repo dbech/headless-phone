@@ -1,0 +1,225 @@
+#!/usr/bin/env python3
+"""Unit tests for portable hw-status probes (Sony Xperia 1 IV pdx223 / SM8450 & GS101)."""
+
+from __future__ import annotations
+
+import importlib.machinery
+import importlib.util
+import pathlib
+import tempfile
+import unittest
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
+HW_STATUS_PATH = REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / "bin" / "hw-status"
+
+
+def _load(name: str, path: pathlib.Path):
+    loader = importlib.machinery.SourceFileLoader(name, str(path))
+    spec = importlib.util.spec_from_file_location(name, path, loader=loader)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+hw_status = _load("headless_hw_status_portable", HW_STATUS_PATH)
+
+
+class TestHwStatusPortable(unittest.TestCase):
+    def test_pdx223_full_sm8450_portable_subsystems(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td) / "pdx223"
+            (root / "etc" / "headless-phone").mkdir(parents=True)
+            (root / "etc" / "headless-phone" / "device.conf").write_text(
+                'DEVICE_CODENAME="pdx223"\n'
+                'DEVICE_NAME="Sony Xperia 1 IV"\n'
+                'DEVICE_SOC="sm8450"\n'
+                'KERNEL_BACKEND="mainline"\n',
+                encoding="utf-8",
+            )
+
+            # Base devices
+            (root / "dev" / "dri").mkdir(parents=True)
+            (root / "dev" / "kvm").write_text("")
+            (root / "dev" / "hwrng").write_text("")
+            (root / "dev" / "dri" / "renderD128").write_text("")
+            (root / "dev" / "fastrpc-adsp").write_text("")
+            (root / "dev" / "fastrpc-cdsp").write_text("")
+
+            (root / "sys" / "class" / "net" / "wlan0").mkdir(parents=True)
+            (root / "sys" / "class" / "bluetooth" / "hci0").mkdir(parents=True)
+            (root / "sys" / "class" / "udc" / "a600000.usb").mkdir(parents=True)
+            (root / "sys" / "class" / "typec" / "port0").mkdir(parents=True)
+
+            v0 = root / "sys" / "class" / "video4linux" / "video32"
+            v0.mkdir(parents=True)
+            (v0 / "name").write_text("qcom-iris-decoder\n")
+
+            (root / "proc" / "asound").mkdir(parents=True)
+            (root / "proc" / "asound" / "cards").write_text(
+                " 0 [SonyXperia1IV  ]: sm8450 - Sony-Xperia-1-IV\n",
+                encoding="utf-8",
+            )
+
+            # Battery + Wireless power_supply
+            bat = root / "sys" / "class" / "power_supply" / "qcom-battmgr-bat"
+            bat.mkdir(parents=True)
+            (bat / "type").write_text("Battery\n")
+            (bat / "capacity").write_text("74\n")
+            (bat / "status").write_text("Discharging\n")
+
+            wls = root / "sys" / "class" / "power_supply" / "qcom-battmgr-wls"
+            wls.mkdir(parents=True)
+            (wls / "type").write_text("Wireless\n")
+            (wls / "online").write_text("0\n")
+
+            # Multiple physical button input devices (event0, event1, event2)
+            for ev_name, label in (
+                ("event0", "pmic_pwrkey"),
+                ("event1", "pmic_resin"),
+                ("event2", "gpio-keys"),
+                ("event3", "sec_touchscreen"),
+            ):
+                d = root / "sys" / "class" / "input" / ev_name / "device"
+                d.mkdir(parents=True)
+                (d / "name").write_text(f"{label}\n")
+
+            # NFC (nxp-nci_i2c at /sys/class/nfc/nfc0)
+            nfc_i2c = root / "sys" / "devices" / "4-0028"
+            nfc_drv = root / "sys" / "bus" / "i2c" / "drivers" / "nxp-nci_i2c"
+            nfc_i2c.mkdir(parents=True)
+            nfc_drv.mkdir(parents=True)
+            (nfc_i2c / "driver").symlink_to(nfc_drv)
+            nfc0 = root / "sys" / "class" / "nfc" / "nfc0"
+            nfc0.mkdir(parents=True)
+            (nfc0 / "device").symlink_to(nfc_i2c)
+
+            # Flash torch + multicolor RGB status LEDs
+            wf = root / "sys" / "class" / "leds" / "white:flash"
+            wf.mkdir(parents=True)
+            (wf / "brightness").write_text("0\n")
+            rgb = root / "sys" / "class" / "leds" / "rgb:status"
+            rgb.mkdir(parents=True)
+            (rgb / "brightness").write_text("0\n")
+            (rgb / "multi_intensity").write_text("0 0 0\n")
+
+            # microSD SDHCI host
+            mmc0 = root / "sys" / "class" / "mmc_host" / "mmc0"
+            mmc0.mkdir(parents=True)
+
+            # Remoteproc DSPs (adsp/cdsp/slpi running, mpss offline)
+            for idx, (rname, rstate) in enumerate(
+                [("adsp", "running"), ("cdsp", "running"), ("slpi", "running"), ("mpss", "offline")]
+            ):
+                rp = root / "sys" / "class" / "remoteproc" / f"remoteproc{idx}"
+                rp.mkdir(parents=True)
+                (rp / "name").write_text(f"{rname}\n")
+                (rp / "state").write_text(f"{rstate}\n")
+
+            rep = hw_status.collect_hardware_status(root)
+            self.assertEqual(rep["device"]["codename"], "pdx223")
+            self.assertEqual(rep["device"]["soc"], "sm8450")
+            self.assertEqual(rep["total_count"], 17)
+
+            subs = rep["subsystems"]
+            self.assertTrue(subs["nfc"]["ready"])
+            self.assertIn("nfc0", subs["nfc"]["detail"])
+            self.assertIn("nxp-nci_i2c", subs["nfc"]["detail"])
+
+            self.assertTrue(subs["torch_leds"]["ready"])
+            self.assertIn("white:flash", subs["torch_leds"]["detail"])
+            self.assertIn("rgb:status", subs["torch_leds"]["detail"])
+
+            self.assertTrue(subs["microsd"]["ready"])
+            self.assertIn("mmc0", subs["microsd"]["detail"])
+
+            self.assertTrue(subs["remoteproc_dsp"]["ready"])
+            self.assertIn("adsp=running", subs["remoteproc_dsp"]["detail"])
+            self.assertIn("cdsp=running", subs["remoteproc_dsp"]["detail"])
+            self.assertIn("mpss=offline", subs["remoteproc_dsp"]["detail"])
+            self.assertIn("2 fastrpc", subs["remoteproc_dsp"]["detail"])
+
+            self.assertTrue(subs["wireless_power"]["ready"])
+            self.assertIn("qcom-battmgr-wls", subs["wireless_power"]["detail"])
+            self.assertIn("idle", subs["wireless_power"]["detail"])
+
+            self.assertTrue(subs["buttons"]["ready"])
+            self.assertIn("pmic_pwrkey (/dev/input/event0)", subs["buttons"]["detail"])
+            self.assertIn("pmic_resin (/dev/input/event1)", subs["buttons"]["detail"])
+            self.assertIn("gpio-keys (/dev/input/event2)", subs["buttons"]["detail"])
+            self.assertNotIn("sec_touchscreen", subs["buttons"]["detail"])
+
+            # Card inserted under mmc0 and wireless online=1 update details cleanly
+            (mmc0 / "mmc0:aaaa").mkdir()
+            (wls / "online").write_text("1\n")
+            rep2 = hw_status.collect_hardware_status(root)
+            self.assertIn("card present", rep2["subsystems"]["microsd"]["detail"])
+            self.assertIn("online", rep2["subsystems"]["wireless_power"]["detail"])
+
+    def test_remoteproc_offline_without_fastrpc_marks_not_ready_and_gs101_unchanged(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            # All remoteproc offline + no fastrpc -> remoteproc_dsp present with ready=False
+            root = pathlib.Path(td) / "offline_dsp"
+            (root / "etc" / "headless-phone").mkdir(parents=True)
+            (root / "etc" / "headless-phone" / "device.conf").write_text(
+                "DEVICE_CODENAME=pdx223\nDEVICE_SOC=sm8450\n",
+                encoding="utf-8",
+            )
+            rp0 = root / "sys" / "class" / "remoteproc" / "remoteproc0"
+            rp0.mkdir(parents=True)
+            (rp0 / "name").write_text("adsp\n")
+            (rp0 / "state").write_text("offline\n")
+
+            rep = hw_status.collect_hardware_status(root)
+            self.assertIn("remoteproc_dsp", rep["subsystems"])
+            self.assertFalse(rep["subsystems"]["remoteproc_dsp"]["ready"])
+            self.assertEqual(rep["subsystems"]["remoteproc_dsp"]["detail"], "adsp=offline")
+
+            # GS101 matrix remains exact 22 subsystems without 'device' key
+            gs_root = pathlib.Path(td) / "gs101"
+            (gs_root / "dev").mkdir(parents=True)
+            gs_rep = hw_status.collect_hardware_status(gs_root)
+            self.assertEqual(set(gs_rep.keys()), {"ready_count", "total_count", "subsystems"})
+            self.assertEqual(gs_rep["total_count"], 22)
+
+    def test_microsd_excludes_non_removable_emmc_and_sdio_hosts(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td) / "mixed_mmc"
+            (root / "etc" / "headless-phone").mkdir(parents=True)
+            (root / "etc" / "headless-phone" / "device.conf").write_text(
+                "DEVICE_CODENAME=pdx223\nDEVICE_SOC=sm8450\n",
+                encoding="utf-8",
+            )
+            mmc_base = root / "sys" / "class" / "mmc_host"
+
+            # mmc0: non-removable eMMC via DT of_node/non-removable
+            (mmc_base / "mmc0" / "device" / "of_node").mkdir(parents=True)
+            (mmc_base / "mmc0" / "device" / "of_node" / "non-removable").write_bytes(b"")
+
+            # mmc1: SDIO Wi-Fi card
+            (mmc_base / "mmc1" / "mmc1:0001").mkdir(parents=True)
+            (mmc_base / "mmc1" / "mmc1:0001" / "type").write_text("SDIO\n", encoding="utf-8")
+
+            # mmc2: eMMC identified by card type == MMC
+            (mmc_base / "mmc2" / "mmc2:0001").mkdir(parents=True)
+            (mmc_base / "mmc2" / "mmc2:0001" / "type").write_text("MMC\n", encoding="utf-8")
+
+            # With only non-removable / SDIO / eMMC hosts, microsd must NOT appear
+            rep_no_sd = hw_status.collect_hardware_status(root)
+            self.assertNotIn("microsd", rep_no_sd["subsystems"])
+
+            # Add removable microSD SDHCI host (e.g. pdx223 8804000.mmc)
+            (mmc_base / "mmc3" / "device" / "of_node").mkdir(parents=True)
+            rep_empty_sd = hw_status.collect_hardware_status(root)
+            self.assertIn("microsd", rep_empty_sd["subsystems"])
+            self.assertEqual(rep_empty_sd["subsystems"]["microsd"]["detail"], "mmc3 (SDHCI)")
+
+            # Insert an SD card into mmc3
+            (mmc_base / "mmc3" / "mmc3:aaaa").mkdir(parents=True)
+            (mmc_base / "mmc3" / "mmc3:aaaa" / "type").write_text("SD\n", encoding="utf-8")
+            rep_sd_card = hw_status.collect_hardware_status(root)
+            self.assertEqual(rep_sd_card["subsystems"]["microsd"]["detail"], "mmc3 (card present)")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1314,6 +1314,14 @@ class TestSafetyGuardrail(unittest.TestCase):
             ["flash", "vbmeta_b", "vbmeta.img"],
             ["flash", "devinfo", "devinfo.img"],
             ["flash", "misc", "misc.img"],
+            ["flash", "ta", "ta.img"],
+            ["flash", "TA", "ta.img"],
+            ["flash", "ltabel", "ltabel.img"],
+            ["flash", "LTALabel", "ltalabel.img"],
+            ["flash", "modemst1", "modemst1.img"],
+            ["flash", "modemst2", "modemst2.img"],
+            ["flash", "fsg", "fsg.img"],
+            ["flash", "fsc", "fsc.img"],
             ["-w", "update", "image.zip"],
             ["update", "android-info.zip"],
             ["oem", "uart", "disable"],
@@ -1334,6 +1342,138 @@ class TestSafetyGuardrail(unittest.TestCase):
             with self.subTest(bad_args=bad_args):
                 with self.assertRaises(ValueError):
                     ufw.assert_safe_fastboot_args(bad_args)
+
+        for qcom_part in ("ta", "ltabel", "ltalabel", "modemst1", "modemst2", "fsg", "fsc"):
+            self.assertIn(qcom_part, ufw.FORBIDDEN_PARTITIONS)
+
+    def test_rejects_non_pixel_mainline_device_profiles_fast(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            empty_dir = pathlib.Path(td) / "empty-fw"
+            empty_dir.mkdir()
+            for dev in ("pdx223", "XQ-CT72", "xq-ct54"):
+                with self.subTest(device=dev):
+                    with mock.patch.object(ufw.subprocess, "run") as mock_run:
+                        with self.assertRaises(SystemExit) as ctx:
+                            ufw.main(["--firmware-dir", str(empty_dir), "--device", dev, "--dry-run"])
+                    msg = str(ctx.exception)
+                    self.assertIn("pdx223", msg)
+                    self.assertIn("Pixel/GrapheneOS", msg)
+                    self.assertIn("Newflasher", msg)
+                    mock_run.assert_not_called()
+
+            # Connected Sony Xperia device without --device also fails fast before any flash
+            fw = create_firmware_dir(pathlib.Path(td) / "raven-fw", board="raven")
+            fake_sony = FakePixelFastboot(serial="QV7701SECG", product="XQ-CT72")
+            with (
+                mock.patch.object(ufw, "find_fastboot", return_value="fastboot"),
+                mock.patch.object(ufw.subprocess, "run", side_effect=fake_sony),
+            ):
+                with self.assertRaises(SystemExit) as ctx:
+                    ufw.main(["--firmware-dir", str(fw), "--reboot-wait", "0"])
+            self.assertIn("Newflasher", str(ctx.exception))
+            self.assertEqual(
+                fake_sony.calls,
+                [
+                    ["fastboot", "devices"],
+                    ["fastboot", "-s", "QV7701SECG", "getvar", "product"],
+                ],
+            )
+
+    def test_strict_pixel_allowlist_rejects_unknown_empty_backend_and_foreign_dry_run_bundles(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+
+            # 1. Unknown --device fails closed even in --dry-run before touching fastboot
+            empty_dir = base / "empty-fw"
+            empty_dir.mkdir()
+            for bad_dev in ("unknown-phone", "walleye", ""):
+                with self.subTest(bad_device=bad_dev):
+                    with mock.patch.object(ufw.subprocess, "run") as mock_run:
+                        with self.assertRaises(SystemExit) as ctx:
+                            ufw.main(["--firmware-dir", str(empty_dir), "--device", bad_dev, "--dry-run"])
+                    self.assertIn("Pixel/GrapheneOS", str(ctx.exception))
+                    mock_run.assert_not_called()
+
+            # 2. Foreign bundle product inferred from android-info.txt / filenames fails closed during --dry-run (no --device)!
+            for label, board_name, bl_name, radio_name, inc_info in (
+                (
+                    "unknown-info",
+                    "unknown-phone",
+                    "bootloader-custom.img",
+                    "radio-custom.img",
+                    True,
+                ),
+                (
+                    "pdx223-bundle",
+                    "pdx223",
+                    "bootloader-pdx223-8450-1.0.img",
+                    "radio-pdx223-64.2.img",
+                    True,
+                ),
+                (
+                    "unknown-filenames",
+                    None,
+                    "bootloader-unknownphone-1.0.img",
+                    "radio-unknownphone-1.0.img",
+                    False,
+                ),
+            ):
+                with self.subTest(bundle=label):
+                    fw_dir = create_firmware_dir(
+                        base / label,
+                        board=board_name,
+                        bootloader_name=bl_name,
+                        radio_name=radio_name,
+                        super_chunks=None,
+                        monolithic_super=True,
+                        include_android_info=inc_info,
+                        include_flash_all=False,
+                        version_bootloader="1.0" if inc_info else None,
+                        version_baseband=None,
+                    )
+                    with mock.patch.object(ufw.subprocess, "run") as mock_run:
+                        with self.assertRaises(SystemExit) as ctx:
+                            ufw.main(["--firmware-dir", str(fw_dir), "--dry-run"])
+                    self.assertIn("Pixel/GrapheneOS", str(ctx.exception))
+                    mock_run.assert_not_called()
+
+            # 3. Connected unknown fastboot product fails closed before flashing
+            raven_fw = create_firmware_dir(base / "raven-fw", board="raven")
+            fake_unknown = FakePixelFastboot(serial="UNK1", product="unknown-phone")
+            with (
+                mock.patch.object(ufw, "find_fastboot", return_value="fastboot"),
+                mock.patch.object(ufw.subprocess, "run", side_effect=fake_unknown),
+            ):
+                with self.assertRaises(SystemExit) as ctx:
+                    ufw.main(["--firmware-dir", str(raven_fw), "--reboot-wait", "0"])
+            self.assertIn("unknown/unsupported device 'unknown-phone'", str(ctx.exception))
+            self.assertEqual(
+                fake_unknown.calls,
+                [
+                    ["fastboot", "devices"],
+                    ["fastboot", "-s", "UNK1", "getvar", "product"],
+                ],
+            )
+
+            # 4. In-repo profile with empty or non-grapheneos KERNEL_BACKEND fails closed!
+            mock_devices = base / "mock_devices"
+            for prof_name, env_body in (
+                ("emptydev", 'DEVICE_CODENAME="emptydev"\nDEVICE_NAME="Empty Backend"\nKERNEL_BACKEND=""\n'),
+                ("missingbackend", 'DEVICE_CODENAME="missingbackend"\nDEVICE_NAME="No Backend"\n'),
+                ("customdev", 'DEVICE_CODENAME="customdev"\nDEVICE_NAME="Custom Backend"\nKERNEL_BACKEND="custom-6.6"\n'),
+                ("goodpixel", 'DEVICE_CODENAME="goodpixel"\nDEVICE_NAME="Good Pixel"\nKERNEL_BACKEND="grapheneos-6.18"\n'),
+            ):
+                pdir = mock_devices / prof_name
+                pdir.mkdir(parents=True)
+                (pdir / "device.env").write_text(env_body, encoding="utf-8")
+
+            with mock.patch.object(ufw, "DEVICES_DIR", mock_devices):
+                ufw.assert_supported_firmware_device("goodpixel")
+                for bad_prof in ("emptydev", "missingbackend", "customdev", "totally-unknown"):
+                    with self.subTest(mock_profile=bad_prof):
+                        with self.assertRaises(SystemExit) as ctx:
+                            ufw.assert_supported_firmware_device(bad_prof)
+                        self.assertIn("Pixel/GrapheneOS", str(ctx.exception))
 
 
 if __name__ == "__main__":

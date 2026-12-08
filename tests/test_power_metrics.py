@@ -167,6 +167,160 @@ class TestHeadlessPowerMetrics(unittest.TestCase):
             self.assertEqual(rc, 1)
             self.assertEqual(prom_file.read_text(encoding="utf-8"), "# previous good metrics\n")
 
+    def test_discover_battery_supply_pixel_preference_and_qcom_battmgr(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ps = pathlib.Path(td) / "power_supply"
+            # Non-Pixel SM8450: qcom-battmgr-bat + qcom-battmgr-usb + qcom-battmgr-wls
+            qbat = ps / "qcom-battmgr-bat"
+            qusb = ps / "qcom-battmgr-usb"
+            qwls = ps / "qcom-battmgr-wls"
+            for d in (qbat, qusb, qwls):
+                d.mkdir(parents=True)
+            (qbat / "type").write_text("Battery\n", encoding="utf-8")
+            (qusb / "type").write_text("USB_PD_DRP\n", encoding="utf-8")
+            (qwls / "type").write_text("Wireless\n", encoding="utf-8")
+
+            self.assertEqual(hpm.discover_battery_supply(ps), qbat)
+            self.assertEqual(hpm.discover_charger_supplies(ps), [qusb, qwls])
+
+            # If Pixel `battery` directory is present, it is preferred unchanged.
+            pbat = ps / "battery"
+            pbat.mkdir()
+            (pbat / "type").write_text("Battery\n", encoding="utf-8")
+            self.assertEqual(hpm.discover_battery_supply(ps), pbat)
+
+    def test_sm8450_no_odpm_qcom_battmgr_and_thermals_prometheus_and_table(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            iio = root / "iio"
+            iio.mkdir()
+            ps = root / "power_supply"
+            qbat = ps / "qcom-battmgr-bat"
+            qusb = ps / "qcom-battmgr-usb"
+            qwls = ps / "qcom-battmgr-wls"
+            for d in (qbat, qusb, qwls):
+                d.mkdir(parents=True)
+
+            (qbat / "type").write_text("Battery\n", encoding="utf-8")
+            (qbat / "capacity").write_text("82\n", encoding="utf-8")
+            (qbat / "status").write_text("Charging\n", encoding="utf-8")
+            (qbat / "voltage_now").write_text("4150000\n", encoding="utf-8")
+            (qbat / "current_now").write_text("400000\n", encoding="utf-8")
+            (qbat / "temp").write_text("295\n", encoding="utf-8")
+
+            (qusb / "type").write_text("USB_PD_DRP\n", encoding="utf-8")
+            (qusb / "online").write_text("1\n", encoding="utf-8")
+            (qusb / "voltage_now").write_text("9000000\n", encoding="utf-8")
+            (qusb / "current_now").write_text("1500000\n", encoding="utf-8")
+            (qusb / "usb_type").write_text("C [PD_DRP] PD_PPS\n", encoding="utf-8")
+
+            (qwls / "type").write_text("Wireless\n", encoding="utf-8")
+            (qwls / "online").write_text("0\n", encoding="utf-8")
+
+            thermal = root / "thermal"
+            tz0 = thermal / "thermal_zone0"
+            tz1 = thermal / "thermal_zone1"
+            tz2 = thermal / "thermal_zone2"
+            tz3 = thermal / "thermal_zone3"
+            for d in (tz0, tz1, tz2, tz3):
+                d.mkdir(parents=True)
+            (tz0 / "type").write_text("cpu-0-0\n", encoding="utf-8")
+            (tz0 / "temp").write_text("43200\n", encoding="utf-8")
+            (tz1 / "type").write_text("gpu\n", encoding="utf-8")
+            (tz1 / "temp").write_text("38500\n", encoding="utf-8")
+            # Duplicate zone type is safely disambiguated for Prometheus uniqueness.
+            (tz2 / "type").write_text("gpu\n", encoding="utf-8")
+            (tz2 / "temp").write_text("39100\n", encoding="utf-8")
+            # Uninitialized sentinel (-273000 mC) must be skipped.
+            (tz3 / "type").write_text("modem-off\n", encoding="utf-8")
+            (tz3 / "temp").write_text("-273000\n", encoding="utf-8")
+
+            prom_file = root / "out" / "metrics.prom"
+            with (
+                mock.patch.object(hpm, "IIO_ROOT", iio),
+                mock.patch.object(hpm, "POWER_SUPPLY_ROOT", ps),
+                mock.patch.object(hpm, "THERMAL_ROOT", thermal),
+            ):
+                # 1. Prometheus stdout mode -> exit 0
+                stdout_prom = io.StringIO()
+                with contextlib.redirect_stdout(stdout_prom):
+                    rc_prom = hpm.main(["--interval", "0", "--prometheus"])
+                self.assertEqual(rc_prom, 0)
+                prom_txt = stdout_prom.getvalue()
+                self.assertIn("headless_phone_battery_capacity_percent 82", prom_txt)
+                self.assertIn("headless_phone_battery_voltage_volts 4.1500", prom_txt)
+                self.assertIn("headless_phone_battery_power_milliwatts 1660.000", prom_txt)
+                self.assertIn("headless_phone_battery_temperature_celsius 29.5", prom_txt)
+                self.assertIn('headless_phone_charger_online{supply="qcom-battmgr-usb",type="USB_PD_DRP"} 1', prom_txt)
+                self.assertIn('headless_phone_charger_online{supply="qcom-battmgr-wls",type="Wireless"} 0', prom_txt)
+                self.assertIn('headless_phone_charger_voltage_volts{supply="qcom-battmgr-usb"} 9.0000', prom_txt)
+                self.assertIn('headless_phone_thermal_zone_celsius{zone="cpu-0-0"} 43.2', prom_txt)
+                self.assertIn('headless_phone_thermal_zone_celsius{zone="gpu"} 38.5', prom_txt)
+                self.assertIn('headless_phone_thermal_zone_celsius{zone="gpu#thermal_zone2"} 39.1', prom_txt)
+                self.assertNotIn("modem-off", prom_txt)
+
+                # 2. Prometheus file mode -> exit 0 & atomic write
+                rc_file = hpm.main(["--interval", "0", "--prom-file", str(prom_file)])
+                self.assertEqual(rc_file, 0)
+                self.assertEqual(prom_file.read_text(encoding="utf-8"), prom_txt)
+
+                # 3. Table mode -> exit 0 with Battery, Charger, and Thermal section
+                stdout_tbl = io.StringIO()
+                with contextlib.redirect_stdout(stdout_tbl):
+                    rc_tbl = hpm.main(["--interval", "0"])
+                self.assertEqual(rc_tbl, 0)
+                tbl_txt = stdout_tbl.getvalue()
+                self.assertIn("Battery (qcom-battmgr-bat): soc=82% status=Charging", tbl_txt)
+                self.assertIn("Charger (qcom-battmgr-usb):", tbl_txt)
+                self.assertNotIn("Charger (qcom-battmgr-wls):", tbl_txt)
+                self.assertIn("Thermal zones (3):", tbl_txt)
+                self.assertIn("cpu-0-0", tbl_txt)
+                self.assertIn("43.2 C", tbl_txt)
+
+    def test_enodata_typeerror_resilience(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            ps = root / "power_supply"
+            qbat = ps / "qcom-battmgr-bat"
+            qbat.mkdir(parents=True)
+            (qbat / "type").write_text("Battery\n", encoding="utf-8")
+            (qbat / "capacity").write_text("64\n", encoding="utf-8")
+            (qbat / "status").write_text("Discharging\n", encoding="utf-8")
+            (qbat / "voltage_now").write_text("3950000\n", encoding="utf-8")
+            (qbat / "current_now").write_text("-100000\n", encoding="utf-8")
+            (qbat / "temp").write_text("310\n", encoding="utf-8")
+
+            thermal = root / "thermal"
+            tz0 = thermal / "thermal_zone0"
+            tz1 = thermal / "thermal_zone1"
+            tz0.mkdir(parents=True)
+            tz1.mkdir(parents=True)
+            (tz0 / "type").write_text("cpu-0-0\n", encoding="utf-8")
+            (tz0 / "temp").write_text("41000\n", encoding="utf-8")
+            (tz1 / "type").write_text("enodata-zone\n", encoding="utf-8")
+            (tz1 / "temp").write_text("0\n", encoding="utf-8")
+
+            orig_read_bytes = pathlib.Path.read_bytes
+
+            def flaky_read_bytes(self_path: pathlib.Path) -> bytes:
+                # Simulate Python 3.13 -ENODATA TypeError on specific sysfs attributes.
+                if self_path == qbat / "current_now" or self_path == tz1 / "temp":
+                    raise TypeError("simulated Python 3.13 -ENODATA read failure")
+                return orig_read_bytes(self_path)
+
+            with mock.patch.object(pathlib.Path, "read_bytes", flaky_read_bytes):
+                tel = hpm.read_battery_telemetry(ps_root=ps)
+                self.assertEqual(tel["supply"], "qcom-battmgr-bat")
+                self.assertEqual(tel["capacity_percent"], 64)
+                self.assertAlmostEqual(tel["voltage_v"], 3.95)
+                self.assertNotIn("current_ma", tel)
+                self.assertNotIn("power_mw", tel)
+
+                zones = hpm.read_thermal_zones(thermal)
+                self.assertEqual(len(zones), 1)
+                self.assertEqual(zones[0]["zone"], "cpu-0-0")
+                self.assertAlmostEqual(zones[0]["temp_c"], 41.0)
+
 
 if __name__ == "__main__":
     unittest.main()

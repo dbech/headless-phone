@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import pathlib
+import subprocess
 import sys
 import unittest
 
@@ -54,8 +55,22 @@ class TestMkConfig(unittest.TestCase):
         files = mkconfig.build_seed({"user": "ops", "ssh_authorized_keys": [SAMPLE_KEY]})
         self.assertIn('name: "ops"', files["user-data"])
         self.assertIn("groups: [sudo, dialout, plugdev]", files["user-data"])
-        self.assertIn('"if getent group docker >/dev/null; then usermod -aG docker ops; fi"', files["user-data"])
+        self.assertIn(
+            '"for g in docker kvm audio video render; do if getent group \\"$g\\" >/dev/null; then usermod -aG \\"$g\\" ops; fi; done"',
+            files["user-data"],
+        )
         self.assertIn('"passwd -l pixel"', files["user-data"])
+
+    def test_wifi_ssid_help_is_not_stale(self) -> None:
+        res = subprocess.run(
+            [sys.executable, str(REPO_ROOT / "tools" / "mkconfig.py"), "--help"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertIn("--wifi-ssid", res.stdout)
+        self.assertNotIn("Phase 3+", res.stdout)
+        self.assertNotIn("bcmdhd4389", res.stdout)
 
 
 if __name__ == "__main__":

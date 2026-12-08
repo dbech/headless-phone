@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import ctypes
+import errno
 import importlib.machinery
 import importlib.util
 import os
@@ -170,6 +171,16 @@ class TestHeadlessDisplayOff(unittest.TestCase):
         ):
             self.assertEqual(hdo.main(["--card", "/dev/dri/card0"]), 1)
         self.assertEqual(closed_fds, [15])
+
+    def test_power_off_card_treats_render_only_eopnotsupp_as_benign(self) -> None:
+        closed_fds: list[int] = []
+        with (
+            mock.patch.object(hdo.os, "open", return_value=19),
+            mock.patch.object(hdo.os, "close", side_effect=lambda fd: closed_fds.append(fd)),
+            mock.patch.object(hdo, "get_resources", side_effect=OSError(errno.EOPNOTSUPP, "Operation not supported")),
+        ):
+            self.assertEqual(hdo.main(["--card", "/dev/dri/card0"]), 0)
+        self.assertEqual(closed_fds, [19])
 
 
 if __name__ == "__main__":

@@ -2,6 +2,8 @@
 Description=Attach Pixel 6 / 6 Pro Broadcom BCM4389 Bluetooth 5.2 controller (hci0)
 After=mount-vendor.service
 Requires=mount-vendor.service
+ConditionPathExists=/dev/ttySAC16
+ConditionPathExists=/vendor/firmware/brcm/BCM.hcd
 Conflicts=headless-bt.service
 
 [Service]

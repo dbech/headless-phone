@@ -41,6 +41,7 @@ import secrets
 import shutil
 import signal
 import stat
+import struct
 import subprocess
 import sys
 import tarfile
@@ -345,9 +346,9 @@ def _utc_stamp() -> str:
 
 def _read_text(path: pathlib.Path) -> str | None:
     try:
-        val = path.read_text(encoding="utf-8", errors="replace").strip()
+        val = path.read_bytes().decode("utf-8", errors="replace").strip()
         return val if val else None
-    except OSError:
+    except (OSError, TypeError):
         return None
 
 
@@ -368,15 +369,72 @@ def _read_kv_file(path: pathlib.Path) -> dict[str, str]:
     return out
 
 
+_KNOWN_DEVICE_BOOT_PROFILES: dict[str, tuple[int, tuple[str, ...], tuple[str, ...]]] = {
+    "raven": (4, ("boot", "vendor_boot", "dtbo"), ()),
+    "oriole": (4, ("boot", "vendor_boot", "dtbo"), ()),
+    "pdx223": (4, ("boot", "vendor_boot", "dtbo"), ("firmware", "arch_timer", "tlmm")),
+}
+
+
 def read_device_info(ctx: UpdateContext) -> dict[str, str]:
     conf = _read_kv_file(ctx.root_dir / "etc" / "headless-phone" / "device.conf")
     dev_file = _read_text(ctx.root_dir / "etc" / "headless-phone" / "device")
     codename = dev_file or conf.get("DEVICE_CODENAME", "")
+    avb_raw = conf.get("AVB_HASH_FOOTER")
+    if avb_raw is None:
+        # Backward-compat fallback for pre-AVB_HASH_FOOTER pdx223 device.conf files.
+        avb_val = "1" if codename == "pdx223" else "0"
+    else:
+        avb_val = "1" if avb_raw.strip() == "1" else "0"
+
+    known_profile = _KNOWN_DEVICE_BOOT_PROFILES.get(codename)
+    hdr_raw = conf.get("BOOT_HEADER_VERSION")
+    if hdr_raw is not None and hdr_raw.strip().isdigit():
+        boot_hdr_str = str(int(hdr_raw.strip()))
+    elif known_profile is not None:
+        boot_hdr_str = str(known_profile[0])
+    else:
+        boot_hdr_str = ""
+
+    has_layout_keys = any(
+        k in conf for k in ("HAS_INIT_BOOT", "HAS_VENDOR_BOOT", "HAS_VENDOR_KERNEL_BOOT", "HAS_DTBO")
+    )
+    if has_layout_keys:
+        req_parts = ["boot"]
+        hdr_num = int(boot_hdr_str) if boot_hdr_str.isdigit() else 4
+        if conf.get("HAS_INIT_BOOT", "0").strip() == "1":
+            req_parts.append("init_boot")
+        vb_raw = conf.get("HAS_VENDOR_BOOT")
+        if (vb_raw.strip() == "1") if vb_raw is not None else (hdr_num >= 3):
+            req_parts.append("vendor_boot")
+        if conf.get("HAS_VENDOR_KERNEL_BOOT", "0").strip() == "1":
+            req_parts.append("vendor_kernel_boot")
+        dtbo_raw = conf.get("HAS_DTBO")
+        if (dtbo_raw.strip() == "1") if dtbo_raw is not None else True:
+            req_parts.append("dtbo")
+        req_parts_str = ",".join(req_parts)
+    elif known_profile is not None:
+        req_parts_str = ",".join(known_profile[1])
+    else:
+        req_parts_str = ""
+
+    syms_raw = conf.get("REQUIRED_DTB_SYMBOLS")
+    if syms_raw is not None:
+        req_syms_list = [tok for tok in re.split(r"[\s,]+", syms_raw.strip()) if tok]
+    elif known_profile is not None:
+        req_syms_list = list(known_profile[2])
+    else:
+        req_syms_list = []
+
     return {
         "codename": codename,
         "name": conf.get("DEVICE_NAME", codename or "unknown"),
         "soc": conf.get("DEVICE_SOC", "unknown"),
         "kernel_backend": conf.get("KERNEL_BACKEND", "unknown"),
+        "avb_hash_footer": avb_val,
+        "boot_header_version": boot_hdr_str,
+        "required_boot_partitions": req_parts_str,
+        "required_dtb_symbols": " ".join(req_syms_list),
     }
 
 
@@ -1647,6 +1705,10 @@ def _validate_boot_images(
         elif part == "dtbo":
             if info.get("format") != "dtbo":
                 raise UpdateError(f"{fpath.name} is not a valid DTBO image")
+            if int(info.get("entry_count") or 0) <= 0:
+                raise UpdateError(f"{fpath.name} contains 0 DTBO overlay entries")
+            if not info.get("all_entries_valid_fdt"):
+                raise UpdateError(f"{fpath.name} contains an invalid FDT overlay entry (expected 0xd00dfeed)")
 
     boot_hdr = int(parsed["boot"]["header_version"])
     if expected_hdr_ver is not None and boot_hdr != expected_hdr_ver:
@@ -1671,6 +1733,11 @@ def _validate_boot_images(
     else:
         if "vendor_boot" not in parsed and "vendor_kernel_boot" not in parsed:
             raise UpdateError(f"Header v{boot_hdr} boot bundle missing vendor_boot/vendor_kernel_boot")
+        if "vendor_boot" in parsed and "vendor_kernel_boot" not in parsed:
+            if int(parsed["vendor_boot"].get("dtb_size") or 0) <= 0 or not parsed["vendor_boot"].get("dtb_valid"):
+                raise UpdateError(
+                    f"{by_part['vendor_boot'].name} is missing a valid base FDT DTB (dtb_size={parsed['vendor_boot'].get('dtb_size', 0)})"
+                )
         if boot_rd_size == 0 and "init_boot" not in parsed:
             raise UpdateError(f"kernel-only Header v{boot_hdr} boot.img requires init_boot.img")
         if boot_rd_size > 0 and "init_boot" in parsed:
@@ -1774,7 +1841,50 @@ def inspect_boot_bundle_dir(
                 f"but this device is {installed_device!r}"
             )
 
+    dev_info = read_device_info(ctx)
+    trusted_hdr_str = dev_info.get("boot_header_version", "")
+    if trusted_hdr_str.isdigit():
+        trusted_hdr = int(trusted_hdr_str)
+        if expected_hdr_ver is not None and expected_hdr_ver != trusted_hdr:
+            raise UpdateError(
+                f"boot bundle header_version={expected_hdr_ver} does not match trusted device profile "
+                f"{installed_device!r} (expected header_version={trusted_hdr})"
+            )
+        expected_hdr_ver = trusted_hdr
+
+    req_parts_raw = dev_info.get("required_boot_partitions", "")
+    if req_parts_raw:
+        req_parts = {p for p in req_parts_raw.split(",") if p}
+        actual_parts = {p for p, _ in plan}
+        missing = sorted(req_parts - actual_parts)
+        if missing:
+            raise UpdateError(
+                f"boot bundle for {installed_device!r} is missing required partition(s): {', '.join(missing)}"
+            )
+        extra = sorted(actual_parts - req_parts)
+        if extra:
+            raise UpdateError(
+                f"boot bundle for {installed_device!r} includes unexpected partition(s) not in device profile: "
+                f"{', '.join(extra)}"
+            )
+
     parsed_images = _validate_boot_images(plan, expected_hdr_ver=expected_hdr_ver)
+
+    plan_by_part = dict(plan)
+    req_dtb_syms = [tok for tok in dev_info.get("required_dtb_symbols", "").split() if tok]
+    if (
+        "vendor_boot" in plan_by_part
+        and "vendor_kernel_boot" not in plan_by_part
+        and (req_dtb_syms or "dtbo" in plan_by_part)
+    ):
+        try:
+            bootimg.verify_dtb_and_overlays(
+                plan_by_part["vendor_boot"],
+                plan_by_part.get("dtbo"),
+                required_dtb_symbols=req_dtb_syms,
+            )
+        except (ValueError, struct.error, OSError) as exc:
+            raise UpdateError(f"boot bundle DTB/DTBO validation failed: {exc}") from exc
 
     # Check shell mode (refuse flashing a USB-ACM recovery shell image unless explicitly allowed).
     combined_cmdline = " ".join(
@@ -4991,7 +5101,11 @@ def cmd_apply(
                         f"kver {running_kver} -> {boot_plan['new_kver']})"
                     )
 
-                # Resolve & verify size fit for EVERY target partition BEFORE writing anything.
+                # Resolve & verify size fit (and required AVB hash footers) for EVERY target partition BEFORE writing anything.
+                dev_meta = read_device_info(ctx)
+                require_avb_footer = dev_meta.get("avb_hash_footer") == "1"
+                req_dtb_syms = [tok for tok in dev_meta.get("required_dtb_symbols", "").split() if tok]
+                avb_orig_sizes: dict[str, int] = {}
                 for img in boot_plan["images"]:
                     partname = f"{img['partition']}{target_suffix}"
                     dev_path = resolve_partition(ctx, partname, boot_device)
@@ -5009,6 +5123,28 @@ def cmd_apply(
                         raise UpdateError(
                             f"{img['file']} ({img['size']} bytes) exceeds target partition {partname} ({part_size} bytes)"
                         )
+                    if require_avb_footer:
+                        has_vkb = any(i["partition"] == "vendor_kernel_boot" for i in boot_plan["images"])
+                        try:
+                            avb_info = bootimg.verify_avb_hash_footer(
+                                img["path"],
+                                expected_partition=img["partition"],
+                                expected_partition_size=part_size,
+                            )
+                            orig_sz = int(avb_info["original_image_size"])
+                            avb_orig_sizes[img["partition"]] = orig_sz
+                            bounded = bootimg.parse_boot_image_file(
+                                img["path"],
+                                max_size=orig_sz,
+                            )
+                            if img["partition"] == "vendor_boot" and not has_vkb:
+                                if int(bounded.get("dtb_size") or 0) <= 0 or not bounded.get("dtb_valid"):
+                                    raise ValueError("vendor_boot has missing or invalid base FDT DTB within original_image_size")
+                            elif img["partition"] == "dtbo":
+                                if int(bounded.get("entry_count") or 0) <= 0 or not bounded.get("all_entries_valid_fdt"):
+                                    raise ValueError("dtbo has 0 entries or invalid FDT overlay payload within original_image_size")
+                        except (ValueError, struct.error, OSError) as exc:
+                            raise UpdateError(f"AVB hash footer check failed for {partname}: {exc}") from exc
                     part_targets.append(
                         {
                             "partition": img["partition"],
@@ -5020,6 +5156,23 @@ def cmd_apply(
                             "sha256": img["sha256"],
                         }
                     )
+
+                imgs_by_part = {i["partition"]: i["path"] for i in boot_plan["images"]}
+                if (
+                    "vendor_boot" in imgs_by_part
+                    and "vendor_kernel_boot" not in imgs_by_part
+                    and (req_dtb_syms or "dtbo" in imgs_by_part)
+                ):
+                    try:
+                        bootimg.verify_dtb_and_overlays(
+                            imgs_by_part["vendor_boot"],
+                            imgs_by_part.get("dtbo"),
+                            vendor_boot_max_size=avb_orig_sizes.get("vendor_boot"),
+                            dtbo_max_size=avb_orig_sizes.get("dtbo"),
+                            required_dtb_symbols=req_dtb_syms,
+                        )
+                    except (ValueError, struct.error, OSError) as exc:
+                        raise UpdateError(f"boot bundle DTB/DTBO validation failed: {exc}") from exc
 
             # 3. Unpack & validate system bundle (if present) BEFORE mutating boot partitions!
             sys_bundle: dict[str, Any] | None = None

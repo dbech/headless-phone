@@ -77,7 +77,9 @@ _UNIT_NAME_RE = re.compile(
 _BRACKETED_TOKEN_RE = re.compile(r"\[([^\]]+)\]")
 
 _SKIP_RESUME_ENABLED_STATES = frozenset({"disabled", "masked", "masked-runtime", "not-found"})
-_USB_SUPPLY_TYPES = frozenset({"USB", "USB_PD", "USB_DCP", "USB_CDP", "USB_ACA", "USB_C"})
+_USB_SUPPLY_TYPES = frozenset(
+    {"USB", "USB_PD", "USB_PD_DRP", "USB_PD_PPS", "USB_DCP", "USB_CDP", "USB_ACA", "USB_C"}
+)
 _EXTERNAL_SUPPLY_TYPES = _USB_SUPPLY_TYPES | frozenset({"Mains", "Wireless"})
 
 CONFIG_KEYS = frozenset(
@@ -589,8 +591,8 @@ def _read_sysfs_text(path: pathlib.Path, errors: list[str] | None = None, *, lab
     if not path.exists():
         return None
     try:
-        val = path.read_text(encoding="utf-8", errors="replace").strip()
-    except OSError as exc:
+        val = path.read_bytes().decode("utf-8", errors="replace").strip()
+    except (OSError, TypeError) as exc:
         if errors is not None:
             errors.append(f"failed to read {label or path.name}: {exc}")
         return None
@@ -727,9 +729,18 @@ def read_power_telemetry(sysfs_root: pathlib.Path = DEFAULT_SYSFS_ROOT) -> Power
                 continue
             name_l = entry.name.lower()
             ptype = _read_sysfs_text(entry / "type")
-            if ptype in _USB_SUPPLY_TYPES or name_l.startswith(("usb", "tcpm-source-psy")):
+            if (
+                ptype in _USB_SUPPLY_TYPES
+                or name_l.startswith(("usb", "tcpm-source-psy"))
+                or name_l.endswith("-usb")
+                or "battmgr-usb" in name_l
+            ):
                 usb_dirs.append(entry)
-            elif ptype in _EXTERNAL_SUPPLY_TYPES or name_l in ("wireless", "ac", "dc", "mains", "main-charger"):
+            elif (
+                ptype in _EXTERNAL_SUPPLY_TYPES
+                or name_l in ("wireless", "ac", "dc", "mains", "main-charger")
+                or name_l.endswith(("-wls", "-wireless", "-ac"))
+            ):
                 other_ext_dirs.append(entry)
 
     usb_online = False

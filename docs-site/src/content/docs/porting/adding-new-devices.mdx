@@ -3,7 +3,7 @@ title: Adding & Porting New Devices
 description: Bring up new Pixel or mainline Linux phones — hardware triage with tools/triage.py, declarative devices/<codename>/device.env profiles, multi-repo kernel patch routing, and syncing to the WebUSB installer.
 ---
 
-import { Aside, Steps } from '@astrojs/starlight/components';
+import { Aside, Steps, Tabs, TabItem } from '@astrojs/starlight/components';
 
 `headless-phone` keeps all device-specific knowledge inside a small declarative directory under `devices/<codename>/` so one Debian rootfs, flasher, OTA updater, and WebUSB installer work cleanly across devices.
 
@@ -29,7 +29,7 @@ import { Aside, Steps } from '@astrojs/starlight/components';
 
 2. **Create `devices/<codename>/device.env` and `modules.boot`**
 
-   Copy `device.env.draft` (or an existing sibling like `devices/raven/device.env`) to `devices/<codename>/device.env`, review all partition sizes, kernel offsets, cmdline, and deferred vendor modules, and author `devices/<codename>/modules.boot` listing the Stage 1 modules needed to reach UFS/eMMC storage, USB-C/TCPCI, thermal, and the hardware watchdog.
+   Copy `device.env.draft` (or an existing sibling like `devices/raven/device.env` for Pixel Kleaf or `devices/pdx223/device.env` for mainline Qualcomm) to `devices/<codename>/device.env`, review all partition sizes, kernel offsets, cmdline, `FASTBOOT_PRODUCTS` aliases, and deferred vendor modules, and author `devices/<codename>/modules.boot` listing the Stage 1 modules needed to reach UFS/eMMC storage, USB-C/TCPCI, thermal, and the watchdog (or leave `modules.boot` empty if all Stage 1 drivers are compiled built-in `=y` via `devices/<codename>/kernel.fragment`).
 
 3. **Validate an unmodified baseline kernel first**
 
@@ -55,70 +55,185 @@ import { Aside, Steps } from '@astrojs/starlight/components';
 
 Every profile is a bash-sourceable `KEY="VALUE"` file validated in CI (`source kernel/VERSIONS.env && source devices/<codename>/device.env`):
 
-```bash title="devices/raven/device.env (key fields)"
-DEVICE_CODENAME="raven"
-DEVICE_NAME="Google Pixel 6 Pro"
-DEVICE_ARCH="arm64"
-DEVICE_SOC="gs101"
+<Tabs>
+  <TabItem label="Pixel 6 Pro (raven / grapheneos-6.1)">
+    ```bash title="devices/raven/device.env (key fields)"
+    DEVICE_CODENAME="raven"
+    DEVICE_NAME="Google Pixel 6 Pro"
+    DEVICE_ARCH="arm64"
+    DEVICE_SOC="gs101"
 
-# Kernel backend: grapheneos-6.1 | grapheneos-6.18 | mainline
-KERNEL_BACKEND="grapheneos-6.1"
-KLEAF_TARGET="raviole"
-KLEAF_BUILD_SCRIPT="build_raviole.sh"
+    # Kernel backend: grapheneos-6.1 | grapheneos-6.18 | mainline
+    KERNEL_BACKEND="grapheneos-6.1"
+    KLEAF_TARGET="raviole"
+    KLEAF_BUILD_SCRIPT="build_raviole.sh"
 
-# Android boot header layout (Header v4 classic vs v4 init_boot vs v3 vs v2)
-BOOT_HEADER_VERSION="4"
-HAS_INIT_BOOT="0"                  # Set "1" for Pixel 7+ (separate init_boot partition)
-HAS_VENDOR_BOOT="1"
-HAS_VENDOR_KERNEL_BOOT="0"         # Set "1" for devices with vendor_kernel_boot
-RAMDISK_COMPRESSION="lz4"
-BOOT_PARTITION_SIZE="67108864"
-VENDOR_BOOT_PARTITION_SIZE="67108864"
-DTBO_PARTITION_SIZE="16777216"
-VENDOR_BOOT_PAGESIZE="2048"
-KERNEL_BASE="0x10000000"
-KERNEL_OFFSET="0x00008000"
-RAMDISK_OFFSET="0x01000000"
-TAGS_OFFSET="0x00000100"
-DTB_OFFSET="0x01f00000"
+    # Android boot header layout (Header v4 classic vs v4 init_boot vs v3 vs v2)
+    BOOT_HEADER_VERSION="4"
+    HAS_INIT_BOOT="0"                  # Set "1" for Pixel 7+ (separate init_boot partition)
+    HAS_VENDOR_BOOT="1"
+    HAS_VENDOR_KERNEL_BOOT="0"         # Set "1" for devices with vendor_kernel_boot
+    RAMDISK_COMPRESSION="lz4"
+    BOOT_PARTITION_SIZE="67108864"
+    VENDOR_BOOT_PARTITION_SIZE="67108864"
+    DTBO_PARTITION_SIZE="16777216"
+    VENDOR_BOOT_PAGESIZE="2048"
+    KERNEL_BASE="0x10000000"
+    KERNEL_OFFSET="0x00008000"
+    RAMDISK_OFFSET="0x01000000"
+    TAGS_OFFSET="0x00000100"
+    DTB_OFFSET="0x01f00000"
 
-# Artifacts, storage, and A/B bootctrl
-KERNEL_IMAGE="Image.lz4"
-DTB_FILES="gs101-a0.dtb gs101-b0.dtb"
-DTBO_FILE="dtbo.img"
-ROOTFS_PARTITION="userdata"
-ROOTFS_LABEL="headless-root"
-BOOT_DEVICE="14700000.ufs"
-BOOTCTRL_BACKEND="devinfo"         # Keep "none" until verified on hardware!
-BOOTCTRL_ALLOW_BOOTLOADERS="${RAVEN_BOOTLOADER_VERSION:-slider-17.0-15681480}"
+    # Artifacts, storage, and A/B bootctrl
+    KERNEL_IMAGE="Image.lz4"
+    DTB_FILES="gs101-a0.dtb gs101-b0.dtb"
+    DTBO_FILE="dtbo.img"
+    ROOTFS_PARTITION="userdata"
+    ROOTFS_LABEL="headless-root"
+    BOOT_DEVICE="14700000.ufs"
+    BOOTCTRL_BACKEND="devinfo"         # Keep "none" until verified on hardware!
+    BOOTCTRL_ALLOW_BOOTLOADERS="${RAVEN_BOOTLOADER_VERSION:-slider-17.0-15681480}"
 
-# Cmdline: drop cgroup.memory=nokmem; enable cgroups v2 & disable SELinux
-KERNEL_CMDLINE="... systemd.unified_cgroup_hierarchy=1 selinux=0 bootconfig"
+    # Cmdline: drop cgroup.memory=nokmem; enable cgroups v2 & disable SELinux
+    KERNEL_CMDLINE="... systemd.unified_cgroup_hierarchy=1 selinux=0 bootconfig"
 
-# Vendor modules deferred until after /vendor mounts read-only
-WIFI_MODULE="bcmdhd4389"
-VENDOR_MODULES="bcmdhd4389 aoc_core aoc_usb_driver aoc_uwb_platform_drv aoc_channel_dev aoc_char_dev ..."
-VENDOR_BLACKLIST_MODULES="bcmdhd4389 aoc_core ..."
-VENDOR_MODPROBE_OPTIONS="options aoc_core aoc_autoload_firmware=1"
-WATCHDOG_MODULE="s3c2410_wdt"
-```
+    # Vendor modules deferred until after /vendor mounts read-only
+    WIFI_MODULE="bcmdhd4389"
+    VENDOR_MODULES="bcmdhd4389 aoc_core aoc_usb_driver aoc_uwb_platform_drv aoc_channel_dev aoc_char_dev ..."
+    VENDOR_BLACKLIST_MODULES="bcmdhd4389 aoc_core ..."
+    VENDOR_MODPROBE_OPTIONS="options aoc_core aoc_autoload_firmware=1"
+    WATCHDOG_MODULE="s3c2410_wdt"
+    ```
+  </TabItem>
+
+  <TabItem label="Sony Xperia 1 IV (pdx223 / mainline)">
+    ```bash title="devices/pdx223/device.env (key fields)"
+    DEVICE_CODENAME="pdx223"
+    DEVICE_NAME="Sony Xperia 1 IV"
+    DEVICE_ARCH="arm64"
+    DEVICE_SOC="sm8450"
+    FASTBOOT_PRODUCTS="pdx223 XQ-CT72 XQ-CT54 XQ-CT62"
+
+    # Kernel backend: upstream mainline Linux v7.3.8
+    KERNEL_BACKEND="mainline"
+    DEVICE_KERNEL_REPO="https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git"
+    DEVICE_KERNEL_BRANCH="v7.3.8"
+    DEVICE_KERNEL_COMMIT="5c986616994475d0e5f56f22dfddd2fadcd2c07b"
+    MAINLINE_DEFCONFIG="defconfig"
+
+    # Header v4 classic + AVB v1.0 hash footers + single platform vendor ramdisk
+    BOOT_HEADER_VERSION="4"
+    HAS_INIT_BOOT="0"
+    HAS_VENDOR_BOOT="1"
+    HAS_VENDOR_KERNEL_BOOT="0"
+    HAS_DTBO="1"
+    RAMDISK_COMPRESSION="lz4"
+    BOOT_PARTITION_SIZE="100663296"          # 96 MiB
+    VENDOR_BOOT_PARTITION_SIZE="100663296"   # 96 MiB
+    DTBO_PARTITION_SIZE="25165824"           # 24 MiB
+    BOOT_PAGESIZE="4096"
+    VENDOR_BOOT_PAGESIZE="4096"
+    KERNEL_BASE="0x00000000"
+    KERNEL_OFFSET="0x00008000"
+    RAMDISK_OFFSET="0x01000000"
+    TAGS_OFFSET="0x00000100"
+    DTB_OFFSET="0x01f00000"
+
+    # Mainline DTB, compiled no-op DTBOs, required /__symbols__, AVB footers
+    DTB_FILES="qcom/sm8450-sony-xperia-nagara-pdx223.dtb"
+    DTBO_DTS_FILES="devices/pdx223/dtbo-noop.dts devices/pdx223/dtbo-noop-228.dts"
+    DTBO_FILE="dtbo.img"
+    REQUIRED_DTB_SYMBOLS="firmware arch_timer tlmm"
+    KERNEL_IMAGE="Image"
+    AVB_HASH_FOOTER="1"
+    VENDOR_BOOT_SINGLE_PLATFORM_RAMDISK="1"
+
+    # Storage, runtime Qualcomm firmware staging, and deferred drivers
+    ROOTFS_PARTITION="userdata"
+    ROOTFS_LABEL="headless-root"
+    BOOT_DEVICE="1d84000.ufshc"
+    QCOM_FIRMWARE_SUBDIR="qcom/sm8450/Sony/nagara"
+    WIFI_MODULE="ath11k_pci"
+    VENDOR_MODULES="qcom_q6v5_pas ath11k_pci hci_uart msm"
+    VENDOR_BLACKLIST_MODULES="qcom_q6v5_pas ath11k_pci hci_uart msm"
+    VENDOR_MODPROBE_OPTIONS="options msm separate_gpu_kms=1"
+    WATCHDOG_MODULE="softdog"
+    QCOM_AUDIOREACH_TPLG="qcom/sm8450/Sony-Xperia-1-IV-tplg.bin=qcom/sm8550/SM8550-HDK-tplg.bin"
+    ROOTFS_SIZE="${ROOTFS_SIZE:-2560M}"
+    EXTRA_ROOTFS_PACKAGES="firmware-qcom-soc firmware-atheros firmware-mediatek wireless-regdb protection-domain-mapper qrtr-tools bluez rmtfs tqftpserv libqmi-utils i2c-tools"
+    DISABLE_SERVICES="rmtfs.service"
+
+    # Disable GS101-only bionic shims; keep bootctrl disabled until verified
+    BUILD_TPU_RUNTIME="${BUILD_TPU_RUNTIME:-0}"
+    BUILD_CAMERA_RUNTIME="${BUILD_CAMERA_RUNTIME:-0}"
+    BUILD_GPU_RUNTIME="${BUILD_GPU_RUNTIME:-0}"
+    BUILD_SENSORS_RUNTIME="${BUILD_SENSORS_RUNTIME:-0}"
+    BUILD_GNSS_RUNTIME="${BUILD_GNSS_RUNTIME:-0}"
+    BOOTCTRL_BACKEND="none"
+    BOOTCTRL_ALLOW_BOOTLOADERS=""
+    ```
+  </TabItem>
+</Tabs>
 
 ### Supported Boot Image Layouts (`initramfs/build.sh`)
 
 | Layout | Devices | Partitions Built |
 |---|---|---|
-| **Header v4 Classic** | Pixel 6 (`raven`, `oriole`, `bluejay`) | `boot.img` (kernel + generic ramdisk), `vendor_boot.img` (`platform` + `dlkm` + DTB + bootconfig), `dtbo.img` |
+| **Header v4 Classic** | Pixel 6 (`raven`, `oriole`, `bluejay`), Sony Xperia 1 IV (`pdx223`) | `boot.img` (kernel + generic ramdisk), `vendor_boot.img` (`platform` + optional `dlkm` + DTB + bootconfig), `dtbo.img` *(optional `AVB_HASH_FOOTER=1` & `VENDOR_BOOT_SINGLE_PLATFORM_RAMDISK=1`)* |
 | **Header v4 Split `init_boot`** | Pixel 7–10 (`pantah`, `shusky`, `caimito`, `rango`, …) | `boot.img` (kernel only), `init_boot.img` (generic ramdisk), `vendor_kernel_boot.img` (`dlkm` + DTB + bootconfig), optional `vendor_boot.img`, `dtbo.img` |
 | **Header v3** | Android 11–12 GKI devices | `boot.img`, `vendor_boot.img` (single vendor ramdisk), `dtbo.img` |
-| **Header v2 Legacy / Mainline** | Pixel 4 (`flame`), upstream mainline phones | Monolithic `boot.img` (merged ramdisk + `--dtb`), optional `dtbo.img` |
+| **Header v2 Legacy / Mainline** | Pixel 4 (`flame`), older mainline phones | Monolithic `boot.img` (merged ramdisk + `--dtb`), optional `dtbo.img` |
 
 <Aside type="tip" title="Device-specific kernel config fragments">
-  All devices share `kernel/headless.fragment` (systemd, Docker, cgroups v2, `nftables`, USB-C gadget/Ethernet). If your target device needs additional Kconfig symbols, place them in `devices/<codename>/kernel.fragment` — both Kleaf (`grapheneos-6.1` / `6.18`) and `mainline` (`kernel/merge_fragment.py`) merge it automatically.
+  All devices share `kernel/headless.fragment` (systemd, Docker, cgroups v2, `nftables`, USB-C gadget/Ethernet). If your target device needs additional Kconfig symbols (or wants to trim unrelated arm64 SoC families and compile Stage 1 drivers built-in `=y`, as in `devices/pdx223/kernel.fragment`), place them in `devices/<codename>/kernel.fragment` — both Kleaf (`grapheneos-6.1` / `6.18`) and `mainline` (`kernel/merge_fragment.py`) merge it automatically.
 </Aside>
+
+## Mainline Linux & Qualcomm Porting Features
+
+Bringing up **Sony Xperia 1 IV (`pdx223` / SM8450)** on upstream Linux `v7.3.8` introduced five reusable declarative primitives for mainline and Qualcomm ABL targets:
+
+### 1. `KERNEL_BACKEND="mainline"` (`kernel/build.sh <device>`)
+
+Point a profile at any pinned upstream Linux release or fork using `DEVICE_KERNEL_REPO`, `DEVICE_KERNEL_BRANCH`, `DEVICE_KERNEL_COMMIT`, `MAINLINE_DEFCONFIG`, `KERNEL_IMAGE` (`Image`, `Image.gz`, or `Image.lz4`), and `DTB_FILES`:
+
+- Applies ordered per-device patches from `devices/<codename>/patches/*.patch` in `BUILD_MODE=custom` (on `pdx223`, upstreamable hardware/driver patches `0001`–`0010` stay cleanly separated from downstream Sony ABL/Gunyah compatibility `0011`).
+- Merges `kernel/headless.fragment` + optional `devices/<codename>/kernel.fragment` onto `MAINLINE_DEFCONFIG` with `kernel/merge_fragment.py`, runs `olddefconfig`, and builds with standard arm64 `kbuild`.
+- Automatically resets cached clones before checking out commit bumps or switching to `BUILD_MODE=baseline`.
+
+### 2. DTBO Overlays & Symbol Validation (`DTBO_DTS_FILES` & `REQUIRED_DTB_SYMBOLS`)
+
+Many modern Qualcomm bootloaders (including Sony SM8450 ABL + Gunyah's `HypOverlay DT`) perform multi-overlay `libufdt` merging before booting Linux:
+
+- When `HAS_DTBO=1`, `kernel/build.sh` automatically sets `DTC_FLAGS="-@ -a 8"` (overridable via `MAINLINE_DTC_FLAGS`) so base DTBs export `/__symbols__`.
+- **`DTBO_DTS_FILES`** lists in-repo overlay `.dts` sources (e.g. `devices/pdx223/dtbo-noop.dts devices/pdx223/dtbo-noop-228.dts` for Waipio silicon IDs `0x1c9`/`0x1e2` and `0x228`). `kernel/build.sh` compiles each with `dtc -@ -a 8`, merge-tests every overlay against the base DTB using `fdtoverlay`, and packs `dtbo.img` (using `mkdtimg` / `mkdtboimg.py`, or a built-in pure-Python DTBO v0 packer).
+- **`REQUIRED_DTB_SYMBOLS`** (e.g. `firmware arch_timer tlmm`) enforces a fail-closed `fdtget` check on `/__symbols__` for every base DTB at build time — preventing silent boot failures such as Sony ABL aborting with `"Your device is corrupt"` when Gunyah's overlay targets missing labels.
+
+### 3. Single Platform Vendor Ramdisk (`VENDOR_BOOT_SINGLE_PLATFORM_RAMDISK=1`)
+
+When a Header v4 device compiles all Stage 1 boot drivers built-in (`=y`) and leaves `devices/<codename>/modules.boot` empty, setting `VENDOR_BOOT_SINGLE_PLATFORM_RAMDISK=1` tells `initramfs/build.sh` to skip the optional USB-NIC `dlkm` vendor ramdisk fragment and pack a single `platform` ramdisk fragment in `vendor_boot.img` (matching stock Sony SM8450 ABL expectations).
+
+### 4. AVB v1.0 SHA-256 Hash Footers (`AVB_HASH_FOOTER=1` & `tools/avb_footer.py`)
+
+Stock Qualcomm/Sony bootloaders often require valid AVB v1.0 `AVBf` hash footers padded to full partition size on `boot`, `vendor_boot`, and `dtbo` even when `vbmeta` verification is disabled:
+
+- Setting **`AVB_HASH_FOOTER=1`** instructs `initramfs/build.sh` to run the zero-dependency `tools/avb_footer.py add-hash-footer` tool on every generated boot partition image (`boot.img`, `init_boot.img`, `vendor_boot.img`, `vendor_kernel_boot.img`, `dtbo.img`) and verify final sizes against `<PART>_PARTITION_SIZE`.
+- For first-time CLI flashes on fresh slots where stock AVB is still enabled, `tools/avb_footer.py make-vbmeta-disabled --output vbmeta.img` generates a clean 4 KiB unsigned `AVB0` header with `flags=3` (`HASHTREE_DISABLED | VERIFICATION_DISABLED`).
+
+### 5. Zero-Blob Runtime Firmware Staging (`QCOM_FIRMWARE_SUBDIR`)
+
+Set **`QCOM_FIRMWARE_SUBDIR`** (e.g. `qcom/sm8450/Sony/nagara`) to enable runtime Qualcomm firmware staging in `mount-vendor.service` without redistributing any proprietary Qualcomm or OEM blobs:
+
+- `rootfs/build.sh` writes `QCOM_FIRMWARE_SUBDIR` into `/etc/headless-phone/vendor.conf` and installs any `EXTRA_ROOTFS_PACKAGES` (such as `firmware-qcom-soc`, `firmware-atheros`, `wireless-regdb`, `iw`, `protection-domain-mapper`, `qrtr-tools`, and `bluez`).
+- At boot, `mount-vendor.service` reads strictly from the device's own read-only partitions:
+  - **`super` (`vendor_<slot>` at `/vendor`):** Symlinks Adreno GPU firmware (`a730_zap.mbn`, `a730_sqe.fw`, `gmu_gen70000.bin`) into `/lib/firmware/updates/` and reads the single OEM `bdwlan.eXX` board ID (e.g. `0x8d`) for Bluetooth NVM selection.
+  - **Active-slot `modem_<slot>` (read-only VFAT, `ro,nosuid,nodev,noexec`):** Squashes split PIL ELF `.mdt` + `.bNN` segments into `/lib/firmware/updates/<QCOM_FIRMWARE_SUBDIR>/{adsp,cdsp,slpi}.mbn` and copies `*.jsn` PD manifests for `protection-domain-mapper`.
+  - **Active-slot `bluetooth_<slot>` (read-only VFAT, `ro,nosuid,nodev,noexec`):** Symlinks `hpbtfw21.tlv` and board-matched `hpnv21.b<id>` into `/lib/firmware/updates/qca/`.
+  - **Mainline Wi-Fi BDF fallback:** Extracts the reference WCN6855 hw2.1 BDF (`qmi-board-id=255`) from Debian's redistributable `firmware-atheros` `board-2.bin` into `/lib/firmware/updates/ath11k/WCN6855/hw2.1/board.bin`, avoiding incompatible Android `WLAN.HSP.2.0` BDFs on mainline `WLAN.HSP.1.1`.
+- Pair with `FASTBOOT_PRODUCTS` (space-separated fastboot `product` aliases embedded into `boot-manifest.json` and synced to `web/`) and `BUILD_*_RUNTIME=0` to skip GS101-only bionic C shims.
 
 ## Multi-Repo Kernel Patch Routing (`kernel/apply_patches.py`)
 
-GrapheneOS Kleaf trees split kernel code across **two separate Git repositories**: the common Android Common Kernel submodule (`common/ack` on 6.1, `common` on 6.18) and the top-level kernel super-repo (`private/google-modules/...`).
+GrapheneOS Kleaf trees (`grapheneos-6.1` / `grapheneos-6.18`) split kernel code across **two separate Git repositories**: the common Android Common Kernel submodule (`common/ack` on 6.1, `common` on 6.18) and the top-level kernel super-repo (`private/google-modules/...`). *(Single-repo `mainline` profiles instead place patches directly under `devices/<codename>/patches/*.patch`.)*
 
 `kernel/apply_patches.py` handles this cleanly and fail-closed:
 
@@ -132,6 +247,16 @@ GrapheneOS Kleaf trees split kernel code across **two separate Git repositories*
 |---|---|---|
 | `0001-allow-standard-linux-inet-sockets.patch` | `common/ack` (ACK) | Replaces Android's `CONFIG_ANDROID_PARANOID_NETWORK` `AID_INET` GID 3003 check in `af_inet.c` / `af_inet6.c` so non-root Linux daemons (`avahi-daemon`, `_apt`) and Docker containers can open standard IPv4/IPv6 sockets. |
 | `0002-bcmdhd-fix-non-dhd-netdev-type-confusion.patch` | `kernel_pixel_6.1` (super-repo) | Guards `dhd_ioctl_entry_local()` and `wl_cfg80211_dump_station()` across `bcm4383`/`4389`/`4390`/`4398` so `systemd-networkd`/`iw` querying hidden `aware_nmi0`/`p2p0` netdevs never triggers a kernel Oops. |
+
+## Feature Parity Checklist for New Devices
+
+Every new device port should stay as close to feature parity with Pixel 6 Pro (`raven`) and Sony Xperia 1 IV (`pdx223`) as the hardware and kernel allow. Work through the full 7-stage checklist in [`docs/device-parity-checklist.md`](https://github.com/dbech/headless-phone/blob/master/docs/device-parity-checklist.md) (and contributor invariants in [`AGENTS.md`](https://github.com/dbech/headless-phone/blob/master/AGENTS.md)) before marking a device verified:
+
+1. **Unified Hardware CLIs (`/usr/local/bin/*`):** Extend existing CLIs (`hw-status`, `flashlight`, `hw-buttons`, `audio-ctl`, `bt-ctl`, `nfc-ctl`, `wireless-power`, `power-metrics`) with standard Linux kernel backends (LED sysfs, multi-device evdev, ALSA/AudioReach, kernel BT MGMT, `NETLINK_GENERIC` NFC, `power_supply`, thermal zones) instead of leaving users on raw `sysfs` or one-off scripts.
+2. **System Daemons & Permissions:** Verify `os-upgrade` (`/etc/headless-kver` for 0-module kernels + `-ENODATA` resilience), `brownout-guard` (USB-PD/wireless supply detection), `charge-limit` (no boot stall when charge cap isn't exposed), `display-off` (render-only DRM), `usb-role` (`typec`/`udc`/`usb_role` udev triggers), `DISABLE_SERVICES` for opt-in daemons like `rmtfs.service`, `render`/`kvm`/`audio`/`video` user groups, and `packages/btop/`.
+3. **Zero-Blob Networking & Firmware:** Keep factory partitions strictly read-only (`ro=1` + `nosuid,nodev,noexec`), invalidate staged caches on A/B slot switch, and pin onboard Wi-Fi to `wlan0` (`10-*.link`) while forcing external USB Wi-Fi dongles to `wlx*` so `cloud-init` / WebUSB Wi-Fi provisioning works out of the box.
+4. **Portable Examples:** Verify `examples/frigate/setup.sh` auto-detects available accelerators and internal cameras, degrading cleanly to multi-core `--detector cpu` + external RTSP on non-GS101 targets.
+5. **Flashers, Safety Guardrails & CI:** Sync `web/src/generated/devices.json`, verify pre-flash header + AVB validation, add critical vendor calibration partitions to `tools/update-firmware.py` `FORBIDDEN_PARTITIONS`, wire `.github/workflows/ci.yml` (including Kconfig disabled-symbol checks and `DISABLE_SERVICES` rootfs checks), and document shared-`userdata` warnings + first-install `--vbmeta` commands in `devices/<codename>/README.md`.
 
 ## Syncing Device Profiles to the WebUSB Installer
 

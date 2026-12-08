@@ -1,0 +1,10 @@
+# Keep onboard Qualcomm PCIe Wi-Fi named wlan0 so cloud-init / Netplan
+# flash-time Wi-Fi provisioning (wifis: wlan0:) matches both platform/SDIO
+# Wi-Fi (Pixel) and PCIe ath11k Wi-Fi (Sony Xperia 1 IV) without affecting
+# external USB Wi-Fi adapters or wired USB Ethernet interfaces.
+[Match]
+Driver=ath11k_pci
+Type=wlan
+
+[Link]
+Name=wlan0

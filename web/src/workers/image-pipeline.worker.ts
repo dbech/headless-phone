@@ -162,13 +162,13 @@ async function handlePrepareBootBundle(
 
   const wanted = new Map<string, number>([
     ["boot.img", req.partitionLimits.boot],
-    ["vendor_boot.img", req.partitionLimits.vendor_boot],
-    ["dtbo.img", req.partitionLimits.dtbo],
-    ["init_boot.img", req.partitionLimits.init_boot],
     ["SHA256SUMS.txt", 256 * 1024],
     ["build-info.txt", 256 * 1024],
     ["boot-manifest.json", 256 * 1024],
   ]);
+  if (req.requireVendorBoot) wanted.set("vendor_boot.img", req.partitionLimits.vendor_boot);
+  if (req.requireDtbo) wanted.set("dtbo.img", req.partitionLimits.dtbo);
+  if (req.requireInitBoot) wanted.set("init_boot.img", req.partitionLimits.init_boot);
   const tar = new StreamingTarExtractor({ wantedFiles: wanted, maxEntries: 256 });
   const outerHasher = new StreamingSha256();
 
@@ -215,26 +215,26 @@ async function handlePrepareBootBundle(
 
   const extracted = tar.finish();
   const bootImg = extracted.get("boot.img");
-  const vendorBootImg = extracted.get("vendor_boot.img");
-  const dtboImg = extracted.get("dtbo.img");
-  const initBootImg = extracted.get("init_boot.img");
+  const vendorBootImg = req.requireVendorBoot ? extracted.get("vendor_boot.img") : undefined;
+  const dtboImg = req.requireDtbo ? extracted.get("dtbo.img") : undefined;
+  const initBootImg = req.requireInitBoot ? extracted.get("init_boot.img") : undefined;
 
-  if (!bootImg || !vendorBootImg || !dtboImg) {
-    throw new Error("Boot bundle is missing required image(s) (expected boot.img, vendor_boot.img, dtbo.img).");
-  }
-  if (req.requireInitBoot && !initBootImg) {
-    throw new Error("Device profile requires init_boot.img, but it was not found in the boot bundle.");
+  const missing: string[] = [];
+  if (!bootImg) missing.push("boot.img");
+  if (req.requireVendorBoot && !vendorBootImg) missing.push("vendor_boot.img");
+  if (req.requireDtbo && !dtboImg) missing.push("dtbo.img");
+  if (req.requireInitBoot && !initBootImg) missing.push("init_boot.img");
+  if (missing.length > 0) {
+    throw new Error(`Boot bundle is missing required image(s): ${missing.join(", ")}.`);
   }
 
   const innerSumsRaw = extracted.get("SHA256SUMS.txt");
   const innerSha256: Record<string, string> = {};
   let innerVerified = false;
 
-  const imagesToVerify: Array<[string, Uint8Array]> = [
-    ["boot.img", bootImg],
-    ["vendor_boot.img", vendorBootImg],
-    ["dtbo.img", dtboImg],
-  ];
+  const imagesToVerify: Array<[string, Uint8Array]> = [["boot.img", bootImg!]];
+  if (vendorBootImg) imagesToVerify.push(["vendor_boot.img", vendorBootImg]);
+  if (dtboImg) imagesToVerify.push(["dtbo.img", dtboImg]);
   if (initBootImg) imagesToVerify.push(["init_boot.img", initBootImg]);
 
   if (innerSumsRaw) {
@@ -261,15 +261,17 @@ async function handlePrepareBootBundle(
   const bootManifestText = bootManifestRaw ? new TextDecoder("utf-8").decode(bootManifestRaw) : undefined;
 
   if (req.expectedDevice) {
-    assertBootBundleDeviceMatch(req.expectedDevice, bootManifestText, buildInfoText);
+    assertBootBundleDeviceMatch(req.expectedDevice, bootManifestText, buildInfoText, req.connectedProduct);
   }
 
-  const transferables: Transferable[] = [bootImg.buffer, vendorBootImg.buffer, dtboImg.buffer];
+  const transferables: Transferable[] = [bootImg!.buffer];
+  if (vendorBootImg) transferables.push(vendorBootImg.buffer);
+  if (dtboImg) transferables.push(dtboImg.buffer);
   if (initBootImg) transferables.push(initBootImg.buffer);
 
   return {
     result: {
-      bootImg,
+      bootImg: bootImg!,
       vendorBootImg,
       dtboImg,
       initBootImg,

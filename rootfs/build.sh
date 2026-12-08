@@ -154,6 +154,11 @@ PACKAGES=(
   less
   vim-tiny
 )
+if [[ -n "${EXTRA_ROOTFS_PACKAGES:-}" ]]; then
+  for extra_pkg in ${EXTRA_ROOTFS_PACKAGES}; do
+    PACKAGES+=("${extra_pkg}")
+  done
+fi
 
 EXTRA_MIRRORS=()
 DOCKER_HOOKS=()
@@ -164,17 +169,41 @@ GPU_HOOKS=()
 SENSORS_HOOKS=()
 GNSS_HOOKS=()
 BTOP_HOOKS=()
-USER_GROUPS="sudo,dialout,plugdev,kvm,audio,video"
+USER_GROUPS="sudo,dialout,plugdev,kvm,audio,video,render"
 ENABLE_SERVICES="systemd-networkd.service systemd-resolved.service systemd-timesyncd.service ssh.service avahi-daemon.service firstboot-setup.service mount-vendor.service mark-boot-ok.service usb-role.service charge-limit.service brownout-guard.service apt-repo-sync.service"
+DISABLE_SERVICES="${DISABLE_SERVICES:-}"
+DISABLE_SERVICE_HOOKS=()
+if [[ -n "${DISABLE_SERVICES}" ]]; then
+  DISABLE_SERVICE_HOOKS+=(
+    --customize-hook="chroot \"\$1\" systemctl disable ${DISABLE_SERVICES}"
+  )
+  for dsvc in ${DISABLE_SERVICES}; do
+    DISABLE_SERVICE_HOOKS+=(
+      --customize-hook="test ! -e \"\$1/etc/systemd/system/multi-user.target.wants/${dsvc}\" && test ! -L \"\$1/etc/systemd/system/multi-user.target.wants/${dsvc}\""
+    )
+  done
+fi
 
 # Stage device metadata and modprobe files directly on the host so arbitrary characters
 # (e.g. apostrophes in DEVICE_NAME) are never interpolated into mmdebstrap hook shell strings.
 printf '%s\n' "${DEVICE}" > "${CONF_STAGE}/device"
+DEFAULT_HAS_VENDOR_BOOT="0"
+if (( ${BOOT_HEADER_VERSION:-4} >= 3 )); then
+  DEFAULT_HAS_VENDOR_BOOT="1"
+fi
 {
   printf 'DEVICE_CODENAME=%s\n' "${DEVICE}"
   printf 'DEVICE_NAME=%s\n' "${DEVICE_NAME:-${DEVICE}}"
   printf 'DEVICE_SOC=%s\n' "${DEVICE_SOC:-unknown}"
   printf 'KERNEL_BACKEND=%s\n' "${KERNEL_BACKEND:-unknown}"
+  printf 'AVB_HASH_FOOTER=%s\n' "${AVB_HASH_FOOTER:-0}"
+  printf 'BOOT_HEADER_VERSION=%s\n' "${BOOT_HEADER_VERSION:-4}"
+  printf 'HAS_INIT_BOOT=%s\n' "${HAS_INIT_BOOT:-0}"
+  printf 'HAS_VENDOR_BOOT=%s\n' "${HAS_VENDOR_BOOT:-${DEFAULT_HAS_VENDOR_BOOT}}"
+  printf 'HAS_VENDOR_KERNEL_BOOT=%s\n' "${HAS_VENDOR_KERNEL_BOOT:-0}"
+  printf 'HAS_DTBO=%s\n' "${HAS_DTBO:-1}"
+  printf 'REQUIRED_DTB_SYMBOLS=%s\n' "${REQUIRED_DTB_SYMBOLS:-}"
+  printf 'CHARGE_LIMIT_ENABLED=%s\n' "${CHARGE_LIMIT_ENABLED:-1}"
 } > "${CONF_STAGE}/device.conf"
 {
   printf 'BOOTCTRL_BACKEND=%s\n' "${BOOTCTRL_BACKEND:-none}"
@@ -184,6 +213,8 @@ printf '%s\n' "${DEVICE}" > "${CONF_STAGE}/device"
 {
   printf 'WIFI_MODULE=%s\n' "${WIFI_MODULE:-}"
   printf 'VENDOR_MODULES=%s\n' "${VENDOR_MODULES:-}"
+  printf 'QCOM_FIRMWARE_SUBDIR=%s\n' "${QCOM_FIRMWARE_SUBDIR:-}"
+  printf 'QCOM_AUDIOREACH_TPLG=%s\n' "${QCOM_AUDIOREACH_TPLG:-}"
 } > "${CONF_STAGE}/vendor.conf"
 chmod 0644 "${CONF_STAGE}/device" "${CONF_STAGE}/device.conf" "${CONF_STAGE}/bootctrl.conf" "${CONF_STAGE}/vendor.conf"
 
@@ -340,6 +371,15 @@ echo "=== Packaging headless-phone-system-${DEVICE}.tar.zst OTA bundle ==="
 python3 "${REPO_ROOT}/rootfs/build_system_bundle.py" "${SYSTEM_BUNDLE_ARGS[@]}"
 chmod 0644 "${CONF_STAGE}/installed-system-manifest.json"
 
+# Stage overlay and modules archive in world-readable CONF_STAGE (/tmp) so
+# mmdebstrap --mode=unshare hooks can read them even when REPO_ROOT/OUT_DIR live
+# inside a 0700 home/worktree directory.
+cp -a "${REPO_ROOT}/rootfs/overlay" "${CONF_STAGE}/overlay"
+find "${CONF_STAGE}/overlay" -type d -exec chmod 0755 {} +
+find "${CONF_STAGE}/overlay" -type f -exec chmod a+r {} +
+cp -a "${MODULES_TAR}" "${CONF_STAGE}/modules.tar.zst"
+chmod 0644 "${CONF_STAGE}/modules.tar.zst"
+
 PKG_CSV="$(IFS=,; echo "${PACKAGES[*]}")"
 
 echo "=== Bootstrapping Debian ${DEBIAN_SUITE} (arm64, mode=${BOOTSTRAP_MODE}, docker=${INSTALL_DOCKER}) for ${DEVICE} ==="
@@ -349,11 +389,11 @@ mmdebstrap \
   --variant=minbase \
   --components="main,non-free-firmware" \
   --include="${PKG_CSV}" \
-  --customize-hook="set -eu; tar -C '${REPO_ROOT}/rootfs/overlay' --exclude='__pycache__' --exclude='*.pyc' -cf - . | tar --keep-directory-symlink --no-same-owner --no-same-permissions -C \"\$1\" -xf -; for d in \"\$1/etc/headless-phone\" \"\$1/etc/cloud/cloud.cfg.d\" \"\$1/etc/ssh/sshd_config.d\" \"\$1/etc/sysctl.d\" \"\$1/etc/systemd\" \"\$1/etc/tmpfiles.d\" \"\$1/etc/udev/rules.d\" \"\$1/etc/modules-load.d\"; do if [ -d \"\$d\" ]; then find \"\$d\" -type f -exec chmod 0644 {} +; fi; done; bash '${REPO_ROOT}/rootfs/overlay/usr/local/sbin/apt-repo-sync' --root \"\$1\"" \
+  --customize-hook="set -eu; tar -C '${CONF_STAGE}/overlay' --exclude='__pycache__' --exclude='*.pyc' -cf - . | tar --keep-directory-symlink --no-same-owner --no-same-permissions -C \"\$1\" -xf -; for d in \"\$1/etc/headless-phone\" \"\$1/etc/cloud/cloud.cfg.d\" \"\$1/etc/ssh/sshd_config.d\" \"\$1/etc/sysctl.d\" \"\$1/etc/systemd\" \"\$1/etc/tmpfiles.d\" \"\$1/etc/udev/rules.d\" \"\$1/etc/modules-load.d\"; do if [ -d \"\$d\" ]; then find \"\$d\" -type f -exec chmod 0644 {} +; fi; done; bash '${CONF_STAGE}/overlay/usr/local/sbin/apt-repo-sync' --root \"\$1\"" \
   --customize-hook="install -d -m 0755 \"\$1/etc/headless-phone\" && install -m 0644 '${CONF_STAGE}/device' \"\$1/etc/headless-phone/device\" && install -m 0644 '${CONF_STAGE}/device.conf' \"\$1/etc/headless-phone/device.conf\" && install -m 0644 '${CONF_STAGE}/bootctrl.conf' \"\$1/etc/headless-phone/bootctrl.conf\" && install -m 0644 '${CONF_STAGE}/vendor.conf' \"\$1/etc/headless-phone/vendor.conf\"" \
   --customize-hook="printf '%s\n' 'headless-phone' > \"\$1/etc/hostname\"" \
-  --customize-hook="tar --keep-directory-symlink --zstd -xf '${MODULES_TAR}' -C \"\$1\"" \
-  --customize-hook="chroot \"\$1\" sh -c 'for g in plugdev kvm audio video; do getent group \"\$g\" >/dev/null || groupadd -r \"\$g\"; done; useradd -m -s /bin/bash -G ${USER_GROUPS} \"${DEFAULT_USER}\"'" \
+  --customize-hook="tar --keep-directory-symlink --zstd -xf '${CONF_STAGE}/modules.tar.zst' -C \"\$1\"" \
+  --customize-hook="chroot \"\$1\" sh -c 'for g in plugdev kvm audio video render; do getent group \"\$g\" >/dev/null || groupadd -r \"\$g\"; done; useradd -m -s /bin/bash -G ${USER_GROUPS} \"${DEFAULT_USER}\"'" \
   --customize-hook="printf '%s:%s\n' '${DEFAULT_USER}' '${DEFAULT_PASS}' | chroot \"\$1\" chpasswd" \
   --customize-hook="printf '%s ALL=(ALL) NOPASSWD:ALL\n' '${DEFAULT_USER}' > \"\$1/etc/sudoers.d/90-headless-phone\" && chmod 0440 \"\$1/etc/sudoers.d/90-headless-phone\"" \
   --customize-hook="chroot \"\$1\" passwd -l root" \
@@ -363,6 +403,7 @@ mmdebstrap \
   --customize-hook="install -d -m 0700 -o 0 -g 0 \"\$1/var/lib/cloud/seed/nocloud\"" \
   --customize-hook="chroot \"\$1\" systemctl enable ${ENABLE_SERVICES}" \
   --customize-hook="chroot \"\$1\" systemctl mask systemd-backlight@.service" \
+  "${DISABLE_SERVICE_HOOKS[@]}" \
   --customize-hook="ln -sf /run/systemd/resolve/stub-resolv.conf \"\$1/etc/resolv.conf\"" \
   --customize-hook="printf 'deb [signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] %s %s main non-free-firmware\ndeb [signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] %s %s-updates main non-free-firmware\ndeb [signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] https://security.debian.org/debian-security %s-security main non-free-firmware\n' '${DEBIAN_MIRROR}' '${DEBIAN_SUITE}' '${DEBIAN_MIRROR}' '${DEBIAN_SUITE}' '${DEBIAN_SUITE}' > \"\$1/etc/apt/sources.list\" && chmod 0644 \"\$1/etc/apt/sources.list\"" \
   "${MODPROBE_HOOKS[@]}" \

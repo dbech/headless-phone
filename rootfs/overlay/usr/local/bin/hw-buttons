@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""Pixel 6 / 6 Pro (GS101) physical hardware buttons CLI (`gpio_keys`).
+"""Physical hardware buttons CLI (Linux evdev across PMIC & GPIO key devices).
 
-Monitors the physical Power, Volume Up, and Volume Down buttons via Linux
-evdev (`/dev/input/event*` matching `gpio_keys`), reporting press, release,
-and short/long-press duration for headless automation triggers.
+Monitors physical buttons — Power, Volume Up, Volume Down, and two-stage Camera
+Focus/Shutter (e.g. Sony Xperia 1 IV) — concurrently across all discovered Linux
+evdev button devices (`gpio_keys`, `gpio-keys`, `pmic_pwrkey`, `pmic_resin`,
+`pm8941_pwrkey`, `pon_pwrkey`), reporting press, release, and short/long-press
+duration for headless automation triggers.
 
 Subcommands:
-  info     Show gpio_keys input device path and supported key mappings.
+  info     Show discovered button input devices and supported key mappings.
   watch    Stream button press/release events (plain text or NDJSON).
   wait     Wait for a single matching button press/release (exit 124 on timeout).
 
@@ -19,42 +21,94 @@ import argparse
 import json
 import os
 import pathlib
+import re
 import select
 import signal
 import struct
 import sys
 import time
-from typing import Any
+from typing import Any, Sequence
 
 DEFAULT_INPUT_SYSFS = pathlib.Path("/sys/class/input")
+DEFAULT_DEV_INPUT = pathlib.Path("/dev/input")
 
 INPUT_EVENT_FMT = "<qqHHi"
 INPUT_EVENT_SIZE = struct.calcsize(INPUT_EVENT_FMT)
 EV_KEY = 0x01
 
+BUTTON_DEVICE_NAMES: tuple[str, ...] = (
+    "gpio_keys",
+    "gpio-keys",
+    "pmic_pwrkey",
+    "pmic_resin",
+    "pm8941_pwrkey",
+    "pon_pwrkey",
+)
+
 KEY_CODE_NAMES: dict[int, str] = {
     114: "vol_down",
     115: "vol_up",
     116: "power",
+    212: "camera_shutter",
+    528: "camera_focus",
 }
 NAME_TO_KEY_CODE: dict[str, int] = {v: k for k, v in KEY_CODE_NAMES.items()}
 
+_EVENT_NUM_RE = re.compile(r"^event(\d+)$")
 
-def find_gpio_keys_device(input_sysfs: pathlib.Path = DEFAULT_INPUT_SYSFS) -> pathlib.Path | None:
+
+def _event_sort_key(entry: pathlib.Path) -> tuple[int, str]:
+    m = _EVENT_NUM_RE.match(entry.name)
+    return (int(m.group(1)) if m else 1_000_000, entry.name)
+
+
+def find_gpio_keys_device(
+    input_sysfs: pathlib.Path = DEFAULT_INPUT_SYSFS,
+    dev_input: pathlib.Path = DEFAULT_DEV_INPUT,
+) -> pathlib.Path | None:
     """Locate the /dev/input/eventN device belonging to gpio_keys."""
     if not input_sysfs.is_dir():
         return None
-    for entry in sorted(input_sysfs.glob("event*")):
+    for entry in sorted(input_sysfs.glob("event*"), key=_event_sort_key):
         name_file = entry / "device" / "name"
         try:
             name = name_file.read_text(encoding="utf-8", errors="replace").strip()
         except OSError:
             continue
         if name == "gpio_keys":
-            dev = pathlib.Path("/dev/input") / entry.name
+            dev = dev_input / entry.name
             if dev.exists():
                 return dev
     return None
+
+
+def find_button_devices(
+    input_sysfs: pathlib.Path = DEFAULT_INPUT_SYSFS,
+    dev_input: pathlib.Path = DEFAULT_DEV_INPUT,
+) -> list[tuple[pathlib.Path, str]]:
+    """Discover all physical button evdev devices, deduplicated and sorted by event number."""
+    if not input_sysfs.is_dir():
+        return []
+    allowed = {n.lower() for n in BUTTON_DEVICE_NAMES}
+    found: list[tuple[pathlib.Path, str]] = []
+    seen: set[pathlib.Path] = set()
+    for entry in sorted(input_sysfs.glob("event*"), key=_event_sort_key):
+        name_file = entry / "device" / "name"
+        try:
+            name = name_file.read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            continue
+        if name.lower() not in allowed:
+            continue
+        dev = dev_input / entry.name
+        if not dev.exists():
+            continue
+        resolved = dev.resolve()
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        found.append((dev, name))
+    return found
 
 
 class ButtonTracker:
@@ -96,37 +150,63 @@ class ButtonTracker:
         }
 
 
-def _resolve_device(args: argparse.Namespace) -> pathlib.Path:
+def _resolve_devices(args: argparse.Namespace) -> list[tuple[pathlib.Path, str]]:
     if args.device:
         dev = pathlib.Path(args.device)
         if not dev.exists():
             raise FileNotFoundError(f"input device {dev} does not exist")
-        return dev
-    dev = find_gpio_keys_device()
-    if dev is None:
-        raise FileNotFoundError("gpio_keys input device not found under /sys/class/input")
-    return dev
+        name_file = DEFAULT_INPUT_SYSFS / dev.name / "device" / "name"
+        try:
+            name = name_file.read_text(encoding="utf-8", errors="replace").strip() or "custom"
+        except OSError:
+            name = "custom"
+        return [(dev, name)]
+    devices = find_button_devices()
+    if not devices:
+        raise FileNotFoundError("no physical button input devices found under /sys/class/input")
+    return devices
+
+
+def _resolve_device(args: argparse.Namespace) -> pathlib.Path:
+    return _resolve_devices(args)[0][0]
 
 
 def cmd_info(args: argparse.Namespace) -> int:
-    dev = find_gpio_keys_device() if not args.device else pathlib.Path(args.device)
-    exists = dev is not None and dev.exists()
+    if args.device:
+        dev = pathlib.Path(args.device)
+        exists = dev.exists()
+        name_file = DEFAULT_INPUT_SYSFS / dev.name / "device" / "name"
+        try:
+            dname = name_file.read_text(encoding="utf-8", errors="replace").strip() or "custom"
+        except OSError:
+            dname = "custom"
+        found = [(dev, dname)] if exists else []
+        primary = str(dev)
+    else:
+        found = find_button_devices()
+        exists = bool(found)
+        primary = str(found[0][0]) if found else None
+
     data = {
-        "device": str(dev) if dev else None,
+        "device": primary,
+        "devices": [{"device": str(p), "name": n} for p, n in found],
         "present": exists,
         "keys": KEY_CODE_NAMES,
     }
     if args.json:
         print(json.dumps(data, indent=2))
     else:
-        print(f"Physical Buttons (gpio_keys): {'READY' if exists else 'MISSING'}")
-        print(f"  Device: {data['device'] or 'none'}")
-        print("  Keys:   " + ", ".join(f"{name}({code})" for code, name in sorted(KEY_CODE_NAMES.items())))
+        dev_summary = ", ".join(f"{p} ({n})" for p, n in found) if found else "none"
+        print(f"Physical Buttons: {'READY' if exists else 'MISSING'}")
+        print(f"  Device:  {data['device'] or 'none'}")
+        if len(found) > 1:
+            print(f"  Devices: {dev_summary}")
+        print("  Keys:    " + ", ".join(f"{name}({code})" for code, name in sorted(KEY_CODE_NAMES.items())))
     return 0 if exists else 1
 
 
 def _stream_events(
-    dev: pathlib.Path,
+    devs: pathlib.Path | Sequence[pathlib.Path],
     *,
     long_press_ms: int,
     duration_s: float = 0.0,
@@ -140,17 +220,32 @@ def _stream_events(
         nonlocal stop
         stop = True
 
-    signal.signal(signal.SIGINT, _on_sig)
-    signal.signal(signal.SIGTERM, _on_sig)
+    prev_int = signal.signal(signal.SIGINT, _on_sig)
+    prev_term = signal.signal(signal.SIGTERM, _on_sig)
 
-    tracker = ButtonTracker(long_press_ms=long_press_ms)
+    dev_list: list[pathlib.Path] = [devs] if isinstance(devs, pathlib.Path) else list(devs)
+    if not dev_list:
+        signal.signal(signal.SIGINT, prev_int)
+        signal.signal(signal.SIGTERM, prev_term)
+        raise FileNotFoundError("no button input devices provided")
+
     deadline = time.monotonic() + duration_s if duration_s > 0 else None
     seen = 0
 
-    fd = os.open(str(dev), os.O_RDONLY | os.O_NONBLOCK)
+    open_fds: list[int] = []
+    fd_to_dev: dict[int, str] = {}
+    bufs: dict[int, bytearray] = {}
+    trackers: dict[int, ButtonTracker] = {}
     try:
-        buf = bytearray()
-        while not stop:
+        for dev in dev_list:
+            fd = os.open(str(dev), os.O_RDONLY | os.O_NONBLOCK)
+            open_fds.append(fd)
+            fd_to_dev[fd] = str(dev)
+            bufs[fd] = bytearray()
+            trackers[fd] = ButtonTracker(long_press_ms=long_press_ms)
+
+        active_fds = list(open_fds)
+        while not stop and active_fds:
             if deadline is not None:
                 rem = deadline - time.monotonic()
                 if rem <= 0:
@@ -159,50 +254,61 @@ def _stream_events(
             else:
                 poll_timeout = 0.25
 
-            rlist, _, _ = select.select([fd], [], [], poll_timeout)
+            rlist, _, _ = select.select(active_fds, [], [], poll_timeout)
             if not rlist:
                 continue
-            try:
-                chunk = os.read(fd, INPUT_EVENT_SIZE * 32)
-            except BlockingIOError:
-                continue
-            if not chunk:
-                break
-            buf.extend(chunk)
-            while len(buf) >= INPUT_EVENT_SIZE:
-                raw = bytes(buf[:INPUT_EVENT_SIZE])
-                del buf[:INPUT_EVENT_SIZE]
-                sec, usec, ev_type, ev_code, ev_val = struct.unpack(INPUT_EVENT_FMT, raw)
-                ev = tracker.feed_raw_event(sec, usec, ev_type, ev_code, ev_val)
-                if ev is None:
+            for fd in rlist:
+                try:
+                    chunk = os.read(fd, INPUT_EVENT_SIZE * 32)
+                except BlockingIOError:
                     continue
-                if wait_key is not None:
-                    if ev["action"] != "release":
+                if not chunk:
+                    active_fds.remove(fd)
+                    continue
+                buf = bufs[fd]
+                buf.extend(chunk)
+                tracker = trackers[fd]
+                while len(buf) >= INPUT_EVENT_SIZE:
+                    raw = bytes(buf[:INPUT_EVENT_SIZE])
+                    del buf[:INPUT_EVENT_SIZE]
+                    sec, usec, ev_type, ev_code, ev_val = struct.unpack(INPUT_EVENT_FMT, raw)
+                    ev = tracker.feed_raw_event(sec, usec, ev_type, ev_code, ev_val)
+                    if ev is None:
                         continue
-                    if wait_key != "any" and ev["key"] != wait_key:
-                        continue
+                    ev["device"] = fd_to_dev[fd]
+                    if wait_key is not None:
+                        if ev["action"] != "release":
+                            continue
+                        if wait_key != "any" and ev["key"] != wait_key:
+                            continue
+                        if as_json:
+                            print(json.dumps(ev), flush=True)
+                        else:
+                            print(f"{ev['key']} {ev['press_type'] or 'release'} ({ev['duration_ms']} ms)", flush=True)
+                        return 0
+                    seen += 1
                     if as_json:
                         print(json.dumps(ev), flush=True)
                     else:
-                        print(f"{ev['key']} {ev['press_type'] or 'release'} ({ev['duration_ms']} ms)", flush=True)
-                    return 0
-                seen += 1
-                if as_json:
-                    print(json.dumps(ev), flush=True)
-                else:
-                    extra = f" ({ev['press_type']}, {ev['duration_ms']} ms)" if ev["duration_ms"] is not None else ""
-                    print(f"[{ev['timestamp']:.3f}] {ev['key']:8s} {ev['action']}{extra}", flush=True)
-                if max_events > 0 and seen >= max_events:
-                    return 0
+                        extra = f" ({ev['press_type']}, {ev['duration_ms']} ms)" if ev["duration_ms"] is not None else ""
+                        print(f"[{ev['timestamp']:.3f}] {ev['key']:14s} {ev['action']}{extra}", flush=True)
+                    if max_events > 0 and seen >= max_events:
+                        return 0
     finally:
-        os.close(fd)
+        for fd in open_fds:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        signal.signal(signal.SIGINT, prev_int)
+        signal.signal(signal.SIGTERM, prev_term)
     return 1 if wait_key is not None else 0
 
 
 def cmd_watch(args: argparse.Namespace) -> int:
-    dev = _resolve_device(args)
+    devs = [p for p, _ in _resolve_devices(args)]
     return _stream_events(
-        dev,
+        devs,
         long_press_ms=args.long_press_ms,
         duration_s=args.duration,
         max_events=args.count,
@@ -211,9 +317,9 @@ def cmd_watch(args: argparse.Namespace) -> int:
 
 
 def cmd_wait(args: argparse.Namespace) -> int:
-    dev = _resolve_device(args)
+    devs = [p for p, _ in _resolve_devices(args)]
     return _stream_events(
-        dev,
+        devs,
         long_press_ms=args.long_press_ms,
         duration_s=args.timeout,
         wait_key=args.key,
@@ -222,22 +328,33 @@ def cmd_wait(args: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="hw-buttons", description="Pixel 6 / 6 Pro physical hardware buttons CLI (gpio_keys)")
-    p.add_argument("--device", default=None, help="Explicit /dev/input/eventN path")
+    p = argparse.ArgumentParser(
+        prog="hw-buttons",
+        description="Physical hardware buttons CLI across Linux evdev key devices",
+    )
+    p.add_argument("--device", default=None, help="Explicit /dev/input/eventN path (overrides auto-discovery)")
     p.add_argument("--long-press-ms", type=int, default=1000, help="Long-press threshold in ms (default: 1000)")
     p.add_argument("--json", action="store_true", help="Emit JSON output")
 
     sub = p.add_subparsers(dest="command", required=True)
-    sub.add_parser("info", help="Show gpio_keys device status").set_defaults(func=cmd_info)
+    p_info = sub.add_parser("info", help="Show discovered button input device status")
+    p_info.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+    p_info.set_defaults(func=cmd_info)
 
     p_watch = sub.add_parser("watch", help="Stream physical button events")
     p_watch.add_argument("--duration", type=float, default=0.0, help="Stop after N seconds (0 = infinite)")
     p_watch.add_argument("--count", type=int, default=0, help="Stop after N events (0 = infinite)")
+    p_watch.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
     p_watch.set_defaults(func=cmd_watch)
 
     p_wait = sub.add_parser("wait", help="Wait for a single matching button press/release")
-    p_wait.add_argument("--key", choices=("any", "power", "vol_up", "vol_down"), default="any")
+    p_wait.add_argument(
+        "--key",
+        choices=("any", "power", "vol_up", "vol_down", "camera_focus", "camera_shutter"),
+        default="any",
+    )
     p_wait.add_argument("--timeout", type=float, default=30.0, help="Timeout in seconds (0 = infinite)")
+    p_wait.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
     p_wait.set_defaults(func=cmd_wait)
     return p
 

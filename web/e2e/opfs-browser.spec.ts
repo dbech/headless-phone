@@ -75,10 +75,13 @@ test("renders the 3-step installer, gates experimental devices and Frigate, expo
     page.getByRole("contentinfo").getByRole("link", { name: "Docs", exact: true })
   ).toHaveAttribute("href", "https://docs.headless-phone.funnyhat.club/");
 
-  // Step 1: Configure. Only the verified device is offered by default.
+  // Step 1: Configure. Verified devices (raven, pdx223) are offered by default; experimental ones stay hidden.
   await expect(page.getByRole("heading", { name: "Configure", exact: true })).toBeVisible();
-  await expect(page.getByText("Google Pixel 6 Pro", { exact: true })).toBeVisible();
-  await expect(page.getByText(/Google Pixel 6 \(oriole\)|Google Pixel 6$/)).toHaveCount(0);
+  const deviceSelect = page.getByRole("combobox", { name: "Phone", exact: true });
+  await expect(deviceSelect).toHaveValue("raven");
+  await expect(deviceSelect.locator("option", { hasText: "Google Pixel 6 Pro (raven)" })).toHaveCount(1);
+  await expect(deviceSelect.locator("option", { hasText: "Sony Xperia 1 IV (pdx223)" })).toHaveCount(1);
+  await expect(deviceSelect.locator("option", { hasText: "Google Pixel 6 (oriole)" })).toHaveCount(0);
 
   // Experimental devices stay hidden until explicitly opted into.
   await page.getByText("Image options", { exact: true }).click();
@@ -91,11 +94,11 @@ test("renders the 3-step installer, gates experimental devices and Frigate, expo
   await expect(page.getByRole("button", { name: "Continue to Connect" })).toBeEnabled();
 
   await page.getByLabel("Show experimental devices").check();
-  const deviceSelect = page.getByRole("combobox", { name: "Phone", exact: true });
   await expect(deviceSelect.locator("option", { hasText: "Google Pixel 6 (oriole)" })).toHaveCount(1);
   await expect(deviceSelect).toHaveValue("raven");
   await page.getByLabel("Show experimental devices").uncheck();
-  await expect(deviceSelect).toHaveCount(0);
+  await expect(deviceSelect.locator("option", { hasText: "Google Pixel 6 (oriole)" })).toHaveCount(0);
+  await expect(deviceSelect.locator("option", { hasText: "Sony Xperia 1 IV (pdx223)" })).toHaveCount(1);
 
   // Latest release loads and is selected.
   await expect(page.getByRole("combobox", { name: "Release", exact: true })).toHaveValue("v0.1.0");
@@ -142,7 +145,7 @@ test("renders the 3-step installer, gates experimental devices and Frigate, expo
   // Step 2: Connect.
   await page.getByRole("button", { name: "Continue to Connect" }).click();
   await expect(page.getByRole("heading", { name: "Connect", exact: true })).toBeVisible();
-  await expect(page.getByRole("button", { name: "Connect Pixel" })).toBeEnabled();
+  await expect(page.getByRole("button", { name: "Connect phone" })).toBeEnabled();
   await expect(page.getByRole("button", { name: "Continue to Install" })).toBeDisabled();
 
   expect(consoleErrors).toEqual([]);

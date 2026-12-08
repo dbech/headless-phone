@@ -102,10 +102,14 @@ Copy `examples/frigate/` to the phone (or clone the repo on the phone) and run `
     ```
   </TabItem>
 
-  <TabItem label="External RTSP Cameras Only (TPU NVR)">
+  <TabItem label="External RTSP Cameras Only (TPU or Non-Pixel CPU)">
     ```bash
-    # Skips internal camera publisher; uses Tensor Edge TPU for LAN IP cameras
+    # On Pixel 6 / 6 Pro (GS101): auto-selects Tensor Edge TPU (~270 FPS)
+    # On Sony Xperia 1 IV (pdx223) / other non-GS101 devices: auto-selects multi-core CPU (--detector cpu)
     sudo bash examples/frigate/setup.sh --no-camera
+
+    # Explicit multi-core CPU override (e.g. 4 threads on Snapdragon 8 Gen 1):
+    sudo bash examples/frigate/setup.sh --no-camera --detector cpu --cpu-threads 4
     ```
 
     Then add your external LAN RTSP camera streams under `cameras:` in `/var/lib/headless-frigate/config/config.yml` (see the commented `front_door` template in `examples/frigate/config.yml`) and restart Frigate:
@@ -114,7 +118,7 @@ Copy `examples/frigate/` to the phone (or clone the repo on the phone) and run `
     sudo docker compose -f /var/lib/headless-frigate/docker-compose.yml restart frigate
     ```
 
-    Because the Tensor Edge TPU sustains **~270 FPS** on MobileDet COCO, a single Pixel 6 / 6 Pro can serve object detection for dozens of 5 FPS LAN camera feeds.
+    On Pixel 6 / 6 Pro, the Tensor Edge TPU sustains **~270 FPS** on MobileDet COCO. On non-GS101 devices like Sony Xperia 1 IV (`pdx223`), `setup.sh` skips GS101-only `frigate-tpu.service` and `frigate-camera.service` automatically and uses Frigate's built-in `/cpu_model.tflite` across the 8-core Snapdragon 8 Gen 1.
   </TabItem>
 
   <TabItem label="Custom Resolution & Detect Override">
@@ -162,7 +166,9 @@ Copy `examples/frigate/` to the phone (or clone the repo on the phone) and run `
 |---|---|---|
 | `--cameras <LIST>` | *(choose one)* | 1–2 comma-separated aliases, raw specs (`N`/`N.P`), or `name=spec` pairs. |
 | `--camera <SPEC>` | *(choose one)* | Single-camera shorthand. |
-| `--no-camera` | *(choose one)* | External LAN RTSP cameras only; disables internal publisher blocks in existing `config.yml` while preserving external `go2rtc` streams. |
+| `--no-camera` | *(auto on non-GS101)* | External LAN RTSP cameras only; disables internal publisher blocks in existing `config.yml` while preserving external `go2rtc` streams. Selected automatically on devices without Pixel GS101 internal camera support (such as `pdx223`). |
+| `--detector <MODE>` | `auto` | `auto`, `tpu` (Pixel GS101 Edge TPU ZMQ bridge), `cpu` (built-in multi-core TFLite CPU), or `onnx`. `auto` picks `tpu` when `/dev/abrolhos` + `headless-tpu-worker` are present and `cpu` otherwise. |
+| `--cpu-threads <N>` | `4` | `1..32` worker threads for `--detector cpu`. |
 | `--width` / `--height` | `1600` / `1200` | Even integers: `160..4096` and `120..3072` (full-sensor 4:3 capture/record/live). |
 | `--detect-width` / `--detect-height` | `960` / `720` *(auto)* | Optional even integers (`160..4096` / `120..3072`, `<=` capture dims; must be given together; requires `--force-config` if `config.yml` already exists; incompatible with `--no-camera`). Defaults to aspect-preserving `<= 960` px wide. |
 | `--fps` | `10` | `1..60` (also sets encoder `--gop $((FPS * 2))`, i.e. 2 s IDR cadence). |

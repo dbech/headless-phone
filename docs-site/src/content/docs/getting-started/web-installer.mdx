@@ -20,7 +20,8 @@ The browser installer at [**headless-phone.funnyhat.club**](https://headless-pho
 
 1. **Boot the phone into fastboot mode**
 
-   Power off or reboot the phone while holding **Volume Down** until the bootloader screen appears. Connect the phone to your computer with a USB-C data cable.
+   - **Google Pixel (`raven`, `oriole`):** Power off or reboot the phone while holding **Volume Down** until the bootloader screen appears, then connect via USB-C.
+   - **Sony Xperia 1 IV (`pdx223` / `XQ-CT72`, `XQ-CT54`, `XQ-CT62`):** Power off completely, then hold **Volume Up** while plugging in the USB-C cable until the notification LED turns solid **blue** (Sony fastboot mode).
 
    <Aside type="note" title="Windows USB driver">
      If Windows does not expose the fastboot interface to WebUSB, install the Google USB Driver (or bind WinUSB via Zadig) for the `Android Bootloader Interface` (`class 0xff / subclass 0x42 / protocol 0x03`).
@@ -28,7 +29,7 @@ The browser installer at [**headless-phone.funnyhat.club**](https://headless-pho
 
 2. **Open [headless-phone.funnyhat.club](https://headless-phone.funnyhat.club/) and select your device & image source**
 
-   Pick your device (e.g., Pixel 6 Pro `raven`). Device profiles in `web/` are auto-synced from `devices/*/device.env` so partition sizes, `HAS_INIT_BOOT`, `BOOTCTRL_BACKEND`, and `BOOTCTRL_ALLOW_BOOTLOADERS` always match the repository.
+   Pick your device — e.g., **Google Pixel 6 Pro (`raven`)**, **Sony Xperia 1 IV (`pdx223`)**, or **Google Pixel 6 (`oriole`)**. Device profiles in `web/` are auto-synced from `devices/*/device.env` so partition sizes, `FASTBOOT_PRODUCTS` aliases, `HAS_INIT_BOOT`, `BOOTCTRL_BACKEND`, and `BOOTCTRL_ALLOW_BOOTLOADERS` always match the repository.
 
    Choose either:
    - **GitHub Release** (streamed through the same-origin Cloudflare Pages Functions proxy `/api/releases/*`), or
@@ -39,25 +40,25 @@ The browser installer at [**headless-phone.funnyhat.club**](https://headless-pho
    Leave customization **off** for a zero-config wired DHCP install (`pixel` / `headless`), or enable **Customize first-boot settings** for Raspberry Pi Imager-style provisioning:
    - **Identity & SSH:** Custom hostname, timezone (auto-detected from browser), admin username (cannot be `root`; locks `pixel` if changed), password, SSH public keys (RFC 4253 wire-blob validated in the browser), and opt-in **Disable SSH password authentication**.
    - **Networking:** Wi-Fi (`WPA2`, `WPA3`, or `Open`) with optional ISO-3166-1 alpha-2 regulatory country code, plus optional static IPv4 (`wired` on `en*`/`eth*` or `wifi`) with gateway and DNS.
-   - **Battery Charge Limit Preset:**
+   - **Battery Charge Limit Preset *(Pixel GS101)*:**
      - `server-safe`: **55%–70%** *(default)*
      - `balanced`: **60%–80%**
      - `extended`: **75%–90%**
      - `custom`: any integer pair with `20 <= start < stop <= 100`
-   - **Optional Frigate NVR Bootstrap:** Pre-configure internal camera selection (`wide`, `ultrawide`, `telephoto`, `rear`, `front` — up to 2 concurrent streams) or external-RTSP-only mode, resolution, FPS, bitrate, and Edge TPU power state (`0..7`). Installs a non-blocking `headless-frigate-bootstrap.timer` (`OnBootSec=10s`; becoming `frigate-bootstrap.timer` once the descriptive CLI rename deploys) pinned to a release tag/SHA and verified archive SHA-256.
+   - **Optional Frigate NVR Bootstrap *(Pixel GS101)*:** Pre-configure internal camera selection (`wide`, `ultrawide`, `telephoto`, `rear`, `front` — up to 2 concurrent streams) or external-RTSP-only mode, resolution, FPS, bitrate, and Edge TPU power state (`0..7`). Installs a non-blocking `headless-frigate-bootstrap.timer` (`OnBootSec=10s`; becoming `frigate-bootstrap.timer` once the descriptive CLI rename deploys) pinned to a release tag/SHA and verified archive SHA-256.
 
 4. **Connect & run preflight checks**
 
-   Click **Connect device** and select your Pixel in the browser USB picker. The installer queries bootloader variables without mutating anything:
-   - Verifies `product` matches the selected device, `unlocked == yes`, `is-userspace != yes` (bootloader fastboot, not `fastbootd`), and `slot-count == 2`.
-   - Defaults to installing on the **currently active slot** whose `version-bootloader` was just verified in fastboot (so installs don't jump onto an unverified inactive slot); you can still manually pick the other slot if desired, in which case the installer warns that the inactive slot's bootloader couldn't be verified.
-   - Checks active `version-bootloader` against `BOOTCTRL_ALLOW_BOOTLOADERS` and warns if the bootloader is untested or the device profile is experimental (`BOOTCTRL_BACKEND="none"`).
+   Click **Connect device** and select your phone in the browser USB picker. The installer queries bootloader variables without mutating anything:
+   - Verifies `product` matches the selected device (including **fastboot product alias matching** via `FASTBOOT_PRODUCTS` — for example, Sony Xperia 1 IV regional models report `XQ-CT72`, `XQ-CT54`, `XQ-CT62`, or `pdx223`, all of which match the `pdx223` profile while rejecting unrelated hardware), `unlocked == yes`, `is-userspace != yes` (bootloader fastboot, not `fastbootd`), and `slot-count == 2`.
+   - On Pixel profiles (`raven`, `oriole`), defaults to the **currently active slot** whose `version-bootloader` was just verified in fastboot (so installs don't jump onto an unverified inactive slot). On Sony Xperia 1 IV (`pdx223`), always defaults to **Slot `a`** (even when Slot `b` is active) to keep your stock Android fallback on Slot `b` untouched unless you explicitly select Slot `b` and confirm.
+   - Checks active `version-bootloader` against `BOOTCTRL_ALLOW_BOOTLOADERS` and warns if the bootloader is untested or the device profile keeps automatic boot-success marking disabled (`BOOTCTRL_BACKEND="none"`, as on `oriole` and `pdx223`).
    - Predicts your fallback mDNS hostname locally (`<codename>-<last-6-of-serial>.local`) — the serial never leaves your browser.
 
    <Aside type="caution" title="Back up Android data before a full install (shared userdata)">
      Android devices share a **single `userdata` partition** across both A/B slots. A **full install** erases `userdata` to write the Debian rootfs (the installer requires you to explicitly acknowledge this before flashing; Android won't boot again until you restore a stock factory image).
 
-     If your phone is already running `headless-phone` and you only want to update or test a kernel/boot bundle without touching Debian data, choose **Boot-only** mode in the Image step.
+     For routine kernel and OS upgrades on an already-installed phone, use **`sudo os-upgrade apply --release latest`** over SSH instead — it atomically installs the matching `/lib/modules/<kver>` tree alongside the boot images. **Boot-only** mode in the WebUSB installer flashes *only* the boot partitions (without updating `/lib/modules` on `userdata`), so only use it when the exact matching build's kernel modules are already installed on the phone; otherwise kernel modules such as `ath11k_pci` Wi-Fi cannot load after reboot.
    </Aside>
 
 5. **Flash and reboot**
@@ -66,8 +67,8 @@ The browser installer at [**headless-phone.funnyhat.club**](https://headless-pho
    - Streams and verifies **SHA-256** against release `SHA256SUMS.txt` and inner boot-bundle checksums *before* writing a single byte to the phone.
    - Decompresses Zstandard in WASM (`zstd-stream.wasm`) into a per-session **OPFS** sparse store (~40–60 MiB peak RAM).
    - Injects `/var/lib/cloud/seed/nocloud/{meta-data,user-data,network-config}` using upstream `e2fsprogs` `libext2fs` compiled to WebAssembly (`ext4-seed.wasm`), setting `0700`/`0600` `root:root` permissions and verifying byte-for-byte read-back (full install only).
-   - Flashes a **browser-generated 4 KiB empty AVB0 `vbmeta`** (`flags = 0x03`, zero proprietary blobs) to `vbmeta_<slot>` by default (or patches a user-supplied stock `vbmeta.img`, or skips if overridden under Image options).
-   - Flashes boot partitions (plus `userdata` on a full install), activates the target slot **only after every write returns `OKAY`**, verifies `current-slot`, and reboots into Debian.
+   - **Auto-disabled `vbmeta` on a fresh slot:** Flashes a **browser-generated 4 KiB empty AVB0 `vbmeta`** (`flags = 0x03`: `HASHTREE_DISABLED | VERIFICATION_DISABLED`, zero proprietary blobs) to `vbmeta_<slot>` by default. This makes first-time flashes on a fresh slot — including Sony Xperia 1 IV (`pdx223`) slots still carrying stock AVB — work out of the box without extracting a stock `vbmeta.img` (you can still supply a stock `vbmeta.img` to patch or skip `vbmeta` under Image options).
+   - Flashes boot partitions — including AVB v1.0 hash-footered `boot`, `vendor_boot`, and `dtbo` images on `pdx223` — plus `userdata` on a full install, activates the target slot **only after every write returns `OKAY`**, verifies `current-slot`, and reboots into Debian.
 
 </Steps>
 

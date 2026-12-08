@@ -43,7 +43,10 @@ if [[ ! -f "${HOST_STAMP}" ]]; then
     if [[ -z "${SHORT}" ]]; then
       SHORT="$(cut -c1-6 /etc/machine-id 2>/dev/null || echo 'node')"
     fi
-    CODENAME="$(tr -d '[:space:]' < /etc/headless-phone/device 2>/dev/null || echo 'pixel')"
+    CODENAME="$(tr -d '[:space:]' < /etc/headless-phone/device 2>/dev/null || true)"
+    if [[ -z "${CODENAME}" ]]; then
+      CODENAME="headless"
+    fi
     NEW_HOST="${CODENAME}-${SHORT}"
     echo "[firstboot-setup] setting default hostname -> ${NEW_HOST}"
     printf '%s\n' "${NEW_HOST}" > /etc/hostname
