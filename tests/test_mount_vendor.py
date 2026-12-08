@@ -266,6 +266,8 @@ class TestHeadlessMountVendorLifecycle(unittest.TestCase):
             ):
                 self.assertTrue(hmv.mount_vendor(sup_a_only, mp, "_b"))
                 self.assertFalse(hmv.mount_vendor(sup_a_only, mp, "_b", noexec=True, allow_slot_fallback=False))
+                # Missing/conflicting slot metadata (preferred_suffix=None) MUST fail closed when allow_slot_fallback=False!
+                self.assertFalse(hmv.mount_vendor(sup_a_only, mp, None, noexec=True, allow_slot_fallback=False))
             self.assertEqual(tables_seen, ["0 1000 linear 259:10 2048\n"])
 
     def test_existing_mount_requires_verified_readonly_dm(self) -> None:
@@ -956,6 +958,38 @@ class TestHeadlessMountVendorLifecycle(unittest.TestCase):
                 )
                 self.assertFalse(user_tplg.is_symlink())
                 self.assertEqual(user_tplg.read_bytes(), b"USER-CUSTOM-TPLG")
+
+                # Adding a compressed user override (.xz / .zst) AFTER fallback symlink was staged MUST
+                # remove the uncompressed managed fallback symlink so Linux loads the user's compressed override!
+                for ext in (".xz", ".zst"):
+                    self.assertTrue(linked.is_symlink())
+                    user_comp = updates / f"qcom/sm8450/Sony-Xperia-1-IV-tplg.bin{ext}"
+                    user_comp.write_bytes(b"USER-COMPRESSED-TPLG")
+                    hmv.stage_qcom_firmware(
+                        subdir="qcom/sm8450/Sony/nagara",
+                        vendor_mount=vendor_mnt,
+                        boot_device="1d84000.ufshc",
+                        preferred_suffix="_a",
+                        audioreach_tplg=spec,
+                        updates_root=updates,
+                        mount_base=root / "mnt",
+                        firmware_root=fw_root,
+                    )
+                    self.assertFalse(linked.exists() or linked.is_symlink())
+                    self.assertEqual(user_comp.read_bytes(), b"USER-COMPRESSED-TPLG")
+                    user_comp.unlink()
+                    # Re-stage fallback for subsequent check
+                    hmv.stage_qcom_firmware(
+                        subdir="qcom/sm8450/Sony/nagara",
+                        vendor_mount=vendor_mnt,
+                        boot_device="1d84000.ufshc",
+                        preferred_suffix="_a",
+                        audioreach_tplg=spec,
+                        updates_root=updates,
+                        mount_base=root / "mnt",
+                        firmware_root=fw_root,
+                    )
+                    self.assertTrue(linked.is_symlink())
 
                 # Native topology takes precedence AND removes previously staged fallback symlink in the SAME updates dir,
                 # while leaving the user's custom regular file in updates_user untouched!

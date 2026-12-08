@@ -629,7 +629,7 @@ function validateSingleFdtBlob(bytes: Uint8Array, start: number, end: number): n
 
   // Walk structure block tokens.
   let pos = offStruct;
-  let depth = 0;
+  const nodeHasChildren: boolean[] = [];
   let sawRoot = false;
   let sawEnd = false;
   const stringsEnd = offStrings + sizeStrings;
@@ -640,7 +640,7 @@ function validateSingleFdtBlob(bytes: Uint8Array, start: number, end: number): n
       continue;
     }
     if (tag === 1) {
-      if (sawRoot && depth === 0) return null;
+      if (sawRoot && nodeHasChildren.length === 0) return null;
       let nul = -1;
       for (let p = pos; p < structEnd; p += 1) {
         if (bytes[start + p] === 0) {
@@ -649,22 +649,33 @@ function validateSingleFdtBlob(bytes: Uint8Array, start: number, end: number): n
         }
       }
       if (nul < 0) return null;
-      if (depth === 0) {
+      if (nodeHasChildren.length === 0) {
         if (nul !== pos) return null;
         sawRoot = true;
+      } else {
+        if (nul === pos) return null;
+        nodeHasChildren[nodeHasChildren.length - 1] = true;
       }
-      pos = ((nul + 1) + 3) & ~3;
-      if (pos > structEnd) return null;
-      depth += 1;
+      const nameSpan = nul - pos + 1;
+      const alignedName = nameSpan + ((4 - (nameSpan % 4)) % 4);
+      if (alignedName > structEnd - pos) return null;
+      pos += alignedName;
+      nodeHasChildren.push(false);
     } else if (tag === 2) {
-      if (depth <= 0) return null;
-      depth -= 1;
+      if (nodeHasChildren.length === 0) return null;
+      nodeHasChildren.pop();
     } else if (tag === 3) {
-      if (depth <= 0 || pos + 8 > structEnd) return null;
+      if (
+        nodeHasChildren.length === 0 ||
+        nodeHasChildren[nodeHasChildren.length - 1] ||
+        pos + 8 > structEnd
+      ) {
+        return null;
+      }
       const plen = view.getUint32(pos, false);
       const nameoff = view.getUint32(pos + 4, false);
       pos += 8;
-      if (nameoff >= sizeStrings) return null;
+      if (plen > structEnd - pos || nameoff >= sizeStrings) return null;
       let snul = -1;
       for (let p = offStrings + nameoff; p < stringsEnd; p += 1) {
         if (bytes[start + p] === 0) {
@@ -673,10 +684,11 @@ function validateSingleFdtBlob(bytes: Uint8Array, start: number, end: number): n
         }
       }
       if (snul <= offStrings + nameoff) return null;
-      pos = ((pos + plen) + 3) & ~3;
-      if (pos > structEnd) return null;
+      const alignedProp = plen + ((4 - (plen % 4)) % 4);
+      if (alignedProp > structEnd - pos) return null;
+      pos += alignedProp;
     } else if (tag === 9) {
-      if (depth !== 0 || !sawRoot) return null;
+      if (nodeHasChildren.length !== 0 || !sawRoot) return null;
       sawEnd = true;
       if (version >= 17 && pos !== structEnd) return null;
       break;
@@ -684,7 +696,7 @@ function validateSingleFdtBlob(bytes: Uint8Array, start: number, end: number): n
       return null;
     }
   }
-  if (!sawRoot || !sawEnd || depth !== 0) return null;
+  if (!sawRoot || !sawEnd || nodeHasChildren.length !== 0) return null;
   return totalsize;
 }
 

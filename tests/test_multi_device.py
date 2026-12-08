@@ -2526,6 +2526,40 @@ class PosixMultiDeviceTests(unittest.TestCase):
             self.assertEqual(res_user_off.returncode, 0, res_user_off.stdout + res_user_off.stderr)
             self.assertIn("disabled via CHARGE_LIMIT_ENABLED=0", res_user_off.stdout)
 
+            # Enabled profile keeps full retry window even when battery reports `status` before
+            # threshold controls appear (e.g. controls arrive at ~2.5s while RETRY_SECONDS=5).
+            import threading
+            import time as _time
+
+            bat_dir = fake_sys / "class" / "power_supply" / "battery"
+            bat_dir.mkdir(parents=True)
+            (bat_dir / "type").write_text("Battery\n", encoding="utf-8")
+            (bat_dir / "status").write_text("Charging\n", encoding="utf-8")
+            user_conf.write_text("CHARGE_STOP=80\n", encoding="utf-8")
+
+            def _delayed_create() -> None:
+                _time.sleep(2.3)
+                (bat_dir / "charge_control_end_threshold").write_text("100\n", encoding="utf-8")
+
+            t = threading.Thread(target=_delayed_create, daemon=True)
+            t.start()
+            res_late = subprocess.run(
+                ["bash", str(script)],
+                env={
+                    **os.environ,
+                    "HEADLESS_DEVICE_CONF": str(dev_conf),
+                    "HEADLESS_CHARGE_LIMIT_CONF": str(user_conf),
+                    "HEADLESS_SYSFS_ROOT": str(fake_sys),
+                    "HEADLESS_CHARGE_LIMIT_RETRIES": "6",
+                },
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            t.join(timeout=5)
+            self.assertEqual(res_late.returncode, 0, res_late.stdout + res_late.stderr)
+            self.assertEqual((bat_dir / "charge_control_end_threshold").read_text(encoding="utf-8").strip(), "80")
+
     @unittest.skipUnless(
         shutil.which("dtc") and shutil.which("fdtget") and shutil.which("fdtoverlay"),
         "requires device-tree-compiler (dtc, fdtget, fdtoverlay)",

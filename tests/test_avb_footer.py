@@ -579,6 +579,39 @@ class TestFastbootProductsAllowlist(unittest.TestCase):
             with self.assertRaisesRegex(SystemExit, "invalid FDT overlay entry"):
                 flash.main(["--boot-dir", str(bdir), "--slot", "a", "--dry-run"])
 
+            # 7. FDT placing a parent property AFTER a child node violates Devicetree spec and MUST fail closed!
+            prop_after_child_struct = struct.pack(">10I", 1, 0, 1, 0x63000000, 2, 3, 0, 0, 2, 9)
+            prop_after_child_strings = b"p\x00"
+            off_struct = 56
+            off_strings = off_struct + len(prop_after_child_struct)
+            tot_pac = off_strings + len(prop_after_child_strings)
+            prop_after_child_fdt = (
+                struct.pack(
+                    ">10I",
+                    0xD00DFEED,
+                    tot_pac,
+                    off_struct,
+                    off_strings,
+                    40,
+                    17,
+                    16,
+                    0,
+                    len(prop_after_child_strings),
+                    len(prop_after_child_struct),
+                )
+                + (b"\x00" * 16)
+                + prop_after_child_struct
+                + prop_after_child_strings
+            )
+            self._build_bundle(bdir, fastboot_products=["pdx223", "XQ-CT72"], with_avb_footers=True)
+            _make_minimal_vendor_boot_v4(bdir / "vendor_boot.img", dtb=prop_after_child_fdt)
+            avb_footer.add_hash_footer(image_path=bdir / "vendor_boot.img", partition_name="vendor_boot", partition_size=131072)
+            mdata = json.loads(mpath.read_text(encoding="utf-8"))
+            mdata["images"][1]["size"] = (bdir / "vendor_boot.img").stat().st_size
+            mpath.write_text(json.dumps(mdata), encoding="utf-8")
+            with self.assertRaisesRegex(SystemExit, "missing a valid base FDT DTB"):
+                flash.main(["--boot-dir", str(bdir), "--slot", "a", "--dry-run"])
+
     def test_avb_validation_rejects_sections_outside_original_image_size(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             bdir = Path(td)

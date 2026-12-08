@@ -359,6 +359,13 @@ def mount_vendor(
     # require active-slot vendor extents so vendor/board-id never mix slots with modem/bluetooth.
     mount_opts = "ro,nosuid,nodev,noexec" if noexec else "ro"
     required_opts = {"ro", "nosuid", "nodev", "noexec"} if noexec else {"ro"}
+    if not allow_slot_fallback and preferred_suffix not in ("_a", "_b"):
+        print(
+            f"[mount-vendor] ERROR: active A/B slot suffix is missing or conflicting ({preferred_suffix!r}); "
+            "refusing vendor mount without a confirmed slot",
+            file=sys.stderr,
+        )
+        return False
     primary_slot = 1 if preferred_suffix == "_b" else 0
     slot_order = [(primary_slot, "_b" if primary_slot == 1 else "_a")]
     if allow_slot_fallback:
@@ -1116,7 +1123,22 @@ def stage_qcom_firmware(
                         (p.is_symlink() or p.exists()) and not (p == updates_dst and _is_managed_fallback(p))
                         for p in updates_candidates
                     )
-                    if not has_user_override:
+                    if has_user_override:
+                        # Remove our uncompressed managed fallback symlink if a compressed user
+                        # override (.xz/.zst) was added later, since Linux prefers uncompressed files.
+                        if _is_managed_fallback(updates_dst):
+                            try:
+                                updates_dst.unlink()
+                                print(
+                                    f"[mount-vendor] removed fallback AudioReach symlink {updates_dst}; "
+                                    f"using user override under {updates_root}"
+                                )
+                            except OSError as exc:
+                                print(
+                                    f"[mount-vendor] WARN: failed to remove fallback symlink {updates_dst}: {exc}",
+                                    file=sys.stderr,
+                                )
+                    else:
                         _symlink_fw(fallback_src, updates_dst)
 
 

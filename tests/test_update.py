@@ -6274,6 +6274,14 @@ class TestHeadlessUpdateSystemOverlay(unittest.TestCase):
             # Empty base DTB (dtb_size=0) in vendor_boot.img and 0-entry dtbo.img MUST also be rejected by OTA!
             good_boot_raw = build_boot_v3_v4(kernel_payload=b"\x02\x21\x4c\x18KERNEL_PDX")
             malformed_fdt = struct.pack(">10I", 0xD00DFEED, 64, 40, 56, 40, 17, 16, 0, 0, 16) + b"\x00" * 24
+            pac_struct = struct.pack(">10I", 1, 0, 1, 0x63000000, 2, 3, 0, 0, 2, 9)
+            pac_strings = b"p\x00"
+            pac_fdt = (
+                struct.pack(">10I", 0xD00DFEED, 56 + len(pac_struct) + len(pac_strings), 56, 56 + len(pac_struct), 40, 17, 16, 0, len(pac_strings), len(pac_struct))
+                + (b"\x00" * 16)
+                + pac_struct
+                + pac_strings
+            )
             for case_name, vb_bytes, dt_bytes, err_substr in (
                 (
                     "empty-dtb",
@@ -6284,6 +6292,12 @@ class TestHeadlessUpdateSystemOverlay(unittest.TestCase):
                 (
                     "malformed-dtb-structure",
                     build_vendor_boot(cmdline="bootconfig headless.root_part=userdata", dtb_payload=malformed_fdt, kver="7.3.8-headless"),
+                    build_dtbo(entry_count=1),
+                    "missing a valid base FDT DTB",
+                ),
+                (
+                    "prop-after-child-dtb",
+                    build_vendor_boot(cmdline="bootconfig headless.root_part=userdata", dtb_payload=pac_fdt, kver="7.3.8-headless"),
                     build_dtbo(entry_count=1),
                     "missing a valid base FDT DTB",
                 ),

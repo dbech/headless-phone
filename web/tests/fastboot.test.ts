@@ -1489,5 +1489,75 @@ describe("Pre-flash boot image, AVB v1.0 hash footer, live partition presence, a
         { slot: "a", livePartitionSizes: pdxSizes }
       )
     ).toThrow(/vendor ramdisk table entry 0 out of bounds/i);
+
+    // FDT with oversized 0xffffffff property length (signed-32-bit wrap hazard) MUST fail closed!
+    const buildCustomFdt = (structWords: number[], stringsBytes: number[]): Uint8Array => {
+      const offRsv = 40;
+      const offStruct = 56;
+      const szStruct = structWords.length * 4;
+      const offStrings = offStruct + szStruct;
+      const szStrings = stringsBytes.length;
+      const total = offStrings + szStrings;
+      const b = new Uint8Array(total);
+      const v = new DataView(b.buffer);
+      v.setUint32(0, 0xd00dfeed, false);
+      v.setUint32(4, total, false);
+      v.setUint32(8, offStruct, false);
+      v.setUint32(12, offStrings, false);
+      v.setUint32(16, offRsv, false);
+      v.setUint32(20, 17, false);
+      v.setUint32(24, 16, false);
+      v.setUint32(32, szStrings, false);
+      v.setUint32(36, szStruct, false);
+      for (let i = 0; i < structWords.length; i += 1) {
+        v.setUint32(offStruct + i * 4, structWords[i]!, false);
+      }
+      b.set(stringsBytes, offStrings);
+      return b;
+    };
+
+    const wrapPropFdt = buildCustomFdt(
+      [
+        1, 0, // BEGIN_NODE ""
+        3, 0xffffffff, 0, // PROP len=0xffffffff, nameoff=0
+        2, // END_NODE
+        9, // FDT_END
+      ],
+      [0x70, 0x00] // "p\0"
+    );
+    const propAfterChildFdt = buildCustomFdt(
+      [
+        1, 0, // BEGIN_NODE ""
+        1, 0x63000000, // BEGIN_NODE "c"
+        2, // END_NODE ("c")
+        3, 0, 0, // PROP "p" on root AFTER child node!
+        2, // END_NODE ("")
+        9, // FDT_END
+      ],
+      [0x70, 0x00] // "p\0"
+    );
+    for (const badFdt of [wrapPropFdt, propAfterChildFdt]) {
+      const dtboBad = new Uint8Array(4096);
+      const dv = new DataView(dtboBad.buffer);
+      const dtboTot = 64 + badFdt.byteLength;
+      dv.setUint32(0, 0xd7b7ab1e, false);
+      dv.setUint32(4, dtboTot, false);
+      dv.setUint32(8, 32, false);
+      dv.setUint32(12, 32, false);
+      dv.setUint32(16, 1, false);
+      dv.setUint32(20, 32, false);
+      dv.setUint32(24, 4096, false);
+      dv.setUint32(32, badFdt.byteLength, false);
+      dv.setUint32(36, 64, false);
+      dtboBad.set(badFdt, 64);
+      const dtboAvb = appendAvbHashFooter(dtboBad, "dtbo", partSize);
+      expect(() =>
+        assertValidBootImageSet(
+          pdx223,
+          { bootImg: goodPdxBoot, vendorBootImg: pdxVendor, dtboImg: dtboAvb },
+          { slot: "a", livePartitionSizes: pdxSizes }
+        )
+      ).toThrow(/not a valid FDT overlay/i);
+    }
   });
 });

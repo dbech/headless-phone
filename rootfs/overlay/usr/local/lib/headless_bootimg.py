@@ -194,7 +194,7 @@ def _validate_fdt_blob_bytes(buf: bytes, start: int, end: int) -> int | None:
 
     # Walk structure tokens (FDT_BEGIN_NODE=1, FDT_END_NODE=2, FDT_PROP=3, FDT_NOP=4, FDT_END=9).
     pos = off_struct
-    depth = 0
+    node_has_children: list[bool] = []
     saw_root = False
     saw_end = False
     str_base = start + off_strings
@@ -205,29 +205,33 @@ def _validate_fdt_blob_bytes(buf: bytes, start: int, end: int) -> int | None:
         if tag == 4:  # FDT_NOP
             continue
         if tag == 1:  # FDT_BEGIN_NODE
-            if saw_root and depth == 0:
+            if saw_root and not node_has_children:
                 return None
             nul = buf.find(b"\x00", start + pos, start + struct_end)
             if nul < 0:
                 return None
-            if depth == 0:
+            if not node_has_children:
                 if nul != start + pos:
                     return None
                 saw_root = True
+            else:
+                if nul == start + pos:
+                    return None
+                node_has_children[-1] = True
             pos = ((nul - start + 1) + 3) & ~3
             if pos > struct_end:
                 return None
-            depth += 1
+            node_has_children.append(False)
         elif tag == 2:  # FDT_END_NODE
-            if depth <= 0:
+            if not node_has_children:
                 return None
-            depth -= 1
+            node_has_children.pop()
         elif tag == 3:  # FDT_PROP
-            if depth <= 0 or pos + 8 > struct_end:
+            if not node_has_children or node_has_children[-1] or pos + 8 > struct_end:
                 return None
             plen, nameoff = struct.unpack_from(">II", buf, start + pos)
             pos += 8
-            if nameoff >= sz_strings:
+            if plen > struct_end - pos or nameoff >= sz_strings:
                 return None
             snul = buf.find(b"\x00", str_base + nameoff, str_end)
             if snul <= str_base + nameoff:
@@ -236,7 +240,7 @@ def _validate_fdt_blob_bytes(buf: bytes, start: int, end: int) -> int | None:
             if pos > struct_end:
                 return None
         elif tag == 9:  # FDT_END
-            if depth != 0 or not saw_root:
+            if node_has_children or not saw_root:
                 return None
             saw_end = True
             if ver >= 17 and pos != struct_end:
@@ -244,7 +248,7 @@ def _validate_fdt_blob_bytes(buf: bytes, start: int, end: int) -> int | None:
             break
         else:
             return None
-    if not (saw_root and saw_end and depth == 0):
+    if not (saw_root and saw_end and not node_has_children):
         return None
     return totalsize
 
