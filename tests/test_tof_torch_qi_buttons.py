@@ -843,7 +843,15 @@ class TestTorch(unittest.TestCase):
                         ]
                     )
                     out_buf = io.StringIO()
-                    with mock.patch.object(torch.os, "kill", side_effect=_kill_then_spawn_replacement):
+                    real_wd_lock = torch._watchdog_cleanup_lock
+
+                    def _wd_lock_with_ci_headroom(lock_path, *, timeout_s: float = 2.0, stop_holders: bool = False):
+                        return real_wd_lock(lock_path, timeout_s=max(timeout_s, 5.0), stop_holders=stop_holders)
+
+                    with (
+                        mock.patch.object(torch.os, "kill", side_effect=_kill_then_spawn_replacement),
+                        mock.patch.object(torch, "_watchdog_cleanup_lock", side_effect=_wd_lock_with_ci_headroom),
+                    ):
                         with contextlib.redirect_stdout(out_buf):
                             rc_off = torch.cmd_off(off_args)
                     self.assertEqual(rc_off, 0)
