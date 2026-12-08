@@ -565,6 +565,30 @@ export function verifyAvbHashFooter(
  *   - Structural header & section bounds
  *   - When `requireAvbHashFooter` is true, full AVB v1.0 footer + embedded `AVB0` SHA-256 hash verification
  */
+function isValidFdtBlob(bytes: Uint8Array, offset: number, size: number, limit: number): boolean {
+  if (size < 40 || offset < 0 || offset + size > limit || offset + 40 > bytes.byteLength) {
+    return false;
+  }
+  const view = new DataView(bytes.buffer, bytes.byteOffset + offset, 40);
+  const magic = view.getUint32(0, false);
+  const totalsize = view.getUint32(4, false);
+  const offStruct = view.getUint32(8, false);
+  const offStrings = view.getUint32(12, false);
+  const offRsv = view.getUint32(16, false);
+  const version = view.getUint32(20, false);
+  const lastCompVersion = view.getUint32(24, false);
+  const sizeStrings = view.getUint32(32, false);
+  const sizeStruct = view.getUint32(36, false);
+  if (magic !== 0xd00dfeed || totalsize < 40 || totalsize > size) return false;
+  if (version < 16 || lastCompVersion > version) return false;
+  if (offRsv < 40 || offRsv >= totalsize) return false;
+  if (offStruct < 40 || offStruct >= totalsize) return false;
+  if (offStrings < 40 || offStrings > totalsize) return false;
+  if (offStrings + sizeStrings > totalsize) return false;
+  if (version >= 17 && offStruct + sizeStruct > totalsize) return false;
+  return true;
+}
+
 export function assertValidBootImage(
   kind: BootPartitionKind,
   bytes: Uint8Array,
@@ -573,6 +597,7 @@ export function assertValidBootImage(
     requireAvbHashFooter: boolean;
     livePartitionSize?: number;
     expectRamdisk?: boolean;
+    requireDtb?: boolean;
   }
 ): void {
   if (bytes.byteLength === 0) {
@@ -773,6 +798,17 @@ export function assertValidBootImage(
         `Truncated vendor_boot image: payload is ${payloadSize} bytes, header requires at least ${minSize} bytes.`
       );
     }
+    const dtbOffset = pageSize * (hdrPages + rdPages);
+    if (options.requireDtb && dtbSize <= 0) {
+      throw new FastbootGuardrailError(
+        "Invalid vendor_boot image: dtb_size is 0 (missing required base FDT DTB)."
+      );
+    }
+    if ((options.requireDtb || dtbSize > 0) && !isValidFdtBlob(bytes, dtbOffset, dtbSize, payloadSize)) {
+      throw new FastbootGuardrailError(
+        "Invalid vendor_boot image: base DTB payload is not a valid FDT (0xd00dfeed)."
+      );
+    }
     return;
   }
 
@@ -798,25 +834,33 @@ export function assertValidBootImage(
       `Invalid or truncated dtbo image (payload=${payloadSize}, total_size=${dtboTotalSize}, header_size=${headerSize}).`
     );
   }
+  if (entryCount === 0) {
+    throw new FastbootGuardrailError(
+      "Invalid dtbo image: entry_count is 0 (must contain at least one FDT overlay)."
+    );
+  }
   if (entryCount > 4096) {
     throw new FastbootGuardrailError(`Invalid dtbo image: excessive entry_count (${entryCount}).`);
   }
-  if (entryCount > 0) {
-    if (entrySize < 32 || entriesOffset < headerSize || entriesOffset + entryCount * entrySize > dtboTotalSize) {
+  if (entrySize < 32 || entriesOffset < headerSize || entriesOffset + entryCount * entrySize > dtboTotalSize) {
+    throw new FastbootGuardrailError(
+      `Invalid dtbo table bounds (entries_offset=${entriesOffset}, count=${entryCount}, entry_size=${entrySize}, total=${dtboTotalSize}).`
+    );
+  }
+  const minPayloadOff = entriesOffset + entryCount * entrySize;
+  for (let idx = 0; idx < entryCount; idx += 1) {
+    const eOff = entriesOffset + idx * entrySize;
+    const dtSize = view.getUint32(eOff, false);
+    const dtOffset = view.getUint32(eOff + 4, false);
+    if (dtSize === 0 || dtOffset < minPayloadOff || dtOffset + dtSize > dtboTotalSize) {
       throw new FastbootGuardrailError(
-        `Invalid dtbo table bounds (entries_offset=${entriesOffset}, count=${entryCount}, entry_size=${entrySize}, total=${dtboTotalSize}).`
+        `Invalid dtbo image: entry ${idx} payload out of bounds (offset=${dtOffset}, size=${dtSize}, total=${dtboTotalSize}).`
       );
     }
-    const minPayloadOff = entriesOffset + entryCount * entrySize;
-    for (let idx = 0; idx < entryCount; idx += 1) {
-      const eOff = entriesOffset + idx * entrySize;
-      const dtSize = view.getUint32(eOff, false);
-      const dtOffset = view.getUint32(eOff + 4, false);
-      if (dtSize === 0 || dtOffset < minPayloadOff || dtOffset + dtSize > dtboTotalSize) {
-        throw new FastbootGuardrailError(
-          `Invalid dtbo image: entry ${idx} payload out of bounds (offset=${dtOffset}, size=${dtSize}, total=${dtboTotalSize}).`
-        );
-      }
+    if (!isValidFdtBlob(bytes, dtOffset, dtSize, dtboTotalSize)) {
+      throw new FastbootGuardrailError(
+        `Invalid dtbo image: entry ${idx} payload is not a valid FDT overlay (0xd00dfeed).`
+      );
     }
   }
 }
@@ -894,6 +938,7 @@ export function assertValidBootImageSet(
       requireAvbHashFooter: device.avbHashFooter,
       livePartitionSize,
       expectRamdisk: item.kind === "boot" ? !device.hasInitBoot : undefined,
+      requireDtb: item.kind === "vendor_boot" ? true : undefined,
     });
 
     if (livePartitionSize !== undefined && item.bytes.byteLength > livePartitionSize) {

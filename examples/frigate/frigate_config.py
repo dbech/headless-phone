@@ -561,6 +561,7 @@ def render_config_yml(
                     f"  height: {onnx_h}",
                     "  input_tensor: nchw",
                     "  input_pixel_format: rgb",
+                    "  input_dtype: float",
                     "  labelmap_path: /labelmap.txt",
                     "",
                 ]
@@ -577,6 +578,7 @@ def render_config_yml(
                     f"#   height: {onnx_h}",
                     "#   input_tensor: nchw",
                     "#   input_pixel_format: rgb",
+                    "#   input_dtype: float",
                     "#   labelmap_path: /labelmap.txt",
                     "",
                 ]

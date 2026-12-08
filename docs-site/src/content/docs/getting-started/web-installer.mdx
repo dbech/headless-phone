@@ -51,14 +51,14 @@ The browser installer at [**headless-phone.funnyhat.club**](https://headless-pho
 
    Click **Connect device** and select your phone in the browser USB picker. The installer queries bootloader variables without mutating anything:
    - Verifies `product` matches the selected device (including **fastboot product alias matching** via `FASTBOOT_PRODUCTS` — for example, Sony Xperia 1 IV regional models report `XQ-CT72`, `XQ-CT54`, `XQ-CT62`, or `pdx223`, all of which match the `pdx223` profile while rejecting unrelated hardware), `unlocked == yes`, `is-userspace != yes` (bootloader fastboot, not `fastbootd`), and `slot-count == 2`.
-   - Defaults to installing on the **currently active slot** whose `version-bootloader` was just verified in fastboot (so installs don't jump onto an unverified inactive slot); you can still manually pick the other slot if desired (for instance, keeping stock Sony Android on Slot `b` while flashing `pdx223` to Slot `a`), in which case the installer warns that the inactive slot's bootloader couldn't be verified.
+   - On Pixel profiles (`raven`, `oriole`), defaults to the **currently active slot** whose `version-bootloader` was just verified in fastboot (so installs don't jump onto an unverified inactive slot). On Sony Xperia 1 IV (`pdx223`), always defaults to **Slot `a`** (even when Slot `b` is active) to keep your stock Android fallback on Slot `b` untouched unless you explicitly select Slot `b` and confirm.
    - Checks active `version-bootloader` against `BOOTCTRL_ALLOW_BOOTLOADERS` and warns if the bootloader is untested or the device profile keeps automatic boot-success marking disabled (`BOOTCTRL_BACKEND="none"`, as on `oriole` and `pdx223`).
    - Predicts your fallback mDNS hostname locally (`<codename>-<last-6-of-serial>.local`) — the serial never leaves your browser.
 
    <Aside type="caution" title="Back up Android data before a full install (shared userdata)">
      Android devices share a **single `userdata` partition** across both A/B slots. A **full install** erases `userdata` to write the Debian rootfs (the installer requires you to explicitly acknowledge this before flashing; Android won't boot again until you restore a stock factory image).
 
-     If your phone is already running `headless-phone` and you only want to update or test a kernel/boot bundle without touching Debian data, choose **Boot-only** mode in the Image step.
+     For routine kernel and OS upgrades on an already-installed phone, use **`sudo os-upgrade`** over SSH instead — it atomically installs the matching `/lib/modules/<kver>` tree alongside the boot images. **Boot-only** mode in the WebUSB installer flashes *only* the boot partitions (without updating `/lib/modules` on `userdata`), so only use it when the matching kernel modules are already installed on the phone (e.g., same-release recovery/testing); otherwise kernel modules such as `ath11k_pci` Wi-Fi cannot load after a kernel release change.
    </Aside>
 
 5. **Flash and reboot**

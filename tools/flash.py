@@ -131,6 +131,7 @@ def _verify_avb_bounded_image(
     image_path: Path,
     expected_partition: str,
     expected_partition_size: int | None = None,
+    require_dtb: bool = False,
 ) -> dict[str, int | str]:
     """Verify AVB v1.0 hash footer AND ensure all declared Android image sections lie within original_image_size."""
     avb_info = verify_hash_footer(
@@ -140,7 +141,13 @@ def _verify_avb_bounded_image(
     )
     orig_sz = int(avb_info["original_image_size"])
     with image_path.open("rb") as fp:
-        parse_boot_image_stream(fp, name=image_path.name, max_size=orig_sz)
+        bounded = parse_boot_image_stream(fp, name=image_path.name, max_size=orig_sz)
+    if expected_partition == "vendor_boot" and require_dtb:
+        if int(bounded.get("dtb_size") or 0) <= 0 or not bounded.get("dtb_valid"):
+            raise ValueError(f"{image_path.name}: vendor_boot has missing or invalid base FDT DTB within original_image_size")
+    elif expected_partition == "dtbo":
+        if int(bounded.get("entry_count") or 0) <= 0 or not bounded.get("all_entries_valid_fdt"):
+            raise ValueError(f"{image_path.name}: dtbo has 0 entries or invalid FDT overlay payload within original_image_size")
     return avb_info
 
 
@@ -177,6 +184,10 @@ def _validate_boot_plan_binaries(
         elif part == "dtbo":
             if info.get("format") != "dtbo":
                 raise SystemExit(f"ERROR: {fpath} is not a valid DTBO image")
+            if int(info.get("entry_count") or 0) <= 0:
+                raise SystemExit(f"ERROR: {fpath} contains 0 DTBO overlay entries")
+            if not info.get("all_entries_valid_fdt"):
+                raise SystemExit(f"ERROR: {fpath} contains an invalid FDT overlay entry (expected 0xd00dfeed)")
 
     boot_hdr = parsed["boot"]["header_version"]
     if expected_hdr_ver is not None and boot_hdr != expected_hdr_ver:
@@ -215,6 +226,11 @@ def _validate_boot_plan_binaries(
             raise SystemExit(
                 f"ERROR: Header v{boot_hdr} boot set is incomplete (missing vendor_boot or vendor_kernel_boot)"
             )
+        if "vendor_boot" in parsed and "vendor_kernel_boot" not in parsed:
+            if int(parsed["vendor_boot"].get("dtb_size") or 0) <= 0 or not parsed["vendor_boot"].get("dtb_valid"):
+                raise SystemExit(
+                    f"ERROR: {by_part['vendor_boot']} is missing a valid base FDT DTB (dtb_size={parsed['vendor_boot'].get('dtb_size', 0)})"
+                )
         if boot_rd_size == 0 and "init_boot" not in parsed:
             raise SystemExit(
                 f"ERROR: kernel-only Header v{boot_hdr} boot.img (ramdisk_size=0) requires init_boot.img"
@@ -1095,11 +1111,20 @@ def preflight_fastboot_device(
         if require_avb_footer:
             base_part = target_part[:-2] if target_part.endswith(("_a", "_b")) else target_part
             if base_part in ALLOWED_BOOT_PARTITIONS:
+                has_vkb = (
+                    "vendor_kernel_boot" in planned_boot_parts
+                    if planned_boot_parts is not None
+                    else any(
+                        (tp[:-2] if tp.endswith(("_a", "_b")) else tp) == "vendor_kernel_boot"
+                        for tp, _ in flash_targets
+                    )
+                )
                 try:
                     _verify_avb_bounded_image(
                         image_path=fpath,
                         expected_partition=base_part,
                         expected_partition_size=limit,
+                        require_dtb=(base_part == "vendor_boot" and not has_vkb),
                     )
                 except (ValueError, struct.error, OSError) as exc:
                     raise SystemExit(
@@ -1435,9 +1460,14 @@ def main(argv: list[str] | None = None) -> int:
         )
 
     if require_avb_footer and not args.ram_boot:
+        has_vkb = any(p == "vendor_kernel_boot" for p, _ in plan)
         for part, fpath in plan:
             try:
-                _verify_avb_bounded_image(image_path=fpath, expected_partition=part)
+                _verify_avb_bounded_image(
+                    image_path=fpath,
+                    expected_partition=part,
+                    require_dtb=(part == "vendor_boot" and not has_vkb),
+                )
             except (ValueError, struct.error, OSError) as exc:
                 raise SystemExit(
                     f"ERROR: {expected_device or bundle_device} requires valid AVB v1.0 hash footers: {exc}"

@@ -126,6 +126,43 @@ def _peek_magic(fp: BinaryIO, offset: int, size: int, total_size: int) -> bytes:
     return fp.read(min(8, size, total_size - offset))
 
 
+def _is_valid_fdt_blob(fp: BinaryIO, offset: int, size: int, limit: int) -> bool:
+    """Return True iff [offset, offset+size) within limit starts with a structurally valid FDT header."""
+    if size < 40 or offset < 0 or offset + size > limit:
+        return False
+    fp.seek(offset)
+    hdr = fp.read(40)
+    if len(hdr) != 40:
+        return False
+    (
+        magic,
+        totalsize,
+        off_struct,
+        off_strings,
+        off_rsv,
+        ver,
+        last_ver,
+        _boot_cpuid,
+        sz_strings,
+        sz_struct,
+    ) = struct.unpack(">10I", hdr)
+    if magic != 0xD00DFEED or totalsize < 40 or totalsize > size:
+        return False
+    if ver < 16 or last_ver > ver:
+        return False
+    if off_rsv < 40 or off_rsv >= totalsize:
+        return False
+    if off_struct < 40 or off_struct >= totalsize:
+        return False
+    if off_strings < 40 or off_strings > totalsize:
+        return False
+    if off_strings + sz_strings > totalsize:
+        return False
+    if ver >= 17 and off_struct + sz_struct > totalsize:
+        return False
+    return True
+
+
 def parse_boot_image_stream(fp: BinaryIO, name: str = "", *, max_size: int | None = None) -> dict[str, Any]:
     """Parse Android boot/init_boot (v0-v4), vendor_boot/vendor_kernel_boot (v3-v4), dtbo, or vbmeta."""
     label = name or "image"
@@ -411,6 +448,7 @@ def parse_boot_image_stream(fp: BinaryIO, name: str = "", *, max_size: int | Non
             if table_entries
             else detect_compression(_peek_magic(fp, rd_base, vendor_ramdisk_size, total_size))
         )
+        dtb_valid = _is_valid_fdt_blob(fp, dtb_off, dtb_size, total_size)
         return {
             "format": "vendor_boot",
             "magic": "VNDRBOOT",
@@ -422,7 +460,9 @@ def parse_boot_image_stream(fp: BinaryIO, name: str = "", *, max_size: int | Non
             "ramdisk_addr": ramdisk_addr,
             "tags_addr": tags_addr,
             "dtb_addr": dtb_addr,
+            "dtb_offset": dtb_off,
             "dtb_size": dtb_size,
+            "dtb_valid": dtb_valid,
             "vendor_ramdisk_size": vendor_ramdisk_size,
             "vendor_ramdisk_offset": rd_base,
             "image_end_offset": min(page_size * total_pages, total_size),
@@ -453,6 +493,8 @@ def parse_boot_image_stream(fp: BinaryIO, name: str = "", *, max_size: int | Non
                 f"{label}: invalid DTBO table bounds (entries_off={entries_off}, count={entry_cnt}, entry_sz={entry_sz}, total={dtbo_total})"
             )
         min_payload_off = entries_off + entry_cnt * entry_sz
+        valid_fdt_entries = 0
+        dtbo_bound = min(dtbo_total, total_size)
         for idx in range(entry_cnt):
             fp.seek(entries_off + idx * entry_sz)
             dt_size, dt_offset = struct.unpack(">2I", _read_exact(fp, 8, label, total_size))
@@ -460,6 +502,8 @@ def parse_boot_image_stream(fp: BinaryIO, name: str = "", *, max_size: int | Non
                 raise ValueError(
                     f"{label}: DTBO entry {idx} payload out of bounds (offset={dt_offset}, size={dt_size}, total={dtbo_total}, file={total_size})"
                 )
+            if _is_valid_fdt_blob(fp, dt_offset, dt_size, dtbo_bound):
+                valid_fdt_entries += 1
         return {
             "format": "dtbo",
             "magic": f"0x{magic_be:08x}",
@@ -470,6 +514,8 @@ def parse_boot_image_stream(fp: BinaryIO, name: str = "", *, max_size: int | Non
             "header_size": hdr_sz,
             "entry_size": entry_sz,
             "entry_count": entry_cnt,
+            "valid_fdt_entries": valid_fdt_entries,
+            "all_entries_valid_fdt": entry_cnt > 0 and valid_fdt_entries == entry_cnt,
             "entries_offset": entries_off,
             "page_size": page_sz,
         }

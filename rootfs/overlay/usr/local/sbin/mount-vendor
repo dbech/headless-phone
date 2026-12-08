@@ -728,6 +728,17 @@ def pil_squash(mdt_path: pathlib.Path, out_path: pathlib.Path) -> int:
                         if len(data) != p_filesz:
                             raise ValueError(f"{seg}: length {len(data)} != p_filesz {p_filesz}")
 
+                # Keep .mdt authoritative for ELF header + program header table bytes: reject any
+                # segment payload whose overlapping bytes conflict with .mdt.
+                for hdr_start, hdr_end in ((0, ehdr_sz), (e_phoff, phdr_table_end)):
+                    ov_start = max(p_off, hdr_start)
+                    ov_end = min(seg_end, hdr_end)
+                    if ov_start < ov_end:
+                        if data[ov_start - p_off : ov_end - p_off] != mdt[ov_start:ov_end]:
+                            raise ValueError(
+                                f"{mdt_path}: segment {i} [{p_off}..{seg_end}) conflicts with ELF/program headers in .mdt"
+                            )
+
                 fp.seek(p_off)
                 fp.write(data)
                 max_end = max(max_end, seg_end)
@@ -907,17 +918,26 @@ def stage_qcom_firmware(
         except OSError:
             cache_valid = False
 
+    stamp_cleared = True
     if not cache_valid:
-        for stale in list(target_dir.iterdir()):
-            if stale.name == stamp_path.name:
-                continue
+        # Invalidate any prior stamp BEFORE mutating or purging cached firmware files so a
+        # partial staging failure (e.g. A -> B fail -> A) can never let the old stamp match
+        # and reuse partially-staged files from another slot.
+        if stamp_path.is_symlink() or stamp_path.exists():
             try:
-                if stale.is_symlink() or stale.is_file():
-                    stale.unlink()
+                stamp_path.unlink()
             except OSError as exc:
-                print(f"[mount-vendor] WARN: failed to remove stale staged file {stale}: {exc}", file=sys.stderr)
+                stamp_cleared = False
+                print(f"[mount-vendor] WARN: failed to invalidate old stage stamp {stamp_path}: {exc}", file=sys.stderr)
+        if stamp_cleared:
+            for stale in list(target_dir.iterdir()):
+                try:
+                    if stale.is_symlink() or stale.is_file():
+                        stale.unlink()
+                except OSError as exc:
+                    print(f"[mount-vendor] WARN: failed to remove stale staged file {stale}: {exc}", file=sys.stderr)
 
-    if modem_mnt is not None:
+    if modem_mnt is not None and (cache_valid or stamp_cleared):
         modem_img = modem_mnt / "image"
         stage_ok = True
         for dsp in ("adsp", "cdsp", "slpi", "modem"):
@@ -1041,9 +1061,37 @@ def stage_qcom_firmware(
                 print(f"[mount-vendor] WARN: ignoring unsafe QCOM_AUDIOREACH_TPLG={tplg_spec!r}", file=sys.stderr)
             else:
                 native_dst = firmware_root / dst_rel
+                updates_dst = updates_root / dst_rel
                 fallback_src = _safe_regular_source(firmware_root, firmware_root / src_rel)
-                if not native_dst.is_file() and fallback_src is not None:
-                    _symlink_fw(fallback_src, updates_root / dst_rel)
+                if native_dst.is_file():
+                    # Remove our managed fallback symlink under /lib/firmware/updates so the
+                    # newly available native topology under /lib/firmware takes precedence.
+                    if updates_dst.is_symlink():
+                        try:
+                            link_target = updates_dst.readlink()
+                            expected_target = firmware_root / src_rel
+                            is_managed = (
+                                link_target == expected_target
+                                or (fallback_src is not None and link_target == fallback_src)
+                                or (
+                                    expected_target.exists()
+                                    and updates_dst.exists()
+                                    and updates_dst.resolve() == expected_target.resolve()
+                                )
+                            )
+                            if is_managed:
+                                updates_dst.unlink()
+                                print(
+                                    f"[mount-vendor] removed fallback AudioReach symlink {updates_dst}; "
+                                    f"using native {native_dst}"
+                                )
+                        except OSError as exc:
+                            print(
+                                f"[mount-vendor] WARN: failed to remove fallback symlink {updates_dst}: {exc}",
+                                file=sys.stderr,
+                            )
+                elif fallback_src is not None:
+                    _symlink_fw(fallback_src, updates_dst)
 
 
 def _read_bt_addr_seed() -> str | None:

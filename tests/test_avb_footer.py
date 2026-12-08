@@ -43,11 +43,16 @@ def _make_minimal_boot_v4(path: Path) -> None:
     path.write_bytes(hdr_padded + kernel + ramdisk)
 
 
-def _make_minimal_vendor_boot_v4(path: Path) -> None:
+def _make_valid_fdt(size: int = 64) -> bytes:
+    assert size >= 64
+    return struct.pack(">10I", 0xD00DFEED, size, 40, 56, 40, 17, 16, 0, 0, 16) + b"\x00" * (size - 40)
+
+
+def _make_minimal_vendor_boot_v4(path: Path, *, dtb: bytes | None = None) -> None:
     """Create a minimal structurally valid Header v4 vendor_boot image for flasher tests."""
     page = 4096
     vramdisk = b"V" * 128
-    dtb = struct.pack(">II", 0xD00DFEED, 64) + b"\x00" * 56
+    dtb_bytes = _make_valid_fdt(64) if dtb is None else dtb
     table_entry = struct.pack("<III32s64s", len(vramdisk), 0, 1, b"", b"")
     buf = bytearray(page)
     struct.pack_into("<8sIIIII", buf, 0, b"VNDRBOOT", 4, page, 0x8000, 0x1000000, len(vramdisk))
@@ -58,7 +63,7 @@ def _make_minimal_vendor_boot_v4(path: Path) -> None:
         0x100,
         b"",
         2128,
-        len(dtb),
+        len(dtb_bytes),
         0x1F00000,
         len(table_entry),
         1,
@@ -66,7 +71,7 @@ def _make_minimal_vendor_boot_v4(path: Path) -> None:
         0,
     )
     rd_block = vramdisk + b"\x00" * (page - len(vramdisk))
-    dtb_block = dtb + b"\x00" * (page - len(dtb))
+    dtb_block = (dtb_bytes + b"\x00" * (page - len(dtb_bytes))) if dtb_bytes else b""
     tbl_block = table_entry + b"\x00" * (page - len(table_entry))
     path.write_bytes(bytes(buf) + rd_block + dtb_block + tbl_block)
 
@@ -173,11 +178,20 @@ class TestAvbFooter(unittest.TestCase):
             self.assertNotEqual(ctx.exception.code, 0)
 
 
-def _make_minimal_dtbo(path: Path) -> None:
-    payload = b"\xd0\x0d\xfe\xed" + b"\x00" * 60
-    hdr = struct.pack(">8I", 0xD7B7AB1E, 64 + len(payload), 32, 32, 1, 32, 4096, 0)
-    ent = struct.pack(">8I", len(payload), 64, 0, 0, 0, 0, 0, 0)
-    path.write_bytes(hdr + ent + payload)
+def _make_minimal_dtbo(path: Path, *, entry_count: int = 1, payload: bytes | None = None) -> None:
+    blob = _make_valid_fdt(64) if payload is None else payload
+    entries_off = 32
+    entry_sz = 32
+    payload_start = entries_off + entry_count * entry_sz
+    total = payload_start + entry_count * len(blob)
+    hdr = struct.pack(">8I", 0xD7B7AB1E, total, 32, entry_sz, entry_count, entries_off, 4096, 0)
+    entries = bytearray()
+    payloads = bytearray()
+    for i in range(entry_count):
+        off = payload_start + i * len(blob)
+        entries += struct.pack(">8I", len(blob), off, i, 0, 0, 0, 0, 0)
+        payloads += blob
+    path.write_bytes(hdr + bytes(entries) + bytes(payloads))
 
 
 class TestFastbootProductsAllowlist(unittest.TestCase):
@@ -202,10 +216,12 @@ class TestFastbootProductsAllowlist(unittest.TestCase):
             struct.pack_into("<IIIII", b3, 8, 4096, 4096, 0, 1580, 0)
             struct.pack_into("<I", b3, 40, 3)
             boot.write_bytes(bytes(b3))
-            v3 = bytearray(4096 * 2)
+            v3 = bytearray(4096 * 3)
             v3[0:8] = b"VNDRBOOT"
+            dtb3 = _make_valid_fdt(64)
             struct.pack_into("<IIIII", v3, 8, 3, 4096, 0, 0, 4096)
-            struct.pack_into("<IIQ", v3, 2096, 2112, 0, 0)
+            struct.pack_into("<IIQ", v3, 2096, 2112, len(dtb3), 0x1F00000)
+            v3[8192 : 8192 + len(dtb3)] = dtb3
             vboot.write_bytes(bytes(v3))
         else:
             raise ValueError(f"unsupported header_version {header_version}")
@@ -501,6 +517,40 @@ class TestFastbootProductsAllowlist(unittest.TestCase):
                 flash.main(["--boot-dir", str(bdir), "--slot", "a", "--keep-stock-partition", "dtbo", "--dry-run"]),
                 0,
             )
+
+            # 3. pdx223 bundle with empty base DTB (dtb_size=0) in vendor_boot.img MUST fail closed even with valid AVB footers!
+            self._build_bundle(bdir, fastboot_products=["pdx223", "XQ-CT72"], with_avb_footers=True)
+            vboot_empty_dtb = bdir / "vendor_boot.img"
+            _make_minimal_vendor_boot_v4(vboot_empty_dtb, dtb=b"")
+            avb_footer.add_hash_footer(image_path=vboot_empty_dtb, partition_name="vendor_boot", partition_size=131072)
+            mpath = bdir / "boot-manifest.json"
+            mdata = json.loads(mpath.read_text(encoding="utf-8"))
+            mdata["images"][1]["size"] = vboot_empty_dtb.stat().st_size
+            mpath.write_text(json.dumps(mdata), encoding="utf-8")
+            with self.assertRaisesRegex(SystemExit, "missing a valid base FDT DTB"):
+                flash.main(["--boot-dir", str(bdir), "--slot", "a", "--dry-run"])
+
+            # 4. pdx223 bundle with 0-entry dtbo.img MUST fail closed even with valid AVB footers!
+            self._build_bundle(bdir, fastboot_products=["pdx223", "XQ-CT72"], with_avb_footers=True)
+            dtbo_empty = bdir / "dtbo.img"
+            _make_minimal_dtbo(dtbo_empty, entry_count=0)
+            avb_footer.add_hash_footer(image_path=dtbo_empty, partition_name="dtbo", partition_size=131072)
+            mdata = json.loads(mpath.read_text(encoding="utf-8"))
+            mdata["images"][2]["size"] = dtbo_empty.stat().st_size
+            mpath.write_text(json.dumps(mdata), encoding="utf-8")
+            with self.assertRaisesRegex(SystemExit, "0 DTBO overlay entries"):
+                flash.main(["--boot-dir", str(bdir), "--slot", "a", "--dry-run"])
+
+            # 5. pdx223 bundle with non-FDT garbage payload in dtbo.img MUST fail closed!
+            self._build_bundle(bdir, fastboot_products=["pdx223", "XQ-CT72"], with_avb_footers=True)
+            dtbo_bad = bdir / "dtbo.img"
+            _make_minimal_dtbo(dtbo_bad, entry_count=1, payload=b"NOT_A_VALID_FDT!" * 4)
+            avb_footer.add_hash_footer(image_path=dtbo_bad, partition_name="dtbo", partition_size=131072)
+            mdata = json.loads(mpath.read_text(encoding="utf-8"))
+            mdata["images"][2]["size"] = dtbo_bad.stat().st_size
+            mpath.write_text(json.dumps(mdata), encoding="utf-8")
+            with self.assertRaisesRegex(SystemExit, "invalid FDT overlay entry"):
+                flash.main(["--boot-dir", str(bdir), "--slot", "a", "--dry-run"])
 
     def test_avb_validation_rejects_sections_outside_original_image_size(self) -> None:
         with tempfile.TemporaryDirectory() as td:

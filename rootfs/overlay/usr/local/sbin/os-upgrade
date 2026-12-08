@@ -1696,6 +1696,10 @@ def _validate_boot_images(
         elif part == "dtbo":
             if info.get("format") != "dtbo":
                 raise UpdateError(f"{fpath.name} is not a valid DTBO image")
+            if int(info.get("entry_count") or 0) <= 0:
+                raise UpdateError(f"{fpath.name} contains 0 DTBO overlay entries")
+            if not info.get("all_entries_valid_fdt"):
+                raise UpdateError(f"{fpath.name} contains an invalid FDT overlay entry (expected 0xd00dfeed)")
 
     boot_hdr = int(parsed["boot"]["header_version"])
     if expected_hdr_ver is not None and boot_hdr != expected_hdr_ver:
@@ -1720,6 +1724,11 @@ def _validate_boot_images(
     else:
         if "vendor_boot" not in parsed and "vendor_kernel_boot" not in parsed:
             raise UpdateError(f"Header v{boot_hdr} boot bundle missing vendor_boot/vendor_kernel_boot")
+        if "vendor_boot" in parsed and "vendor_kernel_boot" not in parsed:
+            if int(parsed["vendor_boot"].get("dtb_size") or 0) <= 0 or not parsed["vendor_boot"].get("dtb_valid"):
+                raise UpdateError(
+                    f"{by_part['vendor_boot'].name} is missing a valid base FDT DTB (dtb_size={parsed['vendor_boot'].get('dtb_size', 0)})"
+                )
         if boot_rd_size == 0 and "init_boot" not in parsed:
             raise UpdateError(f"kernel-only Header v{boot_hdr} boot.img requires init_boot.img")
         if boot_rd_size > 0 and "init_boot" in parsed:
@@ -5087,16 +5096,23 @@ def cmd_apply(
                             f"{img['file']} ({img['size']} bytes) exceeds target partition {partname} ({part_size} bytes)"
                         )
                     if require_avb_footer:
+                        has_vkb = any(i["partition"] == "vendor_kernel_boot" for i in boot_plan["images"])
                         try:
                             avb_info = bootimg.verify_avb_hash_footer(
                                 img["path"],
                                 expected_partition=img["partition"],
                                 expected_partition_size=part_size,
                             )
-                            bootimg.parse_boot_image_file(
+                            bounded = bootimg.parse_boot_image_file(
                                 img["path"],
                                 max_size=int(avb_info["original_image_size"]),
                             )
+                            if img["partition"] == "vendor_boot" and not has_vkb:
+                                if int(bounded.get("dtb_size") or 0) <= 0 or not bounded.get("dtb_valid"):
+                                    raise ValueError("vendor_boot has missing or invalid base FDT DTB within original_image_size")
+                            elif img["partition"] == "dtbo":
+                                if int(bounded.get("entry_count") or 0) <= 0 or not bounded.get("all_entries_valid_fdt"):
+                                    raise ValueError("dtbo has 0 entries or invalid FDT overlay payload within original_image_size")
                         except (ValueError, struct.error, OSError) as exc:
                             raise UpdateError(f"AVB hash footer check failed for {partname}: {exc}") from exc
                     part_targets.append(

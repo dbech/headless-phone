@@ -566,6 +566,18 @@ class TestHeadlessMountVendorLifecycle(unittest.TestCase):
             self.assertEqual(hmv.pil_squash(root / "sep.mdt", out_sep), 0x200 + len(code_data))
             self.assertEqual(out_sep.read_bytes(), got_inl)
 
+            # Same-length corrupt .b00 overlapping .mdt ELF/program headers MUST be rejected!
+            corrupt_b00_hdr = bytearray(52 + 32)
+            corrupt_b00_hdr[0:4] = b"\x7fELF"
+            corrupt_b00_hdr[4] = 1
+            struct.pack_into("<I", corrupt_b00_hdr, 28, 52)
+            struct.pack_into("<HH", corrupt_b00_hdr, 42, 32, 1)
+            struct.pack_into("<8I", corrupt_b00_hdr, 52, 0, 0, 0, 0, len(corrupt_b00_hdr), len(corrupt_b00_hdr), 0, 0)
+            (root / "conflict.mdt").write_bytes(bytes(corrupt_b00_hdr))
+            (root / "conflict.b00").write_bytes(b"X" * len(corrupt_b00_hdr))
+            with self.assertRaisesRegex(ValueError, "conflicts with ELF/program headers"):
+                hmv.pil_squash(root / "conflict.mdt", root / "out" / "conflict.mbn")
+
     def test_stage_qcom_firmware_links_and_squashes_safely(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = pathlib.Path(td)
@@ -889,11 +901,24 @@ class TestHeadlessMountVendorLifecycle(unittest.TestCase):
                 self.assertTrue(linked.is_symlink())
                 self.assertEqual(linked.resolve(), fallback.resolve())
 
-                # Native topology takes precedence (no fallback symlink created)
-                updates2 = root / "updates2"
+                # Native topology takes precedence AND removes previously staged fallback symlink in the SAME updates dir!
                 native = fw_root / "qcom/sm8450/Sony-Xperia-1-IV-tplg.bin"
                 native.parent.mkdir(parents=True)
                 native.write_bytes(b"TPLG-NATIVE")
+                hmv.stage_qcom_firmware(
+                    subdir="qcom/sm8450/Sony/nagara",
+                    vendor_mount=vendor_mnt,
+                    boot_device="1d84000.ufshc",
+                    preferred_suffix="_a",
+                    audioreach_tplg=spec,
+                    updates_root=updates,
+                    mount_base=root / "mnt",
+                    firmware_root=fw_root,
+                )
+                self.assertFalse(linked.exists() or linked.is_symlink())
+
+                # Also stays absent on a fresh updates directory when native already exists
+                updates2 = root / "updates2"
                 hmv.stage_qcom_firmware(
                     subdir="qcom/sm8450/Sony/nagara",
                     vendor_mount=vendor_mnt,
@@ -977,6 +1002,53 @@ class TestHeadlessMountVendorLifecycle(unittest.TestCase):
             self.assertEqual((nagara / "adsp.mbn").read_bytes()[80:84], b"SLTB")
             self.assertFalse((nagara / "slpi.mbn").exists())
             self.assertEqual((nagara / "adspr.jsn").read_text(encoding="utf-8"), '{"s":"B"}')
+
+            # A -> B (partial failure on modem.mbn after staging B's adsp.mbn) -> A:
+            # old A stamp MUST be invalidated before mutating files so switching back to A
+            # never reuses B's partially-staged adsp.mbn!
+            _write_elf(modem_a / "image", "modem", b"SLTA")
+            with mock.patch.object(hmv, "_mount_readonly_part", side_effect=lambda p, *_: modem_a if p == "modem" else None):
+                hmv.stage_qcom_firmware(
+                    subdir="qcom/sm8450/Sony/nagara",
+                    vendor_mount=vendor_mnt,
+                    boot_device="1d84000.ufshc",
+                    preferred_suffix="_a",
+                    updates_root=updates,
+                    mount_base=root / "mnt",
+                    firmware_root=fw_root,
+                )
+            self.assertEqual((nagara / "adsp.mbn").read_bytes()[80:84], b"SLTA")
+            self.assertTrue((nagara / ".headless-stage-stamp.json").is_file())
+
+            # Corrupt modem.mdt on slot B so slot B stages adsp.mbn (SLTB) then fails on modem.mbn!
+            (modem_b / "image" / "modem.mdt").write_bytes(b"CORRUPT_ELF")
+            with mock.patch.object(hmv, "_mount_readonly_part", side_effect=lambda p, *_: modem_b if p == "modem" else None):
+                hmv.stage_qcom_firmware(
+                    subdir="qcom/sm8450/Sony/nagara",
+                    vendor_mount=vendor_mnt,
+                    boot_device="1d84000.ufshc",
+                    preferred_suffix="_b",
+                    updates_root=updates,
+                    mount_base=root / "mnt",
+                    firmware_root=fw_root,
+                )
+            self.assertEqual((nagara / "adsp.mbn").read_bytes()[80:84], b"SLTB")
+            self.assertFalse((nagara / ".headless-stage-stamp.json").exists())
+
+            # Switch back to slot A -> MUST re-stage A's adsp.mbn (NOT reuse B's adsp.mbn via stale A stamp!)
+            with mock.patch.object(hmv, "_mount_readonly_part", side_effect=lambda p, *_: modem_a if p == "modem" else None):
+                hmv.stage_qcom_firmware(
+                    subdir="qcom/sm8450/Sony/nagara",
+                    vendor_mount=vendor_mnt,
+                    boot_device="1d84000.ufshc",
+                    preferred_suffix="_a",
+                    updates_root=updates,
+                    mount_base=root / "mnt",
+                    firmware_root=fw_root,
+                )
+            self.assertEqual((nagara / "adsp.mbn").read_bytes()[80:84], b"SLTA")
+            self.assertEqual((nagara / "modem.mbn").read_bytes()[80:84], b"SLTA")
+            self.assertTrue((nagara / ".headless-stage-stamp.json").is_file())
 
 
 if __name__ == "__main__":

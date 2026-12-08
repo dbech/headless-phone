@@ -74,9 +74,15 @@ python3 tools/flash.py \
   --reboot
 ```
 
-### Boot-Only Update (Preserves Existing Debian `userdata`)
+### Routine Kernel / OS Upgrades (Recommended)
 
-Once Debian is installed and `vbmeta_a` already has verification disabled, update the kernel/DTB/initramfs without touching `userdata`:
+Once Debian is installed and running, perform routine kernel and OS upgrades with `sudo os-upgrade` (either online from GitHub Releases or offline via `sudo os-upgrade apply --boot-bundle headless-phone-boot-pdx223.tar.zst --kernel-only`). `os-upgrade` atomically installs the matching `/lib/modules/<kver>` tree alongside the AVB-verified `boot`, `vendor_boot`, and `dtbo` images so Wi-Fi (`ath11k_pci`) and other kernel modules stay in sync across kernel release changes.
+
+### Manual Boot-Only Flash (Same-Kernel Iteration or Pre-Staged Modules)
+
+Manual boot-only flashing via `tools/flash.py` (without `--userdata`) updates **only** the boot partitions and does **not** touch `/lib/modules` on `userdata`. If the kernel release (`uname -r`) changed, extract the matching `out/pdx223/kernel/modules-<kver>.tar.zst` onto the phone (`sudo tar --keep-directory-symlink --zstd -xf modules-<kver>.tar.zst -C /`) **before** rebooting into the new boot set — otherwise `mount-vendor` cannot load `ath11k_pci` and a Wi-Fi-only Xperia will lose network access.
+
+Once matching modules are present on `userdata` and `vbmeta_a` already has verification disabled:
 
 ```bash
 python3 tools/flash.py \

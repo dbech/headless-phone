@@ -1721,6 +1721,7 @@ class TestTpuZmqBridge(unittest.TestCase):
                 "  height: 640\n"
                 "  input_tensor: nchw\n"
                 "  input_pixel_format: rgb\n"
+                "  input_dtype: float\n"
                 "  labelmap_path: /labelmap.txt\n",
                 onnx_active,
             )
@@ -1731,8 +1732,10 @@ class TestTpuZmqBridge(unittest.TestCase):
                 0,
             )
 
-            # ONNX render without --onnx-model-path emits commented template -> has-model-path returns 1
-            cfg.write_text(cfg_mod.render_config_yml([], detector="onnx"), encoding="utf-8")
+            # ONNX render without --onnx-model-path emits commented template (with input_dtype: float) -> has-model-path returns 1
+            onnx_tpl = cfg_mod.render_config_yml([], detector="onnx")
+            self.assertIn("#   input_dtype: float\n", onnx_tpl)
+            cfg.write_text(onnx_tpl, encoding="utf-8")
             self.assertFalse(cfg_mod.config_has_active_model_path(cfg))
             self.assertEqual(
                 subprocess.run([sys.executable, str(CFG_PATH), "has-model-path", str(cfg)], capture_output=True).returncode,

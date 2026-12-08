@@ -266,6 +266,10 @@ def build_boot_v3_v4(
     return out
 
 
+def _make_valid_fdt(size: int = 64) -> bytes:
+    return struct.pack(">10I", 0xD00DFEED, size, 40, 56, 40, 17, 16, 0, 0, 16) + b"\x00" * (size - 40)
+
+
 def build_vendor_boot(
     *,
     header_version: int = 4,
@@ -273,9 +277,11 @@ def build_vendor_boot(
     cmdline: str = "bootconfig headless.root_part=userdata",
     bootconfig: str = "androidboot.boot_devices=14700000.ufs\n",
     dlkm_payload: bytes | None = None,
-    dtb_payload: bytes = b"\xd0\x0d\xfe\xedGS101_DTB",
+    dtb_payload: bytes | None = None,
     kver: str = "6.1.99-headless-v1",
 ) -> bytes:
+    if dtb_payload is None:
+        dtb_payload = _make_valid_fdt(64)
     rd = dlkm_payload if dlkm_payload is not None else make_vendor_dlkm_ramdisk(kver)
     header_size = 2112 if header_version == 3 else 2128
     hdr = bytearray(_pad_to(b"\x00" * header_size, page_size))
@@ -296,11 +302,11 @@ def build_vendor_boot(
     return bytes(hdr) + _pad_to(rd, page_size) + _pad_to(dtb_payload, page_size) + _pad_to(bytes(table), page_size) + _pad_to(bc_bytes, page_size)
 
 
-def build_dtbo(entry_count: int = 2) -> bytes:
+def build_dtbo(entry_count: int = 2, payload: bytes | None = None) -> bytes:
     entries_off = 32
     entry_sz = 32
     payload_start = entries_off + entry_count * entry_sz
-    blob = b"\xd0\x0d\xfe\xed" + (b"\x00" * 12)
+    blob = _make_valid_fdt(64) if payload is None else payload
     total = payload_start + entry_count * len(blob)
     hdr = struct.pack(">8I", bootimg.DTBO_MAGIC, total, 32, entry_sz, entry_count, entries_off, 4096, 0)
     entries = bytearray()
@@ -6188,12 +6194,8 @@ class TestHeadlessUpdateSystemOverlay(unittest.TestCase):
             v3_boot = v3_stage / "boot.img"
             v3_boot.write_bytes(bytes(b3))
             avb_footer.add_hash_footer(image_path=v3_boot, partition_name="boot", partition_size=part_sz)
-            v3_vb = bytearray(4096 * 2)
-            v3_vb[0:8] = b"VNDRBOOT"
-            struct.pack_into("<IIIII", v3_vb, 8, 3, 4096, 0, 0, 4096)
-            struct.pack_into("<IIQ", v3_vb, 2096, 2112, 0, 0)
             v3_vboot = v3_stage / "vendor_boot.img"
-            v3_vboot.write_bytes(bytes(v3_vb))
+            v3_vboot.write_bytes(build_vendor_boot(header_version=3, page_size=4096, kver="7.3.8-headless"))
             avb_footer.add_hash_footer(image_path=v3_vboot, partition_name="vendor_boot", partition_size=vb_sz)
             v3_dtbo = v3_stage / "dtbo.img"
             v3_dtbo.write_bytes(build_dtbo(entry_count=1))
@@ -6260,6 +6262,78 @@ class TestHeadlessUpdateSystemOverlay(unittest.TestCase):
             self.assertEqual(rc_nd, 1)
             self.assertIn("missing required partition(s): dtbo", err_nd.getvalue())
             self.assertEqual(h.part_map["boot_a"].read_bytes(), boot_a_before)
+
+            # Empty base DTB (dtb_size=0) in vendor_boot.img and 0-entry dtbo.img MUST also be rejected by OTA!
+            good_boot_raw = build_boot_v3_v4(kernel_payload=b"\x02\x21\x4c\x18KERNEL_PDX")
+            for case_name, vb_bytes, dt_bytes, err_substr in (
+                (
+                    "empty-dtb",
+                    build_vendor_boot(cmdline="bootconfig headless.root_part=userdata", dtb_payload=b"", kver="7.3.8-headless"),
+                    build_dtbo(entry_count=1),
+                    "missing a valid base FDT DTB",
+                ),
+                (
+                    "zero-dtbo",
+                    build_vendor_boot(cmdline="bootconfig headless.root_part=userdata", kver="7.3.8-headless"),
+                    build_dtbo(entry_count=0),
+                    "0 DTBO overlay entries",
+                ),
+                (
+                    "bad-dtbo-fdt",
+                    build_vendor_boot(cmdline="bootconfig headless.root_part=userdata", kver="7.3.8-headless"),
+                    build_dtbo(entry_count=1, payload=b"NOT_FDT!" * 8),
+                    "invalid FDT overlay entry",
+                ),
+            ):
+                c_stage = base / f"pdx223-{case_name}"
+                c_stage.mkdir()
+                c_boot = c_stage / "boot.img"
+                c_boot.write_bytes(good_boot_raw)
+                avb_footer.add_hash_footer(image_path=c_boot, partition_name="boot", partition_size=part_sz)
+                c_vb = c_stage / "vendor_boot.img"
+                c_vb.write_bytes(vb_bytes)
+                avb_footer.add_hash_footer(image_path=c_vb, partition_name="vendor_boot", partition_size=vb_sz)
+                c_dt = c_stage / "dtbo.img"
+                c_dt.write_bytes(dt_bytes)
+                avb_footer.add_hash_footer(image_path=c_dt, partition_name="dtbo", partition_size=dt_sz)
+                (c_stage / "build-info.txt").write_text(
+                    "DEVICE=pdx223\nKERNEL_RELEASE=7.3.8-headless\nBUILD_MODE=custom\n",
+                    encoding="utf-8",
+                )
+                shutil.copy2(mod_tar, c_stage / "modules-7.3.8-headless.tar.zst")
+                c_manifest = {
+                    "schema_version": 1,
+                    "device": "pdx223",
+                    "kernel_release": "7.3.8-headless",
+                    "boot_header_version": 4,
+                    "ramdisk_compression": "lz4",
+                    "shell_mode": 0,
+                    "images": [
+                        {"partition": "boot", "file": "boot.img", "size": c_boot.stat().st_size},
+                        {"partition": "vendor_boot", "file": "vendor_boot.img", "size": c_vb.stat().st_size},
+                        {"partition": "dtbo", "file": "dtbo.img", "size": c_dt.stat().st_size},
+                    ],
+                }
+                (c_stage / "boot-manifest.json").write_text(json.dumps(c_manifest), encoding="utf-8")
+                c_sums = [
+                    f"{hashlib.sha256((c_stage / fn).read_bytes()).hexdigest()}  {fn}"
+                    for fn in (
+                        "boot.img",
+                        "vendor_boot.img",
+                        "dtbo.img",
+                        "modules-7.3.8-headless.tar.zst",
+                        "boot-manifest.json",
+                        "build-info.txt",
+                    )
+                ]
+                (c_stage / "SHA256SUMS.txt").write_text("\n".join(c_sums) + "\n", encoding="utf-8")
+                c_tar = base / f"pdx223-{case_name}.tar.zst"
+                _pack_tar_zst(c_stage, c_tar)
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err_c:
+                    rc_c = hupd.main(["apply", "--boot-bundle", str(c_tar), "--kernel-only"], ctx=h.ctx)
+                self.assertEqual(rc_c, 1, case_name)
+                self.assertIn(err_substr, err_c.getvalue(), case_name)
+                self.assertEqual(h.part_map["boot_a"].read_bytes(), boot_a_before, case_name)
 
 
 if __name__ == "__main__":

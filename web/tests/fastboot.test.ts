@@ -75,15 +75,34 @@ function makeSyntheticBootImg(opts?: { headerVersion?: number; kernelSize?: numb
   return buf;
 }
 
-function makeSyntheticVendorBootImg(opts?: { headerVersion?: number; pageSize?: number }): Uint8Array {
+function writeValidFdtHeader(buf: Uint8Array, offset: number, size: number): void {
+  const view = new DataView(buf.buffer, buf.byteOffset + offset, 40);
+  view.setUint32(0, 0xd00dfeed, false);
+  view.setUint32(4, size, false);
+  view.setUint32(8, 40, false); // off_dt_struct
+  view.setUint32(12, 56, false); // off_dt_strings
+  view.setUint32(16, 40, false); // off_mem_rsvmap
+  view.setUint32(20, 17, false); // version
+  view.setUint32(24, 16, false); // last_comp_version
+  view.setUint32(28, 0, false); // boot_cpuid_phys
+  view.setUint32(32, 0, false); // size_dt_strings
+  view.setUint32(36, 16, false); // size_dt_struct
+}
+
+function makeSyntheticVendorBootImg(opts?: {
+  headerVersion?: number;
+  pageSize?: number;
+  dtbSize?: number;
+  corruptDtb?: boolean;
+}): Uint8Array {
   const headerVersion = opts?.headerVersion ?? 4;
   const pageSize = opts?.pageSize ?? 4096;
   const headerSize = headerVersion === 3 ? 2112 : 2128;
   const hdrPages = Math.ceil(headerSize / pageSize);
   const rdSize = 128;
-  const dtbSize = 256;
+  const dtbSize = opts?.dtbSize ?? 256;
   const rdPages = Math.ceil(rdSize / pageSize);
-  const dtbPages = Math.ceil(dtbSize / pageSize);
+  const dtbPages = dtbSize > 0 ? Math.ceil(dtbSize / pageSize) : 0;
   const total = pageSize * (hdrPages + rdPages + dtbPages);
   const buf = new Uint8Array(total);
   buf.set(new TextEncoder().encode("VNDRBOOT"), 0);
@@ -94,19 +113,26 @@ function makeSyntheticVendorBootImg(opts?: { headerVersion?: number; pageSize?: 
   view.setUint32(2096, headerSize, true);
   view.setUint32(2100, dtbSize, true);
   buf.fill(0x33, pageSize * hdrPages, pageSize * hdrPages + rdSize);
-  buf.fill(0x44, pageSize * (hdrPages + rdPages), pageSize * (hdrPages + rdPages) + dtbSize);
+  if (dtbSize > 0) {
+    const dtbOff = pageSize * (hdrPages + rdPages);
+    if (opts?.corruptDtb) {
+      buf.fill(0x44, dtbOff, dtbOff + dtbSize);
+    } else {
+      writeValidFdtHeader(buf, dtbOff, dtbSize);
+    }
+  }
   return buf;
 }
 
-function makeSyntheticDtboImg(): Uint8Array {
+function makeSyntheticDtboImg(opts?: { entryCount?: number; corruptFdt?: boolean }): Uint8Array {
   const headerSize = 32;
   const entrySize = 32;
-  const entryCount = 1;
+  const entryCount = opts?.entryCount ?? 1;
   const entriesOffset = 32;
-  const payloadOffset = 64;
+  const payloadOffset = entriesOffset + entryCount * entrySize;
   const payloadSize = 64;
-  const dtboTotal = payloadOffset + payloadSize;
-  const buf = new Uint8Array(4096);
+  const dtboTotal = payloadOffset + entryCount * payloadSize;
+  const buf = new Uint8Array(Math.max(4096, dtboTotal));
   const view = new DataView(buf.buffer);
   view.setUint32(0, 0xd7b7ab1e, false);
   view.setUint32(4, dtboTotal, false);
@@ -116,10 +142,17 @@ function makeSyntheticDtboImg(): Uint8Array {
   view.setUint32(20, entriesOffset, false);
   view.setUint32(24, 4096, false);
   view.setUint32(28, 0, false);
-  // Entry 0: dt_size, dt_offset
-  view.setUint32(entriesOffset, payloadSize, false);
-  view.setUint32(entriesOffset + 4, payloadOffset, false);
-  buf.fill(0x77, payloadOffset, payloadOffset + payloadSize);
+  for (let i = 0; i < entryCount; i += 1) {
+    const eOff = entriesOffset + i * entrySize;
+    const pOff = payloadOffset + i * payloadSize;
+    view.setUint32(eOff, payloadSize, false);
+    view.setUint32(eOff + 4, pOff, false);
+    if (opts?.corruptFdt) {
+      buf.fill(0x77, pOff, pOff + payloadSize);
+    } else {
+      writeValidFdtHeader(buf, pOff, payloadSize);
+    }
+  }
   return buf;
 }
 
@@ -1330,5 +1363,61 @@ describe("Pre-flash boot image, AVB v1.0 hash footer, live partition presence, a
         vendorBootImg: validVendorBoot,
       })
     ).toThrow(/supplies the generic ramdisk via init_boot/i);
+
+    // pdx223 with empty base DTB (dtb_size=0), corrupt DTB, 0-entry DTBO, or non-FDT DTBO MUST fail closed even with valid AVB footers!
+    const goodPdxBoot = appendAvbHashFooter(
+      makeSyntheticBootImg({ headerVersion: 4, kernelSize: 1024, ramdiskSize: 512 }),
+      "boot",
+      partSize
+    );
+    const emptyDtbVendor = appendAvbHashFooter(
+      makeSyntheticVendorBootImg({ headerVersion: 4, dtbSize: 0 }),
+      "vendor_boot",
+      partSize
+    );
+    const corruptDtbVendor = appendAvbHashFooter(
+      makeSyntheticVendorBootImg({ headerVersion: 4, corruptDtb: true }),
+      "vendor_boot",
+      partSize
+    );
+    const zeroEntryDtbo = appendAvbHashFooter(
+      makeSyntheticDtboImg({ entryCount: 0 }),
+      "dtbo",
+      partSize
+    );
+    const corruptFdtDtbo = appendAvbHashFooter(
+      makeSyntheticDtboImg({ entryCount: 1, corruptFdt: true }),
+      "dtbo",
+      partSize
+    );
+    const pdxSizes = { boot_a: partSize, vendor_boot_a: partSize, dtbo_a: partSize };
+    expect(() =>
+      assertValidBootImageSet(
+        pdx223,
+        { bootImg: goodPdxBoot, vendorBootImg: emptyDtbVendor, dtboImg: pdxDtbo },
+        { slot: "a", livePartitionSizes: pdxSizes }
+      )
+    ).toThrow(/dtb_size is 0/i);
+    expect(() =>
+      assertValidBootImageSet(
+        pdx223,
+        { bootImg: goodPdxBoot, vendorBootImg: corruptDtbVendor, dtboImg: pdxDtbo },
+        { slot: "a", livePartitionSizes: pdxSizes }
+      )
+    ).toThrow(/not a valid FDT/i);
+    expect(() =>
+      assertValidBootImageSet(
+        pdx223,
+        { bootImg: goodPdxBoot, vendorBootImg: pdxVendor, dtboImg: zeroEntryDtbo },
+        { slot: "a", livePartitionSizes: pdxSizes }
+      )
+    ).toThrow(/entry_count is 0/i);
+    expect(() =>
+      assertValidBootImageSet(
+        pdx223,
+        { bootImg: goodPdxBoot, vendorBootImg: pdxVendor, dtboImg: corruptFdtDtbo },
+        { slot: "a", livePartitionSizes: pdxSizes }
+      )
+    ).toThrow(/not a valid FDT overlay/i);
   });
 });

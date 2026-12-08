@@ -178,6 +178,10 @@ def build_synthetic_boot_v4(
     return out
 
 
+def _make_valid_fdt(size: int = 64) -> bytes:
+    return struct.pack(">10I", 0xD00DFEED, size, 40, 56, 40, 17, 16, 0, 0, 16) + b"\x00" * (size - 40)
+
+
 def build_synthetic_vendor_boot_v4(
     *,
     header_version: int = 4,
@@ -186,8 +190,10 @@ def build_synthetic_vendor_boot_v4(
     cmdline: str = "androidboot.hardware=rango printk.devkmsg=on",
     bootconfig: str = "androidboot.boot_devices=12340000.ufs\nandroidboot.load_modules_parallel=true\n",
     dlkm_payload: bytes = b"\x02\x21\x4c\x18FAKE_DLKM_RD",
-    dtb_payload: bytes = b"\xd0\x0d\xfe\xedFAKE_LAGUNA_DTB",
+    dtb_payload: bytes | None = None,
 ) -> bytes:
+    if dtb_payload is None:
+        dtb_payload = _make_valid_fdt(64)
     header_size = 2112 if header_version == 3 else 2128
     entry_size = 108
     table_size = entry_size
@@ -221,7 +227,7 @@ def build_synthetic_dtbo(entry_count: int = 4) -> bytes:
     entries_off = 32
     entry_sz = 32
     payload_start = entries_off + entry_count * entry_sz
-    blob = b"\xd0\x0d\xfe\xed" + b"\x00" * 12  # 16-byte dummy DTBO entry blob
+    blob = _make_valid_fdt(64)
     dtbo_total = payload_start + entry_count * len(blob)
     hdr = struct.pack(">8I", 0xD7B7AB1E, dtbo_total, 32, entry_sz, entry_count, entries_off, 4096, 0)
     entries = bytearray()
