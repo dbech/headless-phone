@@ -1606,6 +1606,1051 @@ class TestGNSS(unittest.TestCase):
             self.assertEqual(st_none["backend"], "none")
             self.assertFalse(st_none["ready"])
 
+    def test_qmi_codec_and_bounds_validation(self) -> None:
+        import struct
+
+        msg = gnss.qmi_encode_msg(
+            gnss.QMI_LOC_REGISTER_EVENTS,
+            7,
+            [(0x01, struct.pack("<Q", gnss.QMI_LOC_EVENT_MASK))],
+        )
+        flags, tx_id, msg_id, tlvs = gnss.qmi_decode_msg(msg)
+        self.assertEqual(flags, gnss.QMI_FLAG_REQUEST)
+        self.assertEqual(tx_id, 7)
+        self.assertEqual(msg_id, gnss.QMI_LOC_REGISTER_EVENTS)
+        self.assertEqual(struct.unpack("<Q", tlvs[0x01])[0], gnss.QMI_LOC_EVENT_MASK)
+
+        ok, res, err = gnss.qmi_check_result({0x02: struct.pack("<HH", 0, 0)})
+        self.assertTrue(ok)
+        self.assertEqual((res, err), (0, 0))
+        ok2, res2, err2 = gnss.qmi_check_result({0x02: struct.pack("<HH", 1, 0x0030)})
+        self.assertFalse(ok2)
+        self.assertEqual((res2, err2), (1, 0x0030))
+        # Missing or truncated result TLV 0x02 MUST fail closed (never treated as success)
+        self.assertEqual(gnss.qmi_check_result({}), (False, 1, 0xFFFF))
+        self.assertEqual(gnss.qmi_check_result({0x02: b"\x00\x00"}), (False, 1, 0xFFFF))
+
+        with self.assertRaises(ValueError):
+            gnss.qmi_decode_msg(b"\x00\x01\x00")
+        with self.assertRaises(ValueError):
+            gnss.qmi_decode_msg(struct.pack("<BHHH", 0, 1, 0x21, 99) + b"\x01\x01\x00\x00")
+
+    def test_qrtr_lookup_accepts_mpss_node_zero_and_prefers_highest_version(self) -> None:
+        import os
+        import struct
+
+        class FakeQrtrSock:
+            def __init__(self, responses: list[bytes]) -> None:
+                self._r, self._w = os.pipe()
+                os.set_blocking(self._r, False)
+                self._queue = list(responses)
+                self.sent: list[tuple[bytes, tuple[int, int]]] = []
+
+            def setblocking(self, _flag: bool) -> None:
+                pass
+
+            def getsockname(self) -> tuple[int, int]:
+                return (1, 16500)
+
+            def fileno(self) -> int:
+                return self._r
+
+            def sendto(self, data: bytes, addr: tuple[int, int]) -> int:
+                self.sent.append((data, addr))
+                cmd = struct.unpack_from("<I", data, 0)[0]
+                if cmd == gnss.QRTR_TYPE_NEW_LOOKUP and self._queue:
+                    os.write(self._w, b"x")
+                return len(data)
+
+            def recvfrom(self, _n: int) -> tuple[bytes, tuple[int, int]]:
+                pkt = self._queue.pop(0)
+                if not self._queue:
+                    try:
+                        os.read(self._r, 16)
+                    except BlockingIOError:
+                        pass
+                return pkt, (1, gnss.QRTR_PORT_CTRL)
+
+            def close(self) -> None:
+                for fd in (self._r, self._w):
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+
+        # MPSS lives on QRTR node 0 (port != 0); end-of-list sentinel has all 4 fields zero.
+        pkt_v1 = struct.pack("<IIIII", gnss.QRTR_TYPE_NEW_SERVER, gnss.QMI_SERVICE_LOC, 1, 0, 29)
+        pkt_v2 = struct.pack("<IIIII", gnss.QRTR_TYPE_NEW_SERVER, gnss.QMI_SERVICE_LOC, (1 << 8) | 2, 0, 42)
+        pkt_end = struct.pack("<IIIII", gnss.QRTR_TYPE_NEW_SERVER, 0, 0, 0, 0)
+        sock = FakeQrtrSock([pkt_v1, pkt_v2, pkt_end])
+        ep = gnss.qrtr_lookup_service(gnss.QMI_SERVICE_LOC, timeout_s=1.0, socket_factory=lambda *_: sock)
+        self.assertEqual(ep, {"service": 16, "version": 2, "instance": 1, "node": 0, "port": 42})
+        self.assertEqual(struct.unpack_from("<I", sock.sent[0][0], 0)[0], gnss.QRTR_TYPE_NEW_LOOKUP)
+        self.assertEqual(struct.unpack_from("<I", sock.sent[-1][0], 0)[0], gnss.QRTR_TYPE_DEL_LOOKUP)
+
+    def test_qmi_position_report_nmea_synthesis_and_minute_carry(self) -> None:
+        import struct
+
+        # Valid fix near Perth (-31.95235, 115.8605)
+        tlvs = {
+            0x01: struct.pack("<I", 0),  # SUCCESS
+            0x10: struct.pack("<d", -31.95235),
+            0x11: struct.pack("<d", 115.8605),
+            0x18: struct.pack("<f", 2.5),  # m/s
+            0x1B: struct.pack("<f", 24.5),  # alt m
+            0x20: struct.pack("<f", 180.0),  # heading deg
+            0x24: struct.pack("<fff", 1.2, 0.8, 1.0),  # pdop/hdop/vdop
+            0x25: struct.pack("<Q", 1_765_280_000_000),  # UTC ms
+            0x2C: struct.pack("<BHHH", 3, 1, 5, 12),
+        }
+        lines = gnss.nmea_from_qmi_position_report(tlvs)
+        self.assertEqual(len(lines), 2)
+        for line in lines:
+            self.assertTrue(gnss.verify_nmea_checksum(line), line)
+        gga = gnss.parse_nmea_sentence(lines[0])
+        rmc = gnss.parse_nmea_sentence(lines[1])
+        assert gga is not None and rmc is not None
+        self.assertEqual(gga["fix_quality"], 1)
+        self.assertEqual(gga["satellites"], 3)
+        self.assertAlmostEqual(gga["lat"], -31.95235, places=4)
+        self.assertAlmostEqual(gga["lon"], 115.8605, places=4)
+        self.assertTrue(rmc["valid"])
+
+        # Minute rounding carry edge case (e.g. 12.9999995 deg -> 59.99997' -> 1300.0000, never 1260.0000)
+        lat_s, lat_h = gnss._deg_to_nmea(12.9999995, is_lat=True)
+        self.assertEqual((lat_s, lat_h), ("1300.0000", "N"))
+
+        # Searching / no-fix heartbeat
+        no_fix_lines = gnss.nmea_from_qmi_position_report({0x01: struct.pack("<I", 1)}, fallback_sats=0)
+        gga_nf = gnss.parse_nmea_sentence(no_fix_lines[0])
+        assert gga_nf is not None
+        self.assertTrue(gga_nf["checksum_ok"])
+        self.assertEqual(gga_nf["fix_quality"], 0)
+
+        # SV Info parser
+        sv_entry_used = struct.pack("<IIHBIBfff", 0xFF, 1, 5, 1, 2, 0, 45.0, 120.0, 34.5)
+        sv_entry_search = struct.pack("<IIHBIBfff", 0xFF, 1, 9, 1, 1, 0, 12.0, 220.0, 0.0)
+        sv_res = gnss.parse_qmi_sv_info({0x10: bytes([2]) + sv_entry_used + sv_entry_search})
+        self.assertEqual(sv_res, {"visible": 2, "used": 1})
+
+    def test_qmi_loc_session_handshake_nmea_fallback_and_stop(self) -> None:
+        import os
+        import struct
+
+        endpoint = {"service": 16, "version": 2, "instance": 0, "node": 0, "port": 42}
+        dst = (0, 42)
+
+        class FakeLocSock:
+            def __init__(self, *, emit_raw_nmea: bool) -> None:
+                self._r, self._w = os.pipe()
+                os.set_blocking(self._r, False)
+                self._queue: list[tuple[bytes, tuple[int, int]]] = []
+                self.seen_reqs: list[tuple[int, dict[int, bytes]]] = []
+                self._emit_raw_nmea = emit_raw_nmea
+
+            def _push(self, pkt: bytes, src: tuple[int, int] = dst) -> None:
+                was_empty = not self._queue
+                self._queue.append((pkt, src))
+                if was_empty:
+                    os.write(self._w, b"x")
+
+            def setblocking(self, _flag: bool) -> None:
+                pass
+
+            def getsockname(self) -> tuple[int, int]:
+                return (1, 16501)
+
+            def fileno(self) -> int:
+                return self._r
+
+            def sendto(self, data: bytes, addr: tuple[int, int]) -> int:
+                if addr[1] == gnss.QRTR_PORT_CTRL:
+                    cmd = struct.unpack_from("<I", data, 0)[0]
+                    if cmd == gnss.QRTR_TYPE_NEW_LOOKUP:
+                        self._push(
+                            struct.pack("<IIIII", gnss.QRTR_TYPE_NEW_SERVER, 16, 2, 0, 42),
+                            (1, gnss.QRTR_PORT_CTRL),
+                        )
+                        self._push(
+                            struct.pack("<IIIII", gnss.QRTR_TYPE_NEW_SERVER, 0, 0, 0, 0),
+                            (1, gnss.QRTR_PORT_CTRL),
+                        )
+                    return len(data)
+                _flags, tx_id, msg_id, tlvs = gnss.qmi_decode_msg(data)
+                self.seen_reqs.append((msg_id, tlvs))
+                ok_tlv = [(0x02, struct.pack("<HH", 0, 0))]
+                if msg_id == gnss.QMI_LOC_GET_ENGINE_LOCK:
+                    self._push(gnss.qmi_encode_msg(msg_id, tx_id, ok_tlv, flags=gnss.QMI_FLAG_RESPONSE))
+                    # Report locked (4=ALL) so session issues SET_ENGINE_LOCK(NONE)
+                    self._push(
+                        gnss.qmi_encode_msg(
+                            msg_id,
+                            0,
+                            [(0x01, struct.pack("<I", 0)), (0x10, struct.pack("<I", 4))],
+                            flags=gnss.QMI_FLAG_INDICATION,
+                        )
+                    )
+                elif msg_id in (gnss.QMI_LOC_SET_ENGINE_LOCK, gnss.QMI_LOC_SET_OPERATION_MODE):
+                    self._push(gnss.qmi_encode_msg(msg_id, tx_id, ok_tlv, flags=gnss.QMI_FLAG_RESPONSE))
+                    self._push(
+                        gnss.qmi_encode_msg(
+                            msg_id, 0, [(0x01, struct.pack("<I", 0))], flags=gnss.QMI_FLAG_INDICATION
+                        )
+                    )
+                elif msg_id == gnss.QMI_LOC_SET_NMEA_TYPES:
+                    mask = struct.unpack("<I", tlvs[0x01])[0]
+                    if mask == gnss.QMI_LOC_NMEA_EXTENDED_MASK:
+                        # Reject extended mask so session falls back to core 0x1F
+                        self._push(
+                            gnss.qmi_encode_msg(
+                                msg_id, tx_id, [(0x02, struct.pack("<HH", 1, 0x0030))], flags=gnss.QMI_FLAG_RESPONSE
+                            )
+                        )
+                    else:
+                        self._push(gnss.qmi_encode_msg(msg_id, tx_id, ok_tlv, flags=gnss.QMI_FLAG_RESPONSE))
+                        self._push(
+                            gnss.qmi_encode_msg(
+                                msg_id, 0, [(0x01, struct.pack("<I", 0))], flags=gnss.QMI_FLAG_INDICATION
+                            )
+                        )
+                elif msg_id == gnss.QMI_LOC_REGISTER_EVENTS:
+                    self._push(gnss.qmi_encode_msg(msg_id, tx_id, ok_tlv, flags=gnss.QMI_FLAG_RESPONSE))
+                elif msg_id == gnss.QMI_LOC_START:
+                    self._push(gnss.qmi_encode_msg(msg_id, tx_id, ok_tlv, flags=gnss.QMI_FLAG_RESPONSE))
+                    # Push SV info + either raw NMEA or Position Report fallback
+                    sv_entry = struct.pack("<IIHBIBfff", 0xFF, 1, 7, 1, 2, 0, 50.0, 90.0, 38.0)
+                    self._push(
+                        gnss.qmi_encode_msg(
+                            gnss.QMI_LOC_EVENT_GNSS_SV_INFO_IND,
+                            0,
+                            [(0x10, bytes([1]) + sv_entry)],
+                            flags=gnss.QMI_FLAG_INDICATION,
+                        )
+                    )
+                    if self._emit_raw_nmea:
+                        gga = gnss.format_nmea_sentence(
+                            "GNGGA,120000.00,3157.1410,S,11551.6300,E,1,08,0.9,22.0,M,0.0,M,,"
+                        )
+                        self._push(
+                            gnss.qmi_encode_msg(
+                                gnss.QMI_LOC_EVENT_NMEA_IND,
+                                0,
+                                [(0x01, (gga + "\r\n").encode("ascii"))],
+                                flags=gnss.QMI_FLAG_INDICATION,
+                            )
+                        )
+                    else:
+                        self._push(
+                            gnss.qmi_encode_msg(
+                                gnss.QMI_LOC_EVENT_POSITION_REPORT_IND,
+                                0,
+                                [
+                                    (0x01, struct.pack("<I", 0)),
+                                    (0x10, struct.pack("<d", -31.95235)),
+                                    (0x11, struct.pack("<d", 115.8605)),
+                                    (0x1B, struct.pack("<f", 22.0)),
+                                    (0x25, struct.pack("<Q", 1_765_280_000_000)),
+                                ],
+                                flags=gnss.QMI_FLAG_INDICATION,
+                            )
+                        )
+                elif msg_id == gnss.QMI_LOC_STOP:
+                    self._push(gnss.qmi_encode_msg(msg_id, tx_id, ok_tlv, flags=gnss.QMI_FLAG_RESPONSE))
+                return len(data)
+
+            def recvfrom(self, _n: int) -> tuple[bytes, tuple[int, int]]:
+                pkt, src = self._queue.pop(0)
+                if not self._queue:
+                    try:
+                        os.read(self._r, 16)
+                    except BlockingIOError:
+                        pass
+                return pkt, src
+
+            def close(self) -> None:
+                for fd in (self._r, self._w):
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+
+        with tempfile.TemporaryDirectory() as td:
+            run_dir = pathlib.Path(td) / "gnss_run"
+            # Case 1: raw NMEA + engine unlock + extended->core mask fallback + STOP on exit
+            sock1 = FakeLocSock(emit_raw_nmea=True)
+            with gnss.QmiLocGNSSSession(
+                run_dir=run_dir,
+                endpoint=endpoint,
+                socket_factory=lambda *_: sock1,
+                require_root=False,
+            ) as sess:
+                self.assertEqual(sess.nmea_mask_applied, gnss.QMI_LOC_NMEA_CORE_MASK)
+                lines = list(sess.iter_lines(duration_s=0.3))
+                self.assertEqual(len(lines), 1)
+                self.assertTrue(gnss.verify_nmea_checksum(lines[0]))
+                self.assertEqual(sess.last_sv_info, {"visible": 1, "used": 1})
+            sent_ids = [mid for mid, _ in sock1.seen_reqs]
+            self.assertIn(gnss.QMI_LOC_SET_ENGINE_LOCK, sent_ids)
+            self.assertIn(gnss.QMI_LOC_SET_OPERATION_MODE, sent_ids)
+            self.assertEqual(sent_ids[-1], gnss.QMI_LOC_STOP)
+
+            # Case 2: Position Report fallback when firmware omits 0x0026 raw NMEA
+            sock2 = FakeLocSock(emit_raw_nmea=False)
+            with gnss.QmiLocGNSSSession(
+                run_dir=run_dir,
+                endpoint=endpoint,
+                socket_factory=lambda *_: sock2,
+                require_root=False,
+            ) as sess2:
+                lines2 = list(sess2.iter_lines(duration_s=0.3))
+                self.assertEqual(len(lines2), 2)
+                parsed = gnss.parse_nmea_sentence(lines2[0])
+                assert parsed is not None
+                self.assertEqual(parsed["fix_quality"], 1)
+                self.assertAlmostEqual(parsed["lat"], -31.95235, places=4)
+
+    def test_detect_backend_distinguishes_bcm47765_and_qmi_loc(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            sysfs = root / "sys"
+            dev = root / "dev"
+            vendor = root / "vendor"
+            dev.mkdir()
+            vendor.mkdir()
+
+            # SM8450 MPSS remoteproc (name=modem, compat=qcom,sm8450-mpss-pas)
+            rp3 = sysfs / "class" / "remoteproc" / "remoteproc3"
+            (rp3 / "device" / "of_node").mkdir(parents=True)
+            (rp3 / "name").write_text("modem\n", encoding="utf-8")
+            (rp3 / "firmware").write_text("qcom/sm8450/Sony/nagara/modem.mbn\n", encoding="utf-8")
+            (rp3 / "device" / "of_node" / "compatible").write_bytes(b"qcom,sm8450-mpss-pas\x00")
+
+            self.assertEqual(
+                gnss.detect_gnss_backend(
+                    dev_dir=dev,
+                    proc_modules=root / "no_mods",
+                    stock_gps_xml=root / "no_xml",
+                    stock_lhd_conf=root / "no_lhd_conf",
+                    bcm_lhd=root / "no_lhd",
+                    bcm_gpsd=root / "no_gpsd",
+                    slsi_gps_cfg=root / "no_cfg",
+                    slsi_gnssd=root / "no_gnssd",
+                    slsi_gnss_test=root / "no_test",
+                    slsi_gnss_hal=root / "no_hal",
+                    sysfs_root=sysfs,
+                    qrtr_probe=lambda *_a, **_kw: None,
+                ),
+                "qmi-loc",
+            )
+            st_qmi = gnss.read_gnss_status(
+                dev_dir=dev,
+                proc_modules=root / "no_mods",
+                stock_gps_xml=root / "no_xml",
+                stock_lhd_conf=root / "no_lhd_conf",
+                bcm_lhd=root / "no_lhd",
+                bcm_gpsd=root / "no_gpsd",
+                slsi_gps_cfg=root / "no_cfg",
+                slsi_gnssd=root / "no_gnssd",
+                slsi_gnss_test=root / "no_test",
+                slsi_gnss_hal=root / "no_hal",
+                sysfs_root=sysfs,
+                root=root,
+                qrtr_probe=lambda *_a, **_kw: {"service": 16, "version": 2, "instance": 0, "node": 0, "port": 42},
+                bionic_ready=False,
+            )
+            self.assertEqual(st_qmi["backend"], "qmi-loc")
+            self.assertTrue(st_qmi["ready"])
+            self.assertTrue(st_qmi["qmi_loc_online"])
+            out_qmi = io.StringIO()
+            with (
+                mock.patch.object(gnss, "read_gnss_status", return_value=st_qmi),
+                contextlib.redirect_stdout(out_qmi),
+            ):
+                self.assertEqual(gnss.main(["status"]), 0)
+            self.assertIn("Qualcomm MPSS QMI LOC GNSS: READY", out_qmi.getvalue())
+            with mock.patch.object(gnss, "detect_gnss_backend", return_value="qmi-loc"):
+                ns = gnss.build_parser().parse_args(["nmea"])
+                self.assertIsNone(gnss._handle_non_bcm_stream_command(ns, "nmea"))
+            # Pixel /dev/ttyBCM takes precedence over MPSS remoteproc
+            (dev / "ttyBCM").write_text("", encoding="utf-8")
+            self.assertEqual(
+                gnss.detect_gnss_backend(
+                    dev_dir=dev,
+                    proc_modules=root / "no_mods",
+                    stock_gps_xml=root / "no_xml",
+                    stock_lhd_conf=root / "no_lhd_conf",
+                    bcm_lhd=root / "no_lhd",
+                    bcm_gpsd=root / "no_gpsd",
+                    slsi_gps_cfg=root / "no_cfg",
+                    slsi_gnssd=root / "no_gnssd",
+                    slsi_gnss_test=root / "no_test",
+                    slsi_gnss_hal=root / "no_hal",
+                    sysfs_root=sysfs,
+                    qrtr_probe=lambda *_a, **_kw: None,
+                ),
+                "bcm47765",
+            )
+
+    def test_ensure_qmi_loc_ready_bounds_stalled_systemctl_start_within_timeout(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            sysfs = root / "sys"
+            rp3 = sysfs / "class" / "remoteproc" / "remoteproc3"
+            (rp3 / "device" / "of_node").mkdir(parents=True)
+            (rp3 / "name").write_text("modem\n", encoding="utf-8")
+            (rp3 / "state").write_text("offline\n", encoding="utf-8")
+            (rp3 / "firmware").write_text("qcom/sm8450/Sony/nagara/modem.mbn\n", encoding="utf-8")
+            (rp3 / "device" / "of_node" / "compatible").write_bytes(b"qcom,sm8450-mpss-pas\x00")
+            (sysfs / "module" / "qrtr").mkdir(parents=True)
+            (sysfs / "bus" / "platform" / "drivers" / "ipa" / "3f40000.ipa").mkdir(parents=True)
+            fw_path = root / "lib" / "firmware" / "updates" / "qcom" / "sm8450" / "Sony" / "nagara" / "modem.mbn"
+            fw_path.parent.mkdir(parents=True)
+            fw_path.write_bytes(b"\x7fELF")
+
+            seen_timeouts: list[tuple[list[str], float | None]] = []
+
+            def fake_run(cmd: list[str], **kwargs: object) -> object:
+                to = kwargs.get("timeout")
+                seen_timeouts.append((list(cmd), float(to) if isinstance(to, (int, float)) else None))
+                if cmd[:2] == ["systemctl", "start"] and cmd[2] == "sony-qmi-compat.service":
+                    gnss.time.sleep(0.05)
+                    raise gnss.subprocess.TimeoutExpired(cmd, to if isinstance(to, (int, float)) else 0.5)
+                if cmd[:2] == ["systemctl", "is-active"]:
+                    # If called post-deadline with a fresh 1s timeout, this would blow past 0.4s budget.
+                    if isinstance(to, (int, float)) and to >= 0.9:
+                        gnss.time.sleep(1.0)
+                        raise gnss.subprocess.TimeoutExpired(cmd, to)
+                return gnss.subprocess.CompletedProcess(cmd, 1, b"", b"")
+
+            with (
+                mock.patch.object(gnss.shutil, "which", return_value="/usr/bin/systemctl"),
+                mock.patch.object(gnss, "_unit_exists", return_value=True),
+                mock.patch.object(gnss.subprocess, "run", side_effect=fake_run),
+            ):
+                t0 = gnss.time.monotonic()
+                with self.assertRaises(TimeoutError):
+                    gnss.ensure_qmi_loc_ready(
+                        timeout_s=0.4,
+                        sysfs_root=sysfs,
+                        root=root,
+                        qrtr_probe=lambda *_a, **_kw: None,
+                    )
+                elapsed = gnss.time.monotonic() - t0
+
+            self.assertLess(elapsed, 1.0)
+            # Zero post-deadline systemctl is-active calls allowed (no 1.0s fresh timeouts after sony-qmi-compat timed out).
+            self.assertTrue(all(to is not None and to <= 0.5 for _cmd, to in seen_timeouts))
+            start_calls = [(cmd, to) for cmd, to in seen_timeouts if cmd[:2] == ["systemctl", "start"]]
+            self.assertTrue(any(cmd[2] == "sony-qmi-compat.service" for cmd, _ in start_calls))
+            # After sony-qmi-compat.service timed out, ensure_qmi_loc_ready must stop immediately
+            # instead of starting rmtfs.service past the deadline.
+            self.assertFalse(any(cmd[2] == "rmtfs.service" for cmd, _ in start_calls))
+
+            # S5: exact remaining budget (no 100ms floor rounding on is-active).
+            exact_to: list[float] = []
+
+            def fake_exact(cmd: list[str], **kwargs: object) -> object:
+                to = kwargs.get("timeout")
+                assert isinstance(to, (int, float))
+                exact_to.append(float(to))
+                return gnss.subprocess.CompletedProcess(cmd, 0, b"", b"")
+
+            with (
+                mock.patch.object(gnss.shutil, "which", return_value="/usr/bin/systemctl"),
+                mock.patch.object(gnss.subprocess, "run", side_effect=fake_exact),
+            ):
+                self.assertTrue(gnss._unit_is_active("rmtfs.service", timeout_s=0.04))
+                self.assertAlmostEqual(exact_to[-1], 0.04, places=4)
+                self.assertFalse(gnss._unit_is_active("rmtfs.service", timeout_s=0.0))
+
+            # S9: transient failure on first remoteproc start helper retries and recovers on second attempt.
+            popen_calls: list[list[str]] = []
+            ep_ready = {"service": 16, "version": 2, "instance": 0, "node": 0, "port": 42}
+            now_clk = [0.0]
+
+            class _FakePopen:
+                def __init__(self, rc: int) -> None:
+                    self._rc = rc
+
+                def poll(self) -> int | None:
+                    return self._rc
+
+                def wait(self, timeout: float | None = None) -> int:
+                    return self._rc
+
+            def fake_popen(cmd: list[str], **_kwargs: object) -> _FakePopen:
+                popen_calls.append(list(cmd))
+                if len(popen_calls) == 1:
+                    return _FakePopen(1)
+                (rp3 / "state").write_text("running\n", encoding="utf-8")
+                return _FakePopen(0)
+
+            def fake_probe(_svc: int, timeout_s: float = 0.5) -> dict[str, int] | None:
+                if len(popen_calls) >= 2:
+                    return ep_ready
+                return None
+
+            def fake_sleep(dt: float) -> None:
+                now_clk[0] += max(dt, 2.1)
+
+            with (
+                mock.patch.object(gnss.shutil, "which", return_value=None),
+                mock.patch.object(gnss.subprocess, "Popen", side_effect=fake_popen),
+                mock.patch.object(gnss.time, "monotonic", side_effect=lambda: now_clk[0]),
+                mock.patch.object(gnss.time, "sleep", side_effect=fake_sleep),
+            ):
+                got_ep = gnss.ensure_qmi_loc_ready(
+                    timeout_s=10.0,
+                    sysfs_root=sysfs,
+                    root=root,
+                    run_dir=root / "run",
+                    qrtr_probe=fake_probe,
+                )
+            self.assertEqual(got_ep, ep_ready)
+            self.assertEqual(len(popen_calls), 2)
+
+            # S5: qrtr_lookup_service starts deadline BEFORE socket setup (no 50ms floor).
+            select_timeouts: list[float] = []
+            clk = [100.0]
+
+            class _IdleSock:
+                def setblocking(self, _b: bool) -> None:
+                    pass
+
+                def getsockname(self) -> tuple[int, int]:
+                    return (1, 9001)
+
+                def sendto(self, _d: bytes, _a: object) -> int:
+                    clk[0] += 0.008  # 8 ms spent in socket setup/send
+                    return 20
+
+                def close(self) -> None:
+                    pass
+
+            def _fake_select(_r: object, _w: object, _x: object, to: float) -> tuple[list[object], list[object], list[object]]:
+                select_timeouts.append(to)
+                clk[0] += to
+                return ([], [], [])
+
+            with (
+                mock.patch.object(gnss.time, "monotonic", side_effect=lambda: clk[0]),
+                mock.patch.object(gnss.select, "select", side_effect=_fake_select),
+            ):
+                self.assertIsNone(
+                    gnss.qrtr_lookup_service(16, timeout_s=0.01, socket_factory=lambda *_: _IdleSock())
+                )
+                self.assertIsNone(
+                    gnss.qrtr_lookup_service(16, timeout_s=0.0, socket_factory=lambda *_: _IdleSock())
+                )
+            self.assertEqual(len(select_timeouts), 1)
+            self.assertAlmostEqual(select_timeouts[0], 0.002, places=4)
+
+            # S11: per-remoteproc helper lock prevents concurrent writers while held and rechecks offline state.
+            run_dir_lock = root / "run_lock"
+            run_dir_lock.mkdir(mode=0o755)
+            state_f = rp3 / "state"
+            state_f.write_text("offline\n", encoding="utf-8")
+            lock_f = run_dir_lock / ".rproc-remoteproc3.lock"
+            holder_fd = gnss.os.open(str(lock_f), gnss.os.O_CREAT | gnss.os.O_RDWR, 0o600)
+            try:
+                gnss.fcntl.flock(holder_fd, gnss.fcntl.LOCK_EX | gnss.fcntl.LOCK_NB)
+                res_busy = gnss.subprocess.run(
+                    [sys.executable, "-c", gnss._RPROC_START_HELPER, str(state_f), str(lock_f)],
+                    check=False,
+                )
+                self.assertEqual(res_busy.returncode, 2)
+                self.assertEqual(state_f.read_text(encoding="utf-8").strip(), "offline")
+            finally:
+                gnss.fcntl.flock(holder_fd, gnss.fcntl.LOCK_UN)
+                gnss.os.close(holder_fd)
+
+            res_start = gnss.subprocess.run(
+                [sys.executable, "-c", gnss._RPROC_START_HELPER, str(state_f), str(lock_f)],
+                check=False,
+            )
+            self.assertEqual(res_start.returncode, 0)
+            self.assertEqual(state_f.read_text(encoding="utf-8").strip(), "start")
+
+            # Already non-offline state under lock must exit 0 without overwriting.
+            state_f.write_text("running\n", encoding="utf-8")
+            res_noop = gnss.subprocess.run(
+                [sys.executable, "-c", gnss._RPROC_START_HELPER, str(state_f), str(lock_f)],
+                check=False,
+            )
+            self.assertEqual(res_noop.returncode, 0)
+            self.assertEqual(state_f.read_text(encoding="utf-8").strip(), "running")
+
+    def test_qmi_loc_register_events_client_type_fallback_and_ctrl_disconnect(self) -> None:
+        import os
+        import struct
+
+        endpoint = {"service": 16, "version": 2, "instance": 0, "node": 0, "port": 104}
+        dst = (0, 104)
+
+        class LegacyModemSock:
+            """Rejects TLV 0x11 (Client Type) so QmiLocGNSSSession must fall back to mask-only."""
+
+            def __init__(self) -> None:
+                self._r, self._w = os.pipe()
+                os.set_blocking(self._r, False)
+                self._queue: list[tuple[bytes, tuple[int, int]]] = []
+                self.reg_tlvs_seen: list[dict[int, bytes]] = []
+
+            def _push(self, pkt: bytes, src: tuple[int, int] = dst) -> None:
+                was_empty = not self._queue
+                self._queue.append((pkt, src))
+                if was_empty:
+                    os.write(self._w, b"x")
+
+            def setblocking(self, _flag: bool) -> None:
+                pass
+
+            def getsockname(self) -> tuple[int, int]:
+                return (1, 16502)
+
+            def fileno(self) -> int:
+                return self._r
+
+            def sendto(self, data: bytes, addr: tuple[int, int]) -> int:
+                if addr[1] == gnss.QRTR_PORT_CTRL:
+                    cmd = struct.unpack_from("<I", data, 0)[0]
+                    if cmd == gnss.QRTR_TYPE_NEW_LOOKUP:
+                        self._push(
+                            struct.pack("<IIIII", gnss.QRTR_TYPE_NEW_SERVER, 16, 2, 0, 104),
+                            (1, gnss.QRTR_PORT_CTRL),
+                        )
+                        self._push(
+                            struct.pack("<IIIII", gnss.QRTR_TYPE_NEW_SERVER, 0, 0, 0, 0),
+                            (1, gnss.QRTR_PORT_CTRL),
+                        )
+                    return len(data)
+                _flags, tx_id, msg_id, tlvs = gnss.qmi_decode_msg(data)
+                ok_tlv = [(0x02, struct.pack("<HH", 0, 0))]
+                if msg_id == gnss.QMI_LOC_REGISTER_EVENTS:
+                    self.reg_tlvs_seen.append(dict(tlvs))
+                    if 0x11 in tlvs:
+                        self._push(
+                            gnss.qmi_encode_msg(
+                                msg_id,
+                                tx_id,
+                                [(0x02, struct.pack("<HH", 1, 0x0030))],
+                                flags=gnss.QMI_FLAG_RESPONSE,
+                            )
+                        )
+                    else:
+                        self._push(gnss.qmi_encode_msg(msg_id, tx_id, ok_tlv, flags=gnss.QMI_FLAG_RESPONSE))
+                else:
+                    self._push(gnss.qmi_encode_msg(msg_id, tx_id, ok_tlv, flags=gnss.QMI_FLAG_RESPONSE))
+                    if msg_id in (
+                        gnss.QMI_LOC_GET_ENGINE_LOCK,
+                        gnss.QMI_LOC_SET_OPERATION_MODE,
+                        gnss.QMI_LOC_SET_NMEA_TYPES,
+                    ):
+                        ind_tlvs = [(0x01, struct.pack("<I", 0))]
+                        if msg_id == gnss.QMI_LOC_GET_ENGINE_LOCK:
+                            ind_tlvs.append((0x10, struct.pack("<I", gnss.QMI_LOC_LOCK_NONE)))
+                        self._push(gnss.qmi_encode_msg(msg_id, 0, ind_tlvs, flags=gnss.QMI_FLAG_INDICATION))
+                return len(data)
+
+            def recvfrom(self, _n: int) -> tuple[bytes, tuple[int, int]]:
+                pkt, src = self._queue.pop(0)
+                if not self._queue:
+                    try:
+                        os.read(self._r, 16)
+                    except BlockingIOError:
+                        pass
+                return pkt, src
+
+            def close(self) -> None:
+                for fd in (self._r, self._w):
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+
+        with tempfile.TemporaryDirectory() as td:
+            sock = LegacyModemSock()
+            with gnss.QmiLocGNSSSession(
+                run_dir=pathlib.Path(td) / "run",
+                endpoint=endpoint,
+                socket_factory=lambda *_: sock,
+                require_root=False,
+            ) as sess:
+                # Verify struct qrtr_ctrl_pkt offsets for BYE, DEL_CLIENT, DEL_SERVER
+                bye_hit = struct.pack("<IIIII", gnss.QRTR_TYPE_BYE, 0, 0, 99, 99)
+                bye_miss = struct.pack("<IIIII", gnss.QRTR_TYPE_BYE, 5, 0, 0, 0)
+                del_cli_hit = struct.pack("<IIIII", gnss.QRTR_TYPE_DEL_CLIENT, 0, 104, 0, 0)
+                del_cli_miss = struct.pack("<IIIII", gnss.QRTR_TYPE_DEL_CLIENT, 0, 105, 0, 0)
+                del_srv_hit = struct.pack("<IIIII", gnss.QRTR_TYPE_DEL_SERVER, 16, 2, 0, 104)
+                del_srv_miss = struct.pack("<IIIII", gnss.QRTR_TYPE_DEL_SERVER, 17, 2, 0, 104)
+
+                self.assertTrue(sess._is_ctrl_disconnect(bye_hit, (1, gnss.QRTR_PORT_CTRL)))
+                self.assertFalse(sess._is_ctrl_disconnect(bye_miss, (1, gnss.QRTR_PORT_CTRL)))
+                self.assertTrue(sess._is_ctrl_disconnect(del_cli_hit, (1, gnss.QRTR_PORT_CTRL)))
+                self.assertFalse(sess._is_ctrl_disconnect(del_cli_miss, (1, gnss.QRTR_PORT_CTRL)))
+                self.assertTrue(sess._is_ctrl_disconnect(del_srv_hit, (1, gnss.QRTR_PORT_CTRL)))
+                self.assertFalse(sess._is_ctrl_disconnect(del_srv_miss, (1, gnss.QRTR_PORT_CTRL)))
+                self.assertFalse(sess._is_ctrl_disconnect(bye_hit, (0, 104)))
+
+        self.assertEqual(len(sock.reg_tlvs_seen), 2)
+        self.assertEqual(
+            struct.unpack("<I", sock.reg_tlvs_seen[0][0x11])[0],
+            gnss.QMI_LOC_CLIENT_TYPE_PRIVILEGED,
+        )
+        self.assertNotIn(0x11, sock.reg_tlvs_seen[1])
+
+    def test_qmi_loc_restart_watch_handshake_checks_and_nmea_fallback_gating(self) -> None:
+        import os
+        import struct
+
+        endpoint = {"service": 16, "version": 2, "instance": 0, "node": 0, "port": 104}
+        dst = (0, 104)
+
+        class ScenarioLocSock:
+            def __init__(
+                self,
+                *,
+                fail_op_mode: bool = False,
+                omit_ext_nmea_ind: bool = False,
+                emit_del_server_after_start: bool = False,
+                emit_gsv_and_bad_gga_then_pos: bool = False,
+                omit_lookup_sentinel: bool = False,
+            ) -> None:
+                self._r, self._w = os.pipe()
+                os.set_blocking(self._r, False)
+                self._queue: list[tuple[bytes, tuple[int, int]]] = []
+                self.ctrl_cmds: list[int] = []
+                self.seen_qmi_ids: list[int] = []
+                self._fail_op_mode = fail_op_mode
+                self._omit_ext_nmea_ind = omit_ext_nmea_ind
+                self._emit_del_server = emit_del_server_after_start
+                self._emit_gsv_bad_then_pos = emit_gsv_and_bad_gga_then_pos
+                self._omit_lookup_sentinel = omit_lookup_sentinel
+
+            def _push(self, pkt: bytes, src: tuple[int, int] = dst) -> None:
+                was_empty = not self._queue
+                self._queue.append((pkt, src))
+                if was_empty:
+                    os.write(self._w, b"x")
+
+            def setblocking(self, _flag: bool) -> None:
+                pass
+
+            def getsockname(self) -> tuple[int, int]:
+                return (1, 16503)
+
+            def fileno(self) -> int:
+                return self._r
+
+            def sendto(self, data: bytes, addr: tuple[int, int]) -> int:
+                if addr[1] == gnss.QRTR_PORT_CTRL:
+                    cmd = struct.unpack_from("<I", data, 0)[0]
+                    self.ctrl_cmds.append(cmd)
+                    if cmd == gnss.QRTR_TYPE_NEW_LOOKUP and not self._omit_lookup_sentinel:
+                        self._push(
+                            struct.pack("<IIIII", gnss.QRTR_TYPE_NEW_SERVER, 16, 2, 0, 104),
+                            (1, gnss.QRTR_PORT_CTRL),
+                        )
+                        self._push(
+                            struct.pack("<IIIII", gnss.QRTR_TYPE_NEW_SERVER, 0, 0, 0, 0),
+                            (1, gnss.QRTR_PORT_CTRL),
+                        )
+                    return len(data)
+
+                _flags, tx_id, msg_id, tlvs = gnss.qmi_decode_msg(data)
+                self.seen_qmi_ids.append(msg_id)
+                ok_tlv = [(0x02, struct.pack("<HH", 0, 0))]
+                if msg_id == gnss.QMI_LOC_GET_ENGINE_LOCK:
+                    self._push(gnss.qmi_encode_msg(msg_id, tx_id, ok_tlv, flags=gnss.QMI_FLAG_RESPONSE))
+                    self._push(
+                        gnss.qmi_encode_msg(
+                            msg_id,
+                            0,
+                            [(0x01, struct.pack("<I", 0)), (0x10, struct.pack("<I", gnss.QMI_LOC_LOCK_NONE))],
+                            flags=gnss.QMI_FLAG_INDICATION,
+                        )
+                    )
+                elif msg_id == gnss.QMI_LOC_SET_OPERATION_MODE:
+                    if self._fail_op_mode:
+                        self._push(
+                            gnss.qmi_encode_msg(
+                                msg_id,
+                                tx_id,
+                                [(0x02, struct.pack("<HH", 1, 0x002E))],
+                                flags=gnss.QMI_FLAG_RESPONSE,
+                            )
+                        )
+                    else:
+                        self._push(gnss.qmi_encode_msg(msg_id, tx_id, ok_tlv, flags=gnss.QMI_FLAG_RESPONSE))
+                        self._push(
+                            gnss.qmi_encode_msg(
+                                msg_id, 0, [(0x01, struct.pack("<I", 0))], flags=gnss.QMI_FLAG_INDICATION
+                            )
+                        )
+                elif msg_id == gnss.QMI_LOC_SET_NMEA_TYPES:
+                    mask = struct.unpack("<I", tlvs[0x01])[0]
+                    self._push(gnss.qmi_encode_msg(msg_id, tx_id, ok_tlv, flags=gnss.QMI_FLAG_RESPONSE))
+                    if not (self._omit_ext_nmea_ind and mask == gnss.QMI_LOC_NMEA_EXTENDED_MASK):
+                        self._push(
+                            gnss.qmi_encode_msg(
+                                msg_id, 0, [(0x01, struct.pack("<I", 0))], flags=gnss.QMI_FLAG_INDICATION
+                            )
+                        )
+                elif msg_id in (gnss.QMI_LOC_REGISTER_EVENTS, gnss.QMI_LOC_STOP):
+                    self._push(gnss.qmi_encode_msg(msg_id, tx_id, ok_tlv, flags=gnss.QMI_FLAG_RESPONSE))
+                elif msg_id == gnss.QMI_LOC_START:
+                    self._push(gnss.qmi_encode_msg(msg_id, tx_id, ok_tlv, flags=gnss.QMI_FLAG_RESPONSE))
+                    if self._emit_del_server:
+                        self._push(
+                            struct.pack("<IIIII", gnss.QRTR_TYPE_DEL_SERVER, 16, 2, 0, 104),
+                            (1, gnss.QRTR_PORT_CTRL),
+                        )
+                    if self._emit_gsv_bad_then_pos:
+                        # 1) Valid GSV-only frame + 2) Bad-checksum GGA -> must NOT suppress 0x0024 synthesis!
+                        self._push(
+                            gnss.qmi_encode_msg(
+                                gnss.QMI_LOC_EVENT_NMEA_IND,
+                                0,
+                                [(0x01, b"$GPGSV,1,1,0,1*54\r\n$GPGGA,120000.00,,,,,,0,,,,,,,,*00\r\n")],
+                                flags=gnss.QMI_FLAG_INDICATION,
+                            )
+                        )
+                        self._push(
+                            gnss.qmi_encode_msg(
+                                gnss.QMI_LOC_EVENT_POSITION_REPORT_IND,
+                                0,
+                                [
+                                    (0x01, struct.pack("<I", 0)),
+                                    (0x10, struct.pack("<d", -31.95235)),
+                                    (0x11, struct.pack("<d", 115.8605)),
+                                    (0x1B, struct.pack("<f", 22.0)),
+                                    (0x25, struct.pack("<Q", 1_765_280_000_000)),
+                                ],
+                                flags=gnss.QMI_FLAG_INDICATION,
+                            )
+                        )
+                return len(data)
+
+            def recvfrom(self, _n: int) -> tuple[bytes, tuple[int, int]]:
+                pkt, src = self._queue.pop(0)
+                if not self._queue:
+                    try:
+                        os.read(self._r, 16)
+                    except BlockingIOError:
+                        pass
+                return pkt, src
+
+            def close(self) -> None:
+                for fd in (self._r, self._w):
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+
+        with tempfile.TemporaryDirectory() as td:
+            run_dir = pathlib.Path(td) / "run"
+
+            # 1) Lookup watch timeout (no sentinel/match) must fail closed with TimeoutError
+            s_timeout = ScenarioLocSock(omit_lookup_sentinel=True)
+            with self.assertRaisesRegex(TimeoutError, "QRTR service watch"):
+                with gnss.QmiLocGNSSSession(
+                    run_dir=run_dir,
+                    endpoint=endpoint,
+                    socket_factory=lambda *_: s_timeout,
+                    require_root=False,
+                ):
+                    pass
+            self.assertEqual(s_timeout.seen_qmi_ids, [])
+            self.assertEqual(s_timeout.ctrl_cmds, [gnss.QRTR_TYPE_NEW_LOOKUP, gnss.QRTR_TYPE_DEL_LOOKUP])
+
+            # 2) Rejected SET_OPERATION_MODE(STANDALONE) must fail closed
+            s_fail_op = ScenarioLocSock(fail_op_mode=True)
+            with self.assertRaisesRegex(RuntimeError, "SET_OPERATION_MODE"):
+                with gnss.QmiLocGNSSSession(
+                    run_dir=run_dir,
+                    endpoint=endpoint,
+                    socket_factory=lambda *_: s_fail_op,
+                    require_root=False,
+                ):
+                    pass
+            self.assertNotIn(gnss.QMI_LOC_START, s_fail_op.seen_qmi_ids)
+            self.assertEqual(s_fail_op.ctrl_cmds, [gnss.QRTR_TYPE_NEW_LOOKUP, gnss.QRTR_TYPE_DEL_LOOKUP])
+
+            # 2) Missing indication on extended SET_NMEA_TYPES must fall back to core 0x1F,
+            #    and DEL_SERVER during streaming raises RuntimeError immediately + skips QMI_LOC_STOP.
+            s_disc = ScenarioLocSock(omit_ext_nmea_ind=True, emit_del_server_after_start=True)
+            with self.assertRaisesRegex(RuntimeError, "disconnected"):
+                with gnss.QmiLocGNSSSession(
+                    run_dir=run_dir,
+                    endpoint=endpoint,
+                    socket_factory=lambda *_: s_disc,
+                    require_root=False,
+                ) as sess:
+                    self.assertTrue(sess.standalone_mode_confirmed)
+                    self.assertEqual(sess.nmea_mask_applied, gnss.QMI_LOC_NMEA_CORE_MASK)
+                    list(sess.iter_lines(duration_s=5.0))
+            self.assertNotIn(gnss.QMI_LOC_STOP, s_disc.seen_qmi_ids)
+            self.assertEqual(s_disc.ctrl_cmds, [gnss.QRTR_TYPE_NEW_LOOKUP, gnss.QRTR_TYPE_DEL_LOOKUP])
+
+            # 3) GSV-only + bad-checksum GGA must NOT suppress 0x0024 Position Report synthesis
+            s_nmea = ScenarioLocSock(emit_gsv_and_bad_gga_then_pos=True)
+            with gnss.QmiLocGNSSSession(
+                run_dir=run_dir,
+                endpoint=endpoint,
+                socket_factory=lambda *_: s_nmea,
+                require_root=False,
+            ) as sess:
+                lines = list(sess.iter_lines(duration_s=0.3))
+            # Should yield GSV + bad GGA + synthesized GNGGA + synthesized GNRMC
+            self.assertGreaterEqual(len(lines), 4)
+            valid_ggas = [
+                p
+                for ln in lines
+                if (p := gnss.parse_nmea_sentence(ln)) is not None
+                and p.get("checksum_ok")
+                and p.get("kind") == "gga"
+            ]
+            self.assertEqual(len(valid_ggas), 1)
+            self.assertEqual(valid_ggas[0]["fix_quality"], 1)
+
+
+class TestSonyQmiCompat(unittest.TestCase):
+    def test_device_check_qmi_responses_and_service_hardening(self) -> None:
+        import importlib.machinery
+        import importlib.util
+        import struct
+
+        script = REPO_ROOT / "rootfs/overlay/usr/local/sbin/sony-qmi-compat"
+        unit = REPO_ROOT / "rootfs/overlay/etc/systemd/system/sony-qmi-compat.service"
+        self.assertTrue(script.is_file())
+        self.assertTrue(unit.is_file())
+
+        loader = importlib.machinery.SourceFileLoader("sony_qmi_compat_mod", str(script))
+        spec = importlib.util.spec_from_loader("sony_qmi_compat_mod", loader)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        with tempfile.TemporaryDirectory() as td:
+            sony_dt = pathlib.Path(td) / "sony_compat"
+            sony_dt.write_bytes(b"sony,pdx223\x00qcom,sm8450\x00")
+            pixel_dt = pathlib.Path(td) / "pixel_compat"
+            pixel_dt.write_bytes(b"google,gs101-raven\x00google,gs101\x00")
+            self.assertTrue(mod.is_sony_device(sony_dt))
+            self.assertFalse(mod.is_sony_device(pixel_dt))
+            self.assertFalse(mod.is_sony_device(pathlib.Path(td) / "missing"))
+            self.assertEqual(mod.main(["--check-device", "--compatible-path", str(sony_dt)]), 0)
+            self.assertEqual(mod.main(["--check-device", "--compatible-path", str(pixel_dt)]), 1)
+
+        # Valid QMI request for MiscTA unit 4901 -> status -22; mlog -> status 0
+        req = struct.pack("<BHHH", 0x00, 7, 0x0002, 7) + struct.pack("<BHI", 0x01, 4, 4901)
+        rsp = mod.build_qmi_status_response(req, -22)
+        assert rsp is not None
+        fl, tx, mid, mlen = struct.unpack_from("<BHHH", rsp, 0)
+        self.assertEqual((fl, tx, mid, mlen), (0x02, 7, 0x0002, 7))
+        self.assertEqual(struct.unpack_from("<BHi", rsp, 7), (0x01, 4, -22))
+        # Reject non-requests, truncated frames, trailing bytes, and malformed TLV framing
+        self.assertIsNone(mod.build_qmi_status_response(b"\x02\x01\x00\x02\x00\x00\x00", -22))
+        self.assertIsNone(mod.build_qmi_status_response(b"\x00\x01\x00", -22))
+        self.assertIsNone(mod.build_qmi_status_response(struct.pack("<BHHH", 0x00, 1, 2, 99), -22))
+        self.assertIsNone(mod.build_qmi_status_response(req + b"\x99", -22))
+        # Truncated TLV header (payload_len=2 < 3) and TLV length exceeding payload_len
+        self.assertIsNone(mod.build_qmi_status_response(struct.pack("<BHHH", 0x00, 1, 2, 2) + b"\x01\x00", -22))
+        self.assertIsNone(mod.build_qmi_status_response(struct.pack("<BHHH", 0x00, 1, 2, 4) + b"\x01\x08\x00\x00", -22))
+
+        # Server registers 227/228/230, replies to MPSS requests, drains QRTR control packets, unregisters cleanly
+        created_socks: list[object] = []
+
+        class FakeQrtrSock:
+            def __init__(self, idx: int) -> None:
+                self.port = 16500 + idx
+                self.sent: list[tuple[bytes, tuple[int, int]]] = []
+                self.inbox: list[tuple[bytes, tuple[int, int]]] = []
+                self.closed = False
+
+            def setblocking(self, _flag: bool) -> None:
+                pass
+
+            def getsockname(self) -> tuple[int, int]:
+                return (1, self.port)
+
+            def sendto(self, data: bytes, addr: tuple[int, int]) -> int:
+                self.sent.append((data, addr))
+                return len(data)
+
+            def recvfrom(self, _n: int) -> tuple[bytes, tuple[int, int]]:
+                return self.inbox.pop(0)
+
+            def close(self) -> None:
+                self.closed = True
+
+        def factory(*_args: object) -> FakeQrtrSock:
+            s = FakeQrtrSock(len(created_socks))
+            created_socks.append(s)
+            return s
+
+        srv = mod.SonyQmiCompatServer(socket_factory=factory)
+        srv.open()
+        self.assertEqual(len(created_socks), 3)
+        reg_svcs = [struct.unpack_from("<IIIII", s.sent[0][0], 0)[1] for s in created_socks]  # type: ignore[attr-defined]
+        self.assertEqual(reg_svcs, [227, 228, 230])
+
+        # Control packet on miscta socket is drained silently without reply
+        miscta_sock = created_socks[1]
+        ctrl_bye = struct.pack("<IIIII", 3, 0, 0, 0, 0)
+        miscta_sock.inbox.append((ctrl_bye, (1, mod.QRTR_PORT_CTRL)))  # type: ignore[attr-defined]
+        self.assertFalse(srv.handle_readable(miscta_sock))
+        self.assertEqual(len(miscta_sock.sent), 1)  # type: ignore[attr-defined]
+
+        # Real MPSS MiscTA request gets -22 reply; mlog request gets 0 reply
+        miscta_sock.inbox.append((req, (0, 37)))  # type: ignore[attr-defined]
+        self.assertTrue(srv.handle_readable(miscta_sock))
+        self.assertEqual(miscta_sock.sent[-1][1], (0, 37))  # type: ignore[attr-defined]
+        self.assertEqual(struct.unpack_from("<BHi", miscta_sock.sent[-1][0], 7), (0x01, 4, -22))  # type: ignore[attr-defined]
+
+        mlog_sock = created_socks[2]
+        mlog_sock.inbox.append((req, (0, 52)))  # type: ignore[attr-defined]
+        self.assertTrue(srv.handle_readable(mlog_sock))
+        self.assertEqual(struct.unpack_from("<BHi", mlog_sock.sent[-1][0], 7), (0x01, 4, 0))  # type: ignore[attr-defined]
+        self.assertEqual(srv.request_count, 2)
+
+        srv.close()
+        for s in created_socks:
+            self.assertTrue(s.closed)  # type: ignore[attr-defined]
+            self.assertEqual(struct.unpack_from("<I", s.sent[-1][0], 0)[0], mod.QRTR_TYPE_DEL_SERVER)  # type: ignore[attr-defined]
+
+        # Partial open() failure must close BOTH already-registered sockets AND the failing socket
+        partial_socks: list[FakeQrtrSock] = []
+
+        def failing_factory(*_args: object) -> FakeQrtrSock:
+            idx = len(partial_socks)
+            s = FakeQrtrSock(idx)
+            if idx == 1:
+                def fail_send(_d: bytes, _a: tuple[int, int]) -> int:
+                    raise OSError("QRTR send failed")
+                s.sendto = fail_send  # type: ignore[method-assign]
+            partial_socks.append(s)
+            return s
+
+        srv_fail = mod.SonyQmiCompatServer(socket_factory=failing_factory)
+        with self.assertRaises(OSError):
+            srv_fail.open()
+        self.assertEqual(len(partial_socks), 2)
+        self.assertTrue(all(s.closed for s in partial_socks))
+
+        # Systemd unit must run unprivileged, read-only, zero block-device access, and Type=notify
+        unit_text = unit.read_text(encoding="utf-8")
+        for needle in (
+            "Type=notify",
+            "ExecCondition=/usr/local/sbin/sony-qmi-compat --check-device",
+            "DynamicUser=yes",
+            "PrivateDevices=yes",
+            "ProtectSystem=strict",
+            "RestrictAddressFamilies=AF_QIPCRTR AF_UNIX",
+            "Before=rmtfs.service",
+        ):
+            self.assertIn(needle, unit_text)
+
 
 if __name__ == "__main__":
     unittest.main()

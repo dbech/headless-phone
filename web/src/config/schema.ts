@@ -8,6 +8,7 @@ export const DEFAULT_CHARGE_STOP = 70;
 export type WifiSecurityMode = "wpa2" | "wpa3" | "open";
 export type StaticIpTarget = "none" | "wired" | "wifi";
 export type ChargeLimitPreset = "server-safe" | "balanced" | "extended" | "custom";
+export type KismetWebAccessMode = "lan" | "loopback";
 
 export interface FrigatePresetConfig {
   enabled: boolean;
@@ -20,6 +21,19 @@ export interface FrigatePresetConfig {
   bitrate: number;
   powerState: number;
   /** Pinned GitHub release tag or commit SHA + verified SHA-256 of its source archive. */
+  pinnedRef: string;
+  pinnedArchiveSha256: string;
+}
+
+export interface KismetPresetConfig {
+  enabled: boolean;
+  /** "lan" binds 0.0.0.0:2501 with pre-provisioned random admin creds; "loopback" binds 127.0.0.1:2501 (SSH tunnel). */
+  webAccess: KismetWebAccessMode;
+  /** Feed internal `iw dev wlan0 scan` AP results into Kismet Scanning Mode while staying connected to Wi-Fi/LAN. */
+  wifiScan: boolean;
+  /** Opt in to active Linux HCI Bluetooth/BLE discovery on onboard hci0. */
+  enableBluetooth: boolean;
+  /** Pinned GitHub release tag or 40-char commit SHA + verified SHA-256 of its source archive. */
   pinnedRef: string;
   pinnedArchiveSha256: string;
 }
@@ -55,6 +69,7 @@ export interface HeadlessConfig {
   chargeStop: number;
 
   frigate: FrigatePresetConfig;
+  kismet: KismetPresetConfig;
 }
 
 export function createDefaultConfig(): HeadlessConfig {
@@ -99,6 +114,14 @@ export function createDefaultConfig(): HeadlessConfig {
       fps: 10,
       bitrate: 3000000,
       powerState: 6,
+      pinnedRef: "",
+      pinnedArchiveSha256: "",
+    },
+    kismet: {
+      enabled: false,
+      webAccess: "loopback",
+      wifiScan: true,
+      enableBluetooth: true,
       pinnedRef: "",
       pinnedArchiveSha256: "",
     },
@@ -154,6 +177,22 @@ export function supportsRangoFrigateForRef(ref: string): boolean | null {
   return minor >= 4;
 }
 
+/**
+ * Return true if a release tag is known to predate examples/kismet/ (v0.1.0, v0.2.x, v0.3.0).
+ * Tags >= v0.3.1 (such as v0.4.0) and 40-char commit SHAs are allowed; on-device bootstrap also
+ * verifies examples/kismet/setup.sh exists inside the SHA-256-verified archive.
+ */
+export function isKnownKismetIncompatibleRef(ref: string): boolean {
+  const trimmed = ref.trim();
+  const m = /^v(\d+)\.(\d+)(?:\.(\d+))?(?:[-+].*)?$/.exec(trimmed);
+  if (!m) return false;
+  const major = Number.parseInt(m[1]!, 10);
+  const minor = Number.parseInt(m[2]!, 10);
+  const patch = m[3] !== undefined ? Number.parseInt(m[3], 10) : 0;
+  if (major !== 0) return false;
+  return minor < 3 || (minor === 3 && patch === 0);
+}
+
 export interface ConfigValidationResult {
   valid: boolean;
   errors: string[];
@@ -169,6 +208,7 @@ export function validateHeadlessConfig(
     allowedCameraIds?: string[];
     frigateSupported?: boolean;
     frigateInternalCameraSupported?: boolean;
+    kismetSupported?: boolean;
     selectedReleaseTag?: string | null;
     rootfsCliLayout?: "descriptive" | "legacy" | "mixed" | "none";
   }
@@ -389,6 +429,36 @@ export function validateHeadlessConfig(
     }
   }
 
+  if (cfg.kismet.enabled) {
+    if (options?.kismetSupported === false) {
+      errors.push("The selected device profile does not support the Kismet RF Observer & WIDS example.");
+    }
+    if (cfg.kismet.webAccess !== "lan" && cfg.kismet.webAccess !== "loopback") {
+      errors.push(`Unsupported Kismet Web UI access mode: ${JSON.stringify(cfg.kismet.webAccess)}.`);
+    }
+    const pinnedRef = cfg.kismet.pinnedRef.trim();
+    if (!PINNED_REF_RE.test(pinnedRef)) {
+      errors.push("Kismet example bootstrap requires a pinned release tag or 40-char commit SHA.");
+    } else if (isKnownKismetIncompatibleRef(pinnedRef)) {
+      errors.push(
+        `Pinned Kismet archive '${pinnedRef}' predates examples/kismet/ (added after v0.3.0). Pin a release tag >= v0.4.0 or a 40-char commit SHA containing examples/kismet/setup.sh.`
+      );
+    }
+    if (!SHA256_HEX_RE.test(cfg.kismet.pinnedArchiveSha256.trim())) {
+      errors.push("Kismet example bootstrap requires a verified SHA-256 digest for the pinned repository archive.");
+    }
+    if (!cfg.kismet.wifiScan && !cfg.kismet.enableBluetooth) {
+      warnings.push(
+        "Kismet internal Wi-Fi AP scan and Bluetooth discovery are both disabled; attach an external USB-C Wi-Fi monitor adapter or RTL-SDR dongle for capture sources."
+      );
+    }
+    if (cfg.kismet.webAccess === "lan") {
+      warnings.push(
+        "Kismet LAN access serves its Web UI and login over plaintext HTTP on port 2501; only enable this on trusted networks, or use Localhost only with an SSH tunnel."
+      );
+    }
+  }
+
   return {
     valid: errors.length === 0,
     errors,
@@ -404,4 +474,21 @@ export function resolveChargeThresholds(cfg: HeadlessConfig): { start: number; s
   }
   const preset = CHARGE_PRESET_VALUES[cfg.chargePreset];
   return { start: preset.start, stop: preset.stop };
+}
+
+/**
+ * Shared setup.sh flag builder used by both first-boot cloud-init bootstrap and CLI export.
+ */
+export function buildKismetSetupArgs(cfg: Pick<HeadlessConfig, "username" | "kismet">): string[] {
+  const username = cfg.username.trim() || FACTORY_USER;
+  const bindAddress = cfg.kismet.webAccess === "lan" ? "0.0.0.0" : "127.0.0.1";
+  return [
+    "--user",
+    username,
+    "--bind-address",
+    bindAddress,
+    ...(cfg.kismet.wifiScan ? ["--wifi-scan"] : []),
+    cfg.kismet.enableBluetooth ? "--enable-bluetooth" : "--no-bluetooth",
+    "--force-config",
+  ];
 }

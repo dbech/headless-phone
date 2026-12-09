@@ -1,5 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { buildFlashPyCliCommands, buildFlashPyNodeYaml, getNodeYamlUnsupportedSettings } from "../config/cli-export";
+import {
+  buildFlashPyCliCommands,
+  buildFlashPyNodeYaml,
+  buildKismetPostBootCommand,
+  getNodeYamlUnsupportedSettings,
+} from "../config/cli-export";
 import { validateHeadlessConfig, type HeadlessConfig } from "../config/schema";
 import { buildNoCloudSeed } from "../config/seed";
 import type { SlotName } from "../fastboot/guardrails";
@@ -64,6 +69,7 @@ export function CliExportDialog({
       allowedCameraIds: device.cameras.map((c) => c.id),
       frigateSupported: effectiveFrigateSupported,
       frigateInternalCameraSupported,
+      kismetSupported: device.supportsKismet,
       supportsChargeLimit: device.supportsChargeLimit,
       selectedReleaseTag,
     }),
@@ -71,6 +77,7 @@ export function CliExportDialog({
       device.soc,
       device.cameras,
       device.supportsChargeLimit,
+      device.supportsKismet,
       effectiveFrigateSupported,
       frigateInternalCameraSupported,
       selectedReleaseTag,
@@ -99,6 +106,10 @@ export function CliExportDialog({
   const gaps = useMemo(
     () => (customize ? getNodeYamlUnsupportedSettings(config, { device }) : []),
     [customize, config, device]
+  );
+  const kismetPostBootCommand = useMemo(
+    () => (customize && device.supportsKismet && config.kismet.enabled && validation.valid ? buildKismetPostBootCommand(config) : null),
+    [customize, device.supportsKismet, config, validation.valid]
   );
   const localCliInfo = useMemo(() => {
     if (imageSelection.mode !== "local") return undefined;
@@ -130,7 +141,6 @@ export function CliExportDialog({
 
   const customVbmetaFileName =
     imageSelection.vbmeta.mode === "custom" ? (imageSelection.vbmeta.file?.name ?? null) : null;
-
   const commands = open
     ? buildFlashPyCliCommands({
         device: device.codename,
@@ -142,6 +152,7 @@ export function CliExportDialog({
         avbHashFooter: device.avbHashFooter,
         sourceMode: imageSelection.mode,
         local: localCliInfo,
+        kismetPostBootCommand,
       })
     : "";
 
@@ -184,13 +195,20 @@ export function CliExportDialog({
                 />
                 {gaps.length > 0 && (
                   <div className="text-sm text-warn">
-                    <p>node.yaml can't express these settings; inject the cloud-init files below instead:</p>
+                    <p>
+                      node.yaml can't express these settings; to use the cloud-init files below instead, inject them into
+                      the rootfs and omit <code>--config node.yaml</code> from <code>tools/flash.py</code>:
+                    </p>
                     <ul className="mt-1 list-disc pl-5">
                       {gaps.map((g) => (
                         <li key={g}>{g}</li>
                       ))}
                     </ul>
                   </div>
+                )}
+
+                {kismetPostBootCommand && (
+                  <ExportBlock title="Post-boot Kismet command (run on phone)" text={kismetPostBootCommand} />
                 )}
 
                 {seed &&

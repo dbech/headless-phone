@@ -337,6 +337,15 @@ Turn a single Pixel 6 / 6 Pro into a ~1 W AI NVR running stock, unprivileged `gh
 - Streams **1 or 2 user-chosen internal phone cameras simultaneously** (e.g. `--cameras ultrawide,telephoto` or `--cameras rear,front`, or `--no-camera` for external RTSP only) via `camera-ctl stream-multi` → 2× Exynos MFC H.264 (`/dev/video7`) → Frigate's built-in `go2rtc` RTSP server, drawing **0.78 W** (1 camera) or **1.30 W** (2 simultaneous cameras) total SoC ODPM power while running live detection, recording, and Web UI.
 - See [examples/frigate/README.md](examples/frigate/README.md) for sensor specs, benchmarks, and deployment (`sudo bash examples/frigate/setup.sh --cameras ultrawide,telephoto`).
 
+### Example Project: Kismet RF Observer & WIDS ([examples/kismet/](examples/kismet/))
+
+Turn a Sony Xperia 1 IV (`pdx223`) or Pixel 6 Pro (`raven`) into a low-power wireless device/MAC observer and defensive WIDS running official upstream [Kismet](https://www.kismetwireless.net/) (Debian 13 `trixie` `arm64` APT):
+
+- **Self-contained `--portable` mode (100% internal hardware):** Broadcasts a local WPA2 hotspot on virtual `ap0` (`10.42.0.1/24` via `hostapd` + isolated `dnsmasq` alongside managed `wlan0`) for the Kismet Web UI, feeds internal `iw dev wlan0 scan` AP results into Kismet's Wi-Fi Scanning Mode API (`scanreport` token), enables onboard Bluetooth 5.2 (`hci0`), and pre-provisions random admin + hotspot credentials.
+- **Zero-transmit passive mode (default):** Auto-detects external USB-C OTG Wi-Fi adapters (`wlx*`, using pre-installed `mt76*`/`ath9k_htc`/`rt2800usb`/`rtw88_*` drivers while protecting management `wlan0`), optional USB-C RTL-SDR dongles (`rtl433`/`rtladsb`), and onboard GNSS (`gnss-ctl` → `kismet-gnss.service`), binding `127.0.0.1:2501` for safe SSH-tunnel enrollment.
+- Configures metadata & WIDS-only logging (`log_types=kismet`, `kis_log_packets=false`, `dot11_keep_eapol=false`) and includes a lightweight hardware companion (`kismet-companion.service` + `kismet-tui`) for the Sony Xperia 1 IV RGB notification LED (`flashlight rgb`), physical buttons (`hw-buttons`), SSH/serial TUI, and auto-detected `/dev/fb0`/KMS displays.
+- See [examples/kismet/README.md](examples/kismet/README.md) for deployment (`sudo bash examples/kismet/setup.sh --portable`).
+
 ## Safety & Recovery
 
 - **A/B slot preservation:** Flash `headless-phone` to one slot (`a` or `b`) while keeping the opposite slot as a known-good boot fallback during kernel iteration. Note that `userdata` is shared across slots — returning to stock Android requires wiping/restoring `userdata` with a factory image.
@@ -356,7 +365,7 @@ Turn a single Pixel 6 / 6 Pro into a ~1 W AI NVR running stock, unprivileged `gh
 - `packages/`, `apt/` — Pixel-aware Debian arm64 package builders (`packages/btop/` patched from upstream `btop v1.4.8` with GS101 Mali / Tensor G5 PowerVR GPU, Edge TPU `abrolhos`/`buenos`, ODPM rail watts, cluster thermal including `BIG_MID`, and USB-PD telemetry) and GPG-signed static APT repository builder (`apt/build_repo.py`) published to GitHub Pages
 - `tools/` — Cross-platform host tools (`flash.py`, `mkconfig.py`, `update-firmware.py`) and pure-C Binder-free shims/workers for Tensor Edge TPU (`tools/tpu/`), Pixel camera ISP (`tools/camera/`), Mali-G78 OpenCL (`tools/gpu/`), AoC USF sensors (`tools/sensors/`), and BCM47765 GNSS (`tools/gnss/`)
 - `web/` — WebUSB browser flasher, first-boot setup installer, reproducible WASM `libext2fs`/`zstd` modules, and Cloudflare Pages Functions release proxy ([web/README.md](web/README.md))
-- `examples/` — End-to-end example projects, including [Frigate NVR on Tensor Edge TPU + internal camera](examples/frigate/)
+- `examples/` — End-to-end example projects, including [Frigate NVR on Tensor Edge TPU + internal camera](examples/frigate/) and [Kismet RF observer & WIDS](examples/kismet/)
 - `tests/` — Unit test suite (`python -m unittest discover -s tests -v`)
 
 ## Licensing

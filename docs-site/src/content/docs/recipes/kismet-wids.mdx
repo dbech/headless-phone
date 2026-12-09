@@ -1,0 +1,84 @@
+---
+title: Kismet RF Observer & WIDS
+description: Deploy official upstream Kismet on Sony Xperia 1 IV (pdx223) or Pixel 6 Pro (raven) as a self-contained portable Wi-Fi + Bluetooth observer with local WPA2 hotspot Web UI, RGB LED, physical buttons, TUI, onboard GNSS, and optional USB-C SDR.
+---
+
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+[`examples/kismet/`](https://github.com/dbech/headless-phone/tree/master/examples/kismet) deploys official upstream **[Kismet](https://www.kismetwireless.net/)** from the `kismetwireless.net` Debian 13 (`trixie`) `arm64` APT repository as a **wireless device/MAC observer and defensive WIDS (Wireless Intrusion Detection System)** — portable across **Sony Xperia 1 IV (`pdx223`)** and **Google Pixel 6 Pro (`raven`)**.
+
+<Aside type="tip" title="Self-contained portable mode (--portable) — 100% internal hardware">
+  On Sony Xperia 1 IV (`pdx223`), internal Qualcomm WCN6855 (`ath11k_pci`) supports concurrent `AP` + `managed` virtual interfaces (`#channels <= 2`) alongside onboard Bluetooth 5.2 (`hci0`). Running `setup.sh --portable` stands up a local WPA2 hotspot on virtual `ap0` (`10.42.0.1/24`) for the Kismet Web UI, feeds internal `iw dev wlan0 scan` AP results into Kismet's Wi-Fi Scanning Mode API (`scanreport` token), enables onboard Bluetooth `hci0`, and pre-provisions random admin + hotspot credentials — **zero external USB dongles required**.
+</Aside>
+
+<Aside type="note" title="Zero-transmit defaults & metadata-only logging">
+  - **Without `--portable`:** `setup.sh` binds `127.0.0.1:2501` for safe SSH-tunnel enrollment and auto-detects strictly zero-transmit external USB-C Wi-Fi (`wlx*`, protecting `wlan0`) and RTL-SDR (`rtl433` / `rtladsb`) adapters.
+  - **Metadata & WIDS logging only:** `log_types=kismet`, `kis_log_packets=false`, and `dot11_keep_eapol=false` store MACs, OUI vendors, signal stats, channels, and WIDS alerts without raw packet payloads, `pcapng` dumps, or EAPOL handshakes *(note: `dot11_keep_eapol=false` also disables Kismet's EAP/KRACK replay WIDS alerts)*.
+</Aside>
+
+## Hardware Integration (`pdx223` vs. Pixel)
+
+| Radio / Peripheral | Sony Xperia 1 IV (`pdx223`) | Pixel 6 Pro (`raven`) | Flag / Mode |
+| --- | --- | --- | --- |
+| **Local WPA2 Hotspot (`ap0`)** | Supported (`ath11k_pci` `AP` + `managed` VIFs) | Supported when PHY supports `AP` + `managed` | `--portable` or `--ap-mode` (`10.42.0.1/24`) |
+| **Internal Wi-Fi AP Scan (`wlan0`)** | Supported (`iw dev wlan0 scan` → Kismet Scanning Mode) | Supported (`iw dev wlan0 scan` → Kismet Scanning Mode) | `--portable` or `--wifi-scan` (APs only) |
+| **Onboard Bluetooth 5.2 / BLE (`hci0`)** | Supported (`qcom,wcn6855-bt`, `hci0`) | Auto-enabled via `bt-init.service` (`BCM4389`) | `--portable` or `--enable-bluetooth` (active HCI) |
+| **USB-C OTG Wi-Fi (`wlx*`)** | Pre-installed `mt76*` / `ath9k_htc` / `rt2800usb` / `rtw88_*` drivers + firmware | Auto-detected when USB dongle is attached | Zero-transmit passive monitor mode (default) |
+| **USB-C RTL-SDR (`rtl433` / `rtladsb`)** | Auto-detected via USB VID/PID | Auto-detected via USB VID/PID | Zero-transmit passive (default) |
+| **Onboard GNSS Geo-Tagging** | Auto-enabled via `gnss-ctl` QMI LOC → `kismet-gnss.service` (`127.0.0.1:10110`) | Auto-enabled via `gnss-ctl` BCM47765 → `kismet-gnss.service` (`127.0.0.1:10110`) | Passive receive |
+| **RGB Notification LED & Buttons** | Live `rgb:status` + all 5 buttons | 3 buttons (Power, Vol+/−) | `kismet-companion.service` |
+| **Display Output** | Web UI (`:2501`) + `kismet-tui` + auto `/dev/fb0` or DRM KMS (OLED stays headless by default) | Web UI (`:2501`) + `kismet-tui` + auto `/dev/fb0` or DRM KMS | Headless-safe |
+
+## Deployment
+
+<Aside type="tip" title="Zero-touch install via the WebUSB Installer">
+  You can also enable **Set up Kismet RF Observer &amp; WIDS** directly under **More options → Workloads** in the [WebUSB Installer](/getting-started/web-installer/) on any supported device (`pdx223`, `raven`). On first boot, the phone joins your configured Wi-Fi or Ethernet network and installs upstream Kismet in the background (`tail -f /var/log/kismet-bootstrap.log`) with internal `wlan0` AP scanning (`--wifi-scan`), onboard Bluetooth (`hci0`), onboard GNSS when ready (`kismet-gnss.service`), and loopback-only Web UI (`127.0.0.1:2501` over SSH forwarding, or opt-in LAN HTTP on trusted networks with pre-provisioned credentials in `/etc/headless-kismet/admin.creds`) — no hotspot AP mode required.
+</Aside>
+
+<Steps>
+1. **Run `setup.sh` on the phone:**
+   ```bash
+   # Self-contained internal hardware (WPA2 hotspot + internal Wi-Fi AP scan + onboard Bluetooth):
+   sudo bash examples/kismet/setup.sh --portable
+
+   # Or strictly zero-transmit defaults (external USB-C Wi-Fi / RTL-SDR + loopback Web UI):
+   sudo bash examples/kismet/setup.sh
+   ```
+
+2. **Connect to the Kismet Web UI:**
+   - **In `--portable` mode:** Read the generated credentials (`sudo cat /etc/headless-kismet/hotspot.creds` and `sudo cat /etc/headless-kismet/admin.creds`), join the `headless-kismet-pdx223` Wi-Fi network, and open **`http://10.42.0.1:2501`** (or `http://kismet.local:2501`).
+   - **In default loopback mode:** Forward port `2501` over SSH (`ssh -L 2501:127.0.0.1:2501 pixel@<phone-ip>`) and open **`http://127.0.0.1:2501`** to create your admin account.
+
+3. **(Optional) Attach the retro terminal status TUI:**
+   ```bash
+   kismet-tui
+   ```
+</Steps>
+
+<Aside type="caution" title="Companion SQLite default vs. Kismet readonly API tokens">
+  `kismet-companion.service` defaults to reading the local `.kismet` SQLite log as the unprivileged Kismet service user (`--sqlite-user`) and needs no API token. Note that Kismet's `readonly` REST API role also allows access to live packet-capture/pcap streaming endpoints even when disk packet logging is disabled (`kis_log_packets=false`). If you still prefer live REST API polling, install the token atomically into root-owned `/etc/headless-kismet/api.key` (daemon) or `~/.config/headless-kismet/api.key` (`kismet-tui`):
+  ```bash
+  printf '%s\n' '<TOKEN>' | sudo install -m 0600 -o root -g root /dev/stdin /etc/headless-kismet/api.key
+  sudo systemctl restart kismet-companion.service
+  ```
+</Aside>
+
+## Useful Options
+
+```bash
+# Customize portable hotspot SSID, channel, and regulatory country:
+sudo bash examples/kismet/setup.sh --portable --ap-ssid MyRadioPet --ap-channel 1 --ap-country AU --force-config
+
+# Add 433 MHz ISM sensor decoding (weather stations, TPMS) or 1090 MHz ADS-B via RTL-SDR:
+sudo bash examples/kismet/setup.sh --sdr-mode rtl433 --force-config
+sudo bash examples/kismet/setup.sh --sdr-mode rtladsb --force-config
+
+# Tear down systemd services, hotspot interface ap0, and helper scripts (preserving logs):
+sudo bash examples/kismet/setup.sh --teardown
+```
+
+## Hardware Companion Controls
+
+- **RGB LED (`pdx223`):** Pulses cyan when new MACs appear, red on WIDS alerts, amber if running warm (`>= 65 °C`) or low battery (`< 20%`), and turns cleanly off on exit.
+- **Physical buttons (`hw-buttons`):** Short-press **Camera Shutter** / **Vol+** to refresh immediately; short-press **Camera Focus** / **Vol−** to cycle display pages; long-press (`>= 1 s`) **Camera Focus** / **Vol−** to toggle LED quiet mode.
+- **Direct display readiness:** `kismet-companion.service` checks for `/dev/fb0` or a connected KMS `/dev/dri/card*` connector while cleanly skipping headless render-only DRM nodes (`/dev/dri/renderD128`), keeping `pdx223`'s default OLED-off kernel unchanged.

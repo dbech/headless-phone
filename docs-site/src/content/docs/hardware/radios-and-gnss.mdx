@@ -1,6 +1,6 @@
 ---
 title: GNSS, Bluetooth, NFC & UWB Radios
-description: Use Pixel 6 Pro's dual-frequency L1+L5 GNSS + 1PPS (gnss-ctl), Bluetooth 5.2/BLE (bt-ctl), zero-blob NCI 2.0 NFC reader (nfc-ctl), and 8 GHz UWB 6LoWPAN mesh (uwb-ctl).
+description: Use dual-frequency GNSS (gnss-ctl on Pixel 6 Pro BCM47765 and Sony Xperia 1 IV Qualcomm QMI LOC), Bluetooth 5.2/BLE (bt-ctl), zero-blob NCI 2.0 NFC reader (nfc-ctl), and 8 GHz UWB 6LoWPAN mesh (uwb-ctl).
 ---
 
 import { Aside } from '@astrojs/starlight/components';
@@ -11,33 +11,36 @@ In addition to Wi-Fi 6 (`bcmdhd4389` on Pixel 6 Pro `raven`) and Wi-Fi 7 (`bcmdh
 
 ## Dual-Frequency GNSS & 1PPS (`gnss-ctl`)
 
-Auto-detects the onboard GNSS hardware across GS101 and Tensor G5:
+`gnss-ctl` auto-detects the running device's GNSS hardware and exposes a single consistent CLI (`status`, `setup`, `teardown`, `start`, `stop`, `nmea`, `fix`) across all three platforms:
 
-- **Pixel 6 / 6 Pro (`bcm47765`):** Drives the Broadcom **BCM47765** dual-frequency **L1+L5** receiver (GPS, GLONASS, Galileo, BeiDou, QZSS, NavIC) over `/dev/ttyBCM` and `/dev/bbd_control`, with hardware 1PPS exposed via `/sys/devices/platform/bbd_pps/pps_assert`. Uses the shared `/run/headless-bionic` runtime + Binder-free C shims to run stock `/vendor/bin/hw/lhd` and `gpsd` with an auto-generated standalone `/run/headless-gnss/gps.xml` (SUPL/LTO disabled for offline operation) serialized by `/run/headless-gnss/.hw.lock`.
-- **Pixel 10 Pro Fold (`slsi-gnssif`, verified live):** Loads Samsung SLSI GNSS over SPI (`gnssif` + `gnss_spi`), exposing `/dev/gnss_ipc`, `/dev/gnss_boot`, `/dev/gnss_dump`, and `/vendor/etc/gnss/gps.cfg` (`gnss_device_type=K042`, `/vendor/firmware/kepler.bin`). `gnss-ctl start --exec-gnssd` launches `/vendor/bin/hw/gnssd` completely Binder-free (`libcustomgnss.so`/`libsitril-gps.so` shims) over `@GNSSND` (BETP+CRC32). Because Kepler K042 is hosted inside the Exynos 5400 (`cpif`) cellular modem and `headless-phone` keeps the cellular modem offline by default (never invoking `cbd` or touching `modem`/`efs`), `nmea`/`fix` report `modem_state=OFFLINE` cleanly and stream live NMEA whenever `cpif/modem_state == ONLINE`.
+- **Google Pixel 6 Pro (`raven` / GS101 — `bcm47765`):** Drives the Broadcom **BCM47765** dual-frequency **L1+L5** receiver (GPS, GLONASS, Galileo, BeiDou, QZSS, NavIC) over `/dev/ttyBCM` and `/dev/bbd_control`, with hardware 1PPS exposed via `/sys/devices/platform/bbd_pps/pps_assert`. Uses the shared `/run/headless-bionic` runtime + Binder-free C shims to run stock `/vendor/bin/hw/lhd` and `gpsd` with an auto-generated standalone `/run/headless-gnss/gps.xml` (SUPL/LTO disabled for offline operation) serialized by `/run/headless-gnss/.hw.lock`.
+- **Google Pixel 10 Pro Fold (`rango` / Tensor G5 — `slsi-gnssif`, verified live):** Loads Samsung SLSI GNSS over SPI (`gnssif` + `gnss_spi`), exposing `/dev/gnss_ipc`, `/dev/gnss_boot`, `/dev/gnss_dump`, and `/vendor/etc/gnss/gps.cfg` (`gnss_device_type=K042`, `/vendor/firmware/kepler.bin`). `gnss-ctl start --exec-gnssd` launches `/vendor/bin/hw/gnssd` completely Binder-free (`libcustomgnss.so`/`libsitril-gps.so` shims) over `@GNSSND` (BETP+CRC32). Because Kepler K042 is hosted inside the Exynos 5400 (`cpif`) cellular modem and `headless-phone` keeps the cellular modem offline by default (never invoking `cbd` or touching `modem`/`efs`), `nmea`/`fix` report `modem_state=OFFLINE` cleanly and stream live NMEA whenever `cpif/modem_state == ONLINE`.
+- **Sony Xperia 1 IV (`pdx223` / Qualcomm SM8450 — `qmi-loc`, verified live):** Talks directly over native Linux `AF_QIPCRTR` sockets to Qualcomm MPSS Location Service (`QMI_LOC` v2, QRTR service `16`) in pure Python with **zero bionic shims** and **zero redistributed blobs**. `mount-vendor` stages `modem.mbn`, `ipa_fws.mbn`, `*.jsn` PD manifests, and read-only `modem_pr` carrier configs from the device's own `modem_<slot>` partition; `gnss-ctl setup` brings up `pd-mapper`, `tqftpserv`, the sandboxed `DynamicUser=yes` zero-blob `sony-qmi-compat.service` (which answers Sony MPSS startup QMI checks `227`/`228`/`230` without ever touching the factory `TA` partition), and read-only `rmtfs` (`-r -P -s`) alongside mainline `qcom,sm8450-ipa` so MPSS registers QMI LOC on demand (~3.5 s), clears the stock engine lock, forces standalone (offline, no SIM/SUPL) mode, streams 1 Hz multi-constellation hardware NMEA (`GPS`/`GLONASS`/`Galileo`/`BeiDou`), and cleanly stops the session on exit.
 
 ```bash
-# Check BCM47765 nodes, firmware, shims, chip.info, and 1PPS readiness (unprivileged)
+# Check GNSS driver, firmware, and readiness (unprivileged)
 gnss-ctl status
+gnss-ctl --json status
 
-# Acquire a GPS/GNSS fix (or print live satellite/AGC/RF power telemetry)
+# Acquire a GPS/GNSS fix (or print live satellite/RF telemetry)
 sudo gnss-ctl fix --timeout 30
 sudo gnss-ctl --json fix --timeout 30
 
-# Stream parsed NMEA sentences (GGA, RMC, GSA, Broadcom $PGLOR) for 20 seconds
+# Stream parsed NMEA sentences (GGA, RMC, GSA, plus Broadcom $PGLOR on Pixel) for 20 seconds
 sudo gnss-ctl nmea --duration 20
 
 # Stream raw NMEA sentences indefinitely (duration 0)
 sudo gnss-ctl nmea --duration 0 --raw
 ```
 
-Top-level options (must precede subcommand): `--runtime-dir /run/headless-bionic`, `--lib-dir /usr/local/lib/headless-gnss`, `--json`.
+Top-level options (must precede subcommand): `--backend {auto,bcm47765,slsi-gnssif,qmi-loc}`, `--startup-timeout 25`, `--runtime-dir /run/headless-bionic`, `--lib-dir /usr/local/lib/headless-gnss`, `--json`.
 
 | Subcommand | Flags & Defaults |
 |---|---|
 | `setup` / `teardown` / `status` | `setup [--force]`; `status` unprivileged |
-| `nmea` | `--duration 10.0` (`0` = infinite), `--count 0` (`0` = infinite), `--raw` |
-| `fix` | `--timeout 15.0` |
+| `start` / `stop` | `start [--exec-gnssd]` (loads driver / starts MPSS; SLSI `gnssd` optional) |
+| `nmea` | `--duration 10.0` (`0` = infinite), `--count 0` (`0` = infinite), `--raw` *(BCM47765, QMI LOC, & SLSI when `cpif` is `ONLINE`)* |
+| `fix` | `--timeout 15.0` *(BCM47765, QMI LOC, & SLSI when `cpif` is `ONLINE`)* |
 
 ---
 

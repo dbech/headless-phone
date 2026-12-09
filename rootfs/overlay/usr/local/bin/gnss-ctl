@@ -1,27 +1,30 @@
 #!/usr/bin/env python3
-"""Pixel 6-10 Dual-Frequency GNSS/GPS CLI (Broadcom BCM47765 & Samsung SLSI gnssif).
+"""Unified GNSS/GPS CLI for headless-phone (BCM47765, Samsung SLSI gnssif, Qualcomm QMI LOC).
 
-Supports two kernel backends with automatic hardware detection:
-  - `bcm47765` (Pixel 6 / 6 Pro Tensor GS101): Broadcom BCM47765 SPI5 GNSS hub
-    (`bcm47765.ko`, `/dev/ttyBCM`, `/dev/bbd_*`, `/vendor/firmware/SensorHub.patch`)
-    driven directly on vanilla Debian arm64 Linux via `/vendor/bin/hw/lhd` +
-    `/vendor/bin/hw/gpsd` and the ephemeral bionic runtime extracted from `super`
-    with zero Android init or servicemanager. Supports GPS, GLONASS, Galileo,
-    BeiDou, QZSS, and NavIC on L1 + L5, plus hardware 1PPS.
-  - `slsi-gnssif` (Pixel 10 Pro Fold / Tensor G5 `rango`): Samsung SLSI GNSS
-    over SPI (`gnssif.ko` + `gnss_spi.ko`, driver `gnss_interface` + `gnss_spi`),
-    exposing misc device `/dev/gnss_ipc` (or `/dev/gnss*`), configured by
-    `/vendor/etc/gnss/gps.cfg` and served by `/vendor/bin/hw/gnssd`,
-    `/vendor/bin/hw/gnss_test`, and `/vendor/bin/hw/android.hardware.gnss-service.pixel`.
+Auto-detects the platform GNSS backend and provides a single consistent CLI
+across supported devices — with zero proprietary binary redistribution:
+
+  1. Pixel 6 / 6 Pro (`raven` / Tensor GS101) — Broadcom BCM47765 Dual-Frequency L1+L5:
+     Drives `/dev/ttyBCM` + `/dev/bbd_control` + hardware 1PPS via the device's
+     own read-only `/vendor/bin/hw/{lhd,gpsd}` and ephemeral `/run/headless-bionic`.
+  2. Pixel 10 Pro Fold (`rango` / Tensor G5 `lga`) — Samsung SLSI `gnssif` / `gnss_spi`:
+     Exposes `/dev/gnss_ipc` (or `/dev/gnss*`), configured by `/vendor/etc/gnss/gps.cfg`
+     and served by `/vendor/bin/hw/gnssd`, `/vendor/bin/hw/gnss_test`, and
+     `/vendor/bin/hw/android.hardware.gnss-service.pixel`.
+  3. Sony Xperia 1 IV (`pdx223` / Qualcomm SM8450 mainline Linux) — QMI LOC:
+     Talks directly over native Linux `AF_QIPCRTR` sockets to Qualcomm MPSS
+     Location Service (`QMI_LOC`, QRTR service 16) in pure Python (zero bionic
+     shims, zero proprietary blobs; uses read-only `rmtfs` + `tqftpserv` +
+     `pd-mapper` + mainline `ipa`).
 
 Subcommands:
-  setup     Extract ephemeral /run/headless-bionic runtime and load GNSS modules.
-  teardown  Remove ephemeral /run/headless-bionic runtime.
-  status    Check active GNSS backend, devices, kernel modules, config, and stack.
-  start     Load GNSS driver (and optionally launch SLSI `gnssd` with `--exec-gnssd`).
+  setup     Prepare the active GNSS backend (bionic+driver or MPSS+QMI LOC).
+  teardown  Clean up ephemeral runtime staging (bionic runtime on Pixel).
+  status    Check backend readiness, hardware nodes, firmware, and telemetry.
+  start     Load GNSS driver (or launch SLSI `gnssd` with `--exec-gnssd` / start MPSS).
   stop      Stop any managed background `gnssd` process.
-  nmea      Start BCM47765 GNSS session and stream NMEA 0183 (+ parsed JSON).
-  fix       Acquire a GNSS position fix (or report live satellite/AGC telemetry).
+  nmea      Start a GNSS session and stream NMEA 0183 (+ parsed JSON).
+  fix       Acquire a GNSS position fix (or report live satellite/RF telemetry).
 
 License: AGPL-3.0-only
 """
@@ -30,6 +33,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import datetime
 import importlib.util
 import json
 import math
@@ -38,6 +42,7 @@ import pathlib
 import re
 import select
 import shlex
+import shutil
 import signal
 import socket
 import stat
@@ -48,7 +53,7 @@ import tempfile
 import time
 import xml.etree.ElementTree as ET
 import zlib
-from typing import Any
+from typing import Any, Callable
 
 try:
     import fcntl
@@ -62,6 +67,82 @@ DEFAULT_GPS_DATA_DIR = pathlib.Path("/data/vendor/gps")
 DEFAULT_STOCK_GPS_XML = pathlib.Path("/vendor/etc/gnss/gps.xml")
 DEFAULT_STOCK_LHD_CONF = pathlib.Path("/vendor/etc/gnss/lhd.conf")
 DEFAULT_PPS_SYSFS = pathlib.Path("/sys/devices/platform/bbd_pps/pps_assert")
+DEFAULT_SYSFS_ROOT = pathlib.Path("/sys")
+DEFAULT_ROOT = pathlib.Path("/")
+
+# Qualcomm IPC Router (QRTR) & QMI Location Service (QMI_LOC, service 16) constants
+AF_QIPCRTR = getattr(socket, "AF_QIPCRTR", 42)
+QRTR_PORT_CTRL = 0xFFFFFFFE
+QRTR_TYPE_NEW_SERVER = 4
+QRTR_TYPE_DEL_SERVER = 5
+QRTR_TYPE_DEL_CLIENT = 6
+QRTR_TYPE_BYE = 3
+QRTR_TYPE_NEW_LOOKUP = 10
+QRTR_TYPE_DEL_LOOKUP = 11
+
+QMI_SERVICE_LOC = 16
+QMI_FLAG_REQUEST = 0x00
+QMI_FLAG_RESPONSE = 0x02
+QMI_FLAG_INDICATION = 0x04
+
+QMI_LOC_REGISTER_EVENTS = 0x0021
+QMI_LOC_START = 0x0022
+QMI_LOC_STOP = 0x0023
+QMI_LOC_EVENT_POSITION_REPORT_IND = 0x0024
+QMI_LOC_EVENT_GNSS_SV_INFO_IND = 0x0025
+QMI_LOC_EVENT_NMEA_IND = 0x0026
+QMI_LOC_SET_ENGINE_LOCK = 0x003A
+QMI_LOC_GET_ENGINE_LOCK = 0x003B
+QMI_LOC_SET_NMEA_TYPES = 0x003E
+QMI_LOC_SET_OPERATION_MODE = 0x004A
+
+QMI_LOC_EVENT_POSITION_REPORT = 1 << 0
+QMI_LOC_EVENT_GNSS_SV_INFO = 1 << 1
+QMI_LOC_EVENT_NMEA = 1 << 2
+QMI_LOC_EVENT_MASK = (
+    QMI_LOC_EVENT_POSITION_REPORT | QMI_LOC_EVENT_GNSS_SV_INFO | QMI_LOC_EVENT_NMEA
+)
+
+# Core GPS NMEA types (GGA|RMC|GSV|GSA|VTG) and extended multi-constellation types
+QMI_LOC_NMEA_CORE_MASK = 0x0000001F
+QMI_LOC_NMEA_EXTENDED_MASK = (
+    QMI_LOC_NMEA_CORE_MASK
+    | (1 << 7)   # GLGSV (GLONASS)
+    | (1 << 8)   # GNGSA (Multi-GNSS)
+    | (1 << 10)  # GARMC (Galileo)
+    | (1 << 11)  # GAGSV
+    | (1 << 12)  # GAGSA
+    | (1 << 13)  # GAVTG
+    | (1 << 14)  # GAGGA
+    | (1 << 19)  # GNGGA (Multi-GNSS)
+    | (1 << 20)  # GNRMC
+    | (1 << 21)  # GNVTG
+    | (1 << 23)  # GBGGA (BeiDou)
+    | (1 << 24)  # GBGSA
+    | (1 << 25)  # GBGSV
+    | (1 << 26)  # GBRMC
+    | (1 << 27)  # GBVTG
+)
+
+QMI_LOC_LOCK_NONE = 1
+QMI_LOC_CLIENT_TYPE_PRIVILEGED = 3
+QMI_LOC_OPERATION_MODE_STANDALONE = 4
+QMI_LOC_FIX_RECURRENCE_PERIODIC = 1
+QMI_LOC_INTERMEDIATE_REPORT_ENABLE = 1
+
+_NUM_RE = re.compile(r"(\d+)$")
+
+
+def _num_sort_key(path: pathlib.Path) -> tuple[int, str]:
+    m = _NUM_RE.search(path.name)
+    return (int(m.group(1)) if m else 10**9, path.name)
+
+
+def _read_text(path: pathlib.Path) -> str | None:
+    try:
+        return path.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return None
 
 # Samsung SLSI GNSS over SPI + CPIF (Pixel 10 Pro Fold / Tensor G5)
 DEFAULT_SLSI_GNSS_IPC = pathlib.Path("/dev/gnss_ipc")
@@ -152,6 +233,36 @@ def verify_nmea_checksum(line: str) -> bool:
     for ch in body.encode("ascii", errors="ignore"):
         calc ^= ch
     return calc == want
+
+
+def format_nmea_sentence(body: str) -> str:
+    """Wrap an NMEA body (without leading `$` or `*HH`) with its XOR checksum."""
+    calc = 0
+    for ch in body.encode("ascii", errors="ignore"):
+        calc ^= ch
+    return f"${body}*{calc:02X}"
+
+
+def _deg_to_nmea(val: float, *, is_lat: bool) -> tuple[str, str]:
+    """Convert decimal degrees to NMEA DDMM.MMMM / DDDMM.MMMM + hemisphere."""
+    limit = 90.0 if is_lat else 180.0
+    if not math.isfinite(val) or abs(val) > limit:
+        raise ValueError(f"out-of-range coordinate: {val}")
+    if is_lat:
+        hemi = "S" if val < 0.0 else "N"
+    else:
+        hemi = "W" if val < 0.0 else "E"
+    aval = abs(val)
+    deg = int(aval)
+    mins = round((aval - deg) * 60.0, 4)
+    if mins >= 60.0:
+        deg += 1
+        mins = 0.0
+    if deg > int(limit):
+        deg = int(limit)
+        mins = 0.0
+    width = 2 if is_lat else 3
+    return f"{deg:0{width}d}{mins:07.4f}", hemi
 
 
 def _nmea_deg(val: str, hemi: str, *, is_lat: bool) -> float | None:
@@ -963,8 +1074,10 @@ def detect_gnss_backend(
     slsi_gnssd: pathlib.Path = DEFAULT_SLSI_GNSSD,
     slsi_gnss_test: pathlib.Path = DEFAULT_SLSI_GNSS_TEST,
     slsi_gnss_hal: pathlib.Path = DEFAULT_SLSI_GNSS_HAL,
+    sysfs_root: pathlib.Path | None = None,
+    qrtr_probe: Callable[..., dict[str, int] | None] | None = None,
 ) -> str:
-    """Auto-detect active GNSS backend: `'bcm47765'`, `'slsi-gnssif'`, or `'none'`."""
+    """Auto-detect active GNSS backend: `'bcm47765'`, `'slsi-gnssif'`, `'qmi-loc'`, or `'none'`."""
     mods = read_gnss_modules(proc_modules)
     gnss_devs = discover_gnss_devices(dev_dir)
 
@@ -981,6 +1094,16 @@ def detect_gnss_backend(
         return "bcm47765"
     if has_slsi_live:
         return "slsi-gnssif"
+
+    # Probe Qualcomm MPSS / QRTR QMI LOC when running on the real host or when
+    # the caller explicitly supplied sysfs_root / qrtr_probe.
+    if sysfs_root is not None or qrtr_probe is not None or dev_dir == DEFAULT_DEV_DIR:
+        eff_sysfs = sysfs_root if sysfs_root is not None else DEFAULT_SYSFS_ROOT
+        if find_mpss_remoteproc(eff_sysfs) is not None:
+            return "qmi-loc"
+        probe = qrtr_probe or qrtr_lookup_service
+        if probe(QMI_SERVICE_LOC, timeout_s=0.25) is not None:
+            return "qmi-loc"
 
     has_slsi_vendor = (
         slsi_gnssd.is_file()
@@ -1001,6 +1124,990 @@ def detect_gnss_backend(
     if has_slsi_vendor:
         return "slsi-gnssif"
     return "none"
+
+
+# ---------------------------------------------------------------------------
+# Qualcomm SM8450 QRTR / QMI LOC backend helpers (zero-blob, pure Python)
+# ---------------------------------------------------------------------------
+
+
+def find_mpss_remoteproc(sysfs_root: pathlib.Path = DEFAULT_SYSFS_ROOT) -> pathlib.Path | None:
+    """Locate a Qualcomm MPSS/modem remoteproc node under /sys/class/remoteproc."""
+    rproc_dir = sysfs_root / "class" / "remoteproc"
+    if not rproc_dir.is_dir():
+        return None
+    for rp in sorted(rproc_dir.glob("remoteproc*"), key=_num_sort_key):
+        name = (_read_text(rp / "name") or "").lower()
+        if "mpss" in name or "modem" in name:
+            return rp
+        fw = (_read_text(rp / "firmware") or "").lower()
+        if "modem" in fw or "mpss" in fw:
+            return rp
+        compat_path = rp / "device" / "of_node" / "compatible"
+        try:
+            if compat_path.is_file():
+                compat_raw = compat_path.read_bytes().decode("ascii", errors="ignore").lower()
+                if "mpss" in compat_raw or "modem" in compat_raw:
+                    return rp
+        except OSError:
+            pass
+        label = (_read_text(rp / "device" / "of_node" / "label") or "").lower()
+        if "mpss" in label or "modem" in label:
+            return rp
+    return None
+
+
+def find_mpss_firmware_path(
+    mpss_rp: pathlib.Path | None,
+    root: pathlib.Path = DEFAULT_ROOT,
+) -> pathlib.Path | None:
+    """Resolve the staged firmware file referenced by remoteproc/firmware under root."""
+    if mpss_rp is None:
+        return None
+    fw = _read_text(mpss_rp / "firmware")
+    if not fw:
+        return None
+    rel = pathlib.PurePosixPath(fw)
+    if rel.is_absolute() or ".." in rel.parts or not rel.parts:
+        return None
+    candidates = (
+        root / "lib" / "firmware" / "updates" / rel,
+        root / "lib" / "firmware" / rel,
+        root / "usr" / "lib" / "firmware" / "updates" / rel,
+        root / "usr" / "lib" / "firmware" / rel,
+    )
+    for cand in candidates:
+        try:
+            if cand.is_file():
+                return cand
+        except OSError:
+            continue
+    return None
+
+
+def is_qcom_ipa_bound(sysfs_root: pathlib.Path = DEFAULT_SYSFS_ROOT) -> bool:
+    """Return True when the Linux qcom_ipa driver is bound to an IPA device."""
+    drv_dir = sysfs_root / "bus" / "platform" / "drivers" / "ipa"
+    if not drv_dir.is_dir():
+        return False
+    skip = {"bind", "unbind", "uevent", "module"}
+    try:
+        for entry in drv_dir.iterdir():
+            if entry.name in skip:
+                continue
+            if entry.is_dir() or entry.is_symlink():
+                return True
+    except OSError:
+        return False
+    return False
+
+
+def qmi_encode_tlv(tlv_type: int, value: bytes) -> bytes:
+    """Encode a single QMI TLV (1-byte type, 2-byte little-endian length, value)."""
+    if not (0 <= tlv_type <= 0xFF):
+        raise ValueError(f"QMI TLV type out of range: {tlv_type}")
+    if len(value) > 0xFFFF:
+        raise ValueError(f"QMI TLV payload too large: {len(value)}")
+    return struct.pack("<BH", tlv_type, len(value)) + value
+
+
+def qmi_encode_msg(
+    msg_id: int,
+    tx_id: int,
+    tlvs: tuple[tuple[int, bytes], ...] | list[tuple[int, bytes]] = (),
+    *,
+    flags: int = QMI_FLAG_REQUEST,
+) -> bytes:
+    """Encode a QMI service message for QRTR transport (7-byte header + TLVs)."""
+    payload = b"".join(qmi_encode_tlv(t, v) for t, v in tlvs)
+    if len(payload) > 0xFFFF:
+        raise ValueError(f"QMI message payload too large: {len(payload)}")
+    return struct.pack("<BHHH", flags & 0xFF, tx_id & 0xFFFF, msg_id & 0xFFFF, len(payload)) + payload
+
+
+def qmi_decode_msg(data: bytes) -> tuple[int, int, int, dict[int, bytes]]:
+    """Decode a QMI QRTR service message into (flags, tx_id, msg_id, {tlv_type: bytes})."""
+    if len(data) < 7:
+        raise ValueError(f"truncated QMI message ({len(data)} bytes)")
+    flags, tx_id, msg_id, tlv_len = struct.unpack_from("<BHHH", data, 0)
+    end = 7 + tlv_len
+    if end > len(data):
+        raise ValueError(f"QMI TLV length {tlv_len} exceeds packet length {len(data)}")
+    tlvs: dict[int, bytes] = {}
+    off = 7
+    while off < end:
+        if off + 3 > end:
+            raise ValueError("truncated QMI TLV header")
+        t_type, t_len = struct.unpack_from("<BH", data, off)
+        off += 3
+        if off + t_len > end:
+            raise ValueError(f"truncated QMI TLV 0x{t_type:02x} value")
+        tlvs[t_type] = data[off : off + t_len]
+        off += t_len
+    return flags, tx_id, msg_id, tlvs
+
+
+def qmi_check_result(tlvs: dict[int, bytes]) -> tuple[bool, int, int]:
+    """Decode QMI Operation Result TLV 0x02 into (ok, result_code, error_code).
+
+    Fails closed when the mandatory result TLV is missing or truncated.
+    """
+    raw = tlvs.get(0x02)
+    if raw is None or len(raw) < 4:
+        return False, 1, 0xFFFF
+    result_code, error_code = struct.unpack_from("<HH", raw, 0)
+    return result_code == 0, result_code, error_code
+
+
+def qmi_indication_status(tlvs: dict[int, bytes]) -> int | None:
+    """Decode QMI LOC async indication status TLV 0x01 (uint32, 0 == SUCCESS)."""
+    raw = tlvs.get(0x01)
+    if raw is None or len(raw) < 4:
+        return None
+    return int(struct.unpack_from("<I", raw, 0)[0])
+
+
+def qrtr_lookup_service(
+    service: int = QMI_SERVICE_LOC,
+    *,
+    timeout_s: float = 1.0,
+    socket_factory: Callable[..., Any] | None = None,
+) -> dict[str, int] | None:
+    """Query the local QRTR nameserver for a QMI service over native AF_QIPCRTR."""
+    if timeout_s <= 0:
+        return None
+    deadline = time.monotonic() + float(timeout_s)
+    factory = socket_factory or socket.socket
+    sock: Any = None
+    local_node = 0
+    try:
+        sock = factory(AF_QIPCRTR, socket.SOCK_DGRAM)
+        sock.setblocking(False)
+        local_addr = sock.getsockname()
+        local_node = int(local_addr[0])
+        req = struct.pack("<IIIII", QRTR_TYPE_NEW_LOOKUP, int(service), 0, 0, 0)
+        sock.sendto(req, (local_node, QRTR_PORT_CTRL))
+
+        best: dict[str, int] | None = None
+        while True:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                break
+            try:
+                rlist, _, _ = select.select([sock], [], [], min(rem, 0.25))
+            except InterruptedError:
+                continue
+            if not rlist:
+                continue
+            try:
+                pkt, _src = sock.recvfrom(4096)
+            except BlockingIOError:
+                continue
+            if len(pkt) < 20:
+                continue
+            cmd, svc, inst_ver, node, port = struct.unpack_from("<IIIII", pkt, 0)
+            if cmd == QRTR_TYPE_NEW_SERVER and svc == 0 and inst_ver == 0 and node == 0 and port == 0:
+                break
+            # Note: on Qualcomm SoCs, MPSS is commonly QRTR node 0 (port != 0).
+            if cmd == QRTR_TYPE_NEW_SERVER and svc == int(service) and port != 0:
+                cand = {
+                    "service": int(svc),
+                    "version": int(inst_ver & 0xFF),
+                    "instance": int(inst_ver >> 8),
+                    "node": int(node),
+                    "port": int(port),
+                }
+                if best is None or cand["version"] > best["version"]:
+                    best = cand
+        return best
+    except OSError:
+        return None
+    finally:
+        if sock is not None:
+            try:
+                del_req = struct.pack("<IIIII", QRTR_TYPE_DEL_LOOKUP, int(service), 0, 0, 0)
+                sock.sendto(del_req, (local_node, QRTR_PORT_CTRL))
+            except OSError:
+                pass
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+
+def parse_qmi_sv_info(tlvs: dict[int, bytes]) -> dict[str, int]:
+    """Parse QMI_LOC_EVENT_GNSS_SV_INFO_IND (0x0025) satellite counts."""
+    raw = tlvs.get(0x10)
+    if raw is None or len(raw) < 1:
+        return {"visible": 0, "used": 0}
+    count = raw[0]
+    off = 1
+    entry_sz = 28  # <IIHBIBfff
+    visible = 0
+    used = 0
+    for _ in range(count):
+        if off + entry_sz > len(raw):
+            break
+        _valid, _sys, _sv_id, _health, sv_status, _nav, _elev, _azim, snr = struct.unpack_from(
+            "<IIHBIBfff", raw, off
+        )
+        off += entry_sz
+        visible += 1
+        # QMI_LOC_SV_STATUS_TRACK == 2 (actively tracked/used in nav solution)
+        if sv_status == 2 or (math.isfinite(snr) and snr > 0.0 and sv_status >= 2):
+            used += 1
+    return {"visible": visible, "used": used}
+
+
+def nmea_from_qmi_position_report(
+    tlvs: dict[int, bytes],
+    *,
+    fallback_sats: int = 0,
+) -> list[str]:
+    """Synthesize standard $GNGGA + $GNRMC sentences from QMI LOC Position Report (0x0024)."""
+    sess_status_raw = tlvs.get(0x01)
+    sess_status = struct.unpack_from("<I", sess_status_raw, 0)[0] if (sess_status_raw and len(sess_status_raw) >= 4) else 1
+
+    utc_str = ""
+    date_str = ""
+    utc_raw = tlvs.get(0x25)
+    if utc_raw and len(utc_raw) >= 8:
+        utc_ms = struct.unpack_from("<Q", utc_raw, 0)[0]
+        if 0 < utc_ms < 4_102_444_800_000:  # sanity bound before year 2100
+            dt = datetime.datetime.fromtimestamp(utc_ms / 1000.0, tz=datetime.timezone.utc)
+            utc_str = f"{dt.hour:02d}{dt.minute:02d}{dt.second:02d}.{dt.microsecond // 10000:02d}"
+            date_str = dt.strftime("%d%m%y")
+    if not utc_str:
+        dt = datetime.datetime.now(tz=datetime.timezone.utc)
+        utc_str = f"{dt.hour:02d}{dt.minute:02d}{dt.second:02d}.00"
+        date_str = dt.strftime("%d%m%y")
+
+    lat_val: float | None = None
+    lon_val: float | None = None
+    if 0x10 in tlvs and len(tlvs[0x10]) >= 8:
+        v = struct.unpack_from("<d", tlvs[0x10], 0)[0]
+        if math.isfinite(v) and -90.0 <= v <= 90.0:
+            lat_val = v
+    if 0x11 in tlvs and len(tlvs[0x11]) >= 8:
+        v = struct.unpack_from("<d", tlvs[0x11], 0)[0]
+        if math.isfinite(v) and -180.0 <= v <= 180.0:
+            lon_val = v
+
+    sats = max(0, int(fallback_sats))
+    if 0x2C in tlvs and len(tlvs[0x2C]) >= 1:
+        sv_cnt = tlvs[0x2C][0]
+        if len(tlvs[0x2C]) >= 1 + 2 * sv_cnt:
+            sats = sv_cnt
+
+    hdop_str = ""
+    if 0x24 in tlvs and len(tlvs[0x24]) >= 12:
+        _pdop, hdop, _vdop = struct.unpack_from("<fff", tlvs[0x24], 0)
+        if math.isfinite(hdop) and 0.0 < hdop < 999.9:
+            hdop_str = f"{hdop:.1f}"
+
+    alt_str = ""
+    if 0x1B in tlvs and len(tlvs[0x1B]) >= 4:
+        alt = struct.unpack_from("<f", tlvs[0x1B], 0)[0]
+        if math.isfinite(alt) and -1000.0 < alt < 100000.0:
+            alt_str = f"{alt:.1f}"
+
+    speed_knots_str = ""
+    if 0x18 in tlvs and len(tlvs[0x18]) >= 4:
+        spd_mps = struct.unpack_from("<f", tlvs[0x18], 0)[0]
+        if math.isfinite(spd_mps) and 0.0 <= spd_mps < 2000.0:
+            speed_knots_str = f"{spd_mps * 1.94384449:.2f}"
+
+    course_str = ""
+    if 0x20 in tlvs and len(tlvs[0x20]) >= 4:
+        hdg = struct.unpack_from("<f", tlvs[0x20], 0)[0]
+        if math.isfinite(hdg) and 0.0 <= hdg <= 360.0:
+            course_str = f"{hdg:.1f}"
+
+    has_fix = sess_status == 0 and lat_val is not None and lon_val is not None
+    if has_fix:
+        assert lat_val is not None and lon_val is not None
+        lat_s, lat_h = _deg_to_nmea(lat_val, is_lat=True)
+        lon_s, lon_h = _deg_to_nmea(lon_val, is_lat=False)
+        gga_body = f"GNGGA,{utc_str},{lat_s},{lat_h},{lon_s},{lon_h},1,{sats:02d},{hdop_str},{alt_str},M,0.0,M,,"
+        rmc_body = f"GNRMC,{utc_str},A,{lat_s},{lat_h},{lon_s},{lon_h},{speed_knots_str},{course_str},{date_str},,,A"
+    else:
+        gga_body = f"GNGGA,{utc_str},,,,,0,{sats:02d},{hdop_str or '99.9'},,M,,M,,"
+        rmc_body = f"GNRMC,{utc_str},V,,,,,,,{date_str},,,N"
+
+    return [format_nmea_sentence(gga_body), format_nmea_sentence(rmc_body)]
+
+
+def _require_root_qmi() -> None:
+    if os.geteuid() != 0:
+        raise PermissionError("gnss-ctl requires root privileges for this command (run with sudo)")
+
+
+def _prepare_trusted_run_dir(run_dir: pathlib.Path) -> pathlib.Path:
+    """Validate and create a non-symlink, non-group/world-writable GNSS run dir."""
+    if not run_dir.is_absolute():
+        raise ValueError(f"GNSS run_dir must be an absolute path: {run_dir}")
+    expected_uid = 0 if os.geteuid() == 0 else os.geteuid()
+    cur = pathlib.Path("/")
+    for part in run_dir.parts[1:-1]:
+        cur = cur / part
+        st = os.lstat(cur)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            raise RuntimeError(f"refusing symlinked/non-directory ancestor {cur}")
+        is_sticky_tmp = bool(st.st_mode & stat.S_ISVTX) and st.st_uid == 0
+        if (st.st_mode & 0o022) and not is_sticky_tmp:
+            raise RuntimeError(f"refusing group/world-writable ancestor {cur}")
+
+    if run_dir.is_symlink():
+        raise RuntimeError(f"refusing symlinked GNSS run directory {run_dir}")
+    if not run_dir.exists():
+        try:
+            os.mkdir(run_dir, 0o755)
+        except FileExistsError:
+            pass
+    st = os.lstat(run_dir)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        raise RuntimeError(f"refusing non-directory GNSS run path {run_dir}")
+    if st.st_uid != expected_uid:
+        raise RuntimeError(f"refusing untrusted owner uid={st.st_uid} on {run_dir}")
+    if st.st_mode & 0o022:
+        raise RuntimeError(f"refusing group/world-writable GNSS run directory {run_dir}")
+    return run_dir
+
+
+def _acquire_hw_lock(run_dir: pathlib.Path, *, label: str) -> int:
+    lock_path = run_dir / ".hw.lock"
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    fd = os.open(str(lock_path), flags, 0o600)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise RuntimeError(f"refusing non-regular GNSS lock file {lock_path}")
+        if fcntl is not None:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise RuntimeError(f"another gnss-ctl session already holds the {label} hardware lock") from exc
+        return fd
+    except BaseException:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
+
+
+def _unit_exists(unit: str) -> bool:
+    for base in ("/etc/systemd/system", "/usr/lib/systemd/system", "/lib/systemd/system"):
+        if pathlib.Path(base, unit).exists():
+            return True
+    return False
+
+
+def _unit_is_active(unit: str, *, timeout_s: float = 2.0) -> bool:
+    if not shutil.which("systemctl") or timeout_s <= 0:
+        return False
+    try:
+        res = subprocess.run(
+            ["systemctl", "is-active", "--quiet", unit],
+            capture_output=True,
+            check=False,
+            timeout=float(timeout_s),
+        )
+    except subprocess.TimeoutExpired:
+        return False
+    return res.returncode == 0
+
+
+_RPROC_START_HELPER = (
+    "import fcntl, os, pathlib, stat, sys\n"
+    "state_path = pathlib.Path(sys.argv[1])\n"
+    "lock_path = pathlib.Path(sys.argv[2])\n"
+    "flags = os.O_CREAT | os.O_RDWR | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_CLOEXEC', 0)\n"
+    "fd = os.open(str(lock_path), flags, 0o600)\n"
+    "try:\n"
+    "    if not stat.S_ISREG(os.fstat(fd).st_mode):\n"
+    "        sys.exit(1)\n"
+    "    try:\n"
+    "        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+    "    except BlockingIOError:\n"
+    "        sys.exit(2)\n"
+    "    if state_path.read_text(encoding='utf-8', errors='replace').strip() != 'offline':\n"
+    "        sys.exit(0)\n"
+    "    state_path.write_text('start\\n', encoding='utf-8')\n"
+    "finally:\n"
+    "    os.close(fd)\n"
+)
+
+
+def ensure_qmi_loc_ready(
+    *,
+    timeout_s: float = 25.0,
+    sysfs_root: pathlib.Path = DEFAULT_SYSFS_ROOT,
+    root: pathlib.Path = DEFAULT_ROOT,
+    run_dir: pathlib.Path = DEFAULT_GNSS_RUN_DIR,
+    qrtr_probe: Callable[..., dict[str, int] | None] | None = None,
+) -> dict[str, int]:
+    """Ensure Qualcomm MPSS + QRTR QMI LOC (service 16) is online and return its endpoint."""
+    deadline = time.monotonic() + max(0.0, float(timeout_s))
+    probe = qrtr_probe or qrtr_lookup_service
+    rem0 = deadline - time.monotonic()
+    if rem0 > 0:
+        ep = probe(QMI_SERVICE_LOC, timeout_s=min(0.4, rem0))
+        if ep is not None:
+            return ep
+
+    def _run_bounded(cmd: list[str]) -> subprocess.CompletedProcess[bytes] | None:
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            return None
+        try:
+            return subprocess.run(cmd, capture_output=True, check=False, timeout=rem)
+        except subprocess.TimeoutExpired:
+            return None
+
+    if not (sysfs_root / "module" / "qrtr").is_dir() and shutil.which("modprobe"):
+        _run_bounded(["modprobe", "qrtr"])
+        _run_bounded(["modprobe", "qrtr_smd"])
+
+    if not is_qcom_ipa_bound(sysfs_root) and shutil.which("modprobe"):
+        _run_bounded(["modprobe", "ipa"])
+
+    mpss_rp = find_mpss_remoteproc(sysfs_root)
+    if mpss_rp is None:
+        raise RuntimeError(
+            "Qualcomm MPSS remoteproc not found under /sys/class/remoteproc and QMI LOC (service 16) is offline"
+        )
+
+    mpss_state = _read_text(mpss_rp / "state") or "unknown"
+    fw_path = find_mpss_firmware_path(mpss_rp, root=root)
+    if mpss_state != "running" and fw_path is None:
+        fw_name = _read_text(mpss_rp / "firmware") or "modem.mbn"
+        raise RuntimeError(
+            f"Qualcomm MPSS firmware '{fw_name}' is not staged (check mount-vendor.service)"
+        )
+
+    unit_active: dict[str, bool] = {}
+    if shutil.which("systemctl"):
+        if mpss_state != "running" and not _unit_exists("rmtfs.service"):
+            raise RuntimeError(
+                "Qualcomm MPSS GNSS requires the 'rmtfs' and 'tqftpserv' Debian packages "
+                "(rmtfs.service not installed)"
+            )
+        for unit in ("pd-mapper.service", "tqftpserv.service", "sony-qmi-compat.service", "rmtfs.service"):
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                break
+            if not _unit_exists(unit):
+                unit_active[unit] = False
+                continue
+            active = _unit_is_active(unit, timeout_s=min(2.0, rem))
+            unit_active[unit] = active
+            if not active:
+                res = _run_bounded(["systemctl", "start", unit])
+                if res is None:
+                    break
+                unit_active[unit] = res.returncode == 0
+
+    rproc_start_proc: subprocess.Popen[bytes] | None = None
+    started_rproc = False
+    start_ts = time.monotonic()
+    while True:
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            break
+        ep = probe(QMI_SERVICE_LOC, timeout_s=min(0.5, rem))
+        if ep is not None:
+            return ep
+        if rproc_start_proc is not None:
+            rc = rproc_start_proc.poll()
+            if rc is not None:
+                if rc == 0:
+                    started_rproc = True
+                rproc_start_proc = None
+        if not started_rproc and rproc_start_proc is None and (time.monotonic() - start_ts) >= 2.0:
+            cur_state = _read_text(mpss_rp / "state") or "unknown"
+            if cur_state == "offline":
+                rem_start = deadline - time.monotonic()
+                if rem_start <= 0:
+                    break
+                try:
+                    trusted_run = _prepare_trusted_run_dir(run_dir)
+                    rproc_lock = trusted_run / f".rproc-{mpss_rp.name}.lock"
+                    rproc_start_proc = subprocess.Popen(
+                        [
+                            sys.executable,
+                            "-c",
+                            _RPROC_START_HELPER,
+                            str(mpss_rp / "state"),
+                            str(rproc_lock),
+                        ],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        start_new_session=True,
+                    )
+                except (OSError, RuntimeError):
+                    rproc_start_proc = None
+                if rproc_start_proc is not None:
+                    wait_rem = deadline - time.monotonic()
+                    if wait_rem <= 0:
+                        break
+                    try:
+                        rc = rproc_start_proc.wait(timeout=min(0.5, wait_rem))
+                        if rc == 0:
+                            started_rproc = True
+                        rproc_start_proc = None
+                    except subprocess.TimeoutExpired:
+                        pass
+        sleep_rem = deadline - time.monotonic()
+        if sleep_rem <= 0:
+            break
+        time.sleep(min(0.5, sleep_rem))
+
+    final_state = _read_text(mpss_rp / "state") or "unknown"
+    ipa_ok = is_qcom_ipa_bound(sysfs_root)
+    rmtfs_ok = unit_active.get("rmtfs.service", False)
+    tqftp_ok = unit_active.get("tqftpserv.service", False)
+    hint = ""
+    if not ipa_ok:
+        hint = " (qcom_ipa driver is not bound; SM8450 MPSS requires IPA v5.1 to finish init)"
+    raise TimeoutError(
+        f"timed out waiting for Qualcomm QMI LOC (QRTR service 16) "
+        f"[mpss={final_state}, ipa_bound={ipa_ok}, rmtfs={rmtfs_ok}, tqftpserv={tqftp_ok}]{hint}"
+    )
+
+
+class QmiLocGNSSSession:
+    """Context manager driving Qualcomm QMI LOC (service 16) over native AF_QIPCRTR."""
+
+    def __init__(
+        self,
+        *,
+        run_dir: pathlib.Path = DEFAULT_GNSS_RUN_DIR,
+        startup_timeout_s: float = 25.0,
+        min_interval_ms: int = 1000,
+        session_id: int = 1,
+        endpoint: dict[str, int] | None = None,
+        socket_factory: Callable[..., Any] | None = None,
+        require_root: bool = True,
+    ) -> None:
+        self.run_dir = run_dir
+        self.startup_timeout_s = startup_timeout_s
+        self.min_interval_ms = max(100, int(min_interval_ms))
+        self.session_id = session_id & 0xFF
+        self._explicit_endpoint = endpoint
+        self._socket_factory = socket_factory
+        self._require_root = require_root
+        self.endpoint: dict[str, int] | None = None
+        self._sock: Any = None
+        self._local_node = 0
+        self._tx_id = 0
+        self._started = False
+        self._lookup_subscribed = False
+        self._disconnected = False
+        self._hw_lock_fd: int | None = None
+        self._hw_lock_held = False
+        self.last_sv_info: dict[str, int] = {"visible": 0, "used": 0}
+        self.nmea_mask_applied: int | None = None
+        self.standalone_mode_confirmed = False
+
+    def _next_tx_id(self) -> int:
+        self._tx_id = (self._tx_id % 0xFFFF) + 1
+        return self._tx_id
+
+    def _is_ctrl_disconnect(self, pkt: bytes, src: tuple[int, int]) -> bool:
+        if len(pkt) < 20 or self.endpoint is None:
+            return False
+        if src[1] != QRTR_PORT_CTRL:
+            return False
+        cmd, f1, f2, f3, f4 = struct.unpack_from("<IIIII", pkt, 0)
+        # struct qrtr_ctrl_pkt: BYE/DEL_CLIENT use client.{node=f1, port=f2};
+        # DEL_SERVER uses server.{service=f1, instance=f2, node=f3, port=f4}.
+        if cmd == QRTR_TYPE_BYE and f1 == self.endpoint["node"]:
+            return True
+        if (
+            cmd == QRTR_TYPE_DEL_CLIENT
+            and f1 == self.endpoint["node"]
+            and f2 == self.endpoint["port"]
+        ):
+            return True
+        if (
+            cmd == QRTR_TYPE_DEL_SERVER
+            and f1 == self.endpoint["service"]
+            and f3 == self.endpoint["node"]
+            and f4 == self.endpoint["port"]
+        ):
+            return True
+        return False
+
+    def _transact(
+        self,
+        msg_id: int,
+        tlvs: list[tuple[int, bytes]] | tuple[tuple[int, bytes], ...] = (),
+        *,
+        expect_indication: bool = False,
+        timeout_s: float = 3.0,
+    ) -> tuple[dict[int, bytes], dict[int, bytes] | None]:
+        assert self._sock is not None and self.endpoint is not None
+        tx_id = self._next_tx_id()
+        dst = (self.endpoint["node"], self.endpoint["port"])
+        self._sock.sendto(qmi_encode_msg(msg_id, tx_id, tlvs), dst)
+
+        resp_tlvs: dict[int, bytes] | None = None
+        ind_tlvs: dict[int, bytes] | None = None
+        deadline = time.monotonic() + max(0.1, timeout_s)
+        while time.monotonic() < deadline:
+            if resp_tlvs is not None and (not expect_indication or ind_tlvs is not None):
+                return resp_tlvs, ind_tlvs
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                break
+            try:
+                rlist, _, _ = select.select([self._sock], [], [], min(rem, 0.25))
+            except InterruptedError:
+                continue
+            if not rlist:
+                continue
+            try:
+                pkt, src = self._sock.recvfrom(65536)
+            except BlockingIOError:
+                continue
+            if self._is_ctrl_disconnect(pkt, src):
+                self._disconnected = True
+                raise RuntimeError("Qualcomm QMI LOC service disconnected during handshake")
+            if src != dst:
+                continue
+            try:
+                flags, rx_tx, rx_msg, rx_tlvs = qmi_decode_msg(pkt)
+            except ValueError:
+                continue
+            if flags == QMI_FLAG_RESPONSE and rx_msg == msg_id and rx_tx == tx_id:
+                resp_tlvs = rx_tlvs
+                ok, res_code, err_code = qmi_check_result(resp_tlvs)
+                if not ok:
+                    return resp_tlvs, ind_tlvs
+            elif expect_indication and flags == QMI_FLAG_INDICATION and rx_msg == msg_id:
+                ind_tlvs = rx_tlvs
+
+        if resp_tlvs is None:
+            raise TimeoutError(f"QMI LOC request 0x{msg_id:04x} timed out")
+        return resp_tlvs, ind_tlvs
+
+    def _subscribe_service_watch(self, timeout_s: float = 0.75) -> None:
+        """Subscribe self._sock to QRTR NEW_LOOKUP so DEL_SERVER arrives on MPSS restart."""
+        assert self._sock is not None and self.endpoint is not None
+        svc_id = int(self.endpoint["service"])
+        req = struct.pack("<IIIII", QRTR_TYPE_NEW_LOOKUP, svc_id, 0, 0, 0)
+        self._sock.sendto(req, (self._local_node, QRTR_PORT_CTRL))
+        self._lookup_subscribed = True
+
+        # Drain the initial NEW_SERVER listing up to the empty (0,0,0,0) end-of-list
+        # sentinel and confirm our selected endpoint is still registered.
+        found_endpoint = False
+        saw_sentinel = False
+        deadline = time.monotonic() + max(0.05, timeout_s)
+        while time.monotonic() < deadline:
+            rem = deadline - time.monotonic()
+            try:
+                rlist, _, _ = select.select([self._sock], [], [], min(rem, 0.2))
+            except InterruptedError:
+                continue
+            if not rlist:
+                continue
+            try:
+                pkt, src = self._sock.recvfrom(4096)
+            except BlockingIOError:
+                continue
+            if self._is_ctrl_disconnect(pkt, src):
+                self._disconnected = True
+                raise RuntimeError("Qualcomm QMI LOC service disconnected before session start")
+            if src[1] != QRTR_PORT_CTRL or len(pkt) < 20:
+                continue
+            cmd, svc, inst_ver, node, port = struct.unpack_from("<IIIII", pkt, 0)
+            if cmd == QRTR_TYPE_NEW_SERVER and svc == 0 and inst_ver == 0 and node == 0 and port == 0:
+                saw_sentinel = True
+                break
+            if (
+                cmd == QRTR_TYPE_NEW_SERVER
+                and svc == svc_id
+                and node == self.endpoint["node"]
+                and port == self.endpoint["port"]
+            ):
+                found_endpoint = True
+        if not saw_sentinel:
+            self._disconnected = True
+            raise TimeoutError("timed out confirming QRTR service watch for Qualcomm QMI LOC")
+        if not found_endpoint:
+            self._disconnected = True
+            raise RuntimeError("Qualcomm QMI LOC endpoint disappeared before session start")
+
+    def _cleanup(self) -> None:
+        if self._sock is not None:
+            if self._started and not self._disconnected and self.endpoint is not None:
+                try:
+                    self._transact(
+                        QMI_LOC_STOP,
+                        [(0x01, struct.pack("<B", self.session_id))],
+                        expect_indication=False,
+                        timeout_s=0.75,
+                    )
+                except (OSError, RuntimeError, TimeoutError):
+                    pass
+            self._started = False
+            if self._lookup_subscribed and self.endpoint is not None:
+                try:
+                    del_req = struct.pack(
+                        "<IIIII",
+                        QRTR_TYPE_DEL_LOOKUP,
+                        int(self.endpoint["service"]),
+                        0,
+                        0,
+                        0,
+                    )
+                    self._sock.sendto(del_req, (self._local_node, QRTR_PORT_CTRL))
+                except OSError:
+                    pass
+                self._lookup_subscribed = False
+            try:
+                self._sock.close()
+            except OSError:
+                pass
+            self._sock = None
+        if self._hw_lock_fd is not None:
+            if fcntl is not None and self._hw_lock_held:
+                try:
+                    fcntl.flock(self._hw_lock_fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+            try:
+                os.close(self._hw_lock_fd)
+            except OSError:
+                pass
+            self._hw_lock_fd = None
+        self._hw_lock_held = False
+
+    def __enter__(self) -> "QmiLocGNSSSession":
+        if self._require_root:
+            _require_root_qmi()
+        try:
+            self.run_dir = _prepare_trusted_run_dir(self.run_dir)
+            self._hw_lock_fd = _acquire_hw_lock(self.run_dir, label="QMI LOC")
+            self._hw_lock_held = True
+
+            if self._explicit_endpoint is not None:
+                self.endpoint = dict(self._explicit_endpoint)
+            else:
+                self.endpoint = ensure_qmi_loc_ready(timeout_s=self.startup_timeout_s, run_dir=self.run_dir)
+
+            factory = self._socket_factory or socket.socket
+            self._sock = factory(AF_QIPCRTR, socket.SOCK_DGRAM)
+            self._sock.setblocking(False)
+            local_addr = self._sock.getsockname()
+            self._local_node = int(local_addr[0])
+            self._subscribe_service_watch()
+
+            # 1. Check & clear engine lock (if locked by stock Android policy).
+            # GET_ENGINE_LOCK is optional on legacy firmware; if it confirms the engine is
+            # locked, SET_ENGINE_LOCK(NONE) must be confirmed by both response & indication.
+            try:
+                resp, ind = self._transact(QMI_LOC_GET_ENGINE_LOCK, expect_indication=True, timeout_s=2.0)
+            except (OSError, TimeoutError):
+                resp, ind = {}, None
+            ok, _, _ = qmi_check_result(resp)
+            if (
+                ok
+                and ind is not None
+                and qmi_indication_status(ind) == 0
+                and 0x10 in ind
+                and len(ind[0x10]) >= 4
+            ):
+                lock_val = struct.unpack_from("<I", ind[0x10], 0)[0]
+                if lock_val != QMI_LOC_LOCK_NONE:
+                    unlock_resp, unlock_ind = self._transact(
+                        QMI_LOC_SET_ENGINE_LOCK,
+                        [(0x01, struct.pack("<I", QMI_LOC_LOCK_NONE))],
+                        expect_indication=True,
+                        timeout_s=2.0,
+                    )
+                    u_ok, u_res, u_err = qmi_check_result(unlock_resp)
+                    u_ind = qmi_indication_status(unlock_ind) if unlock_ind is not None else None
+                    if not u_ok or u_ind != 0:
+                        raise RuntimeError(
+                            f"QMI_LOC_SET_ENGINE_LOCK(NONE) failed "
+                            f"(result={u_res}, error=0x{u_err:04x}, ind_status={u_ind})"
+                        )
+
+            # 2. Force standalone (offline, zero SIM/SUPL) operation mode and verify confirmation.
+            op_resp, op_ind = self._transact(
+                QMI_LOC_SET_OPERATION_MODE,
+                [(0x01, struct.pack("<I", QMI_LOC_OPERATION_MODE_STANDALONE))],
+                expect_indication=True,
+                timeout_s=2.0,
+            )
+            op_ok, op_res, op_err = qmi_check_result(op_resp)
+            op_ind_status = qmi_indication_status(op_ind) if op_ind is not None else None
+            if not op_ok or op_ind_status != 0:
+                raise RuntimeError(
+                    f"QMI_LOC_SET_OPERATION_MODE(STANDALONE) failed "
+                    f"(result={op_res}, error=0x{op_err:04x}, ind_status={op_ind_status})"
+                )
+            self.standalone_mode_confirmed = True
+
+            # 3. Best-effort NMEA sentence types (extended multi-constellation, falling back to core 0x1F).
+            # Require both response OK and indication status == 0 before considering a mask applied.
+            for mask in (QMI_LOC_NMEA_EXTENDED_MASK, QMI_LOC_NMEA_CORE_MASK):
+                try:
+                    resp, ind = self._transact(
+                        QMI_LOC_SET_NMEA_TYPES,
+                        [(0x01, struct.pack("<I", mask))],
+                        expect_indication=True,
+                        timeout_s=2.0,
+                    )
+                    ok, _, _ = qmi_check_result(resp)
+                    ind_status = qmi_indication_status(ind) if ind is not None else None
+                    if ok and ind_status == 0:
+                        self.nmea_mask_applied = mask
+                        break
+                except (OSError, TimeoutError):
+                    continue
+
+            # 4. Register for NMEA + Position Report + SV Info indications (required).
+            # Modern Qualcomm modems (SM8450+ / libqmi >= 1.40) require TLV 0x11
+            # (Client Type) and reject bare event masks with INVALID_ARG (0x0030);
+            # fall back to the legacy mask-only request for older firmware.
+            reg_ok = False
+            reg_res, reg_err = 0, 0
+            for reg_tlvs in (
+                [
+                    (0x01, struct.pack("<Q", QMI_LOC_EVENT_MASK)),
+                    (0x11, struct.pack("<I", QMI_LOC_CLIENT_TYPE_PRIVILEGED)),
+                ],
+                [(0x01, struct.pack("<Q", QMI_LOC_EVENT_MASK))],
+            ):
+                reg_resp, _ = self._transact(
+                    QMI_LOC_REGISTER_EVENTS,
+                    reg_tlvs,
+                    expect_indication=False,
+                    timeout_s=3.0,
+                )
+                ok, res_code, err_code = qmi_check_result(reg_resp)
+                if ok:
+                    reg_ok = True
+                    break
+                reg_res, reg_err = res_code, err_code
+            if not reg_ok:
+                raise RuntimeError(
+                    f"QMI_LOC_REGISTER_EVENTS rejected (result={reg_res}, error=0x{reg_err:04x})"
+                )
+
+            # 5. Start periodic GNSS tracking session (required)
+            start_resp, _ = self._transact(
+                QMI_LOC_START,
+                [
+                    (0x01, struct.pack("<B", self.session_id)),
+                    (0x10, struct.pack("<I", QMI_LOC_FIX_RECURRENCE_PERIODIC)),
+                    (0x12, struct.pack("<I", QMI_LOC_INTERMEDIATE_REPORT_ENABLE)),
+                    (0x13, struct.pack("<I", self.min_interval_ms)),
+                ],
+                expect_indication=False,
+                timeout_s=3.0,
+            )
+            ok, res_code, err_code = qmi_check_result(start_resp)
+            if not ok:
+                raise RuntimeError(
+                    f"QMI_LOC_START rejected (result={res_code}, error=0x{err_code:04x})"
+                )
+            self._started = True
+            return self
+        except BaseException:
+            self._cleanup()
+            raise
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self._cleanup()
+
+    def iter_lines(self, duration_s: float = 0.0) -> Any:
+        assert self._sock is not None and self.endpoint is not None
+        dst = (self.endpoint["node"], self.endpoint["port"])
+        sig_stop = [False]
+        wake_r, wake_w = os.pipe()
+        os.set_blocking(wake_r, False)
+        os.set_blocking(wake_w, False)
+
+        def _on_sig(_signum: int, _frame: Any) -> None:
+            sig_stop[0] = True
+            try:
+                os.write(wake_w, b"\x01")
+            except OSError:
+                pass
+
+        prev_int = signal.signal(signal.SIGINT, _on_sig)
+        prev_term = signal.signal(signal.SIGTERM, _on_sig)
+        deadline = time.monotonic() + duration_s if duration_s > 0 else None
+        saw_raw_position_nmea = False
+        try:
+            while not sig_stop[0]:
+                if deadline is not None:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        break
+                    wait_s = min(rem, 0.25)
+                else:
+                    wait_s = 0.25
+                try:
+                    rlist, _, _ = select.select([self._sock, wake_r], [], [], wait_s)
+                except InterruptedError:
+                    continue
+                if wake_r in rlist or sig_stop[0]:
+                    break
+                if self._sock not in rlist:
+                    continue
+                try:
+                    pkt, src = self._sock.recvfrom(65536)
+                except BlockingIOError:
+                    continue
+                if self._is_ctrl_disconnect(pkt, src):
+                    self._disconnected = True
+                    raise RuntimeError("Qualcomm QMI LOC service disconnected (MPSS restart/offline)")
+                if src != dst:
+                    continue
+                try:
+                    flags, _tx, msg_id, tlvs = qmi_decode_msg(pkt)
+                except ValueError:
+                    continue
+                if flags != QMI_FLAG_INDICATION:
+                    continue
+                if msg_id == QMI_LOC_EVENT_NMEA_IND:
+                    raw_nmea = tlvs.get(0x01)
+                    if not raw_nmea:
+                        continue
+                    text = raw_nmea.rstrip(b"\x00").decode("ascii", errors="replace")
+                    for raw_line in text.replace("\r", "\n").splitlines():
+                        line = raw_line.strip()
+                        if line.startswith("$"):
+                            parsed = parse_nmea_sentence(line)
+                            if parsed is not None and parsed.get("checksum_ok") and parsed.get("kind") in ("gga", "rmc"):
+                                saw_raw_position_nmea = True
+                            yield line
+                elif msg_id == QMI_LOC_EVENT_GNSS_SV_INFO_IND:
+                    self.last_sv_info = parse_qmi_sv_info(tlvs)
+                elif msg_id == QMI_LOC_EVENT_POSITION_REPORT_IND and not saw_raw_position_nmea:
+                    for line in nmea_from_qmi_position_report(
+                        tlvs, fallback_sats=self.last_sv_info.get("used", 0)
+                    ):
+                        yield line
+        finally:
+            signal.signal(signal.SIGINT, prev_int)
+            signal.signal(signal.SIGTERM, prev_term)
+            for fd in (wake_r, wake_w):
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+
+# ---------------------------------------------------------------------------
+# Pixel GS101 Broadcom BCM47765 backend (unchanged behavior)
+# ---------------------------------------------------------------------------
 
 
 def build_standalone_gps_xml(
@@ -1277,6 +2384,45 @@ def _resolve_backend(args: argparse.Namespace) -> str:
     return detect_gnss_backend()
 
 
+def _collect_qmi_loc_status(
+    *,
+    sysfs_root: pathlib.Path = DEFAULT_SYSFS_ROOT,
+    root: pathlib.Path = DEFAULT_ROOT,
+    qrtr_probe: Callable[..., dict[str, int] | None] | None = None,
+) -> dict[str, Any]:
+    mpss_rp = find_mpss_remoteproc(sysfs_root)
+    mpss_state = _read_text(mpss_rp / "state") if mpss_rp is not None else None
+    fw_path = find_mpss_firmware_path(mpss_rp, root=root)
+    ipa_bound = is_qcom_ipa_bound(sysfs_root)
+    rmtfs_installed = _unit_exists("rmtfs.service") or bool(shutil.which("rmtfs"))
+    tqftp_installed = _unit_exists("tqftpserv.service") or bool(shutil.which("tqftpserv"))
+    probe = qrtr_probe or qrtr_lookup_service
+    ep = probe(QMI_SERVICE_LOC, timeout_s=0.35)
+    ready = bool(
+        ep is not None
+        or (
+            mpss_rp is not None
+            and (mpss_state == "running" or fw_path is not None)
+            and ipa_bound
+            and rmtfs_installed
+            and tqftp_installed
+        )
+    )
+    return {
+        "backend": "qmi-loc",
+        "mpss_remoteproc": mpss_rp.name if mpss_rp is not None else None,
+        "mpss_state": mpss_state,
+        "firmware_path": str(fw_path) if fw_path is not None else None,
+        "firmware_present": fw_path is not None,
+        "ipa_bound": ipa_bound,
+        "rmtfs_installed": rmtfs_installed,
+        "tqftpserv_installed": tqftp_installed,
+        "qmi_loc_online": ep is not None,
+        "qmi_loc_endpoint": ep,
+        "ready": ready,
+    }
+
+
 def _slsi_gnssd_architecture_report(
     command: str,
     *,
@@ -1370,15 +2516,12 @@ def read_gnss_status(
     slsi_gnss_hal: pathlib.Path = DEFAULT_SLSI_GNSS_HAL,
     slsi_firmware: pathlib.Path = DEFAULT_SLSI_FIRMWARE,
     modem_state_path: pathlib.Path = DEFAULT_SLSI_CPIF_MODEM_STATE,
+    sysfs_root: pathlib.Path | None = None,
+    root: pathlib.Path = DEFAULT_ROOT,
+    qrtr_probe: Callable[..., dict[str, int] | None] | None = None,
     bionic_ready: bool | None = None,
     backend_override: str = "auto",
 ) -> dict[str, Any]:
-    if bionic_ready is None:
-        bio = _load_bionic_helper()
-        bionic_ready = bool(bio.is_runtime_ready(runtime_dir))
-
-    mods = read_gnss_modules(proc_modules)
-    gnss_devs = discover_gnss_devices(dev_dir)
     backend = (
         detect_gnss_backend(
             dev_dir=dev_dir,
@@ -1391,10 +2534,25 @@ def read_gnss_status(
             slsi_gnssd=slsi_gnssd,
             slsi_gnss_test=slsi_gnss_test,
             slsi_gnss_hal=slsi_gnss_hal,
+            sysfs_root=sysfs_root,
+            qrtr_probe=qrtr_probe,
         )
         if backend_override == "auto"
         else backend_override
     )
+    if backend == "qmi-loc":
+        return _collect_qmi_loc_status(
+            sysfs_root=sysfs_root if sysfs_root is not None else DEFAULT_SYSFS_ROOT,
+            root=root,
+            qrtr_probe=qrtr_probe,
+        )
+
+    if bionic_ready is None:
+        bio = _load_bionic_helper()
+        bionic_ready = bool(bio.is_runtime_ready(runtime_dir))
+
+    mods = read_gnss_modules(proc_modules)
+    gnss_devs = discover_gnss_devices(dev_dir)
 
     gnssd_pid = _read_managed_gnssd_pid(run_dir)
     chip_info = _read_gnssd_chip_info(gnssd_pid, gps_data_dir=gps_data_dir)
@@ -1490,11 +2648,24 @@ def read_gnss_status(
     else:
         data["ready"] = False
     return data
-
-
 def cmd_setup(args: argparse.Namespace) -> int:
-    bio = _load_bionic_helper()
     backend = _resolve_backend(args)
+    if backend == "qmi-loc":
+        _require_root_qmi()
+        ep = ensure_qmi_loc_ready(timeout_s=float(getattr(args, "startup_timeout", 25.0)))
+        mpss_rp = find_mpss_remoteproc()
+        res = {
+            "backend": "qmi-loc",
+            "status": "ok",
+            "mpss_remoteproc": mpss_rp.name if mpss_rp is not None else None,
+            "mpss_state": _read_text(mpss_rp / "state") if mpss_rp is not None else None,
+            "ipa_bound": is_qcom_ipa_bound(),
+            "qmi_loc_endpoint": ep,
+        }
+        print(json.dumps(res, indent=2))
+        return 0
+
+    bio = _load_bionic_helper()
     res = bio.setup_runtime(pathlib.Path(args.runtime_dir), force=args.force)
     res["backend"] = backend
     if backend == "slsi-gnssif":
@@ -1509,9 +2680,22 @@ def cmd_setup(args: argparse.Namespace) -> int:
 
 
 def cmd_teardown(args: argparse.Namespace) -> int:
+    backend = _resolve_backend(args)
+    if backend == "qmi-loc":
+        print(
+            json.dumps(
+                {
+                    "backend": "qmi-loc",
+                    "status": "ok",
+                    "note": "QMI LOC uses zero ephemeral bionic staging; MPSS/rmtfs left untouched",
+                }
+            )
+        )
+        return 0
+
     bio = _load_bionic_helper()
     bio.teardown_runtime(pathlib.Path(args.runtime_dir))
-    print(json.dumps({"status": "ok"}))
+    print(json.dumps({"backend": backend, "status": "ok"}))
     return 0
 
 
@@ -1523,6 +2707,24 @@ def cmd_status(args: argparse.Namespace) -> int:
     )
     if args.json:
         print(json.dumps(data, indent=2))
+    elif data["backend"] == "qmi-loc":
+        print(f"Qualcomm MPSS QMI LOC GNSS: {'READY' if data['ready'] else 'NOT READY'}")
+        print(
+            f"  MPSS remoteproc: {data['mpss_remoteproc'] or 'missing'} "
+            f"(state={data['mpss_state'] or 'unknown'}, fw={'ok' if data['firmware_present'] else 'missing'})"
+        )
+        print(
+            f"  Kernel/Daemons:  ipa={'bound' if data['ipa_bound'] else 'unbound'}, "
+            f"rmtfs={'ok' if data['rmtfs_installed'] else 'missing'}, "
+            f"tqftpserv={'ok' if data['tqftpserv_installed'] else 'missing'}"
+        )
+        ep = data["qmi_loc_endpoint"]
+        ep_desc = (
+            f"online (node={ep['node']}, port={ep['port']}, ver={ep['version']})"
+            if ep
+            else "offline (auto-starts MPSS on gnss-ctl setup/nmea/fix)"
+        )
+        print(f"  QMI LOC (svc16): {ep_desc}")
     elif data["backend"] == "slsi-gnssif":
         slsi = data["slsi"]
         chip_tag = f" / {slsi['chip_type']}" if slsi.get("chip_type") else ""
@@ -1560,7 +2762,7 @@ def cmd_status(args: argparse.Namespace) -> int:
             chip_line = " | ".join(ln.strip() for ln in str(data["chip_info"]).splitlines() if ln.strip())
             print(f"  Chip info:      {chip_line}")
     elif data["backend"] == "none":
-        print("GNSS hardware: NOT DETECTED (neither BCM47765 /dev/ttyBCM nor Samsung SLSI /dev/gnss_ipc found)")
+        print("GNSS hardware: NOT DETECTED (neither BCM47765 /dev/ttyBCM, Samsung SLSI /dev/gnss_ipc, nor Qualcomm MPSS QMI LOC found)")
     else:
         print(f"BCM47765 Dual-Frequency L1+L5 GNSS: {'READY' if data['ready'] else 'NOT READY'}")
         print(
@@ -1579,12 +2781,27 @@ def cmd_status(args: argparse.Namespace) -> int:
 def cmd_start(args: argparse.Namespace) -> int:
     backend = _resolve_backend(args)
     if backend == "none":
-        msg = "no supported GNSS hardware detected (neither BCM47765 /dev/ttyBCM nor SLSI /dev/gnss_ipc)"
+        msg = "no supported GNSS hardware detected (neither BCM47765 /dev/ttyBCM, SLSI /dev/gnss_ipc, nor Qualcomm MPSS QMI LOC)"
         if args.json:
             print(json.dumps({"backend": "none", "started": False, "reason": msg}, indent=2))
         else:
             print(f"gnss-ctl: ERROR: {msg}", file=sys.stderr)
         return 1
+
+    if backend == "qmi-loc":
+        _require_root_qmi()
+        ep = ensure_qmi_loc_ready(timeout_s=float(getattr(args, "startup_timeout", 25.0)))
+        info = {
+            "backend": "qmi-loc",
+            "started": True,
+            "qmi_loc_endpoint": ep,
+            "note": "Qualcomm MPSS QMI LOC service is online; stream NMEA via `gnss-ctl nmea` or `gnss-ctl fix`.",
+        }
+        if args.json:
+            print(json.dumps(info, indent=2))
+        else:
+            print(f"Qualcomm QMI LOC ready (node={ep['node']}, port={ep['port']}, ver={ep['version']}).")
+        return 0
 
     if backend == "bcm47765":
         loaded = ensure_bcm47765_loaded()
@@ -1745,6 +2962,19 @@ def cmd_start(args: argparse.Namespace) -> int:
 
 def cmd_stop(args: argparse.Namespace) -> int:
     backend = _resolve_backend(args)
+    if backend == "qmi-loc":
+        res = {
+            "backend": backend,
+            "stopped": False,
+            "stale_pid_ignored": False,
+            "pid": None,
+            "status": "idle",
+        }
+        if args.json:
+            print(json.dumps(res, indent=2))
+        else:
+            print(f"No managed GNSS daemon running (backend={backend})")
+        return 0
     bio = _load_bionic_helper()
     run_dir = bio.verify_trusted_path(
         pathlib.Path(getattr(args, "run_dir", str(DEFAULT_GNSS_RUN_DIR))),
@@ -1810,7 +3040,7 @@ def _can_run_slsi_stream(args: argparse.Namespace) -> bool:
 
 def _handle_non_bcm_stream_command(args: argparse.Namespace, command: str) -> int | None:
     backend = _resolve_backend(args)
-    if backend == "bcm47765":
+    if backend in ("bcm47765", "qmi-loc"):
         return None
     if backend == "slsi-gnssif":
         if _can_run_slsi_stream(args):
@@ -1821,7 +3051,7 @@ def _handle_non_bcm_stream_command(args: argparse.Namespace, command: str) -> in
         else:
             print(f"gnss-ctl: {report['reason']}", file=sys.stderr)
         return 1
-    msg = "no supported GNSS hardware detected (neither Broadcom BCM47765 /dev/ttyBCM nor Samsung SLSI /dev/gnss_ipc)"
+    msg = "no supported GNSS hardware detected (neither Broadcom BCM47765 /dev/ttyBCM, Samsung SLSI /dev/gnss_ipc, nor Qualcomm MPSS QMI LOC)"
     if args.json:
         print(json.dumps({"backend": "none", "command": command, "supported": False, "reason": msg}, indent=2))
     else:
@@ -1829,9 +3059,16 @@ def _handle_non_bcm_stream_command(args: argparse.Namespace, command: str) -> in
     return 1
 
 
-def _open_gnss_session(args: argparse.Namespace) -> contextlib.AbstractContextManager[Any]:
-    backend = _resolve_backend(args)
-    if backend == "slsi-gnssif":
+def _open_gnss_session(
+    args: argparse.Namespace,
+    backend: str | None = None,
+) -> contextlib.AbstractContextManager[Any]:
+    resolved = _resolve_backend(args) if backend is None else backend
+    if resolved == "qmi-loc":
+        return QmiLocGNSSSession(
+            startup_timeout_s=float(getattr(args, "startup_timeout", 25.0)),
+        )
+    if resolved == "slsi-gnssif":
         return SLSIGNSSSession(
             runtime_dir=pathlib.Path(args.runtime_dir),
             lib_dir=pathlib.Path(args.lib_dir),
@@ -1846,7 +3083,8 @@ def cmd_nmea(args: argparse.Namespace) -> int:
     early = _handle_non_bcm_stream_command(args, "nmea")
     if early is not None:
         return early
-    with _open_gnss_session(args) as sess:
+    backend = _resolve_backend(args)
+    with _open_gnss_session(args, backend) as sess:
         count = 0
         for line in sess.iter_lines(duration_s=args.duration):
             count += 1
@@ -1884,7 +3122,7 @@ def cmd_fix(args: argparse.Namespace) -> int:
         "sio": None,
         "sentences_read": 0,
     }
-    with _open_gnss_session(args) as sess:
+    with _open_gnss_session(args, backend) as sess:
         for line in sess.iter_lines(duration_s=args.timeout):
             state["sentences_read"] += 1
             parsed = parse_nmea_sentence(line)
@@ -1910,7 +3148,18 @@ def cmd_fix(args: argparse.Namespace) -> int:
         if getattr(sess, "chip_info", None):
             state["chip_info"] = sess.chip_info
 
-    if not state["chip_info"]:
+        if backend == "qmi-loc":
+            sv_info = getattr(sess, "last_sv_info", None)
+            if isinstance(sv_info, dict):
+                state["sv_visible"] = int(sv_info.get("visible", 0))
+                state["sv_used"] = int(sv_info.get("used", 0))
+                if state["satellites"] == 0 and state["sv_used"] > 0:
+                    state["satellites"] = state["sv_used"]
+            ep = getattr(sess, "endpoint", None)
+            if isinstance(ep, dict):
+                state["chip_info"] = f"Qualcomm QMI LOC v{ep.get('version', '?')} (node={ep.get('node')})"
+
+    if backend == "bcm47765" and not state["chip_info"]:
         chip_info_file = DEFAULT_GPS_DATA_DIR / "chip.info"
         if chip_info_file.is_file():
             state["chip_info"] = chip_info_file.read_text(encoding="utf-8", errors="replace").strip()
@@ -1918,12 +3167,18 @@ def cmd_fix(args: argparse.Namespace) -> int:
     if args.json:
         print(json.dumps(state, indent=2))
     else:
-        label = "SLSI GNSS" if backend == "slsi-gnssif" else "BCM47765 GNSS"
-        print(f"{label} ({state['chip_info'] or label}): {'FIX ACQUIRED' if state['fix_acquired'] else 'SEARCHING (no sky fix)'}")
+        if backend == "qmi-loc":
+            label = f"Qualcomm QMI LOC GNSS ({state['chip_info'] or 'MPSS'})"
+        elif backend == "slsi-gnssif":
+            label = f"SLSI GNSS ({state['chip_info'] or 'SLSI GNSS'})"
+        else:
+            label = f"BCM47765 GNSS ({state['chip_info'] or 'BCM47765'})"
+        print(f"{label}: {'FIX ACQUIRED' if state['fix_acquired'] else 'SEARCHING (no sky fix)'}")
         if state["fix_acquired"]:
             print(f"  Position:   {state['lat']}, {state['lon']} (alt={state['altitude_m']} m, sats={state['satellites']}, HDOP={state['hdop']})")
         else:
-            print(f"  Sentences:  {state['sentences_read']} NMEA frames | sats={state['satellites']} | UTC={state['utc']}")
+            sv_extra = f" | visible={state['sv_visible']}" if "sv_visible" in state else ""
+            print(f"  Sentences:  {state['sentences_read']} NMEA frames | sats={state['satellites']}{sv_extra} | UTC={state['utc']}")
         if state["agc"]:
             print(f"  L1/L5 AGC:  {state['agc']}")
         if state["power"]:
@@ -1934,27 +3189,33 @@ def cmd_fix(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="gnss-ctl",
-        description="Pixel 6-10 Dual-Frequency GNSS CLI (Broadcom BCM47765 & Samsung SLSI gnssif/gnss_spi)",
+        description="Unified GNSS/GPS CLI (Broadcom BCM47765, Samsung SLSI gnssif/gnss_spi, & Qualcomm QRTR QMI LOC)",
     )
-    p.add_argument("--runtime-dir", default=str(DEFAULT_RUNTIME_DIR), help="Bionic runtime staging dir")
-    p.add_argument("--lib-dir", default=str(DEFAULT_LIB_DIR), help="GNSS shim install dir")
     p.add_argument(
         "--backend",
-        choices=("auto", "bcm47765", "slsi-gnssif"),
+        choices=("auto", "bcm47765", "slsi-gnssif", "qmi-loc"),
         default="auto",
         help="Force GNSS backend instead of auto-detection (default: auto)",
+    )
+    p.add_argument("--runtime-dir", default=str(DEFAULT_RUNTIME_DIR), help="Bionic runtime staging dir (Pixel backends)")
+    p.add_argument("--lib-dir", default=str(DEFAULT_LIB_DIR), help="GNSS shim install dir (bcm47765)")
+    p.add_argument(
+        "--startup-timeout",
+        type=float,
+        default=25.0,
+        help="Max seconds to wait for Qualcomm MPSS QMI LOC startup (default: 25)",
     )
     p.add_argument("--json", action="store_true", help="Emit JSON output")
 
     sub = p.add_subparsers(dest="command", required=True)
-    p_setup = sub.add_parser("setup", help="Extract bionic runtime and load GNSS kernel modules")
-    p_setup.add_argument("--force", action="store_true", help="Force re-extraction")
+    p_setup = sub.add_parser("setup", help="Prepare GNSS backend (bionic+driver or MPSS+QMI LOC)")
+    p_setup.add_argument("--force", action="store_true", help="Force re-extraction (Pixel backends)")
     p_setup.set_defaults(func=cmd_setup)
 
-    sub.add_parser("teardown", help="Remove ephemeral bionic runtime").set_defaults(func=cmd_teardown)
-    sub.add_parser("status", help="Show detected GNSS backend, driver, config, and hardware status").set_defaults(func=cmd_status)
+    sub.add_parser("teardown", help="Remove ephemeral bionic runtime (Pixel backends)").set_defaults(func=cmd_teardown)
+    sub.add_parser("status", help="Show detected GNSS backend, driver, firmware/config, and readiness status").set_defaults(func=cmd_status)
 
-    p_start = sub.add_parser("start", help="Load GNSS modules (or launch SLSI gnssd with --exec-gnssd)")
+    p_start = sub.add_parser("start", help="Load GNSS modules / start MPSS (or launch SLSI gnssd with --exec-gnssd)")
     p_start.add_argument(
         "--exec-gnssd",
         action="store_true",
@@ -1964,13 +3225,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("stop", help="Stop any managed background GNSS daemon").set_defaults(func=cmd_stop)
 
-    p_nmea = sub.add_parser("nmea", help="Stream live NMEA 0183 sentences (BCM47765)")
+    p_nmea = sub.add_parser("nmea", help="Stream live NMEA 0183 sentences (BCM47765 & QMI LOC)")
     p_nmea.add_argument("--duration", type=float, default=10.0, help="Seconds to stream (0 = infinite)")
     p_nmea.add_argument("--count", type=int, default=0, help="Stop after N sentences (0 = infinite)")
     p_nmea.add_argument("--raw", action="store_true", help="Print raw NMEA sentences even if --json is set")
     p_nmea.set_defaults(func=cmd_nmea)
 
-    p_fix = sub.add_parser("fix", help="Acquire GNSS position fix or report live RF/AGC telemetry (BCM47765)")
+    p_fix = sub.add_parser("fix", help="Acquire GNSS position fix or report live RF/satellite telemetry (BCM47765 & QMI LOC)")
     p_fix.add_argument("--timeout", type=float, default=15.0, help="Max seconds to wait for fix (default: 15)")
     p_fix.set_defaults(func=cmd_fix)
     return p

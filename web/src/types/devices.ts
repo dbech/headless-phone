@@ -42,6 +42,7 @@ export interface DeviceProfile {
   preferDefaultSlot: boolean;
   supportsChargeLimit: boolean;
   supportsFrigate: boolean;
+  supportsKismet: boolean;
   usbVendorId: string;
   usbProductId: string;
   fastbootInterfaceLabel: string;

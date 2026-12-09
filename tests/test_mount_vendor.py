@@ -1213,6 +1213,140 @@ class TestHeadlessMountVendorLifecycle(unittest.TestCase):
         self.assertIn("After=sys-kernel-config.mount mount-vendor.service", text)
         self.assertLess(text.index("After=sys-kernel-config.mount mount-vendor.service"), text.index("[Service]"))
 
+    def test_stage_qcom_firmware_squashes_ipa_fws_and_mirrors_tqftpserv_tree(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            vendor_mnt = root / "vendor"
+            (vendor_mnt / "firmware").mkdir(parents=True)
+
+            modem_a = root / "modem_a"
+            modem_b = root / "modem_b"
+            (modem_a / "image" / "modem_pr" / "mcfg").mkdir(parents=True)
+            (modem_a / "image" / "nvconfig").mkdir(parents=True)
+            (modem_a / "image" / "waipio").mkdir(parents=True)
+            (modem_a / "image" / "modem_pr" / "mcfg" / "mcfg_sw.mbn").write_bytes(b"MCFG-A")
+            (modem_a / "image" / "Data.msc").write_bytes(b"DATA-A")
+            (modem_a / "image" / "modemr.jsn").write_text('{"sr_domain":{"domain":"modem"}}', encoding="utf-8")
+
+            # Slot B has an escaping symlink for nvconfig (must be rejected) and no Data.msc
+            outside_dir = root / "outside_dir"
+            outside_dir.mkdir()
+            (modem_b / "image" / "modem_pr").mkdir(parents=True)
+            (modem_b / "image" / "nvconfig").symlink_to(outside_dir)
+            (modem_b / "image" / "modemr.jsn").write_text('{"sr_domain":{"domain":"modem_b"}}', encoding="utf-8")
+
+            def _write_elf(d: pathlib.Path, name: str, tag: bytes) -> None:
+                hdr = bytearray(84)
+                hdr[0:4] = b"\x7fELF"
+                hdr[4] = 1
+                struct.pack_into("<I", hdr, 28, 52)
+                struct.pack_into("<HH", hdr, 42, 32, 1)
+                struct.pack_into("<8I", hdr, 52, 0, 0, 0, 0, len(hdr), len(hdr), 0, 0)
+                hdr[80:84] = tag
+                (d / f"{name}.mdt").write_bytes(bytes(hdr))
+                (d / f"{name}.b00").write_bytes(bytes(hdr))
+
+            _write_elf(modem_a / "image", "ipa_fws", b"IPAA")
+            _write_elf(modem_b / "image", "ipa_fws", b"IPAB")
+
+            updates = root / "updates"
+            fw_root = root / "fw"
+            fw_root.mkdir()
+
+            with mock.patch.object(hmv, "_mount_readonly_part", side_effect=lambda p, *_: modem_a if p == "modem" else None):
+                hmv.stage_qcom_firmware(
+                    subdir="qcom/sm8450/Sony/nagara",
+                    vendor_mount=vendor_mnt,
+                    boot_device="1d84000.ufshc",
+                    preferred_suffix="_a",
+                    updates_root=updates,
+                    mount_base=root / "mnt",
+                    firmware_root=fw_root,
+                )
+
+            nagara_upd = updates / "qcom/sm8450/Sony/nagara"
+            nagara_fw = fw_root / "qcom/sm8450/Sony/nagara"
+            self.assertEqual((nagara_upd / "ipa_fws.mbn").read_bytes()[80:84], b"IPAA")
+            self.assertTrue((nagara_fw / "modemr.jsn").is_symlink())
+            self.assertEqual((nagara_fw / "modemr.jsn").read_text(encoding="utf-8"), '{"sr_domain":{"domain":"modem"}}')
+            self.assertTrue((nagara_fw / "modem_pr").is_symlink())
+            self.assertEqual((nagara_fw / "modem_pr" / "mcfg" / "mcfg_sw.mbn").read_bytes(), b"MCFG-A")
+            self.assertTrue((nagara_fw / "nvconfig").is_symlink())
+            self.assertTrue((nagara_fw / "waipio").is_symlink())
+            self.assertTrue((nagara_fw / "Data.msc").is_symlink())
+
+            # Switch to slot B -> ipa_fws.mbn updates, escaping nvconfig symlink & absent Data.msc/waipio cleaned up
+            with mock.patch.object(hmv, "_mount_readonly_part", side_effect=lambda p, *_: modem_b if p == "modem" else None):
+                hmv.stage_qcom_firmware(
+                    subdir="qcom/sm8450/Sony/nagara",
+                    vendor_mount=vendor_mnt,
+                    boot_device="1d84000.ufshc",
+                    preferred_suffix="_b",
+                    updates_root=updates,
+                    mount_base=root / "mnt",
+                    firmware_root=fw_root,
+                )
+
+            self.assertEqual((nagara_upd / "ipa_fws.mbn").read_bytes()[80:84], b"IPAB")
+            self.assertTrue((nagara_fw / "modem_pr").is_symlink())
+            self.assertFalse((nagara_fw / "nvconfig").exists() or (nagara_fw / "nvconfig").is_symlink())
+            self.assertFalse((nagara_fw / "waipio").exists() or (nagara_fw / "waipio").is_symlink())
+            self.assertFalse((nagara_fw / "Data.msc").exists() or (nagara_fw / "Data.msc").is_symlink())
+
+            # Package-owned regular files and package-internal symlinks under /lib/firmware/<subdir>/
+            # MUST be preserved (never unlinked/replaced), while mount-vendor-owned mirrors ARE cleaned up
+            # even when a subsequent boot fails to mount the active modem partition (modem_mnt=None).
+            pkg_file = nagara_fw / "adspr.jsn"
+            pkg_file.write_text('{"pkg":"debian"}', encoding="utf-8")
+            pkg_target = fw_root / "qcom" / "pkg-shared.jsn"
+            pkg_target.parent.mkdir(parents=True, exist_ok=True)
+            pkg_target.write_text('{"pkg":"symlink"}', encoding="utf-8")
+            pkg_link = nagara_fw / "slpir.jsn"
+            pkg_link.symlink_to(pkg_target)
+            (modem_a / "image" / "adspr.jsn").write_text('{"modem":"A"}', encoding="utf-8")
+            (modem_a / "image" / "slpir.jsn").write_text('{"modem":"A"}', encoding="utf-8")
+
+            with mock.patch.object(hmv, "_mount_readonly_part", side_effect=lambda p, *_: modem_a if p == "modem" else None):
+                hmv.stage_qcom_firmware(
+                    subdir="qcom/sm8450/Sony/nagara",
+                    vendor_mount=vendor_mnt,
+                    boot_device="1d84000.ufshc",
+                    preferred_suffix="_a",
+                    updates_root=updates,
+                    mount_base=root / "mnt",
+                    firmware_root=fw_root,
+                )
+            self.assertFalse(pkg_file.is_symlink())
+            self.assertEqual(pkg_file.read_text(encoding="utf-8"), '{"pkg":"debian"}')
+            self.assertEqual(pkg_link.readlink(), pkg_target)
+            self.assertTrue((nagara_fw / "modemr.jsn").is_symlink())
+            self.assertTrue((nagara_fw / "modem_pr").is_symlink())
+            self.assertTrue((nagara_upd / ".headless-fw-mirror.json").is_file())
+
+            # Simulate a Debian package upgrade replacing a previously mount-vendor-mirrored file
+            # (modemr.jsn) with a RELATIVE symlink to another packaged firmware file. On a subsequent
+            # boot where active modem mount fails (returns None), mount-vendor MUST preserve that
+            # package-replaced relative symlink while still cleaning up its own untouched mirrors!
+            (nagara_fw / "modemr.jsn").unlink()
+            (nagara_fw / "modemr.jsn").symlink_to(pathlib.Path("../pkg-relative-modemr.jsn"))
+
+            with mock.patch.object(hmv, "_mount_readonly_part", return_value=None):
+                hmv.stage_qcom_firmware(
+                    subdir="qcom/sm8450/Sony/nagara",
+                    vendor_mount=vendor_mnt,
+                    boot_device="1d84000.ufshc",
+                    preferred_suffix="_a",
+                    updates_root=updates,
+                    mount_base=root / "mnt",
+                    firmware_root=fw_root,
+                )
+            self.assertTrue((nagara_fw / "modemr.jsn").is_symlink())
+            self.assertEqual((nagara_fw / "modemr.jsn").readlink(), pathlib.Path("../pkg-relative-modemr.jsn"))
+            self.assertFalse((nagara_fw / "modem_pr").exists() or (nagara_fw / "modem_pr").is_symlink())
+            self.assertFalse((nagara_fw / "Data.msc").exists() or (nagara_fw / "Data.msc").is_symlink())
+            self.assertEqual(pkg_file.read_text(encoding="utf-8"), '{"pkg":"debian"}')
+            self.assertEqual(pkg_link.readlink(), pkg_target)
+
 
 if __name__ == "__main__":
     unittest.main()

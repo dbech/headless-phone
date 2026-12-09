@@ -726,10 +726,26 @@ def _collect_generic_status(root: pathlib.Path, dev_info: dict[str, str]) -> dic
 
     if rproc_nodes or fastrpc_nodes:
         rp_entries: list[tuple[str, str]] = []
+        mpss_rp: pathlib.Path | None = None
         for rp in rproc_nodes:
             rname = _read_text(rp / "name") or rp.name
             rstate = _read_text(rp / "state") or "unknown"
             rp_entries.append((rname, rstate))
+            if mpss_rp is None:
+                rfw = (_read_text(rp / "firmware") or "").lower()
+                rcompat = ""
+                cpath = rp / "device" / "of_node" / "compatible"
+                try:
+                    if cpath.is_file():
+                        rcompat = cpath.read_bytes().decode("ascii", errors="ignore").lower()
+                except OSError:
+                    pass
+                if any(
+                    tok in field
+                    for tok in ("mpss", "modem")
+                    for field in (rname.lower(), rfw, rcompat)
+                ):
+                    mpss_rp = rp
         rp_ready = any(state == "running" for _, state in rp_entries) or bool(fastrpc_nodes)
         rp_parts = [f"{rname}={rstate}" for rname, rstate in rp_entries]
         if fastrpc_nodes:
@@ -738,6 +754,45 @@ def _collect_generic_status(root: pathlib.Path, dev_info: dict[str, str]) -> dic
             "ready": rp_ready,
             "detail": ", ".join(rp_parts),
         }
+
+        if mpss_rp is not None:
+            mpss_state = _read_text(mpss_rp / "state") or "unknown"
+            mpss_fw = _read_text(mpss_rp / "firmware") or ""
+            fw_rel = pathlib.PurePosixPath(mpss_fw) if mpss_fw else None
+            fw_present = False
+            if fw_rel is not None and not fw_rel.is_absolute() and ".." not in fw_rel.parts and fw_rel.parts:
+                fw_present = any(
+                    cand.is_file()
+                    for cand in (
+                        root / "lib" / "firmware" / "updates" / fw_rel,
+                        root / "lib" / "firmware" / fw_rel,
+                        root / "usr" / "lib" / "firmware" / "updates" / fw_rel,
+                        root / "usr" / "lib" / "firmware" / fw_rel,
+                    )
+                )
+            ipa_drv = sysfs / "bus" / "platform" / "drivers" / "ipa"
+            ipa_bound = False
+            if ipa_drv.is_dir():
+                try:
+                    ipa_bound = any(
+                        e.name not in ("bind", "unbind", "uevent", "module") and (e.is_dir() or e.is_symlink())
+                        for e in ipa_drv.iterdir()
+                    )
+                except OSError:
+                    ipa_bound = False
+            gnss_ready = bool(mpss_state == "running" or (fw_present and ipa_bound))
+            if mpss_state == "running":
+                gnss_detail = f"Qualcomm MPSS QMI LOC ({mpss_rp.name} running, gnss-ctl)"
+            elif fw_present and ipa_bound:
+                gnss_detail = f"Qualcomm MPSS QMI LOC ({mpss_rp.name} {mpss_state}, ipa bound, on-demand via gnss-ctl)"
+            elif not fw_present:
+                gnss_detail = f"Qualcomm MPSS QMI LOC ({mpss_rp.name} {mpss_state}, missing {mpss_fw or 'modem.mbn'})"
+            else:
+                gnss_detail = f"Qualcomm MPSS QMI LOC ({mpss_rp.name} {mpss_state}, ipa driver unbound)"
+            subsystems["gnss"] = {
+                "ready": gnss_ready,
+                "detail": gnss_detail,
+            }
 
     if wls_psy is not None:
         wls_online = _read_text(wls_psy / "online") == "1"

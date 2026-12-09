@@ -1,0 +1,32 @@
+From: headless-phone <headless-phone@local>
+Date: Wed, 9 Dec 2026 13:35:00 +0000
+Subject: [PATCH 15/16] arm64: dts: qcom: sm8450-sony-xperia-nagara: enable IPA
+
+Enable &ipa pointing to qcom/sm8450/Sony/nagara/ipa_fws.mbn (squashed at
+runtime from read-only modem_<slot> ipa_fws.mdt + .bNN into ipa_fw_mem
+0x8b900000..0x8b910000) so the AP IPA driver completes the QMI/SMP2P
+handshake with MPSS (remoteproc3) required for QMI LOC GNSS and modem
+services.
+---
+ arch/arm64/boot/dts/qcom/sm8450-sony-xperia-nagara.dtsi | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm8450-sony-xperia-nagara.dtsi b/arch/arm64/boot/dts/qcom/sm8450-sony-xperia-nagara.dtsi
+index 73ad0b35c..8b64e89a2 100644
+--- a/arch/arm64/boot/dts/qcom/sm8450-sony-xperia-nagara.dtsi
++++ b/arch/arm64/boot/dts/qcom/sm8450-sony-xperia-nagara.dtsi
+@@ -759,6 +759,12 @@ &i2c4 {
+ 	};
+ };
+ 
++&ipa {
++	firmware-name = "qcom/sm8450/Sony/nagara/ipa_fws.mbn";
++
++	status = "okay";
++};
++
+ &i2c15 {
+ 	clock-frequency = <400000>;
+ 	status = "okay";
+-- 
+2.43.0

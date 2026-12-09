@@ -2142,6 +2142,7 @@ describe("5-partition Header v4 (rango) & dynamic partition support", () => {
     preferDefaultSlot: false,
     supportsChargeLimit: true,
     supportsFrigate: false,
+    supportsKismet: true,
     usbVendorId: "18d1",
     usbProductId: "4ee0",
     fastbootInterfaceLabel: "Android Bootloader Interface",

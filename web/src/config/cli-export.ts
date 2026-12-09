@@ -10,6 +10,7 @@ import {
   type DeviceProfile,
 } from "../types/devices";
 import {
+  buildKismetSetupArgs,
   DEFAULT_CHARGE_START,
   DEFAULT_CHARGE_STOP,
   FACTORY_USER,
@@ -29,12 +30,32 @@ function formatShellPathArg(raw: string | null | undefined, fallback: string): s
 export interface CliExportDeviceOptions {
   device?: Pick<DeviceProfile, "soc" | "cameras"> & {
     supportsFrigate?: boolean;
+    supportsKismet?: boolean;
     supportsChargeLimit?: boolean;
   };
 }
 
 function yamlScalar(val: string): string {
   return JSON.stringify(val);
+}
+
+/**
+ * Build a self-contained, SHA-256-verified post-boot shell command for the phone that downloads
+ * the pinned headless-phone archive and runs examples/kismet/setup.sh with the selected options.
+ */
+export function buildKismetPostBootCommand(cfg: Pick<HeadlessConfig, "username" | "kismet">): string {
+  const ref = cfg.kismet.pinnedRef.trim();
+  const sha = cfg.kismet.pinnedArchiveSha256.trim().toLowerCase();
+  const args = buildKismetSetupArgs(cfg).join(" ");
+  return (
+    `(set -euo pipefail; ` +
+    `TMP_DIR="$(mktemp -d /tmp/headless-kismet-src-XXXXXX)"; ` +
+    `trap 'rm -rf "$TMP_DIR"' EXIT; ` +
+    `curl -fsSL "https://github.com/dbech/headless-phone/archive/${ref}.tar.gz" -o "$TMP_DIR/repo.tar.gz"; ` +
+    `printf '%s  %s\\n' '${sha}' "$TMP_DIR/repo.tar.gz" | sha256sum -c -; ` +
+    `tar -xzf "$TMP_DIR/repo.tar.gz" -C "$TMP_DIR" --strip-components=1; ` +
+    `sudo bash "$TMP_DIR/examples/kismet/setup.sh" ${args})`
+  );
 }
 
 /**
@@ -79,6 +100,16 @@ export function getNodeYamlUnsupportedSettings(
       );
     }
   }
+  if (cfg.kismet.enabled) {
+    const dev = options?.device;
+    if (dev && dev.supportsKismet === false) {
+      gaps.push("Kismet RF Observer preset is unavailable on this device (omitted from node.yaml)");
+    } else {
+      gaps.push(
+        "Optional Kismet RF Observer & WIDS first-boot bootstrap timer (inject exported meta-data/user-data/network-config directly into rootfs without --config node.yaml, or run the SHA-256-verified post-boot command below on the phone after boot)"
+      );
+    }
+  }
   return gaps;
 }
 
@@ -93,6 +124,7 @@ export function buildFlashPyNodeYaml(
     supportsChargeLimit?: boolean;
     device?: Pick<DeviceProfile, "soc" | "cameras"> & {
       supportsFrigate?: boolean;
+      supportsKismet?: boolean;
       supportsChargeLimit?: boolean;
     };
   }
@@ -104,6 +136,7 @@ export function buildFlashPyNodeYaml(
     allowedCameraIds: dev?.cameras.map((c) => c.id),
     frigateSupported: dev ? supportsFrigatePreset(dev) : undefined,
     frigateInternalCameraSupported: dev ? supportsFrigateInternalCamera(dev) : undefined,
+    kismetSupported: dev?.supportsKismet,
   });
   const gaps = getNodeYamlUnsupportedSettings(cfg, { device: dev });
   const lines: string[] = [
@@ -202,8 +235,9 @@ export function buildFlashPyCliCommands(params: {
   avbHashFooter?: boolean;
   sourceMode?: "release" | "local";
   local?: LocalCliImageSelection;
+  kismetPostBootCommand?: string | null;
 }): string {
-  const { device, slot, customize, includeUserdata } = params;
+  const { device, slot, customize, includeUserdata, kismetPostBootCommand } = params;
   const isLocal = params.sourceMode === "local";
   const local = params.local;
   const effectiveVbmetaMode: VbmetaMode =
@@ -358,6 +392,18 @@ export function buildFlashPyCliCommands(params: {
     "  --reboot \\",
     "  --dry-run"
   );
+
+  if (includeUserdata && customize && kismetPostBootCommand) {
+    stepNum += 1;
+    cmds.push(
+      "",
+      `# ${stepNum}. Kismet first-boot timer is not expressed in node.yaml. Choose ONE of:`,
+      "#    (a) Flash with --config node.yaml above, then run this SHA-256-verified command on the phone after boot:",
+      `#        ${kismetPostBootCommand}`,
+      `#    (b) Or inject the exported meta-data/user-data/network-config seed files into rootfs-${device}.ext4`,
+      "#        (/var/lib/cloud/seed/nocloud/) and OMIT '--config node.yaml' from tools/flash.py so it is not overwritten."
+    );
+  }
 
   return cmds.join("\n");
 }
