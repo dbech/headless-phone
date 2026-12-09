@@ -2272,6 +2272,11 @@ class TestKismetSetupScript(unittest.TestCase):
             self.assertIn("ERROR:", res.stderr)
             self.assertIn("kis_log_packets", res.stderr)
 
+        # Retained-config reruns (without --force-config) preserve existing kismet-ap and kismet-wifi-scan units
+        self.assertIn('if [[ -f "${SITE_CONF}" && "${FORCE_CONFIG}" != "1" ]]; then', setup_text)
+        self.assertIn('elif [[ "${RETAIN_EXISTING_CONFIG}" == "1" && -f /etc/systemd/system/kismet-ap.service ]]; then', setup_text)
+        self.assertIn('elif [[ "${RETAIN_EXISTING_CONFIG}" == "1" && -f /etc/systemd/system/kismet-wifi-scan.service ]]; then', setup_text)
+
 
 if __name__ == "__main__":
     unittest.main()

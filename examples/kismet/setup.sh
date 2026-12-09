@@ -546,6 +546,14 @@ DETECT_JSON="$(python3 "${INSTALL_LIB}/kismet_config.py" detect --json)"
 python3 "${INSTALL_LIB}/kismet_config.py" detect
 DEVICE_CODENAME="$(python3 -c 'import json, sys; print(json.load(sys.stdin)["device"]["codename"])' <<< "${DETECT_JSON}")"
 
+# When an existing site config is being retained (no --force-config), preserve any
+# previously configured auxiliary services (hotspot AP, internal Wi-Fi scanner)
+# unless the caller explicitly reconfigures them or passes --force-config.
+RETAIN_EXISTING_CONFIG="0"
+if [[ -f "${SITE_CONF}" && "${FORCE_CONFIG}" != "1" ]]; then
+  RETAIN_EXISTING_CONFIG="1"
+fi
+
 # Configure self-contained WPA2 hotspot AP if requested.
 HOTSPOT_CREDS="${DAEMON_CRED_DIR}/hotspot.creds"
 if [[ "${AP_MODE}" == "1" ]]; then
@@ -619,6 +627,8 @@ RestartSec=3
 [Install]
 WantedBy=multi-user.target
 EOF
+elif [[ "${RETAIN_EXISTING_CONFIG}" == "1" && -f /etc/systemd/system/kismet-ap.service ]]; then
+  echo "=== Preserving existing kismet-ap.service (pass --force-config to remove or --ap-mode to reconfigure) ==="
 else
   systemctl disable --now kismet-ap.service 2>/dev/null || true
   rm -f /etc/systemd/system/kismet-ap.service
@@ -865,7 +875,7 @@ fi
 SCAN_TOKEN_FILE="${DAEMON_CRED_DIR}/scanreport.key"
 if [[ "${WIFI_SCAN}" == "1" ]]; then
   AP_IGNORE_ARG=""
-  if [[ "${AP_MODE}" == "1" ]]; then
+  if [[ "${AP_MODE}" == "1" || ( "${RETAIN_EXISTING_CONFIG}" == "1" && -f /etc/systemd/system/kismet-ap.service ) ]]; then
     AP_IGNORE_ARG=" --ap-iface ${AP_IFACE}"
   fi
   NMEA_TCP_ARG=""
@@ -893,6 +903,8 @@ RestartSec=5
 [Install]
 WantedBy=multi-user.target
 EOF
+elif [[ "${RETAIN_EXISTING_CONFIG}" == "1" && -f /etc/systemd/system/kismet-wifi-scan.service ]]; then
+  echo "=== Preserving existing kismet-wifi-scan.service (pass --force-config to remove or --wifi-scan to reconfigure) ==="
 else
   systemctl disable --now kismet-wifi-scan.service 2>/dev/null || true
   rm -f /etc/systemd/system/kismet-wifi-scan.service
@@ -1036,6 +1048,10 @@ systemctl enable kismet.service
 if [[ "${WIFI_SCAN}" == "1" ]]; then
   systemctl enable kismet-wifi-scan.service
   systemctl restart kismet-wifi-scan.service
+elif [[ "${RETAIN_EXISTING_CONFIG}" == "1" && -f /etc/systemd/system/kismet-wifi-scan.service ]]; then
+  if systemctl is-active --quiet kismet-wifi-scan.service 2>/dev/null || systemctl is-enabled --quiet kismet-wifi-scan.service 2>/dev/null; then
+    systemctl restart kismet-wifi-scan.service
+  fi
 fi
 if [[ "${ENABLE_COMPANION}" == "1" ]]; then
   systemctl enable kismet-companion.service
