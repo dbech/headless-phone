@@ -80,6 +80,7 @@ AP_PASSPHRASE=""
 AP_CHANNEL="6"
 AP_COUNTRY="US"
 AP_IFACE="ap0"
+AP_IFACE_EXPLICIT="0"
 AP_BASE_IFACE="wlan0"
 AP_IP="10.42.0.1"
 WIFI_SCAN="0"
@@ -154,6 +155,7 @@ while [[ $# -gt 0 ]]; do
     --ap-iface)
       [[ $# -ge 2 ]] || { echo "ERROR: $1 requires a value" >&2; exit 2; }
       AP_IFACE="$2"
+      AP_IFACE_EXPLICIT="1"
       shift 2
       ;;
     --ap-base-iface)
@@ -556,6 +558,7 @@ fi
 
 # Configure self-contained WPA2 hotspot AP if requested.
 HOTSPOT_CREDS="${DAEMON_CRED_DIR}/hotspot.creds"
+PRESERVED_EXISTING_AP="0"
 if [[ "${AP_MODE}" == "1" ]]; then
   if [[ -z "${AP_SSID}" ]]; then
     AP_SSID="headless-kismet-${DEVICE_CODENAME}"
@@ -628,6 +631,7 @@ RestartSec=3
 WantedBy=multi-user.target
 EOF
 elif [[ "${RETAIN_EXISTING_CONFIG}" == "1" && -f /etc/systemd/system/kismet-ap.service ]]; then
+  PRESERVED_EXISTING_AP="1"
   echo "=== Preserving existing kismet-ap.service (pass --force-config to remove or --ap-mode to reconfigure) ==="
 else
   systemctl disable --now kismet-ap.service 2>/dev/null || true
@@ -873,10 +877,40 @@ fi
 
 # Configure internal Wi-Fi AP scanning bridge if requested.
 SCAN_TOKEN_FILE="${DAEMON_CRED_DIR}/scanreport.key"
+PRESERVED_EXISTING_WIFI_SCAN="0"
 if [[ "${WIFI_SCAN}" == "1" ]]; then
   AP_IGNORE_ARG=""
-  if [[ "${AP_MODE}" == "1" || ( "${RETAIN_EXISTING_CONFIG}" == "1" && -f /etc/systemd/system/kismet-ap.service ) ]]; then
+  if [[ "${AP_MODE}" == "1" ]]; then
     AP_IGNORE_ARG=" --ap-iface ${AP_IFACE}"
+  elif [[ "${PRESERVED_EXISTING_AP}" == "1" ]]; then
+    RETAINED_AP_IFACE=""
+    if [[ "${AP_IFACE_EXPLICIT}" == "1" ]]; then
+      RETAINED_AP_IFACE="${AP_IFACE}"
+    else
+      if [[ -f /etc/systemd/system/kismet-ap.service && ! -L /etc/systemd/system/kismet-ap.service ]]; then
+        RETAINED_AP_IFACE="$(awk '
+          /^ExecStopPost=.*ap-hotspot\.sh[[:space:]]+stop[[:space:]]+/ {
+            sub(/^.*ap-hotspot\.sh[[:space:]]+stop[[:space:]]+/, "");
+            sub(/[[:space:]].*$/, "");
+            print;
+            exit;
+          }
+          /^ExecStart=.*ap-hotspot\.sh[[:space:]]+start[[:space:]]+/ {
+            sub(/^.*ap-hotspot\.sh[[:space:]]+start[[:space:]]+[^[:space:]]+[[:space:]]+/, "");
+            sub(/[[:space:]].*$/, "");
+            print;
+            exit;
+          }
+        ' /etc/systemd/system/kismet-ap.service || true)"
+      fi
+      if [[ ! "${RETAINED_AP_IFACE}" =~ ^[a-zA-Z0-9._-]{1,15}$ && -f "${HOTSPOT_CREDS}" && ! -L "${HOTSPOT_CREDS}" ]]; then
+        RETAINED_AP_IFACE="$(awk '/^ap_iface=/{sub(/^ap_iface=/, ""); print; exit}' "${HOTSPOT_CREDS}" || true)"
+      fi
+      if [[ ! "${RETAINED_AP_IFACE}" =~ ^[a-zA-Z0-9._-]{1,15}$ ]]; then
+        RETAINED_AP_IFACE="${AP_IFACE}"
+      fi
+    fi
+    AP_IGNORE_ARG=" --ap-iface ${RETAINED_AP_IFACE}"
   fi
   NMEA_TCP_ARG=""
   WIFI_SCAN_AFTER="kismet.service kismet-ap.service mount-vendor.service"
@@ -888,7 +922,6 @@ if [[ "${WIFI_SCAN}" == "1" ]]; then
 [Unit]
 Description=Kismet Internal Wi-Fi AP Scanner Bridge (${SCAN_IFACE} -> Scanning Mode API)
 After=${WIFI_SCAN_AFTER}
-Wants=kismet.service
 
 [Service]
 Type=simple
@@ -904,7 +937,91 @@ RestartSec=5
 WantedBy=multi-user.target
 EOF
 elif [[ "${RETAIN_EXISTING_CONFIG}" == "1" && -f /etc/systemd/system/kismet-wifi-scan.service ]]; then
+  PRESERVED_EXISTING_WIFI_SCAN="1"
   echo "=== Preserving existing kismet-wifi-scan.service (pass --force-config to remove or --wifi-scan to reconfigure) ==="
+  # Migrate legacy Wants=kismet.service off retained scanner units so a failed bind rollback
+  # cannot have kismet-wifi-scan.service pull an unverified kismet.service back up on reboot.
+  if [[ ! -L /etc/systemd/system/kismet-wifi-scan.service ]]; then
+    TMP_WIFI_SCAN_UNIT="$(mktemp /etc/systemd/system/.kismet-wifi-scan.service.XXXXXX)"
+    trap 'rm -f "${TMP_WIFI_SCAN_UNIT}"' EXIT
+    MIG_RC=0
+    python3 - /etc/systemd/system/kismet-wifi-scan.service "${TMP_WIFI_SCAN_UNIT}" <<'PYEOF' || MIG_RC=$?
+import pathlib, re, sys
+
+def has_unescaped_trailing_backslash(text: str) -> bool:
+    return ((len(text) - len(text.rstrip("\\"))) % 2) == 1
+
+src, dst = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+raw_text = src.read_text(encoding="utf-8", errors="replace")
+has_bom = raw_text.startswith("\ufeff")
+if has_bom:
+    raw_text = raw_text[1:]
+raw_lines = raw_text.splitlines(keepends=True)
+out: list[str] = []
+changed = False
+in_unit_section = False
+i = 0
+n = len(raw_lines)
+while i < n:
+    line = raw_lines[i]
+    stripped = line.lstrip(" \t")
+    if stripped.startswith(("#", ";")) or not stripped.strip():
+        out.append(line)
+        i += 1
+        continue
+    if stripped.startswith("[") and stripped.rstrip().endswith("]"):
+        in_unit_section = stripped.strip() == "[Unit]"
+        out.append(line)
+        i += 1
+        continue
+    chunk = [line]
+    parts = [line.rstrip("\r\n")]
+    comments: list[str] = []
+    while has_unescaped_trailing_backslash(parts[-1]):
+        parts[-1] = parts[-1][:-1]
+        i += 1
+        while i < n:
+            nxt = raw_lines[i]
+            chunk.append(nxt)
+            if nxt.lstrip(" \t").startswith(("#", ";")):
+                comments.append(nxt)
+                i += 1
+                continue
+            parts.append(nxt.rstrip("\r\n"))
+            break
+        else:
+            break
+    logical = " ".join(parts)
+    if in_unit_section:
+        m = re.match(r"^([ \t]*)Wants[ \t]*=(.*)$", logical)
+        if m:
+            tokens = m.group(2).split()
+            if "kismet.service" in tokens:
+                changed = True
+                kept = [tok for tok in tokens if tok != "kismet.service"]
+                out.extend(comments)
+                if kept:
+                    out.append(f"{m.group(1)}Wants={' '.join(kept)}\n")
+                i += 1
+                continue
+    out.extend(chunk)
+    i += 1
+
+if changed:
+    dst.write_text(("\ufeff" if has_bom else "") + "".join(out), encoding="utf-8")
+    sys.exit(0)
+sys.exit(10)
+PYEOF
+    if [[ "${MIG_RC}" -eq 0 ]]; then
+      chmod 0644 "${TMP_WIFI_SCAN_UNIT}"
+      mv -f "${TMP_WIFI_SCAN_UNIT}" /etc/systemd/system/kismet-wifi-scan.service
+    elif [[ "${MIG_RC}" -eq 10 ]]; then
+      rm -f "${TMP_WIFI_SCAN_UNIT}"
+    else
+      exit "${MIG_RC}"
+    fi
+    trap - EXIT
+  fi
 else
   systemctl disable --now kismet-wifi-scan.service 2>/dev/null || true
   rm -f /etc/systemd/system/kismet-wifi-scan.service
@@ -945,10 +1062,19 @@ systemctl daemon-reload
 # Install rollback trap BEFORE starting any Kismet unit (including optional kismet-ap.service)
 # and defer enabling all Kismet services at boot until live listener bind verification
 # (exact_bind=True) and any requested scanreport token provisioning succeed.
+# Untouched retained hotspot/scanner units stay in their prior state if a rerun fails.
+CLEANUP_UNITS=(kismet-companion.service)
+if [[ "${PRESERVED_EXISTING_WIFI_SCAN}" != "1" ]]; then
+  CLEANUP_UNITS+=(kismet-wifi-scan.service)
+fi
+CLEANUP_UNITS+=(kismet-gnss.service kismet.service)
+if [[ "${PRESERVED_EXISTING_AP}" != "1" ]]; then
+  CLEANUP_UNITS+=(kismet-ap.service)
+fi
 KISMET_VERIFIED="0"
 cleanup_unverified_kismet() {
   if [[ "${KISMET_VERIFIED}" != "1" ]]; then
-    for u in kismet-companion.service kismet-wifi-scan.service kismet-gnss.service kismet.service kismet-ap.service; do
+    for u in "${CLEANUP_UNITS[@]}"; do
       systemctl stop "$u" 2>/dev/null || true
       systemctl disable "$u" 2>/dev/null || true
     done

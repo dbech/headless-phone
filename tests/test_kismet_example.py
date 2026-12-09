@@ -1913,10 +1913,7 @@ class TestKismetSetupScript(unittest.TestCase):
 
         self.assertIn("After=mount-vendor.service pd-mapper.service tqftpserv.service sony-qmi-compat.service", setup_text)
         self.assertNotIn("ExecStartPre=/usr/local/bin/gnss-ctl setup", setup_text)
-        self.assertIn(
-            "for u in kismet-companion.service kismet-wifi-scan.service kismet-gnss.service kismet.service kismet-ap.service; do",
-            setup_text,
-        )
+        self.assertIn('for u in "${CLEANUP_UNITS[@]}"; do', setup_text)
         self.assertLess(
             setup_text.index("trap cleanup_unverified_kismet EXIT"),
             setup_text.index("systemctl restart kismet-ap.service"),
@@ -2276,6 +2273,133 @@ class TestKismetSetupScript(unittest.TestCase):
         self.assertIn('if [[ -f "${SITE_CONF}" && "${FORCE_CONFIG}" != "1" ]]; then', setup_text)
         self.assertIn('elif [[ "${RETAIN_EXISTING_CONFIG}" == "1" && -f /etc/systemd/system/kismet-ap.service ]]; then', setup_text)
         self.assertIn('elif [[ "${RETAIN_EXISTING_CONFIG}" == "1" && -f /etc/systemd/system/kismet-wifi-scan.service ]]; then', setup_text)
+
+        # Verify rollback trap keeps retained kismet-ap and kismet-wifi-scan untouched while still cleaning up
+        # kismet/companion/gnss (and cleans up all 5 units on a fresh/non-preserved run).
+        cleanup_match = re.search(
+            r"CLEANUP_UNITS=\(.*?trap cleanup_unverified_kismet EXIT",
+            setup_text,
+            re.DOTALL,
+        )
+        assert cleanup_match is not None, "missing CLEANUP_UNITS rollback block in setup.sh"
+        cleanup_block = cleanup_match.group(0)
+        for preserved_ap, preserved_scan, want_units in (
+            ("0", "0", ["kismet-companion.service", "kismet-wifi-scan.service", "kismet-gnss.service", "kismet.service", "kismet-ap.service"]),
+            ("1", "1", ["kismet-companion.service", "kismet-gnss.service", "kismet.service"]),
+            ("1", "0", ["kismet-companion.service", "kismet-wifi-scan.service", "kismet-gnss.service", "kismet.service"]),
+        ):
+            trap_script = (
+                "set -euo pipefail\n"
+                'systemctl() { echo "$*"; }\n'
+                f'PRESERVED_EXISTING_AP="{preserved_ap}"\n'
+                f'PRESERVED_EXISTING_WIFI_SCAN="{preserved_scan}"\n'
+                + cleanup_block
+                + "\nexit 1\n"
+            )
+            trap_res = subprocess.run(["bash", "-c", trap_script], capture_output=True, text=True, check=False)
+            self.assertEqual(trap_res.returncode, 1)
+            lines = [ln.strip() for ln in trap_res.stdout.splitlines() if ln.strip()]
+            expected_lines = []
+            for unit in want_units:
+                expected_lines.append(f"stop {unit}")
+                expected_lines.append(f"disable {unit}")
+            self.assertEqual(lines, expected_lines, msg=f"ap={preserved_ap} scan={preserved_scan}")
+
+        # Verify retained hotspot custom --ap-iface extraction for --wifi-scan reruns
+        ap_extract_match = re.search(
+            r'AP_IGNORE_ARG=""\n.*?AP_IGNORE_ARG=" --ap-iface \$\{RETAINED_AP_IFACE\}"\n  fi',
+            setup_text,
+            re.DOTALL,
+        )
+        assert ap_extract_match is not None, "missing retained AP iface extraction block in setup.sh"
+        with tempfile.TemporaryDirectory() as td:
+            td_path = pathlib.Path(td)
+            fake_unit = td_path / "kismet-ap.service"
+            fake_unit.write_text(
+                "[Service]\n"
+                "ExecStart=/usr/local/lib/headless-kismet/ap-hotspot.sh start wlan0 customap7 02:11:22:33:44:55 10.42.0.1/24 /etc/headless-kismet/hostapd.conf /etc/headless-kismet/dnsmasq.conf\n"
+                "ExecStopPost=/usr/local/lib/headless-kismet/ap-hotspot.sh stop customap7\n",
+                encoding="utf-8",
+            )
+            fake_creds = td_path / "hotspot.creds"
+            fake_creds.write_text("ssid=test\nap_iface=credsap9\n", encoding="utf-8")
+            snippet = ap_extract_match.group(0).replace("/etc/systemd/system/kismet-ap.service", str(fake_unit))
+            # 1) Extracts from retained kismet-ap.service
+            res1 = subprocess.run(
+                [
+                    "bash", "-c",
+                    f'set -euo pipefail\nAP_MODE="0"\nPRESERVED_EXISTING_AP="1"\nAP_IFACE="ap0"\nAP_IFACE_EXPLICIT="0"\nHOTSPOT_CREDS="{fake_creds}"\n{snippet}\nprintf "%s" "${{AP_IGNORE_ARG}}"\n',
+                ],
+                capture_output=True, text=True, check=True,
+            )
+            self.assertEqual(res1.stdout, " --ap-iface customap7")
+            # 2) Falls back to hotspot.creds when unit lacks ap-hotspot.sh line
+            fake_unit.write_text("[Service]\nExecStart=/usr/local/bin/custom-ap\n", encoding="utf-8")
+            res2 = subprocess.run(
+                [
+                    "bash", "-c",
+                    f'set -euo pipefail\nAP_MODE="0"\nPRESERVED_EXISTING_AP="1"\nAP_IFACE="ap0"\nAP_IFACE_EXPLICIT="0"\nHOTSPOT_CREDS="{fake_creds}"\n{snippet}\nprintf "%s" "${{AP_IGNORE_ARG}}"\n',
+                ],
+                capture_output=True, text=True, check=True,
+            )
+            self.assertEqual(res2.stdout, " --ap-iface credsap9")
+            # 3) Explicit --ap-iface overrides retained detection
+            res3 = subprocess.run(
+                [
+                    "bash", "-c",
+                    f'set -euo pipefail\nAP_MODE="0"\nPRESERVED_EXISTING_AP="1"\nAP_IFACE="explicit1"\nAP_IFACE_EXPLICIT="1"\nHOTSPOT_CREDS="{fake_creds}"\n{snippet}\nprintf "%s" "${{AP_IGNORE_ARG}}"\n',
+                ],
+                capture_output=True, text=True, check=True,
+            )
+            self.assertEqual(res3.stdout, " --ap-iface explicit1")
+
+        # Verify legacy Wants=kismet.service migration on retained kismet-wifi-scan.service units
+        # (including whitespace before '=' and systemd backslash continuation lines).
+        migrate_match = re.search(
+            r'if \[\[ ! -L /etc/systemd/system/kismet-wifi-scan\.service \]\]; then.*?trap - EXIT\n  fi',
+            setup_text,
+            re.DOTALL,
+        )
+        assert migrate_match is not None, "missing retained kismet-wifi-scan Wants= migration block in setup.sh"
+        with tempfile.TemporaryDirectory() as td:
+            td_path = pathlib.Path(td)
+            unit = td_path / "kismet-wifi-scan.service"
+            unit.write_text(
+                "\ufeff[Unit]\n"
+                "Description=Local scanner \\\\\n"
+                "Wants=kismet.service\n"
+                "After=kismet.service kismet-ap.service\n"
+                "Wants = kismet.service\n"
+                "Wants = network-online.target \\\n"
+                "# comment inside continuation\n"
+                "  kismet.service \\\n"
+                "  mount-vendor.service\n"
+                "Wants=\\\n"
+                "  kismet.service\n"
+                "\n"
+                "[Service]\n"
+                "ExecStart=/usr/bin/python3 /usr/local/lib/headless-kismet/wifi-scan-bridge.py --iface wlan0\n",
+                encoding="utf-8",
+            )
+            mig_snippet = (
+                migrate_match.group(0)
+                .replace("/etc/systemd/system/kismet-wifi-scan.service", str(unit))
+                .replace("/etc/systemd/system/.kismet-wifi-scan.service.XXXXXX", str(td_path / ".kismet-wifi-scan.service.XXXXXX"))
+            )
+            subprocess.run(["bash", "-c", f"set -euo pipefail\n{mig_snippet}\n"], check=True)
+            migrated = unit.read_text(encoding="utf-8")
+            self.assertTrue(migrated.startswith("\ufeff[Unit]\n"))
+            self.assertIn("Description=Local scanner \\\\\n", migrated)
+            self.assertNotIn("Wants=kismet.service", migrated)
+            self.assertNotIn("Wants = kismet.service", migrated)
+            self.assertIn("Wants=network-online.target mount-vendor.service\n", migrated)
+            self.assertIn("# comment inside continuation\n", migrated)
+            self.assertIn("After=kismet.service kismet-ap.service\n", migrated)
+            self.assertIn("ExecStart=/usr/bin/python3 /usr/local/lib/headless-kismet/wifi-scan-bridge.py --iface wlan0\n", migrated)
+            # Re-running on an already-clean unit leaves it untouched and leaves no temp files behind
+            subprocess.run(["bash", "-c", f"set -euo pipefail\n{mig_snippet}\n"], check=True)
+            self.assertEqual(unit.read_text(encoding="utf-8"), migrated)
+            self.assertEqual([p.name for p in td_path.iterdir()], ["kismet-wifi-scan.service"])
 
 
 if __name__ == "__main__":

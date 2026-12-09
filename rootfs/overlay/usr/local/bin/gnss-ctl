@@ -3225,13 +3225,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("stop", help="Stop any managed background GNSS daemon").set_defaults(func=cmd_stop)
 
-    p_nmea = sub.add_parser("nmea", help="Stream live NMEA 0183 sentences (BCM47765 & QMI LOC)")
+    p_nmea = sub.add_parser("nmea", help="Stream live NMEA 0183 sentences (BCM47765, QMI LOC, & SLSI when CPIF is ONLINE)")
     p_nmea.add_argument("--duration", type=float, default=10.0, help="Seconds to stream (0 = infinite)")
     p_nmea.add_argument("--count", type=int, default=0, help="Stop after N sentences (0 = infinite)")
     p_nmea.add_argument("--raw", action="store_true", help="Print raw NMEA sentences even if --json is set")
     p_nmea.set_defaults(func=cmd_nmea)
 
-    p_fix = sub.add_parser("fix", help="Acquire GNSS position fix or report live RF/satellite telemetry (BCM47765 & QMI LOC)")
+    p_fix = sub.add_parser("fix", help="Acquire GNSS position fix or report live RF/satellite telemetry (BCM47765, QMI LOC, & SLSI when CPIF is ONLINE)")
     p_fix.add_argument("--timeout", type=float, default=15.0, help="Max seconds to wait for fix (default: 15)")
     p_fix.set_defaults(func=cmd_fix)
     return p
