@@ -522,6 +522,24 @@ def _safe_regular_source(root: pathlib.Path, path: pathlib.Path) -> pathlib.Path
         return None
 
 
+def _safe_dir_source(root: pathlib.Path, path: pathlib.Path) -> pathlib.Path | None:
+    """Return resolved path if it is a non-symlink directory strictly inside root, else None."""
+    try:
+        if path.is_symlink():
+            return None
+        root_resolved = root.resolve(strict=True)
+        resolved = path.resolve(strict=True)
+        if not resolved.is_relative_to(root_resolved):
+            print(f"[mount-vendor] WARN: firmware dir escapes verified root {root}: {path}", file=sys.stderr)
+            return None
+        st = os.lstat(resolved)
+        if not stat.S_ISDIR(st.st_mode):
+            return None
+        return resolved
+    except OSError:
+        return None
+
+
 def _atomic_write_bytes(dst: pathlib.Path, data: bytes, mode: int = 0o644) -> None:
     dst.parent.mkdir(parents=True, exist_ok=True)
     if dst.is_dir() and not dst.is_symlink():
@@ -845,6 +863,118 @@ def _mount_readonly_part(
     return None
 
 
+def _load_mirror_manifest(manifest_path: pathlib.Path) -> dict[str, str]:
+    """Read previously mirrored {basename: target_path} entries recorded by mount-vendor."""
+    if not manifest_path.is_file() or manifest_path.is_symlink():
+        return {}
+    try:
+        parsed = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(parsed, dict):
+        return {}
+    entries = parsed.get("links")
+    if not isinstance(entries, dict):
+        return {}
+    result: dict[str, str] = {}
+    for name, target in entries.items():
+        if (
+            isinstance(name, str)
+            and name
+            and "/" not in name
+            and name not in (".", "..")
+            and isinstance(target, str)
+            and target.startswith("/")
+        ):
+            result[name] = target
+    return result
+
+
+def _is_managed_mirror_target(
+    link_target: pathlib.Path,
+    *,
+    managed_roots: tuple[pathlib.Path, ...],
+    recorded_target: str | None,
+) -> bool:
+    """Return True iff an existing symlink in /lib/firmware is owned by mount-vendor.
+
+    mount-vendor only ever creates absolute symlinks pointing to its managed staging/mount
+    roots, so relative symlinks (commonly installed by Debian firmware packages) or symlinks
+    whose target no longer matches the recorded mirror target are never treated as owned.
+    """
+    if not link_target.is_absolute():
+        return False
+    if recorded_target is not None and str(link_target) == recorded_target:
+        return True
+    if any(link_target.is_relative_to(root) for root in managed_roots):
+        return True
+    return False
+
+
+def _cleanup_mirror_symlinks(
+    fw_subdir: pathlib.Path,
+    *,
+    owned_links: dict[str, str],
+    managed_roots: tuple[pathlib.Path, ...],
+) -> None:
+    """Remove only mount-vendor-owned symlinks in fw_subdir, preserving package-owned files."""
+    if not fw_subdir.is_dir() or fw_subdir.is_symlink():
+        return
+    for stale_link in list(fw_subdir.iterdir()):
+        if not stale_link.is_symlink():
+            continue
+        try:
+            link_target = stale_link.readlink()
+            if _is_managed_mirror_target(
+                link_target,
+                managed_roots=managed_roots,
+                recorded_target=owned_links.get(stale_link.name),
+            ):
+                stale_link.unlink()
+        except OSError as exc:
+            print(f"[mount-vendor] WARN: failed to remove stale firmware link {stale_link}: {exc}", file=sys.stderr)
+
+
+def _mirror_fw_symlink(
+    src: pathlib.Path,
+    dst: pathlib.Path,
+    *,
+    owned_links: dict[str, str],
+    managed_roots: tuple[pathlib.Path, ...],
+) -> bool:
+    """Create/update a mirror symlink in /lib/firmware without ever clobbering package-owned files."""
+    try:
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        if dst.is_symlink():
+            link_target = dst.readlink()
+            if link_target == src:
+                return True
+            if not _is_managed_mirror_target(
+                link_target,
+                managed_roots=managed_roots,
+                recorded_target=owned_links.get(dst.name),
+            ):
+                print(
+                    f"[mount-vendor] WARN: preserving existing firmware symlink {dst} -> {link_target}",
+                    file=sys.stderr,
+                )
+                return False
+            dst.unlink()
+            dst.symlink_to(src)
+            return True
+        if dst.exists():
+            print(
+                f"[mount-vendor] WARN: preserving existing package firmware entry {dst}",
+                file=sys.stderr,
+            )
+            return False
+        dst.symlink_to(src)
+        return True
+    except OSError as exc:
+        print(f"[mount-vendor] WARN: failed to mirror {dst} -> {src}: {exc}", file=sys.stderr)
+        return False
+
+
 def _symlink_fw(src: pathlib.Path, dst: pathlib.Path) -> None:
     try:
         dst.parent.mkdir(parents=True, exist_ok=True)
@@ -892,6 +1022,12 @@ def stage_qcom_firmware(
     # factory OTA (even one preserving file sizes and mtimes) always invalidates cached
     # .mbn/.jsn files and regenerates them from the installed firmware.
     stamp_path = target_dir / ".headless-stage-stamp.json"
+    mirror_manifest_path = target_dir / ".headless-fw-mirror.json"
+    prev_mirror_links = _load_mirror_manifest(mirror_manifest_path)
+    fw_subdir = firmware_root / subdir_clean
+    managed_roots: tuple[pathlib.Path, ...] = (
+        (target_dir, mount_base, modem_mnt) if modem_mnt is not None else (target_dir, mount_base)
+    )
     modem_entries: list[list[object]] = []
     modem_hash_ok = True
     if modem_mnt is not None:
@@ -901,7 +1037,10 @@ def stage_qcom_firmware(
                 cand = modem_img / name
                 if not (
                     name.endswith(".jsn")
-                    or any(name == f"{d}.mdt" or name.startswith(f"{d}.b") for d in ("adsp", "cdsp", "slpi", "modem"))
+                    or any(
+                        name == f"{d}.mdt" or name.startswith(f"{d}.b")
+                        for d in ("adsp", "cdsp", "slpi", "modem", "ipa_fws")
+                    )
                 ):
                     continue
                 resolved = _safe_regular_source(modem_mnt, cand)
@@ -920,7 +1059,7 @@ def stage_qcom_firmware(
         sort_keys=True,
     )
     cache_valid = False
-    if modem_hash_ok:
+    if modem_mnt is not None and modem_hash_ok:
         try:
             if stamp_path.is_file() and not stamp_path.is_symlink():
                 cache_valid = stamp_path.read_text(encoding="utf-8") == stamp_payload
@@ -929,6 +1068,13 @@ def stage_qcom_firmware(
 
     stamp_cleared = True
     if not cache_valid:
+        # Clean stale mirror symlinks under /lib/firmware/<subdir>/ even when modem_mnt is None
+        # (e.g., active-slot modem mount failed) so previous-slot symlinks never linger.
+        _cleanup_mirror_symlinks(
+            fw_subdir,
+            owned_links=prev_mirror_links,
+            managed_roots=managed_roots,
+        )
         # Invalidate any prior stamp BEFORE mutating or purging cached firmware files so a
         # partial staging failure (e.g. A -> B fail -> A) can never let the old stamp match
         # and reuse partially-staged files from another slot.
@@ -949,7 +1095,7 @@ def stage_qcom_firmware(
     if modem_mnt is not None and (cache_valid or stamp_cleared):
         modem_img = modem_mnt / "image"
         stage_ok = True
-        for dsp in ("adsp", "cdsp", "slpi", "modem"):
+        for dsp in ("adsp", "cdsp", "slpi", "modem", "ipa_fws"):
             mdt = modem_img / f"{dsp}.mdt"
             out_mbn = target_dir / f"{dsp}.mbn"
             if _safe_regular_source(modem_mnt, mdt) is None:
@@ -963,18 +1109,65 @@ def stage_qcom_firmware(
                 stage_ok = False
                 print(f"[mount-vendor] WARN: failed to squash {mdt}: {exc}", file=sys.stderr)
 
+        new_mirror_links: dict[str, str] = {}
         if modem_img.is_dir() and not modem_img.is_symlink():
             for jsn in sorted(modem_img.glob("*.jsn")):
                 if _safe_regular_source(modem_mnt, jsn) is None:
                     continue
                 dst_jsn = target_dir / jsn.name
                 try:
-                    if cache_valid and dst_jsn.is_file() and not dst_jsn.is_symlink():
-                        continue
-                    _atomic_copy_file(jsn, dst_jsn, mode=0o644)
+                    if not (cache_valid and dst_jsn.is_file() and not dst_jsn.is_symlink()):
+                        _atomic_copy_file(jsn, dst_jsn, mode=0o644)
+                    # Mirror *.jsn into /lib/firmware/<subdir>/ so pd-mapper discovers PD manifests
+                    # alongside remoteproc firmware-name paths (without clobbering package files).
+                    if _mirror_fw_symlink(
+                        dst_jsn,
+                        fw_subdir / jsn.name,
+                        owned_links=prev_mirror_links,
+                        managed_roots=managed_roots,
+                    ):
+                        new_mirror_links[jsn.name] = str(dst_jsn)
                 except OSError as exc:
                     stage_ok = False
                     print(f"[mount-vendor] WARN: failed to copy {jsn.name}: {exc}", file=sys.stderr)
+
+            # Expose read-only modem carrier config trees (modem_pr, nvconfig, waipio, Data.msc)
+            # under /lib/firmware/<subdir>/ so tqftpserv serves /readonly/firmware/image/* cleanly.
+            for tftp_dir in ("modem_pr", "nvconfig", "waipio"):
+                src_dir = _safe_dir_source(modem_mnt, modem_img / tftp_dir)
+                if src_dir is not None and _mirror_fw_symlink(
+                    src_dir,
+                    fw_subdir / tftp_dir,
+                    owned_links=prev_mirror_links,
+                    managed_roots=managed_roots,
+                ):
+                    new_mirror_links[tftp_dir] = str(src_dir)
+            data_msc = _safe_regular_source(modem_mnt, modem_img / "Data.msc")
+            if data_msc is not None and _mirror_fw_symlink(
+                data_msc,
+                fw_subdir / "Data.msc",
+                owned_links=prev_mirror_links,
+                managed_roots=managed_roots,
+            ):
+                new_mirror_links["Data.msc"] = str(data_msc)
+
+        if new_mirror_links:
+            try:
+                _atomic_write_bytes(
+                    mirror_manifest_path,
+                    json.dumps({"links": new_mirror_links}, sort_keys=True).encode("utf-8"),
+                    mode=0o644,
+                )
+            except OSError as exc:
+                print(
+                    f"[mount-vendor] WARN: failed to write mirror manifest {mirror_manifest_path}: {exc}",
+                    file=sys.stderr,
+                )
+        elif mirror_manifest_path.exists() or mirror_manifest_path.is_symlink():
+            try:
+                mirror_manifest_path.unlink()
+            except OSError:
+                pass
 
         if stage_ok and modem_hash_ok and not cache_valid:
             try:

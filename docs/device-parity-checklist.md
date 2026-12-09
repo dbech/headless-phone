@@ -66,12 +66,13 @@ Do **not** leave working kernel hardware buried behind raw `sysfs`, `amixer`, or
 
 | CLI | Standard Mainline Linux Backend to Support |
 |---|---|
-| `hw-status` | Ensure `_collect_generic_status` reports all working portable subsystems (`kvm`, `hwrng`, `wifi`, `ethernet`, `bluetooth`, `nfc`, `drm_gpu`, `v4l2_media`, `audio`, `usb_typec`, `battery`, `wireless_power`, `torch_leds`, `microsd`, `remoteproc_dsp`, `haptics`, `buttons`). |
+| `hw-status` | Ensure `_collect_generic_status` reports all working portable subsystems (`kvm`, `hwrng`, `wifi`, `ethernet`, `bluetooth`, `nfc`, `gnss`, `drm_gpu`, `v4l2_media`, `audio`, `usb_typec`, `battery`, `wireless_power`, `torch_leds`, `microsd`, `remoteproc_dsp`, `haptics`, `buttons`). |
 | `flashlight` | `/sys/class/leds/*:flash` or `*:torch` (`info`, `on`, `off`, `blink` with fail-safe shutoff) + multicolor status LEDs (`rgb:status`). |
 | `hw-buttons` | Multi-device evdev across `gpio_keys`, `gpio-keys`, `pmic_pwrkey`, `pmic_resin` (including camera focus/shutter keys when present). |
 | `audio-ctl` | Auto-detect ALSA sound card & configure DPCM/codec mixer routes cleanly for `status`, `play`, `tone`, `record`, `loopback-test`, always muting/unrouting on exit. |
 | `bt-ctl` | Native Linux `hci0` fallback (`status`, `scan` via kernel Bluetooth MGMT socket `HCI_CHANNEL_CONTROL`, clean `attach` no-op when kernel manages `hci0`). |
 | `nfc-ctl` | Native Linux `nfc0` generic netlink (`NETLINK_GENERIC` `"nfc"`) backend for `info` and `poll` when `/dev/st21nfc` is absent. |
+| `gnss-ctl` | Native Linux `AF_QIPCRTR` QMI LOC (`service 16`) backend for Qualcomm MPSS GNSS (`status`, `setup`, `nmea`, `fix`) alongside Broadcom BCM47765 on GS101. |
 | `wireless-power` | Dynamic `type == Wireless` + `type == Battery` `power_supply` discovery for `status` (reporting `rtx_supported: false` cleanly if reverse TX isn't available). |
 
 Document honestly in `hw-status` and `docs-site/src/content/docs/hardware/overview.mdx` any hardware that is genuinely unavailable due to bootloader limits (e.g. EL1 hypervisor blocking `/dev/kvm`) or missing upstream kernel drivers.

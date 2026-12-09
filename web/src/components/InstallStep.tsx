@@ -331,6 +331,7 @@ export function InstallStep(props: Props) {
               allowedCameraIds: device.cameras.map((c) => c.id),
               frigateSupported: deviceSupportsFrigate,
               frigateInternalCameraSupported: deviceSupportsInternalCameras,
+              kismetSupported: device.supportsKismet,
               supportsChargeLimit: device.supportsChargeLimit,
               selectedReleaseTag: imageSelection.mode === "release" ? selectedRelease?.tag ?? null : null,
               maskSecrets: false,
@@ -798,6 +799,31 @@ function Completion({ device, config, outcome, onReset }: Props & { outcome: Fla
           {config.customize && supportsFrigatePreset(device) && config.frigate.enabled && seeded && (
             <li>
               Frigate installs in the background after SSH is up: <code>tail -f /var/log/frigate-bootstrap.log</code>
+            </li>
+          )}
+          {config.customize && config.kismet.enabled && seeded && (
+            <li>
+              Kismet installs in the background after SSH is up: <code>tail -f /var/log/kismet-bootstrap.log</code>.{" "}
+              {config.kismet.webAccess === "lan" ? (
+                <>
+                  Once running, view generated Web UI credentials with{" "}
+                  <code>sudo cat /etc/headless-kismet/admin.creds</code> and open{" "}
+                  <code>{`http://${host}.local:2501`}</code>.
+                </>
+              ) : config.kismet.wifiScan ? (
+                <>
+                  Once running, view generated Web UI credentials with{" "}
+                  <code>sudo cat /etc/headless-kismet/admin.creds</code>, forward port 2501 with{" "}
+                  <code>{`ssh -L 2501:127.0.0.1:2501 ${user}@${host}.local`}</code>, and open{" "}
+                  <code>http://127.0.0.1:2501</code>.
+                </>
+              ) : (
+                <>
+                  Once running, forward port 2501 with{" "}
+                  <code>{`ssh -L 2501:127.0.0.1:2501 ${user}@${host}.local`}</code> and open{" "}
+                  <code>http://127.0.0.1:2501</code> to set up your login.
+                </>
+              )}
             </li>
           )}
         </ul>

@@ -107,7 +107,7 @@ class TestHwStatusPortable(unittest.TestCase):
             mmc0 = root / "sys" / "class" / "mmc_host" / "mmc0"
             mmc0.mkdir(parents=True)
 
-            # Remoteproc DSPs (adsp/cdsp/slpi running, mpss offline)
+            # Remoteproc DSPs (adsp/cdsp/slpi running, modem/mpss offline with staged fw + IPA bound)
             for idx, (rname, rstate) in enumerate(
                 [("adsp", "running"), ("cdsp", "running"), ("slpi", "running"), ("mpss", "offline")]
             ):
@@ -115,11 +115,17 @@ class TestHwStatusPortable(unittest.TestCase):
                 rp.mkdir(parents=True)
                 (rp / "name").write_text(f"{rname}\n")
                 (rp / "state").write_text(f"{rstate}\n")
+                if rname == "mpss":
+                    (rp / "firmware").write_text("qcom/sm8450/Sony/nagara/modem.mbn\n")
+            modem_fw = root / "lib" / "firmware" / "updates" / "qcom" / "sm8450" / "Sony" / "nagara" / "modem.mbn"
+            modem_fw.parent.mkdir(parents=True)
+            modem_fw.write_bytes(b"\x7fELF")
+            (root / "sys" / "bus" / "platform" / "drivers" / "ipa" / "3f40000.ipa").mkdir(parents=True)
 
             rep = hw_status.collect_hardware_status(root)
             self.assertEqual(rep["device"]["codename"], "pdx223")
             self.assertEqual(rep["device"]["soc"], "sm8450")
-            self.assertEqual(rep["total_count"], 17)
+            self.assertEqual(rep["total_count"], 18)
 
             subs = rep["subsystems"]
             self.assertTrue(subs["nfc"]["ready"])
@@ -138,6 +144,16 @@ class TestHwStatusPortable(unittest.TestCase):
             self.assertIn("cdsp=running", subs["remoteproc_dsp"]["detail"])
             self.assertIn("mpss=offline", subs["remoteproc_dsp"]["detail"])
             self.assertIn("2 fastrpc", subs["remoteproc_dsp"]["detail"])
+
+            self.assertTrue(subs["gnss"]["ready"])
+            self.assertIn("QMI LOC", subs["gnss"]["detail"])
+            self.assertIn("ipa bound", subs["gnss"]["detail"])
+
+            # Without IPA bound, offline MPSS reports gnss ready=False honestly
+            (root / "sys" / "bus" / "platform" / "drivers" / "ipa" / "3f40000.ipa").rmdir()
+            rep_no_ipa = hw_status.collect_hardware_status(root)
+            self.assertFalse(rep_no_ipa["subsystems"]["gnss"]["ready"])
+            self.assertIn("ipa driver unbound", rep_no_ipa["subsystems"]["gnss"]["detail"])
 
             self.assertTrue(subs["wireless_power"]["ready"])
             self.assertIn("qcom-battmgr-wls", subs["wireless_power"]["detail"])

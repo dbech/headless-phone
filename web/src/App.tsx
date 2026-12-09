@@ -109,6 +109,7 @@ export function App() {
   const deviceSupportsFrigate = supportsFrigatePreset(selectedDevice);
   const deviceSupportsInternalCameras = supportsFrigateInternalCamera(selectedDevice);
   const frigateSupported = deviceSupportsFrigate && !frigateBlockedTag;
+  const kismetSupported = selectedDevice.supportsKismet;
 
   const validation = useMemo(
     () =>
@@ -117,9 +118,10 @@ export function App() {
         allowedCameraIds: selectedDevice.cameras.map((c) => c.id),
         frigateSupported,
         frigateInternalCameraSupported: deviceSupportsInternalCameras,
+        kismetSupported,
         selectedReleaseTag,
       }),
-    [config, selectedDevice.soc, selectedDevice.cameras, frigateSupported, deviceSupportsInternalCameras, selectedReleaseTag]
+    [config, selectedDevice.soc, selectedDevice.cameras, frigateSupported, deviceSupportsInternalCameras, kismetSupported, selectedReleaseTag]
   );
 
   const configureBlocker =
@@ -179,22 +181,41 @@ export function App() {
     void loadReleases();
   }, [loadReleases]);
 
-  // Turn the Frigate preset off whenever a non-GS101 device or known-incompatible release (v0.1.0) is selected,
+  // Turn optional workloads off whenever an incompatible device or release is selected,
   // and clamp internal camera mode when a GS101 device profile has no verified camera presets.
   useEffect(() => {
-    if (!frigateSupported && config.frigate.enabled) {
-      setConfig((prev) => withDerivedCustomize({ ...prev, frigate: { ...prev.frigate, enabled: false } }, configDefaults));
-    } else if (
+    const disableFrigate = !frigateSupported && config.frigate.enabled;
+    const clampCamera =
       frigateSupported &&
       !deviceSupportsInternalCameras &&
       config.frigate.enabled &&
-      config.frigate.cameraMode === "internal"
-    ) {
+      config.frigate.cameraMode === "internal";
+    const disableKismet = !kismetSupported && config.kismet.enabled;
+    if (disableFrigate || clampCamera || disableKismet) {
       setConfig((prev) =>
-        withDerivedCustomize({ ...prev, frigate: { ...prev.frigate, cameraMode: "external-only" } }, configDefaults)
+        withDerivedCustomize(
+          {
+            ...prev,
+            frigate: disableFrigate
+              ? { ...prev.frigate, enabled: false }
+              : clampCamera
+                ? { ...prev.frigate, cameraMode: "external-only" }
+                : prev.frigate,
+            kismet: disableKismet ? { ...prev.kismet, enabled: false } : prev.kismet,
+          },
+          configDefaults
+        )
       );
     }
-  }, [frigateSupported, deviceSupportsInternalCameras, config.frigate.enabled, config.frigate.cameraMode, configDefaults]);
+  }, [
+    frigateSupported,
+    deviceSupportsInternalCameras,
+    kismetSupported,
+    config.frigate.enabled,
+    config.frigate.cameraMode,
+    config.kismet.enabled,
+    configDefaults,
+  ]);
 
   const invalidatePreflight = useCallback(() => {
     preflightEpochRef.current += 1;
@@ -258,6 +279,10 @@ export function App() {
                 ? prev.frigate.cameraMode
                 : "internal",
             cameras: dev.cameras[0]?.id ?? "",
+          },
+          kismet: {
+            ...prev.kismet,
+            enabled: dev.supportsKismet ? prev.kismet.enabled : false,
           },
         },
         configDefaults

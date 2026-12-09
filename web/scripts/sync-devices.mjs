@@ -170,6 +170,7 @@ export const DEVICE_METADATA = {
     defaultSlot: "b",
     preferDefaultSlot: false,
     supportsFrigate: true,
+    supportsKismet: true,
     ...DEFAULT_USB_METADATA,
     cameras: [
       { id: "ultrawide,telephoto", label: "Rear Ultrawide + 4× Telephoto (0.3 + 0.4)", dual: true },
@@ -190,6 +191,7 @@ export const DEVICE_METADATA = {
     defaultSlot: "a",
     preferDefaultSlot: true,
     supportsFrigate: false,
+    supportsKismet: true,
     usbVendorId: "0fce",
     usbProductId: "0dde",
     fastbootInterfaceLabel: "S1Boot Fastboot",
@@ -209,6 +211,7 @@ export const DEVICE_METADATA = {
     defaultSlot: "b",
     preferDefaultSlot: false,
     supportsFrigate: true,
+    supportsKismet: false,
     ...DEFAULT_USB_METADATA,
     cameras: [
       { id: "rear,front", label: "Rear + Front (0 + 1)", dual: true },
@@ -226,6 +229,7 @@ export const DEVICE_METADATA = {
     defaultSlot: "b",
     preferDefaultSlot: false,
     supportsFrigate: true,
+    supportsKismet: true,
     ...DEFAULT_USB_METADATA,
     cameras: [
       { id: "ultrawide,telephoto", label: "Rear Ultrawide + 5× Telephoto (0.3 + 0.4)", dual: true },
@@ -273,6 +277,7 @@ export function buildDeviceProfile(dirName, parsed) {
       (parsed.DEVICE_SOC || "").toLowerCase() === "gs101" &&
       parsed.BUILD_TPU_RUNTIME !== "0" &&
       parsed.BUILD_CAMERA_RUNTIME !== "0",
+    supportsKismet: true,
     ...DEFAULT_USB_METADATA,
     cameras: [
       { id: "rear,front", label: "Rear + Front (0 + 1)", dual: true },
@@ -322,6 +327,7 @@ export function buildDeviceProfile(dirName, parsed) {
     preferDefaultSlot: extra.preferDefaultSlot,
     supportsChargeLimit,
     supportsFrigate: extra.supportsFrigate,
+    supportsKismet: extra.supportsKismet ?? true,
     usbVendorId: extra.usbVendorId,
     usbProductId: extra.usbProductId,
     fastbootInterfaceLabel: extra.fastbootInterfaceLabel,

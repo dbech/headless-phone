@@ -3,10 +3,12 @@ import { parseSshKeysBlock } from "../config/ssh-key";
 import {
   CHARGE_PRESET_VALUES,
   FACTORY_USER,
+  isKnownKismetIncompatibleRef,
   resolveChargeThresholds,
   type ChargeLimitPreset,
   type ConfigValidationResult,
   type HeadlessConfig,
+  type KismetWebAccessMode,
 } from "../config/schema";
 import {
   supportsFrigateInternalCamera,
@@ -30,7 +32,8 @@ export function withDerivedCustomize(cfg: HeadlessConfig, defaults: HeadlessConf
     cfg.staticIpTarget !== "none" ||
     cfg.timezone.trim() !== defaults.timezone ||
     cfg.chargePreset !== defaults.chargePreset ||
-    cfg.frigate.enabled;
+    cfg.frigate.enabled ||
+    cfg.kismet.enabled;
   return cfg.customize === customize ? cfg : { ...cfg, customize };
 }
 
@@ -47,6 +50,10 @@ export function FirstBootSettings({ device, config, onChange, validation, frigat
   const set = <K extends keyof HeadlessConfig>(key: K, value: HeadlessConfig[K]) => onChange({ ...config, [key]: value });
   const setFrigate = (patch: Partial<HeadlessConfig["frigate"]>) =>
     onChange({ ...config, frigate: { ...config.frigate, ...patch } });
+  const setKismet = (patch: Partial<HeadlessConfig["kismet"]>) =>
+    onChange({ ...config, kismet: { ...config.kismet, ...patch } });
+  const kismetRefPlaceholder =
+    selectedReleaseTag && !isKnownKismetIncompatibleRef(selectedReleaseTag) ? selectedReleaseTag : "v0.5.0";
 
   const ssh = parseSshKeysBlock(config.sshKeysText);
   const keyCount = ssh.validKeys.length;
@@ -457,6 +464,91 @@ export function FirstBootSettings({ device, config, onChange, validation, frigat
                   </Field>
                 </div>
               )}
+
+              <div className="space-y-4 border-t border-line pt-4">
+                <Switch
+                  checked={device.supportsKismet && config.kismet.enabled}
+                  disabled={!device.supportsKismet}
+                  onChange={(enabled) => setKismet({ enabled })}
+                  description={
+                    !device.supportsKismet ? (
+                      <>Unavailable on {device.name} ({device.codename}).</>
+                    ) : (
+                      "Installs upstream Kismet over your Wi-Fi or Ethernet connection on first boot, after SSH is up. Passive observation and defensive WIDS only (no packet capture)."
+                    )
+                  }
+                >
+                  Set up Kismet RF Observer &amp; WIDS
+                </Switch>
+                <p className="text-[13px] text-faint">
+                  Kismet is a third-party GPL-2.0 project, not affiliated with headless-phone. No Kismet binaries are
+                  redistributed here.
+                </p>
+                {device.supportsKismet && config.kismet.enabled && (
+                  <div className="space-y-4">
+                    <Field
+                      id="cfg-kismet-access"
+                      label="Web UI access"
+                      hint={
+                        config.kismet.webAccess === "lan"
+                          ? "Pre-provisions a random login in /etc/headless-kismet/admin.creds; serves plaintext HTTP on port 2501 (trusted networks only)."
+                          : "Recommended: binds 127.0.0.1:2501 only so credentials stay encrypted over SSH port forwarding."
+                      }
+                      className="sm:max-w-sm"
+                    >
+                      <select
+                        id="cfg-kismet-access"
+                        className="input"
+                        value={config.kismet.webAccess}
+                        onChange={(e) => setKismet({ webAccess: e.target.value as KismetWebAccessMode })}
+                      >
+                        <option value="loopback">Localhost only (127.0.0.1:2501, SSH tunnel — recommended)</option>
+                        <option value="lan">Wi-Fi / LAN (0.0.0.0:2501, plaintext HTTP + generated login)</option>
+                      </select>
+                    </Field>
+                    <Check
+                      checked={config.kismet.wifiScan}
+                      onChange={(wifiScan) => setKismet({ wifiScan })}
+                      description="Scans nearby Wi-Fi APs on internal wlan0 while staying connected to your Wi-Fi network."
+                    >
+                      Scan nearby Wi-Fi APs (internal <code>wlan0</code>)
+                    </Check>
+                    <Check
+                      checked={config.kismet.enableBluetooth}
+                      onChange={(enableBluetooth) => setKismet({ enableBluetooth })}
+                      description="Opt in to active Linux HCI Bluetooth / BLE discovery on onboard hci0."
+                    >
+                      Enable Bluetooth / BLE discovery (<code>hci0</code>)
+                    </Check>
+                    <div className="grid gap-5 sm:grid-cols-2">
+                      <Field
+                        id="cfg-kismet-ref"
+                        label="Pinned tag or commit"
+                        hint="Release tag (>= v0.5.0) or 40-char commit SHA with examples/kismet/setup.sh."
+                      >
+                        <input
+                          id="cfg-kismet-ref"
+                          className="input font-mono"
+                          spellCheck={false}
+                          placeholder={kismetRefPlaceholder}
+                          value={config.kismet.pinnedRef}
+                          onChange={(e) => setKismet({ pinnedRef: e.target.value })}
+                        />
+                      </Field>
+                      <Field id="cfg-kismet-sha" label="Source archive SHA-256">
+                        <input
+                          id="cfg-kismet-sha"
+                          className="input font-mono"
+                          spellCheck={false}
+                          placeholder="64 hex characters"
+                          value={config.kismet.pinnedArchiveSha256}
+                          onChange={(e) => setKismet({ pinnedArchiveSha256: e.target.value })}
+                        />
+                      </Field>
+                    </div>
+                  </div>
+                )}
+              </div>
             </Group>
           </div>
         </Disclosure>

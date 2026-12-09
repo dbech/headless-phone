@@ -38,6 +38,10 @@ describe("Sony Xperia 1 IV (pdx223 / XQ-CT72) UI flows", () => {
       "Google Pixel 10 Pro Fold (rango)",
     ]);
 
+    expect(getDeviceProfile("raven")?.supportsKismet).toBe(true);
+    expect(getDeviceProfile("pdx223")?.supportsKismet).toBe(true);
+    expect(getDeviceProfile("oriole")?.supportsKismet).toBe(false);
+
     // Experimental devices stay hidden until opted in
     fireEvent.click(screen.getByText("Image options"));
     const expCheckbox = screen.getByLabelText(/Show experimental devices/i);
@@ -55,16 +59,32 @@ describe("Sony Xperia 1 IV (pdx223 / XQ-CT72) UI flows", () => {
       "Google Pixel 10 Pro Fold (rango)",
     ]);
 
-    // Switch to pdx223: Frigate NVR switch is disabled, Battery charge-limit is hidden, and CLI export defaults to slot a
+    // Switch to pdx223: Frigate NVR switch is disabled, Kismet switch is enabled, Battery charge-limit is hidden, and CLI export defaults to slot a
     fireEvent.change(deviceSelect, { target: { value: "pdx223" } });
     expect(screen.getByText(/Automatic A\/B boot-success marking is not enabled yet/i)).toBeTruthy();
     fireEvent.click(screen.getByText("More options"));
     const frigateSwitch = screen.getByRole("switch", { name: /Set up Frigate NVR/i }) as HTMLInputElement;
     expect(frigateSwitch.disabled).toBe(true);
+    const kismetSwitch = screen.getByRole("switch", { name: /Set up Kismet RF Observer/i }) as HTMLInputElement;
+    expect(kismetSwitch.disabled).toBe(false);
     expect(screen.getByText(/Unavailable on Sony Xperia 1 IV \(pdx223\)/i)).toBeTruthy();
     expect(screen.queryByLabelText(/Charge limit/i)).toBeNull();
 
-    // Switching back to raven restores the Battery charge-limit control
+    // Enabling Kismet on pdx223 defaults to loopback (SSH tunnel), exposes internal wlan0 scan, Bluetooth, and archive pin fields
+    fireEvent.click(kismetSwitch);
+    const webAccessSelect = screen.getByLabelText(/Web UI access/i) as HTMLSelectElement;
+    expect(webAccessSelect.value).toBe("loopback");
+    expect((screen.getByLabelText(/Scan nearby Wi-Fi APs/i) as HTMLInputElement).checked).toBe(true);
+    expect((screen.getByLabelText(/Enable Bluetooth/i) as HTMLInputElement).checked).toBe(true);
+    fireEvent.change(screen.getByLabelText(/Pinned tag or commit/i), { target: { value: "v0.5.0" } });
+    fireEvent.change(screen.getByLabelText(/Source archive SHA-256/i), { target: { value: "f".repeat(64) } });
+
+    // Switching Web UI access to LAN displays an explicit plaintext HTTP warning
+    fireEvent.change(webAccessSelect, { target: { value: "lan" } });
+    expect(screen.getByText(/plaintext HTTP on port 2501; only enable this on trusted networks/i)).toBeTruthy();
+    fireEvent.change(webAccessSelect, { target: { value: "loopback" } });
+
+    // Switching back to raven restores the Battery charge-limit control while keeping Kismet enabled
     fireEvent.change(deviceSelect, { target: { value: "raven" } });
     expect(screen.getByLabelText(/Charge limit/i)).toBeTruthy();
     // Selecting a non-default charge limit on raven and then switching to pdx223 resets it & defaults CLI export to --slot a
@@ -82,6 +102,12 @@ describe("Sony Xperia 1 IV (pdx223 / XQ-CT72) UI flows", () => {
     expect(screen.getByText(/--device pdx223[\s\S]*--slot a/)).toBeTruthy();
     expect(screen.queryByText(/--slot b/)).toBeNull();
     expect(screen.queryByText(/charge-limit\.conf/)).toBeNull();
+    expect(screen.getByText(/kismet-bootstrap\.timer/)).toBeTruthy();
+    expect(screen.getByText(/Post-boot Kismet command \(run on phone\)/)).toBeTruthy();
+    expect(
+      screen.getAllByText(/sha256sum -c -[\s\S]*--user pixel --bind-address 127\.0\.0\.1 --wifi-scan --enable-bluetooth --force-config/).length
+    ).toBeGreaterThanOrEqual(1);
+    expect(screen.getByText(/OMIT '--config node\.yaml'/)).toBeTruthy();
   });
 
   it("renders Sony fastboot/driver help and passes ConnectStep product & bootloader checks for XQ-CT72", () => {

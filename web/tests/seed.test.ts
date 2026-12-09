@@ -1,10 +1,74 @@
 import { spawnSync } from "node:child_process";
 import { describe, expect, it } from "vitest";
-import { buildFlashPyCliCommands, buildFlashPyNodeYaml, getNodeYamlUnsupportedSettings } from "../src/config/cli-export";
-import { createDefaultConfig, expectedFrigateCliLayoutForRef, validateHeadlessConfig } from "../src/config/schema";
+import {
+  buildFlashPyCliCommands,
+  buildFlashPyNodeYaml,
+  buildKismetPostBootCommand,
+  getNodeYamlUnsupportedSettings,
+} from "../src/config/cli-export";
+import {
+  createDefaultConfig,
+  expectedFrigateCliLayoutForRef,
+  isKnownKismetIncompatibleRef,
+  validateHeadlessConfig,
+} from "../src/config/schema";
 import { buildNoCloudSeed } from "../src/config/seed";
 import { validateSshPublicKey } from "../src/config/ssh-key";
 import { getDeviceProfile, supportsFrigateInternalCamera, supportsFrigatePreset } from "../src/types/devices";
+
+/**
+ * Pure-Node parser for the cloud-init `write_files:` block emitted by buildNoCloudSeed(),
+ * avoiding any external PyYAML runtime dependency in the web test suite.
+ */
+function extractWriteFiles(userData: string): Map<string, string> {
+  const lines = userData.replace(/\r\n/g, "\n").split("\n");
+  const out = new Map<string, string>();
+  let inWriteFiles = false;
+  let currentPath: string | null = null;
+  let inContent = false;
+  let buf: string[] = [];
+
+  const flush = () => {
+    if (currentPath !== null) {
+      out.set(currentPath, buf.join("\n") + "\n");
+    }
+    currentPath = null;
+    inContent = false;
+    buf = [];
+  };
+
+  for (const line of lines) {
+    if (!inWriteFiles) {
+      if (line === "write_files:") inWriteFiles = true;
+      continue;
+    }
+    if (line.length > 0 && !line.startsWith(" ")) {
+      flush();
+      break;
+    }
+    const pathMatch = /^  - path: ("(?:[^"\\]|\\.)*")$/.exec(line);
+    if (pathMatch) {
+      flush();
+      currentPath = JSON.parse(pathMatch[1]!) as string;
+      continue;
+    }
+    if (currentPath !== null && line === "    content: |") {
+      inContent = true;
+      continue;
+    }
+    if (inContent) {
+      if (line === "") {
+        buf.push("");
+      } else if (line.startsWith("      ")) {
+        buf.push(line.slice(6));
+      } else {
+        inContent = false;
+      }
+    }
+  }
+  flush();
+  return out;
+}
 
 // Synthesize a structurally valid RFC 4253 ssh-ed25519 wire blob:
 // uint32(11) + "ssh-ed25519" + uint32(32) + 32 bytes key material
@@ -244,6 +308,170 @@ describe("cloud-init NoCloud seed generation (tools/mkconfig.py parity + extensi
     const vSha = validateHeadlessConfig(cfgSha, { frigateSupported: true, selectedReleaseTag: "v0.3.0" });
     expect(vSha.valid).toBe(true);
     expect(vSha.warnings.some((w) => w.includes("commit SHA"))).toBe(true);
+  });
+
+  it("validates and emits SHA-256-verified non-blocking Kismet bootstrap over Wi-Fi/LAN and loopback modes", () => {
+    expect(isKnownKismetIncompatibleRef("v0.1.0")).toBe(true);
+    expect(isKnownKismetIncompatibleRef("v0.2.0")).toBe(true);
+    expect(isKnownKismetIncompatibleRef("v0.3.0")).toBe(true);
+    expect(isKnownKismetIncompatibleRef("v0.4.0")).toBe(true);
+    expect(isKnownKismetIncompatibleRef("v0.4.1")).toBe(false);
+    expect(isKnownKismetIncompatibleRef("v0.5.0")).toBe(false);
+    expect(isKnownKismetIncompatibleRef("0123456789abcdef0123456789abcdef01234567")).toBe(false);
+
+    const cfg = createDefaultConfig();
+    expect(cfg.kismet.webAccess).toBe("loopback");
+    cfg.customize = true;
+    cfg.username = "ops";
+    cfg.sshKeysText = VALID_ED25519;
+    cfg.wifiEnabled = true;
+    cfg.wifiSsid = "FieldLab";
+    cfg.wifiPsk = "supersecret123";
+    cfg.kismet.enabled = true;
+    cfg.kismet.wifiScan = true;
+    cfg.kismet.enableBluetooth = true;
+    cfg.kismet.pinnedRef = "v0.5.0";
+    cfg.kismet.pinnedArchiveSha256 = "d".repeat(64);
+
+    // Rejected when device does not support Kismet or tag predates examples/kismet/
+    expect(() => buildNoCloudSeed(cfg, { kismetSupported: false })).toThrow(/does not support/i);
+    const cfgOld = { ...cfg, kismet: { ...cfg.kismet, pinnedRef: "v0.4.0" } };
+    expect(() => buildNoCloudSeed(cfgOld, { kismetSupported: true })).toThrow(/predates examples\/kismet/i);
+
+    // Default loopback + Wi-Fi scan + Bluetooth mode emits no plaintext HTTP warning
+    const vDefault = validateHeadlessConfig(cfg, { kismetSupported: true });
+    expect(vDefault.valid).toBe(true);
+    expect(vDefault.warnings.some((w) => w.includes("plaintext HTTP"))).toBe(false);
+
+    // Explicit LAN mode warns about plaintext HTTP and binds 0.0.0.0
+    const cfgLan = { ...cfg, kismet: { ...cfg.kismet, webAccess: "lan" as const } };
+    const vLan = validateHeadlessConfig(cfgLan, { kismetSupported: true });
+    expect(vLan.valid).toBe(true);
+    expect(vLan.warnings.some((w) => w.includes("plaintext HTTP"))).toBe(true);
+
+    const seed = buildNoCloudSeed(cfgLan, { kismetSupported: true, instanceId: "headless-kismet01" });
+    expect(seed["user-data"]).toContain("/usr/local/sbin/kismet-bootstrap");
+    expect(seed["user-data"]).toContain("/etc/systemd/system/kismet-bootstrap.service");
+    expect(seed["user-data"]).toContain("/etc/systemd/system/kismet-bootstrap.timer");
+    expect(seed["user-data"]).toContain("flock -w 600 9");
+    expect(seed["user-data"]).toContain("flock -u 9");
+    expect(seed["user-data"]).toContain("EXPECTED_SHA256=");
+    expect(seed["user-data"]).toContain("examples/kismet/setup.sh");
+    expect(seed["user-data"]).toContain(
+      'bash "${TMP_DIR}/examples/kismet/setup.sh" --user ops --bind-address 0.0.0.0 --wifi-scan --enable-bluetooth --force-config'
+    );
+    expect(seed["user-data"]).not.toContain("--portable");
+    expect(seed["user-data"]).not.toContain("--ap-mode");
+    expect(seed["user-data"]).toContain('verify_local_listener_pid("0.0.0.0", 2501, int(sys.argv[1]), exact_bind=True)');
+    expect(seed["user-data"]).toContain("trap cleanup_kismet_bootstrap EXIT");
+    expect(seed["user-data"]).toContain(
+      "for u in kismet-companion.service kismet-wifi-scan.service kismet-gnss.service kismet.service kismet-ap.service; do"
+    );
+    expect(seed["user-data"]).toContain('systemctl stop "$u" 2>/dev/null || true');
+    expect(seed["user-data"]).toContain('systemctl disable "$u" 2>/dev/null || true');
+    expect(seed["user-data"]).toContain('rm -rf "${TMP_DIR}" 2>/dev/null || true');
+    expect(seed["user-data"]).toContain("http://127.0.0.1:2501/system/status.json");
+    expect(seed["user-data"]).toContain("kismet_config.py check-token");
+    expect(seed["user-data"]).toContain("wifi-scan-bridge.py --iface wlan0");
+    expect(seed["user-data"]).toContain("wifi-scan-bridge.py --iface wlan0 --kismet-url http://127.0.0.1:2501 --token-file /etc/headless-kismet/scanreport.key --once;");
+    expect(seed["user-data"]).not.toContain("--require-submit");
+    expect(seed["user-data"]).toContain("systemctl is-active --quiet kismet.service");
+    expect(seed["user-data"]).toContain("systemctl is-active --quiet kismet-wifi-scan.service");
+    expect(seed["user-data"]).toContain("systemctl daemon-reload && systemctl enable --now --no-block kismet-bootstrap.timer");
+    expect(seed["network-config"]).toContain('"FieldLab"');
+
+    // Verify shared lock is acquired AFTER archive download/SHA-256 verification and released BEFORE health checks
+    const filesLan = extractWriteFiles(seed["user-data"]);
+    const kismetScript = filesLan.get("/usr/local/sbin/kismet-bootstrap")!;
+    expect(kismetScript).toBeTruthy();
+    expect(kismetScript.indexOf("sha256sum")).toBeLessThan(kismetScript.indexOf("flock -w 600 9"));
+    expect(kismetScript.indexOf("flock -w 600 9")).toBeLessThan(kismetScript.indexOf('bash "${TMP_DIR}/examples/kismet/setup.sh"'));
+    expect(kismetScript.indexOf('bash "${TMP_DIR}/examples/kismet/setup.sh"')).toBeLessThan(kismetScript.lastIndexOf("flock -u 9"));
+    expect(kismetScript.lastIndexOf("flock -u 9")).toBeLessThan(kismetScript.indexOf("verify_local_listener_pid"));
+
+    // Post-boot CLI command is self-contained, verifies pinned ref + SHA-256, preserves all flags, and passes bash -n
+    const postBootCmd = buildKismetPostBootCommand(cfgLan);
+    expect(postBootCmd).toContain("https://github.com/dbech/headless-phone/archive/v0.5.0.tar.gz");
+    expect(postBootCmd).toContain("d".repeat(64));
+    expect(postBootCmd).toContain("sha256sum -c -");
+    expect(postBootCmd).toContain(
+      'sudo bash "$TMP_DIR/examples/kismet/setup.sh" --user ops --bind-address 0.0.0.0 --wifi-scan --enable-bluetooth --force-config'
+    );
+    if (process.platform !== "win32") {
+      const postRes = spawnSync("bash", ["-n"], { input: postBootCmd, encoding: "utf8" });
+      expect(postRes.status, postRes.stderr).toBe(0);
+    }
+    const cliWithKismet = buildFlashPyCliCommands({
+      device: "pdx223",
+      slot: "a",
+      customize: true,
+      vbmetaMode: "auto",
+      includeUserdata: true,
+      kismetPostBootCommand: postBootCmd,
+    });
+    expect(cliWithKismet).toContain(postBootCmd);
+    expect(cliWithKismet).toContain("OMIT '--config node.yaml'");
+
+    // Loopback-only mode checks exact_bind=True on 127.0.0.1 and omits --wifi-scan + wifi-scan health checks
+    const cfgLoop = createDefaultConfig();
+    cfgLoop.customize = true;
+    cfgLoop.kismet.enabled = true;
+    cfgLoop.kismet.webAccess = "loopback";
+    cfgLoop.kismet.wifiScan = false;
+    cfgLoop.kismet.enableBluetooth = false;
+    cfgLoop.kismet.pinnedRef = "0123456789abcdef0123456789abcdef01234567";
+    cfgLoop.kismet.pinnedArchiveSha256 = "e".repeat(64);
+    const vLoop = validateHeadlessConfig(cfgLoop, { kismetSupported: true });
+    expect(vLoop.valid).toBe(true);
+    expect(vLoop.warnings.some((w) => w.includes("external USB-C"))).toBe(true);
+    const seedLoop = buildNoCloudSeed(cfgLoop, { kismetSupported: true, instanceId: "headless-kismet02" });
+    expect(seedLoop["user-data"]).toContain(
+      'bash "${TMP_DIR}/examples/kismet/setup.sh" --user pixel --bind-address 127.0.0.1 --no-bluetooth --force-config'
+    );
+    expect(seedLoop["user-data"]).toContain(
+      'verify_local_listener_pid("127.0.0.1", 2501, int(sys.argv[1]), exact_bind=True)'
+    );
+    expect(seedLoop["user-data"]).not.toContain("kismet-wifi-scan.service");
+    expect(seedLoop["user-data"]).not.toContain("wifi-scan-bridge.py");
+
+    // Enabling both Frigate and Kismet enables both timers and serializes setup.sh via bounded flock
+    const cfgBoth = createDefaultConfig();
+    cfgBoth.customize = true;
+    cfgBoth.frigate.enabled = true;
+    cfgBoth.frigate.pinnedRef = "v0.3.0";
+    cfgBoth.frigate.pinnedArchiveSha256 = "a".repeat(64);
+    cfgBoth.kismet.enabled = true;
+    cfgBoth.kismet.pinnedRef = "v0.5.0";
+    cfgBoth.kismet.pinnedArchiveSha256 = "b".repeat(64);
+    const seedBoth = buildNoCloudSeed(cfgBoth, {
+      frigateSupported: true,
+      kismetSupported: true,
+      selectedReleaseTag: "v0.3.0",
+      instanceId: "headless-both01",
+    });
+    expect(seedBoth["user-data"]).toContain(
+      "systemctl daemon-reload && systemctl enable --now --no-block frigate-bootstrap.timer kismet-bootstrap.timer"
+    );
+    expect(getNodeYamlUnsupportedSettings(cfgBoth).some((g) => g.includes("Kismet"))).toBe(true);
+
+    // Pure-Node extraction + `bash -n` syntax verification for both bootstrap scripts (zero PyYAML dependency)
+    const bothFiles = extractWriteFiles(seedBoth["user-data"]);
+    const frigateScript = bothFiles.get("/usr/local/sbin/frigate-bootstrap");
+    const kismetBothScript = bothFiles.get("/usr/local/sbin/kismet-bootstrap");
+    expect(frigateScript).toBeTruthy();
+    expect(kismetBothScript).toBeTruthy();
+    expect(frigateScript!.indexOf("sha256sum")).toBeLessThan(frigateScript!.indexOf("flock -w 600 9"));
+    expect(frigateScript!.indexOf('bash "${TMP_DIR}/examples/frigate/setup.sh"')).toBeLessThan(frigateScript!.lastIndexOf("flock -u 9"));
+    expect(frigateScript!.lastIndexOf("flock -u 9")).toBeLessThan(frigateScript!.indexOf("FRIGATE_READY=0"));
+    if (process.platform !== "win32") {
+      for (const [scriptPath, content] of [
+        ["/usr/local/sbin/frigate-bootstrap", frigateScript!],
+        ["/usr/local/sbin/kismet-bootstrap", kismetBothScript!],
+      ]) {
+        const res = spawnSync("bash", ["-n"], { input: content, encoding: "utf8" });
+        expect(res.status, `${scriptPath}: ${res.stderr}`).toBe(0);
+      }
+    }
   });
 
   it("reports node.yaml gaps explicitly when wizard options exceed tools/mkconfig.py schema", () => {

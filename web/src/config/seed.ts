@@ -1,10 +1,11 @@
 /**
  * Cloud-init NoCloud seed generator matching tools/mkconfig.py semantics plus
  * timezone, Wi-Fi regulatory-domain / WPA3 SAE, numeric charge-limit.conf, and
- * capability-gated non-blocking Frigate NVR first-boot bootstrap.
+ * capability-gated non-blocking Frigate NVR / Kismet RF Observer first-boot bootstraps.
  */
 
 import {
+  buildKismetSetupArgs,
   DEFAULT_CHARGE_START,
   DEFAULT_CHARGE_STOP,
   FACTORY_USER,
@@ -151,7 +152,20 @@ function buildFrigateBootstrapScript(cfg: HeadlessConfig): string {
     "    exit 1",
     "  fi",
     "fi",
+    "# Serialize package/systemd mutations across optional bootstrap jobs with a bounded lock wait.",
+    "exec 9>/run/headless-phone-bootstrap.lock",
+    "if ! flock -w 600 9; then",
+    '  echo "[frigate-bootstrap] ERROR: timed out waiting for bootstrap lock; will retry on next boot" >&2',
+    "  exit 1",
+    "fi",
+    'if [[ -f "${STAMP}" ]]; then',
+    "  flock -u 9",
+    "  exec 9>&-",
+    "  exit 0",
+    "fi",
     `bash "\${TMP_DIR}/examples/frigate/setup.sh" ${cameraArgs} --power-state ${f.powerState}`,
+    "flock -u 9",
+    "exec 9>&-",
     "",
     "# Health-check the detector actually selected by setup.sh, optional internal camera publisher, and Frigate HTTP readiness.",
     'if [[ -f /var/lib/headless-frigate/config/config.yml ]] && grep -Eq "^[[:space:]]+type:[[:space:]]*zmq([[:space:]]|$)" /var/lib/headless-frigate/config/config.yml; then',
@@ -213,6 +227,165 @@ function buildFrigateTimerUnit(): string {
   ].join("\n") + "\n";
 }
 
+function buildKismetBootstrapScript(cfg: HeadlessConfig): string {
+  const k = cfg.kismet;
+  const ref = k.pinnedRef.trim();
+  const expectedSha = k.pinnedArchiveSha256.trim().toLowerCase();
+  const expectedBind = k.webAccess === "lan" ? "0.0.0.0" : "127.0.0.1";
+  const setupArgs = buildKismetSetupArgs(cfg).join(" ");
+
+  return [
+    "#!/usr/bin/env bash",
+    "# Non-blocking first-boot bootstrap for the optional Kismet RF Observer & WIDS example.",
+    "# Installs upstream GPL-2.0 Kismet from official Debian APT on-device after SSH is up.",
+    "set -euo pipefail",
+    "",
+    'STAMP="/var/lib/headless-phone/kismet-bootstrap-done"',
+    'if [[ -f "${STAMP}" ]]; then exit 0; fi',
+    "",
+    "# Bounded wait for DNS + HTTPS reachability (max 120s) without blocking multi-user.target.",
+    "READY=0",
+    "for _ in $(seq 1 24); do",
+    '  if curl -fsSIL --connect-timeout 5 --max-time 10 "https://github.com" >/dev/null 2>&1; then',
+    "    READY=1",
+    "    break",
+    "  fi",
+    "  sleep 5",
+    "done",
+    'if [[ "${READY}" != "1" ]]; then',
+    '  echo "[kismet-bootstrap] network unreachable after 120s; will retry on next boot" >&2',
+    "  exit 1",
+    "fi",
+    "",
+    'TMP_DIR="$(mktemp -d /tmp/headless-kismet-src-XXXXXX)"',
+    'KISMET_SETUP_RAN="0"',
+    'KISMET_BOOTSTRAP_VERIFIED="0"',
+    "cleanup_kismet_bootstrap() {",
+    '  if [[ "${KISMET_SETUP_RAN}" == "1" && "${KISMET_BOOTSTRAP_VERIFIED}" != "1" ]]; then',
+    k.wifiScan
+      ? "    for u in kismet-companion.service kismet-wifi-scan.service kismet-gnss.service kismet.service kismet-ap.service; do"
+      : "    for u in kismet-companion.service kismet-gnss.service kismet.service kismet-ap.service; do",
+    '      systemctl stop "$u" 2>/dev/null || true',
+    '      systemctl disable "$u" 2>/dev/null || true',
+    "    done",
+    "  fi",
+    '  rm -rf "${TMP_DIR}" 2>/dev/null || true',
+    "}",
+    "trap cleanup_kismet_bootstrap EXIT",
+    `ARCHIVE_URL="https://github.com/dbech/headless-phone/archive/${ref}.tar.gz"`,
+    `EXPECTED_SHA256="${expectedSha}"`,
+    "",
+    'curl -fsSL --retry 3 --connect-timeout 10 --max-time 120 "${ARCHIVE_URL}" -o "${TMP_DIR}/repo.tar.gz"',
+    'GOT_SHA256="$(sha256sum "${TMP_DIR}/repo.tar.gz" | awk \'{print $1}\')"',
+    'if [[ "${GOT_SHA256}" != "${EXPECTED_SHA256}" ]]; then',
+    '  echo "[kismet-bootstrap] ERROR: SHA-256 mismatch (got ${GOT_SHA256}, want ${EXPECTED_SHA256})" >&2',
+    "  exit 1",
+    "fi",
+    "",
+    'tar -xzf "${TMP_DIR}/repo.tar.gz" -C "${TMP_DIR}" --strip-components=1',
+    'if [[ ! -f "${TMP_DIR}/examples/kismet/setup.sh" ]]; then',
+    `  echo "[kismet-bootstrap] ERROR: pinned archive '${ref}' does not contain examples/kismet/setup.sh" >&2`,
+    "  exit 1",
+    "fi",
+    "# Serialize APT/systemd mutations across optional bootstrap jobs with a bounded lock wait.",
+    "exec 9>/run/headless-phone-bootstrap.lock",
+    "if ! flock -w 600 9; then",
+    '  echo "[kismet-bootstrap] ERROR: timed out waiting for bootstrap lock; will retry on next boot" >&2',
+    "  exit 1",
+    "fi",
+    'if [[ -f "${STAMP}" ]]; then',
+    "  flock -u 9",
+    "  exec 9>&-",
+    "  exit 0",
+    "fi",
+    'KISMET_SETUP_RAN="1"',
+    `bash "\${TMP_DIR}/examples/kismet/setup.sh" ${setupArgs}`,
+    "flock -u 9",
+    "exec 9>&-",
+    "",
+    "# Health-check Kismet PID ownership of the exact bind address on port 2501, API response, and optional Wi-Fi scan submission before marking done.",
+    "KISMET_READY=0",
+    'KISMET_PID="0"',
+    "for _ in $(seq 1 30); do",
+    "  if ! systemctl is-active --quiet kismet.service; then",
+    '    echo "[kismet-bootstrap] ERROR: kismet.service is not active" >&2',
+    "    exit 1",
+    "  fi",
+    '  KISMET_PID="$(systemctl show -p MainPID --value kismet.service 2>/dev/null || echo 0)"',
+    `  if [[ "\${KISMET_PID}" =~ ^[1-9][0-9]*$ ]] && python3 -c 'import sys; sys.path.insert(0, "/usr/local/lib/headless-kismet"); import kismet_config as k; sys.exit(0 if k.verify_local_listener_pid("${expectedBind}", 2501, int(sys.argv[1]), exact_bind=True) else 1)' "\${KISMET_PID}"; then`,
+    '    HTTP_CODE="$(curl -sS --connect-timeout 3 --max-time 5 -o /dev/null -w \'%{http_code}\' "http://127.0.0.1:2501/system/status.json" || true)"',
+    '    if [[ "${HTTP_CODE}" == "200" || "${HTTP_CODE}" == "401" ]]; then',
+    "      KISMET_READY=1",
+    "      break",
+    "    fi",
+    "  fi",
+    "  sleep 2",
+    "done",
+    'if [[ "${KISMET_READY}" != "1" ]]; then',
+    `  echo "[kismet-bootstrap] ERROR: Kismet (MainPID=\${KISMET_PID}) did not own and serve ${expectedBind}:2501 within 60s" >&2`,
+    "  exit 1",
+    "fi",
+    ...(k.wifiScan
+      ? [
+          "systemctl is-active --quiet kismet-wifi-scan.service",
+          'python3 /usr/local/lib/headless-kismet/kismet_config.py check-token --kismet-url http://127.0.0.1:2501 --token-file /etc/headless-kismet/scanreport.key --role scanreport --expect-pid "${KISMET_PID}" --timeout 15',
+          "SCAN_OK=0",
+          "for _ in $(seq 1 3); do",
+          "  if python3 /usr/local/lib/headless-kismet/wifi-scan-bridge.py --iface wlan0 --kismet-url http://127.0.0.1:2501 --token-file /etc/headless-kismet/scanreport.key --once; then",
+          "    SCAN_OK=1",
+          "    break",
+          "  fi",
+          "  sleep 3",
+          "done",
+          'if [[ "${SCAN_OK}" != "1" ]]; then',
+          '  echo "[kismet-bootstrap] ERROR: internal wlan0 scan submission to Kismet failed" >&2',
+          "  exit 1",
+          "fi",
+          "systemctl is-active --quiet kismet-wifi-scan.service",
+        ]
+      : []),
+    "systemctl is-active --quiet kismet.service",
+    'KISMET_BOOTSTRAP_VERIFIED="1"',
+    "mkdir -p /var/lib/headless-phone",
+    'touch "${STAMP}"',
+    "systemctl disable kismet-bootstrap.timer 2>/dev/null || true",
+    'echo "[kismet-bootstrap] completed and verified"',
+  ].join("\n") + "\n";
+}
+
+function buildKismetServiceUnit(): string {
+  return [
+    "[Unit]",
+    "Description=Optional headless-phone Kismet RF Observer & WIDS example first-boot setup",
+    "After=network-online.target ssh.service mount-vendor.service headless-mount-vendor.service",
+    "Wants=network-online.target",
+    "ConditionPathExists=!/var/lib/headless-phone/kismet-bootstrap-done",
+    "",
+    "[Service]",
+    "Type=simple",
+    "ExecStart=/usr/local/sbin/kismet-bootstrap",
+    "StandardOutput=append:/var/log/kismet-bootstrap.log",
+    "StandardError=inherit",
+    "Restart=no",
+  ].join("\n") + "\n";
+}
+
+function buildKismetTimerUnit(): string {
+  return [
+    "[Unit]",
+    "Description=Deferred non-blocking trigger for kismet-bootstrap.service",
+    "ConditionPathExists=!/var/lib/headless-phone/kismet-bootstrap-done",
+    "",
+    "[Timer]",
+    "OnBootSec=10s",
+    "AccuracySec=2s",
+    "Unit=kismet-bootstrap.service",
+    "",
+    "[Install]",
+    "WantedBy=timers.target",
+  ].join("\n") + "\n";
+}
+
 export function buildNoCloudSeed(
   cfg: HeadlessConfig,
   options?: {
@@ -221,6 +394,7 @@ export function buildNoCloudSeed(
     allowedCameraIds?: string[];
     frigateSupported?: boolean;
     frigateInternalCameraSupported?: boolean;
+    kismetSupported?: boolean;
     supportsChargeLimit?: boolean;
     selectedReleaseTag?: string | null;
     rootfsCliLayout?: "descriptive" | "legacy" | "mixed" | "none";
@@ -232,6 +406,7 @@ export function buildNoCloudSeed(
     allowedCameraIds: options?.allowedCameraIds,
     frigateSupported: options?.frigateSupported,
     frigateInternalCameraSupported: options?.frigateInternalCameraSupported,
+    kismetSupported: options?.kismetSupported,
     selectedReleaseTag: options?.selectedReleaseTag,
     rootfsCliLayout: options?.rootfsCliLayout,
   });
@@ -321,6 +496,27 @@ export function buildNoCloudSeed(
     });
   }
 
+  if (cfg.kismet.enabled) {
+    writeFiles.push({
+      path: "/usr/local/sbin/kismet-bootstrap",
+      permissions: "0755",
+      owner: "root:root",
+      content: buildKismetBootstrapScript(cfg),
+    });
+    writeFiles.push({
+      path: "/etc/systemd/system/kismet-bootstrap.service",
+      permissions: "0644",
+      owner: "root:root",
+      content: buildKismetServiceUnit(),
+    });
+    writeFiles.push({
+      path: "/etc/systemd/system/kismet-bootstrap.timer",
+      permissions: "0644",
+      owner: "root:root",
+      content: buildKismetTimerUnit(),
+    });
+  }
+
   if (writeFiles.length > 0) {
     ud.push("write_files:");
     for (const wf of writeFiles) {
@@ -339,10 +535,11 @@ export function buildNoCloudSeed(
   if (username !== FACTORY_USER || lockFactory) {
     runcmd.push(`passwd -l ${FACTORY_USER}`);
   }
-  if (cfg.frigate.enabled) {
-    runcmd.push(
-      "systemctl daemon-reload && systemctl enable --now --no-block frigate-bootstrap.timer"
-    );
+  const enabledTimers: string[] = [];
+  if (cfg.frigate.enabled) enabledTimers.push("frigate-bootstrap.timer");
+  if (cfg.kismet.enabled) enabledTimers.push("kismet-bootstrap.timer");
+  if (enabledTimers.length > 0) {
+    runcmd.push(`systemctl daemon-reload && systemctl enable --now --no-block ${enabledTimers.join(" ")}`);
   }
 
   ud.push("runcmd:");
