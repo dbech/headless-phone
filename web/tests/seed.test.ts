@@ -314,8 +314,9 @@ describe("cloud-init NoCloud seed generation (tools/mkconfig.py parity + extensi
     expect(isKnownKismetIncompatibleRef("v0.1.0")).toBe(true);
     expect(isKnownKismetIncompatibleRef("v0.2.0")).toBe(true);
     expect(isKnownKismetIncompatibleRef("v0.3.0")).toBe(true);
-    expect(isKnownKismetIncompatibleRef("v0.3.1")).toBe(false);
-    expect(isKnownKismetIncompatibleRef("v0.4.0")).toBe(false);
+    expect(isKnownKismetIncompatibleRef("v0.4.0")).toBe(true);
+    expect(isKnownKismetIncompatibleRef("v0.4.1")).toBe(false);
+    expect(isKnownKismetIncompatibleRef("v0.5.0")).toBe(false);
     expect(isKnownKismetIncompatibleRef("0123456789abcdef0123456789abcdef01234567")).toBe(false);
 
     const cfg = createDefaultConfig();
@@ -329,12 +330,12 @@ describe("cloud-init NoCloud seed generation (tools/mkconfig.py parity + extensi
     cfg.kismet.enabled = true;
     cfg.kismet.wifiScan = true;
     cfg.kismet.enableBluetooth = true;
-    cfg.kismet.pinnedRef = "v0.4.0";
+    cfg.kismet.pinnedRef = "v0.5.0";
     cfg.kismet.pinnedArchiveSha256 = "d".repeat(64);
 
     // Rejected when device does not support Kismet or tag predates examples/kismet/
     expect(() => buildNoCloudSeed(cfg, { kismetSupported: false })).toThrow(/does not support/i);
-    const cfgOld = { ...cfg, kismet: { ...cfg.kismet, pinnedRef: "v0.3.0" } };
+    const cfgOld = { ...cfg, kismet: { ...cfg.kismet, pinnedRef: "v0.4.0" } };
     expect(() => buildNoCloudSeed(cfgOld, { kismetSupported: true })).toThrow(/predates examples\/kismet/i);
 
     // Default loopback + Wi-Fi scan + Bluetooth mode emits no plaintext HTTP warning
@@ -390,7 +391,7 @@ describe("cloud-init NoCloud seed generation (tools/mkconfig.py parity + extensi
 
     // Post-boot CLI command is self-contained, verifies pinned ref + SHA-256, preserves all flags, and passes bash -n
     const postBootCmd = buildKismetPostBootCommand(cfgLan);
-    expect(postBootCmd).toContain("https://github.com/dbech/headless-phone/archive/v0.4.0.tar.gz");
+    expect(postBootCmd).toContain("https://github.com/dbech/headless-phone/archive/v0.5.0.tar.gz");
     expect(postBootCmd).toContain("d".repeat(64));
     expect(postBootCmd).toContain("sha256sum -c -");
     expect(postBootCmd).toContain(
@@ -440,7 +441,7 @@ describe("cloud-init NoCloud seed generation (tools/mkconfig.py parity + extensi
     cfgBoth.frigate.pinnedRef = "v0.3.0";
     cfgBoth.frigate.pinnedArchiveSha256 = "a".repeat(64);
     cfgBoth.kismet.enabled = true;
-    cfgBoth.kismet.pinnedRef = "v0.4.0";
+    cfgBoth.kismet.pinnedRef = "v0.5.0";
     cfgBoth.kismet.pinnedArchiveSha256 = "b".repeat(64);
     const seedBoth = buildNoCloudSeed(cfgBoth, {
       frigateSupported: true,

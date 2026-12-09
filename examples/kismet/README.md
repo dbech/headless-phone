@@ -98,7 +98,7 @@ ssh -L 2501:127.0.0.1:2501 pixel@<phone-ip>
 
 ### Option C: Web Installer First-Boot Preset (Connected to Existing Wi-Fi / LAN)
 
-In the [WebUSB Installer](../../web/) (**More options → Workloads → Set up Kismet RF Observer & WIDS**), enable Kismet alongside your normal Wi-Fi or wired Ethernet settings and supply a pinned release tag (`>= v0.4.0`) or commit SHA plus its archive SHA-256. On first boot, `kismet-bootstrap.timer` installs upstream Kismet non-blockingly after SSH is up, binds `127.0.0.1:2501` by default (for encrypted SSH port forwarding; opt-in `0.0.0.0:2501` LAN HTTP is available for trusted networks), pre-provisions random credentials at `/etc/headless-kismet/admin.creds`, and runs internal `wlan0` AP scanning (`--wifi-scan`) + onboard Bluetooth (`hci0`) without needing AP hotspot mode. Monitor progress with `tail -f /var/log/kismet-bootstrap.log`.
+In the [WebUSB Installer](../../web/) (**More options → Workloads → Set up Kismet RF Observer & WIDS**), enable Kismet alongside your normal Wi-Fi or wired Ethernet settings and supply a pinned release tag (`>= v0.5.0`) or commit SHA plus its archive SHA-256. On first boot, `kismet-bootstrap.timer` installs upstream Kismet non-blockingly after SSH is up, binds `127.0.0.1:2501` by default (for encrypted SSH port forwarding; opt-in `0.0.0.0:2501` LAN HTTP is available for trusted networks), pre-provisions random credentials at `/etc/headless-kismet/admin.creds`, and runs internal `wlan0` AP scanning (`--wifi-scan`) + onboard Bluetooth (`hci0`) without needing AP hotspot mode. Monitor progress with `tail -f /var/log/kismet-bootstrap.log`.
 
 ### Common Variations
 

@@ -53,7 +53,7 @@ export function FirstBootSettings({ device, config, onChange, validation, frigat
   const setKismet = (patch: Partial<HeadlessConfig["kismet"]>) =>
     onChange({ ...config, kismet: { ...config.kismet, ...patch } });
   const kismetRefPlaceholder =
-    selectedReleaseTag && !isKnownKismetIncompatibleRef(selectedReleaseTag) ? selectedReleaseTag : "v0.4.0";
+    selectedReleaseTag && !isKnownKismetIncompatibleRef(selectedReleaseTag) ? selectedReleaseTag : "v0.5.0";
 
   const ssh = parseSshKeysBlock(config.sshKeysText);
   const keyCount = ssh.validKeys.length;
@@ -524,7 +524,7 @@ export function FirstBootSettings({ device, config, onChange, validation, frigat
                       <Field
                         id="cfg-kismet-ref"
                         label="Pinned tag or commit"
-                        hint="Release tag (>= v0.4.0) or 40-char commit SHA with examples/kismet/setup.sh."
+                        hint="Release tag (>= v0.5.0) or 40-char commit SHA with examples/kismet/setup.sh."
                       >
                         <input
                           id="cfg-kismet-ref"

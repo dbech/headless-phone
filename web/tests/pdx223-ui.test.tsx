@@ -76,7 +76,7 @@ describe("Sony Xperia 1 IV (pdx223 / XQ-CT72) UI flows", () => {
     expect(webAccessSelect.value).toBe("loopback");
     expect((screen.getByLabelText(/Scan nearby Wi-Fi APs/i) as HTMLInputElement).checked).toBe(true);
     expect((screen.getByLabelText(/Enable Bluetooth/i) as HTMLInputElement).checked).toBe(true);
-    fireEvent.change(screen.getByLabelText(/Pinned tag or commit/i), { target: { value: "v0.4.0" } });
+    fireEvent.change(screen.getByLabelText(/Pinned tag or commit/i), { target: { value: "v0.5.0" } });
     fireEvent.change(screen.getByLabelText(/Source archive SHA-256/i), { target: { value: "f".repeat(64) } });
 
     // Switching Web UI access to LAN displays an explicit plaintext HTTP warning

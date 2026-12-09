@@ -178,8 +178,8 @@ export function supportsRangoFrigateForRef(ref: string): boolean | null {
 }
 
 /**
- * Return true if a release tag is known to predate examples/kismet/ (v0.1.0, v0.2.x, v0.3.0).
- * Tags >= v0.3.1 (such as v0.4.0) and 40-char commit SHAs are allowed; on-device bootstrap also
+ * Return true if a release tag is known to predate examples/kismet/ (v0.1.0 through v0.4.0).
+ * Tags >= v0.4.1 (such as v0.5.0) and 40-char commit SHAs are allowed; on-device bootstrap also
  * verifies examples/kismet/setup.sh exists inside the SHA-256-verified archive.
  */
 export function isKnownKismetIncompatibleRef(ref: string): boolean {
@@ -190,7 +190,7 @@ export function isKnownKismetIncompatibleRef(ref: string): boolean {
   const minor = Number.parseInt(m[2]!, 10);
   const patch = m[3] !== undefined ? Number.parseInt(m[3], 10) : 0;
   if (major !== 0) return false;
-  return minor < 3 || (minor === 3 && patch === 0);
+  return minor < 4 || (minor === 4 && patch === 0);
 }
 
 export interface ConfigValidationResult {
@@ -441,7 +441,7 @@ export function validateHeadlessConfig(
       errors.push("Kismet example bootstrap requires a pinned release tag or 40-char commit SHA.");
     } else if (isKnownKismetIncompatibleRef(pinnedRef)) {
       errors.push(
-        `Pinned Kismet archive '${pinnedRef}' predates examples/kismet/ (added after v0.3.0). Pin a release tag >= v0.4.0 or a 40-char commit SHA containing examples/kismet/setup.sh.`
+        `Pinned Kismet archive '${pinnedRef}' predates examples/kismet/ (added after v0.4.0). Pin a release tag >= v0.5.0 or a 40-char commit SHA containing examples/kismet/setup.sh.`
       );
     }
     if (!SHA256_HEX_RE.test(cfg.kismet.pinnedArchiveSha256.trim())) {
