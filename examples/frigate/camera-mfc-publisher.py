@@ -1,15 +1,11 @@
 #!/usr/bin/env python3
-"""Supervises Pixel internal camera(s) -> hardware H.264 (Exynos MFC) -> RTSP publish.
+"""Supervises Pixel internal camera(s) -> hardware H.264 (Exynos MFC / WAVE6 VPU) -> RTSP publish.
 
 Pipes live NV12 frames from 1 or 2 concurrent internal phone cameras via a single
 `camera-ctl` CameraProvider process into dedicated hardware H.264 encoders
-(`mfc-encode` on GS101 Samsung Exynos MFC `/dev/video7`), then remuxes
-(`-c:v copy`, zero CPU re-encoding) via `ffmpeg` into Frigate's built-in `go2rtc`
-RTSP server (`rtsp://127.0.0.1:8554/<stream>`).
-
-Note: Tensor G5 (`rango`) Chips&Media WAVE VPU (`/dev/vpu`) does not expose a
-V4L2 M2M encoder backend yet, so internal-camera publishing currently requires
-GS101 Exynos MFC.
+(`mfc-encode` on GS101 Samsung Exynos MFC `/dev/video7` or Tensor G5 Chips&Media
+WAVE6 VPU `/dev/vpu`), then remuxes (`-c:v copy`, zero CPU re-encoding) via
+`ffmpeg` into Frigate's built-in `go2rtc` RTSP server (`rtsp://127.0.0.1:8554/<stream>`).
 
 Examples:
   # Dual rear lenses (Ultrawide 0.3 + Telephoto 0.4 on Pixel 6 Pro):

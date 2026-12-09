@@ -224,11 +224,26 @@ def read_bootloader_version(
     return next(iter(found))
 
 
+def slot_switch_allowed(value: str | bool | None) -> bool:
+    """Parse BOOTCTRL_ALLOW_SLOT_SWITCH (defaults to True when unset/empty; fail-closed on unknown values)."""
+    if value is None or value is True:
+        return True
+    if value is False:
+        return False
+    norm = str(value).strip().lower()
+    if norm in ("", "1", "true", "yes", "on"):
+        return True
+    if norm in ("0", "false", "no", "off"):
+        return False
+    return False
+
+
 def read_config(path: pathlib.Path = pathlib.Path("/etc/headless-phone/bootctrl.conf")) -> dict[str, str]:
     cfg: dict[str, str] = {
         "BOOTCTRL_BACKEND": "none",
         "BOOT_DEVICE": "",
         "BOOTCTRL_ALLOW_BOOTLOADERS": "",
+        "BOOTCTRL_ALLOW_SLOT_SWITCH": "1",
     }
     if not path.is_file():
         return cfg
@@ -2570,6 +2585,7 @@ def set_active_slot(
     backend: str | None = None,
     boot_device: str | None = None,
     allow_bootloaders: str | None = None,
+    allow_slot_switch: bool | str | None = None,
     bootloader: str | None = None,
     current_slot: int | str | None = None,
     allow_unconfirmed_current: bool = False,
@@ -2582,15 +2598,26 @@ def set_active_slot(
     dev_root: pathlib.Path = pathlib.Path("/dev"),
 ) -> tuple[bool, str]:
     """Atomically set the active A/B slot with allowlist gate, flock(LOCK_EX), O_DSYNC, fsync, and read-back verify."""
-    cfg = read_config() if (backend is None or boot_device is None or allow_bootloaders is None) else {}
+    cfg = (
+        read_config()
+        if (backend is None or boot_device is None or allow_bootloaders is None or allow_slot_switch is None)
+        else {}
+    )
     eff_backend = backend if backend is not None else cfg.get("BOOTCTRL_BACKEND", "none")
     eff_boot_dev = boot_device if boot_device is not None else cfg.get("BOOT_DEVICE", "")
     eff_allow_bl = allow_bootloaders if allow_bootloaders is not None else cfg.get("BOOTCTRL_ALLOW_BOOTLOADERS", "")
+    eff_allow_switch = (
+        slot_switch_allowed(allow_slot_switch)
+        if allow_slot_switch is not None
+        else slot_switch_allowed(cfg.get("BOOTCTRL_ALLOW_SLOT_SWITCH", "1"))
+    )
 
     if eff_backend == "none":
         return False, "bootctrl backend is 'none'; cannot switch active A/B slot"
     if eff_backend not in SUPPORTED_BACKENDS:
         return False, f"unsupported bootctrl backend '{eff_backend}'"
+    if not eff_allow_switch:
+        return False, "BOOTCTRL_ALLOW_SLOT_SWITCH is disabled; refusing A/B slot switch (mark-boot-ok only)"
 
     try:
         tgt = normalize_slot(target_slot)

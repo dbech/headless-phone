@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Build pure-bionic Pixel 6 / 6 Pro AoC Context Hub USF sensor worker + shim.
+# Build pure-bionic Pixel Tensor (GS101 / Tensor G5) AoC Context Hub USF sensor
+# worker + shim.
 #
 # Links against tiny synthetic LIBC-versioned stub shared libraries generated
 # on the fly (zero Android headers, zero NDK, zero proprietary blobs).

@@ -43,6 +43,9 @@ ROOTFS_OUT="${OUT_DIR}/rootfs"
 STAGE_DIR=""
 CONF_STAGE=""
 TPU_STAGE=""
+LM_STAGE=""
+VPU_STAGE=""
+GXP_STAGE=""
 CAMERA_STAGE=""
 GPU_STAGE=""
 SENSORS_STAGE=""
@@ -57,17 +60,22 @@ INSTALL_BTOP="${INSTALL_BTOP:-1}"
 BTOP_DEB_PATH="${BTOP_DEB_PATH:-}"
 DEFAULT_GS101_RUNTIME="0"
 DEFAULT_PIXEL_ACCEL_RUNTIME="0"
+DEFAULT_LGA_RUNTIME="0"
 if [[ "${DEVICE_SOC:-}" == "gs101" ]]; then
   DEFAULT_GS101_RUNTIME="1"
   DEFAULT_PIXEL_ACCEL_RUNTIME="1"
 elif [[ "${DEVICE_SOC:-}" == "lga" ]]; then
   DEFAULT_PIXEL_ACCEL_RUNTIME="1"
+  DEFAULT_LGA_RUNTIME="1"
 fi
 BUILD_TPU_RUNTIME="${BUILD_TPU_RUNTIME:-${DEFAULT_PIXEL_ACCEL_RUNTIME}}"
-BUILD_CAMERA_RUNTIME="${BUILD_CAMERA_RUNTIME:-${DEFAULT_GS101_RUNTIME}}"
+BUILD_LM_RUNTIME="${BUILD_LM_RUNTIME:-${DEFAULT_LGA_RUNTIME}}"
+BUILD_VPU_RUNTIME="${BUILD_VPU_RUNTIME:-${DEFAULT_LGA_RUNTIME}}"
+BUILD_GXP_RUNTIME="${BUILD_GXP_RUNTIME:-${DEFAULT_LGA_RUNTIME}}"
+BUILD_CAMERA_RUNTIME="${BUILD_CAMERA_RUNTIME:-${DEFAULT_PIXEL_ACCEL_RUNTIME}}"
 BUILD_GPU_RUNTIME="${BUILD_GPU_RUNTIME:-${DEFAULT_PIXEL_ACCEL_RUNTIME}}"
-BUILD_SENSORS_RUNTIME="${BUILD_SENSORS_RUNTIME:-${DEFAULT_GS101_RUNTIME}}"
-BUILD_GNSS_RUNTIME="${BUILD_GNSS_RUNTIME:-${DEFAULT_GS101_RUNTIME}}"
+BUILD_SENSORS_RUNTIME="${BUILD_SENSORS_RUNTIME:-${DEFAULT_PIXEL_ACCEL_RUNTIME}}"
+BUILD_GNSS_RUNTIME="${BUILD_GNSS_RUNTIME:-${DEFAULT_PIXEL_ACCEL_RUNTIME}}"
 
 if [[ "${BOOTSTRAP_MODE}" == "auto" ]]; then
   if [[ "$(id -u)" -eq 0 ]]; then
@@ -111,7 +119,7 @@ CONF_STAGE="$(mktemp -d "/tmp/headless-conf-${DEVICE}-XXXXXX")"
 chmod 0755 "${CONF_STAGE}"
 TMP_RAW_IMG="${ROOTFS_OUT}/.rootfs-${DEVICE}.ext4.tmp"
 TMP_DOCKER_KEY=""
-trap 'rm -rf "${STAGE_DIR}" "${CONF_STAGE}" "${TPU_STAGE}" "${CAMERA_STAGE}" "${GPU_STAGE}" "${SENSORS_STAGE}" "${GNSS_STAGE}" "${BTOP_STAGE}" "${TMP_RAW_IMG}" "${TMP_DOCKER_KEY}"' EXIT
+trap 'rm -rf "${STAGE_DIR}" "${CONF_STAGE}" "${TPU_STAGE}" "${LM_STAGE}" "${VPU_STAGE}" "${GXP_STAGE}" "${CAMERA_STAGE}" "${GPU_STAGE}" "${SENSORS_STAGE}" "${GNSS_STAGE}" "${BTOP_STAGE}" "${TMP_RAW_IMG}" "${TMP_DOCKER_KEY}"' EXIT
 
 # Note: Debian trixie ships systemd-networkd inside systemd, and netplan.io renders
 # cloud-init v2 network-config (static IP + Wi-Fi) cleanly to networkd + wpa_supplicant.
@@ -168,6 +176,9 @@ EXTRA_MIRRORS=()
 DOCKER_HOOKS=()
 MODPROBE_HOOKS=()
 TPU_HOOKS=()
+LM_HOOKS=()
+VPU_HOOKS=()
+GXP_HOOKS=()
 CAMERA_HOOKS=()
 GPU_HOOKS=()
 SENSORS_HOOKS=()
@@ -213,6 +224,7 @@ fi
   printf 'BOOTCTRL_BACKEND=%s\n' "${BOOTCTRL_BACKEND:-none}"
   printf 'BOOT_DEVICE=%s\n' "${BOOT_DEVICE:-}"
   printf 'BOOTCTRL_ALLOW_BOOTLOADERS=%s\n' "${BOOTCTRL_ALLOW_BOOTLOADERS:-}"
+  printf 'BOOTCTRL_ALLOW_SLOT_SWITCH=%s\n' "${BOOTCTRL_ALLOW_SLOT_SWITCH:-1}"
 } > "${CONF_STAGE}/bootctrl.conf"
 {
   printf 'WIFI_MODULE=%s\n' "${WIFI_MODULE:-}"
@@ -286,6 +298,39 @@ if [[ "${BUILD_TPU_RUNTIME}" == "1" ]]; then
   )
 fi
 
+if [[ "${BUILD_LM_RUNTIME}" == "1" ]]; then
+  # Build pure-bionic arm64 LiteRT-LM Tensor NPU runner + Binder-free shims from tools/lm/ (zero Android blobs).
+  LM_STAGE="$(mktemp -d /tmp/headless-lm-build-XXXXXX)"
+  chmod 0755 "${LM_STAGE}"
+  bash "${REPO_ROOT}/tools/lm/build.sh" "${LM_STAGE}"
+  chmod 0755 "${LM_STAGE}" "${LM_STAGE}/shim"
+  LM_HOOKS+=(
+    --customize-hook="install -d -m 0755 \"\$1/usr/local/lib/headless-lm/shim\" && install -m 0755 '${LM_STAGE}/headless-lm-worker' \"\$1/usr/local/lib/headless-lm/headless-lm-worker\" && for f in libedgetpu_client.google.so libbinder_ndk.so libandroid.so libnativewindow.so libEGL.so libGLESv2.so libGLESv3.so liblog.so libmetrics_logger.so; do install -m 0755 \"${LM_STAGE}/shim/\${f}\" \"\$1/usr/local/lib/headless-lm/shim/\${f}\"; done"
+  )
+fi
+
+if [[ "${BUILD_VPU_RUNTIME}" == "1" ]]; then
+  # Build pure-bionic arm64 Tensor G5 Chips&Media WAVE6 VPU codec worker from tools/vpu/ (zero Android blobs).
+  VPU_STAGE="$(mktemp -d /tmp/headless-vpu-build-XXXXXX)"
+  chmod 0755 "${VPU_STAGE}"
+  bash "${REPO_ROOT}/tools/vpu/build.sh" "${VPU_STAGE}"
+  chmod 0755 "${VPU_STAGE}"
+  VPU_HOOKS+=(
+    --customize-hook="install -d -m 0755 \"\$1/usr/local/lib/headless-vpu\" && install -m 0755 '${VPU_STAGE}/headless-vpu-worker' \"\$1/usr/local/lib/headless-vpu/headless-vpu-worker\""
+  )
+fi
+
+if [[ "${BUILD_GXP_RUNTIME}" == "1" ]]; then
+  # Build pure-bionic arm64 Tensor G5 GXP Aurora DSP worker + shims from tools/gxp/ (zero Android blobs).
+  GXP_STAGE="$(mktemp -d /tmp/headless-gxp-build-XXXXXX)"
+  chmod 0755 "${GXP_STAGE}"
+  bash "${REPO_ROOT}/tools/gxp/build.sh" "${GXP_STAGE}"
+  chmod 0755 "${GXP_STAGE}" "${GXP_STAGE}/shim"
+  GXP_HOOKS+=(
+    --customize-hook="install -d -m 0755 \"\$1/usr/local/lib/headless-gxp/shim\" && install -m 0755 '${GXP_STAGE}/headless-gxp-worker' \"\$1/usr/local/lib/headless-gxp/headless-gxp-worker\" && install -m 0755 '${GXP_STAGE}/shim/libheadless_gxp_props.so' \"\$1/usr/local/lib/headless-gxp/shim/libheadless_gxp_props.so\" && install -m 0755 '${GXP_STAGE}/shim/gxp_metrics_logger.so' \"\$1/usr/local/lib/headless-gxp/shim/gxp_metrics_logger.so\""
+  )
+fi
+
 if [[ "${BUILD_CAMERA_RUNTIME}" == "1" ]]; then
   # Build pure-bionic arm64 Pixel camera HAL shims + capture worker from tools/camera/ (zero Android blobs).
   CAMERA_STAGE="$(mktemp -d /tmp/headless-camera-build-XXXXXX)"
@@ -320,13 +365,13 @@ if [[ "${BUILD_SENSORS_RUNTIME}" == "1" ]]; then
 fi
 
 if [[ "${BUILD_GNSS_RUNTIME}" == "1" ]]; then
-  # Build pure-bionic arm64 Broadcom BCM47765 GNSS standalone shims from tools/gnss/ (zero Android blobs).
+  # Build pure-bionic arm64 GNSS standalone shims (GS101 BCM47765 + Tensor G5 SLSI gnssd) from tools/gnss/ (zero Android blobs).
   GNSS_STAGE="$(mktemp -d /tmp/headless-gnss-build-XXXXXX)"
   chmod 0755 "${GNSS_STAGE}"
   bash "${REPO_ROOT}/tools/gnss/build.sh" "${GNSS_STAGE}"
   chmod 0755 "${GNSS_STAGE}" "${GNSS_STAGE}/shim"
   GNSS_HOOKS+=(
-    --customize-hook="install -d -m 0755 \"\$1/usr/local/lib/headless-gnss/shim\" && install -m 0755 '${GNSS_STAGE}/shim/libheadless_gnss_stubs.so' \"\$1/usr/local/lib/headless-gnss/shim/libheadless_gnss_stubs.so\" && install -m 0755 '${GNSS_STAGE}/shim/libcom.android.tethering.connectivity_native.so' \"\$1/usr/local/lib/headless-gnss/shim/libcom.android.tethering.connectivity_native.so\""
+    --customize-hook="install -d -m 0755 \"\$1/usr/local/lib/headless-gnss/shim\" && for f in libheadless_gnss_stubs.so libcom.android.tethering.connectivity_native.so libcustomgnss.so libsitril-gps.so; do install -m 0755 \"${GNSS_STAGE}/shim/\${f}\" \"\$1/usr/local/lib/headless-gnss/shim/\${f}\"; done"
   )
 fi
 
@@ -374,6 +419,9 @@ if [[ -n "${GITHUB_SHA:-}" ]]; then
   SYSTEM_BUNDLE_ARGS+=(--git-sha "${GITHUB_SHA}")
 fi
 if [[ -n "${TPU_STAGE}" ]]; then SYSTEM_BUNDLE_ARGS+=(--tpu-stage "${TPU_STAGE}"); fi
+if [[ -n "${LM_STAGE}" ]]; then SYSTEM_BUNDLE_ARGS+=(--lm-stage "${LM_STAGE}"); fi
+if [[ -n "${VPU_STAGE}" ]]; then SYSTEM_BUNDLE_ARGS+=(--vpu-stage "${VPU_STAGE}"); fi
+if [[ -n "${GXP_STAGE}" ]]; then SYSTEM_BUNDLE_ARGS+=(--gxp-stage "${GXP_STAGE}"); fi
 if [[ -n "${CAMERA_STAGE}" ]]; then SYSTEM_BUNDLE_ARGS+=(--camera-stage "${CAMERA_STAGE}"); fi
 if [[ -n "${GPU_STAGE}" ]]; then SYSTEM_BUNDLE_ARGS+=(--gpu-stage "${GPU_STAGE}"); fi
 if [[ -n "${SENSORS_STAGE}" ]]; then SYSTEM_BUNDLE_ARGS+=(--sensors-stage "${SENSORS_STAGE}"); fi
@@ -412,6 +460,9 @@ mmdebstrap \
   "${MODPROBE_HOOKS[@]}" \
   "${DOCKER_HOOKS[@]}" \
   "${TPU_HOOKS[@]}" \
+  "${LM_HOOKS[@]}" \
+  "${VPU_HOOKS[@]}" \
+  "${GXP_HOOKS[@]}" \
   "${CAMERA_HOOKS[@]}" \
   "${GPU_HOOKS[@]}" \
   "${SENSORS_HOOKS[@]}" \

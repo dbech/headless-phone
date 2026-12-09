@@ -8,11 +8,11 @@ USERPTR is used for both encode and decode because `smfc_parse_jpeg_header()`
 reads the JPEG header from userspace memory on decompression and supports
 arbitrary image sizes without MMAP's 4096-byte default compressed buffer cap.
 
-On Tensor G5 (Pixel 10 Pro Fold / `rango`), detects custom ioctl char drivers
-including Chips&Media JPU (`jpu.ko`, `/sys/class/jpu_codec`, `/dev/jpu*`,
-`/vendor/lib64/libhwjpeg.so`), Chips&Media WAVE VPU (`/sys/class/vpu_codec`),
-and Google BigOcean AV1 (`/sys/class/video_codec`) for `info` and clear
-diagnostics when no V4L2 M2M JPEG node exists.
+On Tensor G5 (Pixel 10 Pro Fold / `rango` / `lga`), reports hardware video
+backend availability (Chips&Media WAVE6 VPU `/dev/vpu` for H.264/HEVC/VP9/AV1)
+and clearly notes that Tensor G5 (`lga`) has no dedicated hardware JPEG (JPU)
+block (while still recognizing custom `jpu_codec` nodes if present on another
+SoC variant).
 
 Subcommands:
   - info:      inspect discovered V4L2 M2M JPEG and Tensor G5 JPU/VPU backends
@@ -44,6 +44,9 @@ except ImportError:
 
 
 DEFAULT_DEVICE = "/dev/video12"
+DEFAULT_VPU_LIB_DIR = pathlib.Path("/usr/local/lib/headless-vpu")
+WAVE6_ENCODERS: tuple[str, ...] = ("h264", "hevc", "av1")
+WAVE6_DECODERS: tuple[str, ...] = ("h264", "hevc", "vp9", "av1")
 PAGE_SIZE = 4096
 VIDEO_MAX_PLANES = 8
 MIN_DIM = 16
@@ -350,9 +353,10 @@ def discover_video_backends(
     dev_dir: pathlib.Path = pathlib.Path("/dev"),
     proc_modules: pathlib.Path = pathlib.Path("/proc/modules"),
     vendor_root: pathlib.Path = pathlib.Path("/vendor"),
+    vpu_lib_dir: pathlib.Path = DEFAULT_VPU_LIB_DIR,
     probe_ioctl: bool = False,
 ) -> dict[str, Any]:
-    """Discover Linux V4L2 M2M JPEG/video nodes and Tensor G5 JPU/VPU/BigOcean custom char drivers."""
+    """Discover Linux V4L2 M2M JPEG/video nodes and Tensor G5 WAVE6 VPU / custom codec backends."""
     v4l2_dec: list[dict[str, str]] = []
     v4l2_enc: list[dict[str, str]] = []
     v4l2_jpeg: list[dict[str, str]] = []
@@ -395,31 +399,60 @@ def discover_video_backends(
     c2_lib = vendor_root / "lib64" / "libgc2_vdi_vpu.so"
     c2_svc = vendor_root / "bin" / "hw" / "google.hardware.media.c2@3.0-service"
     hwjpeg_lib = vendor_root / "lib64" / "libhwjpeg.so"
+    worker_path = vpu_lib_dir / "headless-vpu-worker"
+    worker_present = worker_path.is_file()
 
     vpu_present = bool(vpu_entries or vpu_devs or "vpu" in mods)
     bigo_present = bool(bigo_entries or bigo_devs or "bigo" in mods)
     jpu_present = bool(jpu_entries or jpu_devs or "jpu" in mods)
     tg5_present = vpu_present or bigo_present or jpu_present
+    wave6_ready = bool(vpu_present and vpu_devs and c2_lib.is_file() and worker_present)
 
     has_v4l2 = bool(v4l2_dec or v4l2_enc or v4l2_jpeg)
     if has_v4l2:
         backend = "v4l2-m2m"
+    elif jpu_present:
+        backend = "tensor-g5-custom"
+    elif wave6_ready:
+        backend = "wave6-vpu"
     elif tg5_present:
         backend = "tensor-g5-custom"
     else:
         backend = "none"
 
+    note: str | None = None
+    if not has_v4l2 and vpu_present and not jpu_present:
+        note = (
+            "Tensor G5 (lga) has no dedicated hardware JPEG (JPU) block; "
+            "/dev/vpu provides Chips&Media WAVE6 video encode/decode (H.264/HEVC/VP9/AV1) "
+            "via mfc-encode/mfc-decode only."
+        )
+
     return {
         "backend": backend,
+        "jpeg_hardware_available": bool(v4l2_jpeg),
+        "note": note,
         "v4l2_m2m": {
             "decoders": v4l2_dec,
             "encoders": v4l2_enc,
             "jpeg": v4l2_jpeg,
         },
+        "wave6_vpu": {
+            "ready": wave6_ready,
+            "device": vpu_devs[0] if vpu_devs else None,
+            "devices": vpu_devs,
+            "vdi_lib": str(c2_lib),
+            "vdi_lib_present": c2_lib.is_file(),
+            "worker": str(worker_path),
+            "worker_present": worker_present,
+            "encoders": list(WAVE6_ENCODERS),
+            "decoders": list(WAVE6_DECODERS),
+        },
         "tensor_g5": {
             "present": tg5_present,
             "vpu": {
                 "present": vpu_present,
+                "ready": wave6_ready,
                 "sysfs_class": str(sysfs_root / "class" / "vpu_codec"),
                 "sysfs_entries": vpu_entries,
                 "devices": vpu_devs,
@@ -428,6 +461,10 @@ def discover_video_backends(
                 "codec2_lib_present": c2_lib.is_file(),
                 "codec2_service": str(c2_svc),
                 "codec2_service_present": c2_svc.is_file(),
+                "worker": str(worker_path),
+                "worker_present": worker_present,
+                "encoders": list(WAVE6_ENCODERS),
+                "decoders": list(WAVE6_DECODERS),
             },
             "bigocean": {
                 "present": bigo_present,
@@ -457,8 +494,22 @@ def format_tensor_g5_jpeg_diagnostic(info: dict[str, Any]) -> str:
         f"no Linux V4L2 M2M JPEG device found (such as Exynos SMFC {DEFAULT_DEVICE}). "
         f"Detected Tensor G5 Chips&Media JPU custom ioctl driver: jpu.ko "
         f"({jpu['sysfs_class']}, {devs}), served by vendor library {jpu['libhwjpeg']}. "
-        f"Tensor G5 (Pixel 10 Pro Fold) does not expose a V4L2 M2M JPEG interface; "
+        f"Tensor G5 does not expose a V4L2 M2M JPEG interface; "
         f"run `hw-jpeg info --json` to inspect discovered JPEG/video codec nodes."
+    )
+
+
+def format_tensor_g5_no_jpu_diagnostic(info: dict[str, Any]) -> str:
+    """Format a clear diagnostic on Tensor G5 (lga / rango), which has WAVE6 VPU but no JPU hardware block."""
+    vpu = info["tensor_g5"]["vpu"]
+    devs = ", ".join(vpu["devices"]) or "/dev/vpu"
+    return (
+        f"no hardware JPEG device available on Tensor G5 (lga): this SoC has no dedicated "
+        f"hardware JPEG (JPU) block (nor V4L2 M2M SMFC {DEFAULT_DEVICE}). "
+        f"Detected Chips&Media WAVE6 VPU ({devs}), which supports hardware video encode/decode "
+        f"(H.264/HEVC/VP9/AV1 via `mfc-encode`/`mfc-decode`) only; use software JPEG "
+        f"(libjpeg-turbo / Pillow / ffmpeg) for still images. "
+        f"Run `hw-jpeg info --json` for details."
     )
 
 
@@ -468,6 +519,7 @@ def discover_v4l2_jpeg(
     dev_dir: pathlib.Path = pathlib.Path("/dev"),
     proc_modules: pathlib.Path = pathlib.Path("/proc/modules"),
     vendor_root: pathlib.Path = pathlib.Path("/vendor"),
+    vpu_lib_dir: pathlib.Path = DEFAULT_VPU_LIB_DIR,
     probe_ioctl: bool = True,
 ) -> str | None:
     """Return the first discovered non-secure V4L2 M2M JPEG device path, or None."""
@@ -476,6 +528,7 @@ def discover_v4l2_jpeg(
         dev_dir=dev_dir,
         proc_modules=proc_modules,
         vendor_root=vendor_root,
+        vpu_lib_dir=vpu_lib_dir,
         probe_ioctl=probe_ioctl,
     )
     jpegs = info["v4l2_m2m"]["jpeg"]
@@ -491,6 +544,7 @@ def resolve_jpeg_device(
     dev_dir: pathlib.Path = pathlib.Path("/dev"),
     proc_modules: pathlib.Path = pathlib.Path("/proc/modules"),
     vendor_root: pathlib.Path = pathlib.Path("/vendor"),
+    vpu_lib_dir: pathlib.Path = DEFAULT_VPU_LIB_DIR,
     probe_ioctl: bool = True,
 ) -> str:
     """Resolve JPEG device: explicit `--device` > V4L2 M2M JPEG auto-discovery > GS101 fallback."""
@@ -501,6 +555,7 @@ def resolve_jpeg_device(
         dev_dir=dev_dir,
         proc_modules=proc_modules,
         vendor_root=vendor_root,
+        vpu_lib_dir=vpu_lib_dir,
         probe_ioctl=probe_ioctl,
     )
     jpegs = info["v4l2_m2m"]["jpeg"]
@@ -508,6 +563,8 @@ def resolve_jpeg_device(
         return str(jpegs[0]["device"])
     if info["tensor_g5"]["jpu"]["present"]:
         raise RuntimeError(format_tensor_g5_jpeg_diagnostic(info))
+    if info["tensor_g5"]["vpu"]["present"]:
+        raise RuntimeError(format_tensor_g5_no_jpu_diagnostic(info))
     return DEFAULT_DEVICE
 
 
@@ -650,6 +707,8 @@ def _run_smfc_m2m(
             info = discover_video_backends(probe_ioctl=False)
             if info["tensor_g5"]["jpu"]["present"]:
                 raise RuntimeError(format_tensor_g5_jpeg_diagnostic(info)) from exc
+            if info["tensor_g5"]["vpu"]["present"]:
+                raise RuntimeError(format_tensor_g5_no_jpu_diagnostic(info)) from exc
         raise
     out_on = False
     cap_on = False
@@ -791,15 +850,26 @@ def _print_backends_human(info: dict[str, Any]) -> None:
     print(f"[hw-jpeg] backend={info['backend']}")
     jpegs = info["v4l2_m2m"]["jpeg"]
     print(f"  V4L2 M2M JPEG: {[j['device'] for j in jpegs]}")
+    print(f"  Hardware JPEG: {'available' if info.get('jpeg_hardware_available') else 'unavailable'}")
     tg5 = info["tensor_g5"]
     if tg5["present"]:
+        vpu = tg5["vpu"]
+        if vpu["present"]:
+            print(
+                f"  WAVE6 VPU:     devices={vpu['devices'] or vpu['sysfs_entries']} "
+                f"(ready={'yes' if vpu.get('ready') else 'no'}, video-only: "
+                f"enc={','.join(vpu.get('encoders', ()))}, dec={','.join(vpu.get('decoders', ()))})"
+            )
         jpu = tg5["jpu"]
-        print(
-            f"  Tensor G5 JPU: present={jpu['present']} "
-            f"devices={jpu['devices'] or jpu['sysfs_entries']} "
-            f"module={'loaded' if jpu['module_loaded'] else 'unloaded'} "
-            f"libhwjpeg={'ok' if jpu['libhwjpeg_present'] else 'missing'}"
-        )
+        if jpu["present"]:
+            print(
+                f"  Tensor G5 JPU: present={jpu['present']} "
+                f"devices={jpu['devices'] or jpu['sysfs_entries']} "
+                f"module={'loaded' if jpu['module_loaded'] else 'unloaded'} "
+                f"libhwjpeg={'ok' if jpu['libhwjpeg_present'] else 'missing'}"
+            )
+    if info.get("note"):
+        print(f"  Note:          {info['note']}")
 
 
 def build_parser() -> argparse.ArgumentParser:

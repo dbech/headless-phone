@@ -8,7 +8,7 @@
 
 import { buildBootBundleWantedFiles, finalizeBootBundle } from "../archive/boot-bundle";
 import { StreamingTarExtractor } from "../archive/tar";
-import { expectedFrigateCliLayoutForRef } from "../config/schema";
+import { expectedFrigateCliLayoutForRef, supportsRangoFrigateForRef } from "../config/schema";
 import { assertSha256Match, StreamingSha256 } from "../crypto/sha256";
 import {
   BLOCK_SIZE,
@@ -359,6 +359,7 @@ async function handlePrepareUserdata(
           "Selected rootfs image mixes legacy headless-*.py tools and renamed CLI tools; refusing Frigate bootstrap."
         );
       }
+      const isLga = req.requireFrigateCaps.deviceSoc?.toLowerCase() === "lga";
       const ok = req.requireFrigateCaps.internalCamera
         ? capabilities.supportsFrigateInternalCamera
         : capabilities.supportsFrigateExternalOnly;
@@ -367,7 +368,17 @@ async function handlePrepareUserdata(
           "Selected rootfs image does not include tpu-ctl, mfc-encode, camera-ctl (or a matching legacy v0.2.x set), and Docker Compose required for the Frigate NVR example preset."
         );
       }
+      if (isLga && req.requireFrigateCaps.internalCamera && !capabilities.supportsRangoFrigateInternalCamera) {
+        throw new Error(
+          "Selected rootfs image does not include /usr/local/lib/headless-vpu/headless-vpu-worker required for Tensor G5 (rango) internal-camera Frigate support."
+        );
+      }
       const pinnedRef = req.requireFrigateCaps.pinnedRef?.trim() ?? "";
+      if (isLga && pinnedRef && supportsRangoFrigateForRef(pinnedRef) === false) {
+        throw new Error(
+          `Incompatible Frigate pin '${pinnedRef}': archive predates Tensor G5 (rango) Buenos Edge TPU / WAVE6 VPU support. Pin v0.4.0+ or a commit SHA containing the rango Frigate backend.`
+        );
+      }
       const expectedLayout = pinnedRef ? expectedFrigateCliLayoutForRef(pinnedRef) : null;
       if (expectedLayout && capabilities.cliLayout !== expectedLayout) {
         const pinDesc =

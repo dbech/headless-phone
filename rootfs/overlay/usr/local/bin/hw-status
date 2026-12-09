@@ -940,12 +940,9 @@ def _collect_lga_status(root: pathlib.Path, dev_info: dict[str, str]) -> dict[st
     else:
         gxp_detail = "no /dev/gxp or /sys/class/gxp"
 
-    # Video / Image Codecs (WAVE VPU, BigOcean AV1, Chips&Media JPU)
+    # Video Codec: Chips&Media WAVE6 VPU (/dev/vpu — H.264/HEVC/VP9/AV1).
+    # Tensor G5 (lga) has no separate BigOcean AV1 or Chips&Media JPU hardware block.
     vpu_devs = [e.name for e in _safe_iterdir(sysfs / "class" / "vpu_codec")]
-    bigo_devs = [e.name for e in _safe_iterdir(sysfs / "class" / "video_codec")]
-    jpu_class = [e.name for e in _safe_iterdir(sysfs / "class" / "jpu_codec")]
-    jpu_dev_nodes = [p.name for p in _safe_glob(dev, "jpu*")]
-    jpu_ready = bool(jpu_class or jpu_dev_nodes)
 
     # Optics: LWIS Dublin ISP cameras, LM3644 flash, Tarasque ToF
     lwis_nodes = _safe_glob(dev, "lwis-*")
@@ -1083,21 +1080,9 @@ def _collect_lga_status(root: pathlib.Path, dev_info: dict[str, str]) -> dict[st
         },
         "vpu_codec": {
             "ready": bool(vpu_devs),
-            "detail": f"Chips&Media WAVE VPU ({', '.join(vpu_devs)})"
+            "detail": f"Chips&Media WAVE6 VPU ({', '.join(vpu_devs)}, H.264/HEVC/VP9/AV1)"
             if vpu_devs
             else "no /sys/class/vpu_codec device",
-        },
-        "bigo_codec": {
-            "ready": bool(bigo_devs),
-            "detail": f"Google BigOcean AV1 ({', '.join(bigo_devs)})"
-            if bigo_devs
-            else "no /sys/class/video_codec device",
-        },
-        "jpeg_codec": {
-            "ready": jpu_ready,
-            "detail": f"Chips&Media JPU JPEG ({', '.join(jpu_class or jpu_dev_nodes)})"
-            if jpu_ready
-            else "no /sys/class/jpu_codec device",
         },
         "cameras": {
             "ready": len(lwis_nodes) > 0,

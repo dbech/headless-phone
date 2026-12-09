@@ -1,10 +1,18 @@
 /*
- * Pure-bionic ARM64 AoC Context Hub USF sensor worker for Pixel 6 / 6 Pro.
+ * Pure-bionic ARM64 AoC Context Hub USF sensor worker for Pixel Tensor
+ * (GS101 Pixel 6 / 6 Pro and Tensor G5 `lga` Pixel 10 Pro Fold `rango`).
  *
  * Drives Google's Always-On Compute (AoC) USF sensor hub directly via the
  * device's read-only /vendor/lib64/sensors.usf.so over /dev/acd-com.google.usf
  * (bound to aoc_channel_dev) with zero Android init, zero servicemanager, and
  * zero proprietary binary redistribution.
+ *
+ * Verified identical ABI on both GS101 and Tensor G5 (`lga`) `sensors.usf.so`:
+ *   - `sensorsHalGetSubHal_2_1(&ver)` -> `UsfSensorHalV2_X *subhal`
+ *   - `*(void **)((char *)subhal + 16)` -> `usf::SensorHal *mSensorHal`
+ *   - `*(void **)((char *)sensor_hal + 560)` -> `usf::ISensorHalEventCallback *`
+ *   - `ISensorHalEventCallback::vtable[2]` -> `PostEvents(vector<Event> const&, bool)`
+ *   - `SensorInfo` = 112 bytes, `Event` = 80 bytes (`0x50`)
  *
  * Stdout cleanliness: duplicates original fd 1 to g_out_fd and redirects fd 1
  * -> fd 2 before loading vendor libraries, so stdout emits strictly pure JSON /
@@ -12,7 +20,7 @@
  *
  * Usage:
  *   headless-sensors-worker list
- *   headless-sensors-worker read <handle_csv> <period_ns> <max_samples> <timeout_ms>
+ *   headless-sensors-worker read <handle_csv> <period_ns> <max_samples> <timeout_ms> [include_meta] [per_sensor_samples]
  *
  * License: AGPL-3.0-only
  */
@@ -104,14 +112,25 @@ struct cpp_event_vec {
 };
 
 #define SENSOR_TYPE_ADDITIONAL_INFO 33
+#define SENSOR_FLAG_REPORTING_MODE_MASK 0x0Eu
 #define MAX_HANDLES 64
 
 static int g_out_fd = 1;
 static int g_stop = 0;
 static int g_emitted = 0;
 static int g_max_samples = 0;
+static int g_per_sensor_target = 0;
 static int g_include_meta = 0;
 static int g_write_lock = 0;
+
+/* Per-handle target tracking (used when g_per_sensor_target > 0) so fast IMUs
+ * cannot starve slower-warmup sensors (e.g. barometer) before timeout. */
+static int g_num_tracked = 0;
+static int g_activate_done = 0;
+static int g_track_handles[MAX_HANDLES];
+static int g_track_targets[MAX_HANDLES];
+static int g_track_counts[MAX_HANDLES];
+static int g_track_active[MAX_HANDLES];
 
 static void on_signal(int sig) {
     (void)sig;
@@ -130,6 +149,23 @@ static void write_json_str(int fd, const char *s) {
     dprintf(fd, "\"");
 }
 
+static int all_active_targets_met(void) {
+    if (!__atomic_load_n(&g_activate_done, __ATOMIC_ACQUIRE)) {
+        return 0;
+    }
+    int active_any = 0;
+    for (int i = 0; i < g_num_tracked; i++) {
+        if (!__atomic_load_n(&g_track_active[i], __ATOMIC_ACQUIRE)) {
+            continue;
+        }
+        active_any = 1;
+        if (__atomic_load_n(&g_track_counts[i], __ATOMIC_ACQUIRE) < g_track_targets[i]) {
+            return 0;
+        }
+    }
+    return active_any;
+}
+
 static void post_events_cb(void *self, const struct cpp_event_vec *vec, int wakeup) {
     (void)self;
     if (__atomic_load_n(&g_stop, __ATOMIC_ACQUIRE) || !vec || !vec->begin || vec->end <= vec->begin) {
@@ -141,9 +177,17 @@ static void post_events_cb(void *self, const struct cpp_event_vec *vec, int wake
             continue;
         }
         int cur = __sync_add_and_fetch(&g_emitted, 1);
-        if (g_max_samples > 0 && cur > g_max_samples) {
+        if (g_per_sensor_target <= 0 && g_max_samples > 0 && cur > g_max_samples) {
             __atomic_store_n(&g_stop, 1, __ATOMIC_RELEASE);
             break;
+        }
+        if (g_per_sensor_target > 0) {
+            for (int i = 0; i < g_num_tracked; i++) {
+                if (g_track_handles[i] == e->sensorHandle) {
+                    __sync_add_and_fetch(&g_track_counts[i], 1);
+                    break;
+                }
+            }
         }
         while (__sync_lock_test_and_set(&g_write_lock, 1)) {
             /* spin briefly for serialized JSON line output */
@@ -156,7 +200,12 @@ static void post_events_cb(void *self, const struct cpp_event_vec *vec, int wake
             e->data[0], e->data[1], e->data[2], e->data[3], e->data[4], e->data[5]
         );
         __sync_lock_release(&g_write_lock);
-        if (g_max_samples > 0 && cur >= g_max_samples) {
+        if (g_per_sensor_target > 0) {
+            if (all_active_targets_met()) {
+                __atomic_store_n(&g_stop, 1, __ATOMIC_RELEASE);
+                break;
+            }
+        } else if (g_max_samples > 0 && cur >= g_max_samples) {
             __atomic_store_n(&g_stop, 1, __ATOMIC_RELEASE);
             break;
         }
@@ -187,6 +236,23 @@ static int parse_handle_csv(const char *csv, int *handles, int max_n) {
         }
     }
     return count;
+}
+
+static int target_for_handle(const struct hidl_sensor_info *list, int n, int handle, int per_sensor) {
+    if (per_sensor <= 1) {
+        return 1;
+    }
+    for (int i = 0; i < n; i++) {
+        if (list[i].sensorHandle == handle) {
+            uint32_t reporting_mode = list[i].flags & SENSOR_FLAG_REPORTING_MODE_MASK;
+            if (reporting_mode != 0 || list[i].minDelay <= 0) {
+                /* On-change / one-shot / special sensors emit a single initial reading while idle. */
+                return 1;
+            }
+            return per_sensor;
+        }
+    }
+    return per_sensor;
 }
 
 int main(int argc, char **argv, char **envp) {
@@ -242,7 +308,7 @@ int main(int argc, char **argv, char **envp) {
         _exit(1);
     }
 
-    /* Wire direct EventCallback slot at mSensorHal + 560 */
+    /* Wire direct ISensorHalEventCallback slot at mSensorHal + 560 (GS101 & Tensor G5) */
     *(void **)((char *)sensor_hal + 560) = &g_cb_obj;
 
     const struct hidl_sensor_info *list = NULL;
@@ -282,9 +348,25 @@ int main(int argc, char **argv, char **envp) {
         if (argc >= 7 && strcmp(argv[6], "1") == 0) {
             g_include_meta = 1;
         }
+        if (argc >= 8) {
+            long ps = strtol(argv[7], NULL, 10);
+            if (ps > 0) {
+                g_per_sensor_target = (int)ps;
+            }
+        }
         if (nh <= 0) {
             fprintf(stderr, "headless-sensors-worker: no valid sensor handles specified\n");
             _exit(2);
+        }
+
+        if (g_per_sensor_target > 0) {
+            g_num_tracked = nh;
+            for (int i = 0; i < nh; i++) {
+                g_track_handles[i] = handles[i];
+                g_track_targets[i] = target_for_handle(list, n, handles[i], g_per_sensor_target);
+                g_track_counts[i] = 0;
+                g_track_active[i] = 0;
+            }
         }
 
         int enabled[MAX_HANDLES];
@@ -293,6 +375,9 @@ int main(int argc, char **argv, char **envp) {
             hal_batch(sensor_hal, handles[i], period_ns, 0);
             if (hal_activate(sensor_hal, handles[i], 1) == 0) {
                 enabled[n_enabled++] = handles[i];
+                if (g_per_sensor_target > 0) {
+                    __atomic_store_n(&g_track_active[i], 1, __ATOMIC_RELEASE);
+                }
             } else {
                 fprintf(stderr, "headless-sensors-worker: WARN activate handle %d failed\n", handles[i]);
             }
@@ -300,6 +385,12 @@ int main(int argc, char **argv, char **envp) {
         if (n_enabled == 0) {
             fprintf(stderr, "headless-sensors-worker: failed to activate any requested sensors\n");
             _exit(1);
+        }
+        if (g_per_sensor_target > 0) {
+            __atomic_store_n(&g_activate_done, 1, __ATOMIC_RELEASE);
+            if (all_active_targets_met()) {
+                __atomic_store_n(&g_stop, 1, __ATOMIC_RELEASE);
+            }
         }
 
         int64_t deadline = (timeout_ms > 0) ? (now_ms() + timeout_ms) : 0;

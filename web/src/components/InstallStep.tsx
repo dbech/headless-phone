@@ -341,6 +341,7 @@ export function InstallStep(props: Props) {
             ? {
                 internalCamera: deviceSupportsInternalCameras && config.frigate.cameraMode === "internal",
                 pinnedRef: config.frigate.pinnedRef.trim(),
+                deviceSoc: device.soc,
               }
             : undefined;
 

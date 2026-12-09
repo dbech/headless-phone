@@ -1610,8 +1610,15 @@ class TestTpuZmqBridge(unittest.TestCase):
                 self.assertEqual(r_syn.returncode, 0, r_syn.stderr)
 
                 setup_text = setup_path.read_text(encoding="utf-8")
-                self.assertIn("-c /dev/abrolhos && -x /usr/local/lib/headless-tpu/headless-tpu-worker", setup_text)
-                self.assertIn("-x /usr/local/lib/headless-camera/headless-camera-worker && -c /dev/video7", setup_text)
+                self.assertIn(
+                    "( -c /dev/abrolhos || -c /dev/edgetpu-soc || -c /dev/buenos ) && -x /usr/local/lib/headless-tpu/headless-tpu-worker",
+                    setup_text,
+                )
+                self.assertIn("-x /usr/local/lib/headless-camera/headless-camera-worker", setup_text)
+                self.assertIn(
+                    "[[ -c /dev/video7 ]] || [[ -c /dev/vpu && -x /usr/local/lib/headless-vpu/headless-vpu-worker ]]",
+                    setup_text,
+                )
 
                 fake_bin = pathlib.Path(td) / "bin"
                 fake_bin.mkdir()
@@ -2980,42 +2987,59 @@ class TestCameraMfcPublisher(unittest.TestCase):
 
 
 class TestRangoFrigateSupport(unittest.TestCase):
-    def test_rango_camera_rejection_cpu_default_and_backward_compat(self) -> None:
+    def test_rango_camera_wave6_vpu_and_buenos_tpu_support(self) -> None:
         setup_path = REPO_ROOT / "examples" / "frigate" / "setup.sh"
         for p in (BRIDGE_PATH, PUB_PATH, CFG_PATH, setup_path):
             self.assertNotIn(b"\r", p.read_bytes(), f"CRLF detected in {p.name}")
 
-        # Default CAMERA_ALIASES stays 100% unchanged for Pixel 6 / 6 Pro (GS101);
-        # Frigate-only rango camera aliases are deferred until a WAVE VPU encoder exists.
-        self.assertEqual(
-            cfg_mod.CAMERA_ALIASES,
-            {
-                "rear": ("0", "pixel_rear"),
-                "front": ("1", "pixel_front"),
-                "wide": ("0.2", "pixel_wide"),
-                "ultrawide": ("0.3", "pixel_ultrawide"),
-                "telephoto": ("0.4", "pixel_telephoto"),
-                "tele": ("0.4", "pixel_telephoto"),
-            },
-        )
-        self.assertFalse(hasattr(cfg_mod, "RANGO_CAMERA_ALIASES"))
+        # GS101 aliases stay intact alongside Pixel 10 Pro Fold (rango) foldable front aliases.
+        for alias, expected in (
+            ("rear", ("0", "pixel_rear")),
+            ("front", ("1", "pixel_front")),
+            ("wide", ("0.2", "pixel_wide")),
+            ("ultrawide", ("0.3", "pixel_ultrawide")),
+            ("telephoto", ("0.4", "pixel_telephoto")),
+            ("tele", ("0.4", "pixel_telephoto")),
+            ("front_outer", ("1.5", "pixel_front_outer")),
+            ("outer_front", ("1.5", "pixel_front_outer")),
+            ("front_inner", ("1.6", "pixel_front_inner")),
+            ("inner_front", ("1.6", "pixel_front_inner")),
+        ):
+            self.assertEqual(cfg_mod.CAMERA_ALIASES[alias], expected)
 
-        # Bridge, publisher, config, and setup.sh keep honest hardware claims (no fake WAVE encoder,
-        # no default Buenos TPU enablement until verified, no contradictory rango camera examples)
+        self.assertEqual(
+            cfg_mod.resolve_camera_selection("front_outer"),
+            [("pixel_front_outer", "1.5")],
+        )
+        self.assertEqual(
+            cfg_mod.resolve_camera_selection("front_inner"),
+            [("pixel_front_inner", "1.6")],
+        )
+        self.assertEqual(
+            cfg_mod.resolve_camera_selection("wide,telephoto"),
+            [("pixel_wide", "0.2"), ("pixel_telephoto", "0.4")],
+        )
+        self.assertEqual(
+            cfg_mod.resolve_camera_selection("rear,front"),
+            [("pixel_rear", "0"), ("pixel_front", "1")],
+        )
+
+        # Bridge, publisher, and setup.sh enable both Buenos TPU and Tensor G5 WAVE6 VPU + Dublin cameras.
         bridge_text = BRIDGE_PATH.read_text(encoding="utf-8")
         pub_text = PUB_PATH.read_text(encoding="utf-8")
-        cfg_text = CFG_PATH.read_text(encoding="utf-8")
         setup_text = setup_path.read_text(encoding="utf-8")
         self.assertIn("/dev/abrolhos", bridge_text)
         self.assertIn("/dev/buenos", bridge_text)
         self.assertIn("Exynos MFC", pub_text)
-        self.assertNotIn("WAVE VPU", cfg_text)
+        self.assertIn("WAVE6 VPU", pub_text)
         self.assertIn("/dev/abrolhos", setup_text)
-        self.assertNotIn("-c /dev/buenos", setup_text)
-        self.assertNotIn("front_outer", setup_text)
-        self.assertNotIn("front_inner", setup_text)
-        self.assertNotIn("(Exynos MFC / WAVE VPU)", setup_text)
-        self.assertIn("internal camera Frigate publishing is not supported", setup_text)
+        self.assertIn("-c /dev/edgetpu-soc", setup_text)
+        self.assertIn("-c /dev/buenos", setup_text)
+        self.assertIn("-c /dev/vpu", setup_text)
+        self.assertIn("/usr/local/lib/headless-vpu/headless-vpu-worker", setup_text)
+        self.assertIn("front_outer", setup_text)
+        self.assertIn("front_inner", setup_text)
+        self.assertNotIn("internal camera Frigate publishing is not supported", setup_text)
         self.assertIn("--no-camera", setup_text)
 
 

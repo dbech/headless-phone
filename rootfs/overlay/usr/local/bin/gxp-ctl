@@ -1,0 +1,833 @@
+#!/usr/bin/env python3
+"""Google Tensor GXP Aurora DSP CLI (`gxp-ctl`).
+
+Controls and inspects the Google GXP (Aurora DSP, `gxp_ganymede` on Pixel 10
+Pro Fold `rango` / Tensor G5 `lga`) directly under vanilla Debian arm64 Linux
+via `/dev/gxp` and Android's read-only `/vendor/lib64/libgxp.so` running under
+the ephemeral `/run/headless-bionic` runtime — zero Android init, zero Binder,
+zero proprietary binary redistribution.
+
+Subcommands:
+  setup     Extract ephemeral /run/headless-bionic runtime from super (idempotent).
+  teardown  Remove ephemeral /run/headless-bionic runtime.
+  status    Show GXP device node, driver, firmware, DVFS clocks, PM, and thermal.
+  info      Query live GXP sysfs + libgxp.so GxpCapi capabilities and device spec.
+  probe     Acquire/release a GXP virtual device + wakelock and verify clean idle.
+
+License: AGPL-3.0-only
+"""
+
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import json
+import os
+import pathlib
+import subprocess
+import sys
+import time
+from typing import Any
+
+DEFAULT_LIB_DIR = pathlib.Path("/usr/local/lib/headless-gxp")
+DEFAULT_RUNTIME_DIR = pathlib.Path("/run/headless-bionic")
+DEFAULT_DEV_DIR = pathlib.Path("/dev")
+DEFAULT_SYSFS_ROOT = pathlib.Path("/sys")
+DEFAULT_VENDOR_DIR = pathlib.Path("/vendor/lib64")
+DEFAULT_VENDOR_FW_DIR = pathlib.Path("/vendor/firmware")
+
+POWER_STATE_MAP: dict[str, int] = {
+    "off": 0,
+    "ready": 1,
+    "uud": 10,
+    "sud": 11,
+    "ud": 12,
+    "nom": 13,
+    "od": 14,
+}
+POWER_STATE_NAMES: dict[int, str] = {v: k.upper() for k, v in POWER_STATE_MAP.items()}
+
+
+def _load_bionic_helper() -> Any:
+    candidates = [
+        pathlib.Path(__file__).resolve().parent.parent / "lib" / "headless_bionic.py",
+        pathlib.Path("/usr/local/lib/headless_bionic.py"),
+    ]
+    for path in candidates:
+        if path.is_file():
+            spec = importlib.util.spec_from_file_location("headless_bionic", path)
+            if spec and spec.loader:
+                mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(mod)
+                return mod
+    raise RuntimeError("unable to locate headless_bionic.py")
+
+
+def _read_text(path: pathlib.Path) -> str | None:
+    try:
+        val = path.read_text(encoding="utf-8", errors="replace").strip()
+        return val if val else None
+    except OSError:
+        return None
+
+
+def _read_int(path: pathlib.Path) -> int | None:
+    raw = _read_text(path)
+    if raw is None:
+        return None
+    try:
+        return int(raw.split()[0], 0)
+    except ValueError:
+        return None
+
+
+def _read_int_list(path: pathlib.Path) -> list[int] | None:
+    raw = _read_text(path)
+    if raw is None:
+        return None
+    vals: list[int] = []
+    for tok in raw.split():
+        try:
+            vals.append(int(tok, 0))
+        except ValueError:
+            return None
+    return vals
+
+
+def _parse_uevent(path: pathlib.Path) -> dict[str, str]:
+    out: dict[str, str] = {}
+    raw = _read_text(path)
+    if not raw:
+        return out
+    for line in raw.splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            out[k.strip()] = v.strip()
+    return out
+
+
+def _read_driver_name(sysfs_dir: pathlib.Path | None) -> str | None:
+    if sysfs_dir is None:
+        return None
+    drv_link = sysfs_dir / "driver"
+    try:
+        if drv_link.is_symlink():
+            target = os.readlink(drv_link)
+            base = os.path.basename(target.rstrip("/\\"))
+            if base:
+                return base
+    except OSError:
+        pass
+    uevent = _parse_uevent(sysfs_dir / "uevent")
+    drv = uevent.get("DRIVER")
+    return drv if drv else None
+
+
+def _read_of_compatible(sysfs_dir: pathlib.Path | None) -> list[str]:
+    if sysfs_dir is None:
+        return []
+    out: list[str] = []
+    comp_file = sysfs_dir / "of_node" / "compatible"
+    try:
+        raw_bytes = comp_file.read_bytes()
+        for chunk in raw_bytes.split(b"\x00"):
+            s = chunk.decode("utf-8", errors="replace").strip()
+            if s and s not in out:
+                out.append(s)
+    except OSError:
+        pass
+    uevent = _parse_uevent(sysfs_dir / "uevent")
+    for k, v in sorted(uevent.items()):
+        if k.startswith("OF_COMPATIBLE_") and k != "OF_COMPATIBLE_N" and v and v not in out:
+            out.append(v)
+    return out
+
+
+def _freq_hz_to_mhz(v: int | None) -> float | None:
+    """Normalize Linux devfreq frequency (Hz, or kHz fallback) to MHz."""
+    if v is None:
+        return None
+    if v == 0:
+        return 0.0
+    if v >= 1_000_000:
+        return round(v / 1_000_000.0, 1)
+    if v > 10_000:
+        return round(v / 1_000.0, 1)
+    return float(v)
+
+
+def _scaling_khz_to_mhz(vals: list[int] | None) -> list[float]:
+    if not vals:
+        return []
+    out: list[float] = []
+    for v in vals:
+        if v == 0:
+            out.append(0.0)
+        elif v >= 1_000_000:
+            out.append(round(v / 1_000_000.0, 1))
+        else:
+            out.append(round(v / 1_000.0, 1))
+    return out
+
+
+def discover_gxp_platform_dir(sysfs_root: pathlib.Path = DEFAULT_SYSFS_ROOT) -> pathlib.Path | None:
+    """Locate the GXP platform sysfs directory (e.g., /sys/devices/.../38880000.gxp)."""
+    class_entry = sysfs_root / "class" / "gxp" / "gxp"
+    if class_entry.exists():
+        try:
+            resolved = class_entry.resolve()
+            # /sys/devices/.../38880000.gxp/gxp/gxp -> parent.parent is platform device
+            if resolved.parent.name == "gxp" and (resolved.parent.parent / "uevent").is_file():
+                return resolved.parent.parent
+            if (resolved / "device").exists():
+                return (resolved / "device").resolve()
+            return resolved
+        except OSError:
+            pass
+
+    plat_root = sysfs_root / "devices" / "platform"
+    if plat_root.is_dir():
+        for cand in sorted(plat_root.glob("*.gxp")):
+            if cand.is_dir():
+                return cand
+        for sub in sorted(plat_root.iterdir()):
+            if sub.is_dir():
+                for cand in sorted(sub.glob("*.gxp")):
+                    if cand.is_dir():
+                        return cand
+    return None
+
+
+def discover_gxp_devfreq_dir(
+    platform_dir: pathlib.Path | None,
+    sysfs_root: pathlib.Path = DEFAULT_SYSFS_ROOT,
+) -> pathlib.Path | None:
+    if platform_dir is not None:
+        df_parent = platform_dir / "devfreq"
+        if df_parent.is_dir():
+            for child in sorted(df_parent.iterdir()):
+                if child.is_dir():
+                    return child
+    class_df = sysfs_root / "class" / "devfreq"
+    if class_df.is_dir():
+        for child in sorted(class_df.iterdir()):
+            if "gxp" in child.name.lower() or "aur" in child.name.lower():
+                return child
+    return None
+
+
+def discover_gxp_thermal(sysfs_root: pathlib.Path = DEFAULT_SYSFS_ROOT) -> dict[str, Any] | None:
+    tz_root = sysfs_root / "class" / "thermal"
+    if not tz_root.is_dir():
+        return None
+    for tz in sorted(tz_root.glob("thermal_zone*")):
+        t_type = _read_text(tz / "type")
+        if t_type and t_type.upper() in ("AUR", "GXP", "AURORA"):
+            temp_mc = _read_int(tz / "temp")
+            return {
+                "zone": tz.name,
+                "type": t_type,
+                "temp_c": round(temp_mc / 1000.0, 2) if temp_mc is not None else None,
+            }
+    return None
+
+
+def discover_gxp_firmware_files(
+    platform_dir: pathlib.Path | None,
+    vendor_fw_dir: pathlib.Path = DEFAULT_VENDOR_FW_DIR,
+) -> dict[str, Any]:
+    mcu_name = _read_text(platform_dir / "load_firmware") if platform_dir else None
+    dsp_prefix = _read_text(platform_dir / "load_dsp_firmware") if platform_dir else None
+
+    mcu_path: pathlib.Path | None = None
+    if mcu_name:
+        cand = vendor_fw_dir / mcu_name
+        if cand.is_file():
+            mcu_path = cand
+    elif vendor_fw_dir.is_dir():
+        for name in ("google/gxp-ganymede.fw", "google/gxp-callisto.fw", "google/gxp-amalthea.fw"):
+            cand = vendor_fw_dir / name
+            if cand.is_file():
+                mcu_path = cand
+                mcu_name = name
+                break
+
+    dsp_files: list[str] = []
+    if vendor_fw_dir.is_dir():
+        prefix = dsp_prefix or "gxp_ganymede_fw_core"
+        for cand in sorted(vendor_fw_dir.glob(f"{prefix}*")):
+            if cand.is_file():
+                dsp_files.append(str(cand))
+
+    return {
+        "mcu_firmware_name": mcu_name,
+        "mcu_firmware_path": str(mcu_path) if mcu_path else None,
+        "mcu_firmware_present": mcu_path is not None,
+        "dsp_firmware_prefix": dsp_prefix,
+        "dsp_firmware_files": dsp_files,
+        "dsp_firmware_count": len(dsp_files),
+    }
+
+
+def read_power_snapshot(
+    platform_dir: pathlib.Path | None,
+    devfreq_dir: pathlib.Path | None,
+) -> dict[str, Any]:
+    runtime_status = _read_text(platform_dir / "power" / "runtime_status") if platform_dir else None
+    runtime_usage = _read_int(platform_dir / "power" / "runtime_usage") if platform_dir else None
+    runtime_active_ms = _read_int(platform_dir / "power" / "runtime_active_time") if platform_dir else None
+    runtime_suspended_ms = _read_int(platform_dir / "power" / "runtime_suspended_time") if platform_dir else None
+    cur_freq_raw = _read_int(devfreq_dir / "cur_freq") if devfreq_dir else None
+    return {
+        "runtime_status": runtime_status,
+        "runtime_usage": runtime_usage,
+        "runtime_active_time_ms": runtime_active_ms,
+        "runtime_suspended_time_ms": runtime_suspended_ms,
+        "cur_freq_hz": cur_freq_raw,
+        "cur_freq_mhz": _freq_hz_to_mhz(cur_freq_raw),
+    }
+
+
+def collect_status(
+    *,
+    dev_dir: pathlib.Path = DEFAULT_DEV_DIR,
+    sysfs_root: pathlib.Path = DEFAULT_SYSFS_ROOT,
+    vendor_dir: pathlib.Path = DEFAULT_VENDOR_DIR,
+    vendor_fw_dir: pathlib.Path = DEFAULT_VENDOR_FW_DIR,
+    lib_dir: pathlib.Path = DEFAULT_LIB_DIR,
+    runtime_dir: pathlib.Path = DEFAULT_RUNTIME_DIR,
+) -> dict[str, Any]:
+    dev_node = dev_dir / "gxp"
+    dev_present = dev_node.exists()
+    platform_dir = discover_gxp_platform_dir(sysfs_root)
+    devfreq_dir = discover_gxp_devfreq_dir(platform_dir, sysfs_root)
+    driver = _read_driver_name(platform_dir)
+    of_compatible = _read_of_compatible(platform_dir)
+
+    libgxp_path = vendor_dir / "libgxp.so"
+    worker_path = lib_dir / "headless-gxp-worker"
+    props_shim_path = lib_dir / "shim" / "libheadless_gxp_props.so"
+    metrics_shim_path = lib_dir / "shim" / "gxp_metrics_logger.so"
+
+    bionic_ready = False
+    try:
+        bio = _load_bionic_helper()
+        bionic_ready = bool(bio.is_runtime_ready(runtime_dir))
+    except Exception:
+        bionic_ready = False
+
+    devfreq_info: dict[str, Any] = {}
+    if devfreq_dir is not None:
+        cur_f = _read_int(devfreq_dir / "cur_freq")
+        min_f = _read_int(devfreq_dir / "min_freq")
+        max_f = _read_int(devfreq_dir / "max_freq")
+        avail_raw = _read_int_list(devfreq_dir / "available_frequencies") or []
+        avail_mhz = sorted({_freq_hz_to_mhz(v) for v in avail_raw if _freq_hz_to_mhz(v) is not None})
+        devfreq_info = {
+            "path": str(devfreq_dir),
+            "governor": _read_text(devfreq_dir / "governor"),
+            "cur_freq_hz": cur_f,
+            "cur_freq_mhz": _freq_hz_to_mhz(cur_f),
+            "min_freq_mhz": _freq_hz_to_mhz(min_f),
+            "max_freq_mhz": _freq_hz_to_mhz(max_f),
+            "available_frequencies_mhz": avail_mhz,
+        }
+    elif platform_dir is not None:
+        avail_khz = _read_int_list(platform_dir / "scaling_available_frequencies")
+        if avail_khz:
+            devfreq_info = {
+                "available_frequencies_mhz": sorted(set(_scaling_khz_to_mhz(avail_khz))),
+            }
+
+    fw_info = discover_gxp_firmware_files(platform_dir, vendor_fw_dir)
+    power_info = read_power_snapshot(platform_dir, devfreq_dir)
+    thermal = discover_gxp_thermal(sysfs_root)
+
+    counters: dict[str, Any] = {}
+    if platform_dir is not None:
+        counters = {
+            "firmware_crash_counter": _read_int(platform_dir / "firmware_crash_counter"),
+            "firmware_version": _read_text(platform_dir / "firmware_version"),
+            "context_switch_count": _read_int_list(platform_dir / "context_switch_count"),
+            "dsp_workload_count": _read_int_list(platform_dir / "dsp_workload_count"),
+            "preempt_count": _read_int_list(platform_dir / "preempt_count"),
+            "work_mode": _read_text(sysfs_root / "module" / "gxp" / "parameters" / "work_mode"),
+            "chip_rev": _read_text(sysfs_root / "module" / "gxp" / "parameters" / "chip_rev"),
+        }
+
+    ready = bool(
+        dev_present
+        and libgxp_path.is_file()
+        and worker_path.is_file()
+        and props_shim_path.is_file()
+        and metrics_shim_path.is_file()
+        and bionic_ready
+    )
+
+    return {
+        "device_present": dev_present,
+        "device_path": str(dev_node),
+        "sysfs_path": str(platform_dir) if platform_dir else None,
+        "driver": driver,
+        "of_compatible": of_compatible,
+        "vendor_lib": str(libgxp_path),
+        "vendor_lib_present": libgxp_path.is_file(),
+        "worker": str(worker_path),
+        "worker_present": worker_path.is_file(),
+        "props_shim_present": props_shim_path.is_file(),
+        "metrics_shim_present": metrics_shim_path.is_file(),
+        "bionic_runtime_dir": str(runtime_dir),
+        "bionic_ready": bionic_ready,
+        "ready": ready,
+        "firmware": fw_info,
+        "power": power_info,
+        "devfreq": devfreq_info,
+        "thermal": thermal,
+        "counters": counters,
+    }
+
+
+def _parse_power_state(value: str) -> int:
+    low = value.strip().lower()
+    if low in POWER_STATE_MAP:
+        return POWER_STATE_MAP[low]
+    try:
+        ival = int(low, 0)
+    except ValueError as exc:
+        valid = ", ".join(sorted(POWER_STATE_MAP))
+        raise ValueError(f"invalid power state {value!r} (expected integer 0..32 or one of: {valid})") from exc
+    if not (0 <= ival <= 32):
+        raise ValueError(f"power state {ival} out of range (0..32)")
+    return ival
+
+
+def _extract_json_line(stdout: str) -> dict[str, Any]:
+    for line in reversed(stdout.splitlines()):
+        stripped = line.strip()
+        if stripped.startswith("{") and stripped.endswith("}"):
+            return json.loads(stripped)
+    raise RuntimeError(f"headless-gxp-worker did not emit JSON output: {stdout.strip()!r}")
+
+
+def run_worker(
+    worker_args: list[str],
+    *,
+    lib_dir: pathlib.Path = DEFAULT_LIB_DIR,
+    runtime_dir: pathlib.Path = DEFAULT_RUNTIME_DIR,
+    vendor_dir: pathlib.Path = DEFAULT_VENDOR_DIR,
+    extra_env: dict[str, str] | None = None,
+    timeout: float = 15.0,
+) -> dict[str, Any]:
+    bio = _load_bionic_helper()
+    lib_dir = bio.verify_trusted_path(lib_dir, expect_dir=True)
+    worker_bin = lib_dir / "headless-gxp-worker"
+    shim_dir = lib_dir / "shim"
+    props_shim = shim_dir / "libheadless_gxp_props.so"
+    metrics_shim = shim_dir / "gxp_metrics_logger.so"
+    libgxp = vendor_dir / "libgxp.so"
+
+    if not worker_bin.is_file():
+        raise FileNotFoundError(
+            f"GXP worker binary not found at {worker_bin} (build with tools/gxp/build.sh)"
+        )
+    if not props_shim.is_file():
+        raise FileNotFoundError(f"GXP property shim not found at {props_shim}")
+    if not metrics_shim.is_file():
+        raise FileNotFoundError(f"GXP metrics shim not found at {metrics_shim}")
+    if not libgxp.is_file():
+        raise FileNotFoundError(f"vendor GXP library not found at {libgxp}")
+
+    shim_dir = bio.verify_trusted_path(shim_dir, expect_dir=True)
+    worker_bin = bio.verify_trusted_path(worker_bin, expect_dir=False)
+    props_shim = bio.verify_trusted_path(props_shim, expect_dir=False)
+    metrics_shim = bio.verify_trusted_path(metrics_shim, expect_dir=False)
+    vendor_dir = bio.verify_trusted_path(vendor_dir, expect_dir=True)
+    libgxp = bio.verify_trusted_path(libgxp, expect_dir=False)
+
+    with bio.use_runtime(runtime_dir) as paths:
+        ld_parts = [
+            str(shim_dir),
+            str(paths["bionic_dir"]),
+            str(paths["syslib_dir"]),
+            str(vendor_dir),
+            str(vendor_dir / "hw"),
+        ]
+        env = os.environ.copy()
+        env["LD_PRELOAD"] = str(props_shim)
+        env["LD_LIBRARY_PATH"] = ":".join(ld_parts)
+        env["HEADLESS_GXP_LIB"] = str(libgxp)
+        if extra_env:
+            env.update(extra_env)
+
+        cmd = [str(paths["linker"]), str(worker_bin), *worker_args]
+        res = subprocess.run(
+            cmd,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+        if res.returncode != 0:
+            err_tail = "\n".join(res.stderr.strip().splitlines()[-12:])
+            raise RuntimeError(
+                f"headless-gxp-worker {' '.join(worker_args)} failed (rc={res.returncode}): {err_tail}"
+            )
+        return _extract_json_line(res.stdout)
+
+
+def _print_status_human(st: dict[str, Any]) -> None:
+    drv = st.get("driver") or "none"
+    compat = ", ".join(st.get("of_compatible") or []) or "unknown"
+    print(f"GXP Aurora DSP: {'PRESENT' if st['device_present'] else 'NOT FOUND'} ({st['device_path']})")
+    print(f"  Driver:       {drv} ({compat})")
+    if st.get("sysfs_path"):
+        print(f"  Sysfs:        {st['sysfs_path']}")
+    fw = st.get("firmware") or {}
+    mcu_name = fw.get("mcu_firmware_name") or "none"
+    print(
+        f"  Firmware:     MCU={mcu_name} ({'ok' if fw.get('mcu_firmware_present') else 'missing'}), "
+        f"DSP cores={fw.get('dsp_firmware_count', 0)}"
+    )
+    pwr = st.get("power") or {}
+    freq_mhz = pwr.get("cur_freq_mhz")
+    freq_str = f"{freq_mhz:.1f} MHz" if isinstance(freq_mhz, (int, float)) else "unknown"
+    print(f"  Power PM:     {pwr.get('runtime_status') or 'unknown'} (cur_freq={freq_str})")
+    df = st.get("devfreq") or {}
+    if df.get("min_freq_mhz") is not None and df.get("max_freq_mhz") is not None:
+        print(
+            f"  DVFS Range:   {df['min_freq_mhz']:.1f}–{df['max_freq_mhz']:.1f} MHz "
+            f"(governor={df.get('governor') or 'unknown'})"
+        )
+    th = st.get("thermal")
+    if th and th.get("temp_c") is not None:
+        print(f"  Thermal:      {th['type']} ({th['zone']}): {th['temp_c']:.1f} °C")
+    cnt = st.get("counters") or {}
+    if cnt.get("firmware_crash_counter") is not None:
+        print(
+            f"  Counters:     crashes={cnt['firmware_crash_counter']}, "
+            f"work_mode={cnt.get('work_mode') or 'unknown'}, "
+            f"chip_rev={cnt.get('chip_rev') or 'unknown'}"
+        )
+    print(
+        f"  Runtime:      libgxp={'ok' if st['vendor_lib_present'] else 'missing'}, "
+        f"worker={'ok' if st['worker_present'] else 'missing'}, "
+        f"shims={'ok' if (st['props_shim_present'] and st['metrics_shim_present']) else 'missing'}, "
+        f"bionic={'ready' if st['bionic_ready'] else 'not-staged'}"
+    )
+
+
+def _print_info_human(data: dict[str, Any]) -> None:
+    st = data["status"]
+    capi = data["capi"]
+    spec = capi.get("device_spec") or {}
+    print(
+        f"GXP Aurora DSP ({capi.get('device_family', 'unknown')}, "
+        f"family_id={capi.get('device_family_id')}, driver={st.get('driver') or 'unknown'})"
+    )
+    print(
+        f"  Versions:     GxpCapi {capi.get('capi_version')} / "
+        f"Kernel {capi.get('kernel_version')} ({capi.get('gxp_lib')})"
+    )
+    print(
+        f"  DSP Cores:    {spec.get('core_count')} cores "
+        f"(max={capi.get('max_core_count')}, threads/core={spec.get('threads_per_core')})"
+    )
+    print(
+        f"  Virtual Devs: max={capi.get('max_virtual_device_count')}, "
+        f"max_concurrent={capi.get('max_concurrent_virtual_device_count')}"
+    )
+    print(
+        f"  Memory/Core:  TCM={spec.get('tcm_kb_per_core')} KB, "
+        f"private={spec.get('private_memory_kb_per_core')} KB, "
+        f"shared={spec.get('shared_memory_kb_per_core')} KB, "
+        f"cacheable_shared_all={spec.get('cacheable_shared_memory_kb_all_cores')} KB"
+    )
+    print(
+        f"  Features:     coherency={capi.get('buffer_coherency_support')}, "
+        f"virtualization={capi.get('virtualization_support')}, "
+        f"fences={capi.get('fence_support')}, "
+        f"host_align={capi.get('host_buffer_alignment')} B"
+    )
+    pwr = st.get("power") or {}
+    print(f"  Power PM:     {pwr.get('runtime_status') or 'unknown'} (cur_freq={pwr.get('cur_freq_mhz')} MHz)")
+
+
+def _print_probe_human(data: dict[str, Any]) -> None:
+    probe = data["probe"]
+    before = data["power_before"]
+    after = data["power_after"]
+    pwr_id = probe.get("requested_power_state")
+    pwr_name = POWER_STATE_NAMES.get(pwr_id, str(pwr_id)) if isinstance(pwr_id, int) else str(pwr_id)
+    act_freq = data.get("active_cur_freq_mhz")
+    act_freq_str = f"{act_freq:.1f} MHz" if isinstance(act_freq, (int, float)) else "unknown"
+    print(
+        f"GXP Aurora DSP Probe: {'PASS' if data.get('ok') else 'FAIL'} "
+        f"({probe.get('device_mode')}, power_state={pwr_name}/{pwr_id})"
+    )
+    print(
+        f"  MCU Firmware: {probe.get('active_firmware_version') or 'unavailable'} "
+        f"(active_pm={probe.get('active_runtime_status') or 'unknown'}, active_freq={act_freq_str})"
+    )
+    print(
+        f"  Wakelock:     acquire={probe.get('wakelock_acquire_ms')} ms, "
+        f"release={probe.get('wakelock_release_ms')} ms, "
+        f"total={probe.get('total_elapsed_ms')} ms"
+    )
+    print(
+        f"  Idle Return:  before={before.get('runtime_status')} ({before.get('cur_freq_mhz')} MHz) -> "
+        f"after={after.get('runtime_status')} ({after.get('cur_freq_mhz')} MHz) "
+        f"[returned_to_idle={data.get('returned_to_idle')}]"
+    )
+
+
+def cmd_setup(args: argparse.Namespace) -> int:
+    bio = _load_bionic_helper()
+    bio.require_root("gxp-ctl setup")
+    info = bio.setup_runtime(pathlib.Path(args.runtime_dir), force=bool(args.force))
+    if args.json:
+        print(json.dumps(info, indent=2))
+    else:
+        print(f"Bionic runtime ready at {info['runtime_dir']} (generation={info.get('generation')})")
+    return 0
+
+
+def cmd_teardown(args: argparse.Namespace) -> int:
+    bio = _load_bionic_helper()
+    bio.require_root("gxp-ctl teardown")
+    bio.teardown_runtime(pathlib.Path(args.runtime_dir))
+    if args.json:
+        print(json.dumps({"runtime_dir": args.runtime_dir, "removed": True}, indent=2))
+    else:
+        print(f"Removed bionic runtime at {args.runtime_dir}")
+    return 0
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    st = collect_status(
+        dev_dir=pathlib.Path(args.dev_dir),
+        sysfs_root=pathlib.Path(args.sysfs_root),
+        vendor_dir=pathlib.Path(args.vendor_dir),
+        vendor_fw_dir=pathlib.Path(args.vendor_fw_dir),
+        lib_dir=pathlib.Path(args.lib_dir),
+        runtime_dir=pathlib.Path(args.runtime_dir),
+    )
+    if args.json:
+        print(json.dumps(st, indent=2))
+    else:
+        _print_status_human(st)
+    return 0 if st["device_present"] else 1
+
+
+def cmd_info(args: argparse.Namespace) -> int:
+    dev_dir = pathlib.Path(args.dev_dir)
+    sysfs_root = pathlib.Path(args.sysfs_root)
+    vendor_dir = pathlib.Path(args.vendor_dir)
+    vendor_fw_dir = pathlib.Path(args.vendor_fw_dir)
+    lib_dir = pathlib.Path(args.lib_dir)
+    runtime_dir = pathlib.Path(args.runtime_dir)
+
+    st = collect_status(
+        dev_dir=dev_dir,
+        sysfs_root=sysfs_root,
+        vendor_dir=vendor_dir,
+        vendor_fw_dir=vendor_fw_dir,
+        lib_dir=lib_dir,
+        runtime_dir=runtime_dir,
+    )
+    if not st["device_present"]:
+        msg = f"GXP device node not found at {st['device_path']}"
+        if args.json:
+            print(json.dumps({"error": msg, "status": st}, indent=2))
+        else:
+            print(f"gxp-ctl: ERROR: {msg}", file=sys.stderr)
+        return 1
+
+    capi = run_worker(
+        ["info"],
+        lib_dir=lib_dir,
+        runtime_dir=runtime_dir,
+        vendor_dir=vendor_dir,
+        timeout=float(args.timeout),
+    )
+    out = {"status": st, "capi": capi}
+    if args.json:
+        print(json.dumps(out, indent=2))
+    else:
+        _print_info_human(out)
+    return 0
+
+
+def cmd_probe(args: argparse.Namespace) -> int:
+    dev_dir = pathlib.Path(args.dev_dir)
+    sysfs_root = pathlib.Path(args.sysfs_root)
+    vendor_dir = pathlib.Path(args.vendor_dir)
+    vendor_fw_dir = pathlib.Path(args.vendor_fw_dir)
+    lib_dir = pathlib.Path(args.lib_dir)
+    runtime_dir = pathlib.Path(args.runtime_dir)
+
+    power_state = _parse_power_state(args.power_state)
+    hold_ms = int(args.hold_ms)
+    if not (0 <= hold_ms <= 5000):
+        raise ValueError("hold_ms must be between 0 and 5000")
+    settle_ms = int(args.settle_ms)
+    if not (0 <= settle_ms <= 10000):
+        raise ValueError("settle_ms must be between 0 and 10000")
+
+    st = collect_status(
+        dev_dir=dev_dir,
+        sysfs_root=sysfs_root,
+        vendor_dir=vendor_dir,
+        vendor_fw_dir=vendor_fw_dir,
+        lib_dir=lib_dir,
+        runtime_dir=runtime_dir,
+    )
+    if not st["device_present"]:
+        msg = f"GXP device node not found at {st['device_path']}"
+        if args.json:
+            print(json.dumps({"ok": False, "error": msg, "status": st}, indent=2))
+        else:
+            print(f"gxp-ctl: ERROR: {msg}", file=sys.stderr)
+        return 1
+
+    platform_dir = discover_gxp_platform_dir(sysfs_root)
+    devfreq_dir = discover_gxp_devfreq_dir(platform_dir, sysfs_root)
+    power_before = read_power_snapshot(platform_dir, devfreq_dir)
+
+    extra_env: dict[str, str] = {}
+    if platform_dir is not None:
+        extra_env["HEADLESS_GXP_SYSFS_FW"] = str(platform_dir / "firmware_version")
+        extra_env["HEADLESS_GXP_SYSFS_PWR"] = str(platform_dir / "power" / "runtime_status")
+    if devfreq_dir is not None:
+        extra_env["HEADLESS_GXP_SYSFS_FREQ"] = str(devfreq_dir / "cur_freq")
+
+    probe = run_worker(
+        ["probe", str(power_state), str(hold_ms)],
+        lib_dir=lib_dir,
+        runtime_dir=runtime_dir,
+        vendor_dir=vendor_dir,
+        extra_env=extra_env,
+        timeout=float(args.timeout),
+    )
+
+    # Wait briefly for kernel runtime PM autosuspend (block suspend delay ~1s)
+    power_after = read_power_snapshot(platform_dir, devfreq_dir)
+    if settle_ms > 0 and platform_dir is not None:
+        deadline = time.monotonic() + (settle_ms / 1000.0)
+        while time.monotonic() < deadline:
+            if power_after.get("runtime_status") == "suspended" and (
+                power_after.get("cur_freq_hz") in (None, 0)
+            ):
+                break
+            time.sleep(0.1)
+            power_after = read_power_snapshot(platform_dir, devfreq_dir)
+
+    raw_active_freq = probe.get("active_cur_freq_raw")
+    active_freq_hz: int | None = None
+    if isinstance(raw_active_freq, str):
+        try:
+            active_freq_hz = int(raw_active_freq.split()[0], 0)
+        except ValueError:
+            active_freq_hz = None
+
+    returned_to_idle = (
+        power_after.get("runtime_status") == "suspended"
+        and power_after.get("cur_freq_hz") in (None, 0)
+    )
+    ok = bool(
+        probe.get("status") == "ok"
+        and probe.get("wakelock_acquired")
+        and probe.get("wakelock_released")
+    )
+
+    out = {
+        "ok": ok,
+        "driver": st.get("driver"),
+        "device_path": st.get("device_path"),
+        "probe": probe,
+        "active_cur_freq_hz": active_freq_hz,
+        "active_cur_freq_mhz": _freq_hz_to_mhz(active_freq_hz),
+        "power_before": power_before,
+        "power_after": power_after,
+        "returned_to_idle": returned_to_idle,
+    }
+    if args.json:
+        print(json.dumps(out, indent=2))
+    else:
+        _print_probe_human(out)
+    return 0 if ok else 1
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="gxp-ctl",
+        description="Google Tensor GXP Aurora DSP runtime & probe CLI",
+    )
+    p.add_argument("--json", action="store_true", help="Emit machine-readable JSON output")
+    p.add_argument("--lib-dir", default=str(DEFAULT_LIB_DIR), help="GXP worker & shim directory")
+    p.add_argument("--runtime-dir", default=str(DEFAULT_RUNTIME_DIR), help="Shared bionic runtime directory")
+    p.add_argument("--dev-dir", default=str(DEFAULT_DEV_DIR), help="Device node root directory")
+    p.add_argument("--sysfs-root", default=str(DEFAULT_SYSFS_ROOT), help="Sysfs root directory")
+    p.add_argument("--vendor-dir", default=str(DEFAULT_VENDOR_DIR), help="Vendor lib64 directory")
+    p.add_argument("--vendor-fw-dir", default=str(DEFAULT_VENDOR_FW_DIR), help="Vendor firmware directory")
+
+    sub = p.add_subparsers(dest="command", required=True)
+
+    p_setup = sub.add_parser("setup", help="Extract ephemeral /run/headless-bionic runtime from super")
+    p_setup.add_argument("--force", action="store_true", help="Re-extract runtime even if already ready")
+    p_setup.set_defaults(func=cmd_setup)
+
+    p_td = sub.add_parser("teardown", help="Remove ephemeral /run/headless-bionic runtime")
+    p_td.set_defaults(func=cmd_teardown)
+
+    p_st = sub.add_parser("status", help="Show GXP hardware, firmware, DVFS, PM, and thermal status")
+    p_st.set_defaults(func=cmd_status)
+
+    p_info = sub.add_parser("info", help="Query live GXP sysfs and libgxp.so GxpCapi device specs")
+    p_info.add_argument("--timeout", type=float, default=15.0, help="Worker timeout in seconds")
+    p_info.set_defaults(func=cmd_info)
+
+    p_probe = sub.add_parser(
+        "probe",
+        help="Acquire/release a GXP virtual device + wakelock and verify firmware & idle power return",
+    )
+    p_probe.add_argument(
+        "--power-state",
+        default="ready",
+        help="Device power state (ready/uud/sud/ud/nom/od or integer 0..32; default: ready)",
+    )
+    p_probe.add_argument(
+        "--hold-ms",
+        type=int,
+        default=100,
+        help="Milliseconds to hold the GXP wakelock while sampling active firmware/PM (default: 100)",
+    )
+    p_probe.add_argument(
+        "--settle-ms",
+        type=int,
+        default=1500,
+        help="Milliseconds to wait for kernel runtime PM autosuspend after release (default: 1500)",
+    )
+    p_probe.add_argument("--timeout", type=float, default=15.0, help="Worker timeout in seconds")
+    p_probe.set_defaults(func=cmd_probe)
+
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        return int(args.func(args))
+    except KeyboardInterrupt:
+        return 130
+    except Exception as exc:
+        if getattr(args, "json", False):
+            print(json.dumps({"error": str(exc)}, indent=2))
+        else:
+            print(f"gxp-ctl: ERROR: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

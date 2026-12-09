@@ -32,7 +32,11 @@ describe("Sony Xperia 1 IV (pdx223 / XQ-CT72) UI flows", () => {
     const deviceSelect = screen.getByRole("combobox", { name: "Phone" }) as HTMLSelectElement;
     expect(deviceSelect.value).toBe("raven");
     const optionTexts = () => Array.from(deviceSelect.options).map((o) => o.textContent ?? "");
-    expect(optionTexts()).toEqual(["Google Pixel 6 Pro (raven)", "Sony Xperia 1 IV (pdx223)"]);
+    expect(optionTexts()).toEqual([
+      "Google Pixel 6 Pro (raven)",
+      "Sony Xperia 1 IV (pdx223)",
+      "Google Pixel 10 Pro Fold (rango)",
+    ]);
 
     // Experimental devices stay hidden until opted in
     fireEvent.click(screen.getByText("Image options"));
@@ -41,11 +45,15 @@ describe("Sony Xperia 1 IV (pdx223 / XQ-CT72) UI flows", () => {
     expect(optionTexts()).toEqual([
       "Google Pixel 6 Pro (raven)",
       "Sony Xperia 1 IV (pdx223)",
+      "Google Pixel 10 Pro Fold (rango)",
       "Google Pixel 6 (oriole) — experimental",
-      "Google Pixel 10 Pro Fold (rango) — experimental",
     ]);
     fireEvent.click(expCheckbox);
-    expect(optionTexts()).toEqual(["Google Pixel 6 Pro (raven)", "Sony Xperia 1 IV (pdx223)"]);
+    expect(optionTexts()).toEqual([
+      "Google Pixel 6 Pro (raven)",
+      "Sony Xperia 1 IV (pdx223)",
+      "Google Pixel 10 Pro Fold (rango)",
+    ]);
 
     // Switch to pdx223: Frigate NVR switch is disabled, Battery charge-limit is hidden, and CLI export defaults to slot a
     fireEvent.change(deviceSelect, { target: { value: "pdx223" } });

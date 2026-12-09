@@ -159,7 +159,8 @@ class TestHeadlessMarkBootOk(unittest.TestCase):
         self.assertFalse(ok)
 
         # Pixel 10 Pro Fold (rango / Tensor G5) 8 KiB devinfo v3.19 with trailing DIFR/DIUS TLV records.
-        rango_hdr = make_devinfo(major=3, minor=19, slot0=(2, 0x03), slot1=(2, 0x04))
+        # Matches live hardware header layout: slot 0 = (3, 0x00), slot 1 = (2, 0x0c = active|fastboot_ok).
+        rango_hdr = make_devinfo(major=3, minor=19, slot0=(3, 0x00), slot1=(2, 0x0C))
         rango_tail = b"DIFR" + b"\xAB" * (8192 - 128 - 4)
         ok, detail = hmb.validate_devinfo_bytes(rango_hdr + rango_tail, slot=1)
         self.assertTrue(ok)
@@ -170,12 +171,57 @@ class TestHeadlessMarkBootOk(unittest.TestCase):
             fd = os.open(str(p), os.O_RDWR)
             try:
                 self.assertEqual(hmb._bc.mark_devinfo_fd(fd, slot=1, inspect_only=False, label=str(p)), 0)
+                # Idempotent re-run must leave buffer byte-identical and return 0.
+                self.assertEqual(hmb._bc.mark_devinfo_fd(fd, slot=1, inspect_only=False, label=str(p)), 0)
+                inspected = hmb._bc.inspect_devinfo_fd(fd, label=str(p))
             finally:
                 os.close(fd)
             after = p.read_bytes()
             self.assertEqual(len(after), 8192)
+            # Only byte 0x35 (slot 1 flags) mutates from 0x0c -> 0x0e (DEVINFO_FLAG_SUCCESSFUL).
+            self.assertEqual(after[:53], rango_hdr[:53])
+            self.assertEqual(after[53], 0x0E)
+            self.assertEqual(after[54:128], rango_hdr[54:128])
             self.assertEqual(after[128:], rango_tail)
-            self.assertTrue(bool(after[53] & hmb.DEVINFO_FLAG_SUCCESSFUL))
+            self.assertTrue(inspected["valid"])
+            self.assertEqual(inspected["active_slot"], 1)
+            self.assertTrue(inspected["slots"]["b"]["successful"])
+            self.assertTrue(inspected["slots"]["b"]["fastboot_ok"])
+            self.assertFalse(inspected["slots"]["a"]["successful"])
+
+        # Bootloader allowlist check for Tensor G5 rango bootloader version string.
+        ok, _ = hmb.check_bootloader_allowlist("deepspace-17.4-16433848", "deepspace-17.4-16433848")
+        self.assertTrue(ok)
+        ok, _ = hmb.check_bootloader_allowlist("deepspace-17.4-16433848", "deepspace-18.0-99999999")
+        self.assertFalse(ok)
+
+        # BOOTCTRL_ALLOW_SLOT_SWITCH=0 keeps cross-slot OTA switching disabled while allowing mark-boot-ok.
+        self.assertTrue(hmb._bc.slot_switch_allowed("1"))
+        self.assertTrue(hmb._bc.slot_switch_allowed(""))
+        self.assertFalse(hmb._bc.slot_switch_allowed("0"))
+        self.assertFalse(hmb._bc.slot_switch_allowed("bogus"))
+        with tempfile.TemporaryDirectory() as td:
+            p = pathlib.Path(td) / "devinfo.img"
+            p.write_bytes(rango_hdr + rango_tail)
+            ok_sw, msg_sw = hmb._bc.set_active_slot(
+                0,
+                backend="devinfo",
+                allow_bootloaders="deepspace-17.4-16433848",
+                allow_slot_switch="0",
+                bootloader="deepspace-17.4-16433848",
+                current_slot=1,
+                device_path=p,
+                require_blkdev=False,
+            )
+            self.assertFalse(ok_sw)
+            self.assertIn("BOOTCTRL_ALLOW_SLOT_SWITCH", msg_sw)
+            # devinfo bytes must remain completely untouched
+            self.assertEqual(p.read_bytes(), rango_hdr + rango_tail)
+
+        # Confirm rango device.env gates OTA slot switching while enabling devinfo mark-boot-ok
+        rango_env = (REPO_ROOT / "devices" / "rango" / "device.env").read_text(encoding="utf-8")
+        self.assertIn('BOOTCTRL_BACKEND="devinfo"', rango_env)
+        self.assertIn('BOOTCTRL_ALLOW_SLOT_SWITCH="0"', rango_env)
 
     def test_check_network_ready_default_route_and_virtual_filtering(self) -> None:
         def make_runner(ssh_rc: int, r4: list, r6: list, addr_list: list, addr_rc: int = 0):

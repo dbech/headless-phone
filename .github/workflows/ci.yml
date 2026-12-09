@@ -116,7 +116,7 @@ jobs:
                 echo "  (none)"
               fi
               set +e
-              git diff --quiet "${GITHUB_EVENT_BEFORE}" HEAD -- kernel/ initramfs/ rootfs/ devices/ packages/ apt/ tools/avb_footer.py tools/tpu/ tools/camera/ tools/gpu/ tools/sensors/ tools/gnss/ .github/workflows/ci.yml
+              git diff --quiet "${GITHUB_EVENT_BEFORE}" HEAD -- kernel/ initramfs/ rootfs/ devices/ packages/ apt/ tools/avb_footer.py tools/tpu/ tools/lm/ tools/vpu/ tools/gxp/ tools/camera/ tools/gpu/ tools/sensors/ tools/gnss/ .github/workflows/ci.yml
               diff_rc=$?
               set -e
               if [[ "${diff_rc}" -eq 1 ]]; then
@@ -143,7 +143,7 @@ jobs:
                 echo "  (none)"
               fi
               set +e
-              git diff --quiet "${BASE}" HEAD -- kernel/ initramfs/ rootfs/ devices/ packages/ apt/ tools/avb_footer.py tools/tpu/ tools/camera/ tools/gpu/ tools/sensors/ tools/gnss/ .github/workflows/ci.yml
+              git diff --quiet "${BASE}" HEAD -- kernel/ initramfs/ rootfs/ devices/ packages/ apt/ tools/avb_footer.py tools/tpu/ tools/lm/ tools/vpu/ tools/gxp/ tools/camera/ tools/gpu/ tools/sensors/ tools/gnss/ .github/workflows/ci.yml
               diff_rc=$?
               set -e
               if [[ "${diff_rc}" -eq 1 ]]; then
@@ -1144,17 +1144,22 @@ jobs:
 
           DEFAULT_GS101_RUNTIME="0"
           DEFAULT_PIXEL_ACCEL_RUNTIME="0"
+          DEFAULT_LGA_RUNTIME="0"
           if [[ "${DEVICE_SOC:-}" == "gs101" ]]; then
             DEFAULT_GS101_RUNTIME="1"
             DEFAULT_PIXEL_ACCEL_RUNTIME="1"
           elif [[ "${DEVICE_SOC:-}" == "lga" ]]; then
             DEFAULT_PIXEL_ACCEL_RUNTIME="1"
+            DEFAULT_LGA_RUNTIME="1"
           fi
           BUILD_TPU_RUNTIME="${BUILD_TPU_RUNTIME:-${DEFAULT_PIXEL_ACCEL_RUNTIME}}"
-          BUILD_CAMERA_RUNTIME="${BUILD_CAMERA_RUNTIME:-${DEFAULT_GS101_RUNTIME}}"
+          BUILD_LM_RUNTIME="${BUILD_LM_RUNTIME:-${DEFAULT_LGA_RUNTIME}}"
+          BUILD_VPU_RUNTIME="${BUILD_VPU_RUNTIME:-${DEFAULT_LGA_RUNTIME}}"
+          BUILD_GXP_RUNTIME="${BUILD_GXP_RUNTIME:-${DEFAULT_LGA_RUNTIME}}"
+          BUILD_CAMERA_RUNTIME="${BUILD_CAMERA_RUNTIME:-${DEFAULT_PIXEL_ACCEL_RUNTIME}}"
           BUILD_GPU_RUNTIME="${BUILD_GPU_RUNTIME:-${DEFAULT_PIXEL_ACCEL_RUNTIME}}"
-          BUILD_SENSORS_RUNTIME="${BUILD_SENSORS_RUNTIME:-${DEFAULT_GS101_RUNTIME}}"
-          BUILD_GNSS_RUNTIME="${BUILD_GNSS_RUNTIME:-${DEFAULT_GS101_RUNTIME}}"
+          BUILD_SENSORS_RUNTIME="${BUILD_SENSORS_RUNTIME:-${DEFAULT_PIXEL_ACCEL_RUNTIME}}"
+          BUILD_GNSS_RUNTIME="${BUILD_GNSS_RUNTIME:-${DEFAULT_PIXEL_ACCEL_RUNTIME}}"
           RAW_IMG="out/${DEVICE}/rootfs/rootfs-${DEVICE}.ext4"
           SPARSE_IMG="out/${DEVICE}/rootfs/userdata-${DEVICE}.simg"
           SYS_BUNDLE="out/${DEVICE}/rootfs/headless-phone-system-${DEVICE}.tar.zst"
@@ -1205,10 +1210,12 @@ jobs:
             /usr/local/bin/flashlight
             /usr/local/bin/gnss-ctl
             /usr/local/bin/gpu-ctl
+            /usr/local/bin/gxp-ctl
             /usr/local/bin/haptics-ctl
             /usr/local/bin/hw-buttons
             /usr/local/bin/hw-jpeg
             /usr/local/bin/hw-status
+            /usr/local/bin/lm-ctl
             /usr/local/bin/mfc-decode
             /usr/local/bin/mfc-encode
             /usr/local/bin/nfc-ctl
@@ -1244,6 +1251,32 @@ jobs:
               /usr/local/lib/headless-tpu/shim/liblog.so
             )
           fi
+          if [[ "${BUILD_LM_RUNTIME}" == "1" ]]; then
+            tool_paths+=(
+              /usr/local/lib/headless-lm/headless-lm-worker
+              /usr/local/lib/headless-lm/shim/libedgetpu_client.google.so
+              /usr/local/lib/headless-lm/shim/libbinder_ndk.so
+              /usr/local/lib/headless-lm/shim/libandroid.so
+              /usr/local/lib/headless-lm/shim/libnativewindow.so
+              /usr/local/lib/headless-lm/shim/libEGL.so
+              /usr/local/lib/headless-lm/shim/libGLESv2.so
+              /usr/local/lib/headless-lm/shim/libGLESv3.so
+              /usr/local/lib/headless-lm/shim/liblog.so
+              /usr/local/lib/headless-lm/shim/libmetrics_logger.so
+            )
+          fi
+          if [[ "${BUILD_VPU_RUNTIME}" == "1" ]]; then
+            tool_paths+=(
+              /usr/local/lib/headless-vpu/headless-vpu-worker
+            )
+          fi
+          if [[ "${BUILD_GXP_RUNTIME}" == "1" ]]; then
+            tool_paths+=(
+              /usr/local/lib/headless-gxp/headless-gxp-worker
+              /usr/local/lib/headless-gxp/shim/libheadless_gxp_props.so
+              /usr/local/lib/headless-gxp/shim/gxp_metrics_logger.so
+            )
+          fi
           if [[ "${BUILD_GPU_RUNTIME}" == "1" ]]; then
             tool_paths+=(
               /usr/local/lib/headless-gpu/headless-gpu-worker
@@ -1259,6 +1292,8 @@ jobs:
             tool_paths+=(
               /usr/local/lib/headless-gnss/shim/libheadless_gnss_stubs.so
               /usr/local/lib/headless-gnss/shim/libcom.android.tethering.connectivity_native.so
+              /usr/local/lib/headless-gnss/shim/libcustomgnss.so
+              /usr/local/lib/headless-gnss/shim/libsitril-gps.so
             )
           fi
           for tool_path in "${tool_paths[@]}"; do

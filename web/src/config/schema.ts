@@ -117,7 +117,7 @@ const TIMEZONE_RE = /^[A-Za-z0-9_+-]+(?:\/[A-Za-z0-9_+-]+)*$/;
 const COUNTRY_RE = /^[A-Z]{2}$/;
 const IPV4_RE = /^(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)$/;
 const CIDR4_RE = /^(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\/(?:3[0-2]|[12]?\d)$/;
-const CAMERA_TOKEN_RE = /^(?:wide|ultrawide|telephoto|tele|rear|front|0|1|0\.2|0\.3|0\.4)$/;
+const CAMERA_TOKEN_RE = /^(?:wide|ultrawide|telephoto|tele|rear|front|front_outer|outer_front|front_inner|inner_front|0|1|0\.2|0\.3|0\.4|1\.5|1\.6)$/;
 const PINNED_REF_RE = /^(?:v[0-9A-Za-z._-]{1,63}|[0-9a-f]{40})$/;
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
 const COMMIT_SHA_RE = /^[0-9a-f]{40}$/;
@@ -138,6 +138,20 @@ export function expectedFrigateCliLayoutForRef(ref: string): ExpectedFrigateCliL
   if (major === 0 && minor < 2) return null;
   if (major === 0 && minor === 2) return "legacy";
   return "descriptive";
+}
+
+/**
+ * Tensor G5 (rango / lga) Buenos Edge TPU & WAVE6 VPU internal-camera Frigate support
+ * ships in v0.4.0+ (v0.3.0 predates the rango WAVE6/Buenos backend).
+ * Returns null for commit SHAs or non-semver refs.
+ */
+export function supportsRangoFrigateForRef(ref: string): boolean | null {
+  const m = /^v(\d+)\.(\d+)(?:\.(\d+))?(?:[-+].*)?$/.exec(ref.trim());
+  if (!m) return null;
+  const major = Number.parseInt(m[1]!, 10);
+  const minor = Number.parseInt(m[2]!, 10);
+  if (major > 0) return true;
+  return minor >= 4;
 }
 
 export interface ConfigValidationResult {
@@ -269,9 +283,9 @@ export function validateHeadlessConfig(
   }
 
   if (cfg.frigate.enabled) {
-    if (options?.deviceSoc && options.deviceSoc.toLowerCase() !== "gs101") {
+    if (options?.deviceSoc && !["gs101", "lga"].includes(options.deviceSoc.toLowerCase())) {
       errors.push(
-        `The Frigate NVR preset requires a GS101 device (Tensor Edge TPU and Exynos MFC); it is not supported on ${options.deviceSoc}.`
+        `The Frigate NVR preset requires a supported Pixel Tensor device (GS101 or Tensor G5); it is not supported on ${options.deviceSoc}.`
       );
     } else if (options?.frigateSupported === false) {
       errors.push(
@@ -286,7 +300,20 @@ export function validateHeadlessConfig(
       const imageLayout =
         options?.rootfsCliLayout ??
         (options?.selectedReleaseTag ? expectedFrigateCliLayoutForRef(options.selectedReleaseTag) : null);
-      if (options?.rootfsCliLayout === "mixed") {
+      const isLga = options?.deviceSoc?.toLowerCase() === "lga";
+      if (isLga && supportsRangoFrigateForRef(pinnedRef) === false) {
+        errors.push(
+          `Pinned Frigate archive '${pinnedRef}' predates Tensor G5 (rango) Buenos Edge TPU / WAVE6 VPU support. Pin v0.4.0+ or a 40-char commit SHA containing the rango Frigate backend.`
+        );
+      } else if (
+        isLga &&
+        options?.selectedReleaseTag &&
+        supportsRangoFrigateForRef(options.selectedReleaseTag) === false
+      ) {
+        errors.push(
+          `Selected release '${options.selectedReleaseTag}' predates Tensor G5 (rango) Buenos Edge TPU / WAVE6 VPU Frigate support. Select v0.4.0+ or a local build.`
+        );
+      } else if (options?.rootfsCliLayout === "mixed") {
         errors.push(
           "Selected rootfs image mixes legacy headless-*.py tools and renamed CLI tools; use a single clean release image."
         );
@@ -307,7 +334,9 @@ export function validateHeadlessConfig(
         );
       } else if (COMMIT_SHA_RE.test(pinnedRef)) {
         warnings.push(
-          "Frigate pin is a raw commit SHA: ensure its examples/frigate/setup.sh matches the selected rootfs image's CLI era (v0.2.x headless-*.py vs v0.3.0+ tpu-ctl/mfc-encode/camera-ctl)."
+          isLga
+            ? "Frigate pin is a raw commit SHA: ensure its examples/frigate/setup.sh includes Tensor G5 (rango) Buenos TPU and WAVE6 VPU support matching this rootfs."
+            : "Frigate pin is a raw commit SHA: ensure its examples/frigate/setup.sh matches the selected rootfs image's CLI era (v0.2.x headless-*.py vs v0.3.0+ tpu-ctl/mfc-encode/camera-ctl)."
         );
       }
     }
@@ -320,7 +349,7 @@ export function validateHeadlessConfig(
         (options?.allowedCameraIds !== undefined && options.allowedCameraIds.length === 0);
       if (noInternalCameras) {
         errors.push(
-          "Internal phone cameras for Frigate are only supported on verified GS101 devices with camera presets; select External RTSP only or disable Frigate."
+          "Internal phone cameras for Frigate are only supported on verified Pixel Tensor devices with camera presets; select External RTSP only or disable Frigate."
         );
       } else {
         const tokens = cfg.frigate.cameras
@@ -328,7 +357,7 @@ export function validateHeadlessConfig(
           .map((s) => s.trim())
           .filter(Boolean);
         if (tokens.length < 1 || tokens.length > 2) {
-          errors.push("GS101 ISP supports 1 or 2 concurrent internal cameras for Frigate.");
+          errors.push("Pixel ISP supports 1 or 2 concurrent internal cameras for Frigate.");
         }
         for (const tok of tokens) {
           if (!CAMERA_TOKEN_RE.test(tok)) {

@@ -1,6 +1,6 @@
 ---
-title: Tensor Edge TPU & Mali-G78 GPU
-description: Compile and run INT8 TFLite models on the Google Tensor Edge TPU (Abrolhos, ~300 FPS at 0.31 W) with tpu-ctl and execute OpenCL 3.0 kernels on Mali-G78 MP20 (549.7 GFLOPS) or PowerVR DXT-48-1536 (831.36 GFLOPS) with gpu-ctl.
+title: Tensor Edge TPU, On-Device LLMs & OpenCL GPUs
+description: Compile and run INT8 TFLite models on Google Tensor Edge TPUs (GS101 Abrolhos ~300 FPS & Tensor G5 Buenos ~411 FPS) with tpu-ctl, run on-device LLMs on the Tensor G5 NPU with lm-ctl (LiteRT-LM, Gemma 3 1B at 209.8 prefill / 10.7 decode tok/s), and execute OpenCL 3.0 kernels on Mali-G78 MP20 or PowerVR DXT-48-1536 with gpu-ctl.
 ---
 
 import { Aside, Steps, Tabs, TabItem } from '@astrojs/starlight/components';
@@ -8,15 +8,16 @@ import { Aside, Steps, Tabs, TabItem } from '@astrojs/starlight/components';
 Google Tensor SoCs pack dedicated compute accelerators alongside the CPU cores:
 
 - **Pixel 6 / 6 Pro (`raven` / GS101):** **Abrolhos Edge TPU** (`/dev/abrolhos`) for ultra-low-power INT8 neural inference (~0.31 W) and **ARM Mali-G78 MP20 GPU** (`/dev/mali0`) with full **OpenCL 3.0** compute (20 CUs @ 848 MHz, 11.5 GiB shared memory).
-- **Pixel 10 Pro Fold (`rango` / Tensor G5 `lga`):** **Buenos Edge TPU** (`/dev/buenos`, booted prod firmware `1.1 vii=3 kci=3 cl=925724637` live), **GXP Aurora DSP** (`gxp_ganymede`, `/dev/gxp`, loaded `gxp-ganymede.fw` + 3 DSP core firmwares live), and **Imagination PowerVR D-Series DXT-48-1536 GPU** (`/dev/dri/renderD128`, `pvrsrvkm` `34f00000.gpu0` + `gpu_pf_state`, **OpenCL 3.0** live-verified on Dec 2026 QPR2 firmware at **831.36 FP32 GFLOPS / 12.57 GB/s SAXPY**).
+- **Pixel 10 Pro Fold (`rango` / Tensor G5 `lga`):** **Buenos Edge TPU** (`/dev/edgetpu-soc` / `/dev/buenos`, live-verified on Dec 2026 QPR2 firmware for both **`tpu-ctl` INT8 TFLite compile & inference at up to 411.2 FPS** and **`lm-ctl` on-device LLM inference via LiteRT-LM at 209.8 tok/s prefill / 10.7 tok/s decode on Gemma 3 1B**), **GXP Aurora DSP** (`gxp_ganymede`, `/dev/gxp`, loaded `gxp-ganymede.fw` + 3 DSP core firmwares live), and **Imagination PowerVR D-Series DXT-48-1536 GPU** (`/dev/dri/renderD128`, `pvrsrvkm` `34f00000.gpu0` + `gpu_pf_state`, **OpenCL 3.0** live-verified at **831.36 FP32 GFLOPS / 12.57 GB/s SAXPY**).
 
 ---
 
 ## Google Tensor Edge TPU (`tpu-ctl`)
 
-`tpu-ctl` compiles standard INT8 `.tflite` models **directly on the phone** into Abrolhos `.dgc` executables (`chip_type=5`) and runs inference over `/dev/abrolhos` with zero Android Binder or `servicemanager`.
+`tpu-ctl` compiles standard INT8 `.tflite` models **directly on the phone** into native `.dgc` executables (automatically selecting `chip_type=5` on GS101 Abrolhos and `chip_type=24` on Tensor G5 Buenos) and runs inference over `/dev/abrolhos` or `/dev/edgetpu-soc` with zero Android Binder or `servicemanager`.
 
-- **Verified live (`raven`):** MobileDet COCO 320×320 compiles in **~0.71–0.8 s** and runs at **1.24 ms** pure TPU / **3.3 ms** persistent pipe (**~300 FPS** at **0.31 W** on the TPU power rail).
+- **Verified live (`raven` / GS101 Abrolhos):** MobileDet COCO 320×320 compiles in **~0.71–0.8 s** (`4.7 MiB` `.dgc`) and runs at **1.24 ms** pure TPU / **3.15 ms** wall (`power_state=7`) / **3.3 ms** persistent pipe (**~300 FPS** at **0.31 W** on the TPU power rail).
+- **Verified live (`rango` / Tensor G5 Buenos):** MobileDet COCO 320×320 compiles in **0.97 s** (`5.2 MiB` `.dgc`, `chip_type=24`) and runs at **1.36 ms** pure TPU / **2.77 ms** wall (**360.9 FPS** at `power_state=6`) / **2.43 ms** wall (**411.2 FPS** at `power_state=7`) / **3.56 ms** persistent `serve` pipe (**280.8 FPS** hot, automatic 2 s idle WakeLock release to `suspended` `0 mW`, clean resume at **288.0 FPS**, 0 firmware crashes).
 
 ### Quick Start: Object Detection on the Edge TPU
 
@@ -85,19 +86,115 @@ Top-level options (must precede subcommand): `--runtime-dir <PATH>` (default `/r
 | `status` | *(always emits JSON)* | No |
 | `inspect` | `<input_model> [--meta <PATH>]` | No |
 | `strip-ssd` | `<input_model> <output_model> [--meta <PATH>]` | No |
-| `compile` | `<input_model> <output_dgc> [--token headless_model] [--chip-type 5]` | Yes |
-| `infer` | `<model> [--input <PATH>] [--output-prefix <PATH>] [--power-state 6] [--iters 1] [--warmup 0] [--chip-type 5]` | Yes |
-| `serve` | `<model> [--power-state 6] [--chip-type 5]` | Yes |
-| `detect-ssd` | `<model> --meta <PATH> --input <PATH> [--labels <PATH>] [--threshold 0.4] [--iou 0.5] [--max-detections 20] [--power-state 6] [--chip-type 5]` | Yes |
+| `compile` | `<input_model> <output_dgc> [--token headless_model] [--chip-type auto]` *(5 on Abrolhos, 24 on Buenos)* | Yes |
+| `infer` | `<model> [--input <PATH>] [--output-prefix <PATH>] [--power-state 6] [--iters 1] [--warmup 0] [--chip-type auto]` | Yes |
+| `serve` | `<model> [--power-state 6] [--chip-type auto]` | Yes |
+| `detect-ssd` | `<model> --meta <PATH> --input <PATH> [--labels <PATH>] [--threshold 0.4] [--iou 0.5] [--max-detections 20] [--power-state 6] [--chip-type auto]` | Yes |
 
 *(Note: `--power-state` accepts `0..7`; higher values request higher DarwiNN DVFS clock states, with `6` balancing throughput and power and `7` delivering peak burst speed.)*
 
 ### Pixel 10 Pro Fold (`rango` / Buenos Edge TPU & GXP Aurora DSP)
 
-On Tensor G5 (`rango`), both accelerators initialize cleanly from read-only `/vendor` firmware on Debian 13 (`Linux 6.18.66 LTS`):
+On Tensor G5 (`rango`), both accelerators run cleanly from read-only `/vendor` firmware on Debian 13 (`Linux 6.18.66 LTS`):
 
-- **Edge TPU (`buenos`, `/dev/buenos`, `/sys/class/edgetpu/buenos`):** Booted production firmware `/vendor/firmware/edgetpu-buenos.fw` (`1.1 vii=3 kci=3 cl=925724637`) live on `rango`. `tpu-ctl status` / `tpu-ctl info` auto-detects the Tensor G5 Buenos backend, sysfs counters, and staged Bionic runtime paths; full Buenos on-device compiler/inference runtime verification is tracked as ongoing work.
+- **Edge TPU (`buenos`, `/dev/edgetpu-soc` / `/dev/buenos`, `/sys/class/edgetpu/edgetpu-soc`):** Full `tpu-ctl` parity (`setup`, `status`, `strip-ssd`, `compile`, `infer`, `detect-ssd`, `serve`) verified live against production firmware `/vendor/firmware/edgetpu-buenos.fw` (`1.1 vii=3 kci=3`). `tpu-ctl` automatically selects `chip_type=24`, queries the Buenos DarwiNN device spec dynamically, acquires the kernel WakeLock around inference, and releases it after 2 s of idle `serve` time so the TPU cleanly returns to `suspended` (`0 mW`).
+  - **MobileDet COCO 320×320:** `0.97 s` on-device compile (`5.2 MiB` `.dgc`), **2.77 ms / 360.9 FPS** (`power_state=6`), **2.43 ms / 411.2 FPS** (`power_state=7`, `1.36 ms` pure TPU), **3.56 ms / 280.8 FPS** persistent `serve` (resumes cleanly from idle suspend at **288.0 FPS**).
 - **GXP Aurora DSP (`gxp_ganymede`, `/dev/gxp`):** Loaded `/vendor/firmware/gxp-ganymede.fw` plus 3 DSP core firmwares live on `rango` (audited by `hw-status`).
+
+---
+
+## On-Device LLM Inference on Tensor G5 Edge TPU (`lm-ctl` / LiteRT-LM)
+
+On Tensor G5 (`rango`), `lm-ctl` runs AOT-compiled `.litertlm` large language models directly on the **Buenos Edge TPU** using Google's open-source (Apache-2.0) **LiteRT-LM C API** (`liblitert-lm.so`) and **Google Tensor NPU dispatch** (`libLiteRtDispatch_GoogleTensor.so`) — with **zero Android `init`, zero Binder/`servicemanager`, and zero proprietary blobs committed to git**.
+
+- **Zero-blob Binder-free architecture (`tools/lm/`):**
+  - Reuses the shared `/run/headless-bionic` runtime (`linker64`, `libc.so`, `libm.so`, `libdl.so` extracted read-only from `super`).
+  - Bridges LiteRT's Tachyon client API directly in-process to the phone's own read-only `/vendor/lib64/libtachyon_core.so` and `/vendor/lib64/libedgetpu_litert.so` via Linux `eventfd`s (`tools/lm/shim_tachyon.c`, zero Binder).
+  - Implements Android NDK `AHardwareBuffer` (`libandroid.so` / `libnativewindow.so`) directly over Linux `/dev/dma_heap/system` DMA-BUFs with `mmap` and `DMA_BUF_IOCTL_SYNC` cache maintenance (`tools/lm/shim_android.c`).
+  - Fetches and cryptographically verifies (SHA-256) Google's upstream Apache-2.0 `liblitert-lm.so` (`v0.20.1` / C API `1.1.0`) and `libLiteRtDispatch_GoogleTensor.so` (`2.4.1`) into `/var/lib/headless-lm/runtime/` at setup time (or offline from local archives).
+
+### Verified Live Performance (`rango` / Tensor G5 Buenos, `Gemma3-1B-IT` INT8 AOT 4K)
+
+Measured live on Pixel 10 Pro Fold (`rango`, Dec 2026 QPR2 firmware, `Gemma3-1B-IT_int8_aot_ekv4096_G5.litertlm`):
+
+| Metric | Measured Result (`--backend npu`) | Hardware Verification |
+|---|---|---|
+| **Engine init** | **1.65–1.70 s** | Loads AOT subgraphs directly onto Buenos via Tachyon Core |
+| **Time to first token (TTFT)** | **0.40 s** *(short/medium)* · **0.85 s** *(158-tok prompt)* | Verified via LiteRT-LM benchmark counters |
+| **Prefill throughput** | **68–121 tok/s** *(21–38 tok)* · **209.8 tok/s** *(158 tok)* | Scales up on full `prefill_128` chunks |
+| **Decode throughput** | **10.6–10.7 tok/s** sustained | Consistent across single-turn, streaming, and multi-turn `serve`/`chat` |
+| **Edge TPU hardware counters** | **+131 inferences**, **+7.22 s active @ 1113.6 MHz**, `54–57%` util | Read live from `/sys/class/edgetpu/edgetpu-soc`; **0 crashes / 0 watchdogs**, cleanly returns to `suspended` |
+| **Live ODPM power draw** | **`S7M_VDD_TPU = 449 mW`** active (`0 mW` idle) | Measured live via `power-metrics` during decode (`S2S_VDD_GPU = 0 mW`) |
+
+### Quick Start: Run Gemma 3 1B on the Tensor G5 Edge TPU
+
+<Steps>
+
+1. **Stage `/run/headless-bionic` and fetch SHA-256-verified Apache-2.0 LiteRT-LM libs**
+
+   ```bash
+   sudo lm-ctl setup
+
+   # Air-gapped / offline install from pre-downloaded upstream archives:
+   sudo lm-ctl setup \
+     --litert-lm-zip /path/to/litert_lm_c_api-1.1.0.zip \
+     --dispatch-aar /path/to/litert-npu-runtime-google-tensor-2.4.1.aar
+   ```
+
+2. **Verify Buenos Edge TPU, DMA-BUF heap, shims, and library checksums** *(unprivileged)*
+
+   ```bash
+   lm-ctl status
+   lm-ctl --json status
+   ```
+
+3. **Download a public Tensor G5 `.litertlm` model (SHA-256 verified)**
+
+   ```bash
+   # List built-in catalog models
+   lm-ctl pull --list
+
+   # Download Gemma 3 1B-IT INT8 AOT (1.54 GiB, Tensor G5) to /var/lib/headless-lm/models
+   sudo lm-ctl pull gemma3-1b
+   ```
+
+4. **Inspect, stream a prompt, benchmark with TPU counter proof, or start interactive chat**
+
+   ```bash
+   MODEL=/var/lib/headless-lm/models/Gemma3-1B-IT_int8_aot_ekv4096_G5.litertlm
+
+   # Inspect model metadata (context length, target SoC, supported backends)
+   sudo lm-ctl inspect "$MODEL"
+
+   # Stream tokens live from the Tensor G5 Edge TPU
+   sudo lm-ctl generate "$MODEL" \
+     --prompt "Explain Linux DMA-BUF zero-copy sharing in three sentences." \
+     --max-output-tokens 128 --temperature 0 --seed 42 --stream
+
+   # Benchmark prefill/decode tok/s & fail if Buenos TPU counters do not advance
+   sudo lm-ctl bench "$MODEL" --max-output-tokens 128 --temperature 0 --seed 42
+
+   # Interactive multi-turn chat (/reset, /stats, /quit)
+   sudo lm-ctl chat "$MODEL" --max-output-tokens 256
+   ```
+
+</Steps>
+
+### `lm-ctl` Flag Reference
+
+Top-level options (must precede subcommand): `--runtime-dir /run/headless-bionic`, `--lib-dir /usr/local/lib/headless-lm`, `--assets-dir /var/lib/headless-lm/runtime`, `--cache-dir /var/cache/headless-lm`, `--json`, `-v/--verbose`.
+
+| Subcommand | Arguments & Defaults | Notes |
+|---|---|---|
+| `setup` | `[--force] [--skip-bionic] [--skip-download] [--litert-lm-zip PATH] [--dispatch-aar PATH]` | Extracts `/run/headless-bionic` and installs SHA-256-verified Apache-2.0 `liblitert-lm.so` + `libLiteRtDispatch_GoogleTensor.so` (root). |
+| `teardown` | `[--keep-bionic] [--purge-assets] [--purge-cache]` | Removes ephemeral `/run/headless-bionic` and optionally cached runtime assets/cache (root). |
+| `status` | *(none)* | Unprivileged; checks Buenos TPU node, firmware/sysfs, `/dev/dma_heap/system`, RO `/vendor` libs, worker/shims, and LiteRT-LM SHA-256 verification. |
+| `pull` | `[MODEL_KEY] [--list] [--dest-dir /var/lib/headless-lm/models] [--force]` | HTTPS-only SHA-256-verified model downloader (`gemma3-1b`). |
+| `inspect` | `<model.litertlm>` | Reports LiteRT-LM C API version, model type, max context tokens, and supported backends. |
+| `generate` (`run`) | `<model.litertlm> (--prompt TEXT \| --prompt-file PATH) [--backend npu\|cpu] [--max-tokens N] [--max-output-tokens N] [--temperature F] [--top-k N] [--top-p F] [--seed N] [--system TEXT] [--stream] [--raw]` | Runs single-turn generation and reports live Buenos TPU counter deltas (`inference_count_delta`, `tpu_usage_delta_ms`, `peak_opp_mhz`). |
+| `bench` | `<model.litertlm> [--prompt TEXT] [--max-output-tokens 128] [--backend npu\|cpu] [--allow-cpu-fallback]` | Benchmarks prefill/decode tok/s and exits non-zero if `--backend npu` silently falls back to CPU without advancing Edge TPU hardware counters. |
+| `chat` | `<model.litertlm> [engine/sampler options]` | Interactive streaming multi-turn CLI backed by persistent `headless-lm-worker serve` (`/reset`, `/stats`, `/quit`). |
+| `serve` | `<model.litertlm> [--stream] [engine/sampler options]` | Persistent NDJSON stdin/stdout worker (`{"event":"ready"}`, turn prompts or `RESET` on stdin) for local automation/daemons. |
 
 ---
 
@@ -168,3 +265,23 @@ Top-level options (must precede subcommand): `--runtime-dir /run/headless-bionic
 <Aside type="caution" title="Matching Dec 2026 QPR2 (17-qpr2-muzel) /vendor firmware required">
   PowerVR's signed RGX firmware (`/vendor/firmware/rgx.fw.signed.*`) is strictly ABI-matched to the `pvrsrvkm` kernel driver. Matching **Dec 2026 QPR2 (`17-qpr2-muzel`)** stock `super/vendor` firmware (such as `rango-install-2026120600` / `deepspace-17.4-16433848`) is required on `rango` — booting the `17-qpr2-muzel` (Linux `6.18.66 LTS`) kernel over older Oct 2026 QPR1 (`CP3A.261005.005`) `/vendor` firmware triggers an RGX ABI mismatch (`PVRSRV_ERROR_FW_IMAGE_MISMATCH`). Update factory firmware (`bootloader`, `radio`, `super`) via `tools/update-firmware.py` before running PowerVR OpenCL compute.
 </Aside>
+
+---
+
+## GXP Aurora DSP (`gxp-ctl`)
+
+On **Pixel 10 Pro Fold (`rango` / Tensor G5 `lga`)**, `gxp-ctl` exposes the **Google GXP Aurora / Ganymede DSP** (`/dev/gxp`, 3 DSP cores, `google/gxp-ganymede.fw`) directly over read-only `/vendor/lib64/libgxp.so` (`GxpCapi 1.74` / Kernel `1.34`) using the shared `/run/headless-bionic` runtime and two tiny Binder-free C shims (`libheadless_gxp_props.so` + `gxp_metrics_logger.so`).
+
+- **Verified live (`rango`):** `gxp-ctl info` queries 3 DSP cores, 15 max virtual devices, 512 KB TCM/core, 32 MB private / 192 MB shared memory per core, and hardware coherency/fence support; `gxp-ctl probe` acquires a shared virtual device + wakelock, boots signed MCU firmware (`cl=962493364`), scales live DVFS from `38.4 MHz` (`UUD`) to `230.4 MHz` (`NOM`), and cleanly powers the block back down to `suspended` (`0.0 MHz`) with 0 crashes.
+
+```bash
+# Non-invasive driver, DVFS, firmware, and runtime status (unprivileged)
+gxp-ctl status
+
+# Live GxpCapi device capabilities & memory geometry
+sudo gxp-ctl info
+sudo gxp-ctl --json info
+
+# Live MCU boot + wakelock + DVFS transition probe (returns cleanly to suspended)
+sudo gxp-ctl probe --power-state nom --hold-ms 100
+```

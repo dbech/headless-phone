@@ -1,0 +1,1843 @@
+#!/usr/bin/env python3
+"""Google Tensor G5 Edge TPU On-Device LLM CLI (`lm-ctl` / LiteRT-LM).
+
+Runs Google's open-source (Apache-2.0) LiteRT-LM C API (`liblitert-lm.so`)
+and Google Tensor NPU dispatch (`libLiteRtDispatch_GoogleTensor.so`) directly
+on the phone's Tensor G5 Buenos Edge TPU (`/dev/edgetpu-soc` / `/dev/buenos`)
+inside `/run/headless-bionic` using headless-phone's Binder-free Tachyon +
+Linux DMA-BUF `AHardwareBuffer` shims.
+
+Zero proprietary Android binaries are committed to git or release images:
+- Android bionic (`linker64`, `libc.so`, `libm.so`, `libdl.so`) is extracted
+  read-only at runtime from the phone's own `super` partition into
+  `/run/headless-bionic` via `headless_bionic.py`.
+- Vendor TPU libraries (`/vendor/lib64/libedgetpu_litert.so` and
+  `/vendor/lib64/libtachyon_core.so`) are loaded strictly read-only from the
+  phone's own `/vendor` mount.
+- Upstream open-source Apache-2.0 LiteRT-LM binaries are downloaded (or
+  imported offline) and SHA-256 verified into `/var/lib/headless-lm/runtime`
+  by `lm-ctl setup`.
+
+License: AGPL-3.0-only
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import importlib.util
+import json
+import os
+import pathlib
+import shutil
+import subprocess
+import sys
+import stat
+import tempfile
+import urllib.error
+import urllib.parse
+import urllib.request
+import zipfile
+from typing import Any, Callable
+
+
+DEFAULT_RUNTIME_DIR = pathlib.Path("/run/headless-bionic")
+DEFAULT_LIB_DIR = pathlib.Path("/usr/local/lib/headless-lm")
+DEFAULT_ASSETS_DIR = pathlib.Path("/var/lib/headless-lm/runtime")
+DEFAULT_MODELS_DIR = pathlib.Path("/var/lib/headless-lm/models")
+DEFAULT_CACHE_DIR = pathlib.Path("/var/cache/headless-lm")
+DEFAULT_DEV_DIR = pathlib.Path("/dev")
+DEFAULT_SYSFS_ROOT = pathlib.Path("/sys")
+DEFAULT_VENDOR_DIR = pathlib.Path("/vendor/lib64")
+DEFAULT_DEVICE_CONF = pathlib.Path("/etc/headless-phone/device.conf")
+DEFAULT_BOOTCONFIG = pathlib.Path("/proc/bootconfig")
+DEFAULT_VENDOR_BUILD_PROP = pathlib.Path("/vendor/build.prop")
+
+WORKER_BIN_NAME = "headless-lm-worker"
+LM_SHIM_FILES: tuple[str, ...] = (
+    "libedgetpu_client.google.so",
+    "libbinder_ndk.so",
+    "libandroid.so",
+    "libnativewindow.so",
+    "libEGL.so",
+    "libGLESv2.so",
+    "libGLESv3.so",
+    "liblog.so",
+    "libmetrics_logger.so",
+)
+
+VENDOR_REQUIRED_LIBS: tuple[str, ...] = (
+    "libedgetpu_litert.so",
+    "libtachyon_core.so",
+)
+
+# Pinned upstream open-source (Apache-2.0) LiteRT-LM & Google Tensor NPU dispatch artifacts.
+LITERT_LM_RELEASE_TAG = "v0.20.1"
+LITERT_LM_API_VERSION = "1.1.0"
+LITERT_LM_ZIP_URL = (
+    "https://github.com/google-ai-edge/LiteRT-LM/releases/download/"
+    "v0.20.1/litert_lm_c_api-1.1.0.zip"
+)
+LITERT_LM_ZIP_SHA256 = "0868ebc7862bd75dba0199458b03f6cf8daeffb64024ecaef29c763ab1a5157d"
+LITERT_LM_ZIP_MEMBER = "lib/android_arm64/liblitert-lm.so"
+LITERT_LM_SO_NAME = "liblitert-lm.so"
+LITERT_LM_SO_SHA256 = "82d1dca88a2564247e9808b6e564223b2a2b2985482660ef1b036d62fb7e8b81"
+
+DISPATCH_AAR_VERSION = "2.4.1"
+DISPATCH_AAR_URL = (
+    "https://dl.google.com/dl/android/maven2/com/google/ai/edge/litert/"
+    "litert-npu-runtime-google-tensor/2.4.1/"
+    "litert-npu-runtime-google-tensor-2.4.1.aar"
+)
+DISPATCH_AAR_SHA256 = "944aadafc6b362aa7fbb5467528d3d579c641e35cb056b5bbace854e816370a7"
+DISPATCH_AAR_MEMBER = "jni/arm64-v8a/libLiteRtDispatch_GoogleTensor.so"
+DISPATCH_SO_RELPATH = pathlib.PurePosixPath("dispatch/libLiteRtDispatch_GoogleTensor.so")
+DISPATCH_SO_SHA256 = "c46a85d4362d77d1ce81eec8d990a2597372a30f874b78b1ad2b2d72d2a4874b"
+
+MAX_ARCHIVE_MEMBER_BYTES = 256 * 1024 * 1024
+DEFAULT_HTTP_TIMEOUT_SEC = 120
+DEFAULT_BENCH_PROMPT = (
+    "Explain in five concise technical bullet points how Linux DMA-BUF enables "
+    "zero-copy buffer sharing between CPUs, GPUs, and NPUs."
+)
+
+# Public, ungated AOT-compiled Tensor G5 `.litertlm` models for `lm-ctl pull`.
+MODEL_CATALOG: dict[str, dict[str, Any]] = {
+    "gemma3-1b": {
+        "name": "Gemma 3 1B-IT (INT8 AOT, 4K context, Tensor G5)",
+        "filename": "Gemma3-1B-IT_int8_aot_ekv4096_G5.litertlm",
+        "url": (
+            "https://huggingface.co/litert-community/Gemma3-1B-IT-Tensor-NPU/"
+            "resolve/main/Gemma3-1B-IT_int8_aot_ekv4096_G5.litertlm"
+        ),
+        "sha256": "744cc04e312dcccf4c6bcadc47269a8bef050636037ba073e68eac9bc7cba093",
+        "size_bytes": 1653210512,
+        "soc": "Tensor G5 (lga / Buenos)",
+        "license": "Gemma Terms of Use",
+    },
+}
+
+
+def _load_bionic_helper():
+    here = pathlib.Path(__file__).resolve()
+    candidates = [
+        pathlib.Path("/usr/local/lib/headless_bionic.py"),
+        here.parent.parent / "lib" / "headless_bionic.py",
+    ]
+    for path in candidates:
+        if path.is_file():
+            spec = importlib.util.spec_from_file_location("headless_bionic", path)
+            if spec and spec.loader:
+                mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(mod)
+                return mod
+    raise RuntimeError("headless_bionic.py not found under /usr/local/lib/")
+
+
+def _read_text(path: pathlib.Path) -> str | None:
+    try:
+        return path.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return None
+
+
+def _read_int(path: pathlib.Path) -> int | None:
+    raw = _read_text(path)
+    if not raw:
+        return None
+    try:
+        return int(raw.split()[0], 0)
+    except ValueError:
+        return None
+
+
+def _read_int_list(path: pathlib.Path) -> list[int] | None:
+    raw = _read_text(path)
+    if not raw:
+        return None
+    vals: list[int] = []
+    for tok in raw.split():
+        try:
+            vals.append(int(tok, 0))
+        except ValueError:
+            continue
+    return vals if vals else None
+
+
+def _read_max_int(path: pathlib.Path) -> int | None:
+    vals = _read_int_list(path)
+    return max(vals) if vals else None
+
+
+def _read_sum_int(path: pathlib.Path) -> int | None:
+    vals = _read_int_list(path)
+    return sum(vals) if vals else None
+
+
+def _read_driver_name(dev_dir: pathlib.Path) -> str | None:
+    drv_link = dev_dir / "driver"
+    if drv_link.is_symlink():
+        try:
+            name = pathlib.Path(os.readlink(drv_link)).name
+            if name:
+                return name
+        except OSError:
+            pass
+    uevent = _read_text(dev_dir / "uevent")
+    if uevent:
+        for line in uevent.splitlines():
+            if line.startswith("DRIVER="):
+                val = line.split("=", 1)[1].strip()
+                if val:
+                    return val
+    return None
+
+
+def parse_tpu_usage_table(text: str | None) -> tuple[list[int], list[int]] | None:
+    """Parse Edge TPU `tpu_usage` sysfs table into `(opps_khz, total_us_per_opp)`."""
+    if not text:
+        return None
+    opps_khz: list[int] = []
+    totals: list[int] = []
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or ":" not in line:
+            continue
+        key, rest = line.split(":", 1)
+        nums: list[int] = []
+        for tok in rest.split():
+            try:
+                nums.append(int(tok, 10))
+            except ValueError:
+                continue
+        if key.strip().lower() == "uid":
+            if not nums:
+                return None
+            opps_khz = nums
+            totals = [0] * len(opps_khz)
+        elif opps_khz and len(nums) == len(totals):
+            for idx, val in enumerate(nums):
+                totals[idx] += val
+    if not opps_khz:
+        return None
+    return opps_khz, totals
+
+
+def _normalize_freq_mhz(raw_freq: int) -> float:
+    if raw_freq >= 10_000_000:
+        return round(raw_freq / 1_000_000.0, 1)
+    if raw_freq > 10_000:
+        return round(raw_freq / 1_000.0, 1)
+    return float(raw_freq)
+
+
+def discover_tpu_device(
+    *,
+    dev_dir: pathlib.Path = DEFAULT_DEV_DIR,
+    sysfs_root: pathlib.Path = DEFAULT_SYSFS_ROOT,
+) -> dict[str, Any]:
+    """Discover Google Tensor Edge TPU device node and sysfs directory."""
+    class_dir = sysfs_root / "class" / "edgetpu"
+    sysfs_dir: pathlib.Path | None = None
+    driver: str | None = None
+    devnode: pathlib.Path | None = None
+    backend = "none"
+
+    if class_dir.is_dir():
+        try:
+            entries = sorted(
+                class_dir.iterdir(),
+                key=lambda p: (0 if p.name == "edgetpu-soc" else 1, p.name),
+            )
+        except OSError:
+            entries = []
+        for entry in entries:
+            dev_link = entry / "device"
+            cand = dev_link.resolve() if dev_link.exists() else entry
+            if not cand.is_dir():
+                continue
+            sysfs_dir = cand
+            driver = _read_driver_name(cand)
+            node_cand = dev_dir / entry.name
+            if node_cand.exists():
+                devnode = node_cand
+            break
+
+    if sysfs_dir is None:
+        plat_root = sysfs_root / "devices" / "platform"
+        if plat_root.is_dir():
+            for suffix in (".buenos", ".rio", ".janeiro", ".abrolhos"):
+                matches = sorted(plat_root.glob(f"*{suffix}"), key=lambda p: p.name)
+                for m in matches:
+                    if m.is_dir():
+                        sysfs_dir = m
+                        driver = _read_driver_name(m) or suffix.lstrip(".")
+                        break
+                if sysfs_dir is not None:
+                    break
+
+    if devnode is None:
+        for name in ("edgetpu-soc", "buenos", "abrolhos"):
+            cand = dev_dir / name
+            if cand.exists():
+                devnode = cand
+                break
+
+    drv_lc = (driver or "").lower()
+    sys_lc = sysfs_dir.name.lower() if sysfs_dir is not None else ""
+    dev_lc = devnode.name.lower() if devnode is not None else ""
+    if "buenos" in drv_lc or "buenos" in sys_lc or dev_lc == "buenos":
+        backend = "buenos"
+    elif "abrolhos" in drv_lc or "abrolhos" in sys_lc or dev_lc == "abrolhos":
+        backend = "abrolhos"
+    elif sysfs_dir is not None or devnode is not None:
+        backend = drv_lc or "edgetpu"
+
+    return {
+        "backend": backend,
+        "driver": driver,
+        "devnode": devnode,
+        "sysfs_dir": sysfs_dir,
+    }
+
+
+def read_tpu_sysfs_snapshot(sysfs_dir: pathlib.Path | None) -> dict[str, Any]:
+    """Read a point-in-time snapshot of Edge TPU hardware counters from sysfs."""
+    if sysfs_dir is None or not sysfs_dir.is_dir():
+        return {"sysfs_present": False}
+    usage_parsed = parse_tpu_usage_table(_read_text(sysfs_dir / "tpu_usage"))
+    opps_khz = usage_parsed[0] if usage_parsed else []
+    usage_us = usage_parsed[1] if usage_parsed else []
+    return {
+        "sysfs_present": True,
+        "sysfs_dir": str(sysfs_dir),
+        "firmware_type": _read_text(sysfs_dir / "firmware_type"),
+        "firmware_version": _read_text(sysfs_dir / "firmware_version"),
+        "runtime_status": _read_text(sysfs_dir / "power" / "runtime_status"),
+        "inference_count": _read_sum_int(sysfs_dir / "inference_count"),
+        "inference_counts_by_priority": _read_int_list(sysfs_dir / "inference_count"),
+        "tpu_utilization_pct": _read_max_int(sysfs_dir / "tpu_utilization"),
+        "tpu_usage_opps_khz": opps_khz,
+        "tpu_usage_us": usage_us,
+        "tpu_usage_total_us": sum(usage_us) if usage_us else None,
+        "firmware_crash_count": _read_int(sysfs_dir / "firmware_crash_count"),
+        "watchdog_timeout_count": _read_int(sysfs_dir / "watchdog_timeout_count"),
+    }
+
+
+def compute_tpu_delta(before: dict[str, Any], after: dict[str, Any]) -> dict[str, Any]:
+    """Compute hardware execution deltas between before/after Edge TPU sysfs snapshots."""
+    if not before.get("sysfs_present") or not after.get("sysfs_present"):
+        return {
+            "sysfs_present": False,
+            "scope": "device_wide",
+            "inference_count_delta": None,
+            "tpu_usage_delta_ms": None,
+            "peak_opp_mhz": None,
+            "dominant_opp_mhz": None,
+            "firmware_crash_count_delta": None,
+            "watchdog_timeout_count_delta": None,
+            "runtime_status_after": after.get("runtime_status"),
+            "tpu_executed": False,
+        }
+
+    inf_b = before.get("inference_count")
+    inf_a = after.get("inference_count")
+    inf_delta = (inf_a - inf_b) if (inf_b is not None and inf_a is not None and inf_a >= inf_b) else None
+
+    crash_b = before.get("firmware_crash_count")
+    crash_a = after.get("firmware_crash_count")
+    crash_delta = (crash_a - crash_b) if (crash_b is not None and crash_a is not None) else None
+
+    wd_b = before.get("watchdog_timeout_count")
+    wd_a = after.get("watchdog_timeout_count")
+    wd_delta = (wd_a - wd_b) if (wd_b is not None and wd_a is not None) else None
+
+    opps_b = before.get("tpu_usage_opps_khz") or []
+    opps_a = after.get("tpu_usage_opps_khz") or []
+    us_b = before.get("tpu_usage_us") or []
+    us_a = after.get("tpu_usage_us") or []
+
+    usage_delta_us: int | None = None
+    peak_opp_mhz: float | None = None
+    dominant_opp_mhz: float | None = None
+    if opps_a and opps_a == opps_b and len(us_a) == len(us_b):
+        deltas = [max(0, a - b) for a, b in zip(us_a, us_b)]
+        usage_delta_us = sum(deltas)
+        best_delta = 0
+        best_idx = -1
+        max_active_khz = -1
+        for idx, d in enumerate(deltas):
+            if d > 0 and opps_a[idx] > max_active_khz:
+                max_active_khz = opps_a[idx]
+            if d > best_delta:
+                best_delta = d
+                best_idx = idx
+        if max_active_khz >= 0:
+            peak_opp_mhz = _normalize_freq_mhz(max_active_khz)
+        if best_idx >= 0:
+            dominant_opp_mhz = _normalize_freq_mhz(opps_a[best_idx])
+    elif after.get("tpu_usage_total_us") is not None and before.get("tpu_usage_total_us") is not None:
+        raw_d = after["tpu_usage_total_us"] - before["tpu_usage_total_us"]
+        if raw_d >= 0:
+            usage_delta_us = raw_d
+
+    usage_delta_ms = round(usage_delta_us / 1000.0, 2) if usage_delta_us is not None else None
+    tpu_executed = bool(
+        (inf_delta is not None and inf_delta > 0)
+        and (usage_delta_us is None or usage_delta_us > 0)
+    )
+    return {
+        "sysfs_present": True,
+        "scope": "device_wide",
+        "inference_count_before": inf_b,
+        "inference_count_after": inf_a,
+        "inference_count_delta": inf_delta,
+        "tpu_usage_delta_ms": usage_delta_ms,
+        "peak_opp_mhz": peak_opp_mhz,
+        "dominant_opp_mhz": dominant_opp_mhz,
+        "tpu_utilization_after_pct": after.get("tpu_utilization_pct"),
+        "firmware_crash_count_delta": crash_delta,
+        "watchdog_timeout_count_delta": wd_delta,
+        "runtime_status_after": after.get("runtime_status"),
+        "tpu_executed": tpu_executed,
+    }
+
+
+def _parse_kv_file(path: pathlib.Path) -> dict[str, str]:
+    out: dict[str, str] = {}
+    text = _read_text(path)
+    if not text:
+        return out
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        out[k.strip()] = v.strip().strip('"').strip("'")
+    return out
+
+
+def detect_device_identity(
+    *,
+    device_conf: pathlib.Path = DEFAULT_DEVICE_CONF,
+    bootconfig: pathlib.Path = DEFAULT_BOOTCONFIG,
+    vendor_build_prop: pathlib.Path = DEFAULT_VENDOR_BUILD_PROP,
+) -> dict[str, str]:
+    """Detect Android property identity (`platform`, `device`, `soc_model`, `sdk_int`)."""
+    dconf = _parse_kv_file(device_conf)
+    bcfg = _parse_kv_file(bootconfig)
+    vprop = _parse_kv_file(vendor_build_prop)
+
+    codename = (
+        dconf.get("DEVICE_CODENAME")
+        or dconf.get("DEVICE")
+        or bcfg.get("androidboot.hardware")
+        or vprop.get("ro.product.vendor.device")
+        or "rango"
+    )
+    soc = (dconf.get("DEVICE_SOC") or "").lower()
+    raw_plat = (
+        vprop.get("ro.board.platform")
+        or bcfg.get("androidboot.hardware.platform")
+        or soc
+        or "laguna"
+    )
+    platform = "laguna" if raw_plat.lower() in ("lga", "laguna") else raw_plat
+    soc_model = (
+        vprop.get("ro.soc.model")
+        or ("Tensor G5" if platform == "laguna" else platform)
+    )
+    sdk_int = vprop.get("ro.vendor.build.version.sdk") or "36"
+    return {
+        "device": codename,
+        "platform": platform,
+        "soc": soc or ("lga" if platform == "laguna" else platform),
+        "soc_model": soc_model,
+        "sdk_int": sdk_int,
+    }
+
+
+def sha256_file(path: pathlib.Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def verify_sha256(path: pathlib.Path, expected_hex: str, label: str = "") -> str:
+    actual = sha256_file(path)
+    if actual.lower() != expected_hex.lower():
+        desc = label or str(path)
+        raise RuntimeError(
+            f"SHA-256 mismatch for {desc}: expected {expected_hex}, got {actual}"
+        )
+    return actual
+
+
+class _HttpsOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse HTTP redirects to non-HTTPS schemes (e.g., http:// or file://)."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        parsed = urllib.parse.urlparse(newurl)
+        if parsed.scheme.lower() != "https":
+            raise RuntimeError(f"refusing redirect to non-HTTPS URL: {newurl}")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def download_verified_file(
+    url: str,
+    dest_path: pathlib.Path,
+    expected_sha256: str,
+    *,
+    timeout: int = DEFAULT_HTTP_TIMEOUT_SEC,
+    progress_cb: Callable[[int, int | None], None] | None = None,
+) -> pathlib.Path:
+    """Download an HTTPS URL atomically and verify its exact SHA-256 digest."""
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme.lower() != "https":
+        raise ValueError(f"only HTTPS downloads are permitted, got: {url}")
+
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    opener = urllib.request.build_opener(_HttpsOnlyRedirectHandler)
+    req = urllib.request.Request(url, headers={"User-Agent": "headless-phone-lm-ctl/1.0"})
+
+    tmp_fd, tmp_name = tempfile.mkstemp(prefix=f".{dest_path.name}.", dir=str(dest_path.parent))
+    tmp_path = pathlib.Path(tmp_name)
+    try:
+        h = hashlib.sha256()
+        downloaded = 0
+        with os.fdopen(tmp_fd, "wb") as out_fh:
+            with opener.open(req, timeout=timeout) as resp:
+                cl = resp.headers.get("Content-Length")
+                total = int(cl) if cl and cl.isdigit() else None
+                while True:
+                    chunk = resp.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    out_fh.write(chunk)
+                    h.update(chunk)
+                    downloaded += len(chunk)
+                    if progress_cb is not None:
+                        progress_cb(downloaded, total)
+        actual = h.hexdigest()
+        if actual.lower() != expected_sha256.lower():
+            raise RuntimeError(
+                f"SHA-256 mismatch downloading {url}: expected {expected_sha256}, got {actual}"
+            )
+        os.chmod(tmp_path, 0o644)
+        os.replace(tmp_path, dest_path)
+        return dest_path
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def extract_verified_zip_member(
+    archive_path: pathlib.Path,
+    member_name: str,
+    dest_path: pathlib.Path,
+    *,
+    expected_archive_sha256: str | None = None,
+    expected_member_sha256: str | None = None,
+    max_bytes: int = MAX_ARCHIVE_MEMBER_BYTES,
+) -> str:
+    """Safely extract a single ZIP/AAR member with size-cap and SHA-256 verification."""
+    if not archive_path.is_file():
+        raise FileNotFoundError(f"archive not found: {archive_path}")
+    if expected_archive_sha256:
+        verify_sha256(archive_path, expected_archive_sha256, label=archive_path.name)
+
+    norm_member = member_name.replace("\\", "/").lstrip("/")
+    if ".." in pathlib.PurePosixPath(norm_member).parts:
+        raise ValueError(f"unsafe archive member path: {member_name}")
+
+    parent_dir = _ensure_safe_asset_dir(dest_path.parent, mode=0o755)
+    if os.name == "posix" and hasattr(os, "O_NOFOLLOW"):
+        dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | os.O_NOFOLLOW
+        dfd = os.open(parent_dir, dir_flags)
+        tmp_rel: str | None = None
+        try:
+            try:
+                lst = os.lstat(dest_path.name, dir_fd=dfd)
+                if stat.S_ISLNK(lst.st_mode):
+                    raise PermissionError(f"refusing symlinked asset target: {parent_dir / dest_path.name}")
+            except FileNotFoundError:
+                pass
+            for attempt in range(32):
+                cand = f".{dest_path.name}.{os.getpid()}.{attempt}.tmp"
+                try:
+                    tmp_fd = os.open(
+                        cand,
+                        os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                        0o600,
+                        dir_fd=dfd,
+                    )
+                    tmp_rel = cand
+                    break
+                except FileExistsError:
+                    continue
+            if tmp_rel is None:
+                raise RuntimeError(f"failed to allocate temporary extraction file in {parent_dir}")
+            with os.fdopen(tmp_fd, "wb") as dst_fh:
+                with zipfile.ZipFile(archive_path, "r") as zf:
+                    try:
+                        info = zf.getinfo(norm_member)
+                    except KeyError as exc:
+                        raise RuntimeError(f"archive {archive_path.name} missing member {norm_member}") from exc
+                    if info.file_size > max_bytes:
+                        raise RuntimeError(
+                            f"member {norm_member} exceeds safety limit ({info.file_size} > {max_bytes} bytes)"
+                        )
+                    h = hashlib.sha256()
+                    copied = 0
+                    with zf.open(info, "r") as src_fh:
+                        while True:
+                            chunk = src_fh.read(1024 * 1024)
+                            if not chunk:
+                                break
+                            copied += len(chunk)
+                            if copied > max_bytes:
+                                raise RuntimeError(f"member {norm_member} exceeded {max_bytes} bytes during extraction")
+                            dst_fh.write(chunk)
+                            h.update(chunk)
+                dst_fh.flush()
+                os.fchmod(dst_fh.fileno(), 0o644)
+            actual = h.hexdigest()
+            if expected_member_sha256 and actual.lower() != expected_member_sha256.lower():
+                raise RuntimeError(
+                    f"SHA-256 mismatch for extracted {norm_member}: "
+                    f"expected {expected_member_sha256}, got {actual}"
+                )
+            os.replace(tmp_rel, dest_path.name, src_dir_fd=dfd, dst_dir_fd=dfd)
+            tmp_rel = None
+            return actual
+        finally:
+            if tmp_rel is not None:
+                try:
+                    os.unlink(tmp_rel, dir_fd=dfd)
+                except OSError:
+                    pass
+            os.close(dfd)
+
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_fd, tmp_name = tempfile.mkstemp(prefix=f".{dest_path.name}.", dir=str(dest_path.parent))
+    tmp_path = pathlib.Path(tmp_name)
+    try:
+        with os.fdopen(tmp_fd, "wb") as dst_fh:
+            with zipfile.ZipFile(archive_path, "r") as zf:
+                try:
+                    info = zf.getinfo(norm_member)
+                except KeyError as exc:
+                    raise RuntimeError(f"archive {archive_path.name} missing member {norm_member}") from exc
+                if info.file_size > max_bytes:
+                    raise RuntimeError(
+                        f"member {norm_member} exceeds safety limit ({info.file_size} > {max_bytes} bytes)"
+                    )
+                h = hashlib.sha256()
+                copied = 0
+                with zf.open(info, "r") as src_fh:
+                    while True:
+                        chunk = src_fh.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        copied += len(chunk)
+                        if copied > max_bytes:
+                            raise RuntimeError(f"member {norm_member} exceeded {max_bytes} bytes during extraction")
+                        dst_fh.write(chunk)
+                        h.update(chunk)
+        actual = h.hexdigest()
+        if expected_member_sha256 and actual.lower() != expected_member_sha256.lower():
+            raise RuntimeError(
+                f"SHA-256 mismatch for extracted {norm_member}: "
+                f"expected {expected_member_sha256}, got {actual}"
+            )
+        os.chmod(tmp_path, 0o644)
+        os.replace(tmp_path, dest_path)
+        return actual
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def runtime_asset_paths(assets_dir: pathlib.Path = DEFAULT_ASSETS_DIR) -> dict[str, pathlib.Path]:
+    return {
+        "assets_dir": assets_dir,
+        "litert_lm_so": assets_dir / LITERT_LM_SO_NAME,
+        "dispatch_dir": assets_dir / DISPATCH_SO_RELPATH.parent,
+        "dispatch_so": assets_dir / DISPATCH_SO_RELPATH,
+    }
+
+
+def check_runtime_assets(
+    assets_dir: pathlib.Path = DEFAULT_ASSETS_DIR,
+    *,
+    verify_digests: bool = True,
+) -> dict[str, Any]:
+    """Inspect presence and optional SHA-256 integrity of upstream Apache-2.0 LiteRT-LM libs."""
+    ap = runtime_asset_paths(assets_dir)
+    lm_so = ap["litert_lm_so"]
+    disp_so = ap["dispatch_so"]
+
+    lm_present = lm_so.is_file()
+    disp_present = disp_so.is_file()
+    lm_sha: str | None = None
+    disp_sha: str | None = None
+    lm_verified = False
+    disp_verified = False
+
+    if lm_present and verify_digests:
+        try:
+            lm_sha = sha256_file(lm_so)
+            lm_verified = lm_sha.lower() == LITERT_LM_SO_SHA256.lower()
+        except OSError:
+            lm_verified = False
+    if disp_present and verify_digests:
+        try:
+            disp_sha = sha256_file(disp_so)
+            disp_verified = disp_sha.lower() == DISPATCH_SO_SHA256.lower()
+        except OSError:
+            disp_verified = False
+
+    ready = bool(
+        lm_present
+        and disp_present
+        and ((lm_verified and disp_verified) if verify_digests else True)
+    )
+    return {
+        "assets_dir": str(assets_dir),
+        "litert_lm_release": LITERT_LM_RELEASE_TAG,
+        "litert_lm_api_version": LITERT_LM_API_VERSION,
+        "dispatch_version": DISPATCH_AAR_VERSION,
+        "litert_lm_so": str(lm_so),
+        "litert_lm_present": lm_present,
+        "litert_lm_sha256": lm_sha,
+        "litert_lm_verified": lm_verified,
+        "dispatch_so": str(disp_so),
+        "dispatch_present": disp_present,
+        "dispatch_sha256": disp_sha,
+        "dispatch_verified": disp_verified,
+        "ready": ready,
+    }
+
+
+def _check_trusted_dir_stat(st: os.stat_result, path: pathlib.Path, *, allow_sticky: bool) -> None:
+    if os.name != "posix":
+        return
+    expected_uid = int(os.geteuid()) if hasattr(os, "geteuid") else 0
+    if st.st_uid != expected_uid:
+        raise PermissionError(f"untrusted owner uid={st.st_uid} on {path} (expected uid={expected_uid})")
+    if (st.st_mode & 0o022) != 0:
+        if allow_sticky and stat.S_ISDIR(st.st_mode) and bool(st.st_mode & stat.S_ISVTX):
+            return
+        raise PermissionError(f"untrusted group/world-writable mode {stat.S_IMODE(st.st_mode):#o} on {path}")
+
+
+def _ensure_safe_asset_dir(path: pathlib.Path, *, mode: int = 0o755) -> pathlib.Path:
+    """Create or verify a root/owner-trusted asset directory without following symlinks."""
+    if ".." in path.parts:
+        raise PermissionError(f"refusing parent traversal ('..') in asset path {path}")
+    abs_path = path if path.is_absolute() else pathlib.Path(os.path.normpath(os.path.join(os.getcwd(), str(path))))
+    check_anc_trust = os.name == "posix" and hasattr(os, "geteuid") and os.geteuid() == 0
+    cur = pathlib.Path(abs_path.anchor) if abs_path.anchor else pathlib.Path(".")
+    parts = abs_path.parts[1 if abs_path.anchor else 0 :]
+    for idx, part in enumerate(parts):
+        cur = cur / part
+        is_leaf = idx == len(parts) - 1
+        try:
+            st = os.lstat(cur)
+        except FileNotFoundError:
+            cur.mkdir(mode=mode)
+            st = os.lstat(cur)
+        if stat.S_ISLNK(st.st_mode):
+            raise PermissionError(f"refusing symlinked asset path component: {cur}")
+        if not stat.S_ISDIR(st.st_mode):
+            raise PermissionError(f"refusing non-directory asset path component: {cur}")
+        if check_anc_trust:
+            _check_trusted_dir_stat(st, cur, allow_sticky=not is_leaf)
+    if os.name == "posix":
+        flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        dfd = os.open(abs_path, flags)
+        try:
+            st = os.fstat(dfd)
+            if not stat.S_ISDIR(st.st_mode):
+                raise PermissionError(f"asset path is not a directory: {abs_path}")
+            _check_trusted_dir_stat(st, abs_path, allow_sticky=False)
+            os.fchmod(dfd, mode)
+        finally:
+            os.close(dfd)
+    return abs_path
+
+
+def install_runtime_assets(
+    assets_dir: pathlib.Path = DEFAULT_ASSETS_DIR,
+    *,
+    force: bool = False,
+    litert_lm_zip: pathlib.Path | None = None,
+    dispatch_aar: pathlib.Path | None = None,
+    allow_unverified: bool = False,
+    verbose: bool = False,
+) -> dict[str, Any]:
+    """Install SHA-256-verified open-source Apache-2.0 LiteRT-LM & Google Tensor dispatch libs."""
+    safe_assets_dir = _ensure_safe_asset_dir(assets_dir, mode=0o755)
+    ap = runtime_asset_paths(safe_assets_dir)
+    _ensure_safe_asset_dir(ap["dispatch_dir"], mode=0o755)
+    for target_file in (ap["litert_lm_so"], ap["dispatch_so"]):
+        if target_file.is_symlink():
+            raise PermissionError(f"refusing symlinked asset file: {target_file}")
+
+    cur = check_runtime_assets(assets_dir, verify_digests=not allow_unverified)
+    need_lm = force or not (cur["litert_lm_verified"] if not allow_unverified else cur["litert_lm_present"])
+    need_disp = force or not (cur["dispatch_verified"] if not allow_unverified else cur["dispatch_present"])
+
+    with tempfile.TemporaryDirectory(prefix="headless-lm-setup-") as tmp_str:
+        tmp_dir = pathlib.Path(tmp_str)
+        if need_lm:
+            if litert_lm_zip is not None:
+                zip_path = litert_lm_zip.resolve()
+                if verbose:
+                    print(f"[lm-ctl] extracting {LITERT_LM_SO_NAME} from {zip_path}", file=sys.stderr)
+            else:
+                zip_path = tmp_dir / "litert_lm_c_api.zip"
+                if verbose:
+                    print(f"[lm-ctl] downloading {LITERT_LM_ZIP_URL}", file=sys.stderr)
+                download_verified_file(LITERT_LM_ZIP_URL, zip_path, LITERT_LM_ZIP_SHA256)
+            extract_verified_zip_member(
+                zip_path,
+                LITERT_LM_ZIP_MEMBER,
+                ap["litert_lm_so"],
+                expected_archive_sha256=None if allow_unverified else LITERT_LM_ZIP_SHA256,
+                expected_member_sha256=None if allow_unverified else LITERT_LM_SO_SHA256,
+            )
+
+        if need_disp:
+            if dispatch_aar is not None:
+                aar_path = dispatch_aar.resolve()
+                if verbose:
+                    print(f"[lm-ctl] extracting {DISPATCH_SO_RELPATH.name} from {aar_path}", file=sys.stderr)
+            else:
+                aar_path = tmp_dir / "litert-npu-runtime-google-tensor.aar"
+                if verbose:
+                    print(f"[lm-ctl] downloading {DISPATCH_AAR_URL}", file=sys.stderr)
+                download_verified_file(DISPATCH_AAR_URL, aar_path, DISPATCH_AAR_SHA256)
+            extract_verified_zip_member(
+                aar_path,
+                DISPATCH_AAR_MEMBER,
+                ap["dispatch_so"],
+                expected_archive_sha256=None if allow_unverified else DISPATCH_AAR_SHA256,
+                expected_member_sha256=None if allow_unverified else DISPATCH_SO_SHA256,
+            )
+
+    res = check_runtime_assets(assets_dir, verify_digests=not allow_unverified)
+    res["cached"] = not (need_lm or need_disp)
+    return res
+
+
+def read_lm_status(
+    *,
+    runtime_dir: pathlib.Path = DEFAULT_RUNTIME_DIR,
+    lib_dir: pathlib.Path = DEFAULT_LIB_DIR,
+    assets_dir: pathlib.Path = DEFAULT_ASSETS_DIR,
+    dev_dir: pathlib.Path = DEFAULT_DEV_DIR,
+    sysfs_root: pathlib.Path = DEFAULT_SYSFS_ROOT,
+    vendor_dir: pathlib.Path = DEFAULT_VENDOR_DIR,
+    device_conf: pathlib.Path = DEFAULT_DEVICE_CONF,
+    bootconfig: pathlib.Path = DEFAULT_BOOTCONFIG,
+    vendor_build_prop: pathlib.Path = DEFAULT_VENDOR_BUILD_PROP,
+    bionic_ready: bool | None = None,
+    verify_asset_digests: bool = True,
+) -> dict[str, Any]:
+    """Collect unprivileged status for Tensor G5 LiteRT-LM NPU inference."""
+    if bionic_ready is None:
+        bio = _load_bionic_helper()
+        bionic_ready = bool(bio.is_runtime_ready(runtime_dir))
+
+    tpu = discover_tpu_device(dev_dir=dev_dir, sysfs_root=sysfs_root)
+    sysfs = read_tpu_sysfs_snapshot(tpu["sysfs_dir"])
+    ident = detect_device_identity(
+        device_conf=device_conf,
+        bootconfig=bootconfig,
+        vendor_build_prop=vendor_build_prop,
+    )
+
+    dma_heap_system = dev_dir / "dma_heap" / "system"
+    dma_heap_present = dma_heap_system.exists()
+
+    vendor_libs = {
+        name: (vendor_dir / name).is_file()
+        for name in VENDOR_REQUIRED_LIBS
+    }
+    vendor_ready = all(vendor_libs.values())
+
+    worker_path = lib_dir / WORKER_BIN_NAME
+    worker_present = worker_path.is_file()
+    shim_dir = lib_dir / "shim"
+    shims = {name: (shim_dir / name).is_file() for name in LM_SHIM_FILES}
+    shims_ready = all(shims.values())
+
+    assets = check_runtime_assets(assets_dir, verify_digests=verify_asset_digests)
+
+    tpu_devnode = tpu["devnode"]
+    device_present = bool(tpu_devnode is not None and tpu_devnode.exists())
+    npu_supported = bool(tpu["backend"] == "buenos" and device_present and vendor_ready and dma_heap_present)
+    ready = bool(npu_supported and worker_present and shims_ready and assets["ready"])
+
+    return {
+        "backend": tpu["backend"],
+        "driver": tpu["driver"],
+        "device": str(tpu_devnode) if tpu_devnode is not None else None,
+        "device_present": device_present,
+        "device_codename": ident["device"],
+        "platform": ident["platform"],
+        "soc_model": ident["soc_model"],
+        "dma_heap_system": str(dma_heap_system),
+        "dma_heap_present": dma_heap_present,
+        "vendor_libs": vendor_libs,
+        "vendor_ready": vendor_ready,
+        "worker_path": str(worker_path),
+        "worker_present": worker_present,
+        "shims": shims,
+        "shims_ready": shims_ready,
+        "bionic_runtime_dir": str(runtime_dir),
+        "bionic_ready": bionic_ready,
+        "runtime_assets": assets,
+        "npu_supported": npu_supported,
+        "sysfs": sysfs,
+        "ready": ready,
+    }
+
+
+def build_worker_env(
+    base_env: dict[str, str] | None,
+    ld_library_path: str,
+    *,
+    identity: dict[str, str] | None = None,
+    verbose: bool = False,
+) -> dict[str, str]:
+    """Build environment variables for the pure-bionic `headless-lm-worker`."""
+    env = dict(os.environ if base_env is None else base_env)
+    env["LD_LIBRARY_PATH"] = ld_library_path
+    ident = identity or detect_device_identity()
+    env.setdefault("HEADLESS_LM_PLATFORM", ident["platform"])
+    env.setdefault("HEADLESS_LM_DEVICE", ident["device"])
+    env.setdefault("HEADLESS_LM_SOC_MODEL", ident["soc_model"])
+    env.setdefault("HEADLESS_LM_SDK_INT", ident["sdk_int"])
+    if verbose:
+        env.setdefault("HEADLESS_LM_VERBOSE", "1")
+    return env
+
+
+def extract_response_text(response_json_str: str | None) -> str:
+    """Extract concatenated text parts from a LiteRT-LM conversation JSON response."""
+    if not response_json_str:
+        return ""
+    try:
+        obj = json.loads(response_json_str)
+    except json.JSONDecodeError:
+        return response_json_str
+    if not isinstance(obj, dict):
+        return response_json_str
+    content = obj.get("content")
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, dict) and item.get("type") == "text" and isinstance(item.get("text"), str):
+                parts.append(item["text"])
+        return "".join(parts)
+    if isinstance(content, str):
+        return content
+    return response_json_str
+
+
+def extract_stream_chunk_text(raw_chunk: str | None) -> str:
+    """Unwrap LiteRT-LM conversation JSON stream envelopes without mangling literal JSON tokens."""
+    if not raw_chunk:
+        return ""
+    stripped = raw_chunk.lstrip()
+    if not stripped.startswith("{"):
+        return raw_chunk
+    try:
+        obj = json.loads(stripped)
+    except json.JSONDecodeError:
+        return raw_chunk
+    if isinstance(obj, dict) and "content" in obj and ("role" in obj or isinstance(obj["content"], list)):
+        return extract_response_text(stripped)
+    return raw_chunk
+
+
+def _build_system_message_json(system_text: str) -> str:
+    # LiteRT-LM c/conversation.cc wraps system_message_json into {"role": "system", "content": <parsed>}.
+    return json.dumps([{"type": "text", "text": system_text}])
+
+
+def build_worker_ld_library_path(
+    bio: Any,
+    runtime_dir: pathlib.Path,
+    shim_dir: pathlib.Path,
+    ap: dict[str, pathlib.Path],
+    *,
+    include_dispatch: bool,
+    paths: dict[str, pathlib.Path] | None = None,
+) -> str:
+    """Build LD_LIBRARY_PATH strictly from verified directories (omitting dispatch for inspect/CPU)."""
+    prepend = [str(shim_dir), str(ap["assets_dir"])]
+    if include_dispatch:
+        prepend.append(str(ap["dispatch_dir"]))
+    return bio.build_ld_library_path(runtime_dir, extra_prepend=prepend, paths=paths)
+
+
+def _prepare_worker_invocation(
+    args: argparse.Namespace,
+    worker_args: list[str],
+    *,
+    require_dispatch: bool = True,
+) -> tuple[Any, pathlib.Path, pathlib.Path, pathlib.Path, dict[str, pathlib.Path]]:
+    bio = _load_bionic_helper()
+    runtime_dir = pathlib.Path(args.runtime_dir)
+    lib_dir = bio.verify_trusted_path(pathlib.Path(args.lib_dir), expect_dir=True, allow_missing_leaf=False)
+    worker = bio.verify_trusted_path(lib_dir / WORKER_BIN_NAME, expect_dir=False, strict_ancestors=False)
+    shim_dir = bio.verify_trusted_path(lib_dir / "shim", expect_dir=True, strict_ancestors=False)
+    for shim_name in LM_SHIM_FILES:
+        bio.verify_trusted_path(shim_dir / shim_name, expect_dir=False, strict_ancestors=False)
+
+    raw_assets_dir = pathlib.Path(args.assets_dir)
+    if not raw_assets_dir.exists() and not raw_assets_dir.is_symlink():
+        raise RuntimeError(
+            f"missing LiteRT-LM runtime directory {raw_assets_dir} — run `sudo lm-ctl setup` first"
+        )
+    assets_dir = bio.verify_trusted_path(
+        raw_assets_dir, expect_dir=True, allow_missing_leaf=False
+    )
+    ap = runtime_asset_paths(assets_dir)
+    allow_unverified = bool(getattr(args, "allow_unverified_assets", False))
+    if not ap["litert_lm_so"].is_file():
+        raise RuntimeError(
+            f"missing {ap['litert_lm_so']} — run `sudo lm-ctl setup` to download/verify LiteRT-LM"
+        )
+    bio.verify_trusted_path(ap["litert_lm_so"], expect_dir=False, strict_ancestors=False)
+    if not allow_unverified:
+        verify_sha256(ap["litert_lm_so"], LITERT_LM_SO_SHA256, label=LITERT_LM_SO_NAME)
+    if require_dispatch:
+        if not ap["dispatch_so"].is_file():
+            raise RuntimeError(
+                f"missing {ap['dispatch_so']} — run `sudo lm-ctl setup` to download/verify Google Tensor dispatch"
+            )
+        bio.verify_trusted_path(ap["dispatch_dir"], expect_dir=True, strict_ancestors=False)
+        bio.verify_trusted_path(ap["dispatch_so"], expect_dir=False, strict_ancestors=False)
+        if not allow_unverified:
+            verify_sha256(ap["dispatch_so"], DISPATCH_SO_SHA256, label=DISPATCH_SO_RELPATH.name)
+
+    return bio, runtime_dir, worker, shim_dir, ap
+
+
+def _common_engine_flags(args: argparse.Namespace, ap: dict[str, pathlib.Path]) -> list[str]:
+    cache_dir = pathlib.Path(args.cache_dir)
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    flags: list[str] = [
+        "--lib",
+        str(ap["litert_lm_so"]),
+        "--backend",
+        args.backend,
+        "--cache-dir",
+        str(cache_dir),
+    ]
+    if args.backend == "npu":
+        flags.extend(["--dispatch-dir", str(ap["dispatch_dir"])])
+    if getattr(args, "max_tokens", None):
+        flags.extend(["--max-tokens", str(args.max_tokens)])
+    if getattr(args, "max_output_tokens", None):
+        flags.extend(["--max-output-tokens", str(args.max_output_tokens)])
+    if getattr(args, "threads", None):
+        flags.extend(["--threads", str(args.threads)])
+    if getattr(args, "temperature", None) is not None:
+        flags.extend(["--temperature", str(args.temperature)])
+    if getattr(args, "top_k", None) is not None:
+        flags.extend(["--top-k", str(args.top_k)])
+    if getattr(args, "top_p", None) is not None:
+        flags.extend(["--top-p", str(args.top_p)])
+    if getattr(args, "seed", None) is not None:
+        flags.extend(["--seed", str(args.seed)])
+    if getattr(args, "system", None):
+        flags.extend(["--system-json", _build_system_message_json(args.system)])
+    if getattr(args, "raw", False):
+        flags.append("--raw")
+    if getattr(args, "no_benchmark", False):
+        flags.append("--no-benchmark")
+    else:
+        flags.append("--benchmark")
+    return flags
+
+
+def _run_worker_json(
+    args: argparse.Namespace,
+    worker_args: list[str],
+    *,
+    require_dispatch: bool = True,
+) -> dict[str, Any]:
+    bio, runtime_dir, worker, shim_dir, ap = _prepare_worker_invocation(
+        args, worker_args, require_dispatch=require_dispatch
+    )
+    with bio.use_runtime(runtime_dir, auto_setup=True) as paths:
+        warn_fn = getattr(bio, "warn_android_compat_sysctls", None)
+        if callable(warn_fn):
+            warn_fn("lm-ctl")
+        ld_library_path = build_worker_ld_library_path(
+            bio,
+            runtime_dir,
+            shim_dir,
+            ap,
+            include_dispatch=require_dispatch,
+            paths=paths,
+        )
+        env = build_worker_env(dict(os.environ), ld_library_path, verbose=bool(args.verbose))
+        proc = subprocess.run(
+            [str(paths["linker"]), str(worker), *worker_args],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    if args.verbose and proc.stderr:
+        sys.stderr.write(proc.stderr)
+    if proc.returncode != 0:
+        detail = proc.stderr.strip() or proc.stdout.strip()
+        raise RuntimeError(f"LM worker failed (rc={proc.returncode}): {detail}")
+    lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
+    if not lines:
+        raise RuntimeError("LM worker produced empty output")
+    return json.loads(lines[-1])
+
+
+def _print_tpu_delta_line(tpu_delta: dict[str, Any], stream: Any = sys.stderr) -> None:
+    if not tpu_delta.get("sysfs_present"):
+        return
+    inf_d = tpu_delta.get("inference_count_delta")
+    ms_d = tpu_delta.get("tpu_usage_delta_ms")
+    opp = tpu_delta.get("peak_opp_mhz")
+    crash_d = tpu_delta.get("firmware_crash_count_delta")
+    opp_str = f" @ {opp:.1f} MHz" if opp is not None else ""
+    print(
+        f"[tpu] inferences=+{inf_d} active={ms_d} ms{opp_str} "
+        f"crashes=+{crash_d} verified={tpu_delta.get('tpu_executed')}",
+        file=stream,
+    )
+
+
+def cmd_setup(args: argparse.Namespace) -> int:
+    bio = _load_bionic_helper()
+    result: dict[str, Any] = {"status": "ok"}
+    if not args.skip_bionic:
+        result["bionic"] = bio.setup_runtime(pathlib.Path(args.runtime_dir), force=args.force)
+    if not args.skip_download:
+        result["runtime_assets"] = install_runtime_assets(
+            pathlib.Path(args.assets_dir),
+            force=args.force,
+            litert_lm_zip=pathlib.Path(args.litert_lm_zip) if args.litert_lm_zip else None,
+            dispatch_aar=pathlib.Path(args.dispatch_aar) if args.dispatch_aar else None,
+            allow_unverified=bool(args.allow_unverified_assets),
+            verbose=bool(args.verbose),
+        )
+    if args.json:
+        print(json.dumps(result, indent=2))
+    else:
+        print("LiteRT-LM Tensor NPU setup complete:")
+        if "bionic" in result:
+            print(f"  Bionic runtime: {result['bionic']['runtime_dir']} (cached={result['bionic']['cached']})")
+        if "runtime_assets" in result:
+            ra = result["runtime_assets"]
+            print(
+                f"  LiteRT-LM C API ({ra['litert_lm_release']} / {ra['litert_lm_api_version']}): "
+                f"{ra['litert_lm_so']} (verified={ra['litert_lm_verified']})"
+            )
+            print(
+                f"  Google Tensor dispatch ({ra['dispatch_version']}): "
+                f"{ra['dispatch_so']} (verified={ra['dispatch_verified']})"
+            )
+    return 0
+
+
+def cmd_teardown(args: argparse.Namespace) -> int:
+    bio = _load_bionic_helper()
+    removed: list[str] = []
+    if not args.keep_bionic:
+        bio.teardown_runtime(pathlib.Path(args.runtime_dir))
+        removed.append(str(pathlib.Path(args.runtime_dir)))
+    if args.purge_assets:
+        ad = pathlib.Path(args.assets_dir)
+        if ad.exists():
+            shutil.rmtree(ad)
+            removed.append(str(ad))
+    if args.purge_cache:
+        cd = pathlib.Path(args.cache_dir)
+        if cd.exists():
+            shutil.rmtree(cd)
+            removed.append(str(cd))
+    print(json.dumps({"status": "ok", "removed": removed}, indent=2))
+    return 0
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    data = read_lm_status(
+        runtime_dir=pathlib.Path(args.runtime_dir),
+        lib_dir=pathlib.Path(args.lib_dir),
+        assets_dir=pathlib.Path(args.assets_dir),
+        verify_asset_digests=not bool(args.allow_unverified_assets),
+    )
+    if args.json:
+        print(json.dumps(data, indent=2))
+    else:
+        print(
+            f"LiteRT-LM Tensor NPU ({data['backend']} / {data['soc_model']}): "
+            f"{'READY' if data['ready'] else 'NOT READY'}"
+        )
+        print(f"  Edge TPU node:   {data['device'] or 'none'} ({'present' if data['device_present'] else 'missing'})")
+        sysfs = data["sysfs"]
+        if sysfs.get("sysfs_present"):
+            print(
+                f"  Firmware:        {sysfs.get('firmware_type') or 'unknown'} "
+                f"({sysfs.get('firmware_version') or 'unknown'})"
+            )
+            print(
+                f"  Counters:        inferences={sysfs.get('inference_count')} "
+                f"util={sysfs.get('tpu_utilization_pct')}% "
+                f"crashes={sysfs.get('firmware_crash_count')} "
+                f"wd={sysfs.get('watchdog_timeout_count')} "
+                f"pm={sysfs.get('runtime_status')}"
+            )
+        print(f"  DMA-BUF heap:    {data['dma_heap_system']} ({'present' if data['dma_heap_present'] else 'missing'})")
+        v_ok = [k for k, v in data["vendor_libs"].items() if v]
+        v_miss = [k for k, v in data["vendor_libs"].items() if not v]
+        print(
+            f"  Vendor RO libs:  {'ok (' + ', '.join(v_ok) + ')' if not v_miss else 'missing: ' + ', '.join(v_miss)}"
+        )
+        print(
+            f"  Worker & shims:  worker={'present' if data['worker_present'] else 'missing'}, "
+            f"shims={'all 9 present' if data['shims_ready'] else 'incomplete'}"
+        )
+        print(f"  Bionic runtime:  {'ready' if data['bionic_ready'] else 'not staged (auto-stages on run)'}")
+        ra = data["runtime_assets"]
+        lm_state = "verified" if ra["litert_lm_verified"] else ("present (unverified)" if ra["litert_lm_present"] else "missing")
+        dp_state = "verified" if ra["dispatch_verified"] else ("present (unverified)" if ra["dispatch_present"] else "missing")
+        print(f"  LiteRT-LM lib:   {lm_state} ({ra['litert_lm_so']})")
+        print(f"  NPU dispatch:    {dp_state} ({ra['dispatch_so']})")
+        if not ra["ready"]:
+            print("  Hint: run `sudo lm-ctl setup` to fetch & SHA-256 verify Apache-2.0 LiteRT-LM runtime libs.")
+    return 0 if data["ready"] else 1
+
+
+def cmd_pull(args: argparse.Namespace) -> int:
+    if args.list or not args.model:
+        if args.json:
+            print(json.dumps({"models": MODEL_CATALOG}, indent=2))
+        else:
+            print("Available Tensor G5 `.litertlm` models:")
+            for key, info in sorted(MODEL_CATALOG.items()):
+                gib = info["size_bytes"] / (1024 ** 3)
+                print(f"  {key:12s}  {gib:.2f} GiB  {info['name']}")
+                print(f"                file={info['filename']}")
+                print(f"                sha256={info['sha256']}")
+        return 0
+
+    if args.model not in MODEL_CATALOG:
+        raise ValueError(
+            f"unknown model '{args.model}' (available: {', '.join(sorted(MODEL_CATALOG))})"
+        )
+    spec = MODEL_CATALOG[args.model]
+    dest_dir = pathlib.Path(args.dest_dir)
+    dest_path = dest_dir / spec["filename"]
+
+    cached = False
+    if dest_path.is_file() and not args.force:
+        if sha256_file(dest_path).lower() == spec["sha256"].lower():
+            cached = True
+        else:
+            print(f"[lm-ctl] existing {dest_path} digest mismatch; re-downloading...", file=sys.stderr)
+
+    if not cached:
+        last_pct = [-1]
+
+        def _progress(done: int, total: int | None) -> None:
+            if args.json:
+                return
+            denom = total or spec["size_bytes"]
+            pct = int(done * 100 / denom) if denom else 0
+            if pct != last_pct[0] and (pct % 5 == 0 or pct == 100):
+                last_pct[0] = pct
+                print(
+                    f"\r[lm-ctl] downloading {spec['filename']}: {done / (1024 ** 2):.1f} / "
+                    f"{denom / (1024 ** 2):.1f} MiB ({pct}%)",
+                    end="",
+                    file=sys.stderr,
+                    flush=True,
+                )
+
+        download_verified_file(spec["url"], dest_path, spec["sha256"], progress_cb=_progress)
+        if not args.json:
+            print("", file=sys.stderr)
+
+    res = {
+        "status": "ok",
+        "model": args.model,
+        "path": str(dest_path),
+        "sha256": spec["sha256"],
+        "size_bytes": dest_path.stat().st_size,
+        "cached": cached,
+    }
+    if args.json:
+        print(json.dumps(res, indent=2))
+    else:
+        print(f"Model ready ({'cached' if cached else 'downloaded & verified'}): {dest_path}")
+    return 0
+
+
+def cmd_inspect(args: argparse.Namespace) -> int:
+    model_path = pathlib.Path(args.model).resolve()
+    if not model_path.is_file():
+        raise FileNotFoundError(f"model file not found: {model_path}")
+    ap = runtime_asset_paths(pathlib.Path(args.assets_dir))
+    data = _run_worker_json(
+        args,
+        ["inspect", str(model_path), "--lib", str(ap["litert_lm_so"])],
+        require_dispatch=False,
+    )
+    if args.json:
+        print(json.dumps(data, indent=2))
+    else:
+        model_label = data.get("model") or data.get("path") or str(model_path)
+        print(f"LiteRT-LM Model:  {model_label}")
+        print(f"  API version:    {data.get('api_version')}")
+        print(f"  Model type:     {data.get('model_type')}")
+        print(f"  Max context:    {data.get('max_context_tokens')} tokens")
+        print(f"  Backends:       {', '.join(data.get('supported_backends') or []) or 'unknown'}")
+        if data.get("soc_name"):
+            print(f"  Target SoC:     {data['soc_name']} ({data.get('npu_brand')})")
+        print(
+            f"  Capabilities:   thinking={data.get('supports_thinking')} "
+            f"function_calling={data.get('supports_function_calling')} "
+            f"dynamic_context={data.get('is_dynamic_context')}"
+        )
+    return 0
+
+
+def _run_generate_stream(
+    args: argparse.Namespace,
+    worker_args: list[str],
+    tpu_sysfs: pathlib.Path | None,
+) -> int:
+    include_dispatch = args.backend == "npu"
+    bio, runtime_dir, worker, shim_dir, ap = _prepare_worker_invocation(
+        args, worker_args, require_dispatch=include_dispatch
+    )
+    before = read_tpu_sysfs_snapshot(tpu_sysfs)
+    done_event: dict[str, Any] | None = None
+    chunks: list[str] = []
+
+    with bio.use_runtime(runtime_dir, auto_setup=True) as paths:
+        warn_fn = getattr(bio, "warn_android_compat_sysctls", None)
+        if callable(warn_fn):
+            warn_fn("lm-ctl")
+        ld_library_path = build_worker_ld_library_path(
+            bio,
+            runtime_dir,
+            shim_dir,
+            ap,
+            include_dispatch=include_dispatch,
+            paths=paths,
+        )
+        env = build_worker_env(dict(os.environ), ld_library_path, verbose=bool(args.verbose))
+        err_file = None if args.verbose else tempfile.TemporaryFile(mode="w+t", encoding="utf-8", errors="replace")
+        proc: subprocess.Popen[str] | None = None
+        rc = -1
+        stderr_out = ""
+        try:
+            proc = subprocess.Popen(
+                [str(paths["linker"]), str(worker), *worker_args],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=None if args.verbose else err_file,
+                text=True,
+                bufsize=1,
+            )
+            assert proc.stdout is not None
+            for raw_line in proc.stdout:
+                line = raw_line.strip()
+                if not line:
+                    continue
+                try:
+                    ev = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                ev_type = ev.get("event")
+                if ev_type == "chunk":
+                    txt = extract_stream_chunk_text(ev.get("text"))
+                    chunks.append(txt)
+                    if args.json:
+                        out_ev = dict(ev)
+                        out_ev["text"] = txt
+                        print(json.dumps(out_ev), flush=True)
+                    else:
+                        sys.stdout.write(txt)
+                        sys.stdout.flush()
+                elif ev_type == "done":
+                    done_event = ev
+            rc = proc.wait()
+            if err_file is not None:
+                err_file.seek(0)
+                stderr_out = err_file.read()
+        finally:
+            if proc is not None and proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+            if err_file is not None:
+                err_file.close()
+
+    after = read_tpu_sysfs_snapshot(tpu_sysfs)
+    tpu_delta = compute_tpu_delta(before, after)
+
+    if rc != 0:
+        raise RuntimeError(f"LM worker failed (rc={rc}): {stderr_out.strip()}")
+    if done_event is None or done_event.get("status") != "ok":
+        raise RuntimeError(
+            f"LM stream ended without a valid completion event: {stderr_out.strip() or done_event}"
+        )
+
+    if args.json:
+        summary = dict(done_event)
+        summary["text"] = "".join(chunks)
+        summary["tpu_telemetry"] = tpu_delta
+        print(json.dumps(summary), flush=True)
+    else:
+        if chunks and not chunks[-1].endswith("\n"):
+            sys.stdout.write("\n")
+            sys.stdout.flush()
+        bench = (done_event or {}).get("benchmark") or {}
+        if bench:
+            print(
+                f"[lm] init={bench.get('init_time_s')}s ttft={bench.get('ttft_s')}s "
+                f"prefill={bench.get('prefill_tokens')} tok ({bench.get('prefill_tokens_per_sec')} tok/s) "
+                f"decode={bench.get('decode_tokens')} tok ({bench.get('decode_tokens_per_sec')} tok/s)",
+                file=sys.stderr,
+            )
+        _print_tpu_delta_line(tpu_delta, stream=sys.stderr)
+    return 0
+
+
+def cmd_generate(args: argparse.Namespace) -> int:
+    model_path = pathlib.Path(args.model).resolve()
+    if not model_path.is_file():
+        raise FileNotFoundError(f"model file not found: {model_path}")
+    if not args.prompt and not args.prompt_file:
+        raise ValueError("either --prompt or --prompt-file is required")
+
+    ap = runtime_asset_paths(pathlib.Path(args.assets_dir))
+    worker_args = ["generate", str(model_path), *_common_engine_flags(args, ap)]
+    if args.prompt_file:
+        pf = pathlib.Path(args.prompt_file).resolve()
+        if not pf.is_file():
+            raise FileNotFoundError(f"prompt file not found: {pf}")
+        worker_args.extend(["--prompt-file", str(pf)])
+    else:
+        worker_args.extend(["--prompt", args.prompt])
+
+    tpu = discover_tpu_device()
+    if args.stream and not args.raw:
+        worker_args.append("--stream")
+        return _run_generate_stream(args, worker_args, tpu["sysfs_dir"])
+
+    before = read_tpu_sysfs_snapshot(tpu["sysfs_dir"])
+    data = _run_worker_json(args, worker_args, require_dispatch=(args.backend == "npu"))
+    after = read_tpu_sysfs_snapshot(tpu["sysfs_dir"])
+    tpu_delta = compute_tpu_delta(before, after)
+
+    if "text" not in data:
+        data["text"] = extract_response_text(data.get("response_json"))
+    data["tpu_telemetry"] = tpu_delta
+
+    if args.json:
+        print(json.dumps(data, indent=2))
+    else:
+        text = data.get("text") or ""
+        sys.stdout.write(text)
+        if text and not text.endswith("\n"):
+            sys.stdout.write("\n")
+        bench = data.get("benchmark") or {}
+        if bench and not args.no_benchmark:
+            print(
+                f"[lm] init={bench.get('init_time_s')}s ttft={bench.get('ttft_s')}s "
+                f"prefill={bench.get('prefill_tokens')} tok ({bench.get('prefill_tokens_per_sec')} tok/s) "
+                f"decode={bench.get('decode_tokens')} tok ({bench.get('decode_tokens_per_sec')} tok/s)",
+                file=sys.stderr,
+            )
+        _print_tpu_delta_line(tpu_delta, stream=sys.stderr)
+    return 0
+
+
+def cmd_bench(args: argparse.Namespace) -> int:
+    model_path = pathlib.Path(args.model).resolve()
+    if not model_path.is_file():
+        raise FileNotFoundError(f"model file not found: {model_path}")
+
+    ap = runtime_asset_paths(pathlib.Path(args.assets_dir))
+    worker_args = ["generate", str(model_path), *_common_engine_flags(args, ap)]
+    if args.prompt_file:
+        pf = pathlib.Path(args.prompt_file).resolve()
+        if not pf.is_file():
+            raise FileNotFoundError(f"prompt file not found: {pf}")
+        worker_args.extend(["--prompt-file", str(pf)])
+    else:
+        worker_args.extend(["--prompt", args.prompt])
+
+    tpu = discover_tpu_device()
+    before = read_tpu_sysfs_snapshot(tpu["sysfs_dir"])
+    data = _run_worker_json(args, worker_args, require_dispatch=(args.backend == "npu"))
+    after = read_tpu_sysfs_snapshot(tpu["sysfs_dir"])
+    tpu_delta = compute_tpu_delta(before, after)
+
+    if "text" not in data:
+        data["text"] = extract_response_text(data.get("response_json"))
+    data["tpu_telemetry"] = tpu_delta
+    data["model"] = str(model_path)
+
+    npu_verified = True
+    if args.backend == "npu" and not tpu_delta.get("tpu_executed"):
+        npu_verified = False
+        data["warning"] = "NPU backend requested but Edge TPU hardware counters did not advance"
+
+    if args.json:
+        print(json.dumps(data, indent=2))
+    else:
+        bench = data.get("benchmark") or {}
+        print(f"LiteRT-LM Benchmark ({model_path.name}, backend={args.backend}):")
+        print(f"  Init time:      {bench.get('init_time_s')} s ({data.get('init_ms')} ms)")
+        print(f"  TTFT:           {bench.get('ttft_s')} s")
+        print(
+            f"  Prefill:        {bench.get('prefill_tokens')} tokens @ "
+            f"{bench.get('prefill_tokens_per_sec')} tok/s"
+        )
+        print(
+            f"  Decode:         {bench.get('decode_tokens')} tokens @ "
+            f"{bench.get('decode_tokens_per_sec')} tok/s"
+        )
+        print(f"  Max context:    {bench.get('max_num_tokens')} tokens")
+        if tpu_delta.get("sysfs_present"):
+            opp = tpu_delta.get("peak_opp_mhz")
+            opp_s = f" @ {opp:.1f} MHz peak" if opp is not None else ""
+            print(
+                f"  Edge TPU proof: +{tpu_delta.get('inference_count_delta')} inferences (device-wide), "
+                f"+{tpu_delta.get('tpu_usage_delta_ms')} ms active{opp_s}, "
+                f"crashes=+{tpu_delta.get('firmware_crash_count_delta')}, "
+                f"verified={tpu_delta.get('tpu_executed')}"
+            )
+        if not npu_verified:
+            print(
+                "lm-ctl: ERROR: NPU backend requested but Edge TPU counters did not advance "
+                "(possible silent CPU fallback; pass --allow-cpu-fallback to ignore)",
+                file=sys.stderr,
+            )
+
+    if not npu_verified and not args.allow_cpu_fallback:
+        return 1
+    return 0
+
+
+def cmd_serve(args: argparse.Namespace) -> int:
+    model_path = pathlib.Path(args.model).resolve()
+    if not model_path.is_file():
+        raise FileNotFoundError(f"model file not found: {model_path}")
+    ap = runtime_asset_paths(pathlib.Path(args.assets_dir))
+    worker_args = ["serve", str(model_path), *_common_engine_flags(args, ap)]
+    if args.stream:
+        worker_args.append("--stream")
+
+    include_dispatch = args.backend == "npu"
+    bio, runtime_dir, worker, shim_dir, ap = _prepare_worker_invocation(
+        args, worker_args, require_dispatch=include_dispatch
+    )
+    with bio.use_runtime(runtime_dir, auto_setup=True) as paths:
+        warn_fn = getattr(bio, "warn_android_compat_sysctls", None)
+        if callable(warn_fn):
+            warn_fn("lm-ctl")
+        ld_library_path = build_worker_ld_library_path(
+            bio,
+            runtime_dir,
+            shim_dir,
+            ap,
+            include_dispatch=include_dispatch,
+            paths=paths,
+        )
+        env = build_worker_env(dict(os.environ), ld_library_path, verbose=bool(args.verbose))
+        proc = subprocess.run(
+            [str(paths["linker"]), str(worker), *worker_args],
+            env=env,
+            check=False,
+        )
+    return int(proc.returncode)
+
+
+def cmd_chat(args: argparse.Namespace) -> int:
+    model_path = pathlib.Path(args.model).resolve()
+    if not model_path.is_file():
+        raise FileNotFoundError(f"model file not found: {model_path}")
+    ap = runtime_asset_paths(pathlib.Path(args.assets_dir))
+    worker_args = ["serve", str(model_path), *_common_engine_flags(args, ap), "--stream"]
+
+    include_dispatch = args.backend == "npu"
+    bio, runtime_dir, worker, shim_dir, ap = _prepare_worker_invocation(
+        args, worker_args, require_dispatch=include_dispatch
+    )
+    tpu = discover_tpu_device()
+    last_bench: dict[str, Any] = {}
+    last_tpu: dict[str, Any] = {}
+
+    with bio.use_runtime(runtime_dir, auto_setup=True) as paths:
+        warn_fn = getattr(bio, "warn_android_compat_sysctls", None)
+        if callable(warn_fn):
+            warn_fn("lm-ctl")
+        ld_library_path = build_worker_ld_library_path(
+            bio,
+            runtime_dir,
+            shim_dir,
+            ap,
+            include_dispatch=include_dispatch,
+            paths=paths,
+        )
+        env = build_worker_env(dict(os.environ), ld_library_path, verbose=bool(args.verbose))
+        err_file = None if args.verbose else tempfile.TemporaryFile(mode="w+t", encoding="utf-8", errors="replace")
+        proc: subprocess.Popen[str] | None = None
+        try:
+            proc = subprocess.Popen(
+                [str(paths["linker"]), str(worker), *worker_args],
+                env=env,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=None if args.verbose else err_file,
+                text=True,
+                bufsize=1,
+            )
+            assert proc.stdin is not None and proc.stdout is not None
+            ready_raw = proc.stdout.readline()
+            if not ready_raw:
+                err = ""
+                if err_file is not None:
+                    err_file.seek(0)
+                    err = err_file.read().strip()
+                raise RuntimeError(f"LM worker exited before ready: {err}")
+            ready = json.loads(ready_raw)
+            if ready.get("event") != "ready":
+                raise RuntimeError(f"unexpected worker handshake: {ready}")
+            print(
+                f"Loaded {model_path.name} on {ready.get('backend')} in "
+                f"{float(ready.get('init_ms', 0.0)) / 1000.0:.2f} s "
+                f"(LiteRT-LM C API {ready.get('api_version')}). "
+                f"Commands: /reset, /stats, /quit",
+                file=sys.stderr,
+            )
+
+            while True:
+                try:
+                    prompt = input("you> ").strip()
+                except EOFError:
+                    break
+                if not prompt:
+                    continue
+                if prompt in ("/quit", "/exit"):
+                    break
+                if prompt == "/stats":
+                    print(json.dumps({"benchmark": last_bench, "tpu_telemetry": last_tpu}, indent=2), file=sys.stderr)
+                    continue
+                if prompt == "/reset":
+                    proc.stdin.write("RESET\n")
+                    proc.stdin.flush()
+                    rline = proc.stdout.readline()
+                    if rline:
+                        print("[conversation reset]", file=sys.stderr)
+                    continue
+
+                before = read_tpu_sysfs_snapshot(tpu["sysfs_dir"])
+                msg = json.dumps({"role": "user", "content": [{"type": "text", "text": prompt}]})
+                proc.stdin.write(msg + "\n")
+                proc.stdin.flush()
+
+                saw_text = False
+                while True:
+                    line = proc.stdout.readline()
+                    if not line:
+                        raise RuntimeError("LM worker closed stdout unexpectedly")
+                    ev = json.loads(line)
+                    ev_type = ev.get("event")
+                    if ev_type == "chunk":
+                        txt = extract_stream_chunk_text(ev.get("text"))
+                        sys.stdout.write(txt)
+                        sys.stdout.flush()
+                        saw_text = saw_text or bool(txt)
+                    elif ev_type == "done":
+                        if saw_text:
+                            sys.stdout.write("\n")
+                            sys.stdout.flush()
+                        last_bench = ev.get("benchmark") or {}
+                        after = read_tpu_sysfs_snapshot(tpu["sysfs_dir"])
+                        last_tpu = compute_tpu_delta(before, after)
+                        if args.verbose and last_bench:
+                            print(
+                                f"[lm] prefill={last_bench.get('prefill_tokens_per_sec')} tok/s "
+                                f"decode={last_bench.get('decode_tokens_per_sec')} tok/s",
+                                file=sys.stderr,
+                            )
+                            _print_tpu_delta_line(last_tpu, stream=sys.stderr)
+                        break
+                    elif ev_type == "error":
+                        print(f"\n[error] {ev.get('message')}", file=sys.stderr)
+                        break
+        except KeyboardInterrupt:
+            print("", file=sys.stderr)
+        finally:
+            if proc is not None:
+                try:
+                    if proc.stdin is not None:
+                        proc.stdin.close()
+                except OSError:
+                    pass
+                try:
+                    proc.wait(timeout=15)
+                except subprocess.TimeoutExpired:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait()
+            if err_file is not None:
+                err_file.close()
+    return 0
+
+
+def _add_engine_args(parser: argparse.ArgumentParser, *, default_max_output: int | None = None) -> None:
+    parser.add_argument(
+        "--backend",
+        choices=("npu", "cpu"),
+        default="npu",
+        help="Execution backend (default: npu)",
+    )
+    parser.add_argument("--max-tokens", type=int, default=None, help="Override KV context length")
+    parser.add_argument(
+        "--max-output-tokens",
+        type=int,
+        default=default_max_output,
+        help="Maximum generated output tokens per turn",
+    )
+    parser.add_argument("--temperature", type=float, default=None, help="Sampling temperature (0 = greedy)")
+    parser.add_argument("--top-k", type=int, default=None, help="Top-K sampling parameter")
+    parser.add_argument("--top-p", type=float, default=None, help="Top-P nucleus sampling parameter")
+    parser.add_argument("--seed", type=int, default=None, help="RNG seed for reproducible sampling")
+    parser.add_argument("--threads", type=int, default=None, help="CPU thread count (host pre/post or cpu backend)")
+    parser.add_argument("--system", default=None, help="Optional system prompt text")
+    parser.add_argument("--no-benchmark", action="store_true", help="Disable LiteRT-LM benchmark counters")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="lm-ctl",
+        description="Google Tensor G5 Edge TPU On-Device LLM CLI (LiteRT-LM + Binder-free NPU dispatch)",
+    )
+    p.add_argument("--runtime-dir", default=str(DEFAULT_RUNTIME_DIR), help="Shared bionic runtime dir")
+    p.add_argument("--lib-dir", default=str(DEFAULT_LIB_DIR), help="Worker & shim install dir")
+    p.add_argument("--assets-dir", default=str(DEFAULT_ASSETS_DIR), help="Apache-2.0 LiteRT-LM runtime libs dir")
+    p.add_argument("--cache-dir", default=str(DEFAULT_CACHE_DIR), help="LiteRT-LM weight/compilation cache dir")
+    p.add_argument(
+        "--allow-unverified-assets",
+        action="store_true",
+        help="Skip SHA-256 verification for custom developer builds of liblitert-lm.so / dispatch",
+    )
+    p.add_argument("--json", action="store_true", help="Emit JSON output")
+    p.add_argument("-v", "--verbose", action="store_true", help="Show underlying LiteRT-LM / Tachyon logs on stderr")
+
+    sub = p.add_subparsers(dest="command", required=True)
+
+    p_setup = sub.add_parser("setup", help="Stage bionic runtime & fetch/verify Apache-2.0 LiteRT-LM libs")
+    p_setup.add_argument("--force", action="store_true", help="Force re-extraction / re-install")
+    p_setup.add_argument("--skip-bionic", action="store_true", help="Skip /run/headless-bionic extraction")
+    p_setup.add_argument("--skip-download", action="store_true", help="Skip LiteRT-LM library installation")
+    p_setup.add_argument("--litert-lm-zip", default=None, help="Offline path to litert_lm_c_api-1.1.0.zip")
+    p_setup.add_argument(
+        "--dispatch-aar",
+        default=None,
+        help="Offline path to litert-npu-runtime-google-tensor-2.4.1.aar",
+    )
+    p_setup.set_defaults(func=cmd_setup)
+
+    p_td = sub.add_parser("teardown", help="Remove ephemeral bionic runtime (and optionally cached assets)")
+    p_td.add_argument("--keep-bionic", action="store_true", help="Keep /run/headless-bionic intact")
+    p_td.add_argument("--purge-assets", action="store_true", help="Delete downloaded LiteRT-LM runtime libraries")
+    p_td.add_argument("--purge-cache", action="store_true", help="Delete LiteRT-LM cache directory")
+    p_td.set_defaults(func=cmd_teardown)
+
+    sub.add_parser("status", help="Show Buenos Edge TPU, DMA-BUF, and LiteRT-LM runtime readiness").set_defaults(
+        func=cmd_status
+    )
+
+    p_pull = sub.add_parser("pull", help="Download a SHA-256-verified public Tensor G5 .litertlm model")
+    p_pull.add_argument("model", nargs="?", default=None, help="Catalog model key (e.g. gemma3-1b)")
+    p_pull.add_argument("--list", action="store_true", help="List available catalog models")
+    p_pull.add_argument("--dest-dir", default=str(DEFAULT_MODELS_DIR), help="Destination model directory")
+    p_pull.add_argument("--force", action="store_true", help="Re-download even if cached and verified")
+    p_pull.set_defaults(func=cmd_pull)
+
+    p_insp = sub.add_parser("inspect", help="Inspect .litertlm model metadata and target SoC")
+    p_insp.add_argument("model", help="Path to .litertlm model file")
+    p_insp.set_defaults(func=cmd_inspect)
+
+    p_gen = sub.add_parser("generate", aliases=["run"], help="Run single-turn LLM generation on the Edge TPU")
+    p_gen.add_argument("model", help="Path to .litertlm model file")
+    p_gen.add_argument("--prompt", default=None, help="User prompt text")
+    p_gen.add_argument("--prompt-file", default=None, help="Read user prompt from file")
+    p_gen.add_argument("--raw", action="store_true", help="Use raw session without chat prompt template")
+    p_gen.add_argument("--stream", action="store_true", help="Stream generated tokens as they decode")
+    _add_engine_args(p_gen)
+    p_gen.set_defaults(func=cmd_generate)
+
+    p_bench = sub.add_parser("bench", help="Benchmark prefill/decode tok/s and verify live Edge TPU execution")
+    p_bench.add_argument("model", help="Path to .litertlm model file")
+    p_bench.add_argument("--prompt", default=DEFAULT_BENCH_PROMPT, help="Benchmark prompt text")
+    p_bench.add_argument("--prompt-file", default=None, help="Read benchmark prompt from file")
+    p_bench.add_argument(
+        "--allow-cpu-fallback",
+        action="store_true",
+        help="Do not fail if Edge TPU hardware counters do not advance under --backend npu",
+    )
+    _add_engine_args(p_bench, default_max_output=128)
+    p_bench.set_defaults(func=cmd_bench)
+
+    p_chat = sub.add_parser("chat", help="Interactive multi-turn chat backed by a persistent TPU worker")
+    p_chat.add_argument("model", help="Path to .litertlm model file")
+    _add_engine_args(p_chat)
+    p_chat.set_defaults(func=cmd_chat)
+
+    p_srv = sub.add_parser("serve", help="Run persistent NDJSON multi-turn worker on stdin/stdout")
+    p_srv.add_argument("model", help="Path to .litertlm model file")
+    p_srv.add_argument("--stream", action="store_true", help="Emit streaming token chunk events")
+    _add_engine_args(p_srv)
+    p_srv.set_defaults(func=cmd_serve)
+
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        return int(args.func(args))
+    except (OSError, RuntimeError, ValueError, json.JSONDecodeError) as exc:
+        print(f"lm-ctl: ERROR: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

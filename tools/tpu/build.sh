@@ -73,6 +73,7 @@ int fputs(void) { return 0; }
 int fputc(void) { return 0; }
 int fflush(void) { return 0; }
 int clock_gettime(void) { return 0; }
+int poll(void) { return 0; }
 void *stderr = 0;
 EOF
 

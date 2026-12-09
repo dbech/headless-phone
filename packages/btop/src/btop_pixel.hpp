@@ -1667,6 +1667,29 @@ public:
 		std::vector<uint64_t> totals;
 	};
 
+	static std::optional<long long> parse_util_percent(std::string_view text) {
+		std::optional<long long> best;
+		size_t i = 0;
+		while (i < text.size()) {
+			while (i < text.size() and (text[i] == ' ' or text[i] == '\t' or text[i] == '\r' or text[i] == '\n')) ++i;
+			size_t j = i;
+			while (j < text.size() and text[j] != ' ' and text[j] != '\t' and text[j] != '\r' and text[j] != '\n') ++j;
+			if (j > i) {
+				auto v = detail::parse_int_sv<long long>(text.substr(i, j - i));
+				if (not v) return std::nullopt;
+				if (not best or *v > *best) best = *v;
+			}
+			i = j;
+		}
+		return best;
+	}
+
+	static std::optional<long long> read_util_file(const std::filesystem::path& path) {
+		auto raw = detail::read_text_file(path, 256);
+		if (not raw) return std::nullopt;
+		return parse_util_percent(*raw);
+	}
+
 	static std::optional<UsageSnapshot> parse_tpu_usage(std::string_view text) {
 		UsageSnapshot snap;
 		size_t pos = 0;
@@ -1771,8 +1794,8 @@ public:
 		}
 
 		for (const auto& cand : candidates) {
-			const bool has_tpu_util = detail::read_int_file<int64_t>(cand / "tpu_utilization").has_value();
-			const bool has_dev_util = detail::read_int_file<int64_t>(cand / "device_utilization").has_value();
+			const bool has_tpu_util = read_util_file(cand / "tpu_utilization").has_value();
+			const bool has_dev_util = read_util_file(cand / "device_utilization").has_value();
 			if (not (has_tpu_util or has_dev_util)) continue;
 
 			dir_ = cand;
@@ -1837,7 +1860,7 @@ public:
 
 	long long read_util_percent() const {
 		if (not has_util_) return 0;
-		auto v = detail::read_int_file<long long>(util_path_);
+		auto v = read_util_file(util_path_);
 		return v ? std::clamp(*v, 0LL, 100LL) : 0LL;
 	}
 

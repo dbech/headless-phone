@@ -116,7 +116,7 @@ BIONIC_FILES: tuple[tuple[str, str, int], ...] = (
 )
 
 # Exact minimal set (~1.18 MiB) of read-only /system/lib64 shared libraries
-# required by Google Camera HAL + Mali EGL + Gralloc5 on GS101.
+# required by Google Camera HAL + Mali/PowerVR EGL + Gralloc5.
 SYSTEM_LIB64_FILES: tuple[str, ...] = (
     "bootstrap/libdl_android.so",
     "libEGL.so",
@@ -138,8 +138,16 @@ SYSTEM_LIB64_FILES: tuple[str, ...] = (
     "libvndksupport.so",
 )
 
+# Android 17+ (e.g. Pixel 10 Pro Fold / rango) libgraphicsenv.so adds a DT_NEEDED
+# dependency on graphicsenv_flags_c_lib.so; copy if present in system/lib64 while
+# keeping GS101 Android 15/16 images without it 100% compatible.
+OPTIONAL_SYSTEM_LIB64_FILES: tuple[str, ...] = (
+    "graphicsenv_flags_c_lib.so",
+)
+
 BIONIC_FILE_NAMES: frozenset[str] = frozenset(dst for _, dst, _ in BIONIC_FILES)
 SYSTEM_LIB64_NAMES: frozenset[str] = frozenset(SYSTEM_LIB64_FILES)
+ALLOWED_SYSTEM_LIB64_NAMES: frozenset[str] = SYSTEM_LIB64_NAMES | frozenset(OPTIONAL_SYSTEM_LIB64_FILES)
 
 RUNTIME_MARKER_FILE = ".headless-camera-runtime"
 RUNTIME_MARKER_CONTENT = "headless-camera-runtime-v1\n"
@@ -582,6 +590,8 @@ def build_worker_prop_env(
             "HEADLESS_CAMERA_PLATFORM": vp.get("ro.board.platform") or bc.get("androidboot.hardware.platform") or "laguna",
             "HEADLESS_CAMERA_DEVICE": vp.get("ro.product.vendor.device") or dc_device or bc.get("androidboot.hardware") or "rango",
             "HEADLESS_CAMERA_MODEL": vp.get("ro.product.vendor.model") or dc.get("DEVICE_NAME") or "Pixel 10 Pro Fold",
+            "HEADLESS_CAMERA_SOC_MODEL": vp.get("ro.soc.model") or "Tensor G5",
+            "HEADLESS_CAMERA_SOC_MANUFACTURER": vp.get("ro.soc.manufacturer") or "Google",
             "HEADLESS_CAMERA_SOC_REV": bc.get("androidboot.hw.soc.rev", ""),
             "HEADLESS_CAMERA_REVISION": bc.get("androidboot.revision", "MP1.0"),
             "HEADLESS_CAMERA_SKU": bc.get("androidboot.hardware.sku", ""),
@@ -597,6 +607,8 @@ def build_worker_prop_env(
         "HEADLESS_CAMERA_PLATFORM": vp.get("ro.board.platform", "gs101"),
         "HEADLESS_CAMERA_DEVICE": vp.get("ro.product.vendor.device", "raven"),
         "HEADLESS_CAMERA_MODEL": vp.get("ro.product.vendor.model", "Pixel 6 Pro"),
+        "HEADLESS_CAMERA_SOC_MODEL": vp.get("ro.soc.model", ""),
+        "HEADLESS_CAMERA_SOC_MANUFACTURER": vp.get("ro.soc.manufacturer", ""),
         "HEADLESS_CAMERA_SOC_REV": bc.get("androidboot.hw.soc.rev", "3"),
         "HEADLESS_CAMERA_REVISION": bc.get("androidboot.revision", "MP1.0"),
         "HEADLESS_CAMERA_SKU": bc.get("androidboot.hardware.sku", "G8V0U"),
@@ -844,7 +856,7 @@ def _validate_generation_tree_trusted(
         if f.stat().st_size <= 0:
             raise RuntimeError(f"empty bionic runtime file {f}")
 
-    # Verify syslib64 contains only expected library files and bootstrap subdir.
+    # Verify syslib64 contains required libraries plus any allowed optional libraries.
     boot_dir = syslib_dir / "bootstrap"
     verify_trusted_path(boot_dir, expect_dir=True, expected_uid=uid, strict_ancestors=False)
     for rel in SYSTEM_LIB64_FILES:
@@ -852,6 +864,12 @@ def _validate_generation_tree_trusted(
         verify_trusted_path(f, expect_dir=False, expected_uid=uid, strict_ancestors=False)
         if f.stat().st_size <= 0:
             raise RuntimeError(f"empty system library file {f}")
+    for rel in OPTIONAL_SYSTEM_LIB64_FILES:
+        f = syslib_dir / rel
+        if f.exists() or f.is_symlink():
+            verify_trusted_path(f, expect_dir=False, expected_uid=uid, strict_ancestors=False)
+            if f.stat().st_size <= 0:
+                raise RuntimeError(f"empty optional system library file {f}")
     actual_rel: set[str] = set()
     for e in syslib_dir.iterdir():
         if e.name == "bootstrap":
@@ -859,8 +877,12 @@ def _validate_generation_tree_trusted(
                 actual_rel.add(f"bootstrap/{be.name}")
         else:
             actual_rel.add(e.name)
-    if actual_rel != SYSTEM_LIB64_NAMES:
-        raise RuntimeError(f"unexpected files in {syslib_dir}: {sorted(actual_rel - SYSTEM_LIB64_NAMES)}")
+    unexpected = actual_rel - ALLOWED_SYSTEM_LIB64_NAMES
+    missing_req = SYSTEM_LIB64_NAMES - actual_rel
+    if unexpected or missing_req:
+        raise RuntimeError(
+            f"unexpected files in {syslib_dir}: unexpected={sorted(unexpected)} missing={sorted(missing_req)}"
+        )
 
 
 def _is_owned_runtime_link(path: pathlib.Path) -> bool:
@@ -1313,6 +1335,13 @@ def setup_runtime(
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(src, dst)
                 os.chmod(dst, 0o644)
+            for rel in OPTIONAL_SYSTEM_LIB64_FILES:
+                src = sys_lib64_src / rel
+                if src.is_file():
+                    dst = syslib_dir / rel
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(src, dst)
+                    os.chmod(dst, 0o644)
 
             _publish_runtime_generation(runtime_dir, gen_dir)
             gen_dir = None

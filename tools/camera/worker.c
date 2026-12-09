@@ -1,5 +1,5 @@
 /*
- * Freestanding Bionic camera capture worker for Google Pixel 6 / 6 Pro (GS101).
+ * Freestanding Bionic camera capture worker for Google Pixel (GS101 & Tensor G5).
  *
  * Drives the phone's internal camera ISP (/dev/lwis-*) directly through the
  * phone's own read-only Google Camera HAL (/apex/com.google.pixel.camera.hal)
@@ -37,6 +37,7 @@
 #define F_SETFD 2
 #define F_GETFL 3
 #define F_SETFL 4
+#define F_DUPFD_CLOEXEC 1030
 #define FD_CLOEXEC 1
 #define O_NONBLOCK 04000
 
@@ -178,6 +179,14 @@ static const char *lookup_prop(const char *name) {
         strcmp(name, "ro.product.vendor.model") == 0) {
         return env_or_default("HEADLESS_CAMERA_MODEL", "Pixel 6 Pro");
     }
+    if (strcmp(name, "ro.soc.model") == 0) {
+        const char *v = getenv("HEADLESS_CAMERA_SOC_MODEL");
+        return (v && v[0] != '\0') ? v : NULL;
+    }
+    if (strcmp(name, "ro.soc.manufacturer") == 0) {
+        const char *v = getenv("HEADLESS_CAMERA_SOC_MANUFACTURER");
+        return (v && v[0] != '\0') ? v : NULL;
+    }
     if (strcmp(name, "ro.boot.hw.soc.rev") == 0) {
         return env_or_default("HEADLESS_CAMERA_SOC_REV", "3");
     }
@@ -219,10 +228,15 @@ static const char *lookup_prop(const char *name) {
     if (strcmp(name, "vendor.camera.debug.enable_face_detection") == 0 ||
         strcmp(name, "vendor.camera.debug.enable_segmentation_consumer_connection") == 0 ||
         strcmp(name, "vendor.camera.debug.enable_tnr_segmentation_algo") == 0 ||
+        strcmp(name, "vendor.camera.debug.enable_tachyon_facessd") == 0 ||
         strcmp(name, "persist.vendor.camera.segmenter.enable_dsp") == 0 ||
         strcmp(name, "persist.vendor.camera.segmenter.run_wakeup_inference") == 0 ||
         strcmp(name, "persist.vendor.camera.ghawb.segmentation_awb") == 0) {
         return "0";
+    }
+    /* Use direct /dev/gxp ioctl backend on Tensor G5 instead of Tachyon IPC binder daemon. */
+    if (strcmp(name, "vendor.gxp.force_disable_tachyon") == 0) {
+        return "true";
     }
     const multicam_roles_t *roles = __atomic_load_n(&g_multicam_roles, __ATOMIC_ACQUIRE);
     if (roles) {
@@ -268,6 +282,20 @@ void __system_property_read_callback(
 }
 
 /* ------------------------------------------------------------------------- */
+/* Shared C++ ABI container types & native_handle_t                          */
+/* ------------------------------------------------------------------------- */
+
+typedef struct { void *begin; void *end; void *cap; } cpp_vec_t;
+typedef struct { uint8_t bytes[24]; } cpp_string_t;
+
+typedef struct {
+    int version;
+    int num_fds;
+    int num_ints;
+    int data[1];
+} native_handle_ll_t;
+
+/* ------------------------------------------------------------------------- */
 /* In-process Gralloc5 IAllocator + no-op IPower/IPowerExt Binder shims      */
 /* ------------------------------------------------------------------------- */
 
@@ -306,37 +334,584 @@ static void call_x8_2arg(void *fn, size_t arg0, size_t arg1, void **out_slot) {
           "cc", "memory");
 }
 
+/* Tensor G5 (rango) AIMapper / mapper.pixel.so in-process BnAllocator ABI structs */
+typedef struct {
+    cpp_string_t name;            /* +0x00 (24 bytes) */
+    int64_t value;                /* +0x18 (8 bytes) */
+} aidl_ext_opt_t;
+
+typedef struct {
+    char name[128];               /* +0x00 */
+    int32_t width;                /* +0x80 */
+    int32_t height;               /* +0x84 */
+    int32_t layer_count;          /* +0x88 */
+    int32_t format;               /* +0x8C */
+    int64_t usage;                /* +0x90 */
+    int64_t reserved_size;        /* +0x98 */
+    cpp_vec_t additional_options; /* +0xA0 */
+} aidl_buf_desc_info_t;
+
+typedef struct {
+    char name[128];               /* +0x00 */
+    uint32_t _pad0;               /* +0x80 */
+    uint32_t width;               /* +0x84 */
+    uint32_t height;              /* +0x88 */
+    uint32_t layer_count;         /* +0x8C */
+    uint32_t format;              /* +0x90 */
+    uint32_t _pad1;               /* +0x94 */
+    int64_t compression;          /* +0x98 */
+    uint64_t usage;               /* +0xA0 */
+    uint64_t reserved_size;       /* +0xA8 */
+} pixel_gralloc_desc_t;
+
+typedef struct {
+    cpp_vec_t fds;                /* +0x00: std::vector<ndk::ScopedFileDescriptor> */
+    cpp_vec_t ints;               /* +0x18: std::vector<int32_t> */
+} aidl_native_handle_t;
+
+typedef struct {
+    int32_t stride;               /* +0x00 */
+    uint32_t _pad0;               /* +0x04 */
+    cpp_vec_t buffers;            /* +0x08: std::vector<aidl_native_handle_t> */
+} aidl_alloc_result_t;
+
+_Static_assert(sizeof(aidl_ext_opt_t) == 32, "aidl_ext_opt_t ABI size mismatch");
+_Static_assert(sizeof(aidl_buf_desc_info_t) == 0xB8, "aidl_buf_desc_info_t ABI size mismatch");
+_Static_assert(offsetof(aidl_buf_desc_info_t, width) == 0x80, "aidl_buf_desc_info_t.width offset mismatch");
+_Static_assert(offsetof(aidl_buf_desc_info_t, usage) == 0x90, "aidl_buf_desc_info_t.usage offset mismatch");
+_Static_assert(offsetof(aidl_buf_desc_info_t, additional_options) == 0xA0, "aidl_buf_desc_info_t.additional_options offset mismatch");
+_Static_assert(sizeof(pixel_gralloc_desc_t) == 0xB0, "pixel_gralloc_desc_t ABI size mismatch");
+_Static_assert(offsetof(pixel_gralloc_desc_t, width) == 0x84, "pixel_gralloc_desc_t.width offset mismatch");
+_Static_assert(offsetof(pixel_gralloc_desc_t, format) == 0x90, "pixel_gralloc_desc_t.format offset mismatch");
+_Static_assert(offsetof(pixel_gralloc_desc_t, compression) == 0x98, "pixel_gralloc_desc_t.compression offset mismatch");
+_Static_assert(offsetof(pixel_gralloc_desc_t, usage) == 0xA0, "pixel_gralloc_desc_t.usage offset mismatch");
+_Static_assert(offsetof(pixel_gralloc_desc_t, reserved_size) == 0xA8, "pixel_gralloc_desc_t.reserved_size offset mismatch");
+_Static_assert(sizeof(aidl_native_handle_t) == 0x30, "aidl_native_handle_t ABI size mismatch");
+_Static_assert(sizeof(aidl_alloc_result_t) == 0x20, "aidl_alloc_result_t ABI size mismatch");
+
 static void *g_alloc_binder = NULL;
 static void *g_power_binder = NULL;
 static void (*g_inc_strong)(void *) = NULL;
 static int32_t (*g_parcel_w_i32)(void *, int32_t) = NULL;
 static int32_t (*g_parcel_w_bool)(void *, uint8_t) = NULL;
 
+static void *(*g_astatus_new_ok)(void) = NULL;
+static void *(*g_astatus_service_err)(int32_t) = NULL;
+static void *(*g_cpp_new)(size_t) = NULL;
+static void (*g_cpp_delete)(void *) = NULL;
+static const void *(*g_pixel_get_config)(void) = NULL;
+static const void *(*g_pixel_get_logger)(void) = NULL;
+static uint64_t (*g_pixel_allocate)(
+    const void *, const pixel_gralloc_desc_t *, void **, uint8_t, const void *) = NULL;
+static uint32_t (*g_pixel_get_stride)(const void *) = NULL;
+static void *g_pixel_alloc_vtable[13];
+
+static void *cpp_alloc_bytes(size_t sz) {
+    return g_cpp_new ? g_cpp_new(sz) : malloc(sz);
+}
+
+static void cpp_free_bytes(void *p) {
+    if (!p) {
+        return;
+    }
+    if (g_cpp_delete) {
+        g_cpp_delete(p);
+    } else {
+        free(p);
+    }
+}
+
+static const char *cpp_string_data(const cpp_string_t *s, size_t *out_len) {
+    if ((s->bytes[0] & 1U) == 0U) {
+        if (out_len) {
+            *out_len = (size_t)(s->bytes[0] >> 1);
+        }
+        return (const char *)(s->bytes + 1);
+    }
+    size_t len = 0;
+    const char *ptr = NULL;
+    memcpy(&len, s->bytes + 8, sizeof(len));
+    memcpy(&ptr, s->bytes + 16, sizeof(ptr));
+    if (out_len) {
+        *out_len = len;
+    }
+    return ptr ? ptr : "";
+}
+
+static int bytes_eq_lit(const char *buf, size_t len, const char *lit) {
+    size_t n = strlen(lit);
+    if (len != n) {
+        return 0;
+    }
+    for (size_t i = 0; i < n; i++) {
+        if (buf[i] != lit[i]) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static void free_pixel_gralloc_handle(void *h) {
+    if (!h) {
+        return;
+    }
+    native_handle_ll_t *nh = (native_handle_ll_t *)h;
+    if (nh->num_fds > 0 && nh->num_fds <= 64) {
+        for (int k = 0; k < nh->num_fds; k++) {
+            if (nh->data[k] >= 0) {
+                close(nh->data[k]);
+            }
+        }
+    }
+    cpp_free_bytes(h);
+}
+
+static void clear_aidl_native_handle(aidl_native_handle_t *nh) {
+    if (!nh) {
+        return;
+    }
+    if (nh->fds.begin) {
+        int32_t *f = (int32_t *)nh->fds.begin;
+        int32_t *fend = (int32_t *)nh->fds.end;
+        for (; f < fend; f++) {
+            if (*f >= 0) {
+                close(*f);
+            }
+        }
+        cpp_free_bytes(nh->fds.begin);
+    }
+    if (nh->ints.begin) {
+        cpp_free_bytes(nh->ints.begin);
+    }
+    memset(nh, 0, sizeof(*nh));
+}
+
+static void clear_aidl_alloc_result(aidl_alloc_result_t *out) {
+    if (!out) {
+        return;
+    }
+    out->stride = 0;
+    if (out->buffers.begin) {
+        aidl_native_handle_t *b = (aidl_native_handle_t *)out->buffers.begin;
+        aidl_native_handle_t *bend = (aidl_native_handle_t *)out->buffers.end;
+        for (; b < bend; b++) {
+            clear_aidl_native_handle(b);
+        }
+        cpp_free_bytes(out->buffers.begin);
+    }
+    memset(&out->buffers, 0, sizeof(out->buffers));
+}
+
+static void pixel_desc_from_info(const aidl_buf_desc_info_t *info, pixel_gralloc_desc_t *desc) {
+    memset(desc, 0, sizeof(*desc));
+    if (!info) {
+        return;
+    }
+    size_t nlen = 0;
+    while (nlen < 127 && info->name[nlen] != '\0') {
+        nlen++;
+    }
+    if (nlen > 0) {
+        memcpy(desc->name, info->name, nlen);
+    }
+    desc->name[nlen] = '\0';
+    desc->width = (uint32_t)info->width;
+    desc->height = (uint32_t)info->height;
+    desc->layer_count = (uint32_t)info->layer_count;
+    desc->format = (uint32_t)info->format;
+    desc->usage = (uint64_t)info->usage;
+    desc->reserved_size = (uint64_t)info->reserved_size;
+    if (info->additional_options.begin &&
+        info->additional_options.end > info->additional_options.begin) {
+        const aidl_ext_opt_t *opt = (const aidl_ext_opt_t *)info->additional_options.begin;
+        const aidl_ext_opt_t *end = (const aidl_ext_opt_t *)info->additional_options.end;
+        for (; opt < end; opt++) {
+            size_t olen = 0;
+            const char *oname = cpp_string_data(&opt->name, &olen);
+            if (bytes_eq_lit(oname, olen, "pixel.gralloc.compression")) {
+                desc->compression = opt->value;
+            }
+        }
+    }
+}
+
+static void pixel_alloc_common(
+    const pixel_gralloc_desc_t *desc,
+    int32_t count,
+    aidl_alloc_result_t *out,
+    void **out_status) {
+    clear_aidl_alloc_result(out);
+    if (!g_astatus_new_ok || !g_astatus_service_err) {
+        if (out_status) {
+            *out_status = NULL;
+        }
+        return;
+    }
+    if (!out || !desc || count < 0 || count > 1024) {
+        *out_status = g_astatus_service_err(2 /* BAD_VALUE */);
+        return;
+    }
+    if (count == 0) {
+        *out_status = g_astatus_new_ok();
+        return;
+    }
+    if (!g_pixel_get_config || !g_pixel_get_logger || !g_pixel_allocate || !g_pixel_get_stride) {
+        *out_status = g_astatus_service_err(1 /* NO_RESOURCES */);
+        return;
+    }
+    const void *cfg = g_pixel_get_config();
+    const void *logger = g_pixel_get_logger();
+    if (!cfg || !logger) {
+        *out_status = g_astatus_service_err(1 /* NO_RESOURCES */);
+        return;
+    }
+
+    void **handles = (void **)malloc((size_t)count * sizeof(void *));
+    if (!handles) {
+        *out_status = g_astatus_service_err(1 /* NO_RESOURCES */);
+        return;
+    }
+    memset(handles, 0, (size_t)count * sizeof(void *));
+
+    for (int32_t i = 0; i < count; i++) {
+        void *h = NULL;
+        uint64_t rc = g_pixel_allocate(cfg, desc, &h, 0 /* dry_run=false */, logger);
+        if (((rc >> 32) & 1ULL) != 0ULL || !h) {
+            for (int32_t k = 0; k < i; k++) {
+                free_pixel_gralloc_handle(handles[k]);
+            }
+            free(handles);
+            int32_t err = (int32_t)(rc & 0xFFFFFFFFULL);
+            *out_status = g_astatus_service_err(err != 0 ? err : 1);
+            return;
+        }
+        handles[i] = h;
+    }
+
+    void *dry_h = NULL;
+    uint64_t drc = g_pixel_allocate(cfg, desc, &dry_h, 1 /* dry_run=true */, logger);
+    if (((drc >> 32) & 1ULL) != 0ULL || !dry_h || ((const uint8_t *)dry_h)[20] != 1U) {
+        if (dry_h) {
+            free_pixel_gralloc_handle(dry_h);
+        }
+        for (int32_t i = 0; i < count; i++) {
+            free_pixel_gralloc_handle(handles[i]);
+        }
+        free(handles);
+        int32_t err = (int32_t)(drc & 0xFFFFFFFFULL);
+        *out_status = g_astatus_service_err(err != 0 ? err : 1);
+        return;
+    }
+    uint32_t stride = g_pixel_get_stride((const uint8_t *)dry_h + 24);
+    free_pixel_gralloc_handle(dry_h);
+
+    aidl_native_handle_t *bufs =
+        (aidl_native_handle_t *)cpp_alloc_bytes((size_t)count * sizeof(aidl_native_handle_t));
+    if (!bufs) {
+        for (int32_t i = 0; i < count; i++) {
+            free_pixel_gralloc_handle(handles[i]);
+        }
+        free(handles);
+        *out_status = g_astatus_service_err(1 /* NO_RESOURCES */);
+        return;
+    }
+    memset(bufs, 0, (size_t)count * sizeof(aidl_native_handle_t));
+
+    int copy_ok = 1;
+    for (int32_t i = 0; i < count; i++) {
+        const native_handle_ll_t *nh = (const native_handle_ll_t *)handles[i];
+        int nf = nh->num_fds;
+        int ni = nh->num_ints;
+        if (nf < 0 || ni < 0 || nf > 64 || ni > 16384) {
+            copy_ok = 0;
+            break;
+        }
+        if (nf > 0) {
+            int32_t *fds = (int32_t *)cpp_alloc_bytes((size_t)nf * sizeof(int32_t));
+            if (!fds) {
+                copy_ok = 0;
+                break;
+            }
+            for (int k = 0; k < nf; k++) {
+                fds[k] = -1;
+            }
+            bufs[i].fds.begin = fds;
+            bufs[i].fds.end = fds + nf;
+            bufs[i].fds.cap = fds + nf;
+            for (int k = 0; k < nf; k++) {
+                int dupfd = fcntl(nh->data[k], F_DUPFD_CLOEXEC, 0);
+                if (dupfd < 0) {
+                    copy_ok = 0;
+                    break;
+                }
+                fds[k] = dupfd;
+            }
+            if (!copy_ok) {
+                break;
+            }
+        }
+        if (ni > 0) {
+            int32_t *ints = (int32_t *)cpp_alloc_bytes((size_t)ni * sizeof(int32_t));
+            if (!ints) {
+                copy_ok = 0;
+                break;
+            }
+            memcpy(ints, &nh->data[nf], (size_t)ni * sizeof(int32_t));
+            bufs[i].ints.begin = ints;
+            bufs[i].ints.end = ints + ni;
+            bufs[i].ints.cap = ints + ni;
+        }
+    }
+
+    for (int32_t i = 0; i < count; i++) {
+        free_pixel_gralloc_handle(handles[i]);
+    }
+    free(handles);
+
+    if (!copy_ok) {
+        for (int32_t i = 0; i < count; i++) {
+            clear_aidl_native_handle(&bufs[i]);
+        }
+        cpp_free_bytes(bufs);
+        *out_status = g_astatus_service_err(1 /* NO_RESOURCES */);
+        return;
+    }
+
+    out->stride = (int32_t)stride;
+    out->buffers.begin = bufs;
+    out->buffers.end = bufs + count;
+    out->buffers.cap = bufs + count;
+    *out_status = g_astatus_new_ok();
+}
+
+__attribute__((used))
+static void pixel_alloc_allocate_impl(
+    void *self,
+    const cpp_vec_t *raw_desc,
+    int32_t count,
+    aidl_alloc_result_t *out,
+    void **out_status) {
+    (void)self;
+    if (!raw_desc || !raw_desc->begin ||
+        (size_t)((const uint8_t *)raw_desc->end - (const uint8_t *)raw_desc->begin) !=
+            sizeof(pixel_gralloc_desc_t)) {
+        clear_aidl_alloc_result(out);
+        *out_status = g_astatus_service_err ? g_astatus_service_err(0 /* BAD_DESCRIPTOR */) : NULL;
+        return;
+    }
+    pixel_gralloc_desc_t desc;
+    memcpy(&desc, raw_desc->begin, sizeof(desc));
+    pixel_alloc_common(&desc, count, out, out_status);
+}
+
+__attribute__((used))
+static void pixel_alloc_allocate2_impl(
+    void *self,
+    const aidl_buf_desc_info_t *info,
+    int32_t count,
+    aidl_alloc_result_t *out,
+    void **out_status) {
+    (void)self;
+    if (!info) {
+        clear_aidl_alloc_result(out);
+        *out_status = g_astatus_service_err ? g_astatus_service_err(0 /* BAD_DESCRIPTOR */) : NULL;
+        return;
+    }
+    pixel_gralloc_desc_t desc;
+    pixel_desc_from_info(info, &desc);
+    pixel_alloc_common(&desc, count, out, out_status);
+}
+
+__attribute__((used))
+static void pixel_alloc_is_supported_impl(
+    void *self,
+    const aidl_buf_desc_info_t *info,
+    uint8_t *out_supported,
+    void **out_status) {
+    (void)self;
+    uint8_t supported = 0;
+    if (info && g_pixel_get_config && g_pixel_get_logger && g_pixel_allocate) {
+        const void *cfg = g_pixel_get_config();
+        const void *logger = g_pixel_get_logger();
+        if (cfg && logger) {
+            pixel_gralloc_desc_t desc;
+            pixel_desc_from_info(info, &desc);
+            void *dry_h = NULL;
+            uint64_t rc = g_pixel_allocate(cfg, &desc, &dry_h, 1 /* dry_run=true */, logger);
+            if (((rc >> 32) & 1ULL) == 0ULL) {
+                supported = 1;
+            }
+            if (dry_h) {
+                free_pixel_gralloc_handle(dry_h);
+            }
+        }
+    }
+    if (out_supported) {
+        *out_supported = supported;
+    }
+    *out_status = g_astatus_new_ok ? g_astatus_new_ok() : NULL;
+}
+
+__attribute__((used))
+static void pixel_alloc_get_mapper_suffix_impl(
+    void *self,
+    cpp_string_t *out_str,
+    void **out_status) {
+    (void)self;
+    if (out_str) {
+        if ((out_str->bytes[0] & 1U) == 0U) {
+            out_str->bytes[0] = (uint8_t)(5U << 1);
+            memcpy(out_str->bytes + 1, "pixel", 6);
+        } else {
+            size_t cap = 0;
+            char *ptr = NULL;
+            memcpy(&cap, out_str->bytes, sizeof(cap));
+            cap &= ~1ULL;
+            memcpy(&ptr, out_str->bytes + 16, sizeof(ptr));
+            if (ptr && cap >= 6) {
+                size_t len = 5;
+                memcpy(out_str->bytes + 8, &len, sizeof(len));
+                memcpy(ptr, "pixel", 6);
+            }
+        }
+    }
+    *out_status = g_astatus_new_ok ? g_astatus_new_ok() : NULL;
+}
+
+__attribute__((visibility("hidden"))) extern void pixel_alloc_allocate_thunk(void);
+__attribute__((visibility("hidden"))) extern void pixel_alloc_allocate2_thunk(void);
+__attribute__((visibility("hidden"))) extern void pixel_alloc_is_supported_thunk(void);
+__attribute__((visibility("hidden"))) extern void pixel_alloc_get_mapper_suffix_thunk(void);
+
+/* AAPCS64 indirect-result (x8) trampolines for ndk::ScopedAStatus virtual returns */
+__asm__(
+    ".text\n"
+    ".p2align 2\n"
+    ".globl pixel_alloc_allocate_thunk\n"
+    ".hidden pixel_alloc_allocate_thunk\n"
+    ".type pixel_alloc_allocate_thunk, %function\n"
+    "pixel_alloc_allocate_thunk:\n"
+    "  hint #34\n"
+    "  mov x4, x8\n"
+    "  b pixel_alloc_allocate_impl\n"
+    ".p2align 2\n"
+    ".globl pixel_alloc_allocate2_thunk\n"
+    ".hidden pixel_alloc_allocate2_thunk\n"
+    ".type pixel_alloc_allocate2_thunk, %function\n"
+    "pixel_alloc_allocate2_thunk:\n"
+    "  hint #34\n"
+    "  mov x4, x8\n"
+    "  b pixel_alloc_allocate2_impl\n"
+    ".p2align 2\n"
+    ".globl pixel_alloc_is_supported_thunk\n"
+    ".hidden pixel_alloc_is_supported_thunk\n"
+    ".type pixel_alloc_is_supported_thunk, %function\n"
+    "pixel_alloc_is_supported_thunk:\n"
+    "  hint #34\n"
+    "  mov x3, x8\n"
+    "  b pixel_alloc_is_supported_impl\n"
+    ".p2align 2\n"
+    ".globl pixel_alloc_get_mapper_suffix_thunk\n"
+    ".hidden pixel_alloc_get_mapper_suffix_thunk\n"
+    ".type pixel_alloc_get_mapper_suffix_thunk, %function\n"
+    "pixel_alloc_get_mapper_suffix_thunk:\n"
+    "  hint #34\n"
+    "  mov x2, x8\n"
+    "  b pixel_alloc_get_mapper_suffix_impl\n"
+);
+
+static void *create_pixel_mapper_gralloc_binder(void *hb, void *hifc, void *create_binder) {
+    void *hm = dlopen("/vendor/lib64/hw/mapper.pixel.so", RTLD_NOW);
+    if (!hm) {
+        return NULL;
+    }
+    void (*bn_ctor)(void *) = (void (*)(void *))dlsym(
+        hifc, "_ZN4aidl7android8hardware8graphics9allocator11BnAllocatorC2Ev");
+    g_astatus_new_ok = (void *(*)(void))dlsym(hb, "AStatus_newOk");
+    g_astatus_service_err = (void *(*)(int32_t))dlsym(hb, "AStatus_fromServiceSpecificError");
+    g_pixel_get_config = (const void *(*)(void))dlsym(
+        hm, "_ZN5pixel7gralloc6device10get_configEv");
+    g_pixel_get_logger = (const void *(*)(void))dlsym(
+        hm, "_ZN5pixel7gralloc6mapper6loggerEv");
+    if (!g_pixel_get_logger) {
+        g_pixel_get_logger = (const void *(*)(void))dlsym(
+            hm, "_ZN5pixel7gralloc6logger4Noop3getEv");
+    }
+    g_pixel_allocate = (uint64_t (*)(
+        const void *, const pixel_gralloc_desc_t *, void **, uint8_t, const void *))dlsym(
+        hm,
+        "_ZN5pixel7gralloc9allocator8allocateERKNS0_6device6ConfigERKNS0_10DescriptorEPNSt3__110unique_ptrINS0_6HandleENS9_14default_deleteISB_EEEEbRKNS0_6LoggerE");
+    g_pixel_get_stride = (uint32_t (*)(const void *))dlsym(
+        hm, "_ZN5pixel7gralloc8metadata20get_stride_in_pixelsERKNS0_8MetadataE");
+
+    void *hcpp = dlopen("libc++.so", RTLD_NOW);
+    if (hcpp) {
+        g_cpp_new = (void *(*)(size_t))dlsym(hcpp, "_Znwm");
+        g_cpp_delete = (void (*)(void *))dlsym(hcpp, "_ZdlPv");
+    }
+
+    if (!bn_ctor || !g_astatus_new_ok || !g_astatus_service_err ||
+        !g_pixel_get_config || !g_pixel_get_logger || !g_pixel_allocate || !g_pixel_get_stride) {
+        return NULL;
+    }
+
+    void *obj = malloc(256);
+    if (!obj) {
+        return NULL;
+    }
+    memset(obj, 0, 256);
+    bn_ctor(obj);
+    void **bn_vptr = *(void ***)obj;
+    if (!bn_vptr) {
+        free(obj);
+        return NULL;
+    }
+    memcpy(g_pixel_alloc_vtable, bn_vptr, sizeof(g_pixel_alloc_vtable));
+    g_pixel_alloc_vtable[6] = (void *)pixel_alloc_allocate_thunk;
+    g_pixel_alloc_vtable[7] = (void *)pixel_alloc_allocate2_thunk;
+    g_pixel_alloc_vtable[8] = (void *)pixel_alloc_is_supported_thunk;
+    g_pixel_alloc_vtable[9] = (void *)pixel_alloc_get_mapper_suffix_thunk;
+    *(void ***)obj = g_pixel_alloc_vtable;
+
+    void *binder = NULL;
+    call_x8_1arg(create_binder, obj, &binder);
+    return binder;
+}
+
 static void *get_inproc_gralloc_binder(void) {
     if (!g_alloc_binder) {
-        void *ha = dlopen("/vendor/lib64/hw/android.hardware.graphics.allocator-aidl-impl.so", RTLD_NOW);
         void *hb = dlopen("libbinder_ndk.so", RTLD_NOW);
         void *hifc = dlopen("android.hardware.graphics.allocator-V2-ndk.so", RTLD_NOW);
-        if (!ha || !hb || !hifc) {
+        if (!hb || !hifc) {
             return NULL;
         }
-        void (*ctor)(void *) = (void (*)(void *))dlsym(ha, "_ZN5pixel9allocator16GrallocAllocatorC1Ev");
-        void *create_binder = dlsym(
-            hifc,
-            "_ZN4aidl7android8hardware8graphics9allocator11BnAllocator12createBinderEv");
         if (!g_inc_strong) {
             g_inc_strong = (void (*)(void *))dlsym(hb, "AIBinder_incStrong");
         }
-        if (!ctor || !create_binder) {
+        void *create_binder = dlsym(
+            hifc,
+            "_ZN4aidl7android8hardware8graphics9allocator11BnAllocator12createBinderEv");
+        if (!create_binder) {
             return NULL;
         }
-        void *obj = malloc(256);
-        if (!obj) {
-            return NULL;
+        /* Path 1: GS101 (raven/oriole) vendor AIDL allocator implementation library */
+        void *ha = dlopen("/vendor/lib64/hw/android.hardware.graphics.allocator-aidl-impl.so", RTLD_NOW);
+        if (ha) {
+            void (*ctor)(void *) = (void (*)(void *))dlsym(ha, "_ZN5pixel9allocator16GrallocAllocatorC1Ev");
+            if (ctor) {
+                void *obj = malloc(256);
+                if (!obj) {
+                    return NULL;
+                }
+                memset(obj, 0, 256);
+                ctor(obj);
+                call_x8_1arg(create_binder, obj, &g_alloc_binder);
+            }
         }
-        memset(obj, 0, 256);
-        ctor(obj);
-        call_x8_1arg(create_binder, obj, &g_alloc_binder);
+        /* Path 2: Tensor G5 (rango) AIMapper mapper.pixel.so in-process BnAllocator */
+        if (!g_alloc_binder) {
+            g_alloc_binder = create_pixel_mapper_gralloc_binder(hb, hifc, create_binder);
+        }
     }
     if (g_alloc_binder && g_inc_strong) {
         g_inc_strong(g_alloc_binder);
@@ -431,6 +1006,29 @@ int AServiceManager_isDeclared(const char *iface) {
     return (is_gralloc_alloc(iface) || is_power_hal(iface)) ? 1 : 0;
 }
 
+int32_t AServiceManager_addService(void *service, const char *instance) {
+    (void)service;
+    (void)instance;
+    return 0; /* STATUS_OK */
+}
+
+int32_t AServiceManager_addServiceWithFlags(void *service, const char *instance, uint32_t flags) {
+    (void)service;
+    (void)instance;
+    (void)flags;
+    return 0; /* STATUS_OK */
+}
+
+int32_t AServiceManager_registerForServiceNotifications(
+    const char *instance,
+    void *on_registration,
+    void *cookie) {
+    (void)instance;
+    (void)on_registration;
+    (void)cookie;
+    return 0; /* STATUS_OK */
+}
+
 void *AServiceManager_openDeclaredPassthroughHal(const char *iface, const char *inst, int flag) {
     (void)iface;
     if (inst && strcmp(inst, "pixel") == 0) {
@@ -486,9 +1084,6 @@ static void fn_clone_inplace(void *self, void *dst) { memcpy(dst, self, 16); }
 static void fn_destroy_noop(void *self) { (void)self; }
 static void fn_destroy_free(void *self) { free(self); }
 
-typedef struct { void *begin; void *end; void *cap; } cpp_vec_t;
-typedef struct { uint8_t bytes[24]; } cpp_string_t;
-
 typedef struct {
     int32_t id;                  /* +0 */
     int32_t stream_type;         /* +4 */
@@ -523,13 +1118,6 @@ typedef struct {
     uint8_t multi_res_input;
     uint8_t _pad1[51];
 } hal_stream_cfg_t;
-
-typedef struct {
-    int version;
-    int num_fds;
-    int num_ints;
-    int data[1];
-} native_handle_ll_t;
 
 typedef struct {
     int32_t stream_id;
@@ -701,6 +1289,7 @@ typedef struct {
 #define TAG_LENS_INFO_AVAILABLE_FOCAL_LENGTHS  0x00090002U /* float[1] mm */
 #define TAG_LENS_INFO_MIN_FOCUS_DISTANCE       0x00090005U /* float[1] max diopters */
 #define TAG_NOISE_REDUCTION_MODE               0x000A0000U /* uint8[1]: 1=FAST, 2=HIGH_QUALITY */
+#define TAG_SCALER_ROTATE_AND_CROP             0x000D0011U /* uint8[1]: 0=NONE..3=270, 4=AUTO */
 #define TAG_SENSOR_EXPOSURE_TIME               0x000E0000U /* int64[1] ns */
 #define TAG_SENSOR_FRAME_DURATION              0x000E0001U /* int64[1] ns */
 #define TAG_SENSOR_SENSITIVITY                 0x000E0002U /* int32[1] ISO */
@@ -1330,15 +1919,9 @@ static int find_stream_for_callback(int sess_idx, int32_t hal_stream_id) {
     return -1;
 }
 
-static int on_capture_result(void *self, void *res_uptr_arg, void *a1, void *a2) {
-    (void)a1; (void)a2;
-    if (!self || !res_uptr_arg || g_stop) {
-        return 0;
-    }
-    int sess_idx = ((libcxx_func_t *)self)->slot_id;
-    capture_res_t *res = *(capture_res_t **)res_uptr_arg;
-    if (!res) {
-        return 0;
+static void handle_capture_result_obj(int sess_idx, capture_res_t *res) {
+    if (!res || g_stop) {
+        return;
     }
 
     __sync_add_and_fetch(&g_cb_active, 1);
@@ -1352,7 +1935,7 @@ static int on_capture_result(void *self, void *res_uptr_arg, void *a1, void *a2)
                 / sizeof(stream_buf_t);
     if (nb == 0) {
         __sync_sub_and_fetch(&g_cb_active, 1);
-        return 0;
+        return;
     }
 
     stream_buf_t *sbs = (stream_buf_t *)res->output_buffers.begin;
@@ -1498,6 +2081,34 @@ static int on_capture_result(void *self, void *res_uptr_arg, void *a1, void *a2)
     }
 
     __sync_sub_and_fetch(&g_cb_active, 1);
+}
+
+static int on_capture_result(void *self, void *res_uptr_arg, void *a1, void *a2) {
+    (void)a1; (void)a2;
+    if (!self || !res_uptr_arg || g_stop) {
+        return 0;
+    }
+    int sess_idx = ((libcxx_func_t *)self)->slot_id;
+    capture_res_t *res = *(capture_res_t **)res_uptr_arg;
+    handle_capture_result_obj(sess_idx, res);
+    return 0;
+}
+
+static int on_batch_capture_result(void *self, void *res_vec_arg, void *a1, void *a2) {
+    (void)a1; (void)a2;
+    if (!self || !res_vec_arg || g_stop) {
+        return 0;
+    }
+    int sess_idx = ((libcxx_func_t *)self)->slot_id;
+    const cpp_vec_t *vec = (const cpp_vec_t *)res_vec_arg;
+    if (!vec->begin || vec->end <= vec->begin) {
+        return 0;
+    }
+    capture_res_t *const *it = (capture_res_t *const *)vec->begin;
+    capture_res_t *const *end = (capture_res_t *const *)vec->end;
+    for (; it < end && !g_stop; it++) {
+        handle_capture_result_obj(sess_idx, *it);
+    }
     return 0;
 }
 
@@ -1510,9 +2121,43 @@ static const libcxx_func_vtable_t g_res_vt = {
     NULL, NULL, fn_clone_heap, fn_clone_inplace, fn_destroy_noop, fn_destroy_free,
     on_capture_result, NULL, NULL
 };
+static const libcxx_func_vtable_t g_batch_res_vt = {
+    NULL, NULL, fn_clone_heap, fn_clone_inplace, fn_destroy_noop, fn_destroy_free,
+    on_batch_capture_result, NULL, NULL
+};
 static const libcxx_func_vtable_t g_noop_vt = {
     NULL, NULL, fn_clone_heap, fn_clone_inplace, fn_destroy_noop, fn_destroy_free,
     on_noop_cb, NULL, NULL
+};
+
+/* Android 17+ CameraProvider::Create(EntryPoints const&) callback thunk */
+static void *g_pending_hwl = NULL;
+
+__attribute__((used))
+static void ep_create_hwl_impl(void *self, void **out_uptr) {
+    (void)self;
+    if (out_uptr) {
+        *out_uptr = g_pending_hwl;
+        g_pending_hwl = NULL;
+    }
+}
+
+__attribute__((visibility("hidden"))) extern void ep_create_hwl_thunk(void);
+__asm__(
+    ".text\n"
+    ".p2align 2\n"
+    ".globl ep_create_hwl_thunk\n"
+    ".hidden ep_create_hwl_thunk\n"
+    ".type ep_create_hwl_thunk, %function\n"
+    "ep_create_hwl_thunk:\n"
+    "  hint #34\n"
+    "  mov x1, x8\n"
+    "  b ep_create_hwl_impl\n"
+);
+
+static const libcxx_func_vtable_t g_ep_hwl_vt = {
+    NULL, NULL, fn_clone_heap, fn_clone_inplace, fn_destroy_noop, fn_destroy_free,
+    (int (*)(void *, void *, void *, void *))ep_create_hwl_thunk, NULL, NULL
 };
 
 /* ------------------------------------------------------------------------- */
@@ -2968,6 +3613,12 @@ int main(int argc, char **argv) {
     void *prov_create = dlsym(
         hg,
         "_ZN7android17google_camera_hal14CameraProvider6CreateENSt3__110unique_ptrINS0_17CameraProviderHwlENS2_14default_deleteIS4_EEEE");
+    void *prov_create_ep = NULL;
+    if (!prov_create) {
+        prov_create_ep = dlsym(
+            hg,
+            "_ZN7android17google_camera_hal14CameraProvider6CreateERKNS0_11EntryPointsE");
+    }
     int (*get_cam_ids)(void *, cpp_vec_t *) = (int (*)(void *, cpp_vec_t *))dlsym(
         hg,
         "_ZNK7android17google_camera_hal14CameraProvider15GetCameraIdListEPNSt3__16vectorIjNS2_9allocatorIjEEEE");
@@ -3011,7 +3662,7 @@ int main(int argc, char **argv) {
     g_unlock = (int (*)(void *, const void *, int *))dlsym(
         hui, "_ZN7android19GraphicBufferMapper6unlockEPK13native_handlePNS_4base14unique_fd_implINS4_13DefaultCloserEEE");
 
-    if (!create_hwl || !prov_create || !create_dev || !create_sess || !set_cb ||
+    if (!create_hwl || (!prov_create && !prov_create_ep) || !create_dev || !create_sess || !set_cb ||
         !cfg_streams || !default_req || !proc_req || !alloc_ctor || !alloc_buf ||
         !map_ctor || !g_lock_ycbcr || !g_unlock) {
         fprintf(stderr, "headless-camera-worker: missing required HAL/Gralloc symbols\n");
@@ -3024,7 +3675,16 @@ int main(int argc, char **argv) {
         return 12;
     }
     void *prov = NULL;
-    call_x8_1arg(prov_create, &hwl, &prov);
+    if (prov_create) {
+        call_x8_1arg(prov_create, &hwl, &prov);
+    } else {
+        libcxx_func_t eps[3];
+        memset(eps, 0, sizeof(eps));
+        eps[0].vptr = &g_ep_hwl_vt;
+        eps[0].f_ptr = &eps[0];
+        g_pending_hwl = hwl;
+        call_x8_1arg(prov_create_ep, eps, &prov);
+    }
     if (!prov) {
         fprintf(stderr, "headless-camera-worker: CameraProvider::Create failed\n");
         return 13;
@@ -3375,7 +4035,7 @@ int main(int argc, char **argv) {
         }
 
         for (int k = 0; k < 7; k++) {
-            sctx->cbs[k].vptr = (k == 0) ? &g_res_vt : &g_noop_vt;
+            sctx->cbs[k].vptr = (k == 0) ? &g_res_vt : (k == 1 ? &g_batch_res_vt : &g_noop_vt);
             sctx->cbs[k].slot_id = s;
             sctx->cbs[k].f_ptr = &sctx->cbs[k];
         }
@@ -3436,6 +4096,15 @@ int main(int argc, char **argv) {
                 fe.count >= 2 && fe.data.i32) {
                 sctx->def_fps_range[0] = fe.data.i32[0];
                 sctx->def_fps_range[1] = fe.data.i32[1];
+            }
+            /* Foldables (e.g. Pixel 10 Pro Fold) populate ANDROID_SCALER_ROTATE_AND_CROP=AUTO (4)
+             * in default PREVIEW templates; Android CameraService normally resolves AUTO before
+             * submitting to the HAL, and Lyric aborts if it receives raw AUTO (4). */
+            if (def_raw && g_hal_md_set_u8 &&
+                md_find_tag(def_raw, TAG_SCALER_ROTATE_AND_CROP, &fe) == 0 &&
+                fe.count >= 1 && fe.data.u8 && fe.data.u8[0] > 3U) {
+                uint8_t rot_none = 0; /* ANDROID_SCALER_ROTATE_AND_CROP_NONE */
+                g_hal_md_set_u8(sctx->initial_meta, TAG_SCALER_ROTATE_AND_CROP, &rot_none, 1);
             }
         }
 

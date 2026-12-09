@@ -168,13 +168,22 @@ describe("UI multi-partition & non-GS101 device rendering", () => {
     expect(screen.getByText("vbmeta_b, boot_b, vendor_boot_b, dtbo_b, userdata")).toBeTruthy();
   });
 
-  it("gates GS101-only Frigate preset on rango and hides internal camera lenses when device.cameras is empty", () => {
+  it("enables Frigate preset with foldable lenses on rango, gates non-Pixel SoCs, and hides internal camera lenses when device.cameras is empty", () => {
     const cfg = createDefaultConfig();
     const validation = validateHeadlessConfig(cfg);
 
+    // Non-Pixel SoC (sm8450) keeps Frigate preset disabled with clear guidance
+    const sm8450Device: DeviceProfile = {
+      ...rangoFixture,
+      codename: "pdx223",
+      name: "Sony Xperia 1 IV",
+      soc: "sm8450",
+      supportsFrigate: false,
+      cameras: [],
+    };
     const { rerender } = render(
       <FirstBootSettings
-        device={rangoFixture}
+        device={sm8450Device}
         config={cfg}
         onChange={vi.fn()}
         validation={validation}
@@ -182,9 +191,28 @@ describe("UI multi-partition & non-GS101 device rendering", () => {
       />
     );
 
+    const smSwitch = screen.getByRole("switch", { name: /Set up Frigate NVR/i }) as HTMLInputElement;
+    expect(smSwitch.disabled).toBe(true);
+    expect(screen.getByText(/requires a supported Pixel Tensor/i)).toBeTruthy();
+
+    // Rango (Tensor G5 with foldable cameras) enables Frigate switch and shows internal camera lens selector
+    const enabledRangoCfg = {
+      ...cfg,
+      customize: true,
+      frigate: { ...cfg.frigate, enabled: true, cameraMode: "internal" as const, cameras: rangoFixture.cameras[0]!.id },
+    };
+    rerender(
+      <FirstBootSettings
+        device={rangoFixture}
+        config={enabledRangoCfg}
+        onChange={vi.fn()}
+        validation={validateHeadlessConfig(enabledRangoCfg, { deviceSoc: rangoFixture.soc, allowedCameraIds: rangoFixture.cameras.map((c) => c.id) })}
+        frigateBlockedTag={null}
+      />
+    );
     const rangoSwitch = screen.getByRole("switch", { name: /Set up Frigate NVR/i }) as HTMLInputElement;
-    expect(rangoSwitch.disabled).toBe(true);
-    expect(screen.getByText(/requires GS101/i)).toBeTruthy();
+    expect(rangoSwitch.disabled).toBe(false);
+    expect(document.querySelector("#cfg-frig-cams")).not.toBeNull();
 
     // Raven (GS101 with cameras) enables Frigate switch and shows internal camera lens selector when enabled
     const enabledCfg = {

@@ -7,8 +7,10 @@ import { Aside, Steps, Tabs, TabItem } from '@astrojs/starlight/components';
 
 [`examples/frigate/`](https://github.com/dbech/headless-phone/tree/master/examples/frigate) turns a single Pixel 6 / 6 Pro (GS101) into a **~0.8–1.3 W** self-contained AI NVR running upstream, **unprivileged** `ghcr.io/blakeblackshear/frigate:stable` (verified live on Frigate `0.18.3`) — with no custom Docker image, no `--privileged` flag, no `/dev/abrolhos` container passthrough, and no external model downloads.
 
-<Aside type="note" title="Device compatibility (GS101 vs. Pixel 10 Pro Fold rango)">
-  This turnkey recipe currently targets **GS101** (`raven` / `oriole`), where Exynos MFC V4L2 M2M H.264 encoding (`/dev/video7`), `camera-ctl` ISP capture, and Abrolhos Edge TPU compilation/inference (`tpu-ctl`) are live-verified. On **Pixel 10 Pro Fold (`rango` / Tensor G5)**, the Chips&Media WAVE VPU uses a custom `/dev/vpu` ioctl driver (not Exynos V4L2 M2M), and full Dublin camera HAL & Buenos TPU compiler runtime verification remain ongoing work — so the WebUSB installer's Frigate preset is gated to GS101 devices for now.
+<Aside type="note" title="Device compatibility (GS101, Pixel 10 Pro Fold rango & non-Pixel pdx223)">
+  - **Pixel 6 / 6 Pro (GS101, `raven` / `oriole`):** Full internal-camera + TPU turnkey support using `camera-ctl` ISP capture, Samsung Exynos MFC H.264 (`/dev/video7`), and Abrolhos Edge TPU (`tpu-ctl`, `/dev/abrolhos`).
+  - **Pixel 10 Pro Fold (`rango` / Tensor G5 `lga`):** Full internal-camera + TPU turnkey support using `camera-ctl` Dublin ISP capture (all 5 lenses including `front_outer` `1.5` and `front_inner` `1.6`, plus dual concurrent pairs), **Chips&Media WAVE6 VPU H.264 (`/dev/vpu`, `mfc-encode`, 77+ FPS 720p streaming)**, and **Buenos Edge TPU (`tpu-ctl`, `/dev/edgetpu-soc`, 280+ FPS `tpu-ctl serve` worker throughput)** — as well as `--no-camera` for external LAN RTSP cameras.
+  - **Non-Pixel mainline devices (`pdx223`):** `setup.sh` auto-detects the missing Pixel accelerators and configures `--no-camera` with multi-core CPU (`--detector cpu`) or ONNX (`--detector onnx`) detection.
 </Aside>
 
 ## Architecture
@@ -108,8 +110,8 @@ Copy `examples/frigate/` to the phone (or clone the repo on the phone) and run `
 
   <TabItem label="External RTSP Cameras Only (TPU or Non-Pixel CPU)">
     ```bash
-    # On Pixel 6 / 6 Pro (GS101): auto-selects Tensor Edge TPU (~270 FPS)
-    # On Sony Xperia 1 IV (pdx223) / other non-GS101 devices: auto-selects multi-core CPU (--detector cpu)
+    # On Pixel 6 / 6 Pro (GS101) & Pixel 10 Pro Fold (rango): auto-selects Tensor Edge TPU (~270–280 FPS)
+    # On Sony Xperia 1 IV (pdx223) / other non-Pixel devices: auto-selects multi-core CPU (--detector cpu)
     sudo bash examples/frigate/setup.sh --no-camera
 
     # Explicit multi-core CPU override (e.g. 4 threads on Snapdragon 8 Gen 1):
@@ -171,7 +173,7 @@ Copy `examples/frigate/` to the phone (or clone the repo on the phone) and run `
 | `--cameras <LIST>` | *(choose one)* | 1–2 comma-separated aliases, raw specs (`N`/`N.P`), or `name=spec` pairs. |
 | `--camera <SPEC>` | *(choose one)* | Single-camera shorthand. |
 | `--no-camera` | *(auto on non-GS101)* | External LAN RTSP cameras only; disables internal publisher blocks in existing `config.yml` while preserving external `go2rtc` streams. Selected automatically on devices without Pixel GS101 internal camera support (such as `pdx223`). |
-| `--detector <MODE>` | `auto` | `auto`, `tpu` (Pixel GS101 Edge TPU ZMQ bridge), `cpu` (built-in multi-core TFLite CPU), or `onnx`. `auto` picks `tpu` when `/dev/abrolhos` + `headless-tpu-worker` are present and `cpu` otherwise. |
+| `--detector <MODE>` | `auto` | `auto`, `tpu` (Pixel GS101 Abrolhos or Tensor G5 Buenos Edge TPU ZMQ bridge), `cpu` (built-in multi-core TFLite CPU), or `onnx`. `auto` picks `tpu` when `/dev/abrolhos`, `/dev/edgetpu-soc`, or `/dev/buenos` + `headless-tpu-worker` are present and `cpu` otherwise. |
 | `--cpu-threads <N>` | `4` | `1..32` worker threads for `--detector cpu`. |
 | `--width` / `--height` | `1600` / `1200` | Even integers: `160..4096` and `120..3072` (full-sensor 4:3 capture/record/live). |
 | `--detect-width` / `--detect-height` | `960` / `720` *(auto)* | Optional even integers (`160..4096` / `120..3072`, `<=` capture dims; must be given together; requires `--force-config` if `config.yml` already exists; incompatible with `--no-camera`). Defaults to aspect-preserving `<= 960` px wide. |

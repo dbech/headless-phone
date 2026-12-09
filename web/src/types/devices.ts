@@ -101,14 +101,15 @@ export function findDeviceByFastbootProduct(product: string): DeviceProfile | un
   return DEVICE_CATALOG.devices.find((d) => matchesDeviceProduct(product, d));
 }
 
-/** Whether the device's SoC supports the GS101 Tensor Edge TPU + Exynos MFC Frigate NVR preset. */
+/** Whether the device's SoC supports the Pixel Tensor Edge TPU + HW H.264 Frigate NVR preset. */
 export function supportsFrigatePreset(
   device: Pick<DeviceProfile, "soc"> & { supportsFrigate?: boolean }
 ): boolean {
-  return device.soc.toLowerCase() === "gs101" && device.supportsFrigate !== false;
+  const soc = device.soc.toLowerCase();
+  return (soc === "gs101" || soc === "lga") && device.supportsFrigate !== false;
 }
 
-/** Whether the device has curated internal camera presets supported by the GS101 Frigate ISP pipeline. */
+/** Whether the device has curated internal camera presets supported by the Pixel Frigate ISP pipeline. */
 export function supportsFrigateInternalCamera(
   device: Pick<DeviceProfile, "soc" | "cameras"> & { supportsFrigate?: boolean }
 ): boolean {

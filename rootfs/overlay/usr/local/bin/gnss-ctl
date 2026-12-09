@@ -35,13 +35,19 @@ import json
 import math
 import os
 import pathlib
+import re
 import select
+import shlex
 import signal
+import socket
 import stat
+import struct
 import subprocess
 import sys
+import tempfile
 import time
 import xml.etree.ElementTree as ET
+import zlib
 from typing import Any
 
 try:
@@ -57,15 +63,39 @@ DEFAULT_STOCK_GPS_XML = pathlib.Path("/vendor/etc/gnss/gps.xml")
 DEFAULT_STOCK_LHD_CONF = pathlib.Path("/vendor/etc/gnss/lhd.conf")
 DEFAULT_PPS_SYSFS = pathlib.Path("/sys/devices/platform/bbd_pps/pps_assert")
 
-# Samsung SLSI GNSS over SPI (Pixel 10 Pro Fold / Tensor G5)
+# Samsung SLSI GNSS over SPI + CPIF (Pixel 10 Pro Fold / Tensor G5)
 DEFAULT_SLSI_GNSS_IPC = pathlib.Path("/dev/gnss_ipc")
 DEFAULT_SLSI_GPS_CFG = pathlib.Path("/vendor/etc/gnss/gps.cfg")
 DEFAULT_SLSI_GNSSD = pathlib.Path("/vendor/bin/hw/gnssd")
 DEFAULT_SLSI_GNSS_TEST = pathlib.Path("/vendor/bin/hw/gnss_test")
 DEFAULT_SLSI_GNSS_HAL = pathlib.Path("/vendor/bin/hw/android.hardware.gnss-service.pixel")
+DEFAULT_SLSI_FIRMWARE = pathlib.Path("/vendor/firmware/kepler.bin")
+DEFAULT_SLSI_CPIF_MODEM_STATE = pathlib.Path("/sys/devices/platform/cpif/modem_state")
+DEFAULT_SLSI_SOCKET_NAME = "GNSSND"
 DEFAULT_DEV_DIR = pathlib.Path("/dev")
 DEFAULT_PROC_MODULES = pathlib.Path("/proc/modules")
 DEFAULT_MISC_SYSFS = pathlib.Path("/sys/class/misc")
+
+# Samsung SLSI SPOTNAV / Kepler BETP wire protocol constants (@GNSSND)
+SLSI_BETP_SYNC_HEAD = b"\xa0\xa3"
+SLSI_BETP_SYNC_TAIL = b"\xb0\xb3"
+SLSI_BETP_FLAG_CRC32 = 0x8000
+SLSI_BETP_PROTO_COMMON = 0
+SLSI_BETP_PROTO_ANDROID = 3
+SLSI_MIDSID_OPSTATE = 0x0101
+SLSI_MIDSID_TARGET_GNSS_INIT = 0x6504
+SLSI_MIDSID_TARGET_GNSS_START = 0x6604
+SLSI_MIDSID_TARGET_GNSS_STOP = 0x6704
+SLSI_MIDSID_TARGET_GNSS_CLEANUP = 0x6804
+SLSI_MIDSID_TARGET_NMEA_REPORT = 0x670A
+SLSI_CHIP_TYPE_NAMES: dict[int, str] = {
+    0x0019: "K042",
+}
+SLSI_REQUIRED_SHIMS: tuple[str, ...] = (
+    "libcom.android.tethering.connectivity_native.so",
+    "libcustomgnss.so",
+    "libsitril-gps.so",
+)
 
 _SLSI_CFG_KEY_TOKENS = (
     "CHIP",
@@ -285,6 +315,593 @@ def extract_gps_cfg_summary(parsed: dict[str, str]) -> dict[str, str]:
     if selected:
         return selected
     return {k: parsed[k] for k in sorted(parsed)[:16]}
+
+
+def patch_slsi_gps_cfg(text: str, overrides: dict[str, str]) -> str:
+    """Update SLSI `gps.cfg` keys in-place before `GNSS_CARRIER_CONFIG_BEGIN`.
+
+    Samsung SLSI `gnssd` validates key uniqueness at startup via
+    `check_for_duplicate_keys_in_db()` and calls `lal assert` if any global key
+    is duplicated. Updating keys in-place (and inserting missing keys before the
+    carrier-config block) avoids both duplicate-key assertions and carrier-section
+    shadowing.
+    """
+    marker = "GNSS_CARRIER_CONFIG_BEGIN"
+    if marker in text:
+        head, tail = text.split(marker, 1)
+        tail = marker + tail
+    else:
+        head, tail = text, ""
+
+    applied: set[str] = set()
+    out_lines: list[str] = []
+    for line in head.splitlines():
+        m = re.match(r"^\s*([A-Za-z0-9_]+)\s*=", line)
+        if m and m.group(1) in overrides:
+            key = m.group(1)
+            if key not in applied:
+                out_lines.append(f"{key}={overrides[key]}")
+                applied.add(key)
+            continue
+        out_lines.append(line)
+
+    for key, val in overrides.items():
+        if key not in applied:
+            out_lines.append(f"{key}={val}")
+
+    body = "\n".join(out_lines)
+    if tail:
+        return f"{body}\n\n{tail}"
+    return f"{body}\n"
+
+
+def make_betp_frame(proto: int, midsid: int, payload: bytes = b"") -> bytes:
+    """Encode a Samsung SLSI BETP packet with IEEE CRC32 framing."""
+    hdr = struct.pack(
+        "<HHH",
+        len(payload),
+        (proto & 0x000F) | SLSI_BETP_FLAG_CRC32,
+        midsid & 0xFFFF,
+    )
+    crc = zlib.crc32(hdr + payload) & 0xFFFFFFFF
+    return SLSI_BETP_SYNC_HEAD + hdr + payload + struct.pack("<I", crc) + SLSI_BETP_SYNC_TAIL
+
+
+def parse_betp_frames(buf: bytes) -> tuple[list[dict[str, Any]], bytes]:
+    """Decode complete BETP frames from a stream buffer and return `(frames, remainder)`."""
+    frames: list[dict[str, Any]] = []
+    while True:
+        idx = buf.find(SLSI_BETP_SYNC_HEAD)
+        if idx < 0:
+            return frames, (buf[-1:] if buf.endswith(SLSI_BETP_SYNC_HEAD[:1]) else b"")
+        if idx > 0:
+            buf = buf[idx:]
+        if len(buf) < 14:
+            return frames, buf
+        plen, flags, midsid = struct.unpack("<HHH", buf[2:8])
+        total = 2 + 6 + plen + 4 + 2
+        if len(buf) < total:
+            return frames, buf
+        frame = buf[:total]
+        if frame[-2:] != SLSI_BETP_SYNC_TAIL:
+            buf = buf[2:]
+            continue
+        buf = buf[total:]
+        payload = frame[8 : 8 + plen]
+        (crc_got,) = struct.unpack("<I", frame[8 + plen : 12 + plen])
+        crc_exp = zlib.crc32(frame[2 : 8 + plen]) & 0xFFFFFFFF
+        frames.append(
+            {
+                "proto": flags & 0x000F,
+                "flags": flags,
+                "midsid": midsid,
+                "payload": payload,
+                "crc_ok": crc_got == crc_exp,
+            }
+        )
+    return frames, buf
+
+
+def build_slsi_gnss_start_payload(interval_ms: int = 1000, start_type: int = 1) -> bytes:
+    """Build the 12-byte OSP-packed `TARGET_GNSS_START` (0x6604) payload."""
+    if interval_ms < 0 or interval_ms > 0xFFFFFFFF:
+        raise ValueError(f"interval_ms out of range: {interval_ms}")
+    return struct.pack("<BIBBBI", start_type & 0xFF, 0, 0, 0, 0, interval_ms)
+
+
+def parse_slsi_opstate(payload: bytes) -> dict[str, Any]:
+    """Decode `tBETP_COMMON_OPSTATE` (proto=0, midsid=0x0101)."""
+    opstate = struct.unpack_from("<I", payload, 0)[0] if len(payload) >= 4 else 0
+    chip_type_id = struct.unpack_from("<H", payload, 8)[0] if len(payload) >= 10 else 0
+    return {
+        "opstate": opstate,
+        "operational": opstate != 0,
+        "chip_type_id": chip_type_id,
+        "chip_type": SLSI_CHIP_TYPE_NAMES.get(chip_type_id, f"0x{chip_type_id:04x}"),
+    }
+
+
+def parse_slsi_nmea_report(payload: bytes) -> dict[str, Any] | None:
+    """Decode `TARGET_NMEA_REPORT` (midsid=0x670A) into timestamp + ASCII NMEA sentence."""
+    if len(payload) < 14:
+        return None
+    tc, ts = struct.unpack_from("<IQ", payload, 0)
+    nlen = payload[12]
+    raw = payload[13 : 13 + nlen]
+    sentence = raw.decode("ascii", errors="replace").strip()
+    if not sentence:
+        return None
+    return {"tc": tc, "timestamp": ts, "sentence": sentence}
+
+
+def read_cpif_modem_state(
+    modem_state_path: pathlib.Path | None = None,
+) -> str | None:
+    """Read Samsung Exynos CPIF modem state (`ONLINE`, `OFFLINE`, etc.) if exposed."""
+    path = DEFAULT_SLSI_CPIF_MODEM_STATE if modem_state_path is None else modem_state_path
+    try:
+        val = path.read_text(encoding="utf-8", errors="replace").strip()
+        return val if val else None
+    except OSError:
+        return None
+
+
+def _slsi_shims_status(lib_dir: pathlib.Path) -> dict[str, bool]:
+    shim_dir = lib_dir / "shim"
+    return {name: (shim_dir / name).is_file() for name in SLSI_REQUIRED_SHIMS}
+
+
+def _read_gnssd_chip_info(pid: int | None, gps_data_dir: pathlib.Path = DEFAULT_GPS_DATA_DIR) -> str | None:
+    candidates: list[pathlib.Path] = []
+    if pid is not None and pid > 0:
+        candidates.append(pathlib.Path(f"/proc/{pid}/root/data/vendor/gps/chip.info"))
+    candidates.append(gps_data_dir / "chip.info")
+    for path in candidates:
+        try:
+            if path.is_file():
+                text = path.read_text(encoding="utf-8", errors="replace").strip()
+                if text:
+                    return text
+        except OSError:
+            continue
+    return None
+
+
+def _read_proc_identity(pid: int) -> dict[str, Any] | None:
+    """Read Linux `/proc/<pid>` start time, uid, and argv for PID-reuse verification."""
+    if pid <= 0:
+        return None
+    proc_dir = pathlib.Path(f"/proc/{pid}")
+    try:
+        stat_text = (proc_dir / "stat").read_text(encoding="utf-8", errors="replace")
+        rparen = stat_text.rfind(")")
+        if rparen < 0:
+            return None
+        fields = stat_text[rparen + 2 :].split()
+        # Field 22 in /proc/<pid>/stat is index 19 after comm (field 2)
+        starttime = int(fields[19])
+        cmdline_raw = (proc_dir / "cmdline").read_bytes()
+        argv = [part.decode("utf-8", errors="replace") for part in cmdline_raw.split(b"\x00") if part]
+        uid: int | None = None
+        for line in (proc_dir / "status").read_text(encoding="utf-8", errors="replace").splitlines():
+            if line.startswith("Uid:"):
+                parts = line.split()
+                if len(parts) >= 2:
+                    uid = int(parts[1])
+                break
+        return {"pid": pid, "starttime": starttime, "argv": argv, "uid": uid}
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def _is_expected_gnssd_proc(
+    pid: int,
+    *,
+    expected_starttime: int | None = None,
+    gnssd_bin: pathlib.Path = DEFAULT_SLSI_GNSSD,
+) -> bool:
+    """Verify `pid` is still our managed root-owned SLSI `gnssd` process (prevents PID-reuse kills)."""
+    ident = _read_proc_identity(pid)
+    if ident is None:
+        return False
+    if expected_starttime is not None and ident["starttime"] != expected_starttime:
+        return False
+    if hasattr(os, "geteuid") and os.geteuid() == 0 and ident["uid"] not in (None, 0):
+        return False
+    argv = ident["argv"]
+    if not argv:
+        return False
+    gnssd_str = str(gnssd_bin)
+    gnssd_name = gnssd_bin.name
+    return any(arg == gnssd_str or os.path.basename(arg) == gnssd_name for arg in argv)
+
+
+def _read_gnssd_pid_record(pid_file: pathlib.Path) -> tuple[int | None, int | None]:
+    """Parse managed `gnssd.pid` metadata JSON (or legacy plain PID integer)."""
+    raw = pid_file.read_text(encoding="utf-8", errors="replace").strip()
+    if not raw:
+        return None, None
+    if raw.startswith("{"):
+        data = json.loads(raw)
+        pid = int(data["pid"])
+        st = data.get("starttime")
+        return pid, (int(st) if st is not None else None)
+    return int(raw), None
+
+
+def _write_gnssd_pid_record(pid_file: pathlib.Path, pid: int, starttime: int | None) -> None:
+    payload = {
+        "pid": pid,
+        "starttime": starttime,
+        "gnssd": str(DEFAULT_SLSI_GNSSD),
+    }
+    pid_file.write_text(json.dumps(payload) + "\n", encoding="utf-8")
+    os.chmod(pid_file, 0o600)
+
+
+@contextlib.contextmanager
+def _slsi_lifecycle_lock(run_dir: pathlib.Path):
+    """Hold the shared SLSI GNSS lifecycle lock across start, stop, and transient sessions."""
+    if fcntl is None:
+        yield
+        return
+    lock_fd = os.open(
+        str(run_dir / "slsi.lock"),
+        os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0),
+        0o600,
+    )
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+    finally:
+        os.close(lock_fd)
+
+
+def _terminate_verified_gnssd(
+    pid: int,
+    *,
+    expected_starttime: int | None,
+    gnssd_bin: pathlib.Path = DEFAULT_SLSI_GNSSD,
+    timeout_s: float = 2.0,
+) -> bool:
+    """Pin `pid` via pidfd BEFORE verifying `/proc/<pid>` identity, then SIGTERM/SIGKILL safely.
+
+    Opening `pidfd_open(pid)` before inspecting `/proc/<pid>/stat` eliminates the TOCTOU PID-reuse
+    window: if `pid` was already reused before `pidfd_open`, identity verification fails and we close
+    the pidfd without signaling; if the original process exits after `pidfd_open`, the pinned pidfd
+    never targets a replacement process.
+    """
+    pidfd_open = getattr(os, "pidfd_open", None)
+    pidfd_send_signal = getattr(signal, "pidfd_send_signal", None)
+    if callable(pidfd_open) and callable(pidfd_send_signal):
+        try:
+            pfd = pidfd_open(pid, 0)
+        except OSError:
+            return False
+        try:
+            if not _is_expected_gnssd_proc(
+                pid, expected_starttime=expected_starttime, gnssd_bin=gnssd_bin
+            ):
+                return False
+            try:
+                pidfd_send_signal(pfd, signal.SIGTERM)
+            except ProcessLookupError:
+                return True
+            rlist, _, _ = select.select([pfd], [], [], max(0.0, timeout_s))
+            if not rlist:
+                try:
+                    pidfd_send_signal(pfd, signal.SIGKILL)
+                except OSError:
+                    pass
+                select.select([pfd], [], [], 0.5)
+            return True
+        finally:
+            os.close(pfd)
+
+    if not _is_expected_gnssd_proc(pid, expected_starttime=expected_starttime, gnssd_bin=gnssd_bin):
+        return False
+    os.kill(pid, signal.SIGTERM)
+    deadline = time.monotonic() + max(0.0, timeout_s)
+    while time.monotonic() < deadline:
+        if not _is_expected_gnssd_proc(pid, expected_starttime=expected_starttime, gnssd_bin=gnssd_bin):
+            return True
+        time.sleep(0.05)
+    if _is_expected_gnssd_proc(pid, expected_starttime=expected_starttime, gnssd_bin=gnssd_bin):
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+    return True
+
+
+def _build_slsi_gnssd_command(
+    *,
+    linker: pathlib.Path,
+    gnssd_bin: pathlib.Path,
+    patched_cfg: pathlib.Path,
+    ld_library_path: str,
+    stock_cfg: pathlib.Path = DEFAULT_SLSI_GPS_CFG,
+) -> list[str]:
+    """Build an isolated `unshare -m` command that runs SLSI `gnssd` Binder-free."""
+    shell_cmd = (
+        "mkdir -p /data/vendor/gps && "
+        "mount -t tmpfs -o mode=0755,nosuid,nodev,noexec tmpfs /data/vendor/gps && "
+        f"mount --bind {shlex.quote(str(patched_cfg))} {shlex.quote(str(stock_cfg))} && "
+        f"exec env LD_LIBRARY_PATH={shlex.quote(ld_library_path)} "
+        f"{shlex.quote(str(linker))} {shlex.quote(str(gnssd_bin))} --foreground"
+    )
+    return ["unshare", "-m", "--", "sh", "-c", shell_cmd]
+
+
+def _verify_unix_peercred(
+    sock: socket.socket,
+    *,
+    expected_pid: int | None = None,
+    expected_uid: int | None = 0,
+) -> tuple[bool, str]:
+    """Verify Linux `SO_PEERCRED` peer UID and optional PID on `@GNSSND`."""
+    so_peercred = getattr(socket, "SO_PEERCRED", None)
+    if so_peercred is None or not hasattr(sock, "getsockopt"):
+        return True, "unsupported"
+    try:
+        raw = sock.getsockopt(socket.SOL_SOCKET, so_peercred, struct.calcsize("iii"))
+        peer_pid, peer_uid, _peer_gid = struct.unpack("iii", raw)
+    except OSError as exc:
+        return False, f"SO_PEERCRED failed: {exc}"
+    if expected_uid is not None and peer_uid != expected_uid:
+        return False, f"unexpected peer uid={peer_uid} (expected {expected_uid})"
+    if expected_pid is not None and peer_pid != expected_pid:
+        return False, f"unexpected peer pid={peer_pid} (expected {expected_pid})"
+    return True, f"pid={peer_pid},uid={peer_uid}"
+
+
+def _connect_slsi_socket(
+    socket_name: str = DEFAULT_SLSI_SOCKET_NAME,
+    *,
+    timeout_s: float = 4.0,
+    expected_pid: int | None = None,
+    expected_uid: int | None = 0,
+) -> socket.socket:
+    """Connect to SLSI `gnssd` abstract Unix domain socket (`@GNSSND`) with peer-cred verification."""
+    addr = b"\x00" + socket_name.encode("ascii")
+    deadline = time.monotonic() + timeout_s
+    last_err: str = "not ready"
+    while time.monotonic() < deadline:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            sock.connect(addr)
+            ok, detail = _verify_unix_peercred(
+                sock,
+                expected_pid=expected_pid,
+                expected_uid=expected_uid,
+            )
+            if ok:
+                return sock
+            last_err = f"peer credential mismatch ({detail})"
+            sock.close()
+            time.sleep(0.1)
+        except OSError as exc:
+            last_err = str(exc)
+            sock.close()
+            time.sleep(0.1)
+    raise TimeoutError(f"timed out connecting to SLSI @{socket_name} socket: {last_err}")
+
+
+class SLSIGNSSSession:
+    """Run `/vendor/bin/hw/gnssd` Binder-free and drive Kepler K042 over `@GNSSND` BETP."""
+
+    def __init__(
+        self,
+        *,
+        runtime_dir: pathlib.Path = DEFAULT_RUNTIME_DIR,
+        lib_dir: pathlib.Path = DEFAULT_LIB_DIR,
+        run_dir: pathlib.Path = DEFAULT_GNSS_RUN_DIR,
+        stock_gps_cfg: pathlib.Path = DEFAULT_SLSI_GPS_CFG,
+        gnssd_bin: pathlib.Path = DEFAULT_SLSI_GNSSD,
+        socket_name: str = DEFAULT_SLSI_SOCKET_NAME,
+        interval_ms: int = 1000,
+    ) -> None:
+        self.runtime_dir = runtime_dir
+        self.lib_dir = lib_dir
+        self.run_dir = run_dir
+        self.stock_gps_cfg = stock_gps_cfg
+        self.gnssd_bin = gnssd_bin
+        self.socket_name = socket_name
+        self.interval_ms = interval_ms
+        self._stack = contextlib.ExitStack()
+        self._proc: subprocess.Popen[bytes] | None = None
+        self._sock: socket.socket | None = None
+        self._cfg_file: pathlib.Path | None = None
+        self._rx_buf = b""
+        self.opstate: dict[str, Any] | None = None
+        self.chip_info: str | None = None
+
+    def __enter__(self) -> SLSIGNSSSession:
+        bio = _load_bionic_helper()
+        bio.require_root("gnss-ctl slsi session")
+        if not self.gnssd_bin.is_file():
+            raise FileNotFoundError(f"SLSI gnssd binary not found: {self.gnssd_bin}")
+        if not self.stock_gps_cfg.is_file():
+            raise FileNotFoundError(f"SLSI gps.cfg not found: {self.stock_gps_cfg}")
+        self.gnssd_bin = bio.verify_trusted_path(self.gnssd_bin, expect_dir=False)
+        self.stock_gps_cfg = bio.verify_trusted_path(self.stock_gps_cfg, expect_dir=False)
+
+        shim_dir = bio.verify_trusted_path(self.lib_dir / "shim", expect_dir=True)
+        missing = [name for name, ok in _slsi_shims_status(self.lib_dir).items() if not ok]
+        if missing:
+            raise FileNotFoundError(
+                f"SLSI GNSS shims missing in {shim_dir}: {', '.join(missing)} "
+                "(build with tools/gnss/build.sh)"
+            )
+        for name in SLSI_REQUIRED_SHIMS:
+            bio.verify_trusted_path(shim_dir / name, expect_dir=False)
+
+        run_dir = bio.verify_trusted_path(self.run_dir, expect_dir=True, allow_missing_leaf=True)
+        run_dir.mkdir(mode=0o755, parents=False, exist_ok=True)
+        try:
+            self._stack.enter_context(_slsi_lifecycle_lock(run_dir))
+
+            pid_file = run_dir / "gnssd.pid"
+            if pid_file.is_file():
+                try:
+                    old_pid, old_st = _read_gnssd_pid_record(pid_file)
+                    if old_pid is not None and _is_expected_gnssd_proc(
+                        old_pid, expected_starttime=old_st, gnssd_bin=self.gnssd_bin
+                    ):
+                        raise RuntimeError(
+                            f"managed SLSI gnssd (pid={old_pid}) is already running; "
+                            "stop it with 'sudo gnss-ctl stop' before starting a transient session"
+                        )
+                except (ValueError, OSError, json.JSONDecodeError):
+                    pass
+
+            paths = self._stack.enter_context(bio.use_runtime(self.runtime_dir))
+            orig_cfg = self.stock_gps_cfg.read_text(encoding="utf-8", errors="replace")
+            patched_cfg = patch_slsi_gps_cfg(
+                orig_cfg,
+                {
+                    "debug_console": "0",
+                    "debug_enable": "0",
+                    "use_cp_monitor": "0",
+                    "wait_cp_boot_complete": "0",
+                    "wait_cp_boot_delay_cnt": "0",
+                    "GlueLayer_IsUseCustomGnssLib": "0",
+                },
+            )
+            fd_tmp, tmp_path = tempfile.mkstemp(prefix="slsi-gps-", suffix=".cfg", dir=str(run_dir))
+            os.close(fd_tmp)
+            self._cfg_file = pathlib.Path(tmp_path)
+            self._cfg_file.write_text(patched_cfg, encoding="utf-8")
+            os.chmod(self._cfg_file, 0o644)
+
+            ld_path = ":".join(
+                [
+                    str(shim_dir),
+                    bio.build_ld_library_path(self.runtime_dir, paths=paths),
+                ]
+            )
+            cmd = _build_slsi_gnssd_command(
+                linker=pathlib.Path(paths["linker"]),
+                gnssd_bin=self.gnssd_bin,
+                patched_cfg=self._cfg_file,
+                ld_library_path=ld_path,
+                stock_cfg=self.stock_gps_cfg,
+            )
+            self._proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            self._sock = _connect_slsi_socket(
+                self.socket_name,
+                timeout_s=4.0,
+                expected_pid=self._proc.pid,
+                expected_uid=0 if (hasattr(os, "geteuid") and os.geteuid() == 0) else None,
+            )
+            self._sock.settimeout(0.5)
+            # Drain initial OPSTATE if already queued
+            self._drain_initial_opstate()
+            self.chip_info = _read_gnssd_chip_info(self._proc.pid)
+            self._sock.sendall(make_betp_frame(SLSI_BETP_PROTO_ANDROID, SLSI_MIDSID_TARGET_GNSS_INIT, b"\x01"))
+            self._sock.sendall(
+                make_betp_frame(
+                    SLSI_BETP_PROTO_ANDROID,
+                    SLSI_MIDSID_TARGET_GNSS_START,
+                    build_slsi_gnss_start_payload(interval_ms=self.interval_ms),
+                )
+            )
+            return self
+        except BaseException:
+            self.__exit__(None, None, None)
+            raise
+
+    def _drain_initial_opstate(self) -> None:
+        if self._sock is None:
+            return
+        try:
+            chunk = self._sock.recv(4096)
+        except OSError:
+            return
+        if not chunk:
+            return
+        self._rx_buf += chunk
+        frames, self._rx_buf = parse_betp_frames(self._rx_buf)
+        for frame in frames:
+            if frame["crc_ok"] and frame["midsid"] == SLSI_MIDSID_OPSTATE:
+                self.opstate = parse_slsi_opstate(frame["payload"])
+
+    def iter_lines(self, duration_s: float = 10.0):
+        if self._sock is None:
+            return
+        deadline = time.monotonic() + duration_s if duration_s > 0 else None
+        while True:
+            if deadline is not None:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    break
+                timeout = min(0.5, rem)
+            else:
+                timeout = 0.5
+            rlist, _, _ = select.select([self._sock], [], [], timeout)
+            if not rlist:
+                if self._proc is not None and self._proc.poll() is not None:
+                    break
+                continue
+            chunk = self._sock.recv(4096)
+            if not chunk:
+                break
+            self._rx_buf += chunk
+            frames, self._rx_buf = parse_betp_frames(self._rx_buf)
+            for frame in frames:
+                if not frame["crc_ok"]:
+                    continue
+                if frame["midsid"] == SLSI_MIDSID_OPSTATE:
+                    self.opstate = parse_slsi_opstate(frame["payload"])
+                elif frame["midsid"] == SLSI_MIDSID_TARGET_NMEA_REPORT:
+                    rep = parse_slsi_nmea_report(frame["payload"])
+                    if rep and rep["sentence"].startswith("$"):
+                        yield rep["sentence"]
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        if self._sock is not None:
+            try:
+                self._sock.sendall(make_betp_frame(SLSI_BETP_PROTO_ANDROID, SLSI_MIDSID_TARGET_GNSS_STOP, b"\x01"))
+                self._sock.sendall(make_betp_frame(SLSI_BETP_PROTO_ANDROID, SLSI_MIDSID_TARGET_GNSS_CLEANUP, b"\x01"))
+            except OSError:
+                pass
+            try:
+                self._sock.close()
+            except OSError:
+                pass
+            self._sock = None
+        if self._proc is not None:
+            try:
+                os.killpg(self._proc.pid, signal.SIGTERM)
+            except OSError:
+                try:
+                    self._proc.terminate()
+                except OSError:
+                    pass
+            try:
+                self._proc.wait(timeout=3.0)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(self._proc.pid, signal.SIGKILL)
+                except OSError:
+                    self._proc.kill()
+                self._proc.wait(timeout=2.0)
+            self._proc = None
+        if self._cfg_file is not None:
+            self._cfg_file.unlink(missing_ok=True)
+            self._cfg_file = None
+        self._stack.close()
 
 
 def discover_gnss_devices(dev_dir: pathlib.Path = DEFAULT_DEV_DIR) -> list[str]:
@@ -663,21 +1280,51 @@ def _resolve_backend(args: argparse.Namespace) -> str:
 def _slsi_gnssd_architecture_report(
     command: str,
     *,
-    dev_dir: pathlib.Path = DEFAULT_DEV_DIR,
-    proc_modules: pathlib.Path = DEFAULT_PROC_MODULES,
-    slsi_gps_cfg: pathlib.Path = DEFAULT_SLSI_GPS_CFG,
-    slsi_gnssd: pathlib.Path = DEFAULT_SLSI_GNSSD,
-    slsi_gnss_test: pathlib.Path = DEFAULT_SLSI_GNSS_TEST,
-    slsi_gnss_hal: pathlib.Path = DEFAULT_SLSI_GNSS_HAL,
+    dev_dir: pathlib.Path | None = None,
+    proc_modules: pathlib.Path | None = None,
+    slsi_gps_cfg: pathlib.Path | None = None,
+    slsi_gnssd: pathlib.Path | None = None,
+    slsi_gnss_test: pathlib.Path | None = None,
+    slsi_gnss_hal: pathlib.Path | None = None,
+    slsi_firmware: pathlib.Path | None = None,
+    modem_state_path: pathlib.Path | None = None,
 ) -> dict[str, Any]:
+    dev_dir = DEFAULT_DEV_DIR if dev_dir is None else dev_dir
+    proc_modules = DEFAULT_PROC_MODULES if proc_modules is None else proc_modules
+    slsi_gps_cfg = DEFAULT_SLSI_GPS_CFG if slsi_gps_cfg is None else slsi_gps_cfg
+    slsi_gnssd = DEFAULT_SLSI_GNSSD if slsi_gnssd is None else slsi_gnssd
+    slsi_gnss_test = DEFAULT_SLSI_GNSS_TEST if slsi_gnss_test is None else slsi_gnss_test
+    slsi_gnss_hal = DEFAULT_SLSI_GNSS_HAL if slsi_gnss_hal is None else slsi_gnss_hal
+    slsi_firmware = DEFAULT_SLSI_FIRMWARE if slsi_firmware is None else slsi_firmware
     devs = discover_gnss_devices(dev_dir)
     mods = read_gnss_modules(proc_modules)
+    modem_state = read_cpif_modem_state(modem_state_path)
+    if modem_state is not None and modem_state.upper() != "ONLINE":
+        reason = (
+            f"gnss-ctl {command}: Samsung SLSI Kepler K042 GNSS (/dev/gnss_ipc + /dev/gnss_boot, "
+            f"served Binder-free by /vendor/bin/hw/gnssd over @GNSSND BETP) shares its firmware "
+            f"boot/shmem region (cp_shmem GNSS_FW) with the Exynos CPIF modem, which is currently "
+            f"{modem_state}. headless-phone intentionally keeps the cellular modem offline (never "
+            "invoking /vendor/bin/cbd or touching modem/efs partitions). Use `gnss-ctl status` "
+            "or `gnss-ctl start --exec-gnssd` to verify the Binder-free gnssd stack and K042 config."
+        )
+    else:
+        reason = (
+            f"gnss-ctl {command}: Samsung SLSI GNSS (/dev/gnss_ipc, /vendor/bin/hw/gnssd, "
+            "/vendor/etc/gnss/gps.cfg) requires /dev/gnss_ipc, /vendor/bin/hw/gnssd, "
+            "Binder-free SLSI shims, and an ONLINE Exynos CPIF modem before Kepler K042 "
+            "codeload and @GNSSND BETP NMEA streaming can start. Use `gnss-ctl status --json` "
+            "or `gnss-ctl start --exec-gnssd` to inspect and verify the SLSI GNSS stack."
+        )
     return {
         "backend": "slsi-gnssif",
         "command": command,
         "supported": False,
         "gnss_devices": devs,
         "modules_loaded": mods,
+        "modem_state": modem_state,
+        "firmware": str(slsi_firmware),
+        "firmware_present": slsi_firmware.is_file(),
         "gnssd": str(slsi_gnssd),
         "gnssd_present": slsi_gnssd.is_file(),
         "gnss_test": str(slsi_gnss_test),
@@ -686,23 +1333,27 @@ def _slsi_gnssd_architecture_report(
         "gnss_hal_present": slsi_gnss_hal.is_file(),
         "gps_cfg": str(slsi_gps_cfg),
         "gps_cfg_present": slsi_gps_cfg.is_file(),
-        "reason": (
-            f"gnss-ctl {command} NMEA FIFO streaming is specific to Broadcom BCM47765 "
-            "(/dev/ttyBCM + lhd/gpsd). This device uses Samsung SLSI GNSS over SPI "
-            "(gnssif.ko + gnss_spi.ko -> /dev/gnss_ipc), where /vendor/bin/hw/gnssd "
-            "and /vendor/bin/hw/android.hardware.gnss-service.pixel communicate over "
-            "binary SLSI IPC / Android vendor Binder sockets using /vendor/etc/gnss/gps.cfg. "
-            "Use `gnss-ctl status --json` to inspect SLSI GNSS hardware/config, "
-            "`gnss-ctl start --exec-gnssd` to stage and launch /vendor/bin/hw/gnssd, or "
-            "inspect /vendor/bin/hw/gnss_test."
-        ),
+        "reason": reason,
     }
+
+
+def _read_managed_gnssd_pid(run_dir: pathlib.Path = DEFAULT_GNSS_RUN_DIR) -> int | None:
+    pid_file = run_dir / "gnssd.pid"
+    if not pid_file.is_file():
+        return None
+    try:
+        pid = int(pid_file.read_text(encoding="utf-8").strip())
+        os.kill(pid, 0)
+        return pid
+    except (ValueError, OSError):
+        return None
 
 
 def read_gnss_status(
     *,
     runtime_dir: pathlib.Path = DEFAULT_RUNTIME_DIR,
     lib_dir: pathlib.Path = DEFAULT_LIB_DIR,
+    run_dir: pathlib.Path = DEFAULT_GNSS_RUN_DIR,
     dev_dir: pathlib.Path = DEFAULT_DEV_DIR,
     proc_modules: pathlib.Path = DEFAULT_PROC_MODULES,
     misc_sysfs: pathlib.Path = DEFAULT_MISC_SYSFS,
@@ -717,6 +1368,8 @@ def read_gnss_status(
     slsi_gnssd: pathlib.Path = DEFAULT_SLSI_GNSSD,
     slsi_gnss_test: pathlib.Path = DEFAULT_SLSI_GNSS_TEST,
     slsi_gnss_hal: pathlib.Path = DEFAULT_SLSI_GNSS_HAL,
+    slsi_firmware: pathlib.Path = DEFAULT_SLSI_FIRMWARE,
+    modem_state_path: pathlib.Path = DEFAULT_SLSI_CPIF_MODEM_STATE,
     bionic_ready: bool | None = None,
     backend_override: str = "auto",
 ) -> dict[str, Any]:
@@ -743,12 +1396,8 @@ def read_gnss_status(
         else backend_override
     )
 
-    chip_info_file = gps_data_dir / "chip.info"
-    chip_info = (
-        chip_info_file.read_text(encoding="utf-8", errors="replace").strip()
-        if chip_info_file.is_file()
-        else None
-    )
+    gnssd_pid = _read_managed_gnssd_pid(run_dir)
+    chip_info = _read_gnssd_chip_info(gnssd_pid, gps_data_dir=gps_data_dir)
     pps_val = (
         pps_sysfs.read_text(encoding="utf-8", errors="replace").strip()
         if pps_sysfs.is_file()
@@ -763,12 +1412,19 @@ def read_gnss_status(
         )
 
     gnss_ipc_present = (dev_dir / "gnss_ipc").exists()
+    gnss_boot_present = (dev_dir / "gnss_boot").exists()
+    gnss_dump_present = (dev_dir / "gnss_dump").exists()
     gnssd_present = slsi_gnssd.is_file()
     gnss_test_present = slsi_gnss_test.is_file()
     gnss_hal_present = slsi_gnss_hal.is_file()
+    slsi_fw_present = slsi_firmware.is_file()
+    slsi_shims = _slsi_shims_status(lib_dir)
+    modem_state = read_cpif_modem_state(modem_state_path)
     slsi_info: dict[str, Any] = {
         "gnss_ipc_path": str(dev_dir / "gnss_ipc"),
         "gnss_ipc_present": gnss_ipc_present,
+        "gnss_boot_present": gnss_boot_present,
+        "gnss_dump_present": gnss_dump_present,
         "gnss_devices": gnss_devs,
         "gnssif_loaded": "gnssif" in mods or "gnss_interface" in mods,
         "gnss_spi_loaded": "gnss_spi" in mods,
@@ -777,12 +1433,20 @@ def read_gnss_status(
         "gps_cfg_present": gps_cfg_present,
         "gps_cfg_key_count": len(gps_cfg_parsed),
         "gps_cfg_fields": extract_gps_cfg_summary(gps_cfg_parsed),
+        "chip_type": gps_cfg_parsed.get("gnss_device_type"),
+        "firmware_path": str(slsi_firmware),
+        "firmware_present": slsi_fw_present,
+        "modem_state": modem_state,
         "gnssd_path": str(slsi_gnssd),
         "gnssd_present": gnssd_present,
+        "gnssd_running": gnssd_pid is not None,
+        "gnssd_pid": gnssd_pid,
         "gnss_test_path": str(slsi_gnss_test),
         "gnss_test_present": gnss_test_present,
         "gnss_hal_path": str(slsi_gnss_hal),
         "gnss_hal_present": gnss_hal_present,
+        "shims": slsi_shims,
+        "shims_present": all(slsi_shims.values()),
     }
 
     tty_bcm_present = (dev_dir / "ttyBCM").exists()
@@ -861,7 +1525,8 @@ def cmd_status(args: argparse.Namespace) -> int:
         print(json.dumps(data, indent=2))
     elif data["backend"] == "slsi-gnssif":
         slsi = data["slsi"]
-        print(f"Samsung SLSI GNSS (gnssif/gnss_spi): {'READY' if data['ready'] else 'NOT READY'}")
+        chip_tag = f" / {slsi['chip_type']}" if slsi.get("chip_type") else ""
+        print(f"Samsung SLSI GNSS (gnssif/gnss_spi{chip_tag}): {'READY' if data['ready'] else 'NOT READY'}")
         devs_str = ", ".join(slsi["gnss_devices"]) if slsi["gnss_devices"] else "missing"
         print(f"  Device nodes:   /dev/gnss_ipc={'ok' if slsi['gnss_ipc_present'] else 'missing'} (found: {devs_str})")
         print(
@@ -870,8 +1535,13 @@ def cmd_status(args: argparse.Namespace) -> int:
             f"({','.join(data['modules_loaded']) or 'none'})"
         )
         print(
-            f"  Vendor stack:   gnssd={'ok' if slsi['gnssd_present'] else 'missing'}, "
-            f"gnss_test={'ok' if slsi['gnss_test_present'] else 'missing'}, "
+            f"  Firmware/CPIF:  {slsi['firmware_path']}={'ok' if slsi['firmware_present'] else 'missing'}, "
+            f"cpif modem_state={slsi.get('modem_state') or 'unknown'}"
+        )
+        print(
+            f"  Vendor stack:   gnssd={'ok' if slsi['gnssd_present'] else 'missing'}"
+            + (f" (running pid={slsi['gnssd_pid']})" if slsi.get("gnssd_running") else "")
+            + f", gnss_test={'ok' if slsi['gnss_test_present'] else 'missing'}, "
             f"hal={'ok' if slsi['gnss_hal_present'] else 'missing'}"
         )
         cfg_preview = ", ".join(f"{k}={v}" for k, v in list(slsi["gps_cfg_fields"].items())[:6])
@@ -882,7 +1552,13 @@ def cmd_status(args: argparse.Namespace) -> int:
             + (f"; {cfg_preview}" if cfg_preview else "")
             + ")"
         )
-        print(f"  Bionic runtime: {'ready' if data['bionic_ready'] else 'auto-stages on run'}")
+        print(
+            f"  Shims / Bionic: slsi_shims={'ok' if slsi.get('shims_present') else 'missing'}, "
+            f"bionic={'ready' if data['bionic_ready'] else 'auto-stages on run'}"
+        )
+        if data.get("chip_info"):
+            chip_line = " | ".join(ln.strip() for ln in str(data["chip_info"]).splitlines() if ln.strip())
+            print(f"  Chip info:      {chip_line}")
     elif data["backend"] == "none":
         print("GNSS hardware: NOT DETECTED (neither BCM47765 /dev/ttyBCM nor Samsung SLSI /dev/gnss_ipc found)")
     else:
@@ -945,60 +1621,165 @@ def cmd_start(args: argparse.Namespace) -> int:
     bio.require_root("gnss start --exec-gnssd")
     if not DEFAULT_SLSI_GNSSD.is_file():
         raise FileNotFoundError(f"SLSI gnssd binary not found: {DEFAULT_SLSI_GNSSD}")
+    if not DEFAULT_SLSI_GPS_CFG.is_file():
+        raise FileNotFoundError(f"SLSI gps.cfg not found: {DEFAULT_SLSI_GPS_CFG}")
+    gnssd_bin = bio.verify_trusted_path(DEFAULT_SLSI_GNSSD, expect_dir=False)
+    stock_gps_cfg = bio.verify_trusted_path(DEFAULT_SLSI_GPS_CFG, expect_dir=False)
     if not loaded:
         raise RuntimeError("gnssif/gnss_spi failed to expose /dev/gnss_ipc")
+    lib_dir = pathlib.Path(args.lib_dir)
+    shim_dir = bio.verify_trusted_path(lib_dir / "shim", expect_dir=True)
+    missing_shims = [name for name, ok in _slsi_shims_status(lib_dir).items() if not ok]
+    if missing_shims:
+        raise FileNotFoundError(
+            f"SLSI GNSS shims missing in {shim_dir}: {', '.join(missing_shims)} "
+            "(build with tools/gnss/build.sh)"
+        )
+    for name in SLSI_REQUIRED_SHIMS:
+        bio.verify_trusted_path(shim_dir / name, expect_dir=False)
     run_dir = bio.verify_trusted_path(run_dir, expect_dir=True, allow_missing_leaf=True)
     run_dir.mkdir(mode=0o755, parents=False, exist_ok=True)
-    if pid_file.is_file():
-        try:
-            old_pid = int(pid_file.read_text(encoding="utf-8").strip())
-            os.kill(old_pid, 0)
-            out = {"backend": "slsi-gnssif", "started": True, "already_running": True, "pid": old_pid}
-            print(json.dumps(out, indent=2) if args.json else f"SLSI gnssd already running (pid={old_pid})")
-            return 0
-        except (ValueError, OSError):
-            pid_file.unlink(missing_ok=True)
+    with _slsi_lifecycle_lock(run_dir):
+        if pid_file.is_file():
+            try:
+                old_pid, old_st = _read_gnssd_pid_record(pid_file)
+                if old_pid is not None and _is_expected_gnssd_proc(
+                    old_pid, expected_starttime=old_st, gnssd_bin=DEFAULT_SLSI_GNSSD
+                ):
+                    out = {
+                        "backend": "slsi-gnssif",
+                        "started": True,
+                        "already_running": True,
+                        "pid": old_pid,
+                        "chip_info": _read_gnssd_chip_info(old_pid),
+                        "modem_state": read_cpif_modem_state(),
+                    }
+                    print(json.dumps(out, indent=2) if args.json else f"SLSI gnssd already running (pid={old_pid})")
+                    return 0
+                pid_file.unlink(missing_ok=True)
+            except (ValueError, OSError, json.JSONDecodeError):
+                pid_file.unlink(missing_ok=True)
 
-    paths = bio.setup_runtime(pathlib.Path(args.runtime_dir), force=False)
-    env = dict(os.environ)
-    env["LD_LIBRARY_PATH"] = bio.build_ld_library_path(pathlib.Path(args.runtime_dir), paths=paths)
-    proc = subprocess.Popen(
-        [str(paths["linker"]), str(DEFAULT_SLSI_GNSSD)],
-        env=env,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        start_new_session=True,
-    )
-    time.sleep(0.5)
-    if proc.poll() is not None:
-        raise RuntimeError(
-            f"/vendor/bin/hw/gnssd exited immediately with code {proc.returncode} "
-            "(SLSI gnssd typically requires Android property/vendor Binder services)"
+        rt_dir = pathlib.Path(args.runtime_dir)
+        bio.setup_runtime(rt_dir, force=False)
+        rt_paths = bio.runtime_paths(rt_dir)
+        patched_cfg_path = run_dir / "gnssd-gps.cfg"
+        orig_cfg = stock_gps_cfg.read_text(encoding="utf-8", errors="replace")
+        patched_cfg_path.write_text(
+            patch_slsi_gps_cfg(
+                orig_cfg,
+                {
+                    "debug_console": "0",
+                    "debug_enable": "0",
+                    "use_cp_monitor": "0",
+                    "wait_cp_boot_complete": "0",
+                    "wait_cp_boot_delay_cnt": "0",
+                    "GlueLayer_IsUseCustomGnssLib": "0",
+                },
+            ),
+            encoding="utf-8",
         )
-    pid_file.write_text(f"{proc.pid}\n", encoding="utf-8")
-    out = {"backend": "slsi-gnssif", "started": True, "pid": proc.pid, "gnssd": str(DEFAULT_SLSI_GNSSD)}
-    print(json.dumps(out, indent=2) if args.json else f"Started SLSI gnssd (pid={proc.pid})")
-    return 0
+        os.chmod(patched_cfg_path, 0o644)
+
+        ld_path = bio.build_ld_library_path(
+            rt_dir,
+            extra_prepend=[str(shim_dir)],
+            paths=rt_paths,
+        )
+        cmd = _build_slsi_gnssd_command(
+            linker=pathlib.Path(rt_paths["linker"]),
+            gnssd_bin=gnssd_bin,
+            patched_cfg=patched_cfg_path,
+            ld_library_path=ld_path,
+            stock_cfg=stock_gps_cfg,
+        )
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        socket_ready = False
+        try:
+            sock = _connect_slsi_socket(
+                DEFAULT_SLSI_SOCKET_NAME,
+                timeout_s=3.0,
+                expected_pid=proc.pid,
+                expected_uid=0 if (hasattr(os, "geteuid") and os.geteuid() == 0) else None,
+            )
+            sock.close()
+            socket_ready = True
+        except TimeoutError:
+            socket_ready = False
+        if proc.poll() is not None:
+            patched_cfg_path.unlink(missing_ok=True)
+            raise RuntimeError(
+                f"/vendor/bin/hw/gnssd exited immediately with code {proc.returncode}"
+            )
+        ident = _read_proc_identity(proc.pid)
+        _write_gnssd_pid_record(pid_file, proc.pid, ident["starttime"] if ident else None)
+        chip_info = _read_gnssd_chip_info(proc.pid)
+        modem_state = read_cpif_modem_state()
+        out = {
+            "backend": "slsi-gnssif",
+            "started": True,
+            "pid": proc.pid,
+            "gnssd": str(DEFAULT_SLSI_GNSSD),
+            "socket": f"@{DEFAULT_SLSI_SOCKET_NAME}",
+            "socket_ready": socket_ready,
+            "binder_free": True,
+            "chip_info": chip_info,
+            "modem_state": modem_state,
+        }
+        if args.json:
+            print(json.dumps(out, indent=2))
+        else:
+            info_line = (chip_info or "").splitlines()[0] if chip_info else "unknown"
+            print(
+                f"Started SLSI gnssd (pid={proc.pid}, socket=@{DEFAULT_SLSI_SOCKET_NAME} "
+                f"{'ready' if socket_ready else 'pending'}, chip={info_line}, "
+                f"modem_state={modem_state or 'unknown'})"
+            )
+        return 0
 
 
 def cmd_stop(args: argparse.Namespace) -> int:
     backend = _resolve_backend(args)
-    run_dir = pathlib.Path(getattr(args, "run_dir", str(DEFAULT_GNSS_RUN_DIR)))
+    bio = _load_bionic_helper()
+    run_dir = bio.verify_trusted_path(
+        pathlib.Path(getattr(args, "run_dir", str(DEFAULT_GNSS_RUN_DIR))),
+        expect_dir=True,
+        allow_missing_leaf=True,
+    )
     pid_file = run_dir / "gnssd.pid"
+    cfg_file = run_dir / "gnssd-gps.cfg"
     stopped = False
+    stale_ignored = False
     pid: int | None = None
-    if pid_file.is_file():
-        try:
-            pid = int(pid_file.read_text(encoding="utf-8").strip())
-            os.kill(pid, signal.SIGTERM)
-            stopped = True
-        except (ValueError, ProcessLookupError):
-            pass
-        finally:
-            pid_file.unlink(missing_ok=True)
+    if run_dir.is_dir():
+        with _slsi_lifecycle_lock(run_dir):
+            if pid_file.is_file():
+                try:
+                    pid, recorded_st = _read_gnssd_pid_record(pid_file)
+                    if pid is not None:
+                        if _terminate_verified_gnssd(
+                            pid,
+                            expected_starttime=recorded_st,
+                            gnssd_bin=DEFAULT_SLSI_GNSSD,
+                            timeout_s=2.0,
+                        ):
+                            stopped = True
+                        else:
+                            stale_ignored = True
+                except (ValueError, ProcessLookupError, PermissionError, OSError, json.JSONDecodeError):
+                    pass
+                finally:
+                    pid_file.unlink(missing_ok=True)
+            cfg_file.unlink(missing_ok=True)
     res = {
         "backend": backend,
         "stopped": stopped,
+        "stale_pid_ignored": stale_ignored,
         "pid": pid,
         "status": "stopped" if stopped else "idle",
     }
@@ -1007,9 +1788,24 @@ def cmd_stop(args: argparse.Namespace) -> int:
     else:
         if stopped:
             print(f"Stopped managed GNSS daemon (backend={backend}, pid={pid})")
+        elif stale_ignored:
+            print(f"Cleared stale GNSS PID record (pid={pid} did not match managed gnssd)")
         else:
             print(f"No managed GNSS daemon running (backend={backend})")
     return 0
+
+
+def _can_run_slsi_stream(args: argparse.Namespace) -> bool:
+    """Return True only when SLSI hardware, gnssd, shims, and CPIF modem are ONLINE."""
+    if not discover_gnss_devices(DEFAULT_DEV_DIR):
+        return False
+    if not DEFAULT_SLSI_GNSSD.is_file() or not DEFAULT_SLSI_GPS_CFG.is_file():
+        return False
+    lib_dir = pathlib.Path(args.lib_dir)
+    if not all(_slsi_shims_status(lib_dir).values()):
+        return False
+    modem_state = read_cpif_modem_state(DEFAULT_SLSI_CPIF_MODEM_STATE)
+    return modem_state is not None and modem_state.upper() == "ONLINE"
 
 
 def _handle_non_bcm_stream_command(args: argparse.Namespace, command: str) -> int | None:
@@ -1017,6 +1813,8 @@ def _handle_non_bcm_stream_command(args: argparse.Namespace, command: str) -> in
     if backend == "bcm47765":
         return None
     if backend == "slsi-gnssif":
+        if _can_run_slsi_stream(args):
+            return None
         report = _slsi_gnssd_architecture_report(command)
         if args.json:
             print(json.dumps(report, indent=2))
@@ -1031,14 +1829,24 @@ def _handle_non_bcm_stream_command(args: argparse.Namespace, command: str) -> in
     return 1
 
 
+def _open_gnss_session(args: argparse.Namespace) -> contextlib.AbstractContextManager[Any]:
+    backend = _resolve_backend(args)
+    if backend == "slsi-gnssif":
+        return SLSIGNSSSession(
+            runtime_dir=pathlib.Path(args.runtime_dir),
+            lib_dir=pathlib.Path(args.lib_dir),
+        )
+    return GNSSSession(
+        runtime_dir=pathlib.Path(args.runtime_dir),
+        lib_dir=pathlib.Path(args.lib_dir),
+    )
+
+
 def cmd_nmea(args: argparse.Namespace) -> int:
     early = _handle_non_bcm_stream_command(args, "nmea")
     if early is not None:
         return early
-    with GNSSSession(
-        runtime_dir=pathlib.Path(args.runtime_dir),
-        lib_dir=pathlib.Path(args.lib_dir),
-    ) as sess:
+    with _open_gnss_session(args) as sess:
         count = 0
         for line in sess.iter_lines(duration_s=args.duration):
             count += 1
@@ -1060,7 +1868,9 @@ def cmd_fix(args: argparse.Namespace) -> int:
     early = _handle_non_bcm_stream_command(args, "fix")
     if early is not None:
         return early
+    backend = _resolve_backend(args)
     state: dict[str, Any] = {
+        "backend": backend,
         "fix_acquired": False,
         "chip_info": None,
         "lat": None,
@@ -1074,10 +1884,7 @@ def cmd_fix(args: argparse.Namespace) -> int:
         "sio": None,
         "sentences_read": 0,
     }
-    with GNSSSession(
-        runtime_dir=pathlib.Path(args.runtime_dir),
-        lib_dir=pathlib.Path(args.lib_dir),
-    ) as sess:
+    with _open_gnss_session(args) as sess:
         for line in sess.iter_lines(duration_s=args.timeout):
             state["sentences_read"] += 1
             parsed = parse_nmea_sentence(line)
@@ -1100,15 +1907,19 @@ def cmd_fix(args: argparse.Namespace) -> int:
                 state["power"] = parsed["power"]
             elif kind == "pglor_sio":
                 state["sio"] = parsed["sio"]
+        if getattr(sess, "chip_info", None):
+            state["chip_info"] = sess.chip_info
 
-    chip_info_file = DEFAULT_GPS_DATA_DIR / "chip.info"
-    if chip_info_file.is_file():
-        state["chip_info"] = chip_info_file.read_text(encoding="utf-8", errors="replace").strip()
+    if not state["chip_info"]:
+        chip_info_file = DEFAULT_GPS_DATA_DIR / "chip.info"
+        if chip_info_file.is_file():
+            state["chip_info"] = chip_info_file.read_text(encoding="utf-8", errors="replace").strip()
 
     if args.json:
         print(json.dumps(state, indent=2))
     else:
-        print(f"BCM47765 GNSS ({state['chip_info'] or 'BCM47765'}): {'FIX ACQUIRED' if state['fix_acquired'] else 'SEARCHING (no sky fix)'}")
+        label = "SLSI GNSS" if backend == "slsi-gnssif" else "BCM47765 GNSS"
+        print(f"{label} ({state['chip_info'] or label}): {'FIX ACQUIRED' if state['fix_acquired'] else 'SEARCHING (no sky fix)'}")
         if state["fix_acquired"]:
             print(f"  Position:   {state['lat']}, {state['lon']} (alt={state['altitude_m']} m, sats={state['satellites']}, HDOP={state['hdop']})")
         else:

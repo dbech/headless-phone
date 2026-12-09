@@ -1603,6 +1603,7 @@ def decide_slot_policy(
     other_slot_name = ("b" if active_slot == "a" else "a") if is_ab else None
     backend = bootctrl_cfg.get("BOOTCTRL_BACKEND", "none")
     allow_bl = bootctrl_cfg.get("BOOTCTRL_ALLOW_BOOTLOADERS", "")
+    slot_switch_ok = bootctrl.slot_switch_allowed(bootctrl_cfg.get("BOOTCTRL_ALLOW_SLOT_SWITCH", "1"))
 
     pending_slot = _pending_ab_slot_switch(active_slot, bootctrl_state)
     bc_unresolved_err = _bootctrl_unresolved_error(bootctrl_cfg, bootctrl_state)
@@ -1625,6 +1626,7 @@ def decide_slot_policy(
         "pending_slot_switch": pending_slot,
         "bootctrl_unresolved": bc_unresolved_err is not None,
         "backend_enabled": backend_enabled,
+        "slot_switch_allowed": slot_switch_ok,
         "bootloader_allowed": bl_ok,
         "current_successful": current_successful,
         "inactive_is_headless": inactive_is_headless,
@@ -1681,6 +1683,8 @@ def decide_slot_policy(
     if not backend_enabled:
         bc_err = bootctrl_state.get("error") or f"BOOTCTRL_BACKEND={backend}"
         auto_blockers.append(f"bootctrl unavailable ({bc_err})")
+    if not slot_switch_ok:
+        auto_blockers.append("A/B slot switching disabled in bootctrl.conf (BOOTCTRL_ALLOW_SLOT_SWITCH=0; mark-boot-ok only)")
     if not bl_ok:
         auto_blockers.append(f"bootloader not allowlisted ({bl_reason})")
     if is_ab and not current_successful:
@@ -1731,6 +1735,8 @@ def decide_slot_policy(
     if not backend_enabled:
         bc_err = bootctrl_state.get("error") or f"BOOTCTRL_BACKEND={backend}"
         hard_errors.append(f"cannot use inactive-ab when bootctrl is disabled/invalid ({bc_err})")
+    if not slot_switch_ok:
+        hard_errors.append("cannot use inactive-ab when BOOTCTRL_ALLOW_SLOT_SWITCH=0 (mark-boot-ok only)")
     if not bl_ok:
         hard_errors.append(f"cannot use inactive-ab without allowlisted bootloader ({bl_reason})")
     if is_ab and not vb_avb_disabled:
@@ -4785,6 +4791,7 @@ def _apply_boot_inactive_ab(
             backend=bc_cfg["BOOTCTRL_BACKEND"],
             boot_device=bc_cfg["BOOT_DEVICE"],
             allow_bootloaders=bc_cfg["BOOTCTRL_ALLOW_BOOTLOADERS"],
+            allow_slot_switch=bc_cfg.get("BOOTCTRL_ALLOW_SLOT_SWITCH", "1"),
             bootloader=bootloader,
             current_slot=active_slot,
             allow_unconfirmed_current=allow_unconfirmed_current_slot,
@@ -5392,6 +5399,7 @@ def cmd_apply(
                             backend=bc_cfg["BOOTCTRL_BACKEND"],
                             boot_device=bc_cfg["BOOT_DEVICE"],
                             allow_bootloaders=bc_cfg["BOOTCTRL_ALLOW_BOOTLOADERS"],
+                            allow_slot_switch=bc_cfg.get("BOOTCTRL_ALLOW_SLOT_SWITCH", "1"),
                             bootloader=bootloader,
                             current_slot=active_slot,
                             allow_unconfirmed_current=args.allow_unconfirmed_current_slot,
@@ -5755,6 +5763,7 @@ def cmd_rollback(ctx: UpdateContext, args: argparse.Namespace) -> int:
                     backend=bc_cfg["BOOTCTRL_BACKEND"],
                     boot_device=boot_device,
                     allow_bootloaders=bc_cfg["BOOTCTRL_ALLOW_BOOTLOADERS"],
+                    allow_slot_switch=bc_cfg.get("BOOTCTRL_ALLOW_SLOT_SWITCH", "1"),
                     bootloader=bootloader,
                     current_slot=active_slot,
                     allow_unconfirmed_current=True,
@@ -5829,6 +5838,7 @@ def cmd_rollback(ctx: UpdateContext, args: argparse.Namespace) -> int:
                         backend=bc_cfg["BOOTCTRL_BACKEND"],
                         boot_device=boot_device,
                         allow_bootloaders=bc_cfg["BOOTCTRL_ALLOW_BOOTLOADERS"],
+                        allow_slot_switch=bc_cfg.get("BOOTCTRL_ALLOW_SLOT_SWITCH", "1"),
                         bootloader=bootloader,
                         current_slot=active_slot,
                         allow_unconfirmed_current=True,

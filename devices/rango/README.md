@@ -87,7 +87,7 @@ rootfs/build.sh rango
 
 > **WARNING — Shared `userdata` partition:** Flashing `--userdata` wipes the phone's shared `userdata` partition (used by Android across both A/B slots). Keeping stock GrapheneOS/Android boot partitions untouched on the opposite slot preserves a fastboot-switchable fallback kernel/OS, but returning to stock Android after writing Debian to `userdata` requires wiping/restoring `userdata` with a factory image.
 
-Boot into fastboot mode (hold **Volume Down** while rebooting), check `fastboot getvar current-slot`, and flash the **opposite (inactive) slot** (or use the Chromium WebUSB installer under [`web/`](../../web/) with **Show experimental devices** enabled):
+Boot into fastboot mode (hold **Volume Down** while rebooting), check `fastboot getvar current-slot`, and flash the **opposite (inactive) slot** (or use the Chromium WebUSB installer under [`web/`](../../web/)):
 
 ```bash
 # Generate unsigned AVB0 verification-disabled vbmeta.img (4096 bytes, flags=3)
@@ -127,23 +127,24 @@ python3 tools/flash.py \
   --reboot
 ```
 
-## A/B Boot Control (`BOOTCTRL_BACKEND="none"`) & `slot-retry-count`
+## A/B Boot Control (`BOOTCTRL_BACKEND="devinfo"`, `BOOTCTRL_ALLOW_SLOT_SWITCH="0"`)
 
-`devices/rango/device.env` intentionally keeps `BOOTCTRL_BACKEND="none"` and `BOOTCTRL_ALLOW_BOOTLOADERS=""` as a safe default until `deepspace`'s 8 KiB `devinfo` v3.19 `ab_slot_data` bit layout and one-way anti-rollback counter writes are verified on real hardware:
+`devices/rango/device.env` enables `BOOTCTRL_BACKEND="devinfo"` gated by `BOOTCTRL_ALLOW_BOOTLOADERS="deepspace-17.4-16433848"` with `BOOTCTRL_ALLOW_SLOT_SWITCH="0"`, verified by disassembling `/vendor/bin/hw/android.hardware.boot-service.default-pixel` and live-testing `mark-boot-ok` on `rango`:
 
-- Running `fastboot --set-active=<slot>` (performed by `tools/flash.py` and `tools/update-firmware.py`) resets `slot-successful:<slot>` to `no` and sets `slot-retry-count:<slot>` to ABL's retry budget.
-- While `BOOTCTRL_BACKEND="none"`, Linux does not automatically flip `slot-successful` back to `yes`, so **each cold boot decrements `slot-retry-count`**. If the counter reaches `0`, ABL automatically falls back to the opposite A/B slot.
-- To replenish `slot-retry-count` without re-flashing, enter fastboot and run `fastboot --set-active=<slot>` (or inspect state anytime with `fastboot getvar all`).
+- Tensor G5 `devinfo` (`/dev/disk/by-partlabel/devinfo`, 8 KiB, v3.19) uses the exact same 128-byte header (`0x00..0x7F`, slot A at `0x30`, slot B at `0x34`, zero header CRC) and writes only `0x00..0x7F`, leaving trailing `DIFR`/`DIUS` TLV records (`0x80..0x1FFF`) byte-for-byte untouched.
+- Once SSH and network come up after boot, `mark-boot-ok.service` sets `DEVINFO_FLAG_SUCCESSFUL` (`0x02`) on the active slot so cold boots stop decrementing `slot-retry-count`.
+- Cross-slot OTA slot switching (`set_active_slot`) stays explicitly disabled (`BOOTCTRL_ALLOW_SLOT_SWITCH="0"`, keeping `os-upgrade` on `same-slot`) until Tensor G5 UFS boot LUN switching and cold-boot slot rollback are verified live on hardware. Keep both A/B slots on the pinned QPR2 bootloader (`deepspace-17.4-16433848`).
 
-## Live-Verified `hw-status` Summary (`25/28` Ready on Dec 2026 QPR2)
+## Live-Verified `hw-status` Summary (`25/26` Onboard Subsystems Ready on Dec 2026 QPR2)
 
 Verified live on `rango` (`MP1.0`, `rango-install-2026120600` / `deepspace-17.4-16433848`, Linux `6.18.66 LTS`, Debian 13 + Docker 29.10.1):
 
 | Status | Subsystems | Key Verified Details |
 |---|---|---|
-| **`[ OK ]` (25 / 28)** | `kvm`, `hwrng`, `watchdog`, `odpm_power`, `battery_bms`, `wireless_power`, `usb_typec`, `wifi`, `bluetooth`, `nfc`, `uwb`, `gnss`, `powervr_gpu`, `edge_tpu`, `gxp_dsp`, `vpu_codec`, `cameras`, `rear_torch`, `laser_tof`, `audio`, `haptics`, `aoc_sensors`, `hinge_hall`, `buttons`, `zufs_storage` | **PowerVR DXT-48-1536 GPU** (`/dev/dri/renderD128`, OpenCL 3.0, driver `26.1@6967606`, 6 CUs @ 1094 MHz, 15.5 GB global mem, **831.36 FP32 GFLOPS / 12.57 GB/s SAXPY**, 0 verify errors); **AoC ALSA audio** (`google,aoc-snd-card` `card=0`, dual CS35L43 speakers + AoC built-in mics, `audio-ctl loopback-test` **1071.39× SNR** at 880 Hz); **AoC Context Hub** (`/sys/bus/aoc/devices/com.google.usf`, `driver=aoc_chan`, `/dev/acd-com.google.usf`); dual OLED KMS off (`display-off@card1`); 32-rail `cpm:ODPM`; 55–70% `charge-limit`; dual-battery `brownout-guard`; Qi2 RX (`google_wlc`); Wi-Fi 7 (`bcmdhd4390`); BT UART (`/dev/ttyS2`); NFC (`st21nfc`); UWB UCI (`u100`); GNSS (`gnssif`); Edge TPU (`buenos` prod fw `1.1 vii=3 kci=3 cl=925724637`); GXP Aurora (`gxp_ganymede`); WAVE VPU (`/dev/vpu`); 29 `/dev/lwis-*` Dublin ISP nodes; LM3644TT torch; LWIS ToF; CS40L26 `EV_FF` haptics; `hall_sensor` `SW_LID` + `HandleLidSwitch=ignore`; `gpio_keys`; `/dev/kvm`; dual `google_wdt`; `host-managed` ZUFS `/dev/sde` |
-| **`[ -- ]` (3 / 28)** | `ethernet`, `bigo_codec`, `jpeg_codec` | `ethernet` reports ready whenever a USB-C Ethernet NIC/dock is attached; `bigo_codec` (Google BigOcean AV1) and `jpeg_codec` (Chips&Media JPU) are not yet loaded in default `VENDOR_MODULES` |
+| **`[ OK ]` (25 / 26)** | `kvm`, `hwrng`, `watchdog`, `odpm_power`, `battery_bms`, `wireless_power`, `usb_typec`, `wifi`, `bluetooth`, `nfc`, `uwb`, `gnss`, `powervr_gpu`, `edge_tpu`, `gxp_dsp`, `vpu_codec`, `cameras`, `rear_torch`, `laser_tof`, `audio`, `haptics`, `aoc_sensors`, `hinge_hall`, `buttons`, `zufs_storage` | **Buenos Edge TPU** (`/dev/edgetpu-soc`, prod fw `1.1 vii=3 kci=3`, **`tpu-ctl`** MobileDet COCO `0.97 s` compile / **411.2 FPS** `power_state=7` / **280.8 FPS** persistent `serve` with auto-suspend; **`lm-ctl`** LiteRT-LM **Gemma 3 1B-IT** INT8 AOT on NPU at **209.8 tok/s prefill / 10.7 tok/s decode**, `449 mW` TPU rail, 0 crashes); **PowerVR DXT-48-1536 GPU** (`/dev/dri/renderD128`, OpenCL 3.0, driver `26.1@6967606`, 6 CUs @ 1094 MHz, 15.5 GB global mem, **831.36 FP32 GFLOPS / 12.57 GB/s SAXPY**, 0 verify errors); **GXP Aurora DSP** (`gxp-ctl`, 3 DSP cores, `GxpCapi 1.74`, MCU fw `cl=962493364`, live DVFS probe up to `230.4 MHz` -> `suspended`); **Chips&Media WAVE6 VPU** (`/dev/vpu`, `mfc-encode` / `mfc-decode` H.264/HEVC/AV1 encode & H.264/HEVC/VP9/AV1 decode, **58.3 FPS** 1080p H.264 decode / **77.3 FPS** 720p Frigate H.264 streaming / **75.4 FPS** 720p AV1 encode); **5 Dublin ISP cameras** (`camera-ctl`, rear wide `0.2` / ultrawide `0.3` / 5× tele `0.4` + outer `1.5` / inner `1.6` front, single + 2-cam concurrent `stream-multi`, night mode, manual focus); **58 AoC Context Hub sensors** (`sensors-ctl`: dual IMUs, magnetometers, barometer `1005.9 hPa`, ALS/prox, hinge angle, Hall sensors); **AoC ALSA audio** (`google,aoc-snd-card` `card=0`, dual CS35L43 speakers + AoC built-in mics, `audio-ctl loopback-test` **1071.39× SNR** at 880 Hz); dual OLED KMS off (`display-off@card1`); 32-rail `cpm:ODPM`; 55–70% `charge-limit`; dual-battery `brownout-guard`; Qi2 RX (`google_wlc`); Wi-Fi 7 (`bcmdhd4390`); BT UART (`/dev/ttyS2`); NFC (`st21nfc`); UWB UCI (`u100`); Binder-free SLSI GNSS (`gnss-ctl`, `gnssd` `S.LSI,K042`); LM3644TT torch; **direct 8×8 / 4×4 multi-zone ST VL53L8CX/CH laser ToF millimeter ranging** (`tof-range read`/`stream` over `/dev/lwis-tof-tarasque`, runtime RO APEX firmware); CS40L26 `EV_FF` haptics; `hall_sensor` `SW_LID` + `HandleLidSwitch=ignore`; `gpio_keys`; `/dev/kvm`; dual `google_wdt`; `host-managed` ZUFS `/dev/sde` |
+| **`[ -- ]` (1 / 26)** | `ethernet` | Optional wired USB-C Ethernet NIC/dock — reports `[ OK ]` (`26/26`) whenever attached |
 
-**Ongoing runtime notes:**
-- `sensors-ctl status` and `sensors-ctl hinge` ship out-of-the-box; AoC USF IMU/barometer/ALS sampling (`list`/`read`/`stream`) also requires building `headless-sensors-worker` (`BUILD_SENSORS_RUNTIME=1` in `rootfs/build.sh`).
-- Chips&Media WAVE VPU uses Tensor G5's custom `/dev/vpu` ioctl driver rather than Exynos V4L2 M2M; full Dublin camera ISP & Buenos TPU on-device compiler runtime verification is ongoing.
+**Hardware notes:**
+- Tensor G5 (`lga`) has **no** separate BigOcean AV1 or Chips&Media JPU hardware block; Chips&Media WAVE6 (`/dev/vpu`) handles all hardware video encode & decode (`H.264`, `HEVC`, `VP9`, `AV1`).
+- SLSI GNSS (`gnss-ctl`) runs `/vendor/bin/hw/gnssd` Binder-free over `@GNSSND`; because Kepler K042 is hosted inside the Exynos 5400 (`cpif`) cellular modem and `headless-phone` keeps the cellular modem offline by default (never touching `modem`/`efs`), `gnss-ctl nmea`/`fix` report `modem_state=OFFLINE` cleanly unless the modem is explicitly brought online.
+- For on-device LLM inference on the Buenos Edge TPU, run `sudo lm-ctl setup` (fetches SHA-256-verified open-source Apache-2.0 LiteRT-LM runtime libs), `sudo lm-ctl pull gemma3-1b`, and `sudo lm-ctl bench /var/lib/headless-lm/models/Gemma3-1B-IT_int8_aot_ekv4096_G5.litertlm`.

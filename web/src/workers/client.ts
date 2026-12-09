@@ -117,7 +117,7 @@ export class ImagePipelineClient {
       maxLogicalBytes: number;
       maxDownloadSize: number;
       seedFiles?: NoCloudSeedFiles;
-      requireFrigateCaps?: { internalCamera: boolean; pinnedRef?: string };
+      requireFrigateCaps?: { internalCamera: boolean; pinnedRef?: string; deviceSoc?: string };
     },
     onProgress?: (ev: WorkerProgressEvent) => void
   ): Promise<UserdataPrepareResult> {

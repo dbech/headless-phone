@@ -891,8 +891,8 @@ describe("Device catalog sync & multi-product matching (pdx223 / XQ-CT72)", () =
     expect(raven.avbHashFooter).toBe(false);
     expect(raven.supportsFrigate).toBe(true);
 
-    // Ordering keeps raven first, then verified devices (pdx223), then experimental (oriole, rango)
-    expect(DEVICE_CATALOG.devices.map((d) => d.codename)).toEqual(["raven", "pdx223", "oriole", "rango"]);
+    // Ordering keeps raven first, then verified devices (pdx223, rango), then experimental (oriole)
+    expect(DEVICE_CATALOG.devices.map((d) => d.codename)).toEqual(["raven", "pdx223", "rango", "oriole"]);
   });
 
   it("parses FASTBOOT_PRODUCTS with codename fallback, exact-case dedup, and strict token validation", () => {
@@ -2181,7 +2181,7 @@ describe("5-partition Header v4 (rango) & dynamic partition support", () => {
       "slot-successful:b": "yes",
       "slot-unbootable:b": "no",
       "slot-retry-count:b": "7",
-      "version-bootloader": "rango-1.0-test",
+      "version-bootloader": "deepspace-17.4-16433848",
       "version-baseband": "g5400",
       serialno: "00000000A1B2C3",
       "max-download-size": "0x10000000",
@@ -2207,7 +2207,7 @@ describe("5-partition Header v4 (rango) & dynamic partition support", () => {
     await client.disconnect();
 
     expect(report.blockingErrors).toEqual([]);
-    expect(report.bootloaderAllowlistStatus).toBe("unverified_device");
+    expect(report.bootloaderAllowlistStatus).toBe("matched");
     expect(report.recommendedSlot).toBe("b");
     expect(report.predictedFallbackHostname).toBe("rango-a1b2c3");
     expect(rangoQueries).toContain("partition-size:init_boot_a");
@@ -2510,16 +2510,16 @@ describe("5-partition Header v4 (rango) & dynamic partition support", () => {
       noVb: DeviceProfile;
     };
 
-    expect(parsed.rangoMeta.verificationStatus).toBe("experimental");
-    expect(parsed.rangoMeta.statusLabel).toBe("Experimental (verified live boot)");
-    expect(parsed.rangoMeta.cameras).toEqual([]);
+    expect(parsed.rangoMeta.verificationStatus).toBe("verified");
+    expect(parsed.rangoMeta.statusLabel).toBe("Verified live");
+    expect(parsed.rangoMeta.cameras.length).toBeGreaterThanOrEqual(8);
 
     expect(parsed.rango.hasInitBoot).toBe(true);
     expect(parsed.rango.hasVendorBoot).toBe(true);
     expect(parsed.rango.hasVendorKernelBoot).toBe(true);
     expect(parsed.rango.hasDtbo).toBe(true);
     expect(parsed.rango.partitionLimits.vendor_kernel_boot).toBe(134217728);
-    expect(parsed.rango.cameras).toEqual([]);
+    expect(parsed.rango.cameras.length).toBeGreaterThanOrEqual(8);
 
     expect(parsed.fallbackLimits.hasVendorBoot).toBe(true);
     expect(parsed.fallbackLimits.hasVendorKernelBoot).toBe(true);

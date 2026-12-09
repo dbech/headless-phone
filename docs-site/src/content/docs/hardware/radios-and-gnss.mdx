@@ -14,7 +14,7 @@ In addition to Wi-Fi 6 (`bcmdhd4389` on Pixel 6 Pro `raven`) and Wi-Fi 7 (`bcmdh
 Auto-detects the onboard GNSS hardware across GS101 and Tensor G5:
 
 - **Pixel 6 / 6 Pro (`bcm47765`):** Drives the Broadcom **BCM47765** dual-frequency **L1+L5** receiver (GPS, GLONASS, Galileo, BeiDou, QZSS, NavIC) over `/dev/ttyBCM` and `/dev/bbd_control`, with hardware 1PPS exposed via `/sys/devices/platform/bbd_pps/pps_assert`. Uses the shared `/run/headless-bionic` runtime + Binder-free C shims to run stock `/vendor/bin/hw/lhd` and `gpsd` with an auto-generated standalone `/run/headless-gnss/gps.xml` (SUPL/LTO disabled for offline operation) serialized by `/run/headless-gnss/.hw.lock`.
-- **Pixel 10 Pro Fold (`slsi-gnssif`, verified live):** Loads Samsung SLSI GNSS over SPI (`gnssif` + `gnss_spi`), exposing `/dev/gnss_ipc` and the 155-key `/vendor/etc/gnss/gps.cfg` configuration (detected and audited by `gnss-ctl status`).
+- **Pixel 10 Pro Fold (`slsi-gnssif`, verified live):** Loads Samsung SLSI GNSS over SPI (`gnssif` + `gnss_spi`), exposing `/dev/gnss_ipc`, `/dev/gnss_boot`, `/dev/gnss_dump`, and `/vendor/etc/gnss/gps.cfg` (`gnss_device_type=K042`, `/vendor/firmware/kepler.bin`). `gnss-ctl start --exec-gnssd` launches `/vendor/bin/hw/gnssd` completely Binder-free (`libcustomgnss.so`/`libsitril-gps.so` shims) over `@GNSSND` (BETP+CRC32). Because Kepler K042 is hosted inside the Exynos 5400 (`cpif`) cellular modem and `headless-phone` keeps the cellular modem offline by default (never invoking `cbd` or touching `modem`/`efs`), `nmea`/`fix` report `modem_state=OFFLINE` cleanly and stream live NMEA whenever `cpif/modem_state == ONLINE`.
 
 ```bash
 # Check BCM47765 nodes, firmware, shims, chip.info, and 1PPS readiness (unprivileged)

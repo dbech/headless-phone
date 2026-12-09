@@ -252,6 +252,31 @@ describe("WASM zstd-stream.wasm & ext4-seed.wasm real-world integration", () => 
       expect(capsAfter.cliLayout).toBe("descriptive");
       expect(capsAfter.supportsFrigateExternalOnly).toBe(true);
       expect(capsAfter.supportsFrigateInternalCamera).toBe(true);
+      expect(capsAfter.hasWave6VpuWorker).toBe(false);
+      expect(capsAfter.supportsRangoFrigateInternalCamera).toBe(false);
+
+      // 5a. Adding /usr/local/lib/headless-vpu/headless-vpu-worker unlocks Tensor G5 (rango) internal-camera preflight
+      fs.mkdirSync(path.join(treeDir, "usr", "local", "lib", "headless-vpu"), { recursive: true });
+      fs.writeFileSync(path.join(treeDir, "usr", "local", "lib", "headless-vpu", "headless-vpu-worker"), "elf");
+      const rangoImg = path.join(tmpDir, "rootfs-rango.ext4");
+      fs.writeFileSync(rangoImg, "");
+      fs.truncateSync(rangoImg, 16 * 1024 * 1024);
+      const mkfsRango = runLinuxTool("mkfs.ext4", [
+        "-q",
+        "-F",
+        "-b",
+        "4096",
+        "-d",
+        toToolPath(treeDir),
+        toToolPath(rangoImg),
+      ]);
+      expect(mkfsRango.status).toBe(0);
+      const rangoBytes = fs.readFileSync(rangoImg);
+      const rangoStore = ingestRawExt4Chunks(rangoBytes.byteLength, new MemoryBackingStore(), [rangoBytes]);
+      const capsRango = ext4.probeCapabilities(rangoStore);
+      expect(capsRango.hasWave6VpuWorker).toBe(true);
+      expect(capsRango.supportsRangoFrigateInternalCamera).toBe(true);
+      rangoStore.close();
 
       // 5b. Capability probe also recognizes legacy v0.2.0 rootfs CLI names and reports cliLayout="legacy"
       const legacyTree = path.join(tmpDir, "legacy-tree");

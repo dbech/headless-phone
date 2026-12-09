@@ -1,22 +1,23 @@
 #!/usr/bin/env python3
-"""Zero-copy DMA-BUF hardware video decoder CLI for Linux V4L2 M2M decoders.
+"""Zero-copy DMA-BUF hardware video decoder CLI for Linux V4L2 M2M & WAVE6 VPU decoders.
 
-Primary target: Samsung Exynos MFC (`/dev/video6`, Pixel 6 / 6 Pro GS101), with
-dynamic V4L2 M2M discovery (scanning `/sys/class/video4linux/video*`, skipping
-`-secure` DRM nodes, and supporting standard `NV12`/`NM12` + `VIDIOC_DECODER_CMD`
-for non-Exynos V4L2 M2M decoders such as Qualcomm Venus or mainline drivers).
-
-On Tensor G5 (Pixel 10 Pro Fold / `rango`), detects custom ioctl char drivers
-(Chips&Media WAVE VPU `/sys/class/vpu_codec`, Google BigOcean AV1
-`/sys/class/video_codec`, and Chips&Media JPU `/sys/class/jpu_codec`) for `--info`
-and clear diagnostics when no V4L2 M2M node exists.
+Backends (auto-detected in priority order):
+  1. Linux V4L2 M2M decoders (`v4l2-m2m`): Samsung Exynos MFC (`/dev/video6`,
+     Pixel 6 / 6 Pro GS101), Qualcomm Venus (`pdx223`), or mainline drivers,
+     discovered dynamically under `/sys/class/video4linux/video*` (skipping
+     `-secure` DRM nodes, supporting `NN12`/`NV12`/`NM12` + `VIDIOC_DECODER_CMD`).
+  2. Chips&Media WAVE6 VPU (`wave6-vpu`): Google Pixel 10 Pro Fold (`rango` /
+     Tensor G5 `lga`, `/dev/vpu`, `vpu.ko`) via `/usr/local/lib/headless-vpu/
+     headless-vpu-worker` and read-only `/vendor/lib64/libgc2_vdi_vpu.so`
+     (H.264, HEVC, VP9, AV1 hardware decoding).
 
 Supports hardware decoding of:
   - H.264 / AVC (Annex-B elementary stream or container via ffmpeg bitstream demux)
   - HEVC / H.265 (Annex-B elementary stream or container via ffmpeg bitstream demux)
-  - VP8 / VP9 / AV1 (IVF elementary stream or container via ffmpeg IVF demux)
+  - VP8 / VP9 / AV1 (IVF elementary stream or container via ffmpeg IVF demux;
+    VP9/AV1 on WAVE6 VPU, VP8/VP9/AV1 on V4L2 M2M as supported by hardware)
 
-Outputs tightly packed NV12 (cropped to the visible COMPOSE rectangle, removing
+Outputs tightly packed NV12 (cropped to the visible display rectangle, removing
 macroblock height padding such as 1280x736 -> 1280x720), null/benchmark sink,
 or ffmpeg-muxed video/images.
 """
@@ -26,6 +27,7 @@ from __future__ import annotations
 import argparse
 import ctypes
 import errno
+import importlib.util
 import json
 import mmap
 import os
@@ -36,6 +38,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 from typing import Any, BinaryIO
 
@@ -48,6 +51,10 @@ except ImportError:  # Non-POSIX hosts (e.g. Windows running unit tests)
 
 DEFAULT_DEVICE = "/dev/video6"
 DEFAULT_DMA_HEAP = "/dev/dma_heap/system"
+DEFAULT_VPU_LIB_DIR = pathlib.Path("/usr/local/lib/headless-vpu")
+DEFAULT_BIONIC_RUNTIME_DIR = pathlib.Path("/run/headless-bionic")
+WAVE6_ENCODERS: tuple[str, ...] = ("h264", "hevc", "av1")
+WAVE6_DECODERS: tuple[str, ...] = ("h264", "hevc", "vp9", "av1")
 DEFAULT_OUT_BUFFERS = 4
 DEFAULT_SRC_BUF_BYTES = 4 * 1024 * 1024
 PAGE_SIZE = 4096
@@ -505,15 +512,42 @@ def _classify_v4l2_sysfs_node(name: str, driver: str, dev_path: str, *, probe_io
     return None
 
 
+def _load_bionic_helper() -> Any:
+    candidates = [
+        pathlib.Path(__file__).resolve().parent.parent / "lib" / "headless_bionic.py",
+        pathlib.Path("/usr/local/lib/headless_bionic.py"),
+    ]
+    for path in candidates:
+        if path.is_file():
+            spec = importlib.util.spec_from_file_location("headless_bionic", path)
+            if spec and spec.loader:
+                mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(mod)
+                return mod
+    raise RuntimeError("unable to locate headless_bionic.py")
+
+
+def is_wave6_device(device: str | None) -> bool:
+    """Return True if an explicit `--device` selects the Chips&Media WAVE6 VPU backend."""
+    if not device:
+        return False
+    low = device.strip().lower()
+    if low in ("wave6", "wave6-vpu"):
+        return True
+    base = pathlib.Path(device).name.lower()
+    return base == "vpu" or base.startswith("vpu")
+
+
 def discover_video_backends(
     *,
     sysfs_root: pathlib.Path = pathlib.Path("/sys"),
     dev_dir: pathlib.Path = pathlib.Path("/dev"),
     proc_modules: pathlib.Path = pathlib.Path("/proc/modules"),
     vendor_root: pathlib.Path = pathlib.Path("/vendor"),
+    vpu_lib_dir: pathlib.Path = DEFAULT_VPU_LIB_DIR,
     probe_ioctl: bool = False,
 ) -> dict[str, Any]:
-    """Discover both Linux V4L2 M2M codec nodes and Tensor G5 custom ioctl video/JPEG backends."""
+    """Discover Linux V4L2 M2M codec nodes and Tensor G5 Chips&Media WAVE6 VPU backends."""
     v4l2_dec: list[dict[str, str]] = []
     v4l2_enc: list[dict[str, str]] = []
     v4l2_jpeg: list[dict[str, str]] = []
@@ -556,15 +590,20 @@ def discover_video_backends(
     c2_lib = vendor_root / "lib64" / "libgc2_vdi_vpu.so"
     c2_svc = vendor_root / "bin" / "hw" / "google.hardware.media.c2@3.0-service"
     hwjpeg_lib = vendor_root / "lib64" / "libhwjpeg.so"
+    worker_path = vpu_lib_dir / "headless-vpu-worker"
+    worker_present = worker_path.is_file()
 
     vpu_present = bool(vpu_entries or vpu_devs or "vpu" in mods)
     bigo_present = bool(bigo_entries or bigo_devs or "bigo" in mods)
     jpu_present = bool(jpu_entries or jpu_devs or "jpu" in mods)
     tg5_present = vpu_present or bigo_present or jpu_present
+    wave6_ready = bool(vpu_present and vpu_devs and c2_lib.is_file() and worker_present)
 
     has_v4l2 = bool(v4l2_dec or v4l2_enc or v4l2_jpeg)
     if has_v4l2:
         backend = "v4l2-m2m"
+    elif wave6_ready:
+        backend = "wave6-vpu"
     elif tg5_present:
         backend = "tensor-g5-custom"
     else:
@@ -577,10 +616,22 @@ def discover_video_backends(
             "encoders": v4l2_enc,
             "jpeg": v4l2_jpeg,
         },
+        "wave6_vpu": {
+            "ready": wave6_ready,
+            "device": vpu_devs[0] if vpu_devs else None,
+            "devices": vpu_devs,
+            "vdi_lib": str(c2_lib),
+            "vdi_lib_present": c2_lib.is_file(),
+            "worker": str(worker_path),
+            "worker_present": worker_present,
+            "encoders": list(WAVE6_ENCODERS),
+            "decoders": list(WAVE6_DECODERS),
+        },
         "tensor_g5": {
             "present": tg5_present,
             "vpu": {
                 "present": vpu_present,
+                "ready": wave6_ready,
                 "sysfs_class": str(sysfs_root / "class" / "vpu_codec"),
                 "sysfs_entries": vpu_entries,
                 "devices": vpu_devs,
@@ -589,6 +640,10 @@ def discover_video_backends(
                 "codec2_lib_present": c2_lib.is_file(),
                 "codec2_service": str(c2_svc),
                 "codec2_service_present": c2_svc.is_file(),
+                "worker": str(worker_path),
+                "worker_present": worker_present,
+                "encoders": list(WAVE6_ENCODERS),
+                "decoders": list(WAVE6_DECODERS),
             },
             "bigocean": {
                 "present": bigo_present,
@@ -611,7 +666,7 @@ def discover_video_backends(
 
 
 def format_tensor_g5_diagnostic(info: dict[str, Any], *, role: str = "decoder") -> str:
-    """Format an actionable error message when Tensor G5 non-V4L2 codecs are present."""
+    """Format an actionable error message when Tensor G5 non-V4L2 codecs are present without WAVE6 worker."""
     tg5 = info["tensor_g5"]
     parts: list[str] = []
     if tg5["vpu"]["present"]:
@@ -624,9 +679,12 @@ def format_tensor_g5_diagnostic(info: dict[str, Any], *, role: str = "decoder") 
         devs = ", ".join(tg5["jpu"]["devices"]) or "/dev/jpu*"
         parts.append(f"Chips&Media JPU (jpu.ko, {tg5['jpu']['sysfs_class']}, {devs})")
     detected = "; ".join(parts) if parts else "Tensor G5 custom ioctl codecs"
+    worker_hint = ""
+    if tg5["vpu"]["present"] and not tg5["vpu"].get("worker_present"):
+        worker_hint = f" Missing WAVE6 worker binary: {tg5['vpu'].get('worker', DEFAULT_VPU_LIB_DIR / 'headless-vpu-worker')}."
     return (
         f"no Linux V4L2 M2M video {role} found. Detected Tensor G5 custom ioctl codec hardware: "
-        f"{detected}. Tensor G5 (Pixel 10 Pro Fold) does not expose a V4L2 M2M interface "
+        f"{detected}.{worker_hint} Tensor G5 (Pixel 10 Pro Fold) does not expose a V4L2 M2M interface "
         f"(such as Exynos MFC {DEFAULT_DEVICE}); hardware video decode/encode uses the vendor "
         f"Codec2 HAL ({tg5['vpu']['codec2_lib']} / {tg5['vpu']['codec2_service']}). "
         f"Run `mfc-decode --info --json` to inspect discovered codec devices."
@@ -639,6 +697,7 @@ def discover_v4l2_decoder(
     dev_dir: pathlib.Path = pathlib.Path("/dev"),
     proc_modules: pathlib.Path = pathlib.Path("/proc/modules"),
     vendor_root: pathlib.Path = pathlib.Path("/vendor"),
+    vpu_lib_dir: pathlib.Path = DEFAULT_VPU_LIB_DIR,
     probe_ioctl: bool = True,
 ) -> str | None:
     """Return the first discovered non-secure V4L2 M2M video decoder device path, or None."""
@@ -647,6 +706,7 @@ def discover_v4l2_decoder(
         dev_dir=dev_dir,
         proc_modules=proc_modules,
         vendor_root=vendor_root,
+        vpu_lib_dir=vpu_lib_dir,
         probe_ioctl=probe_ioctl,
     )
     decs = info["v4l2_m2m"]["decoders"]
@@ -662,9 +722,10 @@ def resolve_decoder_device(
     dev_dir: pathlib.Path = pathlib.Path("/dev"),
     proc_modules: pathlib.Path = pathlib.Path("/proc/modules"),
     vendor_root: pathlib.Path = pathlib.Path("/vendor"),
+    vpu_lib_dir: pathlib.Path = DEFAULT_VPU_LIB_DIR,
     probe_ioctl: bool = True,
 ) -> str:
-    """Resolve decoder device: explicit `--device` > V4L2 M2M auto-discovery > GS101 fallback."""
+    """Resolve decoder device: explicit `--device` > V4L2 M2M > WAVE6 VPU > GS101 fallback."""
     if explicit_device:
         return explicit_device
     info = discover_video_backends(
@@ -672,14 +733,51 @@ def resolve_decoder_device(
         dev_dir=dev_dir,
         proc_modules=proc_modules,
         vendor_root=vendor_root,
+        vpu_lib_dir=vpu_lib_dir,
         probe_ioctl=probe_ioctl,
     )
     decs = info["v4l2_m2m"]["decoders"]
     if decs:
         return str(decs[0]["device"])
+    if info["backend"] == "wave6-vpu" and info["wave6_vpu"]["device"]:
+        return str(info["wave6_vpu"]["device"])
     if info["tensor_g5"]["vpu"]["present"] or info["tensor_g5"]["bigocean"]["present"]:
         raise RuntimeError(format_tensor_g5_diagnostic(info, role="decoder"))
     return DEFAULT_DEVICE
+
+
+def select_decoder_backend(
+    explicit_device: str | None = None,
+    *,
+    sysfs_root: pathlib.Path = pathlib.Path("/sys"),
+    dev_dir: pathlib.Path = pathlib.Path("/dev"),
+    proc_modules: pathlib.Path = pathlib.Path("/proc/modules"),
+    vendor_root: pathlib.Path = pathlib.Path("/vendor"),
+    vpu_lib_dir: pathlib.Path = DEFAULT_VPU_LIB_DIR,
+    probe_ioctl: bool = True,
+) -> tuple[str, str]:
+    """Return `(backend, device_path)` with priority: V4L2 M2M > WAVE6 VPU > GS101 fallback."""
+    if explicit_device:
+        if is_wave6_device(explicit_device):
+            dev = "/dev/vpu" if explicit_device.strip().lower() in ("wave6", "wave6-vpu") else explicit_device
+            return "wave6-vpu", dev
+        return "v4l2-m2m", explicit_device
+    info = discover_video_backends(
+        sysfs_root=sysfs_root,
+        dev_dir=dev_dir,
+        proc_modules=proc_modules,
+        vendor_root=vendor_root,
+        vpu_lib_dir=vpu_lib_dir,
+        probe_ioctl=probe_ioctl,
+    )
+    decs = info["v4l2_m2m"]["decoders"]
+    if decs:
+        return "v4l2-m2m", str(decs[0]["device"])
+    if info["backend"] == "wave6-vpu" and info["wave6_vpu"]["device"]:
+        return "wave6-vpu", str(info["wave6_vpu"]["device"])
+    if info["tensor_g5"]["vpu"]["present"] or info["tensor_g5"]["bigocean"]["present"]:
+        raise RuntimeError(format_tensor_g5_diagnostic(info, role="decoder"))
+    return "v4l2-m2m", DEFAULT_DEVICE
 
 
 def _find_annexb_start_codes(data: bytes) -> list[tuple[int, int]]:
@@ -1402,6 +1500,128 @@ def decode_access_units(
             os.close(heap_fd)
 
 
+def build_wave6_decode_cmd(
+    *,
+    linker_path: pathlib.Path,
+    worker_path: pathlib.Path,
+    codec: str,
+    input_path: str,
+    output_path: str | None = None,
+    null_output: bool = False,
+    max_frames: int = 0,
+    emit_json: bool = True,
+) -> list[str]:
+    """Build the pure-Bionic `headless-vpu-worker decode` command line."""
+    if codec not in WAVE6_DECODERS:
+        raise ValueError(
+            f"WAVE6 hardware decoder supports {', '.join(WAVE6_DECODERS)} (got --codec {codec})"
+        )
+    cmd = [
+        str(linker_path),
+        str(worker_path),
+        "decode",
+        "--codec",
+        codec,
+        "-i",
+        input_path,
+    ]
+    if null_output or not output_path:
+        cmd.append("--null")
+    else:
+        cmd.extend(["-o", output_path])
+    if max_frames > 0:
+        cmd.extend(["--max-frames", str(max_frames)])
+    if emit_json:
+        cmd.append("--json")
+    return cmd
+
+
+def _parse_worker_json_line(text: str) -> dict[str, Any]:
+    for line in reversed(text.splitlines()):
+        s = line.strip()
+        if s.startswith("{") and s.endswith("}"):
+            parsed = json.loads(s)
+            if isinstance(parsed, dict):
+                return parsed
+    raise RuntimeError(f"WAVE6 VPU decoder returned invalid JSON output: {text.strip()!r}")
+
+
+def decode_via_wave6(
+    input_path: pathlib.Path,
+    codec: str,
+    *,
+    needs_demux: bool = False,
+    output: str = "",
+    null_output: bool = False,
+    max_frames: int = 0,
+    vpu_lib_dir: pathlib.Path = DEFAULT_VPU_LIB_DIR,
+    runtime_dir: pathlib.Path = DEFAULT_BIONIC_RUNTIME_DIR,
+) -> dict[str, Any]:
+    """Decode compressed video via Chips&Media WAVE6 VPU (`headless-vpu-worker`)."""
+    if codec not in WAVE6_DECODERS:
+        raise ValueError(
+            f"WAVE6 hardware decoder supports {', '.join(WAVE6_DECODERS)} (got --codec {codec})"
+        )
+    is_stdout = (not null_output) and (output == "-")
+    if not null_output and output and not is_stdout:
+        out_p = pathlib.Path(output)
+        if out_p.exists() and os.path.samefile(input_path, out_p):
+            raise ValueError("input and output refer to the same file")
+
+    tmp_elem: pathlib.Path | None = None
+    try:
+        if needs_demux:
+            raw_elem = demux_container_to_elementary(input_path, codec)
+            suffix = ".ivf" if codec in ("vp9", "av1") else f".{codec}"
+            with tempfile.NamedTemporaryFile(prefix="wave6-dec-", suffix=suffix, delete=False) as tf:
+                tf.write(raw_elem)
+                tmp_elem = pathlib.Path(tf.name)
+            worker_in = str(tmp_elem)
+        else:
+            worker_in = str(input_path)
+
+        bio = _load_bionic_helper()
+        lib_dir = bio.verify_trusted_path(vpu_lib_dir, expect_dir=True, allow_missing_leaf=False)
+        worker_path = bio.verify_trusted_path(
+            lib_dir / "headless-vpu-worker", expect_dir=False, strict_ancestors=False
+        )
+
+        with bio.use_runtime(runtime_dir, auto_setup=True) as paths:
+            warn_fn = getattr(bio, "warn_android_compat_sysctls", None)
+            if callable(warn_fn):
+                warn_fn("mfc-decode")
+            env = dict(os.environ)
+            env["LD_LIBRARY_PATH"] = bio.build_ld_library_path(runtime_dir, paths=paths)
+            cmd = build_wave6_decode_cmd(
+                linker_path=paths["linker"],
+                worker_path=worker_path,
+                codec=codec,
+                input_path=worker_in,
+                output_path=None if (null_output or not output) else output,
+                null_output=null_output or not output,
+                max_frames=max_frames,
+                emit_json=True,
+            )
+            if is_stdout:
+                # Stream raw NV12 directly to inherited stdout (fd 1); worker emits JSON stats on stderr.
+                proc = subprocess.run(cmd, env=env, stderr=subprocess.PIPE, text=True, check=False)
+                if proc.returncode != 0:
+                    raise RuntimeError(f"WAVE6 VPU decoder failed (rc={proc.returncode}): {proc.stderr.strip()}")
+                return _parse_worker_json_line(proc.stderr)
+
+            proc = subprocess.run(cmd, env=env, capture_output=True, text=True, check=False)
+            if proc.returncode != 0:
+                detail = proc.stderr.strip() or proc.stdout.strip()
+                raise RuntimeError(f"WAVE6 VPU decoder failed (rc={proc.returncode}): {detail}")
+            return _parse_worker_json_line(proc.stdout)
+    finally:
+        if tmp_elem is not None:
+            try:
+                tmp_elem.unlink()
+            except OSError:
+                pass
+
+
 def _print_backends_human(info: dict[str, Any]) -> None:
     print(f"[mfc-decode] backend={info['backend']}")
     decs = info["v4l2_m2m"]["decoders"]
@@ -1413,16 +1633,22 @@ def _print_backends_human(info: dict[str, Any]) -> None:
     )
     tg5 = info["tensor_g5"]
     if tg5["present"]:
-        print(
-            f"  Tensor G5: vpu={tg5['vpu']['devices'] or tg5['vpu']['sysfs_entries']} "
-            f"(c2_lib={'ok' if tg5['vpu']['codec2_lib_present'] else 'missing'}, "
-            f"c2_svc={'ok' if tg5['vpu']['codec2_service_present'] else 'missing'})"
-        )
-        print(f"             bigocean={tg5['bigocean']['devices'] or tg5['bigocean']['sysfs_entries']}")
-        print(
-            f"             jpu={tg5['jpu']['devices'] or tg5['jpu']['sysfs_entries']} "
-            f"(libhwjpeg={'ok' if tg5['jpu']['libhwjpeg_present'] else 'missing'})"
-        )
+        vpu = tg5["vpu"]
+        if vpu["present"]:
+            print(
+                f"  WAVE6 VPU: devices={vpu['devices'] or vpu['sysfs_entries']} "
+                f"(ready={'yes' if vpu.get('ready') else 'no'}, "
+                f"worker={'ok' if vpu.get('worker_present') else 'missing'}, "
+                f"vdi_lib={'ok' if vpu['codec2_lib_present'] else 'missing'}, "
+                f"decoders={','.join(vpu.get('decoders', ()))})"
+            )
+        if tg5["bigocean"]["present"]:
+            print(f"  BigOcean:  {tg5['bigocean']['devices'] or tg5['bigocean']['sysfs_entries']}")
+        if tg5["jpu"]["present"]:
+            print(
+                f"  JPU:       {tg5['jpu']['devices'] or tg5['jpu']['sysfs_entries']} "
+                f"(libhwjpeg={'ok' if tg5['jpu']['libhwjpeg_present'] else 'missing'})"
+            )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1430,7 +1656,7 @@ def build_parser() -> argparse.ArgumentParser:
         prog="mfc-decode",
         description=(
             "Zero-copy DMA-BUF hardware video decoder for Linux V4L2 M2M decoders "
-            "(Exynos MFC / Qualcomm Venus / mainline) with Tensor G5 VPU/BigOcean discovery."
+            "(Exynos MFC / Qualcomm Venus / mainline) and Tensor G5 WAVE6 VPU."
         ),
     )
     p.add_argument(
@@ -1443,7 +1669,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--info",
         action="store_true",
-        help="Show discovered V4L2 M2M and Tensor G5 VPU/BigOcean/JPU video backends and exit",
+        help="Show discovered V4L2 M2M and WAVE6 VPU video backends and exit",
     )
     p.add_argument(
         "-o",
@@ -1462,7 +1688,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--device",
         default=None,
-        help=f"V4L2 decoder node (default: auto-discover V4L2 M2M decoder, fallback {DEFAULT_DEVICE})",
+        help=f"Decoder device node (default: auto-discover V4L2 M2M or WAVE6 /dev/vpu, fallback {DEFAULT_DEVICE})",
     )
     p.add_argument("--dma-heap", default=DEFAULT_DMA_HEAP, help=f"DMA-BUF heap (default: {DEFAULT_DMA_HEAP})")
     p.add_argument("--json", action="store_true", help="Print decode statistics or --info output as JSON")
@@ -1489,32 +1715,44 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     try:
-        codec, aus = load_access_units(args.input, args.codec)
-        out_fh: BinaryIO | None = None
-        close_out = False
-        if not args.null and args.output:
-            if args.output == "-":
-                out_fh = sys.stdout.buffer
-            else:
-                out_p = pathlib.Path(args.output)
-                if out_p.exists() and os.path.samefile(args.input, out_p):
-                    raise ValueError("input and output refer to the same file")
-                out_fh = out_p.open("wb")
-                close_out = True
-        try:
-            stats = decode_access_units(
-                aus,
+        backend, resolved_dev = select_decoder_backend(args.device, probe_ioctl=True)
+        if backend == "wave6-vpu":
+            codec, needs_demux = detect_input_codec(args.input, args.codec)
+            stats = decode_via_wave6(
+                args.input,
                 codec,
-                device=args.device,
-                dma_heap=args.dma_heap,
-                out_stream=out_fh,
+                needs_demux=needs_demux,
+                output=args.output,
+                null_output=args.null,
                 max_frames=args.max_frames,
             )
-            if out_fh is not None:
-                out_fh.flush()
-        finally:
-            if close_out and out_fh is not None:
-                out_fh.close()
+        else:
+            codec, aus = load_access_units(args.input, args.codec)
+            out_fh: BinaryIO | None = None
+            close_out = False
+            if not args.null and args.output:
+                if args.output == "-":
+                    out_fh = sys.stdout.buffer
+                else:
+                    out_p = pathlib.Path(args.output)
+                    if out_p.exists() and os.path.samefile(args.input, out_p):
+                        raise ValueError("input and output refer to the same file")
+                    out_fh = out_p.open("wb")
+                    close_out = True
+            try:
+                stats = decode_access_units(
+                    aus,
+                    codec,
+                    device=args.device if args.device is not None else resolved_dev,
+                    dma_heap=args.dma_heap,
+                    out_stream=out_fh,
+                    max_frames=args.max_frames,
+                )
+                if out_fh is not None:
+                    out_fh.flush()
+            finally:
+                if close_out and out_fh is not None:
+                    out_fh.close()
     except Exception as exc:
         print(f"[mfc-decode] ERROR: {exc}", file=sys.stderr)
         return 1

@@ -91,6 +91,9 @@ def _collect_staged_files(
     overlay_dir: pathlib.Path,
     conf_stage: pathlib.Path,
     tpu_stage: pathlib.Path | None = None,
+    lm_stage: pathlib.Path | None = None,
+    vpu_stage: pathlib.Path | None = None,
+    gxp_stage: pathlib.Path | None = None,
     camera_stage: pathlib.Path | None = None,
     gpu_stage: pathlib.Path | None = None,
     sensors_stage: pathlib.Path | None = None,
@@ -140,6 +143,35 @@ def _collect_staged_files(
             ],
         ),
         (
+            lm_stage,
+            [
+                ("headless-lm-worker", "/usr/local/lib/headless-lm/headless-lm-worker"),
+                ("shim/libedgetpu_client.google.so", "/usr/local/lib/headless-lm/shim/libedgetpu_client.google.so"),
+                ("shim/libbinder_ndk.so", "/usr/local/lib/headless-lm/shim/libbinder_ndk.so"),
+                ("shim/libandroid.so", "/usr/local/lib/headless-lm/shim/libandroid.so"),
+                ("shim/libnativewindow.so", "/usr/local/lib/headless-lm/shim/libnativewindow.so"),
+                ("shim/libEGL.so", "/usr/local/lib/headless-lm/shim/libEGL.so"),
+                ("shim/libGLESv2.so", "/usr/local/lib/headless-lm/shim/libGLESv2.so"),
+                ("shim/libGLESv3.so", "/usr/local/lib/headless-lm/shim/libGLESv3.so"),
+                ("shim/liblog.so", "/usr/local/lib/headless-lm/shim/liblog.so"),
+                ("shim/libmetrics_logger.so", "/usr/local/lib/headless-lm/shim/libmetrics_logger.so"),
+            ],
+        ),
+        (
+            vpu_stage,
+            [
+                ("headless-vpu-worker", "/usr/local/lib/headless-vpu/headless-vpu-worker"),
+            ],
+        ),
+        (
+            gxp_stage,
+            [
+                ("headless-gxp-worker", "/usr/local/lib/headless-gxp/headless-gxp-worker"),
+                ("shim/libheadless_gxp_props.so", "/usr/local/lib/headless-gxp/shim/libheadless_gxp_props.so"),
+                ("shim/gxp_metrics_logger.so", "/usr/local/lib/headless-gxp/shim/gxp_metrics_logger.so"),
+            ],
+        ),
+        (
             camera_stage,
             [
                 ("headless-camera-worker", "/usr/local/lib/headless-camera/headless-camera-worker"),
@@ -168,6 +200,8 @@ def _collect_staged_files(
                     "shim/libcom.android.tethering.connectivity_native.so",
                     "/usr/local/lib/headless-gnss/shim/libcom.android.tethering.connectivity_native.so",
                 ),
+                ("shim/libcustomgnss.so", "/usr/local/lib/headless-gnss/shim/libcustomgnss.so"),
+                ("shim/libsitril-gps.so", "/usr/local/lib/headless-gnss/shim/libsitril-gps.so"),
             ],
         ),
     ]
@@ -194,6 +228,9 @@ def build_system_bundle(
     output_tar: pathlib.Path,
     output_manifest: pathlib.Path | None = None,
     tpu_stage: pathlib.Path | None = None,
+    lm_stage: pathlib.Path | None = None,
+    vpu_stage: pathlib.Path | None = None,
+    gxp_stage: pathlib.Path | None = None,
     camera_stage: pathlib.Path | None = None,
     gpu_stage: pathlib.Path | None = None,
     sensors_stage: pathlib.Path | None = None,
@@ -213,6 +250,9 @@ def build_system_bundle(
         overlay_dir=overlay_dir,
         conf_stage=conf_stage,
         tpu_stage=tpu_stage,
+        lm_stage=lm_stage,
+        vpu_stage=vpu_stage,
+        gxp_stage=gxp_stage,
         camera_stage=camera_stage,
         gpu_stage=gpu_stage,
         sensors_stage=sensors_stage,
@@ -353,6 +393,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--overlay-dir", type=pathlib.Path, default=REPO_ROOT / "rootfs" / "overlay")
     parser.add_argument("--conf-stage", required=True, type=pathlib.Path)
     parser.add_argument("--tpu-stage", type=pathlib.Path, default=None)
+    parser.add_argument("--lm-stage", type=pathlib.Path, default=None)
+    parser.add_argument("--vpu-stage", type=pathlib.Path, default=None)
+    parser.add_argument("--gxp-stage", type=pathlib.Path, default=None)
     parser.add_argument("--camera-stage", type=pathlib.Path, default=None)
     parser.add_argument("--gpu-stage", type=pathlib.Path, default=None)
     parser.add_argument("--sensors-stage", type=pathlib.Path, default=None)
@@ -373,6 +416,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         output_tar=args.output_tar,
         output_manifest=args.output_manifest,
         tpu_stage=args.tpu_stage,
+        lm_stage=args.lm_stage,
+        vpu_stage=args.vpu_stage,
+        gxp_stage=args.gxp_stage,
         camera_stage=args.camera_stage,
         gpu_stage=args.gpu_stage,
         sensors_stage=args.sensors_stage,
