@@ -384,6 +384,12 @@ void test_soc_name_and_usb_pd() {
 	CHECK(not Pixel::is_tensor_soc(proc));
 	CHECK(Pixel::detect_soc_name(proc) == "Qualcomm Snapdragon 8 Gen 1");
 
+	std::string compat_sm6225("xiaomi,xun\0qcom,sm6225\0", 23);
+	write_file(proc / "device-tree/compatible", compat_sm6225);
+	write_file(proc / "device-tree/model", "Xiaomi Redmi Pad SE\0");
+	CHECK(not Pixel::is_tensor_soc(proc));
+	CHECK(Pixel::detect_soc_name(proc) == "Qualcomm Snapdragon 680");
+
 	// USB-PD online via tcpm-source-psy
 	const fs::path tcpm = sys / "class/power_supply/tcpm-source-psy-i2c-max77759tcpc";
 	write_file(tcpm / "type", "USB\n");

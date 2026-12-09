@@ -13,6 +13,7 @@ on:
           - raven
           - oriole
           - pdx223
+          - xun
           - all
       build_mode:
         description: Kernel build mode (custom applies kernel/headless.fragment, optional device fragment, and patches)
@@ -80,18 +81,18 @@ jobs:
 
           if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" && -n "${INPUT_DEVICE}" ]]; then
             if [[ "${INPUT_DEVICE}" == "all" ]]; then
-              DEVICES_JSON='["raven","oriole","pdx223"]'
+              DEVICES_JSON='["raven","oriole","pdx223","xun"]'
             else
               DEVICES_JSON="[\"${INPUT_DEVICE}\"]"
             fi
           else
             # Build & publish all hardware-verified devices on push/PR/tag releases
-            # (oriole remains selectable via workflow_dispatch while awaiting live verification).
+            # (oriole and xun remain selectable via workflow_dispatch while awaiting live verification).
             DEVICES_JSON='["raven","pdx223"]'
           fi
 
-          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" && "${INPUT_BUILD_MODE:-custom}" == "baseline" && "${DEVICES_JSON}" == *'"pdx223"'* ]]; then
-            echo "ERROR: build_mode=baseline cannot build a bootable pdx223 bundle (pdx223 requires UFS and Sony ABL/Gunyah DTS patches). Select build_mode=custom or target raven/oriole for baseline builds." >&2
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" && "${INPUT_BUILD_MODE:-custom}" == "baseline" && ( "${DEVICES_JSON}" == *'"pdx223"'* || "${DEVICES_JSON}" == *'"xun"'* ) ]]; then
+            echo "ERROR: build_mode=baseline cannot build a bootable pdx223 or xun bundle (both require mainline DTS and ABL compatibility patches). Select build_mode=custom or target raven/oriole for baseline builds." >&2
             exit 1
           fi
 

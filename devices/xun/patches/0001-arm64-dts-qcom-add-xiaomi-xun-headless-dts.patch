@@ -1,0 +1,457 @@
+From 304c7f3153702ae2fff2decce1c8e3bc4eec39b0 Mon Sep 17 00:00:00 2001
+From: headless-phone <headless-phone@local>
+Date: Wed, 9 Dec 2026 14:03:52 +0800
+Subject: [PATCH 1/2] arm64: dts: qcom: add Xiaomi Redmi Pad SE (xun) headless
+ device tree
+
+Add upstreamable headless mainline device tree for the Xiaomi Redmi Pad SE 11" (codename xun, Qualcomm SM6225 / Khaje) enabling eMMC 5.1 (4744000.mmc), microSD (GPIO 88 active-low CD), fixed-peripheral High-Speed USB-C gadget (4e00000.dwc3), I2C1 bus (for Phase 4 read-only probing of charger/CC controllers), WCN3990 Wi-Fi / WCN3950 Bluetooth, Adreno 610 headless render GPU, Venus 6.0 codec, ADSP/CDSP/MPSS remoteprocs, physical keys, ramoops pstore, and early-boot IPS LCD backlight shutoff (KTZ8866 enable GPIO 102 hogged low).
+---
+ arch/arm64/boot/dts/qcom/Makefile             |   1 +
+ .../arm64/boot/dts/qcom/sm6225-xiaomi-xun.dts | 423 ++++++++++++++++++
+ 2 files changed, 424 insertions(+)
+ create mode 100644 arch/arm64/boot/dts/qcom/sm6225-xiaomi-xun.dts
+
+diff --git a/arch/arm64/boot/dts/qcom/Makefile b/arch/arm64/boot/dts/qcom/Makefile
+index 8661e92..b286449 100644
+--- a/arch/arm64/boot/dts/qcom/Makefile
++++ b/arch/arm64/boot/dts/qcom/Makefile
+@@ -343,6 +343,7 @@ dtb-$(CONFIG_ARCH_QCOM)	+= sm6125-xiaomi-ginkgo.dtb
+ dtb-$(CONFIG_ARCH_QCOM)	+= sm6125-xiaomi-laurel-sprout.dtb
+ dtb-$(CONFIG_ARCH_QCOM)	+= sm6125-xiaomi-willow.dtb
+ dtb-$(CONFIG_ARCH_QCOM)	+= sm6225-xiaomi-spes-sm5602.dtb sm6225-xiaomi-spesn.dtb
++dtb-$(CONFIG_ARCH_QCOM)	+= sm6225-xiaomi-xun.dtb
+ dtb-$(CONFIG_ARCH_QCOM)	+= sm6350-sony-xperia-lena-pdx213.dtb
+ dtb-$(CONFIG_ARCH_QCOM)	+= sm6375-sony-xperia-murray-pdx225.dtb
+ dtb-$(CONFIG_ARCH_QCOM)	+= sm7125-xiaomi-curtana.dtb
+diff --git a/arch/arm64/boot/dts/qcom/sm6225-xiaomi-xun.dts b/arch/arm64/boot/dts/qcom/sm6225-xiaomi-xun.dts
+new file mode 100644
+index 0000000..cd4fc2e
+--- /dev/null
++++ b/arch/arm64/boot/dts/qcom/sm6225-xiaomi-xun.dts
+@@ -0,0 +1,423 @@
++// SPDX-License-Identifier: (GPL-2.0-only OR BSD-3-Clause)
++/*
++ * Device tree for Xiaomi Redmi Pad SE 11" (xun), Qualcomm SM6225 ("Khaje"),
++ * configured for headless-phone bare-metal Linux server operation.
++ *
++ * Board wiring derived from the stock xun merged device tree (OS2.0.1.0.VMUMIXM)
++ * and upstream sm6225-mainline bindings:
++ *   - Storage: 8-bit eMMC 5.1 on sdhc_1 (4744000.mmc), microSD on sdhc_2 (GPIO 88 CD)
++ *   - USB-C: High-Speed peripheral gadget DWC3 (4e00000.dwc3) for Stage 1/2 console;
++ *     I2C1 enabled for Phase 4 read-only probing of WUSB3801 (0x60) and charger (0x6a)
++ *     before enabling charger/OTG writes or USB-C host role switching
++ *   - Wireless: WCN3990 Wi-Fi (SNOC ath10k_snoc via MPSS) + WCN3950 Bluetooth (UART3 qcom,wcn3950-bt)
++ *   - Headless display: MDSS/DSI/dispcc left disabled + KTZ8866 backlight enable (GPIO 102)
++ *     held low via gpio-hog so the 11" IPS backlight shuts off immediately on boot
++ *   - Compute/media: Adreno 610 headless render GPU (separate_gpu_kms=1), Venus 6.0 codec,
++ *     ADSP/CDSP/MPSS remoteprocs (zero-blob firmware staged at runtime by mount-vendor)
++ */
++
++/dts-v1/;
++
++#include <dt-bindings/gpio/gpio.h>
++#include <dt-bindings/input/linux-event-codes.h>
++#include <dt-bindings/interrupt-controller/irq.h>
++#include "sm6225.dtsi"
++#include "pm6125.dtsi"
++
++/ {
++	model = "Xiaomi Redmi Pad SE";
++	compatible = "xiaomi,xun", "qcom,sm6225";
++	chassis-type = "tablet";
++
++	aliases {
++		serial0 = &uart4;
++	};
++
++	gpio-keys {
++		compatible = "gpio-keys";
++		pinctrl-names = "default";
++		pinctrl-0 = <&vol_up_n &hall_switch_default>;
++
++		key-volume-up {
++			label = "Volume Up";
++			gpios = <&pm6125_gpios 5 GPIO_ACTIVE_LOW>;
++			linux,code = <KEY_VOLUMEUP>;
++			debounce-interval = <15>;
++			linux,can-disable;
++			wakeup-source;
++		};
++
++		hall-switch {
++			label = "Hall Switch";
++			gpios = <&tlmm 66 GPIO_ACTIVE_LOW>;
++			linux,input-type = <EV_SW>;
++			linux,code = <SW_LID>;
++			debounce-interval = <15>;
++			wakeup-source;
++		};
++	};
++};
++
++&xo_board {
++	clock-frequency = <19200000>;
++};
++
++&sleep_clk {
++	clock-frequency = <32764>;
++};
++
++&reserved_memory {
++	ramoops@5d000000 {
++		compatible = "ramoops";
++		reg = <0x0 0x5d000000 0x0 0x200000>;
++		record-size = <0x40000>;
++		pmsg-size = <0x100000>;
++		console-size = <0x80000>;
++		no-map;
++	};
++};
++
++&soc {
++	restart@440b000 {
++		compatible = "qcom,pshold";
++		reg = <0x0 0x0440b000 0x0 0x4>;
++	};
++};
++
++&pon_pwrkey {
++	status = "okay";
++};
++
++&pon_resin {
++	linux,code = <KEY_VOLUMEDOWN>;
++	status = "okay";
++};
++
++&pm6125_rtc {
++	allow-set-time;
++	status = "okay";
++};
++
++&pm6125_gpios {
++	vol_up_n: vol-up-n-state {
++		pins = "gpio5";
++		function = "normal";
++		power-source = <0>;
++		bias-pull-up;
++		input-enable;
++	};
++};
++
++&rpm_requests {
++	regulators-0 {
++		compatible = "qcom,rpm-pm6125-regulators";
++
++		pm6125_s6: s6 {
++			regulator-min-microvolt = <400000>;
++			regulator-max-microvolt = <1419000>;
++		};
++
++		pm6125_s7: s7 {
++			regulator-min-microvolt = <1569000>;
++			regulator-max-microvolt = <2040000>;
++		};
++
++		pm6125_s8: s8 {
++			regulator-min-microvolt = <1060000>;
++			regulator-max-microvolt = <1170000>;
++		};
++
++		/* USB HS PHY analog */
++		pm6125_l4: l4 {
++			regulator-min-microvolt = <720000>;
++			regulator-max-microvolt = <1050000>;
++		};
++
++		/* microSD I/O */
++		pm6125_l5: l5 {
++			regulator-min-microvolt = <1648000>;
++			regulator-max-microvolt = <3200000>;
++			regulator-allow-set-load;
++			regulator-always-on;
++		};
++
++		pm6125_l6: l6 {
++			regulator-min-microvolt = <570000>;
++			regulator-max-microvolt = <650000>;
++		};
++
++		pm6125_l7: l7 {
++			regulator-min-microvolt = <1256000>;
++			regulator-max-microvolt = <1256000>;
++			regulator-always-on;
++		};
++
++		/* WCN3990 CX/MX */
++		pm6125_l8: l8 {
++			regulator-min-microvolt = <400000>;
++			regulator-max-microvolt = <728000>;
++		};
++
++		/* WCN3950 BT I/O */
++		pm6125_l9: l9 {
++			regulator-min-microvolt = <1800000>;
++			regulator-max-microvolt = <2000000>;
++			regulator-always-on;
++		};
++
++		pm6125_l10: l10 {
++			regulator-min-microvolt = <1700000>;
++			regulator-max-microvolt = <1900000>;
++		};
++
++		/* eMMC VCCQ2 1.8 V */
++		pm6125_l11: l11 {
++			regulator-min-microvolt = <1800000>;
++			regulator-max-microvolt = <1800000>;
++			regulator-allow-set-load;
++		};
++
++		/* USB HS PHY PLL */
++		pm6125_l12: l12 {
++			regulator-min-microvolt = <1620000>;
++			regulator-max-microvolt = <1980000>;
++		};
++
++		pm6125_l14: l14 {
++			regulator-min-microvolt = <1700000>;
++			regulator-max-microvolt = <1900000>;
++		};
++
++		/* USB HS PHY D+/D- */
++		pm6125_l15: l15 {
++			regulator-min-microvolt = <3104000>;
++			regulator-max-microvolt = <3232000>;
++		};
++
++		/* WCN3990/WCN3950 Wi-Fi/BT XO */
++		pm6125_l16: l16 {
++			regulator-min-microvolt = <1700000>;
++			regulator-max-microvolt = <1900000>;
++		};
++
++		/* WCN3990/WCN3950 Wi-Fi/BT RFA */
++		pm6125_l17: l17 {
++			regulator-min-microvolt = <1220000>;
++			regulator-max-microvolt = <1304000>;
++		};
++
++		pm6125_l18: l18 {
++			regulator-min-microvolt = <1100000>;
++			regulator-max-microvolt = <1300000>;
++		};
++
++		pm6125_l19: l19 {
++			regulator-min-microvolt = <1620000>;
++			regulator-max-microvolt = <3300000>;
++		};
++
++		pm6125_l20: l20 {
++			regulator-min-microvolt = <1620000>;
++			regulator-max-microvolt = <3300000>;
++		};
++
++		/* microSD VCC */
++		pm6125_l22: l22 {
++			regulator-min-microvolt = <2950000>;
++			regulator-max-microvolt = <3300000>;
++			regulator-allow-set-load;
++		};
++
++		/* WCN3990/WCN3950 Wi-Fi/BT PA 3.3 V */
++		pm6125_l23: l23 {
++			regulator-min-microvolt = <3296000>;
++			regulator-max-microvolt = <3304000>;
++			regulator-always-on;
++		};
++
++		/* eMMC VCC 2.95 V */
++		pm6125_l24: l24 {
++			regulator-min-microvolt = <2950000>;
++			regulator-max-microvolt = <2960000>;
++			regulator-allow-set-load;
++		};
++	};
++};
++
++&gpi_dma0 {
++	status = "okay";
++};
++
++&qupv3_id_0 {
++	status = "okay";
++};
++
++/*
++ * Enable I2C1 for read-only Phase 4 hardware probing (WUSB3801 @ 0x60,
++ * BQ2589X-class charger @ 0x6a). Keep charger and OTG CC nodes deferred
++ * until live hardware confirms exact part ID, safe battery/charging limits,
++ * and driver-wired USB-C role switching.
++ */
++&i2c1 {
++	status = "okay";
++};
++
++/* Internal 8-bit eMMC 5.1 (4744000.mmc / mmcblk0 / userdata rootfs) */
++&sdhc_1 {
++	pinctrl-names = "default", "sleep";
++	pinctrl-0 = <&sdc1_state_on>;
++	pinctrl-1 = <&sdc1_state_off>;
++
++	vmmc-supply = <&pm6125_l24>;
++	vqmmc-supply = <&pm6125_l11>;
++
++	bus-width = <8>;
++	non-removable;
++	no-sd;
++	no-sdio;
++	mmc-ddr-1_8v;
++	mmc-hs200-1_8v;
++	mmc-hs400-1_8v;
++	mmc-hs400-enhanced-strobe;
++	status = "okay";
++};
++
++/* Dedicated microSD card slot (4784000.mmc, card-detect TLMM GPIO 88 active-low) */
++&sdhc_2 {
++	pinctrl-names = "default", "sleep";
++	pinctrl-0 = <&sdc2_state_on>;
++	pinctrl-1 = <&sdc2_state_off>;
++
++	vmmc-supply = <&pm6125_l22>;
++	vqmmc-supply = <&pm6125_l5>;
++
++	bus-width = <4>;
++	no-sdio;
++	no-mmc;
++	sdhci-caps-mask = <0x00000002 0x00000000>;
++	cd-gpios = <&tlmm 88 GPIO_ACTIVE_LOW>;
++	status = "okay";
++};
++
++&sdc2_state_on {
++	cd-pins {
++		pins = "gpio88";
++		function = "gpio";
++		drive-strength = <2>;
++		bias-pull-up;
++	};
++};
++
++&sdc2_state_off {
++	cd-pins {
++		pins = "gpio88";
++		function = "gpio";
++		drive-strength = <2>;
++		bias-disable;
++	};
++};
++
++/* USB-C High-Speed peripheral gadget for initial bring-up (Stage 1/2 ttyGS0 console) */
++&usb {
++	qcom,select-utmi-as-pipe-clk;
++	status = "okay";
++};
++
++&usb_hsphy {
++	vdd-supply = <&pm6125_l4>;
++	vdda-pll-supply = <&pm6125_l12>;
++	vdda-phy-dpdm-supply = <&pm6125_l15>;
++	status = "okay";
++};
++
++&usb_dwc3 {
++	phys = <&usb_hsphy>;
++	phy-names = "usb2-phy";
++	maximum-speed = "high-speed";
++	dr_mode = "peripheral";
++	/delete-property/ usb-role-switch;
++};
++
++/* Headless Adreno 610 render GPU (DRM kms separated via msm.separate_gpu_kms=1) */
++&adreno_smmu {
++	status = "okay";
++};
++
++&gpu {
++	status = "okay";
++
++	zap-shader {
++		firmware-name = "qcom/sm6225/xiaomi/xun/a610_zap.mbn";
++	};
++};
++
++&gmu_wrapper {
++	status = "okay";
++};
++
++/* Qualcomm Venus 6.0 hardware video codec */
++&venus {
++	status = "okay";
++};
++
++/* Hexagon DSPs & MPSS (MPSS runs WCN3990 wlanmdsp.mbn for Wi-Fi) */
++&remoteproc_adsp {
++	firmware-name = "qcom/sm6225/xiaomi/xun/adsp.mbn";
++	status = "okay";
++};
++
++&remoteproc_cdsp {
++	firmware-name = "qcom/sm6225/xiaomi/xun/cdsp.mbn";
++	status = "okay";
++};
++
++&remoteproc_mpss {
++	firmware-name = "qcom/sm6225/xiaomi/xun/modem.mbn";
++	status = "okay";
++};
++
++/* Qualcomm WCN3990 SNOC Wi-Fi 5 */
++&wifi {
++	vdd-0.8-cx-mx-supply = <&pm6125_l8>;
++	vdd-1.8-xo-supply = <&pm6125_l16>;
++	vdd-1.3-rfa-supply = <&pm6125_l17>;
++	vdd-3.3-ch0-supply = <&pm6125_l23>;
++	status = "okay";
++};
++
++/* Qualcomm WCN3950 Bluetooth over UART3 (deterministic BD_ADDR set by mount-vendor) */
++&uart3 {
++	pinctrl-0 = <&qup_uart3_4pin>;
++	status = "okay";
++
++	bluetooth {
++		compatible = "qcom,wcn3950-bt";
++		swctrl-gpios = <&tlmm 87 GPIO_ACTIVE_HIGH>;
++		vddio-supply = <&pm6125_l9>;
++		vddxo-supply = <&pm6125_l16>;
++		vddrf-supply = <&pm6125_l17>;
++		vddch0-supply = <&pm6125_l23>;
++		max-speed = <3200000>;
++	};
++};
++
++&tlmm {
++	/*
++	 * Hold KTZ8866 IPS backlight hardware-enable (stock bkl,hwen-gpio = GPIO 102)
++	 * low from early boot so the 11" LCD backlight stays off in headless mode.
++	 */
++	lcd-backlight-off-hog {
++		gpio-hog;
++		gpios = <102 GPIO_ACTIVE_HIGH>;
++		output-low;
++		line-name = "lcd-backlight-en";
++	};
++
++	hall_switch_default: hall-switch-default-state {
++		pins = "gpio66";
++		function = "gpio";
++		drive-strength = <2>;
++		bias-pull-up;
++		input-enable;
++	};
++};
+-- 
+2.43.0
+

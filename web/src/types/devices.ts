@@ -38,6 +38,7 @@ export interface DeviceProfile {
   statusSummary: string;
   defaultSlot: "a" | "b";
   preferDefaultSlot: boolean;
+  preferInactiveSlot?: boolean;
   supportsChargeLimit: boolean;
   supportsFrigate: boolean;
   usbVendorId: string;

@@ -1,0 +1,31 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/*
+ * Minimal no-op DTBO overlay for Xiaomi Redmi Pad SE 11" (xun / SM6225)
+ * mainline Linux.
+ *
+ * Stock Xiaomi SM6225 (Khaje) Header v4 ABL selects a matching overlay in
+ * dtbo_<slot> by qcom,msm-id (<0x206 0x10000>), qcom,board-id (<0x20022 0>),
+ * and qcom,pmic-id (<0x2d 0 0 0>), then merges it onto the vendor_boot base
+ * DTB via libufdt. AOSP libufdt overwrites the root compatible string with
+ * the overlay's compatible property, so "xiaomi,xun" and "qcom,sm6225" must
+ * appear first for mainline Linux matching.
+ *
+ * Omitting Xiaomi's downstream splash_region / M84 panel DTBO nodes together
+ * with the base DTS GPIO 102 backlight-off hog keeps the 11" IPS LCD panel
+ * and backlight powered off from early boot for minimal headless idle draw.
+ */
+
+/dts-v1/;
+/plugin/;
+
+/ {
+	model = "Xiaomi Redmi Pad SE (headless-phone mainline)";
+	compatible = "xiaomi,xun", "qcom,sm6225", "qcom,khaje-idp", "qcom,khaje", "qcom,idp";
+	qcom,msm-id = <0x206 0x10000>;
+	qcom,board-id = <0x20022 0x00>;
+	qcom,pmic-id = <0x2d 0x00 0x00 0x00>;
+};
+
+&tlmm {
+	headless-phone-dtbo = "ok";
+};

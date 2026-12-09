@@ -15,8 +15,10 @@ if command -v flock >/dev/null 2>&1 && [[ -w /run && ! -L /run/headless-usb-role
 fi
 
 detect_role() {
+  local has_role_iface=0
   for p in /sys/class/typec/port*/data_role; do
     [[ -r "${p}" ]] || continue
+    has_role_iface=1
     val="$(cat "${p}" 2>/dev/null || true)"
     if [[ "${val}" == *"[host]"* ]]; then
       echo "host"
@@ -30,12 +32,23 @@ detect_role() {
   # switch already reports device/host before /sys/class/typec/port* registers.
   for r in /sys/class/usb_role/*/role; do
     [[ -r "${r}" ]] || continue
+    has_role_iface=1
     val="$(tr -d '[:space:]' < "${r}" 2>/dev/null || true)"
     if [[ "${val}" == "host" || "${val}" == "device" ]]; then
       echo "${val}"
       return 0
     fi
   done
+  # Fixed-peripheral UDCs (e.g. dr_mode = "peripheral" with no typec/usb_role
+  # controller registered) only operate in device mode; bind the recovery gadget.
+  if [[ "${has_role_iface}" -eq 0 ]]; then
+    for u in /sys/class/udc/*; do
+      if [[ -e "${u}" ]]; then
+        echo "device"
+        return 0
+      fi
+    done
+  fi
   echo "unknown"
 }
 

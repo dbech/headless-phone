@@ -143,7 +143,9 @@ export function evaluatePreflight(input: PreflightEvalInput): PreflightReport {
     const unlockHint =
       device.usbVendorId === "0fce"
         ? "Unlock the bootloader with Sony's unlock code (`fastboot oem unlock 0x<KEY>`) first."
-        : "Enable OEM unlocking in Android Developer Options and run `fastboot flashing unlock` first.";
+        : device.codename === "xun"
+          ? "Enable OEM unlocking in Android Developer Options and unlock the bootloader via Xiaomi Mi Unlock first."
+          : "Enable OEM unlocking in Android Developer Options and run `fastboot flashing unlock` first.";
     blockingErrors.push(`Bootloader is locked (unlocked != yes). ${unlockHint}`);
   }
 
@@ -178,9 +180,28 @@ export function evaluatePreflight(input: PreflightEvalInput): PreflightReport {
     }
   }
 
-  const recommendedSlot: SlotName = device.preferDefaultSlot
-    ? device.defaultSlot
-    : (input.currentSlot ?? device.defaultSlot);
+  const inactiveSlot: SlotName | null =
+    input.currentSlot === "a" ? "b" : input.currentSlot === "b" ? "a" : null;
+  let recommendedSlot: SlotName;
+  if (device.preferDefaultSlot) {
+    recommendedSlot = device.defaultSlot;
+  } else if (device.preferInactiveSlot && input.currentSlot && inactiveSlot) {
+    // Only recommend flipping to the inactive slot when the currently active slot is marked
+    // boot-successful (e.g. first install over stock Android). After a Stage 1 bring-up flash
+    // (where BOOTCTRL_BACKEND=none leaves the active test slot unmarked while the stock slot
+    // stays successful), keep targeting the active test slot so we never overwrite stock!
+    const activeOk = input.slots[input.currentSlot]?.successful.toLowerCase() === "yes";
+    const inactiveOk = input.slots[inactiveSlot]?.successful.toLowerCase() === "yes";
+    if (activeOk) {
+      recommendedSlot = inactiveSlot;
+    } else if (inactiveOk) {
+      recommendedSlot = input.currentSlot;
+    } else {
+      recommendedSlot = input.currentSlot;
+    }
+  } else {
+    recommendedSlot = input.currentSlot ?? device.defaultSlot;
+  }
 
   return {
     deviceCodename: device.codename,

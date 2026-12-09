@@ -1,0 +1,71 @@
+# Xiaomi Redmi Pad SE (`xun` / Qualcomm SM6225)
+
+> **Status: Experimental (profile ready — awaiting live hardware bring-up).**
+> Taking over this port with a physical Xiaomi Redmi Pad SE 11"? Start with **[`BRINGUP-GUIDE.md`](BRINGUP-GUIDE.md)** for the full step-by-step triage, unlock, Stage 1 bring-up, and verification playbook.
+
+Mainline Linux (`sm6225-mainline` `7.2.9`) + bare-metal Debian 13 (`trixie`) arm64 + Docker profile for the **Xiaomi Redmi Pad SE 11"** (2023, codename `xun`, models `23073RPBFG` / `23073RPBFC`, Qualcomm Snapdragon 680 / SM6225 "Khaje", 4/6/8 GiB RAM, 128/256 GiB eMMC 5.1, microSD, Wi-Fi 5).
+
+*(Not compatible with the 2024 **Redmi Pad SE 8.7** MediaTek Helio G85 models `flare` / `spark`.)*
+
+## Patch Organization (Upstreamable vs Downstream)
+
+Patches under [`patches/`](patches/) keep upstreamable hardware enablement cleanly separated from Xiaomi bootloader compatibility:
+
+1. [`0001-arm64-dts-qcom-add-xiaomi-xun-headless-dts.patch`](patches/0001-arm64-dts-qcom-add-xiaomi-xun-headless-dts.patch) — *(upstreamable)* Adds `arch/arm64/boot/dts/qcom/sm6225-xiaomi-xun.dts` enabling eMMC 5.1 (`sdhc_1` / `4744000.mmc`), microSD (`sdhc_2` / `4784000.mmc`, GPIO 88 active-low CD), fixed-peripheral High-Speed USB-C gadget (`usb_dwc3` for Stage 1/2 console), `i2c1` bus (for Phase 4 read-only charger/Type-C probing), WCN3990 Wi-Fi / WCN3950 Bluetooth (`qcom,wcn3950-bt`), Adreno 610 headless render GPU, Venus 6.0 hardware video codec, ADSP/CDSP/MPSS remoteprocs, physical buttons + Hall switch, `ramoops@5d000000` pstore, `qcom,pshold`, and early-boot IPS backlight shutoff (`TLMM GPIO 102` hogged low; `&mdss`/`&dispcc` left disabled).
+2. [`0002-arm64-dts-qcom-sm6225-xun-xiaomi-abl-compat.patch`](patches/0002-arm64-dts-qcom-sm6225-xun-xiaomi-abl-compat.patch) — *(downstream Xiaomi ABL only — experimental bring-up hypothesis)* Adds `qcom,msm-id` (`0x206 0x10000`), `qcom,board-id` (`0 0`), dynamic ABL-fillable `/memory` (replaces `memory@80000000` to cover 4/6/8 GB RAM SKUs if ABL populates it), `/chosen`, `/ddr-regions`, and `/__symbols__/{firmware,arch_timer,tlmm}` for `libufdt` overlay merges. Confirm DTB selection and full RAM in Stage 1 (`grep '^MemTotal:' /proc/meminfo`) before writing `userdata`.
+
+## Xiaomi SM6225 ABL Boot Requirements
+
+Stock Xiaomi SM6225 (Khaje) Header v4 ABL boots:
+
+- **Android Boot Header v4 with split `init_boot`**: uncompressed arm64 `Image` in `boot_<slot>` (96 MiB), LZ4 generic ramdisk in `init_boot_<slot>` (8 MiB), 4096-byte page `vendor_boot_<slot>` (96 MiB, single `platform` ramdisk fragment, base DTB + bootconfig), and no-op `dtbo_<slot>` (8 MiB, [`dtbo-noop.dts`](dtbo-noop.dts) matching `board-id <0x20022 0>` and `pmic-id <0x2d 0 0 0>`).
+- **Disabled AVB (`vbmeta_<slot>`, `flags=3`)**: generated via `tools/avb_footer.py make-vbmeta-disabled` (or automatically by the WebUSB installer).
+- **Backlight off from early boot**: omitting Xiaomi's downstream `splash_region` / M84 panel nodes, keeping `&mdss`/`&dispcc` disabled, and holding KTZ8866 enable `TLMM GPIO 102` low shuts the 11" IPS backlight off immediately; `options msm separate_gpu_kms=1` exposes Adreno 610 as a headless render-only DRM node.
+
+## Zero-Blob Runtime Firmware Staging
+
+No proprietary Qualcomm or Xiaomi firmware blobs are redistributed in this repository. At boot, [`mount-vendor`](../../rootfs/overlay/usr/local/sbin/mount-vendor) (`QCOM_FIRMWARE_SUBDIR="qcom/sm6225/xiaomi/xun"`) reads strictly from the tablet's own read-only partitions:
+
+- `super` (`vendor_<slot>`, block-level read-only `dm-linear` EROFS at `/vendor`): squashes split `a610_zap.mdt`+`.bNN` (or links `a610_zap.mbn`) to `/lib/firmware/updates/qcom/sm6225/xiaomi/xun/a610_zap.mbn` and links/squashes Venus 6.0 firmware to `/lib/firmware/updates/qcom/venus-6.0/venus.mbn`.
+- Active-slot `modem_<slot>` (read-only VFAT, `nosuid,nodev,noexec`): squashes split PIL ELF `.mdt`+`.bNN` into `/lib/firmware/updates/qcom/sm6225/xiaomi/xun/{adsp,cdsp,modem}.mbn` and copies `*.jsn` PD manifests plus `wlanmdsp.mbn` / `bdwlan*` for WCN3990 Wi-Fi (`tqftpserv` + `rmtfs`).
+- Active-slot `bluetooth_<slot>` (read-only VFAT, `nosuid,nodev,noexec`): links WCN3950/WCN3990 rampatch + NVM (`cmbtfw*.tlv`/`cmnv*.bin` and `crbtfw*.tlv`/`crnv*.bin`) directly under `/lib/firmware/updates/qca/` and assigns a deterministic per-device BD_ADDR over the kernel Bluetooth MGMT socket.
+
+Debian's redistributable `non-free-firmware` (`firmware-atheros`, `firmware-qcom-soc`, `firmware-mediatek`, `firmware-realtek`, `wireless-regdb`) supplies mainline `ath10k/WCN3990/hw1.0/{firmware-5.bin,board-2.bin}`, `qcom/a630_sqe.fw`, and USB-C OTG Ethernet/Wi-Fi adapter firmware. Onboard `ath10k_snoc` is pinned to `wlan0` via [`10-qcom-wifi-wlan0.link`](../../rootfs/overlay/etc/systemd/network/10-qcom-wifi-wlan0.link).
+
+> **Note on `rmtfs.service`:** Unlike cellular phones with PCIe Wi-Fi (`pdx223`), the Redmi Pad SE is a Wi-Fi-only tablet whose WCN3990 SNOC Wi-Fi (`ath10k_snoc`) loads `wlanmdsp.mbn` via `remoteproc_mpss`, `tqftpserv`, and `rmtfs`. `DISABLE_SERVICES` is therefore empty on `xun` so `rmtfs.service` starts cleanly after `mount-vendor.service`.
+
+## Build and Flash
+
+```bash
+# 1. Build sm6225-mainline Linux 7.2.9 kernel + DTB + no-op DTBO
+kernel/build.sh xun
+
+# 2. Package Header v4 boot/init_boot/vendor_boot/dtbo
+#    (Pass SHELL_MODE=1 for initial non-destructive Stage 1 bring-up!)
+initramfs/build.sh xun
+
+# 3. Build Debian 13 (trixie) arm64 + Docker rootfs
+rootfs/build.sh xun
+```
+
+### First-Time Install (Disables AVB on Inactive Slot + Writes `userdata`)
+
+> **WARNING — Shared `userdata` partition:** Flashing `--userdata` wipes the tablet's shared `userdata` partition (used by Android across both A/B slots). Complete Stage 1 (`SHELL_MODE=1` without `--userdata`) first per [`BRINGUP-GUIDE.md`](BRINGUP-GUIDE.md), record your active stock slot (`STOCK_SLOT`) and opposite inactive slot (`TEST_SLOT`), and keep a matching stock Xiaomi fastboot ROM backed up.
+
+```bash
+# Generate unsigned AVB0 verification-disabled vbmeta.img (4096 bytes, flags=3)
+python3 tools/avb_footer.py make-vbmeta-disabled --output out/xun/boot/vbmeta-disabled.img
+
+# Flash boot set + disabled vbmeta to your inactive TEST_SLOT (opposite of fastboot current-slot)
+# and Debian rootfs to userdata
+python3 tools/flash.py \
+  --boot-dir out/xun/boot \
+  --slot "${TEST_SLOT}" \
+  --vbmeta out/xun/boot/vbmeta-disabled.img \
+  --userdata out/xun/rootfs/userdata-xun.simg \
+  --reboot
+```
+
+### Routine Kernel / OS Upgrades
+
+Once Debian is installed and verified, upgrade with `sudo os-upgrade apply --boot-bundle headless-phone-boot-xun.tar.zst --kernel-only` (or `--release latest` once promoted to releases). For manual boot-only flashes via `tools/flash.py`, always extract the matching `out/xun/boot/modules-<kver>.tar.zst` onto the tablet (`sudo tar --keep-directory-symlink --zstd -xf modules-<kver>.tar.zst -C /`) before rebooting so `ath10k_snoc` and other modules stay in sync.

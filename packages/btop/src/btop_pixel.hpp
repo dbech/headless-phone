@@ -556,6 +556,7 @@ inline std::string detect_soc_name(const std::filesystem::path& proc_root = "/pr
 		if (lc.find("google,zuma") != std::string::npos) return "Google Tensor G3";
 		if (lc.find("google,laguna") != std::string::npos) return "Google Tensor G5";
 		if (lc.find("qcom,sm8450") != std::string::npos) return "Qualcomm Snapdragon 8 Gen 1";
+		if (lc.find("qcom,sm6225") != std::string::npos) return "Qualcomm Snapdragon 680";
 	}
 	if (auto model = detail::read_text_file(proc_root / "device-tree" / "model", 256)) {
 		std::string cleaned = detail::trim_copy(*model);

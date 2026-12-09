@@ -8,6 +8,7 @@ import hashlib
 import importlib.machinery
 import importlib.util
 import io
+import json
 import os
 import pathlib
 import struct
@@ -1151,6 +1152,320 @@ class TestHeadlessMountVendorLifecycle(unittest.TestCase):
             self.assertEqual((nagara / "adsp.mbn").read_bytes()[80:84], b"SLTA")
             self.assertEqual((nagara / "modem.mbn").read_bytes()[80:84], b"SLTA")
             self.assertTrue((nagara / ".headless-stage-stamp.json").is_file())
+
+    def test_stage_qcom_firmware_reconciles_stale_external_links_on_pdx223(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            vendor_mnt = root / "vendor"
+            bt_a = root / "mnt" / "bluetooth_a"
+            updates = root / "updates"
+            fw_root = root / "lib_firmware"
+            (vendor_mnt / "firmware").mkdir(parents=True)
+            (bt_a / "image").mkdir(parents=True)
+            fw_root.mkdir(parents=True)
+
+            (vendor_mnt / "firmware" / "a730_sqe.fw").write_bytes(b"SQE")
+            (vendor_mnt / "firmware" / "L-cs35l41-spk.wmfw").write_bytes(b"AMP")
+            (vendor_mnt / "firmware" / "bdwlan.e8d").write_bytes(b"BDF")
+            (bt_a / "image" / "hpbtfw21.tlv").write_bytes(b"BTA")
+            (bt_a / "image" / "hpnv21.b8d").write_bytes(b"NVA8D")
+            (bt_a / "image" / "hpnv21.bin").write_bytes(b"NVAGEN")
+
+            # User custom regular file under updates/qca must never be removed by reconciliation
+            user_custom = updates / "qca" / "wcnhpnv21.b99"
+            user_custom.parent.mkdir(parents=True, exist_ok=True)
+            user_custom.write_bytes(b"USER_OWNED")
+
+            with mock.patch.object(
+                hmv, "_mount_readonly_part", side_effect=lambda p, *_: bt_a if p == "bluetooth" else None
+            ):
+                hmv.stage_qcom_firmware(
+                    subdir="qcom/sm8450/Sony/nagara",
+                    vendor_mount=vendor_mnt,
+                    boot_device="1d84000.ufshc",
+                    preferred_suffix="_a",
+                    updates_root=updates,
+                    mount_base=root / "mnt",
+                    firmware_root=fw_root,
+                )
+
+            self.assertTrue((updates / "qca/wcnhpbtfw21.tlv").is_symlink())
+            self.assertTrue((updates / "qca/wcnhpnv21.b8d").is_symlink())
+            self.assertTrue((updates / "qcom/a730_sqe.fw").is_symlink())
+            self.assertTrue((updates / "cirrus/L-cs35l41-spk.wmfw").is_symlink())
+
+            # Slot B rejects bluetooth mount (bt_mnt=None) and /vendor/firmware disappears ->
+            # every managed symlink from slot A MUST be removed, while user_custom stays untouched!
+            for child in (vendor_mnt / "firmware").iterdir():
+                child.unlink()
+            (vendor_mnt / "firmware").rmdir()
+
+            with mock.patch.object(hmv, "_mount_readonly_part", return_value=None):
+                hmv.stage_qcom_firmware(
+                    subdir="qcom/sm8450/Sony/nagara",
+                    vendor_mount=vendor_mnt,
+                    boot_device="1d84000.ufshc",
+                    preferred_suffix="_b",
+                    updates_root=updates,
+                    mount_base=root / "mnt",
+                    firmware_root=fw_root,
+                )
+
+            self.assertFalse((updates / "qca/wcnhpbtfw21.tlv").is_symlink())
+            self.assertFalse((updates / "qca/wcnhpnv21.b8d").is_symlink())
+            self.assertFalse((updates / "qca/wcnhpnv21.bin").is_symlink())
+            self.assertFalse((updates / "qcom/a730_sqe.fw").is_symlink())
+            self.assertFalse((updates / "cirrus/L-cs35l41-spk.wmfw").is_symlink())
+            self.assertEqual(user_custom.read_bytes(), b"USER_OWNED")
+
+    def test_find_unique_part_block_device_matches_mainline_emmc_4744000_mmc(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            sys_block = root / "sys_block"
+            dev_dir = root / "dev"
+            sys_block.mkdir()
+            dev_dir.mkdir()
+
+            # Real mainline sysfs device layout: internal eMMC at 4744000.mmc vs microSD at 4784000.mmc
+            emmc_part_dir = root / "devices/platform/soc@0/4744000.mmc/mmc_host/mmc0/mmc0:0001/block/mmcblk0/mmcblk0p60"
+            sd_part_dir = root / "devices/platform/soc@0/4784000.mmc/mmc_host/mmc1/mmc1:aaaa/block/mmcblk1/mmcblk1p1"
+            emmc_part_dir.mkdir(parents=True)
+            sd_part_dir.mkdir(parents=True)
+            (emmc_part_dir / "uevent").write_text("DEVNAME=mmcblk0p60\nPARTNAME=super\n", encoding="utf-8")
+            (sd_part_dir / "uevent").write_text("DEVNAME=mmcblk1p1\nPARTNAME=super\n", encoding="utf-8")
+            (sys_block / "mmcblk0p60").symlink_to(emmc_part_dir)
+            (sys_block / "mmcblk1p1").symlink_to(sd_part_dir)
+            (dev_dir / "mmcblk0p60").write_bytes(b"")
+            (dev_dir / "mmcblk1p1").write_bytes(b"")
+
+            real_path = pathlib.Path
+
+            def fake_path(*args):
+                p = real_path(*args)
+                if p == real_path("/sys/class/block"):
+                    return sys_block
+                if p == real_path("/dev"):
+                    return dev_dir
+                return p
+
+            with mock.patch.object(hmv.pathlib, "Path", side_effect=fake_path):
+                # 4744000.mmc matches ONLY internal eMMC (ignoring duplicate PARTNAME on microSD 4784000.mmc)
+                self.assertEqual(
+                    hmv.find_unique_part_block_device("super", boot_device="4744000.mmc"),
+                    dev_dir / "mmcblk0p60",
+                )
+                # Legacy downstream Android name 4744000.sdhci does NOT match mainline sysfs
+                self.assertIsNone(hmv.find_unique_part_block_device("super", boot_device="4744000.sdhci"))
+
+    def test_stage_qcom_firmware_xun_sm6225_pil_venus6_wcn3950_and_invalidation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            vendor_mnt = root / "vendor"
+            modem_mnt = root / "mnt" / "modem"
+            bt_mnt = root / "mnt" / "bluetooth"
+            updates = root / "updates"
+            fw_root = root / "lib_firmware"
+            (vendor_mnt / "firmware").mkdir(parents=True)
+            (vendor_mnt / "etc" / "firmware").mkdir(parents=True)
+            (modem_mnt / "image").mkdir(parents=True)
+            (bt_mnt / "image").mkdir(parents=True)
+            fw_root.mkdir(parents=True)
+
+            def _write_elf(d: pathlib.Path, name: str, tag: bytes) -> None:
+                hdr = bytearray(84)
+                hdr[0:4] = b"\x7fELF"
+                hdr[4] = 1
+                struct.pack_into("<I", hdr, 28, 52)
+                struct.pack_into("<HH", hdr, 42, 32, 1)
+                struct.pack_into("<8I", hdr, 52, 0, 0, 0, 0, len(hdr), len(hdr), 0, 0)
+                hdr[80:84] = tag
+                (d / f"{name}.mdt").write_bytes(bytes(hdr))
+                (d / f"{name}.b00").write_bytes(bytes(hdr))
+
+            # Modem DSPs + WCN3990 SNOC wlanmdsp.mbn + bdwlan board file
+            _write_elf(modem_mnt / "image", "adsp", b"ADSP")
+            _write_elf(modem_mnt / "image", "cdsp", b"CDSP")
+            _write_elf(modem_mnt / "image", "modem", b"MPSS")
+            (modem_mnt / "image" / "adspr.jsn").write_text('{"pd":"adsp"}', encoding="utf-8")
+            (modem_mnt / "image" / "wlanmdsp.mbn").write_bytes(b"WLANMDSP_V1")
+            (modem_mnt / "image" / "bdwlan.b01").write_bytes(b"BDWLAN_XUN")
+
+            # Vendor split PIL via intra-root symlink (a610_zap in /vendor/etc/firmware) + Venus 6.0
+            _write_elf(vendor_mnt / "etc" / "firmware", "a610_zap", b"ZAP1")
+            (vendor_mnt / "firmware" / "a610_zap.mdt").symlink_to(vendor_mnt / "etc" / "firmware" / "a610_zap.mdt")
+            _write_elf(vendor_mnt / "firmware", "venus", b"VEN1")
+
+            # WCN3950 (cm*) + WCN3990 (cr*) Bluetooth firmware in bluetooth partition
+            (bt_mnt / "image" / "cmbtfw13.tlv").write_bytes(b"CMBT13")
+            (bt_mnt / "image" / "cmnv13.bin").write_bytes(b"CMNV13")
+            (bt_mnt / "image" / "crbtfw21.tlv").write_bytes(b"CRBT21")
+            (bt_mnt / "image" / "crnv21u.bin").write_bytes(b"CRNV21U")
+
+            def fake_mount_part(part_base: str, _bdev: str, _sfx, _mp: pathlib.Path) -> pathlib.Path | None:
+                return modem_mnt if part_base == "modem" else bt_mnt
+
+            with mock.patch.object(hmv, "_mount_readonly_part", side_effect=fake_mount_part):
+                hmv.stage_qcom_firmware(
+                    subdir="qcom/sm6225/xiaomi/xun",
+                    vendor_mount=vendor_mnt,
+                    boot_device="4744000.mmc",
+                    preferred_suffix="_b",
+                    updates_root=updates,
+                    mount_base=root / "mnt",
+                    firmware_root=fw_root,
+                )
+
+            xun_dir = updates / "qcom/sm6225/xiaomi/xun"
+            self.assertEqual((xun_dir / "adsp.mbn").read_bytes()[80:84], b"ADSP")
+            self.assertEqual((xun_dir / "cdsp.mbn").read_bytes()[80:84], b"CDSP")
+            self.assertEqual((xun_dir / "modem.mbn").read_bytes()[80:84], b"MPSS")
+            self.assertEqual((xun_dir / "wlanmdsp.mbn").read_bytes(), b"WLANMDSP_V1")
+            self.assertEqual((xun_dir / "bdwlan.b01").read_bytes(), b"BDWLAN_XUN")
+            self.assertEqual((xun_dir / "a610_zap.mbn").read_bytes()[80:84], b"ZAP1")
+            self.assertFalse((xun_dir / "a610_zap.mbn").is_symlink())
+            venus6_link = updates / "qcom/venus-6.0/venus.mbn"
+            self.assertTrue(venus6_link.is_symlink())
+            self.assertEqual(venus6_link.resolve(), (xun_dir / "venus.mbn").resolve())
+            self.assertEqual(venus6_link.read_bytes()[80:84], b"VEN1")
+
+            self.assertEqual((updates / "qca/cmbtfw13.tlv").resolve(), (bt_mnt / "image/cmbtfw13.tlv").resolve())
+            self.assertEqual((updates / "qca/cmnv13.bin").resolve(), (bt_mnt / "image/cmnv13.bin").resolve())
+            self.assertEqual((updates / "qca/crbtfw21.tlv").resolve(), (bt_mnt / "image/crbtfw21.tlv").resolve())
+            self.assertEqual((updates / "qca/crnv21u.bin").resolve(), (bt_mnt / "image/crnv21u.bin").resolve())
+
+            stamp = json.loads((xun_dir / ".headless-stage-stamp.json").read_text(encoding="utf-8"))
+            self.assertEqual(stamp["slot"], "_b")
+            self.assertTrue(any("a610_zap.b00" in e[0] for e in stamp["vendor_pil_files"]))
+            self.assertTrue(any("venus.mdt" in e[0] for e in stamp["vendor_pil_files"]))
+
+            # Modifying the symlink-resolved a610_zap.b00 segment (exact same size & mtime) MUST invalidate cache!
+            zap_mdt = vendor_mnt / "etc" / "firmware" / "a610_zap.mdt"
+            zap_b00 = vendor_mnt / "etc" / "firmware" / "a610_zap.b00"
+            orig_mdt_st = zap_mdt.stat()
+            orig_b00_st = zap_b00.stat()
+            _write_elf(vendor_mnt / "etc" / "firmware", "a610_zap", b"ZAP2")
+            os.utime(zap_mdt, ns=(orig_mdt_st.st_atime_ns, orig_mdt_st.st_mtime_ns))
+            os.utime(zap_b00, ns=(orig_b00_st.st_atime_ns, orig_b00_st.st_mtime_ns))
+            with mock.patch.object(hmv, "_mount_readonly_part", side_effect=fake_mount_part):
+                hmv.stage_qcom_firmware(
+                    subdir="qcom/sm6225/xiaomi/xun",
+                    vendor_mount=vendor_mnt,
+                    boot_device="4744000.mmc",
+                    preferred_suffix="_b",
+                    updates_root=updates,
+                    mount_base=root / "mnt",
+                    firmware_root=fw_root,
+                )
+            self.assertEqual((xun_dir / "a610_zap.mbn").read_bytes()[80:84], b"ZAP2")
+
+            # Rejected bluetooth mount on slot _a AND disappearing /vendor/firmware MUST remove stale
+            # cmbtfw13.tlv / cmnv13.bin and venus-6.0/venus.mbn overrides!
+            for child in (vendor_mnt / "firmware").iterdir():
+                child.unlink()
+            (vendor_mnt / "firmware").rmdir()
+            with mock.patch.object(
+                hmv, "_mount_readonly_part", side_effect=lambda p, *_: modem_mnt if p == "modem" else None
+            ):
+                hmv.stage_qcom_firmware(
+                    subdir="qcom/sm6225/xiaomi/xun",
+                    vendor_mount=vendor_mnt,
+                    boot_device="4744000.mmc",
+                    preferred_suffix="_a",
+                    updates_root=updates,
+                    mount_base=root / "mnt",
+                    firmware_root=fw_root,
+                )
+            self.assertFalse(venus6_link.exists() or venus6_link.is_symlink())
+            self.assertFalse((updates / "qca/cmbtfw13.tlv").exists() or (updates / "qca/cmbtfw13.tlv").is_symlink())
+            self.assertFalse((updates / "qca/cmnv13.bin").exists() or (updates / "qca/cmnv13.bin").is_symlink())
+            self.assertFalse((updates / "qca/crbtfw21.tlv").exists() or (updates / "qca/crbtfw21.tlv").is_symlink())
+            self.assertFalse((updates / "qca/crnv21u.bin").exists() or (updates / "qca/crnv21u.bin").is_symlink())
+
+    def test_stage_qcom_firmware_preserves_local_overrides_and_purges_on_vendor_mount_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            vendor_mnt = root / "vendor"
+            bt_mnt = root / "mnt" / "bluetooth"
+            updates = root / "updates"
+            fw_root = root / "lib_firmware"
+            custom_dir = root / "custom_fw"
+            (vendor_mnt / "firmware").mkdir(parents=True)
+            (bt_mnt / "image").mkdir(parents=True)
+            fw_root.mkdir(parents=True)
+            custom_dir.mkdir(parents=True)
+
+            # Factory firmware exists in /vendor/firmware AND bluetooth
+            (vendor_mnt / "firmware" / "venus.mbn").write_bytes(b"FACTORY_VENUS")
+            (vendor_mnt / "firmware" / "a730_sqe.fw").write_bytes(b"FACTORY_SQE")
+            (vendor_mnt / "firmware" / "gmu_gen70000.bin").write_bytes(b"FACTORY_GMU")
+            (bt_mnt / "image" / "cmbtfw13.tlv").write_bytes(b"FACTORY_BT")
+
+            # Local admin overrides: regular Venus file + custom external GPU symlink
+            user_venus = updates / "qcom" / "venus-6.0" / "venus.mbn"
+            user_venus.parent.mkdir(parents=True, exist_ok=True)
+            user_venus.write_bytes(b"USER_REGULAR_VENUS")
+
+            custom_sqe_target = custom_dir / "my_a730_sqe.fw"
+            custom_sqe_target.write_bytes(b"USER_CUSTOM_SQE")
+            user_sqe_link = updates / "qcom" / "a730_sqe.fw"
+            user_sqe_link.parent.mkdir(parents=True, exist_ok=True)
+            user_sqe_link.symlink_to(custom_sqe_target)
+
+            with mock.patch.object(
+                hmv, "_mount_readonly_part", side_effect=lambda p, *_: bt_mnt if p == "bluetooth" else None
+            ):
+                hmv.stage_qcom_firmware(
+                    subdir="qcom/sm6225/xiaomi/xun",
+                    vendor_mount=vendor_mnt,
+                    boot_device="4744000.mmc",
+                    preferred_suffix="_a",
+                    updates_root=updates,
+                    mount_base=root / "mnt",
+                    firmware_root=fw_root,
+                )
+
+            # Both user overrides MUST be preserved untouched, while unmanaged paths are linked normally!
+            self.assertFalse(user_venus.is_symlink())
+            self.assertEqual(user_venus.read_bytes(), b"USER_REGULAR_VENUS")
+            self.assertTrue(user_sqe_link.is_symlink())
+            self.assertEqual(user_sqe_link.readlink(), custom_sqe_target)
+            self.assertEqual((updates / "qcom/gmu_gen70000.bin").resolve(), (vendor_mnt / "firmware/gmu_gen70000.bin").resolve())
+            self.assertEqual((updates / "qca/cmbtfw13.tlv").resolve(), (bt_mnt / "image/cmbtfw13.tlv").resolve())
+
+            # Seed a cached file + stamp inside target_dir, then simulate main() failing mount_vendor() on slot _b:
+            xun_dir = updates / "qcom/sm6225/xiaomi/xun"
+            (xun_dir / "adsp.mbn").write_bytes(b"PRIOR_SLOT_ADSP")
+            (xun_dir / ".headless-stage-stamp.json").write_text('{"slot":"_a"}', encoding="utf-8")
+
+            with (
+                mock.patch.object(
+                    hmv,
+                    "read_config",
+                    return_value={
+                        "BOOT_DEVICE": "4744000.mmc",
+                        "WIFI_MODULE": "ath10k_snoc",
+                        "VENDOR_MODULES": "ath10k_snoc",
+                        "QCOM_FIRMWARE_SUBDIR": "qcom/sm6225/xiaomi/xun",
+                        "QCOM_AUDIOREACH_TPLG": "",
+                    },
+                ),
+                mock.patch.object(hmv, "wait_for_super_device", return_value=pathlib.Path("/dev/mmcblk0p60")),
+                mock.patch.object(hmv, "read_slot_suffix", return_value="_b"),
+                mock.patch.object(hmv, "mount_vendor", return_value=False),
+                mock.patch.object(hmv, "QCOM_FW_UPDATES_DIR", updates),
+                mock.patch.object(hmv, "QCOM_FW_MOUNT_BASE", root / "mnt"),
+            ):
+                rc = hmv.main(["--mountpoint", str(vendor_mnt), "--no-modprobe"])
+
+            self.assertEqual(rc, 1)
+            # Prior-slot staged files & managed symlinks MUST be purged on mount failure!
+            self.assertFalse((xun_dir / "adsp.mbn").exists())
+            self.assertFalse((xun_dir / ".headless-stage-stamp.json").exists())
+            self.assertFalse((updates / "qcom/gmu_gen70000.bin").is_symlink())
+            self.assertFalse((updates / "qca/cmbtfw13.tlv").is_symlink())
+            # User overrides MUST still remain intact!
+            self.assertEqual(user_venus.read_bytes(), b"USER_REGULAR_VENUS")
+            self.assertEqual(user_sqe_link.readlink(), custom_sqe_target)
 
 
 if __name__ == "__main__":

@@ -373,6 +373,7 @@ _KNOWN_DEVICE_BOOT_PROFILES: dict[str, tuple[int, tuple[str, ...], tuple[str, ..
     "raven": (4, ("boot", "vendor_boot", "dtbo"), ()),
     "oriole": (4, ("boot", "vendor_boot", "dtbo"), ()),
     "pdx223": (4, ("boot", "vendor_boot", "dtbo"), ("firmware", "arch_timer", "tlmm")),
+    "xun": (4, ("boot", "init_boot", "vendor_boot", "dtbo"), ("firmware", "arch_timer", "tlmm")),
 }
 
 

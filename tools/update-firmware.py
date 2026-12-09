@@ -116,10 +116,11 @@ FORBIDDEN_PARTITIONS = frozenset(
         "pvmfw",
         "pvmfw_a",
         "pvmfw_b",
-        # Critical Sony/Qualcomm calibration, trim-area, and modem NV partitions (defense-in-depth).
+        # Critical Sony/Xiaomi/Qualcomm calibration, trim-area, OEM cust, and modem NV partitions (defense-in-depth).
         "ta",
         "ltabel",
         "ltalabel",
+        "cust",
         "modemst1",
         "modemst2",
         "fsg",

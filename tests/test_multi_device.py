@@ -2734,6 +2734,53 @@ class PortableHwStatusTests(unittest.TestCase):
             self.assertTrue(rep["subsystems"]["buttons"]["ready"])
             self.assertNotIn("edge_tpu", rep["subsystems"])
 
+    def test_xun_device_profile_and_os_upgrade_registration(self) -> None:
+        if os.name == "posix":
+            res = subprocess.run(
+                [
+                    "bash",
+                    "-c",
+                    'set -euo pipefail; source "$1"; source "$2"; '
+                    'printf "%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s" '
+                    '"$DEVICE_CODENAME" "$DEVICE_SOC" "$KERNEL_BACKEND" "$BOOT_HEADER_VERSION" '
+                    '"$HAS_INIT_BOOT" "$HAS_VENDOR_BOOT" "$HAS_DTBO" "$BOOT_DEVICE" '
+                    '"$DISABLE_SERVICES" "$BOOTCTRL_BACKEND" "$REQUIRED_DTB_SYMBOLS"',
+                    "_",
+                    str(REPO_ROOT / "kernel" / "VERSIONS.env"),
+                    str(REPO_ROOT / "devices" / "xun" / "device.env"),
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(
+                res.stdout,
+                "xun|sm6225|mainline|4|1|1|1|4744000.mmc||none|firmware arch_timer tlmm",
+            )
+
+        # Verify os-upgrade knows xun's exact Header v4 split init_boot partition layout
+        os_upgrade_path = REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / "sbin" / "os-upgrade"
+        ou_loader = importlib.machinery.SourceFileLoader("headless_os_upgrade_xun", str(os_upgrade_path))
+        ou_spec = importlib.util.spec_from_file_location("headless_os_upgrade_xun", os_upgrade_path, loader=ou_loader)
+        assert ou_spec and ou_spec.loader
+        ou_mod = importlib.util.module_from_spec(ou_spec)
+        sys.modules[ou_spec.name] = ou_mod
+        ou_spec.loader.exec_module(ou_mod)
+        xun_prof = ou_mod._KNOWN_DEVICE_BOOT_PROFILES.get("xun")
+        self.assertEqual(
+            xun_prof,
+            (4, ("boot", "init_boot", "vendor_boot", "dtbo"), ("firmware", "arch_timer", "tlmm")),
+        )
+
+        # Verify audio-ctl recognizes sm6225 AudioReach token
+        audio_ctl_path = REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / "bin" / "audio-ctl"
+        ac_loader = importlib.machinery.SourceFileLoader("headless_audio_ctl_xun", str(audio_ctl_path))
+        ac_spec = importlib.util.spec_from_file_location("headless_audio_ctl_xun", audio_ctl_path, loader=ac_loader)
+        assert ac_spec and ac_spec.loader
+        ac_mod = importlib.util.module_from_spec(ac_spec)
+        ac_spec.loader.exec_module(ac_mod)
+        self.assertIn("sm6225", ac_mod.QCOM_AUDIOREACH_TOKENS)
+
 
 if __name__ == "__main__":
     unittest.main()

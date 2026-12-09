@@ -490,6 +490,10 @@ QCOM_FW_MOUNT_BASE = pathlib.Path("/run/headless-firmware")
 QCOM_FW_BASE_DIR = pathlib.Path("/lib/firmware")
 QCOM_FW_UPDATES_DIR = pathlib.Path("/lib/firmware/updates")
 QCOM_SUBDIR_RE = re.compile(r"^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*$")
+QCOM_WCN39XX_BT_FW_RE = re.compile(r"^(?:c[mr]btfw[0-9a-f]{2}\.tlv|c[mr]nv[0-9a-f]{2}[a-z0-9._-]*\.bin)$")
+QCOM_MODEM_WLAN_EXTRA_RE = re.compile(r"^(?:wlanmdsp\.mbn|bdwlan[A-Za-z0-9._-]*|bd84[A-Za-z0-9._-]*)$")
+QCOM_VENUS6_SUBDIR_PREFIXES = ("qcom/sm6225/", "qcom/sm6115/", "qcom/qcm2290/")
+QCOM_VENUS6_SUBDIRS = ("qcom/sm6225", "qcom/sm6115", "qcom/qcm2290")
 MAX_PIL_MBN_SIZE = 256 * 1024 * 1024  # 256 MiB sanity cap against hostile ELF offsets
 SERIALNO_RE = re.compile(r'(?:^|\s)androidboot\.serialno\s*=\s*"?([A-Za-z0-9_-]+)"?(?=$|\s)')
 ATH11K_BOARD_MAGIC = b"QCA-ATH11K-BOARD\x00"
@@ -845,19 +849,216 @@ def _mount_readonly_part(
     return None
 
 
-def _symlink_fw(src: pathlib.Path, dst: pathlib.Path) -> None:
+def _symlink_fw(src: pathlib.Path, dst: pathlib.Path) -> bool:
     try:
         dst.parent.mkdir(parents=True, exist_ok=True)
         if dst.is_symlink() and dst.readlink() == src:
-            return
+            return True
         if dst.is_dir() and not dst.is_symlink():
             print(f"[mount-vendor] WARN: refusing to replace directory {dst} with symlink", file=sys.stderr)
-            return
+            return False
         if dst.is_symlink() or dst.exists():
             dst.unlink()
         dst.symlink_to(src)
+        return True
     except OSError as exc:
         print(f"[mount-vendor] WARN: failed to link {dst} -> {src}: {exc}", file=sys.stderr)
+        return False
+
+
+def _collect_pil_inputs(
+    root: pathlib.Path,
+    mdt_cand: pathlib.Path,
+) -> tuple[pathlib.Path, list[pathlib.Path]] | None:
+    """Resolve a split PIL .mdt image and validate all sibling .b* segments inside root.
+
+    Returns (resolved_mdt, [resolved_mdt, resolved_b00, ...]) when valid, or None if
+    mdt_cand is absent or any segment escapes the verified root.
+    """
+    mdt_resolved = _safe_regular_source(root, mdt_cand)
+    if mdt_resolved is None:
+        return None
+    stem = mdt_resolved.stem
+    inputs: list[pathlib.Path] = [mdt_resolved]
+    try:
+        siblings = sorted(mdt_resolved.parent.glob(f"{stem}.b*"))
+    except OSError:
+        return None
+    for seg in siblings:
+        seg_resolved = _safe_regular_source(root, seg)
+        if seg_resolved is None:
+            print(
+                f"[mount-vendor] WARN: PIL segment {seg} for {mdt_cand.name} is unreadable or escapes {root}; skipping",
+                file=sys.stderr,
+            )
+            return None
+        inputs.append(seg_resolved)
+    return mdt_resolved, inputs
+
+
+def _is_owned_fw_symlink(path: pathlib.Path, managed_roots: tuple[pathlib.Path, ...]) -> bool:
+    """Return True iff path is a symlink whose target resolves inside one of managed_roots."""
+    if not path.is_symlink():
+        return False
+    try:
+        raw_target = path.readlink()
+    except OSError:
+        return False
+    norm_target = pathlib.Path(
+        os.path.normpath(str(raw_target if raw_target.is_absolute() else (path.parent / raw_target)))
+    )
+    resolved_target: pathlib.Path | None = None
+    try:
+        resolved_target = path.resolve(strict=True)
+    except OSError:
+        resolved_target = None
+
+    for root in managed_roots:
+        candidates = [pathlib.Path(os.path.normpath(str(root)))]
+        try:
+            candidates.append(root.resolve())
+        except OSError:
+            pass
+        for r in candidates:
+            if norm_target.is_relative_to(r):
+                return True
+            if resolved_target is not None and resolved_target.is_relative_to(r):
+                return True
+    return False
+
+
+def _read_managed_links(managed_links_path: pathlib.Path) -> dict[str, str]:
+    try:
+        if managed_links_path.is_file() and not managed_links_path.is_symlink():
+            loaded = json.loads(managed_links_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                return {str(k): str(v) for k, v in loaded.items() if isinstance(k, str) and isinstance(v, str)}
+    except (OSError, ValueError):
+        pass
+    return {}
+
+
+def _reconcile_external_fw_links(
+    *,
+    staged_external_links: dict[str, str],
+    prev_managed_links: dict[str, str],
+    managed_links_path: pathlib.Path,
+    managed_roots: tuple[pathlib.Path, ...],
+    updates_root: pathlib.Path,
+    is_venus6_soc: bool,
+) -> None:
+    """Remove stale mount-vendor-owned symlinks outside target_dir while preserving user overrides."""
+    updates_root_norm = pathlib.Path(os.path.normpath(str(updates_root)))
+    for rel_dst, prev_target in prev_managed_links.items():
+        if rel_dst in staged_external_links:
+            continue
+        if not rel_dst or rel_dst.startswith("/") or ".." in pathlib.PurePosixPath(rel_dst).parts:
+            continue
+        cand = updates_root / rel_dst
+        if not pathlib.Path(os.path.normpath(str(cand))).is_relative_to(updates_root_norm):
+            continue
+        if not cand.is_symlink():
+            continue
+        try:
+            cur_target = str(cand.readlink())
+        except OSError:
+            continue
+        if cur_target == prev_target or _is_owned_fw_symlink(cand, managed_roots):
+            try:
+                cand.unlink()
+            except OSError as exc:
+                print(f"[mount-vendor] WARN: failed to remove stale managed symlink {cand}: {exc}", file=sys.stderr)
+
+    reconcile_candidates: list[pathlib.Path] = [
+        updates_root / "qcom" / "a730_sqe.fw",
+        updates_root / "qcom" / "gmu_gen70000.bin",
+    ]
+    if is_venus6_soc:
+        reconcile_candidates.append(updates_root / "qcom" / "venus-6.0" / "venus.mbn")
+    cirrus_dir = updates_root / "cirrus"
+    if cirrus_dir.is_dir() and not cirrus_dir.is_symlink():
+        reconcile_candidates.extend(sorted(cirrus_dir.glob("*cs35l41*")))
+    qca_dir = updates_root / "qca"
+    if qca_dir.is_dir() and not qca_dir.is_symlink():
+        for entry in sorted(qca_dir.iterdir()):
+            ename = entry.name.lower()
+            if (
+                ename == "wcnhpbtfw21.tlv"
+                or ename.startswith("wcnhpnv21.")
+                or bool(QCOM_WCN39XX_BT_FW_RE.match(ename))
+            ):
+                reconcile_candidates.append(entry)
+    for cand in reconcile_candidates:
+        try:
+            rel_dst = cand.relative_to(updates_root).as_posix()
+        except ValueError:
+            continue
+        if rel_dst in staged_external_links:
+            continue
+        if _is_owned_fw_symlink(cand, managed_roots):
+            try:
+                cand.unlink()
+            except OSError as exc:
+                print(f"[mount-vendor] WARN: failed to remove stale firmware symlink {cand}: {exc}", file=sys.stderr)
+
+    try:
+        if staged_external_links:
+            _atomic_write_bytes(
+                managed_links_path,
+                json.dumps(staged_external_links, sort_keys=True).encode("utf-8"),
+                mode=0o644,
+            )
+        elif managed_links_path.is_symlink() or managed_links_path.exists():
+            managed_links_path.unlink()
+    except OSError as exc:
+        print(f"[mount-vendor] WARN: failed to update managed links state {managed_links_path}: {exc}", file=sys.stderr)
+
+
+def purge_qcom_staged_firmware(
+    *,
+    subdir: str,
+    vendor_mount: pathlib.Path,
+    updates_root: pathlib.Path | None = None,
+    mount_base: pathlib.Path | None = None,
+) -> None:
+    """Clear prior-slot staged firmware and managed symlinks when active-slot vendor mount fails."""
+    updates_root = QCOM_FW_UPDATES_DIR if updates_root is None else updates_root
+    mount_base = QCOM_FW_MOUNT_BASE if mount_base is None else mount_base
+    subdir_clean = subdir.strip().strip("/")
+    if not subdir_clean or not QCOM_SUBDIR_RE.match(subdir_clean) or ".." in subdir_clean.split("/"):
+        return
+    if not updates_root.is_dir():
+        return
+
+    target_dir = updates_root / subdir_clean
+    managed_links_path = target_dir / ".headless-managed-links.json"
+    stamp_path = target_dir / ".headless-stage-stamp.json"
+    prev_managed_links = _read_managed_links(managed_links_path)
+    is_venus6_soc = subdir_clean in QCOM_VENUS6_SUBDIRS or subdir_clean.startswith(QCOM_VENUS6_SUBDIR_PREFIXES)
+
+    if target_dir.is_dir() and not target_dir.is_symlink():
+        if stamp_path.is_symlink() or stamp_path.exists():
+            try:
+                stamp_path.unlink()
+            except OSError as exc:
+                print(f"[mount-vendor] WARN: failed to clear stage stamp {stamp_path}: {exc}", file=sys.stderr)
+        for stale in list(target_dir.iterdir()):
+            if stale == managed_links_path:
+                continue
+            try:
+                if stale.is_symlink() or stale.is_file():
+                    stale.unlink()
+            except OSError as exc:
+                print(f"[mount-vendor] WARN: failed to remove stale staged file {stale}: {exc}", file=sys.stderr)
+
+    _reconcile_external_fw_links(
+        staged_external_links={},
+        prev_managed_links=prev_managed_links,
+        managed_links_path=managed_links_path,
+        managed_roots=(vendor_mount, mount_base, target_dir),
+        updates_root=updates_root,
+        is_venus6_soc=is_venus6_soc,
+    )
 
 
 def stage_qcom_firmware(
@@ -867,11 +1068,14 @@ def stage_qcom_firmware(
     boot_device: str,
     preferred_suffix: str | None,
     audioreach_tplg: str = "",
-    updates_root: pathlib.Path = QCOM_FW_UPDATES_DIR,
-    mount_base: pathlib.Path = QCOM_FW_MOUNT_BASE,
-    firmware_root: pathlib.Path = QCOM_FW_BASE_DIR,
+    updates_root: pathlib.Path | None = None,
+    mount_base: pathlib.Path | None = None,
+    firmware_root: pathlib.Path | None = None,
 ) -> None:
     """Stage Qualcomm mainline firmware at runtime from read-only factory partitions (best-effort)."""
+    updates_root = QCOM_FW_UPDATES_DIR if updates_root is None else updates_root
+    mount_base = QCOM_FW_MOUNT_BASE if mount_base is None else mount_base
+    firmware_root = QCOM_FW_BASE_DIR if firmware_root is None else firmware_root
     subdir_clean = subdir.strip().strip("/")
     if not subdir_clean or not QCOM_SUBDIR_RE.match(subdir_clean) or ".." in subdir_clean.split("/"):
         print(f"[mount-vendor] WARN: ignoring unsafe QCOM_FIRMWARE_SUBDIR={subdir!r}", file=sys.stderr)
@@ -892,17 +1096,36 @@ def stage_qcom_firmware(
     # factory OTA (even one preserving file sizes and mtimes) always invalidates cached
     # .mbn/.jsn files and regenerates them from the installed firmware.
     stamp_path = target_dir / ".headless-stage-stamp.json"
+    managed_links_path = target_dir / ".headless-managed-links.json"
+    prev_managed_links = _read_managed_links(managed_links_path)
+
+    ven_fw = vendor_mount / "firmware"
+    ven_fw_ok = ven_fw.is_dir() and not ven_fw.is_symlink()
+    is_venus6_soc = subdir_clean in QCOM_VENUS6_SUBDIRS or subdir_clean.startswith(QCOM_VENUS6_SUBDIR_PREFIXES)
     modem_entries: list[list[object]] = []
-    modem_hash_ok = True
+    vendor_pil_entries: list[list[object]] = []
+    modem_pil_resolved: dict[str, pathlib.Path] = {}
+    vendor_pil_resolved: dict[str, pathlib.Path] = {}
+    hash_ok = True
     if modem_mnt is not None:
         modem_img = modem_mnt / "image"
         if modem_img.is_dir() and not modem_img.is_symlink():
+            modem_root_resolved = modem_mnt.resolve()
+            for dsp in ("adsp", "cdsp", "slpi", "modem"):
+                pil_info = _collect_pil_inputs(modem_mnt, modem_img / f"{dsp}.mdt")
+                if pil_info is None:
+                    continue
+                mdt_res, pil_files = pil_info
+                modem_pil_resolved[dsp] = mdt_res
+                for pf in pil_files:
+                    try:
+                        rel_key = pf.relative_to(modem_root_resolved).as_posix()
+                        modem_entries.append([f"{dsp}:{rel_key}", pf.stat().st_size, _sha256_file(pf)])
+                    except OSError:
+                        hash_ok = False
             for name in sorted(p.name for p in modem_img.iterdir()):
                 cand = modem_img / name
-                if not (
-                    name.endswith(".jsn")
-                    or any(name == f"{d}.mdt" or name.startswith(f"{d}.b") for d in ("adsp", "cdsp", "slpi", "modem"))
-                ):
+                if not (name.endswith(".jsn") or bool(QCOM_MODEM_WLAN_EXTRA_RE.match(name))):
                     continue
                 resolved = _safe_regular_source(modem_mnt, cand)
                 if resolved is None:
@@ -910,17 +1133,33 @@ def stage_qcom_firmware(
                 try:
                     modem_entries.append([name, resolved.stat().st_size, _sha256_file(resolved)])
                 except OSError:
-                    modem_hash_ok = False
+                    hash_ok = False
 
-    stamp_payload = json.dumps(
-        {
-            "slot": preferred_suffix or "",
-            "modem_files": modem_entries,
-        },
-        sort_keys=True,
-    )
+    if ven_fw_ok:
+        vendor_root_resolved = vendor_mount.resolve()
+        ven_pil_stems = ("a610_zap", "venus") if is_venus6_soc else ("a610_zap",)
+        for stem in ven_pil_stems:
+            pil_info = _collect_pil_inputs(vendor_mount, ven_fw / f"{stem}.mdt")
+            if pil_info is None:
+                continue
+            mdt_res, pil_files = pil_info
+            vendor_pil_resolved[stem] = mdt_res
+            for pf in pil_files:
+                try:
+                    rel_key = pf.relative_to(vendor_root_resolved).as_posix()
+                    vendor_pil_entries.append([f"{stem}:{rel_key}", pf.stat().st_size, _sha256_file(pf)])
+                except OSError:
+                    hash_ok = False
+
+    stamp_obj: dict[str, object] = {
+        "slot": preferred_suffix or "",
+        "modem_files": modem_entries,
+    }
+    if vendor_pil_entries:
+        stamp_obj["vendor_pil_files"] = vendor_pil_entries
+    stamp_payload = json.dumps(stamp_obj, sort_keys=True)
     cache_valid = False
-    if modem_hash_ok:
+    if hash_ok:
         try:
             if stamp_path.is_file() and not stamp_path.is_symlink():
                 cache_valid = stamp_path.read_text(encoding="utf-8") == stamp_payload
@@ -940,28 +1179,61 @@ def stage_qcom_firmware(
                 print(f"[mount-vendor] WARN: failed to invalidate old stage stamp {stamp_path}: {exc}", file=sys.stderr)
         if stamp_cleared:
             for stale in list(target_dir.iterdir()):
+                if stale == managed_links_path:
+                    continue
                 try:
                     if stale.is_symlink() or stale.is_file():
                         stale.unlink()
                 except OSError as exc:
                     print(f"[mount-vendor] WARN: failed to remove stale staged file {stale}: {exc}", file=sys.stderr)
 
+    stage_ok = True
+    staged_external_links: dict[str, str] = {}
+    managed_roots = (vendor_mount, mount_base, target_dir)
+
+    def _link_external(src: pathlib.Path, dst: pathlib.Path) -> None:
+        try:
+            rel = dst.relative_to(updates_root).as_posix()
+        except ValueError:
+            rel = ""
+        # Preserve any local user override (regular file or custom symlink pointing outside
+        # mount-vendor's managed roots) instead of overwriting it with factory firmware.
+        if dst.is_dir() and not dst.is_symlink():
+            print(f"[mount-vendor] WARN: refusing to replace directory {dst} with symlink", file=sys.stderr)
+            return
+        if dst.is_symlink():
+            try:
+                cur_target = str(dst.readlink())
+            except OSError:
+                cur_target = ""
+            is_managed = (bool(rel) and prev_managed_links.get(rel) == cur_target) or _is_owned_fw_symlink(
+                dst, managed_roots
+            )
+            if not is_managed:
+                print(f"[mount-vendor] preserving user firmware symlink override {dst} -> {cur_target}")
+                return
+        elif dst.exists():
+            print(f"[mount-vendor] preserving local firmware override {dst}")
+            return
+
+        if _symlink_fw(src, dst) and rel:
+            staged_external_links[rel] = str(src)
+
     if modem_mnt is not None and (cache_valid or stamp_cleared):
         modem_img = modem_mnt / "image"
-        stage_ok = True
         for dsp in ("adsp", "cdsp", "slpi", "modem"):
-            mdt = modem_img / f"{dsp}.mdt"
+            mdt_res = modem_pil_resolved.get(dsp)
             out_mbn = target_dir / f"{dsp}.mbn"
-            if _safe_regular_source(modem_mnt, mdt) is None:
+            if mdt_res is None:
                 continue
             try:
                 if cache_valid and out_mbn.is_file() and not out_mbn.is_symlink() and out_mbn.stat().st_size > 0:
                     continue
-                sz = pil_squash(mdt, out_mbn)
+                sz = pil_squash(mdt_res, out_mbn)
                 print(f"[mount-vendor] squashed {dsp}.mbn ({sz} bytes) -> {out_mbn}")
             except (OSError, ValueError, OverflowError) as exc:
                 stage_ok = False
-                print(f"[mount-vendor] WARN: failed to squash {mdt}: {exc}", file=sys.stderr)
+                print(f"[mount-vendor] WARN: failed to squash {mdt_res}: {exc}", file=sys.stderr)
 
         if modem_img.is_dir() and not modem_img.is_symlink():
             for jsn in sorted(modem_img.glob("*.jsn")):
@@ -976,27 +1248,72 @@ def stage_qcom_firmware(
                     stage_ok = False
                     print(f"[mount-vendor] WARN: failed to copy {jsn.name}: {exc}", file=sys.stderr)
 
-        if stage_ok and modem_hash_ok and not cache_valid:
-            try:
-                _atomic_write_bytes(stamp_path, stamp_payload.encode("utf-8"), mode=0o644)
-            except OSError as exc:
-                print(f"[mount-vendor] WARN: failed to write stage stamp {stamp_path}: {exc}", file=sys.stderr)
+            # Stage WCN3990 SNOC Wi-Fi modem DSP helper (wlanmdsp.mbn) and board data when present.
+            for extra in sorted(p for p in modem_img.iterdir() if QCOM_MODEM_WLAN_EXTRA_RE.match(p.name)):
+                if _safe_regular_source(modem_mnt, extra) is None:
+                    continue
+                dst_extra = target_dir / extra.name
+                try:
+                    if cache_valid and dst_extra.is_file() and not dst_extra.is_symlink():
+                        continue
+                    _atomic_copy_file(extra, dst_extra, mode=0o644)
+                except OSError as exc:
+                    stage_ok = False
+                    print(f"[mount-vendor] WARN: failed to copy {extra.name}: {exc}", file=sys.stderr)
 
-    # 2. Link GPU + WCN6855 board calibration files from read-only /vendor.
-    ven_fw = vendor_mount / "firmware"
-    ven_fw_ok = ven_fw.is_dir() and not ven_fw.is_symlink()
+    # 2. Link/squash GPU, Venus video, amp, and WCN board calibration files from read-only /vendor.
     if ven_fw_ok:
         zap = _safe_regular_source(vendor_mount, ven_fw / "a730_zap.mbn")
         if zap is not None:
             _symlink_fw(zap, target_dir / "a730_zap.mbn")
+        zap610_mbn = _safe_regular_source(vendor_mount, ven_fw / "a610_zap.mbn")
+        if zap610_mbn is not None:
+            _symlink_fw(zap610_mbn, target_dir / "a610_zap.mbn")
+        elif cache_valid or stamp_cleared:
+            zap610_mdt = vendor_pil_resolved.get("a610_zap")
+            if zap610_mdt is not None:
+                out_a610 = target_dir / "a610_zap.mbn"
+                try:
+                    if not (cache_valid and out_a610.is_file() and not out_a610.is_symlink() and out_a610.stat().st_size > 0):
+                        sz = pil_squash(zap610_mdt, out_a610)
+                        print(f"[mount-vendor] squashed a610_zap.mbn ({sz} bytes) -> {out_a610}")
+                except (OSError, ValueError, OverflowError) as exc:
+                    stage_ok = False
+                    print(f"[mount-vendor] WARN: failed to squash {zap610_mdt}: {exc}", file=sys.stderr)
+        if is_venus6_soc:
+            venus6_dst = updates_root / "qcom" / "venus-6.0" / "venus.mbn"
+            venus_src = (
+                _safe_regular_source(vendor_mount, ven_fw / "venus.mbn")
+                or _safe_regular_source(vendor_mount, ven_fw / "vpu20_1v.mbn")
+            )
+            if venus_src is not None:
+                _link_external(venus_src, venus6_dst)
+            elif cache_valid or stamp_cleared:
+                venus_mdt = vendor_pil_resolved.get("venus")
+                if venus_mdt is not None:
+                    out_venus = target_dir / "venus.mbn"
+                    try:
+                        if not (cache_valid and out_venus.is_file() and not out_venus.is_symlink() and out_venus.stat().st_size > 0):
+                            sz = pil_squash(venus_mdt, out_venus)
+                            print(f"[mount-vendor] squashed venus.mbn ({sz} bytes) -> {out_venus}")
+                        _link_external(out_venus, venus6_dst)
+                    except (OSError, ValueError, OverflowError) as exc:
+                        stage_ok = False
+                        print(f"[mount-vendor] WARN: failed to squash {venus_mdt}: {exc}", file=sys.stderr)
         for gpu_fw in ("a730_sqe.fw", "gmu_gen70000.bin"):
             src_gpu = _safe_regular_source(vendor_mount, ven_fw / gpu_fw)
             if src_gpu is not None:
-                _symlink_fw(src_gpu, updates_root / "qcom" / gpu_fw)
+                _link_external(src_gpu, updates_root / "qcom" / gpu_fw)
         for amp_fw in sorted(ven_fw.glob("*cs35l41*")):
             src_amp = _safe_regular_source(vendor_mount, amp_fw)
             if src_amp is not None:
-                _symlink_fw(src_amp, updates_root / "cirrus" / src_amp.name)
+                _link_external(src_amp, updates_root / "cirrus" / src_amp.name)
+
+    if (modem_mnt is not None or bool(vendor_pil_entries)) and (cache_valid or stamp_cleared) and stage_ok and hash_ok and not cache_valid:
+        try:
+            _atomic_write_bytes(stamp_path, stamp_payload.encode("utf-8"), mode=0o644)
+        except OSError as exc:
+            print(f"[mount-vendor] WARN: failed to write stage stamp {stamp_path}: {exc}", file=sys.stderr)
 
     # Detect device WCN6855 board_id (e.g. bdwlan.e8d -> 0x8d) for Bluetooth NVM selection.
     # Do NOT symlink Android WLAN.HSP.2.0 bdwlan.eXX or regdb.bin over Linux ath11k's
@@ -1046,14 +1363,34 @@ def stage_qcom_firmware(
         if bt_img.is_dir() and not bt_img.is_symlink():
             bt_fw = _safe_regular_source(bt_mnt, bt_img / "hpbtfw21.tlv")
             if bt_fw is not None:
-                _symlink_fw(bt_fw, updates_root / "qca" / "wcnhpbtfw21.tlv")
+                _link_external(bt_fw, updates_root / "qca" / "wcnhpbtfw21.tlv")
             if board_hex:
                 bt_nv_board = _safe_regular_source(bt_mnt, bt_img / f"hpnv21.b{board_hex}")
                 if bt_nv_board is not None:
-                    _symlink_fw(bt_nv_board, updates_root / "qca" / f"wcnhpnv21.b{board_hex}")
+                    _link_external(bt_nv_board, updates_root / "qca" / f"wcnhpnv21.b{board_hex}")
             bt_nv_gen = _safe_regular_source(bt_mnt, bt_img / "hpnv21.bin")
             if bt_nv_gen is not None:
-                _symlink_fw(bt_nv_gen, updates_root / "qca" / "wcnhpnv21.bin")
+                _link_external(bt_nv_gen, updates_root / "qca" / "wcnhpnv21.bin")
+
+            # WCN3950 (cm*) and WCN3990/3991/3998 (cr*) Cherokee Bluetooth rampatch + NVM.
+            for entry in sorted(bt_img.iterdir()):
+                lname = entry.name.lower()
+                if QCOM_WCN39XX_BT_FW_RE.match(lname):
+                    src_bt = _safe_regular_source(bt_mnt, entry)
+                    if src_bt is not None:
+                        _link_external(src_bt, updates_root / "qca" / lname)
+
+    # Reconcile managed external firmware symlinks on EVERY staging attempt (including rejected
+    # bluetooth/modem mounts, missing /vendor/firmware, or slot switches) so stale slot overrides
+    # or dangling links never survive, while preserving any user-owned regular files or links.
+    _reconcile_external_fw_links(
+        staged_external_links=staged_external_links,
+        prev_managed_links=prev_managed_links,
+        managed_links_path=managed_links_path,
+        managed_roots=managed_roots,
+        updates_root=updates_root,
+        is_venus6_soc=is_venus6_soc,
+    )
 
     # 4. Optional AudioReach topology fallback symlink (e.g. dst_rel=src_rel under /lib/firmware).
     tplg_spec = audioreach_tplg.strip()
@@ -1317,8 +1654,12 @@ def main(argv: list[str] | None = None) -> int:
 
     cfg = read_config()
     vendor_mods = resolve_vendor_modules(cfg)
+    qcom_subdir = cfg.get("QCOM_FIRMWARE_SUBDIR", "").strip()
+    is_qcom = bool(qcom_subdir)
     super_dev = wait_for_super_device(cfg["BOOT_DEVICE"], args.wait_seconds)
     if super_dev is None:
+        if qcom_subdir:
+            purge_qcom_staged_firmware(subdir=qcom_subdir, vendor_mount=args.mountpoint)
         if vendor_mods:
             print(
                 f"[mount-vendor] ERROR: super partition not found after {args.wait_seconds}s "
@@ -1330,8 +1671,6 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     suffix = read_slot_suffix()
-    qcom_subdir = cfg.get("QCOM_FIRMWARE_SUBDIR", "").strip()
-    is_qcom = bool(qcom_subdir)
     if not mount_vendor(
         super_dev,
         args.mountpoint,
@@ -1339,6 +1678,8 @@ def main(argv: list[str] | None = None) -> int:
         noexec=is_qcom,
         allow_slot_fallback=not is_qcom,
     ):
+        if qcom_subdir:
+            purge_qcom_staged_firmware(subdir=qcom_subdir, vendor_mount=args.mountpoint)
         return 1
 
     if qcom_subdir:

@@ -48,6 +48,7 @@ AOC_CARD_TOKENS = ("googleaocsndcar", "aoc-snd-card", "google,aoc-snd-card")
 QCOM_AUDIOREACH_TOKENS = (
     "sonyxperia1iv",
     "sony-xperia-1-iv",
+    "sm6225",
     "sm8450",
     "sm8550",
     "sm8650",

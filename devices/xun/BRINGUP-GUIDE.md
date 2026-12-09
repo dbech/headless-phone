@@ -1,0 +1,376 @@
+# Xiaomi Redmi Pad SE (`xun`) — Hardware Bring-Up & Contributor Handoff Guide
+
+This guide is written for **both a human contributor and an AI coding agent** taking over this branch with a physical **Xiaomi Redmi Pad SE 11"** (`xun`, models `23073RPBFG` Global / `23073RPBFC` China) in hand.
+
+> **Check your hardware first!** This profile targets the **11-inch Xiaomi Redmi Pad SE (2023, codename `xun`, Qualcomm Snapdragon 680 / SM6225)**. It is **not** for the **Redmi Pad SE 8.7** (2024, codenames `flare` Wi-Fi / `spark` 4G, MediaTek Helio G85). Do not flash `xun` images onto `flare` or `spark`.
+
+Everything that can be prepared and verified without physical hardware is already wired up on this branch. Follow the phases below in order. **Do not skip safety checks**, and **never promote `xun` out of `experimental` until every applicable check in Phase 4 passes on real hardware** (see [`docs/device-parity-checklist.md`](../../docs/device-parity-checklist.md)).
+
+---
+
+## 0. Current Branch Status (What Is Done vs. Needs Hardware)
+
+### Already implemented & verified offline on this branch
+- **Device profile:** [`devices/xun/device.env`](device.env), [`devices/xun/kernel.fragment`](kernel.fragment), [`devices/xun/modules.boot`](modules.boot) (zero Stage 1 `.ko` modules — eMMC, PM6125, USB-C DWC3, and configfs CDC ACM are built-in `=y`), and [`devices/xun/dtbo-noop.dts`](dtbo-noop.dts) (`qcom,msm-id = <0x206 0x10000>`, `qcom,board-id = <0x20022 0>`, `qcom,pmic-id = <0x2d 0 0 0>`).
+- **Mainline Linux backend (`KERNEL_BACKEND="mainline"`):** Pinned to `sm6225-mainline` Linux **7.2.9** (`https://gitlab.nura.eco/sm6225-mainline/kernels/linux-v.7.2.1.git`, branch `stable-sm6225`, commit `b8463e4b9111517f89da970d1e1145b851ce8d48`).
+- **Cleanly separated kernel patches under [`devices/xun/patches/`](patches/):**
+  1. `0001-arm64-dts-qcom-add-xiaomi-xun-headless-dts.patch` *(upstreamable)* — Adds `arch/arm64/boot/dts/qcom/sm6225-xiaomi-xun.dts` + Makefile entry: eMMC 5.1 (`sdhc_1` / `4744000.mmc`), microSD (`sdhc_2` / `4784000.mmc`, GPIO 88 active-low CD + `sdhci-caps-mask`), fixed-peripheral High-Speed USB-C gadget (`usb_dwc3` for Stage 1/2 `ttyGS0` console), `i2c1` bus enabled for Phase 4 read-only probing of WUSB3801 (`0x60`) and the charger IC (`0x6a`), WCN3990 SNOC Wi-Fi + WCN3950 UART3 Bluetooth (`qcom,wcn3950-bt`), Adreno 610 headless render GPU, Venus 6.0 hardware video codec, ADSP/CDSP/MPSS remoteprocs, physical keys + Hall lid switch, `ramoops@5d000000` pstore, `qcom,pshold` shutdown, and early-boot IPS LCD backlight shutoff (KTZ8866 enable GPIO 102 hogged low; `&mdss`/`&dispcc` left disabled).
+  2. `0002-arm64-dts-qcom-sm6225-xun-xiaomi-abl-compat.patch` *(downstream Xiaomi ABL only — **experimental bring-up hypothesis**)* — Adds base DTB `qcom,msm-id`/`qcom,board-id`, dynamic ABL-fillable `/memory` (replaces `memory@80000000` so a single DTB can cover 4/6/8 GB SKUs if ABL populates `/memory`), `/chosen`, `/ddr-regions`, and `/__symbols__/{firmware,arch_timer,tlmm}` for `libufdt` overlay merging. *(Note: the published community `xun` Linux port boots via a boot-shim supplying its own DTB/memory map; direct 4-image stock ABL boot is unverified until Stage 1 confirms DTB selection and full RAM via `grep '^MemTotal:' /proc/meminfo`!)*
+- **Zero-blob runtime firmware staging ([`rootfs/overlay/usr/local/sbin/mount-vendor`](../../rootfs/overlay/usr/local/sbin/mount-vendor)):**
+  - Mounts stock `super` (`vendor_<slot>`, EROFS) block-level read-only (`ro=1`, `ro,nosuid,nodev,noexec`), plus active-slot `modem_<slot>` and `bluetooth_<slot>` read-only VFAT.
+  - Squashes split PIL ELF `.mdt` + `.bNN` segments into `/lib/firmware/updates/qcom/sm6225/xiaomi/xun/{adsp,cdsp,modem,a610_zap}.mbn` and `qcom/venus-6.0/venus.mbn`, stages `*.jsn`, `wlanmdsp.mbn`, and `bdwlan*`/`bd84*`, and links WCN3950 (`cmbtfw*.tlv`/`cmnv*.bin`, requested by `qcom,wcn3950-bt`) and WCN3990 (`crbtfw*.tlv`/`crnv*.bin`) Bluetooth firmware directly under `/lib/firmware/updates/qca/` with deterministic per-device BD_ADDR setup via the kernel Bluetooth MGMT socket. Reconciles owned firmware symlinks on every boot so stale slot links never survive a rejected mount or slot switch.
+- **Networking, OTA & Telemetry parity:**
+  - [`10-qcom-wifi-wlan0.link`](../../rootfs/overlay/etc/systemd/network/10-qcom-wifi-wlan0.link) pins `ath10k_snoc` to `wlan0` so flash-time `cloud-init`/WebUSB Wi-Fi works out of the box without renaming USB Wi-Fi dongles (`wlx*`).
+  - `os-upgrade` recognizes `xun`'s 4-partition Header v4 layout (`boot`, `init_boot`, `vendor_boot`, `dtbo`) and required DTB symbols.
+  - `btop` detects `qcom,sm6225` as `"Qualcomm Snapdragon 680"`.
+  - `tools/update-firmware.py` protects Xiaomi `cust` alongside `persist`, `modemst1`, `modemst2`, `fsg`, `fsc` and fails closed for non-Pixel profiles.
+- **CI & WebUSB Installer:**
+  - [`.github/workflows/ci.yml`](../../.github/workflows/ci.yml) accepts `device=xun` via `workflow_dispatch` (kept out of default release matrix while experimental).
+  - `web/` includes `xun` under **Experimental** (`Show experimental devices`) with Xiaomi fastboot instructions (`18d1:d00d`) and Mi Unlock guidance.
+
+### Known Hardware Specifications (`xun`)
+
+| Property | Expected Value (from stock `OS2.0.1.0.VMUMIXM` dump) | Live Hardware Verification Needed? |
+|---|---|---|
+| Codename / Models | `xun` (`23073RPBFG` Global, `23073RPBFC` China) | Confirm `fastboot getvar product` == `xun` |
+| SoC / Platform | Qualcomm Snapdragon 680 (`SM6225`, platform `khaje` / `bengal`) | Confirm `ro.board.platform` |
+| PMIC | `PM6125` (`qcom,pmic-id = <0x2d 0 0 0>`) | Verify regulators & RTC |
+| RAM | 4 GB / 6 GB / 8 GB LPDDR4X | **Verify in Stage 1:** confirm full RAM via `grep '^MemTotal:' /proc/meminfo` (proves ABL populated `/memory`) |
+| Storage | Internal eMMC 5.1 (mainline `4744000.mmc` / `mmcblk0`, stock Android `4744000.sdhci`) + microSD (`4784000.mmc`, CD GPIO 88 active-low) | Verify `readlink -f /sys/class/block/mmcblk0` contains `4744000.mmc` and `PARTNAME=userdata`, `super`, `modem_<slot>`, `bluetooth_<slot>` |
+| USB-C Controller | `4e00000.dwc3` (**USB 2.0 High-Speed**, fixed peripheral for Stage 1/2) + `WUSB3801` CC (`4a84000.i2c@0x60`, deferred to Phase 4) | Verify `/dev/ttyGS0` gadget first; wire + verify role switching & VBUS before USB-C Ethernet |
+| Charger / Gauge | `BQ2589X`-class IC (`4a84000.i2c@0x6a`, deferred to Phase 4) + `SH366101` fuel gauge (`4a88000.i2c@0x55`) | Identify adapter by sysfs path (`4a84000.i2c`) and run targeted read-only `i2cget` in Phase 4 before adding charger DT node |
+| Wi-Fi / BT | Qualcomm `WCN3990` SNOC Wi-Fi 5 (`ath10k_snoc` via `remoteproc_mpss` + `tqftpserv` + `rmtfs`) + `WCN3950` UART3 BT (`qcom,wcn3950-bt`, `cmbtfw*.tlv`/`cmnv*.bin`) | Verify `wlan0` and `hci0` after `mount-vendor` |
+| GPU / Video | Adreno 610 (`msm` with `separate_gpu_kms=1` -> `/dev/dri/renderD128`) + Venus 6.0 (`/dev/video*`) | Verify render node and codec probe |
+| Display / Backlight | 11" 1200×1920 IPS LCD + `KTZ8866` backlight (`hwen` TLMM GPIO 102) | Confirm backlight turns OFF immediately at boot (`gpio-hog` low) |
+| Boot Layout | Android Header v4: `boot` (96 MiB) + `init_boot` (8 MiB) + `vendor_boot` (96 MiB) + `dtbo` (8 MiB) | **Verify exact partition sizes** in live `fastboot getvar all`! |
+| USB Fastboot ID | `18d1:d00d` (Xiaomi Qualcomm ABL fastboot) | Confirm in `lsusb` / Device Manager |
+| A/B Boot Control | Qualcomm GPT A/B (`gpt-ab` in `headless_bootctrl.py`) | **Keep `BOOTCTRL_BACKEND="none"` until Phase 4!** |
+
+### Non-Negotiable Safety Rules
+1. **NEVER re-lock the bootloader** (`fastboot oem lock` / `fastboot flashing lock`) while any modified image (`boot`, `init_boot`, `vendor_boot`, `dtbo`, or disabled `vbmeta`) is flashed. Re-locking Xiaomi devices with modified partitions bricks the device into recovery/EDL!
+2. **NEVER touch factory calibration, radio, or OEM partitions:** `super`, `modem_a/b`, `bluetooth_a/b`, `dsp_a/b`, `persist`, `cust`, `modemst1`, `modemst2`, `fsg`, `fsc`, `efs`, `xbl*`, `abl*`, `tz*`, `hyp*`. All firmware is read strictly read-only at runtime.
+3. **Never write `userdata` until Stage 1 (`SHELL_MODE=1`) boots cleanly.** Remember Android A/B devices share a **single `userdata` partition** across both slots — writing Debian to `userdata` erases Android's user data!
+4. **Never commit proprietary firmware blobs** from `/vendor`, `modem`, `bluetooth`, or stock ROM zips into git.
+
+---
+
+## Phase 0: Pre-Unlock Hardware Triage & Stock ROM Backup
+
+### 1. Confirm exact device identity and capture read-only triage
+1. On stock Android/HyperOS, verify **Settings → About tablet** shows the **11-inch Redmi Pad SE** with **Snapdragon 680** (NOT Redmi Pad SE 8.7 / Helio G85).
+2. Enable **Developer Options → USB debugging**, connect via USB-C, authorize ADB, and capture read-only metadata:
+   ```bash
+   python3 tools/triage.py --capture-profile --save
+   ```
+3. Reboot into **bootloader fastboot mode** (NOT userspace `fastbootd`!):
+   ```bash
+   adb reboot bootloader
+   # Or power off and hold Volume Down + Power until the FASTBOOT screen appears
+   ```
+4. Capture fastboot variables into the same `build/triage/<serial>/` directory:
+   ```bash
+   python3 tools/triage.py --capture-profile --save
+   ```
+5. Inspect `build/triage/<serial>/fastboot-getvar-all-*.txt` and `triage-summary.json`. Record:
+   - `product` (expected: `xun` — if your regional SKU reports a different string, add it to `FASTBOOT_PRODUCTS` in `devices/xun/device.env` and re-run `cd web && pnpm run sync-devices`)
+   - `is-userspace` (must be `no` — if `yes`, run `fastboot reboot bootloader`)
+   - `unlocked` (`yes` after Phase 0.5)
+   - `current-slot` (`a` or `b`) and `slot-count` (`2`). **Record these two shell variables once and reuse them everywhere below so you never overwrite your stock Android fallback slot:**
+     ```bash
+     # Replace with your actual fastboot getvar current-slot value (a or b):
+     STOCK_SLOT="a"   # or "b" if stock HyperOS/Android is currently on slot b
+     TEST_SLOT="$( [ "${STOCK_SLOT}" = "a" ] && echo b || echo a )"
+     echo "Keeping stock Android intact on slot ${STOCK_SLOT}; flashing headless-phone to inactive slot ${TEST_SLOT}"
+     ```
+   - `slot-successful:a`, `slot-successful:b`, `slot-unbootable:a`, `slot-unbootable:b`
+   - Exact partition sizes:
+     - `partition-size:boot_a` / `boot_b`
+     - `partition-size:init_boot_a` / `init_boot_b`
+     - `partition-size:vendor_boot_a` / `vendor_boot_b`
+     - `partition-size:dtbo_a` / `dtbo_b`
+     - `partition-size:vbmeta_a` / `vbmeta_system_a`
+     - `partition-size:userdata`
+   - `max-download-size` and `version-bootloader`
+
+### 2. Download matching stock Xiaomi fastboot ROM (unbrick safety net)
+Before flashing anything, download the official Xiaomi **Fastboot ROM (`.tgz`)** matching your exact region (`MI` Global, `EU` EEA, `CN` China, `IN` India, `TW`, etc.) and HyperOS/MIUI version, unpack `images/`, and verify its boot headers offline:
+```bash
+python3 tools/triage.py --inspect-images path/to/xun-fastboot-rom/images/
+```
+Keep stock `boot.img`, `init_boot.img`, `vendor_boot.img`, `dtbo.img`, `vbmeta.img`, and `vbmeta_system.img` safely backed up on your host PC.
+
+> **Factory-fresh `super` A/B slot note:** On a brand-new Xiaomi tablet that has never received an Android OTA update, `super` sometimes has logical extents populated only for `vendor_a` (with `vendor_b` empty). `mount-vendor` strictly mounts the **active slot's** `vendor_<slot>`, `modem_<slot>`, and `bluetooth_<slot>` so firmware never mixes across slots. If your tablet has never had an OTA, either let stock HyperOS apply one OTA before starting (populating both slots cleanly) or plan to check `mount-vendor` logs in Phase 3 when deciding whether to install on slot `a` vs `b`.
+
+---
+
+## Phase 0.5: Unlock the Xiaomi Bootloader
+
+### Host USB setup (`18d1:d00d`)
+- **Linux:** Add a udev rule, reload, and replug:
+  ```bash
+  echo 'SUBSYSTEM=="usb", ATTR{idVendor}=="18d1", MODE="0666", GROUP="plugdev"' \
+    | sudo tee /etc/udev/rules.d/51-xiaomi-fastboot.rules
+  sudo udevadm control --reload-rules && sudo udevadm trigger
+  ```
+- **Windows:**
+  - Install the **Google USB Driver** (or bind **WinUSB** via **Zadig** to `Android Bootloader Interface`, `18d1:d00d`). Close `adb`/`fastboot`/Mi Unlock when switching to Chromium WebUSB.
+
+### Xiaomi unlock procedure
+1. Back up all personal data — **unlocking wipes `userdata`**.
+2. On HyperOS, request bootloader unlock permission in the **Xiaomi Community** app (Global) with your Mi Account, then toggle **Settings → Additional settings → Developer options → OEM unlocking** ON and bind your account under **Mi Unlock status → Add account and device**.
+3. Boot into fastboot mode (`Volume Down + Power`) and run the official **Xiaomi Mi Unlock Tool** (Windows). Xiaomi typically enforces a waiting period (72–168 hours; do not sign out or factory-reset while waiting).
+4. Once unlocked, re-enter fastboot and confirm:
+   ```bash
+   python3 tools/triage.py
+   ```
+   Confirm `unlocked: yes` and `is-userspace: no`.
+
+---
+
+## Phase 1: Reconcile `devices/xun/device.env` Against Live Hardware
+
+Compare `build/triage/<serial>/fastboot-getvar-all-*.txt` and `triage.py --inspect-images` output against [`devices/xun/device.env`](device.env):
+
+1. **Partition sizes:** Stock dumps show `boot` = `100663296` (96 MiB), `init_boot` = `8388608` (8 MiB), `vendor_boot` = `100663296` (96 MiB), `dtbo` = `8388608` (8 MiB), while some LineageOS trees report `134217728` (128 MiB) for `boot` and `25165824` (24 MiB) for `dtbo`. Update `*_PARTITION_SIZE` in `devices/xun/device.env` to match your live `fastboot getvar partition-size:*` values (and run `cd web && pnpm run sync-devices`).
+2. **Header metadata (`OS_VERSION`, `OS_PATCH_LEVEL`):** Match your stock `boot.img` / `init_boot.img` if ABL checks header fields.
+3. **AVB hash footers (`AVB_HASH_FOOTER`):** Defaults to `"0"` (matching community `xun` Header v4 boots with disabled `vbmeta`). If your HyperOS ABL rejects unsigned images even after flashing disabled `vbmeta` (`flags=3`), verify exact live partition sizes first, then set `AVB_HASH_FOOTER="1"` in `devices/xun/device.env` (and re-run `initramfs/build.sh xun` + `cd web && pnpm run sync-devices`).
+4. **Confirm your inactive test slot:** Use the `STOCK_SLOT` and `TEST_SLOT` variables recorded in Phase 0 (`TEST_SLOT` is always the opposite inactive slot of `STOCK_SLOT`) throughout Stages 1 and 2. *(The WebUSB installer recommends the inactive slot on first install while the active stock slot is marked `slot-successful=yes`, and keeps targeting your unmarked `TEST_SLOT` on reconnect after Stage 1.)*
+
+---
+
+## Phase 2: Stage 1 Non-Destructive Bring-Up (`SHELL_MODE=1`)
+
+Never touch `userdata` until Stage 1 boots cleanly to a USB serial shell (`/dev/ttyGS0`)!
+
+### 1. Build Stage 1 boot images (GitHub Actions CI OR local Linux)
+
+**Option A — GitHub Actions CI (easiest, zero local toolchain setup):**
+Trigger **Actions → CI → Run workflow** on this branch with:
+- `device: xun`
+- `build_mode: custom`
+- `shell_mode: 1`
+
+Download the `boot-bundle-xun` artifact, verify checksums, and unpack:
+```bash
+(cd boot-bundle-xun && sha256sum -c SHA256SUMS.txt)
+mkdir -p out/xun/boot
+tar --zstd -xf boot-bundle-xun/headless-phone-boot-xun.tar.zst -C out/xun/boot/
+```
+
+**Option B — Local Linux build (Ubuntu 24.04 / Debian 13):**
+```bash
+sudo apt-get update && sudo apt-get install -y \
+  gcc-aarch64-linux-gnu make device-tree-compiler libelf-dev libssl-dev openssl \
+  lz4 cpio kmod bc bison flex perl python3 git zstd rsync curl
+
+# Provision pinned AOSP mkbootimg (do NOT use Ubuntu's apt mkbootimg — it lacks `gki`)
+AOSP_MKBOOTIMG_COMMIT="d2bb0af5ba6d3198a3e99529c97eda1be0b5a093"
+TMP_MKBOOT="$(mktemp -d)"
+git init -q "${TMP_MKBOOT}"
+git -C "${TMP_MKBOOT}" remote add origin https://android.googlesource.com/platform/system/tools/mkbootimg
+git -C "${TMP_MKBOOT}" fetch --depth=1 origin "${AOSP_MKBOOTIMG_COMMIT}"
+git -C "${TMP_MKBOOT}" checkout -q --detach FETCH_HEAD
+rm -rf "${TMP_MKBOOT}/.git"
+sudo rm -rf /opt/headless-phone/mkbootimg
+sudo mkdir -p /opt/headless-phone
+sudo mv "${TMP_MKBOOT}" /opt/headless-phone/mkbootimg
+sudo chmod -R a+rX /opt/headless-phone/mkbootimg
+
+# Place static arm64 BusyBox at /opt/headless-phone/arm64/busybox
+# (see .github/workflows/ci.yml for GPG-verified Ubuntu Ports download)
+
+BUILD_MODE=custom kernel/build.sh xun
+SHELL_MODE=1 initramfs/build.sh xun
+```
+*(Note: cloning `gitlab.nura.eco/sm6225-mainline/kernels/linux-v.7.2.1.git` on first run can take ~5–10 minutes; subsequent builds reuse `/tmp/headless-build/kernel_mainline_xun`.)*
+
+Verify build outputs before flashing:
+- `out/xun/kernel/build-info.txt` shows `KERNEL_BACKEND=mainline`, `KERNEL_SHA=b8463e4b...`, and `KERNEL_RELEASE=7.2.9*`.
+- `out/xun/kernel/patches-manifest.tsv` shows both patches under `devices/xun/patches/` as `applied`.
+- `out/xun/boot/boot-manifest.json` lists `boot.img`, `init_boot.img`, `vendor_boot.img`, and `dtbo.img`, all under their live partition limits.
+
+> **Experimental direct-ABL boot gate:** Direct 4-image boot (`boot` + `init_boot` + `vendor_boot` + `dtbo`) via stock Xiaomi ABL (relying on ABL to select the DTB and populate `/memory`) is an **unverified bring-up hypothesis** — the published community `xun` Linux port boots via a boot-shim supplying its own DTB and memory map. Treat Stage 1 below as the mandatory gate: confirm exact live partition sizes, AVB requirements, DTB selection, and full RAM (`grep '^MemTotal:' /proc/meminfo`) on `${TEST_SLOT}` before ever moving to Phase 3 (`userdata`).
+
+### 2. Flash Stage 1 to the inactive slot (`${TEST_SLOT}`, leaving `userdata` untouched!)
+First, generate a 4 KiB verification-disabled `vbmeta` image (`flags=3`):
+```bash
+python3 tools/avb_footer.py make-vbmeta-disabled --output out/xun/boot/vbmeta-disabled.img
+```
+
+Preview with `--dry-run` first using your inactive `${TEST_SLOT}` recorded in Phase 0:
+```bash
+python3 tools/flash.py \
+  --boot-dir out/xun/boot \
+  --slot "${TEST_SLOT}" \
+  --vbmeta out/xun/boot/vbmeta-disabled.img \
+  --dry-run
+```
+
+Then flash Stage 1 (no `--userdata`!) and reboot:
+```bash
+python3 tools/flash.py \
+  --boot-dir out/xun/boot \
+  --slot "${TEST_SLOT}" \
+  --vbmeta out/xun/boot/vbmeta-disabled.img \
+  --reboot
+```
+
+### 3. Connect to the Stage 1 USB serial recovery shell
+Wait ~10–15 seconds. Watch `dmesg -w` (Linux) or Device Manager (Windows) for **`0525:a4a7`** (`headless-initramfs-serial` CDC ACM):
+- **Linux:** `picocom -b 115200 /dev/ttyACM0` (or `screen /dev/ttyACM0 115200`)
+- **Windows:** Open the new USB Serial `COMx` port at 115200 8N1 (PuTTY / TeraTerm / `pyserial`)
+
+At the `headless-initramfs#` prompt, verify every Stage 1 milestone:
+```sh
+uname -a
+cat /proc/device-tree/model; echo           # Confirm ABL selected sm6225-xiaomi-xun.dtb!
+grep '^MemTotal:' /proc/meminfo             # Confirm full 4 / 6 / 8 GB RAM from ABL /memory fixup!
+cat /proc/cmdline
+cat /proc/bootconfig
+ls -la /dev/mmcblk*                         # Confirm internal eMMC (mmcblk0) probed
+readlink -f /sys/class/block/mmcblk0        # Confirm path contains 4744000.mmc (matches BOOT_DEVICE!)
+grep -H '^PARTNAME=' /sys/class/block/*/uevent | sort
+# Confirm userdata, super, modem_a/b, bluetooth_a/b appear under 4744000.mmc!
+ls -la /sys/class/udc
+dmesg | grep -iE 'sdhci|mmc|dwc3|pm6125|ramoops|err|fail' | tail -n 60
+```
+Also visually confirm the **11" IPS LCD backlight turns OFF** during early boot (via `lcd-backlight-off-hog` on TLMM GPIO 102)!
+
+### Stage 1 Troubleshooting Notes
+- **Back to stock Android anytime:** Hold **Volume Down + Power** until FASTBOOT appears, then switch back to your untouched `${STOCK_SLOT}` recorded in Phase 0:
+  ```bash
+  fastboot --set-active="${STOCK_SLOT}" && fastboot reboot
+  ```
+- **If the tablet reboots immediately or fails AVB:**
+  1. Check whether your HyperOS ABL requires AVB hash footers on `boot`/`init_boot`/`vendor_boot`/`dtbo`: confirm exact live partition sizes from Phase 0, set `AVB_HASH_FOOTER="1"` in `devices/xun/device.env`, rebuild `initramfs/build.sh xun`, and reflash via `tools/flash.py`.
+  2. If ABL still fails AVB on `vbmeta_system_<slot>`, inspect `fastboot getvar all` and your stock `vbmeta.img` chain offline — **do not run ad-hoc raw `fastboot flash` writes outside `tools/flash.py` preflight**; extend `tools/flash.py` with validated `vbmeta_system` handling instead.
+  3. Check `/sys/fs/pstore/` on the next boot (stock Android or a subsequent boot) if the kernel panicked after starting — `ramoops@5d000000` preserves the crash log across warm resets!
+- **If you see no USB serial (`0525:a4a7`) and need visual kernel logs:** Temporarily add a `simple-framebuffer` node (`reg = <0x0 0x5c000000 0x0 0x8ca000>`, `1200x1920`, `a8r8g8b8`) in `chosen`, enable `CONFIG_FB_SIMPLE=y` + `CONFIG_FRAMEBUFFER_CONSOLE=y`, and temporarily remove `lcd-backlight-off-hog` during debugging (revert before merging so headless backlight stays off!).
+- **If stock Xiaomi ABL refuses direct 4-image boot or leaves `/memory` empty:** Inspect `fastboot getvar all` + decompile your device's stock `dtbo` and `vendor_boot` DTB to verify `qcom,msm-id`, `qcom,board-id`, `qcom,pmic-id`, and `/memory` vs `/memory@80000000` against [`devices/xun/dtbo-noop.dts`](dtbo-noop.dts) and patch `0002`. If ABL requires a prepended boot-shim (as in `xushengfeng/redmi_pad_se_xun_linux`), evaluate that before proceeding to Phase 3.
+
+---
+
+## Phase 3: Stage 2 Full Debian 13 + Docker Cold Boot
+
+Once Stage 1 (`SHELL_MODE=1`) gives you a clean `headless-initramfs#` shell with confirmed DTB, full RAM (`grep '^MemTotal:' /proc/meminfo`), and eMMC (`4744000.mmc` with `PARTNAME=userdata` and `PARTNAME=super`) visible:
+
+1. **Back up Android data!** Writing `--userdata` replaces the shared `userdata` partition across both A/B slots (even though `${STOCK_SLOT}`'s boot images stay intact).
+2. Build production boot images (`SHELL_MODE=0`) and the Debian 13 arm64 + Docker rootfs (via CI `workflow_dispatch` with `device=xun`, `shell_mode=0`, or locally):
+   ```bash
+   SHELL_MODE=0 initramfs/build.sh xun
+   rootfs/build.sh xun
+   ```
+3. Flash boot images + Debian rootfs to your inactive `${TEST_SLOT}` (seeding Wi-Fi + SSH key using the raw `.ext4` image — recommended for initial bring-up since USB-C starts in fixed peripheral gadget mode):
+   ```bash
+   python3 tools/flash.py \
+     --boot-dir out/xun/boot \
+     --slot "${TEST_SLOT}" \
+     --vbmeta out/xun/boot/vbmeta-disabled.img \
+     --userdata out/xun/rootfs/rootfs-xun.ext4 \
+     --hostname xun-node1 \
+     --wifi-ssid "YourNetwork" \
+     --wifi-psk "YourPassphrase" \
+     --ssh-key ~/.ssh/id_ed25519.pub \
+     --reboot
+   ```
+   *(You can also log in directly over the `/dev/ttyGS0` USB serial gadget console at any time!)*
+4. Connect over SSH (`ssh pixel@xun-node1.local` or `ssh pixel@xun-<last6>.local`, or log in via `/dev/ttyGS0` USB serial console) and verify core boot health:
+   ```bash
+   uname -a
+   systemctl --failed                                # Target: 0 failed units
+   journalctl -u mount-vendor.service --no-pager     # Confirm RO /vendor, modem, bluetooth staging
+   ls -la /lib/firmware/updates/qcom/sm6225/xiaomi/xun/ /lib/firmware/updates/qca/ /lib/firmware/updates/qcom/venus-6.0/
+   docker run --rm hello-world
+   ```
+
+---
+
+## Phase 4: Hardware Parity Verification & Follow-Up Tuning
+
+Work through every applicable subsystem in [`docs/device-parity-checklist.md`](../../docs/device-parity-checklist.md):
+
+```bash
+# 1. Unified hardware dashboard
+hw-status
+hw-status --json
+
+# 2. Networking (onboard WCN3990 Wi-Fi 5)
+ip addr show wlan0
+iw dev wlan0 link
+systemctl status pd-mapper.service tqftpserv.service rmtfs.service --no-pager
+
+# 3. Bluetooth (WCN3950 UART3 + deterministic BD_ADDR)
+bt-ctl status
+sudo bt-ctl scan --duration 5
+
+# 4. Physical buttons + Hall switch (Power, Vol+, Vol-, SW_LID)
+hw-buttons info
+
+# 5. GPU (Adreno 610 render-only) & Venus 6.0 hardware video codec
+ls -la /dev/dri /dev/video*
+
+# 6. Storage (eMMC 5.1 + microSD — test boot with no card, live insert, and removal!)
+lsblk -o NAME,SIZE,FSTYPE,MOUNTPOINT,PARTLABEL
+
+# 7. Power, thermals, brownout-guard, charge-limit & btop
+power-metrics
+power-metrics --prometheus | head -n 40
+brownout-guard --status
+charge-limit                                      # Should exit 0 cleanly (CHARGE_LIMIT_ENABLED=0)
+btop                                              # Confirm "Qualcomm Snapdragon 680"
+
+# 8. USB-C gadget console (fixed peripheral mode until Phase 4b wires role switching)
+systemctl status usb-role.service --no-pager
+cat /sys/kernel/config/usb_gadget/headless/UDC
+
+# 9. Portable Frigate NVR auto-detection dry-run (CPU/ONNX + external RTSP)
+sudo bash examples/frigate/setup.sh --no-camera --dry-run
+```
+
+### Known Follow-Up Hardware Items to Verify Live on `xun`
+1. **WCN3950 Bluetooth In-Band Sleep (IBS) & NVM variant:** If `hci0` finishes downloading `cmbtfw13.tlv` + `cmnv13*.bin` (`dmesg | grep -i qca`) and then times out on initial HCI commands, the WCN3950 controller on `xun` may need `QCA_IBS_DISABLED` kept set in `drivers/bluetooth/hci_qca.c` (add a clean kernel patch scoped cleanly or behind a DT quirk if observed live!). Also check `dmesg` for the exact NVM filename requested (`cmnv13.bin` vs `cmnv13s.bin`/`cmnv13t.bin`) against what is inside `bluetooth_<slot>/image/`.
+2. **Charger IC (`4a84000.i2c@0x6a`), Fuel Gauge (`4a88000.i2c@0x55`) & USB-C Dual-Role Host/OTG (`4a84000.i2c@0x60`):**
+   - Both `charger@6a` and `typec@60` (`wusb3801`) are intentionally **deferred** from initial bring-up: `bq25890_probe()` modifies hardware state (enables charging, disables watchdog, configures ADC) even with read-back properties, and upstream `wusb3801.c` does not yet drive DWC3's `usb-role-switch` (`usb-role` only binds/unbinds the gadget).
+   - Once Stage 2 boots, **do NOT run a default `i2cdetect` bus scan** (default SMBus Quick Write can trigger unintended writes on PMIC/charger/gauge chips) and **do NOT assume DTS label `i2c1` maps to `/dev/i2c-1`**. First locate the exact Linux adapter number for `i2c1` (`4a84000.i2c`) via sysfs, then perform only targeted, datasheet-confirmed single-register reads (`i2cget` byte reads on BQ25890 registers `0x00..0x14` and WUSB3801 ID register `0x01`):
+     ```bash
+     # 1. Inspect I2C adapters and find the bus number N pointing to .../4a84000.i2c (DTS label i2c1):
+     for d in /sys/bus/i2c/devices/i2c-*; do
+       echo "$(basename "$d") -> $(readlink -f "$d/device") ($(cat "$d/name"))"
+     done
+     # Set I2C1_BUS to the confirmed numeric N from the .../4a84000.i2c line above:
+     I2C1_BUS="<N>"
+
+     # 2. Targeted, read-only single-register byte reads (after confirming I2C1_BUS):
+     sudo i2cget -y "${I2C1_BUS}" 0x6a 0x14 b   # BQ25890 REG14: PN[5:3] part ID + DEV_REV[1:0]
+     sudo i2cget -y "${I2C1_BUS}" 0x6a 0x00 b   # BQ25890 REG00: bootloader IINLIM
+     sudo i2cget -y "${I2C1_BUS}" 0x6a 0x04 b   # BQ25890 REG04: bootloader ICHG
+     sudo i2cget -y "${I2C1_BUS}" 0x6a 0x06 b   # BQ25890 REG06: bootloader VREG
+     sudo i2cget -y "${I2C1_BUS}" 0x60 0x01 b   # WUSB3801 REG01: Device ID
+     ```
+   - Only after verifying the exact charger silicon part ID and safe battery/charging limits on hardware: add a cleanly scoped charger driver patch (avoiding global unchecked part-ID acceptance) + validated DT binding properties (`ti,charge-current`, `ti,battery-regulation-voltage`, etc.), and wire + verify driver-supported USB-C role switching (`wusb3801` + `dwc3`) before enabling USB-C host/Ethernet mode.
+   - Battery percentage (`capacity`) on `xun` comes from the SinoWealth **SH366101** fuel gauge on `i2c2` (`4a88000.i2c@0x55`), which does not yet have an upstream driver in `stable-sm6225`.
+3. **microSD Card-Detect Polarity (`sdhc_2`, GPIO 88):** Configured with `cd-gpios = <&tlmm 88 GPIO_ACTIVE_LOW>` and `sdhci-caps-mask = <0x00000002 0x00000000>` matching the working community `xun` DTS. Verify boot with no card inserted, live insertion, and live removal; adjust polarity if your board revision differs.
+4. **PM6125 Power-Off (`qcom-pon`):** Test `sudo poweroff`. If `poweroff` reboots the tablet instead of powering off (PMIC `PS_HOLD` default reset behavior), check whether `qcom-pon` needs `PON_PS_HOLD_RST_CTL` configured for `SHUTDOWN` before `PS_HOLD` release.
+5. **Audio (Optional — WCD937x + 4× FS1815 amps):** `xun` uses WCD937x over SoundWire + four FourSemi FS1815 I2C speaker amplifiers (`i2c1@0x34/0x35`, `i2c2@0x34/0x35`) behind ADSP AudioReach (`q6apm`). Leave audio deferred until core server bring-up is rock-solid, then wire `audio-ctl` if needed.
+6. **A/B Boot Control (`gpt-ab`):** Keep `BOOTCTRL_BACKEND="none"` until you explicitly inspect live GPT partition attribute bits with `sudo mark-boot-ok --backend gpt-ab --inspect`, verify `slot-successful:<slot>` flips cleanly across reboots, and pin your exact tested `version-bootloader` in `BOOTCTRL_ALLOW_BOOTLOADERS`.
+
+---
+
+## Phase 5: Promoting `xun` & Submitting Your PR
+
+Once live hardware testing succeeds:
+
+1. Update [`devices/xun/device.env`](device.env) with any reconciled partition sizes, `FASTBOOT_PRODUCTS`, kernel patches, and `BOOTCTRL_*` settings.
+2. Update [`web/scripts/sync-devices.mjs`](../../web/scripts/sync-devices.mjs) (`verificationStatus: "verified"`, updated `statusSummary`) and re-run `cd web && pnpm run sync-devices`.
+3. Add `xun` to the default matrix in [`.github/workflows/ci.yml`](../../.github/workflows/ci.yml) (`DEVICES_JSON='["raven","pdx223","xun"]'`).
+4. Update [`devices/xun/README.md`](README.md), root [`README.md`](../../README.md), and [`docs-site/`](../../docs-site/) (`getting-started/*`, `hardware/overview.mdx`, `porting/*`) with live-verified results and honest notes on any unavailable subsystems.
+5. Run the full verification suite from [`AGENTS.md`](../../AGENTS.md):
+   ```bash
+   git diff --check
+   bash -n kernel/build.sh initramfs/build.sh rootfs/build.sh examples/frigate/setup.sh devices/*/device.env
+   python3 -c 'import yaml; yaml.safe_load(open(".github/workflows/ci.yml"))'
+   umask 022 && python3 -m unittest discover -s tests
+   (cd web && pnpm run sync-devices && pnpm run typecheck && pnpm run test && pnpm run build)
+   (cd docs-site && pnpm run check && pnpm build)
+   ```
+6. Open a PR against `master` including your live `hw-status --json`, `systemctl --failed`, and `mount-vendor` verification logs!

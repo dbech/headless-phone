@@ -219,6 +219,26 @@ const DEVICE_METADATA = {
       { id: "front", label: "Front only (1)", dual: false },
     ],
   },
+  xun: {
+    verificationStatus: "experimental",
+    statusLabel: "Experimental (profile ready)",
+    statusSummary:
+      "Mainline Linux (sm6225-mainline 7.2.9) profile for Xiaomi Redmi Pad SE 11\" (Snapdragon 680 / SM6225); awaiting live hardware bring-up. Uses Header v4 (boot + init_boot + vendor_boot + dtbo) and BOOTCTRL_BACKEND=none.",
+    defaultSlot: "b",
+    preferDefaultSlot: false,
+    preferInactiveSlot: true,
+    supportsFrigate: false,
+    usbVendorId: "18d1",
+    usbProductId: "d00d",
+    fastbootInterfaceLabel: "Android Bootloader Interface",
+    fastbootEntrySteps: [
+      "Power off the tablet.",
+      "Hold Volume Down + Power until the Xiaomi FASTBOOT screen appears.",
+      "Connect it to this computer with a USB-C data cable.",
+    ],
+    fastbootReturnHint: "Hold Volume Down + Power while it restarts to get back to Fastboot Mode.",
+    cameras: [],
+  },
 };
 
 export function buildDeviceCatalog() {
@@ -302,6 +322,7 @@ export function buildDeviceCatalog() {
       statusSummary: extra.statusSummary,
       defaultSlot: extra.defaultSlot,
       preferDefaultSlot: extra.preferDefaultSlot,
+      preferInactiveSlot: Boolean(extra.preferInactiveSlot),
       supportsChargeLimit,
       supportsFrigate: extra.supportsFrigate,
       usbVendorId: extra.usbVendorId,

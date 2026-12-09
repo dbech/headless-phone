@@ -41,7 +41,7 @@ export function App() {
   const [releasesError, setReleasesError] = useState<string | null>(null);
 
   const [imageFlow, dispatchImage] = useReducer(imageFlowReducer, undefined, createInitialImageFlowState);
-  const { selection: imageSelection, sharedUserdataAcked, vbmetaAttested } = imageFlow;
+  const { selection: imageSelection, sharedUserdataAcked, experimentalDeviceAcked, vbmetaAttested } = imageFlow;
   const configDefaults = useMemo(createDefaultConfig, []);
   const [config, setConfig] = useState<HeadlessConfig>(createDefaultConfig);
 
@@ -50,7 +50,6 @@ export function App() {
   const [isConnecting, setIsConnecting] = useState(false);
   const [targetSlot, setTargetSlot] = useState<SlotName>(DEFAULT_DEVICE.defaultSlot);
   const [bootloaderRiskAcked, setBootloaderRiskAcked] = useState(false);
-  const [experimentalDeviceAcked, setExperimentalDeviceAcked] = useState(false);
 
   const [logs, setLogs] = useState<FastbootLogEntry[]>([]);
   const [flashOutcome, setFlashOutcome] = useState<FlashOutcomeSummary | null>(null);
@@ -70,9 +69,12 @@ export function App() {
     preflight !== null && preflight.currentSlot !== null && targetSlot !== preflight.currentSlot;
   const isNonDefaultSlot =
     selectedDevice.preferDefaultSlot && targetSlot !== selectedDevice.defaultSlot;
+  const isInactiveSlotDeviceCheck =
+    Boolean(selectedDevice.preferInactiveSlot) && preflight !== null && preflight.currentSlot !== null;
   const isBootloaderMismatched =
     preflight !== null && preflight.bootloaderAllowlistStatus === "mismatched";
-  const needsBootloaderGate = isSwitchingSlot || isBootloaderMismatched || isNonDefaultSlot;
+  const needsBootloaderGate =
+    isSwitchingSlot || isBootloaderMismatched || isNonDefaultSlot || isInactiveSlotDeviceCheck;
   const needsExperimentalGate =
     selectedDevice.verificationStatus === "experimental" || selectedDevice.bootctrlBackend === "none";
   const includeUserdata = !imageSelection.bootOnly;
@@ -178,7 +180,6 @@ export function App() {
     preflightEpochRef.current += 1;
     setPreflight(null);
     setBootloaderRiskAcked(false);
-    setExperimentalDeviceAcked(false);
     dispatchImage({ type: "reset_acks" });
   }, []);
 
@@ -186,7 +187,6 @@ export function App() {
     preflightEpochRef.current += 1;
     setPreflight(null);
     setBootloaderRiskAcked(false);
-    setExperimentalDeviceAcked(false);
     dispatchImage({ type: "reset_acks" });
     return preflightEpochRef.current;
   }, []);
@@ -343,7 +343,9 @@ export function App() {
               onBootloaderRiskAckedChange={setBootloaderRiskAcked}
               onVbmetaAttestedChange={(attested) => dispatchImage({ type: "set_vbmeta_attested", attested })}
               onSharedUserdataAckedChange={(acked) => dispatchImage({ type: "set_shared_userdata_acked", acked })}
-              onExperimentalDeviceAckedChange={setExperimentalDeviceAcked}
+              onExperimentalDeviceAckedChange={(acked) =>
+                dispatchImage({ type: "set_experimental_device_acked", acked })
+              }
               onOpenCliExport={() => setCliExportOpen(true)}
               onBack={() => goToStep(0)}
               onNext={() => {

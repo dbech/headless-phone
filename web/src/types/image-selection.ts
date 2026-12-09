@@ -56,6 +56,7 @@ export function createInitialImageSelection(): ImageSelectionState {
 export interface ImageFlowState {
   selection: ImageSelectionState;
   sharedUserdataAcked: boolean;
+  experimentalDeviceAcked: boolean;
   vbmetaAttested: boolean;
 }
 
@@ -68,6 +69,7 @@ export type ImageFlowAction =
   | { type: "set_vbmeta"; vbmeta: Omit<VbmetaSelection, "mode"> }
   | { type: "set_vbmeta_consent"; file: File; consented: boolean }
   | { type: "set_shared_userdata_acked"; acked: boolean }
+  | { type: "set_experimental_device_acked"; acked: boolean }
   | { type: "set_vbmeta_attested"; attested: boolean }
   | { type: "reset_acks" }
   | { type: "select_device"; releaseTag: string }
@@ -77,6 +79,7 @@ export function createInitialImageFlowState(): ImageFlowState {
   return {
     selection: createInitialImageSelection(),
     sharedUserdataAcked: false,
+    experimentalDeviceAcked: false,
     vbmetaAttested: false,
   };
 }
@@ -93,6 +96,8 @@ export function imageFlowReducer(state: ImageFlowState, action: ImageFlowAction)
         ...state,
         selection: { ...state.selection, bootOnly: action.bootOnly },
         sharedUserdataAcked: state.selection.bootOnly && !action.bootOnly ? false : state.sharedUserdataAcked,
+        experimentalDeviceAcked:
+          state.selection.bootOnly !== action.bootOnly ? false : state.experimentalDeviceAcked,
       };
     case "set_local_file":
       return {
@@ -128,11 +133,13 @@ export function imageFlowReducer(state: ImageFlowState, action: ImageFlowAction)
     }
     case "set_shared_userdata_acked":
       return { ...state, sharedUserdataAcked: action.acked };
+    case "set_experimental_device_acked":
+      return { ...state, experimentalDeviceAcked: action.acked };
     case "set_vbmeta_attested":
       if (action.attested && state.selection.vbmeta.mode !== "skip") return state;
       return { ...state, vbmetaAttested: action.attested };
     case "reset_acks":
-      return { ...state, sharedUserdataAcked: false, vbmetaAttested: false };
+      return { ...state, sharedUserdataAcked: false, experimentalDeviceAcked: false, vbmetaAttested: false };
     case "select_device":
       return {
         selection: {
@@ -141,12 +148,14 @@ export function imageFlowReducer(state: ImageFlowState, action: ImageFlowAction)
           vbmeta: createEmptyVbmetaSelection(state.selection.vbmeta.mode),
         },
         sharedUserdataAcked: false,
+        experimentalDeviceAcked: false,
         vbmetaAttested: false,
       };
     case "reset_all":
       return {
         selection: { ...createInitialImageSelection(), selectedReleaseTag: action.releaseTag },
         sharedUserdataAcked: false,
+        experimentalDeviceAcked: false,
         vbmetaAttested: false,
       };
   }
