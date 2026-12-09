@@ -213,6 +213,8 @@ describe("UI multi-partition & non-GS101 device rendering", () => {
     const rangoSwitch = screen.getByRole("switch", { name: /Set up Frigate NVR/i }) as HTMLInputElement;
     expect(rangoSwitch.disabled).toBe(false);
     expect(document.querySelector("#cfg-frig-cams")).not.toBeNull();
+    expect(screen.getByText(/requires v0\.4\.0\+/i)).toBeTruthy();
+    expect((document.querySelector("#cfg-frig-ref") as HTMLInputElement | null)?.placeholder).toBe("v0.4.0");
 
     // Raven (GS101 with cameras) enables Frigate switch and shows internal camera lens selector when enabled
     const enabledCfg = {
@@ -232,6 +234,7 @@ describe("UI multi-partition & non-GS101 device rendering", () => {
     const ravenSwitch = screen.getByRole("switch", { name: /Set up Frigate NVR/i }) as HTMLInputElement;
     expect(ravenSwitch.disabled).toBe(false);
     expect(document.querySelector("#cfg-frig-cams")).not.toBeNull();
+    expect((document.querySelector("#cfg-frig-ref") as HTMLInputElement | null)?.placeholder).toBe("v0.3.0");
 
     // GS101 with empty cameras array keeps switch enabled but omits internal camera option & empty Lenses select
     const gs101NoCams: DeviceProfile = { ...raven, codename: "gs101-nocam", cameras: [] };

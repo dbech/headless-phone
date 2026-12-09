@@ -430,13 +430,17 @@ export function FirstBootSettings({ device, config, onChange, validation, frigat
                   <Field
                     id="cfg-frig-ref"
                     label="Pinned tag or commit"
-                    hint="Must match the selected rootfs release series (v0.2.x vs v0.3.0+)."
+                    hint={
+                      device.soc.toLowerCase() === "lga"
+                        ? "Tensor G5 (rango) Frigate support requires v0.4.0+ or a matching commit SHA."
+                        : "Must match the selected rootfs release series (v0.2.x vs v0.3.0+)."
+                    }
                   >
                     <input
                       id="cfg-frig-ref"
                       className="input font-mono"
                       spellCheck={false}
-                      placeholder={selectedReleaseTag || "v0.3.0"}
+                      placeholder={selectedReleaseTag || (device.soc.toLowerCase() === "lga" ? "v0.4.0" : "v0.3.0")}
                       value={config.frigate.pinnedRef}
                       onChange={(e) => setFrigate({ pinnedRef: e.target.value })}
                     />
