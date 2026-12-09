@@ -39,7 +39,7 @@ On first boot, `headless-phone` turns a generic, secret-free Debian rootfs into 
    - `systemd-networkd` brings up wired Ethernet (fallback `/etc/systemd/network/90-wired-dhcp.network`, overridden by Netplan `10-netplan-*` when seeded) and Wi-Fi.
    - `display-off@.service` shuts off connected OLED CRTCs via DRM KMS as soon as `/dev/dri/card*` appears (single panel on `raven`; both inner `panel-gs-rgea` and outer `panel-gs-rgeb` panels on `rango` via `display-off@card1`).
    - `charge-limit.service` caps battery charge at **55%–70%**, `brownout-guard.service` monitors battery/charger health (including dual-battery fuel gauges on `rango`), and `/etc/headless-phone/logind/90-headless-phone.conf` (symlinked into `/run/systemd/logind.conf.d/90-headless-phone.conf` at early boot via `/etc/tmpfiles.d/90-headless-logind.conf`) sets `HandleLidSwitch=ignore` so folding a Pixel 10 Pro Fold shut never suspends the server.
-   - Once `ssh.service` and a carrier-up global IP uplink are confirmed, `mark-boot-ok.service` marks the A/B slot successful (on verified, allowlisted bootloaders; disabled by default on `BOOTCTRL_BACKEND="none"` profiles such as `oriole` and `rango`).
+   - Once `ssh.service` and a carrier-up global IP uplink are confirmed, `mark-boot-ok.service` marks the A/B slot successful on verified, allowlisted bootloaders (`raven` and active-slot `rango`, where `BOOTCTRL_ALLOW_SLOT_SWITCH="0"` disables cross-slot switching so automatic `os-upgrade` uses `same-slot` and rejects `inactive-ab`; disabled by default on `BOOTCTRL_BACKEND="none"` profiles such as `oriole` and `pdx223`).
 
 </Steps>
 
