@@ -325,7 +325,7 @@ function ImageOptions({
                 ? "Generates a 4 KiB AVB0 header (flags=3) in your browser to disable verity and verification on the target slot (required on first flash over stock firmware). No stock vbmeta.img needed."
                 : "Generates a minimal AVB0 header in your browser to disable verity and verification on the target slot. No stock vbmeta.img needed."
               : vb.mode === "custom"
-                ? device.soc === "gs101"
+                ? device.soc === "gs101" || device.soc === "lga"
                   ? "Patches a matching stock or GrapheneOS vbmeta.img in your browser to disable verity and verification on the target slot."
                   : "Patches a matching stock vbmeta.img in your browser to disable verity and verification on the target slot."
                 : "Leaves vbmeta on the target slot untouched. Only use this if AVB is already disabled on that slot."

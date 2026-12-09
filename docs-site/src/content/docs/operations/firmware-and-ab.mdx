@@ -100,7 +100,7 @@ If networking isn't up yet within `--wait-seconds 30`, the script exits with cod
   On Google Tensor devices (`raven`, etc.), setting `DEVINFO_FLAG_SUCCESSFUL=1` causes ABL on the **next boot** to advance **device-wide, one-way anti-rollback counters** (`ap-ar-ns` / `ap-ar-s`) to the booted bootloader's level. Any older bootloader or factory image below that level can **never boot again on either slot**.
 
   - Always keep **both** A/B slots on the same bootloader version (`tools/update-firmware.py` handles this automatically).
-  - Unverified or experimental device profiles (`oriole`, and `rango` with its 8 KiB `devinfo` v3.19) default to `BOOTCTRL_BACKEND="none"` and `BOOTCTRL_ALLOW_BOOTLOADERS=""` until `devinfo` bit layouts and anti-rollback write behavior are explicitly verified on hardware.
+  - Unverified or experimental device profiles (`oriole`, `pdx223`) default to `BOOTCTRL_BACKEND="none"` and `BOOTCTRL_ALLOW_BOOTLOADERS=""` until bootctrl write behavior is explicitly verified on hardware. On `rango` (8 KiB `devinfo` v3.19), active-slot `mark-boot-ok` is enabled (`BOOTCTRL_BACKEND="devinfo"`, `BOOTCTRL_ALLOW_BOOTLOADERS="deepspace-17.4-16433848"`) while cross-slot OTA slot switching stays gated (`BOOTCTRL_ALLOW_SLOT_SWITCH="0"`, keeping `os-upgrade` on `same-slot`) until UFS boot LUN switching and cold-boot rollback are live-verified.
   - After upgrading your bootloader with `tools/update-firmware.py`, verify a clean boot first, then update `BOOTCTRL_ALLOW_BOOTLOADERS` in `/etc/headless-phone/bootctrl.conf`.
 </Aside>
 
@@ -113,14 +113,14 @@ sudo mark-boot-ok --inspect
 
 ### Supported Boot Control Backends (`headless_bootctrl.py`)
 
-Configured in `/etc/headless-phone/bootctrl.conf` (`BOOTCTRL_BACKEND`, `BOOT_DEVICE`, `BOOTCTRL_ALLOW_BOOTLOADERS`):
+Configured in `/etc/headless-phone/bootctrl.conf` (`BOOTCTRL_BACKEND`, `BOOT_DEVICE`, `BOOTCTRL_ALLOW_BOOTLOADERS`, `BOOTCTRL_ALLOW_SLOT_SWITCH`):
 
 | Backend | Hardware Target | Mechanism |
 |---|---|---|
-| **`devinfo`** | Google Tensor Pixels (verified on GS101 `raven`) | `PARTNAME=devinfo` (`DEVI` magic `0x49564544`, v3.3+, `slots[0]` at `0x30`, `slots[1]` at `0x34`). Bootloader-allowlist gated; `O_RDWR \| O_DSYNC`, `flock`, `fsync`, read-back verified. |
+| **`devinfo`** | Google Tensor Pixels (full A/B on GS101 `raven`; active-slot `mark-boot-ok` with `BOOTCTRL_ALLOW_SLOT_SWITCH=0` on Tensor G5 `rango`) | `PARTNAME=devinfo` (`DEVI` magic `0x49564544`, v3.3+ / v3.19, `slots[0]` at `0x30`, `slots[1]` at `0x34`, bytes `>= 0x80` preserved). Bootloader-allowlist gated; `O_RDWR \| O_DSYNC`, `flock`, `fsync`, read-back verified. Setting `BOOTCTRL_ALLOW_SLOT_SWITCH=0` allows `mark-boot-ok` while keeping `os-upgrade` on `same-slot`. |
 | **`gpt-ab`** | Qualcomm AOSP GPT A/B devices | `boot_a`/`boot_b` UEFI GPT attributes byte 54 (bits 48–55). Crash-safe write order: commits and read-back verifies backup GPT completely before primary GPT, with interrupted-transaction recovery. Bootloader-allowlist gated. |
 | **`bcb`** | Standard AOSP `misc` BCB devices | `misc` partition offset `2048` (`0x42414342` magic + CRC32). |
-| **`none`** | Unverified / experimental devices (`oriole`, `rango`) | Read-only / disabled (no-op exit `0`). Intentionally safe-default on `rango` (8 KiB `devinfo` v3.19) until `deepspace` `ab_slot_data` write behavior is verified. |
+| **`none`** | Unverified / experimental devices (`oriole`, `pdx223`) | Read-only / disabled (no-op exit `0`). |
 
 ### Manual `mark-boot-ok` Flags
 
@@ -160,4 +160,4 @@ If `systemd` freezes for 30 seconds, the hardware watchdog resets the phone auto
 | `super` | Android dynamic partitions (including `/vendor`) | Mounted strictly read-only at runtime; update only via `update-firmware.py`. |
 | `metadata` | Android metadata encryption keys (16 MiB) | **Never erase or overwrite.** |
 | `misc` | AOSP BCB (`bootonce-bootloader`, 1 MiB) | Keep intact (used for `reboot bootloader` and BCB backends). |
-| `devinfo` | Tensor A/B slot state (4 MiB `sdd1` on `raven`; 8 KiB v3.19 on `rango`) | Only updated atomically by `headless_bootctrl.py` on verified devices (`raven`; disabled on `rango` via `BOOTCTRL_BACKEND="none"`). |
+| `devinfo` | Tensor A/B slot state (4 MiB `sdd1` on `raven`; 8 KiB v3.19 on `rango`) | Only updated atomically by `headless_bootctrl.py` on verified bootloaders (full A/B on `raven`; active-slot `mark-boot-ok` with `BOOTCTRL_ALLOW_SLOT_SWITCH="0"` on `rango`). |

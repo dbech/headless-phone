@@ -371,7 +371,7 @@ export function FirstBootSettings({ device, config, onChange, validation, frigat
                   !deviceSupportsFrigate ? (
                     <>
                       Unavailable on {device.name} ({device.codename}) — <code>{device.soc}</code>: the Frigate NVR
-                      preset requires GS101 Tensor Edge TPU and Exynos MFC helpers. Docker CE is still preinstalled for
+                      preset requires a supported Pixel Tensor Edge TPU and HW H.264 encoder. Docker CE is still preinstalled for
                       your own containers.
                     </>
                   ) : frigateBlockedTag ? (

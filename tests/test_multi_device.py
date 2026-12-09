@@ -2923,7 +2923,7 @@ class PortableHwStatusTests(unittest.TestCase):
     @unittest.skipUnless(os.name == "posix", "Linux sysfs colon directory names require POSIX")
     def test_lga_tensor_g5_hardware_status_populated_and_empty(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            # 1. Empty/minimal Tensor G5 (rango / lga) root must never raise and report 0/28 ready.
+            # 1. Empty/minimal Tensor G5 (rango / lga) root must never raise and report 0/26 ready.
             empty_root = pathlib.Path(td) / "rango_empty"
             (empty_root / "etc" / "headless-phone").mkdir(parents=True)
             (empty_root / "etc" / "headless-phone" / "device.conf").write_text(
@@ -2937,8 +2937,10 @@ class PortableHwStatusTests(unittest.TestCase):
             self.assertEqual(empty_rep["device"]["codename"], "rango")
             self.assertEqual(empty_rep["device"]["soc"], "lga")
             self.assertEqual(empty_rep["device"]["kernel_backend"], "grapheneos-6.18")
-            self.assertEqual(empty_rep["total_count"], 28)
+            self.assertEqual(empty_rep["total_count"], 26)
             self.assertEqual(empty_rep["ready_count"], 0)
+            self.assertNotIn("bigo_codec", empty_rep["subsystems"])
+            self.assertNotIn("jpeg_codec", empty_rep["subsystems"])
             for name, item in empty_rep["subsystems"].items():
                 self.assertFalse(item["ready"], f"expected {name} to be not ready on empty root")
 
@@ -2968,7 +2970,7 @@ class PortableHwStatusTests(unittest.TestCase):
             self.assertTrue(edge_rep["subsystems"]["hinge_hall"]["ready"])
             self.assertFalse(edge_rep["subsystems"]["buttons"]["ready"])
 
-            # 3. Fully populated Tensor G5 (rango / lga) mock sysfs/devfs/procfs/vendor tree -> 28/28 ready.
+            # 3. Fully populated Tensor G5 (rango / lga) mock sysfs/devfs/procfs/vendor tree -> 26/26 ready.
             root = pathlib.Path(td) / "rango_full"
             (root / "etc" / "headless-phone").mkdir(parents=True)
             (root / "etc" / "headless-phone" / "device.conf").write_text(
@@ -3077,7 +3079,7 @@ class PortableHwStatusTests(unittest.TestCase):
             brcm_fw.mkdir(parents=True)
             (brcm_fw / "BTFW_B.hcd").write_bytes(b"\x01\x02\x03")
 
-            # PowerVR DXT GPU, Buenos Edge TPU, GXP DSP, VPU/BigOcean/JPU codecs
+            # PowerVR DXT GPU, Buenos Edge TPU, GXP DSP, WAVE6 VPU codec
             (root / "sys" / "devices" / "platform" / "34800000.gpu0").mkdir(parents=True)
             gpu_df = root / "sys" / "class" / "devfreq" / "34800000.gpu0"
             gpu_df.mkdir(parents=True)
@@ -3088,8 +3090,6 @@ class PortableHwStatusTests(unittest.TestCase):
             (tpu_sys / "firmware_version").write_text("1.2.3-buenos\n", encoding="utf-8")
             (root / "sys" / "class" / "gxp" / "gxp0").mkdir(parents=True)
             (root / "sys" / "class" / "vpu_codec" / "vpu0").mkdir(parents=True)
-            (root / "sys" / "class" / "video_codec" / "bigo0").mkdir(parents=True)
-            (root / "sys" / "class" / "jpu_codec" / "jpu0").mkdir(parents=True)
 
             # CS40L26 input-ff haptics, Hall SW_LID, and max77779 buttons
             ev_ff = root / "sys" / "class" / "input" / "event1" / "device"
@@ -3126,12 +3126,15 @@ class PortableHwStatusTests(unittest.TestCase):
             rep = hw_status_mod.collect_hardware_status(root)
             self.assertEqual(rep["device"]["codename"], "rango")
             self.assertEqual(rep["device"]["soc"], "lga")
-            self.assertEqual(rep["total_count"], 28)
+            self.assertEqual(rep["total_count"], 26)
             self.assertEqual(
                 rep["ready_count"],
-                28,
+                26,
                 f"unready subsystems: {[k for k, v in rep['subsystems'].items() if not v['ready']]}",
             )
+            self.assertNotIn("bigo_codec", rep["subsystems"])
+            self.assertNotIn("jpeg_codec", rep["subsystems"])
+            self.assertIn("WAVE6 VPU", rep["subsystems"]["vpu_codec"]["detail"])
             self.assertIn("cpm:ODPM", rep["subsystems"]["odpm_power"]["detail"])
             self.assertIn("4 rails", rep["subsystems"]["odpm_power"]["detail"])
             self.assertIn("dualbatt", rep["subsystems"]["battery_bms"]["detail"])

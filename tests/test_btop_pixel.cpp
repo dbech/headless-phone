@@ -351,11 +351,18 @@ void test_edgetpu_reader() {
 	CHECK(buenos_class_reader.read_temp_c().value_or(-1) == 67);
 	CHECK(buenos_class_reader.temp_max_c() == 110);
 
-	// Tensor G5 (rango / lga): .buenos platform fallback (no /sys/class/edgetpu) + absent Mali (PowerVR)
+	// Tensor G5 (rango / lga): .buenos platform fallback (no /sys/class/edgetpu) + multi-tier tpu_utilization + absent Mali (PowerVR)
+	CHECK(Pixel::EdgeTpuReader::parse_util_percent("37\n").value_or(-1) == 37);
+	CHECK(Pixel::EdgeTpuReader::parse_util_percent("0 40 0\n").value_or(-1) == 40);
+	CHECK(Pixel::EdgeTpuReader::parse_util_percent("57 0 0\n").value_or(-1) == 57);
+	CHECK(Pixel::EdgeTpuReader::parse_util_percent("-5 25 0\n").value_or(-1) == 25);
+	CHECK(not Pixel::EdgeTpuReader::parse_util_percent("").has_value());
+	CHECK(not Pixel::EdgeTpuReader::parse_util_percent("0 invalid 40\n").has_value());
+
 	TempDir tmp_g5("tpu_g5_buenos");
 	const fs::path g5_sys = tmp_g5.path / "sys";
 	const fs::path buenos = g5_sys / "devices/platform/3f000000.buenos";
-	write_file(buenos / "tpu_utilization", "42\n");
+	write_file(buenos / "tpu_utilization", "0 42 0\n");
 	write_file(buenos / "tpu_usage",
 		"uid: 300000 1200000\n"
 		"0: 100 5000\n");
@@ -369,6 +376,12 @@ void test_edgetpu_reader() {
 	CHECK(buenos_reader.available());
 	CHECK(buenos_reader.name() == "Tensor Edge TPU");
 	CHECK(buenos_reader.read_util_percent() == 42);
+	write_file(buenos / "tpu_utilization", "57 0 0\n");
+	CHECK(buenos_reader.read_util_percent() == 57);
+	write_file(buenos / "tpu_utilization", "0 0 125\n");
+	CHECK(buenos_reader.read_util_percent() == 100);
+	write_file(buenos / "tpu_utilization", "0 0 0\n");
+	CHECK(buenos_reader.read_util_percent() == 0);
 	CHECK(buenos_reader.read_mem_used_bytes() == 4194304);
 	CHECK(buenos_reader.read_clock_mhz(42) == 1200);
 

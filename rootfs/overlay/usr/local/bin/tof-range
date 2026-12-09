@@ -6,16 +6,18 @@ Supports automatic hardware backend detection:
     multi-object Time-of-Flight laser rangefinder directly via the kernel
     `stmvl53l1` misc ioctl interface (`/dev/ispolin_ranging1`) and Linux input
     `EV_ABS` event stream (`STM VL53L1 proximity sensor`).
-  - `lwis-tof` (Pixel 10 Pro Fold `rango` / Tensor G5 LWIS SPI ToF): detects
-    `/dev/lwis-tof-*` (e.g. `/dev/lwis-tof-tarasque`) and `/sys/module/lwis`.
-    Direct userspace ranging is not supported because the sensor is driven by
-    the Dublin camera HAL rather than the `stmvl53l1` char ioctl interface.
+  - `lwis-tof` (Pixel 10 Pro Fold `rango` / Tensor G5 LWIS SPI ToF, STMicroelectronics
+    VL53L8CX/VL53L8CH codename `tarasque`): drives `/dev/lwis-tof-*` directly via
+    LWIS `LWIS_CMD_PACKET` SPI batch register I/O, reading the sensor's volatile-SRAM
+    MCU firmware and DCI ranging presets strictly read-only at runtime from the
+    device's own `/vendor/apex/com.google.pixel.camera.hal.apex` (or already-mounted
+    `/run/headless-camera/apex`) with zero proprietary binary redistribution.
 
 Subcommands:
   status / info  Show detected ToF backend, device, driver, and readiness status.
   bind           Load `stmvl53l1` and bind `1-0029` if unbound after boot (GS101).
-  read           Take N laser distance measurements (`stmvl53l1` only).
-  stream         Continuously stream real-time millimeter frames (`stmvl53l1` only).
+  read           Take N laser distance measurements (both `stmvl53l1` and `lwis-tof`).
+  stream         Continuously stream real-time millimeter frames (`stmvl53l1` & `lwis-tof`).
 
 License: AGPL-3.0-only
 """
@@ -23,16 +25,20 @@ License: AGPL-3.0-only
 from __future__ import annotations
 
 import argparse
+import ctypes
 import json
 import math
 import os
 import pathlib
+import re
 import select
 import signal
+import stat
 import struct
 import subprocess
 import sys
 import time
+import zipfile
 from typing import Any, Callable
 
 try:
@@ -48,8 +54,85 @@ DEFAULT_I2C_DEVICES_DIR = pathlib.Path("/sys/bus/i2c/devices")
 DEFAULT_INPUT_SYSFS = pathlib.Path("/sys/class/input")
 DEFAULT_I2C_DRIVER_DIR = pathlib.Path("/sys/bus/i2c/drivers/stmvl53l1")
 DEFAULT_LWIS_SYSFS = pathlib.Path("/sys/module/lwis")
+DEFAULT_CAMERA_ISP_LOCK = pathlib.Path("/run/headless-camera-isp.lock")
+DEFAULT_CAMERA_APEX_DIR = pathlib.Path("/run/headless-camera/apex")
+DEFAULT_VENDOR_CAMERA_APEX = pathlib.Path("/vendor/apex/com.google.pixel.camera.hal.apex")
+DEFAULT_TOF_RUN_DIR = pathlib.Path("/run/headless-tof")
+APEX_LYRIC_RELPATH = pathlib.PurePosixPath("lib64/liblyric_hwl.so")
 LWIS_TOF_PREFIX = "lwis-tof-"
 BACKEND_CHOICES: tuple[str, ...] = ("auto", "stmvl53l1", "lwis-tof")
+GRID_CHOICES: tuple[str, ...] = ("8x8", "4x4")
+
+# Google LWIS ioctl ABI (#pragma pack(4) in lwis_commands.h)
+LWIS_CMD_PACKET = 0xC0104C64
+LWIS_CMD_ID_GET_DEVICE_INFO = 0x10000
+LWIS_CMD_ID_DEVICE_ENABLE = 0x10100
+LWIS_CMD_ID_DEVICE_DISABLE = 0x10200
+LWIS_CMD_ID_REG_IO = 0x30000
+LWIS_IO_ENTRY_READ = 0
+LWIS_IO_ENTRY_READ_BATCH = 1
+LWIS_IO_ENTRY_WRITE = 2
+LWIS_IO_ENTRY_WRITE_BATCH = 3
+LWIS_IO_ENTRY_SIZE = 40  # int32 type + int32 bid + uint64 offset + 24B union payload
+LWIS_SPI_BATCH_CHUNK = 2048
+LWIS_DEVICE_TYPE_SPI = 6
+LWIS_DEVICE_TYPE_NAMES: dict[int, str] = {
+    0: "top",
+    1: "i2c",
+    2: "ioreg",
+    3: "slc",
+    4: "dpm",
+    5: "test",
+    6: "spi",
+}
+
+# STMicroelectronics VL53L8CX / VL53L8CH (codename tarasque) SPI register & DCI constants
+ST_TOF_REG_PAGE_SELECT = 0x7FFF
+ST_TOF_REG_DEVICE_ID = 0x0000
+ST_TOF_REG_REVISION_ID = 0x0001
+ST_TOF_PAGE_ID = 0x00
+ST_TOF_PAGE_DEFAULT = 0x02
+
+AKUPARA_FW_HEADER_SIZE = 0xA0
+AKUPARA_DCI_CMD_SET_PARMS = 1
+AKUPARA_DCI_CMD_GET_PARMS = 2
+AKUPARA_DCI_CMD_START_RANGING = 3
+AKUPARA_DCI_CMD_STOP_RANGING = 4
+AKUPARA_DCI_FW_VERSION_HDR = 0x54000040
+AKUPARA_DCI_RANGING_CFG_HDR = 0x540C0140
+AKUPARA_DCI_FOOTER_HDR = 0x0000000F
+AKUPARA_DCI_RESULT_BASE_IDX = 0x59D0
+
+# DCI result block IDs (relative index + 0x59D0)
+AKUPARA_BLK_META_COMMON = 0x59D8
+AKUPARA_BLK_META_LAYOUT = 0x59E4
+AKUPARA_BLK_AMBIENT_PER_SPAD = 0x59F8
+AKUPARA_BLK_EFFECTIVE_SPADS = 0x5C18
+AKUPARA_BLK_NB_TARGETS = 0x5D28
+AKUPARA_BLK_SIGNAL_PER_SPAD = 0x5DF4
+AKUPARA_BLK_RANGE_SIGMA_MM = 0x6CD4
+AKUPARA_BLK_DISTANCE_MM = 0x6EF4
+AKUPARA_BLK_TARGET_STATUS_ALT = 0x7774
+AKUPARA_BLK_TARGET_STATUS = 0x7884
+
+VL53L8_STATUS_NAMES: dict[int, str] = {
+    0: "not_updated",
+    1: "signal_rate_too_low",
+    2: "target_phase",
+    3: "sigma_too_high",
+    4: "target_consistency_failed",
+    5: "valid",
+    6: "valid_large_pulse",
+    7: "wrap_around",
+    8: "rate_consistency_failed",
+    9: "valid_wrap_around",
+    10: "valid_merged_pulse",
+    11: "xtalk_signal_fail",
+    12: "valid_prev_target",
+    13: "merged_target",
+    255: "none",
+}
+VL53L8_VALID_STATUSES: frozenset[int] = frozenset({5, 6, 9, 10, 12})
 
 # stmvl53l1_if.h ioctls (_IO('p', nr))
 VL53L1_IOCTL_START = 0x7001
@@ -101,6 +184,24 @@ RANGE_STATUS_NAMES: dict[int, str] = {
 def _s16(v: int) -> int:
     v &= 0xFFFF
     return v - 0x10000 if v >= 0x8000 else v
+
+
+def _s8(v: int) -> int:
+    v &= 0xFF
+    return v - 0x100 if v >= 0x80 else v
+
+
+def _swap32(data: bytes | bytearray) -> bytes:
+    """Reverse byte order of every 32-bit word (ST VL53L8 DCI endianness)."""
+    if len(data) % 4 != 0:
+        raise ValueError(f"swap32 requires a 4-byte aligned length, got {len(data)}")
+    out = bytearray(len(data))
+    for i in range(0, len(data), 4):
+        out[i] = data[i + 3]
+        out[i + 1] = data[i + 2]
+        out[i + 2] = data[i + 1]
+        out[i + 3] = data[i]
+    return bytes(out)
 
 
 def decode_multiobject_frame(abs_values: dict[int, int]) -> dict[str, Any]:
@@ -170,6 +271,197 @@ def decode_multiobject_frame(abs_values: dict[int, int]) -> dict[str, Any]:
         "roi_status": roi_status,
         "xtalk_changed": xtalk_changed,
         "objects": objects,
+    }
+
+
+def decode_akupara_frame(
+    dci_blocks: dict[int, bytes],
+    *,
+    stream_count: int = 0,
+    timestamp_ns: int | None = None,
+) -> dict[str, Any]:
+    """Decode one ST VL53L8CH/VL53L8CX (Akupara) multi-zone DCI ranging frame."""
+    now_ns = time.time_ns() if timestamp_ns is None else int(timestamp_ns)
+    meta_common = dci_blocks.get(AKUPARA_BLK_META_COMMON, b"")
+    meta_layout = dci_blocks.get(AKUPARA_BLK_META_LAYOUT, b"")
+
+    silicon_temp_c = _s8(meta_common[8]) if len(meta_common) >= 9 else None
+
+    raw_dists = dci_blocks.get(AKUPARA_BLK_DISTANCE_MM, b"")
+    raw_sigmas = dci_blocks.get(AKUPARA_BLK_RANGE_SIGMA_MM, b"")
+    raw_signals = dci_blocks.get(AKUPARA_BLK_SIGNAL_PER_SPAD, b"")
+    raw_ambients = dci_blocks.get(AKUPARA_BLK_AMBIENT_PER_SPAD, b"")
+    raw_spads = dci_blocks.get(AKUPARA_BLK_EFFECTIVE_SPADS, b"")
+    raw_nb_tgts = dci_blocks.get(AKUPARA_BLK_NB_TARGETS, b"")
+    raw_statuses = dci_blocks.get(AKUPARA_BLK_TARGET_STATUS) or dci_blocks.get(AKUPARA_BLK_TARGET_STATUS_ALT, b"")
+
+    dists = [
+        round(v / 4.0, 1)
+        for v in struct.unpack(f"<{len(raw_dists) // 2}h", raw_dists[: (len(raw_dists) // 2) * 2])
+    ]
+    sigmas = [
+        round(v / 128.0, 2)
+        for v in struct.unpack(f"<{len(raw_sigmas) // 2}H", raw_sigmas[: (len(raw_sigmas) // 2) * 2])
+    ]
+    signals_kcps = [
+        round(v / 2048.0, 3)
+        for v in struct.unpack(f"<{len(raw_signals) // 4}I", raw_signals[: (len(raw_signals) // 4) * 4])
+    ]
+    ambients_kcps = [
+        round(v / 2048.0, 3)
+        for v in struct.unpack(f"<{len(raw_ambients) // 4}I", raw_ambients[: (len(raw_ambients) // 4) * 4])
+    ]
+    spads = [
+        round(v / 256.0, 2)
+        for v in struct.unpack(f"<{len(raw_spads) // 2}H", raw_spads[: (len(raw_spads) // 2) * 2])
+    ]
+    nb_tgts = list(raw_nb_tgts)
+    statuses = list(raw_statuses)
+
+    if len(meta_layout) >= 4 and meta_layout[2] in (16, 64):
+        zone_count = meta_layout[2]
+        targets_per_zone = max(1, meta_layout[3])
+    elif len(nb_tgts) >= 64:
+        zone_count = 64
+        targets_per_zone = max(1, len(dists) // max(1, len(nb_tgts)))
+    else:
+        zone_count = min(16, len(dists))
+        targets_per_zone = max(1, len(dists) // max(1, len(nb_tgts))) if nb_tgts else 1
+
+    grid_dim = 8 if zone_count == 64 else (4 if zone_count == 16 else int(math.isqrt(max(1, zone_count))))
+    grid_label = f"{grid_dim}x{grid_dim}"
+
+    zones: list[dict[str, Any]] = []
+    for z in range(zone_count):
+        base_t = z * targets_per_zone
+        zone_nb = nb_tgts[z] if z < len(nb_tgts) else (1 if base_t < len(dists) else 0)
+        best_idx = base_t
+        if targets_per_zone > 1:
+            # Prefer a valid external target (>= 10 mm) over a near-zero cover-glass echo
+            candidates = []
+            for ti in range(min(targets_per_zone, max(0, len(dists) - base_t))):
+                t_off = base_t + ti
+                st_c = statuses[t_off] if t_off < len(statuses) else 0
+                if st_c in VL53L8_VALID_STATUSES:
+                    candidates.append((0 if dists[t_off] >= 10.0 else 1, ti, t_off))
+            if candidates:
+                candidates.sort()
+                best_idx = candidates[0][2]
+
+        dist_mm = dists[best_idx] if best_idx < len(dists) else None
+        sigma_mm = sigmas[best_idx] if best_idx < len(sigmas) else 0.0
+        sig_kcps = signals_kcps[best_idx] if best_idx < len(signals_kcps) else 0.0
+        amb_kcps = ambients_kcps[z] if z < len(ambients_kcps) else 0.0
+        eff_spad = spads[z] if z < len(spads) else 0.0
+        st_code = statuses[best_idx] if best_idx < len(statuses) else 0
+        st_name = VL53L8_STATUS_NAMES.get(st_code, f"code_{st_code}")
+        is_valid = bool(
+            zone_nb > 0
+            and dist_mm is not None
+            and dist_mm >= 0.0
+            and st_code in VL53L8_VALID_STATUSES
+        )
+        zones.append(
+            {
+                "zone": z,
+                "row": z // grid_dim if grid_dim else 0,
+                "col": z % grid_dim if grid_dim else z,
+                "distance_mm": dist_mm if is_valid else None,
+                "sigma_mm": sigma_mm,
+                "signal_kcps_per_spad": sig_kcps,
+                "signal_mcps": round(sig_kcps * eff_spad / 1000.0, 4),
+                "ambient_kcps_per_spad": amb_kcps,
+                "ambient_mcps": round(amb_kcps * eff_spad / 1000.0, 4),
+                "effective_spads": eff_spad,
+                "status": st_code,
+                "status_name": st_name,
+                "valid": is_valid,
+            }
+        )
+
+    valid_zones = [z for z in zones if z["valid"] and z["distance_mm"] is not None]
+    # Center 2x2 ROI for primary ranging distance (avoids edge cover-glass reflections)
+    if grid_dim >= 4:
+        mid = grid_dim // 2
+        center_coords = {(mid - 1, mid - 1), (mid - 1, mid), (mid, mid - 1), (mid, mid)}
+        center_valid = [z for z in valid_zones if (z["row"], z["col"]) in center_coords]
+    else:
+        center_valid = list(valid_zones)
+
+    # Prefer non-cover-glass targets (>= 10 mm) when selecting primary center reading
+    center_ext = [z for z in center_valid if (z["distance_mm"] or 0.0) >= 10.0]
+    all_ext = [z for z in valid_zones if (z["distance_mm"] or 0.0) >= 10.0]
+    pool = center_ext or center_valid or all_ext or valid_zones
+
+    objects: list[dict[str, Any]] = []
+    if pool:
+        pool_sorted = sorted(pool, key=lambda z: float(z["distance_mm"]))
+        rep = pool_sorted[len(pool_sorted) // 2]
+        pool_dists = [float(z["distance_mm"]) for z in pool_sorted]
+        objects.append(
+            {
+                "index": 0,
+                "zone": rep["zone"],
+                "row": rep["row"],
+                "col": rep["col"],
+                "distance_mm": rep["distance_mm"],
+                "sigma_mm": rep["sigma_mm"],
+                "min_mm": min(pool_dists),
+                "max_mm": max(pool_dists),
+                "signal_mcps": rep["signal_mcps"],
+                "signal_kcps_per_spad": rep["signal_kcps_per_spad"],
+                "status": rep["status"],
+                "status_name": rep["status_name"],
+            }
+        )
+        # If another valid external zone is significantly closer than center (e.g. obstacle in FoV), include as obj1
+        if all_ext:
+            nearest = min(all_ext, key=lambda z: float(z["distance_mm"]))
+            if abs(float(nearest["distance_mm"]) - float(rep["distance_mm"])) >= 100.0:
+                objects.append(
+                    {
+                        "index": 1,
+                        "zone": nearest["zone"],
+                        "row": nearest["row"],
+                        "col": nearest["col"],
+                        "distance_mm": nearest["distance_mm"],
+                        "sigma_mm": nearest["sigma_mm"],
+                        "min_mm": nearest["distance_mm"],
+                        "max_mm": nearest["distance_mm"],
+                        "signal_mcps": nearest["signal_mcps"],
+                        "signal_kcps_per_spad": nearest["signal_kcps_per_spad"],
+                        "status": nearest["status"],
+                        "status_name": nearest["status_name"],
+                    }
+                )
+        primary_mm = objects[0]["distance_mm"]
+        primary_status = "valid"
+        ambient_mcps = rep["ambient_mcps"]
+        effective_spads = rep["effective_spads"]
+    else:
+        primary_mm = None
+        primary_status = "no_target"
+        ambient_mcps = round(sum(z["ambient_mcps"] for z in zones) / len(zones), 4) if zones else 0.0
+        effective_spads = round(sum(z["effective_spads"] for z in zones) / len(zones), 2) if zones else 0.0
+
+    return {
+        "backend": "lwis-tof",
+        "timestamp_s": now_ns // 1_000_000_000,
+        "timestamp_ns": now_ns % 1_000_000_000,
+        "stream_count": stream_count,
+        "silicon_temp_c": silicon_temp_c,
+        "grid": grid_label,
+        "grid_rows": grid_dim,
+        "grid_cols": grid_dim,
+        "zone_count": zone_count,
+        "valid_zones": len(valid_zones),
+        "num_objects": len(objects),
+        "distance_mm": primary_mm,
+        "status": primary_status,
+        "ambient_mcps": ambient_mcps,
+        "effective_spads": effective_spads,
+        "objects": objects,
+        "zones": zones,
     }
 
 
@@ -333,12 +625,1067 @@ def _resolve_backend(
     )
 
 
-def _lwis_tof_explanation(sensor_name: str | None) -> str:
-    sensor_label = sensor_name or "lwis-tof"
-    return (
-        f"Pixel 10 LWIS SPI ToF ({sensor_label}) is driven by the Dublin camera HAL "
-        "rather than the stmvl53l1 char ioctl interface; direct userspace ranging is not supported."
+_LOOP_DEV_RE = re.compile(r"^/dev/loop(\d+)$")
+
+
+def _decode_proc_mount_path(raw_field: str) -> str:
+    return re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), raw_field)
+
+
+def _norm_mount_path(path: str) -> str:
+    cleaned = os.path.normpath(path)
+    return cleaned if cleaned else "/"
+
+
+def _get_exact_mount_entry(
+    target: pathlib.Path,
+    *,
+    proc_mounts: pathlib.Path = pathlib.Path("/proc/mounts"),
+) -> tuple[str, str, str, str] | None:
+    if not proc_mounts.is_file():
+        return None
+    mounts_text = proc_mounts.read_text(encoding="utf-8", errors="replace")
+    candidates = {
+        _norm_mount_path(str(target)),
+        _norm_mount_path(os.path.realpath(str(target))),
+    }
+    matched: tuple[str, str, str, str] | None = None
+    for line in mounts_text.splitlines():
+        fields = line.split()
+        if len(fields) < 4:
+            continue
+        mnt = _norm_mount_path(_decode_proc_mount_path(fields[1]))
+        if mnt in candidates:
+            matched = (_decode_proc_mount_path(fields[0]), mnt, fields[2], fields[3])
+    return matched
+
+
+def verify_ro_apex_mount(
+    apex_dir: pathlib.Path,
+    *,
+    vendor_apex: pathlib.Path | None = None,
+    proc_mounts: pathlib.Path = pathlib.Path("/proc/mounts"),
+    sys_block_dir: pathlib.Path = pathlib.Path("/sys/block"),
+) -> tuple[bool, str]:
+    """Verify `apex_dir` is an active read-only loop mount backed by `vendor_apex` at exact payload span."""
+    if vendor_apex is None or not vendor_apex.is_file():
+        return False, f"vendor APEX source missing or non-file ({vendor_apex}); refusing unverified loop mount"
+    try:
+        entry = _get_exact_mount_entry(apex_dir, proc_mounts=proc_mounts)
+    except OSError as exc:
+        return False, f"cannot read {proc_mounts}: {exc}"
+    if entry is None:
+        return False, f"no mount entry found at {apex_dir}"
+    src_dev, _mnt, _fstype, opts_str = entry
+    opts = opts_str.split(",")
+    if "ro" not in opts:
+        return False, f"APEX mount at {apex_dir} is not read-only (opts={opts_str!r})"
+    m = _LOOP_DEV_RE.match(src_dev)
+    if not m:
+        return False, f"APEX mount source {src_dev!r} at {apex_dir} is not a loop device"
+    try:
+        want_off, want_sz = find_apex_payload_span(vendor_apex)
+    except (OSError, RuntimeError, zipfile.BadZipFile) as exc:
+        return False, f"cannot inspect {vendor_apex}: {exc}"
+    loop_sys = sys_block_dir / f"loop{m.group(1)}" / "loop"
+    try:
+        backing = (loop_sys / "backing_file").read_text(encoding="utf-8", errors="replace").strip()
+        got_off = int((loop_sys / "offset").read_text(encoding="utf-8").strip())
+        got_sz = int((loop_sys / "sizelimit").read_text(encoding="utf-8").strip())
+    except (OSError, ValueError) as exc:
+        return False, f"cannot verify loop metadata in {loop_sys}: {exc}"
+    if _norm_mount_path(os.path.realpath(backing)) != _norm_mount_path(os.path.realpath(str(vendor_apex))):
+        return False, f"APEX loop backing_file mismatch ({backing!r} != {vendor_apex})"
+    if got_off != want_off or got_sz != want_sz:
+        return False, f"APEX loop span mismatch ({got_off}:{got_sz} != {want_off}:{want_sz})"
+    return True, "ok"
+
+
+def _umount_checked(
+    target: pathlib.Path,
+    *,
+    proc_mounts: pathlib.Path = pathlib.Path("/proc/mounts"),
+) -> str | None:
+    if not target.exists():
+        return None
+    last_detail = ""
+    last_rc = 0
+    for attempt in range(2):
+        res = subprocess.run(["umount", str(target)], capture_output=True, text=True, check=False)
+        last_rc = res.returncode
+        last_detail = (res.stderr or res.stdout).strip()
+        try:
+            still_mounted = _get_exact_mount_entry(target, proc_mounts=proc_mounts) is not None
+        except OSError as exc:
+            return f"umount {target} verification failed (rc={last_rc}): {exc}"
+        if last_rc == 0 and not still_mounted:
+            return None
+        if attempt == 0:
+            time.sleep(0.05)
+    return f"umount {target} failed (rc={last_rc}): {last_detail or 'mount entry still active'}"
+
+
+def _open_regular_file_under_root(root_dir: pathlib.Path, rel_path: pathlib.PurePosixPath) -> int:
+    """Open a regular file under `root_dir` via descriptor-relative `O_NOFOLLOW` traversal."""
+    parts = rel_path.parts
+    if not parts or any(p in ("", ".", "..") for p in parts):
+        raise ValueError(f"invalid relative path under APEX root: {rel_path}")
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | os.O_NOFOLLOW
+    cur_fd = os.open(str(root_dir), dir_flags)
+    try:
+        for part in parts[:-1]:
+            next_fd = os.open(part, dir_flags, dir_fd=cur_fd)
+            os.close(cur_fd)
+            cur_fd = next_fd
+        leaf_flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0)
+        leaf_fd = os.open(parts[-1], leaf_flags, dir_fd=cur_fd)
+    finally:
+        os.close(cur_fd)
+    try:
+        st = os.fstat(leaf_fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise PermissionError(f"refusing non-regular file under APEX mount: {root_dir / rel_path}")
+        return leaf_fd
+    except BaseException:
+        os.close(leaf_fd)
+        raise
+
+
+def _has_regular_file_under_root(root_dir: pathlib.Path, rel_path: pathlib.PurePosixPath) -> bool:
+    """Return True iff every component under `root_dir` is a non-symlink dir and leaf is a regular file."""
+    if os.name == "posix" and hasattr(os, "O_NOFOLLOW"):
+        try:
+            fd = _open_regular_file_under_root(root_dir, rel_path)
+            os.close(fd)
+            return True
+        except (OSError, ValueError):
+            return False
+    cur = root_dir
+    if cur.is_symlink() or not cur.is_dir():
+        return False
+    parts = rel_path.parts
+    if not parts:
+        return False
+    for part in parts[:-1]:
+        if part in ("", ".", ".."):
+            return False
+        cur = cur / part
+        try:
+            st = os.lstat(cur)
+        except OSError:
+            return False
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            return False
+    leaf = cur / parts[-1]
+    try:
+        st = os.lstat(leaf)
+    except OSError:
+        return False
+    return stat.S_ISREG(st.st_mode)
+
+
+def _read_regular_file_under_root(root_dir: pathlib.Path, rel_path: pathlib.PurePosixPath) -> bytes:
+    """Read a regular file under `root_dir` rejecting symlinks in every path component via dir_fd + O_NOFOLLOW."""
+    if os.name == "posix" and hasattr(os, "O_NOFOLLOW"):
+        leaf_fd = _open_regular_file_under_root(root_dir, rel_path)
+        try:
+            with os.fdopen(leaf_fd, "rb") as fh:
+                leaf_fd = -1
+                return fh.read()
+        finally:
+            if leaf_fd >= 0:
+                os.close(leaf_fd)
+    if not _has_regular_file_under_root(root_dir, rel_path):
+        raise FileNotFoundError(f"{rel_path} missing or unsafe under {root_dir}")
+    return (root_dir / rel_path).read_bytes()
+
+
+def resolve_tarasque_firmware_source(
+    *,
+    camera_apex_dir: pathlib.Path | None = None,
+    vendor_apex: pathlib.Path | None = None,
+    proc_mounts: pathlib.Path = pathlib.Path("/proc/mounts"),
+    sys_block_dir: pathlib.Path = pathlib.Path("/sys/block"),
+) -> tuple[str, pathlib.Path] | None:
+    """Locate the read-only on-device camera HAL APEX source for VL53L8 firmware."""
+    apex_dir = DEFAULT_CAMERA_APEX_DIR if camera_apex_dir is None else camera_apex_dir
+    apex_file = DEFAULT_VENDOR_CAMERA_APEX if vendor_apex is None else vendor_apex
+    if _has_regular_file_under_root(apex_dir, APEX_LYRIC_RELPATH):
+        ok, _reason = verify_ro_apex_mount(
+            apex_dir,
+            vendor_apex=apex_file if apex_file.is_file() else None,
+            proc_mounts=proc_mounts,
+            sys_block_dir=sys_block_dir,
+        )
+        if ok:
+            return ("mounted_apex", apex_dir / APEX_LYRIC_RELPATH)
+    if apex_file.is_file():
+        return ("vendor_apex", apex_file)
+    return None
+
+
+def find_apex_payload_span(apex_path: pathlib.Path) -> tuple[int, int]:
+    """Return (byte_offset, byte_size) of uncompressed apex_payload.img inside an .apex ZIP."""
+    with zipfile.ZipFile(apex_path, "r") as zf:
+        info = zf.getinfo("apex_payload.img")
+        if info.compress_type != zipfile.ZIP_STORED:
+            raise RuntimeError(
+                f"{apex_path}: apex_payload.img is compressed (method={info.compress_type}); "
+                "expected uncompressed ZIP_STORED payload"
+            )
+        with apex_path.open("rb") as f:
+            f.seek(info.header_offset)
+            hdr = f.read(30)
+            if len(hdr) < 30:
+                raise RuntimeError(f"{apex_path}: truncated local ZIP header")
+            sig, _, _, _, _, _, _, _, _, nlen, elen = struct.unpack("<IHHHHHIIIHH", hdr)
+            if sig != 0x04034B50:
+                raise RuntimeError(f"{apex_path}: invalid ZIP local header signature")
+            data_offset = info.header_offset + 30 + nlen + elen
+    if info.file_size <= 0:
+        raise RuntimeError(f"{apex_path}: empty apex_payload.img")
+    return data_offset, info.file_size
+
+
+def extract_akupara_firmware(elf_bytes: bytes) -> dict[str, Any]:
+    """Locate and validate the Akupara/VL53L8 firmware container inside `liblyric_hwl.so`.
+
+    Matches strictly by the self-describing 160-byte ST Akupara header geometry
+    (header_size=0xA0, RAM page-9 chunk0, page-3 patch entries, aligned total_size)
+    without embedding any proprietary firmware bytes or hardcoded file offsets.
+    """
+    needle = struct.pack("<II", 0x00000009, 0x00000000)  # chunk0 page=9, addr=0 at +0x28
+    pos = 0
+    while True:
+        idx = elf_bytes.find(needle, pos)
+        if idx < 0:
+            break
+        pos = idx + 4
+        base = idx - 0x28
+        if base < 0 or base + AKUPARA_FW_HEADER_SIZE > len(elf_bytes):
+            continue
+        hdr = struct.unpack_from("<40I", elf_bytes, base)
+        major, minor = hdr[0], hdr[1]
+        hdr_sz, tot_sz, expected_crc = hdr[5], hdr[6], hdr[7]
+        c0_off, c0_sz, c0_pg, c0_addr = hdr[8], hdr[9], hdr[10], hdr[11]
+        pa_off, pa_sz, pa_pg, pa_addr = hdr[24], hdr[25], hdr[26], hdr[27]
+        pb_off, pb_sz, pb_pg, pb_addr = hdr[28], hdr[29], hdr[30], hdr[31]
+        if (
+            1 <= major <= 99
+            and minor <= 99
+            and hdr_sz == AKUPARA_FW_HEADER_SIZE
+            and 0x4000 <= tot_sz <= 0x20000
+            and (tot_sz % 4) == 0
+            and base + tot_sz <= len(elf_bytes)
+            and c0_off == AKUPARA_FW_HEADER_SIZE
+            and 0x4000 <= c0_sz <= tot_sz - AKUPARA_FW_HEADER_SIZE
+            and c0_pg == 9
+            and c0_addr == 0
+            and pa_sz == 4
+            and pa_pg == 3
+            and AKUPARA_FW_HEADER_SIZE <= pa_off <= tot_sz - 4
+            and pb_sz == 4
+            and pb_pg == 3
+            and AKUPARA_FW_HEADER_SIZE <= pb_off <= tot_sz - 4
+        ):
+            blob = elf_bytes[base : base + tot_sz]
+            return {
+                "data": blob,
+                "version": f"{major}.{minor}",
+                "expected_crc": expected_crc,
+                "chunk0": (c0_off, c0_sz, c0_pg, c0_addr),
+                "patch_a": (pa_off, pa_sz, pa_pg, pa_addr),
+                "patch_b": (pb_off, pb_sz, pb_pg, pb_addr),
+            }
+    raise RuntimeError("unable to locate ST VL53L8 (Akupara) firmware header in camera HAL library")
+
+
+def extract_akupara_presets(elf_bytes: bytes) -> dict[tuple[str, int], bytes]:
+    """Locate self-describing DCI ranging configuration presets inside `liblyric_hwl.so`."""
+    presets: dict[tuple[str, int], bytes] = {}
+    needle = struct.pack("<I", AKUPARA_DCI_RANGING_CFG_HDR)
+    pos = 0
+    while True:
+        idx = elf_bytes.find(needle, pos)
+        if idx < 0:
+            break
+        pos = idx + 4
+        base = idx - 8
+        if base < 0 or base + 12 > len(elf_bytes):
+            continue
+        if struct.unpack_from("<I", elf_bytes, base)[0] != AKUPARA_DCI_FW_VERSION_HDR:
+            continue
+        cur = 0
+        blocks: dict[int, bytes] = {}
+        ok = True
+        while cur + 4 <= 4096 and base + cur + 4 <= len(elf_bytes):
+            bh = struct.unpack_from("<I", elf_bytes, base + cur)[0]
+            btype = bh & 0xF
+            bidx = (bh >> 16) & 0xFFFF
+            bcnt = (bh >> 4) & 0xFFF
+            if bh == 0 or btype == 0xF or (cur > 0 and bidx == 0x5400):
+                break
+            bsz = bcnt * btype if (1 <= btype <= 0xC) else bcnt
+            padded = (bsz + 3) & ~3
+            if bsz == 0 or cur + 4 + padded > 4096 or base + cur + 4 + bsz > len(elf_bytes):
+                ok = False
+                break
+            blocks[bidx] = elf_bytes[base + cur + 4 : base + cur + 4 + bsz]
+            cur += 4 + padded
+        if ok and cur >= 64 and 0x549C in blocks and 0xCA2C in blocks and 0xE200 in blocks:
+            ca2c = blocks[0xCA2C]
+            e200 = blocks[0xE200]
+            cfg0 = blocks[0x540C]
+            if len(ca2c) >= 10 and len(e200) >= 3 and len(cfg0) >= 1:
+                if ca2c[9] == 1 and cfg0[0] == 0x3E:
+                    grid = "8x8"
+                elif ca2c[9] == 4:
+                    grid = "4x4"
+                else:
+                    continue
+                tpz = int(e200[2])
+                if tpz in (1, 2):
+                    presets.setdefault((grid, tpz), elf_bytes[base : base + cur])
+    if not presets:
+        raise RuntimeError("unable to locate ST VL53L8 (Akupara) DCI ranging presets in camera HAL library")
+    return presets
+
+
+def _mount_apex_readonly(apex_path: pathlib.Path, target: pathlib.Path, offset: int, size: int) -> None:
+    base_opts = ["ro", "nosuid", "nodev", "noexec", "loop", f"offset={offset}", f"sizelimit={size}"]
+    last_err = ""
+    for extra in (["norecovery"], ["noload"], []):
+        res = subprocess.run(
+            ["mount", "-o", ",".join(base_opts + extra), str(apex_path), str(target)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if res.returncode == 0:
+            return
+        last_err = (res.stderr or res.stdout).strip()
+    raise RuntimeError(f"failed to mount {apex_path} read-only at {target}: {last_err}")
+
+
+def load_tarasque_firmware_bundle(
+    *,
+    grid: str = "8x8",
+    targets_per_zone: int = 1,
+    camera_apex_dir: pathlib.Path | None = None,
+    vendor_apex: pathlib.Path | None = None,
+    run_dir: pathlib.Path | None = None,
+    proc_mounts: pathlib.Path = pathlib.Path("/proc/mounts"),
+    sys_block_dir: pathlib.Path = pathlib.Path("/sys/block"),
+) -> dict[str, Any]:
+    """Read VL53L8 firmware & DCI preset strictly read-only from the on-device camera HAL APEX."""
+    source = resolve_tarasque_firmware_source(
+        camera_apex_dir=camera_apex_dir,
+        vendor_apex=vendor_apex,
+        proc_mounts=proc_mounts,
+        sys_block_dir=sys_block_dir,
     )
+    if source is None:
+        apex_path = DEFAULT_VENDOR_CAMERA_APEX if vendor_apex is None else vendor_apex
+        raise FileNotFoundError(
+            f"read-only camera HAL APEX not found ({apex_path}); "
+            "ensure /vendor is mounted read-only (mount-vendor) before running direct lwis-tof ranging"
+        )
+
+    source_kind, source_path = source
+    elf_bytes: bytes
+    if source_kind == "mounted_apex":
+        apex_root = DEFAULT_CAMERA_APEX_DIR if camera_apex_dir is None else camera_apex_dir
+        elf_bytes = _read_regular_file_under_root(apex_root, APEX_LYRIC_RELPATH)
+    else:
+        if hasattr(os, "geteuid") and os.geteuid() != 0:
+            raise PermissionError(
+                f"mounting {source_path} read-only requires root privileges; re-run with sudo "
+                "or run 'sudo camera-ctl setup' first"
+            )
+        offset, size = find_apex_payload_span(source_path)
+        work_root = DEFAULT_TOF_RUN_DIR if run_dir is None else run_dir
+        work_root.mkdir(parents=True, exist_ok=True)
+        os.chmod(work_root, 0o700)
+        lock_file = work_root / ".apex.lock"
+        lock_fd = os.open(str(lock_file), os.O_CREAT | os.O_RDWR, 0o600)
+        locked = False
+        mnt_dir: pathlib.Path | None = None
+        mounted = False
+        umount_err: str | None = None
+        primary_exc = False
+        try:
+            if fcntl is not None:
+                fcntl.flock(lock_fd, fcntl.LOCK_EX)
+                locked = True
+            mnt_dir = work_root / f"apex.{os.getpid()}.{time.monotonic_ns()}"
+            mnt_dir.mkdir(mode=0o700)
+            _mount_apex_readonly(source_path, mnt_dir, offset, size)
+            mounted = True
+            ok_mnt, reason_mnt = verify_ro_apex_mount(
+                mnt_dir,
+                vendor_apex=source_path,
+                proc_mounts=proc_mounts,
+                sys_block_dir=sys_block_dir,
+            )
+            if not ok_mnt:
+                raise RuntimeError(f"temporary APEX mount failed provenance check: {reason_mnt}")
+            elf_bytes = _read_regular_file_under_root(mnt_dir, APEX_LYRIC_RELPATH)
+        except BaseException:
+            primary_exc = True
+            raise
+        finally:
+            if mounted and mnt_dir is not None:
+                umount_err = _umount_checked(mnt_dir, proc_mounts=proc_mounts)
+            if mnt_dir is not None and umount_err is None:
+                try:
+                    mnt_dir.rmdir()
+                except OSError as exc:
+                    umount_err = f"rmdir {mnt_dir} failed: {exc}"
+            if locked and fcntl is not None:
+                try:
+                    fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+            try:
+                os.close(lock_fd)
+            except OSError:
+                pass
+            if umount_err is not None:
+                if primary_exc:
+                    print(f"[tof-range] WARNING: {umount_err}", file=sys.stderr)
+                else:
+                    raise RuntimeError(umount_err)
+
+    firmware = extract_akupara_firmware(elf_bytes)
+    presets = extract_akupara_presets(elf_bytes)
+    selected_key = (grid, targets_per_zone)
+    if selected_key not in presets:
+        for fallback_key in ((grid, 1), ("8x8", 1), ("4x4", 1)):
+            if fallback_key in presets:
+                selected_key = fallback_key
+                break
+        else:
+            selected_key = next(iter(presets))
+
+    return {
+        "source_kind": source_kind,
+        "source_path": str(source_path),
+        "firmware": firmware,
+        "preset_grid": selected_key[0],
+        "preset_targets_per_zone": selected_key[1],
+        "preset_bytes": presets[selected_key],
+        "available_presets": sorted(f"{g}_{t}t" for g, t in presets),
+    }
+
+
+def _lwis_tof_explanation(sensor_name: str | None, *, firmware_available: bool = False) -> str:
+    sensor_label = sensor_name or "lwis-tof"
+    if firmware_available:
+        return (
+            f"Pixel 10 LWIS SPI ToF ({sensor_label}, STMicroelectronics VL53L8CX/VL53L8CH) "
+            "supports direct millimeter ranging over LWIS SPI using the sensor MCU firmware "
+            "and DCI presets read strictly read-only at runtime from the on-device Dublin camera HAL APEX."
+        )
+    return (
+        f"Pixel 10 LWIS SPI ToF ({sensor_label}, STMicroelectronics VL53L8CX/VL53L8CH) "
+        "requires the on-device Dublin camera HAL APEX (/vendor/apex/com.google.pixel.camera.hal.apex) "
+        "mounted read-only at runtime for its volatile-SRAM MCU firmware; mount /vendor first."
+    )
+
+
+def decode_lwis_tof_chip(device_id: int | None, revision_id: int | None) -> str | None:
+    """Decode STMicroelectronics multi-zone SPAD ToF chip/revision IDs."""
+    if device_id is None:
+        return None
+    if device_id == 0xF0 and revision_id == 0x0C:
+        return "STMicroelectronics VL53L8CX/VL53L8CH (tarasque)"
+    if device_id == 0xF0:
+        rev_str = f"0x{revision_id:02X}" if revision_id is not None else "unknown"
+        return f"STMicroelectronics VL53L5/VL53L7/VL53L8 family (id=0xF0, rev={rev_str})"
+    rev_str = f"0x{revision_id:02X}" if revision_id is not None else "unknown"
+    return f"Unknown LWIS SPI ToF sensor (id=0x{device_id:02X}, rev={rev_str})"
+
+
+def _lwis_ioctl_packet(fd: int, buf: bytearray) -> int:
+    if fcntl is None:
+        raise RuntimeError("fcntl is unavailable on this platform")
+    fcntl.ioctl(fd, LWIS_CMD_PACKET, buf, True)
+    _cmd_id, ret_code, _next = struct.unpack_from("<IiQ", buf, 0)
+    if ret_code != 0:
+        raise OSError(f"LWIS command failed with ret_code={ret_code}")
+    return ret_code
+
+
+def _lwis_reg_io(fd: int, ops: list[tuple[int, int, int]]) -> list[tuple[int, int]]:
+    arr = bytearray()
+    for op_type, offset, val in ops:
+        arr += struct.pack("<iiQQ16x", op_type, 0, offset, val)
+    c_arr = (ctypes.c_ubyte * len(arr)).from_buffer(arr)
+    cmd = bytearray(
+        struct.pack("<IiQIQ", LWIS_CMD_ID_REG_IO, 0, 0, len(ops), ctypes.addressof(c_arr))
+    )
+    _lwis_ioctl_packet(fd, cmd)
+    results: list[tuple[int, int]] = []
+    for idx in range(len(ops)):
+        _t, _bid, offset, val = struct.unpack_from("<iiQQ", arr, idx * LWIS_IO_ENTRY_SIZE)
+        results.append((offset, val))
+    return results
+
+
+def _lwis_spi_write_u8(fd: int, reg: int, val: int) -> None:
+    _lwis_reg_io(fd, [(LWIS_IO_ENTRY_WRITE, reg, val & 0xFF)])
+
+
+def _lwis_spi_read_u8(fd: int, reg: int) -> int:
+    return _lwis_reg_io(fd, [(LWIS_IO_ENTRY_READ, reg, 0)])[0][1] & 0xFF
+
+
+def _validate_spi_span(reg: int, length: int, *, word_aligned: bool = False) -> None:
+    """Validate 16-bit VL53L8 SPI register window bounds (and optional 4-byte DCI alignment)."""
+    if reg < 0 or reg > 0xFFFF:
+        raise ValueError(f"VL53L8 SPI register address out of range: 0x{reg:X}")
+    if length < 0 or length > 0x10000:
+        raise ValueError(f"VL53L8 SPI transfer length out of range: {length}")
+    if reg + length > 0x10000:
+        raise ValueError(
+            f"VL53L8 SPI transfer exceeds 16-bit register window: 0x{reg:04X}+{length} > 0x10000"
+        )
+    if word_aligned and ((reg % 4) != 0 or (length % 4) != 0):
+        raise ValueError(
+            f"VL53L8 DCI SPI transfer requires 4-byte alignment (reg=0x{reg:04X}, len={length})"
+        )
+
+
+def _lwis_spi_write_batch(fd: int, reg: int, payload: bytes) -> None:
+    _validate_spi_span(reg, len(payload))
+    if not payload:
+        return
+    if len(payload) == 1:
+        _lwis_spi_write_u8(fd, reg, payload[0])
+        return
+    off = 0
+    while off < len(payload):
+        chunk = bytearray(payload[off : off + LWIS_SPI_BATCH_CHUNK])
+        c_buf = (ctypes.c_ubyte * len(chunk)).from_buffer(chunk)
+        arr = bytearray(
+            struct.pack("<iiQQQ8x", LWIS_IO_ENTRY_WRITE_BATCH, 0, reg + off, len(chunk), ctypes.addressof(c_buf))
+        )
+        c_arr = (ctypes.c_ubyte * len(arr)).from_buffer(arr)
+        cmd = bytearray(struct.pack("<IiQIQ", LWIS_CMD_ID_REG_IO, 0, 0, 1, ctypes.addressof(c_arr)))
+        _lwis_ioctl_packet(fd, cmd)
+        off += len(chunk)
+
+
+def _lwis_spi_read_batch(fd: int, reg: int, length: int) -> bytes:
+    _validate_spi_span(reg, length)
+    if length <= 0:
+        return b""
+    if length == 1:
+        return bytes([_lwis_spi_read_u8(fd, reg)])
+    out = bytearray(length)
+    off = 0
+    while off < length:
+        n = min(LWIS_SPI_BATCH_CHUNK, length - off)
+        chunk = bytearray(n)
+        c_buf = (ctypes.c_ubyte * n).from_buffer(chunk)
+        arr = bytearray(
+            struct.pack("<iiQQQ8x", LWIS_IO_ENTRY_READ_BATCH, 0, reg + off, n, ctypes.addressof(c_buf))
+        )
+        c_arr = (ctypes.c_ubyte * len(arr)).from_buffer(arr)
+        cmd = bytearray(struct.pack("<IiQIQ", LWIS_CMD_ID_REG_IO, 0, 0, 1, ctypes.addressof(c_arr)))
+        _lwis_ioctl_packet(fd, cmd)
+        out[off : off + n] = chunk
+        off += n
+    return bytes(out)
+
+
+def _is_char_device(path: pathlib.Path) -> bool:
+    try:
+        return stat.S_ISCHR(os.stat(path).st_mode)
+    except OSError:
+        return False
+
+
+def probe_lwis_tof(
+    device: pathlib.Path,
+    *,
+    probe_spi: bool = True,
+    lock_path: pathlib.Path | None = None,
+) -> dict[str, Any]:
+    """Probe a `/dev/lwis-tof-*` char device via LWIS `GET_DEVICE_INFO` + SPI chip-ID read.
+
+    Coordinates power-up (`DEVICE_ENABLE` -> page-0 SPI read of `0x0000`/`0x0001` ->
+    restore page 2 -> `DEVICE_DISABLE`) under `/run/headless-camera-isp.lock` and
+    always disables and closes the device cleanly.
+    """
+    eff_lock_path = DEFAULT_CAMERA_ISP_LOCK if lock_path is None else lock_path
+    result: dict[str, Any] = {
+        "probed": False,
+        "device_id": None,
+        "device_type": None,
+        "device_type_name": None,
+        "lwis_name": None,
+        "spi_probed": False,
+        "chip_device_id": None,
+        "chip_device_id_hex": None,
+        "chip_revision_id": None,
+        "chip_revision_id_hex": None,
+        "chip_model": None,
+        "error": None,
+    }
+    if fcntl is None:
+        result["error"] = "fcntl unavailable"
+        return result
+
+    fd: int | None = None
+    lock_fd: int | None = None
+    lock_acquired = False
+    enabled = False
+    try:
+        fd = os.open(str(device), os.O_RDWR)
+        info_buf = bytearray(4096)
+        struct.pack_into("<IiQ", info_buf, 0, LWIS_CMD_ID_GET_DEVICE_INFO, 0, 0)
+        _lwis_ioctl_packet(fd, info_buf)
+        dev_id, dev_type = struct.unpack_from("<ii", info_buf, 16)
+        lwis_name = info_buf[24:56].split(b"\0", 1)[0].decode("ascii", "replace")
+        result["probed"] = True
+        result["device_id"] = dev_id
+        result["device_type"] = dev_type
+        result["device_type_name"] = LWIS_DEVICE_TYPE_NAMES.get(dev_type, f"type_{dev_type}")
+        result["lwis_name"] = lwis_name
+
+        if probe_spi and dev_type == LWIS_DEVICE_TYPE_SPI:
+            isp_busy = False
+            lock_err: str | None = None
+            if not eff_lock_path.parent.is_dir():
+                lock_err = f"camera ISP lock parent missing ({eff_lock_path.parent}); refusing uncoordinated SPI probe"
+            else:
+                try:
+                    lock_fd = os.open(
+                        str(eff_lock_path),
+                        os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0),
+                        0o600,
+                    )
+                    deadline = time.monotonic() + 0.5
+                    while True:
+                        try:
+                            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                            lock_acquired = True
+                            break
+                        except BlockingIOError:
+                            if time.monotonic() >= deadline:
+                                isp_busy = True
+                                break
+                            time.sleep(0.05)
+                except OSError as exc:
+                    lock_err = f"failed acquiring camera ISP lock ({eff_lock_path}): {exc}"
+                    if lock_fd is not None:
+                        try:
+                            os.close(lock_fd)
+                        except OSError:
+                            pass
+                        lock_fd = None
+
+            if isp_busy:
+                result["error"] = f"camera ISP busy ({eff_lock_path} held); skipped SPI power-up probe"
+            elif lock_err is not None or not lock_acquired:
+                result["error"] = lock_err or f"failed acquiring camera ISP lock ({eff_lock_path})"
+            else:
+                en_buf = bytearray(struct.pack("<IiQ", LWIS_CMD_ID_DEVICE_ENABLE, 0, 0))
+                _lwis_ioctl_packet(fd, en_buf)
+                enabled = True
+                io_res = _lwis_reg_io(
+                    fd,
+                    [
+                        (LWIS_IO_ENTRY_WRITE, ST_TOF_REG_PAGE_SELECT, ST_TOF_PAGE_ID),
+                        (LWIS_IO_ENTRY_READ, ST_TOF_REG_DEVICE_ID, 0),
+                        (LWIS_IO_ENTRY_READ, ST_TOF_REG_REVISION_ID, 0),
+                        (LWIS_IO_ENTRY_WRITE, ST_TOF_REG_PAGE_SELECT, ST_TOF_PAGE_DEFAULT),
+                    ],
+                )
+                chip_id = io_res[1][1] & 0xFF
+                rev_id = io_res[2][1] & 0xFF
+                result["spi_probed"] = True
+                result["chip_device_id"] = chip_id
+                result["chip_device_id_hex"] = f"0x{chip_id:02X}"
+                result["chip_revision_id"] = rev_id
+                result["chip_revision_id_hex"] = f"0x{rev_id:02X}"
+                result["chip_model"] = decode_lwis_tof_chip(chip_id, rev_id)
+    except OSError as exc:
+        result["error"] = str(exc)
+    finally:
+        if enabled and fd is not None:
+            try:
+                dis_buf = bytearray(struct.pack("<IiQ", LWIS_CMD_ID_DEVICE_DISABLE, 0, 0))
+                _lwis_ioctl_packet(fd, dis_buf)
+            except OSError:
+                pass
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if lock_fd is not None:
+            if lock_acquired:
+                try:
+                    fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+            try:
+                os.close(lock_fd)
+            except OSError:
+                pass
+    return result
+
+
+class LWISToFSession:
+    """Context manager driving direct LWIS SPI ranging on ST VL53L8 (tarasque)."""
+
+    def __init__(
+        self,
+        device: pathlib.Path,
+        *,
+        grid: str = "8x8",
+        targets_per_zone: int = 1,
+        lock_path: pathlib.Path | None = None,
+        lock_timeout_s: float = 10.0,
+        camera_apex_dir: pathlib.Path | None = None,
+        vendor_apex: pathlib.Path | None = None,
+        run_dir: pathlib.Path | None = None,
+        firmware_bundle: dict[str, Any] | None = None,
+    ) -> None:
+        self.device = device
+        self.grid = grid
+        self.targets_per_zone = targets_per_zone
+        self.lock_path = DEFAULT_CAMERA_ISP_LOCK if lock_path is None else lock_path
+        self.lock_timeout_s = lock_timeout_s
+        self.camera_apex_dir = camera_apex_dir
+        self.vendor_apex = vendor_apex
+        self.run_dir = run_dir
+        self._bundle = firmware_bundle
+        self._fd: int | None = None
+        self._lock_fd: int | None = None
+        self._lock_acquired = False
+        self._enabled = False
+        self._started = False
+        self._tx_id = 0
+        self._res_base = 0
+        self._res_hdr_sz = 0
+        self._res_body_sz = 0
+        self._last_stream = 0xFF
+        self.firmware_version: str | None = None
+
+    def _wait_mcu_boot(self, *, timeout_s: float = 0.5, poll_s: float = 0.01) -> None:
+        assert self._fd is not None
+        deadline = time.monotonic() + timeout_s
+        while True:
+            val = _lwis_spi_read_u8(self._fd, 0x0006)
+            if val & 0x80:
+                raise RuntimeError(f"VL53L8 MCU reported boot error (reg 0x06=0x{val:02X})")
+            if val & 0x01:
+                return
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"VL53L8 MCU boot timeout (reg 0x06=0x{val:02X})")
+            time.sleep(poll_s)
+
+    def _dci_exec(self, cmd_type: int, payload: bytes = b"", *, timeout_s: float = 1.5) -> bytes:
+        assert self._fd is not None
+        self._tx_id = (self._tx_id + 1) & 0xFF
+        buf = bytearray(payload)
+        if buf:
+            buf += struct.pack("<I", AKUPARA_DCI_FOOTER_HDR)
+        trailer = (len(buf) & 0xFFFF) | ((cmd_type & 0xFF) << 16) | (self._tx_id << 24)
+        buf += struct.pack("<I", trailer)
+        swapped = _swap32(buf)
+        _lwis_spi_write_batch(self._fd, 0x2FF8 - len(swapped), swapped)
+
+        resp_hdr = 0
+        for check_status in (False, True):
+            deadline = time.monotonic() + timeout_s
+            while True:
+                raw = _swap32(_lwis_spi_read_batch(self._fd, 0x2FF4, 8))
+                resp_hdr = struct.unpack_from("<I", raw, 4)[0]
+                rx_id = (resp_hdr >> 24) & 0xFF
+                rx_st = (resp_hdr >> 16) & 0xFF
+                if check_status:
+                    if rx_id == self._tx_id and rx_st == 0x03:
+                        break
+                    if rx_id == self._tx_id and rx_st == 0x04:
+                        raise RuntimeError(
+                            f"VL53L8 DCI cmd {cmd_type} failed with status 0x04 (hdr=0x{resp_hdr:08X})"
+                        )
+                elif rx_id == self._tx_id:
+                    break
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(
+                        f"VL53L8 DCI cmd {cmd_type} response timeout (tx=0x{self._tx_id:02X}, got=0x{resp_hdr:08X})"
+                    )
+                time.sleep(0.01)
+
+        if (cmd_type & 0xFE) == 2:
+            resp_sz = (resp_hdr & 0xFFFF) + 4
+            if resp_sz < 4 or resp_sz > 0x2FF4 or (resp_sz % 4) != 0:
+                raise RuntimeError(
+                    f"invalid VL53L8 DCI response length {resp_sz} (hdr=0x{resp_hdr:08X})"
+                )
+            read_addr = 0x2FF4 - resp_sz
+            _validate_spi_span(read_addr, resp_sz, word_aligned=True)
+            raw = _swap32(_lwis_spi_read_batch(self._fd, read_addr, resp_sz))
+            return raw[4:]
+        return b""
+
+    def _upload_firmware_and_boot(self, fw_info: dict[str, Any]) -> None:
+        assert self._fd is not None
+        fw_data: bytes = fw_info["data"]
+        c0_off, c0_sz, c0_page, _c0_addr = fw_info["chunk0"]
+        pa_off, pa_sz, pa_page, pa_addr = fw_info["patch_a"]
+        pb_off, pb_sz, pb_page, pb_addr = fw_info["patch_b"]
+
+        _lwis_spi_write_u8(self._fd, ST_TOF_REG_PAGE_SELECT, 0x00)
+        chip_id = _lwis_spi_read_u8(self._fd, ST_TOF_REG_DEVICE_ID)
+        rev_id = _lwis_spi_read_u8(self._fd, ST_TOF_REG_REVISION_ID)
+        if chip_id != 0xF0 or rev_id != 0x0C:
+            raise RuntimeError(
+                f"unexpected LWIS ToF chip ID 0x{chip_id:02X}/0x{rev_id:02X} (expected 0xF0/0x0C VL53L8)"
+            )
+        reg7 = _lwis_spi_read_u8(self._fd, 0x0007)
+        if not (reg7 & 0x20):
+            self._wait_mcu_boot(timeout_s=0.5, poll_s=0.005)
+            _lwis_spi_write_u8(self._fd, 0x000E, 0x01)
+        _lwis_spi_write_u8(self._fd, ST_TOF_REG_PAGE_SELECT, ST_TOF_PAGE_DEFAULT)
+
+        # Hold MCU reset and unlock SRAM pages
+        _lwis_spi_write_u8(self._fd, ST_TOF_REG_PAGE_SELECT, 0x01)
+        _lwis_spi_write_u8(self._fd, 0x0006, 0x01)
+        deadline = time.monotonic() + 0.5
+        while not (_lwis_spi_read_u8(self._fd, 0x0021) & 0x04):
+            if time.monotonic() >= deadline:
+                raise TimeoutError("VL53L8 SRAM unlock timeout (reg 0x21 bit 2)")
+            time.sleep(0.005)
+        for reg, val in (
+            (ST_TOF_REG_PAGE_SELECT, 0x00),
+            (0x000C, 0x01),
+            (ST_TOF_REG_PAGE_SELECT, 0x00),
+            (0x0101, 0x00),
+            (0x0102, 0x00),
+            (0x010A, 0x00),
+            (0x4002, 0x01),
+            (0x4002, 0x00),
+            (0x0103, 0x01),
+            (0x010A, 0x03),
+        ):
+            _lwis_spi_write_u8(self._fd, reg, val)
+
+        # Stream main firmware image into volatile RAM pages 0x09..0x0B
+        fw_body = fw_data[c0_off : c0_off + c0_sz]
+        pos = 0
+        page = c0_page
+        while pos < len(fw_body) and page <= 0x0B:
+            page_cap = 0x5000 if page == 0x0B else 0x8000
+            n = min(page_cap, len(fw_body) - pos)
+            _lwis_spi_write_u8(self._fd, ST_TOF_REG_PAGE_SELECT, page)
+            _lwis_spi_write_batch(self._fd, 0x0000, fw_body[pos : pos + n])
+            pos += n
+            page += 1
+
+        # Apply the two 4-byte page-3 patch words (patchB then patchA)
+        _lwis_spi_write_u8(self._fd, ST_TOF_REG_PAGE_SELECT, pb_page)
+        _lwis_spi_write_batch(self._fd, pb_addr, fw_data[pb_off : pb_off + pb_sz])
+        _lwis_spi_write_u8(self._fd, ST_TOF_REG_PAGE_SELECT, pa_page)
+        _lwis_spi_write_batch(self._fd, pa_addr, fw_data[pa_off : pa_off + pa_sz])
+
+        # Release MCU and boot firmware
+        for reg, val in (
+            (ST_TOF_REG_PAGE_SELECT, 0x00),
+            (0x400F, 0x00),
+            (0x021A, 0x43),
+            (0x021A, 0x03),
+            (0x021A, 0x01),
+            (0x021A, 0x00),
+            (0x0219, 0x00),
+            (0x021B, 0x00),
+            (ST_TOF_REG_PAGE_SELECT, 0x00),
+        ):
+            _lwis_spi_write_u8(self._fd, reg, val)
+        _lwis_spi_write_batch(self._fd, 0x0114, struct.pack("<I", 0x00420000))
+        for reg, val in ((0x000B, 0x00), (0x000C, 0x00), (0x000B, 0x01)):
+            _lwis_spi_write_u8(self._fd, reg, val)
+        self._wait_mcu_boot(timeout_s=0.5, poll_s=0.01)
+        _lwis_spi_write_u8(self._fd, ST_TOF_REG_PAGE_SELECT, ST_TOF_PAGE_DEFAULT)
+
+        got_crc = struct.unpack("<I", _swap32(_lwis_spi_read_batch(self._fd, 0x2FFC, 4)))[0]
+        if got_crc != fw_info["expected_crc"]:
+            raise RuntimeError(
+                f"VL53L8 firmware CRC mismatch after boot (got 0x{got_crc:08X}, expected 0x{fw_info['expected_crc']:08X})"
+            )
+        self.firmware_version = fw_info["version"]
+
+    def __enter__(self) -> "LWISToFSession":
+        if fcntl is None:
+            raise RuntimeError("fcntl is unavailable on this platform")
+        # Load runtime RO firmware before acquiring the shared camera ISP lock
+        bundle = self._bundle
+        if bundle is None:
+            bundle = load_tarasque_firmware_bundle(
+                grid=self.grid,
+                targets_per_zone=self.targets_per_zone,
+                camera_apex_dir=self.camera_apex_dir,
+                vendor_apex=self.vendor_apex,
+                run_dir=self.run_dir,
+            )
+            self._bundle = bundle
+
+        try:
+            if not self.lock_path.parent.is_dir():
+                raise RuntimeError(
+                    f"camera ISP lock parent missing ({self.lock_path.parent}); refusing uncoordinated LWIS ToF session"
+                )
+            self._lock_fd = os.open(
+                str(self.lock_path),
+                os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0),
+                0o600,
+            )
+            deadline = time.monotonic() + max(0.0, self.lock_timeout_s)
+            while True:
+                try:
+                    fcntl.flock(self._lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    self._lock_acquired = True
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(
+                            f"camera ISP lock ({self.lock_path}) held by another process for >{self.lock_timeout_s:.1f}s"
+                        ) from None
+                    time.sleep(0.05)
+
+            self._fd = os.open(str(self.device), os.O_RDWR)
+            en_buf = bytearray(struct.pack("<IiQ", LWIS_CMD_ID_DEVICE_ENABLE, 0, 0))
+            _lwis_ioctl_packet(self._fd, en_buf)
+            self._enabled = True
+
+            self._upload_firmware_and_boot(bundle["firmware"])
+
+            # Verify DCI handshake & apply preset configuration
+            ver_resp = self._dci_exec(AKUPARA_DCI_CMD_GET_PARMS, struct.pack("<I", AKUPARA_DCI_FW_VERSION_HDR))
+            if len(ver_resp) < 8 or struct.unpack_from("<I", ver_resp, 0)[0] != AKUPARA_DCI_FW_VERSION_HDR:
+                raise RuntimeError("unexpected VL53L8 DCI version response")
+
+            self._dci_exec(AKUPARA_DCI_CMD_SET_PARMS, bundle["preset_bytes"])
+
+            # Record start attempt BEFORE issuing START_RANGING so timeout/malformed reply still runs STOP_RANGING.
+            self._started = True
+            start_resp = self._dci_exec(AKUPARA_DCI_CMD_START_RANGING)
+            if len(start_resp) < 16:
+                raise RuntimeError(f"truncated VL53L8 START_RANGING response ({len(start_resp)} bytes)")
+            shdr, _u0, _u1, _u2, w21, w22, res_base = struct.unpack_from("<IHHHHHH", start_resp, 0)
+            if shdr != 0x544400C0 or w22 <= w21 + 4:
+                raise RuntimeError(f"invalid VL53L8 START_RANGING header 0x{shdr:08X} (w21={w21}, w22={w22})")
+            res_hdr_sz = w21 + 4
+            res_body_sz = w22 - w21 - 4
+            total_len = res_hdr_sz + res_body_sz + 8
+            if res_base < 4 or res_hdr_sz < 4 or res_body_sz < 4:
+                raise RuntimeError(
+                    f"invalid VL53L8 result geometry (base=0x{res_base:04X}, hdr={res_hdr_sz}, body={res_body_sz})"
+                )
+            _validate_spi_span(res_base - 4, total_len, word_aligned=True)
+            self._res_base = res_base
+            self._res_hdr_sz = res_hdr_sz
+            self._res_body_sz = res_body_sz
+            self._last_stream = 0xFF
+        except BaseException:
+            self._cleanup()
+            raise
+        return self
+
+    def _cleanup(self) -> None:
+        if self._fd is not None and fcntl is not None:
+            if self._started:
+                try:
+                    self._dci_exec(AKUPARA_DCI_CMD_STOP_RANGING, timeout_s=0.5)
+                except (OSError, RuntimeError, TimeoutError):
+                    pass
+                self._started = False
+            if self._enabled:
+                try:
+                    _lwis_spi_write_u8(self._fd, ST_TOF_REG_PAGE_SELECT, ST_TOF_PAGE_DEFAULT)
+                except OSError:
+                    pass
+                try:
+                    dis_buf = bytearray(struct.pack("<IiQ", LWIS_CMD_ID_DEVICE_DISABLE, 0, 0))
+                    _lwis_ioctl_packet(self._fd, dis_buf)
+                except OSError:
+                    pass
+                self._enabled = False
+            try:
+                os.close(self._fd)
+            except OSError:
+                pass
+            self._fd = None
+        if self._lock_fd is not None:
+            if self._lock_acquired and fcntl is not None:
+                try:
+                    fcntl.flock(self._lock_fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+                self._lock_acquired = False
+            try:
+                os.close(self._lock_fd)
+            except OSError:
+                pass
+            self._lock_fd = None
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self._cleanup()
+
+    def read_frame(
+        self,
+        timeout_s: float = 2.0,
+        *,
+        stop_fn: Callable[[], bool] | None = None,
+    ) -> dict[str, Any] | None:
+        """Poll and decode one fresh multi-zone VL53L8 ranging frame over LWIS SPI."""
+        assert self._fd is not None
+        if not math.isfinite(timeout_s) or timeout_s <= 0:
+            raise ValueError(f"timeout must be a finite number > 0, got {timeout_s}")
+        deadline = time.monotonic() + timeout_s
+        total_len = self._res_hdr_sz + self._res_body_sz + 8
+        _validate_spi_span(self._res_base - 4, total_len, word_aligned=True)
+
+        while True:
+            if stop_fn is not None and stop_fn():
+                return None
+            if time.monotonic() >= deadline:
+                return None
+
+            raw = _swap32(_lwis_spi_read_batch(self._fd, self._res_base - 4, total_len))
+            body = raw[4:]
+            b0, _b1, _b2, stream_cnt = body[0], body[1], body[2], body[3]
+            if b0 & 0x80:
+                raise RuntimeError(f"VL53L8 fatal MCU ranging status 0x{b0:02X}")
+            if (b0 & 0x10) and stream_cnt != self._last_stream:
+                off = self._res_hdr_sz - 4
+                hdr_guard = struct.unpack_from("<H", body, off)[0]
+                ftr_guard = struct.unpack_from("<H", body, off + self._res_body_sz)[0]
+                if ((hdr_guard ^ ftr_guard) & 0xFFFF) == 0xFFFF:
+                    self._last_stream = stream_cnt
+                    pos = off + 4
+                    end = off + self._res_body_sz
+                    blocks: dict[int, bytes] = {}
+                    while pos + 4 <= end:
+                        bh = struct.unpack_from("<I", body, pos)[0]
+                        btype = bh & 0xF
+                        bidx = (bh >> 16) & 0xFFFF
+                        bcnt = (bh >> 4) & 0xFFF
+                        if btype == 0xF or bh == 0:
+                            break
+                        bsz = bcnt * btype if (1 <= btype <= 0xC) else bcnt
+                        padded = (bsz + 3) & ~3
+                        if pos + 4 + bsz > end:
+                            break
+                        blocks[bidx + AKUPARA_DCI_RESULT_BASE_IDX] = body[pos + 4 : pos + 4 + bsz]
+                        pos += 4 + padded
+                    return decode_akupara_frame(blocks, stream_count=stream_cnt)
+            time.sleep(0.015)
 
 
 def ensure_bound(
@@ -477,6 +1824,10 @@ def collect_status(
     i2c_driver_dir: pathlib.Path | None = None,
     input_sysfs: pathlib.Path | None = None,
     dev_input: pathlib.Path | None = None,
+    camera_apex_dir: pathlib.Path | None = None,
+    vendor_apex: pathlib.Path | None = None,
+    probe_hw: bool = True,
+    lock_path: pathlib.Path | None = None,
 ) -> dict[str, Any]:
     """Collect status for the active ToF backend (`stmvl53l1`, `lwis-tof`, or `none`)."""
     backend = _resolve_backend(
@@ -501,6 +1852,15 @@ def collect_status(
             lwis_dev = None
         sensor_name = lwis_tof_sensor_name(lwis_dev)
         device_present = bool(lwis_dev is not None and lwis_dev.exists())
+        fw_source = resolve_tarasque_firmware_source(
+            camera_apex_dir=camera_apex_dir,
+            vendor_apex=vendor_apex,
+        )
+        firmware_available = fw_source is not None
+        lwis_probe: dict[str, Any] | None = None
+        if probe_hw and device_present and lwis_dev is not None and _is_char_device(lwis_dev):
+            lwis_probe = probe_lwis_tof(lwis_dev, probe_spi=True, lock_path=lock_path)
+        ready = bool(device_present and lwis_loaded and firmware_available)
         return {
             "backend": "lwis-tof",
             "device": str(lwis_dev) if lwis_dev is not None else None,
@@ -508,9 +1868,16 @@ def collect_status(
             "discovered_devices": [str(p) for p in lwis_devs],
             "sensor_name": sensor_name,
             "lwis_loaded": lwis_loaded,
-            "direct_ranging_supported": False,
-            "ready": False,
-            "explanation": _lwis_tof_explanation(sensor_name),
+            "lwis_probe": lwis_probe,
+            "chip_model": lwis_probe.get("chip_model") if lwis_probe else None,
+            "chip_device_id": lwis_probe.get("chip_device_id_hex") if lwis_probe else None,
+            "chip_revision_id": lwis_probe.get("chip_revision_id_hex") if lwis_probe else None,
+            "firmware_available": firmware_available,
+            "firmware_source": fw_source[0] if fw_source is not None else None,
+            "firmware_source_path": str(fw_source[1]) if fw_source is not None else None,
+            "direct_ranging_supported": ready,
+            "ready": ready,
+            "explanation": _lwis_tof_explanation(sensor_name, firmware_available=firmware_available),
         }
 
     ranging_dev = (
@@ -555,12 +1922,17 @@ def collect_status(
     }
 
 
-def _assert_direct_ranging_supported(args: argparse.Namespace, *, action: str) -> str:
+def _open_ranging_session(args: argparse.Namespace) -> ToFSession | LWISToFSession:
     backend = _resolve_backend(
         getattr(args, "backend", "auto"),
         device_override=args.device,
         i2c_dev=args.i2c_dev,
     )
+    if backend == "none":
+        raise FileNotFoundError(
+            f"no supported Laser ToF device detected (checked stmvl53l1 {DEFAULT_RANGING_DEV} and /dev/lwis-tof-*; "
+            "run 'tof-range status' or pass --backend stmvl53l1 / --backend lwis-tof)"
+        )
     if backend == "lwis-tof":
         lwis_devs = discover_lwis_tof_devices()
         lwis_dev = (
@@ -568,13 +1940,25 @@ def _assert_direct_ranging_supported(args: argparse.Namespace, *, action: str) -
             if (args.device is not None and str(args.device) != "")
             else (lwis_devs[0] if lwis_devs else None)
         )
-        sensor_name = lwis_tof_sensor_name(lwis_dev)
-        dev_label = str(lwis_dev) if lwis_dev is not None else "/dev/lwis-tof-*"
-        raise RuntimeError(
-            f"direct ToF {action} is not supported on backend 'lwis-tof' ({dev_label}): "
-            f"{_lwis_tof_explanation(sensor_name)} Run 'tof-range status' to inspect LWIS ToF status."
-        )
-    return backend
+        if lwis_dev is None or not lwis_dev.exists():
+            raise FileNotFoundError(
+                f"LWIS ToF device not found ({lwis_dev or '/dev/lwis-tof-*'}); run 'tof-range status'"
+            )
+        return LWISToFSession(lwis_dev, grid=getattr(args, "grid", "8x8"))
+
+    ranging_dev = (
+        pathlib.Path(args.device)
+        if (args.device is not None and str(args.device) != "")
+        else DEFAULT_RANGING_DEV
+    )
+    if not ranging_dev.exists() and args.auto_bind:
+        ensure_bound(args.i2c_dev, ranging_dev)
+    if not ranging_dev.exists():
+        raise FileNotFoundError(f"{ranging_dev} not found (try running with sudo or 'bind')")
+    input_dev = find_tof_input_device()
+    if input_dev is None:
+        raise FileNotFoundError("VL53L1/VL53L3 input event device not found under /sys/class/input")
+    return ToFSession(ranging_dev, input_dev)
 
 
 def cmd_info(args: argparse.Namespace) -> int:
@@ -586,13 +1970,38 @@ def cmd_info(args: argparse.Namespace) -> int:
     if args.json:
         print(json.dumps(data, indent=2))
     elif data["backend"] == "lwis-tof":
-        state = "DETECTED (Dublin camera HAL managed)" if data["device_present"] else "MISSING"
+        if data["ready"]:
+            state = "READY (direct LWIS SPI ranging)"
+        elif data["device_present"]:
+            state = "DETECTED (firmware source unavailable)"
+        else:
+            state = "MISSING"
         print(f"LWIS SPI Laser ToF (lwis-tof): {state}")
         print(f"  Sensor:         {data['sensor_name'] or 'none'}")
         dev_text = f"{data['device']} ({'present' if data['device_present'] else 'missing'})" if data["device"] else "missing"
         print(f"  Device:         {dev_text}")
         print(f"  LWIS driver:    {'loaded' if data['lwis_loaded'] else 'not loaded'} ({DEFAULT_LWIS_SYSFS})")
-        print("  Direct ranging: unsupported")
+        probe = data.get("lwis_probe")
+        if probe:
+            if probe.get("probed"):
+                print(
+                    f"  LWIS info:      id={probe['device_id']}, type={probe['device_type_name']}, "
+                    f"name={probe['lwis_name']}"
+                )
+            if probe.get("spi_probed"):
+                print(
+                    f"  SPI chip ID:    device_id={probe['chip_device_id_hex']}, "
+                    f"rev={probe['chip_revision_id_hex']} ({probe['chip_model']})"
+                )
+            elif probe.get("error"):
+                print(f"  LWIS probe:     {probe['error']}")
+        fw_text = (
+            f"{data['firmware_source']} ({data['firmware_source_path']})"
+            if data.get("firmware_available")
+            else "missing (/vendor/apex/com.google.pixel.camera.hal.apex)"
+        )
+        print(f"  RO firmware:    {fw_text}")
+        print(f"  Direct ranging: {'supported (8x8 / 4x4 multi-zone)' if data['direct_ranging_supported'] else 'unavailable'}")
         print(f"  Note:           {data['explanation']}")
     elif data["backend"] == "none":
         print("Laser ToF (none): NOT DETECTED")
@@ -612,7 +2021,23 @@ cmd_status = cmd_info
 
 
 def cmd_bind(args: argparse.Namespace) -> int:
-    _assert_direct_ranging_supported(args, action="binding")
+    backend = _resolve_backend(
+        getattr(args, "backend", "auto"),
+        device_override=args.device,
+        i2c_dev=args.i2c_dev,
+    )
+    if backend == "lwis-tof":
+        lwis_devs = discover_lwis_tof_devices()
+        lwis_dev = (
+            pathlib.Path(args.device)
+            if (args.device is not None and str(args.device) != "")
+            else (lwis_devs[0] if lwis_devs else None)
+        )
+        sensor_name = lwis_tof_sensor_name(lwis_dev) or "lwis-tof"
+        raise RuntimeError(
+            f"I2C stmvl53l1 binding is not applicable to backend 'lwis-tof' ({sensor_name}); "
+            "LWIS SPI ToF devices are device-tree probed by lwis.ko. Run 'tof-range read' or 'tof-range status'."
+        )
     ranging_dev = pathlib.Path(args.device) if (args.device is not None and str(args.device) != "") else DEFAULT_RANGING_DEV
     ok = ensure_bound(args.i2c_dev, ranging_dev)
     input_dev = find_tof_input_device()
@@ -623,30 +2048,12 @@ def cmd_bind(args: argparse.Namespace) -> int:
     return 0 if (ok and input_dev is not None) else 1
 
 
-def _open_ready_devices(args: argparse.Namespace, *, action: str = "ranging") -> tuple[pathlib.Path, pathlib.Path]:
-    backend = _assert_direct_ranging_supported(args, action=action)
-    if backend == "none":
-        raise FileNotFoundError(
-            f"no supported Laser ToF device detected (checked stmvl53l1 {DEFAULT_RANGING_DEV} and /dev/lwis-tof-*; "
-            "run 'tof-range status' or pass --backend stmvl53l1)"
-        )
-    ranging_dev = pathlib.Path(args.device) if (args.device is not None and str(args.device) != "") else DEFAULT_RANGING_DEV
-    if not ranging_dev.exists() and args.auto_bind:
-        ensure_bound(args.i2c_dev, ranging_dev)
-    if not ranging_dev.exists():
-        raise FileNotFoundError(f"{ranging_dev} not found (try running with sudo or 'bind')")
-    input_dev = find_tof_input_device()
-    if input_dev is None:
-        raise FileNotFoundError("VL53L1/VL53L3 input event device not found under /sys/class/input")
-    return ranging_dev, input_dev
-
-
 def cmd_read(args: argparse.Namespace) -> int:
     if not math.isfinite(args.timeout) or args.timeout <= 0:
         raise ValueError(f"--timeout must be finite and > 0, got {args.timeout}")
     if args.samples < 1:
         raise ValueError(f"--samples must be >= 1, got {args.samples}")
-    ranging_dev, input_dev = _open_ready_devices(args, action="read")
+    session = _open_ranging_session(args)
     stop = False
 
     def _handle_sig(_signum: int, _frame: Any) -> None:
@@ -657,7 +2064,7 @@ def cmd_read(args: argparse.Namespace) -> int:
     prev_term = signal.signal(signal.SIGTERM, _handle_sig)
     frames: list[dict[str, Any]] = []
     try:
-        with ToFSession(ranging_dev, input_dev) as sess:
+        with session as sess:
             for _ in range(args.samples):
                 if stop:
                     break
@@ -699,6 +2106,9 @@ def cmd_read(args: argparse.Namespace) -> int:
                     f"  Signal: {obj['signal_mcps']:.2f} MCPS | Ambient: {last['ambient_mcps']:.2f} MCPS | "
                     f"Sigma: {obj['sigma_mm']} mm | SPADs: {last['effective_spads']}"
                 )
+            if last.get("grid") is not None:
+                temp_str = f" | Temp: {last['silicon_temp_c']} C" if last.get("silicon_temp_c") is not None else ""
+                print(f"  Grid:   {last['grid']} ({last['valid_zones']}/{last['zone_count']} valid zones){temp_str}")
         else:
             print(f"No valid target detected ({len(frames)} frames read).")
     return 0 if frames else 1
@@ -707,39 +2117,48 @@ def cmd_read(args: argparse.Namespace) -> int:
 def cmd_stream(args: argparse.Namespace) -> int:
     if not math.isfinite(args.duration) or args.duration < 0:
         raise ValueError(f"--duration must be finite and >= 0, got {args.duration}")
-    ranging_dev, input_dev = _open_ready_devices(args, action="stream")
+    session = _open_ranging_session(args)
     stop = False
 
     def _handle_sig(_signum: int, _frame: Any) -> None:
         nonlocal stop
         stop = True
 
-    signal.signal(signal.SIGINT, _handle_sig)
-    signal.signal(signal.SIGTERM, _handle_sig)
+    prev_int = signal.signal(signal.SIGINT, _handle_sig)
+    prev_term = signal.signal(signal.SIGTERM, _handle_sig)
 
     deadline = time.monotonic() + args.duration if args.duration > 0 else None
     count = 0
-    with ToFSession(ranging_dev, input_dev) as sess:
-        while not stop:
-            if deadline is not None and time.monotonic() >= deadline:
-                break
-            if args.count > 0 and count >= args.count:
-                break
-            frame = sess.read_frame(timeout_s=1.0, stop_fn=lambda: stop)
-            if frame is None:
-                continue
-            count += 1
-            if args.json:
-                print(json.dumps(frame), flush=True)
-            else:
-                if frame["objects"]:
-                    parts = [
-                        f"obj{o['index']}={o['distance_mm']}mm(±{o['sigma_mm']}mm,{o['signal_mcps']:.1f}MCPS,{o['status_name']})"
-                        for o in frame["objects"]
-                    ]
-                    print(f"[{count:04d}] {' | '.join(parts)} amb={frame['ambient_mcps']:.2f}MCPS", flush=True)
+    try:
+        with session as sess:
+            while not stop:
+                if deadline is not None and time.monotonic() >= deadline:
+                    break
+                if args.count > 0 and count >= args.count:
+                    break
+                frame = sess.read_frame(timeout_s=1.0, stop_fn=lambda: stop)
+                if frame is None:
+                    continue
+                count += 1
+                if args.json:
+                    print(json.dumps(frame), flush=True)
                 else:
-                    print(f"[{count:04d}] no_target amb={frame['ambient_mcps']:.2f}MCPS", flush=True)
+                    if frame["objects"]:
+                        parts = [
+                            f"obj{o['index']}={o['distance_mm']}mm(±{o['sigma_mm']}mm,{o['signal_mcps']:.2f}MCPS,{o['status_name']})"
+                            for o in frame["objects"]
+                        ]
+                        extra = (
+                            f" zones={frame['valid_zones']}/{frame['zone_count']}"
+                            if frame.get("zone_count") is not None
+                            else ""
+                        )
+                        print(f"[{count:04d}] {' | '.join(parts)} amb={frame['ambient_mcps']:.2f}MCPS{extra}", flush=True)
+                    else:
+                        print(f"[{count:04d}] no_target amb={frame['ambient_mcps']:.2f}MCPS", flush=True)
+    finally:
+        signal.signal(signal.SIGINT, prev_int)
+        signal.signal(signal.SIGTERM, prev_term)
     return 0
 
 
@@ -776,15 +2195,27 @@ def build_parser() -> argparse.ArgumentParser:
     p_bind.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Emit JSON output")
     p_bind.set_defaults(func=cmd_bind)
 
-    p_read = sub.add_parser("read", help="Read N laser distance samples (stmvl53l1 only)")
+    p_read = sub.add_parser("read", help="Read N laser distance samples")
     p_read.add_argument("--samples", type=int, default=5, help="Number of frames to read (default: 5)")
     p_read.add_argument("--timeout", type=float, default=2.0, help="Per-frame timeout in seconds")
+    p_read.add_argument(
+        "--grid",
+        choices=GRID_CHOICES,
+        default="8x8",
+        help="Multi-zone resolution for lwis-tof VL53L8 (default: 8x8)",
+    )
     p_read.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Emit JSON output")
     p_read.set_defaults(func=cmd_read)
 
-    p_stream = sub.add_parser("stream", help="Stream continuous laser distance readings (stmvl53l1 only)")
+    p_stream = sub.add_parser("stream", help="Stream continuous laser distance readings")
     p_stream.add_argument("--duration", type=float, default=0.0, help="Stop after N seconds (0 = infinite)")
     p_stream.add_argument("--count", type=int, default=0, help="Stop after N frames (0 = infinite)")
+    p_stream.add_argument(
+        "--grid",
+        choices=GRID_CHOICES,
+        default="8x8",
+        help="Multi-zone resolution for lwis-tof VL53L8 (default: 8x8)",
+    )
     p_stream.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Emit JSON output")
     p_stream.set_defaults(func=cmd_stream)
     return p
@@ -795,7 +2226,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         return int(args.func(args))
-    except (OSError, ValueError, RuntimeError) as exc:
+    except (OSError, ValueError, RuntimeError, TimeoutError) as exc:
         print(f"tof-range: ERROR: {exc}", file=sys.stderr)
         return 1
 

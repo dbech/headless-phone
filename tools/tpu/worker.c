@@ -39,16 +39,36 @@
 #define F_OK              0
 #define CLOCK_MONOTONIC   1
 #define EINTR             4
+#define EAGAIN            11
+#define O_NONBLOCK        04000
+#define F_GETFL           3
+#define F_SETFL           4
 #define F_DUPFD_CLOEXEC   1030
 #define SYS_memfd_create  279
 #define PROP_VALUE_MAX    92 /* Bionic <sys/system_properties.h> value buffer size incl. NUL */
 #define MAX_TENSORS       16
-#define DEFAULT_CHIP_TYPE 5 /* Abrolhos / Google Tensor G1 */
-#define DEFAULT_PSTATE    6 /* High DVFS state (~3.7 ms MobileDet COCO) */
+#define DEFAULT_CHIP_TYPE_ABROLHOS 5  /* Abrolhos / Google Tensor G1 (GS101) */
+#define DEFAULT_CHIP_TYPE_BUENOS   24 /* Buenos / Google Tensor G5 (Laguna lga) */
+#define DEFAULT_CHIP_TYPE          DEFAULT_CHIP_TYPE_ABROLHOS
+#define DEFAULT_PSTATE             6  /* High DVFS state (~3.7 ms GS101 / ~2.5 ms Buenos) */
+#define POLLIN                     0x0001
+#define POLLOUT                    0x0004
+#define POLLERR                    0x0008
+#define POLLHUP                    0x0010
+#define POLLNVAL                   0x0020
+#define SERVE_WAKELOCK_IDLE_MS     2000
+#define SERVE_WRITE_TIMEOUT_MS     10000
+#define SERVE_PIPE_CHUNK           4096
 
 struct timespec {
     long tv_sec;
     long tv_nsec;
+};
+
+struct pollfd {
+    int fd;
+    short events;
+    short revents;
 };
 
 typedef struct {
@@ -82,6 +102,7 @@ extern void *malloc(size_t sz);
 extern void free(void *p);
 extern char *getenv(const char *name);
 extern int clock_gettime(int clk_id, struct timespec *tp);
+extern int poll(struct pollfd *fds, unsigned long nfds, int timeout);
 extern void *stderr;
 
 /* -------------------------------------------------------------------------
@@ -143,6 +164,12 @@ static int default_chip_type(void) {
         if (ok) {
             return val;
         }
+    }
+    if (access("/dev/abrolhos", F_OK) == 0) {
+        return DEFAULT_CHIP_TYPE_ABROLHOS;
+    }
+    if (access("/dev/edgetpu-soc", F_OK) == 0 || access("/dev/buenos", F_OK) == 0) {
+        return DEFAULT_CHIP_TYPE_BUENOS;
     }
     return DEFAULT_CHIP_TYPE;
 }
@@ -478,6 +505,8 @@ typedef struct {
     void *edev;
     void *vdev;
     void *graph;
+    void *wakelock;
+    int wl_acquired;
     int num_inputs;
     int num_outputs;
     tensor_slot_t inputs[MAX_TENSORS];
@@ -501,10 +530,186 @@ typedef struct {
     int64_t (*t_tpu_ns)(void *);
     void (*free_timing)(void *);
     void (*free_req)(void *);
+    status_t (*create_wl)(void *, int, void **);
+    void (*free_wl)(void *);
+    status_t (*create_acq_wl)(void *, void *, void **);
+    status_t (*create_rel_wl)(void *, void *, void **);
 } tpu_ctx_t;
+
+static void tpu_release_wakelock(tpu_ctx_t *ctx) {
+    if (!ctx || !ctx->wakelock) return;
+    if (ctx->wl_acquired && ctx->vdev && ctx->create_rel_wl && ctx->submit && ctx->wait_req && ctx->free_req) {
+        void *rreq = NULL;
+        status_t cst = ctx->create_rel_wl(ctx->vdev, ctx->wakelock, &rreq);
+        if (cst.code == 0 && rreq) {
+            status_t sst = ctx->submit(ctx->vdev, rreq);
+            if (sst.code == 0) {
+                status_t wst = ctx->wait_req(rreq);
+                if (wst.code != 0) {
+                    fprintf(stderr, "[headless-tpu-worker] WakeLock release wait failed (code=%d)\n", wst.code);
+                }
+            } else {
+                fprintf(stderr, "[headless-tpu-worker] WakeLock release submit failed (code=%d)\n", sst.code);
+            }
+            ctx->free_req(rreq);
+        } else {
+            fprintf(stderr, "[headless-tpu-worker] WakeLock release request creation failed (code=%d)\n", cst.code);
+        }
+    }
+    ctx->wl_acquired = 0;
+    if (ctx->free_wl) {
+        ctx->free_wl(ctx->wakelock);
+    }
+    ctx->wakelock = NULL;
+}
+
+/* Read exact bytes from fd, releasing an acquired Buenos WakeLock if client stalls > SERVE_WAKELOCK_IDLE_MS. */
+static int read_exact_idle_wl(tpu_ctx_t *ctx, int fd, void *buf, size_t count) {
+    unsigned char *p = (unsigned char *)buf;
+    size_t got = 0;
+    while (got < count) {
+        if (ctx && ctx->wl_acquired) {
+            struct pollfd pfd;
+            pfd.fd = fd;
+            pfd.events = POLLIN;
+            pfd.revents = 0;
+            int prc = poll(&pfd, 1, SERVE_WAKELOCK_IDLE_MS);
+            if (prc == 0) {
+                tpu_release_wakelock(ctx);
+                continue;
+            }
+            if (prc < 0) {
+                if (*__errno() == EINTR) continue;
+                return -1;
+            }
+        }
+        long n = read(fd, p + got, count - got);
+        if (n < 0) {
+            if (*__errno() == EINTR) continue;
+            return -1;
+        }
+        if (n == 0) return (got == 0) ? 0 : -1;
+        got += (size_t)n;
+    }
+    return 1;
+}
+
+/* Write exact bytes to fd with nonblocking I/O and strict monotonic deadlines, releasing Buenos
+ * WakeLock at SERVE_WAKELOCK_IDLE_MS and aborting at SERVE_WRITE_TIMEOUT_MS even under EINTR/EAGAIN. */
+static int write_exact_idle_wl(tpu_ctx_t *ctx, int fd, const void *buf, size_t count) {
+    const unsigned char *p = (const unsigned char *)buf;
+    size_t sent = 0;
+    int orig_flags = fcntl(fd, F_GETFL);
+    if (orig_flags < 0) {
+        tpu_release_wakelock(ctx);
+        fprintf(stderr, "[headless-tpu-worker] fcntl(F_GETFL) failed on protocol fd\n");
+        return -1;
+    }
+    int set_nonblock = 0;
+    if (!(orig_flags & O_NONBLOCK)) {
+        if (fcntl(fd, F_SETFL, orig_flags | O_NONBLOCK) != 0) {
+            tpu_release_wakelock(ctx);
+            fprintf(stderr, "[headless-tpu-worker] fcntl(F_SETFL, O_NONBLOCK) failed on protocol fd\n");
+            return -1;
+        }
+        set_nonblock = 1;
+    }
+    int rc = 0;
+    double stall_start_ms = now_ms();
+    while (sent < count) {
+        double elapsed = now_ms() - stall_start_ms;
+        if (ctx && ctx->wl_acquired && elapsed >= (double)SERVE_WAKELOCK_IDLE_MS) {
+            tpu_release_wakelock(ctx);
+        }
+        double rem_total = (double)SERVE_WRITE_TIMEOUT_MS - elapsed;
+        if (rem_total <= 0.0) {
+            tpu_release_wakelock(ctx);
+            fprintf(stderr, "[headless-tpu-worker] client stalled draining stdout for >%dms\n",
+                    SERVE_WRITE_TIMEOUT_MS);
+            rc = -1;
+            break;
+        }
+        double wait_d = rem_total;
+        if (ctx && ctx->wl_acquired) {
+            double rem_wl = (double)SERVE_WAKELOCK_IDLE_MS - elapsed;
+            if (rem_wl < wait_d) wait_d = rem_wl;
+        }
+        int wait_ms = (wait_d < 1.0) ? 1 : (int)wait_d;
+        struct pollfd pfd;
+        pfd.fd = fd;
+        pfd.events = POLLOUT;
+        pfd.revents = 0;
+        int prc = poll(&pfd, 1, wait_ms);
+        if (prc < 0) {
+            if (*__errno() == EINTR) continue;
+            tpu_release_wakelock(ctx);
+            rc = -1;
+            break;
+        }
+        if (prc == 0) {
+            continue;
+        }
+        if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) {
+            tpu_release_wakelock(ctx);
+            rc = -1;
+            break;
+        }
+        size_t chunk = count - sent;
+        if (chunk > SERVE_PIPE_CHUNK) chunk = SERVE_PIPE_CHUNK;
+        long n = write(fd, p + sent, chunk);
+        if (n < 0) {
+            int err = *__errno();
+            if (err == EINTR || err == EAGAIN) continue;
+            tpu_release_wakelock(ctx);
+            rc = -1;
+            break;
+        }
+        if (n == 0) {
+            tpu_release_wakelock(ctx);
+            rc = -1;
+            break;
+        }
+        sent += (size_t)n;
+        stall_start_ms = now_ms();
+    }
+    if (set_nonblock) {
+        (void)fcntl(fd, F_SETFL, orig_flags);
+    }
+    return rc;
+}
+
+static void tpu_acquire_wakelock(tpu_ctx_t *ctx, int power_state) {
+    if (!ctx || ctx->wl_acquired || power_state <= 0) return;
+    if (!ctx->vdev || !ctx->create_wl || !ctx->free_wl || !ctx->create_acq_wl ||
+        !ctx->create_rel_wl || !ctx->submit || !ctx->wait_req || !ctx->free_req) {
+        return;
+    }
+    if (ctx->wakelock) {
+        ctx->free_wl(ctx->wakelock);
+        ctx->wakelock = NULL;
+    }
+    status_t wst = ctx->create_wl(ctx->vdev, power_state, &ctx->wakelock);
+    if (wst.code != 0 || !ctx->wakelock) {
+        ctx->wakelock = NULL;
+        return;
+    }
+    void *areq = NULL;
+    status_t ast = ctx->create_acq_wl(ctx->vdev, ctx->wakelock, &areq);
+    if (ast.code == 0 && areq) {
+        if (ctx->submit(ctx->vdev, areq).code == 0 && ctx->wait_req(areq).code == 0) {
+            ctx->wl_acquired = 1;
+        }
+        ctx->free_req(areq);
+    }
+    if (!ctx->wl_acquired) {
+        ctx->free_wl(ctx->wakelock);
+        ctx->wakelock = NULL;
+    }
+}
 
 static void tpu_close(tpu_ctx_t *ctx) {
     if (!ctx) return;
+    tpu_release_wakelock(ctx);
     for (int i = 0; i < ctx->num_inputs; i++) {
         if (ctx->inputs[i].buf) {
             if (ctx->unmap_dev) ctx->unmap_dev(ctx->inputs[i].buf);
@@ -585,6 +790,10 @@ static int tpu_open(tpu_ctx_t *ctx, const unsigned char *dgc, size_t dgc_len) {
     ctx->t_tpu_ns = dlsym(h, "DarwinnApi2_Request_TimingInfo_GetTpuWorkNsec");
     ctx->free_timing = dlsym(h, "DarwinnApi2_Request_TimingInfo_Free");
     ctx->free_req = dlsym(h, "DarwinnApi2_Request_Free");
+    ctx->create_wl = dlsym(h, "DarwinnApi2_VirtualDevice_CreateWakeLock");
+    ctx->free_wl = dlsym(h, "DarwinnApi2_WakeLock_Free");
+    ctx->create_acq_wl = dlsym(h, "DarwinnApi2_VirtualDevice_CreateAcquireWakeLockRequest");
+    ctx->create_rel_wl = dlsym(h, "DarwinnApi2_VirtualDevice_CreateReleaseWakeLockRequest");
 
     if (!create_vd || !unwrap_vd || !get_bf || !get_sopts || !reg_graph ||
         !num_in || !num_out || !get_in || !get_out || !t_size || !alloc_buf3 || !map_dev ||
@@ -594,8 +803,35 @@ static int tpu_open(tpu_ctx_t *ctx, const unsigned char *dgc, size_t dgc_len) {
         return -1;
     }
 
-    const char *paths_in[1] = { edgetpu_dev_path() };
-    status_t st = create_vd(1, 1, 0, 1, paths_in, 1, &ctx->edev);
+    int chip_family = 1;
+    unsigned char has_plat = 1;
+    int plat_type = 0;
+    int num_chips = 1;
+    const char *paths_fallback[1] = { edgetpu_dev_path() };
+    const char **paths_in = paths_fallback;
+    int num_paths = 1;
+    status_t (*get_def_spec)(int *, unsigned char *, int *, int *, const char ***, int *) =
+        dlsym(h, "DarwinnDelegate_GetDefaultDeviceSpec");
+    if (get_def_spec) {
+        int df_cf = chip_family;
+        unsigned char df_hp = has_plat;
+        int df_pt = plat_type;
+        int df_nc = num_chips;
+        const char **df_paths = NULL;
+        int df_np = 0;
+        if (get_def_spec(&df_cf, &df_hp, &df_pt, &df_nc, &df_paths, &df_np).code == 0) {
+            chip_family = df_cf;
+            has_plat = df_hp;
+            plat_type = df_pt;
+            num_chips = df_nc;
+            if (df_paths && df_np > 0 && !getenv("HEADLESS_TPU_DEVNODE")) {
+                paths_in = df_paths;
+                num_paths = df_np;
+            }
+        }
+    }
+
+    status_t st = create_vd(chip_family, has_plat, plat_type, num_chips, paths_in, num_paths, &ctx->edev);
     if (st.code != 0 || !ctx->edev) {
         fprintf(stderr, "[headless-tpu-worker] CreateVirtualDevice failed (%d): %s\n",
                 st.code, st.msg ? st.msg : "");
@@ -937,6 +1173,8 @@ static int cmd_infer(int argc, char **argv) {
         if (ctx.flush_buf) ctx.flush_buf(ctx.inputs[i].buf);
     }
 
+    tpu_acquire_wakelock(&ctx, power_state);
+
     for (int w = 0; w < warmup; w++) {
         if (tpu_run_once(&ctx, power_state, NULL) != 0) goto cleanup;
     }
@@ -1072,7 +1310,7 @@ static int cmd_serve(int argc, char **argv) {
                 eof = 1;
                 break;
             }
-            int rrc = read_exact(0, p, ctx.inputs[i].size_bytes);
+            int rrc = read_exact_idle_wl(&ctx, 0, p, ctx.inputs[i].size_bytes);
             ctx.unmap_host(ctx.inputs[i].buf);
             if (rrc == 0 && i == 0) {
                 eof = 1;
@@ -1088,6 +1326,9 @@ static int cmd_serve(int argc, char **argv) {
         }
         if (eof) break;
 
+        if (!ctx.wl_acquired) {
+            tpu_acquire_wakelock(&ctx, power_state);
+        }
         if (tpu_run_once(&ctx, power_state, NULL) != 0) {
             exit_code = 1;
             break;
@@ -1102,7 +1343,7 @@ static int cmd_serve(int argc, char **argv) {
                 eof = 1;
                 break;
             }
-            int wrc = write_exact(proto_fd, p, ctx.outputs[i].size_bytes);
+            int wrc = write_exact_idle_wl(&ctx, proto_fd, p, ctx.outputs[i].size_bytes);
             ctx.unmap_host(ctx.outputs[i].buf);
             if (wrc != 0) {
                 fprintf(stderr, "[headless-tpu-worker] failed writing output tensor %d to protocol fd\n", i);

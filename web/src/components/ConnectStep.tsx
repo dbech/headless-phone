@@ -344,7 +344,7 @@ export function ConnectStep({
                   <Check checked={vbmetaAttested} onChange={onVbmetaAttestedChange}>
                     AVB verification is already disabled on slot <code>{targetSlot}</code> (for example from a previous{" "}
                     <code>headless-phone</code> install). For a first install over stock Android
-                    {device.soc === "gs101" ? "/GrapheneOS" : ""}, go back and set Verified Boot to Automatic under Image
+                    {device.soc === "gs101" || device.soc === "lga" ? "/GrapheneOS" : ""}, go back and set Verified Boot to Automatic under Image
                     options.
                     {device.avbHashFooter
                       ? " Boot images for this device also require AVB hash footers (included in headless-phone builds)."

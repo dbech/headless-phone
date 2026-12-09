@@ -91,6 +91,8 @@ class TestPropertyParsing(unittest.TestCase):
             self.assertEqual(env_rango["HEADLESS_CAMERA_PLATFORM"], "laguna")
             self.assertEqual(env_rango["HEADLESS_CAMERA_DEVICE"], "rango")
             self.assertEqual(env_rango["HEADLESS_CAMERA_MODEL"], "Pixel 10 Pro Fold")
+            self.assertEqual(env_rango["HEADLESS_CAMERA_SOC_MODEL"], "Tensor G5")
+            self.assertEqual(env_rango["HEADLESS_CAMERA_SOC_MANUFACTURER"], "Google")
             self.assertEqual(env_rango["HEADLESS_CAMERA_EGL"], "powervr")
             self.assertEqual(env_rango["HEADLESS_CAMERA_VULKAN"], "powervr")
             self.assertNotIn("HEADLESS_CAMERA_SOC_REV", env_rango)
@@ -498,6 +500,29 @@ class TestMountAndOwnershipSafety(unittest.TestCase):
 
             # Extra unexpected file in bionic must be rejected
             (gen / "bionic" / "evil.so").write_bytes(b"BAD")
+            with self.assertRaisesRegex(RuntimeError, "unexpected files"):
+                cam._validate_generation_tree_trusted(gen)
+            (gen / "bionic" / "evil.so").unlink()
+
+            # Optional Android 17+ system library (graphicsenv_flags_c_lib.so) is allowed when valid
+            opt_rel = cam.OPTIONAL_SYSTEM_LIB64_FILES[0]
+            opt_file = gen / "syslib64" / opt_rel
+            opt_file.write_bytes(b"SO")
+            os.chmod(opt_file, 0o644)
+            cam._validate_generation_tree_trusted(gen)
+
+            # Empty or writable optional system library must still be rejected
+            opt_file.write_bytes(b"")
+            with self.assertRaisesRegex(RuntimeError, "empty optional system library"):
+                cam._validate_generation_tree_trusted(gen)
+            opt_file.write_bytes(b"SO")
+            os.chmod(opt_file, 0o666)
+            with self.assertRaises(PermissionError):
+                cam._validate_generation_tree_trusted(gen)
+            os.chmod(opt_file, 0o644)
+
+            # Unexpected extra file in syslib64 must still be rejected
+            (gen / "syslib64" / "evil_sys.so").write_bytes(b"BAD")
             with self.assertRaisesRegex(RuntimeError, "unexpected files"):
                 cam._validate_generation_tree_trusted(gen)
 
@@ -1261,6 +1286,119 @@ class TestWorkerCommandBuilder(unittest.TestCase):
 
             with mock.patch.object(cam, "_load_bionic_helper", side_effect=ImportError("broken helper")):
                 self.assertEqual(cam._warn_android_compat_sysctls(), [])
+
+    def test_worker_tensor_g5_gralloc_and_android17_hal_abi(self) -> None:
+        for rel in ("worker.c", "shim_usf.c", "shim_catpipe.c"):
+            p = REPO_ROOT / "tools" / "camera" / rel
+            self.assertNotIn(b"\r", p.read_bytes(), f"CRLF detected in tools/camera/{rel}")
+
+        worker_src = (REPO_ROOT / "tools" / "camera" / "worker.c").read_text(encoding="utf-8")
+        # Both GS101 (Path 1) and Tensor G5 / Android 17 (Path 2) paths must remain intact
+        for marker in (
+            "/vendor/lib64/hw/android.hardware.graphics.allocator-aidl-impl.so",
+            "/vendor/lib64/hw/mapper.pixel.so",
+            "_ZN7android17google_camera_hal14CameraProvider6CreateENSt3__110unique_ptrINS0_17CameraProviderHwlENS2_14default_deleteIS4_EEEE",
+            "_ZN7android17google_camera_hal14CameraProvider6CreateERKNS0_11EntryPointsE",
+            "on_capture_result",
+            "on_batch_capture_result",
+            "TAG_SCALER_ROTATE_AND_CROP",
+            "vendor.gxp.force_disable_tachyon",
+            "AServiceManager_registerForServiceNotifications",
+            ".globl pixel_alloc_allocate_thunk",
+            ".globl pixel_alloc_allocate2_thunk",
+            ".globl pixel_alloc_is_supported_thunk",
+            ".globl pixel_alloc_get_mapper_suffix_thunk",
+            ".globl ep_create_hwl_thunk",
+        ):
+            self.assertIn(marker, worker_src, f"missing expected symbol/marker {marker!r}")
+
+        abi_start = worker_src.index("/* Tensor G5 (rango) AIMapper / mapper.pixel.so in-process BnAllocator ABI structs */")
+        abi_end = worker_src.index("static void *g_alloc_binder = NULL;", abi_start)
+        abi_code = worker_src[abi_start:abi_end]
+
+        str_start = worker_src.index("static const char *cpp_string_data(")
+        str_end = worker_src.index("static void free_pixel_gralloc_handle(", str_start)
+        str_code = worker_src[str_start:str_end]
+
+        desc_start = worker_src.index("static void pixel_desc_from_info(")
+        desc_end = worker_src.index("static void pixel_alloc_common(", desc_start)
+        desc_code = worker_src[desc_start:desc_end]
+
+        roles_start = worker_src.index("typedef struct {\n    const char *lead;")
+        roles_end = worker_src.index("static const char *env_or_default(", roles_start)
+        roles_code = worker_src[roles_start:roles_end]
+
+        focal_start = worker_src.index("static const char *lyric_rear_cam_name_from_focal(")
+        focal_end = worker_src.index("static const char *facing_str(", focal_start)
+        focal_code = worker_src[focal_start:focal_end]
+
+        gcc = shutil.which("gcc")
+        if gcc:
+            with tempfile.TemporaryDirectory() as td:
+                src_c = pathlib.Path(td) / "test_rango_abi.c"
+                bin_c = pathlib.Path(td) / "test_rango_abi"
+                src_c.write_text(
+                    "#include <stddef.h>\n"
+                    "#include <stdint.h>\n"
+                    "#include <stdio.h>\n"
+                    "#include <string.h>\n"
+                    "typedef struct { void *begin; void *end; void *cap; } cpp_vec_t;\n"
+                    "typedef struct { uint8_t bytes[24]; } cpp_string_t;\n"
+                    + abi_code
+                    + "\n"
+                    + str_code
+                    + "\n"
+                    + desc_code
+                    + "\n"
+                    + roles_code
+                    + "\n"
+                    + focal_code
+                    + "\nint main(void) {\n"
+                    "  /* Verify Tensor G5 rango focal lengths map cleanly to Lyric multicam names */\n"
+                    "  if (strcmp(lyric_rear_cam_name_from_focal(1.54f), \"Ultrawide\") != 0) return 1;\n"
+                    "  if (strcmp(lyric_rear_cam_name_from_focal(4.53f), \"Wide\") != 0) return 2;\n"
+                    "  if (strcmp(lyric_rear_cam_name_from_focal(14.20f), \"Tele\") != 0) return 3;\n"
+                    "  const multicam_roles_t *roles = NULL;\n"
+                    "  if (resolve_mixed_multicam_roles(1, 1, 1, 1, 1.54f, 14.20f, &roles) != 0 ||\n"
+                    "      !roles || strcmp(roles->lead, \"Ultrawide\") != 0 || strcmp(roles->follower, \"Tele\") != 0) return 4;\n"
+                    "  /* Verify pixel_desc_from_info with long libc++ string option and 128-byte unterminated name */\n"
+                    "  aidl_buf_desc_info_t info;\n"
+                    "  memset(&info, 0, sizeof(info));\n"
+                    "  memset(info.name, 'A', sizeof(info.name));\n"
+                    "  info.width = 1280; info.height = 720; info.layer_count = 1;\n"
+                    "  info.format = 0x23; info.usage = 0x20003LL; info.reserved_size = 4096;\n"
+                    "  aidl_ext_opt_t opts[2];\n"
+                    "  memset(opts, 0, sizeof(opts));\n"
+                    "  /* Short-string (SSO) non-matching option */\n"
+                    "  opts[0].name.bytes[0] = (uint8_t)(4U << 1);\n"
+                    "  memcpy(opts[0].name.bytes + 1, \"test\", 5);\n"
+                    "  opts[0].value = 99;\n"
+                    "  /* Long-string (heap) matching pixel.gralloc.compression option */\n"
+                    "  const char *comp_key = \"pixel.gralloc.compression\";\n"
+                    "  size_t comp_len = strlen(comp_key);\n"
+                    "  size_t cap_flag = 32U | 1U;\n"
+                    "  memcpy(opts[1].name.bytes, &cap_flag, sizeof(cap_flag));\n"
+                    "  memcpy(opts[1].name.bytes + 8, &comp_len, sizeof(comp_len));\n"
+                    "  memcpy(opts[1].name.bytes + 16, &comp_key, sizeof(comp_key));\n"
+                    "  opts[1].value = 7;\n"
+                    "  info.additional_options.begin = opts;\n"
+                    "  info.additional_options.end = opts + 2;\n"
+                    "  info.additional_options.cap = opts + 2;\n"
+                    "  pixel_gralloc_desc_t desc;\n"
+                    "  pixel_desc_from_info(&info, &desc);\n"
+                    "  if (strlen(desc.name) != 127 || desc.name[127] != '\\0') return 5;\n"
+                    "  if (desc.width != 1280 || desc.height != 720 || desc.layer_count != 1) return 6;\n"
+                    "  if (desc.format != 0x23 || desc.usage != 0x20003ULL || desc.reserved_size != 4096ULL) return 7;\n"
+                    "  if (desc.compression != 7) return 8;\n"
+                    "  (void)g_multicam_roles;\n"
+                    "  return 0;\n"
+                    "}\n",
+                    encoding="utf-8",
+                )
+                rc_comp = subprocess.run([gcc, "-Wall", "-Wextra", str(src_c), "-o", str(bin_c)], capture_output=True, text=True)
+                self.assertEqual(rc_comp.returncode, 0, rc_comp.stderr)
+                rc_run = subprocess.run([str(bin_c)], capture_output=True, text=True)
+                self.assertEqual(rc_run.returncode, 0, rc_run.stderr)
 
 
 if __name__ == "__main__":

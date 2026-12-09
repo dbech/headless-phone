@@ -1379,7 +1379,7 @@ class TestBuenosAndMultiSocDiscovery(unittest.TestCase):
             plat.mkdir(parents=True)
             (plat / "firmware_type").write_text("prod\n", encoding="utf-8")
             (plat / "firmware_version").write_text("buenos-2026.06\n", encoding="utf-8")
-            (plat / "tpu_utilization").write_text("17\n", encoding="utf-8")
+            (plat / "tpu_utilization").write_text("0 40 0\n", encoding="utf-8")
             (plat / "device_utilization").write_text("17\n", encoding="utf-8")
             (plat / "tpu_active_cycle_count").write_text("987654\n", encoding="utf-8")
             (plat / "firmware_crash_count").write_text("0\n", encoding="utf-8")
@@ -1436,7 +1436,8 @@ class TestBuenosAndMultiSocDiscovery(unittest.TestCase):
             self.assertEqual(st["soc"], "lga")
             self.assertEqual(st["firmware_path"], str(vendor_fw / "google" / "edgetpu-buenos.fw"))
             self.assertEqual(st["firmware_version"], "buenos-2026.06")
-            self.assertEqual(st["tpu_utilization"], 17)
+            self.assertEqual(st["default_chip_type"], tpu.DEFAULT_CHIP_TYPE_BUENOS)
+            self.assertEqual(st["tpu_utilization"], 40)
             self.assertEqual(st["watchdog_timeout_count"], "0")
             self.assertEqual(st["thermal_zone"]["type"], "TPU")
             self.assertEqual(st["thermal_zone"]["temp_c"], 41.5)
@@ -1464,7 +1465,7 @@ class TestBuenosAndMultiSocDiscovery(unittest.TestCase):
                     self.assertEqual(tpu.main(["--json", "info"]), 0)
                 self.assertEqual(json.loads(out_info_json.getvalue())["backend"], "buenos")
 
-            # build_worker_env passes HEADLESS_TPU_PLATFORM, DEVICE, DEVNODE (and CHIP_TYPE only when overridden)
+            # build_worker_env passes HEADLESS_TPU_PLATFORM, DEVICE, DEVNODE, and auto-selects chip_type=24 for Buenos
             env_default = tpu.build_worker_env(
                 {},
                 sysfs_root=sysfs,
@@ -1476,7 +1477,9 @@ class TestBuenosAndMultiSocDiscovery(unittest.TestCase):
             self.assertEqual(env_default["HEADLESS_TPU_PLATFORM"], "lga")
             self.assertEqual(env_default["HEADLESS_TPU_DEVICE"], "rango")
             self.assertEqual(env_default["HEADLESS_TPU_DEVNODE"], str(dev / "edgetpu-soc"))
-            self.assertNotIn("HEADLESS_TPU_CHIP_TYPE", env_default)
+            self.assertEqual(env_default["HEADLESS_TPU_CHIP_TYPE"], str(tpu.DEFAULT_CHIP_TYPE_BUENOS))
+            self.assertEqual(tpu.default_chip_type_for_backend("buenos"), 24)
+            self.assertEqual(tpu.default_chip_type_for_backend("abrolhos"), 5)
 
             env_override = tpu.build_worker_env(
                 {"HEADLESS_TPU_DEVNODE": "/dev/custom-tpu"},
@@ -1526,6 +1529,7 @@ class TestBuenosAndMultiSocDiscovery(unittest.TestCase):
         tpu_files = [
             SCRIPT_PATH,
             REPO_ROOT / "tools" / "tpu" / "shim_client.c",
+            REPO_ROOT / "tools" / "tpu" / "shim_metrics.c",
             REPO_ROOT / "tools" / "tpu" / "worker.c",
             REPO_ROOT / "tools" / "tpu" / "build.sh",
         ]
@@ -1533,6 +1537,7 @@ class TestBuenosAndMultiSocDiscovery(unittest.TestCase):
             self.assertNotIn(b"\r", path.read_bytes(), f"CRLF detected in {path}")
 
         shim_src = (REPO_ROOT / "tools" / "tpu" / "shim_client.c").read_text(encoding="utf-8")
+        metrics_src = (REPO_ROOT / "tools" / "tpu" / "shim_metrics.c").read_text(encoding="utf-8")
         worker_src = (REPO_ROOT / "tools" / "tpu" / "worker.c").read_text(encoding="utf-8")
         build_sh = (REPO_ROOT / "tools" / "tpu" / "build.sh").read_text(encoding="utf-8")
         for src in (shim_src, worker_src):
@@ -1542,7 +1547,14 @@ class TestBuenosAndMultiSocDiscovery(unittest.TestCase):
             self.assertIn("/dev/abrolhos", src)
             self.assertIn("access(", src)
         self.assertIn("HEADLESS_TPU_CHIP_TYPE", worker_src)
+        self.assertIn("DarwinnDelegate_GetDefaultDeviceSpec", worker_src)
+        self.assertIn("DarwinnApi2_VirtualDevice_CreateWakeLock", worker_src)
+        self.assertIn("DarwinnApi2_VirtualDevice_CreateAcquireWakeLockRequest", worker_src)
+        self.assertIn("DarwinnApi2_VirtualDevice_CreateReleaseWakeLockRequest", worker_src)
+        self.assertIn("poll(", worker_src)
+        self.assertIn("return 0;", metrics_src)
         self.assertIn("int access(void)", build_sh)
+        self.assertIn("int poll(void)", build_sh)
 
 
 if __name__ == "__main__":

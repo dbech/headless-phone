@@ -467,55 +467,100 @@ describe("cloud-init NoCloud seed generation (tools/mkconfig.py parity + extensi
     expect(localSimgStockCli).not.toContain("zstd -d");
   });
 
-  it("gates GS101-only Frigate preset cleanly for non-GS101 (rango) and no-camera devices while keeping raven/oriole intact", () => {
+  it("enables Pixel Tensor Frigate preset on raven/oriole/rango and gates non-Pixel (sm8450) and no-camera devices cleanly", () => {
     const raven = getDeviceProfile("raven")!;
     const oriole = getDeviceProfile("oriole")!;
-    const rangoDev = { soc: "lga", cameras: [] as Array<{ id: string; label: string; dual: boolean }> };
+    const rango = getDeviceProfile("rango")!;
+    const nonPixelDev = { soc: "sm8450", cameras: [] as Array<{ id: string; label: string; dual: boolean }> };
     const gs101NoCams = { soc: "gs101", cameras: [] as Array<{ id: string; label: string; dual: boolean }> };
 
     expect(supportsFrigatePreset(raven)).toBe(true);
     expect(supportsFrigateInternalCamera(raven)).toBe(true);
     expect(supportsFrigatePreset(oriole)).toBe(true);
     expect(supportsFrigateInternalCamera(oriole)).toBe(true);
-    expect(supportsFrigatePreset(rangoDev)).toBe(false);
-    expect(supportsFrigateInternalCamera(rangoDev)).toBe(false);
+    expect(supportsFrigatePreset(rango)).toBe(true);
+    expect(supportsFrigateInternalCamera(rango)).toBe(true);
+    expect(supportsFrigatePreset(nonPixelDev)).toBe(false);
+    expect(supportsFrigateInternalCamera(nonPixelDev)).toBe(false);
     expect(supportsFrigatePreset(gs101NoCams)).toBe(true);
     expect(supportsFrigateInternalCamera(gs101NoCams)).toBe(false);
 
     const cfg = createDefaultConfig();
     cfg.customize = true;
-    cfg.hostname = "rango-lab";
+    cfg.hostname = "pdx-lab";
     cfg.frigate.enabled = true;
     cfg.frigate.cameraMode = "internal";
     cfg.frigate.cameras = "";
     cfg.frigate.pinnedRef = "v0.3.0";
     cfg.frigate.pinnedArchiveSha256 = "d".repeat(64);
 
-    // Non-GS101 device refuses Frigate in validation and seed generation
-    const vRango = validateHeadlessConfig(cfg, {
-      deviceSoc: rangoDev.soc,
+    // Non-Pixel device (sm8450) refuses Frigate in validation and seed generation
+    const vNonPixel = validateHeadlessConfig(cfg, {
+      deviceSoc: nonPixelDev.soc,
       allowedCameraIds: [],
       frigateSupported: false,
       frigateInternalCameraSupported: false,
     });
-    expect(vRango.valid).toBe(false);
-    expect(vRango.errors.some((e) => e.includes("GS101"))).toBe(true);
+    expect(vNonPixel.valid).toBe(false);
+    expect(vNonPixel.errors.some((e) => e.includes("Pixel Tensor"))).toBe(true);
     expect(() =>
       buildNoCloudSeed(cfg, {
-        deviceSoc: rangoDev.soc,
+        deviceSoc: nonPixelDev.soc,
         allowedCameraIds: [],
         frigateSupported: false,
         frigateInternalCameraSupported: false,
       })
-    ).toThrow(/GS101/);
+    ).toThrow(/Pixel Tensor/);
 
-    // CLI export reports GS101-only unavailability rather than telling rango users to run GS101 setup.sh
-    const rangoGaps = getNodeYamlUnsupportedSettings(cfg, { device: rangoDev });
-    expect(rangoGaps.some((g) => g.includes("GS101-only") && g.includes("lga"))).toBe(true);
-    expect(rangoGaps.some((g) => g.includes("examples/frigate/setup.sh"))).toBe(false);
-    const rangoYaml = buildFlashPyNodeYaml(cfg, { device: rangoDev });
-    expect(rangoYaml).toContain('hostname: "rango-lab"');
-    expect(rangoYaml).toContain("GS101-only");
+    // CLI export reports Pixel Tensor unavailability rather than telling sm8450 users to run Pixel setup.sh
+    const nonPixelGaps = getNodeYamlUnsupportedSettings(cfg, { device: nonPixelDev });
+    expect(nonPixelGaps.some((g) => g.includes("Pixel Tensor") && g.includes("sm8450"))).toBe(true);
+    expect(nonPixelGaps.some((g) => g.includes("examples/frigate/setup.sh"))).toBe(false);
+    const nonPixelYaml = buildFlashPyNodeYaml(cfg, { device: nonPixelDev });
+    expect(nonPixelYaml).toContain('hostname: "pdx-lab"');
+    expect(nonPixelYaml).toContain("Pixel Tensor");
+
+    // Rango (Tensor G5) rejects v0.3.0 archive pins/releases (predating WAVE6/Buenos backend)
+    // and accepts v0.4.0+ with foldable front camera aliases
+    const rangoCfgV3 = {
+      ...cfg,
+      frigate: { ...cfg.frigate, cameras: "front_outer", pinnedRef: "v0.3.0" },
+    };
+    const vRangoV3 = validateHeadlessConfig(rangoCfgV3, {
+      deviceSoc: rango.soc,
+      allowedCameraIds: rango.cameras.map((c) => c.id),
+      frigateSupported: true,
+      frigateInternalCameraSupported: true,
+      selectedReleaseTag: "v0.3.0",
+    });
+    expect(vRangoV3.valid).toBe(false);
+    expect(vRangoV3.errors.some((e) => e.includes("WAVE6 VPU"))).toBe(true);
+
+    const rangoCfg = {
+      ...cfg,
+      frigate: { ...cfg.frigate, cameras: "front_outer", pinnedRef: "v0.4.0" },
+    };
+    expect(
+      validateHeadlessConfig(rangoCfg, {
+        deviceSoc: rango.soc,
+        allowedCameraIds: rango.cameras.map((c) => c.id),
+        frigateSupported: true,
+        frigateInternalCameraSupported: true,
+        selectedReleaseTag: "v0.4.0",
+      }).valid
+    ).toBe(true);
+
+    const rangoSeed = buildNoCloudSeed(rangoCfg, {
+      deviceSoc: rango.soc,
+      allowedCameraIds: rango.cameras.map((c) => c.id),
+      frigateSupported: true,
+      frigateInternalCameraSupported: true,
+      selectedReleaseTag: "v0.4.0",
+      instanceId: "headless-rango01",
+    });
+    expect(rangoSeed["user-data"]).toContain("headless-vpu-worker");
+    expect(rangoSeed["user-data"]).toContain("type:[[:space:]]*zmq([[:space:]]|$)");
+    expect(rangoSeed["user-data"]).toContain("test -S /run/headless-frigate/zmq_detector");
 
     // GS101 without curated cameras rejects internal mode, allows external-only
     const vGs101Internal = validateHeadlessConfig(cfg, {

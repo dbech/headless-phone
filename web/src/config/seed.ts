@@ -132,11 +132,32 @@ function buildFrigateBootstrapScript(cfg: HeadlessConfig): string {
         ]
       : []),
     "fi",
+    "# On Tensor G5 (rango / WAVE6 VPU), verify both the rootfs and pinned archive include the rango backend.",
+    'if [[ -c /dev/vpu && ! -c /dev/video7 ]]; then',
+    ...(f.cameraMode === "internal"
+      ? [
+          '  if [[ ! -x /usr/local/lib/headless-vpu/headless-vpu-worker ]]; then',
+          '    echo "[frigate-bootstrap] ERROR: Tensor G5 internal-camera Frigate requires /usr/local/lib/headless-vpu/headless-vpu-worker in this rootfs" >&2',
+          "    exit 1",
+          "  fi",
+          '  if ! grep -q "headless-vpu-worker" "${TMP_DIR}/examples/frigate/setup.sh"; then',
+          `    echo "[frigate-bootstrap] ERROR: pinned archive '${ref}' predates Tensor G5 WAVE6 VPU internal-camera Frigate support" >&2`,
+          "    exit 1",
+          "  fi",
+        ]
+      : []),
+    '  if [[ -c /dev/edgetpu-soc || -c /dev/buenos ]] && ! grep -q "/dev/edgetpu-soc" "${TMP_DIR}/examples/frigate/setup.sh"; then',
+    `    echo "[frigate-bootstrap] ERROR: pinned archive '${ref}' predates Tensor G5 Buenos Edge TPU Frigate support" >&2`,
+    "    exit 1",
+    "  fi",
+    "fi",
     `bash "\${TMP_DIR}/examples/frigate/setup.sh" ${cameraArgs} --power-state ${f.powerState}`,
     "",
-    "# Health-check TPU bridge, optional internal camera publisher, and Frigate HTTP readiness before marking done.",
-    "systemctl is-active --quiet frigate-tpu.service || systemctl is-active --quiet headless-frigate-tpu.service",
-    'test -S /run/headless-frigate/zmq_detector',
+    "# Health-check the detector actually selected by setup.sh, optional internal camera publisher, and Frigate HTTP readiness.",
+    'if [[ -f /var/lib/headless-frigate/config/config.yml ]] && grep -Eq "^[[:space:]]+type:[[:space:]]*zmq([[:space:]]|$)" /var/lib/headless-frigate/config/config.yml; then',
+    "  systemctl is-active --quiet frigate-tpu.service || systemctl is-active --quiet headless-frigate-tpu.service",
+    '  test -S /run/headless-frigate/zmq_detector',
+    "fi",
     ...(f.cameraMode === "internal"
       ? ["systemctl is-active --quiet frigate-camera.service || systemctl is-active --quiet headless-frigate-camera.service"]
       : []),

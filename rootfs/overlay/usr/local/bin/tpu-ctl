@@ -71,8 +71,9 @@ DEFAULT_DEV_TPU = pathlib.Path("/dev/abrolhos")
 DEFAULT_DEVICE_CONF = pathlib.Path("/etc/headless-phone/device.conf")
 DEFAULT_BOOTCONFIG = pathlib.Path("/proc/bootconfig")
 DEFAULT_VENDOR_BUILD_PROP = pathlib.Path("/vendor/build.prop")
-DEFAULT_CHIP_TYPE = 5      # Abrolhos / Google Tensor G1
-DEFAULT_POWER_STATE = 6    # High DVFS state (~3.7 ms MobileDet COCO)
+DEFAULT_CHIP_TYPE = 5      # Abrolhos / Google Tensor G1 (GS101)
+DEFAULT_CHIP_TYPE_BUENOS = 24  # Buenos / Google Tensor G5 (Laguna lga)
+DEFAULT_POWER_STATE = 6    # High DVFS state (~3.7 ms GS101 / ~2.5 ms Buenos MobileDet COCO)
 
 VENDOR_TPU_RUNTIME_LIBS: tuple[str, ...] = (
     "libedgetpu_tflite_compiler.so",
@@ -1508,6 +1509,27 @@ def _read_small_int(path: pathlib.Path) -> int | None:
         return None
 
 
+def _read_max_int(path: pathlib.Path) -> int | None:
+    """Parse one or more whitespace-separated ints (e.g. Buenos multi-tier tpu_utilization) and return max."""
+    raw = _read_small_text(path)
+    if raw is None:
+        return None
+    vals: list[int] = []
+    for tok in raw.split():
+        try:
+            vals.append(int(tok, 0))
+        except ValueError:
+            continue
+    return max(vals) if vals else None
+
+
+def default_chip_type_for_backend(backend: str | None) -> int:
+    """Return the DarwiNN compiler chip_type enum for the discovered Edge TPU backend."""
+    if backend == "buenos":
+        return DEFAULT_CHIP_TYPE_BUENOS
+    return DEFAULT_CHIP_TYPE
+
+
 def _parse_uevent(path: pathlib.Path) -> dict[str, str]:
     out: dict[str, str] = {}
     text = _read_small_text(path)
@@ -1756,9 +1778,20 @@ def discover_tpu_device(
                 }
             )
         if class_candidates:
-            for cand in class_candidates:
-                if cand["device_present"]:
-                    return cand
+            def _class_priority(cand: dict[str, Any]) -> tuple[int, int, str]:
+                present_rank = 0 if cand["device_present"] else 1
+                dev_name = cand["devnode"].name.lower() if cand["devnode"] is not None else ""
+                if dev_name == "edgetpu-soc":
+                    name_rank = 0
+                elif dev_name in ("abrolhos", "buenos", "janeiro", "rio"):
+                    name_rank = 1
+                elif "limited" in dev_name:
+                    name_rank = 3
+                else:
+                    name_rank = 2
+                return (present_rank, name_rank, dev_name)
+
+            class_candidates.sort(key=_class_priority)
             return class_candidates[0]
 
     plat_root = sysfs_root / "devices" / "platform"
@@ -1918,6 +1951,8 @@ def build_worker_env(
         env["HEADLESS_TPU_DEVNODE"] = str(devnode)
     if chip_type is not None:
         env["HEADLESS_TPU_CHIP_TYPE"] = str(chip_type)
+    elif not env.get("HEADLESS_TPU_CHIP_TYPE") and info.get("backend") == "buenos":
+        env["HEADLESS_TPU_CHIP_TYPE"] = str(DEFAULT_CHIP_TYPE_BUENOS)
     if verbose:
         env["HEADLESS_TPU_VERBOSE"] = "1"
     return env
@@ -2030,10 +2065,16 @@ def read_tpu_status(
             return None
         return _read_small_int(resolved_sysfs / name)
 
+    def _read_util(name: str) -> int | None:
+        if resolved_sysfs is None:
+            return None
+        return _read_max_int(resolved_sysfs / name)
+
     dev_str = str(resolved_dev) if resolved_dev is not None else None
     return {
         "backend": backend,
         "driver": disc["driver"],
+        "default_chip_type": default_chip_type_for_backend(backend) if backend != "none" else None,
         "device_present": bool(disc["device_present"]),
         "device": dev_str,
         "devnode": dev_str,
@@ -2049,7 +2090,7 @@ def read_tpu_status(
         "firmware_path": str(fw_path) if fw_path is not None else None,
         "firmware_type": _read_txt("firmware_type"),
         "firmware_version": _read_txt("firmware_version"),
-        "tpu_utilization": _read_int("tpu_utilization"),
+        "tpu_utilization": _read_util("tpu_utilization"),
         "device_utilization": _read_int("device_utilization"),
         "inference_count": _read_txt("inference_count"),
         "tpu_active_cycle_count": _read_txt("tpu_active_cycle_count"),

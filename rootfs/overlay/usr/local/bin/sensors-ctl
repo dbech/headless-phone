@@ -69,6 +69,7 @@ SENSOR_ALIASES: dict[str, int] = {
     "imu_temp": 65538,
     "baro_temp": 65539,
     "rear_light": 65545,
+    "hall": 65547,
 }
 
 TYPE_UNITS: dict[int, tuple[str, int]] = {
@@ -86,10 +87,12 @@ TYPE_UNITS: dict[int, tuple[str, int]] = {
     15: ("quat", 4),
     16: ("rad/s", 6),
     19: ("steps", 1),
+    35: ("m/s^2", 6),
     36: ("deg", 1),
     65538: ("C", 1),
     65539: ("C", 1),
     65545: ("lux", 1),
+    65547: ("", 1),
 }
 
 DEFAULT_READ_GROUP = ("accel", "gyro", "mag", "baro", "light", "prox")
@@ -451,14 +454,19 @@ def _build_ns_worker_cmd(
     persist_dev = str(DEFAULT_PERSIST_DEV)
 
     # Build a private /dev tmpfs inside unshare -m so host /dev is NEVER mutated,
-    # and mount `persist` strictly read-only (`ro,noload`) inside the namespace.
+    # and mount `persist` strictly read-only without journal/roll-forward replay
+    # (`norecovery` works on both f2fs on Tensor G5 and ext4 on GS101; fall back
+    # only to `noload` for legacy ext4, never to bare `ro`).
     ns_script = "\n".join(
         [
             "set -eu",
             "mount --make-rprivate /",
             "mkdir -p /data/vendor/sensors/registry /data/vendor/sensors/debug /mnt/vendor/persist",
             f"if [ -b {shlex.quote(persist_dev)} ]; then",
-            f"  mount -o ro,noload {shlex.quote(persist_dev)} /mnt/vendor/persist",
+            (
+                f"  mount -o ro,nosuid,nodev,noexec,norecovery {shlex.quote(persist_dev)} /mnt/vendor/persist"
+                f" || mount -o ro,nosuid,nodev,noexec,noload {shlex.quote(persist_dev)} /mnt/vendor/persist"
+            ),
             "fi",
             "PRIV_DEV=/run/headless-sensors-dev",
             "mkdir -p \"$PRIV_DEV\"",
@@ -624,8 +632,9 @@ def cmd_read(args: argparse.Namespace) -> int:
         target_samples = max(len(chosen) * args.samples, args.samples)
         timeout_ms = int(args.timeout * 1000)
 
+        per_sensor_samples = max(1, int(args.samples))
         cmd = _build_ns_worker_cmd(
-            ["read", handle_csv, str(period_ns), str(target_samples), str(timeout_ms)],
+            ["read", handle_csv, str(period_ns), str(target_samples), str(timeout_ms), "0", str(per_sensor_samples)],
             bio=bio,
             paths=paths,
             runtime_dir=runtime_dir,
@@ -742,13 +751,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_hinge.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Emit JSON output")
     p_hinge.set_defaults(func=cmd_hinge)
 
-    sub.add_parser("list", help="List all AoC USF sensors").set_defaults(func=cmd_list)
+    p_list = sub.add_parser("list", help="List all AoC USF sensors")
+    p_list.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Emit JSON output")
+    p_list.set_defaults(func=cmd_list)
 
     p_read = sub.add_parser("read", help="Sample one or more sensors")
+    p_read.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Emit JSON output")
     p_read.add_argument(
         "--sensors",
         default=",".join(DEFAULT_READ_GROUP),
-        help="Comma-separated aliases (accel,gyro,mag,baro,light,prox,hinge,imu_temp,baro_temp,rear_light,all), type IDs, or handles",
+        help="Comma-separated aliases (accel,gyro,mag,baro,light,prox,hinge,hall,imu_temp,baro_temp,rear_light,all), type IDs, or handles",
     )
     p_read.add_argument("--samples", type=int, default=3, help="Target samples per sensor (default: 3)")
     p_read.add_argument("--rate", type=float, default=20.0, help="Sampling rate in Hz (default: 20)")
@@ -756,6 +768,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_read.set_defaults(func=cmd_read)
 
     p_stream = sub.add_parser("stream", help="Stream live sensor samples")
+    p_stream.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Emit JSON output")
     p_stream.add_argument("--sensors", default="accel,gyro,baro", help="Comma-separated sensors to stream")
     p_stream.add_argument("--rate", type=float, default=10.0, help="Sampling rate in Hz (default: 10)")
     p_stream.add_argument("--duration", type=float, default=0.0, help="Stop after N seconds (0 = infinite)")

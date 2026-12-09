@@ -219,15 +219,26 @@ export const DEVICE_METADATA = {
     ],
   },
   rango: {
-    verificationStatus: "experimental",
-    statusLabel: "Experimental (verified live boot)",
+    verificationStatus: "verified",
+    statusLabel: "Verified live",
     statusSummary:
-      "Live-verified on Pixel 10 Pro Fold (Tensor G5 / lga, Linux 6.18.66 LTS, 5-partition Header v4): Debian 13, Docker CE, /dev/kvm, dual OLED KMS off, USB-C console, Wi-Fi 7, BT UART, NFC, UWB UCI, GNSS, Edge TPU (buenos), GXP DSP, WAVE VPU, haptics, torch, hinge Hall switch, and 32-rail ODPM. PowerVR GPU and AoC audio/sensors require stock super/vendor matching the 17-qpr2-muzel (Dec 2026) release. Uses BOOTCTRL_BACKEND=none (slot-retry-count decrements across reboots until devinfo v3.19 write support is verified).",
+      "Hardware-verified on Pixel 10 Pro Fold (Tensor G5 / lga, Linux 6.18.66 LTS, 5-partition Header v4): Debian 13, Docker CE, /dev/kvm, dual OLED KMS off, devinfo v3.19 active-slot mark-boot-ok (same-slot OTA), Wi-Fi 7, PowerVR DXT OpenCL 3.0 GPU, Buenos Edge TPU + LiteRT-LM on-device LLMs, GXP Aurora DSP, WAVE6 VPU H.264/HEVC/VP9/AV1, all 5 Dublin ISP cameras, direct 8×8/4×4 VL53L8CX ToF, 58 AoC sensors, AoC audio, radios, haptics, torch, hinge Hall switch, and 32-rail ODPM. Requires stock super/vendor matching the 17-qpr2-muzel (Dec 2026 QPR2) release.",
     defaultSlot: "b",
     preferDefaultSlot: false,
-    supportsFrigate: false,
+    supportsFrigate: true,
     ...DEFAULT_USB_METADATA,
-    cameras: [],
+    cameras: [
+      { id: "ultrawide,telephoto", label: "Rear Ultrawide + 5× Telephoto (0.3 + 0.4)", dual: true },
+      { id: "rear,front", label: "Rear + Front (0 + 1)", dual: true },
+      { id: "wide,ultrawide", label: "Rear Wide + Ultrawide (0.2 + 0.3)", dual: true },
+      { id: "wide,telephoto", label: "Rear Wide + 5× Telephoto (0.2 + 0.4)", dual: true },
+      { id: "ultrawide", label: "Rear Ultrawide only (0.3)", dual: false },
+      { id: "wide", label: "Rear Wide only (0.2)", dual: false },
+      { id: "telephoto", label: "Rear 5× Telephoto only (0.4)", dual: false },
+      { id: "front", label: "Front logical (1)", dual: false },
+      { id: "front_outer", label: "Outer Cover Front (1.5)", dual: false },
+      { id: "front_inner", label: "Inner Unfolded Front (1.6)", dual: false },
+    ],
   },
 };
 

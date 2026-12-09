@@ -5,19 +5,35 @@ description: Drive all 4 Pixel 6 Pro cameras directly through the GS101 hardware
 
 import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
 
-`camera-ctl` drives the Pixel's internal cameras directly through the GS101 hardware ISP (`/dev/lwis-*`) by mounting the device's own `/vendor/apex/com.google.pixel.camera.hal.apex` read-only in-place inside an isolated mount namespace — with zero Android init, zero `servicemanager`, and zero proprietary binaries redistributed.
+`camera-ctl` drives the Pixel's internal cameras directly through the hardware ISP (`/dev/lwis-*`, verified live on both **Pixel 6 Pro `raven` / GS101** and **Pixel 10 Pro Fold `rango` / Tensor G5 Dublin ISP**) by mounting the device's own `/vendor/apex/com.google.pixel.camera.hal.apex` read-only in-place inside an isolated mount namespace — with zero Android init, zero `servicemanager`, and zero proprietary binaries redistributed.
 
-## Pixel 6 Pro (`raven`) Camera Sensors
+## Supported Camera Sensors
 
 Run `sudo camera-ctl list-cameras` to inspect logical and physical lenses on your device:
 
+### Pixel 6 Pro (`raven` — 4 sensors)
+
 | Camera ID | Lens / Alias | Sensor | Focal Length / Facing | Max YUV Resolution |
 |---|---|---|---|---|
-| `0` | Rear Logical | Auto-selected multi-cam | Rear | `4080×3072` |
-| `0.2` | Rear Wide | Samsung GN1 (50 MP) | `6.81 mm` / Rear | `4080×3072` |
-| `0.3` | Rear Ultrawide | Sony IMX386 (12 MP) | `2.35 mm` / Rear | `4032×3016` |
-| `0.4` | Rear 4× Telephoto | Sony IMX586 (48 MP) | `19.00 mm` / Rear | `4000×3000` |
-| `1` | Front | Sony IMX663 (11 MP) | `2.74 mm` / Front | `3264×2448` |
+| `0` | Rear Logical (`rear`) | Auto-selected multi-cam | Rear | `4080×3072` |
+| `0.2` | Rear Wide (`wide`) | Samsung GN1 (50 MP) | `6.81 mm` / Rear | `4080×3072` |
+| `0.3` | Rear Ultrawide (`ultrawide`) | Sony IMX386 (12 MP) | `2.35 mm` / Rear | `4032×3016` |
+| `0.4` | Rear 4× Telephoto (`telephoto`) | Sony IMX586 (48 MP) | `19.00 mm` / Rear | `4000×3000` |
+| `1` | Front (`front`) | Sony IMX663 (11 MP) | `2.74 mm` / Front | `3264×2448` |
+
+### Pixel 10 Pro Fold (`rango` — 5 sensors, verified live)
+
+| Camera ID | Lens / Alias | LWIS Sensor Node | Focal Length / Facing | Max YUV Resolution |
+|---|---|---|---|---|
+| `0` | Rear Logical (`rear`) | Multi-cam (`0.2`/`0.3`/`0.4`) | `4.53 mm` / Rear | `4000×3000` |
+| `0.2` | Rear Wide (`wide`) | `lwis-sensor-barghest` | `4.53 mm` / Rear (AF 10 D) | `4000×3000` |
+| `0.3` | Rear Ultrawide + Macro (`ultrawide`) | `lwis-sensor-imentet` | `1.54 mm` / Rear (AF 50 D) | `3840×2736` |
+| `0.4` | Rear 5× Telephoto (`telephoto`) | `lwis-sensor-dokkaebi-tele` | `14.20 mm` / Rear (AF 1.25 D) | `3976×2736` |
+| `1` | Front Logical (`front`) | Multi-cam (`1.5`/`1.6`) | `2.38 mm` / Front (FF) | `3840×2600` |
+| `1.5` | Outer Cover Front (`front_outer`) | `lwis-sensor-svarog-outer` | `2.38 mm` / Front (FF) | `3840×2600` |
+| `1.6` | Inner Unfolded Front (`front_inner`) | `lwis-sensor-svarog` | `2.38 mm` / Front (FF) | `3840×2600` |
+
+All four 2-camera `stream-multi` pairs (`0.2+0.3`, `0.2+0.4`, `0.3+0.4`, and `0+1`), night mode, manual focus, and mixed per-lens focus are verified live on `rango`.
 
 ## Setup, Status & Teardown
 
@@ -199,4 +215,4 @@ On Pixel 10 Pro Fold (`rango`), the Tensor G5 `lwis` kernel driver is verified l
 - **`svarog-outer`** — Cover (outer) front camera
 - **`svarog`** — Inner folding display front camera
 
-The rear dual-LED flash (`/dev/lwis-flash-lm3644`) is already verified live via [`flashlight`](/hardware/audio-haptics-sensors/#dual-led-rear-torch-flashlight), and the LWIS SPI ToF node (`/dev/lwis-tof-tarasque`) is detected cleanly by [`tof-range`](/hardware/audio-haptics-sensors/#laser-time-of-flight-tof-range). Full Bionic capture runtime verification against Tensor G5's Dublin Camera HAL is tracked as ongoing work (full `camera-ctl` snapshot/streaming is currently verified on GS101 `raven`).
+The rear dual-LED flash (`/dev/lwis-flash-lm3644`) is verified live via [`flashlight`](/hardware/audio-haptics-sensors/#dual-led-rear-torch-flashlight), the LWIS SPI ToF node (`/dev/lwis-tof-tarasque`) is handled by [`tof-range`](/hardware/audio-haptics-sensors/#laser-time-of-flight-tof-range), and **all 5 physical sensors + all 4 dual-camera `stream-multi` pairs (`0.2+0.3`, `0.2+0.4`, `0.3+0.4`, `0+1`), night mode, manual focus, and mixed per-lens focus are verified live on `rango`** via `camera-ctl` (in-process Gralloc5 `BnAllocator` over `/vendor/lib64/hw/mapper.pixel.so` + Android 17 Dublin Camera HAL).

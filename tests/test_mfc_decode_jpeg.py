@@ -352,8 +352,14 @@ class TestSmfcJpegHelpers(unittest.TestCase):
             (g5_vendor / "bin" / "hw" / "google.hardware.media.c2@3.0-service").write_bytes(b"\x7fELF")
             (g5_vendor / "lib64" / "libhwjpeg.so").write_bytes(b"\x7fELF")
 
+            no_worker_dir = root / "no_vpu_worker"
             dec_info = dec_mod.discover_video_backends(
-                sysfs_root=g5_sys, dev_dir=g5_dev, proc_modules=g5_mods, vendor_root=g5_vendor, probe_ioctl=False
+                sysfs_root=g5_sys,
+                dev_dir=g5_dev,
+                proc_modules=g5_mods,
+                vendor_root=g5_vendor,
+                vpu_lib_dir=no_worker_dir,
+                probe_ioctl=False,
             )
             self.assertEqual(dec_info["backend"], "tensor-g5-custom")
             self.assertTrue(dec_info["tensor_g5"]["vpu"]["present"])
@@ -363,15 +369,54 @@ class TestSmfcJpegHelpers(unittest.TestCase):
 
             with self.assertRaises(RuntimeError) as dec_ctx:
                 dec_mod.resolve_decoder_device(
-                    None, sysfs_root=g5_sys, dev_dir=g5_dev, proc_modules=g5_mods, vendor_root=g5_vendor, probe_ioctl=False
+                    None,
+                    sysfs_root=g5_sys,
+                    dev_dir=g5_dev,
+                    proc_modules=g5_mods,
+                    vendor_root=g5_vendor,
+                    vpu_lib_dir=no_worker_dir,
+                    probe_ioctl=False,
                 )
             self.assertIn("vpu_codec", str(dec_ctx.exception))
             self.assertIn("bigo", str(dec_ctx.exception))
             self.assertIn("libgc2_vdi_vpu.so", str(dec_ctx.exception))
 
+            # With headless-vpu-worker present, mfc-decode selects wave6-vpu automatically
+            vpu_lib = root / "vpu_lib"
+            vpu_lib.mkdir()
+            (vpu_lib / "headless-vpu-worker").write_bytes(b"\x7fELF")
+            w6_dec_info = dec_mod.discover_video_backends(
+                sysfs_root=g5_sys,
+                dev_dir=g5_dev,
+                proc_modules=g5_mods,
+                vendor_root=g5_vendor,
+                vpu_lib_dir=vpu_lib,
+                probe_ioctl=False,
+            )
+            self.assertEqual(w6_dec_info["backend"], "wave6-vpu")
+            self.assertTrue(w6_dec_info["wave6_vpu"]["ready"])
+            self.assertEqual(
+                dec_mod.resolve_decoder_device(
+                    None,
+                    sysfs_root=g5_sys,
+                    dev_dir=g5_dev,
+                    proc_modules=g5_mods,
+                    vendor_root=g5_vendor,
+                    vpu_lib_dir=vpu_lib,
+                    probe_ioctl=False,
+                ),
+                str(g5_dev / "vpu_codec"),
+            )
+
             with self.assertRaises(RuntimeError) as jpg_ctx:
                 jpg_mod.resolve_jpeg_device(
-                    None, sysfs_root=g5_sys, dev_dir=g5_dev, proc_modules=g5_mods, vendor_root=g5_vendor, probe_ioctl=False
+                    None,
+                    sysfs_root=g5_sys,
+                    dev_dir=g5_dev,
+                    proc_modules=g5_mods,
+                    vendor_root=g5_vendor,
+                    vpu_lib_dir=no_worker_dir,
+                    probe_ioctl=False,
                 )
             self.assertIn("jpu_codec", str(jpg_ctx.exception))
             self.assertIn("libhwjpeg.so", str(jpg_ctx.exception))

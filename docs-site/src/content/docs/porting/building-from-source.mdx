@@ -55,7 +55,7 @@ Every official release artifact is built reproducibly from source using three sc
        # rootfs/build.sh rango
        ```
 
-       Compiles the pure-C arm64 hardware shims/workers (`tools/{tpu,camera,gpu,sensors,gnss}/build.sh` on `gs101`) and Pixel-aware `btop` (supporting GS101 Mali/Abrolhos and Tensor G5 PowerVR/Buenos/ODPM/`BIG_MID`), bootstraps Debian `trixie` + pinned Docker CE (verifying Docker's GPG key SHA-256), strips SSH host keys and `/etc/machine-id`, packages `headless-phone-system-<device>.tar.zst` via `rootfs/build_system_bundle.py`, pre-seeds `/var/lib/headless-phone/installed-system-manifest.json`, and writes `rootfs-<device>.ext4` + sparse `userdata-<device>.simg` under `out/<device>/rootfs/`.
+       Compiles the pure-C arm64 hardware shims/workers (`tools/{tpu,camera,gpu,sensors,gnss}/build.sh` on `gs101`, `tools/{tpu,lm,gpu}/build.sh` on Tensor G5 `lga`) and Pixel-aware `btop` (supporting GS101 Mali/Abrolhos and Tensor G5 PowerVR/Buenos/ODPM/`BIG_MID`), bootstraps Debian `trixie` + pinned Docker CE (verifying Docker's GPG key SHA-256), strips SSH host keys and `/etc/machine-id`, packages `headless-phone-system-<device>.tar.zst` via `rootfs/build_system_bundle.py`, pre-seeds `/var/lib/headless-phone/installed-system-manifest.json`, and writes `rootfs-<device>.ext4` + sparse `userdata-<device>.simg` under `out/<device>/rootfs/`.
 
     </Steps>
   </TabItem>
@@ -130,7 +130,8 @@ Every official release artifact is built reproducibly from source using three sc
 | `BOOTSTRAP_MODE` | `auto` | `auto` (`root` if UID 0 else `unshare`), `unshare`, or `root`. |
 | `ROOTFS_SIZE` | `2048M` | Initial ext4 image size (expanded online to fill `userdata` on first boot). |
 | `DEFAULT_USER` / `DEFAULT_PASS` | `pixel` / `headless` | Default admin credentials (override at flash time via `cloud-init`). |
-| `BUILD_{TPU,CAMERA,GPU,SENSORS,GNSS}_RUNTIME` | `1` on `gs101`, `0` otherwise | Toggle compiling pure-C arm64 bionic shims & workers. |
+| `BUILD_{TPU,CAMERA,GPU,SENSORS,GNSS}_RUNTIME` | `1` on `gs101`/`lga`, `0` otherwise | Toggle compiling pure-C arm64 bionic shims & workers. |
+| `BUILD_{LM,VPU,GXP}_RUNTIME` | `1` on `lga`, `0` otherwise | Toggle compiling Tensor G5 LiteRT-LM, WAVE6 VPU, and GXP Aurora DSP workers & shims. |
 | `EXTRA_ROOTFS_PACKAGES` / `QCOM_FIRMWARE_SUBDIR` | *(from `device.env`)* | Extra Debian packages installed in the rootfs and Qualcomm firmware staging subdirectory written to `/etc/headless-phone/vendor.conf` for `mount-vendor.service`. |
 | `HEADLESS_VERSION` / `GITHUB_SHA` | Auto from git | Version metadata embedded into `installed-system-manifest.json` and `headless-phone-system-<device>.tar.zst`. |
 

@@ -40,7 +40,7 @@ MAX_CAPTURE_WIDTH = 4096
 MIN_CAPTURE_HEIGHT = 120
 MAX_CAPTURE_HEIGHT = 3072
 
-# Friendly lens aliases for Pixel 6 / 6 Pro (GS101 Google Camera HAL).
+# Friendly lens aliases for Pixel GS101 (raven/oriole) and Pixel 10 Pro Fold (rango).
 CAMERA_ALIASES: dict[str, tuple[str, str]] = {
     "rear": ("0", "pixel_rear"),
     "front": ("1", "pixel_front"),
@@ -48,6 +48,10 @@ CAMERA_ALIASES: dict[str, tuple[str, str]] = {
     "ultrawide": ("0.3", "pixel_ultrawide"),
     "telephoto": ("0.4", "pixel_telephoto"),
     "tele": ("0.4", "pixel_telephoto"),
+    "front_outer": ("1.5", "pixel_front_outer"),
+    "outer_front": ("1.5", "pixel_front_outer"),
+    "front_inner": ("1.6", "pixel_front_inner"),
+    "inner_front": ("1.6", "pixel_front_inner"),
 }
 
 SPEC_DEFAULT_NAMES: dict[str, str] = {
@@ -56,6 +60,8 @@ SPEC_DEFAULT_NAMES: dict[str, str] = {
     "0.2": "pixel_wide",
     "0.3": "pixel_ultrawide",
     "0.4": "pixel_telephoto",
+    "1.5": "pixel_front_outer",
+    "1.6": "pixel_front_inner",
 }
 
 INTERNAL_CAMERA_NAMES: frozenset[str] = frozenset(
@@ -66,6 +72,8 @@ INTERNAL_CAMERA_NAMES: frozenset[str] = frozenset(
         "pixel_wide",
         "pixel_ultrawide",
         "pixel_telephoto",
+        "pixel_front_outer",
+        "pixel_front_inner",
     }
 )
 

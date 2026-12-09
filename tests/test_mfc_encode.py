@@ -548,10 +548,12 @@ class TestCliValidationAndFfmpegBuilders(unittest.TestCase):
         with self.assertRaises(ValueError):
             mfc.validate_args(parser.parse_args(["--raw-nv12", "-i", "-", "-o", "-", "--width", "64", "--height", "16"]))
 
-        # Invalid codec rejected by argparse and validate_args
+        # Invalid codec rejected by argparse and validate_args; av1 is accepted (WAVE6 / V4L2 AV01)
         with contextlib.redirect_stderr(io.StringIO()):
             with self.assertRaises(SystemExit):
-                parser.parse_args(["--test-pattern", "-o", "out.mp4", "--codec", "av1"])
+                parser.parse_args(["--test-pattern", "-o", "out.mp4", "--codec", "mpeg2"])
+        ok_av1 = parser.parse_args(["--test-pattern", "-o", "out.ivf", "--codec", "av1"])
+        self.assertEqual(mfc.validate_args(ok_av1), 4_000_000)
         bad_ns = parser.parse_args(["--test-pattern", "-o", "out.mp4"])
         bad_ns.codec = "mpeg2"
         with self.assertRaises(ValueError):
@@ -570,7 +572,7 @@ class TestCliValidationAndFfmpegBuilders(unittest.TestCase):
             mfc.validate_args(bad_prof_ns)
         with self.assertRaises(ValueError):
             mfc.ExynosMfcEncoder(64, 32, "h264", h264_profile="extended")
-        for non_h264 in ("hevc", "vp8", "vp9"):
+        for non_h264 in ("hevc", "vp8", "vp9", "av1"):
             # Omitting --h264-profile is valid for non-H.264 codecs
             self.assertEqual(
                 mfc.validate_args(parser.parse_args(["--test-pattern", "-o", "out.mkv", "--codec", non_h264])),
@@ -1838,24 +1840,64 @@ class TestMockedMfcEncodeLifecycle(unittest.TestCase):
             (g5_vendor / "lib64" / "libgc2_vdi_vpu.so").write_bytes(b"\x7fELF")
             (g5_vendor / "bin" / "hw" / "google.hardware.media.c2@3.0-service").write_bytes(b"\x7fELF")
 
+            no_worker_dir = root / "no_vpu_worker"
             info = mfc.discover_video_backends(
-                sysfs_root=g5_sys, dev_dir=g5_dev, proc_modules=g5_mods, vendor_root=g5_vendor, probe_ioctl=False
+                sysfs_root=g5_sys,
+                dev_dir=g5_dev,
+                proc_modules=g5_mods,
+                vendor_root=g5_vendor,
+                vpu_lib_dir=no_worker_dir,
+                probe_ioctl=False,
             )
             self.assertEqual(info["backend"], "tensor-g5-custom")
             self.assertTrue(info["tensor_g5"]["vpu"]["present"])
+            self.assertFalse(info["tensor_g5"]["vpu"]["worker_present"])
             self.assertTrue(info["tensor_g5"]["vpu"]["codec2_lib_present"])
             self.assertTrue(info["tensor_g5"]["vpu"]["codec2_service_present"])
             self.assertTrue(info["tensor_g5"]["bigocean"]["present"])
 
             with self.assertRaises(RuntimeError) as ctx:
                 mfc.resolve_encoder_device(
-                    None, sysfs_root=g5_sys, dev_dir=g5_dev, proc_modules=g5_mods, vendor_root=g5_vendor, probe_ioctl=False
+                    None,
+                    sysfs_root=g5_sys,
+                    dev_dir=g5_dev,
+                    proc_modules=g5_mods,
+                    vendor_root=g5_vendor,
+                    vpu_lib_dir=no_worker_dir,
+                    probe_ioctl=False,
                 )
             msg = str(ctx.exception)
             self.assertIn("vpu0", msg)
             self.assertIn("bigo", msg)
             self.assertIn("libgc2_vdi_vpu.so", msg)
             self.assertIn("google.hardware.media.c2@3.0-service", msg)
+
+            # With headless-vpu-worker installed: backend becomes wave6-vpu and resolves /dev/vpu0
+            vpu_lib = root / "vpu_lib"
+            vpu_lib.mkdir()
+            (vpu_lib / "headless-vpu-worker").write_bytes(b"\x7fELF")
+            w6_info = mfc.discover_video_backends(
+                sysfs_root=g5_sys,
+                dev_dir=g5_dev,
+                proc_modules=g5_mods,
+                vendor_root=g5_vendor,
+                vpu_lib_dir=vpu_lib,
+                probe_ioctl=False,
+            )
+            self.assertEqual(w6_info["backend"], "wave6-vpu")
+            self.assertTrue(w6_info["wave6_vpu"]["ready"])
+            self.assertEqual(
+                mfc.resolve_encoder_device(
+                    None,
+                    sysfs_root=g5_sys,
+                    dev_dir=g5_dev,
+                    proc_modules=g5_mods,
+                    vendor_root=g5_vendor,
+                    vpu_lib_dir=vpu_lib,
+                    probe_ioctl=False,
+                ),
+                str(g5_dev / "vpu0"),
+            )
 
             # `--info --json` CLI works without `-o/--output`
             info_out = io.StringIO()
