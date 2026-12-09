@@ -1,30 +1,40 @@
 #!/usr/bin/env python3
-"""Precision LRA haptics CLI for Pixel 6 / 6 Pro Cirrus Logic CS40L25A (`haptics_cs40l2x`).
+"""Precision LRA haptics CLI for Pixel 6-10 Cirrus Logic haptic drivers.
 
-Controls `/sys/class/leds/vibrator` and the underlying `cs40l2x` I2C device sysfs
-interface once `/vendor/firmware/cs40l25a_clab.wmfw` + `cs40l20.bin` are loaded.
+Supports two kernel backends with automatic hardware detection:
+  - `cs40l2x` (Pixel 6 / 6 Pro CS40L25A): LED class `/sys/class/leds/vibrator`
+    with the Linux `transient` trigger and `cs40l2x` I2C sysfs attributes.
+  - `cs40l26` (Pixel 10 Pro Fold CS40L26 / CS40L27R): Linux `input-ff`
+    (`/dev/input/event*` with `EV_FF` + `FF_PERIODIC` / `FF_CUSTOM`, since
+    `cs40l26` clears `FF_RUMBLE`) plus `default/` and `calibration/` sysfs.
 
 Subcommands:
-  - info:    print firmware revision, loaded wavetable, resonant f0, and state
-  - buzz:    timed vibration pulse (`--duration` ms, `--gain` 1..100%)
-  - effect:  trigger one of the preloaded Cirrus crisp haptic waveforms (index 0..N-1)
-  - pattern: play a preset (`click`, `double`, `alert`, `heartbeat`) or custom
-             `on_ms,off_ms,on_ms,...` sequence
+  - info / status: print firmware revision, wavetable, calibration, and state
+  - buzz:          timed vibration pulse (`--duration` ms, `--gain` 1..100%)
+  - effect:        trigger a preloaded Cirrus waveform by index (optional `--bank`)
+  - click:         trigger a crisp haptic click (or specified `--effect` index)
+  - pattern:       play a preset (`click`, `double`, `triple`, `alert`, `heartbeat`)
+                   or custom `on_ms,off_ms,on_ms,...` sequence
+  - morse:         vibrate ASCII text in International Morse Code
+  - stop:          immediately stop / mute active vibration
 """
 
 from __future__ import annotations
 
 import argparse
+from collections.abc import Callable, Iterator
 import contextlib
+import ctypes
 import hashlib
 import json
 import os
 import pathlib
+import re
 import signal
 import stat
+import struct
 import sys
 import time
-from typing import Iterator
 
 try:
     import fcntl
@@ -35,8 +45,117 @@ DEFAULT_LOCK_PATH = pathlib.Path("/run/headless-haptics.lock")
 
 
 DEFAULT_LED_DIR = pathlib.Path("/sys/class/leds/vibrator")
+DEFAULT_INPUT_SYSFS = pathlib.Path("/sys/class/input")
+DEFAULT_DEV_INPUT = pathlib.Path("/dev/input")
 MAX_DURATION_MS = 10000
 MAX_DIG_SCALE = 100  # CS40L25A dig_scale attenuation percentage (0 = full, 100 = silent)
+DEFAULT_FF_SINE_PERIOD_MS = 6  # ~167 Hz LRA resonance (non-zero for cs40l26 buzzgen)
+DEFAULT_CS40L26_EFFECT_WAIT_MS = 120
+DEFAULT_MORSE_UNIT_MS = 60
+
+INPUT_EVENT_FMT = "<qqHHi"
+INPUT_EVENT_SIZE = struct.calcsize(INPUT_EVENT_FMT)
+_BITS_PER_LONG = (struct.calcsize("L") * 8) if os.name == "posix" else 64
+
+EV_FF = 0x15
+FF_RUMBLE = 0x50
+FF_PERIODIC = 0x51
+FF_CONSTANT = 0x52
+FF_SPRING = 0x53
+FF_FRICTION = 0x54
+FF_DAMPER = 0x55
+FF_INERTIA = 0x56
+FF_RAMP = 0x57
+FF_SQUARE = 0x58
+FF_TRIANGLE = 0x59
+FF_SINE = 0x5A
+FF_SAW_UP = 0x5B
+FF_SAW_DOWN = 0x5C
+FF_CUSTOM = 0x5D
+FF_GAIN = 0x60
+
+_FF_CAP_NAMES: tuple[tuple[int, str], ...] = (
+    (FF_RUMBLE, "FF_RUMBLE"),
+    (FF_PERIODIC, "FF_PERIODIC"),
+    (FF_CONSTANT, "FF_CONSTANT"),
+    (FF_RAMP, "FF_RAMP"),
+    (FF_SQUARE, "FF_SQUARE"),
+    (FF_TRIANGLE, "FF_TRIANGLE"),
+    (FF_SINE, "FF_SINE"),
+    (FF_SAW_UP, "FF_SAW_UP"),
+    (FF_SAW_DOWN, "FF_SAW_DOWN"),
+    (FF_CUSTOM, "FF_CUSTOM"),
+    (FF_GAIN, "FF_GAIN"),
+)
+
+CS40L26_BANK_NAMES: dict[str, int] = {
+    "ram": 0,
+    "rom": 1,
+    "owt": 2,
+}
+
+_EVENT_NAME_RE = re.compile(r"^event(\d+)$")
+
+
+class FFTrigger(ctypes.Structure):
+    _fields_ = [
+        ("button", ctypes.c_uint16),
+        ("interval", ctypes.c_uint16),
+    ]
+
+
+class FFReplay(ctypes.Structure):
+    _fields_ = [
+        ("length", ctypes.c_uint16),
+        ("delay", ctypes.c_uint16),
+    ]
+
+
+class FFEnvelope(ctypes.Structure):
+    _fields_ = [
+        ("attack_length", ctypes.c_uint16),
+        ("attack_level", ctypes.c_uint16),
+        ("fade_length", ctypes.c_uint16),
+        ("fade_level", ctypes.c_uint16),
+    ]
+
+
+class FFPeriodicEffect(ctypes.Structure):
+    _fields_ = [
+        ("waveform", ctypes.c_uint16),
+        ("period", ctypes.c_uint16),
+        ("magnitude", ctypes.c_int16),
+        ("offset", ctypes.c_int16),
+        ("phase", ctypes.c_uint16),
+        ("envelope", FFEnvelope),
+        ("custom_len", ctypes.c_uint32),
+        ("custom_data", ctypes.POINTER(ctypes.c_int16)),
+    ]
+
+
+class FFUnion(ctypes.Union):
+    _fields_ = [
+        ("periodic", FFPeriodicEffect),
+    ]
+
+
+class FFEffect(ctypes.Structure):
+    _fields_ = [
+        ("type", ctypes.c_uint16),
+        ("id", ctypes.c_int16),
+        ("direction", ctypes.c_uint16),
+        ("trigger", FFTrigger),
+        ("replay", FFReplay),
+        ("u", FFUnion),
+    ]
+
+
+def _iow(ioc_type: str, nr: int, size: int) -> int:
+    return (1 << 30) | (size << 16) | (ord(ioc_type) << 8) | nr
+
+
+EVIOCSFF = _iow("E", 0x80, ctypes.sizeof(FFEffect))
+EVIOCRMFF = _iow("E", 0x81, ctypes.sizeof(ctypes.c_int))
 
 PRESET_PATTERNS: dict[str, list[int]] = {
     "click": [25],
@@ -46,12 +165,113 @@ PRESET_PATTERNS: dict[str, list[int]] = {
     "heartbeat": [35, 90, 55, 400, 35, 90, 55],
 }
 
+MORSE_TABLE: dict[str, str] = {
+    "A": ".-",
+    "B": "-...",
+    "C": "-.-.",
+    "D": "-..",
+    "E": ".",
+    "F": "..-.",
+    "G": "--.",
+    "H": "....",
+    "I": "..",
+    "J": ".---",
+    "K": "-.-",
+    "L": ".-..",
+    "M": "--",
+    "N": "-.",
+    "O": "---",
+    "P": ".--.",
+    "Q": "--.-",
+    "R": ".-.",
+    "S": "...",
+    "T": "-",
+    "U": "..-",
+    "V": "...-",
+    "W": ".--",
+    "X": "-..-",
+    "Y": "-.--",
+    "Z": "--..",
+    "0": "-----",
+    "1": ".----",
+    "2": "..---",
+    "3": "...--",
+    "4": "....-",
+    "5": ".....",
+    "6": "-....",
+    "7": "--...",
+    "8": "---..",
+    "9": "----.",
+    ".": ".-.-.-",
+    ",": "--..--",
+    "?": "..--..",
+    "-": "-....-",
+    "/": "-..-.",
+    "!": "-.-.--",
+    "@": ".--.-.",
+}
+
 
 def gain_percent_to_dig_scale(gain_percent: int) -> int:
     """Convert user-facing strength (1..100%) to CS40L25A `dig_scale` attenuation (0=max, 100=muted)."""
     if not (1 <= gain_percent <= 100):
         raise ValueError(f"gain must be 1..100%, got {gain_percent}")
     return max(0, min(MAX_DIG_SCALE, 100 - gain_percent))
+
+
+def gain_percent_to_ff_magnitude(gain_percent: int) -> int:
+    """Convert user-facing strength (1..100%) to Linux FF_PERIODIC signed 16-bit magnitude (1..32767)."""
+    if not (1 <= gain_percent <= 100):
+        raise ValueError(f"gain must be 1..100%, got {gain_percent}")
+    return max(1, min(0x7FFF, round(0x7FFF * gain_percent / 100)))
+
+
+def gain_percent_to_ff_gain(gain_percent: int) -> int:
+    """Convert user-facing strength (1..100%) to Linux FF_GAIN unsigned 16-bit value (1..65535)."""
+    if not (1 <= gain_percent <= 100):
+        raise ValueError(f"gain must be 1..100%, got {gain_percent}")
+    return max(1, min(0xFFFF, round(0xFFFF * gain_percent / 100)))
+
+
+def parse_bank(spec: str | int) -> int:
+    """Parse CS40L26 waveform bank (`ram`, `rom`, `owt`, or integer 0..15)."""
+    if isinstance(spec, int) and not isinstance(spec, bool):
+        bank = spec
+    else:
+        key = str(spec).strip().lower()
+        if key in CS40L26_BANK_NAMES:
+            return CS40L26_BANK_NAMES[key]
+        try:
+            bank = int(key, 0)
+        except ValueError as exc:
+            raise ValueError(f"invalid waveform bank {spec!r} (expected ram, rom, owt, or 0..15)") from exc
+    if not (0 <= bank <= 15):
+        raise ValueError(f"waveform bank must be 0..15, got {bank}")
+    return bank
+
+
+def morse_to_pattern(text: str, unit_ms: int = DEFAULT_MORSE_UNIT_MS) -> list[int]:
+    """Encode ASCII text into alternating `[on_ms, off_ms, on_ms, ...]` Morse Code durations."""
+    if not (10 <= unit_ms <= 500):
+        raise ValueError(f"morse unit_ms must be 10..500 ms, got {unit_ms}")
+    words = text.strip().upper().split()
+    if not words:
+        raise ValueError("morse text cannot be empty")
+    segments: list[int] = []
+    for w_idx, word in enumerate(words):
+        if w_idx > 0:
+            segments.append(7 * unit_ms)
+        for c_idx, ch in enumerate(word):
+            code = MORSE_TABLE.get(ch)
+            if code is None:
+                raise ValueError(f"unsupported morse character {ch!r}")
+            if c_idx > 0:
+                segments.append(3 * unit_ms)
+            for s_idx, sym in enumerate(code):
+                if s_idx > 0:
+                    segments.append(unit_ms)
+                segments.append(unit_ms if sym == "." else 3 * unit_ms)
+    return segments
 
 
 def parse_pattern(spec: str) -> list[int]:
@@ -113,6 +333,7 @@ def read_haptics_info(led_dir: pathlib.Path = DEFAULT_LED_DIR) -> dict[str, obje
         "hw_err_count",
     )
     info: dict[str, object] = {
+        "backend": "cs40l2x",
         "led_path": str(led_dir),
         "device_path": str(dev_dir),
         "state": _read_attr(led_dir / "state"),
@@ -312,73 +533,766 @@ def trigger_effect(
                 stop_haptics(led_dir)
 
 
+def parse_capability_bitmap(text: str, *, word_bits: int = _BITS_PER_LONG) -> int | None:
+    """Parse a Linux sysfs input capability hex bitmap into an integer bitmask."""
+    tokens = text.strip().split()
+    if not tokens:
+        return 0
+    mask = 0
+    for tok in tokens:
+        try:
+            word = int(tok, 16)
+        except ValueError:
+            return None
+        mask = (mask << word_bits) | word
+    return mask
+
+
+def decode_ff_capabilities(ff_mask: int | None) -> list[str]:
+    if ff_mask is None:
+        return []
+    return [name for bit, name in _FF_CAP_NAMES if (ff_mask >> bit) & 1]
+
+
+def _event_sort_key(entry: pathlib.Path) -> tuple[int, str]:
+    m = _EVENT_NAME_RE.match(entry.name)
+    return (int(m.group(1)), entry.name) if m else (sys.maxsize, entry.name)
+
+
+def _read_ff_capabilities(
+    entry: pathlib.Path,
+    *,
+    word_bits: int = _BITS_PER_LONG,
+) -> tuple[bool, int | None]:
+    cap_dir = entry / "device" / "capabilities"
+    ev_raw = _read_attr(cap_dir / "ev")
+    if ev_raw is None:
+        return False, None
+    ev_mask = parse_capability_bitmap(ev_raw, word_bits=word_bits)
+    if ev_mask is None or not ((ev_mask >> EV_FF) & 1):
+        return False, None
+    ff_raw = _read_attr(cap_dir / "ff")
+    ff_mask = parse_capability_bitmap(ff_raw, word_bits=word_bits) if ff_raw is not None else None
+    return True, ff_mask
+
+
+def resolve_cs40l26_sysfs_dir(
+    event_dev: pathlib.Path,
+    *,
+    input_sysfs: pathlib.Path = DEFAULT_INPUT_SYSFS,
+) -> pathlib.Path | None:
+    """Resolve the CS40L26 sysfs device directory (containing `default/` and `calibration/`)."""
+    try:
+        dev_name = event_dev.resolve().name if event_dev.is_symlink() else event_dev.name
+    except OSError:
+        dev_name = event_dev.name
+    entry = input_sysfs / dev_name
+    input_dev = entry / "device"
+    if not input_dev.exists():
+        return None
+
+    candidates: list[pathlib.Path] = []
+    seen: set[pathlib.Path] = set()
+
+    def _add(p: pathlib.Path) -> None:
+        try:
+            rp = p.resolve()
+        except OSError:
+            rp = p
+        if rp not in seen and rp.is_dir():
+            seen.add(rp)
+            candidates.append(rp)
+
+    _add(input_dev)
+    parent_link = input_dev / "device"
+    if parent_link.exists():
+        _add(parent_link)
+    try:
+        resolved_input = input_dev.resolve()
+        _add(resolved_input.parent)
+        _add(resolved_input.parent.parent)
+    except OSError:
+        pass
+
+    for cand in candidates:
+        if (cand / "default").is_dir() or (cand / "calibration").is_dir() or (cand / "fw_rev").is_file():
+            return cand
+
+    if parent_link.exists():
+        try:
+            return parent_link.resolve()
+        except OSError:
+            pass
+    try:
+        return input_dev.resolve()
+    except OSError:
+        return input_dev
+
+
+def find_cs40l26_input_device(
+    input_sysfs: pathlib.Path = DEFAULT_INPUT_SYSFS,
+    *,
+    dev_input: pathlib.Path = DEFAULT_DEV_INPUT,
+    word_bits: int = _BITS_PER_LONG,
+) -> pathlib.Path | None:
+    """Discover the CS40L26 / CS40L27R Linux input-FF device (`/dev/input/event*`)."""
+    try:
+        if not input_sysfs.is_dir():
+            return None
+        entries = sorted(input_sysfs.glob("event*"), key=_event_sort_key)
+    except OSError:
+        return None
+
+    tier0: list[pathlib.Path] = []
+    tier1: list[pathlib.Path] = []
+    tier2: list[pathlib.Path] = []
+
+    for entry in entries:
+        dev_node = dev_input / entry.name
+        try:
+            if not dev_node.exists():
+                continue
+        except OSError:
+            continue
+
+        has_ff, ff_mask = _read_ff_capabilities(entry, word_bits=word_bits)
+        if not has_ff:
+            continue
+
+        name_l = (_read_attr(entry / "device" / "name") or "").lower()
+        if "cs40l26" in name_l or "cs40l27" in name_l:
+            tier0.append(dev_node)
+        elif "vibrator" in name_l or "haptic" in name_l:
+            tier1.append(dev_node)
+        elif ff_mask is not None and ((ff_mask >> FF_PERIODIC) & 1):
+            sysfs_dir = resolve_cs40l26_sysfs_dir(dev_node, input_sysfs=input_sysfs)
+            if sysfs_dir is not None and (
+                (sysfs_dir / "default" / "fw_rev").is_file()
+                or (sysfs_dir / "default" / "vibe_state").is_file()
+            ):
+                tier2.append(dev_node)
+
+    for tier in (tier0, tier1, tier2):
+        if tier:
+            return tier[0]
+    return None
+
+
+def detect_backend(
+    led_dir: pathlib.Path = DEFAULT_LED_DIR,
+    *,
+    input_dev: pathlib.Path | None = None,
+    input_sysfs: pathlib.Path = DEFAULT_INPUT_SYSFS,
+    dev_input: pathlib.Path = DEFAULT_DEV_INPUT,
+    word_bits: int = _BITS_PER_LONG,
+) -> str:
+    """Auto-detect active haptics backend: `cs40l2x` LED class if present, else `cs40l26` input-FF."""
+    if input_dev is not None:
+        return "cs40l26"
+    if led_dir.exists():
+        return "cs40l2x"
+    if find_cs40l26_input_device(input_sysfs=input_sysfs, dev_input=dev_input, word_bits=word_bits) is not None:
+        return "cs40l26"
+    raise RuntimeError(
+        f"no supported haptics backend found ({led_dir} absent and no EV_FF cs40l26/vibrator device under {input_sysfs})"
+    )
+
+
+def read_cs40l26_info(
+    event_dev: pathlib.Path | None = None,
+    *,
+    input_sysfs: pathlib.Path = DEFAULT_INPUT_SYSFS,
+    dev_input: pathlib.Path = DEFAULT_DEV_INPUT,
+    word_bits: int = _BITS_PER_LONG,
+) -> dict[str, object]:
+    """Read CS40L26 input-FF device identity, FF capabilities, and `default/` + `calibration/` sysfs info."""
+    dev = event_dev or find_cs40l26_input_device(
+        input_sysfs=input_sysfs,
+        dev_input=dev_input,
+        word_bits=word_bits,
+    )
+    if dev is None:
+        raise RuntimeError(f"no CS40L26 input-FF device found under {input_sysfs}")
+
+    try:
+        dev_name = dev.resolve().name if dev.is_symlink() else dev.name
+    except OSError:
+        dev_name = dev.name
+    entry = input_sysfs / dev_name
+    device_name = _read_attr(entry / "device" / "name")
+    _, ff_mask = _read_ff_capabilities(entry, word_bits=word_bits)
+    sysfs_dir = resolve_cs40l26_sysfs_dir(dev, input_sysfs=input_sysfs)
+
+    info: dict[str, object] = {
+        "backend": "cs40l26",
+        "input_device": str(dev),
+        "device_name": device_name,
+        "sysfs_path": str(sysfs_dir) if sysfs_dir is not None else None,
+        "ff_capabilities": decode_ff_capabilities(ff_mask),
+    }
+
+    if sysfs_dir is not None:
+        default_dir = sysfs_dir / "default"
+        cal_dir = sysfs_dir / "calibration"
+        default_keys = (
+            "fw_rev",
+            "num_waves",
+            "vibe_state",
+            "die_temp",
+            "f0_offset",
+            "dsp_state",
+            "owt_free_space",
+            "f0_measured",
+            "redc_measured",
+            "q_measured",
+            "hw_err_count",
+        )
+        cal_keys = (
+            "f0_stored",
+            "redc_stored",
+            "q_stored",
+            "f0_comp_enable",
+            "redc_comp_enable",
+        )
+        for key in default_keys:
+            val = _read_attr(default_dir / key)
+            if val is None:
+                val = _read_attr(sysfs_dir / key)
+            if val is not None:
+                info[key] = val
+        for key in cal_keys:
+            val = _read_attr(cal_dir / key)
+            if val is None:
+                val = _read_attr(sysfs_dir / key)
+            if val is not None:
+                info[key] = val
+    return info
+
+
+def build_ff_sine_effect(
+    duration_ms: int,
+    gain_percent: int = 80,
+    *,
+    period_ms: int = DEFAULT_FF_SINE_PERIOD_MS,
+) -> FFEffect:
+    """Build a CS40L26-compatible `FF_PERIODIC` + `FF_SINE` effect (never `FF_RUMBLE`)."""
+    if not (1 <= duration_ms <= MAX_DURATION_MS):
+        raise ValueError(f"duration must be 1..{MAX_DURATION_MS} ms, got {duration_ms}")
+    if not (0 <= period_ms <= 1000):
+        raise ValueError(f"period_ms must be 0..1000 ms, got {period_ms}")
+    eff = FFEffect()
+    eff.type = FF_PERIODIC
+    eff.id = -1
+    eff.direction = 0
+    eff.replay.length = duration_ms
+    eff.replay.delay = 0
+    eff.u.periodic.waveform = FF_SINE
+    eff.u.periodic.period = period_ms
+    eff.u.periodic.magnitude = gain_percent_to_ff_magnitude(gain_percent)
+    eff.u.periodic.offset = 0
+    eff.u.periodic.phase = 0
+    eff.u.periodic.custom_len = 0
+    eff.u.periodic.custom_data = None
+    return eff
+
+
+def build_ff_custom_effect(
+    bank: int,
+    index: int,
+    *,
+    duration_ms: int = 0,
+) -> tuple[FFEffect, ctypes.Array]:
+    """Build a CS40L26 `FF_PERIODIC` + `FF_CUSTOM` effect with `custom_data = [bank, index]`."""
+    if not (0 <= bank <= 15):
+        raise ValueError(f"waveform bank must be 0..15, got {bank}")
+    if not (0 <= index <= 0x7FFF):
+        raise ValueError(f"waveform index must be 0..32767, got {index}")
+    if not (0 <= duration_ms <= MAX_DURATION_MS):
+        raise ValueError(f"duration must be 0..{MAX_DURATION_MS} ms, got {duration_ms}")
+    custom_buf = (ctypes.c_int16 * 2)(bank, index)
+    eff = FFEffect()
+    eff.type = FF_PERIODIC
+    eff.id = -1
+    eff.direction = 0
+    eff.replay.length = duration_ms
+    eff.replay.delay = 0
+    eff.u.periodic.waveform = FF_CUSTOM
+    eff.u.periodic.period = 0
+    eff.u.periodic.magnitude = 0x7FFF
+    eff.u.periodic.offset = 0
+    eff.u.periodic.phase = 0
+    eff.u.periodic.custom_len = 2
+    eff.u.periodic.custom_data = custom_buf
+    return eff, custom_buf
+
+
+def pack_input_event(ev_type: int, code: int, value: int, *, sec: int = 0, usec: int = 0) -> bytes:
+    """Pack a 64-bit Linux `struct input_event`."""
+    return struct.pack(INPUT_EVENT_FMT, sec, usec, ev_type, code, value)
+
+
+def _ff_ioctl(fd: int, request: int, arg: object) -> int:
+    if fcntl is None:
+        raise RuntimeError("CS40L26 input-FF control requires Linux")
+    if isinstance(arg, int):
+        return fcntl.ioctl(fd, request, arg)
+    return fcntl.ioctl(fd, request, arg, True)
+
+
+def _resolve_input_lock_path(
+    event_dev: pathlib.Path,
+    lock_path: pathlib.Path | None = None,
+) -> pathlib.Path:
+    if lock_path is not None:
+        return lock_path
+    try:
+        resolved = event_dev.resolve()
+    except OSError:
+        resolved = event_dev
+    if os.name == "posix" and len(resolved.parts) >= 2 and resolved.parts[0] == "/" and resolved.parts[1] == "dev":
+        digest = hashlib.sha256(resolved.as_posix().encode("utf-8")).hexdigest()[:16]
+        return DEFAULT_LOCK_PATH.parent / f"headless-haptics-ff-{digest}.lock"
+    return resolved.parent / ".headless-haptics-ff.lock"
+
+
+@contextlib.contextmanager
+def _haptics_input_lock(
+    event_dev: pathlib.Path,
+    lock_path: pathlib.Path | None = None,
+) -> Iterator[None]:
+    if fcntl is None:
+        yield
+        return
+    chosen = _resolve_input_lock_path(event_dev, lock_path)
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    fd = os.open(str(chosen), flags, 0o600)
+    locked = False
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise RuntimeError(f"refusing non-regular lock file {chosen}")
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        locked = True
+        yield
+    finally:
+        if locked:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        os.close(fd)
+
+
+def _run_ff_effect(
+    event_dev: pathlib.Path,
+    effect: FFEffect,
+    *,
+    gain_u16: int | None = None,
+    wait_ms: int = 0,
+    wait: bool = True,
+    keepalive: object = None,
+    ioctl_fn: Callable[[int, int, object], int] | None = None,
+    open_fn: Callable[[str, int], int] = os.open,
+    write_fn: Callable[[int, bytes], int] = os.write,
+    close_fn: Callable[[int], None] = os.close,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> int:
+    do_ioctl = _ff_ioctl if ioctl_fn is None else ioctl_fn
+    if ioctl_fn is None and fcntl is None:
+        raise RuntimeError("CS40L26 input-FF control requires Linux")
+
+    with _sigterm_as_interrupt():
+        fd = -1
+        uploaded = False
+        played = False
+        effect_id = -1
+        try:
+            with _haptics_input_lock(event_dev):
+                fd = open_fn(str(event_dev), os.O_RDWR)
+                do_ioctl(fd, EVIOCSFF, effect)
+                effect_id = int(effect.id)
+                if effect_id < 0:
+                    raise RuntimeError(f"EVIOCSFF returned invalid effect id {effect_id}")
+                uploaded = True
+                if gain_u16 is not None:
+                    write_fn(fd, pack_input_event(EV_FF, FF_GAIN, gain_u16))
+                write_fn(fd, pack_input_event(EV_FF, effect_id, 1))
+                played = True
+            effective_wait_ms = int(effect.replay.length) if int(effect.replay.length) > 0 else wait_ms
+            if wait and effective_wait_ms > 0:
+                sleep_fn((effective_wait_ms / 1000.0) + 0.03)
+            return effect_id
+        finally:
+            _ = keepalive
+            if fd >= 0:
+                if played and effect_id >= 0:
+                    try:
+                        write_fn(fd, pack_input_event(EV_FF, effect_id, 0))
+                    except OSError:
+                        pass
+                if uploaded and effect_id >= 0:
+                    try:
+                        do_ioctl(fd, EVIOCRMFF, effect_id)
+                    except OSError:
+                        pass
+                try:
+                    close_fn(fd)
+                except OSError:
+                    pass
+
+
+def cs40l26_trigger_buzz(
+    duration_ms: int,
+    *,
+    gain_percent: int = 80,
+    event_dev: pathlib.Path | None = None,
+    wait: bool = True,
+    period_ms: int = DEFAULT_FF_SINE_PERIOD_MS,
+    input_sysfs: pathlib.Path = DEFAULT_INPUT_SYSFS,
+    dev_input: pathlib.Path = DEFAULT_DEV_INPUT,
+    ioctl_fn: Callable[[int, int, object], int] | None = None,
+    open_fn: Callable[[str, int], int] = os.open,
+    write_fn: Callable[[int, bytes], int] = os.write,
+    close_fn: Callable[[int], None] = os.close,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> int:
+    """Trigger a timed vibration pulse on CS40L26 via `FF_PERIODIC` + `FF_SINE`."""
+    eff = build_ff_sine_effect(duration_ms, gain_percent=gain_percent, period_ms=period_ms)
+    dev = event_dev or find_cs40l26_input_device(input_sysfs=input_sysfs, dev_input=dev_input)
+    if dev is None:
+        raise RuntimeError(f"no CS40L26 input-FF device found under {input_sysfs}")
+    # Reset global FF_GAIN to 100% so effect.u.periodic.magnitude alone controls gain cleanly.
+    return _run_ff_effect(
+        dev,
+        eff,
+        gain_u16=0xFFFF,
+        wait_ms=duration_ms,
+        wait=wait,
+        ioctl_fn=ioctl_fn,
+        open_fn=open_fn,
+        write_fn=write_fn,
+        close_fn=close_fn,
+        sleep_fn=sleep_fn,
+    )
+
+
+def cs40l26_trigger_effect(
+    index: int,
+    *,
+    gain_percent: int = 80,
+    bank: int | str = 0,
+    duration_ms: int = DEFAULT_CS40L26_EFFECT_WAIT_MS,
+    event_dev: pathlib.Path | None = None,
+    wait: bool = True,
+    input_sysfs: pathlib.Path = DEFAULT_INPUT_SYSFS,
+    dev_input: pathlib.Path = DEFAULT_DEV_INPUT,
+    ioctl_fn: Callable[[int, int, object], int] | None = None,
+    open_fn: Callable[[str, int], int] = os.open,
+    write_fn: Callable[[int, bytes], int] = os.write,
+    close_fn: Callable[[int], None] = os.close,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> int:
+    """Trigger a preloaded CS40L26 ROM/RAM/OWT waveform via `FF_PERIODIC` + `FF_CUSTOM`."""
+    bank_id = parse_bank(bank)
+    gain_u16 = gain_percent_to_ff_gain(gain_percent)
+    if not (1 <= duration_ms <= MAX_DURATION_MS):
+        raise ValueError(f"duration must be 1..{MAX_DURATION_MS} ms, got {duration_ms}")
+
+    dev = event_dev or find_cs40l26_input_device(input_sysfs=input_sysfs, dev_input=dev_input)
+    if dev is None:
+        raise RuntimeError(f"no CS40L26 input-FF device found under {input_sysfs}")
+
+    sysfs_dir = resolve_cs40l26_sysfs_dir(dev, input_sysfs=input_sysfs)
+    if bank_id == 0 and sysfs_dir is not None:
+        raw_num = _read_attr(sysfs_dir / "default" / "num_waves") or _read_attr(sysfs_dir / "num_waves")
+        if raw_num and raw_num.isdigit() and int(raw_num) > 0:
+            max_idx = int(raw_num) - 1
+            if not (0 <= index <= max_idx):
+                raise ValueError(f"CS40L26 RAM waveform index must be 0..{max_idx}, got {index}")
+
+    eff, custom_buf = build_ff_custom_effect(bank_id, index, duration_ms=0)
+    return _run_ff_effect(
+        dev,
+        eff,
+        gain_u16=gain_u16,
+        wait_ms=duration_ms,
+        wait=wait,
+        keepalive=custom_buf,
+        ioctl_fn=ioctl_fn,
+        open_fn=open_fn,
+        write_fn=write_fn,
+        close_fn=close_fn,
+        sleep_fn=sleep_fn,
+    )
+
+
+def cs40l26_stop_haptics(
+    event_dev: pathlib.Path | None = None,
+    *,
+    input_sysfs: pathlib.Path = DEFAULT_INPUT_SYSFS,
+    dev_input: pathlib.Path = DEFAULT_DEV_INPUT,
+    open_fn: Callable[[str, int], int] = os.open,
+    write_fn: Callable[[int, bytes], int] = os.write,
+    close_fn: Callable[[int], None] = os.close,
+) -> None:
+    """Mute active CS40L26 playback immediately by sending `EV_FF` / `FF_GAIN = 0`."""
+    dev = event_dev or find_cs40l26_input_device(input_sysfs=input_sysfs, dev_input=dev_input)
+    if dev is None:
+        raise RuntimeError(f"no CS40L26 input-FF device found under {input_sysfs}")
+    with _haptics_input_lock(dev):
+        fd = open_fn(str(dev), os.O_RDWR)
+        try:
+            write_fn(fd, pack_input_event(EV_FF, FF_GAIN, 0))
+        finally:
+            close_fn(fd)
+
+
+def _resolve_backend_choice(
+    backend: str = "auto",
+    *,
+    led_dir: pathlib.Path = DEFAULT_LED_DIR,
+    input_dev: pathlib.Path | None = None,
+    input_sysfs: pathlib.Path = DEFAULT_INPUT_SYSFS,
+    dev_input: pathlib.Path = DEFAULT_DEV_INPUT,
+) -> str:
+    if backend == "auto":
+        return detect_backend(
+            led_dir=led_dir,
+            input_dev=input_dev,
+            input_sysfs=input_sysfs,
+            dev_input=dev_input,
+        )
+    if backend in ("cs40l2x", "cs40l26"):
+        return backend
+    raise ValueError(f"unsupported haptics backend {backend!r}")
+
+
+def _play_segments(
+    segs: list[int],
+    *,
+    gain_percent: int = 80,
+    backend: str = "auto",
+    led_dir: pathlib.Path = DEFAULT_LED_DIR,
+    input_dev: pathlib.Path | None = None,
+    input_sysfs: pathlib.Path = DEFAULT_INPUT_SYSFS,
+    dev_input: pathlib.Path = DEFAULT_DEV_INPUT,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> list[int]:
+    chosen = _resolve_backend_choice(
+        backend,
+        led_dir=led_dir,
+        input_dev=input_dev,
+        input_sysfs=input_sysfs,
+        dev_input=dev_input,
+    )
+    for i, ms in enumerate(segs):
+        if i % 2 == 0:
+            if chosen == "cs40l2x":
+                trigger_buzz(ms, gain_percent=gain_percent, led_dir=led_dir, wait=True)
+            else:
+                cs40l26_trigger_buzz(
+                    ms,
+                    gain_percent=gain_percent,
+                    event_dev=input_dev,
+                    wait=True,
+                    input_sysfs=input_sysfs,
+                    dev_input=dev_input,
+                    sleep_fn=sleep_fn,
+                )
+        else:
+            sleep_fn(ms / 1000.0)
+    return segs
+
+
 def play_pattern(
     spec: str,
     *,
     gain_percent: int = 80,
     led_dir: pathlib.Path = DEFAULT_LED_DIR,
+    backend: str = "auto",
+    input_dev: pathlib.Path | None = None,
+    input_sysfs: pathlib.Path = DEFAULT_INPUT_SYSFS,
+    dev_input: pathlib.Path = DEFAULT_DEV_INPUT,
+    sleep_fn: Callable[[float], None] = time.sleep,
 ) -> list[int]:
     segs = parse_pattern(spec)
-    for i, ms in enumerate(segs):
-        if i % 2 == 0:
-            trigger_buzz(ms, gain_percent=gain_percent, led_dir=led_dir, wait=True)
-        else:
-            time.sleep(ms / 1000.0)
-    return segs
+    return _play_segments(
+        segs,
+        gain_percent=gain_percent,
+        backend=backend,
+        led_dir=led_dir,
+        input_dev=input_dev,
+        input_sysfs=input_sysfs,
+        dev_input=dev_input,
+        sleep_fn=sleep_fn,
+    )
+
+
+def play_morse(
+    text: str,
+    *,
+    unit_ms: int = DEFAULT_MORSE_UNIT_MS,
+    gain_percent: int = 80,
+    led_dir: pathlib.Path = DEFAULT_LED_DIR,
+    backend: str = "auto",
+    input_dev: pathlib.Path | None = None,
+    input_sysfs: pathlib.Path = DEFAULT_INPUT_SYSFS,
+    dev_input: pathlib.Path = DEFAULT_DEV_INPUT,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> list[int]:
+    segs = morse_to_pattern(text, unit_ms=unit_ms)
+    return _play_segments(
+        segs,
+        gain_percent=gain_percent,
+        backend=backend,
+        led_dir=led_dir,
+        input_dev=input_dev,
+        input_sysfs=input_sysfs,
+        dev_input=dev_input,
+        sleep_fn=sleep_fn,
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="haptics-ctl",
-        description="Cirrus Logic CS40L25A LRA haptics CLI for Pixel 6 / 6 Pro.",
+        description="Cirrus Logic CS40L25A / CS40L26 LRA haptics CLI for Pixel 6-10.",
     )
     p.add_argument("--led-dir", type=pathlib.Path, default=DEFAULT_LED_DIR)
+    p.add_argument(
+        "--backend",
+        choices=("auto", "cs40l2x", "cs40l26"),
+        default="auto",
+        help="Haptics backend (default: auto-detect cs40l2x LED class, else cs40l26 input-FF)",
+    )
+    p.add_argument(
+        "--input-dev",
+        type=pathlib.Path,
+        default=None,
+        help="Optional /dev/input/event* device override for CS40L26 input-FF backend",
+    )
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    sp_i = sub.add_parser("info", help="Show CS40L25A firmware, wavetable, and calibration info")
+    sp_i = sub.add_parser(
+        "info",
+        aliases=["status"],
+        help="Show CS40L25A / CS40L26 firmware, wavetable, calibration, and state info",
+    )
     sp_i.add_argument("--json", action="store_true")
 
     sp_b = sub.add_parser("buzz", help="Trigger a timed vibration pulse")
     sp_b.add_argument("--duration", type=int, default=50, help="Duration in ms (1..10000, default: 50)")
-    sp_b.add_argument("--gain", type=int, default=80, help="Strength 1..100% (default: 80)")
+    sp_b.add_argument("--gain", type=int, default=80, help="Strength 1..100%% (default: 80)")
 
     sp_e = sub.add_parser("effect", help="Trigger a preloaded Cirrus crisp waveform by index")
-    sp_e.add_argument("index", type=int, help="Waveform index (0..num_waves-1)")
-    sp_e.add_argument("--gain", type=int, default=80, help="Strength 1..100% (default: 80)")
+    sp_e.add_argument("index", type=int, help="Waveform index (CS40L25A: 1..num_waves-1; CS40L26: 0..num_waves-1)")
+    sp_e.add_argument("--gain", type=int, default=80, help="Strength 1..100%% (default: 80)")
+    sp_e.add_argument("--bank", default="ram", help="CS40L26 waveform bank (ram/rom/owt or 0..15, default: ram)")
+    sp_e.add_argument(
+        "--duration",
+        type=int,
+        default=DEFAULT_CS40L26_EFFECT_WAIT_MS,
+        help=f"CS40L26 playback wait window in ms (default: {DEFAULT_CS40L26_EFFECT_WAIT_MS})",
+    )
+
+    sp_c = sub.add_parser("click", help="Trigger a crisp haptic click")
+    sp_c.add_argument("--duration", type=int, default=25, help="Click duration in ms (default: 25)")
+    sp_c.add_argument("--gain", type=int, default=80, help="Strength 1..100%% (default: 80)")
+    sp_c.add_argument("--effect", type=int, default=None, help="Optional preloaded waveform index instead of timed buzz")
+    sp_c.add_argument("--bank", default="ram", help="CS40L26 waveform bank when --effect is set (default: ram)")
 
     sp_p = sub.add_parser("pattern", help="Play a preset (click/double/triple/alert/heartbeat) or ms list")
     sp_p.add_argument("spec", help="Preset name or comma-separated on_ms,off_ms,on_ms,...")
-    sp_p.add_argument("--gain", type=int, default=80, help="Strength 1..100% (default: 80)")
+    sp_p.add_argument("--gain", type=int, default=80, help="Strength 1..100%% (default: 80)")
 
-    sub.add_parser("stop", help="Immediately stop any active vibration")
+    sp_m = sub.add_parser("morse", help="Vibrate ASCII text in International Morse Code")
+    sp_m.add_argument("text", help="Text to transmit in Morse Code")
+    sp_m.add_argument("--unit", type=int, default=DEFAULT_MORSE_UNIT_MS, help="Dot duration in ms (10..500, default: 60)")
+    sp_m.add_argument("--gain", type=int, default=80, help="Strength 1..100%% (default: 80)")
+
+    sub.add_parser("stop", help="Immediately stop / mute any active vibration")
     return p
 
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
-        if args.cmd == "info":
-            info = read_haptics_info(args.led_dir)
-            if args.json:
-                print(json.dumps(info, indent=2))
+        backend = _resolve_backend_choice(args.backend, led_dir=args.led_dir, input_dev=args.input_dev)
+        if args.cmd in ("info", "status"):
+            if backend == "cs40l2x":
+                info = read_haptics_info(args.led_dir)
+                if args.json:
+                    print(json.dumps(info, indent=2))
+                else:
+                    print(
+                        f"[haptics-ctl] backend=cs40l2x fw={info.get('fw_rev', '?')} id={info.get('fw_id', '?')} "
+                        f"wavetable={info.get('wt_file', '?')} ({info.get('num_waves', '?')} waves) "
+                        f"f0={info.get('f0_measured', '?')} state={info.get('vibe_state', info.get('state'))}"
+                    )
             else:
-                print(
-                    f"[haptics-ctl] fw={info.get('fw_rev', '?')} id={info.get('fw_id', '?')} "
-                    f"wavetable={info.get('wt_file', '?')} ({info.get('num_waves', '?')} waves) "
-                    f"f0={info.get('f0_measured', '?')} state={info.get('vibe_state', info.get('state'))}"
-                )
+                info = read_cs40l26_info(args.input_dev)
+                if args.json:
+                    print(json.dumps(info, indent=2))
+                else:
+                    print(
+                        f"[haptics-ctl] backend=cs40l26 dev={info.get('input_device', '?')} "
+                        f"name={info.get('device_name', '?')} fw={info.get('fw_rev', '?')} "
+                        f"waves={info.get('num_waves', '?')} state={info.get('vibe_state', '?')} "
+                        f"dsp={info.get('dsp_state', '?')} temp={info.get('die_temp', '?')}"
+                    )
             return 0
         if args.cmd == "buzz":
-            trigger_buzz(args.duration, gain_percent=args.gain, led_dir=args.led_dir)
+            if backend == "cs40l2x":
+                trigger_buzz(args.duration, gain_percent=args.gain, led_dir=args.led_dir)
+            else:
+                cs40l26_trigger_buzz(args.duration, gain_percent=args.gain, event_dev=args.input_dev)
             return 0
         if args.cmd == "effect":
-            trigger_effect(args.index, gain_percent=args.gain, led_dir=args.led_dir)
+            if backend == "cs40l2x":
+                trigger_effect(args.index, gain_percent=args.gain, led_dir=args.led_dir)
+            else:
+                cs40l26_trigger_effect(
+                    args.index,
+                    gain_percent=args.gain,
+                    bank=args.bank,
+                    duration_ms=args.duration,
+                    event_dev=args.input_dev,
+                )
+            return 0
+        if args.cmd == "click":
+            if args.effect is not None:
+                if backend == "cs40l2x":
+                    trigger_effect(args.effect, gain_percent=args.gain, led_dir=args.led_dir)
+                else:
+                    cs40l26_trigger_effect(
+                        args.effect,
+                        gain_percent=args.gain,
+                        bank=args.bank,
+                        event_dev=args.input_dev,
+                    )
+            elif backend == "cs40l2x":
+                trigger_buzz(args.duration, gain_percent=args.gain, led_dir=args.led_dir)
+            else:
+                cs40l26_trigger_buzz(args.duration, gain_percent=args.gain, event_dev=args.input_dev)
             return 0
         if args.cmd == "pattern":
-            play_pattern(args.spec, gain_percent=args.gain, led_dir=args.led_dir)
+            play_pattern(args.spec, gain_percent=args.gain, led_dir=args.led_dir, backend=backend, input_dev=args.input_dev)
+            return 0
+        if args.cmd == "morse":
+            play_morse(
+                args.text,
+                unit_ms=args.unit,
+                gain_percent=args.gain,
+                led_dir=args.led_dir,
+                backend=backend,
+                input_dev=args.input_dev,
+            )
             return 0
         if args.cmd == "stop":
-            stop_haptics(args.led_dir)
+            if backend == "cs40l2x":
+                stop_haptics(args.led_dir)
+            else:
+                cs40l26_stop_haptics(args.input_dev)
             return 0
     except Exception as exc:
         print(f"[haptics-ctl] ERROR: {exc}", file=sys.stderr)

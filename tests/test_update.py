@@ -1289,6 +1289,93 @@ class TestHeadlessBootCtrl(unittest.TestCase):
                 )
                 self.assertTrue(ok2, msg2)
 
+    def test_devinfo_8kib_v3_19_rango_preserves_trailing_tlv_records(self) -> None:
+        # Mirror live Pixel 10 Pro Fold (rango / Tensor G5 lga) 8 KiB devinfo v3.19 layout:
+        #   - 0x00..0x7F: fixed 128-byte header ("DEVI", v3.19, 0x30=02 03 00 00, 0x34=02 04 00 00)
+        #   - 0x80..0x1FFF: DIFR/DIUS TLV records that must never be touched or truncated.
+        hdr = bytearray(
+            make_devinfo_bytes(
+                slot0=(2, bootctrl.DEVINFO_FLAG_UNBOOTABLE | bootctrl.DEVINFO_FLAG_SUCCESSFUL),
+                slot1=(2, bootctrl.DEVINFO_FLAG_ACTIVE),
+                major=3,
+                minor=19,
+            )
+        )
+        tail = bytearray(8192 - bootctrl.DEVINFO_SIZE)
+        tail[0:16] = b"DIFR\x01\x00\x00\x00\x10\x00\x00\x00rango\x00\x00\x00"[:16]
+        tail[128:144] = b"DIUS\x02\x00\x00\x00\x20\x00\x00\x00deepspac"[:16]
+        tail[-16:] = b"\xDE\xAD\xBE\xEF" * 4
+        orig_tail = bytes(tail)
+        img_bytes = bytes(hdr) + orig_tail
+        self.assertEqual(len(img_bytes), 8192)
+
+        # Direct byte parsers accept both 128-byte header slices and full 8 KiB images.
+        for buf in (bytes(hdr), img_bytes):
+            parsed, detail = bootctrl.parse_devinfo_bytes(buf)
+            self.assertIsNotNone(parsed)
+            assert parsed is not None
+            self.assertEqual(detail, "v3.19")
+            self.assertEqual(parsed["active_slot"], 1)
+            self.assertEqual(parsed["slots"]["b"]["tries_remaining"], 2)
+            self.assertFalse(parsed["slots"]["b"]["successful"])
+            self.assertTrue(parsed["slots"]["a"]["unbootable"])
+            ok_val, vdetail = bootctrl.validate_devinfo_bytes(buf, slot=1)
+            self.assertTrue(ok_val)
+            self.assertEqual(vdetail, "v3.19")
+
+        with tempfile.TemporaryDirectory() as td:
+            devinfo_p = pathlib.Path(td) / "devinfo_rango_8k.img"
+            devinfo_p.write_bytes(img_bytes)
+
+            st0 = bootctrl.inspect("devinfo", device_path=devinfo_p, require_blkdev=False)
+            self.assertTrue(st0["valid"])
+            self.assertEqual(st0["active_slot"], 1)
+            self.assertEqual(st0["active_suffix"], "_b")
+            self.assertEqual(st0["meta"]["version"], "v3.19")
+
+            # mark_devinfo_fd marks slot 1 successful=1 and leaves bytes[128:8192] untouched.
+            fd = os.open(str(devinfo_p), bootctrl._open_flags(writable=True))
+            try:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    rc = bootctrl.mark_devinfo_fd(fd, slot=1, inspect_only=False, label=str(devinfo_p))
+            finally:
+                os.close(fd)
+            self.assertEqual(rc, 0)
+            after_mark = devinfo_p.read_bytes()
+            self.assertEqual(len(after_mark), 8192)
+            self.assertEqual(after_mark[bootctrl.DEVINFO_SIZE :], orig_tail)
+
+            st1 = bootctrl.inspect("devinfo", device_path=devinfo_p, require_blkdev=False)
+            self.assertTrue(st1["valid"])
+            self.assertEqual(st1["active_slot"], 1)
+            self.assertTrue(st1["slots"]["b"]["successful"])
+
+            # set_active_slot switches to slot 'a' and leaves bytes[128:8192] untouched.
+            ok, msg = bootctrl.set_active_slot(
+                "a",
+                tries=3,
+                backend="devinfo",
+                allow_bootloaders="deepspace-17.4-16075580",
+                bootloader="deepspace-17.4-16075580",
+                current_slot="b",
+                device_path=devinfo_p,
+                require_blkdev=False,
+            )
+            self.assertTrue(ok, msg)
+            after_switch = devinfo_p.read_bytes()
+            self.assertEqual(len(after_switch), 8192)
+            self.assertEqual(after_switch[bootctrl.DEVINFO_SIZE :], orig_tail)
+
+            st2 = bootctrl.inspect("devinfo", device_path=devinfo_p, require_blkdev=False)
+            self.assertTrue(st2["valid"])
+            self.assertEqual(st2["active_slot"], 0)
+            self.assertTrue(st2["slots"]["a"]["active"])
+            self.assertFalse(st2["slots"]["a"]["unbootable"])
+            self.assertFalse(st2["slots"]["a"]["successful"])
+            self.assertEqual(st2["slots"]["a"]["tries_remaining"], 3)
+            self.assertFalse(st2["slots"]["b"]["active"])
+            self.assertTrue(st2["slots"]["b"]["successful"])
+
     def test_interrupted_gpt_slot_switch_recovery_and_fail_closed(self) -> None:
         for ssz in (4096, 512):
             with tempfile.TemporaryDirectory() as td:
@@ -1758,6 +1845,137 @@ class TestHeadlessUpdateBootAndPolicies(unittest.TestCase):
             self.assertFalse(gate_fail["ok"])
             self.assertIn("voltage_now unreadable", gate_fail["reason"])
 
+    def test_battery_gate_dualbatt_and_maxfg_fallback_on_enodata(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+
+            # 1. Foldable with dualbatt only (no virtual `battery` node)
+            h_db = FakeDeviceHarness(base / "dualbatt_only", battery_capacity=None, battery_voltage_uv=None, battery_present=None)
+            db_dir = h_db.sysfs / "class" / "power_supply" / "dualbatt"
+            db_dir.mkdir(parents=True)
+            (db_dir / "type").write_text("Battery\n", encoding="utf-8")
+            (db_dir / "present").write_text("1\n", encoding="utf-8")
+            (db_dir / "status").write_text("Charging\n", encoding="utf-8")
+            (db_dir / "capacity").write_text("72\n", encoding="utf-8")
+            (db_dir / "voltage_now").write_text("3950000\n", encoding="utf-8")
+            self.assertEqual(hupd._find_battery_sysfs(h_db.ctx), db_dir)
+            res_db = hupd.check_battery_gate(h_db.ctx)
+            self.assertTrue(res_db["ok"], res_db)
+            self.assertEqual(res_db["capacity_percent"], 72)
+            self.assertEqual(res_db["voltage_uv"], 3_950_000)
+
+            # 2. Pixel 10 Pro Fold layout: battery + dualbatt + maxfg_base + maxfg_secondary
+            #    When primary `battery` returns ENODATA on both capacity and voltage_now, fall back
+            #    cleanly to `dualbatt`, then `maxfg_base`, then `maxfg_secondary`.
+            h_rango = FakeDeviceHarness(base / "rango", battery_capacity=68, battery_voltage_uv=3_920_000)
+            ps = h_rango.sysfs / "class" / "power_supply"
+            for name, cap, volt, write_type in (
+                ("dualbatt", 68, 3_920_000, True),
+                ("maxfg_base", 67, 3_910_000, True),
+                ("maxfg_secondary", 69, 3_930_000, False),
+            ):
+                d = ps / name
+                d.mkdir()
+                if write_type:
+                    (d / "type").write_text("Battery\n", encoding="utf-8")
+                (d / "present").write_text("1\n", encoding="utf-8")
+                (d / "status").write_text("Discharging\n", encoding="utf-8")
+                (d / "capacity").write_text(f"{cap}\n", encoding="utf-8")
+                (d / "voltage_now").write_text(f"{volt}\n", encoding="utf-8")
+
+            orig_read_text = pathlib.Path.read_text
+            enodata = getattr(errno, "ENODATA", errno.EIO)
+            enodata_paths: set[pathlib.Path] = {ps / "battery" / "capacity"}
+
+            def fake_read_text(self_path: pathlib.Path, *args, **kwargs):
+                if self_path in enodata_paths:
+                    raise OSError(enodata, "No data available")
+                return orig_read_text(self_path, *args, **kwargs)
+
+            with mock.patch.object(pathlib.Path, "read_text", fake_read_text):
+                # When only battery/capacity returns ENODATA, keep primary battery (preserving its
+                # valid voltage_now) and backfill only capacity from dualbatt.
+                self.assertEqual(hupd._find_battery_sysfs(h_rango.ctx), ps / "battery")
+                res_fb0 = hupd.check_battery_gate(h_rango.ctx)
+                self.assertTrue(res_fb0["ok"], res_fb0)
+                self.assertEqual(res_fb0["capacity_percent"], 68)
+                self.assertEqual(res_fb0["voltage_uv"], 3_920_000)
+
+                # When primary battery returns ENODATA on both capacity and voltage_now, fall back to dualbatt.
+                enodata_paths.add(ps / "battery" / "voltage_now")
+                self.assertEqual(hupd._find_battery_sysfs(h_rango.ctx), ps / "dualbatt")
+                res_fb1 = hupd.check_battery_gate(h_rango.ctx)
+                self.assertTrue(res_fb1["ok"], res_fb1)
+                self.assertEqual(res_fb1["path"], str(ps / "dualbatt"))
+                self.assertEqual(res_fb1["capacity_percent"], 68)
+
+                # If both battery and dualbatt return ENODATA, fall back to maxfg_base
+                enodata_paths.update({ps / "dualbatt" / "capacity", ps / "dualbatt" / "voltage_now"})
+                self.assertEqual(hupd._find_battery_sysfs(h_rango.ctx), ps / "maxfg_base")
+                res_fb2 = hupd.check_battery_gate(h_rango.ctx)
+                self.assertTrue(res_fb2["ok"], res_fb2)
+                self.assertEqual(res_fb2["capacity_percent"], 67)
+
+                # If maxfg_base also returns ENODATA, fall back to maxfg_secondary even without `type`
+                enodata_paths.update({ps / "maxfg_base" / "capacity", ps / "maxfg_base" / "voltage_now"})
+                self.assertEqual(hupd._find_battery_sysfs(h_rango.ctx), ps / "maxfg_secondary")
+                res_fb3 = hupd.check_battery_gate(h_rango.ctx)
+                self.assertTrue(res_fb3["ok"], res_fb3)
+                self.assertEqual(res_fb3["capacity_percent"], 69)
+
+            # 3. Partial attribute backfill: primary has capacity only, maxfg_base has voltage_now only
+            h_split = FakeDeviceHarness(base / "split", battery_capacity=60, battery_voltage_uv=None)
+            fg = h_split.sysfs / "class" / "power_supply" / "maxfg_base"
+            fg.mkdir()
+            (fg / "type").write_text("Battery\n", encoding="utf-8")
+            (fg / "present").write_text("1\n", encoding="utf-8")
+            (fg / "voltage_now").write_text("3890000\n", encoding="utf-8")
+            res_split = hupd.check_battery_gate(h_split.ctx)
+            self.assertTrue(res_split["ok"], res_split)
+            self.assertEqual(res_split["capacity_percent"], 60)
+            self.assertEqual(res_split["voltage_uv"], 3_890_000)
+
+            # 4. Safety invariant: legitimately low primary battery (10%) MUST NOT be bypassed by high dualbatt!
+            h_low_primary = FakeDeviceHarness(base / "low_pri", battery_capacity=10, battery_voltage_uv=3_850_000)
+            db2 = h_low_primary.sysfs / "class" / "power_supply" / "dualbatt"
+            db2.mkdir()
+            (db2 / "type").write_text("Battery\n", encoding="utf-8")
+            (db2 / "present").write_text("1\n", encoding="utf-8")
+            (db2 / "capacity").write_text("80\n", encoding="utf-8")
+            (db2 / "voltage_now").write_text("4000000\n", encoding="utf-8")
+            res_low = hupd.check_battery_gate(h_low_primary.ctx)
+            self.assertFalse(res_low["ok"])
+            self.assertIn("below minimum 15%", res_low["reason"])
+
+            # 5. Safety invariant: low primary capacity (5%) with MISSING voltage MUST NOT be discarded
+            #    in favor of a complete healthy secondary supply (dualbatt=80%, 3.98V)!
+            h_low_partial = FakeDeviceHarness(base / "low_partial", battery_capacity=5, battery_voltage_uv=None)
+            db3 = h_low_partial.sysfs / "class" / "power_supply" / "dualbatt"
+            db3.mkdir()
+            (db3 / "type").write_text("Battery\n", encoding="utf-8")
+            (db3 / "present").write_text("1\n", encoding="utf-8")
+            (db3 / "capacity").write_text("80\n", encoding="utf-8")
+            (db3 / "voltage_now").write_text("3980000\n", encoding="utf-8")
+            res_low_partial = hupd.check_battery_gate(h_low_partial.ctx)
+            self.assertFalse(res_low_partial["ok"], res_low_partial)
+            self.assertEqual(res_low_partial["capacity_percent"], 5)
+            self.assertEqual(res_low_partial["voltage_uv"], 3_980_000)
+            self.assertIn("below minimum 15%", res_low_partial["reason"])
+
+            # 6. Safety invariant: low primary voltage (3.30V) with MISSING capacity MUST NOT be discarded!
+            h_low_volt = FakeDeviceHarness(base / "low_volt", battery_capacity=None, battery_voltage_uv=3_300_000)
+            db4 = h_low_volt.sysfs / "class" / "power_supply" / "dualbatt"
+            db4.mkdir()
+            (db4 / "type").write_text("Battery\n", encoding="utf-8")
+            (db4 / "present").write_text("1\n", encoding="utf-8")
+            (db4 / "capacity").write_text("80\n", encoding="utf-8")
+            (db4 / "voltage_now").write_text("3980000\n", encoding="utf-8")
+            res_low_volt = hupd.check_battery_gate(h_low_volt.ctx)
+            self.assertFalse(res_low_volt["ok"], res_low_volt)
+            self.assertEqual(res_low_volt["capacity_percent"], 80)
+            self.assertEqual(res_low_volt["voltage_uv"], 3_300_000)
+            self.assertIn("below minimum", res_low_volt["reason"])
+
     def test_missing_zstd_device_mismatch_shell_mode_and_checksum_preflight(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             base = pathlib.Path(td)
@@ -1806,6 +2024,41 @@ class TestHeadlessUpdateBootAndPolicies(unittest.TestCase):
                 rc = hupd.main(["apply", "--boot-bundle", str(boot_nodep), "--kernel-only"], ctx=h.ctx)
             self.assertEqual(rc, 1)
             self.assertIn("modules.dep", err.getvalue())
+
+            # Incomplete rango boot bundle (omitting init_boot / vendor_kernel_boot) MUST fail closed
+            h_rango_dev = FakeDeviceHarness(base / "rango_inc", device="rango")
+            boot_rango_inc = make_boot_bundle_tar(base / "rango_inc_tar", device="rango", kver="6.18.66-rango-4k")
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err:
+                rc = hupd.main(["apply", "--boot-bundle", str(boot_rango_inc), "--kernel-only"], ctx=h_rango_dev.ctx)
+            self.assertEqual(rc, 1)
+            self.assertIn("incomplete boot bundle for 'rango'", err.getvalue())
+            self.assertIn("vendor_kernel_boot", err.getvalue())
+
+            # S1: rango 5-part bundle whose vendor_kernel_boot lacks a valid base FDT DTB MUST fail closed,
+            # while one with a valid DTB in vendor_kernel_boot (and empty DTB in vendor_boot) passes!
+            rango_nodtb_dir = base / "rango_nodtb_imgs"
+            rango_nodtb_dir.mkdir()
+            (rango_nodtb_dir / "boot.img").write_bytes(build_boot_v3_v4(kernel_payload=b"K", ramdisk_payload=b""))
+            (rango_nodtb_dir / "init_boot.img").write_bytes(build_boot_v3_v4(kernel_payload=b"", ramdisk_payload=make_headless_ramdisk(comp="gzip")))
+            (rango_nodtb_dir / "vendor_boot.img").write_bytes(build_vendor_boot(dtb_payload=b""))
+            (rango_nodtb_dir / "vendor_kernel_boot.img").write_bytes(build_vendor_boot(dtb_payload=b""))
+            (rango_nodtb_dir / "dtbo.img").write_bytes(build_dtbo())
+            rango_imgs = [
+                ("boot", rango_nodtb_dir / "boot.img"),
+                ("init_boot", rango_nodtb_dir / "init_boot.img"),
+                ("vendor_boot", rango_nodtb_dir / "vendor_boot.img"),
+                ("vendor_kernel_boot", rango_nodtb_dir / "vendor_kernel_boot.img"),
+                ("dtbo", rango_nodtb_dir / "dtbo.img"),
+            ]
+            with self.assertRaises(hupd.UpdateError) as cm_vkb_nodtb:
+                hupd._validate_boot_images(rango_imgs, expected_hdr_ver=4)
+            self.assertIn("missing a valid base FDT DTB", str(cm_vkb_nodtb.exception))
+
+            # Putting a valid FDT DTB in vendor_kernel_boot makes the 5-part set pass cleanly!
+            (rango_nodtb_dir / "vendor_kernel_boot.img").write_bytes(build_vendor_boot(dtb_payload=DTC_MINIMAL_FDT))
+            parsed_vkb_ok = hupd._validate_boot_images(rango_imgs, expected_hdr_ver=4)
+            self.assertTrue(parsed_vkb_ok["vendor_kernel_boot"]["dtb_valid"])
+            self.assertEqual(parsed_vkb_ok["vendor_boot"]["dtb_size"], 0)
 
     def test_auto_slot_policy_preserves_android_and_uses_inactive_ab_when_safe(self) -> None:
         with tempfile.TemporaryDirectory() as td:

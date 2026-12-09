@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Google Tensor Edge TPU (Abrolhos / GS101) runtime, compiler, and inference CLI.
+"""Google Tensor Edge TPU (GS101 Abrolhos / Tensor G5 Buenos) runtime & inference CLI.
 
-Runs standard INT8 TensorFlow Lite models directly on the Pixel 6 / 6 Pro
-Google Tensor Edge TPU (`/dev/abrolhos`) under vanilla Debian arm64 Linux —
-with zero Android init, zero Binder/servicemanager, and zero proprietary binary
-redistribution.
+Runs standard INT8 TensorFlow Lite models directly on Pixel 6 / 6 Pro
+(GS101 Abrolhos, `/dev/abrolhos`) and Pixel 10 Pro Fold (Tensor G5 `rango` /
+`lga` Buenos, `/dev/edgetpu-soc` or `/dev/buenos`) under vanilla Debian arm64
+Linux — with zero Android init, zero Binder/servicemanager, and zero
+proprietary binary redistribution.
 
 At runtime (`setup`), extracts only the 4 read-only bionic runtime files
 (`linker64`, `libc.so`, `libm.so`, `libdl.so`) from the phone's own read-only
@@ -15,13 +16,14 @@ then immediately tears down all temporary device-mapper and loop mounts.
 Subcommands:
   setup       Prepare ephemeral /run/headless-tpu/bionic runtime from super (idempotent).
   teardown    Remove /run/headless-tpu ephemeral runtime and cache.
-  status      Report Edge TPU hardware/sysfs counters and runtime readiness.
+  status      Report Edge TPU backend, sysfs counters, firmware, thermal, and runtimes (JSON default; --human for text).
+  info        Show Edge TPU backend, sysfs, firmware, thermal, and vendor runtimes (human default; --json for JSON).
   inspect     Inspect a .tflite model's input/output shapes, dtypes,
               quantization parameters, and custom ops (JSON).
   strip-ssd   Strip trailing CPU TFLite_Detection_PostProcess + DEQUANTIZE ops
               from SSD object-detection models (e.g. Frigate MobileDet COCO) so
               the full network compiles 100% natively onto the Edge TPU.
-  compile     Compile an INT8 .tflite model to a cached Abrolhos .dgc binary.
+  compile     Compile an INT8 .tflite model to a cached Edge TPU .dgc binary.
   infer       Run single or benchmarked inference on a .tflite or .dgc model.
   serve       Start persistent stdin/stdout binary-frame inference worker
               (ideal for Frigate NVR custom detectors, ~3.3 ms/frame).
@@ -61,10 +63,27 @@ except ImportError:  # Non-POSIX hosts running unit tests
 DEFAULT_RUNTIME_DIR = pathlib.Path("/run/headless-tpu")
 DEFAULT_LIB_DIR = pathlib.Path("/usr/local/lib/headless-tpu")
 DEFAULT_VENDOR_DIR = pathlib.Path("/vendor/lib64")
+DEFAULT_VENDOR_FIRMWARE_DIR = pathlib.Path("/vendor/firmware")
+DEFAULT_SYSFS_ROOT = pathlib.Path("/sys")
+DEFAULT_DEV_ROOT = pathlib.Path("/dev")
 DEFAULT_SYSFS_TPU = pathlib.Path("/sys/devices/platform/1ce00000.abrolhos")
 DEFAULT_DEV_TPU = pathlib.Path("/dev/abrolhos")
+DEFAULT_DEVICE_CONF = pathlib.Path("/etc/headless-phone/device.conf")
+DEFAULT_BOOTCONFIG = pathlib.Path("/proc/bootconfig")
+DEFAULT_VENDOR_BUILD_PROP = pathlib.Path("/vendor/build.prop")
 DEFAULT_CHIP_TYPE = 5      # Abrolhos / Google Tensor G1
 DEFAULT_POWER_STATE = 6    # High DVFS state (~3.7 ms MobileDet COCO)
+
+VENDOR_TPU_RUNTIME_LIBS: tuple[str, ...] = (
+    "libedgetpu_tflite_compiler.so",
+    "libedgetpu_util.so",
+    "libedgetpu_client.google.so",
+    "libdarwinn_hal.so",
+    "libedgetpu_litert.so",
+    "libedgetpu_tachyon.google.so",
+)
+
+_BOOTCONFIG_LINE_RE = re.compile(r'^\s*([A-Za-z0-9_.-]+)\s*=\s*"?([^"\n]*)"?\s*$')
 
 BIONIC_FILES: tuple[tuple[str, str, int], ...] = (
     ("bin/linker64", "linker64", 0o755),
@@ -142,7 +161,7 @@ def _load_vendor_lp_module() -> Any:
 def _require_root(action: str) -> None:
     if hasattr(os, "geteuid") and os.geteuid() != 0:
         raise PermissionError(
-            f"'{action}' requires root privileges (for unshare -m / mount / /dev/abrolhos); "
+            f"'{action}' requires root privileges (for unshare -m / mount / Edge TPU device); "
             f"re-run with sudo"
         )
 
@@ -1467,6 +1486,444 @@ def decode_ssd_detections(
 
 
 # ---------------------------------------------------------------------------
+# Dynamic Edge TPU hardware, platform identity, thermal, and runtime discovery
+# ---------------------------------------------------------------------------
+
+
+def _read_small_text(path: pathlib.Path) -> str | None:
+    try:
+        val = path.read_text(encoding="utf-8", errors="replace").strip()
+        return val if val else None
+    except OSError:
+        return None
+
+
+def _read_small_int(path: pathlib.Path) -> int | None:
+    raw = _read_small_text(path)
+    if raw is None:
+        return None
+    try:
+        return int(raw.split()[0], 0)
+    except ValueError:
+        return None
+
+
+def _parse_uevent(path: pathlib.Path) -> dict[str, str]:
+    out: dict[str, str] = {}
+    text = _read_small_text(path)
+    if not text:
+        return out
+    for line in text.splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            out[k.strip()] = v.strip()
+    return out
+
+
+def parse_device_conf(path: pathlib.Path = DEFAULT_DEVICE_CONF) -> dict[str, str]:
+    """Parse KEY=VALUE pairs from /etc/headless-phone/device.conf."""
+    info: dict[str, str] = {}
+    text = _read_small_text(path)
+    if text:
+        for raw in text.splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            info[k.strip()] = v.strip().strip('"').strip("'")
+    if "DEVICE_CODENAME" not in info:
+        dev_name = _read_small_text(path.parent / "device")
+        if dev_name:
+            info["DEVICE_CODENAME"] = dev_name
+    return info
+
+
+def parse_bootconfig(path: pathlib.Path = DEFAULT_BOOTCONFIG) -> dict[str, str]:
+    """Parse key = \"value\" pairs from /proc/bootconfig."""
+    props: dict[str, str] = {}
+    text = _read_small_text(path)
+    if not text:
+        return props
+    for line in text.splitlines():
+        m = _BOOTCONFIG_LINE_RE.match(line)
+        if m:
+            props[m.group(1)] = m.group(2).strip()
+    return props
+
+
+def parse_build_prop(path: pathlib.Path = DEFAULT_VENDOR_BUILD_PROP) -> dict[str, str]:
+    """Parse key=value pairs from Android /vendor/build.prop."""
+    props: dict[str, str] = {}
+    text = _read_small_text(path)
+    if not text:
+        return props
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        props[k.strip()] = v.strip()
+    return props
+
+
+def _first_known(*values: str | None) -> str | None:
+    for val in values:
+        if val is not None:
+            s = val.strip()
+            if s and s.lower() != "unknown":
+                return s
+    return None
+
+
+def detect_device_identity(
+    *,
+    backend: str | None = None,
+    device_conf_path: pathlib.Path = DEFAULT_DEVICE_CONF,
+    bootconfig_path: pathlib.Path = DEFAULT_BOOTCONFIG,
+    vendor_prop_path: pathlib.Path = DEFAULT_VENDOR_BUILD_PROP,
+) -> dict[str, str | None]:
+    """Detect platform/device/SoC from device.conf, /proc/bootconfig, and /vendor/build.prop.
+
+    Falls back to GS101 (`gs101` / `raven`) ONLY when the Abrolhos backend is present.
+    """
+    dc = parse_device_conf(device_conf_path)
+    bc = parse_bootconfig(bootconfig_path)
+    vp = parse_build_prop(vendor_prop_path)
+
+    platform = _first_known(
+        dc.get("DEVICE_SOC"),
+        bc.get("androidboot.hardware.platform"),
+        vp.get("ro.board.platform"),
+    )
+    device = _first_known(
+        dc.get("DEVICE_CODENAME"),
+        bc.get("androidboot.hardware"),
+        bc.get("androidboot.product.vendor.device"),
+        vp.get("ro.product.vendor.device"),
+        vp.get("ro.product.device"),
+        vp.get("ro.hardware"),
+    )
+    soc = _first_known(
+        dc.get("DEVICE_SOC"),
+        vp.get("ro.board.platform"),
+        bc.get("androidboot.hardware.platform"),
+        platform,
+    )
+
+    if backend == "abrolhos":
+        platform = platform or "gs101"
+        device = device or "raven"
+        soc = soc or "gs101"
+
+    return {
+        "platform": platform,
+        "device": device,
+        "soc": soc,
+    }
+
+
+def _read_sysfs_driver_name(sysfs_dir: pathlib.Path | None) -> str | None:
+    if sysfs_dir is None:
+        return None
+    drv_link = sysfs_dir / "driver"
+    try:
+        if drv_link.is_symlink():
+            target = os.readlink(drv_link)
+            base = os.path.basename(target.rstrip("/\\"))
+            if base:
+                return base
+    except OSError:
+        pass
+    uevent = _parse_uevent(sysfs_dir / "uevent")
+    drv = uevent.get("DRIVER")
+    return drv if drv else None
+
+
+def _classify_tpu_backend(
+    *,
+    driver: str | None = None,
+    sysfs_path: pathlib.Path | None = None,
+    iface_name: str | None = None,
+    dev_path: pathlib.Path | None = None,
+) -> str:
+    tokens: list[str] = []
+    if driver:
+        tokens.append(driver.lower())
+    if sysfs_path is not None:
+        tokens.append(sysfs_path.name.lower())
+        uevent = _parse_uevent(sysfs_path / "uevent")
+        for key in ("DRIVER", "OF_COMPATIBLE_0", "OF_COMPATIBLE_1", "MODALIAS"):
+            if key in uevent:
+                tokens.append(uevent[key].lower())
+    if iface_name:
+        tokens.append(iface_name.lower())
+    if dev_path is not None:
+        tokens.append(dev_path.name.lower())
+
+    for tok in tokens:
+        if "buenos" in tok:
+            return "buenos"
+    for tok in tokens:
+        if "abrolhos" in tok:
+            return "abrolhos"
+    for tok in tokens:
+        if "janeiro" in tok:
+            return "janeiro"
+    for tok in tokens:
+        if "rio" in tok:
+            return "rio"
+    for tok in (iface_name or "", dev_path.name if dev_path is not None else ""):
+        if tok.lower() == "edgetpu-soc":
+            return "buenos"
+    return driver.lower() if driver else "none"
+
+
+def discover_tpu_device(
+    *,
+    sysfs_root: pathlib.Path = DEFAULT_SYSFS_ROOT,
+    dev_root: pathlib.Path = DEFAULT_DEV_ROOT,
+    sysfs_dir: pathlib.Path | None = None,
+    dev_path: pathlib.Path | None = None,
+) -> dict[str, Any]:
+    """Dynamically discover the Edge TPU backend, sysfs directory, and char device node.
+
+    Discovery order:
+      1. Explicit `sysfs_dir` / `dev_path` overrides (if passed by caller).
+      2. `/sys/class/edgetpu/*` (resolving `device` symlink and `/dev/<iface>`).
+      3. `/sys/devices/platform/*.buenos` + `/dev/edgetpu-soc` or `/dev/buenos`.
+      4. GS101 `/sys/devices/platform/1ce00000.abrolhos` (or `*.abrolhos`) + `/dev/abrolhos`.
+    """
+    if sysfs_dir is not None or dev_path is not None:
+        sysfs_present = bool(sysfs_dir is not None and sysfs_dir.is_dir())
+        dev_present = bool(dev_path is not None and dev_path.exists())
+        driver = _read_sysfs_driver_name(sysfs_dir) if sysfs_present else None
+        if sysfs_present or dev_present:
+            backend = _classify_tpu_backend(driver=driver, sysfs_path=sysfs_dir, dev_path=dev_path)
+            if backend == "none":
+                backend = "abrolhos"
+            driver = driver or backend
+        else:
+            backend = "none"
+            driver = None
+        return {
+            "backend": backend,
+            "driver": driver,
+            "sysfs_path": sysfs_dir if sysfs_present else None,
+            "class_path": None,
+            "devnode": dev_path,
+            "device_present": dev_present,
+        }
+
+    # 1. /sys/class/edgetpu/*
+    class_root = sysfs_root / "class" / "edgetpu"
+    if class_root.is_dir():
+        class_candidates: list[dict[str, Any]] = []
+        try:
+            entries = sorted(class_root.iterdir(), key=lambda p: p.name)
+        except OSError:
+            entries = []
+        for entry in entries:
+            if not (entry.is_dir() or entry.is_symlink()):
+                continue
+            iface_name = entry.name
+            uevent = _parse_uevent(entry / "uevent")
+            devname = uevent.get("DEVNAME") or iface_name
+            cand_dev = dev_root / devname
+            dev_link = entry / "device"
+            resolved_sysfs: pathlib.Path | None = None
+            try:
+                if dev_link.exists():
+                    resolved_sysfs = dev_link.resolve()
+                elif entry.is_dir():
+                    resolved_sysfs = entry.resolve()
+            except OSError:
+                resolved_sysfs = dev_link if dev_link.is_dir() else (entry if entry.is_dir() else None)
+            driver = _read_sysfs_driver_name(resolved_sysfs)
+            backend = _classify_tpu_backend(
+                driver=driver,
+                sysfs_path=resolved_sysfs,
+                iface_name=iface_name,
+                dev_path=cand_dev,
+            )
+            class_candidates.append(
+                {
+                    "backend": backend,
+                    "driver": driver or (backend if backend != "none" else None),
+                    "sysfs_path": resolved_sysfs,
+                    "class_path": entry,
+                    "devnode": cand_dev,
+                    "device_present": cand_dev.exists(),
+                }
+            )
+        if class_candidates:
+            for cand in class_candidates:
+                if cand["device_present"]:
+                    return cand
+            return class_candidates[0]
+
+    plat_root = sysfs_root / "devices" / "platform"
+
+    # 2. Tensor G5 Buenos: /sys/devices/platform/*.buenos + /dev/edgetpu-soc or /dev/buenos
+    buenos_plat: pathlib.Path | None = None
+    if plat_root.is_dir():
+        for cand in sorted(plat_root.glob("*.buenos"), key=lambda p: p.name):
+            if cand.is_dir():
+                buenos_plat = cand
+                break
+    edgetpu_soc_dev = dev_root / "edgetpu-soc"
+    buenos_dev = dev_root / "buenos"
+    if buenos_plat is not None or edgetpu_soc_dev.exists() or buenos_dev.exists():
+        if edgetpu_soc_dev.exists():
+            chosen_dev = edgetpu_soc_dev
+        elif buenos_dev.exists():
+            chosen_dev = buenos_dev
+        else:
+            chosen_dev = edgetpu_soc_dev
+        driver = _read_sysfs_driver_name(buenos_plat) or "buenos"
+        return {
+            "backend": "buenos",
+            "driver": driver,
+            "sysfs_path": buenos_plat,
+            "class_path": None,
+            "devnode": chosen_dev,
+            "device_present": chosen_dev.exists(),
+        }
+
+    # 3. GS101 Abrolhos: /sys/devices/platform/1ce00000.abrolhos (or *.abrolhos) + /dev/abrolhos
+    abrolhos_plat: pathlib.Path | None = None
+    default_abrolhos = plat_root / "1ce00000.abrolhos"
+    if default_abrolhos.is_dir():
+        abrolhos_plat = default_abrolhos
+    elif plat_root.is_dir():
+        for cand in sorted(plat_root.glob("*.abrolhos"), key=lambda p: p.name):
+            if cand.is_dir():
+                abrolhos_plat = cand
+                break
+    abrolhos_dev = dev_root / "abrolhos"
+    if abrolhos_plat is not None or abrolhos_dev.exists():
+        driver = _read_sysfs_driver_name(abrolhos_plat) or "abrolhos"
+        return {
+            "backend": "abrolhos",
+            "driver": driver,
+            "sysfs_path": abrolhos_plat,
+            "class_path": None,
+            "devnode": abrolhos_dev,
+            "device_present": abrolhos_dev.exists(),
+        }
+
+    # 4. No Edge TPU hardware detected
+    return {
+        "backend": "none",
+        "driver": None,
+        "sysfs_path": None,
+        "class_path": None,
+        "devnode": None,
+        "device_present": False,
+    }
+
+
+def discover_tpu_firmware(
+    backend: str,
+    *,
+    firmware_root: pathlib.Path = DEFAULT_VENDOR_FIRMWARE_DIR,
+) -> pathlib.Path | None:
+    """Locate the vendor Edge TPU firmware image for the detected backend."""
+    if backend == "none" or not backend:
+        return None
+    candidates = [
+        firmware_root / "google" / f"edgetpu-{backend}.fw",
+        firmware_root / f"edgetpu-{backend}.fw",
+    ]
+    for path in candidates:
+        if path.is_file():
+            return path
+    return None
+
+
+def find_tpu_thermal_zone(
+    *,
+    sysfs_root: pathlib.Path = DEFAULT_SYSFS_ROOT,
+    zone_types: tuple[str, ...] = ("TPU",),
+) -> dict[str, Any] | None:
+    """Find the kernel thermal zone matching Edge TPU (type == 'TPU')."""
+    thermal_root = sysfs_root / "class" / "thermal"
+    if not thermal_root.is_dir():
+        return None
+    targets = tuple(z.lower() for z in zone_types)
+    try:
+        zones = sorted(thermal_root.glob("thermal_zone*"), key=lambda p: p.name)
+    except OSError:
+        return None
+    for zdir in zones:
+        ztype = _read_small_text(zdir / "type")
+        if not ztype or ztype.lower() not in targets:
+            continue
+        temp_mc = _read_small_int(zdir / "temp")
+        temp_c = round(temp_mc / 1000.0, 1) if temp_mc is not None else None
+        return {
+            "zone": zdir.name,
+            "type": ztype,
+            "path": str(zdir),
+            "temp_mc": temp_mc,
+            "temp_c": temp_c,
+        }
+    return None
+
+
+def discover_vendor_tpu_runtimes(
+    vendor_dir: pathlib.Path = DEFAULT_VENDOR_DIR,
+) -> dict[str, str]:
+    """Return available Google Tensor Edge TPU runtime libraries under `/vendor/lib64`."""
+    found: dict[str, str] = {}
+    for lib_name in VENDOR_TPU_RUNTIME_LIBS:
+        path = vendor_dir / lib_name
+        if path.is_file():
+            found[lib_name] = str(path)
+    return found
+
+
+def build_worker_env(
+    base_env: dict[str, str] | None = None,
+    *,
+    tpu_info: dict[str, Any] | None = None,
+    identity: dict[str, str | None] | None = None,
+    verbose: bool = False,
+    chip_type: int | None = None,
+    sysfs_root: pathlib.Path = DEFAULT_SYSFS_ROOT,
+    dev_root: pathlib.Path = DEFAULT_DEV_ROOT,
+    device_conf_path: pathlib.Path = DEFAULT_DEVICE_CONF,
+    bootconfig_path: pathlib.Path = DEFAULT_BOOTCONFIG,
+    vendor_prop_path: pathlib.Path = DEFAULT_VENDOR_BUILD_PROP,
+) -> dict[str, str]:
+    """Build environment variables for the Bionic Edge TPU worker subprocess."""
+    env = dict(os.environ if base_env is None else base_env)
+    info = tpu_info if tpu_info is not None else discover_tpu_device(sysfs_root=sysfs_root, dev_root=dev_root)
+    ident = (
+        identity
+        if identity is not None
+        else detect_device_identity(
+            backend=info.get("backend"),
+            device_conf_path=device_conf_path,
+            bootconfig_path=bootconfig_path,
+            vendor_prop_path=vendor_prop_path,
+        )
+    )
+
+    if ident.get("platform") and not env.get("HEADLESS_TPU_PLATFORM"):
+        env["HEADLESS_TPU_PLATFORM"] = str(ident["platform"])
+    if ident.get("device") and not env.get("HEADLESS_TPU_DEVICE"):
+        env["HEADLESS_TPU_DEVICE"] = str(ident["device"])
+    devnode = info.get("devnode")
+    if devnode and not env.get("HEADLESS_TPU_DEVNODE"):
+        env["HEADLESS_TPU_DEVNODE"] = str(devnode)
+    if chip_type is not None:
+        env["HEADLESS_TPU_CHIP_TYPE"] = str(chip_type)
+    if verbose:
+        env["HEADLESS_TPU_VERBOSE"] = "1"
+    return env
+
+
+# ---------------------------------------------------------------------------
 # Namespaced bionic worker execution
 # ---------------------------------------------------------------------------
 
@@ -1486,51 +1943,174 @@ def build_worker_command(
     client_shim = shim_dir / "libedgetpu_client.google.so"
     metrics_shim = shim_dir / "libmetrics_logger.so"
 
-    for needed in (linker, worker_bin, client_shim, metrics_shim):
+    for needed in (linker, worker_bin, client_shim):
         if not needed.is_file():
             raise RuntimeError(
                 f"missing TPU runtime file {needed} "
                 f"(run 'sudo tpu-ctl setup' or 'tools/tpu/build.sh' first)"
             )
 
+    vendor_exists = vendor_dir.is_dir()
+    vendor_client = vendor_dir / "libedgetpu_client.google.so"
+    vendor_metrics = vendor_dir / "libmetrics_logger.so"
+
+    mount_cmds: list[str] = []
+    if not vendor_exists or vendor_client.exists():
+        mount_cmds.append(
+            f"if [ -e {shlex.quote(vendor_client.as_posix())} ]; then "
+            f"mount --bind {shlex.quote(client_shim.as_posix())} {shlex.quote(vendor_client.as_posix())}; fi"
+        )
+
+    if vendor_exists:
+        if vendor_metrics.exists():
+            if not metrics_shim.is_file():
+                raise RuntimeError(
+                    f"missing TPU runtime file {metrics_shim} "
+                    f"(run 'sudo tpu-ctl setup' or 'tools/tpu/build.sh' first)"
+                )
+            mount_cmds.append(
+                f"if [ -e {shlex.quote(vendor_metrics.as_posix())} ]; then "
+                f"mount --bind {shlex.quote(metrics_shim.as_posix())} {shlex.quote(vendor_metrics.as_posix())}; fi"
+            )
+    elif metrics_shim.is_file():
+        mount_cmds.append(
+            f"if [ -e {shlex.quote(vendor_metrics.as_posix())} ]; then "
+            f"mount --bind {shlex.quote(metrics_shim.as_posix())} {shlex.quote(vendor_metrics.as_posix())}; fi"
+        )
+
     ld_path = f"{shim_dir.as_posix()}:{bionic_lib.as_posix()}:{vendor_dir.as_posix()}"
     quoted_worker = " ".join(shlex.quote(a) for a in [linker.as_posix(), worker_bin.as_posix(), *worker_args])
-    script = (
-        f"set -eu; "
-        f"mount --bind {shlex.quote(client_shim.as_posix())} {shlex.quote((vendor_dir / 'libedgetpu_client.google.so').as_posix())}; "
-        f"mount --bind {shlex.quote(metrics_shim.as_posix())} {shlex.quote((vendor_dir / 'libmetrics_logger.so').as_posix())}; "
-        f"export LD_LIBRARY_PATH={shlex.quote(ld_path)}; "
-        f"exec {quoted_worker}"
-    )
+    parts = ["set -eu", *mount_cmds, f"export LD_LIBRARY_PATH={shlex.quote(ld_path)}", f"exec {quoted_worker}"]
+    script = "; ".join(parts)
     return ["unshare", "-m", "sh", "-c", script]
 
 
 def read_tpu_status(
     runtime_dir: pathlib.Path = DEFAULT_RUNTIME_DIR,
     lib_dir: pathlib.Path = DEFAULT_LIB_DIR,
-    sysfs_dir: pathlib.Path = DEFAULT_SYSFS_TPU,
-    dev_path: pathlib.Path = DEFAULT_DEV_TPU,
+    sysfs_dir: pathlib.Path | None = None,
+    dev_path: pathlib.Path | None = None,
+    *,
+    sysfs_root: pathlib.Path = DEFAULT_SYSFS_ROOT,
+    dev_root: pathlib.Path = DEFAULT_DEV_ROOT,
+    vendor_dir: pathlib.Path = DEFAULT_VENDOR_DIR,
+    firmware_root: pathlib.Path = DEFAULT_VENDOR_FIRMWARE_DIR,
+    device_conf_path: pathlib.Path = DEFAULT_DEVICE_CONF,
+    bootconfig_path: pathlib.Path = DEFAULT_BOOTCONFIG,
+    vendor_prop_path: pathlib.Path = DEFAULT_VENDOR_BUILD_PROP,
 ) -> dict[str, Any]:
-    def _read_txt(name: str) -> str | None:
-        p = sysfs_dir / name
-        try:
-            return p.read_text(encoding="utf-8", errors="replace").strip()
-        except OSError:
-            return None
+    disc = discover_tpu_device(
+        sysfs_root=sysfs_root,
+        dev_root=dev_root,
+        sysfs_dir=sysfs_dir,
+        dev_path=dev_path,
+    )
+    resolved_sysfs: pathlib.Path | None = disc["sysfs_path"]
+    resolved_dev: pathlib.Path | None = disc["devnode"]
+    class_path: pathlib.Path | None = disc["class_path"]
+    backend: str = disc["backend"]
 
+    identity = detect_device_identity(
+        backend=backend,
+        device_conf_path=device_conf_path,
+        bootconfig_path=bootconfig_path,
+        vendor_prop_path=vendor_prop_path,
+    )
+    fw_path = discover_tpu_firmware(backend, firmware_root=firmware_root)
+    thermal = find_tpu_thermal_zone(sysfs_root=sysfs_root)
+    vendor_runtimes = discover_vendor_tpu_runtimes(vendor_dir=vendor_dir)
+
+    def _read_txt(name: str) -> str | None:
+        if resolved_sysfs is None:
+            return None
+        return _read_small_text(resolved_sysfs / name)
+
+    def _read_int(name: str) -> int | None:
+        if resolved_sysfs is None:
+            return None
+        return _read_small_int(resolved_sysfs / name)
+
+    dev_str = str(resolved_dev) if resolved_dev is not None else None
     return {
-        "device_present": dev_path.exists(),
-        "device": str(dev_path),
+        "backend": backend,
+        "driver": disc["driver"],
+        "device_present": bool(disc["device_present"]),
+        "device": dev_str,
+        "devnode": dev_str,
+        "sysfs_path": str(resolved_sysfs) if resolved_sysfs is not None else None,
+        "class_path": str(class_path) if class_path is not None else None,
+        "platform": identity["platform"],
+        "device_codename": identity["device"],
+        "soc": identity["soc"],
         "runtime_ready": is_runtime_ready(runtime_dir),
         "runtime_dir": str(runtime_dir),
         "worker_present": (lib_dir / "headless-tpu-worker").is_file(),
         "lib_dir": str(lib_dir),
+        "firmware_path": str(fw_path) if fw_path is not None else None,
         "firmware_type": _read_txt("firmware_type"),
         "firmware_version": _read_txt("firmware_version"),
+        "tpu_utilization": _read_int("tpu_utilization"),
+        "device_utilization": _read_int("device_utilization"),
         "inference_count": _read_txt("inference_count"),
         "tpu_active_cycle_count": _read_txt("tpu_active_cycle_count"),
         "firmware_crash_count": _read_txt("firmware_crash_count"),
+        "watchdog_timeout_count": _read_txt("watchdog_timeout_count"),
+        "thermal_zone": thermal,
+        "vendor_runtimes": vendor_runtimes,
+        "vendor_metrics_logger_present": (vendor_dir / "libmetrics_logger.so").is_file(),
     }
+
+
+def format_tpu_status_human(st: dict[str, Any]) -> str:
+    """Format Edge TPU status/info dictionary for human-readable terminal display."""
+    backend = st.get("backend") or "none"
+    ready = bool(st.get("device_present") and st.get("worker_present"))
+    lines = [f"Google Tensor Edge TPU ({backend}): {'READY' if ready else 'NOT READY'}"]
+    if st.get("driver"):
+        lines.append(f"  Driver:          {st['driver']}")
+    if st.get("platform") or st.get("device_codename") or st.get("soc"):
+        lines.append(
+            f"  Platform/Device: platform={st.get('platform') or 'unknown'} "
+            f"device={st.get('device_codename') or 'unknown'} soc={st.get('soc') or 'unknown'}"
+        )
+    dev_label = st.get("devnode") or "none"
+    lines.append(f"  Device node:     {dev_label} ({'present' if st.get('device_present') else 'missing'})")
+    if st.get("sysfs_path"):
+        lines.append(f"  Sysfs path:      {st['sysfs_path']}")
+    if st.get("class_path"):
+        lines.append(f"  Class path:      {st['class_path']}")
+    if st.get("firmware_path") or st.get("firmware_version") or st.get("firmware_type"):
+        fw_parts = []
+        if st.get("firmware_type"):
+            fw_parts.append(f"type={st['firmware_type']}")
+        if st.get("firmware_version"):
+            fw_parts.append(f"ver={st['firmware_version']}")
+        if st.get("firmware_path"):
+            fw_parts.append(f"file={st['firmware_path']}")
+        lines.append(f"  Firmware:        {', '.join(fw_parts)}")
+    util = st.get("tpu_utilization") if st.get("tpu_utilization") is not None else st.get("device_utilization")
+    if util is not None or st.get("tpu_active_cycle_count") is not None:
+        u_parts = []
+        if util is not None:
+            u_parts.append(f"util={util}%")
+        if st.get("tpu_active_cycle_count") is not None:
+            u_parts.append(f"active_cycles={st['tpu_active_cycle_count']}")
+        if st.get("firmware_crash_count") is not None:
+            u_parts.append(f"crashes={st['firmware_crash_count']}")
+        if st.get("watchdog_timeout_count") is not None:
+            u_parts.append(f"wdog_timeouts={st['watchdog_timeout_count']}")
+        lines.append(f"  Telemetry:       {', '.join(u_parts)}")
+    tz = st.get("thermal_zone")
+    if isinstance(tz, dict):
+        temp_str = f"{tz['temp_c']} C" if tz.get("temp_c") is not None else "n/a"
+        lines.append(f"  Thermal zone:    {tz.get('type', 'TPU')} ({tz.get('zone')}) = {temp_str}")
+    runtimes = st.get("vendor_runtimes") or {}
+    lines.append(
+        f"  Vendor runtimes: {', '.join(sorted(runtimes)) if runtimes else 'none found in /vendor/lib64'}"
+    )
+    lines.append(f"  Worker binary:   {'present' if st.get('worker_present') else 'missing'}")
+    lines.append(f"  Bionic runtime:  {'ready' if st.get('runtime_ready') else 'not staged (auto-stages on run)'}")
+    return "\n".join(lines)
 
 
 def _prepare_rgb_input(
@@ -1584,7 +2164,7 @@ def _prepare_rgb_input(
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="tpu-ctl",
-        description="Google Tensor Edge TPU (Abrolhos / GS101) runtime, compiler, and inference CLI."
+        description="Google Tensor Edge TPU (GS101 Abrolhos / Tensor G5 Buenos) runtime, compiler, and inference CLI."
     )
     parser.add_argument(
         "--runtime-dir",
@@ -1598,6 +2178,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=DEFAULT_LIB_DIR,
         help=f"Installed headless-tpu worker/shims directory (default: {DEFAULT_LIB_DIR}).",
     )
+    parser.add_argument("--json", action="store_true", default=False, help="Emit JSON output (for status/info).")
+    parser.add_argument("--human", action="store_true", default=False, help="Emit human-readable output (for status/info).")
     parser.add_argument("-v", "--verbose", action="store_true", help="Enable verbose vendor TPU logs on stderr.")
 
     sub = parser.add_subparsers(dest="command", required=True)
@@ -1606,7 +2188,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_setup.add_argument("--force", action="store_true", help="Re-extract even if runtime files already exist.")
 
     sub.add_parser("teardown", help="Remove ephemeral /run/headless-tpu runtime and cache.")
-    sub.add_parser("status", help="Show Edge TPU device, firmware, counters, and runtime status as JSON.")
+
+    p_status = sub.add_parser("status", help="Show Edge TPU backend, device, firmware, thermal, runtimes, and counters.")
+    p_status.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Emit JSON output (default).")
+    p_status.add_argument("--human", action="store_true", default=argparse.SUPPRESS, help="Emit human-readable output.")
+
+    p_info = sub.add_parser("info", help="Show Edge TPU backend, sysfs, firmware, thermal, and vendor runtimes.")
+    p_info.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Emit JSON output.")
+    p_info.add_argument("--human", action="store_true", default=argparse.SUPPRESS, help="Emit human-readable output (default).")
 
     p_insp = sub.add_parser("inspect", help="Inspect TFLite v3 I/O tensors, quantization, and custom ops as JSON.")
     p_insp.add_argument("input_model", type=pathlib.Path, help="Input .tflite file.")
@@ -1617,11 +2206,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_strip.add_argument("output_model", type=pathlib.Path, help="Output TPU-ready .tflite file.")
     p_strip.add_argument("--meta", type=pathlib.Path, default=None, help="Output SSD metadata JSON path.")
 
-    p_comp = sub.add_parser("compile", help="Compile an INT8 .tflite model to an Abrolhos .dgc executable.")
+    p_comp = sub.add_parser("compile", help="Compile an INT8 .tflite model to an Edge TPU .dgc executable.")
     p_comp.add_argument("input_model", type=pathlib.Path, help="Input .tflite file.")
     p_comp.add_argument("output_dgc", type=pathlib.Path, help="Output .dgc binary path.")
     p_comp.add_argument("--token", default="headless_model", help="Compiler cache token.")
-    p_comp.add_argument("--chip-type", type=int, default=DEFAULT_CHIP_TYPE, help=f"DarwiNN chip_type (default: {DEFAULT_CHIP_TYPE}).")
+    p_comp.add_argument("--chip-type", type=int, default=None, help=f"DarwiNN chip_type override (default: env HEADLESS_TPU_CHIP_TYPE or {DEFAULT_CHIP_TYPE}).")
 
     p_inf = sub.add_parser("infer", help="Run inference or benchmark on a .tflite or .dgc model.")
     p_inf.add_argument("model", type=pathlib.Path, help="Input .tflite or precompiled .dgc model.")
@@ -1630,12 +2219,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_inf.add_argument("--power-state", type=int, default=DEFAULT_POWER_STATE, help=f"TPU DVFS power state 0..7 (default: {DEFAULT_POWER_STATE}).")
     p_inf.add_argument("--iters", type=int, default=1, help="Timed inference iterations (default: 1).")
     p_inf.add_argument("--warmup", type=int, default=0, help="Untimed warmup iterations (default: 0).")
-    p_inf.add_argument("--chip-type", type=int, default=DEFAULT_CHIP_TYPE, help=f"DarwiNN chip_type (default: {DEFAULT_CHIP_TYPE}).")
+    p_inf.add_argument("--chip-type", type=int, default=None, help=f"DarwiNN chip_type override (default: env HEADLESS_TPU_CHIP_TYPE or {DEFAULT_CHIP_TYPE}).")
 
     p_srv = sub.add_parser("serve", help="Run persistent stdin/stdout binary-frame TPU worker (for Frigate).")
     p_srv.add_argument("model", type=pathlib.Path, help="Input .tflite or precompiled .dgc model.")
     p_srv.add_argument("--power-state", type=int, default=DEFAULT_POWER_STATE, help=f"TPU DVFS power state 0..7 (default: {DEFAULT_POWER_STATE}).")
-    p_srv.add_argument("--chip-type", type=int, default=DEFAULT_CHIP_TYPE, help=f"DarwiNN chip_type (default: {DEFAULT_CHIP_TYPE}).")
+    p_srv.add_argument("--chip-type", type=int, default=None, help=f"DarwiNN chip_type override (default: env HEADLESS_TPU_CHIP_TYPE or {DEFAULT_CHIP_TYPE}).")
 
     p_det = sub.add_parser("detect-ssd", help="Run end-to-end SSD object detection + CPU box decode & NMS.")
     p_det.add_argument("model", type=pathlib.Path, help="Stripped SSD .tflite or precompiled .dgc model.")
@@ -1646,7 +2235,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_det.add_argument("--iou", type=float, default=0.5, help="NMS IoU threshold (default: 0.5).")
     p_det.add_argument("--max-detections", type=int, default=20, help="Maximum detections to return (default: 20).")
     p_det.add_argument("--power-state", type=int, default=DEFAULT_POWER_STATE, help=f"TPU DVFS power state 0..7 (default: {DEFAULT_POWER_STATE}).")
-    p_det.add_argument("--chip-type", type=int, default=DEFAULT_CHIP_TYPE, help=f"DarwiNN chip_type (default: {DEFAULT_CHIP_TYPE}).")
+    p_det.add_argument("--chip-type", type=int, default=None, help=f"DarwiNN chip_type override (default: env HEADLESS_TPU_CHIP_TYPE or {DEFAULT_CHIP_TYPE}).")
 
     return parser
 
@@ -1654,13 +2243,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
-    env = os.environ.copy()
-    if args.verbose:
-        env["HEADLESS_TPU_VERBOSE"] = "1"
 
     try:
-        if args.command == "status":
-            print(json.dumps(read_tpu_status(args.runtime_dir, args.lib_dir), indent=2))
+        if args.command in ("status", "info"):
+            st = read_tpu_status(args.runtime_dir, args.lib_dir)
+            emit_human = bool(args.human) or (args.command == "info" and not bool(args.json))
+            if emit_human and not bool(args.json):
+                print(format_tpu_status_human(st))
+            else:
+                print(json.dumps(st, indent=2))
             return 0
 
         if args.command == "setup":
@@ -1712,6 +2303,8 @@ def main(argv: list[str] | None = None) -> int:
         setup_runtime(args.runtime_dir)
         cache_dir = args.runtime_dir / "cache"
         cache_dir.mkdir(parents=True, exist_ok=True)
+        chip_type_override = getattr(args, "chip_type", None)
+        env = build_worker_env(verbose=args.verbose, chip_type=chip_type_override)
 
         if args.command == "compile":
             args.output_dgc.parent.mkdir(parents=True, exist_ok=True)
@@ -1723,9 +2316,9 @@ def main(argv: list[str] | None = None) -> int:
                 str(cache_dir),
                 "--token",
                 args.token,
-                "--chip-type",
-                str(args.chip_type),
             ]
+            if chip_type_override is not None:
+                w_args.extend(["--chip-type", str(chip_type_override)])
             cmd = build_worker_command(w_args, runtime_dir=args.runtime_dir, lib_dir=args.lib_dir)
             return subprocess.run(cmd, env=env, check=False).returncode
 
@@ -1741,9 +2334,9 @@ def main(argv: list[str] | None = None) -> int:
                 str(args.iters),
                 "--warmup",
                 str(args.warmup),
-                "--chip-type",
-                str(args.chip_type),
             ]
+            if chip_type_override is not None:
+                w_args.extend(["--chip-type", str(chip_type_override)])
             if args.input is not None:
                 w_args.extend(["--input", str(args.input)])
             if args.output_prefix is not None:
@@ -1760,9 +2353,9 @@ def main(argv: list[str] | None = None) -> int:
                 str(cache_dir),
                 "--power-state",
                 str(args.power_state),
-                "--chip-type",
-                str(args.chip_type),
             ]
+            if chip_type_override is not None:
+                w_args.extend(["--chip-type", str(chip_type_override)])
             cmd = build_worker_command(w_args, runtime_dir=args.runtime_dir, lib_dir=args.lib_dir)
             os.execvpe(cmd[0], cmd, env)
 
@@ -1791,9 +2384,9 @@ def main(argv: list[str] | None = None) -> int:
                     str(args.power_state),
                     "--iters",
                     "1",
-                    "--chip-type",
-                    str(args.chip_type),
                 ]
+                if chip_type_override is not None:
+                    w_args.extend(["--chip-type", str(chip_type_override)])
                 cmd = build_worker_command(w_args, runtime_dir=args.runtime_dir, lib_dir=args.lib_dir)
                 res = subprocess.run(cmd, env=env, capture_output=True, text=True, check=False)
                 if res.returncode != 0:

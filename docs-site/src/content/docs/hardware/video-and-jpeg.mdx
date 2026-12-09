@@ -135,3 +135,16 @@ Top-level option: `--device <PATH>` (default `/dev/video12`). Supported `--pix-f
 | `encode` | `<input>` *(positional)*, `-o/--output <PATH>` *(required)*, `--pix-fmt rgb24`, `--width 0` *(auto for `.ppm`)*, `--height 0`, `-q/--quality 90` (`1..100`) |
 | `decode` | `<input>` *(positional)*, `-o/--output <PATH>` *(required)*, `--pix-fmt rgb24` *(auto `rgb24` if output ends in `.ppm`)* |
 | `benchmark` | `--width 1280`, `--height 720`, `--pix-fmt nv12`, `-q/--quality 90`, `--iters 10`, `--json` |
+
+---
+
+## Pixel 10 Pro Fold (`rango` / Tensor G5 WAVE VPU & BigOcean)
+
+Tensor G5 (`lga`) replaces Samsung Exynos MFC/SMFC V4L2 M2M nodes with custom ioctl character drivers:
+
+- **Chips&Media WAVE VPU (`/dev/vpu`, `/sys/class/vpu_codec`):** `vpu.ko` + `samsung_dma_heap` is verified live on `rango`, loading its 588 KB Trusty-protected firmware from read-only `/vendor`.
+- **Google BigOcean AV1 (`/sys/class/video_codec`) & Chips&Media JPU (`/sys/class/jpu_codec`):** Detected automatically by `hw-status`, `mfc-encode --info`, `mfc-decode --info`, and `hw-jpeg info`.
+
+<Aside type="note" title="Custom /dev/vpu ioctl vs. V4L2 M2M">
+  Because Tensor G5's WAVE VPU uses a custom `/dev/vpu` ioctl interface rather than standard Linux V4L2 M2M, `mfc-encode`, `mfc-decode`, and `hw-jpeg` inspect and report the Tensor G5 codec nodes cleanly via `--info` / `info` and emit clear diagnostics when invoked for V4L2 M2M encode/decode. Hardware video/JPEG transcoding commands on this page apply to GS101 Exynos MFC/SMFC (and standard V4L2 M2M devices).
+</Aside>

@@ -1,16 +1,21 @@
 #!/usr/bin/env python3
-"""Pixel 6 / 6 Pro (GS101) ST VL53L3 Laser Time-of-Flight (LDAF) ranging CLI.
+"""Laser Time-of-Flight (LDAF) CLI for Pixel 6-10 (`stmvl53l1` & `lwis-tof`).
 
-Drives the rear STMicroelectronics VL53L3 multi-object Time-of-Flight laser
-rangefinder directly via the kernel `stmvl53l1` misc ioctl interface
-(`/dev/ispolin_ranging1`) and Linux input `EV_ABS` event stream
-(`STM VL53L1 proximity sensor`).
+Supports automatic hardware backend detection:
+  - `stmvl53l1` (Pixel 6 / 6 Pro GS101 ST VL53L1/VL53L3): drives the rear
+    multi-object Time-of-Flight laser rangefinder directly via the kernel
+    `stmvl53l1` misc ioctl interface (`/dev/ispolin_ranging1`) and Linux input
+    `EV_ABS` event stream (`STM VL53L1 proximity sensor`).
+  - `lwis-tof` (Pixel 10 Pro Fold `rango` / Tensor G5 LWIS SPI ToF): detects
+    `/dev/lwis-tof-*` (e.g. `/dev/lwis-tof-tarasque`) and `/sys/module/lwis`.
+    Direct userspace ranging is not supported because the sensor is driven by
+    the Dublin camera HAL rather than the `stmvl53l1` char ioctl interface.
 
 Subcommands:
-  info     Show ToF I2C binding, misc device, and input event device status.
-  bind     Load `stmvl53l1` and bind `1-0029` if unbound after boot.
-  read     Take N laser distance measurements and print a summary (or JSON).
-  stream   Continuously stream real-time millimeter ranging frames.
+  status / info  Show detected ToF backend, device, driver, and readiness status.
+  bind           Load `stmvl53l1` and bind `1-0029` if unbound after boot (GS101).
+  read           Take N laser distance measurements (`stmvl53l1` only).
+  stream         Continuously stream real-time millimeter frames (`stmvl53l1` only).
 
 License: AGPL-3.0-only
 """
@@ -35,10 +40,16 @@ try:
 except ImportError:  # Non-POSIX hosts running unit tests
     fcntl = None  # type: ignore[assignment]
 
+DEFAULT_DEV_DIR = pathlib.Path("/dev")
+DEFAULT_DEV_INPUT = pathlib.Path("/dev/input")
 DEFAULT_RANGING_DEV = pathlib.Path("/dev/ispolin_ranging1")
 DEFAULT_I2C_DEV = "1-0029"
+DEFAULT_I2C_DEVICES_DIR = pathlib.Path("/sys/bus/i2c/devices")
 DEFAULT_INPUT_SYSFS = pathlib.Path("/sys/class/input")
 DEFAULT_I2C_DRIVER_DIR = pathlib.Path("/sys/bus/i2c/drivers/stmvl53l1")
+DEFAULT_LWIS_SYSFS = pathlib.Path("/sys/module/lwis")
+LWIS_TOF_PREFIX = "lwis-tof-"
+BACKEND_CHOICES: tuple[str, ...] = ("auto", "stmvl53l1", "lwis-tof")
 
 # stmvl53l1_if.h ioctls (_IO('p', nr))
 VL53L1_IOCTL_START = 0x7001
@@ -162,35 +173,188 @@ def decode_multiobject_frame(abs_values: dict[int, int]) -> dict[str, Any]:
     }
 
 
-def find_tof_input_device(input_sysfs: pathlib.Path = DEFAULT_INPUT_SYSFS) -> pathlib.Path | None:
+def find_tof_input_device(
+    input_sysfs: pathlib.Path | None = None,
+    dev_input: pathlib.Path | None = None,
+) -> pathlib.Path | None:
     """Locate the /dev/input/eventN device belonging to the VL53L1/VL53L3 driver."""
-    if not input_sysfs.is_dir():
+    sysfs_dir = DEFAULT_INPUT_SYSFS if input_sysfs is None else input_sysfs
+    dev_dir = DEFAULT_DEV_INPUT if dev_input is None else dev_input
+    if not sysfs_dir.is_dir():
         return None
-    for entry in sorted(input_sysfs.glob("event*")):
+    for entry in sorted(sysfs_dir.glob("event*")):
         name_file = entry / "device" / "name"
         try:
             name = name_file.read_text(encoding="utf-8", errors="replace").strip()
         except OSError:
             continue
         if "VL53L1" in name.upper() or "VL53L3" in name.upper():
-            dev = pathlib.Path("/dev/input") / entry.name
+            dev = dev_dir / entry.name
             if dev.exists():
                 return dev
     return None
 
 
+def is_lwis_loaded(lwis_sysfs: pathlib.Path | None = None) -> bool:
+    """Return True if the Google LWIS driver sysfs directory (/sys/module/lwis) is present."""
+    sysfs = DEFAULT_LWIS_SYSFS if lwis_sysfs is None else lwis_sysfs
+    return sysfs.is_dir()
+
+
+def discover_lwis_tof_devices(dev_dir: pathlib.Path | None = None) -> list[pathlib.Path]:
+    """Return discovered /dev/lwis-tof-* device nodes in sorted order."""
+    root = DEFAULT_DEV_DIR if dev_dir is None else dev_dir
+    if not root.is_dir():
+        return []
+    return sorted(
+        (p for p in root.glob(f"{LWIS_TOF_PREFIX}*") if not p.is_dir()),
+        key=lambda p: p.name,
+    )
+
+
+def lwis_tof_sensor_name(device: pathlib.Path | str | None) -> str | None:
+    """Derive the DT sensor node-name from a LWIS ToF devnode (e.g. /dev/lwis-tof-tarasque -> tof-tarasque)."""
+    if device is None:
+        return None
+    name = pathlib.Path(device).name
+    if not name:
+        return None
+    if name.startswith("lwis-"):
+        return name[len("lwis-") :]
+    return name
+
+
+def _is_lwis_tof_path(path: pathlib.Path | str | None) -> bool:
+    if path is None:
+        return False
+    return pathlib.Path(path).name.startswith(LWIS_TOF_PREFIX)
+
+
+def _read_driver_name(i2c_path: pathlib.Path) -> str | None:
+    driver_link = i2c_path / "driver"
+    try:
+        if not driver_link.is_symlink():
+            return None
+        if driver_link.exists():
+            name = driver_link.resolve().name
+            if name:
+                return name
+        target = os.readlink(driver_link)
+        return pathlib.PurePosixPath(target.replace("\\", "/")).name or None
+    except OSError:
+        return None
+
+
+def _is_stmvl53l1_i2c_device(
+    i2c_path: pathlib.Path,
+    *,
+    allow_unnamed: bool = True,
+) -> bool:
+    if not i2c_path.exists():
+        return False
+    if _read_driver_name(i2c_path) == "stmvl53l1":
+        return True
+    name_path = i2c_path / "name"
+    if name_path.is_file():
+        try:
+            name = name_path.read_text(encoding="utf-8", errors="replace").strip().lower()
+        except OSError:
+            name = ""
+        if name:
+            return any(tok in name for tok in ("vl53l1", "vl53l3", "stmvl53"))
+    return allow_unnamed
+
+
+def detect_tof_backend(
+    *,
+    device_override: pathlib.Path | str | None = None,
+    ranging_dev: pathlib.Path | None = None,
+    i2c_dev: str = DEFAULT_I2C_DEV,
+    i2c_devices_dir: pathlib.Path | None = None,
+    i2c_driver_dir: pathlib.Path | None = None,
+    input_sysfs: pathlib.Path | None = None,
+    dev_input: pathlib.Path | None = None,
+    dev_dir: pathlib.Path | None = None,
+) -> str:
+    """Auto-detect active ToF backend: 'stmvl53l1', 'lwis-tof', or 'none'."""
+    if device_override is not None and str(device_override) != "":
+        override_path = pathlib.Path(device_override)
+        if _is_lwis_tof_path(override_path):
+            return "lwis-tof"
+        if override_path.exists():
+            return "stmvl53l1"
+
+    rdev = DEFAULT_RANGING_DEV if ranging_dev is None else ranging_dev
+    if rdev.exists():
+        return "stmvl53l1"
+
+    ddir = DEFAULT_I2C_DRIVER_DIR if i2c_driver_dir is None else i2c_driver_dir
+    if ddir.exists():
+        return "stmvl53l1"
+
+    if find_tof_input_device(input_sysfs, dev_input) is not None:
+        return "stmvl53l1"
+
+    lwis_devs = discover_lwis_tof_devices(dev_dir)
+
+    idev_dir = DEFAULT_I2C_DEVICES_DIR if i2c_devices_dir is None else i2c_devices_dir
+    i2c_path = idev_dir / i2c_dev
+    if _is_stmvl53l1_i2c_device(i2c_path, allow_unnamed=not bool(lwis_devs)):
+        return "stmvl53l1"
+
+    if lwis_devs:
+        return "lwis-tof"
+    return "none"
+
+
+def _resolve_backend(
+    backend_override: str = "auto",
+    *,
+    device_override: pathlib.Path | str | None = None,
+    i2c_dev: str = DEFAULT_I2C_DEV,
+    dev_dir: pathlib.Path | None = None,
+    i2c_devices_dir: pathlib.Path | None = None,
+    i2c_driver_dir: pathlib.Path | None = None,
+    input_sysfs: pathlib.Path | None = None,
+    dev_input: pathlib.Path | None = None,
+) -> str:
+    if backend_override != "auto":
+        if backend_override not in ("stmvl53l1", "lwis-tof"):
+            raise ValueError(f"unsupported backend {backend_override!r}")
+        return backend_override
+    return detect_tof_backend(
+        device_override=device_override,
+        i2c_dev=i2c_dev,
+        dev_dir=dev_dir,
+        i2c_devices_dir=i2c_devices_dir,
+        i2c_driver_dir=i2c_driver_dir,
+        input_sysfs=input_sysfs,
+        dev_input=dev_input,
+    )
+
+
+def _lwis_tof_explanation(sensor_name: str | None) -> str:
+    sensor_label = sensor_name or "lwis-tof"
+    return (
+        f"Pixel 10 LWIS SPI ToF ({sensor_label}) is driven by the Dublin camera HAL "
+        "rather than the stmvl53l1 char ioctl interface; direct userspace ranging is not supported."
+    )
+
+
 def ensure_bound(
     i2c_dev: str = DEFAULT_I2C_DEV,
-    ranging_dev: pathlib.Path = DEFAULT_RANGING_DEV,
-    driver_dir: pathlib.Path = DEFAULT_I2C_DRIVER_DIR,
+    ranging_dev: pathlib.Path | None = None,
+    driver_dir: pathlib.Path | None = None,
 ) -> bool:
     """Load stmvl53l1 and bind i2c_dev if the ranging misc node is not present."""
-    if ranging_dev.exists():
+    rdev = DEFAULT_RANGING_DEV if ranging_dev is None else ranging_dev
+    ddir = DEFAULT_I2C_DRIVER_DIR if driver_dir is None else driver_dir
+    if rdev.exists():
         return True
     subprocess.run(["modprobe", "stmvl53l1"], check=False, capture_output=True)
-    if ranging_dev.exists():
+    if rdev.exists():
         return True
-    bind_path = driver_dir / "bind"
+    bind_path = ddir / "bind"
     if bind_path.exists():
         try:
             with open(bind_path, "w", encoding="utf-8") as f:
@@ -198,10 +362,10 @@ def ensure_bound(
         except OSError:
             pass
     for _ in range(10):
-        if ranging_dev.exists():
+        if rdev.exists():
             return True
         time.sleep(0.05)
-    return ranging_dev.exists()
+    return rdev.exists()
 
 
 class ToFSession:
@@ -302,43 +466,171 @@ class ToFSession:
                     abs_values.clear()
 
 
-def cmd_info(args: argparse.Namespace) -> int:
-    ranging_dev = pathlib.Path(args.device)
-    input_dev = find_tof_input_device()
-    i2c_path = pathlib.Path("/sys/bus/i2c/devices") / args.i2c_dev
-    driver_link = i2c_path / "driver"
-    bound_driver = driver_link.resolve().name if driver_link.is_symlink() else None
-    data = {
-        "i2c_device": args.i2c_dev,
+def collect_status(
+    *,
+    backend_override: str = "auto",
+    device_override: pathlib.Path | str | None = None,
+    i2c_dev: str = DEFAULT_I2C_DEV,
+    dev_dir: pathlib.Path | None = None,
+    lwis_sysfs: pathlib.Path | None = None,
+    i2c_devices_dir: pathlib.Path | None = None,
+    i2c_driver_dir: pathlib.Path | None = None,
+    input_sysfs: pathlib.Path | None = None,
+    dev_input: pathlib.Path | None = None,
+) -> dict[str, Any]:
+    """Collect status for the active ToF backend (`stmvl53l1`, `lwis-tof`, or `none`)."""
+    backend = _resolve_backend(
+        backend_override,
+        device_override=device_override,
+        i2c_dev=i2c_dev,
+        dev_dir=dev_dir,
+        i2c_devices_dir=i2c_devices_dir,
+        i2c_driver_dir=i2c_driver_dir,
+        input_sysfs=input_sysfs,
+        dev_input=dev_input,
+    )
+    lwis_devs = discover_lwis_tof_devices(dev_dir)
+    lwis_loaded = is_lwis_loaded(lwis_sysfs)
+
+    if backend == "lwis-tof":
+        if device_override is not None and str(device_override) != "":
+            lwis_dev: pathlib.Path | None = pathlib.Path(device_override)
+        elif lwis_devs:
+            lwis_dev = lwis_devs[0]
+        else:
+            lwis_dev = None
+        sensor_name = lwis_tof_sensor_name(lwis_dev)
+        device_present = bool(lwis_dev is not None and lwis_dev.exists())
+        return {
+            "backend": "lwis-tof",
+            "device": str(lwis_dev) if lwis_dev is not None else None,
+            "device_present": device_present,
+            "discovered_devices": [str(p) for p in lwis_devs],
+            "sensor_name": sensor_name,
+            "lwis_loaded": lwis_loaded,
+            "direct_ranging_supported": False,
+            "ready": False,
+            "explanation": _lwis_tof_explanation(sensor_name),
+        }
+
+    ranging_dev = (
+        pathlib.Path(device_override)
+        if (device_override is not None and str(device_override) != "")
+        else DEFAULT_RANGING_DEV
+    )
+    idev_dir = DEFAULT_I2C_DEVICES_DIR if i2c_devices_dir is None else i2c_devices_dir
+    i2c_path = idev_dir / i2c_dev
+    bound_driver = _read_driver_name(i2c_path)
+    input_dev = find_tof_input_device(input_sysfs, dev_input)
+
+    if backend == "stmvl53l1":
+        ranging_present = ranging_dev.exists()
+        return {
+            "backend": "stmvl53l1",
+            "device": str(ranging_dev),
+            "i2c_device": i2c_dev,
+            "i2c_present": i2c_path.exists(),
+            "bound_driver": bound_driver,
+            "ranging_device": str(ranging_dev),
+            "ranging_present": ranging_present,
+            "input_device": str(input_dev) if input_dev else None,
+            "direct_ranging_supported": True,
+            "ready": ranging_present and input_dev is not None,
+        }
+
+    return {
+        "backend": "none",
+        "device": None,
+        "i2c_device": i2c_dev,
         "i2c_present": i2c_path.exists(),
         "bound_driver": bound_driver,
         "ranging_device": str(ranging_dev),
-        "ranging_present": ranging_dev.exists(),
-        "input_device": str(input_dev) if input_dev else None,
-        "ready": ranging_dev.exists() and input_dev is not None,
+        "ranging_present": False,
+        "input_device": None,
+        "discovered_devices": [str(p) for p in lwis_devs],
+        "sensor_name": None,
+        "lwis_loaded": lwis_loaded,
+        "direct_ranging_supported": False,
+        "ready": False,
     }
+
+
+def _assert_direct_ranging_supported(args: argparse.Namespace, *, action: str) -> str:
+    backend = _resolve_backend(
+        getattr(args, "backend", "auto"),
+        device_override=args.device,
+        i2c_dev=args.i2c_dev,
+    )
+    if backend == "lwis-tof":
+        lwis_devs = discover_lwis_tof_devices()
+        lwis_dev = (
+            pathlib.Path(args.device)
+            if (args.device is not None and str(args.device) != "")
+            else (lwis_devs[0] if lwis_devs else None)
+        )
+        sensor_name = lwis_tof_sensor_name(lwis_dev)
+        dev_label = str(lwis_dev) if lwis_dev is not None else "/dev/lwis-tof-*"
+        raise RuntimeError(
+            f"direct ToF {action} is not supported on backend 'lwis-tof' ({dev_label}): "
+            f"{_lwis_tof_explanation(sensor_name)} Run 'tof-range status' to inspect LWIS ToF status."
+        )
+    return backend
+
+
+def cmd_info(args: argparse.Namespace) -> int:
+    data = collect_status(
+        backend_override=getattr(args, "backend", "auto"),
+        device_override=args.device,
+        i2c_dev=args.i2c_dev,
+    )
     if args.json:
         print(json.dumps(data, indent=2))
+    elif data["backend"] == "lwis-tof":
+        state = "DETECTED (Dublin camera HAL managed)" if data["device_present"] else "MISSING"
+        print(f"LWIS SPI Laser ToF (lwis-tof): {state}")
+        print(f"  Sensor:         {data['sensor_name'] or 'none'}")
+        dev_text = f"{data['device']} ({'present' if data['device_present'] else 'missing'})" if data["device"] else "missing"
+        print(f"  Device:         {dev_text}")
+        print(f"  LWIS driver:    {'loaded' if data['lwis_loaded'] else 'not loaded'} ({DEFAULT_LWIS_SYSFS})")
+        print("  Direct ranging: unsupported")
+        print(f"  Note:           {data['explanation']}")
+    elif data["backend"] == "none":
+        print("Laser ToF (none): NOT DETECTED")
+        print(f"  Checked:        stmvl53l1 ({data['ranging_device']}, I2C {data['i2c_device']}) and /dev/lwis-tof-*")
+        print(f"  LWIS driver:    {'loaded' if data['lwis_loaded'] else 'not loaded'} ({DEFAULT_LWIS_SYSFS})")
     else:
-        print(f"VL53L3 Laser ToF: {'READY' if data['ready'] else 'UNBOUND'}")
+        print(f"VL53L3 Laser ToF (stmvl53l1): {'READY' if data['ready'] else 'UNBOUND'}")
         print(f"  I2C device:     {data['i2c_device']} (driver={data['bound_driver'] or 'none'})")
         print(f"  Ranging node:   {data['ranging_device']} ({'present' if data['ranging_present'] else 'missing'})")
         print(f"  Input stream:   {data['input_device'] or 'missing'}")
+    if data["backend"] == "lwis-tof":
+        return 0 if data["device_present"] else 1
     return 0 if data["ready"] else 1
 
 
+cmd_status = cmd_info
+
+
 def cmd_bind(args: argparse.Namespace) -> int:
-    ok = ensure_bound(args.i2c_dev, pathlib.Path(args.device))
+    _assert_direct_ranging_supported(args, action="binding")
+    ranging_dev = pathlib.Path(args.device) if (args.device is not None and str(args.device) != "") else DEFAULT_RANGING_DEV
+    ok = ensure_bound(args.i2c_dev, ranging_dev)
     input_dev = find_tof_input_device()
     if args.json:
-        print(json.dumps({"bound": ok, "device": args.device, "input_device": str(input_dev) if input_dev else None}))
+        print(json.dumps({"bound": ok, "device": str(ranging_dev), "input_device": str(input_dev) if input_dev else None}))
     else:
-        print(f"stmvl53l1 bind ({args.i2c_dev}): {'OK' if ok else 'FAILED'} -> {args.device}, {input_dev}")
+        print(f"stmvl53l1 bind ({args.i2c_dev}): {'OK' if ok else 'FAILED'} -> {ranging_dev}, {input_dev}")
     return 0 if (ok and input_dev is not None) else 1
 
 
-def _open_ready_devices(args: argparse.Namespace) -> tuple[pathlib.Path, pathlib.Path]:
-    ranging_dev = pathlib.Path(args.device)
+def _open_ready_devices(args: argparse.Namespace, *, action: str = "ranging") -> tuple[pathlib.Path, pathlib.Path]:
+    backend = _assert_direct_ranging_supported(args, action=action)
+    if backend == "none":
+        raise FileNotFoundError(
+            f"no supported Laser ToF device detected (checked stmvl53l1 {DEFAULT_RANGING_DEV} and /dev/lwis-tof-*; "
+            "run 'tof-range status' or pass --backend stmvl53l1)"
+        )
+    ranging_dev = pathlib.Path(args.device) if (args.device is not None and str(args.device) != "") else DEFAULT_RANGING_DEV
     if not ranging_dev.exists() and args.auto_bind:
         ensure_bound(args.i2c_dev, ranging_dev)
     if not ranging_dev.exists():
@@ -354,7 +646,7 @@ def cmd_read(args: argparse.Namespace) -> int:
         raise ValueError(f"--timeout must be finite and > 0, got {args.timeout}")
     if args.samples < 1:
         raise ValueError(f"--samples must be >= 1, got {args.samples}")
-    ranging_dev, input_dev = _open_ready_devices(args)
+    ranging_dev, input_dev = _open_ready_devices(args, action="read")
     stop = False
 
     def _handle_sig(_signum: int, _frame: Any) -> None:
@@ -415,7 +707,7 @@ def cmd_read(args: argparse.Namespace) -> int:
 def cmd_stream(args: argparse.Namespace) -> int:
     if not math.isfinite(args.duration) or args.duration < 0:
         raise ValueError(f"--duration must be finite and >= 0, got {args.duration}")
-    ranging_dev, input_dev = _open_ready_devices(args)
+    ranging_dev, input_dev = _open_ready_devices(args, action="stream")
     stop = False
 
     def _handle_sig(_signum: int, _frame: Any) -> None:
@@ -452,24 +744,48 @@ def cmd_stream(args: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="tof-range", description="Pixel 6 / 6 Pro ST VL53L3 Laser Time-of-Flight ranging CLI")
-    p.add_argument("--device", default=str(DEFAULT_RANGING_DEV), help="Ranging misc device path")
-    p.add_argument("--i2c-dev", default=DEFAULT_I2C_DEV, help="I2C device name (default: 1-0029)")
+    p = argparse.ArgumentParser(
+        prog="tof-range",
+        description="Pixel (GS101 stmvl53l1 / Tensor G5 lwis-tof) Laser Time-of-Flight CLI",
+    )
+    p.add_argument(
+        "--backend",
+        choices=BACKEND_CHOICES,
+        default="auto",
+        help="ToF backend override (default: auto-detect stmvl53l1, lwis-tof, or none)",
+    )
+    p.add_argument(
+        "--device",
+        default=None,
+        help=f"ToF device path override (default: {DEFAULT_RANGING_DEV} for stmvl53l1, or /dev/lwis-tof-* for lwis-tof)",
+    )
+    p.add_argument("--i2c-dev", default=DEFAULT_I2C_DEV, help="I2C device name for stmvl53l1 (default: 1-0029)")
     p.add_argument("--no-auto-bind", dest="auto_bind", action="store_false", help="Do not auto-bind stmvl53l1")
     p.add_argument("--json", action="store_true", help="Emit JSON output")
 
     sub = p.add_subparsers(dest="command", required=True)
-    sub.add_parser("info", help="Show ToF driver and device status").set_defaults(func=cmd_info)
-    sub.add_parser("bind", help="Load and bind stmvl53l1 driver").set_defaults(func=cmd_bind)
+    p_status = sub.add_parser(
+        "status",
+        aliases=["info"],
+        help="Show detected ToF backend, driver, and device status",
+    )
+    p_status.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Emit JSON output")
+    p_status.set_defaults(func=cmd_info)
 
-    p_read = sub.add_parser("read", help="Read N laser distance samples")
+    p_bind = sub.add_parser("bind", help="Load and bind stmvl53l1 driver (GS101 only)")
+    p_bind.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Emit JSON output")
+    p_bind.set_defaults(func=cmd_bind)
+
+    p_read = sub.add_parser("read", help="Read N laser distance samples (stmvl53l1 only)")
     p_read.add_argument("--samples", type=int, default=5, help="Number of frames to read (default: 5)")
     p_read.add_argument("--timeout", type=float, default=2.0, help="Per-frame timeout in seconds")
+    p_read.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Emit JSON output")
     p_read.set_defaults(func=cmd_read)
 
-    p_stream = sub.add_parser("stream", help="Stream continuous laser distance readings")
+    p_stream = sub.add_parser("stream", help="Stream continuous laser distance readings (stmvl53l1 only)")
     p_stream.add_argument("--duration", type=float, default=0.0, help="Stop after N seconds (0 = infinite)")
     p_stream.add_argument("--count", type=int, default=0, help="Stop after N frames (0 = infinite)")
+    p_stream.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Emit JSON output")
     p_stream.set_defaults(func=cmd_stream)
     return p
 
@@ -479,7 +795,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         return int(args.func(args))
-    except (OSError, RuntimeError) as exc:
+    except (OSError, ValueError, RuntimeError) as exc:
         print(f"tof-range: ERROR: {exc}", file=sys.stderr)
         return 1
 

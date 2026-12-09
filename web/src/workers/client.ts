@@ -86,9 +86,10 @@ export class ImagePipelineClient {
       expectedDevice?: string;
       connectedProduct?: string;
       partitionLimits: DevicePartitionLimits;
-      requireVendorBoot: boolean;
-      requireDtbo: boolean;
       requireInitBoot: boolean;
+      requireVendorBoot: boolean;
+      requireVendorKernelBoot: boolean;
+      requireDtbo: boolean;
     },
     onProgress?: (ev: WorkerProgressEvent) => void
   ): Promise<BootBundleResult> {
@@ -99,9 +100,10 @@ export class ImagePipelineClient {
         expectedDevice: params.expectedDevice,
         connectedProduct: params.connectedProduct,
         partitionLimits: params.partitionLimits,
-        requireVendorBoot: params.requireVendorBoot,
-        requireDtbo: params.requireDtbo,
         requireInitBoot: params.requireInitBoot,
+        requireVendorBoot: params.requireVendorBoot,
+        requireVendorKernelBoot: params.requireVendorKernelBoot,
+        requireDtbo: params.requireDtbo,
       },
       onProgress
     );
@@ -115,7 +117,7 @@ export class ImagePipelineClient {
       maxLogicalBytes: number;
       maxDownloadSize: number;
       seedFiles?: NoCloudSeedFiles;
-      requireFrigateCaps?: { internalCamera: boolean };
+      requireFrigateCaps?: { internalCamera: boolean; pinnedRef?: string };
     },
     onProgress?: (ev: WorkerProgressEvent) => void
   ): Promise<UserdataPrepareResult> {

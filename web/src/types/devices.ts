@@ -10,6 +10,7 @@ export interface CameraPresetOption {
 export interface DevicePartitionLimits {
   boot: number;
   vendor_boot: number;
+  vendor_kernel_boot: number;
   dtbo: number;
   init_boot: number;
 }
@@ -25,6 +26,7 @@ export interface DeviceProfile {
   bootHeaderVersion: number;
   hasInitBoot: boolean;
   hasVendorBoot: boolean;
+  hasVendorKernelBoot: boolean;
   hasDtbo: boolean;
   avbHashFooter: boolean;
   requiredDtbSymbols?: string[];
@@ -97,4 +99,18 @@ export function matchesDeviceProduct(
 
 export function findDeviceByFastbootProduct(product: string): DeviceProfile | undefined {
   return DEVICE_CATALOG.devices.find((d) => matchesDeviceProduct(product, d));
+}
+
+/** Whether the device's SoC supports the GS101 Tensor Edge TPU + Exynos MFC Frigate NVR preset. */
+export function supportsFrigatePreset(
+  device: Pick<DeviceProfile, "soc"> & { supportsFrigate?: boolean }
+): boolean {
+  return device.soc.toLowerCase() === "gs101" && device.supportsFrigate !== false;
+}
+
+/** Whether the device has curated internal camera presets supported by the GS101 Frigate ISP pipeline. */
+export function supportsFrigateInternalCamera(
+  device: Pick<DeviceProfile, "soc" | "cameras"> & { supportsFrigate?: boolean }
+): boolean {
+  return supportsFrigatePreset(device) && device.cameras.length > 0;
 }

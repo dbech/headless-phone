@@ -2,20 +2,21 @@
 """Rear LED flash/torch and multicolor status LED CLI.
 
 Supports both:
-  - Pixel 6 / 6 Pro (GS101) TI LM3644 / LM3644TT rear dual-LED flash driver
-    over Google's LWIS kernel ioctl interface (`/dev/lwis-flash-lm3644`).
-    Closing `/dev/lwis-flash-lm3644` drops the LWIS power vote for fail-safe
+  - Pixel (GS101 / Tensor G5) TI LM3644 / LM3644TT rear dual-LED flash driver
+    directly over Google's LWIS kernel ioctl interface (`/dev/lwis-flash-*`,
+    preferring `/dev/lwis-flash-lm3644`) with zero Android HAL dependencies.
+    Closing the LWIS flash device drops the LWIS power vote for fail-safe
     hardware shutoff even on crash.
   - Standard Linux LED class sysfs flash/torch drivers (e.g. Qualcomm PM8350C
     `/sys/class/leds/white:flash` on Sony Xperia 1 IV `pdx223`) and multicolor
     RGB status LEDs (`/sys/class/leds/rgb:status`).
 
 Subcommands:
-  info     Query flash/torch controller info (and RGB status LED if present).
-  on       Enable torch mode with configurable brightness and auto-off timer.
-  off      Stop any held torch process and force torch LEDs off.
-  blink    Blink the rear torch LEDs a fixed number of times.
-  rgb      Query or control a multicolor status LED (`info`, `set`, `off`).
+  info / status  Query flash/torch controller info, LWIS driver status, and RGB LED if present.
+  on             Enable torch mode with configurable brightness and auto-off timer.
+  off            Stop any held torch process and force torch LEDs off.
+  blink          Blink the rear torch LEDs a fixed number of times.
+  rgb            Query or control a multicolor status LED (`info`, `set`, `off`).
 
 License: AGPL-3.0-only
 """
@@ -44,8 +45,10 @@ try:
 except ImportError:  # Non-POSIX hosts running unit tests
     fcntl = None  # type: ignore[assignment]
 
+DEFAULT_DEV_DIR = pathlib.Path("/dev")
 DEFAULT_DEVICE = pathlib.Path("/dev/lwis-flash-lm3644")
 DEFAULT_LEDS_SYSFS = pathlib.Path("/sys/class/leds")
+DEFAULT_LWIS_SYSFS = pathlib.Path("/sys/module/lwis")
 DEFAULT_PIDFILE = pathlib.Path("/run/headless-torch.pid")
 DEFAULT_WATCHDOG_LOCK_DIR = pathlib.Path("/run")
 
@@ -109,8 +112,44 @@ def build_enable_reg(led1_pct: int, led2_pct: int) -> int:
     return LM3644_MODE_TORCH | mask
 
 
+def is_lwis_loaded(lwis_sysfs: pathlib.Path | None = None) -> bool:
+    """Return True if the Google LWIS driver sysfs entry (/sys/module/lwis) is present."""
+    sysfs = DEFAULT_LWIS_SYSFS if lwis_sysfs is None else lwis_sysfs
+    return sysfs.is_dir()
+
+
+def discover_flash_devices(dev_dir: pathlib.Path | None = None) -> list[pathlib.Path]:
+    """Discover /dev/lwis-flash-* nodes, preferring lwis-flash-lm3644 when present."""
+    root = DEFAULT_DEV_DIR if dev_dir is None else dev_dir
+    if not root.is_dir():
+        return []
+    found = sorted(
+        (p for p in root.glob("lwis-flash-*") if not p.is_dir()),
+        key=lambda p: p.name,
+    )
+    preferred = root / DEFAULT_DEVICE.name
+    if preferred in found:
+        found.remove(preferred)
+        found.insert(0, preferred)
+    return found
+
+
+def resolve_flash_device(
+    device_override: str | pathlib.Path | None = None,
+    *,
+    dev_dir: pathlib.Path | None = None,
+) -> pathlib.Path:
+    """Resolve the active LWIS flash device, honoring an explicit --device override first."""
+    if device_override is not None and str(device_override) != "":
+        return pathlib.Path(device_override)
+    found = discover_flash_devices(dev_dir)
+    if found:
+        return found[0]
+    return DEFAULT_DEVICE
+
+
 class LWISFlash:
-    """Minimal safe wrapper around /dev/lwis-flash-lm3644."""
+    """Minimal safe wrapper around a Google LWIS flash device (/dev/lwis-flash-*)."""
 
     def __init__(self, device: pathlib.Path = DEFAULT_DEVICE) -> None:
         self.device = device
@@ -121,7 +160,15 @@ class LWISFlash:
     def __enter__(self) -> "LWISFlash":
         if fcntl is None:
             raise RuntimeError("fcntl is unavailable on this platform")
-        self._fd = os.open(str(self.device), os.O_RDWR)
+        try:
+            self._fd = os.open(str(self.device), os.O_RDWR)
+        except FileNotFoundError as exc:
+            hint = (
+                "lwis driver is loaded, but the flash node is missing"
+                if is_lwis_loaded()
+                else "lwis kernel driver is not loaded (/sys/module/lwis missing)"
+            )
+            raise FileNotFoundError(f"LWIS flash device {self.device} not found ({hint})") from exc
         return self
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
@@ -1031,6 +1078,9 @@ def _open_flash_backend(args: argparse.Namespace) -> LWISFlash | SysfsFlash:
         if dev.is_dir() and (dev / "brightness").exists():
             return SysfsFlash(dev)
         return LWISFlash(dev)
+    discovered = discover_flash_devices()
+    if discovered:
+        return LWISFlash(discovered[0])
     if DEFAULT_DEVICE.exists():
         return LWISFlash(DEFAULT_DEVICE)
     leds_sysfs = pathlib.Path(getattr(args, "leds_sysfs", DEFAULT_LEDS_SYSFS))
@@ -1249,64 +1299,107 @@ def cmd_info(args: argparse.Namespace) -> int:
     leds_sysfs = pathlib.Path(getattr(args, "leds_sysfs", DEFAULT_LEDS_SYSFS))
     rgb_path = find_sysfs_rgb_led(leds_sysfs)
     rgb_info = read_rgb_led_info(rgb_path) if rgb_path is not None else None
+    discovered = discover_flash_devices()
+    lwis_loaded = is_lwis_loaded()
+    pidfile_active = pathlib.Path(args.pidfile).is_file()
+    backend_obj = _open_flash_backend(args)
 
-    with _open_flash_backend(args) as flash:
-        if isinstance(flash, SysfsFlash):
-            data = flash.get_info()
-            data["pidfile_active"] = pathlib.Path(args.pidfile).is_file()
+    try:
+        with backend_obj as flash:
+            if isinstance(flash, SysfsFlash):
+                data = flash.get_info()
+                data["device_present"] = True
+                data["ready"] = True
+                data["pidfile_active"] = pidfile_active
+                if rgb_info is not None:
+                    data["rgb_led"] = rgb_info
+                if args.json:
+                    print(json.dumps(data, indent=2))
+                else:
+                    print(f"Rear Flash/Torch LED: {data['led_name']} (Linux LED sysfs)")
+                    print(f"  Device:     {data['device']}")
+                    print(f"  Brightness: {data['brightness']}/{data['max_brightness']}")
+                    if data.get("max_flash_timeout") is not None:
+                        print(f"  Timeout:    {data['flash_timeout']}/{data['max_flash_timeout']} us")
+                    if rgb_info is not None:
+                        print(
+                            f"  RGB LED:    {rgb_info['led_name']} ({rgb_info['device']}, "
+                            f"brightness={rgb_info['brightness']}/{rgb_info['max_brightness']}, "
+                            f"intensity={rgb_info['multi_intensity']})"
+                        )
+                return 0
+
+            info = flash.get_device_info()
+            flash.device_enable()
+            regs = flash.read_regs(
+                [
+                    LM3644_REG_DEVICE_ID,
+                    LM3644_REG_ENABLE,
+                    LM3644_REG_LED1_TORCH,
+                    LM3644_REG_LED2_TORCH,
+                    LM3644_REG_FLAGS1,
+                    LM3644_REG_FLAGS2,
+                ]
+            )
+            chip_id = regs[LM3644_REG_DEVICE_ID] & 0x07
+            chip_name = CHIP_ID_NAMES.get(chip_id, f"unknown(0x{chip_id:02x})")
+            data = {
+                "backend": "lwis",
+                "device": str(flash.device),
+                "device_present": True,
+                "discovered_devices": [str(p) for p in discovered],
+                "lwis_loaded": lwis_loaded,
+                "ready": True,
+                "lwis": info,
+                "chip_id": chip_id,
+                "chip_name": chip_name,
+                "flags1": regs[LM3644_REG_FLAGS1],
+                "flags2": regs[LM3644_REG_FLAGS2],
+                "pidfile_active": pidfile_active,
+            }
             if rgb_info is not None:
                 data["rgb_led"] = rgb_info
-            if args.json:
-                print(json.dumps(data, indent=2))
-            else:
-                print(f"Rear Flash/Torch LED: {data['led_name']} (Linux LED sysfs)")
-                print(f"  Device:     {data['device']}")
-                print(f"  Brightness: {data['brightness']}/{data['max_brightness']}")
-                if data.get("max_flash_timeout") is not None:
-                    print(f"  Timeout:    {data['flash_timeout']}/{data['max_flash_timeout']} us")
-                if rgb_info is not None:
-                    print(
-                        f"  RGB LED:    {rgb_info['led_name']} ({rgb_info['device']}, "
-                        f"brightness={rgb_info['brightness']}/{rgb_info['max_brightness']}, "
-                        f"intensity={rgb_info['multi_intensity']})"
-                    )
-            return 0
-
-        info = flash.get_device_info()
-        flash.device_enable()
-        regs = flash.read_regs(
-            [
-                LM3644_REG_DEVICE_ID,
-                LM3644_REG_ENABLE,
-                LM3644_REG_LED1_TORCH,
-                LM3644_REG_LED2_TORCH,
-                LM3644_REG_FLAGS1,
-                LM3644_REG_FLAGS2,
-            ]
-        )
-        chip_id = regs[LM3644_REG_DEVICE_ID] & 0x07
-        chip_name = CHIP_ID_NAMES.get(chip_id, f"unknown(0x{chip_id:02x})")
+    except FileNotFoundError as exc:
         data = {
-            "backend": "lwis",
-            "device": str(flash.device),
-            "lwis": info,
-            "chip_id": chip_id,
-            "chip_name": chip_name,
-            "flags1": regs[LM3644_REG_FLAGS1],
-            "flags2": regs[LM3644_REG_FLAGS2],
-            "pidfile_active": pathlib.Path(args.pidfile).is_file(),
+            "backend": "sysfs" if isinstance(backend_obj, SysfsFlash) else "lwis",
+            "device": str(backend_obj.device),
+            "device_present": False,
+            "discovered_devices": [str(p) for p in discovered],
+            "lwis_loaded": lwis_loaded,
+            "ready": False,
+            "lwis": None,
+            "chip_id": None,
+            "chip_name": None,
+            "flags1": None,
+            "flags2": None,
+            "pidfile_active": pidfile_active,
+            "error": str(exc),
         }
         if rgb_info is not None:
             data["rgb_led"] = rgb_info
+        if args.json:
+            print(json.dumps(data, indent=2))
+        else:
+            lwis_msg = "loaded (flash node missing)" if lwis_loaded else "not loaded (/sys/module/lwis missing)"
+            print("Rear Dual-LED Torch: UNAVAILABLE")
+            print(f"  Device:   {data['device']} (missing)")
+            print(f"  LWIS:     {lwis_msg}")
+        return 1
     if args.json:
         print(json.dumps(data, indent=2))
     else:
         print(f"Rear Dual-LED Torch: {data['chip_name']} ({info['name']} id={info['device_id']})")
         print(f"  Device:   {data['device']}")
+        print(f"  LWIS:     {'loaded' if lwis_loaded else 'not loaded'}")
+        if len(discovered) > 1:
+            print(f"  Nodes:    {', '.join(data['discovered_devices'])}")
         print(f"  Faults:   flags1=0x{data['flags1']:02x} flags2=0x{data['flags2']:02x}")
         if rgb_info is not None:
             print(f"  RGB LED:  {rgb_info['led_name']} ({rgb_info['device']})")
     return 0
+
+
+cmd_status = cmd_info
 
 
 def cmd_on(args: argparse.Namespace) -> int:
@@ -1578,24 +1671,28 @@ def cmd_rgb(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="flashlight",
-        description="Rear flash/torch (TI LM3644 LWIS or Linux LED sysfs) and multicolor RGB LED CLI",
+        description="Rear flash/torch (Pixel GS101 / Tensor G5 TI LM3644 LWIS or Linux LED sysfs) and multicolor RGB LED CLI",
     )
     p.add_argument(
         "--device",
         default=None,
-        help="Flash device path (/dev/lwis-flash-lm3644 or /sys/class/leds/<led>; default: auto-detect)",
+        help=f"Flash device path (/dev/lwis-flash-* preferring {DEFAULT_DEVICE}, or /sys/class/leds/<led>; default: auto-detect)",
     )
     p.add_argument("--leds-sysfs", default=str(DEFAULT_LEDS_SYSFS), help=argparse.SUPPRESS)
     p.add_argument("--pidfile", default=str(DEFAULT_PIDFILE), help="PID file for background torch holder")
     p.add_argument("--json", action="store_true", help="Emit JSON output")
 
     sub = p.add_subparsers(dest="command", required=True)
-    p_info = sub.add_parser("info", help="Read flash/torch controller info (and RGB LED if present)")
-    p_info.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+    p_info = sub.add_parser(
+        "info",
+        aliases=["status"],
+        help="Show flash/torch controller info, LWIS driver status, LM3644 chip ID, and RGB LED if present",
+    )
+    p_info.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Emit JSON output")
     p_info.set_defaults(func=cmd_info)
 
     p_off = sub.add_parser("off", help="Turn torch off and stop any background holder")
-    p_off.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+    p_off.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Emit JSON output")
     p_off.set_defaults(func=cmd_off)
 
     p_on = sub.add_parser("on", help="Turn torch on (auto-off when duration expires or on SIGTERM/SIGINT)")
@@ -1605,7 +1702,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_on.add_argument("--led2", type=int, default=None, help="Independent LED2 brightness 0..100")
     p_on.add_argument("--duration", type=float, default=5.0, help="Auto-off seconds (0 = hold until signal/off)")
     p_on.add_argument("--daemon", action="store_true", help="Fork to background so torch stays on until 'off'")
-    p_on.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+    p_on.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Emit JSON output")
     p_on.set_defaults(func=cmd_on)
 
     p_blink = sub.add_parser("blink", help="Blink the rear torch LEDs")
@@ -1616,7 +1713,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_blink.add_argument("--led", choices=("both", "led1", "led2"), default="both")
     p_blink.add_argument("--led1", type=int, default=None)
     p_blink.add_argument("--led2", type=int, default=None)
-    p_blink.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+    p_blink.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Emit JSON output")
     p_blink.set_defaults(func=cmd_blink)
 
     p_rgb = sub.add_parser("rgb", help="Control multicolor RGB status LED (e.g. /sys/class/leds/rgb:status)")

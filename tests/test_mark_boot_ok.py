@@ -158,6 +158,25 @@ class TestHeadlessMarkBootOk(unittest.TestCase):
         ok, _ = hmb.validate_devinfo_bytes(make_devinfo(magic=0x12345678), slot=1)
         self.assertFalse(ok)
 
+        # Pixel 10 Pro Fold (rango / Tensor G5) 8 KiB devinfo v3.19 with trailing DIFR/DIUS TLV records.
+        rango_hdr = make_devinfo(major=3, minor=19, slot0=(2, 0x03), slot1=(2, 0x04))
+        rango_tail = b"DIFR" + b"\xAB" * (8192 - 128 - 4)
+        ok, detail = hmb.validate_devinfo_bytes(rango_hdr + rango_tail, slot=1)
+        self.assertTrue(ok)
+        self.assertEqual(detail, "v3.19")
+        with tempfile.TemporaryDirectory() as td:
+            p = pathlib.Path(td) / "devinfo.img"
+            p.write_bytes(rango_hdr + rango_tail)
+            fd = os.open(str(p), os.O_RDWR)
+            try:
+                self.assertEqual(hmb._bc.mark_devinfo_fd(fd, slot=1, inspect_only=False, label=str(p)), 0)
+            finally:
+                os.close(fd)
+            after = p.read_bytes()
+            self.assertEqual(len(after), 8192)
+            self.assertEqual(after[128:], rango_tail)
+            self.assertTrue(bool(after[53] & hmb.DEVINFO_FLAG_SUCCESSFUL))
+
     def test_check_network_ready_default_route_and_virtual_filtering(self) -> None:
         def make_runner(ssh_rc: int, r4: list, r6: list, addr_list: list, addr_rc: int = 0):
             def fake_run(cmd, **kwargs):

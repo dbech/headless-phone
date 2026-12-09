@@ -5,7 +5,11 @@ description: Turn a single Pixel 6 / 6 Pro into a ~1 W Frigate AI NVR using inte
 
 import { Aside, Steps, Tabs, TabItem } from '@astrojs/starlight/components';
 
-[`examples/frigate/`](https://github.com/dbech/headless-phone/tree/master/examples/frigate) turns a single Pixel 6 / 6 Pro into a **~0.8–1.3 W** self-contained AI NVR running upstream, **unprivileged** `ghcr.io/blakeblackshear/frigate:stable` (verified live on Frigate `0.18.3`) — with no custom Docker image, no `--privileged` flag, no `/dev/abrolhos` container passthrough, and no external model downloads.
+[`examples/frigate/`](https://github.com/dbech/headless-phone/tree/master/examples/frigate) turns a single Pixel 6 / 6 Pro (GS101) into a **~0.8–1.3 W** self-contained AI NVR running upstream, **unprivileged** `ghcr.io/blakeblackshear/frigate:stable` (verified live on Frigate `0.18.3`) — with no custom Docker image, no `--privileged` flag, no `/dev/abrolhos` container passthrough, and no external model downloads.
+
+<Aside type="note" title="Device compatibility (GS101 vs. Pixel 10 Pro Fold rango)">
+  This turnkey recipe currently targets **GS101** (`raven` / `oriole`), where Exynos MFC V4L2 M2M H.264 encoding (`/dev/video7`), `camera-ctl` ISP capture, and Abrolhos Edge TPU compilation/inference (`tpu-ctl`) are live-verified. On **Pixel 10 Pro Fold (`rango` / Tensor G5)**, the Chips&Media WAVE VPU uses a custom `/dev/vpu` ioctl driver (not Exynos V4L2 M2M), and full Dublin camera HAL & Buenos TPU compiler runtime verification remain ongoing work — so the WebUSB installer's Frigate preset is gated to GS101 devices for now.
+</Aside>
 
 ## Architecture
 

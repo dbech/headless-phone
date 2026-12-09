@@ -4,7 +4,7 @@ description: Bare-metal Debian 13 (trixie) arm64 + Docker directly on repurposed
 template: splash
 hero:
   title: Repurposed smartphones as bare-metal Linux servers
-  tagline: Boot Debian 13 (trixie) arm64 and Docker directly on retired or cracked-screen Google Pixel (Tensor GS101) and mainline Qualcomm (Sony Xperia 1 IV SM8450) smartphones — with 0.22 W idle draw, WebUSB flashing, on-device OTA updates, brownout protection, and zero redistributed Android blobs.
+  tagline: Boot Debian 13 (trixie) arm64 and Docker directly on retired or cracked-screen smartphones — verified live on Google Pixel 6 Pro (raven / GS101), Google Pixel 10 Pro Fold (rango / Tensor G5 / Linux 6.18.66 LTS), and Sony Xperia 1 IV (pdx223 / SM8450 mainline Linux), with 0.22 W idle draw, WebUSB flashing, on-device OTA updates, brownout protection, and zero redistributed Android blobs.
   actions:
     - text: Quick Start
       link: /getting-started/overview/
@@ -58,10 +58,10 @@ import { Card, CardGrid, LinkCard } from '@astrojs/starlight/components';
     WebUSB defaults to the active A/B slot whose bootloader it just checked, while <code>tools/flash.py</code> takes an explicit <code>--slot</code> (note: Android shares one <code>userdata</code> partition across slots). Update kernels and system overlays over SSH or offline with <code>os-upgrade</code>, 3-way <code>/etc/</code> config preservation, and crash-safe rollback.
   </Card>
   <Card title="Built for 24/7 Unattended Operation" icon="setting">
-    OLED shutoff via DRM KMS, hardware watchdog handoff, 55%–70% battery charge capping to prevent swelling, and a toggleable brownout protection daemon for weak 5 V / 500 mA chargers.
+    Single &amp; dual OLED shutoff via DRM KMS, hardware watchdog handoff (<code>s3c2410_wdt</code> / <code>google_wdt</code>), 55%–70% battery charge capping, foldable hinge <code>HandleLidSwitch=ignore</code>, and a toggleable brownout protection daemon.
   </Card>
   <Card title="Full Onboard Hardware on Pure Linux" icon="puzzle">
-    Drive the 4-lens ISP camera, Exynos MFC 4K H.264/HEVC codecs, Tensor Edge TPU, Mali-G78 OpenCL 3.0 GPU, 38 AoC sensors, stereo audio, GNSS + 1PPS, BT 5.2, NFC, UWB, ToF, torch, and Qi wireless power from clean CLIs.
+    Drive cameras, video/JPEG codecs, Tensor Edge TPU (Abrolhos &amp; Buenos), Mali-G78 &amp; PowerVR DXT OpenCL 3.0 GPUs, AoC sensors, stereo audio, precision haptics, GNSS, BT, NFC, UWB, ToF, torch, 16/32-rail ODPM, and Qi wireless power from clean CLIs.
   </Card>
 </CardGrid>
 
@@ -80,7 +80,7 @@ import { Card, CardGrid, LinkCard } from '@astrojs/starlight/components';
   />
   <LinkCard
     title="Power, Charging & Brownout Guard"
-    description="Configure brownout-guard.service, battery charge caps, 16-rail ODPM power metrics, OLED shutoff, and USB-C role switching."
+    description="Configure brownout-guard.service (single & dual battery), charge caps, 16/32-rail ODPM power metrics, OLED shutoff, and USB-C role switching."
     href="/operations/power-and-brownout/"
   />
   <LinkCard

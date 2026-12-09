@@ -7,9 +7,10 @@ export type ImageSourceMode = "release" | "local";
 export interface LocalImageSelection {
   bootBundleFile: File | null;
   bootImgFile: File | null;
-  vendorBootImgFile: File | null;
-  dtboImgFile: File | null;
   initBootImgFile: File | null;
+  vendorBootImgFile: File | null;
+  vendorKernelBootImgFile: File | null;
+  dtboImgFile: File | null;
   userdataFile: File | null;
 }
 
@@ -36,19 +37,24 @@ export function createEmptyVbmetaSelection(mode: VbmetaMode = "auto"): VbmetaSel
   return { mode, file: null, bytes: null, inspection: null, error: null, consented: false };
 }
 
+export function createEmptyLocalSelection(): LocalImageSelection {
+  return {
+    bootBundleFile: null,
+    bootImgFile: null,
+    initBootImgFile: null,
+    vendorBootImgFile: null,
+    vendorKernelBootImgFile: null,
+    dtboImgFile: null,
+    userdataFile: null,
+  };
+}
+
 export function createInitialImageSelection(): ImageSelectionState {
   return {
     mode: "release",
     selectedReleaseTag: "",
     bootOnly: false,
-    local: {
-      bootBundleFile: null,
-      bootImgFile: null,
-      vendorBootImgFile: null,
-      dtboImgFile: null,
-      initBootImgFile: null,
-      userdataFile: null,
-    },
+    local: createEmptyLocalSelection(),
     vbmeta: createEmptyVbmetaSelection(),
   };
 }
@@ -138,6 +144,7 @@ export function imageFlowReducer(state: ImageFlowState, action: ImageFlowAction)
         selection: {
           ...state.selection,
           selectedReleaseTag: action.releaseTag,
+          local: createEmptyLocalSelection(),
           vbmeta: createEmptyVbmetaSelection(state.selection.vbmeta.mode),
         },
         sharedUserdataAcked: false,
@@ -203,9 +210,10 @@ export function imageSelectionProblem(
   const hasBoot =
     Boolean(local.bootBundleFile) ||
     (Boolean(local.bootImgFile) &&
+      (!device.hasInitBoot || Boolean(local.initBootImgFile)) &&
       (!device.hasVendorBoot || Boolean(local.vendorBootImgFile)) &&
-      (!device.hasDtbo || Boolean(local.dtboImgFile)) &&
-      (!device.hasInitBoot || Boolean(local.initBootImgFile)));
+      (!device.hasVendorKernelBoot || Boolean(local.vendorKernelBootImgFile)) &&
+      (!device.hasDtbo || Boolean(local.dtboImgFile)));
   if (!hasBoot) return "Select a boot bundle or the complete set of boot images.";
   if (!selection.bootOnly) {
     if (!local.userdataFile) return "Select a rootfs image, or choose boot images only.";

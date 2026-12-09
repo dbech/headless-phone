@@ -2979,5 +2979,45 @@ class TestCameraMfcPublisher(unittest.TestCase):
             )
 
 
+class TestRangoFrigateSupport(unittest.TestCase):
+    def test_rango_camera_rejection_cpu_default_and_backward_compat(self) -> None:
+        setup_path = REPO_ROOT / "examples" / "frigate" / "setup.sh"
+        for p in (BRIDGE_PATH, PUB_PATH, CFG_PATH, setup_path):
+            self.assertNotIn(b"\r", p.read_bytes(), f"CRLF detected in {p.name}")
+
+        # Default CAMERA_ALIASES stays 100% unchanged for Pixel 6 / 6 Pro (GS101);
+        # Frigate-only rango camera aliases are deferred until a WAVE VPU encoder exists.
+        self.assertEqual(
+            cfg_mod.CAMERA_ALIASES,
+            {
+                "rear": ("0", "pixel_rear"),
+                "front": ("1", "pixel_front"),
+                "wide": ("0.2", "pixel_wide"),
+                "ultrawide": ("0.3", "pixel_ultrawide"),
+                "telephoto": ("0.4", "pixel_telephoto"),
+                "tele": ("0.4", "pixel_telephoto"),
+            },
+        )
+        self.assertFalse(hasattr(cfg_mod, "RANGO_CAMERA_ALIASES"))
+
+        # Bridge, publisher, config, and setup.sh keep honest hardware claims (no fake WAVE encoder,
+        # no default Buenos TPU enablement until verified, no contradictory rango camera examples)
+        bridge_text = BRIDGE_PATH.read_text(encoding="utf-8")
+        pub_text = PUB_PATH.read_text(encoding="utf-8")
+        cfg_text = CFG_PATH.read_text(encoding="utf-8")
+        setup_text = setup_path.read_text(encoding="utf-8")
+        self.assertIn("/dev/abrolhos", bridge_text)
+        self.assertIn("/dev/buenos", bridge_text)
+        self.assertIn("Exynos MFC", pub_text)
+        self.assertNotIn("WAVE VPU", cfg_text)
+        self.assertIn("/dev/abrolhos", setup_text)
+        self.assertNotIn("-c /dev/buenos", setup_text)
+        self.assertNotIn("front_outer", setup_text)
+        self.assertNotIn("front_inner", setup_text)
+        self.assertNotIn("(Exynos MFC / WAVE VPU)", setup_text)
+        self.assertIn("internal camera Frigate publishing is not supported", setup_text)
+        self.assertIn("--no-camera", setup_text)
+
+
 if __name__ == "__main__":
     unittest.main()

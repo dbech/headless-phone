@@ -151,8 +151,10 @@ export interface ConfigValidationResult {
 export function validateHeadlessConfig(
   cfg: HeadlessConfig,
   options?: {
+    deviceSoc?: string;
     allowedCameraIds?: string[];
     frigateSupported?: boolean;
+    frigateInternalCameraSupported?: boolean;
     selectedReleaseTag?: string | null;
     rootfsCliLayout?: "descriptive" | "legacy" | "mixed" | "none";
   }
@@ -267,7 +269,11 @@ export function validateHeadlessConfig(
   }
 
   if (cfg.frigate.enabled) {
-    if (options?.frigateSupported === false) {
+    if (options?.deviceSoc && options.deviceSoc.toLowerCase() !== "gs101") {
+      errors.push(
+        `The Frigate NVR preset requires a GS101 device (Tensor Edge TPU and Exynos MFC); it is not supported on ${options.deviceSoc}.`
+      );
+    } else if (options?.frigateSupported === false) {
       errors.push(
         "The selected release/rootfs does not include tpu-ctl, mfc-encode, and Docker Compose required by the Frigate NVR example."
       );
@@ -309,22 +315,31 @@ export function validateHeadlessConfig(
       errors.push("Frigate example bootstrap requires a verified SHA-256 digest for the pinned repository archive.");
     }
     if (cfg.frigate.cameraMode === "internal") {
-      const tokens = cfg.frigate.cameras
-        .split(",")
-        .map((s) => s.trim())
-        .filter(Boolean);
-      if (tokens.length < 1 || tokens.length > 2) {
-        errors.push("GS101 ISP supports 1 or 2 concurrent internal cameras for Frigate.");
-      }
-      for (const tok of tokens) {
-        if (!CAMERA_TOKEN_RE.test(tok)) {
-          errors.push(`Unsupported Frigate camera alias: '${tok}'`);
-        }
-      }
-      if (options?.allowedCameraIds && !options.allowedCameraIds.includes(cfg.frigate.cameras)) {
-        warnings.push(
-          `Custom camera combination '${cfg.frigate.cameras}' is outside the curated presets for this device; verify sensor IDs with 'camera-ctl list-cameras'.`
+      const noInternalCameras =
+        options?.frigateInternalCameraSupported === false ||
+        (options?.allowedCameraIds !== undefined && options.allowedCameraIds.length === 0);
+      if (noInternalCameras) {
+        errors.push(
+          "Internal phone cameras for Frigate are only supported on verified GS101 devices with camera presets; select External RTSP only or disable Frigate."
         );
+      } else {
+        const tokens = cfg.frigate.cameras
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean);
+        if (tokens.length < 1 || tokens.length > 2) {
+          errors.push("GS101 ISP supports 1 or 2 concurrent internal cameras for Frigate.");
+        }
+        for (const tok of tokens) {
+          if (!CAMERA_TOKEN_RE.test(tok)) {
+            errors.push(`Unsupported Frigate camera alias: '${tok}'`);
+          }
+        }
+        if (options?.allowedCameraIds && !options.allowedCameraIds.includes(cfg.frigate.cameras)) {
+          warnings.push(
+            `Custom camera combination '${cfg.frigate.cameras}' is outside the curated presets for this device; verify sensor IDs with 'camera-ctl list-cameras'.`
+          );
+        }
       }
     }
     const { width, height, fps, bitrate, powerState } = cfg.frigate;

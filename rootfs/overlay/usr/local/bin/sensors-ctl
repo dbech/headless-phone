@@ -1,17 +1,21 @@
 #!/usr/bin/env python3
-"""Pixel 6 / 6 Pro (GS101) Always-On Compute (AoC) Context Hub Sensors CLI.
+"""Pixel AoC USF Context Hub Sensors CLI (Tensor GS101 / Tensor G5).
 
-Streams all 38 hardware & fused sensors from the AoC DSP (`/dev/acd-com.google.usf`
-via `aoc_channel_dev`) directly on vanilla Debian arm64 Linux — Accelerometer
-(LSM6DSR), Gyroscope, Magnetometer (dual MMC56X3X), Barometer (ICP-10101),
-Ambient Light & Proximity (TMD3719), Rear Spectral Light (VD6282), Gravity,
-Rotation Vector, Step Counter, IMU/Baro Temperatures, and more — with zero
-Android init, zero servicemanager, and zero proprietary binary redistribution.
+Streams hardware & fused sensors from the Google Always-On Compute (AoC) DSP
+(`/dev/acd-com.google.usf` via `aoc_channel_dev`) directly on vanilla Debian
+arm64 Linux across Pixel Tensor platforms (Pixel 6 / 6 Pro GS101 and
+Pixel 10 Pro Fold Tensor G5 `rango` / `lga`) — Accelerometer, Gyroscope,
+Magnetometer, Barometer, Ambient Light & Proximity, Spectral Light, Gravity,
+Rotation Vector, Step Counter, Hinge Angle (`TYPE_HINGE_ANGLE`), IMU/Baro
+Temperatures, and more — with zero Android init, zero servicemanager, and
+zero proprietary binary redistribution. Also reports the foldable hinge Hall
+switch (`hall_sensor` `SW_LID`) on foldable devices.
 
 Subcommands:
   setup    Prepare ephemeral /run/headless-bionic runtime from super (idempotent).
   teardown Remove /run/headless-bionic runtime artifacts.
-  status   Check aoc_channel_dev binding, /dev/acd-com.google.usf, and worker readiness.
+  status   Check AoC USF binding, /dev/acd-com.google.usf, hinge Hall, and readiness.
+  hinge    Read live foldable hinge Hall switch state (hall_sensor SW_LID).
   list     List all AoC USF sensors reported by sensors.usf.so.
   read     Sample one or more sensors and print latest readings (human or JSON).
   stream   Continuously stream sensor samples (plain text or NDJSON).
@@ -34,6 +38,12 @@ from typing import Any
 DEFAULT_LIB_DIR = pathlib.Path("/usr/local/lib/headless-sensors")
 DEFAULT_RUNTIME_DIR = pathlib.Path("/run/headless-bionic")
 DEFAULT_USF_SYSFS = pathlib.Path("/sys/devices/platform/19000000.aoc/com.google.usf")
+DEFAULT_USF_DEV = pathlib.Path("/dev/acd-com.google.usf")
+DEFAULT_VENDOR_HAL = pathlib.Path("/vendor/lib64/sensors.usf.so")
+DEFAULT_AOC_BUS_DEVICES = pathlib.Path("/sys/bus/aoc/devices")
+DEFAULT_PLATFORM_DEVICES = pathlib.Path("/sys/devices/platform")
+DEFAULT_HALL_DRIVER_DIR = pathlib.Path("/sys/bus/platform/drivers/hall_sensor")
+DEFAULT_PROC_INPUT_DEVICES = pathlib.Path("/proc/bus/input/devices")
 DEFAULT_PERSIST_DEV = pathlib.Path("/dev/disk/by-partlabel/persist")
 
 # Friendly sensor aliases -> Android sensor type IDs
@@ -55,6 +65,7 @@ SENSOR_ALIASES: dict[str, int] = {
     "step_detector": 18,
     "step_counter": 19,
     "tilt": 22,
+    "hinge": 36,
     "imu_temp": 65538,
     "baro_temp": 65539,
     "rear_light": 65545,
@@ -75,6 +86,7 @@ TYPE_UNITS: dict[int, tuple[str, int]] = {
     15: ("quat", 4),
     16: ("rad/s", 6),
     19: ("steps", 1),
+    36: ("deg", 1),
     65538: ("C", 1),
     65539: ("C", 1),
     65545: ("lux", 1),
@@ -98,10 +110,76 @@ def _load_bionic_helper() -> Any:
     raise RuntimeError("unable to locate headless_bionic.py")
 
 
-def get_usf_driver(usf_sysfs: pathlib.Path = DEFAULT_USF_SYSFS) -> str | None:
+def _read_text(path: pathlib.Path) -> str | None:
+    try:
+        val = path.read_text(encoding="utf-8", errors="replace").strip()
+        return val if val else None
+    except OSError:
+        return None
+
+
+def _parse_hex_bitmap(text: str | None, *, word_bits: int = 64) -> int | None:
+    if not text:
+        return None
+    tokens = text.strip().split()
+    if not tokens:
+        return 0
+    mask = 0
+    for tok in tokens:
+        try:
+            word = int(tok, 16)
+        except ValueError:
+            return None
+        mask = (mask << word_bits) | word
+    return mask
+
+
+def discover_usf_sysfs(
+    aoc_bus_devices: pathlib.Path | None = None,
+    platform_dir: pathlib.Path | None = None,
+) -> pathlib.Path:
+    """Discover the AoC USF device sysfs path across GS101 and Tensor G5.
+
+    Checks `/sys/bus/aoc/devices/com.google.usf` first (resolving symlinks to
+    `/sys/devices/platform/<addr>.aoc/com.google.usf`), then globs
+    `/sys/devices/platform/*.aoc/com.google.usf`, and finally falls back to
+    `DEFAULT_USF_SYSFS` (GS101 `19000000.aoc`).
+    """
+    if aoc_bus_devices is None:
+        aoc_bus_devices = DEFAULT_AOC_BUS_DEVICES
+    if platform_dir is None:
+        platform_dir = DEFAULT_PLATFORM_DEVICES
+
+    bus_entry = aoc_bus_devices / "com.google.usf"
+    try:
+        if bus_entry.exists():
+            return bus_entry.resolve() if bus_entry.is_symlink() else bus_entry
+    except OSError:
+        pass
+
+    try:
+        if platform_dir.is_dir():
+            for cand in sorted(platform_dir.glob("*.aoc/com.google.usf")):
+                try:
+                    if cand.exists():
+                        return cand.resolve() if cand.is_symlink() else cand
+                except OSError:
+                    continue
+    except OSError:
+        pass
+
+    return DEFAULT_USF_SYSFS
+
+
+def get_usf_driver(usf_sysfs: pathlib.Path | None = None) -> str | None:
+    if usf_sysfs is None:
+        usf_sysfs = discover_usf_sysfs()
     drv = usf_sysfs / "driver"
-    if drv.is_symlink():
-        return drv.resolve().name
+    try:
+        if drv.is_symlink():
+            return drv.resolve().name
+    except OSError:
+        return None
     return None
 
 
@@ -110,14 +188,18 @@ USF_AOC_DEVICES = ("com.google.usf", "com.google.usf.non_wake_up", "usf_sh_mem_d
 
 
 def ensure_aoc_channel_driver(
-    usf_sysfs: pathlib.Path = DEFAULT_USF_SYSFS,
-    drivers_dir: pathlib.Path = DEFAULT_AOC_BUS_DRIVERS,
+    usf_sysfs: pathlib.Path | None = None,
+    drivers_dir: pathlib.Path | None = None,
 ) -> str | None:
     """Ensure com.google.usf is bound to `aoc_chan` (aoc_channel_dev), not `aoc_char`.
 
     Uses scoped per-device sysfs unbind/bind rather than unloading `aoc_char_dev`
     so unrelated AoC char clients remain undisturbed.
     """
+    if usf_sysfs is None:
+        usf_sysfs = discover_usf_sysfs()
+    if drivers_dir is None:
+        drivers_dir = DEFAULT_AOC_BUS_DRIVERS
     cur = get_usf_driver(usf_sysfs)
     if cur == "aoc_chan":
         return cur
@@ -146,6 +228,161 @@ def ensure_aoc_channel_driver(
     return get_usf_driver(usf_sysfs)
 
 
+def _find_hall_input_device(proc_input_devices: pathlib.Path) -> tuple[str | None, str | None]:
+    """Locate the foldable `hall effect sensor` event node in /proc/bus/input/devices."""
+    raw = _read_text(proc_input_devices)
+    if not raw:
+        return None, None
+
+    blocks: list[list[str]] = []
+    cur: list[str] = []
+    for line in raw.splitlines():
+        s = line.strip()
+        if not s:
+            if cur:
+                blocks.append(cur)
+                cur = []
+        else:
+            cur.append(s)
+    if cur:
+        blocks.append(cur)
+
+    tier0: list[tuple[str | None, str]] = []
+    tier1: list[tuple[str | None, str]] = []
+    for block in blocks:
+        name: str | None = None
+        event_node: str | None = None
+        ev_mask: int | None = None
+        sw_mask: int | None = None
+        for s in block:
+            if s.startswith("N: Name="):
+                name = s[len("N: Name=") :].strip().strip('"')
+            elif s.startswith("H: Handlers="):
+                for tok in s[len("H: Handlers=") :].split():
+                    if tok.startswith("event") and tok[5:].isdigit():
+                        event_node = f"/dev/input/{tok}"
+                        break
+            elif s.startswith("B: EV="):
+                ev_mask = _parse_hex_bitmap(s[len("B: EV=") :])
+            elif s.startswith("B: SW="):
+                sw_mask = _parse_hex_bitmap(s[len("B: SW=") :])
+        if not name:
+            continue
+        name_l = name.lower()
+        has_ev_sw = ev_mask is not None and bool((ev_mask >> 5) & 1)
+        has_sw_lid = sw_mask is not None and bool(sw_mask & 1)
+        if name_l == "hall effect sensor":
+            tier0.append((event_node, name))
+        elif "hall" in name_l and (sw_mask is None or has_sw_lid) and (ev_mask is None or has_ev_sw):
+            tier1.append((event_node, name))
+
+    for tier in (tier0, tier1):
+        if tier:
+            return tier[0]
+    return None, None
+
+
+def read_hinge_hall_status(
+    hall_driver_dir: pathlib.Path | None = None,
+    platform_dir: pathlib.Path | None = None,
+    proc_input_devices: pathlib.Path | None = None,
+) -> dict[str, Any]:
+    """Read foldable hinge Hall sensor status (`hall_sensor` sysfs + input device).
+
+    Non-invasive: only reads sysfs `state` (RO) and `/proc/bus/input/devices`.
+    `state == 0` indicates open/unfolded (`folded=False`); `state == 1` indicates
+    closed/folded (`folded=True`).
+    """
+    if hall_driver_dir is None:
+        hall_driver_dir = DEFAULT_HALL_DRIVER_DIR
+    if platform_dir is None:
+        platform_dir = DEFAULT_PLATFORM_DEVICES
+    if proc_input_devices is None:
+        proc_input_devices = DEFAULT_PROC_INPUT_DEVICES
+
+    sysfs_path: pathlib.Path | None = None
+    driver_ctrl_entries = {"bind", "unbind", "uevent", "module"}
+
+    try:
+        if hall_driver_dir.is_dir():
+            for entry in sorted(hall_driver_dir.iterdir()):
+                if entry.name in driver_ctrl_entries:
+                    continue
+                try:
+                    if (entry / "state").is_file():
+                        sysfs_path = entry.resolve() if entry.is_symlink() else entry
+                        break
+                except OSError:
+                    continue
+    except OSError:
+        pass
+
+    if sysfs_path is None:
+        try:
+            if platform_dir.is_dir():
+                for entry in sorted(platform_dir.iterdir()):
+                    if "hall" not in entry.name.lower():
+                        continue
+                    try:
+                        if (entry / "state").is_file():
+                            sysfs_path = entry.resolve() if entry.is_symlink() else entry
+                            break
+                    except OSError:
+                        continue
+        except OSError:
+            pass
+
+    state_val: int | None = None
+    if sysfs_path is not None:
+        raw_state = _read_text(sysfs_path / "state")
+        if raw_state is not None:
+            try:
+                state_val = int(raw_state.split()[0], 0)
+            except ValueError:
+                state_val = None
+
+    folded: bool | None
+    posture: str | None
+    if state_val == 0:
+        folded = False
+        posture = "unfolded"
+    elif state_val == 1:
+        folded = True
+        posture = "folded"
+    else:
+        folded = None
+        posture = None
+
+    input_event, input_name = _find_hall_input_device(proc_input_devices)
+    present = bool(sysfs_path is not None or input_event is not None or input_name is not None)
+    return {
+        "present": present,
+        "sysfs_path": str(sysfs_path) if sysfs_path is not None else None,
+        "state": state_val,
+        "folded": folded,
+        "posture": posture,
+        "input_event": input_event,
+        "input_name": input_name,
+    }
+
+
+def _format_hinge_hall_summary(info: dict[str, Any]) -> str:
+    if info["folded"] is False:
+        desc = "unfolded (open, state=0)"
+    elif info["folded"] is True:
+        desc = "folded (closed, state=1)"
+    elif info["state"] is not None:
+        desc = f"unknown (state={info['state']})"
+    else:
+        desc = "state unavailable"
+    extras: list[str] = []
+    if info.get("input_event"):
+        extras.append(str(info["input_event"]))
+    elif info.get("sysfs_path"):
+        extras.append(str(info["sysfs_path"]))
+    return f"{desc} [{', '.join(extras)}]" if extras else desc
+
+
 def select_sensor_handles(
     sensors: list[dict[str, Any]],
     spec: str,
@@ -155,7 +392,7 @@ def select_sensor_handles(
     if not tokens:
         tokens = list(DEFAULT_READ_GROUP)
     if "all" in tokens:
-        return [s for s in sensors if s.get("type") in (1, 2, 4, 5, 6, 8, 9, 10, 11, 19, 65538, 65539, 65545)]
+        return [s for s in sensors if s.get("type") in (1, 2, 4, 5, 6, 8, 9, 10, 11, 19, 36, 65538, 65539, 65545)]
 
     chosen: list[dict[str, Any]] = []
     seen_handles: set[int] = set()
@@ -273,7 +510,9 @@ def _fetch_sensor_list(args: argparse.Namespace, bio: Any, paths: dict[str, path
 def cmd_setup(args: argparse.Namespace) -> int:
     bio = _load_bionic_helper()
     res = bio.setup_runtime(pathlib.Path(args.runtime_dir), force=args.force)
-    drv = ensure_aoc_channel_driver()
+    usf_sysfs = discover_usf_sysfs()
+    drv = ensure_aoc_channel_driver(usf_sysfs)
+    res["usf_sysfs"] = str(usf_sysfs)
     res["usf_driver"] = drv
     print(json.dumps(res, indent=2))
     return 0
@@ -290,17 +529,21 @@ def cmd_status(args: argparse.Namespace) -> int:
     bio = _load_bionic_helper()
     runtime_dir = pathlib.Path(args.runtime_dir)
     lib_dir = pathlib.Path(args.lib_dir)
-    usf_dev = pathlib.Path("/dev/acd-com.google.usf")
-    drv = get_usf_driver()
-    data = {
+    usf_dev = DEFAULT_USF_DEV
+    usf_sysfs = discover_usf_sysfs()
+    drv = get_usf_driver(usf_sysfs)
+    hinge_hall = read_hinge_hall_status()
+    data: dict[str, Any] = {
         "usf_device": str(usf_dev),
         "usf_present": usf_dev.exists(),
+        "usf_sysfs": str(usf_sysfs),
         "usf_driver": drv,
         "aoc_channel_ok": drv == "aoc_chan",
-        "vendor_hal_present": pathlib.Path("/vendor/lib64/sensors.usf.so").is_file(),
+        "vendor_hal_present": DEFAULT_VENDOR_HAL.is_file(),
         "worker_present": (lib_dir / "headless-sensors-worker").is_file(),
         "bionic_ready": bio.is_runtime_ready(runtime_dir),
         "persist_partition_present": DEFAULT_PERSIST_DEV.exists(),
+        "hinge_hall": hinge_hall,
     }
     data["ready"] = bool(
         data["usf_present"] and data["aoc_channel_ok"] and data["vendor_hal_present"] and data["worker_present"]
@@ -310,9 +553,43 @@ def cmd_status(args: argparse.Namespace) -> int:
     else:
         print(f"AoC Context Hub Sensors: {'READY' if data['ready'] else 'NOT READY'}")
         print(f"  USF device:     {data['usf_device']} (driver={drv or 'none'})")
+        print(f"  USF sysfs:      {data['usf_sysfs']}")
         print(f"  Worker binary:  {'present' if data['worker_present'] else 'missing'}")
         print(f"  Bionic runtime: {'ready' if data['bionic_ready'] else 'not staged (auto-stages on run)'}")
+        if hinge_hall["present"]:
+            print(f"  Hinge Hall:     {_format_hinge_hall_summary(hinge_hall)}")
     return 0 if data["ready"] else 1
+
+
+def cmd_hinge(args: argparse.Namespace) -> int:
+    info = read_hinge_hall_status()
+    if not info["present"]:
+        msg = "no foldable hinge Hall sensor detected (hall_sensor not present)"
+        if args.json:
+            payload = dict(info)
+            payload["error"] = msg
+            print(json.dumps(payload, indent=2))
+        else:
+            print(f"sensors-ctl: {msg}", file=sys.stderr)
+        return 1
+
+    if args.json:
+        print(json.dumps(info, indent=2))
+    else:
+        if info["folded"] is False:
+            posture = "unfolded (open)"
+        elif info["folded"] is True:
+            posture = "folded (closed)"
+        else:
+            posture = "unknown"
+        state_s = str(info["state"]) if info["state"] is not None else "unknown"
+        print(f"Hinge Hall Sensor: {posture} (state={state_s})")
+        if info["sysfs_path"]:
+            print(f"  Sysfs path:  {info['sysfs_path']}")
+        if info["input_event"]:
+            name_suffix = f" ({info['input_name']})" if info["input_name"] else ""
+            print(f"  Input event: {info['input_event']}{name_suffix}")
+    return 0
 
 
 def cmd_list(args: argparse.Namespace) -> int:
@@ -442,7 +719,10 @@ def cmd_stream(args: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="sensors-ctl", description="Pixel 6 / 6 Pro AoC Context Hub Always-On Sensors CLI")
+    p = argparse.ArgumentParser(
+        prog="sensors-ctl",
+        description="Pixel AoC USF Context Hub Sensors CLI (GS101 / Tensor G5)",
+    )
     p.add_argument("--runtime-dir", default=str(DEFAULT_RUNTIME_DIR), help="Bionic runtime staging dir")
     p.add_argument("--lib-dir", default=str(DEFAULT_LIB_DIR), help="Worker + shim install dir")
     p.add_argument("--json", action="store_true", help="Emit JSON output")
@@ -453,14 +733,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_setup.set_defaults(func=cmd_setup)
 
     sub.add_parser("teardown", help="Remove ephemeral bionic runtime").set_defaults(func=cmd_teardown)
-    sub.add_parser("status", help="Check AoC USF sensor readiness").set_defaults(func=cmd_status)
+
+    p_status = sub.add_parser("status", help="Check AoC USF sensor and hinge Hall readiness")
+    p_status.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Emit JSON output")
+    p_status.set_defaults(func=cmd_status)
+
+    p_hinge = sub.add_parser("hinge", help="Read live foldable hinge Hall switch state (hall_sensor)")
+    p_hinge.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Emit JSON output")
+    p_hinge.set_defaults(func=cmd_hinge)
+
     sub.add_parser("list", help="List all AoC USF sensors").set_defaults(func=cmd_list)
 
     p_read = sub.add_parser("read", help="Sample one or more sensors")
     p_read.add_argument(
         "--sensors",
         default=",".join(DEFAULT_READ_GROUP),
-        help="Comma-separated aliases (accel,gyro,mag,baro,light,prox,imu_temp,baro_temp,rear_light,all), type IDs, or handles",
+        help="Comma-separated aliases (accel,gyro,mag,baro,light,prox,hinge,imu_temp,baro_temp,rear_light,all), type IDs, or handles",
     )
     p_read.add_argument("--samples", type=int, default=3, help="Target samples per sensor (default: 3)")
     p_read.add_argument("--rate", type=float, default=20.0, help="Sampling rate in Hz (default: 20)")

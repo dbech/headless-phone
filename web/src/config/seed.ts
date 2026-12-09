@@ -196,7 +196,10 @@ export function buildNoCloudSeed(
   cfg: HeadlessConfig,
   options?: {
     instanceId?: string;
+    deviceSoc?: string;
+    allowedCameraIds?: string[];
     frigateSupported?: boolean;
+    frigateInternalCameraSupported?: boolean;
     supportsChargeLimit?: boolean;
     selectedReleaseTag?: string | null;
     rootfsCliLayout?: "descriptive" | "legacy" | "mixed" | "none";
@@ -204,7 +207,10 @@ export function buildNoCloudSeed(
   }
 ): NoCloudSeedFiles {
   const validation = validateHeadlessConfig(cfg, {
+    deviceSoc: options?.deviceSoc,
+    allowedCameraIds: options?.allowedCameraIds,
     frigateSupported: options?.frigateSupported,
+    frigateInternalCameraSupported: options?.frigateInternalCameraSupported,
     selectedReleaseTag: options?.selectedReleaseTag,
     rootfsCliLayout: options?.rootfsCliLayout,
   });

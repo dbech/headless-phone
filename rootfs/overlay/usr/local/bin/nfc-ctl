@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""NFC reader CLI supporting both bare-metal ST21NFC NCI 2.0 and Linux NFC Generic Netlink.
+"""NFC reader CLI supporting both bare-metal ST21NFC / ST54L NCI 2.0 and Linux NFC Generic Netlink.
 
 Backends (auto-selected):
-  1. Pixel 6 / 6 Pro (GS101) STMicroelectronics ST21NFC (`/dev/st21nfc`) via
-     direct NFC Forum NCI 2.0 character device protocol.
+  1. Pixel 6-10 (GS101 / Tensor G5) STMicroelectronics ST21NFC / ST54L
+     (`/dev/st21nfc`) via direct NFC Forum NCI 2.0 character device protocol.
   2. Standard mainline Linux NFC subsystem (`/sys/class/nfc/nfc*`, e.g. Sony
      Xperia 1 IV `pdx223` NXP SN1X0 `nxp-nci_i2c` at `4-0028`) via pure-Python
      Linux Generic Netlink (`NETLINK_GENERIC`, family `"nfc"`) — zero external
@@ -42,7 +42,7 @@ except ImportError:
 DEFAULT_DEVICE = "/dev/st21nfc"
 DEFAULT_NFC_SYSFS = pathlib.Path("/sys/class/nfc")
 
-# drivers/nfc/st21nfc.h: _IOR(0xEA, nr, unsigned int)
+# drivers/nfc/st21nfc.h (Pixel 6-10 / GS101 6.1 and Tensor G5 6.18): _IOR(0xEA, nr, unsigned int)
 ST21NFC_GET_WAKEUP = 0x8004EA01
 ST21NFC_PULSE_RESET = 0x8004EA02
 ST21NFC_SET_POLARITY_RISING = 0x8004EA03
@@ -876,7 +876,7 @@ def _select_backend(device_arg: str | None, nfc_sysfs: pathlib.Path = DEFAULT_NF
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="nfc-ctl",
-        description="NFC reader CLI (ST21NFC /dev/st21nfc NCI 2.0 or mainline Linux NFC Generic Netlink).",
+        description="NFC reader CLI (Pixel 6-10 ST21NFC / ST54L /dev/st21nfc NCI 2.0 or mainline Linux NFC Generic Netlink).",
     )
     p.add_argument(
         "--device",
@@ -885,7 +885,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    sp_i = sub.add_parser("info", help="Query NFC controller info, protocols, and driver details")
+    sp_i = sub.add_parser("info", help="Query NFC controller info (ST21NFC / ST54L NCI 2.0 or Linux NFC netlink)")
     sp_i.add_argument("--json", action="store_true")
 
     sp_p = sub.add_parser("poll", help="Poll for NFC-A/B/F/V tags and print UIDs")

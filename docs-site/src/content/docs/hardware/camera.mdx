@@ -188,3 +188,15 @@ os.close(r1)
 
   `headless-phone` ships `kernel.pid_max = 32768` and `vm.max_map_count = 1048576` in `/etc/sysctl.d/90-headless-phone.conf` (see [System Services & Customization](/operations/system-services/#kernel-sysctls--android-compatibility)). Before launching the camera worker, `camera-ctl` checks `/proc/sys/kernel/pid_max`, the current PID, and `/proc/sys/vm/max_map_count` and prints a non-fatal warning to `stderr` if either value is unsafe. On older installs, after running `os-upgrade`, check whether `/etc/sysctl.d/90-headless-phone.conf.headless-new` was staged alongside the active config (`sysctl --system` ignores `.headless-new` files); merge `kernel.pid_max = 32768` and `vm.max_map_count = 1048576` into `/etc/sysctl.d/90-headless-phone.conf`, then apply immediately with `sudo /usr/sbin/sysctl --system`.
 </Aside>
+
+## Pixel 10 Pro Fold (`rango` / Tensor G5 Dublin ISP)
+
+On Pixel 10 Pro Fold (`rango`), the Tensor G5 `lwis` kernel driver is verified live on Debian 13 (`Linux 6.18.66 LTS`), exposing **29 `/dev/lwis-*` Dublin ISP camera nodes** across all **5 physical image sensors**:
+
+- **`barghest`** — Rear wide
+- **`imentet`** — Rear ultrawide
+- **`dokkaebi-tele`** — Rear 5× telephoto
+- **`svarog-outer`** — Cover (outer) front camera
+- **`svarog`** — Inner folding display front camera
+
+The rear dual-LED flash (`/dev/lwis-flash-lm3644`) is already verified live via [`flashlight`](/hardware/audio-haptics-sensors/#dual-led-rear-torch-flashlight), and the LWIS SPI ToF node (`/dev/lwis-tof-tarasque`) is detected cleanly by [`tof-range`](/hardware/audio-haptics-sensors/#laser-time-of-flight-tof-range). Full Bionic capture runtime verification against Tensor G5's Dublin Camera HAL is tracked as ongoing work (full `camera-ctl` snapshot/streaming is currently verified on GS101 `raven`).

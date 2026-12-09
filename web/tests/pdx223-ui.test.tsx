@@ -8,6 +8,7 @@ import { createDefaultConfig } from "../src/config/schema";
 import { WebUsbFastbootClient } from "../src/fastboot/client";
 import { evaluatePreflight } from "../src/fastboot/preflight";
 import { getDeviceProfile } from "../src/types/devices";
+import { createEmptyVbmetaSelection, createInitialImageSelection } from "../src/types/image-selection";
 
 afterEach(() => {
   cleanup();
@@ -41,6 +42,7 @@ describe("Sony Xperia 1 IV (pdx223 / XQ-CT72) UI flows", () => {
       "Google Pixel 6 Pro (raven)",
       "Sony Xperia 1 IV (pdx223)",
       "Google Pixel 6 (oriole) — experimental",
+      "Google Pixel 10 Pro Fold (rango) — experimental",
     ]);
     fireEvent.click(expCheckbox);
     expect(optionTexts()).toEqual(["Google Pixel 6 Pro (raven)", "Sony Xperia 1 IV (pdx223)"]);
@@ -242,14 +244,26 @@ describe("Sony Xperia 1 IV (pdx223 / XQ-CT72) UI flows", () => {
       this.removeAttribute("open");
     });
 
+    const autoSelection = createInitialImageSelection();
+    const customSelection = {
+      ...createInitialImageSelection(),
+      vbmeta: {
+        ...createEmptyVbmetaSelection("custom"),
+        file: new File(["vbmeta"], "stock-pdx223-vbmeta.img"),
+      },
+    };
+    const skipSelection = {
+      ...createInitialImageSelection(),
+      vbmeta: createEmptyVbmetaSelection("skip"),
+    };
+
     const { rerender } = render(
       <CliExportDialog
         open={true}
         onClose={vi.fn()}
         device={pdx223}
         config={cfg}
-        bootOnly={false}
-        vbmetaMode="auto"
+        imageSelection={autoSelection}
         targetSlot="a"
         frigateSupported={false}
       />
@@ -263,9 +277,7 @@ describe("Sony Xperia 1 IV (pdx223 / XQ-CT72) UI flows", () => {
         onClose={vi.fn()}
         device={pdx223}
         config={cfg}
-        bootOnly={false}
-        vbmetaMode="custom"
-        customVbmetaFileName="stock-pdx223-vbmeta.img"
+        imageSelection={customSelection}
         targetSlot="a"
         frigateSupported={false}
       />
@@ -279,8 +291,7 @@ describe("Sony Xperia 1 IV (pdx223 / XQ-CT72) UI flows", () => {
         onClose={vi.fn()}
         device={pdx223}
         config={cfg}
-        bootOnly={false}
-        vbmetaMode="skip"
+        imageSelection={skipSelection}
         targetSlot="a"
         frigateSupported={false}
       />

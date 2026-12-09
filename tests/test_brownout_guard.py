@@ -631,6 +631,196 @@ class TestTelemetryAndClassification(unittest.TestCase):
             self.assertIsNone(tel.temp_decidegc)
             self.assertTrue(any("qcom-battmgr-bat/temp" in err for err in tel.errors))
 
+    def test_sysfs_enodata_and_typeerror_never_crash_watchdog(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            sysfs = _write_sysfs(
+                root / "sys",
+                battery={
+                    "present": "1",
+                    "capacity": "12",
+                    "status": "Discharging",
+                    "current_now": "-800000",
+                    "voltage_now": "3600000",
+                    "temp": "320",
+                },
+                usb={
+                    "online": "1",
+                    "type": "USB_PD_PPS",
+                    "usb_type": "Unknown [PD_PPS]",
+                    "input_current_limit": "3000000",
+                },
+            )
+            state_file = root / "state.json"
+            logger, records = _make_logger()
+            ctrl = FakeController(active={"frigate-camera.service"})
+            guard = hbg.BrownoutGuard(
+                hbg.GuardConfig(sustained_seconds=60),
+                sysfs_root=sysfs,
+                state_file=state_file,
+                controller=ctrl,
+                logger=logger,
+            )
+
+            orig_read_text = pathlib.Path.read_text
+
+            def flaky_partial(self_path: pathlib.Path, *args, **kwargs) -> str:
+                if self_path.name in ("temp", "usb_type"):
+                    raise OSError(errno.ENODATA, "No data available")
+                if self_path.name in ("current_now", "input_current_limit"):
+                    raise TypeError("simulated Python 3.13 sysfs TypeError")
+                return orig_read_text(self_path, *args, **kwargs)
+
+            with mock.patch.object(pathlib.Path, "read_text", flaky_partial):
+                tel, assess = guard.step()
+
+            self.assertTrue(tel.battery_present)
+            self.assertEqual(tel.capacity, 12)
+            self.assertEqual(tel.voltage_mv, 3600)
+            self.assertIsNone(tel.current_ua)
+            self.assertIsNone(tel.temp_c)
+            self.assertTrue(tel.usb_online)
+            assert assess is not None
+            self.assertTrue(assess.is_draining)
+            self.assertTrue(assess.low_soc_condition)
+            self.assertEqual(ctrl.stop_calls, [])
+
+            # When both capacity and voltage_now raise ENODATA / TypeError, step skips safely.
+            def flaky_unusable(self_path: pathlib.Path, *args, **kwargs) -> str:
+                if self_path.name == "capacity":
+                    raise OSError(errno.ENODATA, "No data available")
+                if self_path.name == "voltage_now":
+                    raise TypeError("simulated Python 3.13 sysfs TypeError")
+                return orig_read_text(self_path, *args, **kwargs)
+
+            with mock.patch.object(pathlib.Path, "read_text", flaky_unusable):
+                tel2, assess2 = guard.step()
+            self.assertTrue(tel2.battery_present)
+            self.assertIsNone(assess2)
+            self.assertEqual(ctrl.stop_calls, [])
+            warns = [r.getMessage() for r in records if r.levelno == logging.WARNING]
+            self.assertTrue(any("telemetry unusable" in m for m in warns))
+
+    def test_rango_and_portable_external_supply_classification(self) -> None:
+        cfg = hbg.GuardConfig()
+
+        # 1. Pixel 10 (`rango` / max77779) USB_PD_PPS via `max77779-usb`, `max77779-wls`,
+        #    `main-charger` fallback for ICL, and secondary dual-battery cells ignored as external.
+        with tempfile.TemporaryDirectory() as td:
+            sysfs = _write_sysfs(
+                pathlib.Path(td),
+                battery={
+                    "type": "Battery",
+                    "present": "1",
+                    "capacity": "70",
+                    "status": "Not charging",
+                    "current_now": "0",
+                    "voltage_now": "4050000",
+                },
+                extra_ps={
+                    "maxfg_base": {"type": "Battery", "online": "1", "present": "1"},
+                    "maxfg_flip": {"type": "Battery", "online": "1", "present": "1"},
+                    "max77779-usb": {
+                        "type": "USB_PD_PPS",
+                        "online": "1",
+                        "usb_type": "Unknown SDP [PD_PPS]",
+                    },
+                    "max77779-wls": {"type": "Wireless", "online": "0"},
+                    "main-charger": {"type": "Unknown", "online": "1", "input_current_limit": "3000000"},
+                },
+                typec_partner_pd="yes",
+            )
+            tel = hbg.read_power_telemetry(sysfs)
+            self.assertTrue(tel.usb_online)
+            self.assertTrue(tel.external_power_online)
+            self.assertEqual(tel.usb_supply, "max77779-usb")
+            self.assertEqual(tel.usb_type, "PD_PPS")
+            self.assertEqual(tel.input_current_limit_ua, 3000000)
+            assess = hbg.assess_power(tel, cfg)
+            self.assertTrue(assess.is_charging_or_stable)
+            self.assertFalse(assess.is_weak_charger)
+
+        # 2. `*-usb` with Unknown type + `USB_PD_DRP` supply type + weak SDP detection
+        with tempfile.TemporaryDirectory() as td:
+            sysfs = _write_sysfs(
+                pathlib.Path(td),
+                battery={
+                    "type": "Battery",
+                    "present": "1",
+                    "capacity": "14",
+                    "status": "Not charging",
+                    "current_now": "-600000",
+                    "voltage_now": "3600000",
+                },
+                extra_ps={
+                    "da9188-usb": {
+                        "type": "Unknown",
+                        "online": "1",
+                        "usb_type": "Unknown [SDP] DCP",
+                    },
+                    "pd-source": {
+                        "type": "USB_PD_DRP",
+                        "online": "0",
+                    },
+                    "main-charger": {"type": "Unknown", "online": "1", "input_current_limit": "500000"},
+                },
+            )
+            tel = hbg.read_power_telemetry(sysfs)
+            self.assertTrue(tel.usb_online)
+            self.assertEqual(tel.usb_supply, "da9188-usb")
+            self.assertEqual(tel.usb_type, "SDP")
+            self.assertEqual(tel.input_current_limit_ua, 500000)
+            assess = hbg.assess_power(tel, cfg)
+            self.assertTrue(assess.is_weak_charger)
+
+        # 3. Wireless charging via `max77779-wls` (even if type is Unknown): external_power_online=True, usb_online=False
+        with tempfile.TemporaryDirectory() as td:
+            sysfs = _write_sysfs(
+                pathlib.Path(td),
+                battery={
+                    "type": "Battery",
+                    "present": "1",
+                    "capacity": "70",
+                    "status": "Not charging",
+                    "current_now": "0",
+                    "voltage_now": "4050000",
+                },
+                extra_ps={
+                    "max77779-usb": {"type": "USB", "online": "0"},
+                    "max77779-wls": {"type": "Unknown", "online": "1"},
+                },
+            )
+            tel = hbg.read_power_telemetry(sysfs)
+            self.assertFalse(tel.usb_online)
+            self.assertTrue(tel.external_power_online)
+            assess = hbg.assess_power(tel, cfg)
+            self.assertTrue(assess.is_charging_or_stable)
+            self.assertFalse(assess.is_weak_charger)
+
+        # 4. Unplugged with secondary batteries reporting online=1 must stay external_power_online=False
+        with tempfile.TemporaryDirectory() as td:
+            sysfs = _write_sysfs(
+                pathlib.Path(td),
+                battery={
+                    "type": "Battery",
+                    "present": "1",
+                    "capacity": "50",
+                    "status": "Discharging",
+                    "current_now": "-400000",
+                    "voltage_now": "3800000",
+                },
+                extra_ps={
+                    "maxfg_base": {"type": "Battery", "online": "1"},
+                    "maxfg_flip": {"type": "Battery", "online": "1"},
+                    "max77779-usb": {"type": "USB", "online": "0"},
+                    "max77779-wls": {"type": "Wireless", "online": "0"},
+                    "main-charger": {"type": "Mains", "online": "0"},
+                },
+            )
+            tel = hbg.read_power_telemetry(sysfs)
+            self.assertFalse(tel.usb_online)
+            self.assertFalse(tel.external_power_online)
+
 
 class TestGuardStateMachine(unittest.TestCase):
     def test_sustained_low_soc_shed_only_active_units_and_hysteresis_recovery(self) -> None:
@@ -2611,6 +2801,56 @@ class TestEdgeCasesAndCLI(unittest.TestCase):
             self.assertEqual(daemon.state.shed_units, [])
             self.assertFalse(daemon.state.shed_active)
             self.assertFalse(daemon.state.awaiting_manual_resume)
+
+    def test_dual_battery_fallback_when_primary_lacks_readings_or_not_present(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+
+            # Case 1: primary `battery` exists with present=1 but missing/ENODATA capacity & voltage_now;
+            # secondary `dualbatt` has valid critical readings -> fallback preserves brownout protection!
+            sysfs_enodata = root / "sys_enodata"
+            _write_sysfs(
+                sysfs_enodata,
+                battery={"type": "Battery", "present": "1", "status": "Discharging"},
+                extra_ps={
+                    "dualbatt": {
+                        "type": "Battery",
+                        "present": "1",
+                        "capacity": "11",
+                        "voltage_now": "3400000",
+                        "current_now": "-850000",
+                        "temp": "305",
+                    }
+                },
+            )
+            tel1 = hbg.read_power_telemetry(sysfs_enodata)
+            self.assertTrue(tel1.battery_present)
+            self.assertEqual(tel1.capacity, 11)
+            self.assertEqual(tel1.voltage_uv, 3400000)
+            self.assertEqual(tel1.current_ua, -850000)
+            self.assertEqual(tel1.temp_decidegc, 305)
+
+            # Case 2: primary `battery` reports present=0 while `dualbatt` reports present=1
+            sysfs_alt = root / "sys_alt"
+            _write_sysfs(
+                sysfs_alt,
+                battery={"type": "Battery", "present": "0"},
+                extra_ps={
+                    "dualbatt": {
+                        "type": "Battery",
+                        "present": "1",
+                        "capacity": "12",
+                        "status": "Discharging",
+                        "voltage_now": "3420000",
+                        "current_now": "-700000",
+                    }
+                },
+            )
+            tel2 = hbg.read_power_telemetry(sysfs_alt)
+            self.assertTrue(tel2.battery_present)
+            self.assertEqual(tel2.battery_supply, "dualbatt")
+            self.assertEqual(tel2.capacity, 12)
+            self.assertEqual(tel2.voltage_uv, 3420000)
 
 
 if __name__ == "__main__":

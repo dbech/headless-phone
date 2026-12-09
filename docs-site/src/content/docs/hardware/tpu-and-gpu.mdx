@@ -1,11 +1,14 @@
 ---
 title: Tensor Edge TPU & Mali-G78 GPU
-description: Compile and run INT8 TFLite models on the Google Tensor Edge TPU (Abrolhos, ~300 FPS at 0.31 W) with tpu-ctl and execute OpenCL 3.0 kernels on Mali-G78 MP20 (549.7 GFLOPS) with gpu-ctl.
+description: Compile and run INT8 TFLite models on the Google Tensor Edge TPU (Abrolhos, ~300 FPS at 0.31 W) with tpu-ctl and execute OpenCL 3.0 kernels on Mali-G78 MP20 (549.7 GFLOPS) or PowerVR DXT-48-1536 (831.36 GFLOPS) with gpu-ctl.
 ---
 
 import { Aside, Steps, Tabs, TabItem } from '@astrojs/starlight/components';
 
-Google Tensor GS101 packs two major compute accelerators: the **Abrolhos Edge TPU (NPU)** for ultra-low-power INT8 neural inference (~0.31 W), and an **ARM Mali-G78 MP20 GPU** with full **OpenCL 3.0** support (20 compute units @ 848 MHz, 11.5 GiB shared memory).
+Google Tensor SoCs pack dedicated compute accelerators alongside the CPU cores:
+
+- **Pixel 6 / 6 Pro (`raven` / GS101):** **Abrolhos Edge TPU** (`/dev/abrolhos`) for ultra-low-power INT8 neural inference (~0.31 W) and **ARM Mali-G78 MP20 GPU** (`/dev/mali0`) with full **OpenCL 3.0** compute (20 CUs @ 848 MHz, 11.5 GiB shared memory).
+- **Pixel 10 Pro Fold (`rango` / Tensor G5 `lga`):** **Buenos Edge TPU** (`/dev/buenos`, booted prod firmware `1.1 vii=3 kci=3 cl=925724637` live), **GXP Aurora DSP** (`gxp_ganymede`, `/dev/gxp`, loaded `gxp-ganymede.fw` + 3 DSP core firmwares live), and **Imagination PowerVR D-Series DXT-48-1536 GPU** (`/dev/dri/renderD128`, `pvrsrvkm` `34f00000.gpu0` + `gpu_pf_state`, **OpenCL 3.0** live-verified on Dec 2026 QPR2 firmware at **831.36 FP32 GFLOPS / 12.57 GB/s SAXPY**).
 
 ---
 
@@ -89,6 +92,13 @@ Top-level options (must precede subcommand): `--runtime-dir <PATH>` (default `/r
 
 *(Note: `--power-state` accepts `0..7`; higher values request higher DarwiNN DVFS clock states, with `6` balancing throughput and power and `7` delivering peak burst speed.)*
 
+### Pixel 10 Pro Fold (`rango` / Buenos Edge TPU & GXP Aurora DSP)
+
+On Tensor G5 (`rango`), both accelerators initialize cleanly from read-only `/vendor` firmware on Debian 13 (`Linux 6.18.66 LTS`):
+
+- **Edge TPU (`buenos`, `/dev/buenos`, `/sys/class/edgetpu/buenos`):** Booted production firmware `/vendor/firmware/edgetpu-buenos.fw` (`1.1 vii=3 kci=3 cl=925724637`) live on `rango`. `tpu-ctl status` / `tpu-ctl info` auto-detects the Tensor G5 Buenos backend, sysfs counters, and staged Bionic runtime paths; full Buenos on-device compiler/inference runtime verification is tracked as ongoing work.
+- **GXP Aurora DSP (`gxp_ganymede`, `/dev/gxp`):** Loaded `/vendor/firmware/gxp-ganymede.fw` plus 3 DSP core firmwares live on `rango` (audited by `hw-status`).
+
 ---
 
 ## Mali-G78 MP20 OpenCL 3.0 GPU (`gpu-ctl`)
@@ -145,4 +155,16 @@ Top-level options (must precede subcommand): `--runtime-dir /run/headless-bionic
   ARM's proprietary `/vendor/lib64/egl/libGLES_mali.so` formats its sync timeline name into a 32-byte buffer (`snprintf(buf, 32, "malitl_%d_%p", getpid(), ctx)`). With ARM64 TBI-tagged heap pointers, any PID above `99999` overflows the 31-character limit and causes OpenCL initialization to fail with `CL_OUT_OF_HOST_MEMORY` (`-6`).
 
   `headless-phone` sets `kernel.pid_max = 32768` (matching stock Android) and `vm.max_map_count = 1048576` (matching GrapheneOS VMA headroom for `hardened_malloc` Bionic runtimes) in `/etc/sysctl.d/90-headless-phone.conf`. `gpu-ctl` emits a non-fatal warning on `stderr` (never polluting `--json` `stdout`) before launching the worker if `kernel.pid_max > 99999`, the current PID exceeds `99999`, or `vm.max_map_count < 262144`. Apply immediately with `sudo /usr/sbin/sysctl --system`.
+</Aside>
+
+### Pixel 10 Pro Fold (`rango` / PowerVR DXT-48-1536 OpenCL 3.0 GPU)
+
+`gpu-ctl` automatically detects the **Imagination PowerVR D-Series DXT-48-1536** backend (`/dev/dri/renderD128`, `pvrsrvkm` `34f00000.gpu0` + `gpu_pf_state`, RGX ABI 41) and executes OpenCL 3.0 kernels directly over the device's read-only `/vendor` driver.
+
+- **Verified live (`rango`, Dec 2026 QPR2 `rango-install-2026120600` / `deepspace-17.4-16433848`):**
+  - `/dev/dri/renderD128` + `sudo gpu-ctl --json info` reports **Imagination PowerVR D-Series DXT-48-1536** (`OpenCL 3.0`, driver `26.1@6967606`, **6 Compute Units @ 1094 MHz**, **15.5 GB** global memory).
+  - `sudo gpu-ctl --json bench` measured **831.36 FP32 GFLOPS** and **12.57 GB/s SAXPY** memory bandwidth (**0 verify errors**).
+
+<Aside type="caution" title="Matching Dec 2026 QPR2 (17-qpr2-muzel) /vendor firmware required">
+  PowerVR's signed RGX firmware (`/vendor/firmware/rgx.fw.signed.*`) is strictly ABI-matched to the `pvrsrvkm` kernel driver. Matching **Dec 2026 QPR2 (`17-qpr2-muzel`)** stock `super/vendor` firmware (such as `rango-install-2026120600` / `deepspace-17.4-16433848`) is required on `rango` — booting the `17-qpr2-muzel` (Linux `6.18.66 LTS`) kernel over older Oct 2026 QPR1 (`CP3A.261005.005`) `/vendor` firmware triggers an RGX ABI mismatch (`PVRSRV_ERROR_FW_IMAGE_MISMATCH`). Update factory firmware (`bootloader`, `radio`, `super`) via `tools/update-firmware.py` before running PowerVR OpenCL compute.
 </Aside>

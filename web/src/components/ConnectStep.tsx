@@ -1,7 +1,7 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { describeWebUsbError, type WebUsbFastbootClient } from "../fastboot/client";
 import type { SlotName } from "../fastboot/guardrails";
-import { runFastbootPreflight, type PreflightReport } from "../fastboot/preflight";
+import { getPreflightBlockingErrorsForSlot, runFastbootPreflight, type PreflightReport } from "../fastboot/preflight";
 import { matchesDeviceProduct, type DeviceProfile } from "../types/devices";
 import type { BrowserEnvironment } from "./Environment";
 import { Check, Disclosure, Notice, StepTitle, cx } from "./ui";
@@ -127,11 +127,12 @@ export function ConnectStep({
 
   const connectLabel = preflight ? "Reconnect" : "Connect phone";
   const productMatched = preflight !== null && matchesDeviceProduct(preflight.product, device);
+  const slotBlockingErrors = preflight ? getPreflightBlockingErrorsForSlot(preflight, targetSlot) : [];
   const hint = gatesSatisfied
     ? null
     : !preflight
       ? "Connect the phone to continue."
-      : preflight.blockingErrors.length > 0
+      : slotBlockingErrors.length > 0
         ? "Resolve the problems above to continue."
         : "Tick every confirmation to continue.";
 
@@ -273,9 +274,9 @@ export function ConnectStep({
               </CheckRow>
             </ul>
 
-            {preflight.blockingErrors.length > 0 && (
+            {slotBlockingErrors.length > 0 && (
               <div role="alert" className="mt-4 space-y-2 text-sm text-danger">
-                {preflight.blockingErrors.map((e) => (
+                {slotBlockingErrors.map((e) => (
                   <p key={e}>{e}</p>
                 ))}
                 {preflight.isUserspace && (

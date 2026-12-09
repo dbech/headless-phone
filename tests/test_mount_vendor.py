@@ -1152,6 +1152,67 @@ class TestHeadlessMountVendorLifecycle(unittest.TestCase):
             self.assertEqual((nagara / "modem.mbn").read_bytes()[80:84], b"SLTA")
             self.assertTrue((nagara / ".headless-stage-stamp.json").is_file())
 
+    def test_reprobe_deferred_usb_phy_binds_unbound_only_and_never_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            sysfs = pathlib.Path(td) / "sys"
+            plat = sysfs / "bus" / "platform"
+            devs = plat / "devices"
+            devs.mkdir(parents=True)
+            drivers_probe = plat / "drivers_probe"
+            drivers_probe.write_text("", encoding="utf-8")
+
+            # Unbound Tensor G5 usb_phy device (no `driver` symlink) -> must be probed.
+            unbound_phy = devs / "c450000.usb_phy"
+            unbound_phy.mkdir()
+
+            # Already-bound usb_phy device (`driver` present) -> must be skipped.
+            bound_phy = devs / "11110000.usb_phy"
+            bound_phy.mkdir()
+            (bound_phy / "driver").mkdir()
+
+            # Unrelated unbound platform device -> must be skipped.
+            other_dev = devs / "3c400000.ufs"
+            other_dev.mkdir()
+
+            probed = hmv.reprobe_deferred_usb_phy(sysfs_root=sysfs)
+            self.assertEqual(probed, ["c450000.usb_phy"])
+            self.assertEqual(drivers_probe.read_text(encoding="utf-8").strip(), "c450000.usb_phy")
+
+            # Write failure (e.g. ENODEV) must be non-fatal and return [].
+            with mock.patch.object(pathlib.Path, "open", side_effect=OSError(errno.ENODEV, "no driver")):
+                self.assertEqual(hmv.reprobe_deferred_usb_phy(sysfs_root=sysfs), [])
+
+            # Missing drivers_probe or missing sysfs tree must silently no-op without creating files.
+            drivers_probe.unlink()
+            self.assertEqual(hmv.reprobe_deferred_usb_phy(sysfs_root=sysfs), [])
+            self.assertFalse(drivers_probe.exists())
+            self.assertEqual(hmv.reprobe_deferred_usb_phy(sysfs_root=pathlib.Path(td) / "missing"), [])
+
+        # main() invokes reprobe_deferred_usb_phy() after mounting /vendor and loading VENDOR_MODULES.
+        order: list[str] = []
+        with (
+            mock.patch.object(hmv, "read_config", return_value={"BOOT_DEVICE": "3c400000.ufs", "WIFI_MODULE": "", "VENDOR_MODULES": "bcmdhd4390"}),
+            mock.patch.object(hmv, "wait_for_super_device", return_value=pathlib.Path("/dev/sda1")),
+            mock.patch.object(hmv, "read_slot_suffix", return_value="_b"),
+            mock.patch.object(hmv, "mount_vendor", side_effect=lambda *_a, **_kw: (order.append("mount"), True)[1]),
+            mock.patch.object(
+                hmv.subprocess,
+                "run",
+                side_effect=lambda cmd, **_kw: (order.append(f"modprobe:{cmd[1]}"), subprocess.CompletedProcess(cmd, 0, stdout="", stderr=""))[1],
+            ),
+            mock.patch.object(hmv, "reprobe_deferred_usb_phy", side_effect=lambda: (order.append("reprobe"), ["c450000.usb_phy"])[1]),
+        ):
+            self.assertEqual(hmv.main(["--wait-seconds", "0"]), 0)
+        self.assertEqual(order, ["mount", "modprobe:bcmdhd4390", "reprobe"])
+
+    def test_usb_role_service_orders_after_mount_vendor(self) -> None:
+        unit_path = REPO_ROOT / "rootfs" / "overlay" / "etc" / "systemd" / "system" / "usb-role.service"
+        raw = unit_path.read_bytes()
+        self.assertNotIn(b"\r", raw, "CRLF detected in usb-role.service")
+        text = raw.decode("utf-8")
+        self.assertIn("After=sys-kernel-config.mount mount-vendor.service", text)
+        self.assertLess(text.index("After=sys-kernel-config.mount mount-vendor.service"), text.index("[Service]"))
+
 
 if __name__ == "__main__":
     unittest.main()

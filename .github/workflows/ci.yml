@@ -13,6 +13,7 @@ on:
           - raven
           - oriole
           - pdx223
+          - rango
           - all
       build_mode:
         description: Kernel build mode (custom applies kernel/headless.fragment, optional device fragment, and patches)
@@ -22,10 +23,11 @@ on:
           - custom
           - baseline
       lto_mode:
-        description: Kernel LTO mode (Kleaf backends only)
+        description: Kernel LTO mode (Kleaf backends only; auto = none on 6.18, thin on 6.1)
         type: choice
-        default: thin
+        default: auto
         options:
+          - auto
           - thin
           - full
           - none
@@ -80,18 +82,21 @@ jobs:
 
           if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" && -n "${INPUT_DEVICE}" ]]; then
             if [[ "${INPUT_DEVICE}" == "all" ]]; then
-              DEVICES_JSON='["raven","oriole","pdx223"]'
+              DEVICES_JSON='["raven","oriole","pdx223","rango"]'
             else
               DEVICES_JSON="[\"${INPUT_DEVICE}\"]"
             fi
+          elif [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            # Build & publish all hardware-verified devices on tagged releases
+            DEVICES_JSON='["raven","pdx223","rango"]'
           else
-            # Build & publish all hardware-verified devices on push/PR/tag releases
-            # (oriole remains selectable via workflow_dispatch while awaiting live verification).
-            DEVICES_JSON='["raven","pdx223"]'
+            # Build all hardware-verified default devices on push/PR
+            # (oriole remains selectable via workflow_dispatch).
+            DEVICES_JSON='["raven","pdx223","rango"]'
           fi
 
-          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" && "${INPUT_BUILD_MODE:-custom}" == "baseline" && "${DEVICES_JSON}" == *'"pdx223"'* ]]; then
-            echo "ERROR: build_mode=baseline cannot build a bootable pdx223 bundle (pdx223 requires UFS and Sony ABL/Gunyah DTS patches). Select build_mode=custom or target raven/oriole for baseline builds." >&2
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" && "${INPUT_BUILD_MODE:-custom}" == "baseline" && ("${DEVICES_JSON}" == *'"pdx223"'* || "${DEVICES_JSON}" == *'"rango"'*) ]]; then
+            echo "ERROR: build_mode=baseline cannot build a bootable pdx223 or rango bundle (pdx223 requires UFS/ABL patches; rango stock lga_defconfig disables devtmpfs and enables BTF exceeding ABL's Image size limit). Select build_mode=custom or target raven/oriole for baseline builds." >&2
             exit 1
           fi
 
@@ -306,6 +311,8 @@ jobs:
             if [[ "$(uname -m)" != "aarch64" ]]; then
               APT_PKGS+=(gcc-aarch64-linux-gnu)
             fi
+          elif [[ "${KERNEL_BACKEND:-}" == "grapheneos-6.18" ]]; then
+            APT_PKGS+=(repo)
           fi
 
           sudo apt-get -o Acquire::Retries=3 update -qq
@@ -321,6 +328,12 @@ jobs:
             else
               gcc --version | head -n 1
             fi
+          elif [[ "${KERNEL_BACKEND:-}" == "grapheneos-6.18" ]]; then
+            command -v repo >/dev/null 2>&1
+            # Non-interactive repo init (invoked by GrapheneOS 6.18 sync.sh) requires git identity.
+            git config --global user.name >/dev/null 2>&1 || git config --global user.name "headless-phone-ci"
+            git config --global user.email >/dev/null 2>&1 || git config --global user.email "ci@headless-phone.invalid"
+            git config --global color.ui false
           fi
 
           # Fetch GPG-verified arm64 static BusyBox AND its exact GPLv2 corresponding
@@ -427,6 +440,7 @@ jobs:
           sudo chmod 0755 /opt/headless-phone/check-config.sh
 
           if [[ "${KERNEL_BACKEND:-}" != "grapheneos-6.1" ]]; then
+            # GrapheneOS 6.18 Kleaf and mainline builds do not bundle tools/mkbootimg, and
             # Ubuntu 24.04's apt mkbootimg package omits gki/generate_gki_certificate.py;
             # stage pinned AOSP system/tools/mkbootimg where initramfs/build.sh auto-discovers it.
             MK_TMP="$(mktemp -d /tmp/aosp-mkbootimg-XXXXXX)"
@@ -436,7 +450,7 @@ jobs:
               git init -q "${MK_TMP}/mkbootimg"
               if git -C "${MK_TMP}/mkbootimg" -c http.version=HTTP/1.1 fetch --depth 1 \
                 https://android.googlesource.com/platform/system/tools/mkbootimg "${AOSP_MKBOOTIMG_COMMIT}" && \
-                git -C "${MK_TMP}/mkbootimg" checkout -q FETCH_HEAD; then
+                git -C "${MK_TMP}/mkbootimg" checkout -q --detach FETCH_HEAD; then
                 mk_ok=1
                 break
               fi
@@ -460,7 +474,10 @@ jobs:
           set -euo pipefail
 
           BUILD_MODE="${INPUT_BUILD_MODE:-custom}"
-          LTO_MODE="${INPUT_LTO_MODE:-thin}"
+          LTO_MODE_OVERRIDE=""
+          if [[ -n "${INPUT_LTO_MODE:-}" && "${INPUT_LTO_MODE}" != "auto" ]]; then
+            LTO_MODE_OVERRIDE="${INPUT_LTO_MODE}"
+          fi
           DEV_OUT="${PWD}/out/${DEVICE}"
           LOG_DIR="${PWD}/out/ci/logs-${DEVICE}"
           KERNEL_SRC_STAGE="${PWD}/out/ci/kernel-source-stage-${DEVICE}"
@@ -470,7 +487,7 @@ jobs:
           trap 'rm -rf "${BUILD_WORKDIR}"' EXIT
 
           BUILD_MODE="${BUILD_MODE}" \
-          LTO_MODE="${LTO_MODE}" \
+          LTO_MODE="${LTO_MODE_OVERRIDE}" \
           OUT_DIR="${DEV_OUT}" \
           BUILD_WORKDIR="${BUILD_WORKDIR}" \
             bash kernel/build.sh "${DEVICE}" 2>&1 | tee "${LOG_DIR}/kernel-build.log"
@@ -498,11 +515,13 @@ jobs:
               ;;
             grapheneos-6.18)
               KERNEL_SRC_DIRNAME="kernel_pixel_6.18"
+              # Reclaim Bazel/Kleaf build outputs, VCS metadata (.repo), and prebuilt host compiler toolchains before archiving source.
               rm -rf \
                 "${BUILD_WORKDIR}/home" \
                 "${BUILD_WORKDIR}/${KERNEL_SRC_DIRNAME}/out" \
                 "${BUILD_WORKDIR}/${KERNEL_SRC_DIRNAME}/bazel-"* \
-                "${BUILD_WORKDIR}/${KERNEL_SRC_DIRNAME}/prebuilts"
+                "${BUILD_WORKDIR}/${KERNEL_SRC_DIRNAME}/prebuilts" \
+                "${BUILD_WORKDIR}/${KERNEL_SRC_DIRNAME}/.repo"
               ;;
             mainline)
               KERNEL_SRC_DIRNAME="kernel_mainline_${DEVICE}"
@@ -567,7 +586,7 @@ jobs:
             cp -a "${dev_patches[@]}" "${KERNEL_CFG_META}/patches/"
           fi
 
-          tar --exclude='.git' -cf - -C "${BUILD_WORKDIR}" "${KERNEL_SRC_DIRNAME}" \
+          tar --exclude='.git' --exclude='.repo' -cf - -C "${BUILD_WORKDIR}" "${KERNEL_SRC_DIRNAME}" \
             | zstd -T0 -o "${KERNEL_SRC_STAGE}/kernel-source-${DEVICE}.tar.zst"
           test -s "${KERNEL_SRC_STAGE}/kernel-source-${DEVICE}.tar.zst"
           ls -lh "${KERNEL_SRC_STAGE}/kernel-source-${DEVICE}.tar.zst"
@@ -585,7 +604,7 @@ jobs:
           SHELL_MODE="${SHELL_MODE}" \
             bash initramfs/build.sh "${DEVICE}" 2>&1 | tee "${LOG_DIR}/initramfs-build.log"
 
-      - name: Audit kernel/headless.fragment against resolved .config
+      - name: Audit Kconfig fragments against resolved .config
         id: audit
         run: |
           set -euo pipefail
@@ -672,7 +691,7 @@ jobs:
           set -euo pipefail
 
           BUILD_MODE="${INPUT_BUILD_MODE:-custom}"
-          LTO_MODE="${INPUT_LTO_MODE:-thin}"
+          LTO_MODE=""
           SHELL_MODE="${INPUT_SHELL_MODE:-0}"
           DEV_OUT="${PWD}/out/${DEVICE}"
           LOG_DIR="${PWD}/out/ci/logs-${DEVICE}"
@@ -696,6 +715,9 @@ jobs:
           source "${DEV_OUT}/kernel/build-info.txt"
           # shellcheck source=/dev/null
           source "${BB_SRC_STAGE}/busybox-meta.env"
+
+          LTO_MODE="${LTO_MODE:-auto}"
+          KERNEL_COMMON_SHA_DISPLAY="${KERNEL_COMMON_SHA:-unknown}"
 
           # Stage boot images, modules-*.tar.zst, build metadata, and kernel source inputs inside the bundle.
           cp -a "${DEV_OUT}/boot/." "${BUNDLE_STAGE}/"
@@ -833,18 +855,19 @@ jobs:
               TARGET_LINE="Device / Kleaf target : ${DEVICE} / ${KLEAF_TARGET}"
               MODE_LINE="Build mode / LTO      : ${BUILD_MODE} / ${LTO_MODE} (initramfs shell=${SHELL_MODE})"
               KERNEL_LICENSE_BULLET="- Linux kernel image (${KERNEL_IMAGE:-Image.lz4} inside boot.img), device trees (dtbo.img and
-            DTBs in vendor_boot.img), and kernel modules (modules-*.tar.zst and first-stage
-            .ko modules in vendor_boot.img) are distributed under the GNU General Public
+            DTBs in vendor_boot.img / vendor_kernel_boot.img), and kernel modules
+            (modules-*.tar.zst and first-stage .ko modules in vendor_boot.img /
+            vendor_kernel_boot.img) are distributed under the GNU General Public
             License, version 2 only (GPL-2.0-only)."
               PATCHES_LICENSE_BULLET="- Kernel patches under kernel/patches/ are licensed under GPL-2.0-only to match
             the Linux kernel."
               KERNEL_SRC_DESC="Complete patched kernel + out-of-tree module + Kleaf build source archive
           (excluding VCS metadata, build outputs, and prebuilt host compiler toolchains):"
-              EMBEDDED_CFG_DESC="${KERNEL_SRC_DIRNAME}/headless-phone-config/ (kernel.config, build-info.txt, VERSIONS.env, headless.fragment, patches/)"
+              EMBEDDED_CFG_DESC="${KERNEL_SRC_DIRNAME}/headless-phone-config/ (kernel.config, build-info.txt, VERSIONS.env, device.env, headless.fragment, device-kernel.fragment, patches/)"
               UPSTREAM_REPOS_TEXT="  kernel_pixel_6.18: ${GRAPHENEOS_KERNEL_6_18_REPO:-upstream} (branch ${GRAPHENEOS_KERNEL_6_18_BRANCH:-HEAD}, SHA ${KERNEL_PIXEL_SHA:-unknown})
-            common           : (SHA ${KERNEL_COMMON_SHA:-unknown})"
+            common           : https://github.com/GrapheneOS/kernel_common-6.18 (SHA ${KERNEL_COMMON_SHA_DISPLAY})"
               SUMMARY_MODE_ROW="| Mode / LTO / Shell | \`${BUILD_MODE}\` / \`${LTO_MODE}\` / \`shell=${SHELL_MODE}\` |"
-              SUMMARY_SOURCE_ROW="| Kernel source | \`kernel_pixel_6.18@${KERNEL_PIXEL_SHA:0:12}\` + \`common@${KERNEL_COMMON_SHA:0:12}\` |"
+              SUMMARY_SOURCE_ROW="| Kernel source | \`kernel_pixel_6.18@${KERNEL_PIXEL_SHA:0:12}\` + \`kernel_common-6.18@${KERNEL_COMMON_SHA_DISPLAY:0:12}\` |"
               SUMMARY_TARGET_ROW="| Kleaf target | \`${KLEAF_TARGET}\` |"
               SUMMARY_MODULES_ROW="| Signed modules | \`${MODULE_COUNT}\` (signature verified on every \`.ko\`) |"
               SUMMARY_SCRATCH_ROW="| Peak Kleaf scratch | \`${SCRATCH_MIB:-0} MiB\` |"
@@ -1120,15 +1143,18 @@ jobs:
           source "devices/${DEVICE}/device.env"
 
           DEFAULT_GS101_RUNTIME="0"
+          DEFAULT_PIXEL_ACCEL_RUNTIME="0"
           if [[ "${DEVICE_SOC:-}" == "gs101" ]]; then
             DEFAULT_GS101_RUNTIME="1"
+            DEFAULT_PIXEL_ACCEL_RUNTIME="1"
+          elif [[ "${DEVICE_SOC:-}" == "lga" ]]; then
+            DEFAULT_PIXEL_ACCEL_RUNTIME="1"
           fi
-          BUILD_TPU_RUNTIME="${BUILD_TPU_RUNTIME:-${DEFAULT_GS101_RUNTIME}}"
+          BUILD_TPU_RUNTIME="${BUILD_TPU_RUNTIME:-${DEFAULT_PIXEL_ACCEL_RUNTIME}}"
           BUILD_CAMERA_RUNTIME="${BUILD_CAMERA_RUNTIME:-${DEFAULT_GS101_RUNTIME}}"
-          BUILD_GPU_RUNTIME="${BUILD_GPU_RUNTIME:-${DEFAULT_GS101_RUNTIME}}"
+          BUILD_GPU_RUNTIME="${BUILD_GPU_RUNTIME:-${DEFAULT_PIXEL_ACCEL_RUNTIME}}"
           BUILD_SENSORS_RUNTIME="${BUILD_SENSORS_RUNTIME:-${DEFAULT_GS101_RUNTIME}}"
           BUILD_GNSS_RUNTIME="${BUILD_GNSS_RUNTIME:-${DEFAULT_GS101_RUNTIME}}"
-
           RAW_IMG="out/${DEVICE}/rootfs/rootfs-${DEVICE}.ext4"
           SPARSE_IMG="out/${DEVICE}/rootfs/userdata-${DEVICE}.simg"
           SYS_BUNDLE="out/${DEVICE}/rootfs/headless-phone-system-${DEVICE}.tar.zst"

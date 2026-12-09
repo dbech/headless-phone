@@ -13,11 +13,11 @@ On first boot, `headless-phone` turns a generic, secret-free Debian rootfs into 
 
 1. **Stage 1 Initramfs (`initramfs/init`)**
 
-   Loads SoC, UFS storage, USB-C/TCPCI, thermal, and hardware watchdog (`s3c2410_wdt`) modules, resolves `PARTNAME=userdata` via `/sys/class/block/*/uevent`, performs a non-destructive read-only probe (`mount -t ext4 -o ro,noload`) checking for `/sbin/init`, then mounts read-write and executes `switch_root`.
+   Loads SoC, UFS storage, USB-C/TCPCI, thermal, and hardware watchdog (`s3c2410_wdt` on GS101; dual `google_wdt` on Tensor G5 `rango`) modules, resolves `PARTNAME=userdata` via `/sys/class/block/*/uevent`, performs a non-destructive read-only probe (`mount -t ext4 -o ro,noload`) checking for `/sbin/init`, then mounts read-write and executes `switch_root`.
 
 2. **Read-Only `/vendor` Mount (`mount-vendor.service`)**
 
-   Runs before `sysinit.target` and `cloud-init-local.service`. Parses the device's `super` partition LP metadata with SHA-256 verification, exposes `vendor` as read-only `/dev/mapper/headless-vendor` mounted at `/vendor`, and loads vendor firmware kernel modules (e.g., Wi-Fi `bcmdhd4389`) so `wlan0` is ready before networking starts.
+   Runs before `sysinit.target` and `cloud-init-local.service`. Parses the device's `super` partition LP metadata with SHA-256 verification, exposes `vendor` as read-only `/dev/mapper/headless-vendor` mounted at `/vendor`, and loads deferred vendor firmware kernel modules (`bcmdhd4389` / AoC on GS101; `google-usb-phy`, `dwc3-google`, `bcmdhd4390`, etc. on Tensor G5 `rango`, keeping `usb_phy_fw_2.27.0.bin` and all other blobs strictly on `/vendor`).
 
 3. **Local `cloud-init` Provisioning (`cloud-init-lite`)**
 
@@ -30,16 +30,16 @@ On first boot, `headless-phone` turns a generic, secret-free Debian rootfs into 
 4. **Idempotent First-Boot Identity & Resize (`firstboot-setup`)**
 
    Runs before `systemd-networkd`, `ssh.service`, and `avahi-daemon`:
-   - **Online ext4 resize:** Expands `/` via `resize2fs` to fill the entire `userdata` partition (stamps `/var/lib/headless-phone/resize-done` only on success so failures retry cleanly).
-   - **Unique fallback hostname:** If `/etc/hostname` is empty or `headless-phone` (i.e. not overridden by `cloud-init`), sets `<codename>-<last-6-of-serial>` (e.g. `raven-a1b2c3`), updates `/etc/hosts`, and stamps `/var/lib/headless-phone/hostname-done`.
+   - **Online ext4 resize:** Expands `/` via `resize2fs` to fill the entire conventional `userdata` partition (e.g. ~109+ GiB on `raven`, 31 GiB conventional non-zoned `userdata` on 512 GiB ZUFS `rango`, stamping `/var/lib/headless-phone/resize-done` only on success so failures retry cleanly).
+   - **Unique fallback hostname:** If `/etc/hostname` is empty or `headless-phone` (i.e. not overridden by `cloud-init`), sets `<codename>-<last-6-of-serial>` (e.g. `raven-a1b2c3`, `rango-a1b2c3`), updates `/etc/hosts`, and stamps `/var/lib/headless-phone/hostname-done`.
    - **Unique SSH host keys:** Generates fresh `/etc/ssh/ssh_host_*_key` files via `ssh-keygen -A` (base image ships with zero host keys and an empty `/etc/machine-id`).
 
 5. **Networking, Power & Slot-Success Confirmation**
 
    - `systemd-networkd` brings up wired Ethernet (fallback `/etc/systemd/network/90-wired-dhcp.network`, overridden by Netplan `10-netplan-*` when seeded) and Wi-Fi.
-   - `display-off@.service` shuts off the OLED CRTC via DRM KMS as soon as `/dev/dri/card*` appears.
-   - `charge-limit.service` caps battery charge at **55%–70%** and `brownout-guard.service` starts monitoring battery/charger health.
-   - Once `ssh.service` and a carrier-up global IP uplink are confirmed, `mark-boot-ok.service` marks the A/B slot successful (on verified, allowlisted bootloaders).
+   - `display-off@.service` shuts off connected OLED CRTCs via DRM KMS as soon as `/dev/dri/card*` appears (single panel on `raven`; both inner `panel-gs-rgea` and outer `panel-gs-rgeb` panels on `rango` via `display-off@card1`).
+   - `charge-limit.service` caps battery charge at **55%–70%**, `brownout-guard.service` monitors battery/charger health (including dual-battery fuel gauges on `rango`), and `/etc/headless-phone/logind/90-headless-phone.conf` (symlinked into `/run/systemd/logind.conf.d/90-headless-phone.conf` at early boot via `/etc/tmpfiles.d/90-headless-logind.conf`) sets `HandleLidSwitch=ignore` so folding a Pixel 10 Pro Fold shut never suspends the server.
+   - Once `ssh.service` and a carrier-up global IP uplink are confirmed, `mark-boot-ok.service` marks the A/B slot successful (on verified, allowlisted bootloaders; disabled by default on `BOOTCTRL_BACKEND="none"` profiles such as `oriole` and `rango`).
 
 </Steps>
 
@@ -106,5 +106,5 @@ runcmd:
 ## Emergency Recovery Modes
 
 1. **Fastboot Recovery:** Hold **Volume Down** while rebooting to enter fastboot. From there you can switch to the opposite A/B boot slot (`fastboot --set-active=<a|b>`) or re-flash a boot image set. Note that `userdata` is shared across slots — switching back to a stock Android boot slot only restores Android's boot chain; booting stock Android again requires wiping/restoring `userdata` with a factory image.
-2. **Stage 1 Initramfs USB Shell (`headless.shell=1`):** If `userdata` fails to mount, lacks `/sbin/init`, or the boot image was built with `SHELL_MODE=1`, Stage 1 initramfs automatically brings up the `0525:a4a7` CDC ACM gadget (`product="headless-initramfs-serial"`) and drops into an interactive BusyBox recovery shell (`headless-initramfs# `) on `/dev/ttyGS0` (`115200 8N1`). On Pixel 6 / 6 Pro (split Header v4 `boot` + `vendor_boot`), flash the matched `SHELL_MODE=1` recovery boot set to an A/B slot without `--userdata` (`python tools/flash.py --boot-dir <dir> --slot <a|b> --reboot`, adding `--vbmeta path/to/stock-vbmeta.img` if AVB verification is still enabled on that slot — see [Offline CLI Flashing](/getting-started/cli-flashing/)). On devices with self-contained non-split recovery images (Header v2), you can RAM-boot non-destructively with `python tools/flash.py --boot-dir <dir> --ram-boot`.
+2. **Stage 1 Initramfs USB Shell (`headless.shell=1`):** On Pixel 6 / 6 Pro (`raven`/`oriole`) and Header v2 devices where the USB PHY works without `/vendor` firmware, if `userdata` fails to mount, lacks `/sbin/init`, or the boot image was built with `SHELL_MODE=1`, Stage 1 initramfs automatically brings up the `0525:a4a7` CDC ACM gadget (`product="headless-initramfs-serial"`) and drops into an interactive BusyBox recovery shell (`headless-initramfs# `) on `/dev/ttyGS0` (`115200 8N1`). On split Header v4 GS101 Pixels (`raven`/`oriole`), flash the matched `SHELL_MODE=1` recovery boot set to an A/B slot without `--userdata` (`python tools/flash.py --boot-dir <dir> --slot <a|b> --reboot`, adding `--vbmeta path/to/stock-vbmeta.img` if AVB verification is still enabled on that slot — see [Offline CLI Flashing](/getting-started/cli-flashing/)). On devices with self-contained non-split recovery images (Header v2), you can RAM-boot non-destructively with `python tools/flash.py --boot-dir <dir> --ram-boot`. *(On Pixel 10 Pro Fold `rango`, USB-C PHY firmware `usb_phy_fw_2.27.0.bin` lives on read-only `/vendor` and is only loaded in Stage 2 — Stage 1 `headless.shell=1` stays in the recovery loop without mounting `/vendor`, so use **Fastboot Recovery** above to recover `rango` until Stage 1 can load the phone's own PHY firmware read-only.)*
 3. **Automatic Rollback:** If a newly flashed kernel fails to reach SSH + network uplink, `mark-boot-ok.service` never marks the slot successful, and ABL automatically falls back after retry count exhaustion. See [Firmware, Watchdog & A/B Safety](/operations/firmware-and-ab/).

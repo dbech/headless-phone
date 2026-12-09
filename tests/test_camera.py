@@ -65,10 +65,157 @@ class TestPropertyParsing(unittest.TestCase):
     def test_missing_files_fall_back_to_gs101_defaults(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             missing = pathlib.Path(td) / "nonexistent"
-            env = cam.build_worker_prop_env(bootconfig_path=missing, vendor_prop_path=missing)
+            env = cam.build_worker_prop_env(
+                bootconfig_path=missing,
+                vendor_prop_path=missing,
+                device_conf_path=missing,
+            )
             self.assertEqual(env["HEADLESS_CAMERA_PLATFORM"], "gs101")
             self.assertEqual(env["HEADLESS_CAMERA_SOC_REV"], "3")
             self.assertEqual(env["HEADLESS_CAMERA_EGL"], "mali")
+
+    def test_rango_device_conf_avoids_gs101_fallbacks_and_status_reports_lwis_sensors(self) -> None:
+        self.assertNotIn(b"\r", SCRIPT_PATH.read_bytes(), "CRLF detected in camera-ctl")
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            missing = root / "nonexistent"
+
+            # 1. device.conf with DEVICE=rango / DEVICE_SOC=lga avoids gs101/raven/mali fallbacks
+            dc_short = root / "device_short.conf"
+            dc_short.write_text("DEVICE=rango\nDEVICE_SOC=lga\n", encoding="utf-8")
+            env_rango = cam.build_worker_prop_env(
+                bootconfig_path=missing,
+                vendor_prop_path=missing,
+                device_conf_path=dc_short,
+            )
+            self.assertEqual(env_rango["HEADLESS_CAMERA_PLATFORM"], "laguna")
+            self.assertEqual(env_rango["HEADLESS_CAMERA_DEVICE"], "rango")
+            self.assertEqual(env_rango["HEADLESS_CAMERA_MODEL"], "Pixel 10 Pro Fold")
+            self.assertEqual(env_rango["HEADLESS_CAMERA_EGL"], "powervr")
+            self.assertEqual(env_rango["HEADLESS_CAMERA_VULKAN"], "powervr")
+            self.assertNotIn("HEADLESS_CAMERA_SOC_REV", env_rango)
+            self.assertNotIn("HEADLESS_CAMERA_SKU", env_rango)
+
+            # 2. device.conf with DEVICE_CODENAME=rango + live vendor/bootconfig props
+            dc_full = root / "device_full.conf"
+            dc_full.write_text(
+                "DEVICE_CODENAME=rango\nDEVICE_NAME=Google Pixel 10 Pro Fold\nDEVICE_SOC=lga\n",
+                encoding="utf-8",
+            )
+            bc = root / "bootconfig"
+            bc.write_text(
+                'androidboot.hardware = "rango"\n'
+                'androidboot.revision = "MP1.0"\n'
+                'androidboot.hardware.sku = "GU0NP"\n',
+                encoding="utf-8",
+            )
+            vp = root / "build.prop"
+            vp.write_text(
+                "ro.board.platform=laguna\n"
+                "ro.product.vendor.device=rango\n"
+                "ro.product.vendor.model=Pixel 10 Pro Fold\n"
+                "ro.vendor.build.version.sdk=36\n"
+                "ro.product.first_api_level=36\n"
+                "ro.board.api_level=202504\n"
+                "ro.hardware.egl=powervr\n"
+                "ro.hardware.vulkan=powervr\n",
+                encoding="utf-8",
+            )
+            env_live = cam.build_worker_prop_env(
+                bootconfig_path=bc,
+                vendor_prop_path=vp,
+                device_conf_path=dc_full,
+            )
+            self.assertEqual(env_live["HEADLESS_CAMERA_PLATFORM"], "laguna")
+            self.assertEqual(env_live["HEADLESS_CAMERA_DEVICE"], "rango")
+            self.assertEqual(env_live["HEADLESS_CAMERA_SKU"], "GU0NP")
+            self.assertEqual(env_live["HEADLESS_CAMERA_EGL"], "powervr")
+
+            # 3. Verify 5-sensor foldable rango constants & collect_status reporting
+            expected_sensor_nodes = {
+                "lwis-sensor-barghest": "rango_rear_barghest_normal",
+                "lwis-sensor-imentet": "rango_rear_imentet_wide",
+                "lwis-sensor-dokkaebi-tele": "rango_rear_dokkaebi_tele",
+                "lwis-sensor-svarog-outer": "rango_frontouter_svarog_normal",
+                "lwis-sensor-svarog": "rango_frontinner_svarog_normal",
+            }
+            self.assertEqual(len(cam.RANGO_CAMERA_SENSORS), 5)
+            for node_name, sensor_name in expected_sensor_nodes.items():
+                self.assertIn(node_name, cam.RANGO_LWIS_SENSOR_BY_NAME)
+                self.assertEqual(cam.RANGO_LWIS_SENSOR_BY_NAME[node_name]["sensor"], sensor_name)
+
+            fake_dev = root / "dev"
+            fake_dev.mkdir()
+            for node_name in expected_sensor_nodes:
+                (fake_dev / node_name).write_text("", encoding="utf-8")
+            for idx in range(24):
+                (fake_dev / f"lwis-isp-{idx}").write_text("", encoding="utf-8")
+
+            fake_apex = root / "com.google.pixel.camera.hal.apex"
+            fake_apex.write_bytes(b"APEX")
+            fake_mapper = root / "mapper.pixel.so"
+            fake_mapper.write_bytes(b"ELF")
+            rt = root / "rt"
+            rt.mkdir()
+            lib = root / "lib"
+            lib.mkdir()
+
+            st = cam.collect_status(
+                rt,
+                lib,
+                fake_apex,
+                dev_dir=fake_dev,
+                mapper_pixel=fake_mapper,
+                device_conf_path=dc_short,
+                bootconfig_path=missing,
+                vendor_prop_path=missing,
+            )
+            # Existing GS101 status keys preserved
+            for key in (
+                "runtime_dir",
+                "runtime_ready",
+                "apex_mounted",
+                "binder_ready",
+                "vendor_apex",
+                "vendor_apex_present",
+                "lwis_device_count",
+                "worker_binary_present",
+                "usf_shim_present",
+                "catpipe_shim_present",
+                "properties",
+            ):
+                self.assertIn(key, st)
+            self.assertEqual(st["lwis_device_count"], 29)
+            self.assertTrue(st["vendor_apex_present"])
+            self.assertTrue(st["camera_apex_present"])
+            self.assertTrue(st["mapper_pixel_present"])
+            self.assertEqual(len(st["lwis_sensor_nodes"]), 5)
+            self.assertEqual(
+                {pathlib.Path(p).name for p in st["lwis_sensor_nodes"]},
+                set(expected_sensor_nodes),
+            )
+            sensors_by_name = {entry["name"]: entry for entry in st["lwis_sensors"]}
+            for node_name, sensor_name in expected_sensor_nodes.items():
+                self.assertEqual(sensors_by_name[node_name]["sensor"], sensor_name)
+            self.assertEqual(st["properties"]["HEADLESS_CAMERA_PLATFORM"], "laguna")
+            self.assertEqual(st["properties"]["HEADLESS_CAMERA_DEVICE"], "rango")
+            self.assertEqual(st["properties"]["HEADLESS_CAMERA_EGL"], "powervr")
+
+            # Missing APEX and mapper.pixel.so cleanly reported as False
+            st_absent = cam.collect_status(
+                rt,
+                lib,
+                missing,
+                dev_dir=fake_dev,
+                mapper_pixel=missing,
+                device_conf_path=missing,
+                bootconfig_path=missing,
+                vendor_prop_path=missing,
+            )
+            self.assertFalse(st_absent["vendor_apex_present"])
+            self.assertFalse(st_absent["camera_apex_present"])
+            self.assertFalse(st_absent["mapper_pixel_present"])
+            self.assertEqual(st_absent["properties"]["HEADLESS_CAMERA_PLATFORM"], "gs101")
 
 
 class TestApexPayloadSpan(unittest.TestCase):
@@ -993,8 +1140,10 @@ class TestWorkerCommandBuilder(unittest.TestCase):
 
             rt = root / "rt"
             lib = root / "lib"
+            fake_mali0 = root / "mali0"
+            fake_mali0.write_text("", encoding="utf-8")
 
-            # 1. cmd_stream: warns on stderr before execvpe, leaves NV12 stdout untouched
+            # 1. cmd_stream: warns on stderr before execvpe on Mali host, leaves NV12 stdout untouched
             stream_args = cam.build_parser().parse_args(
                 ["--runtime-dir", str(rt), "--lib-dir", str(lib), "stream", "--camera", "0.3"]
             )
@@ -1002,6 +1151,7 @@ class TestWorkerCommandBuilder(unittest.TestCase):
             buf_err = io.StringIO()
             with (
                 mock.patch.object(bio, "DEFAULT_PROC_SYS_ROOT", ps),
+                mock.patch.object(bio, "DEFAULT_MALI_PATHS", (fake_mali0,)),
                 mock.patch.object(bio.os, "getpid", return_value=2345),
                 mock.patch.object(cam, "_require_root"),
                 mock.patch.object(cam, "_acquire_camera_locks", return_value=[]),
@@ -1038,6 +1188,7 @@ class TestWorkerCommandBuilder(unittest.TestCase):
             buf_snap_err = io.StringIO()
             with (
                 mock.patch.object(bio, "DEFAULT_PROC_SYS_ROOT", ps),
+                mock.patch.object(bio, "DEFAULT_MALI_PATHS", (fake_mali0,)),
                 mock.patch.object(bio.os, "getpid", return_value=2345),
                 mock.patch.object(cam, "_require_root"),
                 mock.patch.object(cam, "_camera_hw_lock", side_effect=lambda *_a, **_kw: contextlib.nullcontext()),
@@ -1056,6 +1207,24 @@ class TestWorkerCommandBuilder(unittest.TestCase):
             self.assertEqual(snap_out.read_bytes(), frame_bytes)
             self.assertIn("[camera-ctl] WARNING:", buf_snap_err.getvalue())
             self.assertIn("kernel.pid_max = 32768", buf_snap_err.getvalue())
+
+            # 2b. Non-Mali host (PowerVR rango / Adreno pdx223): suppresses Mali PID warning, keeps max_map_count warning
+            buf_nomali_err = io.StringIO()
+            with (
+                mock.patch.object(bio, "DEFAULT_PROC_SYS_ROOT", ps),
+                mock.patch.object(bio, "DEFAULT_MALI_PATHS", (root / "no_mali0",)),
+                mock.patch.object(bio.os, "getpid", return_value=150000),
+                mock.patch.object(cam, "_require_root"),
+                mock.patch.object(cam, "_acquire_camera_locks", return_value=[]),
+                mock.patch.object(cam, "_release_lock_fds"),
+                mock.patch.object(cam, "_verify_runtime_and_assets", return_value=(rt, lib)),
+                mock.patch.object(cam, "build_worker_command", return_value=(["true"], {})),
+                mock.patch.object(cam.os, "execvpe"),
+                contextlib.redirect_stderr(buf_nomali_err),
+            ):
+                self.assertEqual(cam.cmd_stream(stream_args), 0)
+            self.assertNotIn("malitl_%d_%p", buf_nomali_err.getvalue())
+            self.assertIn("vm.max_map_count=65530", buf_nomali_err.getvalue())
 
             # 3. Safe Android-compatible sysctls + 5-digit PID -> zero warnings on stderr
             (ps / "kernel" / "pid_max").write_text("32768\n", encoding="utf-8")

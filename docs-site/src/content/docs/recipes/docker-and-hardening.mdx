@@ -9,7 +9,7 @@ import { Aside } from '@astrojs/starlight/components';
 
 ## Docker Engine Out of the Box
 
-Every release image ships with `docker-ce`, `docker-ce-cli`, `containerd.io`, `docker-buildx-plugin`, and `docker-compose-plugin` configured with `/etc/apt/sources.list.d/docker.sources` so `sudo apt update && sudo apt upgrade` keeps Docker current on-device.
+Every release image ships with `docker-ce` (`29.10.1`), `docker-ce-cli`, `containerd.io`, `docker-buildx-plugin`, and `docker-compose-plugin` configured with `/etc/apt/sources.list.d/docker.sources` so `sudo apt update && sudo apt upgrade` keeps Docker current on-device — verified live on both Pixel 6 Pro (`raven`, Linux `6.1`) and Pixel 10 Pro Fold (`rango`, Linux `6.18.66 LTS`) with `overlayfs` and unified cgroup v2.
 
 - **Kernel features baked in (`=y`):** Full container namespaces (`PID_NS`, `USER_NS`, `IPC_NS`, `UTS_NS`, `NET_NS`, `SYSVIPC`), unified **cgroups v2** (`systemd.unified_cgroup_hierarchy=1`, `CGROUP_BPF`, `CGROUP_PIDS`, `CFS_BANDWIDTH`), **OverlayFS**, **`nftables` / `iptables-nft` + IPVS + IPv4/IPv6 NAT**, `BRIDGE_NETFILTER`, `VXLAN`, `MACVLAN`, `IPVLAN`, and `SECCOMP_FILTER`.
 - **Non-root Docker access:** The default user (`pixel`, or your custom `cloud-init` admin user) is automatically added to the `docker` group.
@@ -121,7 +121,7 @@ sudo systemctl enable --now headless-firewall.service
 
 ### 3. Monitor Power & Thermals with Prometheus
 
-Combine [`power-metrics`](/operations/power-and-brownout/#16-rail-odpm-power-telemetry-power-metrics) with a systemd timer writing atomically to `prometheus-node-exporter`'s textfile collector:
+Combine [`power-metrics`](/operations/power-and-brownout/#16-rail-odpm-power-telemetry-power-metrics) (16-rail `s2mpg10/11-odpm` on GS101 `raven` or 32-rail `cpm:ODPM` on Tensor G5 `rango`) with a systemd timer writing atomically to `prometheus-node-exporter`'s textfile collector:
 
 ```ini title="/etc/systemd/system/headless-power-prom.service"
 [Unit]

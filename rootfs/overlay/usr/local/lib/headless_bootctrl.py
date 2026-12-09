@@ -3,9 +3,11 @@
 
 Supports inspecting, marking boot-successful, and switching the active A/B slot
 across three hardware-verified/AOSP-standard backends:
-  - `devinfo`: Google Tensor Pixel (gs101/gs201/zuma+) `devinfo` partition
+  - `devinfo`: Google Tensor Pixel (gs101/gs201/zuma/lga, including Pixel 10
+    Pro Fold `rango` 8 KiB `devinfo` v3.19) `devinfo` partition
     (`DEVINFO_MAGIC="DEVI"`, major version 3, minor >= 3, `devinfo_ab_slot_data_t`
-    at offset 0x30/0x34).
+    at offset 0x30/0x34; only the 128-byte fixed header at 0x00..0x7F is read
+    and written, leaving trailing `DIFR`/`DIUS` TLV records at `>= 0x80` untouched).
   - `gpt-ab`: Qualcomm AOSP GPT partition-attribute A/B backend (`boot_a`/`boot_b`
     entries on the UFS/eMMC LUN GPT: bits 48..49 PRIORITY, bit 50 ACTIVE,
     bits 51..53 TRIES_REMAINING, bit 54 BOOT_SUCCESSFUL, bit 55 UNBOOTABLE).
@@ -42,7 +44,9 @@ BOOT_CTRL_MAGIC = 0x42414342
 BOOT_CTRL_VERSION = 1
 BCB_MAX_PRIORITY = 15
 
-# Google Tensor GS101+ devinfo constants (AOSP hardware/google/pixel DevInfo.h)
+# Google Tensor GS101+ / Tensor G5 (lga/rango 8 KiB v3.19) devinfo constants
+# (AOSP hardware/google/pixel DevInfo.h). Only the 128-byte fixed header at
+# 0x00..0x7F is read/written so trailing DIFR/DIUS TLV records (>= 0x80) are untouched.
 DEVINFO_SIZE = 128
 DEVINFO_MAGIC = 0x49564544  # "DEVI" little-endian
 DEVINFO_EXPECTED_MAJOR = 3
@@ -326,13 +330,13 @@ def check_bootloader_allowlist(
 
 
 # ---------------------------------------------------------------------------
-# Backend 1: Google Tensor GS101+ devinfo
+# Backend 1: Google Tensor GS101+ / Tensor G5 (lga/rango 8 KiB v3.19) devinfo
 # ---------------------------------------------------------------------------
 
 
 def parse_devinfo_bytes(raw: bytes) -> tuple[dict[str, Any] | None, str]:
-    """Parse 128-byte GS101+ devinfo record and return structured slot states."""
-    if len(raw) != DEVINFO_SIZE:
+    """Parse 128-byte fixed header of a GS101+ / Tensor G5 (v3.19) devinfo record."""
+    if len(raw) < DEVINFO_SIZE:
         return None, f"short devinfo buffer ({len(raw)}/{DEVINFO_SIZE})"
     magic, ver_major, ver_minor = struct.unpack_from("<IHH", raw, 0)
     if magic != DEVINFO_MAGIC:
@@ -380,7 +384,7 @@ def parse_devinfo_bytes(raw: bytes) -> tuple[dict[str, Any] | None, str]:
 
 
 def validate_devinfo_bytes(raw: bytes, slot: int) -> tuple[bool, str]:
-    """Validate 128-byte GS101 devinfo record and enforce strict slot invariants."""
+    """Validate GS101+ / Tensor G5 (lga/rango 8 KiB v3.19) devinfo header and slot invariants."""
     parsed, detail = parse_devinfo_bytes(raw)
     if parsed is None:
         return False, detail
@@ -521,7 +525,7 @@ def set_active_slot_devinfo_fd(
     dry_run: bool = False,
     label: str = "<devinfo>",
 ) -> tuple[bool, str]:
-    """Switch active A/B slot on an open GS101+ devinfo fd with fsync + read-back verification."""
+    """Switch active A/B slot on an open GS101+ / Tensor G5 devinfo fd without touching bytes >= 128."""
     try:
         tgt = normalize_slot(target_slot)
     except ValueError as exc:

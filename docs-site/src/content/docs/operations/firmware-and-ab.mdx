@@ -9,7 +9,11 @@ Running bare-metal Linux on modern Android smartphones means cooperating cleanly
 
 ## Updating Stock Bootloader, Radio & `/vendor` (`tools/update-firmware.py`)
 
-When Google or GrapheneOS releases a newer factory image (bringing updated bootloader, modem radio, or `/vendor` firmware blobs on `super`), use `tools/update-firmware.py` instead of `flash-all.sh`. It refreshes `bootloader` across **both** A/B slots, updates `radio`, and optionally updates `super` **without touching Debian's `userdata`, `metadata`, `boot`, `vendor_boot`, `init_boot`, or `dtbo`**.
+When Google or GrapheneOS releases a newer factory image (bringing updated bootloader, modem radio, or `/vendor` firmware blobs on `super`), use `tools/update-firmware.py` instead of `flash-all.sh`. It refreshes `bootloader` across **both** A/B slots, updates `radio`, and optionally updates `super` **without touching Debian's `userdata`, `metadata`, `boot`, `vendor_boot`, `vendor_kernel_boot`, `init_boot`, or `dtbo`**.
+
+<Aside type="tip" title="Pixel 10 Pro Fold (rango) vendor firmware ABI matching">
+  On `rango`, PowerVR DXT GPU (`pvrsrvkm`, RGX ABI 41) and AoC DSP (`aoc_core` audio + 38 USF sensors) require stock `super/vendor` firmware matching the **`17-qpr2-muzel` Dec 2026** release. If your phone still runs older Oct 2026 (`CP3A.261005.005`) factory firmware, use `tools/update-firmware.py` to refresh `bootloader`, `radio`, and `super` cleanly without wiping Debian's `userdata`.
+</Aside>
 
 <Steps>
 
@@ -62,7 +66,7 @@ When Google or GrapheneOS releases a newer factory image (bringing updated bootl
 4. **`super` (unless `--skip-super` / `--only-bootloader-radio`):** Verifies live `max-download-size` matches manifest and is large enough; for split `super_1..N.img`, temporarily sets `--set-active=a` (matching GrapheneOS's split-super layout assumption) and flashes all chunks in order.
 5. **Restore slot & optional reboot:** Restores `--slot` (or your pre-update `current-slot`).
 
-Hard command guardrails forbid `erase`, `format`, `oem`, `flashing`, `update`, `-w`, `--wipe`, and every non-firmware partition (`userdata`, `metadata`, `boot*`, `vendor_boot*`, `init_boot*`, `dtbo*`, `vbmeta*`, `misc`, `devinfo`, `persist`, `efs*`, `pvmfw*`).
+Hard command guardrails forbid `erase`, `format`, `oem`, `flashing`, `update`, `-w`, `--wipe`, and every non-firmware partition (`userdata`, `metadata`, `boot*`, `vendor_boot*`, `vendor_kernel_boot*`, `init_boot*`, `dtbo*`, `vbmeta*`, `misc`, `devinfo`, `persist`, `efs*`, `pvmfw*`).
 
 ### `tools/update-firmware.py` Flags
 
@@ -96,7 +100,7 @@ If networking isn't up yet within `--wait-seconds 30`, the script exits with cod
   On Google Tensor devices (`raven`, etc.), setting `DEVINFO_FLAG_SUCCESSFUL=1` causes ABL on the **next boot** to advance **device-wide, one-way anti-rollback counters** (`ap-ar-ns` / `ap-ar-s`) to the booted bootloader's level. Any older bootloader or factory image below that level can **never boot again on either slot**.
 
   - Always keep **both** A/B slots on the same bootloader version (`tools/update-firmware.py` handles this automatically).
-  - Unverified device profiles (such as `oriole`) default to `BOOTCTRL_BACKEND="none"` and `BOOTCTRL_ALLOW_BOOTLOADERS=""` until hardware-verified.
+  - Unverified or experimental device profiles (`oriole`, and `rango` with its 8 KiB `devinfo` v3.19) default to `BOOTCTRL_BACKEND="none"` and `BOOTCTRL_ALLOW_BOOTLOADERS=""` until `devinfo` bit layouts and anti-rollback write behavior are explicitly verified on hardware.
   - After upgrading your bootloader with `tools/update-firmware.py`, verify a clean boot first, then update `BOOTCTRL_ALLOW_BOOTLOADERS` in `/etc/headless-phone/bootctrl.conf`.
 </Aside>
 
@@ -113,10 +117,10 @@ Configured in `/etc/headless-phone/bootctrl.conf` (`BOOTCTRL_BACKEND`, `BOOT_DEV
 
 | Backend | Hardware Target | Mechanism |
 |---|---|---|
-| **`devinfo`** | Google Tensor Pixels (GS101+) | `PARTNAME=devinfo` (`DEVI` magic `0x49564544`, v3.3+, `slots[0]` at `0x30`, `slots[1]` at `0x34`). Bootloader-allowlist gated; `O_RDWR \| O_DSYNC`, `flock`, `fsync`, read-back verified. |
+| **`devinfo`** | Google Tensor Pixels (verified on GS101 `raven`) | `PARTNAME=devinfo` (`DEVI` magic `0x49564544`, v3.3+, `slots[0]` at `0x30`, `slots[1]` at `0x34`). Bootloader-allowlist gated; `O_RDWR \| O_DSYNC`, `flock`, `fsync`, read-back verified. |
 | **`gpt-ab`** | Qualcomm AOSP GPT A/B devices | `boot_a`/`boot_b` UEFI GPT attributes byte 54 (bits 48–55). Crash-safe write order: commits and read-back verifies backup GPT completely before primary GPT, with interrupted-transaction recovery. Bootloader-allowlist gated. |
 | **`bcb`** | Standard AOSP `misc` BCB devices | `misc` partition offset `2048` (`0x42414342` magic + CRC32). |
-| **`none`** | Unverified devices (`oriole`) | Read-only / disabled (no-op exit `0`). |
+| **`none`** | Unverified / experimental devices (`oriole`, `rango`) | Read-only / disabled (no-op exit `0`). Intentionally safe-default on `rango` (8 KiB `devinfo` v3.19) until `deepspace` `ab_slot_data` write behavior is verified. |
 
 ### Manual `mark-boot-ok` Flags
 
@@ -136,7 +140,7 @@ Configured in `/etc/headless-phone/bootctrl.conf` (`BOOTCTRL_BACKEND`, `BOOT_DEV
 
 To guarantee an unattended headless server recovers from kernel hangs or deadlocks:
 
-1. **ABL → Stage 1 Initramfs:** GS101 ABL arms a ~180 s hardware watchdog before jumping to Linux. Stage 1 loads `s3c2410_wdt.ko` from `modules.boot`, enabling `CONFIG_WATCHDOG_HANDLE_BOOT_ENABLED` auto-petting during early boot.
+1. **ABL → Stage 1 Initramfs:** ABL arms a hardware watchdog (~180 s on GS101) before jumping to Linux. Stage 1 loads `s3c2410_wdt.ko` (GS101 `raven`/`oriole`) or dual `google_wdt` (`/dev/watchdog0`, `/dev/watchdog1` on Tensor G5 `rango`) from `modules.boot`, enabling `CONFIG_WATCHDOG_HANDLE_BOOT_ENABLED` auto-petting during early boot.
 2. **Stage 1 → Stage 2 `systemd`:** `/etc/systemd/system.conf.d/10-watchdog.conf` hands watchdog ownership to PID 1 with:
    ```ini title="/etc/systemd/system.conf.d/10-watchdog.conf"
    [Manager]
@@ -146,14 +150,14 @@ To guarantee an unattended headless server recovers from kernel hangs or deadloc
 
 If `systemd` freezes for 30 seconds, the hardware watchdog resets the phone automatically.
 
-## Critical Partition Safety Reference (`raven`)
+## Critical Partition Safety Reference (`raven` & `rango`)
 
 | Partition | Purpose | Rule |
 |---|---|---|
-| `boot_{a,b}`, `vendor_boot_{a,b}`, `dtbo_{a,b}` | Per-slot Linux kernel, initramfs, DTB/DTBO | Safe to flash on your Linux slot (`flash.py`, WebUSB, `os-upgrade`). |
+| `boot_{a,b}`, `vendor_boot_{a,b}`, `dtbo_{a,b}` (+ `init_boot_{a,b}`, `vendor_kernel_boot_{a,b}` on `rango`) | Per-slot Linux kernel, initramfs, DTB/DTBO, and Stage-1 modules | Safe to flash on your Linux slot (`flash.py`, WebUSB, `os-upgrade`). |
 | `vbmeta_{a,b}` | Per-slot AVB verification header | Flashed on first install (`flash.py --vbmeta` or WebUSB); inspected read-only by `os-upgrade` (never overwritten by OTA). |
-| `userdata` | Shared ext4 Debian rootfs (~110+ GiB) | Shared across A/B slots; never touched by `update-firmware.py` or `os-upgrade`. |
+| `userdata` | Shared ext4 Debian rootfs (~110+ GiB on `raven`; 31.3 GiB conventional non-zoned partition on 512 GiB ZUFS `rango`, separate from 427.5 GiB `host-managed` ZUFS `/dev/sde`) | Shared across A/B slots; never touched by `update-firmware.py` or `os-upgrade`. |
 | `super` | Android dynamic partitions (including `/vendor`) | Mounted strictly read-only at runtime; update only via `update-firmware.py`. |
 | `metadata` | Android metadata encryption keys (16 MiB) | **Never erase or overwrite.** |
 | `misc` | AOSP BCB (`bootonce-bootloader`, 1 MiB) | Keep intact (used for `reboot bootloader` and BCB backends). |
-| `devinfo` | Tensor A/B slot state (4 MiB, `sdd1`) | Only updated atomically by `headless_bootctrl.py` (`mark-boot-ok` / `os-upgrade`). |
+| `devinfo` | Tensor A/B slot state (4 MiB `sdd1` on `raven`; 8 KiB v3.19 on `rango`) | Only updated atomically by `headless_bootctrl.py` on verified devices (`raven`; disabled on `rango` via `BOOTCTRL_BACKEND="none"`). |

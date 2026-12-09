@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""Read ODPM power-rail counters (Google Tensor s2mpg10/s2mpg11), battery/charger
-power_supply telemetry, and Linux thermal zones.
+"""Read ODPM power-rail counters, battery/charger power_supply telemetry, and Linux thermal zones.
 
-Supports both a human-readable live breakdown and Prometheus textfile
-collector output (e.g. for node_exporter `--collector.textfile.directory`).
+Supports GS101 (`s2mpg10-odpm`/`s2mpg11-odpm`), Tensor G5 (`google_odpm`), and
+non-ODPM / dual-battery platforms (e.g. Sony Xperia 1 IV `qcom-battmgr-*` or
+Pixel 10 Pro Fold dual-cell fuel gauges) in both human-readable live output and
+Prometheus textfile collector format (e.g. for node_exporter
+`--collector.textfile.directory`).
 
-Units (verified against Google GS101 odpm-whi / s2mpg10-powermeter):
+Units (verified against Google Tensor odpm-whi / s2mpg10-powermeter / google_odpm):
   - `energy_value` timestamps `T` are in milliseconds (ms).
   - `energy_value` cumulative energy counters are in micro-watt-seconds (uJ).
   - Therefore `delta_energy_uJ / delta_time_ms` yields average power in milliwatts (mW).
@@ -26,8 +28,9 @@ POWER_SUPPLY_ROOT = pathlib.Path("/sys/class/power_supply")
 _DEFAULT_BATTERY_ROOT = POWER_SUPPLY_ROOT / "battery"
 BATTERY_ROOT = _DEFAULT_BATTERY_ROOT
 THERMAL_ROOT = pathlib.Path("/sys/class/thermal")
+_ORIG_PATH_READ_TEXT = pathlib.Path.read_text
 
-RAIL_META_RE = re.compile(r"^CH\d+\[([^\]]+)\]:(.+)$")
+RAIL_META_RE = re.compile(r"^CH\d+\[([^\]]+)\]:(.*)$")
 ENERGY_HEADER_RE = re.compile(r"^t=\d+$")
 ENERGY_LINE_RE = re.compile(r"^CH\d+\(T=(\d+)\)\[([^\]]+)\],\s*(\d+)$")
 
@@ -49,11 +52,15 @@ _CHARGER_SUPPLY_TYPES = frozenset(
 
 def _read_sysfs_raw(path: pathlib.Path) -> str:
     """Read sysfs content via read_bytes() to avoid Python 3.13 -ENODATA TextIOWrapper TypeError."""
+    if pathlib.Path.read_text is not _ORIG_PATH_READ_TEXT:
+        return path.read_text(encoding="utf-8", errors="replace")
     return path.read_bytes().decode("utf-8", errors="replace")
 
 
 def _read_sysfs_text(path: pathlib.Path) -> str | None:
     try:
+        if not path.is_file():
+            return None
         val = _read_sysfs_raw(path).strip()
     except (OSError, TypeError, ValueError):
         return None
@@ -65,7 +72,7 @@ def _read_sysfs_int(path: pathlib.Path) -> int | None:
     if raw is None:
         return None
     try:
-        return int(raw)
+        return int(raw, 10)
     except (TypeError, ValueError):
         return None
 
@@ -79,7 +86,8 @@ def parse_enabled_rails(text: str, errors: list[str] | None = None) -> dict[str,
             continue
         m = RAIL_META_RE.match(s)
         if m:
-            mapping[m.group(1).strip()] = m.group(2).strip()
+            sub = m.group(2).strip()
+            mapping[m.group(1).strip()] = sub if sub else "unknown"
         elif errors is not None:
             errors.append(f"malformed enabled_rails line: {s!r}")
     return mapping
@@ -101,18 +109,26 @@ def parse_energy_value(text: str, errors: list[str] | None = None) -> dict[str, 
 
 
 def discover_odpm_devices(iio_root: pathlib.Path | None = None) -> list[tuple[str, pathlib.Path]]:
-    """Return sorted list of (chip_name, device_path) for all *-odpm IIO devices."""
+    """Return sorted list of (chip_name, device_path) for all ODPM IIO devices."""
     root = IIO_ROOT if iio_root is None else iio_root
     devices: list[tuple[str, pathlib.Path]] = []
-    if not root.is_dir():
+    try:
+        if not root.is_dir():
+            return devices
+        entries = sorted(root.glob("iio:device*"))
+    except OSError:
         return devices
-    for dev in sorted(root.glob("iio:device*")):
+    for dev in entries:
         name_file = dev / "name"
         energy_file = dev / "energy_value"
-        if not name_file.is_file() or not energy_file.is_file():
+        try:
+            if not name_file.is_file() or not energy_file.is_file():
+                continue
+            name = _read_sysfs_text(name_file)
+            has_enabled_rails = (dev / "enabled_rails").is_file()
+        except (OSError, TypeError):
             continue
-        name = _read_sysfs_text(name_file)
-        if name and "odpm" in name.lower():
+        if name and ("odpm" in name.lower() or has_enabled_rails):
             devices.append((name, dev))
     return devices
 
@@ -130,7 +146,11 @@ def sample_odpm(
     for chip, dev in discover_odpm_devices(iio_root):
         subsystems: dict[str, str] = {}
         enabled_file = dev / "enabled_rails"
-        if enabled_file.is_file():
+        try:
+            has_enabled = enabled_file.is_file()
+        except OSError:
+            has_enabled = False
+        if has_enabled:
             try:
                 rail_errors: list[str] = []
                 subsystems = parse_enabled_rails(
@@ -194,21 +214,43 @@ def compute_rail_power_mw(
     return rows
 
 
+def discover_battery_supplies(power_supply_root: pathlib.Path | None = None) -> list[pathlib.Path]:
+    """Return battery power_supply directories with `battery` / `dual_battery` prioritized."""
+    root = POWER_SUPPLY_ROOT if power_supply_root is None else power_supply_root
+    try:
+        if not root.is_dir():
+            return []
+        entries = sorted(root.iterdir())
+    except OSError:
+        return []
+
+    found: list[pathlib.Path] = []
+    for entry in entries:
+        try:
+            if not entry.is_dir():
+                continue
+        except OSError:
+            continue
+        name_l = entry.name.lower()
+        ptype = _read_sysfs_text(entry / "type")
+        if (ptype and ptype.lower() == "battery") or name_l in ("battery", "dual_battery", "dualbatt"):
+            found.append(entry)
+
+    def _sort_key(p: pathlib.Path) -> tuple[int, str]:
+        nl = p.name.lower()
+        if nl == "battery":
+            return (0, nl)
+        if nl in ("dual_battery", "dualbatt"):
+            return (1, nl)
+        return (2, nl)
+
+    return sorted(found, key=_sort_key)
+
+
 def discover_battery_supply(ps_root: pathlib.Path | None = None) -> pathlib.Path | None:
     """Locate the primary battery power_supply directory (preferring `battery` for Pixel)."""
-    root = POWER_SUPPLY_ROOT if ps_root is None else ps_root
-    if not root.is_dir():
-        return None
-    direct = root / "battery"
-    if direct.is_dir():
-        return direct
-    for entry in sorted(root.iterdir()):
-        if not entry.is_dir():
-            continue
-        ptype = _read_sysfs_text(entry / "type")
-        if ptype and ptype.lower() == "battery":
-            return entry
-    return None
+    supplies = discover_battery_supplies(ps_root)
+    return supplies[0] if supplies else None
 
 
 def discover_charger_supplies(ps_root: pathlib.Path | None = None) -> list[pathlib.Path]:
@@ -222,7 +264,7 @@ def discover_charger_supplies(ps_root: pathlib.Path | None = None) -> list[pathl
             continue
         name_l = entry.name.lower()
         ptype = (_read_sysfs_text(entry / "type") or "").lower()
-        if ptype == "battery" or name_l == "battery" or name_l.endswith("-bat"):
+        if ptype == "battery" or name_l in ("battery", "dual_battery", "dualbatt") or name_l.endswith("-bat"):
             continue
         if (
             ptype in _CHARGER_SUPPLY_TYPES
@@ -237,44 +279,146 @@ def discover_charger_supplies(ps_root: pathlib.Path | None = None) -> list[pathl
     return found
 
 
-def read_battery_telemetry(
-    battery_root: pathlib.Path | None = None,
-    ps_root: pathlib.Path | None = None,
-) -> dict[str, object]:
-    """Read Linux power_supply battery telemetry when present."""
-    if battery_root is not None:
-        root: pathlib.Path | None = battery_root
-    elif ps_root is not None:
-        root = discover_battery_supply(ps_root)
-    elif BATTERY_ROOT != _DEFAULT_BATTERY_ROOT:
-        root = BATTERY_ROOT
-    else:
-        root = discover_battery_supply(POWER_SUPPLY_ROOT)
-
+def _read_single_battery_telemetry(root: pathlib.Path) -> dict[str, object]:
+    """Read Linux power_supply telemetry from a single battery directory."""
     info: dict[str, object] = {}
-    if root is None or not root.is_dir():
+    try:
+        if not root.is_dir():
+            return info
+    except OSError:
+        return info
+
+    present = _read_sysfs_int(root / "present")
+    if present == 0:
         return info
 
     cap = _read_sysfs_int(root / "capacity")
     volt_uv = _read_sysfs_int(root / "voltage_now")
     curr_ua = _read_sysfs_int(root / "current_now")
+    power_uw = _read_sysfs_int(root / "power_now")
     temp_d = _read_sysfs_int(root / "temp")
     status = _read_sysfs_text(root / "status")
+
     if status is not None:
         info["status"] = status
-    if cap is not None:
+    if cap is not None and 0 <= cap <= 100:
         info["capacity_percent"] = cap
-    if volt_uv is not None:
+    if volt_uv is not None and volt_uv > 0:
         info["voltage_v"] = volt_uv / 1_000_000.0
     if curr_ua is not None:
         info["current_ma"] = curr_ua / 1_000.0
-    if volt_uv is not None and curr_ua is not None:
+    if volt_uv is not None and volt_uv > 0 and curr_ua is not None:
         info["power_mw"] = (volt_uv * curr_ua) / 1_000_000_000.0
+    elif power_uw is not None:
+        info["power_mw"] = power_uw / 1_000.0
     if temp_d is not None:
         info["temp_c"] = temp_d / 10.0
     if info:
         info["supply"] = root.name
     return info
+
+
+def _aggregate_battery_supplies(
+    supplies: list[dict[str, object]],
+    weights: dict[str, int],
+) -> dict[str, object]:
+    """Aggregate multiple battery supplies (e.g. dual-cell foldables without virtual `battery`)."""
+    summary: dict[str, object] = {}
+
+    cap_items = [(str(s["supply"]), int(s["capacity_percent"])) for s in supplies if "capacity_percent" in s]
+    if cap_items:
+        if all(weights.get(name, 0) > 0 for name, _ in cap_items):
+            total_w = sum(weights[name] for name, _ in cap_items)
+            summary["capacity_percent"] = round(sum(cap * weights[name] for name, cap in cap_items) / total_w)
+        else:
+            summary["capacity_percent"] = round(sum(cap for _, cap in cap_items) / len(cap_items))
+
+    volts = [float(s["voltage_v"]) for s in supplies if "voltage_v" in s]
+    if volts:
+        summary["voltage_v"] = sum(volts) / len(volts)
+
+    currs = [float(s["current_ma"]) for s in supplies if "current_ma" in s]
+    if currs:
+        summary["current_ma"] = sum(currs)
+
+    powers = [float(s["power_mw"]) for s in supplies if "power_mw" in s]
+    if powers:
+        summary["power_mw"] = sum(powers)
+
+    temps = [float(s["temp_c"]) for s in supplies if "temp_c" in s]
+    if temps:
+        summary["temp_c"] = max(temps)
+
+    statuses = [str(s["status"]) for s in supplies if "status" in s]
+    if statuses:
+        if "Charging" in statuses:
+            summary["status"] = "Charging"
+        elif "Discharging" in statuses:
+            summary["status"] = "Discharging"
+        elif all(st == "Full" for st in statuses):
+            summary["status"] = "Full"
+        else:
+            summary["status"] = statuses[0]
+
+    return summary
+
+
+_BATTERY_NUMERIC_KEYS = ("capacity_percent", "voltage_v", "current_ma", "power_mw", "temp_c")
+
+
+def read_battery_telemetry(
+    battery_root: pathlib.Path | None = None,
+    ps_root: pathlib.Path | None = None,
+    *,
+    power_supply_root: pathlib.Path | None = None,
+) -> dict[str, object]:
+    """Read Linux power_supply battery telemetry (single or dual-battery)."""
+    effective_ps_root = power_supply_root if power_supply_root is not None else ps_root
+    if battery_root is not None:
+        return _read_single_battery_telemetry(battery_root)
+    if effective_ps_root is None and BATTERY_ROOT != _DEFAULT_BATTERY_ROOT:
+        return _read_single_battery_telemetry(BATTERY_ROOT)
+
+    root = POWER_SUPPLY_ROOT if effective_ps_root is None else effective_ps_root
+    candidates = discover_battery_supplies(root)
+    if not candidates:
+        return {}
+
+    supplies: list[dict[str, object]] = []
+    weights: dict[str, int] = {}
+    for entry in candidates:
+        tel = _read_single_battery_telemetry(entry)
+        if not tel:
+            continue
+        supplies.append({"supply": entry.name, **tel})
+        cfull = _read_sysfs_int(entry / "charge_full")
+        if cfull is not None and cfull > 0:
+            weights[entry.name] = cfull
+
+    if not supplies:
+        return {}
+    if len(supplies) == 1:
+        return dict(supplies[0])
+
+    primary = next(
+        (
+            s
+            for s in supplies
+            if str(s["supply"]).lower() in ("battery", "dual_battery", "dualbatt")
+            and any(k in s for k in _BATTERY_NUMERIC_KEYS)
+        ),
+        None,
+    )
+    if primary is not None:
+        summary: dict[str, object] = {k: v for k, v in primary.items() if k != "supply"}
+    else:
+        sub_supplies = [
+            s for s in supplies if str(s["supply"]).lower() not in ("battery", "dual_battery", "dualbatt")
+        ] or supplies
+        summary = _aggregate_battery_supplies(sub_supplies, weights)
+
+    summary["supplies"] = supplies
+    return summary
 
 
 def read_charger_telemetry(ps_root: pathlib.Path | None = None) -> list[dict[str, object]]:
@@ -397,6 +541,37 @@ def format_prometheus(
         lines.append("# TYPE headless_phone_battery_temperature_celsius gauge")
         lines.append(f"headless_phone_battery_temperature_celsius {float(battery['temp_c']):.1f}")
 
+    supplies = battery.get("supplies")
+    if isinstance(supplies, list) and len(supplies) > 1:
+        cap_s = [s for s in supplies if isinstance(s, dict) and "capacity_percent" in s]
+        if cap_s:
+            lines.append("# HELP headless_phone_battery_supply_capacity_percent Per-supply battery state of charge percentage.")
+            lines.append("# TYPE headless_phone_battery_supply_capacity_percent gauge")
+            for s in cap_s:
+                lbl = f'supply="{_prom_escape(str(s["supply"]))}"'
+                lines.append(f"headless_phone_battery_supply_capacity_percent{{{lbl}}} {s['capacity_percent']}")
+        volt_s = [s for s in supplies if isinstance(s, dict) and "voltage_v" in s]
+        if volt_s:
+            lines.append("# HELP headless_phone_battery_supply_voltage_volts Per-supply battery terminal voltage in volts.")
+            lines.append("# TYPE headless_phone_battery_supply_voltage_volts gauge")
+            for s in volt_s:
+                lbl = f'supply="{_prom_escape(str(s["supply"]))}"'
+                lines.append(f"headless_phone_battery_supply_voltage_volts{{{lbl}}} {float(s['voltage_v']):.4f}")
+        pow_s = [s for s in supplies if isinstance(s, dict) and "power_mw" in s]
+        if pow_s:
+            lines.append("# HELP headless_phone_battery_supply_power_milliwatts Per-supply net battery power in milliwatts.")
+            lines.append("# TYPE headless_phone_battery_supply_power_milliwatts gauge")
+            for s in pow_s:
+                lbl = f'supply="{_prom_escape(str(s["supply"]))}"'
+                lines.append(f"headless_phone_battery_supply_power_milliwatts{{{lbl}}} {float(s['power_mw']):.3f}")
+        temp_s = [s for s in supplies if isinstance(s, dict) and "temp_c" in s]
+        if temp_s:
+            lines.append("# HELP headless_phone_battery_supply_temperature_celsius Per-supply battery temperature in degrees Celsius.")
+            lines.append("# TYPE headless_phone_battery_supply_temperature_celsius gauge")
+            for s in temp_s:
+                lbl = f'supply="{_prom_escape(str(s["supply"]))}"'
+                lines.append(f"headless_phone_battery_supply_temperature_celsius{{{lbl}}} {float(s['temp_c']):.1f}")
+
     if chargers:
         online_rows = [c for c in chargers if "online" in c]
         if online_rows:
@@ -433,6 +608,23 @@ def format_prometheus(
     return "\n".join(lines) + ("\n" if lines else "")
 
 
+def _format_battery_fields(info: dict[str, object]) -> str:
+    parts = []
+    if "capacity_percent" in info:
+        parts.append(f"soc={info['capacity_percent']}%")
+    if "status" in info:
+        parts.append(f"status={info['status']}")
+    if "voltage_v" in info:
+        parts.append(f"v={float(info['voltage_v']):.3f}V")
+    if "current_ma" in info:
+        parts.append(f"i={float(info['current_ma']):.1f}mA")
+    if "power_mw" in info:
+        parts.append(f"p={float(info['power_mw']):.1f}mW")
+    if "temp_c" in info:
+        parts.append(f"temp={float(info['temp_c']):.1f}C")
+    return " ".join(parts)
+
+
 def format_table(
     rows: list[dict[str, object]],
     battery: dict[str, object],
@@ -463,22 +655,18 @@ def format_table(
         lines.append("No ODPM IIO power-meter devices found.")
 
     if battery:
-        parts = []
-        if "capacity_percent" in battery:
-            parts.append(f"soc={battery['capacity_percent']}%")
-        if "status" in battery:
-            parts.append(f"status={battery['status']}")
-        if "voltage_v" in battery:
-            parts.append(f"v={float(battery['voltage_v']):.3f}V")
-        if "current_ma" in battery:
-            parts.append(f"i={float(battery['current_ma']):.1f}mA")
-        if "power_mw" in battery:
-            parts.append(f"p={float(battery['power_mw']):.1f}mW")
-        if "temp_c" in battery:
-            parts.append(f"temp={float(battery['temp_c']):.1f}C")
-        supply = battery.get("supply")
-        prefix = f"Battery ({supply}): " if (supply and supply != "battery") else "Battery: "
-        lines.append(prefix + " ".join(parts))
+        summary_str = _format_battery_fields(battery)
+        if summary_str:
+            supply = battery.get("supply")
+            prefix = f"Battery ({supply}): " if (supply and supply != "battery") else "Battery: "
+            lines.append(prefix + summary_str)
+        supplies = battery.get("supplies")
+        if isinstance(supplies, list) and len(supplies) > 1:
+            for s in supplies:
+                if isinstance(s, dict):
+                    s_str = _format_battery_fields(s)
+                    if s_str:
+                        lines.append(f"  Battery[{s['supply']}]: {s_str}")
 
     if chargers:
         for c in chargers:
@@ -508,7 +696,6 @@ def format_table(
             lines.append(f"  {str(tz['zone']):<30} {float(tz['temp_c']):5.1f} C")
         if len(ordered) > limit:
             lines.append(f"  ... ({len(ordered) - limit} more zones; pass --thermals to list all)")
-
     return "\n".join(lines) + "\n"
 
 

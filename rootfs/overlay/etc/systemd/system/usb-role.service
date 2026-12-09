@@ -1,6 +1,6 @@
 [Unit]
 Description=Reconcile USB-C Dual-Role gadget state (host vs laptop recovery console)
-After=sys-kernel-config.mount
+After=sys-kernel-config.mount mount-vendor.service
 # USB-C PD docks emit bursts of >5 typec change uevents within 2 seconds during
 # plug-in and DR_Swap; never throttle reconciliation with systemd's default burst limit.
 StartLimitIntervalSec=0

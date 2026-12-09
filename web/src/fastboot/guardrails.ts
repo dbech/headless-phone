@@ -11,7 +11,7 @@ import { StreamingSha256 } from "../crypto/sha256";
 import type { DeviceProfile } from "../types/devices";
 
 export type SlotName = "a" | "b";
-export type BootPartitionKind = "boot" | "init_boot" | "vendor_boot" | "dtbo";
+export type BootPartitionKind = "boot" | "init_boot" | "vendor_boot" | "vendor_kernel_boot" | "dtbo";
 
 export const ALLOWED_SLOTS: ReadonlySet<SlotName> = new Set(["a", "b"]);
 export const FASTBOOT_PRODUCT_TOKEN_RE = /^[A-Za-z0-9._+-]{1,64}$/;
@@ -25,6 +25,8 @@ export const ALLOWED_FLASH_PARTITIONS: ReadonlySet<string> = new Set([
   "init_boot_b",
   "vendor_boot_a",
   "vendor_boot_b",
+  "vendor_kernel_boot_a",
+  "vendor_kernel_boot_b",
   "dtbo_a",
   "dtbo_b",
   "userdata",
@@ -1623,21 +1625,21 @@ function validateBootImagePayload(
     return payloadSize;
   }
 
-  if (kind === "vendor_boot") {
+  if (kind === "vendor_boot" || kind === "vendor_kernel_boot") {
     if (bytes.byteLength < 12 || !hasMagic(bytes, 0, VENDOR_BOOT_MAGIC)) {
       throw new FastbootGuardrailError(
-        "Invalid vendor_boot image: missing 'VNDRBOOT' magic header at offset 0."
+        `Invalid ${kind} image: missing 'VNDRBOOT' magic header at offset 0.`
       );
     }
     const headerVersion = view.getUint32(8, true);
     if (headerVersion !== 3 && headerVersion !== 4) {
       throw new FastbootGuardrailError(
-        `Invalid vendor_boot image: unsupported VNDRBOOT header version ${headerVersion} (expected 3 or 4).`
+        `Invalid ${kind} image: unsupported VNDRBOOT header version ${headerVersion} (expected 3 or 4).`
       );
     }
     if (headerVersion !== options.expectedHeaderVersion) {
       throw new FastbootGuardrailError(
-        `Invalid vendor_boot image: VNDRBOOT header version is ${headerVersion}, expected ${options.expectedHeaderVersion}.`
+        `Invalid ${kind} image: VNDRBOOT header version is ${headerVersion}, expected ${options.expectedHeaderVersion}.`
       );
     }
 
@@ -1648,18 +1650,18 @@ function validateBootImagePayload(
     const expectedHeaderSize = headerVersion === 3 ? 2112 : 2128;
     if (payloadSize < expectedHeaderSize) {
       throw new FastbootGuardrailError(
-        `Truncated vendor_boot image: size ${payloadSize} bytes is smaller than VNDRBOOT v${headerVersion} header (${expectedHeaderSize} bytes).`
+        `Truncated ${kind} image: size ${payloadSize} bytes is smaller than VNDRBOOT v${headerVersion} header (${expectedHeaderSize} bytes).`
       );
     }
     const pageSize = view.getUint32(12, true);
     if (!isValidPageSize(pageSize)) {
-      throw new FastbootGuardrailError(`Invalid vendor_boot image: invalid page_size ${pageSize}.`);
+      throw new FastbootGuardrailError(`Invalid ${kind} image: invalid page_size ${pageSize}.`);
     }
     const vendorRamdiskSize = view.getUint32(24, true);
     const headerSize = view.getUint32(2096, true);
     if (headerSize !== expectedHeaderSize) {
       throw new FastbootGuardrailError(
-        `Invalid vendor_boot image: VNDRBOOT v${headerVersion} header_size is ${headerSize}, expected ${expectedHeaderSize}.`
+        `Invalid ${kind} image: VNDRBOOT v${headerVersion} header_size is ${headerSize}, expected ${expectedHeaderSize}.`
       );
     }
     const dtbSize = view.getUint32(2100, true);
@@ -1680,12 +1682,12 @@ function validateBootImagePayload(
       const bootconfigSize = view.getUint32(2124, true);
       if (entryNum > 256) {
         throw new FastbootGuardrailError(
-          `Invalid vendor_boot image: excessive vendor ramdisk table entries (${entryNum}).`
+          `Invalid ${kind} image: excessive vendor ramdisk table entries (${entryNum}).`
         );
       }
       if (entryNum > 0 && (entrySize < 108 || entryNum * entrySize > tableSize)) {
         throw new FastbootGuardrailError(
-          `Invalid vendor_boot image: invalid vendor ramdisk table geometry (num=${entryNum}, entry_size=${entrySize}, table_size=${tableSize}).`
+          `Invalid ${kind} image: invalid vendor ramdisk table geometry (num=${entryNum}, entry_size=${entrySize}, table_size=${tableSize}).`
         );
       }
       tableOff = pageSize * (hdrPages + rdPages + dtbPages);
@@ -1698,7 +1700,7 @@ function validateBootImagePayload(
 
     if (payloadSize < minSize) {
       throw new FastbootGuardrailError(
-        `Truncated vendor_boot image: payload is ${payloadSize} bytes, header requires at least ${minSize} bytes.`
+        `Truncated ${kind} image: payload is ${payloadSize} bytes, header requires at least ${minSize} bytes.`
       );
     }
     if (headerVersion >= 4 && entryNum > 0) {
@@ -1708,7 +1710,7 @@ function validateBootImagePayload(
         const rOff = view.getUint32(eOff + 4, true);
         if (rOff + rSize > vendorRamdiskSize) {
           throw new FastbootGuardrailError(
-            `Invalid vendor_boot image: vendor ramdisk table entry ${idx} out of bounds (${rOff}+${rSize} > ${vendorRamdiskSize}).`
+            `Invalid ${kind} image: vendor ramdisk table entry ${idx} out of bounds (${rOff}+${rSize} > ${vendorRamdiskSize}).`
           );
         }
       }
@@ -1716,12 +1718,12 @@ function validateBootImagePayload(
     const dtbOffset = pageSize * (hdrPages + rdPages);
     if (options.requireDtb && dtbSize <= 0) {
       throw new FastbootGuardrailError(
-        "Invalid vendor_boot image: dtb_size is 0 (missing required base FDT DTB)."
+        `Invalid ${kind} image: dtb_size is 0 (missing required base FDT DTB).`
       );
     }
     if ((options.requireDtb || dtbSize > 0) && !isValidFdtBlob(bytes, dtbOffset, dtbSize, payloadSize, true)) {
       throw new FastbootGuardrailError(
-        "Invalid vendor_boot image: base DTB payload is not a valid FDT (0xd00dfeed)."
+        `Invalid ${kind} image: base DTB payload is not a valid FDT (0xd00dfeed).`
       );
     }
     return payloadSize;
@@ -1799,6 +1801,7 @@ export interface BootImageSetPayloads {
   bootImg: Uint8Array;
   initBootImg?: Uint8Array;
   vendorBootImg?: Uint8Array;
+  vendorKernelBootImg?: Uint8Array;
   dtboImg?: Uint8Array;
 }
 
@@ -1814,6 +1817,7 @@ export function assertValidBootImageSet(
     | "bootHeaderVersion"
     | "hasInitBoot"
     | "hasVendorBoot"
+    | "hasVendorKernelBoot"
     | "hasDtbo"
     | "avbHashFooter"
     | "partitionLimits"
@@ -1829,12 +1833,18 @@ export function assertValidBootImageSet(
     { kind: "boot", bytes: images.bootImg, required: true },
     { kind: "init_boot", bytes: images.initBootImg, required: device.hasInitBoot },
     { kind: "vendor_boot", bytes: images.vendorBootImg, required: device.hasVendorBoot },
+    { kind: "vendor_kernel_boot", bytes: images.vendorKernelBootImg, required: device.hasVendorKernelBoot },
     { kind: "dtbo", bytes: images.dtboImg, required: device.hasDtbo },
   ];
 
   if (device.hasInitBoot && device.bootHeaderVersion !== 4) {
     throw new FastbootGuardrailError(
       `Invalid device profile '${device.codename}': init_boot requires Android boot header version 4 (got ${device.bootHeaderVersion}).`
+    );
+  }
+  if (device.hasVendorKernelBoot && device.bootHeaderVersion !== 4) {
+    throw new FastbootGuardrailError(
+      `Invalid device profile '${device.codename}': vendor_kernel_boot requires Android boot header version 4 (got ${device.bootHeaderVersion}).`
     );
   }
 
@@ -1877,7 +1887,12 @@ export function assertValidBootImageSet(
       requireAvbHashFooter: device.avbHashFooter,
       livePartitionSize,
       expectRamdisk: item.kind === "boot" ? !device.hasInitBoot : undefined,
-      requireDtb: item.kind === "vendor_boot" ? true : undefined,
+      requireDtb:
+        item.kind === "vendor_kernel_boot"
+          ? true
+          : item.kind === "vendor_boot"
+            ? !device.hasVendorKernelBoot
+            : undefined,
     });
 
     if (livePartitionSize !== undefined && item.bytes.byteLength > livePartitionSize) {
@@ -1887,10 +1902,14 @@ export function assertValidBootImageSet(
     }
   }
 
-  if (images.vendorBootImg && payloadSizes.vendor_boot !== undefined) {
+  const dtbCarrierImg = device.hasVendorKernelBoot ? images.vendorKernelBootImg : images.vendorBootImg;
+  const dtbCarrierSize = device.hasVendorKernelBoot
+    ? payloadSizes.vendor_kernel_boot
+    : payloadSizes.vendor_boot;
+  if (dtbCarrierImg && dtbCarrierSize !== undefined) {
     verifyDtbAndOverlays(
-      images.vendorBootImg,
-      payloadSizes.vendor_boot,
+      dtbCarrierImg,
+      dtbCarrierSize,
       images.dtboImg,
       payloadSizes.dtbo,
       device.requiredDtbSymbols ?? []

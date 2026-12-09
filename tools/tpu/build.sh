@@ -44,6 +44,7 @@ EOF
 cat > "${STUB_DIR}/stub_libc.c" <<'EOF'
 void __libc_init(void) {}
 int open(void) { return 0; }
+int access(void) { return 0; }
 int close(void) { return 0; }
 int dup(void) { return 0; }
 int dup2(void) { return 0; }

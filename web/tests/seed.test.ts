@@ -1,8 +1,10 @@
+import { spawnSync } from "node:child_process";
 import { describe, expect, it } from "vitest";
 import { buildFlashPyCliCommands, buildFlashPyNodeYaml, getNodeYamlUnsupportedSettings } from "../src/config/cli-export";
 import { createDefaultConfig, expectedFrigateCliLayoutForRef, validateHeadlessConfig } from "../src/config/schema";
 import { buildNoCloudSeed } from "../src/config/seed";
 import { validateSshPublicKey } from "../src/config/ssh-key";
+import { getDeviceProfile, supportsFrigateInternalCamera, supportsFrigatePreset } from "../src/types/devices";
 
 // Synthesize a structurally valid RFC 4253 ssh-ed25519 wire blob:
 // uint32(11) + "ssh-ed25519" + uint32(32) + 32 bytes key material
@@ -275,6 +277,11 @@ describe("cloud-init NoCloud seed generation (tools/mkconfig.py parity + extensi
       includeUserdata: true,
       avbHashFooter: false,
     });
+    expect(autoCli).toContain("set -euo pipefail");
+    expect(autoCli).toContain('BOOT_DIR="$(mktemp -d "./boot-raven-XXXXXX")"\ntar --zstd -xf headless-phone-boot-raven.tar.zst -C "$BOOT_DIR"/');
+    expect(autoCli).not.toContain('BOOT_DIR="$(mktemp -d "./boot-raven-XXXXXX")" &&');
+    expect(autoCli).not.toContain("rm -rf");
+    expect(autoCli).toContain('--boot-dir "$BOOT_DIR"');
     expect(autoCli).toContain("zstd -d userdata-raven.simg.zst");
     expect(autoCli).toContain("simg2img userdata-raven.simg rootfs-raven.ext4");
     expect(autoCli).toContain("python3 tools/avb_footer.py make-vbmeta-disabled --output vbmeta.img");
@@ -359,5 +366,285 @@ describe("cloud-init NoCloud seed generation (tools/mkconfig.py parity + extensi
     });
     expect(skipCli).not.toContain("avb_footer.py");
     expect(skipCli).not.toContain("--vbmeta");
+  });
+
+  it("generates local-mode CLI commands with exact filenames, fail-closed awk SHA256SUMS check, and 5-partition staging", () => {
+    // Release mode with custom vbmeta reflects the selected filename
+    const releaseCustomVbmeta = buildFlashPyCliCommands({
+      device: "rango",
+      slot: "b",
+      customize: false,
+      vbmetaMode: "custom",
+      includeUserdata: true,
+      vbmetaFileName: "my stock vbmeta.img",
+    });
+    expect(releaseCustomVbmeta).toContain("--vbmeta 'my stock vbmeta.img'");
+    expect(releaseCustomVbmeta).not.toContain("path/to/stock-vbmeta.img");
+
+    // Local boot bundle + local .simg.zst + custom vbmeta reflects exact local filenames
+    const localBundleCli = buildFlashPyCliCommands({
+      device: "rango",
+      slot: "b",
+      customize: true,
+      vbmetaMode: "custom",
+      includeUserdata: true,
+      sourceMode: "local",
+      local: {
+        bootBundleName: "my rango boot.tar.zst",
+        userdataFileName: "my-rango-rootfs.simg.zst",
+        userdataFormat: "simg.zst",
+        vbmetaFileName: "stock-rango-vbmeta.img",
+      },
+    });
+    expect(localBundleCli).toContain("set -euo pipefail");
+    expect(localBundleCli).not.toContain("rm -rf");
+    expect(localBundleCli).toContain(
+      'BOOT_DIR="$(mktemp -d "./boot-rango-XXXXXX")"\ntar --zstd -xf \'my rango boot.tar.zst\' -C "$BOOT_DIR"/'
+    );
+    expect(localBundleCli).not.toContain('BOOT_DIR="$(mktemp -d "./boot-rango-XXXXXX")" &&');
+    expect(localBundleCli).toContain("if [ -e SHA256SUMS.txt ]; then");
+    expect(localBundleCli).toContain("WARNING: local boot bundle is missing SHA256SUMS.txt");
+    expect(localBundleCli).toContain('--boot-dir "$BOOT_DIR"');
+    expect(localBundleCli).toContain(
+      `TARGET_FILE="$f" awk '{ h=substr($0, 1, 64); s=substr($0, 65, 2); n=substr($0, 67); f=ENVIRON["TARGET_FILE"]; if (length(h) == 64 && h ~ /^[0-9a-fA-F]+$/ && (s == "  " || s == " *") && (n == f || n == "./" f)) ok=1 } END { exit !ok }' SHA256SUMS.txt || { echo "ERROR: missing SHA-256 digest for $f in SHA256SUMS.txt" >&2; exit 1; }`
+    );
+    expect(localBundleCli).toContain("sha256sum -c SHA256SUMS.txt");
+    expect(localBundleCli).toContain("zstd -d my-rango-rootfs.simg.zst");
+    expect(localBundleCli).toContain("simg2img my-rango-rootfs.simg rootfs-rango.ext4");
+    expect(localBundleCli).toContain("--vbmeta stock-rango-vbmeta.img");
+    expect(localBundleCli).not.toContain("headless-phone-boot-rango.tar.zst");
+    expect(localBundleCli).not.toContain("userdata-rango.simg.zst");
+
+    // Local loose 5-partition images + raw .ext4 userdata stages all 5 images and skips zstd/simg2img
+    const localLooseCli = buildFlashPyCliCommands({
+      device: "rango",
+      slot: "a",
+      customize: true,
+      vbmetaMode: "skip",
+      includeUserdata: true,
+      sourceMode: "local",
+      local: {
+        bootBundleName: null,
+        looseBootFiles: [
+          { partition: "boot", fileName: "custom-boot.img" },
+          { partition: "init_boot", fileName: "custom-init_boot.img" },
+          { partition: "vendor_boot", fileName: "custom-vendor_boot.img" },
+          { partition: "vendor_kernel_boot", fileName: "custom-vkb.img" },
+          { partition: "dtbo", fileName: "custom-dtbo.img" },
+        ],
+        userdataFileName: "custom-rootfs.ext4",
+        userdataFormat: "ext4",
+      },
+    });
+    expect(localLooseCli).not.toContain("rm -rf");
+    expect(localLooseCli).toContain('BOOT_DIR="$(mktemp -d "./boot-rango-XXXXXX")"');
+    expect(localLooseCli).toContain('cp custom-boot.img "$BOOT_DIR/boot.img"');
+    expect(localLooseCli).toContain('cp custom-init_boot.img "$BOOT_DIR/init_boot.img"');
+    expect(localLooseCli).toContain('cp custom-vkb.img "$BOOT_DIR/vendor_kernel_boot.img"');
+    expect(localLooseCli).toContain('--boot-dir "$BOOT_DIR"');
+    expect(localLooseCli).toContain("--userdata custom-rootfs.ext4");
+    expect(localLooseCli).toContain("--config node.yaml");
+    expect(localLooseCli).not.toContain("zstd -d");
+    expect(localLooseCli).not.toContain("simg2img");
+    expect(localLooseCli).not.toContain("--vbmeta");
+
+    // Local .simg without customize passes directly without simg2img
+    const localSimgStockCli = buildFlashPyCliCommands({
+      device: "rango",
+      slot: "b",
+      customize: false,
+      vbmetaMode: "skip",
+      includeUserdata: true,
+      sourceMode: "local",
+      local: {
+        bootBundleName: "local-boot.tar.zst",
+        userdataFileName: "local-userdata.simg",
+        userdataFormat: "simg",
+      },
+    });
+    expect(localSimgStockCli).toContain("--userdata local-userdata.simg");
+    expect(localSimgStockCli).not.toContain("simg2img");
+    expect(localSimgStockCli).not.toContain("zstd -d");
+  });
+
+  it("gates GS101-only Frigate preset cleanly for non-GS101 (rango) and no-camera devices while keeping raven/oriole intact", () => {
+    const raven = getDeviceProfile("raven")!;
+    const oriole = getDeviceProfile("oriole")!;
+    const rangoDev = { soc: "lga", cameras: [] as Array<{ id: string; label: string; dual: boolean }> };
+    const gs101NoCams = { soc: "gs101", cameras: [] as Array<{ id: string; label: string; dual: boolean }> };
+
+    expect(supportsFrigatePreset(raven)).toBe(true);
+    expect(supportsFrigateInternalCamera(raven)).toBe(true);
+    expect(supportsFrigatePreset(oriole)).toBe(true);
+    expect(supportsFrigateInternalCamera(oriole)).toBe(true);
+    expect(supportsFrigatePreset(rangoDev)).toBe(false);
+    expect(supportsFrigateInternalCamera(rangoDev)).toBe(false);
+    expect(supportsFrigatePreset(gs101NoCams)).toBe(true);
+    expect(supportsFrigateInternalCamera(gs101NoCams)).toBe(false);
+
+    const cfg = createDefaultConfig();
+    cfg.customize = true;
+    cfg.hostname = "rango-lab";
+    cfg.frigate.enabled = true;
+    cfg.frigate.cameraMode = "internal";
+    cfg.frigate.cameras = "";
+    cfg.frigate.pinnedRef = "v0.3.0";
+    cfg.frigate.pinnedArchiveSha256 = "d".repeat(64);
+
+    // Non-GS101 device refuses Frigate in validation and seed generation
+    const vRango = validateHeadlessConfig(cfg, {
+      deviceSoc: rangoDev.soc,
+      allowedCameraIds: [],
+      frigateSupported: false,
+      frigateInternalCameraSupported: false,
+    });
+    expect(vRango.valid).toBe(false);
+    expect(vRango.errors.some((e) => e.includes("GS101"))).toBe(true);
+    expect(() =>
+      buildNoCloudSeed(cfg, {
+        deviceSoc: rangoDev.soc,
+        allowedCameraIds: [],
+        frigateSupported: false,
+        frigateInternalCameraSupported: false,
+      })
+    ).toThrow(/GS101/);
+
+    // CLI export reports GS101-only unavailability rather than telling rango users to run GS101 setup.sh
+    const rangoGaps = getNodeYamlUnsupportedSettings(cfg, { device: rangoDev });
+    expect(rangoGaps.some((g) => g.includes("GS101-only") && g.includes("lga"))).toBe(true);
+    expect(rangoGaps.some((g) => g.includes("examples/frigate/setup.sh"))).toBe(false);
+    const rangoYaml = buildFlashPyNodeYaml(cfg, { device: rangoDev });
+    expect(rangoYaml).toContain('hostname: "rango-lab"');
+    expect(rangoYaml).toContain("GS101-only");
+
+    // GS101 without curated cameras rejects internal mode, allows external-only
+    const vGs101Internal = validateHeadlessConfig(cfg, {
+      deviceSoc: "gs101",
+      allowedCameraIds: [],
+      frigateSupported: true,
+      frigateInternalCameraSupported: false,
+    });
+    expect(vGs101Internal.valid).toBe(false);
+    expect(vGs101Internal.errors.some((e) => e.includes("Internal phone cameras"))).toBe(true);
+
+    const noCamGaps = getNodeYamlUnsupportedSettings(cfg, { device: gs101NoCams });
+    expect(noCamGaps.some((g) => g.includes("internal-camera preset is unavailable"))).toBe(true);
+
+    const extCfg = {
+      ...cfg,
+      frigate: { ...cfg.frigate, cameraMode: "external-only" as const },
+    };
+    const vGs101Ext = validateHeadlessConfig(extCfg, {
+      deviceSoc: "gs101",
+      allowedCameraIds: [],
+      frigateSupported: true,
+      frigateInternalCameraSupported: false,
+    });
+    expect(vGs101Ext.valid).toBe(true);
+
+    // Raven & oriole Frigate internal camera config remains valid and unchanged
+    const ravenCfg = {
+      ...cfg,
+      frigate: { ...cfg.frigate, cameras: "ultrawide,telephoto" },
+    };
+    expect(
+      validateHeadlessConfig(ravenCfg, {
+        deviceSoc: raven.soc,
+        allowedCameraIds: raven.cameras.map((c) => c.id),
+        frigateSupported: true,
+        frigateInternalCameraSupported: true,
+      }).valid
+    ).toBe(true);
+    expect(
+      getNodeYamlUnsupportedSettings(ravenCfg, { device: raven }).some((g) =>
+        g.includes("examples/frigate/setup.sh")
+      )
+    ).toBe(true);
+  });
+
+  it("executes generated CLI archive scripts safely in bash (mktemp abort, legacy archive warning, and full-filename checksum coverage)", () => {
+    const relScript = buildFlashPyCliCommands({
+      device: "rango",
+      slot: "b",
+      customize: false,
+      vbmetaMode: "skip",
+      includeUserdata: false,
+      sourceMode: "release",
+    });
+    const locScript = buildFlashPyCliCommands({
+      device: "raven",
+      slot: "b",
+      customize: false,
+      vbmetaMode: "skip",
+      includeUserdata: false,
+      sourceMode: "local",
+      local: { bootBundleName: "boot.tar.zst" },
+    });
+
+    const relB64 = Buffer.from(relScript, "utf8").toString("base64");
+    const locB64 = Buffer.from(locScript, "utf8").toString("base64");
+
+    const harness = [
+      "set -euo pipefail",
+      'TMP="$(mktemp -d)"',
+      'trap \'rm -rf "$TMP"\' EXIT',
+      `echo '${relB64}' | base64 -d > "$TMP/rel.sh"`,
+      `echo '${locB64}' | base64 -d > "$TMP/loc.sh"`,
+      'bash -n "$TMP/rel.sh"',
+      'bash -n "$TMP/loc.sh"',
+      'mkdir -p "$TMP/bin" "$TMP/fake_flash/tools"',
+      'cat > "$TMP/fake_flash/tools/flash.py" <<\'PY\'',
+      "import pathlib, sys",
+      'pathlib.Path("FLASH_CALLED").write_text(" ".join(sys.argv[1:]))',
+      "PY",
+      'cat > "$TMP/bin/mktemp" <<\'SH\'',
+      "#!/bin/sh",
+      'echo "mktemp: simulated failure" >&2',
+      "exit 1",
+      "SH",
+      'chmod +x "$TMP/bin/mktemp"',
+      // 1. Release mktemp failure must abort before flash.py
+      'mkdir -p "$TMP/rel" && cp -r "$TMP/fake_flash/tools" "$TMP/rel/tools" && : > "$TMP/rel/SHA256SUMS.txt"',
+      'if (cd "$TMP/rel" && PATH="$TMP/bin:$PATH" bash "$TMP/rel.sh") >/dev/null 2>&1; then echo "FAIL:rel_mktemp" >&2; exit 1; fi',
+      '[ ! -e "$TMP/rel/FLASH_CALLED" ] || { echo "FAIL:rel_flash_called" >&2; exit 1; }',
+      // 2. Local mktemp failure must abort before flash.py
+      'mkdir -p "$TMP/loc_mk" && cp -r "$TMP/fake_flash/tools" "$TMP/loc_mk/tools"',
+      'if (cd "$TMP/loc_mk" && PATH="$TMP/bin:$PATH" bash "$TMP/loc.sh") >/dev/null 2>&1; then echo "FAIL:loc_mktemp" >&2; exit 1; fi',
+      '[ ! -e "$TMP/loc_mk/FLASH_CALLED" ] || { echo "FAIL:loc_flash_called" >&2; exit 1; }',
+      // 3. Legacy archive without SHA256SUMS.txt warns and invokes flash.py
+      'mkdir -p "$TMP/b_leg" "$TMP/loc_leg" && echo BOOT > "$TMP/b_leg/boot.img"',
+      'tar --zstd -cf "$TMP/loc_leg/boot.tar.zst" -C "$TMP/b_leg" .',
+      'cp -r "$TMP/fake_flash/tools" "$TMP/loc_leg/tools"',
+      '(cd "$TMP/loc_leg" && bash "$TMP/loc.sh") >/dev/null 2>"$TMP/loc_leg.err"',
+      'grep -q "WARNING: local boot bundle is missing SHA256SUMS.txt" "$TMP/loc_leg.err"',
+      '[ -e "$TMP/loc_leg/FLASH_CALLED" ]',
+      // 4. S14 regression: valid digest for "vendor_boot.img backup" MUST NOT satisfy coverage for "vendor_boot.img"
+      'mkdir -p "$TMP/b_sp" "$TMP/loc_sp"',
+      'echo BOOT > "$TMP/b_sp/boot.img"',
+      'echo VBOOT > "$TMP/b_sp/vendor_boot.img"',
+      'echo BACKUP > "$TMP/b_sp/vendor_boot.img backup"',
+      '(cd "$TMP/b_sp" && sha256sum boot.img "vendor_boot.img backup" > SHA256SUMS.txt)',
+      'tar --zstd -cf "$TMP/loc_sp/boot.tar.zst" -C "$TMP/b_sp" .',
+      'cp -r "$TMP/fake_flash/tools" "$TMP/loc_sp/tools"',
+      'if (cd "$TMP/loc_sp" && bash "$TMP/loc.sh") >/dev/null 2>"$TMP/loc_sp.err"; then echo "FAIL:space_bypass" >&2; exit 1; fi',
+      'grep -q "ERROR: missing SHA-256 digest for vendor_boot.img in SHA256SUMS.txt" "$TMP/loc_sp.err"',
+      '[ ! -e "$TMP/loc_sp/FLASH_CALLED" ]',
+      // 5. Complete valid SHA256SUMS.txt (including binary * prefix and ./ prefix) passes and calls flash.py
+      'mkdir -p "$TMP/b_ok" "$TMP/loc_ok"',
+      'echo BOOT > "$TMP/b_ok/boot.img"',
+      'echo VBOOT > "$TMP/b_ok/vendor_boot.img"',
+      '(cd "$TMP/b_ok" && sha256sum boot.img ./vendor_boot.img > SHA256SUMS.txt)',
+      'tar --zstd -cf "$TMP/loc_ok/boot.tar.zst" -C "$TMP/b_ok" .',
+      'cp -r "$TMP/fake_flash/tools" "$TMP/loc_ok/tools"',
+      '(cd "$TMP/loc_ok" && bash "$TMP/loc.sh") >/dev/null 2>"$TMP/loc_ok.err"',
+      'grep -q -- "--boot-dir ./boot-raven-" "$TMP/loc_ok/FLASH_CALLED"',
+    ].join("\n");
+
+    const run =
+      process.platform === "win32"
+        ? spawnSync("wsl", ["bash", "-s"], { input: harness, encoding: "utf8" })
+        : spawnSync("bash", ["-s"], { input: harness, encoding: "utf8" });
+
+    expect(run.status, `bash harness failed:\nstdout:\n${run.stdout}\nstderr:\n${run.stderr}`).toBe(0);
   });
 });

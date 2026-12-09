@@ -1,0 +1,27 @@
+From: headless-phone <headless-phone@local>
+Subject: [PATCH] lga_defconfig: enable DEVTMPFS and DEVTMPFS_MOUNT for Debian userspace
+
+private/devices/google/lga/lga_defconfig explicitly disables CONFIG_DEVTMPFS and
+CONFIG_DEVTMPFS_MOUNT in a Kleaf post_defconfig_fragment, which conflicts with
+kernel/headless.fragment (required by systemd/udev on bare-metal Debian).
+Enable both directly in lga_defconfig so Kleaf post-defconfig verification
+succeeds cleanly.
+---
+ private/devices/google/lga/lga_defconfig | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/private/devices/google/lga/lga_defconfig b/private/devices/google/lga/lga_defconfig
+index 111111111111..222222222222 100644
+--- a/private/devices/google/lga/lga_defconfig
++++ b/private/devices/google/lga/lga_defconfig
+@@ -15,8 +15,8 @@ CONFIG_CORESIGHT_STM=m
+ CONFIG_CORESIGHT_TRBE=m
+ CONFIG_GOOGLE_DEVFREQ=m
+ CONFIG_DEVFREQ_GOV_SIMPLE_ONDEMAND=y
+-# CONFIG_DEVTMPFS is not set
+-# CONFIG_DEVTMPFS_MOUNT is not set
++CONFIG_DEVTMPFS=y
++CONFIG_DEVTMPFS_MOUNT=y
+ CONFIG_DMABUF_HEAPS=y
+ CONFIG_DMABUF_HEAPS_CMA=m
+ CONFIG_DRM_DW_MIPI_CDPHY=m

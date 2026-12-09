@@ -1,33 +1,87 @@
 #!/usr/bin/env python3
-"""Qorvo DW3000 8 GHz Ultra-Wideband (UWB) CLI for Pixel 6 Pro (raven).
+"""Ultra-Wideband (UWB) CLI for Pixel 6-10 (Qorvo DW3000 & Samsung SLSI U100).
 
-Manages the DW3000 IEEE 802.15.4z radio (`phy0` / `wpan0`) in two modes:
-  1. 8 GHz 6LoWPAN IPv6 mesh (`mesh-up` / `mesh-down`): configures IEEE 802.15.4z
-     page 4 channel 5 (6489.6 MHz) or channel 9 (7987.2 MHz) and attaches `lowpan0`
-     for direct phone-to-phone IPv6 networking.
-  2. FiRa UWB calibration & MCPS802154 status (`status` / `calib-info`): inspects
-     `dw3000`, `mcps802154`, `mcps802154_region_fira`, netlink family status, and
-     parses Pixel 6 Pro antenna/TX-power calibration from `/vendor/etc/uwb/`.
+Supports two kernel backends with automatic hardware detection:
+  - `dw3000` (Pixel 6 / 6 Pro Qorvo DW3000): IEEE 802.15.4z radio (`phy0` /
+    `wpan0`) supporting 8 GHz 6LoWPAN IPv6 mesh (`mesh-up` / `mesh-down`) and
+    FiRa MCPS802154 calibration/netlink inspection (`status` / `calib-info`).
+  - `u100-uci` (Pixel 10 Pro Fold Samsung SLSI U100): `u100.ko` +
+    `aoc_uwb_platform_drv.ko` + `aoc_uwb_service_dev.ko` exposing the FiRa UCI
+    misc character device `/dev/uci`, firmware `/vendor/firmware/u100FwUpdate.bin`,
+    and JSON calibration under `/vendor/etc/uwb/samsung_uwb_*.json`. Does NOT
+    expose Linux `ieee802154` / `wpan0` / 6LoWPAN mesh (UCI protocol only).
 """
 
 from __future__ import annotations
 
 import argparse
+import errno
 import json
 import os
 import pathlib
+import select
 import shutil
 import socket
 import struct
 import subprocess
 import sys
+import time
+from typing import Any
 
 
 UWB_CALIB_DIR = pathlib.Path("/vendor/etc/uwb")
+DEFAULT_UCI_DEV = pathlib.Path("/dev/uci")
+DEFAULT_UCI_SYSFS = pathlib.Path("/sys/class/misc/uci")
+DEFAULT_U100_FIRMWARE = pathlib.Path("/vendor/firmware/u100FwUpdate.bin")
+DEFAULT_U100_HAL = pathlib.Path("/vendor/bin/hw/android.hardware.samsung.uwb-service")
+DEFAULT_IEEE802154_DIR = pathlib.Path("/sys/class/ieee802154")
+DEFAULT_NET_DIR = pathlib.Path("/sys/class/net")
+DEFAULT_PROC_MODULES = pathlib.Path("/proc/modules")
+
 UWB_CHANNELS: dict[int, float] = {
     5: 6489.6,
     9: 7987.2,
 }
+
+# FiRa UCI (UWB Command Interface) Generic Specification Core framing constants
+UCI_MT_DATA = 0x00
+UCI_MT_CMD = 0x01
+UCI_MT_RSP = 0x02
+UCI_MT_NTF = 0x03
+
+UCI_GID_CORE = 0x00
+UCI_OID_CORE_RESET = 0x00
+UCI_OID_CORE_DEVICE_STATUS = 0x01
+UCI_OID_CORE_GET_DEVICE_INFO = 0x02
+UCI_OID_CORE_GET_CAPS_INFO = 0x03
+
+UCI_RESET_UWBS = 0x00
+UCI_CORE_RESET_CMD = bytes([0x20, 0x00, 0x00, 0x01, 0x00])
+UCI_CORE_GET_DEVICE_INFO_CMD = bytes([0x20, 0x02, 0x00, 0x00])
+
+UCI_STATUS_NAMES: dict[int, str] = {
+    0x00: "STATUS_OK",
+    0x01: "STATUS_REJECTED",
+    0x02: "STATUS_FAILED",
+    0x03: "STATUS_SYNTAX_ERROR",
+    0x04: "STATUS_INVALID_PARAM",
+    0x05: "STATUS_INVALID_RANGE",
+    0x06: "STATUS_INVALID_MSG_SIZE",
+    0x07: "STATUS_UNKNOWN_GID",
+    0x08: "STATUS_UNKNOWN_OID",
+    0x09: "STATUS_READ_ONLY",
+    0x0A: "STATUS_COMMAND_RETRY",
+}
+
+UCI_DEVICE_STATE_NAMES: dict[int, str] = {
+    0x00: "DEVICE_STATE_ERROR",
+    0x01: "DEVICE_STATE_READY",
+    0x02: "DEVICE_STATE_ACTIVE",
+    0xFF: "DEVICE_STATE_ERROR",
+}
+
+O_CLOEXEC = getattr(os, "O_CLOEXEC", 0x80000)
+O_NONBLOCK = getattr(os, "O_NONBLOCK", 0x800)
 
 
 def parse_uwb_calibration(text: str) -> dict[str, str]:
@@ -47,6 +101,144 @@ def parse_hex_u16(raw: str, name: str) -> int:
     if not (0 <= val <= 0xFFFF):
         raise ValueError(f"{name} must be 0x0000..0xFFFF, got {raw!r}")
     return val
+
+
+def build_uci_packet(
+    mt: int,
+    gid: int,
+    oid: int,
+    payload: bytes = b"",
+    *,
+    pbf: int = 0,
+) -> bytes:
+    """Build a FiRa UCI control/data packet (4-byte header + payload)."""
+    if not (0 <= mt <= 0x07):
+        raise ValueError(f"UCI message type must be 0..7, got {mt}")
+    if pbf not in (0, 1):
+        raise ValueError(f"UCI PBF must be 0 or 1, got {pbf}")
+    if not (0 <= gid <= 0x0F):
+        raise ValueError(f"UCI GID must be 0..15, got {gid}")
+    if not (0 <= oid <= 0x3F):
+        raise ValueError(f"UCI OID must be 0..63, got {oid}")
+    if len(payload) > 255:
+        raise ValueError(f"UCI control payload exceeds 255 bytes ({len(payload)})")
+    b0 = ((mt & 0x07) << 5) | ((pbf & 0x01) << 4) | (gid & 0x0F)
+    b1 = oid & 0x3F
+    return bytes([b0, b1, 0x00, len(payload)]) + bytes(payload)
+
+
+def build_uci_core_reset_cmd(reset_config: int = UCI_RESET_UWBS) -> bytes:
+    """Build FiRa UCI `CORE_RESET_CMD` (`[0x20, 0x00, 0x00, 0x01, reset_config]`)."""
+    if not (0 <= reset_config <= 0xFF):
+        raise ValueError(f"UCI reset_config must be 0..255, got {reset_config}")
+    return build_uci_packet(UCI_MT_CMD, UCI_GID_CORE, UCI_OID_CORE_RESET, bytes([reset_config]))
+
+
+def build_uci_get_device_info_cmd() -> bytes:
+    """Build FiRa UCI `CORE_GET_DEVICE_INFO_CMD` (`[0x20, 0x02, 0x00, 0x00]`)."""
+    return build_uci_packet(UCI_MT_CMD, UCI_GID_CORE, UCI_OID_CORE_GET_DEVICE_INFO)
+
+
+def parse_uci_packet(raw: bytes) -> dict[str, Any]:
+    """Decode a 4-byte FiRa UCI packet header and extract its payload."""
+    if len(raw) < 4:
+        raise ValueError(f"UCI packet too short ({len(raw)} bytes, need >= 4)")
+    mt = (raw[0] >> 5) & 0x07
+    pbf = (raw[0] >> 4) & 0x01
+    gid = raw[0] & 0x0F
+    oid = raw[1] & 0x3F
+    plen = raw[3]
+    if len(raw) < 4 + plen:
+        raise ValueError(f"truncated UCI packet: header declares {plen} payload bytes, have {len(raw) - 4}")
+    return {
+        "mt": mt,
+        "pbf": pbf,
+        "gid": gid,
+        "oid": oid,
+        "payload_len": plen,
+        "payload": raw[4 : 4 + plen],
+        "trailing_bytes": len(raw) - (4 + plen),
+    }
+
+
+def _format_uci_version(major: int, minor_maint: int) -> str:
+    return f"{major}.{(minor_maint >> 4) & 0x0F}.{minor_maint & 0x0F}"
+
+
+def parse_uci_core_reset_rsp(raw: bytes) -> dict[str, Any]:
+    """Parse FiRa UCI `CORE_RESET_RSP` (`MT=2, GID=0, OID=0`)."""
+    pkt = parse_uci_packet(raw)
+    if (pkt["mt"], pkt["gid"], pkt["oid"]) != (UCI_MT_RSP, UCI_GID_CORE, UCI_OID_CORE_RESET):
+        raise ValueError(
+            f"unexpected UCI packet for CORE_RESET_RSP: mt={pkt['mt']} gid=0x{pkt['gid']:x} oid=0x{pkt['oid']:x}"
+        )
+    payload: bytes = pkt["payload"]
+    if len(payload) < 1:
+        raise ValueError("CORE_RESET_RSP missing status byte")
+    code = payload[0]
+    return {
+        "status_code": code,
+        "status": UCI_STATUS_NAMES.get(code, f"0x{code:02X}"),
+        "ok": code == 0x00,
+    }
+
+
+def parse_uci_device_status_ntf(raw: bytes) -> dict[str, Any]:
+    """Parse FiRa UCI `CORE_DEVICE_STATUS_NTF` (`MT=3, GID=0, OID=1`)."""
+    pkt = parse_uci_packet(raw)
+    if (pkt["mt"], pkt["gid"], pkt["oid"]) != (UCI_MT_NTF, UCI_GID_CORE, UCI_OID_CORE_DEVICE_STATUS):
+        raise ValueError(
+            f"unexpected UCI packet for CORE_DEVICE_STATUS_NTF: "
+            f"mt={pkt['mt']} gid=0x{pkt['gid']:x} oid=0x{pkt['oid']:x}"
+        )
+    payload: bytes = pkt["payload"]
+    if len(payload) < 1:
+        raise ValueError("CORE_DEVICE_STATUS_NTF missing device_state byte")
+    code = payload[0]
+    return {
+        "device_state_code": code,
+        "device_state": UCI_DEVICE_STATE_NAMES.get(code, f"0x{code:02X}"),
+    }
+
+
+def parse_uci_device_info_rsp(raw: bytes) -> dict[str, Any]:
+    """Parse FiRa UCI `CORE_GET_DEVICE_INFO_RSP` (`MT=2, GID=0, OID=2`)."""
+    pkt = parse_uci_packet(raw)
+    if (pkt["mt"], pkt["gid"], pkt["oid"]) != (UCI_MT_RSP, UCI_GID_CORE, UCI_OID_CORE_GET_DEVICE_INFO):
+        raise ValueError(
+            f"unexpected UCI packet for CORE_GET_DEVICE_INFO_RSP: "
+            f"mt={pkt['mt']} gid=0x{pkt['gid']:x} oid=0x{pkt['oid']:x}"
+        )
+    payload: bytes = pkt["payload"]
+    if len(payload) < 1:
+        raise ValueError("CORE_GET_DEVICE_INFO_RSP missing status byte")
+    code = payload[0]
+    status = UCI_STATUS_NAMES.get(code, f"0x{code:02X}")
+    if code != 0x00 and len(payload) < 10:
+        return {
+            "status_code": code,
+            "status": status,
+            "ok": False,
+        }
+    if len(payload) < 10:
+        raise ValueError(f"CORE_GET_DEVICE_INFO_RSP payload too short ({len(payload)} bytes, need >= 10)")
+    vendor_len = payload[9]
+    if 10 + vendor_len > len(payload):
+        raise ValueError(
+            f"truncated CORE_GET_DEVICE_INFO_RSP vendor info: need {vendor_len} bytes, have {len(payload) - 10}"
+        )
+    vendor_info = payload[10 : 10 + vendor_len]
+    return {
+        "status_code": code,
+        "status": status,
+        "ok": code == 0x00,
+        "uci_version": _format_uci_version(payload[1], payload[2]),
+        "mac_version": _format_uci_version(payload[3], payload[4]),
+        "phy_version": _format_uci_version(payload[5], payload[6]),
+        "uci_test_version": _format_uci_version(payload[7], payload[8]),
+        "vendor_info_len": vendor_len,
+        "vendor_info_hex": vendor_info.hex(),
+    }
 
 
 def resolve_genl_family_id(family_name: str) -> int | None:
@@ -90,31 +282,379 @@ def _run(cmd: list[str], *, check: bool = True) -> subprocess.CompletedProcess[s
     return proc
 
 
-def read_uwb_status(country: str = "default") -> dict[str, object]:
-    phys = sorted(os.listdir("/sys/class/ieee802154")) if os.path.isdir("/sys/class/ieee802154") else []
-    net_dir = pathlib.Path("/sys/class/net")
-    wpan_ifaces = sorted(p.name for p in net_dir.iterdir() if p.name.startswith(("wpan", "lowpan"))) if net_dir.is_dir() else []
+def _read_text_opt(path: pathlib.Path) -> str | None:
+    try:
+        if path.is_file():
+            return path.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        pass
+    return None
+
+
+def _read_uwb_modules(proc_modules: pathlib.Path = DEFAULT_PROC_MODULES) -> list[str]:
     mods_loaded: list[str] = []
-    proc_mods = pathlib.Path("/proc/modules")
-    if proc_mods.is_file():
-        for ln in proc_mods.read_text(encoding="utf-8", errors="replace").splitlines():
-            mname = ln.split(" ", 1)[0]
-            if any(k in mname for k in ("dw3000", "mcps802154", "802154", "6lowpan")):
+    if proc_modules.is_file():
+        for ln in proc_modules.read_text(encoding="utf-8", errors="replace").splitlines():
+            mname = ln.split(" ", 1)[0].strip()
+            if not mname:
+                continue
+            if (
+                mname == "u100"
+                or mname.startswith("aoc_uwb")
+                or any(k in mname for k in ("dw3000", "mcps802154", "802154", "6lowpan"))
+            ):
                 mods_loaded.append(mname)
-    calib_path = UWB_CALIB_DIR / f"UWB-calibration-{country}.conf"
-    calib_count = len(parse_uwb_calibration(calib_path.read_text(encoding="utf-8", errors="replace"))) if calib_path.is_file() else 0
+    return sorted(set(mods_loaded))
+
+
+def read_uci_sysfs_info(uci_sysfs: pathlib.Path = DEFAULT_UCI_SYSFS) -> dict[str, Any]:
+    """Inspect `/sys/class/misc/uci` and underlying SPI/platform device metadata."""
+    info: dict[str, Any] = {
+        "sysfs_path": str(uci_sysfs),
+        "present": uci_sysfs.exists(),
+        "dev": None,
+        "driver": None,
+        "device_name": None,
+        "spi_device": None,
+        "modalias": None,
+        "of_compatible": None,
+    }
+    if not uci_sysfs.exists():
+        return info
+
+    info["dev"] = _read_text_opt(uci_sysfs / "dev")
+    dev_link = uci_sysfs / "device"
+    if dev_link.exists():
+        try:
+            resolved = dev_link.resolve()
+            info["device_name"] = resolved.name
+            for part in reversed(resolved.parts):
+                if part.startswith("spi") and "." in part:
+                    info["spi_device"] = part
+                    break
+        except OSError:
+            pass
+
+        drv_link = dev_link / "driver"
+        if drv_link.exists():
+            try:
+                info["driver"] = drv_link.resolve().name
+            except OSError:
+                pass
+
+        info["modalias"] = _read_text_opt(dev_link / "modalias")
+        uevent = _read_text_opt(dev_link / "uevent")
+        if uevent:
+            for ln in uevent.splitlines():
+                if ln.startswith("DRIVER=") and not info["driver"]:
+                    info["driver"] = ln.split("=", 1)[1].strip()
+                elif ln.startswith("OF_COMPATIBLE_0="):
+                    info["of_compatible"] = ln.split("=", 1)[1].strip()
+                elif ln.startswith("MODALIAS=") and not info["modalias"]:
+                    info["modalias"] = ln.split("=", 1)[1].strip()
+
+    return info
+
+
+def discover_u100_calib_files(calib_dir: pathlib.Path = UWB_CALIB_DIR) -> dict[str, Any]:
+    """Locate Samsung SLSI U100 JSON configuration and per-region calibration files."""
+    hal_conf = calib_dir / "samsung_uwb_hal_conf.json"
+    region_conf = calib_dir / "samsung_uwb_region.json"
+    cal_regions = (
+        sorted(str(p) for p in calib_dir.glob("samsung_uwb_cal_region-*.json") if p.is_file())
+        if calib_dir.is_dir()
+        else []
+    )
     return {
-        "phys": phys,
-        "interfaces": wpan_ifaces,
-        "modules_loaded": sorted(mods_loaded),
-        "genl_nl802154_id": resolve_genl_family_id("nl802154"),
-        "genl_mcps802154_id": resolve_genl_family_id("mcps802154"),
-        "calibration_file": str(calib_path) if calib_path.is_file() else None,
-        "calibration_keys": calib_count,
+        "hal_conf": str(hal_conf) if hal_conf.is_file() else None,
+        "region_conf": str(region_conf) if region_conf.is_file() else None,
+        "cal_region_files": cal_regions,
     }
 
 
+def detect_uwb_backend(
+    *,
+    uci_dev: pathlib.Path = DEFAULT_UCI_DEV,
+    uci_sysfs: pathlib.Path = DEFAULT_UCI_SYSFS,
+    ieee802154_dir: pathlib.Path = DEFAULT_IEEE802154_DIR,
+    proc_modules: pathlib.Path = DEFAULT_PROC_MODULES,
+    calib_dir: pathlib.Path = UWB_CALIB_DIR,
+    u100_fw: pathlib.Path = DEFAULT_U100_FIRMWARE,
+    u100_hal: pathlib.Path = DEFAULT_U100_HAL,
+) -> str:
+    """Auto-detect active UWB hardware backend: `'dw3000'`, `'u100-uci'`, or `'none'`."""
+    phys = sorted(os.listdir(ieee802154_dir)) if ieee802154_dir.is_dir() else []
+    mods = _read_uwb_modules(proc_modules)
+    dw_mods = [m for m in mods if any(k in m for k in ("dw3000", "mcps802154"))]
+    u100_mods = [m for m in mods if m == "u100" or m.startswith("aoc_uwb")]
+
+    if phys or dw_mods:
+        return "dw3000"
+    if uci_dev.exists() or uci_sysfs.exists() or u100_mods:
+        return "u100-uci"
+
+    u100_cal = discover_u100_calib_files(calib_dir)
+    has_u100_artifacts = bool(
+        u100_fw.is_file()
+        or u100_hal.is_file()
+        or u100_cal["hal_conf"]
+        or u100_cal["region_conf"]
+        or u100_cal["cal_region_files"]
+    )
+    has_dw_calib = bool(
+        calib_dir.is_dir() and any(calib_dir.glob("UWB-calibration-*.conf"))
+    )
+
+    if has_u100_artifacts:
+        return "u100-uci"
+    if has_dw_calib:
+        return "dw3000"
+    return "none"
+
+
+def read_uwb_status(
+    country: str = "default",
+    *,
+    uci_dev: pathlib.Path = DEFAULT_UCI_DEV,
+    uci_sysfs: pathlib.Path = DEFAULT_UCI_SYSFS,
+    ieee802154_dir: pathlib.Path = DEFAULT_IEEE802154_DIR,
+    net_dir: pathlib.Path = DEFAULT_NET_DIR,
+    proc_modules: pathlib.Path = DEFAULT_PROC_MODULES,
+    calib_dir: pathlib.Path | None = None,
+    u100_fw: pathlib.Path = DEFAULT_U100_FIRMWARE,
+    u100_hal: pathlib.Path = DEFAULT_U100_HAL,
+    backend_override: str = "auto",
+) -> dict[str, Any]:
+    effective_calib_dir = calib_dir if calib_dir is not None else UWB_CALIB_DIR
+    phys = sorted(os.listdir(ieee802154_dir)) if ieee802154_dir.is_dir() else []
+    wpan_ifaces = (
+        sorted(p.name for p in net_dir.iterdir() if p.name.startswith(("wpan", "lowpan")))
+        if net_dir.is_dir()
+        else []
+    )
+    mods_loaded = _read_uwb_modules(proc_modules)
+    u100_mods = [m for m in mods_loaded if m == "u100" or m.startswith("aoc_uwb")]
+
+    backend = (
+        detect_uwb_backend(
+            uci_dev=uci_dev,
+            uci_sysfs=uci_sysfs,
+            ieee802154_dir=ieee802154_dir,
+            proc_modules=proc_modules,
+            calib_dir=effective_calib_dir,
+            u100_fw=u100_fw,
+            u100_hal=u100_hal,
+        )
+        if backend_override == "auto"
+        else backend_override
+    )
+
+    calib_path = effective_calib_dir / f"UWB-calibration-{country}.conf"
+    calib_count = (
+        len(parse_uwb_calibration(calib_path.read_text(encoding="utf-8", errors="replace")))
+        if calib_path.is_file()
+        else 0
+    )
+
+    uci_sysfs_info = read_uci_sysfs_info(uci_sysfs)
+    u100_cal = discover_u100_calib_files(effective_calib_dir)
+    uci_present = uci_dev.exists()
+    fw_present = u100_fw.is_file()
+    hal_present = u100_hal.is_file()
+
+    u100_info = {
+        "uci_device": str(uci_dev),
+        "uci_present": uci_present,
+        "uci_sysfs": uci_sysfs_info,
+        "modules_loaded": u100_mods,
+        "u100_module_loaded": "u100" in u100_mods,
+        "aoc_uwb_modules_loaded": [m for m in u100_mods if m.startswith("aoc_uwb")],
+        "firmware": str(u100_fw),
+        "firmware_present": fw_present,
+        "hal_service": str(u100_hal),
+        "hal_service_present": hal_present,
+        "hal_conf": u100_cal["hal_conf"],
+        "region_conf": u100_cal["region_conf"],
+        "cal_region_files": u100_cal["cal_region_files"],
+        "ready": bool(uci_present and fw_present),
+    }
+
+    if backend == "dw3000":
+        genl_nl = resolve_genl_family_id("nl802154")
+        genl_mcps = resolve_genl_family_id("mcps802154")
+    else:
+        genl_nl = None
+        genl_mcps = None
+
+    return {
+        "backend": backend,
+        "phys": phys,
+        "interfaces": wpan_ifaces,
+        "modules_loaded": mods_loaded,
+        "genl_nl802154_id": genl_nl,
+        "genl_mcps802154_id": genl_mcps,
+        "calibration_file": str(calib_path) if calib_path.is_file() else None,
+        "calibration_keys": calib_count,
+        "u100": u100_info,
+    }
+
+
+def _uci_read_packet(fd: int, timeout_s: float) -> bytes:
+    """Read one complete FiRa UCI packet from a non-blocking `/dev/uci` descriptor."""
+    deadline = time.monotonic() + max(0.05, timeout_s)
+    buf = bytearray()
+    while True:
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            raise TimeoutError(f"timed out waiting for UCI packet ({len(buf)} bytes buffered)")
+        rlist, _, _ = select.select([fd], [], [], min(rem, 0.2))
+        if not rlist:
+            continue
+        try:
+            chunk = os.read(fd, 512)
+        except BlockingIOError:
+            continue
+        except OSError as exc:
+            if exc.errno == errno.EAGAIN:
+                continue
+            raise
+        if not chunk:
+            raise RuntimeError("EOF reading from UCI device")
+        buf.extend(chunk)
+        if len(buf) >= 4:
+            expected = 4 + buf[3]
+            if len(buf) >= expected:
+                return bytes(buf[:expected])
+
+
+def _uci_send_and_recv(
+    fd: int,
+    cmd_bytes: bytes,
+    *,
+    expect_gid: int,
+    expect_oid: int,
+    timeout_s: float,
+) -> tuple[bytes, list[dict[str, Any]]]:
+    """Write a UCI command and wait for its matching response, recording any interleaved NTFs."""
+    written = os.write(fd, cmd_bytes)
+    if written != len(cmd_bytes):
+        raise RuntimeError(f"short write to UCI device ({written}/{len(cmd_bytes)} bytes)")
+    deadline = time.monotonic() + max(0.1, timeout_s)
+    ntfs: list[dict[str, Any]] = []
+    while True:
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            raise TimeoutError(
+                f"timed out waiting for UCI RSP (gid=0x{expect_gid:x}, oid=0x{expect_oid:x})"
+            )
+        raw = _uci_read_packet(fd, rem)
+        pkt = parse_uci_packet(raw)
+        if pkt["mt"] == UCI_MT_RSP and pkt["gid"] == expect_gid and pkt["oid"] == expect_oid:
+            return raw, ntfs
+        if pkt["mt"] == UCI_MT_NTF and pkt["gid"] == UCI_GID_CORE and pkt["oid"] == UCI_OID_CORE_DEVICE_STATUS:
+            ntfs.append(parse_uci_device_status_ntf(raw))
+
+
+def uci_reset(
+    device: pathlib.Path = DEFAULT_UCI_DEV,
+    *,
+    reset_config: int = UCI_RESET_UWBS,
+    timeout_s: float = 2.0,
+) -> dict[str, Any]:
+    """Send FiRa UCI `CORE_RESET_CMD` to `/dev/uci` and parse `CORE_RESET_RSP`."""
+    if not device.exists():
+        raise FileNotFoundError(
+            f"UCI device {device} not found (ensure u100, aoc_uwb_platform_drv, and aoc_uwb_service_dev are loaded)"
+        )
+    cmd = build_uci_core_reset_cmd(reset_config)
+    fd = os.open(str(device), os.O_RDWR | O_NONBLOCK | O_CLOEXEC)
+    try:
+        raw_rsp, ntfs = _uci_send_and_recv(
+            fd,
+            cmd,
+            expect_gid=UCI_GID_CORE,
+            expect_oid=UCI_OID_CORE_RESET,
+            timeout_s=timeout_s,
+        )
+        rsp = parse_uci_core_reset_rsp(raw_rsp)
+        # Best-effort drain of post-reset CORE_DEVICE_STATUS_NTF
+        try:
+            ntf_raw = _uci_read_packet(fd, min(0.25, timeout_s))
+            ntf_pkt = parse_uci_packet(ntf_raw)
+            if (ntf_pkt["mt"], ntf_pkt["gid"], ntf_pkt["oid"]) == (
+                UCI_MT_NTF,
+                UCI_GID_CORE,
+                UCI_OID_CORE_DEVICE_STATUS,
+            ):
+                ntfs.append(parse_uci_device_status_ntf(ntf_raw))
+        except TimeoutError:
+            pass
+        return {
+            "device": str(device),
+            "command_hex": cmd.hex(),
+            "reset": rsp,
+            "notifications": ntfs,
+        }
+    finally:
+        os.close(fd)
+
+
+def uci_probe(
+    device: pathlib.Path = DEFAULT_UCI_DEV,
+    *,
+    do_reset: bool = True,
+    timeout_s: float = 2.0,
+) -> dict[str, Any]:
+    """Probe SLSI U100 over `/dev/uci` via optional `CORE_RESET_CMD` + `CORE_GET_DEVICE_INFO_CMD`."""
+    if not device.exists():
+        raise FileNotFoundError(
+            f"UCI device {device} not found (ensure u100, aoc_uwb_platform_drv, and aoc_uwb_service_dev are loaded)"
+        )
+    fd = os.open(str(device), os.O_RDWR | O_NONBLOCK | O_CLOEXEC)
+    try:
+        ntfs: list[dict[str, Any]] = []
+        reset_rsp: dict[str, Any] | None = None
+        if do_reset:
+            raw_rst, rst_ntfs = _uci_send_and_recv(
+                fd,
+                build_uci_core_reset_cmd(UCI_RESET_UWBS),
+                expect_gid=UCI_GID_CORE,
+                expect_oid=UCI_OID_CORE_RESET,
+                timeout_s=timeout_s,
+            )
+            reset_rsp = parse_uci_core_reset_rsp(raw_rst)
+            ntfs.extend(rst_ntfs)
+        raw_info, info_ntfs = _uci_send_and_recv(
+            fd,
+            build_uci_get_device_info_cmd(),
+            expect_gid=UCI_GID_CORE,
+            expect_oid=UCI_OID_CORE_GET_DEVICE_INFO,
+            timeout_s=timeout_s,
+        )
+        ntfs.extend(info_ntfs)
+        dev_info = parse_uci_device_info_rsp(raw_info)
+        return {
+            "device": str(device),
+            "reset": reset_rsp,
+            "device_info": dev_info,
+            "notifications": ntfs,
+        }
+    finally:
+        os.close(fd)
+
+
+def _assert_dw3000_mesh_supported(backend_override: str = "auto") -> None:
+    backend = detect_uwb_backend() if backend_override == "auto" else backend_override
+    if backend == "u100-uci":
+        raise RuntimeError(
+            "6LoWPAN / wpan0 IEEE 802.15.4 mesh is only supported on Qorvo DW3000 (Pixel 6 / 6 Pro). "
+            "Detected Samsung SLSI U100 (/dev/uci), which implements FiRa UCI only and does not expose "
+            "Linux ieee802154 / wpan0 interfaces. Use `uwb-ctl status` or `uwb-ctl probe` instead."
+        )
+
+
 def cmd_mesh_up(args: argparse.Namespace) -> int:
+    _assert_dw3000_mesh_supported(getattr(args, "backend", "auto"))
     iwpan = shutil.which("iwpan")
     ip_bin = shutil.which("ip")
     if not iwpan or not ip_bin:
@@ -151,6 +691,7 @@ def cmd_mesh_up(args: argparse.Namespace) -> int:
 
 
 def cmd_mesh_down(args: argparse.Namespace) -> int:
+    _assert_dw3000_mesh_supported(getattr(args, "backend", "auto"))
     ip_bin = shutil.which("ip")
     if not ip_bin:
         raise RuntimeError("`ip` not found")
@@ -161,23 +702,119 @@ def cmd_mesh_down(args: argparse.Namespace) -> int:
     return 0
 
 
+def _read_u100_calib_summary(country: str, calib_dir: pathlib.Path = UWB_CALIB_DIR) -> dict[str, Any]:
+    files = discover_u100_calib_files(calib_dir)
+    if not (files["hal_conf"] or files["region_conf"] or files["cal_region_files"]):
+        raise FileNotFoundError(f"no Samsung SLSI U100 JSON calibration files found under {calib_dir}")
+    out: dict[str, Any] = {
+        "backend": "u100-uci",
+        "calib_dir": str(calib_dir),
+        "hal_conf_path": files["hal_conf"],
+        "region_conf_path": files["region_conf"],
+        "cal_region_files": files["cal_region_files"],
+    }
+    if files["hal_conf"]:
+        try:
+            out["hal_conf"] = json.loads(pathlib.Path(files["hal_conf"]).read_text(encoding="utf-8", errors="replace"))
+        except json.JSONDecodeError as exc:
+            out["hal_conf_error"] = str(exc)
+    if files["region_conf"]:
+        try:
+            out["region_conf"] = json.loads(
+                pathlib.Path(files["region_conf"]).read_text(encoding="utf-8", errors="replace")
+            )
+        except json.JSONDecodeError as exc:
+            out["region_conf_error"] = str(exc)
+    matched: str | None = None
+    if country != "default":
+        needle = f"samsung_uwb_cal_region-{country.lower()}.json"
+        for p in files["cal_region_files"]:
+            if pathlib.Path(p).name.lower() == needle:
+                matched = p
+                break
+    elif files["cal_region_files"]:
+        matched = files["cal_region_files"][0]
+    if matched:
+        out["selected_cal_region_path"] = matched
+        try:
+            out["selected_cal_region"] = json.loads(pathlib.Path(matched).read_text(encoding="utf-8", errors="replace"))
+        except json.JSONDecodeError as exc:
+            out["selected_cal_region_error"] = str(exc)
+    return out
+
+
+def _print_status_human(st: dict[str, Any]) -> None:
+    backend = st["backend"]
+    if backend == "u100-uci":
+        u = st["u100"]
+        sysfs = u["uci_sysfs"]
+        spi = sysfs.get("spi_device") or sysfs.get("device_name") or "n/a"
+        drv = sysfs.get("driver") or "n/a"
+        print(
+            f"[uwb-ctl] backend=u100-uci ready={u['ready']} "
+            f"uci={u['uci_device']}({'ok' if u['uci_present'] else 'missing'}) "
+            f"driver={drv} spi={spi} "
+            f"fw={'ok' if u['firmware_present'] else 'missing'} "
+            f"hal={'ok' if u['hal_service_present'] else 'missing'} "
+            f"cal_regions={len(u['cal_region_files'])} "
+            f"mods={','.join(u['modules_loaded']) or 'none'}"
+        )
+        return
+    if backend == "none":
+        print(
+            f"[uwb-ctl] backend=none (neither DW3000 /sys/class/ieee802154 nor SLSI U100 /dev/uci detected) "
+            f"mods={','.join(st['modules_loaded']) or 'none'}"
+        )
+        return
+    print(
+        f"[uwb-ctl] backend=dw3000 phys={st['phys']} ifaces={st['interfaces']} "
+        f"nl802154={st['genl_nl802154_id']} mcps802154={st['genl_mcps802154_id']} "
+        f"calib_keys={st['calibration_keys']} mods={','.join(st['modules_loaded'])}"
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="uwb-ctl",
-        description="Qorvo DW3000 8 GHz UWB (6LoWPAN mesh & FiRa MCPS802154) CLI for Pixel 6 Pro.",
+        description=(
+            "Pixel 6-10 UWB CLI supporting Qorvo DW3000 (6LoWPAN mesh & FiRa MCPS802154) "
+            "and Samsung SLSI U100 (/dev/uci FiRa UCI)."
+        ),
+    )
+    p.add_argument(
+        "--backend",
+        choices=("auto", "dw3000", "u100-uci"),
+        default="auto",
+        help="Force UWB backend instead of auto-detection (default: auto)",
     )
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    sp_s = sub.add_parser("status", help="Show DW3000 PHY, modules, netlink families, and calibration")
-    sp_s.add_argument("--country", default="default")
-    sp_s.add_argument("--load-fira", action="store_true", help="Load mcps802154_region_fira before checking status")
-    sp_s.add_argument("--json", action="store_true")
+    for cmd_name, help_txt in (
+        ("status", "Show detected UWB backend (DW3000 or SLSI U100 UCI), modules, firmware, and calibration"),
+        ("info", "Alias for `status`"),
+    ):
+        sp_s = sub.add_parser(cmd_name, help=help_txt)
+        sp_s.add_argument("--country", default="default")
+        sp_s.add_argument("--load-fira", action="store_true", help="Load mcps802154_region_fira before checking status")
+        sp_s.add_argument("--json", action="store_true")
 
-    sp_c = sub.add_parser("calib-info", help="Print parsed UWB calibration parameters for a country")
+    sp_c = sub.add_parser("calib-info", help="Print parsed UWB calibration parameters for a country/region")
     sp_c.add_argument("--country", default="default")
     sp_c.add_argument("--json", action="store_true")
 
-    sp_u = sub.add_parser("mesh-up", help="Bring up 8 GHz IEEE 802.15.4z 6LoWPAN IPv6 mesh (lowpan0)")
+    sp_p = sub.add_parser("probe", help="Probe Samsung SLSI U100 over /dev/uci (CORE_RESET + CORE_GET_DEVICE_INFO)")
+    sp_p.add_argument("--device", type=pathlib.Path, default=DEFAULT_UCI_DEV)
+    sp_p.add_argument("--timeout", type=float, default=2.0)
+    sp_p.add_argument("--no-reset", action="store_true", help="Skip CORE_RESET_CMD before CORE_GET_DEVICE_INFO_CMD")
+    sp_p.add_argument("--json", action="store_true")
+
+    sp_r = sub.add_parser("reset", help="Send FiRa UCI CORE_RESET_CMD to Samsung SLSI U100 (/dev/uci)")
+    sp_r.add_argument("--device", type=pathlib.Path, default=DEFAULT_UCI_DEV)
+    sp_r.add_argument("--reset-config", type=int, default=UCI_RESET_UWBS, help="UCI ResetConfig byte (default: 0)")
+    sp_r.add_argument("--timeout", type=float, default=2.0)
+    sp_r.add_argument("--json", action="store_true")
+
+    sp_u = sub.add_parser("mesh-up", help="Bring up 8 GHz IEEE 802.15.4z 6LoWPAN IPv6 mesh (DW3000 only)")
     sp_u.add_argument("--phy", default="phy0")
     sp_u.add_argument("--wpan", default="wpan0")
     sp_u.add_argument("--lowpan", default="lowpan0")
@@ -186,7 +823,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_u.add_argument("--short-addr", default="0x0001")
     sp_u.add_argument("--ipv6", default="", help="Optional IPv6 CIDR (e.g. fd00:uwb::1/64)")
 
-    sp_d = sub.add_parser("mesh-down", help="Tear down lowpan0 and bring wpan0 down")
+    sp_d = sub.add_parser("mesh-down", help="Tear down lowpan0 and bring wpan0 down (DW3000 only)")
     sp_d.add_argument("--wpan", default="wpan0")
     sp_d.add_argument("--lowpan", default="lowpan0")
     return p
@@ -195,23 +832,34 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
-        if args.cmd == "status":
+        if args.cmd in ("status", "info"):
             if args.load_fira:
                 _run(["/sbin/modprobe", "mcps802154_region_fira"], check=False)
-            st = read_uwb_status(args.country)
+            st = read_uwb_status(args.country, backend_override=args.backend)
             if args.json:
                 print(json.dumps(st, indent=2))
             else:
-                print(
-                    f"[uwb-ctl] phys={st['phys']} ifaces={st['interfaces']} "
-                    f"nl802154={st['genl_nl802154_id']} mcps802154={st['genl_mcps802154_id']} "
-                    f"calib_keys={st['calibration_keys']} mods={','.join(st['modules_loaded'])}"
-                )
+                _print_status_human(st)
             return 0
         if args.cmd == "calib-info":
             if not args.country.replace("-", "").replace("_", "").isalnum():
                 raise ValueError(f"invalid country code {args.country!r}")
             cpath = UWB_CALIB_DIR / f"UWB-calibration-{args.country}.conf"
+            backend = detect_uwb_backend() if args.backend == "auto" else args.backend
+            if backend == "u100-uci" and not cpath.is_file():
+                summary = _read_u100_calib_summary(args.country, UWB_CALIB_DIR)
+                if args.json:
+                    print(json.dumps(summary, indent=2))
+                else:
+                    print(
+                        f"[uwb-ctl] SLSI U100 calibration under {summary['calib_dir']}: "
+                        f"hal_conf={'ok' if summary['hal_conf_path'] else 'missing'}, "
+                        f"region_conf={'ok' if summary['region_conf_path'] else 'missing'}, "
+                        f"cal_regions={len(summary['cal_region_files'])}"
+                    )
+                    for p in summary["cal_region_files"]:
+                        print(f"  {p}")
+                return 0
             if not cpath.is_file():
                 raise FileNotFoundError(f"calibration file not found: {cpath}")
             parsed = parse_uwb_calibration(cpath.read_text(encoding="utf-8", errors="replace"))
@@ -223,6 +871,31 @@ def main(argv: list[str] | None = None) -> int:
                     if any(t in k for t in ("ch5", "ch9", "antenna", "port")):
                         print(f"  {k} = {parsed[k]}")
             return 0
+        if args.cmd == "probe":
+            res = uci_probe(args.device, do_reset=not args.no_reset, timeout_s=args.timeout)
+            if args.json:
+                print(json.dumps(res, indent=2))
+            else:
+                info = res["device_info"]
+                print(
+                    f"[uwb-ctl] UCI {res['device']}: status={info['status']} "
+                    f"uci={info.get('uci_version', '?')} mac={info.get('mac_version', '?')} "
+                    f"phy={info.get('phy_version', '?')} test={info.get('uci_test_version', '?')} "
+                    f"vendor_len={info.get('vendor_info_len', 0)}"
+                )
+            return 0 if res["device_info"].get("ok") else 1
+        if args.cmd == "reset":
+            res = uci_reset(args.device, reset_config=args.reset_config, timeout_s=args.timeout)
+            if args.json:
+                print(json.dumps(res, indent=2))
+            else:
+                rst = res["reset"]
+                states = [n["device_state"] for n in res["notifications"]]
+                print(
+                    f"[uwb-ctl] UCI reset {res['device']}: status={rst['status']}"
+                    + (f" states={','.join(states)}" if states else "")
+                )
+            return 0 if res["reset"].get("ok") else 1
         if args.cmd == "mesh-up":
             return cmd_mesh_up(args)
         if args.cmd == "mesh-down":

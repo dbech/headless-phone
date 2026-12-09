@@ -1,6 +1,6 @@
 # headless-phone: Build & Bring-Up Plan
 
-Status: active bring-up (Phase 0 & 1 complete on hardware; Phase 2 & 3 core verified on `raven`, 2026-12-02).
+Status: active bring-up (Phases 0–4 complete on Pixel 6 Pro `raven`; Phase 5 live-boot & subsystem bring-up verified on Pixel 10 Pro Fold `rango`, 2026-12-08).
 
 ## Target Repo Layout
 
@@ -128,3 +128,27 @@ Tackled incrementally after Phase 3 is stable, starting with one discovery test 
 - Periodically test Linaro's upstream GS101 kernel (`pixelscripts`, Linux 6.18+/7.x) on Unit 3 with the same Debian rootfs.
 - Track upstream status of: BCM4389 Wi-Fi, USB-C PD/DRP (`tcpci_max77759`), charging (`max77759`/`p9221`), and GS101 cpuidle/suspend.
 - Once those four work upstream, switch the matched boot set (`boot` + `vendor_boot`/DTBs) to mainline and drop the 6.1 vendor kernel fork.
+
+---
+
+## Phase 5: Google Pixel 10 Pro Fold (`rango` / Tensor G5 `lga` / Linux 6.18.66 LTS)
+
+Goal: Extend `headless-phone` to Tensor G5 (`lga`), the GrapheneOS `6.18` Kleaf backend (`17-qpr2-muzel` / Linux `6.18.66 LTS`), and the 5-partition Android Header v4 layout while preserving zero-blob redistribution and GS101 parity.
+
+- [x] **Hardware triage & profile capture (`rango` MP1.0):** Triaged live Pixel 10 Pro Fold (`rango`, `MP1.0`, 16 GiB Micron LPDDR5, 512 GiB Micron UFS 4.0 ZUFS — 31.3 GiB conventional non-zoned `userdata` ext4 + 427.5 GiB `host-managed` ZUFS `/dev/sde`) and authored `devices/rango/{device.env,kernel.fragment,modules.boot}`.
+- [x] **GrapheneOS `6.18` Kleaf kernel & 5-partition Header v4 packaging:** Built pinned `kernel_pixel` `17-qpr2-muzel` (**Linux `6.18.66 LTS`**, `CONFIG_RANDSTRUCT_FULL=y`, hardware MTE `bootloader.pixel.MTE_FORCE_ON`, `CONFIG_DEBUG_INFO_BTF=n` keeping uncompressed `Image` ~34 MiB well under ABL's 40 MiB limit) with 6 clean patches under `kernel/patches/grapheneos-6.18/`. Packaged matched `boot.img` (`Image.lz4`), `init_boot.img` (BusyBox + `/init`), `vendor_boot.img` (vendor cmdline + bootconfig), `vendor_kernel_boot.img` (`lga-a0.dtb` + `lga-b0.dtb` + 130 Stage-1 early-boot modules), `dtbo.img` (`lga-rango-*.dtbo`), empty disabled AVB0 `vbmeta`, and Debian 13 `trixie` arm64 `userdata`.
+- [x] **Live Debian 13 boot, core services & foldable ergonomics verified on `rango`:**
+  - Full `systemd` boot, `firstboot-setup` online `resize2fs` to 31 GiB, unique fallback hostname (`rango-<serial6>`), SSH host keys, `dockerd` 29.10.1 (`overlayfs`, cgroup v2), `/dev/kvm` EL2 hypervisor, `/dev/hwrng`, dual `google_wdt` watchdogs (`/dev/watchdog0`, `/dev/watchdog1`).
+  - Dual OLED panels shut off automatically via DRM KMS (`display-off@card1`: `panel-gs-rgea` 2152×2076 inner + `panel-gs-rgeb` 1080×2364 outer -> `powered off 2 display connector(s)`).
+  - Zero-blob deferred `/vendor` mount (`mount-vendor.service` read-only `dm-linear`) followed by `google-usb-phy` (`usb_phy_fw_2.27.0.bin`) + `dwc3-google` (`c400000.dwc3`) + `max77759tcpc-spmi` providing live Windows/Linux USB-C CDC ACM serial console.
+  - Power & telemetry: `charge-limit` (`55–70%` on `google,charger`), dual-battery `brownout-guard` (`battery` + `dualbatt` + `maxfg_base` + `maxfg_secondary`), 32-rail `cpm:ODPM` Prometheus `power-metrics`, `google_wlc` CPS4041 Qi2 RX (no hardware RTX), and Tensor G5 `btop` telemetry (PowerVR/Buenos/ODPM/`BIG_MID`).
+  - Foldable hinge Hall switch (`hall_sensor` `/dev/input/event1` `SW_LID`) + `/etc/headless-phone/logind/90-headless-phone.conf` (`HandleLidSwitch=ignore`, symlinked into `/run/systemd/logind.conf.d/90-headless-phone.conf` at early boot via `/etc/tmpfiles.d/90-headless-logind.conf`) verified so folding shut never suspends the server; `gpio_keys` physical buttons verified.
+- [x] **Connectivity, accelerators & optics verified live on `rango`:**
+  - **Radios & GNSS:** Wi-Fi 7 (`bcmdhd4390`, `wlan0` 2.4/5 GHz scan verified live), Bluetooth UART (`3a322000.uart` `/dev/ttyS2`, `goog-dw-apb-uart` + `nitrous` + `BCM.hcd`/`BTFW_B.hcd`), NFC (`st21nfc` `/dev/st21nfc`), UWB (`u100` Samsung SLSI FiRa UCI `/dev/uci` + 5 regional cal JSONs), GNSS (`gnssif` + `gnss_spi`, `/dev/gnss_ipc`, 155-key `/vendor/etc/gnss/gps.cfg`).
+  - **Accelerators & VPU:** Edge TPU (`buenos`, `/dev/buenos`, `/sys/class/edgetpu/buenos`, booted prod firmware `1.1 vii=3 kci=3 cl=925724637` live), GXP Aurora DSP (`gxp_ganymede`, `/dev/gxp`, loaded `gxp-ganymede.fw` + 3 DSP core firmwares live), Chips&Media WAVE VPU (`vpu.ko` + `samsung_dma_heap`, `/dev/vpu`, loaded 588 KB Trusty-protected firmware live).
+  - **Optics & haptics:** 29 `/dev/lwis-*` Dublin ISP camera nodes (5 sensors: `barghest` rear wide, `imentet` ultrawide, `dokkaebi-tele` 5× tele, `svarog-outer` cover front, `svarog` inner front), rear torch (`LM3644TT` `/dev/lwis-flash-lm3644` blinked live), LWIS SPI ToF (`/dev/lwis-tof-tarasque` detected cleanly), and `cs40l26_input` `/dev/input/event2` `EV_FF` haptics (clicked live).
+- [x] **WebUSB installer & multi-device CLI parity:** Added 5-partition Header v4 support (`init_boot`, `vendor_kernel_boot`) in `web/`, `tools/flash.py`, and `os-upgrade`; added Tensor G5 backends/discovery across `hw-status` (28-subsystem matrix), `power-metrics`, `brownout-guard`, `wireless-power`, `btop`, `haptics-ctl`, `bt-ctl`, `uwb-ctl`, `gnss-ctl`, `tof-range`, `flashlight`, `tpu-ctl`, `gpu-ctl`, `sensors-ctl`, `mfc-encode`, `mfc-decode`, `hw-jpeg`, and `hw-buttons`.
+- [ ] **Remaining `rango` follow-ups (explicit caveats):**
+  - [ ] **Matching Dec 2026 `17-qpr2-muzel` `/vendor` firmware verification:** PowerVR DXT GPU (`pvrsrvkm` `34f00000.gpu0` + `gpu_pf_state`, RGX ABI 41) and AoC DSP (`aoc_core` -> 38 AoC USF sensors + `aoc_alsa_dev` dual CS35L43 stereo amps/mics) require stock `super/vendor` matching `17-qpr2-muzel` Dec 2026 (tested unit carried older Oct 2026 `CP3A.261005.005` vendor firmware, producing clean non-fatal `PVRSRV_ERROR_FW_IMAGE_MISMATCH` / AoC signature mismatch logs).
+  - [ ] **`devinfo` v3.19 A/B bootctrl verification:** Keep `BOOTCTRL_BACKEND="none"` until `deepspace` 8 KiB `devinfo` v3.19 `ab_slot_data` bit layout and anti-rollback write behavior are verified on hardware.
+  - [ ] **Tensor G5 Bionic HALs & VPU:** Complete full Dublin camera ISP & Buenos TPU compiler runtime verification on `rango`, and evaluate userspace tooling for the custom Chips&Media WAVE `/dev/vpu` ioctl interface (not Exynos V4L2 M2M).

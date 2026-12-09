@@ -1,0 +1,11 @@
+# Device-specific Kconfig overrides for Google Pixel 10 Pro Fold (rango / Tensor G5 lga).
+# Appended onto kernel/headless.fragment -> //common:headless_defconfig by kernel/build.sh.
+
+# Preserve private/devices/google/lga/disable_slab_canary_defconfig, which is otherwise
+# overridden when Kleaf receives our single --defconfig_fragment=//common:headless_defconfig
+# (Pixel 10 uses hardware MTE instead of software slab canaries).
+# CONFIG_SLAB_CANARY is not set
+
+# Strip ~7.2 MiB .BTF section so uncompressed Image stays well under deepspace ABL's 40 MiB (0x02800000) limit.
+# CONFIG_DEBUG_INFO_BTF is not set
+# CONFIG_DEBUG_INFO_BTF_MODULES is not set

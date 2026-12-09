@@ -227,9 +227,14 @@ function ImageOptions({
 
   const looseBootFields: Array<[keyof LocalImageSelection, string]> = [
     ["bootImgFile", "boot.img"],
-    ...(device.hasVendorBoot ? ([["vendorBootImgFile", "vendor_boot.img"]] as Array<[keyof LocalImageSelection, string]>) : []),
-    ...(device.hasDtbo ? ([["dtboImgFile", "dtbo.img"]] as Array<[keyof LocalImageSelection, string]>) : []),
     ...(device.hasInitBoot ? ([["initBootImgFile", "init_boot.img"]] as Array<[keyof LocalImageSelection, string]>) : []),
+    ...(device.hasVendorBoot
+      ? ([["vendorBootImgFile", "vendor_boot.img"]] as Array<[keyof LocalImageSelection, string]>)
+      : []),
+    ...(device.hasVendorKernelBoot
+      ? ([["vendorKernelBootImgFile", "vendor_kernel_boot.img"]] as Array<[keyof LocalImageSelection, string]>)
+      : []),
+    ...(device.hasDtbo ? ([["dtboImgFile", "dtbo.img"]] as Array<[keyof LocalImageSelection, string]>) : []),
   ];
 
   const userdataFormat = selection.local.userdataFile ? detectLocalUserdataFormat(selection.local.userdataFile) : null;

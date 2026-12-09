@@ -1,20 +1,25 @@
 #!/usr/bin/env python3
-"""Pixel 6 / 6 Pro (GS101) Broadcom BCM47765 Dual-Frequency L1+L5 GNSS/GPS CLI.
+"""Pixel 6-10 Dual-Frequency GNSS/GPS CLI (Broadcom BCM47765 & Samsung SLSI gnssif).
 
-Boots the Broadcom BCM47765 SPI5 GNSS hub (`bcm47765.ko`, `/dev/ttyBCM`,
-`/dev/bbd_*`, `/vendor/firmware/SensorHub.patch`) directly on vanilla Debian
-arm64 Linux via the device's own read-only `/vendor/bin/hw/lhd` +
-`/vendor/bin/hw/gpsd` and ephemeral bionic runtime extracted from `super` —
-with zero Android init, zero servicemanager, and zero proprietary binary
-redistribution.
-
-Supports GPS, GLONASS, Galileo, BeiDou, QZSS, and NavIC on dual-frequency
-L1 + L5, plus hardware 1PPS (`/sys/devices/platform/bbd_pps/pps_assert`).
+Supports two kernel backends with automatic hardware detection:
+  - `bcm47765` (Pixel 6 / 6 Pro Tensor GS101): Broadcom BCM47765 SPI5 GNSS hub
+    (`bcm47765.ko`, `/dev/ttyBCM`, `/dev/bbd_*`, `/vendor/firmware/SensorHub.patch`)
+    driven directly on vanilla Debian arm64 Linux via `/vendor/bin/hw/lhd` +
+    `/vendor/bin/hw/gpsd` and the ephemeral bionic runtime extracted from `super`
+    with zero Android init or servicemanager. Supports GPS, GLONASS, Galileo,
+    BeiDou, QZSS, and NavIC on L1 + L5, plus hardware 1PPS.
+  - `slsi-gnssif` (Pixel 10 Pro Fold / Tensor G5 `rango`): Samsung SLSI GNSS
+    over SPI (`gnssif.ko` + `gnss_spi.ko`, driver `gnss_interface` + `gnss_spi`),
+    exposing misc device `/dev/gnss_ipc` (or `/dev/gnss*`), configured by
+    `/vendor/etc/gnss/gps.cfg` and served by `/vendor/bin/hw/gnssd`,
+    `/vendor/bin/hw/gnss_test`, and `/vendor/bin/hw/android.hardware.gnss-service.pixel`.
 
 Subcommands:
-  setup     Extract ephemeral /run/headless-bionic runtime and load bcm47765.
+  setup     Extract ephemeral /run/headless-bionic runtime and load GNSS modules.
   teardown  Remove ephemeral /run/headless-bionic runtime.
-  status    Check bcm47765 driver, /dev/ttyBCM, /dev/bbd_*, 1PPS, and chip info.
+  status    Check active GNSS backend, devices, kernel modules, config, and stack.
+  start     Load GNSS driver (and optionally launch SLSI `gnssd` with `--exec-gnssd`).
+  stop      Stop any managed background `gnssd` process.
   nmea      Start BCM47765 GNSS session and stream NMEA 0183 (+ parsed JSON).
   fix       Acquire a GNSS position fix (or report live satellite/AGC telemetry).
 
@@ -51,6 +56,39 @@ DEFAULT_GPS_DATA_DIR = pathlib.Path("/data/vendor/gps")
 DEFAULT_STOCK_GPS_XML = pathlib.Path("/vendor/etc/gnss/gps.xml")
 DEFAULT_STOCK_LHD_CONF = pathlib.Path("/vendor/etc/gnss/lhd.conf")
 DEFAULT_PPS_SYSFS = pathlib.Path("/sys/devices/platform/bbd_pps/pps_assert")
+
+# Samsung SLSI GNSS over SPI (Pixel 10 Pro Fold / Tensor G5)
+DEFAULT_SLSI_GNSS_IPC = pathlib.Path("/dev/gnss_ipc")
+DEFAULT_SLSI_GPS_CFG = pathlib.Path("/vendor/etc/gnss/gps.cfg")
+DEFAULT_SLSI_GNSSD = pathlib.Path("/vendor/bin/hw/gnssd")
+DEFAULT_SLSI_GNSS_TEST = pathlib.Path("/vendor/bin/hw/gnss_test")
+DEFAULT_SLSI_GNSS_HAL = pathlib.Path("/vendor/bin/hw/android.hardware.gnss-service.pixel")
+DEFAULT_DEV_DIR = pathlib.Path("/dev")
+DEFAULT_PROC_MODULES = pathlib.Path("/proc/modules")
+DEFAULT_MISC_SYSFS = pathlib.Path("/sys/class/misc")
+
+_SLSI_CFG_KEY_TOKENS = (
+    "CHIP",
+    "GNSS",
+    "DEV",
+    "IPC",
+    "SPI",
+    "FW",
+    "BIN",
+    "L5",
+    "CONSTELLATION",
+    "TCXO",
+    "RF",
+    "SUPL",
+    "NTP",
+    "LOG",
+    "FREQ",
+    "LNA",
+    "MODE",
+    "PORT",
+    "HOST",
+    "VER",
+)
 
 
 def _load_bionic_helper() -> Any:
@@ -209,6 +247,145 @@ def parse_nmea_sentence(line: str) -> dict[str, Any] | None:
     return {"sentence": tag, "kind": "raw", "checksum_ok": valid_csum, "raw": s}
 
 
+def parse_slsi_gps_cfg(text: str) -> dict[str, str]:
+    """Parse KEY=VALUE entries from Samsung SLSI `/vendor/etc/gnss/gps.cfg`."""
+    entries: dict[str, str] = {}
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith(("#", ";", "//")) or (line.startswith("[") and line.endswith("]")):
+            continue
+        if "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        key = key.strip()
+        if not key:
+            continue
+        val = val.strip()
+        # Strip inline comments outside quoted values
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+            val = val[1:-1]
+        else:
+            for marker in (" #", "\t#", " ;", "\t;", " //", "\t//"):
+                idx = val.find(marker)
+                if idx >= 0:
+                    val = val[:idx].strip()
+            if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+                val = val[1:-1]
+        entries[key] = val
+    return entries
+
+
+def extract_gps_cfg_summary(parsed: dict[str, str]) -> dict[str, str]:
+    """Extract key operational fields from a parsed Samsung SLSI `gps.cfg`."""
+    selected: dict[str, str] = {}
+    for k, v in parsed.items():
+        ku = k.upper()
+        if any(tok in ku for tok in _SLSI_CFG_KEY_TOKENS):
+            selected[k] = v
+    if selected:
+        return selected
+    return {k: parsed[k] for k in sorted(parsed)[:16]}
+
+
+def discover_gnss_devices(dev_dir: pathlib.Path = DEFAULT_DEV_DIR) -> list[str]:
+    """Dynamically locate `/dev/gnss_ipc` and any `/dev/gnss*` character device nodes."""
+    if not dev_dir.is_dir():
+        return []
+    found = sorted(p.name for p in dev_dir.iterdir() if p.name.startswith("gnss"))
+    if "gnss_ipc" in found:
+        found.remove("gnss_ipc")
+        found.insert(0, "gnss_ipc")
+    return [str(dev_dir / name) for name in found]
+
+
+def read_gnss_modules(proc_modules: pathlib.Path = DEFAULT_PROC_MODULES) -> list[str]:
+    """Read loaded GNSS-related kernel modules from `/proc/modules`."""
+    mods: list[str] = []
+    if proc_modules.is_file():
+        for ln in proc_modules.read_text(encoding="utf-8", errors="replace").splitlines():
+            mname = ln.split(" ", 1)[0].strip()
+            if not mname:
+                continue
+            if mname in ("bcm47765", "gnssif", "gnss_spi", "gnss_interface") or mname.startswith("gnss"):
+                mods.append(mname)
+    return sorted(set(mods))
+
+
+def _read_slsi_misc_sysfs(misc_sysfs: pathlib.Path = DEFAULT_MISC_SYSFS) -> dict[str, Any]:
+    """Inspect `/sys/class/misc/gnss*` driver metadata when present."""
+    entries: dict[str, Any] = {}
+    if not misc_sysfs.is_dir():
+        return entries
+    for entry in sorted(p for p in misc_sysfs.iterdir() if p.name.startswith("gnss")):
+        item: dict[str, Any] = {"sysfs_path": str(entry), "dev": None, "driver": None}
+        dev_file = entry / "dev"
+        if dev_file.is_file():
+            try:
+                item["dev"] = dev_file.read_text(encoding="utf-8", errors="replace").strip()
+            except OSError:
+                pass
+        drv_link = entry / "device" / "driver"
+        if drv_link.exists():
+            try:
+                item["driver"] = drv_link.resolve().name
+            except OSError:
+                pass
+        entries[entry.name] = item
+    return entries
+
+
+def detect_gnss_backend(
+    *,
+    dev_dir: pathlib.Path = DEFAULT_DEV_DIR,
+    proc_modules: pathlib.Path = DEFAULT_PROC_MODULES,
+    stock_gps_xml: pathlib.Path = DEFAULT_STOCK_GPS_XML,
+    stock_lhd_conf: pathlib.Path = DEFAULT_STOCK_LHD_CONF,
+    bcm_lhd: pathlib.Path = pathlib.Path("/vendor/bin/hw/lhd"),
+    bcm_gpsd: pathlib.Path = pathlib.Path("/vendor/bin/hw/gpsd"),
+    slsi_gps_cfg: pathlib.Path = DEFAULT_SLSI_GPS_CFG,
+    slsi_gnssd: pathlib.Path = DEFAULT_SLSI_GNSSD,
+    slsi_gnss_test: pathlib.Path = DEFAULT_SLSI_GNSS_TEST,
+    slsi_gnss_hal: pathlib.Path = DEFAULT_SLSI_GNSS_HAL,
+) -> str:
+    """Auto-detect active GNSS backend: `'bcm47765'`, `'slsi-gnssif'`, or `'none'`."""
+    mods = read_gnss_modules(proc_modules)
+    gnss_devs = discover_gnss_devices(dev_dir)
+
+    has_bcm_live = (
+        (dev_dir / "ttyBCM").exists()
+        or (dev_dir / "bbd_control").exists()
+        or "bcm47765" in mods
+    )
+    has_slsi_live = bool(
+        gnss_devs
+        or any(m in mods for m in ("gnssif", "gnss_spi", "gnss_interface"))
+    )
+    if has_bcm_live:
+        return "bcm47765"
+    if has_slsi_live:
+        return "slsi-gnssif"
+
+    has_slsi_vendor = (
+        slsi_gnssd.is_file()
+        or slsi_gps_cfg.is_file()
+        or slsi_gnss_test.is_file()
+        or slsi_gnss_hal.is_file()
+    )
+    has_bcm_vendor = (
+        bcm_lhd.is_file()
+        or bcm_gpsd.is_file()
+        or stock_gps_xml.is_file()
+        or stock_lhd_conf.is_file()
+    )
+    if has_slsi_vendor and not has_bcm_vendor:
+        return "slsi-gnssif"
+    if has_bcm_vendor:
+        return "bcm47765"
+    if has_slsi_vendor:
+        return "slsi-gnssif"
+    return "none"
+
+
 def build_standalone_gps_xml(
     stock_xml: str,
     nmea_pipe: pathlib.PurePath,
@@ -258,6 +435,19 @@ def ensure_bcm47765_loaded() -> bool:
             return True
         time.sleep(0.1)
     return pathlib.Path("/dev/ttyBCM").exists()
+
+
+def ensure_slsi_gnssif_loaded(dev_dir: pathlib.Path = DEFAULT_DEV_DIR) -> bool:
+    """Ensure Samsung SLSI `gnssif` + `gnss_spi` modules are loaded and `/dev/gnss*` exists."""
+    if discover_gnss_devices(dev_dir):
+        return True
+    for mod in ("gnssif", "gnss_spi"):
+        subprocess.run(["modprobe", mod], capture_output=True, check=False)
+    for _ in range(10):
+        if discover_gnss_devices(dev_dir):
+            return True
+        time.sleep(0.1)
+    return bool(discover_gnss_devices(dev_dir))
 
 
 class GNSSSession:
@@ -463,10 +653,193 @@ class GNSSSession:
             signal.signal(signal.SIGTERM, prev_term)
 
 
+def _resolve_backend(args: argparse.Namespace) -> str:
+    override = getattr(args, "backend", "auto")
+    if override != "auto":
+        return str(override)
+    return detect_gnss_backend()
+
+
+def _slsi_gnssd_architecture_report(
+    command: str,
+    *,
+    dev_dir: pathlib.Path = DEFAULT_DEV_DIR,
+    proc_modules: pathlib.Path = DEFAULT_PROC_MODULES,
+    slsi_gps_cfg: pathlib.Path = DEFAULT_SLSI_GPS_CFG,
+    slsi_gnssd: pathlib.Path = DEFAULT_SLSI_GNSSD,
+    slsi_gnss_test: pathlib.Path = DEFAULT_SLSI_GNSS_TEST,
+    slsi_gnss_hal: pathlib.Path = DEFAULT_SLSI_GNSS_HAL,
+) -> dict[str, Any]:
+    devs = discover_gnss_devices(dev_dir)
+    mods = read_gnss_modules(proc_modules)
+    return {
+        "backend": "slsi-gnssif",
+        "command": command,
+        "supported": False,
+        "gnss_devices": devs,
+        "modules_loaded": mods,
+        "gnssd": str(slsi_gnssd),
+        "gnssd_present": slsi_gnssd.is_file(),
+        "gnss_test": str(slsi_gnss_test),
+        "gnss_test_present": slsi_gnss_test.is_file(),
+        "gnss_hal": str(slsi_gnss_hal),
+        "gnss_hal_present": slsi_gnss_hal.is_file(),
+        "gps_cfg": str(slsi_gps_cfg),
+        "gps_cfg_present": slsi_gps_cfg.is_file(),
+        "reason": (
+            f"gnss-ctl {command} NMEA FIFO streaming is specific to Broadcom BCM47765 "
+            "(/dev/ttyBCM + lhd/gpsd). This device uses Samsung SLSI GNSS over SPI "
+            "(gnssif.ko + gnss_spi.ko -> /dev/gnss_ipc), where /vendor/bin/hw/gnssd "
+            "and /vendor/bin/hw/android.hardware.gnss-service.pixel communicate over "
+            "binary SLSI IPC / Android vendor Binder sockets using /vendor/etc/gnss/gps.cfg. "
+            "Use `gnss-ctl status --json` to inspect SLSI GNSS hardware/config, "
+            "`gnss-ctl start --exec-gnssd` to stage and launch /vendor/bin/hw/gnssd, or "
+            "inspect /vendor/bin/hw/gnss_test."
+        ),
+    }
+
+
+def read_gnss_status(
+    *,
+    runtime_dir: pathlib.Path = DEFAULT_RUNTIME_DIR,
+    lib_dir: pathlib.Path = DEFAULT_LIB_DIR,
+    dev_dir: pathlib.Path = DEFAULT_DEV_DIR,
+    proc_modules: pathlib.Path = DEFAULT_PROC_MODULES,
+    misc_sysfs: pathlib.Path = DEFAULT_MISC_SYSFS,
+    gps_data_dir: pathlib.Path = DEFAULT_GPS_DATA_DIR,
+    pps_sysfs: pathlib.Path = DEFAULT_PPS_SYSFS,
+    firmware_patch: pathlib.Path = pathlib.Path("/vendor/firmware/SensorHub.patch"),
+    bcm_lhd: pathlib.Path = pathlib.Path("/vendor/bin/hw/lhd"),
+    bcm_gpsd: pathlib.Path = pathlib.Path("/vendor/bin/hw/gpsd"),
+    stock_gps_xml: pathlib.Path = DEFAULT_STOCK_GPS_XML,
+    stock_lhd_conf: pathlib.Path = DEFAULT_STOCK_LHD_CONF,
+    slsi_gps_cfg: pathlib.Path = DEFAULT_SLSI_GPS_CFG,
+    slsi_gnssd: pathlib.Path = DEFAULT_SLSI_GNSSD,
+    slsi_gnss_test: pathlib.Path = DEFAULT_SLSI_GNSS_TEST,
+    slsi_gnss_hal: pathlib.Path = DEFAULT_SLSI_GNSS_HAL,
+    bionic_ready: bool | None = None,
+    backend_override: str = "auto",
+) -> dict[str, Any]:
+    if bionic_ready is None:
+        bio = _load_bionic_helper()
+        bionic_ready = bool(bio.is_runtime_ready(runtime_dir))
+
+    mods = read_gnss_modules(proc_modules)
+    gnss_devs = discover_gnss_devices(dev_dir)
+    backend = (
+        detect_gnss_backend(
+            dev_dir=dev_dir,
+            proc_modules=proc_modules,
+            stock_gps_xml=stock_gps_xml,
+            stock_lhd_conf=stock_lhd_conf,
+            bcm_lhd=bcm_lhd,
+            bcm_gpsd=bcm_gpsd,
+            slsi_gps_cfg=slsi_gps_cfg,
+            slsi_gnssd=slsi_gnssd,
+            slsi_gnss_test=slsi_gnss_test,
+            slsi_gnss_hal=slsi_gnss_hal,
+        )
+        if backend_override == "auto"
+        else backend_override
+    )
+
+    chip_info_file = gps_data_dir / "chip.info"
+    chip_info = (
+        chip_info_file.read_text(encoding="utf-8", errors="replace").strip()
+        if chip_info_file.is_file()
+        else None
+    )
+    pps_val = (
+        pps_sysfs.read_text(encoding="utf-8", errors="replace").strip()
+        if pps_sysfs.is_file()
+        else None
+    )
+
+    gps_cfg_present = slsi_gps_cfg.is_file()
+    gps_cfg_parsed: dict[str, str] = {}
+    if gps_cfg_present:
+        gps_cfg_parsed = parse_slsi_gps_cfg(
+            slsi_gps_cfg.read_text(encoding="utf-8", errors="replace")
+        )
+
+    gnss_ipc_present = (dev_dir / "gnss_ipc").exists()
+    gnssd_present = slsi_gnssd.is_file()
+    gnss_test_present = slsi_gnss_test.is_file()
+    gnss_hal_present = slsi_gnss_hal.is_file()
+    slsi_info: dict[str, Any] = {
+        "gnss_ipc_path": str(dev_dir / "gnss_ipc"),
+        "gnss_ipc_present": gnss_ipc_present,
+        "gnss_devices": gnss_devs,
+        "gnssif_loaded": "gnssif" in mods or "gnss_interface" in mods,
+        "gnss_spi_loaded": "gnss_spi" in mods,
+        "misc_sysfs": _read_slsi_misc_sysfs(misc_sysfs),
+        "gps_cfg_path": str(slsi_gps_cfg),
+        "gps_cfg_present": gps_cfg_present,
+        "gps_cfg_key_count": len(gps_cfg_parsed),
+        "gps_cfg_fields": extract_gps_cfg_summary(gps_cfg_parsed),
+        "gnssd_path": str(slsi_gnssd),
+        "gnssd_present": gnssd_present,
+        "gnss_test_path": str(slsi_gnss_test),
+        "gnss_test_present": gnss_test_present,
+        "gnss_hal_path": str(slsi_gnss_hal),
+        "gnss_hal_present": gnss_hal_present,
+    }
+
+    tty_bcm_present = (dev_dir / "ttyBCM").exists()
+    bbd_control_present = (dev_dir / "bbd_control").exists()
+    firmware_patch_present = firmware_patch.is_file()
+    lhd_present = bcm_lhd.is_file()
+    gpsd_present = bcm_gpsd.is_file()
+    shims_present = (lib_dir / "shim" / "libheadless_gnss_stubs.so").is_file()
+
+    data: dict[str, Any] = {
+        "backend": backend,
+        "modules_loaded": mods,
+        "tty_bcm_present": tty_bcm_present,
+        "bbd_control_present": bbd_control_present,
+        "firmware_patch_present": firmware_patch_present,
+        "lhd_present": lhd_present,
+        "gpsd_present": gpsd_present,
+        "shims_present": shims_present,
+        "bionic_ready": bionic_ready,
+        "chip_info": chip_info,
+        "pps_assert": pps_val,
+        "gnss_devices": gnss_devs,
+        "gnss_ipc_present": gnss_ipc_present,
+        "slsi": slsi_info,
+    }
+    if backend == "bcm47765":
+        data["ready"] = bool(
+            tty_bcm_present
+            and bbd_control_present
+            and firmware_patch_present
+            and lhd_present
+            and gpsd_present
+            and shims_present
+        )
+    elif backend == "slsi-gnssif":
+        data["ready"] = bool(
+            (gnss_ipc_present or bool(gnss_devs))
+            and gnssd_present
+            and gps_cfg_present
+        )
+    else:
+        data["ready"] = False
+    return data
+
+
 def cmd_setup(args: argparse.Namespace) -> int:
     bio = _load_bionic_helper()
+    backend = _resolve_backend(args)
     res = bio.setup_runtime(pathlib.Path(args.runtime_dir), force=args.force)
-    res["bcm47765_loaded"] = ensure_bcm47765_loaded()
+    res["backend"] = backend
+    if backend == "slsi-gnssif":
+        res["gnssif_loaded"] = ensure_slsi_gnssif_loaded()
+    elif backend == "bcm47765":
+        res["bcm47765_loaded"] = ensure_bcm47765_loaded()
+    else:
+        res["bcm47765_loaded"] = False
+        res["gnssif_loaded"] = False
     print(json.dumps(res, indent=2))
     return 0
 
@@ -479,43 +852,189 @@ def cmd_teardown(args: argparse.Namespace) -> int:
 
 
 def cmd_status(args: argparse.Namespace) -> int:
-    bio = _load_bionic_helper()
-    runtime_dir = pathlib.Path(args.runtime_dir)
-    lib_dir = pathlib.Path(args.lib_dir)
-    chip_info_file = DEFAULT_GPS_DATA_DIR / "chip.info"
-    chip_info = chip_info_file.read_text(encoding="utf-8", errors="replace").strip() if chip_info_file.is_file() else None
-    pps_val = DEFAULT_PPS_SYSFS.read_text(encoding="utf-8", errors="replace").strip() if DEFAULT_PPS_SYSFS.is_file() else None
-    data = {
-        "tty_bcm_present": pathlib.Path("/dev/ttyBCM").exists(),
-        "bbd_control_present": pathlib.Path("/dev/bbd_control").exists(),
-        "firmware_patch_present": pathlib.Path("/vendor/firmware/SensorHub.patch").is_file(),
-        "lhd_present": pathlib.Path("/vendor/bin/hw/lhd").is_file(),
-        "gpsd_present": pathlib.Path("/vendor/bin/hw/gpsd").is_file(),
-        "shims_present": (lib_dir / "shim" / "libheadless_gnss_stubs.so").is_file(),
-        "bionic_ready": bio.is_runtime_ready(runtime_dir),
-        "chip_info": chip_info,
-        "pps_assert": pps_val,
-    }
-    data["ready"] = bool(
-        data["tty_bcm_present"]
-        and data["bbd_control_present"]
-        and data["firmware_patch_present"]
-        and data["lhd_present"]
-        and data["gpsd_present"]
-        and data["shims_present"]
+    data = read_gnss_status(
+        runtime_dir=pathlib.Path(args.runtime_dir),
+        lib_dir=pathlib.Path(args.lib_dir),
+        backend_override=getattr(args, "backend", "auto"),
     )
     if args.json:
         print(json.dumps(data, indent=2))
+    elif data["backend"] == "slsi-gnssif":
+        slsi = data["slsi"]
+        print(f"Samsung SLSI GNSS (gnssif/gnss_spi): {'READY' if data['ready'] else 'NOT READY'}")
+        devs_str = ", ".join(slsi["gnss_devices"]) if slsi["gnss_devices"] else "missing"
+        print(f"  Device nodes:   /dev/gnss_ipc={'ok' if slsi['gnss_ipc_present'] else 'missing'} (found: {devs_str})")
+        print(
+            f"  Kernel modules: gnssif={'loaded' if slsi['gnssif_loaded'] else 'unloaded'}, "
+            f"gnss_spi={'loaded' if slsi['gnss_spi_loaded'] else 'unloaded'} "
+            f"({','.join(data['modules_loaded']) or 'none'})"
+        )
+        print(
+            f"  Vendor stack:   gnssd={'ok' if slsi['gnssd_present'] else 'missing'}, "
+            f"gnss_test={'ok' if slsi['gnss_test_present'] else 'missing'}, "
+            f"hal={'ok' if slsi['gnss_hal_present'] else 'missing'}"
+        )
+        cfg_preview = ", ".join(f"{k}={v}" for k, v in list(slsi["gps_cfg_fields"].items())[:6])
+        print(
+            f"  Config:         {slsi['gps_cfg_path']}="
+            f"{'ok' if slsi['gps_cfg_present'] else 'missing'} "
+            f"({slsi['gps_cfg_key_count']} keys"
+            + (f"; {cfg_preview}" if cfg_preview else "")
+            + ")"
+        )
+        print(f"  Bionic runtime: {'ready' if data['bionic_ready'] else 'auto-stages on run'}")
+    elif data["backend"] == "none":
+        print("GNSS hardware: NOT DETECTED (neither BCM47765 /dev/ttyBCM nor Samsung SLSI /dev/gnss_ipc found)")
     else:
         print(f"BCM47765 Dual-Frequency L1+L5 GNSS: {'READY' if data['ready'] else 'NOT READY'}")
-        print(f"  Device nodes:   /dev/ttyBCM={'ok' if data['tty_bcm_present'] else 'missing'}, /dev/bbd_control={'ok' if data['bbd_control_present'] else 'missing'}")
-        print(f"  Chip info:      {chip_info or '(populated on first GNSS session)'}")
-        print(f"  Hardware 1PPS:  {pps_val or 'idle'}")
-        print(f"  Shims / Bionic: shims={'ok' if data['shims_present'] else 'missing'}, bionic={'ready' if data['bionic_ready'] else 'auto-stages on run'}")
+        print(
+            f"  Device nodes:   /dev/ttyBCM={'ok' if data['tty_bcm_present'] else 'missing'}, "
+            f"/dev/bbd_control={'ok' if data['bbd_control_present'] else 'missing'}"
+        )
+        print(f"  Chip info:      {data['chip_info'] or '(populated on first GNSS session)'}")
+        print(f"  Hardware 1PPS:  {data['pps_assert'] or 'idle'}")
+        print(
+            f"  Shims / Bionic: shims={'ok' if data['shims_present'] else 'missing'}, "
+            f"bionic={'ready' if data['bionic_ready'] else 'auto-stages on run'}"
+        )
     return 0 if data["ready"] else 1
 
 
+def cmd_start(args: argparse.Namespace) -> int:
+    backend = _resolve_backend(args)
+    if backend == "none":
+        msg = "no supported GNSS hardware detected (neither BCM47765 /dev/ttyBCM nor SLSI /dev/gnss_ipc)"
+        if args.json:
+            print(json.dumps({"backend": "none", "started": False, "reason": msg}, indent=2))
+        else:
+            print(f"gnss-ctl: ERROR: {msg}", file=sys.stderr)
+        return 1
+
+    if backend == "bcm47765":
+        loaded = ensure_bcm47765_loaded()
+        info = {
+            "backend": "bcm47765",
+            "bcm47765_loaded": loaded,
+            "note": "BCM47765 lhd+gpsd sessions are managed automatically by `gnss-ctl nmea` and `gnss-ctl fix`.",
+        }
+        if args.json:
+            print(json.dumps(info, indent=2))
+        else:
+            print(
+                f"BCM47765 driver {'ready' if loaded else 'not ready'}. "
+                f"{info['note']}"
+            )
+        return 0 if loaded else 1
+
+    # Samsung SLSI gnssif backend
+    loaded = ensure_slsi_gnssif_loaded()
+    run_dir = pathlib.Path(getattr(args, "run_dir", str(DEFAULT_GNSS_RUN_DIR)))
+    pid_file = run_dir / "gnssd.pid"
+
+    if not getattr(args, "exec_gnssd", False):
+        report = _slsi_gnssd_architecture_report("start")
+        report["gnssif_loaded"] = loaded
+        if args.json:
+            print(json.dumps(report, indent=2))
+        else:
+            print(f"Samsung SLSI GNSS (gnssif/gnss_spi): driver={'ready' if loaded else 'missing'}")
+            print(f"  {report['reason']}")
+        return 0 if loaded else 1
+
+    bio = _load_bionic_helper()
+    bio.require_root("gnss start --exec-gnssd")
+    if not DEFAULT_SLSI_GNSSD.is_file():
+        raise FileNotFoundError(f"SLSI gnssd binary not found: {DEFAULT_SLSI_GNSSD}")
+    if not loaded:
+        raise RuntimeError("gnssif/gnss_spi failed to expose /dev/gnss_ipc")
+    run_dir = bio.verify_trusted_path(run_dir, expect_dir=True, allow_missing_leaf=True)
+    run_dir.mkdir(mode=0o755, parents=False, exist_ok=True)
+    if pid_file.is_file():
+        try:
+            old_pid = int(pid_file.read_text(encoding="utf-8").strip())
+            os.kill(old_pid, 0)
+            out = {"backend": "slsi-gnssif", "started": True, "already_running": True, "pid": old_pid}
+            print(json.dumps(out, indent=2) if args.json else f"SLSI gnssd already running (pid={old_pid})")
+            return 0
+        except (ValueError, OSError):
+            pid_file.unlink(missing_ok=True)
+
+    paths = bio.setup_runtime(pathlib.Path(args.runtime_dir), force=False)
+    env = dict(os.environ)
+    env["LD_LIBRARY_PATH"] = bio.build_ld_library_path(pathlib.Path(args.runtime_dir), paths=paths)
+    proc = subprocess.Popen(
+        [str(paths["linker"]), str(DEFAULT_SLSI_GNSSD)],
+        env=env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    time.sleep(0.5)
+    if proc.poll() is not None:
+        raise RuntimeError(
+            f"/vendor/bin/hw/gnssd exited immediately with code {proc.returncode} "
+            "(SLSI gnssd typically requires Android property/vendor Binder services)"
+        )
+    pid_file.write_text(f"{proc.pid}\n", encoding="utf-8")
+    out = {"backend": "slsi-gnssif", "started": True, "pid": proc.pid, "gnssd": str(DEFAULT_SLSI_GNSSD)}
+    print(json.dumps(out, indent=2) if args.json else f"Started SLSI gnssd (pid={proc.pid})")
+    return 0
+
+
+def cmd_stop(args: argparse.Namespace) -> int:
+    backend = _resolve_backend(args)
+    run_dir = pathlib.Path(getattr(args, "run_dir", str(DEFAULT_GNSS_RUN_DIR)))
+    pid_file = run_dir / "gnssd.pid"
+    stopped = False
+    pid: int | None = None
+    if pid_file.is_file():
+        try:
+            pid = int(pid_file.read_text(encoding="utf-8").strip())
+            os.kill(pid, signal.SIGTERM)
+            stopped = True
+        except (ValueError, ProcessLookupError):
+            pass
+        finally:
+            pid_file.unlink(missing_ok=True)
+    res = {
+        "backend": backend,
+        "stopped": stopped,
+        "pid": pid,
+        "status": "stopped" if stopped else "idle",
+    }
+    if args.json:
+        print(json.dumps(res, indent=2))
+    else:
+        if stopped:
+            print(f"Stopped managed GNSS daemon (backend={backend}, pid={pid})")
+        else:
+            print(f"No managed GNSS daemon running (backend={backend})")
+    return 0
+
+
+def _handle_non_bcm_stream_command(args: argparse.Namespace, command: str) -> int | None:
+    backend = _resolve_backend(args)
+    if backend == "bcm47765":
+        return None
+    if backend == "slsi-gnssif":
+        report = _slsi_gnssd_architecture_report(command)
+        if args.json:
+            print(json.dumps(report, indent=2))
+        else:
+            print(f"gnss-ctl: {report['reason']}", file=sys.stderr)
+        return 1
+    msg = "no supported GNSS hardware detected (neither Broadcom BCM47765 /dev/ttyBCM nor Samsung SLSI /dev/gnss_ipc)"
+    if args.json:
+        print(json.dumps({"backend": "none", "command": command, "supported": False, "reason": msg}, indent=2))
+    else:
+        print(f"gnss-ctl: ERROR: {msg}", file=sys.stderr)
+    return 1
+
+
 def cmd_nmea(args: argparse.Namespace) -> int:
+    early = _handle_non_bcm_stream_command(args, "nmea")
+    if early is not None:
+        return early
     with GNSSSession(
         runtime_dir=pathlib.Path(args.runtime_dir),
         lib_dir=pathlib.Path(args.lib_dir),
@@ -538,6 +1057,9 @@ def cmd_nmea(args: argparse.Namespace) -> int:
 
 
 def cmd_fix(args: argparse.Namespace) -> int:
+    early = _handle_non_bcm_stream_command(args, "fix")
+    if early is not None:
+        return early
     state: dict[str, Any] = {
         "fix_acquired": False,
         "chip_info": None,
@@ -599,26 +1121,45 @@ def cmd_fix(args: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="gnss-ctl", description="Pixel 6 / 6 Pro Broadcom BCM47765 Dual-Frequency L1+L5 GNSS CLI")
+    p = argparse.ArgumentParser(
+        prog="gnss-ctl",
+        description="Pixel 6-10 Dual-Frequency GNSS CLI (Broadcom BCM47765 & Samsung SLSI gnssif/gnss_spi)",
+    )
     p.add_argument("--runtime-dir", default=str(DEFAULT_RUNTIME_DIR), help="Bionic runtime staging dir")
     p.add_argument("--lib-dir", default=str(DEFAULT_LIB_DIR), help="GNSS shim install dir")
+    p.add_argument(
+        "--backend",
+        choices=("auto", "bcm47765", "slsi-gnssif"),
+        default="auto",
+        help="Force GNSS backend instead of auto-detection (default: auto)",
+    )
     p.add_argument("--json", action="store_true", help="Emit JSON output")
 
     sub = p.add_subparsers(dest="command", required=True)
-    p_setup = sub.add_parser("setup", help="Extract bionic runtime and load bcm47765")
+    p_setup = sub.add_parser("setup", help="Extract bionic runtime and load GNSS kernel modules")
     p_setup.add_argument("--force", action="store_true", help="Force re-extraction")
     p_setup.set_defaults(func=cmd_setup)
 
     sub.add_parser("teardown", help="Remove ephemeral bionic runtime").set_defaults(func=cmd_teardown)
-    sub.add_parser("status", help="Show BCM47765 GNSS driver and hardware status").set_defaults(func=cmd_status)
+    sub.add_parser("status", help="Show detected GNSS backend, driver, config, and hardware status").set_defaults(func=cmd_status)
 
-    p_nmea = sub.add_parser("nmea", help="Stream live NMEA 0183 sentences from BCM47765")
+    p_start = sub.add_parser("start", help="Load GNSS modules (or launch SLSI gnssd with --exec-gnssd)")
+    p_start.add_argument(
+        "--exec-gnssd",
+        action="store_true",
+        help="Launch /vendor/bin/hw/gnssd under ephemeral bionic runtime (SLSI backend only)",
+    )
+    p_start.set_defaults(func=cmd_start)
+
+    sub.add_parser("stop", help="Stop any managed background GNSS daemon").set_defaults(func=cmd_stop)
+
+    p_nmea = sub.add_parser("nmea", help="Stream live NMEA 0183 sentences (BCM47765)")
     p_nmea.add_argument("--duration", type=float, default=10.0, help="Seconds to stream (0 = infinite)")
     p_nmea.add_argument("--count", type=int, default=0, help="Stop after N sentences (0 = infinite)")
     p_nmea.add_argument("--raw", action="store_true", help="Print raw NMEA sentences even if --json is set")
     p_nmea.set_defaults(func=cmd_nmea)
 
-    p_fix = sub.add_parser("fix", help="Acquire GNSS position fix or report live RF/AGC telemetry")
+    p_fix = sub.add_parser("fix", help="Acquire GNSS position fix or report live RF/AGC telemetry (BCM47765)")
     p_fix.add_argument("--timeout", type=float, default=15.0, help="Max seconds to wait for fix (default: 15)")
     p_fix.set_defaults(func=cmd_fix)
     return p
