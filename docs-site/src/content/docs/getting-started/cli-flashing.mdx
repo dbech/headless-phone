@@ -18,7 +18,7 @@ import { Aside, Steps, Tabs, TabItem } from '@astrojs/starlight/components';
 
 Every GitHub Release publishes:
 
-- `headless-phone-boot-<device>.tar.zst` — matched `boot.img`, `vendor_boot.img`, `dtbo.img`, `boot-manifest.json`, `modules-*.tar.zst`, `kernel.config`, and `SOURCES-AND-LICENSES.txt`
+- `headless-phone-boot-<device>.tar.zst` — matched Android Header v4 boot images (`boot.img`, `vendor_boot.img`, `dtbo.img` on GS101 `raven`/`oriole`; plus `init_boot.img` and `vendor_kernel_boot.img` on 5-partition Tensor G5 `rango`), `boot-manifest.json`, `modules-*.tar.zst`, `kernel.config`, and `SOURCES-AND-LICENSES.txt`
 - `userdata-<device>.simg.zst` — Zstandard-compressed Android sparse ext4 Debian 13 + Docker rootfs
 - `headless-phone-system-<device>.tar.zst` *(releases built with [PR #3](https://github.com/dbech/headless-phone/pull/3) / post-`v0.2.0`)* — on-device OTA system overlay bundle (used later by [`os-upgrade`](/operations/ota-updates/))
 - Combined `SHA256SUMS.txt` (GitHub Actions CI artifacts instead place a separate `SHA256SUMS.txt` inside each artifact folder)
@@ -38,7 +38,7 @@ zstd -d userdata-raven.simg.zst
 simg2img userdata-raven.simg rootfs-raven.ext4
 ```
 
-*(If you built locally with `kernel/build.sh`, `initramfs/build.sh`, and `rootfs/build.sh`, substitute `out/<device>/boot` and `out/<device>/rootfs/rootfs-<device>.ext4` — for example `out/raven/...` or `out/pdx223/...`.)*
+*(If you built locally with `kernel/build.sh`, `initramfs/build.sh`, and `rootfs/build.sh`, substitute `out/<device>/boot` and `out/<device>/rootfs/rootfs-<device>.ext4` — for example `out/raven/...`, `out/rango/...`, or `out/pdx223/...`. On Pixel 10 Pro Fold `rango`, `tools/flash.py` automatically flashes all 5 Header v4 partitions — `boot`, `init_boot`, `vendor_boot`, `vendor_kernel_boot`, `dtbo` — plus the 31.3 GiB conventional non-zoned `userdata` partition, leaving the separate 427.5 GiB `host-managed` ZUFS `/dev/sde` untouched.)*
 
 ## 2. Choose Your Inactive Slot & Flash with `tools/flash.py`
 

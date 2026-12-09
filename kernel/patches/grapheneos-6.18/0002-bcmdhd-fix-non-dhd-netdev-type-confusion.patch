@@ -1,0 +1,94 @@
+From: headless-phone <headless-phone@local>
+Subject: [PATCH] bcmdhd: reject non-DHD netdevs in dhd_ioctl_entry_local and dump_station
+
+Broadcom's out-of-tree Pixel Wi-Fi drivers (bcm4383, bcm4390) register hidden
+cfg80211 control netdevs such as aware_nmi0 (wl_cfgnan.c) and p2p0 (wl_cfgp2p.c)
+whose netdev_priv() holds struct bcm_cfg80211 * instead of dhd_dev_priv_t.
+
+When Linux userspace (such as systemd-networkd during boot or `iw dev
+aware_nmi0 station dump`) issues NL80211_CMD_GET_STATION dump,
+wl_cfg80211_dump_station() passes that net_device into dhd_ioctl_entry_local(),
+causing type confusion and an out-of-bounds slab read inside dhd_net2idx().
+
+Guard both layers across bcm4383 and bcm4390 on GrapheneOS 6.18:
+1. In dhd_ioctl_entry_local(), verify net->netdev_ops is &dhd_ops_pri or
+   &dhd_ops_virt before dereferencing DHD_DEV_INFO(net), returning -ENODEV.
+2. In wl_cfg80211_dump_station(), return -ENOENT for control or unregistered
+   netdevs and enforce RETURN_EIO_IF_NOT_UP(cfg) before WLC_GET_ASSOCLIST.
+---
+ private/google-modules/wlan/bcmdhd/bcm4383/dhd_linux.c   | 6 ++++++
+ private/google-modules/wlan/bcmdhd/bcm4383/wl_cfg80211.c | 7 +++++++
+ private/google-modules/wlan/bcmdhd/bcm4390/dhd_linux.c   | 6 ++++++
+ private/google-modules/wlan/bcmdhd/bcm4390/wl_cfg80211.c | 7 +++++++
+ 4 files changed, 26 insertions(+)
+
+diff --git a/private/google-modules/wlan/bcmdhd/bcm4383/dhd_linux.c b/private/google-modules/wlan/bcmdhd/bcm4383/dhd_linux.c
+index 111111111111..222222222222 100644
+--- a/private/google-modules/wlan/bcmdhd/bcm4383/dhd_linux.c
++++ b/private/google-modules/wlan/bcmdhd/bcm4383/dhd_linux.c
+@@ -20842,6 +20842,12 @@ dhd_ioctl_entry_local(struct net_device *net, wl_ioctl_t *ioc, int cmd)
+ 		return -EINVAL;
+ 	}
+ 
++	if ((net->netdev_ops != &dhd_ops_pri) &&
++	    (net->netdev_ops != &dhd_ops_virt)) {
++		DHD_ERROR(("%s non-DHD netdev %s\n", __FUNCTION__, net->name));
++		return -ENODEV;
++	}
++
+ 	dhd = DHD_DEV_INFO(net);
+ 	if (!dhd)
+ 		return -EINVAL;
+diff --git a/private/google-modules/wlan/bcmdhd/bcm4383/wl_cfg80211.c b/private/google-modules/wlan/bcmdhd/bcm4383/wl_cfg80211.c
+index 111111111111..222222222222 100644
+--- a/private/google-modules/wlan/bcmdhd/bcm4383/wl_cfg80211.c
++++ b/private/google-modules/wlan/bcmdhd/bcm4383/wl_cfg80211.c
+@@ -10018,6 +10018,13 @@ wl_cfg80211_dump_station(struct wiphy *wiphy, struct wireless_dev *cfg_wdev,
+ 
+ 	WL_DBG(("%s: enter, idx=%d\n", __FUNCTION__, idx));
+ 
++	if (!ndev || ndev == cfg->nmi_ndev || ndev == cfg->p2p_net ||
++		!wl_get_netinfo_by_netdev(cfg, ndev)) {
++		return -ENOENT;
++	}
++
++	RETURN_EIO_IF_NOT_UP(cfg);
++
+ 	if (idx == 0) {
+ 		assoc_maclist->count = MAX_NUM_OF_ASSOCIATED_DEV;
+ 		err = wldev_ioctl_get(ndev, WLC_GET_ASSOCLIST,
+diff --git a/private/google-modules/wlan/bcmdhd/bcm4390/dhd_linux.c b/private/google-modules/wlan/bcmdhd/bcm4390/dhd_linux.c
+index 111111111111..222222222222 100644
+--- a/private/google-modules/wlan/bcmdhd/bcm4390/dhd_linux.c
++++ b/private/google-modules/wlan/bcmdhd/bcm4390/dhd_linux.c
+@@ -20845,6 +20845,12 @@ dhd_ioctl_entry_local(struct net_device *net, wl_ioctl_t *ioc, int cmd)
+ 		return -EINVAL;
+ 	}
+ 
++	if ((net->netdev_ops != &dhd_ops_pri) &&
++	    (net->netdev_ops != &dhd_ops_virt)) {
++		DHD_ERROR(("%s non-DHD netdev %s\n", __FUNCTION__, net->name));
++		return -ENODEV;
++	}
++
+ 	dhd = DHD_DEV_INFO(net);
+ 	if (!dhd)
+ 		return -EINVAL;
+diff --git a/private/google-modules/wlan/bcmdhd/bcm4390/wl_cfg80211.c b/private/google-modules/wlan/bcmdhd/bcm4390/wl_cfg80211.c
+index 111111111111..222222222222 100644
+--- a/private/google-modules/wlan/bcmdhd/bcm4390/wl_cfg80211.c
++++ b/private/google-modules/wlan/bcmdhd/bcm4390/wl_cfg80211.c
+@@ -10051,6 +10051,13 @@ wl_cfg80211_dump_station(struct wiphy *wiphy, struct wireless_dev *cfg_wdev,
+ 
+ 	WL_DBG(("%s: enter, idx=%d\n", __FUNCTION__, idx));
+ 
++	if (!ndev || ndev == cfg->nmi_ndev || ndev == cfg->p2p_net ||
++		!wl_get_netinfo_by_netdev(cfg, ndev)) {
++		return -ENOENT;
++	}
++
++	RETURN_EIO_IF_NOT_UP(cfg);
++
+ 	if (idx == 0) {
+ 		assoc_maclist->count = MAX_NUM_OF_ASSOCIATED_DEV;
+ 		err = wldev_ioctl_get(ndev, WLC_GET_ASSOCLIST,

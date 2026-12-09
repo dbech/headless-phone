@@ -1,6 +1,6 @@
 ---
 title: Hardware Overview & Zero-Blob Model
-description: How headless-phone unlocks onboard hardware on Google Pixel (Tensor GS101) and Sony Xperia 1 IV (Qualcomm SM8450 mainline Linux) without redistributing proprietary Android blobs, plus hw-status and permissions.
+description: How headless-phone unlocks onboard hardware on Google Pixel (Tensor GS101 & Tensor G5) and Sony Xperia 1 IV (Qualcomm SM8450 mainline Linux) without redistributing proprietary Android blobs, plus hw-status and permissions.
 ---
 
 import { Aside } from '@astrojs/starlight/components';
@@ -29,7 +29,7 @@ hw-status
 hw-status --json
 ```
 
-On **GS101** (`raven` / `oriole`), `hw-status` checks all **22** subsystems. On non-GS101 SoCs (including **Sony Xperia 1 IV `pdx223` / `sm8450`**), it automatically switches to a portable Linux matrix (`kvm`, `hwrng`, `wifi`, `ethernet`, `bluetooth`, `nfc`, `drm_gpu`, `v4l2_media`, `audio`, `usb_typec`, `battery`, `wireless_power`, `torch_leds`, `microsd`, `remoteproc_dsp`, `haptics`, `buttons`) plus device metadata from `/etc/headless-phone/device.conf`.
+On **GS101** (`raven` / `oriole`), `hw-status` checks all **22** subsystems. On **Tensor G5 Laguna** (`rango`), it checks the full **28-subsystem Tensor G5 matrix** (adding PowerVR DXT GPU, GXP DSP, WAVE VPU, BigOcean AV1, foldable hinge Hall switch, dual-battery gauges, ZUFS storage, and 32-rail `cpm:ODPM`). On other SoCs (including **Sony Xperia 1 IV `pdx223` / `sm8450`**), it automatically switches to a portable Linux matrix (`kvm`, `hwrng`, `wifi`, `ethernet`, `bluetooth`, `nfc`, `drm_gpu`, `v4l2_media`, `audio`, `usb_typec`, `battery`, `wireless_power`, `torch_leds`, `microsd`, `remoteproc_dsp`, `haptics`, `buttons`) plus device metadata from `/etc/headless-phone/device.conf`.
 
 ## 22 / 22 Verified Subsystems *(Pixel 6 Pro `raven`)*
 
@@ -54,6 +54,29 @@ On **GS101** (`raven` / `oriole`), `hw-status` checks all **22** subsystems. On 
 | **Virtualization** | ARM64 EL2 KVM (`/dev/kvm`) | `90-headless-hw-access.rules` | `KVM_API_VERSION=12` (`kvm` group `0660`) |
 | **Power & Buttons** | `s2mpg10/11-odpm`, `gpio_keys`, `hwrng`, Wi-Fi 6, GigE | [`power-metrics`](/operations/power-and-brownout/#16-rail-odpm-power-telemetry-power-metrics), [`hw-buttons`](/hardware/audio-haptics-sensors/#physical-buttons-hw-buttons) | 16-rail mW telemetry + Prometheus; Power/Vol+/Vol- short & long press |
 
+## Live-Verified Subsystems *(Pixel 10 Pro Fold `rango` / Tensor G5 `lga` — 25/28 `hw-status`)*
+
+Verified live on `rango` (`MP1.0`, Dec 2026 QPR2 `rango-install-2026120600` / `deepspace-17.4-16433848`, 16 GiB Micron LPDDR5, 512 GiB Micron UFS 4.0 ZUFS) running Debian 13 (`trixie`) arm64 + GrapheneOS `kernel_pixel` `17-qpr2-muzel` (**Linux `6.18.66 LTS`**), with all vendor firmware mounted strictly read-only from `super/vendor_{a,b}`:
+
+| Subsystem | Hardware / Kernel Node | CLI Tool | Verified Live Result (`rango`) |
+|---|---|---|---|
+| **Core OS & Compute** | Linux `6.18.66 LTS`, `/dev/kvm`, `/dev/hwrng`, dual `google_wdt` | `docker`, `hw-status` | Full `systemd` boot, `resize2fs` to 31 GiB conventional `userdata`, `dockerd` 29.10.1 (`overlayfs`, cgroup v2), EL2 KVM, `/dev/watchdog{0,1}`, `host-managed` ZUFS `/dev/sde` untouched |
+| **PowerVR GPU Compute** | Imagination PowerVR D-Series DXT-48-1536 (`/dev/dri/renderD128`, `pvrsrvkm` + `gpu_pf_state`) | [`gpu-ctl`](/hardware/tpu-and-gpu/#mali-g78-mp20-opencl-30-gpu-gpu-ctl) | **Verified live (Dec 2026 QPR2):** OpenCL 3.0, driver `26.1@6967606`, 6 CUs @ 1094 MHz, 15.5 GB global mem; **831.36 FP32 GFLOPS / 12.57 GB/s SAXPY (0 verify errors)** |
+| **AoC Audio & Context Hub** | `google,aoc-snd-card` (`card=0`, dual CS35L43 + AoC mics); `/sys/bus/aoc/devices/com.google.usf` (`/dev/acd-com.google.usf`) | [`audio-ctl`](/hardware/audio-haptics-sensors/#stereo-audio--mems-microphones-audio-ctl), [`sensors-ctl`](/hardware/audio-haptics-sensors/#aoc-context-hub-sensors-sensors-ctl) | **Verified live (Dec 2026 QPR2):** `audio-ctl loopback-test` **1071.39× SNR** at 880 Hz; `com.google.usf` bound to `driver=aoc_chan` (`/dev/acd-com.google.usf`) |
+| **Dual OLED & Hinge** | `panel-gs-rgea` (2152×2076) + `panel-gs-rgeb` (1080×2364); `hall_sensor` (`/dev/input/event1` `SW_LID`) | `display-off`, `sensors-ctl hinge` | `display-off@card1` powers off 2 connectors via DRM KMS; `HandleLidSwitch=ignore` prevents suspend when folded shut |
+| **USB-C Console** | `google-usb-phy` + `dwc3-google` (`c400000.dwc3`) + `max77759tcpc-spmi` | `usb-role` | Deferred zero-blob probe after `/vendor` mount (`usb_phy_fw_2.27.0.bin`) → Windows/Linux CDC ACM console |
+| **Power & Telemetry** | `cpm:ODPM` (32 rails), dual-battery (`battery` + `dualbatt` + `maxfg_base/secondary`), `google_wlc` (CPS4041) | `power-metrics`, `charge-limit`, `brownout-guard`, `wireless-power`, `btop` | 32-rail Prometheus telemetry, 55–70% charge cap, dual-battery brownout guard, Qi2 RX (no hardware RTX), Tensor G5 `btop` |
+| **Wi-Fi 7 & BT UART** | `bcmdhd4390` (`wlan0`), `3a322000.uart` (`/dev/ttyS2`, `goog-dw-apb-uart` + `nitrous`) | `bt-ctl` | Wi-Fi 7 2.4/5 GHz scan verified live; BT UART + `BCM.hcd`/`BTFW_B.hcd` ready |
+| **NFC, UWB & GNSS** | `st21nfc` (`/dev/st21nfc`), SLSI `u100` (`/dev/uci`), `gnssif`+`gnss_spi` (`/dev/gnss_ipc`) | `nfc-ctl`, `uwb-ctl`, `gnss-ctl` | NFC NCI 2.0, FiRa UCI UWB (+ 5 regional cal JSONs), SLSI GNSS (+ 155-key `gps.cfg`) verified live |
+| **Accelerators & VPU** | Edge TPU `buenos` (`/dev/buenos`), GXP Aurora (`gxp_ganymede` `/dev/gxp`), WAVE VPU (`/dev/vpu`) | `tpu-ctl`, `mfc-encode --info` | Booted `buenos` prod fw (`1.1 vii=3 kci=3 cl=925724637`), `gxp-ganymede.fw` + 3 DSP cores, and 588 KB Trusty-protected WAVE VPU fw live |
+| **Optics, Haptics & Keys** | 29 `/dev/lwis-*` Dublin ISP nodes (5 sensors), `LM3644TT`, `/dev/lwis-tof-tarasque`, `cs40l26_input` (`/dev/input/event2`), `gpio_keys` | `flashlight`, `tof-range`, `haptics-ctl`, `hw-buttons` | Torch blinked live, CS40L26 `EV_FF` haptics clicked live, LWIS ToF + 5 camera sensors + buttons detected cleanly |
+
+<Aside type="caution" title="Pixel 10 Pro Fold (rango) firmware ABI & ongoing runtime notes">
+  - **Matching Dec 2026 QPR2 `/vendor` firmware required for GPU & AoC:** PowerVR DXT-48-1536 GPU (`pvrsrvkm` `34f00000.gpu0` + `gpu_pf_state`, RGX ABI 41) and AoC DSP (`aoc_core` → `google,aoc-snd-card` + `/sys/bus/aoc/devices/com.google.usf`) require the phone's stock `super/vendor` partition to match the **`17-qpr2-muzel` Dec 2026 QPR2** release (`rango-install-2026120600` / `deepspace-17.4-16433848`). Booting `17-qpr2-muzel` over older Oct 2026 QPR1 (`CP3A.261005.005`) vendor firmware produces clean, non-fatal `PVRSRV_ERROR_FW_IMAGE_MISMATCH` / AoC signature mismatch logs; update stock factory firmware safely via `tools/update-firmware.py`.
+  - **AoC USF sensor sampling (`sensors-ctl`):** `sensors-ctl status` and `sensors-ctl hinge` ship out-of-the-box, and `/sys/bus/aoc/devices/com.google.usf` (`driver=aoc_chan`, `/dev/acd-com.google.usf`) is live on Dec 2026 QPR2 firmware; AoC USF IMU/baro/ALS sampling (`list`/`read`/`stream`) also requires building `headless-sensors-worker` (`BUILD_SENSORS_RUNTIME=1`).
+  - **Custom VPU & Bionic HALs:** Tensor G5's WAVE VPU uses a custom `/dev/vpu` ioctl driver rather than Exynos V4L2 M2M. Bionic camera/sensors/TPU workers have full GS101 parity and Tensor G5 device discovery/ABI staging, with full Dublin camera & Buenos compiler runtime verification tracked as ongoing work.
+</Aside>
+
 ## Sony Xperia 1 IV (`pdx223` / SM8450) Hardware Status
 
 Sony Xperia 1 IV (`pdx223` / `XQ-CT72`, Snapdragon 8 Gen 1 `sm8450`, 12 GiB RAM, 256 GiB UFS 3.1) boots **native mainline Linux `v7.3.8`** with bare-metal Debian 13 (`trixie`) arm64 + Docker (`29.10`), using standard upstream Linux drivers behind the same unified `/usr/local/bin/` CLIs (`hw-status`, `flashlight`, `hw-buttons`, `audio-ctl`, `bt-ctl`, `nfc-ctl`, `wireless-power`, `power-metrics`).
@@ -75,15 +98,15 @@ Sony Xperia 1 IV (`pdx223` / `XQ-CT72`, Snapdragon 8 Gen 1 `sm8450`, 12 GiB RAM,
 | **A/B Boot Control** | `BOOTCTRL_BACKEND="none"` | `mark-boot-ok --inspect`, `os-upgrade` | **Manual** — Kept `none` until `gpt-ab` is verified on hardware (`os-upgrade` uses `same-slot` + `/etc/headless-kver`) |
 | **Unavailable on Mainline `v7.3.8`** | KVM (EL1 under Gunyah), HW video (`qcom_iris`), cameras (`camss`), haptics (`CS40L25A`), color sensor (`TCS3490`) | — | **Upstream / firmware limit** — Bootloader drops to EL1 (no `/dev/kvm`); SM8450 `iris`/`camss` and `cs40l25a`/`tcs3490` lack upstream `v7.3.8` drivers |
 
-<Aside type="note" title="Unified CLIs across Pixel GS101 and Qualcomm mainline">
-  Core hardware CLIs (`hw-status`, `flashlight`, `hw-buttons`, `audio-ctl`, `bt-ctl`, `nfc-ctl`, `wireless-power`, `power-metrics`) auto-detect the running platform and work on **both** Google Tensor GS101 (`raven` / `oriole`) and mainline Qualcomm (`pdx223`). GS101-specific accelerator CLIs (`camera-ctl`, `mfc-encode`, `mfc-decode`, `hw-jpeg`, `tpu-ctl`, `gpu-ctl`, `sensors-ctl`, `haptics-ctl`, `uwb-ctl`, `gnss-ctl`, `tof-range`) target Pixel GS101 hardware (`BUILD_*_RUNTIME=0` skips GS101 bionic shims on `pdx223`).
+<Aside type="note" title="Unified CLIs across Google Pixel and Qualcomm mainline">
+  Core hardware CLIs (`hw-status`, `flashlight`, `hw-buttons`, `audio-ctl`, `bt-ctl`, `nfc-ctl`, `wireless-power`, `power-metrics`) auto-detect the running platform and work across **Google Tensor GS101 (`raven` / `oriole`)**, **Tensor G5 (`rango`)**, and **mainline Qualcomm (`pdx223`)**. Pixel-specific accelerator CLIs (`camera-ctl`, `mfc-encode`, `mfc-decode`, `hw-jpeg`, `tpu-ctl`, `gpu-ctl`, `sensors-ctl`, `haptics-ctl`, `uwb-ctl`, `gnss-ctl`, `tof-range`) target Pixel hardware (`BUILD_*_RUNTIME=0` skips GS101 bionic shims on `pdx223`).
 </Aside>
 
 ## Permissions & CLI Conventions
 
 <Aside type="tip" title="Group access vs. sudo & --json flag placement">
-  - **Works without `sudo` (default user `pixel` is in `kvm,audio,video,dialout,plugdev`):** `hw-status`, `hw-jpeg`, `audio-ctl`, `/dev/kvm`, and read-only `status`/`info`/`calib-info`/`strip-ssd` subcommands (except `flashlight info`, which opens `/dev/lwis-flash-lm3644` `O_RDWR`).
-  - **Requires `sudo`:** Hardware actions touching `/dev/dma_heap/system` (MFC encode/decode), `/dev/abrolhos` (TPU), `/dev/mali0` (GPU), `/dev/lwis-*` (camera/torch), `/dev/st21nfc` (NFC), `/dev/ispolin_ranging1` (ToF), `/dev/input/event*` (buttons, unless added to `input` group), `unshare -m` / `dmsetup` runtime setup, `rfkill`, or sysfs writes (`haptics`, `rtx`).
+  - **Works without `sudo` (default user `pixel` is in `kvm,audio,video,render,dialout,plugdev`):** `hw-status`, `hw-jpeg`, `audio-ctl`, `/dev/kvm`, and read-only `status`/`info`/`calib-info`/`strip-ssd` subcommands (except `flashlight info`, which opens `/dev/lwis-flash-lm3644` `O_RDWR`).
+  - **Requires `sudo`:** Hardware actions touching `/dev/dma_heap/system` (MFC encode/decode), `/dev/abrolhos` or `/dev/buenos` (TPU), `/dev/mali0` (GPU), `/dev/lwis-*` (camera/torch), `/dev/st21nfc` (NFC), `/dev/uci` (UWB), `/dev/gnss_ipc` (GNSS), `/dev/ispolin_ranging1` (ToF), `/dev/input/event*` (buttons/haptics/hinge, unless added to `input` group), `unshare -m` / `dmsetup` runtime setup, `rfkill`, or sysfs writes (`haptics`, `rtx`).
   - **`--json` flag position:**
     - **Before subcommand** (`tool --json <cmd>`): `gpu-ctl`, `sensors-ctl`, `gnss-ctl`, `tof-range`, `flashlight`, `wireless-power`, `hw-buttons`.
     - **After subcommand** (`tool <cmd> --json`): `hw-jpeg benchmark`, `audio-ctl status|loopback-test`, `haptics-ctl info`, `bt-ctl status|scan`, `nfc-ctl info|poll`, `uwb-ctl status|calib-info`.

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Build pure-bionic Pixel 6 / 6 Pro Mali-G78 MP20 OpenCL compute worker for arm64 Linux.
+# Build pure-bionic Pixel GPU OpenCL compute worker for arm64 Linux
+# (Mali-G78 MP20 on GS101 & PowerVR DXT on Tensor G5).
 #
 # Links against tiny synthetic LIBC-versioned stub shared libraries generated
 # on the fly (zero Android headers, zero NDK, zero proprietary blobs). At
@@ -54,6 +55,7 @@ void *memset(void) { return 0; }
 int strcmp(void) { return 0; }
 unsigned long strlen(void) { return 0; }
 long strtol(void) { return 0; }
+char *getenv(void) { return 0; }
 int *__errno(void) { return 0; }
 int clock_gettime(void) { return 0; }
 void *stdout = 0;
@@ -63,6 +65,7 @@ EOF
 cat > "${STUB_DIR}/stub_libdl.c" <<'EOF'
 void *dlopen(void) { return 0; }
 void *dlsym(void) { return 0; }
+int dlclose(void) { return 0; }
 const char *dlerror(void) { return 0; }
 EOF
 
@@ -82,4 +85,4 @@ EOF
   -o "${OUT_DIR}/headless-gpu-worker"
 
 chmod 0755 "${OUT_DIR}/headless-gpu-worker"
-echo "Built Mali-G78 OpenCL worker in ${OUT_DIR}/headless-gpu-worker"
+echo "Built Pixel OpenCL worker in ${OUT_DIR}/headless-gpu-worker"

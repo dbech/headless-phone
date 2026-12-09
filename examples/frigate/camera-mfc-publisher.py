@@ -1,14 +1,18 @@
 #!/usr/bin/env python3
-"""Supervises Pixel 6 / 6 Pro internal camera(s) -> Exynos MFC H.264 -> RTSP publish.
+"""Supervises Pixel internal camera(s) -> hardware H.264 (Exynos MFC) -> RTSP publish.
 
 Pipes live NV12 frames from 1 or 2 concurrent internal phone cameras via a single
-`camera-ctl` CameraProvider process into dedicated zero-copy DMA-BUF
-hardware H.264 encoders (`mfc-encode` on `/dev/video7`), then remuxes
+`camera-ctl` CameraProvider process into dedicated hardware H.264 encoders
+(`mfc-encode` on GS101 Samsung Exynos MFC `/dev/video7`), then remuxes
 (`-c:v copy`, zero CPU re-encoding) via `ffmpeg` into Frigate's built-in `go2rtc`
 RTSP server (`rtsp://127.0.0.1:8554/<stream>`).
 
+Note: Tensor G5 (`rango`) Chips&Media WAVE VPU (`/dev/vpu`) does not expose a
+V4L2 M2M encoder backend yet, so internal-camera publishing currently requires
+GS101 Exynos MFC.
+
 Examples:
-  # Dual rear lenses (Ultrawide 0.3 + 4x Telephoto 0.4):
+  # Dual rear lenses (Ultrawide 0.3 + Telephoto 0.4 on Pixel 6 Pro):
   camera-mfc-publisher.py \\
     --stream 0.3=rtsp://127.0.0.1:8554/pixel_ultrawide \\
     --stream 0.4=rtsp://127.0.0.1:8554/pixel_telephoto
@@ -89,12 +93,12 @@ def parse_stream_target(raw: str) -> tuple[str, str]:
 
 
 def validate_stream_targets(targets: list[tuple[str, str]]) -> list[tuple[str, str]]:
-    """Validate 1..2 concurrent stream targets against GS101 ISP topology rules."""
+    """Validate 1..2 concurrent stream targets against Pixel ISP topology rules (GS101 / Tensor G5)."""
     if not targets:
         raise ValueError("at least one stream target is required")
     if len(targets) > MAX_CONCURRENT_STREAMS:
         raise ValueError(
-            f"at most {MAX_CONCURRENT_STREAMS} concurrent streams are supported on GS101 ISP "
+            f"at most {MAX_CONCURRENT_STREAMS} concurrent streams are supported on Pixel ISP (GS101 / Tensor G5) "
             f"(got {len(targets)})"
         )
     parsed = [(parse_camera_spec(spec), url) for spec, url in targets]
@@ -649,7 +653,7 @@ def run_once_multi(
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="camera-mfc-publisher.py",
-        description="Stream 1 or 2 Pixel 6 / 6 Pro internal cameras via Exynos MFC H.264 to go2rtc RTSP.",
+        description="Stream 1 or 2 Pixel GS101 internal cameras via Exynos MFC hardware H.264 to go2rtc RTSP.",
     )
     p.add_argument(
         "--stream",
@@ -665,12 +669,17 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--width", type=int, default=1600, help="Frame width (default: 1600).")
     p.add_argument("--height", type=int, default=1200, help="Frame height (default: 1200).")
     p.add_argument("--fps", type=int, default=10, help="Target FPS 1..60 (default: 10).")
-    p.add_argument("--bitrate", type=int, default=3_000_000, help="MFC H.264 target bitrate bps per stream (default: 3000000).")
+    p.add_argument(
+        "--bitrate",
+        type=int,
+        default=3_000_000,
+        help="Exynos MFC hardware H.264 target bitrate bps per stream (default: 3000000).",
+    )
     p.add_argument(
         "--gop",
         type=int,
         default=None,
-        help="MFC H.264 GOP size in frames (default: 2 * fps, i.e. 20 at 10 fps).",
+        help="Exynos MFC hardware H.264 GOP size in frames (default: 2 * fps, i.e. 20 at 10 fps).",
     )
     p.add_argument("--warmup", type=int, default=15, help="Camera 3A warmup frames (default: 15).")
     p.add_argument(

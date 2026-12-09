@@ -56,12 +56,16 @@ INSTALL_DOCKER="${INSTALL_DOCKER:-1}"
 INSTALL_BTOP="${INSTALL_BTOP:-1}"
 BTOP_DEB_PATH="${BTOP_DEB_PATH:-}"
 DEFAULT_GS101_RUNTIME="0"
+DEFAULT_PIXEL_ACCEL_RUNTIME="0"
 if [[ "${DEVICE_SOC:-}" == "gs101" ]]; then
   DEFAULT_GS101_RUNTIME="1"
+  DEFAULT_PIXEL_ACCEL_RUNTIME="1"
+elif [[ "${DEVICE_SOC:-}" == "lga" ]]; then
+  DEFAULT_PIXEL_ACCEL_RUNTIME="1"
 fi
-BUILD_TPU_RUNTIME="${BUILD_TPU_RUNTIME:-${DEFAULT_GS101_RUNTIME}}"
+BUILD_TPU_RUNTIME="${BUILD_TPU_RUNTIME:-${DEFAULT_PIXEL_ACCEL_RUNTIME}}"
 BUILD_CAMERA_RUNTIME="${BUILD_CAMERA_RUNTIME:-${DEFAULT_GS101_RUNTIME}}"
-BUILD_GPU_RUNTIME="${BUILD_GPU_RUNTIME:-${DEFAULT_GS101_RUNTIME}}"
+BUILD_GPU_RUNTIME="${BUILD_GPU_RUNTIME:-${DEFAULT_PIXEL_ACCEL_RUNTIME}}"
 BUILD_SENSORS_RUNTIME="${BUILD_SENSORS_RUNTIME:-${DEFAULT_GS101_RUNTIME}}"
 BUILD_GNSS_RUNTIME="${BUILD_GNSS_RUNTIME:-${DEFAULT_GS101_RUNTIME}}"
 
@@ -218,6 +222,14 @@ fi
 } > "${CONF_STAGE}/vendor.conf"
 chmod 0644 "${CONF_STAGE}/device" "${CONF_STAGE}/device.conf" "${CONF_STAGE}/bootctrl.conf" "${CONF_STAGE}/vendor.conf"
 
+# Stage overlay archive, apt-repo-sync helper, and modules archive into 0755 CONF_STAGE
+# so mmdebstrap --mode=unshare hooks can read them even when REPO_ROOT / OUT_DIR sits
+# beneath a 0700 parent directory (e.g. ~/.t3/worktrees or a private $HOME).
+tar -C "${REPO_ROOT}/rootfs/overlay" --exclude='__pycache__' --exclude='*.pyc' -cf "${CONF_STAGE}/overlay.tar" .
+install -m 0755 "${REPO_ROOT}/rootfs/overlay/usr/local/sbin/apt-repo-sync" "${CONF_STAGE}/apt-repo-sync"
+install -m 0644 "${MODULES_TAR}" "${CONF_STAGE}/modules.tar.zst"
+chmod 0644 "${CONF_STAGE}/overlay.tar"
+
 if [[ -n "${VENDOR_BLACKLIST_MODULES:-}" || -n "${VENDOR_MODPROBE_OPTIONS:-}" ]]; then
   {
     printf '# Generated from devices/%s/device.env: defer /vendor firmware modules until mount-vendor.service.\n' "${DEVICE}"
@@ -371,15 +383,6 @@ echo "=== Packaging headless-phone-system-${DEVICE}.tar.zst OTA bundle ==="
 python3 "${REPO_ROOT}/rootfs/build_system_bundle.py" "${SYSTEM_BUNDLE_ARGS[@]}"
 chmod 0644 "${CONF_STAGE}/installed-system-manifest.json"
 
-# Stage overlay and modules archive in world-readable CONF_STAGE (/tmp) so
-# mmdebstrap --mode=unshare hooks can read them even when REPO_ROOT/OUT_DIR live
-# inside a 0700 home/worktree directory.
-cp -a "${REPO_ROOT}/rootfs/overlay" "${CONF_STAGE}/overlay"
-find "${CONF_STAGE}/overlay" -type d -exec chmod 0755 {} +
-find "${CONF_STAGE}/overlay" -type f -exec chmod a+r {} +
-cp -a "${MODULES_TAR}" "${CONF_STAGE}/modules.tar.zst"
-chmod 0644 "${CONF_STAGE}/modules.tar.zst"
-
 PKG_CSV="$(IFS=,; echo "${PACKAGES[*]}")"
 
 echo "=== Bootstrapping Debian ${DEBIAN_SUITE} (arm64, mode=${BOOTSTRAP_MODE}, docker=${INSTALL_DOCKER}) for ${DEVICE} ==="
@@ -389,7 +392,7 @@ mmdebstrap \
   --variant=minbase \
   --components="main,non-free-firmware" \
   --include="${PKG_CSV}" \
-  --customize-hook="set -eu; tar -C '${CONF_STAGE}/overlay' --exclude='__pycache__' --exclude='*.pyc' -cf - . | tar --keep-directory-symlink --no-same-owner --no-same-permissions -C \"\$1\" -xf -; for d in \"\$1/etc/headless-phone\" \"\$1/etc/cloud/cloud.cfg.d\" \"\$1/etc/ssh/sshd_config.d\" \"\$1/etc/sysctl.d\" \"\$1/etc/systemd\" \"\$1/etc/tmpfiles.d\" \"\$1/etc/udev/rules.d\" \"\$1/etc/modules-load.d\"; do if [ -d \"\$d\" ]; then find \"\$d\" -type f -exec chmod 0644 {} +; fi; done; bash '${CONF_STAGE}/overlay/usr/local/sbin/apt-repo-sync' --root \"\$1\"" \
+  --customize-hook="set -eu; tar --keep-directory-symlink --no-same-owner --no-same-permissions -C \"\$1\" -xf '${CONF_STAGE}/overlay.tar'; for d in \"\$1/etc/headless-phone\" \"\$1/etc/cloud/cloud.cfg.d\" \"\$1/etc/ssh/sshd_config.d\" \"\$1/etc/sysctl.d\" \"\$1/etc/systemd\" \"\$1/etc/tmpfiles.d\" \"\$1/etc/udev/rules.d\" \"\$1/etc/modules-load.d\"; do if [ -d \"\$d\" ]; then find \"\$d\" -type f -exec chmod 0644 {} +; fi; done; bash '${CONF_STAGE}/apt-repo-sync' --root \"\$1\"" \
   --customize-hook="install -d -m 0755 \"\$1/etc/headless-phone\" && install -m 0644 '${CONF_STAGE}/device' \"\$1/etc/headless-phone/device\" && install -m 0644 '${CONF_STAGE}/device.conf' \"\$1/etc/headless-phone/device.conf\" && install -m 0644 '${CONF_STAGE}/bootctrl.conf' \"\$1/etc/headless-phone/bootctrl.conf\" && install -m 0644 '${CONF_STAGE}/vendor.conf' \"\$1/etc/headless-phone/vendor.conf\"" \
   --customize-hook="printf '%s\n' 'headless-phone' > \"\$1/etc/hostname\"" \
   --customize-hook="tar --keep-directory-symlink --zstd -xf '${CONF_STAGE}/modules.tar.zst' -C \"\$1\"" \

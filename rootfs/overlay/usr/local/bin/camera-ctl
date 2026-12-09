@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Bare-metal Pixel 6 / 6 Pro (GS101) internal camera capture CLI.
+"""Bare-metal Pixel (GS101 & Tensor G5) internal camera capture CLI.
 
 Drives the phone's internal camera ISP (/dev/lwis-*) directly on vanilla
 Debian arm64 Linux using the phone's own read-only Google Camera HAL
@@ -7,10 +7,17 @@ Debian arm64 Linux using the phone's own read-only Google Camera HAL
 libraries extracted from the phone's own `super` partition — with zero Android
 init, zero servicemanager, and zero proprietary binary redistribution.
 
+Supported topologies:
+  - Pixel 6 / 6 Pro (GS101 `raven`/`oriole`, Mali EGL, Gralloc5)
+  - Pixel 10 Pro Fold (`rango` / Tensor G5 `lga` Dublin ISP, PowerVR EGL,
+    AIMapper `mapper.pixel.so`, 5-sensor foldable topology: rear wide
+    `barghest`, ultrawide `imentet`, 5x tele `dokkaebi`, outer cover front
+    `svarog-outer`, inner unfolded front `svarog`)
+
 Subcommands:
   setup         Prepare ephemeral /run/headless-camera runtime + in-place APEX loop mount.
   teardown      Unmount APEX and remove verified /run/headless-camera artifacts.
-  status        Report LWIS devices, binderfs, APEX mount, and runtime readiness.
+  status        Report LWIS devices/sensors, binderfs, APEX/AIMapper, and runtime readiness.
   list-cameras  Query available camera IDs and supported YUV_420_888 resolutions.
   stream        Stream packed NV12 frames to stdout (pipe into mfc-encode or ffmpeg).
   snapshot      Capture a single frame as .nv12 or .jpg/.png (via ffmpeg).
@@ -39,7 +46,7 @@ import sys
 import tempfile
 import time
 import zipfile
-from typing import Any, Iterator
+from typing import Any, Iterator, Sequence
 
 try:
     import fcntl
@@ -50,9 +57,53 @@ DEFAULT_RUNTIME_DIR = pathlib.Path("/run/headless-camera")
 DEFAULT_ISP_LOCK_PATH = pathlib.Path("/run/headless-camera-isp.lock")
 DEFAULT_LIB_DIR = pathlib.Path("/usr/local/lib/headless-camera")
 DEFAULT_VENDOR_APEX = pathlib.Path("/vendor/apex/com.google.pixel.camera.hal.apex")
+DEFAULT_MAPPER_PIXEL = pathlib.Path("/vendor/lib64/hw/mapper.pixel.so")
+DEFAULT_DEVICE_CONF = pathlib.Path("/etc/headless-phone/device.conf")
 DEFAULT_VENDOR_BUILD_PROP = pathlib.Path("/vendor/build.prop")
 DEFAULT_BOOTCONFIG = pathlib.Path("/proc/bootconfig")
 DEFAULT_BINDERFS_DIR = pathlib.Path("/dev/binderfs")
+
+# Verified live 5-sensor foldable topology on Pixel 10 Pro Fold (rango / Tensor G5 Dublin ISP).
+RANGO_CAMERA_SENSORS: tuple[dict[str, str], ...] = (
+    {
+        "role": "wide",
+        "facing": "back",
+        "sensor": "rango_rear_barghest_normal",
+        "lwis_node": "/dev/lwis-sensor-barghest",
+        "description": "Rear Wide",
+    },
+    {
+        "role": "ultrawide",
+        "facing": "back",
+        "sensor": "rango_rear_imentet_wide",
+        "lwis_node": "/dev/lwis-sensor-imentet",
+        "description": "Rear Ultrawide",
+    },
+    {
+        "role": "telephoto",
+        "facing": "back",
+        "sensor": "rango_rear_dokkaebi_tele",
+        "lwis_node": "/dev/lwis-sensor-dokkaebi-tele",
+        "description": "Rear 5x Telephoto",
+    },
+    {
+        "role": "front_outer",
+        "facing": "front_outer",
+        "sensor": "rango_frontouter_svarog_normal",
+        "lwis_node": "/dev/lwis-sensor-svarog-outer",
+        "description": "Outer Cover Front",
+    },
+    {
+        "role": "front_inner",
+        "facing": "front_inner",
+        "sensor": "rango_frontinner_svarog_normal",
+        "lwis_node": "/dev/lwis-sensor-svarog",
+        "description": "Inner Unfolded Front",
+    },
+)
+RANGO_LWIS_SENSOR_BY_NAME: dict[str, dict[str, str]] = {
+    pathlib.Path(entry["lwis_node"]).name: entry for entry in RANGO_CAMERA_SENSORS
+}
 
 APEX_MOUNTPOINT_IN_NS = pathlib.Path("/apex/com.google.pixel.camera.hal")
 SYSLIB_MOUNTPOINT_IN_NS = pathlib.Path("/system/lib64")
@@ -466,14 +517,81 @@ def parse_build_prop(path: pathlib.Path = DEFAULT_VENDOR_BUILD_PROP) -> dict[str
     return props
 
 
+def parse_device_conf(path: pathlib.Path = DEFAULT_DEVICE_CONF) -> dict[str, str]:
+    """Parse KEY=VALUE pairs from /etc/headless-phone/device.conf."""
+    info: dict[str, str] = {}
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        text = ""
+    if text:
+        for raw in text.splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            info[k.strip()] = v.strip().strip('"').strip("'")
+    if "DEVICE_CODENAME" not in info and "DEVICE" not in info:
+        try:
+            dev_name = (path.parent / "device").read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            dev_name = ""
+        if dev_name:
+            info["DEVICE_CODENAME"] = dev_name
+    return info
+
+
+def _is_tensor_g5_rango(
+    dc: dict[str, str],
+    bc: dict[str, str],
+    vp: dict[str, str],
+) -> bool:
+    """Return True when device metadata identifies Pixel 10 Pro Fold (`rango` / Tensor G5 `lga`)."""
+    vp_plat = vp.get("ro.board.platform", "").strip().lower()
+    vp_dev = vp.get("ro.product.vendor.device", "").strip().lower()
+    if vp_plat or vp_dev:
+        return vp_plat in ("laguna", "lga") or vp_dev == "rango"
+    dc_soc = dc.get("DEVICE_SOC", "").strip().lower()
+    dc_dev = (dc.get("DEVICE_CODENAME") or dc.get("DEVICE") or "").strip().lower()
+    if dc_soc or dc_dev:
+        return dc_soc in ("lga", "laguna") or dc_dev == "rango"
+    bc_plat = bc.get("androidboot.hardware.platform", "").strip().lower()
+    bc_hw = bc.get("androidboot.hardware", "").strip().lower()
+    return bc_plat in ("laguna", "lga") or bc_hw == "rango"
+
+
 def build_worker_prop_env(
     *,
     bootconfig_path: pathlib.Path = DEFAULT_BOOTCONFIG,
     vendor_prop_path: pathlib.Path = DEFAULT_VENDOR_BUILD_PROP,
+    device_conf_path: pathlib.Path = DEFAULT_DEVICE_CONF,
 ) -> dict[str, str]:
-    """Build HEADLESS_CAMERA_* property overrides from live device metadata."""
+    """Build HEADLESS_CAMERA_* property overrides from live device metadata.
+
+    Avoids GS101 (`gs101`/`raven`/`mali`) fallbacks when `/etc/headless-phone/device.conf`,
+    `/vendor/build.prop`, or `/proc/bootconfig` identifies Pixel 10 Pro Fold (`rango` / `lga`),
+    falling back to `laguna`/`rango`/`powervr` instead.
+    """
     bc = parse_bootconfig(bootconfig_path)
     vp = parse_build_prop(vendor_prop_path)
+    dc = parse_device_conf(device_conf_path)
+
+    if _is_tensor_g5_rango(dc, bc, vp):
+        dc_device = dc.get("DEVICE_CODENAME") or dc.get("DEVICE") or ""
+        mapping = {
+            "HEADLESS_CAMERA_PLATFORM": vp.get("ro.board.platform") or bc.get("androidboot.hardware.platform") or "laguna",
+            "HEADLESS_CAMERA_DEVICE": vp.get("ro.product.vendor.device") or dc_device or bc.get("androidboot.hardware") or "rango",
+            "HEADLESS_CAMERA_MODEL": vp.get("ro.product.vendor.model") or dc.get("DEVICE_NAME") or "Pixel 10 Pro Fold",
+            "HEADLESS_CAMERA_SOC_REV": bc.get("androidboot.hw.soc.rev", ""),
+            "HEADLESS_CAMERA_REVISION": bc.get("androidboot.revision", "MP1.0"),
+            "HEADLESS_CAMERA_SKU": bc.get("androidboot.hardware.sku", ""),
+            "HEADLESS_CAMERA_SDK": vp.get("ro.vendor.build.version.sdk", "36"),
+            "HEADLESS_CAMERA_FIRST_API": vp.get("ro.product.first_api_level", "36"),
+            "HEADLESS_CAMERA_BOARD_API": vp.get("ro.board.api_level", "202504"),
+            "HEADLESS_CAMERA_EGL": vp.get("ro.hardware.egl", "powervr"),
+            "HEADLESS_CAMERA_VULKAN": vp.get("ro.hardware.vulkan", "powervr"),
+        }
+        return {k: v for k, v in mapping.items() if v}
 
     mapping = {
         "HEADLESS_CAMERA_PLATFORM": vp.get("ro.board.platform", "gs101"),
@@ -1424,12 +1542,47 @@ def _verify_runtime_and_assets(
 # ---------------------------------------------------------------------------
 
 
+def discover_lwis_sensor_nodes(dev_dir: pathlib.Path = pathlib.Path("/dev")) -> list[str]:
+    """Return sorted `/dev/lwis-sensor-*` paths discovered under `dev_dir`."""
+    if not dev_dir.exists():
+        return []
+    return sorted(
+        (str(p) for p in dev_dir.glob("lwis-sensor-*") if not p.is_dir()),
+        key=lambda s: pathlib.Path(s).name,
+    )
+
+
+def describe_lwis_sensors(sensor_nodes: Sequence[str | pathlib.Path]) -> list[dict[str, str]]:
+    """Return structured metadata for discovered `/dev/lwis-sensor-*` nodes."""
+    out: list[dict[str, str]] = []
+    for raw in sensor_nodes:
+        p = pathlib.Path(raw)
+        name = p.name
+        info: dict[str, str] = {"node": str(p), "name": name}
+        known = RANGO_LWIS_SENSOR_BY_NAME.get(name)
+        if known is not None:
+            info["role"] = known["role"]
+            info["facing"] = known["facing"]
+            info["sensor"] = known["sensor"]
+            info["description"] = known["description"]
+        out.append(info)
+    return out
+
+
 def collect_status(
     runtime_dir: pathlib.Path = DEFAULT_RUNTIME_DIR,
     lib_dir: pathlib.Path = DEFAULT_LIB_DIR,
     vendor_apex: pathlib.Path = DEFAULT_VENDOR_APEX,
+    *,
+    dev_dir: pathlib.Path = pathlib.Path("/dev"),
+    mapper_pixel: pathlib.Path = DEFAULT_MAPPER_PIXEL,
+    device_conf_path: pathlib.Path = DEFAULT_DEVICE_CONF,
+    bootconfig_path: pathlib.Path = DEFAULT_BOOTCONFIG,
+    vendor_prop_path: pathlib.Path = DEFAULT_VENDOR_BUILD_PROP,
 ) -> dict[str, Any]:
-    lwis_devs = sorted(p.name for p in pathlib.Path("/dev").glob("lwis-*")) if pathlib.Path("/dev").exists() else []
+    lwis_devs = sorted(p.name for p in dev_dir.glob("lwis-*")) if dev_dir.exists() else []
+    lwis_sensor_nodes = discover_lwis_sensor_nodes(dev_dir)
+    apex_present = vendor_apex.is_file()
     try:
         apex_mounted = (runtime_dir / "apex").exists() and is_mountpoint_active(runtime_dir / "apex")
     except OSError:
@@ -1440,12 +1593,21 @@ def collect_status(
         "apex_mounted": apex_mounted,
         "binder_ready": is_binder_ready(),
         "vendor_apex": str(vendor_apex),
-        "vendor_apex_present": vendor_apex.is_file(),
+        "vendor_apex_present": apex_present,
+        "camera_apex_present": apex_present,
+        "mapper_pixel": str(mapper_pixel),
+        "mapper_pixel_present": mapper_pixel.is_file(),
         "lwis_device_count": len(lwis_devs),
+        "lwis_sensor_nodes": lwis_sensor_nodes,
+        "lwis_sensors": describe_lwis_sensors(lwis_sensor_nodes),
         "worker_binary_present": (lib_dir / "headless-camera-worker").is_file(),
         "usf_shim_present": (lib_dir / "shim" / "usf_spectral_api.so").is_file(),
         "catpipe_shim_present": (lib_dir / "shim" / "libheadless_catpipe_shim.so").is_file(),
-        "properties": build_worker_prop_env(),
+        "properties": build_worker_prop_env(
+            bootconfig_path=bootconfig_path,
+            vendor_prop_path=vendor_prop_path,
+            device_conf_path=device_conf_path,
+        ),
     }
 
 
@@ -1890,7 +2052,7 @@ def cmd_snapshot(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="camera-ctl",
-        description="Pixel 6 / 6 Pro (GS101) bare-metal internal camera capture CLI.",
+        description="Pixel (GS101 & Tensor G5 rango) bare-metal internal camera capture CLI.",
     )
     p.add_argument(
         "--runtime-dir",

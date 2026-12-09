@@ -1,6 +1,6 @@
 # headless-phone: Architecture
 
-Status: rev 3, 2026-12-03 (updated with live hardware verification on Pixel 6 Pro `raven`). Research-backed and hardware-verified against GrapheneOS 6.1 (`17-qpr2`) and standard USB-C Ethernet adapters/PD docks; see [plan.md](plan.md) for per-milestone verification results.
+Status: rev 4, 2026-12-08 (updated with live hardware verification on Pixel 6 Pro `raven` / Linux 6.1 and Pixel 10 Pro Fold `rango` / Tensor G5 `lga` / Linux 6.18.66 LTS). Research-backed and hardware-verified against GrapheneOS 6.1 (`17-qpr2`), GrapheneOS 6.18 (`17-qpr2-muzel`), and standard USB-C Ethernet adapters/PD docks; see [plan.md](plan.md) for per-milestone verification results.
 
 ## Goal
 
@@ -23,10 +23,10 @@ The codebase is split into a **device-agnostic Debian rootfs + provisioning laye
 | Device Family | Kernel Backend | Example Codenames | Notes |
 |---|---|---|---|
 | **Pixels 6–9 & 10a** | `grapheneos-6.1` (`kernel_pixel_6.1`, Kleaf) | `raven` *(first target)*, `oriole`, `bluejay`, `pantah`, `lynx`, `tangorpro`, `felix`, `shusky`, `akita`, `caimito`, `comet`, `tegu`, `stallion` | All 16+ devices share **one** `kernel_common-6.1` tree + **one** `headless.fragment`; adding a device is mainly its `devices/<codename>/device.env` (boot header version, `init_boot` vs `boot`, cmdline, module list) + Kleaf target name. |
-| **Pixel 10 series** | `grapheneos-6.18` (`kernel_pixel` `17-qpr2-muzel`, Kleaf) | `rango`, `mustang`, `blazer`, `frankel` | Same Kleaf + `headless.fragment` pattern on 6.18; uses `init_boot` for generic ramdisk. |
+| **Pixel 10 series** | `grapheneos-6.18` (`kernel_pixel` `17-qpr2-muzel`, Linux `6.18.66 LTS`, Kleaf) | `rango` *(verified live, experimental)*; planned: `mustang`, `blazer`, `frankel` | 5-partition Android Header v4 (`boot`, `init_boot`, `vendor_boot`, `vendor_kernel_boot`, `dtbo`), `CONFIG_RANDSTRUCT_FULL=y`, hardware MTE (`bootloader.pixel.MTE_FORCE_ON`), `CONFIG_DEBUG_INFO_BTF=n` (~34 MiB `Image` under ABL's 40 MiB limit), and 6 kernel patches under `kernel/patches/grapheneos-6.18/`. |
 | **Mainline-supported phones** | `mainline` (upstream Linux / postmarketOS-style) | Pixel 4 (`flame` / `sm8150`), future mainline `raven` | Standard `make Image.gz dtbs modules` backend feeding the exact same Debian rootfs, initramfs, and flasher. |
 
-> **Boot-partition difference to handle cleanly in `device.env`:** Pixel 6 (`raven`/`oriole`/`bluejay`) puts the generic ramdisk in `boot` (Header v4, no `init_boot`). Pixel 7 and newer introduce a separate `init_boot` partition for the generic ramdisk while `boot` holds only the kernel image. Keeping this declarative in `devices/<codename>/device.env` lets `initramfs/build.sh` and `tools/flash.py` support all GrapheneOS Pixels without special-casing scripts.
+> **Boot-partition difference handled declaratively in `device.env`:** Pixel 6 (`raven`/`oriole`/`bluejay`) uses a 3-partition Header v4 layout (`boot` + `vendor_boot` + `dtbo`, no `init_boot`). Pixel 10 Pro Fold (`rango`) uses a **5-partition Android Header v4 layout**: `boot.img` (kernel only, `Image.lz4`), `init_boot.img` (generic BusyBox + `/init` ramdisk), `vendor_boot.img` (vendor cmdline + bootconfig), `vendor_kernel_boot.img` (DTBs `lga-a0.dtb` + `lga-b0.dtb` + 130 Stage-1 early-boot modules), and `dtbo.img` (`lga-rango-*.dtbo`). Keeping this declarative in `devices/<codename>/device.env` lets `initramfs/build.sh`, `tools/flash.py`, `os-upgrade`, and the WebUSB installer support all GrapheneOS Pixels without special-casing scripts.
 
 ---
 
@@ -222,6 +222,29 @@ All Pixel 6 Pro (`raven`) hardware subsystems are accessible directly on vanilla
 
 ---
 
+### 8. Tensor G5 Architecture & Live Findings (`rango` / Pixel 10 Pro Fold)
+
+Verified live on Pixel 10 Pro Fold (`rango`, `MP1.0`, `deepspace-17.4-16433848`, 16 GiB Micron LPDDR5, 512 GiB Micron UFS 4.0 ZUFS) running Debian 13 (`trixie`) arm64 + GrapheneOS `kernel_pixel` `17-qpr2-muzel` (**Linux `6.18.66 LTS`**):
+
+- **Kernel & ABL constraints (`devices/rango/kernel.fragment`, `kernel/patches/grapheneos-6.18/`):**
+  - Preserves hardware MTE (`bootloader.pixel.MTE_FORCE_ON`, `CONFIG_SLAB_CANARY=n`) and `CONFIG_RANDSTRUCT_FULL=y` (with `0006-kbuild-sync-randstruct-hash-with-localversion.patch` keeping the randstruct seed synchronized with localversion).
+  - Disables `CONFIG_DEBUG_INFO_BTF` / `CONFIG_DEBUG_INFO_BTF_MODULES` so the uncompressed kernel `Image` is ~34 MiB, safely under `deepspace` ABL's 40 MiB limit.
+  - 6 clean backend-scoped patches in `kernel/patches/grapheneos-6.18/` (standard Linux INET sockets, `bcmdhd` netdev type-confusion guard, `devtmpfs` for Debian, `ipc_ns` export for Rust Binder, `ufs-google` power-domain null check, and Kbuild randstruct hash sync).
+- **5-Partition Header v4 & ZUFS Storage Layout:**
+  - `boot.img` (`Image.lz4`), `init_boot.img` (BusyBox + `/init`), `vendor_boot.img` (vendor cmdline + bootconfig), `vendor_kernel_boot.img` (`lga-a0.dtb` + `lga-b0.dtb` + 130 Stage-1 early-boot modules), `dtbo.img` (`lga-rango-*.dtbo`), plus `vbmeta` (empty AVB0 disabled flags) and `userdata`.
+  - The 512 GiB Micron UFS 4.0 ZUFS device exposes a **31.3 GiB conventional non-zoned `userdata` partition** (expanded online by `firstboot-setup` `resize2fs` to 31 GiB ext4 for Debian 13) alongside a separate **427.5 GiB `host-managed` ZUFS block device (`/dev/sde`)**.
+- **Zero-Blob Deferred `/vendor` Binding & Dual-OLED / Hinge Handling:**
+  - All Tensor G5 firmware (`usb_phy_fw_2.27.0.bin`, `fw_bcmdhd.bin_4390_b1`, `edgetpu-buenos.fw`, `gxp-ganymede.fw`, `aoc.bin`, `rgx.fw.signed.*`, `u100FwUpdate.bin`, `kepler.bin`, `BCM.hcd`) remains read-only on `super/vendor_{a,b}` via `mount-vendor.service` (`dm-linear`). Deferring `google-usb-phy` + `dwc3-google` (`c400000.dwc3`, paired with `max77759tcpc-spmi`) until after `/vendor` mounts gives a working USB-C CDC ACM console without packing `usb_phy_fw_2.27.0.bin` into ramdisks.
+  - `display-off@card1` disables both OLED panels via DRM KMS (`panel-gs-rgea` 2152×2076 inner + `panel-gs-rgeb` 1080×2364 outer -> `powered off 2 display connector(s)`).
+  - Dual `google_wdt` watchdogs (`/dev/watchdog0`, `/dev/watchdog1`), dual-battery `brownout-guard` (`battery` + `dualbatt` + `maxfg_base` + `maxfg_secondary`), `charge-limit` (`55–70%`), 32-rail `cpm:ODPM` `power-metrics`, and `hall_sensor` (`/dev/input/event1` `SW_LID`) paired with `/etc/headless-phone/logind/90-headless-phone.conf` (`HandleLidSwitch=ignore`, symlinked into `/run/systemd/logind.conf.d/90-headless-phone.conf` at early boot via `/etc/tmpfiles.d/90-headless-logind.conf` for 1-step OTA allowlist compatibility) keep the folded server online 24/7.
+- **Verified Subsystems & Explicit Caveats:**
+  - Live-verified: `dockerd` 29.10.1 (`overlayfs`, cgroup v2), `/dev/kvm`, `/dev/hwrng`, Wi-Fi 7 (`bcmdhd4390`, 2.4/5 GHz scan), Bluetooth UART (`3a322000.uart` `/dev/ttyS2`, `goog-dw-apb-uart` + `nitrous` + `BCM.hcd`/`BTFW_B.hcd`), NFC (`st21nfc`), UWB (`u100` FiRa UCI `/dev/uci` + 5 regional cal JSONs), GNSS (`gnssif` + `gnss_spi`, `/dev/gnss_ipc`, 155-key `gps.cfg`), Edge TPU (`buenos` `/dev/buenos`, prod fw `1.1 vii=3 kci=3 cl=925724637`), GXP Aurora DSP (`gxp_ganymede` `/dev/gxp`), Chips&Media WAVE VPU (`vpu.ko` + `samsung_dma_heap`, `/dev/vpu`, 588 KB Trusty-protected fw), 29 `/dev/lwis-*` Dublin ISP camera nodes (5 sensors: `barghest`, `imentet`, `dokkaebi-tele`, `svarog-outer`, `svarog`), LM3644TT torch (`/dev/lwis-flash-lm3644`), LWIS ToF (`/dev/lwis-tof-tarasque`), `cs40l26_input` `EV_FF` haptics (`/dev/input/event2`), CPS4041 `google_wlc` Qi2 RX (RTX not supported in hardware), and `gpio_keys`.
+  - **Vendor firmware ABI matching:** PowerVR DXT GPU (`pvrsrvkm` `34f00000.gpu0` + `gpu_pf_state`, RGX ABI 41) and AoC DSP (`aoc_core` -> 38 AoC USF sensors + `aoc_alsa_dev` dual CS35L43 stereo amps/mics) require the phone's stock `super/vendor` to match the **`17-qpr2-muzel` Dec 2026** release (older Oct 2026 `CP3A.261005.005` vendor firmware produces clean, non-fatal `PVRSRV_ERROR_FW_IMAGE_MISMATCH` / AoC signature mismatch logs).
+  - **A/B boot control:** `BOOTCTRL_BACKEND="none"` remains intentionally safe-default on `rango` (8 KiB `devinfo` v3.19) until `deepspace` `ab_slot_data` bit layout and anti-rollback write behavior are verified.
+  - **VPU / Bionic HALs:** Tensor G5 WAVE VPU uses a custom `/dev/vpu` ioctl driver (not Exynos V4L2 M2M); Bionic camera/sensors/TPU inference workers have full GS101 parity and Tensor G5 device discovery/ABI staging, with full Dublin camera & Buenos compiler runtime verification tracked as ongoing work.
+
+---
+
 ## Open Technical Questions (To Validate on Hardware)
 
 1. **Bootloader unlockability of remaining broken-screen Pixels:** Units 1 & 2 (`raven`) are unlocked and running Debian 13 (slot `_b` and slot `_a` respectively); Unit 3 remains to be triaged for the mainline Linux watch.
@@ -229,3 +252,4 @@ All Pixel 6 Pro (`raven`) hardware subsystems are accessible directly on vanilla
 3. ~~**A/B slot-success marking from Debian:**~~ **Resolved on `raven`** — Tensor Pixels store A/B state in `PARTNAME=devinfo` (`/dev/sdd1`, `DEVI` v3.15), verified across 6 consecutive cold boots with `BOOTCTRL_BACKEND="devinfo"` gated by `BOOTCTRL_ALLOW_BOOTLOADERS="slider-17.0-15681480"`.
 4. ~~**BCM4389 Wi-Fi on plain Linux:**~~ **Resolved on `raven`** — `bcmdhd4389` loads cleanly once `/vendor` is mounted read-only; dual-band 2.4/5 GHz WPA2-PSK association, DHCP, mDNS, and SSH work through standard `Netplan` + `wpa_supplicant` + `systemd-networkd` with zero Android HALs.
 5. **USB-C host Ethernet + Qi charging power budget:** Measure net battery charge rate on hardware with Qi (`p9221.ko`) charging while `dwc3-exynos-usb` sources VBUS in USB Host mode to a bus-powered USB-C Ethernet adapter under sustained CPU/network load (idle OLED-off draw already measured at `0.22–0.27 W`).
+6. **Tensor G5 (`rango`) remaining bring-up gates:** (a) Verify `deepspace` 8 KiB `devinfo` v3.19 `ab_slot_data` bit layout and anti-rollback behavior before enabling `BOOTCTRL_BACKEND="devinfo"`; (b) verify PowerVR DXT GPU (`pvrsrvkm` RGX ABI 41) and AoC DSP (`aoc_core` audio + 38 USF sensors) against matching `17-qpr2-muzel` Dec 2026 stock `super/vendor` firmware; (c) complete Dublin camera HAL & Buenos TPU compiler runtime verification on `rango`.

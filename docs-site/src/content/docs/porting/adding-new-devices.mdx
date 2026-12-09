@@ -179,13 +179,13 @@ Every profile is a bash-sourceable `KEY="VALUE"` file validated in CI (`source k
 
 | Layout | Devices | Partitions Built |
 |---|---|---|
-| **Header v4 Classic** | Pixel 6 (`raven`, `oriole`, `bluejay`), Sony Xperia 1 IV (`pdx223`) | `boot.img` (kernel + generic ramdisk), `vendor_boot.img` (`platform` + optional `dlkm` + DTB + bootconfig), `dtbo.img` *(optional `AVB_HASH_FOOTER=1` & `VENDOR_BOOT_SINGLE_PLATFORM_RAMDISK=1`)* |
-| **Header v4 Split `init_boot`** | Pixel 7–10 (`pantah`, `shusky`, `caimito`, `rango`, …) | `boot.img` (kernel only), `init_boot.img` (generic ramdisk), `vendor_kernel_boot.img` (`dlkm` + DTB + bootconfig), optional `vendor_boot.img`, `dtbo.img` |
+| **Header v4 Classic (3-part)** | Pixel 6 (`raven`, `oriole`, `bluejay`), Sony Xperia 1 IV (`pdx223`) | `boot.img` (kernel + generic ramdisk), `vendor_boot.img` (`platform` + optional `dlkm` + DTB + bootconfig), `dtbo.img` *(optional `AVB_HASH_FOOTER=1` & `VENDOR_BOOT_SINGLE_PLATFORM_RAMDISK=1`)* |
+| **Header v4 Split `init_boot` (5-part)** | Pixel 10 Pro Fold (`rango`, **verified live**), Pixel 7–10 (`pantah`, `shusky`, `caimito`, …) | `boot.img` (kernel only, `Image.lz4`), `init_boot.img` (generic BusyBox + `/init` ramdisk), `vendor_boot.img` (vendor cmdline + bootconfig), `vendor_kernel_boot.img` (DTBs `lga-{a0,b0}.dtb` + 130 Stage-1 modules on `rango`), `dtbo.img` |
 | **Header v3** | Android 11–12 GKI devices | `boot.img`, `vendor_boot.img` (single vendor ramdisk), `dtbo.img` |
 | **Header v2 Legacy / Mainline** | Pixel 4 (`flame`), older mainline phones | Monolithic `boot.img` (merged ramdisk + `--dtb`), optional `dtbo.img` |
 
 <Aside type="tip" title="Device-specific kernel config fragments">
-  All devices share `kernel/headless.fragment` (systemd, Docker, cgroups v2, `nftables`, USB-C gadget/Ethernet). If your target device needs additional Kconfig symbols (or wants to trim unrelated arm64 SoC families and compile Stage 1 drivers built-in `=y`, as in `devices/pdx223/kernel.fragment`), place them in `devices/<codename>/kernel.fragment` — both Kleaf (`grapheneos-6.1` / `6.18`) and `mainline` (`kernel/merge_fragment.py`) merge it automatically.
+  All devices share `kernel/headless.fragment` (systemd, Docker, cgroups v2, `nftables`, USB-C gadget/Ethernet). If your target device needs additional Kconfig symbols or overrides — for example `devices/rango/kernel.fragment` (which keeps `# CONFIG_SLAB_CANARY is not set` for hardware MTE and `# CONFIG_DEBUG_INFO_BTF is not set` so the uncompressed `Image` ~34 MiB stays well under `deepspace` ABL's 40 MiB limit) or `devices/pdx223/kernel.fragment` (which trims unrelated arm64 SoC families and compiles Stage 1 drivers built-in `=y`) — place them in `devices/<codename>/kernel.fragment`; both Kleaf (`grapheneos-6.1` / `6.18`) and `mainline` (`kernel/merge_fragment.py`) merge it automatically.
 </Aside>
 
 ## Mainline Linux & Qualcomm Porting Features
@@ -243,14 +243,27 @@ GrapheneOS Kleaf trees (`grapheneos-6.1` / `grapheneos-6.18`) split kernel code 
 
 ### Shipped Kernel Patches (`GPL-2.0-only`)
 
+#### `grapheneos-6.1` (`kernel/patches/*.patch`)
+
 | Patch | Routed Repo | Purpose |
 |---|---|---|
 | `0001-allow-standard-linux-inet-sockets.patch` | `common/ack` (ACK) | Replaces Android's `CONFIG_ANDROID_PARANOID_NETWORK` `AID_INET` GID 3003 check in `af_inet.c` / `af_inet6.c` so non-root Linux daemons (`avahi-daemon`, `_apt`) and Docker containers can open standard IPv4/IPv6 sockets. |
 | `0002-bcmdhd-fix-non-dhd-netdev-type-confusion.patch` | `kernel_pixel_6.1` (super-repo) | Guards `dhd_ioctl_entry_local()` and `wl_cfg80211_dump_station()` across `bcm4383`/`4389`/`4390`/`4398` so `systemd-networkd`/`iw` querying hidden `aware_nmi0`/`p2p0` netdevs never triggers a kernel Oops. |
 
+#### `grapheneos-6.18` (`kernel/patches/grapheneos-6.18/*.patch` — Tensor G5 `rango`, Linux `6.18.66 LTS`)
+
+| Patch | Purpose |
+|---|---|
+| `0001-allow-standard-linux-inet-sockets.patch` | Standard Linux IPv4/IPv6 socket access without Android `AID_INET` GID 3003 gate. |
+| `0002-bcmdhd-fix-non-dhd-netdev-type-confusion.patch` | Guards `bcmdhd` ioctl/cfg80211 callbacks on non-DHD netdevs (`aware_nmi0`/`p2p0`). |
+| `0003-lga-enable-devtmpfs-for-debian.patch` | Enables `DEVTMPFS` for standard Debian `systemd` / initramfs boot on Tensor G5 (`lga`). |
+| `0004-ipc-export-ipc-ns-for-rust-binder.patch` | Exports `init_ipc_ns` / `put_ipc_ns` symbols required when `CONFIG_SYSVIPC=y` / `CONFIG_IPC_NS=y` is built alongside modular Rust Binder. |
+| `0005-ufs-google-null-check-power-domains.patch` | Adds null-check guard in `ufs-google` power-domain teardown during probe-defer/suspend paths. |
+| `0006-kbuild-sync-randstruct-hash-with-localversion.patch` | Keeps `CONFIG_RANDSTRUCT_FULL=y` seed synchronized with kernel localversion across Kleaf/out-of-tree module builds. |
+
 ## Feature Parity Checklist for New Devices
 
-Every new device port should stay as close to feature parity with Pixel 6 Pro (`raven`) and Sony Xperia 1 IV (`pdx223`) as the hardware and kernel allow. Work through the full 7-stage checklist in [`docs/device-parity-checklist.md`](https://github.com/dbech/headless-phone/blob/master/docs/device-parity-checklist.md) (and contributor invariants in [`AGENTS.md`](https://github.com/dbech/headless-phone/blob/master/AGENTS.md)) before marking a device verified:
+Every new device port should stay as close to feature parity with Pixel 6 Pro (`raven`), Pixel 10 Pro Fold (`rango`), and Sony Xperia 1 IV (`pdx223`) as the hardware and kernel allow. Work through the full 7-stage checklist in [`docs/device-parity-checklist.md`](https://github.com/dbech/headless-phone/blob/master/docs/device-parity-checklist.md) (and contributor invariants in [`AGENTS.md`](https://github.com/dbech/headless-phone/blob/master/AGENTS.md)) before marking a device verified:
 
 1. **Unified Hardware CLIs (`/usr/local/bin/*`):** Extend existing CLIs (`hw-status`, `flashlight`, `hw-buttons`, `audio-ctl`, `bt-ctl`, `nfc-ctl`, `wireless-power`, `power-metrics`) with standard Linux kernel backends (LED sysfs, multi-device evdev, ALSA/AudioReach, kernel BT MGMT, `NETLINK_GENERIC` NFC, `power_supply`, thermal zones) instead of leaving users on raw `sysfs` or one-off scripts.
 2. **System Daemons & Permissions:** Verify `os-upgrade` (`/etc/headless-kver` for 0-module kernels + `-ENODATA` resilience), `brownout-guard` (USB-PD/wireless supply detection), `charge-limit` (no boot stall when charge cap isn't exposed), `display-off` (render-only DRM), `usb-role` (`typec`/`udc`/`usb_role` udev triggers), `DISABLE_SERVICES` for opt-in daemons like `rmtfs.service`, `render`/`kvm`/`audio`/`video` user groups, and `packages/btop/`.

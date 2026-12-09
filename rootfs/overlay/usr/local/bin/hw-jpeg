@@ -1,13 +1,21 @@
 #!/usr/bin/env python3
-"""Hardware JPEG encoder and decoder CLI for Samsung Exynos SMFC (/dev/video12).
+"""Hardware JPEG encoder and decoder CLI for Linux V4L2 M2M JPEG codecs.
 
-Uses the Linux V4L2 M2M multi-planar API with V4L2_MEMORY_USERPTR buffers on
-`/dev/video12` (`exynos-jpeg`, `1c700000.smfc` on Pixel 6 / 6 Pro Tensor GS101).
+Primary target: Samsung Exynos SMFC (`/dev/video12`, `exynos-jpeg`,
+`1c700000.smfc` on Pixel 6 / 6 Pro Tensor GS101), with dynamic V4L2 M2M JPEG
+discovery across `/sys/class/video4linux/video*` (skipping `-secure` nodes).
 USERPTR is used for both encode and decode because `smfc_parse_jpeg_header()`
 reads the JPEG header from userspace memory on decompression and supports
 arbitrary image sizes without MMAP's 4096-byte default compressed buffer cap.
 
+On Tensor G5 (Pixel 10 Pro Fold / `rango`), detects custom ioctl char drivers
+including Chips&Media JPU (`jpu.ko`, `/sys/class/jpu_codec`, `/dev/jpu*`,
+`/vendor/lib64/libhwjpeg.so`), Chips&Media WAVE VPU (`/sys/class/vpu_codec`),
+and Google BigOcean AV1 (`/sys/class/video_codec`) for `info` and clear
+diagnostics when no V4L2 M2M JPEG node exists.
+
 Subcommands:
+  - info:      inspect discovered V4L2 M2M JPEG and Tensor G5 JPU/VPU backends
   - encode:    raw NV12/RGB24/BGR24/YUYV or PPM -> JFIF JPEG
   - decode:    baseline JFIF JPEG -> raw NV12/RGB24/BGR24/YUYV or PPM
   - benchmark: in-memory hardware encode + decode round-trip latency test
@@ -21,10 +29,12 @@ import errno
 import json
 import os
 import pathlib
+import re
 import select
 import struct
 import sys
 import time
+from typing import Any
 
 
 try:
@@ -38,6 +48,8 @@ PAGE_SIZE = 4096
 VIDEO_MAX_PLANES = 8
 MIN_DIM = 16
 MAX_DIM = 16384
+
+_VIDEO_NUM_RE = re.compile(r"^video(\d+)$")
 
 
 def fourcc(code: str) -> int:
@@ -54,8 +66,13 @@ PIX_FORMATS: dict[str, tuple[int, str]] = {
     "yuyv": (fourcc("YUYV"), "2 bytes/px packed YUYV 4:2:2"),
 }
 PIX_FMT_JPEG = fourcc("JPEG")
+_COMPRESSED_VIDEO_FOURCCS = frozenset(
+    {fourcc("H264"), fourcc("HEVC"), fourcc("VP80"), fourcc("VP90"), fourcc("AV01")}
+)
+_RAW_YUV_FOURCCS = frozenset({fourcc("NV12"), fourcc("NM12"), fourcc("NN12"), fourcc("YU12")})
 
 VIDIOC_QUERYCAP = 0x80685600
+VIDIOC_ENUM_FMT = 0xC0405602
 VIDIOC_S_FMT = 0xC0D05605
 VIDIOC_REQBUFS = 0xC0145608
 VIDIOC_QBUF = 0xC058560F
@@ -64,6 +81,10 @@ VIDIOC_STREAMON = 0x40045612
 VIDIOC_STREAMOFF = 0x40045613
 VIDIOC_S_CTRL = 0xC008561C
 
+V4L2_CAP_VIDEO_M2M_MPLANE = 0x00004000
+V4L2_CAP_VIDEO_M2M = 0x00008000
+V4L2_CAP_DEVICE_CAPS = 0x80000000
+
 V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE = 9
 V4L2_BUF_FLAG_ERROR = 0x00000040
 DEFAULT_M2M_TIMEOUT_S = 5.0
@@ -71,6 +92,7 @@ V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE = 10
 V4L2_MEMORY_USERPTR = 2
 V4L2_CID_JPEG_COMPRESSION_QUALITY = 0x009D0903
 O_CLOEXEC = getattr(os, "O_CLOEXEC", 0x80000)
+O_NONBLOCK = getattr(os, "O_NONBLOCK", 0x800)
 
 
 class V4L2Capability(ctypes.Structure):
@@ -81,6 +103,18 @@ class V4L2Capability(ctypes.Structure):
         ("version", ctypes.c_uint32),
         ("capabilities", ctypes.c_uint32),
         ("device_caps", ctypes.c_uint32),
+        ("reserved", ctypes.c_uint32 * 3),
+    ]
+
+
+class V4L2FmtDesc(ctypes.Structure):
+    _fields_ = [
+        ("index", ctypes.c_uint32),
+        ("type", ctypes.c_uint32),
+        ("flags", ctypes.c_uint32),
+        ("description", ctypes.c_uint8 * 32),
+        ("pixelformat", ctypes.c_uint32),
+        ("mbus_code", ctypes.c_uint32),
         ("reserved", ctypes.c_uint32 * 3),
     ]
 
@@ -205,6 +239,276 @@ class V4L2Control(ctypes.Structure):
 
 def align_up(value: int, alignment: int) -> int:
     return ((value + alignment - 1) // alignment) * alignment
+
+
+def _read_loaded_modules(proc_modules: pathlib.Path) -> set[str]:
+    mods: set[str] = set()
+    if proc_modules.is_file():
+        for ln in proc_modules.read_text(encoding="utf-8", errors="replace").splitlines():
+            m = ln.split(" ", 1)[0].strip()
+            if m:
+                mods.add(m)
+    return mods
+
+
+def _discover_class_devices(
+    class_dir: pathlib.Path,
+    dev_dir: pathlib.Path,
+    dev_globs: tuple[str, ...],
+) -> tuple[list[str], list[str]]:
+    entries: list[str] = []
+    devs: set[str] = set()
+    if class_dir.is_dir():
+        for entry in sorted(class_dir.iterdir(), key=lambda p: p.name):
+            entries.append(entry.name)
+            uevent = entry / "uevent"
+            devname: str | None = None
+            if uevent.is_file():
+                for ln in uevent.read_text(encoding="utf-8", errors="replace").splitlines():
+                    if ln.startswith("DEVNAME="):
+                        devname = ln.split("=", 1)[1].strip()
+                        break
+            if devname:
+                cand = dev_dir / devname
+                if cand.exists():
+                    devs.add(str(cand))
+            direct = dev_dir / entry.name
+            if direct.exists():
+                devs.add(str(direct))
+    if dev_dir.is_dir():
+        for pat in dev_globs:
+            for match in dev_dir.glob(pat):
+                devs.add(str(match))
+    return entries, sorted(devs)
+
+
+def _probe_v4l2_m2m_role(dev_path: str) -> str | None:
+    if fcntl is None:
+        return None
+    fd = -1
+    try:
+        fd = os.open(dev_path, os.O_RDWR | O_NONBLOCK | O_CLOEXEC)
+        cap = V4L2Capability()
+        fcntl.ioctl(fd, VIDIOC_QUERYCAP, cap)
+        caps = cap.device_caps if (cap.capabilities & V4L2_CAP_DEVICE_CAPS) else cap.capabilities
+        if not (caps & (V4L2_CAP_VIDEO_M2M_MPLANE | V4L2_CAP_VIDEO_M2M)):
+            return None
+
+        def _enum_fmts(buf_type: int) -> set[int]:
+            fmts: set[int] = set()
+            for idx in range(64):
+                fdsc = V4L2FmtDesc(index=idx, type=buf_type)
+                try:
+                    fcntl.ioctl(fd, VIDIOC_ENUM_FMT, fdsc)
+                except OSError:
+                    break
+                fmts.add(int(fdsc.pixelformat))
+            return fmts
+
+        out_fmts = _enum_fmts(V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE)
+        cap_fmts = _enum_fmts(V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)
+        if (PIX_FMT_JPEG in out_fmts or PIX_FMT_JPEG in cap_fmts) and not (
+            (out_fmts | cap_fmts) & _COMPRESSED_VIDEO_FOURCCS
+        ):
+            return "jpeg"
+        if (out_fmts & _COMPRESSED_VIDEO_FOURCCS) and (cap_fmts & _RAW_YUV_FOURCCS):
+            return "decoder"
+        if (cap_fmts & _COMPRESSED_VIDEO_FOURCCS) and (out_fmts & _RAW_YUV_FOURCCS):
+            return "encoder"
+        return None
+    except OSError:
+        return None
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def _classify_v4l2_sysfs_node(name: str, driver: str, dev_path: str, *, probe_ioctl: bool) -> str | None:
+    nl = name.lower()
+    dl = driver.lower()
+    if "secure" in nl:
+        return None
+    if any(tok in nl or tok in dl for tok in ("smfc", "jpeg", "mjpeg", "jpu")):
+        return "jpeg"
+    has_dec = any(tok in nl for tok in ("-dec", "_dec", "decode", "decoder"))
+    has_enc = any(tok in nl for tok in ("-enc", "_enc", "encode", "encoder"))
+    if has_dec and not has_enc:
+        return "decoder"
+    if has_enc and not has_dec:
+        return "encoder"
+    if probe_ioctl and any(tok in dl or tok in nl for tok in ("mfc", "venus", "codec", "vpu", "vicodec", "wave")):
+        return _probe_v4l2_m2m_role(dev_path)
+    return None
+
+
+def discover_video_backends(
+    *,
+    sysfs_root: pathlib.Path = pathlib.Path("/sys"),
+    dev_dir: pathlib.Path = pathlib.Path("/dev"),
+    proc_modules: pathlib.Path = pathlib.Path("/proc/modules"),
+    vendor_root: pathlib.Path = pathlib.Path("/vendor"),
+    probe_ioctl: bool = False,
+) -> dict[str, Any]:
+    """Discover Linux V4L2 M2M JPEG/video nodes and Tensor G5 JPU/VPU/BigOcean custom char drivers."""
+    v4l2_dec: list[dict[str, str]] = []
+    v4l2_enc: list[dict[str, str]] = []
+    v4l2_jpeg: list[dict[str, str]] = []
+
+    v4l2_sysfs = sysfs_root / "class" / "video4linux"
+    if v4l2_sysfs.is_dir():
+        video_entries: list[tuple[int, pathlib.Path]] = []
+        for entry in v4l2_sysfs.iterdir():
+            m = _VIDEO_NUM_RE.match(entry.name)
+            if m:
+                video_entries.append((int(m.group(1)), entry))
+        video_entries.sort(key=lambda item: item[0])
+        for _num, entry in video_entries:
+            dev_node = dev_dir / entry.name
+            if not dev_node.exists():
+                continue
+            name_file = entry / "name"
+            vname = name_file.read_text(encoding="utf-8", errors="replace").strip() if name_file.is_file() else ""
+            drv_link = entry / "device" / "driver"
+            driver = ""
+            if drv_link.exists():
+                try:
+                    driver = drv_link.resolve().name
+                except OSError:
+                    pass
+            role = _classify_v4l2_sysfs_node(vname, driver, str(dev_node), probe_ioctl=probe_ioctl)
+            rec = {"device": str(dev_node), "name": vname, "driver": driver}
+            if role == "decoder":
+                v4l2_dec.append(rec)
+            elif role == "encoder":
+                v4l2_enc.append(rec)
+            elif role == "jpeg":
+                v4l2_jpeg.append(rec)
+
+    mods = _read_loaded_modules(proc_modules)
+    vpu_entries, vpu_devs = _discover_class_devices(sysfs_root / "class" / "vpu_codec", dev_dir, ("vpu*",))
+    bigo_entries, bigo_devs = _discover_class_devices(sysfs_root / "class" / "video_codec", dev_dir, ("bigo*",))
+    jpu_entries, jpu_devs = _discover_class_devices(sysfs_root / "class" / "jpu_codec", dev_dir, ("jpu*",))
+
+    c2_lib = vendor_root / "lib64" / "libgc2_vdi_vpu.so"
+    c2_svc = vendor_root / "bin" / "hw" / "google.hardware.media.c2@3.0-service"
+    hwjpeg_lib = vendor_root / "lib64" / "libhwjpeg.so"
+
+    vpu_present = bool(vpu_entries or vpu_devs or "vpu" in mods)
+    bigo_present = bool(bigo_entries or bigo_devs or "bigo" in mods)
+    jpu_present = bool(jpu_entries or jpu_devs or "jpu" in mods)
+    tg5_present = vpu_present or bigo_present or jpu_present
+
+    has_v4l2 = bool(v4l2_dec or v4l2_enc or v4l2_jpeg)
+    if has_v4l2:
+        backend = "v4l2-m2m"
+    elif tg5_present:
+        backend = "tensor-g5-custom"
+    else:
+        backend = "none"
+
+    return {
+        "backend": backend,
+        "v4l2_m2m": {
+            "decoders": v4l2_dec,
+            "encoders": v4l2_enc,
+            "jpeg": v4l2_jpeg,
+        },
+        "tensor_g5": {
+            "present": tg5_present,
+            "vpu": {
+                "present": vpu_present,
+                "sysfs_class": str(sysfs_root / "class" / "vpu_codec"),
+                "sysfs_entries": vpu_entries,
+                "devices": vpu_devs,
+                "module_loaded": "vpu" in mods,
+                "codec2_lib": str(c2_lib),
+                "codec2_lib_present": c2_lib.is_file(),
+                "codec2_service": str(c2_svc),
+                "codec2_service_present": c2_svc.is_file(),
+            },
+            "bigocean": {
+                "present": bigo_present,
+                "sysfs_class": str(sysfs_root / "class" / "video_codec"),
+                "sysfs_entries": bigo_entries,
+                "devices": bigo_devs,
+                "module_loaded": "bigo" in mods,
+            },
+            "jpu": {
+                "present": jpu_present,
+                "sysfs_class": str(sysfs_root / "class" / "jpu_codec"),
+                "sysfs_entries": jpu_entries,
+                "devices": jpu_devs,
+                "module_loaded": "jpu" in mods,
+                "libhwjpeg": str(hwjpeg_lib),
+                "libhwjpeg_present": hwjpeg_lib.is_file(),
+            },
+        },
+    }
+
+
+def format_tensor_g5_jpeg_diagnostic(info: dict[str, Any]) -> str:
+    """Format an actionable diagnostic when Tensor G5 Chips&Media JPU is present instead of V4L2 SMFC."""
+    jpu = info["tensor_g5"]["jpu"]
+    devs = ", ".join(jpu["devices"]) or "/dev/jpu*"
+    return (
+        f"no Linux V4L2 M2M JPEG device found (such as Exynos SMFC {DEFAULT_DEVICE}). "
+        f"Detected Tensor G5 Chips&Media JPU custom ioctl driver: jpu.ko "
+        f"({jpu['sysfs_class']}, {devs}), served by vendor library {jpu['libhwjpeg']}. "
+        f"Tensor G5 (Pixel 10 Pro Fold) does not expose a V4L2 M2M JPEG interface; "
+        f"run `hw-jpeg info --json` to inspect discovered JPEG/video codec nodes."
+    )
+
+
+def discover_v4l2_jpeg(
+    *,
+    sysfs_root: pathlib.Path = pathlib.Path("/sys"),
+    dev_dir: pathlib.Path = pathlib.Path("/dev"),
+    proc_modules: pathlib.Path = pathlib.Path("/proc/modules"),
+    vendor_root: pathlib.Path = pathlib.Path("/vendor"),
+    probe_ioctl: bool = True,
+) -> str | None:
+    """Return the first discovered non-secure V4L2 M2M JPEG device path, or None."""
+    info = discover_video_backends(
+        sysfs_root=sysfs_root,
+        dev_dir=dev_dir,
+        proc_modules=proc_modules,
+        vendor_root=vendor_root,
+        probe_ioctl=probe_ioctl,
+    )
+    jpegs = info["v4l2_m2m"]["jpeg"]
+    if jpegs:
+        return str(jpegs[0]["device"])
+    return None
+
+
+def resolve_jpeg_device(
+    explicit_device: str | None = None,
+    *,
+    sysfs_root: pathlib.Path = pathlib.Path("/sys"),
+    dev_dir: pathlib.Path = pathlib.Path("/dev"),
+    proc_modules: pathlib.Path = pathlib.Path("/proc/modules"),
+    vendor_root: pathlib.Path = pathlib.Path("/vendor"),
+    probe_ioctl: bool = True,
+) -> str:
+    """Resolve JPEG device: explicit `--device` > V4L2 M2M JPEG auto-discovery > GS101 fallback."""
+    if explicit_device:
+        return explicit_device
+    info = discover_video_backends(
+        sysfs_root=sysfs_root,
+        dev_dir=dev_dir,
+        proc_modules=proc_modules,
+        vendor_root=vendor_root,
+        probe_ioctl=probe_ioctl,
+    )
+    jpegs = info["v4l2_m2m"]["jpeg"]
+    if jpegs:
+        return str(jpegs[0]["device"])
+    if info["tensor_g5"]["jpu"]["present"]:
+        raise RuntimeError(format_tensor_g5_jpeg_diagnostic(info))
+    return DEFAULT_DEVICE
 
 
 def expected_raw_size(width: int, height: int, pix_fmt: str) -> int:
@@ -338,8 +642,15 @@ def _run_smfc_m2m(
     timeout_s: float = DEFAULT_M2M_TIMEOUT_S,
 ) -> tuple[bytes, float]:
     if fcntl is None:
-        raise RuntimeError("Exynos SMFC hardware JPEG requires Linux")
-    fd = os.open(device, os.O_RDWR | os.O_NONBLOCK | O_CLOEXEC)
+        raise RuntimeError("V4L2 M2M hardware JPEG requires Linux")
+    try:
+        fd = os.open(device, os.O_RDWR | O_NONBLOCK | O_CLOEXEC)
+    except OSError as exc:
+        if exc.errno == errno.ENOENT:
+            info = discover_video_backends(probe_ioctl=False)
+            if info["tensor_g5"]["jpu"]["present"]:
+                raise RuntimeError(format_tensor_g5_jpeg_diagnostic(info)) from exc
+        raise
     out_on = False
     cap_on = False
     try:
@@ -434,15 +745,16 @@ def encode_jpeg_hw(
     pix_fmt: str = "nv12",
     *,
     quality: int = 90,
-    device: str = DEFAULT_DEVICE,
+    device: str | None = None,
 ) -> tuple[bytes, float]:
     need = expected_raw_size(width, height, pix_fmt)
     if len(raw_pixels) != need:
         raise ValueError(f"expected {need} bytes of {pix_fmt} ({width}x{height}), got {len(raw_pixels)}")
+    resolved = resolve_jpeg_device(device)
     out_fcc, _ = PIX_FORMATS[pix_fmt]
     cap_sz = max(65536, width * height * 2)
     return _run_smfc_m2m(
-        device,
+        resolved,
         width=width,
         height=height,
         out_fourcc=out_fcc,
@@ -457,13 +769,14 @@ def decode_jpeg_hw(
     jpeg_bytes: bytes,
     pix_fmt: str = "rgb24",
     *,
-    device: str = DEFAULT_DEVICE,
+    device: str | None = None,
 ) -> tuple[bytes, int, int, float]:
     width, height, _marker = parse_jpeg_sof(jpeg_bytes)
+    resolved = resolve_jpeg_device(device)
     cap_fcc, _ = PIX_FORMATS[pix_fmt]
     out_sz = expected_raw_size(width, height, pix_fmt)
     raw, ms = _run_smfc_m2m(
-        device,
+        resolved,
         width=width,
         height=height,
         out_fourcc=PIX_FMT_JPEG,
@@ -474,13 +787,38 @@ def decode_jpeg_hw(
     return raw, width, height, ms
 
 
+def _print_backends_human(info: dict[str, Any]) -> None:
+    print(f"[hw-jpeg] backend={info['backend']}")
+    jpegs = info["v4l2_m2m"]["jpeg"]
+    print(f"  V4L2 M2M JPEG: {[j['device'] for j in jpegs]}")
+    tg5 = info["tensor_g5"]
+    if tg5["present"]:
+        jpu = tg5["jpu"]
+        print(
+            f"  Tensor G5 JPU: present={jpu['present']} "
+            f"devices={jpu['devices'] or jpu['sysfs_entries']} "
+            f"module={'loaded' if jpu['module_loaded'] else 'unloaded'} "
+            f"libhwjpeg={'ok' if jpu['libhwjpeg_present'] else 'missing'}"
+        )
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="hw-jpeg",
-        description="Hardware JPEG encoder & decoder for Samsung Exynos SMFC (/dev/video12).",
+        description=(
+            "Hardware JPEG encoder & decoder for Linux V4L2 M2M JPEG codecs "
+            "(Exynos SMFC /dev/video12) with Tensor G5 Chips&Media JPU discovery."
+        ),
     )
-    p.add_argument("--device", default=DEFAULT_DEVICE, help=f"SMFC V4L2 device (default: {DEFAULT_DEVICE})")
+    p.add_argument(
+        "--device",
+        default=None,
+        help=f"V4L2 M2M JPEG device (default: auto-discover V4L2 JPEG, fallback {DEFAULT_DEVICE})",
+    )
     sub = p.add_subparsers(dest="cmd", required=True)
+
+    sp_i = sub.add_parser("info", help="Show discovered V4L2 M2M JPEG and Tensor G5 JPU/VPU backends")
+    sp_i.add_argument("--json", action="store_true")
 
     sp_e = sub.add_parser("encode", help="Encode raw NV12/RGB24/BGR24/YUYV or P6 PPM to JPEG on SMFC hardware")
     sp_e.add_argument("input", type=pathlib.Path)
@@ -508,6 +846,14 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
+        if args.cmd == "info":
+            info = discover_video_backends(probe_ioctl=True)
+            if args.json:
+                print(json.dumps(info, indent=2))
+            else:
+                _print_backends_human(info)
+            return 0
+
         if args.cmd == "encode":
             data = args.input.read_bytes()
             if args.input.suffix.lower() == ".ppm":
@@ -534,6 +880,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.cmd == "benchmark":
             if args.iters < 1:
                 raise ValueError("--iters must be >= 1")
+            resolved_dev = resolve_jpeg_device(args.device)
             w, h, pix = args.width, args.height, args.pix_fmt
             sz = expected_raw_size(w, h, pix)
             pattern = bytes(((i * 17 + (i >> 7)) & 0xFF) for i in range(sz))
@@ -541,15 +888,15 @@ def main(argv: list[str] | None = None) -> int:
             dec_times: list[float] = []
             jpg_len = 0
             for _ in range(args.iters):
-                jpg, ems = encode_jpeg_hw(pattern, w, h, pix, quality=args.quality, device=args.device)
+                jpg, ems = encode_jpeg_hw(pattern, w, h, pix, quality=args.quality, device=resolved_dev)
                 jpg_len = len(jpg)
-                _raw, dw, dh, dms = decode_jpeg_hw(jpg, pix, device=args.device)
+                _raw, dw, dh, dms = decode_jpeg_hw(jpg, pix, device=resolved_dev)
                 if (dw, dh) != (w, h):
                     raise RuntimeError(f"decoded dimensions mismatch: {dw}x{dh} vs {w}x{h}")
                 enc_times.append(ems)
                 dec_times.append(dms)
             res = {
-                "device": args.device,
+                "device": resolved_dev,
                 "width": w,
                 "height": h,
                 "pix_fmt": pix,

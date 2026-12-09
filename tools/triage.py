@@ -1882,6 +1882,15 @@ def generate_device_env_draft(
         if isinstance(valid_boot.get("header_version"), int)
         else fb.get("inferred_header_version", 4)
     )
+    is_tensor_g5 = soc in ("lga", "laguna", "g5", "tensor g5", "google tensor g5") or codename in (
+        "frankel",
+        "blazer",
+        "mustang",
+        "rango",
+    )
+    if is_tensor_g5 and soc in ("unknown", "laguna", "g5", "tensor g5", "google tensor g5", codename):
+        soc = "lga"
+
     boot_has_ramdisk = bool(valid_boot and valid_boot.get("ramdisk_size", 0) > 0)
     if boot_has_ramdisk and (bool(valid_init_boot) or fb.get("has_init_boot") is True):
         draft_warnings.append(
@@ -1890,8 +1899,35 @@ def generate_device_env_draft(
         )
         has_init_boot = 0
     else:
-        has_init_boot = 1 if (header_ver >= 4 and (fb.get("has_init_boot") is True or bool(valid_init_boot))) else 0
-    has_vendor_kboot = 1 if (header_ver >= 3 and (fb.get("has_vendor_kernel_boot") or bool(valid_vkboot))) else 0
+        has_init_boot = (
+            1
+            if (
+                header_ver >= 4
+                and (
+                    fb.get("has_init_boot") is True
+                    or bool(valid_init_boot)
+                    or (
+                        is_tensor_g5
+                        and fb.get("has_init_boot") is None
+                        and not boot_has_ramdisk
+                        and not init_boot_img
+                    )
+                )
+            )
+            else 0
+        )
+    has_vendor_kboot = (
+        1
+        if (
+            header_ver >= 3
+            and (
+                fb.get("has_vendor_kernel_boot")
+                or bool(valid_vkboot)
+                or (is_tensor_g5 and header_ver >= 4 and fb.get("has_vendor_kernel_boot") is None)
+            )
+        )
+        else 0
+    )
     has_vendor_boot = (
         1
         if (
@@ -1899,6 +1935,7 @@ def generate_device_env_draft(
             and (
                 fb.get("has_vendor_boot")
                 or bool(valid_vboot)
+                or (is_tensor_g5 and header_ver >= 4 and fb.get("has_vendor_boot") is None)
                 or (not has_vendor_kboot and fb.get("has_vendor_boot") is None)
             )
         )
@@ -1907,7 +1944,7 @@ def generate_device_env_draft(
 
     if soc == "gs101":
         kernel_backend = "grapheneos-6.1"
-    elif soc in ("laguna", "g5", "tensor g5") or codename in ("frankel", "blazer", "mustang", "rango"):
+    elif is_tensor_g5:
         kernel_backend = "grapheneos-6.18"
     elif header_ver <= 2 or is_qcom_soc:
         kernel_backend = "mainline"
@@ -1932,9 +1969,16 @@ def generate_device_env_draft(
         kleaf_target = "raviole"
     else:
         kleaf_target = codename
+    kleaf_build_script = (
+        f"build_{kleaf_target}.sh"
+        if kernel_backend.startswith("grapheneos-") and kleaf_target and kleaf_target != "unknown"
+        else ""
+    )
 
     rd_comp_candidates = (
         primary_vboot.get("ramdisk_compression"),
+        valid_vboot.get("ramdisk_compression"),
+        valid_vkboot.get("ramdisk_compression"),
         valid_init_boot.get("ramdisk_compression") if has_init_boot else "",
         valid_boot.get("ramdisk_compression"),
     )
@@ -1980,6 +2024,8 @@ def generate_device_env_draft(
 
     stock_cmdline = (
         primary_vboot.get("cmdline")
+        or valid_vboot.get("cmdline")
+        or valid_vkboot.get("cmdline")
         or boot_img.get("cmdline")
         or (adb_info or {}).get("cmdline", "")
     ).strip()
@@ -1994,7 +2040,13 @@ def generate_device_env_draft(
     else:
         cmdline_val = "systemd.unified_cgroup_hierarchy=1 selinux=0" + (" bootconfig" if header_ver >= 4 else "")
 
-    bootconfig_val = (primary_vboot.get("bootconfig") or (adb_info or {}).get("bootconfig") or "").strip()
+    bootconfig_val = (
+        primary_vboot.get("bootconfig")
+        or valid_vboot.get("bootconfig")
+        or valid_vkboot.get("bootconfig")
+        or (adb_info or {}).get("bootconfig")
+        or ""
+    ).strip()
     boot_dev = _extract_boot_device(stock_cmdline, bootconfig_val, props)
     if not bootconfig_val and header_ver >= 4 and boot_dev:
         bootconfig_val = f"androidboot.boot_devices={boot_dev}"
@@ -2062,6 +2114,7 @@ def generate_device_env_draft(
         "# Kernel backend: grapheneos-6.1 | grapheneos-6.18 | mainline",
         f'KERNEL_BACKEND="{kernel_backend}"',
         f'KLEAF_TARGET="{_shell_quote_double(kleaf_target)}"  # TODO: verify upstream Kleaf target',
+        f'KLEAF_BUILD_SCRIPT="{_shell_quote_double(kleaf_build_script)}"',
         'MAINLINE_DEFCONFIG="defconfig"  # Used only when KERNEL_BACKEND="mainline"',
         "",
         f"# Boot image geometry (detected layout: {fb.get('layout', 'image-inferred')})",
@@ -2085,7 +2138,7 @@ def generate_device_env_draft(
         f'DTB_OFFSET="{d_off}"',
         "",
         "# Kernel artifacts (TODO: fill exact DTB filenames produced by kernel/build.sh)",
-        'DTB_FILES=""  # TODO: e.g. qcom/sm8450-sony-xperia-nagara-pdx223.dtb or laguna-*.dtb',
+        'DTB_FILES=""  # TODO: e.g. qcom/sm8450-sony-xperia-nagara-pdx223.dtb or lga-*.dtb',
         *(
             [
                 'DTBO_DTS_FILES=""  # TODO: mainline DTBO overlay .dts files (e.g. devices/<device>/dtbo-noop.dts) or set PREBUILT_DTBO'

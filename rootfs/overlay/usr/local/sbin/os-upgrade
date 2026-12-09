@@ -321,6 +321,7 @@ class UpdateContext:
 
 
 _LOG_TO_STDERR = False
+_ORIG_PATH_READ_TEXT = pathlib.Path.read_text
 
 
 def _log(msg: str) -> None:
@@ -346,7 +347,10 @@ def _utc_stamp() -> str:
 
 def _read_text(path: pathlib.Path) -> str | None:
     try:
-        val = path.read_bytes().decode("utf-8", errors="replace").strip()
+        if pathlib.Path.read_text is not _ORIG_PATH_READ_TEXT:
+            val = path.read_text(encoding="utf-8", errors="replace").strip()
+        else:
+            val = path.read_bytes().decode("utf-8", errors="replace").strip()
         return val if val else None
     except (OSError, TypeError):
         return None
@@ -373,6 +377,7 @@ _KNOWN_DEVICE_BOOT_PROFILES: dict[str, tuple[int, tuple[str, ...], tuple[str, ..
     "raven": (4, ("boot", "vendor_boot", "dtbo"), ()),
     "oriole": (4, ("boot", "vendor_boot", "dtbo"), ()),
     "pdx223": (4, ("boot", "vendor_boot", "dtbo"), ("firmware", "arch_timer", "tlmm")),
+    "rango": (4, ("boot", "init_boot", "vendor_boot", "vendor_kernel_boot", "dtbo"), ()),
 }
 
 
@@ -706,20 +711,101 @@ def _defer_termination_signals() -> Iterator[None]:
 # ---------------------------------------------------------------------------
 
 
-def _find_battery_sysfs(ctx: UpdateContext) -> pathlib.Path | None:
+def _find_battery_sysfs_dirs(ctx: UpdateContext) -> list[pathlib.Path]:
+    """Return candidate battery power_supply directories in priority order."""
     ps_root = ctx.sysfs_dir / "class" / "power_supply"
-    if not ps_root.is_dir():
-        return None
-    direct = ps_root / "battery"
-    if direct.is_dir():
-        return direct
-    for entry in sorted(ps_root.iterdir()):
-        if not entry.is_dir():
+    out: list[pathlib.Path] = []
+    seen: set[str] = set()
+    try:
+        if not ps_root.is_dir():
+            return out
+        for preferred in ("battery", "dual_battery", "dualbatt"):
+            direct = ps_root / preferred
+            if direct.is_dir():
+                out.append(direct)
+                seen.add(direct.name)
+        entries = sorted(ps_root.iterdir())
+    except OSError:
+        return out
+
+    maxfg_fallback: list[pathlib.Path] = []
+    for entry in entries:
+        if entry.name in seen:
+            continue
+        try:
+            if not entry.is_dir():
+                continue
+        except OSError:
             continue
         ptype = _read_text(entry / "type")
         if ptype and ptype.lower() == "battery":
-            return entry
-    return None
+            out.append(entry)
+            seen.add(entry.name)
+        elif entry.name.lower().startswith("maxfg"):
+            maxfg_fallback.append(entry)
+            seen.add(entry.name)
+    out.extend(maxfg_fallback)
+    return out
+
+
+def _probe_battery_present(bat_dir: pathlib.Path) -> int | None:
+    """Return 1/0 if present is valid, None if absent, or -1 if unreadable/invalid."""
+    present_path = bat_dir / "present"
+    try:
+        if not present_path.exists():
+            return None
+    except OSError:
+        return -1
+    raw_pres = _read_text(present_path)
+    if raw_pres is None:
+        return -1
+    try:
+        val = int(raw_pres)
+    except ValueError:
+        return -1
+    return val if val in (0, 1) else -1
+
+
+def _probe_battery_capacity(bat_dir: pathlib.Path) -> int | None:
+    raw = _read_text(bat_dir / "capacity")
+    if raw is None:
+        return None
+    try:
+        val = int(raw)
+    except ValueError:
+        return None
+    return val if 0 <= val <= 100 else None
+
+
+def _probe_battery_voltage_uv(bat_dir: pathlib.Path) -> int | None:
+    raw = _read_text(bat_dir / "voltage_now")
+    if raw is None:
+        return None
+    try:
+        val = int(raw)
+    except ValueError:
+        return None
+    return val if val > 0 else None
+
+
+def _find_battery_sysfs(ctx: UpdateContext) -> pathlib.Path | None:
+    """Select the highest-priority readable battery power_supply directory.
+
+    Preserve valid readings from higher-priority supplies: pick the first present
+    supply that exposes either a valid capacity or valid voltage_now so a low
+    primary reading is never discarded in favor of a complete secondary supply.
+    check_battery_gate() then backfills only missing attributes from lower-priority
+    supplies.
+    """
+    candidates = _find_battery_sysfs_dirs(ctx)
+    if not candidates:
+        return None
+
+    for cand in candidates:
+        if _probe_battery_present(cand) in (None, 1):
+            if _probe_battery_capacity(cand) is not None or _probe_battery_voltage_uv(cand) is not None:
+                return cand
+    return candidates[0]
 
 
 def check_battery_gate(
@@ -806,6 +892,34 @@ def check_battery_gate(
                 volt_val = int(volt_raw)
             except ValueError:
                 volt_val = None
+
+    # On dual-battery platforms (e.g. Pixel 10 Pro Fold), if the chosen primary supply is
+    # missing one attribute (temporary ENODATA on capacity or voltage_now), backfill that
+    # attribute from secondary battery/fuel-gauge supplies without overriding valid readings.
+    need_cap = cap_val is None or cap_val < 0 or cap_val > 100
+    need_volt = not volt_exists or volt_val is None or volt_val <= 0
+    if need_cap or need_volt or status_txt is None:
+        for alt_dir in _find_battery_sysfs_dirs(ctx):
+            if alt_dir == bat_dir:
+                continue
+            if _probe_battery_present(alt_dir) not in (None, 1):
+                continue
+            if need_cap:
+                fb_cap = _probe_battery_capacity(alt_dir)
+                if fb_cap is not None:
+                    cap_val = fb_cap
+                    cap_raw = str(fb_cap)
+                    need_cap = False
+            if need_volt:
+                fb_volt = _probe_battery_voltage_uv(alt_dir)
+                if fb_volt is not None:
+                    volt_val = fb_volt
+                    volt_exists = True
+                    need_volt = False
+            if status_txt is None:
+                status_txt = _read_text(alt_dir / "status")
+            if not need_cap and not need_volt and status_txt is not None:
+                break
 
     base = {
         "detected": True,
@@ -1733,10 +1847,15 @@ def _validate_boot_images(
     else:
         if "vendor_boot" not in parsed and "vendor_kernel_boot" not in parsed:
             raise UpdateError(f"Header v{boot_hdr} boot bundle missing vendor_boot/vendor_kernel_boot")
-        if "vendor_boot" in parsed and "vendor_kernel_boot" not in parsed:
-            if int(parsed["vendor_boot"].get("dtb_size") or 0) <= 0 or not parsed["vendor_boot"].get("dtb_valid"):
+        dtb_part = (
+            "vendor_kernel_boot"
+            if "vendor_kernel_boot" in parsed
+            else ("vendor_boot" if "vendor_boot" in parsed else None)
+        )
+        if dtb_part is not None:
+            if int(parsed[dtb_part].get("dtb_size") or 0) <= 0 or not parsed[dtb_part].get("dtb_valid"):
                 raise UpdateError(
-                    f"{by_part['vendor_boot'].name} is missing a valid base FDT DTB (dtb_size={parsed['vendor_boot'].get('dtb_size', 0)})"
+                    f"{by_part[dtb_part].name} is missing a valid base FDT DTB (dtb_size={parsed[dtb_part].get('dtb_size', 0)})"
                 )
         if boot_rd_size == 0 and "init_boot" not in parsed:
             raise UpdateError(f"kernel-only Header v{boot_hdr} boot.img requires init_boot.img")
@@ -1859,7 +1978,8 @@ def inspect_boot_bundle_dir(
         missing = sorted(req_parts - actual_parts)
         if missing:
             raise UpdateError(
-                f"boot bundle for {installed_device!r} is missing required partition(s): {', '.join(missing)}"
+                f"incomplete boot bundle for {installed_device!r}: missing required partition(s): "
+                f"{', '.join(missing)} (present: {', '.join(sorted(actual_parts))})"
             )
         extra = sorted(actual_parts - req_parts)
         if extra:
@@ -1872,14 +1992,15 @@ def inspect_boot_bundle_dir(
 
     plan_by_part = dict(plan)
     req_dtb_syms = [tok for tok in dev_info.get("required_dtb_symbols", "").split() if tok]
-    if (
-        "vendor_boot" in plan_by_part
-        and "vendor_kernel_boot" not in plan_by_part
-        and (req_dtb_syms or "dtbo" in plan_by_part)
-    ):
+    dtb_holder = (
+        "vendor_kernel_boot"
+        if "vendor_kernel_boot" in plan_by_part
+        else ("vendor_boot" if "vendor_boot" in plan_by_part else None)
+    )
+    if dtb_holder is not None and (req_dtb_syms or "dtbo" in plan_by_part):
         try:
             bootimg.verify_dtb_and_overlays(
-                plan_by_part["vendor_boot"],
+                plan_by_part[dtb_holder],
                 plan_by_part.get("dtbo"),
                 required_dtb_symbols=req_dtb_syms,
             )

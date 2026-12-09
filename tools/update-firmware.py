@@ -3,7 +3,8 @@
 
 Updates stock Pixel firmware from a verified GrapheneOS or Google factory image
 directory WITHOUT touching Debian's `userdata` rootfs or the headless-phone
-boot image set (`boot`, `init_boot`, `vendor_boot`, `dtbo`, `vbmeta`):
+boot image set (`boot`, `init_boot`, `vendor_boot`, `vendor_kernel_boot`,
+`dtbo`, `vbmeta`):
 
   1. Validates ALL firmware images, product codename agreement (across
      `android-info.txt`, `bootloader-<product>-*.img`, `radio-<product>-*.img`,
@@ -29,14 +30,14 @@ Note on `slot-successful` after `--set-active`:
   `fastboot --set-active=<slot>` resets `slot-successful:<slot>` to `no`.
   - On devices with `BOOTCTRL_BACKEND=devinfo` (e.g. `raven`), Linux marks the
     slot successful again automatically on the next healthy boot.
-  - On devices with `BOOTCTRL_BACKEND=none` (e.g. `oriole`), `slot-retry-count`
+  - On devices with `BOOTCTRL_BACKEND=none` (e.g. `oriole`, `rango`), `slot-retry-count`
     will decrement on each reboot unless slot-success is marked manually.
 
 Every fastboot command passes a strict allowlist/denylist guard that refuses
 `erase`, `format`, `-w`, `update`, or any operation targeting `userdata`,
-`metadata`, `boot*`, `vendor_boot*`, `init_boot*`, `dtbo*`, `vbmeta*`, `misc`,
-`devinfo`, or Sony/Qualcomm calibration/radio partitions (`ta`, `ltabel`,
-`ltalabel`, `modemst1`, `modemst2`, `fsg`, `fsc`).
+`metadata`, `boot*`, `init_boot*`, `vendor_boot*`, `vendor_kernel_boot*`,
+`dtbo*`, `vbmeta*`, `misc`, `devinfo`, or Sony/Qualcomm calibration/radio
+partitions (`ta`, `ltabel`, `ltalabel`, `modemst1`, `modemst2`, `fsg`, `fsc`).
 
 Note on non-Pixel / mainline devices (e.g. Sony Xperia 1 IV / `pdx223`):
   This tool targets Pixel/GrapheneOS factory images (`bootloader` + `radio` +
@@ -159,7 +160,7 @@ SLOT_SUCCESSFUL_NOTE = (
     "Note: `fastboot --set-active=<slot>` resets `slot-successful:<slot>` to `no`.\n"
     "  - On devices with BOOTCTRL_BACKEND=devinfo (e.g. raven), Linux marks the slot\n"
     "    successful again automatically on the next healthy boot.\n"
-    "  - On devices with BOOTCTRL_BACKEND=none (e.g. oriole), `slot-retry-count` will\n"
+    "  - On devices with BOOTCTRL_BACKEND=none (e.g. oriole, rango), `slot-retry-count` will\n"
     "    decrement on reboot unless slot-success is marked manually.\n"
     "  - Scope: Pixel/GrapheneOS factory images (bootloader + radio + super) only.\n"
     "    Sony Xperia / mainline devices (e.g. pdx223) must use official Sony/Newflasher tooling."
@@ -171,6 +172,7 @@ class AndroidInfo:
     boards: tuple[str, ...] = ()
     version_bootloader: str | None = None
     version_baseband: str | None = None
+    required_partitions: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -362,6 +364,7 @@ def parse_android_info(path: Path) -> AndroidInfo:
     board_sets: list[list[str]] = []
     version_bootloader: str | None = None
     version_baseband: str | None = None
+    required_partitions: list[str] = []
 
     for raw_line in text.splitlines():
         line = raw_line.strip()
@@ -381,6 +384,11 @@ def parse_android_info(path: Path) -> AndroidInfo:
             version_bootloader = val
         elif key == "version-baseband":
             version_baseband = val
+        elif key == "partition-exists":
+            part = val.split("|", 1)[0].strip().lower()
+            if not part:
+                raise SystemExit(f"ERROR: empty 'require {key}=' entry in {path}")
+            required_partitions.append(part)
 
     boards: tuple[str, ...] = ()
     if board_sets:
@@ -396,6 +404,7 @@ def parse_android_info(path: Path) -> AndroidInfo:
         boards=boards,
         version_bootloader=version_bootloader,
         version_baseband=version_baseband,
+        required_partitions=tuple(dict.fromkeys(required_partitions)),
     )
 
 
@@ -943,7 +952,8 @@ def assert_safe_fastboot_args(args: list[str] | tuple[str, ...]) -> None:
     """Defense-in-depth guardrail: allow ONLY safe firmware-update fastboot operations.
 
     Raises ValueError on any attempt to erase/format/wipe or touch userdata,
-    metadata, boot*, vendor_boot*, init_boot*, dtbo*, vbmeta*, misc, or devinfo.
+    metadata, boot*, init_boot*, vendor_boot*, vendor_kernel_boot*, dtbo*,
+    vbmeta*, misc, or devinfo.
     """
     tokens = list(args)
     if not tokens:
@@ -1250,6 +1260,62 @@ def query_fastboot_var(fastboot: str, serial: str | None, var: str) -> str:
     return val
 
 
+def query_fastboot_var_optional(fastboot: str, serial: str | None, var: str) -> str | None:
+    full_args = (["-s", serial] if serial else []) + ["getvar", var]
+    assert_safe_fastboot_args(full_args)
+    cmd = [fastboot, *full_args]
+    res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    combined = f"{res.stdout}\n{res.stderr}"
+    if res.returncode != 0:
+        return None
+    val = parse_fastboot_getvar(combined, var)
+    return val.strip() if val is not None and val.strip() else None
+
+
+def fastboot_partition_exists(fastboot: str, serial: str, partition: str, current_slot: str) -> tuple[bool, str]:
+    """Check whether `partition` exists on the pinned fastboot device (AOSP `require partition-exists`).
+
+    Mirrors AOSP fastboot requirement checking: queries `has-slot:<partition>`,
+    appends `_<current_slot>` when slotted, and checks `partition-type:<target>`
+    (falling back to positive `partition-size:<target>` if `partition-type` is absent).
+    """
+    has_slot = query_fastboot_var_optional(fastboot, serial, f"has-slot:{partition}")
+    target = f"{partition}_{current_slot}" if has_slot and has_slot.lower() == "yes" else partition
+
+    ptype = query_fastboot_var_optional(fastboot, serial, f"partition-type:{target}")
+    if ptype is not None and ptype.lower() not in ("none", "unknown"):
+        return True, target
+
+    raw_size = query_fastboot_var_optional(fastboot, serial, f"partition-size:{target}")
+    if raw_size is not None:
+        try:
+            if parse_size_int(raw_size, f"partition-size:{target}") > 0:
+                return True, target
+        except SystemExit:
+            pass
+
+    return False, target
+
+
+def verify_required_partitions(
+    fastboot: str,
+    serial: str,
+    bundle: FirmwareBundle,
+    current_slot: str,
+) -> None:
+    """Verify all `require partition-exists=...` entries from android-info.txt on the pinned device."""
+    info = bundle.android_info
+    if info is None:
+        return
+    for part in info.required_partitions:
+        exists, target = fastboot_partition_exists(fastboot, serial, part, current_slot)
+        if not exists:
+            raise SystemExit(
+                f"ERROR: firmware requires partition '{part}' (checked: {target}), "
+                f"which was not reported by connected device '{serial}'; refusing to flash"
+            )
+
+
 def query_current_slot(fastboot: str, serial: str) -> str:
     raw_slot = query_fastboot_var(fastboot, serial, "current-slot")
     current_slot = raw_slot.lstrip("_").lower()
@@ -1266,7 +1332,7 @@ def verify_connected_device(
     bundle: FirmwareBundle,
     expected_device: str | None = None,
 ) -> tuple[str, str]:
-    """Verify product, slot-count=2, unlocked=yes, and current-slot on the pinned device."""
+    """Verify product, slot-count=2, unlocked=yes, current-slot, and required partitions on the pinned device."""
     if not serial:
         raise SystemExit("ERROR: refusing to verify device without a pinned fastboot serial")
 
@@ -1304,6 +1370,7 @@ def verify_connected_device(
         )
 
     current_slot = query_current_slot(fastboot, serial)
+    verify_required_partitions(fastboot, serial, bundle, current_slot)
     return product, current_slot
 
 
@@ -1453,7 +1520,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
         description=(
             "Safely update Pixel bootloader (both A/B slots), radio, and optional super "
             "(/vendor blobs) from a verified GrapheneOS / factory image directory without "
-            "touching userdata, metadata, boot, vendor_boot, or dtbo."
+            "touching userdata, metadata, boot, init_boot, vendor_boot, vendor_kernel_boot, "
+            "dtbo, or vbmeta."
         ),
         epilog=SLOT_SUCCESSFUL_NOTE,
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -1469,7 +1537,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--product",
         dest="device",
         default=None,
-        help="Expected Pixel device codename (e.g. raven, oriole) to verify against bundle and fastboot (non-Pixel/mainline profiles such as pdx223 are rejected)",
+        help=(
+            "Expected Pixel device codename (e.g. raven, oriole, rango) to verify against bundle "
+            "and fastboot (non-Pixel/mainline profiles such as pdx223 are rejected)"
+        ),
     )
     parser.add_argument(
         "--expected-bootloader",
@@ -1589,6 +1660,9 @@ def main(argv: list[str] | None = None) -> int:
             print(
                 f"[dry-run] expected bootloader version(s): {', '.join(bundle.expected_bootloader_versions)}"
             )
+        if bundle.android_info and bundle.android_info.required_partitions:
+            req_desc = ", ".join(bundle.android_info.required_partitions)
+            print(f"[dry-run] live mode will verify required partition(s): {req_desc}")
         if bundle.super_imgs:
             if bundle.super_is_split:
                 largest = max(p.stat().st_size for p in bundle.super_imgs)
@@ -1633,7 +1707,8 @@ def main(argv: list[str] | None = None) -> int:
         print("# [live step] restore active A/B slot to pre-update current-slot (--set-active=<initial_slot>)")
 
     print(
-        "\nFirmware update plan complete (userdata, metadata, boot, vendor_boot, init_boot, dtbo, and vbmeta were NOT touched)."
+        "\nFirmware update plan complete (userdata, metadata, boot, init_boot, vendor_boot, "
+        "vendor_kernel_boot, dtbo, and vbmeta were NOT touched)."
     )
     print(SLOT_SUCCESSFUL_NOTE)
     if bundle.expected_bootloader_versions:

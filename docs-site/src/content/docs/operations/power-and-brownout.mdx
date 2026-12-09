@@ -15,7 +15,7 @@ Available in rootfs images built after `v0.2.0`, `brownout-guard.service` (`/usr
 
 ### Why It Exists & How Triggers Work
 
-When running sustained workloads (such as Frigate camera capture + Exynos MFC encoding + Tensor Edge TPU) on a 5 V / 500 mA USB-SDP host port — or unplugged on battery — Pixel fuel gauges (`max1720x` / `google_battery`) report active net discharge (`status=Not charging` or `Discharging` with negative `current_now`). Without intervention, sustained drain eventually triggers voltage sag, I2C errors, and latched accelerator failures (for example on Mali-G78 OpenCL).
+When running sustained workloads (such as Frigate camera capture + Exynos MFC encoding + Tensor Edge TPU) on a 5 V / 500 mA USB-SDP host port — or unplugged on battery — Pixel fuel gauges (`max1720x` / `google_battery` on GS101, or dual-battery `battery` + `dualbatt` + `maxfg_base` + `maxfg_secondary` on Pixel 10 Pro Fold `rango`) report active net discharge (`status=Not charging` or `Discharging` with negative `current_now`). Without intervention, sustained drain eventually triggers voltage sag, I2C errors, and latched accelerator failures (for example on Mali-G78 OpenCL).
 
 Two **independent** shedding triggers protect the device regardless of whether a weak USB charger is attached:
 - **Sustained low SOC:** Active battery discharge (`>= DISCHARGE_CURRENT_UA`) with capacity **`<= SHED_SOC`** (default `15%`) sustained for `SUSTAINED_SECONDS` (default `60 s`).
@@ -134,7 +134,7 @@ sudo systemctl restart charge-limit.service
 
 ## 16-Rail ODPM Power Telemetry (`power-metrics`)
 
-Google Tensor SoCs expose 16 hardware power-rail energy accumulators (`s2mpg10-odpm` and `s2mpg11-odpm`) through Linux IIO (`/sys/bus/iio/devices/iio:device*`). `/usr/local/sbin/power-metrics` samples two snapshots over `--interval` seconds (default `1.0`) to compute exact milliwatt draw per rail alongside Linux battery telemetry.
+Google Tensor SoCs expose hardware power-rail energy accumulators through Linux IIO (`/sys/bus/iio/devices/iio:device*`): **16 rails** (`s2mpg10-odpm` and `s2mpg11-odpm`) on GS101 (`raven`) and **32 rails** (`cpm:ODPM` / `google_odpm`) on Tensor G5 (`rango`, verified live). `/usr/local/sbin/power-metrics` samples two snapshots over `--interval` seconds (default `1.0`) to compute exact milliwatt draw per rail alongside single- or dual-battery Linux telemetry.
 
 ```bash
 # Live human-readable power breakdown across all 16 ODPM rails + battery
@@ -165,9 +165,11 @@ sudo power-metrics --prom-file /var/lib/node_exporter/textfile_collector/headles
 
 ## OLED Display Shutoff (`display-off`)
 
-The Pixel bootloader leaves continuous-splash enabled on the OLED panel (~0.8–1.1 W draw and burn-in risk on intact screens). Udev rule `/etc/udev/rules.d/90-headless-display-off.rules` automatically invokes `display-off@card0.service` whenever a DRM display card appears.
+The Pixel bootloader leaves continuous-splash enabled on the OLED panel (~0.8–1.1 W draw and burn-in risk on intact screens). Udev rule `/etc/udev/rules.d/90-headless-display-off.rules` automatically invokes `display-off@<card>.service` whenever a DRM display card appears (`display-off@card0` on `raven`; `display-off@card1` on `rango`).
 
-`/usr/local/sbin/display-off` uses pure-Python Linux DRM KMS ioctls (no `libdrm`, no Wayland/X11) to take DRM master ownership with a temporary black dumb buffer, disable every connected CRTC, and drop idle power from ~1.34 W down to **0.22 W** (`VSYS_PWR_DISPLAY = 0.00 mW`).
+`/usr/local/sbin/display-off` uses pure-Python Linux DRM KMS ioctls (no `libdrm`, no Wayland/X11) to take DRM master ownership with a temporary black dumb buffer and disable every connected CRTC:
+- **Pixel 6 Pro (`raven`):** Cuts idle power from ~1.34 W down to **0.22 W** (`VSYS_PWR_DISPLAY = 0.00 mW`).
+- **Pixel 10 Pro Fold (`rango`):** Disables **both** OLED panels automatically (`panel-gs-rgea` 2152×2076 inner + `panel-gs-rgeb` 1080×2364 outer → `powered off 2 display connector(s)`).
 
 ```bash
 # Run manually across all /dev/dri/card* nodes or a specific card
@@ -184,7 +186,7 @@ sudo display-off --card /dev/dri/card0
 Pixels feature a dual-role USB-C port (Host/DFP for Ethernet adapters, USB 3.0 hubs, and PD docks; Device/UFP for a PC recovery serial console). Udev rule `/etc/udev/rules.d/90-headless-usb-role.rules` triggers `usb-role.service` on `typec` and `udc` events with `StartLimitIntervalSec=0` so rapid PD dock negotiation bursts never trip systemd rate limits.
 
 - **In `host` (or `unknown`) role:** Unbinds `/sys/kernel/config/usb_gadget/headless/UDC` so `xhci-exynos` and USB-C Ethernet adapters/docks cleanly own the bus.
-- **In `device` role:** Mounts `configfs`, configures the CDC ACM serial gadget (`0525:a4a7`, `acm.usb0` — chosen to bind Windows inbox `usbser.sys` cleanly without colliding with Google ADB `18d1:4ee7`), applies GS101 DWC3 enumeration knobs (`usb_data_enabled=1`, `force_speed=high-speed`, `update_sdp_enum_timeout=0x1`), and triggers `serial-getty@ttyGS0.service`.
+- **In `device` role:** Mounts `configfs`, configures the CDC ACM serial gadget (`0525:a4a7`, `acm.usb0` — chosen to bind Windows inbox `usbser.sys` cleanly without colliding with Google ADB `18d1:4ee7`), applies GS101 DWC3 enumeration knobs (`usb_data_enabled=1`, `force_speed=high-speed`, `update_sdp_enum_timeout=0x1`) when present, and triggers `serial-getty@ttyGS0.service`. *(On Pixel 10 Pro Fold `rango`, `google-usb-phy` + `dwc3-google` `c400000.dwc3` + `max77759tcpc-spmi` defer probe until `mount-vendor.service` mounts `/vendor` read-only so `usb_phy_fw_2.27.0.bin` is never packed into ramdisks, then bring up the same `ttyGS0` Windows/Linux serial console.)*
 
 ```bash
 # Force a specific USB role manually (defaults to auto-detecting /sys/class/typec/port*/data_role)
@@ -196,7 +198,10 @@ sudo /usr/local/sbin/usb-role device
 
 ## Qi Wireless Charging & Reverse Battery Share
 
-Pixel 6 Pro's Renesas P9412 Qi wireless coil (`p9221` at `8-003c`) supports both wireless charging telemetry (RX) and **Reverse Wireless Power Share (Battery Share / RTX)** via `wireless-power`:
+`wireless-power` auto-detects onboard wireless charging controllers across Pixel generations:
+
+- **Pixel 6 / 6 Pro (`p9221`, Renesas P9412 at `8-003c`):** Supports both Qi wireless charging telemetry (RX) and **Reverse Wireless Power Share (Battery Share / RTX)**.
+- **Pixel 10 Pro Fold (`google_wlc`, ConvenientPower CPS4041, verified live):** Supports **Qi2 wireless charging telemetry (RX)**; Reverse Wireless Power Share (`rtx`) is not supported in hardware on `rango`.
 
 ```bash
 # Inspect Qi RX voltage/current/alignment/negotiated power & RTX state (unprivileged)

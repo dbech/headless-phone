@@ -5,15 +5,16 @@ description: Use Pixel 6 Pro's dual-frequency L1+L5 GNSS + 1PPS (gnss-ctl), Blue
 
 import { Aside } from '@astrojs/starlight/components';
 
-In addition to Wi-Fi 6 (`bcmdhd4389` over standard `nl80211` / `wpa_supplicant`), `headless-phone` unlocks all four secondary onboard radios on Pixel 6 Pro (`raven`) directly from Linux.
+In addition to Wi-Fi 6 (`bcmdhd4389` on Pixel 6 Pro `raven`) and Wi-Fi 7 (`bcmdhd4390` on Pixel 10 Pro Fold `rango`, 2.4/5 GHz scan verified live) over standard `nl80211` / `wpa_supplicant`, `headless-phone` unlocks all four secondary onboard radios across both platforms directly from Linux.
 
 ---
 
 ## Dual-Frequency GNSS & 1PPS (`gnss-ctl`)
 
-Drives the Broadcom **BCM47765** dual-frequency **L1+L5** receiver (GPS, GLONASS, Galileo, BeiDou, QZSS, NavIC) over `/dev/ttyBCM` and `/dev/bbd_control`, with hardware 1PPS exposed via `/sys/devices/platform/bbd_pps/pps_assert`.
+Auto-detects the onboard GNSS hardware across GS101 and Tensor G5:
 
-Uses the shared `/run/headless-bionic` runtime + Binder-free C shims to run stock `/vendor/bin/hw/lhd` and `gpsd` with an auto-generated standalone `/run/headless-gnss/gps.xml` (SUPL/LTO disabled for offline operation) serialized by `/run/headless-gnss/.hw.lock`.
+- **Pixel 6 / 6 Pro (`bcm47765`):** Drives the Broadcom **BCM47765** dual-frequency **L1+L5** receiver (GPS, GLONASS, Galileo, BeiDou, QZSS, NavIC) over `/dev/ttyBCM` and `/dev/bbd_control`, with hardware 1PPS exposed via `/sys/devices/platform/bbd_pps/pps_assert`. Uses the shared `/run/headless-bionic` runtime + Binder-free C shims to run stock `/vendor/bin/hw/lhd` and `gpsd` with an auto-generated standalone `/run/headless-gnss/gps.xml` (SUPL/LTO disabled for offline operation) serialized by `/run/headless-gnss/.hw.lock`.
+- **Pixel 10 Pro Fold (`slsi-gnssif`, verified live):** Loads Samsung SLSI GNSS over SPI (`gnssif` + `gnss_spi`), exposing `/dev/gnss_ipc` and the 155-key `/vendor/etc/gnss/gps.cfg` configuration (detected and audited by `gnss-ctl status`).
 
 ```bash
 # Check BCM47765 nodes, firmware, shims, chip.info, and 1PPS readiness (unprivileged)
@@ -42,7 +43,11 @@ Top-level options (must precede subcommand): `--runtime-dir /run/headless-bionic
 
 ## Bluetooth 5.2 / BLE (`bt-ctl` & `bt-init.service`)
 
-Brings up the Broadcom **BCM4389C1** controller on UART `/dev/ttySAC16` using 3 Mbps FastDownload of `/vendor/firmware/brcm/BCM.hcd` (~1.69 s), sets a deterministic locally-administered BD_ADDR derived from `/etc/machine-id` (or custom `--bdaddr`), and attaches Linux `N_HCI` / `HCI_UART_H4` to expose standard `hci0` for BlueZ (`bluetoothctl`, Python `bleak`, etc.).
+Brings up Broadcom combo Bluetooth controllers automatically across GS101 and Tensor G5:
+- **Pixel 6 / 6 Pro (`BCM4389C1`):** UART `/dev/ttySAC16`, 3 Mbps FastDownload of `/vendor/firmware/brcm/BCM.hcd` (~1.69 s).
+- **Pixel 10 Pro Fold (`BCM4390`, verified live):** UART `3a322000.uart` (`/dev/ttyS2`, `goog-dw-apb-uart`) + `nitrous` rfkill + `/vendor/firmware/brcm/{BCM.hcd,BTFW_B.hcd}` (auto-discovered by `bt-ctl`).
+
+In both cases, `bt-ctl` sets a deterministic locally-administered BD_ADDR derived from `/etc/machine-id` (or custom `--bdaddr`) and attaches Linux `N_HCI` / `HCI_UART_H4` to expose standard `hci0` for BlueZ (`bluetoothctl`, Python `bleak`, etc.).
 
 ```bash
 # Check UART, firmware, rfkill state, and hci* adapters (unprivileged)
@@ -55,7 +60,7 @@ sudo systemctl enable --now bt-init.service
 sudo bt-ctl scan --duration 6 --json
 ```
 
-Top-level options (must precede subcommand): `--uart /dev/ttySAC16`, `--firmware /vendor/firmware/brcm/BCM.hcd`, `--baud {115200,921600,3000000}` (`3000000`), `--bdaddr AA:BB:CC:DD:EE:FF`.
+Top-level options (must precede subcommand): `--uart <PATH>` (auto-detected: `/dev/ttySAC16` on GS101, `/dev/ttyS2` on Tensor G5 `rango`), `--firmware <PATH>` (auto-detects `/vendor/firmware/brcm/BCM.hcd` or `BTFW_B.hcd`), `--baud {115200,921600,3000000}` (`3000000`), `--bdaddr AA:BB:CC:DD:EE:FF`.
 
 | Subcommand | Flags & Defaults | Notes |
 |---|---|---|
@@ -67,7 +72,7 @@ Top-level options (must precede subcommand): `--uart /dev/ttySAC16`, `--firmware
 
 ## NFC Reader (`nfc-ctl`)
 
-Zero-blob pure-Python **NFC Forum NCI 2.0** controller driver for STMicroelectronics **ST21NFC** (`/dev/st21nfc`) — requires zero Android HAL libraries or bionic shims. Supports **NFC-A** (ATQA/UID/SAK), **NFC-B** (PUPI), **NFC-F** (NFCID2), and **NFC-V** (DSFID + UID), cleanly deactivating RF to idle on exit.
+Zero-blob pure-Python **NFC Forum NCI 2.0** controller driver for STMicroelectronics **ST21NFC** (`/dev/st21nfc`) — verified live on both Pixel 6 Pro (`raven`) and Pixel 10 Pro Fold (`rango`), requiring zero Android HAL libraries or bionic shims. Supports **NFC-A** (ATQA/UID/SAK), **NFC-B** (PUPI), **NFC-F** (NFCID2), and **NFC-V** (DSFID + UID), cleanly deactivating RF to idle on exit.
 
 ```bash
 # Hardware-reset ST21NFC and display NCI 2.0 controller capabilities
@@ -87,7 +92,10 @@ Top-level option: `--device /dev/st21nfc`.
 
 ## 8 GHz UWB 6LoWPAN & FiRa (`uwb-ctl`)
 
-Controls the **Qorvo DW3000** 8 GHz IEEE 802.15.4z Ultra-Wideband radio (`phy0` / `wpan0`) on Pixel 6 Pro, supporting standard Linux **6LoWPAN IPv6 mesh networking** (verified **2.13 ms RTT** on channel 9 @ 7.99 GHz), FiRa region inspection, and `/vendor/etc/uwb/UWB-calibration-<country>.conf` readout (136 calibration keys).
+Auto-detects the UWB hardware backend across GS101 and Tensor G5:
+
+- **Pixel 6 Pro (`dw3000` / Qorvo DW3000):** 8 GHz IEEE 802.15.4z Ultra-Wideband radio (`phy0` / `wpan0`), supporting standard Linux **6LoWPAN IPv6 mesh networking** (verified **2.13 ms RTT** on channel 9 @ 7.99 GHz), FiRa region inspection, and `/vendor/etc/uwb/UWB-calibration-<country>.conf` readout (136 calibration keys).
+- **Pixel 10 Pro Fold (`u100-uci` / Samsung SLSI U100, verified live):** Loads `u100.ko` + AoC UWB platform/service drivers exposing the FiRa UCI character device `/dev/uci`, firmware `/vendor/firmware/u100FwUpdate.bin`, and **5 regional calibration JSON files** under `/vendor/etc/uwb/samsung_uwb_*.json` (inspected via `uwb-ctl status` and `uwb-ctl calib-info`). Because U100 speaks FiRa UCI rather than Linux `ieee802154`, `mesh-up` / `mesh-down` (6LoWPAN) are `dw3000`-only.
 
 ```bash
 # Check IEEE 802.15.4 PHYs, wpan/lowpan interfaces, netlink IDs, and calibration keys

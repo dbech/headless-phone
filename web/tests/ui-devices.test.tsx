@@ -1,0 +1,416 @@
+// @vitest-environment jsdom
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { FirstBootSettings } from "../src/components/FirstBootSettings";
+import { ImageSource } from "../src/components/ImageSource";
+import { InstallStep, formatBootSetLogEntry } from "../src/components/InstallStep";
+import { createDefaultConfig, validateHeadlessConfig } from "../src/config/schema";
+import { WebUsbFastbootClient, type FastbootLogEntry } from "../src/fastboot/client";
+import type { PreflightReport } from "../src/fastboot/preflight";
+import { getDeviceProfile, type DeviceProfile } from "../src/types/devices";
+import { createInitialImageSelection } from "../src/types/image-selection";
+import type { ImagePipelineClient } from "../src/workers/client";
+
+afterEach(() => {
+  cleanup();
+});
+
+const raven = getDeviceProfile("raven")!;
+const rangoFixture: DeviceProfile = getDeviceProfile("rango") ?? {
+  codename: "rango",
+  name: "Google Pixel 10 Pro Fold",
+  arch: "arm64",
+  soc: "lga",
+  fastbootProducts: ["rango"],
+  kernelBackend: "grapheneos-6.18",
+  kleafTarget: "rango",
+  bootHeaderVersion: 4,
+  hasInitBoot: true,
+  hasVendorBoot: true,
+  hasVendorKernelBoot: true,
+  hasDtbo: true,
+  avbHashFooter: false,
+  rootfsPartition: "userdata",
+  rootfsLabel: "headless-root",
+  partitionLimits: {
+    boot: 67108864,
+    init_boot: 8388608,
+    vendor_boot: 67108864,
+    vendor_kernel_boot: 67108864,
+    dtbo: 16777216,
+  },
+  bootctrlBackend: "none",
+  allowedBootloaders: [],
+  verificationStatus: "experimental",
+  statusLabel: "Experimental (bring-up in progress)",
+  statusSummary: "Pixel 10 Pro Fold experimental bring-up.",
+  defaultSlot: "b",
+  preferDefaultSlot: false,
+  supportsChargeLimit: true,
+  supportsFrigate: false,
+  usbVendorId: "18d1",
+  usbProductId: "4ee0",
+  fastbootInterfaceLabel: "Android Bootloader Interface",
+  fastbootEntrySteps: [
+    "Power off the phone.",
+    "Hold Volume Down + Power until Fastboot Mode appears.",
+    "Connect it to this computer with a USB-C data cable.",
+  ],
+  fastbootReturnHint: "Hold Volume Down while it restarts to get back to Fastboot Mode.",
+  cameras: [],
+};
+
+describe("UI multi-partition & non-GS101 device rendering", () => {
+  it("shows vendor_kernel_boot.img and init_boot.img local file pickers for rango and hides them for raven", () => {
+    const localSel = { ...createInitialImageSelection(), mode: "local" as const };
+
+    const { rerender } = render(
+      <ImageSource
+        device={rangoFixture}
+        onSelectDevice={vi.fn()}
+        showExperimental={true}
+        onShowExperimentalChange={vi.fn()}
+        releases={[]}
+        releasesLoading={false}
+        releasesError={null}
+        onRetryReleases={vi.fn()}
+        selection={localSel}
+        onDispatchImage={vi.fn()}
+      />
+    );
+
+    expect(document.querySelector("#local-bootImgFile")).not.toBeNull();
+    expect(document.querySelector("#local-initBootImgFile")).not.toBeNull();
+    expect(document.querySelector("#local-vendorBootImgFile")).not.toBeNull();
+    expect(document.querySelector("#local-vendorKernelBootImgFile")).not.toBeNull();
+    expect(document.querySelector("#local-dtboImgFile")).not.toBeNull();
+
+    rerender(
+      <ImageSource
+        device={raven}
+        onSelectDevice={vi.fn()}
+        showExperimental={true}
+        onShowExperimentalChange={vi.fn()}
+        releases={[]}
+        releasesLoading={false}
+        releasesError={null}
+        onRetryReleases={vi.fn()}
+        selection={localSel}
+        onDispatchImage={vi.fn()}
+      />
+    );
+
+    expect(document.querySelector("#local-bootImgFile")).not.toBeNull();
+    expect(document.querySelector("#local-vendorBootImgFile")).not.toBeNull();
+    expect(document.querySelector("#local-dtboImgFile")).not.toBeNull();
+    expect(document.querySelector("#local-initBootImgFile")).toBeNull();
+    expect(document.querySelector("#local-vendorKernelBootImgFile")).toBeNull();
+  });
+
+  it("displays 5-partition planned writes for rango and 3-partition planned writes for raven in InstallStep", () => {
+    const client = new WebUsbFastbootClient();
+    const dummyWorker = () => ({}) as ImagePipelineClient;
+    const selection = createInitialImageSelection();
+    const cfg = createDefaultConfig();
+
+    const { rerender } = render(
+      <InstallStep
+        device={rangoFixture}
+        releases={[]}
+        imageSelection={selection}
+        config={cfg}
+        preflight={null}
+        preflightGatesSatisfied={false}
+        targetSlot="b"
+        client={client}
+        workerClient={dummyWorker}
+        onAbortWorker={vi.fn()}
+        onSweepScratch={vi.fn(async () => undefined)}
+        logs={[]}
+        outcome={null}
+        onFlashingChange={vi.fn()}
+        onAppendLog={vi.fn()}
+        onUncertainDisconnect={vi.fn()}
+        onComplete={vi.fn()}
+        onBack={vi.fn()}
+        onReset={vi.fn()}
+      />
+    );
+
+    expect(
+      screen.getByText("vbmeta_b, boot_b, init_boot_b, vendor_boot_b, vendor_kernel_boot_b, dtbo_b, userdata")
+    ).toBeTruthy();
+
+    rerender(
+      <InstallStep
+        device={raven}
+        releases={[]}
+        imageSelection={selection}
+        config={cfg}
+        preflight={null}
+        preflightGatesSatisfied={false}
+        targetSlot="b"
+        client={client}
+        workerClient={dummyWorker}
+        onAbortWorker={vi.fn()}
+        onSweepScratch={vi.fn(async () => undefined)}
+        logs={[]}
+        outcome={null}
+        onFlashingChange={vi.fn()}
+        onAppendLog={vi.fn()}
+        onUncertainDisconnect={vi.fn()}
+        onComplete={vi.fn()}
+        onBack={vi.fn()}
+        onReset={vi.fn()}
+      />
+    );
+
+    expect(screen.getByText("vbmeta_b, boot_b, vendor_boot_b, dtbo_b, userdata")).toBeTruthy();
+  });
+
+  it("gates GS101-only Frigate preset on rango and hides internal camera lenses when device.cameras is empty", () => {
+    const cfg = createDefaultConfig();
+    const validation = validateHeadlessConfig(cfg);
+
+    const { rerender } = render(
+      <FirstBootSettings
+        device={rangoFixture}
+        config={cfg}
+        onChange={vi.fn()}
+        validation={validation}
+        frigateBlockedTag={null}
+      />
+    );
+
+    const rangoSwitch = screen.getByRole("switch", { name: /Set up Frigate NVR/i }) as HTMLInputElement;
+    expect(rangoSwitch.disabled).toBe(true);
+    expect(screen.getByText(/requires GS101/i)).toBeTruthy();
+
+    // Raven (GS101 with cameras) enables Frigate switch and shows internal camera lens selector when enabled
+    const enabledCfg = {
+      ...cfg,
+      customize: true,
+      frigate: { ...cfg.frigate, enabled: true, cameraMode: "internal" as const, cameras: raven.cameras[0]!.id },
+    };
+    rerender(
+      <FirstBootSettings
+        device={raven}
+        config={enabledCfg}
+        onChange={vi.fn()}
+        validation={validateHeadlessConfig(enabledCfg)}
+        frigateBlockedTag={null}
+      />
+    );
+    const ravenSwitch = screen.getByRole("switch", { name: /Set up Frigate NVR/i }) as HTMLInputElement;
+    expect(ravenSwitch.disabled).toBe(false);
+    expect(document.querySelector("#cfg-frig-cams")).not.toBeNull();
+
+    // GS101 with empty cameras array keeps switch enabled but omits internal camera option & empty Lenses select
+    const gs101NoCams: DeviceProfile = { ...raven, codename: "gs101-nocam", cameras: [] };
+    rerender(
+      <FirstBootSettings
+        device={gs101NoCams}
+        config={enabledCfg}
+        onChange={vi.fn()}
+        validation={validateHeadlessConfig(enabledCfg)}
+        frigateBlockedTag={null}
+      />
+    );
+    const noCamSwitch = screen.getByRole("switch", { name: /Set up Frigate NVR/i }) as HTMLInputElement;
+    expect(noCamSwitch.disabled).toBe(false);
+    const modeSelect = document.querySelector("#cfg-frig-mode") as HTMLSelectElement | null;
+    expect(modeSelect).not.toBeNull();
+    expect(modeSelect!.value).toBe("external-only");
+    expect(Array.from(modeSelect!.options).map((o) => o.value)).toEqual(["external-only"]);
+    expect(document.querySelector("#cfg-frig-cams")).toBeNull();
+  });
+
+  it("logs loose local boot images as unverified, rejects unverified boot bundles, and blocks flashing before USB writes when vendor_kernel_boot_b is missing", async () => {
+    const sampleBoot = {
+      bootImg: new Uint8Array([1, 2, 3, 4]),
+      initBootImg: new Uint8Array([5, 6, 7, 8]),
+      vendorBootImg: new Uint8Array([9, 10, 11, 12]),
+      vendorKernelBootImg: new Uint8Array([13, 14, 15, 16]),
+      dtboImg: new Uint8Array([17, 18]),
+      innerVerified: false,
+      outerVerified: false,
+      innerSha256: {},
+    };
+
+    // Loose local images log an explicit unverified warning instead of "Boot set verified"
+    const looseEntry = formatBootSetLogEntry(rangoFixture, sampleBoot, true);
+    expect(looseEntry.level).toBe("warn");
+    expect(looseEntry.message).toContain("Local loose boot images loaded (unverified — no SHA256SUMS.txt)");
+    expect(looseEntry.message).toContain("vendor_kernel_boot.img=");
+    expect(looseEntry.message).not.toContain("Boot set verified");
+
+    // Boot bundle without inner or outer SHA-256 verification warns explicitly instead of claiming verified
+    const unverifiedArchiveEntry = formatBootSetLogEntry(rangoFixture, sampleBoot, false);
+    expect(unverifiedArchiveEntry.level).toBe("warn");
+    expect(unverifiedArchiveEntry.message).toContain("Local boot bundle is missing SHA256SUMS.txt");
+    expect(unverifiedArchiveEntry.message).not.toContain("Boot set verified");
+
+    // Verified boot bundle logs "Boot set verified"
+    const verifiedEntry = formatBootSetLogEntry(rangoFixture, { ...sampleBoot, innerVerified: true }, false);
+    expect(verifiedEntry.level).toBe("ok");
+    expect(verifiedEntry.message).toMatch(/^Boot set verified \(/);
+    expect(verifiedEntry.message).toContain("vendor_kernel_boot.img=");
+
+    // Live InstallStep click: missing vendor_kernel_boot_b must fail BEFORE any USB transferOut
+    const transferOutSpy = vi.fn();
+    let opened = false;
+    const mockUsb = {
+      get opened() {
+        return opened;
+      },
+      manufacturerName: "Google",
+      productName: "Android Bootloader",
+      configuration: { configurationValue: 1 },
+      configurations: [
+        {
+          configurationValue: 1,
+          interfaces: [
+            {
+              interfaceNumber: 0,
+              alternates: [
+                {
+                  alternateSetting: 0,
+                  interfaceClass: 0xff,
+                  interfaceSubclass: 0x42,
+                  interfaceProtocol: 0x03,
+                  endpoints: [
+                    { direction: "in", type: "bulk", endpointNumber: 1 },
+                    { direction: "out", type: "bulk", endpointNumber: 2 },
+                  ],
+                },
+              ],
+            },
+          ],
+        },
+      ],
+      open: async () => {
+        opened = true;
+      },
+      close: async () => {
+        opened = false;
+      },
+      selectConfiguration: async () => undefined,
+      claimInterface: async () => undefined,
+      releaseInterface: async () => undefined,
+      selectAlternateInterface: async () => undefined,
+      transferOut: transferOutSpy,
+      transferIn: vi.fn(),
+    } as unknown as USBDevice;
+
+    const client = new WebUsbFastbootClient();
+    await client.connectDevice(mockUsb);
+
+    const mkFile = (name: string) => {
+      const file = new File([new Uint8Array([1, 2, 3, 4])], name);
+      if (typeof file.arrayBuffer !== "function") {
+        Object.defineProperty(file, "arrayBuffer", {
+          value: async () => new Uint8Array([1, 2, 3, 4]).buffer,
+        });
+      }
+      return file;
+    };
+
+    const selection = {
+      ...createInitialImageSelection(),
+      mode: "local" as const,
+      bootOnly: true,
+      local: {
+        bootBundleFile: null,
+        bootImgFile: mkFile("boot.img"),
+        initBootImgFile: mkFile("init_boot.img"),
+        vendorBootImgFile: mkFile("vendor_boot.img"),
+        vendorKernelBootImgFile: mkFile("vendor_kernel_boot.img"),
+        dtboImgFile: mkFile("dtbo.img"),
+        userdataFile: null,
+      },
+    };
+
+    const preflightMissingVkb: PreflightReport = {
+      deviceCodename: "rango",
+      usbSessionId: client.sessionId,
+      product: "rango",
+      isUserspace: false,
+      unlocked: true,
+      slotCount: 2,
+      currentSlot: "a",
+      recommendedSlot: "a",
+      slots: {
+        a: { slot: "a", successful: "yes", unbootable: "no", retryCount: "7" },
+        b: { slot: "b", successful: "yes", unbootable: "no", retryCount: "7" },
+      },
+      versionBootloader: "rango-1.0",
+      versionBaseband: "g5400",
+      maxDownloadSize: 256 * 1024 * 1024,
+      partitionSizes: {
+        boot_a: 67108864,
+        boot_b: 67108864,
+        init_boot_a: 8388608,
+        init_boot_b: 8388608,
+        vendor_boot_a: 67108864,
+        vendor_boot_b: 67108864,
+        vendor_kernel_boot_a: 67108864,
+        // vendor_kernel_boot_b intentionally omitted!
+        dtbo_a: 16777216,
+        dtbo_b: 16777216,
+        vbmeta_a: 65536,
+        vbmeta_b: 65536,
+        userdata: 100 * 1024 * 1024 * 1024,
+      },
+      serialno: "00000000A1B2C3",
+      predictedFallbackHostname: "rango-a1b2c3",
+      bootloaderAllowlistStatus: "unverified_device",
+      blockingErrors: [],
+      warnings: [],
+    };
+
+    const appendedLogs: FastbootLogEntry[] = [];
+    const mockWorker = { cleanup: vi.fn(async () => undefined) } as unknown as ImagePipelineClient;
+
+    render(
+      <InstallStep
+        device={rangoFixture}
+        releases={[]}
+        imageSelection={selection}
+        config={createDefaultConfig()}
+        preflight={preflightMissingVkb}
+        preflightGatesSatisfied={true}
+        targetSlot="b"
+        client={client}
+        workerClient={() => mockWorker}
+        onAbortWorker={vi.fn()}
+        onSweepScratch={vi.fn(async () => undefined)}
+        logs={[]}
+        outcome={null}
+        onFlashingChange={vi.fn()}
+        onAppendLog={(entry) => appendedLogs.push(entry)}
+        onUncertainDisconnect={vi.fn()}
+        onComplete={vi.fn()}
+        onBack={vi.fn()}
+        onReset={vi.fn()}
+      />
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Start install" }));
+
+    await waitFor(() => {
+      expect(
+        screen.getByText(
+          "Connected device did not report a live partition-size for: vendor_kernel_boot_b (slot b). Refusing to flash."
+        )
+      ).toBeTruthy();
+    });
+
+    expect(
+      appendedLogs.some(
+        (l) => l.level === "error" && l.message.includes("vendor_kernel_boot_b")
+      )
+    ).toBe(true);
+    expect(transferOutSpy).not.toHaveBeenCalled();
+    await client.disconnect();
+  });
+});

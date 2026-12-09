@@ -1719,6 +1719,154 @@ class TestMockedMfcEncodeLifecycle(unittest.TestCase):
             self.assertEqual(rc_def, 0)
             self.assertNotIn("WARNING:", err_default.getvalue())
 
+    def test_single_plane_nv12_encoder_and_dynamic_v4l2_and_tensor_g5_discovery(self) -> None:
+        self.assertNotIn(b"\r", SCRIPT_PATH.read_bytes(), "CRLF detected in mfc-encode")
+        self.assertEqual(ctypes.sizeof(mfc.V4L2FmtDesc), 64)
+        self.assertEqual(mfc.VIDIOC_ENUM_FMT, 0xC0405602)
+
+        # 1. Pure single-plane NV12 packer (fast path + strided/coded_height path)
+        w, h = 32, 32
+        y_src = bytes((row * 5 + col) & 0xFF for row in range(h) for col in range(w))
+        uv_src = bytes((0x80 + row * 3 + col) & 0xFF for row in range(h // 2) for col in range(w))
+        frame = y_src + uv_src
+        dst_fast = bytearray(len(frame))
+        mfc.pack_nv12_single_plane(frame, w, h, dst_fast, w)
+        self.assertEqual(bytes(dst_fast), frame)
+
+        stride, coded_h = 48, 36
+        dst_strided = bytearray(b"\xEE" * (stride * coded_h * 3 // 2))
+        mfc.pack_nv12_single_plane(frame, w, h, dst_strided, stride, coded_h)
+        for row in range(h):
+            off = row * stride
+            self.assertEqual(bytes(dst_strided[off : off + w]), y_src[row * w : (row + 1) * w])
+        uv_base = stride * coded_h
+        for row in range(h // 2):
+            off = uv_base + row * stride
+            self.assertEqual(bytes(dst_strided[off : off + w]), uv_src[row * w : (row + 1) * w])
+
+        # 2. Non-Exynos V4L2 M2M encoder rejecting NM12 -> falls back to 1-plane NV12 + VIDIOC_ENCODER_CMD(STOP)
+        class _FakeSinglePlaneVenusDriver(_FakeMfcDriver):
+            def ioctl(self, fd: int, req: int, arg: object) -> int:
+                if fd == self.video_fd and req == mfc.VIDIOC_S_FMT:
+                    assert isinstance(arg, mfc.V4L2Format)
+                    if arg.type == mfc.V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE:
+                        if arg.fmt.pix_mp.pixelformat == mfc.PIX_FMT_NV12M:
+                            raise OSError(errno.EINVAL, "NM12 unsupported, use NV12")
+                        if arg.fmt.pix_mp.pixelformat != mfc.PIX_FMT_NV12:
+                            raise OSError(errno.EINVAL, "expected NV12")
+                        self.width = int(arg.fmt.pix_mp.width)
+                        self.height = int(arg.fmt.pix_mp.height)
+                        self.y_stride = self.width + self.stride_pad
+                        self.out_fmt_set = True
+                        self.events.append(("S_FMT", "OUT_NV12"))
+                        return 0
+                if fd == self.video_fd and req == mfc.VIDIOC_G_FMT:
+                    assert isinstance(arg, mfc.V4L2Format)
+                    arg.fmt.pix_mp.width = self.width
+                    arg.fmt.pix_mp.height = self.height
+                    arg.fmt.pix_mp.pixelformat = mfc.PIX_FMT_NV12
+                    arg.fmt.pix_mp.num_planes = 1
+                    arg.fmt.pix_mp.plane_fmt[0].bytesperline = self.y_stride
+                    arg.fmt.pix_mp.plane_fmt[0].sizeimage = self.y_stride * self.height * 3 // 2
+                    self.events.append(("G_FMT", "OUT_NV12"))
+                    return 0
+                return super().ioctl(fd, req, arg)
+
+        venus_drv = _FakeSinglePlaneVenusDriver(
+            driver_name=b"qcom-venus",
+            card_name=b"Qualcomm Venus",
+            stride_pad=16,
+            pipeline_delay=1,
+            eos_mode="flag_last",
+        )
+        out_buf = io.BytesIO()
+        with self._run_with_driver(venus_drv):
+            with mfc.ExynosMfcEncoder(w, h, "h264", device="/dev/video33", out_buffers=2, cap_buffers=2) as enc:
+                self.assertEqual(enc._out_num_planes, 1)
+                self.assertEqual(enc._out_pixfmt, mfc.PIX_FMT_NV12)
+                for idx in range(3):
+                    fr = bytes([0x10 + idx]) * (w * h) + b"\x80" * (w * (h // 2))
+                    enc.encode_frame(fr, out_buf)
+                enc.flush(out_buf)
+                self.assertEqual(enc.packets_emitted, 3)
+
+        self.assertIn(("S_FMT", "OUT_NV12"), venus_drv.events)
+        self.assertIn(("ENCODER_CMD", mfc.V4L2_ENC_CMD_STOP), venus_drv.events)
+        self.assertEqual(venus_drv.open_fds, set())
+        # 2 single-plane OUT + 2 CAP = 4 DMA-BUFs + heap + video = 6 fds closed
+        self.assertEqual(len(venus_drv.closed_fds), 6)
+        self.assertEqual([cid for cid, _ in venus_drv.ctrl_attempts if 0x00992000 <= cid < 0x00993000], [])
+
+        # 3. Dynamic V4L2 M2M encoder discovery (GS101 skipping -secure, Qualcomm Venus) + Tensor G5 VPU diagnostic
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            sysfs = root / "sys"
+            dev_dir = root / "dev"
+            dev_dir.mkdir()
+
+            def _add_v4l2(vid: str, name: str, drv: str) -> None:
+                (dev_dir / vid).write_text("", encoding="utf-8")
+                vdir = sysfs / "class" / "video4linux" / vid
+                (vdir / "device").mkdir(parents=True)
+                (vdir / "name").write_text(f"{name}\n", encoding="utf-8")
+                ddir = sysfs / "drivers" / drv
+                ddir.mkdir(parents=True, exist_ok=True)
+                (vdir / "device" / "driver").symlink_to(ddir)
+
+            # Secure nodes must be ignored; non-secure encoder discovered dynamically
+            _add_v4l2("video6", "s5p-mfc-dec", "s5p-mfc")
+            _add_v4l2("video8", "s5p-mfc-enc-secure", "s5p-mfc")
+            _add_v4l2("video33", "qcom-venus-encoder", "qcom-venus")
+            self.assertEqual(
+                mfc.resolve_encoder_device(None, sysfs_root=sysfs, dev_dir=dev_dir, proc_modules=root / "no_mods", vendor_root=root / "no_v", probe_ioctl=False),
+                str(dev_dir / "video33"),
+            )
+
+            # Tensor G5 (rango): no V4L2 M2M, vpu_codec + video_codec + jpu_codec present -> clear diagnostic
+            g5_sys = root / "g5_sys"
+            g5_dev = root / "g5_dev"
+            g5_dev.mkdir()
+            (g5_sys / "class" / "vpu_codec" / "vpu0").mkdir(parents=True)
+            (g5_dev / "vpu0").write_text("", encoding="utf-8")
+            (g5_sys / "class" / "video_codec" / "bigo").mkdir(parents=True)
+            (g5_dev / "bigo").write_text("", encoding="utf-8")
+            g5_mods = root / "g5_mods"
+            g5_mods.write_text("vpu 122880 0 - Live 0x0\nbigo 65536 0 - Live 0x0\n", encoding="utf-8")
+            g5_vendor = root / "g5_vendor"
+            (g5_vendor / "lib64").mkdir(parents=True)
+            (g5_vendor / "bin" / "hw").mkdir(parents=True)
+            (g5_vendor / "lib64" / "libgc2_vdi_vpu.so").write_bytes(b"\x7fELF")
+            (g5_vendor / "bin" / "hw" / "google.hardware.media.c2@3.0-service").write_bytes(b"\x7fELF")
+
+            info = mfc.discover_video_backends(
+                sysfs_root=g5_sys, dev_dir=g5_dev, proc_modules=g5_mods, vendor_root=g5_vendor, probe_ioctl=False
+            )
+            self.assertEqual(info["backend"], "tensor-g5-custom")
+            self.assertTrue(info["tensor_g5"]["vpu"]["present"])
+            self.assertTrue(info["tensor_g5"]["vpu"]["codec2_lib_present"])
+            self.assertTrue(info["tensor_g5"]["vpu"]["codec2_service_present"])
+            self.assertTrue(info["tensor_g5"]["bigocean"]["present"])
+
+            with self.assertRaises(RuntimeError) as ctx:
+                mfc.resolve_encoder_device(
+                    None, sysfs_root=g5_sys, dev_dir=g5_dev, proc_modules=g5_mods, vendor_root=g5_vendor, probe_ioctl=False
+                )
+            msg = str(ctx.exception)
+            self.assertIn("vpu0", msg)
+            self.assertIn("bigo", msg)
+            self.assertIn("libgc2_vdi_vpu.so", msg)
+            self.assertIn("google.hardware.media.c2@3.0-service", msg)
+
+            # `--info --json` CLI works without `-o/--output`
+            info_out = io.StringIO()
+            with (
+                mock.patch.object(mfc, "discover_video_backends", return_value=info),
+                contextlib.redirect_stdout(info_out),
+            ):
+                rc_info = mfc.main(["--info", "--json"])
+            self.assertEqual(rc_info, 0)
+            self.assertEqual(json.loads(info_out.getvalue())["backend"], "tensor-g5-custom")
+
 
 if __name__ == "__main__":
     unittest.main()

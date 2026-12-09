@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
 # Deploy Frigate NVR on headless-phone:
 #   - Pixel 6 / 6 Pro (GS101): Google Tensor Edge TPU (/dev/abrolhos) via Frigate's
-#     built-in ZMQ detector + 1-2 internal cameras via camera-ctl + Exynos MFC H.264
+#     built-in ZMQ detector + 1-2 internal cameras via camera-ctl + Exynos MFC H.264 (/dev/video7)
+#   - Pixel 10 Pro Fold (rango / Tensor G5): external LAN RTSP cameras (--no-camera)
+#     with multi-core CPU or ONNX detection (until a Chips&Media WAVE VPU encoder
+#     backend and Buenos TPU compile+infer path are verified)
 #   - Non-GS101 devices (e.g. Sony Xperia 1 IV / pdx223): external LAN RTSP cameras
 #     with Frigate's built-in multi-core CPU or ONNX object detector (auto-detected)
 #
@@ -12,10 +15,10 @@
 #
 # Camera selection (required on Pixel GS101 unless --teardown; non-GS101 defaults to --no-camera):
 #   --cameras LIST    1 or 2 comma-separated Pixel internal cameras (aliases, raw specs, or name=spec):
-#                       Aliases (Pixel 6 Pro):
+#                       Aliases (Pixel 6 / 6 Pro GS101):
 #                         ultrawide (0.3), telephoto/tele (0.4), wide (0.2),
 #                         rear (0), front (1)
-#                       Valid 2-camera pairs (GS101 ISP supports 2 concurrent sensors):
+#                       Valid 2-camera pairs (ISP supports 2 concurrent sensors):
 #                         ultrawide,telephoto  | wide,ultrawide | wide,telephoto | rear,front
 #                       Custom names:
 #                         --cameras yard=ultrawide,gate=telephoto
@@ -41,8 +44,8 @@
 #   --detect-width W  Frigate detect width (default: auto 960x720 at 1600x1200; <= --width;
 #                     requires --force-config if config.yml already exists)
 #   --detect-height H Frigate detect height (default: auto aspect-preserving; <= --height)
-#   --fps F           Camera capture & MFC encode FPS (default: 10)
-#   --bitrate BPS     MFC H.264 bitrate in bps per stream (default: 3000000)
+#   --fps F           Camera capture & Exynos MFC HW H.264 encode FPS (default: 10)
+#   --bitrate BPS     Exynos MFC HW H.264 bitrate in bps per stream (default: 3000000)
 #   --night-mode M    Color night-vision AE: off (default), auto, or on
 #   --max-exposure-ms N Max shutter ms in night mode 33..500 (default: 200)
 #   --max-iso N       Max sensor ISO in night mode 400..10000 (default: 4800)
@@ -160,7 +163,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 if [[ "$(id -u)" -ne 0 ]]; then
-  echo "ERROR: run with sudo (required for systemd and Docker setup)" >&2
+  echo "ERROR: run with sudo (required for systemd, Docker, and hardware device setup)" >&2
   exit 1
 fi
 
@@ -233,7 +236,9 @@ if [[ "${DO_TEARDOWN}" == "1" ]]; then
   exit 0
 fi
 
-# Auto-detect Pixel GS101 hardware capabilities (Tensor Edge TPU and internal camera ISP + MFC).
+# Auto-detect Pixel GS101 Tensor Edge TPU (/dev/abrolhos) and GS101 internal
+# camera ISP + Exynos MFC hardware capabilities. On Tensor G5 (rango), default
+# to multi-core CPU detection until Buenos compile+infer is verified end-to-end.
 if [[ "${HEADLESS_FRIGATE_FORCE_GS101_TPU:-}" == "0" || "${HEADLESS_FRIGATE_FORCE_GS101_TPU:-}" == "1" ]]; then
   HAS_GS101_TPU="${HEADLESS_FRIGATE_FORCE_GS101_TPU}"
 elif [[ -c /dev/abrolhos && -x /usr/local/lib/headless-tpu/headless-tpu-worker ]]; then
@@ -255,8 +260,33 @@ if [[ "${HAS_CAMERA_FLAG}" == "1" && "${HAS_NO_CAMERA_FLAG}" == "1" ]]; then
   exit 2
 fi
 
+HOST_DEVICE=""
+HOST_SOC=""
+DEVICE_FILE="${HEADLESS_DEVICE_FILE:-/etc/headless-phone/device}"
+DEVICE_CONF="${HEADLESS_DEVICE_CONF:-/etc/headless-phone/device.conf}"
+if [[ -r "${DEVICE_FILE}" ]]; then
+  HOST_DEVICE="$(tr -d '[:space:]' < "${DEVICE_FILE}")"
+fi
+if [[ -r "${DEVICE_CONF}" ]]; then
+  while IFS='=' read -r k v; do
+    v="${v%\"}"
+    v="${v#\"}"
+    v="${v%\'}"
+    v="${v#\'}"
+    case "${k}" in
+      DEVICE_CODENAME|DEVICE) [[ -z "${HOST_DEVICE}" ]] && HOST_DEVICE="${v}" ;;
+      DEVICE_SOC) HOST_SOC="${v}" ;;
+    esac
+  done < "${DEVICE_CONF}"
+fi
+
 ENABLE_CAMERA="1"
 if [[ "${HAS_CAMERA_FLAG}" == "1" ]]; then
+  if [[ "${HOST_DEVICE}" == "rango" || "${HOST_SOC}" == "lga" ]]; then
+    echo "ERROR: internal camera Frigate publishing is not supported on ${HOST_DEVICE:-rango} (Tensor G5 / lga): mfc-encode requires Exynos MFC V4L2 M2M and does not yet implement a Chips&Media WAVE VPU (/dev/vpu) encoder backend." >&2
+    echo "Use --no-camera for external LAN RTSP cameras (defaults to multi-core CPU detection on rango)." >&2
+    exit 1
+  fi
   if [[ "${HAS_GS101_CAMERA}" != "1" ]]; then
     echo "ERROR: internal camera ISP capture (--cameras/--camera) requires Pixel GS101 hardware (/usr/local/lib/headless-camera/headless-camera-worker and /dev/video7)." >&2
     echo "On this device, run with --no-camera and external LAN RTSP cameras (e.g. --no-camera --rtsp-camera front=rtsp://...)." >&2
@@ -278,21 +308,20 @@ Inspect the sensors on this phone:
   sudo camera-ctl setup && sudo camera-ctl list-cameras
 
 Examples:
-  # Rear Ultrawide + Rear 4x Telephoto simultaneously (Pixel 6 Pro):
+  # Rear Ultrawide + Rear Telephoto simultaneously (Pixel 6 Pro):
   sudo bash examples/frigate/setup.sh --cameras ultrawide,telephoto
 
   # Rear + Front simultaneously (Pixel 6 / 6 Pro):
   sudo bash examples/frigate/setup.sh --cameras rear,front
 
-  # Single front camera:
+  # Single front camera (Pixel 6 / 6 Pro):
   sudo bash examples/frigate/setup.sh --cameras front
 
-  # External LAN RTSP cameras only (Tensor Edge TPU detector without phone camera):
+  # External LAN RTSP cameras only (TPU on GS101; multi-core CPU/ONNX on rango & mainline):
   sudo bash examples/frigate/setup.sh --no-camera
 EOF
   exit 2
 fi
-
 normalize_uint() {
   local raw="$1"
   if [[ ! "${raw}" =~ ^[0-9]+$ ]]; then
@@ -456,8 +485,8 @@ if [[ "${DETECTOR_MODE}" == "auto" ]]; then
 else
   DETECTOR="${DETECTOR_MODE}"
   if [[ "${DETECTOR}" == "tpu" && "${HAS_GS101_TPU}" != "1" ]]; then
-    echo "ERROR: --detector tpu requires Google Tensor Edge TPU hardware (/dev/abrolhos and /usr/local/lib/headless-tpu/headless-tpu-worker)." >&2
-    echo "Re-run with --detector cpu (or --detector auto) on non-GS101 devices." >&2
+    echo "ERROR: --detector tpu requires Pixel GS101 Tensor Edge TPU hardware (/dev/abrolhos and /usr/local/lib/headless-tpu/headless-tpu-worker)." >&2
+    echo "Re-run with --detector cpu (or --detector auto) on this device." >&2
     exit 2
   fi
 fi
@@ -751,7 +780,7 @@ if [[ "${FORCE_CONFIG}" == "0" && -f "${CONFIG_PATH}" ]]; then
   if [[ "${CONFIG_DETECTOR}" == "tpu" && "${DETECTOR:-}" != "tpu" ]]; then
     echo "ERROR: existing ${CONFIG_PATH} is configured for detector 'tpu' (type: zmq), which conflicts with resolved detector '${DETECTOR:-cpu}'." >&2
     if [[ "${DETECTOR_MODE:-auto}" == "auto" ]]; then
-      echo "Tensor Edge TPU hardware (/dev/abrolhos) is currently unavailable; continuing would stop frigate-tpu.service while config.yml still expects it." >&2
+      echo "Pixel GS101 Tensor Edge TPU hardware (/dev/abrolhos) is currently unavailable; continuing would stop frigate-tpu.service while config.yml still expects it." >&2
       echo "Restore TPU access or re-run with --detector ${DETECTOR:-cpu} --force-config to rewrite ${CONFIG_PATH}." >&2
     else
       echo "Pass --force-config to rewrite ${CONFIG_PATH} for --detector ${DETECTOR:-cpu}, or match the existing detector." >&2
@@ -1071,7 +1100,7 @@ if [[ "${ENABLE_CAMERA}" == "1" ]]; then
   fi
   cat > /etc/systemd/system/frigate-camera.service <<EOF
 [Unit]
-Description=Frigate NVR Pixel Internal Camera + Exynos MFC H.264 Publisher
+Description=Frigate NVR Pixel Internal Camera + Hardware H.264 (Exynos MFC) Publisher
 After=mount-vendor.service docker.service
 
 [Service]

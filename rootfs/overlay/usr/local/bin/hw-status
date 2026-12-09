@@ -3,9 +3,10 @@
 
 Audits onboard hardware subsystems using lightweight kernel/sysfs/devnode probes
 without disturbing active workloads. On GS101 (Pixel 6 / 6 Pro) emits the full
-22-subsystem GS101 hardware matrix; on other SoCs (e.g. Qualcomm SM8150 Pixel 4,
-Tensor G5 Laguna Pixel 10) emits portable Linux subsystem checks driven by
-`/etc/headless-phone/device.conf`.
+22-subsystem GS101 hardware matrix; on Tensor G5 Laguna (Pixel 10 Pro Fold /
+`rango` / `lga`) emits the full 28-subsystem Tensor G5 hardware matrix; on other
+SoCs (e.g. Qualcomm SM8150 Pixel 4, SM8450 Xperia 1 IV) emits portable Linux
+subsystem checks driven by `/etc/headless-phone/device.conf`.
 
 License: AGPL-3.0-only
 """
@@ -14,12 +15,19 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import pathlib
 import re
+import struct
 import sys
 from typing import Any
 
 _TRAILING_NUM_RE = re.compile(r"(\d+)$")
+_BITS_PER_LONG = (struct.calcsize("L") * 8) if os.name == "posix" else 64
+_EV_KEY = 0x01
+_EV_SW = 0x05
+_EV_FF = 0x15
+_SW_LID = 0x00
 
 
 def _num_sort_key(path: pathlib.Path) -> tuple[int, str]:
@@ -36,6 +44,108 @@ def _read_text(path: pathlib.Path) -> str | None:
         return val if val else None
     except (OSError, TypeError):
         return None
+
+
+def _safe_exists(path: pathlib.Path) -> bool:
+    try:
+        return path.exists()
+    except OSError:
+        return False
+
+
+def _safe_is_dir(path: pathlib.Path) -> bool:
+    try:
+        return path.is_dir()
+    except OSError:
+        return False
+
+
+def _safe_is_file(path: pathlib.Path) -> bool:
+    try:
+        return path.is_file()
+    except OSError:
+        return False
+
+
+def _safe_iterdir(path: pathlib.Path) -> list[pathlib.Path]:
+    try:
+        if not path.is_dir():
+            return []
+        return sorted(path.iterdir())
+    except OSError:
+        return []
+
+
+def _safe_glob(path: pathlib.Path, pattern: str) -> list[pathlib.Path]:
+    try:
+        if not path.is_dir():
+            return []
+        return sorted(path.glob(pattern))
+    except OSError:
+        return []
+
+
+def _read_driver_name(dev_dir: pathlib.Path) -> str | None:
+    drv = dev_dir / "driver"
+    try:
+        if drv.is_symlink():
+            return drv.resolve().name
+        if drv.is_dir():
+            return drv.resolve().name
+    except OSError:
+        pass
+    uevent = _read_text(dev_dir / "uevent")
+    if uevent:
+        for line in uevent.splitlines():
+            if line.startswith("DRIVER="):
+                val = line.split("=", 1)[1].strip()
+                if val:
+                    return val
+    return None
+
+
+def _loaded_modules(proc: pathlib.Path) -> set[str]:
+    raw = _read_text(proc / "modules")
+    if not raw:
+        return set()
+    mods: set[str] = set()
+    for line in raw.splitlines():
+        parts = line.split()
+        if parts:
+            mods.add(parts[0].strip().lower().replace("-", "_"))
+    return mods
+
+
+def _parse_capability_bitmap(text: str | None, *, word_bits: int = _BITS_PER_LONG) -> int | None:
+    if not text:
+        return None
+    tokens = text.strip().split()
+    if not tokens:
+        return 0
+    mask = 0
+    for tok in tokens:
+        try:
+            word = int(tok, 16)
+        except ValueError:
+            return None
+        mask = (mask << word_bits) | word
+    return mask
+
+
+def _normalize_freq_mhz(raw: str | None) -> int | None:
+    if not raw:
+        return None
+    try:
+        val = int(raw.split()[0], 10)
+    except ValueError:
+        return None
+    if val < 0:
+        return None
+    if val >= 10_000_000:
+        return (val + 500_000) // 1_000_000
+    if val > 10_000:
+        return (val + 500) // 1_000
+    return val
 
 
 def _read_device_conf(root: pathlib.Path) -> dict[str, str]:
@@ -75,15 +185,204 @@ def _find_all_inputs_by_any_name(
     substrs: tuple[str, ...],
     input_sysfs: pathlib.Path,
 ) -> list[tuple[str, str]]:
-    if not input_sysfs.is_dir():
+    if not _safe_is_dir(input_sysfs):
         return []
     needles = tuple(s.upper() for s in substrs)
     matches: list[tuple[str, str]] = []
-    for entry in sorted(input_sysfs.glob("event*"), key=_num_sort_key):
+    for entry in sorted(_safe_glob(input_sysfs, "event*"), key=_num_sort_key):
         name = _read_text(entry / "device" / "name")
-        if name and any(n in name.upper() for n in needles):
+        if not name:
+            continue
+        name_u = name.upper()
+        if any(tok in name_u for tok in ("HALL", "HINGE", "LID")):
+            continue
+        ev_mask = _parse_capability_bitmap(_read_text(entry / "device" / "capabilities" / "ev"))
+        if ev_mask is not None and not ((ev_mask >> _EV_KEY) & 1):
+            continue
+        if any(n in name_u for n in needles):
             matches.append((f"/dev/input/{entry.name}", name))
     return matches
+
+
+def _find_input_ff_haptics(input_sysfs: pathlib.Path) -> tuple[str | None, str | None]:
+    """Discover a Linux input-ff (EV_FF) haptics device such as Cirrus CS40L26."""
+    if not _safe_is_dir(input_sysfs):
+        return None, None
+    tier0: list[tuple[str, str]] = []
+    tier1: list[tuple[str, str]] = []
+    tier2: list[tuple[str, str]] = []
+    for entry in _safe_glob(input_sysfs, "event*"):
+        name = _read_text(entry / "device" / "name") or ""
+        name_l = name.lower()
+        ev_raw = _read_text(entry / "device" / "capabilities" / "ev")
+        ev_mask = _parse_capability_bitmap(ev_raw)
+        has_ff = ev_mask is not None and bool((ev_mask >> _EV_FF) & 1)
+        dev_path = f"/dev/input/{entry.name}"
+        if ("cs40l26" in name_l or "cs40l27" in name_l) and (ev_mask is None or has_ff):
+            tier0.append((dev_path, name or entry.name))
+        elif has_ff and ("vibrator" in name_l or "haptic" in name_l or "lra" in name_l):
+            tier1.append((dev_path, name or entry.name))
+        elif has_ff:
+            tier2.append((dev_path, name or entry.name))
+    for tier in (tier0, tier1, tier2):
+        if tier:
+            return tier[0]
+    return None, None
+
+
+def _find_hinge_hall_input(input_sysfs: pathlib.Path) -> tuple[str | None, str | None]:
+    """Discover foldable hinge Hall / SW_LID input switch device."""
+    if not _safe_is_dir(input_sysfs):
+        return None, None
+    tier0: list[tuple[str, str]] = []
+    tier1: list[tuple[str, str]] = []
+    for entry in _safe_glob(input_sysfs, "event*"):
+        name = _read_text(entry / "device" / "name") or ""
+        name_l = name.lower()
+        ev_mask = _parse_capability_bitmap(_read_text(entry / "device" / "capabilities" / "ev"))
+        sw_mask = _parse_capability_bitmap(_read_text(entry / "device" / "capabilities" / "sw"))
+        has_ev_sw = ev_mask is not None and bool((ev_mask >> _EV_SW) & 1)
+        has_sw_lid = sw_mask is not None and bool((sw_mask >> _SW_LID) & 1)
+        dev_path = f"/dev/input/{entry.name}"
+        if any(tok in name_l for tok in ("hall", "hinge", "lid")) and (sw_mask is None or has_sw_lid):
+            tier0.append((dev_path, name or entry.name))
+        elif has_ev_sw and has_sw_lid:
+            tier1.append((dev_path, name or entry.name))
+    for tier in (tier0, tier1):
+        if tier:
+            return tier[0]
+    return None, None
+
+
+def _iter_tty_device_ancestors(tty_entry: pathlib.Path, max_parents: int = 3) -> list[pathlib.Path]:
+    """Return `tty_entry/device` (resolved) and up to `max_parents` sysfs parent dirs.
+
+    Linux 6.18 `serial-base` nests serial ports under `<ctrl>/<ctrl>:0/<ctrl>:0.0`,
+    so the UART platform driver (e.g. `goog-dw-apb-uart` or `serial8250`) and its
+    `of_node/compatible` live on an ancestor directory rather than directly on `device`.
+    """
+    dev_dir = tty_entry / "device"
+    if not _safe_exists(dev_dir):
+        return []
+    try:
+        tty_resolved = tty_entry.resolve()
+        cur = dev_dir.resolve()
+    except OSError:
+        return [dev_dir]
+
+    stop_names = {"platform", "devices", "sys", "bus", "class", ""}
+    stop_drivers = {
+        "serial8250",
+        "goog-dw-apb-uart",
+        "goog_dw_apb_uart",
+        "google_8250_dw",
+        "google-8250-dw",
+        "google-8250",
+        "google_8250",
+        "dw-apb-uart",
+        "btbcm",
+        "nitrous",
+        "hci_uart",
+    }
+    nodes: list[pathlib.Path] = []
+    for step in range(max_parents + 1):
+        nodes.append(cur)
+        drv = (_read_driver_name(cur) or "").lower()
+        if drv in stop_drivers:
+            break
+        if step >= max_parents:
+            break
+        parent = cur.parent
+        if parent == cur or parent == tty_resolved or parent.name in stop_names:
+            break
+        cur = parent
+    return nodes
+
+
+def _tty_sort_key(entry: pathlib.Path) -> tuple[str, int, str]:
+    name = entry.name
+    for prefix in ("ttySAC", "ttyAMA", "ttyHS", "ttyS"):
+        if name.startswith(prefix) and name[len(prefix) :].isdigit():
+            return (prefix, int(name[len(prefix) :]), name)
+    return (name, 0, name)
+
+
+def _find_lga_bt_uart(root: pathlib.Path) -> str | None:
+    """Discover Tensor G5 Broadcom Bluetooth UART (`goog-dw-apb-uart` / `google_8250_dw` / `nitrous`)."""
+    tty_sysfs = root / "sys" / "class" / "tty"
+    bt_drivers = {"btbcm", "nitrous", "hci_uart"}
+    dw_drivers = {
+        "goog-dw-apb-uart",
+        "goog_dw_apb_uart",
+        "google_8250_dw",
+        "google-8250-dw",
+        "google-8250",
+        "google_8250",
+        "dw-apb-uart",
+    }
+    dw_compat_tokens = (
+        "goog,goog-dw-apb-uart",
+        "goog-dw-apb-uart",
+        "google_8250_dw",
+        "google-8250",
+        "google,8250",
+    )
+    ignored_drivers = {"serial8250"}
+    consoles: set[str] = set()
+    active_con = _read_text(tty_sysfs / "console" / "active")
+    if active_con:
+        consoles.update(tok.strip() for tok in active_con.split() if tok.strip())
+    cmdline = _read_text(root / "proc" / "cmdline")
+    if cmdline:
+        for tok in cmdline.split():
+            if tok.startswith("console="):
+                con_dev = tok.split("=", 1)[1].split(",", 1)[0].strip()
+                if con_dev:
+                    consoles.add(con_dev)
+    dw_fallback: str | None = None
+    for entry in sorted(_safe_glob(tty_sysfs, "tty*"), key=_tty_sort_key):
+        tname = entry.name
+        if not tname.startswith(("ttyS", "ttySAC", "ttyHS", "ttyAMA")):
+            continue
+        if _read_text(entry / "type") == "0":
+            continue
+        ancestors = _iter_tty_device_ancestors(entry, max_parents=3)
+        if not ancestors:
+            continue
+        if any((_read_driver_name(node) or "").lower() in ignored_drivers for node in ancestors):
+            continue
+        is_bt = False
+        is_dw = False
+        for node in ancestors:
+            drv = (_read_driver_name(node) or "").lower()
+            compat = (_read_text(node / "of_node" / "compatible") or "").replace("\x00", " ").lower()
+            uevent = (_read_text(node / "uevent") or "").replace("\x00", " ").lower()
+            combined = f"{drv} {compat} {uevent}"
+            if drv in bt_drivers or any(tok in combined for tok in ("nitrous", "btbcm", "bluetooth")):
+                is_bt = True
+                break
+            of_node = node / "of_node"
+            if _safe_is_dir(of_node):
+                for sub in _safe_iterdir(of_node):
+                    if _safe_is_dir(sub):
+                        sub_compat = (_read_text(sub / "compatible") or "").replace("\x00", " ").lower()
+                        sub_combined = f"{sub.name.lower()} {sub_compat}"
+                        if any(tok in sub_combined for tok in ("nitrous", "btbcm", "bluetooth")):
+                            is_bt = True
+                            break
+                if is_bt:
+                    break
+            if drv in dw_drivers or any(tok in combined for tok in dw_compat_tokens):
+                is_dw = True
+        if is_bt:
+            return f"/dev/{tname}"
+        if is_dw and tname not in consoles and dw_fallback is None:
+            dw_fallback = f"/dev/{tname}"
+    if dw_fallback is not None:
+        return dw_fallback
+    if _safe_exists(root / "dev" / "ttySAC16"):
+        return "/dev/ttySAC16"
+    return None
 
 
 def _has_net_iface(prefix_list: tuple[str, ...], net_sysfs: pathlib.Path) -> list[str]:
@@ -275,11 +574,32 @@ def _collect_generic_status(root: pathlib.Path, dev_info: dict[str, str]) -> dic
             if wls_psy is None and ((ptype and ptype.lower() == "wireless") or ps.name.lower() == "wireless"):
                 wls_psy = ps
 
-    vib_present = (sysfs / "class" / "leds" / "vibrator" / "activate").exists() or (
+    vib_present = _safe_exists(sysfs / "class" / "leds" / "vibrator" / "activate") or _safe_exists(
         sysfs / "class" / "leds" / "vibrator" / "trigger"
-    ).exists()
+    )
+    ff_path, ff_name = (None, None) if vib_present else _find_input_ff_haptics(sysfs / "class" / "input")
+    haptics_ready = vib_present or ff_path is not None
+    if vib_present:
+        haptics_detail = "/sys/class/leds/vibrator"
+    elif ff_path is not None:
+        haptics_detail = f"{ff_name} ({ff_path}, EV_FF)"
+    else:
+        haptics_detail = "no vibrator/input-ff haptics node"
+
     btn_matches = _find_all_inputs_by_any_name(
-        ("gpio_keys", "gpio-keys", "pmic_pwrkey", "pmic_resin", "pm8941_pwrkey", "pon", "volume", "pwrkey"),
+        (
+            "gpio_keys",
+            "gpio-keys",
+            "pmic_pwrkey",
+            "pmic_resin",
+            "pm8941_pwrkey",
+            "da9188",
+            "max77779",
+            "s2mpg",
+            "pon",
+            "volume",
+            "pwrkey",
+        ),
         sysfs / "class" / "input",
     )
     btn_detail = (
@@ -366,8 +686,8 @@ def _collect_generic_status(root: pathlib.Path, dev_info: dict[str, str]) -> dic
             "detail": bat_detail,
         },
         "haptics": {
-            "ready": vib_present,
-            "detail": "/sys/class/leds/vibrator" if vib_present else "no vibrator sysfs node",
+            "ready": haptics_ready,
+            "detail": haptics_detail,
         },
         "buttons": {
             "ready": bool(btn_matches),
@@ -440,12 +760,413 @@ def _collect_generic_status(root: pathlib.Path, dev_info: dict[str, str]) -> dic
     }
 
 
+def _collect_lga_status(root: pathlib.Path, dev_info: dict[str, str]) -> dict[str, Any]:
+    """Collect hardware subsystem readiness for Tensor G5 Laguna (`lga` / Pixel 10 Pro Fold `rango`)."""
+    dev = root / "dev"
+    sysfs = root / "sys"
+    proc = root / "proc"
+    vendor = root / "vendor"
+    ps_sysfs = sysfs / "class" / "power_supply"
+    input_sysfs = sysfs / "class" / "input"
+    modules = _loaded_modules(proc)
+
+    # Watchdog (google_wdt / /dev/watchdog0)
+    wdt_entries = _safe_glob(sysfs / "class" / "watchdog", "watchdog*")
+    wdt_dev_exists = _safe_exists(dev / "watchdog0")
+    wdt_id = _read_text(wdt_entries[0] / "identity") if wdt_entries else None
+    wdt_ready = wdt_dev_exists or bool(wdt_entries)
+    if wdt_ready:
+        wdt_node = f"/dev/{wdt_entries[0].name}" if wdt_entries else "/dev/watchdog0"
+        wdt_label = wdt_id or ("google_wdt" if "google_wdt" in modules else "watchdog")
+        wdt_detail = f"{wdt_label} ({wdt_node})"
+    else:
+        wdt_detail = "google_wdt (/dev/watchdog0 missing)"
+
+    # ODPM power meters (cpm:ODPM)
+    odpm_chips: list[str] = []
+    odpm_rail_count = 0
+    for iio_dev in _safe_glob(sysfs / "bus" / "iio" / "devices", "iio:device*"):
+        if not _safe_is_file(iio_dev / "energy_value"):
+            continue
+        chip = _read_text(iio_dev / "name") or ""
+        has_enabled = _safe_is_file(iio_dev / "enabled_rails")
+        if "odpm" not in chip.lower() and not has_enabled:
+            continue
+        odpm_chips.append(chip or iio_dev.name)
+        rails_txt = _read_text(iio_dev / "enabled_rails") or _read_text(iio_dev / "energy_value") or ""
+        odpm_rail_count += sum(1 for ln in rails_txt.splitlines() if ln.strip().startswith("CH"))
+
+    # Battery / BMS (battery, dualbatt, maxfg_base, maxfg_secondary, google,charger)
+    bms_known = ("battery", "dualbatt", "dual_battery", "maxfg_base", "maxfg_secondary")
+    bms_found: list[str] = []
+    primary_bat_dir: pathlib.Path | None = None
+    for name in bms_known:
+        p = ps_sysfs / name
+        if _safe_is_dir(p):
+            bms_found.append(name)
+            if primary_bat_dir is None:
+                primary_bat_dir = p
+    for ps in _safe_iterdir(ps_sysfs):
+        if ps.name in bms_found or not _safe_is_dir(ps):
+            continue
+        if (_read_text(ps / "type") or "").lower() == "battery":
+            bms_found.append(ps.name)
+            if primary_bat_dir is None:
+                primary_bat_dir = ps
+
+    gcharger_dir = sysfs / "devices" / "platform" / "google,charger"
+    chg_start = _read_text(gcharger_dir / "charge_start_level") or _read_text(
+        ps_sysfs / "battery" / "charge_control_start_threshold"
+    )
+    chg_stop = _read_text(gcharger_dir / "charge_stop_level") or _read_text(
+        ps_sysfs / "battery" / "charge_control_end_threshold"
+    )
+    bms_ready = bool(bms_found)
+    if bms_ready and primary_bat_dir is not None:
+        cap = _read_text(primary_bat_dir / "capacity")
+        st = _read_text(primary_bat_dir / "status")
+        limits_str = f", limits={chg_start}-{chg_stop}%" if (chg_start and chg_stop) else ""
+        bms_detail = (
+            f"{primary_bat_dir.name} {cap or '?'}% ({st or 'unknown'}), "
+            f"supplies=[{', '.join(bms_found)}]{limits_str}"
+        )
+    else:
+        bms_detail = "no battery/dualbatt/maxfg power_supply"
+
+    # Qi2 wireless charging (google_wlc / cps4041 + wireless power_supply)
+    wireless_psy = ps_sysfs / "wireless"
+    wlc_ready = _safe_is_dir(wireless_psy)
+    if wlc_ready:
+        wlc_ctrl = wireless_psy / "device"
+        wlc_drv = _read_driver_name(wlc_ctrl) if _safe_exists(wlc_ctrl) else None
+        if not wlc_drv:
+            if "google_wlc" in modules:
+                wlc_drv = "google_wlc"
+            elif "cps4041" in modules:
+                wlc_drv = "cps4041"
+        qispec = _read_text(wlc_ctrl / "qispec") if _safe_exists(wlc_ctrl) else None
+        w_online = _read_text(wireless_psy / "online") or "0"
+        wlc_parts = [wlc_drv or "wireless"]
+        if qispec:
+            wlc_parts.append(qispec)
+        wlc_parts.append(f"online={w_online}")
+        wlc_detail = f"Qi2 wireless ({', '.join(wlc_parts)})"
+    else:
+        wlc_detail = "no wireless power_supply (google_wlc/cps4041)"
+
+    # USB / Type-C (c400000.dwc3 dwc3-google + max77759tcpc-spmi)
+    udc_names = [e.name for e in _safe_iterdir(sysfs / "class" / "udc")]
+    typec_ports = [e.name for e in _safe_glob(sysfs / "class" / "typec", "port*")]
+    tcpm_psys = [e.name for e in _safe_glob(ps_sysfs, "tcpm-source-psy*")]
+    usb_ready = bool(udc_names or typec_ports or tcpm_psys)
+    usb_detail = f"udc={','.join(udc_names) or 'none'} typec={','.join(typec_ports) or 'none'}"
+    if tcpm_psys:
+        usb_detail += f" tcpm={','.join(tcpm_psys)}"
+
+    # Radios: Wi-Fi, Ethernet, Bluetooth, NFC, UWB, GNSS
+    wifi_ifaces = _has_net_iface(("wlan", "wlp"), sysfs / "class" / "net")
+    eth_ifaces = _has_net_iface(("eth", "enx", "enp"), sysfs / "class" / "net")
+    bt_hci = [e.name for e in _safe_iterdir(sysfs / "class" / "bluetooth")]
+    bt_uart = _find_lga_bt_uart(root)
+    bt_fw: str | None = None
+    for fw_name in ("BCM.hcd", "BTFW_B.hcd"):
+        if _safe_is_file(vendor / "firmware" / "brcm" / fw_name):
+            bt_fw = fw_name
+            break
+    bt_rfkill = "nitrous" in modules or any(
+        (_read_text(rf / "type") or "").lower() == "bluetooth"
+        for rf in _safe_glob(sysfs / "class" / "rfkill", "rfkill*")
+    )
+    bt_ready = bool(bt_hci) or (bt_uart is not None and bt_fw is not None)
+    if bt_ready:
+        bt_state = ", ".join(bt_hci) if bt_hci else "ready for bt-ctl"
+        bt_detail = (
+            f"BCM4390 {bt_uart or 'hci'} fw={bt_fw or 'loaded'}"
+            f"{' nitrous' if bt_rfkill else ''} ({bt_state})"
+        )
+    else:
+        bt_detail = f"BCM4390 uart={bt_uart or 'missing'} fw={bt_fw or 'missing'}"
+
+    nfc_ready = _safe_exists(dev / "st21nfc")
+    uwb_ready = _safe_exists(dev / "uci")
+    gnss_nodes = [p.name for p in _safe_glob(dev, "gnss*")]
+    gnss_ready = bool(gnss_nodes)
+
+    # Accelerators: PowerVR DXT GPU, Edge TPU (buenos), GXP DSP
+    drm_renders = [p.name for p in _safe_glob(dev / "dri", "renderD*")]
+    gpu_plat: pathlib.Path | None = None
+    if _safe_is_dir(sysfs / "devices" / "platform" / "34800000.gpu0"):
+        gpu_plat = sysfs / "devices" / "platform" / "34800000.gpu0"
+    else:
+        for entry in _safe_iterdir(sysfs / "devices" / "platform"):
+            if entry.name.lower().endswith((".gpu0", ".pvrsrvkm")) and _safe_is_dir(entry):
+                gpu_plat = entry
+                break
+    gpu_df_name = gpu_plat.name if gpu_plat is not None else "34800000.gpu0"
+    gpu_df = sysfs / "class" / "devfreq" / gpu_df_name
+    gpu_mhz = _normalize_freq_mhz(_read_text(gpu_df / "cur_freq"))
+    pvr_ready = bool(drm_renders) and (gpu_plat is not None or gpu_mhz is not None or "pvrsrvkm" in modules)
+    if pvr_ready:
+        freq_s = f", {gpu_mhz} MHz" if gpu_mhz is not None else ""
+        pvr_detail = (
+            f"PowerVR DXT {gpu_df_name} ({', '.join('/dev/dri/' + r for r in drm_renders)}{freq_s})"
+        )
+    elif gpu_plat is not None:
+        pvr_detail = f"PowerVR {gpu_plat.name} present, no /dev/dri/renderD* (pvrsrvkm)"
+    else:
+        pvr_detail = "no PowerVR 34800000.gpu0 or /dev/dri/renderD*"
+
+    tpu_class_devs = [e.name for e in _safe_iterdir(sysfs / "class" / "edgetpu")]
+    tpu_fw: str | None = None
+    for tname in tpu_class_devs:
+        tpu_fw = _read_text(sysfs / "class" / "edgetpu" / tname / "device" / "firmware_version") or _read_text(
+            sysfs / "class" / "edgetpu" / tname / "firmware_version"
+        )
+        if tpu_fw:
+            break
+    tpu_ready = bool(tpu_class_devs) or _safe_exists(dev / "edgetpu-soc") or _safe_exists(dev / "buenos")
+    if tpu_ready:
+        tpu_nodes = ", ".join(tpu_class_devs) if tpu_class_devs else "/dev/edgetpu-soc"
+        tpu_detail = f"Google Tensor Buenos ({tpu_nodes}{', fw=' + tpu_fw if tpu_fw else ''})"
+    else:
+        tpu_detail = "no /sys/class/edgetpu device (buenos)"
+
+    gxp_class_devs = [e.name for e in _safe_iterdir(sysfs / "class" / "gxp")]
+    gxp_dev_ok = _safe_exists(dev / "gxp")
+    gxp_ready = gxp_dev_ok or bool(gxp_class_devs)
+    if gxp_ready:
+        gxp_parts = (["/dev/gxp"] if gxp_dev_ok else []) + gxp_class_devs
+        gxp_detail = f"Google GXP DSP ({', '.join(gxp_parts)})"
+    else:
+        gxp_detail = "no /dev/gxp or /sys/class/gxp"
+
+    # Video / Image Codecs (WAVE VPU, BigOcean AV1, Chips&Media JPU)
+    vpu_devs = [e.name for e in _safe_iterdir(sysfs / "class" / "vpu_codec")]
+    bigo_devs = [e.name for e in _safe_iterdir(sysfs / "class" / "video_codec")]
+    jpu_class = [e.name for e in _safe_iterdir(sysfs / "class" / "jpu_codec")]
+    jpu_dev_nodes = [p.name for p in _safe_glob(dev, "jpu*")]
+    jpu_ready = bool(jpu_class or jpu_dev_nodes)
+
+    # Optics: LWIS Dublin ISP cameras, LM3644 flash, Tarasque ToF
+    lwis_nodes = _safe_glob(dev, "lwis-*")
+    flash_nodes = _safe_glob(dev, "lwis-flash-*")
+    tof_nodes = _safe_glob(dev, "lwis-tof-*")
+
+    # Audio (aoc_alsa_dev + CS35L43 amps + /proc/asound/cards)
+    asound_text = _read_text(proc / "asound" / "cards") or ""
+    alsa_ok = bool(asound_text) and "no soundcards" not in asound_text.lower()
+    if alsa_ok:
+        card_line = asound_text.splitlines()[0].strip()
+        audio_tags = [
+            tag
+            for tag, present in (
+                ("aoc_alsa_dev", "aoc_alsa_dev" in modules or "aoc" in asound_text.lower()),
+                ("cs35l43", any(m.startswith("snd_soc_cs35l43") for m in modules) or "cs35l43" in asound_text.lower()),
+            )
+            if present
+        ]
+        audio_detail = f"{card_line} ({', '.join(audio_tags)})" if audio_tags else card_line
+    else:
+        audio_detail = "no ALSA soundcards (aoc_alsa_dev/cs35l43)"
+
+    # Haptics (CS40L26 Linux input-ff EV_FF)
+    ff_path, ff_name = _find_input_ff_haptics(input_sysfs)
+
+    # AoC Sensors (/sys/bus/aoc/devices/com.google.usf) + Foldable Hinge Hall (SW_LID)
+    usf_dir = sysfs / "bus" / "aoc" / "devices" / "com.google.usf"
+    usf_exists = _safe_exists(usf_dir)
+    usf_drv = _read_driver_name(usf_dir) if usf_exists else None
+    usf_dev = _safe_exists(dev / "acd-com.google.usf")
+    aoc_sensors_ready = usf_exists and (usf_drv is not None or usf_dev)
+    if aoc_sensors_ready:
+        aoc_sensors_detail = f"AoC Context Hub (/sys/bus/aoc/devices/com.google.usf, driver={usf_drv or 'acd'})"
+    elif usf_exists:
+        aoc_sensors_detail = "com.google.usf present on AoC bus (unbound; load aoc_channel_dev)"
+    else:
+        aoc_sensors_detail = "/sys/bus/aoc/devices/com.google.usf missing"
+
+    hall_path, hall_name = _find_hinge_hall_input(input_sysfs)
+
+    # Buttons (gpio_keys / max77779)
+    btn_path, btn_name = _find_input_by_any_name(
+        ("gpio_keys", "gpio-keys", "max77779", "da9188", "pmic_pwrkey", "pwrkey"),
+        input_sysfs,
+    )
+
+    # ZUFS storage (/sys/block/sde/queue/zoned)
+    sde_zoned = _read_text(sysfs / "block" / "sde" / "queue" / "zoned")
+    zufs_ready = False
+    zufs_detail = "/sys/block/sde/queue/zoned missing"
+    if sde_zoned is not None and sde_zoned.lower() != "none":
+        zufs_ready = True
+        zufs_detail = f"/sys/block/sde/queue/zoned ({sde_zoned})"
+    else:
+        for blk in _safe_glob(sysfs / "block", "sd*"):
+            zval = _read_text(blk / "queue" / "zoned")
+            if zval is not None and zval.lower() != "none":
+                zufs_ready = True
+                zufs_detail = f"/sys/block/{blk.name}/queue/zoned ({zval})"
+                break
+        if not zufs_ready and sde_zoned is not None:
+            zufs_detail = f"/sys/block/sde/queue/zoned ({sde_zoned})"
+
+    subsystems: dict[str, dict[str, Any]] = {
+        "kvm": {
+            "ready": _safe_exists(dev / "kvm"),
+            "detail": "/dev/kvm (ARM64 EL2 hypervisor)",
+        },
+        "hwrng": {
+            "ready": _safe_exists(dev / "hwrng"),
+            "detail": "/dev/hwrng",
+        },
+        "watchdog": {
+            "ready": wdt_ready,
+            "detail": wdt_detail,
+        },
+        "odpm_power": {
+            "ready": bool(odpm_chips),
+            "detail": f"{', '.join(odpm_chips)} ({odpm_rail_count} rails)"
+            if odpm_chips
+            else "no ODPM IIO meter (cpm:ODPM)",
+        },
+        "battery_bms": {
+            "ready": bms_ready,
+            "detail": bms_detail,
+        },
+        "wireless_power": {
+            "ready": wlc_ready,
+            "detail": wlc_detail,
+        },
+        "usb_typec": {
+            "ready": usb_ready,
+            "detail": usb_detail,
+        },
+        "wifi": {
+            "ready": bool(wifi_ifaces),
+            "detail": f"{', '.join(wifi_ifaces)} ({'bcmdhd4390' if 'bcmdhd4390' in modules else 'wlan'})"
+            if wifi_ifaces
+            else "no wlan interface (bcmdhd4390)",
+        },
+        "ethernet": {
+            "ready": bool(eth_ifaces),
+            "detail": ", ".join(eth_ifaces) if eth_ifaces else "no wired NIC attached",
+        },
+        "bluetooth": {
+            "ready": bt_ready,
+            "detail": bt_detail,
+        },
+        "nfc": {
+            "ready": nfc_ready,
+            "detail": "ST21NFC NCI 2.0 (/dev/st21nfc)" if nfc_ready else "/dev/st21nfc missing",
+        },
+        "uwb": {
+            "ready": uwb_ready,
+            "detail": "Samsung SLSI U100 FiRa UCI (/dev/uci)" if uwb_ready else "/dev/uci missing",
+        },
+        "gnss": {
+            "ready": gnss_ready,
+            "detail": f"Samsung SLSI GNSS ({', '.join('/dev/' + n for n in gnss_nodes)})"
+            if gnss_ready
+            else "/dev/gnss_ipc missing",
+        },
+        "powervr_gpu": {
+            "ready": pvr_ready,
+            "detail": pvr_detail,
+        },
+        "edge_tpu": {
+            "ready": tpu_ready,
+            "detail": tpu_detail,
+        },
+        "gxp_dsp": {
+            "ready": gxp_ready,
+            "detail": gxp_detail,
+        },
+        "vpu_codec": {
+            "ready": bool(vpu_devs),
+            "detail": f"Chips&Media WAVE VPU ({', '.join(vpu_devs)})"
+            if vpu_devs
+            else "no /sys/class/vpu_codec device",
+        },
+        "bigo_codec": {
+            "ready": bool(bigo_devs),
+            "detail": f"Google BigOcean AV1 ({', '.join(bigo_devs)})"
+            if bigo_devs
+            else "no /sys/class/video_codec device",
+        },
+        "jpeg_codec": {
+            "ready": jpu_ready,
+            "detail": f"Chips&Media JPU JPEG ({', '.join(jpu_class or jpu_dev_nodes)})"
+            if jpu_ready
+            else "no /sys/class/jpu_codec device",
+        },
+        "cameras": {
+            "ready": len(lwis_nodes) > 0,
+            "detail": f"{len(lwis_nodes)} /dev/lwis-* Dublin ISP nodes",
+        },
+        "rear_torch": {
+            "ready": bool(flash_nodes),
+            "detail": f"LM3644 flash ({', '.join('/dev/' + p.name for p in flash_nodes)})"
+            if flash_nodes
+            else "/dev/lwis-flash-lm3644 missing",
+        },
+        "laser_tof": {
+            "ready": bool(tof_nodes),
+            "detail": f"Tarasque ToF ({', '.join('/dev/' + p.name for p in tof_nodes)})"
+            if tof_nodes
+            else "/dev/lwis-tof-tarasque missing",
+        },
+        "audio": {
+            "ready": alsa_ok,
+            "detail": audio_detail,
+        },
+        "haptics": {
+            "ready": ff_path is not None,
+            "detail": f"Cirrus CS40L26 input-ff ({ff_name}, {ff_path}, EV_FF)"
+            if ff_path is not None
+            else "no CS40L26 input-ff EV_FF device",
+        },
+        "aoc_sensors": {
+            "ready": aoc_sensors_ready,
+            "detail": aoc_sensors_detail,
+        },
+        "hinge_hall": {
+            "ready": hall_path is not None,
+            "detail": f"Foldable hinge SW_LID ({hall_name}, {hall_path})"
+            if hall_path is not None
+            else "no hall_sensor SW_LID input device",
+        },
+        "buttons": {
+            "ready": btn_path is not None,
+            "detail": f"{btn_name} ({btn_path})" if btn_path else "no gpio_keys / max77779 input node",
+        },
+        "zufs_storage": {
+            "ready": zufs_ready,
+            "detail": zufs_detail,
+        },
+    }
+
+    ready_count = sum(1 for item in subsystems.values() if item["ready"])
+    return {
+        "device": {
+            "codename": dev_info.get("DEVICE_CODENAME", "rango"),
+            "name": dev_info.get("DEVICE_NAME", dev_info.get("DEVICE_CODENAME", "Google Pixel 10 Pro Fold")),
+            "soc": dev_info.get("DEVICE_SOC", "lga"),
+            "kernel_backend": dev_info.get("KERNEL_BACKEND", "grapheneos-6.18"),
+        },
+        "ready_count": ready_count,
+        "total_count": len(subsystems),
+        "subsystems": subsystems,
+    }
+
+
 def collect_hardware_status(root: pathlib.Path = pathlib.Path("/")) -> dict[str, Any]:
     """Collect non-invasive readiness status across hardware subsystems for the current device."""
     dev_info = _read_device_conf(root)
     soc = dev_info.get("DEVICE_SOC", "").lower()
     if not soc or soc == "gs101":
         return _collect_gs101_status(root, dev_info)
+    if soc in ("lga", "laguna"):
+        return _collect_lga_status(root, dev_info)
     return _collect_generic_status(root, dev_info)
 
 

@@ -1,15 +1,21 @@
 #!/usr/bin/env python3
 """Stereo speaker/headphone playback and built-in microphone capture CLI.
 
-Supports both:
-  - Pixel 6 / 6 Pro (GS101) `google,aoc-snd-card` (dual Cirrus Logic CS35L41
-    stereo speaker amps + 3 MEMS mics via AoC DSP) using MMAP ALSA transfers
-    (`aplay -M` / `arecord -M`) and exact `/vendor/etc/mixer_paths.xml` routes.
+Supports:
+  - Pixel 6 / 6 Pro (GS101 `raven`/`oriole`) `google,aoc-snd-card`: dual Cirrus Logic
+    CS35L41 stereo speaker amplifiers (`AMP PCM Gain`, `PCM Source=ASP|DSP`, boost
+    peak limits) + built-in MEMS mics via AoC DSP using MMAP ALSA (`aplay -M` / `arecord -M`)
+    and `/vendor/etc/mixer_paths.xml`.
+  - Pixel 10 Pro Fold (`rango` / Tensor G5 `lga`) `google,aoc-snd-card`: dual Cirrus
+    Logic CS35L43 stereo speaker amplifiers on SPI18 (`Amp Gain` default 17,
+    `PCM Source=ASPRX1|DSP`, `TDM_0_RX Sample Rate=SR_48K`, no boost peak limit controls)
+    + built-in MEMS mics via AoC DSP.
   - Qualcomm SM8450 AudioReach ALSA cards (e.g. Sony Xperia 1 IV `pdx223`
     `Sony-Xperia-1-IV` / WCD9385 + CS35L41) using standard PCM playback
     (`hw:<card>,0`, `MultiMedia1`) and capture (`hw:<card>,2`, `MultiMedia3`).
 
-Always disables amplifiers and unroutes mixer paths on exit.
+Always disables amplifiers and unroutes mixer paths on exit so CS35L41 / CS35L43 amps
+return to low-power hibernate when idle.
 """
 
 from __future__ import annotations
@@ -54,6 +60,8 @@ QCOM_AUDIOREACH_TOKENS = (
     "audioreach",
     "qcom",
 )
+DEFAULT_DEVICE_CONF = pathlib.Path("/etc/headless-phone/device.conf")
+DEFAULT_PROC_MODULES = pathlib.Path("/proc/modules")
 DEFAULT_PLAYBACK_DEV = 1   # AoC EP2 playback (low-latency)
 DEFAULT_CAPTURE_DEV = 8    # AoC EP1 capture (audio-record)
 QCOM_PLAYBACK_DEV = 0      # AudioReach MultiMedia1 Playback
@@ -68,8 +76,115 @@ DEFAULT_MICS = (0, 1, 2, -1)
 DEFAULT_SOFT_GAIN_DB = 0
 MIN_GAIN = 0
 MAX_GAIN = 20
+CS35L41_DEFAULT_GAIN = 12
+CS35L43_DEFAULT_GAIN = 17  # Default Amp Gain in rango CS35L43 mixer_paths.xml
 MIN_DIG_VOL = 0
-MAX_DIG_VOL = 817  # 0 dB full-scale in CS35L41 mixer_paths.xml
+MAX_DIG_VOL = 817  # 0 dB full-scale in CS35L41 / CS35L43 mixer_paths.xml
+SUPPORTED_AMP_CODECS: tuple[str, ...] = ("cs35l41", "cs35l43")
+
+
+def parse_device_conf(path: pathlib.Path = DEFAULT_DEVICE_CONF) -> dict[str, str]:
+    """Parse KEY=VALUE pairs from /etc/headless-phone/device.conf."""
+    info: dict[str, str] = {}
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        text = ""
+    if text:
+        for raw in text.splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            info[k.strip()] = v.strip().strip('"').strip("'")
+    if "DEVICE_CODENAME" not in info and "DEVICE" not in info:
+        try:
+            dev_name = (path.parent / "device").read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            dev_name = ""
+        if dev_name:
+            info["DEVICE_CODENAME"] = dev_name
+    return info
+
+
+def _parse_amixer_control_names(text: str) -> set[str]:
+    names = set(re.findall(r"name='([^']+)'", text))
+    if not names:
+        for raw in text.splitlines():
+            line = raw.strip()
+            if line:
+                names.add(line)
+    return names
+
+
+def detect_amp_codec(
+    card: int | None = None,
+    *,
+    amixer_controls_text: str | None = None,
+    device_conf_path: pathlib.Path = DEFAULT_DEVICE_CONF,
+    proc_modules_path: pathlib.Path = DEFAULT_PROC_MODULES,
+) -> str:
+    """Auto-detect speaker amplifier codec (`cs35l41` vs `cs35l43`).
+
+    Detection priority:
+      1. Live `amixer -c <card> controls` output (or injected `amixer_controls_text`):
+         `"Amp Gain"` / `"R Amp Gain"` -> `cs35l43`;
+         `"AMP PCM Gain"` / `"R AMP PCM Gain"` -> `cs35l41`.
+      2. `/etc/headless-phone/device.conf`: `DEVICE_SOC=lga|laguna` or
+         `DEVICE|DEVICE_CODENAME=rango` -> `cs35l43`; GS101/`raven`/`oriole` -> `cs35l41`.
+      3. `/proc/modules`: `snd_soc_cs35l43*` -> `cs35l43`; `snd_soc_cs35l41*` -> `cs35l41`.
+      4. Default fallback: `cs35l41` (backward compatible with Pixel 6 / 6 Pro).
+    """
+    ctrl_text = amixer_controls_text
+    if ctrl_text is None and card is not None:
+        amixer = shutil.which("amixer")
+        if amixer:
+            try:
+                proc = subprocess.run(
+                    [amixer, "-c", str(card), "controls"],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if proc.returncode == 0:
+                    ctrl_text = proc.stdout
+            except OSError:
+                ctrl_text = None
+    if ctrl_text:
+        names = _parse_amixer_control_names(ctrl_text)
+        if "Amp Gain" in names or "R Amp Gain" in names:
+            return "cs35l43"
+        if "AMP PCM Gain" in names or "R AMP PCM Gain" in names:
+            return "cs35l41"
+
+    dc = parse_device_conf(device_conf_path)
+    soc = dc.get("DEVICE_SOC", "").strip().lower()
+    dev = (dc.get("DEVICE_CODENAME") or dc.get("DEVICE") or "").strip().lower()
+    if soc in ("lga", "laguna") or dev == "rango":
+        return "cs35l43"
+    if soc == "gs101" or dev in ("raven", "oriole"):
+        return "cs35l41"
+
+    try:
+        mod_text = proc_modules_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        mod_text = ""
+    if mod_text:
+        mods = {line.split()[0] for line in mod_text.splitlines() if line.strip()}
+        if any(m.startswith("snd_soc_cs35l43") for m in mods):
+            return "cs35l43"
+        if any(m.startswith("snd_soc_cs35l41") for m in mods):
+            return "cs35l41"
+
+    return "cs35l41"
+
+
+def default_amp_gain_for_codec(codec: str) -> int:
+    if codec == "cs35l43":
+        return CS35L43_DEFAULT_GAIN
+    if codec == "cs35l41":
+        return CS35L41_DEFAULT_GAIN
+    raise ValueError(f"unsupported amp codec {codec!r} (expected cs35l41|cs35l43)")
 
 _CGET_VALUES_RE = re.compile(r"^\s*:\s*values=(.+?)\s*$", re.MULTILINE)
 _SGET_ITEM0_RE = re.compile(r"^\s*Item0:\s*'([^']*)'", re.MULTILINE)
@@ -107,7 +222,9 @@ def find_aoc_sound_card(asound_cards_path: pathlib.Path = pathlib.Path("/proc/as
             return idx
     raise RuntimeError(
         "google,aoc-snd-card not found in /proc/asound/cards — "
-        "ensure /vendor is mounted and aoc_core, aoc_alsa_dev, haptics_cs40l2x, and snd_soc_cs40l2x are loaded"
+        "ensure /vendor is mounted and aoc_core, aoc_alsa_dev, "
+        "and speaker/haptics codec modules (GS101: haptics_cs40l2x, snd_soc_cs40l2x; "
+        "Tensor G5: cs40l26, snd_soc_cs40l26, snd_soc_cs35l43) are loaded"
     )
 
 
@@ -164,29 +281,63 @@ def parse_mic_list(raw: str) -> tuple[int, int, int, int]:
 def build_speaker_enable_controls(
     output: str = "stereo",
     *,
-    amp_gain: int = 12,
+    amp_gain: int | None = None,
     digital_volume: int = 760,
-    pcm_source: str = "ASP",
+    pcm_source: str | None = None,
+    codec: str = "cs35l41",
+    card: int | None = None,
 ) -> list[tuple[str, str]]:
-    """Return ordered `(control_name, value)` pairs to enable Pixel 6 / 6 Pro speakers."""
+    """Return ordered `(control_name, value)` pairs to enable Pixel stereo speakers.
+
+    Defaults to `codec="cs35l41"` (GS101 Pixel 6 / 6 Pro) for backward compatibility.
+    Pass `codec="cs35l43"` for Pixel 10 Pro Fold (`rango` / Tensor G5) or
+    `codec="auto"` to auto-detect from ALSA controls / `/etc/headless-phone/device.conf`.
+    """
+    if codec not in ("auto", *SUPPORTED_AMP_CODECS):
+        raise ValueError(f"codec must be auto|cs35l41|cs35l43, got {codec!r}")
+    resolved_codec = detect_amp_codec(card=card) if codec == "auto" else codec
+
     if output not in ("stereo", "top", "bottom"):
         raise ValueError(f"output must be stereo|top|bottom, got {output!r}")
-    if not (MIN_GAIN <= amp_gain <= MAX_GAIN):
-        raise ValueError(f"amp_gain must be {MIN_GAIN}..{MAX_GAIN}, got {amp_gain}")
+
+    resolved_gain = default_amp_gain_for_codec(resolved_codec) if amp_gain is None else amp_gain
+    if not (MIN_GAIN <= resolved_gain <= MAX_GAIN):
+        raise ValueError(f"amp_gain must be {MIN_GAIN}..{MAX_GAIN}, got {resolved_gain}")
     if not (MIN_DIG_VOL <= digital_volume <= MAX_DIG_VOL):
         raise ValueError(f"digital_volume must be {MIN_DIG_VOL}..{MAX_DIG_VOL}, got {digital_volume}")
-    if pcm_source not in ("ASP", "DSP"):
-        raise ValueError(f"pcm_source must be ASP|DSP, got {pcm_source!r}")
 
     en_left = "1" if output in ("stereo", "top") else "0"
     en_right = "1" if output in ("stereo", "bottom") else "0"
+
+    if resolved_codec == "cs35l43":
+        resolved_pcm_source = "ASPRX1" if pcm_source is None else pcm_source
+        if resolved_pcm_source not in ("ASPRX1", "DSP"):
+            raise ValueError(f"pcm_source for cs35l43 must be ASPRX1|DSP, got {resolved_pcm_source!r}")
+        return [
+            ("TDM_0_RX Chan", "Four"),
+            ("TDM_0_RX Format", "S32_LE"),
+            ("TDM_0_RX Sample Rate", "SR_48K"),
+            ("PCM Source", resolved_pcm_source),
+            ("R PCM Source", resolved_pcm_source),
+            ("Amp Gain", str(resolved_gain)),
+            ("R Amp Gain", str(resolved_gain)),
+            ("Digital PCM Volume", str(digital_volume)),
+            ("R Digital PCM Volume", str(digital_volume)),
+            ("Main AMP Enable Switch", en_left),
+            ("R Main AMP Enable Switch", en_right),
+            ("TDM_0_RX Mixer EP2", "1"),
+        ]
+
+    resolved_pcm_source = "ASP" if pcm_source is None else pcm_source
+    if resolved_pcm_source not in ("ASP", "DSP"):
+        raise ValueError(f"pcm_source for cs35l41 must be ASP|DSP, got {resolved_pcm_source!r}")
     return [
         ("TDM_0_RX Chan", "Four"),
         ("TDM_0_RX Format", "S32_LE"),
-        ("PCM Source", pcm_source),
-        ("R PCM Source", pcm_source),
-        ("AMP PCM Gain", str(amp_gain)),
-        ("R AMP PCM Gain", str(amp_gain)),
+        ("PCM Source", resolved_pcm_source),
+        ("R PCM Source", resolved_pcm_source),
+        ("AMP PCM Gain", str(resolved_gain)),
+        ("R AMP PCM Gain", str(resolved_gain)),
         ("Digital PCM Volume", str(digital_volume)),
         ("R Digital PCM Volume", str(digital_volume)),
         ("Boost Peak Current Limit", "1.70A"),
@@ -483,17 +634,17 @@ def _parse_amixer_sget_value(stdout: str, target_value: str) -> str | None:
     return None
 
 
-def _validate_qcom_playback_flags(output: str, amp_gain: int, digital_volume: int) -> None:
+def _validate_qcom_playback_flags(output: str, amp_gain: int | None, digital_volume: int) -> None:
     unsupported: list[str] = []
     if output != DEFAULT_OUTPUT:
         unsupported.append(f"--output={output}")
-    if amp_gain != DEFAULT_AMP_GAIN:
+    if amp_gain is not None and amp_gain != DEFAULT_AMP_GAIN:
         unsupported.append(f"--gain={amp_gain}")
     if digital_volume != DEFAULT_DIG_VOL:
         unsupported.append(f"--volume={digital_volume}")
     if unsupported:
         raise ValueError(
-            f"Pixel CS35L41/AoC playback options ({', '.join(unsupported)}) "
+            f"Pixel CS35L41/CS35L43 AoC playback options ({', '.join(unsupported)}) "
             "are not supported on the qcom-audioreach backend"
         )
 
@@ -682,8 +833,9 @@ def play_audio_file(
     card: int,
     backend: str = "aoc",
     output: str = DEFAULT_OUTPUT,
-    amp_gain: int = DEFAULT_AMP_GAIN,
+    amp_gain: int | None = None,
     digital_volume: int = DEFAULT_DIG_VOL,
+    codec: str = "auto",
 ) -> None:
     if backend == "qcom-audioreach":
         _validate_qcom_playback_flags(output, amp_gain, digital_volume)
@@ -697,7 +849,13 @@ def play_audio_file(
         strict_ctrls, optional_ctrls = build_qcom_playback_enable_controls()
         disable_ctrls: list[tuple[str, str]] = []
     else:
-        strict_ctrls = build_speaker_enable_controls(output, amp_gain=amp_gain, digital_volume=digital_volume)
+        strict_ctrls = build_speaker_enable_controls(
+            output,
+            amp_gain=amp_gain,
+            digital_volume=digital_volume,
+            codec=codec,
+            card=card,
+        )
         optional_ctrls = []
         disable_ctrls = build_speaker_disable_controls()
 
@@ -845,7 +1003,8 @@ def run_loopback_test(
     *,
     backend: str = "aoc",
     freq_hz: float = 880.0,
-    amp_gain: int = DEFAULT_AMP_GAIN,
+    amp_gain: int | None = None,
+    codec: str = "auto",
 ) -> dict[str, float | int]:
     if backend == "qcom-audioreach":
         _validate_qcom_playback_flags(DEFAULT_OUTPUT, amp_gain, DEFAULT_DIG_VOL)
@@ -863,7 +1022,7 @@ def run_loopback_test(
         disable_ctrls: list[tuple[str, str]] = []
     else:
         strict_ctrls = (
-            build_speaker_enable_controls("stereo", amp_gain=amp_gain, digital_volume=760)
+            build_speaker_enable_controls("stereo", amp_gain=amp_gain, digital_volume=760, codec=codec, card=card)
             + build_mic_enable_controls((0, 1, 2, -1), soft_gain_db=0)
         )
         optional_ctrls = []
@@ -938,7 +1097,7 @@ def run_loopback_test(
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="audio-ctl",
-        description="Stereo audio playback and built-in microphone capture (Pixel AoC ALSA & Qualcomm AudioReach).",
+        description="Stereo audio playback and built-in microphone capture (Pixel GS101 CS35L41 / Tensor G5 CS35L43 AoC ALSA & Qualcomm AudioReach).",
     )
     p.add_argument("--card", type=int, default=-1, help="ALSA card index (default: auto-detect)")
     p.add_argument(
@@ -946,6 +1105,12 @@ def build_parser() -> argparse.ArgumentParser:
         choices=("auto", "aoc", "qcom-audioreach"),
         default="auto",
         help="ALSA backend override (default: auto)",
+    )
+    p.add_argument(
+        "--codec",
+        choices=("auto", *SUPPORTED_AMP_CODECS),
+        default="auto",
+        help="AoC speaker amplifier codec (default: auto-detect cs35l41 vs cs35l43)",
     )
     sub = p.add_subparsers(dest="cmd", required=True)
 
@@ -955,7 +1120,12 @@ def build_parser() -> argparse.ArgumentParser:
     sp_pl = sub.add_parser("play", help="Play WAV or media file through audio output")
     sp_pl.add_argument("file", type=pathlib.Path)
     sp_pl.add_argument("--output", choices=("stereo", "top", "bottom"), default=None, help="AoC speaker routing (default: stereo)")
-    sp_pl.add_argument("--gain", type=int, default=None, help="CS35L41 AMP PCM Gain (0..20, default: 12)")
+    sp_pl.add_argument(
+        "--gain",
+        type=int,
+        default=None,
+        help="AoC speaker amp gain 0..20 (default: 12 on CS35L41, 17 on CS35L43)",
+    )
     sp_pl.add_argument("--volume", type=int, default=None, help="Digital PCM Volume (0..817, default: 760)")
 
     sp_tn = sub.add_parser("tone", help="Play a synthesized sine tone")
@@ -989,43 +1159,48 @@ def main(argv: list[str] | None = None) -> int:
         pb_dev, cap_dev = backend_pcm_devices(card, backend)
         if args.cmd == "status":
             pcm_path = pathlib.Path("/proc/asound/pcm")
-            pcm_lines = pcm_path.read_text(encoding="utf-8", errors="replace").splitlines() if pcm_path.is_file() else []
-            info = {
+            try:
+                pcm_lines = pcm_path.read_text(encoding="utf-8", errors="replace").splitlines()
+            except OSError:
+                pcm_lines = []
+            info: dict[str, object] = {
                 "card": card,
                 "backend": backend,
                 "playback_device": pb_dev,
                 "capture_device": cap_dev,
                 "pcm_streams": len([ln for ln in pcm_lines if ln.startswith(f"{card:02d}-")]),
             }
+            if backend == "aoc":
+                info["amp_codec"] = detect_amp_codec(card=card) if args.codec == "auto" else args.codec
             if args.json:
                 print(json.dumps(info, indent=2))
             else:
+                codec_part = f" codec={info['amp_codec']}" if "amp_codec" in info else ""
                 print(
-                    f"[audio-ctl] card={card} backend={backend} playback={info['playback_device']} "
+                    f"[audio-ctl] card={card} backend={backend}{codec_part} playback={info['playback_device']} "
                     f"capture={info['capture_device']} streams={info['pcm_streams']}"
                 )
             return 0
 
         if args.cmd == "play":
             output = DEFAULT_OUTPUT if args.output is None else args.output
-            amp_gain = DEFAULT_AMP_GAIN if args.gain is None else args.gain
             digital_volume = DEFAULT_DIG_VOL if args.volume is None else args.volume
             play_audio_file(
                 args.file,
                 card=card,
                 backend=backend,
                 output=output,
-                amp_gain=amp_gain,
+                amp_gain=args.gain,
                 digital_volume=digital_volume,
+                codec=args.codec,
             )
             return 0
 
         if args.cmd == "tone":
             output = DEFAULT_OUTPUT if args.output is None else args.output
-            amp_gain = DEFAULT_AMP_GAIN if args.gain is None else args.gain
             digital_volume = DEFAULT_DIG_VOL if args.volume is None else args.volume
             if backend == "qcom-audioreach":
-                _validate_qcom_playback_flags(output, amp_gain, digital_volume)
+                _validate_qcom_playback_flags(output, args.gain, digital_volume)
             with tempfile.TemporaryDirectory(prefix="headless-audio-") as td:
                 wav_p = pathlib.Path(td) / "tone.wav"
                 generate_sine_wav(wav_p, freq_hz=args.freq, duration_s=args.duration, amplitude=args.amplitude)
@@ -1034,8 +1209,9 @@ def main(argv: list[str] | None = None) -> int:
                     card=card,
                     backend=backend,
                     output=output,
-                    amp_gain=amp_gain,
+                    amp_gain=args.gain,
                     digital_volume=digital_volume,
+                    codec=args.codec,
                 )
             return 0
 
@@ -1057,8 +1233,13 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if args.cmd == "loopback-test":
-            amp_gain = DEFAULT_AMP_GAIN if args.gain is None else args.gain
-            res = run_loopback_test(card, backend=backend, freq_hz=args.freq, amp_gain=amp_gain)
+            res = run_loopback_test(
+                card,
+                backend=backend,
+                freq_hz=args.freq,
+                amp_gain=args.gain,
+                codec=args.codec,
+            )
             if args.json:
                 print(json.dumps(res, indent=2))
             else:

@@ -1305,6 +1305,54 @@ def resolve_vendor_modules(cfg: dict[str, str]) -> list[str]:
     return modules
 
 
+def reprobe_deferred_usb_phy(sysfs_root: pathlib.Path = pathlib.Path("/sys")) -> list[str]:
+    """Best-effort re-probe unbound platform `*usb_phy*` devices after /vendor mounts.
+
+    On Tensor G5 (e.g. Pixel 10 Pro Fold), `google-usb-phy` probes in Stage 1 before
+    `/vendor/firmware/usb_phy_fw*.bin` is available, leaving `*usb_phy*` without a
+    bound driver. Triggering `/sys/bus/platform/drivers_probe` once `/vendor` is
+    mounted lets `google-usb-phy` bind immediately with zero firmware blobs packed
+    into initramfs. Never raises or fails `mount-vendor`.
+    """
+    probed: list[str] = []
+    platform_bus = sysfs_root / "bus" / "platform"
+    devices_dir = platform_bus / "devices"
+    drivers_probe = platform_bus / "drivers_probe"
+    try:
+        if not devices_dir.is_dir() or not drivers_probe.exists() or drivers_probe.is_dir():
+            return probed
+        candidates = sorted(
+            {p for pattern in ("*usb_phy*", "*usb-phy*") for p in devices_dir.glob(pattern)},
+            key=lambda p: p.name,
+        )
+    except OSError as exc:
+        print(f"[mount-vendor] WARN: unable to scan platform usb_phy devices: {exc}", file=sys.stderr)
+        return probed
+
+    for dev in candidates:
+        try:
+            if not dev.is_dir():
+                continue
+            driver_link = dev / "driver"
+            if driver_link.exists() or driver_link.is_symlink():
+                continue
+        except OSError:
+            continue
+
+        try:
+            with drivers_probe.open("w", encoding="utf-8") as fp:
+                fp.write(f"{dev.name}\n")
+        except OSError as exc:
+            print(
+                f"[mount-vendor] WARN: deferred usb_phy probe for {dev.name} failed (non-fatal): {exc}",
+                file=sys.stderr,
+            )
+            continue
+        probed.append(dev.name)
+        print(f"[mount-vendor] triggered deferred platform driver probe for {dev.name}")
+    return probed
+
+
 def main(argv: list[str] | None = None) -> int:
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
@@ -1350,8 +1398,8 @@ def main(argv: list[str] | None = None) -> int:
             audioreach_tplg=cfg.get("QCOM_AUDIOREACH_TPLG", ""),
         )
 
+    failed = 0
     if vendor_mods and not args.no_modprobe:
-        failed = 0
         for mod in vendor_mods:
             mp = subprocess.run(["/sbin/modprobe", mod], capture_output=True, text=True, check=False)
             if mp.returncode != 0:
@@ -1359,11 +1407,11 @@ def main(argv: list[str] | None = None) -> int:
                 failed += 1
             else:
                 print(f"[mount-vendor] loaded vendor firmware module {mod}")
-        if failed:
-            return 1
-        if qcom_subdir and "hci_uart" in vendor_mods:
+        if not failed and qcom_subdir and "hci_uart" in vendor_mods:
             configure_qcom_bt_addr()
-    return 0
+
+    reprobe_deferred_usb_phy()
+    return 1 if failed else 0
 
 
 if __name__ == "__main__":

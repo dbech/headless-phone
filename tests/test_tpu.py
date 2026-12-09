@@ -1235,5 +1235,315 @@ class TestRuntimeHelpersAndCli(unittest.TestCase):
             self.assertEqual(json.loads(meta_p.read_text(encoding="utf-8"))["format"], "headless-tpu-tflite-v1")
 
 
+class TestBuenosAndMultiSocDiscovery(unittest.TestCase):
+    def test_discover_tpu_device_buenos_abrolhos_and_none(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+
+            # 1. Tensor G5 (rango) via /sys/class/edgetpu/edgetpu-soc/device -> *.buenos
+            sys1 = root / "sys1"
+            dev1 = root / "dev1"
+            plat1 = sys1 / "devices" / "platform" / "38000000.buenos"
+            plat1.mkdir(parents=True)
+            dev1.mkdir(parents=True)
+            (dev1 / "edgetpu-soc").write_text("", encoding="utf-8")
+            cls1 = sys1 / "class" / "edgetpu" / "edgetpu-soc"
+            cls1.mkdir(parents=True)
+            if os.name == "posix":
+                os.symlink(plat1, cls1 / "device")
+                os.symlink("/sys/bus/platform/drivers/buenos", plat1 / "driver")
+            else:
+                (cls1 / "uevent").write_text("DEVNAME=edgetpu-soc\n", encoding="utf-8")
+                (plat1 / "uevent").write_text("DRIVER=buenos\n", encoding="utf-8")
+            (plat1 / "firmware_version").write_text("buenos-1.2.3\n", encoding="utf-8")
+
+            d1 = tpu.discover_tpu_device(sysfs_root=sys1, dev_root=dev1)
+            self.assertEqual(d1["backend"], "buenos")
+            self.assertEqual(d1["driver"], "buenos")
+            self.assertTrue(d1["device_present"])
+            self.assertEqual(d1["devnode"], dev1 / "edgetpu-soc")
+            self.assertEqual(d1["class_path"], cls1)
+            if os.name == "posix":
+                self.assertEqual(d1["sysfs_path"], plat1.resolve())
+
+            # 2. Tensor G5 via platform fallback /sys/devices/platform/*.buenos + /dev/buenos
+            sys2 = root / "sys2"
+            dev2 = root / "dev2"
+            plat2 = sys2 / "devices" / "platform" / "38000000.buenos"
+            plat2.mkdir(parents=True)
+            dev2.mkdir(parents=True)
+            (dev2 / "buenos").write_text("", encoding="utf-8")
+            d2 = tpu.discover_tpu_device(sysfs_root=sys2, dev_root=dev2)
+            self.assertEqual(d2["backend"], "buenos")
+            self.assertEqual(d2["driver"], "buenos")
+            self.assertTrue(d2["device_present"])
+            self.assertEqual(d2["devnode"], dev2 / "buenos")
+            self.assertEqual(d2["sysfs_path"], plat2)
+
+            # 3. GS101 Abrolhos backward compatibility
+            sys3 = root / "sys3"
+            dev3 = root / "dev3"
+            plat3 = sys3 / "devices" / "platform" / "1ce00000.abrolhos"
+            plat3.mkdir(parents=True)
+            dev3.mkdir(parents=True)
+            (dev3 / "abrolhos").write_text("", encoding="utf-8")
+            d3 = tpu.discover_tpu_device(sysfs_root=sys3, dev_root=dev3)
+            self.assertEqual(d3["backend"], "abrolhos")
+            self.assertEqual(d3["driver"], "abrolhos")
+            self.assertTrue(d3["device_present"])
+            self.assertEqual(d3["devnode"], dev3 / "abrolhos")
+            self.assertEqual(d3["sysfs_path"], plat3)
+
+            # 4. No TPU hardware -> backend == "none"
+            sys4 = root / "sys4"
+            dev4 = root / "dev4"
+            sys4.mkdir()
+            dev4.mkdir()
+            d4 = tpu.discover_tpu_device(sysfs_root=sys4, dev_root=dev4)
+            self.assertEqual(d4["backend"], "none")
+            self.assertIsNone(d4["driver"])
+            self.assertIsNone(d4["devnode"])
+            self.assertIsNone(d4["sysfs_path"])
+            self.assertFalse(d4["device_present"])
+
+    def test_detect_device_identity_sources_and_abrolhos_only_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            missing = root / "nonexistent"
+
+            # Fallback to gs101/raven ONLY when Abrolhos is present
+            id_abr = tpu.detect_device_identity(
+                backend="abrolhos",
+                device_conf_path=missing,
+                bootconfig_path=missing,
+                vendor_prop_path=missing,
+            )
+            self.assertEqual(id_abr, {"platform": "gs101", "device": "raven", "soc": "gs101"})
+
+            id_bue_empty = tpu.detect_device_identity(
+                backend="buenos",
+                device_conf_path=missing,
+                bootconfig_path=missing,
+                vendor_prop_path=missing,
+            )
+            self.assertEqual(id_bue_empty, {"platform": None, "device": None, "soc": None})
+
+            # From /etc/headless-phone/device.conf
+            dconf = root / "device.conf"
+            dconf.write_text('DEVICE_CODENAME="rango"\nDEVICE_SOC="lga"\n', encoding="utf-8")
+            id_dc = tpu.detect_device_identity(
+                backend="buenos",
+                device_conf_path=dconf,
+                bootconfig_path=missing,
+                vendor_prop_path=missing,
+            )
+            self.assertEqual(id_dc, {"platform": "lga", "device": "rango", "soc": "lga"})
+
+            # From /proc/bootconfig
+            bc = root / "bootconfig"
+            bc.write_text(
+                'androidboot.hardware = "rango"\nandroidboot.hardware.platform = "lga"\n',
+                encoding="utf-8",
+            )
+            id_bc = tpu.detect_device_identity(
+                backend="buenos",
+                device_conf_path=missing,
+                bootconfig_path=bc,
+                vendor_prop_path=missing,
+            )
+            self.assertEqual(id_bc, {"platform": "lga", "device": "rango", "soc": "lga"})
+
+            # From /vendor/build.prop
+            vp = root / "build.prop"
+            vp.write_text("ro.board.platform=lga\nro.product.vendor.device=rango\n", encoding="utf-8")
+            id_vp = tpu.detect_device_identity(
+                backend="buenos",
+                device_conf_path=missing,
+                bootconfig_path=missing,
+                vendor_prop_path=vp,
+            )
+            self.assertEqual(id_vp, {"platform": "lga", "device": "rango", "soc": "lga"})
+
+    def test_buenos_status_info_json_human_and_worker_env(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            sysfs = root / "sys"
+            dev = root / "dev"
+            vendor_lib = root / "vendor" / "lib64"
+            vendor_fw = root / "vendor" / "firmware"
+            lib_dir = root / "lib"
+            rt_dir = root / "rt"
+            dconf = root / "device.conf"
+
+            plat = sysfs / "devices" / "platform" / "38000000.buenos"
+            plat.mkdir(parents=True)
+            (plat / "firmware_type").write_text("prod\n", encoding="utf-8")
+            (plat / "firmware_version").write_text("buenos-2026.06\n", encoding="utf-8")
+            (plat / "tpu_utilization").write_text("17\n", encoding="utf-8")
+            (plat / "device_utilization").write_text("17\n", encoding="utf-8")
+            (plat / "tpu_active_cycle_count").write_text("987654\n", encoding="utf-8")
+            (plat / "firmware_crash_count").write_text("0\n", encoding="utf-8")
+            (plat / "watchdog_timeout_count").write_text("0\n", encoding="utf-8")
+
+            cls = sysfs / "class" / "edgetpu" / "edgetpu-soc"
+            cls.mkdir(parents=True)
+            if os.name == "posix":
+                os.symlink(plat, cls / "device")
+                os.symlink("/sys/bus/platform/drivers/buenos", plat / "driver")
+            else:
+                (plat / "uevent").write_text("DRIVER=buenos\n", encoding="utf-8")
+
+            tz = sysfs / "class" / "thermal" / "thermal_zone7"
+            tz.mkdir(parents=True)
+            (tz / "type").write_text("TPU\n", encoding="utf-8")
+            (tz / "temp").write_text("41500\n", encoding="utf-8")
+
+            dev.mkdir(parents=True)
+            (dev / "edgetpu-soc").write_text("", encoding="utf-8")
+
+            (vendor_fw / "google").mkdir(parents=True)
+            (vendor_fw / "google" / "edgetpu-buenos.fw").write_bytes(b"FW")
+
+            vendor_lib.mkdir(parents=True)
+            for lib_name in tpu.VENDOR_TPU_RUNTIME_LIBS:
+                (vendor_lib / lib_name).write_bytes(b"\x7fELF")
+
+            (lib_dir / "shim").mkdir(parents=True)
+            (lib_dir / "headless-tpu-worker").write_bytes(b"\x7fELF")
+            (lib_dir / "shim" / "libedgetpu_client.google.so").write_bytes(b"\x7fELF")
+            (rt_dir / "bionic").mkdir(parents=True)
+            (rt_dir / "bionic" / "linker64").write_bytes(b"\x7fELF")
+
+            dconf.write_text("DEVICE_CODENAME=rango\nDEVICE_SOC=lga\n", encoding="utf-8")
+
+            st = tpu.read_tpu_status(
+                runtime_dir=rt_dir,
+                lib_dir=lib_dir,
+                sysfs_root=sysfs,
+                dev_root=dev,
+                vendor_dir=vendor_lib,
+                firmware_root=vendor_fw,
+                device_conf_path=dconf,
+                bootconfig_path=root / "no_bc",
+                vendor_prop_path=root / "no_vp",
+            )
+            self.assertEqual(st["backend"], "buenos")
+            self.assertEqual(st["driver"], "buenos")
+            self.assertTrue(st["device_present"])
+            self.assertEqual(st["devnode"], str(dev / "edgetpu-soc"))
+            self.assertEqual(st["platform"], "lga")
+            self.assertEqual(st["device_codename"], "rango")
+            self.assertEqual(st["soc"], "lga")
+            self.assertEqual(st["firmware_path"], str(vendor_fw / "google" / "edgetpu-buenos.fw"))
+            self.assertEqual(st["firmware_version"], "buenos-2026.06")
+            self.assertEqual(st["tpu_utilization"], 17)
+            self.assertEqual(st["watchdog_timeout_count"], "0")
+            self.assertEqual(st["thermal_zone"]["type"], "TPU")
+            self.assertEqual(st["thermal_zone"]["temp_c"], 41.5)
+            self.assertEqual(set(st["vendor_runtimes"].keys()), set(tpu.VENDOR_TPU_RUNTIME_LIBS))
+            self.assertFalse(st["vendor_metrics_logger_present"])
+
+            # CLI status/info JSON and human output
+            with mock.patch.object(tpu, "read_tpu_status", return_value=st):
+                out_status_human = io.StringIO()
+                with contextlib.redirect_stdout(out_status_human):
+                    self.assertEqual(tpu.main(["status", "--human"]), 0)
+                txt_h = out_status_human.getvalue()
+                self.assertIn("Google Tensor Edge TPU (buenos): READY", txt_h)
+                self.assertIn("edgetpu-buenos.fw", txt_h)
+                self.assertIn("libedgetpu_litert.so", txt_h)
+                self.assertIn("41.5 C", txt_h)
+
+                out_info_human = io.StringIO()
+                with contextlib.redirect_stdout(out_info_human):
+                    self.assertEqual(tpu.main(["info"]), 0)
+                self.assertIn("Google Tensor Edge TPU (buenos): READY", out_info_human.getvalue())
+
+                out_info_json = io.StringIO()
+                with contextlib.redirect_stdout(out_info_json):
+                    self.assertEqual(tpu.main(["--json", "info"]), 0)
+                self.assertEqual(json.loads(out_info_json.getvalue())["backend"], "buenos")
+
+            # build_worker_env passes HEADLESS_TPU_PLATFORM, DEVICE, DEVNODE (and CHIP_TYPE only when overridden)
+            env_default = tpu.build_worker_env(
+                {},
+                sysfs_root=sysfs,
+                dev_root=dev,
+                device_conf_path=dconf,
+                bootconfig_path=root / "no_bc",
+                vendor_prop_path=root / "no_vp",
+            )
+            self.assertEqual(env_default["HEADLESS_TPU_PLATFORM"], "lga")
+            self.assertEqual(env_default["HEADLESS_TPU_DEVICE"], "rango")
+            self.assertEqual(env_default["HEADLESS_TPU_DEVNODE"], str(dev / "edgetpu-soc"))
+            self.assertNotIn("HEADLESS_TPU_CHIP_TYPE", env_default)
+
+            env_override = tpu.build_worker_env(
+                {"HEADLESS_TPU_DEVNODE": "/dev/custom-tpu"},
+                sysfs_root=sysfs,
+                dev_root=dev,
+                device_conf_path=dconf,
+                bootconfig_path=root / "no_bc",
+                vendor_prop_path=root / "no_vp",
+                chip_type=7,
+                verbose=True,
+            )
+            self.assertEqual(env_override["HEADLESS_TPU_DEVNODE"], "/dev/custom-tpu")
+            self.assertEqual(env_override["HEADLESS_TPU_CHIP_TYPE"], "7")
+            self.assertEqual(env_override["HEADLESS_TPU_VERBOSE"], "1")
+
+            # On Tensor G5 where /vendor/lib64/libmetrics_logger.so is absent:
+            # build_worker_command must NOT fail even without shim/libmetrics_logger.so and must NOT bind-mount it!
+            cmd_g5 = tpu.build_worker_command(
+                ["infer", "/models/m.tflite"],
+                runtime_dir=rt_dir,
+                lib_dir=lib_dir,
+                vendor_dir=vendor_lib,
+            )
+            self.assertIn("libedgetpu_client.google.so", cmd_g5[4])
+            self.assertNotIn("libmetrics_logger.so", cmd_g5[4])
+
+            # When /vendor/lib64/libmetrics_logger.so IS present (GS101): bind-mounted when shim exists
+            (vendor_lib / "libmetrics_logger.so").write_bytes(b"\x7fELF")
+            with self.assertRaisesRegex(RuntimeError, "libmetrics_logger.so"):
+                tpu.build_worker_command(
+                    ["infer", "/models/m.tflite"],
+                    runtime_dir=rt_dir,
+                    lib_dir=lib_dir,
+                    vendor_dir=vendor_lib,
+                )
+            (lib_dir / "shim" / "libmetrics_logger.so").write_bytes(b"\x7fELF")
+            cmd_gs101 = tpu.build_worker_command(
+                ["infer", "/models/m.tflite"],
+                runtime_dir=rt_dir,
+                lib_dir=lib_dir,
+                vendor_dir=vendor_lib,
+            )
+            self.assertIn("libedgetpu_client.google.so", cmd_gs101[4])
+            self.assertIn("libmetrics_logger.so", cmd_gs101[4])
+
+    def test_tpu_sources_lf_and_worker_env_support(self) -> None:
+        tpu_files = [
+            SCRIPT_PATH,
+            REPO_ROOT / "tools" / "tpu" / "shim_client.c",
+            REPO_ROOT / "tools" / "tpu" / "worker.c",
+            REPO_ROOT / "tools" / "tpu" / "build.sh",
+        ]
+        for path in tpu_files:
+            self.assertNotIn(b"\r", path.read_bytes(), f"CRLF detected in {path}")
+
+        shim_src = (REPO_ROOT / "tools" / "tpu" / "shim_client.c").read_text(encoding="utf-8")
+        worker_src = (REPO_ROOT / "tools" / "tpu" / "worker.c").read_text(encoding="utf-8")
+        build_sh = (REPO_ROOT / "tools" / "tpu" / "build.sh").read_text(encoding="utf-8")
+        for src in (shim_src, worker_src):
+            self.assertIn("HEADLESS_TPU_DEVNODE", src)
+            self.assertIn("/dev/edgetpu-soc", src)
+            self.assertIn("/dev/buenos", src)
+            self.assertIn("/dev/abrolhos", src)
+            self.assertIn("access(", src)
+        self.assertIn("HEADLESS_TPU_CHIP_TYPE", worker_src)
+        self.assertIn("int access(void)", build_sh)
+
+
 if __name__ == "__main__":
     unittest.main()

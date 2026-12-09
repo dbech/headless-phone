@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
-"""Bluetooth 5.2 / BLE bring-up and scanner CLI.
+"""Bluetooth / BLE bring-up and scanner CLI.
 
 Supports both:
-  - Pixel 6 / 6 Pro (GS101) Broadcom BCM4389 UART bring-up: powers radio via
-    `nitrous_bluetooth` rfkill, wakes UART LPM, downloads `/vendor/firmware/brcm/BCM.hcd`
-    at 3 Mbps, sets a deterministic BD_ADDR, and attaches `hci0` or runs a
+  - Pixel 6-10 Broadcom UART controllers (BCM4389 on GS101, BCM4390 on Tensor G5):
+    powers the radio via `nitrous` rfkill, optionally wakes UART LPM
+    (`/proc/bluetooth/sleep/*` when exposed by the kernel), discovers the BT UART
+    dynamically (`/dev/ttySAC16` on GS101 or `goog-dw-apb-uart` / `google_8250_dw`
+    `ttyS*` on Tensor G5, overridable via `--uart` / `BT_UART`), downloads
+    `/vendor/firmware/brcm/BCM.hcd` (fallback `BTFW_B.hcd`) at 3 Mbps, sets a
+    deterministic locally-administered BD_ADDR, and attaches `hci0` or runs a
     standalone UART BLE scan.
   - Native Linux `hci0` controllers (e.g. Sony Xperia 1 IV `pdx223` Qualcomm
     WCN6855 via mainline `hci_uart`/serdev, or an already-attached Pixel `hci0`):
@@ -15,6 +19,7 @@ Supports both:
 from __future__ import annotations
 
 import argparse
+from collections.abc import Iterator, Mapping, Sequence
 import ctypes
 import hashlib
 import json
@@ -29,7 +34,7 @@ import struct
 import subprocess
 import sys
 import time
-from typing import Any, Iterator
+from typing import Any
 
 
 try:
@@ -41,8 +46,44 @@ except ImportError:  # Non-POSIX hosts (unit tests on Windows)
 
 
 DEFAULT_UART = "/dev/ttySAC16"
+BT_UART_ENV = "BT_UART"
 DEFAULT_FIRMWARE = pathlib.Path("/vendor/firmware/brcm/BCM.hcd")
+FALLBACK_FIRMWARE = pathlib.Path("/vendor/firmware/brcm/BTFW_B.hcd")
+DEFAULT_FIRMWARE_CANDIDATES: tuple[pathlib.Path, ...] = (DEFAULT_FIRMWARE, FALLBACK_FIRMWARE)
 DEFAULT_BAUD = 3_000_000
+DEFAULT_TTY_SYSFS = pathlib.Path("/sys/class/tty")
+DEFAULT_DEV_DIR = pathlib.Path("/dev")
+DEFAULT_CMDLINE_PATH = pathlib.Path("/proc/cmdline")
+DEFAULT_RFKILL_DIR = pathlib.Path("/sys/class/rfkill")
+DEFAULT_BT_SLEEP_DIR = pathlib.Path("/proc/bluetooth/sleep")
+
+_TTY_NAME_RE = re.compile(r"^(tty(?:SAC|HS|AMA|S))(\d+)$")
+_CMDLINE_CONSOLE_RE = re.compile(r"(?:^|\s)console=([A-Za-z0-9_-]+)")
+_BT_HINT_RE = re.compile(
+    r"(?:^|[^a-z0-9])(bluetooth|btbcm|nitrous|hci_uart|brcm|bcm43\d*|bt[-_]?uart)(?:[^a-z0-9]|$)",
+    re.IGNORECASE,
+)
+_BT_DRIVER_NAMES = frozenset({"btbcm", "nitrous", "hci_uart"})
+_GOOGLE_8250_DRIVERS = frozenset(
+    {
+        "goog-dw-apb-uart",
+        "goog_dw_apb_uart",
+        "google_8250_dw",
+        "google-8250-dw",
+        "google-8250",
+        "google_8250",
+        "dw-apb-uart",
+    }
+)
+_GOOGLE_8250_COMPAT_TOKENS = (
+    "goog,goog-dw-apb-uart",
+    "goog-dw-apb-uart",
+    "google_8250_dw",
+    "google-8250",
+    "google,8250",
+)
+_IGNORED_UART_DRIVERS = frozenset({"serial8250"})
+_SYSFS_WALK_STOP_NAMES = frozenset({"platform", "devices", "sys", "bus", "class", ""})
 
 TIOCSETD = 0x5423
 N_HCI = 15
@@ -510,33 +551,301 @@ def scan_native_hci_mgmt(
     return controller_info, ordered
 
 
-def find_bt_rfkill() -> pathlib.Path | None:
-    base = pathlib.Path("/sys/class/rfkill")
-    if not base.is_dir():
+def _read_text_quiet(path: pathlib.Path) -> str | None:
+    try:
+        raw = path.read_bytes()
+    except OSError:
         return None
-    for entry in sorted(base.iterdir()):
+    return raw.replace(b"\x00", b" ").decode("utf-8", errors="replace").strip()
+
+
+def _read_driver_name(dev_dir: pathlib.Path) -> str:
+    drv = dev_dir / "driver"
+    try:
+        if drv.is_symlink() or drv.exists():
+            return drv.resolve().name
+    except OSError:
+        pass
+    uevent = _read_text_quiet(dev_dir / "uevent")
+    if uevent:
+        for line in uevent.splitlines():
+            if line.startswith("DRIVER="):
+                return line.split("=", 1)[1].strip()
+    return ""
+
+
+def _iter_tty_device_ancestors(tty_entry: pathlib.Path, max_parents: int = 3) -> list[pathlib.Path]:
+    """Return `tty_entry/device` (resolved) and up to `max_parents` sysfs parent dirs.
+
+    Linux 6.18 `serial-base` nests serial ports under `<ctrl>/<ctrl>:0/<ctrl>:0.0`,
+    so the UART platform driver (e.g. `goog-dw-apb-uart` or `serial8250`) and its
+    `of_node/compatible` live on a parent/grandparent directory.
+    """
+    dev = tty_entry / "device"
+    if not dev.exists():
+        return []
+    try:
+        tty_resolved = tty_entry.resolve()
+        cur = dev.resolve()
+    except OSError:
+        return [dev]
+
+    nodes: list[pathlib.Path] = []
+    for step in range(max_parents + 1):
+        nodes.append(cur)
+        drv = _read_driver_name(cur).lower()
+        if drv in _IGNORED_UART_DRIVERS or drv in _GOOGLE_8250_DRIVERS or drv in _BT_DRIVER_NAMES:
+            break
+        if step >= max_parents:
+            break
+        parent = cur.parent
+        if parent == cur or parent == tty_resolved or parent.name in _SYSFS_WALK_STOP_NAMES:
+            break
+        cur = parent
+    return nodes
+
+
+def _is_plain_serial8250(nodes: Sequence[pathlib.Path]) -> bool:
+    return any(_read_driver_name(node).lower() in _IGNORED_UART_DRIVERS for node in nodes)
+
+
+def _active_console_ttys(
+    tty_sysfs: pathlib.Path = DEFAULT_TTY_SYSFS,
+    cmdline_path: pathlib.Path = DEFAULT_CMDLINE_PATH,
+) -> set[str]:
+    consoles: set[str] = set()
+    active = _read_text_quiet(tty_sysfs / "console" / "active")
+    if active:
+        consoles.update(tok.strip() for tok in active.split() if tok.strip())
+    cmdline = _read_text_quiet(cmdline_path)
+    if cmdline:
+        for m in _CMDLINE_CONSOLE_RE.finditer(cmdline):
+            consoles.add(m.group(1))
+    return consoles
+
+
+def _text_matches_bt_hint(text: str | None) -> bool:
+    return bool(text and _BT_HINT_RE.search(text))
+
+
+def _tty_has_bt_binding(tty_entry: pathlib.Path) -> bool:
+    nodes = _iter_tty_device_ancestors(tty_entry, max_parents=3)
+    if not nodes or _is_plain_serial8250(nodes):
+        return False
+
+    skip_children = {"tty", "power", "subsystem", "driver", "of_node", "wakeup"}
+    for dev in nodes:
+        if _read_driver_name(dev).lower() in _BT_DRIVER_NAMES:
+            return True
+
+        uevent = _read_text_quiet(dev / "uevent")
+        if uevent:
+            for line in uevent.splitlines():
+                if line.startswith(("OF_NAME=", "OF_COMPATIBLE", "OF_FULLNAME=", "DRIVER=")):
+                    if _text_matches_bt_hint(line.split("=", 1)[1]):
+                        return True
+
+        of_node = dev / "of_node"
+        if of_node.is_dir():
+            for attr in ("name", "label", "compatible"):
+                if _text_matches_bt_hint(_read_text_quiet(of_node / attr)):
+                    return True
+            try:
+                for sub in of_node.iterdir():
+                    if not sub.is_dir():
+                        continue
+                    if _text_matches_bt_hint(sub.name) or _text_matches_bt_hint(_read_text_quiet(sub / "compatible")):
+                        return True
+            except OSError:
+                pass
+
+        has_sysfs_identity = (
+            (dev / "driver").is_symlink()
+            or (dev / "driver").exists()
+            or (dev / "uevent").is_file()
+            or of_node.is_dir()
+            or (dev / "subsystem").exists()
+        )
+        if not has_sysfs_identity:
+            continue
+
+        try:
+            for child in dev.iterdir():
+                cname = child.name
+                if cname in skip_children or not child.is_dir():
+                    continue
+                if cname.startswith(("consumer:", "supplier:")):
+                    for link_name in ("consumer", "supplier"):
+                        peer = child / link_name
+                        try:
+                            if peer.exists() and (
+                                _read_driver_name(peer).lower() in _BT_DRIVER_NAMES
+                                or _text_matches_bt_hint(peer.resolve().name)
+                            ):
+                                return True
+                        except OSError:
+                            continue
+                    continue
+                if _read_driver_name(child).lower() in _BT_DRIVER_NAMES:
+                    return True
+                if _text_matches_bt_hint(cname):
+                    return True
+                if _text_matches_bt_hint(_read_text_quiet(child / "uevent")):
+                    return True
+                if _text_matches_bt_hint(_read_text_quiet(child / "of_node" / "compatible")):
+                    return True
+        except OSError:
+            pass
+
+    return False
+
+
+def _tty_is_google_8250_dw(tty_entry: pathlib.Path) -> bool:
+    port_type = _read_text_quiet(tty_entry / "type")
+    if port_type == "0":
+        return False
+    nodes = _iter_tty_device_ancestors(tty_entry, max_parents=3)
+    if not nodes or _is_plain_serial8250(nodes):
+        return False
+    for dev in nodes:
+        if _read_driver_name(dev).lower() in _GOOGLE_8250_DRIVERS:
+            return True
+        compat = _read_text_quiet(dev / "of_node" / "compatible") or ""
+        uevent = _read_text_quiet(dev / "uevent") or ""
+        combined = f"{compat} {uevent}".lower()
+        if any(tok in combined for tok in _GOOGLE_8250_COMPAT_TOKENS):
+            return True
+    return False
+
+
+def discover_bt_uart(
+    tty_sysfs: pathlib.Path = DEFAULT_TTY_SYSFS,
+    *,
+    dev_dir: pathlib.Path = DEFAULT_DEV_DIR,
+    cmdline_path: pathlib.Path = DEFAULT_CMDLINE_PATH,
+) -> str | None:
+    """Discover the Broadcom Bluetooth UART device path across Pixel 6-10.
+
+    Priority:
+      1. `/dev/ttySAC16` (GS101 / Pixel 6 / 6 Pro backward compatibility)
+      2. Serial UART explicitly bound to `btbcm`/`nitrous`/`hci_uart` or a
+         Bluetooth devicetree child/label
+      3. Active non-console `goog-dw-apb-uart` / `google_8250_dw` UART (`ttyS*` on Tensor G5 / Pixel 10)
+    """
+    gs101_uart = dev_dir / "ttySAC16"
+    try:
+        if gs101_uart.exists():
+            return str(gs101_uart)
+    except OSError:
+        pass
+
+    if not tty_sysfs.is_dir():
+        return None
+
+    candidates: list[tuple[str, int, pathlib.Path]] = []
+    try:
+        for entry in tty_sysfs.iterdir():
+            m = _TTY_NAME_RE.match(entry.name)
+            if not m:
+                continue
+            dev_node = dev_dir / entry.name
+            try:
+                if not dev_node.exists():
+                    continue
+            except OSError:
+                continue
+            candidates.append((m.group(1), int(m.group(2)), entry))
+    except OSError:
+        return None
+
+    candidates.sort(key=lambda item: (item[0], item[1]))
+    consoles = _active_console_ttys(tty_sysfs=tty_sysfs, cmdline_path=cmdline_path)
+
+    tier1: list[pathlib.Path] = []
+    tier2: list[pathlib.Path] = []
+    for _prefix, _num, entry in candidates:
+        if _tty_has_bt_binding(entry):
+            tier1.append(entry)
+        elif entry.name not in consoles and _tty_is_google_8250_dw(entry):
+            tier2.append(entry)
+
+    chosen = tier1[0] if tier1 else (tier2[0] if tier2 else None)
+    return str(dev_dir / chosen.name) if chosen is not None else None
+
+
+def resolve_bt_uart(
+    explicit_uart: str | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+    tty_sysfs: pathlib.Path = DEFAULT_TTY_SYSFS,
+    dev_dir: pathlib.Path = DEFAULT_DEV_DIR,
+    cmdline_path: pathlib.Path = DEFAULT_CMDLINE_PATH,
+) -> str | None:
+    """Resolve BT UART path: explicit `--uart` > `BT_UART` env > dynamic discovery."""
+    if explicit_uart and explicit_uart.strip():
+        return explicit_uart.strip()
+    env_map = os.environ if env is None else env
+    env_uart = (env_map.get(BT_UART_ENV) or "").strip()
+    if env_uart:
+        return env_uart
+    return discover_bt_uart(tty_sysfs=tty_sysfs, dev_dir=dev_dir, cmdline_path=cmdline_path)
+
+
+def resolve_bt_firmware(
+    explicit_firmware: pathlib.Path | None = None,
+    *,
+    candidates: Sequence[pathlib.Path] = DEFAULT_FIRMWARE_CANDIDATES,
+) -> pathlib.Path:
+    """Resolve Broadcom `.hcd` firmware path, preferring `BCM.hcd` with `BTFW_B.hcd` fallback."""
+    if explicit_firmware is not None:
+        return explicit_firmware
+    for cand in candidates:
+        try:
+            if cand.is_file():
+                return cand
+        except OSError:
+            continue
+    return candidates[0] if candidates else DEFAULT_FIRMWARE
+
+
+def find_bt_rfkill(rfkill_base: pathlib.Path = DEFAULT_RFKILL_DIR) -> pathlib.Path | None:
+    if not rfkill_base.is_dir():
+        return None
+    for entry in sorted(rfkill_base.iterdir()):
         try:
             rtype = (entry / "type").read_text(encoding="utf-8").strip()
             rname = (entry / "name").read_text(encoding="utf-8").strip()
         except OSError:
             continue
-        if rtype == "bluetooth" or "btbcm" in rname or "nitrous" in rname:
+        rname_l = rname.lower()
+        if rtype == "bluetooth" or "btbcm" in rname_l or "nitrous" in rname_l or "bcm" in rname_l:
             return entry
     return None
 
 
-def set_bt_power(on: bool) -> None:
-    rfk = find_bt_rfkill()
+def set_bt_power(
+    on: bool,
+    *,
+    rfkill_base: pathlib.Path = DEFAULT_RFKILL_DIR,
+    sleep_dir: pathlib.Path = DEFAULT_BT_SLEEP_DIR,
+    settle: bool = True,
+) -> None:
+    rfk = find_bt_rfkill(rfkill_base=rfkill_base)
     if rfk is None:
         raise RuntimeError("no bluetooth rfkill node found (is nitrous module loaded?)")
     (rfk / "state").write_text("1\n" if on else "0\n", encoding="utf-8")
     if on:
-        time.sleep(0.25)
-        for p in ("/proc/bluetooth/sleep/lpm", "/proc/bluetooth/sleep/btwrite"):
-            pp = pathlib.Path(p)
-            if pp.exists():
-                pp.write_text("1\n", encoding="utf-8")
-        time.sleep(0.1)
+        if settle:
+            time.sleep(0.25)
+        for name in ("lpm", "btwrite"):
+            pp = sleep_dir / name
+            try:
+                if pp.exists():
+                    pp.write_text("1\n", encoding="utf-8")
+            except OSError:
+                pass
+        if settle:
+            time.sleep(0.1)
 
 
 def _set_uart_baud(fd: int, baud: int) -> None:
@@ -603,17 +912,24 @@ def _hci_cmd(fd: int, opcode: int, params: bytes = b"", timeout: float = 1.5) ->
 
 
 def boot_bcm4389(
-    uart_path: str = DEFAULT_UART,
-    firmware_path: pathlib.Path = DEFAULT_FIRMWARE,
+    uart_path: str | None = None,
+    firmware_path: pathlib.Path | None = None,
     *,
     baud: int = DEFAULT_BAUD,
     bd_addr: bytes | None = None,
 ) -> tuple[int, dict[str, object]]:
-    """Power-cycle BCM4389, download `.hcd` firmware, configure BD_ADDR, return open UART fd + info."""
+    """Power-cycle Broadcom BT (BCM4389 / BCM4390), download `.hcd` firmware, configure BD_ADDR, return open UART fd + info."""
     if fcntl is None or termios is None:
         raise RuntimeError("Bluetooth UART control requires Linux")
-    if not firmware_path.is_file():
-        raise FileNotFoundError(f"Broadcom BT firmware not found: {firmware_path} (is /vendor mounted?)")
+    resolved_uart = resolve_bt_uart(uart_path)
+    if resolved_uart is None:
+        raise RuntimeError(
+            "no Bluetooth UART found (checked /dev/ttySAC16, BT-bound UARTs, and goog-dw-apb-uart/google_8250_dw; "
+            "pass --uart or set BT_UART)"
+        )
+    resolved_fw = resolve_bt_firmware(firmware_path)
+    if not resolved_fw.is_file():
+        raise FileNotFoundError(f"Broadcom BT firmware not found: {resolved_fw} (is /vendor mounted?)")
 
     fd = -1
     powered_on = False
@@ -623,7 +939,7 @@ def boot_bcm4389(
         powered_on = True
         set_bt_power(True)
 
-        fd = os.open(uart_path, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+        fd = os.open(resolved_uart, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
         _set_uart_baud(fd, 115200)
         _hci_cmd(fd, 0x0C03)  # HCI_Reset
         rom_name = _hci_cmd(fd, 0x0C14).split(b"\x00", 1)[0].decode("ascii", errors="replace")
@@ -638,10 +954,10 @@ def boot_bcm4389(
         _hci_cmd(fd, 0xFC2E)
         time.sleep(0.05)
 
-        hcd = firmware_path.read_bytes()
+        hcd = resolved_fw.read_bytes()
         cmds = list(iter_hcd_commands(hcd))
         if not cmds:
-            raise ValueError(f"empty HCD firmware: {firmware_path}")
+            raise ValueError(f"empty HCD firmware: {resolved_fw}")
 
         t0 = time.monotonic()
         # Probe first WRITE_RAM to detect Broadcom FastDownload mode
@@ -679,10 +995,10 @@ def boot_bcm4389(
             _set_uart_baud(fd, baud)
 
         info: dict[str, object] = {
-            "uart": uart_path,
+            "uart": resolved_uart,
             "rom_name": rom_name,
             "fw_name": fw_name,
-            "firmware_file": str(firmware_path),
+            "firmware_file": str(resolved_fw),
             "firmware_cmds": len(cmds),
             "upload_s": round(upload_s, 3),
             "baud": baud,
@@ -708,8 +1024,12 @@ def boot_bcm4389(
         raise
 
 
+boot_broadcom_bt = boot_bcm4389
+
+
 def cmd_attach(args: argparse.Namespace) -> int:
-    if os.path.isdir("/sys/class/bluetooth/hci0") and not os.path.exists(args.uart):
+    resolved_uart = resolve_bt_uart(args.uart)
+    if os.path.isdir("/sys/class/bluetooth/hci0") and not (resolved_uart and os.path.exists(resolved_uart)):
         bd_addr = _read_hci_bdaddr("hci0")
         print(
             f"[bt-ctl] native hci0 (BD_ADDR={bd_addr}) is already managed by the kernel "
@@ -730,10 +1050,10 @@ def cmd_attach(args: argparse.Namespace) -> int:
 
     fd = -1
     try:
-        for mod in ("bluetooth", "btbcm", "hci_uart"):
+        for mod in ("nitrous", "bluetooth", "btbcm", "hci_uart"):
             subprocess.run(["/sbin/modprobe", mod], check=False, capture_output=True)
         bd = parse_bd_addr(args.bdaddr) if args.bdaddr else None
-        fd, info = boot_bcm4389(args.uart, args.firmware, baud=args.baud, bd_addr=bd)
+        fd, info = boot_broadcom_bt(args.uart, args.firmware, baud=args.baud, bd_addr=bd)
 
         assert fcntl is not None
         fcntl.ioctl(fd, TIOCSETD, ctypes.c_int(N_HCI))
@@ -777,7 +1097,7 @@ def cmd_scan(args: argparse.Namespace) -> int:
         return 0
 
     bd = parse_bd_addr(args.bdaddr) if args.bdaddr else None
-    fd, info = boot_bcm4389(args.uart, args.firmware, baud=args.baud, bd_addr=bd)
+    fd, info = boot_broadcom_bt(args.uart, args.firmware, baud=args.baud, bd_addr=bd)
     devices: dict[str, dict[str, object]] = {}
     try:
         # LE Set Scan Parameters (passive, 60ms interval, 30ms window)
@@ -828,26 +1148,33 @@ def cmd_scan(args: argparse.Namespace) -> int:
 
 
 def cmd_status(args: argparse.Namespace) -> int:
+    uart = resolve_bt_uart(args.uart)
+    uart_present = bool(uart and pathlib.Path(uart).exists())
+    fw = resolve_bt_firmware(args.firmware)
     rfk = find_bt_rfkill()
     bt_sysfs = pathlib.Path("/sys/class/bluetooth")
     hci_devs = sorted(os.listdir(bt_sysfs)) if bt_sysfs.is_dir() else []
     hci_info: dict[str, str] = {}
     for h in hci_devs:
         hci_info[h] = _read_hci_bdaddr(h, bt_sysfs)
-    backend = "native-hci" if ("hci0" in hci_devs and not os.path.exists(args.uart)) else "bcm4389"
+    backend = "native-hci" if ("hci0" in hci_devs and not uart_present) else "bcm4389"
     status = {
         "backend": backend,
-        "uart": args.uart,
-        "firmware_present": args.firmware.is_file(),
+        "uart": uart,
+        "uart_present": uart_present,
+        "firmware": str(fw),
+        "firmware_present": fw.is_file(),
         "rfkill": str(rfk) if rfk else None,
-        "rfkill_soft_blocked": (rfk / "soft").read_text(encoding="utf-8").strip() if rfk else None,
+        "rfkill_soft_blocked": _read_text_quiet(rfk / "soft") if rfk else None,
+        "lpm_present": (DEFAULT_BT_SLEEP_DIR / "lpm").exists(),
         "hci_devices": hci_info,
     }
     if args.json:
         print(json.dumps(status, indent=2))
     else:
         print(
-            f"[bt-ctl] backend={status['backend']} uart={status['uart']} fw={status['firmware_present']} "
+            f"[bt-ctl] backend={status['backend']} uart={status['uart']} "
+            f"fw={status['firmware']}({status['firmware_present']}) "
             f"rfkill_soft={status['rfkill_soft_blocked']} hci={status['hci_devices']}"
         )
     return 0
@@ -856,20 +1183,29 @@ def cmd_status(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="bt-ctl",
-        description="Bluetooth 5.2 / BLE bring-up and scanner (Broadcom BCM4389 UART & native Linux hci0 MGMT).",
+        description="Bluetooth / BLE bring-up and scanner for Pixel 6-10 (BCM4389 / BCM4390) and native Linux hci0 MGMT.",
     )
-    p.add_argument("--uart", default=DEFAULT_UART)
-    p.add_argument("--firmware", type=pathlib.Path, default=DEFAULT_FIRMWARE)
+    p.add_argument(
+        "--uart",
+        default=None,
+        help="Bluetooth UART path (default: $BT_UART, /dev/ttySAC16, or auto-discovered BT/goog-dw-apb-uart UART)",
+    )
+    p.add_argument(
+        "--firmware",
+        type=pathlib.Path,
+        default=None,
+        help="Broadcom .hcd firmware path (default: /vendor/firmware/brcm/BCM.hcd, fallback: BTFW_B.hcd)",
+    )
     p.add_argument("--baud", type=int, default=DEFAULT_BAUD, choices=(115200, 921600, 3000000))
     p.add_argument("--bdaddr", default="", help="Optional custom BD_ADDR (AA:BB:CC:DD:EE:FF)")
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    sp_st = sub.add_parser("status", help="Show Bluetooth backend, rfkill, and hci0 status")
+    sp_st = sub.add_parser("status", help="Show Bluetooth backend, UART, firmware, rfkill, and hci0 status")
     sp_st.add_argument("--json", action="store_true")
 
-    sub.add_parser("attach", help="Boot BCM4389 firmware and attach native Linux hci0 (no-op if native hci0 active)")
+    sub.add_parser("attach", help="Boot Broadcom BT firmware and attach native Linux hci0 (no-op if native hci0 active)")
 
-    sp_sc = sub.add_parser("scan", help="Run passive BLE scan (native hci0 MGMT or standalone BCM4389 UART)")
+    sp_sc = sub.add_parser("scan", help="Run passive BLE scan (native hci0 MGMT or standalone Broadcom UART)")
     sp_sc.add_argument("--duration", type=float, default=5.0, help="Scan duration in seconds (default: 5)")
     sp_sc.add_argument("--json", action="store_true")
     return p

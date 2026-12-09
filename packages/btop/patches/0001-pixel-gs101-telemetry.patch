@@ -475,12 +475,12 @@ index fe4c8ba..bed6256 100644
  
  		bool initialized = false;
  		bool init();
-@@ -317,6 +324,17 @@ namespace Gpu {
+@@ -317,6 +324,18 @@ namespace Gpu {
  		uint32_t device_count = 0;
  		vector<device_paths> devices;
  	}
 +
-+	//? Google Pixel / Tensor SoC accelerators (Mali GPU + Edge TPU + ODPM rail power)
++	//? Google Pixel / Tensor SoC accelerators (Mali / PowerVR GPU + Edge TPU + ODPM rail power)
 +	namespace Pixel {
 +		bool initialized = false;
 +		bool init();
@@ -488,12 +488,13 @@ index fe4c8ba..bed6256 100644
 +		template <bool is_init> bool collect(gpu_info* gpus_slice);
 +		uint32_t device_count = 0;
 +		::Pixel::MaliReader mali;
++		::Pixel::PowerVrReader pvr;
 +		::Pixel::EdgeTpuReader tpu;
 +	}
  }
  
  #endif // GPU_SUPPORT
-@@ -375,6 +393,7 @@ namespace Shared {
+@@ -375,6 +394,7 @@ namespace Shared {
  			}
  		}
  
@@ -501,18 +502,18 @@ index fe4c8ba..bed6256 100644
  		Cpu::collect();
  		if (Runner::coreNum_reset) Runner::coreNum_reset = false;
  		for (auto& [field, vec] : Cpu::current_cpu.cpu_percent) {
-@@ -405,6 +424,10 @@ namespace Shared {
+@@ -405,6 +425,10 @@ namespace Shared {
  			Gpu::Intel::init();
  		}
  
-+		if (shown_gpus.contains("pixel") or shown_gpus.contains("mali")) {
++		if (shown_gpus.contains("pixel") or shown_gpus.contains("mali") or shown_gpus.contains("powervr")) {
 +			Gpu::Pixel::init();
 +		}
 +
  		if (not Gpu::gpu_names.empty()) {
  			for (auto const& [key, _] : Gpu::gpus[0].gpu_percent)
  				Cpu::available_fields.push_back(key);
-@@ -468,6 +491,9 @@ namespace Cpu {
+@@ -468,6 +492,9 @@ namespace Cpu {
  				cpuinfo.ignore(1);
  				getline(cpuinfo, name);
  			}
@@ -522,12 +523,12 @@ index fe4c8ba..bed6256 100644
  			else if (fs::exists("/sys/devices")) {
  				for (const auto& d : fs::directory_iterator("/sys/devices")) {
  					if (string(d.path().filename()).starts_with("arm")) {
-@@ -568,27 +594,63 @@ namespace Cpu {
+@@ -568,27 +595,65 @@ namespace Cpu {
  				}
  			}
  			//? If no good candidate for cpu temp has been found scan /sys/class/thermal
 +			const bool is_pixel_tensor = ::Pixel::is_tensor_soc(Shared::procPath) or pixel_odpm.available();
-+			string pixel_little_key, pixel_mid_key, pixel_big_key;
++			string pixel_little_key, pixel_mid_key, pixel_big_mid_key, pixel_big_key;
  			if (not got_cpu and fs::exists(fs::path("/sys/class/thermal"))) {
  				const string rootpath = fs::path("/sys/class/thermal/thermal_zone");
  				for (int i = 0; fs::exists(fs::path(rootpath + to_string(i))); i++) {
@@ -574,6 +575,7 @@ index fe4c8ba..bed6256 100644
 +							const string label_lc = str_to_lower(label);
 +							if (label_lc == "little" and pixel_little_key.empty()) pixel_little_key = sensor_name;
 +							else if (label_lc == "mid" and pixel_mid_key.empty()) pixel_mid_key = sensor_name;
++							else if ((label_lc == "big_mid" or label_lc == "big-mid") and pixel_big_mid_key.empty()) pixel_big_mid_key = sensor_name;
 +							else if (label_lc == "big" and pixel_big_key.empty()) pixel_big_key = sensor_name;
 +						}
 +					}
@@ -586,9 +588,9 @@ index fe4c8ba..bed6256 100644
 +			}
  
 -					found_sensors[sensor_name] = Sensor { basepath / "temp", temp, crit };
-+			//? Map Pixel/Tensor CPU cluster thermal zones (LITTLE/MID/BIG) to per-core temperatures
-+			if (is_pixel_tensor and not got_coretemp and (not pixel_little_key.empty() or not pixel_mid_key.empty() or not pixel_big_key.empty())) {
-+				auto cmap = ::Pixel::map_cpu_cluster_thermals("/sys", pixel_little_key, pixel_mid_key, pixel_big_key);
++			//? Map Pixel/Tensor CPU cluster thermal zones (LITTLE/MID/BIG_MID/BIG) to per-core temperatures
++			if (is_pixel_tensor and not got_coretemp and (not pixel_little_key.empty() or not pixel_mid_key.empty() or not pixel_big_mid_key.empty() or not pixel_big_key.empty())) {
++				auto cmap = ::Pixel::map_cpu_cluster_thermals("/sys", pixel_little_key, pixel_mid_key, pixel_big_key, pixel_big_mid_key);
 +				if (not cmap.core_to_cluster.empty() and not cmap.cluster_sensor_keys.empty()) {
 +					got_coretemp = true;
 +					core_sensors = cmap.cluster_sensor_keys;
@@ -597,11 +599,12 @@ index fe4c8ba..bed6256 100644
 +				}
 +				if (cpu_sensor.empty()) {
 +					cpu_sensor = not pixel_big_key.empty() ? pixel_big_key
-+						: (not pixel_mid_key.empty() ? pixel_mid_key : pixel_little_key);
++						: (not pixel_big_mid_key.empty() ? pixel_big_mid_key
++						: (not pixel_mid_key.empty() ? pixel_mid_key : pixel_little_key));
  				}
  			}
  
-@@ -598,7 +660,7 @@ namespace Cpu {
+@@ -598,7 +663,7 @@ namespace Cpu {
  		if (not got_coretemp or core_sensors.empty()) {
  			cpu_temp_only = true;
  		}
@@ -610,7 +613,7 @@ index fe4c8ba..bed6256 100644
  			rng::sort(core_sensors, rng::less{});
  			rng::stable_sort(core_sensors, [](const auto& a, const auto& b){
  				return a.size() < b.size();
-@@ -624,17 +686,36 @@ namespace Cpu {
+@@ -624,17 +689,36 @@ namespace Cpu {
  	static void update_sensors() {
  		if (cpu_sensor.empty()) return;
  
@@ -652,7 +655,7 @@ index fe4c8ba..bed6256 100644
  				done.push_back(sensor);
  			}
  			for (const auto& [core, temp] : core_mapping) {
-@@ -763,45 +844,50 @@ namespace Cpu {
+@@ -763,45 +847,50 @@ namespace Cpu {
  
  		const int num_sensors = core_sensors.size();
  
@@ -738,7 +741,7 @@ index fe4c8ba..bed6256 100644
  				}
  			}
  		}
-@@ -866,6 +952,7 @@ namespace Cpu {
+@@ -866,6 +955,7 @@ namespace Cpu {
  
  						if (fs::exists(bat_dir / "energy_now")) new_bat.energy_now = bat_dir / "energy_now";
  						else if (fs::exists(bat_dir / "charge_now")) new_bat.charge_now = bat_dir / "charge_now";
@@ -746,7 +749,7 @@ index fe4c8ba..bed6256 100644
  						else new_bat.use_energy_or_charge = false;
  
  						if (fs::exists(bat_dir / "energy_full")) new_bat.energy_full = bat_dir / "energy_full";
-@@ -951,6 +1038,13 @@ namespace Cpu {
+@@ -951,6 +1041,13 @@ namespace Cpu {
  
  		//? Get charging/discharging status
  		string status = str_to_lower(readfile(b.base_dir / "status", "unknown"));
@@ -760,7 +763,7 @@ index fe4c8ba..bed6256 100644
  		if (status == "unknown" and not b.online.empty()) {
  			const auto online = readfile(b.online, "0");
  			if (online == "1" and percent < 100) status = "charging";
-@@ -959,7 +1053,7 @@ namespace Cpu {
+@@ -959,7 +1056,7 @@ namespace Cpu {
  		}
  
  		//? Get seconds to empty
@@ -769,7 +772,7 @@ index fe4c8ba..bed6256 100644
  			if (b.use_energy_or_charge ) {
  				if (not b.power_now.empty()) {
  					try {
-@@ -1018,7 +1112,7 @@ namespace Cpu {
+@@ -1018,7 +1115,7 @@ namespace Cpu {
  			}
  			else if (not b.voltage_now.empty() and not b.current_now.empty()) {
  				try {
@@ -778,7 +781,7 @@ index fe4c8ba..bed6256 100644
  				}
  				catch (const std::invalid_argument&) { }
  				catch (const std::out_of_range&) { }
-@@ -1045,12 +1139,25 @@ namespace Cpu {
+@@ -1045,12 +1142,25 @@ namespace Cpu {
  	{
  		static long long previous_usage = 0;
  		static long long previous_timestamp = 0;
@@ -806,7 +809,7 @@ index fe4c8ba..bed6256 100644
  			return 0;
  		}
  
-@@ -1059,6 +1166,12 @@ namespace Cpu {
+@@ -1059,6 +1169,12 @@ namespace Cpu {
  			return -1;
  		}
  
@@ -819,7 +822,7 @@ index fe4c8ba..bed6256 100644
  		auto current_timestamp = get_monotonicTimeUSec();
  		auto current_usage = get_cpuConsumptionUJoules();
  
-@@ -1241,6 +1354,12 @@ namespace Cpu {
+@@ -1241,6 +1357,12 @@ namespace Cpu {
  		if (Config::getB("show_cpu_watts") and supports_watts)
  			current_cpu.usage_watts = get_cpuConsumptionWatts();
  
@@ -832,7 +835,7 @@ index fe4c8ba..bed6256 100644
  		cpu.active_cpus = std::make_optional(detect_active_cpus());
  
  		return cpu;
-@@ -1908,6 +2027,7 @@ namespace Gpu {
+@@ -1908,6 +2030,7 @@ namespace Gpu {
  	}
  
  	namespace Intel {
@@ -840,7 +843,7 @@ index fe4c8ba..bed6256 100644
  		bool init() {
  			if (initialized) return false;
  
-@@ -2024,6 +2144,13 @@ namespace Gpu {
+@@ -2024,6 +2147,13 @@ namespace Gpu {
  
  			return true;
  		}
@@ -854,7 +857,7 @@ index fe4c8ba..bed6256 100644
  	}
  
  	namespace Asysfs {
-@@ -2211,6 +2338,173 @@ namespace Gpu {
+@@ -2211,6 +2341,238 @@ namespace Gpu {
  		template bool collect<1>(gpu_info*);
  	}
  
@@ -862,11 +865,14 @@ index fe4c8ba..bed6256 100644
 +		bool init() {
 +			if (initialized) return false;
 +			mali.init();
++			if (not mali.available()) {
++				pvr.init("/sys", Shared::procPath);
++			}
 +			tpu.init();
 +
-+			device_count = (mali.available() ? 1U : 0U) + (tpu.available() ? 1U : 0U);
++			device_count = (mali.available() ? 1U : 0U) + (pvr.available() ? 1U : 0U) + (tpu.available() ? 1U : 0U);
 +			if (device_count == 0) {
-+				Logger::debug("Pixel telemetry: no Mali GPU or Edge TPU sysfs nodes detected");
++				Logger::debug("Pixel telemetry: no Mali/PowerVR GPU or Edge TPU sysfs nodes detected");
 +				return false;
 +			}
 +
@@ -875,11 +881,12 @@ index fe4c8ba..bed6256 100644
 +			gpu_names.resize(offset + device_count);
 +			size_t idx = offset;
 +			if (mali.available()) gpu_names[idx++] = mali.name();
++			if (pvr.available()) gpu_names[idx++] = pvr.name();
 +			if (tpu.available()) gpu_names[idx++] = tpu.name();
 +
 +			initialized = true;
-+			Logger::info("Using Pixel hardware telemetry backend ({} accelerator(s): mali={}, tpu={}, odpm_rails={})",
-+				device_count, mali.available(), tpu.available(), Cpu::pixel_odpm.rail_count());
++			Logger::info("Using Pixel hardware telemetry backend ({} accelerator(s): mali={}, powervr={}, tpu={}, odpm_rails={})",
++				device_count, mali.available(), pvr.available(), tpu.available(), Cpu::pixel_odpm.rail_count());
 +			Pixel::collect<true>(gpus.data() + offset);
 +			return true;
 +		}
@@ -887,6 +894,7 @@ index fe4c8ba..bed6256 100644
 +		bool shutdown() {
 +			if (not initialized) return false;
 +			mali.reset();
++			pvr.reset();
 +			tpu.reset();
 +			device_count = 0;
 +			initialized = false;
@@ -937,6 +945,66 @@ index fe4c8ba..bed6256 100644
 +				}
 +				if (gpu.supported_functions.temp_info and Config::getB("check_temp")) {
 +					if (auto tc = mali.read_temp_c()) {
++						if constexpr (is_init) gpu.temp = {*tc};
++						else gpu.temp.push_back(*tc);
++					}
++				}
++				if (gpu.supported_functions.pwr_usage) {
++					if (Cpu::pixel_odpm.has_valid_gpu()) {
++						gpu.pwr_usage = static_cast<long long>(std::llround(Cpu::pixel_odpm.gpu_mw()));
++						if (gpu.pwr_usage > gpu.pwr_max_usage) {
++							gpu_pwr_total_max += (gpu.pwr_usage - gpu.pwr_max_usage);
++							gpu.pwr_max_usage = gpu.pwr_usage;
++						}
++						const long long pwr_pct = gpu.pwr_max_usage > 0
++							? clamp(static_cast<long long>(round(static_cast<double>(gpu.pwr_usage) * 100.0 / static_cast<double>(gpu.pwr_max_usage))), 0LL, 100LL)
++							: 0LL;
++						gpu.gpu_percent.at("gpu-pwr-totals").push_back(pwr_pct);
++					} else {
++						gpu.pwr_usage = -1LL;
++						gpu.gpu_percent.at("gpu-pwr-totals").push_back(0LL);
++					}
++				}
++			}
++
++			if (pvr.available()) {
++				gpu_info& gpu = gpus_slice[idx++];
++				if constexpr (is_init) {
++					gpu.supported_functions = {
++						.gpu_utilization = pvr.has_util(),
++						.mem_utilization = false,
++						.gpu_clock = pvr.has_freq(),
++						.mem_clock = pvr.has_mem_freq(),
++						.pwr_usage = Cpu::pixel_odpm.has_gpu() or Cpu::pixel_odpm.has_unknown_devices(),
++						.pwr_state = false,
++						.temp_info = pvr.has_temp(),
++						.mem_total = false,
++						.mem_used = pvr.has_mem(),
++						.pcie_txrx = false,
++						.encoder_utilization = false,
++						.decoder_utilization = false
++					};
++					gpu.temp_max = pvr.temp_max_c();
++					gpu.pwr_max_usage = 5000; //? 5W mobile GPU baseline, auto-grows
++					if (gpu.supported_functions.pwr_usage) {
++						gpu_pwr_total_max += gpu.pwr_max_usage;
++					}
++				}
++
++				if (gpu.supported_functions.gpu_utilization) {
++					gpu.gpu_percent.at("gpu-totals").push_back(pvr.read_util_percent());
++				}
++				if (gpu.supported_functions.gpu_clock) {
++					gpu.gpu_clock_speed = pvr.read_clock_mhz();
++				}
++				if (gpu.supported_functions.mem_used) {
++					gpu.mem_used = pvr.read_mem_used_bytes();
++				}
++				if (gpu.supported_functions.mem_clock) {
++					gpu.mem_clock_speed = pvr.read_mem_clock_mhz();
++				}
++				if (gpu.supported_functions.temp_info and Config::getB("check_temp")) {
++					if (auto tc = pvr.read_temp_c()) {
 +						if constexpr (is_init) gpu.temp = {*tc};
 +						else gpu.temp.push_back(*tc);
 +					}
@@ -1028,7 +1096,7 @@ index fe4c8ba..bed6256 100644
  	//? Collect data from GPU-specific libraries
  	auto collect(bool no_update) -> vector<gpu_info>& {
  		if (Runner::stopping or (no_update and not gpus.empty())) return gpus;
-@@ -2222,6 +2516,7 @@ namespace Gpu {
+@@ -2222,6 +2584,7 @@ namespace Gpu {
  		Rsmi::collect<0>(gpus.data() + Nvml::device_count); // size = Rsmi::device_count
  		Asysfs::collect<0>(gpus.data() + Nvml::device_count + Rsmi::device_count); // size = Asysfs::device_count
  		Intel::collect<0>(gpus.data() + Nvml::device_count + Rsmi::device_count + Asysfs::device_count); // size = Intel::device_count

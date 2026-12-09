@@ -1,10 +1,18 @@
 /*
- * Pure-bionic ARM64 OpenCL 3.0 compute worker for Pixel 6 / 6 Pro Mali-G78 MP20.
+ * Pure-bionic ARM64 OpenCL compute worker for Pixel GPUs:
+ *   - Pixel 6 / 6 Pro (GS101): ARM Mali-G78 MP20 (/dev/mali0, libOpenCL.so + libGLES_mali.so)
+ *   - Pixel 10 Pro Fold (rango / Tensor G5): PowerVR DXT (/dev/dri/renderD*,
+ *     libOpenCL.so / libPVROCL.so / libOpenCL-pixel.so)
  *
- * Drives the phone's Mali-G78 MP20 GPU (/dev/mali0) directly on vanilla Debian
- * arm64 Linux via Android's read-only /vendor/lib64/libOpenCL.so + libGLES_mali.so
- * and read-only bionic runtime extracted from `super` — zero Android init, zero
- * Binder, zero proprietary binary redistribution.
+ * Drives the phone's GPU directly on vanilla Debian arm64 Linux via Android's
+ * read-only /vendor/lib64 OpenCL library and read-only bionic runtime extracted
+ * from `super` — zero Android init, zero Binder, zero proprietary binary
+ * redistribution.
+ *
+ * Environment overrides:
+ *   HEADLESS_GPU_OPENCL_LIB  Explicit OpenCL library path to try first
+ *                            (default fallback order: /vendor/lib64/libOpenCL.so,
+ *                            /vendor/lib64/libPVROCL.so, /vendor/lib64/libOpenCL-pixel.so).
  *
  * Usage:
  *   headless-gpu-worker info
@@ -21,6 +29,7 @@ extern void __libc_init(void *raw_args, void (*onexit)(void),
                         int (*slingshot)(int, char **, char **), void *structors);
 extern void *dlopen(const char *filename, int flag);
 extern void *dlsym(void *handle, const char *symbol);
+extern int dlclose(void *handle);
 extern const char *dlerror(void);
 extern int open(const char *pathname, int flags, ...);
 extern long read(int fd, void *buf, size_t count);
@@ -36,6 +45,7 @@ extern void *memset(void *s, int c, size_t n);
 extern int strcmp(const char *s1, const char *s2);
 extern unsigned long strlen(const char *s);
 extern long strtol(const char *nptr, char **endptr, int base);
+extern char *getenv(const char *name);
 extern int *__errno(void);
 extern int clock_gettime(int clk_id, void *tp);
 extern void *stdout;
@@ -101,6 +111,7 @@ typedef void *cl_kernel;
 #define CL_PROGRAM_BUILD_LOG           0x1183
 
 struct cl_api {
+    const char *lib_path;
     cl_int (*GetPlatformIDs)(cl_uint, cl_platform_id *, cl_uint *);
     cl_int (*GetPlatformInfo)(cl_platform_id, cl_uint, size_t, void *, size_t *);
     cl_int (*GetDeviceIDs)(cl_platform_id, cl_ulong, cl_uint, cl_device_id *, cl_uint *);
@@ -125,16 +136,22 @@ struct cl_api {
     cl_int (*ReleaseContext)(cl_context);
 };
 
-static int load_cl(struct cl_api *cl) {
-    void *lib = dlopen("/vendor/lib64/libOpenCL.so", 2 /* RTLD_NOW */);
-    if (!lib) {
-        fprintf(stderr, "headless-gpu-worker: dlopen(/vendor/lib64/libOpenCL.so) failed: %s\n", dlerror());
-        return -1;
+static void copy_cstr(char *dst, size_t cap, const char *src) {
+    if (!dst || cap == 0) return;
+    size_t i = 0;
+    if (src) {
+        for (; i + 1 < cap && src[i] != '\0'; i++) {
+            dst[i] = src[i];
+        }
     }
+    dst[i] = '\0';
+}
+
+static int load_cl_symbols(void *lib, struct cl_api *cl, const char **missing_sym) {
 #define LOAD_SYM(field, name) do { \
         cl->field = dlsym(lib, name); \
         if (!cl->field) { \
-            fprintf(stderr, "headless-gpu-worker: missing symbol %s\n", name); \
+            if (missing_sym) *missing_sym = name; \
             return -1; \
         } \
     } while (0)
@@ -160,6 +177,84 @@ static int load_cl(struct cl_api *cl) {
     LOAD_SYM(ReleaseContext, "clReleaseContext");
 #undef LOAD_SYM
     return 0;
+}
+
+static int load_cl(struct cl_api *cl) {
+    static const char *const default_libs[] = {
+        "/vendor/lib64/libOpenCL.so",
+        "/vendor/lib64/libPVROCL.so",
+        "/vendor/lib64/libOpenCL-pixel.so",
+    };
+    const char *candidates[4];
+    char errs[4][256];
+    size_t n_cand = 0;
+
+    const char *env_lib = getenv("HEADLESS_GPU_OPENCL_LIB");
+    if (env_lib && env_lib[0]) {
+        int is_default = 0;
+        for (size_t i = 0; i < sizeof(default_libs) / sizeof(default_libs[0]); i++) {
+            if (strcmp(env_lib, default_libs[i]) == 0) {
+                is_default = 1;
+                break;
+            }
+        }
+        candidates[n_cand++] = env_lib;
+        if (is_default) {
+            for (size_t i = 0; i < sizeof(default_libs) / sizeof(default_libs[0]); i++) {
+                if (strcmp(env_lib, default_libs[i]) != 0) {
+                    candidates[n_cand++] = default_libs[i];
+                }
+            }
+        }
+    } else {
+        for (size_t i = 0; i < sizeof(default_libs) / sizeof(default_libs[0]); i++) {
+            candidates[n_cand++] = default_libs[i];
+        }
+    }
+
+    for (size_t i = 0; i < n_cand; i++) {
+        const char *path = candidates[i];
+        errs[i][0] = '\0';
+        void *lib = dlopen(path, 2 /* RTLD_NOW */);
+        if (!lib) {
+            const char *de = dlerror();
+            copy_cstr(errs[i], sizeof(errs[i]), de ? de : "dlopen failed");
+            continue;
+        }
+        memset(cl, 0, sizeof(*cl));
+        const char *missing = NULL;
+        if (load_cl_symbols(lib, cl, &missing) != 0) {
+            copy_cstr(errs[i], sizeof(errs[i]), missing ? missing : "missing OpenCL symbol");
+            dlclose(lib);
+            continue;
+        }
+        if (n_cand > 1) {
+            cl_platform_id plat = NULL;
+            cl_uint nplat = 0;
+            cl_int perr = cl->GetPlatformIDs(1, &plat, &nplat);
+            if (perr != CL_SUCCESS || nplat == 0) {
+                copy_cstr(errs[i], sizeof(errs[i]), "no OpenCL platform exposed");
+                dlclose(lib);
+                continue;
+            }
+            cl_device_id dev = NULL;
+            cl_uint ndev = 0;
+            cl_int derr = cl->GetDeviceIDs(plat, CL_DEVICE_TYPE_GPU, 1, &dev, &ndev);
+            if (derr != CL_SUCCESS || ndev == 0) {
+                copy_cstr(errs[i], sizeof(errs[i]), "no OpenCL GPU device exposed");
+                dlclose(lib);
+                continue;
+            }
+        }
+        cl->lib_path = path;
+        return 0;
+    }
+
+    for (size_t i = 0; i < n_cand; i++) {
+        fprintf(stderr, "headless-gpu-worker: candidate %s failed: %s\n",
+                candidates[i], errs[i][0] ? errs[i] : "unknown error");
+    }
+    return -1;
 }
 
 static void print_json_escaped(const char *s) {
@@ -223,6 +318,7 @@ static int cmd_info(struct cl_api *cl) {
     cl->GetDeviceInfo(dev, CL_DEVICE_MAX_WORK_GROUP_SIZE, sizeof(max_wg), &max_wg, NULL);
 
     printf("{\n");
+    printf("  \"opencl_lib\": "); print_json_escaped(cl->lib_path ? cl->lib_path : ""); printf(",\n");
     printf("  \"platform_name\": "); print_json_escaped(plat_name); printf(",\n");
     printf("  \"platform_vendor\": "); print_json_escaped(plat_vendor); printf(",\n");
     printf("  \"platform_version\": "); print_json_escaped(plat_ver); printf(",\n");

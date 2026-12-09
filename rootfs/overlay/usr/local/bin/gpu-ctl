@@ -1,19 +1,28 @@
 #!/usr/bin/env python3
-"""Pixel 6 / 6 Pro (GS101) Mali-G78 MP20 GPU OpenCL 3.0 Compute CLI.
+"""Pixel 6-10 GPU OpenCL Compute CLI (ARM Mali-G78 MP20 & PowerVR DXT).
 
-Drives the 20-core ARM Mali-G78 GPU (`/dev/mali0`) directly on vanilla Debian
-arm64 Linux via Android's read-only `/vendor/lib64/libOpenCL.so` +
-`libGLES_mali.so` and ephemeral read-only bionic runtime extracted from the
-phone's own `super` partition — zero Android init, zero Binder, zero
-proprietary binary redistribution.
+Supports two kernel GPU backends with automatic hardware detection:
+  - `mali` (Pixel 6 / 6 Pro Tensor GS101): 20-core ARM Mali-G78 MP20
+    (`/dev/mali0`, `/sys/devices/platform/1c500000.mali`) driven via
+    `/vendor/lib64/libOpenCL.so` + `/vendor/lib64/egl/libGLES_mali.so`.
+  - `powervr` (Pixel 10 Pro Fold / Tensor G5 `rango` / `lga`): Imagination
+    PowerVR DXT (`pvrsrvkm.ko`, `/sys/devices/platform/34800000.gpu0`,
+    `/sys/class/devfreq/*gpu*`, `/dev/dri/renderD*`) driven via
+    `/vendor/lib64/libOpenCL.so`, `/vendor/lib64/libPVROCL.so`, or
+    `/vendor/lib64/libOpenCL-pixel.so`.
+
+Both backends execute directly on vanilla Debian arm64 Linux via Android's
+read-only `/vendor/lib64` OpenCL libraries and ephemeral read-only bionic
+runtime extracted from the phone's own `super` partition — zero Android init,
+zero Binder, zero proprietary binary redistribution.
 
 Subcommands:
   setup     Extract ephemeral /run/headless-bionic runtime from super (idempotent).
   teardown  Remove ephemeral /run/headless-bionic runtime.
-  status    Show /dev/mali0 node, kernel DVFS frequency/utilization, and readiness.
-  info      Query OpenCL 3.0 platform/device specs (CUs, clock, memory, extensions).
+  status    Show GPU backend, device nodes, DVFS clocks, memory, thermal, and readiness.
+  info      Query OpenCL platform/device specs (CUs, clock, memory, extensions).
   bench     Run verified SAXPY memory bandwidth (GB/s) + FP32 FMA compute (GFLOPS).
-  run       Compile and execute a custom OpenCL C (.cl) kernel on the Mali-G78 GPU.
+  run       Compile and execute a custom OpenCL C (.cl) kernel on the GPU.
 
 License: AGPL-3.0-only
 """
@@ -33,6 +42,29 @@ DEFAULT_LIB_DIR = pathlib.Path("/usr/local/lib/headless-gpu")
 DEFAULT_RUNTIME_DIR = pathlib.Path("/run/headless-bionic")
 DEFAULT_MALI_DEV = pathlib.Path("/dev/mali0")
 DEFAULT_MALI_SYSFS = pathlib.Path("/sys/devices/platform/1c500000.mali")
+DEFAULT_DEV_DIR = pathlib.Path("/dev")
+DEFAULT_SYSFS_ROOT = pathlib.Path("/sys")
+DEFAULT_VENDOR_DIR = pathlib.Path("/vendor/lib64")
+DEFAULT_PROC_MEMINFO = pathlib.Path("/proc/meminfo")
+PAGE_SIZE = 4096
+
+OPENCL_VENDOR_LIBS: tuple[str, ...] = (
+    "libOpenCL.so",
+    "libPVROCL.so",
+    "libOpenCL-pixel.so",
+)
+
+ALL_GPU_VENDOR_LIBS: tuple[str, ...] = (
+    "libOpenCL.so",
+    "libPVROCL.so",
+    "libOpenCL-pixel.so",
+    "hw/vulkan.powervr.so",
+    "egl/libGLESv2_powervr.so",
+    "libGLESv2_powervr.so",
+    "egl/libGLES_mali.so",
+)
+
+_POWERVR_DRIVER_TOKENS = ("pvrsrvkm", "powervr", "pvr")
 
 
 def _load_bionic_helper() -> Any:
@@ -68,6 +100,156 @@ def _read_int(path: pathlib.Path) -> int | None:
         return None
 
 
+def _parse_uevent(path: pathlib.Path) -> dict[str, str]:
+    out: dict[str, str] = {}
+    raw = _read_text(path)
+    if not raw:
+        return out
+    for line in raw.splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            out[k.strip()] = v.strip()
+    return out
+
+
+def _read_driver_name(sysfs_dir: pathlib.Path | None) -> str | None:
+    if sysfs_dir is None:
+        return None
+    drv_link = sysfs_dir / "driver"
+    try:
+        if drv_link.is_symlink():
+            target = os.readlink(drv_link)
+            base = os.path.basename(target.rstrip("/\\"))
+            if base:
+                return base
+    except OSError:
+        pass
+    uevent = _parse_uevent(sysfs_dir / "uevent")
+    drv = uevent.get("DRIVER")
+    return drv if drv else None
+
+
+def _read_of_compatible(sysfs_dir: pathlib.Path) -> list[str]:
+    out: list[str] = []
+    comp_file = sysfs_dir / "of_node" / "compatible"
+    try:
+        raw_bytes = comp_file.read_bytes()
+        for chunk in raw_bytes.split(b"\x00"):
+            s = chunk.decode("utf-8", errors="replace").strip()
+            if s and s not in out:
+                out.append(s)
+    except OSError:
+        pass
+    uevent = _parse_uevent(sysfs_dir / "uevent")
+    for k, v in sorted(uevent.items()):
+        if k.startswith("OF_COMPATIBLE_") and k != "OF_COMPATIBLE_N" and v and v not in out:
+            out.append(v)
+    return out
+
+
+def _devfreq_hz_to_mhz(v: int | None) -> float | None:
+    """Normalize Linux devfreq frequency (Hz, with kHz fallback) to MHz."""
+    if v is None:
+        return None
+    if v == 0:
+        return 0.0
+    if v >= 1_000_000:
+        return round(v / 1_000_000.0, 1)
+    if v > 10_000:
+        return round(v / 1_000.0, 1)
+    return float(v)
+
+
+def _parse_time_in_state_ms(raw: str | None, states: list[str] | None = None) -> int | dict[str, int] | str | None:
+    if not raw:
+        return None
+    lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+    if not lines:
+        return None
+    if len(lines) == 1:
+        parts = lines[0].split()
+        if len(parts) == 1:
+            try:
+                return int(parts[0], 0)
+            except ValueError:
+                return lines[0]
+        if states and len(parts) == len(states):
+            try:
+                return {st: int(val, 0) for st, val in zip(states, parts)}
+            except ValueError:
+                pass
+    table: dict[str, int] = {}
+    for ln in lines:
+        parts = ln.replace(":", " ").split()
+        if len(parts) == 2:
+            try:
+                table[parts[0]] = int(parts[1], 0)
+                continue
+            except ValueError:
+                pass
+        return raw
+    return table if table else raw
+
+
+def parse_proc_meminfo_gpu_bytes(proc_meminfo: pathlib.Path = DEFAULT_PROC_MEMINFO) -> int | None:
+    """Parse Android/Tensor `/proc/meminfo` `Gpu:` memory line into bytes."""
+    text = _read_text(proc_meminfo)
+    if not text:
+        return None
+    for line in text.splitlines():
+        if line.startswith("Gpu:"):
+            parts = line.split(":", 1)[1].strip().split()
+            if not parts:
+                return None
+            try:
+                val = int(parts[0], 10)
+            except ValueError:
+                return None
+            if val < 0:
+                return None
+            unit = parts[1].lower() if len(parts) > 1 else "kb"
+            if unit == "kb":
+                return val * 1024
+            if unit == "mb":
+                return val * 1024 * 1024
+            return val
+    return None
+
+
+def find_gpu_thermal_zone(
+    zone_types: tuple[str, ...] = ("GPU", "G3D", "mali"),
+    *,
+    sysfs_root: pathlib.Path = DEFAULT_SYSFS_ROOT,
+) -> dict[str, Any] | None:
+    """Locate the first kernel thermal zone matching GPU zone types in priority order."""
+    thermal_root = sysfs_root / "class" / "thermal"
+    if not thermal_root.is_dir():
+        return None
+    try:
+        zones = sorted(thermal_root.glob("thermal_zone*"), key=lambda p: p.name)
+    except OSError:
+        return None
+    entries: list[tuple[pathlib.Path, str]] = []
+    for zdir in zones:
+        ztype = _read_text(zdir / "type")
+        if ztype:
+            entries.append((zdir, ztype))
+    for target in zone_types:
+        target_lc = target.lower()
+        for zdir, ztype in entries:
+            if ztype.lower() == target_lc:
+                temp_mc = _read_int(zdir / "temp")
+                temp_c = round(temp_mc / 1000.0, 1) if temp_mc is not None else None
+                return {
+                    "zone": zdir.name,
+                    "type": ztype,
+                    "path": str(zdir),
+                    "temp_mc": temp_mc,
+                    "temp_c": temp_c,
+                }
+    return None
+
+
 def read_mali_sysfs(mali_sysfs: pathlib.Path = DEFAULT_MALI_SYSFS) -> dict[str, Any]:
     """Read live Mali-G78 kernel DVFS telemetry from sysfs."""
     cur_khz = _read_int(mali_sysfs / "cur_freq")
@@ -95,6 +277,463 @@ def read_mali_sysfs(mali_sysfs: pathlib.Path = DEFAULT_MALI_SYSFS) -> dict[str, 
     }
 
 
+def discover_mali_sysfs(
+    *,
+    sysfs_root: pathlib.Path = DEFAULT_SYSFS_ROOT,
+    mali_sysfs: pathlib.Path | None = None,
+) -> pathlib.Path | None:
+    if mali_sysfs is not None:
+        return mali_sysfs if mali_sysfs.is_dir() else None
+    default_dir = sysfs_root / "devices" / "platform" / "1c500000.mali"
+    if default_dir.is_dir():
+        return default_dir
+    plat_root = sysfs_root / "devices" / "platform"
+    if plat_root.is_dir():
+        for cand in sorted(plat_root.glob("*.mali"), key=lambda p: p.name):
+            if cand.is_dir():
+                return cand
+    return None
+
+
+def discover_powervr_platform(sysfs_root: pathlib.Path = DEFAULT_SYSFS_ROOT) -> pathlib.Path | None:
+    """Discover the PowerVR GPU platform device (`/sys/devices/platform/*.gpu0` or `*.gpu`)."""
+    plat_root = sysfs_root / "devices" / "platform"
+    if not plat_root.is_dir():
+        return None
+    candidates: list[pathlib.Path] = []
+    for pattern in ("*.gpu0", "*.gpu"):
+        for cand in sorted(plat_root.glob(pattern), key=lambda p: p.name):
+            if cand.is_dir() and cand not in candidates:
+                candidates.append(cand)
+    if not candidates:
+        return None
+
+    def _score(path: pathlib.Path) -> int:
+        score = 0
+        drv = (_read_driver_name(path) or "").lower()
+        if any(tok in drv for tok in _POWERVR_DRIVER_TOKENS):
+            score += 10
+        compat = [c.lower() for c in _read_of_compatible(path)]
+        if any("img,gpu" in c or "lga-gpu" in c or "powervr" in c for c in compat):
+            score += 8
+        if (path / "power_state").is_dir():
+            score += 4
+        if (path / "total_page_count").is_file():
+            score += 4
+        if path.name.endswith(".gpu0"):
+            score += 2
+        return score
+
+    candidates.sort(key=lambda p: (-_score(p), p.name))
+    return candidates[0]
+
+
+def discover_powervr_devfreq(
+    sysfs_root: pathlib.Path = DEFAULT_SYSFS_ROOT,
+    platform_dir: pathlib.Path | None = None,
+) -> pathlib.Path | None:
+    """Discover the PowerVR GPU devfreq directory (`/sys/class/devfreq/*gpu*`)."""
+    df_root = sysfs_root / "class" / "devfreq"
+    if df_root.is_dir():
+        try:
+            entries = sorted(df_root.iterdir(), key=lambda p: p.name)
+        except OSError:
+            entries = []
+        gpu_entries = [e for e in entries if "gpu" in e.name.lower() and e.is_dir()]
+        if platform_dir is not None:
+            for e in gpu_entries:
+                if e.name == platform_dir.name:
+                    return e
+        if gpu_entries:
+            return gpu_entries[0]
+    if platform_dir is not None:
+        sub_df = platform_dir / "devfreq"
+        if sub_df.is_dir():
+            for e in sorted(sub_df.iterdir(), key=lambda p: p.name):
+                if e.is_dir():
+                    return e
+    return None
+
+
+def discover_drm_render_node(
+    *,
+    dev_dir: pathlib.Path = DEFAULT_DEV_DIR,
+    sysfs_root: pathlib.Path = DEFAULT_SYSFS_ROOT,
+    platform_dir: pathlib.Path | None = None,
+) -> tuple[pathlib.Path | None, str | None]:
+    """Discover a PowerVR DRM render node (`/dev/dri/renderD*`, driver `pvrsrvkm`)."""
+    dri_dir = dev_dir / "dri"
+    if not dri_dir.is_dir():
+        return None, None
+    render_nodes = sorted(dri_dir.glob("renderD*"), key=lambda p: p.name)
+    if not render_nodes:
+        return None, None
+
+    resolved_plat: pathlib.Path | None = None
+    if platform_dir is not None:
+        try:
+            resolved_plat = platform_dir.resolve()
+        except OSError:
+            resolved_plat = platform_dir
+
+    fallback_unknown: tuple[pathlib.Path, str | None] | None = None
+    drm_class = sysfs_root / "class" / "drm"
+    for rnode in render_nodes:
+        dev_sys = drm_class / rnode.name / "device"
+        drv = _read_driver_name(dev_sys) if dev_sys.exists() else None
+        drv_lc = (drv or "").lower()
+        if any(tok in drv_lc for tok in _POWERVR_DRIVER_TOKENS):
+            return rnode, drv
+        if resolved_plat is not None and dev_sys.exists():
+            try:
+                if dev_sys.resolve() == resolved_plat:
+                    return rnode, drv or _read_driver_name(platform_dir) or "pvrsrvkm"
+            except OSError:
+                pass
+        if drv is None and fallback_unknown is None:
+            fallback_unknown = (rnode, None)
+
+    if platform_dir is not None and fallback_unknown is not None:
+        return fallback_unknown[0], _read_driver_name(platform_dir) or "pvrsrvkm"
+    return None, None
+
+
+def find_opencl_lib(vendor_dir: pathlib.Path = DEFAULT_VENDOR_DIR) -> pathlib.Path | None:
+    """Return the first available vendor OpenCL shared library in priority order."""
+    for name in OPENCL_VENDOR_LIBS:
+        cand = vendor_dir / name
+        if cand.is_file():
+            return cand
+    return None
+
+
+def discover_gpu_vendor_libs(vendor_dir: pathlib.Path = DEFAULT_VENDOR_DIR) -> dict[str, str]:
+    """Discover present GPU compute and graphics libraries under `/vendor/lib64`."""
+    found: dict[str, str] = {}
+    for rel in ALL_GPU_VENDOR_LIBS:
+        cand = vendor_dir / rel
+        if cand.is_file():
+            found[rel] = str(cand)
+    return found
+
+
+def discover_gpu_device_nodes(
+    *,
+    dev_dir: pathlib.Path = DEFAULT_DEV_DIR,
+    sysfs_root: pathlib.Path = DEFAULT_SYSFS_ROOT,
+    platform_dir: pathlib.Path | None = None,
+) -> list[str]:
+    """Return existing GPU device nodes/directories (`/dev/mali0`, `/dev/dri`, `/dev/dri/renderD*`)."""
+    nodes: list[str] = []
+    mali_dev = dev_dir / "mali0"
+    if mali_dev.exists():
+        nodes.append(str(mali_dev))
+    dri_dir = dev_dir / "dri"
+    render_node, _ = discover_drm_render_node(
+        dev_dir=dev_dir,
+        sysfs_root=sysfs_root,
+        platform_dir=platform_dir,
+    )
+    if render_node is not None and render_node.exists():
+        if dri_dir.is_dir():
+            nodes.append(str(dri_dir))
+        nodes.append(str(render_node))
+    elif dri_dir.is_dir():
+        for rn in sorted(dri_dir.glob("renderD*"), key=lambda p: p.name):
+            if str(dri_dir) not in nodes:
+                nodes.append(str(dri_dir))
+            nodes.append(str(rn))
+    return nodes
+
+
+def read_powervr_sysfs(
+    *,
+    platform_dir: pathlib.Path | None = None,
+    devfreq_dir: pathlib.Path | None = None,
+    sysfs_root: pathlib.Path = DEFAULT_SYSFS_ROOT,
+    proc_meminfo: pathlib.Path = DEFAULT_PROC_MEMINFO,
+) -> dict[str, Any]:
+    """Read live PowerVR DXT (`pvrsrvkm`) devfreq, power_state, memory, and thermal telemetry."""
+    plat = platform_dir if platform_dir is not None else discover_powervr_platform(sysfs_root)
+    df = devfreq_dir if devfreq_dir is not None else discover_powervr_devfreq(sysfs_root, plat)
+
+    plat_present = bool(plat is not None and plat.is_dir())
+    df_present = bool(df is not None and df.is_dir())
+
+    cur_hz = _read_int(df / "cur_freq") if df_present and df is not None else None
+    min_hz = _read_int(df / "min_freq") if df_present and df is not None else None
+    max_hz = _read_int(df / "max_freq") if df_present and df is not None else None
+    governor = _read_text(df / "governor") if df_present and df is not None else None
+    trans_stat_present = bool(df_present and df is not None and (df / "trans_stat").is_file())
+
+    avail_mhz: list[float] = []
+    if df_present and df is not None:
+        raw_avail = _read_text(df / "available_frequencies")
+        if raw_avail:
+            for tok in raw_avail.split():
+                try:
+                    mhz = _devfreq_hz_to_mhz(int(tok, 0))
+                    if mhz is not None and mhz not in avail_mhz:
+                        avail_mhz.append(mhz)
+                except ValueError:
+                    continue
+
+    power_state: dict[str, Any] = {}
+    uid_time_present = False
+    total_pages: int | None = None
+    gpu_mem_bytes: int | None = None
+    gpu_mem_source: str | None = None
+    driver: str | None = None
+    compatible: list[str] = []
+
+    if plat_present and plat is not None:
+        driver = _read_driver_name(plat)
+        compatible = _read_of_compatible(plat)
+        ps_dir = plat / "power_state"
+        if ps_dir.is_dir():
+            states_raw = _read_text(ps_dir / "states")
+            states_list = states_raw.split() if states_raw else []
+            entry_raw = _read_text(ps_dir / "entry_count")
+            entry_val: int | str | None = entry_raw
+            if entry_raw is not None:
+                try:
+                    entry_val = int(entry_raw, 0)
+                except ValueError:
+                    entry_val = entry_raw
+            power_state = {
+                "current": _read_text(ps_dir / "current"),
+                "states": states_list,
+                "entry_count": entry_val,
+                "time_in_state_ms": _parse_time_in_state_ms(
+                    _read_text(ps_dir / "time_in_state_ms"),
+                    states_list,
+                ),
+                "last_entry_ms": _read_int(ps_dir / "last_entry_ms"),
+                "last_exit_ms": _read_int(ps_dir / "last_exit_ms"),
+            }
+        uid_time_present = (plat / "uid_time_in_state").is_file()
+        pages = _read_int(plat / "total_page_count")
+        if pages is not None and pages >= 0:
+            total_pages = pages
+            gpu_mem_bytes = pages * PAGE_SIZE
+            gpu_mem_source = "total_page_count"
+
+    if gpu_mem_bytes is None:
+        meminfo_bytes = parse_proc_meminfo_gpu_bytes(proc_meminfo)
+        if meminfo_bytes is not None:
+            gpu_mem_bytes = meminfo_bytes
+            gpu_mem_source = "proc_meminfo"
+
+    thermal = find_gpu_thermal_zone(("GPU",), sysfs_root=sysfs_root)
+
+    return {
+        "sysfs_present": plat_present or df_present,
+        "platform_path": str(plat) if plat_present and plat is not None else None,
+        "devfreq_path": str(df) if df_present and df is not None else None,
+        "driver": driver or ("pvrsrvkm" if (plat_present or df_present) else None),
+        "compatible": compatible,
+        "cur_freq_hz": cur_hz,
+        "min_freq_hz": min_hz,
+        "max_freq_hz": max_hz,
+        "cur_freq_mhz": _devfreq_hz_to_mhz(cur_hz),
+        "min_freq_mhz": _devfreq_hz_to_mhz(min_hz),
+        "max_freq_mhz": _devfreq_hz_to_mhz(max_hz),
+        "available_frequencies_mhz": avail_mhz,
+        "governor": governor,
+        "trans_stat_present": trans_stat_present,
+        "power_state": power_state,
+        "uid_time_in_state_present": uid_time_present,
+        "total_page_count": total_pages,
+        "gpu_mem_bytes": gpu_mem_bytes,
+        "gpu_mem_mib": round(gpu_mem_bytes / (1024 * 1024), 1) if gpu_mem_bytes is not None else None,
+        "gpu_mem_source": gpu_mem_source,
+        "thermal_zone": thermal,
+    }
+
+
+def detect_gpu_backend(
+    *,
+    requested: str = "auto",
+    dev_dir: pathlib.Path = DEFAULT_DEV_DIR,
+    sysfs_root: pathlib.Path = DEFAULT_SYSFS_ROOT,
+    vendor_dir: pathlib.Path = DEFAULT_VENDOR_DIR,
+    mali_dev: pathlib.Path | None = None,
+    mali_sysfs: pathlib.Path | None = None,
+) -> str:
+    """Detect GPU backend: `'mali'`, `'powervr'`, or `'none'`."""
+    if requested in ("mali", "powervr"):
+        return requested
+
+    eff_mali_dev = mali_dev if mali_dev is not None else (dev_dir / "mali0")
+    if eff_mali_dev.exists() or discover_mali_sysfs(sysfs_root=sysfs_root, mali_sysfs=mali_sysfs) is not None:
+        return "mali"
+
+    pvr_plat = discover_powervr_platform(sysfs_root)
+    pvr_df = discover_powervr_devfreq(sysfs_root, pvr_plat)
+    pvr_render, _ = discover_drm_render_node(dev_dir=dev_dir, sysfs_root=sysfs_root, platform_dir=pvr_plat)
+    if pvr_plat is not None or pvr_df is not None or pvr_render is not None:
+        return "powervr"
+
+    if any(
+        (vendor_dir / rel).is_file()
+        for rel in ("libPVROCL.so", "hw/vulkan.powervr.so", "egl/libGLESv2_powervr.so", "libGLESv2_powervr.so")
+    ):
+        return "powervr"
+    if (vendor_dir / "egl" / "libGLES_mali.so").is_file():
+        return "mali"
+    return "none"
+
+
+def build_worker_env(
+    base_env: dict[str, str] | None,
+    ld_library_path: str,
+    *,
+    opencl_lib_override: str | None = None,
+    vendor_dir: pathlib.Path = DEFAULT_VENDOR_DIR,
+    dev_dir: pathlib.Path = DEFAULT_DEV_DIR,
+    sysfs_root: pathlib.Path = DEFAULT_SYSFS_ROOT,
+) -> dict[str, str]:
+    """Build environment variables for the Bionic OpenCL GPU worker subprocess."""
+    env = dict(os.environ if base_env is None else base_env)
+    env["LD_LIBRARY_PATH"] = ld_library_path
+
+    if opencl_lib_override:
+        env["HEADLESS_GPU_OPENCL_LIB"] = opencl_lib_override
+    elif not env.get("HEADLESS_GPU_OPENCL_LIB"):
+        detected_ocl = find_opencl_lib(vendor_dir)
+        if detected_ocl is not None:
+            env["HEADLESS_GPU_OPENCL_LIB"] = str(detected_ocl)
+
+    pvr_plat = discover_powervr_platform(sysfs_root)
+    render_node, _ = discover_drm_render_node(dev_dir=dev_dir, sysfs_root=sysfs_root, platform_dir=pvr_plat)
+    if render_node is not None and not env.get("HEADLESS_GPU_RENDER_NODE"):
+        env["HEADLESS_GPU_RENDER_NODE"] = str(render_node)
+    return env
+
+
+def read_gpu_status(
+    *,
+    runtime_dir: pathlib.Path = DEFAULT_RUNTIME_DIR,
+    lib_dir: pathlib.Path = DEFAULT_LIB_DIR,
+    backend_override: str = "auto",
+    dev_dir: pathlib.Path = DEFAULT_DEV_DIR,
+    sysfs_root: pathlib.Path = DEFAULT_SYSFS_ROOT,
+    vendor_dir: pathlib.Path = DEFAULT_VENDOR_DIR,
+    proc_meminfo: pathlib.Path = DEFAULT_PROC_MEMINFO,
+    mali_dev: pathlib.Path | None = None,
+    mali_sysfs: pathlib.Path | None = None,
+    bionic_ready: bool | None = None,
+) -> dict[str, Any]:
+    """Collect unified GPU status for Mali-G78, PowerVR DXT, or none."""
+    if bionic_ready is None:
+        bio = _load_bionic_helper()
+        bionic_ready = bool(bio.is_runtime_ready(runtime_dir))
+
+    backend = detect_gpu_backend(
+        requested=backend_override,
+        dev_dir=dev_dir,
+        sysfs_root=sysfs_root,
+        vendor_dir=vendor_dir,
+        mali_dev=mali_dev,
+        mali_sysfs=mali_sysfs,
+    )
+    opencl_lib = find_opencl_lib(vendor_dir)
+    vendor_libs = discover_gpu_vendor_libs(vendor_dir)
+    worker_present = (lib_dir / "headless-gpu-worker").is_file()
+
+    if backend == "powervr":
+        plat = discover_powervr_platform(sysfs_root)
+        df = discover_powervr_devfreq(sysfs_root, plat)
+        render_node, drm_driver = discover_drm_render_node(
+            dev_dir=dev_dir,
+            sysfs_root=sysfs_root,
+            platform_dir=plat,
+        )
+        sysfs = read_powervr_sysfs(
+            platform_dir=plat,
+            devfreq_dir=df,
+            sysfs_root=sysfs_root,
+            proc_meminfo=proc_meminfo,
+        )
+        dev_nodes = discover_gpu_device_nodes(dev_dir=dev_dir, sysfs_root=sysfs_root, platform_dir=plat)
+        device_present = bool(render_node is not None and render_node.exists())
+        data: dict[str, Any] = {
+            "backend": "powervr",
+            "driver": drm_driver or sysfs.get("driver") or "pvrsrvkm",
+            "device": str(render_node) if render_node is not None else None,
+            "device_present": device_present,
+            "render_node": str(render_node) if render_node is not None else None,
+            "dri_dir": str(dev_dir / "dri") if (dev_dir / "dri").is_dir() else None,
+            "device_nodes": dev_nodes,
+            "platform_device": sysfs.get("platform_path"),
+            "devfreq_path": sysfs.get("devfreq_path"),
+            "opencl_lib": str(opencl_lib) if opencl_lib is not None else None,
+            "libopencl_present": opencl_lib is not None,
+            "libpvrocl_present": "libPVROCL.so" in vendor_libs,
+            "libopencl_pixel_present": "libOpenCL-pixel.so" in vendor_libs,
+            "vulkan_powervr_present": "hw/vulkan.powervr.so" in vendor_libs,
+            "libgles_powervr_present": (
+                "egl/libGLESv2_powervr.so" in vendor_libs or "libGLESv2_powervr.so" in vendor_libs
+            ),
+            "vendor_libs": vendor_libs,
+            "thermal_zone": sysfs.get("thermal_zone"),
+            "worker_present": worker_present,
+            "bionic_ready": bionic_ready,
+            "sysfs": sysfs,
+        }
+        data["ready"] = bool(data["device_present"] and data["libopencl_present"] and data["worker_present"])
+        return data
+
+    if backend == "mali":
+        eff_mali_dev = mali_dev if mali_dev is not None else (dev_dir / "mali0")
+        eff_mali_sysfs = (
+            discover_mali_sysfs(sysfs_root=sysfs_root, mali_sysfs=mali_sysfs)
+            or (mali_sysfs if mali_sysfs is not None else (sysfs_root / "devices" / "platform" / "1c500000.mali"))
+        )
+        sysfs = read_mali_sysfs(eff_mali_sysfs)
+        thermal = find_gpu_thermal_zone(("G3D", "GPU", "mali"), sysfs_root=sysfs_root)
+        dev_nodes = discover_gpu_device_nodes(dev_dir=dev_dir, sysfs_root=sysfs_root)
+        data = {
+            "backend": "mali",
+            "driver": "mali",
+            "device": str(eff_mali_dev),
+            "device_present": eff_mali_dev.exists(),
+            "device_nodes": dev_nodes,
+            "opencl_lib": str(opencl_lib) if opencl_lib is not None else None,
+            "libopencl_present": (vendor_dir / "libOpenCL.so").is_file(),
+            "libgles_mali_present": (vendor_dir / "egl" / "libGLES_mali.so").is_file(),
+            "vendor_libs": vendor_libs,
+            "thermal_zone": thermal,
+            "worker_present": worker_present,
+            "bionic_ready": bionic_ready,
+            "sysfs": sysfs,
+        }
+        data["ready"] = bool(
+            data["device_present"]
+            and data["libopencl_present"]
+            and data["libgles_mali_present"]
+            and data["worker_present"]
+        )
+        return data
+
+    return {
+        "backend": "none",
+        "driver": None,
+        "device": None,
+        "device_present": False,
+        "device_nodes": discover_gpu_device_nodes(dev_dir=dev_dir, sysfs_root=sysfs_root),
+        "opencl_lib": str(opencl_lib) if opencl_lib is not None else None,
+        "libopencl_present": opencl_lib is not None,
+        "libgles_mali_present": False,
+        "vendor_libs": vendor_libs,
+        "thermal_zone": find_gpu_thermal_zone(("GPU", "G3D", "mali"), sysfs_root=sysfs_root),
+        "worker_present": worker_present,
+        "bionic_ready": bionic_ready,
+        "sysfs": {"sysfs_present": False},
+        "ready": False,
+    }
+
+
 def _run_worker(args: argparse.Namespace, worker_args: list[str]) -> dict[str, Any]:
     bio = _load_bionic_helper()
     runtime_dir = pathlib.Path(args.runtime_dir)
@@ -104,8 +743,12 @@ def _run_worker(args: argparse.Namespace, worker_args: list[str]) -> dict[str, A
         warn_fn = getattr(bio, "warn_android_compat_sysctls", None)
         if callable(warn_fn):
             warn_fn("gpu-ctl")
-        env = dict(os.environ)
-        env["LD_LIBRARY_PATH"] = bio.build_ld_library_path(runtime_dir, paths=paths)
+        ld_library_path = bio.build_ld_library_path(runtime_dir, paths=paths)
+        env = build_worker_env(
+            dict(os.environ),
+            ld_library_path,
+            opencl_lib_override=getattr(args, "opencl_lib", None),
+        )
         proc = subprocess.run(
             [str(paths["linker"]), str(worker), *worker_args],
             env=env,
@@ -133,51 +776,79 @@ def cmd_teardown(args: argparse.Namespace) -> int:
 
 
 def cmd_status(args: argparse.Namespace) -> int:
-    bio = _load_bionic_helper()
-    runtime_dir = pathlib.Path(args.runtime_dir)
-    lib_dir = pathlib.Path(args.lib_dir)
-    sysfs = read_mali_sysfs()
-    data = {
-        "device": str(DEFAULT_MALI_DEV),
-        "device_present": DEFAULT_MALI_DEV.exists(),
-        "libopencl_present": pathlib.Path("/vendor/lib64/libOpenCL.so").is_file(),
-        "libgles_mali_present": pathlib.Path("/vendor/lib64/egl/libGLES_mali.so").is_file(),
-        "worker_present": (lib_dir / "headless-gpu-worker").is_file(),
-        "bionic_ready": bio.is_runtime_ready(runtime_dir),
-        "sysfs": sysfs,
-    }
-    data["ready"] = bool(
-        data["device_present"]
-        and data["libopencl_present"]
-        and data["libgles_mali_present"]
-        and data["worker_present"]
+    data = read_gpu_status(
+        runtime_dir=pathlib.Path(args.runtime_dir),
+        lib_dir=pathlib.Path(args.lib_dir),
+        backend_override=getattr(args, "backend", "auto"),
     )
+    sysfs = data["sysfs"]
     if args.json:
         print(json.dumps(data, indent=2))
-    else:
+    elif data["backend"] == "powervr":
+        print(f"PowerVR DXT OpenCL GPU ({data['driver']}): {'READY' if data['ready'] else 'NOT READY'}")
+        print(f"  Render node:    {data['device'] or 'none'} ({'present' if data['device_present'] else 'missing'})")
+        if data.get("platform_device"):
+            print(f"  Platform dev:   {data['platform_device']}")
+        if data.get("devfreq_path"):
+            print(f"  Devfreq:        {data['devfreq_path']}")
+        if sysfs.get("cur_freq_mhz") is not None:
+            gov = f" gov={sysfs['governor']}" if sysfs.get("governor") else ""
+            print(
+                f"  Clock:          {sysfs['cur_freq_mhz']} MHz "
+                f"(min={sysfs.get('min_freq_mhz')} max={sysfs.get('max_freq_mhz')}{gov})"
+            )
+        if sysfs.get("available_frequencies_mhz"):
+            freqs = ", ".join(str(f) for f in sysfs["available_frequencies_mhz"])
+            print(f"  OPP table MHz:  {freqs}")
+        ps = sysfs.get("power_state") or {}
+        if ps.get("current") is not None:
+            print(f"  Power state:    {ps['current']} (time_in_state_ms={ps.get('time_in_state_ms')})")
+        if sysfs.get("gpu_mem_mib") is not None:
+            print(f"  GPU memory:     {sysfs['gpu_mem_mib']} MiB ({sysfs.get('gpu_mem_source')})")
+        tz = data.get("thermal_zone")
+        if isinstance(tz, dict):
+            print(f"  Thermal zone:   {tz.get('type')} ({tz.get('zone')}) = {tz.get('temp_c')} C")
+        print(f"  OpenCL lib:     {data.get('opencl_lib') or 'missing'}")
+        vlibs = sorted((data.get("vendor_libs") or {}).keys())
+        print(f"  Vendor libs:    {', '.join(vlibs) if vlibs else 'none'}")
+        print(f"  Worker binary:  {'present' if data['worker_present'] else 'missing'}")
+        print(f"  Bionic runtime: {'ready' if data['bionic_ready'] else 'not staged (auto-stages on run)'}")
+    elif data["backend"] == "mali":
         print(f"Mali-G78 MP20 OpenCL GPU: {'READY' if data['ready'] else 'NOT READY'}")
         print(f"  Device node:    {data['device']} ({'present' if data['device_present'] else 'missing'})")
-        if sysfs["gpuinfo"]:
+        if sysfs.get("gpuinfo"):
             print(f"  Kernel gpuinfo: {sysfs['gpuinfo']}")
-        if sysfs["cur_freq_mhz"] is not None:
+        if sysfs.get("cur_freq_mhz") is not None:
             print(
                 f"  Clock / Util:   {sysfs['cur_freq_mhz']} MHz "
                 f"(min={sysfs['min_freq_mhz']} max={sysfs['max_freq_mhz']} util={sysfs['utilization_pct']}%)"
             )
+        tz = data.get("thermal_zone")
+        if isinstance(tz, dict):
+            print(f"  Thermal zone:   {tz.get('type')} ({tz.get('zone')}) = {tz.get('temp_c')} C")
+        print(f"  Worker binary:  {'present' if data['worker_present'] else 'missing'}")
+        print(f"  Bionic runtime: {'ready' if data['bionic_ready'] else 'not staged (auto-stages on run)'}")
+    else:
+        print("OpenCL GPU: NOT READY (no Mali or PowerVR GPU detected)")
         print(f"  Worker binary:  {'present' if data['worker_present'] else 'missing'}")
         print(f"  Bionic runtime: {'ready' if data['bionic_ready'] else 'not staged (auto-stages on run)'}")
     return 0 if data["ready"] else 1
 
 
 def cmd_info(args: argparse.Namespace) -> int:
+    backend = detect_gpu_backend(requested=getattr(args, "backend", "auto"))
     data = _run_worker(args, ["info"])
-    data["sysfs"] = read_mali_sysfs()
+    data["backend"] = backend
+    data["sysfs"] = read_powervr_sysfs() if backend == "powervr" else read_mali_sysfs()
     if args.json:
         print(json.dumps(data, indent=2))
     else:
         gmem_mb = data["global_mem_bytes"] / (1024 * 1024)
         lmem_kb = data["local_mem_bytes"] / 1024
         print(f"GPU Device:     {data['device_name']} ({data['device_vendor']})")
+        print(f"Backend:        {backend}")
+        if data.get("opencl_lib"):
+            print(f"OpenCL Library: {data['opencl_lib']}")
         print(f"OpenCL Version: {data['device_version']}")
         print(f"OpenCL C:       {data['opencl_c_version']}")
         print(f"Compute Units:  {data['compute_units']} @ {data['max_clock_mhz']} MHz max")
@@ -190,7 +861,9 @@ def cmd_bench(args: argparse.Namespace) -> int:
     if args.json:
         print(json.dumps(data, indent=2))
     else:
-        print(f"Mali-G78 Compute Benchmark ({data['device_name']}, {data['compute_units']} CUs @ {data['max_clock_mhz']} MHz):")
+        dev_name = str(data.get("device_name") or "GPU")
+        title = "Mali-G78" if "mali" in dev_name.lower() else dev_name
+        print(f"{title} Compute Benchmark ({dev_name}, {data['compute_units']} CUs @ {data['max_clock_mhz']} MHz):")
         print(
             f"  SAXPY ({data['saxpy_elements']:,} f32 x {data['saxpy_iters']} runs): "
             f"{data['saxpy_per_iter_ms']:.3f} ms/run | {data['saxpy_bandwidth_gbps']:.2f} GB/s | "
@@ -218,9 +891,23 @@ def cmd_run(args: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="gpu-ctl", description="Pixel 6 / 6 Pro Mali-G78 MP20 OpenCL 3.0 Compute CLI")
+    p = argparse.ArgumentParser(
+        prog="gpu-ctl",
+        description="Pixel 6-10 OpenCL Compute CLI (ARM Mali-G78 MP20 & PowerVR DXT)",
+    )
     p.add_argument("--runtime-dir", default=str(DEFAULT_RUNTIME_DIR), help="Bionic runtime staging dir")
     p.add_argument("--lib-dir", default=str(DEFAULT_LIB_DIR), help="Worker install dir")
+    p.add_argument(
+        "--backend",
+        choices=("auto", "mali", "powervr"),
+        default="auto",
+        help="GPU backend selection (default: auto)",
+    )
+    p.add_argument(
+        "--opencl-lib",
+        default=None,
+        help="Override vendor OpenCL library path passed via HEADLESS_GPU_OPENCL_LIB",
+    )
     p.add_argument("--json", action="store_true", help="Emit JSON output")
 
     sub = p.add_subparsers(dest="command", required=True)
@@ -229,8 +916,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_setup.set_defaults(func=cmd_setup)
 
     sub.add_parser("teardown", help="Remove ephemeral bionic runtime").set_defaults(func=cmd_teardown)
-    sub.add_parser("status", help="Show Mali GPU kernel and runtime status").set_defaults(func=cmd_status)
-    sub.add_parser("info", help="Query OpenCL 3.0 device capabilities").set_defaults(func=cmd_info)
+    sub.add_parser("status", help="Show GPU backend, kernel telemetry, and runtime status").set_defaults(func=cmd_status)
+    sub.add_parser("info", help="Query OpenCL device capabilities").set_defaults(func=cmd_info)
 
     p_bench = sub.add_parser("bench", help="Run SAXPY bandwidth and FP32 FMA GFLOPS benchmarks")
     p_bench.add_argument("--elements", type=int, default=1048576, help="SAXPY float count (default: 1048576)")

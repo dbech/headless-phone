@@ -1,4 +1,3 @@
-#!/usr/bin/env node
 /**
  * Synchronize device profiles from ../kernel/VERSIONS.env and ../devices/<codename>/device.env
  * into web/src/generated/devices.json so the web installer never drifts from the OS profiles.
@@ -162,7 +161,7 @@ const DEFAULT_USB_METADATA = {
 /**
  * Per-device UI metadata that isn't encoded in device.env (camera lenses, USB/fastboot UX, and hardware notes).
  */
-const DEVICE_METADATA = {
+export const DEVICE_METADATA = {
   raven: {
     verificationStatus: "verified",
     statusLabel: "Verified live",
@@ -219,7 +218,107 @@ const DEVICE_METADATA = {
       { id: "front", label: "Front only (1)", dual: false },
     ],
   },
+  rango: {
+    verificationStatus: "experimental",
+    statusLabel: "Experimental (verified live boot)",
+    statusSummary:
+      "Live-verified on Pixel 10 Pro Fold (Tensor G5 / lga, Linux 6.18.66 LTS, 5-partition Header v4): Debian 13, Docker CE, /dev/kvm, dual OLED KMS off, USB-C console, Wi-Fi 7, BT UART, NFC, UWB UCI, GNSS, Edge TPU (buenos), GXP DSP, WAVE VPU, haptics, torch, hinge Hall switch, and 32-rail ODPM. PowerVR GPU and AoC audio/sensors require stock super/vendor matching the 17-qpr2-muzel (Dec 2026) release. Uses BOOTCTRL_BACKEND=none (slot-retry-count decrements across reboots until devinfo v3.19 write support is verified).",
+    defaultSlot: "b",
+    preferDefaultSlot: false,
+    supportsFrigate: false,
+    ...DEFAULT_USB_METADATA,
+    cameras: [],
+  },
 };
+
+export function buildDeviceProfile(dirName, parsed) {
+  const codename = parsed.DEVICE_CODENAME || dirName;
+  const allowRaw = parsed.BOOTCTRL_ALLOW_BOOTLOADERS || "";
+  const allowedBootloaders = allowRaw
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const fastbootProducts = parseFastbootProducts(parsed.FASTBOOT_PRODUCTS, codename);
+  const bootHeaderVersion = parseIntStrict(parsed.BOOT_HEADER_VERSION, `${codename}.BOOT_HEADER_VERSION`, 4);
+  const hasInitBoot = parsed.HAS_INIT_BOOT === "1";
+  const hasVendorBoot =
+    parsed.HAS_VENDOR_BOOT !== undefined ? parsed.HAS_VENDOR_BOOT === "1" : bootHeaderVersion >= 3;
+  const hasVendorKernelBoot = parsed.HAS_VENDOR_KERNEL_BOOT === "1";
+  const hasDtbo = parsed.HAS_DTBO !== undefined ? parsed.HAS_DTBO === "1" : true;
+  const avbHashFooter = parsed.AVB_HASH_FOOTER === "1";
+  const requiredDtbSymbols = (parsed.REQUIRED_DTB_SYMBOLS || "")
+    .split(/[\s,]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const supportsChargeLimit = parsed.CHARGE_LIMIT_ENABLED !== "0";
+
+  const extra = DEVICE_METADATA[codename] ?? {
+    verificationStatus: "experimental",
+    statusLabel: "Experimental",
+    statusSummary: "Device profile present under devices/.",
+    defaultSlot: "b",
+    preferDefaultSlot: false,
+    supportsFrigate:
+      (parsed.DEVICE_SOC || "").toLowerCase() === "gs101" &&
+      parsed.BUILD_TPU_RUNTIME !== "0" &&
+      parsed.BUILD_CAMERA_RUNTIME !== "0",
+    ...DEFAULT_USB_METADATA,
+    cameras: [
+      { id: "rear,front", label: "Rear + Front (0 + 1)", dual: true },
+      { id: "rear", label: "Rear only (0)", dual: false },
+      { id: "front", label: "Front only (1)", dual: false },
+    ],
+  };
+
+  return {
+    codename,
+    name: parsed.DEVICE_NAME || codename,
+    arch: parsed.DEVICE_ARCH || "arm64",
+    soc: parsed.DEVICE_SOC || "unknown",
+    fastbootProducts,
+    kernelBackend: parsed.KERNEL_BACKEND || "unknown",
+    kleafTarget: parsed.KLEAF_TARGET || "",
+    bootHeaderVersion,
+    hasInitBoot,
+    hasVendorBoot,
+    hasVendorKernelBoot,
+    hasDtbo,
+    avbHashFooter,
+    requiredDtbSymbols,
+    rootfsPartition: parsed.ROOTFS_PARTITION || "userdata",
+    rootfsLabel: parsed.ROOTFS_LABEL || "headless-root",
+    partitionLimits: {
+      boot: parseIntStrict(parsed.BOOT_PARTITION_SIZE, `${codename}.BOOT_PARTITION_SIZE`, 67108864),
+      vendor_boot: parseIntStrict(
+        parsed.VENDOR_BOOT_PARTITION_SIZE,
+        `${codename}.VENDOR_BOOT_PARTITION_SIZE`,
+        67108864
+      ),
+      vendor_kernel_boot: parseIntStrict(
+        parsed.VENDOR_KERNEL_BOOT_PARTITION_SIZE,
+        `${codename}.VENDOR_KERNEL_BOOT_PARTITION_SIZE`,
+        67108864
+      ),
+      dtbo: parseIntStrict(parsed.DTBO_PARTITION_SIZE, `${codename}.DTBO_PARTITION_SIZE`, 16777216),
+      init_boot: parseIntStrict(parsed.INIT_BOOT_PARTITION_SIZE, `${codename}.INIT_BOOT_PARTITION_SIZE`, 8388608),
+    },
+    bootctrlBackend: parsed.BOOTCTRL_BACKEND || "none",
+    allowedBootloaders,
+    verificationStatus: extra.verificationStatus,
+    statusLabel: extra.statusLabel,
+    statusSummary: extra.statusSummary,
+    defaultSlot: extra.defaultSlot,
+    preferDefaultSlot: extra.preferDefaultSlot,
+    supportsChargeLimit,
+    supportsFrigate: extra.supportsFrigate,
+    usbVendorId: extra.usbVendorId,
+    usbProductId: extra.usbProductId,
+    fastbootInterfaceLabel: extra.fastbootInterfaceLabel,
+    fastbootEntrySteps: extra.fastbootEntrySteps,
+    fastbootReturnHint: extra.fastbootReturnHint,
+    cameras: extra.cameras,
+  };
+}
 
 export function buildDeviceCatalog() {
   const versionsText = fs.readFileSync(VERSIONS_ENV_PATH, "utf8");
@@ -236,81 +335,7 @@ export function buildDeviceCatalog() {
     if (!fs.existsSync(envPath)) continue;
 
     const parsed = parseEnvFile(fs.readFileSync(envPath, "utf8"), baseVersions);
-    const codename = parsed.DEVICE_CODENAME || dirName;
-    const allowRaw = parsed.BOOTCTRL_ALLOW_BOOTLOADERS || "";
-    const allowedBootloaders = allowRaw
-      .split(",")
-      .map((s) => s.trim())
-      .filter(Boolean);
-    const fastbootProducts = parseFastbootProducts(parsed.FASTBOOT_PRODUCTS, codename);
-    const bootHeaderVersion = parseIntStrict(parsed.BOOT_HEADER_VERSION, `${codename}.BOOT_HEADER_VERSION`, 4);
-    const hasVendorBoot =
-      parsed.HAS_VENDOR_BOOT !== undefined ? parsed.HAS_VENDOR_BOOT === "1" : bootHeaderVersion >= 3;
-    const hasDtbo = parsed.HAS_DTBO !== undefined ? parsed.HAS_DTBO === "1" : true;
-    const avbHashFooter = parsed.AVB_HASH_FOOTER === "1";
-    const requiredDtbSymbols = (parsed.REQUIRED_DTB_SYMBOLS || "")
-      .split(/[\s,]+/)
-      .map((s) => s.trim())
-      .filter(Boolean);
-    const supportsChargeLimit = parsed.CHARGE_LIMIT_ENABLED !== "0";
-
-    const extra = DEVICE_METADATA[codename] ?? {
-      verificationStatus: "experimental",
-      statusLabel: "Experimental",
-      statusSummary: "Device profile present under devices/.",
-      defaultSlot: "b",
-      preferDefaultSlot: false,
-      supportsFrigate: parsed.BUILD_TPU_RUNTIME !== "0" && parsed.BUILD_CAMERA_RUNTIME !== "0",
-      ...DEFAULT_USB_METADATA,
-      cameras: [
-        { id: "rear,front", label: "Rear + Front (0 + 1)", dual: true },
-        { id: "rear", label: "Rear only (0)", dual: false },
-        { id: "front", label: "Front only (1)", dual: false },
-      ],
-    };
-
-    devices.push({
-      codename,
-      name: parsed.DEVICE_NAME || codename,
-      arch: parsed.DEVICE_ARCH || "arm64",
-      soc: parsed.DEVICE_SOC || "unknown",
-      fastbootProducts,
-      kernelBackend: parsed.KERNEL_BACKEND || "unknown",
-      kleafTarget: parsed.KLEAF_TARGET || "",
-      bootHeaderVersion,
-      hasInitBoot: parsed.HAS_INIT_BOOT === "1",
-      hasVendorBoot,
-      hasDtbo,
-      avbHashFooter,
-      requiredDtbSymbols,
-      rootfsPartition: parsed.ROOTFS_PARTITION || "userdata",
-      rootfsLabel: parsed.ROOTFS_LABEL || "headless-root",
-      partitionLimits: {
-        boot: parseIntStrict(parsed.BOOT_PARTITION_SIZE, `${codename}.BOOT_PARTITION_SIZE`, 67108864),
-        vendor_boot: parseIntStrict(
-          parsed.VENDOR_BOOT_PARTITION_SIZE,
-          `${codename}.VENDOR_BOOT_PARTITION_SIZE`,
-          67108864
-        ),
-        dtbo: parseIntStrict(parsed.DTBO_PARTITION_SIZE, `${codename}.DTBO_PARTITION_SIZE`, 16777216),
-        init_boot: parseIntStrict(parsed.INIT_BOOT_PARTITION_SIZE, `${codename}.INIT_BOOT_PARTITION_SIZE`, 8388608),
-      },
-      bootctrlBackend: parsed.BOOTCTRL_BACKEND || "none",
-      allowedBootloaders,
-      verificationStatus: extra.verificationStatus,
-      statusLabel: extra.statusLabel,
-      statusSummary: extra.statusSummary,
-      defaultSlot: extra.defaultSlot,
-      preferDefaultSlot: extra.preferDefaultSlot,
-      supportsChargeLimit,
-      supportsFrigate: extra.supportsFrigate,
-      usbVendorId: extra.usbVendorId,
-      usbProductId: extra.usbProductId,
-      fastbootInterfaceLabel: extra.fastbootInterfaceLabel,
-      fastbootEntrySteps: extra.fastbootEntrySteps,
-      fastbootReturnHint: extra.fastbootReturnHint,
-      cameras: extra.cameras,
-    });
+    devices.push(buildDeviceProfile(dirName, parsed));
   }
 
   // Keep primary verified target raven first, then other verified devices, then experimental devices.
@@ -367,6 +392,15 @@ function main() {
   }
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
+function isDirectExecution() {
+  if (!process.argv[1]) return false;
+  try {
+    return fs.realpathSync(process.argv[1]) === fs.realpathSync(__filename);
+  } catch {
+    return false;
+  }
+}
+
+if (isDirectExecution()) {
   main();
 }

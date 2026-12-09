@@ -1,11 +1,11 @@
 /*
- * Pure-bionic Google Tensor Edge TPU (Abrolhos / GS101) compiler & inference
- * worker for headless-phone.
+ * Pure-bionic Google Tensor Edge TPU (GS101 Abrolhos / Tensor G5 Buenos)
+ * compiler & inference worker for headless-phone.
  *
  * Uses the phone's own read-only /vendor/lib64/libedgetpu_tflite_compiler.so
  * and /vendor/lib64/libedgetpu_util.so (DarwiNN API v2) directly over
- * /dev/abrolhos via bionic linker64 inside an unshared mount namespace with
- * Binder-free shims (libedgetpu_client.google.so, libmetrics_logger.so).
+ * /dev/edgetpu-soc, /dev/buenos, or /dev/abrolhos via bionic linker64 inside
+ * an unshared mount namespace with Binder-free shims.
  *
  * Modes:
  *   compile <model.tflite> <out.dgc> [--cache-dir DIR] [--token TOK] [--chip-type N]
@@ -25,6 +25,7 @@
  * License: AGPL-3.0-only
  */
 
+#include <limits.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -35,6 +36,7 @@
 #define O_TRUNC           01000
 #define SEEK_SET          0
 #define SEEK_END          2
+#define F_OK              0
 #define CLOCK_MONOTONIC   1
 #define EINTR             4
 #define F_DUPFD_CLOEXEC   1030
@@ -66,6 +68,7 @@ extern void *memcpy(void *dst, const void *src, size_t n);
 extern void *memset(void *dst, int c, size_t n);
 extern int atoi(const char *s);
 extern int open(const char *path, int flags, ...);
+extern int access(const char *path, int mode);
 extern int close(int fd);
 extern int dup2(int oldfd, int newfd);
 extern int fcntl(int fd, int cmd, ...);
@@ -92,12 +95,56 @@ static const char *lookup_prop(const char *name) {
         if (env && env[0] && strlen(env) < PROP_VALUE_MAX) return env;
         return "gs101";
     }
-    if (strcmp(name, "ro.hardware") == 0 || strcmp(name, "ro.product.device") == 0) {
+    if (strcmp(name, "ro.hardware") == 0 ||
+        strcmp(name, "ro.product.device") == 0 ||
+        strcmp(name, "ro.product.vendor.device") == 0) {
         const char *env = getenv("HEADLESS_TPU_DEVICE");
         if (env && env[0] && strlen(env) < PROP_VALUE_MAX) return env;
         return "raven";
     }
     return NULL;
+}
+
+static const char *edgetpu_dev_path(void) {
+    const char *env = getenv("HEADLESS_TPU_DEVNODE");
+    if (env && env[0]) {
+        return env;
+    }
+    static const char *const candidates[] = {
+        "/dev/edgetpu-soc",
+        "/dev/buenos",
+        "/dev/abrolhos",
+    };
+    for (size_t i = 0; i < sizeof(candidates) / sizeof(candidates[0]); i++) {
+        if (access(candidates[i], F_OK) == 0) {
+            return candidates[i];
+        }
+    }
+    return "/dev/abrolhos";
+}
+
+static int default_chip_type(void) {
+    const char *env = getenv("HEADLESS_TPU_CHIP_TYPE");
+    if (env && env[0]) {
+        int val = 0;
+        int ok = 1;
+        for (const char *p = env; *p; p++) {
+            if (*p < '0' || *p > '9') {
+                ok = 0;
+                break;
+            }
+            int digit = *p - '0';
+            if (val > (INT_MAX - digit) / 10) {
+                ok = 0;
+                break;
+            }
+            val = val * 10 + digit;
+        }
+        if (ok) {
+            return val;
+        }
+    }
+    return DEFAULT_CHIP_TYPE;
 }
 
 int __system_property_get(const char *name, char *value) {
@@ -547,7 +594,7 @@ static int tpu_open(tpu_ctx_t *ctx, const unsigned char *dgc, size_t dgc_len) {
         return -1;
     }
 
-    const char *paths_in[1] = { "/dev/abrolhos" };
+    const char *paths_in[1] = { edgetpu_dev_path() };
     status_t st = create_vd(1, 1, 0, 1, paths_in, 1, &ctx->edev);
     if (st.code != 0 || !ctx->edev) {
         fprintf(stderr, "[headless-tpu-worker] CreateVirtualDevice failed (%d): %s\n",
@@ -769,7 +816,7 @@ static int cmd_compile(int argc, char **argv) {
     const char *out_path = argv[3];
     const char *cache_dir = "/tmp/headless-tpu-cache";
     const char *token = "headless_model";
-    int chip_type = DEFAULT_CHIP_TYPE;
+    int chip_type = default_chip_type();
 
     for (int i = 4; i < argc; i++) {
         if (strcmp(argv[i], "--cache-dir") == 0 && i + 1 < argc) cache_dir = argv[++i];
@@ -822,7 +869,7 @@ static int cmd_infer(int argc, char **argv) {
     int power_state = DEFAULT_PSTATE;
     int iters = 1;
     int warmup = 0;
-    int chip_type = DEFAULT_CHIP_TYPE;
+    int chip_type = default_chip_type();
 
     for (int i = 3; i < argc; i++) {
         if (strcmp(argv[i], "--input") == 0 && i + 1 < argc) input_path = argv[++i];
@@ -969,7 +1016,7 @@ static int cmd_serve(int argc, char **argv) {
     const char *cache_dir = "/tmp/headless-tpu-cache";
     const char *token = "headless_model";
     int power_state = DEFAULT_PSTATE;
-    int chip_type = DEFAULT_CHIP_TYPE;
+    int chip_type = default_chip_type();
 
     for (int i = 3; i < argc; i++) {
         if (strcmp(argv[i], "--power-state") == 0 && i + 1 < argc) power_state = atoi(argv[++i]);

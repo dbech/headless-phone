@@ -11,7 +11,7 @@ import { Aside } from '@astrojs/starlight/components';
 
 | Service | Lifecycle / Type | Enabled by Default? | Role |
 |---|---|---|---|
-| `mount-vendor.service` | `oneshot`, `RemainAfterExit=yes` (before `sysinit.target` & `cloud-init-local`) | Yes | Parses `super` LP metadata (SHA-256 verified), mounts `/dev/mapper/headless-vendor` read-only at `/vendor`, and runs `modprobe` for `VENDOR_MODULES` (`bcmdhd4389`, AoC, audio, haptics, ToF, GNSS). |
+| `mount-vendor.service` | `oneshot`, `RemainAfterExit=yes` (before `sysinit.target` & `cloud-init-local`) | Yes | Parses `super` LP metadata (SHA-256 verified), mounts `/dev/mapper/headless-vendor` read-only at `/vendor`, and runs `modprobe` for `VENDOR_MODULES` (`bcmdhd4389`, AoC, audio, haptics, ToF, GNSS on GS101; `google-usb-phy`, `dwc3-google`, `bcmdhd4390`, radios, accelerators, optics, `hall_sensor` on Tensor G5 `rango`). |
 | `firstboot-setup.service` | `oneshot`, `RemainAfterExit=yes` (before `network-pre.target`) | Yes | Online `resize2fs` of `/`, fallback `<codename>-<serial6>` hostname if unseeded, fallback `ssh-keygen -A`. |
 | `charge-limit.service` | `oneshot`, `RemainAfterExit=yes` | Yes | Sets battery charge window (`55%–70%` default, `/etc/headless-phone/charge-limit.conf`). |
 | `brownout-guard.service` | `simple`, `Restart=on-failure` | Yes | Monitors battery/charger sysfs and sheds heavy units before brownout (`/etc/headless-phone/brownout-guard.conf`). |
@@ -28,7 +28,8 @@ import { Aside } from '@astrojs/starlight/components';
 
 | Drop-In Path | What It Customizes |
 |---|---|
-| `/etc/systemd/system.conf.d/10-watchdog.conf` | Sets `RuntimeWatchdogSec=30s` and `RebootWatchdogSec=2min` for hardware watchdog hand-off. |
+| `/etc/systemd/system.conf.d/10-watchdog.conf` | Sets `RuntimeWatchdogSec=30s` and `RebootWatchdogSec=2min` for hardware watchdog hand-off (`s3c2410_wdt` on GS101; dual `google_wdt` on Tensor G5 `rango`). |
+| `/etc/headless-phone/logind/90-headless-phone.conf` → `/run/systemd/logind.conf.d/90-headless-phone.conf` | Sets `HandleLidSwitch=ignore` (symlinked at early boot via `/etc/tmpfiles.d/90-headless-logind.conf` to preserve 1-step OTA allowlist compatibility) so closing the foldable hinge (`hall_sensor` `SW_LID` on Pixel 10 Pro Fold `rango`) never suspends the server. |
 | `/etc/systemd/system/cloud-init-main.service.d/10-headless-eisdir.conf` | Routes `cloud-init` through `cloud-init-lite --all-stages` to prevent the stacked-netdev (`wpan0`) `EISDIR` crash. |
 | `/etc/systemd/system/cloud-init-hotplugd.service.d/10-headless-eisdir.conf` | Routes `cloud-init` hotplug hooks through `cloud-init-lite`. |
 | `/etc/systemd/system/ssh.service.d/10-wait-cloud-init.conf` | Orders `ssh.service` `After=cloud-config.service` so SSH keys and `ssh_pwauth` apply before `sshd` listens. |
@@ -42,7 +43,7 @@ import { Aside } from '@astrojs/starlight/components';
 | `/etc/udev/rules.d/90-headless-usb-role.rules` | Triggers `usb-role.service` on `typec`/`udc` events and starts `serial-getty@ttyGS0.service` when `ttyGS0` appears. |
 | `/etc/udev/rules.d/90-headless-hw-access.rules` | Sets `/dev/kvm` to `0660 root:kvm`, and locks Exynos MFC DRM-secure V4L2 nodes (`DRIVERS=="s5p-mfc"`, `ATTR{name}=="*-secure*"`, `/dev/video8..11`) to `0600 root:root` so non-root `video`-group tools never probe secure nodes ahead of `/dev/video6..7`. |
 
-The default user (`pixel`) is placed in groups: `sudo`, `dialout`, `plugdev`, `kvm`, `audio`, `video`, and `docker`.
+The default user (`pixel`) is placed in groups: `sudo`, `dialout`, `plugdev`, `kvm`, `audio`, `video`, `render`, and `docker`.
 
 ## Networking Customization
 
@@ -94,6 +95,7 @@ If the active slot has no populated `vendor` extents (common when stock Android 
 | `/etc/sysctl.d/90-headless-phone.conf` | `net.ipv4.ping_group_range = 0 2147483647` (unprivileged ping), `kernel.pid_max = 32768` (Mali OpenCL 5-digit PID limit), and `vm.max_map_count = 1048576` (GrapheneOS Bionic `hardened_malloc` guard-VMA headroom) | 3-way conffile protected |
 | `/etc/modules-load.d/headless-phone.conf` | Preloads USB-C Ethernet drivers (`r8152`, `r8153_ecm`, `cdc_ncm`, `cdc_ether`) | 3-way conffile protected |
 | `/etc/tmpfiles.d/90-headless-run.conf` | Ensures `/run` permissions are `0755 root:root` | 3-way conffile protected |
+| `/etc/headless-phone/logind/90-headless-phone.conf` & `/etc/tmpfiles.d/90-headless-logind.conf` | Sets `HandleLidSwitch=ignore` and symlinks it into `/run/systemd/logind.conf.d/90-headless-phone.conf` at early boot for foldable devices (`rango`) | 3-way conffile protected |
 
 ## Kernel Sysctls & Android Compatibility
 
@@ -109,4 +111,4 @@ When `os-upgrade` updates `/etc/sysctl.d/90-headless-phone.conf` on a live syste
 
 ## Single-Command Health Check
 
-Run `hw-status` (or `hw-status --json`) anytime to audit all **22** onboard hardware subsystems, kernel drivers, `/vendor` mount, and runtime workers in one shot. See [Hardware Overview](/hardware/overview/).
+Run `hw-status` (or `hw-status --json`) anytime to audit all **22** GS101 subsystems (`raven`) or **28** Tensor G5 subsystems (`rango`), kernel drivers, `/vendor` mount, and runtime workers in one shot. See [Hardware Overview](/hardware/overview/).

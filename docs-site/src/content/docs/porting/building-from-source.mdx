@@ -11,41 +11,51 @@ Every official release artifact is built reproducibly from source using three sc
 
 - Linux x86_64 or arm64 host (Ubuntu 24.04 / Debian 13 recommended)
 - For cross-building arm64 on x86_64: `gcc-aarch64-linux-gnu`, `qemu-user-static` (`binfmt_misc` registered for `aarch64`)
-- Packages: `git`, `python3`, `python3-yaml`, `zstd`, `lz4`, `cpio`, `mmdebstrap`, `e2fsprogs`, `android-sdk-libsparse-utils`, `libssl-dev`, `curl`
+- Packages: `git`, `python3`, `python3-yaml`, `zstd`, `lz4`, `cpio`, `mmdebstrap`, `e2fsprogs`, `android-sdk-libsparse-utils`, `libssl-dev`, `curl` (plus `repo` for `grapheneos-6.18` / Pixel 10 `rango` builds)
 - Additional packages for `KERNEL_BACKEND="mainline"` (e.g. `pdx223`): `bc`, `bison`, `flex`, and `device-tree-compiler` (`dtc`, `fdtget`, `fdtoverlay`) for compiling `DTBO_DTS_FILES`, validating `REQUIRED_DTB_SYMBOLS`, and verifying DTBO merges at build time
 - **Static arm64 BusyBox** at `/opt/headless-phone/arm64/busybox` (or set `BUSYBOX_ARM64=/path/to/busybox`): on an arm64 host, install `busybox-static`; on x86_64, download `busybox-static:arm64` from Ubuntu Ports / Debian arm64 and extract `/usr/bin/busybox` (see the exact GPG-verified download step in [`.github/workflows/ci.yml`](https://github.com/dbech/headless-phone/blob/master/.github/workflows/ci.yml)).
-- **`mkbootimg` and `unpack_bootimg`:** Automatically staged into `out/<device>/kernel/mkbootimg/` by `kernel/build.sh` on Kleaf builds (`grapheneos-6.1` / `6.18`). On `mainline` builds (such as `pdx223`) or standalone `initramfs/build.sh` runs, **do not rely on Ubuntu 24.04's apt `mkbootimg` package** (it omits the `gki` helper module and crashes with `ModuleNotFoundError: No module named 'gki'`); instead clone AOSP `platform/system/tools/mkbootimg` (matching the pinned revision in [`.github/workflows/ci.yml`](https://github.com/dbech/headless-phone/blob/master/.github/workflows/ci.yml)) and pass `MKBOOTIMG=/path/to/mkbootimg.py` and `UNPACK_BOOTIMG=/path/to/unpack_bootimg.py`. *(No AOSP `avbtool` is needed: `tools/avb_footer.py` is pure Python with zero external dependencies.)*
+- **`mkbootimg` and `unpack_bootimg`:** Automatically staged into `out/<device>/kernel/mkbootimg/` by `kernel/build.sh` on `grapheneos-6.1` (`raven`/`oriole`) builds. On `grapheneos-6.18` (`rango`), `mainline` (`pdx223`), or standalone `initramfs/build.sh` runs, **do not rely on Ubuntu 24.04's apt `mkbootimg` package** (it omits the `gki` helper module and crashes with `ModuleNotFoundError: No module named 'gki'`); instead clone AOSP `platform/system/tools/mkbootimg` at the pinned revision in [`.github/workflows/ci.yml`](https://github.com/dbech/headless-phone/blob/master/.github/workflows/ci.yml) and pass `MKBOOTIMG=/path/to/mkbootimg.py` and `UNPACK_BOOTIMG=/path/to/unpack_bootimg.py`. *(No AOSP `avbtool` is needed: `tools/avb_footer.py` is pure Python with zero external dependencies.)*
 - Rootless builds supported via `mmdebstrap --mode=unshare` (requires unprivileged user namespaces + `/etc/subuid`), or `BOOTSTRAP_MODE=root` under `sudo`
 
 ## Full 3-Stage Local Build
 
 <Tabs>
-  <TabItem label="Google Pixel (raven / grapheneos-6.1)">
+  <TabItem label="Google Pixel (raven 6.1 / rango 6.18)">
     <Steps>
 
-    1. **Build the pinned GrapheneOS 6.1 kernel + `headless.fragment` + signed modules**
+    1. **Build the pinned GrapheneOS kernel + `headless.fragment` + signed modules**
 
        ```bash
+       # Pixel 6 Pro (grapheneos-6.1) or Pixel 10 Pro Fold (grapheneos-6.18 / Linux 6.18.66 LTS)
        kernel/build.sh raven
+       # kernel/build.sh rango
        ```
 
-       Shallow-clones the pinned `GrapheneOS/kernel_pixel_6.1` commit (`kernel/VERSIONS.env`), updates `common/ack`, applies multi-repo patches via `kernel/apply_patches.py`, builds with Kleaf/Bazel (`--defconfig_fragment=//common/ack:headless_defconfig --notrim --nokmi_symbol_list_strict_mode --nokmi_symbol_list_violations_check`), compiles `scripts/sign-file.c`, signs every `.ko` module, and stages outputs in `out/raven/kernel/`.
+       - For `grapheneos-6.1` (`raven` / `oriole`), this shallow-clones the pinned `GrapheneOS/kernel_pixel_6.1` commit (`kernel/VERSIONS.env`), updates `common/ack`, applies multi-repo patches via `kernel/apply_patches.py`, builds with Kleaf/Bazel (`--defconfig_fragment=//common/ack:headless_defconfig --notrim --nokmi_symbol_list_strict_mode --nokmi_symbol_list_violations_check`), compiles `scripts/sign-file.c`, signs every `.ko` module, and stages outputs in `out/raven/kernel/`.
+       - For `grapheneos-6.18` (`rango`, Tensor G5 `lga`), this syncs the pinned `GrapheneOS/kernel_pixel` `17-qpr2-muzel` tree (**Linux `6.18.66 LTS`**) via `repo`, merges `kernel/headless.fragment` + `devices/rango/kernel.fragment` (`CONFIG_SLAB_CANARY=n`, `CONFIG_DEBUG_INFO_BTF=n` keeping uncompressed `Image` ~34 MiB under ABL's 40 MiB limit, preserving `CONFIG_RANDSTRUCT_FULL=y` and hardware MTE), applies the 6 patches under `kernel/patches/grapheneos-6.18/`, builds with Kleaf, and stages `Image.lz4`, `lga-{a0,b0}.dtb`, `dtbo.img`, and signed modules in `out/rango/kernel/`.
 
-    2. **Package matched Android boot images (`boot.img`, `vendor_boot.img`, `dtbo.img`)**
+    2. **Package matched Android boot images**
 
        ```bash
+       # Pixel 6 Pro (grapheneos-6.1 stages mkbootimg automatically):
        initramfs/build.sh raven
+
+       # Pixel 10 Pro Fold (grapheneos-6.18 uses pinned AOSP platform/system/tools/mkbootimg):
+       # MKBOOTIMG=/path/to/mkbootimg/mkbootimg.py \
+       #   UNPACK_BOOTIMG=/path/to/mkbootimg/unpack_bootimg.py \
+       #   initramfs/build.sh rango
        ```
 
-       Resolves the strict transitive `depmod` closure of `devices/raven/modules.boot` + USB NIC/ACM modules, builds the BusyBox Stage 1 initramfs, validates image sizes against `<PART>_PARTITION_SIZE`, checks headers with `unpack_bootimg`, and outputs `boot.img`, `vendor_boot.img`, `dtbo.img`, `boot-manifest.json`, and `modules-<kver>.tar.zst` under `out/raven/boot/`.
+       Resolves the strict transitive `depmod` closure of `devices/<device>/modules.boot` + USB NIC/ACM modules, builds the BusyBox Stage 1 initramfs, validates image sizes against `<PART>_PARTITION_SIZE`, checks headers with `unpack_bootimg`, and outputs matched Header v4 partitions (`boot.img`, `vendor_boot.img`, `dtbo.img` on GS101; plus `init_boot.img` and `vendor_kernel_boot.img` with 130 Stage-1 modules on `rango`), `boot-manifest.json`, and `modules-<kver>.tar.zst` under `out/<device>/boot/`.
 
     3. **Build the secret-free Debian 13 arm64 + Docker rootfs & OTA system bundle**
 
        ```bash
        rootfs/build.sh raven
+       # rootfs/build.sh rango
        ```
 
-       Compiles the pure-C arm64 hardware shims/workers (`tools/{tpu,camera,gpu,sensors,gnss}/build.sh` on `gs101`), bootstraps Debian `trixie` + pinned Docker CE (verifying Docker's GPG key SHA-256), strips SSH host keys and `/etc/machine-id`, packages `headless-phone-system-raven.tar.zst` via `rootfs/build_system_bundle.py`, pre-seeds `/var/lib/headless-phone/installed-system-manifest.json`, and writes `rootfs-raven.ext4` + sparse `userdata-raven.simg` under `out/raven/rootfs/`.
+       Compiles the pure-C arm64 hardware shims/workers (`tools/{tpu,camera,gpu,sensors,gnss}/build.sh` on `gs101`) and Pixel-aware `btop` (supporting GS101 Mali/Abrolhos and Tensor G5 PowerVR/Buenos/ODPM/`BIG_MID`), bootstraps Debian `trixie` + pinned Docker CE (verifying Docker's GPG key SHA-256), strips SSH host keys and `/etc/machine-id`, packages `headless-phone-system-<device>.tar.zst` via `rootfs/build_system_bundle.py`, pre-seeds `/var/lib/headless-phone/installed-system-manifest.json`, and writes `rootfs-<device>.ext4` + sparse `userdata-<device>.simg` under `out/<device>/rootfs/`.
 
     </Steps>
   </TabItem>
@@ -83,7 +93,7 @@ Every official release artifact is built reproducibly from source using three sc
   </TabItem>
 </Tabs>
 
-*(Substitute `oriole` for Pixel 6, or any custom profile under `devices/<codename>/`.)*
+*(Substitute `oriole` for Pixel 6, `rango` for Pixel 10 Pro Fold, or any custom profile under `devices/<codename>/`.)*
 
 ## Build Environment Variables
 

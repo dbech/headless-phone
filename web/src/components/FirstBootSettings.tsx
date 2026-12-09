@@ -8,7 +8,11 @@ import {
   type ConfigValidationResult,
   type HeadlessConfig,
 } from "../config/schema";
-import type { DeviceProfile } from "../types/devices";
+import {
+  supportsFrigateInternalCamera,
+  supportsFrigatePreset,
+  type DeviceProfile,
+} from "../types/devices";
 import { Check, Disclosure, Field, PasswordInput, Section, Switch } from "./ui";
 
 /**
@@ -57,6 +61,9 @@ export function FirstBootSettings({ device, config, onChange, validation, frigat
     }
   };
   const thresholds = resolveChargeThresholds(config);
+  const deviceSupportsFrigate = supportsFrigatePreset(device);
+  const deviceSupportsInternalCameras = supportsFrigateInternalCamera(device);
+  const frigateUnavailable = Boolean(frigateBlockedTag) || !deviceSupportsFrigate;
 
   return (
     <Section title="First boot">
@@ -352,14 +359,20 @@ export function FirstBootSettings({ device, config, onChange, validation, frigat
             <Group title="Workloads">
               <p className="text-sm text-muted">Docker CE is preinstalled.</p>
               <Switch
-                checked={device.supportsFrigate && !frigateBlockedTag && config.frigate.enabled}
-                disabled={!device.supportsFrigate || Boolean(frigateBlockedTag)}
-                onChange={(enabled) => setFrigate({ enabled })}
+                checked={!frigateUnavailable && config.frigate.enabled}
+                disabled={frigateUnavailable}
+                onChange={(enabled) =>
+                  setFrigate({
+                    enabled,
+                    ...(enabled && !deviceSupportsInternalCameras ? { cameraMode: "external-only" } : {}),
+                  })
+                }
                 description={
-                  !device.supportsFrigate ? (
+                  !deviceSupportsFrigate ? (
                     <>
-                      Unavailable on {device.name} ({device.codename}): the Frigate NVR preset requires Google Tensor
-                      GS101 hardware acceleration (Edge TPU, MFC, ISP).
+                      Unavailable on {device.name} ({device.codename}) — <code>{device.soc}</code>: the Frigate NVR
+                      preset requires GS101 Tensor Edge TPU and Exynos MFC helpers. Docker CE is still preinstalled for
+                      your own containers.
                     </>
                   ) : frigateBlockedTag ? (
                     <>
@@ -377,20 +390,28 @@ export function FirstBootSettings({ device, config, onChange, validation, frigat
                 Frigate is a third-party MIT-licensed project, not affiliated with headless-phone. No Frigate binaries are
                 redistributed here.
               </p>
-              {device.supportsFrigate && !frigateBlockedTag && config.frigate.enabled && (
+              {!frigateUnavailable && config.frigate.enabled && (
                 <div className="grid gap-5 sm:grid-cols-2">
-                  <Field id="cfg-frig-mode" label="Cameras">
+                  <Field
+                    id="cfg-frig-mode"
+                    label="Cameras"
+                    hint={
+                      !deviceSupportsInternalCameras
+                        ? "No verified internal phone camera presets for this device yet."
+                        : undefined
+                    }
+                  >
                     <select
                       id="cfg-frig-mode"
                       className="input"
-                      value={config.frigate.cameraMode}
+                      value={deviceSupportsInternalCameras ? config.frigate.cameraMode : "external-only"}
                       onChange={(e) => setFrigate({ cameraMode: e.target.value as "internal" | "external-only" })}
                     >
-                      <option value="internal">Phone cameras</option>
+                      {deviceSupportsInternalCameras && <option value="internal">Phone cameras</option>}
                       <option value="external-only">External RTSP only</option>
                     </select>
                   </Field>
-                  {config.frigate.cameraMode === "internal" && (
+                  {deviceSupportsInternalCameras && config.frigate.cameraMode === "internal" && (
                     <Field id="cfg-frig-cams" label="Lenses">
                       <select
                         id="cfg-frig-cams"

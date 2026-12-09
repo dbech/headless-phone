@@ -43,6 +43,9 @@ from triage import (
 
 SEED_EXT4_DIR = "/var/lib/cloud/seed/nocloud"
 ALLOWED_BOOT_PARTITIONS = ("boot", "init_boot", "vendor_boot", "vendor_kernel_boot", "dtbo")
+DEVICE_REQUIRED_BOOT_PARTITIONS: dict[str, tuple[str, ...]] = {
+    "rango": ("boot", "init_boot", "vendor_boot", "vendor_kernel_boot", "dtbo"),
+}
 SPARSE_HEADER_MAGIC = 0xED26FF3A
 MAX_INITRAMFS_DECOMPRESSED = 64 * 1024 * 1024
 LZ4_LEGACY_MAGIC = 0x184C2102
@@ -227,10 +230,15 @@ def _validate_boot_plan_binaries(
             raise SystemExit(
                 f"ERROR: Header v{boot_hdr} boot set is incomplete (missing vendor_boot or vendor_kernel_boot)"
             )
-        if "vendor_boot" in parsed and "vendor_kernel_boot" not in parsed:
-            if int(parsed["vendor_boot"].get("dtb_size") or 0) <= 0 or not parsed["vendor_boot"].get("dtb_valid"):
+        dtb_part = (
+            "vendor_kernel_boot"
+            if "vendor_kernel_boot" in parsed
+            else ("vendor_boot" if "vendor_boot" in parsed else None)
+        )
+        if dtb_part is not None:
+            if int(parsed[dtb_part].get("dtb_size") or 0) <= 0 or not parsed[dtb_part].get("dtb_valid"):
                 raise SystemExit(
-                    f"ERROR: {by_part['vendor_boot']} is missing a valid base FDT DTB (dtb_size={parsed['vendor_boot'].get('dtb_size', 0)})"
+                    f"ERROR: {by_part[dtb_part]} is missing a valid base FDT DTB (dtb_size={parsed[dtb_part].get('dtb_size', 0)})"
                 )
         if boot_rd_size == 0 and "init_boot" not in parsed:
             raise SystemExit(
@@ -244,7 +252,65 @@ def _validate_boot_plan_binaries(
     return parsed
 
 
-def resolve_boot_plan(boot_dir: Path) -> tuple[list[tuple[str, Path]], dict[str, Any]]:
+def _required_partitions_for_device(device: str) -> tuple[str, ...]:
+    """Return device-specific mandatory boot partitions when defined."""
+    dev = device.strip()
+    if not dev:
+        return ()
+    if dev in DEVICE_REQUIRED_BOOT_PARTITIONS:
+        return DEVICE_REQUIRED_BOOT_PARTITIONS[dev]
+    env_path = Path(__file__).resolve().parent.parent / "devices" / dev / "device.env"
+    if env_path.is_file():
+        vals: dict[str, str] = {}
+        try:
+            for raw in env_path.read_text(encoding="utf-8").splitlines():
+                line = raw.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                vals[k.strip()] = v.strip().strip('"').strip("'")
+        except OSError:
+            return ()
+        if vals.get("HAS_VENDOR_KERNEL_BOOT") == "1":
+            req = ["boot"]
+            if vals.get("HAS_INIT_BOOT") == "1":
+                req.append("init_boot")
+            if vals.get("HAS_VENDOR_BOOT", "1") == "1":
+                req.append("vendor_boot")
+            req.append("vendor_kernel_boot")
+            if vals.get("HAS_DTBO", "1") == "1":
+                req.append("dtbo")
+            return tuple(req)
+    return ()
+
+
+def _enforce_device_required_boot_partitions(
+    plan: list[tuple[str, Path]],
+    device: str,
+    keep_stock_partitions: set[str] | None = None,
+) -> None:
+    """Fail closed when a boot set omits mandatory partitions for a known device layout."""
+    required = _required_partitions_for_device(device)
+    if not required:
+        return
+    planned = {p for p, _ in plan}
+    allowed_omissions = keep_stock_partitions or set()
+    missing = [p for p in required if p not in planned and p not in allowed_omissions]
+    if missing:
+        raise SystemExit(
+            f"ERROR: incomplete boot set for device {device!r}: missing required partition(s) "
+            f"{', '.join(missing)} (planned: {', '.join(sorted(planned))}; pass --keep-stock-partition "
+            "explicitly only if retaining stock partitions is intended)"
+        )
+
+
+def resolve_boot_plan(
+    boot_dir: Path,
+    *,
+    expected_device: str | None = None,
+    keep_stock_partitions: set[str] | None = None,
+    enforce_device_requirements: bool = True,
+) -> tuple[list[tuple[str, Path]], dict[str, Any]]:
     """Resolve and strictly validate the exact (partition, path) list and binary metadata."""
     manifest_path = boot_dir / "boot-manifest.json"
     if manifest_path.is_file():
@@ -304,6 +370,9 @@ def resolve_boot_plan(boot_dir: Path) -> tuple[list[tuple[str, Path]], dict[str,
         if device_raw is not None and not isinstance(device_raw, str):
             raise SystemExit(f"ERROR: invalid device in boot-manifest.json: {device_raw!r}")
         device_name = (device_raw or "").strip()
+        effective_device = (expected_device or device_name or "").strip()
+        if enforce_device_requirements:
+            _enforce_device_required_boot_partitions(plan, effective_device, keep_stock_partitions)
         fastboot_products: list[str] = []
         if "fastboot_products" in manifest:
             raw_products = manifest.get("fastboot_products")
@@ -358,6 +427,8 @@ def resolve_boot_plan(boot_dir: Path) -> tuple[list[tuple[str, Path]], dict[str,
             plan.append(("dtbo", boot_dir / "dtbo.img"))
 
     parsed = _validate_boot_plan_binaries(plan, expected_hdr_ver=hdr_ver)
+    if enforce_device_requirements and expected_device:
+        _enforce_device_required_boot_partitions(plan, expected_device, keep_stock_partitions)
     return plan, {
         "device": "",
         "fastboot_products": [],
@@ -1436,7 +1507,12 @@ def main(argv: list[str] | None = None) -> int:
 
     # 1. Validate ALL local files and binary headers before touching fastboot.
     boot_dir = args.boot_dir
-    plan, boot_meta = resolve_boot_plan(boot_dir)
+    plan, boot_meta = resolve_boot_plan(
+        boot_dir,
+        expected_device=args.device,
+        keep_stock_partitions=set(args.keep_stock_partition),
+        enforce_device_requirements=not args.ram_boot,
+    )
 
     bundle_device = str(boot_meta.get("device") or "").strip()
     bundle_products: list[str] = list(boot_meta.get("fastboot_products") or [])
@@ -1501,7 +1577,7 @@ def main(argv: list[str] | None = None) -> int:
                 avb_info = _verify_avb_bounded_image(
                     image_path=fpath,
                     expected_partition=part,
-                    require_dtb=(part == "vendor_boot" and not has_vkb),
+                    require_dtb=(part == "vendor_kernel_boot") if has_vkb else (part == "vendor_boot"),
                 )
                 main_avb_orig_sizes[part] = int(avb_info["original_image_size"])
             except (ValueError, struct.error, OSError) as exc:
@@ -1513,12 +1589,17 @@ def main(argv: list[str] | None = None) -> int:
         plan_by_part = dict(plan)
         has_vkb_plan = "vendor_kernel_boot" in plan_by_part
         req_dtb_syms_plan = list(active_profile["required_dtb_symbols"]) if active_profile is not None else []
-        if "vendor_boot" in plan_by_part and not has_vkb_plan and (req_dtb_syms_plan or "dtbo" in plan_by_part):
+        dtb_holder = (
+            "vendor_kernel_boot"
+            if has_vkb_plan
+            else ("vendor_boot" if "vendor_boot" in plan_by_part else None)
+        )
+        if dtb_holder is not None and (req_dtb_syms_plan or "dtbo" in plan_by_part):
             try:
                 verify_dtb_and_overlays(
-                    plan_by_part["vendor_boot"],
+                    plan_by_part[dtb_holder],
                     plan_by_part.get("dtbo"),
-                    vendor_boot_max_size=main_avb_orig_sizes.get("vendor_boot"),
+                    vendor_boot_max_size=main_avb_orig_sizes.get(dtb_holder),
                     dtbo_max_size=main_avb_orig_sizes.get("dtbo"),
                     required_dtb_symbols=req_dtb_syms_plan,
                 )

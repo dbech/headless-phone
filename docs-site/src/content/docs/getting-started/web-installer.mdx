@@ -20,7 +20,7 @@ The browser installer at [**headless-phone.funnyhat.club**](https://headless-pho
 
 1. **Boot the phone into fastboot mode**
 
-   - **Google Pixel (`raven`, `oriole`):** Power off or reboot the phone while holding **Volume Down** until the bootloader screen appears, then connect via USB-C.
+   - **Google Pixel (`raven`, `rango`, `oriole`):** Power off or reboot the phone while holding **Volume Down** until the bootloader screen appears, then connect via USB-C.
    - **Sony Xperia 1 IV (`pdx223` / `XQ-CT72`, `XQ-CT54`, `XQ-CT62`):** Power off completely, then hold **Volume Up** while plugging in the USB-C cable until the notification LED turns solid **blue** (Sony fastboot mode).
 
    <Aside type="note" title="Windows USB driver">
@@ -29,11 +29,11 @@ The browser installer at [**headless-phone.funnyhat.club**](https://headless-pho
 
 2. **Open [headless-phone.funnyhat.club](https://headless-phone.funnyhat.club/) and select your device & image source**
 
-   Pick your device — e.g., **Google Pixel 6 Pro (`raven`)**, **Sony Xperia 1 IV (`pdx223`)**, or **Google Pixel 6 (`oriole`)**. Device profiles in `web/` are auto-synced from `devices/*/device.env` so partition sizes, `FASTBOOT_PRODUCTS` aliases, `HAS_INIT_BOOT`, `BOOTCTRL_BACKEND`, and `BOOTCTRL_ALLOW_BOOTLOADERS` always match the repository.
+   Pick your device — e.g., **Google Pixel 6 Pro (`raven`)** or **Sony Xperia 1 IV (`pdx223`)** (enable **Show experimental devices** under **Image options** to select **Google Pixel 10 Pro Fold (`rango`)** or **Google Pixel 6 (`oriole`)**). Device profiles in `web/` are auto-synced from `devices/*/device.env` so partition sizes, `FASTBOOT_PRODUCTS` aliases, `HAS_INIT_BOOT`, `HAS_VENDOR_KERNEL_BOOT`, `BOOTCTRL_BACKEND`, and `BOOTCTRL_ALLOW_BOOTLOADERS` always match the repository.
 
    Choose either:
    - **GitHub Release** (streamed through the same-origin Cloudflare Pages Functions proxy `/api/releases/*`), or
-   - **Local archives** (`headless-phone-boot-<device>.tar.zst` and `userdata-<device>.simg.zst` / `.simg` / `.ext4` from a local build).
+   - **Local archives** (`headless-phone-boot-<device>.tar.zst` or individual partition images — 3 partitions on GS101 `raven`/`oriole`, 5 partitions including `init_boot.img` and `vendor_kernel_boot.img` on Tensor G5 `rango` — plus `userdata-<device>.simg.zst` / `.simg` / `.ext4` from a local build).
 
 3. **Configure first-boot settings (optional)**
 
@@ -45,14 +45,14 @@ The browser installer at [**headless-phone.funnyhat.club**](https://headless-pho
      - `balanced`: **60%–80%**
      - `extended`: **75%–90%**
      - `custom`: any integer pair with `20 <= start < stop <= 100`
-   - **Optional Frigate NVR Bootstrap *(Pixel GS101)*:** Pre-configure internal camera selection (`wide`, `ultrawide`, `telephoto`, `rear`, `front` — up to 2 concurrent streams) or external-RTSP-only mode, resolution, FPS, bitrate, and Edge TPU power state (`0..7`). Installs a non-blocking `headless-frigate-bootstrap.timer` (`OnBootSec=10s`; becoming `frigate-bootstrap.timer` once the descriptive CLI rename deploys) pinned to a release tag/SHA and verified archive SHA-256.
+   - **Optional Frigate NVR Bootstrap *(Pixel GS101 only)*:** Pre-configure internal camera selection (`wide`, `ultrawide`, `telephoto`, `rear`, `front` — up to 2 concurrent streams) or external-RTSP-only mode, resolution, FPS, bitrate, and Edge TPU power state (`0..7`). Installs a non-blocking `headless-frigate-bootstrap.timer` (`OnBootSec=10s`; becoming `frigate-bootstrap.timer` once the descriptive CLI rename deploys) pinned to a release tag/SHA and verified archive SHA-256. *(Gated on non-GS101 devices such as `rango` and `pdx223`.)*
 
 4. **Connect & run preflight checks**
 
    Click **Connect device** and select your phone in the browser USB picker. The installer queries bootloader variables without mutating anything:
    - Verifies `product` matches the selected device (including **fastboot product alias matching** via `FASTBOOT_PRODUCTS` — for example, Sony Xperia 1 IV regional models report `XQ-CT72`, `XQ-CT54`, `XQ-CT62`, or `pdx223`, all of which match the `pdx223` profile while rejecting unrelated hardware), `unlocked == yes`, `is-userspace != yes` (bootloader fastboot, not `fastbootd`), and `slot-count == 2`.
-   - On Pixel profiles (`raven`, `oriole`), defaults to the **currently active slot** whose `version-bootloader` was just verified in fastboot (so installs don't jump onto an unverified inactive slot). On Sony Xperia 1 IV (`pdx223`), always defaults to **Slot `a`** (even when Slot `b` is active) to keep your stock Android fallback on Slot `b` untouched unless you explicitly select Slot `b` and confirm.
-   - Checks active `version-bootloader` against `BOOTCTRL_ALLOW_BOOTLOADERS` and warns if the bootloader is untested or the device profile keeps automatic boot-success marking disabled (`BOOTCTRL_BACKEND="none"`, as on `oriole` and `pdx223`).
+   - On Pixel profiles (`raven`, `rango`, `oriole`), defaults to the **currently active slot** whose `version-bootloader` was just verified in fastboot (so installs don't jump onto an unverified inactive slot). On Sony Xperia 1 IV (`pdx223`), always defaults to **Slot `a`** (even when Slot `b` is active) to keep your stock Android fallback on Slot `b` untouched unless you explicitly select Slot `b` and confirm.
+   - Checks active `version-bootloader` against `BOOTCTRL_ALLOW_BOOTLOADERS` and warns if the bootloader is untested or the device profile keeps automatic boot-success marking disabled (`BOOTCTRL_BACKEND="none"`, as on `rango`, `oriole`, and `pdx223`).
    - Predicts your fallback mDNS hostname locally (`<codename>-<last-6-of-serial>.local`) — the serial never leaves your browser.
 
    <Aside type="caution" title="Back up Android data before a full install (shared userdata)">
@@ -76,7 +76,7 @@ The browser installer at [**headless-phone.funnyhat.club**](https://headless-pho
 
 The WebUSB client enforces a strict partition and command allowlist in `web/src/fastboot/guardrails.ts`:
 
-- **Allowlisted flash targets only:** `vbmeta_{a,b}`, `boot_{a,b}`, `init_boot_{a,b}`, `vendor_boot_{a,b}`, `dtbo_{a,b}`, and `userdata`.
+- **Allowlisted flash targets only:** `vbmeta_{a,b}`, `boot_{a,b}`, `init_boot_{a,b}`, `vendor_boot_{a,b}`, `vendor_kernel_boot_{a,b}`, `dtbo_{a,b}`, and `userdata`.
 - **Hard-refused critical partitions:** `super`, `metadata`, `misc`, `devinfo`, `bootloader*`, `radio*`, `modem*`, `persist`, `efs*`, `pvmfw*`, `abl*`, `bl1/2/31`, `gsa`, `tzsw`, unslotted `vbmeta`, `vbmeta_system*`, and `vbmeta_vendor*`.
 - **Hard-refused commands:** `erase`, `format`, `oem`, `flashing`, and `boot`. Only `getvar`, `download`, `flash`, `set_active`, `reboot`, and `reboot-bootloader` are permitted.
 - **Fail-closed transport handling:** Any mid-transfer USB timeout or error places the session in a terminal `uncertain` state and closes the USB handle, requiring a reconnect and fresh preflight before retrying.

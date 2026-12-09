@@ -1,5 +1,6 @@
 // Standalone C++23 unit tests for packages/btop/src/btop_pixel.hpp.
-// Exercises ODPM power rails, Mali-G78 GPU, Tensor Edge TPU, cluster thermals,
+// Exercises ODPM power rails (GS101 & Tensor G5 cpm:ODPM), Mali-G78 & PowerVR DXT
+// GPUs, Tensor Edge TPU (Abrolhos / Buenos), cluster thermals (incl. BIG_MID),
 // SoC detection, and USB-PD status against synthetic temporary sysfs/proc trees.
 
 #include "../packages/btop/src/btop_pixel.hpp"
@@ -322,6 +323,332 @@ void test_edgetpu_reader() {
 	// When suspended with zero delta, clock reports 0 MHz
 	write_file(tpu / "power/runtime_status", "suspended\n");
 	CHECK(reader.read_clock_mhz(0) == 0);
+
+	// Tensor G5 (rango / lga): /sys/class/edgetpu/edgetpu-soc -> .buenos + TPU thermal + device_utilization fallback
+	TempDir tmp_g5_class("tpu_g5_class");
+	const fs::path g5c_sys = tmp_g5_class.path / "sys";
+	const fs::path buenos_c = g5c_sys / "devices/platform/3f000000.buenos";
+	write_file(buenos_c / "device_utilization", "58\n");
+	write_file(buenos_c / "tpu_usage",
+		"uid: 300000 1200000\n"
+		"0: 500 9000\n");
+	write_file(buenos_c / "groups", "group 0\nmappings 4 8388608B\n");
+	write_file(buenos_c / "power/runtime_status", "active\n");
+	fs::create_directories(g5c_sys / "class/edgetpu/edgetpu-soc");
+	fs::create_directory_symlink(buenos_c, g5c_sys / "class/edgetpu/edgetpu-soc/device");
+	write_file(g5c_sys / "class/thermal/thermal_zone5/type", "TPU\n");
+	write_file(g5c_sys / "class/thermal/thermal_zone5/temp", "67000\n");
+	write_file(g5c_sys / "class/thermal/thermal_zone5/trip_point_0_type", "critical\n");
+	write_file(g5c_sys / "class/thermal/thermal_zone5/trip_point_0_temp", "110000\n");
+
+	Pixel::EdgeTpuReader buenos_class_reader;
+	CHECK(buenos_class_reader.init(g5c_sys));
+	CHECK(buenos_class_reader.available());
+	CHECK(buenos_class_reader.name() == "Tensor Edge TPU");
+	CHECK(buenos_class_reader.read_util_percent() == 58);
+	CHECK(buenos_class_reader.read_mem_used_bytes() == 8388608);
+	CHECK(buenos_class_reader.read_clock_mhz(58) == 1200);
+	CHECK(buenos_class_reader.read_temp_c().value_or(-1) == 67);
+	CHECK(buenos_class_reader.temp_max_c() == 110);
+
+	// Tensor G5 (rango / lga): .buenos platform fallback (no /sys/class/edgetpu) + absent Mali (PowerVR)
+	TempDir tmp_g5("tpu_g5_buenos");
+	const fs::path g5_sys = tmp_g5.path / "sys";
+	const fs::path buenos = g5_sys / "devices/platform/3f000000.buenos";
+	write_file(buenos / "tpu_utilization", "42\n");
+	write_file(buenos / "tpu_usage",
+		"uid: 300000 1200000\n"
+		"0: 100 5000\n");
+	write_file(buenos / "groups", "group 0\nmappings 3 4194304B\n");
+	write_file(buenos / "power/runtime_status", "active\n");
+	// PowerVR platform node must NOT match MaliReader (absent Mali hides gracefully on Tensor G5)
+	write_file(g5_sys / "devices/platform/3a000000.pvrsrvkm/cur_freq", "1100000\n");
+
+	Pixel::EdgeTpuReader buenos_reader;
+	CHECK(buenos_reader.init(g5_sys));
+	CHECK(buenos_reader.available());
+	CHECK(buenos_reader.name() == "Tensor Edge TPU");
+	CHECK(buenos_reader.read_util_percent() == 42);
+	CHECK(buenos_reader.read_mem_used_bytes() == 4194304);
+	CHECK(buenos_reader.read_clock_mhz(42) == 1200);
+
+	Pixel::MaliReader g5_mali;
+	CHECK(not g5_mali.init(g5_sys));
+	CHECK(not g5_mali.available());
+}
+
+void test_powervr_reader() {
+	// Static power-state & /proc/meminfo parser checks
+	CHECK(Pixel::PowerVrReader::is_active_power_state("ON"));
+	CHECK(Pixel::PowerVrReader::is_active_power_state("active"));
+	CHECK(Pixel::PowerVrReader::is_active_power_state("POWER_ON"));
+	CHECK(Pixel::PowerVrReader::is_active_power_state("1"));
+	CHECK(not Pixel::PowerVrReader::is_active_power_state("OFF"));
+	CHECK(not Pixel::PowerVrReader::is_active_power_state("IDLE"));
+	CHECK(not Pixel::PowerVrReader::is_active_power_state("SLEEP"));
+	CHECK(not Pixel::PowerVrReader::is_active_power_state("RETENTION"));
+	CHECK(not Pixel::PowerVrReader::is_active_power_state("POWER_OFF"));
+	CHECK(not Pixel::PowerVrReader::is_active_power_state("0"));
+
+	{
+		auto s1 = Pixel::PowerVrReader::parse_power_state_times("1000 500\n", "OFF ON\n");
+		CHECK(s1.has_value());
+		CHECK(s1->active_ms == 500);
+		CHECK(s1->total_ms == 1500);
+
+		auto s2 = Pixel::PowerVrReader::parse_power_state_times("OFF: 9000\nON: 1000\n");
+		CHECK(s2.has_value());
+		CHECK(s2->active_ms == 1000);
+		CHECK(s2->total_ms == 10000);
+
+		auto s3 = Pixel::PowerVrReader::parse_power_state_times("5000 3000 2000\n", "0: OFF\n1: SLEEP\n2: ON\n");
+		CHECK(s3.has_value());
+		CHECK(s3->active_ms == 2000);
+		CHECK(s3->total_ms == 10000);
+
+		auto mi = Pixel::PowerVrReader::parse_meminfo_gpu_bytes(
+			"MemTotal:       15648212 kB\n"
+			"GpuOther:            999 kB\n"
+			"Gpu:              131072 kB\n");
+		CHECK(mi.has_value());
+		CHECK(*mi == 131072LL * 1024LL);
+		CHECK(not Pixel::PowerVrReader::parse_meminfo_gpu_bytes("MemTotal: 15648212 kB\n").has_value());
+	}
+
+	// 1. Full Tensor G5 (rango / lga) PowerVR DXT GPU tree
+	{
+		TempDir tmp("pvr_g5");
+		const fs::path sys = tmp.path / "sys";
+		const fs::path proc = tmp.path / "proc";
+
+		std::string compat_lga("google,rango\0google,lga\0", 24);
+		write_file(proc / "device-tree/compatible", compat_lga);
+		write_file(proc / "meminfo", "MemTotal: 16000000 kB\nGpu: 65536 kB\n");
+
+		const fs::path gpu_plat = sys / "devices/platform/34800000.gpu0";
+		std::string gpu_compat("google,lga-gpu\0img,gpu\0", 23);
+		write_file(gpu_plat / "of_node/compatible", gpu_compat);
+		write_file(gpu_plat / "power_state/states", "OFF ON\n");
+		write_file(gpu_plat / "power_state/time_in_state_ms", "1000 500\n");
+		write_file(gpu_plat / "power_state/current", "OFF\n");
+		write_file(gpu_plat / "gpu_mem/total_page_count", "16384\n"); // 16384 * 4096 = 64 MiB
+
+		const fs::path gpu_df = sys / "class/devfreq/34800000.gpu0";
+		write_file(gpu_df / "cur_freq", "850000000\n");  // Hz -> 850 MHz
+		write_file(gpu_df / "min_freq", "396000000\n");  // Hz -> 396 MHz
+		write_file(gpu_df / "max_freq", "1100000000\n"); // Hz -> 1100 MHz
+
+		// Memory devfreq: gmc_freq must be preferred over memss_freq (both Hz -> MHz)
+		write_file(sys / "class/devfreq/gmc_freq/cur_freq", "3172000000\n");
+		write_file(sys / "class/devfreq/memss_freq/cur_freq", "1500000000\n");
+
+		// Thermal zone: Tensor G5 uses uppercase "GPU" (not "G3D")
+		const fs::path tz_gpu = sys / "class/thermal/thermal_zone4";
+		write_file(tz_gpu / "type", "GPU\n");
+		write_file(tz_gpu / "temp", "68000\n");
+		write_file(tz_gpu / "trip_point_0_type", "critical\n");
+		write_file(tz_gpu / "trip_point_0_temp", "105000\n");
+
+		Pixel::PowerVrReader pvr;
+		CHECK(pvr.init(sys, proc));
+		CHECK(pvr.available());
+		CHECK(pvr.name() == "PowerVR DXT GPU");
+		CHECK(pvr.has_freq());
+		CHECK(pvr.has_min_max_freq());
+		CHECK(pvr.has_util());
+		CHECK(pvr.has_mem());
+		CHECK(pvr.has_mem_freq());
+		CHECK(pvr.has_temp());
+		CHECK(pvr.read_clock_mhz() == 850);
+		CHECK(pvr.read_min_clock_mhz() == 396);
+		CHECK(pvr.read_max_clock_mhz() == 1100);
+		CHECK(pvr.read_mem_used_bytes() == 16384LL * 4096LL);
+		CHECK(pvr.read_mem_clock_mhz() == 3172);
+		CHECK(pvr.read_temp_c().value_or(-1) == 68);
+		CHECK(pvr.temp_max_c() == 105);
+
+		// Initial read with zero delta and current=OFF -> 0%
+		CHECK(pvr.read_util_percent() == 0);
+
+		// Delta: OFF +600 ms, ON +400 ms -> 40%
+		write_file(gpu_plat / "power_state/time_in_state_ms", "1600 900\n");
+		write_file(gpu_plat / "power_state/current", "ON\n");
+		CHECK(pvr.read_util_percent() == 40);
+
+		// Zero-dt read while ON preserves last delta (40%), while OFF reports 0%
+		CHECK(pvr.read_util_percent() == 40);
+		write_file(gpu_plat / "power_state/current", "OFF\n");
+		CHECK(pvr.read_util_percent() == 0);
+
+		// Counter reset re-baselines cleanly without underflow, then recovers
+		write_file(gpu_plat / "power_state/time_in_state_ms", "200 100\n");
+		CHECK(pvr.read_util_percent() == 0);
+		write_file(gpu_plat / "power_state/time_in_state_ms", "700 600\n");
+		write_file(gpu_plat / "power_state/current", "ON\n");
+		CHECK(pvr.read_util_percent() == 50);
+
+		// MaliReader must NOT bind to Tensor G5 PowerVR GPU
+		Pixel::MaliReader mali;
+		CHECK(not mali.init(sys));
+	}
+
+	// 2. Fallbacks: /proc/meminfo Gpu:, memss_freq, current-only utilization, direct utilization, 10 MHz Hz boundary
+	{
+		TempDir tmp("pvr_fallbacks");
+		const fs::path sys = tmp.path / "sys";
+		const fs::path proc = tmp.path / "proc";
+
+		write_file(proc / "meminfo", "MemTotal: 16000000 kB\nGpu: 262144 kB\n");
+		const fs::path gpu_plat = sys / "devices/platform/34800000.gpu0";
+		write_file(gpu_plat / "power_state/current", "ON\n");
+		write_file(sys / "class/devfreq/34800000.gpu0/cur_freq", "10000000\n"); // 10 MHz in Hz
+		write_file(sys / "class/devfreq/memss_freq/cur_freq", "1500000000\n");  // fallback when gmc_freq absent
+
+		Pixel::PowerVrReader pvr;
+		CHECK(pvr.init(sys, proc));
+		CHECK(pvr.available());
+		CHECK(pvr.read_clock_mhz() == 10);
+		CHECK(pvr.read_mem_used_bytes() == 262144LL * 1024LL);
+		CHECK(pvr.read_mem_clock_mhz() == 1500);
+		CHECK(pvr.read_util_percent() == 100);
+		write_file(gpu_plat / "power_state/current", "OFF\n");
+		CHECK(pvr.read_util_percent() == 0);
+
+		// Direct utilization attribute takes precedence when present
+		write_file(gpu_plat / "utilization", "73\n");
+		Pixel::PowerVrReader pvr_direct;
+		CHECK(pvr_direct.init(sys, proc));
+		CHECK(pvr_direct.read_util_percent() == 73);
+	}
+
+	// 3. Negative / isolation checks: unloaded pvrsrvkm, GS101 Mali, Qualcomm Adreno (Xperia 1 IV)
+	{
+		// Unloaded pvrsrvkm: static DT node + thermal zone only -> must NOT claim available
+		TempDir tmp_unloaded("pvr_unloaded");
+		const fs::path u_sys = tmp_unloaded.path / "sys";
+		std::string gpu_compat("google,lga-gpu\0img,gpu\0", 23);
+		write_file(u_sys / "devices/platform/34800000.gpu0/of_node/compatible", gpu_compat);
+		write_file(u_sys / "class/thermal/thermal_zone0/type", "GPU\n");
+		write_file(u_sys / "class/thermal/thermal_zone0/temp", "45000\n");
+		Pixel::PowerVrReader unloaded;
+		CHECK(not unloaded.init(u_sys, tmp_unloaded.path / "proc"));
+
+		// Qualcomm Adreno (Xperia 1 IV / pdx223 SM8450): must NOT match PowerVrReader
+		TempDir tmp_qcom("pvr_reject_qcom");
+		const fs::path q_sys = tmp_qcom.path / "sys";
+		std::string adreno_compat("qcom,adreno-730.0\0qcom,adreno\0", 30);
+		write_file(q_sys / "devices/platform/3d00000.gpu/of_node/compatible", adreno_compat);
+		write_file(q_sys / "devices/platform/3d00000.gpu/uevent", "DRIVER=msm\n");
+		write_file(q_sys / "class/devfreq/3d00000.gpu/cur_freq", "818000000\n");
+		write_file(q_sys / "class/devfreq/3d00000.gpu/uevent", "DRIVER=kgsl-3d\n");
+		Pixel::PowerVrReader qcom_pvr;
+		CHECK(not qcom_pvr.init(q_sys, tmp_qcom.path / "proc"));
+
+		// GS101 Mali: must NOT match PowerVrReader
+		TempDir tmp_mali("pvr_reject_mali");
+		const fs::path m_sys = tmp_mali.path / "sys";
+		write_file(m_sys / "devices/platform/1c500000.mali/cur_freq", "762000\n");
+		write_file(m_sys / "devices/platform/1c500000.mali/utilization", "20\n");
+		Pixel::PowerVrReader mali_pvr;
+		CHECK(not mali_pvr.init(m_sys, tmp_mali.path / "proc"));
+	}
+}
+
+void test_odpm_tensor_g5_cpm() {
+	// Verify classify_rail() for both subsystem-labeled and rail-name-only Tensor G5 rails
+	using Domain = Pixel::OdpmReader::Domain;
+	CHECK(Pixel::OdpmReader::classify_rail("S2S_VDD_GPU", "GPU") == Domain::Gpu);
+	CHECK(Pixel::OdpmReader::classify_rail("S2S_VDD_GPU", "") == Domain::Gpu);
+	CHECK(Pixel::OdpmReader::classify_rail("S7M_VDD_TPU", "TPU") == Domain::Tpu);
+	CHECK(Pixel::OdpmReader::classify_rail("S7M_VDD_TPU", "") == Domain::Tpu);
+	CHECK(Pixel::OdpmReader::classify_rail("S4S_VDD2H_MEM", "DDR") == Domain::Ddr);
+	CHECK(Pixel::OdpmReader::classify_rail("S4S_VDD2H_MEM", "") == Domain::Ddr);
+	CHECK(Pixel::OdpmReader::classify_rail("S2M_VDD_CPUCL2", "CPU(BIG)") == Domain::Cpu);
+	CHECK(Pixel::OdpmReader::classify_rail("S3M_VDD_CPUCL1", "CPU(MID)") == Domain::Cpu);
+	CHECK(Pixel::OdpmReader::classify_rail("S4M_VDD_CPUCL0", "CPU(LITTLE)") == Domain::Cpu);
+	CHECK(Pixel::OdpmReader::classify_rail("S1M_VDD_CPU_BIG", "") == Domain::Cpu);
+	CHECK(Pixel::OdpmReader::classify_rail("VSYS_PWR_WLAN_BT", "WLAN_BT") == Domain::Other);
+	CHECK(Pixel::OdpmReader::classify_rail("VSYS_PWR_DISP_IN", "Display_Inner") == Domain::Other);
+	CHECK(Pixel::OdpmReader::classify_rail("VSYS_PWR_DISP_OUT", "Display_Outer") == Domain::Other);
+	CHECK(Pixel::OdpmReader::classify_rail("VSYS_PWR_UFS", "UFS") == Domain::Other);
+	CHECK(Pixel::OdpmReader::classify_rail("VSYS_PWR_MODEM", "Modem") == Domain::Other);
+	CHECK(Pixel::OdpmReader::classify_rail("VSYS_PWR_CAM", "Camera") == Domain::Other);
+	CHECK(Pixel::OdpmReader::classify_rail("S8M_VDD_AOC", "AOC") == Domain::Other);
+
+	// Live Pixel 10 Pro Fold (rango) single-device cpm:ODPM layout
+	TempDir tmp("odpm_g5_cpm");
+	const fs::path sys = tmp.path / "sys";
+	const fs::path d0 = sys / "bus/iio/devices/iio:device0";
+	write_file(d0 / "name", "cpm:ODPM\n");
+	write_file(d0 / "enabled_rails",
+		"CH0[S2M_VDD_CPUCL2]:CPU(BIG)\n"
+		"CH1[S3M_VDD_CPUCL1A]:CPU(MID)\n"
+		"CH2[S3M_VDD_CPUCL1B]:CPU(MID)\n"
+		"CH3[S4M_VDD_CPUCL0A]:CPU(LITTLE)\n"
+		"CH4[S4M_VDD_CPUCL0B]:CPU(LITTLE)\n"
+		"CH5[S7M_VDD_TPU]:TPU\n"
+		"CH6[S2S_VDD_GPU]:GPU\n"
+		"CH7[S4S_VDD2H_MEM]:DDR\n"
+		"CH8[VSYS_PWR_WLAN_BT]:WLAN_BT\n"
+		"CH9[VSYS_PWR_DISP_IN]:Display_Inner\n"
+		"CH10[VSYS_PWR_DISP_OUT]:Display_Outer\n"
+		"CH11[VSYS_PWR_UFS]:UFS\n"
+		"CH12[VSYS_PWR_MODEM]:Modem\n"
+		"CH13[VSYS_PWR_CAM]:Camera\n"
+		"CH14[S8M_VDD_AOC]:AOC\n");
+	write_file(d0 / "energy_value",
+		"t=10000\n"
+		"CH0(T=10000)[S2M_VDD_CPUCL2], 100000\n"
+		"CH1(T=10000)[S3M_VDD_CPUCL1A], 100000\n"
+		"CH2(T=10000)[S3M_VDD_CPUCL1B], 100000\n"
+		"CH3(T=10000)[S4M_VDD_CPUCL0A], 100000\n"
+		"CH4(T=10000)[S4M_VDD_CPUCL0B], 100000\n"
+		"CH5(T=10000)[S7M_VDD_TPU], 100000\n"
+		"CH6(T=10000)[S2S_VDD_GPU], 100000\n"
+		"CH7(T=10000)[S4S_VDD2H_MEM], 100000\n"
+		"CH8(T=10000)[VSYS_PWR_WLAN_BT], 100000\n"
+		"CH9(T=10000)[VSYS_PWR_DISP_IN], 100000\n"
+		"CH10(T=10000)[VSYS_PWR_DISP_OUT], 100000\n"
+		"CH11(T=10000)[VSYS_PWR_UFS], 100000\n"
+		"CH12(T=10000)[VSYS_PWR_MODEM], 100000\n"
+		"CH13(T=10000)[VSYS_PWR_CAM], 100000\n"
+		"CH14(T=10000)[S8M_VDD_AOC], 100000\n");
+
+	Pixel::OdpmReader odpm;
+	CHECK(odpm.init(sys));
+	CHECK(odpm.available());
+	CHECK(odpm.has_cpu());
+	CHECK(odpm.has_gpu());
+	CHECK(odpm.has_tpu());
+	CHECK(odpm.has_ddr());
+	CHECK(odpm.rail_count() == 15);
+
+	// Advance +1000 ms
+	write_file(d0 / "energy_value",
+		"t=11000\n"
+		"CH0(T=11000)[S2M_VDD_CPUCL2], 700000\n"     // 600 mW
+		"CH1(T=11000)[S3M_VDD_CPUCL1A], 350000\n"    // 250 mW
+		"CH2(T=11000)[S3M_VDD_CPUCL1B], 300000\n"    // 200 mW
+		"CH3(T=11000)[S4M_VDD_CPUCL0A], 200000\n"    // 100 mW
+		"CH4(T=11000)[S4M_VDD_CPUCL0B], 150000\n"    //  50 mW -> CPU = 1200 mW
+		"CH5(T=11000)[S7M_VDD_TPU], 320000\n"        // 220 mW -> TPU = 220 mW
+		"CH6(T=11000)[S2S_VDD_GPU], 1000000\n"       // 900 mW -> GPU = 900 mW
+		"CH7(T=11000)[S4S_VDD2H_MEM], 450000\n"      // 350 mW -> DDR = 350 mW
+		"CH8(T=11000)[VSYS_PWR_WLAN_BT], 140000\n"   //  40 mW
+		"CH9(T=11000)[VSYS_PWR_DISP_IN], 100000\n"   //   0 mW
+		"CH10(T=11000)[VSYS_PWR_DISP_OUT], 100000\n" //   0 mW
+		"CH11(T=11000)[VSYS_PWR_UFS], 125000\n"      //  25 mW
+		"CH12(T=11000)[VSYS_PWR_MODEM], 115000\n"    //  15 mW
+		"CH13(T=11000)[VSYS_PWR_CAM], 100000\n"      //   0 mW
+		"CH14(T=11000)[S8M_VDD_AOC], 150000\n");     //  50 mW -> Other = 130 mW -> Total = 2800 mW
+
+	CHECK(odpm.sample(/*force=*/true));
+	CHECK(odpm.has_valid_total());
+	CHECK_NEAR(odpm.cpu_mw(), 1200.0, 0.01);
+	CHECK_NEAR(odpm.gpu_mw(), 900.0, 0.01);
+	CHECK_NEAR(odpm.tpu_mw(), 220.0, 0.01);
+	CHECK_NEAR(odpm.ddr_mw(), 350.0, 0.01);
+	CHECK_NEAR(odpm.total_mw(), 2800.0, 0.01);
 }
 
 void test_thermal_and_clusters() {
@@ -354,6 +681,65 @@ void test_thermal_and_clusters() {
 	CHECK(cmap.core_to_cluster[5] == 1);
 	CHECK(cmap.core_to_cluster[6] == 2);
 	CHECK(cmap.core_to_cluster[7] == 2);
+
+	// Tensor G5 (lga-thermal.dtsi): 4 thermal zones (LITTLE, MID, BIG_MID, BIG) with 4 policies
+	{
+		TempDir tmp_g5_4p("clusters_g5_4p");
+		const fs::path g5_sys = tmp_g5_4p.path / "sys";
+		write_file(g5_sys / "devices/system/cpu/cpufreq/policy0/related_cpus", "0 1\n");
+		write_file(g5_sys / "devices/system/cpu/cpufreq/policy0/cpuinfo_max_freq", "1950000\n");
+		write_file(g5_sys / "devices/system/cpu/cpufreq/policy2/related_cpus", "2 3 4\n");
+		write_file(g5_sys / "devices/system/cpu/cpufreq/policy2/cpuinfo_max_freq", "2850000\n");
+		write_file(g5_sys / "devices/system/cpu/cpufreq/policy5/related_cpus", "5 6\n");
+		write_file(g5_sys / "devices/system/cpu/cpufreq/policy5/cpuinfo_max_freq", "3050000\n");
+		write_file(g5_sys / "devices/system/cpu/cpufreq/policy7/related_cpus", "7\n");
+		write_file(g5_sys / "devices/system/cpu/cpufreq/policy7/cpuinfo_max_freq", "3780000\n");
+
+		auto g5_map = Pixel::map_cpu_cluster_thermals(
+			g5_sys, "thermal3/LITTLE", "thermal2/MID", "thermal0/BIG", "thermal1/BIG_MID");
+		CHECK(g5_map.cluster_sensor_keys.size() == 4);
+		CHECK(g5_map.cluster_sensor_keys[0] == "thermal3/LITTLE");
+		CHECK(g5_map.cluster_sensor_keys[1] == "thermal2/MID");
+		CHECK(g5_map.cluster_sensor_keys[2] == "thermal1/BIG_MID");
+		CHECK(g5_map.cluster_sensor_keys[3] == "thermal0/BIG");
+		CHECK(g5_map.core_to_cluster.size() == 8);
+		CHECK(g5_map.core_to_cluster[0] == 0);
+		CHECK(g5_map.core_to_cluster[1] == 0);
+		CHECK(g5_map.core_to_cluster[2] == 1);
+		CHECK(g5_map.core_to_cluster[4] == 1);
+		CHECK(g5_map.core_to_cluster[5] == 2);
+		CHECK(g5_map.core_to_cluster[6] == 2);
+		CHECK(g5_map.core_to_cluster[7] == 3);
+	}
+
+	// Tensor G5: 3 cpufreq policies (2x A520 + 5x A725 + 1x X4) with 4 zones (LITTLE/MID/BIG_MID/BIG)
+	{
+		TempDir tmp_g5_3p("clusters_g5_3p");
+		const fs::path g5_sys = tmp_g5_3p.path / "sys";
+		write_file(g5_sys / "devices/system/cpu/cpufreq/policy0/related_cpus", "0 1\n");
+		write_file(g5_sys / "devices/system/cpu/cpufreq/policy0/cpuinfo_max_freq", "1950000\n");
+		write_file(g5_sys / "devices/system/cpu/cpufreq/policy2/related_cpus", "2 3 4 5 6\n");
+		write_file(g5_sys / "devices/system/cpu/cpufreq/policy2/cpuinfo_max_freq", "3050000\n");
+		write_file(g5_sys / "devices/system/cpu/cpufreq/policy7/related_cpus", "7\n");
+		write_file(g5_sys / "devices/system/cpu/cpufreq/policy7/cpuinfo_max_freq", "3780000\n");
+
+		auto g5_map = Pixel::map_cpu_cluster_thermals(
+			g5_sys, "thermal3/LITTLE", "thermal2/MID", "thermal0/BIG", "thermal1/BIG_MID");
+		CHECK(g5_map.cluster_sensor_keys.size() == 4);
+		CHECK(g5_map.cluster_sensor_keys[2] == "thermal1/BIG_MID");
+		CHECK(g5_map.core_to_cluster[0] == 0);
+		CHECK(g5_map.core_to_cluster[2] == 1);
+		CHECK(g5_map.core_to_cluster[6] == 1);
+		CHECK(g5_map.core_to_cluster[7] == 3);
+
+		// When only BIG_MID is present as middle thermal zone (MID empty)
+		auto bm_only = Pixel::map_cpu_cluster_thermals(
+			g5_sys, "thermal3/LITTLE", "", "thermal0/BIG", "thermal1/BIG_MID");
+		CHECK(bm_only.cluster_sensor_keys.size() == 3);
+		CHECK(bm_only.cluster_sensor_keys[1] == "thermal1/BIG_MID");
+		CHECK(bm_only.core_to_cluster[2] == 1);
+		CHECK(bm_only.core_to_cluster[7] == 2);
+	}
 }
 
 void test_soc_name_and_usb_pd() {
@@ -371,6 +757,21 @@ void test_soc_name_and_usb_pd() {
 	write_file(proc / "device-tree/compatible", compat_zuma);
 	CHECK(Pixel::is_tensor_soc(proc));
 	CHECK(Pixel::detect_soc_name(proc) == "Google Tensor G3");
+
+	std::string compat_laguna("google,laguna\0", 14);
+	write_file(proc / "device-tree/compatible", compat_laguna);
+	CHECK(Pixel::is_tensor_soc(proc));
+	CHECK(Pixel::detect_soc_name(proc) == "Google Tensor G5");
+
+	std::string compat_lga("google,lga-rango\0google,lga\0", 28);
+	write_file(proc / "device-tree/compatible", compat_lga);
+	CHECK(Pixel::is_tensor_soc(proc));
+	CHECK(Pixel::detect_soc_name(proc) == "Google Tensor G5");
+
+	std::string compat_rango("google,rango\0", 13);
+	write_file(proc / "device-tree/compatible", compat_rango);
+	CHECK(Pixel::is_tensor_soc(proc));
+	CHECK(Pixel::detect_soc_name(proc) == "Google Tensor G5");
 
 	std::string compat_other("raspberrypi,5-model-b\0", 22);
 	write_file(proc / "device-tree/compatible", compat_other);
@@ -585,7 +986,9 @@ void test_odpm_startup_unreadable_and_per_rail_staleness() {
 
 int main() {
 	test_odpm_reader();
+	test_odpm_tensor_g5_cpm();
 	test_mali_reader();
+	test_powervr_reader();
 	test_edgetpu_reader();
 	test_thermal_and_clusters();
 	test_soc_name_and_usb_pd();

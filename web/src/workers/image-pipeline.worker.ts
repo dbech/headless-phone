@@ -6,10 +6,10 @@
  * bounded-slice resparse streaming for WebUSB fastboot.
  */
 
+import { buildBootBundleWantedFiles, finalizeBootBundle } from "../archive/boot-bundle";
 import { StreamingTarExtractor } from "../archive/tar";
 import { expectedFrigateCliLayoutForRef } from "../config/schema";
-import { assertSha256Match, parseSha256Sums, sha256Hex, StreamingSha256 } from "../crypto/sha256";
-import { assertBootBundleDeviceMatch } from "../fastboot/guardrails";
+import { assertSha256Match, StreamingSha256 } from "../crypto/sha256";
 import {
   BLOCK_SIZE,
   OpfsSyncBackingStore,
@@ -160,15 +160,7 @@ async function handlePrepareBootBundle(
   const zstd = await getZstd();
   zstd.reset();
 
-  const wanted = new Map<string, number>([
-    ["boot.img", req.partitionLimits.boot],
-    ["SHA256SUMS.txt", 256 * 1024],
-    ["build-info.txt", 256 * 1024],
-    ["boot-manifest.json", 256 * 1024],
-  ]);
-  if (req.requireVendorBoot) wanted.set("vendor_boot.img", req.partitionLimits.vendor_boot);
-  if (req.requireDtbo) wanted.set("dtbo.img", req.partitionLimits.dtbo);
-  if (req.requireInitBoot) wanted.set("init_boot.img", req.partitionLimits.init_boot);
+  const wanted = buildBootBundleWantedFiles(req.partitionLimits);
   const tar = new StreamingTarExtractor({ wantedFiles: wanted, maxEntries: 256 });
   const outerHasher = new StreamingSha256();
 
@@ -202,6 +194,7 @@ async function handlePrepareBootBundle(
 
   zstd.finish();
   const outerSha256 = outerHasher.digestHex();
+  let outerVerified = false;
   if (req.source.expectedSha256) {
     postProgress({
       requestId: req.id,
@@ -211,77 +204,20 @@ async function handlePrepareBootBundle(
       detail: "Checking outer boot bundle SHA-256",
     });
     assertSha256Match("boot bundle archive", outerSha256, req.source.expectedSha256);
+    outerVerified = true;
   }
 
   const extracted = tar.finish();
-  const bootImg = extracted.get("boot.img");
-  const vendorBootImg = req.requireVendorBoot ? extracted.get("vendor_boot.img") : undefined;
-  const dtboImg = req.requireDtbo ? extracted.get("dtbo.img") : undefined;
-  const initBootImg = req.requireInitBoot ? extracted.get("init_boot.img") : undefined;
-
-  const missing: string[] = [];
-  if (!bootImg) missing.push("boot.img");
-  if (req.requireVendorBoot && !vendorBootImg) missing.push("vendor_boot.img");
-  if (req.requireDtbo && !dtboImg) missing.push("dtbo.img");
-  if (req.requireInitBoot && !initBootImg) missing.push("init_boot.img");
-  if (missing.length > 0) {
-    throw new Error(`Boot bundle is missing required image(s): ${missing.join(", ")}.`);
-  }
-
-  const innerSumsRaw = extracted.get("SHA256SUMS.txt");
-  const innerSha256: Record<string, string> = {};
-  let innerVerified = false;
-
-  const imagesToVerify: Array<[string, Uint8Array]> = [["boot.img", bootImg!]];
-  if (vendorBootImg) imagesToVerify.push(["vendor_boot.img", vendorBootImg]);
-  if (dtboImg) imagesToVerify.push(["dtbo.img", dtboImg]);
-  if (initBootImg) imagesToVerify.push(["init_boot.img", initBootImg]);
-
-  if (innerSumsRaw) {
-    const sumsMap = parseSha256Sums(new TextDecoder("utf-8").decode(innerSumsRaw));
-    for (const [name, data] of imagesToVerify) {
-      const actual = sha256Hex(data);
-      const expected = sumsMap.get(name);
-      if (!expected) {
-        throw new Error(`Inner SHA256SUMS.txt is missing an entry for ${name}`);
-      }
-      assertSha256Match(`boot bundle inner ${name}`, actual, expected);
-      innerSha256[name] = actual;
-    }
-    innerVerified = true;
-  } else {
-    for (const [name, data] of imagesToVerify) {
-      innerSha256[name] = sha256Hex(data);
-    }
-  }
-
-  const buildInfoRaw = extracted.get("build-info.txt");
-  const buildInfoText = buildInfoRaw ? new TextDecoder("utf-8").decode(buildInfoRaw) : undefined;
-  const bootManifestRaw = extracted.get("boot-manifest.json");
-  const bootManifestText = bootManifestRaw ? new TextDecoder("utf-8").decode(bootManifestRaw) : undefined;
-
-  if (req.expectedDevice) {
-    assertBootBundleDeviceMatch(req.expectedDevice, bootManifestText, buildInfoText, req.connectedProduct);
-  }
-
-  const transferables: Transferable[] = [bootImg!.buffer];
-  if (vendorBootImg) transferables.push(vendorBootImg.buffer);
-  if (dtboImg) transferables.push(dtboImg.buffer);
-  if (initBootImg) transferables.push(initBootImg.buffer);
-
-  return {
-    result: {
-      bootImg: bootImg!,
-      vendorBootImg,
-      dtboImg,
-      initBootImg,
-      buildInfoText,
-      outerSha256,
-      innerVerified,
-      innerSha256,
-    },
-    transferables,
-  };
+  return finalizeBootBundle(extracted, {
+    expectedDevice: req.expectedDevice,
+    connectedProduct: req.connectedProduct,
+    requireInitBoot: req.requireInitBoot,
+    requireVendorBoot: req.requireVendorBoot,
+    requireVendorKernelBoot: req.requireVendorKernelBoot,
+    requireDtbo: req.requireDtbo,
+    outerSha256,
+    outerVerified,
+  });
 }
 
 async function handlePrepareUserdata(

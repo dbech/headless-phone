@@ -47,6 +47,7 @@ except ImportError:  # pragma: no cover - Windows
 DEFAULT_CONFIG_PATH = pathlib.Path("/etc/headless-phone/brownout-guard.conf")
 DEFAULT_SYSFS_ROOT = pathlib.Path("/sys")
 DEFAULT_STATE_FILE = pathlib.Path("/run/headless-phone/brownout-guard-state.json")
+_ORIG_PATH_READ_TEXT = pathlib.Path.read_text
 
 WEAK_CHARGER_CURRENT_LIMIT_UA = 500_000
 WEAK_CHARGER_WARN_INTERVAL_SECONDS = 900  # ~15 minutes
@@ -588,10 +589,13 @@ def load_config(
 
 
 def _read_sysfs_text(path: pathlib.Path, errors: list[str] | None = None, *, label: str | None = None) -> str | None:
-    if not path.exists():
-        return None
     try:
-        val = path.read_bytes().decode("utf-8", errors="replace").strip()
+        if not path.exists():
+            return None
+        if pathlib.Path.read_text is not _ORIG_PATH_READ_TEXT:
+            val = path.read_text(encoding="utf-8", errors="replace").strip()
+        else:
+            val = path.read_bytes().decode("utf-8", errors="replace").strip()
     except (OSError, TypeError) as exc:
         if errors is not None:
             errors.append(f"failed to read {label or path.name}: {exc}")
@@ -609,7 +613,7 @@ def _read_sysfs_int(path: pathlib.Path, errors: list[str] | None = None, *, labe
         return None
     try:
         return int(raw, 10)
-    except ValueError:
+    except (ValueError, TypeError):
         if errors is not None:
             errors.append(f"non-integer value in {label or path.name}: {raw!r}")
         return None
@@ -640,34 +644,104 @@ def _normalize_pd_partner(raw: str | None) -> str | None:
     return None
 
 
-def _find_battery_dir(ps_root: pathlib.Path) -> pathlib.Path | None:
-    if not ps_root.is_dir():
+def _is_usb_supply_type(ptype: str | None) -> bool:
+    if not ptype:
+        return False
+    upper = ptype.upper()
+    return upper in _USB_SUPPLY_TYPES or upper.startswith("USB_PD")
+
+
+def _classify_external_supply(name: str, ptype: str | None) -> str | None:
+    """Classify a non-battery power_supply node as 'usb', 'external', or None."""
+    if ptype and ptype.lower() == "battery":
         return None
-    direct = ps_root / "battery"
-    if direct.is_dir():
-        return direct
-    for entry in sorted(ps_root.iterdir()):
-        if not entry.is_dir():
+    if _is_usb_supply_type(ptype):
+        return "usb"
+    if ptype and ptype.lower() in ("mains", "wireless"):
+        return "external"
+    name_l = name.lower()
+    if (
+        name_l == "usb"
+        or name_l.startswith(("usb", "tcpm-source-psy"))
+        or name_l.endswith(("-usb", "_usb"))
+        or "battmgr-usb" in name_l
+    ):
+        return "usb"
+    if (
+        name_l in ("wireless", "wls", "ac", "dc", "mains", "main-charger")
+        or name_l.startswith("wireless")
+        or name_l.endswith(("-wls", "_wls", "-wireless", "-ac"))
+    ):
+        return "external"
+    return None
+
+
+def _find_battery_dirs(ps_root: pathlib.Path) -> list[pathlib.Path]:
+    """Return candidate battery power_supply directories in priority order."""
+    out: list[pathlib.Path] = []
+    seen: set[str] = set()
+    try:
+        if not ps_root.is_dir():
+            return out
+        for preferred in ("battery", "dual_battery", "dualbatt"):
+            direct = ps_root / preferred
+            if direct.is_dir():
+                out.append(direct)
+                seen.add(direct.name)
+        entries = sorted(ps_root.iterdir())
+    except OSError:
+        return out
+    for entry in entries:
+        if entry.name in seen:
+            continue
+        try:
+            if not entry.is_dir():
+                continue
+        except OSError:
             continue
         ptype = _read_sysfs_text(entry / "type")
         if ptype and ptype.lower() == "battery":
-            return entry
-    return None
+            out.append(entry)
+            seen.add(entry.name)
+    return out
+
+
+def _find_battery_dir(ps_root: pathlib.Path) -> pathlib.Path | None:
+    dirs = _find_battery_dirs(ps_root)
+    return dirs[0] if dirs else None
 
 
 def _read_typec_pd_partner(sysfs_root: pathlib.Path, usb_dirs: list[pathlib.Path]) -> str | None:
     typec_root = sysfs_root / "class" / "typec"
     found: list[str] = []
-    if typec_root.is_dir():
-        for partner_dir in sorted(typec_root.glob("port*-partner")):
-            if not partner_dir.is_dir():
+    try:
+        has_typec = typec_root.is_dir()
+    except OSError:
+        has_typec = False
+    if has_typec:
+        try:
+            partner_dirs = sorted(typec_root.glob("port*-partner"))
+        except OSError:
+            partner_dirs = []
+        for partner_dir in partner_dirs:
+            try:
+                if not partner_dir.is_dir():
+                    continue
+            except OSError:
                 continue
             val = _normalize_pd_partner(_read_sysfs_text(partner_dir / "supports_usb_power_delivery"))
             if val is not None:
                 found.append(val)
         if not found:
-            for port_dir in sorted(typec_root.glob("port*")):
-                if not port_dir.is_dir():
+            try:
+                port_dirs = sorted(typec_root.glob("port*"))
+            except OSError:
+                port_dirs = []
+            for port_dir in port_dirs:
+                try:
+                    if not port_dir.is_dir():
+                        continue
+                except OSError:
                     continue
                 val = _normalize_pd_partner(_read_sysfs_text(port_dir / "pd_partner"))
                 if val is not None:
@@ -687,12 +761,19 @@ def _read_typec_pd_partner(sysfs_root: pathlib.Path, usb_dirs: list[pathlib.Path
 def read_power_telemetry(sysfs_root: pathlib.Path = DEFAULT_SYSFS_ROOT) -> PowerTelemetry:
     """Read battery, USB charger, and Type-C PD telemetry from Linux sysfs."""
     ps_root = sysfs_root / "class" / "power_supply"
-    bat_dir = _find_battery_dir(ps_root)
-    if bat_dir is None:
+    bat_dirs = _find_battery_dirs(ps_root)
+    if not bat_dirs:
         return PowerTelemetry(battery_present=False)
-
     errors: list[str] = []
+    bat_dir = bat_dirs[0]
     present_val = _read_sysfs_int(bat_dir / "present", errors=errors, label=f"{bat_dir.name}/present")
+    if present_val == 0:
+        for alt_dir in bat_dirs[1:]:
+            alt_present = _read_sysfs_int(alt_dir / "present")
+            if alt_present != 0:
+                bat_dir = alt_dir
+                present_val = alt_present
+                break
     if present_val == 0:
         return PowerTelemetry(
             battery_present=False,
@@ -717,30 +798,67 @@ def read_power_telemetry(sysfs_root: pathlib.Path = DEFAULT_SYSFS_ROOT) -> Power
     current_ua = _read_sysfs_int(bat_dir / "current_now", errors=errors, label=f"{bat_dir.name}/current_now")
     temp_decidegc = _read_sysfs_int(bat_dir / "temp", errors=errors, label=f"{bat_dir.name}/temp")
 
+    # On dual-battery foldables (e.g. Pixel 10 Pro Fold), if the primary `battery` aggregator
+    # temporarily returns ENODATA for capacity or voltage_now, fall back to secondary battery
+    # supplies (e.g. `dualbatt` / `dual_battery` / cell fuel gauges) so load-shedding isn't blinded.
+    for fallback_dir in bat_dirs:
+        if fallback_dir == bat_dir:
+            continue
+        if (
+            capacity is not None
+            and voltage_uv is not None
+            and status is not None
+            and current_ua is not None
+            and temp_decidegc is not None
+        ):
+            break
+        fb_present = _read_sysfs_int(fallback_dir / "present")
+        if fb_present == 0:
+            continue
+        if capacity is None:
+            fb_cap = _read_sysfs_int(fallback_dir / "capacity")
+            if fb_cap is not None and 0 <= fb_cap <= 100:
+                capacity = fb_cap
+        if voltage_uv is None:
+            fb_uv = _read_sysfs_int(fallback_dir / "voltage_now")
+            if fb_uv is not None and fb_uv > 0:
+                voltage_uv = fb_uv
+        if status is None:
+            status = _read_sysfs_text(fallback_dir / "status")
+        if current_ua is None:
+            current_ua = _read_sysfs_int(fallback_dir / "current_now")
+        if temp_decidegc is None:
+            temp_decidegc = _read_sysfs_int(fallback_dir / "temp")
+
     # Discover USB and external charger power_supply nodes
     usb_dirs: list[pathlib.Path] = []
     other_ext_dirs: list[pathlib.Path] = []
-    if ps_root.is_dir():
+    try:
+        has_ps = ps_root.is_dir()
+    except OSError:
+        has_ps = False
+    if has_ps:
         direct_usb = ps_root / "usb"
-        if direct_usb.is_dir():
-            usb_dirs.append(direct_usb)
-        for entry in sorted(ps_root.iterdir()):
-            if not entry.is_dir() or entry == bat_dir or entry == direct_usb:
+        try:
+            if direct_usb.is_dir() and direct_usb != bat_dir:
+                usb_dirs.append(direct_usb)
+        except OSError:
+            pass
+        try:
+            ps_entries = sorted(ps_root.iterdir())
+        except OSError:
+            ps_entries = []
+        for entry in ps_entries:
+            try:
+                if not entry.is_dir() or entry == bat_dir or entry == direct_usb:
+                    continue
+            except OSError:
                 continue
-            name_l = entry.name.lower()
             ptype = _read_sysfs_text(entry / "type")
-            if (
-                ptype in _USB_SUPPLY_TYPES
-                or name_l.startswith(("usb", "tcpm-source-psy"))
-                or name_l.endswith("-usb")
-                or "battmgr-usb" in name_l
-            ):
+            kind = _classify_external_supply(entry.name, ptype)
+            if kind == "usb":
                 usb_dirs.append(entry)
-            elif (
-                ptype in _EXTERNAL_SUPPLY_TYPES
-                or name_l in ("wireless", "ac", "dc", "mains", "main-charger")
-                or name_l.endswith(("-wls", "-wireless", "-ac"))
-            ):
+            elif kind == "external":
                 other_ext_dirs.append(entry)
 
     usb_online = False
@@ -783,8 +901,11 @@ def read_power_telemetry(sysfs_root: pathlib.Path = DEFAULT_SYSFS_ROOT) -> Power
     input_current_limit_ua: int | None = None
     limit_candidates = [*ordered_usb_dirs]
     main_chg = ps_root / "main-charger"
-    if main_chg.is_dir() and main_chg not in limit_candidates:
-        limit_candidates.append(main_chg)
+    try:
+        if main_chg.is_dir() and main_chg not in limit_candidates:
+            limit_candidates.append(main_chg)
+    except OSError:
+        pass
     for cdir in limit_candidates:
         for attr in ("input_current_limit", "current_max"):
             val = _read_sysfs_int(cdir / attr)

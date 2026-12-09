@@ -935,13 +935,15 @@ class FlashMultiLayoutTests(unittest.TestCase):
         files = {
             "boot.img": build_synthetic_boot_v4(ramdisk_payload=b""),
             "init_boot.img": build_synthetic_boot_v4(kernel_payload=b"", ramdisk_payload=b"\x02\x21\x4c\x18INITRD"),
-            "vendor_kernel_boot.img": build_synthetic_vendor_boot_v4(),
+            "vendor_boot.img": build_synthetic_vendor_boot_v4(page_size=2048, product_name=device),
+            "vendor_kernel_boot.img": build_synthetic_vendor_boot_v4(page_size=2048, product_name=device),
             "dtbo.img": build_synthetic_dtbo(),
         }
         imgs = []
         for part, fname in (
             ("boot", "boot.img"),
             ("init_boot", "init_boot.img"),
+            ("vendor_boot", "vendor_boot.img"),
             ("vendor_kernel_boot", "vendor_kernel_boot.img"),
             ("dtbo", "dtbo.img"),
         ):
@@ -979,11 +981,46 @@ class FlashMultiLayoutTests(unittest.TestCase):
                 [
                     f"flash boot_b {b5 / 'boot.img'}",
                     f"flash init_boot_b {b5 / 'init_boot.img'}",
+                    f"flash vendor_boot_b {b5 / 'vendor_boot.img'}",
                     f"flash vendor_kernel_boot_b {b5 / 'vendor_kernel_boot.img'}",
                     f"flash dtbo_b {b5 / 'dtbo.img'}",
                     "--set-active=b",
                 ],
             )
+            # Incomplete rango boot set omitting vendor_kernel_boot MUST fail closed before planning writes
+            b5_missing_vkb = pathlib.Path(td) / "v4_rango_missing_vkb"
+            self._write_v4_5part_bundle(b5_missing_vkb, device="rango")
+            mf_inc = json.loads((b5_missing_vkb / "boot-manifest.json").read_text(encoding="utf-8"))
+            mf_inc["images"] = [e for e in mf_inc["images"] if e["partition"] != "vendor_kernel_boot"]
+            (b5_missing_vkb / "boot-manifest.json").write_text(json.dumps(mf_inc), encoding="utf-8")
+            (b5_missing_vkb / "vendor_kernel_boot.img").unlink()
+            with self.assertRaises(SystemExit) as cm_rango_inc:
+                self._run_flash_dry(["--boot-dir", str(b5_missing_vkb), "--slot", "b"])
+            self.assertIn("incomplete boot set for device 'rango'", str(cm_rango_inc.exception))
+            self.assertIn("vendor_kernel_boot", str(cm_rango_inc.exception))
+            # Explicit --keep-stock-partition vendor_kernel_boot allows deliberate override
+            cmds_keep_vkb = self._run_flash_dry(
+                ["--boot-dir", str(b5_missing_vkb), "--slot", "b", "--keep-stock-partition", "vendor_kernel_boot"]
+            )
+            self.assertEqual(len(cmds_keep_vkb), 5)
+
+            # S1: rango 5-part set with no DTB in vendor_kernel_boot (dtb_size=0 in both vendor images) MUST fail closed!
+            b5_nodtb = pathlib.Path(td) / "v4_rango_nodtb"
+            self._write_v4_5part_bundle(b5_nodtb, device="rango")
+            empty_vkb = build_synthetic_vendor_boot_v4(page_size=2048, product_name="rango", dtb_payload=b"")
+            empty_vb = build_synthetic_vendor_boot_v4(page_size=2048, product_name="rango", dtb_payload=b"")
+            (b5_nodtb / "vendor_boot.img").write_bytes(empty_vb)
+            (b5_nodtb / "vendor_kernel_boot.img").write_bytes(empty_vkb)
+            mf_nodtb = json.loads((b5_nodtb / "boot-manifest.json").read_text(encoding="utf-8"))
+            for item in mf_nodtb["images"]:
+                if item["partition"] == "vendor_boot":
+                    item["size"] = len(empty_vb)
+                elif item["partition"] == "vendor_kernel_boot":
+                    item["size"] = len(empty_vkb)
+            (b5_nodtb / "boot-manifest.json").write_text(json.dumps(mf_nodtb), encoding="utf-8")
+            with self.assertRaises(SystemExit) as cm_nodtb:
+                self._run_flash_dry(["--boot-dir", str(b5_nodtb), "--slot", "b"])
+            self.assertIn("missing a valid base FDT DTB", str(cm_nodtb.exception))
             # Refuses --ram-boot on split vendor_kernel_boot set
             with self.assertRaises(SystemExit):
                 self._run_flash_dry(["--boot-dir", str(b5), "--ram-boot"])
@@ -1357,6 +1394,7 @@ class FlashMultiLayoutTests(unittest.TestCase):
                             "(bootloader) current-slot: a",
                             f"(bootloader) partition-size:boot_b: {boot_size}",
                             "(bootloader) partition-size:init_boot_b: 0x800000",
+                            "(bootloader) partition-size:vendor_boot_b: 0x4000000",
                             "(bootloader) partition-size:dtbo_b: 0x1000000",
                             "(bootloader) partition-size:vbmeta_b: 0x10000",
                         ]
@@ -1403,7 +1441,7 @@ class FlashMultiLayoutTests(unittest.TestCase):
 
             # 1. Valid live flash pins -s SER_RANGO on EVERY command!
             ok_cmds = run_live(["--boot-dir", str(b5), "--slot", "b", "--vbmeta", str(vbmeta)], make_getvar())
-            self.assertEqual(len(ok_cmds), 6)
+            self.assertEqual(len(ok_cmds), 7)
             for c in ok_cmds:
                 self.assertEqual(c[:3], ["fastboot", "-s", "SER_RANGO"])
 
@@ -1831,7 +1869,7 @@ class PosixMultiDeviceTests(unittest.TestCase):
             k_v2.mkdir(parents=True)
             (k_v2 / "kernel.release").write_text("6.12.0-sm8150-test\n", encoding="utf-8")
             (k_v2 / "Image.gz").write_bytes(b"\x1f\x8bFAKEKERNEL")
-            (k_v2 / "sm8150-test.dtb").write_bytes(b"\xd0\x0d\xfe\xedDTB")
+            (k_v2 / "sm8150-test.dtb").write_bytes(DTC_MINIMAL_FDT)
 
             r_v2 = subprocess.run(
                 ["bash", str(shadow / "initramfs" / "build.sh"), "testv2"],
@@ -1884,7 +1922,7 @@ class PosixMultiDeviceTests(unittest.TestCase):
             k_v4.mkdir(parents=True)
             (k_v4 / "kernel.release").write_text("6.18.0-laguna-test\n", encoding="utf-8")
             (k_v4 / "Image.lz4").write_bytes(b"\x02\x21\x4c\x18FAKEKERNEL")
-            (k_v4 / "laguna-test.dtb").write_bytes(b"\xd0\x0d\xfe\xedDTB")
+            (k_v4 / "laguna-test.dtb").write_bytes(DTC_MINIMAL_FDT)
             (k_v4 / "dtbo.img").write_bytes(build_synthetic_dtbo())
 
             r_v4 = subprocess.run(
@@ -1898,6 +1936,69 @@ class PosixMultiDeviceTests(unittest.TestCase):
             self.assertEqual([p for p, _ in plan_v4], ["boot", "init_boot", "vendor_kernel_boot", "dtbo"])
             self.assertEqual(meta_v4["header_version"], 4)
 
+            # --- Case B2: Header v4 full 5-part split (Pixel 10 / rango: vendor_boot=cmdline+bootconfig, vendor_kernel_boot=DTB+modules) ---
+            dev_rango = shadow / "devices" / "testrango"
+            dev_rango.mkdir(parents=True)
+            (dev_rango / "device.env").write_text(
+                'DEVICE_CODENAME="testrango"\n'
+                'DEVICE_NAME="Test Pixel 10 Pro Fold"\n'
+                'DEVICE_SOC="lga"\n'
+                'KERNEL_BACKEND="grapheneos-6.18"\n'
+                'BOOT_HEADER_VERSION="4"\n'
+                'HAS_INIT_BOOT="1"\n'
+                'HAS_VENDOR_BOOT="1"\n'
+                'HAS_VENDOR_KERNEL_BOOT="1"\n'
+                'HAS_DTBO="1"\n'
+                'RAMDISK_COMPRESSION="gzip"\n'
+                'BOOT_PARTITION_SIZE="67108864"\n'
+                'INIT_BOOT_PARTITION_SIZE="8388608"\n'
+                'VENDOR_BOOT_PARTITION_SIZE="67108864"\n'
+                'VENDOR_KERNEL_BOOT_PARTITION_SIZE="67108864"\n'
+                'DTBO_PARTITION_SIZE="16777216"\n'
+                'VENDOR_BOOT_PAGESIZE="2048"\n'
+                'KERNEL_BASE="0x10000000"\n'
+                'KERNEL_OFFSET="0x00008000"\n'
+                'RAMDISK_OFFSET="0x01000000"\n'
+                'TAGS_OFFSET="0x00000100"\n'
+                'DTB_OFFSET="0x01f00000"\n'
+                'DTB_FILES="lga-b0.dtb"\n'
+                'DTBO_FILE="dtbo.img"\n'
+                'KERNEL_IMAGE="Image.lz4"\n'
+                'ROOTFS_PARTITION="userdata"\n'
+                'KERNEL_CMDLINE="selinux=0 bootconfig"\n'
+                'VENDOR_BOOTCONFIG="androidboot.boot_devices=3c400000.ufs"\n',
+                encoding="utf-8",
+            )
+            (dev_rango / "modules.boot").write_text("# empty for test\n", encoding="utf-8")
+            out_rango = td_path / "out_rango"
+            k_rango = out_rango / "kernel"
+            k_rango.mkdir(parents=True)
+            (k_rango / "kernel.release").write_text("6.18.66-rango-test\n", encoding="utf-8")
+            (k_rango / "Image.lz4").write_bytes(b"\x02\x21\x4c\x18FAKEKERNEL")
+            (k_rango / "lga-b0.dtb").write_bytes(DTC_MINIMAL_FDT)
+            (k_rango / "dtbo.img").write_bytes(build_synthetic_dtbo())
+
+            r_rango = subprocess.run(
+                ["bash", str(shadow / "initramfs" / "build.sh"), "testrango"],
+                env=dict(base_env, OUT_DIR=str(out_rango)),
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r_rango.returncode, 0, r_rango.stdout + r_rango.stderr)
+            plan_rango, meta_rango = flash_mod.resolve_boot_plan(out_rango / "boot")
+            self.assertEqual(
+                [p for p, _ in plan_rango],
+                ["boot", "init_boot", "vendor_boot", "vendor_kernel_boot", "dtbo"],
+            )
+            vb_info = meta_rango["parsed"]["vendor_boot"]
+            vkb_info = meta_rango["parsed"]["vendor_kernel_boot"]
+            self.assertEqual(vb_info["dtb_size"], 0)
+            self.assertIn("headless.root_part=userdata", vb_info["cmdline"])
+            self.assertIn("3c400000.ufs", vb_info["bootconfig"])
+            self.assertGreater(vkb_info["dtb_size"], 0)
+            self.assertEqual(vkb_info["cmdline"], "")
+            self.assertEqual(vkb_info["bootconfig"], "")
+
             # --- Case C: Invalid profile geometries must fail upfront with exact errors (P2-4 / R14 P3) ---
             out_bad_base = td_path / "out_bad_base"
             k_bad = out_bad_base / "kernel"
@@ -1905,7 +2006,7 @@ class PosixMultiDeviceTests(unittest.TestCase):
             (k_bad / "kernel.release").write_text("6.12.0-test\n", encoding="utf-8")
             (k_bad / "Image.gz").write_bytes(b"\x1f\x8bFAKEKERNEL")
             (k_bad / "Image.lz4").write_bytes(b"\x02\x21\x4c\x18FAKEKERNEL")
-            (k_bad / "x.dtb").write_bytes(b"\xd0\x0d\xfe\xedDTB")
+            (k_bad / "x.dtb").write_bytes(DTC_MINIMAL_FDT)
             for bad_name, expected_err, bad_env_txt in (
                 (
                     "bad_v2_nodtb",
@@ -1962,7 +2063,7 @@ class PosixMultiDeviceTests(unittest.TestCase):
             k_df.mkdir(parents=True)
             (k_df / "kernel.release").write_text("6.18.0-laguna-test\n", encoding="utf-8")
             (k_df / "Image.lz4").write_bytes(b"\x02\x21\x4c\x18FAKEKERNEL")
-            (k_df / "laguna-test.dtb").write_bytes(b"\xd0\x0d\xfe\xedDTB")
+            (k_df / "laguna-test.dtb").write_bytes(DTC_MINIMAL_FDT)
             (k_df / "dtbo.img").write_bytes(build_synthetic_dtbo())
             (k_df / "dummy.ko").write_bytes(b"\x7fELFMOD")
             (dev_v4 / "modules.boot").write_text("dummy.ko\n", encoding="utf-8")
@@ -2033,6 +2134,91 @@ class PosixMultiDeviceTests(unittest.TestCase):
                 self.assertNotEqual(r_case.returncode, 0, f"{mode_name} unexpectedly succeeded")
                 self.assertIn(want_msg, r_case.stderr, f"{mode_name}: {r_case.stderr}")
                 self.assertFalse((out_case / "boot" / "boot-manifest.json").exists())
+
+            # --- Case E: Standalone packing MUST reject module/kernel vermagic mismatches (RANDSTRUCT guard) ---
+            vm_bin = td_path / "stub_vm_bin"
+            vm_bin.mkdir()
+            (vm_bin / "depmod").write_text(
+                "#!/usr/bin/env python3\n"
+                "import pathlib, sys\n"
+                "broot = pathlib.Path(sys.argv[sys.argv.index('-b') + 1])\n"
+                "kver = sys.argv[-1]\n"
+                "(broot / 'lib' / 'modules' / kver / 'modules.dep').write_text('a.ko:\\nb.ko:\\n', encoding='utf-8')\n",
+                encoding="utf-8",
+            )
+            os.chmod(vm_bin / "depmod", 0o755)
+            (vm_bin / "modinfo").write_text(
+                "#!/bin/sh\n"
+                "case \"$3\" in\n"
+                "  *a.ko) echo '6.18.0-laguna-test SMP preempt mod_unload aarch64RANDSTRUCT_aaaa' ;;\n"
+                "  *b.ko) echo '6.18.0-laguna-test SMP preempt mod_unload aarch64RANDSTRUCT_bbbb' ;;\n"
+                "esac\n",
+                encoding="utf-8",
+            )
+            os.chmod(vm_bin / "modinfo", 0o755)
+            out_vm_bad = td_path / "out_vm_bad"
+            k_vm = out_vm_bad / "kernel"
+            k_vm.mkdir(parents=True)
+            (k_vm / "kernel.release").write_text("6.18.0-laguna-test\n", encoding="utf-8")
+            (k_vm / "Image.lz4").write_bytes(b"\x02\x21\x4c\x18FAKEKERNEL")
+            (k_vm / "laguna-test.dtb").write_bytes(DTC_MINIMAL_FDT)
+            (k_vm / "dtbo.img").write_bytes(build_synthetic_dtbo())
+            (k_vm / "a.ko").write_bytes(b"\x7fELFA")
+            (k_vm / "b.ko").write_bytes(b"\x7fELFB")
+            (dev_v4 / "modules.boot").write_text("a.ko\n", encoding="utf-8")
+            r_vm_bad = subprocess.run(
+                ["bash", str(shadow / "initramfs" / "build.sh"), "testv4"],
+                env=dict(base_env, OUT_DIR=str(out_vm_bad), PATH=f"{vm_bin}:{base_env.get('PATH', '')}"),
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(r_vm_bad.returncode, 0)
+            self.assertIn("vermagic mismatch", r_vm_bad.stderr)
+            self.assertFalse((out_vm_bad / "boot" / "boot-manifest.json").exists())
+
+            # --- Case E2 (S3): Matching large gzip-compressed kernel MUST NOT fail with SIGPIPE under pipefail ---
+            import gzip as _gzip
+
+            vm_ok_bin = td_path / "stub_vm_ok_bin"
+            vm_ok_bin.mkdir()
+            (vm_ok_bin / "depmod").write_text(
+                "#!/usr/bin/env python3\n"
+                "import pathlib, sys\n"
+                "broot = pathlib.Path(sys.argv[sys.argv.index('-b') + 1])\n"
+                "kver = sys.argv[-1]\n"
+                "(broot / 'lib' / 'modules' / kver / 'modules.dep').write_text('a.ko:\\n', encoding='utf-8')\n",
+                encoding="utf-8",
+            )
+            os.chmod(vm_ok_bin / "depmod", 0o755)
+            vm_str = "6.18.0-laguna-test SMP preempt mod_unload aarch64RANDSTRUCT_ok1234"
+            (vm_ok_bin / "modinfo").write_text(f"#!/bin/sh\necho '{vm_str}'\n", encoding="utf-8")
+            os.chmod(vm_ok_bin / "modinfo", 0o755)
+            dev_v4_gz = shadow / "devices" / "testv4gz"
+            dev_v4_gz.mkdir(parents=True)
+            (dev_v4_gz / "device.env").write_text(
+                (dev_v4 / "device.env").read_text(encoding="utf-8")
+                .replace('DEVICE_CODENAME="testv4"', 'DEVICE_CODENAME="testv4gz"')
+                .replace('KERNEL_IMAGE="Image.lz4"', 'KERNEL_IMAGE="Image.gz"'),
+                encoding="utf-8",
+            )
+            (dev_v4_gz / "modules.boot").write_text("a.ko\n", encoding="utf-8")
+            out_vm_ok = td_path / "out_vm_gz_ok"
+            k_vm_ok = out_vm_ok / "kernel"
+            k_vm_ok.mkdir(parents=True)
+            (k_vm_ok / "kernel.release").write_text("6.18.0-laguna-test\n", encoding="utf-8")
+            # Put vermagic at the start followed by 2 MiB of zeros so grep -q would have triggered SIGPIPE on gzip -dc
+            (k_vm_ok / "Image.gz").write_bytes(_gzip.compress(vm_str.encode("ascii") + b"\x00" * (2 * 1024 * 1024)))
+            (k_vm_ok / "laguna-test.dtb").write_bytes(DTC_MINIMAL_FDT)
+            (k_vm_ok / "dtbo.img").write_bytes(build_synthetic_dtbo())
+            (k_vm_ok / "a.ko").write_bytes(b"\x7fELFA")
+            r_vm_ok = subprocess.run(
+                ["bash", str(shadow / "initramfs" / "build.sh"), "testv4gz"],
+                env=dict(base_env, OUT_DIR=str(out_vm_ok), PATH=f"{vm_ok_bin}:{base_env.get('PATH', '')}"),
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r_vm_ok.returncode, 0, r_vm_ok.stdout + r_vm_ok.stderr)
+            self.assertIn("vermagic verified", r_vm_ok.stdout)
 
     def test_gpt_ab_bounds_crash_recovery_and_fail_closed_invariants(self) -> None:
         assert hmb_mod is not None
@@ -2733,6 +2919,436 @@ class PortableHwStatusTests(unittest.TestCase):
             self.assertTrue(rep["subsystems"]["battery"]["ready"])
             self.assertTrue(rep["subsystems"]["buttons"]["ready"])
             self.assertNotIn("edge_tpu", rep["subsystems"])
+
+    @unittest.skipUnless(os.name == "posix", "Linux sysfs colon directory names require POSIX")
+    def test_lga_tensor_g5_hardware_status_populated_and_empty(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            # 1. Empty/minimal Tensor G5 (rango / lga) root must never raise and report 0/28 ready.
+            empty_root = pathlib.Path(td) / "rango_empty"
+            (empty_root / "etc" / "headless-phone").mkdir(parents=True)
+            (empty_root / "etc" / "headless-phone" / "device.conf").write_text(
+                "DEVICE_CODENAME=rango\n"
+                "DEVICE_NAME=Google Pixel 10 Pro Fold\n"
+                "DEVICE_SOC=lga\n"
+                "KERNEL_BACKEND=grapheneos-6.18\n",
+                encoding="utf-8",
+            )
+            empty_rep = hw_status_mod.collect_hardware_status(empty_root)
+            self.assertEqual(empty_rep["device"]["codename"], "rango")
+            self.assertEqual(empty_rep["device"]["soc"], "lga")
+            self.assertEqual(empty_rep["device"]["kernel_backend"], "grapheneos-6.18")
+            self.assertEqual(empty_rep["total_count"], 28)
+            self.assertEqual(empty_rep["ready_count"], 0)
+            for name, item in empty_rep["subsystems"].items():
+                self.assertFalse(item["ready"], f"expected {name} to be not ready on empty root")
+
+            # 2. Edge cases: unbound AoC USF, GPU without DRM render node, zoned=none, hall switch != buttons.
+            edge_root = pathlib.Path(td) / "rango_edge"
+            (edge_root / "etc" / "headless-phone").mkdir(parents=True)
+            (edge_root / "etc" / "headless-phone" / "device.conf").write_text(
+                "DEVICE_CODENAME=rango\nDEVICE_SOC=lga\n",
+                encoding="utf-8",
+            )
+            (edge_root / "sys" / "bus" / "aoc" / "devices" / "com.google.usf").mkdir(parents=True)
+            (edge_root / "sys" / "devices" / "platform" / "34800000.gpu0").mkdir(parents=True)
+            sde_q = edge_root / "sys" / "block" / "sde" / "queue"
+            sde_q.mkdir(parents=True)
+            (sde_q / "zoned").write_text("none\n", encoding="utf-8")
+            ev_hall = edge_root / "sys" / "class" / "input" / "event0" / "device"
+            (ev_hall / "capabilities").mkdir(parents=True)
+            (ev_hall / "name").write_text("gpio-keys-hall\n", encoding="utf-8")
+            (ev_hall / "capabilities" / "ev").write_text("21\n", encoding="utf-8")
+            (ev_hall / "capabilities" / "sw").write_text("1\n", encoding="utf-8")
+
+            edge_rep = hw_status_mod.collect_hardware_status(edge_root)
+            self.assertFalse(edge_rep["subsystems"]["aoc_sensors"]["ready"])
+            self.assertIn("unbound", edge_rep["subsystems"]["aoc_sensors"]["detail"])
+            self.assertFalse(edge_rep["subsystems"]["powervr_gpu"]["ready"])
+            self.assertFalse(edge_rep["subsystems"]["zufs_storage"]["ready"])
+            self.assertTrue(edge_rep["subsystems"]["hinge_hall"]["ready"])
+            self.assertFalse(edge_rep["subsystems"]["buttons"]["ready"])
+
+            # 3. Fully populated Tensor G5 (rango / lga) mock sysfs/devfs/procfs/vendor tree -> 28/28 ready.
+            root = pathlib.Path(td) / "rango_full"
+            (root / "etc" / "headless-phone").mkdir(parents=True)
+            (root / "etc" / "headless-phone" / "device.conf").write_text(
+                "DEVICE_CODENAME=rango\n"
+                "DEVICE_NAME=Google Pixel 10 Pro Fold\n"
+                "DEVICE_SOC=lga\n"
+                "KERNEL_BACKEND=grapheneos-6.18\n",
+                encoding="utf-8",
+            )
+
+            # /dev nodes
+            (root / "dev" / "dri").mkdir(parents=True)
+            for node in (
+                "kvm",
+                "hwrng",
+                "watchdog0",
+                "st21nfc",
+                "uci",
+                "gnss_ipc",
+                "gxp",
+                "lwis-isp0",
+                "lwis-flash-lm3644",
+                "lwis-tof-tarasque",
+                "acd-com.google.usf",
+            ):
+                (root / "dev" / node).write_text("", encoding="utf-8")
+            (root / "dev" / "dri" / "renderD128").write_text("", encoding="utf-8")
+
+            # /proc/modules and /proc/asound/cards
+            (root / "proc" / "asound").mkdir(parents=True)
+            (root / "proc" / "modules").write_text(
+                "bcmdhd4390 123456 0 - Live 0x0\n"
+                "nitrous 16384 0 - Live 0x0\n"
+                "google_wdt 16384 0 - Live 0x0\n"
+                "google_wlc 32768 0 - Live 0x0\n"
+                "pvrsrvkm 983040 0 - Live 0x0\n"
+                "aoc_alsa_dev 65536 0 - Live 0x0\n"
+                "snd_soc_cs35l43_i2c 32768 0 - Live 0x0\n",
+                encoding="utf-8",
+            )
+            (root / "proc" / "asound" / "cards").write_text(
+                " 0 [rangoaoc]: sound-aoc - rango-aoc-snd-card\n",
+                encoding="utf-8",
+            )
+
+            # Watchdog
+            wdt0 = root / "sys" / "class" / "watchdog" / "watchdog0"
+            wdt0.mkdir(parents=True)
+            (wdt0 / "identity").write_text("google_wdt\n", encoding="utf-8")
+
+            # ODPM (cpm:ODPM)
+            iio0 = root / "sys" / "bus" / "iio" / "devices" / "iio:device0"
+            iio0.mkdir(parents=True)
+            (iio0 / "name").write_text("cpm:ODPM\n", encoding="utf-8")
+            (iio0 / "enabled_rails").write_text(
+                "CH0[S2M_VDD_CPUCL2]:CPU(BIG)\n"
+                "CH1[S7M_VDD_TPU]:TPU\n"
+                "CH2[S2S_VDD_GPU]:GPU\n"
+                "CH3[S4S_VDD2H_MEM]:DDR\n",
+                encoding="utf-8",
+            )
+            (iio0 / "energy_value").write_text(
+                "t=1000\n"
+                "CH0(T=1000)[S2M_VDD_CPUCL2], 100\n"
+                "CH1(T=1000)[S7M_VDD_TPU], 100\n"
+                "CH2(T=1000)[S2S_VDD_GPU], 100\n"
+                "CH3(T=1000)[S4S_VDD2H_MEM], 100\n",
+                encoding="utf-8",
+            )
+
+            # Battery / Dual-cell BMS / google,charger
+            ps_root = root / "sys" / "class" / "power_supply"
+            for ps_name in ("battery", "dualbatt", "maxfg_base", "maxfg_secondary"):
+                d = ps_root / ps_name
+                d.mkdir(parents=True)
+                (d / "type").write_text("Battery\n", encoding="utf-8")
+            (ps_root / "battery" / "capacity").write_text("70\n", encoding="utf-8")
+            (ps_root / "battery" / "status").write_text("Not charging\n", encoding="utf-8")
+            gchg = root / "sys" / "devices" / "platform" / "google,charger"
+            gchg.mkdir(parents=True)
+            (gchg / "charge_start_level").write_text("55\n", encoding="utf-8")
+            (gchg / "charge_stop_level").write_text("70\n", encoding="utf-8")
+
+            # Qi2 wireless (google_wlc / cps4041)
+            wpsy = ps_root / "wireless"
+            wpsy.mkdir(parents=True)
+            (wpsy / "online").write_text("1\n", encoding="utf-8")
+            wlc_dev = wpsy / "device"
+            wlc_dev.mkdir(parents=True)
+            (wlc_dev / "uevent").write_text("DRIVER=google_wlc\n", encoding="utf-8")
+            (wlc_dev / "qispec").write_text("Qi 2.0 MPP\n", encoding="utf-8")
+
+            # USB / Type-C (c400000.dwc3 + max77759tcpc-spmi)
+            (root / "sys" / "class" / "udc" / "c400000.dwc3").mkdir(parents=True)
+            (root / "sys" / "class" / "typec" / "port0").mkdir(parents=True)
+            (ps_root / "tcpm-source-psy-max77759tcpc-spmi").mkdir(parents=True)
+
+            # Radios: Wi-Fi, Ethernet, Bluetooth (google_8250_dw UART + BTFW_B.hcd)
+            (root / "sys" / "class" / "net" / "wlan0").mkdir(parents=True)
+            (root / "sys" / "class" / "net" / "enx001122334455").mkdir(parents=True)
+            bt_tty = root / "sys" / "class" / "tty" / "ttyS0"
+            (bt_tty / "device").mkdir(parents=True)
+            (bt_tty / "type").write_text("4\n", encoding="utf-8")
+            (bt_tty / "device" / "uevent").write_text("DRIVER=google_8250_dw\n", encoding="utf-8")
+            brcm_fw = root / "vendor" / "firmware" / "brcm"
+            brcm_fw.mkdir(parents=True)
+            (brcm_fw / "BTFW_B.hcd").write_bytes(b"\x01\x02\x03")
+
+            # PowerVR DXT GPU, Buenos Edge TPU, GXP DSP, VPU/BigOcean/JPU codecs
+            (root / "sys" / "devices" / "platform" / "34800000.gpu0").mkdir(parents=True)
+            gpu_df = root / "sys" / "class" / "devfreq" / "34800000.gpu0"
+            gpu_df.mkdir(parents=True)
+            (gpu_df / "cur_freq").write_text("850000000\n", encoding="utf-8")
+
+            tpu_sys = root / "sys" / "class" / "edgetpu" / "edgetpu-soc" / "device"
+            tpu_sys.mkdir(parents=True)
+            (tpu_sys / "firmware_version").write_text("1.2.3-buenos\n", encoding="utf-8")
+            (root / "sys" / "class" / "gxp" / "gxp0").mkdir(parents=True)
+            (root / "sys" / "class" / "vpu_codec" / "vpu0").mkdir(parents=True)
+            (root / "sys" / "class" / "video_codec" / "bigo0").mkdir(parents=True)
+            (root / "sys" / "class" / "jpu_codec" / "jpu0").mkdir(parents=True)
+
+            # CS40L26 input-ff haptics, Hall SW_LID, and max77779 buttons
+            ev_ff = root / "sys" / "class" / "input" / "event1" / "device"
+            (ev_ff / "capabilities").mkdir(parents=True)
+            (ev_ff / "name").write_text("cs40l26_input\n", encoding="utf-8")
+            (ev_ff / "capabilities" / "ev").write_text("200001\n", encoding="utf-8")
+
+            ev_hall2 = root / "sys" / "class" / "input" / "event2" / "device"
+            (ev_hall2 / "capabilities").mkdir(parents=True)
+            (ev_hall2 / "name").write_text("hall_sensor\n", encoding="utf-8")
+            (ev_hall2 / "capabilities" / "ev").write_text("21\n", encoding="utf-8")
+            (ev_hall2 / "capabilities" / "sw").write_text("1\n", encoding="utf-8")
+
+            ev_btn = root / "sys" / "class" / "input" / "event3" / "device"
+            (ev_btn / "capabilities").mkdir(parents=True)
+            (ev_btn / "name").write_text("max77779-keys\n", encoding="utf-8")
+            (ev_btn / "capabilities" / "ev").write_text("3\n", encoding="utf-8")
+
+            # AoC Context Hub USF bound
+            usf = root / "sys" / "bus" / "aoc" / "devices" / "com.google.usf"
+            usf.mkdir(parents=True)
+            if os.name == "posix":
+                aoc_drv = root / "sys" / "bus" / "aoc" / "drivers" / "aoc_chan"
+                aoc_drv.mkdir(parents=True)
+                os.symlink(aoc_drv, usf / "driver")
+            else:
+                (usf / "uevent").write_text("DRIVER=aoc_chan\n", encoding="utf-8")
+
+            # ZUFS storage
+            z_q = root / "sys" / "block" / "sde" / "queue"
+            z_q.mkdir(parents=True)
+            (z_q / "zoned").write_text("host-managed\n", encoding="utf-8")
+
+            rep = hw_status_mod.collect_hardware_status(root)
+            self.assertEqual(rep["device"]["codename"], "rango")
+            self.assertEqual(rep["device"]["soc"], "lga")
+            self.assertEqual(rep["total_count"], 28)
+            self.assertEqual(
+                rep["ready_count"],
+                28,
+                f"unready subsystems: {[k for k, v in rep['subsystems'].items() if not v['ready']]}",
+            )
+            self.assertIn("cpm:ODPM", rep["subsystems"]["odpm_power"]["detail"])
+            self.assertIn("4 rails", rep["subsystems"]["odpm_power"]["detail"])
+            self.assertIn("dualbatt", rep["subsystems"]["battery_bms"]["detail"])
+            self.assertIn("maxfg_base", rep["subsystems"]["battery_bms"]["detail"])
+            self.assertIn("maxfg_secondary", rep["subsystems"]["battery_bms"]["detail"])
+            self.assertIn("limits=55-70%", rep["subsystems"]["battery_bms"]["detail"])
+            self.assertIn("google_wlc", rep["subsystems"]["wireless_power"]["detail"])
+            self.assertIn("Qi 2.0 MPP", rep["subsystems"]["wireless_power"]["detail"])
+            self.assertIn("c400000.dwc3", rep["subsystems"]["usb_typec"]["detail"])
+            self.assertIn("max77759tcpc-spmi", rep["subsystems"]["usb_typec"]["detail"])
+            self.assertIn("bcmdhd4390", rep["subsystems"]["wifi"]["detail"])
+            self.assertIn("/dev/ttyS0", rep["subsystems"]["bluetooth"]["detail"])
+            self.assertIn("BTFW_B.hcd", rep["subsystems"]["bluetooth"]["detail"])
+            self.assertIn("850 MHz", rep["subsystems"]["powervr_gpu"]["detail"])
+            self.assertIn("1.2.3-buenos", rep["subsystems"]["edge_tpu"]["detail"])
+            self.assertIn("cs40l26_input", rep["subsystems"]["haptics"]["detail"])
+            self.assertIn("EV_FF", rep["subsystems"]["haptics"]["detail"])
+            self.assertIn("host-managed", rep["subsystems"]["zufs_storage"]["detail"])
+            self.assertIn("google_wdt", rep["subsystems"]["watchdog"]["detail"])
+
+    def test_generic_status_cs40l26_haptics_and_pmic_buttons(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            for btn_dev_name in ("da9188-onkey", "max77779-keys"):
+                with self.subTest(btn_dev_name=btn_dev_name):
+                    root = pathlib.Path(td) / f"generic_{btn_dev_name}"
+                    (root / "etc" / "headless-phone").mkdir(parents=True)
+                    (root / "etc" / "headless-phone" / "device.conf").write_text(
+                        "DEVICE_CODENAME=pdx223\nDEVICE_NAME=Sony Xperia 1 IV\nDEVICE_SOC=sm8450\nKERNEL_BACKEND=mainline\n",
+                        encoding="utf-8",
+                    )
+                    # Hall switch must not falsely satisfy buttons
+                    ev_hall = root / "sys" / "class" / "input" / "event0" / "device"
+                    (ev_hall / "capabilities").mkdir(parents=True)
+                    (ev_hall / "name").write_text("gpio-keys-hall\n", encoding="utf-8")
+                    (ev_hall / "capabilities" / "ev").write_text("21\n", encoding="utf-8")
+
+                    ev_ff = root / "sys" / "class" / "input" / "event1" / "device"
+                    (ev_ff / "capabilities").mkdir(parents=True)
+                    (ev_ff / "name").write_text("cs40l26_input\n", encoding="utf-8")
+                    (ev_ff / "capabilities" / "ev").write_text("200001\n", encoding="utf-8")
+
+                    ev_btn = root / "sys" / "class" / "input" / "event2" / "device"
+                    (ev_btn / "capabilities").mkdir(parents=True)
+                    (ev_btn / "name").write_text(f"{btn_dev_name}\n", encoding="utf-8")
+                    (ev_btn / "capabilities" / "ev").write_text("3\n", encoding="utf-8")
+
+                    rep = hw_status_mod.collect_hardware_status(root)
+                    self.assertEqual(rep["device"]["soc"], "sm8450")
+                    self.assertEqual(rep["total_count"], 12)
+                    self.assertTrue(rep["subsystems"]["haptics"]["ready"])
+                    self.assertIn("cs40l26_input", rep["subsystems"]["haptics"]["detail"])
+                    self.assertIn("EV_FF", rep["subsystems"]["haptics"]["detail"])
+                    self.assertTrue(rep["subsystems"]["buttons"]["ready"])
+                    self.assertIn(btn_dev_name, rep["subsystems"]["buttons"]["detail"])
+
+    @unittest.skipUnless(os.name == "posix", "Linux sysfs colon directory names require POSIX")
+    def test_lga_hw_status_serial_base_bt_uart_skips_serial8250(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            (root / "etc" / "headless-phone").mkdir(parents=True)
+            (root / "etc" / "headless-phone" / "device.conf").write_text(
+                "DEVICE_CODENAME=rango\n"
+                "DEVICE_NAME=Google Pixel 10 Pro Fold\n"
+                "DEVICE_SOC=lga\n"
+                "KERNEL_BACKEND=grapheneos-6.18\n",
+                encoding="utf-8",
+            )
+            brcm_fw = root / "vendor" / "firmware" / "brcm"
+            brcm_fw.mkdir(parents=True)
+            (brcm_fw / "BTFW_B.hcd").write_bytes(b"\x01\x02\x03")
+
+            sysfs = root / "sys"
+            tty_sysfs = sysfs / "class" / "tty"
+            tty_sysfs.mkdir(parents=True)
+            plat_drivers = sysfs / "bus" / "platform" / "drivers"
+            sb_drivers = sysfs / "bus" / "serial-base" / "drivers"
+            for drv in ("serial8250", "goog-dw-apb-uart"):
+                (plat_drivers / drv).mkdir(parents=True)
+            for drv in ("port", "ctrl"):
+                (sb_drivers / drv).mkdir(parents=True)
+
+            def _wire_serial_base(
+                tty_name: str,
+                plat_name: str,
+                port_idx: int,
+                *,
+                plat_driver: str | None,
+                of_compat: str | None = None,
+            ) -> pathlib.Path:
+                plat_dir = sysfs / "devices" / "platform" / plat_name
+                ctrl_dir = plat_dir / f"{plat_name}:0"
+                port_dir = ctrl_dir / f"{plat_name}:0.{port_idx}"
+                port_dir.mkdir(parents=True, exist_ok=True)
+                if plat_driver and not (plat_dir / "driver").exists():
+                    if os.name == "posix":
+                        os.symlink(plat_drivers / plat_driver, plat_dir / "driver")
+                    else:
+                        (plat_dir / "uevent").write_text(f"DRIVER={plat_driver}\n", encoding="utf-8")
+                if of_compat is not None:
+                    (plat_dir / "of_node").mkdir(exist_ok=True)
+                    (plat_dir / "of_node" / "compatible").write_bytes(of_compat.encode("utf-8") + b"\x00")
+                if os.name == "posix":
+                    if not (ctrl_dir / "driver").exists():
+                        os.symlink(sb_drivers / "ctrl", ctrl_dir / "driver")
+                    if not (port_dir / "driver").exists():
+                        os.symlink(sb_drivers / "port", port_dir / "driver")
+                else:
+                    (ctrl_dir / "uevent").write_text("DRIVER=ctrl\n", encoding="utf-8")
+                    (port_dir / "uevent").write_text("DRIVER=port\n", encoding="utf-8")
+                entry = tty_sysfs / tty_name
+                entry.mkdir(parents=True, exist_ok=True)
+                (entry / "type").write_text("4\n", encoding="utf-8")
+                if os.name == "posix":
+                    os.symlink(port_dir, entry / "device")
+                else:
+                    (entry / "device").symlink_to(port_dir)
+                return plat_dir
+
+            # Only plain serial8250 ports present -> must NOT be detected as BT UART.
+            _wire_serial_base("ttyS0", "serial8250", 0, plat_driver="serial8250")
+            _wire_serial_base("ttyS1", "serial8250", 1, plat_driver="serial8250")
+            _wire_serial_base("ttyS3", "serial8250", 2, plat_driver="serial8250")
+            rep_no_bt = hw_status_mod.collect_hardware_status(root)
+            self.assertFalse(rep_no_bt["subsystems"]["bluetooth"]["ready"])
+
+            # Live rango Linux 6.18 serial-base hierarchy for ttyS2 (goog-dw-apb-uart).
+            uart_plat = _wire_serial_base(
+                "ttyS2",
+                "3a322000.uart",
+                0,
+                plat_driver="goog-dw-apb-uart",
+                of_compat="goog,goog-dw-apb-uart",
+            )
+            rep = hw_status_mod.collect_hardware_status(root)
+            self.assertTrue(rep["subsystems"]["bluetooth"]["ready"])
+            self.assertIn("/dev/ttyS2", rep["subsystems"]["bluetooth"]["detail"])
+
+            # Also works via grandparent of_node/compatible=goog,goog-dw-apb-uart without driver symlink.
+            drv_link = uart_plat / "driver"
+            if drv_link.is_symlink() or drv_link.exists():
+                drv_link.unlink()
+            uev_file = uart_plat / "uevent"
+            if uev_file.exists():
+                uev_file.unlink()
+            rep_compat = hw_status_mod.collect_hardware_status(root)
+            self.assertTrue(rep_compat["subsystems"]["bluetooth"]["ready"])
+            self.assertIn("/dev/ttyS2", rep_compat["subsystems"]["bluetooth"]["detail"])
+
+    def test_foldable_logind_dropin_and_rango_device_env_modules(self) -> None:
+        # 1. Foldable lid-switch logind drop-in is staged under OTA-allowlisted
+        # /etc/headless-phone/logind/ and wired into /run/systemd/logind.conf.d/ via tmpfiles.d.
+        logind_conf = (
+            REPO_ROOT / "rootfs" / "overlay" / "etc" / "headless-phone" / "logind" / "90-headless-phone.conf"
+        )
+        self.assertTrue(logind_conf.is_file(), f"missing {logind_conf}")
+        raw_logind = logind_conf.read_bytes()
+        self.assertNotIn(b"\r", raw_logind, "CRLF detected in 90-headless-phone.conf")
+        logind_text = raw_logind.decode("utf-8")
+        self.assertIn("[Login]", logind_text)
+        for key in (
+            "HandleLidSwitch=ignore",
+            "HandleLidSwitchExternalPower=ignore",
+            "HandleLidSwitchDocked=ignore",
+        ):
+            self.assertIn(key, logind_text)
+
+        tmpfiles_conf = (
+            REPO_ROOT / "rootfs" / "overlay" / "etc" / "tmpfiles.d" / "90-headless-logind.conf"
+        )
+        self.assertTrue(tmpfiles_conf.is_file(), f"missing {tmpfiles_conf}")
+        raw_tmpfiles = tmpfiles_conf.read_bytes()
+        self.assertNotIn(b"\r", raw_tmpfiles, "CRLF detected in 90-headless-logind.conf")
+        tmpfiles_text = raw_tmpfiles.decode("utf-8")
+        self.assertIn("/run/systemd/logind.conf.d/90-headless-phone.conf", tmpfiles_text)
+        self.assertIn("/etc/headless-phone/logind/90-headless-phone.conf", tmpfiles_text)
+
+        # 2. devices/rango/device.env module ordering & cleanup (live-verified on rango MP1.0).
+        rango_env = REPO_ROOT / "devices" / "rango" / "device.env"
+        self.assertTrue(rango_env.is_file())
+        raw_env = rango_env.read_bytes()
+        self.assertNotIn(b"\r", raw_env, "CRLF detected in devices/rango/device.env")
+        env_text = raw_env.decode("utf-8")
+        self.assertNotIn("bigo", env_text)
+
+        kv: dict[str, str] = {}
+        for line in env_text.splitlines():
+            s = line.strip()
+            if not s or s.startswith("#") or "=" not in s:
+                continue
+            k, v = s.split("=", 1)
+            kv[k.strip()] = v.strip().strip('"').strip("'")
+
+        vendor_mods = kv["VENDOR_MODULES"].split()
+        blacklist_mods = kv["VENDOR_BLACKLIST_MODULES"].split()
+        self.assertNotIn("bigo", vendor_mods)
+        self.assertNotIn("bigo", blacklist_mods)
+
+        self.assertIn("gpu_pf_state", vendor_mods)
+        self.assertIn("pvrsrvkm", vendor_mods)
+        self.assertEqual(
+            vendor_mods.index("gpu_pf_state") + 1,
+            vendor_mods.index("pvrsrvkm"),
+            "gpu_pf_state must load immediately before pvrsrvkm",
+        )
+
+        self.assertIn("samsung_dma_heap", vendor_mods)
+        self.assertIn("vpu", vendor_mods)
+        self.assertEqual(
+            vendor_mods.index("samsung_dma_heap") + 1,
+            vendor_mods.index("vpu"),
+            "samsung_dma_heap must load immediately before vpu",
+        )
+        self.assertIn(
+            "samsung_dma_heap",
+            blacklist_mods,
+            "samsung_dma_heap must remain blacklisted in Stage 1",
+        )
 
 
 if __name__ == "__main__":
