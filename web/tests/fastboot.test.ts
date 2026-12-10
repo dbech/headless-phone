@@ -2613,8 +2613,13 @@ describe("5-partition Header v4 (rango) & dynamic partition support", () => {
           results.experimentalBootctrlBlocked = /BOOTCTRL_BACKEND="none"/i.test(e.message);
         }
 
-        // 4b. Invalid or comma-separated REQUIRED_DTB_SYMBOLS tokens are blocked
-        results.badDtbSymbolBlocked = ["firmware bad/sym", "firmware,arch_timer"].every((badVal) => {
+        // 4b. Invalid, comma-separated, or NBSP REQUIRED_DTB_SYMBOLS tokens are blocked
+        results.badDtbSymbolBlocked = [
+          "firmware bad/sym",
+          "firmware,arch_timer",
+          "firmware\\u00a0arch_timer",
+          "\\u00a0firmware",
+        ].every((badVal) => {
           const badSymEnv = parseEnvFile(
             'DEVICE_CODENAME="fake"\\nDEVICE_NAME="Fake"\\nKERNEL_BACKEND="mainline"\\nBOOT_HEADER_VERSION="4"\\nDEVICE_VERIFICATION_STATUS="experimental"\\nREQUIRED_DTB_SYMBOLS="' +
               badVal +

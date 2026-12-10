@@ -655,16 +655,14 @@ export function buildDeviceProfile(dirName, parsed, options = {}) {
   const hasVendorKernelBoot = parsed.HAS_VENDOR_KERNEL_BOOT === "1";
   const hasDtbo = parsed.HAS_DTBO !== undefined ? parsed.HAS_DTBO === "1" : true;
   const avbHashFooter = parsed.AVB_HASH_FOOTER === "1";
-  // kernel/build.sh iterates whitespace-separated symbols (`for sym in ${REQUIRED_DTB_SYMBOLS}`).
-  const requiredDtbSymbols = (parsed.REQUIRED_DTB_SYMBOLS || "")
-    .trim()
-    .split(/\s+/)
-    .filter(Boolean);
+  // kernel/build.sh iterates with default Bash IFS ($' \t\n') (`for sym in ${REQUIRED_DTB_SYMBOLS}`).
+  const reqDtbRaw = (parsed.REQUIRED_DTB_SYMBOLS || "").replace(/^[ \t\n]+|[ \t\n]+$/g, "");
+  const requiredDtbSymbols = reqDtbRaw ? reqDtbRaw.split(/[ \t\n]+/) : [];
   if (enforceGate) {
     for (const sym of requiredDtbSymbols) {
       if (!DTB_SYMBOL_TOKEN_RE.test(sym)) {
         throw new Error(
-          `Invalid REQUIRED_DTB_SYMBOLS token for '${codename}': ${JSON.stringify(sym)} (must be space-separated FDT symbols)`
+          `Invalid REQUIRED_DTB_SYMBOLS token for '${codename}': ${JSON.stringify(sym)} (must be ASCII space-separated FDT symbols)`
         );
       }
     }

@@ -212,8 +212,8 @@ class TestVerifyDeviceProfiles(unittest.TestCase):
                 with self.assertRaises(SystemExit):
                     ufw_mod.assert_supported_firmware_device("badfw")
 
-            # 5. Invalid or comma-separated REQUIRED_DTB_SYMBOLS tokens fail the gate
-            for bad_val in ("firmware bad/sym", "firmware,arch_timer"):
+            # 5. Invalid, comma-separated, or non-ASCII-whitespace (NBSP) REQUIRED_DTB_SYMBOLS tokens fail the gate
+            for bad_val in ("firmware bad/sym", "firmware,arch_timer", "firmware\u00a0arch_timer", "\u00a0firmware"):
                 with self.subTest(bad_dtb_symbols=bad_val):
                     bad_sym_dir = _write_synthetic_device(
                         root,

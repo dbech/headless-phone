@@ -1321,7 +1321,8 @@ def _parse_profile_env(env_path: Path) -> dict[str, Any]:
     has_vendor_boot: bool | None = (vals["HAS_VENDOR_BOOT"] == "1") if "HAS_VENDOR_BOOT" in vals else None
     has_vendor_kernel_boot = vals.get("HAS_VENDOR_KERNEL_BOOT", "0") == "1"
     has_dtbo: bool | None = (vals["HAS_DTBO"] == "1") if "HAS_DTBO" in vals else None
-    required_dtb_symbols = vals.get("REQUIRED_DTB_SYMBOLS", "").split()
+    req_dtb_raw = vals.get("REQUIRED_DTB_SYMBOLS", "").strip(" \t\n")
+    required_dtb_symbols = re.split(r"[ \t\n]+", req_dtb_raw) if req_dtb_raw else []
 
     if not products:
         products = [codename]

@@ -684,13 +684,15 @@ def validate_device_profile_dir(
         errors.append(f"{env_path}: {exc}")
         fastboot_products = [codename or dir_name]
 
-    req_dtb_raw = parsed.get("REQUIRED_DTB_SYMBOLS", "").strip()
+    req_dtb_raw = parsed.get("REQUIRED_DTB_SYMBOLS", "").strip(" \t\n")
     if req_dtb_raw:
-        # kernel/build.sh iterates whitespace-separated symbols (`for sym in ${REQUIRED_DTB_SYMBOLS}`);
-        # reject comma-separated lists or invalid FDT symbol tokens.
-        for sym in req_dtb_raw.split():
+        # kernel/build.sh iterates with default Bash IFS ($' \t\n') (`for sym in ${REQUIRED_DTB_SYMBOLS}`);
+        # split only on ASCII [ \t\n]+ so commas and Unicode whitespace (e.g. NBSP) fail closed.
+        for sym in re.split(r"[ \t\n]+", req_dtb_raw):
             if not DTB_SYMBOL_TOKEN_RE.fullmatch(sym):
-                errors.append(f"{env_path}: invalid REQUIRED_DTB_SYMBOLS token: {sym!r} (must be space-separated FDT symbols)")
+                errors.append(
+                    f"{env_path}: invalid REQUIRED_DTB_SYMBOLS token: {sym!r} (must be ASCII space-separated FDT symbols)"
+                )
 
     allow_raw = parsed.get("BOOTCTRL_ALLOW_BOOTLOADERS", "")
     allowed_bootloaders = [item.strip() for item in allow_raw.split(",") if item.strip()]
