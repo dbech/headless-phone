@@ -4,11 +4,19 @@ export const FACTORY_USER = "pixel";
 export const FACTORY_PASSWORD_DOC = "headless";
 export const DEFAULT_CHARGE_START = 55;
 export const DEFAULT_CHARGE_STOP = 70;
+export const DEFAULT_WIFI_AP_IP_CIDR = "10.42.0.1/24";
 
+export type WifiMode = "client" | "ap";
 export type WifiSecurityMode = "wpa2" | "wpa3" | "open";
+export type WifiApBand = "2.4ghz" | "5ghz";
 export type StaticIpTarget = "none" | "wired" | "wifi";
 export type ChargeLimitPreset = "server-safe" | "balanced" | "extended" | "custom";
 export type KismetWebAccessMode = "lan" | "loopback";
+
+export const WIFI_AP_BAND_CONFIG: Record<WifiApBand, { frequency: number; channel: number; label: string }> = {
+  "2.4ghz": { frequency: 2437, channel: 6, label: "2.4 GHz (channel 6)" },
+  "5ghz": { frequency: 5180, channel: 36, label: "5 GHz (channel 36)" },
+};
 
 export interface FrigatePresetConfig {
   enabled: boolean;
@@ -52,10 +60,14 @@ export interface HeadlessConfig {
   lockFactoryPassword: boolean;
 
   wifiEnabled: boolean;
+  wifiMode: WifiMode;
   wifiSsid: string;
   wifiSecurity: WifiSecurityMode;
   wifiPsk: string;
   wifiCountry: string;
+  wifiApBand: WifiApBand;
+  /** Optional IPv4 CIDR for the AP gateway & DHCP server (blank defaults to 10.42.0.1/24). */
+  wifiApIpCidr: string;
 
   staticIpTarget: StaticIpTarget;
   /** Which Linux wired interface glob to bind static IP to when staticIpTarget === "wired". */
@@ -93,10 +105,13 @@ export function createDefaultConfig(): HeadlessConfig {
     disablePasswordAuth: false,
     lockFactoryPassword: true,
     wifiEnabled: false,
+    wifiMode: "client",
     wifiSsid: "",
     wifiSecurity: "wpa2",
     wifiPsk: "",
     wifiCountry: "",
+    wifiApBand: "2.4ghz",
+    wifiApIpCidr: "",
     staticIpTarget: "none",
     wiredMatchGlob: "en*",
     staticIpCidr: "",
@@ -138,8 +153,64 @@ const HOSTNAME_RE = /^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$/;
 const USERNAME_RE = /^[a-z_][a-z0-9_-]{0,31}$/;
 const TIMEZONE_RE = /^[A-Za-z0-9_+-]+(?:\/[A-Za-z0-9_+-]+)*$/;
 const COUNTRY_RE = /^[A-Z]{2}$/;
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+const PRINTABLE_ASCII_RE = /^[\x20-\x7e]+$/;
 const IPV4_RE = /^(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)$/;
 const CIDR4_RE = /^(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\/(?:3[0-2]|[12]?\d)$/;
+const CANONICAL_CIDR4_RE =
+  /^(?:(?:0|[1-9]\d?|1\d\d|2[0-4]\d|25[0-5])\.){3}(?:0|[1-9]\d?|1\d\d|2[0-4]\d|25[0-5])\/(?:0|[1-9]|[12]\d|3[0-2])$/;
+
+export interface ParsedApIpv4Cidr {
+  cidr: string;
+  ip: string;
+  prefix: number;
+  poolOffset: number | null;
+  poolSize: number | null;
+}
+
+export function parseApIpv4Cidr(raw: string): { ok: true; value: ParsedApIpv4Cidr } | { ok: false; error: string } {
+  const cidr = raw.trim() || DEFAULT_WIFI_AP_IP_CIDR;
+  if (!CANONICAL_CIDR4_RE.test(cidr)) {
+    return {
+      ok: false,
+      error: `AP IPv4 address must be a canonical CIDR without leading zeros (for example: ${DEFAULT_WIFI_AP_IP_CIDR}).`,
+    };
+  }
+  const [ipPart, prefixPart] = cidr.split("/") as [string, string];
+  const prefix = Number.parseInt(prefixPart, 10);
+  if (prefix < 8 || prefix > 29) {
+    return { ok: false, error: "AP IPv4 prefix length must be between /8 and /29 so there is room for DHCP clients." };
+  }
+  const octets = ipPart.split(".").map((o) => Number.parseInt(o, 10));
+  const first = octets[0]!;
+  const second = octets[1]!;
+  if (first === 0 || first === 127 || first >= 224 || (first === 169 && second === 254)) {
+    return {
+      ok: false,
+      error: `AP IPv4 address '${ipPart}' cannot use loopback, link-local, multicast, or reserved ranges.`,
+    };
+  }
+  const ipInt = (((octets[0]! << 24) | (octets[1]! << 16) | (octets[2]! << 8) | octets[3]!) >>> 0);
+  const mask = prefix === 0 ? 0 : ((0xffffffff << (32 - prefix)) >>> 0);
+  const network = (ipInt & mask) >>> 0;
+  const broadcast = (network | (~mask >>> 0)) >>> 0;
+  if (ipInt === network || ipInt === broadcast) {
+    return {
+      ok: false,
+      error: `AP IPv4 address '${cidr}' must be a usable host address (not the network or broadcast address).`,
+    };
+  }
+  // For /24 or larger subnets, use a tidy .10..+100 pool (systemd-networkd skips the AP's own IP).
+  // For smaller subnets (/25../29), omit explicit PoolOffset/PoolSize so systemd-networkd auto-sizes.
+  const canonicalIp = octets.join(".");
+  const canonicalCidr = `${canonicalIp}/${prefix}`;
+  const poolOffset = prefix <= 24 ? 10 : null;
+  const poolSize = prefix <= 24 ? 100 : null;
+  return {
+    ok: true,
+    value: { cidr: canonicalCidr, ip: canonicalIp, prefix, poolOffset, poolSize },
+  };
+}
 const CAMERA_TOKEN_RE = /^(?:wide|ultrawide|telephoto|tele|rear|front|front_outer|outer_front|front_inner|inner_front|0|1|0\.2|0\.3|0\.4|1\.5|1\.6)$/;
 const PINNED_REF_RE = /^(?:v[0-9A-Za-z._-]{1,63}|[0-9a-f]{40})$/;
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
@@ -270,8 +341,14 @@ export function validateHeadlessConfig(
 
   if (cfg.wifiEnabled) {
     const ssid = cfg.wifiSsid.trim();
+    const isAp = cfg.wifiMode === "ap";
+    if (cfg.wifiMode !== "client" && cfg.wifiMode !== "ap") {
+      errors.push(`Unsupported Wi-Fi mode: '${String(cfg.wifiMode)}'.`);
+    }
     if (!ssid) {
       errors.push("Wi-Fi SSID is required when Wi-Fi is enabled.");
+    } else if (CONTROL_CHAR_RE.test(ssid)) {
+      errors.push("Wi-Fi SSID cannot contain control characters or newlines.");
     } else if (new TextEncoder().encode(ssid).byteLength > 32) {
       errors.push("Wi-Fi SSID cannot exceed 32 UTF-8 bytes.");
     }
@@ -280,16 +357,35 @@ export function validateHeadlessConfig(
         errors.push("Wi-Fi passphrase is required for WPA2/WPA3 networks.");
       } else if (cfg.wifiPsk.length < 8 || cfg.wifiPsk.length > 63) {
         errors.push("WPA2/WPA3 passphrase must be 8–63 characters.");
+      } else if (!PRINTABLE_ASCII_RE.test(cfg.wifiPsk)) {
+        errors.push("WPA2/WPA3 passphrase must contain printable ASCII characters only.");
+      } else if (isAp && cfg.wifiPsk.includes('"')) {
+        errors.push('Access point passphrase cannot contain double quotes (").');
       }
     }
     const cc = cfg.wifiCountry.trim().toUpperCase();
     if (cc && !COUNTRY_RE.test(cc)) {
       errors.push("Wi-Fi country code must be a 2-letter ISO-3166-1 alpha-2 code (e.g. US, AU, GB, DE).");
     }
+    if (isAp) {
+      if (!(cfg.wifiApBand in WIFI_AP_BAND_CONFIG)) {
+        errors.push(`Unsupported Wi-Fi AP band: '${String(cfg.wifiApBand)}'.`);
+      } else if (cfg.wifiApBand === "5ghz" && !cc) {
+        errors.push("A 2-letter Country code (e.g. US, AU, DE) is required for a 5 GHz Access Point.");
+      }
+      const apIp = parseApIpv4Cidr(cfg.wifiApIpCidr);
+      if (!apIp.ok) {
+        errors.push(apIp.error);
+      }
+    }
   }
 
   if (cfg.staticIpTarget === "wifi" && !cfg.wifiEnabled) {
     errors.push("Static IP target is set to Wi-Fi, but Wi-Fi is disabled.");
+  } else if (cfg.staticIpTarget === "wifi" && cfg.wifiMode === "ap") {
+    errors.push(
+      "Static IP on Wi-Fi is only available in Wi-Fi client mode; set the Access Point address in Wi-Fi settings instead."
+    );
   }
 
   if (cfg.staticIpTarget !== "none") {

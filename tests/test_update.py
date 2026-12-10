@@ -3969,6 +3969,16 @@ class TestHeadlessUpdateSystemOverlay(unittest.TestCase):
             ):
                 self.assertNotIn(["systemctl", "restart", blocked], h.commands, f"{blocked} must never be restarted")
 
+            # Wi-Fi AP provisioned files and service stay protected across OTA upgrades.
+            for protected in (
+                "/etc/headless-phone/wifi-ap-wpa.conf",
+                "/etc/systemd/network/05-headless-wifi-ap.network",
+                "/etc/systemd/system/headless-wifi-ap.service",
+            ):
+                self.assertIn(protected, hupd.SYSTEM_DENYLIST_EXACT)
+            self.assertIn("headless-wifi-ap.service", hupd.NEVER_RESTART_SERVICES)
+            self.assertIn("wpa_supplicant-nl80211@.service", hupd.NEVER_RESTART_SERVICES)
+
             # Enabled + active safe unit WAS restarted!
             self.assertIn(["systemctl", "restart", "headless-enabled-active.service"], h.commands)
 

@@ -1457,8 +1457,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--password", default=None, help="Optional admin password override")
     parser.add_argument("--ssh-key", action="append", default=[], help="Optional SSH public key or .pub file (repeatable)")
     parser.add_argument("--disable-password-auth", action="store_true", help="Opt-in: disable SSH password auth (requires --ssh-key)")
-    parser.add_argument("--wifi-ssid", default=None, help="Optional Wi-Fi SSID (Phase 3+)")
+    parser.add_argument("--wifi-mode", choices=["client", "ap"], default=None, help="Optional Wi-Fi mode: client (default) or ap (hotspot)")
+    parser.add_argument("--wifi-ssid", default=None, help="Optional Wi-Fi SSID")
+    parser.add_argument("--wifi-security", choices=["wpa2", "wpa3", "open"], default=None, help="Optional Wi-Fi security (wpa2, wpa3, open)")
     parser.add_argument("--wifi-psk", default=None, help="Optional Wi-Fi passphrase")
+    parser.add_argument("--wifi-country", default=None, help="Optional 2-letter Wi-Fi regulatory country code")
+    parser.add_argument("--wifi-ap-band", choices=["2.4ghz", "5ghz"], default=None, help="Optional AP band when --wifi-mode ap (2.4ghz or 5ghz)")
+    parser.add_argument("--wifi-ap-ip", default=None, help="Optional AP IPv4 CIDR when --wifi-mode ap (default: 10.42.0.1/24)")
     parser.add_argument("--static-ip", default=None, help="Optional wired CIDR (e.g. 192.168.88.50/24)")
     parser.add_argument("--gateway", default=None, help="Optional default gateway for --static-ip")
     parser.add_argument("--dns", action="append", default=[], help="Optional DNS server IP (repeatable)")
@@ -1609,8 +1614,13 @@ def main(argv: list[str] | None = None) -> int:
             args.password is not None,
             args.ssh_key,
             args.disable_password_auth,
+            args.wifi_mode,
             args.wifi_ssid,
+            args.wifi_security,
             args.wifi_psk is not None,
+            args.wifi_country,
+            args.wifi_ap_band,
+            args.wifi_ap_ip,
             args.static_ip,
             args.gateway,
             args.dns,
@@ -1661,10 +1671,20 @@ def main(argv: list[str] | None = None) -> int:
                 cfg["password"] = args.password
             if args.disable_password_auth:
                 cfg["disable_password_auth"] = True
+            if args.wifi_mode:
+                cfg["wifi_mode"] = args.wifi_mode
             if args.wifi_ssid:
                 cfg["wifi_ssid"] = args.wifi_ssid
+            if args.wifi_security:
+                cfg["wifi_security"] = args.wifi_security
             if args.wifi_psk is not None:
                 cfg["wifi_psk"] = args.wifi_psk
+            if args.wifi_country:
+                cfg["wifi_country"] = args.wifi_country
+            if args.wifi_ap_band:
+                cfg["wifi_ap_band"] = args.wifi_ap_band
+            if args.wifi_ap_ip:
+                cfg["wifi_ap_ip"] = args.wifi_ap_ip
             if args.static_ip:
                 cfg["static_ip"] = args.static_ip
             if args.gateway:

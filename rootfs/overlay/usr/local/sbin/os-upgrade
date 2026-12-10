@@ -126,6 +126,9 @@ SYSTEM_DENYLIST_EXACT: frozenset[str] = frozenset(
         "/etc/headless-phone/charge-limit.conf",
         "/etc/headless-phone/brownout-guard.conf",
         "/etc/headless-phone/update.conf",
+        "/etc/headless-phone/wifi-ap-wpa.conf",
+        "/etc/systemd/network/05-headless-wifi-ap.network",
+        "/etc/systemd/system/headless-wifi-ap.service",
     }
 )
 
@@ -152,6 +155,8 @@ NEVER_RESTART_SERVICES: frozenset[str] = frozenset(
         "systemd-resolved.service",
         "wpa_supplicant.service",
         "wpa_supplicant@.service",
+        "wpa_supplicant-nl80211@.service",
+        "headless-wifi-ap.service",
         "NetworkManager.service",
         "usb-role.service",
         "mount-vendor.service",

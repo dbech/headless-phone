@@ -9,6 +9,8 @@ import {
   DEFAULT_CHARGE_START,
   DEFAULT_CHARGE_STOP,
   FACTORY_USER,
+  WIFI_AP_BAND_CONFIG,
+  parseApIpv4Cidr,
   resolveChargeThresholds,
   validateHeadlessConfig,
   type HeadlessConfig,
@@ -209,6 +211,117 @@ function buildFrigateServiceUnit(): string {
     "StandardError=inherit",
     "Restart=no",
   ].join("\n") + "\n";
+}
+
+function formatWpaSupplicantSsid(ssid: string): string {
+  // Use plain double-quoted ASCII when safe; otherwise encode exact UTF-8 bytes as unquoted hex
+  // so quotes, backslashes, '#', and non-ASCII characters can never break or inject wpa_supplicant.conf.
+  if (/^[A-Za-z0-9 ._:@+-]+$/.test(ssid)) {
+    return `"${ssid}"`;
+  }
+  const bytes = new TextEncoder().encode(ssid);
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function buildWifiApWpaConfig(cfg: HeadlessConfig, mask: boolean): string {
+  const ssid = cfg.wifiSsid.trim();
+  const cc = cfg.wifiCountry.trim().toUpperCase();
+  const band = WIFI_AP_BAND_CONFIG[cfg.wifiApBand];
+  const lines = [
+    "# Managed by headless-phone first-boot cloud-init seed (Wi-Fi Access Point mode).",
+    "ctrl_interface=DIR=/run/wpa_supplicant GROUP=netdev",
+    "ap_scan=2",
+    "p2p_disabled=1",
+  ];
+  if (cc) {
+    lines.push(`country=${cc}`);
+  }
+  if (cfg.wifiSecurity !== "open") {
+    lines.push("sae_pwe=2");
+  }
+  lines.push("network={");
+  lines.push(`    ssid=${formatWpaSupplicantSsid(ssid)}`);
+  lines.push("    mode=2");
+  lines.push(`    frequency=${band.frequency}`);
+  if (cfg.wifiSecurity === "open") {
+    lines.push("    key_mgmt=NONE");
+  } else if (cfg.wifiSecurity === "wpa3") {
+    lines.push("    proto=RSN");
+    lines.push("    key_mgmt=SAE");
+    lines.push("    pairwise=CCMP");
+    lines.push("    ieee80211w=2");
+    lines.push(`    psk="${mask ? "••••••••" : cfg.wifiPsk}"`);
+  } else {
+    lines.push("    proto=RSN");
+    lines.push("    key_mgmt=WPA-PSK SAE");
+    lines.push("    pairwise=CCMP");
+    lines.push("    ieee80211w=1");
+    lines.push(`    psk="${mask ? "••••••••" : cfg.wifiPsk}"`);
+  }
+  lines.push("}");
+  return lines.join("\n") + "\n";
+}
+
+function buildWifiApNetworkUnit(cfg: HeadlessConfig): string {
+  const parsed = parseApIpv4Cidr(cfg.wifiApIpCidr);
+  if (!parsed.ok) {
+    throw new Error(parsed.error);
+  }
+  const { cidr, poolOffset, poolSize } = parsed.value;
+  const lines = [
+    "# Managed by headless-phone first-boot cloud-init seed (Wi-Fi Access Point mode).",
+    "[Match]",
+    "Name=wlan0",
+    "",
+    "[Link]",
+    "RequiredForOnline=no",
+    "",
+    "[Network]",
+    `Address=${cidr}`,
+    "DHCPServer=yes",
+    "ConfigureWithoutCarrier=yes",
+    "KeepConfiguration=static",
+    "MulticastDNS=no",
+    "",
+    "[DHCPServer]",
+  ];
+  if (poolOffset !== null && poolSize !== null) {
+    lines.push(`PoolOffset=${poolOffset}`);
+    lines.push(`PoolSize=${poolSize}`);
+  }
+  lines.push("EmitDNS=no", "EmitRouter=no", "DefaultLeaseTimeSec=12h");
+  return lines.join("\n") + "\n";
+}
+
+function buildWifiApServiceUnit(country: string): string {
+  const cc = country.trim().toUpperCase();
+  const lines = [
+    "[Unit]",
+    "Description=Headless-phone Wi-Fi Access Point (wlan0)",
+    "After=mount-vendor.service headless-mount-vendor.service sys-subsystem-net-devices-wlan0.device systemd-networkd.service",
+    "Wants=sys-subsystem-net-devices-wlan0.device systemd-networkd.service",
+    "Conflicts=wpa_supplicant@wlan0.service wpa_supplicant-nl80211@wlan0.service",
+    "Before=network-online.target",
+    "",
+    "[Service]",
+    "Type=simple",
+    "ExecStartPre=-/usr/sbin/rfkill unblock wifi",
+  ];
+  if (cc) {
+    lines.push(`ExecStartPre=-/usr/sbin/iw reg set ${cc}`);
+  }
+  lines.push(
+    `ExecStartPre=/bin/sh -c 'for _ in $(seq 1 30); do [ -d /sys/class/net/wlan0 ] && exit 0; sleep 0.5; done; echo "[headless-wifi-ap] wlan0 not found" >&2; exit 1'`,
+    "ExecStartPre=-/bin/rm -f /run/wpa_supplicant/wlan0",
+    "ExecStart=/usr/sbin/wpa_supplicant -c /etc/headless-phone/wifi-ap-wpa.conf -D nl80211 -i wlan0",
+    "ExecReload=/bin/kill -HUP $MAINPID",
+    "Restart=on-failure",
+    "RestartSec=3",
+    "",
+    "[Install]",
+    "WantedBy=multi-user.target"
+  );
+  return lines.join("\n") + "\n";
 }
 
 function buildFrigateTimerUnit(): string {
@@ -465,6 +578,10 @@ export function buildNoCloudSeed(
 
   // Non-deferred write_files (executed in cloud-config.service, before charge-limit.service).
   const writeFiles: Array<{ path: string; permissions: string; owner: string; content: string }> = [];
+  const hasWifi = cfg.wifiEnabled && Boolean(cfg.wifiSsid.trim());
+  const hasWifiClient = hasWifi && cfg.wifiMode === "client";
+  const hasWifiAp = hasWifi && cfg.wifiMode === "ap";
+
   const { start, stop } = resolveChargeThresholds(cfg);
   if (options?.supportsChargeLimit !== false && (start !== DEFAULT_CHARGE_START || stop !== DEFAULT_CHARGE_STOP)) {
     writeFiles.push({
@@ -472,6 +589,27 @@ export function buildNoCloudSeed(
       permissions: "0644",
       owner: "root:root",
       content: `CHARGE_START=${start}\nCHARGE_STOP=${stop}\n`,
+    });
+  }
+
+  if (hasWifiAp) {
+    writeFiles.push({
+      path: "/etc/headless-phone/wifi-ap-wpa.conf",
+      permissions: "0600",
+      owner: "root:root",
+      content: buildWifiApWpaConfig(cfg, mask),
+    });
+    writeFiles.push({
+      path: "/etc/systemd/network/05-headless-wifi-ap.network",
+      permissions: "0644",
+      owner: "root:root",
+      content: buildWifiApNetworkUnit(cfg),
+    });
+    writeFiles.push({
+      path: "/etc/systemd/system/headless-wifi-ap.service",
+      permissions: "0644",
+      owner: "root:root",
+      content: buildWifiApServiceUnit(cfg.wifiCountry),
     });
   }
 
@@ -535,6 +673,11 @@ export function buildNoCloudSeed(
   if (username !== FACTORY_USER || lockFactory) {
     runcmd.push(`passwd -l ${FACTORY_USER}`);
   }
+  if (hasWifiAp) {
+    runcmd.push(
+      "systemctl daemon-reload && (networkctl reload 2>/dev/null || true) && (networkctl reconfigure wlan0 2>/dev/null || true) && systemctl enable --now --no-block headless-wifi-ap.service"
+    );
+  }
   const enabledTimers: string[] = [];
   if (cfg.frigate.enabled) enabledTimers.push("frigate-bootstrap.timer");
   if (cfg.kismet.enabled) enabledTimers.push("kismet-bootstrap.timer");
@@ -553,10 +696,11 @@ export function buildNoCloudSeed(
   };
 
   // 3. Optional network-config (Netplan v2 -> systemd-networkd + wpa_supplicant).
-  const hasWifi = cfg.wifiEnabled && Boolean(cfg.wifiSsid.trim());
+  // In Wi-Fi AP mode we still emit explicit ethernets: stanzas (without wifis: wlan0:)
+  // so cloud-init never falls back to generating an auto-DHCP profile on wlan0/dummy0.
   const hasStatic = cfg.staticIpTarget !== "none" && Boolean(cfg.staticIpCidr.trim());
 
-  if (hasWifi || hasStatic) {
+  if (hasWifiClient || hasWifiAp || hasStatic) {
     const nc: string[] = ["version: 2", "renderer: networkd", "ethernets:"];
     const wiredStanzas: Array<{ name: string; pattern: "en*" | "eth*" }> = [
       { name: "wired-en", pattern: "en*" },
@@ -591,7 +735,7 @@ export function buildNoCloudSeed(
       }
     }
 
-    if (hasWifi) {
+    if (hasWifiClient) {
       const ssid = cfg.wifiSsid.trim();
       const cc = cfg.wifiCountry.trim().toUpperCase();
       const staticWifi = hasStatic && cfg.staticIpTarget === "wifi";

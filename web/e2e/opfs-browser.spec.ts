@@ -105,9 +105,16 @@ test("renders the 3-step installer, gates experimental devices and Frigate, expo
   await expect(page.getByText("headless-phone-boot-raven.tar.zst")).toBeVisible();
   await expect(page.getByText("userdata-raven.simg.zst")).toBeVisible();
 
-  // First-boot settings + password visibility toggles + Frigate gate for v0.1.0 inside More options.
+  // First-boot settings + Wi-Fi client/AP mode switch + password visibility toggles + Frigate gate for v0.1.0 inside More options.
   await page.getByLabel("Hostname").fill("raven-e2e");
   await page.getByRole("switch", { name: "Wi-Fi" }).check();
+  const wifiModeSelect = page.getByRole("combobox", { name: "Mode", exact: true });
+  await expect(wifiModeSelect).toHaveValue("client");
+  await wifiModeSelect.selectOption("ap");
+  await expect(page.getByRole("combobox", { name: "Band", exact: true })).toHaveValue("2.4ghz");
+  await expect(page.getByLabel("AP IPv4 address", { exact: true })).toHaveAttribute("placeholder", "10.42.0.1/24");
+  await wifiModeSelect.selectOption("client");
+  await expect(page.getByLabel("AP IPv4 address", { exact: true })).toHaveCount(0);
   const pskInput = page.getByLabel("Passphrase", { exact: true });
   await pskInput.fill("sample-wifi-pass");
   await expect(pskInput).toHaveAttribute("type", "password");

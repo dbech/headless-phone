@@ -81,9 +81,14 @@ ssh_authorized_keys:
 disable_password_auth: true       # Requires >= 1 valid SSH key; sets ssh_pwauth: false
 instance_id: pixel-node1-v1       # Optional explicit NoCloud instance-id
 
-# Optional Wi-Fi (wlan0, DHCPv4, optional: true)
+# Optional Wi-Fi (wlan0 — client mode via Netplan/DHCPv4, or AP mode via wpa_supplicant + systemd-networkd DHCPServer)
+wifi_mode: "client"               # "client" (default) or "ap" (local hotspot)
 wifi_ssid: "MyHomeWiFi"
-wifi_psk: "MyWifiPassphrase"      # Omit for open networks
+wifi_security: "wpa2"             # "wpa2" (WPA2/WPA3 transition), "wpa3" (SAE only), or "open"
+wifi_psk: "MyWifiPassphrase"      # Omit when wifi_security is "open"
+# wifi_country: "US"              # Optional 2-letter ISO-3166-1 alpha-2 regulatory code
+# wifi_ap_band: "2.4ghz"          # AP mode only: "2.4ghz" (ch 6, default) or "5ghz" (ch 36)
+# wifi_ap_ip: "10.42.0.1/24"      # AP mode only: gateway IPv4 CIDR for built-in DHCP server
 
 # Optional static IPv4 for wired Ethernet (matches both en* and eth*)
 static_ip: "192.168.1.50/24"

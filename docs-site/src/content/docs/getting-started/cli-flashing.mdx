@@ -201,7 +201,12 @@ Sony Xperia 1 IV hardware reports regional fastboot product names (`XQ-CT72`, `X
 | `--hostname`, `--user`, `--password` | Override hostname, admin user (default `pixel`), or password. |
 | `--ssh-key <STR_OR_PATH>` | Repeatable. SSH public key string or path to `.pub` file. |
 | `--disable-password-auth` | Set `ssh_pwauth: false` (hard-fails if no valid SSH key is provided). |
-| `--wifi-ssid`, `--wifi-psk` | Wi-Fi credentials for `wlan0` (omit `--wifi-psk` for open networks). |
+| `--wifi-mode {client,ap}` | Wi-Fi operating mode for `wlan0`: `client` (default, join a network) or `ap` (local hotspot with built-in `systemd-networkd` DHCP server). |
+| `--wifi-ssid`, `--wifi-psk` | Wi-Fi network name and passphrase (`8–63` printable ASCII chars; required for `wpa2`/`wpa3`, omit with `--wifi-security open`). |
+| `--wifi-security {wpa2,wpa3,open}` | Wi-Fi security (`wpa2` = WPA2/WPA3 transition, `wpa3` = SAE only, `open` = unencrypted). AP mode defaults to `wpa2` and fails closed without a passphrase unless `open` is explicit. |
+| `--wifi-country <CC>` | Optional 2-letter ISO-3166-1 alpha-2 regulatory country code (e.g. `US`, `AU`, `DE`). |
+| `--wifi-ap-band {2.4ghz,5ghz}` | AP mode only: `2.4ghz` (channel 6, default) or `5ghz` (channel 36; requires `--wifi-country`). |
+| `--wifi-ap-ip <CIDR>` | AP mode only: IPv4 gateway/subnet CIDR for the AP DHCP server (default `10.42.0.1/24`). |
 | `--static-ip <CIDR>`, `--gateway <IP>`, `--dns <IP>` | Static IPv4 config for wired interfaces (`en*` and `eth*`); `--dns` is repeatable. |
 | `--keep-stock-partition <PART>` | Repeatable (`init_boot`, `vendor_boot`, `vendor_kernel_boot`, `dtbo`). Explicitly allow omitting an existing device boot partition. |
 | `--ram-boot` | Non-destructive RAM-only boot (`fastboot boot boot.img`). Cannot combine with `--slot`, `--userdata`, or `--vbmeta` *(unsupported on bootloaders that disable `fastboot boot`, such as Sony SM8450 ABL)*. |
