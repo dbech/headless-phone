@@ -11,43 +11,56 @@ import { Aside, Steps, Tabs, TabItem } from '@astrojs/starlight/components';
 
 <Steps>
 
-1. **Run non-destructive hardware triage (`tools/triage.py`)**
+1. **Run two-pass non-destructive hardware triage (`tools/triage.py`)**
 
-   Connect the target phone (with ADB enabled on stock Android/GrapheneOS, in fastboot mode, and/or with a downloaded factory image zip) and generate a draft profile automatically:
+   `tools/triage.py` probes whichever mode(s) are currently attached (it does not reboot between modes) and writes per-serial bundles to `build/triage/<serial>/`. Run Pass 1 in ADB and Pass 2 in bootloader fastboot to auto-merge both into one `triage-summary.json` and `device.env.draft`:
 
    ```bash
-   # Capture ADB probes (cmdline, bootconfig, modules, block devices, sysfs)
-   # and fastboot partition geometry into build/triage/<serial>/
-   python tools/triage.py --capture-profile --save
+   # Pass 1 (stock Android with authorized ADB): capture cmdline, bootconfig,
+   # modules, block devices, and sysfs layout into build/triage/<serial>/
+   python3 tools/triage.py --capture-profile --save
 
-   # Also inspect a local factory image zip or unpacked boot images (works offline;
-   # streams nested zips on disk without loading into RAM)
-   python tools/triage.py --capture-profile --inspect-images path/to/factory-image.zip
+   # Reboot into bootloader fastboot (verify is-userspace: no, NOT fastbootd)
+   adb reboot bootloader
+
+   # Pass 2 (bootloader fastboot): merge partition geometry into build/triage/<serial>/
+   # (add --inspect-images path/to/factory-image.zip here to merge stock image headers
+   #  into the same device bundle; running --inspect-images offline with no device
+   #  attached only writes a separate build/triage/<stem>/ bundle when combined with
+   #  --save, --capture-profile, or --out. If ADB and fastboot report different
+   #  serials, reconcile the two subdirectories manually.)
+   python3 tools/triage.py --capture-profile --save
    ```
 
-   `tools/triage.py` inspects `ANDROID!` (v0–v4), `VNDRBOOT` (v3–v4 + ramdisk fragments + bootconfig), `DTBO`, and `AVB0` headers, classifies the partition layout (`header-v4-5part`, `header-v4-init-boot`, `header-v4-classic`, `header-v2-legacy`), infers `KERNEL_BACKEND` (`grapheneos-6.1`, `grapheneos-6.18`, or `mainline`), and writes `triage-summary.json` plus a ready-to-review **`device.env.draft`** (safely keeping `BOOTCTRL_BACKEND="none"` and `BOOTCTRL_ALLOW_BOOTLOADERS=""` until hardware-verified).
+   `tools/triage.py` inspects `ANDROID!` (v0–v4), `VNDRBOOT` (v3–v4 + ramdisk fragments + bootconfig), `DTBO`, and `AVB0` headers, classifies the partition layout (`header-v4-5part`, `header-v4-vendor-kernel-boot`, `header-v4-init-boot`, `header-v4-classic`, `header-v2-legacy`), infers `KERNEL_BACKEND` (`grapheneos-6.1`, `grapheneos-6.18`, or `mainline`), and writes `triage-summary.json` plus a ready-to-review **`device.env.draft`** (safely keeping `BOOTCTRL_BACKEND="none"` and `BOOTCTRL_ALLOW_BOOTLOADERS=""` until hardware-verified).
 
 2. **Create `devices/<codename>/device.env` and `modules.boot`**
 
-   Copy `device.env.draft` (or an existing sibling like `devices/raven/device.env` for Pixel Kleaf or `devices/pdx223/device.env` for mainline Qualcomm) to `devices/<codename>/device.env`, review all partition sizes, kernel offsets, cmdline, `FASTBOOT_PRODUCTS` aliases, and deferred vendor modules, and author `devices/<codename>/modules.boot` listing the Stage 1 modules needed to reach UFS/eMMC storage, USB-C/TCPCI, thermal, and the watchdog (or leave `modules.boot` empty if all Stage 1 drivers are compiled built-in `=y` via `devices/<codename>/kernel.fragment`).
+   Copy `device.env.draft` (or an existing sibling like `devices/raven/device.env`, `devices/rango/device.env`, or `devices/pdx223/device.env`) to `devices/<codename>/device.env`, review all partition sizes, kernel offsets, cmdline, `FASTBOOT_PRODUCTS` aliases, and deferred vendor modules, and author `devices/<codename>/modules.boot` listing the Stage 1 modules needed to reach UFS/eMMC storage, USB-C/TCPCI, thermal, and the watchdog (or leave `modules.boot` empty if all Stage 1 drivers are compiled built-in `=y` via `devices/<codename>/kernel.fragment`). See [Building From Source](/porting/building-from-source/) for host toolchain prerequisites.
 
-3. **Validate an unmodified baseline kernel first**
+3. **Validate Stage 1 early boot (`SHELL_MODE=1`) without touching `userdata`**
 
-   Before applying custom Kconfig or patches, verify the upstream kernel boots cleanly with `SHELL_MODE=1` (USB serial recovery shell) so you never risk touching `userdata`:
+   Verify the kernel boots cleanly into the USB CDC ACM recovery shell (`SHELL_MODE=1`) before touching `userdata`. Use `BUILD_MODE=baseline` where an unmodified upstream kernel boots directly (`raven`, `oriole`), or the minimum bootable `BUILD_MODE=custom` where device patches/fragments are required (`pdx223`, `rango` — CI explicitly rejects baseline builds for both). Pick the target slot from live `fastboot getvar current-slot` and your recovery plan (the opposite inactive slot on A/B devices, keeping stock boot partitions untouched; use `--slot none` on non-A/B CLI targets). Pass `--vbmeta` on fresh slots where stock AVB verification is still enabled (`tools/flash.py --dry-run` validates local files and prints the flash plan without touching USB, while live `product`/lock/partition-size preflight runs on the actual flash):
 
    ```bash
-   BUILD_MODE=baseline kernel/build.sh <codename>
+   # Use BUILD_MODE=baseline on raven/oriole, or BUILD_MODE=custom where patches/fragments are mandatory
+   BUILD_MODE=custom kernel/build.sh <codename>
    SHELL_MODE=1 initramfs/build.sh <codename>
-   python tools/flash.py --boot-dir out/<codename>/boot --slot b --reboot
+
+   # Preview the local flash plan first, then flash the chosen bring-up slot
+   # (add --vbmeta path/to/vbmeta.img on a fresh slot where AVB is still enabled;
+   #  avoid `fastboot boot` on bootloaders like Sony SM8450 ABL that disable it)
+   python3 tools/flash.py --boot-dir out/<codename>/boot --slot <inactive-slot> --dry-run
+   python3 tools/flash.py --boot-dir out/<codename>/boot --slot <inactive-slot> --reboot
    ```
 
-4. **Build custom kernel + Debian rootfs & sync WebUSB catalog**
+4. **Build custom kernel + Debian rootfs, confirm the `userdata` wipe checkpoint & sync WebUSB**
 
-   Run the full custom build (`kernel/build.sh`, `initramfs/build.sh`, `rootfs/build.sh`), test live on hardware, and verify the WebUSB installer's auto-synced device catalog (`cd web && pnpm run sync-devices && pnpm run test`).
+   Run the full custom build (`kernel/build.sh`, `initramfs/build.sh`, `rootfs/build.sh`). **Before your first CLI `--userdata` flash or WebUSB install**, confirm you have a factory backup/recovery plan, explicit authorization to wipe Android's shared `userdata` partition (on A/B devices, preserving stock boot partitions on the opposite slot preserves only its boot chain, not `userdata`; on non-A/B `--slot none` devices there is no fallback stock slot), and a recorded target slot. After confirming cold-boot Debian, hardware parity, and (on A/B devices; WebUSB preflight enforces `slot-count === 2`) a real browser WebUSB install against the experimental profile, sync and test the WebUSB catalog (`cd web && pnpm run sync-devices && pnpm run typecheck && pnpm run test && pnpm run test:browser && pnpm run build`).
 
-5. **Verify A/B boot control last (anti-rollback safety)**
+5. **Qualify OTA & A/B boot control separately (anti-rollback safety)**
 
-   Keep `BOOTCTRL_BACKEND="none"` and `BOOTCTRL_ALLOW_BOOTLOADERS=""` while iterating. Only after confirming clean multi-reboot stability and matching bootloaders on both slots should you enable `devinfo`, `gpt-ab`, or `bcb` and pin `BOOTCTRL_ALLOW_BOOTLOADERS`.
+   Keep `BOOTCTRL_BACKEND="none"` and `BOOTCTRL_ALLOW_BOOTLOADERS=""` while iterating. While `BOOTCTRL_BACKEND="none"`, each reboot decrements the bootloader's A/B slot retry counter — check `fastboot getvar slot-retry-count:<slot>` / `slot-successful:<slot>` before multi-reboot/OTA cycles and re-run `fastboot --set-active=<debian-slot>` to refresh retries (if the device unexpectedly falls back to stock Android against Debian's `userdata`, never accept a factory-reset prompt: return to fastboot and `--set-active=<debian-slot>`). Verify checksummed `same-slot` OTA (`os-upgrade apply --slot-policy same-slot` + cold boot + boot/kernel `os-upgrade rollback --reboot` + cold boot) while leaving the opposite stock slot untouched (verified same-slot devices such as `pdx223` may retain `BOOTCTRL_BACKEND="none"`). Only enable `devinfo`, `gpt-ab`, or `bcb` after read-only inspection (`sudo mark-boot-ok --backend <candidate> --inspect`), a controlled active-slot write + read-back, multi-reboot retry-counter/anti-rollback checks, and pinning `BOOTCTRL_ALLOW_BOOTLOADERS` (qualify cross-slot `BOOTCTRL_ALLOW_SLOT_SWITCH="1"` separately).
 
 </Steps>
 
@@ -103,6 +116,44 @@ Every profile is a bash-sourceable `KEY="VALUE"` file validated in CI (`source k
     VENDOR_BLACKLIST_MODULES="bcmdhd4389 aoc_core ..."
     VENDOR_MODPROBE_OPTIONS="options aoc_core aoc_autoload_firmware=1"
     WATCHDOG_MODULE="s3c2410_wdt"
+    ```
+  </TabItem>
+
+  <TabItem label="Pixel 10 Pro Fold (rango / grapheneos-6.18)">
+    ```bash title="devices/rango/device.env (key fields)"
+    DEVICE_CODENAME="rango"
+    DEVICE_NAME="Google Pixel 10 Pro Fold"
+    DEVICE_ARCH="arm64"
+    DEVICE_SOC="lga"
+
+    # Kernel backend: GrapheneOS 17-qpr2-muzel (Linux 6.18.66 LTS, Kleaf)
+    KERNEL_BACKEND="grapheneos-6.18"
+    KLEAF_TARGET="rango"
+    KLEAF_BUILD_SCRIPT="build_rango.sh"
+
+    # 5-partition Android Header v4 layout (boot, init_boot, vendor_boot, vendor_kernel_boot, dtbo)
+    BOOT_HEADER_VERSION="4"
+    HAS_INIT_BOOT="1"
+    HAS_VENDOR_BOOT="1"
+    HAS_VENDOR_KERNEL_BOOT="1"
+    HAS_DTBO="1"
+    RAMDISK_COMPRESSION="lz4"
+    BOOT_PARTITION_SIZE="67108864"
+    INIT_BOOT_PARTITION_SIZE="8388608"
+    VENDOR_BOOT_PARTITION_SIZE="67108864"
+    VENDOR_KERNEL_BOOT_PARTITION_SIZE="67108864"
+    DTBO_PARTITION_SIZE="16777216"
+    VENDOR_BOOT_PAGESIZE="2048"
+
+    # Artifacts, storage, and verified active-slot devinfo bootctrl (same-slot OTA)
+    DTB_FILES="lga-a0.dtb lga-b0.dtb"
+    DTBO_FILE="dtbo.img"
+    KERNEL_IMAGE="Image.lz4"
+    BOOT_DEVICE="3c400000.ufs"
+    WATCHDOG_MODULE="google_wdt"
+    BOOTCTRL_BACKEND="devinfo"
+    BOOTCTRL_ALLOW_BOOTLOADERS="${RANGO_BOOTLOADER_VERSION:-deepspace-17.4-16433848}"
+    BOOTCTRL_ALLOW_SLOT_SWITCH="0"
     ```
   </TabItem>
 
@@ -180,7 +231,8 @@ Every profile is a bash-sourceable `KEY="VALUE"` file validated in CI (`source k
 | Layout | Devices | Partitions Built |
 |---|---|---|
 | **Header v4 Classic (3-part)** | Pixel 6 (`raven`, `oriole`, `bluejay`), Sony Xperia 1 IV (`pdx223`) | `boot.img` (kernel + generic ramdisk), `vendor_boot.img` (`platform` + optional `dlkm` + DTB + bootconfig), `dtbo.img` *(optional `AVB_HASH_FOOTER=1` & `VENDOR_BOOT_SINGLE_PLATFORM_RAMDISK=1`)* |
-| **Header v4 Split `init_boot` (5-part)** | Pixel 10 Pro Fold (`rango`, **verified live**), Pixel 7–10 (`pantah`, `shusky`, `caimito`, …) | `boot.img` (kernel only, `Image.lz4`), `init_boot.img` (generic BusyBox + `/init` ramdisk), `vendor_boot.img` (vendor cmdline + bootconfig), `vendor_kernel_boot.img` (DTBs `lga-{a0,b0}.dtb` + 130 Stage-1 modules on `rango`), `dtbo.img` |
+| **Header v4 Split `init_boot` (4-part)** | Pixel 7–9 & Android 13–15 GKI devices without `vendor_kernel_boot` (`pantah`, `shusky`, `caimito`, …) | `boot.img` (kernel only), `init_boot.img` (generic BusyBox + `/init` ramdisk), `vendor_boot.img` (DTB + vendor cmdline + bootconfig + early-boot modules), `dtbo.img` |
+| **Header v4 Split `init_boot` + `vendor_kernel_boot` (5-part)** | Pixel 10 Pro Fold (`rango`, **verified live**), other Pixel 10 series (`mustang`, `blazer`, `frankel`) | `boot.img` (kernel only, `Image.lz4`), `init_boot.img` (generic BusyBox + `/init` ramdisk), `vendor_boot.img` (vendor cmdline + bootconfig), `vendor_kernel_boot.img` (DTBs `lga-{a0,b0}.dtb` + 130 Stage-1 modules on `rango`), `dtbo.img` |
 | **Header v3** | Android 11–12 GKI devices | `boot.img`, `vendor_boot.img` (single vendor ramdisk), `dtbo.img` |
 | **Header v2 Legacy / Mainline** | Pixel 4 (`flame`), older mainline phones | Monolithic `boot.img` (merged ramdisk + `--dtb`), optional `dtbo.img` |
 
@@ -263,13 +315,17 @@ GrapheneOS Kleaf trees (`grapheneos-6.1` / `grapheneos-6.18`) split kernel code 
 
 ## Feature Parity Checklist for New Devices
 
-Every new device port should stay as close to feature parity with Pixel 6 Pro (`raven`), Pixel 10 Pro Fold (`rango`), and Sony Xperia 1 IV (`pdx223`) as the hardware and kernel allow. Work through the full 7-stage checklist in [`docs/device-parity-checklist.md`](https://github.com/dbech/headless-phone/blob/master/docs/device-parity-checklist.md) (and contributor invariants in [`AGENTS.md`](https://github.com/dbech/headless-phone/blob/master/AGENTS.md)) before marking a device verified:
+Booting Debian is Milestone 1, not done. Every new device port must achieve as close to full feature parity with Pixel 6 Pro (`raven`), Pixel 10 Pro Fold (`rango`), and Sony Xperia 1 IV (`pdx223`) as its hardware and kernel drivers allow — with **zero detection-only stubs** and **real-hardware verification before promotion**. Work through all 7 stages in [`docs/device-parity-checklist.md`](https://github.com/dbech/headless-phone/blob/master/docs/device-parity-checklist.md) and [`AGENTS.md`](https://github.com/dbech/headless-phone/blob/master/AGENTS.md):
 
-1. **Unified Hardware CLIs (`/usr/local/bin/*`):** Extend existing CLIs (`hw-status`, `flashlight`, `hw-buttons`, `audio-ctl`, `bt-ctl`, `nfc-ctl`, `wireless-power`, `power-metrics`) with standard Linux kernel backends (LED sysfs, multi-device evdev, ALSA/AudioReach, kernel BT MGMT, `NETLINK_GENERIC` NFC, `power_supply`, thermal zones) instead of leaving users on raw `sysfs` or one-off scripts.
-2. **System Daemons & Permissions:** Verify `os-upgrade` (`/etc/headless-kver` for 0-module kernels + `-ENODATA` resilience), `brownout-guard` (USB-PD/wireless supply detection), `charge-limit` (no boot stall when charge cap isn't exposed), `display-off` (render-only DRM), `usb-role` (`typec`/`udc`/`usb_role` udev triggers), `DISABLE_SERVICES` for opt-in daemons like `rmtfs.service`, `render`/`kvm`/`audio`/`video` user groups, and `packages/btop/`.
-3. **Zero-Blob Networking & Firmware:** Keep factory partitions strictly read-only (`ro=1` + `nosuid,nodev,noexec`), invalidate staged caches on A/B slot switch, and pin onboard Wi-Fi to `wlan0` (`10-*.link`) while forcing external USB Wi-Fi dongles to `wlx*` so `cloud-init` / WebUSB Wi-Fi provisioning works out of the box.
-4. **Portable Examples:** Verify `examples/frigate/setup.sh` auto-detects available accelerators and internal cameras, degrading cleanly to multi-core `--detector cpu` + external RTSP on non-GS101 targets.
-5. **Flashers, Safety Guardrails & CI:** Sync `web/src/generated/devices.json`, verify pre-flash header + AVB validation, add critical vendor calibration partitions to `tools/update-firmware.py` `FORBIDDEN_PARTITIONS`, wire `.github/workflows/ci.yml` (including Kconfig disabled-symbol checks and `DISABLE_SERVICES` rootfs checks), and document shared-`userdata` warnings + first-install `--vbmeta` commands in `devices/<codename>/README.md`.
+1. **Complete Hardware Inventory & Functional CLI Parity (`/usr/local/bin/*`):** Build a per-board hardware evidence table classifying every physical subsystem as working & live-verified, opt-in disabled by default, absent from the SKU, or present-but-blocked with exact kernel/firmware/bootloader evidence. Extend the canonical unified CLIs (`hw-status`, `tpu-ctl`, `lm-ctl`, `gpu-ctl`, `gxp-ctl`, `mfc-encode`, `mfc-decode`, `hw-jpeg`, `camera-ctl`, `sensors-ctl`, `audio-ctl`, `haptics-ctl`, `bt-ctl`, `nfc-ctl`, `uwb-ctl`, `gnss-ctl`, `tof-range`, `flashlight`, `wireless-power`, `hw-buttons`) with real working backends (never `DETECTED`-only stubs, raw `sysfs` fallbacks, or device-specific duplicate command names) and run concrete operational checks for inventory-only peripherals (`/dev/kvm`, `/dev/hwrng`, microSD, remoteprocs).
+2. **System Daemons, Charging, OTA & Permissions:** Verify `os-upgrade` (`/etc/headless-kver`, `AVB_HASH_FOOTER` in `device.conf`, `SYSTEM_ALLOWLIST_PREFIXES` / `SYSTEM_DENYLIST_*` compliance, `BUILD_*_RUNTIME` wiring across `rootfs/build.sh`, `rootfs/build_system_bundle.py`, and CI, plus live checksummed `same-slot` apply + cold boot + rollback), `brownout-guard`, `charge-limit` (plus live PC USB SDP / PD charging verification), `power-metrics`, `display-off` (all panels / foldables), `usb-role`, `SW_LID` `HandleLidSwitch=ignore` on foldables/tablets, `DISABLE_SERVICES` for opt-in daemons like `rmtfs.service`, `render`/`kvm`/`audio`/`video` user groups, and `packages/btop/`.
+3. **Zero-Blob Networking & Firmware:** Follow each device family's read-only mount policy (block-level `ro=1` + `ro` with `liblp` SHA-256 verification on Pixel `/vendor`; active-slot `ro=1` + `ro,nosuid,nodev,noexec` + slot-switch cache invalidation on Qualcomm firmware partitions), defer USB PHY / AoC modules cleanly (`aoc_channel_dev` before `aoc_char_dev`, plus `aoc_alsa_dev` before `aoc_char_dev` on Tensor G5 / 6.18), and pin onboard Wi-Fi to `wlan0` (`10-*.link`) while keeping external USB Wi-Fi adapters on `wlx*`.
+4. **Live-Verified Upstream Examples (`examples/`):** Update and **live-deploy** every applicable example under `examples/` (such as `examples/frigate/`) using all working device hardware relevant to its workload (testing each usable lens and concurrent pair individually; degrading to CPU/external-only solely when the phone genuinely lacks those backends), keep workload-managed units in `setup.sh` (outside `rootfs/overlay/`), and wire applicable capability gates (`supportsFrigatePreset()`, `ext4-seed.ts`, `image-pipeline.worker.ts`, `seed.ts`, `FirstBootSettings.tsx`) and `docs-site/src/content/docs/recipes/`.
+5. **WebUSB Gate, Safety Guardrails, CI & Docs:** Keep `verificationStatus: "experimental"`, `BOOTCTRL_BACKEND="none"`, and the device out of default CI/release matrices until live-verified on real hardware — including a real browser WebUSB install — and never claim untested profiles as supported. Sync `web/src/generated/devices.json`, update release-version floor hints, protect OEM partitions in `tools/update-firmware.py` `FORBIDDEN_PARTITIONS`, update `devices/<codename>/README.md`, `README.md`, `docs/architecture.md`, and all relevant `docs-site/` pages with a stale-claim grep audit, and pass the full Linux/WSL2 test suite (`tests/`, `web/` unit + `test:browser`, `docs-site/`) + independent code review.
+
+<Aside type="note" title="Preparing a pre-hardware contributor branch?">
+  When preparing a branch without physical hardware attached, keep `verificationStatus: "experimental"` and `BOOTCTRL_BACKEND="none"`, compile-verify the kernel/DTB/Stage-1 initramfs where possible, and add a `devices/<codename>/BRINGUP-GUIDE.md` following the Pre-Hardware Contributor Handoff appendix in [`docs/device-parity-checklist.md`](https://github.com/dbech/headless-phone/blob/master/docs/device-parity-checklist.md).
+</Aside>
 
 ## Syncing Device Profiles to the WebUSB Installer
 
@@ -288,7 +344,7 @@ pnpm run test
 |---|---|
 | `--save` | Save full `getprop` / `fastboot getvar all` snapshots under `build/triage/<serial>/`. |
 | `--capture-profile` | Run all 8 read-only ADB probes + fastboot capture, emitting merged `triage-summary.json` and `device.env.draft`. |
-| `--inspect-images <PATH>` | Parse a standalone `.img`, directory, or nested factory `.zip` offline. |
+| `--inspect-images <PATH>` | Parse a standalone `.img`, directory, or nested factory `.zip` offline (prints summary only unless combined with `--save`, `--capture-profile`, or `--out`, which writes a bundle). |
 | `--allow-image-mismatch` | Bypass strict product-hint verification when combining `--inspect-images` with a live device. |
 | `--serial <SERIAL>` | Target a specific device when multiple ADB/fastboot devices are attached. |
 | `--out <PATH>` | Output directory (default `build/triage`). |
