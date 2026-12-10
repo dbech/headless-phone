@@ -1546,6 +1546,107 @@ def reprobe_deferred_usb_phy(sysfs_root: pathlib.Path = pathlib.Path("/sys")) ->
     return probed
 
 
+def reprobe_deferred_stmvl53l1(
+    sysfs_root: pathlib.Path = pathlib.Path("/sys"),
+    *,
+    wait_seconds: float = 3.0,
+    poll_interval: float = 0.2,
+) -> list[str]:
+    """Best-effort re-bind of unbound GS101 `stmvl53l1` I2C laser ToF devices after slg51000_regulator is ready.
+
+    On GS101 (`raven`/`oriole`), `lwis` has a hard module symbol dependency on `stmvl53l1`,
+    so `systemd-udevd` loading `lwis` pulls in `stmvl53l1` despite `blacklist stmvl53l1`
+    before `slg51000_regulator` finishes registering the `vio` rail. That early probe fails
+    with `-1` (`Unable to get vio regulator` -> `i2c_transfer -6/-121`), leaving `1-0029`
+    unbound even after `modprobe stmvl53l1` runs in `mount-vendor`. Binding any unbound
+    `stmvl53l1` I2C device once `slg51000-regulator` is up brings up `/dev/ispolin_ranging1`
+    reliably on cold boot. Never raises or fails `mount-vendor`.
+    """
+    bound: list[str] = []
+    i2c_bus = sysfs_root / "bus" / "i2c"
+    devices_dir = i2c_bus / "devices"
+    drv_dir = i2c_bus / "drivers" / "stmvl53l1"
+    bind_path = drv_dir / "bind"
+    try:
+        if not devices_dir.is_dir() or not drv_dir.is_dir() or not bind_path.exists() or bind_path.is_dir():
+            return bound
+        drv_resolved = drv_dir.resolve(strict=True)
+    except OSError as exc:
+        print(f"[mount-vendor] WARN: unable to inspect i2c stmvl53l1 driver dir: {exc}", file=sys.stderr)
+        return bound
+
+    def _is_bound_to_target(dev: pathlib.Path) -> bool:
+        dlink = dev / "driver"
+        try:
+            if not dlink.is_symlink():
+                return False
+            return dlink.resolve(strict=True) == drv_resolved
+        except OSError:
+            return False
+
+    try:
+        unbound: list[pathlib.Path] = []
+        for dev in sorted(devices_dir.iterdir(), key=lambda p: p.name):
+            if not dev.is_dir():
+                continue
+            name_file = dev / "name"
+            if not name_file.is_file():
+                continue
+            try:
+                dev_name = name_file.read_text(encoding="utf-8", errors="replace").strip().lower()
+            except OSError:
+                continue
+            if "stmvl53l1" not in dev_name:
+                continue
+            driver_link = dev / "driver"
+            if driver_link.exists() or driver_link.is_symlink():
+                continue
+            unbound.append(dev)
+    except OSError as exc:
+        print(f"[mount-vendor] WARN: unable to scan i2c stmvl53l1 devices: {exc}", file=sys.stderr)
+        return bound
+
+    if not unbound:
+        return bound
+
+    pending = list(unbound)
+    last_errors: dict[str, str] = {}
+    deadline = time.monotonic() + max(0.0, wait_seconds)
+    while pending:
+        still_pending: list[pathlib.Path] = []
+        for dev in pending:
+            if _is_bound_to_target(dev):
+                continue
+            try:
+                with bind_path.open("w", encoding="utf-8") as fp:
+                    fp.write(f"{dev.name}\n")
+            except OSError as exc:
+                last_errors[dev.name] = str(exc)
+                still_pending.append(dev)
+                continue
+            if _is_bound_to_target(dev):
+                bound.append(dev.name)
+                print(f"[mount-vendor] rebound deferred stmvl53l1 device {dev.name}")
+            else:
+                last_errors[dev.name] = "driver symlink does not resolve to stmvl53l1 after bind write"
+                still_pending.append(dev)
+
+        pending = still_pending
+        if not pending:
+            break
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.0:
+            for dev in pending:
+                detail = last_errors.get(dev.name, "timed out waiting for driver bind")
+                print(
+                    f"[mount-vendor] WARN: deferred stmvl53l1 bind for {dev.name} failed (non-fatal): {detail}",
+                    file=sys.stderr,
+                )
+            break
+        time.sleep(min(max(0.01, poll_interval), remaining))
+    return bound
+
+
 def main(argv: list[str] | None = None) -> int:
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
@@ -1602,6 +1703,8 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"[mount-vendor] loaded vendor firmware module {mod}")
         if not failed and qcom_subdir and "hci_uart" in vendor_mods:
             configure_qcom_bt_addr()
+        if "stmvl53l1" in vendor_mods:
+            reprobe_deferred_stmvl53l1()
 
     reprobe_deferred_usb_phy()
     return 1 if failed else 0

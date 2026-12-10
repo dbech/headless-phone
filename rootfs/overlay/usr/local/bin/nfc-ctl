@@ -473,10 +473,11 @@ def _read_sysfs_nfc_metadata(dev_idx: int, nfc_sysfs: pathlib.Path = DEFAULT_NFC
         p = dev_dir / attr_name
         if p.is_file():
             try:
-                val = p.read_bytes().decode("utf-8", errors="replace").strip()
+                raw_bytes = p.read_bytes()
+                val = raw_bytes.decode("utf-8", errors="replace").strip() if raw_bytes else ""
                 if val:
                     meta[key] = val
-            except (OSError, TypeError):
+            except (OSError, TypeError, AttributeError):
                 pass
     return meta
 

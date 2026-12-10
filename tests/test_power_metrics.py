@@ -351,6 +351,19 @@ class TestHeadlessPowerMetrics(unittest.TestCase):
             self.assertNotIn("temp_c", tel)
             self.assertNotIn("status", tel)
 
+            # Python 3.13 sysfs read_bytes() returning None must never raise AttributeError.
+            orig_read_bytes = pathlib.Path.read_bytes
+
+            def flaky_none(self_path: pathlib.Path) -> bytes | None:
+                if self_path.name == "status":
+                    return None
+                return orig_read_bytes(self_path)
+
+            with mock.patch.object(pathlib.Path, "read_bytes", flaky_none):
+                tel2 = hpm.read_battery_telemetry(bat)
+            self.assertEqual(tel2["capacity_percent"], 72)
+            self.assertNotIn("status", tel2)
+
     def test_non_odpm_and_dual_battery_reporting_and_prometheus(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = pathlib.Path(td)

@@ -38,11 +38,14 @@ CONTROLLER_PROBE_ATTRS: tuple[str, ...] = ("rtx", "qispec", "wpc_ready", "versio
 def _read_text(path: pathlib.Path) -> str | None:
     # Read raw bytes rather than read_text(): on Python 3.13, sysfs attributes
     # that return -ENODATA mid-read (e.g. qcom-battmgr before ADSP is ready)
-    # can surface as TypeError inside incremental codecs.
+    # can surface as TypeError inside incremental codecs or return None.
     try:
-        val = path.read_bytes().decode("utf-8", errors="replace").strip()
+        raw_bytes = path.read_bytes()
+        if not raw_bytes:
+            return None
+        val = raw_bytes.decode("utf-8", errors="replace").strip()
         return val if val != "" else None
-    except (OSError, TypeError):
+    except (OSError, TypeError, AttributeError):
         return None
 
 

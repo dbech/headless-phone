@@ -698,6 +698,19 @@ class TestTelemetryAndClassification(unittest.TestCase):
             self.assertTrue(tel2.battery_present)
             self.assertIsNone(assess2)
             self.assertEqual(ctrl.stop_calls, [])
+
+            # Python 3.13 sysfs read_bytes() returning None must never crash _read_sysfs_text.
+            orig_read_bytes = pathlib.Path.read_bytes
+
+            def flaky_none(self_path: pathlib.Path) -> bytes | None:
+                if self_path.name == "temp":
+                    return None
+                return orig_read_bytes(self_path)
+
+            with mock.patch.object(pathlib.Path, "read_bytes", flaky_none):
+                tel3, _assess3 = guard.step()
+            self.assertTrue(tel3.battery_present)
+            self.assertIsNone(tel3.temp_c)
             warns = [r.getMessage() for r in records if r.levelno == logging.WARNING]
             self.assertTrue(any("telemetry unusable" in m for m in warns))
 

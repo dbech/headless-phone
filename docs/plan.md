@@ -41,9 +41,9 @@ Goal: Verify unlockable `raven` hardware, establish a reproducible firmware base
 - [x] Flashed verified GrapheneOS `2026111800` baseline across both A/B slots and pinned exact commits/versions in `kernel/VERSIONS.env`.
 - [x] Unpacked stock Header v4 `boot.img`, `vendor_boot.img`, `dtbo.img`, and `vbmeta.img` to capture exact page sizes, offsets, two-fragment ramdisk table (`platform` + `dlkm`), DTB ordering, cmdline, and bootconfig.
 - [x] Triaged, unlocked, and brought up **Unit 2** (512 GiB `raven`, `slider-17.0-15681480`) on slot `_a` (461 GiB `/`, 9.7s cold boot, `devinfo` slot `_a` marked `successful=1`; slot `_b` retains the stock Android boot/system images, though returning to Android requires wiping/restoring shared `userdata` per `docs/architecture.md`).
-- [ ] Triage Unit 3 when ready for the mainline Linux watch.
+- [x] Triaged, unlocked, and verified **Unit 3** (128 GiB `raven`, `slider-17.0-15681480`) through live Stage 7 `same-slot` OTA (`v0.4.0` → `v0.5.0` → rollback), live cross-slot `inactive-ab` OTA (`devinfo` + UFS `pixel/boot_lun_enabled` `_b` ↔ `_a` + rollback), live Chromium WebUSB install (`v0.5.0` to slot `_b` with seeded Wi-Fi/SSH), cold-boot `slg51000_regulator` → `stmvl53l1` ToF bring-up, and live examples.
 
-**Exit criteria:** MET on Units 1 & 2 (`raven`).
+**Exit criteria:** MET on Units 1, 2 & 3 (`raven`).
 
 ---
 

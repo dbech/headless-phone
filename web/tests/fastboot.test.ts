@@ -2754,6 +2754,65 @@ describe("5-partition Header v4 (rango) & dynamic partition support", () => {
           },
         );
         results.nonAbBlocked = nonAbErrors.some((e) => /non-A\\/B/i.test(e));
+
+        // 7. raven is no longer grandfathered: all Stage 7 checks are enforced
+        const ravenStage7Errors = validateHardwareVerificationRecord(
+          {
+            schema_version: 1,
+            device: "raven",
+            verified_on_real_hardware: true,
+            verified_date: "2026-12-10",
+            verified_by: "test",
+            hardware_units: "Test unit",
+            kernel_backend: "grapheneos-6.1",
+            kernel_commit: "0f4cb276261d7a272c2e96b5c3b2cd98241ea76d",
+            kernel_release: "6.1.193+ LTS",
+            is_ab_device: true,
+            boot_header_version: 4,
+            has_init_boot: false,
+            has_vendor_boot: true,
+            has_vendor_kernel_boot: false,
+            has_dtbo: true,
+            avb_hash_footer: false,
+            bootctrl_backend: "devinfo",
+            bootctrl_allow_slot_switch: true,
+            fastboot_product: "raven",
+            bootloader_versions: ["slider-17.0-15681480"],
+            required_checks: {
+              bootloader_unlocked: true,
+              stage1_initramfs_boot: true,
+              debian_cold_boot_ssh: true,
+              networking_verified: true,
+              usb_recovery_console: true,
+              docker_verified: true,
+              ab_bootctrl_verified: true,
+              same_slot_ota_verified: false,
+              webusb_install_verified: false,
+              cross_slot_ota_verified: false,
+            },
+            notes: "Synthetic raven ungrandfathered check",
+          },
+          {
+            codename: "raven",
+            fastbootProducts: ["raven"],
+            kernelBackend: "grapheneos-6.1",
+            expectedKernelCommit: "0f4cb276261d7a272c2e96b5c3b2cd98241ea76d",
+            bootHeaderVersion: 4,
+            hasInitBoot: false,
+            hasVendorBoot: true,
+            hasVendorKernelBoot: false,
+            hasDtbo: true,
+            avbHashFooter: false,
+            bootctrlBackend: "devinfo",
+            bootctrlAllowSlotSwitch: true,
+            allowedBootloaders: ["slider-17.0-15681480"],
+            isAb: true,
+          },
+        );
+        results.ravenStage7Blocked =
+          ravenStage7Errors.some((e) => /same_slot_ota_verified/.test(e)) &&
+          ravenStage7Errors.some((e) => /webusb_install_verified/.test(e)) &&
+          ravenStage7Errors.some((e) => /cross_slot_ota_verified/.test(e));
       } finally {
         fs.rmSync(tmp, { recursive: true, force: true });
       }
@@ -2768,6 +2827,7 @@ describe("5-partition Header v4 (rango) & dynamic partition support", () => {
       badDtbSymbolBlocked: boolean;
       stage7Blocked: boolean;
       nonAbBlocked: boolean;
+      ravenStage7Blocked: boolean;
     };
     expect(parsed.hardcodedMetaKeys).toEqual([]);
     expect(parsed.strictBadCasesRejected).toBe(true);
@@ -2776,6 +2836,7 @@ describe("5-partition Header v4 (rango) & dynamic partition support", () => {
     expect(parsed.badDtbSymbolBlocked).toBe(true);
     expect(parsed.stage7Blocked).toBe(true);
     expect(parsed.nonAbBlocked).toBe(true);
+    expect(parsed.ravenStage7Blocked).toBe(true);
   });
 
   it("validates 5-partition rango boot set through buildValidatedSlotBoundFlashPlan (dtb in vendor_kernel_boot, none in vendor_boot)", () => {
