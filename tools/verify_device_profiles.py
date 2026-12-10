@@ -76,6 +76,8 @@ LITERAL_FLAG_KEYS = frozenset(
         "IS_AB_DEVICE",
         "BOOTCTRL_ALLOW_SLOT_SWITCH",
         "DEVICE_VERIFICATION_STATUS",
+        "FASTBOOT_PRODUCTS",
+        "REQUIRED_DTB_SYMBOLS",
     }
 )
 FASTBOOT_PRODUCT_TOKEN_RE = re.compile(r"^[A-Za-z0-9._+-]{1,64}$")

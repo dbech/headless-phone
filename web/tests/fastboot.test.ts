@@ -2565,6 +2565,8 @@ describe("5-partition Header v4 (rango) & dynamic partition support", () => {
         'FOO=#notcomment\\n',
         'FOO="a\\\\"#evil"\\n',
         'AVB_HASH_FOOTER="\${AVB_HASH_FOOTER:-1}"\\n',
+        'FASTBOOT_PRODUCTS="\${FASTBOOT_PRODUCTS:-fake}"\\n',
+        'REQUIRED_DTB_SYMBOLS="\${SYMS:-firmware}"\\n',
       ];
       results.strictBadCasesRejected = badEnvCases.every((snippet) => {
         try {

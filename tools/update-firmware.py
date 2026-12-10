@@ -58,6 +58,12 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
+_TOOLS_DIR = str(Path(__file__).resolve().parent)
+if _TOOLS_DIR not in sys.path:
+    sys.path.insert(0, _TOOLS_DIR)
+
+from verify_device_profiles import parse_env_file  # noqa: E402
+
 ALLOWED_FLASH_PARTITIONS = frozenset({"bootloader", "radio", "super"})
 ALLOWED_SLOTS = frozenset({"a", "b"})
 ALLOWED_SET_ACTIVE_VALUES = frozenset({"a", "b", "other"})
@@ -213,17 +219,10 @@ DEVICES_DIR = Path(__file__).resolve().parent.parent / "devices"
 
 
 def _parse_device_env_fields(env_path: Path) -> dict[str, str]:
-    fields: dict[str, str] = {}
-    for raw_line in env_path.read_text(encoding="utf-8", errors="replace").splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("#"):
-            continue
-        m = re.match(r'^([A-Z0-9_]+)\s*=\s*(?:"([^"]*)"|\'([^\']*)\'|([^\s#]+))', line)
-        if m:
-            key = m.group(1)
-            val = next(g for g in m.groups()[1:] if g is not None)
-            fields[key] = val.strip()
-    return fields
+    try:
+        return parse_env_file(env_path.read_text(encoding="utf-8"), source_label=str(env_path), strict=True)
+    except ValueError as exc:
+        raise SystemExit(f"ERROR: invalid device profile {env_path}: {exc}") from exc
 
 
 def _list_supported_firmware_devices() -> list[str]:

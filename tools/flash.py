@@ -40,6 +40,7 @@ from triage import (
     parse_fastboot_getvar,
     verify_dtb_and_overlays,
 )
+from verify_device_profiles import parse_env_file
 
 SEED_EXT4_DIR = "/var/lib/cloud/seed/nocloud"
 ALLOWED_BOOT_PARTITIONS = ("boot", "init_boot", "vendor_boot", "vendor_kernel_boot", "dtbo")
@@ -261,16 +262,12 @@ def _required_partitions_for_device(device: str) -> tuple[str, ...]:
         return DEVICE_REQUIRED_BOOT_PARTITIONS[dev]
     env_path = Path(__file__).resolve().parent.parent / "devices" / dev / "device.env"
     if env_path.is_file():
-        vals: dict[str, str] = {}
         try:
-            for raw in env_path.read_text(encoding="utf-8").splitlines():
-                line = raw.strip()
-                if not line or line.startswith("#") or "=" not in line:
-                    continue
-                k, v = line.split("=", 1)
-                vals[k.strip()] = v.strip().strip('"').strip("'")
+            vals = parse_env_file(env_path.read_text(encoding="utf-8"), source_label=str(env_path), strict=True)
         except OSError:
             return ()
+        except ValueError as exc:
+            raise SystemExit(f"ERROR: invalid device profile {env_path}: {exc}") from exc
         if vals.get("HAS_VENDOR_KERNEL_BOOT") == "1":
             req = ["boot"]
             if vals.get("HAS_INIT_BOOT") == "1":
@@ -1311,57 +1308,20 @@ def inject_seed_into_ext4(raw_ext4: Path, seed_dir: Path, files: dict[str, str])
 
 def _parse_profile_env(env_path: Path) -> dict[str, Any]:
     codename = env_path.parent.name
-    products: list[str] = []
-    avb_hash_footer = False
-    boot_header_version = 4
-    has_init_boot = False
-    has_vendor_boot: bool | None = None
-    has_vendor_kernel_boot = False
-    has_dtbo: bool | None = None
-    required_dtb_symbols: list[str] = []
+    try:
+        vals = parse_env_file(env_path.read_text(encoding="utf-8"), source_label=str(env_path), strict=True)
+    except ValueError as exc:
+        raise SystemExit(f"ERROR: invalid device profile {env_path}: {exc}") from exc
 
-    def _extract(line: str, key: str) -> str | None:
-        m = re.match(rf'^{key}\s*=\s*(?:"([^"]*)"|\'([^\']*)\'|([^\s#]+))', line)
-        if not m:
-            return None
-        return next(g for g in m.groups() if g is not None).strip()
-
-    for raw_line in env_path.read_text(encoding="utf-8", errors="replace").splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("#"):
-            continue
-        val = _extract(line, "FASTBOOT_PRODUCTS")
-        if val is not None:
-            products = [tok for tok in re.split(r"[\s,]+", val) if tok]
-            continue
-        val = _extract(line, "AVB_HASH_FOOTER")
-        if val is not None:
-            avb_hash_footer = val == "1"
-            continue
-        val = _extract(line, "BOOT_HEADER_VERSION")
-        if val is not None and val.isdigit():
-            boot_header_version = int(val)
-            continue
-        val = _extract(line, "HAS_INIT_BOOT")
-        if val is not None:
-            has_init_boot = val == "1"
-            continue
-        val = _extract(line, "HAS_VENDOR_BOOT")
-        if val is not None:
-            has_vendor_boot = val == "1"
-            continue
-        val = _extract(line, "HAS_VENDOR_KERNEL_BOOT")
-        if val is not None:
-            has_vendor_kernel_boot = val == "1"
-            continue
-        val = _extract(line, "HAS_DTBO")
-        if val is not None:
-            has_dtbo = val == "1"
-            continue
-        val = _extract(line, "REQUIRED_DTB_SYMBOLS")
-        if val is not None:
-            required_dtb_symbols = [tok for tok in re.split(r"[\s,]+", val) if tok]
-            continue
+    products = [tok for tok in re.split(r"[\s,]+", vals.get("FASTBOOT_PRODUCTS", "")) if tok]
+    avb_hash_footer = vals.get("AVB_HASH_FOOTER", "0") == "1"
+    boot_hdr_raw = vals.get("BOOT_HEADER_VERSION", "4")
+    boot_header_version = int(boot_hdr_raw) if boot_hdr_raw.isdigit() else 4
+    has_init_boot = vals.get("HAS_INIT_BOOT", "0") == "1"
+    has_vendor_boot: bool | None = (vals["HAS_VENDOR_BOOT"] == "1") if "HAS_VENDOR_BOOT" in vals else None
+    has_vendor_kernel_boot = vals.get("HAS_VENDOR_KERNEL_BOOT", "0") == "1"
+    has_dtbo: bool | None = (vals["HAS_DTBO"] == "1") if "HAS_DTBO" in vals else None
+    required_dtb_symbols = [tok for tok in re.split(r"[\s,]+", vals.get("REQUIRED_DTB_SYMBOLS", "")) if tok]
 
     if not products:
         products = [codename]

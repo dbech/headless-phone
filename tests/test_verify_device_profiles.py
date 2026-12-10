@@ -120,6 +120,8 @@ class TestVerifyDeviceProfiles(unittest.TestCase):
             "FOO=(a b)\n",
             'AVB_HASH_FOOTER="${AVB_HASH_FOOTER:-1}"\n',
             "AVB_HASH_FOOTER=${AVB_HASH_FOOTER:-1}\n",
+            'FASTBOOT_PRODUCTS="${FASTBOOT_PRODUCTS:-testdev}"\n',
+            'REQUIRED_DTB_SYMBOLS="${SYMS:-firmware}"\n',
         ]
         for case in bad_cases:
             with self.subTest(case=case.strip()):
@@ -136,6 +138,58 @@ class TestVerifyDeviceProfiles(unittest.TestCase):
                         errors = vdp.validate_device_profile_dir(dev_dir, {}, crosscheck_bash=True)
                     bash_mock.assert_not_called()
                     self.assertTrue(errors, f"expected parse rejection for {bad_line!r}")
+
+    def test_cli_profile_readers_ignore_lines_inside_multiline_values(self) -> None:
+        import importlib.util
+        import flash as flash_mod
+
+        ufw_spec = importlib.util.spec_from_file_location("ufw_multiline_test", TOOLS_DIR / "update-firmware.py")
+        assert ufw_spec and ufw_spec.loader
+        ufw_mod = importlib.util.module_from_spec(ufw_spec)
+        sys.modules[ufw_spec.name] = ufw_mod
+        ufw_spec.loader.exec_module(ufw_mod)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            dev_dir = _write_synthetic_device(
+                root,
+                "multidev",
+                [
+                    'DEVICE_CODENAME="multidev"',
+                    'DEVICE_NAME="Multiline Test Device"',
+                    'KERNEL_BACKEND="mainline"',
+                    'FASTBOOT_PRODUCTS="multidev MULTI-SKU"',
+                    'BOOT_HEADER_VERSION="4"',
+                    'HAS_INIT_BOOT="1"',
+                    'HAS_VENDOR_BOOT="1"',
+                    'HAS_VENDOR_KERNEL_BOOT="1"',
+                    'HAS_DTBO="1"',
+                    'AVB_HASH_FOOTER="1"',
+                    'VENDOR_BOOTCONFIG="androidboot.boot_devices=1d84000.ufshc',
+                    "AVB_HASH_FOOTER=0",
+                    "HAS_VENDOR_KERNEL_BOOT=0",
+                    'KERNEL_BACKEND=grapheneos-6.1"',
+                ],
+            )
+            env_path = dev_dir / "device.env"
+
+            # 1. flash._parse_profile_env preserves AVB_HASH_FOOTER=1 & HAS_VENDOR_KERNEL_BOOT=1
+            prof = flash_mod._parse_profile_env(env_path)
+            self.assertTrue(prof["avb_hash_footer"])
+            self.assertIn("vendor_kernel_boot", prof["required_partitions"])
+            self.assertEqual(prof["products"], ["multidev", "MULTI-SKU"])
+
+            # 2. flash._required_partitions_for_device preserves 5-partition layout despite multiline content
+            fake_flash_file = root / "tools" / "flash.py"
+            fake_flash_file.parent.mkdir(parents=True, exist_ok=True)
+            with mock.patch.object(flash_mod, "__file__", str(fake_flash_file)):
+                req = flash_mod._required_partitions_for_device("multidev")
+            self.assertEqual(req, ("boot", "init_boot", "vendor_boot", "vendor_kernel_boot", "dtbo"))
+
+            # 3. update-firmware._parse_device_env_fields preserves KERNEL_BACKEND="mainline"
+            fields = ufw_mod._parse_device_env_fields(env_path)
+            self.assertEqual(fields["KERNEL_BACKEND"], "mainline")
+            self.assertEqual(fields["AVB_HASH_FOOTER"], "1")
 
     def test_verified_without_hardware_record_is_blocked(self) -> None:
         base_versions = {"GRAPHENEOS_KERNEL_6_1_COMMIT": "0123456789abcdef0123456789abcdef01234567"}
