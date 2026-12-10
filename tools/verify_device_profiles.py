@@ -64,8 +64,22 @@ KEY_RE = re.compile(r"^[A-Z][A-Z0-9_]*$")
 DISALLOWED_SHELL_EXPR_RE = re.compile(r"\$\(|`|(?<!\\)\$[A-Za-z0-9_]")
 DISALLOWED_DQUOTE_ESCAPE_RE = re.compile(r'\\[\\"$`\n]|\\$')
 UNQUOTED_VALUE_RE = re.compile(r"^(?:[A-Za-z0-9_./:+,-]|\$\{[A-Z0-9_]+(?::-[A-Za-z0-9_./:+,-]*)?\})*$")
+# Flags read literally (without shell variable expansion) by tools/flash.py or gate policy.
+LITERAL_FLAG_KEYS = frozenset(
+    {
+        "AVB_HASH_FOOTER",
+        "BOOT_HEADER_VERSION",
+        "HAS_INIT_BOOT",
+        "HAS_VENDOR_BOOT",
+        "HAS_VENDOR_KERNEL_BOOT",
+        "HAS_DTBO",
+        "IS_AB_DEVICE",
+        "BOOTCTRL_ALLOW_SLOT_SWITCH",
+        "DEVICE_VERIFICATION_STATUS",
+    }
+)
 FASTBOOT_PRODUCT_TOKEN_RE = re.compile(r"^[A-Za-z0-9._+-]{1,64}$")
-DEVICES_JSON_RE = re.compile(r"""DEVICES_JSON='(\[[^\n']*\])'""")
+DEVICES_JSON_RE = re.compile(r"""^DEVICES_JSON='(\[[^\n']*\])'(?:\s+#.*)?$""")
 
 BASH_CROSSCHECK_KEYS = (
     "DEVICE_CODENAME",
@@ -180,6 +194,10 @@ def parse_env_file(
                     f"{source_label}:{line_no}: disallowed shell expansion/escape in {key!r}; "
                     "use only ${VAR} or ${VAR:-default}"
                 )
+            if strict and key in LITERAL_FLAG_KEYS and "${" in val:
+                raise ValueError(
+                    f"{source_label}:{line_no}: {key} must be a literal value (no ${{VAR}} expansion; tools/flash.py reads it literally)"
+                )
             vars_map[key] = _expand_vars(val, vars_map)
         elif rest.startswith("'"):
             val = rest[1:]
@@ -206,14 +224,26 @@ def parse_env_file(
             vars_map[key] = val
         else:
             if strict:
-                # Only treat `#` as a comment when at value start or preceded by whitespace
-                # (matching Bash tokenization), and forbid whitespace or shell metacharacters
-                # so unquoted assignments like `FOO=bar cmd` can never execute under Bash.
-                val_raw = re.split(r"(?:^|\s+)#", rest, maxsplit=1)[0].strip()
+                # Reject leading whitespace after `=` before trimming — in Bash `FOO= cmd`
+                # executes `cmd` with empty `FOO` (only empty + optional `# comment` is safe).
+                if rest[:1].isspace():
+                    rest_lstrip = rest.lstrip()
+                    if rest_lstrip and not rest_lstrip.startswith("#"):
+                        raise ValueError(
+                            f"{source_label}:{line_no}: disallowed whitespace after '=' in {key!r}: {rest!r} "
+                            "(Bash executes tokens after leading whitespace)"
+                        )
+                    val_raw = ""
+                else:
+                    val_raw = re.split(r"\s+#", rest, maxsplit=1)[0].rstrip()
                 if not UNQUOTED_VALUE_RE.fullmatch(val_raw):
                     raise ValueError(
                         f"{source_label}:{line_no}: disallowed unquoted syntax in {key!r}: {val_raw!r} "
                         "(quote values containing spaces or special characters)"
+                    )
+                if key in LITERAL_FLAG_KEYS and "${" in val_raw:
+                    raise ValueError(
+                        f"{source_label}:{line_no}: {key} must be a literal value (no ${{VAR}} expansion; tools/flash.py reads it literally)"
                     )
             else:
                 comment = rest.find("#")
@@ -791,6 +821,8 @@ def validate_ci_default_matrices(repo_root: pathlib.Path, statuses: dict[str, st
     matched_default_matrices = 0
     for line_no, line in enumerate(lines, 1):
         stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
         if "GITHUB_EVENT_NAME" in stripped and "workflow_dispatch" in stripped and stripped.startswith("if "):
             in_workflow_dispatch_block = True
         elif stripped.startswith("elif ") or stripped == "else":
@@ -798,7 +830,7 @@ def validate_ci_default_matrices(repo_root: pathlib.Path, statuses: dict[str, st
         elif stripped == "fi":
             in_workflow_dispatch_block = False
 
-        m = DEVICES_JSON_RE.search(stripped)
+        m = DEVICES_JSON_RE.fullmatch(stripped)
         if not m or in_workflow_dispatch_block:
             continue
         matched_default_matrices += 1

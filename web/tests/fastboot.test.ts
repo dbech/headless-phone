@@ -2555,12 +2555,16 @@ describe("5-partition Header v4 (rango) & dynamic partition support", () => {
         .filter(([, meta]) => "verificationStatus" in meta)
         .map(([k]) => k);
 
-      // 2. Strict env parser rejects shell injection / export / unquoted whitespace / escaped quote
+      // 2. Strict env parser rejects shell injection / export / whitespace after '=' / literal-only flag expansion
       const badEnvCases = [
         'export DEVICE_CODENAME="bad"\\n',
         'FOO=bar evil_cmd\\n',
+        'FOO= evil_cmd\\n',
+        'FOO= "bar"\\n',
         'FOO=bar>out\\n',
+        'FOO=#notcomment\\n',
         'FOO="a\\\\"#evil"\\n',
+        'AVB_HASH_FOOTER="\${AVB_HASH_FOOTER:-1}"\\n',
       ];
       results.strictBadCasesRejected = badEnvCases.every((snippet) => {
         try {

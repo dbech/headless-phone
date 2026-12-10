@@ -55,6 +55,18 @@ const KEY_RE = /^[A-Z][A-Z0-9_]*$/;
 const DISALLOWED_SHELL_EXPR_RE = /\$\(|`|(?<!\\)\$[A-Za-z0-9_]/;
 const DISALLOWED_DQUOTE_ESCAPE_RE = /\\[\\"$`\n]|\\$/;
 const UNQUOTED_VALUE_RE = /^(?:[A-Za-z0-9_./:+,-]|\$\{[A-Z0-9_]+(?::-[A-Za-z0-9_./:+,-]*)?\})*$/;
+// Flags read literally (without shell variable expansion) by tools/flash.py or gate policy.
+const LITERAL_FLAG_KEYS = new Set([
+  "AVB_HASH_FOOTER",
+  "BOOT_HEADER_VERSION",
+  "HAS_INIT_BOOT",
+  "HAS_VENDOR_BOOT",
+  "HAS_VENDOR_KERNEL_BOOT",
+  "HAS_DTBO",
+  "IS_AB_DEVICE",
+  "BOOTCTRL_ALLOW_SLOT_SWITCH",
+  "DEVICE_VERIFICATION_STATUS",
+]);
 const FASTBOOT_PRODUCT_TOKEN_RE = /^[A-Za-z0-9._+-]{1,64}$/;
 
 /**
@@ -135,6 +147,11 @@ export function parseEnvFile(text, baseScope = {}, options = {}) {
       if (strict && (DISALLOWED_SHELL_EXPR_RE.test(val) || DISALLOWED_DQUOTE_ESCAPE_RE.test(val))) {
         throw new Error(`${sourceLabel}:${lineNo}: disallowed shell expansion/escape in ${JSON.stringify(key)}`);
       }
+      if (strict && LITERAL_FLAG_KEYS.has(key) && val.includes("${")) {
+        throw new Error(
+          `${sourceLabel}:${lineNo}: ${key} must be a literal value (no \${VAR} expansion; tools/flash.py reads it literally)`
+        );
+      }
       vars[key] = expandVars(val, vars);
     } else if (rest.startsWith("'")) {
       let val = rest.slice(1);
@@ -163,11 +180,27 @@ export function parseEnvFile(text, baseScope = {}, options = {}) {
     } else {
       let valRaw;
       if (strict) {
-        // Only treat `#` as a comment at value start or after whitespace, and forbid whitespace/metachars.
-        valRaw = rest.split(/(?:^|\s+)#/)[0].trim();
+        // Reject leading whitespace after `=` before trimming — in Bash `FOO= cmd`
+        // executes `cmd` with empty `FOO` (only empty + optional `# comment` is safe).
+        if (/^\s/.test(rest)) {
+          const restTrimStart = rest.trimStart();
+          if (restTrimStart && !restTrimStart.startsWith("#")) {
+            throw new Error(
+              `${sourceLabel}:${lineNo}: disallowed whitespace after '=' in ${JSON.stringify(key)}: ${JSON.stringify(rest)}`
+            );
+          }
+          valRaw = "";
+        } else {
+          valRaw = rest.split(/\s+#/)[0].trimEnd();
+        }
         if (!UNQUOTED_VALUE_RE.test(valRaw)) {
           throw new Error(
             `${sourceLabel}:${lineNo}: disallowed unquoted syntax in ${JSON.stringify(key)}: ${JSON.stringify(valRaw)}`
+          );
+        }
+        if (LITERAL_FLAG_KEYS.has(key) && valRaw.includes("${")) {
+          throw new Error(
+            `${sourceLabel}:${lineNo}: ${key} must be a literal value (no \${VAR} expansion; tools/flash.py reads it literally)`
           );
         }
       } else {

@@ -111,23 +111,31 @@ class TestVerifyDeviceProfiles(unittest.TestCase):
             '  FOO="indented"\n',
             "echo hello\n",
             "FOO=bar evil_cmd\n",
+            "FOO= evil_cmd\n",
+            "FOO= bar\n",
+            'FOO= "bar"\n',
             "FOO=bar>out\n",
             "FOO=bar#notcomment\n",
+            "FOO=#notcomment\n",
             "FOO=(a b)\n",
+            'AVB_HASH_FOOTER="${AVB_HASH_FOOTER:-1}"\n',
+            "AVB_HASH_FOOTER=${AVB_HASH_FOOTER:-1}\n",
         ]
         for case in bad_cases:
             with self.subTest(case=case.strip()):
                 with self.assertRaises(ValueError):
                     vdp.parse_env_file(case, strict=True)
 
-        # Unquoted whitespace/command injection must fail BEFORE invoking bash.
-        with tempfile.TemporaryDirectory() as td:
-            root = pathlib.Path(td)
-            dev_dir = _write_synthetic_device(root, "testdev", ["DEVICE_CODENAME=testdev echo pwned"])
-            with mock.patch.object(vdp, "_crosscheck_with_bash") as bash_mock:
-                errors = vdp.validate_device_profile_dir(dev_dir, {}, crosscheck_bash=True)
-            bash_mock.assert_not_called()
-            self.assertTrue(any("disallowed unquoted syntax" in e for e in errors), errors)
+        # Unquoted whitespace/command injection (including leading space after `=`) must fail BEFORE invoking bash.
+        for bad_line in ("DEVICE_CODENAME=testdev echo pwned", "DEVICE_CODENAME= id"):
+            with self.subTest(bad_line=bad_line):
+                with tempfile.TemporaryDirectory() as td:
+                    root = pathlib.Path(td)
+                    dev_dir = _write_synthetic_device(root, "testdev", [bad_line])
+                    with mock.patch.object(vdp, "_crosscheck_with_bash") as bash_mock:
+                        errors = vdp.validate_device_profile_dir(dev_dir, {}, crosscheck_bash=True)
+                    bash_mock.assert_not_called()
+                    self.assertTrue(errors, f"expected parse rejection for {bad_line!r}")
 
     def test_verified_without_hardware_record_is_blocked(self) -> None:
         base_versions = {"GRAPHENEOS_KERNEL_6_1_COMMIT": "0123456789abcdef0123456789abcdef01234567"}
@@ -444,10 +452,21 @@ class TestVerifyDeviceProfiles(unittest.TestCase):
             self.assertEqual(len(ci_errs), 1, ci_errs)
             self.assertIn("alpha", ci_errs[0])
 
-            # Missing non-workflow_dispatch DEVICES_JSON assignment must fail closed (no silent pass).
+            # Missing or commented-out non-workflow_dispatch DEVICES_JSON assignment must fail closed.
             (ci_dir / "ci.yml").write_text("name: CI\njobs: {}\n", encoding="utf-8")
             missing_errs = vdp.validate_ci_default_matrices(root, statuses)
             self.assertTrue(any("no non-workflow_dispatch DEVICES_JSON" in e for e in missing_errs), missing_errs)
+
+            (ci_dir / "ci.yml").write_text(
+                'if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then\n'
+                '  DEVICES_JSON=\'["alpha","beta"]\'\n'
+                "else\n"
+                '  # DEVICES_JSON=\'["delta"]\'\n'
+                "fi\n",
+                encoding="utf-8",
+            )
+            commented_errs = vdp.validate_ci_default_matrices(root, statuses)
+            self.assertTrue(any("no non-workflow_dispatch DEVICES_JSON" in e for e in commented_errs), commented_errs)
 
 
 if __name__ == "__main__":
