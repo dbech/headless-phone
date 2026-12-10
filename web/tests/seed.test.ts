@@ -482,11 +482,180 @@ describe("cloud-init NoCloud seed generation (tools/mkconfig.py parity + extensi
     cfg.wifiSecurity = "wpa3";
     cfg.wifiPsk = "supersecret123";
     cfg.wifiCountry = "AU";
+    cfg.staticIpTarget = "wifi";
+    cfg.staticIpCidr = "192.168.1.50/24";
+    // WPA3 + country are now natively expressed in node.yaml; Wi-Fi static IP remains a documented gap
     const gaps = getNodeYamlUnsupportedSettings(cfg);
-    expect(gaps.some((g) => g.includes("WPA3"))).toBe(true);
-    expect(gaps.some((g) => g.includes("AU"))).toBe(true);
+    expect(gaps.some((g) => g.includes("Static IPv4 on Wi-Fi"))).toBe(true);
+    expect(gaps.some((g) => g.includes("WPA3"))).toBe(false);
+    expect(gaps.some((g) => g.includes("AU"))).toBe(false);
     const yaml = buildFlashPyNodeYaml(cfg);
     expect(yaml).toContain("# WARNING:");
+    expect(yaml).toContain('wifi_security: "wpa3"');
+    expect(yaml).toContain('wifi_country: "AU"');
+  });
+
+  it("generates Wi-Fi AP mode cloud-init seed, validates AP fields, and stays in parity with tools/mkconfig.py", () => {
+    // 1. Default AP mode (WPA2/WPA3 transition, 2.4 GHz ch 6, 10.42.0.1/24)
+    const cfg = createDefaultConfig();
+    cfg.customize = true;
+    cfg.hostname = "raven-ap";
+    cfg.wifiEnabled = true;
+    cfg.wifiMode = "ap";
+    cfg.wifiSsid = "RavenHotspot";
+    cfg.wifiSecurity = "wpa2";
+    cfg.wifiPsk = "super#secret\\123";
+    cfg.wifiCountry = "US";
+
+    const v = validateHeadlessConfig(cfg);
+    expect(v.valid).toBe(true);
+    expect(v.warnings).toEqual([]);
+
+    const seed = buildNoCloudSeed(cfg, { instanceId: "headless-ap01" });
+    const ud = seed["user-data"];
+    const nc = seed["network-config"]!;
+
+    expect(ud).toContain('path: "/etc/headless-phone/wifi-ap-wpa.conf"');
+    expect(ud).toContain('permissions: "0600"');
+    expect(ud).toContain("ap_scan=2");
+    expect(ud).toContain("p2p_disabled=1");
+    expect(ud).toContain("country=US");
+    expect(ud).toContain("sae_pwe=2");
+    expect(ud).toContain('ssid="RavenHotspot"');
+    expect(ud).toContain("mode=2");
+    expect(ud).toContain("frequency=2437");
+    expect(ud).toContain("key_mgmt=WPA-PSK SAE");
+    expect(ud).toContain("ieee80211w=1");
+    expect(ud).toContain('psk="super#secret\\123"');
+
+    expect(ud).toContain('path: "/etc/systemd/network/05-headless-wifi-ap.network"');
+    expect(ud).toContain("RequiredForOnline=no");
+    expect(ud).toContain("Address=10.42.0.1/24");
+    expect(ud).toContain("DHCPServer=yes");
+    expect(ud).toContain("ConfigureWithoutCarrier=yes");
+    expect(ud).toContain("KeepConfiguration=static");
+    expect(ud).toContain("PoolOffset=10");
+    expect(ud).toContain("PoolSize=100");
+    expect(ud).toContain("EmitDNS=no");
+    expect(ud).toContain("EmitRouter=no");
+
+    expect(ud).toContain('path: "/etc/systemd/system/headless-wifi-ap.service"');
+    expect(ud).toContain("Conflicts=wpa_supplicant@wlan0.service wpa_supplicant-nl80211@wlan0.service");
+    expect(ud).toContain("ExecStartPre=-/usr/sbin/iw reg set US");
+    expect(ud).toContain("ExecStart=/usr/sbin/wpa_supplicant -c /etc/headless-phone/wifi-ap-wpa.conf -D nl80211 -i wlan0");
+    expect(ud).toContain("systemctl enable --now --no-block headless-wifi-ap.service");
+
+    // network-config keeps explicit ethernets: (so cloud-init skips fallback auto-DHCP on wlan0) and omits wifis:
+    expect(nc).toContain("version: 2");
+    expect(nc).toContain("ethernets:");
+    expect(nc).not.toContain("wifis:");
+    expect(nc).not.toContain("wlan0:");
+
+    // Masking secrets hides AP passphrase in both cloud-init preview and node.yaml
+    const maskedSeed = buildNoCloudSeed(cfg, { instanceId: "headless-ap01", maskSecrets: true });
+    expect(maskedSeed["user-data"]).toContain('psk="••••••••"');
+    expect(maskedSeed["user-data"]).not.toContain("super#secret");
+
+    const maskedYaml = buildFlashPyNodeYaml(cfg, { maskSecrets: true });
+    expect(maskedYaml).toContain('wifi_mode: "ap"');
+    expect(maskedYaml).toContain('wifi_psk: "••••••••"');
+    expect(maskedYaml).not.toContain("super#secret");
+
+    // 2. WPA3-only + 5 GHz requires a 2-letter country code; once provided, emits 5180 MHz + hex SSID + custom /28 + wired static IP
+    const cfg5g = createDefaultConfig();
+    cfg5g.customize = true;
+    cfg5g.wifiEnabled = true;
+    cfg5g.wifiMode = "ap";
+    cfg5g.wifiSsid = 'Lab "AP" #5G';
+    cfg5g.wifiSecurity = "wpa3";
+    cfg5g.wifiPsk = "wpa3passphrase";
+    cfg5g.wifiApBand = "5ghz";
+    cfg5g.wifiApIpCidr = "192.168.4.1/28";
+    cfg5g.staticIpTarget = "wired";
+    cfg5g.staticIpCidr = "192.168.1.60/24";
+
+    const v5gNoCountry = validateHeadlessConfig(cfg5g);
+    expect(v5gNoCountry.valid).toBe(false);
+    expect(v5gNoCountry.errors.some((e) => e.includes("Country code") && e.includes("5 GHz"))).toBe(true);
+
+    cfg5g.wifiCountry = "US";
+    const v5g = validateHeadlessConfig(cfg5g);
+    expect(v5g.valid).toBe(true);
+
+    const seed5g = buildNoCloudSeed(cfg5g, { instanceId: "headless-ap02" });
+    const expectedHex = Buffer.from('Lab "AP" #5G', "utf8").toString("hex");
+    expect(seed5g["user-data"]).toContain(`ssid=${expectedHex}`);
+    expect(seed5g["user-data"]).toContain("frequency=5180");
+    expect(seed5g["user-data"]).toContain("key_mgmt=SAE");
+    expect(seed5g["user-data"]).toContain("ieee80211w=2");
+    expect(seed5g["user-data"]).toContain("Address=192.168.4.1/28");
+    expect(seed5g["user-data"]).not.toContain("PoolOffset=");
+    expect(seed5g["network-config"]).toContain('addresses: ["192.168.1.60/24"]');
+    expect(seed5g["network-config"]).not.toContain("wifis:");
+
+    // 3. Open AP omits psk and uses key_mgmt=NONE
+    const cfgOpen = createDefaultConfig();
+    cfgOpen.customize = true;
+    cfgOpen.wifiEnabled = true;
+    cfgOpen.wifiMode = "ap";
+    cfgOpen.wifiSsid = "OpenLabAP";
+    cfgOpen.wifiSecurity = "open";
+    const seedOpen = buildNoCloudSeed(cfgOpen, { instanceId: "headless-ap03" });
+    expect(seedOpen["user-data"]).toContain("key_mgmt=NONE");
+    expect(seedOpen["user-data"]).not.toContain("psk=");
+
+    // 4. AP validation edge cases
+    const badQuote = { ...cfg, wifiPsk: 'bad"pass123' };
+    expect(validateHeadlessConfig(badQuote).valid).toBe(false);
+    expect(validateHeadlessConfig(badQuote).errors.some((e) => e.includes("double quotes"))).toBe(true);
+
+    const badNetAddr = { ...cfg, wifiApIpCidr: "10.42.0.0/24" };
+    expect(validateHeadlessConfig(badNetAddr).valid).toBe(false);
+
+    const badBcast = { ...cfg, wifiApIpCidr: "10.42.0.255/24" };
+    expect(validateHeadlessConfig(badBcast).valid).toBe(false);
+
+    const badPrefix = { ...cfg, wifiApIpCidr: "10.42.0.1/30" };
+    expect(validateHeadlessConfig(badPrefix).valid).toBe(false);
+
+    const badLoopback = { ...cfg, wifiApIpCidr: "127.0.0.1/24" };
+    expect(validateHeadlessConfig(badLoopback).valid).toBe(false);
+
+    const badLeadingZero = { ...cfg, wifiApIpCidr: "010.042.000.001/24" };
+    expect(validateHeadlessConfig(badLeadingZero).valid).toBe(false);
+
+    const badLeadingZeroPrefix = { ...cfg, wifiApIpCidr: "10.42.0.1/08" };
+    expect(validateHeadlessConfig(badLeadingZeroPrefix).valid).toBe(false);
+
+    const badStaticWifi = { ...cfg, staticIpTarget: "wifi" as const, staticIpCidr: "192.168.4.1/24" };
+    expect(validateHeadlessConfig(badStaticWifi).valid).toBe(false);
+    expect(validateHeadlessConfig(badStaticWifi).errors.some((e) => e.includes("client mode"))).toBe(true);
+
+    // 5. Exported node.yaml for AP mode is directly consumable by tools/mkconfig.py and parses cleanly as YAML
+    const apNodeYaml = buildFlashPyNodeYaml(cfg);
+    expect(getNodeYamlUnsupportedSettings(cfg)).toEqual([]);
+    const pyCheck = spawnSync(
+      "python3",
+      [
+        "-c",
+        [
+          "import sys, yaml",
+          "sys.path.insert(0, '../tools')",
+          "import mkconfig",
+          "cfg = yaml.safe_load(sys.stdin.read())",
+          "files = mkconfig.build_seed(cfg)",
+          "ud = yaml.safe_load(files['user-data'])",
+          "nc = yaml.safe_load(files['network-config'])",
+          "paths = [f['path'] for f in ud['write_files']]",
+          "assert '/etc/headless-phone/wifi-ap-wpa.conf' in paths",
+          "assert '/etc/systemd/network/05-headless-wifi-ap.network' in paths",
+          "assert '/etc/systemd/system/headless-wifi-ap.service' in paths",
+          "assert 'wifis' not in nc and 'ethernets' in nc",
+        ].join("\n"),
+      ],
+      { input: apNodeYaml, encoding: "utf8" }
+    );
+    expect(pyCheck.status, `mkconfig parity failed:\nstdout:\n${pyCheck.stdout}\nstderr:\n${pyCheck.stderr}`).toBe(0);
   });
 
   it("generates CLI companion commands with simg2img conversion and all 3 vbmeta modes on raven", () => {

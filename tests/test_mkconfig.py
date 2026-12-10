@@ -8,6 +8,8 @@ import subprocess
 import sys
 import unittest
 
+import yaml
+
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "tools"))
 import mkconfig  # noqa: E402
@@ -69,8 +71,123 @@ class TestMkConfig(unittest.TestCase):
             check=True,
         )
         self.assertIn("--wifi-ssid", res.stdout)
+        self.assertIn("--wifi-mode", res.stdout)
         self.assertNotIn("Phase 3+", res.stdout)
         self.assertNotIn("bcmdhd4389", res.stdout)
+
+    def test_wifi_client_preserves_spaces_and_raw_64_hex_psk(self) -> None:
+        raw_psk = "a" * 64
+        files = mkconfig.build_seed(
+            {
+                "wifi_ssid": " Lab WiFi ",
+                "wifi_psk": raw_psk,
+            }
+        )
+        nc = yaml.safe_load(files["network-config"])
+        aps = nc["wifis"]["wlan0"]["access-points"]
+        self.assertIn(" Lab WiFi ", aps)
+        self.assertEqual(aps[" Lab WiFi "]["password"], raw_psk)
+
+    def test_wifi_client_wpa3_and_country(self) -> None:
+        files = mkconfig.build_seed(
+            {
+                "wifi_mode": "client",
+                "wifi_ssid": "LabWPA3",
+                "wifi_security": "wpa3",
+                "wifi_psk": "supersecret123",
+                "wifi_country": "au",
+            }
+        )
+        nc = yaml.safe_load(files["network-config"])
+        wlan0 = nc["wifis"]["wlan0"]
+        self.assertEqual(wlan0["regulatory-domain"], "AU")
+        self.assertEqual(wlan0["access-points"]["LabWPA3"]["auth"]["key-management"], "sae")
+        self.assertEqual(wlan0["access-points"]["LabWPA3"]["auth"]["password"], "supersecret123")
+
+    def test_wifi_ap_mode_generates_valid_wpa_networkd_and_service(self) -> None:
+        files = mkconfig.build_seed(
+            {
+                "hostname": "raven-ap",
+                "wifi_mode": "ap",
+                "wifi_ssid": "RavenAP",
+                "wifi_security": "wpa2",
+                "wifi_psk": "hotspotpass123",
+                "wifi_country": "US",
+                "wifi_ap_band": "5ghz",
+                "wifi_ap_ip": "192.168.4.1/24",
+            }
+        )
+        ud = yaml.safe_load(files["user-data"])
+        nc = yaml.safe_load(files["network-config"])
+        self.assertIn("ethernets", nc)
+        self.assertNotIn("wifis", nc)
+
+        wf_by_path = {entry["path"]: entry for entry in ud["write_files"]}
+        wpa = wf_by_path["/etc/headless-phone/wifi-ap-wpa.conf"]
+        self.assertEqual(wpa["permissions"], "0600")
+        self.assertIn("ap_scan=2", wpa["content"])
+        self.assertIn("country=US", wpa["content"])
+        self.assertIn("sae_pwe=2", wpa["content"])
+        self.assertIn('ssid="RavenAP"', wpa["content"])
+        self.assertIn("mode=2", wpa["content"])
+        self.assertIn("frequency=5180", wpa["content"])
+        self.assertIn("key_mgmt=WPA-PSK SAE", wpa["content"])
+        self.assertIn("ieee80211w=1", wpa["content"])
+        self.assertIn('psk="hotspotpass123"', wpa["content"])
+
+        net = wf_by_path["/etc/systemd/network/05-headless-wifi-ap.network"]
+        self.assertIn("RequiredForOnline=no", net["content"])
+        self.assertIn("Address=192.168.4.1/24", net["content"])
+        self.assertIn("DHCPServer=yes", net["content"])
+        self.assertIn("KeepConfiguration=static", net["content"])
+        self.assertIn("PoolOffset=10", net["content"])
+        self.assertIn("PoolSize=100", net["content"])
+
+        svc = wf_by_path["/etc/systemd/system/headless-wifi-ap.service"]
+        self.assertIn("Conflicts=wpa_supplicant@wlan0.service wpa_supplicant-nl80211@wlan0.service", svc["content"])
+        self.assertIn("ExecStartPre=-/usr/sbin/iw reg set US", svc["content"])
+        self.assertIn("/usr/sbin/wpa_supplicant -c /etc/headless-phone/wifi-ap-wpa.conf", svc["content"])
+        self.assertTrue(any("headless-wifi-ap.service" in cmd for cmd in ud["runcmd"]))
+
+    def test_wifi_ap_special_ssid_open_and_validation(self) -> None:
+        files = mkconfig.build_seed(
+            {
+                "wifi_mode": "ap",
+                "wifi_ssid": 'Test "AP" #1',
+                "wifi_security": "open",
+                "wifi_ap_ip": "10.99.0.1/28",
+            }
+        )
+        ud = yaml.safe_load(files["user-data"])
+        wf_by_path = {entry["path"]: entry for entry in ud["write_files"]}
+        wpa_text = wf_by_path["/etc/headless-phone/wifi-ap-wpa.conf"]["content"]
+        self.assertIn(f"ssid={'Test \"AP\" #1'.encode('utf-8').hex()}", wpa_text)
+        self.assertIn("key_mgmt=NONE", wpa_text)
+        self.assertNotIn("psk=", wpa_text)
+        net_text = wf_by_path["/etc/systemd/network/05-headless-wifi-ap.network"]["content"]
+        self.assertIn("Address=10.99.0.1/28", net_text)
+        self.assertNotIn("PoolOffset=", net_text)
+
+        for bad_cfg in (
+            {"wifi_mode": "ap"},
+            # Fail closed: omitting wifi_psk and wifi_security in AP mode must NOT silently create an open AP
+            {"wifi_mode": "ap", "wifi_ssid": "MissingPsk"},
+            {"wifi_mode": "ap", "wifi_ssid": "FiveGNoCountry", "wifi_psk": "password123", "wifi_ap_band": "5ghz"},
+            {"wifi_mode": "ap", "wifi_ssid": "TrailingNewline", "wifi_psk": "password123\n"},
+            {"wifi_mode": "ap", "wifi_ssid": "BadQuote", "wifi_psk": 'pass"word123'},
+            {"wifi_mode": "ap", "wifi_ssid": "BadDottedMask", "wifi_security": "open", "wifi_ap_ip": "10.42.0.1/255.255.255.0"},
+            {"wifi_mode": "ap", "wifi_ssid": "BadZeroPrefix", "wifi_security": "open", "wifi_ap_ip": "10.42.0.1/08"},
+            {"wifi_mode": "ap", "wifi_ssid": "BadNet", "wifi_security": "open", "wifi_ap_ip": "10.42.0.0/24"},
+            {"wifi_mode": "ap", "wifi_ssid": "BadMask", "wifi_security": "open", "wifi_ap_ip": "10.42.0.1/30"},
+            {"wifi_mode": "ap", "wifi_ssid": "BadLoop", "wifi_security": "open", "wifi_ap_ip": "127.0.0.1/24"},
+            {"wifi_mode": "client", "wifi_ssid": "ClientWithApBand", "wifi_ap_band": "5ghz"},
+            {"wifi_mode": "client", "wifi_ssid": "ClientWithApIp", "wifi_ap_ip": "192.168.4.1/24"},
+            {"wifi_psk": "orphanpass123"},
+            {"wifi_country": "US"},
+            {"wifi_mode": "invalid", "wifi_ssid": "Test"},
+        ):
+            with self.assertRaises(SystemExit, msg=f"Expected rejection for {bad_cfg!r}"):
+                mkconfig.build_seed(bad_cfg)
 
 
 if __name__ == "__main__":

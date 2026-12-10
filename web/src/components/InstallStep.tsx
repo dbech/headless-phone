@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { fetchReleaseSha256Map, formatBytes, type ReleaseSummary } from "../api/releases";
-import { FACTORY_USER, type HeadlessConfig } from "../config/schema";
+import { DEFAULT_WIFI_AP_IP_CIDR, FACTORY_USER, parseApIpv4Cidr, type HeadlessConfig } from "../config/schema";
 import { buildNoCloudSeed } from "../config/seed";
 import {
   FastbootProtocolError,
@@ -755,6 +755,9 @@ function Completion({ device, config, outcome, onReset }: Props & { outcome: Fla
       ? config.hostname.trim()
       : (outcome.fallbackHostname ?? `${device.codename}-<serial>`);
   const sshCmd = `ssh ${user}@${host}.local`;
+  const isWifiAp = seeded && config.wifiEnabled && config.wifiMode === "ap";
+  const parsedAp = isWifiAp ? parseApIpv4Cidr(config.wifiApIpCidr) : null;
+  const apIp = parsedAp && parsedAp.ok ? parsedAp.value.ip : DEFAULT_WIFI_AP_IP_CIDR.split("/")[0]!;
 
   return (
     <div className="space-y-8">
@@ -774,15 +777,31 @@ function Completion({ device, config, outcome, onReset }: Props & { outcome: Fla
             <CopyButton text={sshCmd} />
           </div>
         </div>
+        {isWifiAp && (
+          <div className="flex items-stretch gap-2">
+            <pre className="codeblock min-w-0 flex-1">{`ssh ${user}@${apIp}`}</pre>
+            <div className="flex items-center">
+              <CopyButton text={`ssh ${user}@${apIp}`} />
+            </div>
+          </div>
+        )}
       </section>
 
       <section className="border-t border-line pt-6">
         <h2 className="mb-3 text-base font-semibold">First boot</h2>
         <ul className="list-disc space-y-2 pl-5 text-sm text-muted marker:text-faint">
           {seeded ? (
-            <li>
-              The phone joins {config.wifiEnabled ? `Wi-Fi “${config.wifiSsid}”` : "wired Ethernet"} with your settings.
-            </li>
+            isWifiAp ? (
+              <li>
+                The phone broadcasts Wi-Fi AP “{config.wifiSsid.trim()}” (<code>{apIp}</code>) with DHCP. Connect to it
+                and log in with <code>{sshCmd}</code> or <code>ssh {user}@{apIp}</code>.
+              </li>
+            ) : (
+              <li>
+                The phone joins {config.wifiEnabled ? `Wi-Fi “${config.wifiSsid.trim()}”` : "wired Ethernet"} with your
+                settings.
+              </li>
+            )
           ) : (
             <>
               <li>Connect a USB-C Ethernet adapter or dock; the phone gets an address over DHCP.</li>

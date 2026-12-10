@@ -39,7 +39,7 @@ The browser installer at [**headless-phone.funnyhat.club**](https://headless-pho
 
    Leave customization **off** for a zero-config wired DHCP install (`pixel` / `headless`), or enable **Customize first-boot settings** for Raspberry Pi Imager-style provisioning:
    - **Identity & SSH:** Custom hostname, timezone (auto-detected from browser), admin username (cannot be `root`; locks `pixel` if changed), password, SSH public keys (RFC 4253 wire-blob validated in the browser), and opt-in **Disable SSH password authentication**.
-   - **Networking:** Wi-Fi (`WPA2`, `WPA3`, or `Open`) with optional ISO-3166-1 alpha-2 regulatory country code, plus optional static IPv4 (`wired` on `en*`/`eth*` or `wifi`) with gateway and DNS.
+   - **Networking:** Wi-Fi in either **Client** mode (join an existing network) or **Access point (hotspot)** mode (broadcast a local Wi-Fi AP on `wlan0` with a built-in `systemd-networkd` DHCP server — configurable 2.4 GHz channel 6 or 5 GHz channel 36 band and AP IPv4 subnet, defaulting to `10.42.0.1/24`), with `WPA2 / WPA3 transition`, `WPA3 only`, or `Open` security and optional ISO-3166-1 alpha-2 regulatory country code, plus optional static IPv4 (`wired` on `en*`/`eth*`, or `wifi` in client mode) with gateway and DNS.
    - **Battery Charge Limit Preset *(Google Tensor Pixels)*:**
      - `server-safe`: **55%–70%** *(default)*
      - `balanced`: **60%–80%**

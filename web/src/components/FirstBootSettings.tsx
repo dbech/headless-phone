@@ -2,13 +2,17 @@ import type { ReactNode } from "react";
 import { parseSshKeysBlock } from "../config/ssh-key";
 import {
   CHARGE_PRESET_VALUES,
+  DEFAULT_WIFI_AP_IP_CIDR,
   FACTORY_USER,
+  WIFI_AP_BAND_CONFIG,
   isKnownKismetIncompatibleRef,
   resolveChargeThresholds,
   type ChargeLimitPreset,
   type ConfigValidationResult,
   type HeadlessConfig,
   type KismetWebAccessMode,
+  type WifiApBand,
+  type WifiMode,
 } from "../config/schema";
 import {
   supportsFrigateInternalCamera,
@@ -58,6 +62,14 @@ export function FirstBootSettings({ device, config, onChange, validation, frigat
   const ssh = parseSshKeysBlock(config.sshKeysText);
   const keyCount = ssh.validKeys.length;
   const otherErrors = config.customize ? validation.errors.filter((e) => !e.startsWith("SSH key error")) : [];
+
+  const handleWifiMode = (mode: WifiMode) => {
+    onChange({
+      ...config,
+      wifiMode: mode,
+      ...(mode === "ap" && config.staticIpTarget === "wifi" ? { staticIpTarget: "none" } : {}),
+    });
+  };
 
   const handleChargePreset = (preset: ChargeLimitPreset) => {
     if (preset === "custom") {
@@ -155,11 +167,31 @@ export function FirstBootSettings({ device, config, onChange, validation, frigat
           </Switch>
           {config.wifiEnabled && (
             <div className="grid gap-5 sm:grid-cols-2">
+              <Field
+                id="cfg-wifi-mode"
+                label="Mode"
+                hint={
+                  config.wifiMode === "ap"
+                    ? "Broadcasts a Wi-Fi hotspot with a built-in DHCP server."
+                    : "Joins an existing Wi-Fi network."
+                }
+              >
+                <select
+                  id="cfg-wifi-mode"
+                  className="input"
+                  value={config.wifiMode}
+                  onChange={(e) => handleWifiMode(e.target.value as WifiMode)}
+                >
+                  <option value="client">Client (join network)</option>
+                  <option value="ap">Access point (hotspot)</option>
+                </select>
+              </Field>
               <Field id="cfg-ssid" label="Network name (SSID)">
                 <input
                   id="cfg-ssid"
                   className="input"
                   spellCheck={false}
+                  placeholder={config.wifiMode === "ap" ? `${device.codename}-ap` : undefined}
                   value={config.wifiSsid}
                   onChange={(e) => set("wifiSsid", e.target.value)}
                 />
@@ -177,7 +209,11 @@ export function FirstBootSettings({ device, config, onChange, validation, frigat
                 </select>
               </Field>
               {config.wifiSecurity !== "open" && (
-                <Field id="cfg-psk" label="Passphrase">
+                <Field
+                  id="cfg-psk"
+                  label="Passphrase"
+                  hint={config.wifiMode === "ap" ? '8–63 ASCII characters (no double quotes ").' : undefined}
+                >
                   <PasswordInput
                     id="cfg-psk"
                     labelName="Wi-Fi passphrase"
@@ -187,17 +223,57 @@ export function FirstBootSettings({ device, config, onChange, validation, frigat
                   />
                 </Field>
               )}
-              <Field id="cfg-cc" label="Country" hint="Two-letter code, e.g. US, AU, DE">
+              <Field
+                id="cfg-cc"
+                label="Country"
+                hint={
+                  config.wifiMode === "ap" && config.wifiApBand === "5ghz"
+                    ? "Required for 5 GHz AP (2-letter code, e.g. US, AU, DE)."
+                    : "Two-letter code, e.g. US, AU, DE"
+                }
+              >
                 <input
                   id="cfg-cc"
                   className="input font-mono uppercase placeholder:normal-case"
                   maxLength={2}
                   spellCheck={false}
-                  placeholder="Optional"
+                  placeholder={config.wifiMode === "ap" && config.wifiApBand === "5ghz" ? "Required (e.g. US)" : "Optional"}
                   value={config.wifiCountry}
                   onChange={(e) => set("wifiCountry", e.target.value.toUpperCase())}
                 />
               </Field>
+              {config.wifiMode === "ap" && (
+                <>
+                  <Field id="cfg-wifi-band" label="Band">
+                    <select
+                      id="cfg-wifi-band"
+                      className="input"
+                      value={config.wifiApBand}
+                      onChange={(e) => set("wifiApBand", e.target.value as WifiApBand)}
+                    >
+                      {(Object.keys(WIFI_AP_BAND_CONFIG) as WifiApBand[]).map((b) => (
+                        <option key={b} value={b}>
+                          {WIFI_AP_BAND_CONFIG[b].label}
+                        </option>
+                      ))}
+                    </select>
+                  </Field>
+                  <Field
+                    id="cfg-wifi-ap-cidr"
+                    label="AP IPv4 address"
+                    hint={`Blank: ${DEFAULT_WIFI_AP_IP_CIDR} (DHCP hands out client IPs automatically).`}
+                  >
+                    <input
+                      id="cfg-wifi-ap-cidr"
+                      className="input font-mono"
+                      spellCheck={false}
+                      placeholder={DEFAULT_WIFI_AP_IP_CIDR}
+                      value={config.wifiApIpCidr}
+                      onChange={(e) => set("wifiApIpCidr", e.target.value)}
+                    />
+                  </Field>
+                </>
+              )}
             </div>
           )}
         </div>
@@ -247,7 +323,15 @@ export function FirstBootSettings({ device, config, onChange, validation, frigat
 
             <Group title="Static IPv4">
               <div className="grid gap-5 sm:grid-cols-2">
-                <Field id="cfg-static-target" label="Address">
+                <Field
+                  id="cfg-static-target"
+                  label="Address"
+                  hint={
+                    config.wifiEnabled && config.wifiMode === "ap"
+                      ? "Static Ethernet IP can be used alongside Wi-Fi AP mode."
+                      : undefined
+                  }
+                >
                   <select
                     id="cfg-static-target"
                     className="input"
@@ -256,7 +340,7 @@ export function FirstBootSettings({ device, config, onChange, validation, frigat
                   >
                     <option value="none">DHCP</option>
                     <option value="wired">Static on Ethernet</option>
-                    <option value="wifi" disabled={!config.wifiEnabled}>
+                    <option value="wifi" disabled={!config.wifiEnabled || config.wifiMode === "ap"}>
                       Static on Wi-Fi
                     </option>
                   </select>

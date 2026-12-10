@@ -13,7 +13,9 @@ import {
   buildKismetSetupArgs,
   DEFAULT_CHARGE_START,
   DEFAULT_CHARGE_STOP,
+  DEFAULT_WIFI_AP_IP_CIDR,
   FACTORY_USER,
+  parseApIpv4Cidr,
   resolveChargeThresholds,
   validateHeadlessConfig,
   type HeadlessConfig,
@@ -69,12 +71,6 @@ export function getNodeYamlUnsupportedSettings(
 ): string[] {
   if (!cfg.customize) return [];
   const gaps: string[] = [];
-  if (cfg.wifiEnabled && cfg.wifiSecurity === "wpa3") {
-    gaps.push("WPA3-Personal SAE-only Wi-Fi auth (tools/mkconfig.py writes standard Netplan password:)");
-  }
-  if (cfg.wifiEnabled && cfg.wifiCountry.trim()) {
-    gaps.push(`Wi-Fi regulatory-domain '${cfg.wifiCountry.trim().toUpperCase()}'`);
-  }
   if (cfg.staticIpTarget === "wifi") {
     gaps.push("Static IPv4 on Wi-Fi wlan0 (tools/mkconfig.py applies static_ip to wired Ethernet only)");
   }
@@ -170,9 +166,25 @@ export function buildFlashPyNodeYaml(
     lines.push("disable_password_auth: true");
   }
   if (cfg.wifiEnabled && cfg.wifiSsid.trim()) {
+    if (cfg.wifiMode === "ap") {
+      lines.push(`wifi_mode: ${yamlScalar("ap")}`);
+    }
     lines.push(`wifi_ssid: ${yamlScalar(cfg.wifiSsid.trim())}`);
+    if (cfg.wifiMode === "ap" || cfg.wifiSecurity !== "wpa2") {
+      lines.push(`wifi_security: ${yamlScalar(cfg.wifiSecurity)}`);
+    }
     if (cfg.wifiSecurity !== "open" && cfg.wifiPsk) {
       lines.push(`wifi_psk: ${yamlScalar(mask ? "••••••••" : cfg.wifiPsk)}`);
+    }
+    const cc = cfg.wifiCountry.trim().toUpperCase();
+    if (cc) {
+      lines.push(`wifi_country: ${yamlScalar(cc)}`);
+    }
+    if (cfg.wifiMode === "ap") {
+      lines.push(`wifi_ap_band: ${yamlScalar(cfg.wifiApBand)}`);
+      const parsedAp = parseApIpv4Cidr(cfg.wifiApIpCidr);
+      const apCidr = parsedAp.ok ? parsedAp.value.cidr : cfg.wifiApIpCidr.trim() || DEFAULT_WIFI_AP_IP_CIDR;
+      lines.push(`wifi_ap_ip: ${yamlScalar(apCidr)}`);
     }
   }
   if (cfg.staticIpTarget === "wired" && cfg.staticIpCidr.trim()) {

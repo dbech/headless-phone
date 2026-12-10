@@ -445,4 +445,92 @@ describe("UI multi-partition & non-GS101 device rendering", () => {
     expect(transferOutSpy).not.toHaveBeenCalled();
     await client.disconnect();
   });
+
+  it("switches Wi-Fi between Client and Access Point modes in FirstBootSettings and updates Completion copy", () => {
+    let currentCfg = {
+      ...createDefaultConfig(),
+      customize: true,
+      wifiEnabled: true,
+      wifiMode: "client" as const,
+      wifiSsid: "LabNet",
+      wifiPsk: "testpass123",
+      staticIpTarget: "wifi" as const,
+      staticIpCidr: "192.168.1.50/24",
+    };
+    const handleChange = vi.fn((next) => {
+      currentCfg = next;
+    });
+
+    const { rerender } = render(
+      <FirstBootSettings
+        device={raven}
+        config={currentCfg}
+        onChange={handleChange}
+        validation={validateHeadlessConfig(currentCfg)}
+        frigateBlockedTag={null}
+      />
+    );
+
+    const modeSelect = screen.getByLabelText("Mode") as HTMLSelectElement;
+    expect(modeSelect.value).toBe("client");
+    expect(document.querySelector("#cfg-wifi-band")).toBeNull();
+    expect(document.querySelector("#cfg-wifi-ap-cidr")).toBeNull();
+
+    // Switching to AP mode resets staticIpTarget from "wifi" -> "none" and reveals Band & AP IPv4 fields
+    fireEvent.change(modeSelect, { target: { value: "ap" } });
+    expect(handleChange).toHaveBeenCalledTimes(1);
+    expect(currentCfg.wifiMode).toBe("ap");
+    expect(currentCfg.staticIpTarget).toBe("none");
+
+    rerender(
+      <FirstBootSettings
+        device={raven}
+        config={currentCfg}
+        onChange={handleChange}
+        validation={validateHeadlessConfig(currentCfg)}
+        frigateBlockedTag={null}
+      />
+    );
+
+    expect((document.querySelector("#cfg-wifi-band") as HTMLSelectElement | null)?.value).toBe("2.4ghz");
+    expect((document.querySelector("#cfg-wifi-ap-cidr") as HTMLInputElement | null)?.placeholder).toBe("10.42.0.1/24");
+    const staticSelect = document.querySelector("#cfg-static-target") as HTMLSelectElement;
+    const wifiStaticOpt = Array.from(staticSelect.options).find((o) => o.value === "wifi")!;
+    expect(wifiStaticOpt.disabled).toBe(true);
+
+    // InstallStep completion screen shows AP hotspot SSID and copyable IPv4 SSH command
+    cleanup();
+    const apDoneCfg = { ...currentCfg, hostname: "raven-ap", wifiSsid: "PixelAP", wifiApIpCidr: "192.168.4.1/24" };
+    render(
+      <InstallStep
+        device={raven}
+        releases={[]}
+        imageSelection={createInitialImageSelection()}
+        config={apDoneCfg}
+        preflight={null}
+        preflightGatesSatisfied={true}
+        targetSlot="b"
+        client={new WebUsbFastbootClient()}
+        workerClient={() => ({}) as ImagePipelineClient}
+        onAbortWorker={vi.fn()}
+        onSweepScratch={vi.fn(async () => undefined)}
+        logs={[]}
+        outcome={{
+          slot: "b",
+          flashedPartitions: ["boot_b", "vendor_boot_b", "dtbo_b", "userdata"],
+          rebooted: true,
+          seedInjected: true,
+          fallbackHostname: "raven-a1b2c3",
+        }}
+        onFlashingChange={vi.fn()}
+        onAppendLog={vi.fn()}
+        onUncertainDisconnect={vi.fn()}
+        onComplete={vi.fn()}
+        onBack={vi.fn()}
+        onReset={vi.fn()}
+      />
+    );
+    expect(screen.getByText(/broadcasts Wi-Fi AP “PixelAP”/i)).toBeTruthy();
+    expect(screen.getAllByText(/ssh pixel@192\.168\.4\.1/).length).toBeGreaterThanOrEqual(2);
+  });
 });
