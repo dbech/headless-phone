@@ -52,11 +52,16 @@ const PRE_GATE_GRANDFATHERED_CHECKS = {
 const PLACEHOLDER_RE = /\b(todo|tbd|placeholder|untested|changeme|fixme)\b/i;
 const DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
 const KEY_RE = /^[A-Z][A-Z0-9_]*$/;
-const DISALLOWED_SHELL_EXPR_RE = /\$\(|`|(?<!\\)\$[A-Za-z0-9_]/;
+const DISALLOWED_SHELL_EXPR_RE = /\$(?!\{[A-Z0-9_]+(?::-[^}$]*)?\})|`/;
 const DISALLOWED_DQUOTE_ESCAPE_RE = /\\[\\"$`\n]|\\$/;
 const UNQUOTED_VALUE_RE = /^(?:[A-Za-z0-9_./:+,-]|\$\{[A-Z0-9_]+(?::-[A-Za-z0-9_./:+,-]*)?\})*$/;
-// Flags read literally (without shell variable expansion) by tools/flash.py or gate policy.
+// Fields read literally (without shell variable expansion) by tools/flash.py, tools/update-firmware.py, or gate policy.
 const LITERAL_FLAG_KEYS = new Set([
+  "DEVICE_CODENAME",
+  "DEVICE_ARCH",
+  "DEVICE_SOC",
+  "KERNEL_BACKEND",
+  "BOOTCTRL_BACKEND",
   "AVB_HASH_FOOTER",
   "BOOT_HEADER_VERSION",
   "HAS_INIT_BOOT",
@@ -70,6 +75,7 @@ const LITERAL_FLAG_KEYS = new Set([
   "REQUIRED_DTB_SYMBOLS",
 ]);
 const FASTBOOT_PRODUCT_TOKEN_RE = /^[A-Za-z0-9._+-]{1,64}$/;
+const DTB_SYMBOL_TOKEN_RE = /^[A-Za-z_][A-Za-z0-9_,.-]{0,63}$/;
 
 /**
  * Parse a shell KEY="VALUE" env file, supporting multi-line double-quoted strings
@@ -653,6 +659,13 @@ export function buildDeviceProfile(dirName, parsed, options = {}) {
     .split(/[\s,]+/)
     .map((s) => s.trim())
     .filter(Boolean);
+  if (enforceGate) {
+    for (const sym of requiredDtbSymbols) {
+      if (!DTB_SYMBOL_TOKEN_RE.test(sym)) {
+        throw new Error(`Invalid REQUIRED_DTB_SYMBOLS token for '${codename}': ${JSON.stringify(sym)}`);
+      }
+    }
+  }
   const supportsChargeLimit = parsed.CHARGE_LIMIT_ENABLED !== "0";
 
   const kernelBackend = parsed.KERNEL_BACKEND || "unknown";

@@ -61,12 +61,17 @@ PLACEHOLDER_RE = re.compile(r"\b(todo|tbd|placeholder|untested|changeme|fixme)\b
 DATE_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})$")
 VAR_EXPAND_RE = re.compile(r"\$\{([A-Z0-9_]+)(?::-([^}]*))?\}")
 KEY_RE = re.compile(r"^[A-Z][A-Z0-9_]*$")
-DISALLOWED_SHELL_EXPR_RE = re.compile(r"\$\(|`|(?<!\\)\$[A-Za-z0-9_]")
+DISALLOWED_SHELL_EXPR_RE = re.compile(r"\$(?!\{[A-Z0-9_]+(?::-[^}$]*)?\})|`")
 DISALLOWED_DQUOTE_ESCAPE_RE = re.compile(r'\\[\\"$`\n]|\\$')
 UNQUOTED_VALUE_RE = re.compile(r"^(?:[A-Za-z0-9_./:+,-]|\$\{[A-Z0-9_]+(?::-[A-Za-z0-9_./:+,-]*)?\})*$")
-# Flags read literally (without shell variable expansion) by tools/flash.py or gate policy.
+# Fields read literally (without shell variable expansion) by tools/flash.py, tools/update-firmware.py, or gate policy.
 LITERAL_FLAG_KEYS = frozenset(
     {
+        "DEVICE_CODENAME",
+        "DEVICE_ARCH",
+        "DEVICE_SOC",
+        "KERNEL_BACKEND",
+        "BOOTCTRL_BACKEND",
         "AVB_HASH_FOOTER",
         "BOOT_HEADER_VERSION",
         "HAS_INIT_BOOT",
@@ -81,6 +86,7 @@ LITERAL_FLAG_KEYS = frozenset(
     }
 )
 FASTBOOT_PRODUCT_TOKEN_RE = re.compile(r"^[A-Za-z0-9._+-]{1,64}$")
+DTB_SYMBOL_TOKEN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_,.-]{0,63}$")
 DEVICES_JSON_RE = re.compile(r"""^DEVICES_JSON='(\[[^\n']*\])'(?:\s+#.*)?$""")
 
 BASH_CROSSCHECK_KEYS = (
@@ -96,6 +102,7 @@ BASH_CROSSCHECK_KEYS = (
     "HAS_VENDOR_KERNEL_BOOT",
     "HAS_DTBO",
     "AVB_HASH_FOOTER",
+    "REQUIRED_DTB_SYMBOLS",
     "IS_AB_DEVICE",
     "DEVICE_VERIFICATION_STATUS",
     "BOOTCTRL_BACKEND",
@@ -676,6 +683,12 @@ def validate_device_profile_dir(
     except ValueError as exc:
         errors.append(f"{env_path}: {exc}")
         fastboot_products = [codename or dir_name]
+
+    req_dtb_raw = parsed.get("REQUIRED_DTB_SYMBOLS", "").strip()
+    if req_dtb_raw:
+        for sym in re.split(r"[\s,]+", req_dtb_raw):
+            if sym and not DTB_SYMBOL_TOKEN_RE.fullmatch(sym):
+                errors.append(f"{env_path}: invalid REQUIRED_DTB_SYMBOLS token: {sym!r}")
 
     allow_raw = parsed.get("BOOTCTRL_ALLOW_BOOTLOADERS", "")
     allowed_bootloaders = [item.strip() for item in allow_raw.split(",") if item.strip()]

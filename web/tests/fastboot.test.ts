@@ -2567,6 +2567,10 @@ describe("5-partition Header v4 (rango) & dynamic partition support", () => {
         'AVB_HASH_FOOTER="\${AVB_HASH_FOOTER:-1}"\\n',
         'FASTBOOT_PRODUCTS="\${FASTBOOT_PRODUCTS:-fake}"\\n',
         'REQUIRED_DTB_SYMBOLS="\${SYMS:-firmware}"\\n',
+        'REQUIRED_DTB_SYMBOLS="firmware $$"\\n',
+        'FOO="$?"\\n',
+        'KERNEL_BACKEND="\${PORT_BACKEND:-grapheneos-6.1}"\\n',
+        'DEVICE_CODENAME="\${DEV:-raven}"\\n',
       ];
       results.strictBadCasesRejected = badEnvCases.every((snippet) => {
         try {
@@ -2605,6 +2609,19 @@ describe("5-partition Header v4 (rango) & dynamic partition support", () => {
           results.experimentalBootctrlBlocked = false;
         } catch (e) {
           results.experimentalBootctrlBlocked = /BOOTCTRL_BACKEND="none"/i.test(e.message);
+        }
+
+        // 4b. Invalid REQUIRED_DTB_SYMBOLS token is blocked
+        const badSymEnv = parseEnvFile(
+          'DEVICE_CODENAME="fake"\\nDEVICE_NAME="Fake"\\nKERNEL_BACKEND="mainline"\\nBOOT_HEADER_VERSION="4"\\nDEVICE_VERIFICATION_STATUS="experimental"\\nREQUIRED_DTB_SYMBOLS="firmware bad/sym"\\n',
+          {},
+          { strict: true },
+        );
+        try {
+          buildDeviceProfile("fake", badSymEnv, { devDir, enforceGate: true, repoRoot: tmp });
+          results.badDtbSymbolBlocked = false;
+        } catch (e) {
+          results.badDtbSymbolBlocked = /REQUIRED_DTB_SYMBOLS/i.test(e.message);
         }
 
         // 5. Stage 7 OTA/WebUSB, cross-slot default, and avb_hash_footer mismatches are rejected
@@ -2734,6 +2751,7 @@ describe("5-partition Header v4 (rango) & dynamic partition support", () => {
       strictBadCasesRejected: boolean;
       missingRecordBlocked: boolean;
       experimentalBootctrlBlocked: boolean;
+      badDtbSymbolBlocked: boolean;
       stage7Blocked: boolean;
       nonAbBlocked: boolean;
     };
@@ -2741,6 +2759,7 @@ describe("5-partition Header v4 (rango) & dynamic partition support", () => {
     expect(parsed.strictBadCasesRejected).toBe(true);
     expect(parsed.missingRecordBlocked).toBe(true);
     expect(parsed.experimentalBootctrlBlocked).toBe(true);
+    expect(parsed.badDtbSymbolBlocked).toBe(true);
     expect(parsed.stage7Blocked).toBe(true);
     expect(parsed.nonAbBlocked).toBe(true);
   });
