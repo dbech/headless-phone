@@ -40,10 +40,21 @@ const CORE_HARDWARE_CHECKS = [
   "docker_verified",
 ];
 
+// Pre-gate shipped profiles promoted before Stage 7 attestation fields were added.
+// Only these specific unrecorded historical checks may remain `false` until confirmed live;
+// never add new devices here (all newly promoted devices must pass every applicable Stage 7 check).
+const PRE_GATE_GRANDFATHERED_CHECKS = {
+  raven: new Set(["same_slot_ota_verified", "webusb_install_verified", "cross_slot_ota_verified"]),
+  rango: new Set(["same_slot_ota_verified", "webusb_install_verified"]),
+  pdx223: new Set(["same_slot_ota_verified", "webusb_install_verified"]),
+};
+
 const PLACEHOLDER_RE = /\b(todo|tbd|placeholder|untested|changeme|fixme)\b/i;
 const DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
 const KEY_RE = /^[A-Z][A-Z0-9_]*$/;
 const DISALLOWED_SHELL_EXPR_RE = /\$\(|`|(?<!\\)\$[A-Za-z0-9_]/;
+const DISALLOWED_DQUOTE_ESCAPE_RE = /\\[\\"$`\n]|\\$/;
+const UNQUOTED_VALUE_RE = /^(?:[A-Za-z0-9_./:+,-]|\$\{[A-Z0-9_]+(?::-[A-Za-z0-9_./:+,-]*)?\})*$/;
 const FASTBOOT_PRODUCT_TOKEN_RE = /^[A-Za-z0-9._+-]{1,64}$/;
 
 /**
@@ -105,7 +116,7 @@ export function parseEnvFile(text, baseScope = {}, options = {}) {
       while (true) {
         const closeIdx = val.indexOf('"');
         if (closeIdx >= 0) {
-          trailing = val.slice(closeIdx + 1).trim();
+          trailing = val.slice(closeIdx + 1);
           val = val.slice(0, closeIdx);
           closed = true;
           break;
@@ -117,11 +128,12 @@ export function parseEnvFile(text, baseScope = {}, options = {}) {
       if (strict && !closed) {
         throw new Error(`${sourceLabel}:${lineNo}: unterminated double-quoted string for ${JSON.stringify(key)}`);
       }
-      if (strict && trailing && !trailing.startsWith("#")) {
+      const trailingTrimmed = trailing.trim();
+      if (strict && trailingTrimmed && !(/^\s/.test(trailing) && trailingTrimmed.startsWith("#"))) {
         throw new Error(`${sourceLabel}:${lineNo}: unexpected trailing text after quoted value for ${JSON.stringify(key)}`);
       }
-      if (strict && DISALLOWED_SHELL_EXPR_RE.test(val)) {
-        throw new Error(`${sourceLabel}:${lineNo}: disallowed shell expansion/substitution in ${JSON.stringify(key)}`);
+      if (strict && (DISALLOWED_SHELL_EXPR_RE.test(val) || DISALLOWED_DQUOTE_ESCAPE_RE.test(val))) {
+        throw new Error(`${sourceLabel}:${lineNo}: disallowed shell expansion/escape in ${JSON.stringify(key)}`);
       }
       vars[key] = expandVars(val, vars);
     } else if (rest.startsWith("'")) {
@@ -131,7 +143,7 @@ export function parseEnvFile(text, baseScope = {}, options = {}) {
       while (true) {
         const closeIdx = val.indexOf("'");
         if (closeIdx >= 0) {
-          trailing = val.slice(closeIdx + 1).trim();
+          trailing = val.slice(closeIdx + 1);
           val = val.slice(0, closeIdx);
           closed = true;
           break;
@@ -143,16 +155,25 @@ export function parseEnvFile(text, baseScope = {}, options = {}) {
       if (strict && !closed) {
         throw new Error(`${sourceLabel}:${lineNo}: unterminated single-quoted string for ${JSON.stringify(key)}`);
       }
-      if (strict && trailing && !trailing.startsWith("#")) {
+      const trailingTrimmed = trailing.trim();
+      if (strict && trailingTrimmed && !(/^\s/.test(trailing) && trailingTrimmed.startsWith("#"))) {
         throw new Error(`${sourceLabel}:${lineNo}: unexpected trailing text after quoted value for ${JSON.stringify(key)}`);
       }
       vars[key] = val;
     } else {
-      const hashIdx = rest.indexOf("#");
-      if (hashIdx >= 0) rest = rest.slice(0, hashIdx);
-      const valRaw = rest.trim();
-      if (strict && (/[;|&`]/.test(valRaw) || valRaw.includes("$(") || DISALLOWED_SHELL_EXPR_RE.test(valRaw))) {
-        throw new Error(`${sourceLabel}:${lineNo}: disallowed shell expression in ${JSON.stringify(key)}: ${JSON.stringify(valRaw)}`);
+      let valRaw;
+      if (strict) {
+        // Only treat `#` as a comment at value start or after whitespace, and forbid whitespace/metachars.
+        valRaw = rest.split(/(?:^|\s+)#/)[0].trim();
+        if (!UNQUOTED_VALUE_RE.test(valRaw)) {
+          throw new Error(
+            `${sourceLabel}:${lineNo}: disallowed unquoted syntax in ${JSON.stringify(key)}: ${JSON.stringify(valRaw)}`
+          );
+        }
+      } else {
+        const hashIdx = rest.indexOf("#");
+        if (hashIdx >= 0) rest = rest.slice(0, hashIdx);
+        valRaw = rest.trim();
       }
       vars[key] = expandVars(valRaw, vars);
     }
@@ -268,7 +289,9 @@ export function validateHardwareVerificationRecord(
     hasVendorBoot,
     hasVendorKernelBoot,
     hasDtbo,
+    avbHashFooter,
     bootctrlBackend,
+    bootctrlAllowSlotSwitch,
     allowedBootloaders,
     isAb,
   }
@@ -352,6 +375,7 @@ export function validateHardwareVerificationRecord(
   requireBoolMatch("has_vendor_boot", hasVendorBoot);
   requireBoolMatch("has_vendor_kernel_boot", hasVendorKernelBoot);
   requireBoolMatch("has_dtbo", hasDtbo);
+  requireBoolMatch("avb_hash_footer", avbHashFooter);
 
   const recBootctrl = requireStr("bootctrl_backend");
   if (recBootctrl && recBootctrl !== bootctrlBackend) {
@@ -359,6 +383,7 @@ export function validateHardwareVerificationRecord(
       `${codename}: hardware-verification.json bootctrl_backend '${recBootctrl}' does not match device.env BOOTCTRL_BACKEND='${bootctrlBackend}'`
     );
   }
+  requireBoolMatch("bootctrl_allow_slot_switch", bootctrlAllowSlotSwitch);
 
   const fastbootProduct = requireStr("fastboot_product");
   if (fastbootProduct && !fastbootProducts.includes(fastbootProduct)) {
@@ -404,6 +429,40 @@ export function validateHardwareVerificationRecord(
         `${codename}: hardware-verification.json required_checks.ab_bootctrl_verified must be false when BOOTCTRL_BACKEND="none"`
       );
     }
+
+    const grandfathered = PRE_GATE_GRANDFATHERED_CHECKS[codename] || new Set();
+    const checkStage7Bool = (chkName, requiredActive, contextDesc) => {
+      const val = checks[chkName];
+      if (typeof val !== "boolean") {
+        errors.push(`${codename}: hardware-verification.json required_checks.${chkName} must be a boolean`);
+        return;
+      }
+      if (requiredActive) {
+        if (val !== true && !grandfathered.has(chkName)) {
+          errors.push(
+            `${codename}: hardware-verification.json required_checks.${chkName} must be true ${contextDesc}`
+          );
+        }
+      } else if (val !== false) {
+        errors.push(
+          `${codename}: hardware-verification.json required_checks.${chkName} must be false ${contextDesc}`
+        );
+      }
+    };
+
+    checkStage7Bool("same_slot_ota_verified", true, "for all verified devices");
+    checkStage7Bool(
+      "webusb_install_verified",
+      isAb,
+      isAb ? "for A/B devices (WebUSB)" : "for CLI-only non-A/B devices"
+    );
+    checkStage7Bool(
+      "cross_slot_ota_verified",
+      bootctrlAllowSlotSwitch,
+      bootctrlAllowSlotSwitch
+        ? "when BOOTCTRL_ALLOW_SLOT_SWITCH is enabled (including by default)"
+        : "when cross-slot OTA switching is disabled"
+    );
   }
 
   if (!isAb) {
@@ -574,8 +633,25 @@ export function buildDeviceProfile(dirName, parsed, options = {}) {
     if (isAbRaw !== "0" && isAbRaw !== "1") {
       throw new Error(`Invalid IS_AB_DEVICE=${JSON.stringify(isAbRaw)} for '${codename}'`);
     }
+    for (const flagName of [
+      "HAS_INIT_BOOT",
+      "HAS_VENDOR_BOOT",
+      "HAS_VENDOR_KERNEL_BOOT",
+      "HAS_DTBO",
+      "AVB_HASH_FOOTER",
+      "BOOTCTRL_ALLOW_SLOT_SWITCH",
+    ]) {
+      if (parsed[flagName] !== undefined && parsed[flagName] !== "0" && parsed[flagName] !== "1") {
+        throw new Error(`Invalid ${flagName}=${JSON.stringify(parsed[flagName])} for '${codename}' (expected "0" or "1")`);
+      }
+    }
+    if (bootctrlBackend === "none" && parsed.BOOTCTRL_ALLOW_SLOT_SWITCH === "1") {
+      throw new Error(`BOOTCTRL_ALLOW_SLOT_SWITCH="1" is invalid when BOOTCTRL_BACKEND="none" for '${codename}'`);
+    }
   }
   const isAb = isAbRaw !== "0";
+  const bootctrlAllowSlotSwitch =
+    bootctrlBackend !== "none" && (parsed.BOOTCTRL_ALLOW_SLOT_SWITCH ?? "1") !== "0";
 
   const rawVerStatus = parsed.DEVICE_VERIFICATION_STATUS ?? "experimental";
   if (!SUPPORTED_VERIFICATION_STATUSES.has(rawVerStatus)) {
@@ -613,7 +689,9 @@ export function buildDeviceProfile(dirName, parsed, options = {}) {
         hasVendorBoot,
         hasVendorKernelBoot,
         hasDtbo,
+        avbHashFooter,
         bootctrlBackend,
+        bootctrlAllowSlotSwitch,
         allowedBootloaders,
         isAb,
       });

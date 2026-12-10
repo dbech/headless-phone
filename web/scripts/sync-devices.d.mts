@@ -16,7 +16,9 @@ export function validateHardwareVerificationRecord(
     hasVendorBoot: boolean;
     hasVendorKernelBoot: boolean;
     hasDtbo: boolean;
+    avbHashFooter: boolean;
     bootctrlBackend: string;
+    bootctrlAllowSlotSwitch: boolean;
     allowedBootloaders: string[];
     isAb: boolean;
   }

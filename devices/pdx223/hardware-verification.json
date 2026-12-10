@@ -13,7 +13,9 @@
   "has_vendor_boot": true,
   "has_vendor_kernel_boot": false,
   "has_dtbo": true,
+  "avb_hash_footer": true,
   "bootctrl_backend": "none",
+  "bootctrl_allow_slot_switch": false,
   "bootloader_versions": [
     "8450-0001_X_Boot_SM8450_LA2.0"
   ],
@@ -26,7 +28,10 @@
     "networking_verified": true,
     "usb_recovery_console": true,
     "docker_verified": true,
-    "ab_bootctrl_verified": false
+    "ab_bootctrl_verified": false,
+    "same_slot_ota_verified": false,
+    "webusb_install_verified": false,
+    "cross_slot_ota_verified": false
   },
-  "notes": "Verified live on Sony Xperia 1 IV (XQ-CT72) running mainline Linux v7.3.8 + Debian 13 + Docker 29.10: UFS 3.1, microSD, OLED off, Wi-Fi 6E (ath11k_pci wlan0), Bluetooth 5.2/BLE (hci0), NFC (nfc0), SM8450 IPA v5.1 + QMI LOC GNSS (gnss-ctl), ALSA/AudioReach stereo audio, Adreno 730 headless DRM render, torch + RGB LEDs, all 5 buttons, USB-C dual-role + SDP charging, Qi RX telemetry, zero-blob runtime firmware staging, and live Kismet RF observer. Retains BOOTCTRL_BACKEND=none with same-slot OTA until gpt-ab is qualified on hardware."
+  "notes": "Pre-gate shipped profile verified live on Sony Xperia 1 IV (XQ-CT72) running mainline Linux v7.3.8 + Debian 13 + Docker 29.10: UFS 3.1, microSD, OLED off, Wi-Fi 6E (ath11k_pci wlan0), Bluetooth 5.2/BLE (hci0), NFC (nfc0), SM8450 IPA v5.1 + QMI LOC GNSS (gnss-ctl), ALSA/AudioReach stereo audio, Adreno 730 headless DRM render, torch + RGB LEDs, all 5 buttons, USB-C dual-role + SDP charging, Qi RX telemetry, zero-blob runtime firmware staging, and live Kismet RF observer. Retains BOOTCTRL_BACKEND=none until gpt-ab is qualified on hardware; Stage 7 same-slot OTA rollback and physical Chromium WebUSB install remain false until recorded from a live run."
 }

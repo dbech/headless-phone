@@ -160,6 +160,10 @@ jobs:
             fi
           fi
 
+          if [[ "${GITHUB_EVENT_NAME}" != "workflow_dispatch" ]]; then
+            python3 tools/verify_device_profiles.py --check-ci-devices "${DEVICES_JSON}"
+          fi
+
           echo "run_build=${RUN_BUILD}" | tee -a "${GITHUB_OUTPUT}"
           echo "devices=${DEVICES_JSON}" | tee -a "${GITHUB_OUTPUT}"
 

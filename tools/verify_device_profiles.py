@@ -39,11 +39,31 @@ CORE_HARDWARE_CHECKS = (
     "usb_recovery_console",
     "docker_verified",
 )
+# Pre-gate shipped profiles promoted before Stage 7 attestation fields were added.
+# Only these specific unrecorded historical checks may remain `false` until confirmed live;
+# never add new devices here (all newly promoted devices must pass every applicable Stage 7 check).
+PRE_GATE_GRANDFATHERED_CHECKS: dict[str, frozenset[str]] = {
+    "raven": frozenset({"same_slot_ota_verified", "webusb_install_verified", "cross_slot_ota_verified"}),
+    "rango": frozenset({"same_slot_ota_verified", "webusb_install_verified"}),
+    "pdx223": frozenset({"same_slot_ota_verified", "webusb_install_verified"}),
+}
+DOCS_VERIFIED_STATUS_LABELS = frozenset({"verified", "verified live"})
+DOCS_EXPERIMENTAL_STATUS_LABELS = frozenset(
+    {
+        "profile ready",
+        "experimental",
+        "experimental (profile ready)",
+        "unverified",
+        "awaiting hardware verification",
+    }
+)
 PLACEHOLDER_RE = re.compile(r"\b(todo|tbd|placeholder|untested|changeme|fixme)\b", re.IGNORECASE)
 DATE_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})$")
 VAR_EXPAND_RE = re.compile(r"\$\{([A-Z0-9_]+)(?::-([^}]*))?\}")
 KEY_RE = re.compile(r"^[A-Z][A-Z0-9_]*$")
 DISALLOWED_SHELL_EXPR_RE = re.compile(r"\$\(|`|(?<!\\)\$[A-Za-z0-9_]")
+DISALLOWED_DQUOTE_ESCAPE_RE = re.compile(r'\\[\\"$`\n]|\\$')
+UNQUOTED_VALUE_RE = re.compile(r"^(?:[A-Za-z0-9_./:+,-]|\$\{[A-Z0-9_]+(?::-[A-Za-z0-9_./:+,-]*)?\})*$")
 FASTBOOT_PRODUCT_TOKEN_RE = re.compile(r"^[A-Za-z0-9._+-]{1,64}$")
 DEVICES_JSON_RE = re.compile(r"""DEVICES_JSON='(\[[^\n']*\])'""")
 
@@ -59,10 +79,12 @@ BASH_CROSSCHECK_KEYS = (
     "HAS_VENDOR_BOOT",
     "HAS_VENDOR_KERNEL_BOOT",
     "HAS_DTBO",
+    "AVB_HASH_FOOTER",
     "IS_AB_DEVICE",
     "DEVICE_VERIFICATION_STATUS",
     "BOOTCTRL_BACKEND",
     "BOOTCTRL_ALLOW_BOOTLOADERS",
+    "BOOTCTRL_ALLOW_SLOT_SWITCH",
     "DEVICE_KERNEL_COMMIT",
 )
 
@@ -138,7 +160,7 @@ def parse_env_file(
             while True:
                 close = val.find('"')
                 if close >= 0:
-                    trailing = val[close + 1 :].strip()
+                    trailing = val[close + 1 :]
                     val = val[:close]
                     closed = True
                     break
@@ -148,13 +170,14 @@ def parse_env_file(
                 idx += 1
             if not closed:
                 raise ValueError(f"{source_label}:{line_no}: unterminated double-quoted string for {key!r}")
-            if trailing and not trailing.startswith("#"):
+            trailing_stripped = trailing.strip()
+            if trailing_stripped and not (trailing[:1].isspace() and trailing_stripped.startswith("#")):
                 raise ValueError(
-                    f"{source_label}:{line_no}: unexpected trailing text after quoted value for {key!r}: {trailing!r}"
+                    f"{source_label}:{line_no}: unexpected trailing text after quoted value for {key!r}: {trailing_stripped!r}"
                 )
-            if DISALLOWED_SHELL_EXPR_RE.search(val):
+            if DISALLOWED_SHELL_EXPR_RE.search(val) or DISALLOWED_DQUOTE_ESCAPE_RE.search(val):
                 raise ValueError(
-                    f"{source_label}:{line_no}: disallowed shell expansion/substitution in {key!r}; "
+                    f"{source_label}:{line_no}: disallowed shell expansion/escape in {key!r}; "
                     "use only ${VAR} or ${VAR:-default}"
                 )
             vars_map[key] = _expand_vars(val, vars_map)
@@ -165,7 +188,7 @@ def parse_env_file(
             while True:
                 close = val.find("'")
                 if close >= 0:
-                    trailing = val[close + 1 :].strip()
+                    trailing = val[close + 1 :]
                     val = val[:close]
                     closed = True
                     break
@@ -175,22 +198,28 @@ def parse_env_file(
                 idx += 1
             if not closed:
                 raise ValueError(f"{source_label}:{line_no}: unterminated single-quoted string for {key!r}")
-            if trailing and not trailing.startswith("#"):
+            trailing_stripped = trailing.strip()
+            if trailing_stripped and not (trailing[:1].isspace() and trailing_stripped.startswith("#")):
                 raise ValueError(
-                    f"{source_label}:{line_no}: unexpected trailing text after quoted value for {key!r}: {trailing!r}"
+                    f"{source_label}:{line_no}: unexpected trailing text after quoted value for {key!r}: {trailing_stripped!r}"
                 )
             vars_map[key] = val
         else:
-            comment = rest.find("#")
-            if comment >= 0:
-                rest = rest[:comment]
-            val_raw = rest.strip()
-            if any(ch in val_raw for ch in (";", "|", "&", "`")) or "$(" in val_raw:
-                raise ValueError(f"{source_label}:{line_no}: disallowed shell metacharacters in {key!r}: {val_raw!r}")
-            if DISALLOWED_SHELL_EXPR_RE.search(val_raw):
-                raise ValueError(
-                    f"{source_label}:{line_no}: disallowed bare $VAR expansion in {key!r}; use ${{VAR}}"
-                )
+            if strict:
+                # Only treat `#` as a comment when at value start or preceded by whitespace
+                # (matching Bash tokenization), and forbid whitespace or shell metacharacters
+                # so unquoted assignments like `FOO=bar cmd` can never execute under Bash.
+                val_raw = re.split(r"(?:^|\s+)#", rest, maxsplit=1)[0].strip()
+                if not UNQUOTED_VALUE_RE.fullmatch(val_raw):
+                    raise ValueError(
+                        f"{source_label}:{line_no}: disallowed unquoted syntax in {key!r}: {val_raw!r} "
+                        "(quote values containing spaces or special characters)"
+                    )
+            else:
+                comment = rest.find("#")
+                if comment >= 0:
+                    rest = rest[:comment]
+                val_raw = rest.strip()
             vars_map[key] = _expand_vars(val_raw, vars_map)
     return vars_map
 
@@ -316,7 +345,9 @@ def validate_hardware_verification_record(
     has_vendor_boot: bool,
     has_vendor_kernel_boot: bool,
     has_dtbo: bool,
+    avb_hash_footer: bool,
     bootctrl_backend: str,
+    bootctrl_allow_slot_switch: bool,
     allowed_bootloaders: list[str],
     is_ab: bool,
     source_label: str,
@@ -382,12 +413,16 @@ def validate_hardware_verification_record(
     _require_bool_match(record, "has_vendor_boot", has_vendor_boot, source_label, errors)
     _require_bool_match(record, "has_vendor_kernel_boot", has_vendor_kernel_boot, source_label, errors)
     _require_bool_match(record, "has_dtbo", has_dtbo, source_label, errors)
+    _require_bool_match(record, "avb_hash_footer", avb_hash_footer, source_label, errors)
 
     rec_bootctrl = _require_nonempty_string(record, "bootctrl_backend", source_label, errors)
     if rec_bootctrl and rec_bootctrl != bootctrl_backend:
         errors.append(
             f"{source_label}: bootctrl_backend {rec_bootctrl!r} does not match device.env BOOTCTRL_BACKEND={bootctrl_backend!r}"
         )
+    _require_bool_match(
+        record, "bootctrl_allow_slot_switch", bootctrl_allow_slot_switch, source_label, errors
+    )
 
     fb_prod = _require_nonempty_string(record, "fastboot_product", source_label, errors)
     if fb_prod and fb_prod not in fastboot_products:
@@ -435,6 +470,40 @@ def validate_hardware_verification_record(
                     f"{source_label}: required_checks.ab_bootctrl_verified must be boolean false "
                     f"when BOOTCTRL_BACKEND='none' (got {ab_chk!r})"
                 )
+
+        grandfathered = PRE_GATE_GRANDFATHERED_CHECKS.get(codename, frozenset())
+
+        def _check_stage7_bool(chk_name: str, required_active: bool, context_desc: str) -> None:
+            val = checks.get(chk_name)
+            if type(val) is not bool:
+                errors.append(
+                    f"{source_label}: required_checks.{chk_name} must be a boolean (got {val!r})"
+                )
+                return
+            if required_active:
+                if val is not True and chk_name not in grandfathered:
+                    errors.append(
+                        f"{source_label}: required_checks.{chk_name} must be boolean true {context_desc} (got {val!r})"
+                    )
+            else:
+                if val is not False:
+                    errors.append(
+                        f"{source_label}: required_checks.{chk_name} must be boolean false {context_desc} (got {val!r})"
+                    )
+
+        _check_stage7_bool("same_slot_ota_verified", True, "for all verified devices")
+        _check_stage7_bool(
+            "webusb_install_verified",
+            is_ab,
+            "for A/B devices (WebUSB)" if is_ab else "for CLI-only non-A/B devices",
+        )
+        _check_stage7_bool(
+            "cross_slot_ota_verified",
+            bootctrl_allow_slot_switch,
+            "when BOOTCTRL_ALLOW_SLOT_SWITCH is enabled (including by default)"
+            if bootctrl_allow_slot_switch
+            else "when cross-slot OTA switching is disabled",
+        )
 
     if is_ab:
         if bootctrl_backend != "none":
@@ -529,8 +598,16 @@ def validate_device_profile_dir(
     )
     has_vendor_kernel_boot = parsed.get("HAS_VENDOR_KERNEL_BOOT", "0") == "1"
     has_dtbo = parsed["HAS_DTBO"] == "1" if "HAS_DTBO" in parsed else True
+    avb_hash_footer = parsed.get("AVB_HASH_FOOTER", "0") == "1"
 
-    for flag_name in ("HAS_INIT_BOOT", "HAS_VENDOR_BOOT", "HAS_VENDOR_KERNEL_BOOT", "HAS_DTBO"):
+    for flag_name in (
+        "HAS_INIT_BOOT",
+        "HAS_VENDOR_BOOT",
+        "HAS_VENDOR_KERNEL_BOOT",
+        "HAS_DTBO",
+        "AVB_HASH_FOOTER",
+        "BOOTCTRL_ALLOW_SLOT_SWITCH",
+    ):
         if flag_name in parsed and parsed[flag_name] not in ("0", "1"):
             errors.append(f"{env_path}: {flag_name}={parsed[flag_name]!r} must be '0' or '1'")
 
@@ -540,6 +617,15 @@ def validate_device_profile_dir(
             f"{env_path}: unsupported BOOTCTRL_BACKEND={bootctrl_backend!r} "
             f"(expected one of {sorted(SUPPORTED_BOOTCTRL_BACKENDS)})"
         )
+    if bootctrl_backend == "none" and parsed.get("BOOTCTRL_ALLOW_SLOT_SWITCH") == "1":
+        errors.append(
+            f"{env_path}: BOOTCTRL_ALLOW_SLOT_SWITCH='1' is invalid when BOOTCTRL_BACKEND='none'"
+        )
+    # Mirrors rootfs/build.sh and headless_bootctrl.py: unset BOOTCTRL_ALLOW_SLOT_SWITCH defaults to enabled ("1")
+    # whenever a real bootctrl backend is active.
+    bootctrl_allow_slot_switch = (
+        bootctrl_backend != "none" and parsed.get("BOOTCTRL_ALLOW_SLOT_SWITCH", "1") != "0"
+    )
 
     ver_status = parsed.get("DEVICE_VERIFICATION_STATUS", "experimental")
     if ver_status not in SUPPORTED_VERIFICATION_STATUSES:
@@ -591,7 +677,9 @@ def validate_device_profile_dir(
                         has_vendor_boot=has_vendor_boot,
                         has_vendor_kernel_boot=has_vendor_kernel_boot,
                         has_dtbo=has_dtbo,
+                        avb_hash_footer=avb_hash_footer,
                         bootctrl_backend=bootctrl_backend,
+                        bootctrl_allow_slot_switch=bootctrl_allow_slot_switch,
                         allowed_bootloaders=allowed_bootloaders,
                         is_ab=is_ab,
                         source_label=str(hw_ver_path),
@@ -641,25 +729,53 @@ def validate_docs_device_tables(repo_root: pathlib.Path, statuses: dict[str, str
             if len(cells) < 4:
                 continue
             codename_cell = cells[1].strip("` ")
-            status_cell = cells[3].lower()
             if codename_cell not in statuses:
                 continue
             expected_status = statuses[codename_cell]
-            claims_verified = (
-                "verified" in status_cell
-                and "experimental" not in status_cell
-                and "awaiting" not in status_cell
+            normalized_status = " ".join(
+                cells[3].replace("*", "").replace("_", "").replace("`", "").split()
+            ).lower()
+            if expected_status == "verified":
+                if normalized_status not in DOCS_VERIFIED_STATUS_LABELS:
+                    errors.append(
+                        f"{doc_path}:{line_no}: device '{codename_cell}' is 'verified' in "
+                        f"devices/{codename_cell}/device.env but table lists {cells[3]!r} "
+                        f"(expected one of {sorted(DOCS_VERIFIED_STATUS_LABELS)})"
+                    )
+            else:
+                if normalized_status not in DOCS_EXPERIMENTAL_STATUS_LABELS:
+                    errors.append(
+                        f"{doc_path}:{line_no}: device '{codename_cell}' is {expected_status!r} in "
+                        f"devices/{codename_cell}/device.env but table claims {cells[3]!r} "
+                        f"(expected one of {sorted(DOCS_EXPERIMENTAL_STATUS_LABELS)})"
+                    )
+    return errors
+
+
+def validate_ci_devices_json(
+    devices_json: str,
+    statuses: dict[str, str],
+    *,
+    source_label: str = "--check-ci-devices",
+) -> list[str]:
+    """Validate a resolved JSON array of CI target devices contains only verified profiles."""
+    try:
+        devices = json.loads(devices_json)
+    except json.JSONDecodeError as exc:
+        return [f"{source_label}: invalid DEVICES_JSON literal: {exc}"]
+    if not isinstance(devices, list) or not devices:
+        return [f"{source_label}: DEVICES_JSON must be a non-empty JSON array of device codenames"]
+    errors: list[str] = []
+    for dev in devices:
+        if not isinstance(dev, str) or not dev.strip():
+            errors.append(f"{source_label}: invalid device entry {dev!r} in DEVICES_JSON")
+        elif dev not in statuses:
+            errors.append(f"{source_label}: default CI matrix lists unknown device {dev!r}")
+        elif statuses[dev] != "verified":
+            errors.append(
+                f"{source_label}: default CI/release matrix includes unverified device {dev!r} "
+                f"(DEVICE_VERIFICATION_STATUS={statuses[dev]!r}); keep experimental devices in workflow_dispatch only"
             )
-            if expected_status != "verified" and claims_verified:
-                errors.append(
-                    f"{doc_path}:{line_no}: device '{codename_cell}' is {expected_status!r} in "
-                    f"devices/{codename_cell}/device.env but table claims {cells[3]!r}"
-                )
-            elif expected_status == "verified" and not claims_verified:
-                errors.append(
-                    f"{doc_path}:{line_no}: device '{codename_cell}' is 'verified' in "
-                    f"devices/{codename_cell}/device.env but table lists {cells[3]!r}"
-                )
     return errors
 
 
@@ -672,6 +788,7 @@ def validate_ci_default_matrices(repo_root: pathlib.Path, statuses: dict[str, st
 
     lines = ci_path.read_text(encoding="utf-8").splitlines()
     in_workflow_dispatch_block = False
+    matched_default_matrices = 0
     for line_no, line in enumerate(lines, 1):
         stripped = line.strip()
         if "GITHUB_EVENT_NAME" in stripped and "workflow_dispatch" in stripped and stripped.startswith("if "):
@@ -684,23 +801,13 @@ def validate_ci_default_matrices(repo_root: pathlib.Path, statuses: dict[str, st
         m = DEVICES_JSON_RE.search(stripped)
         if not m or in_workflow_dispatch_block:
             continue
-        try:
-            devices = json.loads(m.group(1))
-        except json.JSONDecodeError as exc:
-            errors.append(f"{ci_path}:{line_no}: invalid DEVICES_JSON literal: {exc}")
-            continue
-        if not isinstance(devices, list):
-            continue
-        for dev in devices:
-            if not isinstance(dev, str):
-                continue
-            if dev not in statuses:
-                errors.append(f"{ci_path}:{line_no}: default CI matrix lists unknown device {dev!r}")
-            elif statuses[dev] != "verified":
-                errors.append(
-                    f"{ci_path}:{line_no}: default CI/release matrix includes unverified device {dev!r} "
-                    f"(DEVICE_VERIFICATION_STATUS={statuses[dev]!r}); keep experimental devices in workflow_dispatch only"
-                )
+        matched_default_matrices += 1
+        errors.extend(validate_ci_devices_json(m.group(1), statuses, source_label=f"{ci_path}:{line_no}"))
+    if matched_default_matrices == 0:
+        errors.append(
+            f"{ci_path}: no non-workflow_dispatch DEVICES_JSON matrix assignments found; "
+            "refusing silent pass (update verify_device_profiles.py if ci.yml matrix logic changed)"
+        )
     return errors
 
 
@@ -769,8 +876,15 @@ def main(argv: list[str] | None = None) -> int:
         default=pathlib.Path(__file__).resolve().parent.parent,
         help="Repository root directory (defaults to parent of tools/)",
     )
+    parser.add_argument(
+        "--check-ci-devices",
+        default=None,
+        help="Optional resolved JSON array of CI target devices to validate as verified-only",
+    )
     args = parser.parse_args(argv)
     errors, summary = validate_repo_devices(args.repo_root)
+    if args.check_ci_devices is not None:
+        errors.extend(validate_ci_devices_json(args.check_ci_devices, dict(summary)))
     for codename, status in summary:
         print(f"  device profile {codename:12s}: verification_status={status}")
     if errors:

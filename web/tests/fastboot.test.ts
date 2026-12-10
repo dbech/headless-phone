@@ -2555,13 +2555,21 @@ describe("5-partition Header v4 (rango) & dynamic partition support", () => {
         .filter(([, meta]) => "verificationStatus" in meta)
         .map(([k]) => k);
 
-      // 2. Strict env parser rejects shell injection / export / duplicates
-      try {
-        parseEnvFile('export DEVICE_CODENAME="bad"\\n', {}, { strict: true });
-        results.strictExportRejected = false;
-      } catch (e) {
-        results.strictExportRejected = /invalid variable name/i.test(e.message);
-      }
+      // 2. Strict env parser rejects shell injection / export / unquoted whitespace / escaped quote
+      const badEnvCases = [
+        'export DEVICE_CODENAME="bad"\\n',
+        'FOO=bar evil_cmd\\n',
+        'FOO=bar>out\\n',
+        'FOO="a\\\\"#evil"\\n',
+      ];
+      results.strictBadCasesRejected = badEnvCases.every((snippet) => {
+        try {
+          parseEnvFile(snippet, {}, { strict: true });
+          return false;
+        } catch {
+          return true;
+        }
+      });
 
       // 3. Verified device without hardware-verification.json is blocked
       const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "hp-sync-gate-"));
@@ -2593,7 +2601,68 @@ describe("5-partition Header v4 (rango) & dynamic partition support", () => {
           results.experimentalBootctrlBlocked = /BOOTCTRL_BACKEND="none"/i.test(e.message);
         }
 
-        // 5. Non-A/B device cannot be promoted to verified on WebUSB
+        // 5. Stage 7 OTA/WebUSB, cross-slot default, and avb_hash_footer mismatches are rejected
+        const stage7Errors = validateHardwareVerificationRecord(
+          {
+            schema_version: 1,
+            device: "fake",
+            verified_on_real_hardware: true,
+            verified_date: "2026-12-01",
+            verified_by: "test",
+            hardware_units: "Fake unit",
+            kernel_backend: "mainline",
+            kernel_commit: "v7.3.8",
+            kernel_release: "7.3.8",
+            is_ab_device: true,
+            boot_header_version: 4,
+            has_init_boot: false,
+            has_vendor_boot: true,
+            has_vendor_kernel_boot: false,
+            has_dtbo: true,
+            avb_hash_footer: true,
+            bootctrl_backend: "devinfo",
+            bootctrl_allow_slot_switch: false,
+            fastboot_product: "fake",
+            bootloader_versions: ["bl-1"],
+            required_checks: {
+              bootloader_unlocked: true,
+              stage1_initramfs_boot: true,
+              debian_cold_boot_ssh: true,
+              networking_verified: true,
+              usb_recovery_console: true,
+              docker_verified: true,
+              ab_bootctrl_verified: true,
+              same_slot_ota_verified: false,
+              webusb_install_verified: false,
+              cross_slot_ota_verified: false,
+            },
+            notes: "Synthetic Stage 7 check test",
+          },
+          {
+            codename: "fake",
+            fastbootProducts: ["fake"],
+            kernelBackend: "mainline",
+            expectedKernelCommit: "v7.3.8",
+            bootHeaderVersion: 4,
+            hasInitBoot: false,
+            hasVendorBoot: true,
+            hasVendorKernelBoot: false,
+            hasDtbo: true,
+            avbHashFooter: false,
+            bootctrlBackend: "devinfo",
+            bootctrlAllowSlotSwitch: true,
+            allowedBootloaders: ["bl-1"],
+            isAb: true,
+          },
+        );
+        results.stage7Blocked =
+          stage7Errors.some((e) => /avb_hash_footer/.test(e)) &&
+          stage7Errors.some((e) => /bootctrl_allow_slot_switch/.test(e)) &&
+          stage7Errors.some((e) => /same_slot_ota_verified/.test(e)) &&
+          stage7Errors.some((e) => /webusb_install_verified/.test(e)) &&
+          stage7Errors.some((e) => /cross_slot_ota_verified/.test(e));
+
+        // 6. Non-A/B device cannot be promoted to verified on WebUSB
         const nonAbErrors = validateHardwareVerificationRecord(
           {
             schema_version: 1,
@@ -2611,7 +2680,9 @@ describe("5-partition Header v4 (rango) & dynamic partition support", () => {
             has_vendor_boot: false,
             has_vendor_kernel_boot: false,
             has_dtbo: false,
+            avb_hash_footer: false,
             bootctrl_backend: "none",
+            bootctrl_allow_slot_switch: false,
             fastboot_product: "fake",
             bootloader_versions: ["bl-1"],
             required_checks: {
@@ -2622,6 +2693,9 @@ describe("5-partition Header v4 (rango) & dynamic partition support", () => {
               usb_recovery_console: true,
               docker_verified: true,
               ab_bootctrl_verified: false,
+              same_slot_ota_verified: true,
+              webusb_install_verified: false,
+              cross_slot_ota_verified: false,
             },
             notes: "Synthetic non-A/B test",
           },
@@ -2635,7 +2709,9 @@ describe("5-partition Header v4 (rango) & dynamic partition support", () => {
             hasVendorBoot: false,
             hasVendorKernelBoot: false,
             hasDtbo: false,
+            avbHashFooter: false,
             bootctrlBackend: "none",
+            bootctrlAllowSlotSwitch: false,
             allowedBootloaders: [],
             isAb: false,
           },
@@ -2649,15 +2725,17 @@ describe("5-partition Header v4 (rango) & dynamic partition support", () => {
     const out = execFileSync(process.execPath, ["--input-type=module", "-e", evalScript], { encoding: "utf8" });
     const parsed = JSON.parse(out) as {
       hardcodedMetaKeys: string[];
-      strictExportRejected: boolean;
+      strictBadCasesRejected: boolean;
       missingRecordBlocked: boolean;
       experimentalBootctrlBlocked: boolean;
+      stage7Blocked: boolean;
       nonAbBlocked: boolean;
     };
     expect(parsed.hardcodedMetaKeys).toEqual([]);
-    expect(parsed.strictExportRejected).toBe(true);
+    expect(parsed.strictBadCasesRejected).toBe(true);
     expect(parsed.missingRecordBlocked).toBe(true);
     expect(parsed.experimentalBootctrlBlocked).toBe(true);
+    expect(parsed.stage7Blocked).toBe(true);
     expect(parsed.nonAbBlocked).toBe(true);
   });
 

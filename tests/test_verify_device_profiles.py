@@ -8,6 +8,7 @@ import pathlib
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 TOOLS_DIR = REPO_ROOT / "tools"
@@ -34,7 +35,9 @@ def _make_valid_verified_record(**overrides: object) -> dict[str, object]:
         "has_vendor_boot": True,
         "has_vendor_kernel_boot": False,
         "has_dtbo": True,
+        "avb_hash_footer": False,
         "bootctrl_backend": "devinfo",
+        "bootctrl_allow_slot_switch": True,
         "fastboot_product": "testdev",
         "bootloader_versions": ["test-bl-1.0"],
         "required_checks": {
@@ -45,6 +48,9 @@ def _make_valid_verified_record(**overrides: object) -> dict[str, object]:
             "usb_recovery_console": True,
             "docker_verified": True,
             "ab_bootctrl_verified": True,
+            "same_slot_ota_verified": True,
+            "webusb_install_verified": True,
+            "cross_slot_ota_verified": True,
         },
         "notes": "Synthetic unit test hardware verification record.",
     }
@@ -77,10 +83,22 @@ class TestVerifyDeviceProfiles(unittest.TestCase):
         self.assertEqual(statuses.get("pdx223"), "verified")
         self.assertEqual(statuses.get("oriole"), "experimental")
 
-    def test_cli_main_succeeds_on_repo(self) -> None:
+    def test_cli_main_succeeds_and_checks_ci_devices_runtime(self) -> None:
         self.assertEqual(vdp.main(["--repo-root", str(REPO_ROOT)]), 0)
+        self.assertEqual(
+            vdp.main(["--repo-root", str(REPO_ROOT), "--check-ci-devices", '["raven","pdx223","rango"]']),
+            0,
+        )
+        self.assertEqual(
+            vdp.main(["--repo-root", str(REPO_ROOT), "--check-ci-devices", '["raven","oriole"]']),
+            1,
+        )
+        self.assertEqual(
+            vdp.main(["--repo-root", str(REPO_ROOT), "--check-ci-devices", "[]"]),
+            1,
+        )
 
-    def test_strict_env_parser_rejects_shell_constructs(self) -> None:
+    def test_strict_env_parser_rejects_shell_constructs_before_bash(self) -> None:
         bad_cases = [
             'export FOO="bar"\n',
             'FOO="a"\nFOO="b"\n',
@@ -89,13 +107,27 @@ class TestVerifyDeviceProfiles(unittest.TestCase):
             'FOO="$HOME"\n',
             'FOO="unclosed\n',
             'FOO="ok" extra_token\n',
+            'FOO="a\\"#evil"\n',
             '  FOO="indented"\n',
-            'echo hello\n',
+            "echo hello\n",
+            "FOO=bar evil_cmd\n",
+            "FOO=bar>out\n",
+            "FOO=bar#notcomment\n",
+            "FOO=(a b)\n",
         ]
         for case in bad_cases:
             with self.subTest(case=case.strip()):
                 with self.assertRaises(ValueError):
                     vdp.parse_env_file(case, strict=True)
+
+        # Unquoted whitespace/command injection must fail BEFORE invoking bash.
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            dev_dir = _write_synthetic_device(root, "testdev", ["DEVICE_CODENAME=testdev echo pwned"])
+            with mock.patch.object(vdp, "_crosscheck_with_bash") as bash_mock:
+                errors = vdp.validate_device_profile_dir(dev_dir, {}, crosscheck_bash=True)
+            bash_mock.assert_not_called()
+            self.assertTrue(any("disallowed unquoted syntax" in e for e in errors), errors)
 
     def test_verified_without_hardware_record_is_blocked(self) -> None:
         base_versions = {"GRAPHENEOS_KERNEL_6_1_COMMIT": "0123456789abcdef0123456789abcdef01234567"}
@@ -143,6 +175,65 @@ class TestVerifyDeviceProfiles(unittest.TestCase):
             errors = vdp.validate_device_profile_dir(dev_dir, base_versions, crosscheck_bash=False)
             self.assertEqual(errors, [])
 
+    def test_stage7_ota_webusb_cross_slot_and_avb_footer_gates(self) -> None:
+        base_versions = {"GRAPHENEOS_KERNEL_6_1_COMMIT": "0123456789abcdef0123456789abcdef01234567"}
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            # New device missing Stage 7 webusb/same-slot OTA and enabling default cross-slot without attestation.
+            rec = _make_valid_verified_record(
+                avb_hash_footer=True,
+                bootctrl_allow_slot_switch=False,
+                required_checks={
+                    "bootloader_unlocked": True,
+                    "stage1_initramfs_boot": True,
+                    "debian_cold_boot_ssh": True,
+                    "networking_verified": True,
+                    "usb_recovery_console": True,
+                    "docker_verified": True,
+                    "ab_bootctrl_verified": True,
+                    "same_slot_ota_verified": False,
+                    "webusb_install_verified": False,
+                    "cross_slot_ota_verified": False,
+                },
+            )
+            dev_dir = _write_synthetic_device(
+                root,
+                "testdev",
+                [
+                    'DEVICE_CODENAME="testdev"',
+                    'DEVICE_NAME="Test Phone"',
+                    'KERNEL_BACKEND="grapheneos-6.1"',
+                    'BOOT_HEADER_VERSION="4"',
+                    'AVB_HASH_FOOTER="0"',
+                    'DEVICE_VERIFICATION_STATUS="verified"',
+                    'BOOTCTRL_BACKEND="devinfo"',
+                    'BOOTCTRL_ALLOW_BOOTLOADERS="test-bl-1.0"',
+                    # Unset BOOTCTRL_ALLOW_SLOT_SWITCH defaults to enabled ("1")!
+                ],
+                record=rec,
+            )
+            errors = vdp.validate_device_profile_dir(dev_dir, base_versions, crosscheck_bash=False)
+            self.assertTrue(any("avb_hash_footer" in e for e in errors), errors)
+            self.assertTrue(any("bootctrl_allow_slot_switch" in e for e in errors), errors)
+            self.assertTrue(any("same_slot_ota_verified" in e for e in errors), errors)
+            self.assertTrue(any("webusb_install_verified" in e for e in errors), errors)
+            self.assertTrue(any("cross_slot_ota_verified" in e for e in errors), errors)
+
+    def test_removing_rango_slot_switch_guard_fails_even_with_grandfather_list(self) -> None:
+        base_versions = {"GRAPHENEOS_KERNEL_6_18_COMMIT": "c71d055c256c922b5a7996f3bc0364d29c398ad6"}
+        rango_rec = json.loads((REPO_ROOT / "devices" / "rango" / "hardware-verification.json").read_text("utf-8"))
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            rango_env = [
+                line
+                for line in (REPO_ROOT / "devices" / "rango" / "device.env").read_text("utf-8").splitlines()
+                if not line.startswith("BOOTCTRL_ALLOW_SLOT_SWITCH=")
+            ]
+            dev_dir = _write_synthetic_device(root, "rango", rango_env, record=rango_rec)
+            errors = vdp.validate_device_profile_dir(dev_dir, base_versions, crosscheck_bash=False)
+            self.assertTrue(any("bootctrl_allow_slot_switch" in e for e in errors), errors)
+            self.assertTrue(any("cross_slot_ota_verified" in e for e in errors), errors)
+
     def test_verified_none_bootctrl_ab_device_like_pdx223(self) -> None:
         base_versions = {"MAINLINE_KERNEL_COMMIT": "v7.3.8"}
         with tempfile.TemporaryDirectory() as td:
@@ -150,7 +241,9 @@ class TestVerifyDeviceProfiles(unittest.TestCase):
             rec = _make_valid_verified_record(
                 kernel_backend="mainline",
                 kernel_commit="v7.3.8",
+                avb_hash_footer=True,
                 bootctrl_backend="none",
+                bootctrl_allow_slot_switch=False,
                 fastboot_product="TEST-SKU",
                 bootloader_versions=["TEST-BL-1"],
                 required_checks={
@@ -161,6 +254,9 @@ class TestVerifyDeviceProfiles(unittest.TestCase):
                     "usb_recovery_console": True,
                     "docker_verified": True,
                     "ab_bootctrl_verified": False,
+                    "same_slot_ota_verified": True,
+                    "webusb_install_verified": True,
+                    "cross_slot_ota_verified": False,
                 },
             )
             dev_dir = _write_synthetic_device(
@@ -176,6 +272,7 @@ class TestVerifyDeviceProfiles(unittest.TestCase):
                     'HAS_VENDOR_BOOT="1"',
                     'HAS_VENDOR_KERNEL_BOOT="0"',
                     'HAS_DTBO="1"',
+                    'AVB_HASH_FOOTER="1"',
                     'DEVICE_VERIFICATION_STATUS="verified"',
                     'BOOTCTRL_BACKEND="none"',
                     'BOOTCTRL_ALLOW_BOOTLOADERS=""',
@@ -184,6 +281,15 @@ class TestVerifyDeviceProfiles(unittest.TestCase):
             )
             errors = vdp.validate_device_profile_dir(dev_dir, base_versions, crosscheck_bash=False)
             self.assertEqual(errors, [])
+
+            # Turning off AVB_HASH_FOOTER without updating hardware-verification.json must fail.
+            no_avb_env = (dev_dir / "device.env").read_text("utf-8").replace('AVB_HASH_FOOTER="1"', 'AVB_HASH_FOOTER="0"')
+            (dev_dir / "device.env").write_text(no_avb_env, encoding="utf-8")
+            errors = vdp.validate_device_profile_dir(dev_dir, base_versions, crosscheck_bash=False)
+            self.assertTrue(any("avb_hash_footer" in e for e in errors), errors)
+            (dev_dir / "device.env").write_text(
+                no_avb_env.replace('AVB_HASH_FOOTER="0"', 'AVB_HASH_FOOTER="1"'), encoding="utf-8"
+            )
 
             # Setting ab_bootctrl_verified=True while BOOTCTRL_BACKEND=none must fail.
             bad_rec = dict(rec)
@@ -241,6 +347,7 @@ class TestVerifyDeviceProfiles(unittest.TestCase):
                 record=_make_valid_verified_record(
                     kernel_backend="mainline",
                     bootctrl_backend="none",
+                    bootctrl_allow_slot_switch=False,
                     required_checks={
                         "bootloader_unlocked": True,
                         "stage1_initramfs_boot": True,
@@ -249,6 +356,9 @@ class TestVerifyDeviceProfiles(unittest.TestCase):
                         "usb_recovery_console": True,
                         "docker_verified": True,
                         "ab_bootctrl_verified": False,
+                        "same_slot_ota_verified": True,
+                        "webusb_install_verified": True,
+                        "cross_slot_ota_verified": False,
                     },
                 ),
             )
@@ -308,8 +418,10 @@ class TestVerifyDeviceProfiles(unittest.TestCase):
             (root / "README.md").write_text(
                 "| Device | Codename | SoC | Status | Notes |\n"
                 "|---|---|---|---|---|\n"
-                "| Phone A | `alpha` | SoC | **Verified live** | Oops |\n"
-                "| Phone B | `beta` | SoC | **Experimental** | Drift |\n",
+                "| Phone A | `alpha` | SoC | **Supported** | Bad experimental label |\n"
+                "| Phone B | `beta` | SoC | **Unverified** | Bad verified label |\n"
+                "| Phone C | `gamma` | SoC | **Profile ready** | Valid experimental |\n"
+                "| Phone D | `delta` | SoC | **Verified live** | Valid verified |\n",
                 encoding="utf-8",
             )
             ci_dir = root / ".github" / "workflows"
@@ -322,15 +434,20 @@ class TestVerifyDeviceProfiles(unittest.TestCase):
                 "fi\n",
                 encoding="utf-8",
             )
-            statuses = {"alpha": "experimental", "beta": "verified"}
+            statuses = {"alpha": "experimental", "beta": "verified", "gamma": "experimental", "delta": "verified"}
             doc_errs = vdp.validate_docs_device_tables(root, statuses)
             self.assertEqual(len(doc_errs), 2, doc_errs)
-            self.assertTrue(any("alpha" in e for e in doc_errs))
-            self.assertTrue(any("beta" in e for e in doc_errs))
+            self.assertTrue(any("alpha" in e for e in doc_errs), doc_errs)
+            self.assertTrue(any("beta" in e for e in doc_errs), doc_errs)
 
             ci_errs = vdp.validate_ci_default_matrices(root, statuses)
             self.assertEqual(len(ci_errs), 1, ci_errs)
             self.assertIn("alpha", ci_errs[0])
+
+            # Missing non-workflow_dispatch DEVICES_JSON assignment must fail closed (no silent pass).
+            (ci_dir / "ci.yml").write_text("name: CI\njobs: {}\n", encoding="utf-8")
+            missing_errs = vdp.validate_ci_default_matrices(root, statuses)
+            self.assertTrue(any("no non-workflow_dispatch DEVICES_JSON" in e for e in missing_errs), missing_errs)
 
 
 if __name__ == "__main__":

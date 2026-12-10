@@ -13,7 +13,9 @@
   "has_vendor_boot": true,
   "has_vendor_kernel_boot": true,
   "has_dtbo": true,
+  "avb_hash_footer": false,
   "bootctrl_backend": "devinfo",
+  "bootctrl_allow_slot_switch": false,
   "bootloader_versions": [
     "deepspace-17.4-16433848"
   ],
@@ -26,7 +28,10 @@
     "networking_verified": true,
     "usb_recovery_console": true,
     "docker_verified": true,
-    "ab_bootctrl_verified": true
+    "ab_bootctrl_verified": true,
+    "same_slot_ota_verified": false,
+    "webusb_install_verified": false,
+    "cross_slot_ota_verified": false
   },
-  "notes": "Verified live on Pixel 10 Pro Fold with GrapheneOS rango-install-2026120600 (Dec 2026 QPR2): 5-partition Header v4, devinfo v3.19 active-slot mark-boot-ok (same-slot OTA), Docker 29.10.1, dual OLED KMS off, Wi-Fi 7, PowerVR DXT OpenCL 3.0 (831.36 GFLOPS), Buenos Edge TPU + LiteRT-LM Gemma 3 1B, GXP Aurora DSP, WAVE6 VPU H.264/HEVC/VP9/AV1, all 5 Dublin ISP cameras + Frigate NVR, 58 AoC sensors, AoC audio, VL53L8CX ToF, radios, haptics, torch, hinge Hall switch, and 32-rail ODPM (25/26 onboard hw-status)."
+  "notes": "Pre-gate shipped profile verified live on Pixel 10 Pro Fold with GrapheneOS rango-install-2026120600 (Dec 2026 QPR2): 5-partition Header v4, devinfo v3.19 active-slot mark-boot-ok (BOOTCTRL_ALLOW_SLOT_SWITCH=0), Docker 29.10.1, dual OLED KMS off, Wi-Fi 7, PowerVR DXT OpenCL 3.0 (831.36 GFLOPS), Buenos Edge TPU + LiteRT-LM Gemma 3 1B, GXP Aurora DSP, WAVE6 VPU H.264/HEVC/VP9/AV1, all 5 Dublin ISP cameras + Frigate NVR, 58 AoC sensors, AoC audio, VL53L8CX ToF, radios, haptics, torch, hinge Hall switch, and 32-rail ODPM (25/26 onboard hw-status). Stage 7 same-slot OTA rollback and physical Chromium WebUSB install remain false until recorded from a live run."
 }
