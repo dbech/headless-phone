@@ -1,0 +1,37 @@
+{
+  "schema_version": 1,
+  "device": "raven",
+  "verified_on_real_hardware": true,
+  "verified_date": "2026-12-03",
+  "verified_by": "dbech",
+  "hardware_units": "2x Google Pixel 6 Pro (raven, Units 1 & 2)",
+  "kernel_backend": "grapheneos-6.1",
+  "kernel_commit": "0f4cb276261d7a272c2e96b5c3b2cd98241ea76d",
+  "is_ab_device": true,
+  "boot_header_version": 4,
+  "has_init_boot": false,
+  "has_vendor_boot": true,
+  "has_vendor_kernel_boot": false,
+  "has_dtbo": true,
+  "avb_hash_footer": false,
+  "bootctrl_backend": "devinfo",
+  "bootctrl_allow_slot_switch": true,
+  "bootloader_versions": [
+    "slider-17.0-15681480"
+  ],
+  "fastboot_product": "raven",
+  "kernel_release": "6.1.193+ LTS (grapheneos-6.1 17-qpr2)",
+  "required_checks": {
+    "bootloader_unlocked": true,
+    "stage1_initramfs_boot": true,
+    "debian_cold_boot_ssh": true,
+    "networking_verified": true,
+    "usb_recovery_console": true,
+    "docker_verified": true,
+    "ab_bootctrl_verified": true,
+    "same_slot_ota_verified": false,
+    "webusb_install_verified": false,
+    "cross_slot_ota_verified": false
+  },
+  "notes": "Pre-gate shipped profile verified live on Pixel 6 Pro Units 1 & 2 with GrapheneOS 2026111800 / CP3A.261005.002.A1: 14.7s cold boot (10.7s wired), 0.22W OLED-off idle, 936 Mbps USB-C GigE, Wi-Fi 6, Docker CE, devinfo A/B slot-success marking on both slots, Frigate NVR, and 22/22 hw-status subsystems. Stage 7 same-slot/cross-slot OTA rollback and physical Chromium WebUSB install remain false until recorded from a live verification run."
+}

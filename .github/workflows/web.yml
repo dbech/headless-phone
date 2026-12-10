@@ -5,12 +5,16 @@ on:
     paths:
       - 'web/**'
       - 'devices/*/device.env'
+      - 'devices/*/hardware-verification.json'
+      - 'tools/verify_device_profiles.py'
       - 'kernel/VERSIONS.env'
       - '.github/workflows/web.yml'
   pull_request:
     paths:
       - 'web/**'
       - 'devices/*/device.env'
+      - 'devices/*/hardware-verification.json'
+      - 'tools/verify_device_profiles.py'
       - 'kernel/VERSIONS.env'
       - '.github/workflows/web.yml'
   workflow_dispatch:
@@ -58,6 +62,9 @@ jobs:
       - name: Install web dependencies
         working-directory: web
         run: pnpm install --frozen-lockfile
+
+      - name: Verify hardware-verification promotion gate
+        run: python3 tools/verify_device_profiles.py
 
       - name: Sync device profiles & typecheck (frontend + Cloudflare Pages Functions)
         working-directory: web

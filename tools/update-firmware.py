@@ -28,9 +28,9 @@ boot image set (`boot`, `init_boot`, `vendor_boot`, `vendor_kernel_boot`,
 
 Note on `slot-successful` after `--set-active`:
   `fastboot --set-active=<slot>` resets `slot-successful:<slot>` to `no`.
-  - On devices with `BOOTCTRL_BACKEND=devinfo` (e.g. `raven`), Linux marks the
-    slot successful again automatically on the next healthy boot.
-  - On devices with `BOOTCTRL_BACKEND=none` (e.g. `oriole`, `rango`), `slot-retry-count`
+  - On devices with `BOOTCTRL_BACKEND=devinfo` (e.g. `raven`, `rango`), Linux marks
+    the active slot successful again automatically on the next healthy boot.
+  - On devices with `BOOTCTRL_BACKEND=none` (e.g. `oriole`, `pdx223`), `slot-retry-count`
     will decrement on each reboot unless slot-success is marked manually.
 
 Every fastboot command passes a strict allowlist/denylist guard that refuses
@@ -57,6 +57,12 @@ import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
+
+_TOOLS_DIR = str(Path(__file__).resolve().parent)
+if _TOOLS_DIR not in sys.path:
+    sys.path.insert(0, _TOOLS_DIR)
+
+from verify_device_profiles import parse_env_file  # noqa: E402
 
 ALLOWED_FLASH_PARTITIONS = frozenset({"bootloader", "radio", "super"})
 ALLOWED_SLOTS = frozenset({"a", "b"})
@@ -158,9 +164,9 @@ DEFAULT_POLL_INTERVAL_SECONDS = 1.0
 
 SLOT_SUCCESSFUL_NOTE = (
     "Note: `fastboot --set-active=<slot>` resets `slot-successful:<slot>` to `no`.\n"
-    "  - On devices with BOOTCTRL_BACKEND=devinfo (e.g. raven), Linux marks the slot\n"
-    "    successful again automatically on the next healthy boot.\n"
-    "  - On devices with BOOTCTRL_BACKEND=none (e.g. oriole, rango), `slot-retry-count` will\n"
+    "  - On devices with BOOTCTRL_BACKEND=devinfo (e.g. raven, rango), Linux marks the\n"
+    "    active slot successful again automatically on the next healthy boot.\n"
+    "  - On devices with BOOTCTRL_BACKEND=none (e.g. oriole, pdx223), `slot-retry-count` will\n"
     "    decrement on reboot unless slot-success is marked manually.\n"
     "  - Scope: Pixel/GrapheneOS factory images (bootloader + radio + super) only.\n"
     "    Sony Xperia / mainline devices (e.g. pdx223) must use official Sony/Newflasher tooling."
@@ -213,17 +219,10 @@ DEVICES_DIR = Path(__file__).resolve().parent.parent / "devices"
 
 
 def _parse_device_env_fields(env_path: Path) -> dict[str, str]:
-    fields: dict[str, str] = {}
-    for raw_line in env_path.read_text(encoding="utf-8", errors="replace").splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("#"):
-            continue
-        m = re.match(r'^([A-Z0-9_]+)\s*=\s*(?:"([^"]*)"|\'([^\']*)\'|([^\s#]+))', line)
-        if m:
-            key = m.group(1)
-            val = next(g for g in m.groups()[1:] if g is not None)
-            fields[key] = val.strip()
-    return fields
+    try:
+        return parse_env_file(env_path.read_text(encoding="utf-8"), source_label=str(env_path), strict=True)
+    except ValueError as exc:
+        raise SystemExit(f"ERROR: invalid device profile {env_path}: {exc}") from exc
 
 
 def _list_supported_firmware_devices() -> list[str]:

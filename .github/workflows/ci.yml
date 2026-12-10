@@ -160,6 +160,10 @@ jobs:
             fi
           fi
 
+          if [[ "${GITHUB_EVENT_NAME}" != "workflow_dispatch" ]]; then
+            python3 tools/verify_device_profiles.py --check-ci-devices "${DEVICES_JSON}"
+          fi
+
           echo "run_build=${RUN_BUILD}" | tee -a "${GITHUB_OUTPUT}"
           echo "devices=${DEVICES_JSON}" | tee -a "${GITHUB_OUTPUT}"
 
@@ -215,6 +219,8 @@ jobs:
           done < <(git ls-files 'rootfs/overlay/usr/local/bin/*' 'rootfs/overlay/usr/local/sbin/*')
           test "${#py_files[@]}" -gt 0
           python3 -m py_compile "${py_files[@]}"
+
+          python3 tools/verify_device_profiles.py
 
           python3 -m unittest discover -s tests -p 'test_*.py' -v
 

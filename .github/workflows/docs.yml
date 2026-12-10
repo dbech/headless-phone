@@ -4,10 +4,18 @@ on:
   push:
     paths:
       - 'docs-site/**'
+      - 'README.md'
+      - 'devices/*/device.env'
+      - 'devices/*/hardware-verification.json'
+      - 'tools/verify_device_profiles.py'
       - '.github/workflows/docs.yml'
   pull_request:
     paths:
       - 'docs-site/**'
+      - 'README.md'
+      - 'devices/*/device.env'
+      - 'devices/*/hardware-verification.json'
+      - 'tools/verify_device_profiles.py'
       - '.github/workflows/docs.yml'
   workflow_dispatch:
 
@@ -42,6 +50,9 @@ jobs:
       - name: Install docs dependencies
         working-directory: docs-site
         run: pnpm install --frozen-lockfile
+
+      - name: Verify hardware-verification promotion gate
+        run: python3 tools/verify_device_profiles.py
 
       - name: Run Astro and TypeScript check
         working-directory: docs-site

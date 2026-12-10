@@ -1,6 +1,19 @@
 /**
  * Synchronize device profiles from ../kernel/VERSIONS.env and ../devices/<codename>/device.env
  * into web/src/generated/devices.json so the web installer never drifts from the OS profiles.
+ *
+ * Enforces the same strict declarative env grammar and fail-closed real-hardware verification gate
+ * as tools/verify_device_profiles.py:
+ *   - Rejects `export`, duplicate keys, command substitutions, and non-assignment shell lines on
+ *     real repository profiles.
+ *   - Derives `verificationStatus` exclusively from `DEVICE_VERIFICATION_STATUS` in `device.env`
+ *     (never hardcoded in `DEVICE_METADATA`), defaulting to `"experimental"`.
+ *   - Refuses `verificationStatus: "verified"` unless `devices/<codename>/hardware-verification.json`
+ *     exists, is valid, and binds kernel_backend, kernel_commit, is_ab_device, boot_header_version,
+ *     partition layout flags, bootctrl_backend, fastboot_product, tested bootloader_versions, and
+ *     required hardware checks.
+ *   - Refuses `verificationStatus: "verified"` for non-A/B (`IS_AB_DEVICE="0"`) profiles because
+ *     the WebUSB preflight enforces A/B `slot-count === 2`.
  */
 
 import fs from "node:fs";
@@ -12,61 +25,198 @@ const __dirname = path.dirname(__filename);
 const WEB_ROOT = path.resolve(__dirname, "..");
 const REPO_ROOT = path.resolve(WEB_ROOT, "..");
 
-const VERSIONS_ENV_PATH = path.join(REPO_ROOT, "kernel", "VERSIONS.env");
-const DEVICES_DIR = path.join(REPO_ROOT, "devices");
 const OUTPUT_PATH = path.join(WEB_ROOT, "src", "generated", "devices.json");
 
+const SUPPORTED_KERNEL_BACKENDS = new Set(["grapheneos-6.1", "grapheneos-6.18", "mainline"]);
+const SUPPORTED_VERIFICATION_STATUSES = new Set(["experimental", "verified"]);
+const SUPPORTED_BOOTCTRL_BACKENDS = new Set(["none", "devinfo", "gpt-ab", "bcb"]);
+
+const CORE_HARDWARE_CHECKS = [
+  "bootloader_unlocked",
+  "stage1_initramfs_boot",
+  "debian_cold_boot_ssh",
+  "networking_verified",
+  "usb_recovery_console",
+  "docker_verified",
+];
+
+// Pre-gate shipped profiles promoted before Stage 7 attestation fields were added.
+// Only these specific unrecorded historical checks may remain `false` until confirmed live;
+// never add new devices here (all newly promoted devices must pass every applicable Stage 7 check).
+const PRE_GATE_GRANDFATHERED_CHECKS = {
+  raven: new Set(["same_slot_ota_verified", "webusb_install_verified", "cross_slot_ota_verified"]),
+  rango: new Set(["same_slot_ota_verified", "webusb_install_verified"]),
+  pdx223: new Set(["same_slot_ota_verified", "webusb_install_verified"]),
+};
+
+const PLACEHOLDER_RE = /\b(todo|tbd|placeholder|untested|changeme|fixme)\b/i;
+const DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
+const KEY_RE = /^[A-Z][A-Z0-9_]*$/;
+const DISALLOWED_SHELL_EXPR_RE = /\$(?!\{[A-Z][A-Z0-9_]*(?::-[^}$]*)?\})|`/;
+const DISALLOWED_DQUOTE_ESCAPE_RE = /\\[\\"$`\n]|\\$/;
+const UNQUOTED_VALUE_RE = /^(?:[A-Za-z0-9_./:+,-]|\$\{[A-Z][A-Z0-9_]*(?::-[A-Za-z0-9_./:+,-]*)?\})*$/;
+// Fields read literally (without shell variable expansion) by tools/flash.py, tools/update-firmware.py, or gate policy.
+const LITERAL_FLAG_KEYS = new Set([
+  "DEVICE_CODENAME",
+  "DEVICE_ARCH",
+  "DEVICE_SOC",
+  "KERNEL_BACKEND",
+  "BOOTCTRL_BACKEND",
+  "AVB_HASH_FOOTER",
+  "BOOT_HEADER_VERSION",
+  "HAS_INIT_BOOT",
+  "HAS_VENDOR_BOOT",
+  "HAS_VENDOR_KERNEL_BOOT",
+  "HAS_DTBO",
+  "IS_AB_DEVICE",
+  "BOOTCTRL_ALLOW_SLOT_SWITCH",
+  "DEVICE_VERIFICATION_STATUS",
+  "FASTBOOT_PRODUCTS",
+  "REQUIRED_DTB_SYMBOLS",
+]);
+const FASTBOOT_PRODUCT_TOKEN_RE = /^[A-Za-z0-9._+-]{1,64}$/;
+const DTB_SYMBOL_TOKEN_RE = /^[A-Za-z_][A-Za-z0-9_.-]{0,63}$/;
+
 /**
- * Parse a simple shell KEY="VALUE" env file, supporting multi-line double-quoted strings
+ * Parse a shell KEY="VALUE" env file, supporting multi-line double-quoted strings
  * and ${VAR:-default} / ${VAR} substitutions against a provided scope.
+ * When `strict` is true (used for all real repo profiles), rejects `export`,
+ * duplicate keys, command substitution, unclosed quotes, and arbitrary shell code.
  */
-export function parseEnvFile(text, baseScope = {}) {
+export function parseEnvFile(text, baseScope = {}, options = {}) {
+  const { strict = false, sourceLabel = "<env>" } =
+    typeof options === "string" ? { strict: true, sourceLabel: options } : options || {};
   const vars = { ...baseScope };
+  const seenKeys = new Set();
   const lines = text.replace(/\r\n/g, "\n").split("\n");
   let i = 0;
 
   while (i < lines.length) {
+    const lineNo = i + 1;
     const raw = lines[i];
     i += 1;
     const trimmed = raw.trim();
     if (!trimmed || trimmed.startsWith("#")) continue;
 
+    if (strict && raw !== raw.trimStart()) {
+      throw new Error(`${sourceLabel}:${lineNo}: unexpected indented statement outside quotes: ${JSON.stringify(trimmed)}`);
+    }
+
     const eqIdx = raw.indexOf("=");
-    if (eqIdx <= 0) continue;
+    if (eqIdx <= 0) {
+      if (strict) {
+        throw new Error(`${sourceLabel}:${lineNo}: unsupported non-assignment statement: ${JSON.stringify(trimmed)}`);
+      }
+      continue;
+    }
 
-    const key = raw.slice(0, eqIdx).trim();
-    if (!/^[A-Z0-9_]+$/.test(key)) continue;
+    const key = strict ? raw.slice(0, eqIdx) : raw.slice(0, eqIdx).trim();
+    if (!KEY_RE.test(key)) {
+      if (strict) {
+        throw new Error(
+          `${sourceLabel}:${lineNo}: invalid variable name ${JSON.stringify(key)} (only bare UPPER_SNAKE_CASE assignments are permitted)`
+        );
+      }
+      continue;
+    }
 
-    let rest = raw.slice(eqIdx + 1).trim();
+    if (strict) {
+      if (seenKeys.has(key)) {
+        throw new Error(`${sourceLabel}:${lineNo}: duplicate assignment to ${JSON.stringify(key)}`);
+      }
+      seenKeys.add(key);
+    }
+
+    let rest = strict ? raw.slice(eqIdx + 1) : raw.slice(eqIdx + 1).trim();
 
     if (rest.startsWith('"')) {
       let val = rest.slice(1);
-      // Support multi-line double-quoted values (e.g., VENDOR_BOOTCONFIG)
-      while (!val.includes('"') && i < lines.length) {
+      let closed = false;
+      let trailing = "";
+      while (true) {
+        const closeIdx = val.indexOf('"');
+        if (closeIdx >= 0) {
+          trailing = val.slice(closeIdx + 1);
+          val = val.slice(0, closeIdx);
+          closed = true;
+          break;
+        }
+        if (i >= lines.length) break;
         val += "\n" + lines[i];
         i += 1;
       }
-      const closeIdx = val.indexOf('"');
-      if (closeIdx >= 0) {
-        val = val.slice(0, closeIdx);
+      if (strict && !closed) {
+        throw new Error(`${sourceLabel}:${lineNo}: unterminated double-quoted string for ${JSON.stringify(key)}`);
+      }
+      const trailingTrimmed = trailing.replace(/^[ \t]+|[ \t]+$/g, "");
+      if (strict && trailingTrimmed && !(/^[ \t]/.test(trailing) && trailingTrimmed.startsWith("#"))) {
+        throw new Error(`${sourceLabel}:${lineNo}: unexpected trailing text after quoted value for ${JSON.stringify(key)}`);
+      }
+      if (strict && (DISALLOWED_SHELL_EXPR_RE.test(val) || DISALLOWED_DQUOTE_ESCAPE_RE.test(val))) {
+        throw new Error(`${sourceLabel}:${lineNo}: disallowed shell expansion/escape in ${JSON.stringify(key)}`);
+      }
+      if (strict && LITERAL_FLAG_KEYS.has(key) && val.includes("${")) {
+        throw new Error(
+          `${sourceLabel}:${lineNo}: ${key} must be a literal value (no \${VAR} expansion; tools/flash.py reads it literally)`
+        );
       }
       vars[key] = expandVars(val, vars);
     } else if (rest.startsWith("'")) {
       let val = rest.slice(1);
-      while (!val.includes("'") && i < lines.length) {
+      let closed = false;
+      let trailing = "";
+      while (true) {
+        const closeIdx = val.indexOf("'");
+        if (closeIdx >= 0) {
+          trailing = val.slice(closeIdx + 1);
+          val = val.slice(0, closeIdx);
+          closed = true;
+          break;
+        }
+        if (i >= lines.length) break;
         val += "\n" + lines[i];
         i += 1;
       }
-      const closeIdx = val.indexOf("'");
-      if (closeIdx >= 0) {
-        val = val.slice(0, closeIdx);
+      if (strict && !closed) {
+        throw new Error(`${sourceLabel}:${lineNo}: unterminated single-quoted string for ${JSON.stringify(key)}`);
+      }
+      const trailingTrimmed = trailing.replace(/^[ \t]+|[ \t]+$/g, "");
+      if (strict && trailingTrimmed && !(/^[ \t]/.test(trailing) && trailingTrimmed.startsWith("#"))) {
+        throw new Error(`${sourceLabel}:${lineNo}: unexpected trailing text after quoted value for ${JSON.stringify(key)}`);
       }
       vars[key] = val;
     } else {
-      // Unquoted value — strip trailing comment
-      const hashIdx = rest.indexOf("#");
-      if (hashIdx >= 0) rest = rest.slice(0, hashIdx);
-      vars[key] = expandVars(rest.trim(), vars);
+      let valRaw;
+      if (strict) {
+        // Use ASCII space/tab matching Bash blank tokenization so Unicode whitespace
+        // (e.g. trailing NBSP U+00A0) is never silently stripped before validation.
+        if (/^[ \t]/.test(rest)) {
+          const restTrimStart = rest.replace(/^[ \t]+/, "");
+          if (restTrimStart && !restTrimStart.startsWith("#")) {
+            throw new Error(
+              `${sourceLabel}:${lineNo}: disallowed whitespace after '=' in ${JSON.stringify(key)}: ${JSON.stringify(rest)}`
+            );
+          }
+          valRaw = "";
+        } else {
+          valRaw = rest.split(/[ \t]+#/)[0].replace(/[ \t]+$/, "");
+        }
+        if (!UNQUOTED_VALUE_RE.test(valRaw)) {
+          throw new Error(
+            `${sourceLabel}:${lineNo}: disallowed unquoted syntax in ${JSON.stringify(key)}: ${JSON.stringify(valRaw)}`
+          );
+        }
+        if (LITERAL_FLAG_KEYS.has(key) && valRaw.includes("${")) {
+          throw new Error(
+            `${sourceLabel}:${lineNo}: ${key} must be a literal value (no \${VAR} expansion; tools/flash.py reads it literally)`
+          );
+        }
+      } else {
+        const hashIdx = rest.indexOf("#");
+        if (hashIdx >= 0) rest = rest.slice(0, hashIdx);
+        valRaw = rest.trim();
+      }
+      vars[key] = expandVars(valRaw, vars);
     }
   }
 
@@ -74,7 +224,7 @@ export function parseEnvFile(text, baseScope = {}) {
 }
 
 function expandVars(input, scope) {
-  return input.replace(/\$\{([A-Z0-9_]+)(?::-([^}]*))?\}/g, (_match, name, fallback) => {
+  return input.replace(/\$\{([A-Z][A-Z0-9_]*)(?::-([^}]*))?\}/g, (_match, name, fallback) => {
     const hit = scope[name];
     if (hit !== undefined && hit !== "") return hit;
     return fallback !== undefined ? expandVars(fallback, scope) : "";
@@ -83,14 +233,15 @@ function expandVars(input, scope) {
 
 function parseIntStrict(raw, label, fallback) {
   if (raw === undefined || raw === "") return fallback;
+  if (!/^\d+$/.test(raw)) {
+    throw new Error(`Invalid integer for ${label}: ${JSON.stringify(raw)}`);
+  }
   const parsed = Number.parseInt(raw, 10);
-  if (!Number.isFinite(parsed) || parsed <= 0) {
+  if (!Number.isSafeInteger(parsed) || parsed <= 0) {
     throw new Error(`Invalid integer for ${label}: ${JSON.stringify(raw)}`);
   }
   return parsed;
 }
-
-const FASTBOOT_PRODUCT_TOKEN_RE = /^[A-Za-z0-9._+-]{1,64}$/;
 
 function assertValidProductToken(value, label) {
   if (typeof value !== "string") {
@@ -146,6 +297,241 @@ export function parseFastbootProducts(raw, codename) {
   return result;
 }
 
+function isValidIsoDate(str) {
+  const m = DATE_RE.exec(str);
+  if (!m) return false;
+  const year = Number(m[1]);
+  const month = Number(m[2]);
+  const day = Number(m[3]);
+  const d = new Date(Date.UTC(year, month - 1, day));
+  return d.getUTCFullYear() === year && d.getUTCMonth() === month - 1 && d.getUTCDate() === day;
+}
+
+function expectedKernelCommit(kernelBackend, parsed) {
+  if (kernelBackend === "grapheneos-6.1") return (parsed.GRAPHENEOS_KERNEL_6_1_COMMIT || "").trim();
+  if (kernelBackend === "grapheneos-6.18") return (parsed.GRAPHENEOS_KERNEL_6_18_COMMIT || "").trim();
+  return (parsed.DEVICE_KERNEL_COMMIT || parsed.MAINLINE_KERNEL_COMMIT || "").trim();
+}
+
+/**
+ * Enforce the real-hardware verification gate before allowing `verificationStatus === "verified"`.
+ * Mirrors `tools/verify_device_profiles.py` and additionally requires A/B (`isAb === true`) for
+ * website promotion since `web/src/fastboot/preflight.ts` requires `slot-count === 2`.
+ */
+export function validateHardwareVerificationRecord(
+  record,
+  {
+    codename,
+    fastbootProducts,
+    kernelBackend,
+    expectedKernelCommit: expectedCommit,
+    bootHeaderVersion,
+    hasInitBoot,
+    hasVendorBoot,
+    hasVendorKernelBoot,
+    hasDtbo,
+    avbHashFooter,
+    bootctrlBackend,
+    bootctrlAllowSlotSwitch,
+    allowedBootloaders,
+    isAb,
+  }
+) {
+  const errors = [];
+  if (!record || typeof record !== "object" || Array.isArray(record)) {
+    return [`${codename}: hardware-verification.json must be a JSON object`];
+  }
+
+  if (typeof record.schema_version !== "number" || !Number.isInteger(record.schema_version) || record.schema_version !== 1) {
+    errors.push(`${codename}: hardware-verification.json schema_version must be integer 1`);
+  }
+  if (typeof record.device !== "string" || record.device.trim() !== codename) {
+    errors.push(`${codename}: hardware-verification.json device must be a string matching '${codename}'`);
+  }
+  if (record.verified_on_real_hardware !== true) {
+    errors.push(`${codename}: hardware-verification.json verified_on_real_hardware must be true`);
+  }
+
+  const requireStr = (field) => {
+    const val = record[field];
+    if (typeof val !== "string" || !val.trim()) {
+      errors.push(`${codename}: hardware-verification.json '${field}' must be a non-empty string`);
+      return "";
+    }
+    const cleaned = val.trim();
+    if (PLACEHOLDER_RE.test(cleaned)) {
+      errors.push(`${codename}: hardware-verification.json '${field}' contains placeholder text (${cleaned})`);
+    }
+    return cleaned;
+  };
+
+  const requireBoolMatch = (field, expected) => {
+    if (typeof record[field] !== "boolean") {
+      errors.push(`${codename}: hardware-verification.json '${field}' must be a boolean`);
+    } else if (record[field] !== expected) {
+      errors.push(`${codename}: hardware-verification.json ${field}=${record[field]} does not match device.env (${expected})`);
+    }
+  };
+
+  const verifiedDate = requireStr("verified_date");
+  if (verifiedDate && !isValidIsoDate(verifiedDate)) {
+    errors.push(`${codename}: hardware-verification.json verified_date must be a valid YYYY-MM-DD date`);
+  }
+  requireStr("verified_by");
+  requireStr("hardware_units");
+  requireStr("kernel_release");
+  requireStr("notes");
+
+  const recBackend = requireStr("kernel_backend");
+  if (recBackend && recBackend !== kernelBackend) {
+    errors.push(
+      `${codename}: hardware-verification.json kernel_backend '${recBackend}' does not match device.env KERNEL_BACKEND='${kernelBackend}'`
+    );
+  }
+
+  const recCommit = requireStr("kernel_commit");
+  if (!expectedCommit) {
+    errors.push(
+      `${codename}: pinned kernel commit missing in kernel/VERSIONS.env or device.env for KERNEL_BACKEND='${kernelBackend}'`
+    );
+  } else if (recCommit && recCommit.toLowerCase() !== expectedCommit.toLowerCase()) {
+    errors.push(
+      `${codename}: hardware-verification.json kernel_commit '${recCommit}' does not match pinned commit '${expectedCommit}'`
+    );
+  }
+
+  requireBoolMatch("is_ab_device", isAb);
+
+  if (
+    typeof record.boot_header_version !== "number" ||
+    !Number.isInteger(record.boot_header_version) ||
+    record.boot_header_version !== bootHeaderVersion
+  ) {
+    errors.push(
+      `${codename}: hardware-verification.json boot_header_version must match device.env BOOT_HEADER_VERSION=${bootHeaderVersion}`
+    );
+  }
+
+  requireBoolMatch("has_init_boot", hasInitBoot);
+  requireBoolMatch("has_vendor_boot", hasVendorBoot);
+  requireBoolMatch("has_vendor_kernel_boot", hasVendorKernelBoot);
+  requireBoolMatch("has_dtbo", hasDtbo);
+  requireBoolMatch("avb_hash_footer", avbHashFooter);
+
+  const recBootctrl = requireStr("bootctrl_backend");
+  if (recBootctrl && recBootctrl !== bootctrlBackend) {
+    errors.push(
+      `${codename}: hardware-verification.json bootctrl_backend '${recBootctrl}' does not match device.env BOOTCTRL_BACKEND='${bootctrlBackend}'`
+    );
+  }
+  requireBoolMatch("bootctrl_allow_slot_switch", bootctrlAllowSlotSwitch);
+
+  const fastbootProduct = requireStr("fastboot_product");
+  if (fastbootProduct && !fastbootProducts.includes(fastbootProduct)) {
+    errors.push(
+      `${codename}: hardware-verification.json fastboot_product '${fastbootProduct}' must be in FASTBOOT_PRODUCTS allowlist (${fastbootProducts.join(", ")})`
+    );
+  }
+
+  const testedBootloaders = [];
+  if (!Array.isArray(record.bootloader_versions) || record.bootloader_versions.length === 0) {
+    errors.push(`${codename}: hardware-verification.json bootloader_versions must be a non-empty array of tested bootloader version strings`);
+  } else {
+    record.bootloader_versions.forEach((item, idx) => {
+      if (typeof item !== "string" || !item.trim()) {
+        errors.push(`${codename}: hardware-verification.json bootloader_versions[${idx}] must be a non-empty string`);
+      } else {
+        const cleaned = item.trim();
+        if (PLACEHOLDER_RE.test(cleaned)) {
+          errors.push(`${codename}: hardware-verification.json bootloader_versions[${idx}] contains placeholder text (${cleaned})`);
+        }
+        testedBootloaders.push(cleaned);
+      }
+    });
+  }
+
+  const checks = record.required_checks;
+  if (!checks || typeof checks !== "object" || Array.isArray(checks)) {
+    errors.push(`${codename}: hardware-verification.json required_checks must be an object`);
+  } else {
+    for (const chk of CORE_HARDWARE_CHECKS) {
+      if (checks[chk] !== true) {
+        errors.push(`${codename}: hardware-verification.json required_checks.${chk} must be true`);
+      }
+    }
+    if (bootctrlBackend !== "none") {
+      if (checks.ab_bootctrl_verified !== true) {
+        errors.push(
+          `${codename}: hardware-verification.json required_checks.ab_bootctrl_verified must be true when BOOTCTRL_BACKEND="${bootctrlBackend}"`
+        );
+      }
+    } else if (checks.ab_bootctrl_verified !== false) {
+      errors.push(
+        `${codename}: hardware-verification.json required_checks.ab_bootctrl_verified must be false when BOOTCTRL_BACKEND="none"`
+      );
+    }
+
+    const grandfathered = PRE_GATE_GRANDFATHERED_CHECKS[codename] || new Set();
+    const checkStage7Bool = (chkName, requiredActive, contextDesc) => {
+      const val = checks[chkName];
+      if (typeof val !== "boolean") {
+        errors.push(`${codename}: hardware-verification.json required_checks.${chkName} must be a boolean`);
+        return;
+      }
+      if (requiredActive) {
+        if (val !== true && !grandfathered.has(chkName)) {
+          errors.push(
+            `${codename}: hardware-verification.json required_checks.${chkName} must be true ${contextDesc}`
+          );
+        }
+      } else if (val !== false) {
+        errors.push(
+          `${codename}: hardware-verification.json required_checks.${chkName} must be false ${contextDesc}`
+        );
+      }
+    };
+
+    checkStage7Bool("same_slot_ota_verified", true, "for all verified devices");
+    checkStage7Bool(
+      "webusb_install_verified",
+      isAb,
+      isAb ? "for A/B devices (WebUSB)" : "for CLI-only non-A/B devices"
+    );
+    checkStage7Bool(
+      "cross_slot_ota_verified",
+      bootctrlAllowSlotSwitch,
+      bootctrlAllowSlotSwitch
+        ? "when BOOTCTRL_ALLOW_SLOT_SWITCH is enabled (including by default)"
+        : "when cross-slot OTA switching is disabled"
+    );
+  }
+
+  if (!isAb) {
+    errors.push(
+      `${codename}: WebUSB installer requires A/B devices (slot-count=2); non-A/B profiles (IS_AB_DEVICE=0) cannot be marked verified on the website`
+    );
+  } else if (bootctrlBackend !== "none") {
+    if (!allowedBootloaders.length) {
+      errors.push(`${codename}: verified device with BOOTCTRL_BACKEND="${bootctrlBackend}" must pin at least one bootloader in BOOTCTRL_ALLOW_BOOTLOADERS`);
+    }
+    if (allowedBootloaders.length && testedBootloaders.length) {
+      const allowedSet = new Set(allowedBootloaders.map((b) => b.toLowerCase()));
+      const testedSet = new Set(testedBootloaders.map((b) => b.toLowerCase()));
+      const untested = [...allowedSet].filter((b) => !testedSet.has(b));
+      const missingInEnv = [...testedSet].filter((b) => !allowedSet.has(b));
+      if (untested.length || missingInEnv.length) {
+        errors.push(
+          `${codename}: BOOTCTRL_ALLOW_BOOTLOADERS must exactly match hardware-tested bootloader_versions`
+        );
+      }
+    }
+  } else if (allowedBootloaders.length > 0) {
+    errors.push(`${codename}: device with BOOTCTRL_BACKEND="none" must keep BOOTCTRL_ALLOW_BOOTLOADERS empty`);
+  }
+
+  return errors;
+}
+
 const DEFAULT_USB_METADATA = {
   usbVendorId: "18d1",
   usbProductId: "4ee0",
@@ -160,10 +546,12 @@ const DEFAULT_USB_METADATA = {
 
 /**
  * Per-device UI metadata that isn't encoded in device.env (camera lenses, USB/fastboot UX, and hardware notes).
+ * NOTE: `verificationStatus` MUST NEVER be hardcoded here — it comes exclusively from
+ * `devices/<codename>/device.env` (`DEVICE_VERIFICATION_STATUS`) gated by
+ * `devices/<codename>/hardware-verification.json`.
  */
 export const DEVICE_METADATA = {
   raven: {
-    verificationStatus: "verified",
     statusLabel: "Verified live",
     statusSummary:
       "Hardware-verified: wired GigE, Wi-Fi 6, Docker CE, OLED KMS off (0.22 W idle), devinfo A/B slot-success, Tensor Edge TPU, MFC 4K encode, and 4-lens ISP.",
@@ -184,7 +572,6 @@ export const DEVICE_METADATA = {
     ],
   },
   pdx223: {
-    verificationStatus: "verified",
     statusLabel: "Verified live",
     statusSummary:
       "Hardware-verified on mainline Linux: UFS 3.1, OLED off, Wi-Fi 6E, Bluetooth 5.2, Adreno 730 headless GPU, Docker CE, and USB-C dual-role. Automatic A/B boot-success marking is not enabled yet, so reboots count down slot retries until marked successful manually.",
@@ -204,7 +591,6 @@ export const DEVICE_METADATA = {
     cameras: [],
   },
   oriole: {
-    verificationStatus: "experimental",
     statusLabel: "Experimental (profile ready)",
     statusSummary:
       "Shares GS101 raviole kernel & Header v4 layout with raven; awaiting live hardware verification. Uses BOOTCTRL_BACKEND=none (slot-retry-count will decrement across reboots until slot-success is marked manually).",
@@ -222,7 +608,6 @@ export const DEVICE_METADATA = {
     ],
   },
   rango: {
-    verificationStatus: "verified",
     statusLabel: "Verified live",
     statusSummary:
       "Hardware-verified on Pixel 10 Pro Fold (Tensor G5 / lga, Linux 6.18.66 LTS, 5-partition Header v4): Debian 13, Docker CE, /dev/kvm, dual OLED KMS off, devinfo v3.19 active-slot mark-boot-ok (same-slot OTA), Wi-Fi 7, PowerVR DXT OpenCL 3.0 GPU, Buenos Edge TPU + LiteRT-LM on-device LLMs, GXP Aurora DSP, WAVE6 VPU H.264/HEVC/VP9/AV1, all 5 Dublin ISP cameras, direct 8×8/4×4 VL53L8CX ToF, 58 AoC sensors, AoC audio, radios, haptics, torch, hinge Hall switch, and 32-rail ODPM. Requires stock super/vendor matching the 17-qpr2-muzel (Dec 2026 QPR2) release.",
@@ -246,8 +631,13 @@ export const DEVICE_METADATA = {
   },
 };
 
-export function buildDeviceProfile(dirName, parsed) {
+export function buildDeviceProfile(dirName, parsed, options = {}) {
+  const { devDir = null, enforceGate = false, repoRoot = REPO_ROOT } = options || {};
   const codename = parsed.DEVICE_CODENAME || dirName;
+  if (enforceGate && codename !== dirName) {
+    throw new Error(`Device codename mismatch in devices/${dirName}/device.env: '${codename}' !== '${dirName}'`);
+  }
+
   const allowRaw = parsed.BOOTCTRL_ALLOW_BOOTLOADERS || "";
   const allowedBootloaders = allowRaw
     .split(",")
@@ -255,29 +645,155 @@ export function buildDeviceProfile(dirName, parsed) {
     .filter(Boolean);
   const fastbootProducts = parseFastbootProducts(parsed.FASTBOOT_PRODUCTS, codename);
   const bootHeaderVersion = parseIntStrict(parsed.BOOT_HEADER_VERSION, `${codename}.BOOT_HEADER_VERSION`, 4);
+  if (enforceGate && ![2, 3, 4].includes(bootHeaderVersion)) {
+    throw new Error(`Invalid BOOT_HEADER_VERSION=${bootHeaderVersion} for '${codename}'`);
+  }
+
   const hasInitBoot = parsed.HAS_INIT_BOOT === "1";
   const hasVendorBoot =
     parsed.HAS_VENDOR_BOOT !== undefined ? parsed.HAS_VENDOR_BOOT === "1" : bootHeaderVersion >= 3;
   const hasVendorKernelBoot = parsed.HAS_VENDOR_KERNEL_BOOT === "1";
   const hasDtbo = parsed.HAS_DTBO !== undefined ? parsed.HAS_DTBO === "1" : true;
   const avbHashFooter = parsed.AVB_HASH_FOOTER === "1";
-  const requiredDtbSymbols = (parsed.REQUIRED_DTB_SYMBOLS || "")
-    .split(/[\s,]+/)
-    .map((s) => s.trim())
-    .filter(Boolean);
+  // kernel/build.sh iterates with default Bash IFS ($' \t\n') (`for sym in ${REQUIRED_DTB_SYMBOLS}`).
+  const reqDtbRaw = (parsed.REQUIRED_DTB_SYMBOLS || "").replace(/^[ \t\n]+|[ \t\n]+$/g, "");
+  const requiredDtbSymbols = reqDtbRaw ? reqDtbRaw.split(/[ \t\n]+/) : [];
+  if (enforceGate) {
+    for (const sym of requiredDtbSymbols) {
+      if (!DTB_SYMBOL_TOKEN_RE.test(sym)) {
+        throw new Error(
+          `Invalid REQUIRED_DTB_SYMBOLS token for '${codename}': ${JSON.stringify(sym)} (must be ASCII space-separated FDT symbols)`
+        );
+      }
+    }
+  }
   const supportsChargeLimit = parsed.CHARGE_LIMIT_ENABLED !== "0";
 
-  const extra = DEVICE_METADATA[codename] ?? {
-    verificationStatus: "experimental",
-    statusLabel: "Experimental",
-    statusSummary: "Device profile present under devices/.",
+  const kernelBackend = parsed.KERNEL_BACKEND || "unknown";
+  const bootctrlBackend = parsed.BOOTCTRL_BACKEND || "none";
+  const isAbRaw = parsed.IS_AB_DEVICE ?? "1";
+  if (enforceGate) {
+    if (!SUPPORTED_KERNEL_BACKENDS.has(kernelBackend)) {
+      throw new Error(`Invalid KERNEL_BACKEND=${JSON.stringify(kernelBackend)} for '${codename}'`);
+    }
+    if (!SUPPORTED_BOOTCTRL_BACKENDS.has(bootctrlBackend)) {
+      throw new Error(`Invalid BOOTCTRL_BACKEND=${JSON.stringify(bootctrlBackend)} for '${codename}'`);
+    }
+    if (isAbRaw !== "0" && isAbRaw !== "1") {
+      throw new Error(`Invalid IS_AB_DEVICE=${JSON.stringify(isAbRaw)} for '${codename}'`);
+    }
+    for (const flagName of [
+      "HAS_INIT_BOOT",
+      "HAS_VENDOR_BOOT",
+      "HAS_VENDOR_KERNEL_BOOT",
+      "HAS_DTBO",
+      "AVB_HASH_FOOTER",
+      "BOOTCTRL_ALLOW_SLOT_SWITCH",
+    ]) {
+      if (parsed[flagName] !== undefined && parsed[flagName] !== "0" && parsed[flagName] !== "1") {
+        throw new Error(`Invalid ${flagName}=${JSON.stringify(parsed[flagName])} for '${codename}' (expected "0" or "1")`);
+      }
+    }
+    if (bootctrlBackend === "none" && parsed.BOOTCTRL_ALLOW_SLOT_SWITCH === "1") {
+      throw new Error(`BOOTCTRL_ALLOW_SLOT_SWITCH="1" is invalid when BOOTCTRL_BACKEND="none" for '${codename}'`);
+    }
+  }
+  const isAb = isAbRaw !== "0";
+  const bootctrlAllowSlotSwitch =
+    bootctrlBackend !== "none" && (parsed.BOOTCTRL_ALLOW_SLOT_SWITCH ?? "1") !== "0";
+
+  const rawVerStatus = parsed.DEVICE_VERIFICATION_STATUS ?? "experimental";
+  if (!SUPPORTED_VERIFICATION_STATUSES.has(rawVerStatus)) {
+    throw new Error(
+      `Invalid DEVICE_VERIFICATION_STATUS=${JSON.stringify(rawVerStatus)} for '${codename}' (expected "experimental" or "verified")`
+    );
+  }
+
+  if (enforceGate) {
+    const hwVerPath = devDir ? path.join(devDir, "hardware-verification.json") : null;
+    if (rawVerStatus === "verified") {
+      if (!hwVerPath || !fs.existsSync(hwVerPath)) {
+        const relPath = hwVerPath ? path.relative(repoRoot, hwVerPath) : `devices/${codename}/hardware-verification.json`;
+        throw new Error(
+          `Hardware-verification gate blocked '${codename}': DEVICE_VERIFICATION_STATUS="verified" requires ${relPath}. Devices cannot leave experimental on the website until tested on real hardware.`
+        );
+      }
+      const rawJsonText = fs.readFileSync(hwVerPath, "utf8");
+      if (/"schema_version"\s*:\s*1\./.test(rawJsonText)) {
+        throw new Error(`${hwVerPath}: schema_version must be integer 1 (not a float)`);
+      }
+      let record;
+      try {
+        record = JSON.parse(rawJsonText);
+      } catch (err) {
+        throw new Error(`Invalid JSON in ${hwVerPath}: ${err instanceof Error ? err.message : String(err)}`);
+      }
+      const gateErrors = validateHardwareVerificationRecord(record, {
+        codename,
+        fastbootProducts,
+        kernelBackend,
+        expectedKernelCommit: expectedKernelCommit(kernelBackend, parsed),
+        bootHeaderVersion,
+        hasInitBoot,
+        hasVendorBoot,
+        hasVendorKernelBoot,
+        hasDtbo,
+        avbHashFooter,
+        bootctrlBackend,
+        bootctrlAllowSlotSwitch,
+        allowedBootloaders,
+        isAb,
+      });
+      if (gateErrors.length > 0) {
+        throw new Error(`Hardware-verification gate failed for '${codename}':\n  - ${gateErrors.join("\n  - ")}`);
+      }
+    } else {
+      if (bootctrlBackend !== "none") {
+        throw new Error(
+          `Experimental device '${codename}' must keep BOOTCTRL_BACKEND="none" until verified on real hardware (got ${JSON.stringify(bootctrlBackend)})`
+        );
+      }
+      if (allowedBootloaders.length > 0) {
+        throw new Error(
+          `Experimental device '${codename}' must keep BOOTCTRL_ALLOW_BOOTLOADERS empty until verified on real hardware`
+        );
+      }
+      if (hwVerPath && fs.existsSync(hwVerPath)) {
+        let record;
+        try {
+          record = JSON.parse(fs.readFileSync(hwVerPath, "utf8"));
+        } catch (err) {
+          throw new Error(`Invalid JSON in ${hwVerPath}: ${err instanceof Error ? err.message : String(err)}`);
+        }
+        if (record && typeof record === "object" && record.verified_on_real_hardware === true) {
+          throw new Error(
+            `${hwVerPath} declares verified_on_real_hardware=true while devices/${codename}/device.env still sets DEVICE_VERIFICATION_STATUS=${JSON.stringify(rawVerStatus)}`
+          );
+        }
+      }
+    }
+  }
+
+  const extraMeta = DEVICE_METADATA[codename];
+  if (extraMeta && "verificationStatus" in extraMeta) {
+    throw new Error(
+      `DEVICE_METADATA.${codename} must not hardcode verificationStatus; use device.env (DEVICE_VERIFICATION_STATUS) + hardware-verification.json`
+    );
+  }
+
+  const extra = extraMeta ?? {
+    statusLabel: rawVerStatus === "verified" ? "Verified live" : "Experimental",
+    statusSummary:
+      rawVerStatus === "verified"
+        ? "Hardware-verified device profile."
+        : "Device profile present under devices/ awaiting live hardware verification.",
     defaultSlot: "b",
     preferDefaultSlot: false,
     supportsFrigate:
       (parsed.DEVICE_SOC || "").toLowerCase() === "gs101" &&
       parsed.BUILD_TPU_RUNTIME !== "0" &&
       parsed.BUILD_CAMERA_RUNTIME !== "0",
-    supportsKismet: true,
+    supportsKismet: rawVerStatus === "verified",
     ...DEFAULT_USB_METADATA,
     cameras: [
       { id: "rear,front", label: "Rear + Front (0 + 1)", dual: true },
@@ -292,7 +808,7 @@ export function buildDeviceProfile(dirName, parsed) {
     arch: parsed.DEVICE_ARCH || "arm64",
     soc: parsed.DEVICE_SOC || "unknown",
     fastbootProducts,
-    kernelBackend: parsed.KERNEL_BACKEND || "unknown",
+    kernelBackend,
     kleafTarget: parsed.KLEAF_TARGET || "",
     bootHeaderVersion,
     hasInitBoot,
@@ -318,16 +834,16 @@ export function buildDeviceProfile(dirName, parsed) {
       dtbo: parseIntStrict(parsed.DTBO_PARTITION_SIZE, `${codename}.DTBO_PARTITION_SIZE`, 16777216),
       init_boot: parseIntStrict(parsed.INIT_BOOT_PARTITION_SIZE, `${codename}.INIT_BOOT_PARTITION_SIZE`, 8388608),
     },
-    bootctrlBackend: parsed.BOOTCTRL_BACKEND || "none",
+    bootctrlBackend,
     allowedBootloaders,
-    verificationStatus: extra.verificationStatus,
+    verificationStatus: rawVerStatus,
     statusLabel: extra.statusLabel,
     statusSummary: extra.statusSummary,
     defaultSlot: extra.defaultSlot,
     preferDefaultSlot: extra.preferDefaultSlot,
     supportsChargeLimit,
     supportsFrigate: extra.supportsFrigate,
-    supportsKismet: extra.supportsKismet ?? true,
+    supportsKismet: extra.supportsKismet ?? false,
     usbVendorId: extra.usbVendorId,
     usbProductId: extra.usbProductId,
     fastbootInterfaceLabel: extra.fastbootInterfaceLabel,
@@ -337,22 +853,28 @@ export function buildDeviceProfile(dirName, parsed) {
   };
 }
 
-export function buildDeviceCatalog() {
-  const versionsText = fs.readFileSync(VERSIONS_ENV_PATH, "utf8");
-  const baseVersions = parseEnvFile(versionsText);
+export function buildDeviceCatalog(repoRoot = REPO_ROOT) {
+  const versionsEnvPath = path.join(repoRoot, "kernel", "VERSIONS.env");
+  const devicesDir = path.join(repoRoot, "devices");
+  const versionsText = fs.readFileSync(versionsEnvPath, "utf8");
+  const baseVersions = parseEnvFile(versionsText, {}, { strict: true, sourceLabel: versionsEnvPath });
 
   const entries = fs
-    .readdirSync(DEVICES_DIR, { withFileTypes: true })
+    .readdirSync(devicesDir, { withFileTypes: true })
     .filter((d) => d.isDirectory())
     .map((d) => d.name);
 
   const devices = [];
   for (const dirName of entries) {
-    const envPath = path.join(DEVICES_DIR, dirName, "device.env");
+    const devDir = path.join(devicesDir, dirName);
+    const envPath = path.join(devDir, "device.env");
     if (!fs.existsSync(envPath)) continue;
 
-    const parsed = parseEnvFile(fs.readFileSync(envPath, "utf8"), baseVersions);
-    devices.push(buildDeviceProfile(dirName, parsed));
+    const parsed = parseEnvFile(fs.readFileSync(envPath, "utf8"), baseVersions, {
+      strict: true,
+      sourceLabel: envPath,
+    });
+    devices.push(buildDeviceProfile(dirName, parsed, { devDir, enforceGate: true, repoRoot }));
   }
 
   // Keep primary verified target raven first, then other verified devices, then experimental devices.
@@ -377,7 +899,7 @@ export function buildDeviceCatalog() {
 }
 
 function main() {
-  const catalog = buildDeviceCatalog();
+  const catalog = buildDeviceCatalog(REPO_ROOT);
 
   fs.mkdirSync(path.dirname(OUTPUT_PATH), { recursive: true });
   const serialized = JSON.stringify(catalog, null, 2) + "\n";
