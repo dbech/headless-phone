@@ -593,10 +593,14 @@ def _read_sysfs_text(path: pathlib.Path, errors: list[str] | None = None, *, lab
         if not path.exists():
             return None
         if pathlib.Path.read_text is not _ORIG_PATH_READ_TEXT:
-            val = path.read_text(encoding="utf-8", errors="replace").strip()
+            raw_text = path.read_text(encoding="utf-8", errors="replace")
+            val = raw_text.strip() if isinstance(raw_text, str) else ""
         else:
-            val = path.read_bytes().decode("utf-8", errors="replace").strip()
-    except (OSError, TypeError) as exc:
+            raw_bytes = path.read_bytes()
+            if raw_bytes is None:
+                raise OSError("sysfs read returned None")
+            val = raw_bytes.decode("utf-8", errors="replace").strip()
+    except (OSError, TypeError, AttributeError) as exc:
         if errors is not None:
             errors.append(f"failed to read {label or path.name}: {exc}")
         return None

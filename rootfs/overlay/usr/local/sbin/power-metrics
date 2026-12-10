@@ -53,8 +53,14 @@ _CHARGER_SUPPLY_TYPES = frozenset(
 def _read_sysfs_raw(path: pathlib.Path) -> str:
     """Read sysfs content via read_bytes() to avoid Python 3.13 -ENODATA TextIOWrapper TypeError."""
     if pathlib.Path.read_text is not _ORIG_PATH_READ_TEXT:
-        return path.read_text(encoding="utf-8", errors="replace")
-    return path.read_bytes().decode("utf-8", errors="replace")
+        raw_text = path.read_text(encoding="utf-8", errors="replace")
+        if raw_text is None:
+            raise OSError("sysfs read returned None")
+        return raw_text
+    raw_bytes = path.read_bytes()
+    if raw_bytes is None:
+        raise OSError("sysfs read returned None")
+    return raw_bytes.decode("utf-8", errors="replace")
 
 
 def _read_sysfs_text(path: pathlib.Path) -> str | None:
@@ -62,7 +68,7 @@ def _read_sysfs_text(path: pathlib.Path) -> str | None:
         if not path.is_file():
             return None
         val = _read_sysfs_raw(path).strip()
-    except (OSError, TypeError, ValueError):
+    except (OSError, TypeError, AttributeError, ValueError):
         return None
     return val if val else None
 

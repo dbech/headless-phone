@@ -511,12 +511,71 @@ for helper in /usr/bin/kismet_cap_linux_wifi /usr/bin/kismet_cap_linux_bluetooth
   fi
 done
 
-# On Pixel GS101, bring up hci0 via bt-init.service if Bluetooth discovery was opted in.
-if [[ "${ENABLE_BLUETOOTH}" == "1" && "${NO_BLUETOOTH}" == "0" && ! -d /sys/class/bluetooth/hci0 ]]; then
-  if systemctl list-unit-files bt-init.service >/dev/null 2>&1; then
+_bt_has_onboard_uart_hci() {
+  local hci_dir dev_path
+  for hci_dir in /sys/class/bluetooth/hci[0-9]*; do
+    [[ -d "${hci_dir}" ]] || continue
+    dev_path="$(readlink -f "${hci_dir}/device" 2>/dev/null || true)"
+    case "${dev_path}" in
+      */tty/tty*|*/serial/*) return 0 ;;
+    esac
+  done
+  return 1
+}
+
+_bt_ifaces_all_present() {
+  local req
+  for req in "${BT_IFACES[@]}"; do
+    [[ -d "/sys/class/bluetooth/${req}" ]] || return 1
+  done
+  return 0
+}
+
+# On Pixel GS101/Tensor G5, bring up onboard UART Bluetooth via bt-init.service if opted in.
+if [[ "${ENABLE_BLUETOOTH}" == "1" && "${NO_BLUETOOTH}" == "0" ]]; then
+  _bt_need_init="0"
+  if [[ "${#BT_IFACES[@]}" -gt 0 ]]; then
+    if ! _bt_ifaces_all_present && ! _bt_has_onboard_uart_hci; then
+      _bt_need_init="1"
+    fi
+  elif ! _bt_has_onboard_uart_hci; then
+    _bt_need_init="1"
+  fi
+  if [[ "${_bt_need_init}" == "1" ]] \
+    && systemctl list-unit-files bt-init.service >/dev/null 2>&1 \
+    && [[ -e /vendor/firmware/brcm/BCM.hcd || -e /vendor/firmware/brcm/BTFW_B.hcd ]]; then
     echo "=== Bringing up onboard Bluetooth (bt-init.service) ==="
-    systemctl enable --now bt-init.service || true
-    sleep 1
+    if ! systemctl enable --now bt-init.service; then
+      echo "WARN: failed to start bt-init.service; continuing with available Bluetooth interfaces" >&2
+    else
+      # Broadcom UART FastDownload (BCM.hcd at 3 Mbps) takes ~1.7-2.5s before hciN registers.
+      _bt_ready="0"
+      _bt_failed="0"
+      for _bt_wait in $(seq 1 20); do
+        if [[ "${#BT_IFACES[@]}" -gt 0 ]]; then
+          if _bt_ifaces_all_present; then
+            _bt_ready="1"
+            break
+          fi
+        elif _bt_has_onboard_uart_hci; then
+          _bt_ready="1"
+          break
+        fi
+        if systemctl is-failed --quiet bt-init.service; then
+          echo "WARN: bt-init.service failed during Bluetooth bring-up; continuing with available interfaces" >&2
+          _bt_failed="1"
+          break
+        fi
+        sleep 0.5
+      done
+      if [[ "${_bt_ready}" != "1" && "${_bt_failed}" != "1" ]]; then
+        if [[ "${#BT_IFACES[@]}" -gt 0 ]]; then
+          echo "WARN: timed out waiting for requested Bluetooth interface(s) (${BT_IFACES[*]}); continuing with available interfaces" >&2
+        else
+          echo "WARN: timed out waiting for onboard Bluetooth HCI attachment via bt-init.service; continuing with available interfaces" >&2
+        fi
+      fi
+    fi
   fi
 fi
 

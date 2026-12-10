@@ -33,6 +33,7 @@ import dataclasses
 import hashlib
 import importlib.util
 import json
+import math
 import os
 import pathlib
 import platform
@@ -353,11 +354,15 @@ def _utc_stamp() -> str:
 def _read_text(path: pathlib.Path) -> str | None:
     try:
         if pathlib.Path.read_text is not _ORIG_PATH_READ_TEXT:
-            val = path.read_text(encoding="utf-8", errors="replace").strip()
+            raw_text = path.read_text(encoding="utf-8", errors="replace")
+            val = raw_text.strip() if isinstance(raw_text, str) else ""
         else:
-            val = path.read_bytes().decode("utf-8", errors="replace").strip()
+            raw_bytes = path.read_bytes()
+            if not raw_bytes:
+                return None
+            val = raw_bytes.decode("utf-8", errors="replace").strip()
         return val if val else None
-    except (OSError, TypeError):
+    except (OSError, TypeError, AttributeError):
         return None
 
 
@@ -1552,6 +1557,24 @@ def inspect_bootctrl_state(ctx: UpdateContext, bc_cfg: dict[str, str]) -> dict[s
     )
 
 
+def _effective_bootctrl_active_slot(
+    bootctrl_state: dict[str, Any] | None,
+) -> tuple[int | None, str | None]:
+    """Return confirmed active slot (0/1) only when bootctrl and any UFS Boot LUN state agree."""
+    if not isinstance(bootctrl_state, dict):
+        return None, "bootctrl state unavailable"
+    active_idx = bootctrl_state.get("active_slot")
+    if active_idx not in (0, 1):
+        return None, str(bootctrl_state.get("error") or f"active_slot={active_idx!r}")
+    meta = bootctrl_state.get("meta")
+    if isinstance(meta, dict):
+        if meta.get("boot_lun_consistent") is False or meta.get("boot_lun_error"):
+            return None, str(
+                meta.get("boot_lun_error") or "UFS boot_lun_enabled is unreadable, invalid, or inconsistent"
+            )
+    return int(active_idx), None
+
+
 def _pending_ab_slot_switch(
     active_slot: str | None,
     bootctrl_state: dict[str, Any] | None,
@@ -1625,6 +1648,10 @@ def decide_slot_policy(
     vb_avb_disabled = bool(vb_valid and (vbmeta_inactive or {}).get("verification_disabled"))
 
     distinct_kver = None if new_kver is None else (new_kver != running_kver)
+    bc_meta = (bootctrl_state.get("meta") or {}) if isinstance(bootctrl_state, dict) else {}
+    boot_lun_consistent = bc_meta.get("boot_lun_consistent")
+    boot_lun_error = bc_meta.get("boot_lun_error")
+    boot_lun_failed = (boot_lun_consistent is False) or bool(boot_lun_error)
 
     checks = {
         "is_ab": is_ab,
@@ -1632,6 +1659,7 @@ def decide_slot_policy(
         "bootctrl_unresolved": bc_unresolved_err is not None,
         "backend_enabled": backend_enabled,
         "slot_switch_allowed": slot_switch_ok,
+        "boot_lun_consistent": boot_lun_consistent,
         "bootloader_allowed": bl_ok,
         "current_successful": current_successful,
         "inactive_is_headless": inactive_is_headless,
@@ -1690,6 +1718,10 @@ def decide_slot_policy(
         auto_blockers.append(f"bootctrl unavailable ({bc_err})")
     if not slot_switch_ok:
         auto_blockers.append("A/B slot switching disabled in bootctrl.conf (BOOTCTRL_ALLOW_SLOT_SWITCH=0; mark-boot-ok only)")
+    if boot_lun_failed:
+        auto_blockers.append(
+            f"UFS boot LUN check failed ({boot_lun_error or 'boot_lun_enabled inconsistent with devinfo'})"
+        )
     if not bl_ok:
         auto_blockers.append(f"bootloader not allowlisted ({bl_reason})")
     if is_ab and not current_successful:
@@ -1742,6 +1774,11 @@ def decide_slot_policy(
         hard_errors.append(f"cannot use inactive-ab when bootctrl is disabled/invalid ({bc_err})")
     if not slot_switch_ok:
         hard_errors.append("cannot use inactive-ab when BOOTCTRL_ALLOW_SLOT_SWITCH=0 (mark-boot-ok only)")
+    if boot_lun_failed:
+        hard_errors.append(
+            f"cannot use inactive-ab: UFS boot LUN check failed "
+            f"({boot_lun_error or 'boot_lun_enabled inconsistent with devinfo'})"
+        )
     if not bl_ok:
         hard_errors.append(f"cannot use inactive-ab without allowlisted bootloader ({bl_reason})")
     if is_ab and not vb_avb_disabled:
@@ -3932,6 +3969,186 @@ def _clear_pending_rollback_record(ctx: UpdateContext, *, strict: bool = False) 
     _fsync_dir(ctx.state_dir, strict=strict)
 
 
+BOOT_ID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+
+
+def _read_boot_id(ctx: UpdateContext) -> str | None:
+    raw = _read_text(ctx.proc_dir / "sys" / "kernel" / "random" / "boot_id")
+    if raw is None:
+        return None
+    val = raw.strip().lower()
+    return val if BOOT_ID_RE.fullmatch(val) else None
+
+
+_PENDING_SLOT_SWITCH_KEYS = frozenset(
+    {"schema_version", "operation", "from_slot", "to_slot", "boot_id", "created_at"}
+)
+
+
+def _parse_strict_json_float(token: str) -> float:
+    val = float(token)
+    if not math.isfinite(val):
+        raise ValueError(f"non-finite JSON number: {token!r}")
+    return val
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"non-standard JSON constant: {token!r}")
+
+
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for k, v in pairs:
+        if k in out:
+            raise ValueError(f"duplicate JSON key: {k!r}")
+        out[k] = v
+    return out
+
+
+def _validate_pending_slot_switch_record(data: Any, path: pathlib.Path) -> tuple[dict[str, Any] | None, str | None]:
+    """Strictly validate pending-slot-switch.json schema, operation, slots, and boot_id."""
+    if not isinstance(data, dict):
+        return None, f"corrupt pending-slot-switch.json at {path}: expected JSON object"
+    extra_keys = set(data.keys()) - _PENDING_SLOT_SWITCH_KEYS
+    if extra_keys:
+        return None, f"unexpected key(s) {sorted(extra_keys)!r} in {path}"
+    schema = data.get("schema_version")
+    if type(schema) is not int or schema != 1:
+        return None, f"invalid schema_version {schema!r} in {path}"
+    op = data.get("operation")
+    if op not in ("apply", "rollback"):
+        return None, f"invalid operation {op!r} in {path}"
+    frm = data.get("from_slot")
+    to = data.get("to_slot")
+    if frm not in ("a", "b") or to not in ("a", "b") or frm == to:
+        return None, f"invalid slots ({frm!r} -> {to!r}) in {path}"
+    created = data.get("created_at")
+    if not isinstance(created, str) or not created.strip():
+        return None, f"missing/invalid created_at in {path}"
+    boot_id = data.get("boot_id")
+    if boot_id is not None:
+        if not isinstance(boot_id, str) or not BOOT_ID_RE.fullmatch(boot_id):
+            return None, f"invalid boot_id {boot_id!r} in {path}"
+    return (
+        {
+            "schema_version": 1,
+            "operation": op,
+            "from_slot": frm,
+            "to_slot": to,
+            "boot_id": boot_id,
+            "created_at": created,
+        },
+        None,
+    )
+
+
+def _save_pending_slot_switch_record(ctx: UpdateContext, record: dict[str, Any]) -> None:
+    """Persist write-ahead slot-switch intent BEFORE any boot-control mutation."""
+    ctx.state_dir.mkdir(parents=True, exist_ok=True)
+    atomic_write_bytes(
+        ctx.state_dir / "pending-slot-switch.json",
+        (json.dumps(record, indent=2) + "\n").encode("utf-8"),
+        0o644,
+        strict_dir_fsync=True,
+    )
+
+
+def _load_pending_slot_switch_record(ctx: UpdateContext, *, strict: bool = False) -> dict[str, Any] | None:
+    p = ctx.state_dir / "pending-slot-switch.json"
+    if not p.exists() and not p.is_symlink():
+        return None
+    if p.is_symlink() or not p.is_file():
+        if strict:
+            raise UpdateError(f"invalid pending-slot-switch.json entry at {p}")
+        return {"corrupt": True, "error": f"invalid entry at {p}"}
+    try:
+        if p.stat().st_size > 65536:
+            raise ValueError(f"oversized pending-slot-switch.json ({p.stat().st_size} bytes)")
+        data = json.loads(
+            p.read_text(encoding="utf-8"),
+            parse_constant=_reject_json_constant,
+            parse_float=_parse_strict_json_float,
+            object_pairs_hook=_reject_duplicate_json_keys,
+        )
+    except (OSError, ValueError, RecursionError) as exc:
+        if strict:
+            raise UpdateError(
+                f"corrupt or unreadable pending-slot-switch.json at {p} ({exc}); "
+                f"preserving recovery state until resolved"
+            ) from exc
+        return {"corrupt": True, "error": str(exc)}
+    valid_rec, err = _validate_pending_slot_switch_record(data, p)
+    if valid_rec is None:
+        if strict:
+            raise UpdateError(f"{err}; preserving recovery state until resolved")
+        return {"corrupt": True, "error": err}
+    return valid_rec
+
+
+def _clear_pending_slot_switch_record(ctx: UpdateContext, *, strict: bool = False) -> None:
+    p = ctx.state_dir / "pending-slot-switch.json"
+    try:
+        p.unlink()
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        if strict:
+            raise UpdateError(f"failed to clear {p}: {exc}") from exc
+        return
+    _fsync_dir(ctx.state_dir, strict=strict)
+
+
+def _check_pending_slot_switch_record(ctx: UpdateContext, *, dry_run: bool) -> None:
+    """Fail closed if a prior live A/B slot switch in this boot did not confirm on-disk durability."""
+    rec = _load_pending_slot_switch_record(ctx, strict=True)
+    if rec is None:
+        return
+    recorded_boot = rec.get("boot_id")
+    current_boot = _read_boot_id(ctx)
+    if (
+        isinstance(recorded_boot, str)
+        and BOOT_ID_RE.fullmatch(recorded_boot)
+        and isinstance(current_boot, str)
+        and BOOT_ID_RE.fullmatch(current_boot)
+        and current_boot != recorded_boot
+    ):
+        # A cold reboot occurred since the unconfirmed switch; fresh storage state is now live.
+        if not dry_run:
+            _clear_pending_slot_switch_record(ctx, strict=True)
+        return
+    op = str(rec["operation"])
+    frm = str(rec["from_slot"])
+    to = str(rec["to_slot"])
+    raise UpdateError(
+        f"prior A/B {op} slot switch ({frm} -> {to}) did not confirm on-disk durability "
+        f"(pending-slot-switch.json present from this boot); preserving recovery state "
+        f"until a reboot confirms on-disk slot state"
+    )
+
+
+def _journal_durability_unconfirmed(
+    ctx: UpdateContext,
+    rec: dict[str, Any] | None,
+) -> str | None:
+    """Return a blocker reason if a journal recorded an unconfirmed bootctrl rollback in this boot."""
+    if not isinstance(rec, dict) or not rec.get("durability_unconfirmed"):
+        return None
+    recorded_boot = rec.get("durability_unconfirmed_boot_id")
+    current_boot = _read_boot_id(ctx)
+    if (
+        isinstance(recorded_boot, str)
+        and BOOT_ID_RE.fullmatch(recorded_boot)
+        and isinstance(current_boot, str)
+        and BOOT_ID_RE.fullmatch(current_boot)
+        and current_boot != recorded_boot
+    ):
+        return None
+    return str(
+        rec.get("durability_unconfirmed_reason")
+        or "prior compensating bootctrl fsync/verify failed"
+    )
+
+
 def _reconcile_pending_rollback(
     ctx: UpdateContext,
     bc_cfg: dict[str, str],
@@ -3983,13 +4200,21 @@ def _reconcile_pending_rollback(
         if cand_src.is_dir():
             restore_src = cand_src
 
+    dur_err = _journal_durability_unconfirmed(ctx, rec)
+    if dur_err is not None:
+        raise UpdateError(
+            f"cannot reconcile pending A/B rollback ({from_slot} -> {to_slot}): "
+            f"prior slot-switch durability is unconfirmed ({dur_err}); "
+            f"preserving snapshot {snap_path} and pending-rollback.json until a reboot confirms on-disk slot state"
+        )
+
     bc_state = inspect_bootctrl_state(ctx, bc_cfg)
-    live_idx = bc_state.get("active_slot") if isinstance(bc_state, dict) else None
-    live_slot = bootctrl.slot_to_name(int(live_idx)) if live_idx in (0, 1) else None
+    live_idx, live_eff_err = _effective_bootctrl_active_slot(bc_state)
+    live_slot = bootctrl.slot_to_name(live_idx) if live_idx in (0, 1) else None
     if live_slot not in (from_slot, to_slot):
         raise UpdateError(
             f"cannot reconcile interrupted same-kver A/B rollback ({from_slot} -> {to_slot}) "
-            f"while bootctrl active slot is unresolved ({bc_state.get('error') or live_idx!r}); "
+            f"while bootctrl active slot is unresolved ({live_eff_err or bc_state.get('error') or live_idx!r}); "
             f"preserving snapshot {snap_path}"
         )
 
@@ -4062,6 +4287,12 @@ def _reconcile_uncommitted_pending_update(
     """
     if not isinstance(pending_rec, dict) or pending_rec.get("status") == "aborted":
         return None
+    dur_err = _journal_durability_unconfirmed(ctx, pending_rec)
+    if dur_err is not None:
+        raise UpdateError(
+            f"cannot reconcile pending A/B update: prior slot-switch durability is unconfirmed "
+            f"({dur_err}); preserving staged modules and pending-update.json until a reboot confirms on-disk slot state"
+        )
     if active_slot not in ("a", "b") or live_active_slot != active_slot:
         return None
     rec_from = str(pending_rec.get("from_slot") or pending_rec.get("previous_active_slot") or "")
@@ -4300,6 +4531,7 @@ def collect_status(ctx: UpdateContext) -> dict[str, Any]:
             "reasons": policy_preview["reasons"],
         },
         "pending_rollback": _load_pending_rollback_record(ctx),
+        "pending_slot_switch": _load_pending_slot_switch_record(ctx),
     }
 
 
@@ -4325,6 +4557,19 @@ def cmd_status(ctx: UpdateContext, args: argparse.Namespace) -> int:
                     f"  slot {sname}          : active={int(st['active'])} successful={int(st['successful'])} "
                     f"unbootable={int(st['unbootable'])} tries={st['tries_remaining']}"
                 )
+    bc_meta = bc.get("meta") or {}
+    if bc_meta.get("boot_lun_enabled") is not None or bc_meta.get("boot_lun_error"):
+        lun_val = bc_meta.get("boot_lun_enabled")
+        lun_err = bc_meta.get("boot_lun_error")
+        if lun_err:
+            print(f"  UFS boot LUN    : {lun_val if lun_val is not None else 'unreadable'} (INCONSISTENT: {lun_err})")
+        else:
+            lun_slot_idx = bc_meta.get("boot_lun_slot")
+            lun_slot_str = bootctrl.slot_to_name(int(lun_slot_idx)) if lun_slot_idx in (0, 1) else "?"
+            print(
+                f"  UFS boot LUN    : {lun_val} (slot {lun_slot_str}, "
+                f"consistent={'yes' if bc_meta.get('boot_lun_consistent') else 'no'})"
+            )
     if bc.get("error"):
         print(f"  bootctrl detail : {bc['error']}")
 
@@ -4972,6 +5217,8 @@ def _recover_inactive_ab_post_stage_failure(
     running_kver: str,
     new_kver: str,
     bc_cfg: dict[str, str],
+    force_indeterminate: bool = False,
+    unconfirmed_reason: str | None = None,
 ) -> list[str]:
     """Re-inspect live bootctrl after an inactive-ab failure; restore modules iff slot switch did NOT commit."""
     restore_errors: list[str] = []
@@ -4979,12 +5226,16 @@ def _recover_inactive_ab_post_stage_failure(
     target_idx = 0 if target_slot == "a" else 1
 
     live_active_idx: int | None = None
-    try:
-        bc_after = inspect_bootctrl_state(ctx, bc_cfg)
-        if isinstance(bc_after, dict) and bc_after.get("active_slot") in (0, 1):
-            live_active_idx = int(bc_after["active_slot"])
-    except Exception as iexc:
-        _warn(f"could not re-inspect bootctrl after inactive-ab failure: {iexc}")
+    live_eff_err: str | None = None
+    if force_indeterminate:
+        live_eff_err = unconfirmed_reason or "bootctrl compensating rollback durability unconfirmed"
+    else:
+        try:
+            bc_after = inspect_bootctrl_state(ctx, bc_cfg)
+            live_active_idx, live_eff_err = _effective_bootctrl_active_slot(bc_after)
+        except Exception as iexc:
+            live_eff_err = str(iexc)
+            _warn(f"could not re-inspect bootctrl after inactive-ab failure: {iexc}")
 
     backup_dir = boot_result.get("backup_dir")
     mod_backup_name = boot_result.get("modules_backup_dir_name")
@@ -5051,8 +5302,9 @@ def _recover_inactive_ab_post_stage_failure(
         return restore_errors
 
     _warn(
-        f"bootctrl active slot is indeterminate after inactive-ab failure; "
-        f"leaving backup in {backup_dir} intact for manual inspection"
+        f"bootctrl active slot is indeterminate after inactive-ab failure"
+        f"{f' ({live_eff_err})' if live_eff_err else ''}; "
+        f"leaving staged modules, pending-update.json, and backup in {backup_dir} intact for manual inspection"
     )
     return restore_errors
 
@@ -5088,6 +5340,7 @@ def cmd_apply(
                 if cand_boot.is_file():
                     will_fetch_boot = True
         if will_fetch_boot:
+            _check_pending_slot_switch_record(ctx, dry_run=args.dry_run)
             _reconcile_pending_rollback(ctx, bc_cfg, dry_run=args.dry_run)
             _enforce_battery_gate(
                 ctx,
@@ -5108,13 +5361,23 @@ def cmd_apply(
             upfront_bc_unres = _bootctrl_unresolved_error(bc_cfg, upfront_bc_state)
             if upfront_bc_unres is not None:
                 raise UpdateError(upfront_bc_unres)
-            upfront_live_idx = upfront_bc_state.get("active_slot") if isinstance(upfront_bc_state, dict) else None
+            upfront_live_idx, upfront_eff_err = _effective_bootctrl_active_slot(upfront_bc_state)
             upfront_live_slot = (
-                bootctrl.slot_to_name(int(upfront_live_idx)) if upfront_live_idx in (0, 1) else None
+                bootctrl.slot_to_name(upfront_live_idx) if upfront_live_idx in (0, 1) else None
             )
+            upfront_pending_rec = _load_pending_update_record(ctx)
+            if (
+                isinstance(upfront_pending_rec, dict)
+                and upfront_pending_rec.get("status") != "aborted"
+                and upfront_eff_err is not None
+            ):
+                raise UpdateError(
+                    f"cannot reconcile pending A/B update while bootctrl/UFS boot LUN state is unresolved "
+                    f"({upfront_eff_err}); preserving staged modules and pending-update.json"
+                )
             _reconcile_uncommitted_pending_update(
                 ctx,
-                _load_pending_update_record(ctx),
+                upfront_pending_rec,
                 active_slot=active_slot,
                 live_active_slot=upfront_live_slot,
                 dry_run=args.dry_run,
@@ -5149,6 +5412,7 @@ def cmd_apply(
             policy_decision: dict[str, Any] | None = None
             part_targets: list[dict[str, Any]] = []
             if boot_bundle_path is not None:
+                _check_pending_slot_switch_record(ctx, dry_run=args.dry_run)
                 bc_state = inspect_bootctrl_state(ctx, bc_cfg)
                 pending_slot = _pending_ab_slot_switch(active_slot, bc_state)
                 if pending_slot is not None:
@@ -5376,6 +5640,9 @@ def cmd_apply(
             )
 
             slot_switch_msg: str | None = None
+            slot_switch_intent_written = False
+            slot_switch_unconfirmed = False
+            slot_switch_unconfirmed_reason: str | None = None
             try:
                 with (_raise_on_sigterm() if is_live_inactive_ab else contextlib.nullcontext()):
                     if sys_bundle is not None:
@@ -5388,7 +5655,8 @@ def cmd_apply(
                             dry_run=args.dry_run,
                         )
 
-                    # Commit point for inactive-ab: persist write-ahead pending metadata, then switch active slot LAST.
+                    # Commit point for inactive-ab: persist write-ahead pending metadata + pre-write
+                    # slot-switch intent, then switch active slot LAST.
                     if is_live_inactive_ab:
                         assert active_slot is not None
                         assert policy_decision is not None
@@ -5398,6 +5666,22 @@ def cmd_apply(
 
                         _save_pending_update_record(ctx, boot_result["backup_meta"])
 
+                        def _write_apply_slot_switch_intent() -> None:
+                            nonlocal slot_switch_intent_written
+                            _save_pending_slot_switch_record(
+                                ctx,
+                                {
+                                    "schema_version": 1,
+                                    "operation": "apply",
+                                    "from_slot": active_slot,
+                                    "to_slot": policy_decision["target_slot"],
+                                    "boot_id": _read_boot_id(ctx),
+                                    "created_at": _utc_now_iso(),
+                                },
+                            )
+                            slot_switch_intent_written = True
+
+                        apply_write_outcome: dict[str, Any] = {}
                         ok_sw, slot_switch_msg = bootctrl.set_active_slot(
                             policy_decision["target_slot"],
                             tries=DEFAULT_TRIES,
@@ -5413,9 +5697,35 @@ def cmd_apply(
                             require_blkdev=ctx.require_blkdev,
                             sys_block=ctx.sysfs_dir / "class" / "block",
                             dev_root=ctx.dev_dir,
+                            on_before_write=_write_apply_slot_switch_intent,
+                            write_outcome=apply_write_outcome,
                         )
+                        apply_outcome_state = apply_write_outcome.get("state")
                         if not ok_sw:
+                            if slot_switch_intent_written and apply_outcome_state not in (
+                                "not_written",
+                                "committed",
+                                "restored",
+                                "gpt_backup_committed",
+                            ):
+                                slot_switch_unconfirmed = True
+                                slot_switch_unconfirmed_reason = slot_switch_msg
+                            elif bootctrl.slot_switch_state_unconfirmed(slot_switch_msg):
+                                slot_switch_unconfirmed = True
+                                slot_switch_unconfirmed_reason = slot_switch_msg
+                            elif slot_switch_intent_written:
+                                _clear_pending_slot_switch_record(ctx, strict=True)
+                                slot_switch_intent_written = False
                             raise UpdateError(f"failed to switch active A/B slot: {slot_switch_msg}")
+                        if slot_switch_intent_written:
+                            if apply_outcome_state != "committed":
+                                slot_switch_unconfirmed = True
+                                slot_switch_unconfirmed_reason = (
+                                    f"slot switch returned success without confirmed commit outcome ({apply_outcome_state!r})"
+                                )
+                                raise UpdateError(slot_switch_unconfirmed_reason)
+                            _clear_pending_slot_switch_record(ctx, strict=True)
+                            slot_switch_intent_written = False
                         _log(slot_switch_msg)
 
                         committed_meta = dict(boot_result["backup_meta"])
@@ -5452,6 +5762,11 @@ def cmd_apply(
                         running_kver=running_kver,
                         new_kver=boot_plan["new_kver"],
                         bc_cfg=bc_cfg,
+                        force_indeterminate=(slot_switch_unconfirmed or slot_switch_intent_written),
+                        unconfirmed_reason=(
+                            slot_switch_unconfirmed_reason
+                            or ("slot switch interrupted after pre-write intent" if slot_switch_intent_written else None)
+                        ),
                     )
                     if not isinstance(exc, Exception):
                         if restore_errs:
@@ -5513,21 +5828,34 @@ def cmd_rollback(ctx: UpdateContext, args: argparse.Namespace) -> int:
     active_slot = ("a" if suffix == "_a" else "b") if suffix in ("_a", "_b") else None
 
     with update_lock(ctx, dry_run=args.dry_run):
+        _check_pending_slot_switch_record(ctx, dry_run=args.dry_run)
         _reconcile_pending_rollback(ctx, bc_cfg, dry_run=args.dry_run)
         bc_state = inspect_bootctrl_state(ctx, bc_cfg)
         live_pending_slot = _pending_ab_slot_switch(active_slot, bc_state)
-        live_active_idx = bc_state.get("active_slot") if isinstance(bc_state, dict) else None
+        live_active_idx, live_eff_err = _effective_bootctrl_active_slot(bc_state)
         live_active_slot = (
-            bootctrl.slot_to_name(int(live_active_idx)) if live_active_idx in (0, 1) else None
+            bootctrl.slot_to_name(live_active_idx) if live_active_idx in (0, 1) else None
         )
         discarded_backup_ids: set[str] = set()
 
         # Reconcile any stale uncommitted pending-update.json BEFORE selecting either an
         # explicit --backup or default rollback target so an interrupted same-kver apply's
         # original modules are always restored first.
+        early_pending = _load_pending_update_record(ctx)
+        if isinstance(early_pending, dict) and early_pending.get("status") != "aborted":
+            early_dur_err = _journal_durability_unconfirmed(ctx, early_pending)
+            if early_dur_err is not None:
+                raise UpdateError(
+                    f"cannot reconcile pending A/B update: prior slot-switch durability is unconfirmed "
+                    f"({early_dur_err}); preserving staged modules and pending-update.json until a reboot confirms on-disk slot state"
+                )
         if live_pending_slot is None:
-            early_pending = _load_pending_update_record(ctx)
             if isinstance(early_pending, dict) and early_pending.get("status") != "aborted":
+                if live_eff_err is not None:
+                    raise UpdateError(
+                        f"cannot reconcile pending A/B update while bootctrl/UFS boot LUN state is unresolved "
+                        f"({live_eff_err}); preserving staged modules and pending-update.json"
+                    )
                 early_disc = _reconcile_uncommitted_pending_update(
                     ctx,
                     early_pending,
@@ -5824,6 +6152,25 @@ def cmd_rollback(ctx: UpdateContext, args: argparse.Namespace) -> int:
                 pending_rb_written = True
 
             modules_mutated = False
+            rb_intent_written = False
+            rollback_switch_unconfirmed = False
+            rollback_switch_unconfirmed_reason: str | None = None
+
+            def _write_rollback_slot_switch_intent() -> None:
+                nonlocal rb_intent_written
+                _save_pending_slot_switch_record(
+                    ctx,
+                    {
+                        "schema_version": 1,
+                        "operation": "rollback",
+                        "from_slot": other_slot_name,
+                        "to_slot": prev_slot,
+                        "boot_id": _read_boot_id(ctx),
+                        "created_at": _utc_now_iso(),
+                    },
+                )
+                rb_intent_written = True
+
             try:
                 shield_cm = (
                     _defer_termination_signals()
@@ -5837,6 +6184,7 @@ def cmd_rollback(ctx: UpdateContext, args: argparse.Namespace) -> int:
                         modules_mutated = True
                         _swap_modules_dir(mod_backup_src, ctx.modules_dir, mod_kver)
 
+                    rb_write_outcome: dict[str, Any] = {}
                     ok_sw, msg_sw = bootctrl.set_active_slot(
                         prev_slot,
                         tries=DEFAULT_TRIES,
@@ -5853,34 +6201,68 @@ def cmd_rollback(ctx: UpdateContext, args: argparse.Namespace) -> int:
                         require_blkdev=ctx.require_blkdev,
                         sys_block=ctx.sysfs_dir / "class" / "block",
                         dev_root=ctx.dev_dir,
+                        on_before_write=(None if args.dry_run else _write_rollback_slot_switch_intent),
+                        write_outcome=rb_write_outcome,
                     )
+                    rb_outcome_state = rb_write_outcome.get("state")
                     if not ok_sw:
+                        if rb_intent_written and rb_outcome_state not in (
+                            "not_written",
+                            "committed",
+                            "restored",
+                            "gpt_backup_committed",
+                        ):
+                            rollback_switch_unconfirmed = True
+                            rollback_switch_unconfirmed_reason = msg_sw
+                        elif bootctrl.slot_switch_state_unconfirmed(msg_sw):
+                            rollback_switch_unconfirmed = True
+                            rollback_switch_unconfirmed_reason = msg_sw
+                        elif rb_intent_written:
+                            _clear_pending_slot_switch_record(ctx, strict=True)
+                            rb_intent_written = False
                         raise UpdateError(f"A/B rollback slot switch failed: {msg_sw}")
                     if mod_backup_src is not None and args.dry_run:
                         _log(f"[dry-run] would restore /lib/modules/{meta['running_kver']} from {mod_backup_src.name}")
                     if not args.dry_run:
                         post_bc = inspect_bootctrl_state(ctx, bc_cfg)
-                        if not post_bc.get("valid") or post_bc.get("active_slot") != want_idx:
+                        post_eff_idx, post_eff_err = _effective_bootctrl_active_slot(post_bc)
+                        if not post_bc.get("valid") or post_eff_idx != want_idx:
                             raise UpdateError(
                                 f"A/B rollback post-switch verification failed: expected valid active slot '{prev_slot}' ({want_idx}), "
                                 f"got valid={post_bc.get('valid')}, active_slot={post_bc.get('active_slot')!r} "
-                                f"({post_bc.get('error') or 'mismatch'})"
+                                f"({post_eff_err or post_bc.get('error') or 'mismatch'})"
                             )
-                        if live_pending_slot is not None and post_bc.get("active_slot") == bootctrl.normalize_slot(live_pending_slot):
+                        if live_pending_slot is not None and post_eff_idx == bootctrl.normalize_slot(live_pending_slot):
                             raise UpdateError(
                                 f"A/B rollback failed to switch bootctrl away from pending slot '{live_pending_slot}'"
                             )
+                        if rb_intent_written:
+                            if rb_outcome_state != "committed":
+                                rollback_switch_unconfirmed = True
+                                rollback_switch_unconfirmed_reason = (
+                                    f"A/B rollback returned success without confirmed commit outcome ({rb_outcome_state!r})"
+                                )
+                                raise UpdateError(rollback_switch_unconfirmed_reason)
+                            _clear_pending_slot_switch_record(ctx, strict=True)
+                            rb_intent_written = False
             except BaseException as exc:
                 if modules_mutated and not args.dry_run:
                     assert mod_kver is not None
                     restore_err: str | None = None
                     live_active_idx: int | None = None
-                    try:
-                        bc_after = inspect_bootctrl_state(ctx, bc_cfg)
-                        if isinstance(bc_after, dict) and bc_after.get("active_slot") in (0, 1):
-                            live_active_idx = int(bc_after["active_slot"])
-                    except Exception as iexc:
-                        _warn(f"could not re-inspect bootctrl after A/B rollback failure: {iexc}")
+                    live_eff_err: str | None = None
+                    if rollback_switch_unconfirmed or rb_intent_written:
+                        live_eff_err = (
+                            rollback_switch_unconfirmed_reason
+                            or "bootctrl compensating rollback durability unconfirmed"
+                        )
+                    else:
+                        try:
+                            bc_after = inspect_bootctrl_state(ctx, bc_cfg)
+                            live_active_idx, live_eff_err = _effective_bootctrl_active_slot(bc_after)
+                        except Exception as iexc:
+                            live_eff_err = str(iexc)
+                            _warn(f"could not re-inspect bootctrl after A/B rollback failure: {iexc}")
 
                     if live_active_idx == want_idx:
                         _warn(
@@ -5910,7 +6292,8 @@ def cmd_rollback(ctx: UpdateContext, args: argparse.Namespace) -> int:
                     else:
                         keep_snapshot_on_disk = True
                         _warn(
-                            f"bootctrl active slot is indeterminate after A/B rollback failure; "
+                            f"bootctrl active slot is indeterminate after A/B rollback failure"
+                            f"{f' ({live_eff_err})' if live_eff_err else ''}; "
                             f"preserving module snapshot at {cur_mod_snapshot} and pending-rollback.json for recovery"
                         )
 

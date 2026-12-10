@@ -30,6 +30,7 @@ import stat
 import struct
 import sys
 import zlib
+from collections.abc import Callable
 from typing import Any
 
 try:
@@ -529,6 +530,99 @@ def mark_devinfo(
         os.close(fd)
 
 
+def _sysfs_root_from_sys_block(sys_block: pathlib.Path) -> pathlib.Path:
+    """Infer sysfs root (e.g. /sys) from sys_block (e.g. /sys/class/block)."""
+    if sys_block.name == "block" and sys_block.parent.name == "class":
+        return sys_block.parent.parent
+    return pathlib.Path("/sys")
+
+
+def _resolve_devinfo_boot_lun_paths(
+    boot_device: str,
+    *,
+    sys_block: pathlib.Path = pathlib.Path("/sys/class/block"),
+    boot_lun_path: pathlib.Path | None = None,
+) -> tuple[pathlib.Path | None, pathlib.Path | None]:
+    """Return (write_path, verify_path) for Pixel UFS bBootLunEn (`pixel/boot_lun_enabled`).
+
+    Mirrors AOSP `hardware/google/pixel/bootctrl/BootControl.cpp`:
+      1. `<sysfs>/devices/platform/<boot_device>/pixel/boot_lun_enabled`
+      2. `<sysfs>/devices/platform/<boot_device>/attributes/boot_lun_enabled`
+    """
+    if boot_lun_path is not None:
+        return boot_lun_path, boot_lun_path
+    dev_name = (boot_device or "").strip()
+    if not dev_name or "/" in dev_name or "\\" in dev_name or dev_name in (".", ".."):
+        return None, None
+    plat_dir = _sysfs_root_from_sys_block(sys_block) / "devices" / "platform" / dev_name
+    pixel_path = plat_dir / "pixel" / "boot_lun_enabled"
+    attr_path = plat_dir / "attributes" / "boot_lun_enabled"
+    if pixel_path.is_file():
+        return pixel_path, pixel_path
+    if attr_path.is_file():
+        return attr_path, attr_path
+    return None, None
+
+
+def _read_boot_lun_value(path: pathlib.Path) -> tuple[int | None, str | None]:
+    """Read an integer UFS bBootLunEn value (e.g. '0x00000001' or '1') from sysfs."""
+    try:
+        raw_bytes = path.read_bytes()
+        if not raw_bytes:
+            return None, f"empty read from {path}"
+        text = raw_bytes.decode("utf-8", errors="replace").strip()
+        if not text:
+            return None, f"empty value in {path}"
+        return int(text, 0), None
+    except (OSError, TypeError, AttributeError, ValueError) as exc:
+        return None, f"failed to read {path}: {exc}"
+
+
+SLOT_SWITCH_UNCONFIRMED_MARKER = "WARNING:"
+
+
+def slot_switch_state_unconfirmed(msg: str | None) -> bool:
+    """Return True when a failed slot switch left on-disk durability or LUN/devinfo consistency unconfirmed."""
+    return bool(msg and SLOT_SWITCH_UNCONFIRMED_MARKER in msg)
+
+
+def _write_boot_lun_value(
+    write_path: pathlib.Path,
+    want_lun: int,
+    *,
+    verify_path: pathlib.Path | None = None,
+) -> tuple[bool, str]:
+    """Write UFS bBootLunEn (1=slot a, 2=slot b) to sysfs and read-back verify."""
+    if want_lun not in (1, 2):
+        return False, f"invalid UFS boot LUN {want_lun!r} (expected 1 or 2)"
+    try:
+        is_lun_file = write_path.is_file()
+    except OSError as exc:
+        return False, f"UFS boot_lun_enabled check failed for {write_path}: {exc}"
+    if not is_lun_file:
+        return False, f"UFS boot_lun_enabled node missing: {write_path}"
+    payload = f"{want_lun}\n".encode("ascii")
+    try:
+        flags = os.O_WRONLY | os.O_TRUNC | getattr(os, "O_BINARY", 0)
+        lfd = os.open(str(write_path), flags)
+        try:
+            written = os.write(lfd, payload)
+            if written != len(payload):
+                return False, f"short write to {write_path} ({written}/{len(payload)})"
+        finally:
+            os.close(lfd)
+    except OSError as exc:
+        return False, f"write to {write_path} failed: {exc}"
+
+    read_target = verify_path if verify_path is not None else write_path
+    got_lun, read_err = _read_boot_lun_value(read_target)
+    if read_err is not None:
+        return False, f"read-back verification of {read_target} failed: {read_err}"
+    if got_lun != want_lun:
+        return False, f"read-back mismatch on {read_target}: expected {want_lun}, got {got_lun}"
+    return True, f"boot_lun={want_lun}"
+
+
 def set_active_slot_devinfo_fd(
     fd: int,
     target_slot: int,
@@ -539,8 +633,26 @@ def set_active_slot_devinfo_fd(
     preserve_target_successful: bool = False,
     dry_run: bool = False,
     label: str = "<devinfo>",
+    boot_lun_write_path: pathlib.Path | None = None,
+    boot_lun_verify_path: pathlib.Path | None = None,
+    require_boot_lun: bool = False,
+    on_before_write: Callable[[], None] | None = None,
+    write_outcome: dict[str, Any] | None = None,
 ) -> tuple[bool, str]:
-    """Switch active A/B slot on an open GS101+ / Tensor G5 devinfo fd without touching bytes >= 128."""
+    """Switch active A/B slot on an open GS101+ / Tensor G5 devinfo fd without touching bytes >= 128.
+
+    On Google Tensor hardware, BL1/BL2/ABL select the boot slot from UFS bBootLunEn
+    (`pixel/boot_lun_enabled`: 1=slot a, 2=slot b) in addition to `devinfo`. When a
+    UFS boot_lun_enabled sysfs node is configured/required, this validates the current
+    Boot LUN against `devinfo` before mutating anything, writes and verifies `devinfo`
+    first, then writes and read-back verifies `boot_lun_enabled`. On LUN failure it
+    inspects the LUN, attempts compensating restoration, and only restores `devinfo`
+    once the original Boot LUN is confirmed intact; otherwise it leaves `devinfo`
+    un-reverted so callers observe the unconfirmed/divergent state and preserve
+    staged modules and recovery journals.
+    """
+    if write_outcome is not None:
+        write_outcome["state"] = "not_written"
     try:
         tgt = normalize_slot(target_slot)
     except ValueError as exc:
@@ -548,8 +660,25 @@ def set_active_slot_devinfo_fd(
     if not isinstance(tries, int) or isinstance(tries, bool) or not (1 <= tries <= 7):
         return False, f"invalid tries={tries!r} (expected integer 1..7)"
 
+    want_lun = tgt + 1  # UFS bBootLunEn: 1 = Boot LUN A (slot 0), 2 = Boot LUN B (slot 1)
+    if require_boot_lun and boot_lun_write_path is None:
+        return False, (
+            f"UFS boot_lun_enabled sysfs node not found for devinfo ({label}) slot switch "
+            "(required on Google Tensor ABL so bootloader switches Boot LUN A/B)"
+        )
+    read_target: pathlib.Path | None = None
+    if boot_lun_write_path is not None:
+        try:
+            is_lun_file = boot_lun_write_path.is_file()
+        except OSError as exc:
+            return False, f"UFS boot_lun_enabled sysfs node check failed for {boot_lun_write_path}: {exc}"
+        if not is_lun_file:
+            return False, f"UFS boot_lun_enabled sysfs node missing: {boot_lun_write_path}"
+        read_target = boot_lun_verify_path if boot_lun_verify_path is not None else boot_lun_write_path
+
     raw = bytearray(_read_exact_at(fd, 0, DEVINFO_SIZE))
-    parsed, detail = parse_devinfo_bytes(bytes(raw))
+    orig_raw = bytes(raw)
+    parsed, detail = parse_devinfo_bytes(orig_raw)
     if parsed is None:
         return False, f"devinfo ({label}) validation failed: {detail}"
 
@@ -578,6 +707,26 @@ def set_active_slot_devinfo_fd(
         if cur_state["unbootable"] and not allow_unconfirmed_current:
             return False, f"devinfo ({label}) target slot {slot_to_name(tgt)} is marked unbootable"
 
+    orig_lun: int | None = None
+    if boot_lun_write_path is not None:
+        assert read_target is not None
+        orig_lun, orig_lun_err = _read_boot_lun_value(read_target)
+        if orig_lun_err is not None:
+            return False, (
+                f"failed to read UFS boot_lun_enabled before devinfo ({label}) slot switch: {orig_lun_err}"
+            )
+        if orig_lun not in (1, 2):
+            return False, (
+                f"invalid UFS boot_lun_enabled value {orig_lun!r} at {read_target} (expected 1 or 2)"
+            )
+        expected_orig_lun = on_disk_active + 1
+        if orig_lun != expected_orig_lun:
+            return False, (
+                f"UFS boot_lun_enabled={orig_lun} (slot {slot_to_name(orig_lun - 1)}) disagrees with "
+                f"devinfo ({label}) active slot {slot_to_name(on_disk_active)} "
+                f"(expected boot_lun={expected_orig_lun}); refusing slot switch"
+            )
+
     tgt_state = parsed["slots"][slot_to_name(tgt)]
     keep_successful = bool(
         preserve_target_successful and tgt_state["successful"] and not tgt_state["unbootable"]
@@ -604,18 +753,116 @@ def set_active_slot_devinfo_fd(
         )
         mode_note = f"tries={tries}"
 
+    lun_suffix = f", boot_lun={want_lun}" if boot_lun_write_path is not None else ""
     if dry_run:
-        return True, f"[dry-run] would set devinfo ({label}) active slot -> {slot_to_name(tgt)} ({mode_note})"
+        return True, f"[dry-run] would set devinfo ({label}) active slot -> {slot_to_name(tgt)} ({mode_note}{lun_suffix})"
 
-    written = _write_all_at(fd, 0, bytes(raw))
-    if written != DEVINFO_SIZE:
-        return False, f"short write to devinfo ({label}): {written}/{DEVINFO_SIZE}"
-    os.fsync(fd)
+    if on_before_write is not None:
+        on_before_write()
+    if write_outcome is not None:
+        write_outcome["state"] = "unconfirmed"
 
-    verify = _read_exact_at(fd, 0, DEVINFO_SIZE)
-    if verify != bytes(raw):
-        return False, f"read-back verification mismatch after devinfo write on {label}"
-    return True, f"set devinfo ({label}) active slot -> {slot_to_name(tgt)} ({mode_note}, verified)"
+    devinfo_err: str | None = None
+    try:
+        written = _write_all_at(fd, 0, bytes(raw))
+        if written != DEVINFO_SIZE:
+            devinfo_err = f"short write to devinfo ({label}): {written}/{DEVINFO_SIZE}"
+        else:
+            os.fsync(fd)
+            verify = _read_exact_at(fd, 0, DEVINFO_SIZE)
+            if verify != bytes(raw):
+                devinfo_err = f"read-back verification mismatch after devinfo write on {label}"
+    except OSError as exc:
+        devinfo_err = f"devinfo write/sync/verify failed on {label}: {exc}"
+
+    if devinfo_err is not None:
+        # The write may have reached disk even if fsync() or read-back failed.
+        # While holding the exclusive lock, confirm the original Boot LUN (if any) is still
+        # selected, then restore and read-back verify orig_raw so devinfo and UFS stay aligned.
+        lun_ok_for_restore = True
+        lun_note = ""
+        if boot_lun_write_path is not None:
+            assert read_target is not None and orig_lun in (1, 2)
+            cur_lun, cur_lun_err = _read_boot_lun_value(read_target)
+            if cur_lun_err is None and cur_lun == orig_lun:
+                lun_note = f"; boot_lun confirmed unchanged at {orig_lun}"
+            else:
+                lun_ok_for_restore = False
+                lun_note = (
+                    f"; WARNING: boot_lun check after devinfo failure was "
+                    f"{cur_lun_err or f'unexpected value {cur_lun!r}'} (skipped devinfo restore)"
+                )
+        if lun_ok_for_restore:
+            restore_note = "devinfo restored"
+            restore_verified = False
+            try:
+                rw = _write_all_at(fd, 0, orig_raw)
+                os.fsync(fd)
+                rv = _read_exact_at(fd, 0, DEVINFO_SIZE)
+                if rw != DEVINFO_SIZE or rv != orig_raw:
+                    restore_note = "WARNING: devinfo rollback verification failed"
+                else:
+                    restore_verified = True
+            except OSError as exc:
+                restore_note = f"WARNING: devinfo rollback write/sync failed: {exc}"
+            if restore_verified and write_outcome is not None:
+                write_outcome["state"] = "restored"
+            return False, f"{devinfo_err}{lun_note}; {restore_note}"
+        return False, f"{devinfo_err}{lun_note}"
+
+    if boot_lun_write_path is not None:
+        assert read_target is not None and orig_lun in (1, 2)
+        lun_ok, lun_msg = _write_boot_lun_value(
+            boot_lun_write_path,
+            want_lun,
+            verify_path=read_target,
+        )
+        if not lun_ok:
+            # Inspect actual UFS Boot LUN state before deciding whether devinfo can be restored.
+            # Never revert devinfo while boot_lun_enabled is unconfirmed or pointing at want_lun.
+            post_lun, post_err = _read_boot_lun_value(read_target)
+            if post_err is None and post_lun == orig_lun:
+                lun_restored = True
+                lun_state_note = f"boot_lun confirmed unchanged at {orig_lun}"
+            else:
+                rb_ok, rb_msg = _write_boot_lun_value(
+                    boot_lun_write_path,
+                    orig_lun,
+                    verify_path=read_target,
+                )
+                if rb_ok:
+                    lun_restored = True
+                    lun_state_note = f"boot_lun restored to {orig_lun}"
+                else:
+                    lun_restored = False
+                    lun_state_note = f"WARNING: boot_lun restore to {orig_lun} failed ({rb_msg})"
+
+            if lun_restored:
+                restore_note = "devinfo restored"
+                restore_verified = False
+                try:
+                    rw = _write_all_at(fd, 0, orig_raw)
+                    os.fsync(fd)
+                    rv = _read_exact_at(fd, 0, DEVINFO_SIZE)
+                    if rw != DEVINFO_SIZE or rv != orig_raw:
+                        restore_note = "WARNING: devinfo rollback verification failed"
+                    else:
+                        restore_verified = True
+                except OSError as exc:
+                    restore_note = f"WARNING: devinfo rollback write/sync failed: {exc}"
+                if restore_verified and write_outcome is not None:
+                    write_outcome["state"] = "restored"
+            else:
+                restore_note = (
+                    f"left devinfo on {slot_to_name(tgt)} because boot_lun state is unconfirmed/divergent"
+                )
+            return False, (
+                f"failed to switch UFS boot LUN -> {want_lun} ({lun_msg}; {lun_state_note}; {restore_note})"
+            )
+
+    if write_outcome is not None:
+        write_outcome["state"] = "committed"
+    return True, f"set devinfo ({label}) active slot -> {slot_to_name(tgt)} ({mode_note}{lun_suffix}, verified)"
 
 
 # ---------------------------------------------------------------------------
@@ -836,8 +1083,12 @@ def set_active_slot_bcb_fd(
     preserve_target_successful: bool = False,
     dry_run: bool = False,
     label: str = "<misc>",
+    on_before_write: Callable[[], None] | None = None,
+    write_outcome: dict[str, Any] | None = None,
 ) -> tuple[bool, str]:
     """Switch active A/B slot in AOSP misc BCB with CRC32 update, fsync, and read-back verification."""
+    if write_outcome is not None:
+        write_outcome["state"] = "not_written"
     try:
         tgt = normalize_slot(target_slot)
     except ValueError as exc:
@@ -901,14 +1152,25 @@ def set_active_slot_bcb_fd(
     if dry_run:
         return True, f"[dry-run] would set misc BCB ({label}) active slot -> {slot_to_name(tgt)} ({mode_note})"
 
-    written = _write_all_at(fd, BCB_OFFSET, bytes(raw))
-    if written != BCB_SIZE:
-        return False, f"short write to misc BCB ({label}): {written}/{BCB_SIZE}"
-    os.fsync(fd)
+    if on_before_write is not None:
+        on_before_write()
+    if write_outcome is not None:
+        write_outcome["state"] = "unconfirmed"
 
-    verify = _read_exact_at(fd, BCB_OFFSET, BCB_SIZE)
-    if verify != bytes(raw):
-        return False, f"read-back verification mismatch after misc BCB write on {label}"
+    try:
+        written = _write_all_at(fd, BCB_OFFSET, bytes(raw))
+        if written != BCB_SIZE:
+            return False, f"short write to misc BCB ({label}): {written}/{BCB_SIZE}"
+        os.fsync(fd)
+
+        verify = _read_exact_at(fd, BCB_OFFSET, BCB_SIZE)
+        if verify != bytes(raw):
+            return False, f"read-back verification mismatch after misc BCB write on {label}"
+    except OSError as exc:
+        return False, f"misc BCB write/sync/verify failed on {label}: {exc}"
+
+    if write_outcome is not None:
+        write_outcome["state"] = "committed"
     return True, f"set misc BCB ({label}) active slot -> {slot_to_name(tgt)} ({mode_note}, crc=0x{new_crc:08x}, verified)"
 
 
@@ -2197,8 +2459,12 @@ def set_active_slot_gpt_ab_fd(
     preserve_target_successful: bool = False,
     dry_run: bool = False,
     label: str = "<disk>",
+    on_before_write: Callable[[], None] | None = None,
+    write_outcome: dict[str, Any] | None = None,
 ) -> tuple[bool, str]:
     """Switch active A/B slot on Qualcomm GPT `boot_a`/`boot_b` attributes (backup then primary)."""
+    if write_outcome is not None:
+        write_outcome["state"] = "not_written"
     try:
         tgt = normalize_slot(target_slot)
     except ValueError as exc:
@@ -2335,6 +2601,11 @@ def set_active_slot_gpt_ab_fd(
     if dry_run:
         return True, f"[dry-run] would set gpt-ab ({label}) active slot -> {slot_to_name(tgt)} ({mode_note}{recovery_note})"
 
+    if on_before_write is not None:
+        on_before_write()
+    if write_outcome is not None:
+        write_outcome["state"] = "unconfirmed"
+
     new_entries_crc = zlib.crc32(new_entries) & 0xFFFFFFFF
     pri_hdr_raw = _build_gpt_header_sector(
         pri_hdr_template,
@@ -2355,24 +2626,30 @@ def set_active_slot_gpt_ab_fd(
 
     # If backup is already valid and byte-identical to desired new_entries, only sync primary!
     backup_already_committed = bak is not None and bytes(bak["entries"]) == bytes(new_entries)
+    backup_durable = bool(backup_already_committed and not primary_needs_repair)
 
     # Whenever Boundary B or Boundary C is detected (backup valid & committed, primary stale/mismatched),
     # FIRST repair, fsync, and read-back verify the primary GPT from the committed backup GPT so BOTH
     # copies are 100% valid & identical on disk BEFORE touching the backup GPT for a new/reverse switch!
     if primary_needs_repair:
         assert bak is not None
-        ok_rep, err_rep = _repair_primary_gpt_from_backup(
-            fd,
-            bak=bak,
-            pri_hdr_template=pri_hdr_template,
-            pri_arr_lba=pri_arr_lba,
-            sector_size=sector_size,
-            total_sectors=total_sectors,
-            label=label,
-            quiet=True,
-        )
+        try:
+            ok_rep, err_rep = _repair_primary_gpt_from_backup(
+                fd,
+                bak=bak,
+                pri_hdr_template=pri_hdr_template,
+                pri_arr_lba=pri_arr_lba,
+                sector_size=sector_size,
+                total_sectors=total_sectors,
+                label=label,
+                quiet=True,
+            )
+        except OSError as exc:
+            ok_rep, err_rep = False, f"primary GPT repair failed on {label}: {exc}"
         if not ok_rep:
             return False, err_rep
+        if backup_already_committed:
+            backup_durable = True
 
     write_ops: list[tuple[int, bytes, str]] = []
     if not backup_already_committed:
@@ -2385,15 +2662,26 @@ def set_active_slot_gpt_ab_fd(
         write_ops.append((sector_size, bytes(pri_hdr_raw), "primary GPT header"))
 
     for offset, payload, what in write_ops:
-        ok_w, err_w = _write_and_verify_gpt_region(fd, offset, payload, what, label, quiet=True)
+        try:
+            ok_w, err_w = _write_and_verify_gpt_region(fd, offset, payload, what, label, quiet=True)
+        except OSError as exc:
+            ok_w, err_w = False, f"{what} write/sync/verify failed on {label}: {exc}"
         if not ok_w:
+            if backup_durable and write_outcome is not None:
+                # Backup GPT (entry array + header) was already fsync'd & read-back verified
+                # for target_slot; Boundary B/C recovery can safely repair primary from backup.
+                write_outcome["state"] = "gpt_backup_committed"
             return False, err_w
+        if what == "backup GPT header":
+            backup_durable = True
 
     post_pri, post_pri_err = _validate_gpt_copy(fd, is_primary=True, sector_size=sector_size, total_sectors=total_sectors)
     post_bak, post_bak_err = _validate_gpt_copy(fd, is_primary=False, sector_size=sector_size, total_sectors=total_sectors)
     if post_pri is None or post_bak is None or post_pri["entries"] != post_bak["entries"]:
         return False, f"post-write GPT verification failed on {label} ({post_pri_err}; {post_bak_err})"
 
+    if write_outcome is not None:
+        write_outcome["state"] = "committed"
     return (
         True,
         f"set gpt-ab ({label}) active slot -> {slot_to_name(tgt)} "
@@ -2444,6 +2732,7 @@ def inspect(
     *,
     boot_device: str = "",
     device_path: pathlib.Path | None = None,
+    boot_lun_path: pathlib.Path | None = None,
     require_blkdev: bool = True,
     sys_block: pathlib.Path = pathlib.Path("/sys/class/block"),
     dev_root: pathlib.Path = pathlib.Path("/dev"),
@@ -2516,7 +2805,53 @@ def inspect(
             }
         _lock_fd(fd, shared=True)
         if backend == "devinfo":
-            return inspect_devinfo_fd(fd, label=str(dev))
+            res = inspect_devinfo_fd(fd, label=str(dev))
+            if res.get("valid") and (boot_device or boot_lun_path is not None):
+                meta = res.setdefault("meta", {})
+                try:
+                    _wpath, vpath = _resolve_devinfo_boot_lun_paths(
+                        boot_device,
+                        sys_block=sys_block,
+                        boot_lun_path=boot_lun_path,
+                    )
+                except OSError as exc:
+                    meta["boot_lun_consistent"] = False
+                    meta["boot_lun_error"] = (
+                        f"UFS boot_lun_enabled discovery failed for {boot_device or '<unset>'}: {exc}"
+                    )
+                    return res
+                if vpath is None:
+                    if require_blkdev or boot_lun_path is not None:
+                        meta["boot_lun_consistent"] = False
+                        meta["boot_lun_error"] = (
+                            f"UFS boot_lun_enabled sysfs node not found for {boot_device or '<unset>'}"
+                        )
+                else:
+                    meta["boot_lun_path"] = str(vpath)
+                    lun_val, lun_err = _read_boot_lun_value(vpath)
+                    if lun_err is not None:
+                        meta["boot_lun_consistent"] = False
+                        meta["boot_lun_error"] = lun_err
+                    elif lun_val not in (1, 2):
+                        meta["boot_lun_enabled"] = lun_val
+                        meta["boot_lun_consistent"] = False
+                        meta["boot_lun_error"] = (
+                            f"invalid UFS boot_lun_enabled value {lun_val!r} at {vpath} (expected 1 or 2)"
+                        )
+                    else:
+                        meta["boot_lun_enabled"] = lun_val
+                        lun_slot = lun_val - 1
+                        meta["boot_lun_slot"] = lun_slot
+                        devinfo_active = res.get("active_slot")
+                        if devinfo_active in (0, 1) and lun_slot != devinfo_active:
+                            meta["boot_lun_consistent"] = False
+                            meta["boot_lun_error"] = (
+                                f"UFS boot_lun_enabled={lun_val} (slot {slot_to_name(lun_slot)}) "
+                                f"disagrees with devinfo active slot {slot_to_name(devinfo_active)}"
+                            )
+                        else:
+                            meta["boot_lun_consistent"] = True
+            return res
         if backend == "bcb":
             return inspect_bcb_fd(fd, label=str(dev))
         sector_size = detect_gpt_sector_size(fd, disk_path=dev if require_blkdev else None)
@@ -2593,11 +2928,16 @@ def set_active_slot(
     allow_unverified_bootloader: bool = False,
     dry_run: bool = False,
     device_path: pathlib.Path | None = None,
+    boot_lun_path: pathlib.Path | None = None,
     require_blkdev: bool = True,
     sys_block: pathlib.Path = pathlib.Path("/sys/class/block"),
     dev_root: pathlib.Path = pathlib.Path("/dev"),
+    on_before_write: Callable[[], None] | None = None,
+    write_outcome: dict[str, Any] | None = None,
 ) -> tuple[bool, str]:
     """Atomically set the active A/B slot with allowlist gate, flock(LOCK_EX), O_DSYNC, fsync, and read-back verify."""
+    if write_outcome is not None:
+        write_outcome["state"] = "not_written"
     cfg = (
         read_config()
         if (backend is None or boot_device is None or allow_bootloaders is None or allow_slot_switch is None)
@@ -2658,6 +2998,14 @@ def set_active_slot(
 
         _lock_fd(fd, shared=dry_run)
         if eff_backend == "devinfo":
+            try:
+                lun_w, lun_v = _resolve_devinfo_boot_lun_paths(
+                    eff_boot_dev,
+                    sys_block=sys_block,
+                    boot_lun_path=boot_lun_path,
+                )
+            except OSError as exc:
+                return False, f"UFS boot_lun_enabled discovery failed for {eff_boot_dev or '<unset>'}: {exc}"
             return set_active_slot_devinfo_fd(
                 fd,
                 tgt,
@@ -2667,6 +3015,11 @@ def set_active_slot(
                 preserve_target_successful=preserve_target_successful,
                 dry_run=dry_run,
                 label=str(dev),
+                boot_lun_write_path=lun_w,
+                boot_lun_verify_path=lun_v,
+                require_boot_lun=bool(require_blkdev or boot_lun_path is not None),
+                on_before_write=on_before_write,
+                write_outcome=write_outcome,
             )
         if eff_backend == "bcb":
             return set_active_slot_bcb_fd(
@@ -2678,6 +3031,8 @@ def set_active_slot(
                 preserve_target_successful=preserve_target_successful,
                 dry_run=dry_run,
                 label=str(dev),
+                on_before_write=on_before_write,
+                write_outcome=write_outcome,
             )
         sector_size = detect_gpt_sector_size(fd, disk_path=dev if require_blkdev else None)
         if sector_size is None:
@@ -2692,6 +3047,8 @@ def set_active_slot(
             preserve_target_successful=preserve_target_successful,
             dry_run=dry_run,
             label=str(dev),
+            on_before_write=on_before_write,
+            write_outcome=write_outcome,
         )
     finally:
         _unlock_fd(fd)

@@ -2,9 +2,9 @@
   "schema_version": 1,
   "device": "raven",
   "verified_on_real_hardware": true,
-  "verified_date": "2026-12-03",
+  "verified_date": "2026-12-10",
   "verified_by": "dbech",
-  "hardware_units": "2x Google Pixel 6 Pro (raven, Units 1 & 2)",
+  "hardware_units": "3x Google Pixel 6 Pro (raven, Units 1, 2 & 3)",
   "kernel_backend": "grapheneos-6.1",
   "kernel_commit": "0f4cb276261d7a272c2e96b5c3b2cd98241ea76d",
   "is_ab_device": true,
@@ -29,9 +29,9 @@
     "usb_recovery_console": true,
     "docker_verified": true,
     "ab_bootctrl_verified": true,
-    "same_slot_ota_verified": false,
-    "webusb_install_verified": false,
-    "cross_slot_ota_verified": false
+    "same_slot_ota_verified": true,
+    "webusb_install_verified": true,
+    "cross_slot_ota_verified": true
   },
-  "notes": "Pre-gate shipped profile verified live on Pixel 6 Pro Units 1 & 2 with GrapheneOS 2026111800 / CP3A.261005.002.A1: 14.7s cold boot (10.7s wired), 0.22W OLED-off idle, 936 Mbps USB-C GigE, Wi-Fi 6, Docker CE, devinfo A/B slot-success marking on both slots, Frigate NVR, and 22/22 hw-status subsystems. Stage 7 same-slot/cross-slot OTA rollback and physical Chromium WebUSB install remain false until recorded from a live verification run."
+  "notes": "Verified live on Pixel 6 Pro Units 1, 2 & 3 with GrapheneOS 2026111800 / CP3A.261005.002.A1 (slider-17.0-15681480). Units 1 & 2: 14.7s cold boot (10.7s wired), 0.22W OLED-off idle, 936 Mbps USB-C GigE, Wi-Fi 6, Docker CE, devinfo slot-success marking, and 22/22 hw-status subsystems (with external USB-C Ethernet). Unit 3 (2026-12-10, PC USB without external USB-C Ethernet NIC): same-slot OTA apply/rollback (v0.4.0 <-> v0.5.0), inactive-ab cross-slot OTA apply/rollback (_b <-> _a) via devinfo + UFS pixel/boot_lun_enabled, live Chromium WebUSB browser install (v0.5.0 to slot _b with seeded Wi-Fi/SSH key, auto-expanded rootfs, mark-boot-ok successful=1, and 0 failed units), Docker CE 29.10.1, Frigate NVR, Kismet RF observer, and 21/22 hw-status subsystems (all 21 onboard subsystems OK; external USB-C ethernet unplugged)."
 }

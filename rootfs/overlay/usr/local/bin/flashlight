@@ -274,9 +274,12 @@ class LWISFlash:
 
 def _read_sysfs_text(path: pathlib.Path) -> str | None:
     try:
-        val = path.read_bytes().decode("utf-8", errors="replace").strip()
+        raw_bytes = path.read_bytes()
+        if not raw_bytes:
+            return None
+        val = raw_bytes.decode("utf-8", errors="replace").strip()
         return val if val else None
-    except (OSError, TypeError):
+    except (OSError, TypeError, AttributeError):
         return None
 
 

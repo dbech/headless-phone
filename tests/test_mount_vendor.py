@@ -1205,6 +1205,132 @@ class TestHeadlessMountVendorLifecycle(unittest.TestCase):
             self.assertEqual(hmv.main(["--wait-seconds", "0"]), 0)
         self.assertEqual(order, ["mount", "modprobe:bcmdhd4390", "reprobe"])
 
+    def test_reprobe_deferred_stmvl53l1_verifies_driver_link_and_retries_delayed_bind(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            sysfs = pathlib.Path(td) / "sys"
+            i2c_devs = sysfs / "bus" / "i2c" / "devices"
+            i2c_devs.mkdir(parents=True)
+            drv_dir = sysfs / "bus" / "i2c" / "drivers" / "stmvl53l1"
+            drv_dir.mkdir(parents=True)
+            bind_path = drv_dir / "bind"
+            bind_path.write_text("", encoding="utf-8")
+
+            # Unbound stmvl53l1 device (1-0029) -> must be rebound.
+            dev_unbound = i2c_devs / "1-0029"
+            dev_unbound.mkdir()
+            (dev_unbound / "name").write_text("stmvl53l1\n", encoding="utf-8")
+
+            # Already-bound stmvl53l1 device (2-0029) -> must be skipped.
+            dev_bound = i2c_devs / "2-0029"
+            dev_bound.mkdir()
+            (dev_bound / "name").write_text("stmvl53l1\n", encoding="utf-8")
+            (dev_bound / "driver").symlink_to(drv_dir)
+
+            # Unrelated unbound I2C device -> must be ignored.
+            dev_other = i2c_devs / "7-0075"
+            dev_other.mkdir()
+            (dev_other / "name").write_text("slg51000\n", encoding="utf-8")
+
+            # 1. A bind write that does NOT create dev/driver must NOT falsely report success.
+            self.assertEqual(
+                hmv.reprobe_deferred_stmvl53l1(sysfs_root=sysfs, wait_seconds=0.0, poll_interval=0.01),
+                [],
+            )
+
+            # 1b. A bind write that leaves a dangling symlink, wrong-driver symlink, or regular file
+            #     at dev/driver must NOT be treated as a successful stmvl53l1 rebind!
+            other_drv = sysfs / "bus" / "i2c" / "drivers" / "other_driver"
+            other_drv.mkdir(parents=True)
+            orig_open = pathlib.Path.open
+            for mode in ("dangling", "wrong_drv", "regular_file"):
+                drv_entry = dev_unbound / "driver"
+                if drv_entry.is_symlink() or drv_entry.exists():
+                    drv_entry.unlink()
+
+                class _BadBindWriter:
+                    def __enter__(self):
+                        return self
+
+                    def __exit__(self, *_exc):
+                        return False
+
+                    def write(self, data: str) -> int:
+                        target = i2c_devs / data.strip() / "driver"
+                        if not target.is_symlink() and not target.exists():
+                            if mode == "dangling":
+                                target.symlink_to(sysfs / "bus" / "i2c" / "drivers" / "nonexistent")
+                            elif mode == "wrong_drv":
+                                target.symlink_to(other_drv)
+                            else:
+                                target.write_text("not a symlink", encoding="utf-8")
+                        return len(data)
+
+                def _bad_open(self_path: pathlib.Path, *args, **kwargs):
+                    if self_path == bind_path:
+                        return _BadBindWriter()
+                    return orig_open(self_path, *args, **kwargs)
+
+                with mock.patch.object(pathlib.Path, "open", _bad_open):
+                    self.assertEqual(
+                        hmv.reprobe_deferred_stmvl53l1(sysfs_root=sysfs, wait_seconds=0.0, poll_interval=0.01),
+                        [],
+                        f"expected negative result for mode={mode}",
+                    )
+                if drv_entry.is_symlink() or drv_entry.exists():
+                    drv_entry.unlink()
+
+            # 2. Delayed-bind test: attempts 1 & 2 fail with ENXIO (regulator not yet ready),
+            #    attempt 3 binds and creates the driver symlink -> succeeds within deadline!
+            attempts = {"count": 0, "written": []}
+
+            class _FakeBindWriter:
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *_exc):
+                    return False
+
+                def write(self, data: str) -> int:
+                    dev_id = data.strip()
+                    attempts["count"] += 1
+                    attempts["written"].append(dev_id)
+                    if attempts["count"] < 3:
+                        raise OSError(errno.ENXIO, "vio regulator not ready")
+                    (i2c_devs / dev_id / "driver").symlink_to(drv_dir)
+                    return len(data)
+
+            def _patched_open(self_path: pathlib.Path, *args, **kwargs):
+                if self_path == bind_path:
+                    return _FakeBindWriter()
+                return orig_open(self_path, *args, **kwargs)
+
+            with mock.patch.object(pathlib.Path, "open", _patched_open):
+                rebound = hmv.reprobe_deferred_stmvl53l1(sysfs_root=sysfs, wait_seconds=0.5, poll_interval=0.01)
+            self.assertEqual(rebound, ["1-0029"])
+            self.assertEqual(attempts["written"], ["1-0029", "1-0029", "1-0029"])
+            self.assertTrue((dev_unbound / "driver").is_symlink())
+
+            # 3. Calling again once 1-0029 is bound must be an immediate no-op.
+            self.assertEqual(
+                hmv.reprobe_deferred_stmvl53l1(sysfs_root=sysfs, wait_seconds=0.5, poll_interval=0.01),
+                [],
+            )
+
+            # 4. Persistent ENXIO on an unbound device must be non-fatal and return [].
+            (dev_unbound / "driver").unlink()
+            with mock.patch.object(pathlib.Path, "open", side_effect=OSError(errno.ENXIO, "no ack")):
+                self.assertEqual(
+                    hmv.reprobe_deferred_stmvl53l1(sysfs_root=sysfs, wait_seconds=0.0, poll_interval=0.01),
+                    [],
+                )
+
+            # 5. Missing bind file silently no-ops.
+            bind_path.unlink()
+            self.assertEqual(
+                hmv.reprobe_deferred_stmvl53l1(sysfs_root=sysfs, wait_seconds=0.0, poll_interval=0.01),
+                [],
+            )
+
     def test_usb_role_service_orders_after_mount_vendor(self) -> None:
         unit_path = REPO_ROOT / "rootfs" / "overlay" / "etc" / "systemd" / "system" / "usb-role.service"
         raw = unit_path.read_bytes()

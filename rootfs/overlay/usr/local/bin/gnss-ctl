@@ -1146,10 +1146,12 @@ def find_mpss_remoteproc(sysfs_root: pathlib.Path = DEFAULT_SYSFS_ROOT) -> pathl
         compat_path = rp / "device" / "of_node" / "compatible"
         try:
             if compat_path.is_file():
-                compat_raw = compat_path.read_bytes().decode("ascii", errors="ignore").lower()
-                if "mpss" in compat_raw or "modem" in compat_raw:
-                    return rp
-        except OSError:
+                raw_compat = compat_path.read_bytes()
+                if raw_compat:
+                    compat_raw = raw_compat.decode("ascii", errors="ignore").lower()
+                    if "mpss" in compat_raw or "modem" in compat_raw:
+                        return rp
+        except (OSError, TypeError, AttributeError):
             pass
         label = (_read_text(rp / "device" / "of_node" / "label") or "").lower()
         if "mpss" in label or "modem" in label:

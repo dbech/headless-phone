@@ -44,7 +44,6 @@ const CORE_HARDWARE_CHECKS = [
 // Only these specific unrecorded historical checks may remain `false` until confirmed live;
 // never add new devices here (all newly promoted devices must pass every applicable Stage 7 check).
 const PRE_GATE_GRANDFATHERED_CHECKS = {
-  raven: new Set(["same_slot_ota_verified", "webusb_install_verified", "cross_slot_ota_verified"]),
   rango: new Set(["same_slot_ota_verified", "webusb_install_verified"]),
   pdx223: new Set(["same_slot_ota_verified", "webusb_install_verified"]),
 };

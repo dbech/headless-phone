@@ -8,6 +8,7 @@ import importlib.util
 import pathlib
 import tempfile
 import unittest
+from unittest import mock
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 HW_STATUS_PATH = REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / "bin" / "hw-status"
@@ -235,6 +236,35 @@ class TestHwStatusPortable(unittest.TestCase):
             (mmc_base / "mmc3" / "mmc3:aaaa" / "type").write_text("SD\n", encoding="utf-8")
             rep_sd_card = hw_status.collect_hardware_status(root)
             self.assertEqual(rep_sd_card["subsystems"]["microsd"]["detail"], "mmc3 (card present)")
+
+    def test_remoteproc_compatible_read_bytes_none_falls_back_cleanly(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td) / "qcom_none_compat"
+            (root / "etc" / "headless-phone").mkdir(parents=True)
+            (root / "etc" / "headless-phone" / "device.conf").write_text(
+                "DEVICE_CODENAME=pdx223\nDEVICE_SOC=sm8450\n",
+                encoding="utf-8",
+            )
+            rp0 = root / "sys" / "class" / "remoteproc" / "remoteproc0"
+            (rp0 / "device" / "of_node").mkdir(parents=True)
+            (rp0 / "name").write_text("4080000.remoteproc\n", encoding="utf-8")
+            (rp0 / "state").write_text("offline\n", encoding="utf-8")
+            (rp0 / "firmware").write_text("qcom/sm8450/sony/pdx223/modem.mbn\n", encoding="utf-8")
+            compat_file = rp0 / "device" / "of_node" / "compatible"
+            compat_file.write_bytes(b"qcom,sm8450-mpss-pas\x00")
+
+            orig_read_bytes = pathlib.Path.read_bytes
+
+            def _none_for_compat(self_path: pathlib.Path) -> bytes:
+                if self_path == compat_file:
+                    return None  # type: ignore[return-value]
+                return orig_read_bytes(self_path)
+
+            with mock.patch.object(pathlib.Path, "read_bytes", _none_for_compat):
+                rep = hw_status.collect_hardware_status(root)
+            self.assertIn("remoteproc_dsp", rep["subsystems"])
+            self.assertIn("gnss", rep["subsystems"])
+            self.assertIn("Qualcomm MPSS QMI LOC", rep["subsystems"]["gnss"]["detail"])
 
 
 if __name__ == "__main__":

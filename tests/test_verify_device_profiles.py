@@ -338,6 +338,25 @@ class TestVerifyDeviceProfiles(unittest.TestCase):
             self.assertTrue(any("bootctrl_allow_slot_switch" in e for e in errors), errors)
             self.assertTrue(any("cross_slot_ota_verified" in e for e in errors), errors)
 
+    def test_raven_is_not_grandfathered_and_requires_all_stage7_checks(self) -> None:
+        self.assertNotIn("raven", vdp.PRE_GATE_GRANDFATHERED_CHECKS)
+        base_versions = vdp.parse_env_file(
+            (REPO_ROOT / "kernel" / "VERSIONS.env").read_text("utf-8"),
+            strict=False,
+            source_label="kernel/VERSIONS.env",
+        )
+        raven_env = (REPO_ROOT / "devices" / "raven" / "device.env").read_text("utf-8").splitlines()
+        raven_rec = json.loads((REPO_ROOT / "devices" / "raven" / "hardware-verification.json").read_text("utf-8"))
+        for check in ("same_slot_ota_verified", "webusb_install_verified", "cross_slot_ota_verified"):
+            bad_rec = dict(raven_rec)
+            bad_checks = dict(raven_rec["required_checks"])
+            bad_checks[check] = False
+            bad_rec["required_checks"] = bad_checks
+            with tempfile.TemporaryDirectory() as td:
+                dev_dir = _write_synthetic_device(pathlib.Path(td), "raven", raven_env, record=bad_rec)
+                errors = vdp.validate_device_profile_dir(dev_dir, base_versions, crosscheck_bash=False)
+                self.assertTrue(any(check in e for e in errors), f"expected {check} error, got: {errors}")
+
     def test_verified_none_bootctrl_ab_device_like_pdx223(self) -> None:
         base_versions = {"MAINLINE_KERNEL_COMMIT": "v7.3.8"}
         with tempfile.TemporaryDirectory() as td:

@@ -38,11 +38,15 @@ def _num_sort_key(path: pathlib.Path) -> tuple[int, str]:
 def _read_text(path: pathlib.Path) -> str | None:
     # Read raw bytes rather than read_text(): on Python 3.13, sysfs attributes
     # that return -ENODATA mid-read (observed on qcom-battmgr-bat/capacity
-    # before ADSP finishes initializing) can surface as TypeError inside codecs.
+    # before ADSP finishes initializing, and Pixel battery/present early in boot)
+    # can surface as TypeError inside codecs or return None from read_bytes().
     try:
-        val = path.read_bytes().decode("utf-8", errors="replace").strip()
+        raw_bytes = path.read_bytes()
+        if not raw_bytes:
+            return None
+        val = raw_bytes.decode("utf-8", errors="replace").strip()
         return val if val else None
-    except (OSError, TypeError):
+    except (OSError, TypeError, AttributeError):
         return None
 
 
@@ -737,8 +741,10 @@ def _collect_generic_status(root: pathlib.Path, dev_info: dict[str, str]) -> dic
                 cpath = rp / "device" / "of_node" / "compatible"
                 try:
                     if cpath.is_file():
-                        rcompat = cpath.read_bytes().decode("ascii", errors="ignore").lower()
-                except OSError:
+                        raw_compat = cpath.read_bytes()
+                        if raw_compat:
+                            rcompat = raw_compat.decode("ascii", errors="ignore").lower()
+                except (OSError, TypeError, AttributeError):
                     pass
                 if any(
                     tok in field

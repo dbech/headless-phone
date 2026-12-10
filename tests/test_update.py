@@ -1376,6 +1376,1046 @@ class TestHeadlessBootCtrl(unittest.TestCase):
             self.assertFalse(st2["slots"]["b"]["active"])
             self.assertTrue(st2["slots"]["b"]["successful"])
 
+    def test_devinfo_ufs_boot_lun_switch_verify_dry_run_and_rollback_on_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            devinfo_p = base / "devinfo.img"
+            devinfo_p.write_bytes(
+                make_devinfo_bytes(
+                    slot0=(3, bootctrl.DEVINFO_FLAG_SUCCESSFUL),
+                    slot1=(2, bootctrl.DEVINFO_FLAG_ACTIVE | bootctrl.DEVINFO_FLAG_SUCCESSFUL),
+                )
+            )
+
+            sysfs = base / "sys"
+            sys_block = sysfs / "class" / "block"
+            sys_block.mkdir(parents=True)
+            pixel_dir = sysfs / "devices" / "platform" / "14700000.ufs" / "pixel"
+            pixel_dir.mkdir(parents=True)
+            lun_p = pixel_dir / "boot_lun_enabled"
+            lun_p.write_text("0x00000002\n", encoding="utf-8")
+
+            # 1. inspect() reads boot_lun_enabled into meta when boot_device + sysfs exist.
+            st0 = bootctrl.inspect(
+                "devinfo",
+                boot_device="14700000.ufs",
+                device_path=devinfo_p,
+                require_blkdev=False,
+                sys_block=sys_block,
+            )
+            self.assertTrue(st0["valid"])
+            self.assertEqual(st0["meta"].get("boot_lun_enabled"), 2)
+
+            # 2. dry_run checks boot_lun_enabled without mutating devinfo or boot_lun_enabled.
+            orig_devinfo = devinfo_p.read_bytes()
+            ok_dry, msg_dry = bootctrl.set_active_slot(
+                "a",
+                tries=3,
+                backend="devinfo",
+                boot_device="14700000.ufs",
+                allow_bootloaders="slider-17.0-15681480",
+                bootloader="slider-17.0-15681480",
+                current_slot="b",
+                dry_run=True,
+                device_path=devinfo_p,
+                require_blkdev=False,
+                sys_block=sys_block,
+            )
+            self.assertTrue(ok_dry, msg_dry)
+            self.assertIn("boot_lun=1", msg_dry)
+            self.assertEqual(devinfo_p.read_bytes(), orig_devinfo)
+            self.assertEqual(lun_p.read_text(encoding="utf-8"), "0x00000002\n")
+
+            # 3. Live switch b -> a writes devinfo AND switches boot_lun_enabled -> 1 (verified).
+            ok_a, msg_a = bootctrl.set_active_slot(
+                "a",
+                tries=3,
+                backend="devinfo",
+                boot_device="14700000.ufs",
+                allow_bootloaders="slider-17.0-15681480",
+                bootloader="slider-17.0-15681480",
+                current_slot="b",
+                device_path=devinfo_p,
+                require_blkdev=False,
+                sys_block=sys_block,
+            )
+            self.assertTrue(ok_a, msg_a)
+            self.assertIn("boot_lun=1", msg_a)
+            self.assertEqual(int(lun_p.read_text(encoding="utf-8").strip(), 0), 1)
+            st1 = bootctrl.inspect(
+                "devinfo",
+                boot_device="14700000.ufs",
+                device_path=devinfo_p,
+                require_blkdev=False,
+                sys_block=sys_block,
+            )
+            self.assertEqual(st1["active_slot"], 0)
+            self.assertEqual(st1["meta"].get("boot_lun_enabled"), 1)
+
+            # 4. Rollback a -> b (preserving successful=1) switches boot_lun_enabled back -> 2.
+            ok_b, msg_b = bootctrl.set_active_slot(
+                "b",
+                tries=3,
+                backend="devinfo",
+                boot_device="14700000.ufs",
+                allow_bootloaders="slider-17.0-15681480",
+                bootloader="slider-17.0-15681480",
+                current_slot="a",
+                allow_unconfirmed_current=True,
+                preserve_target_successful=True,
+                device_path=devinfo_p,
+                require_blkdev=False,
+                sys_block=sys_block,
+            )
+            self.assertTrue(ok_b, msg_b)
+            self.assertIn("boot_lun=2", msg_b)
+            self.assertEqual(int(lun_p.read_text(encoding="utf-8").strip(), 0), 2)
+
+            # 5. Real write-then-read-back failure where compensating restore SUCCEEDS ->
+            #    both boot_lun_enabled AND devinfo are confirmed restored to original slot b (LUN 2).
+            before_fail = devinfo_p.read_bytes()
+            real_read_lun = bootctrl._read_boot_lun_value
+            read_seq_recover = {"calls": 0}
+
+            def flaky_read_then_recover(path: pathlib.Path):
+                read_seq_recover["calls"] += 1
+                # Call 1: pre-switch read (must succeed -> 2)
+                # Call 2: post-write verify read after real write changed file to 1 (inject failure!)
+                # Call 3+: post-failure inspect & compensating restore verify (real reads -> 1, then 2)
+                if read_seq_recover["calls"] == 2:
+                    return None, "simulated transient EIO on read-back"
+                return real_read_lun(path)
+
+            with mock.patch.object(bootctrl, "_read_boot_lun_value", side_effect=flaky_read_then_recover):
+                ok_fail, msg_fail = bootctrl.set_active_slot(
+                    "a",
+                    tries=3,
+                    backend="devinfo",
+                    boot_device="14700000.ufs",
+                    allow_bootloaders="slider-17.0-15681480",
+                    bootloader="slider-17.0-15681480",
+                    current_slot="b",
+                    device_path=devinfo_p,
+                    require_blkdev=False,
+                    sys_block=sys_block,
+                )
+            self.assertFalse(ok_fail)
+            self.assertIn("boot_lun restored to 2", msg_fail)
+            self.assertIn("devinfo restored", msg_fail)
+            self.assertEqual(devinfo_p.read_bytes(), before_fail)
+            self.assertEqual(int(lun_p.read_text(encoding="utf-8").strip(), 0), 2)
+
+            # 6. Real write changes LUN 2 -> 1, then read-back AND compensating LUN restore FAIL ->
+            #    devinfo MUST NOT be reverted to slot b (no silent divergence from LUN 1).
+            read_seq_stuck = {"calls": 0}
+
+            def fail_after_first_read(path: pathlib.Path):
+                read_seq_stuck["calls"] += 1
+                if read_seq_stuck["calls"] == 1:
+                    return real_read_lun(path)
+                return None, "simulated persistent EIO on boot_lun_enabled read"
+
+            with mock.patch.object(bootctrl, "_read_boot_lun_value", side_effect=fail_after_first_read):
+                ok_stuck, msg_stuck = bootctrl.set_active_slot(
+                    "a",
+                    tries=3,
+                    backend="devinfo",
+                    boot_device="14700000.ufs",
+                    allow_bootloaders="slider-17.0-15681480",
+                    bootloader="slider-17.0-15681480",
+                    current_slot="b",
+                    device_path=devinfo_p,
+                    require_blkdev=False,
+                    sys_block=sys_block,
+                )
+            self.assertFalse(ok_stuck)
+            self.assertIn("boot_lun restore to 2 failed", msg_stuck)
+            self.assertIn("left devinfo on a", msg_stuck)
+            self.assertEqual(
+                bootctrl.inspect("devinfo", device_path=devinfo_p, require_blkdev=False)["active_slot"],
+                0,
+            )
+            # Restore fixture cleanly to slot b / LUN 2 for preflight validation tests.
+            devinfo_p.write_bytes(before_fail)
+            lun_p.write_text("0x00000002\n", encoding="utf-8")
+
+            # 7. Preflight (dry_run AND live) + inspect() reject invalid, unreadable, mismatched, or missing LUN.
+            for bad_val, expect_sub in (
+                ("0\n", "expected 1 or 2"),
+                ("3\n", "expected 1 or 2"),
+                ("not-an-int\n", "failed to read"),
+                ("0x00000001\n", "disagrees with devinfo"),
+            ):
+                lun_p.write_text(bad_val, encoding="utf-8")
+                st_bad = bootctrl.inspect(
+                    "devinfo",
+                    boot_device="14700000.ufs",
+                    device_path=devinfo_p,
+                    require_blkdev=False,
+                    sys_block=sys_block,
+                )
+                self.assertTrue(st_bad["valid"])
+                self.assertIs(st_bad["meta"].get("boot_lun_consistent"), False)
+                self.assertIn(expect_sub, st_bad["meta"].get("boot_lun_error", ""))
+                for is_dry in (True, False):
+                    ok_bad, msg_bad = bootctrl.set_active_slot(
+                        "a",
+                        tries=3,
+                        backend="devinfo",
+                        boot_device="14700000.ufs",
+                        allow_bootloaders="slider-17.0-15681480",
+                        bootloader="slider-17.0-15681480",
+                        current_slot="b",
+                        dry_run=is_dry,
+                        device_path=devinfo_p,
+                        require_blkdev=False,
+                        sys_block=sys_block,
+                    )
+                    self.assertFalse(ok_bad, f"expected failure for {bad_val!r} dry_run={is_dry}: {msg_bad}")
+                    self.assertIn(expect_sub, msg_bad)
+                    self.assertEqual(devinfo_p.read_bytes(), before_fail)
+
+            lun_p.write_text("0x00000002\n", encoding="utf-8")
+            # Missing boot_lun_enabled when required (explicit boot_lun_path) fails closed in inspect & set_active_slot.
+            missing_lun = base / "nonexistent" / "boot_lun_enabled"
+            st_miss = bootctrl.inspect(
+                "devinfo",
+                boot_device="14700000.ufs",
+                device_path=devinfo_p,
+                boot_lun_path=missing_lun,
+                require_blkdev=False,
+                sys_block=sys_block,
+            )
+            self.assertIs(st_miss["meta"].get("boot_lun_consistent"), False)
+            self.assertTrue(st_miss["meta"].get("boot_lun_error"))
+            ok_miss, msg_miss = bootctrl.set_active_slot(
+                "a",
+                tries=3,
+                backend="devinfo",
+                boot_device="14700000.ufs",
+                allow_bootloaders="slider-17.0-15681480",
+                bootloader="slider-17.0-15681480",
+                current_slot="b",
+                device_path=devinfo_p,
+                boot_lun_path=missing_lun,
+                require_blkdev=False,
+                sys_block=sys_block,
+            )
+            self.assertFalse(ok_miss)
+            self.assertIn("boot_lun_enabled", msg_miss)
+            self.assertEqual(devinfo_p.read_bytes(), before_fail)
+
+            # 8. Post-write devinfo failure (os.fsync OSError or read-back mismatch after write hits disk):
+            #    must confirm original LUN and restore orig_raw while holding the lock!
+            real_fsync = os.fsync
+            fsync_calls = {"n": 0}
+
+            def fail_first_fsync(fd_arg: int) -> None:
+                fsync_calls["n"] += 1
+                if fsync_calls["n"] == 1:
+                    raise OSError(errno.EIO, "simulated fsync EIO after devinfo write")
+                real_fsync(fd_arg)
+
+            with mock.patch.object(os, "fsync", side_effect=fail_first_fsync):
+                ok_fs, msg_fs = bootctrl.set_active_slot(
+                    "a",
+                    tries=3,
+                    backend="devinfo",
+                    boot_device="14700000.ufs",
+                    allow_bootloaders="slider-17.0-15681480",
+                    bootloader="slider-17.0-15681480",
+                    current_slot="b",
+                    device_path=devinfo_p,
+                    require_blkdev=False,
+                    sys_block=sys_block,
+                )
+            self.assertFalse(ok_fs)
+            self.assertIn("boot_lun confirmed unchanged at 2", msg_fs)
+            self.assertIn("devinfo restored", msg_fs)
+            self.assertEqual(devinfo_p.read_bytes(), before_fail)
+            self.assertEqual(int(lun_p.read_text(encoding="utf-8").strip(), 0), 2)
+
+            # Same for read-back mismatch after devinfo write hits disk: restores orig_raw cleanly!
+            real_read_at = bootctrl._read_exact_at
+            rb_calls = {"n": 0}
+
+            def corrupt_first_verify_read(fd_arg: int, offset: int, size: int) -> bytes:
+                rb_calls["n"] += 1
+                # Call 1: initial devinfo read; Call 2: post-write verify read (inject mismatch); Call 3: restore verify
+                if rb_calls["n"] == 2:
+                    return b"\x00" * size
+                return real_read_at(fd_arg, offset, size)
+
+            with mock.patch.object(bootctrl, "_read_exact_at", side_effect=corrupt_first_verify_read):
+                ok_rbm, msg_rbm = bootctrl.set_active_slot(
+                    "a",
+                    tries=3,
+                    backend="devinfo",
+                    boot_device="14700000.ufs",
+                    allow_bootloaders="slider-17.0-15681480",
+                    bootloader="slider-17.0-15681480",
+                    current_slot="b",
+                    device_path=devinfo_p,
+                    require_blkdev=False,
+                    sys_block=sys_block,
+                )
+            self.assertFalse(ok_rbm)
+            self.assertIn("read-back verification mismatch", msg_rbm)
+            self.assertIn("devinfo restored", msg_rbm)
+            self.assertEqual(devinfo_p.read_bytes(), before_fail)
+
+            # 9. LUN discovery OSError (e.g. Path.is_file() raising PermissionError on Python 3.13)
+            #    must NOT escape inspect(): returns valid devinfo with boot_lun_consistent=False.
+            orig_is_file = pathlib.Path.is_file
+
+            def fail_lun_discovery(self_path: pathlib.Path) -> bool:
+                if self_path.name == "boot_lun_enabled":
+                    raise PermissionError("simulated sysfs stat EACCES during LUN discovery")
+                return orig_is_file(self_path)
+
+            with mock.patch.object(pathlib.Path, "is_file", fail_lun_discovery):
+                st_disc = bootctrl.inspect(
+                    "devinfo",
+                    boot_device="14700000.ufs",
+                    device_path=devinfo_p,
+                    require_blkdev=False,
+                    sys_block=sys_block,
+                )
+                ok_disc, msg_disc = bootctrl.set_active_slot(
+                    "a",
+                    tries=3,
+                    backend="devinfo",
+                    boot_device="14700000.ufs",
+                    allow_bootloaders="slider-17.0-15681480",
+                    bootloader="slider-17.0-15681480",
+                    current_slot="b",
+                    dry_run=True,
+                    device_path=devinfo_p,
+                    require_blkdev=False,
+                    sys_block=sys_block,
+                )
+            self.assertTrue(st_disc["valid"])
+            self.assertEqual(st_disc["active_slot"], 1)
+            self.assertIs(st_disc["meta"].get("boot_lun_consistent"), False)
+            self.assertIn("discovery failed", st_disc["meta"].get("boot_lun_error", ""))
+            self.assertFalse(ok_disc)
+            self.assertIn("discovery failed", msg_disc)
+
+    def test_os_upgrade_ufs_boot_lun_preflight_same_slot_independence_and_ambiguous_recovery(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            boot_same = make_boot_bundle_tar(base / "same", kver="6.1.99-headless-v1", kernel_tag=b"LUN_SAME_KVER")
+            boot_new = make_boot_bundle_tar(base / "new", kver="6.1.100-headless-v2", kernel_tag=b"LUN_NEW_KVER")
+
+            # 1. With inconsistent UFS boot_lun_enabled (LUN 2 while devinfo active is slot a / LUN 1):
+            #    - inactive-ab (dry-run and live) fails closed
+            #    - auto falls back to same-slot
+            #    - explicit same-slot succeeds independently of UFS LUN state
+            h_preflight = FakeDeviceHarness(base / "preflight", inactive_kind="headless-phone", vbmeta_inactive_flags=0x2)
+            lun_pre = h_preflight.sysfs / "devices" / "platform" / "14700000.ufs" / "pixel" / "boot_lun_enabled"
+            lun_pre.parent.mkdir(parents=True)
+            lun_pre.write_text("0x00000002\n", encoding="utf-8")
+
+            err_inact = io.StringIO()
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err_inact):
+                rc_inact = hupd.main(
+                    ["apply", "--boot-bundle", str(boot_new), "--kernel-only", "--slot-policy", "inactive-ab", "--dry-run"],
+                    ctx=h_preflight.ctx,
+                )
+            self.assertEqual(rc_inact, 1)
+            self.assertIn("boot LUN", err_inact.getvalue())
+
+            # status reports the mismatch and auto falls back to same-slot.
+            st_out = io.StringIO()
+            with contextlib.redirect_stdout(st_out), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(hupd.main(["status", "--json"], ctx=h_preflight.ctx), 0)
+            st_rep = json.loads(st_out.getvalue())
+            self.assertIs(st_rep["bootctrl"]["meta"].get("boot_lun_consistent"), False)
+            self.assertEqual(st_rep["auto_slot_policy_preview"]["selected_policy"], "same-slot")
+
+            # same-slot apply succeeds even when boot_lun_enabled is unreadable/corrupt!
+            lun_pre.write_text("corrupt\n", encoding="utf-8")
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                rc_same = hupd.main(
+                    ["apply", "--boot-bundle", str(boot_new), "--kernel-only", "--slot-policy", "same-slot"],
+                    ctx=h_preflight.ctx,
+                )
+            self.assertEqual(rc_same, 0)
+
+            # 2. Live inactive-ab apply: LUN write changes 1 -> 2, then read-back & restore fail ->
+            #    os-upgrade MUST preserve staged new modules & pending-update.json and block auto-cleanup!
+            h_apply = FakeDeviceHarness(base / "apply-ambig", inactive_kind="headless-phone", vbmeta_inactive_flags=0x2)
+            lun_apply = h_apply.sysfs / "devices" / "platform" / "14700000.ufs" / "pixel" / "boot_lun_enabled"
+            lun_apply.parent.mkdir(parents=True)
+            lun_apply.write_text("0x00000001\n", encoding="utf-8")
+
+            real_read_lun = bootctrl._read_boot_lun_value
+            fail_reads = {"armed": False}
+
+            def _read_lun_after_write_fail(path: pathlib.Path):
+                if fail_reads["armed"]:
+                    return None, "simulated persistent UFS LUN read error"
+                val, err = real_read_lun(path)
+                # Once the live write changes LUN from 1 -> 2, arm persistent read failure
+                # so read-back verification, restore verification, and post-failure inspect all fail!
+                if val == 2:
+                    fail_reads["armed"] = True
+                    return None, "simulated persistent UFS LUN read error"
+                return val, err
+
+            with mock.patch.object(bootctrl, "_read_boot_lun_value", side_effect=_read_lun_after_write_fail):
+                err_apply = io.StringIO()
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err_apply):
+                    rc_apply = hupd.main(
+                        [
+                            "apply",
+                            "--boot-bundle",
+                            str(boot_same),
+                            "--kernel-only",
+                            "--slot-policy",
+                            "inactive-ab",
+                            "--allow-same-kver",
+                        ],
+                        ctx=h_apply.ctx,
+                    )
+            self.assertEqual(rc_apply, 1)
+            self.assertIn("indeterminate", err_apply.getvalue())
+            # Staged modules for slot B MUST be preserved (NOT reverted to orig.ko), and pending-update.json preserved!
+            self.assertTrue((h_apply.modules / "6.1.99-headless-v1" / "bcmdhd4389.ko").is_file())
+            self.assertFalse((h_apply.modules / "6.1.99-headless-v1" / "orig.ko").exists())
+            self.assertTrue((h_apply.state / "pending-update.json").is_file())
+
+            # Same-boot retry is first blocked by pre-write pending-slot-switch.json.
+            self.assertTrue((h_apply.state / "pending-slot-switch.json").is_file())
+            h_apply.bootctrl_file.write_bytes(make_devinfo_bytes(slot0=(0, 0x05), slot1=(0, 0x04)))
+            lun_apply.write_text("0x00000002\n", encoding="utf-8")
+            err_pss = io.StringIO()
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err_pss):
+                self.assertEqual(hupd.main(["rollback"], ctx=h_apply.ctx), 1)
+            self.assertIn("did not confirm on-disk durability", err_pss.getvalue())
+
+            # Even after a reboot clears pending-slot-switch.json, devinfo (slot a) vs LUN (2=slot b)
+            # disagreement MUST still block automatic cleanup of pending-update.json!
+            (h_apply.state / "pending-slot-switch.json").unlink()
+            err_reconcile = io.StringIO()
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err_reconcile):
+                rc_rec = hupd.main(["rollback"], ctx=h_apply.ctx)
+            self.assertEqual(rc_rec, 1)
+            self.assertIn("preserving staged modules and pending-update.json", err_reconcile.getvalue())
+            self.assertTrue((h_apply.modules / "6.1.99-headless-v1" / "bcmdhd4389.ko").is_file())
+            self.assertTrue((h_apply.state / "pending-update.json").is_file())
+
+            # 3. Live inactive-ab rollback: LUN write changes 2 -> 1, then read-back & restore fail ->
+            #    os-upgrade rollback MUST preserve module snapshot & pending-rollback.json and block auto-cleanup!
+            h_rb = FakeDeviceHarness(base / "rb-ambig", inactive_kind="headless-phone", vbmeta_inactive_flags=0x2)
+            lun_rb = h_rb.sysfs / "devices" / "platform" / "14700000.ufs" / "pixel" / "boot_lun_enabled"
+            lun_rb.parent.mkdir(parents=True)
+            lun_rb.write_text("0x00000001\n", encoding="utf-8")
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(
+                    hupd.main(
+                        [
+                            "apply",
+                            "--boot-bundle",
+                            str(boot_same),
+                            "--kernel-only",
+                            "--slot-policy",
+                            "inactive-ab",
+                            "--allow-same-kver",
+                        ],
+                        ctx=h_rb.ctx,
+                    ),
+                    0,
+                )
+            self.assertEqual(int(lun_rb.read_text(encoding="utf-8").strip(), 0), 2)
+
+            rb_fail_armed = {"armed": False}
+
+            def _read_lun_rb_fail(path: pathlib.Path):
+                if rb_fail_armed["armed"]:
+                    return None, "simulated persistent rollback LUN read error"
+                val, err = real_read_lun(path)
+                if val == 1:
+                    rb_fail_armed["armed"] = True
+                    return None, "simulated persistent rollback LUN read error"
+                return val, err
+
+            with mock.patch.object(bootctrl, "_read_boot_lun_value", side_effect=_read_lun_rb_fail):
+                err_rb = io.StringIO()
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err_rb):
+                    rc_rb = hupd.main(["rollback"], ctx=h_rb.ctx)
+            self.assertEqual(rc_rb, 1)
+            self.assertIn("indeterminate", err_rb.getvalue())
+            self.assertTrue((h_rb.state / "pending-rollback.json").is_file())
+            snaps = [p for p in h_rb.modules.iterdir() if p.name.startswith(".headless-rollback-")]
+            self.assertEqual(len(snaps), 1)
+            self.assertTrue((h_rb.state / "pending-slot-switch.json").is_file())
+            # After clearing pending-slot-switch.json (simulating post-reboot), devinfo (slot a) vs LUN (slot b)
+            # disagreement MUST still keep snapshot & fail closed!
+            (h_rb.state / "pending-slot-switch.json").unlink()
+            lun_rb.write_text("0x00000002\n", encoding="utf-8")
+            err_rb2 = io.StringIO()
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err_rb2):
+                rc_rb2 = hupd.main(["rollback"], ctx=h_rb.ctx)
+            self.assertEqual(rc_rb2, 1)
+            self.assertIn("preserving snapshot", err_rb2.getvalue())
+            self.assertTrue((h_rb.state / "pending-rollback.json").is_file())
+            self.assertTrue(snaps[0].is_dir())
+
+            # 4. LUN discovery OSError during inspect() must preserve auto -> same-slot fallback
+            #    and let same-slot OTA succeed cleanly.
+            h_disc = FakeDeviceHarness(base / "disc-err", inactive_kind="headless-phone", vbmeta_inactive_flags=0x2)
+            orig_is_file = pathlib.Path.is_file
+
+            def _fail_lun_stat(self_path: pathlib.Path) -> bool:
+                if self_path.name == "boot_lun_enabled":
+                    raise PermissionError("simulated EACCES on pixel/boot_lun_enabled stat")
+                return orig_is_file(self_path)
+
+            with mock.patch.object(pathlib.Path, "is_file", _fail_lun_stat):
+                st_disc_out = io.StringIO()
+                with contextlib.redirect_stdout(st_disc_out), contextlib.redirect_stderr(io.StringIO()):
+                    self.assertEqual(hupd.main(["status", "--json"], ctx=h_disc.ctx), 0)
+                st_disc_rep = json.loads(st_disc_out.getvalue())
+                self.assertTrue(st_disc_rep["bootctrl"]["valid"])
+                self.assertIs(st_disc_rep["bootctrl"]["meta"].get("boot_lun_consistent"), False)
+                self.assertEqual(st_disc_rep["auto_slot_policy_preview"]["selected_policy"], "same-slot")
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    self.assertEqual(
+                        hupd.main(
+                            ["apply", "--boot-bundle", str(boot_new), "--kernel-only", "--slot-policy", "auto"],
+                            ctx=h_disc.ctx,
+                        ),
+                        0,
+                    )
+
+            # 5. Live inactive-ab apply where devinfo write hits disk, fsync raises EIO, AND
+            #    compensating devinfo restore also fails -> devinfo (slot b) disagrees with LUN (1=slot a),
+            #    so os-upgrade preserves staged modules & pending-update.json!
+            h_dfail = FakeDeviceHarness(base / "devinfo-fsync-fail", inactive_kind="headless-phone", vbmeta_inactive_flags=0x2)
+            lun_df = h_dfail.sysfs / "devices" / "platform" / "14700000.ufs" / "pixel" / "boot_lun_enabled"
+            lun_df.parent.mkdir(parents=True)
+            lun_df.write_text("0x00000001\n", encoding="utf-8")
+
+            real_fsync = os.fsync
+            real_write_at = bootctrl._write_all_at
+            devinfo_ino = h_dfail.bootctrl_file.stat().st_ino
+            df_state = {"writes": 0}
+
+            def _is_devinfo_fd(fd_arg: int) -> bool:
+                try:
+                    return os.fstat(fd_arg).st_ino == devinfo_ino
+                except OSError:
+                    return False
+
+            def _fail_devinfo_restore_write(fd_arg: int, offset: int, data: bytes) -> int:
+                if _is_devinfo_fd(fd_arg):
+                    df_state["writes"] += 1
+                    if df_state["writes"] == 2:
+                        raise OSError(errno.EIO, "simulated EIO on devinfo compensating restore")
+                return real_write_at(fd_arg, offset, data)
+
+            def _fail_devinfo_fsync(fd_arg: int) -> None:
+                if _is_devinfo_fd(fd_arg) and df_state["writes"] == 1:
+                    raise OSError(errno.EIO, "simulated EIO on devinfo fsync")
+                real_fsync(fd_arg)
+
+            with (
+                mock.patch.object(bootctrl, "_write_all_at", side_effect=_fail_devinfo_restore_write),
+                mock.patch.object(os, "fsync", side_effect=_fail_devinfo_fsync),
+            ):
+                err_df = io.StringIO()
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err_df):
+                    rc_df = hupd.main(
+                        [
+                            "apply",
+                            "--boot-bundle",
+                            str(boot_same),
+                            "--kernel-only",
+                            "--slot-policy",
+                            "inactive-ab",
+                            "--allow-same-kver",
+                        ],
+                        ctx=h_dfail.ctx,
+                    )
+            self.assertEqual(rc_df, 1)
+            self.assertIn("indeterminate", err_df.getvalue())
+            self.assertTrue((h_dfail.modules / "6.1.99-headless-v1" / "bcmdhd4389.ko").is_file())
+            self.assertTrue((h_dfail.state / "pending-update.json").is_file())
+
+            # 6. Cached-read durability trap: compensating restore write succeeds (so cached devinfo
+            #    agrees with UFS LUN), but its compensating os.fsync() fails with EIO!
+            #    BOTH apply and rollback recovery MUST persist durability_unconfirmed into the journal
+            #    so retries in the same boot NEVER clear the journal or discard staged modules/snapshots
+            #    even when cached reads agree, until a fresh boot confirms on-disk state.
+            boot_id_1 = "11111111-1111-4111-8111-111111111111"
+            boot_id_2 = "22222222-2222-4222-8222-222222222222"
+            h_cfs = FakeDeviceHarness(base / "comp-fsync-fail", inactive_kind="headless-phone", vbmeta_inactive_flags=0x2)
+            boot_id_cfs = h_cfs.proc / "sys" / "kernel" / "random" / "boot_id"
+            boot_id_cfs.parent.mkdir(parents=True, exist_ok=True)
+            boot_id_cfs.write_text(f"{boot_id_1}\n", encoding="utf-8")
+            lun_cfs = h_cfs.sysfs / "devices" / "platform" / "14700000.ufs" / "pixel" / "boot_lun_enabled"
+            lun_cfs.parent.mkdir(parents=True)
+            lun_cfs.write_text("0x00000001\n", encoding="utf-8")
+            cfs_ino = h_cfs.bootctrl_file.stat().st_ino
+
+            def _fail_all_devinfo_fsync_apply(fd_arg: int) -> None:
+                try:
+                    if os.fstat(fd_arg).st_ino == cfs_ino:
+                        raise OSError(errno.EIO, "simulated EIO on both devinfo fsync and restore fsync")
+                except OSError as exc:
+                    if exc.errno == errno.EIO:
+                        raise
+                real_fsync(fd_arg)
+
+            with mock.patch.object(os, "fsync", side_effect=_fail_all_devinfo_fsync_apply):
+                err_cfs = io.StringIO()
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err_cfs):
+                    rc_cfs = hupd.main(
+                        [
+                            "apply",
+                            "--boot-bundle",
+                            str(boot_same),
+                            "--kernel-only",
+                            "--slot-policy",
+                            "inactive-ab",
+                            "--allow-same-kver",
+                        ],
+                        ctx=h_cfs.ctx,
+                    )
+            self.assertEqual(rc_cfs, 1)
+            # Cached inspect() sees orig_raw == slot a matching LUN 1, yet os-upgrade MUST persist
+            # durability_unconfirmed and keep journal & staged modules across retries in the same boot!
+            st_cfs = bootctrl.inspect(
+                "devinfo",
+                boot_device="14700000.ufs",
+                device_path=h_cfs.bootctrl_file,
+                require_blkdev=False,
+                sys_block=h_cfs.sysfs / "class" / "block",
+            )
+            self.assertEqual(st_cfs["active_slot"], 0)
+            self.assertIs(st_cfs["meta"].get("boot_lun_consistent"), True)
+            self.assertIn("indeterminate", err_cfs.getvalue())
+            self.assertTrue((h_cfs.modules / "6.1.99-headless-v1" / "bcmdhd4389.ko").is_file())
+            self.assertTrue((h_cfs.state / "pending-update.json").is_file())
+            pss_cfs = json.loads((h_cfs.state / "pending-slot-switch.json").read_text(encoding="utf-8"))
+            self.assertEqual(pss_cfs.get("operation"), "apply")
+            self.assertEqual(pss_cfs.get("boot_id"), boot_id_1)
+
+            # Retry BOTH apply and rollback in the SAME boot (no fsync mock, cached values agree!) ->
+            # MUST still refuse cleanup because pre-write pending-slot-switch.json remains on disk!
+            for retry_argv in (
+                ["apply", "--boot-bundle", str(boot_same), "--kernel-only", "--slot-policy", "inactive-ab", "--allow-same-kver"],
+                ["rollback"],
+            ):
+                err_retry = io.StringIO()
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err_retry):
+                    rc_retry = hupd.main(retry_argv, ctx=h_cfs.ctx)
+                self.assertEqual(rc_retry, 1)
+                self.assertIn("did not confirm on-disk durability", err_retry.getvalue())
+                self.assertTrue((h_cfs.modules / "6.1.99-headless-v1" / "bcmdhd4389.ko").is_file())
+                self.assertTrue((h_cfs.state / "pending-update.json").is_file())
+                self.assertTrue((h_cfs.state / "pending-slot-switch.json").is_file())
+
+            # After a cold reboot (boot_id changes), on-disk state is durable and reconciliation proceeds!
+            boot_id_cfs.write_text(f"{boot_id_2}\n", encoding="utf-8")
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                rc_post_reboot = hupd.main(
+                    [
+                        "apply",
+                        "--boot-bundle",
+                        str(boot_same),
+                        "--kernel-only",
+                        "--slot-policy",
+                        "inactive-ab",
+                        "--allow-same-kver",
+                        "--dry-run",
+                    ],
+                    ctx=h_cfs.ctx,
+                )
+            self.assertEqual(rc_post_reboot, 0)
+
+            # Same cached-read compensating-fsync failure + retry during A/B rollback (WITH module backup):
+            h_rb_cfs = FakeDeviceHarness(base / "rb-comp-fsync-fail", inactive_kind="headless-phone", vbmeta_inactive_flags=0x2)
+            boot_id_rb = h_rb_cfs.proc / "sys" / "kernel" / "random" / "boot_id"
+            boot_id_rb.parent.mkdir(parents=True, exist_ok=True)
+            boot_id_rb.write_text(f"{boot_id_1}\n", encoding="utf-8")
+            lun_rb_cfs = h_rb_cfs.sysfs / "devices" / "platform" / "14700000.ufs" / "pixel" / "boot_lun_enabled"
+            lun_rb_cfs.parent.mkdir(parents=True)
+            lun_rb_cfs.write_text("0x00000001\n", encoding="utf-8")
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(
+                    hupd.main(
+                        [
+                            "apply",
+                            "--boot-bundle",
+                            str(boot_same),
+                            "--kernel-only",
+                            "--slot-policy",
+                            "inactive-ab",
+                            "--allow-same-kver",
+                        ],
+                        ctx=h_rb_cfs.ctx,
+                    ),
+                    0,
+                )
+            self.assertFalse((h_rb_cfs.state / "pending-slot-switch.json").exists())
+            rb_cfs_ino = h_rb_cfs.bootctrl_file.stat().st_ino
+
+            def _fail_all_devinfo_fsync_rb(fd_arg: int) -> None:
+                try:
+                    if os.fstat(fd_arg).st_ino == rb_cfs_ino:
+                        raise OSError(errno.EIO, "simulated EIO on rollback devinfo fsync and restore fsync")
+                except OSError as exc:
+                    if exc.errno == errno.EIO:
+                        raise
+                real_fsync(fd_arg)
+
+            with mock.patch.object(os, "fsync", side_effect=_fail_all_devinfo_fsync_rb):
+                err_rb_cfs = io.StringIO()
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err_rb_cfs):
+                    rc_rb_cfs = hupd.main(["rollback"], ctx=h_rb_cfs.ctx)
+            self.assertEqual(rc_rb_cfs, 1)
+            self.assertIn("indeterminate", err_rb_cfs.getvalue())
+            self.assertTrue((h_rb_cfs.state / "pending-rollback.json").is_file())
+            pss_rb = json.loads((h_rb_cfs.state / "pending-slot-switch.json").read_text(encoding="utf-8"))
+            self.assertEqual(pss_rb.get("operation"), "rollback")
+            rb_cfs_snaps = [p for p in h_rb_cfs.modules.iterdir() if p.name.startswith(".headless-rollback-")]
+            self.assertEqual(len(rb_cfs_snaps), 1)
+
+            # Retry BOTH rollback and apply in the SAME boot (no fsync mock, cached values agree!) ->
+            # MUST still refuse cleanup and preserve snapshot + pending-rollback.json!
+            for rb_retry_argv in (
+                ["rollback"],
+                ["apply", "--boot-bundle", str(boot_same), "--kernel-only", "--slot-policy", "same-slot"],
+            ):
+                err_rb_retry = io.StringIO()
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err_rb_retry):
+                    rc_rb_retry = hupd.main(rb_retry_argv, ctx=h_rb_cfs.ctx)
+                self.assertEqual(rc_rb_retry, 1)
+                self.assertIn("did not confirm on-disk durability", err_rb_retry.getvalue())
+                self.assertTrue((h_rb_cfs.state / "pending-rollback.json").is_file())
+                self.assertTrue((h_rb_cfs.state / "pending-slot-switch.json").is_file())
+                self.assertTrue(rb_cfs_snaps[0].is_dir())
+
+            # After a cold reboot (boot_id changes), rollback reconciliation completes cleanly!
+            boot_id_rb.write_text(f"{boot_id_2}\n", encoding="utf-8")
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                rc_rb_post_reboot = hupd.main(["rollback"], ctx=h_rb_cfs.ctx)
+            self.assertEqual(rc_rb_post_reboot, 0)
+            self.assertFalse((h_rb_cfs.state / "pending-rollback.json").exists())
+            self.assertFalse((h_rb_cfs.state / "pending-slot-switch.json").exists())
+
+            # 7. Rollback WITHOUT module backup (distinct kver, no pending-rollback.json, no pending-update.json):
+            #    pre-write pending-slot-switch.json MUST STILL guard same-boot retries when compensating fsync fails!
+            h_rb_nomod = FakeDeviceHarness(base / "rb-nomod-fsync-fail", inactive_kind="headless-phone", vbmeta_inactive_flags=0x2)
+            boot_id_nm = h_rb_nomod.proc / "sys" / "kernel" / "random" / "boot_id"
+            boot_id_nm.parent.mkdir(parents=True, exist_ok=True)
+            boot_id_nm.write_text(f"{boot_id_1}\n", encoding="utf-8")
+            lun_nm = h_rb_nomod.sysfs / "devices" / "platform" / "14700000.ufs" / "pixel" / "boot_lun_enabled"
+            lun_nm.parent.mkdir(parents=True)
+            lun_nm.write_text("0x00000001\n", encoding="utf-8")
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(
+                    hupd.main(
+                        ["apply", "--boot-bundle", str(boot_new), "--kernel-only", "--slot-policy", "inactive-ab"],
+                        ctx=h_rb_nomod.ctx,
+                    ),
+                    0,
+                )
+            self.assertFalse((h_rb_nomod.state / "pending-update.json").exists())
+            self.assertFalse((h_rb_nomod.state / "pending-rollback.json").exists())
+            self.assertFalse((h_rb_nomod.state / "pending-slot-switch.json").exists())
+            nm_ino = h_rb_nomod.bootctrl_file.stat().st_ino
+
+            def _fail_all_devinfo_fsync_nm(fd_arg: int) -> None:
+                try:
+                    if os.fstat(fd_arg).st_ino == nm_ino:
+                        raise OSError(errno.EIO, "simulated EIO on distinct-kver rollback fsync")
+                except OSError as exc:
+                    if exc.errno == errno.EIO:
+                        raise
+                real_fsync(fd_arg)
+
+            with mock.patch.object(os, "fsync", side_effect=_fail_all_devinfo_fsync_nm):
+                err_nm = io.StringIO()
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err_nm):
+                    rc_nm = hupd.main(["rollback"], ctx=h_rb_nomod.ctx)
+            self.assertEqual(rc_nm, 1)
+            self.assertFalse((h_rb_nomod.state / "pending-rollback.json").exists())
+            self.assertFalse((h_rb_nomod.state / "pending-update.json").exists())
+            self.assertTrue((h_rb_nomod.state / "pending-slot-switch.json").is_file())
+
+            # Same-boot retry of BOTH rollback and apply MUST fail closed (even with cached values matching)!
+            for nm_retry_argv in (
+                ["rollback"],
+                ["apply", "--boot-bundle", str(boot_new), "--kernel-only", "--slot-policy", "same-slot"],
+            ):
+                err_nm_r = io.StringIO()
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err_nm_r):
+                    rc_nm_r = hupd.main(nm_retry_argv, ctx=h_rb_nomod.ctx)
+                self.assertEqual(rc_nm_r, 1)
+                self.assertIn("did not confirm on-disk durability", err_nm_r.getvalue())
+                self.assertTrue((h_rb_nomod.state / "pending-slot-switch.json").is_file())
+
+            # After cold reboot (boot_id changes), rollback completes cleanly and clears pending-slot-switch.json!
+            boot_id_nm.write_text(f"{boot_id_2}\n", encoding="utf-8")
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                rc_nm_post = hupd.main(["rollback"], ctx=h_rb_nomod.ctx)
+            self.assertEqual(rc_nm_post, 0)
+            self.assertFalse((h_rb_nomod.state / "pending-slot-switch.json").exists())
+
+            # 8. BCB and GPT-AB pre-commit / post-write failures MUST retain pending-slot-switch.json
+            #    via explicit write_outcome (never relying on WARNING: markers)!
+            h_bcb = FakeDeviceHarness(
+                base / "bcb-unconfirmed",
+                backend="bcb",
+                bootloader="bcb-bl-1.0",
+                allow_bootloaders="bcb-bl-1.0",
+                inactive_kind="headless-phone",
+                vbmeta_inactive_flags=0x2,
+            )
+            boot_id_bcb = h_bcb.proc / "sys" / "kernel" / "random" / "boot_id"
+            boot_id_bcb.parent.mkdir(parents=True, exist_ok=True)
+            boot_id_bcb.write_text(f"{boot_id_1}\n", encoding="utf-8")
+            bcb_ino = h_bcb.bootctrl_file.stat().st_ino
+            real_read_exact = bootctrl._read_exact_at
+            bcb_reads = {"n": 0}
+
+            def _bcb_bad_readback(fd_arg: int, offset: int, size: int) -> bytes:
+                try:
+                    if os.fstat(fd_arg).st_ino == bcb_ino and offset == bootctrl.BCB_OFFSET and size == bootctrl.BCB_SIZE:
+                        bcb_reads["n"] += 1
+                        # Calls 1-2: upfront inspect + preflight inspect; Call 3: pre-write read; Call 4: post-write verify!
+                        if bcb_reads["n"] == 4:
+                            return b"\x00" * size
+                except OSError:
+                    pass
+                return real_read_exact(fd_arg, offset, size)
+
+            with mock.patch.object(bootctrl, "_read_exact_at", side_effect=_bcb_bad_readback):
+                err_bcb = io.StringIO()
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err_bcb):
+                    rc_bcb = hupd.main(
+                        [
+                            "apply",
+                            "--boot-bundle",
+                            str(boot_same),
+                            "--kernel-only",
+                            "--slot-policy",
+                            "inactive-ab",
+                            "--allow-same-kver",
+                        ],
+                        ctx=h_bcb.ctx,
+                    )
+            self.assertEqual(rc_bcb, 1)
+            self.assertTrue((h_bcb.state / "pending-slot-switch.json").is_file())
+            self.assertTrue((h_bcb.modules / "6.1.99-headless-v1" / "bcmdhd4389.ko").is_file())
+            err_bcb_r = io.StringIO()
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err_bcb_r):
+                self.assertEqual(hupd.main(["rollback"], ctx=h_bcb.ctx), 1)
+            self.assertIn("did not confirm on-disk durability", err_bcb_r.getvalue())
+            self.assertTrue((h_bcb.state / "pending-slot-switch.json").is_file())
+
+            # GPT-AB failure BEFORE backup GPT is durably committed (backup GPT header write fails) ->
+            # MUST retain pending-slot-switch.json and block same-boot retry!
+            h_gpt = FakeDeviceHarness(
+                base / "gpt-unconfirmed",
+                backend="gpt-ab",
+                bootloader="qcom-bl-1.0",
+                allow_bootloaders="qcom-bl-1.0",
+                inactive_kind="headless-phone",
+                vbmeta_inactive_flags=0x2,
+            )
+            boot_id_gpt = h_gpt.proc / "sys" / "kernel" / "random" / "boot_id"
+            boot_id_gpt.parent.mkdir(parents=True, exist_ok=True)
+            boot_id_gpt.write_text(f"{boot_id_1}\n", encoding="utf-8")
+            real_gpt_w = bootctrl._write_and_verify_gpt_region
+
+            def _fail_bak_hdr(fd_arg, offset, payload, what, label, **kwargs):
+                if what == "backup GPT header":
+                    return False, "simulated backup GPT header write failure"
+                return real_gpt_w(fd_arg, offset, payload, what, label, **kwargs)
+
+            with mock.patch.object(bootctrl, "_write_and_verify_gpt_region", side_effect=_fail_bak_hdr):
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    rc_gpt = hupd.main(
+                        [
+                            "apply",
+                            "--boot-bundle",
+                            str(boot_same),
+                            "--kernel-only",
+                            "--slot-policy",
+                            "inactive-ab",
+                            "--allow-same-kver",
+                        ],
+                        ctx=h_gpt.ctx,
+                    )
+            self.assertEqual(rc_gpt, 1)
+            self.assertTrue((h_gpt.state / "pending-slot-switch.json").is_file())
+            err_gpt_r = io.StringIO()
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err_gpt_r):
+                self.assertEqual(hupd.main(["rollback"], ctx=h_gpt.ctx), 1)
+            self.assertIn("did not confirm on-disk durability", err_gpt_r.getvalue())
+            self.assertTrue((h_gpt.state / "pending-slot-switch.json").is_file())
+
+            # GPT-AB OSError during primary GPT fsync() AFTER backup GPT was durably synced & verified ->
+            # MUST still record gpt_backup_committed, clear pending-slot-switch.json, and allow same-boot rollback!
+            h_gpt_pri = FakeDeviceHarness(
+                base / "gpt-pri-fsync-eio",
+                backend="gpt-ab",
+                bootloader="qcom-bl-1.0",
+                allow_bootloaders="qcom-bl-1.0",
+                inactive_kind="headless-phone",
+                vbmeta_inactive_flags=0x2,
+            )
+            boot_id_gpri = h_gpt_pri.proc / "sys" / "kernel" / "random" / "boot_id"
+            boot_id_gpri.parent.mkdir(parents=True, exist_ok=True)
+            boot_id_gpri.write_text(f"{boot_id_1}\n", encoding="utf-8")
+            gpri_ino = h_gpt_pri.bootctrl_file.stat().st_ino
+            gpri_fsyncs = {"n": 0}
+
+            def _fail_third_gpt_fsync(fd_arg: int) -> None:
+                try:
+                    if os.fstat(fd_arg).st_ino == gpri_ino:
+                        gpri_fsyncs["n"] += 1
+                        # fsync 1: backup GPT entry array; fsync 2: backup GPT header; fsync 3: primary GPT entry array!
+                        if gpri_fsyncs["n"] == 3:
+                            raise OSError(errno.EIO, "simulated EIO on primary GPT fsync")
+                except OSError as exc:
+                    if exc.errno == errno.EIO:
+                        raise
+                real_fsync(fd_arg)
+
+            with mock.patch.object(os, "fsync", side_effect=_fail_third_gpt_fsync):
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    rc_gpri = hupd.main(
+                        ["apply", "--boot-bundle", str(boot_new), "--kernel-only", "--slot-policy", "inactive-ab"],
+                        ctx=h_gpt_pri.ctx,
+                    )
+            self.assertEqual(rc_gpri, 1)
+            self.assertEqual(gpri_fsyncs["n"], 3)
+            self.assertFalse((h_gpt_pri.state / "pending-slot-switch.json").exists())
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                rc_gpri_rb = hupd.main(["rollback"], ctx=h_gpt_pri.ctx)
+            self.assertEqual(rc_gpri_rb, 0)
+            st_gpri = bootctrl.inspect("gpt-ab", device_path=h_gpt_pri.bootctrl_file, require_blkdev=False)
+            self.assertTrue(st_gpri["valid"])
+            self.assertEqual(st_gpri["active_slot"], 0)
+
+            # 9. Malformed pending-slot-switch.json MUST fail closed and NEVER be deleted to authorize recovery!
+            h_bad = FakeDeviceHarness(base / "malformed-pss", inactive_kind="headless-phone", vbmeta_inactive_flags=0x2)
+            boot_id_bad = h_bad.proc / "sys" / "kernel" / "random" / "boot_id"
+            boot_id_bad.parent.mkdir(parents=True, exist_ok=True)
+            boot_id_bad.write_text(f"{boot_id_2}\n", encoding="utf-8")
+            pss_bad_path = h_bad.state / "pending-slot-switch.json"
+            for bad_payload in (
+                '{"boot_id": "invalid"}\n',
+                json.dumps(
+                    {
+                        "schema_version": 1.0,
+                        "operation": "apply",
+                        "from_slot": "a",
+                        "to_slot": "b",
+                        "created_at": "2026-12-10T00:00:00Z",
+                        "boot_id": boot_id_1,
+                    }
+                ),
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "operation": "apply",
+                        "from_slot": "a",
+                        "to_slot": "b",
+                        "created_at": "2026-12-10T00:00:00Z",
+                        "boot_id": "11111111-1111-4111-8111-11111111111A",
+                    }
+                ),
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "operation": "apply",
+                        "from_slot": "a",
+                        "to_slot": "b",
+                        "created_at": "2026-12-10T00:00:00Z",
+                        "boot_id": f" {boot_id_1} ",
+                    }
+                ),
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "operation": "apply",
+                        "from_slot": "a",
+                        "to_slot": "b",
+                        "created_at": "2026-12-10T00:00:00Z",
+                        "boot_id": "not-a-uuid",
+                    }
+                ),
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "operation": "apply",
+                        "from_slot": "a",
+                        "to_slot": "a",
+                        "created_at": "2026-12-10T00:00:00Z",
+                        "boot_id": boot_id_1,
+                    }
+                ),
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "operation": "bogus",
+                        "from_slot": "a",
+                        "to_slot": "b",
+                        "created_at": "2026-12-10T00:00:00Z",
+                        "boot_id": boot_id_1,
+                    }
+                ),
+                "{corrupt-json",
+            ):
+                pss_bad_path.write_text(bad_payload, encoding="utf-8")
+                err_bad = io.StringIO()
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err_bad):
+                    rc_bad = hupd.main(["rollback"], ctx=h_bad.ctx)
+                self.assertEqual(rc_bad, 1, bad_payload)
+                self.assertTrue(pss_bad_path.is_file(), f"malformed journal was deleted for {bad_payload!r}")
+
+            # Raw invalid UTF-8 bytes (0xff), oversized-digit JSON, and non-finite JSON (1e9999 / NaN)
+            # must NOT crash or emit invalid JSON tokens; journal must be preserved and reported corrupt!
+            for raw_bad in (
+                b"\xff",
+                f'{{"schema_version": {"1" * 5000}}}\n'.encode("ascii"),
+                (
+                    f'{{"schema_version": 1, "operation": "apply", "from_slot": "a", "to_slot": "b", '
+                    f'"created_at": "2026-12-10T00:00:00Z", "boot_id": "{boot_id_1}", "extra": 1e9999}}\n'
+                ).encode("ascii"),
+                (
+                    f'{{"schema_version": 1, "operation": "apply", "from_slot": "a", "to_slot": "b", '
+                    f'"created_at": "2026-12-10T00:00:00Z", "boot_id": "{boot_id_2}", "boot_id": "{boot_id_1}"}}\n'
+                ).encode("ascii"),
+            ):
+                pss_bad_path.write_bytes(raw_bad)
+                st_utf8_out = io.StringIO()
+                with contextlib.redirect_stdout(st_utf8_out), contextlib.redirect_stderr(io.StringIO()):
+                    self.assertEqual(hupd.main(["status", "--json"], ctx=h_bad.ctx), 0)
+                st_utf8_raw = st_utf8_out.getvalue()
+                # Strict JSON check: must not contain Infinity / NaN tokens!
+                st_utf8_rep = json.loads(
+                    st_utf8_raw,
+                    parse_constant=lambda c: (_ for _ in ()).throw(AssertionError(f"invalid JSON token {c}")),
+                )
+                self.assertTrue(st_utf8_rep["pending_slot_switch"].get("corrupt"))
+                for cmd_argv in (
+                    ["rollback"],
+                    ["apply", "--boot-bundle", str(boot_new), "--kernel-only", "--slot-policy", "same-slot"],
+                ):
+                    err_utf8 = io.StringIO()
+                    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err_utf8):
+                        rc_utf8 = hupd.main(cmd_argv, ctx=h_bad.ctx)
+                    self.assertEqual(rc_utf8, 1)
+                    self.assertIn("corrupt or unreadable pending-slot-switch.json", err_utf8.getvalue())
+                    self.assertTrue(pss_bad_path.is_file())
+
     def test_interrupted_gpt_slot_switch_recovery_and_fail_closed(self) -> None:
         for ssz in (4096, 512):
             with tempfile.TemporaryDirectory() as td:
@@ -1844,6 +2884,19 @@ class TestHeadlessUpdateBootAndPolicies(unittest.TestCase):
                 gate_fail = hupd.check_battery_gate(h.ctx)
             self.assertFalse(gate_fail["ok"])
             self.assertIn("voltage_now unreadable", gate_fail["reason"])
+
+            # Python 3.13 sysfs read_bytes() returning None (observed early in boot on Pixel battery/present)
+            # must never raise AttributeError on .decode().
+            def none_present(self_path: pathlib.Path) -> bytes | None:
+                if self_path == qbat / "present":
+                    return None
+                return orig_read_bytes(self_path)
+
+            with mock.patch.object(pathlib.Path, "read_bytes", none_present):
+                self.assertIsNone(hupd._read_text(qbat / "present"))
+                gate_none = hupd.check_battery_gate(h.ctx)
+            self.assertFalse(gate_none["ok"])
+            self.assertIn("present", gate_none["reason"])
 
     def test_battery_gate_dualbatt_and_maxfg_fallback_on_enodata(self) -> None:
         with tempfile.TemporaryDirectory() as td:

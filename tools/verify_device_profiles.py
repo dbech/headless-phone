@@ -43,7 +43,6 @@ CORE_HARDWARE_CHECKS = (
 # Only these specific unrecorded historical checks may remain `false` until confirmed live;
 # never add new devices here (all newly promoted devices must pass every applicable Stage 7 check).
 PRE_GATE_GRANDFATHERED_CHECKS: dict[str, frozenset[str]] = {
-    "raven": frozenset({"same_slot_ota_verified", "webusb_install_verified", "cross_slot_ota_verified"}),
     "rango": frozenset({"same_slot_ota_verified", "webusb_install_verified"}),
     "pdx223": frozenset({"same_slot_ota_verified", "webusb_install_verified"}),
 }
