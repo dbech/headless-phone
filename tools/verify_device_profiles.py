@@ -193,8 +193,8 @@ def parse_env_file(
                 idx += 1
             if not closed:
                 raise ValueError(f"{source_label}:{line_no}: unterminated double-quoted string for {key!r}")
-            trailing_stripped = trailing.strip()
-            if trailing_stripped and not (trailing[:1].isspace() and trailing_stripped.startswith("#")):
+            trailing_stripped = trailing.strip(" \t")
+            if trailing_stripped and not (trailing[:1] in (" ", "\t") and trailing_stripped.startswith("#")):
                 raise ValueError(
                     f"{source_label}:{line_no}: unexpected trailing text after quoted value for {key!r}: {trailing_stripped!r}"
                 )
@@ -225,18 +225,18 @@ def parse_env_file(
                 idx += 1
             if not closed:
                 raise ValueError(f"{source_label}:{line_no}: unterminated single-quoted string for {key!r}")
-            trailing_stripped = trailing.strip()
-            if trailing_stripped and not (trailing[:1].isspace() and trailing_stripped.startswith("#")):
+            trailing_stripped = trailing.strip(" \t")
+            if trailing_stripped and not (trailing[:1] in (" ", "\t") and trailing_stripped.startswith("#")):
                 raise ValueError(
                     f"{source_label}:{line_no}: unexpected trailing text after quoted value for {key!r}: {trailing_stripped!r}"
                 )
             vars_map[key] = val
         else:
             if strict:
-                # Reject leading whitespace after `=` before trimming — in Bash `FOO= cmd`
-                # executes `cmd` with empty `FOO` (only empty + optional `# comment` is safe).
-                if rest[:1].isspace():
-                    rest_lstrip = rest.lstrip()
+                # Use ASCII space/tab matching Bash blank tokenization so Unicode whitespace
+                # (e.g. trailing NBSP U+00A0) is never silently stripped before validation.
+                if rest[:1] in (" ", "\t"):
+                    rest_lstrip = rest.lstrip(" \t")
                     if rest_lstrip and not rest_lstrip.startswith("#"):
                         raise ValueError(
                             f"{source_label}:{line_no}: disallowed whitespace after '=' in {key!r}: {rest!r} "
@@ -244,7 +244,7 @@ def parse_env_file(
                         )
                     val_raw = ""
                 else:
-                    val_raw = re.split(r"\s+#", rest, maxsplit=1)[0].rstrip()
+                    val_raw = re.split(r"[ \t]+#", rest, maxsplit=1)[0].rstrip(" \t")
                 if not UNQUOTED_VALUE_RE.fullmatch(val_raw):
                     raise ValueError(
                         f"{source_label}:{line_no}: disallowed unquoted syntax in {key!r}: {val_raw!r} "

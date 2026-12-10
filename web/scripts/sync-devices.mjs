@@ -148,8 +148,8 @@ export function parseEnvFile(text, baseScope = {}, options = {}) {
       if (strict && !closed) {
         throw new Error(`${sourceLabel}:${lineNo}: unterminated double-quoted string for ${JSON.stringify(key)}`);
       }
-      const trailingTrimmed = trailing.trim();
-      if (strict && trailingTrimmed && !(/^\s/.test(trailing) && trailingTrimmed.startsWith("#"))) {
+      const trailingTrimmed = trailing.replace(/^[ \t]+|[ \t]+$/g, "");
+      if (strict && trailingTrimmed && !(/^[ \t]/.test(trailing) && trailingTrimmed.startsWith("#"))) {
         throw new Error(`${sourceLabel}:${lineNo}: unexpected trailing text after quoted value for ${JSON.stringify(key)}`);
       }
       if (strict && (DISALLOWED_SHELL_EXPR_RE.test(val) || DISALLOWED_DQUOTE_ESCAPE_RE.test(val))) {
@@ -180,18 +180,18 @@ export function parseEnvFile(text, baseScope = {}, options = {}) {
       if (strict && !closed) {
         throw new Error(`${sourceLabel}:${lineNo}: unterminated single-quoted string for ${JSON.stringify(key)}`);
       }
-      const trailingTrimmed = trailing.trim();
-      if (strict && trailingTrimmed && !(/^\s/.test(trailing) && trailingTrimmed.startsWith("#"))) {
+      const trailingTrimmed = trailing.replace(/^[ \t]+|[ \t]+$/g, "");
+      if (strict && trailingTrimmed && !(/^[ \t]/.test(trailing) && trailingTrimmed.startsWith("#"))) {
         throw new Error(`${sourceLabel}:${lineNo}: unexpected trailing text after quoted value for ${JSON.stringify(key)}`);
       }
       vars[key] = val;
     } else {
       let valRaw;
       if (strict) {
-        // Reject leading whitespace after `=` before trimming — in Bash `FOO= cmd`
-        // executes `cmd` with empty `FOO` (only empty + optional `# comment` is safe).
-        if (/^\s/.test(rest)) {
-          const restTrimStart = rest.trimStart();
+        // Use ASCII space/tab matching Bash blank tokenization so Unicode whitespace
+        // (e.g. trailing NBSP U+00A0) is never silently stripped before validation.
+        if (/^[ \t]/.test(rest)) {
+          const restTrimStart = rest.replace(/^[ \t]+/, "");
           if (restTrimStart && !restTrimStart.startsWith("#")) {
             throw new Error(
               `${sourceLabel}:${lineNo}: disallowed whitespace after '=' in ${JSON.stringify(key)}: ${JSON.stringify(rest)}`
@@ -199,7 +199,7 @@ export function parseEnvFile(text, baseScope = {}, options = {}) {
           }
           valRaw = "";
         } else {
-          valRaw = rest.split(/\s+#/)[0].trimEnd();
+          valRaw = rest.split(/[ \t]+#/)[0].replace(/[ \t]+$/, "");
         }
         if (!UNQUOTED_VALUE_RE.test(valRaw)) {
           throw new Error(
