@@ -32,7 +32,7 @@ import { Aside, Steps, Tabs, TabItem } from '@astrojs/starlight/components';
    python3 tools/triage.py --capture-profile --save
    ```
 
-   `tools/triage.py` inspects `ANDROID!` (v0–v4), `VNDRBOOT` (v3–v4 + ramdisk fragments + bootconfig), `DTBO`, and `AVB0` headers, classifies the partition layout (`header-v4-5part`, `header-v4-vendor-kernel-boot`, `header-v4-init-boot`, `header-v4-classic`, `header-v2-legacy`), infers `KERNEL_BACKEND` (`grapheneos-6.1`, `grapheneos-6.18`, or `mainline`), and writes `triage-summary.json` plus a ready-to-review **`device.env.draft`** (safely keeping `BOOTCTRL_BACKEND="none"` and `BOOTCTRL_ALLOW_BOOTLOADERS=""` until hardware-verified).
+   `tools/triage.py` inspects `ANDROID!` (v0–v4), `VNDRBOOT` (v3–v4 + ramdisk fragments + bootconfig), `DTBO`, and `AVB0` headers, classifies the partition layout (`header-v4-5part`, `header-v4-vendor-kernel-boot`, `header-v4-init-boot`, `header-v4-classic`, `header-v2-legacy`), infers `KERNEL_BACKEND` (`grapheneos-6.1`, `grapheneos-6.18`, or `mainline`), and writes `triage-summary.json` plus a ready-to-review **`device.env.draft`** (safely keeping `DEVICE_VERIFICATION_STATUS="experimental"`, `BOOTCTRL_BACKEND="none"`, and `BOOTCTRL_ALLOW_BOOTLOADERS=""` until hardware-verified).
 
 2. **Create `devices/<codename>/device.env` and `modules.boot`**
 
@@ -75,6 +75,7 @@ Every profile is a bash-sourceable `KEY="VALUE"` file validated in CI (`source k
     DEVICE_NAME="Google Pixel 6 Pro"
     DEVICE_ARCH="arm64"
     DEVICE_SOC="gs101"
+    DEVICE_VERIFICATION_STATUS="verified"   # Requires hardware-verification.json; keep "experimental" until live-verified
 
     # Kernel backend: grapheneos-6.1 | grapheneos-6.18 | mainline
     KERNEL_BACKEND="grapheneos-6.1"
@@ -125,6 +126,7 @@ Every profile is a bash-sourceable `KEY="VALUE"` file validated in CI (`source k
     DEVICE_NAME="Google Pixel 10 Pro Fold"
     DEVICE_ARCH="arm64"
     DEVICE_SOC="lga"
+    DEVICE_VERIFICATION_STATUS="verified"
 
     # Kernel backend: GrapheneOS 17-qpr2-muzel (Linux 6.18.66 LTS, Kleaf)
     KERNEL_BACKEND="grapheneos-6.18"
@@ -163,6 +165,7 @@ Every profile is a bash-sourceable `KEY="VALUE"` file validated in CI (`source k
     DEVICE_NAME="Sony Xperia 1 IV"
     DEVICE_ARCH="arm64"
     DEVICE_SOC="sm8450"
+    DEVICE_VERIFICATION_STATUS="verified"
     FASTBOOT_PRODUCTS="pdx223 XQ-CT72 XQ-CT54 XQ-CT62"
 
     # Kernel backend: upstream mainline Linux v7.3.8
@@ -320,22 +323,24 @@ Booting Debian is Milestone 1, not done. Every new device port must achieve as c
 1. **Complete Hardware Inventory & Functional CLI Parity (`/usr/local/bin/*`):** Build a per-board hardware evidence table classifying every physical subsystem as working & live-verified, opt-in disabled by default, absent from the SKU, or present-but-blocked with exact kernel/firmware/bootloader evidence. Extend the canonical unified CLIs (`hw-status`, `tpu-ctl`, `lm-ctl`, `gpu-ctl`, `gxp-ctl`, `mfc-encode`, `mfc-decode`, `hw-jpeg`, `camera-ctl`, `sensors-ctl`, `audio-ctl`, `haptics-ctl`, `bt-ctl`, `nfc-ctl`, `uwb-ctl`, `gnss-ctl`, `tof-range`, `flashlight`, `wireless-power`, `hw-buttons`) with real working backends (never `DETECTED`-only stubs, raw `sysfs` fallbacks, or device-specific duplicate command names) and run concrete operational checks for inventory-only peripherals (`/dev/kvm`, `/dev/hwrng`, microSD, remoteprocs).
 2. **System Daemons, Charging, OTA & Permissions:** Verify `os-upgrade` (`/etc/headless-kver`, `AVB_HASH_FOOTER` in `device.conf`, `SYSTEM_ALLOWLIST_PREFIXES` / `SYSTEM_DENYLIST_*` compliance, `BUILD_*_RUNTIME` wiring across `rootfs/build.sh`, `rootfs/build_system_bundle.py`, and CI, plus live checksummed `same-slot` apply + cold boot + rollback), `brownout-guard`, `charge-limit` (plus live PC USB SDP / PD charging verification), `power-metrics`, `display-off` (all panels / foldables), `usb-role`, `SW_LID` `HandleLidSwitch=ignore` on foldables/tablets, `DISABLE_SERVICES` for opt-in daemons like `rmtfs.service`, `render`/`kvm`/`audio`/`video` user groups, and `packages/btop/`.
 3. **Zero-Blob Networking & Firmware:** Follow each device family's read-only mount policy (block-level `ro=1` + `ro` with `liblp` SHA-256 verification on Pixel `/vendor`; active-slot `ro=1` + `ro,nosuid,nodev,noexec` + slot-switch cache invalidation on Qualcomm firmware partitions), defer USB PHY / AoC modules cleanly (`aoc_channel_dev` before `aoc_char_dev`, plus `aoc_alsa_dev` before `aoc_char_dev` on Tensor G5 / 6.18), and pin onboard Wi-Fi to `wlan0` (`10-*.link`) while keeping external USB Wi-Fi adapters on `wlx*`.
-4. **Live-Verified Upstream Examples (`examples/`):** Update and **live-deploy** every applicable example under `examples/` (such as `examples/frigate/`) using all working device hardware relevant to its workload (testing each usable lens and concurrent pair individually; degrading to CPU/external-only solely when the phone genuinely lacks those backends), keep workload-managed units in `setup.sh` (outside `rootfs/overlay/`), and wire applicable capability gates (`supportsFrigatePreset()`, `ext4-seed.ts`, `image-pipeline.worker.ts`, `seed.ts`, `FirstBootSettings.tsx`) and `docs-site/src/content/docs/recipes/`.
-5. **WebUSB Gate, Safety Guardrails, CI & Docs:** Keep `verificationStatus: "experimental"`, `BOOTCTRL_BACKEND="none"`, and the device out of default CI/release matrices until live-verified on real hardware — including a real browser WebUSB install — and never claim untested profiles as supported. Sync `web/src/generated/devices.json`, update release-version floor hints, protect OEM partitions in `tools/update-firmware.py` `FORBIDDEN_PARTITIONS`, update `devices/<codename>/README.md`, `README.md`, `docs/architecture.md`, and all relevant `docs-site/` pages with a stale-claim grep audit, and pass the full Linux/WSL2 test suite (`tests/`, `web/` unit + `test:browser`, `docs-site/`) + independent code review.
+4. **Live-Verified Upstream Examples (`examples/`):** Update and **live-deploy** every applicable example under `examples/` (such as `examples/frigate/` and `examples/kismet/`) using all working device hardware relevant to its workload (testing each usable lens and concurrent pair individually; degrading to CPU/external-only solely when the phone genuinely lacks those backends), keep workload-managed units in `setup.sh` (outside `rootfs/overlay/`), and wire applicable capability gates (`supportsFrigate`, `supportsKismet`, `supportsFrigatePreset()`, `ext4-seed.ts`, `image-pipeline.worker.ts`, `seed.ts`, `FirstBootSettings.tsx`) and `docs-site/src/content/docs/recipes/`.
+5. **WebUSB Gate, Safety Guardrails, CI & Docs:** Keep `DEVICE_VERIFICATION_STATUS="experimental"`, `BOOTCTRL_BACKEND="none"`, and the device out of default CI/release matrices until live-verified on real hardware — including a real browser WebUSB install — then record `devices/<codename>/hardware-verification.json` and promote `DEVICE_VERIFICATION_STATUS="verified"` (enforced fail-closed by `tools/verify_device_profiles.py` and `web/scripts/sync-devices.mjs`, which never hardcodes `verificationStatus`). Never claim untested profiles as supported. Sync `web/src/generated/devices.json`, update release-version floor hints, protect OEM partitions in `tools/update-firmware.py` `FORBIDDEN_PARTITIONS`, update `devices/<codename>/README.md`, `README.md`, `docs/architecture.md`, and all relevant `docs-site/` pages (registering new pages in `docs-site/astro.config.mjs`) with a stale-claim grep audit, and pass the full Linux/WSL2 test suite (`tests/`, `web/` unit + `test:browser`, `docs-site/`) + independent code review.
 
 <Aside type="note" title="Preparing a pre-hardware contributor branch?">
-  When preparing a branch without physical hardware attached, keep `verificationStatus: "experimental"` and `BOOTCTRL_BACKEND="none"`, compile-verify the kernel/DTB/Stage-1 initramfs where possible, and add a `devices/<codename>/BRINGUP-GUIDE.md` following the Pre-Hardware Contributor Handoff appendix in [`docs/device-parity-checklist.md`](https://github.com/dbech/headless-phone/blob/master/docs/device-parity-checklist.md).
+  When preparing a branch without physical hardware attached, keep `DEVICE_VERIFICATION_STATUS="experimental"` and `BOOTCTRL_BACKEND="none"` in `device.env` (omit `hardware-verification.json`), compile-verify the kernel/DTB/Stage-1 initramfs where possible, and add a `devices/<codename>/BRINGUP-GUIDE.md` following the Pre-Hardware Contributor Handoff appendix in [`docs/device-parity-checklist.md`](https://github.com/dbech/headless-phone/blob/master/docs/device-parity-checklist.md).
 </Aside>
 
 ## Syncing Device Profiles to the WebUSB Installer
 
-The WebUSB installer reads `devices/*/device.env` via `web/scripts/sync-devices.mjs` (automatically invoked during `pnpm run build`, `typecheck`, and `test`). Whenever you add or edit a device profile, verify:
+The WebUSB installer reads `devices/*/device.env` via `web/scripts/sync-devices.mjs` (automatically invoked during `pnpm run build`, `typecheck`, and `test`), enforcing the same strict env grammar and real-hardware verification gate as `tools/verify_device_profiles.py`. Whenever you add or edit a device profile, verify:
 
 ```bash
+python3 tools/verify_device_profiles.py
 cd web
 pnpm run sync-devices
 pnpm run typecheck
 pnpm run test
+pnpm run test:browser
 ```
 
 ## `tools/triage.py` CLI Reference

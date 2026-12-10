@@ -24,7 +24,7 @@ A physical device port is **only complete** when all six pillars below are finis
 1. **Cold-boot Debian + Core Services:** Clean cold boot (`systemctl --failed` shows `0` failed units), display powered off from early boot, working charging (PC USB SDP + PD/Qi where hardware supports it), working Wi-Fi + USB-C (dual-role where hardware supports it) + SSH, Docker CE, watchdog, verified same-slot OTA (`os-upgrade` apply + cold boot + boot/kernel `rollback` + cold boot), and `packages/btop/` telemetry.
 2. **Full Hardware Parity (No Detection-Only Stubs):** Complete per-board hardware evidence table covering **every** physical subsystem on the SoC/board — classifying each one as (a) **Working & live-verified** through its canonical `/usr/local/bin/` CLI or concrete operational check, (b) **Working (opt-in disabled by default)**, (c) **Absent from SKU/board hardware**, or (d) **Present but proven unavailable** with exact kernel/firmware/bootloader evidence (never left as "ongoing work").
 3. **Working, Live-Deployed Example Projects:** Every applicable example under `examples/` updated to use all working hardware relevant to its workload (e.g., cameras/VPU/TPU for Frigate; radios/GNSS for RF examples — never skip relevant working hardware out of inertia) and **live-verified running on the phone**.
-4. **WebUSB Flasher Ready & Live-Verified:** `devices/<codename>/device.env` synced into `web/src/generated/devices.json`, `DEVICE_METADATA` and workload capability gates updated, preflight/UI/browser tests added, `web/` builds cleanly, and a real browser WebUSB install passes on hardware before promoting out of `experimental` *(note: WebUSB preflight in `web/src/fastboot/preflight.ts` currently requires A/B `slot-count === 2`; non-A/B targets stay CLI-only / `experimental` unless non-A/B WebUSB support is implemented)*.
+4. **WebUSB Flasher Ready & Live-Verified:** `devices/<codename>/device.env` passes `tools/verify_device_profiles.py` and syncs into `web/src/generated/devices.json`, `DEVICE_METADATA` and workload capability gates are updated, preflight/UI/browser tests are added, `web/` builds cleanly, and a real browser WebUSB install passes on hardware before recording `devices/<codename>/hardware-verification.json` and promoting `DEVICE_VERIFICATION_STATUS="verified"` *(note: WebUSB preflight in `web/src/fastboot/preflight.ts` currently requires A/B `slot-count === 2`; non-A/B targets stay CLI-only / `experimental` unless non-A/B WebUSB support is implemented)*.
 5. **Repo Docs & Docs Site Updated:** `devices/<codename>/README.md`, `README.md`, `docs/architecture.md`, and every relevant page under `docs-site/src/content/docs/` updated with zero stale caveats, and `docs-site` passes Astro check + build + link validation.
 6. **All Tested & Independently Reviewed:** Full Linux/WSL2 test suite (0 skips), C++ `btop` tests, arm64 runtime cross-compiles, `web/` unit + browser tests/build, `docs-site/` check/build, privacy/blob/mode hygiene scan, live cold-boot verification, and independent code review.
 
@@ -45,8 +45,9 @@ A physical device port is **only complete** when all six pillars below are finis
    - **Pixel Tensor G5** (`rango` — `grapheneos-6.18`, 5-part Header v4 with `init_boot` + `vendor_kernel_boot`)
    - **Mainline Linux / Qualcomm** (`pdx223` — `mainline`, 3-part Header v4 + `AVB_HASH_FOOTER=1` + `QCOM_FIRMWARE_SUBDIR`)
    - Never let SoC-specific assumptions (`/dev/abrolhos`, `/dev/edgetpu-soc`, `/dev/lwis-*`, `/dev/video7`, `google,charger`, `devinfo`, `/dev/ttySAC16`, `/dev/ttyS2`) break or stall boot on other targets.
-4. **Real-hardware verification gate (never claim untested hardware as supported):**
-   - Never set `verificationStatus: "verified"` in `web/scripts/sync-devices.mjs`, never add a device to default push/PR/release matrices in `.github/workflows/ci.yml`, and never enable `BOOTCTRL_BACKEND` writes (`devinfo` / `gpt-ab` / `bcb`) until verified live on physical hardware (including a real browser WebUSB install before WebUSB promotion).
+4. **Real-hardware verification gate (machine-enforced — never claim untested hardware as supported):**
+   - Never set `DEVICE_VERIFICATION_STATUS="verified"` in `devices/<codename>/device.env`, never commit a real-hardware `devices/<codename>/hardware-verification.json` record, never add a device to default push/PR/release matrices in `.github/workflows/ci.yml`, and never enable `BOOTCTRL_BACKEND` writes (`devinfo` / `gpt-ab` / `bcb`) until verified live on physical hardware (including a real browser WebUSB install before WebUSB promotion).
+   - Both `tools/verify_device_profiles.py` (CI gate across `ci.yml`, `web.yml`, `docs.yml`) and `web/scripts/sync-devices.mjs` fail closed if `DEVICE_METADATA` hardcodes `verificationStatus`, if `hardware-verification.json` is missing/mismatched, if an `experimental` profile enables `BOOTCTRL_BACKEND != "none"`, if `IS_AB_DEVICE="0"` is marked `verified` on the website, or if `README.md` / `docs-site` tables or `ci.yml` default matrices drift from `device.env`.
    - Never claim hardware-untested experimental profiles (such as `oriole` or pre-hardware contributor branches) as "supported" in user-facing copy, release notes, or example docs.
 5. **Functional parity — no detection-only stubs:** Reporting `DETECTED` in `hw-status` or `<tool> status` is **not** feature parity. Every applicable CLI must execute its real hardware operation and pass live testing (and inventory-only peripherals like `/dev/kvm`, `/dev/hwrng`, microSD, or remoteproc DSPs must pass concrete operational checks). If a subsystem is absent from the SKU or genuinely blocked by bootloader EL1 limits / missing upstream kernel drivers, document it with exact evidence.
 6. **Consistent helper command names & UX:** Extend existing CLIs under `rootfs/overlay/usr/local/bin/` and `/usr/local/sbin/` rather than leaving users on raw `sysfs`/`amixer`/`netlink` or creating device-specific duplicates (no `sony-bt`, `rango-tpu`, `.py` extensions, or `headless-` prefixes on user-facing commands/services). Only introduce a new CLI when a genuinely new hardware class has no existing tool (e.g., `lm-ctl`, `gxp-ctl`). Every hardware CLI must provide `status`/`info`, `--json` support, clean non-root read-only behavior where safe, honest errors on unsupported hardware, and fail-safe hardware teardown on exit/`SIGINT`/`SIGTERM`.
@@ -80,7 +81,7 @@ Always extend the existing command for a subsystem instead of inventing a new na
 | `bt-ctl` | Bluetooth / BLE | `status`, `attach` (no-op if kernel-managed), `scan` finding live BLE/BT devices | Broadcom UART (`/dev/ttySAC16`, `/dev/ttyS2`), native `hci0` MGMT |
 | `nfc-ctl` | NFC reader | `info`, `poll` activating live RF discovery with clean `DEV_DOWN` | Bare-metal `/dev/st21nfc` NCI 2.0, Linux `nfc0` generic netlink |
 | `uwb-ctl` | Ultra-Wideband | `status`, `calib-info`, `probe` (UCI reset + device info) or live peer mesh (`wpan0` 6LoWPAN) where supported; record any blocked ranging/peer dependency honestly | Qorvo DW3000 (`wpan0` mesh + FiRa status), SLSI U100 (`/dev/uci` UCI `probe`) |
-| `gnss-ctl` | GNSS / GPS | `status`, `setup`, `nmea`, `fix` returning live NMEA/receiver telemetry where receiver/modem is active; when an opt-in modem is kept offline by default, document that dependency honestly (offline status proves the gate, not RF reception) | Broadcom BCM47765, Samsung SLSI `gnssif`/`gnssd` *(Qualcomm QRTR `QMI_LOC` is a candidate mainline backend to add on Qualcomm SoCs)* |
+| `gnss-ctl` | GNSS / GPS | `status`, `setup`, `nmea`, `fix` returning live NMEA/receiver telemetry where receiver/modem is active; when an opt-in modem is kept offline by default, document that dependency honestly (offline status proves the gate, not RF reception) | Broadcom BCM47765, Samsung SLSI `gnssif`/`gnssd`, Qualcomm QRTR `QMI_LOC` (service 16) |
 | `tof-range` | Laser Time-of-Flight | `status`, `read`, `stream` returning real millimeter distance readings | ST VL53L3 (`stmvl53l1`), VL53L8CX (`/dev/lwis-tof-*`) |
 | `flashlight` | Torch & status LEDs | `info`, `on`, `off`, `blink` (+ `rgb` if present) with fail-safe auto-off watchdog | LM3644TT LWIS, `/sys/class/leds/*:{flash,torch}` & `rgb:status` |
 | `wireless-power` | Qi wireless RX/TX | `status` (live Qi RX telemetry + honest `rtx_supported` reporting), `rtx on/off` (when hardware has Qi) | `p9221`, `google_wlc`, generic `power_supply` (`type == Wireless`) |
@@ -88,7 +89,7 @@ Always extend the existing command for a subsystem instead of inventing a new na
 
 ### System Daemons & Helpers (`rootfs/overlay/usr/local/sbin/`)
 
-`mount-vendor`, `firstboot-setup`, `cloud-init-lite`, `mark-boot-ok`, `os-upgrade`, `display-off`, `usb-role`, `charge-limit`, `brownout-guard`, `power-metrics`, `apt-repo-sync` (plus shared libraries under `rootfs/overlay/usr/local/lib/headless_{bionic,bootctrl,bootimg}.py`).
+`mount-vendor`, `firstboot-setup`, `cloud-init-lite`, `mark-boot-ok`, `os-upgrade`, `display-off`, `usb-role`, `charge-limit`, `brownout-guard`, `power-metrics`, `apt-repo-sync`, `sony-qmi-compat` (plus shared libraries under `rootfs/overlay/usr/local/lib/headless_{bionic,bootctrl,bootimg}.py`).
 
 > **New CLI rule:** Only add a new command when no existing CLI covers the hardware class. Use `<subsystem>-ctl` (no `headless-` prefix, no `.py` suffix), accept `--json` cleanly (supporting `--json` both before and after subcommands on new tools), and register it in `docs-site/src/content/docs/hardware/overview.mdx` and this file.
 
@@ -113,11 +114,11 @@ Always extend the existing command for a subsystem instead of inventing a new na
 
 When adding or extending support, audit every relevant touchpoint below:
 
-- **New Device Profile:** `devices/<codename>/{device.env,kernel.fragment,modules.boot,patches/,README.md}`, `kernel/VERSIONS.env` (pinned upstream Kleaf/tool revisions) & `kernel/build.sh` (if new backend), `initramfs/build.sh`, `rootfs/build.sh`, `rootfs/overlay/etc/systemd/network/` (onboard `wlan0` `.link`), `rootfs/overlay/usr/local/sbin/mount-vendor`, `rootfs/overlay/usr/local/lib/headless_{bootctrl,bootimg}.py`, `packages/btop/{src/btop_pixel.hpp,patches/,VERSIONS.env}` + `tests/test_btop_pixel.cpp`, `tools/triage.py`, `tools/flash.py`, `tools/update-firmware.py` (`FORBIDDEN_PARTITIONS`), `.github/workflows/ci.yml`, `tests/`.
+- **New Device Profile:** `devices/<codename>/{device.env,hardware-verification.json,kernel.fragment,modules.boot,patches/,README.md}`, `kernel/VERSIONS.env` (pinned upstream Kleaf/tool revisions) & `kernel/build.sh` (if new backend), `initramfs/build.sh`, `rootfs/build.sh`, `rootfs/overlay/etc/systemd/network/` (onboard `wlan0` `.link`), `rootfs/overlay/usr/local/sbin/mount-vendor`, `rootfs/overlay/usr/local/lib/headless_{bootctrl,bootimg}.py`, `packages/btop/{src/btop_pixel.hpp,patches/,VERSIONS.env}` + `tests/test_btop_pixel.cpp`, `tools/{triage,flash,update-firmware,verify_device_profiles}.py` (`FORBIDDEN_PARTITIONS`, gate), `.github/workflows/ci.yml`, `tests/`.
 - **New Compiled Runtime (`tools/<subsys>/`):** Must be wired in **all four** places: `rootfs/build.sh` (`BUILD_<SUBSYS>_RUNTIME`), `rootfs/build_system_bundle.py` (`<subsys>_stage` + `runtime_specs`), `rootfs/overlay/usr/local/sbin/os-upgrade` (managed path policy), and `.github/workflows/ci.yml` (changed-file trigger paths + cross-compile/test coverage).
 - **WebUSB Installer (`web/`) & Workload Presets:**
-  - Device profile & UX metadata: `web/scripts/sync-devices.mjs` (`DEVICE_METADATA` — status, USB VID/PID for udev/WinUSB docs, fastboot steps, defaultSlot, cameras, workload flags) → run `cd web && pnpm run sync-devices` and verify `web/src/generated/devices.json`. *(Note: WebUSB device selection in `web/src/fastboot/client.ts` filters by fastboot USB interface class/subclass/protocol, not catalog VID/PID.)*
-  - Workload capability gates (e.g., Frigate or new examples): `web/src/types/devices.ts` (`supportsFrigatePreset()`, `supportsFrigateInternalCamera()`), `web/src/wasm/ext4-seed.ts` (`probeCapabilities()`), `web/src/workers/image-pipeline.worker.ts` (`requireFrigateCaps`), `web/src/config/{schema,seed,cli-export}.ts` (separate detector capability from internal-camera/encoder capability; update release-version floor guards), `web/src/components/FirstBootSettings.tsx` (workload options & release-version floor hints), `web/src/fastboot/{guardrails,preflight,vbmeta}.ts`, `web/tests/` (Vitest), and `web/e2e/*.spec.ts` (Playwright `test:browser`).
+  - Device profile & UX metadata: `web/scripts/sync-devices.mjs` (`DEVICE_METADATA` — `statusLabel`, `statusSummary`, USB VID/PID for udev/WinUSB docs, fastboot steps, `defaultSlot`, `cameras`, `supportsFrigate`, `supportsKismet`; **never** hardcode `verificationStatus` — it is derived exclusively from `DEVICE_VERIFICATION_STATUS` in `device.env` + `hardware-verification.json`) → run `python3 tools/verify_device_profiles.py && (cd web && pnpm run sync-devices)` and verify `web/src/generated/devices.json`. *(Note: WebUSB device selection in `web/src/fastboot/client.ts` filters by fastboot USB interface class/subclass/protocol, not catalog VID/PID.)*
+  - Workload capability gates (e.g., `examples/frigate/`, `examples/kismet/`, or new examples): `web/src/types/devices.ts` (`supportsFrigate`, `supportsKismet`, `supportsFrigatePreset()`, `supportsFrigateInternalCamera()`), `web/src/wasm/ext4-seed.ts` (`probeCapabilities()`), `web/src/workers/image-pipeline.worker.ts` (`requireFrigateCaps`), `web/src/config/{schema,seed,cli-export}.ts` (separate detector capability from internal-camera/encoder capability; update release-version floor guards), `web/src/components/FirstBootSettings.tsx` (workload options & release-version floor hints), `web/src/fastboot/{guardrails,preflight,vbmeta}.ts`, `web/tests/` (Vitest), and `web/e2e/*.spec.ts` (Playwright `test:browser`).
 - **Docs & Docs Site:** `devices/<codename>/README.md`, `README.md`, `docs/architecture.md`, `docs-site/astro.config.mjs` (register every new page manually in the sidebar!), and `docs-site/src/content/docs/` (`index.mdx`, `getting-started/{overview,web-installer,cli-flashing,first-boot}.mdx`, `hardware/*.mdx`, `operations/*.mdx`, `porting/*.mdx`, `recipes/*.mdx`). Remember `docs-site/` uses `.mdx` (escape `<` in prose or wrap in backticks so JSX never breaks Astro builds), while repo docs stay plain `.md`. Grep across `README.md`, `docs/`, `docs-site/`, `devices/`, `web/`, and `examples/` for stale caveats (old `BOOTCTRL_BACKEND="none"`, old subsystem counts, old release pins) before finishing!
 
 ---
@@ -142,7 +143,7 @@ Run all relevant checks on **Linux / WSL2** with the zero-skip host dependencies
 # 1. Diff whitespace/conflict check, LF line endings & executable bits (100755) on touched files
 git diff --check
 python3 - <<'PY'
-import pathlib, subprocess, sys
+import os, pathlib, subprocess, sys
 def _lines(cmd):
     p = subprocess.run(cmd, capture_output=True, text=True, check=False)
     return [l.strip() for l in p.stdout.splitlines() if l.strip()] if p.returncode == 0 else []
@@ -161,8 +162,12 @@ for path in touched:
     p = pathlib.Path(path)
     if not p.is_file():
         continue
-    if path in modes and (path.startswith(("rootfs/overlay/usr/local/bin/", "rootfs/overlay/usr/local/sbin/")) or path.endswith(".sh")) and modes[path] != "100755":
-        bad.append(f"mode {modes[path]} (expected 100755; run git update-index --chmod=+x): {path}")
+    is_exec_script = path.startswith(("rootfs/overlay/usr/local/bin/", "rootfs/overlay/usr/local/sbin/")) or path.endswith(".sh")
+    if is_exec_script:
+        if path in modes and modes[path] != "100755":
+            bad.append(f"mode {modes[path]} (expected 100755; run git update-index --chmod=+x): {path}")
+        elif path not in modes and os.name == "posix" and not os.access(p, os.X_OK):
+            bad.append(f"untracked script not executable (run chmod +x before git add): {path}")
     if path.endswith((".sh", ".py", ".md", ".mdx", ".yml", ".yaml", ".env")) or path.startswith("rootfs/overlay/usr/local/"):
         if b"\r\n" in p.read_bytes():
             bad.append(f"CRLF line endings: {path}")
@@ -172,7 +177,8 @@ if bad:
 print(f"mode + LF check OK ({len(touched)} touched file(s))")
 PY
 
-# 2. Shell syntax (all *.sh, bash overlay tools via shebang, initramfs/init, device.env standalone + with VERSIONS.env)
+# 2. Device profile / hardware-verification gate + shell syntax
+python3 tools/verify_device_profiles.py
 for f in $(git ls-files '*.sh'); do bash -n "$f"; done
 while IFS= read -r f; do
   if [[ "$(head -n 1 "$f")" == *bash* ]]; then

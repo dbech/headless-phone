@@ -2103,6 +2103,7 @@ def generate_device_env_draft(
         f'DEVICE_NAME="{_shell_quote_double(model)}"',
         'DEVICE_ARCH="arm64"',
         f'DEVICE_SOC="{_shell_quote_double(soc)}"',
+        'DEVICE_VERIFICATION_STATUS="experimental"  # Keep "experimental" until Stage 7 passes and hardware-verification.json is recorded',
         *(
             [
                 f'FASTBOOT_PRODUCTS="{_shell_quote_double(" ".join(fastboot_products_list))}"  # TODO: add codename/regional model aliases reported by fastboot getvar product'

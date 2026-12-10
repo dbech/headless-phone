@@ -1,0 +1,337 @@
+#!/usr/bin/env python3
+"""Tests for tools/verify_device_profiles.py (strict env parser + hardware-verification gate)."""
+
+from __future__ import annotations
+
+import json
+import pathlib
+import sys
+import tempfile
+import unittest
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
+TOOLS_DIR = REPO_ROOT / "tools"
+if str(TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(TOOLS_DIR))
+
+import verify_device_profiles as vdp  # noqa: E402
+
+
+def _make_valid_verified_record(**overrides: object) -> dict[str, object]:
+    record: dict[str, object] = {
+        "schema_version": 1,
+        "device": "testdev",
+        "verified_on_real_hardware": True,
+        "verified_date": "2026-12-01",
+        "verified_by": "test-harness",
+        "hardware_units": "Test Device (synthetic fixture)",
+        "kernel_backend": "grapheneos-6.1",
+        "kernel_commit": "0123456789abcdef0123456789abcdef01234567",
+        "kernel_release": "6.1.99-headless-test",
+        "is_ab_device": True,
+        "boot_header_version": 4,
+        "has_init_boot": False,
+        "has_vendor_boot": True,
+        "has_vendor_kernel_boot": False,
+        "has_dtbo": True,
+        "bootctrl_backend": "devinfo",
+        "fastboot_product": "testdev",
+        "bootloader_versions": ["test-bl-1.0"],
+        "required_checks": {
+            "bootloader_unlocked": True,
+            "stage1_initramfs_boot": True,
+            "debian_cold_boot_ssh": True,
+            "networking_verified": True,
+            "usb_recovery_console": True,
+            "docker_verified": True,
+            "ab_bootctrl_verified": True,
+        },
+        "notes": "Synthetic unit test hardware verification record.",
+    }
+    record.update(overrides)
+    return record
+
+
+def _write_synthetic_device(
+    root: pathlib.Path,
+    codename: str,
+    env_lines: list[str],
+    record: dict[str, object] | str | None = None,
+) -> pathlib.Path:
+    dev_dir = root / "devices" / codename
+    dev_dir.mkdir(parents=True, exist_ok=True)
+    (dev_dir / "device.env").write_text("\n".join(env_lines) + "\n", encoding="utf-8")
+    if record is not None:
+        raw = record if isinstance(record, str) else json.dumps(record, indent=2) + "\n"
+        (dev_dir / "hardware-verification.json").write_text(raw, encoding="utf-8")
+    return dev_dir
+
+
+class TestVerifyDeviceProfiles(unittest.TestCase):
+    def test_repo_profiles_pass_gate(self) -> None:
+        errors, summary = vdp.validate_repo_devices(REPO_ROOT)
+        self.assertEqual(errors, [], f"Repo profiles failed gate: {errors}")
+        statuses = dict(summary)
+        self.assertEqual(statuses.get("raven"), "verified")
+        self.assertEqual(statuses.get("rango"), "verified")
+        self.assertEqual(statuses.get("pdx223"), "verified")
+        self.assertEqual(statuses.get("oriole"), "experimental")
+
+    def test_cli_main_succeeds_on_repo(self) -> None:
+        self.assertEqual(vdp.main(["--repo-root", str(REPO_ROOT)]), 0)
+
+    def test_strict_env_parser_rejects_shell_constructs(self) -> None:
+        bad_cases = [
+            'export FOO="bar"\n',
+            'FOO="a"\nFOO="b"\n',
+            'FOO="$(uname -a)"\n',
+            'FOO="`id`"\n',
+            'FOO="$HOME"\n',
+            'FOO="unclosed\n',
+            'FOO="ok" extra_token\n',
+            '  FOO="indented"\n',
+            'echo hello\n',
+        ]
+        for case in bad_cases:
+            with self.subTest(case=case.strip()):
+                with self.assertRaises(ValueError):
+                    vdp.parse_env_file(case, strict=True)
+
+    def test_verified_without_hardware_record_is_blocked(self) -> None:
+        base_versions = {"GRAPHENEOS_KERNEL_6_1_COMMIT": "0123456789abcdef0123456789abcdef01234567"}
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            dev_dir = _write_synthetic_device(
+                root,
+                "testdev",
+                [
+                    'DEVICE_CODENAME="testdev"',
+                    'DEVICE_NAME="Test Phone"',
+                    'KERNEL_BACKEND="grapheneos-6.1"',
+                    'BOOT_HEADER_VERSION="4"',
+                    'DEVICE_VERIFICATION_STATUS="verified"',
+                    'BOOTCTRL_BACKEND="devinfo"',
+                    'BOOTCTRL_ALLOW_BOOTLOADERS="test-bl-1.0"',
+                ],
+                record=None,
+            )
+            errors = vdp.validate_device_profile_dir(dev_dir, base_versions, crosscheck_bash=False)
+            self.assertTrue(any("missing hardware-verification.json" in e for e in errors), errors)
+
+    def test_verified_valid_devinfo_record_passes(self) -> None:
+        base_versions = {"GRAPHENEOS_KERNEL_6_1_COMMIT": "0123456789abcdef0123456789abcdef01234567"}
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            dev_dir = _write_synthetic_device(
+                root,
+                "testdev",
+                [
+                    'DEVICE_CODENAME="testdev"',
+                    'DEVICE_NAME="Test Phone"',
+                    'KERNEL_BACKEND="grapheneos-6.1"',
+                    'BOOT_HEADER_VERSION="4"',
+                    'HAS_INIT_BOOT="0"',
+                    'HAS_VENDOR_BOOT="1"',
+                    'HAS_VENDOR_KERNEL_BOOT="0"',
+                    'HAS_DTBO="1"',
+                    'DEVICE_VERIFICATION_STATUS="verified"',
+                    'BOOTCTRL_BACKEND="devinfo"',
+                    'BOOTCTRL_ALLOW_BOOTLOADERS="test-bl-1.0"',
+                ],
+                record=_make_valid_verified_record(),
+            )
+            errors = vdp.validate_device_profile_dir(dev_dir, base_versions, crosscheck_bash=False)
+            self.assertEqual(errors, [])
+
+    def test_verified_none_bootctrl_ab_device_like_pdx223(self) -> None:
+        base_versions = {"MAINLINE_KERNEL_COMMIT": "v7.3.8"}
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            rec = _make_valid_verified_record(
+                kernel_backend="mainline",
+                kernel_commit="v7.3.8",
+                bootctrl_backend="none",
+                fastboot_product="TEST-SKU",
+                bootloader_versions=["TEST-BL-1"],
+                required_checks={
+                    "bootloader_unlocked": True,
+                    "stage1_initramfs_boot": True,
+                    "debian_cold_boot_ssh": True,
+                    "networking_verified": True,
+                    "usb_recovery_console": True,
+                    "docker_verified": True,
+                    "ab_bootctrl_verified": False,
+                },
+            )
+            dev_dir = _write_synthetic_device(
+                root,
+                "testdev",
+                [
+                    'DEVICE_CODENAME="testdev"',
+                    'DEVICE_NAME="Test Mainline Phone"',
+                    'FASTBOOT_PRODUCTS="testdev TEST-SKU"',
+                    'KERNEL_BACKEND="mainline"',
+                    'BOOT_HEADER_VERSION="4"',
+                    'HAS_INIT_BOOT="0"',
+                    'HAS_VENDOR_BOOT="1"',
+                    'HAS_VENDOR_KERNEL_BOOT="0"',
+                    'HAS_DTBO="1"',
+                    'DEVICE_VERIFICATION_STATUS="verified"',
+                    'BOOTCTRL_BACKEND="none"',
+                    'BOOTCTRL_ALLOW_BOOTLOADERS=""',
+                ],
+                record=rec,
+            )
+            errors = vdp.validate_device_profile_dir(dev_dir, base_versions, crosscheck_bash=False)
+            self.assertEqual(errors, [])
+
+            # Setting ab_bootctrl_verified=True while BOOTCTRL_BACKEND=none must fail.
+            bad_rec = dict(rec)
+            bad_checks = dict(rec["required_checks"])  # type: ignore[arg-type]
+            bad_checks["ab_bootctrl_verified"] = True
+            bad_rec["required_checks"] = bad_checks
+            (dev_dir / "hardware-verification.json").write_text(json.dumps(bad_rec), encoding="utf-8")
+            errors = vdp.validate_device_profile_dir(dev_dir, base_versions, crosscheck_bash=False)
+            self.assertTrue(any("ab_bootctrl_verified must be boolean false" in e for e in errors), errors)
+
+    def test_verified_rejects_placeholders_mismatched_commit_and_bootloaders(self) -> None:
+        base_versions = {"GRAPHENEOS_KERNEL_6_1_COMMIT": "0123456789abcdef0123456789abcdef01234567"}
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            rec = _make_valid_verified_record(
+                verified_by="TBD",
+                kernel_commit="deadbeefdeadbeefdeadbeefdeadbeefdeadbeef",
+                fastboot_product="TESTDEV",  # wrong case vs allowlist
+                bootloader_versions=["other-bl-2.0"],
+            )
+            dev_dir = _write_synthetic_device(
+                root,
+                "testdev",
+                [
+                    'DEVICE_CODENAME="testdev"',
+                    'DEVICE_NAME="Test Phone"',
+                    'KERNEL_BACKEND="grapheneos-6.1"',
+                    'BOOT_HEADER_VERSION="4"',
+                    'DEVICE_VERIFICATION_STATUS="verified"',
+                    'BOOTCTRL_BACKEND="devinfo"',
+                    'BOOTCTRL_ALLOW_BOOTLOADERS="test-bl-1.0"',
+                ],
+                record=rec,
+            )
+            errors = vdp.validate_device_profile_dir(dev_dir, base_versions, crosscheck_bash=False)
+            self.assertTrue(any("placeholder" in e for e in errors), errors)
+            self.assertTrue(any("does not match pinned commit" in e for e in errors), errors)
+            self.assertTrue(any("FASTBOOT_PRODUCTS allowlist" in e for e in errors), errors)
+            self.assertTrue(any("BOOTCTRL_ALLOW_BOOTLOADERS must exactly match" in e for e in errors), errors)
+
+    def test_verified_rejects_missing_pinned_kernel_commit(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            dev_dir = _write_synthetic_device(
+                root,
+                "testdev",
+                [
+                    'DEVICE_CODENAME="testdev"',
+                    'DEVICE_NAME="Test Phone"',
+                    'KERNEL_BACKEND="mainline"',
+                    'BOOT_HEADER_VERSION="4"',
+                    'DEVICE_VERIFICATION_STATUS="verified"',
+                    'BOOTCTRL_BACKEND="none"',
+                ],
+                record=_make_valid_verified_record(
+                    kernel_backend="mainline",
+                    bootctrl_backend="none",
+                    required_checks={
+                        "bootloader_unlocked": True,
+                        "stage1_initramfs_boot": True,
+                        "debian_cold_boot_ssh": True,
+                        "networking_verified": True,
+                        "usb_recovery_console": True,
+                        "docker_verified": True,
+                        "ab_bootctrl_verified": False,
+                    },
+                ),
+            )
+            errors = vdp.validate_device_profile_dir(dev_dir, {}, crosscheck_bash=False)
+            self.assertTrue(any("pinned kernel commit missing" in e for e in errors), errors)
+
+    def test_verified_rejects_float_schema_version(self) -> None:
+        base_versions = {"GRAPHENEOS_KERNEL_6_1_COMMIT": "0123456789abcdef0123456789abcdef01234567"}
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            raw = json.dumps(_make_valid_verified_record(), indent=2).replace(
+                '"schema_version": 1', '"schema_version": 1.0'
+            )
+            dev_dir = _write_synthetic_device(
+                root,
+                "testdev",
+                [
+                    'DEVICE_CODENAME="testdev"',
+                    'DEVICE_NAME="Test Phone"',
+                    'KERNEL_BACKEND="grapheneos-6.1"',
+                    'BOOT_HEADER_VERSION="4"',
+                    'DEVICE_VERIFICATION_STATUS="verified"',
+                    'BOOTCTRL_BACKEND="devinfo"',
+                    'BOOTCTRL_ALLOW_BOOTLOADERS="test-bl-1.0"',
+                ],
+                record=raw,
+            )
+            errors = vdp.validate_device_profile_dir(dev_dir, base_versions, crosscheck_bash=False)
+            self.assertTrue(any("schema_version must be integer 1" in e for e in errors), errors)
+
+    def test_experimental_blocks_bootctrl_writes_and_conflicting_hw_record(self) -> None:
+        base_versions = {"GRAPHENEOS_KERNEL_6_1_COMMIT": "0123456789abcdef0123456789abcdef01234567"}
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            dev_dir = _write_synthetic_device(
+                root,
+                "testdev",
+                [
+                    'DEVICE_CODENAME="testdev"',
+                    'DEVICE_NAME="Test Experimental Phone"',
+                    'KERNEL_BACKEND="grapheneos-6.1"',
+                    'BOOT_HEADER_VERSION="4"',
+                    'DEVICE_VERIFICATION_STATUS="experimental"',
+                    'BOOTCTRL_BACKEND="devinfo"',
+                    'BOOTCTRL_ALLOW_BOOTLOADERS="test-bl-1.0"',
+                ],
+                record=_make_valid_verified_record(),
+            )
+            errors = vdp.validate_device_profile_dir(dev_dir, base_versions, crosscheck_bash=False)
+            self.assertTrue(any("must keep BOOTCTRL_BACKEND='none'" in e for e in errors), errors)
+            self.assertTrue(any("must keep BOOTCTRL_ALLOW_BOOTLOADERS empty" in e for e in errors), errors)
+            self.assertTrue(any("verified_on_real_hardware is true" in e for e in errors), errors)
+
+    def test_docs_table_and_ci_matrix_gates(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            (root / "README.md").write_text(
+                "| Device | Codename | SoC | Status | Notes |\n"
+                "|---|---|---|---|---|\n"
+                "| Phone A | `alpha` | SoC | **Verified live** | Oops |\n"
+                "| Phone B | `beta` | SoC | **Experimental** | Drift |\n",
+                encoding="utf-8",
+            )
+            ci_dir = root / ".github" / "workflows"
+            ci_dir.mkdir(parents=True)
+            (ci_dir / "ci.yml").write_text(
+                'if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then\n'
+                '  DEVICES_JSON=\'["alpha","beta"]\'\n'
+                "else\n"
+                '  DEVICES_JSON=\'["alpha","beta"]\'\n'
+                "fi\n",
+                encoding="utf-8",
+            )
+            statuses = {"alpha": "experimental", "beta": "verified"}
+            doc_errs = vdp.validate_docs_device_tables(root, statuses)
+            self.assertEqual(len(doc_errs), 2, doc_errs)
+            self.assertTrue(any("alpha" in e for e in doc_errs))
+            self.assertTrue(any("beta" in e for e in doc_errs))
+
+            ci_errs = vdp.validate_ci_default_matrices(root, statuses)
+            self.assertEqual(len(ci_errs), 1, ci_errs)
+            self.assertIn("alpha", ci_errs[0])
+
+
+if __name__ == "__main__":
+    unittest.main()

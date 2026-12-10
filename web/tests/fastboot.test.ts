@@ -2466,7 +2466,7 @@ describe("5-partition Header v4 (rango) & dynamic partition support", () => {
   it("sync-devices.mjs derives hasVendorBoot, hasVendorKernelBoot, hasDtbo, vendor_kernel_boot limits, and rango metadata", () => {
     const syncScript = pathToFileURL(path.resolve(__dirname, "../scripts/sync-devices.mjs")).href;
     const evalScript = `
-      import { DEVICE_METADATA, parseEnvFile, buildDeviceProfile } from ${JSON.stringify(syncScript)};
+      import { DEVICE_METADATA, parseEnvFile, buildDeviceProfile, buildDeviceCatalog } from ${JSON.stringify(syncScript)};
       const rangoEnv = parseEnvFile(\`
         DEVICE_CODENAME="rango"
         DEVICE_NAME="Google Pixel 10 Pro Fold"
@@ -2481,8 +2481,11 @@ describe("5-partition Header v4 (rango) & dynamic partition support", () => {
         VENDOR_BOOT_PARTITION_SIZE="67108864"
         VENDOR_KERNEL_BOOT_PARTITION_SIZE="134217728"
         DTBO_PARTITION_SIZE="16777216"
+        DEVICE_VERIFICATION_STATUS="verified"
       \`);
       const rango = buildDeviceProfile("rango", rangoEnv);
+      const catalog = buildDeviceCatalog();
+      const catalogRango = catalog.devices.find((d) => d.codename === "rango");
       const fallbackLimits = buildDeviceProfile("rango-default", parseEnvFile(\`
         DEVICE_CODENAME="rango"
         BOOT_HEADER_VERSION="4"
@@ -2500,18 +2503,20 @@ describe("5-partition Header v4 (rango) & dynamic partition support", () => {
         HAS_VENDOR_KERNEL_BOOT="1"
         HAS_DTBO="0"
       \`));
-      console.log(JSON.stringify({ rangoMeta: DEVICE_METADATA.rango, rango, fallbackLimits, v2, noVb }));
+      console.log(JSON.stringify({ rangoMeta: DEVICE_METADATA.rango, catalogRango, rango, fallbackLimits, v2, noVb }));
     `;
     const out = execFileSync(process.execPath, ["--input-type=module", "-e", evalScript], { encoding: "utf8" });
     const parsed = JSON.parse(out) as {
-      rangoMeta: { verificationStatus: string; statusLabel: string; cameras: unknown[] };
+      rangoMeta: { verificationStatus?: string; statusLabel: string; cameras: unknown[] };
+      catalogRango: DeviceProfile;
       rango: DeviceProfile;
       fallbackLimits: DeviceProfile;
       v2: DeviceProfile;
       noVb: DeviceProfile;
     };
 
-    expect(parsed.rangoMeta.verificationStatus).toBe("verified");
+    expect(parsed.rangoMeta.verificationStatus).toBeUndefined();
+    expect(parsed.catalogRango.verificationStatus).toBe("verified");
     expect(parsed.rangoMeta.statusLabel).toBe("Verified live");
     expect(parsed.rangoMeta.cameras.length).toBeGreaterThanOrEqual(8);
 
@@ -2534,6 +2539,126 @@ describe("5-partition Header v4 (rango) & dynamic partition support", () => {
     expect(parsed.noVb.hasVendorBoot).toBe(false);
     expect(parsed.noVb.hasVendorKernelBoot).toBe(true);
     expect(parsed.noVb.hasDtbo).toBe(false);
+  });
+
+  it("sync-devices.mjs enforces the hardware-verification gate and rejects unverified or non-A/B promotions", () => {
+    const syncScript = pathToFileURL(path.resolve(__dirname, "../scripts/sync-devices.mjs")).href;
+    const evalScript = `
+      import fs from "node:fs";
+      import os from "node:os";
+      import path from "node:path";
+      import { DEVICE_METADATA, parseEnvFile, buildDeviceProfile, validateHardwareVerificationRecord } from ${JSON.stringify(syncScript)};
+
+      const results = {};
+      // 1. DEVICE_METADATA never hardcodes verificationStatus
+      results.hardcodedMetaKeys = Object.entries(DEVICE_METADATA)
+        .filter(([, meta]) => "verificationStatus" in meta)
+        .map(([k]) => k);
+
+      // 2. Strict env parser rejects shell injection / export / duplicates
+      try {
+        parseEnvFile('export DEVICE_CODENAME="bad"\\n', {}, { strict: true });
+        results.strictExportRejected = false;
+      } catch (e) {
+        results.strictExportRejected = /invalid variable name/i.test(e.message);
+      }
+
+      // 3. Verified device without hardware-verification.json is blocked
+      const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "hp-sync-gate-"));
+      try {
+        const devDir = path.join(tmp, "devices", "fake");
+        fs.mkdirSync(devDir, { recursive: true });
+        const envParsed = parseEnvFile(
+          'DEVICE_CODENAME="fake"\\nDEVICE_NAME="Fake"\\nKERNEL_BACKEND="mainline"\\nMAINLINE_KERNEL_COMMIT="v7.3.8"\\nBOOT_HEADER_VERSION="4"\\nDEVICE_VERIFICATION_STATUS="verified"\\nBOOTCTRL_BACKEND="none"\\n',
+          {},
+          { strict: true },
+        );
+        try {
+          buildDeviceProfile("fake", envParsed, { devDir, enforceGate: true, repoRoot: tmp });
+          results.missingRecordBlocked = false;
+        } catch (e) {
+          results.missingRecordBlocked = /hardware-verification\\.json/i.test(e.message);
+        }
+
+        // 4. Experimental device with BOOTCTRL_BACKEND=devinfo is blocked
+        const expEnv = parseEnvFile(
+          'DEVICE_CODENAME="fake"\\nDEVICE_NAME="Fake"\\nKERNEL_BACKEND="mainline"\\nBOOT_HEADER_VERSION="4"\\nDEVICE_VERIFICATION_STATUS="experimental"\\nBOOTCTRL_BACKEND="devinfo"\\n',
+          {},
+          { strict: true },
+        );
+        try {
+          buildDeviceProfile("fake", expEnv, { devDir, enforceGate: true, repoRoot: tmp });
+          results.experimentalBootctrlBlocked = false;
+        } catch (e) {
+          results.experimentalBootctrlBlocked = /BOOTCTRL_BACKEND="none"/i.test(e.message);
+        }
+
+        // 5. Non-A/B device cannot be promoted to verified on WebUSB
+        const nonAbErrors = validateHardwareVerificationRecord(
+          {
+            schema_version: 1,
+            device: "fake",
+            verified_on_real_hardware: true,
+            verified_date: "2026-12-01",
+            verified_by: "test",
+            hardware_units: "Fake unit",
+            kernel_backend: "mainline",
+            kernel_commit: "v7.3.8",
+            kernel_release: "7.3.8",
+            is_ab_device: false,
+            boot_header_version: 2,
+            has_init_boot: false,
+            has_vendor_boot: false,
+            has_vendor_kernel_boot: false,
+            has_dtbo: false,
+            bootctrl_backend: "none",
+            fastboot_product: "fake",
+            bootloader_versions: ["bl-1"],
+            required_checks: {
+              bootloader_unlocked: true,
+              stage1_initramfs_boot: true,
+              debian_cold_boot_ssh: true,
+              networking_verified: true,
+              usb_recovery_console: true,
+              docker_verified: true,
+              ab_bootctrl_verified: false,
+            },
+            notes: "Synthetic non-A/B test",
+          },
+          {
+            codename: "fake",
+            fastbootProducts: ["fake"],
+            kernelBackend: "mainline",
+            expectedKernelCommit: "v7.3.8",
+            bootHeaderVersion: 2,
+            hasInitBoot: false,
+            hasVendorBoot: false,
+            hasVendorKernelBoot: false,
+            hasDtbo: false,
+            bootctrlBackend: "none",
+            allowedBootloaders: [],
+            isAb: false,
+          },
+        );
+        results.nonAbBlocked = nonAbErrors.some((e) => /non-A\\/B/i.test(e));
+      } finally {
+        fs.rmSync(tmp, { recursive: true, force: true });
+      }
+      console.log(JSON.stringify(results));
+    `;
+    const out = execFileSync(process.execPath, ["--input-type=module", "-e", evalScript], { encoding: "utf8" });
+    const parsed = JSON.parse(out) as {
+      hardcodedMetaKeys: string[];
+      strictExportRejected: boolean;
+      missingRecordBlocked: boolean;
+      experimentalBootctrlBlocked: boolean;
+      nonAbBlocked: boolean;
+    };
+    expect(parsed.hardcodedMetaKeys).toEqual([]);
+    expect(parsed.strictExportRejected).toBe(true);
+    expect(parsed.missingRecordBlocked).toBe(true);
+    expect(parsed.experimentalBootctrlBlocked).toBe(true);
+    expect(parsed.nonAbBlocked).toBe(true);
   });
 
   it("validates 5-partition rango boot set through buildValidatedSlotBoundFlashPlan (dtb in vendor_kernel_boot, none in vendor_boot)", () => {

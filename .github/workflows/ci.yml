@@ -216,6 +216,8 @@ jobs:
           test "${#py_files[@]}" -gt 0
           python3 -m py_compile "${py_files[@]}"
 
+          python3 tools/verify_device_profiles.py
+
           python3 -m unittest discover -s tests -p 'test_*.py' -v
 
           PYTHONPATH="${PWD}" python3 - <<'PY'

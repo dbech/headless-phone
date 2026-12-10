@@ -1,5 +1,30 @@
-export function parseEnvFile(text: string, baseScope?: Record<string, string>): Record<string, string>;
+export function parseEnvFile(
+  text: string,
+  baseScope?: Record<string, string>,
+  options?: { strict?: boolean; sourceLabel?: string } | string
+): Record<string, string>;
 export function parseFastbootProducts(raw: unknown, codename: string): string[];
-export function buildDeviceProfile(dirName: string, parsed: Record<string, string>): unknown;
-export function buildDeviceCatalog(): unknown;
-export const DEVICE_METADATA: Record<string, unknown>;
+export function validateHardwareVerificationRecord(
+  record: unknown,
+  context: {
+    codename: string;
+    fastbootProducts: string[];
+    kernelBackend: string;
+    expectedKernelCommit: string;
+    bootHeaderVersion: number;
+    hasInitBoot: boolean;
+    hasVendorBoot: boolean;
+    hasVendorKernelBoot: boolean;
+    hasDtbo: boolean;
+    bootctrlBackend: string;
+    allowedBootloaders: string[];
+    isAb: boolean;
+  }
+): string[];
+export function buildDeviceProfile(
+  dirName: string,
+  parsed: Record<string, string>,
+  options?: { devDir?: string | null; enforceGate?: boolean; repoRoot?: string }
+): unknown;
+export function buildDeviceCatalog(repoRoot?: string): unknown;
+export const DEVICE_METADATA: Record<string, Record<string, unknown>>;

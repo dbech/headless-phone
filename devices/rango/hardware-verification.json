@@ -1,0 +1,32 @@
+{
+  "schema_version": 1,
+  "device": "rango",
+  "verified_on_real_hardware": true,
+  "verified_date": "2026-12-09",
+  "verified_by": "dbech",
+  "hardware_units": "Google Pixel 10 Pro Fold (rango MP1.0, 16 GiB LPDDR5, 512 GiB UFS 4.0 ZUFS)",
+  "kernel_backend": "grapheneos-6.18",
+  "kernel_commit": "c71d055c256c922b5a7996f3bc0364d29c398ad6",
+  "is_ab_device": true,
+  "boot_header_version": 4,
+  "has_init_boot": true,
+  "has_vendor_boot": true,
+  "has_vendor_kernel_boot": true,
+  "has_dtbo": true,
+  "bootctrl_backend": "devinfo",
+  "bootloader_versions": [
+    "deepspace-17.4-16433848"
+  ],
+  "fastboot_product": "rango",
+  "kernel_release": "6.18.66 LTS (grapheneos-6.18 17-qpr2-muzel)",
+  "required_checks": {
+    "bootloader_unlocked": true,
+    "stage1_initramfs_boot": true,
+    "debian_cold_boot_ssh": true,
+    "networking_verified": true,
+    "usb_recovery_console": true,
+    "docker_verified": true,
+    "ab_bootctrl_verified": true
+  },
+  "notes": "Verified live on Pixel 10 Pro Fold with GrapheneOS rango-install-2026120600 (Dec 2026 QPR2): 5-partition Header v4, devinfo v3.19 active-slot mark-boot-ok (same-slot OTA), Docker 29.10.1, dual OLED KMS off, Wi-Fi 7, PowerVR DXT OpenCL 3.0 (831.36 GFLOPS), Buenos Edge TPU + LiteRT-LM Gemma 3 1B, GXP Aurora DSP, WAVE6 VPU H.264/HEVC/VP9/AV1, all 5 Dublin ISP cameras + Frigate NVR, 58 AoC sensors, AoC audio, VL53L8CX ToF, radios, haptics, torch, hinge Hall switch, and 32-rail ODPM (25/26 onboard hw-status)."
+}
