@@ -2569,6 +2569,8 @@ describe("5-partition Header v4 (rango) & dynamic partition support", () => {
         'REQUIRED_DTB_SYMBOLS="\${SYMS:-firmware}"\\n',
         'REQUIRED_DTB_SYMBOLS="firmware $$"\\n',
         'FOO="$?"\\n',
+        'FOO="\${0:-label}"\\n',
+        'FOO=\${1:-label}\\n',
         'KERNEL_BACKEND="\${PORT_BACKEND:-grapheneos-6.1}"\\n',
         'DEVICE_CODENAME="\${DEV:-raven}"\\n',
       ];
@@ -2611,18 +2613,22 @@ describe("5-partition Header v4 (rango) & dynamic partition support", () => {
           results.experimentalBootctrlBlocked = /BOOTCTRL_BACKEND="none"/i.test(e.message);
         }
 
-        // 4b. Invalid REQUIRED_DTB_SYMBOLS token is blocked
-        const badSymEnv = parseEnvFile(
-          'DEVICE_CODENAME="fake"\\nDEVICE_NAME="Fake"\\nKERNEL_BACKEND="mainline"\\nBOOT_HEADER_VERSION="4"\\nDEVICE_VERIFICATION_STATUS="experimental"\\nREQUIRED_DTB_SYMBOLS="firmware bad/sym"\\n',
-          {},
-          { strict: true },
-        );
-        try {
-          buildDeviceProfile("fake", badSymEnv, { devDir, enforceGate: true, repoRoot: tmp });
-          results.badDtbSymbolBlocked = false;
-        } catch (e) {
-          results.badDtbSymbolBlocked = /REQUIRED_DTB_SYMBOLS/i.test(e.message);
-        }
+        // 4b. Invalid or comma-separated REQUIRED_DTB_SYMBOLS tokens are blocked
+        results.badDtbSymbolBlocked = ["firmware bad/sym", "firmware,arch_timer"].every((badVal) => {
+          const badSymEnv = parseEnvFile(
+            'DEVICE_CODENAME="fake"\\nDEVICE_NAME="Fake"\\nKERNEL_BACKEND="mainline"\\nBOOT_HEADER_VERSION="4"\\nDEVICE_VERIFICATION_STATUS="experimental"\\nREQUIRED_DTB_SYMBOLS="' +
+              badVal +
+              '"\\n',
+            {},
+            { strict: true },
+          );
+          try {
+            buildDeviceProfile("fake", badSymEnv, { devDir, enforceGate: true, repoRoot: tmp });
+            return false;
+          } catch (e) {
+            return /REQUIRED_DTB_SYMBOLS/i.test(e.message);
+          }
+        });
 
         // 5. Stage 7 OTA/WebUSB, cross-slot default, and avb_hash_footer mismatches are rejected
         const stage7Errors = validateHardwareVerificationRecord(

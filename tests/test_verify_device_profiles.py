@@ -125,6 +125,8 @@ class TestVerifyDeviceProfiles(unittest.TestCase):
             'REQUIRED_DTB_SYMBOLS="firmware $$"\n',
             'FOO="$$"\n',
             'FOO="$?"\n',
+            'FOO="${0:-label}"\n',
+            "FOO=${1:-label}\n",
             'KERNEL_BACKEND="${PORT_BACKEND:-grapheneos-6.1}"\n',
             'DEVICE_CODENAME="${DEV:-raven}"\n',
         ]
@@ -210,21 +212,23 @@ class TestVerifyDeviceProfiles(unittest.TestCase):
                 with self.assertRaises(SystemExit):
                     ufw_mod.assert_supported_firmware_device("badfw")
 
-            # 5. Invalid REQUIRED_DTB_SYMBOLS token (non-identifier / special chars) fails the gate
-            bad_sym_dir = _write_synthetic_device(
-                root,
-                "badsym",
-                [
-                    'DEVICE_CODENAME="badsym"',
-                    'DEVICE_NAME="Bad DTB Symbol"',
-                    'KERNEL_BACKEND="mainline"',
-                    'BOOT_HEADER_VERSION="4"',
-                    'DEVICE_VERIFICATION_STATUS="experimental"',
-                    'REQUIRED_DTB_SYMBOLS="firmware bad/sym"',
-                ],
-            )
-            sym_errs = vdp.validate_device_profile_dir(bad_sym_dir, {}, crosscheck_bash=False)
-            self.assertTrue(any("invalid REQUIRED_DTB_SYMBOLS token" in e for e in sym_errs), sym_errs)
+            # 5. Invalid or comma-separated REQUIRED_DTB_SYMBOLS tokens fail the gate
+            for bad_val in ("firmware bad/sym", "firmware,arch_timer"):
+                with self.subTest(bad_dtb_symbols=bad_val):
+                    bad_sym_dir = _write_synthetic_device(
+                        root,
+                        "badsym",
+                        [
+                            'DEVICE_CODENAME="badsym"',
+                            'DEVICE_NAME="Bad DTB Symbol"',
+                            'KERNEL_BACKEND="mainline"',
+                            'BOOT_HEADER_VERSION="4"',
+                            'DEVICE_VERIFICATION_STATUS="experimental"',
+                            f'REQUIRED_DTB_SYMBOLS="{bad_val}"',
+                        ],
+                    )
+                    sym_errs = vdp.validate_device_profile_dir(bad_sym_dir, {}, crosscheck_bash=False)
+                    self.assertTrue(any("invalid REQUIRED_DTB_SYMBOLS token" in e for e in sym_errs), sym_errs)
 
     def test_verified_without_hardware_record_is_blocked(self) -> None:
         base_versions = {"GRAPHENEOS_KERNEL_6_1_COMMIT": "0123456789abcdef0123456789abcdef01234567"}
