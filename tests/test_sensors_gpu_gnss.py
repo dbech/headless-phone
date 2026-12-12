@@ -1271,6 +1271,38 @@ class TestGPU(unittest.TestCase):
             self.assertEqual(st_none["backend"], "none")
             self.assertFalse(st_none["ready"])
 
+            # Qualcomm Adreno mainline DRM (e.g. Pixel 4 SM8150 2c00000.gpu / msm) -> backend == "adreno" (NOT powervr)
+            adr_dev = root / "adr_dev"
+            (adr_dev / "dri").mkdir(parents=True)
+            (adr_dev / "dri" / "renderD128").write_text("", encoding="utf-8")
+            adr_sys = root / "adr_sys"
+            (adr_sys / "class" / "drm" / "renderD128" / "device").mkdir(parents=True)
+            (adr_sys / "class" / "drm" / "renderD128" / "device" / "uevent").write_text("DRIVER=msm\n", encoding="utf-8")
+            plat_gpu = adr_sys / "devices" / "platform" / "2c00000.gpu"
+            (plat_gpu / "of_node").mkdir(parents=True)
+            (plat_gpu / "uevent").write_text("DRIVER=adreno\n", encoding="utf-8")
+            (plat_gpu / "of_node" / "compatible").write_bytes(b"qcom,adreno-640.1\x00qcom,adreno\x00")
+            df_gpu = adr_sys / "class" / "devfreq" / "2c00000.gpu"
+            df_gpu.mkdir(parents=True)
+            (df_gpu / "cur_freq").write_text("257000000\n", encoding="utf-8")
+            (df_gpu / "min_freq").write_text("257000000\n", encoding="utf-8")
+            (df_gpu / "max_freq").write_text("585000000\n", encoding="utf-8")
+            (df_gpu / "governor").write_text("msm-adreno-tz\n", encoding="utf-8")
+            self.assertIsNone(gpu.discover_powervr_platform(adr_sys))
+            st_adr = gpu.read_gpu_status(
+                runtime_dir=root / "rt",
+                lib_dir=root / "no_lib",
+                dev_dir=adr_dev,
+                sysfs_root=adr_sys,
+                vendor_dir=root / "no_vendor",
+                bionic_ready=False,
+            )
+            self.assertEqual(st_adr["backend"], "adreno")
+            self.assertEqual(st_adr["driver"], "msm")
+            self.assertTrue(st_adr["ready"])
+            self.assertEqual(st_adr["sysfs"]["cur_freq_mhz"], 257.0)
+            self.assertEqual(st_adr["sysfs"]["max_freq_mhz"], 585.0)
+
             # LF-only endings + worker.c OpenCL fallback chain & build.sh stubs
             for path in (
                 BIN_DIR / "gpu-ctl",

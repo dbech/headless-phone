@@ -1162,11 +1162,30 @@ def decode_access_units(
         heap_fd = os.open(dma_heap, os.O_RDWR | O_CLOEXEC)
 
         # 1. Configure OUTPUT (compressed bitstream) and CAPTURE (NN12 / NV12 / NM12)
+        requested_out_fcc = CODEC_FOURCC[codec]
         fmt_out = V4L2Format(type=V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE)
-        fmt_out.fmt.pix_mp.pixelformat = CODEC_FOURCC[codec]
+        fmt_out.fmt.pix_mp.pixelformat = requested_out_fcc
         fmt_out.fmt.pix_mp.num_planes = 1
         fmt_out.fmt.pix_mp.plane_fmt[0].sizeimage = src_buf_bytes
         _ioctl(dev_fd, VIDIOC_S_FMT, fmt_out)
+        negotiated_out_fcc = int(fmt_out.fmt.pix_mp.pixelformat)
+        if negotiated_out_fcc and negotiated_out_fcc != requested_out_fcc:
+            supported_fmts: list[str] = []
+            for idx in range(32):
+                fdsc = V4L2FmtDesc(index=idx, type=V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE)
+                try:
+                    _ioctl(dev_fd, VIDIOC_ENUM_FMT, fdsc)
+                except OSError:
+                    break
+                fcc = int(fdsc.pixelformat)
+                if fcc:
+                    supported_fmts.append(fourcc_to_str(fcc))
+            supp_text = ", ".join(supported_fmts) if supported_fmts else fourcc_to_str(negotiated_out_fcc)
+            raise RuntimeError(
+                f"hardware decoder {device} ({driver_name or 'v4l2-m2m'}) "
+                f"does not support codec '{codec}' ({fourcc_to_str(requested_out_fcc)}); "
+                f"driver clamped to {fourcc_to_str(negotiated_out_fcc)} (supported: {supp_text})"
+            )
         actual_src_sz = max(src_buf_bytes, fmt_out.fmt.pix_mp.plane_fmt[0].sizeimage)
 
         cap_candidates = (

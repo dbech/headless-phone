@@ -911,6 +911,57 @@ class TestHeadlessNfc(unittest.TestCase):
         self.assertEqual(tag_v["dsfid"], "0x01")
         self.assertEqual(tag_v["uid"], "E0:01:FF:EE:DD:CC:BB:AA")
 
+    def test_st54j_pixel4_i2c_detection_and_nci_protocol(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            (root / "proc" / "device-tree").mkdir(parents=True)
+            (root / "proc" / "device-tree" / "compatible").write_bytes(b"google,flame\x00qcom,sm8150\x00")
+
+            # Fake SM8150 i2c9 (a84000.i2c -> i2c-1) and TLMM pinctrl (3100000.pinctrl -> gpiochip3)
+            i2c_real = root / "sys" / "devices" / "platform" / "soc@0" / "a84000.i2c" / "i2c-1"
+            i2c_real.mkdir(parents=True)
+            (root / "sys" / "bus" / "i2c" / "devices").mkdir(parents=True)
+            (root / "sys" / "bus" / "i2c" / "devices" / "i2c-1").symlink_to(i2c_real)
+            gpio_real = root / "sys" / "devices" / "platform" / "soc@0" / "3100000.pinctrl" / "gpiochip3"
+            gpio_real.mkdir(parents=True)
+            (root / "sys" / "bus" / "gpio" / "devices").mkdir(parents=True)
+            (root / "sys" / "bus" / "gpio" / "devices" / "gpiochip3").symlink_to(gpio_real)
+            (root / "dev").mkdir(parents=True)
+            (root / "dev" / "i2c-1").write_text("", encoding="utf-8")
+            (root / "dev" / "gpiochip3").write_text("", encoding="utf-8")
+
+            cfg = nfc_mod.find_st54j_i2c_device(root=root)
+            self.assertIsNotNone(cfg)
+            assert cfg is not None
+            self.assertEqual(cfg["i2c_addr"], 0x08)
+            self.assertEqual(cfg["reset_gpio"], 21)
+            self.assertEqual(cfg["irq_gpio"], 47)
+            self.assertTrue(str(cfg["i2c_device"]).endswith("i2c-1"))
+            self.assertTrue(str(cfg["gpiochip"]).endswith("gpiochip3"))
+
+            # Auto-select picks st54j-i2c when neither /dev/st21nfc nor /sys/class/nfc exists
+            with unittest.mock.patch.object(nfc_mod.os.path, "exists", return_value=False):
+                backend, target = nfc_mod._select_backend(None, nfc_sysfs=root / "no-nfc", root=root)
+            self.assertEqual(backend, "st54j-i2c")
+            self.assertEqual(target["i2c_addr"], 0x08)
+
+            # Explicit spec parsing works cleanly
+            backend2, target2 = nfc_mod._select_backend("st54j:/dev/i2c-2:0x08:/dev/gpiochip4:21:47", root=root)
+            self.assertEqual(backend2, "st54j-i2c")
+            self.assertEqual(target2["i2c_device"], "/dev/i2c-2")
+            self.assertEqual(target2["gpiochip"], "/dev/gpiochip4")
+
+            # GPIO v2 line request struct size & offsets match Linux UAPI (592 bytes)
+            req = nfc_mod._pack_gpio_v2_line_request(21, nfc_mod.GPIO_V2_LINE_FLAG_OUTPUT, "nfc-ctl-rst")
+            self.assertEqual(len(req), 592)
+            self.assertEqual(struct.unpack_from("=I", req, 0)[0], 21)
+            self.assertEqual(struct.unpack_from("=Q", req, 288)[0], nfc_mod.GPIO_V2_LINE_FLAG_OUTPUT)
+            self.assertEqual(struct.unpack_from("=I", req, 560)[0], 1)
+
+            # Non-Pixel-4 board does NOT false-match st54j-i2c
+            (root / "proc" / "device-tree" / "compatible").write_bytes(b"sony,pdx223\x00qcom,sm8450\x00")
+            self.assertIsNone(nfc_mod.find_st54j_i2c_device(root=root))
+
 
 class TestHeadlessUwb(unittest.TestCase):
     def test_calibration_and_hex_u16_parsing(self) -> None:

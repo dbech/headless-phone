@@ -397,9 +397,10 @@ def _qcom_mpss_gnss_ready(
     rmtfs_bin: str | None = None,
     tqftpserv_bin: str | None = None,
 ) -> bool:
-    state = (_read_text(mpss_rp / "state") or "").lower()
-    if state == "running":
-        # Running MPSS with IPA bound (or active QMI LOC) is ready; require IPA on offline/running SM8450
+    compat = (_read_text(mpss_rp / "device" / "of_node" / "compatible") or "").lower()
+    requires_ipa = "sm8450" in compat
+
+    def _ipa_is_bound() -> bool:
         ipa_drv = sysfs_root / "bus" / "platform" / "drivers" / "ipa"
         if not ipa_drv.is_dir():
             return False
@@ -410,6 +411,13 @@ def _qcom_mpss_gnss_ready(
             )
         except OSError:
             return False
+
+    state = (_read_text(mpss_rp / "state") or "").lower()
+    if state == "running":
+        # Running MPSS is ready for QMI LOC; SM8450 additionally requires AP IPA to keep MPSS alive.
+        if requires_ipa and not _ipa_is_bound():
+            return False
+        return True
     fw = _read_text(mpss_rp / "firmware") or ""
     fw_rel = pathlib.PurePosixPath(fw) if fw else None
     fw_ok = False
@@ -425,17 +433,7 @@ def _qcom_mpss_gnss_ready(
         )
     if not fw_ok:
         return False
-    ipa_drv = sysfs_root / "bus" / "platform" / "drivers" / "ipa"
-    ipa_bound = False
-    if ipa_drv.is_dir():
-        try:
-            ipa_bound = any(
-                e.name not in ("bind", "unbind", "uevent", "module") and (e.is_dir() or e.is_symlink())
-                for e in ipa_drv.iterdir()
-            )
-        except OSError:
-            ipa_bound = False
-    if not ipa_bound:
+    if requires_ipa and not _ipa_is_bound():
         return False
     return bool(_which_tool("rmtfs", rmtfs_bin)) and bool(_which_tool("tqftpserv", tqftpserv_bin))
 

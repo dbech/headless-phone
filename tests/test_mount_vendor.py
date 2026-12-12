@@ -869,6 +869,35 @@ class TestHeadlessMountVendorLifecycle(unittest.TestCase):
             hmv.configure_qcom_bt_addr()
         self.assertEqual([c[0] for c in calls], [hmv.MGMT_OP_READ_INDEX_LIST, hmv.MGMT_OP_READ_UNCONF_INDEX_LIST])
 
+    def test_configure_qcom_wifi_mac_writes_deterministic_laa_link(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            link_dir = pathlib.Path(td) / "network"
+            out1 = hmv.configure_qcom_wifi_mac(link_dir=link_dir, seed="test-machine-id-1234", reload_udev=False)
+            self.assertIsNotNone(out1)
+            assert out1 is not None
+            self.assertEqual(out1.name, "05-qcom-wifi-wlan0.link")
+            text1 = out1.read_text(encoding="utf-8")
+            self.assertIn("Driver=ath10k_snoc", text1)
+            self.assertIn("Name=wlan0", text1)
+            mac_line = [ln for ln in text1.splitlines() if ln.startswith("MACAddress=")][0]
+            mac = mac_line.split("=", 1)[1]
+            octets = [int(x, 16) for x in mac.split(":")]
+            self.assertEqual(len(octets), 6)
+            # Locally administered, unicast (bit 1 = 1, bit 0 = 0)
+            self.assertEqual(octets[0] & 0x03, 0x02)
+
+            # Idempotent on same seed, different on different seed
+            out2 = hmv.configure_qcom_wifi_mac(link_dir=link_dir, seed="test-machine-id-1234", reload_udev=False)
+            self.assertEqual(out2.read_text(encoding="utf-8"), text1)
+            out3 = hmv.configure_qcom_wifi_mac(link_dir=link_dir, seed="different-machine-id", reload_udev=False)
+            self.assertNotEqual(out3.read_text(encoding="utf-8"), text1)
+
+            # Missing seed skips without writing
+            empty_dir = pathlib.Path(td) / "empty"
+            with mock.patch.object(hmv, "_read_bt_addr_seed", return_value=None):
+                self.assertIsNone(hmv.configure_qcom_wifi_mac(link_dir=empty_dir, reload_udev=False))
+            self.assertFalse((empty_dir / "05-qcom-wifi-wlan0.link").exists())
+
     def test_stage_qcom_firmware_audioreach_tplg_fallback(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = pathlib.Path(td)
@@ -1472,6 +1501,115 @@ class TestHeadlessMountVendorLifecycle(unittest.TestCase):
             self.assertFalse((nagara_fw / "Data.msc").exists() or (nagara_fw / "Data.msc").is_symlink())
             self.assertEqual(pkg_file.read_text(encoding="utf-8"), '{"pkg":"debian"}')
             self.assertEqual(pkg_link.readlink(), pkg_target)
+
+    def test_pack_ath10k_board_2_and_flame_sm8150_staging(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            vendor_mnt = root / "vendor"
+            modem_b = root / "modem_b"
+            updates = root / "lib" / "firmware" / "updates"
+            fw_root = root / "lib" / "firmware"
+            (vendor_mnt / "firmware").mkdir(parents=True)
+            (modem_b / "image").mkdir(parents=True)
+            updates.mkdir(parents=True, exist_ok=True)
+            fw_root.mkdir(parents=True, exist_ok=True)
+
+            # Raw Pixel 4 WCN3998 BDF + GPU zap/SQE/GMU + BT firmware
+            bdf_payload = b"FLAME-WCN3998-BDF-PAYLOAD" + (b"\x5a" * 33)  # non-4B-aligned length
+            (vendor_mnt / "firmware" / "bdwlan-flame.bin").write_bytes(bdf_payload)
+            (vendor_mnt / "firmware" / "a630_sqe.fw").write_bytes(b"SQE630")
+            (vendor_mnt / "firmware" / "a640_gmu.bin").write_bytes(b"GMU640")
+            (vendor_mnt / "firmware" / "crbtfw21.tlv").write_bytes(b"BTFW21")
+            (vendor_mnt / "firmware" / "crnv21.bin").write_bytes(b"BTNV21")
+
+            def _write_elf(d: pathlib.Path, name: str, tag: bytes) -> None:
+                hdr = bytearray(84)
+                hdr[0:4] = b"\x7fELF"
+                hdr[4] = 1
+                struct.pack_into("<I", hdr, 28, 52)
+                struct.pack_into("<HH", hdr, 42, 32, 1)
+                struct.pack_into("<8I", hdr, 52, 0, 0, 0, 0, len(hdr), len(hdr), 0, 0)
+                hdr[80:84] = tag[:4].ljust(4, b"0")
+                (d / f"{name}.mdt").write_bytes(bytes(hdr))
+                (d / f"{name}.b00").write_bytes(bytes(hdr))
+
+            (vendor_mnt / "firmware" / "a640_zap.elf").write_bytes(b"\x7fELF_ZAP640")
+            # Synthetic split ELF for venus + modem + adsp + cdsp + ipa_fws
+            for base_dir, stem, tag in (
+                (modem_b / "image", "venus", b"VEN5"),
+                (modem_b / "image", "modem", b"MPSS"),
+                (modem_b / "image", "adsp", b"ADSP"),
+                (modem_b / "image", "cdsp", b"CDSP"),
+                (modem_b / "image", "ipa_fws", b"IPAF"),
+            ):
+                _write_elf(base_dir, stem, tag)
+            (vendor_mnt / "firmware" / "wlanmdsp.mbn").write_bytes(b"WLANMDSP")
+            (modem_b / "image" / "modemr.jsn").write_text('{"sr_version":1}', encoding="utf-8")
+
+            def _parse_ath10k_board2(path: pathlib.Path) -> dict[str, bytes]:
+                raw = path.read_bytes()
+                self.assertTrue(raw.startswith(hmv.ATH10K_BOARD_MAGIC))
+                pos = (len(hmv.ATH10K_BOARD_MAGIC) + 3) & ~3
+                entries: dict[str, bytes] = {}
+                while pos + 8 <= len(raw):
+                    ie_id, ie_len = struct.unpack_from("<II", raw, pos)
+                    pos += 8
+                    payload = raw[pos : pos + ie_len]
+                    pos += (ie_len + 3) & ~3
+                    if ie_id != hmv.ATH11K_BD_IE_BOARD:
+                        continue
+                    sub_pos = 0
+                    bname: str | None = None
+                    bdata: bytes | None = None
+                    while sub_pos + 8 <= len(payload):
+                        sid, slen = struct.unpack_from("<II", payload, sub_pos)
+                        sub_pos += 8
+                        sp = payload[sub_pos : sub_pos + slen]
+                        sub_pos += (slen + 3) & ~3
+                        if sid == hmv.ATH11K_BD_IE_BOARD_NAME:
+                            bname = sp.rstrip(b"\x00").decode("ascii")
+                        elif sid == hmv.ATH11K_BD_IE_BOARD_DATA:
+                            bdata = sp
+                    if bname is not None and bdata is not None:
+                        entries[bname] = bdata
+                return entries
+
+            # Direct pack_ath10k_board_2 round-trip check
+            b2_out = root / "board-2.bin"
+            written = hmv.pack_ath10k_board_2(
+                vendor_mnt / "firmware" / "bdwlan-flame.bin",
+                ("bus=snoc,qmi-board-id=ff", "bus=snoc,qmi-board-id=00"),
+                b2_out,
+            )
+            self.assertEqual(written, b2_out.stat().st_size)
+            parsed_b2 = _parse_ath10k_board2(b2_out)
+            self.assertEqual(parsed_b2["bus=snoc,qmi-board-id=ff"], bdf_payload)
+            self.assertEqual(parsed_b2["bus=snoc,qmi-board-id=00"], bdf_payload)
+
+            with mock.patch.object(hmv, "_mount_readonly_part", side_effect=lambda p, *_: modem_b if p == "modem" else None):
+                hmv.stage_qcom_firmware(
+                    subdir="qcom/sm8150/google/flame",
+                    vendor_mount=vendor_mnt,
+                    boot_device="1d84000.ufshc",
+                    preferred_suffix="_b",
+                    updates_root=updates,
+                    mount_base=root / "mnt",
+                    firmware_root=fw_root,
+                )
+
+            flame_upd = updates / "qcom" / "sm8150" / "google" / "flame"
+            flame_fw = fw_root / "qcom" / "sm8150" / "google" / "flame"
+            for name in ("a640_zap.mbn", "venus.mbn", "modem.mbn", "adsp.mbn", "cdsp.mbn", "ipa_fws.mbn"):
+                self.assertTrue((flame_upd / name).is_file(), f"missing {name}")
+            self.assertTrue((updates / "qcom" / "a630_sqe.fw").is_symlink())
+            self.assertTrue((updates / "qcom" / "a640_gmu.bin").is_symlink())
+            self.assertTrue((updates / "qca" / "crbtfw21.tlv").is_symlink())
+            self.assertTrue((updates / "qca" / "crnv21.bin").is_symlink())
+            self.assertTrue((flame_fw / "wlanmdsp.mbn").is_symlink())
+            self.assertTrue((flame_fw / "modemr.jsn").is_symlink())
+            staged_b2 = updates / "ath10k" / "WCN3990" / "hw1.0" / "board-2.bin"
+            self.assertTrue(staged_b2.is_file())
+            self.assertEqual(_parse_ath10k_board2(staged_b2)["bus=snoc,qmi-board-id=ff"], bdf_payload)
 
 
 if __name__ == "__main__":

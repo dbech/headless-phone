@@ -1369,10 +1369,30 @@ def _validate_gpt_copy(
             )
     else:
         if arr_lba <= last_usable or arr_lba + arr_sectors > last_disk_lba:
-            return (
-                None,
-                f"backup GPT entry array [{arr_lba}..{arr_lba + arr_sectors - 1}] falls outside metadata region [{last_usable + 1}..{last_disk_lba - 1}]",
-            )
+            # Qualcomm SM8150 / Pixel 4 ABL (c2f2) writes the backup entry array to the
+            # canonical end-of-disk slot (last_disk_lba - arr_sectors) while leaving
+            # backup_hdr.partition_entry_lba == 2 (copied from primary). Accept this
+            # exact quirk ONLY when arr_lba == 2 lies inside primary GPT metadata AND
+            # the canonical backup array slot has the exact matching entries_crc32.
+            canonical_bak_arr_lba = last_disk_lba - arr_sectors
+            if (
+                arr_lba == 2
+                and arr_lba + arr_sectors <= first_usable
+                and canonical_bak_arr_lba > last_usable
+            ):
+                cand_entries = _read_exact_at(fd, canonical_bak_arr_lba * sector_size, array_size)
+                if len(cand_entries) == array_size and (zlib.crc32(cand_entries) & 0xFFFFFFFF) == hdr["entries_crc32"]:
+                    arr_lba = canonical_bak_arr_lba
+                else:
+                    return (
+                        None,
+                        f"backup GPT entry array [{arr_lba}..{arr_lba + arr_sectors - 1}] falls outside metadata region [{last_usable + 1}..{last_disk_lba - 1}]",
+                    )
+            else:
+                return (
+                    None,
+                    f"backup GPT entry array [{arr_lba}..{arr_lba + arr_sectors - 1}] falls outside metadata region [{last_usable + 1}..{last_disk_lba - 1}]",
+                )
 
     arr_off = arr_lba * sector_size
     entries = bytearray(_read_exact_at(fd, arr_off, array_size))
@@ -1799,18 +1819,27 @@ def _detect_gpt_boundary_a(
     parsed_bak_hdr, _ = _parse_gpt_header_crc_only(raw_bak_hdr, sector_size=sector_size)
     if parsed_bak_hdr is None:
         return None, None, -1
+    canonical_bak_arr_lba = last_disk_lba - arr_sectors
+    bak_lba_field = parsed_bak_hdr["partition_entry_lba"]
+    bak_lba_valid = (
+        (bak_lba_field > pri_hdr["last_usable_lba"] and bak_lba_field + arr_sectors <= last_disk_lba)
+        or (
+            bak_lba_field == 2
+            and bak_lba_field + arr_sectors <= pri_hdr["first_usable_lba"]
+            and canonical_bak_arr_lba > pri_hdr["last_usable_lba"]
+        )
+    )
     bak_hdr_matches_static = (
         parsed_bak_hdr["reserved"] == 0
         and parsed_bak_hdr["my_lba"] == last_disk_lba
         and parsed_bak_hdr["alternate_lba"] == 1
         and all(parsed_bak_hdr[k] == pri_hdr[k] for k in _GPT_STATIC_HEADER_KEYS)
-        and parsed_bak_hdr["partition_entry_lba"] > pri_hdr["last_usable_lba"]
-        and parsed_bak_hdr["partition_entry_lba"] + arr_sectors <= last_disk_lba
+        and bak_lba_valid
         and parsed_bak_hdr["entries_crc32"] == pri_hdr["entries_crc32"]
     )
     if not bak_hdr_matches_static:
         return None, None, -1
-    bak_arr_lba = parsed_bak_hdr["partition_entry_lba"]
+    bak_arr_lba = canonical_bak_arr_lba if bak_lba_field == 2 else bak_lba_field
     raw_bak_entries = _read_exact_at(fd, bak_arr_lba * sector_size, arr_size)
     if len(raw_bak_entries) != arr_size:
         return None, None, -1
@@ -2154,6 +2183,16 @@ def mark_gpt_ab_fd(
         parsed_bak_hdr, _ = _parse_gpt_header_crc_only(raw_bak_hdr, sector_size=sector_size)
 
         if parsed_bak_hdr is not None:
+            canonical_bak_arr_lba = last_disk_lba - arr_sectors
+            bak_lba_field = parsed_bak_hdr["partition_entry_lba"]
+            bak_lba_valid = (
+                (bak_lba_field > pri_hdr["last_usable_lba"] and bak_lba_field + arr_sectors <= last_disk_lba)
+                or (
+                    bak_lba_field == 2
+                    and bak_lba_field + arr_sectors <= pri_hdr["first_usable_lba"]
+                    and canonical_bak_arr_lba > pri_hdr["last_usable_lba"]
+                )
+            )
             bak_hdr_matches_static = (
                 parsed_bak_hdr["reserved"] == 0
                 and parsed_bak_hdr["my_lba"] == last_disk_lba
@@ -2170,8 +2209,7 @@ def mark_gpt_ab_fd(
                         "header_size",
                     )
                 )
-                and parsed_bak_hdr["partition_entry_lba"] > pri_hdr["last_usable_lba"]
-                and parsed_bak_hdr["partition_entry_lba"] + arr_sectors <= last_disk_lba
+                and bak_lba_valid
             )
             if not bak_hdr_matches_static:
                 print(
@@ -2185,7 +2223,7 @@ def mark_gpt_ab_fd(
                     file=sys.stderr,
                 )
                 return 1
-            bak_arr_lba = parsed_bak_hdr["partition_entry_lba"]
+            bak_arr_lba = canonical_bak_arr_lba if bak_lba_field == 2 else bak_lba_field
             raw_bak_entries = _read_exact_at(fd, bak_arr_lba * sector_size, arr_size)
             if len(raw_bak_entries) != arr_size:
                 print(f"{log_prefix} ERROR: short read of backup GPT entry array on {label}", file=sys.stderr)

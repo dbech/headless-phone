@@ -22,6 +22,8 @@ MAX_CONCURRENT_CAMERAS = 2
 PUBLISHER_MARKER = "headless-frigate-camera"
 VALID_DETECTORS: tuple[str, ...] = ("tpu", "cpu", "onnx")
 DEFAULT_DETECTOR = "tpu"
+VALID_HWACCEL: tuple[str, ...] = ("none", "v4l2m2m-h264", "v4l2m2m-hevc")
+DEFAULT_HWACCEL = "none"
 DEFAULT_CPU_THREADS = 4
 MIN_CPU_THREADS = 1
 MAX_CPU_THREADS = 32
@@ -483,6 +485,15 @@ def resolve_rtsp_cameras(
     return resolved
 
 
+def _validate_hwaccel(hwaccel: str) -> str:
+    mode = hwaccel.strip().lower() if isinstance(hwaccel, str) else ""
+    if mode not in VALID_HWACCEL:
+        raise ValueError(
+            f"invalid --hwaccel {hwaccel!r} (expected one of: {', '.join(VALID_HWACCEL)})"
+        )
+    return mode
+
+
 def render_config_yml(
     cameras: list[tuple[str, str]],
     *,
@@ -498,9 +509,11 @@ def render_config_yml(
     onnx_model_type: str = DEFAULT_ONNX_MODEL_TYPE,
     onnx_width: int = DEFAULT_ONNX_WIDTH,
     onnx_height: int = DEFAULT_ONNX_HEIGHT,
+    hwaccel: str = DEFAULT_HWACCEL,
 ) -> str:
     """Render a Frigate 0.18 config.yml for the user's chosen detector and camera(s)."""
     det, threads = _validate_detector_options(detector, cpu_threads)
+    hwaccel_mode = _validate_hwaccel(hwaccel)
     onnx_path, onnx_type, onnx_w, onnx_h = _validate_onnx_options(
         det, onnx_model_path, onnx_model_type, onnx_width, onnx_height
     )
@@ -628,6 +641,22 @@ def render_config_yml(
                     "",
                 ]
             )
+
+    if hwaccel_mode != "none":
+        codec = "h264_v4l2m2m" if hwaccel_mode == "v4l2m2m-h264" else "hevc_v4l2m2m"
+        alt_codec = "hevc_v4l2m2m" if hwaccel_mode == "v4l2m2m-h264" else "h264_v4l2m2m"
+        lines.extend(
+            [
+                f"# Hardware V4L2 M2M video decode ({codec}, e.g. Qualcomm Venus 5.4 on Pixel 4 / flame).",
+                f"# Override per-camera with `hwaccel_args: [\"-c:v\", \"{alt_codec}\"]` for other codecs or",
+                "# `hwaccel_args: []` to decode a specific camera on CPU.",
+                "ffmpeg:",
+                "  hwaccel_args:",
+                "    - -c:v",
+                f"    - {codec}",
+                "",
+            ]
+        )
 
     if cameras:
         lines.append("go2rtc:")
@@ -1704,6 +1733,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_gen.add_argument("--onnx-model-type", default=DEFAULT_ONNX_MODEL_TYPE)
     sp_gen.add_argument("--onnx-width", type=int, default=DEFAULT_ONNX_WIDTH)
     sp_gen.add_argument("--onnx-height", type=int, default=DEFAULT_ONNX_HEIGHT)
+    sp_gen.add_argument("--hwaccel", choices=VALID_HWACCEL, default=DEFAULT_HWACCEL)
     sp_gen.add_argument("--width", type=int, default=DEFAULT_CAPTURE_WIDTH)
     sp_gen.add_argument("--height", type=int, default=DEFAULT_CAPTURE_HEIGHT)
     sp_gen.add_argument("--detect-width", type=int, default=None)
@@ -1774,6 +1804,7 @@ def main(argv: list[str] | None = None) -> int:
                 onnx_model_type=args.onnx_model_type,
                 onnx_width=args.onnx_width,
                 onnx_height=args.onnx_height,
+                hwaccel=args.hwaccel,
             )
             args.output.write_text(text, encoding="utf-8")
             return 0

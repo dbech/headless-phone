@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Pixel 6-10 GPU OpenCL Compute CLI (ARM Mali-G78 MP20 & PowerVR DXT).
+"""GPU Compute & DRM CLI (ARM Mali-G78 MP20, PowerVR DXT, and Qualcomm Adreno DRM).
 
-Supports two kernel GPU backends with automatic hardware detection:
+Supports three kernel GPU backends with automatic hardware detection:
   - `mali` (Pixel 6 / 6 Pro Tensor GS101): 20-core ARM Mali-G78 MP20
     (`/dev/mali0`, `/sys/devices/platform/1c500000.mali`) driven via
     `/vendor/lib64/libOpenCL.so` + `/vendor/lib64/egl/libGLES_mali.so`.
@@ -10,6 +10,11 @@ Supports two kernel GPU backends with automatic hardware detection:
     `/sys/class/devfreq/*gpu*`, `/dev/dri/renderD*`) driven via
     `/vendor/lib64/libOpenCL.so`, `/vendor/lib64/libPVROCL.so`, or
     `/vendor/lib64/libOpenCL-pixel.so`.
+  - `adreno` (Qualcomm Snapdragon mainline Linux `msm` DRM driver, e.g.
+    Pixel 4 `flame` Adreno 640 and Xperia 1 IV `pdx223` Adreno 730):
+    `/dev/dri/renderD*` + `/sys/class/devfreq/*gpu*` queried directly via
+    Linux `DRM_IOCTL_VERSION`, `DRM_IOCTL_MSM_GET_PARAM`, and `DRM_IOCTL_MSM_GEM_NEW`
+    with zero proprietary blobs or bionic runtime.
 
 Both backends execute directly on vanilla Debian arm64 Linux via Android's
 read-only `/vendor/lib64` OpenCL libraries and ephemeral read-only bionic
@@ -30,13 +35,21 @@ License: AGPL-3.0-only
 from __future__ import annotations
 
 import argparse
+import ctypes
 import importlib.util
 import json
 import os
 import pathlib
+import struct
 import subprocess
 import sys
+import time
 from typing import Any
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None  # type: ignore[assignment]
 
 DEFAULT_LIB_DIR = pathlib.Path("/usr/local/lib/headless-gpu")
 DEFAULT_RUNTIME_DIR = pathlib.Path("/run/headless-bionic")
@@ -65,6 +78,23 @@ ALL_GPU_VENDOR_LIBS: tuple[str, ...] = (
 )
 
 _POWERVR_DRIVER_TOKENS = ("pvrsrvkm", "powervr", "pvr")
+_ADRENO_DRIVER_TOKENS = ("adreno", "msm", "kgsl")
+
+# Linux DRM + MSM UAPI ioctls (include/uapi/drm/{drm,msm_drm}.h, 64-bit)
+DRM_IOCTL_VERSION = 0xC0406400        # _IOWR('d', 0x00, struct drm_version [64])
+DRM_IOCTL_GEM_CLOSE = 0x40086409      # _IOW ('d', 0x09, struct drm_gem_close [8])
+DRM_IOCTL_MSM_GET_PARAM = 0xC0186440  # _IOWR('d', 0x40, struct drm_msm_param [24])
+DRM_IOCTL_MSM_GEM_NEW = 0xC0106442    # _IOWR('d', 0x42, struct drm_msm_gem_new [16])
+
+MSM_PIPE_3D0 = 0x10
+MSM_PARAM_GPU_ID = 0x01
+MSM_PARAM_GMEM_SIZE = 0x02
+MSM_PARAM_CHIP_ID = 0x03
+MSM_PARAM_MAX_FREQ = 0x04
+MSM_PARAM_TIMESTAMP = 0x05
+MSM_PARAM_GMEM_BASE = 0x06
+MSM_PARAM_NR_RINGS = 0x07
+MSM_BO_CACHED = 0x00010000
 
 
 def _load_bionic_helper() -> Any:
@@ -295,6 +325,201 @@ def discover_mali_sysfs(
     return None
 
 
+def _is_adreno_platform(path: pathlib.Path) -> bool:
+    drv = (_read_driver_name(path) or "").lower()
+    if drv in _ADRENO_DRIVER_TOKENS:
+        return True
+    compat = [c.lower() for c in _read_of_compatible(path)]
+    return any("qcom,adreno" in c or "qcom,kgsl" in c for c in compat)
+
+
+def discover_adreno_platform(sysfs_root: pathlib.Path = DEFAULT_SYSFS_ROOT) -> pathlib.Path | None:
+    """Discover a Qualcomm Adreno GPU platform device (`/sys/devices/platform/*.gpu`)."""
+    plat_root = sysfs_root / "devices" / "platform"
+    if not plat_root.is_dir():
+        return None
+    for cand in sorted(plat_root.glob("*.gpu"), key=lambda p: p.name):
+        if cand.is_dir() and _is_adreno_platform(cand):
+            return cand
+    soc_root = plat_root / "soc@0"
+    if soc_root.is_dir():
+        for cand in sorted(soc_root.glob("*.gpu"), key=lambda p: p.name):
+            if cand.is_dir() and _is_adreno_platform(cand):
+                return cand
+    return None
+
+
+def discover_adreno_drm_render_node(
+    *,
+    dev_dir: pathlib.Path = DEFAULT_DEV_DIR,
+    sysfs_root: pathlib.Path = DEFAULT_SYSFS_ROOT,
+) -> tuple[pathlib.Path | None, str | None]:
+    """Discover a mainline Qualcomm `msm` DRM render node (`/dev/dri/renderD*`)."""
+    dri_dir = dev_dir / "dri"
+    if not dri_dir.is_dir():
+        return None, None
+    drm_class = sysfs_root / "class" / "drm"
+    for rnode in sorted(dri_dir.glob("renderD*"), key=lambda p: p.name):
+        dev_sys = drm_class / rnode.name / "device"
+        drv = _read_driver_name(dev_sys) if dev_sys.exists() else None
+        if (drv or "").lower() in ("msm", "adreno"):
+            return rnode, drv
+    return None, None
+
+
+def read_adreno_sysfs(
+    *,
+    platform_dir: pathlib.Path | None = None,
+    devfreq_dir: pathlib.Path | None = None,
+    sysfs_root: pathlib.Path = DEFAULT_SYSFS_ROOT,
+) -> dict[str, Any]:
+    """Read live Qualcomm Adreno devfreq and thermal telemetry from sysfs."""
+    plat = platform_dir if platform_dir is not None else discover_adreno_platform(sysfs_root)
+    df = devfreq_dir if devfreq_dir is not None else discover_powervr_devfreq(sysfs_root, plat)
+    plat_present = bool(plat is not None and plat.is_dir())
+    df_present = bool(df is not None and df.is_dir())
+
+    cur_hz = _read_int(df / "cur_freq") if df_present and df is not None else None
+    min_hz = _read_int(df / "min_freq") if df_present and df is not None else None
+    max_hz = _read_int(df / "max_freq") if df_present and df is not None else None
+    governor = _read_text(df / "governor") if df_present and df is not None else None
+    trans_stat_present = bool(df_present and df is not None and (df / "trans_stat").is_file())
+
+    avail_mhz: list[float] = []
+    if df_present and df is not None:
+        raw_avail = _read_text(df / "available_frequencies")
+        if raw_avail:
+            for tok in raw_avail.split():
+                try:
+                    mhz = _devfreq_hz_to_mhz(int(tok, 0))
+                    if mhz is not None and mhz not in avail_mhz:
+                        avail_mhz.append(mhz)
+                except ValueError:
+                    continue
+
+    thermal = find_gpu_thermal_zone(("gpu0-usr", "gpuss-0-usr", "gpu-thermal", "GPU"), sysfs_root=sysfs_root)
+    return {
+        "sysfs_present": plat_present or df_present,
+        "platform_path": str(plat) if plat_present and plat is not None else None,
+        "devfreq_path": str(df) if df_present and df is not None else None,
+        "driver": (_read_driver_name(plat) if plat_present else None) or "msm",
+        "compatible": _read_of_compatible(plat) if plat_present and plat is not None else [],
+        "cur_freq_hz": cur_hz,
+        "min_freq_hz": min_hz,
+        "max_freq_hz": max_hz,
+        "cur_freq_mhz": _devfreq_hz_to_mhz(cur_hz),
+        "min_freq_mhz": _devfreq_hz_to_mhz(min_hz),
+        "max_freq_mhz": _devfreq_hz_to_mhz(max_hz),
+        "available_frequencies_mhz": avail_mhz,
+        "governor": governor,
+        "trans_stat_present": trans_stat_present,
+        "thermal_zone": thermal,
+    }
+
+
+def _msm_get_param(fd: int, param: int, pipe: int = MSM_PIPE_3D0) -> int | None:
+    assert fcntl is not None
+    buf = bytearray(struct.pack("=IIQII", pipe, param, 0, 0, 0))
+    try:
+        fcntl.ioctl(fd, DRM_IOCTL_MSM_GET_PARAM, buf)
+    except OSError:
+        return None
+    return int(struct.unpack_from("=IIQII", buf, 0)[2])
+
+
+def query_adreno_drm_info(render_node: pathlib.Path) -> dict[str, Any]:
+    """Query live Qualcomm `msm` DRM driver version, Adreno GPU params, timestamp tick, and GEM alloc."""
+    if fcntl is None:
+        raise RuntimeError("Adreno DRM access requires Linux")
+    try:
+        fd = os.open(str(render_node), os.O_RDWR)
+    except PermissionError:
+        fd = os.open(str(render_node), os.O_RDONLY)
+    try:
+        # 1. DRM_IOCTL_VERSION
+        name_buf = ctypes.create_string_buffer(64)
+        date_buf = ctypes.create_string_buffer(64)
+        desc_buf = ctypes.create_string_buffer(128)
+        ver_buf = bytearray(
+            struct.pack(
+                "=iii4xQQQQQQ",
+                0,
+                0,
+                0,
+                len(name_buf),
+                ctypes.addressof(name_buf),
+                len(date_buf),
+                ctypes.addressof(date_buf),
+                len(desc_buf),
+                ctypes.addressof(desc_buf),
+            )
+        )
+        drm_ver: dict[str, Any] = {}
+        try:
+            fcntl.ioctl(fd, DRM_IOCTL_VERSION, ver_buf)
+            maj, mn, pat, nlen, _, dlen, _, desclen, _ = struct.unpack("=iii4xQQQQQQ", ver_buf)
+            drm_ver = {
+                "driver_name": name_buf.raw[: min(nlen, len(name_buf))].split(b"\x00", 1)[0].decode("ascii", "replace"),
+                "driver_version": f"{maj}.{mn}.{pat}",
+                "driver_date": date_buf.raw[: min(dlen, len(date_buf))].split(b"\x00", 1)[0].decode("ascii", "replace"),
+                "driver_desc": desc_buf.raw[: min(desclen, len(desc_buf))].split(b"\x00", 1)[0].decode("ascii", "replace"),
+            }
+        except OSError:
+            pass
+
+        # 2. MSM hardware params + live always-on GPU timestamp check
+        gpu_id = _msm_get_param(fd, MSM_PARAM_GPU_ID)
+        chip_id = _msm_get_param(fd, MSM_PARAM_CHIP_ID)
+        gmem_size = _msm_get_param(fd, MSM_PARAM_GMEM_SIZE)
+        max_freq_hz = _msm_get_param(fd, MSM_PARAM_MAX_FREQ)
+        nr_rings = _msm_get_param(fd, MSM_PARAM_NR_RINGS)
+        ts0 = _msm_get_param(fd, MSM_PARAM_TIMESTAMP)
+        ts1: int | None = None
+        if ts0 is not None:
+            time.sleep(0.01)
+            ts1 = _msm_get_param(fd, MSM_PARAM_TIMESTAMP)
+
+        # 3. Live 4 KiB GEM buffer allocation & close operational check
+        gem_alloc_ok = False
+        gem_buf = bytearray(struct.pack("=QII", PAGE_SIZE, MSM_BO_CACHED, 0))
+        try:
+            fcntl.ioctl(fd, DRM_IOCTL_MSM_GEM_NEW, gem_buf)
+            _, _, handle = struct.unpack("=QII", gem_buf)
+            if handle:
+                close_buf = bytearray(struct.pack("=II", handle, 0))
+                fcntl.ioctl(fd, DRM_IOCTL_GEM_CLOSE, close_buf)
+                gem_alloc_ok = True
+        except OSError:
+            gem_alloc_ok = False
+
+        if gpu_id:
+            dev_name = f"Qualcomm Adreno {gpu_id}"
+        elif chip_id:
+            dev_name = f"Qualcomm Adreno (chip_id=0x{chip_id:08x})"
+        else:
+            dev_name = "Qualcomm Adreno DRM"
+
+        return {
+            "backend": "adreno",
+            "device": str(render_node),
+            "device_name": dev_name,
+            "device_vendor": "Qualcomm",
+            "drm": drm_ver,
+            "gpu_id": gpu_id,
+            "chip_id": f"0x{chip_id:08x}" if chip_id is not None else None,
+            "gmem_bytes": gmem_size,
+            "gmem_kib": round(gmem_size / 1024, 1) if gmem_size is not None else None,
+            "max_clock_mhz": _devfreq_hz_to_mhz(max_freq_hz),
+            "nr_rings": nr_rings,
+            "timestamp_start": ts0,
+            "timestamp_end": ts1,
+            "timestamp_ticking": bool(ts0 is not None and ts1 is not None and ts1 > ts0),
+            "gem_alloc_ok": gem_alloc_ok,
+        }
+    finally:
+        os.close(fd)
+
+
 def discover_powervr_platform(sysfs_root: pathlib.Path = DEFAULT_SYSFS_ROOT) -> pathlib.Path | None:
     """Discover the PowerVR GPU platform device (`/sys/devices/platform/*.gpu0` or `*.gpu`)."""
     plat_root = sysfs_root / "devices" / "platform"
@@ -303,7 +528,7 @@ def discover_powervr_platform(sysfs_root: pathlib.Path = DEFAULT_SYSFS_ROOT) -> 
     candidates: list[pathlib.Path] = []
     for pattern in ("*.gpu0", "*.gpu"):
         for cand in sorted(plat_root.glob(pattern), key=lambda p: p.name):
-            if cand.is_dir() and cand not in candidates:
+            if cand.is_dir() and not _is_adreno_platform(cand) and cand not in candidates:
                 candidates.append(cand)
     if not candidates:
         return None
@@ -560,13 +785,18 @@ def detect_gpu_backend(
     mali_dev: pathlib.Path | None = None,
     mali_sysfs: pathlib.Path | None = None,
 ) -> str:
-    """Detect GPU backend: `'mali'`, `'powervr'`, or `'none'`."""
-    if requested in ("mali", "powervr"):
+    """Detect GPU backend: `'mali'`, `'powervr'`, `'adreno'`, or `'none'`."""
+    if requested in ("mali", "powervr", "adreno"):
         return requested
 
     eff_mali_dev = mali_dev if mali_dev is not None else (dev_dir / "mali0")
     if eff_mali_dev.exists() or discover_mali_sysfs(sysfs_root=sysfs_root, mali_sysfs=mali_sysfs) is not None:
         return "mali"
+
+    adreno_render, _ = discover_adreno_drm_render_node(dev_dir=dev_dir, sysfs_root=sysfs_root)
+    adreno_plat = discover_adreno_platform(sysfs_root)
+    if adreno_render is not None or adreno_plat is not None:
+        return "adreno"
 
     pvr_plat = discover_powervr_platform(sysfs_root)
     pvr_df = discover_powervr_devfreq(sysfs_root, pvr_plat)
@@ -640,6 +870,35 @@ def read_gpu_status(
     opencl_lib = find_opencl_lib(vendor_dir)
     vendor_libs = discover_gpu_vendor_libs(vendor_dir)
     worker_present = (lib_dir / "headless-gpu-worker").is_file()
+
+    if backend == "adreno":
+        plat = discover_adreno_platform(sysfs_root)
+        df = discover_powervr_devfreq(sysfs_root, plat)
+        render_node, drm_driver = discover_adreno_drm_render_node(dev_dir=dev_dir, sysfs_root=sysfs_root)
+        sysfs = read_adreno_sysfs(platform_dir=plat, devfreq_dir=df, sysfs_root=sysfs_root)
+        dev_nodes = discover_gpu_device_nodes(dev_dir=dev_dir, sysfs_root=sysfs_root, platform_dir=plat)
+        device_present = bool(render_node is not None and render_node.exists())
+        data = {
+            "backend": "adreno",
+            "driver": drm_driver or sysfs.get("driver") or "msm",
+            "device": str(render_node) if render_node is not None else None,
+            "device_present": device_present,
+            "render_node": str(render_node) if render_node is not None else None,
+            "dri_dir": str(dev_dir / "dri") if (dev_dir / "dri").is_dir() else None,
+            "device_nodes": dev_nodes,
+            "platform_device": sysfs.get("platform_path"),
+            "devfreq_path": sysfs.get("devfreq_path"),
+            "opencl_lib": None,
+            "libopencl_present": False,
+            "libgles_mali_present": False,
+            "vendor_libs": vendor_libs,
+            "thermal_zone": sysfs.get("thermal_zone"),
+            "worker_present": worker_present,
+            "bionic_ready": bionic_ready,
+            "sysfs": sysfs,
+            "ready": device_present,
+        }
+        return data
 
     if backend == "powervr":
         plat = discover_powervr_platform(sysfs_root)
@@ -784,6 +1043,25 @@ def cmd_status(args: argparse.Namespace) -> int:
     sysfs = data["sysfs"]
     if args.json:
         print(json.dumps(data, indent=2))
+    elif data["backend"] == "adreno":
+        print(f"Qualcomm Adreno DRM GPU ({data['driver']}): {'READY' if data['ready'] else 'NOT READY'}")
+        print(f"  Render node:    {data['device'] or 'none'} ({'present' if data['device_present'] else 'missing'})")
+        if data.get("platform_device"):
+            print(f"  Platform dev:   {data['platform_device']}")
+        if data.get("devfreq_path"):
+            print(f"  Devfreq:        {data['devfreq_path']}")
+        if sysfs.get("cur_freq_mhz") is not None:
+            gov = f" gov={sysfs['governor']}" if sysfs.get("governor") else ""
+            print(
+                f"  Clock:          {sysfs['cur_freq_mhz']} MHz "
+                f"(min={sysfs.get('min_freq_mhz')} max={sysfs.get('max_freq_mhz')}{gov})"
+            )
+        if sysfs.get("available_frequencies_mhz"):
+            freqs = ", ".join(str(f) for f in sysfs["available_frequencies_mhz"])
+            print(f"  OPP table MHz:  {freqs}")
+        tz = data.get("thermal_zone")
+        if isinstance(tz, dict):
+            print(f"  Thermal zone:   {tz.get('type')} ({tz.get('zone')}) = {tz.get('temp_c')} C")
     elif data["backend"] == "powervr":
         print(f"PowerVR DXT OpenCL GPU ({data['driver']}): {'READY' if data['ready'] else 'NOT READY'}")
         print(f"  Render node:    {data['device'] or 'none'} ({'present' if data['device_present'] else 'missing'})")
@@ -837,6 +1115,30 @@ def cmd_status(args: argparse.Namespace) -> int:
 
 def cmd_info(args: argparse.Namespace) -> int:
     backend = detect_gpu_backend(requested=getattr(args, "backend", "auto"))
+    if backend == "adreno":
+        render_node, _ = discover_adreno_drm_render_node()
+        if render_node is None:
+            raise RuntimeError("Qualcomm Adreno DRM render node (/dev/dri/renderD*) not found")
+        data = query_adreno_drm_info(render_node)
+        data["sysfs"] = read_adreno_sysfs()
+        if args.json:
+            print(json.dumps(data, indent=2))
+        else:
+            drm = data.get("drm") or {}
+            print(f"GPU Device:     {data['device_name']} ({data['device_vendor']})")
+            print(f"Backend:        adreno ({drm.get('driver_name', 'msm')} {drm.get('driver_version', '')})".rstrip())
+            print(f"Render Node:    {data['device']}")
+            if data.get("chip_id"):
+                print(f"Chip ID:        {data['chip_id']}")
+            if data.get("max_clock_mhz") is not None:
+                print(f"Max Clock:      {data['max_clock_mhz']} MHz (rings={data.get('nr_rings')})")
+            if data.get("gmem_kib") is not None:
+                print(f"GMEM:           {data['gmem_kib']:.0f} KiB")
+            print(
+                f"Live Checks:    timestamp_ticking={data.get('timestamp_ticking')} "
+                f"gem_alloc_ok={data.get('gem_alloc_ok')}"
+            )
+        return 0
     data = _run_worker(args, ["info"])
     data["backend"] = backend
     data["sysfs"] = read_powervr_sysfs() if backend == "powervr" else read_mali_sysfs()
@@ -857,6 +1159,13 @@ def cmd_info(args: argparse.Namespace) -> int:
 
 
 def cmd_bench(args: argparse.Namespace) -> int:
+    backend = detect_gpu_backend(requested=getattr(args, "backend", "auto"))
+    if backend == "adreno":
+        raise RuntimeError(
+            "OpenCL SAXPY/FMA bench uses Pixel's bionic OpenCL worker; mainline Adreno exposes "
+            "DRM render (/dev/dri/renderD*) — use `gpu-ctl info` for live DRM/GEM checks or Mesa "
+            "Rusticl (`mesa-opencl-icd`, RUSTICL_ENABLE=freedreno) / Vulkan Turnip for compute."
+        )
     data = _run_worker(args, ["bench", str(args.elements), str(args.iters)])
     if args.json:
         print(json.dumps(data, indent=2))
@@ -874,6 +1183,12 @@ def cmd_bench(args: argparse.Namespace) -> int:
 
 
 def cmd_run(args: argparse.Namespace) -> int:
+    backend = detect_gpu_backend(requested=getattr(args, "backend", "auto"))
+    if backend == "adreno":
+        raise RuntimeError(
+            "OpenCL kernel execution uses Pixel's bionic OpenCL worker; on mainline Adreno use "
+            "Mesa Rusticl (`mesa-opencl-icd`, RUSTICL_ENABLE=freedreno) or Vulkan Turnip."
+        )
     cl_path = pathlib.Path(args.kernel_file).resolve()
     if not cl_path.is_file():
         raise FileNotFoundError(f"OpenCL kernel file not found: {cl_path}")
@@ -893,13 +1208,13 @@ def cmd_run(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="gpu-ctl",
-        description="Pixel 6-10 OpenCL Compute CLI (ARM Mali-G78 MP20 & PowerVR DXT)",
+        description="GPU Compute & DRM CLI (ARM Mali-G78 MP20, PowerVR DXT, and Qualcomm Adreno DRM)",
     )
     p.add_argument("--runtime-dir", default=str(DEFAULT_RUNTIME_DIR), help="Bionic runtime staging dir")
     p.add_argument("--lib-dir", default=str(DEFAULT_LIB_DIR), help="Worker install dir")
     p.add_argument(
         "--backend",
-        choices=("auto", "mali", "powervr"),
+        choices=("auto", "mali", "powervr", "adreno"),
         default="auto",
         help="GPU backend selection (default: auto)",
     )
@@ -913,15 +1228,25 @@ def build_parser() -> argparse.ArgumentParser:
     sub = p.add_subparsers(dest="command", required=True)
     p_setup = sub.add_parser("setup", help="Extract ephemeral bionic runtime from super")
     p_setup.add_argument("--force", action="store_true", help="Force re-extraction")
+    p_setup.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Emit JSON output")
     p_setup.set_defaults(func=cmd_setup)
 
-    sub.add_parser("teardown", help="Remove ephemeral bionic runtime").set_defaults(func=cmd_teardown)
-    sub.add_parser("status", help="Show GPU backend, kernel telemetry, and runtime status").set_defaults(func=cmd_status)
-    sub.add_parser("info", help="Query OpenCL device capabilities").set_defaults(func=cmd_info)
+    p_teardown = sub.add_parser("teardown", help="Remove ephemeral bionic runtime")
+    p_teardown.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Emit JSON output")
+    p_teardown.set_defaults(func=cmd_teardown)
+
+    p_status = sub.add_parser("status", help="Show GPU backend, kernel telemetry, and runtime status")
+    p_status.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Emit JSON output")
+    p_status.set_defaults(func=cmd_status)
+
+    p_info = sub.add_parser("info", help="Query GPU / OpenCL device capabilities")
+    p_info.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Emit JSON output")
+    p_info.set_defaults(func=cmd_info)
 
     p_bench = sub.add_parser("bench", help="Run SAXPY bandwidth and FP32 FMA GFLOPS benchmarks")
     p_bench.add_argument("--elements", type=int, default=1048576, help="SAXPY float count (default: 1048576)")
     p_bench.add_argument("--iters", type=int, default=20, help="SAXPY iterations (default: 20)")
+    p_bench.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Emit JSON output")
     p_bench.set_defaults(func=cmd_bench)
 
     p_run = sub.add_parser("run", help="Compile and execute a custom OpenCL C kernel")
@@ -930,6 +1255,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--size", type=int, default=1024, help="1D global work size (float32 elements)")
     p_run.add_argument("--input", default=None, help="Optional raw float32 input file (default: 0..N-1)")
     p_run.add_argument("--output", default=None, help="Optional raw float32 output file")
+    p_run.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Emit JSON output")
     p_run.set_defaults(func=cmd_run)
     return p
 

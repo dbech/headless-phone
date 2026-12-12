@@ -492,6 +492,12 @@ QCOM_FW_UPDATES_DIR = pathlib.Path("/lib/firmware/updates")
 QCOM_SUBDIR_RE = re.compile(r"^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*$")
 MAX_PIL_MBN_SIZE = 256 * 1024 * 1024  # 256 MiB sanity cap against hostile ELF offsets
 SERIALNO_RE = re.compile(r'(?:^|\s)androidboot\.serialno\s*=\s*"?([A-Za-z0-9_-]+)"?(?=$|\s)')
+ATH10K_BOARD_MAGIC = b"QCA-ATH10K-BOARD\x00"
+ATH10K_WCN3990_BOARD_NAMES = (
+    "bus=snoc,qmi-board-id=ff,qmi-chip-id=30224",
+    "bus=snoc,qmi-board-id=ff,qmi-chip-id=30214",
+    "bus=snoc,qmi-board-id=ff",
+)
 ATH11K_BOARD_MAGIC = b"QCA-ATH11K-BOARD\x00"
 ATH11K_BD_IE_BOARD = 0
 ATH11K_BD_IE_BOARD_NAME = 0
@@ -626,6 +632,41 @@ def extract_ath11k_bdf(board2_path: pathlib.Path, board_name: str, out_path: pat
 
     _atomic_write_bytes(out_path, found, mode=0o644)
     return len(found)
+
+
+def pack_ath10k_board_2(
+    bdf_path: pathlib.Path,
+    board_names: tuple[str, ...],
+    out_path: pathlib.Path,
+) -> int:
+    """Wrap a raw WCN3990/WCN3998 bdwlan*.bin into an ath10k board-2.bin TLV container.
+
+    Linux ath10k_snoc always searches board-2.bin across all firmware directories (including
+    Debian's generic /lib/firmware/ath10k/WCN3990/hw1.0/board-2.bin, which has an incompatible
+    SDM845 bus=snoc,qmi-board-id=ff entry) before ever falling back to board.bin. Wrapping the
+    device's read-only /vendor/firmware/bdwlan-<board>.bin into updates/.../board-2.bin ensures
+    ath10k_snoc loads the exact device-calibrated BDF without modifying Debian packages.
+    """
+    bdf_bytes = bdf_path.read_bytes()
+    if not bdf_bytes:
+        raise ValueError(f"{bdf_path} is empty")
+
+    def _pad4(raw: bytes) -> bytes:
+        rem = len(raw) & 3
+        return raw if rem == 0 else raw + (b"\x00" * (4 - rem))
+
+    def _pack_ie(ie_id: int, payload: bytes) -> bytes:
+        return struct.pack("<II", ie_id, len(payload)) + _pad4(payload)
+
+    parts = [_pad4(ATH10K_BOARD_MAGIC)]
+    for name in board_names:
+        name_bytes = name.encode("ascii")
+        inner = _pack_ie(ATH11K_BD_IE_BOARD_NAME, name_bytes) + _pack_ie(ATH11K_BD_IE_BOARD_DATA, bdf_bytes)
+        parts.append(_pack_ie(ATH11K_BD_IE_BOARD, inner))
+
+    container = b"".join(parts)
+    _atomic_write_bytes(out_path, container, mode=0o644)
+    return len(container)
 
 
 def _sha256_file(path: pathlib.Path) -> str:
@@ -1017,49 +1058,68 @@ def stage_qcom_firmware(
     # 1. Mount active slot's read-only modem and bluetooth FAT firmware partitions.
     modem_mnt = _mount_readonly_part("modem", boot_device, preferred_suffix, mount_base / "modem")
     bt_mnt = _mount_readonly_part("bluetooth", boot_device, preferred_suffix, mount_base / "bluetooth")
+    ven_fw = vendor_mount / "firmware"
+    ven_fw_ok = ven_fw.is_dir() and not ven_fw.is_symlink()
 
     # Compute a slot + SHA-256 content fingerprint so switching A/B slots or receiving a
     # factory OTA (even one preserving file sizes and mtimes) always invalidates cached
     # .mbn/.jsn files and regenerates them from the installed firmware.
+    pil_dsps = ("adsp", "cdsp", "slpi", "modem", "ipa_fws", "venus")
     stamp_path = target_dir / ".headless-stage-stamp.json"
     mirror_manifest_path = target_dir / ".headless-fw-mirror.json"
     prev_mirror_links = _load_mirror_manifest(mirror_manifest_path)
     fw_subdir = firmware_root / subdir_clean
-    managed_roots: tuple[pathlib.Path, ...] = (
-        (target_dir, mount_base, modem_mnt) if modem_mnt is not None else (target_dir, mount_base)
-    )
+    managed_roots_list: list[pathlib.Path] = [target_dir, mount_base]
+    if modem_mnt is not None:
+        managed_roots_list.append(modem_mnt)
+    if ven_fw_ok:
+        managed_roots_list.append(vendor_mount)
+    managed_roots: tuple[pathlib.Path, ...] = tuple(managed_roots_list)
+
+    def _collect_pil_fingerprint(root_dir: pathlib.Path, img_dir: pathlib.Path) -> tuple[list[list[object]], bool]:
+        entries: list[list[object]] = []
+        ok = True
+        if not img_dir.is_dir() or img_dir.is_symlink():
+            return entries, ok
+        for name in sorted(p.name for p in img_dir.iterdir()):
+            cand = img_dir / name
+            if not (
+                name.endswith(".jsn")
+                or name in ("wlanmdsp.mbn", "a640_zap.elf", "ipa_fws.elf")
+                or any(name == f"{d}.mdt" or name.startswith(f"{d}.b") for d in pil_dsps)
+            ):
+                continue
+            resolved = _safe_regular_source(root_dir, cand)
+            if resolved is None:
+                continue
+            try:
+                entries.append([name, resolved.stat().st_size, _sha256_file(resolved)])
+            except OSError:
+                ok = False
+        return entries, ok
+
     modem_entries: list[list[object]] = []
     modem_hash_ok = True
     if modem_mnt is not None:
-        modem_img = modem_mnt / "image"
-        if modem_img.is_dir() and not modem_img.is_symlink():
-            for name in sorted(p.name for p in modem_img.iterdir()):
-                cand = modem_img / name
-                if not (
-                    name.endswith(".jsn")
-                    or any(
-                        name == f"{d}.mdt" or name.startswith(f"{d}.b")
-                        for d in ("adsp", "cdsp", "slpi", "modem", "ipa_fws")
-                    )
-                ):
-                    continue
-                resolved = _safe_regular_source(modem_mnt, cand)
-                if resolved is None:
-                    continue
-                try:
-                    modem_entries.append([name, resolved.stat().st_size, _sha256_file(resolved)])
-                except OSError:
-                    modem_hash_ok = False
+        modem_entries, modem_hash_ok = _collect_pil_fingerprint(modem_mnt, modem_mnt / "image")
 
-    stamp_payload = json.dumps(
-        {
-            "slot": preferred_suffix or "",
-            "modem_files": modem_entries,
-        },
-        sort_keys=True,
-    )
+    vendor_pil_entries: list[list[object]] = []
+    vendor_hash_ok = True
+    if ven_fw_ok:
+        vendor_pil_entries, vendor_hash_ok = _collect_pil_fingerprint(vendor_mount, ven_fw)
+
+    stamp_dict: dict[str, object] = {
+        "slot": preferred_suffix or "",
+        "modem_files": modem_entries,
+    }
+    if vendor_pil_entries:
+        stamp_dict["vendor_pil_files"] = vendor_pil_entries
+    stamp_payload = json.dumps(stamp_dict, sort_keys=True)
+
+    has_pil_source = (modem_mnt is not None) or bool(vendor_pil_entries)
+    hashes_ok = modem_hash_ok and vendor_hash_ok
     cache_valid = False
-    if modem_mnt is not None and modem_hash_ok:
+    if has_pil_source and hashes_ok:
         try:
             if stamp_path.is_file() and not stamp_path.is_symlink():
                 cache_valid = stamp_path.read_text(encoding="utf-8") == stamp_payload
@@ -1092,28 +1152,46 @@ def stage_qcom_firmware(
                 except OSError as exc:
                     print(f"[mount-vendor] WARN: failed to remove stale staged file {stale}: {exc}", file=sys.stderr)
 
-    if modem_mnt is not None and (cache_valid or stamp_cleared):
-        modem_img = modem_mnt / "image"
+    if has_pil_source and (cache_valid or stamp_cleared):
+        pil_roots: list[tuple[pathlib.Path, pathlib.Path]] = []
+        if modem_mnt is not None:
+            pil_roots.append((modem_mnt, modem_mnt / "image"))
+        if ven_fw_ok:
+            pil_roots.append((vendor_mount, ven_fw))
+
         stage_ok = True
-        for dsp in ("adsp", "cdsp", "slpi", "modem", "ipa_fws"):
-            mdt = modem_img / f"{dsp}.mdt"
-            out_mbn = target_dir / f"{dsp}.mbn"
-            if _safe_regular_source(modem_mnt, mdt) is None:
+        staged_dsps: set[str] = set()
+        for src_root, img_dir in pil_roots:
+            if not img_dir.is_dir() or img_dir.is_symlink():
                 continue
-            try:
-                if cache_valid and out_mbn.is_file() and not out_mbn.is_symlink() and out_mbn.stat().st_size > 0:
+            for dsp in pil_dsps:
+                if dsp in staged_dsps:
                     continue
-                sz = pil_squash(mdt, out_mbn)
-                print(f"[mount-vendor] squashed {dsp}.mbn ({sz} bytes) -> {out_mbn}")
-            except (OSError, ValueError, OverflowError) as exc:
-                stage_ok = False
-                print(f"[mount-vendor] WARN: failed to squash {mdt}: {exc}", file=sys.stderr)
+                mdt = img_dir / f"{dsp}.mdt"
+                out_mbn = target_dir / f"{dsp}.mbn"
+                if _safe_regular_source(src_root, mdt) is None:
+                    continue
+                staged_dsps.add(dsp)
+                try:
+                    if cache_valid and out_mbn.is_file() and not out_mbn.is_symlink() and out_mbn.stat().st_size > 0:
+                        continue
+                    sz = pil_squash(mdt, out_mbn)
+                    print(f"[mount-vendor] squashed {dsp}.mbn ({sz} bytes) -> {out_mbn}")
+                except (OSError, ValueError, OverflowError) as exc:
+                    stage_ok = False
+                    print(f"[mount-vendor] WARN: failed to squash {mdt}: {exc}", file=sys.stderr)
 
         new_mirror_links: dict[str, str] = {}
-        if modem_img.is_dir() and not modem_img.is_symlink():
-            for jsn in sorted(modem_img.glob("*.jsn")):
-                if _safe_regular_source(modem_mnt, jsn) is None:
+        seen_jsn: set[str] = set()
+        for src_root, img_dir in pil_roots:
+            if not img_dir.is_dir() or img_dir.is_symlink():
+                continue
+            for jsn in sorted(img_dir.glob("*.jsn")):
+                if jsn.name in seen_jsn:
                     continue
+                if _safe_regular_source(src_root, jsn) is None:
+                    continue
+                seen_jsn.add(jsn.name)
                 dst_jsn = target_dir / jsn.name
                 try:
                     if not (cache_valid and dst_jsn.is_file() and not dst_jsn.is_symlink()):
@@ -1131,25 +1209,42 @@ def stage_qcom_firmware(
                     stage_ok = False
                     print(f"[mount-vendor] WARN: failed to copy {jsn.name}: {exc}", file=sys.stderr)
 
-            # Expose read-only modem carrier config trees (modem_pr, nvconfig, waipio, Data.msc)
-            # under /lib/firmware/<subdir>/ so tqftpserv serves /readonly/firmware/image/* cleanly.
-            for tftp_dir in ("modem_pr", "nvconfig", "waipio"):
-                src_dir = _safe_dir_source(modem_mnt, modem_img / tftp_dir)
-                if src_dir is not None and _mirror_fw_symlink(
-                    src_dir,
-                    fw_subdir / tftp_dir,
+        if modem_mnt is not None:
+            modem_img = modem_mnt / "image"
+            if modem_img.is_dir() and not modem_img.is_symlink():
+                # Expose read-only modem carrier config trees (modem_pr, nvconfig, waipio, Data.msc)
+                # under /lib/firmware/<subdir>/ so tqftpserv serves /readonly/firmware/image/* cleanly.
+                for tftp_dir in ("modem_pr", "nvconfig", "waipio"):
+                    src_dir = _safe_dir_source(modem_mnt, modem_img / tftp_dir)
+                    if src_dir is not None and _mirror_fw_symlink(
+                        src_dir,
+                        fw_subdir / tftp_dir,
+                        owned_links=prev_mirror_links,
+                        managed_roots=managed_roots,
+                    ):
+                        new_mirror_links[tftp_dir] = str(src_dir)
+                data_msc = _safe_regular_source(modem_mnt, modem_img / "Data.msc")
+                if data_msc is not None and _mirror_fw_symlink(
+                    data_msc,
+                    fw_subdir / "Data.msc",
                     owned_links=prev_mirror_links,
                     managed_roots=managed_roots,
                 ):
-                    new_mirror_links[tftp_dir] = str(src_dir)
-            data_msc = _safe_regular_source(modem_mnt, modem_img / "Data.msc")
-            if data_msc is not None and _mirror_fw_symlink(
-                data_msc,
-                fw_subdir / "Data.msc",
-                owned_links=prev_mirror_links,
-                managed_roots=managed_roots,
-            ):
-                new_mirror_links["Data.msc"] = str(data_msc)
+                    new_mirror_links["Data.msc"] = str(data_msc)
+
+        if ven_fw_ok:
+            # Expose monolithic WCN3990 wlanmdsp.mbn under both updates/<subdir>/ and
+            # /lib/firmware/<subdir>/ so MPSS/tqftpserv serves it cleanly on SM8150 boards.
+            wlanmdsp = _safe_regular_source(vendor_mount, ven_fw / "wlanmdsp.mbn")
+            if wlanmdsp is not None:
+                _symlink_fw(wlanmdsp, target_dir / "wlanmdsp.mbn")
+                if _mirror_fw_symlink(
+                    wlanmdsp,
+                    fw_subdir / "wlanmdsp.mbn",
+                    owned_links=prev_mirror_links,
+                    managed_roots=managed_roots,
+                ):
+                    new_mirror_links["wlanmdsp.mbn"] = str(wlanmdsp)
 
         if new_mirror_links:
             try:
@@ -1169,20 +1264,24 @@ def stage_qcom_firmware(
             except OSError:
                 pass
 
-        if stage_ok and modem_hash_ok and not cache_valid:
+        if stage_ok and hashes_ok and not cache_valid:
             try:
                 _atomic_write_bytes(stamp_path, stamp_payload.encode("utf-8"), mode=0o644)
             except OSError as exc:
                 print(f"[mount-vendor] WARN: failed to write stage stamp {stamp_path}: {exc}", file=sys.stderr)
 
-    # 2. Link GPU + WCN6855 board calibration files from read-only /vendor.
-    ven_fw = vendor_mount / "firmware"
-    ven_fw_ok = ven_fw.is_dir() and not ven_fw.is_symlink()
+    # 2. Link GPU + WCN3990/WCN6855 board calibration files from read-only /vendor.
+    wcn3990_bdf: pathlib.Path | None = None
     if ven_fw_ok:
-        zap = _safe_regular_source(vendor_mount, ven_fw / "a730_zap.mbn")
-        if zap is not None:
-            _symlink_fw(zap, target_dir / "a730_zap.mbn")
-        for gpu_fw in ("a730_sqe.fw", "gmu_gen70000.bin"):
+        for src_name, dst_name in (
+            ("a730_zap.mbn", "a730_zap.mbn"),
+            ("a640_zap.mbn", "a640_zap.mbn"),
+            ("a640_zap.elf", "a640_zap.mbn"),
+        ):
+            zap = _safe_regular_source(vendor_mount, ven_fw / src_name)
+            if zap is not None and not (target_dir / dst_name).exists():
+                _symlink_fw(zap, target_dir / dst_name)
+        for gpu_fw in ("a730_sqe.fw", "gmu_gen70000.bin", "a630_sqe.fw", "a640_gmu.bin"):
             src_gpu = _safe_regular_source(vendor_mount, ven_fw / gpu_fw)
             if src_gpu is not None:
                 _symlink_fw(src_gpu, updates_root / "qcom" / gpu_fw)
@@ -1190,6 +1289,27 @@ def stage_qcom_firmware(
             src_amp = _safe_regular_source(vendor_mount, amp_fw)
             if src_amp is not None:
                 _symlink_fw(src_amp, updates_root / "cirrus" / src_amp.name)
+        subdir_leaf = subdir_clean.rsplit("/", 1)[-1]
+        wcn3990_bdf = _safe_regular_source(vendor_mount, ven_fw / f"bdwlan-{subdir_leaf}.bin")
+        if wcn3990_bdf is not None:
+            ath10k_dir = updates_root / "ath10k" / "WCN3990" / "hw1.0"
+            _symlink_fw(wcn3990_bdf, ath10k_dir / "board.bin")
+            ath10k_board2 = ath10k_dir / "board-2.bin"
+            try:
+                need_pack = (
+                    ath10k_board2.is_symlink()
+                    or not ath10k_board2.is_file()
+                    or ath10k_board2.stat().st_size == 0
+                    or not cache_valid
+                )
+                if need_pack:
+                    sz = pack_ath10k_board_2(wcn3990_bdf, ATH10K_WCN3990_BOARD_NAMES, ath10k_board2)
+                    print(f"[mount-vendor] packed WCN3990/WCN3998 board-2.bin ({sz} bytes) -> {ath10k_board2}")
+            except (OSError, ValueError) as exc:
+                print(f"[mount-vendor] WARN: failed to pack WCN3990 board-2.bin: {exc}", file=sys.stderr)
+            wlanmdsp_ath10k = _safe_regular_source(vendor_mount, ven_fw / "wlanmdsp.mbn")
+            if wlanmdsp_ath10k is not None:
+                _symlink_fw(wlanmdsp_ath10k, ath10k_dir / "wlanmdsp.mbn")
 
     # Detect device WCN6855 board_id (e.g. bdwlan.e8d -> 0x8d) for Bluetooth NVM selection.
     # Do NOT symlink Android WLAN.HSP.2.0 bdwlan.eXX or regdb.bin over Linux ath11k's
@@ -1197,7 +1317,7 @@ def stage_qcom_firmware(
     # Instead, extract the matching reference WCN6855 hw2.1 BDF from Debian's board-2.bin
     # as board.bin fallback for OEM board_ids not yet indexed in board-2.bin.
     board_hex: str | None = None
-    if ven_fw_ok:
+    if ven_fw_ok and wcn3990_bdf is None:
         bd_matches = sorted(
             p for p in ven_fw.glob("bdwlan.e[0-9a-f][0-9a-f]") if _safe_regular_source(vendor_mount, p) is not None
         )
@@ -1212,7 +1332,7 @@ def stage_qcom_firmware(
 
     ath11k_src_board2 = firmware_root / "ath11k" / "WCN6855" / "hw2.1" / "board-2.bin"
     ath11k_dst_board = updates_root / "ath11k" / "WCN6855" / "hw2.1" / "board.bin"
-    if _safe_regular_source(firmware_root, ath11k_src_board2) is not None:
+    if wcn3990_bdf is None and _safe_regular_source(firmware_root, ath11k_src_board2) is not None:
         try:
             need_extract = (
                 ath11k_dst_board.is_symlink()
@@ -1233,7 +1353,8 @@ def stage_qcom_firmware(
         except OSError:
             pass
 
-    # 3. Link Qualcomm Bluetooth rampatch + board NVM from read-only bluetooth partition.
+    # 3. Link Qualcomm Bluetooth rampatch + board NVM from read-only bluetooth partition
+    #    (WCN6855 on SM8450) or /vendor/firmware (WCN3990 on SM8150 Pixel 4).
     if bt_mnt is not None:
         bt_img = bt_mnt / "image"
         if bt_img.is_dir() and not bt_img.is_symlink():
@@ -1247,6 +1368,11 @@ def stage_qcom_firmware(
             bt_nv_gen = _safe_regular_source(bt_mnt, bt_img / "hpnv21.bin")
             if bt_nv_gen is not None:
                 _symlink_fw(bt_nv_gen, updates_root / "qca" / "wcnhpnv21.bin")
+    elif ven_fw_ok:
+        for bt_file in ("crbtfw21.tlv", "crnv21.bin"):
+            src_bt = _safe_regular_source(vendor_mount, ven_fw / bt_file)
+            if src_bt is not None:
+                _symlink_fw(src_bt, updates_root / "qca" / bt_file)
 
     # 4. Optional AudioReach topology fallback symlink (e.g. dst_rel=src_rel under /lib/firmware).
     tplg_spec = audioreach_tplg.strip()
@@ -1412,6 +1538,51 @@ def _parse_mgmt_index_list(body: bytes) -> tuple[int, ...]:
     return struct.unpack_from(f"<{count}H", body, 2)
 
 
+def configure_qcom_wifi_mac(
+    link_dir: pathlib.Path = pathlib.Path("/run/systemd/network"),
+    seed: str | None = None,
+    reload_udev: bool = True,
+) -> pathlib.Path | None:
+    """Assign a deterministic locally-administered MAC for ath10k_snoc wlan0.
+
+    WCN3990/WCN3998 SNOC Wi-Fi receives an all-zero MAC from QMI when factory
+    persist calibration is intentionally left untouched, causing ath10k_snoc to
+    pick a new random MAC every boot and churn DHCP leases. Writing a runtime
+    systemd.link drop-in before modprobing ath10k_snoc keeps the interface named
+    wlan0 with a stable per-device LAA MAC without affecting ath11k_pci or USB
+    Wi-Fi adapters.
+    """
+    dev_seed = seed if seed is not None else _read_bt_addr_seed()
+    if not dev_seed:
+        print(
+            "[mount-vendor] WARN: no unique machine-id or serial found; skipping ath10k_snoc MAC setup",
+            file=sys.stderr,
+        )
+        return None
+    digest = bytearray(hashlib.sha256(b"headless-phone-wifi:" + dev_seed.encode("utf-8")).digest()[:6])
+    digest[0] = (digest[0] | 0x02) & 0xFE
+    mac = ":".join(f"{b:02x}" for b in digest)
+    dst = link_dir / "05-qcom-wifi-wlan0.link"
+    content = (
+        "# Auto-generated by mount-vendor for ath10k_snoc deterministic LAA MAC\n"
+        "[Match]\n"
+        "Driver=ath10k_snoc\n"
+        "Type=wlan\n\n"
+        "[Link]\n"
+        "Name=wlan0\n"
+        f"MACAddress={mac}\n"
+    )
+    try:
+        _atomic_write_bytes(dst, content.encode("utf-8"), mode=0o644)
+    except OSError as exc:
+        print(f"[mount-vendor] WARN: failed to write {dst}: {exc}", file=sys.stderr)
+        return None
+    if reload_udev:
+        subprocess.run(["/usr/bin/udevadm", "control", "--reload"], capture_output=True, text=True, check=False)
+    print(f"[mount-vendor] configured ath10k_snoc deterministic MAC={mac} ({dst})")
+    return dst
+
+
 def configure_qcom_bt_addr() -> None:
     """Assign a deterministic locally-administered BD_ADDR if Qualcomm hci0 is unconfigured.
 
@@ -1474,6 +1645,7 @@ def read_config() -> dict[str, str]:
         "VENDOR_MODULES": "",
         "QCOM_FIRMWARE_SUBDIR": "",
         "QCOM_AUDIOREACH_TPLG": "",
+        "VENDOR_ALLOW_SLOT_FALLBACK": "",
     }
     for path_str in ("/etc/headless-phone/bootctrl.conf", "/etc/headless-phone/vendor.conf"):
         p = pathlib.Path(path_str)
@@ -1674,12 +1846,19 @@ def main(argv: list[str] | None = None) -> int:
     suffix = read_slot_suffix()
     qcom_subdir = cfg.get("QCOM_FIRMWARE_SUBDIR", "").strip()
     is_qcom = bool(qcom_subdir)
+    allow_fallback_raw = cfg.get("VENDOR_ALLOW_SLOT_FALLBACK", "").strip().lower()
+    if allow_fallback_raw in ("1", "true", "yes"):
+        allow_slot_fallback = True
+    elif allow_fallback_raw in ("0", "false", "no"):
+        allow_slot_fallback = False
+    else:
+        allow_slot_fallback = not is_qcom
     if not mount_vendor(
         super_dev,
         args.mountpoint,
         suffix,
         noexec=is_qcom,
-        allow_slot_fallback=not is_qcom,
+        allow_slot_fallback=allow_slot_fallback,
     ):
         return 1
 
@@ -1694,6 +1873,8 @@ def main(argv: list[str] | None = None) -> int:
 
     failed = 0
     if vendor_mods and not args.no_modprobe:
+        if qcom_subdir and "ath10k_snoc" in vendor_mods:
+            configure_qcom_wifi_mac()
         for mod in vendor_mods:
             mp = subprocess.run(["/sbin/modprobe", mod], capture_output=True, text=True, check=False)
             if mp.returncode != 0:

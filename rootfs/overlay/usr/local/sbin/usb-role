@@ -36,6 +36,23 @@ detect_role() {
       return 0
     fi
   done
+  # Fallback for peripheral-only UDCs (dr_mode="peripheral") that expose no
+  # /sys/class/typec/port* or /sys/class/usb_role/* switch at all.
+  local has_role_ctrl=0
+  for p in /sys/class/typec/port* /sys/class/usb_role/*; do
+    if [[ -e "${p}" ]]; then
+      has_role_ctrl=1
+      break
+    fi
+  done
+  if [[ "${has_role_ctrl}" -eq 0 ]]; then
+    for u in /sys/class/udc/*; do
+      if [[ -e "${u}" ]]; then
+        echo "device"
+        return 0
+      fi
+    done
+  fi
   echo "unknown"
 }
 

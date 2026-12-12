@@ -2043,7 +2043,11 @@ def inspect_boot_bundle_dir(
     dtb_holder = (
         "vendor_kernel_boot"
         if "vendor_kernel_boot" in plan_by_part
-        else ("vendor_boot" if "vendor_boot" in plan_by_part else None)
+        else (
+            "vendor_boot"
+            if "vendor_boot" in plan_by_part
+            else ("boot" if int(parsed_images.get("boot", {}).get("header_version") or 0) == 2 else None)
+        )
     )
     if dtb_holder is not None and (req_dtb_syms or "dtbo" in plan_by_part):
         try:
@@ -5555,16 +5559,21 @@ def cmd_apply(
                     )
 
                 imgs_by_part = {i["partition"]: i["path"] for i in boot_plan["images"]}
-                if (
-                    "vendor_boot" in imgs_by_part
-                    and "vendor_kernel_boot" not in imgs_by_part
-                    and (req_dtb_syms or "dtbo" in imgs_by_part)
-                ):
+                apply_dtb_holder = (
+                    "vendor_kernel_boot"
+                    if "vendor_kernel_boot" in imgs_by_part
+                    else (
+                        "vendor_boot"
+                        if "vendor_boot" in imgs_by_part
+                        else ("boot" if boot_plan.get("boot_header_version") == 2 and "boot" in imgs_by_part else None)
+                    )
+                )
+                if apply_dtb_holder is not None and (req_dtb_syms or "dtbo" in imgs_by_part):
                     try:
                         bootimg.verify_dtb_and_overlays(
-                            imgs_by_part["vendor_boot"],
+                            imgs_by_part[apply_dtb_holder],
                             imgs_by_part.get("dtbo"),
-                            vendor_boot_max_size=avb_orig_sizes.get("vendor_boot"),
+                            vendor_boot_max_size=avb_orig_sizes.get(apply_dtb_holder),
                             dtbo_max_size=avb_orig_sizes.get("dtbo"),
                             required_dtb_symbols=req_dtb_syms,
                         )

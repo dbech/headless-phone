@@ -266,7 +266,8 @@ class TestTpuZmqBridge(unittest.TestCase):
         self.assertIn("systemctl disable --now headless-frigate-tpu.service", setup_text)
         self.assertIn("systemctl restart frigate-tpu.service", setup_text)
         self.assertIn("systemctl restart frigate-camera.service", setup_text)
-        self.assertIn('docker compose -f "${STATE_DIR}/docker-compose.yml" restart frigate', setup_text)
+        self.assertIn('COMPOSE_ARGS=(-f "${STATE_DIR}/docker-compose.yml")', setup_text)
+        self.assertIn('docker compose "${COMPOSE_ARGS[@]}" restart frigate', setup_text)
 
         # User-chosen camera resolution (aliases, raw specs, custom names, topology guardrails)
         self.assertEqual(
@@ -3041,6 +3042,50 @@ class TestRangoFrigateSupport(unittest.TestCase):
         self.assertIn("front_inner", setup_text)
         self.assertNotIn("internal camera Frigate publishing is not supported", setup_text)
         self.assertIn("--no-camera", setup_text)
+
+
+class TestFlameVenusFrigateSupport(unittest.TestCase):
+    def test_render_config_v4l2m2m_hwaccel_options(self) -> None:
+        cfg_none = cfg_mod.render_config_yml(
+            [],
+            rtsp_cameras=[("front", "rtsp://192.0.2.10:554/stream1")],
+            detector="cpu",
+            cpu_threads=4,
+            hwaccel="none",
+        )
+        self.assertNotIn("hwaccel_args:", cfg_none)
+
+        cfg_h264 = cfg_mod.render_config_yml(
+            [],
+            rtsp_cameras=[("front", "rtsp://192.0.2.10:554/stream1")],
+            detector="cpu",
+            cpu_threads=4,
+            hwaccel="v4l2m2m-h264",
+        )
+        self.assertIn("ffmpeg:\n  hwaccel_args:\n    - -c:v\n    - h264_v4l2m2m\n", cfg_h264)
+
+        cfg_hevc = cfg_mod.render_config_yml(
+            [],
+            rtsp_cameras=[("front", "rtsp://192.0.2.10:554/stream1")],
+            detector="cpu",
+            cpu_threads=4,
+            hwaccel="v4l2m2m-hevc",
+        )
+        self.assertIn("ffmpeg:\n  hwaccel_args:\n    - -c:v\n    - hevc_v4l2m2m\n", cfg_hevc)
+
+        with self.assertRaises(ValueError):
+            cfg_mod.render_config_yml([], detector="cpu", hwaccel="bogus")
+
+    def test_setup_sh_and_udev_wire_qcom_venus_decoder(self) -> None:
+        setup_text = (REPO_ROOT / "examples" / "frigate" / "setup.sh").read_text(encoding="utf-8")
+        udev_text = (
+            REPO_ROOT / "rootfs" / "overlay" / "etc" / "udev" / "rules.d" / "90-headless-hw-access.rules"
+        ).read_text(encoding="utf-8")
+        self.assertIn("qcom-venus-decoder", udev_text)
+        self.assertIn('SYMLINK+="qcom-venus-decoder"', udev_text)
+        self.assertIn("--hwaccel", setup_text)
+        self.assertIn("docker-compose.override.yml", setup_text)
+        self.assertIn("/dev/qcom-venus-decoder", setup_text)
 
 
 if __name__ == "__main__":

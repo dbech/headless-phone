@@ -779,8 +779,9 @@ def verify_dtb_and_overlays(
 
     with vendor_boot_path.open("rb") as fp:
         vb_info = parse_boot_image_stream(fp, name=vendor_boot_path.name, max_size=vendor_boot_max_size)
-        if vb_info.get("format") != "vendor_boot":
-            raise ValueError(f"{vendor_boot_path.name}: expected VNDRBOOT image")
+        is_v2_boot = vb_info.get("format") == "boot" and int(vb_info.get("header_version") or 0) == 2
+        if vb_info.get("format") != "vendor_boot" and not is_v2_boot:
+            raise ValueError(f"{vendor_boot_path.name}: expected VNDRBOOT or Header v2 ANDROID! boot image")
         dtb_off = int(vb_info.get("dtb_offset") or 0)
         dtb_sz = int(vb_info.get("dtb_size") or 0)
         if dtb_sz <= 0 or not vb_info.get("dtb_valid"):
@@ -980,6 +981,9 @@ def parse_boot_image_stream(fp: BinaryIO, name: str = "", *, max_size: int | Non
                     "recovery_dtbo_offset": rec_dtbo_offset,
                     "dtb_size": dtb_size,
                     "dtb_offset": dtb_off,
+                    "dtb_valid": _is_valid_fdt_blob(fp, dtb_off, dtb_size, total_size, allow_concatenated=True)
+                    if dtb_size > 0
+                    else False,
                     "image_end_offset": min(image_end, total_size),
                     "kernel_addr": kernel_addr,
                     "ramdisk_addr": ramdisk_addr,

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""NFC reader CLI supporting both bare-metal ST21NFC / ST54L NCI 2.0 and Linux NFC Generic Netlink.
+"""NFC reader CLI supporting ST21NFC / ST54L NCI 2.0, Pixel 4 ST54J I2C NCI 2.0, and Linux NFC Generic Netlink.
 
 Backends (auto-selected):
   1. Pixel 6-10 (GS101 / Tensor G5) STMicroelectronics ST21NFC / ST54L
@@ -8,6 +8,10 @@ Backends (auto-selected):
      Xperia 1 IV `pdx223` NXP SN1X0 `nxp-nci_i2c` at `4-0028`) via pure-Python
      Linux Generic Netlink (`NETLINK_GENERIC`, family `"nfc"`) — zero external
      packages required.
+  3. Pixel 4 (`flame` / `coral`, SM8150 mainline) STMicroelectronics ST54J
+     (`st54j-i2c`) via direct NCI 2.0 over Linux `/dev/i2c-*` (`a84000.i2c` @ `0x08`)
+     and Linux GPIO cdev v2 (`3100000.pinctrl` reset=GPIO21, irq=GPIO47) — zero
+     out-of-tree kernel drivers required.
 
 Subcommands:
   - info: initialize/query NFC controller details, supported protocols, and driver info
@@ -46,6 +50,23 @@ DEFAULT_NFC_SYSFS = pathlib.Path("/sys/class/nfc")
 ST21NFC_GET_WAKEUP = 0x8004EA01
 ST21NFC_PULSE_RESET = 0x8004EA02
 ST21NFC_SET_POLARITY_RISING = 0x8004EA03
+
+# Linux I2C & GPIO character device v2 UAPI constants (uapi/linux/{i2c-dev,gpio}.h)
+I2C_SLAVE = 0x0703
+GPIO_V2_GET_LINE_IOCTL = 0xC250B407
+GPIO_V2_LINE_GET_VALUES_IOCTL = 0xC010B40E
+GPIO_V2_LINE_SET_VALUES_IOCTL = 0xC010B40F
+GPIO_V2_LINE_FLAG_INPUT = 1 << 2
+GPIO_V2_LINE_FLAG_OUTPUT = 1 << 3
+_GPIO_V2_LINE_REQ_SIZE = 592
+
+# Pixel 4 (flame/coral SM8150) ST54J hardware topology on mainline Linux
+PIXEL4_ST54J_COMPATS: tuple[str, ...] = ("google,flame", "google,coral")
+PIXEL4_ST54J_I2C_PARENT = "a84000.i2c"
+PIXEL4_ST54J_I2C_ADDR = 0x08
+PIXEL4_ST54J_PINCTRL = "3100000.pinctrl"
+PIXEL4_ST54J_RESET_GPIO = 21
+PIXEL4_ST54J_IRQ_GPIO = 47
 
 # Linux Netlink / Generic Netlink UAPI constants (include/uapi/linux/{netlink,genetlink,nfc}.h)
 AF_NETLINK = getattr(socket, "AF_NETLINK", 16)
@@ -363,6 +384,293 @@ class St21NfcClient:
             raise RuntimeError(f"RF_DISCOVER_MAP failed: {rsp_map.hex()}")
         # Poll NFC-A, NFC-B, NFC-F, NFC-V
         rsp_disc, _ = self.send_cmd(0x21, 0x03, b"\x04\x00\x01\x01\x01\x02\x01\x06\x01")
+        if len(rsp_disc) < 4 or rsp_disc[3] != 0:
+            raise RuntimeError(f"RF_DISCOVER failed: {rsp_disc.hex()}")
+
+
+# --- Pure-Python Pixel 4 ST54J I2C + GPIO cdev v2 NCI 2.0 backend ---
+
+
+def _pack_gpio_v2_line_request(offset: int, flags: int, consumer: str = "nfc-ctl") -> bytearray:
+    """Pack `struct gpio_v2_line_request` (592 bytes) for a single GPIO line."""
+    buf = bytearray(_GPIO_V2_LINE_REQ_SIZE)
+    struct.pack_into("=I", buf, 0, offset)
+    cb = consumer.encode("ascii", errors="ignore")[:31]
+    buf[256 : 256 + len(cb)] = cb
+    struct.pack_into("=Q", buf, 288, flags)
+    struct.pack_into("=I", buf, 560, 1)  # num_lines = 1
+    return buf
+
+
+def _read_dt_compatibles(root: pathlib.Path = pathlib.Path("/")) -> list[str]:
+    for rel in (
+        pathlib.Path("proc") / "device-tree" / "compatible",
+        pathlib.Path("sys") / "firmware" / "devicetree" / "base" / "compatible",
+    ):
+        p = root / rel
+        try:
+            if p.is_file():
+                raw = p.read_bytes()
+                return [s.decode("ascii", errors="ignore").strip().lower() for s in raw.split(b"\x00") if s]
+        except OSError:
+            continue
+    return []
+
+
+def _find_i2c_dev_for_controller(controller_name: str, root: pathlib.Path = pathlib.Path("/")) -> str | None:
+    i2c_sysfs = root / "sys" / "bus" / "i2c" / "devices"
+    if not i2c_sysfs.is_dir():
+        return None
+    for entry in sorted(i2c_sysfs.glob("i2c-*"), key=lambda p: p.name):
+        try:
+            resolved = str(entry.resolve())
+        except OSError:
+            resolved = str(entry)
+        if controller_name in resolved:
+            dev_node = root / "dev" / entry.name
+            if dev_node.exists():
+                return f"/dev/{entry.name}" if root == pathlib.Path("/") else str(dev_node)
+    return None
+
+
+def _find_gpiochip_for_controller(controller_name: str, root: pathlib.Path = pathlib.Path("/")) -> str | None:
+    gpio_sysfs = root / "sys" / "bus" / "gpio" / "devices"
+    if gpio_sysfs.is_dir():
+        for entry in sorted(gpio_sysfs.glob("gpiochip*"), key=lambda p: p.name):
+            try:
+                resolved = str(entry.resolve())
+            except OSError:
+                resolved = str(entry)
+            if controller_name in resolved:
+                dev_node = root / "dev" / entry.name
+                if dev_node.exists():
+                    return f"/dev/{entry.name}" if root == pathlib.Path("/") else str(dev_node)
+    return None
+
+
+def find_st54j_i2c_device(root: pathlib.Path = pathlib.Path("/")) -> dict[str, Any] | None:
+    """Detect Pixel 4 (`flame` / `coral`) ST54J NFC on mainline Linux `/dev/i2c-*` + GPIO cdev v2."""
+    compats = _read_dt_compatibles(root)
+    if not any(c in compats for c in PIXEL4_ST54J_COMPATS):
+        return None
+    i2c_dev = _find_i2c_dev_for_controller(PIXEL4_ST54J_I2C_PARENT, root=root)
+    gpiochip = _find_gpiochip_for_controller(PIXEL4_ST54J_PINCTRL, root=root)
+    if not i2c_dev or not gpiochip:
+        return None
+    return {
+        "i2c_device": i2c_dev,
+        "i2c_addr": PIXEL4_ST54J_I2C_ADDR,
+        "gpiochip": gpiochip,
+        "reset_gpio": PIXEL4_ST54J_RESET_GPIO,
+        "irq_gpio": PIXEL4_ST54J_IRQ_GPIO,
+    }
+
+
+def _parse_st54j_spec(spec: str, root: pathlib.Path = pathlib.Path("/")) -> dict[str, Any]:
+    """Parse `st54j:<i2c_dev>[:<addr>[:<gpiochip>[:<reset_gpio>[:<irq_gpio>]]]]`."""
+    body = spec[len("st54j:") :] if spec.startswith("st54j:") else spec
+    parts = [p for p in body.split(":") if p != ""]
+    detected = find_st54j_i2c_device(root=root) or {}
+    i2c_dev = parts[0] if len(parts) >= 1 else str(detected.get("i2c_device") or "/dev/i2c-1")
+    i2c_addr = int(parts[1], 0) if len(parts) >= 2 else int(detected.get("i2c_addr", PIXEL4_ST54J_I2C_ADDR))
+    gpiochip = parts[2] if len(parts) >= 3 else str(detected.get("gpiochip") or "/dev/gpiochip3")
+    reset_gpio = int(parts[3], 0) if len(parts) >= 4 else int(detected.get("reset_gpio", PIXEL4_ST54J_RESET_GPIO))
+    irq_gpio = int(parts[4], 0) if len(parts) >= 5 else int(detected.get("irq_gpio", PIXEL4_ST54J_IRQ_GPIO))
+    return {
+        "i2c_device": i2c_dev,
+        "i2c_addr": i2c_addr,
+        "gpiochip": gpiochip,
+        "reset_gpio": reset_gpio,
+        "irq_gpio": irq_gpio,
+    }
+
+
+class St54jI2cClient:
+    """Direct NCI 2.0 client for STMicroelectronics ST54J over Linux `/dev/i2c-*` + GPIO cdev v2."""
+
+    def __init__(
+        self,
+        i2c_device: str,
+        *,
+        i2c_addr: int = PIXEL4_ST54J_I2C_ADDR,
+        gpiochip: str = "/dev/gpiochip3",
+        reset_gpio: int = PIXEL4_ST54J_RESET_GPIO,
+        irq_gpio: int = PIXEL4_ST54J_IRQ_GPIO,
+    ) -> None:
+        if fcntl is None:
+            raise RuntimeError("ST54J I2C NFC access requires Linux")
+        self.i2c_device = i2c_device
+        self.i2c_addr = i2c_addr
+        self.gpiochip = gpiochip
+        self.reset_gpio = reset_gpio
+        self.irq_gpio = irq_gpio
+        self.i2c_fd = -1
+        self.reset_fd = -1
+        self.irq_fd = -1
+
+    def _request_gpio_line(self, chip_fd: int, offset: int, flags: int, consumer: str) -> int:
+        req = _pack_gpio_v2_line_request(offset, flags, consumer)
+        fcntl.ioctl(chip_fd, GPIO_V2_GET_LINE_IOCTL, req)
+        line_fd = struct.unpack_from("=i", req, 588)[0]
+        if line_fd < 0:
+            raise OSError(f"GPIO_V2_GET_LINE_IOCTL returned invalid fd {line_fd} for offset {offset}")
+        return line_fd
+
+    def _set_reset(self, high: bool) -> None:
+        val = bytearray(struct.pack("=QQ", 1 if high else 0, 1))
+        fcntl.ioctl(self.reset_fd, GPIO_V2_LINE_SET_VALUES_IOCTL, val)
+
+    def _irq_high(self) -> bool:
+        val = bytearray(struct.pack("=QQ", 0, 1))
+        fcntl.ioctl(self.irq_fd, GPIO_V2_LINE_GET_VALUES_IOCTL, val)
+        bits = struct.unpack_from("=Q", val, 0)[0]
+        return bool(bits & 1)
+
+    def _close_all(self) -> None:
+        for attr in ("i2c_fd", "reset_fd", "irq_fd"):
+            fd = getattr(self, attr)
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                setattr(self, attr, -1)
+
+    def __enter__(self) -> "St54jI2cClient":
+        chip_fd = -1
+        try:
+            chip_fd = os.open(self.gpiochip, os.O_RDWR)
+            self.reset_fd = self._request_gpio_line(chip_fd, self.reset_gpio, GPIO_V2_LINE_FLAG_OUTPUT, "nfc-ctl-rst")
+            self.irq_fd = self._request_gpio_line(chip_fd, self.irq_gpio, GPIO_V2_LINE_FLAG_INPUT, "nfc-ctl-irq")
+            os.close(chip_fd)
+            chip_fd = -1
+
+            self.i2c_fd = os.open(self.i2c_device, os.O_RDWR)
+            fcntl.ioctl(self.i2c_fd, I2C_SLAVE, self.i2c_addr)
+
+            # Hardware reset pulse (active-low on ST54J)
+            self._set_reset(False)
+            time.sleep(0.015)
+            self._set_reset(True)
+            time.sleep(0.06)
+
+            # Drain unsolicited post-reset NCI notifications (e.g. CORE_RESET_NTF)
+            while self.read_packet(0.1):
+                pass
+        except BaseException:
+            if chip_fd >= 0:
+                try:
+                    os.close(chip_fd)
+                except OSError:
+                    pass
+            self._close_all()
+            raise
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        if self.i2c_fd >= 0:
+            try:
+                self.send_cmd(0x21, 0x06, b"\x00", timeout=0.3)  # RF_DEACTIVATE IDLE
+            except Exception:
+                pass
+        self._close_all()
+
+    def read_packet(self, timeout: float = 0.5) -> bytes:
+        deadline = time.monotonic() + max(0.01, timeout)
+        while time.monotonic() < deadline:
+            if not self._irq_high():
+                time.sleep(0.002)
+                continue
+            try:
+                hdr = os.read(self.i2c_fd, 3)
+            except OSError as exc:
+                if exc.errno in (errno.EAGAIN, errno.EREMOTEIO, errno.ENXIO):
+                    time.sleep(0.005)
+                    continue
+                raise
+            if len(hdr) < 3 or hdr in (b"\xff\xff\xff", b"\x00\x00\x00"):
+                time.sleep(0.002)
+                continue
+            plen = hdr[2]
+            if plen == 0:
+                return hdr
+            body = os.read(self.i2c_fd, plen)
+            return hdr + body
+        return b""
+
+    def send_cmd(self, mt_gid: int, oid: int, payload: bytes = b"", timeout: float = 1.0) -> tuple[bytes, list[bytes]]:
+        """Send an NCI 2.0 command over I2C and wait for its matching response."""
+        pkt = bytes((mt_gid, oid, len(payload))) + payload
+        os.write(self.i2c_fd, pkt)
+        expected_rsp_hdr = bytes(((mt_gid & 0x0F) | 0x40, oid))
+        ntfs: list[bytes] = []
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            rx = self.read_packet(max(0.05, deadline - time.monotonic()))
+            if not rx:
+                break
+            if rx[:2] == expected_rsp_hdr:
+                return rx, ntfs
+            ntfs.append(rx)
+        raise TimeoutError(f"timeout waiting for NCI response to {mt_gid:02X} {oid:02X}")
+
+    def initialize(self) -> dict[str, object]:
+        rsp_rst, ntfs = self.send_cmd(0x20, 0x00, b"\x00")
+        if len(rsp_rst) < 4 or rsp_rst[3] != 0:
+            raise RuntimeError(f"NCI CORE_RESET failed: {rsp_rst.hex()}")
+        reset_ntf = next((p for p in ntfs if p[:2] == b"\x60\x00"), None)
+        if reset_ntf is None:
+            for _ in range(3):
+                p = self.read_packet(0.4)
+                if p[:2] == b"\x60\x00":
+                    reset_ntf = p
+                    break
+        rsp_init, _ = self.send_cmd(0x20, 0x01, b"\x00\x00")
+        info = parse_core_init_rsp(rsp_init)
+        if reset_ntf is not None:
+            info.update(parse_core_reset_ntf(reset_ntf))
+        info.update(
+            {
+                "backend": "st54j-i2c",
+                "i2c_device": self.i2c_device,
+                "i2c_addr": f"0x{self.i2c_addr:02x}",
+                "gpiochip": self.gpiochip,
+                "reset_gpio": self.reset_gpio,
+                "irq_gpio": self.irq_gpio,
+            }
+        )
+        return info
+
+    def _enable_nfc_mode(self) -> None:
+        """Enable ST54J normal NFC mode (`PROP_NFC_MODE_SET_CMD(1)`) when persisted off in NVM."""
+        os.write(self.i2c_fd, b"\x2f\x02\x02\x02\x01")
+        deadline = time.monotonic() + 1.5
+        saw_reset = False
+        while time.monotonic() < deadline:
+            pkt = self.read_packet(min(0.25, max(0.05, deadline - time.monotonic())))
+            if not pkt:
+                if saw_reset:
+                    break
+                continue
+            if pkt[:2] == b"\x60\x00":
+                saw_reset = True
+                break
+        self.initialize()
+
+    def start_discovery(self) -> None:
+        map_payload = b"\x05\x01\x01\x01\x02\x01\x01\x03\x01\x01\x04\x01\x02\x06\x01\x01"
+        disc_payload = b"\x04\x00\x01\x01\x01\x02\x01\x06\x01"
+        rsp_map, _ = self.send_cmd(0x21, 0x00, map_payload)
+        if len(rsp_map) < 4 or rsp_map[3] != 0:
+            raise RuntimeError(f"RF_DISCOVER_MAP failed: {rsp_map.hex()}")
+        rsp_disc, _ = self.send_cmd(0x21, 0x03, disc_payload)
+        if len(rsp_disc) >= 4 and rsp_disc[3] == 0x01:
+            # ST54J persists NFC-off mode across Android shutdowns in NVM; enable normal mode and retry.
+            self._enable_nfc_mode()
+            rsp_map, _ = self.send_cmd(0x21, 0x00, map_payload)
+            if len(rsp_map) < 4 or rsp_map[3] != 0:
+                raise RuntimeError(f"RF_DISCOVER_MAP failed after mode enable: {rsp_map.hex()}")
+            rsp_disc, _ = self.send_cmd(0x21, 0x03, disc_payload)
         if len(rsp_disc) < 4 or rsp_disc[3] != 0:
             raise RuntimeError(f"RF_DISCOVER failed: {rsp_disc.hex()}")
 
@@ -859,9 +1167,15 @@ class LinuxNfcNetlinkClient:
         return False
 
 
-def _select_backend(device_arg: str | None, nfc_sysfs: pathlib.Path = DEFAULT_NFC_SYSFS) -> tuple[str, str | int]:
-    """Choose `('st21nfc', '/dev/...')` or `('netlink', dev_idx)`."""
+def _select_backend(
+    device_arg: str | None,
+    nfc_sysfs: pathlib.Path = DEFAULT_NFC_SYSFS,
+    root: pathlib.Path = pathlib.Path("/"),
+) -> tuple[str, Any]:
+    """Choose `('st21nfc', '/dev/...')`, `('netlink', dev_idx)`, or `('st54j-i2c', cfg)`."""
     if device_arg:
+        if device_arg.startswith("st54j:") or os.path.basename(device_arg).startswith("i2c-"):
+            return ("st54j-i2c", _parse_st54j_spec(device_arg, root=root))
         m = _NFC_DEV_RE.match(os.path.basename(device_arg.rstrip("/")))
         if m and (device_arg.startswith("nfc") or "/sys/class/nfc/" in device_arg):
             return ("netlink", int(m.group(1)))
@@ -871,22 +1185,26 @@ def _select_backend(device_arg: str | None, nfc_sysfs: pathlib.Path = DEFAULT_NF
     nl_idx = find_sysfs_nfc_device(nfc_sysfs)
     if nl_idx is not None:
         return ("netlink", nl_idx)
+    st54j_cfg = find_st54j_i2c_device(root=root)
+    if st54j_cfg is not None:
+        return ("st54j-i2c", st54j_cfg)
     return ("st21nfc", DEFAULT_DEVICE)
 
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="nfc-ctl",
-        description="NFC reader CLI (Pixel 6-10 ST21NFC / ST54L /dev/st21nfc NCI 2.0 or mainline Linux NFC Generic Netlink).",
+        description="NFC reader CLI (Pixel 6-10 ST21NFC / ST54L /dev/st21nfc, Pixel 4 ST54J I2C NCI 2.0, or Linux NFC Generic Netlink).",
     )
     p.add_argument(
         "--device",
         default=None,
-        help="Explicit device path (/dev/st21nfc or nfc0; default: auto-detect)",
+        help="Explicit device path (/dev/st21nfc, nfc0, or st54j:/dev/i2c-1:0x08; default: auto-detect)",
     )
+    p.add_argument("--json", dest="top_json", action="store_true", help="Emit JSON output")
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    sp_i = sub.add_parser("info", help="Query NFC controller info (ST21NFC / ST54L NCI 2.0 or Linux NFC netlink)")
+    sp_i = sub.add_parser("info", help="Query NFC controller info (NCI 2.0 or Linux NFC netlink)")
     sp_i.add_argument("--json", action="store_true")
 
     sp_p = sub.add_parser("poll", help="Poll for NFC-A/B/F/V tags and print UIDs")
@@ -909,6 +1227,8 @@ def _print_tag(tag: dict[str, object], as_json: bool) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    as_json = bool(getattr(args, "json", False) or getattr(args, "top_json", False))
+    args.json = as_json
     stop = False
 
     def _sig(_s, _f) -> None:
@@ -975,8 +1295,22 @@ def main(argv: list[str] | None = None) -> int:
                     return 0
             return 0
 
-        assert isinstance(target, str)
-        with St21NfcClient(target) as nfc:
+        if backend == "st54j-i2c":
+            assert isinstance(target, dict)
+            client_ctx: Any = St54jI2cClient(
+                str(target["i2c_device"]),
+                i2c_addr=int(target["i2c_addr"]),
+                gpiochip=str(target["gpiochip"]),
+                reset_gpio=int(target["reset_gpio"]),
+                irq_gpio=int(target["irq_gpio"]),
+            )
+            target_label = f"{target['i2c_device']}@0x{int(target['i2c_addr']):02x}"
+        else:
+            assert isinstance(target, str)
+            client_ctx = St21NfcClient(target)
+            target_label = target
+
+        with client_ctx as nfc:
             info = nfc.initialize()
             if args.cmd == "info":
                 if args.json:
@@ -992,7 +1326,7 @@ def main(argv: list[str] | None = None) -> int:
             if args.cmd == "poll":
                 nfc.start_discovery()
                 if not args.json:
-                    print(f"[nfc-ctl] polling NFC-A/B/F/V on {target} (timeout={args.timeout}s)...", flush=True)
+                    print(f"[nfc-ctl] polling NFC-A/B/F/V on {target_label} (timeout={args.timeout}s)...", flush=True)
                 deadline = (time.monotonic() + args.timeout) if args.timeout > 0 else float("inf")
                 found_nci: list[dict[str, object]] = []
                 while not stop and time.monotonic() < deadline:

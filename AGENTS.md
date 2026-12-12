@@ -12,11 +12,10 @@ This file is the authoritative engineering and bring-up contract for `headless-p
 
 **Booting Debian is Milestone 1, NOT Done.**
 
-When you are pointed at a physical phone to bring up (or an example project to build), work autonomously all the way to completion without stopping at intermediate milestones. Pause **only** for genuinely physical or destructive user actions:
+When you are pointed at a physical phone to bring up (or an example project to build), work autonomously all the way to completion without stopping at intermediate milestones. Pause **only** for genuinely physical actions or missing user inputs:
 
-- Bootloader unlock wipe confirmation or vendor unlock portal keys (e.g., Sony IMEI unlock code, Motorola unlock key / wait period, Xiaomi Mi Unlock).
-- **First-time `--userdata` / WebUSB flash checkpoint:** Confirm the user has a factory backup/recovery plan, explicit authorization to wipe Android's shared `userdata` partition (on A/B devices, keeping stock boot partitions on the opposite slot preserves only its boot chain, not `userdata`; on non-A/B `--slot none` devices, there is no fallback stock slot at all), and a recorded target slot before the first `userdata` write (CLI or WebUSB).
-- Physical button holds, USB cable replugs, or power cycles when hands-free reboot is unavailable.
+- Vendor unlock portal keys/wait periods (e.g., Sony IMEI unlock code, Motorola unlock key / wait period, Xiaomi Mi Unlock).
+- Physical button holds (including accepting an on-device bootloader unlock prompt), USB cable replugs, or power cycles when hands-free reboot is unavailable.
 - Material product decisions that cannot be inferred from this repo.
 
 A physical device port is **only complete** when all six pillars below are finished and verified:
@@ -39,7 +38,7 @@ A physical device port is **only complete** when all six pillars below are finis
 2. **Protect stock partitions & OEM calibration/DRM data:**
    - **Debian flashers (`tools/flash.py`, `web/`) and OTA (`os-upgrade`):** Must never touch `super`, `modem`/`radio`, `bluetooth`, `metadata`, `misc`, `devinfo` (except validated `mark-boot-ok` / `os-upgrade` slot writes), or OEM calibration/DRM partitions (`ta`, `ltabel`, `ltalabel`, `modemst1`, `modemst2`, `fsg`, `fsc`, `efs`, `efs_backup`, `persist`, `cid`, `utags`, `cust`). Never bypass `fastboot_products` allowlists, AVB hash-footer checks, or live partition-size checks.
    - **Authorized Pixel factory-firmware updater (`tools/update-firmware.py`):** Explicitly restricted to supported Google Pixels using a signature-verified matching factory bundle after reviewing `--dry-run`; intentionally updates `bootloader` (both A/B slots), `radio` (A/B modem partitions), and `super` while strictly refusing `FORBIDDEN_PARTITIONS` (calibration/DRM, `userdata`, `metadata`, `misc`, `devinfo`, `boot*`, `vbmeta*`). Non-Pixel OEMs fail closed and must use their vendor's verified firmware update procedure.
-   - **Bootloader & A/B safety:** Never re-lock a bootloader while modified images are flashed. Always keep the opposite A/B slot's stock boot partitions untouched during bring-up, and enforce the first-time `--userdata` wipe checkpoint before writing `userdata`.
+   - **Bootloader & A/B safety:** Never re-lock a bootloader while modified images are flashed. Always keep the opposite A/B slot's stock boot partitions untouched during bring-up (note that `userdata` is shared across A/B slots, so returning to stock Android later requires wiping/restoring `userdata`).
 3. **Keep ALL device families regression-free:** Audit all active device families before modifying shared code:
    - **Pixel Tensor GS101** (`raven` — `grapheneos-6.1`, 3-part Header v4)
    - **Pixel Tensor G5** (`rango` — `grapheneos-6.18`, 5-part Header v4 with `init_boot` + `vendor_kernel_boot`)

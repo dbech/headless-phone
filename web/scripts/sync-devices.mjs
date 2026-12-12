@@ -589,6 +589,17 @@ export const DEVICE_METADATA = {
       "Power off the phone, then hold Volume Up while plugging in USB-C to get back to Fastboot Mode.",
     cameras: [],
   },
+  flame: {
+    statusLabel: "Experimental (bring-up)",
+    statusSummary:
+      "Mainline Linux v7.3.8 on Qualcomm Snapdragon 855 (sm8150, Header v2 boot + dtbo with AVB footers): UFS 2.1, Wi-Fi 5 (ath10k_snoc WCN3998), Bluetooth 5.0, Adreno 640 headless DRM GPU, QMI LOC GNSS, ST54J NFC, rear dual flash/torch, max1720x fuel gauge, and Docker CE. Automatic A/B boot-success marking is not enabled yet.",
+    defaultSlot: "b",
+    preferDefaultSlot: false,
+    supportsFrigate: false,
+    supportsKismet: true,
+    ...DEFAULT_USB_METADATA,
+    cameras: [],
+  },
   oriole: {
     statusLabel: "Experimental (profile ready)",
     statusSummary:

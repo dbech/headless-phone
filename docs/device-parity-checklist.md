@@ -49,8 +49,7 @@ This playbook defines the **Definition of Done** for adding a new phone to `head
   - Choose the bring-up slot from live `fastboot getvar current-slot` and the recovery plan (the opposite inactive slot on A/B devices, keeping the stock slot's boot partitions untouched; use `--slot none` on non-A/B CLI targets). Note that `tools/flash.py --dry-run` validates local files and prints the command plan without touching USB — live `product`, lock, slot, and partition-size preflight runs immediately before the first write on the real invocation. Pass `--vbmeta` on fresh slots where stock AVB verification is still enabled.
   - `SHELL_MODE=1` drops into a USB CDC ACM recovery shell (it does **not** include a built-in deadman timer). Pair it with `panic=5`/`panic=10`, `pstore` (`console-ramoops-0`), `fastboot oem dmesg`, watchdog-first `modules.boot`, and (where tested on the OEM bootloader) a temporary bring-up deadman mechanism (e.g., Linux `reboot(2)` `LINUX_REBOOT_CMD_RESTART2` with `"bootloader"` or OEM watchdog recovery) so failed early boots auto-recover to fastboot without human button presses.
   - During human-assisted fastboot debugging, never block on long `sleep` calls that delay reading user messages.
-- [ ] **First-time `--userdata` / WebUSB wipe checkpoint (MANDATORY before writing `userdata` in Stage 1/2 or Stage 7):**
-  - Confirm the user has a factory backup/recovery plan and explicit authorization to wipe Android's shared `userdata` partition before the first CLI `--userdata` flash or WebUSB install (on A/B devices, keeping stock boot partitions on the opposite slot preserves only its boot chain — returning to stock Android requires wiping/restoring `userdata` with a factory image; on non-A/B `--slot none` devices, there is no opposite stock boot slot at all). Record the target slot and stock fallback slot before writing.
+- [ ] **Record target A/B slot and fallback slot:** Choose the bring-up slot (the opposite inactive slot on A/B devices, leaving the stock slot's boot partitions untouched; `--slot none` on non-A/B CLI targets). Note that `userdata` is shared across A/B slots, so returning to stock Android after flashing Debian requires wiping/restoring `userdata` with a factory image.
 
 ---
 
@@ -194,11 +193,11 @@ Do **not** leave working kernel hardware buried behind raw `sysfs`, `amixer`, or
 ## Stage 7 — Live Cold-Boot Hardware Verification, Hygiene, Tests, Review & Release
 
 - [ ] **Clean production flash & cold boot on one A/B slot:**
-  - After confirming the Stage 1 `--userdata` wipe checkpoint, flash the freshly built production boot set + Debian rootfs to the chosen A/B slot (keeping the opposite slot's stock boot partitions untouched).
+  - Flash the freshly built production boot set + Debian rootfs to the chosen A/B slot (keeping the opposite slot's stock boot partitions untouched).
   - Verify clean cold boot (`systemctl --failed` shows `0` failed units, zero manually loaded modules, zero stray temporary bring-up services or mounts).
   - Verify Wi-Fi + USB-C (`ttyGS0` + host mode if supported) + SSH + Docker CE + live battery charging + display powered off + foldable lid-switch ignore (if applicable).
 - [ ] **Live WebUSB browser install test (required before promoting A/B devices out of `experimental`):**
-  - After confirming the `userdata` wipe checkpoint (WebUSB installs overwrite `userdata`), run a real Chromium WebUSB install against the physical phone using the experimental profile: verify WebUSB discovery, interface claim, read-only preflight, validated flash plan, actual install, cold first boot, and seeded SSH login.
+  - Run a real Chromium WebUSB install against the physical phone using the experimental profile: verify WebUSB discovery, interface claim, read-only preflight, validated flash plan, actual install, cold first boot, and seeded SSH login.
 - [ ] **Live OTA (`os-upgrade`) & Boot-Control verification:**
   - **Slot retry-counter check (when `BOOTCTRL_BACKEND="none"`):** Before multi-reboot and OTA cycles, check `fastboot getvar slot-retry-count:<slot>` / `slot-successful:<slot>` and re-run `fastboot --set-active=<debian-slot>` if retries are low so the bootloader never falls back onto stock Android mid-test. (If it ever does, **never** accept an Android factory-reset prompt — return to fastboot and `--set-active=<debian-slot>`.)
   - **OTA acceptance (required for all devices, including `BOOTCTRL_BACKEND="none"`):** Run a checksummed `same-slot` `sudo os-upgrade apply --bundle-dir ... --slot-policy same-slot --require-checksums`, cold-reboot into the updated bundle, then run `sudo os-upgrade rollback --reboot` (rolls back the previous boot partitions + `/lib/modules/<kver>`) and verify the restored boot set cold-boots cleanly while leaving the opposite stock slot untouched.
@@ -231,5 +230,5 @@ When preparing a branch for a contributor whose physical device is **not** attac
    - Keep the device **out** of default CI push/PR/release matrices in `.github/workflows/ci.yml` and pass `python3 tools/verify_device_profiles.py`.
 4. **Write `devices/<codename>/BRINGUP-GUIDE.md` for both human contributors and AI agents:**
    - Exact SKU/codename warning so the wrong variant is never flashed.
-   - Explicit OEM bootloader unlock prerequisites & non-negotiable safety rules (never re-lock on modified images; keep one stock A/B slot untouched; confirm the `--userdata` wipe checkpoint before writing `userdata`).
+   - Explicit OEM bootloader unlock prerequisites & non-negotiable safety rules (never re-lock on modified images; keep one stock A/B slot untouched; document that `--userdata` overwrites shared Android `userdata`).
    - Step-by-step Phase 0 (two-pass triage & backup) → Stage 1 (`SHELL_MODE=1` recovery shell boot) → Debian boot → full hardware parity, pointing the contributor's agent straight to [`AGENTS.md`](../AGENTS.md) and Stages 1–7 of this checklist to finish every subsystem, example, WebUSB verification & promotion, docs update, and review.
