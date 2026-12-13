@@ -255,7 +255,10 @@ export function supportsRangoFrigateForRef(ref: string): boolean | null {
  * Returns null for commit SHAs or non-semver refs.
  */
 export function supportsFlameFrigateForRef(ref: string): boolean | null {
-  const m = /^v(\d+)\.(\d+)(?:\.(\d+))?(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/.exec(ref.trim());
+  const m =
+    /^v(0|[1-9]\d*)\.(0|[1-9]\d*)(?:\.(0|[1-9]\d*))?(?:-((?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*))?(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$/.exec(
+      ref.trim()
+    );
   if (!m) return null;
   const major = Number.parseInt(m[1]!, 10);
   const minor = Number.parseInt(m[2]!, 10);

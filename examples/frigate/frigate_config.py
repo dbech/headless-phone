@@ -1760,7 +1760,42 @@ def config_has_v4l2m2m_hwaccel(path: pathlib.Path) -> bool:
     # Pure-stdlib fallback when PyYAML is unavailable: inspect unquoted/quoted `hwaccel_args:`
     # values (inline scalars, flow mappings/lists, folded/literal block scalars, and indented block lists).
     hwaccel_key_re = re.compile(r"(?<![A-Za-z0-9_-])(?:\"hwaccel_args\"|'hwaccel_args'|hwaccel_args)\s*:(.*)$")
-    block_scalar_re = re.compile(r"^[|>][+-]?\d*\s*$")
+    block_scalar_re = re.compile(r"^[|>](?:[+-][1-9]?|[1-9][+-]?)\s*$")
+
+    def _slice_flow_value(val: str) -> str:
+        """Stop at the first top-level ',' or '}' outside quotes and brackets so sibling flow keys aren't scanned."""
+        in_sq = False
+        in_dq = False
+        esc = False
+        bracket = 0
+        brace = 0
+        for idx, ch in enumerate(val):
+            if esc:
+                esc = False
+                continue
+            if in_dq and ch == "\\":
+                esc = True
+                continue
+            if ch == "'" and not in_dq:
+                in_sq = not in_sq
+            elif ch == '"' and not in_sq:
+                in_dq = not in_dq
+            elif not in_sq and not in_dq:
+                if ch == "[":
+                    bracket += 1
+                elif ch == "]" and bracket > 0:
+                    bracket -= 1
+                elif ch == "{":
+                    brace += 1
+                elif ch == "}":
+                    if brace == 0 and bracket == 0:
+                        return val[:idx]
+                    if brace > 0:
+                        brace -= 1
+                elif ch == "," and brace == 0 and bracket == 0:
+                    return val[:idx]
+        return val
+
     lines = text.splitlines()
     for i, raw in enumerate(lines):
         sc = _strip_comment(raw)
@@ -1768,7 +1803,9 @@ def config_has_v4l2m2m_hwaccel(path: pathlib.Path) -> bool:
         if not m:
             continue
         key_indent = len(sc) - len(sc.lstrip(" "))
-        rest = m.group(1).strip()
+        in_flow_map = "{" in sc[: m.start()]
+        rest_raw = m.group(1).strip()
+        rest = _slice_flow_value(rest_raw).strip() if in_flow_map else rest_raw
         if rest:
             if V4L2M2M_HWACCEL_RE.search(rest):
                 return True

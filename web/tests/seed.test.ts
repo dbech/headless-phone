@@ -997,6 +997,8 @@ describe("cloud-init NoCloud seed generation (tools/mkconfig.py parity + extensi
     expect(supportsFlameFrigateForRef("v0.6.0+build1")).toBe(true);
     expect(supportsFlameFrigateForRef("v0.6.1-rc.1")).toBe(true);
     expect(supportsFlameFrigateForRef("v1.0.0")).toBe(true);
+    expect(supportsFlameFrigateForRef("v00.6.0")).toBeNull();
+    expect(supportsFlameFrigateForRef("v0.6.0+build..1")).toBeNull();
     expect(supportsFlameFrigateForRef("0123456789abcdef0123456789abcdef01234567")).toBeNull();
 
     const flameInternalCfg = {

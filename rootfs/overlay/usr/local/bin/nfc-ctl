@@ -555,9 +555,9 @@ class St54jI2cClient:
             fcntl.ioctl(self.i2c_fd, I2C_SLAVE, self.i2c_addr)
             try:
                 # Set I2C_TIMEOUT (100 ms, units of 10 ms) for i2c-dev adapters that honor
-                # adap->timeout (note: qcom-geni enforces a fixed 1 s controller transfer
-                # timeout in kernel, so blocking reads are bounded by the controller driver
-                # plus our 0.5 s / 16-packet drain cap).
+                # adap->timeout. On Qualcomm qcom-geni, transfer and recovery timing are
+                # controlled by the kernel I2C driver, while our 0.5 s drain deadline and
+                # 16-packet cap bound polling between packets.
                 fcntl.ioctl(self.i2c_fd, I2C_TIMEOUT, 10)
             except OSError:
                 pass
