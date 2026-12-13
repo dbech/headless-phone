@@ -1125,6 +1125,23 @@ def stage_qcom_firmware(
             except OSError:
                 pass
 
+    def _is_ath10k_owned_or_absent(name: str) -> bool:
+        """Return True if ath10k_dir/name does not exist or still matches our manifest."""
+        p = ath10k_dir / name
+        if not p.exists() and not p.is_symlink():
+            return True
+        meta = prev_ath10k_owned.get(name)
+        if not meta:
+            return False
+        try:
+            if meta.get("type") == "symlink":
+                return p.is_symlink() and os.readlink(p) == meta.get("target")
+            if meta.get("type") == "file":
+                return not p.is_symlink() and p.is_file() and _sha256_file(p) == meta.get("sha256")
+        except OSError:
+            return False
+        return False
+
     def _unlink_ath10k_if_owned(name: str, meta: dict[str, str]) -> bool:
         """Unlink a WCN3990 artifact ONLY if it still matches what mount-vendor staged.
 
@@ -1245,7 +1262,7 @@ def stage_qcom_firmware(
                 print(f"[mount-vendor] WARN: failed to invalidate old stage stamp {stamp_path}: {exc}", file=sys.stderr)
         if stamp_cleared:
             for stale in list(target_dir.iterdir()):
-                if stale.name in (".headless-mirror-manifest.json", ".headless-ath10k-manifest.json"):
+                if stale.name in (mirror_manifest_path.name, ath10k_manifest_path.name):
                     continue
                 try:
                     if stale.is_symlink() or stale.is_file():
@@ -1372,31 +1389,34 @@ def stage_qcom_firmware(
 
         if wcn3990_bdf is not None:
             new_ath10k_owned: dict[str, dict[str, str]] = {}
-            _symlink_fw(wcn3990_bdf, ath10k_board)
-            if ath10k_board.is_symlink():
-                new_ath10k_owned["board.bin"] = {"type": "symlink", "target": str(wcn3990_bdf)}
-            try:
-                need_pack = (
-                    ath10k_board2.is_symlink()
-                    or not ath10k_board2.is_file()
-                    or ath10k_board2.stat().st_size == 0
-                    or not cache_valid
-                )
-                if need_pack:
-                    sz = pack_ath10k_board_2(wcn3990_bdf, ATH10K_WCN3990_BOARD_NAMES, ath10k_board2)
-                    print(f"[mount-vendor] packed WCN3990/WCN3998 board-2.bin ({sz} bytes) -> {ath10k_board2}")
-                if ath10k_board2.is_file() and not ath10k_board2.is_symlink():
-                    new_ath10k_owned["board-2.bin"] = {"type": "file", "sha256": _sha256_file(ath10k_board2)}
-            except (OSError, ValueError) as exc:
-                stage_ok = False
-                if "board-2.bin" in prev_ath10k_owned:
-                    _unlink_ath10k_if_owned("board-2.bin", prev_ath10k_owned["board-2.bin"])
-                print(f"[mount-vendor] WARN: failed to pack WCN3990 board-2.bin: {exc}", file=sys.stderr)
+            if _is_ath10k_owned_or_absent("board.bin"):
+                _symlink_fw(wcn3990_bdf, ath10k_board)
+                if ath10k_board.is_symlink() and os.readlink(ath10k_board) == str(wcn3990_bdf):
+                    new_ath10k_owned["board.bin"] = {"type": "symlink", "target": str(wcn3990_bdf)}
+            if _is_ath10k_owned_or_absent("board-2.bin"):
+                try:
+                    need_pack = (
+                        ath10k_board2.is_symlink()
+                        or not ath10k_board2.is_file()
+                        or ath10k_board2.stat().st_size == 0
+                        or not cache_valid
+                    )
+                    if need_pack:
+                        sz = pack_ath10k_board_2(wcn3990_bdf, ATH10K_WCN3990_BOARD_NAMES, ath10k_board2)
+                        print(f"[mount-vendor] packed WCN3990/WCN3998 board-2.bin ({sz} bytes) -> {ath10k_board2}")
+                    if ath10k_board2.is_file() and not ath10k_board2.is_symlink():
+                        new_ath10k_owned["board-2.bin"] = {"type": "file", "sha256": _sha256_file(ath10k_board2)}
+                except (OSError, ValueError) as exc:
+                    stage_ok = False
+                    if "board-2.bin" in prev_ath10k_owned:
+                        _unlink_ath10k_if_owned("board-2.bin", prev_ath10k_owned["board-2.bin"])
+                    print(f"[mount-vendor] WARN: failed to pack WCN3990 board-2.bin: {exc}", file=sys.stderr)
             wlanmdsp_ath10k = _safe_regular_source(vendor_mount, ven_fw / "wlanmdsp.mbn")
             if wlanmdsp_ath10k is not None:
-                _symlink_fw(wlanmdsp_ath10k, ath10k_wlanmdsp)
-                if ath10k_wlanmdsp.is_symlink():
-                    new_ath10k_owned["wlanmdsp.mbn"] = {"type": "symlink", "target": str(wlanmdsp_ath10k)}
+                if _is_ath10k_owned_or_absent("wlanmdsp.mbn"):
+                    _symlink_fw(wlanmdsp_ath10k, ath10k_wlanmdsp)
+                    if ath10k_wlanmdsp.is_symlink() and os.readlink(ath10k_wlanmdsp) == str(wlanmdsp_ath10k):
+                        new_ath10k_owned["wlanmdsp.mbn"] = {"type": "symlink", "target": str(wlanmdsp_ath10k)}
             elif "wlanmdsp.mbn" in prev_ath10k_owned:
                 _unlink_ath10k_if_owned("wlanmdsp.mbn", prev_ath10k_owned["wlanmdsp.mbn"])
             prev_ath10k_owned = new_ath10k_owned

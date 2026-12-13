@@ -1757,29 +1757,43 @@ def config_has_v4l2m2m_hwaccel(path: pathlib.Path) -> bool:
                     return True
             return False
 
-    # Pure-stdlib fallback when PyYAML is unavailable: inspect `hwaccel_args:` inline
-    # values and following indented block-sequence items.
+    # Pure-stdlib fallback when PyYAML is unavailable: inspect unquoted/quoted `hwaccel_args:`
+    # values (inline scalars, flow mappings/lists, folded/literal block scalars, and indented block lists).
+    hwaccel_key_re = re.compile(r"(?<![A-Za-z0-9_-])(?:\"hwaccel_args\"|'hwaccel_args'|hwaccel_args)\s*:(.*)$")
+    block_scalar_re = re.compile(r"^[|>][+-]?\d*\s*$")
     lines = text.splitlines()
     for i, raw in enumerate(lines):
         sc = _strip_comment(raw)
-        m = re.match(r"^(\s*)hwaccel_args\s*:(.*)$", sc)
+        m = hwaccel_key_re.search(sc)
         if not m:
             continue
-        key_indent = len(m.group(1))
-        rest = m.group(2).strip()
+        key_indent = len(sc) - len(sc.lstrip(" "))
+        rest = m.group(1).strip()
         if rest:
             if V4L2M2M_HWACCEL_RE.search(rest):
                 return True
-            continue
+            is_multiline_val = bool(block_scalar_re.match(rest)) or (
+                "[" in rest and rest.count("[") > rest.count("]")
+            )
+            if not is_multiline_val:
+                continue
+        bracket_depth = rest.count("[") - rest.count("]")
         for k in range(i + 1, len(lines)):
             nxt_sc = _strip_comment(lines[k])
             if not nxt_sc.strip():
                 continue
             nxt_indent = len(nxt_sc) - len(nxt_sc.lstrip(" "))
-            if nxt_indent < key_indent or (nxt_indent == key_indent and not nxt_sc.lstrip(" ").startswith("-")):
+            if bracket_depth <= 0 and (
+                nxt_indent < key_indent
+                or (nxt_indent == key_indent and not nxt_sc.lstrip(" ").startswith("-"))
+            ):
                 break
             if V4L2M2M_HWACCEL_RE.search(nxt_sc):
                 return True
+            if bracket_depth > 0:
+                bracket_depth += nxt_sc.count("[") - nxt_sc.count("]")
+                if bracket_depth <= 0:
+                    break
     return False
 
 

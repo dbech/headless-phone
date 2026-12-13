@@ -255,12 +255,17 @@ export function supportsRangoFrigateForRef(ref: string): boolean | null {
  * Returns null for commit SHAs or non-semver refs.
  */
 export function supportsFlameFrigateForRef(ref: string): boolean | null {
-  const m = /^v(\d+)\.(\d+)(?:\.(\d+))?(?:[-+].*)?$/.exec(ref.trim());
+  const m = /^v(\d+)\.(\d+)(?:\.(\d+))?(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/.exec(ref.trim());
   if (!m) return null;
   const major = Number.parseInt(m[1]!, 10);
   const minor = Number.parseInt(m[2]!, 10);
+  const patch = m[3] !== undefined ? Number.parseInt(m[3], 10) : 0;
+  const prerelease = m[4];
   if (major > 0) return true;
-  return minor >= 6;
+  if (minor > 6) return true;
+  if (minor < 6) return false;
+  // SemVer precedence: v0.6.0-rc.1 < v0.6.0, whereas v0.6.1-rc.1 > v0.6.0
+  return patch > 0 || !prerelease;
 }
 
 /**

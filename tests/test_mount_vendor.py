@@ -1693,8 +1693,12 @@ class TestHeadlessMountVendorLifecycle(unittest.TestCase):
                     firmware_root=fw_root,
                 )
             self.assertEqual(op_b2.read_bytes(), b"OPERATOR-CUSTOM-BOARD2")
+            op_b2.unlink()
 
-            # If an operator replaces a previously mount-vendor-owned board-2.bin and BDF disappears, preserve the operator file
+            # If an operator replaces a previously mount-vendor-owned board-2.bin:
+            # (a) a subsequent cache-hit boot MUST NOT adopt the operator file into the manifest
+            # (b) a subsequent slot/BDF update MUST NOT overwrite the operator file
+            # (c) removing the factory BDF MUST preserve the operator file
             (vendor_mnt / "firmware" / "bdwlan-flame.bin").write_bytes(bdf_payload_v3)
             with mock.patch.object(hmv, "_mount_readonly_part", side_effect=lambda p, *_: modem_b if p == "modem" else None):
                 hmv.stage_qcom_firmware(
@@ -1708,13 +1712,39 @@ class TestHeadlessMountVendorLifecycle(unittest.TestCase):
                 )
             self.assertEqual(_parse_ath10k_board2(staged_b2)["bus=snoc,qmi-board-id=ff"], bdf_payload_v3)
             staged_b2.write_bytes(b"OPERATOR-REPLACED-BOARD2")
-            (vendor_mnt / "firmware" / "bdwlan-flame.bin").unlink()
+            # (a) cache hit boot
             with mock.patch.object(hmv, "_mount_readonly_part", side_effect=lambda p, *_: modem_b if p == "modem" else None):
                 hmv.stage_qcom_firmware(
                     subdir="qcom/sm8150/google/flame",
                     vendor_mount=vendor_mnt,
                     boot_device="1d84000.ufshc",
                     preferred_suffix="_b",
+                    updates_root=updates,
+                    mount_base=root / "mnt",
+                    firmware_root=fw_root,
+                )
+            self.assertEqual(staged_b2.read_bytes(), b"OPERATOR-REPLACED-BOARD2")
+            # (b) slot switch / BDF update boot while BDF is still present
+            (vendor_mnt / "firmware" / "bdwlan-flame.bin").write_bytes(bdf_payload_v2)
+            with mock.patch.object(hmv, "_mount_readonly_part", side_effect=lambda p, *_: modem_b if p == "modem" else None):
+                hmv.stage_qcom_firmware(
+                    subdir="qcom/sm8150/google/flame",
+                    vendor_mount=vendor_mnt,
+                    boot_device="1d84000.ufshc",
+                    preferred_suffix="_a",
+                    updates_root=updates,
+                    mount_base=root / "mnt",
+                    firmware_root=fw_root,
+                )
+            self.assertEqual(staged_b2.read_bytes(), b"OPERATOR-REPLACED-BOARD2")
+            # (c) factory BDF disappears
+            (vendor_mnt / "firmware" / "bdwlan-flame.bin").unlink()
+            with mock.patch.object(hmv, "_mount_readonly_part", side_effect=lambda p, *_: modem_b if p == "modem" else None):
+                hmv.stage_qcom_firmware(
+                    subdir="qcom/sm8150/google/flame",
+                    vendor_mount=vendor_mnt,
+                    boot_device="1d84000.ufshc",
+                    preferred_suffix="_a",
                     updates_root=updates,
                     mount_base=root / "mnt",
                     firmware_root=fw_root,

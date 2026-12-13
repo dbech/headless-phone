@@ -3118,6 +3118,22 @@ class TestFlameVenusFrigateSupport(unittest.TestCase):
             cfg_non_v4l2.write_text("ffmpeg:\n  hwaccel_args: preset-vaapi\ncameras:\n  h264_v4l2m2m_cam:\n    enabled: true\n", encoding="utf-8")
             self.assertFalse(cfg_mod.config_has_v4l2m2m_hwaccel(cfg_non_v4l2))
 
+            # Pure-stdlib fallback (PyYAML unavailable) must also detect flow mappings, quoted keys, and folded scalars
+            cfg_flow = base / "flow.yml"
+            cfg_flow.write_text(
+                "cameras:\n  front:\n    ffmpeg:\n      inputs:\n        - {path: rtsp://192.0.2.10/s, hwaccel_args: preset-rpi-64-h264}\n",
+                encoding="utf-8",
+            )
+            cfg_quoted = base / "quoted.yml"
+            cfg_quoted.write_text('ffmpeg:\n  "hwaccel_args": preset-rpi-64-h265\n', encoding="utf-8")
+            cfg_folded = base / "folded.yml"
+            cfg_folded.write_text("ffmpeg:\n  hwaccel_args: >\n    -c:v\n    h264_v4l2m2m\n", encoding="utf-8")
+            with mock.patch.dict(sys.modules, {"yaml": None}):
+                self.assertTrue(cfg_mod.config_has_v4l2m2m_hwaccel(cfg_flow))
+                self.assertTrue(cfg_mod.config_has_v4l2m2m_hwaccel(cfg_quoted))
+                self.assertTrue(cfg_mod.config_has_v4l2m2m_hwaccel(cfg_folded))
+                self.assertFalse(cfg_mod.config_has_v4l2m2m_hwaccel(cfg_non_v4l2))
+
             # Verify setup.sh's hwaccel + legacy override migration logic:
             # 1. Fails closed without deleting docker-compose.hwaccel.yml or operator override when retained config needs Venus (including preset-rpi-64-h264)
             # 2. Unmodified 5-line legacy override is migrated & removed
@@ -3191,7 +3207,7 @@ class TestFlameVenusFrigateSupport(unittest.TestCase):
                 self.assertIn(str(hw_file), rmig.stdout)
                 self.assertNotIn(str(user_ovr), rmig.stdout)
 
-                # 3. Edited legacy override (keeping line-1 comment) is preserved AND included in COMPOSE_ARGS last
+                # 3. Edited legacy override (extra line OR custom device /dev/video42) is preserved AND included in COMPOSE_ARGS last
                 legacy_edited = legacy_unmod + "    mem_limit: 2g\n"
                 user_ovr.write_text(legacy_edited, encoding="utf-8")
                 red = subprocess.run(["bash", "-c", harness_mig], capture_output=True, text=True)
@@ -3200,6 +3216,13 @@ class TestFlameVenusFrigateSupport(unittest.TestCase):
                 args_out = red.stdout.splitlines()
                 self.assertEqual(args_out[-2:], ["-f", str(user_ovr)])
                 self.assertIn(str(hw_file), args_out)
+
+                legacy_custom_dev = legacy_unmod.replace("/dev/qcom-venus-decoder", "/dev/video42")
+                user_ovr.write_text(legacy_custom_dev, encoding="utf-8")
+                rcust = subprocess.run(["bash", "-c", harness_mig], capture_output=True, text=True)
+                self.assertEqual(rcust.returncode, 0, rcust.stderr)
+                self.assertEqual(user_ovr.read_text(encoding="utf-8"), legacy_custom_dev)
+                self.assertEqual(rcust.stdout.splitlines()[-2:], ["-f", str(user_ovr)])
 
 
 if __name__ == "__main__":

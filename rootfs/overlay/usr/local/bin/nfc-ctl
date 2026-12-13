@@ -554,8 +554,10 @@ class St54jI2cClient:
             self.i2c_fd = os.open(self.i2c_device, os.O_RDWR)
             fcntl.ioctl(self.i2c_fd, I2C_SLAVE, self.i2c_addr)
             try:
-                # Bound each kernel I2C transfer to 100 ms (units of 10 ms) so a stalled
-                # bus cannot overrun post-reset drain deadlines or delay SIGINT/SIGTERM.
+                # Set I2C_TIMEOUT (100 ms, units of 10 ms) for i2c-dev adapters that honor
+                # adap->timeout (note: qcom-geni enforces a fixed 1 s controller transfer
+                # timeout in kernel, so blocking reads are bounded by the controller driver
+                # plus our 0.5 s / 16-packet drain cap).
                 fcntl.ioctl(self.i2c_fd, I2C_TIMEOUT, 10)
             except OSError:
                 pass
