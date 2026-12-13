@@ -1703,17 +1703,83 @@ def config_has_active_model_path(path: pathlib.Path) -> bool:
     return False
 
 
+V4L2M2M_HWACCEL_RE = re.compile(
+    r"\b(?:[a-z0-9]+_v4l2m2m|preset-rpi-(?:32|64)-h26[45])\b",
+    re.IGNORECASE,
+)
+
+
+def _hwaccel_value_uses_v4l2m2m(val: object) -> bool:
+    if isinstance(val, str):
+        return bool(V4L2M2M_HWACCEL_RE.search(val))
+    if isinstance(val, (list, tuple)):
+        return any(_hwaccel_value_uses_v4l2m2m(item) for item in val)
+    return False
+
+
+def _node_has_v4l2m2m_hwaccel(node: object) -> bool:
+    if isinstance(node, dict):
+        if _hwaccel_value_uses_v4l2m2m(node.get("hwaccel_args")):
+            return True
+        return any(_node_has_v4l2m2m_hwaccel(v) for v in node.values())
+    if isinstance(node, list):
+        return any(_node_has_v4l2m2m_hwaccel(item) for item in node)
+    return False
+
+
 def config_has_v4l2m2m_hwaccel(path: pathlib.Path) -> bool:
-    """Return True if an existing Frigate config.yml contains active V4L2 M2M decoder hwaccel args."""
+    """Return True if an existing Frigate config.yml configures V4L2 M2M decoder hwaccel args.
+
+    Inspects top-level `ffmpeg.hwaccel_args`, per-camera `cameras.<name>.ffmpeg.hwaccel_args`,
+    and per-input `cameras.<name>.ffmpeg.inputs[*].hwaccel_args` for direct V4L2 M2M codecs
+    (`h264_v4l2m2m`, `hevc_v4l2m2m`, etc.) and Frigate's built-in V4L2 M2M presets
+    (`preset-rpi-64-h264`, `preset-rpi-64-h265`, `preset-rpi-32-h264`, `preset-rpi-32-h265`).
+    """
     if not path.is_file():
         return False
     text = path.read_text(encoding="utf-8")
-    for raw in text.splitlines():
+
+    # Prefer a full YAML parse when PyYAML is available so nested camera/input blocks,
+    # anchors, and multiline lists are handled accurately.
+    try:
+        import yaml  # type: ignore[import-not-found]
+    except ImportError:
+        yaml = None
+
+    if yaml is not None:
+        try:
+            doc = yaml.safe_load(text)
+        except Exception:
+            doc = None
+        if isinstance(doc, dict):
+            for section in ("ffmpeg", "cameras"):
+                if _node_has_v4l2m2m_hwaccel(doc.get(section)):
+                    return True
+            return False
+
+    # Pure-stdlib fallback when PyYAML is unavailable: inspect `hwaccel_args:` inline
+    # values and following indented block-sequence items.
+    lines = text.splitlines()
+    for i, raw in enumerate(lines):
         sc = _strip_comment(raw)
-        if not sc.strip():
+        m = re.match(r"^(\s*)hwaccel_args\s*:(.*)$", sc)
+        if not m:
             continue
-        if re.search(r"\b(?:h264|hevc)_v4l2m2m\b", sc):
-            return True
+        key_indent = len(m.group(1))
+        rest = m.group(2).strip()
+        if rest:
+            if V4L2M2M_HWACCEL_RE.search(rest):
+                return True
+            continue
+        for k in range(i + 1, len(lines)):
+            nxt_sc = _strip_comment(lines[k])
+            if not nxt_sc.strip():
+                continue
+            nxt_indent = len(nxt_sc) - len(nxt_sc.lstrip(" "))
+            if nxt_indent < key_indent or (nxt_indent == key_indent and not nxt_sc.lstrip(" ").startswith("-")):
+                break
+            if V4L2M2M_HWACCEL_RE.search(nxt_sc):
+                return True
     return False
 
 

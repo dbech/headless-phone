@@ -988,10 +988,10 @@ describe("cloud-init NoCloud seed generation (tools/mkconfig.py parity + extensi
     });
     expect(vGs101Ext.valid).toBe(true);
 
-    // Pixel 4 (flame / sm8150) enables external-RTSP Frigate (Venus 5.4 + CPU), rejects <= v0.5.0 and internal cameras
+    // Pixel 4 (flame / sm8150) enables external-RTSP Frigate (Venus 5.4 + CPU), rejects < v0.6.0 and internal cameras
     expect(supportsFlameFrigateForRef("v0.1.0")).toBe(false);
     expect(supportsFlameFrigateForRef("v0.5.0")).toBe(false);
-    expect(supportsFlameFrigateForRef("v0.5.1")).toBe(true);
+    expect(supportsFlameFrigateForRef("v0.5.1")).toBe(false);
     expect(supportsFlameFrigateForRef("v0.6.0")).toBe(true);
     expect(supportsFlameFrigateForRef("v1.0.0")).toBe(true);
     expect(supportsFlameFrigateForRef("0123456789abcdef0123456789abcdef01234567")).toBeNull();

@@ -1663,7 +1663,7 @@ class TestHeadlessMountVendorLifecycle(unittest.TestCase):
             self.assertTrue(stamp_file.is_file())
             self.assertEqual(_parse_ath10k_board2(staged_b2)["bus=snoc,qmi-board-id=ff"], bdf_payload_v3)
 
-            # If bdwlan-flame.bin disappears on a later boot, the generated board-2.bin and board.bin must be removed
+            # If bdwlan-flame.bin disappears on a later boot, ONLY mount-vendor-owned artifacts are removed
             (vendor_mnt / "firmware" / "bdwlan-flame.bin").unlink()
             with mock.patch.object(hmv, "_mount_readonly_part", side_effect=lambda p, *_: modem_b if p == "modem" else None):
                 hmv.stage_qcom_firmware(
@@ -1677,6 +1677,49 @@ class TestHeadlessMountVendorLifecycle(unittest.TestCase):
                 )
             self.assertFalse(staged_b2.exists() or staged_b2.is_symlink())
             self.assertFalse((updates / "ath10k" / "WCN3990" / "hw1.0" / "board.bin").is_symlink())
+
+            # Unowned operator files under ath10k/WCN3990/hw1.0/ MUST NEVER be deleted (including on pdx223 or when BDF is absent)
+            op_b2 = updates / "ath10k" / "WCN3990" / "hw1.0" / "board-2.bin"
+            op_b2.parent.mkdir(parents=True, exist_ok=True)
+            op_b2.write_bytes(b"OPERATOR-CUSTOM-BOARD2")
+            with mock.patch.object(hmv, "_mount_readonly_part", side_effect=lambda p, *_: modem_b if p == "modem" else None):
+                hmv.stage_qcom_firmware(
+                    subdir="qcom/sm8450/Sony/nagara",
+                    vendor_mount=vendor_mnt,
+                    boot_device="1d84000.ufshc",
+                    preferred_suffix="_a",
+                    updates_root=updates,
+                    mount_base=root / "mnt",
+                    firmware_root=fw_root,
+                )
+            self.assertEqual(op_b2.read_bytes(), b"OPERATOR-CUSTOM-BOARD2")
+
+            # If an operator replaces a previously mount-vendor-owned board-2.bin and BDF disappears, preserve the operator file
+            (vendor_mnt / "firmware" / "bdwlan-flame.bin").write_bytes(bdf_payload_v3)
+            with mock.patch.object(hmv, "_mount_readonly_part", side_effect=lambda p, *_: modem_b if p == "modem" else None):
+                hmv.stage_qcom_firmware(
+                    subdir="qcom/sm8150/google/flame",
+                    vendor_mount=vendor_mnt,
+                    boot_device="1d84000.ufshc",
+                    preferred_suffix="_b",
+                    updates_root=updates,
+                    mount_base=root / "mnt",
+                    firmware_root=fw_root,
+                )
+            self.assertEqual(_parse_ath10k_board2(staged_b2)["bus=snoc,qmi-board-id=ff"], bdf_payload_v3)
+            staged_b2.write_bytes(b"OPERATOR-REPLACED-BOARD2")
+            (vendor_mnt / "firmware" / "bdwlan-flame.bin").unlink()
+            with mock.patch.object(hmv, "_mount_readonly_part", side_effect=lambda p, *_: modem_b if p == "modem" else None):
+                hmv.stage_qcom_firmware(
+                    subdir="qcom/sm8150/google/flame",
+                    vendor_mount=vendor_mnt,
+                    boot_device="1d84000.ufshc",
+                    preferred_suffix="_b",
+                    updates_root=updates,
+                    mount_base=root / "mnt",
+                    firmware_root=fw_root,
+                )
+            self.assertEqual(staged_b2.read_bytes(), b"OPERATOR-REPLACED-BOARD2")
 
 
 if __name__ == "__main__":

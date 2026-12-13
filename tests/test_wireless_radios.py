@@ -974,10 +974,16 @@ class TestHeadlessNfc(unittest.TestCase):
             read_calls += 1
             return b"\x60\x00\x01\x00"
 
+        ioctl_calls: list[tuple[int, int, int]] = []
+
+        def _record_ioctl(fd: int, req: int, arg: int) -> int:
+            ioctl_calls.append((fd, req, arg))
+            return 0
+
         with (
             mock.patch.object(nfc_mod.os, "open", side_effect=[10, 13]),
             mock.patch.object(nfc_mod.os, "close"),
-            mock.patch.object(nfc_mod.fcntl, "ioctl"),
+            mock.patch.object(nfc_mod.fcntl, "ioctl", side_effect=_record_ioctl),
             mock.patch.object(nfc_mod.time, "sleep"),
             mock.patch.object(client_bounded, "_request_gpio_line", side_effect=[11, 12]),
             mock.patch.object(client_bounded, "_set_reset"),
@@ -986,6 +992,18 @@ class TestHeadlessNfc(unittest.TestCase):
         ):
             with client_bounded:
                 self.assertEqual(read_calls, 16)
+        self.assertIn((13, nfc_mod.I2C_SLAVE, nfc_mod.PIXEL4_ST54J_I2C_ADDR), ioctl_calls)
+        self.assertIn((13, nfc_mod.I2C_TIMEOUT, 10), ioctl_calls)
+
+        # 1b. read_packet handles ETIMEDOUT from kernel I2C_TIMEOUT cleanly without crashing
+        client_tmo = nfc_mod.St54jI2cClient("/dev/i2c-1", gpiochip="/dev/gpiochip3")
+        client_tmo.i2c_fd = 30
+        with (
+            mock.patch.object(client_tmo, "_irq_high", return_value=True),
+            mock.patch.object(nfc_mod.os, "read", side_effect=OSError(nfc_mod.errno.ETIMEDOUT, "timed out")),
+            mock.patch.object(nfc_mod.time, "sleep"),
+        ):
+            self.assertEqual(client_tmo.read_packet(timeout=0.02), b"")
 
         # 2. Signal cancellation mid-drain must raise InterruptedError and release I2C & GPIO fds
         stopped = False

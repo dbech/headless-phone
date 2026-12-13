@@ -251,7 +251,7 @@ export function supportsRangoFrigateForRef(ref: string): boolean | null {
 
 /**
  * Pixel 4 (flame / sm8150) external-RTSP Frigate support with Qualcomm Venus 5.4
- * h264_v4l2m2m hardware decode (`--hwaccel auto`) ships after v0.5.0 (v0.5.1+ / v0.6.0+).
+ * h264_v4l2m2m hardware decode (`--hwaccel auto`) ships in v0.6.0+.
  * Returns null for commit SHAs or non-semver refs.
  */
 export function supportsFlameFrigateForRef(ref: string): boolean | null {
@@ -259,10 +259,8 @@ export function supportsFlameFrigateForRef(ref: string): boolean | null {
   if (!m) return null;
   const major = Number.parseInt(m[1]!, 10);
   const minor = Number.parseInt(m[2]!, 10);
-  const patch = m[3] !== undefined ? Number.parseInt(m[3], 10) : 0;
   if (major > 0) return true;
-  if (minor > 5) return true;
-  return minor === 5 && patch >= 1;
+  return minor >= 6;
 }
 
 /**
