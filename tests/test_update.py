@@ -7885,6 +7885,131 @@ class TestHeadlessUpdateSystemOverlay(unittest.TestCase):
                 self.assertIn(err_substr, err_c.getvalue(), case_name)
                 self.assertEqual(h.part_map["boot_a"].read_bytes(), boot_a_before, case_name)
 
+    def test_header_v2_avb_apply_verifies_dtb_dtbo_with_both_payload_bounds(self) -> None:
+        import unittest.mock as mock
+
+        sys.path.insert(0, str(REPO_ROOT / "tools"))
+        import avb_footer  # noqa: E402
+
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            h = FakeDeviceHarness(base / "flame-v2")
+            (h.root / "etc" / "headless-phone" / "device").write_text("flame\n", encoding="utf-8")
+            (h.root / "etc" / "headless-phone" / "device.conf").write_text(
+                "DEVICE_CODENAME=flame\n"
+                "DEVICE_SOC=sm8150\n"
+                "BOOT_HEADER_VERSION=2\n"
+                "HAS_INIT_BOOT=0\n"
+                "HAS_VENDOR_BOOT=0\n"
+                "HAS_VENDOR_KERNEL_BOOT=0\n"
+                "HAS_DTBO=1\n"
+                "AVB_HASH_FOOTER=1\n"
+                "REQUIRED_DTB_SYMBOLS=\"tlmm\"\n",
+                encoding="utf-8",
+            )
+            (h.root / "etc" / "headless-phone" / "bootctrl.conf").write_text(
+                "BOOTCTRL_BACKEND=none\nBOOT_DEVICE=1d84000.ufshc\n",
+                encoding="utf-8",
+            )
+            # Remove vendor_boot partitions from fake device (Header v2 has only boot + dtbo)
+            for p in ("vendor_boot_a", "vendor_boot_b"):
+                if p in h.part_map:
+                    h.part_map[p].unlink(missing_ok=True)
+                    del h.part_map[p]
+
+            part_sz = h.part_map["boot_a"].stat().st_size
+            dt_sz = h.part_map["dtbo_a"].stat().st_size
+
+            # Build Header v2 boot.img with kernel + gzip ramdisk + valid FDT (containing /__symbols__/tlmm)
+            page_sz = 4096
+            kernel = b"\x5a" * 1024
+            ramdisk = make_headless_ramdisk(comp="gzip", kver="7.3.8-headless")
+            dtb = DTC_PDX223_BASE_FDT
+            hdr = bytearray(page_sz)
+            hdr[0:8] = b"ANDROID!"
+            struct.pack_into("<I", hdr, 8, len(kernel))
+            struct.pack_into("<I", hdr, 16, len(ramdisk))
+            struct.pack_into("<I", hdr, 36, page_sz)
+            struct.pack_into("<I", hdr, 40, 2)  # header_version = 2
+            hdr[64:112] = b"console=ttyMSM0,115200n8".ljust(48, b"\x00")
+            struct.pack_into("<I", hdr, 1644, 1660)  # header_size
+            struct.pack_into("<I", hdr, 1648, len(dtb))
+            struct.pack_into("<Q", hdr, 1652, 0x01F00000)
+            raw_v2_boot = bytes(hdr) + _pad_to(kernel, page_sz) + _pad_to(ramdisk, page_sz) + _pad_to(dtb, page_sz)
+            raw_dtbo = build_dtbo(entry_count=1, payload=DTC_PDX223_OVERLAY_FDT)
+
+            stage = base / "flame-stage"
+            stage.mkdir()
+            boot_img = stage / "boot.img"
+            boot_img.write_bytes(raw_v2_boot)
+            avb_footer.add_hash_footer(image_path=boot_img, partition_name="boot", partition_size=part_sz)
+            dtbo_img = stage / "dtbo.img"
+            dtbo_img.write_bytes(raw_dtbo)
+            avb_footer.add_hash_footer(image_path=dtbo_img, partition_name="dtbo", partition_size=dt_sz)
+
+            (stage / "build-info.txt").write_text(
+                "DEVICE=flame\nKERNEL_RELEASE=7.3.8-headless\nBUILD_MODE=custom\n",
+                encoding="utf-8",
+            )
+            mod_dir = base / "flame-mods" / "lib" / "modules" / "7.3.8-headless"
+            mod_dir.mkdir(parents=True)
+            (mod_dir / "modules.dep").write_text("", encoding="utf-8")
+            mod_tar = stage / "modules-7.3.8-headless.tar.zst"
+            _pack_tar_zst(base / "flame-mods", mod_tar)
+
+            manifest = {
+                "schema_version": 1,
+                "device": "flame",
+                "kernel_release": "7.3.8-headless",
+                "boot_header_version": 2,
+                "ramdisk_compression": "gzip",
+                "shell_mode": 0,
+                "images": [
+                    {"partition": "boot", "file": "boot.img", "size": boot_img.stat().st_size},
+                    {"partition": "dtbo", "file": "dtbo.img", "size": dtbo_img.stat().st_size},
+                ],
+            }
+            (stage / "boot-manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+            sums = [
+                f"{hashlib.sha256((stage / fn).read_bytes()).hexdigest()}  {fn}"
+                for fn in (
+                    "boot.img",
+                    "dtbo.img",
+                    "modules-7.3.8-headless.tar.zst",
+                    "boot-manifest.json",
+                    "build-info.txt",
+                )
+            ]
+            (stage / "SHA256SUMS.txt").write_text("\n".join(sums) + "\n", encoding="utf-8")
+            bundle_tar = base / "headless-phone-boot-flame.tar.zst"
+            _pack_tar_zst(stage, bundle_tar)
+
+            calls: list[dict[str, object]] = []
+            orig_verify = bootimg.verify_dtb_and_overlays
+
+            def _spy_verify(base_path, dtbo_path, **kwargs):
+                calls.append({"base": base_path.name, "dtbo": dtbo_path.name if dtbo_path else None, **kwargs})
+                return orig_verify(base_path, dtbo_path, **kwargs)
+
+            with (
+                mock.patch.object(bootimg, "verify_dtb_and_overlays", side_effect=_spy_verify),
+                contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stderr(io.StringIO()) as err,
+            ):
+                rc = hupd.main(["apply", "--boot-bundle", str(bundle_tar), "--kernel-only", "--dry-run"], ctx=h.ctx)
+            self.assertEqual(rc, 0, err.getvalue())
+            # Must include the cmd_apply AVB-bounded pass with BOTH boot and dtbo original_image_size bounds!
+            bounded_calls = [
+                c
+                for c in calls
+                if c.get("vendor_boot_max_size") == len(raw_v2_boot)
+                and c.get("dtbo_max_size") == len(raw_dtbo)
+            ]
+            self.assertEqual(len(bounded_calls), 1, f"expected 1 AVB-bounded Header v2 verify call, got {calls!r}")
+            self.assertEqual(bounded_calls[0]["base"], "boot.img")
+            self.assertEqual(bounded_calls[0]["dtbo"], "dtbo.img")
+            self.assertEqual(list(bounded_calls[0]["required_dtb_symbols"]), ["tlmm"])
+
 
 if __name__ == "__main__":
     unittest.main()

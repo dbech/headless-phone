@@ -3084,8 +3084,59 @@ class TestFlameVenusFrigateSupport(unittest.TestCase):
         self.assertIn("qcom-venus-decoder", udev_text)
         self.assertIn('SYMLINK+="qcom-venus-decoder"', udev_text)
         self.assertIn("--hwaccel", setup_text)
-        self.assertIn("docker-compose.override.yml", setup_text)
+        self.assertIn("docker-compose.hwaccel.yml", setup_text)
         self.assertIn("/dev/qcom-venus-decoder", setup_text)
+
+        # Verify config_has_v4l2m2m_hwaccel() detects active V4L2 M2M args and ignores comments
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            cfg_active = base / "active.yml"
+            cfg_active.write_text("ffmpeg:\n  hwaccel_args:\n    - -c:v\n    - h264_v4l2m2m\n", encoding="utf-8")
+            self.assertTrue(cfg_mod.config_has_v4l2m2m_hwaccel(cfg_active))
+            r_act = subprocess.run([sys.executable, str(CFG_PATH), "has-v4l2m2m-hwaccel", str(cfg_active)], capture_output=True, text=True)
+            self.assertEqual(r_act.returncode, 0)
+
+            cfg_commented = base / "commented.yml"
+            cfg_commented.write_text("# ffmpeg:\n#   hwaccel_args: [-c:v, h264_v4l2m2m]\nversion: 0.16-0\n", encoding="utf-8")
+            self.assertFalse(cfg_mod.config_has_v4l2m2m_hwaccel(cfg_commented))
+            r_cmt = subprocess.run([sys.executable, str(CFG_PATH), "has-v4l2m2m-hwaccel", str(cfg_commented)], capture_output=True, text=True)
+            self.assertEqual(r_cmt.returncode, 1)
+
+            # Verify setup.sh's hwaccel block fails closed without deleting docker-compose.hwaccel.yml
+            # or an operator's custom docker-compose.override.yml when retained config.yml needs Venus
+            if os.name == "posix":
+                block_start = setup_text.index('RETAINED_CONFIG_USES_V4L2M2M="0"\n')
+                block_end = setup_text.index('\nif [[ "${FORCE_CONFIG}" == "1"', block_start)
+                hwaccel_bash = setup_text[block_start:block_end]
+
+                state_dir = base / "state"
+                (state_dir / "config").mkdir(parents=True)
+                cfg_file = state_dir / "config" / "config.yml"
+                cfg_file.write_text("ffmpeg:\n  hwaccel_args:\n    - -c:v\n    - h264_v4l2m2m\n", encoding="utf-8")
+                hw_file = state_dir / "docker-compose.hwaccel.yml"
+                hw_file.write_text("# Auto-generated\nservices:\n  frigate:\n    devices:\n      - /dev/qcom-venus-decoder:/dev/video10\n", encoding="utf-8")
+                user_ovr = state_dir / "docker-compose.override.yml"
+                user_ovr.write_text("# Operator custom override\nservices:\n  frigate:\n    mem_limit: 2g\n", encoding="utf-8")
+
+                harness = (
+                    "set -euo pipefail\n"
+                    f"SCRIPT_DIR={REPO_ROOT / 'examples' / 'frigate'}\n"
+                    f"STATE_DIR={state_dir}\n"
+                    f"CONFIG_PATH={cfg_file}\n"
+                    f"HWACCEL_COMPOSE={hw_file}\n"
+                    f"LEGACY_HWACCEL_OVERRIDE={user_ovr}\n"
+                    "cleanup_legacy_hwaccel_override() { :; }\n"
+                    "FORCE_CONFIG=0\n"
+                    "HWACCEL=none\n"
+                    "HWACCEL_MODE=auto\n"
+                    "COMPOSE_ARGS=(-f dummy.yml)\n"
+                    + hwaccel_bash
+                )
+                rb = subprocess.run(["bash", "-c", harness], capture_output=True, text=True)
+                self.assertEqual(rb.returncode, 2, rb.stderr)
+                self.assertIn("Qualcomm Venus decoder is currently unavailable", rb.stderr)
+                self.assertTrue(hw_file.is_file(), "docker-compose.hwaccel.yml must be preserved on Venus outage")
+                self.assertEqual(user_ovr.read_text(encoding="utf-8"), "# Operator custom override\nservices:\n  frigate:\n    mem_limit: 2g\n")
 
 
 if __name__ == "__main__":

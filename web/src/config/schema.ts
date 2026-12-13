@@ -1,3 +1,4 @@
+import { isTensorFrigateSoc } from "../types/devices";
 import { parseSshKeysBlock, type ValidatedSshKey } from "./ssh-key";
 
 export const FACTORY_USER = "pixel";
@@ -249,6 +250,22 @@ export function supportsRangoFrigateForRef(ref: string): boolean | null {
 }
 
 /**
+ * Pixel 4 (flame / sm8150) external-RTSP Frigate support with Qualcomm Venus 5.4
+ * h264_v4l2m2m hardware decode (`--hwaccel auto`) ships after v0.5.0 (v0.5.1+ / v0.6.0+).
+ * Returns null for commit SHAs or non-semver refs.
+ */
+export function supportsFlameFrigateForRef(ref: string): boolean | null {
+  const m = /^v(\d+)\.(\d+)(?:\.(\d+))?(?:[-+].*)?$/.exec(ref.trim());
+  if (!m) return null;
+  const major = Number.parseInt(m[1]!, 10);
+  const minor = Number.parseInt(m[2]!, 10);
+  const patch = m[3] !== undefined ? Number.parseInt(m[3], 10) : 0;
+  if (major > 0) return true;
+  if (minor > 5) return true;
+  return minor === 5 && patch >= 1;
+}
+
+/**
  * Return true if a release tag is known to predate examples/kismet/ (v0.1.0 through v0.4.0).
  * Tags >= v0.4.1 (such as v0.5.0) and 40-char commit SHAs are allowed; on-device bootstrap also
  * verifies examples/kismet/setup.sh exists inside the SHA-256-verified archive.
@@ -419,24 +436,46 @@ export function validateHeadlessConfig(
   }
 
   if (cfg.frigate.enabled) {
-    if (options?.deviceSoc && !["gs101", "lga"].includes(options.deviceSoc.toLowerCase())) {
+    const socLower = options?.deviceSoc?.toLowerCase() ?? "";
+    const isTensor = !socLower || isTensorFrigateSoc(socLower);
+    const isLga = socLower === "lga";
+    const isFlame = socLower === "sm8150";
+    if (!isTensor && options?.frigateSupported !== true) {
       errors.push(
-        `The Frigate NVR preset requires a supported Pixel Tensor device (GS101 or Tensor G5); it is not supported on ${options.deviceSoc}.`
+        `The Frigate NVR preset requires a supported Pixel Tensor device (GS101 or Tensor G5) or Pixel 4 (sm8150); it is not supported on ${options?.deviceSoc}.`
       );
     } else if (options?.frigateSupported === false) {
       errors.push(
-        "The selected release/rootfs does not include tpu-ctl, mfc-encode, and Docker Compose required by the Frigate NVR example."
+        isTensor
+          ? "The selected release/rootfs does not include tpu-ctl, mfc-encode, and Docker Compose required by the Frigate NVR example."
+          : "The selected release/rootfs does not support the Frigate NVR example on this device."
       );
     }
     const pinnedRef = cfg.frigate.pinnedRef.trim();
     if (!PINNED_REF_RE.test(pinnedRef)) {
       errors.push("Frigate example bootstrap requires a pinned release tag or 40-char commit SHA.");
+    } else if (isFlame) {
+      if (supportsFlameFrigateForRef(pinnedRef) === false) {
+        errors.push(
+          `Pinned Frigate archive '${pinnedRef}' predates Pixel 4 (flame) external-RTSP + Qualcomm Venus 5.4 (--hwaccel auto) Frigate support. Pin v0.6.0+ or a 40-char commit SHA containing the flame Frigate backend.`
+        );
+      } else if (
+        options?.selectedReleaseTag &&
+        supportsFlameFrigateForRef(options.selectedReleaseTag) === false
+      ) {
+        errors.push(
+          `Selected release '${options.selectedReleaseTag}' predates Pixel 4 (flame) Frigate support. Select v0.6.0+ or a local build.`
+        );
+      } else if (COMMIT_SHA_RE.test(pinnedRef)) {
+        warnings.push(
+          "Frigate pin is a raw commit SHA: ensure its examples/frigate/setup.sh includes Qualcomm Venus 5.4 (--hwaccel auto) support for Pixel 4."
+        );
+      }
     } else {
       const pinLayout = expectedFrigateCliLayoutForRef(pinnedRef);
       const imageLayout =
         options?.rootfsCliLayout ??
         (options?.selectedReleaseTag ? expectedFrigateCliLayoutForRef(options.selectedReleaseTag) : null);
-      const isLga = options?.deviceSoc?.toLowerCase() === "lga";
       if (isLga && supportsRangoFrigateForRef(pinnedRef) === false) {
         errors.push(
           `Pinned Frigate archive '${pinnedRef}' predates Tensor G5 (rango) Buenos Edge TPU / WAVE6 VPU support. Pin v0.4.0+ or a 40-char commit SHA containing the rango Frigate backend.`
@@ -481,6 +520,7 @@ export function validateHeadlessConfig(
     }
     if (cfg.frigate.cameraMode === "internal") {
       const noInternalCameras =
+        !isTensor ||
         options?.frigateInternalCameraSupported === false ||
         (options?.allowedCameraIds !== undefined && options.allowedCameraIds.length === 0);
       if (noInternalCameras) {
@@ -520,7 +560,7 @@ export function validateHeadlessConfig(
     if (!Number.isInteger(bitrate) || bitrate < 100_000 || bitrate > 50_000_000) {
       errors.push("Frigate bitrate must be between 100,000 and 50,000,000 bps.");
     }
-    if (!Number.isInteger(powerState) || powerState < 0 || powerState > 7) {
+    if (isTensor && (!Number.isInteger(powerState) || powerState < 0 || powerState > 7)) {
       errors.push("Tensor Edge TPU power state must be an integer in 0..7.");
     }
   }

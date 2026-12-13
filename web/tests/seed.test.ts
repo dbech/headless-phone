@@ -10,6 +10,7 @@ import {
   createDefaultConfig,
   expectedFrigateCliLayoutForRef,
   isKnownKismetIncompatibleRef,
+  supportsFlameFrigateForRef,
   validateHeadlessConfig,
 } from "../src/config/schema";
 import { buildNoCloudSeed } from "../src/config/seed";
@@ -866,6 +867,7 @@ describe("cloud-init NoCloud seed generation (tools/mkconfig.py parity + extensi
 
   it("enables Pixel Tensor Frigate preset on raven/oriole/rango and gates non-Pixel (sm8450) and no-camera devices cleanly", () => {
     const raven = getDeviceProfile("raven")!;
+    const flame = getDeviceProfile("flame")!;
     const oriole = getDeviceProfile("oriole")!;
     const rango = getDeviceProfile("rango")!;
     const nonPixelDev = { soc: "sm8450", cameras: [] as Array<{ id: string; label: string; dual: boolean }> };
@@ -873,6 +875,8 @@ describe("cloud-init NoCloud seed generation (tools/mkconfig.py parity + extensi
 
     expect(supportsFrigatePreset(raven)).toBe(true);
     expect(supportsFrigateInternalCamera(raven)).toBe(true);
+    expect(supportsFrigatePreset(flame)).toBe(true);
+    expect(supportsFrigateInternalCamera(flame)).toBe(false);
     expect(supportsFrigatePreset(oriole)).toBe(true);
     expect(supportsFrigateInternalCamera(oriole)).toBe(true);
     expect(supportsFrigatePreset(rango)).toBe(true);
@@ -983,6 +987,96 @@ describe("cloud-init NoCloud seed generation (tools/mkconfig.py parity + extensi
       frigateInternalCameraSupported: false,
     });
     expect(vGs101Ext.valid).toBe(true);
+
+    // Pixel 4 (flame / sm8150) enables external-RTSP Frigate (Venus 5.4 + CPU), rejects <= v0.5.0 and internal cameras
+    expect(supportsFlameFrigateForRef("v0.1.0")).toBe(false);
+    expect(supportsFlameFrigateForRef("v0.5.0")).toBe(false);
+    expect(supportsFlameFrigateForRef("v0.5.1")).toBe(true);
+    expect(supportsFlameFrigateForRef("v0.6.0")).toBe(true);
+    expect(supportsFlameFrigateForRef("v1.0.0")).toBe(true);
+    expect(supportsFlameFrigateForRef("0123456789abcdef0123456789abcdef01234567")).toBeNull();
+
+    const flameInternalCfg = {
+      ...cfg,
+      frigate: { ...cfg.frigate, cameraMode: "internal" as const, pinnedRef: "v0.6.0" },
+    };
+    const vFlameInternal = validateHeadlessConfig(flameInternalCfg, {
+      deviceSoc: flame.soc,
+      allowedCameraIds: [],
+      frigateSupported: true,
+      frigateInternalCameraSupported: false,
+    });
+    expect(vFlameInternal.valid).toBe(false);
+    expect(vFlameInternal.errors.some((e) => e.includes("Internal phone cameras"))).toBe(true);
+
+    const flameOldCfg = {
+      ...cfg,
+      frigate: { ...cfg.frigate, cameraMode: "external-only" as const, pinnedRef: "v0.5.0" },
+    };
+    const vFlameOld = validateHeadlessConfig(flameOldCfg, {
+      deviceSoc: flame.soc,
+      allowedCameraIds: [],
+      frigateSupported: true,
+      frigateInternalCameraSupported: false,
+      selectedReleaseTag: "v0.6.0",
+    });
+    expect(vFlameOld.valid).toBe(false);
+    expect(vFlameOld.errors.some((e) => e.includes("Qualcomm Venus 5.4"))).toBe(true);
+
+    const flameExtCfg = {
+      ...cfg,
+      frigate: { ...cfg.frigate, cameraMode: "external-only" as const, pinnedRef: "v0.6.0" },
+    };
+    const vFlameOldRel = validateHeadlessConfig(flameExtCfg, {
+      deviceSoc: flame.soc,
+      allowedCameraIds: [],
+      frigateSupported: true,
+      frigateInternalCameraSupported: false,
+      selectedReleaseTag: "v0.5.0",
+    });
+    expect(vFlameOldRel.valid).toBe(false);
+    expect(vFlameOldRel.errors.some((e) => e.includes("predates Pixel 4 (flame)"))).toBe(true);
+
+    const flameSeed = buildNoCloudSeed(flameExtCfg, {
+      deviceSoc: flame.soc,
+      allowedCameraIds: [],
+      frigateSupported: true,
+      frigateInternalCameraSupported: false,
+      selectedReleaseTag: "v0.6.0",
+      instanceId: "headless-flame01",
+    });
+    const flameFiles = extractWriteFiles(flameSeed["user-data"]);
+    const flameFrigateScript = flameFiles.get("/usr/local/sbin/frigate-bootstrap");
+    expect(flameFrigateScript).toBeTruthy();
+    expect(flameFrigateScript).toContain("docker compose version");
+    expect(flameFrigateScript).toContain('grep -q -- "--hwaccel"');
+    expect(flameFrigateScript).toContain('bash "${TMP_DIR}/examples/frigate/setup.sh" --no-camera');
+    expect(flameFrigateScript).not.toContain("/usr/local/bin/tpu-ctl");
+    expect(flameFrigateScript).not.toContain("--power-state");
+    expect(flameFrigateScript).not.toContain("frigate-tpu.service");
+    expect(flameFrigateScript).toContain("http://127.0.0.1:5000/api/version");
+    if (process.platform !== "win32") {
+      const res = spawnSync("bash", ["-n"], { input: flameFrigateScript!, encoding: "utf8" });
+      expect(res.status, res.stderr).toBe(0);
+    }
+    expect(
+      getNodeYamlUnsupportedSettings(flameExtCfg, { device: flame }).some((g) =>
+        g.includes("examples/frigate/setup.sh")
+      )
+    ).toBe(true);
+
+    const flameShaCfg = {
+      ...flameExtCfg,
+      frigate: { ...flameExtCfg.frigate, pinnedRef: "0123456789abcdef0123456789abcdef01234567" },
+    };
+    const vFlameSha = validateHeadlessConfig(flameShaCfg, {
+      deviceSoc: flame.soc,
+      allowedCameraIds: [],
+      frigateSupported: true,
+      frigateInternalCameraSupported: false,
+    });
+    expect(vFlameSha.valid).toBe(true);
+    expect(vFlameSha.warnings.some((w) => w.includes("Qualcomm Venus 5.4"))).toBe(true);
 
     // Raven & oriole Frigate internal camera config remains valid and unchanged
     const ravenCfg = {

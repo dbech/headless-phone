@@ -962,6 +962,63 @@ class TestHeadlessNfc(unittest.TestCase):
             (root / "proc" / "device-tree" / "compatible").write_bytes(b"sony,pdx223\x00qcom,sm8450\x00")
             self.assertIsNone(nfc_mod.find_st54j_i2c_device(root=root))
 
+    def test_st54j_drain_honors_deadline_and_signal_cancellation(self) -> None:
+        import unittest.mock as mock
+
+        # 1. Endless unsolicited packets during post-reset drain must stop cleanly (bounded count/deadline)
+        client_bounded = nfc_mod.St54jI2cClient("/dev/i2c-1", gpiochip="/dev/gpiochip3")
+        read_calls = 0
+
+        def _endless_pkt(_timeout: float = 0.5) -> bytes:
+            nonlocal read_calls
+            read_calls += 1
+            return b"\x60\x00\x01\x00"
+
+        with (
+            mock.patch.object(nfc_mod.os, "open", side_effect=[10, 13]),
+            mock.patch.object(nfc_mod.os, "close"),
+            mock.patch.object(nfc_mod.fcntl, "ioctl"),
+            mock.patch.object(nfc_mod.time, "sleep"),
+            mock.patch.object(client_bounded, "_request_gpio_line", side_effect=[11, 12]),
+            mock.patch.object(client_bounded, "_set_reset"),
+            mock.patch.object(client_bounded, "read_packet", side_effect=_endless_pkt),
+            mock.patch.object(client_bounded, "send_cmd"),
+        ):
+            with client_bounded:
+                self.assertEqual(read_calls, 16)
+
+        # 2. Signal cancellation mid-drain must raise InterruptedError and release I2C & GPIO fds
+        stopped = False
+        closed_fds: list[int] = []
+        client_sig = nfc_mod.St54jI2cClient(
+            "/dev/i2c-1",
+            gpiochip="/dev/gpiochip3",
+            stop_check=lambda: stopped,
+        )
+
+        def _pkt_then_sig(_timeout: float = 0.5) -> bytes:
+            nonlocal stopped
+            stopped = True
+            return b"\x60\x00\x01\x00"
+
+        with (
+            mock.patch.object(nfc_mod.os, "open", side_effect=[20, 23]),
+            mock.patch.object(nfc_mod.os, "close", side_effect=lambda fd: closed_fds.append(fd)),
+            mock.patch.object(nfc_mod.fcntl, "ioctl"),
+            mock.patch.object(nfc_mod.time, "sleep"),
+            mock.patch.object(client_sig, "_request_gpio_line", side_effect=[21, 22]),
+            mock.patch.object(client_sig, "_set_reset"),
+            mock.patch.object(client_sig, "read_packet", side_effect=_pkt_then_sig),
+        ):
+            with self.assertRaises(InterruptedError):
+                client_sig.__enter__()
+        self.assertIn(21, closed_fds)
+        self.assertIn(22, closed_fds)
+        self.assertIn(23, closed_fds)
+        self.assertEqual(client_sig.i2c_fd, -1)
+        self.assertEqual(client_sig.reset_fd, -1)
+        self.assertEqual(client_sig.irq_fd, -1)
+
 
 class TestHeadlessUwb(unittest.TestCase):
     def test_calibration_and_hex_u16_parsing(self) -> None:

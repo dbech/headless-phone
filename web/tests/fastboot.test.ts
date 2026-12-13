@@ -916,7 +916,8 @@ describe("Device catalog sync & multi-product matching (pdx223 / XQ-CT72)", () =
     expect(flame!.avbHashFooter).toBe(true);
     expect(flame!.requiredDtbSymbols).toEqual(["tlmm"]);
     expect(flame!.supportsKismet).toBe(true);
-    expect(flame!.supportsFrigate).toBe(false);
+    expect(flame!.supportsFrigate).toBe(true);
+    expect(flame!.cameras).toEqual([]);
   });
 
   it("parses FASTBOOT_PRODUCTS with codename fallback, exact-case dedup, and strict token validation", () => {
@@ -2978,6 +2979,8 @@ describe("5-partition Header v4 (rango) & dynamic partition support", () => {
     expect(flame.requiredDtbSymbols).toEqual(["tlmm"]);
     expect(flame.supportsChargeLimit).toBe(false);
     expect(flame.supportsKismet).toBe(true);
+    expect(flame.supportsFrigate).toBe(true);
+    expect(flame.cameras).toEqual([]);
 
     const pfVerified = evaluatePreflight({
       device: flame,

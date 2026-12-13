@@ -1610,6 +1610,73 @@ class TestHeadlessMountVendorLifecycle(unittest.TestCase):
             staged_b2 = updates / "ath10k" / "WCN3990" / "hw1.0" / "board-2.bin"
             self.assertTrue(staged_b2.is_file())
             self.assertEqual(_parse_ath10k_board2(staged_b2)["bus=snoc,qmi-board-id=ff"], bdf_payload)
+            stamp_file = flame_upd / ".headless-stage-stamp.json"
+            self.assertTrue(stamp_file.is_file())
+            self.assertIn("bdwlan-flame.bin", stamp_file.read_text(encoding="utf-8"))
+
+            # Same-slot firmware update changing ONLY bdwlan-flame.bin (same byte length) MUST invalidate stamp & repack
+            bdf_payload_v2 = b"FLAME-WCN3998-BDF-UPDATED" + (b"\xa5" * 33)
+            self.assertEqual(len(bdf_payload_v2), len(bdf_payload))
+            (vendor_mnt / "firmware" / "bdwlan-flame.bin").write_bytes(bdf_payload_v2)
+            with mock.patch.object(hmv, "_mount_readonly_part", side_effect=lambda p, *_: modem_b if p == "modem" else None):
+                hmv.stage_qcom_firmware(
+                    subdir="qcom/sm8150/google/flame",
+                    vendor_mount=vendor_mnt,
+                    boot_device="1d84000.ufshc",
+                    preferred_suffix="_b",
+                    updates_root=updates,
+                    mount_base=root / "mnt",
+                    firmware_root=fw_root,
+                )
+            self.assertEqual(_parse_ath10k_board2(staged_b2)["bus=snoc,qmi-board-id=ff"], bdf_payload_v2)
+
+            # A failed repack MUST NOT commit the stamp and MUST NOT leave stale board-2.bin behind
+            bdf_payload_v3 = b"FLAME-WCN3998-BDF-REPACK3" + (b"\x3c" * 33)
+            (vendor_mnt / "firmware" / "bdwlan-flame.bin").write_bytes(bdf_payload_v3)
+            with (
+                mock.patch.object(hmv, "_mount_readonly_part", side_effect=lambda p, *_: modem_b if p == "modem" else None),
+                mock.patch.object(hmv, "pack_ath10k_board_2", side_effect=OSError("disk full")),
+            ):
+                hmv.stage_qcom_firmware(
+                    subdir="qcom/sm8150/google/flame",
+                    vendor_mount=vendor_mnt,
+                    boot_device="1d84000.ufshc",
+                    preferred_suffix="_b",
+                    updates_root=updates,
+                    mount_base=root / "mnt",
+                    firmware_root=fw_root,
+                )
+            self.assertFalse(stamp_file.exists())
+            self.assertFalse(staged_b2.exists())
+
+            # Next boot retries cleanly once repack succeeds and commits the stamp
+            with mock.patch.object(hmv, "_mount_readonly_part", side_effect=lambda p, *_: modem_b if p == "modem" else None):
+                hmv.stage_qcom_firmware(
+                    subdir="qcom/sm8150/google/flame",
+                    vendor_mount=vendor_mnt,
+                    boot_device="1d84000.ufshc",
+                    preferred_suffix="_b",
+                    updates_root=updates,
+                    mount_base=root / "mnt",
+                    firmware_root=fw_root,
+                )
+            self.assertTrue(stamp_file.is_file())
+            self.assertEqual(_parse_ath10k_board2(staged_b2)["bus=snoc,qmi-board-id=ff"], bdf_payload_v3)
+
+            # If bdwlan-flame.bin disappears on a later boot, the generated board-2.bin and board.bin must be removed
+            (vendor_mnt / "firmware" / "bdwlan-flame.bin").unlink()
+            with mock.patch.object(hmv, "_mount_readonly_part", side_effect=lambda p, *_: modem_b if p == "modem" else None):
+                hmv.stage_qcom_firmware(
+                    subdir="qcom/sm8150/google/flame",
+                    vendor_mount=vendor_mnt,
+                    boot_device="1d84000.ufshc",
+                    preferred_suffix="_b",
+                    updates_root=updates,
+                    mount_base=root / "mnt",
+                    firmware_root=fw_root,
+                )
+            self.assertFalse(staged_b2.exists() or staged_b2.is_symlink())
+            self.assertFalse((updates / "ath10k" / "WCN3990" / "hw1.0" / "board.bin").is_symlink())
 
 
 if __name__ == "__main__":

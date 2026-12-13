@@ -496,6 +496,7 @@ class St54jI2cClient:
         gpiochip: str = "/dev/gpiochip3",
         reset_gpio: int = PIXEL4_ST54J_RESET_GPIO,
         irq_gpio: int = PIXEL4_ST54J_IRQ_GPIO,
+        stop_check: Any = None,
     ) -> None:
         if fcntl is None:
             raise RuntimeError("ST54J I2C NFC access requires Linux")
@@ -504,9 +505,13 @@ class St54jI2cClient:
         self.gpiochip = gpiochip
         self.reset_gpio = reset_gpio
         self.irq_gpio = irq_gpio
+        self._stop_check = stop_check
         self.i2c_fd = -1
         self.reset_fd = -1
         self.irq_fd = -1
+
+    def _stopped(self) -> bool:
+        return bool(self._stop_check and self._stop_check())
 
     def _request_gpio_line(self, chip_fd: int, offset: int, flags: int, consumer: str) -> int:
         req = _pack_gpio_v2_line_request(offset, flags, consumer)
@@ -553,10 +558,23 @@ class St54jI2cClient:
             time.sleep(0.015)
             self._set_reset(True)
             time.sleep(0.06)
+            if self._stopped():
+                raise InterruptedError("interrupted by signal during ST54J reset")
 
             # Drain unsolicited post-reset NCI notifications (e.g. CORE_RESET_NTF)
-            while self.read_packet(0.1):
-                pass
+            # with a strict overall deadline and cancellation check so a chattering
+            # controller can never wedge startup or ignore SIGINT/SIGTERM.
+            drain_deadline = time.monotonic() + 0.5
+            for _ in range(16):
+                if self._stopped():
+                    raise InterruptedError("interrupted by signal during ST54J drain")
+                remaining = drain_deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                if not self.read_packet(min(0.1, remaining)):
+                    break
+            if self._stopped():
+                raise InterruptedError("interrupted by signal during ST54J drain")
         except BaseException:
             if chip_fd >= 0:
                 try:
@@ -577,7 +595,7 @@ class St54jI2cClient:
 
     def read_packet(self, timeout: float = 0.5) -> bytes:
         deadline = time.monotonic() + max(0.01, timeout)
-        while time.monotonic() < deadline:
+        while time.monotonic() < deadline and not self._stopped():
             if not self._irq_high():
                 time.sleep(0.002)
                 continue
@@ -1303,6 +1321,7 @@ def main(argv: list[str] | None = None) -> int:
                 gpiochip=str(target["gpiochip"]),
                 reset_gpio=int(target["reset_gpio"]),
                 irq_gpio=int(target["irq_gpio"]),
+                stop_check=lambda: stop,
             )
             target_label = f"{target['i2c_device']}@0x{int(target['i2c_addr']):02x}"
         else:
@@ -1345,6 +1364,8 @@ def main(argv: list[str] | None = None) -> int:
                 if not found_nci and not args.json:
                     print("[nfc-ctl] no tag detected before timeout")
                 return 0
+    except InterruptedError:
+        return 0
     except Exception as exc:
         print(f"[nfc-ctl] ERROR: {exc}", file=sys.stderr)
         return 1

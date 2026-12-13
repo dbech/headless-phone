@@ -39,6 +39,7 @@ export interface RootfsCapabilities {
   hasDockerCompose: boolean;
   hasDocker: boolean;
   cliLayout: FrigateCliLayout;
+  supportsFrigateContainerOnly: boolean;
   supportsFrigateExternalOnly: boolean;
   supportsFrigateInternalCamera: boolean;
   supportsRangoFrigateInternalCamera: boolean;
@@ -327,6 +328,7 @@ export class Ext4SeedWasm {
 
       const hasWave6VpuWorker = probeExt4RegularFile(store, "/usr/local/lib/headless-vpu/headless-vpu-worker");
       const hasDockerStack = hasDocker && hasDockerCompose;
+      const supportsFrigateContainerOnly = hasDockerStack;
       const supportsFrigateExternalOnly =
         hasDockerStack &&
         ((cliLayout === "descriptive" && hasTpuNew && hasMfcNew) ||
@@ -346,6 +348,7 @@ export class Ext4SeedWasm {
         hasDockerCompose,
         hasDocker,
         cliLayout,
+        supportsFrigateContainerOnly,
         supportsFrigateExternalOnly,
         supportsFrigateInternalCamera,
         supportsRangoFrigateInternalCamera,

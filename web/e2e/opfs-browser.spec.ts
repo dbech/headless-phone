@@ -143,6 +143,18 @@ test("renders the 3-step installer, gates experimental devices and Frigate, expo
   await expect(page.getByText(/Unavailable on v0\.1\.0/)).toBeVisible();
   await expect(page.getByRole("switch", { name: /Set up Frigate NVR/ })).toBeDisabled();
 
+  // Pixel 4 (flame) enables external-RTSP Frigate (with Qualcomm Venus 5.4) without internal camera lenses.
+  await deviceSelect.selectOption("flame");
+  const flameFrigateSwitch = page.getByRole("switch", { name: /Set up Frigate NVR/ });
+  await expect(flameFrigateSwitch).toBeEnabled();
+  await flameFrigateSwitch.check();
+  await expect(page.getByRole("combobox", { name: "Cameras", exact: true })).toHaveValue("external-only");
+  await expect(page.getByRole("combobox", { name: "Lenses", exact: true })).toHaveCount(0);
+  await expect(page.getByText(/Pixel 4 \(flame\) Frigate support requires v0\.6\.0\+/)).toBeVisible();
+  await flameFrigateSwitch.uncheck();
+  await deviceSelect.selectOption("raven");
+  await expect(page.getByRole("switch", { name: /Set up Frigate NVR/ })).toBeDisabled();
+
   // CLI export.
   await page.getByRole("button", { name: "Export for CLI" }).click();
   const dialog = page.getByRole("dialog", { name: "Export for CLI" });

@@ -8,7 +8,12 @@
 
 import { buildBootBundleWantedFiles, finalizeBootBundle } from "../archive/boot-bundle";
 import { StreamingTarExtractor } from "../archive/tar";
-import { expectedFrigateCliLayoutForRef, supportsRangoFrigateForRef } from "../config/schema";
+import {
+  expectedFrigateCliLayoutForRef,
+  supportsFlameFrigateForRef,
+  supportsRangoFrigateForRef,
+} from "../config/schema";
+import { isTensorFrigateSoc } from "../types/devices";
 import { assertSha256Match, StreamingSha256 } from "../crypto/sha256";
 import {
   BLOCK_SIZE,
@@ -354,44 +359,66 @@ async function handlePrepareUserdata(
     const capabilities = ext4.probeCapabilities(store);
 
     if (req.requireFrigateCaps) {
-      if (capabilities.cliLayout === "mixed") {
-        throw new Error(
-          "Selected rootfs image mixes legacy headless-*.py tools and renamed CLI tools; refusing Frigate bootstrap."
-        );
-      }
-      const isLga = req.requireFrigateCaps.deviceSoc?.toLowerCase() === "lga";
-      const ok = req.requireFrigateCaps.internalCamera
-        ? capabilities.supportsFrigateInternalCamera
-        : capabilities.supportsFrigateExternalOnly;
-      if (!ok) {
-        throw new Error(
-          "Selected rootfs image does not include tpu-ctl, mfc-encode, camera-ctl (or a matching legacy v0.2.x set), and Docker Compose required for the Frigate NVR example preset."
-        );
-      }
-      if (isLga && req.requireFrigateCaps.internalCamera && !capabilities.supportsRangoFrigateInternalCamera) {
-        throw new Error(
-          "Selected rootfs image does not include /usr/local/lib/headless-vpu/headless-vpu-worker required for Tensor G5 (rango) internal-camera Frigate support."
-        );
-      }
+      const socLower = req.requireFrigateCaps.deviceSoc?.toLowerCase() ?? "";
+      const isTensor = !socLower || isTensorFrigateSoc(socLower);
+      const isLga = socLower === "lga";
+      const isFlame = socLower === "sm8150";
       const pinnedRef = req.requireFrigateCaps.pinnedRef?.trim() ?? "";
-      if (isLga && pinnedRef && supportsRangoFrigateForRef(pinnedRef) === false) {
-        throw new Error(
-          `Incompatible Frigate pin '${pinnedRef}': archive predates Tensor G5 (rango) Buenos Edge TPU / WAVE6 VPU support. Pin v0.4.0+ or a commit SHA containing the rango Frigate backend.`
-        );
-      }
-      const expectedLayout = pinnedRef ? expectedFrigateCliLayoutForRef(pinnedRef) : null;
-      if (expectedLayout && capabilities.cliLayout !== expectedLayout) {
-        const pinDesc =
-          expectedLayout === "legacy"
-            ? "legacy v0.2.x CLIs (headless-tpu.py / headless-mfc-encode.py / headless-camera.py)"
-            : "v0.3.0+ descriptive CLIs (tpu-ctl / mfc-encode / camera-ctl)";
-        const imgDesc =
-          capabilities.cliLayout === "legacy"
-            ? "legacy v0.2.x CLIs (headless-*.py)"
-            : "v0.3.0+ descriptive CLIs (tpu-ctl / mfc-encode / camera-ctl)";
-        throw new Error(
-          `Incompatible Frigate pin '${pinnedRef}': archive expects ${pinDesc}, but the selected rootfs image contains ${imgDesc}. Pin a release tag or commit matching this rootfs image.`
-        );
+
+      if (!isTensor) {
+        if (req.requireFrigateCaps.internalCamera) {
+          throw new Error(
+            `Internal phone cameras for Frigate are only supported on Pixel Tensor devices (not ${req.requireFrigateCaps.deviceSoc}).`
+          );
+        }
+        if (!capabilities.supportsFrigateContainerOnly) {
+          throw new Error(
+            "Selected rootfs image does not include Docker and Docker Compose required for the Frigate NVR example preset."
+          );
+        }
+        if (isFlame && pinnedRef && supportsFlameFrigateForRef(pinnedRef) === false) {
+          throw new Error(
+            `Incompatible Frigate pin '${pinnedRef}': archive predates Pixel 4 (flame) external-RTSP + Qualcomm Venus 5.4 (--hwaccel auto) Frigate support. Pin v0.6.0+ or a commit SHA containing the flame Frigate backend.`
+          );
+        }
+      } else {
+        if (capabilities.cliLayout === "mixed") {
+          throw new Error(
+            "Selected rootfs image mixes legacy headless-*.py tools and renamed CLI tools; refusing Frigate bootstrap."
+          );
+        }
+        const ok = req.requireFrigateCaps.internalCamera
+          ? capabilities.supportsFrigateInternalCamera
+          : capabilities.supportsFrigateExternalOnly;
+        if (!ok) {
+          throw new Error(
+            "Selected rootfs image does not include tpu-ctl, mfc-encode, camera-ctl (or a matching legacy v0.2.x set), and Docker Compose required for the Frigate NVR example preset."
+          );
+        }
+        if (isLga && req.requireFrigateCaps.internalCamera && !capabilities.supportsRangoFrigateInternalCamera) {
+          throw new Error(
+            "Selected rootfs image does not include /usr/local/lib/headless-vpu/headless-vpu-worker required for Tensor G5 (rango) internal-camera Frigate support."
+          );
+        }
+        if (isLga && pinnedRef && supportsRangoFrigateForRef(pinnedRef) === false) {
+          throw new Error(
+            `Incompatible Frigate pin '${pinnedRef}': archive predates Tensor G5 (rango) Buenos Edge TPU / WAVE6 VPU support. Pin v0.4.0+ or a commit SHA containing the rango Frigate backend.`
+          );
+        }
+        const expectedLayout = pinnedRef ? expectedFrigateCliLayoutForRef(pinnedRef) : null;
+        if (expectedLayout && capabilities.cliLayout !== expectedLayout) {
+          const pinDesc =
+            expectedLayout === "legacy"
+              ? "legacy v0.2.x CLIs (headless-tpu.py / headless-mfc-encode.py / headless-camera.py)"
+              : "v0.3.0+ descriptive CLIs (tpu-ctl / mfc-encode / camera-ctl)";
+          const imgDesc =
+            capabilities.cliLayout === "legacy"
+              ? "legacy v0.2.x CLIs (headless-*.py)"
+              : "v0.3.0+ descriptive CLIs (tpu-ctl / mfc-encode / camera-ctl)";
+          throw new Error(
+            `Incompatible Frigate pin '${pinnedRef}': archive expects ${pinDesc}, but the selected rootfs image contains ${imgDesc}. Pin a release tag or commit matching this rootfs image.`
+          );
+        }
       }
     }
 

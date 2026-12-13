@@ -1076,6 +1076,21 @@ def stage_qcom_firmware(
         managed_roots_list.append(vendor_mount)
     managed_roots: tuple[pathlib.Path, ...] = tuple(managed_roots_list)
 
+    subdir_leaf = subdir_clean.rsplit("/", 1)[-1]
+    bdf_name = f"bdwlan-{subdir_leaf}.bin"
+    ath10k_dir = updates_root / "ath10k" / "WCN3990" / "hw1.0"
+    ath10k_board = ath10k_dir / "board.bin"
+    ath10k_board2 = ath10k_dir / "board-2.bin"
+    ath10k_wlanmdsp = ath10k_dir / "wlanmdsp.mbn"
+
+    def _cleanup_ath10k_managed() -> None:
+        for p in (ath10k_board2, ath10k_board, ath10k_wlanmdsp):
+            try:
+                if p.is_symlink() or p.is_file():
+                    p.unlink()
+            except OSError as exc:
+                print(f"[mount-vendor] WARN: failed to remove stale WCN3990 firmware file {p}: {exc}", file=sys.stderr)
+
     def _collect_pil_fingerprint(root_dir: pathlib.Path, img_dir: pathlib.Path) -> tuple[list[list[object]], bool]:
         entries: list[list[object]] = []
         ok = True
@@ -1085,7 +1100,7 @@ def stage_qcom_firmware(
             cand = img_dir / name
             if not (
                 name.endswith(".jsn")
-                or name in ("wlanmdsp.mbn", "a640_zap.elf", "ipa_fws.elf")
+                or name in ("wlanmdsp.mbn", "a640_zap.elf", "ipa_fws.elf", bdf_name)
                 or any(name == f"{d}.mdt" or name.startswith(f"{d}.b") for d in pil_dsps)
             ):
                 continue
@@ -1151,6 +1166,11 @@ def stage_qcom_firmware(
                         stale.unlink()
                 except OSError as exc:
                     print(f"[mount-vendor] WARN: failed to remove stale staged file {stale}: {exc}", file=sys.stderr)
+            _cleanup_ath10k_managed()
+
+    wcn3990_bdf = _safe_regular_source(vendor_mount, ven_fw / bdf_name) if ven_fw_ok else None
+    if wcn3990_bdf is None:
+        _cleanup_ath10k_managed()
 
     if has_pil_source and (cache_valid or stamp_cleared):
         pil_roots: list[tuple[pathlib.Path, pathlib.Path]] = []
@@ -1264,6 +1284,35 @@ def stage_qcom_firmware(
             except OSError:
                 pass
 
+        if wcn3990_bdf is not None:
+            _symlink_fw(wcn3990_bdf, ath10k_board)
+            try:
+                need_pack = (
+                    ath10k_board2.is_symlink()
+                    or not ath10k_board2.is_file()
+                    or ath10k_board2.stat().st_size == 0
+                    or not cache_valid
+                )
+                if need_pack:
+                    sz = pack_ath10k_board_2(wcn3990_bdf, ATH10K_WCN3990_BOARD_NAMES, ath10k_board2)
+                    print(f"[mount-vendor] packed WCN3990/WCN3998 board-2.bin ({sz} bytes) -> {ath10k_board2}")
+            except (OSError, ValueError) as exc:
+                stage_ok = False
+                try:
+                    if ath10k_board2.is_symlink() or ath10k_board2.is_file():
+                        ath10k_board2.unlink()
+                except OSError:
+                    pass
+                print(f"[mount-vendor] WARN: failed to pack WCN3990 board-2.bin: {exc}", file=sys.stderr)
+            wlanmdsp_ath10k = _safe_regular_source(vendor_mount, ven_fw / "wlanmdsp.mbn")
+            if wlanmdsp_ath10k is not None:
+                _symlink_fw(wlanmdsp_ath10k, ath10k_wlanmdsp)
+            elif ath10k_wlanmdsp.is_symlink() or ath10k_wlanmdsp.is_file():
+                try:
+                    ath10k_wlanmdsp.unlink()
+                except OSError:
+                    pass
+
         if stage_ok and hashes_ok and not cache_valid:
             try:
                 _atomic_write_bytes(stamp_path, stamp_payload.encode("utf-8"), mode=0o644)
@@ -1271,7 +1320,6 @@ def stage_qcom_firmware(
                 print(f"[mount-vendor] WARN: failed to write stage stamp {stamp_path}: {exc}", file=sys.stderr)
 
     # 2. Link GPU + WCN3990/WCN6855 board calibration files from read-only /vendor.
-    wcn3990_bdf: pathlib.Path | None = None
     if ven_fw_ok:
         for src_name, dst_name in (
             ("a730_zap.mbn", "a730_zap.mbn"),
@@ -1289,27 +1337,6 @@ def stage_qcom_firmware(
             src_amp = _safe_regular_source(vendor_mount, amp_fw)
             if src_amp is not None:
                 _symlink_fw(src_amp, updates_root / "cirrus" / src_amp.name)
-        subdir_leaf = subdir_clean.rsplit("/", 1)[-1]
-        wcn3990_bdf = _safe_regular_source(vendor_mount, ven_fw / f"bdwlan-{subdir_leaf}.bin")
-        if wcn3990_bdf is not None:
-            ath10k_dir = updates_root / "ath10k" / "WCN3990" / "hw1.0"
-            _symlink_fw(wcn3990_bdf, ath10k_dir / "board.bin")
-            ath10k_board2 = ath10k_dir / "board-2.bin"
-            try:
-                need_pack = (
-                    ath10k_board2.is_symlink()
-                    or not ath10k_board2.is_file()
-                    or ath10k_board2.stat().st_size == 0
-                    or not cache_valid
-                )
-                if need_pack:
-                    sz = pack_ath10k_board_2(wcn3990_bdf, ATH10K_WCN3990_BOARD_NAMES, ath10k_board2)
-                    print(f"[mount-vendor] packed WCN3990/WCN3998 board-2.bin ({sz} bytes) -> {ath10k_board2}")
-            except (OSError, ValueError) as exc:
-                print(f"[mount-vendor] WARN: failed to pack WCN3990 board-2.bin: {exc}", file=sys.stderr)
-            wlanmdsp_ath10k = _safe_regular_source(vendor_mount, ven_fw / "wlanmdsp.mbn")
-            if wlanmdsp_ath10k is not None:
-                _symlink_fw(wlanmdsp_ath10k, ath10k_dir / "wlanmdsp.mbn")
 
     # Detect device WCN6855 board_id (e.g. bdwlan.e8d -> 0x8d) for Bluetooth NVM selection.
     # Do NOT symlink Android WLAN.HSP.2.0 bdwlan.eXX or regdb.bin over Linux ath11k's

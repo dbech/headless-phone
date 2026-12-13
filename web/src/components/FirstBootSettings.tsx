@@ -7,6 +7,7 @@ import {
   WIFI_AP_BAND_CONFIG,
   isKnownKismetIncompatibleRef,
   resolveChargeThresholds,
+  supportsFlameFrigateForRef,
   type ChargeLimitPreset,
   type ConfigValidationResult,
   type HeadlessConfig,
@@ -80,6 +81,9 @@ export function FirstBootSettings({ device, config, onChange, validation, frigat
     }
   };
   const thresholds = resolveChargeThresholds(config);
+  const socLower = device.soc.toLowerCase();
+  const isFlame = socLower === "sm8150";
+  const isLga = socLower === "lga";
   const deviceSupportsFrigate = supportsFrigatePreset(device);
   const deviceSupportsInternalCameras = supportsFrigateInternalCamera(device);
   const frigateUnavailable = Boolean(frigateBlockedTag) || !deviceSupportsFrigate;
@@ -462,14 +466,28 @@ export function FirstBootSettings({ device, config, onChange, validation, frigat
                   !deviceSupportsFrigate ? (
                     <>
                       Unavailable on {device.name} ({device.codename}) — <code>{device.soc}</code>: the Frigate NVR
-                      preset requires a supported Pixel Tensor Edge TPU and HW H.264 encoder. Docker CE is still preinstalled for
-                      your own containers.
+                      preset requires a supported Pixel Tensor Edge TPU or Pixel 4 (Qualcomm Venus 5.4) profile. Docker CE is
+                      still preinstalled for your own containers.
                     </>
                   ) : frigateBlockedTag ? (
-                    <>
-                      Unavailable on {frigateBlockedTag}: this release predates the Frigate example and the camera, TPU
-                      and encoder helpers it needs. Choose v0.2.0 or later, or a current local build.
-                    </>
+                    isFlame ? (
+                      <>
+                        Unavailable on {frigateBlockedTag}: this release predates Pixel 4 (flame) external-RTSP +
+                        Qualcomm Venus 5.4 Frigate support. Choose v0.6.0 or later, or a current local build.
+                      </>
+                    ) : isLga ? (
+                      <>
+                        Unavailable on {frigateBlockedTag}: this release predates Tensor G5 (rango) Frigate support.
+                        Choose v0.4.0 or later, or a current local build.
+                      </>
+                    ) : (
+                      <>
+                        Unavailable on {frigateBlockedTag}: this release predates the Frigate example and the camera, TPU
+                        and encoder helpers it needs. Choose v0.2.0 or later, or a current local build.
+                      </>
+                    )
+                  ) : isFlame ? (
+                    "Pulls the upstream Frigate container on first boot for external RTSP cameras (multi-core CPU detection + automatic Qualcomm Venus 5.4 H.264 hardware decode)."
                   ) : (
                     "Pulls the upstream Frigate container on first boot, after SSH is up."
                   )
@@ -488,7 +506,9 @@ export function FirstBootSettings({ device, config, onChange, validation, frigat
                     label="Cameras"
                     hint={
                       !deviceSupportsInternalCameras
-                        ? "No verified internal phone camera presets for this device yet."
+                        ? isFlame
+                          ? "External RTSP cameras only — Pixel 4 uses Qualcomm Venus 5.4 H.264 hardware decode + multi-core CPU detection."
+                          : "No verified internal phone camera presets for this device yet."
                         : undefined
                     }
                   >
@@ -522,16 +542,24 @@ export function FirstBootSettings({ device, config, onChange, validation, frigat
                     id="cfg-frig-ref"
                     label="Pinned tag or commit"
                     hint={
-                      device.soc.toLowerCase() === "lga"
-                        ? "Tensor G5 (rango) Frigate support requires v0.4.0+ or a matching commit SHA."
-                        : "Must match the selected rootfs release series (v0.2.x vs v0.3.0+)."
+                      isFlame
+                        ? "Pixel 4 (flame) Frigate support requires v0.6.0+ or a matching 40-char commit SHA."
+                        : isLga
+                          ? "Tensor G5 (rango) Frigate support requires v0.4.0+ or a matching commit SHA."
+                          : "Must match the selected rootfs release series (v0.2.x vs v0.3.0+)."
                     }
                   >
                     <input
                       id="cfg-frig-ref"
                       className="input font-mono"
                       spellCheck={false}
-                      placeholder={selectedReleaseTag || (device.soc.toLowerCase() === "lga" ? "v0.4.0" : "v0.3.0")}
+                      placeholder={
+                        isFlame
+                          ? selectedReleaseTag && supportsFlameFrigateForRef(selectedReleaseTag) !== false
+                            ? selectedReleaseTag
+                            : "v0.6.0"
+                          : selectedReleaseTag || (isLga ? "v0.4.0" : "v0.3.0")
+                      }
                       value={config.frigate.pinnedRef}
                       onChange={(e) => setFrigate({ pinnedRef: e.target.value })}
                     />

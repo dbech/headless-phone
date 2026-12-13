@@ -1703,6 +1703,20 @@ def config_has_active_model_path(path: pathlib.Path) -> bool:
     return False
 
 
+def config_has_v4l2m2m_hwaccel(path: pathlib.Path) -> bool:
+    """Return True if an existing Frigate config.yml contains active V4L2 M2M decoder hwaccel args."""
+    if not path.is_file():
+        return False
+    text = path.read_text(encoding="utf-8")
+    for raw in text.splitlines():
+        sc = _strip_comment(raw)
+        if not sc.strip():
+            continue
+        if re.search(r"\b(?:h264|hevc)_v4l2m2m\b", sc):
+            return True
+    return False
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="frigate_config.py")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -1753,6 +1767,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Check whether config.yml defines an active non-empty model.path (exit 0 if present, 1 if absent).",
     )
     sp_mod.add_argument("config", type=pathlib.Path)
+
+    sp_hw = sub.add_parser(
+        "has-v4l2m2m-hwaccel",
+        help="Check whether config.yml configures active V4L2 M2M hardware decode (exit 0 if present, 1 if absent).",
+    )
+    sp_hw.add_argument("config", type=pathlib.Path)
 
     sp_dis = sub.add_parser("disable-internal", help="Disable internal camera blocks in existing config.yml.")
     sp_dis.add_argument("config", type=pathlib.Path)
@@ -1815,6 +1835,10 @@ def main(argv: list[str] | None = None) -> int:
             has_path = config_has_active_model_path(args.config)
             print("1" if has_path else "0")
             return 0 if has_path else 1
+        if args.cmd == "has-v4l2m2m-hwaccel":
+            has_hw = config_has_v4l2m2m_hwaccel(args.config)
+            print("1" if has_hw else "0")
+            return 0 if has_hw else 1
         if args.cmd == "disable-internal":
             changed, disabled = disable_internal_cameras_in_yaml(args.config)
             if changed:
