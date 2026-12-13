@@ -1796,10 +1796,10 @@ def config_has_v4l2m2m_hwaccel(path: pathlib.Path) -> bool:
                     return val[:idx]
         return val
 
-    def _consume_flow_list_line(line: str, depth: int) -> tuple[str, int]:
-        """Return (slice_within_list, new_depth) stopping at the matching closing ']'."""
-        in_sq = False
-        in_dq = False
+    def _consume_flow_list_line(
+        line: str, depth: int, in_sq: bool = False, in_dq: bool = False
+    ) -> tuple[str, int, bool, bool]:
+        """Return (slice_within_list, new_depth, in_sq, in_dq) stopping at matching ']' or unquoted '#'."""
         esc = False
         for idx, ch in enumerate(line):
             if esc:
@@ -1813,13 +1813,15 @@ def config_has_v4l2m2m_hwaccel(path: pathlib.Path) -> bool:
             elif ch == '"' and not in_sq:
                 in_dq = not in_dq
             elif not in_sq and not in_dq:
+                if ch == "#" and (idx == 0 or line[idx - 1].isspace()):
+                    return line[:idx], depth, False, False
                 if ch == "[":
                     depth += 1
                 elif ch == "]":
                     depth -= 1
                     if depth <= 0:
-                        return line[: idx + 1], 0
-        return line, depth
+                        return line[: idx + 1], 0, False, False
+        return line, depth, in_sq, in_dq
 
     lines = text.splitlines()
     for i, raw in enumerate(lines):
@@ -1832,24 +1834,28 @@ def config_has_v4l2m2m_hwaccel(path: pathlib.Path) -> bool:
         rest_raw = m.group(1).strip()
         rest = _slice_flow_value(rest_raw).strip() if in_flow_map else rest_raw
         bracket_depth = 0
+        list_in_sq = False
+        list_in_dq = False
         if rest:
             if "[" in rest:
-                _, bracket_depth = _consume_flow_list_line(rest, 0)
+                _, bracket_depth, list_in_sq, list_in_dq = _consume_flow_list_line(rest, 0)
             if V4L2M2M_HWACCEL_RE.search(rest):
                 return True
             is_multiline_val = bool(block_scalar_re.match(rest)) or bracket_depth > 0
             if not is_multiline_val:
                 continue
         for k in range(i + 1, len(lines)):
-            nxt_sc = _strip_comment(lines[k])
-            if not nxt_sc.strip():
-                continue
             if bracket_depth > 0:
-                seg, bracket_depth = _consume_flow_list_line(nxt_sc, bracket_depth)
+                seg, bracket_depth, list_in_sq, list_in_dq = _consume_flow_list_line(
+                    lines[k], bracket_depth, list_in_sq, list_in_dq
+                )
                 if V4L2M2M_HWACCEL_RE.search(seg):
                     return True
                 if bracket_depth <= 0:
                     break
+                continue
+            nxt_sc = _strip_comment(lines[k])
+            if not nxt_sc.strip():
                 continue
             nxt_indent = len(nxt_sc) - len(nxt_sc.lstrip(" "))
             if nxt_indent < key_indent or (
