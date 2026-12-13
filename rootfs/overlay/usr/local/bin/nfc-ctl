@@ -570,9 +570,9 @@ class St54jI2cClient:
             if self._stopped():
                 raise InterruptedError("interrupted by signal during ST54J reset")
 
-            # Drain unsolicited post-reset NCI notifications (e.g. CORE_RESET_NTF)
-            # with a strict overall deadline and cancellation check so a chattering
-            # controller can never wedge startup or ignore SIGINT/SIGTERM.
+            # Drain unsolicited post-reset NCI notifications (e.g. CORE_RESET_NTF),
+            # checking the 0.5 s deadline, 16-packet cap, and signal cancellation
+            # between packet reads so a chattering controller cannot wedge startup.
             drain_deadline = time.monotonic() + 0.5
             for _ in range(16):
                 if self._stopped():

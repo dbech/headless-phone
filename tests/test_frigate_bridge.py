@@ -3126,6 +3126,8 @@ class TestFlameVenusFrigateSupport(unittest.TestCase):
             )
             cfg_quoted = base / "quoted.yml"
             cfg_quoted.write_text('ffmpeg:\n  "hwaccel_args": preset-rpi-64-h265\n', encoding="utf-8")
+            cfg_folded_bare = base / "folded-bare.yml"
+            cfg_folded_bare.write_text("ffmpeg:\n  hwaccel_args: >\n    -c:v\n    h264_v4l2m2m\n", encoding="utf-8")
             cfg_folded = base / "folded.yml"
             cfg_folded.write_text("ffmpeg:\n  hwaccel_args: |2-\n    -c:v\n    h264_v4l2m2m\n", encoding="utf-8")
             cfg_flow_sibling = base / "flow-sibling.yml"
@@ -3133,11 +3135,18 @@ class TestFlameVenusFrigateSupport(unittest.TestCase):
                 "ffmpeg: {hwaccel_args: preset-vaapi, output_args: '-c:v h264_v4l2m2m'}\n",
                 encoding="utf-8",
             )
+            cfg_multiline_flow_sibling = base / "multiline-flow-sibling.yml"
+            cfg_multiline_flow_sibling.write_text(
+                "ffmpeg: {hwaccel_args: [\n  -hwaccel,\n  vaapi], output_args: '-c:v h264_v4l2m2m'}\n",
+                encoding="utf-8",
+            )
             with mock.patch.dict(sys.modules, {"yaml": None}):
                 self.assertTrue(cfg_mod.config_has_v4l2m2m_hwaccel(cfg_flow))
                 self.assertTrue(cfg_mod.config_has_v4l2m2m_hwaccel(cfg_quoted))
+                self.assertTrue(cfg_mod.config_has_v4l2m2m_hwaccel(cfg_folded_bare))
                 self.assertTrue(cfg_mod.config_has_v4l2m2m_hwaccel(cfg_folded))
                 self.assertFalse(cfg_mod.config_has_v4l2m2m_hwaccel(cfg_flow_sibling))
+                self.assertFalse(cfg_mod.config_has_v4l2m2m_hwaccel(cfg_multiline_flow_sibling))
                 self.assertFalse(cfg_mod.config_has_v4l2m2m_hwaccel(cfg_non_v4l2))
 
             # Verify setup.sh's hwaccel + legacy override migration logic:

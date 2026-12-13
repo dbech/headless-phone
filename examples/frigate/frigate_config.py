@@ -1760,7 +1760,7 @@ def config_has_v4l2m2m_hwaccel(path: pathlib.Path) -> bool:
     # Pure-stdlib fallback when PyYAML is unavailable: inspect unquoted/quoted `hwaccel_args:`
     # values (inline scalars, flow mappings/lists, folded/literal block scalars, and indented block lists).
     hwaccel_key_re = re.compile(r"(?<![A-Za-z0-9_-])(?:\"hwaccel_args\"|'hwaccel_args'|hwaccel_args)\s*:(.*)$")
-    block_scalar_re = re.compile(r"^[|>](?:[+-][1-9]?|[1-9][+-]?)\s*$")
+    block_scalar_re = re.compile(r"^[|>](?:[+-][1-9]?|[1-9][+-]?)?\s*$")
 
     def _slice_flow_value(val: str) -> str:
         """Stop at the first top-level ',' or '}' outside quotes and brackets so sibling flow keys aren't scanned."""
@@ -1796,6 +1796,31 @@ def config_has_v4l2m2m_hwaccel(path: pathlib.Path) -> bool:
                     return val[:idx]
         return val
 
+    def _consume_flow_list_line(line: str, depth: int) -> tuple[str, int]:
+        """Return (slice_within_list, new_depth) stopping at the matching closing ']'."""
+        in_sq = False
+        in_dq = False
+        esc = False
+        for idx, ch in enumerate(line):
+            if esc:
+                esc = False
+                continue
+            if in_dq and ch == "\\":
+                esc = True
+                continue
+            if ch == "'" and not in_dq:
+                in_sq = not in_sq
+            elif ch == '"' and not in_sq:
+                in_dq = not in_dq
+            elif not in_sq and not in_dq:
+                if ch == "[":
+                    depth += 1
+                elif ch == "]":
+                    depth -= 1
+                    if depth <= 0:
+                        return line[: idx + 1], 0
+        return line, depth
+
     lines = text.splitlines()
     for i, raw in enumerate(lines):
         sc = _strip_comment(raw)
@@ -1806,31 +1831,33 @@ def config_has_v4l2m2m_hwaccel(path: pathlib.Path) -> bool:
         in_flow_map = "{" in sc[: m.start()]
         rest_raw = m.group(1).strip()
         rest = _slice_flow_value(rest_raw).strip() if in_flow_map else rest_raw
+        bracket_depth = 0
         if rest:
+            if "[" in rest:
+                _, bracket_depth = _consume_flow_list_line(rest, 0)
             if V4L2M2M_HWACCEL_RE.search(rest):
                 return True
-            is_multiline_val = bool(block_scalar_re.match(rest)) or (
-                "[" in rest and rest.count("[") > rest.count("]")
-            )
+            is_multiline_val = bool(block_scalar_re.match(rest)) or bracket_depth > 0
             if not is_multiline_val:
                 continue
-        bracket_depth = rest.count("[") - rest.count("]")
         for k in range(i + 1, len(lines)):
             nxt_sc = _strip_comment(lines[k])
             if not nxt_sc.strip():
                 continue
+            if bracket_depth > 0:
+                seg, bracket_depth = _consume_flow_list_line(nxt_sc, bracket_depth)
+                if V4L2M2M_HWACCEL_RE.search(seg):
+                    return True
+                if bracket_depth <= 0:
+                    break
+                continue
             nxt_indent = len(nxt_sc) - len(nxt_sc.lstrip(" "))
-            if bracket_depth <= 0 and (
-                nxt_indent < key_indent
-                or (nxt_indent == key_indent and not nxt_sc.lstrip(" ").startswith("-"))
+            if nxt_indent < key_indent or (
+                nxt_indent == key_indent and not nxt_sc.lstrip(" ").startswith("-")
             ):
                 break
             if V4L2M2M_HWACCEL_RE.search(nxt_sc):
                 return True
-            if bracket_depth > 0:
-                bracket_depth += nxt_sc.count("[") - nxt_sc.count("]")
-                if bracket_depth <= 0:
-                    break
     return False
 
 

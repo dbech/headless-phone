@@ -256,13 +256,13 @@ export function supportsRangoFrigateForRef(ref: string): boolean | null {
  */
 export function supportsFlameFrigateForRef(ref: string): boolean | null {
   const m =
-    /^v(0|[1-9]\d*)\.(0|[1-9]\d*)(?:\.(0|[1-9]\d*))?(?:-((?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*))?(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$/.exec(
+    /^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*))?(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$/.exec(
       ref.trim()
     );
   if (!m) return null;
   const major = Number.parseInt(m[1]!, 10);
   const minor = Number.parseInt(m[2]!, 10);
-  const patch = m[3] !== undefined ? Number.parseInt(m[3], 10) : 0;
+  const patch = Number.parseInt(m[3]!, 10);
   const prerelease = m[4];
   if (major > 0) return true;
   if (minor > 6) return true;
