@@ -75,12 +75,14 @@ test("renders the 3-step installer, gates experimental devices and Frigate, expo
     page.getByRole("contentinfo").getByRole("link", { name: "Docs", exact: true })
   ).toHaveAttribute("href", "https://docs.headless-phone.funnyhat.club/");
 
-  // Step 1: Configure. Verified devices (raven, pdx223) are offered by default; experimental ones stay hidden.
+  // Step 1: Configure. Verified devices (raven, flame, pdx223, rango) are offered by default; experimental ones stay hidden.
   await expect(page.getByRole("heading", { name: "Configure", exact: true })).toBeVisible();
   const deviceSelect = page.getByRole("combobox", { name: "Phone", exact: true });
   await expect(deviceSelect).toHaveValue("raven");
   await expect(deviceSelect.locator("option", { hasText: "Google Pixel 6 Pro (raven)" })).toHaveCount(1);
+  await expect(deviceSelect.locator("option", { hasText: "Google Pixel 4 (flame)" })).toHaveCount(1);
   await expect(deviceSelect.locator("option", { hasText: "Sony Xperia 1 IV (pdx223)" })).toHaveCount(1);
+  await expect(deviceSelect.locator("option", { hasText: "Google Pixel 10 Pro Fold (rango)" })).toHaveCount(1);
   await expect(deviceSelect.locator("option", { hasText: "Google Pixel 6 (oriole)" })).toHaveCount(0);
 
   // Experimental devices stay hidden until explicitly opted into.

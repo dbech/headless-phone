@@ -13,7 +13,7 @@ On first boot, `headless-phone` turns a generic, secret-free Debian rootfs into 
 
 1. **Stage 1 Initramfs (`initramfs/init`)**
 
-   Loads SoC, UFS storage, USB-C/TCPCI, thermal, and hardware watchdog (`s3c2410_wdt` on GS101; dual `google_wdt` on Tensor G5 `rango`) modules, resolves `PARTNAME=userdata` via `/sys/class/block/*/uevent`, performs a non-destructive read-only probe (`mount -t ext4 -o ro,noload`) checking for `/sbin/init`, then mounts read-write and executes `switch_root`.
+   Loads SoC, UFS storage, USB-C/TCPCI, thermal, and hardware watchdog (`s3c2410_wdt` on GS101; dual `google_wdt` on Tensor G5 `rango`; `qcom_wdt` on Pixel 4 `flame`) modules, resolves `PARTNAME=userdata` via `/sys/class/block/*/uevent`, performs a non-destructive read-only probe (`mount -t ext4 -o ro,noload`) checking for `/sbin/init`, then mounts read-write and executes `switch_root`.
 
 2. **Read-Only `/vendor` Mount (`mount-vendor.service`)**
 
@@ -31,15 +31,15 @@ On first boot, `headless-phone` turns a generic, secret-free Debian rootfs into 
 
    Runs before `systemd-networkd`, `ssh.service`, and `avahi-daemon`:
    - **Online ext4 resize:** Expands `/` via `resize2fs` to fill the entire conventional `userdata` partition (e.g. ~109+ GiB on `raven`, 31 GiB conventional non-zoned `userdata` on 512 GiB ZUFS `rango`, stamping `/var/lib/headless-phone/resize-done` only on success so failures retry cleanly).
-   - **Unique fallback hostname:** If `/etc/hostname` is empty or `headless-phone` (i.e. not overridden by `cloud-init`), sets `<codename>-<last-6-of-serial>` (e.g. `raven-a1b2c3`, `rango-a1b2c3`), updates `/etc/hosts`, and stamps `/var/lib/headless-phone/hostname-done`.
+   - **Unique fallback hostname:** If `/etc/hostname` is empty or `headless-phone` (i.e. not overridden by `cloud-init`), sets `<codename>-<last-6-of-serial>` (e.g. `raven-a1b2c3`, `flame-a1b2c3`, `rango-a1b2c3`), updates `/etc/hosts`, and stamps `/var/lib/headless-phone/hostname-done`.
    - **Unique SSH host keys:** Generates fresh `/etc/ssh/ssh_host_*_key` files via `ssh-keygen -A` (base image ships with zero host keys and an empty `/etc/machine-id`).
 
 5. **Networking, Power & Slot-Success Confirmation**
 
    - `systemd-networkd` brings up wired Ethernet (fallback `/etc/systemd/network/90-wired-dhcp.network`, overridden by Netplan `10-netplan-*` when seeded) and Wi-Fi.
-   - `display-off@.service` shuts off connected OLED CRTCs via DRM KMS as soon as `/dev/dri/card*` appears (single panel on `raven`; both inner `panel-gs-rgea` and outer `panel-gs-rgeb` panels on `rango` via `display-off@card1`).
-   - `charge-limit.service` caps battery charge at **55%–70%**, `brownout-guard.service` monitors battery/charger health (including dual-battery fuel gauges on `rango`), and `/etc/headless-phone/logind/90-headless-phone.conf` (symlinked into `/run/systemd/logind.conf.d/90-headless-phone.conf` at early boot via `/etc/tmpfiles.d/90-headless-logind.conf`) sets `HandleLidSwitch=ignore` so folding a Pixel 10 Pro Fold shut never suspends the server.
-   - Once `ssh.service` and a carrier-up global IP uplink are confirmed, `mark-boot-ok.service` marks the A/B slot successful on verified, allowlisted bootloaders (`raven` and active-slot `rango`, where `BOOTCTRL_ALLOW_SLOT_SWITCH="0"` disables cross-slot switching so automatic `os-upgrade` uses `same-slot` and rejects `inactive-ab`; disabled by default on `BOOTCTRL_BACKEND="none"` profiles such as `oriole` and `pdx223`).
+   - `display-off@.service` shuts off connected OLED CRTCs via DRM KMS as soon as `/dev/dri/card*` appears (single panel on `raven`; both inner `panel-gs-rgea` and outer `panel-gs-rgeb` panels on `rango` via `display-off@card1`). On Pixel 4 (`flame`), `&tlmm` `panel-reset-hog` (`GPIO_67=0`) powers off the OLED panel even earlier at kernel pinctrl probe.
+   - `charge-limit.service` caps battery charge at **55%–70%** on Tensor Pixels (`CHARGE_LIMIT_ENABLED="0"` on mainline Qualcomm devices `flame` and `pdx223`), `brownout-guard.service` monitors battery/charger health (including dual-battery fuel gauges on `rango`), and `/etc/headless-phone/logind/90-headless-phone.conf` (symlinked into `/run/systemd/logind.conf.d/90-headless-phone.conf` at early boot via `/etc/tmpfiles.d/90-headless-logind.conf`) sets `HandleLidSwitch=ignore` so folding a Pixel 10 Pro Fold shut never suspends the server.
+   - Once `ssh.service` and a carrier-up global IP uplink are confirmed, `mark-boot-ok.service` marks the A/B slot successful on verified, allowlisted bootloaders (`raven` via `devinfo`, active-slot `rango` via `devinfo`, and active-slot `flame` via `gpt-ab` on `c2f2-0.5-8906123` — where `BOOTCTRL_ALLOW_SLOT_SWITCH="0"` on `rango` and `flame` keeps automatic `os-upgrade` on `same-slot` and rejects `inactive-ab`; disabled by default on `BOOTCTRL_BACKEND="none"` profiles such as `oriole` and `pdx223`).
 
 </Steps>
 

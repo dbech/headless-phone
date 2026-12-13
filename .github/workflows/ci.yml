@@ -14,6 +14,7 @@ on:
           - oriole
           - pdx223
           - rango
+          - flame
           - all
       build_mode:
         description: Kernel build mode (custom applies kernel/headless.fragment, optional device fragment, and patches)
@@ -82,21 +83,21 @@ jobs:
 
           if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" && -n "${INPUT_DEVICE}" ]]; then
             if [[ "${INPUT_DEVICE}" == "all" ]]; then
-              DEVICES_JSON='["raven","oriole","pdx223","rango"]'
+              DEVICES_JSON='["raven","oriole","pdx223","rango","flame"]'
             else
               DEVICES_JSON="[\"${INPUT_DEVICE}\"]"
             fi
           elif [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             # Build & publish all hardware-verified devices on tagged releases
-            DEVICES_JSON='["raven","pdx223","rango"]'
+            DEVICES_JSON='["raven","pdx223","rango","flame"]'
           else
             # Build all hardware-verified default devices on push/PR
             # (oriole remains selectable via workflow_dispatch).
-            DEVICES_JSON='["raven","pdx223","rango"]'
+            DEVICES_JSON='["raven","pdx223","rango","flame"]'
           fi
 
-          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" && "${INPUT_BUILD_MODE:-custom}" == "baseline" && ("${DEVICES_JSON}" == *'"pdx223"'* || "${DEVICES_JSON}" == *'"rango"'*) ]]; then
-            echo "ERROR: build_mode=baseline cannot build a bootable pdx223 or rango bundle (pdx223 requires UFS/ABL patches; rango stock lga_defconfig disables devtmpfs and enables BTF exceeding ABL's Image size limit). Select build_mode=custom or target raven/oriole for baseline builds." >&2
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" && "${INPUT_BUILD_MODE:-custom}" == "baseline" && ("${DEVICES_JSON}" == *'"pdx223"'* || "${DEVICES_JSON}" == *'"rango"'* || "${DEVICES_JSON}" == *'"flame"'*) ]]; then
+            echo "ERROR: build_mode=baseline cannot build a bootable pdx223, rango, or flame bundle (pdx223 requires UFS/ABL patches; rango stock lga_defconfig disables devtmpfs and enables BTF exceeding ABL's Image size limit; flame requires board DTS and text_offset=0x80000 ABL patches). Select build_mode=custom or target raven/oriole for baseline builds." >&2
             exit 1
           fi
 
@@ -255,7 +256,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        device: ${{ fromJson(needs.checks.outputs.devices || '["raven","pdx223"]') }}
+        device: ${{ fromJson(needs.checks.outputs.devices || '["raven","pdx223","rango","flame"]') }}
     env:
       DEBIAN_FRONTEND: noninteractive
       DEVICE: ${{ matrix.device }}
@@ -841,8 +842,13 @@ jobs:
               MAINLINE_SHA="${KERNEL_SHA:-unknown}"
               TARGET_LINE="Device / Backend      : ${DEVICE} / mainline (${MAINLINE_DEFCONFIG:-defconfig}, kernel ${KERNEL_RELEASE:-unknown})"
               MODE_LINE="Build mode            : ${BUILD_MODE} (initramfs shell=${SHELL_MODE})"
+              if [[ "${BOOT_HEADER_VERSION:-4}" == "2" ]]; then
+                MAINLINE_DTB_LOC="DTBs in boot.img"
+              else
+                MAINLINE_DTB_LOC="DTBs in vendor_boot.img"
+              fi
               KERNEL_LICENSE_BULLET="- Linux kernel image (${KERNEL_IMAGE:-Image} inside boot.img), device trees (dtbo.img and
-            DTBs in vendor_boot.img), and kernel modules (modules-*.tar.zst) are distributed
+            ${MAINLINE_DTB_LOC}), and kernel modules (modules-*.tar.zst) are distributed
             under the GNU General Public License, version 2 only (GPL-2.0-only)."
               PATCHES_LICENSE_BULLET="- Kernel patches under devices/${DEVICE}/patches/ (and kernel/patches/) are
             licensed under GPL-2.0-only to match the Linux kernel."
@@ -1033,7 +1039,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        device: ${{ fromJson(needs.checks.outputs.devices || '["raven","pdx223"]') }}
+        device: ${{ fromJson(needs.checks.outputs.devices || '["raven","pdx223","rango","flame"]') }}
     env:
       DEBIAN_FRONTEND: noninteractive
       DEVICE: ${{ matrix.device }}

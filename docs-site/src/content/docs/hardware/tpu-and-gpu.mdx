@@ -266,6 +266,10 @@ Top-level options (must precede subcommand): `--runtime-dir /run/headless-bionic
   PowerVR's signed RGX firmware (`/vendor/firmware/rgx.fw.signed.*`) is strictly ABI-matched to the `pvrsrvkm` kernel driver. Matching **Dec 2026 QPR2 (`17-qpr2-muzel`)** stock `super/vendor` firmware (such as `rango-install-2026120600` / `deepspace-17.4-16433848`) is required on `rango` — booting the `17-qpr2-muzel` (Linux `6.18.66 LTS`) kernel over older Oct 2026 QPR1 (`CP3A.261005.005`) `/vendor` firmware triggers an RGX ABI mismatch (`PVRSRV_ERROR_FW_IMAGE_MISMATCH`). Update factory firmware (`bootloader`, `radio`, `super`) via `tools/update-firmware.py` before running PowerVR OpenCL compute.
 </Aside>
 
+### Mainline Qualcomm Adreno GPUs (`flame` Adreno 640 & `pdx223` Adreno 730)
+
+On mainline Qualcomm devices (**Pixel 4 `flame` / Adreno 640** and **Sony Xperia 1 IV `pdx223` / Adreno 730**), the upstream `msm` DRM driver runs with `options msm separate_gpu_kms=1` to expose a headless render-only `/dev/dri/renderD128` node (`render` group) using GPU firmware staged strictly read-only from the phone's own partitions (`a630_sqe.fw`, `a630_gmu.bin`, `a640_zap.mbn` on `flame`; `a730_zap.mbn`, `a730_sqe.fw`, `gmu_gen70000.bin` on `pdx223`). `gpu-ctl info --json` reports the live DRM render node, driver, and devfreq state cleanly (OpenCL benchmarks via `gpu-ctl bench` require an installed Mesa OpenCL/Rusticl ICD or Pixel OpenCL runtime).
+
 ---
 
 ## GXP Aurora DSP (`gxp-ctl`)

@@ -167,6 +167,58 @@ describe("UI multi-partition & non-GS101 device rendering", () => {
     );
 
     expect(screen.getByText("vbmeta_b, boot_b, vendor_boot_b, dtbo_b, userdata")).toBeTruthy();
+
+    const flame = getDeviceProfile("flame")!;
+    rerender(
+      <InstallStep
+        device={flame}
+        releases={[]}
+        imageSelection={selection}
+        config={cfg}
+        preflight={null}
+        preflightGatesSatisfied={false}
+        targetSlot="b"
+        client={client}
+        workerClient={dummyWorker}
+        onAbortWorker={vi.fn()}
+        onSweepScratch={vi.fn(async () => undefined)}
+        logs={[]}
+        outcome={null}
+        onFlashingChange={vi.fn()}
+        onAppendLog={vi.fn()}
+        onUncertainDisconnect={vi.fn()}
+        onComplete={vi.fn()}
+        onBack={vi.fn()}
+        onReset={vi.fn()}
+      />
+    );
+
+    expect(screen.getByText("vbmeta_b, boot_b, dtbo_b, userdata")).toBeTruthy();
+  });
+
+  it("hides vendor_boot, init_boot, and vendor_kernel_boot local file pickers for Header v2 flame", () => {
+    const flame = getDeviceProfile("flame")!;
+    const localSel = { ...createInitialImageSelection(), mode: "local" as const };
+    render(
+      <ImageSource
+        device={flame}
+        onSelectDevice={vi.fn()}
+        showExperimental={false}
+        onShowExperimentalChange={vi.fn()}
+        releases={[]}
+        releasesLoading={false}
+        releasesError={null}
+        onRetryReleases={vi.fn()}
+        selection={localSel}
+        onDispatchImage={vi.fn()}
+      />
+    );
+
+    expect(document.querySelector("#local-bootImgFile")).not.toBeNull();
+    expect(document.querySelector("#local-dtboImgFile")).not.toBeNull();
+    expect(document.querySelector("#local-vendorBootImgFile")).toBeNull();
+    expect(document.querySelector("#local-initBootImgFile")).toBeNull();
+    expect(document.querySelector("#local-vendorKernelBootImgFile")).toBeNull();
   });
 
   it("enables Frigate preset with foldable lenses on rango, gates non-Pixel SoCs, and hides internal camera lenses when device.cameras is empty", () => {

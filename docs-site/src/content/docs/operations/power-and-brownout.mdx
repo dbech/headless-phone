@@ -108,7 +108,7 @@ Additional CLI options: `--config <PATH>`, `--sysfs-root <PATH>` (or `HEADLESS_S
 
 ## Battery Charge Capping (`charge-limit.service`)
 
-For safe 24/7 plugged-in operation without battery swelling, `charge-limit.service` runs `/usr/local/sbin/charge-limit` on boot and configures hardware battery thresholds to **55% start / 70% stop** by default.
+For safe 24/7 plugged-in operation without battery swelling, `charge-limit.service` runs `/usr/local/sbin/charge-limit` on boot and configures hardware battery thresholds to **55% start / 70% stop** by default on Tensor Pixels (`raven`, `rango`, `oriole`). On mainline Qualcomm profiles (`flame` PM8150B SMB5 and `pdx223` `somc_battmngr`) where upstream drivers do not expose charge-threshold sysfs controls, `CHARGE_LIMIT_ENABLED="0"` disables the daemon cleanly.
 
 ### Customizing Thresholds
 
@@ -170,6 +170,7 @@ The Pixel bootloader leaves continuous-splash enabled on the OLED panel (~0.8–
 `/usr/local/sbin/display-off` uses pure-Python Linux DRM KMS ioctls (no `libdrm`, no Wayland/X11) to take DRM master ownership with a temporary black dumb buffer and disable every connected CRTC:
 - **Pixel 6 Pro (`raven`):** Cuts idle power from ~1.34 W down to **0.22 W** (`VSYS_PWR_DISPLAY = 0.00 mW`).
 - **Pixel 10 Pro Fold (`rango`):** Disables **both** OLED panels automatically (`panel-gs-rgea` 2152×2076 inner + `panel-gs-rgeb` 1080×2364 outer → `powered off 2 display connector(s)`).
+- **Pixel 4 (`flame`):** Cuts OLED power even earlier at kernel pinctrl probe via `&tlmm` `panel-reset-hog` (`GPIO_67=0`), dropping draw by ~1.3 W (~312 mA) compared to ABL's lit splash and yielding positive PC USB charging (`+243..+367 mA` on `maxim,max17201`). `options msm separate_gpu_kms=1` keeps Adreno 640 render-only (`/dev/dri/renderD128`).
 
 ```bash
 # Run manually across all /dev/dri/card* nodes or a specific card

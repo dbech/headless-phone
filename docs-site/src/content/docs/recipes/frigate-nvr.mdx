@@ -7,10 +7,11 @@ import { Aside, Steps, Tabs, TabItem } from '@astrojs/starlight/components';
 
 [`examples/frigate/`](https://github.com/dbech/headless-phone/tree/master/examples/frigate) turns a single Pixel 6 / 6 Pro (GS101) into a **~0.8–1.3 W** self-contained AI NVR running upstream, **unprivileged** `ghcr.io/blakeblackshear/frigate:stable` (verified live on Frigate `0.18.3`) — with no custom Docker image, no `--privileged` flag, no `/dev/abrolhos` container passthrough, and no external model downloads.
 
-<Aside type="note" title="Device compatibility (GS101, Pixel 10 Pro Fold rango & non-Pixel pdx223)">
+<Aside type="note" title="Device compatibility (GS101, Tensor G5 rango, Pixel 4 flame & Xperia pdx223)">
   - **Pixel 6 / 6 Pro (GS101, `raven` / `oriole`):** Full internal-camera + TPU turnkey support using `camera-ctl` ISP capture, Samsung Exynos MFC H.264 (`/dev/video7`), and Abrolhos Edge TPU (`tpu-ctl`, `/dev/abrolhos`).
   - **Pixel 10 Pro Fold (`rango` / Tensor G5 `lga`):** Full internal-camera + TPU turnkey support using `camera-ctl` Dublin ISP capture (all 5 lenses including `front_outer` `1.5` and `front_inner` `1.6`, plus dual concurrent pairs), **Chips&Media WAVE6 VPU H.264 (`/dev/vpu`, `mfc-encode`, 77+ FPS 720p streaming)**, and **Buenos Edge TPU (`tpu-ctl`, `/dev/edgetpu-soc`, 280+ FPS `tpu-ctl serve` worker throughput)** — as well as `--no-camera` for external LAN RTSP cameras.
-  - **Non-Pixel mainline devices (`pdx223`):** `setup.sh` auto-detects the missing Pixel accelerators and configures `--no-camera` with multi-core CPU (`--detector cpu`) or ONNX (`--detector onnx`) detection.
+  - **Google Pixel 4 (`flame` / SM8150 mainline, verified live):** Runs unprivileged upstream Frigate (`--no-camera`) with 4-thread Snapdragon 855 CPU detection (`~45 ms` inference) and **automatic Qualcomm Venus 5.4 V4L2 M2M hardware decode** (`--hwaccel auto` detects `/dev/qcom-venus-decoder`, maps `/dev/qcom-venus-decoder:/dev/video10` via `/var/lib/headless-frigate/docker-compose.override.yml`, sets `ffmpeg.hwaccel_args: ["-c:v", "h264_v4l2m2m"]`, and autosuspends Venus cleanly when idle).
+  - **Other mainline devices (`pdx223`):** `setup.sh` auto-detects the missing Pixel accelerators and configures `--no-camera` with multi-core CPU (`--detector cpu`) or ONNX (`--detector onnx`) detection.
 </Aside>
 
 ## Architecture
@@ -111,20 +112,26 @@ Copy `examples/frigate/` to the phone (or clone the repo on the phone) and run `
   <TabItem label="External RTSP Cameras Only (TPU or Non-Pixel CPU)">
     ```bash
     # On Pixel 6 / 6 Pro (GS101) & Pixel 10 Pro Fold (rango): auto-selects Tensor Edge TPU (~270–280 FPS)
-    # On Sony Xperia 1 IV (pdx223) / other non-Pixel devices: auto-selects multi-core CPU (--detector cpu)
+    # On Pixel 4 (flame): auto-selects 4-thread CPU detector + Qualcomm Venus 5.4 h264_v4l2m2m HW decode
+    # On Sony Xperia 1 IV (pdx223): auto-selects multi-core CPU (--detector cpu)
     sudo bash examples/frigate/setup.sh --no-camera
 
-    # Explicit multi-core CPU override (e.g. 4 threads on Snapdragon 8 Gen 1):
-    sudo bash examples/frigate/setup.sh --no-camera --detector cpu --cpu-threads 4
+    # Explicit multi-core CPU / hwaccel override (e.g. force HEVC V4L2 M2M or disable hwaccel):
+    sudo bash examples/frigate/setup.sh --no-camera --detector cpu --cpu-threads 4 --hwaccel auto
     ```
 
     Then add your external LAN RTSP camera streams under `cameras:` in `/var/lib/headless-frigate/config/config.yml` (see the commented `front_door` template in `examples/frigate/config.yml`) and restart Frigate:
 
     ```bash
-    sudo docker compose -f /var/lib/headless-frigate/docker-compose.yml restart frigate
+    # Include docker-compose.override.yml when present (e.g., Pixel 4 Venus hardware decode)
+    if [ -f /var/lib/headless-frigate/docker-compose.override.yml ]; then
+      sudo docker compose -f /var/lib/headless-frigate/docker-compose.yml -f /var/lib/headless-frigate/docker-compose.override.yml restart frigate
+    else
+      sudo docker compose -f /var/lib/headless-frigate/docker-compose.yml restart frigate
+    fi
     ```
 
-    On Pixel 6 / 6 Pro, the Tensor Edge TPU sustains **~270 FPS** on MobileDet COCO. On non-GS101 devices like Sony Xperia 1 IV (`pdx223`), `setup.sh` skips GS101-only `frigate-tpu.service` and `frigate-camera.service` automatically and uses Frigate's built-in `/cpu_model.tflite` across the 8-core Snapdragon 8 Gen 1.
+    On Pixel 6 / 6 Pro, the Tensor Edge TPU sustains **~270 FPS** on MobileDet COCO. On Pixel 4 (`flame`), `setup.sh` automatically maps `/dev/qcom-venus-decoder:/dev/video10` via `docker-compose.override.yml` and enables `h264_v4l2m2m` hardware RTSP decode alongside 4-thread Snapdragon 855 CPU detection (`~45 ms` inference). On `pdx223`, `setup.sh` uses Frigate's built-in `/cpu_model.tflite` across the 8-core Snapdragon 8 Gen 1.
   </TabItem>
 
   <TabItem label="Custom Resolution & Detect Override">
@@ -174,6 +181,7 @@ Copy `examples/frigate/` to the phone (or clone the repo on the phone) and run `
 | `--camera <SPEC>` | *(choose one)* | Single-camera shorthand. |
 | `--no-camera` | *(auto on non-GS101)* | External LAN RTSP cameras only; disables internal publisher blocks in existing `config.yml` while preserving external `go2rtc` streams. Selected automatically on devices without Pixel GS101 internal camera support (such as `pdx223`). |
 | `--detector <MODE>` | `auto` | `auto`, `tpu` (Pixel GS101 Abrolhos or Tensor G5 Buenos Edge TPU ZMQ bridge), `cpu` (built-in multi-core TFLite CPU), or `onnx`. `auto` picks `tpu` when `/dev/abrolhos`, `/dev/edgetpu-soc`, or `/dev/buenos` + `headless-tpu-worker` are present and `cpu` otherwise. |
+| `--hwaccel <MODE>` | `auto` | `auto`, `none`, `v4l2m2m-h264`, or `v4l2m2m-hevc`. `auto` enables Qualcomm Venus V4L2 M2M hardware decode (`-c:v h264_v4l2m2m`) and writes `/var/lib/headless-frigate/docker-compose.override.yml` (`/dev/qcom-venus-decoder:/dev/video10`) on Pixel 4 (`flame`), leaving devices without Venus untouched. |
 | `--cpu-threads <N>` | `4` | `1..32` worker threads for `--detector cpu`. |
 | `--width` / `--height` | `1600` / `1200` | Even integers: `160..4096` and `120..3072` (full-sensor 4:3 capture/record/live). |
 | `--detect-width` / `--detect-height` | `960` / `720` *(auto)* | Optional even integers (`160..4096` / `120..3072`, `<=` capture dims; must be given together; requires `--force-config` if `config.yml` already exists; incompatible with `--no-camera`). Defaults to aspect-preserving `<= 960` px wide. |
