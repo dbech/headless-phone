@@ -952,6 +952,116 @@ class TestHeadlessAudio(unittest.TestCase):
             self.assertEqual(st["capture_device"], "hw:0,8")
             self.assertEqual(st["pcm_streams"], 2)
 
+    def test_qcom_qdsp6_cs35l36_playback_and_capture_unavailable(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            cards = root / "cards"
+            cards.write_text(
+                " 0 [G4             ]: sdm845 - Google Pixel 4\n"
+                "                      Google Pixel 4\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(aud_mod.detect_audio_card(cards), (0, "qcom-qdsp6"))
+            self.assertEqual(aud_mod.backend_pcm_devices(0, "qcom-qdsp6"), ("hw:0,0", ""))
+            self.assertEqual(
+                aud_mod.detect_amp_codec(
+                    amixer_controls_text="numid=20,iface=MIXER,name='Left AMP Enable Switch'\n"
+                ),
+                "cs35l36",
+            )
+
+            ctrls = dict(aud_mod.build_qcom_qdsp6_playback_enable_controls("stereo", amp_gain=12, digital_volume=760))
+            self.assertEqual(ctrls["Left Channel Mux"], "RX1")
+            self.assertEqual(ctrls["Right Channel Mux"], "RX2")
+            self.assertEqual(ctrls["Left AMP Enable Switch"], "1")
+            self.assertEqual(ctrls["Right AMP Enable Switch"], "1")
+            self.assertEqual(ctrls["Left BOOST Enable Switch"], "1")
+            self.assertEqual(ctrls["Right BOOST Enable Switch"], "1")
+            self.assertEqual(ctrls["TERT_MI2S_RX Audio Mixer MultiMedia1"], "1")
+
+            top_ctrls = dict(aud_mod.build_qcom_qdsp6_playback_enable_controls("top"))
+            self.assertEqual((top_ctrls["Left AMP Enable Switch"], top_ctrls["Right AMP Enable Switch"]), ("1", "0"))
+            self.assertEqual((top_ctrls["Left BOOST Enable Switch"], top_ctrls["Right BOOST Enable Switch"]), ("1", "0"))
+
+            with self.assertRaises(ValueError):
+                aud_mod.build_qcom_qdsp6_playback_enable_controls("stereo", amp_gain=20)
+            with self.assertRaises(ValueError):
+                aud_mod.build_qcom_qdsp6_playback_enable_controls("stereo", digital_volume=999)
+
+            wav = root / "tone.wav"
+            aud_mod.generate_sine_wav(wav, freq_hz=880.0, duration_s=0.1, amplitude=0.25)
+            state: dict[str, str] = {
+                "Left Channel Mux": "0",
+                "Right Channel Mux": "0",
+                "Left Analog PCM Volume": "0",
+                "Right Analog PCM Volume": "0",
+                "Left Digital PCM Volume": "0",
+                "Right Digital PCM Volume": "0",
+                "Left BOOST Enable Switch": "off",
+                "Right BOOST Enable Switch": "off",
+                "Left AMP Enable Switch": "off",
+                "Right AMP Enable Switch": "off",
+                "TERT_MI2S_RX Audio Mixer MultiMedia1": "off",
+            }
+            initial = dict(state)
+            calls: list[list[str]] = []
+
+            def fake_run(cmd, **_kwargs):
+                calls.append(list(cmd))
+                if cmd[0] == "amixer":
+                    op = cmd[3]
+                    cname = cmd[4].removeprefix("name=")
+                    if op == "cget" and cname in state:
+                        return mock.Mock(
+                            returncode=0,
+                            stdout=f"numid=1,iface=MIXER,name='{cname}'\n  : values={state[cname]}\n",
+                            stderr="",
+                        )
+                    if op == "cset" and cname in state:
+                        state[cname] = cmd[5]
+                        return mock.Mock(returncode=0, stdout="", stderr="")
+                    return mock.Mock(returncode=1, stdout="", stderr="not found")
+                return mock.Mock(returncode=0, stdout="", stderr="")
+
+            with (
+                mock.patch.object(aud_mod.shutil, "which", side_effect=lambda name: name),
+                mock.patch.object(aud_mod.subprocess, "run", side_effect=fake_run),
+            ):
+                aud_mod.play_audio_file(wav, card=0, backend="qcom-qdsp6", output="stereo", amp_gain=12)
+            self.assertEqual(state, initial)
+            aplay_cmds = [c for c in calls if c[0] == "aplay"]
+            self.assertEqual(aplay_cmds, [["aplay", "-D", "hw:0,0", str(wav)]])
+            aplay_idx = next(i for i, c in enumerate(calls) if c[0] == "aplay")
+            restores = [c for c in calls[aplay_idx + 1 :] if c[0] == "amixer" and c[3] == "cset"]
+            self.assertEqual(
+                restores[0],
+                ["amixer", "-c", "0", "cset", "name=TERT_MI2S_RX Audio Mixer MultiMedia1", "off"],
+            )
+
+            # Capture and loopback fail honestly (Knowles iaxxx DSP has no mainline driver)
+            with self.assertRaisesRegex(RuntimeError, "iaxxx"):
+                aud_mod.record_audio_file(root / "rec.wav", card=0, backend="qcom-qdsp6", duration_s=1)
+            with self.assertRaisesRegex(RuntimeError, "iaxxx"):
+                aud_mod.run_loopback_test(0, backend="qcom-qdsp6")
+
+            # CLI status --json reports cs35l36 and capture_supported=False
+            buf = io.StringIO()
+            fake_pcm = "00-00: MultiMedia1 (*) : : playback 1\n"
+            with (
+                mock.patch.object(aud_mod, "detect_audio_card", return_value=(0, "qcom-qdsp6")),
+                mock.patch.object(aud_mod, "detect_amp_codec", return_value="cs35l36"),
+                mock.patch.object(aud_mod.pathlib.Path, "read_text", return_value=fake_pcm),
+                contextlib.redirect_stdout(buf),
+            ):
+                rc = aud_mod.main(["status", "--json"])
+            self.assertEqual(rc, 0)
+            st = json.loads(buf.getvalue())
+            self.assertEqual(st["backend"], "qcom-qdsp6")
+            self.assertEqual(st["amp_codec"], "cs35l36")
+            self.assertEqual(st["playback_device"], "hw:0,0")
+            self.assertIsNone(st["capture_device"])
+            self.assertFalse(st["capture_supported"])
+
 
 class TestHeadlessHaptics(unittest.TestCase):
     def test_gain_and_pattern_parsing(self) -> None:

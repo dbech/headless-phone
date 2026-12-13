@@ -167,6 +167,58 @@ describe("UI multi-partition & non-GS101 device rendering", () => {
     );
 
     expect(screen.getByText("vbmeta_b, boot_b, vendor_boot_b, dtbo_b, userdata")).toBeTruthy();
+
+    const flame = getDeviceProfile("flame")!;
+    rerender(
+      <InstallStep
+        device={flame}
+        releases={[]}
+        imageSelection={selection}
+        config={cfg}
+        preflight={null}
+        preflightGatesSatisfied={false}
+        targetSlot="b"
+        client={client}
+        workerClient={dummyWorker}
+        onAbortWorker={vi.fn()}
+        onSweepScratch={vi.fn(async () => undefined)}
+        logs={[]}
+        outcome={null}
+        onFlashingChange={vi.fn()}
+        onAppendLog={vi.fn()}
+        onUncertainDisconnect={vi.fn()}
+        onComplete={vi.fn()}
+        onBack={vi.fn()}
+        onReset={vi.fn()}
+      />
+    );
+
+    expect(screen.getByText("vbmeta_b, boot_b, dtbo_b, userdata")).toBeTruthy();
+  });
+
+  it("hides vendor_boot, init_boot, and vendor_kernel_boot local file pickers for Header v2 flame", () => {
+    const flame = getDeviceProfile("flame")!;
+    const localSel = { ...createInitialImageSelection(), mode: "local" as const };
+    render(
+      <ImageSource
+        device={flame}
+        onSelectDevice={vi.fn()}
+        showExperimental={false}
+        onShowExperimentalChange={vi.fn()}
+        releases={[]}
+        releasesLoading={false}
+        releasesError={null}
+        onRetryReleases={vi.fn()}
+        selection={localSel}
+        onDispatchImage={vi.fn()}
+      />
+    );
+
+    expect(document.querySelector("#local-bootImgFile")).not.toBeNull();
+    expect(document.querySelector("#local-dtboImgFile")).not.toBeNull();
+    expect(document.querySelector("#local-vendorBootImgFile")).toBeNull();
+    expect(document.querySelector("#local-initBootImgFile")).toBeNull();
+    expect(document.querySelector("#local-vendorKernelBootImgFile")).toBeNull();
   });
 
   it("enables Frigate preset with foldable lenses on rango, gates non-Pixel SoCs, and hides internal camera lenses when device.cameras is empty", () => {
@@ -255,6 +307,51 @@ describe("UI multi-partition & non-GS101 device rendering", () => {
     expect(modeSelect!.value).toBe("external-only");
     expect(Array.from(modeSelect!.options).map((o) => o.value)).toEqual(["external-only"]);
     expect(document.querySelector("#cfg-frig-cams")).toBeNull();
+
+    // Pixel 4 (flame / sm8150) enables external-RTSP Frigate with Venus 5.4 copy and hides internal camera lenses
+    const flame = getDeviceProfile("flame")!;
+    const enabledFlameCfg = {
+      ...cfg,
+      customize: true,
+      frigate: { ...cfg.frigate, enabled: true, cameraMode: "external-only" as const, cameras: "" },
+    };
+    rerender(
+      <FirstBootSettings
+        device={flame}
+        config={enabledFlameCfg}
+        onChange={vi.fn()}
+        validation={validateHeadlessConfig(enabledFlameCfg, {
+          deviceSoc: flame.soc,
+          allowedCameraIds: [],
+          frigateSupported: true,
+          frigateInternalCameraSupported: false,
+        })}
+        frigateBlockedTag={null}
+      />
+    );
+    const flameSwitch = screen.getByRole("switch", { name: /Set up Frigate NVR/i }) as HTMLInputElement;
+    expect(flameSwitch.disabled).toBe(false);
+    const flameModeSelect = document.querySelector("#cfg-frig-mode") as HTMLSelectElement | null;
+    expect(flameModeSelect).not.toBeNull();
+    expect(flameModeSelect!.value).toBe("external-only");
+    expect(Array.from(flameModeSelect!.options).map((o) => o.value)).toEqual(["external-only"]);
+    expect(document.querySelector("#cfg-frig-cams")).toBeNull();
+    expect(screen.getByText(/requires v0\.6\.0\+/i)).toBeTruthy();
+    expect((document.querySelector("#cfg-frig-ref") as HTMLInputElement | null)?.placeholder).toBe("v0.6.0");
+
+    // Pre-v0.6.0 release tag blocks Frigate on flame with Pixel 4 specific guidance
+    rerender(
+      <FirstBootSettings
+        device={flame}
+        config={cfg}
+        onChange={vi.fn()}
+        validation={validation}
+        frigateBlockedTag="v0.5.0"
+      />
+    );
+    const flameBlockedSwitch = screen.getByRole("switch", { name: /Set up Frigate NVR/i }) as HTMLInputElement;
+    expect(flameBlockedSwitch.disabled).toBe(true);
+    expect(screen.getByText(/Unavailable on v0\.5\.0.*Pixel 4 \(flame\)/i)).toBeTruthy();
   });
 
   it("logs loose local boot images as unverified, rejects unverified boot bundles, and blocks flashing before USB writes when vendor_kernel_boot_b is missing", async () => {

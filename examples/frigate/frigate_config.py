@@ -22,6 +22,8 @@ MAX_CONCURRENT_CAMERAS = 2
 PUBLISHER_MARKER = "headless-frigate-camera"
 VALID_DETECTORS: tuple[str, ...] = ("tpu", "cpu", "onnx")
 DEFAULT_DETECTOR = "tpu"
+VALID_HWACCEL: tuple[str, ...] = ("none", "v4l2m2m-h264", "v4l2m2m-hevc")
+DEFAULT_HWACCEL = "none"
 DEFAULT_CPU_THREADS = 4
 MIN_CPU_THREADS = 1
 MAX_CPU_THREADS = 32
@@ -483,6 +485,15 @@ def resolve_rtsp_cameras(
     return resolved
 
 
+def _validate_hwaccel(hwaccel: str) -> str:
+    mode = hwaccel.strip().lower() if isinstance(hwaccel, str) else ""
+    if mode not in VALID_HWACCEL:
+        raise ValueError(
+            f"invalid --hwaccel {hwaccel!r} (expected one of: {', '.join(VALID_HWACCEL)})"
+        )
+    return mode
+
+
 def render_config_yml(
     cameras: list[tuple[str, str]],
     *,
@@ -498,9 +509,11 @@ def render_config_yml(
     onnx_model_type: str = DEFAULT_ONNX_MODEL_TYPE,
     onnx_width: int = DEFAULT_ONNX_WIDTH,
     onnx_height: int = DEFAULT_ONNX_HEIGHT,
+    hwaccel: str = DEFAULT_HWACCEL,
 ) -> str:
     """Render a Frigate 0.18 config.yml for the user's chosen detector and camera(s)."""
     det, threads = _validate_detector_options(detector, cpu_threads)
+    hwaccel_mode = _validate_hwaccel(hwaccel)
     onnx_path, onnx_type, onnx_w, onnx_h = _validate_onnx_options(
         det, onnx_model_path, onnx_model_type, onnx_width, onnx_height
     )
@@ -628,6 +641,22 @@ def render_config_yml(
                     "",
                 ]
             )
+
+    if hwaccel_mode != "none":
+        codec = "h264_v4l2m2m" if hwaccel_mode == "v4l2m2m-h264" else "hevc_v4l2m2m"
+        alt_codec = "hevc_v4l2m2m" if hwaccel_mode == "v4l2m2m-h264" else "h264_v4l2m2m"
+        lines.extend(
+            [
+                f"# Hardware V4L2 M2M video decode ({codec}, e.g. Qualcomm Venus 5.4 on Pixel 4 / flame).",
+                f"# Override per-camera with `hwaccel_args: [\"-c:v\", \"{alt_codec}\"]` for other codecs or",
+                "# `hwaccel_args: []` to decode a specific camera on CPU.",
+                "ffmpeg:",
+                "  hwaccel_args:",
+                "    - -c:v",
+                f"    - {codec}",
+                "",
+            ]
+        )
 
     if cameras:
         lines.append("go2rtc:")
@@ -1674,6 +1703,170 @@ def config_has_active_model_path(path: pathlib.Path) -> bool:
     return False
 
 
+V4L2M2M_HWACCEL_RE = re.compile(
+    r"\b(?:[a-z0-9]+_v4l2m2m|preset-rpi-(?:32|64)-h26[45])\b",
+    re.IGNORECASE,
+)
+
+
+def _hwaccel_value_uses_v4l2m2m(val: object) -> bool:
+    if isinstance(val, str):
+        return bool(V4L2M2M_HWACCEL_RE.search(val))
+    if isinstance(val, (list, tuple)):
+        return any(_hwaccel_value_uses_v4l2m2m(item) for item in val)
+    return False
+
+
+def _node_has_v4l2m2m_hwaccel(node: object) -> bool:
+    if isinstance(node, dict):
+        if _hwaccel_value_uses_v4l2m2m(node.get("hwaccel_args")):
+            return True
+        return any(_node_has_v4l2m2m_hwaccel(v) for v in node.values())
+    if isinstance(node, list):
+        return any(_node_has_v4l2m2m_hwaccel(item) for item in node)
+    return False
+
+
+def config_has_v4l2m2m_hwaccel(path: pathlib.Path) -> bool:
+    """Return True if an existing Frigate config.yml configures V4L2 M2M decoder hwaccel args.
+
+    Inspects top-level `ffmpeg.hwaccel_args`, per-camera `cameras.<name>.ffmpeg.hwaccel_args`,
+    and per-input `cameras.<name>.ffmpeg.inputs[*].hwaccel_args` for direct V4L2 M2M codecs
+    (`h264_v4l2m2m`, `hevc_v4l2m2m`, etc.) and Frigate's built-in V4L2 M2M presets
+    (`preset-rpi-64-h264`, `preset-rpi-64-h265`, `preset-rpi-32-h264`, `preset-rpi-32-h265`).
+    """
+    if not path.is_file():
+        return False
+    text = path.read_text(encoding="utf-8")
+
+    # Prefer a full YAML parse when PyYAML is available so nested camera/input blocks,
+    # anchors, and multiline lists are handled accurately.
+    try:
+        import yaml  # type: ignore[import-not-found]
+    except ImportError:
+        yaml = None
+
+    if yaml is not None:
+        try:
+            doc = yaml.safe_load(text)
+        except Exception:
+            doc = None
+        if isinstance(doc, dict):
+            for section in ("ffmpeg", "cameras"):
+                if _node_has_v4l2m2m_hwaccel(doc.get(section)):
+                    return True
+            return False
+
+    # Pure-stdlib fallback when PyYAML is unavailable: inspect unquoted/quoted `hwaccel_args:`
+    # values (inline scalars, flow mappings/lists, folded/literal block scalars, and indented block lists).
+    hwaccel_key_re = re.compile(r"(?<![A-Za-z0-9_-])(?:\"hwaccel_args\"|'hwaccel_args'|hwaccel_args)\s*:(.*)$")
+    block_scalar_re = re.compile(r"^[|>](?:[+-][1-9]?|[1-9][+-]?)?\s*$")
+
+    def _slice_flow_value(val: str) -> str:
+        """Stop at the first top-level ',' or '}' outside quotes and brackets so sibling flow keys aren't scanned."""
+        in_sq = False
+        in_dq = False
+        esc = False
+        bracket = 0
+        brace = 0
+        for idx, ch in enumerate(val):
+            if esc:
+                esc = False
+                continue
+            if in_dq and ch == "\\":
+                esc = True
+                continue
+            if ch == "'" and not in_dq:
+                in_sq = not in_sq
+            elif ch == '"' and not in_sq:
+                in_dq = not in_dq
+            elif not in_sq and not in_dq:
+                if ch == "[":
+                    bracket += 1
+                elif ch == "]" and bracket > 0:
+                    bracket -= 1
+                elif ch == "{":
+                    brace += 1
+                elif ch == "}":
+                    if brace == 0 and bracket == 0:
+                        return val[:idx]
+                    if brace > 0:
+                        brace -= 1
+                elif ch == "," and brace == 0 and bracket == 0:
+                    return val[:idx]
+        return val
+
+    def _consume_flow_list_line(
+        line: str, depth: int, in_sq: bool = False, in_dq: bool = False
+    ) -> tuple[str, int, bool, bool]:
+        """Return (slice_within_list, new_depth, in_sq, in_dq) stopping at matching ']' or unquoted '#'."""
+        esc = False
+        for idx, ch in enumerate(line):
+            if esc:
+                esc = False
+                continue
+            if in_dq and ch == "\\":
+                esc = True
+                continue
+            if ch == "'" and not in_dq:
+                in_sq = not in_sq
+            elif ch == '"' and not in_sq:
+                in_dq = not in_dq
+            elif not in_sq and not in_dq:
+                if ch == "#" and (idx == 0 or line[idx - 1].isspace()):
+                    return line[:idx], depth, False, False
+                if ch == "[":
+                    depth += 1
+                elif ch == "]":
+                    depth -= 1
+                    if depth <= 0:
+                        return line[: idx + 1], 0, False, False
+        return line, depth, in_sq, in_dq
+
+    lines = text.splitlines()
+    for i, raw in enumerate(lines):
+        sc = _strip_comment(raw)
+        m = hwaccel_key_re.search(sc)
+        if not m:
+            continue
+        key_indent = len(sc) - len(sc.lstrip(" "))
+        in_flow_map = "{" in sc[: m.start()]
+        rest_raw = m.group(1).strip()
+        rest = _slice_flow_value(rest_raw).strip() if in_flow_map else rest_raw
+        bracket_depth = 0
+        list_in_sq = False
+        list_in_dq = False
+        if rest:
+            if "[" in rest:
+                _, bracket_depth, list_in_sq, list_in_dq = _consume_flow_list_line(rest, 0)
+            if V4L2M2M_HWACCEL_RE.search(rest):
+                return True
+            is_multiline_val = bool(block_scalar_re.match(rest)) or bracket_depth > 0
+            if not is_multiline_val:
+                continue
+        for k in range(i + 1, len(lines)):
+            if bracket_depth > 0:
+                seg, bracket_depth, list_in_sq, list_in_dq = _consume_flow_list_line(
+                    lines[k], bracket_depth, list_in_sq, list_in_dq
+                )
+                if V4L2M2M_HWACCEL_RE.search(seg):
+                    return True
+                if bracket_depth <= 0:
+                    break
+                continue
+            nxt_sc = _strip_comment(lines[k])
+            if not nxt_sc.strip():
+                continue
+            nxt_indent = len(nxt_sc) - len(nxt_sc.lstrip(" "))
+            if nxt_indent < key_indent or (
+                nxt_indent == key_indent and not nxt_sc.lstrip(" ").startswith("-")
+            ):
+                break
+            if V4L2M2M_HWACCEL_RE.search(nxt_sc):
+                return True
+    return False
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="frigate_config.py")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -1704,6 +1897,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_gen.add_argument("--onnx-model-type", default=DEFAULT_ONNX_MODEL_TYPE)
     sp_gen.add_argument("--onnx-width", type=int, default=DEFAULT_ONNX_WIDTH)
     sp_gen.add_argument("--onnx-height", type=int, default=DEFAULT_ONNX_HEIGHT)
+    sp_gen.add_argument("--hwaccel", choices=VALID_HWACCEL, default=DEFAULT_HWACCEL)
     sp_gen.add_argument("--width", type=int, default=DEFAULT_CAPTURE_WIDTH)
     sp_gen.add_argument("--height", type=int, default=DEFAULT_CAPTURE_HEIGHT)
     sp_gen.add_argument("--detect-width", type=int, default=None)
@@ -1723,6 +1917,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Check whether config.yml defines an active non-empty model.path (exit 0 if present, 1 if absent).",
     )
     sp_mod.add_argument("config", type=pathlib.Path)
+
+    sp_hw = sub.add_parser(
+        "has-v4l2m2m-hwaccel",
+        help="Check whether config.yml configures active V4L2 M2M hardware decode (exit 0 if present, 1 if absent).",
+    )
+    sp_hw.add_argument("config", type=pathlib.Path)
 
     sp_dis = sub.add_parser("disable-internal", help="Disable internal camera blocks in existing config.yml.")
     sp_dis.add_argument("config", type=pathlib.Path)
@@ -1774,6 +1974,7 @@ def main(argv: list[str] | None = None) -> int:
                 onnx_model_type=args.onnx_model_type,
                 onnx_width=args.onnx_width,
                 onnx_height=args.onnx_height,
+                hwaccel=args.hwaccel,
             )
             args.output.write_text(text, encoding="utf-8")
             return 0
@@ -1784,6 +1985,10 @@ def main(argv: list[str] | None = None) -> int:
             has_path = config_has_active_model_path(args.config)
             print("1" if has_path else "0")
             return 0 if has_path else 1
+        if args.cmd == "has-v4l2m2m-hwaccel":
+            has_hw = config_has_v4l2m2m_hwaccel(args.config)
+            print("1" if has_hw else "0")
+            return 0 if has_hw else 1
         if args.cmd == "disable-internal":
             changed, disabled = disable_internal_cameras_in_yaml(args.config)
             if changed:

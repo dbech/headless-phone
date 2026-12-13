@@ -1,0 +1,392 @@
+From d74a9b5944ea7d4411a45cd9afd070b6c828d134 Mon Sep 17 00:00:00 2001
+From: headless-phone <maintainers@headless-phone.local>
+Date: Fri, 11 Dec 2026 14:41:42 +0000
+Subject: [PATCH 2/6] media: qcom: venus: add SM8150 (Iris1 / Venus 5.4)
+ support
+
+Add qcom,sm8150-venus resource table, Iris1 wrapper IRQ/CGC/VMIMSG setup,
+VIDEO.IR firmware version parsing, OPP core rate voting, core_power_v4()
+vcodec0/vcodec1 GDSC lifecycle (preventing GDSC collapse while ARM9 stays
+active across back-to-back sessions), and VP8 encoder capability gating.
+---
+ drivers/media/platform/qcom/venus/core.c      | 58 ++++++++++++
+ drivers/media/platform/qcom/venus/hfi_msgs.c  |  5 +
+ drivers/media/platform/qcom/venus/hfi_venus.c | 29 ++++--
+ .../media/platform/qcom/venus/hfi_venus_io.h  |  4 +
+ .../media/platform/qcom/venus/pm_helpers.c    | 94 ++++++++++++++++++-
+ drivers/media/platform/qcom/venus/venc.c      | 18 +++-
+ 6 files changed, 195 insertions(+), 13 deletions(-)
+
+diff --git a/drivers/media/platform/qcom/venus/core.c b/drivers/media/platform/qcom/venus/core.c
+index 2a0ab553c..106e350df 100644
+--- a/drivers/media/platform/qcom/venus/core.c
++++ b/drivers/media/platform/qcom/venus/core.c
+@@ -1055,6 +1055,63 @@ static const struct venus_resources sc7180_res = {
+ 	.enc_nodename = "video-encoder",
+ };
+ 
++static const struct freq_tbl sm8150_freq_table[] = {
++	{ 0, 533000000 },
++	{ 0, 444000000 },
++	{ 0, 365000000 },
++	{ 0, 338000000 },
++	{ 0, 240000000 },
++};
++
++static const struct bw_tbl sm8150_bw_table_enc[] = {
++	{ 1944000, 1612000, 0, 2416000, 0 },	/* 3840x2160@60 */
++	{  972000,  951000, 0, 1434000, 0 },	/* 3840x2160@30 */
++	{  489600,  723000, 0,  973000, 0 },	/* 1920x1080@60 */
++	{  244800,  370000, 0,  495000, 0 },	/* 1920x1080@30 */
++};
++
++static const struct bw_tbl sm8150_bw_table_dec[] = {
++	{ 2073600, 2929000, 0, 4056000, 0 },	/* 4096x2160@60 */
++	{ 1036800, 1671000, 0, 2219000, 0 },	/* 4096x2160@30 */
++	{  489600, 1040000, 0, 1398000, 0 },	/* 1920x1080@60 */
++	{  244800,  666000, 0,  830000, 0 },	/* 1920x1080@30 */
++};
++
++static const struct venus_resources sm8150_res = {
++	.freq_tbl = sm8150_freq_table,
++	.freq_tbl_size = ARRAY_SIZE(sm8150_freq_table),
++	.bw_tbl_enc = sm8150_bw_table_enc,
++	.bw_tbl_enc_size = ARRAY_SIZE(sm8150_bw_table_enc),
++	.bw_tbl_dec = sm8150_bw_table_dec,
++	.bw_tbl_dec_size = ARRAY_SIZE(sm8150_bw_table_dec),
++	.clks = { "core", "iface", "bus" },
++	.clks_num = 3,
++	.resets = { "bus", "core" },
++	.resets_num = 2,
++	.vcodec0_clks = { "vcodec0_core", "vcodec0_bus" },
++	.vcodec1_clks = { "vcodec1_core", "vcodec1_bus" },
++	.vcodec_clks_num = 2,
++	.vcodec_pmdomains = (const char *[]) { "venus", "vcodec0", "vcodec1" },
++	.vcodec_pmdomains_num = 3,
++	.opp_pmdomain = (const char *[]) { "mmcx" },
++	.opp_pmdomain_num = 1,
++	.vcodec_num = 1,
++	.max_load = 3110400,	/* 4096x2160@90 */
++	.hfi_version = HFI_VERSION_4XX,
++	.vpu_version = VPU_VERSION_IRIS1,
++	.vmem_id = VIDC_RESOURCE_NONE,
++	.vmem_size = 0,
++	.vmem_addr = 0,
++	.dma_mask = 0xe0000000 - 1,
++	.cp_start = 0,
++	.cp_size = 0x70800000,
++	.cp_nonpixel_start = 0x1000000,
++	.cp_nonpixel_size = 0x24800000,
++	.fwname = "qcom/venus-5.4/venus.mbn",
++	.dec_nodename = "video-decoder",
++	.enc_nodename = "video-encoder",
++};
++
+ #if (!IS_ENABLED(CONFIG_VIDEO_QCOM_IRIS))
+ static const struct freq_tbl sm8250_freq_table[] = {
+ 	{ 0, 444000000 },
+@@ -1240,6 +1297,7 @@ static const struct of_device_id venus_dt_match[] = {
+ 	{ .compatible = "qcom,sdm660-venus", .data = &sdm660_res, },
+ 	{ .compatible = "qcom,sdm845-venus", .data = &sdm845_res, },
+ 	{ .compatible = "qcom,sdm845-venus-v2", .data = &sdm845_res_v2, },
++	{ .compatible = "qcom,sm8150-venus", .data = &sm8150_res, },
+ #if (!IS_ENABLED(CONFIG_VIDEO_QCOM_IRIS))
+ 	{ .compatible = "qcom,sc7280-venus", .data = &sc7280_res, },
+ 	{ .compatible = "qcom,sm8250-venus", .data = &sm8250_res, },
+diff --git a/drivers/media/platform/qcom/venus/hfi_msgs.c b/drivers/media/platform/qcom/venus/hfi_msgs.c
+index ed6b4e5e5..4f662fb24 100644
+--- a/drivers/media/platform/qcom/venus/hfi_msgs.c
++++ b/drivers/media/platform/qcom/venus/hfi_msgs.c
+@@ -324,6 +324,11 @@ sys_get_prop_image_version(struct venus_core *core,
+ 	if (ret)
+ 		goto done;
+ 
++	ret = sscanf(img_ver, "14:VIDEO.IR.%u.%u-%u",
++		     &core->venus_ver.major, &core->venus_ver.minor, &core->venus_ver.rev);
++	if (ret)
++		goto done;
++
+ 	dev_err(dev, VDBGL "error reading F/W version\n");
+ 	return;
+ 
+diff --git a/drivers/media/platform/qcom/venus/hfi_venus.c b/drivers/media/platform/qcom/venus/hfi_venus.c
+index bd82066bb..14d40f9c8 100644
+--- a/drivers/media/platform/qcom/venus/hfi_venus.c
++++ b/drivers/media/platform/qcom/venus/hfi_venus.c
+@@ -477,6 +477,10 @@ static int venus_boot_core(struct venus_hfi_device *hdev)
+ 		mask_val = readl(wrapper_base + WRAPPER_INTR_MASK);
+ 		mask_val &= ~(WRAPPER_INTR_MASK_A2HWD_BASK_V6 |
+ 			      WRAPPER_INTR_MASK_A2HCPU_MASK);
++	} else if (IS_IRIS1(hdev->core)) {
++		mask_val = readl(wrapper_base + WRAPPER_INTR_MASK);
++		mask_val &= ~(WRAPPER_INTR_MASK_A2HWD_BASK |
++			      WRAPPER_INTR_MASK_A2HCPU_MASK);
+ 	} else {
+ 		mask_val = WRAPPER_INTR_MASK_A2HVCODEC_MASK;
+ 	}
+@@ -542,12 +546,22 @@ static int venus_run(struct venus_hfi_device *hdev)
+ 	 */
+ 	venus_set_registers(hdev);
+ 
++	if (IS_IRIS1(hdev->core)) {
++		writel(0, hdev->core->wrapper_base + WRAPPER_CPU_CGC_DIS);
++		writel(0, hdev->core->wrapper_base + WRAPPER_CPU_CLOCK_CONFIG);
++	}
++
+ 	writel(hdev->ifaceq_table.da, cpu_cs_base + UC_REGION_ADDR);
+ 	writel(SHARED_QSIZE, cpu_cs_base + UC_REGION_SIZE);
+ 	writel(hdev->ifaceq_table.da, cpu_cs_base + CPU_CS_SCIACMDARG2);
+ 	writel(0x01, cpu_cs_base + CPU_CS_SCIACMDARG1);
+ 	if (hdev->sfr.da)
+ 		writel(hdev->sfr.da, cpu_cs_base + SFR_ADDR);
++	if (IS_IRIS1(hdev->core)) {
++		writel(hdev->ifaceq_table.da, cpu_cs_base + CPU_CS_VMIMSG);
++		writel(hdev->ifaceq_table.da, cpu_cs_base + CPU_CS_VMIMSGAG0);
++		writel(SHARED_QSIZE, cpu_cs_base + CPU_CS_VMIMSGAG1);
++	}
+ 
+ 	ret = venus_boot_core(hdev);
+ 	if (ret) {
+@@ -960,10 +974,12 @@ static int venus_sys_set_default_properties(struct venus_hfi_device *hdev)
+ 			dev_warn(dev, "setting idle response ON failed (%d)\n", ret);
+ 	}
+ 
+-	ret = venus_sys_set_power_control(hdev, venus_fw_low_power_mode);
+-	if (ret)
+-		dev_warn(dev, "setting hw power collapse ON failed (%d)\n",
+-			 ret);
++	if (!IS_IRIS1(hdev->core)) {
++		ret = venus_sys_set_power_control(hdev, venus_fw_low_power_mode);
++		if (ret)
++			dev_warn(dev, "setting hw power collapse ON failed (%d)\n",
++				 ret);
++	}
+ 
+ 	/* For specific venus core, it is mandatory to set the UBWC configuration */
+ 	if (res->ubwc_conf) {
+@@ -1613,9 +1629,10 @@ static int venus_suspend_3xx(struct venus_core *core)
+ 	 * 3. Check for WFI and PC_READY bits.
+ 	 */
+ 	ret = readx_poll_timeout(venus_cpu_and_video_core_idle, hdev, val, val,
+-				 1500, 100 * 1500);
++				 5000, 1500000);
+ 	if (ret) {
+-		dev_err(dev, "wait for cpu and video core idle fail (%d)\n", ret);
++		dev_err(dev, "wait for cpu and video core idle fail (%d)\n",
++			ret);
+ 		return ret;
+ 	}
+ 
+diff --git a/drivers/media/platform/qcom/venus/hfi_venus_io.h b/drivers/media/platform/qcom/venus/hfi_venus_io.h
+index f2c3064c4..ec544ec33 100644
+--- a/drivers/media/platform/qcom/venus/hfi_venus_io.h
++++ b/drivers/media/platform/qcom/venus/hfi_venus_io.h
+@@ -25,6 +25,10 @@
+ 
+ #define CPU_CS_A2HSOFTINTCLR			0x1c
+ 
++#define CPU_CS_VMIMSG				0x34
++#define CPU_CS_VMIMSGAG0			0x38
++#define CPU_CS_VMIMSGAG1			0x3c
++
+ #define VIDC_CTRL_INIT				0x48
+ #define VIDC_CTRL_INIT_RESERVED_BITS31_1_MASK	0xfffffffe
+ #define VIDC_CTRL_INIT_RESERVED_BITS31_1_SHIFT	1
+diff --git a/drivers/media/platform/qcom/venus/pm_helpers.c b/drivers/media/platform/qcom/venus/pm_helpers.c
+index e88e66be4..f763427e7 100644
+--- a/drivers/media/platform/qcom/venus/pm_helpers.c
++++ b/drivers/media/platform/qcom/venus/pm_helpers.c
+@@ -58,6 +58,12 @@ static int core_clks_enable(struct venus_core *core)
+ 		dev_pm_opp_put(opp);
+ 	}
+ 
++	if (IS_IRIS1(core)) {
++		ret = dev_pm_opp_set_rate(dev, freq);
++		if (ret)
++			return ret;
++	}
++
+ 	for (i = 0; i < res->clks_num; i++) {
+ 		if (IS_V6(core) || (IS_V4(core) && is_lite(core))) {
+ 			ret = clk_set_rate(core->clks[i], freq);
+@@ -74,6 +80,8 @@ static int core_clks_enable(struct venus_core *core)
+ err:
+ 	while (i--)
+ 		clk_disable_unprepare(core->clks[i]);
++	if (IS_IRIS1(core))
++		dev_pm_opp_set_rate(dev, 0);
+ 
+ 	return ret;
+ }
+@@ -593,6 +601,9 @@ static int poweroff_coreid(struct venus_core *core, unsigned int coreid_mask)
+ {
+ 	int ret;
+ 
++	if (IS_IRIS1(core))
++		return 0;
++
+ 	if (coreid_mask & VIDC_CORE_ID_1) {
+ 		ret = vcodec_control_v4(core, VIDC_CORE_ID_1, true);
+ 		if (ret)
+@@ -636,6 +647,9 @@ static int poweron_coreid(struct venus_core *core, unsigned int coreid_mask)
+ {
+ 	int ret;
+ 
++	if (IS_IRIS1(core))
++		return 0;
++
+ 	if (coreid_mask & VIDC_CORE_ID_1) {
+ 		ret = pm_runtime_get_sync(core->pmdomains->pd_devs[1]);
+ 		if (ret < 0)
+@@ -1157,6 +1171,64 @@ static void core_put_v4(struct venus_core *core)
+ {
+ }
+ 
++static int iris1_vcodec_power_on(struct venus_core *core)
++{
++	int ret;
++
++	if (!core->pmdomains || core->res->vcodec_pmdomains_num < 2)
++		return 0;
++
++	ret = pm_runtime_resume_and_get(core->pmdomains->pd_devs[1]);
++	if (ret < 0)
++		return ret;
++
++	ret = vcodec_control_v4(core, VIDC_CORE_ID_1, true);
++	if (ret)
++		goto err_put_pd1;
++
++	ret = vcodec_clks_enable(core, core->vcodec0_clks);
++	if (ret)
++		goto err_put_pd1;
++
++	if (core->res->vcodec_pmdomains_num > 2) {
++		ret = pm_runtime_resume_and_get(core->pmdomains->pd_devs[2]);
++		if (ret < 0)
++			goto err_dis_clk0;
++
++		ret = vcodec_control_v4(core, VIDC_CORE_ID_2, true);
++		if (ret)
++			goto err_put_pd2;
++
++		ret = vcodec_clks_enable(core, core->vcodec1_clks);
++		if (ret)
++			goto err_put_pd2;
++	}
++
++	return 0;
++
++err_put_pd2:
++	pm_runtime_put_sync(core->pmdomains->pd_devs[2]);
++err_dis_clk0:
++	vcodec_clks_disable(core, core->vcodec0_clks);
++err_put_pd1:
++	pm_runtime_put_sync(core->pmdomains->pd_devs[1]);
++	return ret;
++}
++
++static void iris1_vcodec_power_off(struct venus_core *core)
++{
++	if (!core->pmdomains || core->res->vcodec_pmdomains_num < 2)
++		return;
++
++	if (core->res->vcodec_pmdomains_num > 2) {
++		vcodec_clks_disable(core, core->vcodec1_clks);
++		pm_runtime_put_sync(core->pmdomains->pd_devs[2]);
++	}
++
++	vcodec_clks_disable(core, core->vcodec0_clks);
++	pm_runtime_put_sync(core->pmdomains->pd_devs[1]);
++}
++
+ static int core_power_v4(struct venus_core *core, int on)
+ {
+ 	struct device *dev = core->dev;
+@@ -1180,9 +1252,27 @@ static int core_power_v4(struct venus_core *core, int on)
+ 		}
+ 
+ 		ret = core_clks_enable(core);
+-		if (ret < 0 && pmctrl)
+-			pm_runtime_put_sync(pmctrl);
++		if (ret < 0) {
++			if (pmctrl)
++				pm_runtime_put_sync(pmctrl);
++			return ret;
++		}
++
++		if (IS_IRIS1(core)) {
++			ret = iris1_vcodec_power_on(core);
++			if (ret) {
++				if (core->opp_pmdomain)
++					dev_pm_opp_set_rate(dev, 0);
++				core_clks_disable(core);
++				if (pmctrl)
++					pm_runtime_put_sync(pmctrl);
++				return ret;
++			}
++		}
+ 	} else {
++		if (IS_IRIS1(core))
++			iris1_vcodec_power_off(core);
++
+ 		/* Drop the performance state vote */
+ 		if (core->opp_pmdomain)
+ 			dev_pm_opp_set_rate(dev, 0);
+diff --git a/drivers/media/platform/qcom/venus/venc.c b/drivers/media/platform/qcom/venus/venc.c
+index 79acf7c1e..9dfa75a1f 100644
+--- a/drivers/media/platform/qcom/venus/venc.c
++++ b/drivers/media/platform/qcom/venus/venc.c
+@@ -79,7 +79,8 @@ find_format(struct venus_inst *inst, u32 pixfmt, u32 type)
+ 		return NULL;
+ 
+ 	if (type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE &&
+-	    !venus_helper_check_codec(inst, fmt[i].pixfmt))
++	    (!venus_helper_check_codec(inst, fmt[i].pixfmt) ||
++	     (IS_IRIS1(inst->core) && fmt[i].pixfmt != V4L2_PIX_FMT_VP8)))
+ 		return NULL;
+ 
+ 	return &fmt[i];
+@@ -101,7 +102,8 @@ find_format_by_index(struct venus_inst *inst, unsigned int index, u32 type)
+ 		if (fmt[i].type != type)
+ 			continue;
+ 		valid = type != V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE ||
+-			venus_helper_check_codec(inst, fmt[i].pixfmt);
++			(venus_helper_check_codec(inst, fmt[i].pixfmt) &&
++			 (!IS_IRIS1(inst->core) || fmt[i].pixfmt == V4L2_PIX_FMT_VP8));
+ 		if (k == index && valid)
+ 			break;
+ 		if (valid)
+@@ -185,7 +187,8 @@ venc_try_fmt_common(struct venus_inst *inst, struct v4l2_format *f)
+ 	fmt = find_format(inst, pixmp->pixelformat, f->type);
+ 	if (!fmt) {
+ 		if (f->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)
+-			pixmp->pixelformat = V4L2_PIX_FMT_H264;
++			pixmp->pixelformat = IS_IRIS1(inst->core) ?
++					     V4L2_PIX_FMT_VP8 : V4L2_PIX_FMT_H264;
+ 		else if (f->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE)
+ 			pixmp->pixelformat = V4L2_PIX_FMT_NV12;
+ 		else
+@@ -1447,7 +1450,13 @@ static int m2m_queue_init(void *priv, struct vb2_queue *src_vq,
+ 
+ static void venc_inst_init(struct venus_inst *inst)
+ {
+-	inst->fmt_cap = &venc_formats[VENUS_FMT_H264];
++	if (IS_IRIS1(inst->core)) {
++		inst->fmt_cap = &venc_formats[VENUS_FMT_VP8];
++		inst->hfi_codec = HFI_VIDEO_CODEC_VP8;
++	} else {
++		inst->fmt_cap = &venc_formats[VENUS_FMT_H264];
++		inst->hfi_codec = HFI_VIDEO_CODEC_H264;
++	}
+ 	inst->fmt_out = &venc_formats[VENUS_FMT_NV12];
+ 	inst->width = 1280;
+ 	inst->height = ALIGN(720, 32);
+@@ -1456,7 +1465,6 @@ static void venc_inst_init(struct venus_inst *inst)
+ 	inst->fps = 15;
+ 	inst->timeperframe.numerator = 1;
+ 	inst->timeperframe.denominator = 15;
+-	inst->hfi_codec = HFI_VIDEO_CODEC_H264;
+ }
+ 
+ static int venc_open(struct file *file)

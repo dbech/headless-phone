@@ -1506,16 +1506,36 @@ class ExynosMfcEncoder:
                 )
 
             # Strict MFC v14 rule #2: CAP_MPLANE S_FMT after OUT_MPLANE S_FMT.
+            requested_fcc = CODEC_FOURCC[self.codec]
             cap_hint = compute_capture_buf_size(self.width, self.height)
             cap_fmt = V4L2Format()
             cap_fmt.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE
             cap_fmt.fmt.pix_mp.width = self.width
             cap_fmt.fmt.pix_mp.height = self.height
-            cap_fmt.fmt.pix_mp.pixelformat = CODEC_FOURCC[self.codec]
+            cap_fmt.fmt.pix_mp.pixelformat = requested_fcc
             cap_fmt.fmt.pix_mp.field = V4L2_FIELD_NONE
             cap_fmt.fmt.pix_mp.num_planes = 1
             cap_fmt.fmt.pix_mp.plane_fmt[0].sizeimage = cap_hint
             _ioctl(self._video_fd, VIDIOC_S_FMT, cap_fmt)
+
+            negotiated_fcc = int(cap_fmt.fmt.pix_mp.pixelformat)
+            if negotiated_fcc and negotiated_fcc != requested_fcc:
+                supported_fmts: list[str] = []
+                for idx in range(32):
+                    fdsc = V4L2FmtDesc(index=idx, type=V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)
+                    try:
+                        _ioctl(self._video_fd, VIDIOC_ENUM_FMT, fdsc)
+                    except OSError:
+                        break
+                    fcc = int(fdsc.pixelformat)
+                    if fcc:
+                        supported_fmts.append(fourcc_to_str(fcc))
+                supp_text = ", ".join(supported_fmts) if supported_fmts else fourcc_to_str(negotiated_fcc)
+                raise RuntimeError(
+                    f"hardware encoder {self.device} ({self.driver_name or 'v4l2-m2m'}) "
+                    f"does not support codec '{self.codec}' ({fourcc_to_str(requested_fcc)}); "
+                    f"driver clamped to {fourcc_to_str(negotiated_fcc)} (supported: {supp_text})"
+                )
 
             self.cap_size = compute_capture_buf_size(
                 self.width,

@@ -589,6 +589,17 @@ export const DEVICE_METADATA = {
       "Power off the phone, then hold Volume Up while plugging in USB-C to get back to Fastboot Mode.",
     cameras: [],
   },
+  flame: {
+    statusLabel: "Verified live",
+    statusSummary:
+      "Hardware-verified on mainline Linux v7.3.8 (Snapdragon 855 / sm8150, Header v2 boot + dtbo with AVB footers): UFS 2.1, early OLED shutoff, gpt-ab active-slot mark-boot-ok (same-slot OTA), Wi-Fi 5 (ath10k_snoc), Bluetooth 5.0/BLE, Adreno 640 headless DRM GPU, Qualcomm Venus 5.4 VPU (H.264/HEVC/VP8/VP9 decode, VP8 encode, Frigate h264_v4l2m2m), dual CS35L36 stereo speakers, QMI LOC GNSS, ST54J NFC, rear dual flash/torch, max1720x fuel gauge, Docker CE, and Kismet.",
+    defaultSlot: "b",
+    preferDefaultSlot: false,
+    supportsFrigate: true,
+    supportsKismet: true,
+    ...DEFAULT_USB_METADATA,
+    cameras: [],
+  },
   oriole: {
     statusLabel: "Experimental (profile ready)",
     statusSummary:

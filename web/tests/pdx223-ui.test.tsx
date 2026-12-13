@@ -34,11 +34,13 @@ describe("Sony Xperia 1 IV (pdx223 / XQ-CT72) UI flows", () => {
     const optionTexts = () => Array.from(deviceSelect.options).map((o) => o.textContent ?? "");
     expect(optionTexts()).toEqual([
       "Google Pixel 6 Pro (raven)",
+      "Google Pixel 4 (flame)",
       "Sony Xperia 1 IV (pdx223)",
       "Google Pixel 10 Pro Fold (rango)",
     ]);
 
     expect(getDeviceProfile("raven")?.supportsKismet).toBe(true);
+    expect(getDeviceProfile("flame")?.supportsKismet).toBe(true);
     expect(getDeviceProfile("pdx223")?.supportsKismet).toBe(true);
     expect(getDeviceProfile("oriole")?.supportsKismet).toBe(false);
 
@@ -48,6 +50,7 @@ describe("Sony Xperia 1 IV (pdx223 / XQ-CT72) UI flows", () => {
     fireEvent.click(expCheckbox);
     expect(optionTexts()).toEqual([
       "Google Pixel 6 Pro (raven)",
+      "Google Pixel 4 (flame)",
       "Sony Xperia 1 IV (pdx223)",
       "Google Pixel 10 Pro Fold (rango)",
       "Google Pixel 6 (oriole) — experimental",
@@ -55,6 +58,7 @@ describe("Sony Xperia 1 IV (pdx223 / XQ-CT72) UI flows", () => {
     fireEvent.click(expCheckbox);
     expect(optionTexts()).toEqual([
       "Google Pixel 6 Pro (raven)",
+      "Google Pixel 4 (flame)",
       "Sony Xperia 1 IV (pdx223)",
       "Google Pixel 10 Pro Fold (rango)",
     ]);

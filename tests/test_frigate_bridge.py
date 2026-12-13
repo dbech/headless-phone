@@ -266,7 +266,8 @@ class TestTpuZmqBridge(unittest.TestCase):
         self.assertIn("systemctl disable --now headless-frigate-tpu.service", setup_text)
         self.assertIn("systemctl restart frigate-tpu.service", setup_text)
         self.assertIn("systemctl restart frigate-camera.service", setup_text)
-        self.assertIn('docker compose -f "${STATE_DIR}/docker-compose.yml" restart frigate', setup_text)
+        self.assertIn('COMPOSE_ARGS=(-f "${STATE_DIR}/docker-compose.yml")', setup_text)
+        self.assertIn('docker compose "${COMPOSE_ARGS[@]}" restart frigate', setup_text)
 
         # User-chosen camera resolution (aliases, raw specs, custom names, topology guardrails)
         self.assertEqual(
@@ -3041,6 +3042,202 @@ class TestRangoFrigateSupport(unittest.TestCase):
         self.assertIn("front_inner", setup_text)
         self.assertNotIn("internal camera Frigate publishing is not supported", setup_text)
         self.assertIn("--no-camera", setup_text)
+
+
+class TestFlameVenusFrigateSupport(unittest.TestCase):
+    def test_render_config_v4l2m2m_hwaccel_options(self) -> None:
+        cfg_none = cfg_mod.render_config_yml(
+            [],
+            rtsp_cameras=[("front", "rtsp://192.0.2.10:554/stream1")],
+            detector="cpu",
+            cpu_threads=4,
+            hwaccel="none",
+        )
+        self.assertNotIn("hwaccel_args:", cfg_none)
+
+        cfg_h264 = cfg_mod.render_config_yml(
+            [],
+            rtsp_cameras=[("front", "rtsp://192.0.2.10:554/stream1")],
+            detector="cpu",
+            cpu_threads=4,
+            hwaccel="v4l2m2m-h264",
+        )
+        self.assertIn("ffmpeg:\n  hwaccel_args:\n    - -c:v\n    - h264_v4l2m2m\n", cfg_h264)
+
+        cfg_hevc = cfg_mod.render_config_yml(
+            [],
+            rtsp_cameras=[("front", "rtsp://192.0.2.10:554/stream1")],
+            detector="cpu",
+            cpu_threads=4,
+            hwaccel="v4l2m2m-hevc",
+        )
+        self.assertIn("ffmpeg:\n  hwaccel_args:\n    - -c:v\n    - hevc_v4l2m2m\n", cfg_hevc)
+
+        with self.assertRaises(ValueError):
+            cfg_mod.render_config_yml([], detector="cpu", hwaccel="bogus")
+
+    def test_setup_sh_and_udev_wire_qcom_venus_decoder(self) -> None:
+        setup_text = (REPO_ROOT / "examples" / "frigate" / "setup.sh").read_text(encoding="utf-8")
+        udev_text = (
+            REPO_ROOT / "rootfs" / "overlay" / "etc" / "udev" / "rules.d" / "90-headless-hw-access.rules"
+        ).read_text(encoding="utf-8")
+        self.assertIn("qcom-venus-decoder", udev_text)
+        self.assertIn('SYMLINK+="qcom-venus-decoder"', udev_text)
+        self.assertIn("--hwaccel", setup_text)
+        self.assertIn("docker-compose.hwaccel.yml", setup_text)
+        self.assertIn("/dev/qcom-venus-decoder", setup_text)
+
+        # Verify config_has_v4l2m2m_hwaccel() detects active V4L2 M2M args and ignores comments
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            cfg_active = base / "active.yml"
+            cfg_active.write_text("ffmpeg:\n  hwaccel_args:\n    - -c:v\n    - h264_v4l2m2m\n", encoding="utf-8")
+            self.assertTrue(cfg_mod.config_has_v4l2m2m_hwaccel(cfg_active))
+            r_act = subprocess.run([sys.executable, str(CFG_PATH), "has-v4l2m2m-hwaccel", str(cfg_active)], capture_output=True, text=True)
+            self.assertEqual(r_act.returncode, 0)
+
+            cfg_commented = base / "commented.yml"
+            cfg_commented.write_text("# ffmpeg:\n#   hwaccel_args: [-c:v, h264_v4l2m2m]\nversion: 0.16-0\n", encoding="utf-8")
+            self.assertFalse(cfg_mod.config_has_v4l2m2m_hwaccel(cfg_commented))
+            r_cmt = subprocess.run([sys.executable, str(CFG_PATH), "has-v4l2m2m-hwaccel", str(cfg_commented)], capture_output=True, text=True)
+            self.assertEqual(r_cmt.returncode, 1)
+
+            # Built-in Frigate V4L2 M2M presets (top-level & per-camera/per-input) MUST also be detected
+            cfg_preset = base / "preset.yml"
+            cfg_preset.write_text("ffmpeg:\n  hwaccel_args: preset-rpi-64-h264\n", encoding="utf-8")
+            self.assertTrue(cfg_mod.config_has_v4l2m2m_hwaccel(cfg_preset))
+
+            cfg_cam_preset = base / "cam-preset.yml"
+            cfg_cam_preset.write_text(
+                "cameras:\n  front:\n    ffmpeg:\n      inputs:\n        - path: rtsp://192.0.2.10/s\n          hwaccel_args: preset-rpi-64-h265\n",
+                encoding="utf-8",
+            )
+            self.assertTrue(cfg_mod.config_has_v4l2m2m_hwaccel(cfg_cam_preset))
+
+            cfg_non_v4l2 = base / "vaapi.yml"
+            cfg_non_v4l2.write_text("ffmpeg:\n  hwaccel_args: preset-vaapi\ncameras:\n  h264_v4l2m2m_cam:\n    enabled: true\n", encoding="utf-8")
+            self.assertFalse(cfg_mod.config_has_v4l2m2m_hwaccel(cfg_non_v4l2))
+
+            # Pure-stdlib fallback (PyYAML unavailable) must also detect flow mappings, quoted keys, and folded scalars
+            cfg_flow = base / "flow.yml"
+            cfg_flow.write_text(
+                "cameras:\n  front:\n    ffmpeg:\n      inputs:\n        - {path: rtsp://192.0.2.10/s, hwaccel_args: preset-rpi-64-h264}\n",
+                encoding="utf-8",
+            )
+            cfg_quoted = base / "quoted.yml"
+            cfg_quoted.write_text('ffmpeg:\n  "hwaccel_args": preset-rpi-64-h265\n', encoding="utf-8")
+            cfg_folded_bare = base / "folded-bare.yml"
+            cfg_folded_bare.write_text("ffmpeg:\n  hwaccel_args: >\n    -c:v\n    h264_v4l2m2m\n", encoding="utf-8")
+            cfg_folded = base / "folded.yml"
+            cfg_folded.write_text("ffmpeg:\n  hwaccel_args: |2-\n    -c:v\n    h264_v4l2m2m\n", encoding="utf-8")
+            cfg_flow_sibling = base / "flow-sibling.yml"
+            cfg_flow_sibling.write_text(
+                "ffmpeg: {hwaccel_args: preset-vaapi, output_args: '-c:v h264_v4l2m2m'}\n",
+                encoding="utf-8",
+            )
+            cfg_multiline_flow_sibling = base / "multiline-flow-sibling.yml"
+            cfg_multiline_flow_sibling.write_text(
+                "ffmpeg: {hwaccel_args: [\n  -hwaccel,\n  vaapi], output_args: '-c:v h264_v4l2m2m'}\n",
+                encoding="utf-8",
+            )
+            with mock.patch.dict(sys.modules, {"yaml": None}):
+                self.assertTrue(cfg_mod.config_has_v4l2m2m_hwaccel(cfg_flow))
+                self.assertTrue(cfg_mod.config_has_v4l2m2m_hwaccel(cfg_quoted))
+                self.assertTrue(cfg_mod.config_has_v4l2m2m_hwaccel(cfg_folded_bare))
+                self.assertTrue(cfg_mod.config_has_v4l2m2m_hwaccel(cfg_folded))
+                self.assertFalse(cfg_mod.config_has_v4l2m2m_hwaccel(cfg_flow_sibling))
+                self.assertFalse(cfg_mod.config_has_v4l2m2m_hwaccel(cfg_multiline_flow_sibling))
+                self.assertFalse(cfg_mod.config_has_v4l2m2m_hwaccel(cfg_non_v4l2))
+
+            # Verify setup.sh's hwaccel + legacy override migration logic:
+            # 1. Fails closed without deleting docker-compose.hwaccel.yml or operator override when retained config needs Venus (including preset-rpi-64-h264)
+            # 2. Unmodified 5-line legacy override is migrated & removed
+            # 3. Customized legacy override (keeping line-1 comment) is preserved AND appended to COMPOSE_ARGS
+            if os.name == "posix":
+                helper_start = setup_text.index("is_unmodified_legacy_hwaccel_override() {\n")
+                helper_end = setup_text.index('\nif [[ "${DO_TEARDOWN}" == "1" ]]; then', helper_start)
+                helper_bash = setup_text[helper_start:helper_end]
+
+                block_start = setup_text.index('RETAINED_CONFIG_USES_V4L2M2M="0"\n')
+                block_end = setup_text.index('\nif [[ "${FORCE_CONFIG}" == "1"', block_start)
+                hwaccel_bash = setup_text[block_start:block_end]
+
+                state_dir = base / "state"
+                (state_dir / "config").mkdir(parents=True)
+                cfg_file = state_dir / "config" / "config.yml"
+                cfg_file.write_text("ffmpeg:\n  hwaccel_args: preset-rpi-64-h264\n", encoding="utf-8")
+                hw_file = state_dir / "docker-compose.hwaccel.yml"
+                hw_file.write_text("# Auto-generated\nservices:\n  frigate:\n    devices:\n      - /dev/qcom-venus-decoder:/dev/video10\n", encoding="utf-8")
+                user_ovr = state_dir / "docker-compose.override.yml"
+                user_ovr.write_text("# Operator custom override\nservices:\n  frigate:\n    mem_limit: 2g\n", encoding="utf-8")
+
+                harness = (
+                    "set -euo pipefail\n"
+                    f"SCRIPT_DIR={REPO_ROOT / 'examples' / 'frigate'}\n"
+                    f"STATE_DIR={state_dir}\n"
+                    f"CONFIG_PATH={cfg_file}\n"
+                    f"HWACCEL_COMPOSE={hw_file}\n"
+                    f"LEGACY_HWACCEL_OVERRIDE={user_ovr}\n"
+                    + helper_bash
+                    + "\nFORCE_CONFIG=0\n"
+                    "HWACCEL=none\n"
+                    "HWACCEL_MODE=auto\n"
+                    "COMPOSE_ARGS=(-f dummy.yml)\n"
+                    + hwaccel_bash
+                )
+                rb = subprocess.run(["bash", "-c", harness], capture_output=True, text=True)
+                self.assertEqual(rb.returncode, 2, rb.stderr)
+                self.assertIn("Qualcomm Venus decoder is currently unavailable", rb.stderr)
+                self.assertTrue(hw_file.is_file(), "docker-compose.hwaccel.yml must be preserved on Venus outage")
+                self.assertEqual(user_ovr.read_text(encoding="utf-8"), "# Operator custom override\nservices:\n  frigate:\n    mem_limit: 2g\n")
+
+                # 2. Unmodified legacy override is removed when migrating to docker-compose.hwaccel.yml
+                legacy_unmod = (
+                    "# Auto-generated by examples/frigate/setup.sh for hardware V4L2 M2M video decode (v4l2m2m-h264).\n"
+                    "services:\n"
+                    "  frigate:\n"
+                    "    devices:\n"
+                    "      - /dev/qcom-venus-decoder:/dev/video10\n"
+                )
+                user_ovr.write_text(legacy_unmod, encoding="utf-8")
+                harness_mig = (
+                    "set -euo pipefail\n"
+                    f"SCRIPT_DIR={REPO_ROOT / 'examples' / 'frigate'}\n"
+                    f"STATE_DIR={state_dir}\n"
+                    f"CONFIG_PATH={cfg_file}\n"
+                    f"HWACCEL_COMPOSE={hw_file}\n"
+                    f"LEGACY_HWACCEL_OVERRIDE={user_ovr}\n"
+                    + helper_bash
+                    + "\nFORCE_CONFIG=0\n"
+                    "HWACCEL=v4l2m2m-h264\n"
+                    "HWACCEL_MODE=auto\n"
+                    "V4L2_DECODER_DEV=/dev/qcom-venus-decoder\n"
+                    "COMPOSE_ARGS=(-f dummy.yml)\n"
+                    + hwaccel_bash
+                    + '\nprintf "%s\\n" "${COMPOSE_ARGS[@]}"\n'
+                )
+                rmig = subprocess.run(["bash", "-c", harness_mig], capture_output=True, text=True)
+                self.assertEqual(rmig.returncode, 0, rmig.stderr)
+                self.assertFalse(user_ovr.exists(), "Unmodified legacy override should be removed after migration")
+                self.assertIn(str(hw_file), rmig.stdout)
+                self.assertNotIn(str(user_ovr), rmig.stdout)
+
+                # 3. Edited legacy override (extra line OR custom device /dev/video42) is preserved AND included in COMPOSE_ARGS last
+                legacy_edited = legacy_unmod + "    mem_limit: 2g\n"
+                user_ovr.write_text(legacy_edited, encoding="utf-8")
+                red = subprocess.run(["bash", "-c", harness_mig], capture_output=True, text=True)
+                self.assertEqual(red.returncode, 0, red.stderr)
+                self.assertEqual(user_ovr.read_text(encoding="utf-8"), legacy_edited)
+                args_out = red.stdout.splitlines()
+                self.assertEqual(args_out[-2:], ["-f", str(user_ovr)])
+                self.assertIn(str(hw_file), args_out)
+
+                legacy_custom_dev = legacy_unmod.replace("/dev/qcom-venus-decoder", "/dev/video42")
+                user_ovr.write_text(legacy_custom_dev, encoding="utf-8")
+                rcust = subprocess.run(["bash", "-c", harness_mig], capture_output=True, text=True)
+                self.assertEqual(rcust.returncode, 0, rcust.stderr)
+                self.assertEqual(user_ovr.read_text(encoding="utf-8"), legacy_custom_dev)
+                self.assertEqual(rcust.stdout.splitlines()[-2:], ["-f", str(user_ovr)])
 
 
 if __name__ == "__main__":

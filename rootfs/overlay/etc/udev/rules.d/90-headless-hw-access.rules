@@ -10,6 +10,7 @@
 #   video_codec (Google BigOcean AV1), and jpu_codec (Chips&Media JPU).
 
 KERNEL=="kvm", SUBSYSTEM=="misc", GROUP="kvm", MODE="0660"
+SUBSYSTEM=="dma_heap", KERNEL=="system", GROUP="video", MODE="0660"
 SUBSYSTEM=="video4linux", DRIVERS=="s5p-mfc", ATTR{name}=="*-secure*", OWNER="root", GROUP="root", MODE="0600"
 SUBSYSTEM=="misc", KERNEL=="fastrpc-*", KERNEL!="fastrpc-*-secure", GROUP="render", MODE="0660"
 SUBSYSTEM=="misc", KERNEL=="fastrpc-*-secure", OWNER="root", GROUP="root", MODE="0600"
@@ -20,3 +21,7 @@ SUBSYSTEM=="gxp", GROUP="video", MODE="0660"
 SUBSYSTEM=="vpu_codec", GROUP="video", MODE="0660"
 SUBSYSTEM=="video_codec", GROUP="video", MODE="0660"
 SUBSYSTEM=="jpu_codec", GROUP="video", MODE="0660"
+
+# Qualcomm Venus hardware video decoder/encoder stable symlinks (videoN order varies across boots)
+SUBSYSTEM=="video4linux", ATTR{name}=="qcom-venus-decoder", GROUP="video", MODE="0660", SYMLINK+="qcom-venus-decoder"
+SUBSYSTEM=="video4linux", ATTR{name}=="qcom-venus-encoder", GROUP="video", MODE="0660", SYMLINK+="qcom-venus-encoder"

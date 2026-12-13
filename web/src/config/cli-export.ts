@@ -84,7 +84,7 @@ export function getNodeYamlUnsupportedSettings(
     const dev = options?.device;
     if (dev && !supportsFrigatePreset(dev)) {
       gaps.push(
-        `Frigate NVR preset requires a supported Pixel Tensor device (GS101 / Tensor G5) and is unavailable on ${dev.soc} devices (omitted from node.yaml)`
+        `Frigate NVR preset requires a supported Pixel Tensor device (GS101 / Tensor G5) or Pixel 4 (sm8150) and is unavailable on ${dev.soc} devices (omitted from node.yaml)`
       );
     } else if (dev && cfg.frigate.cameraMode === "internal" && !supportsFrigateInternalCamera(dev)) {
       gaps.push(

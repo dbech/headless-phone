@@ -12,9 +12,9 @@ Every official release artifact is built reproducibly from source using three sc
 - Linux x86_64 or arm64 host (Ubuntu 24.04 / Debian 13 recommended)
 - For cross-building arm64 on x86_64: `gcc-aarch64-linux-gnu`, `qemu-user-static` (`binfmt_misc` registered for `aarch64`)
 - Packages: `git`, `python3`, `python3-yaml`, `zstd`, `lz4`, `cpio`, `mmdebstrap`, `e2fsprogs`, `android-sdk-libsparse-utils`, `libssl-dev`, `curl` (plus `repo` for `grapheneos-6.18` / Pixel 10 `rango` builds)
-- Additional packages for `KERNEL_BACKEND="mainline"` (e.g. `pdx223`): `bc`, `bison`, `flex`, and `device-tree-compiler` (`dtc`, `fdtget`, `fdtoverlay`) for compiling `DTBO_DTS_FILES`, validating `REQUIRED_DTB_SYMBOLS`, and verifying DTBO merges at build time
+- Additional packages for `KERNEL_BACKEND="mainline"` (e.g. `flame`, `pdx223`): `bc`, `bison`, `flex`, and `device-tree-compiler` (`dtc`, `fdtget`, `fdtoverlay`) for compiling `DTBO_DTS_FILES`, validating `REQUIRED_DTB_SYMBOLS`, and verifying DTBO merges at build time
 - **Static arm64 BusyBox** at `/opt/headless-phone/arm64/busybox` (or set `BUSYBOX_ARM64=/path/to/busybox`): on an arm64 host, install `busybox-static`; on x86_64, download `busybox-static:arm64` from Ubuntu Ports / Debian arm64 and extract `/usr/bin/busybox` (see the exact GPG-verified download step in [`.github/workflows/ci.yml`](https://github.com/dbech/headless-phone/blob/master/.github/workflows/ci.yml)).
-- **`mkbootimg` and `unpack_bootimg`:** Automatically staged into `out/<device>/kernel/mkbootimg/` by `kernel/build.sh` on `grapheneos-6.1` (`raven`/`oriole`) builds. On `grapheneos-6.18` (`rango`), `mainline` (`pdx223`), or standalone `initramfs/build.sh` runs, **do not rely on Ubuntu 24.04's apt `mkbootimg` package** (it omits the `gki` helper module and crashes with `ModuleNotFoundError: No module named 'gki'`); instead clone AOSP `platform/system/tools/mkbootimg` at the pinned revision in [`.github/workflows/ci.yml`](https://github.com/dbech/headless-phone/blob/master/.github/workflows/ci.yml) and pass `MKBOOTIMG=/path/to/mkbootimg.py` and `UNPACK_BOOTIMG=/path/to/unpack_bootimg.py`. *(No AOSP `avbtool` is needed: `tools/avb_footer.py` is pure Python with zero external dependencies.)*
+- **`mkbootimg` and `unpack_bootimg`:** Automatically staged into `out/<device>/kernel/mkbootimg/` by `kernel/build.sh` on `grapheneos-6.1` (`raven`/`oriole`) builds. On `grapheneos-6.18` (`rango`), `mainline` (`flame`, `pdx223`), or standalone `initramfs/build.sh` runs, **do not rely on Ubuntu 24.04's apt `mkbootimg` package** (it omits the `gki` helper module and crashes with `ModuleNotFoundError: No module named 'gki'`); instead clone AOSP `platform/system/tools/mkbootimg` at the pinned revision in [`.github/workflows/ci.yml`](https://github.com/dbech/headless-phone/blob/master/.github/workflows/ci.yml) and pass `MKBOOTIMG=/path/to/mkbootimg.py` and `UNPACK_BOOTIMG=/path/to/unpack_bootimg.py`. *(No AOSP `avbtool` is needed: `tools/avb_footer.py` is pure Python with zero external dependencies.)*
 - Rootless builds supported via `mmdebstrap --mode=unshare` (requires unprivileged user namespaces + `/etc/subuid`), or `BOOTSTRAP_MODE=root` under `sudo`
 
 ## Full 3-Stage Local Build
@@ -93,7 +93,7 @@ Every official release artifact is built reproducibly from source using three sc
   </TabItem>
 </Tabs>
 
-*(Substitute `oriole` for Pixel 6, `rango` for Pixel 10 Pro Fold, or any custom profile under `devices/<codename>/`.)*
+*(Substitute `oriole` for Pixel 6, `rango` for Pixel 10 Pro Fold, `flame` for Pixel 4 Header v2 mainline, or any custom profile under `devices/<codename>/`.)*
 
 ## Build Environment Variables
 

@@ -231,6 +231,7 @@ fi
   printf 'VENDOR_MODULES=%s\n' "${VENDOR_MODULES:-}"
   printf 'QCOM_FIRMWARE_SUBDIR=%s\n' "${QCOM_FIRMWARE_SUBDIR:-}"
   printf 'QCOM_AUDIOREACH_TPLG=%s\n' "${QCOM_AUDIOREACH_TPLG:-}"
+  printf 'VENDOR_ALLOW_SLOT_FALLBACK=%s\n' "${VENDOR_ALLOW_SLOT_FALLBACK:-}"
 } > "${CONF_STAGE}/vendor.conf"
 chmod 0644 "${CONF_STAGE}/device" "${CONF_STAGE}/device.conf" "${CONF_STAGE}/bootctrl.conf" "${CONF_STAGE}/vendor.conf"
 

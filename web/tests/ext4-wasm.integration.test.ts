@@ -126,9 +126,10 @@ describe("WASM zstd-stream.wasm & ext4-seed.wasm real-world integration", () => 
       const rawBytes = fs.readFileSync(imgPath);
       const store = ingestRawExt4Chunks(rawBytes.byteLength, new MemoryBackingStore(), [rawBytes]);
 
-      // 1. Capability probe on v0.1.0-like image (no TPU/MFC/camera helpers)
+      // 1. Capability probe on v0.1.0-like image (no TPU/MFC/camera/Docker helpers)
       const capsBefore = ext4.probeCapabilities(store);
       expect(capsBefore.hasTpu).toBe(false);
+      expect(capsBefore.supportsFrigateContainerOnly).toBe(false);
       expect(capsBefore.supportsFrigateExternalOnly).toBe(false);
       expect(capsBefore.supportsFrigateInternalCamera).toBe(false);
 
@@ -221,12 +222,36 @@ describe("WASM zstd-stream.wasm & ext4-seed.wasm real-world integration", () => 
       expect(() => ext4.injectNoCloudSeed(dirtyStore, seed2)).toThrow();
       dirtyStore.close();
 
-      // 5. Capability probe on full Frigate-capable rootfs (current descriptive CLI names)
+      // 5. Capability probe on container-only Docker rootfs (sufficient for Pixel 4 external-RTSP Frigate without TPU/MFC)
+      fs.writeFileSync(path.join(treeDir, "usr", "bin", "docker"), "bin");
+      fs.writeFileSync(path.join(treeDir, "usr", "libexec", "docker", "cli-plugins", "docker-compose"), "bin");
+      const dockerOnlyImg = path.join(tmpDir, "rootfs-docker-only.ext4");
+      fs.writeFileSync(dockerOnlyImg, "");
+      fs.truncateSync(dockerOnlyImg, 16 * 1024 * 1024);
+      const mkfsDockerOnly = runLinuxTool("mkfs.ext4", [
+        "-q",
+        "-F",
+        "-b",
+        "4096",
+        "-d",
+        toToolPath(treeDir),
+        toToolPath(dockerOnlyImg),
+      ]);
+      expect(mkfsDockerOnly.status).toBe(0);
+      const dockerOnlyBytes = fs.readFileSync(dockerOnlyImg);
+      const dockerOnlyStore = ingestRawExt4Chunks(dockerOnlyBytes.byteLength, new MemoryBackingStore(), [dockerOnlyBytes]);
+      const capsDockerOnly = ext4.probeCapabilities(dockerOnlyStore);
+      expect(capsDockerOnly.hasDocker).toBe(true);
+      expect(capsDockerOnly.hasDockerCompose).toBe(true);
+      expect(capsDockerOnly.supportsFrigateContainerOnly).toBe(true);
+      expect(capsDockerOnly.supportsFrigateExternalOnly).toBe(false);
+      expect(capsDockerOnly.supportsFrigateInternalCamera).toBe(false);
+      dockerOnlyStore.close();
+
+      // 5a. Capability probe on full Frigate-capable rootfs (current descriptive CLI names)
       fs.writeFileSync(path.join(treeDir, "usr", "local", "bin", "tpu-ctl"), "#!/usr/bin/env python3\n");
       fs.writeFileSync(path.join(treeDir, "usr", "local", "bin", "mfc-encode"), "#!/usr/bin/env python3\n");
       fs.writeFileSync(path.join(treeDir, "usr", "local", "bin", "camera-ctl"), "#!/usr/bin/env python3\n");
-      fs.writeFileSync(path.join(treeDir, "usr", "bin", "docker"), "bin");
-      fs.writeFileSync(path.join(treeDir, "usr", "libexec", "docker", "cli-plugins", "docker-compose"), "bin");
 
       const fullImg = path.join(tmpDir, "rootfs-full.ext4");
       fs.writeFileSync(fullImg, "");
@@ -250,6 +275,7 @@ describe("WASM zstd-stream.wasm & ext4-seed.wasm real-world integration", () => 
       expect(capsAfter.hasDocker).toBe(true);
       expect(capsAfter.hasDockerCompose).toBe(true);
       expect(capsAfter.cliLayout).toBe("descriptive");
+      expect(capsAfter.supportsFrigateContainerOnly).toBe(true);
       expect(capsAfter.supportsFrigateExternalOnly).toBe(true);
       expect(capsAfter.supportsFrigateInternalCamera).toBe(true);
       expect(capsAfter.hasWave6VpuWorker).toBe(false);

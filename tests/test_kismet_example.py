@@ -1990,7 +1990,7 @@ class TestKismetSetupScript(unittest.TestCase):
             )
             self.assertIn("gps=tcp:host=127.0.0.1,port=10110,name=pixel-gnss", conf_alias)
 
-            # Missing IPA binding must not advertise QMI LOC GNSS as ready
+            # Missing IPA binding must not advertise QMI LOC GNSS as ready on SM8450
             (ipa_drv / "3f40000.ipa").rmdir()
             avail_no_ipa, backend_no_ipa = cfg_mod.detect_onboard_gnss(
                 gnss_tty=root / "no-ttyBCM",
@@ -2002,6 +2002,20 @@ class TestKismetSetupScript(unittest.TestCase):
             )
             self.assertFalse(avail_no_ipa)
             self.assertIsNone(backend_no_ipa)
+
+            # SM8150 (Pixel 4 flame) runs MPSS without AP IPA and exposes QMI LOC immediately
+            (rp3 / "device" / "of_node" / "compatible").write_bytes(b"qcom,sm8150-mpss-pas\x00")
+            (rp3 / "state").write_text("running\n", encoding="utf-8")
+            avail_sm8150, backend_sm8150 = cfg_mod.detect_onboard_gnss(
+                gnss_tty=root / "no-ttyBCM",
+                sysfs_root=sysfs,
+                root=root,
+                gnss_ctl_bin="/usr/local/bin/gnss-ctl",
+                rmtfs_bin="/usr/bin/rmtfs",
+                tqftpserv_bin="/usr/bin/tqftpserv",
+            )
+            self.assertTrue(avail_sm8150)
+            self.assertEqual(backend_sm8150, "qmi-loc")
 
     def test_wifi_scan_once_accepts_empty_scan_and_attaches_fresh_nmea_gps(self) -> None:
         with tempfile.TemporaryDirectory() as td:

@@ -1213,12 +1213,25 @@ def preflight_fastboot_device(
         else "vendor_kernel_boot" in target_by_base
     )
     req_dtb_syms = list(connected_profile["required_dtb_symbols"]) if connected_profile is not None else []
-    if "vendor_boot" in target_by_base and not has_vkb_all and (req_dtb_syms or "dtbo" in target_by_base):
+    dtb_holder: str | None = None
+    if has_vkb_all and "vendor_kernel_boot" in target_by_base:
+        dtb_holder = "vendor_kernel_boot"
+    elif not has_vkb_all and "vendor_boot" in target_by_base:
+        dtb_holder = "vendor_boot"
+    elif (
+        not has_vkb_all
+        and "vendor_boot" not in target_by_base
+        and "boot" in target_by_base
+        and connected_profile is not None
+        and connected_profile.get("boot_header_version") == 2
+    ):
+        dtb_holder = "boot"
+    if dtb_holder is not None and (req_dtb_syms or "dtbo" in target_by_base):
         try:
             verify_dtb_and_overlays(
-                target_by_base["vendor_boot"],
+                target_by_base[dtb_holder],
                 target_by_base.get("dtbo"),
-                vendor_boot_max_size=avb_orig_sizes.get("vendor_boot"),
+                vendor_boot_max_size=avb_orig_sizes.get(dtb_holder),
                 dtbo_max_size=avb_orig_sizes.get("dtbo"),
                 required_dtb_symbols=req_dtb_syms,
             )
@@ -1558,7 +1571,11 @@ def main(argv: list[str] | None = None) -> int:
         dtb_holder = (
             "vendor_kernel_boot"
             if has_vkb_plan
-            else ("vendor_boot" if "vendor_boot" in plan_by_part else None)
+            else (
+                "vendor_boot"
+                if "vendor_boot" in plan_by_part
+                else ("boot" if int(boot_meta.get("header_version") or 0) == 2 else None)
+            )
         )
         if dtb_holder is not None and (req_dtb_syms_plan or "dtbo" in plan_by_part):
             try:

@@ -4,6 +4,7 @@
  * capability-gated non-blocking Frigate NVR / Kismet RF Observer first-boot bootstraps.
  */
 
+import { isTensorFrigateSoc } from "../types/devices";
 import {
   buildKismetSetupArgs,
   DEFAULT_CHARGE_START,
@@ -48,10 +49,99 @@ function indentBlock(text: string, spaces: number): string {
     .join("\n");
 }
 
-function buildFrigateBootstrapScript(cfg: HeadlessConfig): string {
+function buildFrigateBootstrapScript(cfg: HeadlessConfig, deviceSoc?: string): string {
   const f = cfg.frigate;
   const ref = f.pinnedRef.trim();
   const expectedSha = f.pinnedArchiveSha256.trim().toLowerCase();
+  const isTensor = !deviceSoc || isTensorFrigateSoc(deviceSoc);
+
+  if (!isTensor) {
+    return [
+      "#!/usr/bin/env bash",
+      "# Non-blocking first-boot bootstrap for the optional Frigate NVR example (external RTSP).",
+      "# Pulls upstream MIT ghcr.io/blakeblackshear/frigate:stable on-device after SSH is up.",
+      "set -euo pipefail",
+      "",
+      'STAMP="/var/lib/headless-phone/frigate-bootstrap-done"',
+      'if [[ -f "${STAMP}" ]]; then exit 0; fi',
+      "",
+      "# Bounded wait for DNS + HTTPS reachability (max 120s) without blocking multi-user.target.",
+      "READY=0",
+      "for _ in $(seq 1 24); do",
+      '  if curl -fsSIL --connect-timeout 5 --max-time 10 "https://github.com" >/dev/null 2>&1; then',
+      "    READY=1",
+      "    break",
+      "  fi",
+      "  sleep 5",
+      "done",
+      'if [[ "${READY}" != "1" ]]; then',
+      '  echo "[frigate-bootstrap] network unreachable after 120s; will retry on next boot" >&2',
+      "  exit 1",
+      "fi",
+      "",
+      "# Verify Docker Compose exists before downloading anything.",
+      "if ! docker compose version >/dev/null 2>&1; then",
+      '  echo "[frigate-bootstrap] ERROR: docker compose plugin not available" >&2',
+      "  exit 1",
+      "fi",
+      "",
+      'TMP_DIR="$(mktemp -d /tmp/headless-frigate-src-XXXXXX)"',
+      'trap \'rm -rf "${TMP_DIR}"\' EXIT',
+      `ARCHIVE_URL="https://github.com/dbech/headless-phone/archive/${ref}.tar.gz"`,
+      `EXPECTED_SHA256="${expectedSha}"`,
+      "",
+      'curl -fsSL --retry 3 --connect-timeout 10 --max-time 120 "${ARCHIVE_URL}" -o "${TMP_DIR}/repo.tar.gz"',
+      'GOT_SHA256="$(sha256sum "${TMP_DIR}/repo.tar.gz" | awk \'{print $1}\')"',
+      'if [[ "${GOT_SHA256}" != "${EXPECTED_SHA256}" ]]; then',
+      '  echo "[frigate-bootstrap] ERROR: SHA-256 mismatch (got ${GOT_SHA256}, want ${EXPECTED_SHA256})" >&2',
+      "  exit 1",
+      "fi",
+      "",
+      'tar -xzf "${TMP_DIR}/repo.tar.gz" -C "${TMP_DIR}" --strip-components=1',
+      'if [[ ! -f "${TMP_DIR}/examples/frigate/setup.sh" ]]; then',
+      `  echo "[frigate-bootstrap] ERROR: pinned archive '${ref}' does not contain examples/frigate/setup.sh" >&2`,
+      "  exit 1",
+      "fi",
+      'if ! grep -q -- "--hwaccel" "${TMP_DIR}/examples/frigate/setup.sh"; then',
+      `  echo "[frigate-bootstrap] ERROR: pinned archive '${ref}' predates Qualcomm Venus 5.4 (--hwaccel auto) Frigate support" >&2`,
+      "  exit 1",
+      "fi",
+      "# Serialize package/systemd mutations across optional bootstrap jobs with a bounded lock wait.",
+      "exec 9>/run/headless-phone-bootstrap.lock",
+      "if ! flock -w 600 9; then",
+      '  echo "[frigate-bootstrap] ERROR: timed out waiting for bootstrap lock; will retry on next boot" >&2',
+      "  exit 1",
+      "fi",
+      'if [[ -f "${STAMP}" ]]; then',
+      "  flock -u 9",
+      "  exec 9>&-",
+      "  exit 0",
+      "fi",
+      "# setup.sh defaults to --hwaccel auto (enables Qualcomm Venus h264_v4l2m2m when present) and stays idempotent on retry.",
+      'bash "${TMP_DIR}/examples/frigate/setup.sh" --no-camera',
+      "flock -u 9",
+      "exec 9>&-",
+      "",
+      "# Health-check Frigate HTTP readiness.",
+      "FRIGATE_READY=0",
+      "for _ in $(seq 1 30); do",
+      '  if docker exec frigate curl -fsS --max-time 3 http://127.0.0.1:5000/api/version >/dev/null 2>&1; then',
+      "    FRIGATE_READY=1",
+      "    break",
+      "  fi",
+      "  sleep 2",
+      "done",
+      'if [[ "${FRIGATE_READY}" != "1" ]]; then',
+      '  echo "[frigate-bootstrap] ERROR: Frigate HTTP API did not become ready within 60s" >&2',
+      "  exit 1",
+      "fi",
+      "mkdir -p /var/lib/headless-phone",
+      'touch "${STAMP}"',
+      "systemctl disable frigate-bootstrap.timer 2>/dev/null || true",
+      'echo "[frigate-bootstrap] completed and verified"',
+    ].join("\n") + "\n";
+  }
+
   const cameraArgs =
     f.cameraMode === "external-only"
       ? "--no-camera"
@@ -618,7 +708,7 @@ export function buildNoCloudSeed(
       path: "/usr/local/sbin/frigate-bootstrap",
       permissions: "0755",
       owner: "root:root",
-      content: buildFrigateBootstrapScript(cfg),
+      content: buildFrigateBootstrapScript(cfg, options?.deviceSoc),
     });
     writeFiles.push({
       path: "/etc/systemd/system/frigate-bootstrap.service",

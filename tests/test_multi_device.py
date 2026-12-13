@@ -107,8 +107,10 @@ def build_synthetic_boot_v2(
     product_name: str = "flame",
     kernel_payload: bytes = b"\x1f\x8b\x08\x00FAKE_GZ_KERNEL",
     ramdisk_payload: bytes = b"\x1f\x8b\x08\x00FAKE_GZ_RAMDISK",
-    dtb_payload: bytes = b"\xd0\x0d\xfe\xedFAKE_DTB",
+    dtb_payload: bytes | None = None,
 ) -> bytes:
+    if dtb_payload is None:
+        dtb_payload = _make_valid_fdt()
     os_ver = (13 << 14) | (0 << 7) | 0
     patch = ((2023 - 2000) << 4) | 10
     os_val = (os_ver << 11) | patch
@@ -1640,43 +1642,43 @@ class FlashMultiLayoutTests(unittest.TestCase):
             # 2. Legacy bundle without manifest device codename MUST require --device (R2 P1-2)!
             b2 = pathlib.Path(td) / "v2_ab"
             b2.mkdir()
-            (b2 / "boot.img").write_bytes(build_synthetic_boot_v2())
+            (b2 / "boot.img").write_bytes(build_synthetic_boot_v2(product_name="legacy-v2"))
             with self.assertRaises(SystemExit) as cm_nodev:
-                run_live(["--boot-dir", str(b2), "--slot", "b"], make_getvar(product="flame", ab=True))
+                run_live(["--boot-dir", str(b2), "--slot", "b"], make_getvar(product="legacy-v2", ab=True))
             self.assertIn("--device", str(cm_nodev.exception))
 
             # 2b. --slot none on an A/B phone MUST fail BEFORE any write (P1-1)!
             with self.assertRaises(SystemExit) as cm_ab:
-                run_live(["--boot-dir", str(b2), "--device", "flame", "--slot", "none"], make_getvar(product="flame", ab=True))
+                run_live(["--boot-dir", str(b2), "--device", "legacy-v2", "--slot", "none"], make_getvar(product="legacy-v2", ab=True))
             self.assertIn("A/B", str(cm_ab.exception))
 
             # 2c. has-slot:boot=yes with unsuffixed partition-size:boot MUST STILL block --slot none (R3 P1-3)!
             has_slot_gv = (
-                "(bootloader) product: flame\n"
+                "(bootloader) product: legacy-v2\n"
                 "(bootloader) unlocked: yes\n"
                 "(bootloader) has-slot:boot: yes\n"
                 "(bootloader) partition-size:boot: 0x4000000\n"
             )
             with self.assertRaises(SystemExit) as cm_hs:
-                run_live(["--boot-dir", str(b2), "--device", "flame", "--slot", "none"], has_slot_gv)
+                run_live(["--boot-dir", str(b2), "--device", "legacy-v2", "--slot", "none"], has_slot_gv)
             self.assertIn("--slot none", str(cm_hs.exception))
 
             # 2d. When getvar all omits slot metadata entirely, targeted `getvar has-slot:boot` probe
             #     returning `yes` MUST block --slot none, while `no` allows it (R4 P1-2)!
             bare_gv = (
-                "(bootloader) product: flame\n"
+                "(bootloader) product: legacy-v2\n"
                 "(bootloader) unlocked: yes\n"
                 "(bootloader) partition-size:boot: 0x4000000\n"
             )
             with self.assertRaises(SystemExit) as cm_probe_yes:
                 run_live(
-                    ["--boot-dir", str(b2), "--device", "flame", "--slot", "none"],
+                    ["--boot-dir", str(b2), "--device", "legacy-v2", "--slot", "none"],
                     bare_gv,
                     extra_getvars={"has-slot:boot": "(bootloader) has-slot:boot: yes\n"},
                 )
             self.assertIn("has-slot:boot", str(cm_probe_yes.exception))
             ok_bare = run_live(
-                ["--boot-dir", str(b2), "--device", "flame", "--slot", "none"],
+                ["--boot-dir", str(b2), "--device", "legacy-v2", "--slot", "none"],
                 bare_gv,
                 extra_getvars={"has-slot:boot": "(bootloader) has-slot:boot: no\n"},
             )
@@ -1685,7 +1687,7 @@ class FlashMultiLayoutTests(unittest.TestCase):
             # 2e. R10 P2-2 + R11 P3-3: Empty `current-slot` with `slot-count: 0`, `has-slot:boot: no`,
             #     and zero-size `boot_a: 0` / `boot_b: 0` entries MUST allow `--slot none`!
             empty_cs_gv = (
-                "(bootloader) product: flame\n"
+                "(bootloader) product: legacy-v2\n"
                 "(bootloader) unlocked: yes\n"
                 "(bootloader) slot-count: 0\n"
                 "(bootloader) current-slot: \n"
@@ -1694,17 +1696,17 @@ class FlashMultiLayoutTests(unittest.TestCase):
                 "(bootloader) partition-size:boot_b: 0\n"
                 "(bootloader) partition-size:boot: 0x4000000\n"
             )
-            ok_empty_cs = run_live(["--boot-dir", str(b2), "--device", "flame", "--slot", "none"], empty_cs_gv)
+            ok_empty_cs = run_live(["--boot-dir", str(b2), "--device", "legacy-v2", "--slot", "none"], empty_cs_gv)
             self.assertEqual(len(ok_empty_cs), 1)
 
             # 2f. R11 P2-1: When `getvar all` omits slot metadata AND all targeted slot probes fail,
             #     `--slot none` MUST fail closed (positive unslotted evidence required); explicit
             #     targeted `slot-count: 0` allows it.
             with self.assertRaises(SystemExit) as cm_unconfirmed_none:
-                run_live(["--boot-dir", str(b2), "--device", "flame", "--slot", "none"], bare_gv)
+                run_live(["--boot-dir", str(b2), "--device", "legacy-v2", "--slot", "none"], bare_gv)
             self.assertIn("--slot none", str(cm_unconfirmed_none.exception))
             ok_sc0_none = run_live(
-                ["--boot-dir", str(b2), "--device", "flame", "--slot", "none"],
+                ["--boot-dir", str(b2), "--device", "legacy-v2", "--slot", "none"],
                 bare_gv,
                 extra_getvars={"slot-count": "(bootloader) slot-count: 0\n"},
             )
@@ -2463,6 +2465,89 @@ class PosixMultiDeviceTests(unittest.TestCase):
         ):
             self.assertEqual(hmb_mod.main([]), 1)
             wait_mock.assert_not_called()
+
+    def test_gpt_ab_pixel4_abl_backup_entry_lba_quirk(self) -> None:
+        assert hmb_mod is not None
+        # Pixel 4 ABL (c2f2-0.5-8906123) writes the backup GPT entry array at canonical
+        # last_disk_lba - arr_sectors while leaving backup_hdr.partition_entry_lba == 2.
+        for sector_size in (4096, 512):
+            with tempfile.TemporaryDirectory() as td:
+                img = pathlib.Path(td) / f"flame-ufs-{sector_size}.img"
+                disk, meta = build_synthetic_gpt_disk(
+                    sector_size=sector_size,
+                    num_entries=15,
+                    boot_a_flags=0x02 | (2 << 3) | (1 << 6),  # prio=2, active=0, tries=2, successful=1
+                    boot_b_flags=0x03 | (1 << 2) | (3 << 3),  # prio=3, active=1, tries=3, successful=0
+                )
+                # Rewrite backup header with partition_entry_lba=2 (leaving backup entries at canonical LBA).
+                bak_sec = bytearray(disk[meta["bak_hdr_off"] : meta["bak_hdr_off"] + sector_size])
+                struct.pack_into("<Q", bak_sec, 72, 2)
+                bak_sec[16:20] = b"\x00\x00\x00\x00"
+                struct.pack_into("<I", bak_sec, 16, zlib.crc32(bak_sec[:92]) & 0xFFFFFFFF)
+                disk[meta["bak_hdr_off"] : meta["bak_hdr_off"] + sector_size] = bak_sec
+                img.write_bytes(disk)
+
+                # 1. Inspect-only succeeds without modifying disk.
+                with img.open("r+b") as fp:
+                    self.assertEqual(
+                        hmb_mod.mark_gpt_ab_fd(fp.fileno(), slot=1, inspect_only=True, sector_size=sector_size, label="flame"),
+                        0,
+                    )
+                self.assertEqual(img.read_bytes(), bytes(disk))
+
+                # 2. Mutating mark-successful on slot b succeeds and updates BOTH primary and canonical backup arrays.
+                with img.open("r+b") as fp:
+                    self.assertEqual(
+                        hmb_mod.mark_gpt_ab_fd(fp.fileno(), slot=1, inspect_only=False, sector_size=sector_size, label="flame"),
+                        0,
+                    )
+                updated = img.read_bytes()
+                pri_arr = updated[meta["pri_arr_off"] : meta["pri_arr_off"] + meta["arr_size"]]
+                bak_arr = updated[meta["bak_arr_off"] : meta["bak_arr_off"] + meta["arr_size"]]
+                self.assertEqual(pri_arr, bak_arr)
+                self.assertTrue(pri_arr[128 + 54] & hmb_mod.GPT_AB_FLAG_SUCCESSFUL)
+                self.assertTrue(pri_arr[54] & hmb_mod.GPT_AB_FLAG_SUCCESSFUL)
+
+                # 3. Boundary A crash recovery on Pixel 4 quirk layout (canonical backup array updated, backup header stale).
+                crash_a = bytearray(disk)
+                crash_a[meta["bak_arr_off"] : meta["bak_arr_off"] + meta["arr_size"]] = pri_arr
+                img.write_bytes(crash_a)
+                with img.open("r+b") as fp:
+                    self.assertEqual(
+                        hmb_mod.mark_gpt_ab_fd(fp.fileno(), slot=1, inspect_only=True, sector_size=sector_size, label="flame"),
+                        1,
+                    )
+                    self.assertEqual(
+                        hmb_mod.mark_gpt_ab_fd(fp.fileno(), slot=1, inspect_only=False, sector_size=sector_size, label="flame"),
+                        0,
+                    )
+                self.assertEqual(img.read_bytes(), updated)
+
+                # 4. Fail-closed: if backup_hdr.partition_entry_lba == 2 but canonical backup array CRC mismatches, reject!
+                corrupt_bak = bytearray(disk)
+                corrupt_bak[meta["bak_arr_off"]] ^= 0xFF
+                img.write_bytes(corrupt_bak)
+                with img.open("r+b") as fp:
+                    self.assertEqual(
+                        hmb_mod.mark_gpt_ab_fd(fp.fileno(), slot=1, inspect_only=False, sector_size=sector_size, label="flame"),
+                        1,
+                    )
+                self.assertEqual(img.read_bytes(), bytes(corrupt_bak))
+
+                # 5. Fail-closed: backup_hdr.partition_entry_lba == 3 (not 2 and not canonical) MUST be rejected!
+                bogus_lba = bytearray(disk)
+                bsec = bytearray(bogus_lba[meta["bak_hdr_off"] : meta["bak_hdr_off"] + sector_size])
+                struct.pack_into("<Q", bsec, 72, 3)
+                bsec[16:20] = b"\x00\x00\x00\x00"
+                struct.pack_into("<I", bsec, 16, zlib.crc32(bsec[:92]) & 0xFFFFFFFF)
+                bogus_lba[meta["bak_hdr_off"] : meta["bak_hdr_off"] + sector_size] = bsec
+                img.write_bytes(bogus_lba)
+                with img.open("r+b") as fp:
+                    self.assertEqual(
+                        hmb_mod.mark_gpt_ab_fd(fp.fileno(), slot=1, inspect_only=False, sector_size=sector_size, label="flame"),
+                        1,
+                    )
+                self.assertEqual(img.read_bytes(), bytes(bogus_lba))
 
     def test_rootfs_device_conf_staging_handles_apostrophes_safely(self) -> None:
         # Verify rootfs/build.sh stages device.conf via files (never interpolating DEVICE_NAME into quotes) (P1-4).

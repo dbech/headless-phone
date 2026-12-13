@@ -1,6 +1,6 @@
 # Kismet RF Observer & WIDS on `headless-phone`
 
-Deploy upstream **[Kismet](https://www.kismetwireless.net/)** from the official Debian 13 (`trixie`) `arm64` APT repository as a **low-power wireless device/MAC observer and defensive WIDS (Wireless Intrusion Detection System)** — portable across **Sony Xperia 1 IV (`pdx223`)** and **Google Pixel 6 Pro (`raven`)**.
+Deploy upstream **[Kismet](https://www.kismetwireless.net/)** from the official Debian 13 (`trixie`) `arm64` APT repository as a **low-power wireless device/MAC observer and defensive WIDS (Wireless Intrusion Detection System)** — portable across **Sony Xperia 1 IV (`pdx223`)**, **Google Pixel 4 (`flame`)**, **Google Pixel 6 Pro (`raven`)**, and **Google Pixel 10 Pro Fold (`rango`)**.
 
 ---
 
@@ -22,17 +22,17 @@ Both modes configure **metadata & WIDS-only logging** (`/etc/kismet/kismet_site.
 
 ## Hardware Support Matrix (`pdx223` vs. Pixel)
 
-| Capture Source / Peripheral | Sony Xperia 1 IV (`pdx223`) | Pixel 6 Pro (`raven`) | Mode & Notes |
-| --- | --- | --- | --- |
-| **Local WPA2 Hotspot (`ap0`)** | **Supported** (`ath11k_pci` `AP` + `managed` VIF creation verified live, `#channels <= 2`) | Supported when PHY advertises `AP` + `managed` | `--portable` or `--ap-mode` (`hostapd` + isolated `dnsmasq` on `10.42.0.1/24`) |
-| **Internal Wi-Fi AP Scan (`wlan0`)** | **Supported** (`iw dev wlan0 scan` verified live → Kismet Scanning Mode) | Supported (`iw dev wlan0 scan` → Kismet Scanning Mode) | `--portable` or `--wifi-scan` (APs only, no monitor mode needed) |
-| **Onboard Bluetooth 5.2 / BLE (`hci0`)** | **Supported** (`qcom,wcn6855-bt`, `hci0` verified live) | **Supported** (`bt-init.service` auto-enabled) | `--portable` or `--enable-bluetooth` (active HCI discovery) |
-| **External USB-C OTG Wi-Fi (`wlx*`)** | **Drivers & firmware pre-installed** (`mt76*`, `ath9k_htc`, `rt2800usb`, `rtw88_*`) | Supported when USB Wi-Fi dongle is attached | Zero-transmit passive monitor mode (auto-detected; protects `wlan0`) |
-| **USB-C RTL-SDR (`rtl433` / `rtladsb`)** | **Supported** (USB-C OTG host mode) | **Supported** (USB-C OTG host mode) | Zero-transmit passive (`--sdr-mode auto\|rtl433\|rtladsb`) |
-| **Onboard GNSS Geo-Tagging** | **Out of the box** (`gnss-ctl` QMI LOC → `kismet-gnss.service`) | **Out of the box** (`gnss-ctl` BCM47765 → `kismet-gnss.service`) | Serves NMEA 0183 on `127.0.0.1:10110` (`gps=tcp`) |
-| **RGB Notification LED** | **Verified live** (`/sys/class/leds/rgb:status`) | Auto-skipped (no RGB LED) | `flashlight rgb` via `kismet-companion.service` (`--no-led` to disable) |
-| **Physical Buttons** | **All 5 buttons** (Power, Vol+, Vol-, Camera Focus, Shutter) | **3 buttons** (Power, Vol+, Vol-) | `hw-buttons --json watch` (`--no-buttons` to disable) |
-| **Display Output** | Headless by default (OLED off, render-only DRM); Web UI + `kismet-tui` + auto `/dev/fb0`/KMS | Headless (OLED off); Web UI + `kismet-tui` + auto `/dev/fb0`/KMS | Keeps `headless-phone`'s low-power headless kernel untouched |
+| Capture Source / Peripheral | Sony Xperia 1 IV (`pdx223`) | Google Pixel 4 (`flame`) | Pixel 6 Pro (`raven`) | Mode & Notes |
+| --- | --- | --- | --- | --- |
+| **Local WPA2 Hotspot (`ap0`)** | **Supported** (`ath11k_pci` `AP` + `managed` VIF creation verified live, `#channels <= 2`) | Supported when PHY advertises `AP` + `managed` | Supported when PHY advertises `AP` + `managed` | `--portable` or `--ap-mode` (`hostapd` + isolated `dnsmasq` on `10.42.0.1/24`) |
+| **Internal Wi-Fi AP Scan (`wlan0`)** | **Supported** (`iw dev wlan0 scan` verified live → Kismet Scanning Mode) | **Verified live** (`ath10k_snoc` `iw dev wlan0 scan` → Kismet Scanning Mode) | Supported (`iw dev wlan0 scan` → Kismet Scanning Mode) | `--portable` or `--wifi-scan` (APs only, no monitor mode needed) |
+| **Onboard Bluetooth / BLE (`hci0`)** | **Supported** (`qcom,wcn6855-bt`, `hci0` verified live) | **Verified live** (WCN3998 `hci_uart`, `hci0`) | **Supported** (`bt-init.service` auto-enabled) | `--portable` or `--enable-bluetooth` (active HCI discovery) |
+| **External USB-C OTG Wi-Fi (`wlx*`)** | **Drivers & firmware pre-installed** (`mt76*`, `ath9k_htc`, `rt2800usb`, `rtw88_*`) | **Drivers & firmware pre-installed** (`mt76*`, `ath9k_htc`, `rt2800usb`, `rtw88_*`) | Supported when USB Wi-Fi dongle is attached | Zero-transmit passive monitor mode (auto-detected; protects `wlan0`) |
+| **USB-C RTL-SDR (`rtl433` / `rtladsb`)** | **Supported** (USB-C OTG host mode) | **Supported** (USB-C OTG host mode) | **Supported** (USB-C OTG host mode) | Zero-transmit passive (`--sdr-mode auto\|rtl433\|rtladsb`) |
+| **Onboard GNSS Geo-Tagging** | **Out of the box** (`gnss-ctl` QMI LOC → `kismet-gnss.service`) | **Verified live** (`gnss-ctl` SM8150 QMI LOC → `kismet-gnss.service`, no IPA required) | **Out of the box** (`gnss-ctl` BCM47765 → `kismet-gnss.service`) | Serves NMEA 0183 on `127.0.0.1:10110` (`gps=tcp`) |
+| **RGB Notification LED** | **Verified live** (`/sys/class/leds/rgb:status`) | Auto-skipped (no RGB LED) | Auto-skipped (no RGB LED) | `flashlight rgb` via `kismet-companion.service` (`--no-led` to disable) |
+| **Physical Buttons** | **All 5 buttons** (Power, Vol+, Vol-, Camera Focus, Shutter) | **3 buttons** (Power, Vol+, Vol-) | **3 buttons** (Power, Vol+, Vol-) | `hw-buttons --json watch` (`--no-buttons` to disable) |
+| **Display Output** | Headless by default (OLED off, render-only DRM); Web UI + `kismet-tui` + auto `/dev/fb0`/KMS | Headless (OLED off, render-only DRM); Web UI + `kismet-tui` | Headless (OLED off); Web UI + `kismet-tui` + auto `/dev/fb0`/KMS | Keeps `headless-phone`'s low-power headless kernel untouched |
 
 ---
 

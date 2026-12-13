@@ -8,7 +8,13 @@ import { withDerivedCustomize } from "./components/FirstBootSettings";
 import { Footer } from "./components/Footer";
 import { InstallStep, type FlashOutcomeSummary } from "./components/InstallStep";
 import { StepIndicator } from "./components/StepIndicator";
-import { createDefaultConfig, validateHeadlessConfig, type HeadlessConfig } from "./config/schema";
+import {
+  createDefaultConfig,
+  supportsFlameFrigateForRef,
+  supportsRangoFrigateForRef,
+  validateHeadlessConfig,
+  type HeadlessConfig,
+} from "./config/schema";
 import { WebUsbFastbootClient, type FastbootLogEntry } from "./fastboot/client";
 import type { SlotName } from "./fastboot/guardrails";
 import { getPreflightBlockingErrorsForSlot, type PreflightReport } from "./fastboot/preflight";
@@ -105,7 +111,12 @@ export function App() {
       ? (findSelectedRelease(releases, selectedDevice, imageSelection.selectedReleaseTag)?.tag ?? null)
       : null;
   const frigateBlockedTag =
-    selectedReleaseTag && isKnownFrigateIncompatibleTag(selectedReleaseTag) ? selectedReleaseTag : null;
+    selectedReleaseTag &&
+    (isKnownFrigateIncompatibleTag(selectedReleaseTag) ||
+      (selectedDevice.soc.toLowerCase() === "lga" && supportsRangoFrigateForRef(selectedReleaseTag) === false) ||
+      (selectedDevice.soc.toLowerCase() === "sm8150" && supportsFlameFrigateForRef(selectedReleaseTag) === false))
+      ? selectedReleaseTag
+      : null;
   const deviceSupportsFrigate = supportsFrigatePreset(selectedDevice);
   const deviceSupportsInternalCameras = supportsFrigateInternalCamera(selectedDevice);
   const frigateSupported = deviceSupportsFrigate && !frigateBlockedTag;

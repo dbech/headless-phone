@@ -266,6 +266,53 @@ class TestHwStatusPortable(unittest.TestCase):
             self.assertIn("gnss", rep["subsystems"])
             self.assertIn("Qualcomm MPSS QMI LOC", rep["subsystems"]["gnss"]["detail"])
 
+    def test_flame_sm8150_st54j_nfc_and_portable_subsystems(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td) / "flame"
+            (root / "etc" / "headless-phone").mkdir(parents=True)
+            (root / "etc" / "headless-phone" / "device.conf").write_text(
+                'DEVICE_CODENAME="flame"\n'
+                'DEVICE_NAME="Google Pixel 4"\n'
+                'DEVICE_SOC="sm8150"\n'
+                'KERNEL_BACKEND="mainline"\n',
+                encoding="utf-8",
+            )
+            (root / "proc" / "device-tree").mkdir(parents=True)
+            (root / "proc" / "device-tree" / "compatible").write_bytes(b"google,flame\x00qcom,sm8150\x00")
+            (root / "dev").mkdir(parents=True)
+            (root / "dev" / "i2c-1").write_text("")
+            (root / "dev" / "gpiochip3").write_text("")
+
+            i2c_real = root / "sys" / "devices" / "platform" / "soc@0" / "a84000.i2c" / "i2c-1"
+            i2c_real.mkdir(parents=True)
+            (root / "sys" / "bus" / "i2c" / "devices").mkdir(parents=True)
+            (root / "sys" / "bus" / "i2c" / "devices" / "i2c-1").symlink_to(i2c_real)
+            gpio_real = root / "sys" / "devices" / "platform" / "soc@0" / "3100000.pinctrl" / "gpiochip3"
+            gpio_real.mkdir(parents=True)
+            (root / "sys" / "bus" / "gpio" / "devices").mkdir(parents=True)
+            (root / "sys" / "bus" / "gpio" / "devices" / "gpiochip3").symlink_to(gpio_real)
+
+            rep = hw_status.collect_hardware_status(root)
+            self.assertEqual(rep["device"]["codename"], "flame")
+            self.assertIn("nfc", rep["subsystems"])
+            self.assertTrue(rep["subsystems"]["nfc"]["ready"])
+            self.assertIn("ST54J NCI 2.0", rep["subsystems"]["nfc"]["detail"])
+            self.assertIn("/dev/i2c-1@0x08", rep["subsystems"]["nfc"]["detail"])
+
+            # /dev/hwrng without an active driver (rng_current == "none") must report ready=False
+            (root / "dev" / "hwrng").write_text("")
+            rng_dir = root / "sys" / "class" / "misc" / "hw_random"
+            rng_dir.mkdir(parents=True)
+            (rng_dir / "rng_current").write_text("none\n", encoding="utf-8")
+            rep_no_rng = hw_status.collect_hardware_status(root)
+            self.assertFalse(rep_no_rng["subsystems"]["hwrng"]["ready"])
+            self.assertIn("no hardware RNG driver", rep_no_rng["subsystems"]["hwrng"]["detail"])
+
+            (rng_dir / "rng_current").write_text("qcom-rng\n", encoding="utf-8")
+            rep_rng = hw_status.collect_hardware_status(root)
+            self.assertTrue(rep_rng["subsystems"]["hwrng"]["ready"])
+            self.assertIn("qcom-rng", rep_rng["subsystems"]["hwrng"]["detail"])
+
 
 if __name__ == "__main__":
     unittest.main()

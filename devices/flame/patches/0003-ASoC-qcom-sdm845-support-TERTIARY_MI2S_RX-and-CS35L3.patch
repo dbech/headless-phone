@@ -1,0 +1,76 @@
+From 79d91e4ce850ed6e4e2987f9ad8ee998171f5118 Mon Sep 17 00:00:00 2001
+From: headless-phone <maintainers@headless-phone.local>
+Date: Fri, 11 Dec 2026 14:41:42 +0000
+Subject: [PATCH 3/6] ASoC: qcom: sdm845: support TERTIARY_MI2S_RX and CS35L36
+ codecs
+
+Add TERTIARY_MI2S_RX clock and format handling in the sdm845 machine
+driver, configuring CS35L36 codec sysclk and SND_SOC_DAIFMT_GATED across
+all codec DAIs on the link (needed for dual stereo speaker amps).
+---
+ sound/soc/qcom/sdm845.c | 31 +++++++++++++++++++++++++++++++
+ 1 file changed, 31 insertions(+)
+
+diff --git a/sound/soc/qcom/sdm845.c b/sound/soc/qcom/sdm845.c
+index a777b3b83..e6a88788b 100644
+--- a/sound/soc/qcom/sdm845.c
++++ b/sound/soc/qcom/sdm845.c
+@@ -38,6 +38,7 @@ struct sdm845_snd_data {
+ 	bool stream_prepared[AFE_PORT_MAX];
+ 	uint32_t pri_mi2s_clk_count;
+ 	uint32_t sec_mi2s_clk_count;
++	uint32_t ter_mi2s_clk_count;
+ 	uint32_t quat_mi2s_clk_count;
+ 	uint32_t quat_tdm_clk_count;
+ };
+@@ -210,6 +211,7 @@ static int sdm845_snd_hw_params(struct snd_pcm_substream *substream,
+ 	case SLIMBUS_0_RX...SLIMBUS_6_TX:
+ 		ret = sdm845_slim_snd_hw_params(substream, params);
+ 		break;
++	case TERTIARY_MI2S_RX:
+ 	case QUATERNARY_MI2S_RX:
+ 	case SECONDARY_MI2S_RX:
+ 		break;
+@@ -364,6 +366,27 @@ static int sdm845_snd_startup(struct snd_pcm_substream *substream)
+ 		snd_soc_dai_set_fmt(cpu_dai, fmt);
+ 		snd_soc_dai_set_fmt(codec_dai, codec_dai_fmt);
+ 		break;
++	case TERTIARY_MI2S_RX:
++		codec_dai_fmt |= SND_SOC_DAIFMT_NB_NF | SND_SOC_DAIFMT_I2S;
++		if (++(data->ter_mi2s_clk_count) == 1) {
++			snd_soc_dai_set_sysclk(cpu_dai,
++				Q6AFE_LPASS_CLK_ID_TER_MI2S_IBIT,
++				MI2S_BCLK_RATE, SNDRV_PCM_STREAM_PLAYBACK);
++		}
++		snd_soc_dai_set_fmt(cpu_dai, fmt);
++		for_each_rtd_codec_dais(rtd, j, codec_dai) {
++			unsigned int cf = codec_dai_fmt;
++
++			if (codec_dai->name && !strncmp(codec_dai->name, "cs35l36", 7)) {
++				cf |= SND_SOC_DAIFMT_GATED;
++				snd_soc_component_set_sysclk(codec_dai->component, 0, 0,
++							     MI2S_BCLK_RATE, SND_SOC_CLOCK_IN);
++				snd_soc_dai_set_sysclk(codec_dai, 0,
++						       MI2S_BCLK_RATE, SND_SOC_CLOCK_IN);
++			}
++			snd_soc_dai_set_fmt(codec_dai, cf);
++		}
++		break;
+ 	case QUATERNARY_MI2S_RX:
+ 		codec_dai_fmt |= SND_SOC_DAIFMT_NB_NF | SND_SOC_DAIFMT_I2S;
+ 		if (++(data->quat_mi2s_clk_count) == 1) {
+@@ -458,6 +481,14 @@ static void  sdm845_snd_shutdown(struct snd_pcm_substream *substream)
+ 		}
+ 		break;
+ 
++	case TERTIARY_MI2S_RX:
++		if (--(data->ter_mi2s_clk_count) == 0) {
++			snd_soc_dai_set_sysclk(cpu_dai,
++				Q6AFE_LPASS_CLK_ID_TER_MI2S_IBIT,
++				0, SNDRV_PCM_STREAM_PLAYBACK);
++		}
++		break;
++
+ 	case QUATERNARY_MI2S_RX:
+ 		if (--(data->quat_mi2s_clk_count) == 0) {
+ 			snd_soc_dai_set_sysclk(cpu_dai,

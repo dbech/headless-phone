@@ -598,6 +598,7 @@ inline std::string detect_soc_name(const std::filesystem::path& proc_root = "/pr
 		if (lc.find("google,laguna") != std::string::npos
 			or lc.find("google,lga") != std::string::npos
 			or lc.find("google,rango") != std::string::npos) return "Google Tensor G5";
+		if (lc.find("qcom,sm8150") != std::string::npos) return "Qualcomm Snapdragon 855";
 		if (lc.find("qcom,sm8450") != std::string::npos) return "Qualcomm Snapdragon 8 Gen 1";
 	}
 	if (auto model = detail::read_text_file(proc_root / "device-tree" / "model", 256)) {

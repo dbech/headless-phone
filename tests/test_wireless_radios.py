@@ -911,6 +911,132 @@ class TestHeadlessNfc(unittest.TestCase):
         self.assertEqual(tag_v["dsfid"], "0x01")
         self.assertEqual(tag_v["uid"], "E0:01:FF:EE:DD:CC:BB:AA")
 
+    def test_st54j_pixel4_i2c_detection_and_nci_protocol(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            (root / "proc" / "device-tree").mkdir(parents=True)
+            (root / "proc" / "device-tree" / "compatible").write_bytes(b"google,flame\x00qcom,sm8150\x00")
+
+            # Fake SM8150 i2c9 (a84000.i2c -> i2c-1) and TLMM pinctrl (3100000.pinctrl -> gpiochip3)
+            i2c_real = root / "sys" / "devices" / "platform" / "soc@0" / "a84000.i2c" / "i2c-1"
+            i2c_real.mkdir(parents=True)
+            (root / "sys" / "bus" / "i2c" / "devices").mkdir(parents=True)
+            (root / "sys" / "bus" / "i2c" / "devices" / "i2c-1").symlink_to(i2c_real)
+            gpio_real = root / "sys" / "devices" / "platform" / "soc@0" / "3100000.pinctrl" / "gpiochip3"
+            gpio_real.mkdir(parents=True)
+            (root / "sys" / "bus" / "gpio" / "devices").mkdir(parents=True)
+            (root / "sys" / "bus" / "gpio" / "devices" / "gpiochip3").symlink_to(gpio_real)
+            (root / "dev").mkdir(parents=True)
+            (root / "dev" / "i2c-1").write_text("", encoding="utf-8")
+            (root / "dev" / "gpiochip3").write_text("", encoding="utf-8")
+
+            cfg = nfc_mod.find_st54j_i2c_device(root=root)
+            self.assertIsNotNone(cfg)
+            assert cfg is not None
+            self.assertEqual(cfg["i2c_addr"], 0x08)
+            self.assertEqual(cfg["reset_gpio"], 21)
+            self.assertEqual(cfg["irq_gpio"], 47)
+            self.assertTrue(str(cfg["i2c_device"]).endswith("i2c-1"))
+            self.assertTrue(str(cfg["gpiochip"]).endswith("gpiochip3"))
+
+            # Auto-select picks st54j-i2c when neither /dev/st21nfc nor /sys/class/nfc exists
+            with unittest.mock.patch.object(nfc_mod.os.path, "exists", return_value=False):
+                backend, target = nfc_mod._select_backend(None, nfc_sysfs=root / "no-nfc", root=root)
+            self.assertEqual(backend, "st54j-i2c")
+            self.assertEqual(target["i2c_addr"], 0x08)
+
+            # Explicit spec parsing works cleanly
+            backend2, target2 = nfc_mod._select_backend("st54j:/dev/i2c-2:0x08:/dev/gpiochip4:21:47", root=root)
+            self.assertEqual(backend2, "st54j-i2c")
+            self.assertEqual(target2["i2c_device"], "/dev/i2c-2")
+            self.assertEqual(target2["gpiochip"], "/dev/gpiochip4")
+
+            # GPIO v2 line request struct size & offsets match Linux UAPI (592 bytes)
+            req = nfc_mod._pack_gpio_v2_line_request(21, nfc_mod.GPIO_V2_LINE_FLAG_OUTPUT, "nfc-ctl-rst")
+            self.assertEqual(len(req), 592)
+            self.assertEqual(struct.unpack_from("=I", req, 0)[0], 21)
+            self.assertEqual(struct.unpack_from("=Q", req, 288)[0], nfc_mod.GPIO_V2_LINE_FLAG_OUTPUT)
+            self.assertEqual(struct.unpack_from("=I", req, 560)[0], 1)
+
+            # Non-Pixel-4 board does NOT false-match st54j-i2c
+            (root / "proc" / "device-tree" / "compatible").write_bytes(b"sony,pdx223\x00qcom,sm8450\x00")
+            self.assertIsNone(nfc_mod.find_st54j_i2c_device(root=root))
+
+    def test_st54j_drain_honors_deadline_and_signal_cancellation(self) -> None:
+        import unittest.mock as mock
+
+        # 1. Endless unsolicited packets during post-reset drain must stop cleanly (bounded count/deadline)
+        client_bounded = nfc_mod.St54jI2cClient("/dev/i2c-1", gpiochip="/dev/gpiochip3")
+        read_calls = 0
+
+        def _endless_pkt(_timeout: float = 0.5) -> bytes:
+            nonlocal read_calls
+            read_calls += 1
+            return b"\x60\x00\x01\x00"
+
+        ioctl_calls: list[tuple[int, int, int]] = []
+
+        def _record_ioctl(fd: int, req: int, arg: int) -> int:
+            ioctl_calls.append((fd, req, arg))
+            return 0
+
+        with (
+            mock.patch.object(nfc_mod.os, "open", side_effect=[10, 13]),
+            mock.patch.object(nfc_mod.os, "close"),
+            mock.patch.object(nfc_mod.fcntl, "ioctl", side_effect=_record_ioctl),
+            mock.patch.object(nfc_mod.time, "sleep"),
+            mock.patch.object(client_bounded, "_request_gpio_line", side_effect=[11, 12]),
+            mock.patch.object(client_bounded, "_set_reset"),
+            mock.patch.object(client_bounded, "read_packet", side_effect=_endless_pkt),
+            mock.patch.object(client_bounded, "send_cmd"),
+        ):
+            with client_bounded:
+                self.assertEqual(read_calls, 16)
+        self.assertIn((13, nfc_mod.I2C_SLAVE, nfc_mod.PIXEL4_ST54J_I2C_ADDR), ioctl_calls)
+        self.assertIn((13, nfc_mod.I2C_TIMEOUT, 10), ioctl_calls)
+
+        # 1b. read_packet handles ETIMEDOUT from kernel I2C_TIMEOUT cleanly without crashing
+        client_tmo = nfc_mod.St54jI2cClient("/dev/i2c-1", gpiochip="/dev/gpiochip3")
+        client_tmo.i2c_fd = 30
+        with (
+            mock.patch.object(client_tmo, "_irq_high", return_value=True),
+            mock.patch.object(nfc_mod.os, "read", side_effect=OSError(nfc_mod.errno.ETIMEDOUT, "timed out")),
+            mock.patch.object(nfc_mod.time, "sleep"),
+        ):
+            self.assertEqual(client_tmo.read_packet(timeout=0.02), b"")
+
+        # 2. Signal cancellation mid-drain must raise InterruptedError and release I2C & GPIO fds
+        stopped = False
+        closed_fds: list[int] = []
+        client_sig = nfc_mod.St54jI2cClient(
+            "/dev/i2c-1",
+            gpiochip="/dev/gpiochip3",
+            stop_check=lambda: stopped,
+        )
+
+        def _pkt_then_sig(_timeout: float = 0.5) -> bytes:
+            nonlocal stopped
+            stopped = True
+            return b"\x60\x00\x01\x00"
+
+        with (
+            mock.patch.object(nfc_mod.os, "open", side_effect=[20, 23]),
+            mock.patch.object(nfc_mod.os, "close", side_effect=lambda fd: closed_fds.append(fd)),
+            mock.patch.object(nfc_mod.fcntl, "ioctl"),
+            mock.patch.object(nfc_mod.time, "sleep"),
+            mock.patch.object(client_sig, "_request_gpio_line", side_effect=[21, 22]),
+            mock.patch.object(client_sig, "_set_reset"),
+            mock.patch.object(client_sig, "read_packet", side_effect=_pkt_then_sig),
+        ):
+            with self.assertRaises(InterruptedError):
+                client_sig.__enter__()
+        self.assertIn(21, closed_fds)
+        self.assertIn(22, closed_fds)
+        self.assertIn(23, closed_fds)
+        self.assertEqual(client_sig.i2c_fd, -1)
+        self.assertEqual(client_sig.reset_fd, -1)
+        self.assertEqual(client_sig.irq_fd, -1)
+
 
 class TestHeadlessUwb(unittest.TestCase):
     def test_calibration_and_hex_u16_parsing(self) -> None:

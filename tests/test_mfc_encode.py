@@ -1909,6 +1909,30 @@ class TestMockedMfcEncodeLifecycle(unittest.TestCase):
             self.assertEqual(rc_info, 0)
             self.assertEqual(json.loads(info_out.getvalue())["backend"], "tensor-g5-custom")
 
+    def test_rejects_clamped_unsupported_capture_codec_fourcc(self) -> None:
+        drv = _FakeMfcDriver(driver_name=b"qcom-venus", card_name=b"qcom-venus-encoder")
+        orig_ioctl = drv.ioctl
+
+        def clamped_ioctl(fd: int, req: int, arg: object) -> int:
+            if req == mfc.VIDIOC_S_FMT and getattr(arg, "type", None) == mfc.V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE:
+                rc = orig_ioctl(fd, req, arg)
+                arg.fmt.pix_mp.pixelformat = mfc.CODEC_FOURCC["vp8"]  # type: ignore[attr-defined]
+                return rc
+            if req == mfc.VIDIOC_ENUM_FMT and getattr(arg, "type", None) == mfc.V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE:
+                if getattr(arg, "index", 0) == 0:
+                    arg.pixelformat = mfc.CODEC_FOURCC["vp8"]  # type: ignore[attr-defined]
+                    return 0
+                raise OSError(errno.EINVAL, "end of formats")
+            return orig_ioctl(fd, req, arg)
+
+        drv.ioctl = clamped_ioctl  # type: ignore[method-assign]
+        with self._run_with_driver(drv):
+            with self.assertRaises(RuntimeError) as ctx:
+                with mfc.ExynosMfcEncoder(64, 32, "h264"):
+                    pass
+        self.assertIn("does not support codec 'h264'", str(ctx.exception))
+        self.assertIn("VP80", str(ctx.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

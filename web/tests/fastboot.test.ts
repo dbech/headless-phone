@@ -47,14 +47,22 @@ function roundUp(value: number, align: number): number {
   return rem === 0 ? value : value + (align - rem);
 }
 
-function makeSyntheticBootImg(opts?: { headerVersion?: number; kernelSize?: number; ramdiskSize?: number }): Uint8Array {
+function makeSyntheticBootImg(opts?: {
+  headerVersion?: number;
+  kernelSize?: number;
+  ramdiskSize?: number;
+  dtbBytes?: Uint8Array;
+}): Uint8Array {
   const headerVersion = opts?.headerVersion ?? 4;
   const kernelSize = opts?.kernelSize ?? 1024;
   const ramdiskSize = opts?.ramdiskSize ?? 512;
+  const dtbBytes = headerVersion === 2 ? opts?.dtbBytes : undefined;
+  const dtbSize = dtbBytes?.byteLength ?? 0;
   const pageSize = 4096;
   const kPages = kernelSize > 0 ? Math.ceil(kernelSize / pageSize) : 0;
   const rPages = ramdiskSize > 0 ? Math.ceil(ramdiskSize / pageSize) : 0;
-  const total = pageSize * (1 + kPages + rPages);
+  const dPages = dtbSize > 0 ? Math.ceil(dtbSize / pageSize) : 0;
+  const total = pageSize * (1 + kPages + rPages + dPages);
   const buf = new Uint8Array(total);
   buf.set(new TextEncoder().encode("ANDROID!"), 0);
   const view = new DataView(buf.buffer);
@@ -71,11 +79,18 @@ function makeSyntheticBootImg(opts?: { headerVersion?: number; kernelSize?: numb
     if (headerVersion >= 1) {
       view.setUint32(1644, headerVersion === 1 ? 1648 : 1660, true);
     }
+    if (headerVersion === 2 && dtbSize > 0) {
+      view.setUint32(1648, dtbSize, true);
+      view.setBigUint64(1652, 0x01f00000n, true);
+    }
   }
   // Fill deterministic non-zero kernel & ramdisk bytes
   buf.fill(0x5a, pageSize, pageSize + kernelSize);
   if (ramdiskSize > 0) {
     buf.fill(0xa5, pageSize * (1 + kPages), pageSize * (1 + kPages) + ramdiskSize);
+  }
+  if (dtbBytes && dtbSize > 0) {
+    buf.set(dtbBytes, pageSize * (1 + kPages + rPages));
   }
   return buf;
 }
@@ -891,8 +906,18 @@ describe("Device catalog sync & multi-product matching (pdx223 / XQ-CT72)", () =
     expect(raven.avbHashFooter).toBe(false);
     expect(raven.supportsFrigate).toBe(true);
 
-    // Ordering keeps raven first, then verified devices (pdx223, rango), then experimental (oriole)
-    expect(DEVICE_CATALOG.devices.map((d) => d.codename)).toEqual(["raven", "pdx223", "rango", "oriole"]);
+    // Ordering keeps raven first, then verified devices (flame, pdx223, rango), then experimental (oriole)
+    expect(DEVICE_CATALOG.devices.map((d) => d.codename)).toEqual(["raven", "flame", "pdx223", "rango", "oriole"]);
+    const flame = getDeviceProfile("flame");
+    expect(flame).toBeDefined();
+    expect(flame!.bootHeaderVersion).toBe(2);
+    expect(flame!.hasVendorBoot).toBe(false);
+    expect(flame!.hasDtbo).toBe(true);
+    expect(flame!.avbHashFooter).toBe(true);
+    expect(flame!.requiredDtbSymbols).toEqual(["tlmm"]);
+    expect(flame!.supportsKismet).toBe(true);
+    expect(flame!.supportsFrigate).toBe(true);
+    expect(flame!.cameras).toEqual([]);
   });
 
   it("parses FASTBOOT_PRODUCTS with codename fallback, exact-case dedup, and strict token validation", () => {
@@ -1893,6 +1918,48 @@ describe("Pre-flash boot image, AVB v1.0 hash footer, live partition presence, a
         { slot: "a", livePartitionSizes: pdxSizes }
       )
     ).toThrow(/unresolved \/__fixups__ symbol 'missing_node'/i);
+
+    // Header v2 Pixel 4 (flame): validates base DTB /__symbols__/tlmm + DTBO mergeability from boot.img + AVB footers
+    const flame = getDeviceProfile("flame")!;
+    const flameSizes = { boot_b: partSize, dtbo_b: partSize };
+    const goodFlameBoot = appendAvbHashFooter(
+      makeSyntheticBootImg({ headerVersion: 2, dtbBytes: DTC_PDX223_BASE_FDT }),
+      "boot",
+      partSize
+    );
+    expect(() =>
+      assertValidBootImageSet(
+        flame,
+        { bootImg: goodFlameBoot, dtboImg: pdxDtbo },
+        { slot: "b", livePartitionSizes: flameSizes }
+      )
+    ).not.toThrow();
+
+    const noTlmmFlameBoot = appendAvbHashFooter(
+      makeSyntheticBootImg({ headerVersion: 2, dtbBytes: DTC_MINIMAL_FDT }),
+      "boot",
+      partSize
+    );
+    expect(() =>
+      assertValidBootImageSet(
+        flame,
+        { bootImg: noTlmmFlameBoot, dtboImg: pdxDtbo },
+        { slot: "b", livePartitionSizes: flameSizes }
+      )
+    ).toThrow(/missing required \/__symbols__\/tlmm/i);
+
+    const noDtbFlameBoot = appendAvbHashFooter(
+      makeSyntheticBootImg({ headerVersion: 2 }),
+      "boot",
+      partSize
+    );
+    expect(() =>
+      assertValidBootImageSet(
+        flame,
+        { bootImg: noDtbFlameBoot, dtboImg: pdxDtbo },
+        { slot: "b", livePartitionSizes: flameSizes }
+      )
+    ).toThrow(/dtb_size=0/i);
 
     const noPhandleVendor = appendAvbHashFooter(
       makeSyntheticVendorBootImg({ headerVersion: 4, dtbBytes: DTC_PDX223_TLMM_NO_PHANDLE_FDT }),
@@ -2896,5 +2963,110 @@ describe("5-partition Header v4 (rango) & dynamic partition support", () => {
         vendorKernelBootImg: makeSyntheticVendorBootImg({ headerVersion: 4, pageSize: 2048, dtbSize: 0 }),
       })
     ).toThrow(/vendor_kernel_boot.*dtb_size is 0/i);
+  });
+
+  it("validates verified Header v2 flame profile, gpt-ab allowlist, and AVB-footed boot+dtbo flash plan", () => {
+    const flame = getDeviceProfile("flame")!;
+    expect(flame.verificationStatus).toBe("verified");
+    expect(flame.bootHeaderVersion).toBe(2);
+    expect(flame.hasVendorBoot).toBe(false);
+    expect(flame.hasInitBoot).toBe(false);
+    expect(flame.hasVendorKernelBoot).toBe(false);
+    expect(flame.hasDtbo).toBe(true);
+    expect(flame.avbHashFooter).toBe(true);
+    expect(flame.bootctrlBackend).toBe("gpt-ab");
+    expect(flame.allowedBootloaders).toEqual(["c2f2-0.5-8906123"]);
+    expect(flame.requiredDtbSymbols).toEqual(["tlmm"]);
+    expect(flame.supportsChargeLimit).toBe(false);
+    expect(flame.supportsKismet).toBe(true);
+    expect(flame.supportsFrigate).toBe(true);
+    expect(flame.cameras).toEqual([]);
+
+    const pfVerified = evaluatePreflight({
+      device: flame,
+      usbSessionId: 10,
+      product: "flame",
+      isUserspace: false,
+      unlocked: true,
+      slotCount: 2,
+      currentSlot: "b",
+      slots: {
+        a: { slot: "a", successful: "yes", unbootable: "no", retryCount: "3" },
+        b: { slot: "b", successful: "yes", unbootable: "no", retryCount: "3" },
+      },
+      versionBootloader: "c2f2-0.5-8906123",
+      versionBaseband: "g8150-00126-220420-B-8477556",
+      maxDownloadSize: 268435456,
+      partitionSizes: {
+        vbmeta_b: 65536,
+        boot_b: 65536,
+        dtbo_b: 32768,
+        userdata: 110 * 1024 * 1024 * 1024,
+      },
+      serialno: "00000000FLAME1",
+    });
+    expect(pfVerified.blockingErrors).toEqual([]);
+    expect(pfVerified.bootloaderAllowlistStatus).toBe("matched");
+
+    const pfUntested = evaluatePreflight({
+      device: flame,
+      usbSessionId: 11,
+      product: "flame",
+      isUserspace: false,
+      unlocked: true,
+      slotCount: 2,
+      currentSlot: "b",
+      slots: {
+        a: { slot: "a", successful: "yes", unbootable: "no", retryCount: "3" },
+        b: { slot: "b", successful: "yes", unbootable: "no", retryCount: "3" },
+      },
+      versionBootloader: "c2f2-0.5-9999999",
+      versionBaseband: "",
+      maxDownloadSize: 268435456,
+      partitionSizes: {
+        vbmeta_b: 65536,
+        boot_b: 67108864,
+        dtbo_b: 8388608,
+      },
+      serialno: "00000000FLAME1",
+    });
+    expect(pfUntested.bootloaderAllowlistStatus).toBe("mismatched");
+
+    const flameBootSet = {
+      bootImg: appendAvbHashFooter(
+        makeSyntheticBootImg({ headerVersion: 2, kernelSize: 1024, ramdiskSize: 512, dtbBytes: DTC_PDX223_BASE_FDT }),
+        "boot",
+        65536
+      ),
+      dtboImg: appendAvbHashFooter(makeSyntheticDtboImg({ entryCount: 2 }), "dtbo", 32768),
+    };
+    const plan = buildValidatedSlotBoundFlashPlan({
+      device: flame,
+      preflight: pfVerified,
+      slot: "b",
+      bootImages: flameBootSet,
+      vbmetaStep: { label: "vbmeta_b (AVB disabled)", rawBytes: createEmptyDisabledVbmeta() },
+      rebootAfter: false,
+    });
+    expect(plan.steps.map((s) => s.partition)).toEqual(["vbmeta_b", "boot_b", "dtbo_b"]);
+
+    // Missing required FDT symbol (`tlmm`) in Header v2 boot.img DTB must fail closed
+    expect(() =>
+      buildValidatedSlotBoundFlashPlan({
+        device: flame,
+        preflight: pfVerified,
+        slot: "b",
+        bootImages: {
+          ...flameBootSet,
+          bootImg: appendAvbHashFooter(
+            makeSyntheticBootImg({ headerVersion: 2, kernelSize: 1024, ramdiskSize: 512, dtbBytes: DTC_MINIMAL_FDT }),
+            "boot",
+            65536
+          ),
+        },
+        vbmetaStep: { label: "vbmeta_b (AVB disabled)", rawBytes: createEmptyDisabledVbmeta() },
+        rebootAfter: false,
+      })
+    ).toThrow(/tlmm/i);
   });
 });

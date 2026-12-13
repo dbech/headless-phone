@@ -13,9 +13,14 @@ Supports:
   - Qualcomm SM8450 AudioReach ALSA cards (e.g. Sony Xperia 1 IV `pdx223`
     `Sony-Xperia-1-IV` / WCD9385 + CS35L41) using standard PCM playback
     (`hw:<card>,0`, `MultiMedia1`) and capture (`hw:<card>,2`, `MultiMedia3`).
+  - Qualcomm SM8150 QDSP6 ALSA cards (e.g. Google Pixel 4 `flame`
+    `sdm845 - Google Pixel 4` with dual Cirrus Logic CS35L36 stereo speaker
+    amplifiers on `TERT_MI2S_RX`) using standard PCM playback (`hw:<card>,0`,
+    `MultiMedia1`); built-in mic capture reports unavailable honestly when
+    no capture PCM/driver is present (Knowles `iaxxx` DSP has no mainline driver).
 
-Always disables amplifiers and unroutes mixer paths on exit so CS35L41 / CS35L43 amps
-return to low-power hibernate when idle.
+Always disables amplifiers and unroutes mixer paths on exit so CS35L36 / CS35L41 /
+CS35L43 amps return to low-power hibernate when idle.
 """
 
 from __future__ import annotations
@@ -60,11 +65,16 @@ QCOM_AUDIOREACH_TOKENS = (
     "audioreach",
     "qcom",
 )
+QCOM_QDSP6_TOKENS = (
+    "sdm845",
+    "google pixel 4",
+    "sm8150",
+)
 DEFAULT_DEVICE_CONF = pathlib.Path("/etc/headless-phone/device.conf")
 DEFAULT_PROC_MODULES = pathlib.Path("/proc/modules")
 DEFAULT_PLAYBACK_DEV = 1   # AoC EP2 playback (low-latency)
 DEFAULT_CAPTURE_DEV = 8    # AoC EP1 capture (audio-record)
-QCOM_PLAYBACK_DEV = 0      # AudioReach MultiMedia1 Playback
+QCOM_PLAYBACK_DEV = 0      # AudioReach / QDSP6 MultiMedia1 Playback
 QCOM_CAPTURE_DEV = 2       # AudioReach MultiMedia3 Capture
 DEFAULT_SAMPLE_RATE = 48000
 DEFAULT_CHANNELS = 2
@@ -76,11 +86,14 @@ DEFAULT_MICS = (0, 1, 2, -1)
 DEFAULT_SOFT_GAIN_DB = 0
 MIN_GAIN = 0
 MAX_GAIN = 20
+CS35L36_MAX_GAIN = 19
+CS35L36_DEFAULT_GAIN = 12
+CS35L36_MAX_DIG_VOL = 912
 CS35L41_DEFAULT_GAIN = 12
 CS35L43_DEFAULT_GAIN = 17  # Default Amp Gain in rango CS35L43 mixer_paths.xml
 MIN_DIG_VOL = 0
 MAX_DIG_VOL = 817  # 0 dB full-scale in CS35L41 / CS35L43 mixer_paths.xml
-SUPPORTED_AMP_CODECS: tuple[str, ...] = ("cs35l41", "cs35l43")
+SUPPORTED_AMP_CODECS: tuple[str, ...] = ("cs35l41", "cs35l43", "cs35l36")
 
 
 def parse_device_conf(path: pathlib.Path = DEFAULT_DEVICE_CONF) -> dict[str, str]:
@@ -152,6 +165,8 @@ def detect_amp_codec(
                 ctrl_text = None
     if ctrl_text:
         names = _parse_amixer_control_names(ctrl_text)
+        if "Left AMP Enable Switch" in names or "Right AMP Enable Switch" in names:
+            return "cs35l36"
         if "Amp Gain" in names or "R Amp Gain" in names:
             return "cs35l43"
         if "AMP PCM Gain" in names or "R AMP PCM Gain" in names:
@@ -160,6 +175,8 @@ def detect_amp_codec(
     dc = parse_device_conf(device_conf_path)
     soc = dc.get("DEVICE_SOC", "").strip().lower()
     dev = (dc.get("DEVICE_CODENAME") or dc.get("DEVICE") or "").strip().lower()
+    if soc == "sm8150" or dev == "flame":
+        return "cs35l36"
     if soc in ("lga", "laguna") or dev == "rango":
         return "cs35l43"
     if soc == "gs101" or dev in ("raven", "oriole"):
@@ -171,6 +188,8 @@ def detect_amp_codec(
         mod_text = ""
     if mod_text:
         mods = {line.split()[0] for line in mod_text.splitlines() if line.strip()}
+        if any(m.startswith("snd_soc_cs35l36") for m in mods):
+            return "cs35l36"
         if any(m.startswith("snd_soc_cs35l43") for m in mods):
             return "cs35l43"
         if any(m.startswith("snd_soc_cs35l41") for m in mods):
@@ -180,11 +199,13 @@ def detect_amp_codec(
 
 
 def default_amp_gain_for_codec(codec: str) -> int:
+    if codec == "cs35l36":
+        return CS35L36_DEFAULT_GAIN
     if codec == "cs35l43":
         return CS35L43_DEFAULT_GAIN
     if codec == "cs35l41":
         return CS35L41_DEFAULT_GAIN
-    raise ValueError(f"unsupported amp codec {codec!r} (expected cs35l41|cs35l43)")
+    raise ValueError(f"unsupported amp codec {codec!r} (expected cs35l41|cs35l43|cs35l36)")
 
 _CGET_VALUES_RE = re.compile(r"^\s*:\s*values=(.+?)\s*$", re.MULTILINE)
 _SGET_ITEM0_RE = re.compile(r"^\s*Item0:\s*'([^']*)'", re.MULTILINE)
@@ -210,6 +231,8 @@ def _classify_card_backend(short_name: str, rest: str) -> str | None:
     r_low = rest.lower()
     if any(tok in s_low or tok in r_low for tok in AOC_CARD_TOKENS):
         return "aoc"
+    if any(tok in s_low or tok in r_low for tok in QCOM_QDSP6_TOKENS):
+        return "qcom-qdsp6"
     if any(tok in s_low or tok in r_low for tok in QCOM_AUDIOREACH_TOKENS):
         return "qcom-audioreach"
     return None
@@ -247,17 +270,17 @@ def detect_audio_card(
                 return (idx, kind or "aoc")
         return (requested_card, "aoc")
 
-    qcom_match: int | None = None
+    qcom_match: tuple[int, str] | None = None
     for idx, short_name, rest in cards:
         kind = _classify_card_backend(short_name, rest)
         if kind == "aoc":
             return (idx, "aoc")
-        if kind == "qcom-audioreach" and qcom_match is None:
-            qcom_match = idx
+        if kind in ("qcom-qdsp6", "qcom-audioreach") and qcom_match is None:
+            qcom_match = (idx, kind)
     if qcom_match is not None:
-        return (qcom_match, "qcom-audioreach")
+        return qcom_match
     raise RuntimeError(
-        "no supported ALSA sound card (google,aoc-snd-card or Qualcomm AudioReach) found in /proc/asound/cards"
+        "no supported ALSA sound card (google,aoc-snd-card, Qualcomm QDSP6, or Qualcomm AudioReach) found in /proc/asound/cards"
     )
 
 
@@ -299,6 +322,13 @@ def build_speaker_enable_controls(
 
     if output not in ("stereo", "top", "bottom"):
         raise ValueError(f"output must be stereo|top|bottom, got {output!r}")
+
+    if resolved_codec == "cs35l36":
+        return build_qcom_qdsp6_playback_enable_controls(
+            output,
+            amp_gain=amp_gain,
+            digital_volume=digital_volume,
+        )
 
     resolved_gain = default_amp_gain_for_codec(resolved_codec) if amp_gain is None else amp_gain
     if not (MIN_GAIN <= resolved_gain <= MAX_GAIN):
@@ -425,10 +455,55 @@ def build_qcom_capture_disable_controls() -> list[tuple[str, str]]:
     ]
 
 
+def build_qcom_qdsp6_playback_enable_controls(
+    output: str = "stereo",
+    *,
+    amp_gain: int | None = None,
+    digital_volume: int = DEFAULT_DIG_VOL,
+) -> list[tuple[str, str]]:
+    """Return ordered `(control_name, value)` pairs for Qualcomm QDSP6 + dual CS35L36 speakers."""
+    if output not in ("stereo", "top", "bottom"):
+        raise ValueError(f"output must be stereo|top|bottom, got {output!r}")
+    resolved_gain = CS35L36_DEFAULT_GAIN if amp_gain is None else amp_gain
+    if not (MIN_GAIN <= resolved_gain <= CS35L36_MAX_GAIN):
+        raise ValueError(f"amp_gain for cs35l36 must be {MIN_GAIN}..{CS35L36_MAX_GAIN}, got {resolved_gain}")
+    if not (MIN_DIG_VOL <= digital_volume <= CS35L36_MAX_DIG_VOL):
+        raise ValueError(
+            f"digital_volume for cs35l36 must be {MIN_DIG_VOL}..{CS35L36_MAX_DIG_VOL}, got {digital_volume}"
+        )
+    en_left = "1" if output in ("stereo", "top") else "0"
+    en_right = "1" if output in ("stereo", "bottom") else "0"
+    return [
+        ("Left Channel Mux", "RX1"),
+        ("Right Channel Mux", "RX2"),
+        ("Left Analog PCM Volume", str(resolved_gain)),
+        ("Right Analog PCM Volume", str(resolved_gain)),
+        ("Left Digital PCM Volume", str(digital_volume)),
+        ("Right Digital PCM Volume", str(digital_volume)),
+        ("Left BOOST Enable Switch", en_left),
+        ("Right BOOST Enable Switch", en_right),
+        ("Left AMP Enable Switch", en_left),
+        ("Right AMP Enable Switch", en_right),
+        ("TERT_MI2S_RX Audio Mixer MultiMedia1", "1"),
+    ]
+
+
+def build_qcom_qdsp6_playback_disable_controls() -> list[tuple[str, str]]:
+    return [
+        ("TERT_MI2S_RX Audio Mixer MultiMedia1", "0"),
+        ("Left AMP Enable Switch", "0"),
+        ("Right AMP Enable Switch", "0"),
+        ("Left BOOST Enable Switch", "0"),
+        ("Right BOOST Enable Switch", "0"),
+    ]
+
+
 def backend_pcm_devices(card: int, backend: str) -> tuple[str, str]:
     """Return `(playback_dev, capture_dev)` ALSA hw strings for the given backend."""
     if backend == "qcom-audioreach":
         return (f"hw:{card},{QCOM_PLAYBACK_DEV}", f"hw:{card},{QCOM_CAPTURE_DEV}")
+    if backend == "qcom-qdsp6":
+        return (f"hw:{card},{QCOM_PLAYBACK_DEV}", "")
     return (f"hw:{card},{DEFAULT_PLAYBACK_DEV}", f"hw:{card},{DEFAULT_CAPTURE_DEV}")
 
 
@@ -848,6 +923,14 @@ def play_audio_file(
     if backend == "qcom-audioreach":
         strict_ctrls, optional_ctrls = build_qcom_playback_enable_controls()
         disable_ctrls: list[tuple[str, str]] = []
+    elif backend == "qcom-qdsp6":
+        strict_ctrls = build_qcom_qdsp6_playback_enable_controls(
+            output,
+            amp_gain=amp_gain,
+            digital_volume=digital_volume,
+        )
+        optional_ctrls = []
+        disable_ctrls = build_qcom_qdsp6_playback_disable_controls()
     else:
         strict_ctrls = build_speaker_enable_controls(
             output,
@@ -865,7 +948,7 @@ def play_audio_file(
         try:
             with _card_lock(card):
                 try:
-                    if backend == "qcom-audioreach":
+                    if backend in ("qcom-audioreach", "qcom-qdsp6"):
                         if optional_ctrls:
                             apply_mixer_controls(
                                 card,
@@ -920,6 +1003,10 @@ def play_audio_file(
                     prev_sigmask = _block_termination_signals()
                     if backend == "qcom-audioreach":
                         restore_mixer_controls(card, saved_ctrls)
+                    elif backend == "qcom-qdsp6":
+                        restore_mixer_controls(card, saved_ctrls)
+                        if not saved_ctrls:
+                            apply_mixer_controls(card, disable_ctrls, best_effort=True)
                     else:
                         apply_mixer_controls(card, disable_ctrls, best_effort=True)
         finally:
@@ -937,6 +1024,11 @@ def record_audio_file(
     mics: tuple[int, int, int, int] = DEFAULT_MICS,
     soft_gain_db: int = DEFAULT_SOFT_GAIN_DB,
 ) -> None:
+    if backend == "qcom-qdsp6":
+        raise RuntimeError(
+            "built-in microphone capture is unavailable on the qcom-qdsp6 backend "
+            "(Pixel 4 microphones route through the Knowles iaxxx DSP, which has no upstream mainline Linux driver)"
+        )
     if backend == "qcom-audioreach":
         _validate_qcom_capture_flags(mics, soft_gain_db)
     if duration_s < 1:
@@ -1006,6 +1098,11 @@ def run_loopback_test(
     amp_gain: int | None = None,
     codec: str = "auto",
 ) -> dict[str, float | int]:
+    if backend == "qcom-qdsp6":
+        raise RuntimeError(
+            "acoustic loopback test is unavailable on the qcom-qdsp6 backend "
+            "(stereo speaker playback works via dual CS35L36, but built-in microphones route through the Knowles iaxxx DSP)"
+        )
     if backend == "qcom-audioreach":
         _validate_qcom_playback_flags(DEFAULT_OUTPUT, amp_gain, DEFAULT_DIG_VOL)
     aplay = _require_tool("aplay")
@@ -1102,7 +1199,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--card", type=int, default=-1, help="ALSA card index (default: auto-detect)")
     p.add_argument(
         "--backend",
-        choices=("auto", "aoc", "qcom-audioreach"),
+        choices=("auto", "aoc", "qcom-audioreach", "qcom-qdsp6"),
         default="auto",
         help="ALSA backend override (default: auto)",
     )
@@ -1110,7 +1207,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--codec",
         choices=("auto", *SUPPORTED_AMP_CODECS),
         default="auto",
-        help="AoC speaker amplifier codec (default: auto-detect cs35l41 vs cs35l43)",
+        help="Speaker amplifier codec (default: auto-detect cs35l41 vs cs35l43 vs cs35l36)",
     )
     sub = p.add_subparsers(dest="cmd", required=True)
 
@@ -1167,10 +1264,11 @@ def main(argv: list[str] | None = None) -> int:
                 "card": card,
                 "backend": backend,
                 "playback_device": pb_dev,
-                "capture_device": cap_dev,
+                "capture_device": cap_dev or None,
+                "capture_supported": bool(cap_dev),
                 "pcm_streams": len([ln for ln in pcm_lines if ln.startswith(f"{card:02d}-")]),
             }
-            if backend == "aoc":
+            if backend in ("aoc", "qcom-qdsp6"):
                 info["amp_codec"] = detect_amp_codec(card=card) if args.codec == "auto" else args.codec
             if args.json:
                 print(json.dumps(info, indent=2))
@@ -1178,7 +1276,7 @@ def main(argv: list[str] | None = None) -> int:
                 codec_part = f" codec={info['amp_codec']}" if "amp_codec" in info else ""
                 print(
                     f"[audio-ctl] card={card} backend={backend}{codec_part} playback={info['playback_device']} "
-                    f"capture={info['capture_device']} streams={info['pcm_streams']}"
+                    f"capture={info['capture_device'] or 'unavailable'} streams={info['pcm_streams']}"
                 )
             return 0
 

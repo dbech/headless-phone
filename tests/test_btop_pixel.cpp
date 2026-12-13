@@ -792,6 +792,12 @@ void test_soc_name_and_usb_pd() {
 	CHECK(not Pixel::is_tensor_soc(proc));
 	CHECK(Pixel::detect_soc_name(proc) == "Raspberry Pi 5 Model B");
 
+	std::string compat_sm8150("google,flame\0qcom,sm8150\0", 25);
+	write_file(proc / "device-tree/compatible", compat_sm8150);
+	write_file(proc / "device-tree/model", "Google Pixel 4\0");
+	CHECK(not Pixel::is_tensor_soc(proc));
+	CHECK(Pixel::detect_soc_name(proc) == "Qualcomm Snapdragon 855");
+
 	std::string compat_sm8450("sony,pdx223\0qcom,sm8450\0", 24);
 	write_file(proc / "device-tree/compatible", compat_sm8450);
 	write_file(proc / "device-tree/model", "Sony Xperia 1 IV\0");
