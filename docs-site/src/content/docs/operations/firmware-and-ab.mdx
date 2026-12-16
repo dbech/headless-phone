@@ -82,6 +82,7 @@ Hard command guardrails forbid `erase`, `format`, `oem`, `flashing`, `update`, `
 | `--reboot` | Off | Reboot into OS after completing all steps. |
 | `--reboot-wait <SEC>` | `5.0` | Initial sleep after each `reboot-bootloader`. |
 | `--reboot-timeout <SEC>` | `60.0` | Max wait for pinned serial to reconnect after bootloader reboot. |
+| `--allow-bootloader-downgrade` | Off | Override the pre-flash anti-rollback bootloader version guard (dangerous on Tensor devices). |
 | `--dry-run` | Off | Validate images and print plan with zero fastboot writes. |
 
 ---

@@ -1540,24 +1540,64 @@ class AlertTracker:
         return is_new
 
 
+class _SignalSafeWake:
+    """Self-pipe wake primitive safe to trigger from both signal handlers and worker threads."""
+
+    def __init__(self) -> None:
+        self._r, self._w = os.pipe()
+        os.set_blocking(self._r, False)
+        os.set_blocking(self._w, False)
+
+    def set(self) -> None:
+        try:
+            os.write(self._w, b"\x01")
+        except OSError:
+            pass
+
+    def wait(self, timeout: float) -> bool:
+        try:
+            ready, _, _ = select.select([self._r], [], [], max(0.0, timeout))
+        except (InterruptedError, OSError):
+            return True
+        return bool(ready)
+
+    def clear(self) -> None:
+        while True:
+            try:
+                if not os.read(self._r, 256):
+                    break
+            except BlockingIOError:
+                break
+            except OSError:
+                break
+
+    def close(self) -> None:
+        for fd in (self._r, self._w):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
 def run_daemon(args: argparse.Namespace) -> int:
-    stop = threading.Event()
-    wake = threading.Event()
+    stop_flag = [False]
+    wake = _SignalSafeWake()
     page_holder = [0]
 
     def _on_signal(_s: int, _f: object) -> None:
-        stop.set()
+        # Strictly lock-free signal handler (avoids threading.Event self-deadlock).
+        stop_flag[0] = True
         wake.set()
 
-    signal.signal(signal.SIGINT, _on_signal)
-    signal.signal(signal.SIGTERM, _on_signal)
+    prev_int = signal.signal(signal.SIGINT, _on_signal)
+    prev_term = signal.signal(signal.SIGTERM, _on_signal)
 
     api_key = load_api_key(args.api_key, pathlib.Path(args.api_key_file) if args.api_key_file else None)
     log_dir = pathlib.Path(args.log_dir)
     led = RgbLedController(enabled=not args.no_led)
     display = DisplayBackend(enabled=not args.no_display)
     buttons = ButtonListener(
-        lambda ev: handle_button_event(ev, led=led, wake_event=wake, page_holder=page_holder),
+        lambda ev: handle_button_event(ev, led=led, wake_event=wake, page_holder=page_holder),  # type: ignore[arg-type]
         enabled=not args.no_buttons,
     )
     buttons_started = buttons.start()
@@ -1573,7 +1613,7 @@ def run_daemon(args: argparse.Namespace) -> int:
     initialized = False
     alert_tracker = AlertTracker()
     try:
-        while not stop.is_set():
+        while not stop_flag[0]:
             snap = collect_snapshot(
                 kismet_url=args.kismet_url,
                 api_key=api_key,
@@ -1606,9 +1646,12 @@ def run_daemon(args: argparse.Namespace) -> int:
             wake.wait(max(1.0, float(args.interval)))
             wake.clear()
     finally:
+        signal.signal(signal.SIGINT, prev_int)
+        signal.signal(signal.SIGTERM, prev_term)
         buttons.stop()
         led.off()
         display.close()
+        wake.close()
     return 0
 
 

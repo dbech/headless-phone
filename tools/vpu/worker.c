@@ -66,7 +66,18 @@ extern int fflush(void *stream);
 extern int clock_gettime(int clk_id, void *tp);
 extern int usleep(uint32_t usec);
 extern int *__errno(void);
+extern const char *strerror(int errnum);
 extern void *stderr;
+
+/* Bionic LP64 (arm64) struct sigaction layout: sa_flags is at offset 0. */
+struct sigaction_b {
+    int sa_flags;
+    int _pad;
+    void (*sa_handler)(int);
+    uint64_t sa_mask;
+    void (*sa_restorer)(void);
+};
+extern int sigaction(int signum, const struct sigaction_b *act, struct sigaction_b *oldact);
 
 /* POSIX / Linux constants (arm64) */
 #define RTLD_NOW          0x0002
@@ -77,6 +88,10 @@ extern void *stderr;
 #define SEEK_SET          0
 #define SEEK_END          2
 #define EINTR             4
+#define EIO               5
+#define EPIPE             32
+#define SIGPIPE           13
+#define SIG_IGN_B         ((void (*)(int))1)
 #define PROT_READ         1
 #define PROT_WRITE        2
 #define MAP_SHARED        1
@@ -119,7 +134,10 @@ static int write_all(int fd, const uint8_t *buf, size_t len) {
             if (*__errno() == EINTR) continue;
             return -1;
         }
-        if (n == 0) return -1;
+        if (n == 0) {
+            *__errno() = EIO;
+            return -1;
+        }
         done += (size_t)n;
     }
     return 0;
@@ -953,13 +971,19 @@ static int cmd_encode(int proto_fd, const enc_opts_t *opt) {
             int wr_err = enc_write_frame(out_fd, bs_ptr, bs_len, pic_type,
                                          opt->std, opt->ivf_wrap, frames_out,
                                          &cached_ps, &cached_ps_len, &bytes_out);
+            int wr_errno = (wr_err < 0) ? *__errno() : 0;
             dma_sync(vb_bs.fd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ);
             if (wr_err < 0) {
-                /* Downstream pipe closed (e.g. Frigate/ffmpeg exited) */
-                fprintf(stderr, "headless-vpu-worker: output write closed after %llu frames\n",
-                        (unsigned long long)frames_out);
-                rc = 0;
-                goto drain_close;
+                if (wr_errno == EPIPE && out_fd == proto_fd) {
+                    /* Intentional downstream pipe closure (e.g. Frigate/ffmpeg exited) */
+                    fprintf(stderr, "headless-vpu-worker: downstream pipe closed after %llu frames\n",
+                            (unsigned long long)frames_out);
+                    rc = 0;
+                    goto drain_close;
+                }
+                fprintf(stderr, "headless-vpu-worker: output write failed after %llu frames (errno=%d: %s)\n",
+                        (unsigned long long)frames_out, wr_errno, strerror(wr_errno));
+                goto cleanup;
             }
             frames_out++;
         } else if (g_verbose) {
@@ -983,24 +1007,49 @@ static int cmd_encode(int proto_fd, const enc_opts_t *opt) {
         wr_i32(enc_param, EP_DRAIN_FLAG304, 7);
 
         ret = api.VPU_EncStartOneFrame(handle, enc_param);
-        if (ret != VPU_RETCODE_SUCCESS) break;
-        if (enc_wait_irq(&api, handle, VPU_INT_PIC_DONE, NULL) < 0) break;
+        if (ret != VPU_RETCODE_SUCCESS) {
+            fprintf(stderr, "headless-vpu-worker: drain VPU_EncStartOneFrame failed: %d\n", ret);
+            goto cleanup;
+        }
+        if (enc_wait_irq(&api, handle, VPU_INT_PIC_DONE, NULL) < 0) {
+            fprintf(stderr, "headless-vpu-worker: drain IRQ wait failed/timed out\n");
+            goto cleanup;
+        }
 
         uint8_t out_info[VPU_ENC_OUT_INFO_SIZE];
         memset(out_info, 0, sizeof(out_info));
         ret = api.VPU_EncGetOutputInfo(handle, out_info);
-        if (ret != VPU_RETCODE_SUCCESS) break;
+        if (ret != VPU_RETCODE_SUCCESS) {
+            fprintf(stderr, "headless-vpu-worker: drain VPU_EncGetOutputInfo failed: %d\n", ret);
+            goto cleanup;
+        }
         int32_t enc_src_idx = rd_i32(out_info, EOI_ENC_SRC_IDX);
         int32_t pic_type = rd_i32(out_info, EOI_PIC_TYPE);
         uint32_t bs_len = rd_u32(out_info, EOI_BITSTREAM_SIZE);
-        if (bs_len > 0 && bs_len <= vb_bs.size) {
+        if (bs_len > vb_bs.size) {
+            fprintf(stderr, "headless-vpu-worker: drain bs_len %u exceeds buf %llu\n",
+                    bs_len, (unsigned long long)vb_bs.size);
+            goto cleanup;
+        }
+        if (bs_len > 0) {
             dma_sync(vb_bs.fd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ);
             const uint8_t *bs_ptr = (const uint8_t *)(uintptr_t)vb_bs.virt_addr;
             int wr_err = enc_write_frame(out_fd, bs_ptr, bs_len, pic_type,
                                          opt->std, opt->ivf_wrap, frames_out,
                                          &cached_ps, &cached_ps_len, &bytes_out);
+            int wr_errno = (wr_err < 0) ? *__errno() : 0;
             dma_sync(vb_bs.fd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ);
-            if (wr_err < 0) break;
+            if (wr_err < 0) {
+                if (wr_errno == EPIPE && out_fd == proto_fd) {
+                    fprintf(stderr, "headless-vpu-worker: downstream pipe closed during drain after %llu frames\n",
+                            (unsigned long long)frames_out);
+                    rc = 0;
+                    goto drain_close;
+                }
+                fprintf(stderr, "headless-vpu-worker: drain output write failed after %llu frames (errno=%d: %s)\n",
+                        (unsigned long long)frames_out, wr_errno, strerror(wr_errno));
+                goto cleanup;
+            }
             frames_out++;
         }
         if (enc_src_idx == -2) break;
@@ -1011,7 +1060,22 @@ static int cmd_encode(int proto_fd, const enc_opts_t *opt) {
         if (lseek(out_fd, 24, SEEK_SET) == 24) {
             uint8_t fc[4];
             put_le32(fc, (uint32_t)frames_out);
-            (void)write_all(out_fd, fc, 4);
+            if (write_all(out_fd, fc, 4) < 0) {
+                int wr_errno = *__errno();
+                fprintf(stderr, "headless-vpu-worker: failed to patch IVF frame count (errno=%d: %s)\n",
+                        wr_errno, strerror(wr_errno));
+                goto cleanup;
+            }
+        }
+    }
+
+    if (close_out) {
+        close_out = 0;
+        if (close(out_fd) < 0) {
+            int cl_errno = *__errno();
+            fprintf(stderr, "headless-vpu-worker: failed to finalize output file (errno=%d: %s)\n",
+                    cl_errno, strerror(cl_errno));
+            goto cleanup;
         }
     }
 
@@ -2030,6 +2094,12 @@ static void usage(void) {
 }
 
 int main(int argc, char **argv) {
+    /* Ignore SIGPIPE so downstream pipe closure surfaces as EPIPE and runs VPU_EncClose() cleanly. */
+    struct sigaction_b sa_pipe;
+    memset(&sa_pipe, 0, sizeof(sa_pipe));
+    sa_pipe.sa_handler = SIG_IGN_B;
+    (void)sigaction(SIGPIPE, &sa_pipe, NULL);
+
     /* Reserve fd 1 exclusively for structured JSON / binary stream output;
      * redirect any vendor library stdout messages to stderr. */
     int proto_fd = dup(1);

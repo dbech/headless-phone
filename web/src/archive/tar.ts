@@ -77,15 +77,21 @@ function normalizeTarPath(raw: string): string {
 }
 
 function parsePaxRecords(bytes: Uint8Array): Map<string, string> {
-  const text = new TextDecoder("utf-8").decode(bytes);
+  const decoder = new TextDecoder("utf-8");
   const records = new Map<string, string>();
   let pos = 0;
-  while (pos < text.length) {
-    const sp = text.indexOf(" ", pos);
-    if (sp < 0) break;
-    const recLen = Number.parseInt(text.slice(pos, sp), 10);
-    if (!Number.isFinite(recLen) || recLen <= 0 || pos + recLen > text.length) break;
-    const body = text.slice(sp + 1, pos + recLen).replace(/\n$/, "");
+  while (pos < bytes.byteLength) {
+    let sp = pos;
+    while (sp < bytes.byteLength && bytes[sp] !== 0x20) sp += 1;
+    if (sp >= bytes.byteLength) break;
+    const lenStr = decoder.decode(bytes.subarray(pos, sp));
+    const recLen = Number.parseInt(lenStr, 10);
+    if (!Number.isFinite(recLen) || recLen <= sp - pos + 1 || pos + recLen > bytes.byteLength) break;
+    let bodyEnd = pos + recLen;
+    if (bodyEnd > sp + 1 && bytes[bodyEnd - 1] === 0x0a) {
+      bodyEnd -= 1;
+    }
+    const body = decoder.decode(bytes.subarray(sp + 1, bodyEnd));
     const eq = body.indexOf("=");
     if (eq > 0) {
       records.set(body.slice(0, eq), body.slice(eq + 1));

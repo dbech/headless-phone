@@ -772,23 +772,31 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--vendor-fw-dir", default=str(DEFAULT_VENDOR_FW_DIR), help="Vendor firmware directory")
 
     sub = p.add_subparsers(dest="command", required=True)
+    json_parent = argparse.ArgumentParser(add_help=False)
+    json_parent.add_argument(
+        "--json",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="Emit machine-readable JSON output",
+    )
 
-    p_setup = sub.add_parser("setup", help="Extract ephemeral /run/headless-bionic runtime from super")
+    p_setup = sub.add_parser("setup", parents=[json_parent], help="Extract ephemeral /run/headless-bionic runtime from super")
     p_setup.add_argument("--force", action="store_true", help="Re-extract runtime even if already ready")
     p_setup.set_defaults(func=cmd_setup)
 
-    p_td = sub.add_parser("teardown", help="Remove ephemeral /run/headless-bionic runtime")
+    p_td = sub.add_parser("teardown", parents=[json_parent], help="Remove ephemeral /run/headless-bionic runtime")
     p_td.set_defaults(func=cmd_teardown)
 
-    p_st = sub.add_parser("status", help="Show GXP hardware, firmware, DVFS, PM, and thermal status")
+    p_st = sub.add_parser("status", parents=[json_parent], help="Show GXP hardware, firmware, DVFS, PM, and thermal status")
     p_st.set_defaults(func=cmd_status)
 
-    p_info = sub.add_parser("info", help="Query live GXP sysfs and libgxp.so GxpCapi device specs")
+    p_info = sub.add_parser("info", parents=[json_parent], help="Query live GXP sysfs and libgxp.so GxpCapi device specs")
     p_info.add_argument("--timeout", type=float, default=15.0, help="Worker timeout in seconds")
     p_info.set_defaults(func=cmd_info)
 
     p_probe = sub.add_parser(
         "probe",
+        parents=[json_parent],
         help="Acquire/release a GXP virtual device + wakelock and verify firmware & idle power return",
     )
     p_probe.add_argument(

@@ -821,7 +821,7 @@ class TestHeadlessMountVendorLifecycle(unittest.TestCase):
             mock.patch.object(pathlib.Path, "exists", return_value=True),
             mock.patch.object(hmv, "_open_bt_mgmt_socket", return_value=fake_sock),
             mock.patch.object(hmv, "_bt_mgmt_cmd", side_effect=fake_cmd),
-            mock.patch.object(hmv, "_read_bt_addr_seed", return_value="QV7701SECG"),
+            mock.patch.object(hmv, "_read_bt_addr_seed", return_value="PDX223TEST01"),
         ):
             hmv.configure_qcom_bt_addr()
         self.assertEqual([c[0] for c in calls], [

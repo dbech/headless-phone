@@ -116,6 +116,7 @@ export class ImagePipelineClient {
         | { kind: "file"; file: File; format: "simg.zst" | "simg" | "ext4"; expectedSha256?: string };
       maxLogicalBytes: number;
       maxDownloadSize: number;
+      expectedDevice?: string;
       seedFiles?: NoCloudSeedFiles;
       requireFrigateCaps?: { internalCamera: boolean; pinnedRef?: string; deviceSoc?: string };
     },
@@ -127,6 +128,7 @@ export class ImagePipelineClient {
         source: params.source,
         maxLogicalBytes: params.maxLogicalBytes,
         maxDownloadSize: params.maxDownloadSize,
+        expectedDevice: params.expectedDevice,
         seedFiles: params.seedFiles,
         requireFrigateCaps: params.requireFrigateCaps,
       },

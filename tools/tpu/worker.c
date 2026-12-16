@@ -893,8 +893,12 @@ static int tpu_open(tpu_ctx_t *ctx, const unsigned char *dgc, size_t dgc_len) {
         ctx->inputs[i].dtype = t_dtype ? t_dtype(ti) : -1;
         int nd = 0;
         int *sh = t_shape ? t_shape(ti, &nd) : NULL;
-        ctx->inputs[i].ndims = nd > 8 ? 8 : nd;
-        for (int k = 0; k < ctx->inputs[i].ndims; k++) ctx->inputs[i].dims[k] = sh[k];
+        if (sh && nd > 0) {
+            ctx->inputs[i].ndims = nd > 8 ? 8 : nd;
+            for (int k = 0; k < ctx->inputs[i].ndims; k++) ctx->inputs[i].dims[k] = sh[k];
+        } else {
+            ctx->inputs[i].ndims = 0;
+        }
         if (sh && t_free_shape) t_free_shape(sh);
 
         st = alloc_buf3(bf, ti, mopts[0], &ctx->inputs[i].buf);
@@ -936,8 +940,12 @@ static int tpu_open(tpu_ctx_t *ctx, const unsigned char *dgc, size_t dgc_len) {
         ctx->outputs[i].dtype = t_dtype ? t_dtype(to) : -1;
         int nd = 0;
         int *sh = t_shape ? t_shape(to, &nd) : NULL;
-        ctx->outputs[i].ndims = nd > 8 ? 8 : nd;
-        for (int k = 0; k < ctx->outputs[i].ndims; k++) ctx->outputs[i].dims[k] = sh[k];
+        if (sh && nd > 0) {
+            ctx->outputs[i].ndims = nd > 8 ? 8 : nd;
+            for (int k = 0; k < ctx->outputs[i].ndims; k++) ctx->outputs[i].dims[k] = sh[k];
+        } else {
+            ctx->outputs[i].ndims = 0;
+        }
         if (sh && t_free_shape) t_free_shape(sh);
 
         st = alloc_buf3(bf, to, mopts[0], &ctx->outputs[i].buf);

@@ -358,6 +358,22 @@ async function handlePrepareUserdata(
     const ext4 = await getExt4();
     const capabilities = ext4.probeCapabilities(store);
 
+    const expectedDevice = req.expectedDevice?.trim().toLowerCase();
+    if (expectedDevice) {
+      if (!capabilities.deviceCodename) {
+        throw new Error(
+          `Rootfs device verification failed: image is missing readable /etc/headless-phone/device (expected '${expectedDevice}'). ` +
+            `Select a valid headless-phone rootfs image built for '${expectedDevice}'.`
+        );
+      }
+      if (capabilities.deviceCodename !== expectedDevice) {
+        throw new Error(
+          `Rootfs device mismatch: image /etc/headless-phone/device is '${capabilities.deviceCodename}', ` +
+            `but target device is '${expectedDevice}'. Select the rootfs image built for '${expectedDevice}'.`
+        );
+      }
+    }
+
     if (req.requireFrigateCaps) {
       const socLower = req.requireFrigateCaps.deviceSoc?.toLowerCase() ?? "";
       const isTensor = !socLower || isTensorFrigateSoc(socLower);

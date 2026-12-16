@@ -192,7 +192,7 @@ static void post_events_cb(void *self, const struct cpp_event_vec *vec, int wake
         while (__sync_lock_test_and_set(&g_write_lock, 1)) {
             /* spin briefly for serialized JSON line output */
         }
-        dprintf(
+        int written = dprintf(
             g_out_fd,
             "{\"timestamp_ns\":%lld,\"handle\":%d,\"type\":%d,\"wakeup\":%d,"
             "\"values\":[%.6f,%.6f,%.6f,%.6f,%.6f,%.6f]}\n",
@@ -200,6 +200,11 @@ static void post_events_cb(void *self, const struct cpp_event_vec *vec, int wake
             e->data[0], e->data[1], e->data[2], e->data[3], e->data[4], e->data[5]
         );
         __sync_lock_release(&g_write_lock);
+        if (written < 0) {
+            /* Downstream pipe closed: route through normal stop path so HAL deactivates cleanly. */
+            __atomic_store_n(&g_stop, 1, __ATOMIC_RELEASE);
+            break;
+        }
         if (g_per_sensor_target > 0) {
             if (all_active_targets_met()) {
                 __atomic_store_n(&g_stop, 1, __ATOMIC_RELEASE);
@@ -272,7 +277,15 @@ int main(int argc, char **argv, char **envp) {
     sa.sa_handler = on_signal;
     sa.sa_mask = 0;
     sa.sa_restorer = NULL;
-    if (sigaction(2 /* SIGINT */, &sa, NULL) != 0 || sigaction(15 /* SIGTERM */, &sa, NULL) != 0) {
+    struct sigaction_b sa_pipe;
+    sa_pipe.sa_flags = 0;
+    sa_pipe._pad = 0;
+    sa_pipe.sa_handler = (void (*)(int))1; /* SIG_IGN */
+    sa_pipe.sa_mask = 0;
+    sa_pipe.sa_restorer = NULL;
+    if (sigaction(2 /* SIGINT */, &sa, NULL) != 0 ||
+        sigaction(15 /* SIGTERM */, &sa, NULL) != 0 ||
+        sigaction(13 /* SIGPIPE */, &sa_pipe, NULL) != 0) {
         fprintf(stderr, "headless-sensors-worker: sigaction registration failed\n");
         _exit(1);
     }

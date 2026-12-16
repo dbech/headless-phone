@@ -31,6 +31,7 @@ import json
 import os
 import pathlib
 import shlex
+import signal
 import subprocess
 import sys
 from typing import Any
@@ -691,6 +692,12 @@ def cmd_stream(args: argparse.Namespace) -> int:
             lib_dir=pathlib.Path(args.lib_dir),
         )
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        prev_sigterm = None
+        if hasattr(signal, "SIGTERM"):
+            def _on_sigterm(_signum: int, _frame: object) -> None:
+                raise KeyboardInterrupt
+
+            prev_sigterm = signal.signal(signal.SIGTERM, _on_sigterm)
         try:
             assert proc.stdout is not None
             for line in proc.stdout:
@@ -706,15 +713,27 @@ def cmd_stream(args: argparse.Namespace) -> int:
                     print(format_sample_line(ev, by_handle), flush=True)
         except KeyboardInterrupt:
             interrupted = True
-            proc.terminate()
+            if proc.poll() is None:
+                try:
+                    proc.terminate()
+                except OSError:
+                    pass
         finally:
+            if prev_sigterm is not None and hasattr(signal, "SIGTERM"):
+                signal.signal(signal.SIGTERM, prev_sigterm)
+            if proc.poll() is None:
+                try:
+                    proc.terminate()
+                except OSError:
+                    pass
+            # Close stdout before waiting so a worker blocked on a full pipe unblocks
+            # immediately via EPIPE (SIGPIPE is ignored in worker.c) and runs HAL deactivation.
             if proc.stdout is not None:
                 try:
                     proc.stdout.close()
                 except OSError:
                     pass
             if proc.poll() is None:
-                proc.terminate()
                 try:
                     proc.wait(timeout=3.0)
                 except subprocess.TimeoutExpired:

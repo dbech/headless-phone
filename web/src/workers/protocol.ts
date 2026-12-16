@@ -55,6 +55,7 @@ export type WorkerRequest =
         | { kind: "file"; file: File; format: "simg.zst" | "simg" | "ext4"; expectedSha256?: string };
       maxLogicalBytes: number;
       maxDownloadSize: number;
+      expectedDevice?: string;
       seedFiles?: NoCloudSeedFiles;
       requireFrigateCaps?: { internalCamera: boolean; pinnedRef?: string; deviceSoc?: string };
     }

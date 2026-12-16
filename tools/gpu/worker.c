@@ -457,12 +457,14 @@ static int cmd_bench(struct cl_api *cl, size_t n_elems, int iters) {
     for (size_t i = 0; i < n_elems; i++) {
         float want = 2.5f * ha[i] + hb[i];
         float diff = hc[i] - want;
-        if (diff < -1e-4f || diff > 1e-4f) {
+        if (!(diff >= -1e-4f && diff <= 1e-4f)) {
             verify_errors++;
             break;
         }
     }
-    double saxpy_gbps = ((double)iters * 3.0 * (double)bytes / 1e9) / (saxpy_ms / 1000.0);
+    double saxpy_gbps = saxpy_ms > 0.0
+                            ? (((double)iters * 3.0 * (double)bytes / 1e9) / (saxpy_ms / 1000.0))
+                            : 0.0;
 
     size_t fma_items = 262144;
     size_t fma_bytes = fma_items * 4 * sizeof(float);
@@ -485,7 +487,7 @@ static int cmd_bench(struct cl_api *cl, size_t n_elems, int iters) {
     CHECK_CL(cl->Finish(q), "Finish(fma)");
     double fma_ms = now_ms() - f0;
     double total_flops = (double)fma_iters * (double)fma_items * 256.0 * 4.0 * 4.0 * 2.0;
-    double gflops = (total_flops / 1e9) / (fma_ms / 1000.0);
+    double gflops = fma_ms > 0.0 ? ((total_flops / 1e9) / (fma_ms / 1000.0)) : 0.0;
 
     printf("{\n");
     printf("  \"device_name\": "); print_json_escaped(dev_name); printf(",\n");
@@ -494,7 +496,7 @@ static int cmd_bench(struct cl_api *cl, size_t n_elems, int iters) {
     printf("  \"saxpy_elements\": %zu,\n", n_elems);
     printf("  \"saxpy_iters\": %d,\n", iters);
     printf("  \"saxpy_total_ms\": %.3f,\n", saxpy_ms);
-    printf("  \"saxpy_per_iter_ms\": %.3f,\n", saxpy_ms / (double)iters);
+    printf("  \"saxpy_per_iter_ms\": %.3f,\n", iters > 0 ? (saxpy_ms / (double)iters) : 0.0);
     printf("  \"saxpy_bandwidth_gbps\": %.2f,\n", saxpy_gbps);
     printf("  \"saxpy_verify_errors\": %d,\n", verify_errors);
     printf("  \"fp32_fma_ms\": %.3f,\n", fma_ms);

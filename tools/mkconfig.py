@@ -14,11 +14,14 @@ Outputs (0700 dir, 0600 credential-bearing files on POSIX):
 from __future__ import annotations
 
 import argparse
+import base64
+import binascii
 import hashlib
 import ipaddress
 import json
 import os
 import re
+import struct
 import sys
 import uuid
 from pathlib import Path
@@ -29,13 +32,16 @@ except ImportError:
     yaml = None  # type: ignore[assignment]
 
 SSH_KEY_RE = re.compile(
-    r"^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521)|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com)\s+[A-Za-z0-9+/=]{20,}(\s+.*)?$"
+    r"^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(?:256|384|521)|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com)\s+([A-Za-z0-9+/=]{20,})(?:\s+(.*))?\Z"
 )
+HOSTNAME_RE = re.compile(r"^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\Z")
+USERNAME_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}\Z")
 COUNTRY_RE = re.compile(r"^[A-Z]{2}\Z")
 CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
 PRINTABLE_ASCII_RE = re.compile(r"^[\x20-\x7e]+\Z")
 SAFE_WPA_SSID_RE = re.compile(r"^[A-Za-z0-9 ._:@+-]+\Z")
 CANONICAL_PREFIX_RE = re.compile(r"^(?:0|[1-9]|[12]\d|3[0-2])\Z")
+BASE64_STRICT_RE = re.compile(r"^[A-Za-z0-9+/]*={0,2}\Z")
 FACTORY_USER = "pixel"
 DEFAULT_WIFI_AP_IP = "10.42.0.1/24"
 WIFI_AP_BAND_FREQ = {"2.4ghz": 2437, "5ghz": 5180}
@@ -50,18 +56,131 @@ def load_yaml_config(path: Path) -> dict:
     return data
 
 
+def _read_ssh_wire_string(blob: bytes, offset: int) -> tuple[bytes, int] | None:
+    if offset + 4 > len(blob):
+        return None
+    (slen,) = struct.unpack_from(">I", blob, offset)
+    start = offset + 4
+    if slen == 0 or start + slen > len(blob):
+        return None
+    return blob[start : start + slen], start + slen
+
+
+def _validate_ssh_key_wire_format(declared_type: str, b64_payload: str, raw: str) -> None:
+    if len(b64_payload) % 4 != 0 or not BASE64_STRICT_RE.match(b64_payload):
+        raise SystemExit(f"ERROR: invalid SSH public key Base64 payload: {raw!r}")
+    try:
+        blob = base64.b64decode(b64_payload.encode("ascii"), validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise SystemExit(f"ERROR: invalid SSH public key Base64 payload: {raw!r}") from exc
+    if len(blob) < 16:
+        raise SystemExit(f"ERROR: truncated SSH public key blob: {raw!r}")
+
+    first = _read_ssh_wire_string(blob, 0)
+    if first is None:
+        raise SystemExit(f"ERROR: malformed SSH public key wire header: {raw!r}")
+    wire_type_bytes, cursor = first
+    try:
+        wire_type = wire_type_bytes.decode("ascii")
+    except UnicodeDecodeError as exc:
+        raise SystemExit(f"ERROR: non-ASCII SSH key type in wire blob: {raw!r}") from exc
+    if wire_type != declared_type:
+        raise SystemExit(
+            f"ERROR: SSH key type mismatch (line declares {declared_type!r}, wire blob encodes {wire_type!r})"
+        )
+
+    if declared_type == "ssh-ed25519":
+        pub = _read_ssh_wire_string(blob, cursor)
+        if pub is None or len(pub[0]) != 32 or pub[1] != len(blob):
+            raise SystemExit(f"ERROR: invalid ssh-ed25519 public key length (expected 32-byte key): {raw!r}")
+    elif declared_type == "ssh-rsa":
+        exp = _read_ssh_wire_string(blob, cursor)
+        if exp is None:
+            raise SystemExit(f"ERROR: truncated ssh-rsa exponent: {raw!r}")
+        mod = _read_ssh_wire_string(blob, exp[1])
+        if mod is None or len(mod[0]) < 128 or mod[1] != len(blob):
+            raise SystemExit(f"ERROR: invalid ssh-rsa modulus (must be >= 1024-bit RSA key): {raw!r}")
+    elif declared_type.startswith("ecdsa-sha2-nistp"):
+        expected_curves = {
+            "ecdsa-sha2-nistp256": ("nistp256", 65),
+            "ecdsa-sha2-nistp384": ("nistp384", 97),
+            "ecdsa-sha2-nistp521": ("nistp521", 133),
+        }
+        want_curve, want_point_len = expected_curves[declared_type]
+        curve = _read_ssh_wire_string(blob, cursor)
+        if curve is None:
+            raise SystemExit(f"ERROR: truncated ECDSA curve identifier: {raw!r}")
+        if curve[0].decode("ascii", errors="replace") != want_curve:
+            raise SystemExit(f"ERROR: ECDSA curve mismatch for {declared_type}: {raw!r}")
+        point = _read_ssh_wire_string(blob, curve[1])
+        if point is None or len(point[0]) != want_point_len or point[0][0] != 0x04 or point[1] != len(blob):
+            raise SystemExit(f"ERROR: invalid uncompressed SEC1 ECDSA public point for {want_curve}: {raw!r}")
+    elif declared_type == "sk-ssh-ed25519@openssh.com":
+        pub = _read_ssh_wire_string(blob, cursor)
+        if pub is None or len(pub[0]) != 32:
+            raise SystemExit(f"ERROR: invalid sk-ssh-ed25519 key payload: {raw!r}")
+        app = _read_ssh_wire_string(blob, pub[1])
+        if app is None or app[1] != len(blob):
+            raise SystemExit(f"ERROR: missing or trailing data in sk-ssh-ed25519 application string: {raw!r}")
+    elif declared_type == "sk-ecdsa-sha2-nistp256@openssh.com":
+        curve = _read_ssh_wire_string(blob, cursor)
+        if curve is None or curve[0].decode("ascii", errors="replace") != "nistp256":
+            raise SystemExit(f"ERROR: invalid sk-ecdsa curve (expected nistp256): {raw!r}")
+        point = _read_ssh_wire_string(blob, curve[1])
+        if point is None or len(point[0]) != 65 or point[0][0] != 0x04:
+            raise SystemExit(f"ERROR: invalid uncompressed SEC1 nistp256 public point in sk-ecdsa key: {raw!r}")
+        app = _read_ssh_wire_string(blob, point[1])
+        if app is None or app[1] != len(blob):
+            raise SystemExit(f"ERROR: missing or trailing data in sk-ecdsa application string: {raw!r}")
+
+
 def validate_ssh_keys(keys: list[str]) -> list[str]:
     cleaned: list[str] = []
     for raw in keys:
         k = raw.strip()
-        if not k or "\n" in k or "\r" in k or not SSH_KEY_RE.match(k):
+        if not k or "\n" in k or "\r" in k or "\x00" in k:
             raise SystemExit(f"ERROR: invalid SSH public key entry: {raw!r}")
+        m = SSH_KEY_RE.match(k)
+        if not m:
+            raise SystemExit(f"ERROR: invalid SSH public key entry: {raw!r}")
+        _validate_ssh_key_wire_format(m.group(1), m.group(2), raw)
         cleaned.append(k)
     return cleaned
 
 
 def yaml_scalar(val: str) -> str:
-    return json.dumps(val)
+    return json.dumps(val, ensure_ascii=False)
+
+
+def _build_early_factory_lock_cmd(username: str, instance_id: str) -> str:
+    """Build an instance-scoped cloud-init bootcmd that locks the factory user before sshd starts."""
+    inst_token = hashlib.sha256(instance_id.encode("utf-8")).hexdigest()[:32]
+    lock_clause = (
+        f'if [ "$fuser" != {username} ]; then '
+        'if id "$fuser" >/dev/null 2>&1; then passwd -l "$fuser" || { fail_closed; exit 1; }; fi; '
+        "fi"
+    )
+    return (
+        "set -eu; "
+        "STAMP=/var/lib/headless-phone/factory-lock-instance; "
+        f'[ "$(cat "$STAMP" 2>/dev/null || true)" = "{inst_token}" ] && exit 0; '
+        f"fuser={FACTORY_USER}; "
+        'if [ -r /etc/headless-phone/factory-user ]; then '
+        'cand=$(tr -d "[:space:]" < /etc/headless-phone/factory-user); '
+        '[ -n "$cand" ] && fuser="$cand"; '
+        "fi; "
+        "fail_closed() { "
+        "install -d -m 0755 /etc/ssh/sshd_config.d; "
+        'printf "%s\\n" "# Fail-closed: factory account lock failed" "PasswordAuthentication no" '
+        "> /etc/ssh/sshd_config.d/00-headless-factory-lock-fail.conf; "
+        "chmod 0644 /etc/ssh/sshd_config.d/00-headless-factory-lock-fail.conf; "
+        "}; "
+        'if ! printf "%s" "$fuser" | grep -Eq "^[a-z_][a-z0-9_-]{0,31}$"; then fail_closed; exit 1; fi; '
+        f"{lock_clause}; "
+        "rm -f /etc/ssh/sshd_config.d/00-headless-factory-lock-fail.conf; "
+        "install -d -m 0755 /var/lib/headless-phone; "
+        f'printf "%s\\n" "{inst_token}" > "$STAMP"'
+    )
 
 
 def _indent_block(text: str, spaces: int) -> str:
@@ -218,29 +337,51 @@ def _build_wifi_ap_files(
 
 
 def build_seed(cfg: dict) -> dict[str, str]:
-    hostname = cfg.get("hostname")
+    raw_hostname = cfg.get("hostname")
+    hostname = str(raw_hostname).strip() if raw_hostname is not None else ""
+    if hostname and not HOSTNAME_RE.match(hostname):
+        raise SystemExit(
+            f"ERROR: invalid hostname {hostname!r} "
+            "(must be 1-63 ASCII letters, digits, or hyphens and cannot start or end with a hyphen)"
+        )
+
     username = str(cfg.get("user") or FACTORY_USER).strip()
-    if not re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}", username):
+    if username == "root":
+        raise SystemExit(
+            "ERROR: username 'root' is not allowed because sshd ships with PermitRootLogin no and root is locked; "
+            "choose a non-root sudo user (e.g. 'pixel' or 'ops')"
+        )
+    if not USERNAME_RE.match(username):
         raise SystemExit(f"ERROR: invalid Linux username: {username!r}")
 
-    password = cfg.get("password")
+    raw_password = cfg.get("password")
+    password: str | None = None
+    if raw_password is not None:
+        password = str(raw_password)
+        if password == "":
+            raise SystemExit("ERROR: password cannot be empty (omit --password/password to keep existing password)")
     ssh_keys = validate_ssh_keys(list(cfg.get("ssh_authorized_keys") or []))
     disable_pwauth = bool(cfg.get("disable_password_auth", False))
     if disable_pwauth and not ssh_keys:
         raise SystemExit("ERROR: disable_password_auth requires at least one valid SSH public key")
+    if username != FACTORY_USER and password is None and not ssh_keys:
+        raise SystemExit(
+            f"ERROR: creating custom admin user {username!r} locks the factory account — "
+            "provide a non-empty password or at least one valid SSH public key so you are not locked out"
+        )
 
     instance_id = cfg.get("instance_id") or f"headless-{uuid.uuid4().hex[:12]}"
 
     # meta-data
     meta_lines = [f"instance-id: {yaml_scalar(str(instance_id))}"]
     if hostname:
-        meta_lines.append(f"local-hostname: {yaml_scalar(str(hostname))}")
+        meta_lines.append(f"local-hostname: {yaml_scalar(hostname)}")
     meta_data = "\n".join(meta_lines) + "\n"
 
     # user-data (cloud-config)
     ud: list[str] = ["#cloud-config"]
     if hostname:
-        ud.append(f"hostname: {yaml_scalar(str(hostname))}")
+        ud.append(f"hostname: {yaml_scalar(hostname)}")
         ud.append("manage_etc_hosts: true")
 
     ud.append(f"ssh_pwauth: {'false' if disable_pwauth else 'true'}")
@@ -260,8 +401,14 @@ def build_seed(cfg: dict) -> dict[str, str]:
         ud.append("  expire: false")
         ud.append("  users:")
         ud.append(f"    - name: {yaml_scalar(username)}")
-        ud.append(f"      password: {yaml_scalar(str(password))}")
+        ud.append(f"      password: {yaml_scalar(password)}")
         ud.append("      type: text")
+
+    # Lock the image's actual factory account early in cloud-init bootcmd (before ssh.service starts)
+    # whenever switching users or providing explicit login credentials on a potentially custom DEFAULT_USER build.
+    if username != FACTORY_USER or password is not None or ssh_keys:
+        ud.append("bootcmd:")
+        ud.append(f"  - {yaml_scalar(_build_early_factory_lock_cmd(username, str(instance_id)))}")
 
     wifi_mode = str(cfg.get("wifi_mode") or "client").strip().lower()
     if wifi_mode not in ("client", "ap"):
@@ -360,10 +507,6 @@ def build_seed(cfg: dict) -> dict[str, str]:
         # (consistent across INSTALL_DOCKER=0/1 and devices with varying hardware groups).
         f'for g in docker kvm audio video render; do if getent group "$g" >/dev/null; then usermod -aG "$g" {username}; fi; done',
     ]
-    # If the operator creates a different admin username, lock the factory default account
-    # so the default password does not remain active alongside the new account.
-    if username != FACTORY_USER:
-        runcmd.append(f"passwd -l {FACTORY_USER}")
     if has_wifi_ap:
         runcmd.append(
             "systemctl daemon-reload && (networkctl reload 2>/dev/null || true) && (networkctl reconfigure wlan0 2>/dev/null || true) && systemctl enable --now --no-block headless-wifi-ap.service"
@@ -435,6 +578,13 @@ def write_seed_dir(out_dir: Path, files: dict[str, str]) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     if os.name == "posix":
         os.chmod(out_dir, 0o700)
+    # Remove obsolete optional seed files (such as stale Wi-Fi credentials in network-config)
+    # when regenerating into an existing seed directory.
+    for obsolete in ("network-config",):
+        if obsolete not in files:
+            stale = out_dir / obsolete
+            if stale.exists() or stale.is_symlink():
+                stale.unlink()
     for name, content in files.items():
         p = out_dir / name
         p.write_text(content, encoding="utf-8", newline="\n")

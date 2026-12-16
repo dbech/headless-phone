@@ -49,6 +49,10 @@ export function buildKismetPostBootCommand(cfg: Pick<HeadlessConfig, "username" 
   const ref = cfg.kismet.pinnedRef.trim();
   const sha = cfg.kismet.pinnedArchiveSha256.trim().toLowerCase();
   const args = buildKismetSetupArgs(cfg).join(" ");
+  const operatorUser = cfg.username.trim() || FACTORY_USER;
+  if (!/^[a-z_][a-z0-9_-]{0,31}$/.test(operatorUser) || operatorUser === "root" || operatorUser === "kismet") {
+    throw new Error(`Invalid operator username for Kismet post-boot command: '${operatorUser}'`);
+  }
   return (
     `(set -euo pipefail; ` +
     `TMP_DIR="$(mktemp -d /tmp/headless-kismet-src-XXXXXX)"; ` +
@@ -56,7 +60,10 @@ export function buildKismetPostBootCommand(cfg: Pick<HeadlessConfig, "username" 
     `curl -fsSL "https://github.com/dbech/headless-phone/archive/${ref}.tar.gz" -o "$TMP_DIR/repo.tar.gz"; ` +
     `printf '%s  %s\\n' '${sha}' "$TMP_DIR/repo.tar.gz" | sha256sum -c -; ` +
     `tar -xzf "$TMP_DIR/repo.tar.gz" -C "$TMP_DIR" --strip-components=1; ` +
-    `sudo bash "$TMP_DIR/examples/kismet/setup.sh" ${args})`
+    `sudo sh -c 'if id kismet >/dev/null 2>&1 && id -nG kismet 2>/dev/null | grep -qw sudo; then echo "ERROR: refusing to run kismet.service as sudo-privileged account kismet" >&2; exit 1; fi; if ! id kismet >/dev/null 2>&1 && getent group kismet >/dev/null 2>&1; then useradd --system --home-dir /var/lib/headless-kismet --shell /usr/sbin/nologin -g kismet kismet; fi'; ` +
+    `sudo env HEADLESS_OPERATOR_USER=${operatorUser} bash "$TMP_DIR/examples/kismet/setup.sh" ${args}; ` +
+    `sudo sh -c 'if [ -d /var/lib/headless-kismet/.kismet ] && [ ! -L /var/lib/headless-kismet/.kismet ]; then chmod 0700 /var/lib/headless-kismet/.kismet; fi'; ` +
+    `if id ${operatorUser} >/dev/null 2>&1 && getent group kismet >/dev/null 2>&1; then sudo usermod -aG kismet ${operatorUser}; fi)`
   );
 }
 
@@ -78,7 +85,7 @@ export function getNodeYamlUnsupportedSettings(
     gaps.push("eth*-only static IP scoping (tools/mkconfig.py applies static_ip to both en* and eth*)");
   }
   if (cfg.disablePasswordAuth && (cfg.username.trim() || FACTORY_USER) === FACTORY_USER && !cfg.password && cfg.lockFactoryPassword) {
-    gaps.push("Locking factory 'pixel' password (use exported user-data directly or add passwd -l pixel to runcmd)");
+    gaps.push("Locking factory 'pixel' password (use exported user-data directly for early bootcmd locking)");
   }
   if (cfg.frigate.enabled) {
     const dev = options?.device;

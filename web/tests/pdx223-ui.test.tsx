@@ -109,7 +109,7 @@ describe("Sony Xperia 1 IV (pdx223 / XQ-CT72) UI flows", () => {
     expect(screen.getByText(/kismet-bootstrap\.timer/)).toBeTruthy();
     expect(screen.getByText(/Post-boot Kismet command \(run on phone\)/)).toBeTruthy();
     expect(
-      screen.getAllByText(/sha256sum -c -[\s\S]*--user pixel --bind-address 127\.0\.0\.1 --wifi-scan --enable-bluetooth --force-config/).length
+      screen.getAllByText(/sha256sum -c -[\s\S]*--user kismet --bind-address 127\.0\.0\.1 --wifi-scan --enable-bluetooth --force-config/).length
     ).toBeGreaterThanOrEqual(1);
     expect(screen.getByText(/OMIT '--config node\.yaml'/)).toBeTruthy();
   });
@@ -139,7 +139,7 @@ describe("Sony Xperia 1 IV (pdx223 / XQ-CT72) UI flows", () => {
         vbmeta_a: 65536,
         userdata: 200 * 1024 * 1024 * 1024,
       },
-      serialno: "QV7701SECG",
+      serialno: "PDX223TEST01",
     });
 
     render(
@@ -225,7 +225,7 @@ describe("Sony Xperia 1 IV (pdx223 / XQ-CT72) UI flows", () => {
         vbmeta_a: 65536,
         userdata: 200 * 1024 * 1024 * 1024,
       },
-      serialno: "QV7701SECG",
+      serialno: "PDX223TEST01",
     });
     expect(preflight.recommendedSlot).toBe("a");
 
