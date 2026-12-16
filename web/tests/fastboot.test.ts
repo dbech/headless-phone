@@ -1070,7 +1070,7 @@ describe("Preflight & anti-rollback evaluation", () => {
       device: pdx223,
       product: "XQ-CT72",
       versionBootloader: "8450-0001_X_Boot_SM8450_LA2.0_U_200",
-      serialno: "QV7701SECG",
+      serialno: "PDX223TEST01",
       partitionSizes: {
         boot_a: 100663296,
         vendor_boot_a: 100663296,
@@ -1089,7 +1089,7 @@ describe("Preflight & anti-rollback evaluation", () => {
       product: "XQ-CT72",
       currentSlot: "b",
       versionBootloader: "8450-0001_X_Boot_SM8450_LA2.0_U_200",
-      serialno: "QV7701SECG",
+      serialno: "PDX223TEST01",
       partitionSizes: {
         boot_a: 100663296,
         vendor_boot_a: 100663296,
@@ -1111,7 +1111,7 @@ describe("Preflight & anti-rollback evaluation", () => {
     expect(report.warnings).toHaveLength(1);
     expect(report.warnings[0]).not.toMatch(/experimental profile/i);
     expect(report.warnings[0]).toMatch(/slot retries/i);
-    expect(report.predictedFallbackHostname).toBe("pdx223-01secg");
+    expect(report.predictedFallbackHostname).toBe("pdx223-test01");
 
     // Exact-case product alias XQ-CT54 passes; wrong-case xq-ct54 is rejected (matching tools/flash.py)
     const exactAlias = evaluatePreflight({
@@ -1307,7 +1307,7 @@ describe("Pre-flash boot image, AVB v1.0 hash footer, live partition presence, a
         dtbo_a: 25165824,
         userdata: 200 * 1024 * 1024 * 1024,
       },
-      serialno: "QV7701SECG",
+      serialno: "PDX223TEST01",
     });
 
     await expect(
@@ -1370,7 +1370,7 @@ describe("Pre-flash boot image, AVB v1.0 hash footer, live partition presence, a
         dtbo_a: dtboPartSize,
         userdata: 200 * 1024 * 1024 * 1024,
       },
-      serialno: "QV7701SECG",
+      serialno: "PDX223TEST01",
     });
 
     // Valid AVB-footered set builds cleanly

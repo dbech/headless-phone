@@ -2933,7 +2933,7 @@ def mark_successful(
         print(f"{log_prefix} ERROR: {exc}", file=sys.stderr)
         return 1
 
-    if backend in ("devinfo", "gpt-ab") and not inspect_only:
+    if backend in ("devinfo", "gpt-ab", "bcb") and not inspect_only:
         bl = bootloader if bootloader is not None else read_bootloader_version(log_prefix=log_prefix)
         bl_ok, bl_reason = check_bootloader_allowlist(
             allow_bootloaders,

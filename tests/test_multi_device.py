@@ -853,7 +853,7 @@ class TriageCaptureKitTests(unittest.TestCase):
             )
         )
         adb_pdx = {
-            "serial": "QV7701SECG",
+            "serial": "PDX223TEST01",
             "props": {"ro.product.device": "pdx223", "ro.product.model": "Sony Xperia 1 IV"},
             "cmdline": "",
             "bootconfig": "",

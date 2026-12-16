@@ -343,7 +343,7 @@ def main(argv: list[str] | None = None) -> int:
 
     slot = 0 if suffix == "_a" else 1
 
-    if backend in ("devinfo", "gpt-ab") and not args.inspect:
+    if backend in ("devinfo", "gpt-ab", "bcb") and not args.inspect:
         bl_ok, bl_reason = check_bootloader_allowlist(
             allow_bootloaders,
             read_bootloader_version(),

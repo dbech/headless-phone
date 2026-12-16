@@ -792,6 +792,7 @@ typedef struct {
     int stream_chunks;
     int signaling;
     int is_done;
+    int abandoned;
     int timed_out;
     int has_error;
     char *error_msg;
@@ -814,6 +815,10 @@ static void signal_stream_done(stream_state_t *st) {
 static void on_stream_chunk(void *cb_data, const LiteRtLmStreamChunk *chunk) {
     stream_state_t *st = (stream_state_t *)cb_data;
     if (!st || !st->api || !chunk) return;
+    if (__atomic_load_n(&st->abandoned, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&st->signaling, __ATOMIC_ACQUIRE)) {
+        return;
+    }
 
     const char *err = NULL;
     if (st->api->chunk_get_error && st->api->chunk_get_error(chunk, &err) == 0 && err && err[0]) {
@@ -927,18 +932,9 @@ static LiteRtLmStatusCode wait_stream_complete(
                 }
             }
         }
+        __atomic_store_n(&st->abandoned, 1, __ATOMIC_RELEASE);
         if (wst == 0) wst = 13 /* INTERNAL */;
-        if (!st->has_error) {
-            const char *msg = (wst == 4) ? "stream timed out waiting for final callback"
-                                         : "stream ended without final callback";
-            st->has_error = 1;
-            char *copy = (char *)malloc(strlen(msg) + 1);
-            if (copy) {
-                memcpy(copy, msg, strlen(msg) + 1);
-                if (st->error_msg) free(st->error_msg);
-                st->error_msg = copy;
-            }
-        }
+        /* Never read or mutate callback-owned has_error/error_msg here when is_done is not yet confirmed. */
         return wst;
     }
     /* Terminal callback already fired; drain any trailing post-callback session cleanup. */
@@ -1366,22 +1362,27 @@ static int cmd_generate(int argc, char **argv) {
             }
             LiteRtLmStatusCode wst = wait_stream_complete(&api, conv, &sst);
             double gen_ms = now_ms() - t0;
-            close(sst.done_fd);
+            int finished_cb = __atomic_load_n(&sst.is_done, __ATOMIC_ACQUIRE);
 
-            if (sst.timed_out) {
+            if (sst.timed_out || !finished_cb) {
+                const char *emsg = (finished_cb && sst.has_error && sst.error_msg)
+                                       ? sst.error_msg
+                                       : ((wst == 4) ? "stream timed out waiting for final callback"
+                                                     : "stream ended without final callback");
                 fprintf(stderr, "[headless-lm-worker] stream timed out (%d): %s; retiring worker without blocking teardown\n",
-                        wst, sst.error_msg ? sst.error_msg : last_err(&api));
+                        wst, emsg);
                 fflush(stderr);
                 close(pfd);
                 syscall(SYS_exit_group, 1);
             }
+            close(sst.done_fd);
             if (sst.has_error) {
                 fprintf(stderr, "[headless-lm-worker] stream error: %s\n", sst.error_msg ? sst.error_msg : "(unknown)");
                 if (sst.error_msg) free(sst.error_msg);
                 api.conv_delete(conv);
                 goto cleanup;
             }
-            if (wst != 0 || !__atomic_load_n(&sst.is_done, __ATOMIC_ACQUIRE)) {
+            if (wst != 0) {
                 fprintf(stderr, "[headless-lm-worker] conversation stream did not complete cleanly (%d): %s\n", wst, last_err(&api));
                 api.conv_delete(conv);
                 goto cleanup;
@@ -1538,20 +1539,28 @@ static int cmd_serve(int argc, char **argv) {
                 LiteRtLmStatusCode wst = wait_stream_complete(&api, conv, &sst);
                 double gen_ms = now_ms() - t0;
                 int finished_cb = __atomic_load_n(&sst.is_done, __ATOMIC_ACQUIRE);
+                if (sst.timed_out || !finished_cb) {
+                    /* Never access or free callback-owned error_msg or close done_fd when !finished_cb:
+                     * a late callback may still run concurrently before exit_group terminates all threads. */
+                    const char *emsg = (finished_cb && sst.has_error && sst.error_msg)
+                                           ? sst.error_msg
+                                           : ((wst == 4) ? "stream timed out waiting for final callback"
+                                                         : "stream ended without final callback");
+                    dprintf(pfd, "{\"event\":\"error\",\"code\":%d,\"message\":", wst != 0 ? wst : 13);
+                    write_json_escaped(pfd, emsg);
+                    write_exact(pfd, "}\n", 2);
+                    fflush(stderr);
+                    close(pfd);
+                    syscall(SYS_exit_group, 1);
+                }
                 close(sst.done_fd);
-                if (sst.timed_out || sst.has_error || wst != 0 || !finished_cb) {
+                if (sst.has_error || wst != 0) {
                     const char *emsg = sst.error_msg ? sst.error_msg
                                                      : (wst != 0 ? last_err(&api) : "incomplete stream");
                     dprintf(pfd, "{\"event\":\"error\",\"code\":%d,\"message\":", wst != 0 ? wst : 13);
                     write_json_escaped(pfd, emsg);
                     write_exact(pfd, "}\n", 2);
                     if (sst.error_msg) free(sst.error_msg);
-                    if (sst.timed_out || !finished_cb) {
-                        /* Never reuse a cancelled/timed-out conversation or enter blocking conv_delete teardown. */
-                        fflush(stderr);
-                        close(pfd);
-                        syscall(SYS_exit_group, 1);
-                    }
                 } else {
                     LiteRtLmBenchmarkInfo *bi = NULL;
                     if (o.benchmark && api.conv_get_benchmark_info) api.conv_get_benchmark_info(conv, &bi);

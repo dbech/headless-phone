@@ -196,7 +196,10 @@ describe("cloud-init NoCloud seed generation (tools/mkconfig.py parity + extensi
     expect(seed["user-data"]).toContain(
       '"for g in docker kvm audio video render; do if getent group \\"$g\\" >/dev/null; then usermod -aG \\"$g\\" ops; fi; done"'
     );
-    expect(seed["user-data"]).toContain('"passwd -l pixel"');
+    expect(seed["user-data"]).toContain("bootcmd:");
+    expect(seed["user-data"]).toContain("/etc/headless-phone/factory-user");
+    expect(seed["user-data"]).toContain('passwd -l \\"$fuser\\"');
+    expect(seed["user-data"]).toContain("00-headless-factory-lock-fail.conf");
   });
 
   it("renders Netplan v2 with single-adapter static IP, route metrics, country code, and WPA3 SAE", () => {
@@ -334,10 +337,13 @@ describe("cloud-init NoCloud seed generation (tools/mkconfig.py parity + extensi
     cfg.kismet.pinnedRef = "v0.5.0";
     cfg.kismet.pinnedArchiveSha256 = "d".repeat(64);
 
-    // Rejected when device does not support Kismet or tag predates examples/kismet/
+    // Rejected when device does not support Kismet, tag predates examples/kismet/, or username collides with kismet daemon
     expect(() => buildNoCloudSeed(cfg, { kismetSupported: false })).toThrow(/does not support/i);
     const cfgOld = { ...cfg, kismet: { ...cfg.kismet, pinnedRef: "v0.4.0" } };
     expect(() => buildNoCloudSeed(cfgOld, { kismetSupported: true })).toThrow(/predates examples\/kismet/i);
+    const cfgKismetUser = { ...cfg, username: "kismet" };
+    expect(validateHeadlessConfig(cfgKismetUser, { kismetSupported: true }).valid).toBe(false);
+    expect(() => buildKismetPostBootCommand(cfgKismetUser)).toThrow(/Invalid operator username/i);
 
     // Default loopback + Wi-Fi scan + Bluetooth mode emits no plaintext HTTP warning
     const vDefault = validateHeadlessConfig(cfg, { kismetSupported: true });
@@ -359,8 +365,10 @@ describe("cloud-init NoCloud seed generation (tools/mkconfig.py parity + extensi
     expect(seed["user-data"]).toContain("EXPECTED_SHA256=");
     expect(seed["user-data"]).toContain("examples/kismet/setup.sh");
     expect(seed["user-data"]).toContain(
-      'bash "${TMP_DIR}/examples/kismet/setup.sh" --user ops --bind-address 0.0.0.0 --wifi-scan --enable-bluetooth --force-config'
+      'HEADLESS_OPERATOR_USER=ops bash "${TMP_DIR}/examples/kismet/setup.sh" --user kismet --bind-address 0.0.0.0 --wifi-scan --enable-bluetooth --force-config'
     );
+    expect(seed["user-data"]).toContain("chmod 0700 /var/lib/headless-kismet/.kismet");
+    expect(seed["user-data"]).toContain("usermod -aG kismet ops");
     expect(seed["user-data"]).not.toContain("--portable");
     expect(seed["user-data"]).not.toContain("--ap-mode");
     expect(seed["user-data"]).toContain('verify_local_listener_pid("0.0.0.0", 2501, int(sys.argv[1]), exact_bind=True)');
@@ -396,8 +404,12 @@ describe("cloud-init NoCloud seed generation (tools/mkconfig.py parity + extensi
     expect(postBootCmd).toContain("d".repeat(64));
     expect(postBootCmd).toContain("sha256sum -c -");
     expect(postBootCmd).toContain(
-      'sudo bash "$TMP_DIR/examples/kismet/setup.sh" --user ops --bind-address 0.0.0.0 --wifi-scan --enable-bluetooth --force-config'
+      'sudo env HEADLESS_OPERATOR_USER=ops bash "$TMP_DIR/examples/kismet/setup.sh" --user kismet --bind-address 0.0.0.0 --wifi-scan --enable-bluetooth --force-config'
     );
+    expect(postBootCmd).toContain(
+      `sudo sh -c 'if [ -d /var/lib/headless-kismet/.kismet ] && [ ! -L /var/lib/headless-kismet/.kismet ]; then chmod 0700 /var/lib/headless-kismet/.kismet; fi'`
+    );
+    expect(postBootCmd).toContain("sudo usermod -aG kismet ops");
     if (process.platform !== "win32") {
       const postRes = spawnSync("bash", ["-n"], { input: postBootCmd, encoding: "utf8" });
       expect(postRes.status, postRes.stderr).toBe(0);
@@ -427,7 +439,7 @@ describe("cloud-init NoCloud seed generation (tools/mkconfig.py parity + extensi
     expect(vLoop.warnings.some((w) => w.includes("external USB-C"))).toBe(true);
     const seedLoop = buildNoCloudSeed(cfgLoop, { kismetSupported: true, instanceId: "headless-kismet02" });
     expect(seedLoop["user-data"]).toContain(
-      'bash "${TMP_DIR}/examples/kismet/setup.sh" --user pixel --bind-address 127.0.0.1 --no-bluetooth --force-config'
+      'HEADLESS_OPERATOR_USER=pixel bash "${TMP_DIR}/examples/kismet/setup.sh" --user kismet --bind-address 127.0.0.1 --no-bluetooth --force-config'
     );
     expect(seedLoop["user-data"]).toContain(
       'verify_local_listener_pid("127.0.0.1", 2501, int(sys.argv[1]), exact_bind=True)'

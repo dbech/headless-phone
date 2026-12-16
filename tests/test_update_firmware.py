@@ -675,7 +675,8 @@ class TestUpdateFirmwareValidation(unittest.TestCase):
                 )
             self.assertEqual(rc, 0)
             bl_ver_queries = [c for c in fake_dev.calls if c[-2:] == ["getvar", "version-bootloader"]]
-            self.assertEqual(len(bl_ver_queries), 2)
+            # 1 pre-flash anti-rollback check + 2 post-reboot verification checks (pass 1 & pass 2).
+            self.assertEqual(len(bl_ver_queries), 3)
 
             # With --expected-bootloader, stale bootloader after pass 1 still aborts BEFORE pass 2
             stale_dev = FakePixelFastboot(
@@ -1298,6 +1299,8 @@ class TestUpdateFirmwarePlanAndExecution(unittest.TestCase):
                     return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="slot-count: 2\n")
                 if cmd[-2:] == ["getvar", "unlocked"]:
                     return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="unlocked: yes\n")
+                if cmd[-2:] == ["getvar", "version-bootloader"]:
+                    return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="version-bootloader: slider-16.0-11111111\n")
                 if cmd[-2:] == ["getvar", "current-slot"]:
                     return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="current-slot: a\n")
                 # Fail on first bootloader flash
@@ -1311,8 +1314,8 @@ class TestUpdateFirmwarePlanAndExecution(unittest.TestCase):
                 with self.assertRaises(SystemExit) as ctx:
                     ufw.main(["--firmware-dir", str(fw), "--reboot-wait", "0"])
             self.assertIn("exit code 1", str(ctx.exception))
-            # Stopped right after the 1st mutating command (devices + 4 getvars + 1 failed flash = 6)
-            self.assertEqual(len(executed), 6)
+            # Stopped right after the 1st mutating command (devices + 5 getvars + 1 failed flash = 7)
+            self.assertEqual(len(executed), 7)
 
     def test_slot_successful_note_in_help_text(self) -> None:
         help_text = ufw.build_arg_parser().format_help()
@@ -1590,7 +1593,7 @@ class TestSafetyGuardrail(unittest.TestCase):
 
             # Connected Sony Xperia device without --device also fails fast before any flash
             fw = create_firmware_dir(pathlib.Path(td) / "raven-fw", board="raven")
-            fake_sony = FakePixelFastboot(serial="QV7701SECG", product="XQ-CT72")
+            fake_sony = FakePixelFastboot(serial="PDX223TEST01", product="XQ-CT72")
             with (
                 mock.patch.object(ufw, "find_fastboot", return_value="fastboot"),
                 mock.patch.object(ufw.subprocess, "run", side_effect=fake_sony),
@@ -1602,7 +1605,7 @@ class TestSafetyGuardrail(unittest.TestCase):
                 fake_sony.calls,
                 [
                     ["fastboot", "devices"],
-                    ["fastboot", "-s", "QV7701SECG", "getvar", "product"],
+                    ["fastboot", "-s", "PDX223TEST01", "getvar", "product"],
                 ],
             )
 
@@ -1701,6 +1704,83 @@ class TestSafetyGuardrail(unittest.TestCase):
                         with self.assertRaises(SystemExit) as ctx:
                             ufw.assert_supported_firmware_device(bad_prof)
                         self.assertIn("Pixel/GrapheneOS", str(ctx.exception))
+
+    def test_bootloader_downgrade_guard_blocks_older_and_unorderable_before_any_write(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            fw = create_firmware_dir(
+                pathlib.Path(td) / "fw",
+                board="raven",
+                bootloader_name="bootloader-raven-slider-16.4-14091529.img",
+                version_bootloader="slider-16.4-14091529",
+            )
+            # 1. Newer live bootloader -> refuse BEFORE any flash command
+            newer_dev = FakePixelFastboot(
+                serial="DEV1",
+                product="raven",
+                slot_bootloaders={"a": "slider-17.0-15681480", "b": "slider-17.0-15681480"},
+                new_bootloader_version="slider-16.4-14091529",
+            )
+            with (
+                mock.patch.object(ufw, "find_fastboot", return_value="fastboot"),
+                mock.patch.object(ufw.subprocess, "run", side_effect=newer_dev),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                with self.assertRaises(SystemExit) as ctx:
+                    ufw.main(["--firmware-dir", str(fw), "--skip-super", "--reboot-wait", "0"])
+            self.assertIn("downgrade", str(ctx.exception).lower())
+            self.assertFalse(any("flash" in c for c in newer_dev.calls))
+
+            # 2. Unorderable / different-family live bootloader -> fail closed BEFORE any flash command
+            weird_dev = FakePixelFastboot(
+                serial="DEV1",
+                product="raven",
+                slot_bootloaders={"a": "custom-unparseable", "b": "custom-unparseable"},
+                new_bootloader_version="slider-16.4-14091529",
+            )
+            with (
+                mock.patch.object(ufw, "find_fastboot", return_value="fastboot"),
+                mock.patch.object(ufw.subprocess, "run", side_effect=weird_dev),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                with self.assertRaises(SystemExit) as ctx:
+                    ufw.main(["--firmware-dir", str(fw), "--skip-super", "--reboot-wait", "0"])
+            self.assertIn("anti-rollback", str(ctx.exception).lower())
+            self.assertFalse(any("flash" in c for c in weird_dev.calls))
+
+            # 3. Same-version re-flash passes cleanly without override
+            same_dev = FakePixelFastboot(
+                serial="DEV1",
+                product="raven",
+                slot_bootloaders={"a": "slider-16.4-14091529", "b": "slider-16.4-14091529"},
+                new_bootloader_version="slider-16.4-14091529",
+            )
+            with (
+                mock.patch.object(ufw, "find_fastboot", return_value="fastboot"),
+                mock.patch.object(ufw.subprocess, "run", side_effect=same_dev),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                rc = ufw.main(["--firmware-dir", str(fw), "--skip-super", "--reboot-wait", "0"])
+            self.assertEqual(rc, 0)
+
+            # 4. Explicit --allow-bootloader-downgrade permits proceeding with warning
+            override_dev = FakePixelFastboot(
+                serial="DEV1",
+                product="raven",
+                slot_bootloaders={"a": "slider-17.0-15681480", "b": "slider-17.0-15681480"},
+                new_bootloader_version="slider-16.4-14091529",
+            )
+            err_buf = io.StringIO()
+            with (
+                mock.patch.object(ufw, "find_fastboot", return_value="fastboot"),
+                mock.patch.object(ufw.subprocess, "run", side_effect=override_dev),
+                contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stderr(err_buf),
+            ):
+                rc = ufw.main(
+                    ["--firmware-dir", str(fw), "--skip-super", "--allow-bootloader-downgrade", "--reboot-wait", "0"]
+                )
+            self.assertEqual(rc, 0)
+            self.assertIn("--allow-bootloader-downgrade", err_buf.getvalue())
 
 
 if __name__ == "__main__":

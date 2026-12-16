@@ -15,7 +15,7 @@ sys.path.insert(0, str(REPO_ROOT / "tools"))
 import mkconfig  # noqa: E402
 
 
-SAMPLE_KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKeyDataForHeadlessPhoneTesting123456 test@host"
+SAMPLE_KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA test@host"
 
 
 class TestMkConfig(unittest.TestCase):
@@ -61,7 +61,10 @@ class TestMkConfig(unittest.TestCase):
             '"for g in docker kvm audio video render; do if getent group \\"$g\\" >/dev/null; then usermod -aG \\"$g\\" ops; fi; done"',
             files["user-data"],
         )
-        self.assertIn('"passwd -l pixel"', files["user-data"])
+        self.assertIn("bootcmd:", files["user-data"])
+        self.assertIn("/etc/headless-phone/factory-user", files["user-data"])
+        self.assertIn('passwd -l \\"$fuser\\"', files["user-data"])
+        self.assertIn("00-headless-factory-lock-fail.conf", files["user-data"])
 
     def test_wifi_ssid_help_is_not_stale(self) -> None:
         res = subprocess.run(
@@ -188,6 +191,51 @@ class TestMkConfig(unittest.TestCase):
         ):
             with self.assertRaises(SystemExit, msg=f"Expected rejection for {bad_cfg!r}"):
                 mkconfig.build_seed(bad_cfg)
+
+    def test_ssh_lockout_guards_emoji_yaml_and_stale_network_cleanup(self) -> None:
+        import tempfile
+
+        # Lockout & wire-format SSH key guards
+        for bad_cfg in (
+            {"user": "ops"},  # custom user without password or SSH key
+            {"user": "root", "password": "secret"},  # root login disabled by sshd
+            {"password": ""},  # empty password
+            {"hostname": "-bad-host"},  # invalid hostname
+            {
+                "disable_password_auth": True,
+                "ssh_authorized_keys": ["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKeyDataForHeadlessPhoneTesting123456 bad"],
+            },  # invalid 65-char Base64
+            {
+                "disable_password_auth": True,
+                "ssh_authorized_keys": ["ssh-ed25519 AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA bad"],
+            },  # valid Base64, invalid SSH wire format
+        ):
+            with self.assertRaises(SystemExit, msg=f"Expected rejection for {bad_cfg!r}"):
+                mkconfig.build_seed(bad_cfg)
+
+        # Emoji / non-BMP UTF-8 values must not produce UTF-16 surrogates in YAML
+        emoji_files = mkconfig.build_seed({"wifi_ssid": "Lab📶Phone", "wifi_psk": "secret1234"})
+        nc = yaml.safe_load(emoji_files["network-config"])
+        aps = nc["wifis"]["wlan0"]["access-points"]
+        self.assertIn("Lab📶Phone", aps)
+
+        # Early bootcmd factory-account lock passes POSIX sh -n and scopes stamp per instance_id
+        seed_a = mkconfig.build_seed({"instance_id": "inst-1", "user": "ops", "ssh_authorized_keys": [SAMPLE_KEY]})
+        custom_files = mkconfig.build_seed({"instance_id": "inst-2", "user": "ops", "ssh_authorized_keys": [SAMPLE_KEY]})
+        ud_a = yaml.safe_load(seed_a["user-data"])
+        ud = yaml.safe_load(custom_files["user-data"])
+        self.assertIn("bootcmd", ud)
+        self.assertNotEqual(ud_a["bootcmd"][0], ud["bootcmd"][0])
+        sh_chk = subprocess.run(["sh", "-n"], input=ud["bootcmd"][0], text=True, capture_output=True, check=False)
+        self.assertEqual(sh_chk.returncode, 0, sh_chk.stderr)
+
+        # Regenerating into an existing seed dir without Wi-Fi removes stale network-config
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = pathlib.Path(td)
+            mkconfig.write_seed_dir(out_dir, emoji_files)
+            self.assertTrue((out_dir / "network-config").is_file())
+            mkconfig.write_seed_dir(out_dir, custom_files)
+            self.assertFalse((out_dir / "network-config").exists())
 
 
 if __name__ == "__main__":

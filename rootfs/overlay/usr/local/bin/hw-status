@@ -4,7 +4,7 @@
 Audits onboard hardware subsystems using lightweight kernel/sysfs/devnode probes
 without disturbing active workloads. On GS101 (Pixel 6 / 6 Pro) emits the full
 22-subsystem GS101 hardware matrix; on Tensor G5 Laguna (Pixel 10 Pro Fold /
-`rango` / `lga`) emits the full 28-subsystem Tensor G5 hardware matrix; on other
+`rango` / `lga`) emits the full 26-subsystem Tensor G5 hardware matrix; on other
 SoCs (e.g. Qualcomm SM8150 Pixel 4, SM8450 Xperia 1 IV) emits portable Linux
 subsystem checks driven by `/etc/headless-phone/device.conf`.
 

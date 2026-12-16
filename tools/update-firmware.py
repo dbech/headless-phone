@@ -137,6 +137,7 @@ FORBIDDEN_PARTITIONS = frozenset(
 
 SUPER_CHUNK_RE = re.compile(r"^super_(\d+)\.img$")
 BOOTLOADER_FILENAME_RE = re.compile(r"^bootloader-([A-Za-z0-9_]+)-(.+)\.img$", re.IGNORECASE)
+BOOTLOADER_VERSION_RE = re.compile(r"^([A-Za-z0-9_]+)-(\d+(?:\.\d+)*)-(\d+)$")
 RADIO_FILENAME_RE = re.compile(r"^radio-([A-Za-z0-9_]+)-(.+)\.img$", re.IGNORECASE)
 REQUIRE_LINE_RE = re.compile(r"^require\s+([A-Za-z0-9._-]+)\s*=\s*(.+)$")
 
@@ -1326,13 +1327,107 @@ def query_current_slot(fastboot: str, serial: str) -> str:
     return current_slot
 
 
+def parse_bootloader_version(version: str) -> tuple[str, tuple[int, ...], int] | None:
+    """Parse Pixel fastboot version-bootloader strings like 'slider-17.0-15681480'."""
+    m = BOOTLOADER_VERSION_RE.fullmatch(version.strip())
+    if not m:
+        return None
+    family = m.group(1).lower()
+    release_parts = tuple(int(part) for part in m.group(2).split("."))
+    build_num = int(m.group(3))
+    return family, release_parts, build_num
+
+
+def check_bootloader_not_downgrade(
+    live_version: str,
+    expected_versions: tuple[str, ...],
+    *,
+    allow_downgrade: bool = False,
+) -> None:
+    """Refuse bootloader downgrades or unorderable versions before flashing (anti-rollback protection)."""
+    live_clean = live_version.strip()
+    if not expected_versions:
+        raise SystemExit(
+            "ERROR: firmware bundle has no verified expected version-bootloader; refusing to flash"
+        )
+
+    expected_lower = {v.strip().lower() for v in expected_versions if v.strip()}
+    if live_clean and live_clean.lower() in expected_lower:
+        return
+
+    live_parsed = parse_bootloader_version(live_clean)
+    expected_desc = ", ".join(expected_versions)
+    if live_parsed is None:
+        if allow_downgrade:
+            print(
+                f"WARN: live version-bootloader '{live_clean}' could not be ordered against [{expected_desc}]; "
+                "proceeding because --allow-bootloader-downgrade was specified",
+                file=sys.stderr,
+            )
+            return
+        raise SystemExit(
+            f"ERROR: cannot safely compare live version-bootloader '{live_clean}' against bundle [{expected_desc}] "
+            "(unrecognized format); refusing to flash due to Tensor one-way anti-rollback risk "
+            "(pass --allow-bootloader-downgrade only if you have verified anti-rollback compatibility)"
+        )
+
+    live_family, live_rel, live_build = live_parsed
+    for exp in expected_versions:
+        exp_parsed = parse_bootloader_version(exp)
+        if exp_parsed is None:
+            if allow_downgrade:
+                print(
+                    f"WARN: bundle version-bootloader '{exp}' could not be ordered against live '{live_clean}'; "
+                    "proceeding because --allow-bootloader-downgrade was specified",
+                    file=sys.stderr,
+                )
+                return
+            raise SystemExit(
+                f"ERROR: cannot safely compare bundle version-bootloader '{exp}' against live '{live_clean}' "
+                "(unrecognized format); refusing to flash due to Tensor one-way anti-rollback risk "
+                "(pass --allow-bootloader-downgrade only if you have verified anti-rollback compatibility)"
+            )
+        exp_family, exp_rel, exp_build = exp_parsed
+        if exp_family != live_family:
+            if allow_downgrade:
+                print(
+                    f"WARN: bundle version-bootloader family '{exp}' differs from live '{live_clean}'; "
+                    "proceeding because --allow-bootloader-downgrade was specified",
+                    file=sys.stderr,
+                )
+                return
+            raise SystemExit(
+                f"ERROR: bootloader family mismatch — live device runs '{live_clean}' but bundle contains '{exp}'; "
+                "refusing to flash (pass --allow-bootloader-downgrade only if you have verified compatibility)"
+            )
+        max_len = max(len(live_rel), len(exp_rel))
+        live_rel_pad = live_rel + (0,) * (max_len - len(live_rel))
+        exp_rel_pad = exp_rel + (0,) * (max_len - len(exp_rel))
+        if (exp_rel_pad, exp_build) < (live_rel_pad, live_build):
+            if allow_downgrade:
+                print(
+                    f"WARN: flashing older bootloader '{exp}' over live '{live_clean}' because "
+                    "--allow-bootloader-downgrade was specified",
+                    file=sys.stderr,
+                )
+                return
+            raise SystemExit(
+                f"ERROR: refusing bootloader downgrade — connected device is already on '{live_clean}', "
+                f"which is newer than bundle '{exp}'. Flashing an older bootloader below the Tensor anti-rollback "
+                "level can permanently prevent the slot from booting "
+                "(pass --allow-bootloader-downgrade only if you have confirmed anti-rollback safety)"
+            )
+
+
 def verify_connected_device(
     fastboot: str,
     serial: str,
     bundle: FirmwareBundle,
     expected_device: str | None = None,
+    *,
+    allow_bootloader_downgrade: bool = False,
 ) -> tuple[str, str]:
-    """Verify product, slot-count=2, unlocked=yes, current-slot, and required partitions on the pinned device."""
+    """Verify product, slot-count=2, unlocked=yes, version-bootloader ordering, current-slot, and required partitions."""
     if not serial:
         raise SystemExit("ERROR: refusing to verify device without a pinned fastboot serial")
 
@@ -1368,6 +1463,13 @@ def verify_connected_device(
             f"ERROR: connected device '{serial}' reports unlocked={unlocked!r}; "
             "bootloader must be unlocked (unlocked=yes) before updating firmware"
         )
+
+    live_bootloader = query_fastboot_var(fastboot, serial, "version-bootloader").strip()
+    check_bootloader_not_downgrade(
+        live_bootloader,
+        bundle.expected_bootloader_versions,
+        allow_downgrade=allow_bootloader_downgrade,
+    )
 
     current_slot = query_current_slot(fastboot, serial)
     verify_required_partitions(fastboot, serial, bundle, current_slot)
@@ -1602,6 +1704,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--allow-bootloader-downgrade",
+        action="store_true",
+        help=(
+            "Override the anti-rollback bootloader version guard (DANGEROUS: flashing a bootloader "
+            "older than the device's one-way Tensor anti-rollback level can prevent booting)"
+        ),
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="Validate all images and print fastboot commands without executing them",
@@ -1647,7 +1757,13 @@ def main(argv: list[str] | None = None) -> int:
     restore_slot = args.slot
     if not args.dry_run:
         pinned_serial = resolve_device_serial(fastboot, pinned_serial)
-        product, initial_slot = verify_connected_device(fastboot, pinned_serial, bundle, args.device)
+        product, initial_slot = verify_connected_device(
+            fastboot,
+            pinned_serial,
+            bundle,
+            args.device,
+            allow_bootloader_downgrade=args.allow_bootloader_downgrade,
+        )
         print(
             f"Verified connected fastboot device: serial={pinned_serial}, product={product}, "
             f"unlocked=yes, slot-count=2, current-slot={initial_slot}"

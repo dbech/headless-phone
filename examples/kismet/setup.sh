@@ -49,7 +49,10 @@
 #   --gps-mode MODE     GPS source: auto (default: onboard GNSS via gnss-ctl if ready, else off),
 #                       off, gnss, pixel-gnss (alias), or gpsd
 #   --gnss-port N       Loopback TCP port for onboard GNSS NMEA bridge (default: 10110)
-#   --user NAME         Non-root user that owns Kismet logs & runs kismet.service (default: SUDO_USER or pixel)
+#   --user NAME         Non-root service user that owns Kismet logs & runs kismet.service (default: kismet)
+#   --operator-user NAME
+#                       Interactive non-root SSH user granted kismet-group access for kismet-tui
+#                       (also read from HEADLESS_OPERATOR_USER; default: SUDO_USER or non-factory sudo user)
 #   --no-companion      Do not install/enable kismet-companion.service (RGB LED, buttons, display)
 #   --no-led            Disable RGB status LED output in kismet-companion.service
 #   --no-buttons        Disable physical button listener in kismet-companion.service
@@ -100,6 +103,8 @@ SDR_MODE="auto"
 GPS_MODE="auto"
 GNSS_PORT="10110"
 KISMET_USER=""
+KISMET_USER_EXPLICIT="0"
+OPERATOR_USER_ARG="${HEADLESS_OPERATOR_USER:-}"
 ENABLE_COMPANION="1"
 NO_LED="0"
 NO_BUTTONS="0"
@@ -110,7 +115,7 @@ DO_TEARDOWN="0"
 HAS_CONFIG_OVERRIDE_FLAG="0"
 
 usage() {
-  sed -n '2,60p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,63p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 while [[ $# -gt 0 ]]; do
@@ -249,6 +254,12 @@ while [[ $# -gt 0 ]]; do
     --user)
       [[ $# -ge 2 ]] || { echo "ERROR: $1 requires a value" >&2; exit 2; }
       KISMET_USER="$2"
+      KISMET_USER_EXPLICIT="1"
+      shift 2
+      ;;
+    --operator-user)
+      [[ $# -ge 2 ]] || { echo "ERROR: $1 requires a value" >&2; exit 2; }
+      OPERATOR_USER_ARG="$2"
       shift 2
       ;;
     --no-companion)
@@ -374,15 +385,9 @@ if [[ -f "${SITE_CONF}" && "${FORCE_CONFIG}" == "0" && "${HAS_CONFIG_OVERRIDE_FL
   exit 2
 fi
 
-# Resolve the non-root user that will run kismet.service and own logs.
+# Default to a dedicated unprivileged 'kismet' service account instead of a passwordless-sudo admin user.
 if [[ -z "${KISMET_USER}" ]]; then
-  if [[ -n "${SUDO_USER:-}" && "${SUDO_USER}" != "root" ]] && id "${SUDO_USER}" >/dev/null 2>&1; then
-    KISMET_USER="${SUDO_USER}"
-  elif id pixel >/dev/null 2>&1; then
-    KISMET_USER="pixel"
-  else
-    KISMET_USER="kismet"
-  fi
+  KISMET_USER="kismet"
 fi
 
 if ! [[ "${KISMET_USER}" =~ ^[A-Za-z_][A-Za-z0-9_.-]{0,31}$ ]]; then
@@ -390,12 +395,36 @@ if ! [[ "${KISMET_USER}" =~ ^[A-Za-z_][A-Za-z0-9_.-]{0,31}$ ]]; then
   exit 2
 fi
 if ! id "${KISMET_USER}" >/dev/null 2>&1; then
-  useradd --system --home-dir "${STATE_DIR}" --shell /usr/sbin/nologin "${KISMET_USER}"
+  USERADD_ARGS=(--system --home-dir "${STATE_DIR}" --shell /usr/sbin/nologin)
+  # Kismet capture packages (e.g. kismet-capture-linux-wifi) pre-create the 'kismet' group
+  # without creating a user; attach to it explicitly when present so useradd does not exit 9.
+  if getent group "${KISMET_USER}" >/dev/null 2>&1; then
+    USERADD_ARGS+=(-g "${KISMET_USER}")
+  fi
+  useradd "${USERADD_ARGS[@]}" "${KISMET_USER}"
 fi
 
 if [[ "$(id -u "${KISMET_USER}")" -eq 0 || "$(id -g "${KISMET_USER}")" -eq 0 ]]; then
   echo "ERROR: --user must be a non-root account (UID 0 / primary GID 0 are not permitted for kismet.service)" >&2
   exit 2
+fi
+if id -nG "${KISMET_USER}" 2>/dev/null | grep -qw sudo; then
+  if [[ "${KISMET_USER_EXPLICIT}" != "1" || "${KISMET_USER}" == "kismet" ]]; then
+    echo "ERROR: kismet.service user '${KISMET_USER}' belongs to the 'sudo' group; remove 'kismet' from 'sudo' or pass an explicit unprivileged '--user <name>'" >&2
+    exit 2
+  fi
+  echo "WARN: kismet.service user '${KISMET_USER}' belongs to the 'sudo' group; consider using dedicated '--user kismet'" >&2
+fi
+
+if [[ -n "${OPERATOR_USER_ARG}" ]]; then
+  if ! [[ "${OPERATOR_USER_ARG}" =~ ^[A-Za-z_][A-Za-z0-9_.-]{0,31}$ ]]; then
+    echo "ERROR: invalid operator user name '${OPERATOR_USER_ARG}'" >&2
+    exit 2
+  fi
+  if [[ "${OPERATOR_USER_ARG}" == "root" ]] || ! id "${OPERATOR_USER_ARG}" >/dev/null 2>&1 || [[ "$(id -u "${OPERATOR_USER_ARG}")" -eq 0 ]]; then
+    echo "ERROR: operator user '${OPERATOR_USER_ARG}' must be an existing non-root account" >&2
+    exit 2
+  fi
 fi
 
 if [[ "${SKIP_APT}" == "0" ]]; then
@@ -500,9 +529,11 @@ if [[ "${AP_MODE}" == "1" ]]; then
   done
 fi
 
-if getent group kismet >/dev/null 2>&1; then
-  usermod -aG kismet "${KISMET_USER}"
-fi
+for grp in kismet plugdev; do
+  if getent group "${grp}" >/dev/null 2>&1; then
+    usermod -aG "${grp}" "${KISMET_USER}"
+  fi
+done
 
 # Verify capture helper permissions on existing installations where debconf already ran.
 for helper in /usr/bin/kismet_cap_linux_wifi /usr/bin/kismet_cap_linux_bluetooth; do
@@ -594,8 +625,76 @@ for state_path in "${STATE_DIR}" "${STATE_DIR}/logs" "${STATE_DIR}/.kismet"; do
     exit 1
   fi
 done
-install -d -m 0750 "${STATE_DIR}" "${STATE_DIR}/logs" "${STATE_DIR}/.kismet"
+install -d -m 0750 "${STATE_DIR}" "${STATE_DIR}/logs"
+install -d -m 0700 "${STATE_DIR}/.kismet"
 chown -R -P "${KISMET_USER}:${KISMET_GROUP}" "${STATE_DIR}"
+chmod 0750 "${STATE_DIR}" "${STATE_DIR}/logs"
+chmod 0700 "${STATE_DIR}/.kismet"
+
+# Resolve the interactive SSH operator account (never the nologin service account) and
+# grant it read-only group access to ${STATE_DIR}/logs so `kismet-tui` works without sudo
+# while ${STATE_DIR}/.kismet (httpd credentials) stays 0700 to ${KISMET_USER}.
+OPERATOR_USER=""
+OPERATOR_GRANT_USERS=()
+if [[ -n "${OPERATOR_USER_ARG}" ]]; then
+  OPERATOR_USER="${OPERATOR_USER_ARG}"
+  if [[ "${OPERATOR_USER}" != "${KISMET_USER}" ]]; then
+    OPERATOR_GRANT_USERS+=("${OPERATOR_USER}")
+  fi
+elif [[ -n "${SUDO_USER:-}" && "${SUDO_USER}" != "root" && "${SUDO_USER}" != "${KISMET_USER}" ]] && id "${SUDO_USER}" >/dev/null 2>&1 && [[ "$(id -u "${SUDO_USER}")" -ne 0 ]]; then
+  OPERATOR_USER="${SUDO_USER}"
+  OPERATOR_GRANT_USERS+=("${OPERATOR_USER}")
+else
+  _factory_user="pixel"
+  if [[ -r /etc/headless-phone/factory-user ]]; then
+    _fraw="$(tr -d '[:space:]' < /etc/headless-phone/factory-user)"
+    if [[ -n "${_fraw}" ]]; then
+      _factory_user="${_fraw}"
+    fi
+  fi
+  _fallback_factory_sudo=""
+  if getent group sudo >/dev/null 2>&1; then
+    IFS=',' read -r -a _sudo_members <<< "$(getent group sudo | awk -F: '{print $4}')"
+    for _cand in "${_sudo_members[@]}"; do
+      [[ -n "${_cand}" && "${_cand}" != "root" && "${_cand}" != "${KISMET_USER}" ]] || continue
+      if id "${_cand}" >/dev/null 2>&1 && [[ "$(id -u "${_cand}")" -ne 0 ]]; then
+        _cand_shell="$(getent passwd "${_cand}" | awk -F: '{print $7}')"
+        if [[ "${_cand_shell}" != */nologin && "${_cand_shell}" != */false ]]; then
+          OPERATOR_GRANT_USERS+=("${_cand}")
+          if [[ "${_cand}" != "${_factory_user}" ]]; then
+            if [[ -z "${OPERATOR_USER}" ]]; then
+              OPERATOR_USER="${_cand}"
+            fi
+          elif [[ -z "${_fallback_factory_sudo}" ]]; then
+            _fallback_factory_sudo="${_cand}"
+          fi
+        fi
+      fi
+    done
+  fi
+  if [[ -z "${OPERATOR_USER}" && -n "${_fallback_factory_sudo}" ]]; then
+    OPERATOR_USER="${_fallback_factory_sudo}"
+  fi
+  if [[ -z "${OPERATOR_USER}" && "${_factory_user}" != "root" && "${_factory_user}" != "${KISMET_USER}" ]] && id "${_factory_user}" >/dev/null 2>&1 && [[ "$(id -u "${_factory_user}")" -ne 0 ]]; then
+    OPERATOR_USER="${_factory_user}"
+    OPERATOR_GRANT_USERS+=("${OPERATOR_USER}")
+  fi
+  if [[ -z "${OPERATOR_USER}" && "${KISMET_USER}" != "pixel" ]] && id pixel >/dev/null 2>&1 && [[ "$(id -u pixel)" -ne 0 ]]; then
+    OPERATOR_USER="pixel"
+    OPERATOR_GRANT_USERS+=("${OPERATOR_USER}")
+  fi
+fi
+if [[ "${#OPERATOR_GRANT_USERS[@]}" -gt 0 ]]; then
+  if [[ "${KISMET_GROUP}" == "kismet" ]] && getent group kismet >/dev/null 2>&1; then
+    for _op_user in "${OPERATOR_GRANT_USERS[@]}"; do
+      if ! usermod -aG kismet "${_op_user}"; then
+        echo "WARN: failed to add '${_op_user}' to group 'kismet'; 'kismet-tui' may require sudo" >&2
+      fi
+    done
+  else
+    echo "WARN: Kismet logs use group '${KISMET_GROUP}' (no dedicated 'kismet' group); skipping automatic group grant — run 'sudo kismet-tui' for unprivileged access" >&2
+  fi
+fi
 
 # Root-only credential & hotspot config directory (outside service-user tree).
 install -d -m 0700 -o root -g root "${DAEMON_CRED_DIR}"
@@ -1265,7 +1364,7 @@ if [[ "${AP_MODE}" == "1" ]]; then
   fi
 elif [[ "${EFF_BIND}" == "127.0.0.1" || "${EFF_BIND}" == "localhost" || "${EFF_BIND}" == "::1" ]]; then
   echo "Kismet Web UI:    http://127.0.0.1:${EFF_PORT} (loopback-only for safe first-boot enrollment)"
-  echo "SSH forward:      ssh -L ${EFF_PORT}:127.0.0.1:${EFF_PORT} ${KISMET_USER}@${DISPLAY_HOST}"
+  echo "SSH forward:      ssh -L ${EFF_PORT}:127.0.0.1:${EFF_PORT} ${OPERATOR_USER:-pixel}@${DISPLAY_HOST}"
 else
   echo "Kismet Web UI:    http://${DISPLAY_HOST}:${EFF_PORT}"
   if [[ -s "${ADMIN_CREDS}" ]]; then

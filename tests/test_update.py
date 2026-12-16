@@ -8010,6 +8010,185 @@ class TestHeadlessUpdateSystemOverlay(unittest.TestCase):
             self.assertEqual(bounded_calls[0]["dtbo"], "dtbo.img")
             self.assertEqual(list(bounded_calls[0]["required_dtb_symbols"]), ["tlmm"])
 
+    def test_same_slot_rollback_target_validation_atomic_swap_and_cleanup_slot_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            h = FakeDeviceHarness(base / "rb-sec", active_slot="a", backend="none")
+            boot_v2 = make_boot_bundle_tar(base / "v2", kver="6.1.99-headless-v2")
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(
+                    hupd.main(["apply", "--boot-bundle", str(boot_v2), "--kernel-only", "--slot-policy", "same-slot"], ctx=h.ctx),
+                    0,
+                )
+            backups = hupd.list_backups(h.ctx)
+            self.assertEqual(len(backups), 1)
+            bid = str(backups[0]["backup_id"])
+            bdir = pathlib.Path(backups[0]["path"])
+            orig_meta = json.loads((bdir / "backup-meta.json").read_text(encoding="utf-8"))
+
+            # 1. Cross-slot explicit --backup (slot 'a' backup while running slot 'b') MUST be refused before writes
+            (h.proc / "cmdline").write_text(
+                "androidboot.slot_suffix=_b androidboot.bootloader=slider-16.4-14091529\n", encoding="utf-8"
+            )
+            before_a = h.part_map["boot_a"].read_bytes()
+            err = io.StringIO()
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+                rc = hupd.main(["rollback", "--backup", bid], ctx=h.ctx)
+            self.assertEqual(rc, 1)
+            self.assertIn("refusing cross-slot", err.getvalue())
+            self.assertEqual(h.part_map["boot_a"].read_bytes(), before_a)
+
+            # Restore running slot to 'a' for tampered-metadata checks
+            (h.proc / "cmdline").write_text(
+                "androidboot.slot_suffix=_a androidboot.bootloader=slider-16.4-14091529\n", encoding="utf-8"
+            )
+            # 2. Tampered device, disallowed partition/partname, duplicate entry, incomplete set, bad kver, wrong size
+            super_part = h.parts_dir / "super.img"
+            super_part.write_bytes(b"\xaa" * 4096)
+            h.part_map["super"] = super_part
+            bad_mod_dir = bdir / "modules-dotdot"
+            bad_mod_dir.mkdir()
+            for label, mutator, want_msg in (
+                ("device-mismatch", lambda m: m.update({"device": "flame"}), "does not match installed device"),
+                (
+                    "disallowed-part",
+                    lambda m: m["partitions"][0].update({"partition": "super", "partname": "super"}),
+                    "disallowed partition",
+                ),
+                (
+                    "partname-mismatch",
+                    lambda m: m["partitions"][0].update({"partname": "super"}),
+                    "target mismatch",
+                ),
+                (
+                    "duplicate-part",
+                    lambda m: m["partitions"].append(dict(m["partitions"][0])),
+                    "duplicate partition",
+                ),
+                (
+                    "incomplete-parts",
+                    lambda m: m.update({"partitions": m["partitions"][:1]}),
+                    "does not match required device boot partitions",
+                ),
+                (
+                    "dotdot-kver",
+                    lambda m: m.update({"running_kver": "..", "modules_backup_dir": "modules-dotdot"}),
+                    "invalid running_kver",
+                ),
+            ):
+                bad_meta = json.loads(json.dumps(orig_meta))
+                mutator(bad_meta)
+                hupd._write_backup_meta(bdir, bad_meta)
+                err = io.StringIO()
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+                    rc = hupd.main(["rollback", "--backup", bid], ctx=h.ctx)
+                self.assertEqual(rc, 1, f"{label}: expected rc=1")
+                self.assertIn(want_msg, err.getvalue(), f"{label}: unexpected stderr {err.getvalue()!r}")
+            self.assertEqual(super_part.read_bytes(), b"\xaa" * 4096)
+
+            # Truncated / mismatched-size backup file (smaller than live partition) MUST be refused
+            short_img = bdir / "short_boot_a.img"
+            short_img.write_bytes(b"\x11" * 4096)
+            short_meta = json.loads(json.dumps(orig_meta))
+            short_meta["partitions"][0].update(
+                {"file": short_img.name, "size": 4096, "sha256": hupd.sha256_file(short_img)}
+            )
+            hupd._write_backup_meta(bdir, short_meta)
+            err_sz = io.StringIO()
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err_sz):
+                self.assertEqual(hupd.main(["rollback", "--backup", bid], ctx=h.ctx), 1)
+            self.assertIn("does not match live partition", err_sz.getvalue())
+            hupd._write_backup_meta(bdir, orig_meta)
+
+            # Symlinked backup directory & metadata MUST be ignored by discovery and refused by automatic/--backup rollback
+            sym_bid = "20261216T000000Z-sym"
+            sym_path = h.state / "backups" / sym_bid
+            sym_path.symlink_to(bdir)
+            self.assertNotIn(str(sym_path), [b["path"] for b in hupd.list_backups(h.ctx)])
+            with self.assertRaises(hupd.UpdateError):
+                hupd._load_record_with_backup_dir(h.ctx, {"backup_id": sym_bid})
+            err_sym = io.StringIO()
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err_sym):
+                self.assertEqual(hupd.main(["rollback", "--backup", sym_bid], ctx=h.ctx), 1)
+            self.assertIn("symlink", err_sym.getvalue().lower())
+            sym_path.unlink()
+
+            # Symlinked module backup in pending-rollback reconciliation MUST be refused before copying
+            sym_mod = bdir / "modules-sym"
+            sym_mod.symlink_to(bad_mod_dir)
+            hupd._save_pending_rollback_record(
+                h.ctx,
+                {
+                    "kver": "6.1.99-headless-v1",
+                    "from_slot": "b",
+                    "to_slot": "a",
+                    "backup_id": bid,
+                    "modules_backup_dir": sym_mod.name,
+                    "boot_id": "test-boot-id",
+                },
+            )
+            with self.assertRaises(hupd.UpdateError) as rec_exc:
+                hupd._reconcile_pending_rollback(h.ctx, hupd.read_bootctrl_conf(h.ctx), dry_run=True)
+            self.assertIn("symlink", str(rec_exc.exception).lower())
+            hupd._clear_pending_rollback_record(h.ctx)
+            sym_mod.unlink()
+
+            # Nested dangling symlink inside backed-up module tree MUST fail BEFORE any partition write
+            nested_mod_dir = bdir / "modules-nested-bad"
+            (nested_mod_dir / "sub").mkdir(parents=True)
+            (nested_mod_dir / "sub" / "dangling.ko").symlink_to("/nonexistent-target")
+            nested_meta = json.loads(json.dumps(orig_meta))
+            nested_meta["modules_backup_dir"] = nested_mod_dir.name
+            hupd._write_backup_meta(bdir, nested_meta)
+            before_nested = h.part_map["boot_a"].read_bytes()
+            err_nested = io.StringIO()
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err_nested):
+                self.assertEqual(hupd.main(["rollback", "--backup", bid], ctx=h.ctx), 1)
+            self.assertIn("symlink", err_nested.getvalue().lower())
+            self.assertEqual(h.part_map["boot_a"].read_bytes(), before_nested)
+            hupd._write_backup_meta(bdir, orig_meta)
+            shutil.rmtree(nested_mod_dir)
+
+            # 3. Atomic swap recovery on fallback non-RENAME_EXCHANGE filesystem (and forged journal rejection)
+            mod_root = base / "mod-recover"
+            mod_root.mkdir()
+            (mod_root / ".os-upgrade-6.1.99-rec.1.deadbeef.new").mkdir()
+            (mod_root / ".os-upgrade-6.1.99-rec.1.deadbeef.new" / "ok.ko").write_bytes(b"NEW")
+            (mod_root / ".os-upgrade-swap-6.1.99-rec.1.deadbeef.json").write_text(
+                json.dumps(
+                    {
+                        "kver": "6.1.99-rec",
+                        "old_tmp": ".os-upgrade-6.1.99-rec.1.deadbeef.old",
+                        "new_stage": ".os-upgrade-6.1.99-rec.1.deadbeef.new",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            victim = mod_root / "6.1.99-keep"
+            victim.mkdir()
+            (victim / "safe.ko").write_bytes(b"SAFE")
+            (mod_root / ".os-upgrade-swap-forged.json").write_text(
+                json.dumps({"kver": "6.1.99-rec", "old_tmp": "6.1.99-keep", "new_stage": "6.1.99-keep"}),
+                encoding="utf-8",
+            )
+            hupd._recover_interrupted_module_swaps(mod_root)
+            self.assertEqual((mod_root / "6.1.99-rec" / "ok.ko").read_bytes(), b"NEW")
+            self.assertTrue((victim / "safe.ko").is_file())
+
+            # 4. cmd_cleanup MUST skip /lib/modules pruning on A/B devices when slot suffix is missing/ambiguous
+            h_noslot = FakeDeviceHarness(base / "cleanup-noslot", active_slot="a")
+            (h_noslot.proc / "cmdline").write_text("console=ttyS0\n", encoding="utf-8")
+            (h_noslot.proc / "bootconfig").write_text("", encoding="utf-8")
+            orphan_mod = h_noslot.modules / "6.1.99-fallback-keep"
+            orphan_mod.mkdir(parents=True)
+            (orphan_mod / "keep.ko").write_bytes(b"KEEP")
+            out_cl = io.StringIO()
+            err_cl = io.StringIO()
+            with contextlib.redirect_stdout(out_cl), contextlib.redirect_stderr(err_cl):
+                self.assertEqual(hupd.main(["cleanup", "--json"], ctx=h_noslot.ctx), 0)
+            self.assertEqual(json.loads(out_cl.getvalue())["pruned_modules"], [])
+            self.assertTrue((orphan_mod / "keep.ko").is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

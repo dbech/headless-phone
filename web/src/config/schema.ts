@@ -575,6 +575,11 @@ export function validateHeadlessConfig(
     if (options?.kismetSupported === false) {
       errors.push("The selected device profile does not support the Kismet RF Observer & WIDS example.");
     }
+    if ((cfg.username.trim() || FACTORY_USER) === "kismet") {
+      errors.push(
+        "Username 'kismet' is reserved for the unprivileged kismet.service account when the Kismet example is enabled; choose a different SSH operator username."
+      );
+    }
     if (cfg.kismet.webAccess !== "lan" && cfg.kismet.webAccess !== "loopback") {
       errors.push(`Unsupported Kismet Web UI access mode: ${JSON.stringify(cfg.kismet.webAccess)}.`);
     }
@@ -622,11 +627,11 @@ export function resolveChargeThresholds(cfg: HeadlessConfig): { start: number; s
  * Shared setup.sh flag builder used by both first-boot cloud-init bootstrap and CLI export.
  */
 export function buildKismetSetupArgs(cfg: Pick<HeadlessConfig, "username" | "kismet">): string[] {
-  const username = cfg.username.trim() || FACTORY_USER;
+  void cfg.username;
   const bindAddress = cfg.kismet.webAccess === "lan" ? "0.0.0.0" : "127.0.0.1";
   return [
     "--user",
-    username,
+    "kismet",
     "--bind-address",
     bindAddress,
     ...(cfg.kismet.wifiScan ? ["--wifi-scan"] : []),

@@ -504,7 +504,7 @@ class TestFastbootProductsAllowlist(unittest.TestCase):
             with mock.patch("flash.subprocess.run", return_value=fake_getvar("XQ-CT72", "0x20000")):
                 layout = flash.preflight_fastboot_device(
                     fastboot="fastboot",
-                    serial="QV7701SECG",
+                    serial="PDX223TEST01",
                     expected_device=meta["device"],
                     allowed_products=meta["fastboot_products"],
                     slot="a",
@@ -520,7 +520,7 @@ class TestFastbootProductsAllowlist(unittest.TestCase):
                 with self.assertRaisesRegex(SystemExit, "AVB hash footer check failed"):
                     flash.preflight_fastboot_device(
                         fastboot="fastboot",
-                        serial="QV7701SECG",
+                        serial="PDX223TEST01",
                         expected_device=meta["device"],
                         allowed_products=meta["fastboot_products"],
                         slot="a",
@@ -634,7 +634,7 @@ class TestFastbootProductsAllowlist(unittest.TestCase):
                 with self.assertRaisesRegex(SystemExit, "belongs to trusted profile 'pdx223'"):
                     flash.preflight_fastboot_device(
                         fastboot="fastboot",
-                        serial="QV7701SECG",
+                        serial="PDX223TEST01",
                         expected_device=meta["device"],
                         allowed_products=meta["fastboot_products"],
                         slot="a",
@@ -653,7 +653,7 @@ class TestFastbootProductsAllowlist(unittest.TestCase):
                 with self.assertRaisesRegex(SystemExit, "AVB hash footer check failed"):
                     flash.preflight_fastboot_device(
                         fastboot="fastboot",
-                        serial="QV7701SECG",
+                        serial="PDX223TEST01",
                         expected_device=meta_noavb["device"],
                         allowed_products=meta_noavb["fastboot_products"],
                         slot="a",
@@ -701,7 +701,7 @@ class TestFastbootProductsAllowlist(unittest.TestCase):
                 with self.assertRaisesRegex(SystemExit, "requires Android boot header_version=4"):
                     flash.preflight_fastboot_device(
                         fastboot="fastboot",
-                        serial="QV7701SECG",
+                        serial="PDX223TEST01",
                         expected_device=meta_v3["device"],
                         allowed_products=meta_v3["fastboot_products"],
                         slot="a",
@@ -872,7 +872,7 @@ class TestFastbootProductsAllowlist(unittest.TestCase):
                 with self.assertRaisesRegex(SystemExit, "truncated ANDROID! v4 image"):
                     flash.preflight_fastboot_device(
                         fastboot="fastboot",
-                        serial="QV7701SECG",
+                        serial="PDX223TEST01",
                         expected_device=meta["device"],
                         allowed_products=meta["fastboot_products"],
                         slot="a",
@@ -1040,7 +1040,7 @@ class TestFastbootProductsAllowlist(unittest.TestCase):
                     with self.assertRaisesRegex(SystemExit, err_pat):
                         flash.preflight_fastboot_device(
                             fastboot="fastboot",
-                            serial="QV7701SECG",
+                            serial="PDX223TEST01",
                             expected_device=meta["device"],
                             allowed_products=meta["fastboot_products"],
                             slot="a",
@@ -1187,6 +1187,81 @@ class TestHwStatusEnodataResilience(unittest.TestCase):
             self.assertIsNone(mod._read_text(Path("/sys/class/power_supply/qcom-battmgr-bat/capacity")))
         with mock.patch.object(Path, "read_bytes", side_effect=OSError(61, "No data available")):
             self.assertIsNone(mod._read_text(Path("/sys/class/power_supply/qcom-battmgr-bat/capacity")))
+
+
+class TestFlashUserdataPreflight(unittest.TestCase):
+    def test_validate_userdata_rejects_compressed_empty_truncated_and_non_ext4(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            zst = root / "rootfs-flame.simg.zst"
+            zst.write_bytes(b"\x28\xb5\x2f\xfd" + b"\x00" * 64)
+            with self.assertRaises(SystemExit) as ctx:
+                flash.validate_userdata_image(zst)
+            self.assertIn("Zstandard", str(ctx.exception))
+
+            empty = root / "empty.ext4"
+            empty.write_bytes(b"")
+            with self.assertRaises(SystemExit):
+                flash.validate_userdata_image(empty)
+
+            not_ext4 = root / "garbage.img"
+            not_ext4.write_bytes(b"\x00" * 4096)
+            with self.assertRaises(SystemExit) as ctx:
+                flash.validate_userdata_image(not_ext4)
+            self.assertIn("ext4", str(ctx.exception).lower())
+
+            # 4 KiB synthetic image with 0xEF53 magic claiming a 4 GiB filesystem MUST be rejected
+            fake_4g = bytearray(4096)
+            struct.pack_into("<I", fake_4g, 1024 + 0x04, 1024 * 1024)  # 1M * 4KiB = 4 GiB
+            struct.pack_into("<I", fake_4g, 1024 + 0x18, 2)  # 4 KiB blocks
+            struct.pack_into("<I", fake_4g, 1024 + 0x20, 32768)
+            struct.pack_into("<I", fake_4g, 1024 + 0x28, 8192)
+            struct.pack_into("<H", fake_4g, 1024 + 0x38, flash.EXT4_SUPER_MAGIC)
+            fake_4g_path = root / "fake-4g.ext4"
+            fake_4g_path.write_bytes(bytes(fake_4g))
+            with self.assertRaises(SystemExit) as ctx:
+                flash.validate_userdata_image(fake_4g_path)
+            self.assertIn("truncated or inconsistent", str(ctx.exception).lower())
+
+            # Truncated Android sparse image (claims 1 raw block, omits payload)
+            trunc_simg = root / "trunc.simg"
+            hdr = struct.pack("<IHHHHIIII", flash.SPARSE_HEADER_MAGIC, 1, 0, 28, 12, 4096, 1, 1, 0)
+            chdr = struct.pack("<HHII", flash.SPARSE_CHUNK_RAW, 0, 1, 12 + 4096)
+            trunc_simg.write_bytes(hdr + chdr + b"\x00" * 16)
+            with self.assertRaises(SystemExit) as ctx:
+                flash.validate_userdata_image(trunc_simg)
+            self.assertIn("truncated", str(ctx.exception).lower())
+
+            # Valid real ext4 image with /etc/headless-phone/device = flame
+            tree = root / "tree"
+            (tree / "etc" / "headless-phone").mkdir(parents=True)
+            (tree / "etc" / "headless-phone" / "device").write_text("flame\n", encoding="utf-8")
+            ext4_img = root / "rootfs-flame.ext4"
+            ext4_img.write_bytes(b"\x00" * (4 * 1024 * 1024))
+            mkfs = subprocess.run(
+                ["mkfs.ext4", "-q", "-F", "-b", "4096", "-d", str(tree), str(ext4_img)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(mkfs.returncode, 0, mkfs.stderr)
+            info = flash.validate_userdata_image(ext4_img, require_raw_ext4=True)
+            self.assertEqual(info["format"], "ext4")
+            self.assertEqual(info["device_marker"], "flame")
+
+            # Valid single-chunk sparse wrapping the same ext4 payload
+            raw_bytes = ext4_img.read_bytes()
+            nblks = len(raw_bytes) // 4096
+            simg = root / "rootfs-flame.simg"
+            s_hdr = struct.pack("<IHHHHIIII", flash.SPARSE_HEADER_MAGIC, 1, 0, 28, 12, 4096, nblks, 1, 0)
+            s_chdr = struct.pack("<HHII", flash.SPARSE_CHUNK_RAW, 0, nblks, 12 + len(raw_bytes))
+            simg.write_bytes(s_hdr + s_chdr + raw_bytes)
+            sinfo = flash.validate_userdata_image(simg)
+            self.assertEqual(sinfo["format"], "sparse")
+            self.assertEqual(sinfo["payload_size"], len(raw_bytes))
+            self.assertEqual(sinfo["device_marker"], "flame")
+            with self.assertRaises(SystemExit):
+                flash.validate_userdata_image(simg, require_raw_ext4=True)
 
 
 if __name__ == "__main__":

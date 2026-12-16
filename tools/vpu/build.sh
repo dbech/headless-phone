@@ -76,6 +76,8 @@ int fflush(void) { return 0; }
 int clock_gettime(void) { return 0; }
 int usleep(void) { return 0; }
 int *__errno(void) { return 0; }
+const char *strerror(void) { return 0; }
+int sigaction(void) { return 0; }
 void *stderr = 0;
 EOF
 

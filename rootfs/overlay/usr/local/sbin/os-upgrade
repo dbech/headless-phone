@@ -29,7 +29,9 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import ctypes
 import dataclasses
+import errno
 import hashlib
 import importlib.util
 import json
@@ -127,7 +129,9 @@ SYSTEM_DENYLIST_EXACT: frozenset[str] = frozenset(
         "/etc/headless-phone/charge-limit.conf",
         "/etc/headless-phone/brownout-guard.conf",
         "/etc/headless-phone/update.conf",
+        "/etc/headless-phone/factory-user",
         "/etc/headless-phone/wifi-ap-wpa.conf",
+        "/etc/ssh/sshd_config.d/00-headless-factory-lock-fail.conf",
         "/etc/systemd/network/05-headless-wifi-ap.network",
         "/etc/systemd/system/headless-wifi-ap.service",
     }
@@ -294,7 +298,8 @@ UNIT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9@._-]*\.(service|timer|socket|
 REPO_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
 RELEASE_RE = re.compile(r"^[A-Za-z0-9._+-]+$")
 SHA256_LINE_RE = re.compile(r"^([0-9a-fA-F]{64})\s+\*?(.+)$")
-KVER_RE = re.compile(r"^[A-Za-z0-9._+-]+$")
+KVER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,127}$")
+_SWAP_STAGE_NAME_RE = re.compile(r"^\.os-upgrade-([A-Za-z0-9][A-Za-z0-9._+-]{0,127})\.\d+\.[0-9a-f]{8}\.(old|new)$")
 BACKUP_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 MODULES_TAR_RE = re.compile(r"^modules-([A-Za-z0-9._+-]+)\.tar\.zst$")
 
@@ -388,6 +393,7 @@ _KNOWN_DEVICE_BOOT_PROFILES: dict[str, tuple[int, tuple[str, ...], tuple[str, ..
     "oriole": (4, ("boot", "vendor_boot", "dtbo"), ()),
     "pdx223": (4, ("boot", "vendor_boot", "dtbo"), ("firmware", "arch_timer", "tlmm")),
     "rango": (4, ("boot", "init_boot", "vendor_boot", "vendor_kernel_boot", "dtbo"), ()),
+    "flame": (2, ("boot", "dtbo"), ("tlmm",)),
 }
 
 
@@ -397,8 +403,8 @@ def read_device_info(ctx: UpdateContext) -> dict[str, str]:
     codename = dev_file or conf.get("DEVICE_CODENAME", "")
     avb_raw = conf.get("AVB_HASH_FOOTER")
     if avb_raw is None:
-        # Backward-compat fallback for pre-AVB_HASH_FOOTER pdx223 device.conf files.
-        avb_val = "1" if codename == "pdx223" else "0"
+        # Backward-compat fallback for pre-AVB_HASH_FOOTER pdx223/flame device.conf files.
+        avb_val = "1" if codename in ("pdx223", "flame") else "0"
     else:
         avb_val = "1" if avb_raw.strip() == "1" else "0"
 
@@ -441,12 +447,16 @@ def read_device_info(ctx: UpdateContext) -> dict[str, str]:
     else:
         req_syms_list = []
 
+    is_ab_raw = conf.get("IS_AB_DEVICE")
+    is_ab_val = "0" if (is_ab_raw is not None and is_ab_raw.strip() == "0") else "1"
+
     return {
         "codename": codename,
         "name": conf.get("DEVICE_NAME", codename or "unknown"),
         "soc": conf.get("DEVICE_SOC", "unknown"),
         "kernel_backend": conf.get("KERNEL_BACKEND", "unknown"),
         "avb_hash_footer": avb_val,
+        "is_ab_device": is_ab_val,
         "boot_header_version": boot_hdr_str,
         "required_boot_partitions": req_parts_str,
         "required_dtb_symbols": " ".join(req_syms_list),
@@ -2160,33 +2170,269 @@ def _dirs_identical(dir_a: pathlib.Path, dir_b: pathlib.Path) -> bool:
         return False
 
 
-def _replace_dir_atomic(
+_LIBC_RENAMEAT2: Any = None
+_RENAMEAT2_LOOKED_UP = False
+_AT_FDCWD = -100
+_RENAME_EXCHANGE = 2
+
+
+def _renameat2_exchange(path_a: pathlib.Path, path_b: pathlib.Path) -> bool:
+    """Atomically exchange two directory entries via Linux renameat2(..., RENAME_EXCHANGE).
+
+    Returns True on atomic swap success, False if the platform/filesystem does not
+    support RENAME_EXCHANGE (caller should fall back to journaled rename).
+    Raises OSError for unexpected I/O failures.
+    """
+    global _LIBC_RENAMEAT2, _RENAMEAT2_LOOKED_UP
+    if not sys.platform.startswith("linux"):
+        return False
+    if not _RENAMEAT2_LOOKED_UP:
+        _RENAMEAT2_LOOKED_UP = True
+        try:
+            libc = ctypes.CDLL("libc.so.6", use_errno=True)
+            fn = getattr(libc, "renameat2", None)
+            if fn is not None:
+                fn.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+                fn.restype = ctypes.c_int
+                _LIBC_RENAMEAT2 = fn
+        except OSError:
+            _LIBC_RENAMEAT2 = None
+    if _LIBC_RENAMEAT2 is None:
+        return False
+
+    ctypes.set_errno(0)
+    rc = _LIBC_RENAMEAT2(_AT_FDCWD, os.fsencode(path_a), _AT_FDCWD, os.fsencode(path_b), _RENAME_EXCHANGE)
+    if rc == 0:
+        return True
+    err = ctypes.get_errno()
+    if err in (errno.ENOSYS, errno.EINVAL, errno.EOPNOTSUPP):
+        return False
+    raise OSError(err, os.strerror(err), str(path_a), None, str(path_b))
+
+
+def _recover_interrupted_module_swaps(modules_root: pathlib.Path) -> None:
+    """Recover any module tree left displaced by a power loss during fallback non-RENAME_EXCHANGE swap."""
+    if not modules_root.is_dir():
+        return
+    for marker in sorted(modules_root.glob(".os-upgrade-swap-*.json")):
+        if marker.is_symlink() or not marker.is_file():
+            continue
+        try:
+            rec = json.loads(marker.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if not isinstance(rec, dict):
+            continue
+        kver = str(rec.get("kver") or "")
+        old_name = str(rec.get("old_tmp") or "")
+        new_name = str(rec.get("new_stage") or "")
+        if not kver or not KVER_RE.fullmatch(kver):
+            continue
+        m_old = _SWAP_STAGE_NAME_RE.fullmatch(old_name)
+        m_new = _SWAP_STAGE_NAME_RE.fullmatch(new_name)
+        if not m_old or not m_new or m_old.group(1) != kver or m_old.group(2) != "old" or m_new.group(1) != kver or m_new.group(2) != "new":
+            continue
+        target = modules_root / kver
+        old_tmp = modules_root / old_name
+        new_stage = modules_root / new_name
+        if not target.exists() and not target.is_symlink():
+            if new_stage.is_dir() and not new_stage.is_symlink():
+                os.replace(new_stage, target)
+                _fsync_dir(modules_root, strict=True)
+                _warn(f"recovered interrupted module swap into {target} from staged {new_name}")
+            elif old_tmp.is_dir() and not old_tmp.is_symlink():
+                os.replace(old_tmp, target)
+                _fsync_dir(modules_root, strict=True)
+                _warn(f"recovered interrupted module swap by restoring {target} from {old_name}")
+        if target.is_dir():
+            for leftover in (old_tmp, new_stage):
+                if leftover.exists() and not leftover.is_symlink():
+                    shutil.rmtree(leftover, ignore_errors=True)
+            with contextlib.suppress(OSError):
+                marker.unlink()
+            _fsync_dir(modules_root)
+
+
+def _validate_module_tree(tree_dir: pathlib.Path, label: str) -> None:
+    """Validate that a staged or backed-up module tree is a real directory with no symlinks or special files."""
+    if tree_dir.is_symlink() or not tree_dir.is_dir():
+        raise UpdateError(f"refusing invalid or symlinked {label}: {tree_dir}")
+
+    def _on_walk_err(exc: OSError) -> None:
+        raise UpdateError(f"unreadable directory inside {label}: {exc}") from exc
+
+    for root, dirs, files in os.walk(tree_dir, followlinks=False, onerror=_on_walk_err):
+        root_p = pathlib.Path(root)
+        for name in dirs:
+            p = root_p / name
+            try:
+                st = os.lstat(p)
+            except OSError as exc:
+                raise UpdateError(f"unreadable directory entry inside {label} ({p}): {exc}") from exc
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+                raise UpdateError(f"refusing symlinked directory inside {label}: {p}")
+        for name in files:
+            p = root_p / name
+            try:
+                st = os.lstat(p)
+            except OSError as exc:
+                raise UpdateError(f"unreadable entry inside {label} ({p}): {exc}") from exc
+            if stat.S_ISLNK(st.st_mode):
+                raise UpdateError(f"refusing symlink inside {label}: {p}")
+            if not stat.S_ISREG(st.st_mode):
+                raise UpdateError(f"refusing non-regular file inside {label}: {p}")
+
+
+def _validate_module_dest(modules_root: pathlib.Path, kver: str) -> pathlib.Path:
+    """Validate that the target /lib/modules/<kver> destination is not a symlink, mount point, or non-directory."""
+    if not KVER_RE.fullmatch(kver):
+        raise UpdateError(f"invalid kernel version for module directory swap: {kver!r}")
+    target = modules_root / kver
+    if target.is_symlink():
+        raise UpdateError(f"refusing to replace symlink module target {target}")
+    if target.exists() and not target.is_dir():
+        raise UpdateError(f"refusing to replace non-directory module target {target}")
+    if target.exists() and os.path.ismount(target):
+        raise UpdateError(f"refusing to replace mount-point module target {target}")
+    return target
+
+
+def _stage_module_tree_for_swap(
     staged_kver_dir: pathlib.Path,
     modules_root: pathlib.Path,
     kver: str,
-) -> None:
-    """Install or atomically swap /lib/modules/<kver> from staged_kver_dir with cleanup on copy error."""
+    *,
+    require_atomic_swap: bool = False,
+) -> tuple[pathlib.Path, str, bool]:
+    """Validate source and destination, stage a synced copy, and verify/reserve atomic swap prerequisites."""
+    _validate_module_dest(modules_root, kver)
+    _validate_module_tree(staged_kver_dir, "staged module directory")
     modules_root.mkdir(parents=True, exist_ok=True)
-    target = modules_root / kver
-    # Stage onto same filesystem as modules_root so os.replace is atomic!
-    local_stage = modules_root / f".os-upgrade-{kver}.{os.getpid()}.{secrets.token_hex(4)}.new"
-    old_tmp = modules_root / f".os-upgrade-{kver}.{os.getpid()}.{secrets.token_hex(4)}.old"
+    _recover_interrupted_module_swaps(modules_root)
+    target = _validate_module_dest(modules_root, kver)
+    token = f"{os.getpid()}.{secrets.token_hex(4)}"
+    local_stage = modules_root / f".os-upgrade-{kver}.{token}.new"
+    reserved_target = False
     if local_stage.exists():
         shutil.rmtree(local_stage)
     try:
         shutil.copytree(staged_kver_dir, local_stage, symlinks=False)
         _sync_tree(local_stage)
+        if require_atomic_swap:
+            if target.exists():
+                probe_a = modules_root / f".os-upgrade-{kver}.{token}.pa"
+                probe_b = modules_root / f".os-upgrade-{kver}.{token}.pb"
+                probe_a_created = False
+                probe_b_created = False
+                try:
+                    probe_a.mkdir(mode=0o700)
+                    probe_a_created = True
+                    probe_b.mkdir(mode=0o700)
+                    probe_b_created = True
+                    if not _renameat2_exchange(probe_a, probe_b):
+                        raise UpdateError(
+                            f"filesystem at {modules_root} does not support atomic RENAME_EXCHANGE "
+                            f"required for safe module rollback of {kver!r}"
+                        )
+                finally:
+                    if probe_a_created:
+                        with contextlib.suppress(OSError):
+                            probe_a.rmdir()
+                    if probe_b_created:
+                        with contextlib.suppress(OSError):
+                            probe_b.rmdir()
+            else:
+                # Reserve the canonical /lib/modules/<kver> directory entry before writing partitions
+                # so the post-write os.replace(local_stage, target) overwrites an existing empty dir.
+                target.mkdir(mode=0o755)
+                reserved_target = True
+                _fsync_dir(modules_root, strict=True)
     except BaseException:
-        with contextlib.suppress(OSError):
-            if local_stage.exists():
-                shutil.rmtree(local_stage)
+        _cleanup_prestaged_module_swap((local_stage, token, reserved_target), modules_root, kver)
         raise
+    return local_stage, token, reserved_target
+
+
+def _cleanup_prestaged_module_swap(
+    prestaged: tuple[pathlib.Path, str, bool] | None,
+    modules_root: pathlib.Path,
+    kver: str | None,
+) -> None:
+    if prestaged is None:
+        return
+    local_stage, _token, reserved_target = prestaged
+    if reserved_target and kver and KVER_RE.fullmatch(kver):
+        target = modules_root / kver
+        with contextlib.suppress(OSError):
+            if target.is_dir() and not target.is_symlink():
+                target.rmdir()
+    with contextlib.suppress(OSError):
+        if local_stage.exists():
+            shutil.rmtree(local_stage)
+    with contextlib.suppress(OSError):
+        _fsync_dir(modules_root)
+
+
+def _replace_dir_atomic(
+    staged_kver_dir: pathlib.Path,
+    modules_root: pathlib.Path,
+    kver: str,
+    *,
+    prestaged: tuple[pathlib.Path, str, bool] | None = None,
+) -> None:
+    """Install or atomically swap /lib/modules/<kver> from staged_kver_dir with zero absence window."""
+    keep_stage_on_error = prestaged is not None
+    if prestaged is None:
+        local_stage, token, reserved_target = _stage_module_tree_for_swap(staged_kver_dir, modules_root, kver)
+    else:
+        local_stage, token, reserved_target = prestaged
+        _validate_module_dest(modules_root, kver)
+    target = modules_root / kver
+    old_tmp = modules_root / f".os-upgrade-{kver}.{token}.old"
+    swap_marker = modules_root / f".os-upgrade-swap-{kver}.{token}.json"
+
+    if reserved_target or not target.exists():
+        try:
+            os.replace(local_stage, target)
+            _fsync_dir(modules_root, strict=True)
+        except BaseException:
+            if not keep_stage_on_error:
+                _cleanup_prestaged_module_swap((local_stage, token, reserved_target), modules_root, kver)
+            raise
+        return
+
+    # Preferred path on Linux (ext4/tmpfs): single-syscall atomic directory exchange (zero absence window).
+    exchanged = False
+    try:
+        exchanged = _renameat2_exchange(local_stage, target)
+    except BaseException:
+        if not keep_stage_on_error:
+            _cleanup_prestaged_module_swap((local_stage, token, reserved_target), modules_root, kver)
+        raise
+
+    if exchanged:
+        _fsync_dir(modules_root, strict=True)
+        # local_stage now holds the previous module tree.
+        shutil.rmtree(local_stage, ignore_errors=True)
+        return
+
+    if keep_stage_on_error:
+        raise UpdateError(
+            f"atomic RENAME_EXCHANGE unexpectedly unavailable for {target} (staged modules preserved at {local_stage})"
+        )
+
+    # Fallback for non-RENAME_EXCHANGE filesystems (non-prestaged callers): persist durable swap journal first.
+    marker_payload = json.dumps(
+        {"kver": kver, "old_tmp": old_tmp.name, "new_stage": local_stage.name},
+        indent=2,
+    ).encode("utf-8")
+    atomic_write_bytes(swap_marker, marker_payload, 0o600)
+    _fsync_dir(modules_root, strict=True)
 
     moved_old = False
     try:
-        if target.exists():
-            os.replace(target, old_tmp)
-            moved_old = True
+        os.replace(target, old_tmp)
+        moved_old = True
         os.replace(local_stage, target)
         _fsync_dir(modules_root, strict=True)
     except BaseException:
@@ -2197,8 +2443,15 @@ def _replace_dir_atomic(
         with contextlib.suppress(OSError):
             if local_stage.exists():
                 shutil.rmtree(local_stage)
+        with contextlib.suppress(OSError):
+            if target.exists() and swap_marker.exists():
+                swap_marker.unlink()
+                _fsync_dir(modules_root)
         raise
     else:
+        with contextlib.suppress(OSError):
+            swap_marker.unlink()
+        _fsync_dir(modules_root)
         if moved_old and old_tmp.exists():
             shutil.rmtree(old_tmp, ignore_errors=True)
 
@@ -3232,10 +3485,14 @@ def apply_system_bundle(
                 dst = _enforce_managed_write_target(ctx.root_dir, mpath, create_parent=True)
                 atomic_write_symlink(dst, entry["target"])
             updated_files.append(mpath)
-            if mpath.startswith("/etc/systemd/"):
-                touched_systemd = True
+            if mpath.startswith("/etc/udev/rules.d/"):
+                touched_udev = True
             elif mpath.startswith("/etc/sysctl.d/"):
                 touched_sysctl = True
+            elif mpath.startswith("/etc/tmpfiles.d/"):
+                touched_tmpfiles = True
+            elif mpath.startswith("/etc/systemd/"):
+                touched_systemd = True
             continue
 
         # Regular file with 3-way conffile protection for /etc/ files.
@@ -3506,10 +3763,14 @@ def apply_system_bundle(
             dst = _enforce_managed_write_target(ctx.root_dir, old_path, create_parent=False)
             dst.unlink()
             _fsync_dir(dst.parent)
-            if old_path.startswith("/etc/systemd/"):
-                touched_systemd = True
+            if old_path.startswith("/etc/udev/rules.d/"):
+                touched_udev = True
             elif old_path.startswith("/etc/sysctl.d/"):
                 touched_sysctl = True
+            elif old_path.startswith("/etc/tmpfiles.d/"):
+                touched_tmpfiles = True
+            elif old_path.startswith("/etc/systemd/"):
+                touched_systemd = True
         removed_orphans.append(old_path)
 
     # Retire any renamed legacy units not in prev_files_by_path (e.g. upgrading from v0.2.0
@@ -3832,14 +4093,14 @@ def _next_backup_seq(ctx: UpdateContext) -> int:
 
 def list_backups(ctx: UpdateContext) -> list[dict[str, Any]]:
     backups_root = ctx.state_dir / "backups"
-    if not backups_root.is_dir():
+    if backups_root.is_symlink() or not backups_root.is_dir():
         return []
     out: list[dict[str, Any]] = []
     for entry in sorted(backups_root.iterdir()):
-        if not entry.is_dir():
+        if entry.is_symlink() or not entry.is_dir():
             continue
         meta_path = entry / "backup-meta.json"
-        if not meta_path.is_file():
+        if meta_path.is_symlink() or not meta_path.is_file():
             continue
         try:
             meta = json.loads(meta_path.read_text(encoding="utf-8"))
@@ -3856,6 +4117,8 @@ def list_backups(ctx: UpdateContext) -> list[dict[str, Any]]:
 def _allocate_backup_dir(ctx: UpdateContext, tag: str) -> tuple[str, pathlib.Path]:
     ctx.state_dir.mkdir(parents=True, exist_ok=True)
     backups_root = ctx.state_dir / "backups"
+    if backups_root.is_symlink():
+        raise UpdateError(f"refusing symlinked backups directory: {backups_root}")
     backups_root.mkdir(parents=True, exist_ok=True)
     _fsync_dir(ctx.state_dir, strict=True)
     base_id = f"{_utc_stamp()}-{tag}"
@@ -3895,7 +4158,7 @@ def _save_last_update_record(ctx: UpdateContext, record: dict[str, Any]) -> None
 
 def _load_last_update_record(ctx: UpdateContext) -> dict[str, Any] | None:
     p = ctx.state_dir / "last-update.json"
-    if not p.is_file():
+    if p.is_symlink() or not p.is_file():
         return None
     try:
         data = json.loads(p.read_text(encoding="utf-8"))
@@ -3917,7 +4180,7 @@ def _save_pending_update_record(ctx: UpdateContext, record: dict[str, Any]) -> N
 
 def _load_pending_update_record(ctx: UpdateContext) -> dict[str, Any] | None:
     p = ctx.state_dir / "pending-update.json"
-    if not p.is_file():
+    if p.is_symlink() or not p.is_file():
         return None
     try:
         data = json.loads(p.read_text(encoding="utf-8"))
@@ -3951,7 +4214,7 @@ def _save_pending_rollback_record(ctx: UpdateContext, record: dict[str, Any]) ->
 
 def _load_pending_rollback_record(ctx: UpdateContext) -> dict[str, Any] | None:
     p = ctx.state_dir / "pending-rollback.json"
-    if not p.is_file():
+    if p.is_symlink() or not p.is_file():
         return None
     try:
         data = json.loads(p.read_text(encoding="utf-8"))
@@ -4190,6 +4453,10 @@ def _reconcile_pending_rollback(
         ):
             raise UpdateError(f"unsafe snapshot_dir_name {snap_name!r} in pending-rollback.json")
         snap_path = ctx.modules_dir / snap_name
+        if snap_path.is_symlink():
+            raise UpdateError(f"refusing symlinked rollback snapshot directory: {snap_path}")
+        if snap_path.exists():
+            _validate_module_tree(snap_path, "rollback snapshot directory")
 
     restore_src: pathlib.Path | None = None
     if (
@@ -4200,8 +4467,17 @@ def _reconcile_pending_rollback(
         and "\\" not in mod_backup_name
         and mod_backup_name not in ("", ".", "..")
     ):
-        cand_src = ctx.state_dir / "backups" / backup_id / mod_backup_name
+        backups_root = ctx.state_dir / "backups"
+        if backups_root.is_symlink():
+            raise UpdateError(f"refusing symlinked backups directory: {backups_root}")
+        cand_bdir = backups_root / backup_id
+        if cand_bdir.is_symlink():
+            raise UpdateError(f"refusing symlinked backup directory: {cand_bdir}")
+        cand_src = cand_bdir / mod_backup_name
+        if cand_src.is_symlink():
+            raise UpdateError(f"refusing symlinked modules backup directory: {cand_src}")
         if cand_src.is_dir():
+            _validate_module_tree(cand_src, "modules backup directory")
             restore_src = cand_src
 
     dur_err = _journal_durability_unconfirmed(ctx, rec)
@@ -4312,7 +4588,12 @@ def _reconcile_uncommitted_pending_update(
     disc_bid_str = disc_bid if isinstance(disc_bid, str) and disc_bid else None
     disc_dir: pathlib.Path | None = None
     if disc_bid_str and BACKUP_ID_RE.fullmatch(disc_bid_str):
-        cand_dir = ctx.state_dir / "backups" / disc_bid_str
+        backups_root = ctx.state_dir / "backups"
+        if backups_root.is_symlink():
+            raise UpdateError(f"refusing symlinked backups directory: {backups_root}")
+        cand_dir = backups_root / disc_bid_str
+        if cand_dir.is_symlink():
+            raise UpdateError(f"refusing symlinked backup directory: {cand_dir}")
         if cand_dir.is_dir():
             disc_dir = cand_dir
 
@@ -4329,7 +4610,10 @@ def _reconcile_uncommitted_pending_update(
             raise UpdateError(f"unsafe {field} {name!r} in pending-update.json")
         if parent is None:
             raise UpdateError(f"backup directory missing for {field}={name!r} in pending-update.json")
-        return parent / name
+        child = parent / name
+        if child.is_symlink():
+            raise UpdateError(f"refusing symlinked {field} directory: {child}")
+        return child
 
     mod_backup_src = _safe_child(disc_dir, mod_backup_name, "modules_backup_dir")
     pre_mod_backup_src = _safe_child(disc_dir, pre_mod_backup_name, "preexisting_modules_backup_dir")
@@ -4341,6 +4625,7 @@ def _reconcile_uncommitted_pending_update(
             raise UpdateError(
                 f"cannot reconcile uncommitted same-kver A/B update: backed-up modules missing ({mod_backup_src})"
             )
+        _validate_module_tree(mod_backup_src, "backed-up modules directory")
     if pre_mod_backup_src is not None:
         if not KVER_RE.fullmatch(new_kver):
             raise UpdateError(f"invalid new_kver {new_kver!r} in pending-update.json")
@@ -4348,6 +4633,7 @@ def _reconcile_uncommitted_pending_update(
             raise UpdateError(
                 f"cannot reconcile uncommitted A/B update: pre-existing modules backup missing ({pre_mod_backup_src})"
             )
+        _validate_module_tree(pre_mod_backup_src, "pre-existing modules backup directory")
 
     if not dry_run:
         with _defer_termination_signals():
@@ -4375,6 +4661,8 @@ def _reconcile_uncommitted_pending_update(
             # and the aborted backup status is durably persisted.
             if disc_dir is not None:
                 disc_meta_p = disc_dir / "backup-meta.json"
+                if disc_meta_p.is_symlink():
+                    raise UpdateError(f"refusing symlinked backup metadata: {disc_meta_p}")
                 if disc_meta_p.is_file():
                     try:
                         dmeta = json.loads(disc_meta_p.read_text(encoding="utf-8"))
@@ -4410,8 +4698,15 @@ def _load_record_with_backup_dir(
 ) -> tuple[dict[str, Any], pathlib.Path | None]:
     bid = rec.get("backup_id")
     if isinstance(bid, str) and BACKUP_ID_RE.fullmatch(bid):
-        cand_dir = ctx.state_dir / "backups" / bid
+        backups_root = ctx.state_dir / "backups"
+        if backups_root.is_symlink():
+            raise UpdateError(f"refusing symlinked backups directory: {backups_root}")
+        cand_dir = backups_root / bid
+        if cand_dir.is_symlink():
+            raise UpdateError(f"refusing symlinked backup directory: {cand_dir}")
         meta_path = cand_dir / "backup-meta.json"
+        if meta_path.is_symlink():
+            raise UpdateError(f"refusing symlinked backup metadata: {meta_path}")
         if meta_path.is_file():
             try:
                 disk_meta = json.loads(meta_path.read_text(encoding="utf-8"))
@@ -5344,6 +5639,8 @@ def cmd_apply(
                 if cand_boot.is_file():
                     will_fetch_boot = True
         if will_fetch_boot:
+            if not args.dry_run:
+                _recover_interrupted_module_swaps(ctx.modules_dir)
             _check_pending_slot_switch_record(ctx, dry_run=args.dry_run)
             _reconcile_pending_rollback(ctx, bc_cfg, dry_run=args.dry_run)
             _enforce_battery_gate(
@@ -5538,9 +5835,13 @@ def cmd_apply(
                                 img["path"],
                                 max_size=orig_sz,
                             )
-                            if img["partition"] == "vendor_boot" and not has_vkb:
+                            if img["partition"] == "vendor_kernel_boot" or (
+                                img["partition"] == "vendor_boot" and not has_vkb
+                            ):
                                 if int(bounded.get("dtb_size") or 0) <= 0 or not bounded.get("dtb_valid"):
-                                    raise ValueError("vendor_boot has missing or invalid base FDT DTB within original_image_size")
+                                    raise ValueError(
+                                        f"{img['partition']} has missing or invalid base FDT DTB within original_image_size"
+                                    )
                             elif img["partition"] == "boot" and bounded.get("header_version") == 2:
                                 if int(bounded.get("dtb_size") or 0) <= 0 or not bounded.get("dtb_valid"):
                                     raise ValueError("boot Header v2 image has missing or invalid base FDT DTB within original_image_size")
@@ -5836,6 +6137,9 @@ def cmd_apply(
 
 def cmd_rollback(ctx: UpdateContext, args: argparse.Namespace) -> int:
     require_root_if_needed(ctx, dry_run=args.dry_run)
+    dev_info = read_device_info(ctx)
+    installed_device = (dev_info.get("codename") or "").strip().lower()
+    is_ab_device = dev_info.get("is_ab_device", "1") != "0"
     bc_cfg = read_bootctrl_conf(ctx)
     boot_device = bc_cfg.get("BOOT_DEVICE", "")
     bootloader = read_running_bootloader(ctx)
@@ -5843,6 +6147,8 @@ def cmd_rollback(ctx: UpdateContext, args: argparse.Namespace) -> int:
     active_slot = ("a" if suffix == "_a" else "b") if suffix in ("_a", "_b") else None
 
     with update_lock(ctx, dry_run=args.dry_run):
+        if not args.dry_run:
+            _recover_interrupted_module_swaps(ctx.modules_dir)
         _check_pending_slot_switch_record(ctx, dry_run=args.dry_run)
         _reconcile_pending_rollback(ctx, bc_cfg, dry_run=args.dry_run)
         bc_state = inspect_bootctrl_state(ctx, bc_cfg)
@@ -5893,10 +6199,15 @@ def cmd_rollback(ctx: UpdateContext, args: argparse.Namespace) -> int:
         if args.backup:
             if not BACKUP_ID_RE.fullmatch(args.backup):
                 raise UpdateError(f"invalid backup id: {args.backup!r}")
-            cand_dir = ctx.state_dir / "backups" / args.backup
+            backups_root = ctx.state_dir / "backups"
+            if backups_root.is_symlink():
+                raise UpdateError(f"refusing symlinked backups directory: {backups_root}")
+            cand_dir = backups_root / args.backup
             meta_path = cand_dir / "backup-meta.json"
-            if not meta_path.is_file():
-                raise UpdateError(f"backup {args.backup!r} not found under {ctx.state_dir / 'backups'}")
+            if cand_dir.is_symlink() or not cand_dir.is_dir():
+                raise UpdateError(f"backup {args.backup!r} not found or invalid symlink under {ctx.state_dir / 'backups'}")
+            if meta_path.is_symlink() or not meta_path.is_file():
+                raise UpdateError(f"backup {args.backup!r} metadata missing or invalid symlink under {ctx.state_dir / 'backups'}")
             try:
                 parsed_meta = json.loads(meta_path.read_text(encoding="utf-8"))
             except (OSError, json.JSONDecodeError) as exc:
@@ -6017,6 +6328,10 @@ def cmd_rollback(ctx: UpdateContext, args: argparse.Namespace) -> int:
                     if b.get("status") not in ("aborted", "switching")
                     and b.get("backup_id") not in discarded_backup_ids
                     and (
+                        b.get("slot_policy") != "same-slot"
+                        or str(b.get("slot") or "") == running_slot_label
+                    )
+                    and (
                         b.get("status") != "staging"
                         or (
                             b.get("slot_policy") == "same-slot"
@@ -6034,8 +6349,16 @@ def cmd_rollback(ctx: UpdateContext, args: argparse.Namespace) -> int:
                     ),
                     None,
                 )
+                last_matches_slot = bool(
+                    last
+                    and (
+                        last.get("slot_policy") != "same-slot"
+                        or str(last.get("slot") or "") == running_slot_label
+                    )
+                )
                 if (
                     last
+                    and last_matches_slot
                     and last.get("status") not in ("aborted", "switching")
                     and last.get("backup_id") not in discarded_backup_ids
                 ):
@@ -6084,13 +6407,16 @@ def cmd_rollback(ctx: UpdateContext, args: argparse.Namespace) -> int:
                     or mod_backup_name in (".", "..")
                 ):
                     raise UpdateError(f"unsafe modules_backup_dir {mod_backup_name!r} in rollback metadata")
-                if backup_dir is None:
-                    raise UpdateError(f"rollback backup directory missing for backed-up modules {mod_backup_name!r}")
+                if backup_dir is None or backup_dir.is_symlink() or not backup_dir.is_dir():
+                    raise UpdateError(
+                        f"rollback backup directory missing or invalid symlink for backed-up modules {mod_backup_name!r}"
+                    )
                 mod_backup_src = backup_dir / mod_backup_name
-                if not mod_backup_src.is_dir():
-                    raise UpdateError(f"backed-up modules directory missing: {mod_backup_src}")
-                if not meta.get("running_kver"):
-                    raise UpdateError("rollback metadata has modules_backup_dir but missing running_kver")
+                if mod_backup_src.is_symlink() or not mod_backup_src.is_dir():
+                    raise UpdateError(f"backed-up modules directory missing or invalid symlink: {mod_backup_src}")
+                if not meta.get("running_kver") or not KVER_RE.fullmatch(str(meta["running_kver"])):
+                    raise UpdateError("rollback metadata has modules_backup_dir but invalid running_kver")
+                _validate_module_tree(mod_backup_src, "backed-up modules directory")
 
             mod_kver: str | None = (
                 str(meta["running_kver"]) if (mod_backup_src is not None and meta.get("running_kver")) else None
@@ -6365,8 +6691,42 @@ def cmd_rollback(ctx: UpdateContext, args: argparse.Namespace) -> int:
             bc_unres = _bootctrl_unresolved_error(bc_cfg, bc_state)
             if bc_unres is not None:
                 raise UpdateError(bc_unres)
-            if backup_dir is None or not backup_dir.is_dir():
-                raise UpdateError("same-slot backup directory is missing")
+            if backup_dir is None or backup_dir.is_symlink() or not backup_dir.is_dir():
+                raise UpdateError("same-slot backup directory is missing or invalid symlink")
+            if (backup_dir / "backup-meta.json").is_symlink():
+                raise UpdateError("same-slot backup metadata is an invalid symlink")
+            if is_ab_device and active_slot not in ("a", "b"):
+                raise UpdateError(
+                    "cannot determine unambiguous running A/B slot suffix for same-slot rollback"
+                )
+            running_slot_label = active_slot if active_slot in ("a", "b") else "none"
+            meta_device = str(meta.get("device") or "").strip().lower()
+            if installed_device:
+                if not meta_device:
+                    raise UpdateError(
+                        f"backup {meta.get('backup_id')} is missing device metadata "
+                        f"(expected installed device {installed_device!r})"
+                    )
+                if meta_device != installed_device:
+                    raise UpdateError(
+                        f"backup {meta.get('backup_id')} targets device {meta_device!r}, "
+                        f"which does not match installed device {installed_device!r}"
+                    )
+            meta_slot_raw = str(meta.get("slot") or "").strip().lower()
+            meta_target_raw = str(meta.get("target_slot") or "").strip().lower()
+            if meta_slot_raw and meta_target_raw and meta_slot_raw != meta_target_raw:
+                raise UpdateError(
+                    f"backup {meta.get('backup_id')} has conflicting slot metadata "
+                    f"(slot={meta_slot_raw!r} vs target_slot={meta_target_raw!r})"
+                )
+            meta_slot = meta_slot_raw or meta_target_raw
+            if meta_slot != running_slot_label:
+                raise UpdateError(
+                    f"backup {meta.get('backup_id')} is for slot {meta_slot!r}, "
+                    f"but device is currently running slot {running_slot_label!r} "
+                    "(refusing cross-slot same-slot rollback)"
+                )
+
             bat = check_battery_gate(ctx, min_battery=args.min_battery, min_voltage_uv=args.min_voltage_uv)
             if not bat["ok"] and not args.force_low_battery:
                 raise UpdateError(
@@ -6375,29 +6735,83 @@ def cmd_rollback(ctx: UpdateContext, args: argparse.Namespace) -> int:
                 )
 
             parts = meta.get("partitions") or []
-            if not parts:
+            if not isinstance(parts, list) or not parts:
                 raise UpdateError(f"backup {meta.get('backup_id')} contains no partition images to restore")
 
-            # Verify ALL backup images & target partitions BEFORE writing a single byte.
+            # Verify ALL backup images, allowlisted target partitions, & live partition sizes BEFORE writing a single byte.
             plan: list[tuple[pathlib.Path, pathlib.Path, str, str]] = []
+            seen_base_parts: set[str] = set()
             for pentry in parts:
-                partname = str(pentry["partname"])
-                fname = str(pentry["file"])
-                want_sha = str(pentry["sha256"]).lower()
-                want_sz = int(pentry["size"])
-                if "/" in fname or "\\" in fname or fname in (".", ".."):
+                if not isinstance(pentry, dict):
+                    raise UpdateError(f"corrupt partition entry in backup {meta.get('backup_id')}")
+                base_part = str(pentry.get("partition") or "").strip()
+                if base_part not in ALLOWED_BOOT_PARTITIONS:
+                    raise UpdateError(
+                        f"refusing rollback of non-boot/disallowed partition {base_part!r} "
+                        f"in backup {meta.get('backup_id')}"
+                    )
+                if base_part in seen_base_parts:
+                    raise UpdateError(
+                        f"duplicate partition entry {base_part!r} in backup {meta.get('backup_id')}"
+                    )
+                seen_base_parts.add(base_part)
+                expected_partname = f"{base_part}_{active_slot}" if active_slot in ("a", "b") else base_part
+                meta_partname = str(pentry.get("partname") or "").strip()
+                if meta_partname != expected_partname:
+                    raise UpdateError(
+                        f"backup partition target mismatch for {base_part!r}: metadata specifies "
+                        f"{meta_partname!r}, expected running-slot partition {expected_partname!r}"
+                    )
+                fname = str(pentry.get("file") or "")
+                want_sha = str(pentry.get("sha256") or "").lower()
+                try:
+                    want_sz = int(pentry["size"])
+                except (KeyError, TypeError, ValueError) as exc:
+                    raise UpdateError(f"invalid size for partition {expected_partname!r} in backup metadata") from exc
+                if want_sz <= 0:
+                    raise UpdateError(f"invalid non-positive size {want_sz} for {expected_partname!r} in backup metadata")
+                if not fname or "/" in fname or "\\" in fname or fname in (".", ".."):
                     raise UpdateError(f"unsafe backup filename {fname!r}")
                 bpath = backup_dir / fname
-                if not bpath.is_file():
-                    raise UpdateError(f"backup file missing: {bpath}")
+                if bpath.is_symlink() or not bpath.is_file():
+                    raise UpdateError(f"backup file missing or invalid (symlink): {bpath}")
                 if bpath.stat().st_size != want_sz:
                     raise UpdateError(f"backup file size mismatch for {fname}")
                 if sha256_file(bpath) != want_sha:
                     raise UpdateError(f"backup file SHA-256 mismatch for {fname}")
-                dev_path = resolve_partition(ctx, partname, boot_device)
+                dev_path = resolve_partition(ctx, expected_partname, boot_device)
                 if dev_path is None:
-                    raise UpdateError(f"target partition PARTNAME={partname} not found for rollback")
-                plan.append((dev_path, bpath, want_sha, partname))
+                    raise UpdateError(f"target partition PARTNAME={expected_partname} not found for rollback")
+                fd = os.open(str(dev_path), os.O_RDONLY | getattr(os, "O_BINARY", 0))
+                try:
+                    st = os.fstat(fd)
+                    if ctx.require_blkdev and not stat.S_ISBLK(st.st_mode):
+                        raise UpdateError(f"{dev_path} is not a block device")
+                    part_size = bootctrl.get_block_device_size(fd)
+                finally:
+                    os.close(fd)
+                if want_sz != part_size:
+                    raise UpdateError(
+                        f"backup image {fname} ({want_sz} bytes) does not match live partition "
+                        f"{expected_partname} size ({part_size} bytes); refusing incomplete or oversized rollback image"
+                    )
+                plan.append((dev_path, bpath, want_sha, expected_partname))
+
+            req_parts = {
+                p.strip()
+                for p in (dev_info.get("required_boot_partitions") or "").split(",")
+                if p.strip()
+            }
+            if req_parts:
+                if seen_base_parts != req_parts:
+                    raise UpdateError(
+                        f"backup {meta.get('backup_id')} partition set {sorted(seen_base_parts)} does not match "
+                        f"required device boot partitions {sorted(req_parts)}"
+                    )
+            elif "boot" not in seen_base_parts:
+                raise UpdateError(
+                    f"backup {meta.get('backup_id')} is missing required 'boot' partition"
+                )
 
             mod_backup_name = meta.get("modules_backup_dir")
             mod_backup_src: pathlib.Path | None = None
@@ -6409,9 +6823,13 @@ def cmd_rollback(ctx: UpdateContext, args: argparse.Namespace) -> int:
                     or mod_backup_name in (".", "..")
                 ):
                     raise UpdateError(f"unsafe modules_backup_dir {mod_backup_name!r} in rollback metadata")
+                if not meta.get("running_kver") or not KVER_RE.fullmatch(str(meta["running_kver"])):
+                    raise UpdateError("rollback metadata has modules_backup_dir but invalid running_kver")
                 mod_backup_src = backup_dir / mod_backup_name
-                if not mod_backup_src.is_dir():
-                    raise UpdateError(f"backed-up modules directory missing: {mod_backup_src}")
+                if mod_backup_src.is_symlink() or not mod_backup_src.is_dir():
+                    raise UpdateError(f"backed-up modules directory missing or invalid: {mod_backup_src}")
+                _validate_module_tree(mod_backup_src, "backed-up modules directory")
+                _validate_module_dest(ctx.modules_dir, str(meta["running_kver"]))
 
             pre_mod_backup_name = meta.get("preexisting_modules_backup_dir")
             pre_mod_backup_src: pathlib.Path | None = None
@@ -6426,8 +6844,10 @@ def cmd_rollback(ctx: UpdateContext, args: argparse.Namespace) -> int:
                 if not meta.get("new_kver") or not KVER_RE.fullmatch(str(meta["new_kver"])):
                     raise UpdateError("rollback metadata has preexisting_modules_backup_dir but invalid new_kver")
                 pre_mod_backup_src = backup_dir / pre_mod_backup_name
-                if not pre_mod_backup_src.is_dir():
-                    raise UpdateError(f"backed-up pre-existing modules directory missing: {pre_mod_backup_src}")
+                if pre_mod_backup_src.is_symlink() or not pre_mod_backup_src.is_dir():
+                    raise UpdateError(f"backed-up pre-existing modules directory missing or invalid: {pre_mod_backup_src}")
+                _validate_module_tree(pre_mod_backup_src, "pre-existing modules backup directory")
+                _validate_module_dest(ctx.modules_dir, str(meta["new_kver"]))
 
             if args.dry_run:
                 _log(
@@ -6436,22 +6856,48 @@ def cmd_rollback(ctx: UpdateContext, args: argparse.Namespace) -> int:
                     + (f" and pre-existing /lib/modules/{meta.get('new_kver')}" if pre_mod_backup_src else "")
                 )
             else:
-                with _defer_termination_signals():
-                    for dev_path, bpath, want_sha, partname in plan:
-                        _log(f"restoring {partname} from {bpath.name}...")
-                        write_partition_verified(
-                            dev_path,
-                            bpath,
-                            want_sha,
-                            require_blkdev=ctx.require_blkdev,
-                            scrub_tail=False,
+                # Stage module copies and verify atomic swap / reserve absent destination entries
+                # BEFORE the first partition write so swap failures never strand mismatched boot images.
+                staged_mod: tuple[pathlib.Path, str, bool] | None = None
+                staged_pre_mod: tuple[pathlib.Path, str, bool] | None = None
+                mod_kver_str = str(meta["running_kver"]) if (mod_backup_src is not None and meta.get("running_kver")) else None
+                pre_kver_str = str(meta["new_kver"]) if (pre_mod_backup_src is not None and meta.get("new_kver")) else None
+                try:
+                    if mod_backup_src is not None and mod_kver_str is not None:
+                        staged_mod = _stage_module_tree_for_swap(
+                            mod_backup_src, ctx.modules_dir, mod_kver_str, require_atomic_swap=True
                         )
-                    if mod_backup_src is not None and meta.get("running_kver"):
-                        _log(f"restoring /lib/modules/{meta['running_kver']}...")
-                        _swap_modules_dir(mod_backup_src, ctx.modules_dir, str(meta["running_kver"]))
-                    if pre_mod_backup_src is not None and meta.get("new_kver"):
-                        _log(f"restoring pre-existing /lib/modules/{meta['new_kver']}...")
-                        _swap_modules_dir(pre_mod_backup_src, ctx.modules_dir, str(meta["new_kver"]))
+                    if pre_mod_backup_src is not None and pre_kver_str is not None:
+                        staged_pre_mod = _stage_module_tree_for_swap(
+                            pre_mod_backup_src, ctx.modules_dir, pre_kver_str, require_atomic_swap=True
+                        )
+                    with _defer_termination_signals():
+                        for dev_path, bpath, want_sha, partname in plan:
+                            _log(f"restoring {partname} from {bpath.name}...")
+                            write_partition_verified(
+                                dev_path,
+                                bpath,
+                                want_sha,
+                                require_blkdev=ctx.require_blkdev,
+                                scrub_tail=False,
+                            )
+                        if mod_backup_src is not None and mod_kver_str is not None:
+                            _log(f"restoring /lib/modules/{mod_kver_str}...")
+                            cur_staged = staged_mod
+                            staged_mod = None
+                            _replace_dir_atomic(
+                                mod_backup_src, ctx.modules_dir, mod_kver_str, prestaged=cur_staged
+                            )
+                        if pre_mod_backup_src is not None and pre_kver_str is not None:
+                            _log(f"restoring pre-existing /lib/modules/{pre_kver_str}...")
+                            cur_pre = staged_pre_mod
+                            staged_pre_mod = None
+                            _replace_dir_atomic(
+                                pre_mod_backup_src, ctx.modules_dir, pre_kver_str, prestaged=cur_pre
+                            )
+                finally:
+                    _cleanup_prestaged_module_swap(staged_mod, ctx.modules_dir, mod_kver_str)
+                    _cleanup_prestaged_module_swap(staged_pre_mod, ctx.modules_dir, pre_kver_str)
                 rolled_meta = {k: v for k, v in meta.items() if k != "path"}
                 rolled_meta["status"] = "rolled-back"
                 rolled_meta["rolled_back_at"] = _utc_now_iso()
@@ -6482,6 +6928,8 @@ def cmd_cleanup(ctx: UpdateContext, args: argparse.Namespace) -> int:
     if args.keep_backups < 0:
         raise UpdateError("--keep-backups must be >= 0")
 
+    dev_info = read_device_info(ctx)
+    is_ab_device = dev_info.get("is_ab_device", "1") != "0"
     bc_cfg = read_bootctrl_conf(ctx)
     boot_device = bc_cfg.get("BOOT_DEVICE", "")
     running_kver = get_running_kver(ctx)
@@ -6490,6 +6938,8 @@ def cmd_cleanup(ctx: UpdateContext, args: argparse.Namespace) -> int:
     inactive_slot = ("b" if active_slot == "a" else "a") if active_slot else None
 
     with update_lock(ctx, dry_run=args.dry_run):
+        if not args.dry_run:
+            _recover_interrupted_module_swaps(ctx.modules_dir)
         backups = list_backups(ctx)
         pending = _load_pending_update_record(ctx)
         pending_rb = _load_pending_rollback_record(ctx)
@@ -6527,7 +6977,14 @@ def cmd_cleanup(ctx: UpdateContext, args: argparse.Namespace) -> int:
                         protected_kvers.add(val)
 
         can_prune_modules = True
-        if inactive_slot is not None:
+        if inactive_slot is None:
+            if is_ab_device:
+                can_prune_modules = False
+                _warn(
+                    "active A/B slot suffix is missing or ambiguous; "
+                    "skipping /lib/modules pruning to preserve fallback slot modules"
+                )
+        else:
             try:
                 inact_info = inspect_slot_state(ctx, inactive_slot, boot_device)
             except Exception as exc:

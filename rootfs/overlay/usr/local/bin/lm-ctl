@@ -1760,8 +1760,15 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("-v", "--verbose", action="store_true", help="Show underlying LiteRT-LM / Tachyon logs on stderr")
 
     sub = p.add_subparsers(dest="command", required=True)
+    json_parent = argparse.ArgumentParser(add_help=False)
+    json_parent.add_argument(
+        "--json",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="Emit JSON output",
+    )
 
-    p_setup = sub.add_parser("setup", help="Stage bionic runtime & fetch/verify Apache-2.0 LiteRT-LM libs")
+    p_setup = sub.add_parser("setup", parents=[json_parent], help="Stage bionic runtime & fetch/verify Apache-2.0 LiteRT-LM libs")
     p_setup.add_argument("--force", action="store_true", help="Force re-extraction / re-install")
     p_setup.add_argument("--skip-bionic", action="store_true", help="Skip /run/headless-bionic extraction")
     p_setup.add_argument("--skip-download", action="store_true", help="Skip LiteRT-LM library installation")
@@ -1773,28 +1780,28 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_setup.set_defaults(func=cmd_setup)
 
-    p_td = sub.add_parser("teardown", help="Remove ephemeral bionic runtime (and optionally cached assets)")
+    p_td = sub.add_parser("teardown", parents=[json_parent], help="Remove ephemeral bionic runtime (and optionally cached assets)")
     p_td.add_argument("--keep-bionic", action="store_true", help="Keep /run/headless-bionic intact")
     p_td.add_argument("--purge-assets", action="store_true", help="Delete downloaded LiteRT-LM runtime libraries")
     p_td.add_argument("--purge-cache", action="store_true", help="Delete LiteRT-LM cache directory")
     p_td.set_defaults(func=cmd_teardown)
 
-    sub.add_parser("status", help="Show Buenos Edge TPU, DMA-BUF, and LiteRT-LM runtime readiness").set_defaults(
+    sub.add_parser("status", parents=[json_parent], help="Show Buenos Edge TPU, DMA-BUF, and LiteRT-LM runtime readiness").set_defaults(
         func=cmd_status
     )
 
-    p_pull = sub.add_parser("pull", help="Download a SHA-256-verified public Tensor G5 .litertlm model")
+    p_pull = sub.add_parser("pull", parents=[json_parent], help="Download a SHA-256-verified public Tensor G5 .litertlm model")
     p_pull.add_argument("model", nargs="?", default=None, help="Catalog model key (e.g. gemma3-1b)")
     p_pull.add_argument("--list", action="store_true", help="List available catalog models")
     p_pull.add_argument("--dest-dir", default=str(DEFAULT_MODELS_DIR), help="Destination model directory")
     p_pull.add_argument("--force", action="store_true", help="Re-download even if cached and verified")
     p_pull.set_defaults(func=cmd_pull)
 
-    p_insp = sub.add_parser("inspect", help="Inspect .litertlm model metadata and target SoC")
+    p_insp = sub.add_parser("inspect", parents=[json_parent], help="Inspect .litertlm model metadata and target SoC")
     p_insp.add_argument("model", help="Path to .litertlm model file")
     p_insp.set_defaults(func=cmd_inspect)
 
-    p_gen = sub.add_parser("generate", aliases=["run"], help="Run single-turn LLM generation on the Edge TPU")
+    p_gen = sub.add_parser("generate", aliases=["run"], parents=[json_parent], help="Run single-turn LLM generation on the Edge TPU")
     p_gen.add_argument("model", help="Path to .litertlm model file")
     p_gen.add_argument("--prompt", default=None, help="User prompt text")
     p_gen.add_argument("--prompt-file", default=None, help="Read user prompt from file")
@@ -1803,7 +1810,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_engine_args(p_gen)
     p_gen.set_defaults(func=cmd_generate)
 
-    p_bench = sub.add_parser("bench", help="Benchmark prefill/decode tok/s and verify live Edge TPU execution")
+    p_bench = sub.add_parser("bench", parents=[json_parent], help="Benchmark prefill/decode tok/s and verify live Edge TPU execution")
     p_bench.add_argument("model", help="Path to .litertlm model file")
     p_bench.add_argument("--prompt", default=DEFAULT_BENCH_PROMPT, help="Benchmark prompt text")
     p_bench.add_argument("--prompt-file", default=None, help="Read benchmark prompt from file")
@@ -1815,12 +1822,12 @@ def build_parser() -> argparse.ArgumentParser:
     _add_engine_args(p_bench, default_max_output=128)
     p_bench.set_defaults(func=cmd_bench)
 
-    p_chat = sub.add_parser("chat", help="Interactive multi-turn chat backed by a persistent TPU worker")
+    p_chat = sub.add_parser("chat", parents=[json_parent], help="Interactive multi-turn chat backed by a persistent TPU worker")
     p_chat.add_argument("model", help="Path to .litertlm model file")
     _add_engine_args(p_chat)
     p_chat.set_defaults(func=cmd_chat)
 
-    p_srv = sub.add_parser("serve", help="Run persistent NDJSON multi-turn worker on stdin/stdout")
+    p_srv = sub.add_parser("serve", parents=[json_parent], help="Run persistent NDJSON multi-turn worker on stdin/stdout")
     p_srv.add_argument("model", help="Path to .litertlm model file")
     p_srv.add_argument("--stream", action="store_true", help="Emit streaming token chunk events")
     _add_engine_args(p_srv)

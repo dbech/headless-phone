@@ -54,7 +54,7 @@ Verified against live `fastboot getvar all` and unpacked GrapheneOS `rango-insta
 
 ## Zero-Blob Read-Only `super/vendor` Mounting
 
-Zero proprietary Android `/vendor` or `super` binaries are redistributed in this repository or release images. At boot, [`mount-vendor`](../../rootfs/overlay/usr/local/sbin/mount-vendor) parses the device's own `super` partition with AOSP `liblp` SHA-256 verification and mounts `/dev/mapper/headless-vendor` (`vendor_<slot>`) strictly block-level read-only (`ro=1`, `ro,nosuid,nodev,noexec`) at `/vendor`.
+Zero proprietary Android `/vendor` or `super` binaries are redistributed in this repository or release images. At boot, [`mount-vendor`](../../rootfs/overlay/usr/local/sbin/mount-vendor) parses the device's own `super` partition with AOSP `liblp` SHA-256 verification and mounts `/dev/mapper/headless-vendor` (`vendor_<slot>`) strictly block-level read-only (`ro=1`, `ro,nosuid,nodev`) at `/vendor` (keeping exec enabled so `gnss-ctl` can run `/vendor/bin/hw/gnssd`).
 
 Once `/vendor` is mounted, Stage 2 loads `VENDOR_MODULES` cleanly in dependency order:
 

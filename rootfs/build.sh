@@ -202,6 +202,7 @@ fi
 # Stage device metadata and modprobe files directly on the host so arbitrary characters
 # (e.g. apostrophes in DEVICE_NAME) are never interpolated into mmdebstrap hook shell strings.
 printf '%s\n' "${DEVICE}" > "${CONF_STAGE}/device"
+printf '%s\n' "${DEFAULT_USER}" > "${CONF_STAGE}/factory-user"
 DEFAULT_HAS_VENDOR_BOOT="0"
 if (( ${BOOT_HEADER_VERSION:-4} >= 3 )); then
   DEFAULT_HAS_VENDOR_BOOT="1"
@@ -211,6 +212,7 @@ fi
   printf 'DEVICE_NAME=%s\n' "${DEVICE_NAME:-${DEVICE}}"
   printf 'DEVICE_SOC=%s\n' "${DEVICE_SOC:-unknown}"
   printf 'KERNEL_BACKEND=%s\n' "${KERNEL_BACKEND:-unknown}"
+  printf 'IS_AB_DEVICE=%s\n' "${IS_AB_DEVICE:-1}"
   printf 'AVB_HASH_FOOTER=%s\n' "${AVB_HASH_FOOTER:-0}"
   printf 'BOOT_HEADER_VERSION=%s\n' "${BOOT_HEADER_VERSION:-4}"
   printf 'HAS_INIT_BOOT=%s\n' "${HAS_INIT_BOOT:-0}"
@@ -233,7 +235,7 @@ fi
   printf 'QCOM_AUDIOREACH_TPLG=%s\n' "${QCOM_AUDIOREACH_TPLG:-}"
   printf 'VENDOR_ALLOW_SLOT_FALLBACK=%s\n' "${VENDOR_ALLOW_SLOT_FALLBACK:-}"
 } > "${CONF_STAGE}/vendor.conf"
-chmod 0644 "${CONF_STAGE}/device" "${CONF_STAGE}/device.conf" "${CONF_STAGE}/bootctrl.conf" "${CONF_STAGE}/vendor.conf"
+chmod 0644 "${CONF_STAGE}/device" "${CONF_STAGE}/factory-user" "${CONF_STAGE}/device.conf" "${CONF_STAGE}/bootctrl.conf" "${CONF_STAGE}/vendor.conf"
 
 # Stage overlay archive, apt-repo-sync helper, and modules archive into 0755 CONF_STAGE
 # so mmdebstrap --mode=unshare hooks can read them even when REPO_ROOT / OUT_DIR sits
@@ -442,7 +444,7 @@ mmdebstrap \
   --components="main,non-free-firmware" \
   --include="${PKG_CSV}" \
   --customize-hook="set -eu; tar --keep-directory-symlink --no-same-owner --no-same-permissions -C \"\$1\" -xf '${CONF_STAGE}/overlay.tar'; for d in \"\$1/etc/headless-phone\" \"\$1/etc/cloud/cloud.cfg.d\" \"\$1/etc/ssh/sshd_config.d\" \"\$1/etc/sysctl.d\" \"\$1/etc/systemd\" \"\$1/etc/tmpfiles.d\" \"\$1/etc/udev/rules.d\" \"\$1/etc/modules-load.d\"; do if [ -d \"\$d\" ]; then find \"\$d\" -type f -exec chmod 0644 {} +; fi; done; bash '${CONF_STAGE}/apt-repo-sync' --root \"\$1\"" \
-  --customize-hook="install -d -m 0755 \"\$1/etc/headless-phone\" && install -m 0644 '${CONF_STAGE}/device' \"\$1/etc/headless-phone/device\" && install -m 0644 '${CONF_STAGE}/device.conf' \"\$1/etc/headless-phone/device.conf\" && install -m 0644 '${CONF_STAGE}/bootctrl.conf' \"\$1/etc/headless-phone/bootctrl.conf\" && install -m 0644 '${CONF_STAGE}/vendor.conf' \"\$1/etc/headless-phone/vendor.conf\"" \
+  --customize-hook="install -d -m 0755 \"\$1/etc/headless-phone\" && install -m 0644 '${CONF_STAGE}/device' \"\$1/etc/headless-phone/device\" && install -m 0644 '${CONF_STAGE}/factory-user' \"\$1/etc/headless-phone/factory-user\" && install -m 0644 '${CONF_STAGE}/device.conf' \"\$1/etc/headless-phone/device.conf\" && install -m 0644 '${CONF_STAGE}/bootctrl.conf' \"\$1/etc/headless-phone/bootctrl.conf\" && install -m 0644 '${CONF_STAGE}/vendor.conf' \"\$1/etc/headless-phone/vendor.conf\"" \
   --customize-hook="printf '%s\n' 'headless-phone' > \"\$1/etc/hostname\"" \
   --customize-hook="tar --keep-directory-symlink --zstd -xf '${CONF_STAGE}/modules.tar.zst' -C \"\$1\"" \
   --customize-hook="chroot \"\$1\" sh -c 'for g in plugdev kvm audio video render; do getent group \"\$g\" >/dev/null || groupadd -r \"\$g\"; done; useradd -m -s /bin/bash -G ${USER_GROUPS} \"${DEFAULT_USER}\"'" \

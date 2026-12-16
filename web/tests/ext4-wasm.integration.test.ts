@@ -337,6 +337,8 @@ describe("WASM zstd-stream.wasm & ext4-seed.wasm real-world integration", () => 
 
       // 5c. Mixed CLI layouts (partial old + new tools) are flagged as "mixed" and rejected
       const mixedTree = path.join(tmpDir, "mixed-tree");
+      fs.mkdirSync(path.join(mixedTree, "etc", "headless-phone"), { recursive: true });
+      fs.writeFileSync(path.join(mixedTree, "etc", "headless-phone", "device"), "rango\n");
       fs.mkdirSync(path.join(mixedTree, "usr", "local", "bin"), { recursive: true });
       fs.mkdirSync(path.join(mixedTree, "usr", "bin"), { recursive: true });
       fs.mkdirSync(path.join(mixedTree, "usr", "libexec", "docker", "cli-plugins"), { recursive: true });
@@ -360,10 +362,17 @@ describe("WASM zstd-stream.wasm & ext4-seed.wasm real-world integration", () => 
       const mixedBytes = fs.readFileSync(mixedImg);
       const mixedStore = ingestRawExt4Chunks(mixedBytes.byteLength, new MemoryBackingStore(), [mixedBytes]);
       const capsMixed = ext4.probeCapabilities(mixedStore);
+      expect(capsMixed.deviceCodename).toBe("rango");
       expect(capsMixed.cliLayout).toBe("mixed");
       expect(capsMixed.supportsFrigateExternalOnly).toBe(false);
       expect(capsMixed.supportsFrigateInternalCamera).toBe(false);
       mixedStore.close();
+
+      // 5d. Truncated ext4 image (64 KiB slice of a 16 MiB filesystem) is rejected before probing/planning
+      const truncatedBytes = mixedBytes.subarray(0, 64 * 1024);
+      const truncatedStore = ingestRawExt4Chunks(truncatedBytes.byteLength, new MemoryBackingStore(), [truncatedBytes]);
+      expect(() => ext4.probeCapabilities(truncatedStore)).toThrow(/truncated or inconsistent/i);
+      truncatedStore.close();
 
       // 6. Full filesystem (ENOSPC) returns structured error without crashing WASM
       const tinyImg = path.join(tmpDir, "tiny.ext4");

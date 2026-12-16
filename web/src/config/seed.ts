@@ -5,6 +5,8 @@
  */
 
 import { isTensorFrigateSoc } from "../types/devices";
+import { sha256 } from "@noble/hashes/sha256";
+import { bytesToHex } from "@noble/hashes/utils";
 import {
   buildKismetSetupArgs,
   DEFAULT_CHARGE_START,
@@ -436,6 +438,10 @@ function buildKismetBootstrapScript(cfg: HeadlessConfig): string {
   const expectedSha = k.pinnedArchiveSha256.trim().toLowerCase();
   const expectedBind = k.webAccess === "lan" ? "0.0.0.0" : "127.0.0.1";
   const setupArgs = buildKismetSetupArgs(cfg).join(" ");
+  const operatorUser = cfg.username.trim() || FACTORY_USER;
+  if (!/^[a-z_][a-z0-9_-]{0,31}$/.test(operatorUser) || operatorUser === "root" || operatorUser === "kismet") {
+    throw new Error(`Invalid operator username for Kismet bootstrap: '${operatorUser}'`);
+  }
 
   return [
     "#!/usr/bin/env bash",
@@ -501,8 +507,23 @@ function buildKismetBootstrapScript(cfg: HeadlessConfig): string {
     "  exec 9>&-",
     "  exit 0",
     "fi",
+    "# Legacy v0.5.0/v0.6.0 setup.sh lacks the sudo check and calls useradd without -g; enforce both upfront.",
+    "if id kismet >/dev/null 2>&1 && id -nG kismet 2>/dev/null | grep -qw sudo; then",
+    `  echo "[kismet-bootstrap] ERROR: refusing to run kismet.service as sudo-privileged account 'kismet'" >&2`,
+    "  exit 1",
+    "fi",
+    "if ! id kismet >/dev/null 2>&1 && getent group kismet >/dev/null 2>&1; then",
+    "  useradd --system --home-dir /var/lib/headless-kismet --shell /usr/sbin/nologin -g kismet kismet",
+    "fi",
     'KISMET_SETUP_RAN="1"',
-    `bash "\${TMP_DIR}/examples/kismet/setup.sh" ${setupArgs}`,
+    `HEADLESS_OPERATOR_USER=${operatorUser} bash "\${TMP_DIR}/examples/kismet/setup.sh" ${setupArgs}`,
+    "# Ensure legacy pinned archives (v0.5.0/v0.6.0) also tighten .kismet and grant operator log access.",
+    "if [[ -d /var/lib/headless-kismet/.kismet && ! -L /var/lib/headless-kismet/.kismet ]]; then",
+    "  chmod 0700 /var/lib/headless-kismet/.kismet",
+    "fi",
+    `if id ${operatorUser} >/dev/null 2>&1 && getent group kismet >/dev/null 2>&1; then`,
+    `  usermod -aG kismet ${operatorUser}`,
+    "fi",
     "flock -u 9",
     "exec 9>&-",
     "",
@@ -571,6 +592,34 @@ function buildKismetServiceUnit(): string {
     "StandardError=inherit",
     "Restart=no",
   ].join("\n") + "\n";
+}
+
+function buildEarlyFactoryLockCmd(username: string, forceLockFactory: boolean, instanceId: string): string {
+  const instToken = bytesToHex(sha256(new TextEncoder().encode(instanceId))).slice(0, 32);
+  const lockClause = forceLockFactory
+    ? 'if id "$fuser" >/dev/null 2>&1; then passwd -l "$fuser" || { fail_closed; exit 1; }; fi'
+    : `if [ "$fuser" != ${username} ]; then if id "$fuser" >/dev/null 2>&1; then passwd -l "$fuser" || { fail_closed; exit 1; }; fi; fi`;
+  return (
+    "set -eu; " +
+    "STAMP=/var/lib/headless-phone/factory-lock-instance; " +
+    `[ "$(cat "$STAMP" 2>/dev/null || true)" = "${instToken}" ] && exit 0; ` +
+    `fuser=${FACTORY_USER}; ` +
+    'if [ -r /etc/headless-phone/factory-user ]; then ' +
+    'cand=$(tr -d "[:space:]" < /etc/headless-phone/factory-user); ' +
+    '[ -n "$cand" ] && fuser="$cand"; ' +
+    "fi; " +
+    "fail_closed() { " +
+    "install -d -m 0755 /etc/ssh/sshd_config.d; " +
+    'printf "%s\\n" "# Fail-closed: factory account lock failed" "PasswordAuthentication no" ' +
+    "> /etc/ssh/sshd_config.d/00-headless-factory-lock-fail.conf; " +
+    "chmod 0644 /etc/ssh/sshd_config.d/00-headless-factory-lock-fail.conf; " +
+    "}; " +
+    'if ! printf "%s" "$fuser" | grep -Eq "^[a-z_][a-z0-9_-]{0,31}$"; then fail_closed; exit 1; fi; ' +
+    `${lockClause}; ` +
+    "rm -f /etc/ssh/sshd_config.d/00-headless-factory-lock-fail.conf; " +
+    "install -d -m 0755 /var/lib/headless-phone; " +
+    `printf "%s\\n" "${instToken}" > "$STAMP"`
+  );
 }
 
 function buildKismetTimerUnit(): string {
@@ -664,6 +713,14 @@ export function buildNoCloudSeed(
     ud.push(`    - name: ${yamlScalar(username)}`);
     ud.push(`      password: ${yamlScalar(mask ? "••••••••" : cfg.password)}`);
     ud.push("      type: text");
+  }
+
+  // Lock the image's actual factory account early in cloud-init bootcmd (before ssh.service starts)
+  // whenever replacing the factory user, explicitly locking it, or configuring explicit credentials
+  // (which protects custom DEFAULT_USER builds too).
+  if (username !== FACTORY_USER || lockFactory || Boolean(cfg.password) || sshKeys.length > 0) {
+    ud.push("bootcmd:");
+    ud.push(`  - ${yamlScalar(buildEarlyFactoryLockCmd(username, lockFactory, instanceId))}`);
   }
 
   // Non-deferred write_files (executed in cloud-config.service, before charge-limit.service).
@@ -760,9 +817,6 @@ export function buildNoCloudSeed(
   const runcmd: string[] = [
     `for g in docker kvm audio video render; do if getent group "$g" >/dev/null; then usermod -aG "$g" ${username}; fi; done`,
   ];
-  if (username !== FACTORY_USER || lockFactory) {
-    runcmd.push(`passwd -l ${FACTORY_USER}`);
-  }
   if (hasWifiAp) {
     runcmd.push(
       "systemctl daemon-reload && (networkctl reload 2>/dev/null || true) && (networkctl reconfigure wlan0 2>/dev/null || true) && systemctl enable --now --no-block headless-wifi-ap.service"
