@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import types
 import unittest
 from unittest import mock
 
@@ -55,13 +56,16 @@ class FakeController:
         enabled_states: dict[str, str] | None = None,
         fail_stop: set[str] | None = None,
         fail_start: set[str] | None = None,
+        fail_poweroff: bool = False,
     ) -> None:
         self.active: set[str] = set(active or ())
         self.enabled_states: dict[str, str] = dict(enabled_states or {})
         self.fail_stop: set[str] = set(fail_stop or ())
         self.fail_start: set[str] = set(fail_start or ())
+        self.fail_poweroff: bool = fail_poweroff
         self.stop_calls: list[str] = []
         self.start_calls: list[str] = []
+        self.poweroff_calls: int = 0
 
     def is_active(self, unit: str) -> bool:
         return unit in self.active
@@ -81,6 +85,12 @@ class FakeController:
         if unit in self.fail_start:
             return False, "simulated start failure"
         self.active.add(unit)
+        return True, ""
+
+    def poweroff(self) -> tuple[bool, str]:
+        self.poweroff_calls += 1
+        if self.fail_poweroff:
+            return False, "simulated poweroff failure"
         return True, ""
 
 
@@ -192,6 +202,11 @@ class TestConfigurationAndValidation(unittest.TestCase):
             self.assertTrue(cfg.resume_on_recover)
             self.assertTrue(cfg.warn_weak_charger)
             self.assertEqual(cfg.discharge_current_ua, 50000)
+            self.assertTrue(cfg.poweroff_enabled)
+            self.assertEqual(cfg.poweroff_soc, 5)
+            self.assertEqual(cfg.poweroff_voltage_mv, 3250)
+            self.assertEqual(cfg.poweroff_sustained_seconds, 60)
+            self.assertEqual(cfg.poweroff_voltage_sustained_seconds, 30)
 
     def test_explicit_missing_config_fails(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -216,14 +231,19 @@ class TestConfigurationAndValidation(unittest.TestCase):
                 'SHED_UNITS="frigate-camera.service, docker.service frigate-camera.service"\n'
                 "RESUME_ON_RECOVER=0\n"
                 "WARN_WEAK_CHARGER=0\n"
-                "DISCHARGE_CURRENT_UA=75000\n",
+                "DISCHARGE_CURRENT_UA=75000\n"
+                "POWEROFF_ENABLED=1\n"
+                "POWEROFF_SOC=7\n"
+                "POWEROFF_VOLTAGE_MV=3300\n"
+                "POWEROFF_SUSTAINED_SECONDS=90\n"
+                "POWEROFF_VOLTAGE_SUSTAINED_SECONDS=45\n",
                 encoding="utf-8",
             )
             cfg = hbg.load_config(
                 conf,
                 require_config_file=True,
-                env={"RECOVER_SOC": "40", "RESUME_ON_RECOVER": "1"},
-                cli_overrides={"SHED_SOC": 30, "POLL_INTERVAL_SECONDS": 12},
+                env={"RECOVER_SOC": "40", "RESUME_ON_RECOVER": "1", "POWEROFF_SOC": "6"},
+                cli_overrides={"SHED_SOC": 30, "POLL_INTERVAL_SECONDS": 12, "POWEROFF_VOLTAGE_MV": 3280},
             )
             self.assertTrue(cfg.config_loaded)
             self.assertEqual(cfg.shed_soc, 30)  # CLI overrides file
@@ -238,6 +258,11 @@ class TestConfigurationAndValidation(unittest.TestCase):
             self.assertTrue(cfg.resume_on_recover)  # env overrides file
             self.assertFalse(cfg.warn_weak_charger)  # from file
             self.assertEqual(cfg.discharge_current_ua, 75000)
+            self.assertTrue(cfg.poweroff_enabled)
+            self.assertEqual(cfg.poweroff_soc, 6)  # env overrides file
+            self.assertEqual(cfg.poweroff_voltage_mv, 3280)  # CLI overrides file
+            self.assertEqual(cfg.poweroff_sustained_seconds, 90)
+            self.assertEqual(cfg.poweroff_voltage_sustained_seconds, 45)
 
     def test_reject_invalid_config_syntax_and_values(self) -> None:
         bad_configs = [
@@ -261,6 +286,16 @@ class TestConfigurationAndValidation(unittest.TestCase):
             "WARN_WEAK_CHARGER=2\n",
             'SHED_UNITS=""\n',
             'SHED_UNITS="   ,  "\n',
+            "POWEROFF_ENABLED=yes\n",
+            "POWEROFF_ENABLED=2\n",
+            "POWEROFF_SOC=0\n",
+            "POWEROFF_SOC=51\n",
+            "SHED_SOC=15\nPOWEROFF_SOC=16\n",
+            "POWEROFF_VOLTAGE_MV=2799\n",
+            "POWEROFF_VOLTAGE_MV=3801\n",
+            "CRITICAL_VOLTAGE_MV=3450\nPOWEROFF_VOLTAGE_MV=3451\n",
+            "POWEROFF_SUSTAINED_SECONDS=-1\n",
+            "POWEROFF_VOLTAGE_SUSTAINED_SECONDS=-1\n",
         ]
         with tempfile.TemporaryDirectory() as td:
             for idx, content in enumerate(bad_configs):
@@ -269,6 +304,17 @@ class TestConfigurationAndValidation(unittest.TestCase):
                 with self.subTest(content=content.strip()):
                     with self.assertRaises(hbg.ConfigError):
                         hbg.load_config(conf, require_config_file=True, env={})
+
+            # When POWEROFF_ENABLED=0, lower SHED_SOC/CRITICAL_VOLTAGE_MV remain valid
+            # without forcing edits to disabled POWEROFF_* defaults.
+            disabled_conf = pathlib.Path(td) / "disabled_poweroff.conf"
+            disabled_conf.write_text(
+                "POWEROFF_ENABLED=0\nSHED_SOC=5\nCRITICAL_VOLTAGE_MV=3100\n",
+                encoding="utf-8",
+            )
+            disabled_cfg = hbg.load_config(disabled_conf, require_config_file=True, env={})
+            self.assertFalse(disabled_cfg.poweroff_enabled)
+            self.assertEqual(disabled_cfg.critical_voltage_mv, 3100)
 
     def test_unit_name_validation(self) -> None:
         valid_units = [
@@ -2559,6 +2605,9 @@ class TestEdgeCasesAndCLI(unittest.TestCase):
             if cmd[1] == "start":
                 self.assertEqual(cmd, ["systemctl", "start", "--", "frigate-camera.service"])
                 return subprocess.CompletedProcess(cmd, 1, "", "Unit failed")
+            if cmd[1] == "poweroff":
+                self.assertEqual(cmd, ["systemctl", "poweroff", "--no-block"])
+                return subprocess.CompletedProcess(cmd, 0, "", "")
             raise AssertionError(f"unexpected cmd: {cmd}")
 
         with mock.patch.object(hbg.subprocess, "run", side_effect=_fake_run):
@@ -2568,6 +2617,16 @@ class TestEdgeCasesAndCLI(unittest.TestCase):
             ok, err = ctrl.start("frigate-camera.service")
             self.assertFalse(ok)
             self.assertIn("Unit failed", err)
+            self.assertEqual(ctrl.poweroff(), (True, ""))
+
+        with mock.patch.object(
+            hbg.subprocess,
+            "run",
+            return_value=subprocess.CompletedProcess(["systemctl", "poweroff", "--no-block"], 1, "", "Access denied"),
+        ):
+            ok_po, err_po = ctrl.poweroff()
+            self.assertFalse(ok_po)
+            self.assertIn("Access denied", err_po)
 
         # Reject unsafe unit names before calling subprocess
         with self.assertRaises(hbg.ConfigError):
@@ -2864,6 +2923,860 @@ class TestEdgeCasesAndCLI(unittest.TestCase):
             self.assertEqual(tel2.battery_supply, "dualbatt")
             self.assertEqual(tel2.capacity, 12)
             self.assertEqual(tel2.voltage_uv, 3420000)
+
+    def test_critical_low_soc_poweroff_sustained_cooldown_and_retry(self) -> None:
+        """Sustained drain <= POWEROFF_SOC triggers graceful poweroff even after units are already shed."""
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            sysfs = root / "sys"
+            state_file = root / "run" / "state.json"
+            clock = FakeClock(9000.0)
+            logger, records = _make_logger()
+            ctrl = FakeController(active={"frigate-camera.service"})
+            cfg = hbg.GuardConfig(
+                shed_soc=15,
+                recover_soc=25,
+                critical_voltage_mv=3450,
+                recover_voltage_mv=3650,
+                sustained_seconds=30,
+                voltage_sustained_seconds=15,
+                poweroff_enabled=True,
+                poweroff_soc=5,
+                poweroff_voltage_mv=3250,
+                poweroff_sustained_seconds=60,
+                poweroff_voltage_sustained_seconds=30,
+            )
+            # 1. Drain to 10% -> shed frigate-camera.service, no poweroff countdown yet
+            _write_sysfs(
+                sysfs,
+                battery={
+                    "present": "1",
+                    "capacity": "10",
+                    "status": "Discharging",
+                    "current_now": "-600000",
+                    "voltage_now": "3550000",
+                },
+            )
+            guard = hbg.BrownoutGuard(cfg, sysfs_root=sysfs, state_file=state_file, controller=ctrl, clock=clock, logger=logger)
+            guard.step()
+            clock.advance(30.0)
+            guard.step()
+            self.assertTrue(guard.state.shed_active)
+            self.assertEqual(ctrl.stop_calls, ["frigate-camera.service"])
+            self.assertEqual(ctrl.poweroff_calls, 0)
+            self.assertIsNone(guard.state.poweroff_soc_since_mono)
+
+            # 2. Battery keeps draining down to 5% while already shed -> countdown starts
+            _write_sysfs(
+                sysfs,
+                battery={
+                    "present": "1",
+                    "capacity": "5",
+                    "status": "Discharging",
+                    "current_now": "-300000",
+                    "voltage_now": "3420000",
+                },
+            )
+            clock.advance(15.0)
+            guard.step()
+            self.assertEqual(ctrl.poweroff_calls, 0)
+            self.assertEqual(guard.state.poweroff_soc_since_mono, clock.now)
+
+            # Still below 60s -> no poweroff yet (polling every 15s keeps sample gap bounded)
+            for _ in range(3):
+                clock.advance(15.0)
+                guard.step()
+                self.assertEqual(ctrl.poweroff_calls, 0)
+
+            # 3. At 60s sustained -> first attempt fails transiently, must retry on next poll
+            ctrl.fail_poweroff = True
+            clock.advance(15.0)
+            guard.step()
+            self.assertEqual(ctrl.poweroff_calls, 1)
+            self.assertIsNone(guard.state.poweroff_triggered_mono)
+
+            # 4. Next poll succeeds -> records state and enters cooldown
+            ctrl.fail_poweroff = False
+            clock.advance(15.0)
+            guard.step()
+            self.assertEqual(ctrl.poweroff_calls, 2)
+            self.assertEqual(guard.state.poweroff_reason, "critical_low_soc_drain")
+            self.assertIsNotNone(guard.state.poweroff_at)
+            self.assertEqual(guard.state.poweroff_triggered_mono, clock.now)
+            disk = json.loads(state_file.read_text(encoding="utf-8"))
+            self.assertEqual(disk["poweroff_reason"], "critical_low_soc_drain")
+
+            # 5. Within 120s cooldown -> must NOT spam repeated systemctl poweroff calls
+            for _ in range(7):
+                clock.advance(15.0)
+                guard.step()
+                self.assertEqual(ctrl.poweroff_calls, 2)
+
+            # 6. After 120s cooldown expires if shutdown somehow did not occur -> retries safely
+            clock.advance(15.0)
+            guard.step()
+            self.assertEqual(ctrl.poweroff_calls, 3)
+            self.assertTrue(any("initiating graceful systemctl poweroff" in r.getMessage() for r in records))
+
+    def test_critical_voltage_poweroff_vs_momentary_dip_and_charger_recovery(self) -> None:
+        """Momentary heavy-load voltage dip sheds first without poweroff; sustained low voltage triggers poweroff."""
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            sysfs = root / "sys"
+            state_file = root / "run" / "state.json"
+            clock = FakeClock(9500.0)
+            logger, records = _make_logger()
+            ctrl = FakeController(active={"frigate-camera.service"})
+            cfg = hbg.GuardConfig(
+                voltage_sustained_seconds=15,
+                poweroff_enabled=True,
+                poweroff_soc=5,
+                poweroff_voltage_mv=3250,
+                poweroff_sustained_seconds=60,
+                poweroff_voltage_sustained_seconds=30,
+            )
+            # 1. Momentary voltage dip to 3220 mV on weak SDP charger with net drain
+            _write_sysfs(
+                sysfs,
+                battery={
+                    "present": "1",
+                    "capacity": "20",
+                    "status": "Not charging",
+                    "current_now": "-900000",
+                    "voltage_now": "3220000",
+                },
+                usb={"online": "1", "usb_type": "[SDP]", "input_current_limit": "500000"},
+            )
+            guard = hbg.BrownoutGuard(cfg, sysfs_root=sysfs, state_file=state_file, controller=ctrl, clock=clock, logger=logger)
+            guard.step()
+            clock.advance(15.0)
+            guard.step()
+            # Shed engaged at 15s, poweroff did NOT fire (< 30s)
+            self.assertTrue(guard.state.shed_active)
+            self.assertEqual(ctrl.stop_calls, ["frigate-camera.service"])
+            self.assertEqual(ctrl.poweroff_calls, 0)
+
+            # 2. Shedding relieved load -> voltage rebounds to 3520 mV before 30s -> poweroff timer cancels!
+            _write_sysfs(
+                sysfs,
+                battery={
+                    "present": "1",
+                    "capacity": "20",
+                    "status": "Not charging",
+                    "current_now": "-100000",
+                    "voltage_now": "3520000",
+                },
+                usb={"online": "1", "usb_type": "[SDP]", "input_current_limit": "500000"},
+            )
+            clock.advance(10.0)
+            guard.step()
+            self.assertIsNone(guard.state.poweroff_voltage_since_mono)
+            self.assertEqual(ctrl.poweroff_calls, 0)
+            self.assertTrue(any("poweroff countdown cancelled" in r.getMessage() for r in records))
+
+            # 3. Real flat battery: voltage drops to 3200 mV while draining for full 30s -> poweroff fires!
+            _write_sysfs(
+                sysfs,
+                battery={
+                    "present": "1",
+                    "capacity": "8",
+                    "status": "Discharging",
+                    "current_now": "-400000",
+                    "voltage_now": "3200000",
+                },
+                usb={"online": "0"},
+            )
+            clock.advance(15.0)
+            guard.step()
+            self.assertEqual(ctrl.poweroff_calls, 0)
+            clock.advance(30.0)
+            guard.step()
+            self.assertEqual(ctrl.poweroff_calls, 1)
+            self.assertEqual(guard.state.poweroff_reason, "critical_poweroff_voltage")
+
+    def test_poweroff_never_triggers_when_charging_stable_or_disabled_or_dry_run(self) -> None:
+        """Dead phone charging back up, stable weak charger, POWEROFF_ENABLED=0, and --dry-run never power off."""
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            sysfs = root / "sys"
+            state_file = root / "run" / "state.json"
+            clock = FakeClock(10000.0)
+            logger, records = _make_logger()
+            ctrl = FakeController(active={"frigate-camera.service"})
+
+            # Case 1: Dead phone plugged into charger at 2% / 3200 mV -> status=Charging, positive current
+            _write_sysfs(
+                sysfs,
+                battery={
+                    "present": "1",
+                    "capacity": "2",
+                    "status": "Charging",
+                    "current_now": "1200000",
+                    "voltage_now": "3200000",
+                },
+                usb={"online": "1", "usb_type": "[PD]", "input_current_limit": "2000000"},
+            )
+            cfg = hbg.GuardConfig(poweroff_sustained_seconds=0, poweroff_voltage_sustained_seconds=0)
+            guard = hbg.BrownoutGuard(cfg, sysfs_root=sysfs, state_file=state_file, controller=ctrl, clock=clock, logger=logger)
+            _tel, assess = guard.step()
+            assert assess is not None
+            self.assertFalse(assess.poweroff_soc_condition)
+            self.assertFalse(assess.poweroff_voltage_condition)
+            self.assertEqual(ctrl.poweroff_calls, 0)
+
+            # Case 2: Weak charger holding steady (Not charging, current_now=0, not draining) at 4%
+            _write_sysfs(
+                sysfs,
+                battery={
+                    "present": "1",
+                    "capacity": "4",
+                    "status": "Not charging",
+                    "current_now": "0",
+                    "voltage_now": "3240000",
+                },
+                usb={"online": "1", "usb_type": "[SDP]", "input_current_limit": "500000"},
+            )
+            clock.advance(15.0)
+            _tel2, assess2 = guard.step()
+            assert assess2 is not None
+            self.assertFalse(assess2.is_draining)
+            self.assertFalse(assess2.poweroff_soc_condition)
+            self.assertFalse(assess2.poweroff_voltage_condition)
+            self.assertEqual(ctrl.poweroff_calls, 0)
+
+            # Case 3: Actively draining at 1% / 3100 mV with POWEROFF_ENABLED=0 -> sheds, NEVER powers off
+            _write_sysfs(
+                sysfs,
+                battery={
+                    "present": "1",
+                    "capacity": "1",
+                    "status": "Discharging",
+                    "current_now": "-500000",
+                    "voltage_now": "3100000",
+                },
+                usb={"online": "0"},
+            )
+            cfg_off = hbg.GuardConfig(
+                sustained_seconds=0,
+                voltage_sustained_seconds=0,
+                poweroff_enabled=False,
+                poweroff_sustained_seconds=0,
+                poweroff_voltage_sustained_seconds=0,
+            )
+            guard_off = hbg.BrownoutGuard(
+                cfg_off,
+                sysfs_root=sysfs,
+                state_file=root / "run" / "state_off.json",
+                controller=ctrl,
+                clock=clock,
+                logger=logger,
+            )
+            _tel3, assess3 = guard_off.step()
+            assert assess3 is not None
+            self.assertFalse(assess3.poweroff_soc_condition)
+            self.assertFalse(assess3.poweroff_voltage_condition)
+            self.assertEqual(ctrl.poweroff_calls, 0)
+            self.assertTrue(guard_off.state.shed_active)
+
+            # Case 4: --dry-run with critical draining battery logs would-poweroff without calling poweroff or writing state
+            # Use an idle controller (no active shed units) so poweroff evaluates immediately on this poll.
+            ctrl_idle = FakeController()
+            dry_state = root / "run" / "state_dry.json"
+            rc_dry = hbg.main(
+                [
+                    "--once",
+                    "--dry-run",
+                    "--poweroff-sustained-seconds",
+                    "0",
+                    "--poweroff-voltage-sustained-seconds",
+                    "0",
+                    "--sysfs-root",
+                    str(sysfs),
+                    "--state-file",
+                    str(dry_state),
+                ],
+                env={},
+                controller=ctrl_idle,
+                clock=clock,
+                logger=logger,
+            )
+            self.assertEqual(rc_dry, 0)
+            self.assertEqual(ctrl_idle.poweroff_calls, 0)
+            self.assertFalse(dry_state.exists())
+            self.assertTrue(any("[dry-run] critical low battery" in r.getMessage() for r in records))
+
+    def test_poweroff_once_mode_status_and_charger_cancel(self) -> None:
+        """--once persists countdown across polls, --status reports it, and plugging in cancels it."""
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            sysfs = root / "sys"
+            state_file = root / "run" / "state.json"
+            clock = FakeClock(11000.0)
+            logger, _ = _make_logger()
+            ctrl = FakeController()
+
+            _write_sysfs(
+                sysfs,
+                battery={
+                    "present": "1",
+                    "capacity": "4",
+                    "status": "Discharging",
+                    "current_now": "-450000",
+                    "voltage_now": "3350000",
+                },
+                usb={"online": "0"},
+            )
+            # First --once starts countdown
+            rc1 = hbg.main(
+                [
+                    "--once",
+                    "--poweroff-soc",
+                    "5",
+                    "--poweroff-sustained-seconds",
+                    "60",
+                    "--sysfs-root",
+                    str(sysfs),
+                    "--state-file",
+                    str(state_file),
+                ],
+                env={},
+                controller=ctrl,
+                clock=clock,
+                logger=logger,
+            )
+            self.assertEqual(rc1, 0)
+            self.assertEqual(ctrl.poweroff_calls, 0)
+
+            # Status at +25s shows elapsed countdown in JSON and Poweroff line in human output
+            clock.advance(25.0)
+            out_json = io.StringIO()
+            with contextlib.redirect_stdout(out_json):
+                rc_st = hbg.main(
+                    ["--status", "--json", "--sysfs-root", str(sysfs), "--state-file", str(state_file)],
+                    env={},
+                    clock=clock,
+                    logger=logger,
+                )
+            self.assertEqual(rc_st, 0)
+            payload = json.loads(out_json.getvalue())
+            self.assertTrue(payload["config"]["poweroff_enabled"])
+            self.assertEqual(payload["config"]["poweroff_soc"], 5)
+            self.assertEqual(payload["config"]["poweroff_voltage_mv"], 3250)
+            self.assertTrue(payload["assessment"]["poweroff_soc_condition"])
+            self.assertFalse(payload["assessment"]["poweroff_voltage_condition"])
+            self.assertEqual(payload["state"]["poweroff_soc_elapsed_seconds"], 25.0)
+
+            out_human = io.StringIO()
+            with contextlib.redirect_stdout(out_human):
+                hbg.main(
+                    ["--status", "--sysfs-root", str(sysfs), "--state-file", str(state_file)],
+                    env={},
+                    clock=clock,
+                    logger=logger,
+                )
+            self.assertIn("Poweroff     : enabled | soc<=5% (60s) | voltage<=3250mV (30s)", out_human.getvalue())
+            self.assertIn("Countdowns   :", out_human.getvalue())
+            self.assertIn("poweroff_soc=25.0s/60s", out_human.getvalue())
+
+            # Plug in charger at +30s -> countdown cancels cleanly
+            _write_sysfs(
+                sysfs,
+                battery={
+                    "present": "1",
+                    "capacity": "4",
+                    "status": "Charging",
+                    "current_now": "900000",
+                    "voltage_now": "3500000",
+                },
+                usb={"online": "1", "usb_type": "[PD]", "input_current_limit": "2000000"},
+            )
+            clock.advance(5.0)
+            rc2 = hbg.main(
+                ["--once", "--sysfs-root", str(sysfs), "--state-file", str(state_file)],
+                env={},
+                controller=ctrl,
+                clock=clock,
+                logger=logger,
+            )
+            self.assertEqual(rc2, 0)
+            self.assertEqual(ctrl.poweroff_calls, 0)
+            disk = json.loads(state_file.read_text(encoding="utf-8"))
+            self.assertIsNone(disk["poweroff_soc_since_mono"])
+
+            # Unplug again and sustain full 60s across regular 15s --once polls -> triggers poweroff
+            _write_sysfs(
+                sysfs,
+                battery={
+                    "present": "1",
+                    "capacity": "3",
+                    "status": "Discharging",
+                    "current_now": "-450000",
+                    "voltage_now": "3200000",
+                },
+                usb={"online": "0"},
+            )
+            clock.advance(10.0)
+            hbg.main(["--once", "--sysfs-root", str(sysfs), "--state-file", str(state_file)], env={}, controller=ctrl, clock=clock, logger=logger)
+            self.assertEqual(ctrl.poweroff_calls, 0)
+            # Voltage triggers at 30s (two 15s polls); advance 15s twice -> triggers critical_poweroff_voltage
+            clock.advance(15.0)
+            hbg.main(["--once", "--sysfs-root", str(sysfs), "--state-file", str(state_file)], env={}, controller=ctrl, clock=clock, logger=logger)
+            self.assertEqual(ctrl.poweroff_calls, 0)
+            clock.advance(15.0)
+            hbg.main(["--once", "--sysfs-root", str(sysfs), "--state-file", str(state_file)], env={}, controller=ctrl, clock=clock, logger=logger)
+            self.assertEqual(ctrl.poweroff_calls, 1)
+            disk2 = json.loads(state_file.read_text(encoding="utf-8"))
+            self.assertEqual(disk2["poweroff_reason"], "critical_poweroff_voltage")
+
+            out_after = io.StringIO()
+            with contextlib.redirect_stdout(out_after):
+                hbg.main(
+                    ["--status", "--sysfs-root", str(sysfs), "--state-file", str(state_file)],
+                    env={},
+                    clock=clock,
+                    logger=logger,
+                )
+            self.assertIn("Last Poweroff Request:", out_after.getvalue())
+
+    def test_ota_upgrade_legacy_config_derives_omitted_poweroff_thresholds(self) -> None:
+        """Legacy brownout-guard.conf (e.g. CRITICAL_VOLTAGE_MV=3200) stays valid across os-upgrade."""
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            legacy_conf = root / "brownout-guard.conf"
+            legacy_conf.write_text(
+                "SHED_SOC=5\n"
+                "RECOVER_SOC=15\n"
+                "CRITICAL_VOLTAGE_MV=3200\n"
+                "RECOVER_VOLTAGE_MV=3400\n"
+                "SUSTAINED_SECONDS=60\n",
+                encoding="utf-8",
+            )
+            cfg = hbg.load_config(legacy_conf, require_config_file=True, env={})
+            self.assertTrue(cfg.poweroff_enabled)
+            self.assertEqual(cfg.critical_voltage_mv, 3200)
+            self.assertEqual(cfg.poweroff_voltage_mv, 3200)
+            self.assertEqual(cfg.shed_soc, 5)
+            self.assertEqual(cfg.poweroff_soc, 5)
+
+            # Explicit conflicting POWEROFF_VOLTAGE_MV > CRITICAL_VOLTAGE_MV MUST still be rejected!
+            with self.assertRaises(hbg.ConfigError):
+                hbg.load_config(
+                    legacy_conf,
+                    require_config_file=True,
+                    env={"POWEROFF_VOLTAGE_MV": "3250"},
+                )
+
+    def test_missing_telemetry_and_sample_gap_reset_countdown_while_short_restart_preserves(self) -> None:
+        """Unusable telemetry and long gaps reset poweroff timers; short daemon restart preserves them."""
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            sysfs = root / "sys"
+            state_file = root / "run" / "state.json"
+            clock = FakeClock(12000.0)
+            logger, records = _make_logger()
+            ctrl = FakeController()
+            cfg = hbg.GuardConfig(
+                poll_interval_seconds=15,
+                poweroff_enabled=True,
+                poweroff_soc=5,
+                poweroff_voltage_mv=3250,
+                poweroff_sustained_seconds=60,
+                poweroff_voltage_sustained_seconds=30,
+            )
+
+            # 1. One low-voltage sample at t=0 -> starts countdown
+            _write_sysfs(
+                sysfs,
+                battery={
+                    "present": "1",
+                    "capacity": "10",
+                    "status": "Discharging",
+                    "current_now": "-400000",
+                    "voltage_now": "3200000",
+                },
+            )
+            guard = hbg.BrownoutGuard(cfg, sysfs_root=sysfs, state_file=state_file, controller=ctrl, clock=clock, logger=logger)
+            guard.step()
+            self.assertEqual(guard.state.poweroff_voltage_since_mono, 12000.0)
+            self.assertEqual(ctrl.poweroff_calls, 0)
+
+            # 2. Two unusable samples at t=15 and t=30 -> MUST clear countdown!
+            bat_dir = sysfs / "class" / "power_supply" / "battery"
+            (bat_dir / "capacity").write_text("\n", encoding="utf-8")
+            (bat_dir / "voltage_now").write_text("\n", encoding="utf-8")
+            clock.advance(15.0)
+            guard.step()
+            self.assertIsNone(guard.state.poweroff_voltage_since_mono)
+
+            (bat_dir / "present").write_text("0\n", encoding="utf-8")
+            clock.advance(15.0)
+            guard.step()
+            self.assertIsNone(guard.state.poweroff_voltage_since_mono)
+
+            # 3. Low-voltage sample at t=45 -> MUST start a fresh countdown, NOT trigger poweroff!
+            _write_sysfs(
+                sysfs,
+                battery={
+                    "present": "1",
+                    "capacity": "10",
+                    "status": "Discharging",
+                    "current_now": "-400000",
+                    "voltage_now": "3200000",
+                },
+            )
+            clock.advance(15.0)
+            guard.step()
+            self.assertEqual(ctrl.poweroff_calls, 0)
+            self.assertEqual(guard.state.poweroff_voltage_since_mono, 12045.0)
+
+            # 4. Long unmeasured gap (45s > max_gap=30s) without polling -> clears countdown, starts fresh!
+            clock.advance(45.0)
+            guard.step()
+            self.assertEqual(ctrl.poweroff_calls, 0)
+            self.assertEqual(guard.state.poweroff_voltage_since_mono, 12090.0)
+            self.assertTrue(any("telemetry gap" in r.getMessage() for r in records))
+
+            # 5. Short daemon restart (20s <= max_gap=30s) -> preserves countdown and fires at 30s!
+            clock.advance(20.0)
+            guard_restarted = hbg.BrownoutGuard(
+                cfg, sysfs_root=sysfs, state_file=state_file, controller=ctrl, clock=clock, logger=logger
+            )
+            guard_restarted.step()
+            self.assertEqual(guard_restarted.state.poweroff_voltage_since_mono, 12090.0)
+            self.assertEqual(ctrl.poweroff_calls, 0)
+
+            clock.advance(10.0)
+            guard_restarted.step()
+            self.assertEqual(ctrl.poweroff_calls, 1)
+            self.assertEqual(guard_restarted.state.poweroff_reason, "critical_poweroff_voltage")
+
+    def test_simultaneous_shed_and_poweroff_deadline_defers_poweroff_for_load_relief(self) -> None:
+        """At cold boot 5% SOC with active SHED_UNITS, shedding wins at 60s and defers poweroff by one poll."""
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            sysfs = root / "sys"
+            state_file = root / "run" / "state.json"
+            clock = FakeClock(13000.0)
+            logger, records = _make_logger()
+            ctrl = FakeController(active={"frigate-camera.service"})
+            cfg = hbg.GuardConfig(
+                shed_soc=15,
+                critical_voltage_mv=3450,
+                sustained_seconds=60,
+                poll_interval_seconds=15,
+                poweroff_enabled=True,
+                poweroff_soc=5,
+                poweroff_sustained_seconds=60,
+            )
+
+            # Cold boot at 5% SOC, voltage 3550 mV (above voltage-shed), draining on weak charger
+            _write_sysfs(
+                sysfs,
+                battery={
+                    "present": "1",
+                    "capacity": "5",
+                    "status": "Not charging",
+                    "current_now": "-400000",
+                    "voltage_now": "3550000",
+                },
+                usb={"online": "1", "usb_type": "[SDP]", "input_current_limit": "500000"},
+            )
+            guard = hbg.BrownoutGuard(cfg, sysfs_root=sysfs, state_file=state_file, controller=ctrl, clock=clock, logger=logger)
+            guard.step()
+            for _ in range(3):
+                clock.advance(15.0)
+                guard.step()
+                self.assertEqual(ctrl.stop_calls, [])
+                self.assertEqual(ctrl.poweroff_calls, 0)
+
+            # At t=60s: BOTH shed and poweroff deadlines expire; shedding runs FIRST and defers poweroff!
+            clock.advance(15.0)
+            guard.step()
+            self.assertEqual(ctrl.stop_calls, ["frigate-camera.service"])
+            self.assertTrue(guard.state.shed_active)
+            self.assertEqual(ctrl.poweroff_calls, 0)
+            self.assertTrue(any("deferring critical poweroff" in r.getMessage() for r in records))
+
+            # Subcase A: Load relief stopped net drain on the next poll -> poweroff cancels!
+            _write_sysfs(
+                sysfs,
+                battery={
+                    "present": "1",
+                    "capacity": "5",
+                    "status": "Charging",
+                    "current_now": "150000",
+                    "voltage_now": "3600000",
+                },
+                usb={"online": "1", "usb_type": "[SDP]", "input_current_limit": "500000"},
+            )
+            clock.advance(15.0)
+            guard.step()
+            self.assertEqual(ctrl.poweroff_calls, 0)
+            self.assertIsNone(guard.state.poweroff_soc_since_mono)
+
+            # Subcase B: If drain STILL continues after shedding, poweroff fires on the next poll (t=75s)
+            state_b = root / "run" / "state_b.json"
+            ctrl_b = FakeController(active={"frigate-camera.service"})
+            _write_sysfs(
+                sysfs,
+                battery={
+                    "present": "1",
+                    "capacity": "5",
+                    "status": "Discharging",
+                    "current_now": "-350000",
+                    "voltage_now": "3550000",
+                },
+                usb={"online": "0"},
+            )
+            guard_b = hbg.BrownoutGuard(cfg, sysfs_root=sysfs, state_file=state_b, controller=ctrl_b, clock=clock, logger=logger)
+            guard_b.step()
+            for _ in range(4):
+                clock.advance(15.0)
+                guard_b.step()
+            # At 60s: shed stopped frigate-camera.service, poweroff deferred
+            self.assertEqual(ctrl_b.stop_calls, ["frigate-camera.service"])
+            self.assertEqual(ctrl_b.poweroff_calls, 0)
+            # At 75s: still draining at 5% after shedding -> poweroff fires!
+            clock.advance(15.0)
+            guard_b.step()
+            self.assertEqual(ctrl_b.poweroff_calls, 1)
+            self.assertEqual(guard_b.state.poweroff_reason, "critical_low_soc_drain")
+
+    @unittest.skipUnless(os.name == "posix", "POSIX flock OTA coordination test")
+    def test_poweroff_defers_during_os_upgrade_critical_write_and_rollback(self) -> None:
+        """brownout-guard defers poweroff while os-upgrade holds critical-write.lock, then fires cleanly."""
+        import fcntl as _fcntl
+
+        os_upgrade_path = REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / "sbin" / "os-upgrade"
+        loader = importlib.machinery.SourceFileLoader("headless_os_upgrade_coord_test", str(os_upgrade_path))
+        spec = importlib.util.spec_from_file_location("headless_os_upgrade_coord_test", os_upgrade_path, loader=loader)
+        assert spec and spec.loader
+        osu = importlib.util.module_from_spec(spec)
+        sys.modules["headless_os_upgrade_coord_test"] = osu
+        spec.loader.exec_module(osu)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            sysfs = root / "sys"
+            state_file = root / "run" / "state.json"
+            ota_state_dir = root / "var" / "lib" / "headless-phone"
+            ota_lock_path = ota_state_dir / "critical-write.lock"
+            clock = FakeClock(14000.0)
+            logger, records = _make_logger()
+            ctrl = FakeController()
+            cfg = hbg.GuardConfig(
+                poll_interval_seconds=15,
+                poweroff_enabled=True,
+                poweroff_soc=5,
+                poweroff_sustained_seconds=0,
+                poweroff_voltage_sustained_seconds=0,
+            )
+
+            _write_sysfs(
+                sysfs,
+                battery={
+                    "present": "1",
+                    "capacity": "3",
+                    "status": "Discharging",
+                    "current_now": "-400000",
+                    "voltage_now": "3200000",
+                },
+                usb={"online": "0"},
+            )
+            guard = hbg.BrownoutGuard(
+                cfg,
+                sysfs_root=sysfs,
+                state_file=state_file,
+                ota_lock_path=ota_lock_path,
+                controller=ctrl,
+                clock=clock,
+                logger=logger,
+            )
+
+            # 1. Exercise os-upgrade's real _critical_write_lock (acquired around same-slot flash & rollback)
+            sentinel_path = state_file.parent / "poweroff-pending"
+            fake_ctx = types.SimpleNamespace(state_dir=ota_state_dir, poweroff_sentinel_path=sentinel_path)
+            with osu._critical_write_lock(fake_ctx, dry_run=False):
+                # Mid-flash / mid-rollback: brownout-guard MUST defer poweroff!
+                guard.step()
+                self.assertEqual(ctrl.poweroff_calls, 0)
+                self.assertIsNotNone(guard.state.poweroff_ota_defer_since_mono)
+                self.assertFalse(sentinel_path.exists())
+
+                clock.advance(15.0)
+                guard.step()
+                self.assertEqual(ctrl.poweroff_calls, 0)
+                rep = hbg.build_status_report(cfg, sysfs_root=sysfs, state_file=state_file, clock=clock, logger=logger)
+                self.assertTrue(rep["state"]["poweroff_ota_defer_active"])
+                self.assertEqual(rep["state"]["poweroff_ota_defer_elapsed_seconds"], 15.0)
+                self.assertIn("ota_defer=15.0s/", hbg.format_status_human(rep))
+
+            # 2. Immediately after os-upgrade commits or finishes rollback (releases lock), poweroff fires,
+            #    holds critical-write.lock across controller.poweroff(), and publishes poweroff-pending!
+            ota_blocked_during_poweroff = False
+            orig_poweroff = ctrl.poweroff
+
+            def poweroff_checking_lock() -> tuple[bool, str]:
+                nonlocal ota_blocked_during_poweroff
+                self.assertTrue(sentinel_path.exists())
+                with self.assertRaises(osu.UpdateError):
+                    with osu._critical_write_lock(fake_ctx, dry_run=False):
+                        pass
+                ota_blocked_during_poweroff = True
+                return orig_poweroff()
+
+            ctrl.poweroff = poweroff_checking_lock  # type: ignore[method-assign]
+            clock.advance(15.0)
+            guard.step()
+            self.assertTrue(ota_blocked_during_poweroff)
+            self.assertEqual(ctrl.poweroff_calls, 1)
+            self.assertIsNone(guard.state.poweroff_ota_defer_since_mono)
+            self.assertTrue(sentinel_path.exists())
+
+            # Even AFTER systemd stops brownout-guard (guard.close() releasing flock), tmpfs
+            # poweroff-pending MUST keep blocking new os-upgrade writes during shutdown!
+            guard.close()
+            with self.assertRaises(osu.UpdateError):
+                with osu._critical_write_lock(fake_ctx, dry_run=False):
+                    pass
+
+            # Charger recovery OR missing telemetry AFTER systemd accepted poweroff MUST NOT
+            # remove poweroff-pending (systemd still has poweroff.target queued until reboot)!
+            _write_sysfs(
+                sysfs,
+                battery={
+                    "present": "1",
+                    "capacity": "10",
+                    "status": "Charging",
+                    "current_now": "1000000",
+                    "voltage_now": "3700000",
+                },
+                usb={"online": "1", "usb_type": "[PD]", "input_current_limit": "2000000"},
+            )
+            clock.advance(15.0)
+            guard.step()
+            self.assertTrue(sentinel_path.exists())
+            (sysfs / "class" / "power_supply" / "battery" / "present").write_text("0\n", encoding="utf-8")
+            clock.advance(15.0)
+            guard.step()
+            self.assertTrue(sentinel_path.exists())
+            with self.assertRaises(osu.UpdateError):
+                with osu._critical_write_lock(fake_ctx, dry_run=False):
+                    pass
+
+            # Injected EIO on sentinel stat() MUST also propagate cleanly as UpdateError (not raw OSError)
+            with mock.patch.object(pathlib.Path, "exists", side_effect=OSError(errno.EIO, "sentinel EIO")):
+                with self.assertRaises(osu.UpdateError):
+                    with osu._critical_write_lock(fake_ctx, dry_run=False):
+                        pass
+
+            # Injected lock-open EIO in os-upgrade MUST fail closed (both with and without sentinel)
+            with mock.patch.object(osu.os, "open", side_effect=OSError(errno.EIO, "simulated EIO")):
+                with self.assertRaises(osu.UpdateError):
+                    with osu._critical_write_lock(fake_ctx, dry_run=False):
+                        pass
+            sentinel_path.unlink()
+            with mock.patch.object(osu.os, "open", side_effect=OSError(errno.EIO, "simulated EIO")):
+                with self.assertRaises(osu.UpdateError) as eio_cm:
+                    with osu._critical_write_lock(fake_ctx, dry_run=False):
+                        pass
+            self.assertIn("unable to acquire", str(eio_cm.exception))
+
+            # Sentinel publication failure MUST NOT silently proceed with unprotected poweroff!
+            _write_sysfs(
+                sysfs,
+                battery={
+                    "present": "1",
+                    "capacity": "3",
+                    "status": "Discharging",
+                    "current_now": "-400000",
+                    "voltage_now": "3200000",
+                },
+                usb={"online": "0"},
+            )
+            ctrl_unw = FakeController()
+            guard_unw = hbg.BrownoutGuard(
+                cfg,
+                sysfs_root=sysfs,
+                state_file=root / "run_unw" / "state.json",
+                ota_lock_path=ota_lock_path,
+                poweroff_sentinel_path=root / "run_unw" / "poweroff-pending",
+                controller=ctrl_unw,
+                clock=clock,
+                logger=logger,
+            )
+            with mock.patch.object(hbg, "_write_poweroff_sentinel", return_value=False):
+                clock.advance(15.0)
+                guard_unw.step()
+            self.assertEqual(ctrl_unw.poweroff_calls, 0)
+            self.assertTrue(any("refusing to queue unprotected systemctl poweroff" in r.getMessage() for r in records))
+            # Lock was released on sentinel publish failure so os-upgrade is not stuck
+            with osu._critical_write_lock(types.SimpleNamespace(state_dir=ota_state_dir, poweroff_sentinel_path=root / "run_unw" / "poweroff-pending"), dry_run=False):
+                pass
+            guard_unw.close()
+
+            # 3. Bounded deferral cap: a wedged lock past POWEROFF_OTA_DEFER_MAX_SECONDS must NOT hang
+            #    forever AND publishes poweroff-pending so a new updater cannot sneak in after the
+            #    original writer exits!
+            _write_sysfs(
+                sysfs,
+                battery={
+                    "present": "1",
+                    "capacity": "3",
+                    "status": "Discharging",
+                    "current_now": "-400000",
+                    "voltage_now": "3200000",
+                },
+                usb={"online": "0"},
+            )
+            state_cap = root / "run_cap" / "state_cap.json"
+            sentinel_cap = state_cap.parent / "poweroff-pending"
+            fake_ctx_cap = types.SimpleNamespace(state_dir=ota_state_dir, poweroff_sentinel_path=sentinel_cap)
+            ctrl_cap = FakeController()
+            guard_cap = hbg.BrownoutGuard(
+                cfg,
+                sysfs_root=sysfs,
+                state_file=state_cap,
+                ota_lock_path=ota_lock_path,
+                controller=ctrl_cap,
+                clock=clock,
+                logger=logger,
+            )
+            fd = os.open(str(ota_lock_path), os.O_CREAT | os.O_RDWR, 0o644)
+            try:
+                _fcntl.flock(fd, _fcntl.LOCK_EX)
+                guard_cap.step()
+                self.assertEqual(ctrl_cap.poweroff_calls, 0)
+                self.assertFalse(sentinel_cap.exists())
+                # Poll every 15s up to 75s -> still deferred
+                for _ in range(5):
+                    clock.advance(15.0)
+                    guard_cap.step()
+                    self.assertEqual(ctrl_cap.poweroff_calls, 0)
+                    self.assertFalse(sentinel_cap.exists())
+                # At 90s cap -> emergency poweroff proceeds and writes poweroff-pending!
+                clock.advance(15.0)
+                guard_cap.step()
+                self.assertEqual(ctrl_cap.poweroff_calls, 1)
+                self.assertTrue(sentinel_cap.exists())
+                self.assertTrue(any("critical-write lock still held" in r.getMessage() for r in records))
+            finally:
+                guard_cap.close()
+                _fcntl.flock(fd, _fcntl.LOCK_UN)
+                os.close(fd)
+
+            # Original stuck writer just exited & released flock, but poweroff is still queued ->
+            # a NEW os-upgrade attempt MUST still be rejected by poweroff-pending, even if a later
+            # post-cooldown poweroff retry fails transiently!
+            ctrl_cap.fail_poweroff = True
+            for _ in range(8):
+                clock.advance(15.0)
+                guard_cap.step()
+            self.assertTrue(sentinel_cap.exists(), "failed retry after cap-accepted poweroff must not clear sentinel")
+            with self.assertRaises(osu.UpdateError):
+                with osu._critical_write_lock(fake_ctx_cap, dry_run=False):
+                    pass
+            guard_cap.close()
 
 
 if __name__ == "__main__":

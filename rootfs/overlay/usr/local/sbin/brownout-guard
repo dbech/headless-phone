@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Standalone, toggleable low-battery and weak-charger brownout protection guard.
 
-Prevents battery depletion and voltage collapse under heavy workloads (for example,
-running camera/TPU pipelines while plugged into a 5V/500mA USB-SDP port where Pixel
-`max1720x`/`google_battery` reports `status=Not charging` and negative `current_now`)
-from triggering hardware brownouts that can latch accelerators (e.g. Mali-G78 OpenCL).
+Prevents battery depletion, voltage collapse, and flat-battery PMIC UVLO hard
+power cuts (for example, running camera/TPU pipelines on a 5V/500mA USB-SDP port
+where Pixel `max1720x`/`google_battery` reports `status=Not charging` and
+negative `current_now`, or draining unplugged to 0%) from latching accelerators
+or corrupting ext4/UFS storage. Sheds configured heavy units first and triggers
+a graceful `systemctl poweroff` before PMIC UVLO cutoff when enabled.
 
 Disable or re-enable cleanly anytime via systemd:
   sudo systemctl disable --now brownout-guard.service
@@ -47,10 +49,16 @@ except ImportError:  # pragma: no cover - Windows
 DEFAULT_CONFIG_PATH = pathlib.Path("/etc/headless-phone/brownout-guard.conf")
 DEFAULT_SYSFS_ROOT = pathlib.Path("/sys")
 DEFAULT_STATE_FILE = pathlib.Path("/run/headless-phone/brownout-guard-state.json")
+DEFAULT_OTA_LOCK_PATH = pathlib.Path("/var/lib/headless-phone/critical-write.lock")
+DEFAULT_POWEROFF_SENTINEL_NAME = "poweroff-pending"
 _ORIG_PATH_READ_TEXT = pathlib.Path.read_text
 
 WEAK_CHARGER_CURRENT_LIMIT_UA = 500_000
 WEAK_CHARGER_WARN_INTERVAL_SECONDS = 900  # ~15 minutes
+POWEROFF_RETRY_COOLDOWN_SECONDS = 120
+POWEROFF_OTA_DEFER_MAX_SECONDS = 90
+DEFAULT_POWEROFF_SOC = 5
+DEFAULT_POWEROFF_VOLTAGE_MV = 3250
 STATE_SCHEMA_VERSION = 1
 
 LOG_PREFIX = "[brownout-guard]"
@@ -97,6 +105,11 @@ CONFIG_KEYS = frozenset(
         "RESUME_ON_RECOVER",
         "WARN_WEAK_CHARGER",
         "DISCHARGE_CURRENT_UA",
+        "POWEROFF_ENABLED",
+        "POWEROFF_SOC",
+        "POWEROFF_VOLTAGE_MV",
+        "POWEROFF_SUSTAINED_SECONDS",
+        "POWEROFF_VOLTAGE_SUSTAINED_SECONDS",
     }
 )
 
@@ -121,6 +134,11 @@ class GuardConfig:
     resume_on_recover: bool = True
     warn_weak_charger: bool = True
     discharge_current_ua: int = 50000
+    poweroff_enabled: bool = True
+    poweroff_soc: int = 5
+    poweroff_voltage_mv: int = 3250
+    poweroff_sustained_seconds: int = 60
+    poweroff_voltage_sustained_seconds: int = 30
     config_path: pathlib.Path = DEFAULT_CONFIG_PATH
     config_loaded: bool = False
 
@@ -140,6 +158,11 @@ class GuardConfig:
             "resume_on_recover": self.resume_on_recover,
             "warn_weak_charger": self.warn_weak_charger,
             "discharge_current_ua": self.discharge_current_ua,
+            "poweroff_enabled": self.poweroff_enabled,
+            "poweroff_soc": self.poweroff_soc,
+            "poweroff_voltage_mv": self.poweroff_voltage_mv,
+            "poweroff_sustained_seconds": self.poweroff_sustained_seconds,
+            "poweroff_voltage_sustained_seconds": self.poweroff_voltage_sustained_seconds,
         }
 
 
@@ -222,6 +245,8 @@ class PowerAssessment:
     low_soc_condition: bool
     critical_voltage_condition: bool
     recovery_condition: bool
+    poweroff_soc_condition: bool = False
+    poweroff_voltage_condition: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -232,6 +257,8 @@ class PowerAssessment:
             "low_soc_condition": self.low_soc_condition,
             "critical_voltage_condition": self.critical_voltage_condition,
             "recovery_condition": self.recovery_condition,
+            "poweroff_soc_condition": self.poweroff_soc_condition,
+            "poweroff_voltage_condition": self.poweroff_voltage_condition,
         }
 
 
@@ -250,6 +277,13 @@ class GuardState:
     voltage_since_mono: float | None = None
     recover_since_mono: float | None = None
     last_weak_charger_warn_mono: float | None = None
+    poweroff_reason: str | None = None
+    poweroff_at: str | None = None
+    poweroff_soc_since_mono: float | None = None
+    poweroff_voltage_since_mono: float | None = None
+    poweroff_ota_defer_since_mono: float | None = None
+    poweroff_triggered_mono: float | None = None
+    last_valid_sample_mono: float | None = None
     updated_mono: float | None = None
     updated_at: str | None = None
 
@@ -267,12 +301,24 @@ class GuardState:
             "voltage_since_mono": self.voltage_since_mono,
             "recover_since_mono": self.recover_since_mono,
             "last_weak_charger_warn_mono": self.last_weak_charger_warn_mono,
+            "poweroff_reason": self.poweroff_reason,
+            "poweroff_at": self.poweroff_at,
+            "poweroff_soc_since_mono": self.poweroff_soc_since_mono,
+            "poweroff_voltage_since_mono": self.poweroff_voltage_since_mono,
+            "poweroff_ota_defer_since_mono": self.poweroff_ota_defer_since_mono,
+            "poweroff_triggered_mono": self.poweroff_triggered_mono,
+            "last_valid_sample_mono": self.last_valid_sample_mono,
             "updated_mono": self.updated_mono,
             "updated_at": self.updated_at,
         }
 
     def snapshot_tuple(self) -> tuple[Any, ...]:
         """Comparable snapshot of persisted fields (excluding timestamps updated on write)."""
+        poweroff_countdown_active = (
+            self.poweroff_soc_since_mono is not None
+            or self.poweroff_voltage_since_mono is not None
+            or self.poweroff_ota_defer_since_mono is not None
+        )
         return (
             self.shed_active,
             self.awaiting_manual_resume,
@@ -285,11 +331,18 @@ class GuardState:
             self.voltage_since_mono,
             self.recover_since_mono,
             self.last_weak_charger_warn_mono,
+            self.poweroff_reason,
+            self.poweroff_at,
+            self.poweroff_soc_since_mono,
+            self.poweroff_voltage_since_mono,
+            self.poweroff_ota_defer_since_mono,
+            self.poweroff_triggered_mono,
+            self.last_valid_sample_mono if poweroff_countdown_active else None,
         )
 
 
 class UnitController(Protocol):
-    """Abstract interface for querying, stopping, and starting systemd units."""
+    """Abstract interface for querying, stopping, starting systemd units, and poweroff."""
 
     def is_active(self, unit: str) -> bool: ...
 
@@ -298,6 +351,8 @@ class UnitController(Protocol):
     def stop(self, unit: str) -> tuple[bool, str]: ...
 
     def start(self, unit: str) -> tuple[bool, str]: ...
+
+    def poweroff(self) -> tuple[bool, str]: ...
 
 
 class SystemdController:
@@ -352,6 +407,16 @@ class SystemdController:
         validate_unit_name(unit)
         try:
             proc = self._run(["start", "--", unit], timeout=30.0)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return False, str(exc)
+        if proc.returncode == 0:
+            return True, ""
+        detail = (proc.stderr or proc.stdout or f"exit code {proc.returncode}").strip()
+        return False, detail
+
+    def poweroff(self) -> tuple[bool, str]:
+        try:
+            proc = self._run(["poweroff", "--no-block"], timeout=30.0)
         except (OSError, subprocess.TimeoutExpired) as exc:
             return False, str(exc)
         if proc.returncode == 0:
@@ -507,7 +572,13 @@ def load_config(
         "RESUME_ON_RECOVER": 1,
         "WARN_WEAK_CHARGER": 1,
         "DISCHARGE_CURRENT_UA": 50000,
+        "POWEROFF_ENABLED": 1,
+        "POWEROFF_SOC": DEFAULT_POWEROFF_SOC,
+        "POWEROFF_VOLTAGE_MV": DEFAULT_POWEROFF_VOLTAGE_MV,
+        "POWEROFF_SUSTAINED_SECONDS": 60,
+        "POWEROFF_VOLTAGE_SUSTAINED_SECONDS": 30,
     }
+    explicit_keys: set[str] = set()
 
     config_loaded = False
     if path.exists():
@@ -517,7 +588,9 @@ def load_config(
             text = path.read_text(encoding="utf-8")
         except OSError as exc:
             raise ConfigError(f"failed to read config file {path}: {exc}") from exc
-        merged.update(parse_config_text(text))
+        parsed_file = parse_config_text(text)
+        merged.update(parsed_file)
+        explicit_keys.update(parsed_file.keys())
         config_loaded = True
     elif require_config_file:
         raise ConfigError(f"config file not found: {path}")
@@ -526,6 +599,7 @@ def load_config(
     for key in CONFIG_KEYS:
         if key in env_map:
             merged[key] = env_map[key]
+            explicit_keys.add(key)
 
     if cli_overrides:
         for key, val in cli_overrides.items():
@@ -533,6 +607,7 @@ def load_config(
                 if key not in CONFIG_KEYS:
                     raise ConfigError(f"unknown override key {key!r}")
                 merged[key] = val
+                explicit_keys.add(key)
 
     shed_soc = _parse_int("SHED_SOC", merged["SHED_SOC"], min_val=5, max_val=95)
     recover_soc = _parse_int("RECOVER_SOC", merged["RECOVER_SOC"], min_val=6, max_val=100)
@@ -569,6 +644,35 @@ def load_config(
 
     resume_on_recover = _parse_flag01("RESUME_ON_RECOVER", merged["RESUME_ON_RECOVER"])
     warn_weak_charger = _parse_flag01("WARN_WEAK_CHARGER", merged["WARN_WEAK_CHARGER"])
+    poweroff_enabled = _parse_flag01("POWEROFF_ENABLED", merged["POWEROFF_ENABLED"])
+    if "POWEROFF_SOC" in explicit_keys:
+        poweroff_soc = _parse_int("POWEROFF_SOC", merged["POWEROFF_SOC"], min_val=1, max_val=50)
+    else:
+        # Derive omitted POWEROFF_SOC safely from SHED_SOC so pre-poweroff configs
+        # preserved across os-upgrade never fail to load.
+        poweroff_soc = max(1, min(DEFAULT_POWEROFF_SOC, shed_soc))
+    if "POWEROFF_VOLTAGE_MV" in explicit_keys:
+        poweroff_voltage_mv = _parse_int("POWEROFF_VOLTAGE_MV", merged["POWEROFF_VOLTAGE_MV"], min_val=2800, max_val=3800)
+    else:
+        # Derive omitted POWEROFF_VOLTAGE_MV safely from CRITICAL_VOLTAGE_MV so
+        # legacy configs (e.g. CRITICAL_VOLTAGE_MV=3200) stay valid across OTA.
+        poweroff_voltage_mv = max(2800, min(DEFAULT_POWEROFF_VOLTAGE_MV, critical_voltage_mv))
+    poweroff_sustained_seconds = _parse_int(
+        "POWEROFF_SUSTAINED_SECONDS", merged["POWEROFF_SUSTAINED_SECONDS"], min_val=0, max_val=86400
+    )
+    poweroff_voltage_sustained_seconds = _parse_int(
+        "POWEROFF_VOLTAGE_SUSTAINED_SECONDS", merged["POWEROFF_VOLTAGE_SUSTAINED_SECONDS"], min_val=0, max_val=86400
+    )
+    if poweroff_enabled:
+        if poweroff_soc > shed_soc:
+            raise ConfigError(
+                f"POWEROFF_SOC ({poweroff_soc}) must be less than or equal to SHED_SOC ({shed_soc})"
+            )
+        if poweroff_voltage_mv > critical_voltage_mv:
+            raise ConfigError(
+                f"POWEROFF_VOLTAGE_MV ({poweroff_voltage_mv}) must be less than or equal to "
+                f"CRITICAL_VOLTAGE_MV ({critical_voltage_mv})"
+            )
 
     return GuardConfig(
         shed_soc=shed_soc,
@@ -583,6 +687,11 @@ def load_config(
         resume_on_recover=resume_on_recover,
         warn_weak_charger=warn_weak_charger,
         discharge_current_ua=discharge_current_ua,
+        poweroff_enabled=poweroff_enabled,
+        poweroff_soc=poweroff_soc,
+        poweroff_voltage_mv=poweroff_voltage_mv,
+        poweroff_sustained_seconds=poweroff_sustained_seconds,
+        poweroff_voltage_sustained_seconds=poweroff_voltage_sustained_seconds,
         config_path=path,
         config_loaded=config_loaded,
     )
@@ -1010,6 +1119,19 @@ def assess_power(telemetry: PowerTelemetry, cfg: GuardConfig) -> PowerAssessment
         and voltage_ok
     )
 
+    poweroff_soc_condition = (
+        cfg.poweroff_enabled
+        and is_draining
+        and telemetry.capacity is not None
+        and telemetry.capacity <= cfg.poweroff_soc
+    )
+    poweroff_voltage_condition = (
+        cfg.poweroff_enabled
+        and is_draining
+        and telemetry.voltage_uv is not None
+        and telemetry.voltage_uv <= cfg.poweroff_voltage_mv * 1000
+    )
+
     return PowerAssessment(
         is_draining=is_draining,
         is_charging_or_stable=is_charging_or_stable,
@@ -1018,6 +1140,8 @@ def assess_power(telemetry: PowerTelemetry, cfg: GuardConfig) -> PowerAssessment
         low_soc_condition=low_soc_condition,
         critical_voltage_condition=critical_voltage_condition,
         recovery_condition=recovery_condition,
+        poweroff_soc_condition=poweroff_soc_condition,
+        poweroff_voltage_condition=poweroff_voltage_condition,
     )
 
 
@@ -1166,6 +1290,13 @@ def _parse_state_bytes(
         voltage_since_mono=_opt_float(raw.get("voltage_since_mono")),
         recover_since_mono=_opt_float(raw.get("recover_since_mono")),
         last_weak_charger_warn_mono=_opt_float(raw.get("last_weak_charger_warn_mono")),
+        poweroff_reason=_opt_str(raw.get("poweroff_reason")),
+        poweroff_at=_opt_str(raw.get("poweroff_at")),
+        poweroff_soc_since_mono=_opt_float(raw.get("poweroff_soc_since_mono")),
+        poweroff_voltage_since_mono=_opt_float(raw.get("poweroff_voltage_since_mono")),
+        poweroff_ota_defer_since_mono=_opt_float(raw.get("poweroff_ota_defer_since_mono")),
+        poweroff_triggered_mono=_opt_float(raw.get("poweroff_triggered_mono")),
+        last_valid_sample_mono=_opt_float(raw.get("last_valid_sample_mono")),
         updated_mono=_opt_float(raw.get("updated_mono")),
         updated_at=_opt_str(raw.get("updated_at")),
     )
@@ -1217,6 +1348,108 @@ def _merge_shed_units(existing: list[str], newly_stopped: list[str]) -> list[str
     return merged
 
 
+def _poweroff_sample_gap(cfg: GuardConfig) -> float:
+    """Maximum unmeasured gap between valid telemetry samples for poweroff countdowns.
+
+    Allows up to 2x poll interval (minimum 30s) so a brief daemon restart or single
+    delayed poll preserves an active critical-battery countdown, while preventing long
+    unmeasured gaps from counting as sustained critical discharge.
+    """
+    return float(max(cfg.poll_interval_seconds * 2, 30))
+
+
+def _try_acquire_ota_lock(lock_path: pathlib.Path) -> tuple[bool, int | None]:
+    """Attempt a non-blocking exclusive flock on os-upgrade's critical-write.lock.
+
+    Returns:
+      (True, fd)   when the exclusive lock was acquired (caller owns fd and must release it)
+      (False, None) when another process (os-upgrade) currently holds LOCK_EX
+      (True, None) on non-POSIX or when the lock directory does not exist / cannot be opened
+    """
+    if os.name != "posix" or fcntl is None:
+        return True, None
+    if not lock_path.parent.is_dir():
+        return True, None
+    fd: int | None = None
+    try:
+        flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_CLOEXEC", 0)
+        fd = os.open(str(lock_path), flags, 0o644)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True, fd
+        except BlockingIOError:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+            return False, None
+    except OSError:
+        if fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+        return True, None
+
+
+def _release_ota_lock_fd(fd: int | None) -> None:
+    if fd is None:
+        return
+    if fcntl is not None:
+        with contextlib.suppress(OSError):
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    with contextlib.suppress(OSError):
+        os.close(fd)
+
+
+def _write_poweroff_sentinel(
+    path: pathlib.Path,
+    *,
+    reason: str,
+    now_mono: float,
+    logger: logging.Logger | None = None,
+) -> bool:
+    """Atomically write the tmpfs poweroff-pending sentinel so os-upgrade refuses new writes.
+
+    Falls back to a 0-byte sentinel creation if full JSON write hits ENOSPC, and returns
+    False (logging the error) if neither succeeds so callers never silently drop protection.
+    """
+    try:
+        atomic_write_json(
+            path,
+            {
+                "poweroff_pending": True,
+                "reason": reason,
+                "requested_mono": now_mono,
+                "requested_at": _utc_now_iso(),
+            },
+        )
+        return True
+    except OSError as exc:
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            flags = os.O_CREAT | os.O_WRONLY | getattr(os, "O_CLOEXEC", 0)
+            fd = os.open(str(path), flags, 0o644)
+            os.close(fd)
+            if logger is not None:
+                logger.warning(
+                    "JSON write failed for poweroff-pending sentinel %s (%s); created empty sentinel fallback",
+                    path,
+                    exc,
+                )
+            return True
+        except OSError as exc2:
+            if logger is not None:
+                logger.error(
+                    "failed to publish poweroff-pending sentinel %s: %s (fallback: %s)",
+                    path,
+                    exc,
+                    exc2,
+                )
+            return False
+
+
+def _remove_poweroff_sentinel(path: pathlib.Path) -> None:
+    with contextlib.suppress(OSError):
+        path.unlink()
+
+
 class BrownoutGuard:
     """Stateful brownout-protection evaluator, unit shedder, and recovery manager."""
 
@@ -1226,6 +1459,8 @@ class BrownoutGuard:
         *,
         sysfs_root: pathlib.Path = DEFAULT_SYSFS_ROOT,
         state_file: pathlib.Path = DEFAULT_STATE_FILE,
+        ota_lock_path: pathlib.Path = DEFAULT_OTA_LOCK_PATH,
+        poweroff_sentinel_path: pathlib.Path | None = None,
         controller: UnitController | None = None,
         clock: Callable[[], float] = time.monotonic,
         dry_run: bool = False,
@@ -1234,6 +1469,12 @@ class BrownoutGuard:
         self.cfg = cfg
         self.sysfs_root = sysfs_root
         self.state_file = state_file
+        self.ota_lock_path = ota_lock_path
+        self.poweroff_sentinel_path = (
+            state_file.parent / DEFAULT_POWEROFF_SENTINEL_NAME
+            if poweroff_sentinel_path is None
+            else poweroff_sentinel_path
+        )
         self.controller: UnitController = SystemdController() if controller is None else controller
         self.clock = clock
         self.dry_run = dry_run
@@ -1251,6 +1492,21 @@ class BrownoutGuard:
         self._logged_batteryless = False
         self._logged_manual_resume_notice = False
         self._last_error_sig: tuple[str, ...] | None = None
+        self._poweroff_ota_lock_fd: int | None = None
+
+    def close(self) -> None:
+        """Release any held OS-upgrade mutual-exclusion lock file descriptor."""
+        self._release_poweroff_ota_lock()
+
+    def __del__(self) -> None:
+        with contextlib.suppress(Exception):
+            self._release_poweroff_ota_lock()
+
+    def _release_poweroff_ota_lock(self) -> None:
+        fd = getattr(self, "_poweroff_ota_lock_fd", None)
+        if fd is not None:
+            self._poweroff_ota_lock_fd = None
+            _release_ota_lock_fd(fd)
 
     def _get_lock_depth(self) -> int:
         return int(getattr(self._lock_local, "depth", 0))
@@ -1405,9 +1661,28 @@ class BrownoutGuard:
                 self.cfg.sustained_seconds * 2,
                 self.cfg.voltage_sustained_seconds * 2,
                 self.cfg.recover_seconds * 2,
+                self.cfg.poweroff_sustained_seconds * 2,
+                self.cfg.poweroff_voltage_sustained_seconds * 2,
                 300,
             )
         )
+
+    def _clear_all_countdown_timers(self) -> None:
+        """Reset all transient condition countdowns (called when battery/telemetry is unavailable).
+
+        Once systemd has accepted a poweroff request during this boot, keep both the
+        tmpfs poweroff-pending sentinel and mutual-exclusion lock latched until actual
+        poweroff (or explicit guard.close()), because missing telemetry does not cancel
+        a queued poweroff.target in PID 1.
+        """
+        self.state.low_soc_since_mono = None
+        self.state.voltage_since_mono = None
+        self.state.recover_since_mono = None
+        self.state.poweroff_soc_since_mono = None
+        self.state.poweroff_voltage_since_mono = None
+        self.state.poweroff_ota_defer_since_mono = None
+        self.state.poweroff_triggered_mono = None
+        self.state.last_valid_sample_mono = None
 
     def _normalize_timers_for_clock(self, now: float) -> None:
         """Reset transient condition timers if monotonic clock jumped or state is stale."""
@@ -1418,6 +1693,31 @@ class BrownoutGuard:
             self.state.recover_since_mono = None
             if self.state.last_weak_charger_warn_mono is not None and now < self.state.last_weak_charger_warn_mono:
                 self.state.last_weak_charger_warn_mono = None
+
+        prev_sample = (
+            self.state.last_valid_sample_mono
+            if self.state.last_valid_sample_mono is not None
+            else self.state.updated_mono
+        )
+        max_po_gap = _poweroff_sample_gap(self.cfg)
+        if prev_sample is not None and (now < prev_sample or (now - prev_sample) > max_po_gap):
+            had_po_timer = (
+                self.state.poweroff_soc_since_mono is not None
+                or self.state.poweroff_voltage_since_mono is not None
+                or self.state.poweroff_ota_defer_since_mono is not None
+            )
+            if had_po_timer:
+                self.logger.info(
+                    "clearing critical poweroff countdown after telemetry gap/clock jump (delta=%.1fs, max=%.0fs)",
+                    now - prev_sample,
+                    max_po_gap,
+                )
+            self.state.poweroff_soc_since_mono = None
+            self.state.poweroff_voltage_since_mono = None
+            self.state.poweroff_ota_defer_since_mono = None
+            self.state.last_valid_sample_mono = None
+            if self.state.poweroff_triggered_mono is not None and now < self.state.poweroff_triggered_mono:
+                self.state.poweroff_triggered_mono = None
 
     def _persist_state(self, now: float, *, failure_context: str | None = None) -> bool:
         """Persist self.state atomically; retain unsaved in-memory state on OSError for retry."""
@@ -1500,14 +1800,15 @@ class BrownoutGuard:
         *,
         already_engaged: bool = False,
         preserve_recover_timer: bool = False,
-    ) -> None:
+    ) -> bool:
+        """Stop active configured shed units; returns True when at least one active unit was shed."""
         active_targets: list[str] = []
         for unit in self.cfg.shed_units:
             if self.controller.is_active(unit):
                 active_targets.append(unit)
 
         if already_engaged and not active_targets:
-            return
+            return False
 
         if self.dry_run:
             if already_engaged:
@@ -1524,7 +1825,7 @@ class BrownoutGuard:
                     _format_telemetry_summary(telemetry),
                     ", ".join(active_targets) if active_targets else "(none active)",
                 )
-            return
+            return bool(active_targets)
 
         stopped_units: list[str] = []
         failed_units: list[str] = []
@@ -1555,14 +1856,14 @@ class BrownoutGuard:
             if not preserve_recover_timer:
                 self.state.recover_since_mono = None
             self._logged_manual_resume_notice = False
-            return
+            return False
 
         if not stopped_units:
             self.logger.error(
                 "all brownout shed stop attempts failed (%s); will retry on next poll",
                 ", ".join(failed_units),
             )
-            return
+            return False
 
         if failed_units:
             self.logger.error(
@@ -1582,6 +1883,7 @@ class BrownoutGuard:
         if not preserve_recover_timer:
             self.state.recover_since_mono = None
         self._logged_manual_resume_notice = False
+        return True
 
     def resume_shed_units(self, *, manual: bool = False) -> tuple[bool, list[str], list[str], list[str]]:
         """Resume ONLY units recorded in state.shed_units (skipping disabled/masked units).
@@ -1711,6 +2013,212 @@ class BrownoutGuard:
 
         return (len(failed) == 0), resumed, skipped, failed
 
+    def _is_poweroff_in_cooldown(self, now: float) -> bool:
+        return (
+            self.state.poweroff_triggered_mono is not None
+            and now >= self.state.poweroff_triggered_mono
+            and (now - self.state.poweroff_triggered_mono) < POWEROFF_RETRY_COOLDOWN_SECONDS
+        )
+
+    def _evaluate_poweroff(
+        self,
+        telemetry: PowerTelemetry,
+        assessment: PowerAssessment,
+        now: float,
+        *,
+        defer_after_shed: bool = False,
+    ) -> bool:
+        """Track critical low-battery poweroff countdown and initiate clean shutdown when sustained.
+
+        Priority rules:
+          1. If load shedding just stopped one or more active units on this same poll
+             (`defer_after_shed=True`), countdown timers still advance, but poweroff is
+             deferred by one poll so shedding has an opportunity to stop net drain.
+          2. If `os-upgrade` actively holds `critical-write.lock` during a raw boot
+             partition write or rollback, poweroff defers up to POWEROFF_OTA_DEFER_MAX_SECONDS
+             so active flash/rollback finishes cleanly before shutdown.
+
+        Returns True when a live graceful poweroff request is accepted (or already in its
+        post-request cooldown).
+        """
+        if not self.cfg.poweroff_enabled:
+            self.state.poweroff_soc_since_mono = None
+            self.state.poweroff_voltage_since_mono = None
+            self.state.poweroff_ota_defer_since_mono = None
+            self.state.poweroff_triggered_mono = None
+            return False
+
+        if assessment.poweroff_soc_condition:
+            if self.state.poweroff_soc_since_mono is None:
+                self.state.poweroff_soc_since_mono = now
+                self.logger.warning(
+                    "critical low-battery poweroff countdown started (soc<=%d%% for %ds; %s)",
+                    self.cfg.poweroff_soc,
+                    self.cfg.poweroff_sustained_seconds,
+                    _format_telemetry_summary(telemetry),
+                )
+        else:
+            if self.state.poweroff_soc_since_mono is not None:
+                self.logger.info(
+                    "critical low-battery SOC poweroff countdown cancelled (%s)",
+                    _format_telemetry_summary(telemetry),
+                )
+            self.state.poweroff_soc_since_mono = None
+
+        if assessment.poweroff_voltage_condition:
+            if self.state.poweroff_voltage_since_mono is None:
+                self.state.poweroff_voltage_since_mono = now
+                self.logger.warning(
+                    "critical low-voltage poweroff countdown started (voltage<=%dmV for %ds; %s)",
+                    self.cfg.poweroff_voltage_mv,
+                    self.cfg.poweroff_voltage_sustained_seconds,
+                    _format_telemetry_summary(telemetry),
+                )
+        else:
+            if self.state.poweroff_voltage_since_mono is not None:
+                self.logger.info(
+                    "critical low-voltage poweroff countdown cancelled (%s)",
+                    _format_telemetry_summary(telemetry),
+                )
+            self.state.poweroff_voltage_since_mono = None
+
+        if not assessment.poweroff_soc_condition and not assessment.poweroff_voltage_condition:
+            self.state.poweroff_ota_defer_since_mono = None
+            self.state.poweroff_triggered_mono = None
+            return False
+
+        soc_triggered = (
+            self.state.poweroff_soc_since_mono is not None
+            and (now - self.state.poweroff_soc_since_mono) >= self.cfg.poweroff_sustained_seconds
+        )
+        volt_triggered = (
+            self.state.poweroff_voltage_since_mono is not None
+            and (now - self.state.poweroff_voltage_since_mono) >= self.cfg.poweroff_voltage_sustained_seconds
+        )
+        if not soc_triggered and not volt_triggered:
+            self.state.poweroff_ota_defer_since_mono = None
+            return False
+
+        if volt_triggered and soc_triggered:
+            reason = "critical_poweroff_voltage+low_soc_drain"
+        elif volt_triggered:
+            reason = "critical_poweroff_voltage"
+        else:
+            reason = "critical_low_soc_drain"
+
+        if self._is_poweroff_in_cooldown(now):
+            return True
+
+        if defer_after_shed:
+            self.logger.warning(
+                "%sshed active units on this poll; deferring critical poweroff (%s; %s) "
+                "by one poll to allow load relief",
+                "[dry-run] " if self.dry_run else "",
+                reason,
+                _format_telemetry_summary(telemetry),
+            )
+            return False
+
+        # Acquire and HOLD critical-write.lock across controller.poweroff() so os-upgrade
+        # cannot race into starting a raw boot partition write while poweroff is queued.
+        acquired_fd: int | None = None
+        already_held = self._poweroff_ota_lock_fd is not None
+        if not already_held:
+            lock_ok, acquired_fd = _try_acquire_ota_lock(self.ota_lock_path)
+            if not lock_ok:
+                if self.state.poweroff_ota_defer_since_mono is None:
+                    self.state.poweroff_ota_defer_since_mono = now
+                defer_elapsed = now - self.state.poweroff_ota_defer_since_mono
+                if defer_elapsed < POWEROFF_OTA_DEFER_MAX_SECONDS:
+                    self.logger.warning(
+                        "%scritical low battery (%s; %s); deferring graceful systemctl poweroff while "
+                        "os-upgrade critical write/rollback completes (%.0fs/%ds)",
+                        "[dry-run] " if self.dry_run else "",
+                        reason,
+                        _format_telemetry_summary(telemetry),
+                        defer_elapsed,
+                        POWEROFF_OTA_DEFER_MAX_SECONDS,
+                    )
+                    return False
+                self.logger.critical(
+                    "%sos-upgrade critical-write lock still held after %.0fs (>=%ds cap); "
+                    "proceeding with emergency graceful systemctl poweroff (%s; %s)",
+                    "[dry-run] " if self.dry_run else "",
+                    defer_elapsed,
+                    POWEROFF_OTA_DEFER_MAX_SECONDS,
+                    reason,
+                    _format_telemetry_summary(telemetry),
+                )
+            else:
+                self.state.poweroff_ota_defer_since_mono = None
+
+        if self.dry_run:
+            _release_ota_lock_fd(acquired_fd)
+            self.logger.critical(
+                "[dry-run] critical low battery (%s; %s); would initiate graceful systemctl poweroff",
+                reason,
+                _format_telemetry_summary(telemetry),
+            )
+            return False
+
+        self.logger.critical(
+            "critical low battery (%s; %s); initiating graceful systemctl poweroff "
+            "to flush filesystems before PMIC UVLO cutoff",
+            reason,
+            _format_telemetry_summary(telemetry),
+        )
+        # Publish tmpfs poweroff-pending sentinel BEFORE calling controller.poweroff() so
+        # os-upgrade refuses new boot-partition writes even after systemd stops brownout-guard
+        # during shutdown or after the 90s deferral cap when an older updater exits.
+        # Once accepted by systemd, the sentinel remains latched for the rest of this boot
+        # (auto-clearing on cold boot because /run is tmpfs); it is removed only if
+        # controller.poweroff() itself fails.
+        try:
+            sentinel_already_latched = self.poweroff_sentinel_path.exists()
+        except OSError:
+            sentinel_already_latched = True
+        if not _write_poweroff_sentinel(
+            self.poweroff_sentinel_path,
+            reason=reason,
+            now_mono=now,
+            logger=self.logger,
+        ):
+            _release_ota_lock_fd(acquired_fd)
+            self.logger.error(
+                "refusing to queue unprotected systemctl poweroff (%s) because sentinel %s could not be written; "
+                "will retry on next poll",
+                reason,
+                self.poweroff_sentinel_path,
+            )
+            return False
+        ok = False
+        detail = ""
+        try:
+            ok, detail = self.controller.poweroff()
+        except Exception:
+            if not sentinel_already_latched:
+                _remove_poweroff_sentinel(self.poweroff_sentinel_path)
+            _release_ota_lock_fd(acquired_fd)
+            raise
+        if ok:
+            if acquired_fd is not None:
+                self._poweroff_ota_lock_fd = acquired_fd
+            self.state.poweroff_triggered_mono = now
+            self.state.poweroff_ota_defer_since_mono = None
+            self.state.poweroff_reason = reason
+            self.state.poweroff_at = _utc_now_iso()
+            return True
+
+        if not sentinel_already_latched:
+            _remove_poweroff_sentinel(self.poweroff_sentinel_path)
+        _release_ota_lock_fd(acquired_fd)
+        self.logger.error(
+            "failed to initiate graceful systemctl poweroff (%s): %s; will retry on next poll",
+            reason,
+            detail,
+        )
+        return False
+
     def step(self) -> tuple[PowerTelemetry, PowerAssessment | None]:
         """Execute a single telemetry read + state-machine evaluation cycle."""
         with self._state_lock():
@@ -1721,14 +2229,14 @@ class BrownoutGuard:
 
             telemetry = read_power_telemetry(self.sysfs_root)
             if not telemetry.battery_present:
+                self._clear_all_countdown_timers()
                 if not self._logged_batteryless:
                     self.logger.info(
                         "no battery present under %s/class/power_supply; brownout guard idling cleanly",
                         self.sysfs_root,
                     )
                     self._logged_batteryless = True
-                if self._state_dirty:
-                    self._persist_if_changed(before_snapshot, now)
+                self._persist_if_changed(before_snapshot, now)
                 return telemetry, None
 
             self._logged_batteryless = False
@@ -1742,15 +2250,24 @@ class BrownoutGuard:
                 self._last_error_sig = None
 
             if telemetry.capacity is None and telemetry.voltage_uv is None:
+                self._clear_all_countdown_timers()
                 self.logger.warning(
-                    "battery telemetry unusable (both capacity and voltage_now unavailable); skipping cycle"
+                    "battery telemetry unusable (both capacity and voltage_now unavailable); "
+                    "cleared countdowns and skipping cycle"
                 )
-                if self._state_dirty:
-                    self._persist_if_changed(before_snapshot, now)
+                self._persist_if_changed(before_snapshot, now)
                 return telemetry, None
 
+            self.state.last_valid_sample_mono = now
             assessment = assess_power(telemetry, self.cfg)
             self._maybe_warn_weak_charger(telemetry, assessment, now)
+
+            if self._is_poweroff_in_cooldown(now) and (
+                assessment.poweroff_soc_condition or assessment.poweroff_voltage_condition
+            ):
+                if self._evaluate_poweroff(telemetry, assessment, now):
+                    self._persist_if_changed(before_snapshot, now)
+                    return telemetry, assessment
 
             if not self.state.shed_active:
                 # Track sustained low-SOC drain
@@ -1776,14 +2293,27 @@ class BrownoutGuard:
                     and (now - self.state.voltage_since_mono) >= self.cfg.voltage_sustained_seconds
                 )
 
+                shed_triggered = voltage_triggered or low_soc_triggered
+                shed_stopped_units = False
                 if voltage_triggered and low_soc_triggered:
-                    self._perform_shed("critical_voltage+low_soc_drain", telemetry, now)
+                    shed_stopped_units = self._perform_shed("critical_voltage+low_soc_drain", telemetry, now)
                 elif voltage_triggered:
-                    self._perform_shed("critical_voltage", telemetry, now)
+                    shed_stopped_units = self._perform_shed("critical_voltage", telemetry, now)
                 elif low_soc_triggered:
-                    self._perform_shed("low_soc_drain", telemetry, now)
-                elif (
-                    self.state.shed_units
+                    shed_stopped_units = self._perform_shed("low_soc_drain", telemetry, now)
+
+                if self._evaluate_poweroff(
+                    telemetry,
+                    assessment,
+                    now,
+                    defer_after_shed=shed_stopped_units,
+                ):
+                    self._persist_if_changed(before_snapshot, now)
+                    return telemetry, assessment
+
+                if (
+                    not shed_triggered
+                    and self.state.shed_units
                     and not self.state.awaiting_manual_resume
                     and self.cfg.resume_on_recover
                     and assessment.recovery_condition
@@ -1798,6 +2328,10 @@ class BrownoutGuard:
 
                 self._persist_if_changed(before_snapshot, now)
             else:
+                if self._evaluate_poweroff(telemetry, assessment, now, defer_after_shed=False):
+                    self._persist_if_changed(before_snapshot, now)
+                    return telemetry, assessment
+
                 # Already in shed state: reset shed timers and monitor recovery
                 self.state.low_soc_since_mono = None
                 self.state.voltage_since_mono = None
@@ -1897,17 +2431,30 @@ def build_status_report(
             cfg.sustained_seconds * 2,
             cfg.voltage_sustained_seconds * 2,
             cfg.recover_seconds * 2,
+            cfg.poweroff_sustained_seconds * 2,
+            cfg.poweroff_voltage_sustained_seconds * 2,
             300,
         )
     )
     timers_stale = state.updated_mono is not None and (
         now < state.updated_mono or (now - state.updated_mono) > stale_gap
     )
+    po_prev = (
+        state.last_valid_sample_mono
+        if state.last_valid_sample_mono is not None
+        else state.updated_mono
+    )
+    po_timers_stale = po_prev is not None and (
+        now < po_prev or (now - po_prev) > _poweroff_sample_gap(cfg)
+    )
 
-    def _elapsed(since: float | None) -> float:
-        if timers_stale or since is None or now < since:
+    def _elapsed(since: float | None, *, stale: bool) -> float:
+        if stale or since is None or now < since:
             return 0.0
         return round(now - since, 1)
+
+    def _active(since: float | None, *, stale: bool) -> bool:
+        return (not stale) and (since is not None) and (now >= since)
 
     return {
         "battery_present": telemetry.battery_present,
@@ -1921,9 +2468,22 @@ def build_status_report(
             "shed_reason": state.shed_reason,
             "shed_at": state.shed_at,
             "resumed_at": state.resumed_at,
-            "low_soc_elapsed_seconds": _elapsed(state.low_soc_since_mono),
-            "voltage_elapsed_seconds": _elapsed(state.voltage_since_mono),
-            "recover_elapsed_seconds": _elapsed(state.recover_since_mono),
+            "low_soc_countdown_active": _active(state.low_soc_since_mono, stale=timers_stale),
+            "low_soc_elapsed_seconds": _elapsed(state.low_soc_since_mono, stale=timers_stale),
+            "voltage_countdown_active": _active(state.voltage_since_mono, stale=timers_stale),
+            "voltage_elapsed_seconds": _elapsed(state.voltage_since_mono, stale=timers_stale),
+            "recover_countdown_active": _active(state.recover_since_mono, stale=timers_stale),
+            "recover_elapsed_seconds": _elapsed(state.recover_since_mono, stale=timers_stale),
+            "poweroff_reason": state.poweroff_reason,
+            "poweroff_at": state.poweroff_at,
+            "poweroff_soc_countdown_active": _active(state.poweroff_soc_since_mono, stale=po_timers_stale),
+            "poweroff_soc_elapsed_seconds": _elapsed(state.poweroff_soc_since_mono, stale=po_timers_stale),
+            "poweroff_voltage_countdown_active": _active(state.poweroff_voltage_since_mono, stale=po_timers_stale),
+            "poweroff_voltage_elapsed_seconds": _elapsed(state.poweroff_voltage_since_mono, stale=po_timers_stale),
+            "poweroff_ota_defer_active": _active(state.poweroff_ota_defer_since_mono, stale=po_timers_stale),
+            "poweroff_ota_defer_elapsed_seconds": _elapsed(
+                state.poweroff_ota_defer_since_mono, stale=po_timers_stale
+            ),
         },
         "config": cfg.to_dict(),
     }
@@ -1981,6 +2541,30 @@ def format_status_human(report: Mapping[str, Any]) -> str:
         lines.append(f"  Last Shed    : {st['shed_at']}")
     if st["resumed_at"]:
         lines.append(f"  Last Resume  : {st['resumed_at']}")
+    if st.get("poweroff_at"):
+        lines.append(f"  Last Poweroff Request: {st['poweroff_at']} ({st.get('poweroff_reason') or 'unknown'})")
+
+    countdown_parts: list[str] = []
+    if st.get("low_soc_countdown_active") or st.get("low_soc_elapsed_seconds", 0.0) > 0:
+        countdown_parts.append(f"shed_soc={st['low_soc_elapsed_seconds']}s/{cfg['sustained_seconds']}s")
+    if st.get("voltage_countdown_active") or st.get("voltage_elapsed_seconds", 0.0) > 0:
+        countdown_parts.append(f"shed_voltage={st['voltage_elapsed_seconds']}s/{cfg['voltage_sustained_seconds']}s")
+    if st.get("recover_countdown_active") or st.get("recover_elapsed_seconds", 0.0) > 0:
+        countdown_parts.append(f"recover={st['recover_elapsed_seconds']}s/{cfg['recover_seconds']}s")
+    if st.get("poweroff_soc_countdown_active") or st.get("poweroff_soc_elapsed_seconds", 0.0) > 0:
+        countdown_parts.append(
+            f"poweroff_soc={st['poweroff_soc_elapsed_seconds']}s/{cfg['poweroff_sustained_seconds']}s"
+        )
+    if st.get("poweroff_voltage_countdown_active") or st.get("poweroff_voltage_elapsed_seconds", 0.0) > 0:
+        countdown_parts.append(
+            f"poweroff_voltage={st['poweroff_voltage_elapsed_seconds']}s/{cfg['poweroff_voltage_sustained_seconds']}s"
+        )
+    if st.get("poweroff_ota_defer_active") or st.get("poweroff_ota_defer_elapsed_seconds", 0.0) > 0:
+        countdown_parts.append(
+            f"ota_defer={st['poweroff_ota_defer_elapsed_seconds']}s/{POWEROFF_OTA_DEFER_MAX_SECONDS}s"
+        )
+    if countdown_parts:
+        lines.append(f"  Countdowns   : {', '.join(countdown_parts)}")
 
     cfg_src = cfg["config_path"] if cfg["config_loaded"] else f"{cfg['config_path']} (not present; using defaults)"
     lines.append(
@@ -1988,6 +2572,13 @@ def format_status_human(report: Mapping[str, Any]) -> str:
         f"critical<={cfg['critical_voltage_mv']}mV ({cfg['voltage_sustained_seconds']}s) | "
         f"recover>={cfg['recover_soc']}% & >={cfg['recover_voltage_mv']}mV ({cfg['recover_seconds']}s)"
     )
+    if cfg.get("poweroff_enabled"):
+        lines.append(
+            f"  Poweroff     : enabled | soc<={cfg['poweroff_soc']}% ({cfg['poweroff_sustained_seconds']}s) | "
+            f"voltage<={cfg['poweroff_voltage_mv']}mV ({cfg['poweroff_voltage_sustained_seconds']}s)"
+        )
+    else:
+        lines.append("  Poweroff     : disabled")
     lines.append(
         f"  Policy       : poll={cfg['poll_interval_seconds']}s "
         f"discharge_thresh={cfg['discharge_current_ua']}uA "
@@ -2032,9 +2623,20 @@ def run_daemon(
                     # signal() can only be called from the main thread
                     pass
 
+    poweroff_desc = (
+        f"<=%d%%/%ds,<=%dmV/%ds"
+        % (
+            guard.cfg.poweroff_soc,
+            guard.cfg.poweroff_sustained_seconds,
+            guard.cfg.poweroff_voltage_mv,
+            guard.cfg.poweroff_voltage_sustained_seconds,
+        )
+        if guard.cfg.poweroff_enabled
+        else "disabled"
+    )
     guard.logger.info(
         "starting brownout guard daemon (shed<=%d%%/%ds, critical<=%dmV/%ds, recover>=%d%%/%dmV/%ds, "
-        "poll=%ds, units=%s%s)",
+        "poweroff=%s, poll=%ds, units=%s%s)",
         guard.cfg.shed_soc,
         guard.cfg.sustained_seconds,
         guard.cfg.critical_voltage_mv,
@@ -2042,6 +2644,7 @@ def run_daemon(
         guard.cfg.recover_soc,
         guard.cfg.recover_voltage_mv,
         guard.cfg.recover_seconds,
+        poweroff_desc,
         guard.cfg.poll_interval_seconds,
         ",".join(guard.cfg.shed_units),
         ", dry-run" if guard.dry_run else "",
@@ -2070,6 +2673,7 @@ def run_daemon(
             finally:
                 in_sleep = False
     finally:
+        guard.close()
         for sig, handler in prev_handlers.items():
             try:
                 signal.signal(sig, handler)
@@ -2094,7 +2698,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     mode.add_argument("--resume", action="store_true", help="Manually resume recorded shed units and clear shed state")
 
     parser.add_argument("--json", action="store_true", help="Emit JSON output (use with --status)")
-    parser.add_argument("--dry-run", action="store_true", help="Evaluate and log actions without calling systemctl stop/start or modifying state")
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Evaluate and log actions without calling systemctl stop/start/poweroff or modifying state",
+    )
 
     parser.add_argument(
         "--config",
@@ -2128,6 +2736,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--resume-on-recover", type=str, default=None, help="Auto-resume shed units on power recovery (0 or 1, default: 1)")
     parser.add_argument("--warn-weak-charger", type=str, default=None, help="Rate-limited journal warning on weak charger drain (0 or 1, default: 1)")
     parser.add_argument("--discharge-current-ua", type=int, default=None, help="Net discharge current threshold in uA (default: 50000)")
+    parser.add_argument("--poweroff-enabled", type=str, default=None, help="Initiate graceful systemctl poweroff on sustained critical low battery (0 or 1, default: 1)")
+    parser.add_argument("--poweroff-soc", type=int, default=None, help="Critical low-SOC graceful poweroff threshold percentage (1..50, <=SHED_SOC, default: 5)")
+    parser.add_argument("--poweroff-voltage-mv", type=int, default=None, help="Critical low-voltage graceful poweroff threshold in mV (2800..3800, <=CRITICAL_VOLTAGE_MV, default: 3250)")
+    parser.add_argument("--poweroff-sustained-seconds", type=int, default=None, help="Sustained draining duration <=POWEROFF_SOC before graceful poweroff (default: 60)")
+    parser.add_argument("--poweroff-voltage-sustained-seconds", type=int, default=None, help="Sustained draining duration <=POWEROFF_VOLTAGE_MV before graceful poweroff (default: 30)")
     return parser
 
 
@@ -2153,6 +2766,8 @@ def main(
         sysfs_root = pathlib.Path(env_sysfs) if env_sysfs else DEFAULT_SYSFS_ROOT
 
     state_file = DEFAULT_STATE_FILE if args.state_file is None else args.state_file
+    env_ota_lock = env_map.get("HEADLESS_OTA_LOCK_PATH")
+    ota_lock_path = pathlib.Path(env_ota_lock) if env_ota_lock else DEFAULT_OTA_LOCK_PATH
 
     cli_overrides: dict[str, Any] = {
         "SHED_SOC": args.shed_soc,
@@ -2167,6 +2782,11 @@ def main(
         "RESUME_ON_RECOVER": args.resume_on_recover,
         "WARN_WEAK_CHARGER": args.warn_weak_charger,
         "DISCHARGE_CURRENT_UA": args.discharge_current_ua,
+        "POWEROFF_ENABLED": args.poweroff_enabled,
+        "POWEROFF_SOC": args.poweroff_soc,
+        "POWEROFF_VOLTAGE_MV": args.poweroff_voltage_mv,
+        "POWEROFF_SUSTAINED_SECONDS": args.poweroff_sustained_seconds,
+        "POWEROFF_VOLTAGE_SUSTAINED_SECONDS": args.poweroff_voltage_sustained_seconds,
     }
 
     try:
@@ -2198,6 +2818,7 @@ def main(
         cfg,
         sysfs_root=sysfs_root,
         state_file=state_file,
+        ota_lock_path=ota_lock_path,
         controller=controller,
         clock=clock,
         dry_run=args.dry_run,

@@ -123,6 +123,25 @@ Configured in `/etc/headless-phone/bootctrl.conf` (`BOOTCTRL_BACKEND`, `BOOT_DEV
 | **`bcb`** | Standard AOSP `misc` BCB devices | `misc` partition offset `2048` (`0x42414342` magic + CRC32). |
 | **`none`** | Experimental profiles (`oriole`) and verified profiles with boot-control writes disabled (`pdx223`) | Read-only / disabled (no-op exit `0`; updates use `same-slot`). |
 
+<Aside type="caution" title="Sony Xperia 1 IV (pdx223): Retry-Count Exhaustion While BOOTCTRL_BACKEND=none">
+  Because `pdx223` currently keeps `BOOTCTRL_BACKEND="none"` until `gpt-ab` is qualified live on physical hardware, the Debian A/B slot remains marked `slot-successful:<slot>=no`. Per the AOSP A/B bootloader contract, Sony's SM8450 ABL decrements `slot-retry-count:<slot>` on each reboot or flat-battery restart of an unsuccessful slot. Once retries hit `0`, ABL marks that slot `slot-unbootable=yes` and falls back to the opposite stock Android slot — which then appears corrupted or prompts to factory reset because the shared `userdata` partition contains Debian's ext4 rootfs.
+
+  **Step 1 — Non-destructive A/B slot recovery (does not touch `userdata`):**
+  1. Charge the phone briefly if the battery was flat, then hold **Volume Up** while connecting USB-C until the notification LED turns solid **blue** (fastboot mode).
+  2. Inspect slot state and confirm which slot (`a` or `b`) holds your Debian install (`slot-successful=no` and `slot-retry-count=0` / `slot-unbootable=yes`, usually `a` for default installs):
+     ```bash
+     fastboot getvar all 2>&1 | grep -E 'current-slot|slot-retry-count|slot-successful|slot-unbootable'
+     ```
+  3. Re-activate your Debian slot (replace `<slot>` with `a` or `b` as verified above — this resets `slot-retry-count` and clears `slot-unbootable` without wiping `userdata`):
+     ```bash
+     fastboot --set-active=<slot>
+     fastboot reboot
+     ```
+
+  **Step 2 — Separate filesystem inspection/repair (only if Debian drops to Stage 1 recovery):**
+  If Debian still drops to Stage 1 initramfs recovery (`0525:a4a7` CDC ACM `/dev/ttyACM0`, `115200 8N1`), inspect `/run/headless-init.log` to confirm the exact `userdata` block device path and that it passed the `headless-root` superblock label check. Always inspect read-only first (`/sbin/e2fsck -fn <root_dev>`) before approving `/sbin/e2fsck -fy <root_dev>`, since `-fy` can truncate or discard damaged metadata into `lost+found`.
+</Aside>
+
 ### Manual `mark-boot-ok` Flags
 
 | Flag | Description |

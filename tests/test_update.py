@@ -8189,6 +8189,168 @@ class TestHeadlessUpdateSystemOverlay(unittest.TestCase):
             self.assertEqual(json.loads(out_cl.getvalue())["pruned_modules"], [])
             self.assertTrue((orphan_mod / "keep.ko").is_file())
 
+    @unittest.skipUnless(os.name == "posix", "POSIX flock OTA/brownout-guard coordination test")
+    def test_same_slot_write_and_sigterm_rollback_defer_brownout_guard_poweroff(self) -> None:
+        """During an active same-slot write and SIGTERM rollback, brownout-guard defers poweroff until rollback finishes."""
+        bg_path = REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / "sbin" / "brownout-guard"
+        bg_loader = importlib.machinery.SourceFileLoader("headless_brownout_guard_ota_test", str(bg_path))
+        bg_spec = importlib.util.spec_from_file_location("headless_brownout_guard_ota_test", bg_path, loader=bg_loader)
+        assert bg_spec and bg_spec.loader
+        hbg = importlib.util.module_from_spec(bg_spec)
+        sys.modules["headless_brownout_guard_ota_test"] = hbg
+        bg_spec.loader.exec_module(hbg)
+
+        class _Ctrl:
+            def __init__(self) -> None:
+                self.poweroff_calls = 0
+
+            def is_active(self, _unit: str) -> bool:
+                return False
+
+            def is_enabled_state(self, _unit: str) -> str:
+                return "disabled"
+
+            def stop(self, _unit: str) -> tuple[bool, str]:
+                return True, ""
+
+            def start(self, _unit: str) -> tuple[bool, str]:
+                return True, ""
+
+            def poweroff(self) -> tuple[bool, str]:
+                self.poweroff_calls += 1
+                return True, ""
+
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            h = FakeDeviceHarness(base / "coord", inactive_kind="android")
+            orig_boot = h.part_map["boot_a"].read_bytes()
+            orig_vboot = h.part_map["vendor_boot_a"].read_bytes()
+            orig_dtbo = h.part_map["dtbo_a"].read_bytes()
+
+            boot_v1 = make_boot_bundle_tar(base, kver="6.1.99-headless-v1", kernel_tag=b"NEW_OTA_BOOT")
+
+            # Prepare critical-battery sysfs for brownout-guard
+            bg_sysfs = base / "bg_sys"
+            bat = bg_sysfs / "class" / "power_supply" / "battery"
+            bat.mkdir(parents=True)
+            (bat / "type").write_text("Battery\n", encoding="utf-8")
+            (bat / "present").write_text("1\n", encoding="utf-8")
+            (bat / "capacity").write_text("3\n", encoding="utf-8")
+            (bat / "status").write_text("Discharging\n", encoding="utf-8")
+            (bat / "current_now").write_text("-500000\n", encoding="utf-8")
+            (bat / "voltage_now").write_text("3180000\n", encoding="utf-8")
+
+            t_now = [20000.0]
+            ctrl = _Ctrl()
+            cfg = hbg.GuardConfig(
+                poweroff_enabled=True,
+                poweroff_soc=5,
+                poweroff_sustained_seconds=0,
+                poweroff_voltage_sustained_seconds=0,
+            )
+            import logging as _logging
+
+            quiet_logger = _logging.getLogger("test_ota_brownout_coord_quiet")
+            quiet_logger.handlers.clear()
+            quiet_logger.addHandler(_logging.NullHandler())
+            quiet_logger.propagate = False
+            guard = hbg.BrownoutGuard(
+                cfg,
+                sysfs_root=bg_sysfs,
+                state_file=base / "bg_state.json",
+                ota_lock_path=h.ctx.state_dir / "critical-write.lock",
+                controller=ctrl,
+                clock=lambda: t_now[0],
+                logger=quiet_logger,
+            )
+
+            observed_mid_write = False
+            observed_mid_rollback = False
+            boot_a_written = False
+
+            def write_hook(part_path: pathlib.Path, _off: int, _n: int) -> None:
+                nonlocal boot_a_written, observed_mid_write
+                if part_path == h.part_map["boot_a"]:
+                    boot_a_written = True
+                    # Evaluate brownout-guard right in the middle of flashing boot_a!
+                    guard.step()
+                    observed_mid_write = True
+                    self.assertEqual(ctrl.poweroff_calls, 0, "poweroff must defer during same-slot boot write")
+                elif part_path == h.part_map["vendor_boot_a"] and boot_a_written:
+                    # Simulate SIGTERM arriving mid-flash to trigger os-upgrade auto-restore rollback!
+                    os.kill(os.getpid(), signal.SIGTERM)
+
+            real_write_part = hupd.write_partition_verified
+
+            def spy_write_part(part_path, image_path, expected_sha256, **kwargs):
+                nonlocal observed_mid_rollback
+                if kwargs.get("scrub_tail") is False:
+                    # Mid-rollback: critical-write.lock MUST still be held -> poweroff still defers!
+                    t_now[0] += 15.0
+                    guard.step()
+                    observed_mid_rollback = True
+                    self.assertEqual(ctrl.poweroff_calls, 0, "poweroff must defer while rollback restores partitions")
+                return real_write_part(part_path, image_path, expected_sha256, **kwargs)
+
+            args = hupd.build_parser().parse_args(
+                ["apply", "--boot-bundle", str(boot_v1), "--kernel-only", "--slot-policy", "same-slot"]
+            )
+            with (
+                mock.patch.object(hupd, "write_partition_verified", side_effect=spy_write_part),
+                contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                with self.assertRaises(hupd._TerminationSignal):
+                    hupd.cmd_apply(h.ctx, args, write_hook=write_hook)
+
+            self.assertTrue(observed_mid_write)
+            self.assertTrue(observed_mid_rollback)
+            # Every partition was restored byte-for-byte before critical-write.lock was released!
+            self.assertEqual(h.part_map["boot_a"].read_bytes(), orig_boot)
+            self.assertEqual(h.part_map["vendor_boot_a"].read_bytes(), orig_vboot)
+            self.assertEqual(h.part_map["dtbo_a"].read_bytes(), orig_dtbo)
+            self.assertEqual(ctrl.poweroff_calls, 0)
+
+            # Now that rollback completed and released critical-write.lock, next poll powers off cleanly!
+            t_now[0] += 15.0
+            guard.step()
+            self.assertEqual(ctrl.poweroff_calls, 1)
+            guard.close()
+
+            # Verify a rejected same-slot apply (blocked by poweroff-pending) NEVER creates a
+            # staging backup that could mask the real prior committed rollback!
+            h_rb = FakeDeviceHarness(base / "rb_mask", inactive_kind="android")
+            orig_rb_boot = h_rb.part_map["boot_a"].read_bytes()
+            boot_new = make_boot_bundle_tar(base / "b_new", kver="6.1.99-headless-v2", kernel_tag=b"V2_COMMITTED")
+            args_v2 = hupd.build_parser().parse_args(
+                ["apply", "--boot-bundle", str(boot_new), "--kernel-only", "--slot-policy", "same-slot"]
+            )
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(hupd.cmd_apply(h_rb.ctx, args_v2), 0)
+            flashed_v2_boot = h_rb.part_map["boot_a"].read_bytes()
+            self.assertNotEqual(flashed_v2_boot, orig_rb_boot)
+
+            # Simulate pending emergency poweroff -> second apply MUST fail WITHOUT writing backup-meta.json!
+            sentinel = hupd._resolve_poweroff_sentinel_path(h_rb.ctx)
+            sentinel.parent.mkdir(parents=True, exist_ok=True)
+            sentinel.write_text('{"poweroff_pending": true}\n', encoding="utf-8")
+            boot_v3 = make_boot_bundle_tar(base / "b_v3", kver="6.1.99-headless-v3", kernel_tag=b"V3_REJECTED")
+            args_v3 = hupd.build_parser().parse_args(
+                ["apply", "--boot-bundle", str(boot_v3), "--kernel-only", "--slot-policy", "same-slot"]
+            )
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(hupd.UpdateError) as rej_cm:
+                    hupd.cmd_apply(h_rb.ctx, args_v3)
+            self.assertIn("poweroff is pending", str(rej_cm.exception))
+            self.assertEqual(h_rb.part_map["boot_a"].read_bytes(), flashed_v2_boot)
+
+            # Clear sentinel (next cold boot) and run default rollback -> MUST restore orig_rb_boot (not masked)!
+            sentinel.unlink()
+            args_rb = hupd.build_parser().parse_args(["rollback"])
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(hupd.cmd_rollback(h_rb.ctx, args_rb), 0)
+            self.assertEqual(h_rb.part_map["boot_a"].read_bytes(), orig_rb_boot)
+
 
 if __name__ == "__main__":
     unittest.main()
