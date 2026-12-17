@@ -444,8 +444,8 @@ jobs:
           )
           ls -lh "${BB_SRC_STAGE}/sources"
           test -n "$(find "${BB_SRC_STAGE}/sources" -maxdepth 1 -name 'busybox_*.dsc' -print -quit)"
-          test -n "$(find "${BB_SRC_STAGE}/sources" -maxdepth 1 -name 'busybox_*.orig.tar.*' -print -quit)"
-          test -n "$(find "${BB_SRC_STAGE}/sources" -maxdepth 1 \( -name 'busybox_*.debian.tar.*' -o -name 'busybox_*.diff.gz' \) -print -quit)"
+          test -n "$(find "${BB_SRC_STAGE}/sources" -maxdepth 1 -name 'busybox_*.orig.tar.*' ! -name '*.asc' ! -name '*.sig' -print -quit)"
+          test -n "$(find "${BB_SRC_STAGE}/sources" -maxdepth 1 \( -name 'busybox_*.debian.tar.*' -o -name 'busybox_*.diff.gz' \) ! -name '*.asc' ! -name '*.sig' -print -quit)"
 
           (
             cd "${E2FSCK_SRC_STAGE}/sources"
@@ -472,13 +472,14 @@ jobs:
           ls -lh "${E2FSCK_SRC_STAGE}/sources"
           for req_src in e2fsprogs util-linux glibc; do
             test -n "$(find "${E2FSCK_SRC_STAGE}/sources" -maxdepth 1 -name "${req_src}_*.dsc" -print -quit)"
-            test -n "$(find "${E2FSCK_SRC_STAGE}/sources" -maxdepth 1 -name "${req_src}_*.orig.tar.*" -print -quit)"
-            test -n "$(find "${E2FSCK_SRC_STAGE}/sources" -maxdepth 1 \( -name "${req_src}_*.debian.tar.*" -o -name "${req_src}_*.diff.gz" \) -print -quit)"
+            test -n "$(find "${E2FSCK_SRC_STAGE}/sources" -maxdepth 1 -name "${req_src}_*.orig.tar.*" ! -name '*.asc' ! -name '*.sig' -print -quit)"
+            test -n "$(find "${E2FSCK_SRC_STAGE}/sources" -maxdepth 1 \( -name "${req_src}_*.debian.tar.*" -o -name "${req_src}_*.diff.gz" \) ! -name '*.asc' ! -name '*.sig' -print -quit)"
           done
 
           # Verify e2fsck.static's upstream static-link inventory matches our bundled source offer
           # (e2fsprogs internal libs + util-linux libblkid/libuuid + glibc libc; no unexpected libs).
-          E2FSCK_ORIG_TAR="$(find "${E2FSCK_SRC_STAGE}/sources" -maxdepth 1 -name 'e2fsprogs_*.orig.tar.*' -print -quit)"
+          E2FSCK_ORIG_TAR="$(find "${E2FSCK_SRC_STAGE}/sources" -maxdepth 1 -name 'e2fsprogs_*.orig.tar.*' ! -name '*.asc' ! -name '*.sig' -print -quit)"
+          test -n "${E2FSCK_ORIG_TAR}"
           E2FSCK_MAKEFILE_IN="$(tar -xOf "${E2FSCK_ORIG_TAR}" --wildcards '*/e2fsck/Makefile.in')"
           grep -q 'STATIC_LIBEXT2FS' <<<"${E2FSCK_MAKEFILE_IN}"
           grep -q 'STATIC_LIBBLKID' <<<"${E2FSCK_MAKEFILE_IN}"
@@ -489,9 +490,11 @@ jobs:
           cp -a "${BB_TMP}/extract/usr/share/doc/busybox-static/copyright" "${BB_SRC_STAGE}/licenses/busybox-static.copyright"
           test -f "${BB_TMP}/extract-e2fsck/usr/share/doc/e2fsck-static/copyright"
           cp -a "${BB_TMP}/extract-e2fsck/usr/share/doc/e2fsck-static/copyright" "${E2FSCK_SRC_STAGE}/licenses/e2fsck-static.copyright"
-          UL_DEB_TAR="$(find "${E2FSCK_SRC_STAGE}/sources" -maxdepth 1 -name 'util-linux_*.debian.tar.*' -print -quit)"
+          UL_DEB_TAR="$(find "${E2FSCK_SRC_STAGE}/sources" -maxdepth 1 -name 'util-linux_*.debian.tar.*' ! -name '*.asc' ! -name '*.sig' -print -quit)"
+          test -n "${UL_DEB_TAR}"
           tar -xOf "${UL_DEB_TAR}" debian/copyright > "${E2FSCK_SRC_STAGE}/licenses/util-linux.copyright"
-          GLIBC_DEB_TAR="$(find "${E2FSCK_SRC_STAGE}/sources" -maxdepth 1 -name 'glibc_*.debian.tar.*' -print -quit)"
+          GLIBC_DEB_TAR="$(find "${E2FSCK_SRC_STAGE}/sources" -maxdepth 1 -name 'glibc_*.debian.tar.*' ! -name '*.asc' ! -name '*.sig' -print -quit)"
+          test -n "${GLIBC_DEB_TAR}"
           tar -xOf "${GLIBC_DEB_TAR}" debian/copyright > "${E2FSCK_SRC_STAGE}/licenses/glibc.copyright"
           for common_lic in GPL-2 LGPL-2 LGPL-2.1; do
             test -f "/usr/share/common-licenses/${common_lic}"
