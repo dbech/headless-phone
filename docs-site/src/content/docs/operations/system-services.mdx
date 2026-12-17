@@ -14,7 +14,7 @@ import { Aside } from '@astrojs/starlight/components';
 | `mount-vendor.service` | `oneshot`, `RemainAfterExit=yes` (before `sysinit.target` & `cloud-init-local`) | Yes | Parses `super` LP metadata (SHA-256 verified), mounts `/dev/mapper/headless-vendor` read-only at `/vendor`, and runs `modprobe` for `VENDOR_MODULES` (`bcmdhd4389`, AoC, audio, haptics, ToF, GNSS on GS101; `google-usb-phy`, `dwc3-google`, `bcmdhd4390`, radios, accelerators, optics, `hall_sensor` on Tensor G5 `rango`). |
 | `firstboot-setup.service` | `oneshot`, `RemainAfterExit=yes` (before `network-pre.target`) | Yes | Online `resize2fs` of `/`, fallback `<codename>-<serial6>` hostname if unseeded, fallback `ssh-keygen -A`. |
 | `charge-limit.service` | `oneshot`, `RemainAfterExit=yes` | Yes | Sets battery charge window (`55%–70%` default, `/etc/headless-phone/charge-limit.conf`). |
-| `brownout-guard.service` | `simple`, `Restart=on-failure` | Yes | Monitors battery/charger sysfs and sheds heavy units before brownout (`/etc/headless-phone/brownout-guard.conf`). |
+| `brownout-guard.service` | `simple`, `Restart=on-failure` | Yes | Monitors battery/charger sysfs, sheds heavy units before brownout, and initiates graceful `systemctl poweroff` on sustained critical low-battery drain (`/etc/headless-phone/brownout-guard.conf`). |
 | `usb-role.service` | `oneshot`, `StartLimitIntervalSec=0` | Yes + udev | Switches USB-C between Host/DFP (Ethernet/docks) and Device/UFP (CDC ACM `ttyGS0` serial console). |
 | `display-off@.service` | `oneshot` | Udev-triggered | Disables connected OLED CRTCs on `/dev/dri/card*` via DRM KMS. |
 | `mark-boot-ok.service` | `exec`, retries exit `75` every 15s | Yes | Marks booted A/B slot `successful=1` once `ssh.service` + global uplink are live. |

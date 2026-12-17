@@ -114,3 +114,49 @@ Or enable MPSS permanently across reboots (its drop-in automatically orders and 
 ```bash
 sudo systemctl enable --now tqftpserv.service rmtfs.service
 ```
+
+## Troubleshooting: Flat Battery, A/B Retry Exhaustion & Recovery Console
+
+Two separate issues can make a Sony Xperia 1 IV (`pdx223`) look "corrupted" after draining its battery completely flat:
+
+1. **A/B retry-count exhaustion on an unconfirmed slot falling back to stock Android:** Because `devices/pdx223/device.env` keeps `BOOTCTRL_BACKEND="none"` until `gpt-ab` is qualified live on hardware, the Debian slot stays marked `slot-successful:<slot>=no`. Per the AOSP A/B contract, Sony's SM8450 ABL decrements `slot-retry-count:<slot>` on every reboot or flat-battery restart of an unsuccessful slot. Once retries reach `0`, ABL marks that slot `slot-unbootable=yes` and switches to the opposite stock Android slot — which then fails to boot or displays a corruption/factory-reset prompt because the shared `userdata` partition contains Debian's ext4 rootfs.
+2. **Unclean ext4 shutdown after 0% PMIC UVLO cutoff:** Older boot images without initramfs `e2fsck` mounted `userdata` directly without preening; current boot images verify ext4 magic + the full 16-byte `headless-root` volume label read-only before running `/sbin/e2fsck -p` (with `broken_system_clock = true` to tolerate a flat-battery RTC reset to 1970) and mounting read-write, while `brownout-guard` now queues a graceful `systemctl poweroff --no-block` on sustained critical low-battery drain (`<= 5%` SOC for 60 s or `<= 3.25 V` for 30 s) before UVLO hits.
+
+### Part 1 — Non-Destructive A/B Slot Recovery (Preserves `userdata`)
+
+1. **Pre-charge briefly if completely dead:** Plug the phone into a reliable USB-C charger until it has enough charge to hold fastboot mode (a completely depleted battery may show a red LED and brown out during boot if started immediately).
+2. **Enter Fastboot Mode:** Unplug, hold **Volume Up**, and plug the USB-C cable into your host PC until the top-bezel LED turns solid **blue**.
+3. **Inspect A/B slot state and identify your Debian slot:**
+   ```bash
+   fastboot getvar all 2>&1 | grep -E 'current-slot|slot-retry-count|slot-successful|slot-unbootable|product|version-bootloader'
+   ```
+   Confirm which slot (`a` or `b`) holds your Debian install (default installs use `a`, where you will typically see `current-slot: b`, `slot-retry-count:a: 0`, `slot-unbootable:a: yes`, and `slot-successful:a: no`).
+4. **Re-activate your Debian slot (non-destructive):** Replace `<slot>` with your verified Debian slot (`a` or `b`). Setting the slot active resets its retry counter and clears `slot-unbootable` without modifying `userdata`:
+   ```bash
+   fastboot --set-active=<slot>
+   fastboot reboot
+   ```
+
+### Part 2 — Filesystem Inspection & Repair Over USB CDC ACM (`ttyACM0`)
+
+Perform this **only** if Debian still fails to boot after restoring the right A/B slot and drops to Stage 1 initramfs recovery:
+
+1. Leave the phone plugged into your PC over USB-C. Stage 1 binds the `0525:a4a7` CDC ACM gadget (`headless-initramfs-serial`) and spawns `headless-initramfs# ` on `/dev/ttyGS0` (`/dev/ttyACM0` on Linux, `/dev/cu.usbmodem*` on macOS, COM port on Windows; `115200 8N1`).
+2. Connect with `screen /dev/ttyACM0 115200` (or `picocom -b 115200 /dev/ttyACM0`) and read the Stage 1 boot log first:
+   ```sh
+   cat /run/headless-init.log
+   ```
+3. **Confirm the target block device and volume label before any write** (never run `e2fsck` blindly on an unverified partition):
+   ```sh
+   grep -H '^PARTNAME=userdata$' /sys/class/block/*/uevent
+   # Verify the exact device path logged in /run/headless-init.log (e.g. /dev/sdaXX)
+   # and inspect filesystem damage READ-ONLY first:
+   /sbin/e2fsck -fn /dev/sdaXX
+   ```
+4. **Approve repair only after reviewing `-fn` output** (note that `e2fsck -fy` can discard or truncate damaged metadata and move orphaned files to `lost+found`):
+   ```sh
+   /sbin/e2fsck -fy /dev/sdaXX
+   sync
+   reboot -f
+   ```
+5. On a healthy boot, `/run/headless-init.log` is preserved into Debian's `/run/` so you can review boot-time `e2fsck` output over SSH (`cat /run/headless-init.log`).

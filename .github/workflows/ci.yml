@@ -298,7 +298,7 @@ jobs:
           echo "=== Disk usage after cleanup ==="
           df -h
 
-      - name: Install kernel/initramfs deps, arm64 BusyBox, and check-config.sh
+      - name: Install kernel/initramfs deps, arm64 BusyBox/e2fsck, and check-config.sh
         run: |
           set -euo pipefail
 
@@ -343,17 +343,19 @@ jobs:
             git config --global color.ui false
           fi
 
-          # Fetch GPG-verified arm64 static BusyBox AND its exact GPLv2 corresponding
-          # source package from Ubuntu Ports (noble) using a fully isolated APT config
-          # so host /etc/apt/apt.conf.d/* hooks and amd64-only repos are never loaded.
+          # Fetch GPG-verified arm64 static BusyBox and e2fsck AND their exact GPL
+          # corresponding source packages from Ubuntu Ports (noble) using a fully
+          # isolated APT config so host /etc/apt/apt.conf.d/* hooks and amd64-only
+          # repos are never loaded.
           BB_APT="$(mktemp -d /tmp/bb-apt-XXXXXX)"
           BB_TMP="$(mktemp -d /tmp/bb-dl-XXXXXX)"
           MK_TMP=""
           BB_SRC_STAGE="${PWD}/out/ci/busybox-source-stage-${DEVICE}"
+          E2FSCK_SRC_STAGE="${PWD}/out/ci/e2fsprogs-source-stage-${DEVICE}"
           cleanup_bb() { rm -rf "${BB_APT}" "${BB_TMP}" "${MK_TMP}"; }
           trap cleanup_bb EXIT
 
-          rm -rf "${BB_SRC_STAGE}"
+          rm -rf "${BB_SRC_STAGE}" "${E2FSCK_SRC_STAGE}"
           mkdir -p \
             "${BB_APT}/etc/apt/apt.conf.d" \
             "${BB_APT}/etc/apt/preferences.d" \
@@ -361,7 +363,10 @@ jobs:
             "${BB_APT}/state/lists/partial" \
             "${BB_APT}/cache/archives/partial" \
             "${BB_APT}/log" \
-            "${BB_SRC_STAGE}/sources"
+            "${BB_SRC_STAGE}/sources" \
+            "${BB_SRC_STAGE}/licenses" \
+            "${E2FSCK_SRC_STAGE}/sources" \
+            "${E2FSCK_SRC_STAGE}/licenses"
           : > "${BB_APT}/etc/apt/apt.conf"
           : > "${BB_APT}/status"
 
@@ -393,12 +398,23 @@ jobs:
           APT_CONFIG="${BB_APT}/apt.conf" apt-get update -qq
           (
             cd "${BB_TMP}"
-            APT_CONFIG="${BB_APT}/apt.conf" apt-get download busybox-static:arm64
+            APT_CONFIG="${BB_APT}/apt.conf" apt-get download \
+              busybox-static:arm64 \
+              "e2fsck-static:arm64=${E2FSCK_STATIC_VERSION}"
           )
 
           BB_DEB="$(find "${BB_TMP}" -maxdepth 1 -name 'busybox-static_*_arm64.deb' -print -quit)"
           test -n "${BB_DEB}"
           dpkg-deb -x "${BB_DEB}" "${BB_TMP}/extract"
+
+          E2FSCK_DEB="$(find "${BB_TMP}" -maxdepth 1 -name 'e2fsck-static_*_arm64.deb' -print -quit)"
+          test -n "${E2FSCK_DEB}"
+          E2FSCK_DEB_ACTUAL_SHA256="$(sha256sum "${E2FSCK_DEB}" | awk '{print $1}')"
+          if [[ "${E2FSCK_DEB_ACTUAL_SHA256}" != "${E2FSCK_STATIC_DEB_SHA256}" ]]; then
+            echo "ERROR: e2fsck-static .deb SHA-256 mismatch: got ${E2FSCK_DEB_ACTUAL_SHA256}, expected ${E2FSCK_STATIC_DEB_SHA256}" >&2
+            exit 1
+          fi
+          dpkg-deb -x "${E2FSCK_DEB}" "${BB_TMP}/extract-e2fsck"
 
           BB_VER="$(dpkg-deb -f "${BB_DEB}" Version)"
           BB_SRC_RAW="$(dpkg-deb -f "${BB_DEB}" Source)"
@@ -411,14 +427,79 @@ jobs:
             BB_SRC_VER="${BB_VER}"
           fi
 
+          E2FSCK_VER="$(dpkg-deb -f "${E2FSCK_DEB}" Version)"
+          E2FSCK_SRC_RAW="$(dpkg-deb -f "${E2FSCK_DEB}" Source)"
+          E2FSCK_SRC_PKG="${E2FSCK_SRC_RAW%% *}"
+          E2FSCK_SRC_PKG="${E2FSCK_SRC_PKG:-e2fsprogs}"
+          if [[ "${E2FSCK_SRC_RAW}" == *"("*")" ]]; then
+            E2FSCK_SRC_VER="${E2FSCK_SRC_RAW#*(}"
+            E2FSCK_SRC_VER="${E2FSCK_SRC_VER%)}"
+          else
+            E2FSCK_SRC_VER="${E2FSCK_VER}"
+          fi
+
           (
             cd "${BB_SRC_STAGE}/sources"
             APT_CONFIG="${BB_APT}/apt.conf" apt-get -o Acquire::Retries=3 source --download-only --only-source "${BB_SRC_PKG}=${BB_SRC_VER}"
           )
           ls -lh "${BB_SRC_STAGE}/sources"
           test -n "$(find "${BB_SRC_STAGE}/sources" -maxdepth 1 -name 'busybox_*.dsc' -print -quit)"
-          test -n "$(find "${BB_SRC_STAGE}/sources" -maxdepth 1 -name 'busybox_*.orig.tar.*' -print -quit)"
-          test -n "$(find "${BB_SRC_STAGE}/sources" -maxdepth 1 \( -name 'busybox_*.debian.tar.*' -o -name 'busybox_*.diff.gz' \) -print -quit)"
+          test -n "$(find "${BB_SRC_STAGE}/sources" -maxdepth 1 -name 'busybox_*.orig.tar.*' ! -name '*.asc' ! -name '*.sig' -print -quit)"
+          test -n "$(find "${BB_SRC_STAGE}/sources" -maxdepth 1 \( -name 'busybox_*.debian.tar.*' -o -name 'busybox_*.diff.gz' \) ! -name '*.asc' ! -name '*.sig' -print -quit)"
+
+          (
+            cd "${E2FSCK_SRC_STAGE}/sources"
+            APT_CONFIG="${BB_APT}/apt.conf" apt-get -o Acquire::Retries=3 source --download-only --only-source \
+              "${E2FSCK_SRC_PKG}=${E2FSCK_SRC_VER}" \
+              "glibc=${E2FSCK_STATIC_GLIBC_SRC_VERSION}"
+
+            # Fetch exact Launchpad primary archive util-linux source matching e2fsprogs buildinfo
+            # (libblkid-dev & uuid-dev 2.39.3-9ubuntu4 in build/28034949) with strict SHA-256 verification.
+            UL_VER="${E2FSCK_STATIC_UTIL_LINUX_SRC_VERSION}"
+            UL_UPSTREAM="${UL_VER%%-*}"
+            curl -fsSL --retry 3 -o "util-linux_${UL_VER}.dsc" \
+              "${E2FSCK_STATIC_UTIL_LINUX_BASE_URL}/util-linux_${UL_VER}.dsc"
+            curl -fsSL --retry 3 -o "util-linux_${UL_UPSTREAM}.orig.tar.xz" \
+              "${E2FSCK_STATIC_UTIL_LINUX_BASE_URL}/util-linux_${UL_UPSTREAM}.orig.tar.xz"
+            curl -fsSL --retry 3 -o "util-linux_${UL_VER}.debian.tar.xz" \
+              "${E2FSCK_STATIC_UTIL_LINUX_BASE_URL}/util-linux_${UL_VER}.debian.tar.xz"
+            printf '%s  %s\n' \
+              "${E2FSCK_STATIC_UTIL_LINUX_DSC_SHA256}" "util-linux_${UL_VER}.dsc" \
+              "${E2FSCK_STATIC_UTIL_LINUX_ORIG_SHA256}" "util-linux_${UL_UPSTREAM}.orig.tar.xz" \
+              "${E2FSCK_STATIC_UTIL_LINUX_DEBIAN_SHA256}" "util-linux_${UL_VER}.debian.tar.xz" \
+              | sha256sum -c -
+          )
+          ls -lh "${E2FSCK_SRC_STAGE}/sources"
+          for req_src in e2fsprogs util-linux glibc; do
+            test -n "$(find "${E2FSCK_SRC_STAGE}/sources" -maxdepth 1 -name "${req_src}_*.dsc" -print -quit)"
+            test -n "$(find "${E2FSCK_SRC_STAGE}/sources" -maxdepth 1 -name "${req_src}_*.orig.tar.*" ! -name '*.asc' ! -name '*.sig' -print -quit)"
+            test -n "$(find "${E2FSCK_SRC_STAGE}/sources" -maxdepth 1 \( -name "${req_src}_*.debian.tar.*" -o -name "${req_src}_*.diff.gz" \) ! -name '*.asc' ! -name '*.sig' -print -quit)"
+          done
+
+          # Verify e2fsck.static's upstream static-link inventory matches our bundled source offer
+          # (e2fsprogs internal libs + util-linux libblkid/libuuid + glibc libc; no unexpected libs).
+          E2FSCK_ORIG_TAR="$(find "${E2FSCK_SRC_STAGE}/sources" -maxdepth 1 -name 'e2fsprogs_*.orig.tar.*' ! -name '*.asc' ! -name '*.sig' -print -quit)"
+          test -n "${E2FSCK_ORIG_TAR}"
+          E2FSCK_MAKEFILE_IN="$(tar -xOf "${E2FSCK_ORIG_TAR}" --wildcards '*/e2fsck/Makefile.in')"
+          grep -q 'STATIC_LIBEXT2FS' <<<"${E2FSCK_MAKEFILE_IN}"
+          grep -q 'STATIC_LIBBLKID' <<<"${E2FSCK_MAKEFILE_IN}"
+          grep -q 'STATIC_LIBUUID' <<<"${E2FSCK_MAKEFILE_IN}"
+
+          # Preserve Ubuntu copyright files and referenced license texts for boot bundle distribution.
+          test -f "${BB_TMP}/extract/usr/share/doc/busybox-static/copyright"
+          cp -a "${BB_TMP}/extract/usr/share/doc/busybox-static/copyright" "${BB_SRC_STAGE}/licenses/busybox-static.copyright"
+          test -f "${BB_TMP}/extract-e2fsck/usr/share/doc/e2fsck-static/copyright"
+          cp -a "${BB_TMP}/extract-e2fsck/usr/share/doc/e2fsck-static/copyright" "${E2FSCK_SRC_STAGE}/licenses/e2fsck-static.copyright"
+          UL_DEB_TAR="$(find "${E2FSCK_SRC_STAGE}/sources" -maxdepth 1 -name 'util-linux_*.debian.tar.*' ! -name '*.asc' ! -name '*.sig' -print -quit)"
+          test -n "${UL_DEB_TAR}"
+          tar -xOf "${UL_DEB_TAR}" debian/copyright > "${E2FSCK_SRC_STAGE}/licenses/util-linux.copyright"
+          GLIBC_DEB_TAR="$(find "${E2FSCK_SRC_STAGE}/sources" -maxdepth 1 -name 'glibc_*.debian.tar.*' ! -name '*.asc' ! -name '*.sig' -print -quit)"
+          test -n "${GLIBC_DEB_TAR}"
+          tar -xOf "${GLIBC_DEB_TAR}" debian/copyright > "${E2FSCK_SRC_STAGE}/licenses/glibc.copyright"
+          for common_lic in GPL-2 LGPL-2 LGPL-2.1; do
+            test -f "/usr/share/common-licenses/${common_lic}"
+            cp -a "/usr/share/common-licenses/${common_lic}" "${E2FSCK_SRC_STAGE}/licenses/${common_lic}"
+          done
 
           sudo mkdir -p /opt/headless-phone/arm64
           if [[ -x "${BB_TMP}/extract/usr/bin/busybox" ]]; then
@@ -430,6 +511,19 @@ jobs:
           echo "${BB_FILE_INFO}"
           grep -q "ARM aarch64" <<<"${BB_FILE_INFO}"
 
+          if [[ -x "${BB_TMP}/extract-e2fsck/usr/sbin/e2fsck.static" ]]; then
+            sudo install -m 0755 "${BB_TMP}/extract-e2fsck/usr/sbin/e2fsck.static" /opt/headless-phone/arm64/e2fsck
+          elif [[ -x "${BB_TMP}/extract-e2fsck/sbin/e2fsck.static" ]]; then
+            sudo install -m 0755 "${BB_TMP}/extract-e2fsck/sbin/e2fsck.static" /opt/headless-phone/arm64/e2fsck
+          else
+            echo "ERROR: e2fsck.static not found in ${E2FSCK_DEB}" >&2
+            exit 1
+          fi
+          E2FSCK_FILE_INFO="$(file /opt/headless-phone/arm64/e2fsck)"
+          echo "${E2FSCK_FILE_INFO}"
+          grep -q "ARM aarch64" <<<"${E2FSCK_FILE_INFO}"
+          grep -q "statically linked" <<<"${E2FSCK_FILE_INFO}"
+
           {
             printf 'BUSYBOX_BINARY_PACKAGE=%q\n' "busybox-static:arm64"
             printf 'BUSYBOX_BINARY_VERSION=%q\n' "${BB_VER}"
@@ -439,6 +533,18 @@ jobs:
             printf 'BUSYBOX_DEB_SHA256=%q\n' "$(sha256sum "${BB_DEB}" | awk '{print $1}')"
             printf 'BUSYBOX_BIN_SHA256=%q\n' "$(sha256sum /opt/headless-phone/arm64/busybox | awk '{print $1}')"
           } > "${BB_SRC_STAGE}/busybox-meta.env"
+
+          {
+            printf 'E2FSCK_BINARY_PACKAGE=%q\n' "e2fsck-static:arm64"
+            printf 'E2FSCK_BINARY_VERSION=%q\n' "${E2FSCK_VER}"
+            printf 'E2FSCK_SOURCE_PACKAGE=%q\n' "${E2FSCK_SRC_PKG}"
+            printf 'E2FSCK_SOURCE_VERSION=%q\n' "${E2FSCK_SRC_VER}"
+            printf 'E2FSCK_UTIL_LINUX_SOURCE_VERSION=%q\n' "${E2FSCK_STATIC_UTIL_LINUX_SRC_VERSION}"
+            printf 'E2FSCK_GLIBC_SOURCE_VERSION=%q\n' "${E2FSCK_STATIC_GLIBC_SRC_VERSION}"
+            printf 'E2FSCK_DEB_FILENAME=%q\n' "$(basename "${E2FSCK_DEB}")"
+            printf 'E2FSCK_DEB_SHA256=%q\n' "${E2FSCK_DEB_ACTUAL_SHA256}"
+            printf 'E2FSCK_BIN_SHA256=%q\n' "$(sha256sum /opt/headless-phone/arm64/e2fsck | awk '{print $1}')"
+          } > "${E2FSCK_SRC_STAGE}/e2fsprogs-meta.env"
 
           # Pin Docker's official kernel config checker (moby/moby).
           sudo curl -fsSL --retry 3 \
@@ -609,6 +715,7 @@ jobs:
           mkdir -p "${LOG_DIR}"
           OUT_DIR="${DEV_OUT}" \
           SHELL_MODE="${SHELL_MODE}" \
+          REQUIRE_E2FSCK="1" \
             bash initramfs/build.sh "${DEVICE}" 2>&1 | tee "${LOG_DIR}/initramfs-build.log"
 
       - name: Audit Kconfig fragments against resolved .config
@@ -704,6 +811,7 @@ jobs:
           LOG_DIR="${PWD}/out/ci/logs-${DEVICE}"
           ARTIFACT_DIR="${PWD}/out/ci/boot-bundle-${DEVICE}"
           BB_SRC_STAGE="${PWD}/out/ci/busybox-source-stage-${DEVICE}"
+          E2FSCK_SRC_STAGE="${PWD}/out/ci/e2fsprogs-source-stage-${DEVICE}"
           KERNEL_SRC_STAGE="${PWD}/out/ci/kernel-source-stage-${DEVICE}"
           BUNDLE_STAGE="/tmp/headless-bundle-${DEVICE}"
 
@@ -712,7 +820,7 @@ jobs:
 
           rm -rf "${BUNDLE_STAGE}" "${ARTIFACT_DIR}"
           mkdir -p "${BUNDLE_STAGE}/sources/patches" "${ARTIFACT_DIR}" "${LOG_DIR}"
-          trap 'rm -rf "${BUNDLE_STAGE}" "${BB_SRC_STAGE}" "${KERNEL_SRC_STAGE}"' EXIT
+          trap 'rm -rf "${BUNDLE_STAGE}" "${BB_SRC_STAGE}" "${E2FSCK_SRC_STAGE}" "${KERNEL_SRC_STAGE}"' EXIT
 
           # shellcheck source=/dev/null
           source "kernel/VERSIONS.env"
@@ -722,6 +830,8 @@ jobs:
           source "${DEV_OUT}/kernel/build-info.txt"
           # shellcheck source=/dev/null
           source "${BB_SRC_STAGE}/busybox-meta.env"
+          # shellcheck source=/dev/null
+          source "${E2FSCK_SRC_STAGE}/e2fsprogs-meta.env"
 
           LTO_MODE="${LTO_MODE:-auto}"
           KERNEL_COMMON_SHA_DISPLAY="${KERNEL_COMMON_SHA:-unknown}"
@@ -831,6 +941,25 @@ jobs:
             find . -maxdepth 1 -type f -printf '%P\0' | LC_ALL=C sort -z | xargs -0 sha256sum
           )"
 
+          # Archive exact e2fsprogs (+ statically linked util-linux libblkid/libuuid & glibc)
+          # corresponding sources alongside the boot bundle for GPLv2/LGPLv2.1 compliance.
+          E2FSCK_SRC_ARCHIVE="e2fsprogs-source-${DEVICE}.tar.zst"
+          tar --zstd -cf "${ARTIFACT_DIR}/${E2FSCK_SRC_ARCHIVE}" -C "${E2FSCK_SRC_STAGE}/sources" .
+          E2FSCK_SRC_ARCHIVE_SHA256="$(sha256sum "${ARTIFACT_DIR}/${E2FSCK_SRC_ARCHIVE}" | awk '{print $1}')"
+          E2FSCK_SRC_FILES_SHA256="$(
+            cd "${E2FSCK_SRC_STAGE}/sources"
+            find . -maxdepth 1 -type f -printf '%P\0' | LC_ALL=C sort -z | xargs -0 sha256sum
+          )"
+
+          # Embed complete Debian/Ubuntu copyright files and referenced license texts in the boot bundle.
+          mkdir -p "${BUNDLE_STAGE}/licenses"
+          cp -a "${BB_SRC_STAGE}/licenses/." "${BUNDLE_STAGE}/licenses/"
+          cp -a "${E2FSCK_SRC_STAGE}/licenses/." "${BUNDLE_STAGE}/licenses/"
+          BUNDLE_LICENSES_SHA256="$(
+            cd "${BUNDLE_STAGE}/licenses"
+            find . -maxdepth 1 -type f -printf '%P\0' | LC_ALL=C sort -z | xargs -0 sha256sum
+          )"
+
           BUNDLE_NAME="headless-phone-boot-${DEVICE}.tar.zst"
           LICENSE_NOTICE_NAME="SOURCES-AND-LICENSES-boot-${DEVICE}.txt"
 
@@ -921,6 +1050,11 @@ jobs:
           ${KERNEL_LICENSE_BULLET}
           - The statically linked BusyBox binary embedded in the initramfs is distributed
             under the GNU General Public License, version 2 (GPL-2.0-only / GPL-2.0).
+          - The statically linked e2fsck binary embedded in the initramfs (e2fsprogs,
+            statically linked with util-linux libblkid/libuuid and glibc libc) is
+            distributed under GPL-2 / LGPL-2 / LGPL-2.1 / BSD-3-Clause / MIT (complete
+            Ubuntu copyright notices and license texts are bundled under licenses/ inside
+            ${BUNDLE_NAME}).
           - Original headless-phone build scripts, initramfs/init, host tools, and
             documentation are licensed under the GNU Affero General Public License,
             version 3 only (AGPL-3.0-only; see LICENSE in repository).
@@ -958,6 +1092,25 @@ jobs:
 
           Corresponding source files inside ${BB_SRC_ARCHIVE}:
           ${BB_SRC_FILES_SHA256}
+
+          3. e2fsprogs / e2fsck Corresponding Source (GPL-2 / LGPL-2 / LGPL-2.1)
+          ----------------------------------------------------------------------
+          Binary package   : ${E2FSCK_BINARY_PACKAGE} (pinned via kernel/VERSIONS.env)
+          Binary version   : ${E2FSCK_BINARY_VERSION}
+          Binary .deb      : ${E2FSCK_DEB_FILENAME}
+          Binary .deb SHA  : ${E2FSCK_DEB_SHA256}
+          /sbin/e2fsck SHA : ${E2FSCK_BIN_SHA256}
+          Upstream APT     : http://ports.ubuntu.com/ubuntu-ports (Suites: noble noble-updates, Components: main universe, Arch: arm64)
+          Ubuntu buildinfo : https://launchpad.net/ubuntu/+source/e2fsprogs/1.47.0-2.4~exp1ubuntu4/+build/28034949/+files/e2fsprogs_1.47.0-2.4~exp1ubuntu4_arm64.buildinfo
+          Source packages  : ${E2FSCK_SOURCE_PACKAGE} (${E2FSCK_SOURCE_VERSION}), util-linux (${E2FSCK_UTIL_LINUX_SOURCE_VERSION}; exact buildinfo static libblkid/libuuid), glibc (${E2FSCK_GLIBC_SOURCE_VERSION}; exact buildinfo static libc)
+          Source archive   : ${E2FSCK_SRC_ARCHIVE} (uploaded alongside ${BUNDLE_NAME} in CI artifacts and attached to GitHub Releases)
+          Archive SHA-256  : ${E2FSCK_SRC_ARCHIVE_SHA256}
+
+          Corresponding source files inside ${E2FSCK_SRC_ARCHIVE}:
+          ${E2FSCK_SRC_FILES_SHA256}
+
+          Bundled copyright & license texts inside ${BUNDLE_NAME} (licenses/):
+          ${BUNDLE_LICENSES_SHA256}
           EOF
 
           cp -a "${BUNDLE_STAGE}/SOURCES-AND-LICENSES.txt" "${ARTIFACT_DIR}/${LICENSE_NOTICE_NAME}"
@@ -976,6 +1129,7 @@ jobs:
               "${BUNDLE_NAME}" \
               "${KERNEL_SRC_ARCHIVE}" \
               "${BB_SRC_ARCHIVE}" \
+              "${E2FSCK_SRC_ARCHIVE}" \
               "${LICENSE_NOTICE_NAME}" \
               > SHA256SUMS.txt
           )
@@ -994,6 +1148,7 @@ jobs:
           BUNDLE_SZ="$(stat -c%s "${ARTIFACT_DIR}/${BUNDLE_NAME}")"
           KERNEL_SRC_SZ="$(stat -c%s "${ARTIFACT_DIR}/${KERNEL_SRC_ARCHIVE}")"
           BB_SRC_SZ="$(stat -c%s "${ARTIFACT_DIR}/${BB_SRC_ARCHIVE}")"
+          E2FSCK_SRC_SZ="$(stat -c%s "${ARTIFACT_DIR}/${E2FSCK_SRC_ARCHIVE}")"
 
           cat >> "${GITHUB_STEP_SUMMARY}" <<EOF
           ### Kernel & Boot Bundle (\`${DEVICE}\`)
@@ -1010,6 +1165,7 @@ jobs:
           | Bundle archive | \`${BUNDLE_NAME}\` (${BUNDLE_SZ} bytes) |
           | Kernel source archive | \`${KERNEL_SRC_ARCHIVE}\` (${KERNEL_SRC_SZ} bytes) |
           | BusyBox source archive | \`${BB_SRC_ARCHIVE}\` (\`${BUSYBOX_BINARY_VERSION}\`, ${BB_SRC_SZ} bytes) |
+          | e2fsprogs source archive | \`${E2FSCK_SRC_ARCHIVE}\` (\`${E2FSCK_BINARY_VERSION}\`, ${E2FSCK_SRC_SZ} bytes) |
           EOF
 
       - name: Upload boot bundle artifact
@@ -1878,6 +2034,7 @@ jobs:
           boot_tars=(release-artifacts/boot-bundle-*/headless-phone-boot-*.tar.zst)
           kernel_src_tars=(release-artifacts/boot-bundle-*/kernel-source-*.tar.zst)
           bb_src_tars=(release-artifacts/boot-bundle-*/busybox-source-*.tar.zst)
+          e2fsck_src_tars=(release-artifacts/boot-bundle-*/e2fsprogs-source-*.tar.zst)
           boot_license_docs=(release-artifacts/boot-bundle-*/SOURCES-AND-LICENSES*.txt)
           rootfs_imgs=(release-artifacts/rootfs-*/userdata-*.simg.zst)
           system_tars=(release-artifacts/rootfs-*/headless-phone-system-*.tar.zst)
@@ -1886,6 +2043,7 @@ jobs:
           test "${#boot_tars[@]}" -gt 0
           test "${#kernel_src_tars[@]}" -gt 0
           test "${#bb_src_tars[@]}" -gt 0
+          test "${#e2fsck_src_tars[@]}" -gt 0
           test "${#boot_license_docs[@]}" -gt 0
           test "${#rootfs_imgs[@]}" -gt 0
           test "${#system_tars[@]}" -gt 0
@@ -1896,6 +2054,7 @@ jobs:
             "${boot_tars[@]}" \
             "${kernel_src_tars[@]}" \
             "${bb_src_tars[@]}" \
+            "${e2fsck_src_tars[@]}" \
             "${boot_license_docs[@]}" \
             "${rootfs_imgs[@]}" \
             "${system_tars[@]}" \
@@ -1909,6 +2068,7 @@ jobs:
               headless-phone-system-*.tar.zst \
               kernel-source-*.tar.zst \
               busybox-source-*.tar.zst \
+              e2fsprogs-source-*.tar.zst \
               userdata-*.simg.zst \
               rootfs-debian-source-*.tar \
               SOURCES-AND-LICENSES*.txt \

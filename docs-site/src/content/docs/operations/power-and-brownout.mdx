@@ -23,7 +23,21 @@ Two **independent** shedding triggers protect the device regardless of whether a
 
 *(Weak-charger detection independently logs rate-limited journal warnings and surfaces reasons in `--status` whenever active drain occurs while `usb_online` is true with `SDP`, `<= 500 mA` ICL, or `pd_partner=no`.)*
 
-When either shedding trigger fires, the guard **stops configured active systemd units** (default: `frigate-camera.service`), records shed state with `flock`-serialized persistence in `/run/headless-phone/brownout-guard-state.json`, keeps enforcement active through recovery hysteresis (`>= RECOVER_SOC` and `>= RECOVER_VOLTAGE_MV` while charging/stable for `RECOVER_SECONDS`), and resumes shed units automatically (or manually via `--resume`).
+When either shedding trigger fires, the guard **stops configured active systemd units** (default: `frigate-camera.service` and legacy `headless-frigate-camera.service`), records shed state with `flock`-serialized persistence in `/run/headless-phone/brownout-guard-state.json`, keeps enforcement active through recovery hysteresis (`>= RECOVER_SOC` and `>= RECOVER_VOLTAGE_MV` while charging/stable for `RECOVER_SECONDS`), and resumes shed units automatically (or manually via `--resume`).
+
+### Graceful Critical Low-Battery Poweroff
+
+If the battery continues draining after load shedding (for example, unplugged operation or a load not listed in `SHED_UNITS` draining faster than a weak charger), `brownout-guard` prevents an abrupt 0% PMIC UVLO power cut — which can corrupt uncommitted ext4/UFS writes — by queuing `systemctl poweroff --no-block` cleanly when `POWEROFF_ENABLED=1` (enabled by default):
+
+- **Sustained critical SOC drain:** Active discharge (`is_draining == true`) with capacity **`<= POWEROFF_SOC`** (default `5%`) sustained for `POWEROFF_SUSTAINED_SECONDS` (default `60 s`).
+- **Sustained critical voltage drain:** Active discharge (`is_draining == true`) with battery voltage **`<= POWEROFF_VOLTAGE_MV`** (default `3250 mV`) sustained for `POWEROFF_VOLTAGE_SUSTAINED_SECONDS` (default `30 s`).
+
+Both poweroff triggers require **active discharge** (`status=Discharging` or net negative `current_now <= -DISCHARGE_CURRENT_UA`), so:
+- A nearly flat phone on an adequate charger (`status=Charging` or stable `Not charging` with `current_now > -DISCHARGE_CURRENT_UA`) **never** enters a boot-shutdown loop while charging back up. Conversely, a weak charger that cannot keep up with system draw (`status=Charging` or `Not charging` with `current_now <= -DISCHARGE_CURRENT_UA`) is still draining and can still trigger shutdown once the sustained countdown expires.
+- Load shedding gets priority: momentary heavy-load voltage dips shed units first (`15 s`), and if active `SHED_UNITS` are stopped on the same poll a poweroff deadline expires, poweroff defers by one poll (`POLL_INTERVAL_SECONDS`) so load relief can stop net drain before shutting down.
+- Plugging in a charger that stops net drain cancels any active poweroff countdown on the next qualifying poll and logs the cancellation. Missing/unusable battery telemetry or telemetry gaps beyond `max(2 * POLL_INTERVAL_SECONDS, 30 s)` also clear active poweroff countdowns so unmeasured intervals never count toward sustained discharge.
+- **OTA write/rollback coordination:** If [`os-upgrade`](/operations/ota-updates/) actively holds `/var/lib/headless-phone/critical-write.lock` during a raw boot-partition flash or auto-restore rollback, `brownout-guard` defers `systemctl poweroff --no-block` for up to `90 s` so the write or rollback can finish cleanly before shutdown. Conversely, once `brownout-guard` queues emergency poweroff, it holds `critical-write.lock` and writes the tmpfs sentinel `/run/headless-phone/poweroff-pending` so `os-upgrade` refuses to start new boot-partition writes while shutdown is in progress.
+- Once `systemctl poweroff --no-block` accepts a request, duplicate requests are suppressed for `120 s` (failed requests retry on the next poll). Set `POWEROFF_ENABLED=0` in `/etc/headless-phone/brownout-guard.conf` to disable automatic poweroff while keeping load shedding active.
 
 ### Day-to-Day Commands
 
@@ -81,6 +95,13 @@ WARN_WEAK_CHARGER=1
 
 # Net discharge current threshold (uA) treated as active battery drain
 DISCHARGE_CURRENT_UA=50000
+
+# Graceful critical low-battery poweroff before 0% PMIC UVLO hard cut
+POWEROFF_ENABLED=1
+POWEROFF_SOC=5
+POWEROFF_VOLTAGE_MV=3250
+POWEROFF_SUSTAINED_SECONDS=60
+POWEROFF_VOLTAGE_SUSTAINED_SECONDS=30
 ```
 
 #### Full Configuration Reference
@@ -95,10 +116,15 @@ DISCHARGE_CURRENT_UA=50000
 | `VOLTAGE_SUSTAINED_SECONDS` | `--voltage-sustained-seconds` | `15` | Seconds critical voltage sag must persist before shedding. |
 | `RECOVER_SECONDS` | `--recover-seconds` | `30` | Sustained healthy-power duration before resuming shed units. |
 | `POLL_INTERVAL_SECONDS` | `--poll-interval-seconds` | `15` | Daemon poll interval in seconds. |
-| `SHED_UNITS` | `--shed-units` | `frigate-camera.service` | Space/comma-separated allowlisted unit names (`.service`, `.timer`, `.socket`, `.target`, `.mount`, etc.). Disabled or masked units are skipped on resume. |
+| `SHED_UNITS` | `--shed-units` | `frigate-camera.service headless-frigate-camera.service` | Space/comma-separated allowlisted unit names (`.service`, `.timer`, `.socket`, `.target`, `.mount`, etc.). Disabled or masked units are skipped on resume. |
 | `RESUME_ON_RECOVER` | `--resume-on-recover` | `1` | `1` auto-resumes previously active shed units on recovery; `0` leaves them stopped until manual `--resume`. |
 | `WARN_WEAK_CHARGER` | `--warn-weak-charger` | `1` | `1` logs a rate-limited journal warning (~every 15 min) when draining on a weak charger. |
 | `DISCHARGE_CURRENT_UA` | `--discharge-current-ua` | `50000` | Net discharge current threshold (`50 mA`) used to confirm active battery drain. |
+| `POWEROFF_ENABLED` | `--poweroff-enabled` | `1` | `1` queues graceful `systemctl poweroff --no-block` on sustained critical low-battery drain; `0` disables automatic poweroff. |
+| `POWEROFF_SOC` | `--poweroff-soc` | `5` (or `<= SHED_SOC` if omitted) | `1..50` (%, `<= SHED_SOC` when explicitly set and enabled). Critical draining SOC threshold before graceful poweroff. |
+| `POWEROFF_VOLTAGE_MV` | `--poweroff-voltage-mv` | `3250` (or `min(3250, CRITICAL_VOLTAGE_MV)` if omitted) | `2800..3800` (mV, `<= CRITICAL_VOLTAGE_MV` when explicitly set and enabled). Omitted values derive cleanly from `CRITICAL_VOLTAGE_MV` across OTA upgrades. |
+| `POWEROFF_SUSTAINED_SECONDS` | `--poweroff-sustained-seconds` | `60` | `0..86400`. Seconds active drain `<= POWEROFF_SOC` must persist before graceful poweroff. |
+| `POWEROFF_VOLTAGE_SUSTAINED_SECONDS` | `--poweroff-voltage-sustained-seconds` | `30` | `0..86400`. Seconds active drain `<= POWEROFF_VOLTAGE_MV` must persist before graceful poweroff. |
 
 Additional CLI options: `--config <PATH>`, `--sysfs-root <PATH>` (or `HEADLESS_SYSFS_ROOT`), `--state-file <PATH>`, `--once`, `--dry-run`, `--status`, `--json`, `--resume`.
 

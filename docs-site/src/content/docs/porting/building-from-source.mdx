@@ -13,7 +13,7 @@ Every official release artifact is built reproducibly from source using three sc
 - For cross-building arm64 on x86_64: `gcc-aarch64-linux-gnu`, `qemu-user-static` (`binfmt_misc` registered for `aarch64`)
 - Packages: `git`, `python3`, `python3-yaml`, `zstd`, `lz4`, `cpio`, `mmdebstrap`, `e2fsprogs`, `android-sdk-libsparse-utils`, `libssl-dev`, `curl` (plus `repo` for `grapheneos-6.18` / Pixel 10 `rango` builds)
 - Additional packages for `KERNEL_BACKEND="mainline"` (e.g. `flame`, `pdx223`): `bc`, `bison`, `flex`, and `device-tree-compiler` (`dtc`, `fdtget`, `fdtoverlay`) for compiling `DTBO_DTS_FILES`, validating `REQUIRED_DTB_SYMBOLS`, and verifying DTBO merges at build time
-- **Static arm64 BusyBox** at `/opt/headless-phone/arm64/busybox` (or set `BUSYBOX_ARM64=/path/to/busybox`): on an arm64 host, install `busybox-static`; on x86_64, download `busybox-static:arm64` from Ubuntu Ports / Debian arm64 and extract `/usr/bin/busybox` (see the exact GPG-verified download step in [`.github/workflows/ci.yml`](https://github.com/dbech/headless-phone/blob/master/.github/workflows/ci.yml)).
+- **Static arm64 BusyBox & `e2fsck`** at `/opt/headless-phone/arm64/busybox` and `/opt/headless-phone/arm64/e2fsck` (or set `BUSYBOX_ARM64` / `E2FSCK_ARM64`): on an arm64 host, install `busybox-static` and `e2fsck-static`; on x86_64, download `busybox-static:arm64` and `e2fsck-static:arm64` from Ubuntu Ports / Debian arm64 and extract `/usr/bin/busybox` and `/usr/sbin/e2fsck.static` (see the exact GPG-verified download step in [`.github/workflows/ci.yml`](https://github.com/dbech/headless-phone/blob/master/.github/workflows/ci.yml)).
 - **`mkbootimg` and `unpack_bootimg`:** Automatically staged into `out/<device>/kernel/mkbootimg/` by `kernel/build.sh` on `grapheneos-6.1` (`raven`/`oriole`) builds. On `grapheneos-6.18` (`rango`), `mainline` (`flame`, `pdx223`), or standalone `initramfs/build.sh` runs, **do not rely on Ubuntu 24.04's apt `mkbootimg` package** (it omits the `gki` helper module and crashes with `ModuleNotFoundError: No module named 'gki'`); instead clone AOSP `platform/system/tools/mkbootimg` at the pinned revision in [`.github/workflows/ci.yml`](https://github.com/dbech/headless-phone/blob/master/.github/workflows/ci.yml) and pass `MKBOOTIMG=/path/to/mkbootimg.py` and `UNPACK_BOOTIMG=/path/to/unpack_bootimg.py`. *(No AOSP `avbtool` is needed: `tools/avb_footer.py` is pure Python with zero external dependencies.)*
 - Rootless builds supported via `mmdebstrap --mode=unshare` (requires unprivileged user namespaces + `/etc/subuid`), or `BOOTSTRAP_MODE=root` under `sudo`
 
@@ -117,6 +117,8 @@ Every official release artifact is built reproducibly from source using three sc
 |---|---|---|
 | `SHELL_MODE` | `0` | Set `1` to append `headless.shell=1` so Stage 1 drops straight into the USB CDC ACM BusyBox recovery shell without mounting `userdata`. |
 | `BUSYBOX_ARM64` | `/opt/headless-phone/arm64/busybox` | Path to static arm64 BusyBox binary. |
+| `E2FSCK_ARM64` | `/opt/headless-phone/arm64/e2fsck` | Path to a statically linked AArch64 ELF `e2fsck` binary (`e2fsck-static:arm64`, pinned in `kernel/VERSIONS.env`) for boot-time ext4 check/repair in Stage 1 initramfs. Set `E2FSCK_ARM64=""` (with `REQUIRE_E2FSCK=0`) to omit it locally. |
+| `REQUIRE_E2FSCK` | `0` (`1` in CI) | Set `1` to fail closed if `E2FSCK_ARM64` is missing or not executable. |
 | `OS_VERSION` / `OS_PATCH_LEVEL` | `17.0.0` / `2026-11` | Android boot header OS version & security patch metadata. |
 | `MKBOOTIMG` / `UNPACK_BOOTIMG` | Auto-discovered | Override Android `mkbootimg` tool paths. |
 | `AVB_HASH_FOOTER` | `0` *(or from `device.env`)* | Set `1` to append AVB v1.0 SHA-256 hash footers (via `tools/avb_footer.py add-hash-footer`) padded to `<PART>_PARTITION_SIZE` on `boot`, `init_boot`, `vendor_boot`, `vendor_kernel_boot`, and `dtbo`. |
@@ -152,4 +154,4 @@ python3 -m unittest discover -s tests -p "test_*.py" -v
 
 - **Original repository files:** `AGPL-3.0-only`
 - **Kernel patches (`kernel/patches/`):** `GPL-2.0-only`
-- **Published releases:** Every CI run and GitHub Release uploads matching source archives alongside binary assets (`kernel-source-<device>.tar.zst`, `busybox-source-<device>.tar.zst`, `rootfs-debian-source-<device>.tar`, `SOURCES-AND-LICENSES-*.txt`) and never redistributes proprietary Android `/vendor` or `super` binaries.
+- **Published releases:** Every CI run and GitHub Release uploads matching source archives alongside binary assets (`kernel-source-<device>.tar.zst`, `busybox-source-<device>.tar.zst`, `e2fsprogs-source-<device>.tar.zst`, `rootfs-debian-source-<device>.tar`, `SOURCES-AND-LICENSES-*.txt`) and never redistributes proprietary Android `/vendor` or `super` binaries.

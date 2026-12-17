@@ -328,6 +328,7 @@ class UpdateContext:
     zstd_cmd: list[str] | None = None
     part_map: dict[str, pathlib.Path] | None = None
     bootctrl_device_path: pathlib.Path | None = None
+    poweroff_sentinel_path: pathlib.Path | None = None
     run_cmd: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run
 
 
@@ -662,6 +663,80 @@ def update_lock(ctx: UpdateContext, *, dry_run: bool) -> Iterator[None]:
             except OSError:
                 pass
         os.close(fd)
+
+
+def _resolve_poweroff_sentinel_path(ctx: UpdateContext) -> pathlib.Path:
+    explicit = getattr(ctx, "poweroff_sentinel_path", None)
+    if explicit is not None:
+        return explicit
+    root_dir = getattr(ctx, "root_dir", pathlib.Path("/"))
+    return pathlib.Path(root_dir) / "run" / "headless-phone" / "poweroff-pending"
+
+
+@contextlib.contextmanager
+def _critical_write_lock(ctx: UpdateContext, *, dry_run: bool = False) -> Iterator[None]:
+    """Hold a dedicated POSIX advisory lock during raw boot-partition writes and rollback.
+
+    Coordinates mutually exclusively with brownout-guard on `<state_dir>/critical-write.lock`
+    and `<root_dir>/run/headless-phone/poweroff-pending`:
+      - If os-upgrade acquires LOCK_EX first (and no poweroff sentinel exists), brownout-guard
+        defers emergency poweroff until active flashing or auto-restore finishes and releases
+        the lock.
+      - If brownout-guard holds LOCK_EX OR has published the tmpfs poweroff-pending sentinel
+        (covering both the 90s deferral cap and the post-exit shutdown window), os-upgrade fails
+        closed with UpdateError BEFORE writing staging metadata or touching any boot partition.
+    """
+    if dry_run:
+        yield
+        return
+    sentinel_path = _resolve_poweroff_sentinel_path(ctx)
+    lock_path = ctx.state_dir / "critical-write.lock"
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_BINARY", 0)
+    fd: int | None = None
+    try:
+        if sentinel_path.exists():
+            raise UpdateError(
+                f"refusing to start critical boot write: emergency low-battery poweroff "
+                f"is pending ({sentinel_path})"
+            )
+        ctx.state_dir.mkdir(parents=True, exist_ok=True)
+        fd = os.open(str(lock_path), flags, 0o644)
+        if fcntl is not None:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise UpdateError(
+                    f"refusing to start critical boot write: {lock_path} is held "
+                    f"(another update or emergency low-battery poweroff is in progress)"
+                ) from exc
+        # Re-check sentinel AFTER acquiring LOCK_EX to close the acquisition window.
+        if sentinel_path.exists():
+            raise UpdateError(
+                f"refusing to start critical boot write: emergency low-battery poweroff "
+                f"is pending ({sentinel_path})"
+            )
+    except UpdateError:
+        if fd is not None:
+            if fcntl is not None:
+                with contextlib.suppress(OSError):
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+            with contextlib.suppress(OSError):
+                os.close(fd)
+        raise
+    except OSError as exc:
+        if fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+        raise UpdateError(f"refusing to start critical boot write: unable to acquire {lock_path}: {exc}") from exc
+    try:
+        yield
+    finally:
+        if fd is not None:
+            if fcntl is not None:
+                with contextlib.suppress(OSError):
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+            with contextlib.suppress(OSError):
+                os.close(fd)
 
 
 class _TerminationSignal(BaseException):
@@ -5160,8 +5235,9 @@ def _apply_boot_same_slot(
         except (OSError, UpdateError) as exc:
             raise UpdateError(f"failed to back up pre-existing {target_mod_dir} before flashing: {exc}") from exc
 
-    # Re-check battery/voltage gate BEFORE publishing status='staging' or touching any partition,
-    # so a 'staging' backup on disk strictly implies flashing was permitted to begin.
+    # Re-check battery/voltage gate AND acquire critical-write lock BEFORE publishing
+    # status='staging' or touching any partition, so a rejected update never leaves a
+    # higher-sequence staging backup that could mask the real previous committed rollback.
     _enforce_battery_gate(
         ctx,
         min_battery=min_battery,
@@ -5170,139 +5246,140 @@ def _apply_boot_same_slot(
         stage="pre-flash",
     )
 
-    backup_meta = {
-        "schema_version": 1,
-        "backup_id": backup_id,
-        "backup_seq": _next_backup_seq(ctx),
-        "created_at": _utc_now_iso(),
-        "device": boot_plan["device"],
-        "slot_policy": "same-slot",
-        "status": "staging",
-        "slot": slot_label,
-        "target_slot": slot_label,
-        "previous_active_slot": slot_label,
-        "running_kver": running_kver,
-        "new_kver": new_kver,
-        "release": release_label,
-        "partitions": backed_parts,
-        "modules_backup_dir": modules_backup_dir_name,
-        "preexisting_modules_backup_dir": preexisting_new_mod_backup_name,
-    }
-    _write_backup_meta(backup_dir, backup_meta)
-
-    # 2. Flash partitions with verified read-back AND install modules inside one recovery transaction;
-    #    auto-restore ALL touched partitions + backed-up modules on ANY error or interrupt (BaseException).
     flashed_records: list[tuple[dict[str, Any], dict[str, Any]]] = []
     modules_touched = False
-    try:
-        with _raise_on_sigterm():
-            for t, bmeta in zip(part_targets, backed_parts):
-                flashed_records.append((t, bmeta))
-                _log(f"flashing {t['partname']} ({t['size']} bytes)...")
-                write_partition_verified(
-                    t["dev_path"],
-                    t["image_path"],
-                    t["sha256"],
-                    require_blkdev=ctx.require_blkdev,
-                    scrub_tail=True,
-                    write_hook=write_hook,
-                    post_write_hook=post_write_hook,
-                )
+    with _critical_write_lock(ctx, dry_run=False):
+        backup_meta = {
+            "schema_version": 1,
+            "backup_id": backup_id,
+            "backup_seq": _next_backup_seq(ctx),
+            "created_at": _utc_now_iso(),
+            "device": boot_plan["device"],
+            "slot_policy": "same-slot",
+            "status": "staging",
+            "slot": slot_label,
+            "target_slot": slot_label,
+            "previous_active_slot": slot_label,
+            "running_kver": running_kver,
+            "new_kver": new_kver,
+            "release": release_label,
+            "partitions": backed_parts,
+            "modules_backup_dir": modules_backup_dir_name,
+            "preexisting_modules_backup_dir": preexisting_new_mod_backup_name,
+        }
+        _write_backup_meta(backup_dir, backup_meta)
 
-            # 3. Install or atomically swap /lib/modules/<new_kver>.
-            _log(f"installing kernel modules -> {ctx.modules_dir / new_kver}")
-            modules_touched = True
-            _swap_modules_dir(boot_plan["staged_modules_kver_dir"], ctx.modules_dir, new_kver)
-    except BaseException as exc:
-        _err(
-            f"same-slot update failed/interrupted ({type(exc).__name__}: {exc}); "
-            f"auto-restoring slot '{slot_label}' from backup {backup_id}!"
-        )
-        restore_errors: list[str] = []
-        with _defer_termination_signals():
-            for t, bmeta in flashed_records:
-                bpath = backup_dir / bmeta["file"]
-                try:
+        # 2. Flash partitions with verified read-back AND install modules inside one recovery transaction;
+        #    auto-restore ALL touched partitions + backed-up modules on ANY error or interrupt (BaseException).
+        try:
+            with _raise_on_sigterm():
+                for t, bmeta in zip(part_targets, backed_parts):
+                    flashed_records.append((t, bmeta))
+                    _log(f"flashing {t['partname']} ({t['size']} bytes)...")
                     write_partition_verified(
                         t["dev_path"],
-                        bpath,
-                        bmeta["sha256"],
+                        t["image_path"],
+                        t["sha256"],
                         require_blkdev=ctx.require_blkdev,
-                        scrub_tail=False,
+                        scrub_tail=True,
+                        write_hook=write_hook,
+                        post_write_hook=post_write_hook,
                     )
-                    _log(f"auto-restored {t['partname']} from {backup_id} (verified)")
-                except Exception as rexc:
-                    restore_errors.append(f"{t['partname']}: {rexc}")
-            if modules_touched:
-                if modules_backup_dir_name is not None:
-                    mod_backup_src = backup_dir / modules_backup_dir_name
-                    cur_mod_dst = ctx.modules_dir / running_kver
+
+                # 3. Install or atomically swap /lib/modules/<new_kver>.
+                _log(f"installing kernel modules -> {ctx.modules_dir / new_kver}")
+                modules_touched = True
+                _swap_modules_dir(boot_plan["staged_modules_kver_dir"], ctx.modules_dir, new_kver)
+        except BaseException as exc:
+            _err(
+                f"same-slot update failed/interrupted ({type(exc).__name__}: {exc}); "
+                f"auto-restoring slot '{slot_label}' from backup {backup_id}!"
+            )
+            restore_errors: list[str] = []
+            with _defer_termination_signals():
+                for t, bmeta in flashed_records:
+                    bpath = backup_dir / bmeta["file"]
                     try:
-                        if not _dirs_identical(cur_mod_dst, mod_backup_src):
-                            _replace_dir_atomic(mod_backup_src, ctx.modules_dir, running_kver)
-                        _log(f"auto-restored /lib/modules/{running_kver} from {backup_id}")
-                    except Exception as mrexc:
-                        restore_errors.append(f"/lib/modules/{running_kver}: {mrexc}")
-                elif new_kver != running_kver:
-                    new_mod_dst = ctx.modules_dir / new_kver
-                    if new_kver_existed_before:
-                        if preexisting_new_mod_backup_name is not None:
-                            pre_backup_src = backup_dir / preexisting_new_mod_backup_name
-                            try:
-                                if not _dirs_identical(new_mod_dst, pre_backup_src):
-                                    _replace_dir_atomic(pre_backup_src, ctx.modules_dir, new_kver)
-                                    _log(f"auto-restored pre-existing /lib/modules/{new_kver} from {backup_id}")
-                                else:
-                                    _log(f"preserved untouched pre-existing /lib/modules/{new_kver}")
-                            except Exception as mrexc:
-                                restore_errors.append(f"/lib/modules/{new_kver}: {mrexc}")
-                    else:
+                        write_partition_verified(
+                            t["dev_path"],
+                            bpath,
+                            bmeta["sha256"],
+                            require_blkdev=ctx.require_blkdev,
+                            scrub_tail=False,
+                        )
+                        _log(f"auto-restored {t['partname']} from {backup_id} (verified)")
+                    except Exception as rexc:
+                        restore_errors.append(f"{t['partname']}: {rexc}")
+                if modules_touched:
+                    if modules_backup_dir_name is not None:
+                        mod_backup_src = backup_dir / modules_backup_dir_name
+                        cur_mod_dst = ctx.modules_dir / running_kver
+                        try:
+                            if not _dirs_identical(cur_mod_dst, mod_backup_src):
+                                _replace_dir_atomic(mod_backup_src, ctx.modules_dir, running_kver)
+                            _log(f"auto-restored /lib/modules/{running_kver} from {backup_id}")
+                        except Exception as mrexc:
+                            restore_errors.append(f"/lib/modules/{running_kver}: {mrexc}")
+                    elif new_kver != running_kver:
+                        new_mod_dst = ctx.modules_dir / new_kver
+                        if new_kver_existed_before:
+                            if preexisting_new_mod_backup_name is not None:
+                                pre_backup_src = backup_dir / preexisting_new_mod_backup_name
+                                try:
+                                    if not _dirs_identical(new_mod_dst, pre_backup_src):
+                                        _replace_dir_atomic(pre_backup_src, ctx.modules_dir, new_kver)
+                                        _log(f"auto-restored pre-existing /lib/modules/{new_kver} from {backup_id}")
+                                    else:
+                                        _log(f"preserved untouched pre-existing /lib/modules/{new_kver}")
+                                except Exception as mrexc:
+                                    restore_errors.append(f"/lib/modules/{new_kver}: {mrexc}")
+                        else:
+                            if new_mod_dst.exists() and not new_mod_dst.is_symlink():
+                                try:
+                                    shutil.rmtree(new_mod_dst)
+                                    _fsync_dir(ctx.modules_dir, strict=True)
+                                except (OSError, UpdateError) as mrexc:
+                                    restore_errors.append(f"/lib/modules/{new_kver}: {mrexc}")
+                    elif not new_kver_existed_before:
+                        new_mod_dst = ctx.modules_dir / new_kver
                         if new_mod_dst.exists() and not new_mod_dst.is_symlink():
                             try:
                                 shutil.rmtree(new_mod_dst)
                                 _fsync_dir(ctx.modules_dir, strict=True)
                             except (OSError, UpdateError) as mrexc:
                                 restore_errors.append(f"/lib/modules/{new_kver}: {mrexc}")
-                elif not new_kver_existed_before:
-                    new_mod_dst = ctx.modules_dir / new_kver
-                    if new_mod_dst.exists() and not new_mod_dst.is_symlink():
-                        try:
-                            shutil.rmtree(new_mod_dst)
-                            _fsync_dir(ctx.modules_dir, strict=True)
-                        except (OSError, UpdateError) as mrexc:
-                            restore_errors.append(f"/lib/modules/{new_kver}: {mrexc}")
-            if not restore_errors:
-                aborted_meta = dict(backup_meta)
-                aborted_meta["status"] = "aborted"
-                aborted_meta["aborted_at"] = _utc_now_iso()
-                with contextlib.suppress(OSError, UpdateError):
-                    _write_backup_meta(backup_dir, aborted_meta)
-        if not isinstance(exc, Exception):
+                if not restore_errors:
+                    aborted_meta = dict(backup_meta)
+                    aborted_meta["status"] = "aborted"
+                    aborted_meta["aborted_at"] = _utc_now_iso()
+                    with contextlib.suppress(OSError, UpdateError):
+                        _write_backup_meta(backup_dir, aborted_meta)
+            if not isinstance(exc, Exception):
+                if restore_errors:
+                    _err(
+                        f"same-slot auto-restore after {type(exc).__name__} encountered errors: "
+                        f"{'; '.join(restore_errors)}"
+                    )
+                else:
+                    _log(f"slot '{slot_label}' was auto-restored and verified from backup {backup_id}")
+                raise
             if restore_errors:
-                _err(
-                    f"same-slot auto-restore after {type(exc).__name__} encountered errors: "
-                    f"{'; '.join(restore_errors)}"
-                )
-            else:
-                _log(f"slot '{slot_label}' was auto-restored and verified from backup {backup_id}")
-            raise
-        if restore_errors:
+                raise UpdateError(
+                    f"same-slot flash failed ({exc}) AND auto-restore encountered errors: {'; '.join(restore_errors)}"
+                ) from exc
             raise UpdateError(
-                f"same-slot flash failed ({exc}) AND auto-restore encountered errors: {'; '.join(restore_errors)}"
+                f"same-slot flash failed ({exc}); slot '{slot_label}' was auto-restored and verified from backup {backup_id}"
             ) from exc
-        raise UpdateError(
-            f"same-slot flash failed ({exc}); slot '{slot_label}' was auto-restored and verified from backup {backup_id}"
-        ) from exc
 
-    backup_meta["status"] = "committed"
-    backup_meta["committed_at"] = _utc_now_iso()
-    try:
-        _write_backup_meta(backup_dir, backup_meta)
-    except (OSError, UpdateError) as exc:
-        raise UpdateError(
-            f"same-slot boot flash committed to slot '{slot_label}', "
-            f"but failed to update {backup_dir / 'backup-meta.json'}: {exc}"
-        ) from exc
+        backup_meta["status"] = "committed"
+        backup_meta["committed_at"] = _utc_now_iso()
+        try:
+            _write_backup_meta(backup_dir, backup_meta)
+        except (OSError, UpdateError) as exc:
+            raise UpdateError(
+                f"same-slot boot flash committed to slot '{slot_label}', "
+                f"but failed to update {backup_dir / 'backup-meta.json'}: {exc}"
+            ) from exc
     return {
         "backup_id": backup_id,
         "backup_dir": backup_dir,
@@ -5381,7 +5458,8 @@ def _apply_boot_inactive_ab(
         except (OSError, UpdateError) as exc:
             raise UpdateError(f"failed to back up pre-existing {target_mod_dir} before flashing: {exc}") from exc
 
-    # Re-check battery gate immediately before persisting recovery journal or touching modules.
+    # Re-check battery gate AND acquire critical-write lock BEFORE persisting recovery
+    # journal or touching modules/partitions, so a rejected apply leaves zero stale state.
     _enforce_battery_gate(
         ctx,
         min_battery=min_battery,
@@ -5391,109 +5469,109 @@ def _apply_boot_inactive_ab(
     )
 
     # 1. Persist write-ahead recovery metadata (backup-meta.json + pending-update.json)
-    #    BEFORE replacing /lib/modules/<new_kver> so even SIGKILL/power loss mid-apply
-    #    leaves enough journal state to restore the running slot's modules.
-    backup_meta = {
-        "schema_version": 1,
-        "backup_id": backup_id,
-        "backup_seq": _next_backup_seq(ctx),
-        "created_at": _utc_now_iso(),
-        "device": boot_plan["device"],
-        "slot_policy": "inactive-ab",
-        "status": "switching",
-        "slot": active_slot,
-        "from_slot": active_slot,
-        "to_slot": target_slot,
-        "target_slot": target_slot,
-        "previous_active_slot": active_slot,
-        "running_kver": running_kver,
-        "new_kver": new_kver,
-        "release": release_label,
-        "partitions": [],
-        "modules_backup_dir": modules_backup_dir_name,
-        "preexisting_modules_backup_dir": preexisting_new_mod_backup_name,
-        "new_kver_existed_before": new_kver_existed_before,
-    }
-    _write_backup_meta(backup_dir, backup_meta)
-    _save_pending_update_record(ctx, backup_meta)
-
-    # 2. Install /lib/modules/<new_kver> and flash inactive slot partitions.
+    #    and flash inactive slot partitions under critical-write.lock.
     modules_swapped = False
-    try:
-        with _raise_on_sigterm():
-            _log(f"installing kernel modules -> {ctx.modules_dir / new_kver}")
-            modules_swapped = True
-            _swap_modules_dir(boot_plan["staged_modules_kver_dir"], ctx.modules_dir, new_kver)
+    with _critical_write_lock(ctx, dry_run=False):
+        backup_meta = {
+            "schema_version": 1,
+            "backup_id": backup_id,
+            "backup_seq": _next_backup_seq(ctx),
+            "created_at": _utc_now_iso(),
+            "device": boot_plan["device"],
+            "slot_policy": "inactive-ab",
+            "status": "switching",
+            "slot": active_slot,
+            "from_slot": active_slot,
+            "to_slot": target_slot,
+            "target_slot": target_slot,
+            "previous_active_slot": active_slot,
+            "running_kver": running_kver,
+            "new_kver": new_kver,
+            "release": release_label,
+            "partitions": [],
+            "modules_backup_dir": modules_backup_dir_name,
+            "preexisting_modules_backup_dir": preexisting_new_mod_backup_name,
+            "new_kver_existed_before": new_kver_existed_before,
+        }
+        _write_backup_meta(backup_dir, backup_meta)
+        _save_pending_update_record(ctx, backup_meta)
 
-            # Re-check battery gate immediately before the first raw partition write.
-            _enforce_battery_gate(
-                ctx,
-                min_battery=min_battery,
-                min_voltage_uv=min_voltage_uv,
-                force_low_battery=force_low_battery,
-                stage="pre-flash",
-            )
+        # 2. Install /lib/modules/<new_kver> and flash inactive slot partitions.
+        try:
+            with _raise_on_sigterm():
+                _log(f"installing kernel modules -> {ctx.modules_dir / new_kver}")
+                modules_swapped = True
+                _swap_modules_dir(boot_plan["staged_modules_kver_dir"], ctx.modules_dir, new_kver)
 
-            # 3. Flash every boot-set partition on inactive slot with verified read-back.
-            for t in part_targets:
-                _log(f"flashing {t['partname']} ({t['size']} bytes)...")
-                write_partition_verified(
-                    t["dev_path"],
-                    t["image_path"],
-                    t["sha256"],
-                    require_blkdev=ctx.require_blkdev,
-                    scrub_tail=True,
-                    write_hook=write_hook,
-                    post_write_hook=post_write_hook,
+                # Re-check battery gate immediately before the first raw partition write.
+                _enforce_battery_gate(
+                    ctx,
+                    min_battery=min_battery,
+                    min_voltage_uv=min_voltage_uv,
+                    force_low_battery=force_low_battery,
+                    stage="pre-flash",
                 )
-    except BaseException as exc:
-        restore_ok = True
-        with _defer_termination_signals():
-            if modules_swapped:
-                if modules_backup_dir_name is not None:
-                    mod_backup_src = backup_dir / modules_backup_dir_name
-                    cur_mod_dst = ctx.modules_dir / running_kver
-                    try:
-                        if not _dirs_identical(cur_mod_dst, mod_backup_src):
-                            _replace_dir_atomic(mod_backup_src, ctx.modules_dir, running_kver)
-                        else:
-                            _sync_tree(cur_mod_dst)
-                    except Exception:
-                        restore_ok = False
-                elif new_kver != running_kver:
-                    new_mod_dst = ctx.modules_dir / new_kver
-                    if new_kver_existed_before:
-                        if preexisting_new_mod_backup_name is not None:
-                            pre_src = backup_dir / preexisting_new_mod_backup_name
-                            try:
-                                if not _dirs_identical(new_mod_dst, pre_src):
-                                    _replace_dir_atomic(pre_src, ctx.modules_dir, new_kver)
-                                else:
-                                    _sync_tree(new_mod_dst)
-                            except Exception:
-                                restore_ok = False
-                    else:
+
+                # 3. Flash every boot-set partition on inactive slot with verified read-back.
+                for t in part_targets:
+                    _log(f"flashing {t['partname']} ({t['size']} bytes)...")
+                    write_partition_verified(
+                        t["dev_path"],
+                        t["image_path"],
+                        t["sha256"],
+                        require_blkdev=ctx.require_blkdev,
+                        scrub_tail=True,
+                        write_hook=write_hook,
+                        post_write_hook=post_write_hook,
+                    )
+        except BaseException as exc:
+            restore_ok = True
+            with _defer_termination_signals():
+                if modules_swapped:
+                    if modules_backup_dir_name is not None:
+                        mod_backup_src = backup_dir / modules_backup_dir_name
+                        cur_mod_dst = ctx.modules_dir / running_kver
                         try:
-                            if new_mod_dst.exists() and not new_mod_dst.is_symlink():
-                                shutil.rmtree(new_mod_dst)
-                            _fsync_dir(ctx.modules_dir, strict=True)
-                        except (OSError, UpdateError):
+                            if not _dirs_identical(cur_mod_dst, mod_backup_src):
+                                _replace_dir_atomic(mod_backup_src, ctx.modules_dir, running_kver)
+                            else:
+                                _sync_tree(cur_mod_dst)
+                        except Exception:
                             restore_ok = False
-            if restore_ok:
-                aborted_meta = dict(backup_meta)
-                aborted_meta["status"] = "aborted"
-                aborted_meta["aborted_at"] = _utc_now_iso()
-                abort_written = True
-                try:
-                    _write_backup_meta(backup_dir, aborted_meta)
-                except (OSError, UpdateError):
-                    abort_written = False
-                if abort_written:
-                    with contextlib.suppress(OSError, UpdateError):
-                        _clear_pending_update_record(ctx, strict=True)
-        if isinstance(exc, Exception) and not isinstance(exc, UpdateError):
-            raise UpdateError(f"inactive-ab staging failed: {exc}") from exc
-        raise
+                    elif new_kver != running_kver:
+                        new_mod_dst = ctx.modules_dir / new_kver
+                        if new_kver_existed_before:
+                            if preexisting_new_mod_backup_name is not None:
+                                pre_src = backup_dir / preexisting_new_mod_backup_name
+                                try:
+                                    if not _dirs_identical(new_mod_dst, pre_src):
+                                        _replace_dir_atomic(pre_src, ctx.modules_dir, new_kver)
+                                    else:
+                                        _sync_tree(new_mod_dst)
+                                except Exception:
+                                    restore_ok = False
+                        else:
+                            try:
+                                if new_mod_dst.exists() and not new_mod_dst.is_symlink():
+                                    shutil.rmtree(new_mod_dst)
+                                _fsync_dir(ctx.modules_dir, strict=True)
+                            except (OSError, UpdateError):
+                                restore_ok = False
+                if restore_ok:
+                    aborted_meta = dict(backup_meta)
+                    aborted_meta["status"] = "aborted"
+                    aborted_meta["aborted_at"] = _utc_now_iso()
+                    abort_written = True
+                    try:
+                        _write_backup_meta(backup_dir, aborted_meta)
+                    except (OSError, UpdateError):
+                        abort_written = False
+                    if abort_written:
+                        with contextlib.suppress(OSError, UpdateError):
+                            _clear_pending_update_record(ctx, strict=True)
+            if isinstance(exc, Exception) and not isinstance(exc, UpdateError):
+                raise UpdateError(f"inactive-ab staging failed: {exc}") from exc
+            raise
 
     return {
         "backup_id": backup_id,
@@ -6871,7 +6949,7 @@ def cmd_rollback(ctx: UpdateContext, args: argparse.Namespace) -> int:
                         staged_pre_mod = _stage_module_tree_for_swap(
                             pre_mod_backup_src, ctx.modules_dir, pre_kver_str, require_atomic_swap=True
                         )
-                    with _defer_termination_signals():
+                    with _critical_write_lock(ctx, dry_run=False), _defer_termination_signals():
                         for dev_path, bpath, want_sha, partname in plan:
                             _log(f"restoring {partname} from {bpath.name}...")
                             write_partition_verified(

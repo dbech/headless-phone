@@ -37,6 +37,10 @@ KERNEL_DIR="${OUT_DIR}/kernel"
 BOOT_OUT="${OUT_DIR}/boot"
 STAGE_DIR="${OUT_DIR}/.stage-initramfs"
 BUSYBOX_ARM64="${BUSYBOX_ARM64:-/opt/headless-phone/arm64/busybox}"
+E2FSCK_ARM64_EXPLICIT="${E2FSCK_ARM64+1}"
+E2FSCK_ARM64="${E2FSCK_ARM64-/opt/headless-phone/arm64/e2fsck}"
+REQUIRE_E2FSCK="${REQUIRE_E2FSCK:-0}"
+ROOTFS_LABEL="${ROOTFS_LABEL:-headless-root}"
 SHELL_MODE="${SHELL_MODE:-0}"
 OS_VERSION="${OS_VERSION:-17.0.0}"
 OS_PATCH_LEVEL="${OS_PATCH_LEVEL:-2026-11}"
@@ -148,6 +152,61 @@ fi
 if [[ ! -x "${BUSYBOX_ARM64}" ]]; then
   echo "ERROR: static arm64 busybox not found at ${BUSYBOX_ARM64}" >&2
   exit 1
+fi
+if ! [[ "${ROOTFS_LABEL}" =~ ^[A-Za-z0-9._:+-]{1,16}$ ]] || [[ "$(LC_ALL=C printf '%s' "${ROOTFS_LABEL}" | wc -c | tr -d '[:space:]')" -gt 16 ]]; then
+  echo "ERROR: invalid ROOTFS_LABEL='${ROOTFS_LABEL}' (must be 1..16 ASCII bytes matching [A-Za-z0-9._:+-], no whitespace)" >&2
+  exit 1
+fi
+
+HAS_E2FSCK="0"
+if [[ -z "${E2FSCK_ARM64}" ]]; then
+  if [[ "${REQUIRE_E2FSCK}" == "1" ]]; then
+    echo "ERROR: REQUIRE_E2FSCK=1 but E2FSCK_ARM64 is empty" >&2
+    exit 1
+  fi
+  echo "  boot-time e2fsck     : disabled (E2FSCK_ARM64 empty)"
+elif [[ -x "${E2FSCK_ARM64}" ]]; then
+  python3 - "${E2FSCK_ARM64}" <<'PY'
+import pathlib, struct, sys
+
+path = pathlib.Path(sys.argv[1])
+data = path.read_bytes()
+if len(data) < 64 or data[:4] != b"\x7fELF":
+    sys.exit(f"ERROR: E2FSCK_ARM64 ({path}) is not an ELF binary")
+ei_class, ei_data = data[4], data[5]
+if ei_class != 2 or ei_data != 1:
+    sys.exit(f"ERROR: E2FSCK_ARM64 ({path}) must be a 64-bit little-endian ELF (class={ei_class}, data={ei_data})")
+e_type, e_machine = struct.unpack_from("<HH", data, 16)
+if e_machine != 183:
+    sys.exit(f"ERROR: E2FSCK_ARM64 ({path}) must target AArch64 (EM_AARCH64=183, got {e_machine})")
+if e_type not in (2, 3):
+    sys.exit(f"ERROR: E2FSCK_ARM64 ({path}) must be an executable ELF (e_type={e_type})")
+e_phoff = struct.unpack_from("<Q", data, 32)[0]
+e_phentsize, e_phnum = struct.unpack_from("<HH", data, 54)
+if e_phnum == 0 or e_phentsize < 56 or e_phoff + e_phentsize * e_phnum > len(data):
+    sys.exit(f"ERROR: E2FSCK_ARM64 ({path}) has invalid ELF program headers")
+for i in range(e_phnum):
+    off = e_phoff + i * e_phentsize
+    p_type, _p_flags, p_offset, _p_vaddr, _p_paddr, p_filesz = struct.unpack_from("<IIQQQQ", data, off)
+    if p_type == 3:  # PT_INTERP
+        sys.exit(f"ERROR: E2FSCK_ARM64 ({path}) is dynamically linked (PT_INTERP present); a static arm64 e2fsck binary is required")
+    if p_type == 2:  # PT_DYNAMIC (permitted only for static-PIE with zero DT_NEEDED entries)
+        if p_offset + p_filesz > len(data):
+            sys.exit(f"ERROR: E2FSCK_ARM64 ({path}) has truncated PT_DYNAMIC segment")
+        for d_off in range(p_offset, p_offset + p_filesz - 15, 16):
+            d_tag, _d_val = struct.unpack_from("<qQ", data, d_off)
+            if d_tag == 0:
+                break
+            if d_tag == 1:  # DT_NEEDED
+                sys.exit(f"ERROR: E2FSCK_ARM64 ({path}) has dynamic library dependency (DT_NEEDED); a static arm64 e2fsck binary is required")
+PY
+  HAS_E2FSCK="1"
+else
+  if [[ "${REQUIRE_E2FSCK}" == "1" || -n "${E2FSCK_ARM64_EXPLICIT}" ]]; then
+    echo "ERROR: static arm64 e2fsck not found or not executable at ${E2FSCK_ARM64}" >&2
+    exit 1
+  fi
+  echo "WARN: static arm64 e2fsck not found at ${E2FSCK_ARM64}; building initramfs without boot-time ext4 repair (install e2fsck-static:arm64 or set E2FSCK_ARM64)" >&2
 fi
 if [[ ! -f "${KERNEL_DIR}/${KERNEL_IMAGE}" ]]; then
   echo "ERROR: kernel image missing: ${KERNEL_DIR}/${KERNEL_IMAGE}" >&2
@@ -444,10 +503,25 @@ done
 cp "${REPO_ROOT}/initramfs/init" "${GEN}/init"
 chmod 0755 "${GEN}/init"
 
-# Stamp kernel release inside generic ramdisk so os-upgrade / headless_bootimg can
-# identify module_kvers even for zero-module boot images (all boot header versions v2/v3/v4).
+if [[ "${HAS_E2FSCK}" == "1" ]]; then
+  cp "${E2FSCK_ARM64}" "${GEN}/sbin/e2fsck"
+  chmod 0755 "${GEN}/sbin/e2fsck"
+  ln -sf /sbin/e2fsck "${GEN}/sbin/fsck.ext4"
+  echo "  boot-time e2fsck     : included (${E2FSCK_ARM64})"
+fi
+# Tolerate RTC reset (e.g. 1970 epoch after a flat battery) during boot-time e2fsck -p.
+cat > "${GEN}/etc/e2fsck.conf" <<'EOF'
+[options]
+broken_system_clock = true
+EOF
+chmod 0644 "${GEN}/etc/e2fsck.conf"
+ln -sf /proc/mounts "${GEN}/etc/mtab"
+
+# Stamp kernel release and expected ext4 root volume label inside generic ramdisk.
 printf '%s\n' "${KVER}" > "${GEN}/etc/headless-kver"
 chmod 0644 "${GEN}/etc/headless-kver"
+printf '%s\n' "${ROOTFS_LABEL}" > "${GEN}/etc/headless-root-label"
+chmod 0644 "${GEN}/etc/headless-root-label"
 
 if [[ "${BOOT_HEADER_VERSION}" -lt 3 ]]; then
   # Header v2 has a single ramdisk in boot.img: merge boot modules directly into GEN.
@@ -518,6 +592,9 @@ if [[ -n "${DTB_FILES:-}" ]]; then
 fi
 
 FINAL_CMDLINE="${KERNEL_CMDLINE} headless.root_part=${ROOTFS_PARTITION}"
+if [[ -n "${ROOTFS_LABEL:-}" && "${ROOTFS_LABEL}" != "headless-root" ]]; then
+  FINAL_CMDLINE="${FINAL_CMDLINE} headless.root_label=${ROOTFS_LABEL}"
+fi
 if [[ "${SHELL_MODE}" == "1" ]]; then
   FINAL_CMDLINE="${FINAL_CMDLINE} headless.shell=1"
 fi
