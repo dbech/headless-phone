@@ -42,7 +42,8 @@ PRINTABLE_ASCII_RE = re.compile(r"^[\x20-\x7e]+\Z")
 SAFE_WPA_SSID_RE = re.compile(r"^[A-Za-z0-9 ._:@+-]+\Z")
 CANONICAL_PREFIX_RE = re.compile(r"^(?:0|[1-9]|[12]\d|3[0-2])\Z")
 BASE64_STRICT_RE = re.compile(r"^[A-Za-z0-9+/]*={0,2}\Z")
-FACTORY_USER = "pixel"
+FACTORY_USER = "admin"
+LEGACY_FACTORY_USER = "pixel"
 DEFAULT_WIFI_AP_IP = "10.42.0.1/24"
 WIFI_AP_BAND_FREQ = {"2.4ghz": 2437, "5ghz": 5180}
 
@@ -161,22 +162,24 @@ def _build_early_factory_lock_cmd(username: str, instance_id: str) -> str:
         "fi"
     )
     return (
-        "set -eu; "
+        "set -euf; "
         "STAMP=/var/lib/headless-phone/factory-lock-instance; "
         f'[ "$(cat "$STAMP" 2>/dev/null || true)" = "{inst_token}" ] && exit 0; '
-        f"fuser={FACTORY_USER}; "
-        'if [ -r /etc/headless-phone/factory-user ]; then '
-        'cand=$(tr -d "[:space:]" < /etc/headless-phone/factory-user); '
-        '[ -n "$cand" ] && fuser="$cand"; '
-        "fi; "
         "fail_closed() { "
         "install -d -m 0755 /etc/ssh/sshd_config.d; "
         'printf "%s\\n" "# Fail-closed: factory account lock failed" "PasswordAuthentication no" '
         "> /etc/ssh/sshd_config.d/00-headless-factory-lock-fail.conf; "
         "chmod 0644 /etc/ssh/sshd_config.d/00-headless-factory-lock-fail.conf; "
         "}; "
+        f'fusers="{FACTORY_USER} {LEGACY_FACTORY_USER}"; '
+        'if [ -r /etc/headless-phone/factory-user ]; then '
+        'cand=$(tr -d "[:space:]" < /etc/headless-phone/factory-user); '
+        '[ -n "$cand" ] && fusers="$cand"; '
+        "fi; "
+        "for fuser in $fusers; do "
         'if ! printf "%s" "$fuser" | grep -Eq "^[a-z_][a-z0-9_-]{0,31}$"; then fail_closed; exit 1; fi; '
         f"{lock_clause}; "
+        "done; "
         "rm -f /etc/ssh/sshd_config.d/00-headless-factory-lock-fail.conf; "
         "install -d -m 0755 /var/lib/headless-phone; "
         f'printf "%s\\n" "{inst_token}" > "$STAMP"'
@@ -336,7 +339,7 @@ def _build_wifi_ap_files(
     ]
 
 
-def build_seed(cfg: dict) -> dict[str, str]:
+def build_seed(cfg: dict, *, image_factory_user: str | None = None) -> dict[str, str]:
     raw_hostname = cfg.get("hostname")
     hostname = str(raw_hostname).strip() if raw_hostname is not None else ""
     if hostname and not HOSTNAME_RE.match(hostname):
@@ -349,10 +352,16 @@ def build_seed(cfg: dict) -> dict[str, str]:
     if username == "root":
         raise SystemExit(
             "ERROR: username 'root' is not allowed because sshd ships with PermitRootLogin no and root is locked; "
-            "choose a non-root sudo user (e.g. 'pixel' or 'ops')"
+            "choose a non-root sudo user (e.g. 'admin' or 'ops')"
         )
     if not USERNAME_RE.match(username):
         raise SystemExit(f"ERROR: invalid Linux username: {username!r}")
+
+    effective_factory_user = FACTORY_USER
+    if image_factory_user is not None:
+        cand_factory = str(image_factory_user).strip()
+        if cand_factory:
+            effective_factory_user = cand_factory
 
     raw_password = cfg.get("password")
     password: str | None = None
@@ -364,9 +373,9 @@ def build_seed(cfg: dict) -> dict[str, str]:
     disable_pwauth = bool(cfg.get("disable_password_auth", False))
     if disable_pwauth and not ssh_keys:
         raise SystemExit("ERROR: disable_password_auth requires at least one valid SSH public key")
-    if username != FACTORY_USER and password is None and not ssh_keys:
+    if username != effective_factory_user and password is None and not ssh_keys:
         raise SystemExit(
-            f"ERROR: creating custom admin user {username!r} locks the factory account — "
+            f"ERROR: creating admin user {username!r} locks the image's default {effective_factory_user!r} account — "
             "provide a non-empty password or at least one valid SSH public key so you are not locked out"
         )
 
@@ -406,7 +415,7 @@ def build_seed(cfg: dict) -> dict[str, str]:
 
     # Lock the image's actual factory account early in cloud-init bootcmd (before ssh.service starts)
     # whenever switching users or providing explicit login credentials on a potentially custom DEFAULT_USER build.
-    if username != FACTORY_USER or password is not None or ssh_keys:
+    if username != effective_factory_user or username != FACTORY_USER or password is not None or ssh_keys:
         ud.append("bootcmd:")
         ud.append(f"  - {yaml_scalar(_build_early_factory_lock_cmd(username, str(instance_id)))}")
 
@@ -597,7 +606,7 @@ def main() -> int:
     parser.add_argument("-o", "--out", type=Path, required=True, help="Output directory for NoCloud seed files")
     parser.add_argument("--config", type=Path, default=None, help="Optional YAML config file")
     parser.add_argument("--hostname", default=None, help="Device hostname")
-    parser.add_argument("--user", default=None, help="Admin username (default: pixel; non-default locks pixel)")
+    parser.add_argument("--user", default=None, help="Admin username (default: admin; non-default locks factory user)")
     parser.add_argument("--password", default=None, help="Admin password override")
     parser.add_argument("--ssh-key", action="append", default=[], help="SSH public key string or path to .pub file (repeatable)")
     parser.add_argument("--disable-password-auth", action="store_true", help="Opt-in: disable SSH password auth (requires --ssh-key)")

@@ -131,7 +131,7 @@ Every official release artifact is built reproducibly from source using three sc
 | `INSTALL_DOCKER` | `1` | Set `0` to build a slim Debian rootfs without Docker Engine. |
 | `BOOTSTRAP_MODE` | `auto` | `auto` (`root` if UID 0 else `unshare`), `unshare`, or `root`. |
 | `ROOTFS_SIZE` | `2048M` | Initial ext4 image size (expanded online to fill `userdata` on first boot). |
-| `DEFAULT_USER` / `DEFAULT_PASS` | `pixel` / `headless` | Default admin credentials (override at flash time via `cloud-init`). |
+| `DEFAULT_USER` / `DEFAULT_PASS` | `admin` / `headless` | Default admin credentials (`<= v0.6.0` used `pixel`; override at flash time via `cloud-init`). |
 | `BUILD_{TPU,CAMERA,GPU,SENSORS,GNSS}_RUNTIME` | `1` on `gs101`/`lga`, `0` otherwise | Toggle compiling pure-C arm64 bionic shims & workers. |
 | `BUILD_{LM,VPU,GXP}_RUNTIME` | `1` on `lga`, `0` otherwise | Toggle compiling Tensor G5 LiteRT-LM, WAVE6 VPU, and GXP Aurora DSP workers & shims. |
 | `EXTRA_ROOTFS_PACKAGES` / `QCOM_FIRMWARE_SUBDIR` | *(from `device.env`)* | Extra Debian packages installed in the rootfs and Qualcomm firmware staging subdirectory written to `/etc/headless-phone/vendor.conf` for `mount-vendor.service`. |

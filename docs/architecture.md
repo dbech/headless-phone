@@ -183,7 +183,7 @@ Because GS101's USB-C port is Dual-Role (DRP), a lightweight udev/systemd helper
 First-boot usability is a hard requirement: a user must be able to flash an image, plug the phone into a USB-C Ethernet adapter or dock, and **SSH straight in on first boot** without extra ceremony.
 
 - **Zero-config stock flash (works immediately over SSH):**
-  - The base image ships with `openssh-server` enabled, `PasswordAuthentication yes`, and a default admin user (e.g. `pixel` with passwordless `sudo` and a documented default password such as `headless`).
+  - The base image ships with `openssh-server` enabled, `PasswordAuthentication yes`, and a default admin user (`admin` with passwordless `sudo` and a documented default password `headless`; `<= v0.6.0` releases used `pixel`).
   - On first boot, unique SSH host keys, a unique `/etc/machine-id`, and a unique default hostname (`raven-<short-serial>`) are generated before `avahi-daemon` and `sshd` start, so all three nodes advertise distinct `<hostname>.local` names with no collisions.
   - Wired DHCP + mDNS + SSH work out of the box with zero extra files.
 - **Optional pre-first-boot config (`cloud-init` NoCloud seed — same path for SSH & Wi-Fi):**

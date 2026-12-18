@@ -100,12 +100,15 @@ export function CliExportDialog({
   }, [open, customize, validation.valid, config, seedOptions, revealSecrets]);
 
   const nodeYaml = useMemo(
-    () => (open && customize ? buildFlashPyNodeYaml(config, { maskSecrets: !revealSecrets, device }) : null),
-    [open, customize, config, revealSecrets, device]
+    () =>
+      open && customize
+        ? buildFlashPyNodeYaml(config, { maskSecrets: !revealSecrets, device, selectedReleaseTag })
+        : null,
+    [open, customize, config, revealSecrets, device, selectedReleaseTag]
   );
   const gaps = useMemo(
-    () => (customize ? getNodeYamlUnsupportedSettings(config, { device }) : []),
-    [customize, config, device]
+    () => (customize ? getNodeYamlUnsupportedSettings(config, { device, selectedReleaseTag }) : []),
+    [customize, config, device, selectedReleaseTag]
   );
   const kismetPostBootCommand = useMemo(
     () => (customize && device.supportsKismet && config.kismet.enabled && validation.valid ? buildKismetPostBootCommand(config) : null),
@@ -190,8 +193,10 @@ export function CliExportDialog({
                 <ExportBlock
                   title="node.yaml"
                   text={nodeYaml}
-                  copyText={() => buildFlashPyNodeYaml(config, { device })}
-                  onDownload={() => downloadTextFile("node.yaml", buildFlashPyNodeYaml(config, { device }))}
+                  copyText={() => buildFlashPyNodeYaml(config, { device, selectedReleaseTag })}
+                  onDownload={() =>
+                    downloadTextFile("node.yaml", buildFlashPyNodeYaml(config, { device, selectedReleaseTag }))
+                  }
                 />
                 {gaps.length > 0 && (
                   <div className="text-sm text-warn">

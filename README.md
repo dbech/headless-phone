@@ -115,7 +115,7 @@ python tools/flash.py \
   --reboot
 ```
 
-Ships with `openssh-server`, DHCPv4/IPv6 SLAAC, mDNS, NTP (`systemd-timesyncd`), and default credentials `pixel` / `headless` (change on first login).
+Ships with `openssh-server`, DHCPv4/IPv6 SLAAC, mDNS, NTP (`systemd-timesyncd`), and default credentials `admin` / `headless` (change on first login; `<= v0.6.0` releases used `pixel` / `headless`).
 
 #### Option B: Wi-Fi + SSH key via flash-time NoCloud seed *(keeps password fallback)*
 
@@ -154,7 +154,7 @@ You can also pass `--config node.yaml` (or generate standalone seed files with `
 
 - **Over the network (mDNS):**
   ```bash
-  ssh pixel@<hostname>.local
+  ssh admin@<hostname>.local
   ```
   Unseeded installs automatically generate a unique per-device hostname (`<codename>-<last-6-of-serial>.local`, e.g. `raven-a1b2c3.local`), unique `/etc/machine-id`, and unique SSH host keys on first boot, then expand `/` online to fill `userdata`.
 - **Over USB recovery console (`ttyGS0`):**

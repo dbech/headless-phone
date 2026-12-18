@@ -12,7 +12,7 @@
 #   OUT_DIR        Directory containing boot/modules-*.tar.zst (default: <repo>/out/<device>)
 #   ROOTFS_SIZE    Initial ext4 image size before first-boot resize2fs (default: 2048M)
 #   BOOTSTRAP_MODE auto (default: root if uid=0 else unshare) | unshare | root
-#   DEFAULT_USER   Default admin user (default: pixel)
+#   DEFAULT_USER   Default admin user (default: admin)
 #   DEFAULT_PASS   Default first-boot SSH password (default: headless)
 
 set -euo pipefail
@@ -53,7 +53,7 @@ GNSS_STAGE=""
 BTOP_STAGE=""
 ROOTFS_SIZE="${ROOTFS_SIZE:-2048M}"
 BOOTSTRAP_MODE="${BOOTSTRAP_MODE:-auto}"
-DEFAULT_USER="${DEFAULT_USER:-pixel}"
+DEFAULT_USER="${DEFAULT_USER:-admin}"
 DEFAULT_PASS="${DEFAULT_PASS:-headless}"
 INSTALL_DOCKER="${INSTALL_DOCKER:-1}"
 INSTALL_BTOP="${INSTALL_BTOP:-1}"

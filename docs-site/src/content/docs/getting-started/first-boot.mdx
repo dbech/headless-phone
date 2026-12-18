@@ -49,13 +49,13 @@ On first boot, `headless-phone` turns a generic, secret-free Debian rootfs into 
 
 ```bash
 # Seeded install (custom hostname)
-ssh pixel@pixel-node1.local
+ssh admin@pixel-node1.local
 
 # Unseeded install (auto-generated from codename + last 6 chars of serial)
-ssh pixel@raven-a1b2c3.local
+ssh admin@raven-a1b2c3.local
 ```
 
-- **Default credentials** (when unseeded): user `pixel`, password `headless` (passwordless `sudo` enabled via `/etc/sudoers.d/90-headless-phone`; root login is locked and `PermitRootLogin no` is enforced).
+- **Default credentials** (when unseeded): user `admin`, password `headless` (`<= v0.6.0` releases used `pixel` / `headless`; passwordless `sudo` enabled via `/etc/sudoers.d/90-headless-phone`; root login is locked and `PermitRootLogin no` is enforced).
 - **Wired Ethernet:** Plug into any USB-C Gigabit Ethernet adapter or USB-C PD dock (`r8152`, `r8153_ecm`, `cdc_ncm`, `cdc_ether` are preloaded via `/etc/modules-load.d/headless-phone.conf`).
 
 ### Over USB-C Recovery Console (`ttyGS0`)
@@ -74,7 +74,7 @@ Both `tools/flash.py --config` and `tools/mkconfig.py --config` accept a YAML ma
 
 ```yaml title="node.yaml"
 hostname: pixel-node1
-user: ops                         # Default: pixel. Non-pixel locks the factory pixel account.
+user: ops                         # Default: admin. Non-default locks the image's factory account.
 # password: "initial-password"    # Optional cleartext chpasswd override
 ssh_authorized_keys:
   - "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI... daniel@workstation"
@@ -105,7 +105,7 @@ runcmd:
 
 <Aside type="caution" title="Lockout prevention">
   - `user: root` is rejected (root is locked and `PermitRootLogin no` is enforced).
-  - If you enable `disable_password_auth: true` with `user: pixel` and leave no password set, the WebUSB installer optionally locks the factory `headless` password too (`passwd -l pixel`). Note that locking the account password also blocks password login on the `ttyGS0` USB serial console — keep a backup password or confirm SSH access first if you rely on serial console login.
+  - If you enable `disable_password_auth: true` with `user: admin` (or `pixel` on `<= v0.6.0` images) and leave no password set, the WebUSB installer optionally locks the factory `headless` password too (`passwd -l <factory-user>`). Note that locking the account password also blocks password login on the `ttyGS0` USB serial console — keep a backup password or confirm SSH access first if you rely on serial console login.
 </Aside>
 
 ## Emergency Recovery Modes

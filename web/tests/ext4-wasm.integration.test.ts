@@ -339,6 +339,7 @@ describe("WASM zstd-stream.wasm & ext4-seed.wasm real-world integration", () => 
       const mixedTree = path.join(tmpDir, "mixed-tree");
       fs.mkdirSync(path.join(mixedTree, "etc", "headless-phone"), { recursive: true });
       fs.writeFileSync(path.join(mixedTree, "etc", "headless-phone", "device"), "rango\n");
+      fs.writeFileSync(path.join(mixedTree, "etc", "headless-phone", "factory-user"), "admin\n");
       fs.mkdirSync(path.join(mixedTree, "usr", "local", "bin"), { recursive: true });
       fs.mkdirSync(path.join(mixedTree, "usr", "bin"), { recursive: true });
       fs.mkdirSync(path.join(mixedTree, "usr", "libexec", "docker", "cli-plugins"), { recursive: true });
@@ -363,6 +364,7 @@ describe("WASM zstd-stream.wasm & ext4-seed.wasm real-world integration", () => 
       const mixedStore = ingestRawExt4Chunks(mixedBytes.byteLength, new MemoryBackingStore(), [mixedBytes]);
       const capsMixed = ext4.probeCapabilities(mixedStore);
       expect(capsMixed.deviceCodename).toBe("rango");
+      expect(capsMixed.factoryUser).toBe("admin");
       expect(capsMixed.cliLayout).toBe("mixed");
       expect(capsMixed.supportsFrigateExternalOnly).toBe(false);
       expect(capsMixed.supportsFrigateInternalCamera).toBe(false);

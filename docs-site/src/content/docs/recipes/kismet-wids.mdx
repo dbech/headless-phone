@@ -47,7 +47,7 @@ import { Aside, Steps } from '@astrojs/starlight/components';
 
 2. **Connect to the Kismet Web UI:**
    - **In `--portable` mode:** Read the generated credentials (`sudo cat /etc/headless-kismet/hotspot.creds` and `sudo cat /etc/headless-kismet/admin.creds`), join the `headless-kismet-pdx223` Wi-Fi network, and open **`http://10.42.0.1:2501`** (or `http://kismet.local:2501`).
-   - **In default loopback mode:** Forward port `2501` over SSH (`ssh -L 2501:127.0.0.1:2501 pixel@<phone-ip>`) and open **`http://127.0.0.1:2501`** to create your admin account.
+   - **In default loopback mode:** Forward port `2501` over SSH (`ssh -L 2501:127.0.0.1:2501 admin@<phone-ip>`) and open **`http://127.0.0.1:2501`** to create your admin account.
 
 3. **(Optional) Attach the retro terminal status TUI:**
    ```bash

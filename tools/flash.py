@@ -1656,6 +1656,21 @@ def preflight_fastboot_device(
     return layout
 
 
+def probe_ext4_factory_user(raw_ext4: Path) -> str | None:
+    """Best-effort read-only lookup of /etc/headless-phone/factory-user inside raw_ext4 via debugfs."""
+    is_win = platform.system() == "Windows"
+    if (not is_win and not shutil.which("debugfs")) or (is_win and not shutil.which("wsl")):
+        return None
+    img_arg = to_wsl_path(raw_ext4) if is_win else str(raw_ext4)
+    res = run_debugfs(is_win, ["-R", 'cat "/etc/headless-phone/factory-user"', img_arg])
+    if res.returncode != 0:
+        return None
+    cand = res.stdout.strip()
+    if cand and re.match(r"^[a-z_][a-z0-9_-]{0,31}\Z", cand):
+        return cand
+    return None
+
+
 def inject_seed_into_ext4(raw_ext4: Path, seed_dir: Path, files: dict[str, str]) -> Path:
     """Inject cloud-init NoCloud seed files into a copy of raw_ext4 via debugfs -w,
     set root-only ownership/mode, verify byte-for-byte read-back, and convert to sparse
@@ -1893,7 +1908,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--config", type=Path, default=None, help="Optional YAML node config for pre-first-boot cloud-init seed")
     parser.add_argument("--hostname", default=None, help="Optional pre-first-boot hostname")
-    parser.add_argument("--user", default=None, help="Optional admin username (default: pixel; non-default locks pixel)")
+    parser.add_argument("--user", default=None, help="Optional admin username (default: admin; non-default locks factory user)")
     parser.add_argument("--password", default=None, help="Optional admin password override")
     parser.add_argument("--ssh-key", action="append", default=[], help="Optional SSH public key or .pub file (repeatable)")
     parser.add_argument("--disable-password-auth", action="store_true", help="Opt-in: disable SSH password auth (requires --ssh-key)")
@@ -2161,7 +2176,8 @@ def main(argv: list[str] | None = None) -> int:
             if keys:
                 cfg["ssh_authorized_keys"] = keys
 
-            files = build_seed(cfg)
+            probed_factory_user = probe_ext4_factory_user(args.userdata) if args.userdata is not None else None
+            files = build_seed(cfg, image_factory_user=probed_factory_user)
             write_seed_dir(tmp_dir, files)
 
             if not args.dry_run:

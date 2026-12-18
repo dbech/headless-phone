@@ -124,7 +124,7 @@ Sony Xperia 1 IV (`pdx223` / `XQ-CT72`, Snapdragon 8 Gen 1 `sm8450`, 12 GiB RAM,
 ## Permissions & CLI Conventions
 
 <Aside type="tip" title="Group access vs. sudo & --json flag placement">
-  - **Works without `sudo` (default user `pixel` is in `kvm,audio,video,render,dialout,plugdev`):** `hw-status`, `hw-jpeg`, `audio-ctl`, `/dev/kvm`, and read-only `status`/`info`/`calib-info`/`strip-ssd` subcommands (except `flashlight info`, which opens `/dev/lwis-flash-lm3644` `O_RDWR`).
+  - **Works without `sudo` (default user `admin` is in `kvm,audio,video,render,dialout,plugdev`):** `hw-status`, `hw-jpeg`, `audio-ctl`, `/dev/kvm`, and read-only `status`/`info`/`calib-info`/`strip-ssd` subcommands (except `flashlight info`, which opens `/dev/lwis-flash-lm3644` `O_RDWR`).
   - **Requires `sudo`:** Hardware actions touching `/dev/dma_heap/system` (MFC encode/decode, `lm-ctl`), `/dev/abrolhos` or `/dev/edgetpu-soc` / `/dev/buenos` (TPU), `/dev/mali0` (GPU), `/dev/lwis-*` (camera/torch), `/dev/st21nfc` (NFC), `/dev/uci` (UWB), `/dev/gnss_ipc` (GNSS), `/dev/ispolin_ranging1` (ToF), `/dev/input/event*` (buttons/haptics/hinge, unless added to `input` group), `unshare -m` / `dmsetup` runtime setup, `rfkill`, or sysfs writes (`haptics`, `rtx`).
   - **`--json` flag position:**
     - **Before subcommand** (`tool --json <cmd>`): `gpu-ctl`, `lm-ctl`, `sensors-ctl`, `gnss-ctl`, `tof-range`, `flashlight`, `wireless-power`, `hw-buttons`.

@@ -1,7 +1,14 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { fetchReleaseSha256Map, formatBytes, type ReleaseSummary } from "../api/releases";
-import { DEFAULT_WIFI_AP_IP_CIDR, FACTORY_USER, parseApIpv4Cidr, type HeadlessConfig } from "../config/schema";
+import {
+  DEFAULT_WIFI_AP_IP_CIDR,
+  expectedFactoryUserForRelease,
+  FACTORY_USER,
+  parseApIpv4Cidr,
+  type HeadlessConfig,
+} from "../config/schema";
 import { buildNoCloudSeed } from "../config/seed";
+import { parseSshKeysBlock } from "../config/ssh-key";
 import {
   FastbootProtocolError,
   type FastbootLogEntry,
@@ -35,6 +42,8 @@ export interface FlashOutcomeSummary {
   userdataSha256?: string;
   /** Unseeded fallback hostname predicted from the serial number (computed locally). */
   fallbackHostname: string | null;
+  /** Baked-in factory account probed from the flashed rootfs (/etc/headless-phone/factory-user). */
+  factoryUser?: string | null;
 }
 
 type MilestoneId = "download" | "prepare" | "write" | "reboot";
@@ -337,6 +346,13 @@ export function InstallStep(props: Props) {
               maskSecrets: false,
             })
           : undefined;
+        const seedAccountCheck = config.customize
+          ? {
+              username: config.username.trim() || FACTORY_USER,
+              hasCredentials:
+                Boolean(config.password) || parseSshKeysBlock(config.sshKeysText).validKeys.length > 0,
+            }
+          : undefined;
         const requireFrigateCaps =
           config.customize && deviceSupportsFrigate && config.frigate.enabled
             ? {
@@ -364,6 +380,7 @@ export function InstallStep(props: Props) {
               maxDownloadSize: pf.maxDownloadSize,
               expectedDevice: device.codename,
               seedFiles,
+              seedAccountCheck,
               requireFrigateCaps,
             },
             onPipelineProgress("rootfs")
@@ -380,6 +397,7 @@ export function InstallStep(props: Props) {
               maxDownloadSize: pf.maxDownloadSize,
               expectedDevice: device.codename,
               seedFiles,
+              seedAccountCheck,
               requireFrigateCaps,
             },
             onPipelineProgress("rootfs")
@@ -492,6 +510,10 @@ export function InstallStep(props: Props) {
         bootSha256: bootResult.outerSha256,
         userdataSha256: userdataResult?.outerSha256,
         fallbackHostname: pf.predictedFallbackHostname || null,
+        factoryUser:
+          userdataResult?.capabilities.factoryUser ??
+          (imageSelection.mode === "release" ? expectedFactoryUserForRelease(selectedRelease?.tag) : null) ??
+          FACTORY_USER,
       });
     } catch (err) {
       stagingAbortRef.current = null;
@@ -751,7 +773,8 @@ function LogDisclosure({ logs }: { logs: FastbootLogEntry[] }) {
 
 function Completion({ device, config, outcome, onReset }: Props & { outcome: FlashOutcomeSummary }) {
   const seeded = outcome.seedInjected;
-  const user = seeded && config.username.trim() ? config.username.trim() : FACTORY_USER;
+  const unseededUser = outcome.factoryUser || FACTORY_USER;
+  const user = seeded ? (config.username.trim() || FACTORY_USER) : unseededUser;
   const host =
     seeded && config.hostname.trim()
       ? config.hostname.trim()
@@ -808,7 +831,8 @@ function Completion({ device, config, outcome, onReset }: Props & { outcome: Fla
             <>
               <li>Connect a USB-C Ethernet adapter or dock; the phone gets an address over DHCP.</li>
               <li>
-                Log in as <code>pixel</code> / <code>headless</code>, then change the password with <code>passwd</code>.
+                Log in as <code>{unseededUser}</code> / <code>headless</code>, then change the password with{" "}
+                <code>passwd</code>.
               </li>
             </>
           )}

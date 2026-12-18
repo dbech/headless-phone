@@ -4,7 +4,10 @@ import { parseSshKeysBlock } from "../config/ssh-key";
 import {
   CHARGE_PRESET_VALUES,
   DEFAULT_WIFI_AP_IP_CIDR,
+  expectedFactoryUserForRelease,
   FACTORY_USER,
+  isPossibleFactoryUser,
+  LEGACY_FACTORY_USER,
   PINNED_REF_RE,
   SHA256_HEX_RE,
   WIFI_AP_BAND_CONFIG,
@@ -28,7 +31,7 @@ import { Check, Disclosure, Field, PasswordInput, Section, Switch } from "./ui";
 
 /**
  * The form has no "customise" switch: first-boot seeding is enabled as soon as any setting differs from the
- * stock image defaults, so an untouched form still flashes the pristine rootfs (wired DHCP, pixel / headless).
+ * stock image defaults, so an untouched form still flashes the pristine rootfs (wired DHCP, default factory login).
  */
 export function withDerivedCustomize(cfg: HeadlessConfig, defaults: HeadlessConfig): HeadlessConfig {
   const customize =
@@ -132,12 +135,30 @@ export function FirstBootSettings({
   const deviceSupportsFrigate = supportsFrigatePreset(device);
   const deviceSupportsInternalCameras = supportsFrigateInternalCamera(device);
   const frigateUnavailable = Boolean(frigateBlockedTag) || !deviceSupportsFrigate;
+  const knownFactoryUser = selectedReleaseTag ? expectedFactoryUserForRelease(selectedReleaseTag) : null;
+  const targetUser = config.username.trim() || FACTORY_USER;
 
   return (
     <Section title="First boot">
       <p className="-mt-2 mb-5 text-sm text-muted">
-        Leave these empty to boot the stock image: wired Ethernet with DHCP, login <code>pixel</code> /{" "}
-        <code>headless</code>. Settings are written into the image in your browser.
+        {knownFactoryUser === LEGACY_FACTORY_USER ? (
+          <>
+            Leave these empty to boot the stock {selectedReleaseTag} image: wired Ethernet with DHCP, login{" "}
+            <code>{LEGACY_FACTORY_USER}</code> / <code>headless</code> (default renamed to <code>{FACTORY_USER}</code> in
+            newer releases). Settings are written into the image in your browser.
+          </>
+        ) : knownFactoryUser === FACTORY_USER ? (
+          <>
+            Leave these empty to boot the stock image: wired Ethernet with DHCP, login <code>{FACTORY_USER}</code> /{" "}
+            <code>headless</code>. Settings are written into the image in your browser.
+          </>
+        ) : (
+          <>
+            Leave these empty to boot the stock image: wired Ethernet with DHCP, login <code>{FACTORY_USER}</code> /{" "}
+            <code>headless</code> (or <code>{LEGACY_FACTORY_USER}</code> on older ≤ v0.6.0 images). Settings are written
+            into the image in your browser.
+          </>
+        )}
       </p>
 
       <div className="space-y-5">
@@ -165,7 +186,13 @@ export function FirstBootSettings({
           <Field
             id="cfg-user"
             label="Username"
-            hint={config.username.trim() && config.username.trim() !== FACTORY_USER ? "The pixel account will be locked." : undefined}
+            hint={
+              knownFactoryUser && targetUser !== knownFactoryUser
+                ? `The ${knownFactoryUser} account will be locked.`
+                : !knownFactoryUser && config.username.trim() && targetUser !== FACTORY_USER
+                  ? "The default factory account will be locked."
+                  : undefined
+            }
           >
             <input
               id="cfg-user"
@@ -359,13 +386,13 @@ export function FirstBootSettings({
               >
                 Disable SSH password login
               </Check>
-              {config.disablePasswordAuth && (config.username.trim() || FACTORY_USER) === FACTORY_USER && !config.password && (
+              {config.disablePasswordAuth && isPossibleFactoryUser(targetUser, knownFactoryUser) && !config.password && (
                 <Check
                   checked={config.lockFactoryPassword}
                   onChange={(v) => set("lockFactoryPassword", v)}
                   description="Also stops the default password working on the USB serial console."
                 >
-                  Lock the factory <code>pixel</code> password
+                  Lock the factory <code>{knownFactoryUser ?? targetUser}</code> password
                 </Check>
               )}
             </Group>

@@ -39,6 +39,7 @@ export interface RootfsCapabilities {
   hasDockerCompose: boolean;
   hasDocker: boolean;
   deviceCodename: string | null;
+  factoryUser: string | null;
   cliLayout: FrigateCliLayout;
   supportsFrigateContainerOnly: boolean;
   supportsFrigateExternalOnly: boolean;
@@ -422,6 +423,9 @@ export class Ext4SeedWasm {
       const hasWave6VpuWorker = probeExt4RegularFile(store, "/usr/local/lib/headless-vpu/headless-vpu-worker");
       const rawDeviceMarker = readExt4SmallTextFile(store, "/etc/headless-phone/device");
       const deviceCodename = rawDeviceMarker ? rawDeviceMarker.trim().toLowerCase() || null : null;
+      const rawFactoryUser = readExt4SmallTextFile(store, "/etc/headless-phone/factory-user", 64);
+      const candFactoryUser = rawFactoryUser ? rawFactoryUser.trim() : "";
+      const factoryUser = /^[a-z_][a-z0-9_-]{0,31}$/.test(candFactoryUser) ? candFactoryUser : null;
       const hasDockerStack = hasDocker && hasDockerCompose;
       const supportsFrigateContainerOnly = hasDockerStack;
       const supportsFrigateExternalOnly =
@@ -443,6 +447,7 @@ export class Ext4SeedWasm {
         hasDockerCompose,
         hasDocker,
         deviceCodename,
+        factoryUser,
         cliLayout,
         supportsFrigateContainerOnly,
         supportsFrigateExternalOnly,

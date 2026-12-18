@@ -628,6 +628,40 @@ describe("UI multi-partition & non-GS101 device rendering", () => {
       />
     );
     expect(screen.getByText(/broadcasts Wi-Fi AP “PixelAP”/i)).toBeTruthy();
-    expect(screen.getAllByText(/ssh pixel@192\.168\.4\.1/).length).toBeGreaterThanOrEqual(2);
+    expect(screen.getAllByText(/ssh admin@192\.168\.4\.1/).length).toBeGreaterThanOrEqual(2);
+
+    // Unseeded completion honors probed factoryUser (e.g. legacy v0.6.0 pixel rootfs)
+    cleanup();
+    render(
+      <InstallStep
+        device={raven}
+        releases={[]}
+        imageSelection={createInitialImageSelection()}
+        config={createDefaultConfig()}
+        preflight={null}
+        preflightGatesSatisfied={true}
+        targetSlot="b"
+        client={new WebUsbFastbootClient()}
+        workerClient={() => ({}) as ImagePipelineClient}
+        onAbortWorker={vi.fn()}
+        onSweepScratch={vi.fn(async () => undefined)}
+        logs={[]}
+        outcome={{
+          slot: "b",
+          flashedPartitions: ["boot_b", "vendor_boot_b", "dtbo_b", "userdata"],
+          rebooted: true,
+          seedInjected: false,
+          fallbackHostname: "raven-a1b2c3",
+          factoryUser: "pixel",
+        }}
+        onFlashingChange={vi.fn()}
+        onAppendLog={vi.fn()}
+        onUncertainDisconnect={vi.fn()}
+        onComplete={vi.fn()}
+        onBack={vi.fn()}
+        onReset={vi.fn()}
+      />
+    );
+    expect(screen.getByText("ssh pixel@raven-a1b2c3.local")).toBeTruthy();
   });
 });

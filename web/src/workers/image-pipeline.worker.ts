@@ -10,6 +10,7 @@ import { buildBootBundleWantedFiles, finalizeBootBundle } from "../archive/boot-
 import { StreamingTarExtractor } from "../archive/tar";
 import {
   expectedFrigateCliLayoutForRef,
+  LEGACY_FACTORY_USER,
   supportsFlameFrigateForRef,
   supportsRangoFrigateForRef,
 } from "../config/schema";
@@ -36,6 +37,8 @@ import type {
 
 const SCRATCH_PREFIX = "headless-scratch-";
 const SCRATCH_SUFFIX = ".bin";
+/** Cap sparse resparse pieces at 256 MiB even on bootloaders advertising larger limits (e.g. 768 MiB on SM8450) for smoother USB transfers. */
+const MAX_WEBUSB_SPARSE_PIECE_BYTES = 256 * 1024 * 1024;
 
 let zstdDecoderPromise: Promise<ZstdStreamDecoder> | null = null;
 let ext4WasmPromise: Promise<Ext4SeedWasm> | null = null;
@@ -440,6 +443,16 @@ async function handlePrepareUserdata(
 
     let seedInjected = false;
     if (req.seedFiles) {
+      if (req.seedAccountCheck && !req.seedAccountCheck.hasCredentials) {
+        const imgFactory = capabilities.factoryUser ?? LEGACY_FACTORY_USER;
+        if (req.seedAccountCheck.username !== imgFactory) {
+          throw new Error(
+            `Account lockout prevented: this rootfs image's default user is '${imgFactory}', ` +
+              `but first-boot config targets '${req.seedAccountCheck.username}' with no password or SSH public key. ` +
+              `Go back to Configure and add an SSH public key or password (or set Username to '${imgFactory}').`
+          );
+        }
+      }
       postProgress({
         requestId: req.id,
         stage: "injecting",
@@ -458,7 +471,8 @@ async function handlePrepareUserdata(
       totalBytes: 1,
       detail: "Planning AOSP-compliant sparse chunks for fastboot max-download-size",
     });
-    activePieces = store.buildResparsePlan(req.maxDownloadSize);
+    const sparseMaxBytes = Math.min(req.maxDownloadSize, MAX_WEBUSB_SPARSE_PIECE_BYTES);
+    activePieces = store.buildResparsePlan(sparseMaxBytes);
 
     return {
       stats: store.getStats(crcVerified),
