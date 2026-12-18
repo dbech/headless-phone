@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { handleReleaseAsset, handleReleasesIndex } from "../functions/api/releases/_handlers";
+import { handleArchiveSha256, handleReleaseAsset, handleReleasesIndex } from "../functions/api/releases/_handlers";
+import { sha256Hex } from "../src/crypto/sha256";
 
 describe("Cloudflare Pages Functions: /api/releases & /api/releases/:tag/:asset", () => {
   it("normalizes GitHub releases, uses GITHUB_TOKEN only for metadata, and sets security headers", async () => {
@@ -191,5 +192,70 @@ describe("Cloudflare Pages Functions: /api/releases & /api/releases/:tag/:asset"
       { fetchImpl: redirectFetch, cache: null }
     );
     expect(resp.status).toBe(502);
+  });
+
+  it("resolves /api/archive-sha256/:ref via codeload.github.com and rejects mutable refs or bad redirects", async () => {
+    // Reject branch names, path traversal, and non-GET/HEAD methods
+    const badBranch = await handleArchiveSha256(
+      new Request("https://installer.example/api/archive-sha256/master"),
+      { ref: "master" },
+      { cache: null }
+    );
+    expect(badBranch.status).toBe(400);
+
+    const badPost = await handleArchiveSha256(
+      new Request("https://installer.example/api/archive-sha256/v0.6.0", { method: "POST" }),
+      { ref: "v0.6.0" },
+      { cache: null }
+    );
+    expect(badPost.status).toBe(405);
+
+    // Block redirect to non-codeload host
+    const evilFetch: typeof fetch = async () =>
+      new Response(null, { status: 302, headers: { Location: "https://evil.example/archive.tar.gz" } });
+    const blocked = await handleArchiveSha256(
+      new Request("https://installer.example/api/archive-sha256/v0.6.0"),
+      { ref: "v0.6.0" },
+      { fetchImpl: evilFetch, cache: null }
+    );
+    expect(blocked.status).toBe(502);
+
+    // Valid tag redirects github.com -> codeload.github.com and returns exact streaming SHA-256
+    const archiveBytes = new TextEncoder().encode("synthetic-tar-gz-payload-for-v0.6.0");
+    const expectedDigest = sha256Hex(archiveBytes);
+    const goodFetch: typeof fetch = async (input) => {
+      const url = String(input);
+      if (url.startsWith("https://github.com/")) {
+        return new Response(null, {
+          status: 302,
+          headers: { Location: "https://codeload.github.com/dbech/headless-phone/tar.gz/refs/tags/v0.6.0" },
+        });
+      }
+      expect(url).toBe("https://codeload.github.com/dbech/headless-phone/tar.gz/refs/tags/v0.6.0");
+      return new Response(archiveBytes, { status: 200, headers: { "Content-Type": "application/x-gzip" } });
+    };
+
+    const okTag = await handleArchiveSha256(
+      new Request("https://installer.example/api/archive-sha256/v0.6.0"),
+      { ref: "v0.6.0" },
+      { fetchImpl: goodFetch, cache: null }
+    );
+    expect(okTag.status).toBe(200);
+    expect(okTag.headers.get("Cache-Control")).toContain("max-age=3600");
+    expect(okTag.headers.get("X-Content-Type-Options")).toBe("nosniff");
+    const body = (await okTag.json()) as { ref: string; sha256: string; bytes: number };
+    expect(body.ref).toBe("v0.6.0");
+    expect(body.sha256).toBe(expectedDigest);
+    expect(body.bytes).toBe(archiveBytes.byteLength);
+
+    // Valid 40-char commit SHA gets immutable cache header
+    const commitSha = "a".repeat(40);
+    const okCommit = await handleArchiveSha256(
+      new Request(`https://installer.example/api/archive-sha256/${commitSha}`),
+      { ref: commitSha },
+      { fetchImpl: goodFetch, cache: null }
+    );
+    expect(okCommit.status).toBe(200);
+    expect(okCommit.headers.get("Cache-Control")).toContain("immutable");
   });
 });

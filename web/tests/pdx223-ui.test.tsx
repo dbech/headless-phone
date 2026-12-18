@@ -2,6 +2,7 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import App from "../src/App";
+import { clearArchiveSha256Cache } from "../src/api/releases";
 import { CliExportDialog } from "../src/components/CliExport";
 import { ConnectStep } from "../src/components/ConnectStep";
 import * as envMod from "../src/components/Environment";
@@ -14,6 +15,7 @@ import { createEmptyVbmetaSelection, createInitialImageSelection } from "../src/
 
 afterEach(() => {
   cleanup();
+  clearArchiveSha256Cache();
   vi.restoreAllMocks();
 });
 
@@ -526,5 +528,96 @@ describe("Sony Xperia 1 IV (pdx223 / XQ-CT72) UI flows", () => {
     expect(continueBtnBootOnly.disabled).toBe(true);
     fireEvent.click(bootOnlyGate);
     expect(continueBtnBootOnly.disabled).toBe(false);
+  });
+
+  it("auto-populates and hides source archive tag/SHA-256 when enabling Kismet (even in Local image files mode)", async () => {
+    const mockSha = "d5ea2bb31cb18518674de9175dd3e52ed45e4d5e17572155685b9b26f2ced77e";
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url === "/api/releases") {
+          return new Response(
+            JSON.stringify({
+              repository: "dbech/headless-phone",
+              fetchedAt: "2026-12-18T00:00:00Z",
+              releases: [
+                {
+                  tag: "v0.6.0",
+                  name: "headless-phone v0.6.0",
+                  prerelease: false,
+                  publishedAt: "2026-12-16T00:00:00Z",
+                  htmlUrl: "https://github.com/dbech/headless-phone/releases/tag/v0.6.0",
+                  targetCommitish: "master",
+                  checksums: null,
+                  devices: {
+                    pdx223: {
+                      codename: "pdx223",
+                      bootBundle: {
+                        id: 1,
+                        name: "headless-phone-boot-pdx223.tar.zst",
+                        size: 30_000_000,
+                        updatedAt: "2026-12-16T00:00:00Z",
+                        proxyUrl: "/api/releases/v0.6.0/headless-phone-boot-pdx223.tar.zst",
+                        githubUrl: "https://github.com/dbech/headless-phone/releases/download/v0.6.0/headless-phone-boot-pdx223.tar.zst",
+                        digest: null,
+                      },
+                      rootfs: {
+                        id: 2,
+                        name: "userdata-pdx223.simg.zst",
+                        size: 400_000_000,
+                        updatedAt: "2026-12-16T00:00:00Z",
+                        proxyUrl: "/api/releases/v0.6.0/userdata-pdx223.simg.zst",
+                        githubUrl: "https://github.com/dbech/headless-phone/releases/download/v0.6.0/userdata-pdx223.simg.zst",
+                        digest: null,
+                      },
+                      licenseDocs: [],
+                      sourceArchives: [],
+                    },
+                  },
+                },
+              ],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } }
+          );
+        }
+        if (url === "/api/archive-sha256/v0.6.0") {
+          return new Response(
+            JSON.stringify({
+              ref: "v0.6.0",
+              archiveUrl: "https://github.com/dbech/headless-phone/archive/v0.6.0.tar.gz",
+              sha256: mockSha,
+              bytes: 2_097_152,
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } }
+          );
+        }
+        return new Response("not found", { status: 404 });
+      })
+    );
+
+    render(<App />);
+    const deviceSelect = screen.getByRole("combobox", { name: "Phone" }) as HTMLSelectElement;
+    fireEvent.change(deviceSelect, { target: { value: "pdx223" } });
+    await screen.findByRole("combobox", { name: "Release" });
+
+    // Switch to Local image files mode, then toggle Kismet ON -> must auto-resolve v0.6.0 + SHA-256 with ZERO manual typing!
+    fireEvent.click(screen.getByText("Image options"));
+    fireEvent.click(screen.getByRole("switch", { name: /Use local image files/i }));
+    fireEvent.click(screen.getByText("More options"));
+    fireEvent.click(screen.getByRole("switch", { name: /Set up Kismet RF Observer/i }));
+
+    await waitFor(() => {
+      expect(screen.getByText(/Source archive pinned:/i)).toBeTruthy();
+      expect(screen.getByText(/d5ea2bb31cb1/i)).toBeTruthy();
+    });
+    // Raw manual inputs stay tucked away until user clicks "Customize tag/SHA", with zero validation errors!
+    expect(screen.queryByLabelText(/Source archive SHA-256/i)).toBeNull();
+    expect(screen.queryByText(/Kismet example bootstrap requires/i)).toBeNull();
+
+    // Clicking "Customize tag/SHA" reveals the populated fields for power users
+    fireEvent.click(screen.getByRole("button", { name: /Customize tag\/SHA/i }));
+    expect((screen.getByLabelText(/Pinned tag or commit/i) as HTMLInputElement).value).toBe("v0.6.0");
+    expect((screen.getByLabelText(/Source archive SHA-256/i) as HTMLInputElement).value).toBe(mockSha);
   });
 });

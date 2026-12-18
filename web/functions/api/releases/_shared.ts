@@ -8,6 +8,8 @@ export const GITHUB_REPO = "headless-phone";
 export const USER_AGENT = "headless-phone-web-installer/0.1";
 
 export const TAG_RE = /^v[0-9A-Za-z._-]{1,63}$/;
+export const COMMIT_SHA_RE = /^[0-9a-f]{40}$/;
+export const ARCHIVE_REF_RE = /^(?:v[0-9A-Za-z._-]{1,63}|[0-9a-f]{40})$/;
 export const ASSET_RE =
   /^(?:headless-phone-boot-[a-z0-9_-]+\.tar\.zst|userdata-[a-z0-9_-]+\.simg\.zst|SHA256SUMS\.txt|SOURCES-AND-LICENSES-[a-z0-9_-]+\.txt)$/;
 export const CACHE_BUST_RE = /^[0-9]{1,20}-[0-9]{1,15}$/;
@@ -16,6 +18,11 @@ export const ALLOWED_REDIRECT_HOSTS: ReadonlySet<string> = new Set([
   "github.com",
   "objects.githubusercontent.com",
   "release-assets.githubusercontent.com",
+]);
+
+export const ALLOWED_ARCHIVE_REDIRECT_HOSTS: ReadonlySet<string> = new Set([
+  "github.com",
+  "codeload.github.com",
 ]);
 
 export const MAX_REDIRECT_HOPS = 3;
@@ -47,7 +54,11 @@ export function jsonError(status: number, message: string): Response {
   return new Response(JSON.stringify({ error: message }), { status, headers });
 }
 
-export function assertAllowedRedirectUrl(rawUrl: string, baseUrl: string): URL {
+export function assertAllowedRedirectUrl(
+  rawUrl: string,
+  baseUrl: string,
+  allowedHosts: ReadonlySet<string> = ALLOWED_REDIRECT_HOSTS
+): URL {
   let resolved: URL;
   try {
     resolved = new URL(rawUrl, baseUrl);
@@ -57,7 +68,7 @@ export function assertAllowedRedirectUrl(rawUrl: string, baseUrl: string): URL {
   if (resolved.protocol !== "https:") {
     throw new Error(`Blocked non-HTTPS redirect target: ${resolved.protocol}`);
   }
-  if (!ALLOWED_REDIRECT_HOSTS.has(resolved.hostname.toLowerCase())) {
+  if (!allowedHosts.has(resolved.hostname.toLowerCase())) {
     throw new Error(`Blocked redirect to non-allowlisted host: ${resolved.hostname}`);
   }
   return resolved;
@@ -72,10 +83,12 @@ export async function fetchWithValidatedRedirects(
   options: {
     method: "GET" | "HEAD";
     fetchImpl?: typeof fetch;
+    allowedHosts?: ReadonlySet<string>;
   }
 ): Promise<Response> {
   const doFetch = options.fetchImpl ?? fetch;
-  let currentUrl = assertAllowedRedirectUrl(initialUrl, initialUrl).toString();
+  const hosts = options.allowedHosts ?? ALLOWED_REDIRECT_HOSTS;
+  let currentUrl = assertAllowedRedirectUrl(initialUrl, initialUrl, hosts).toString();
 
   for (let hop = 0; hop <= MAX_REDIRECT_HOPS; hop += 1) {
     const resp = await doFetch(currentUrl, {
@@ -97,7 +110,7 @@ export async function fetchWithValidatedRedirects(
       }
       // Drain/cancel redirect body before following next hop
       await resp.body?.cancel().catch(() => undefined);
-      currentUrl = assertAllowedRedirectUrl(location, currentUrl).toString();
+      currentUrl = assertAllowedRedirectUrl(location, currentUrl, hosts).toString();
       continue;
     }
 

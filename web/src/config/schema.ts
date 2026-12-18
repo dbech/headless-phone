@@ -213,8 +213,8 @@ export function parseApIpv4Cidr(raw: string): { ok: true; value: ParsedApIpv4Cid
   };
 }
 const CAMERA_TOKEN_RE = /^(?:wide|ultrawide|telephoto|tele|rear|front|front_outer|outer_front|front_inner|inner_front|0|1|0\.2|0\.3|0\.4|1\.5|1\.6)$/;
-const PINNED_REF_RE = /^(?:v[0-9A-Za-z._-]{1,63}|[0-9a-f]{40})$/;
-const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
+export const PINNED_REF_RE = /^(?:v[0-9A-Za-z._-]{1,63}|[0-9a-f]{40})$/;
+export const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
 const COMMIT_SHA_RE = /^[0-9a-f]{40}$/;
 
 export type ExpectedFrigateCliLayout = "descriptive" | "legacy" | null;

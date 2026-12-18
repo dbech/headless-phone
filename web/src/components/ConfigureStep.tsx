@@ -53,6 +53,7 @@ export function ConfigureStep({
           validation={validation}
           frigateBlockedTag={frigateBlockedTag}
           selectedReleaseTag={selectedReleaseTag}
+          releases={imageProps.releases}
         />
       )}
 

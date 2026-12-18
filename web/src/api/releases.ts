@@ -39,6 +39,68 @@ export interface ReleasesResponse {
   releases: ReleaseSummary[];
 }
 
+export interface ArchiveSha256Response {
+  ref: string;
+  archiveUrl: string;
+  sha256: string;
+  bytes: number;
+}
+
+const archiveSha256Cache = new Map<string, Promise<ArchiveSha256Response>>();
+
+export function clearArchiveSha256Cache(): void {
+  archiveSha256Cache.clear();
+}
+
+export async function fetchArchiveSha256(ref: string): Promise<ArchiveSha256Response> {
+  const cleanRef = ref.trim();
+  const cached = archiveSha256Cache.get(cleanRef);
+  if (cached) {
+    return cached;
+  }
+
+  const req = (async (): Promise<ArchiveSha256Response> => {
+    const resp = await fetch(`/api/archive-sha256/${encodeURIComponent(cleanRef)}`, {
+      method: "GET",
+      credentials: "same-origin",
+      headers: { Accept: "application/json" },
+    });
+    if (!resp.ok) {
+      let detail = `HTTP ${resp.status}`;
+      try {
+        const body = (await resp.json()) as { error?: string };
+        if (body.error) detail = body.error;
+      } catch {
+        // ignore non-JSON error
+      }
+      throw new Error(`Could not resolve source archive SHA-256 for ${cleanRef} (${detail}).`);
+    }
+    const data = (await resp.json()) as Partial<ArchiveSha256Response>;
+    if (
+      typeof data.sha256 !== "string" ||
+      !/^[0-9a-f]{64}$/i.test(data.sha256) ||
+      typeof data.ref !== "string" ||
+      data.ref !== cleanRef
+    ) {
+      throw new Error(`Invalid archive SHA-256 response for ${cleanRef}.`);
+    }
+    return {
+      ref: data.ref,
+      archiveUrl: typeof data.archiveUrl === "string" ? data.archiveUrl : "",
+      sha256: data.sha256.toLowerCase(),
+      bytes: typeof data.bytes === "number" ? data.bytes : 0,
+    };
+  })();
+
+  archiveSha256Cache.set(cleanRef, req);
+  req.catch(() => {
+    if (archiveSha256Cache.get(cleanRef) === req) {
+      archiveSha256Cache.delete(cleanRef);
+    }
+  });
+  return req;
+}
+
 export async function fetchReleases(): Promise<ReleasesResponse> {
   const resp = await fetch("/api/releases", {
     method: "GET",
