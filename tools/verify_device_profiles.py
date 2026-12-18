@@ -44,7 +44,7 @@ CORE_HARDWARE_CHECKS = (
 # never add new devices here (all newly promoted devices must pass every applicable Stage 7 check).
 PRE_GATE_GRANDFATHERED_CHECKS: dict[str, frozenset[str]] = {
     "rango": frozenset({"same_slot_ota_verified", "webusb_install_verified"}),
-    "pdx223": frozenset({"same_slot_ota_verified", "webusb_install_verified"}),
+    "pdx223": frozenset({"webusb_install_verified"}),
 }
 DOCS_VERIFIED_STATUS_LABELS = frozenset({"verified", "verified live"})
 DOCS_EXPERIMENTAL_STATUS_LABELS = frozenset(
@@ -86,6 +86,7 @@ LITERAL_FLAG_KEYS = frozenset(
 )
 FASTBOOT_PRODUCT_TOKEN_RE = re.compile(r"^[A-Za-z0-9._+-]{1,64}$")
 DTB_SYMBOL_TOKEN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]{0,63}$")
+ABL_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 DEVICES_JSON_RE = re.compile(r"""^DEVICES_JSON='(\[[^\n']*\])'(?:\s+#.*)?$""")
 
 BASH_CROSSCHECK_KEYS = (
@@ -106,6 +107,8 @@ BASH_CROSSCHECK_KEYS = (
     "DEVICE_VERIFICATION_STATUS",
     "BOOTCTRL_BACKEND",
     "BOOTCTRL_ALLOW_BOOTLOADERS",
+    "BOOTCTRL_ALLOW_ABL_SHA256",
+    "BOOTCTRL_ALLOW_XBL_SHA256",
     "BOOTCTRL_ALLOW_SLOT_SWITCH",
     "DEVICE_KERNEL_COMMIT",
 )
@@ -389,6 +392,8 @@ def validate_hardware_verification_record(
     allowed_bootloaders: list[str],
     is_ab: bool,
     source_label: str,
+    allowed_abl_sha256: list[str] | None = None,
+    allowed_xbl_sha256: list[str] | None = None,
 ) -> list[str]:
     """Validate a parsed hardware-verification.json dict against strict promotion rules."""
     errors: list[str] = []
@@ -543,6 +548,48 @@ def validate_hardware_verification_record(
             else "when cross-slot OTA switching is disabled",
         )
 
+    abl_hashes_env = list(allowed_abl_sha256 or [])
+    for idx, h in enumerate(abl_hashes_env):
+        if not ABL_SHA256_RE.fullmatch(h):
+            errors.append(
+                f"{source_label}: BOOTCTRL_ALLOW_ABL_SHA256[{idx}] must be a 64-char lowercase hex SHA-256 (got {h!r})"
+            )
+
+    xbl_hashes_env = list(allowed_xbl_sha256 or [])
+    for idx, h in enumerate(xbl_hashes_env):
+        if not ABL_SHA256_RE.fullmatch(h):
+            errors.append(
+                f"{source_label}: BOOTCTRL_ALLOW_XBL_SHA256[{idx}] must be a 64-char lowercase hex SHA-256 (got {h!r})"
+            )
+
+    tested_abl_hashes: list[str] = []
+    if "abl_sha256" in record:
+        abl_hashes_raw = record["abl_sha256"]
+        if not isinstance(abl_hashes_raw, list):
+            errors.append(f"{source_label}: abl_sha256 must be a JSON array of 64-char lowercase hex SHA-256 strings")
+        else:
+            for idx, item in enumerate(abl_hashes_raw):
+                if not isinstance(item, str) or not ABL_SHA256_RE.fullmatch(item.strip()):
+                    errors.append(
+                        f"{source_label}: abl_sha256[{idx}] must be a 64-char lowercase hex SHA-256 (got {item!r})"
+                    )
+                else:
+                    tested_abl_hashes.append(item.strip())
+
+    tested_xbl_hashes: list[str] = []
+    if "xbl_sha256" in record:
+        xbl_hashes_raw = record["xbl_sha256"]
+        if not isinstance(xbl_hashes_raw, list):
+            errors.append(f"{source_label}: xbl_sha256 must be a JSON array of 64-char lowercase hex SHA-256 strings")
+        else:
+            for idx, item in enumerate(xbl_hashes_raw):
+                if not isinstance(item, str) or not ABL_SHA256_RE.fullmatch(item.strip()):
+                    errors.append(
+                        f"{source_label}: xbl_sha256[{idx}] must be a 64-char lowercase hex SHA-256 (got {item!r})"
+                    )
+                else:
+                    tested_xbl_hashes.append(item.strip())
+
     if is_ab:
         if bootctrl_backend != "none":
             if not allowed_bootloaders:
@@ -551,8 +598,8 @@ def validate_hardware_verification_record(
                     "must pin at least one tested bootloader in BOOTCTRL_ALLOW_BOOTLOADERS"
                 )
             if allowed_bootloaders and tested_bootloaders:
-                allowed_set = {b.lower() for b in allowed_bootloaders}
-                tested_set = {b.lower() for b in tested_bootloaders}
+                allowed_set = set(allowed_bootloaders)
+                tested_set = set(tested_bootloaders)
                 if allowed_set != tested_set:
                     untested = sorted(allowed_set - tested_set)
                     missing_in_env = sorted(tested_set - allowed_set)
@@ -565,11 +612,33 @@ def validate_hardware_verification_record(
                         f"{source_label}: BOOTCTRL_ALLOW_BOOTLOADERS must exactly match hardware-tested "
                         f"bootloader_versions ({'; '.join(detail)})"
                     )
+            if abl_hashes_env or tested_abl_hashes or xbl_hashes_env or tested_xbl_hashes:
+                if abl_hashes_env != tested_abl_hashes:
+                    errors.append(
+                        f"{source_label}: BOOTCTRL_ALLOW_ABL_SHA256 must exactly match hardware-tested abl_sha256 in order"
+                    )
+                if xbl_hashes_env != tested_xbl_hashes:
+                    errors.append(
+                        f"{source_label}: BOOTCTRL_ALLOW_XBL_SHA256 must exactly match hardware-tested xbl_sha256 in order"
+                    )
+                if len(abl_hashes_env) != len(xbl_hashes_env):
+                    errors.append(
+                        f"{source_label}: BOOTCTRL_ALLOW_ABL_SHA256 and BOOTCTRL_ALLOW_XBL_SHA256 must have the same number of paired entries"
+                    )
+                if len(tested_abl_hashes) != len(tested_xbl_hashes):
+                    errors.append(
+                        f"{source_label}: abl_sha256 and xbl_sha256 must have the same number of paired entries"
+                    )
         else:
             if allowed_bootloaders:
                 errors.append(
                     f"{source_label}: device '{codename}' uses BOOTCTRL_BACKEND='none' "
                     "so BOOTCTRL_ALLOW_BOOTLOADERS must be empty"
+                )
+            if abl_hashes_env or tested_abl_hashes or xbl_hashes_env or tested_xbl_hashes:
+                errors.append(
+                    f"{source_label}: device '{codename}' uses BOOTCTRL_BACKEND='none' "
+                    "so BOOTCTRL_ALLOW_ABL_SHA256, BOOTCTRL_ALLOW_XBL_SHA256, abl_sha256, and xbl_sha256 must be empty"
                 )
     else:
         if bootctrl_backend != "none":
@@ -579,6 +648,11 @@ def validate_hardware_verification_record(
         if allowed_bootloaders:
             errors.append(
                 f"{source_label}: non-A/B device '{codename}' must keep BOOTCTRL_ALLOW_BOOTLOADERS empty"
+            )
+        if abl_hashes_env or tested_abl_hashes or xbl_hashes_env or tested_xbl_hashes:
+            errors.append(
+                f"{source_label}: non-A/B device '{codename}' must keep BOOTCTRL_ALLOW_ABL_SHA256, "
+                "BOOTCTRL_ALLOW_XBL_SHA256, abl_sha256, and xbl_sha256 empty"
             )
 
     return errors
@@ -695,6 +769,10 @@ def validate_device_profile_dir(
 
     allow_raw = parsed.get("BOOTCTRL_ALLOW_BOOTLOADERS", "")
     allowed_bootloaders = [item.strip() for item in allow_raw.split(",") if item.strip()]
+    allow_abl_raw = parsed.get("BOOTCTRL_ALLOW_ABL_SHA256", "")
+    allowed_abl_sha256 = [item.strip() for item in allow_abl_raw.split(",") if item.strip()]
+    allow_xbl_raw = parsed.get("BOOTCTRL_ALLOW_XBL_SHA256", "")
+    allowed_xbl_sha256 = [item.strip() for item in allow_xbl_raw.split(",") if item.strip()]
     expected_commit = _expected_kernel_commit(backend, parsed)
 
     hw_ver_path = device_dir / "hardware-verification.json"
@@ -731,6 +809,8 @@ def validate_device_profile_dir(
                         allowed_bootloaders=allowed_bootloaders,
                         is_ab=is_ab,
                         source_label=str(hw_ver_path),
+                        allowed_abl_sha256=allowed_abl_sha256,
+                        allowed_xbl_sha256=allowed_xbl_sha256,
                     )
                 )
     elif ver_status == "experimental":
@@ -742,6 +822,16 @@ def validate_device_profile_dir(
         if allowed_bootloaders:
             errors.append(
                 f"{env_path}: experimental device '{codename or dir_name}' must keep BOOTCTRL_ALLOW_BOOTLOADERS empty "
+                "until verified on real hardware"
+            )
+        if allowed_abl_sha256:
+            errors.append(
+                f"{env_path}: experimental device '{codename or dir_name}' must keep BOOTCTRL_ALLOW_ABL_SHA256 empty "
+                "until verified on real hardware"
+            )
+        if allowed_xbl_sha256:
+            errors.append(
+                f"{env_path}: experimental device '{codename or dir_name}' must keep BOOTCTRL_ALLOW_XBL_SHA256 empty "
                 "until verified on real hardware"
             )
         if hw_ver_path.is_file():

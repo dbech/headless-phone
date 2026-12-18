@@ -2,7 +2,7 @@
   "schema_version": 1,
   "device": "pdx223",
   "verified_on_real_hardware": true,
-  "verified_date": "2026-12-09",
+  "verified_date": "2026-12-18",
   "verified_by": "dbech",
   "hardware_units": "Sony Xperia 1 IV (XQ-CT72, Qualcomm SM8450, 12 GiB RAM, 256 GiB UFS 3.1)",
   "kernel_backend": "mainline",
@@ -14,10 +14,16 @@
   "has_vendor_kernel_boot": false,
   "has_dtbo": true,
   "avb_hash_footer": true,
-  "bootctrl_backend": "none",
+  "bootctrl_backend": "gpt-ab",
   "bootctrl_allow_slot_switch": false,
   "bootloader_versions": [
-    "8450-0001_X_Boot_SM8450_LA2.0"
+    "8450-0001_X_Boot_SM8450_LA2.0_U_205"
+  ],
+  "abl_sha256": [
+    "ac5c53a10f8e9acc5961ea405cfb7681e3446f90f2bb027aed47f8ec5f2f9808"
+  ],
+  "xbl_sha256": [
+    "809508ba6f31ce718ea29b41e16465eb441ef16201ab100b7ec9552c7df5c1b9"
   ],
   "fastboot_product": "XQ-CT72",
   "kernel_release": "7.3.8 (upstream mainline stable + SM8450 Nagara patches)",
@@ -28,10 +34,10 @@
     "networking_verified": true,
     "usb_recovery_console": true,
     "docker_verified": true,
-    "ab_bootctrl_verified": false,
-    "same_slot_ota_verified": false,
+    "ab_bootctrl_verified": true,
+    "same_slot_ota_verified": true,
     "webusb_install_verified": false,
     "cross_slot_ota_verified": false
   },
-  "notes": "Pre-gate shipped profile verified live on Sony Xperia 1 IV (XQ-CT72) running mainline Linux v7.3.8 + Debian 13 + Docker 29.10: UFS 3.1, microSD, OLED off, Wi-Fi 6E (ath11k_pci wlan0), Bluetooth 5.2/BLE (hci0), NFC (nfc0), SM8450 IPA v5.1 + QMI LOC GNSS (gnss-ctl), ALSA/AudioReach stereo audio, Adreno 730 headless DRM render, torch + RGB LEDs, all 5 buttons, USB-C dual-role + SDP charging, Qi RX telemetry, zero-blob runtime firmware staging, and live Kismet RF observer. Retains BOOTCTRL_BACKEND=none until gpt-ab is qualified on hardware; Stage 7 same-slot OTA rollback and physical Chromium WebUSB install remain false until recorded from a live run."
+  "notes": "Verified live on Sony Xperia 1 IV (XQ-CT72) running mainline Linux v7.3.8 + Debian 13 + Docker 29.10: UFS 3.1, microSD, OLED off, Wi-Fi 6E (ath11k_pci wlan0), Bluetooth 5.2/BLE (hci0), NFC (nfc0), SM8450 IPA v5.1 + QMI LOC GNSS (gnss-ctl), ALSA/AudioReach stereo audio, Adreno 730 headless DRM render, torch + RGB LEDs, all 5 buttons, USB-C dual-role + SDP charging, Qi RX telemetry, zero-blob runtime firmware staging, and live Kismet RF observer. On 2026-12-18 verified live: initramfs e2fsck -p clean boot and dirty JBD2 journal recovery after reboot -f (64 ms), brownout-guard critical low-battery systemctl poweroff (18 s clean shutdown), active-slot gpt-ab mark-boot-ok on /dev/sda (TA /dev/sda1 untouched before/after mark-boot-ok) across 7 consecutive cold boots + fastboot getvar slot-successful:a=yes / slot-retry-count:a=4, and same-slot os-upgrade apply -> cold boot -> rollback -> cold boot -> re-apply with stock Android slot b untouched (BOOTCTRL_ALLOW_SLOT_SWITCH=0, cross_slot_ota_verified=false). Boot-chain & fallback evidence for Sony ABL 8450-0001_X_Boot_SM8450_LA2.0_U_205 (which strips androidboot.bootloader and leaves SMEM appsbl empty): (1) UFS bBootLunEn=0x1 matches Boot LUN 1 (/dev/sdb unit_descriptor/boot_lun_id=0x01), whose Primary+Backup GPT binds xbl_a (lba 6..1895, Type GUID dea0ba2c-cbdd-4805-b4f9-f428251c3e98) with 3-image chained ELF + MBN v7 SHA-384 tables, runtime SMEM BOOT.MXF.2.0-01078-WAIPIO-1.90341.3 in verified PT_LOAD, all-zero trailing slack, and full chained-ELF SHA-256 809508ba6f31ce718ea29b41e16465eb441ef16201ab100b7ec9552c7df5c1b9 (covering all MBN signatures/certificates; distinct from xbl_b 63bf5f31... / BOOT.MXF.2.0-01090-WAIPIO-1.110390.2); (2) /dev/sda Primary+Backup GPT binds abl_a (lba 18598..18981) uniquely to Qualcomm active ABL Type GUID bd6928a1-4ce0-a038-4f3a-1495e3eddffb while abl_b holds PTN_INACTIVE_GUID 77036cd4-03d5-42bb-8ed1-37e5a88baa34, with all-zero trailing slack and signed ELF SHA-256 ac5c53a10f8e9acc5961ea405cfb7681e3446f90f2bb027aed47f8ec5f2f9808 (distinct from abl_b U_206 2402f00b...); (3) inspected signed abl_a UEFI FV confirms HandleActiveSlotUnbootable -> SetActiveSlot swaps GPT GUIDs + bBootLunEn and calls gRT->ResetSystem (Reboot Required), matching observed live retry-exhaustion fallback to slot b reporting version-bootloader=8450-0001_X_Boot_SM8450_LA2.0_U_206; (4) Linux enforces all boot-chain checks and positional (abl_sha256, xbl_sha256) pair matching before enabling gpt-ab writes. Physical Chromium WebUSB full userdata install remains false until verified on a wipeable unit."
 }

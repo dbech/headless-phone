@@ -287,6 +287,41 @@ export function isKnownKismetIncompatibleRef(ref: string): boolean {
   return minor < 4 || (minor === 4 && patch === 0);
 }
 
+/**
+ * Determine whether the selected image/release is known to ship automatic A/B
+ * boot-success marking (`mark-boot-ok`) in its rootfs `/etc/headless-phone/bootctrl.conf`:
+ *   - Returns `false` if the device disables bootctrl (`BOOTCTRL_BACKEND="none"`) or the
+ *     selected release predates the device's bootctrl qualification (e.g. `pdx223` `<= v0.6.0`).
+ *   - Returns `null` when rootfs bootctrl support cannot be verified (boot-only installs, which
+ *     keep the existing rootfs in place, or local images on devices with older `none` releases).
+ *   - Returns `true` when the selected rootfs is known to ship automatic boot-success marking.
+ */
+export function supportsAutoBootctrlForSelection(
+  device: { codename: string; bootctrlBackend: string },
+  mode: "release" | "local",
+  selectedReleaseTag: string | null,
+  bootOnly: boolean
+): boolean | null {
+  if (device.bootctrlBackend === "none") return false;
+  if (device.codename === "pdx223") {
+    if (bootOnly || mode === "local" || !selectedReleaseTag) return null;
+    const m =
+      /^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*))?(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$/.exec(
+        selectedReleaseTag.trim()
+      );
+    if (!m) return null;
+    const major = Number.parseInt(m[1]!, 10);
+    const minor = Number.parseInt(m[2]!, 10);
+    const patch = Number.parseInt(m[3]!, 10);
+    const prerelease = m[4];
+    if (major > 0) return true;
+    if (minor > 7) return true;
+    if (minor < 7) return false;
+    return patch > 0 || !prerelease;
+  }
+  return true;
+}
+
 export interface ConfigValidationResult {
   valid: boolean;
   errors: string[];

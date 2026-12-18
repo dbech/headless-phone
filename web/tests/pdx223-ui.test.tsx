@@ -1,11 +1,13 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import App from "../src/App";
 import { CliExportDialog } from "../src/components/CliExport";
 import { ConnectStep } from "../src/components/ConnectStep";
+import * as envMod from "../src/components/Environment";
 import { createDefaultConfig } from "../src/config/schema";
 import { WebUsbFastbootClient } from "../src/fastboot/client";
+import * as preflightMod from "../src/fastboot/preflight";
 import { evaluatePreflight } from "../src/fastboot/preflight";
 import { getDeviceProfile } from "../src/types/devices";
 import { createEmptyVbmetaSelection, createInitialImageSelection } from "../src/types/image-selection";
@@ -63,9 +65,9 @@ describe("Sony Xperia 1 IV (pdx223 / XQ-CT72) UI flows", () => {
       "Google Pixel 10 Pro Fold (rango)",
     ]);
 
-    // Switch to pdx223: Frigate NVR switch is disabled, Kismet switch is enabled, Battery charge-limit is hidden, and CLI export defaults to slot a
+    // Switch to pdx223: gpt-ab active-slot bootctrl is now verified (no bootctrl-disabled banner), Frigate NVR switch is disabled, Kismet switch is enabled, Battery charge-limit is hidden, and CLI export defaults to slot a
     fireEvent.change(deviceSelect, { target: { value: "pdx223" } });
-    expect(screen.getByText(/Automatic A\/B boot-success marking is not enabled yet/i)).toBeTruthy();
+    expect(screen.queryByText(/Automatic A\/B boot-success marking is not enabled yet/i)).toBeNull();
     fireEvent.click(screen.getByText("More options"));
     const frigateSwitch = screen.getByRole("switch", { name: /Set up Frigate NVR/i }) as HTMLInputElement;
     expect(frigateSwitch.disabled).toBe(true);
@@ -129,7 +131,7 @@ describe("Sony Xperia 1 IV (pdx223 / XQ-CT72) UI flows", () => {
         a: { slot: "a", successful: "yes", unbootable: "no", retryCount: "7" },
         b: { slot: "b", successful: "yes", unbootable: "no", retryCount: "7" },
       },
-      versionBootloader: "8450-0001_X_Boot_SM8450_LA2.0_U_200",
+      versionBootloader: "8450-0001_X_Boot_SM8450_LA2.0_U_205",
       versionBaseband: "",
       maxDownloadSize: 512 * 1024 * 1024,
       partitionSizes: {
@@ -161,7 +163,7 @@ describe("Sony Xperia 1 IV (pdx223 / XQ-CT72) UI flows", () => {
         isSwitchingSlot={false}
         needsBootloaderGate={false}
         needsVbmetaGate={true}
-        needsExperimentalGate={true}
+        needsExperimentalGate={false}
         gatesSatisfied={false}
         bootloaderRiskAcked={false}
         vbmetaAttested={false}
@@ -191,9 +193,9 @@ describe("Sony Xperia 1 IV (pdx223 / XQ-CT72) UI flows", () => {
     const productRow = screen.getByText(/Phone is a Sony Xperia 1 IV \(pdx223 · XQ-CT72\)/).closest("li")!;
     expect(productRow.querySelector('[aria-label="Pass"]')).toBeTruthy();
 
-    // Sony bootloader string is displayed cleanly without calling pdx223 an experimental device
+    // Verified Sony bootloader string on active slot a passes allowlist check with slot identified
     expect(
-      screen.getByText(/Bootloader \(8450-0001_X_Boot_SM8450_LA2\.0_U_200\) — automatic boot-success marking not enabled yet/)
+      screen.getByText(/Bootloader on slot a is supported \(8450-0001_X_Boot_SM8450_LA2\.0_U_205\)/)
     ).toBeTruthy();
 
     // AVB hash footer note is shown when vbmeta is skipped
@@ -215,7 +217,7 @@ describe("Sony Xperia 1 IV (pdx223 / XQ-CT72) UI flows", () => {
         a: { slot: "a", successful: "yes", unbootable: "no", retryCount: "7" },
         b: { slot: "b", successful: "yes", unbootable: "no", retryCount: "7" },
       },
-      versionBootloader: "8450-0001_X_Boot_SM8450_LA2.0_U_200",
+      versionBootloader: "8450-0001_X_Boot_SM8450_LA2.0_U_205",
       versionBaseband: "",
       maxDownloadSize: 512 * 1024 * 1024,
       partitionSizes: {
@@ -248,7 +250,7 @@ describe("Sony Xperia 1 IV (pdx223 / XQ-CT72) UI flows", () => {
         isSwitchingSlot={false}
         needsBootloaderGate={true}
         needsVbmetaGate={false}
-        needsExperimentalGate={true}
+        needsExperimentalGate={false}
         gatesSatisfied={false}
         bootloaderRiskAcked={false}
         vbmetaAttested={false}
@@ -336,5 +338,193 @@ describe("Sony Xperia 1 IV (pdx223 / XQ-CT72) UI flows", () => {
     );
     expect(screen.queryByText(/avb_footer\.py/)).toBeNull();
     expect(screen.queryByText(/--vbmeta/)).toBeNull();
+  });
+
+  it("gates older pdx223 releases (v0.6.0), boot-only mode, and observed stock slot-b U_206 mismatch through real App gates", async () => {
+    const makeRelease = (tag: string) => ({
+      tag,
+      name: tag,
+      prerelease: false,
+      publishedAt: "2026-12-18T00:00:00Z",
+      htmlUrl: `https://github.com/dbech/headless-phone/releases/tag/${tag}`,
+      checksums: {
+        name: "SHA256SUMS.txt",
+        size: 512,
+        downloadUrl: `/api/releases/download?tag=${tag}&asset=SHA256SUMS.txt`,
+      },
+      devices: {
+        pdx223: {
+          bootBundle: {
+            name: "headless-phone-boot-pdx223.tar.zst",
+            size: 10_000_000,
+            downloadUrl: `/api/releases/download?tag=${tag}&asset=headless-phone-boot-pdx223.tar.zst`,
+          },
+          rootfs: {
+            name: "userdata-pdx223.simg.zst",
+            size: 500_000_000,
+            downloadUrl: `/api/releases/download?tag=${tag}&asset=userdata-pdx223.simg.zst`,
+          },
+        },
+      },
+    });
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        new Response(
+          JSON.stringify({
+            repository: "dbech/headless-phone",
+            fetchedAt: "2026-12-18T00:00:00Z",
+            releases: [makeRelease("v0.7.0"), makeRelease("v0.6.0")],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        )
+      )
+    );
+    vi.spyOn(envMod, "useBrowserEnvironment").mockReturnValue({
+      webUsbSupported: true,
+      secureContext: true,
+      opfsSupported: false,
+      quotaBytes: 4 * 1024 * 1024 * 1024,
+      usageBytes: 0,
+      os: "linux",
+    });
+
+    let activeSlot: "a" | "b" = "b";
+    let activeBl = "8450-0001_X_Boot_SM8450_LA2.0_U_206";
+    let mockSessionId = 0;
+
+    vi.spyOn(WebUsbFastbootClient.prototype, "requestAndConnect").mockImplementation(async () => {
+      mockSessionId += 1;
+      return {} as USBDevice;
+    });
+    vi.spyOn(WebUsbFastbootClient.prototype, "sessionId", "get").mockImplementation(() => mockSessionId);
+    vi.spyOn(WebUsbFastbootClient.prototype, "sessionState", "get").mockImplementation(() =>
+      mockSessionId > 0 ? "connected" : "disconnected"
+    );
+    vi.spyOn(preflightMod, "runFastbootPreflight").mockImplementation(async (_client, dev) =>
+      evaluatePreflight({
+        device: dev,
+        usbSessionId: mockSessionId,
+        product: "XQ-CT72",
+        isUserspace: false,
+        unlocked: true,
+        slotCount: 2,
+        currentSlot: activeSlot,
+        slots: {
+          a: { slot: "a", successful: "no", unbootable: "no", retryCount: "4" },
+          b: { slot: "b", successful: "yes", unbootable: "no", retryCount: "7" },
+        },
+        versionBootloader: activeBl,
+        versionBaseband: "",
+        maxDownloadSize: 512 * 1024 * 1024,
+        partitionSizes: {
+          boot_a: 100663296,
+          vendor_boot_a: 100663296,
+          dtbo_a: 25165824,
+          vbmeta_a: 65536,
+          boot_b: 100663296,
+          vendor_boot_b: 100663296,
+          dtbo_b: 25165824,
+          vbmeta_b: 65536,
+          userdata: 200 * 1024 * 1024 * 1024,
+        },
+        serialno: "PDX223TEST01",
+      })
+    );
+
+    render(<App />);
+    const deviceSelect = screen.getByRole("combobox", { name: "Phone" }) as HTMLSelectElement;
+    fireEvent.change(deviceSelect, { target: { value: "pdx223" } });
+
+    const releaseSelect = (await screen.findByRole("combobox", { name: "Release" })) as HTMLSelectElement;
+    expect(releaseSelect.value).toBe("v0.7.0");
+    // v0.7.0 full install needs no legacy retry-countdown warning on Configure step.
+    expect(screen.queryByText(/predates automatic gpt-ab boot-success marking/i)).toBeNull();
+
+    // 1. Observed Sony stock state: slot b active (U_206), target slot a recommended ->
+    //    CheckRow warns (never Pass) and checkbox discloses BOTH unchecked slot a AND untested slot b U_206.
+    fireEvent.click(screen.getByRole("button", { name: /Continue/i }));
+    fireEvent.click(screen.getByRole("button", { name: /Connect phone/i }));
+
+    const blRow = (
+      await screen.findByText(
+        /Bootloader on active slot b \(8450-0001_X_Boot_SM8450_LA2\.0_U_206\) is untested, and target slot a's bootloader couldn't be checked/i
+      )
+    ).closest("li")!;
+    expect(blRow.querySelector('[aria-label="Warning"]')).toBeTruthy();
+    expect(blRow.querySelector('[aria-label="Pass"]')).toBeNull();
+
+    const blGateCheckbox = screen.getByLabelText(
+      /slot a's bootloader couldn't be checked in fastboot \(and active slot b's bootloader 8450-0001_X_Boot_SM8450_LA2\.0_U_206 is untested\)/i
+    ) as HTMLInputElement;
+    const userdataCheckbox = screen.getByLabelText(/Installing erases all data/i) as HTMLInputElement;
+    const continueBtn = screen.getByRole("button", { name: /Continue to Install/i }) as HTMLButtonElement;
+    expect(continueBtn.disabled).toBe(true);
+    // v0.7.0 full install has NO retry-countdown checkbox.
+    expect(screen.queryByLabelText(/count down slot retries/i)).toBeNull();
+
+    fireEvent.click(blGateCheckbox);
+    expect(continueBtn.disabled).toBe(true);
+    fireEvent.click(userdataCheckbox);
+    expect(continueBtn.disabled).toBe(false);
+
+    // 1b. Manually selecting Sony stock fallback slot b while slot b is active on U_206 MUST disclose
+    //     BOTH stock Android fallback overwrite AND active slot b's untested U_206 bootloader!
+    fireEvent.click(screen.getByRole("radio", { name: /^b$/i }));
+    const slotBActiveU206Gate = screen.getByLabelText(
+      /Slot b is kept as the stock Android fallback.*Active slot b's bootloader \(8450-0001_X_Boot_SM8450_LA2\.0_U_206\) is also untested/i
+    ) as HTMLInputElement;
+    expect(slotBActiveU206Gate.checked).toBe(false);
+    expect((screen.getByRole("button", { name: /Continue to Install/i }) as HTMLButtonElement).disabled).toBe(true);
+
+    // 2. Switch to v0.6.0 on Configure step -> retry-countdown warning appears AND ConnectStep gates install
+    //    EVEN when active slot a matches U_205!
+    fireEvent.click(screen.getByRole("button", { name: /^Back$/i }));
+    const releaseSelectBack = (await screen.findByRole("combobox", { name: "Release" })) as HTMLSelectElement;
+    fireEvent.change(releaseSelectBack, { target: { value: "v0.6.0" } });
+    expect(screen.getByText(/Release v0\.6\.0 predates automatic gpt-ab boot-success marking/i)).toBeTruthy();
+
+    activeSlot = "a";
+    activeBl = "8450-0001_X_Boot_SM8450_LA2.0_U_205";
+    fireEvent.click(screen.getByRole("button", { name: /Continue/i }));
+    fireEvent.click(screen.getByRole("button", { name: /Reconnect/i }));
+
+    await waitFor(() =>
+      expect(
+        screen.getByText(/Bootloader on slot a is supported \(8450-0001_X_Boot_SM8450_LA2\.0_U_205\)/)
+      ).toBeTruthy()
+    );
+    // 2b. Manually selecting Sony slot b while slot a is active MUST disclose BOTH stock fallback overwrite
+    //     AND that target slot b's bootloader couldn't be checked in fastboot!
+    fireEvent.click(screen.getByRole("radio", { name: /^b$/i }));
+    expect(
+      screen.getByLabelText(
+        /Slot b is kept as the stock Android fallback.*Slot b also isn't the currently active slot \(slot a is active\), so slot b's bootloader couldn't be checked in fastboot/i
+      )
+    ).toBeTruthy();
+    fireEvent.click(screen.getByRole("radio", { name: /^a/i }));
+
+    const v060Gate = screen.getByLabelText(/Release v0\.6\.0 predates automatic gpt-ab boot-success marking/i);
+    const continueBtnV060 = screen.getByRole("button", { name: /Continue to Install/i }) as HTMLButtonElement;
+    expect(continueBtnV060.disabled).toBe(true);
+    fireEvent.click(screen.getByLabelText(/Installing erases all data/i));
+    expect(continueBtnV060.disabled).toBe(true);
+    fireEvent.click(v060Gate);
+    expect(continueBtnV060.disabled).toBe(false);
+
+    // 3. Switch back to v0.7.0 + Boot-only -> boot-only retry warning & gate must trigger (existing rootfs unknown).
+    fireEvent.click(screen.getByRole("button", { name: /^Back$/i }));
+    fireEvent.change(await screen.findByRole("combobox", { name: "Release" }), { target: { value: "v0.7.0" } });
+    fireEvent.click(screen.getByText("Image options"));
+    fireEvent.click(screen.getByLabelText(/Boot images only/i));
+    expect(screen.getByText(/Boot-only installs on Sony Xperia 1 IV \(pdx223\) keep the existing rootfs/i)).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: /Continue/i }));
+    const bootOnlyGate = await screen.findByLabelText(/Boot-only installs on Sony Xperia 1 IV \(pdx223\) keep the existing rootfs/i);
+    const continueBtnBootOnly = screen.getByRole("button", { name: /Continue to Install/i }) as HTMLButtonElement;
+    expect(continueBtnBootOnly.disabled).toBe(true);
+    fireEvent.click(bootOnlyGate);
+    expect(continueBtnBootOnly.disabled).toBe(false);
   });
 });

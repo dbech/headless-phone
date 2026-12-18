@@ -357,6 +357,30 @@ class TestVerifyDeviceProfiles(unittest.TestCase):
                 errors = vdp.validate_device_profile_dir(dev_dir, base_versions, crosscheck_bash=False)
                 self.assertTrue(any(check in e for e in errors), f"expected {check} error, got: {errors}")
 
+    def test_pdx223_enforces_same_slot_ota_and_gpt_ab(self) -> None:
+        self.assertNotIn("same_slot_ota_verified", vdp.PRE_GATE_GRANDFATHERED_CHECKS.get("pdx223", frozenset()))
+        base_versions = vdp.parse_env_file(
+            (REPO_ROOT / "kernel" / "VERSIONS.env").read_text("utf-8"),
+            strict=False,
+            source_label="kernel/VERSIONS.env",
+        )
+        pdx_env = (REPO_ROOT / "devices" / "pdx223" / "device.env").read_text("utf-8").splitlines()
+        pdx_rec = json.loads((REPO_ROOT / "devices" / "pdx223" / "hardware-verification.json").read_text("utf-8"))
+        self.assertEqual(pdx_rec["bootctrl_backend"], "gpt-ab")
+        self.assertFalse(pdx_rec["bootctrl_allow_slot_switch"])
+        self.assertTrue(pdx_rec["required_checks"]["ab_bootctrl_verified"])
+        self.assertTrue(pdx_rec["required_checks"]["same_slot_ota_verified"])
+
+        # Turning same_slot_ota_verified back to False must now fail closed on pdx223.
+        bad_rec = dict(pdx_rec)
+        bad_checks = dict(pdx_rec["required_checks"])
+        bad_checks["same_slot_ota_verified"] = False
+        bad_rec["required_checks"] = bad_checks
+        with tempfile.TemporaryDirectory() as td:
+            dev_dir = _write_synthetic_device(pathlib.Path(td), "pdx223", pdx_env, record=bad_rec)
+            errors = vdp.validate_device_profile_dir(dev_dir, base_versions, crosscheck_bash=False)
+            self.assertTrue(any("same_slot_ota_verified" in e for e in errors), errors)
+
     def test_verified_none_bootctrl_ab_device_like_pdx223(self) -> None:
         base_versions = {"MAINLINE_KERNEL_COMMIT": "v7.3.8"}
         with tempfile.TemporaryDirectory() as td:
@@ -534,6 +558,164 @@ class TestVerifyDeviceProfiles(unittest.TestCase):
             self.assertTrue(any("must keep BOOTCTRL_BACKEND='none'" in e for e in errors), errors)
             self.assertTrue(any("must keep BOOTCTRL_ALLOW_BOOTLOADERS empty" in e for e in errors), errors)
             self.assertTrue(any("verified_on_real_hardware is true" in e for e in errors), errors)
+
+    def test_bootloader_exact_case_and_abl_sha256_gates(self) -> None:
+        base_versions = {"GRAPHENEOS_KERNEL_6_1_COMMIT": "0123456789abcdef0123456789abcdef01234567"}
+        good_hash = "a" * 64
+        other_hash = "b" * 64
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+
+            # 1. Exact-case drift between device.env BOOTCTRL_ALLOW_BOOTLOADERS and hardware-verification.json fails.
+            case_dir = _write_synthetic_device(
+                root,
+                "casedev",
+                [
+                    'DEVICE_CODENAME="casedev"',
+                    'DEVICE_NAME="Case Test"',
+                    'KERNEL_BACKEND="grapheneos-6.1"',
+                    'BOOT_HEADER_VERSION="4"',
+                    'DEVICE_VERIFICATION_STATUS="verified"',
+                    'BOOTCTRL_BACKEND="gpt-ab"',
+                    'BOOTCTRL_ALLOW_BOOTLOADERS="TEST-BL-1.0"',
+                ],
+                record=_make_valid_verified_record(
+                    device="casedev",
+                    fastboot_product="casedev",
+                    bootctrl_backend="gpt-ab",
+                    bootloader_versions=["test-bl-1.0"],
+                ),
+            )
+            case_errs = vdp.validate_device_profile_dir(case_dir, base_versions, crosscheck_bash=False)
+            self.assertTrue(any("BOOTCTRL_ALLOW_BOOTLOADERS must exactly match" in e for e in case_errs), case_errs)
+
+            # 2. Matching paired BOOTCTRL_ALLOW_ABL_SHA256 + BOOTCTRL_ALLOW_XBL_SHA256 <-> abl_sha256 + xbl_sha256 passes.
+            xbl_hash = "c" * 64
+            ok_dir = _write_synthetic_device(
+                root,
+                "ablok",
+                [
+                    'DEVICE_CODENAME="ablok"',
+                    'DEVICE_NAME="ABL OK"',
+                    'KERNEL_BACKEND="grapheneos-6.1"',
+                    'BOOT_HEADER_VERSION="4"',
+                    'DEVICE_VERIFICATION_STATUS="verified"',
+                    'BOOTCTRL_BACKEND="gpt-ab"',
+                    'BOOTCTRL_ALLOW_BOOTLOADERS="test-bl-1.0"',
+                    f'BOOTCTRL_ALLOW_ABL_SHA256="{good_hash}"',
+                    f'BOOTCTRL_ALLOW_XBL_SHA256="{xbl_hash}"',
+                ],
+                record=_make_valid_verified_record(
+                    device="ablok",
+                    fastboot_product="ablok",
+                    bootctrl_backend="gpt-ab",
+                    abl_sha256=[good_hash],
+                    xbl_sha256=[xbl_hash],
+                ),
+            )
+            self.assertEqual(vdp.validate_device_profile_dir(ok_dir, base_versions, crosscheck_bash=False), [])
+
+            # 2b. Unpaired BOOTCTRL_ALLOW_ABL_SHA256 without BOOTCTRL_ALLOW_XBL_SHA256 fails.
+            unpaired_dir = _write_synthetic_device(
+                root,
+                "ablunpaired",
+                [
+                    'DEVICE_CODENAME="ablunpaired"',
+                    'DEVICE_NAME="ABL Unpaired"',
+                    'KERNEL_BACKEND="grapheneos-6.1"',
+                    'BOOT_HEADER_VERSION="4"',
+                    'DEVICE_VERIFICATION_STATUS="verified"',
+                    'BOOTCTRL_BACKEND="gpt-ab"',
+                    'BOOTCTRL_ALLOW_BOOTLOADERS="test-bl-1.0"',
+                    f'BOOTCTRL_ALLOW_ABL_SHA256="{good_hash}"',
+                ],
+                record=_make_valid_verified_record(
+                    device="ablunpaired",
+                    fastboot_product="ablunpaired",
+                    bootctrl_backend="gpt-ab",
+                    abl_sha256=[good_hash],
+                ),
+            )
+            unpaired_errs = vdp.validate_device_profile_dir(unpaired_dir, base_versions, crosscheck_bash=False)
+            self.assertTrue(any("same number of paired entries" in e for e in unpaired_errs), unpaired_errs)
+
+            # 3. Mismatched or malformed (uppercase/short) abl_sha256 / xbl_sha256 fails.
+            bad_abl_dir = _write_synthetic_device(
+                root,
+                "ablbad",
+                [
+                    'DEVICE_CODENAME="ablbad"',
+                    'DEVICE_NAME="ABL Bad"',
+                    'KERNEL_BACKEND="grapheneos-6.1"',
+                    'BOOT_HEADER_VERSION="4"',
+                    'DEVICE_VERIFICATION_STATUS="verified"',
+                    'BOOTCTRL_BACKEND="gpt-ab"',
+                    'BOOTCTRL_ALLOW_BOOTLOADERS="test-bl-1.0"',
+                    f'BOOTCTRL_ALLOW_ABL_SHA256="{good_hash.upper()}"',
+                    f'BOOTCTRL_ALLOW_XBL_SHA256="{xbl_hash.upper()}"',
+                ],
+                record=_make_valid_verified_record(
+                    device="ablbad",
+                    fastboot_product="ablbad",
+                    bootctrl_backend="gpt-ab",
+                    abl_sha256=[other_hash],
+                    xbl_sha256=[other_hash],
+                ),
+            )
+            bad_errs = vdp.validate_device_profile_dir(bad_abl_dir, base_versions, crosscheck_bash=False)
+            self.assertTrue(any("BOOTCTRL_ALLOW_ABL_SHA256[0] must be a 64-char lowercase hex" in e for e in bad_errs), bad_errs)
+            self.assertTrue(any("BOOTCTRL_ALLOW_XBL_SHA256[0] must be a 64-char lowercase hex" in e for e in bad_errs), bad_errs)
+            self.assertTrue(any("BOOTCTRL_ALLOW_ABL_SHA256 must exactly match" in e for e in bad_errs), bad_errs)
+            self.assertTrue(any("BOOTCTRL_ALLOW_XBL_SHA256 must exactly match" in e for e in bad_errs), bad_errs)
+
+            # 4. Explicit `"abl_sha256": null` / `"xbl_sha256": null` MUST be rejected (parity with web/scripts/sync-devices.mjs).
+            null_abl_dir = _write_synthetic_device(
+                root,
+                "ablnull",
+                [
+                    'DEVICE_CODENAME="ablnull"',
+                    'DEVICE_NAME="ABL Null"',
+                    'KERNEL_BACKEND="grapheneos-6.1"',
+                    'BOOT_HEADER_VERSION="4"',
+                    'DEVICE_VERIFICATION_STATUS="verified"',
+                    'BOOTCTRL_BACKEND="gpt-ab"',
+                    'BOOTCTRL_ALLOW_BOOTLOADERS="test-bl-1.0"',
+                ],
+                record=_make_valid_verified_record(
+                    device="ablnull",
+                    fastboot_product="ablnull",
+                    bootctrl_backend="gpt-ab",
+                    abl_sha256=None,
+                    xbl_sha256=None,
+                ),
+            )
+            null_errs = vdp.validate_device_profile_dir(null_abl_dir, base_versions, crosscheck_bash=False)
+            self.assertTrue(any("abl_sha256 must be a JSON array" in e for e in null_errs), null_errs)
+            self.assertTrue(any("xbl_sha256 must be a JSON array" in e for e in null_errs), null_errs)
+
+            # 5. Experimental device setting BOOTCTRL_ALLOW_ABL_SHA256 or BOOTCTRL_ALLOW_XBL_SHA256 fails.
+            exp_abl_dir = _write_synthetic_device(
+                root,
+                "ablexp",
+                [
+                    'DEVICE_CODENAME="ablexp"',
+                    'DEVICE_NAME="ABL Exp"',
+                    'KERNEL_BACKEND="grapheneos-6.1"',
+                    'BOOT_HEADER_VERSION="4"',
+                    'DEVICE_VERIFICATION_STATUS="experimental"',
+                    'BOOTCTRL_BACKEND="none"',
+                    f'BOOTCTRL_ALLOW_ABL_SHA256="{good_hash}"',
+                    f'BOOTCTRL_ALLOW_XBL_SHA256="{xbl_hash}"',
+                ],
+                record=None,
+            )
+            exp_errs = vdp.validate_device_profile_dir(exp_abl_dir, base_versions, crosscheck_bash=False)
+            self.assertTrue(any("BOOTCTRL_ALLOW_ABL_SHA256 empty" in e for e in exp_errs), exp_errs)
+            self.assertTrue(any("BOOTCTRL_ALLOW_XBL_SHA256 empty" in e for e in exp_errs), exp_errs)
+
+            # 5. pdx223 same_slot_ota_verified is no longer grandfathered (must be true).
+            self.assertNotIn("same_slot_ota_verified", vdp.PRE_GATE_GRANDFATHERED_CHECKS.get("pdx223", frozenset()))
+            self.assertIn("webusb_install_verified", vdp.PRE_GATE_GRANDFATHERED_CHECKS.get("pdx223", frozenset()))
 
     def test_docs_table_and_ci_matrix_gates(self) -> None:
         with tempfile.TemporaryDirectory() as td:

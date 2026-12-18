@@ -23,12 +23,14 @@ License: AGPL-3.0-only
 
 from __future__ import annotations
 
+import hashlib
 import os
 import pathlib
 import re
 import stat
 import struct
 import sys
+import uuid
 import zlib
 from collections.abc import Callable
 from typing import Any
@@ -80,6 +82,19 @@ SUPPORTED_BACKENDS = ("devinfo", "gpt-ab", "bcb")
 
 SLOT_SUFFIX_RE = re.compile(r'(?:^|\s)androidboot\.slot_suffix\s*=\s*"?([^"\s]+)"?(?=$|\s)')
 BOOTLOADER_RE = re.compile(r'(?:^|\s)androidboot\.bootloader\s*=\s*"?([^"\s]+)"?(?=$|\s)')
+DEFAULT_BOOT_SOURCES: tuple[str, ...] = ("/proc/cmdline", "/proc/bootconfig")
+ABL_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+ABL_MAX_ELF_SIZE = 16 * 1024 * 1024  # 16 MiB bounded read for signed abl_<slot> ELF hashing
+XBL_MAX_SCAN_SIZE = 16 * 1024 * 1024  # 16 MiB bounded scan for runtime SMEM XBL version match
+# Qualcomm UEFI XBL / AOSP hardware/qcom/bootctrl (gpt-utils.h) GPT Partition Type GUIDs:
+# Boot LUN GPT locates xbl_<slot> by GPT_QCOM_XBL_TYPE_GUID; LUN 0 GPT locates the active
+# ABL FV partition by gEfiAblPartitionTypeGuid while inactive slots hold PTN_INACTIVE_GUID
+# until ABL/fastboot swaps PTN_SWAP_LIST + bBootLunEn and reboots.
+GPT_QCOM_XBL_TYPE_GUID = uuid.UUID("dea0ba2c-cbdd-4805-b4f9-f428251c3e98").bytes_le
+GPT_QCOM_ABL_ACTIVE_TYPE_GUID = uuid.UUID("bd6928a1-4ce0-a038-4f3a-1495e3eddffb").bytes_le
+GPT_QCOM_INACTIVE_TYPE_GUID = uuid.UUID("77036cd4-03d5-42bb-8ed1-37e5a88baa34").bytes_le
+QCOM_SMEM_BOOT_INDEX_RE = re.compile(r"^[0-9]{2}:(.+)$")
+_ZERO_VERIFY_CHUNK = b"\x00" * 65536
 
 
 def normalize_slot(slot: int | str) -> int:
@@ -203,26 +218,1196 @@ def read_slot_suffix(
     return val
 
 
+def _is_valid_bootloader_token(val: str) -> bool:
+    return bool(val) and not any(ch == "," or ch == '"' or ord(ch) < 0x21 or ord(ch) >= 0x7F for ch in val)
+
+
+def _tokenize_cmdline(text: str) -> tuple[list[str], bool]:
+    """Tokenize /proc/cmdline following Linux lib/cmdline.c next_arg() double-quote rules."""
+    tokens: list[str] = []
+    cur: list[str] = []
+    in_quote = False
+    for ch in text:
+        if ch == '"':
+            in_quote = not in_quote
+            cur.append(ch)
+        elif not in_quote and ch in (" ", "\t", "\r", "\n", "\v", "\f"):
+            if cur:
+                tokens.append("".join(cur))
+                cur = []
+        else:
+            cur.append(ch)
+    if cur:
+        tokens.append("".join(cur))
+    return tokens, in_quote
+
+
+def _parse_cmdline_bootloader(text: str) -> tuple[set[str], bool]:
+    """Parse top-level androidboot.bootloader parameters from /proc/cmdline (ignoring quoted values of other keys)."""
+    found: set[str] = set()
+    malformed = False
+    tokens, unclosed_quote = _tokenize_cmdline(text)
+    if unclosed_quote and tokens and "androidboot.bootloader" in tokens[-1]:
+        malformed = True
+
+    for tok in tokens:
+        if "=" in tok:
+            raw_key, raw_val = tok.split("=", 1)
+        else:
+            raw_key, raw_val = tok, None
+
+        if raw_key == "androidboot.bootloader":
+            if raw_val is None:
+                malformed = True
+                continue
+            if raw_val.startswith('"') and raw_val.endswith('"') and len(raw_val) >= 2 and '"' not in raw_val[1:-1]:
+                val = raw_val[1:-1]
+            elif '"' in raw_val:
+                malformed = True
+                continue
+            else:
+                val = raw_val
+            if _is_valid_bootloader_token(val):
+                found.add(val)
+            else:
+                malformed = True
+        elif raw_key.replace('"', "") == "androidboot.bootloader":
+            # Reject quoted whole arguments (e.g. "androidboot.bootloader=...") or quoted keys fail-closed.
+            malformed = True
+
+    return found, malformed
+
+
+def _split_bootconfig_statements(text: str) -> tuple[list[str], bool]:
+    """Split /proc/bootconfig into top-level statements on unquoted newlines/semicolons, stripping comments."""
+    stmts: list[str] = []
+    cur: list[str] = []
+    quote_char: str | None = None
+    in_comment = False
+    for ch in text:
+        if in_comment:
+            if ch == "\n":
+                in_comment = False
+                if cur:
+                    stmts.append("".join(cur))
+                    cur = []
+            continue
+        if quote_char is not None:
+            cur.append(ch)
+            if ch == quote_char:
+                quote_char = None
+        elif ch in ('"', "'"):
+            quote_char = ch
+            cur.append(ch)
+        elif ch == "#":
+            in_comment = True
+        elif ch in ("\n", ";"):
+            if cur:
+                stmts.append("".join(cur))
+                cur = []
+        else:
+            cur.append(ch)
+    if cur:
+        stmts.append("".join(cur))
+    return stmts, quote_char is not None
+
+
+def _parse_bootconfig_bootloader(text: str) -> tuple[set[str], bool]:
+    """Parse top-level androidboot.bootloader assignments from /proc/bootconfig."""
+    found: set[str] = set()
+    malformed = False
+    stmts, unclosed_quote = _split_bootconfig_statements(text)
+    if unclosed_quote and stmts and "androidboot.bootloader" in stmts[-1]:
+        malformed = True
+
+    for stmt in stmts:
+        s = stmt.strip()
+        if not s:
+            continue
+        if "=" not in s:
+            if s.replace('"', "").replace("'", "") == "androidboot.bootloader":
+                malformed = True
+            continue
+        raw_key, raw_rhs = s.split("=", 1)
+        key = raw_key.strip()
+        rhs = raw_rhs.strip()
+        if key == "androidboot.bootloader":
+            if (
+                len(rhs) >= 2
+                and rhs[0] in ('"', "'")
+                and rhs[-1] == rhs[0]
+                and rhs[0] not in rhs[1:-1]
+            ):
+                val = rhs[1:-1]
+            elif '"' in rhs or "'" in rhs or any(ch.isspace() for ch in rhs):
+                malformed = True
+                continue
+            else:
+                val = rhs
+            if _is_valid_bootloader_token(val):
+                found.add(val)
+            else:
+                malformed = True
+        elif key.replace('"', "").replace("'", "") == "androidboot.bootloader":
+            malformed = True
+
+    return found, malformed
+
+
+def read_bootloader_version_detailed(
+    sources: tuple[str, ...] = DEFAULT_BOOT_SOURCES,
+    *,
+    log_prefix: str = "[headless-bootctrl]",
+) -> tuple[str | None, str]:
+    """Read androidboot.bootloader and return (value, status) in {'ok','absent','malformed','conflict'}."""
+    found: set[str] = set()
+    malformed = False
+    for path_str in sources:
+        p = pathlib.Path(path_str)
+        if not p.exists():
+            continue
+        if not p.is_file():
+            malformed = True
+            continue
+        try:
+            text = p.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            malformed = True
+            continue
+        if "bootconfig" in p.name.lower():
+            vals, bad = _parse_bootconfig_bootloader(text)
+        else:
+            vals, bad = _parse_cmdline_bootloader(text)
+        found.update(vals)
+        if bad:
+            malformed = True
+
+    if malformed:
+        print(f"{log_prefix} ERROR: malformed or empty androidboot.bootloader value in kernel boot params", file=sys.stderr)
+        return None, "malformed"
+    if len(found) > 1:
+        print(f"{log_prefix} ERROR: conflicting bootloader values across sources: {sorted(found)}", file=sys.stderr)
+        return None, "conflict"
+    if len(found) == 1:
+        return next(iter(found)), "ok"
+    return None, "absent"
+
+
 def read_bootloader_version(
-    sources: tuple[str, ...] = ("/proc/cmdline", "/proc/bootconfig"),
+    sources: tuple[str, ...] = DEFAULT_BOOT_SOURCES,
     *,
     log_prefix: str = "[headless-bootctrl]",
 ) -> str | None:
     """Read androidboot.bootloader and require unambiguous agreement across sources."""
-    found: set[str] = set()
-    for path_str in sources:
-        p = pathlib.Path(path_str)
-        if not p.is_file():
-            continue
-        text = p.read_text(encoding="utf-8", errors="replace")
-        found.update(parse_bootloader_text(text))
+    val, _ = read_bootloader_version_detailed(sources=sources, log_prefix=log_prefix)
+    return val
 
-    if not found:
-        return None
-    if len(found) > 1:
-        print(f"{log_prefix} ERROR: conflicting bootloader values across sources: {sorted(found)}", file=sys.stderr)
-        return None
-    return next(iter(found))
+
+def _verify_zero_tail_fd(
+    fd: int,
+    start_offset: int,
+    end_offset: int,
+    *,
+    label: str,
+) -> tuple[bool, str]:
+    """Verify every trailing byte in [start_offset, end_offset) is strictly 0x00."""
+    if start_offset < 0 or end_offset < start_offset:
+        return False, f"invalid trailing-zero bounds [{start_offset}..{end_offset}) on {label}"
+    cur = start_offset
+    remaining = end_offset - start_offset
+    while remaining > 0:
+        chunk_len = min(len(_ZERO_VERIFY_CHUNK), remaining)
+        piece = _read_exact_at(fd, cur, chunk_len)
+        if len(piece) != chunk_len:
+            return False, f"unexpected EOF verifying trailing zero slack on {label} at offset 0x{cur:x}"
+        if piece != _ZERO_VERIFY_CHUNK[:chunk_len]:
+            first_nz = next(i for i, b in enumerate(piece) if b != 0)
+            return (
+                False,
+                f"unexpected non-zero byte 0x{piece[first_nz]:02x} at offset 0x{cur + first_nz:x} after ELF extent on {label}",
+            )
+        cur += chunk_len
+        remaining -= chunk_len
+    return True, "ok"
+
+
+def hash_abl_elf_fd(
+    fd: int,
+    *,
+    base_offset: int = 0,
+    part_size: int | None = None,
+    label: str = "<abl>",
+) -> tuple[str | None, str]:
+    """Compute SHA-256 of the exact signed ELF extent on an open abl_<slot> partition or GPT disk slice.
+
+    Qualcomm SM8450 ABL (e.g. Sony Xperia 1 IV pdx223) is a signed ELF/MBN image stored on
+    `abl_a`/`abl_b` and verified by XBL/TZ before execution. Hashing the exact ELF extent
+    (header + program headers + all segments including MBN signature/certificates) and
+    requiring all remaining trailing slack bytes to be strictly 0x00 covers 100% of the
+    partition while keeping digests stable across zero-padded partition sizes.
+    """
+    if base_offset < 0:
+        return None, f"invalid base_offset={base_offset} for ABL partition {label}"
+    total_size = get_block_device_size(fd)
+    if part_size is None:
+        eff_size = total_size - base_offset
+    else:
+        if part_size < 0 or base_offset + part_size > total_size:
+            return None, f"ABL slice [{base_offset}..{base_offset + part_size}) exceeds disk size {total_size} on {label}"
+        eff_size = part_size
+    if eff_size < 64:
+        return None, f"ABL partition {label} is too small ({eff_size} bytes)"
+    if eff_size > ABL_MAX_ELF_SIZE:
+        return None, f"ABL partition {label} size ({eff_size} bytes) exceeds bounded scan limit ({ABL_MAX_ELF_SIZE})"
+    limit = eff_size
+
+    ehdr = _read_exact_at(fd, base_offset, 64)
+    if len(ehdr) < 64 or ehdr[:4] != b"\x7fELF":
+        return None, f"ABL partition {label} does not start with ELF magic"
+    ei_class = ehdr[4]
+    ei_data = ehdr[5]
+    if ei_data != 1:
+        return None, f"ABL partition {label} has unsupported ELF endianness ({ei_data})"
+
+    if ei_class == 1:  # ELF32
+        e_phoff = struct.unpack_from("<I", ehdr, 28)[0]
+        e_phentsize, e_phnum = struct.unpack_from("<HH", ehdr, 42)
+        min_ehdr = 52
+        expected_phentsize = 32
+    elif ei_class == 2:  # ELF64
+        e_phoff = struct.unpack_from("<Q", ehdr, 32)[0]
+        e_phentsize, e_phnum = struct.unpack_from("<HH", ehdr, 54)
+        min_ehdr = 64
+        expected_phentsize = 56
+    else:
+        return None, f"ABL partition {label} has unsupported ELF class ({ei_class})"
+
+    if e_phentsize != expected_phentsize or e_phnum < 1 or e_phnum > 128 or e_phoff < min_ehdr:
+        return None, (
+            f"ABL partition {label} has invalid ELF program header table "
+            f"(phoff={e_phoff}, phentsize={e_phentsize}, phnum={e_phnum})"
+        )
+    ph_size = e_phnum * e_phentsize
+    ph_end = e_phoff + ph_size
+    if ph_end > limit:
+        return None, f"ABL partition {label} ELF program headers exceed bounds ({ph_end} > {limit})"
+
+    ph_bytes = _read_exact_at(fd, base_offset + e_phoff, ph_size)
+    if len(ph_bytes) != ph_size:
+        return None, f"short read of ELF program headers on {label}"
+
+    elf_end = ph_end
+    for idx in range(e_phnum):
+        off = idx * e_phentsize
+        if ei_class == 1:
+            _, p_offset, _, _, p_filesz = struct.unpack_from("<IIIII", ph_bytes, off)
+        else:
+            _, _, p_offset, _, _, p_filesz = struct.unpack_from("<IIQQQQ", ph_bytes, off)
+        if p_filesz == 0:
+            continue
+        seg_end = p_offset + p_filesz
+        if seg_end > limit:
+            return None, f"ABL partition {label} ELF segment {idx} exceeds bounds ({seg_end} > {limit})"
+        if seg_end > elf_end:
+            elf_end = seg_end
+
+    if elf_end <= 0 or elf_end > limit:
+        return None, f"ABL partition {label} computed invalid ELF extent ({elf_end})"
+
+    tail_ok, tail_err = _verify_zero_tail_fd(fd, base_offset + elf_end, base_offset + eff_size, label=label)
+    if not tail_ok:
+        return None, tail_err
+
+    hasher = hashlib.sha256()
+    cur_off = base_offset
+    remaining = elf_end
+    while remaining > 0:
+        piece = _read_exact_at(fd, cur_off, min(65536, remaining))
+        if not piece:
+            return None, f"unexpected EOF while hashing ABL ELF on {label} ({elf_end - remaining}/{elf_end})"
+        hasher.update(piece)
+        cur_off += len(piece)
+        remaining -= len(piece)
+    return hasher.hexdigest(), f"abl-elf({label}, {elf_end} bytes)"
+
+
+def _read_regular_small_file(path: pathlib.Path, *, max_bytes: int = 256) -> tuple[bytes | None, str]:
+    """Safely read a small regular file with O_NOFOLLOW | O_NONBLOCK (rejecting symlinks/FIFOs/devices)."""
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+    try:
+        fd = os.open(str(path), flags)
+    except OSError as exc:
+        return None, f"failed to open {path}: {exc}"
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None, f"{path} is not a regular file"
+        data = os.read(fd, max_bytes + 1)
+        if len(data) > max_bytes:
+            return None, f"{path} exceeds {max_bytes}-byte bound"
+        return data, "ok"
+    except OSError as exc:
+        return None, f"failed to read {path}: {exc}"
+    finally:
+        os.close(fd)
+
+
+def _read_ufs_boot_lun_enabled(
+    boot_device: str,
+    *,
+    sysfs_dir: pathlib.Path = pathlib.Path("/sys"),
+    boot_lun_path: pathlib.Path | None = None,
+) -> tuple[int | None, str]:
+    """Read standard Linux ufshcd attributes/boot_lun_enabled (1=Boot LUN A, 2=Boot LUN B)."""
+    target = boot_lun_path
+    if target is None:
+        if not boot_device or "/" in boot_device or "\\" in boot_device or boot_device in (".", ".."):
+            return None, f"invalid BOOT_DEVICE {boot_device!r} for UFS bBootLunEn lookup"
+        target = sysfs_dir / "bus" / "platform" / "devices" / boot_device / "attributes" / "boot_lun_enabled"
+    raw, err = _read_regular_small_file(target, max_bytes=64)
+    if raw is None:
+        return None, f"UFS bBootLunEn unreadable ({err})"
+    text = raw.decode("ascii", errors="replace").strip()
+    try:
+        lun = int(text, 0)
+    except ValueError:
+        return None, f"invalid UFS bBootLunEn value {text!r} in {target}"
+    if lun not in (1, 2):
+        return None, f"unexpected UFS bBootLunEn={lun} in {target} (expected 1 or 2)"
+    return lun, str(target)
+
+
+def _validate_abl_entries_in_gpt_copy(
+    copy: dict[str, Any],
+    *,
+    slot_idx: int,
+    side: str,
+    disk_path: pathlib.Path,
+) -> tuple[tuple[int, int, bytes] | None, str]:
+    """Validate unique active abl_<slot> and inactive abl_<other> Type GUIDs inside a validated GPT copy."""
+    active_abl_name = f"abl{slot_to_suffix(slot_idx)}"
+    inactive_abl_name = f"abl{slot_to_suffix(1 - slot_idx)}"
+    hdr = copy["hdr"]
+    entries = copy["entries"]
+    entry_size = hdr["entry_size"]
+    abl_entries: dict[str, list[tuple[bytes, bytes, int, int]]] = {"abl_a": [], "abl_b": []}
+    active_guid_holders: list[str] = []
+
+    for idx in range(hdr["num_entries"]):
+        off = idx * entry_size
+        entry = entries[off : off + entry_size]
+        tguid = bytes(entry[:16])
+        if tguid == b"\x00" * 16:
+            continue
+        uguid = bytes(entry[16:32])
+        p_first, p_last = struct.unpack_from("<QQ", entry, 32)
+        pname = _decode_gpt_entry_name(entry)
+        if pname in abl_entries:
+            abl_entries[pname].append((tguid, uguid, p_first, p_last))
+        if tguid == GPT_QCOM_ABL_ACTIVE_TYPE_GUID:
+            active_guid_holders.append(pname)
+
+    if len(abl_entries["abl_a"]) != 1 or len(abl_entries["abl_b"]) != 1:
+        return None, f"{side} GPT on {disk_path} missing unique abl_a/abl_b entries"
+    act_tguid, act_uguid, act_first, act_last = abl_entries[active_abl_name][0]
+    inact_tguid, _, _, _ = abl_entries[inactive_abl_name][0]
+    if act_tguid != GPT_QCOM_ABL_ACTIVE_TYPE_GUID:
+        return (
+            None,
+            f"{side} GPT on {disk_path}: {active_abl_name} does not hold active Qualcomm ABL Type GUID",
+        )
+    if inact_tguid != GPT_QCOM_INACTIVE_TYPE_GUID:
+        return (
+            None,
+            f"{side} GPT on {disk_path}: {inactive_abl_name} does not hold Qualcomm inactive Type GUID",
+        )
+    if active_guid_holders != [active_abl_name]:
+        return (
+            None,
+            f"{side} GPT on {disk_path}: active Qualcomm ABL Type GUID holders={active_guid_holders!r} != [{active_abl_name!r}]",
+        )
+    return (act_first, act_last, act_uguid), "ok"
+
+
+def _verify_interrupted_gpt_ab_partner(
+    fd: int,
+    *,
+    valid_copy: dict[str, Any],
+    valid_is_primary: bool,
+    slot_idx: int,
+    sector_size: int,
+    total_sectors: int,
+    disk_path: pathlib.Path,
+) -> tuple[bool, str]:
+    """Prove an invalid partner GPT copy matches an interrupted mark_gpt_ab_fd/set_active_slot transaction.
+
+    Mirrors mark_gpt_ab_fd()'s strict recovery invariants so an interrupted power cut between
+    GPT entry-array and header writes (or a torn header write) does not lock out recovery,
+    while any unrelated corruption or modification outside boot_<slot> byte 54 still fails closed.
+    """
+    last_disk_lba = total_sectors - 1
+    hdr = valid_copy["hdr"]
+    entries = valid_copy["entries"]
+    arr_size = len(entries)
+    arr_sectors = valid_copy["arr_sectors"]
+    target_idx = valid_copy["slot_indices"][slot_idx][0]
+    target_off = target_idx * hdr["entry_size"] + GPT_AB_FLAG_OFFSET
+
+    if valid_is_primary:
+        # Mirror mark_gpt_ab_fd(): only interrupted mark_successful on backup in strict array-before-header order.
+        if entries[target_off] & GPT_AB_FLAG_SUCCESSFUL:
+            return False, f"backup GPT invalid while primary already shows successful=1 on {disk_path}"
+
+        post_entries = bytearray(entries)
+        post_entries[target_off] |= GPT_AB_FLAG_SUCCESSFUL
+
+        raw_bak_hdr = _read_exact_at(fd, last_disk_lba * sector_size, sector_size)
+        parsed_bak_hdr, _ = _parse_gpt_header_crc_only(raw_bak_hdr, sector_size=sector_size)
+        if parsed_bak_hdr is not None:
+            canonical_bak_arr_lba = last_disk_lba - arr_sectors
+            bak_lba_field = parsed_bak_hdr["partition_entry_lba"]
+            bak_lba_valid = (
+                (bak_lba_field > hdr["last_usable_lba"] and bak_lba_field + arr_sectors <= last_disk_lba)
+                or (
+                    bak_lba_field == 2
+                    and bak_lba_field + arr_sectors <= hdr["first_usable_lba"]
+                    and canonical_bak_arr_lba > hdr["last_usable_lba"]
+                )
+            )
+            bak_hdr_matches_static = (
+                parsed_bak_hdr["reserved"] == 0
+                and parsed_bak_hdr["my_lba"] == last_disk_lba
+                and parsed_bak_hdr["alternate_lba"] == 1
+                and all(parsed_bak_hdr[k] == hdr[k] for k in _GPT_STATIC_HEADER_KEYS)
+                and bak_lba_valid
+            )
+            if not bak_hdr_matches_static or parsed_bak_hdr["entries_crc32"] != hdr["entries_crc32"]:
+                return False, f"backup GPT header does not match pre-update CRC for interrupted mark_successful on {disk_path}"
+            bak_arr_lba = canonical_bak_arr_lba if bak_lba_field == 2 else bak_lba_field
+            if _read_exact_at(fd, bak_arr_lba * sector_size, arr_size) != bytes(post_entries):
+                return False, f"backup GPT entry array does not match post-update mark_successful entries on {disk_path}"
+            return True, "interrupted-mark_successful-backup-gpt"
+
+        bak_arr_lba = last_disk_lba - arr_sectors
+        if bak_arr_lba <= hdr["last_usable_lba"]:
+            return False, f"cannot locate backup GPT entry array on {disk_path}"
+        if _read_exact_at(fd, bak_arr_lba * sector_size, arr_size) != bytes(post_entries):
+            return False, f"corrupt backup GPT header without matching post-update entry array on {disk_path}"
+        return True, "interrupted-mark_successful-torn-backup-hdr"
+
+    # valid_is_primary is False: backup GPT is valid, primary GPT is invalid.
+    if not (entries[target_off] & GPT_AB_FLAG_SUCCESSFUL):
+        _, div_kind, _ = _detect_gpt_boundary_c(
+            fd,
+            bak=valid_copy,
+            sector_size=sector_size,
+            last_disk_lba=last_disk_lba,
+        )
+        if div_kind == "set_active_slot":
+            return True, "interrupted-set_active_slot-primary-gpt"
+        return False, f"primary GPT invalid and backup does not show committed mark_successful or set_active_slot on {disk_path}"
+
+    pre_update_entries = bytearray(entries)
+    pre_update_entries[target_off] &= ~GPT_AB_FLAG_SUCCESSFUL
+    pre_update_crc = zlib.crc32(pre_update_entries) & 0xFFFFFFFF
+
+    raw_pri_hdr = _read_exact_at(fd, sector_size, sector_size)
+    parsed_pri_hdr, _ = _parse_gpt_header_crc_only(raw_pri_hdr, sector_size=sector_size)
+    if parsed_pri_hdr is not None:
+        pri_hdr_matches_static = (
+            parsed_pri_hdr["reserved"] == 0
+            and parsed_pri_hdr["my_lba"] == 1
+            and parsed_pri_hdr["alternate_lba"] == last_disk_lba
+            and all(parsed_pri_hdr[k] == hdr[k] for k in _GPT_STATIC_HEADER_KEYS)
+            and parsed_pri_hdr["partition_entry_lba"] >= 2
+            and parsed_pri_hdr["partition_entry_lba"] + arr_sectors <= hdr["first_usable_lba"]
+        )
+        if not pri_hdr_matches_static or parsed_pri_hdr["entries_crc32"] != pre_update_crc:
+            return False, f"primary GPT header does not match pre-update CRC for interrupted mark_successful on {disk_path}"
+        pri_arr_lba = parsed_pri_hdr["partition_entry_lba"]
+        if _read_exact_at(fd, pri_arr_lba * sector_size, arr_size) != bytes(entries):
+            return False, f"primary GPT entry array does not match committed backup entries on {disk_path}"
+        return True, "interrupted-mark_successful-primary-gpt"
+
+    pri_arr_lba = 2
+    if pri_arr_lba + arr_sectors > hdr["first_usable_lba"]:
+        return False, f"cannot locate primary GPT entry array on {disk_path}"
+    if _read_exact_at(fd, pri_arr_lba * sector_size, arr_size) != bytes(entries):
+        return False, f"corrupt primary GPT header without matching committed backup entry array on {disk_path}"
+    return True, "interrupted-mark_successful-torn-primary-hdr"
+
+
+def _verify_gpt_and_hash_active_abl(
+    disk_path: pathlib.Path,
+    slot_idx: int,
+    *,
+    require_blkdev: bool = True,
+) -> tuple[str | None, str]:
+    """Validate Primary+Backup GPT active ABL binding (allowing strictly proven interrupted mark-boot-ok recovery) and hash abl_<slot>."""
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+    try:
+        fd = os.open(str(disk_path), flags)
+    except OSError as exc:
+        return None, f"failed to open GPT parent disk {disk_path}: {exc}"
+    try:
+        st = os.fstat(fd)
+        if require_blkdev:
+            if not stat.S_ISBLK(st.st_mode):
+                return None, f"GPT parent disk {disk_path} is not a block device"
+        else:
+            if not (stat.S_ISBLK(st.st_mode) or stat.S_ISREG(st.st_mode)):
+                return None, f"GPT parent disk {disk_path} is not a regular file or block device"
+
+        sector_size = detect_gpt_sector_size(fd, disk_path=disk_path)
+        if sector_size is None:
+            return None, f"could not determine GPT sector size on {disk_path}"
+        disk_size = get_block_device_size(fd)
+        if disk_size < sector_size * 6 or (disk_size % sector_size) != 0:
+            return None, f"invalid GPT disk size {disk_size} on {disk_path}"
+        total_sectors = disk_size // sector_size
+
+        active_abl_name = f"abl{slot_to_suffix(slot_idx)}"
+        inactive_abl_name = f"abl{slot_to_suffix(1 - slot_idx)}"
+
+        pri, pri_err = _validate_gpt_copy(fd, is_primary=True, sector_size=sector_size, total_sectors=total_sectors)
+        bak, bak_err = _validate_gpt_copy(fd, is_primary=False, sector_size=sector_size, total_sectors=total_sectors)
+
+        if pri is None and bak is None:
+            return None, f"ABL GPT binding failed on {disk_path}: {pri_err}; {bak_err}"
+
+        recovery_note = ""
+        if pri is not None and bak is not None:
+            for k in _GPT_STATIC_HEADER_KEYS:
+                if pri["hdr"][k] != bak["hdr"][k]:
+                    return None, f"primary and backup GPT {k} disagree on {disk_path}"
+            pri_range, pri_abl_err = _validate_abl_entries_in_gpt_copy(
+                pri, slot_idx=slot_idx, side="primary", disk_path=disk_path
+            )
+            if pri_range is None:
+                return None, pri_abl_err
+            bak_range, bak_abl_err = _validate_abl_entries_in_gpt_copy(
+                bak, slot_idx=slot_idx, side="backup", disk_path=disk_path
+            )
+            if bak_range is None:
+                return None, bak_abl_err
+            if pri_range != bak_range:
+                return None, f"primary and backup GPT disagree on {active_abl_name} LBA range/GUID on {disk_path}"
+
+            if pri["entries"] != bak["entries"]:
+                div_kind, div_err = _classify_gpt_ab_divergence(pri, bak)
+                if div_kind is None:
+                    return None, f"primary and backup GPT entry arrays diverge on {disk_path} ({div_err})"
+                auth_copy, auth_side = bak, "backup"
+                recovery_note = f", recovery=interrupted-{div_kind}-backup-committed"
+            else:
+                auth_copy, auth_side = pri, "primary"
+
+            slots, active_slots = _extract_gpt_slots(auth_copy)
+            if active_slots != [slot_idx]:
+                return (
+                    None,
+                    f"{auth_side} GPT on {disk_path}: active boot slot {active_slots!r} disagrees with booted slot {slot_idx}",
+                )
+            if slots[slot_to_name(slot_idx)]["unbootable"]:
+                return None, f"{auth_side} GPT on {disk_path}: booted slot {slot_to_name(slot_idx)} is marked unbootable"
+            abl_first_lba, abl_last_lba, _ = pri_range
+        else:
+            valid_copy = pri if pri is not None else bak
+            assert valid_copy is not None
+            valid_is_primary = pri is not None
+            valid_side = "primary" if valid_is_primary else "backup"
+            invalid_err = bak_err if valid_is_primary else pri_err
+
+            slots, active_slots = _extract_gpt_slots(valid_copy)
+            if active_slots != [slot_idx]:
+                return (
+                    None,
+                    f"{valid_side} GPT on {disk_path}: active boot slot {active_slots!r} disagrees with booted slot {slot_idx}",
+                )
+            if slots[slot_to_name(slot_idx)]["unbootable"]:
+                return None, f"{valid_side} GPT on {disk_path}: booted slot {slot_to_name(slot_idx)} is marked unbootable"
+
+            abl_range, abl_err = _validate_abl_entries_in_gpt_copy(
+                valid_copy, slot_idx=slot_idx, side=valid_side, disk_path=disk_path
+            )
+            if abl_range is None:
+                return None, abl_err
+
+            rec_ok, rec_detail = _verify_interrupted_gpt_ab_partner(
+                fd,
+                valid_copy=valid_copy,
+                valid_is_primary=valid_is_primary,
+                slot_idx=slot_idx,
+                sector_size=sector_size,
+                total_sectors=total_sectors,
+                disk_path=disk_path,
+            )
+            if not rec_ok:
+                return None, f"ABL GPT binding failed on {disk_path}: {invalid_err} ({rec_detail})"
+            recovery_note = f", recovery={rec_detail}"
+            abl_first_lba, abl_last_lba, _ = abl_range
+
+        abl_byte_off = abl_first_lba * sector_size
+        abl_byte_size = (abl_last_lba - abl_first_lba + 1) * sector_size
+        digest, elf_detail = hash_abl_elf_fd(
+            fd,
+            base_offset=abl_byte_off,
+            part_size=abl_byte_size,
+            label=f"{disk_path}[{active_abl_name}@lba:{abl_first_lba}..{abl_last_lba}]",
+        )
+        if digest is None:
+            return None, elf_detail
+        return (
+            digest,
+            f"{elf_detail}; gpt-abl-guid({disk_path}, {active_abl_name}=active@lba:{abl_first_lba}..{abl_last_lba}, {inactive_abl_name}=inactive{recovery_note})",
+        )
+    except OSError as exc:
+        return None, f"failed to inspect GPT/ABL on {disk_path}: {exc}"
+    finally:
+        os.close(fd)
+
+
+def _is_version_token_byte(b: int) -> bool:
+    return (0x30 <= b <= 0x39) or (0x41 <= b <= 0x5A) or (0x61 <= b <= 0x7A) or b in (0x2D, 0x2E, 0x5F)
+
+
+def _contains_bounded_ascii_token(buf: bytes, needle: bytes) -> bool:
+    """Return True if needle occurs in buf with non-token boundary bytes on both sides."""
+    start = 0
+    nlen = len(needle)
+    blen = len(buf)
+    while True:
+        pos = buf.find(needle, start)
+        if pos < 0:
+            return False
+        left_ok = (pos == 0) or (not _is_version_token_byte(buf[pos - 1]))
+        right_ok = (pos + nlen == blen) or (not _is_version_token_byte(buf[pos + nlen]))
+        if left_ok and right_ok:
+            return True
+        start = pos + 1
+
+
+def _read_ufs_disk_boot_lun_id(
+    disk_name: str,
+    *,
+    sys_block: pathlib.Path = pathlib.Path("/sys/class/block"),
+    boot_lun_id_path: pathlib.Path | None = None,
+) -> tuple[int | None, str]:
+    """Read standard Linux ufshcd unit_descriptor/boot_lun_id (1=Boot LUN A, 2=Boot LUN B) for a UFS LUN."""
+    target = boot_lun_id_path
+    if target is None:
+        if not disk_name or "/" in disk_name or "\\" in disk_name or disk_name in (".", ".."):
+            return None, f"invalid disk name {disk_name!r} for UFS boot_lun_id lookup"
+        target = sys_block / disk_name / "device" / "unit_descriptor" / "boot_lun_id"
+    raw, err = _read_regular_small_file(target, max_bytes=64)
+    if raw is None:
+        return None, f"UFS boot_lun_id unreadable ({err})"
+    text = raw.decode("ascii", errors="replace").strip()
+    try:
+        lun_id = int(text, 0)
+    except ValueError:
+        return None, f"invalid UFS boot_lun_id value {text!r} in {target}"
+    if lun_id not in (1, 2):
+        return None, f"unexpected UFS boot_lun_id={lun_id} in {target} (expected 1 or 2)"
+    return lun_id, str(target)
+
+
+def _verify_xbl_elf_mbn_fd(
+    fd: int,
+    needle: bytes,
+    *,
+    base_offset: int = 0,
+    part_size: int | None = None,
+    label: str,
+) -> tuple[str | None, str]:
+    """Verify contiguous Qualcomm ELF + MBN v7 segment hashes, all-zero tail, SMEM version, and compute XBL SHA-256."""
+    if base_offset < 0:
+        return None, f"invalid base_offset={base_offset} for XBL partition {label}"
+    total_size = get_block_device_size(fd)
+    if part_size is None:
+        eff_size = total_size - base_offset
+    else:
+        if part_size < 0 or base_offset + part_size > total_size:
+            return None, f"XBL slice [{base_offset}..{base_offset + part_size}) exceeds disk size {total_size} on {label}"
+        eff_size = part_size
+    if eff_size < 64:
+        return None, f"XBL partition {label} is too small ({eff_size} bytes)"
+    if eff_size > XBL_MAX_SCAN_SIZE:
+        return None, f"XBL partition {label} size ({eff_size} bytes) exceeds bounded scan limit ({XBL_MAX_SCAN_SIZE})"
+    limit = eff_size
+
+    off = 0
+    chain_idx = 0
+    verified_mbn_count = 0
+    found_needle = False
+
+    while chain_idx < 8 and off + 64 <= limit:
+        ehdr = _read_exact_at(fd, base_offset + off, 64)
+        if len(ehdr) < 64 or ehdr[:4] != b"\x7fELF":
+            if chain_idx == 0:
+                return None, f"XBL partition {label} does not start with ELF magic"
+            # Any non-zero byte (including a corrupted later chained ELF header) is caught by
+            # _verify_zero_tail_fd immediately below; zeroing an entire chained image changes xbl_sha256.
+            break
+
+        ei_class = ehdr[4]
+        ei_data = ehdr[5]
+        if ei_data != 1:
+            return None, f"XBL ELF[{chain_idx}] on {label} has unsupported endianness ({ei_data})"
+        if ei_class == 1:
+            e_phoff = struct.unpack_from("<I", ehdr, 28)[0]
+            e_phentsize, e_phnum = struct.unpack_from("<HH", ehdr, 42)
+            min_ehdr, expected_phentsize = 52, 32
+        elif ei_class == 2:
+            e_phoff = struct.unpack_from("<Q", ehdr, 32)[0]
+            e_phentsize, e_phnum = struct.unpack_from("<HH", ehdr, 54)
+            min_ehdr, expected_phentsize = 64, 56
+        else:
+            return None, f"XBL ELF[{chain_idx}] on {label} has unsupported ELF class ({ei_class})"
+
+        if e_phentsize != expected_phentsize or e_phnum < 1 or e_phnum > 128 or e_phoff < min_ehdr:
+            return None, f"XBL ELF[{chain_idx}] on {label} has invalid program header table"
+        ph_size = e_phnum * e_phentsize
+        ph_end = e_phoff + ph_size
+        if off + ph_end > limit:
+            return None, f"XBL ELF[{chain_idx}] program headers exceed bounds on {label}"
+
+        ph_bytes = _read_exact_at(fd, base_offset + off + e_phoff, ph_size)
+        if len(ph_bytes) != ph_size:
+            return None, f"short read of XBL ELF[{chain_idx}] program headers on {label}"
+
+        phdrs: list[tuple[int, int, int, int]] = []
+        hash_indices: list[int] = []
+        elf_end = ph_end
+        for idx in range(e_phnum):
+            poff_in = idx * e_phentsize
+            if ei_class == 1:
+                pt, po, _, _, pf, _, pfl, _ = struct.unpack_from("<IIIIIIII", ph_bytes, poff_in)
+            else:
+                pt, pfl, po, _, _, pf, _, _ = struct.unpack_from("<IIQQQQQQ", ph_bytes, poff_in)
+            phdrs.append((pt, po, pf, pfl))
+            if pf > 0:
+                if off + po + pf > limit:
+                    return None, f"XBL ELF[{chain_idx}] segment {idx} exceeds bounds on {label}"
+                if po + pf > elf_end:
+                    elf_end = po + pf
+            if pt == 0 and (pfl & 0x07000000) == 0x02000000:
+                hash_indices.append(idx)
+
+        if len(hash_indices) > 1:
+            return None, f"XBL ELF[{chain_idx}] on {label} has multiple MBN hash segments"
+        if len(hash_indices) == 1:
+            hash_idx = hash_indices[0]
+            _, hpo, hpf, _ = phdrs[hash_idx]
+            if hpf < 40:
+                return None, f"XBL ELF[{chain_idx}] MBN hash segment too small ({hpf} bytes) on {label}"
+            hseg = _read_exact_at(fd, base_offset + off + hpo, hpf)
+            if len(hseg) != hpf:
+                return None, f"short read of XBL ELF[{chain_idx}] MBN hash segment on {label}"
+            _, ver, common_sz, qti_sz, oem_sz, htbl_sz, *_ = struct.unpack_from("<10I", hseg, 0)
+            if ver != 7:
+                return None, f"XBL ELF[{chain_idx}] unsupported MBN version {ver} on {label} (expected v7)"
+            htbl_off = 40 + common_sz + qti_sz + oem_sz
+            if htbl_sz <= 0 or (htbl_sz % e_phnum) != 0:
+                return None, f"XBL ELF[{chain_idx}] invalid MBN v7 hash_tbl_sz={htbl_sz} for phnum={e_phnum} on {label}"
+            digest_len = htbl_sz // e_phnum
+            if digest_len not in (32, 48) or htbl_off + htbl_sz > len(hseg):
+                return None, f"XBL ELF[{chain_idx}] invalid MBN v7 hash table geometry on {label}"
+            htbl = hseg[htbl_off : htbl_off + htbl_sz]
+
+            for idx, (pt, po, pf, _) in enumerate(phdrs):
+                expected = htbl[idx * digest_len : (idx + 1) * digest_len]
+                if idx == hash_idx or pf == 0:
+                    if expected != b"\x00" * digest_len:
+                        return None, f"XBL ELF[{chain_idx}] phdr[{idx}] non-zero MBN digest for empty/hash segment on {label}"
+                    continue
+                seg = _read_exact_at(fd, base_offset + off + po, pf)
+                if len(seg) != pf:
+                    return None, f"short read of XBL ELF[{chain_idx}] segment {idx} on {label}"
+                actual = hashlib.sha384(seg).digest() if digest_len == 48 else hashlib.sha256(seg).digest()
+                if actual != expected:
+                    return None, f"XBL ELF[{chain_idx}] segment {idx} failed MBN v7 integrity check on {label}"
+                if pt == 1 and _contains_bounded_ascii_token(seg, needle):
+                    found_needle = True
+            verified_mbn_count += 1
+
+        if elf_end <= 0:
+            return None, f"XBL ELF[{chain_idx}] zero extent on {label}"
+        off += elf_end
+        chain_idx += 1
+
+    if verified_mbn_count == 0:
+        return None, f"XBL partition {label} has no MBN v7 hash-verified ELF image"
+    if not found_needle:
+        return (
+            None,
+            f"runtime SMEM XBL {needle.decode('ascii', errors='replace')!r} not found in MBN-verified PT_LOAD segments of {label}; possible PBL Boot LUN fallback",
+        )
+
+    tail_ok, tail_err = _verify_zero_tail_fd(fd, base_offset + off, base_offset + eff_size, label=label)
+    if not tail_ok:
+        return None, tail_err
+
+    # Hash the entire contiguous chained-ELF extent [0..off), covering every ELF header,
+    # program header, MBN v7 header, hash table, QTI/OEM signature, certificate chain, and segment.
+    hasher = hashlib.sha256()
+    cur_off = base_offset
+    remaining = off
+    while remaining > 0:
+        piece = _read_exact_at(fd, cur_off, min(65536, remaining))
+        if not piece:
+            return None, f"unexpected EOF while hashing XBL ELF chain on {label} ({off - remaining}/{off})"
+        hasher.update(piece)
+        cur_off += len(piece)
+        remaining -= len(piece)
+    xbl_sha256 = hasher.hexdigest()
+    return xbl_sha256, f"smem-xbl({needle.decode('ascii')} mbn-v7-verified {off}B in {label})"
+
+
+def _verify_gpt_and_xbl_disk(
+    xbl_disk_path: pathlib.Path,
+    slot_idx: int,
+    needle: bytes,
+    *,
+    require_blkdev: bool = True,
+) -> tuple[str | None, str]:
+    """Validate Primary+Backup GPT on UFS Boot LUN disk and verify/hash xbl_<slot> directly from its GPT LBA range."""
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+    try:
+        fd = os.open(str(xbl_disk_path), flags)
+    except OSError as exc:
+        return None, f"failed to open XBL Boot LUN disk {xbl_disk_path}: {exc}"
+    try:
+        st = os.fstat(fd)
+        if require_blkdev:
+            if not stat.S_ISBLK(st.st_mode):
+                return None, f"XBL Boot LUN disk {xbl_disk_path} is not a block device"
+        else:
+            if not (stat.S_ISBLK(st.st_mode) or stat.S_ISREG(st.st_mode)):
+                return None, f"XBL Boot LUN disk {xbl_disk_path} is not a regular file or block device"
+
+        sector_size = detect_gpt_sector_size(fd, disk_path=xbl_disk_path)
+        if sector_size is None:
+            return None, f"could not determine GPT sector size on XBL Boot LUN disk {xbl_disk_path}"
+        disk_size = get_block_device_size(fd)
+        if disk_size < sector_size * 6 or (disk_size % sector_size) != 0:
+            return None, f"invalid GPT disk size {disk_size} on XBL Boot LUN disk {xbl_disk_path}"
+        total_sectors = disk_size // sector_size
+
+        xbl_partname = f"xbl{slot_to_suffix(slot_idx)}"
+        validated_xbl_ranges: list[tuple[int, int, bytes]] = []
+
+        for is_primary, side in ((True, "primary"), (False, "backup")):
+            copy, err = _validate_gpt_copy(
+                fd,
+                is_primary=is_primary,
+                sector_size=sector_size,
+                total_sectors=total_sectors,
+                require_boot_slots=False,
+            )
+            if copy is None:
+                return None, f"XBL Boot LUN GPT validation failed on {xbl_disk_path}: {err}"
+
+            hdr = copy["hdr"]
+            entries = copy["entries"]
+            entry_size = hdr["entry_size"]
+            xbl_matches: list[tuple[bytes, bytes, int, int]] = []
+            xbl_guid_holders: list[str] = []
+
+            for idx in range(hdr["num_entries"]):
+                off = idx * entry_size
+                entry = entries[off : off + entry_size]
+                tguid = bytes(entry[:16])
+                if tguid == b"\x00" * 16:
+                    continue
+                uguid = bytes(entry[16:32])
+                p_first, p_last = struct.unpack_from("<QQ", entry, 32)
+                pname = _decode_gpt_entry_name(entry)
+                if pname == xbl_partname:
+                    xbl_matches.append((tguid, uguid, p_first, p_last))
+                if tguid == GPT_QCOM_XBL_TYPE_GUID:
+                    xbl_guid_holders.append(pname)
+
+            if len(xbl_matches) != 1:
+                return None, f"{side} GPT on {xbl_disk_path} missing unique {xbl_partname} entry"
+            tguid, uguid, p_first, p_last = xbl_matches[0]
+            if tguid != GPT_QCOM_XBL_TYPE_GUID:
+                return None, f"{side} GPT on {xbl_disk_path}: {xbl_partname} does not hold Qualcomm XBL Type GUID"
+            if xbl_guid_holders != [xbl_partname]:
+                return (
+                    None,
+                    f"{side} GPT on {xbl_disk_path}: Qualcomm XBL Type GUID holders={xbl_guid_holders!r} != [{xbl_partname!r}]",
+                )
+            validated_xbl_ranges.append((p_first, p_last, uguid))
+
+        if validated_xbl_ranges[0] != validated_xbl_ranges[1]:
+            return None, f"primary and backup GPT disagree on {xbl_partname} LBA range/GUID on {xbl_disk_path}"
+
+        xbl_first_lba, xbl_last_lba, _ = validated_xbl_ranges[0]
+        return _verify_xbl_elf_mbn_fd(
+            fd,
+            needle,
+            base_offset=xbl_first_lba * sector_size,
+            part_size=(xbl_last_lba - xbl_first_lba + 1) * sector_size,
+            label=f"{xbl_disk_path}[{xbl_partname}@lba:{xbl_first_lba}..{xbl_last_lba}]",
+        )
+    except OSError as exc:
+        return None, f"failed to inspect XBL Boot LUN disk {xbl_disk_path}: {exc}"
+    finally:
+        os.close(fd)
+
+
+def _verify_runtime_xbl_smem_binding(
+    slot_idx: int,
+    boot_device: str,
+    *,
+    expected_lun: int,
+    sys_block: pathlib.Path,
+    dev_root: pathlib.Path,
+    smem_boot_path: pathlib.Path,
+    xbl_device_path: pathlib.Path | None = None,
+    xbl_disk_path: pathlib.Path | None = None,
+    xbl_boot_lun_id_path: pathlib.Path | None = None,
+    require_blkdev: bool = True,
+    log_prefix: str = "[headless-bootctrl]",
+) -> tuple[str | None, str]:
+    """Verify runtime SMEM XBL matches MBN v7 + all-zero tail in xbl_<slot> and return its chained-ELF SHA-256."""
+    raw, err = _read_regular_small_file(smem_boot_path, max_bytes=256)
+    if raw is None:
+        return None, f"runtime SMEM XBL version unreadable ({err})"
+    if b"\x00" in raw:
+        return None, f"runtime SMEM XBL version in {smem_boot_path} contains NUL byte"
+    try:
+        text = raw.decode("ascii")
+    except UnicodeDecodeError:
+        return None, f"runtime SMEM XBL version in {smem_boot_path} is non-ASCII"
+    lines = text.splitlines()
+    if len(lines) != 1:
+        return None, f"runtime SMEM XBL version in {smem_boot_path} is empty or multi-line"
+    smem_ver = lines[0].strip()
+    if not _is_valid_bootloader_token(smem_ver):
+        return None, f"malformed runtime SMEM XBL version {smem_ver!r}"
+    m = QCOM_SMEM_BOOT_INDEX_RE.fullmatch(smem_ver)
+    needle_str = m.group(1) if m is not None else smem_ver
+    if len(needle_str) < 8:
+        return None, f"runtime SMEM XBL version token {needle_str!r} is too short"
+    needle = needle_str.encode("ascii")
+
+    # Prefer whole-disk Boot LUN GPT verification (eliminates stale kernel partition mapping on xbl_<slot>).
+    if xbl_disk_path is not None:
+        if xbl_boot_lun_id_path is not None:
+            lun_id, lun_id_detail = _read_ufs_disk_boot_lun_id(
+                xbl_disk_path.name,
+                sys_block=sys_block,
+                boot_lun_id_path=xbl_boot_lun_id_path,
+            )
+            if lun_id is None:
+                return None, lun_id_detail
+            if lun_id != expected_lun:
+                return None, f"XBL disk {xbl_disk_path} boot_lun_id={lun_id} disagrees with expected Boot LUN {expected_lun}"
+        return _verify_gpt_and_xbl_disk(
+            xbl_disk_path,
+            slot_idx,
+            needle,
+            require_blkdev=require_blkdev,
+        )
+
+    if xbl_device_path is None:
+        xbl_partname = f"xbl{slot_to_suffix(slot_idx)}"
+        xbl_dev = find_unique_part_block_device(
+            xbl_partname,
+            boot_device=boot_device,
+            sys_block=sys_block,
+            dev_root=dev_root,
+            log_prefix=log_prefix,
+            quiet=True,
+        )
+        if xbl_dev is None:
+            return None, f"active-slot XBL partition PARTNAME={xbl_partname} not found"
+        parent_disk = find_parent_disk_for_part(xbl_dev, sys_block=sys_block, dev_root=dev_root)
+        if parent_disk is None:
+            return None, f"could not resolve parent Boot LUN disk for {xbl_dev}"
+        lun_id, lun_id_detail = _read_ufs_disk_boot_lun_id(
+            parent_disk.name,
+            sys_block=sys_block,
+            boot_lun_id_path=xbl_boot_lun_id_path,
+        )
+        if lun_id is None:
+            return None, lun_id_detail
+        if lun_id != expected_lun:
+            return None, f"XBL disk {parent_disk} boot_lun_id={lun_id} disagrees with expected Boot LUN {expected_lun}"
+        return _verify_gpt_and_xbl_disk(
+            parent_disk,
+            slot_idx,
+            needle,
+            require_blkdev=require_blkdev,
+        )
+
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+    try:
+        fd = os.open(str(xbl_device_path), flags)
+    except OSError as exc:
+        return None, f"failed to open {xbl_device_path}: {exc}"
+    try:
+        st = os.fstat(fd)
+        if require_blkdev:
+            if not stat.S_ISBLK(st.st_mode):
+                return None, f"{xbl_device_path} is not a block device"
+        else:
+            if not (stat.S_ISBLK(st.st_mode) or stat.S_ISREG(st.st_mode)):
+                return None, f"{xbl_device_path} is not a regular file or block device"
+        return _verify_xbl_elf_mbn_fd(fd, needle, label=str(xbl_device_path))
+    except OSError as exc:
+        return None, f"failed to read {xbl_device_path}: {exc}"
+    finally:
+        os.close(fd)
+
+
+def read_active_bootchain_digests(
+    slot: int | str,
+    boot_device: str = "",
+    *,
+    sysfs_dir: pathlib.Path = pathlib.Path("/sys"),
+    sys_block: pathlib.Path | None = None,
+    dev_root: pathlib.Path = pathlib.Path("/dev"),
+    disk_path: pathlib.Path | None = None,
+    boot_lun_path: pathlib.Path | None = None,
+    smem_boot_path: pathlib.Path | None = None,
+    xbl_device_path: pathlib.Path | None = None,
+    xbl_disk_path: pathlib.Path | None = None,
+    xbl_boot_lun_id_path: pathlib.Path | None = None,
+    require_blkdev: bool = True,
+    log_prefix: str = "[headless-bootctrl]",
+) -> tuple[str | None, str | None, str]:
+    """Verify full Qualcomm XBL->GPT->ABL boot-chain binding and return (abl_sha256, xbl_sha256, detail)."""
+    try:
+        slot_idx = normalize_slot(slot)
+    except ValueError as exc:
+        return None, None, str(exc)
+
+    eff_sys_block = sys_block if sys_block is not None else (sysfs_dir / "class" / "block")
+    eff_smem_path = (
+        smem_boot_path
+        if smem_boot_path is not None
+        else (sysfs_dir / "kernel" / "debug" / "qcom_socinfo" / "boot" / "name")
+    )
+
+    # 1. Verify UFS hardware bBootLunEn matches the booted slot (1 = Boot LUN A / _a, 2 = Boot LUN B / _b).
+    expected_lun = 1 if slot_idx == 0 else 2
+    cur_lun, lun_detail = _read_ufs_boot_lun_enabled(
+        boot_device,
+        sysfs_dir=sysfs_dir,
+        boot_lun_path=boot_lun_path,
+    )
+    if cur_lun is None:
+        return None, None, lun_detail
+    if cur_lun != expected_lun:
+        return (
+            None,
+            None,
+            f"UFS bBootLunEn={cur_lun} disagrees with booted slot {slot_to_name(slot_idx)} (expected Boot LUN {expected_lun})",
+        )
+
+    # 2. Cross-check runtime RAM SMEM XBL version against MBN v7 + all-zero tail in xbl_<slot>
+    #    (read directly from validated Boot LUN GPT on hardware) and compute chained-ELF SHA-256.
+    xbl_sha256, xbl_detail = _verify_runtime_xbl_smem_binding(
+        slot_idx,
+        boot_device,
+        expected_lun=expected_lun,
+        sys_block=eff_sys_block,
+        dev_root=dev_root,
+        smem_boot_path=eff_smem_path,
+        xbl_device_path=xbl_device_path,
+        xbl_disk_path=xbl_disk_path,
+        xbl_boot_lun_id_path=xbl_boot_lun_id_path,
+        require_blkdev=require_blkdev,
+        log_prefix=log_prefix,
+    )
+    if xbl_sha256 is None:
+        return None, None, xbl_detail
+
+    # 3. Resolve parent whole-disk GPT, validate Primary+Backup GPT active ABL Type GUID & LBA agreement,
+    #    and hash abl_<slot> (plus all-zero trailing slack) directly from the validated GPT LBA range.
+    eff_disk = disk_path
+    if eff_disk is None:
+        partname = f"abl{slot_to_suffix(slot_idx)}"
+        abl_dev = find_unique_part_block_device(
+            partname,
+            boot_device=boot_device,
+            sys_block=eff_sys_block,
+            dev_root=dev_root,
+            log_prefix=log_prefix,
+            quiet=True,
+        )
+        if abl_dev is None:
+            return None, None, f"active-slot ABL partition PARTNAME={partname} not found"
+        eff_disk = find_parent_disk_for_part(abl_dev, sys_block=eff_sys_block, dev_root=dev_root)
+        if eff_disk is None:
+            return None, None, f"could not resolve parent whole-disk GPT for {abl_dev}"
+
+    abl_sha256, gpt_abl_detail = _verify_gpt_and_hash_active_abl(
+        eff_disk,
+        slot_idx,
+        require_blkdev=require_blkdev,
+    )
+    if abl_sha256 is None:
+        return None, None, gpt_abl_detail
+    return abl_sha256, xbl_sha256, f"{gpt_abl_detail} [{xbl_detail}; lun={cur_lun}]"
+
+
+def read_active_abl_elf_sha256(
+    slot: int | str,
+    boot_device: str = "",
+    *,
+    sysfs_dir: pathlib.Path = pathlib.Path("/sys"),
+    sys_block: pathlib.Path | None = None,
+    dev_root: pathlib.Path = pathlib.Path("/dev"),
+    disk_path: pathlib.Path | None = None,
+    boot_lun_path: pathlib.Path | None = None,
+    smem_boot_path: pathlib.Path | None = None,
+    xbl_device_path: pathlib.Path | None = None,
+    xbl_disk_path: pathlib.Path | None = None,
+    xbl_boot_lun_id_path: pathlib.Path | None = None,
+    require_blkdev: bool = True,
+    log_prefix: str = "[headless-bootctrl]",
+) -> tuple[str | None, str]:
+    """Compatibility wrapper returning (abl_sha256, detail) from read_active_bootchain_digests()."""
+    abl_sha256, _, detail = read_active_bootchain_digests(
+        slot,
+        boot_device=boot_device,
+        sysfs_dir=sysfs_dir,
+        sys_block=sys_block,
+        dev_root=dev_root,
+        disk_path=disk_path,
+        boot_lun_path=boot_lun_path,
+        smem_boot_path=smem_boot_path,
+        xbl_device_path=xbl_device_path,
+        xbl_disk_path=xbl_disk_path,
+        xbl_boot_lun_id_path=xbl_boot_lun_id_path,
+        require_blkdev=require_blkdev,
+        log_prefix=log_prefix,
+    )
+    return abl_sha256, detail
 
 
 def slot_switch_allowed(value: str | bool | None) -> bool:
@@ -244,6 +1429,8 @@ def read_config(path: pathlib.Path = pathlib.Path("/etc/headless-phone/bootctrl.
         "BOOTCTRL_BACKEND": "none",
         "BOOT_DEVICE": "",
         "BOOTCTRL_ALLOW_BOOTLOADERS": "",
+        "BOOTCTRL_ALLOW_ABL_SHA256": "",
+        "BOOTCTRL_ALLOW_XBL_SHA256": "",
         "BOOTCTRL_ALLOW_SLOT_SWITCH": "1",
     }
     if not path.is_file():
@@ -286,8 +1473,7 @@ def find_unique_part_block_device(
                 if boot_device not in sys_real:
                     continue
             cand = dev_root / kv["DEVNAME"]
-            if cand.exists():
-                matches.append(cand)
+            matches.append(cand)
 
     if len(matches) == 0:
         if not quiet:
@@ -301,6 +1487,13 @@ def find_unique_part_block_device(
         if not quiet:
             print(
                 f"{log_prefix} ERROR: ambiguous PARTNAME={partname} matches: {[str(m) for m in matches]}",
+                file=sys.stderr,
+            )
+        return None
+    if not matches[0].exists():
+        if not quiet:
+            print(
+                f"{log_prefix} ERROR: partition device {matches[0]} for PARTNAME={partname} does not exist",
                 file=sys.stderr,
             )
         return None
@@ -331,18 +1524,65 @@ def check_bootloader_allowlist(
     allowlist_csv: str,
     bootloader: str | None,
     allow_unverified: bool = False,
+    *,
+    allow_abl_sha256_csv: str = "",
+    allow_xbl_sha256_csv: str = "",
+    abl_sha256: str | None = None,
+    xbl_sha256: str | None = None,
+    bootloader_status: str = "",
 ) -> tuple[bool, str]:
-    """Verify running androidboot.bootloader against configured allowlist before bootctrl write."""
+    """Verify running androidboot.bootloader (or paired active-slot abl_<slot>/xbl_<slot> ELF SHA-256 when absent)."""
     allowed = [item.strip() for item in allowlist_csv.split(",") if item.strip()]
+    allowed_abl = [item.strip() for item in allow_abl_sha256_csv.split(",") if item.strip()]
+    allowed_xbl = [item.strip() for item in allow_xbl_sha256_csv.split(",") if item.strip()]
     if allow_unverified:
         return True, f"bootloader allowlist bypassed (--allow-unverified-bootloader; running={bootloader or '<unknown>'})"
+    if bootloader_status == "malformed":
+        return False, "malformed or empty androidboot.bootloader in /proc/cmdline or /proc/bootconfig; refusing bootctrl write"
+    if bootloader_status == "conflict":
+        return False, "conflicting androidboot.bootloader values across /proc/cmdline and /proc/bootconfig; refusing bootctrl write"
+    if bootloader:
+        if not allowed:
+            return False, "BOOTCTRL_ALLOW_BOOTLOADERS is empty; refusing bootctrl write without verified bootloader allowlist"
+        if bootloader not in allowed:
+            return False, f"running bootloader {bootloader!r} not in verified allowlist {allowed}"
+        return True, f"bootloader {bootloader} verified against allowlist"
+
+    # Primary androidboot.bootloader must be EXPLICITLY "absent" before paired ABL+XBL SHA-256 fallback is permitted.
+    if (allowed_abl or allowed_xbl) and bootloader_status == "absent":
+        if not allowed_abl or not allowed_xbl:
+            return (
+                False,
+                "both BOOTCTRL_ALLOW_ABL_SHA256 and BOOTCTRL_ALLOW_XBL_SHA256 must be configured together for boot-chain digest fallback",
+            )
+        if len(allowed_abl) != len(allowed_xbl):
+            return (
+                False,
+                f"BOOTCTRL_ALLOW_ABL_SHA256 ({len(allowed_abl)}) and BOOTCTRL_ALLOW_XBL_SHA256 ({len(allowed_xbl)}) must have matching entry counts",
+            )
+        for h in allowed_abl:
+            if not ABL_SHA256_RE.fullmatch(h):
+                return False, f"invalid BOOTCTRL_ALLOW_ABL_SHA256 entry {h!r} (expected 64 lowercase hex chars)"
+        for h in allowed_xbl:
+            if not ABL_SHA256_RE.fullmatch(h):
+                return False, f"invalid BOOTCTRL_ALLOW_XBL_SHA256 entry {h!r} (expected 64 lowercase hex chars)"
+        if not abl_sha256 or not ABL_SHA256_RE.fullmatch(abl_sha256):
+            return False, "androidboot.bootloader absent and active-slot abl_<slot> ELF SHA-256 could not be verified"
+        if not xbl_sha256 or not ABL_SHA256_RE.fullmatch(xbl_sha256):
+            return False, "androidboot.bootloader absent and active-slot xbl_<slot> ELF SHA-256 could not be verified"
+        if (abl_sha256, xbl_sha256) not in list(zip(allowed_abl, allowed_xbl)):
+            return (
+                False,
+                f"active-slot boot-chain (abl sha256:{abl_sha256}, xbl sha256:{xbl_sha256}) not in verified BOOTCTRL_ALLOW_ABL_SHA256/BOOTCTRL_ALLOW_XBL_SHA256 allowlist",
+            )
+        return (
+            True,
+            f"active-slot ABL/XBL boot-chain verified against allowlist (abl sha256:{abl_sha256}, xbl sha256:{xbl_sha256})",
+        )
+
     if not allowed:
         return False, "BOOTCTRL_ALLOW_BOOTLOADERS is empty; refusing bootctrl write without verified bootloader allowlist"
-    if not bootloader:
-        return False, "androidboot.bootloader not found unambiguously in /proc/cmdline or /proc/bootconfig"
-    if bootloader not in allowed:
-        return False, f"running bootloader {bootloader!r} not in verified allowlist {allowed}"
-    return True, f"bootloader {bootloader} verified against allowlist"
+    return False, "androidboot.bootloader not found unambiguously in /proc/cmdline or /proc/bootconfig"
 
 
 # ---------------------------------------------------------------------------
@@ -1325,6 +2565,7 @@ def _validate_gpt_copy(
     is_primary: bool,
     sector_size: int,
     total_sectors: int,
+    require_boot_slots: bool = True,
 ) -> tuple[dict[str, Any] | None, str]:
     """Read and strictly validate one GPT copy (header CRC, end-of-disk LBA, usable bounds, entry CRC)."""
     last_disk_lba = total_sectors - 1
@@ -1419,7 +2660,7 @@ def _validate_gpt_copy(
         elif pname == "boot_b":
             slot_indices[1].append(idx)
 
-    if len(slot_indices[0]) != 1 or len(slot_indices[1]) != 1:
+    if require_boot_slots and (len(slot_indices[0]) != 1 or len(slot_indices[1]) != 1):
         return (
             None,
             f"{side} GPT missing unique boot_a/boot_b entries (boot_a={slot_indices[0]}, boot_b={slot_indices[1]})",
@@ -2916,7 +4157,12 @@ def mark_successful(
     backend: str,
     boot_device: str = "",
     allow_bootloaders: str = "",
+    allow_abl_sha256: str | None = None,
+    allow_xbl_sha256: str | None = None,
     bootloader: str | None = None,
+    bootloader_status: str = "",
+    abl_sha256: str | None = None,
+    xbl_sha256: str | None = None,
     allow_unverified_bootloader: bool = False,
     inspect_only: bool = False,
     log_prefix: str = "[headless-bootctrl]",
@@ -2934,11 +4180,36 @@ def mark_successful(
         return 1
 
     if backend in ("devinfo", "gpt-ab", "bcb") and not inspect_only:
-        bl = bootloader if bootloader is not None else read_bootloader_version(log_prefix=log_prefix)
+        bl_status = bootloader_status
+        if bootloader is not None:
+            bl = bootloader
+        else:
+            bl, bl_status = read_bootloader_version_detailed(log_prefix=log_prefix)
+        eff_allow_abl = allow_abl_sha256 if allow_abl_sha256 is not None else ""
+        eff_allow_xbl = allow_xbl_sha256 if allow_xbl_sha256 is not None else ""
+        eff_abl_sha = abl_sha256
+        eff_xbl_sha = xbl_sha256
+        if (
+            not bl
+            and bl_status == "absent"
+            and eff_allow_abl.strip()
+            and eff_allow_xbl.strip()
+            and (eff_abl_sha is None or eff_xbl_sha is None)
+        ):
+            eff_abl_sha, eff_xbl_sha, _ = read_active_bootchain_digests(
+                slot_idx,
+                boot_device=boot_device,
+                log_prefix=log_prefix,
+            )
         bl_ok, bl_reason = check_bootloader_allowlist(
             allow_bootloaders,
             bl,
             allow_unverified=allow_unverified_bootloader,
+            allow_abl_sha256_csv=eff_allow_abl,
+            allow_xbl_sha256_csv=eff_allow_xbl,
+            abl_sha256=eff_abl_sha,
+            xbl_sha256=eff_xbl_sha,
+            bootloader_status=bl_status,
         )
         if not bl_ok:
             print(f"{log_prefix} ERROR: {bl_reason}", file=sys.stderr)
@@ -2958,8 +4229,13 @@ def set_active_slot(
     backend: str | None = None,
     boot_device: str | None = None,
     allow_bootloaders: str | None = None,
+    allow_abl_sha256: str | None = None,
+    allow_xbl_sha256: str | None = None,
     allow_slot_switch: bool | str | None = None,
     bootloader: str | None = None,
+    bootloader_status: str = "",
+    abl_sha256: str | None = None,
+    xbl_sha256: str | None = None,
     current_slot: int | str | None = None,
     allow_unconfirmed_current: bool = False,
     preserve_target_successful: bool = False,
@@ -2978,12 +4254,21 @@ def set_active_slot(
         write_outcome["state"] = "not_written"
     cfg = (
         read_config()
-        if (backend is None or boot_device is None or allow_bootloaders is None or allow_slot_switch is None)
+        if (
+            backend is None
+            or boot_device is None
+            or allow_bootloaders is None
+            or allow_abl_sha256 is None
+            or allow_xbl_sha256 is None
+            or allow_slot_switch is None
+        )
         else {}
     )
     eff_backend = backend if backend is not None else cfg.get("BOOTCTRL_BACKEND", "none")
     eff_boot_dev = boot_device if boot_device is not None else cfg.get("BOOT_DEVICE", "")
     eff_allow_bl = allow_bootloaders if allow_bootloaders is not None else cfg.get("BOOTCTRL_ALLOW_BOOTLOADERS", "")
+    eff_allow_abl = allow_abl_sha256 if allow_abl_sha256 is not None else cfg.get("BOOTCTRL_ALLOW_ABL_SHA256", "")
+    eff_allow_xbl = allow_xbl_sha256 if allow_xbl_sha256 is not None else cfg.get("BOOTCTRL_ALLOW_XBL_SHA256", "")
     eff_allow_switch = (
         slot_switch_allowed(allow_slot_switch)
         if allow_slot_switch is not None
@@ -3009,11 +4294,44 @@ def set_active_slot(
         except ValueError as exc:
             return False, str(exc)
 
-    bl = bootloader if bootloader is not None else read_bootloader_version()
+    eff_bl_status = bootloader_status
+    if bootloader is not None:
+        bl = bootloader
+    else:
+        bl, eff_bl_status = read_bootloader_version_detailed()
+    eff_abl_sha = abl_sha256
+    eff_xbl_sha = xbl_sha256
+    if (
+        not bl
+        and eff_bl_status == "absent"
+        and eff_allow_abl.strip()
+        and eff_allow_xbl.strip()
+        and (eff_abl_sha is None or eff_xbl_sha is None)
+        and cur_idx is not None
+    ):
+        eff_sysfs_dir = (
+            sys_block.parent.parent
+            if (sys_block.name == "block" and sys_block.parent.name == "class")
+            else pathlib.Path("/sys")
+        )
+        eff_abl_sha, eff_xbl_sha, _ = read_active_bootchain_digests(
+            cur_idx,
+            boot_device=eff_boot_dev,
+            sysfs_dir=eff_sysfs_dir,
+            sys_block=sys_block,
+            dev_root=dev_root,
+            boot_lun_path=boot_lun_path,
+            require_blkdev=require_blkdev,
+        )
     bl_ok, bl_reason = check_bootloader_allowlist(
         eff_allow_bl,
         bl,
         allow_unverified=allow_unverified_bootloader,
+        allow_abl_sha256_csv=eff_allow_abl,
+        allow_xbl_sha256_csv=eff_allow_xbl,
+        abl_sha256=eff_abl_sha,
+        xbl_sha256=eff_xbl_sha,
+        bootloader_status=eff_bl_status,
     )
     if not bl_ok:
         return False, bl_reason

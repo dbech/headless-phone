@@ -8351,6 +8351,196 @@ class TestHeadlessUpdateSystemOverlay(unittest.TestCase):
                 self.assertEqual(hupd.cmd_rollback(h_rb.ctx, args_rb), 0)
             self.assertEqual(h_rb.part_map["boot_a"].read_bytes(), orig_rb_boot)
 
+    def test_os_upgrade_abl_elf_sha256_fallback(self) -> None:
+        def _build_abl_elf(payload: bytes) -> tuple[bytes, str]:
+            phoff, phentsize, phnum, seg_off = 52, 32, 2, 0x1000
+            elf_end = seg_off + len(payload)
+            raw = bytearray(elf_end)
+            raw[0:4] = b"\x7fELF"
+            raw[4], raw[5], raw[6] = 1, 1, 1
+            struct.pack_into("<I", raw, 28, phoff)
+            struct.pack_into("<HH", raw, 42, phentsize, phnum)
+            struct.pack_into("<IIIII", raw, phoff, 0, 0, 0, 0, phoff + phentsize * phnum)
+            struct.pack_into("<IIIII", raw, phoff + phentsize, 1, seg_off, 0, 0, len(payload))
+            raw[seg_off:elf_end] = payload
+            sha = hashlib.sha256(bytes(raw)).hexdigest()
+            return bytes(raw) + b"\x00" * 4096, sha
+
+        def _build_xbl_mbn_v7(
+            version_bytes: bytes,
+            *,
+            corrupt: bool = False,
+            signature_flip: bool = False,
+            bad_chain: bool = False,
+        ) -> tuple[bytes, str]:
+            phoff, phentsize, phnum = 64, 56, 3
+            seg1_off, seg2_off = 0x1000, 0x2000
+            seg1 = bytearray(0x1000)
+            seg1[0x100 : 0x100 + len(version_bytes)] = version_bytes
+            htbl_off, htbl_sz, sig_sz = 512, phnum * 48, 256
+            hseg_sz = htbl_off + htbl_sz + sig_sz
+            raw = bytearray(seg2_off + hseg_sz)
+            raw[0:4] = b"\x7fELF"
+            raw[4], raw[5], raw[6] = 2, 1, 1
+            struct.pack_into("<Q", raw, 32, phoff)
+            struct.pack_into("<HH", raw, 54, phentsize, phnum)
+            ph0_sz = phoff + phentsize * phnum
+            struct.pack_into("<IIQQQQQQ", raw, phoff + 0 * phentsize, 0, 0x07000000, 0, 0, 0, ph0_sz, ph0_sz, 0)
+            struct.pack_into("<IIQQQQQQ", raw, phoff + 1 * phentsize, 1, 5, seg1_off, 0, 0, len(seg1), len(seg1), 0x1000)
+            struct.pack_into("<IIQQQQQQ", raw, phoff + 2 * phentsize, 0, 0x02000000, seg2_off, 0, 0, hseg_sz, hseg_sz, 0x1000)
+            raw[seg1_off : seg1_off + len(seg1)] = seg1
+            hseg = bytearray(hseg_sz)
+            struct.pack_into("<10I", hseg, 0, 0, 7, 24, 224, 224, htbl_sz, 0, 0, 128, 128)
+            hseg[htbl_off : htbl_off + 48] = hashlib.sha384(bytes(raw[0:ph0_sz])).digest()
+            hseg[htbl_off + 48 : htbl_off + 96] = hashlib.sha384(bytes(seg1)).digest()
+            hseg[htbl_off + htbl_sz : hseg_sz] = b"\x55" * sig_sz
+            if signature_flip:
+                hseg[htbl_off + htbl_sz + 9] ^= 0x01
+            raw[seg2_off : seg2_off + hseg_sz] = hseg
+            if corrupt:
+                raw[seg1_off + 4] ^= 0xFF
+            sha = hashlib.sha256(bytes(raw)).hexdigest()
+            tail = bytearray(4096)
+            if bad_chain:
+                tail[0:4] = b"\x00ELF"
+            return bytes(raw) + bytes(tail), sha
+
+        def _build_qcom_gpt(abl_a_bytes: bytes, abl_b_bytes: bytes) -> bytes:
+            ssz, total_sec, n_ent, esz = 4096, 128, 16, 128
+            arr_sec = (n_ent * esz + ssz - 1) // ssz
+            first_u, last_lba = 2 + arr_sec, total_sec - 1
+            bak_arr = last_lba - arr_sec
+            last_u = bak_arr - 1
+            abl_a_lba, abl_b_lba = first_u, first_u + 16
+            entries = bytearray(n_ent * esz)
+            rows = [
+                (hupd.bootctrl.GPT_QCOM_ABL_ACTIVE_TYPE_GUID, 1, abl_a_lba, abl_a_lba + 15, 0xFF, "abl_a"),
+                (hupd.bootctrl.GPT_QCOM_INACTIVE_TYPE_GUID, 2, abl_b_lba, abl_b_lba + 15, 0x7B, "abl_b"),
+                (bytes.fromhex("867f112085e95743b9ee374bc1d8487d"), 3, first_u + 32, first_u + 35, 0x67, "boot_a"),
+                (hupd.bootctrl.GPT_QCOM_INACTIVE_TYPE_GUID, 4, first_u + 36, first_u + 39, 0x7A, "boot_b"),
+            ]
+            for idx, (tg, seed, fl, ll, fb, nm) in enumerate(rows):
+                ent = bytearray(esz)
+                ent[0:16] = tg
+                ent[16:32] = seed.to_bytes(16, "little")
+                struct.pack_into("<QQ", ent, 32, fl, ll)
+                ent[54] = fb
+                enc = nm.encode("utf-16-le")
+                ent[56 : 56 + len(enc)] = enc
+                entries[idx * esz : (idx + 1) * esz] = ent
+            ecrc = zlib.crc32(entries) & 0xFFFFFFFF
+            dguid = b"\x11" * 16
+
+            def _hdr(my_l: int, alt_l: int, part_l: int) -> bytes:
+                hb = bytearray(ssz)
+                struct.pack_into("<8sIIII", hb, 0, b"EFI PART", 0x00010000, 92, 0, 0)
+                struct.pack_into("<QQQQ", hb, 24, my_l, alt_l, first_u, last_u)
+                hb[56:72] = dguid
+                struct.pack_into("<QIII", hb, 72, part_l, n_ent, esz, ecrc)
+                struct.pack_into("<I", hb, 16, zlib.crc32(hb[:92]) & 0xFFFFFFFF)
+                return bytes(hb)
+
+            d = bytearray(total_sec * ssz)
+            d[ssz : 2 * ssz] = _hdr(1, last_lba, 2)
+            d[2 * ssz : 2 * ssz + len(entries)] = entries
+            d[bak_arr * ssz : bak_arr * ssz + len(entries)] = entries
+            d[last_lba * ssz : (last_lba + 1) * ssz] = _hdr(last_lba, 1, bak_arr)
+            d[abl_a_lba * ssz : abl_a_lba * ssz + len(abl_a_bytes)] = abl_a_bytes
+            d[abl_b_lba * ssz : abl_b_lba * ssz + len(abl_b_bytes)] = abl_b_bytes
+            return bytes(d)
+
+        abl_u205, sha_u205 = _build_abl_elf(b"PDX223-ABL-U205")
+        abl_u206, sha_u206 = _build_abl_elf(b"PDX223-ABL-U206")
+        self.assertNotEqual(sha_u205, sha_u206)
+        xbl_u205_bytes, xbl_sha_u205 = _build_xbl_mbn_v7(b"BOOT.MXF.2.0-01078-WAIPIO-1.90341.3")
+
+        with tempfile.TemporaryDirectory() as td:
+            h = FakeDeviceHarness(
+                pathlib.Path(td) / "pdx223_abl",
+                device="pdx223",
+                inactive_kind="android",
+                allow_bootloaders="8450-0001_X_Boot_SM8450_LA2.0_U_205",
+            )
+            (h.root / "etc" / "headless-phone" / "bootctrl.conf").write_text(
+                "BOOTCTRL_BACKEND=devinfo\n"
+                "BOOT_DEVICE=1d84000.ufshc\n"
+                "BOOTCTRL_ALLOW_BOOTLOADERS=8450-0001_X_Boot_SM8450_LA2.0_U_205\n"
+                f"BOOTCTRL_ALLOW_ABL_SHA256={sha_u205}\n"
+                f"BOOTCTRL_ALLOW_XBL_SHA256={xbl_sha_u205}\n"
+                "BOOTCTRL_ALLOW_SLOT_SWITCH=0\n",
+                encoding="utf-8",
+            )
+            # Simulate Sony SM8450 ABL omitting androidboot.bootloader + full Qualcomm boot-chain state.
+            (h.ctx.proc_dir / "cmdline").write_text("console=ttyMSM0,115200n8 bootconfig\n", encoding="utf-8")
+            (h.ctx.proc_dir / "bootconfig").write_text('androidboot.slot_suffix = "_a"\n', encoding="utf-8")
+
+            lun_file = h.ctx.sysfs_dir / "bus" / "platform" / "devices" / "1d84000.ufshc" / "attributes" / "boot_lun_enabled"
+            lun_file.parent.mkdir(parents=True, exist_ok=True)
+            lun_file.write_text("0x00000001\n", encoding="utf-8")
+
+            smem_file = h.ctx.sysfs_dir / "kernel" / "debug" / "qcom_socinfo" / "boot" / "name"
+            smem_file.parent.mkdir(parents=True, exist_ok=True)
+            smem_file.write_text("00:BOOT.MXF.2.0-01078-WAIPIO-1.90341.3\n", encoding="utf-8")
+
+            gpt_disk = h.parts_dir / "gpt_disk.img"
+            gpt_disk.write_bytes(_build_qcom_gpt(abl_u205, abl_u206))
+            xbl_a = h.parts_dir / "xbl_a.img"
+            xbl_a.write_bytes(xbl_u205_bytes)
+            h.part_map["gpt_disk"] = gpt_disk
+            h.part_map["xbl_a"] = xbl_a
+
+            # Absent androidboot.bootloader + full paired ABL+XBL boot-chain match passes allowlist.
+            st = hupd.collect_status(h.ctx)
+            self.assertIsNone(st["bootloader"]["version"])
+            self.assertEqual(st["bootloader"]["abl_sha256"], sha_u205)
+            self.assertEqual(st["bootloader"]["xbl_sha256"], xbl_sha_u205)
+            self.assertTrue(st["bootloader"]["allowlisted"])
+            self.assertEqual(st["auto_slot_policy_preview"]["selected_policy"], "same-slot")
+
+            # Wrong UFS Boot LUN (0x2 while booted on slot a) MUST fail closed.
+            lun_file.write_text("0x00000002\n", encoding="utf-8")
+            self.assertFalse(hupd.collect_status(h.ctx)["bootloader"]["allowlisted"])
+            lun_file.write_text("0x00000001\n", encoding="utf-8")
+
+            # Corrupted xbl_a segment, flipped MBN signature/cert byte, or corrupt 2nd chained ELF magic MUST fail closed.
+            xbl_a.write_bytes(_build_xbl_mbn_v7(b"BOOT.MXF.2.0-01078-WAIPIO-1.90341.3", corrupt=True)[0])
+            self.assertFalse(hupd.collect_status(h.ctx)["bootloader"]["allowlisted"])
+            xbl_a.write_bytes(_build_xbl_mbn_v7(b"BOOT.MXF.2.0-01078-WAIPIO-1.90341.3", signature_flip=True)[0])
+            self.assertFalse(hupd.collect_status(h.ctx)["bootloader"]["allowlisted"])
+            xbl_a.write_bytes(_build_xbl_mbn_v7(b"BOOT.MXF.2.0-01078-WAIPIO-1.90341.3", bad_chain=True)[0])
+            self.assertFalse(hupd.collect_status(h.ctx)["bootloader"]["allowlisted"])
+            xbl_a.write_bytes(xbl_u205_bytes)
+
+            # Silent PBL fallback (SMEM reports xbl_b's version, absent from xbl_a) MUST fail closed.
+            smem_file.write_text("00:BOOT.MXF.2.0-01090-WAIPIO-1.110390.2\n", encoding="utf-8")
+            self.assertFalse(hupd.collect_status(h.ctx)["bootloader"]["allowlisted"])
+            smem_file.write_text("00:BOOT.MXF.2.0-01078-WAIPIO-1.90341.3\n", encoding="utf-8")
+
+            # Unqualified abl_a inside validated GPT slice (e.g. U_206) MUST fail closed.
+            gpt_disk.write_bytes(_build_qcom_gpt(abl_u206, abl_u206))
+            st_bad = hupd.collect_status(h.ctx)
+            self.assertEqual(st_bad["bootloader"]["abl_sha256"], sha_u206)
+            self.assertFalse(st_bad["bootloader"]["allowlisted"])
+
+            # Symlinked gpt_disk MUST fail closed (O_NOFOLLOW).
+            gpt_disk.write_bytes(_build_qcom_gpt(abl_u205, abl_u206))
+            gpt_sym = h.parts_dir / "gpt_disk_sym.img"
+            gpt_sym.symlink_to(gpt_disk)
+            h.part_map["gpt_disk"] = gpt_sym
+            st_sym = hupd.collect_status(h.ctx)
+            self.assertIsNone(st_sym["bootloader"]["abl_sha256"])
+            self.assertIsNone(st_sym["bootloader"]["xbl_sha256"])
+            self.assertFalse(st_sym["bootloader"]["allowlisted"])
+
+            # Quoted whole arg `"androidboot.bootloader=evil"` and \v / \f separators MUST fail closed without fallback.
+            h.part_map["gpt_disk"] = gpt_disk
+            for bad_cmdline in ('"androidboot.bootloader=evil" bootconfig\n', "quiet\x0bandroidboot.bootloader=evil\n", "quiet\x0candroidboot.bootloader=evil\n"):
+                (h.ctx.proc_dir / "cmdline").write_text(bad_cmdline, encoding="utf-8")
+                st_mal = hupd.collect_status(h.ctx)
+                self.assertIsNone(st_mal["bootloader"]["abl_sha256"])
+                self.assertIsNone(st_mal["bootloader"]["xbl_sha256"])
+                self.assertFalse(st_mal["bootloader"]["allowlisted"])
+
 
 if __name__ == "__main__":
     unittest.main()

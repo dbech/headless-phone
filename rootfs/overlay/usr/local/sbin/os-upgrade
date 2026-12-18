@@ -488,8 +488,62 @@ def read_active_slot_suffix(ctx: UpdateContext) -> str | None:
     return bootctrl.read_slot_suffix(sources=read_cmdline_sources(ctx), log_prefix=LOG_PREFIX)
 
 
+def read_running_bootloader_detailed(ctx: UpdateContext) -> tuple[str | None, str]:
+    return bootctrl.read_bootloader_version_detailed(sources=read_cmdline_sources(ctx), log_prefix=LOG_PREFIX)
+
+
 def read_running_bootloader(ctx: UpdateContext) -> str | None:
-    return bootctrl.read_bootloader_version(sources=read_cmdline_sources(ctx), log_prefix=LOG_PREFIX)
+    val, _ = read_running_bootloader_detailed(ctx)
+    return val
+
+
+def read_active_bootchain_digests(
+    ctx: UpdateContext,
+    active_slot: str | None,
+    boot_device: str,
+) -> tuple[str | None, str | None, str]:
+    if active_slot not in ("a", "b"):
+        return None, None, "no active A/B slot"
+    xbl_partname = f"xbl_{active_slot}"
+    xbl_dev: pathlib.Path | None = None
+    xbl_disk: pathlib.Path | None = None
+    disk_dev: pathlib.Path | None = None
+    if ctx.part_map is not None:
+        xbl_disk_cand = ctx.part_map.get("xbl_gpt_disk")
+        if xbl_disk_cand is not None:
+            if not xbl_disk_cand.exists():
+                return None, None, "XBL Boot LUN GPT disk not found"
+            xbl_disk = xbl_disk_cand
+        else:
+            xbl_cand = ctx.part_map.get(xbl_partname)
+            if xbl_cand is None or not xbl_cand.exists():
+                return None, None, f"active-slot XBL partition PARTNAME={xbl_partname} not found"
+            xbl_dev = xbl_cand
+        disk_cand = ctx.part_map.get("gpt_disk") or ctx.bootctrl_device_path
+        if disk_cand is None or not disk_cand.exists():
+            return None, None, "parent GPT disk not found for active-slot ABL verification"
+        disk_dev = disk_cand
+    return bootctrl.read_active_bootchain_digests(
+        active_slot,
+        boot_device=boot_device,
+        sysfs_dir=ctx.sysfs_dir,
+        sys_block=ctx.sysfs_dir / "class" / "block",
+        dev_root=ctx.dev_dir,
+        disk_path=disk_dev,
+        xbl_device_path=xbl_dev,
+        xbl_disk_path=xbl_disk,
+        require_blkdev=ctx.require_blkdev,
+        log_prefix=LOG_PREFIX,
+    )
+
+
+def read_active_abl_sha256(
+    ctx: UpdateContext,
+    active_slot: str | None,
+    boot_device: str,
+) -> tuple[str | None, str]:
+    abl_sha, _, detail = read_active_bootchain_digests(ctx, active_slot, boot_device)
+    return abl_sha, detail
 
 
 def resolve_partition(ctx: UpdateContext, partname: str, boot_device: str = "") -> pathlib.Path | None:
@@ -1707,6 +1761,9 @@ def decide_slot_policy(
     allow_overwrite_android: bool = False,
     allow_same_kver: bool = False,
     allow_unconfirmed_current_slot: bool = False,
+    bootloader_status: str = "",
+    abl_sha256: str | None = None,
+    xbl_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Evaluate slot policy (auto | same-slot | inactive-ab) with fail-closed safety gates."""
     if requested_policy not in ("auto", "same-slot", "inactive-ab"):
@@ -1716,12 +1773,23 @@ def decide_slot_policy(
     other_slot_name = ("b" if active_slot == "a" else "a") if is_ab else None
     backend = bootctrl_cfg.get("BOOTCTRL_BACKEND", "none")
     allow_bl = bootctrl_cfg.get("BOOTCTRL_ALLOW_BOOTLOADERS", "")
+    allow_abl = bootctrl_cfg.get("BOOTCTRL_ALLOW_ABL_SHA256", "")
+    allow_xbl = bootctrl_cfg.get("BOOTCTRL_ALLOW_XBL_SHA256", "")
     slot_switch_ok = bootctrl.slot_switch_allowed(bootctrl_cfg.get("BOOTCTRL_ALLOW_SLOT_SWITCH", "1"))
 
     pending_slot = _pending_ab_slot_switch(active_slot, bootctrl_state)
     bc_unresolved_err = _bootctrl_unresolved_error(bootctrl_cfg, bootctrl_state)
     backend_enabled = backend in bootctrl.SUPPORTED_BACKENDS and bool(bootctrl_state.get("valid"))
-    bl_ok, bl_reason = bootctrl.check_bootloader_allowlist(allow_bl, bootloader, allow_unverified=False)
+    bl_ok, bl_reason = bootctrl.check_bootloader_allowlist(
+        allow_bl,
+        bootloader,
+        allow_unverified=False,
+        allow_abl_sha256_csv=allow_abl,
+        allow_xbl_sha256_csv=allow_xbl,
+        abl_sha256=abl_sha256,
+        xbl_sha256=xbl_sha256,
+        bootloader_status=bootloader_status,
+    )
 
     cur_slot_state = (bootctrl_state.get("slots") or {}).get(active_slot or "", {}) if is_ab else {}
     current_successful = bool(cur_slot_state.get("successful"))
@@ -4824,14 +4892,25 @@ def collect_status(ctx: UpdateContext) -> dict[str, Any]:
     suffix = read_active_slot_suffix(ctx)
     active_slot = ("a" if suffix == "_a" else "b") if suffix in ("_a", "_b") else None
     inactive_slot = ("b" if active_slot == "a" else "a") if active_slot else None
-    bootloader = read_running_bootloader(ctx)
+    bootloader, bl_status = read_running_bootloader_detailed(ctx)
+    boot_device = bc_cfg.get("BOOT_DEVICE", "")
+    allow_abl = bc_cfg.get("BOOTCTRL_ALLOW_ABL_SHA256", "")
+    allow_xbl = bc_cfg.get("BOOTCTRL_ALLOW_XBL_SHA256", "")
+    abl_sha256: str | None = None
+    xbl_sha256: str | None = None
+    if bootloader is None and bl_status == "absent" and allow_abl.strip() and allow_xbl.strip() and active_slot:
+        abl_sha256, xbl_sha256, _ = read_active_bootchain_digests(ctx, active_slot, boot_device)
     bl_ok, bl_reason = bootctrl.check_bootloader_allowlist(
         bc_cfg.get("BOOTCTRL_ALLOW_BOOTLOADERS", ""),
         bootloader,
         allow_unverified=False,
+        allow_abl_sha256_csv=allow_abl,
+        allow_xbl_sha256_csv=allow_xbl,
+        abl_sha256=abl_sha256,
+        xbl_sha256=xbl_sha256,
+        bootloader_status=bl_status,
     )
     bc_state = inspect_bootctrl_state(ctx, bc_cfg)
-    boot_device = bc_cfg.get("BOOT_DEVICE", "")
 
     inactive_info = inspect_slot_state(ctx, inactive_slot, boot_device) if inactive_slot else None
     vbmeta_inactive = inspect_vbmeta_slot(ctx, inactive_slot, boot_device) if inactive_slot else None
@@ -4849,6 +4928,9 @@ def collect_status(ctx: UpdateContext) -> dict[str, Any]:
         vbmeta_inactive=vbmeta_inactive,
         running_kver=running_kver,
         new_kver=None,
+        bootloader_status=bl_status,
+        abl_sha256=abl_sha256,
+        xbl_sha256=xbl_sha256,
     )
 
     return {
@@ -4858,6 +4940,8 @@ def collect_status(ctx: UpdateContext) -> dict[str, Any]:
         "inactive_slot": inactive_slot,
         "bootloader": {
             "version": bootloader,
+            "abl_sha256": abl_sha256,
+            "xbl_sha256": xbl_sha256,
             "allowlisted": bl_ok,
             "detail": bl_reason,
         },
@@ -4920,7 +5004,12 @@ def cmd_status(ctx: UpdateContext, args: argparse.Namespace) -> int:
     print(f"Running kernel    : {report['running_kver']}")
     print(f"Active slot       : {report['active_slot']} (inactive: {report['inactive_slot'] or 'none'})")
     bl = report["bootloader"]
-    print(f"Bootloader        : {bl['version'] or '<unknown>'} (allowlisted={'yes' if bl['allowlisted'] else 'no'})")
+    bl_display = bl["version"] or (
+        f"abl_{report['active_slot']} sha256:{bl['abl_sha256'][:16]}... + xbl_{report['active_slot']} sha256:{bl['xbl_sha256'][:16]}..."
+        if (bl.get("abl_sha256") and bl.get("xbl_sha256"))
+        else "<unknown>"
+    )
+    print(f"Bootloader        : {bl_display} (allowlisted={'yes' if bl['allowlisted'] else 'no'})")
     bc = report["bootctrl"]
     print(f"Bootctrl backend  : {bc['backend']} (valid={'yes' if bc['valid'] else 'no'})")
     if bc.get("slots"):
@@ -5402,6 +5491,9 @@ def _apply_boot_inactive_ab(
     bootloader: str | None,
     allow_unconfirmed_current_slot: bool,
     dry_run: bool,
+    bl_status: str = "",
+    abl_sha256: str | None = None,
+    xbl_sha256: str | None = None,
     min_battery: int = DEFAULT_MIN_BATTERY,
     min_voltage_uv: int = DEFAULT_MIN_VOLTAGE_UV,
     force_low_battery: bool = False,
@@ -5417,8 +5509,13 @@ def _apply_boot_inactive_ab(
             backend=bc_cfg["BOOTCTRL_BACKEND"],
             boot_device=bc_cfg["BOOT_DEVICE"],
             allow_bootloaders=bc_cfg["BOOTCTRL_ALLOW_BOOTLOADERS"],
+            allow_abl_sha256=bc_cfg.get("BOOTCTRL_ALLOW_ABL_SHA256", ""),
+            allow_xbl_sha256=bc_cfg.get("BOOTCTRL_ALLOW_XBL_SHA256", ""),
             allow_slot_switch=bc_cfg.get("BOOTCTRL_ALLOW_SLOT_SWITCH", "1"),
             bootloader=bootloader,
+            bootloader_status=bl_status,
+            abl_sha256=abl_sha256,
+            xbl_sha256=xbl_sha256,
             current_slot=active_slot,
             allow_unconfirmed_current=allow_unconfirmed_current_slot,
             dry_run=True,
@@ -5774,8 +5871,14 @@ def cmd_apply(
             # ---- PRE-FLIGHT PHASE (ZERO MUTATIONS) ----
             running_kver = get_running_kver(ctx)
             inactive_slot = ("b" if active_slot == "a" else "a") if active_slot else None
-            bootloader = read_running_bootloader(ctx)
+            bootloader, bl_status = read_running_bootloader_detailed(ctx)
             boot_device = bc_cfg.get("BOOT_DEVICE", "")
+            allow_abl = bc_cfg.get("BOOTCTRL_ALLOW_ABL_SHA256", "")
+            allow_xbl = bc_cfg.get("BOOTCTRL_ALLOW_XBL_SHA256", "")
+            abl_sha256: str | None = None
+            xbl_sha256: str | None = None
+            if bootloader is None and bl_status == "absent" and allow_abl.strip() and allow_xbl.strip() and active_slot:
+                abl_sha256, xbl_sha256, _ = read_active_bootchain_digests(ctx, active_slot, boot_device)
 
             if boot_bundle_path is not None and not upfront_bat_checked:
                 _enforce_battery_gate(
@@ -5829,6 +5932,9 @@ def cmd_apply(
                     allow_overwrite_android=args.allow_overwrite_android,
                     allow_same_kver=args.allow_same_kver,
                     allow_unconfirmed_current_slot=args.allow_unconfirmed_current_slot,
+                    bootloader_status=bl_status,
+                    abl_sha256=abl_sha256,
+                    xbl_sha256=xbl_sha256,
                 )
                 if not policy_decision["allowed"]:
                     raise UpdateError(policy_decision["error"] or "slot policy gate rejected update")
@@ -6019,6 +6125,9 @@ def cmd_apply(
                         bootloader=bootloader,
                         allow_unconfirmed_current_slot=args.allow_unconfirmed_current_slot,
                         dry_run=args.dry_run,
+                        bl_status=bl_status,
+                        abl_sha256=abl_sha256,
+                        xbl_sha256=xbl_sha256,
                         min_battery=args.min_battery,
                         min_voltage_uv=args.min_voltage_uv,
                         force_low_battery=args.force_low_battery,
@@ -6082,8 +6191,13 @@ def cmd_apply(
                             backend=bc_cfg["BOOTCTRL_BACKEND"],
                             boot_device=bc_cfg["BOOT_DEVICE"],
                             allow_bootloaders=bc_cfg["BOOTCTRL_ALLOW_BOOTLOADERS"],
+                            allow_abl_sha256=bc_cfg.get("BOOTCTRL_ALLOW_ABL_SHA256", ""),
+                            allow_xbl_sha256=bc_cfg.get("BOOTCTRL_ALLOW_XBL_SHA256", ""),
                             allow_slot_switch=bc_cfg.get("BOOTCTRL_ALLOW_SLOT_SWITCH", "1"),
                             bootloader=bootloader,
+                            bootloader_status=bl_status,
+                            abl_sha256=abl_sha256,
+                            xbl_sha256=xbl_sha256,
                             current_slot=active_slot,
                             allow_unconfirmed_current=args.allow_unconfirmed_current_slot,
                             dry_run=False,
@@ -6220,9 +6334,15 @@ def cmd_rollback(ctx: UpdateContext, args: argparse.Namespace) -> int:
     is_ab_device = dev_info.get("is_ab_device", "1") != "0"
     bc_cfg = read_bootctrl_conf(ctx)
     boot_device = bc_cfg.get("BOOT_DEVICE", "")
-    bootloader = read_running_bootloader(ctx)
+    bootloader, bl_status = read_running_bootloader_detailed(ctx)
     suffix = read_active_slot_suffix(ctx)
     active_slot = ("a" if suffix == "_a" else "b") if suffix in ("_a", "_b") else None
+    allow_abl = bc_cfg.get("BOOTCTRL_ALLOW_ABL_SHA256", "")
+    allow_xbl = bc_cfg.get("BOOTCTRL_ALLOW_XBL_SHA256", "")
+    abl_sha256: str | None = None
+    xbl_sha256: str | None = None
+    if bootloader is None and bl_status == "absent" and allow_abl.strip() and allow_xbl.strip() and active_slot:
+        abl_sha256, xbl_sha256, _ = read_active_bootchain_digests(ctx, active_slot, boot_device)
 
     with update_lock(ctx, dry_run=args.dry_run):
         if not args.dry_run:
@@ -6515,8 +6635,13 @@ def cmd_rollback(ctx: UpdateContext, args: argparse.Namespace) -> int:
                     backend=bc_cfg["BOOTCTRL_BACKEND"],
                     boot_device=boot_device,
                     allow_bootloaders=bc_cfg["BOOTCTRL_ALLOW_BOOTLOADERS"],
+                    allow_abl_sha256=bc_cfg.get("BOOTCTRL_ALLOW_ABL_SHA256", ""),
+                    allow_xbl_sha256=bc_cfg.get("BOOTCTRL_ALLOW_XBL_SHA256", ""),
                     allow_slot_switch=bc_cfg.get("BOOTCTRL_ALLOW_SLOT_SWITCH", "1"),
                     bootloader=bootloader,
+                    bootloader_status=bl_status,
+                    abl_sha256=abl_sha256,
+                    xbl_sha256=xbl_sha256,
                     current_slot=active_slot,
                     allow_unconfirmed_current=True,
                     preserve_target_successful=True,
@@ -6610,8 +6735,13 @@ def cmd_rollback(ctx: UpdateContext, args: argparse.Namespace) -> int:
                         backend=bc_cfg["BOOTCTRL_BACKEND"],
                         boot_device=boot_device,
                         allow_bootloaders=bc_cfg["BOOTCTRL_ALLOW_BOOTLOADERS"],
+                        allow_abl_sha256=bc_cfg.get("BOOTCTRL_ALLOW_ABL_SHA256", ""),
+                        allow_xbl_sha256=bc_cfg.get("BOOTCTRL_ALLOW_XBL_SHA256", ""),
                         allow_slot_switch=bc_cfg.get("BOOTCTRL_ALLOW_SLOT_SWITCH", "1"),
                         bootloader=bootloader,
+                        bootloader_status=bl_status,
+                        abl_sha256=abl_sha256,
+                        xbl_sha256=xbl_sha256,
                         current_slot=active_slot,
                         allow_unconfirmed_current=True,
                         preserve_target_successful=True,

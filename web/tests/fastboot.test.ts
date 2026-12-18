@@ -40,6 +40,7 @@ import {
   type DeviceProfile,
 } from "../src/types/devices";
 import { parseEnvFile, parseFastbootProducts } from "../scripts/sync-devices.mjs";
+import { supportsAutoBootctrlForSelection } from "../src/config/schema";
 import { createInitialImageFlowState, imageFlowReducer, imageSelectionProblem } from "../src/types/image-selection";
 
 function roundUp(value: number, align: number): number {
@@ -891,8 +892,8 @@ describe("Device catalog sync & multi-product matching (pdx223 / XQ-CT72)", () =
     expect(pdx223!.partitionLimits.boot).toBe(100663296);
     expect(pdx223!.partitionLimits.vendor_boot).toBe(100663296);
     expect(pdx223!.partitionLimits.dtbo).toBe(25165824);
-    expect(pdx223!.bootctrlBackend).toBe("none");
-    expect(pdx223!.allowedBootloaders).toEqual([]);
+    expect(pdx223!.bootctrlBackend).toBe("gpt-ab");
+    expect(pdx223!.allowedBootloaders).toEqual(["8450-0001_X_Boot_SM8450_LA2.0_U_205"]);
     expect(pdx223!.fastbootProducts).toEqual(["pdx223", "XQ-CT72", "XQ-CT54", "XQ-CT62"]);
     expect(pdx223!.supportsFrigate).toBe(false);
     expect(pdx223!.usbVendorId).toBe("0fce");
@@ -1069,7 +1070,7 @@ describe("Preflight & anti-rollback evaluation", () => {
       ...baseInput,
       device: pdx223,
       product: "XQ-CT72",
-      versionBootloader: "8450-0001_X_Boot_SM8450_LA2.0_U_200",
+      versionBootloader: "8450-0001_X_Boot_SM8450_LA2.0_U_205",
       serialno: "PDX223TEST01",
       partitionSizes: {
         boot_a: 100663296,
@@ -1082,12 +1083,73 @@ describe("Preflight & anti-rollback evaluation", () => {
     expect(report.blockingErrors).toEqual([]);
     expect(report.recommendedSlot).toBe("a");
 
-    // Even when slot b is currently active (e.g. stock Android), pdx223 MUST still recommend slot a!
-    const reportSlotBActive = evaluatePreflight({
+    // Even when stock Android slot b (observed U_206) is active, pdx223 MUST still recommend slot a
+    // AND flag active slot b's U_206 bootloader as mismatched (never matching Linux-only XBL IDs).
+    const reportSlotBStockU206 = evaluatePreflight({
       ...baseInput,
       device: pdx223,
       product: "XQ-CT72",
       currentSlot: "b",
+      versionBootloader: "8450-0001_X_Boot_SM8450_LA2.0_U_206",
+      serialno: "PDX223TEST01",
+      partitionSizes: {
+        boot_a: 100663296,
+        vendor_boot_a: 100663296,
+        dtbo_a: 25165824,
+        vbmeta_a: 65536,
+        userdata: 200 * 1024 * 1024 * 1024,
+      },
+    });
+    expect(reportSlotBStockU206.blockingErrors).toEqual([]);
+    expect(reportSlotBStockU206.recommendedSlot).toBe("a");
+    expect(reportSlotBStockU206.bootloaderAllowlistStatus).toBe("mismatched");
+    expect(reportSlotBStockU206.warnings).toHaveLength(1);
+    expect(reportSlotBStockU206.warnings[0]).toMatch(/Active slot b's bootloader \(8450-0001_X_Boot_SM8450_LA2\.0_U_206\)/);
+
+    // Exact-case bootloader allowlist match: wrong case fails closed to mismatched (parity with Linux headless_bootctrl.py).
+    const wrongCaseSonyBl = evaluatePreflight({
+      ...baseInput,
+      device: pdx223,
+      product: "XQ-CT72",
+      currentSlot: "a",
+      versionBootloader: "8450-0001_x_boot_sm8450_la2.0_u_205",
+      serialno: "PDX223TEST01",
+      partitionSizes: {
+        boot_a: 100663296,
+        vendor_boot_a: 100663296,
+        dtbo_a: 25165824,
+        vbmeta_a: 65536,
+        userdata: 200 * 1024 * 1024 * 1024,
+      },
+    });
+    expect(wrongCaseSonyBl.bootloaderAllowlistStatus).toBe("mismatched");
+
+    // Release-aware automatic bootctrl floor: pdx223 <= v0.6.0 shipped BOOTCTRL_BACKEND="none",
+    // boot-only and local installs are unverified (null), and v0.7.0+ full releases return true.
+    expect(supportsAutoBootctrlForSelection(pdx223, "release", "v0.6.0", false)).toBe(false);
+    expect(supportsAutoBootctrlForSelection(pdx223, "release", "v0.7.0-rc.1", false)).toBe(false);
+    expect(supportsAutoBootctrlForSelection(pdx223, "release", "v0.7.0", false)).toBe(true);
+    expect(supportsAutoBootctrlForSelection(pdx223, "release", "v1.0.0", false)).toBe(true);
+    expect(supportsAutoBootctrlForSelection(pdx223, "release", "v0.7.0", true)).toBeNull();
+    expect(supportsAutoBootctrlForSelection(pdx223, "local", null, false)).toBeNull();
+    expect(supportsAutoBootctrlForSelection(raven, "release", "v0.6.0", false)).toBe(true);
+    expect(supportsAutoBootctrlForSelection(oriole, "release", "v0.7.0", false)).toBe(false);
+
+    // Pixel (raven) continues to recommend the currently active slot (b when active).
+    const ravenSlotB = evaluatePreflight({ ...baseInput, currentSlot: "b" });
+    expect(ravenSlotB.recommendedSlot).toBe("b");
+    expect(report.deviceCodename).toBe("pdx223");
+    expect(report.product).toBe("XQ-CT72");
+    expect(report.versionBootloader).toBe("8450-0001_X_Boot_SM8450_LA2.0_U_205");
+    expect(report.bootloaderAllowlistStatus).toBe("matched");
+    expect(report.warnings).toEqual([]);
+    expect(report.predictedFallbackHostname).toBe("pdx223-test01");
+
+    // Untested Sony ABL version warns cleanly as mismatched (not unverified_device)
+    const untestedSony = evaluatePreflight({
+      ...baseInput,
+      device: pdx223,
+      product: "XQ-CT72",
       versionBootloader: "8450-0001_X_Boot_SM8450_LA2.0_U_200",
       serialno: "PDX223TEST01",
       partitionSizes: {
@@ -1098,20 +1160,11 @@ describe("Preflight & anti-rollback evaluation", () => {
         userdata: 200 * 1024 * 1024 * 1024,
       },
     });
-    expect(reportSlotBActive.blockingErrors).toEqual([]);
-    expect(reportSlotBActive.recommendedSlot).toBe("a");
-
-    // Pixel (raven) continues to recommend the currently active slot (b when active).
-    const ravenSlotB = evaluatePreflight({ ...baseInput, currentSlot: "b" });
-    expect(ravenSlotB.recommendedSlot).toBe("b");
-    expect(report.deviceCodename).toBe("pdx223");
-    expect(report.product).toBe("XQ-CT72");
-    expect(report.versionBootloader).toBe("8450-0001_X_Boot_SM8450_LA2.0_U_200");
-    expect(report.bootloaderAllowlistStatus).toBe("unverified_device");
-    expect(report.warnings).toHaveLength(1);
-    expect(report.warnings[0]).not.toMatch(/experimental profile/i);
-    expect(report.warnings[0]).toMatch(/slot retries/i);
-    expect(report.predictedFallbackHostname).toBe("pdx223-test01");
+    expect(untestedSony.blockingErrors).toEqual([]);
+    expect(untestedSony.bootloaderAllowlistStatus).toBe("mismatched");
+    expect(untestedSony.warnings).toHaveLength(1);
+    expect(untestedSony.warnings[0]).toMatch(/8450-0001_X_Boot_SM8450_LA2\.0_U_200/);
+    expect(untestedSony.warnings[0]).not.toMatch(/experimental profile/i);
 
     // Exact-case product alias XQ-CT54 passes; wrong-case xq-ct54 is rejected (matching tools/flash.py)
     const exactAlias = evaluatePreflight({
@@ -2880,6 +2933,185 @@ describe("5-partition Header v4 (rango) & dynamic partition support", () => {
           ravenStage7Errors.some((e) => /same_slot_ota_verified/.test(e)) &&
           ravenStage7Errors.some((e) => /webusb_install_verified/.test(e)) &&
           ravenStage7Errors.some((e) => /cross_slot_ota_verified/.test(e));
+
+        // 8. Exact-case bootloader matching & abl_sha256 validation
+        const caseDriftErrors = validateHardwareVerificationRecord(
+          {
+            schema_version: 1,
+            device: "pdx223",
+            verified_on_real_hardware: true,
+            verified_date: "2026-12-18",
+            verified_by: "test",
+            hardware_units: "Test unit",
+            kernel_backend: "mainline",
+            kernel_commit: "v7.3.8",
+            kernel_release: "7.3.8",
+            is_ab_device: true,
+            boot_header_version: 4,
+            has_init_boot: false,
+            has_vendor_boot: true,
+            has_vendor_kernel_boot: false,
+            has_dtbo: true,
+            avb_hash_footer: true,
+            bootctrl_backend: "gpt-ab",
+            bootctrl_allow_slot_switch: false,
+            fastboot_product: "XQ-CT72",
+            bootloader_versions: ["8450-0001_x_boot_sm8450_la2.0_u_205"],
+            abl_sha256: ["a".repeat(64)],
+            xbl_sha256: ["c".repeat(64)],
+            required_checks: {
+              bootloader_unlocked: true,
+              stage1_initramfs_boot: true,
+              debian_cold_boot_ssh: true,
+              networking_verified: true,
+              usb_recovery_console: true,
+              docker_verified: true,
+              ab_bootctrl_verified: true,
+              same_slot_ota_verified: true,
+              webusb_install_verified: false,
+              cross_slot_ota_verified: false,
+            },
+            notes: "Synthetic case-drift + abl_sha256/xbl_sha256 mismatch check",
+          },
+          {
+            codename: "pdx223",
+            fastbootProducts: ["pdx223", "XQ-CT72"],
+            kernelBackend: "mainline",
+            expectedKernelCommit: "v7.3.8",
+            bootHeaderVersion: 4,
+            hasInitBoot: false,
+            hasVendorBoot: true,
+            hasVendorKernelBoot: false,
+            hasDtbo: true,
+            avbHashFooter: true,
+            bootctrlBackend: "gpt-ab",
+            bootctrlAllowSlotSwitch: false,
+            allowedBootloaders: ["8450-0001_X_Boot_SM8450_LA2.0_U_205"],
+            allowedAblSha256: ["b".repeat(64)],
+            allowedXblSha256: ["d".repeat(64)],
+            isAb: true,
+          },
+        );
+        const nullAblErrors = validateHardwareVerificationRecord(
+          {
+            schema_version: 1,
+            device: "pdx223",
+            verified_on_real_hardware: true,
+            verified_date: "2026-12-18",
+            verified_by: "test",
+            hardware_units: "Test unit",
+            kernel_backend: "mainline",
+            kernel_commit: "v7.3.8",
+            kernel_release: "7.3.8",
+            is_ab_device: true,
+            boot_header_version: 4,
+            has_init_boot: false,
+            has_vendor_boot: true,
+            has_vendor_kernel_boot: false,
+            has_dtbo: true,
+            avb_hash_footer: true,
+            bootctrl_backend: "gpt-ab",
+            bootctrl_allow_slot_switch: false,
+            fastboot_product: "XQ-CT72",
+            bootloader_versions: ["8450-0001_X_Boot_SM8450_LA2.0_U_205"],
+            abl_sha256: null,
+            xbl_sha256: null,
+            required_checks: {
+              bootloader_unlocked: true,
+              stage1_initramfs_boot: true,
+              debian_cold_boot_ssh: true,
+              networking_verified: true,
+              usb_recovery_console: true,
+              docker_verified: true,
+              ab_bootctrl_verified: true,
+              same_slot_ota_verified: true,
+              webusb_install_verified: false,
+              cross_slot_ota_verified: false,
+            },
+            notes: "Synthetic abl_sha256/xbl_sha256 null rejection check",
+          },
+          {
+            codename: "pdx223",
+            fastbootProducts: ["pdx223", "XQ-CT72"],
+            kernelBackend: "mainline",
+            expectedKernelCommit: "v7.3.8",
+            bootHeaderVersion: 4,
+            hasInitBoot: false,
+            hasVendorBoot: true,
+            hasVendorKernelBoot: false,
+            hasDtbo: true,
+            avbHashFooter: true,
+            bootctrlBackend: "gpt-ab",
+            bootctrlAllowSlotSwitch: false,
+            allowedBootloaders: ["8450-0001_X_Boot_SM8450_LA2.0_U_205"],
+            allowedAblSha256: [],
+            allowedXblSha256: [],
+            isAb: true,
+          },
+        );
+        const unpairedErrors = validateHardwareVerificationRecord(
+          {
+            schema_version: 1,
+            device: "pdx223",
+            verified_on_real_hardware: true,
+            verified_date: "2026-12-18",
+            verified_by: "test",
+            hardware_units: "Test unit",
+            kernel_backend: "mainline",
+            kernel_commit: "v7.3.8",
+            kernel_release: "7.3.8",
+            is_ab_device: true,
+            boot_header_version: 4,
+            has_init_boot: false,
+            has_vendor_boot: true,
+            has_vendor_kernel_boot: false,
+            has_dtbo: true,
+            avb_hash_footer: true,
+            bootctrl_backend: "gpt-ab",
+            bootctrl_allow_slot_switch: false,
+            fastboot_product: "XQ-CT72",
+            bootloader_versions: ["8450-0001_X_Boot_SM8450_LA2.0_U_205"],
+            abl_sha256: ["a".repeat(64)],
+            required_checks: {
+              bootloader_unlocked: true,
+              stage1_initramfs_boot: true,
+              debian_cold_boot_ssh: true,
+              networking_verified: true,
+              usb_recovery_console: true,
+              docker_verified: true,
+              ab_bootctrl_verified: true,
+              same_slot_ota_verified: true,
+              webusb_install_verified: false,
+              cross_slot_ota_verified: false,
+            },
+            notes: "Synthetic unpaired abl_sha256 without xbl_sha256 rejection check",
+          },
+          {
+            codename: "pdx223",
+            fastbootProducts: ["pdx223", "XQ-CT72"],
+            kernelBackend: "mainline",
+            expectedKernelCommit: "v7.3.8",
+            bootHeaderVersion: 4,
+            hasInitBoot: false,
+            hasVendorBoot: true,
+            hasVendorKernelBoot: false,
+            hasDtbo: true,
+            avbHashFooter: true,
+            bootctrlBackend: "gpt-ab",
+            bootctrlAllowSlotSwitch: false,
+            allowedBootloaders: ["8450-0001_X_Boot_SM8450_LA2.0_U_205"],
+            allowedAblSha256: ["a".repeat(64)],
+            allowedXblSha256: [],
+            isAb: true,
+          },
+        );
+        results.caseAndAblDriftBlocked =
+          caseDriftErrors.some((e) => /BOOTCTRL_ALLOW_BOOTLOADERS must exactly match/.test(e)) &&
+          caseDriftErrors.some((e) => /BOOTCTRL_ALLOW_ABL_SHA256 must exactly match/.test(e)) &&
+          caseDriftErrors.some((e) => /BOOTCTRL_ALLOW_XBL_SHA256 must exactly match/.test(e)) &&
+          nullAblErrors.some((e) => /abl_sha256 must be an array/.test(e)) &&
+          nullAblErrors.some((e) => /xbl_sha256 must be an array/.test(e)) &&
+          unpairedErrors.some((e) => /same number of paired entries/.test(e));
       } finally {
         fs.rmSync(tmp, { recursive: true, force: true });
       }
@@ -2895,6 +3127,7 @@ describe("5-partition Header v4 (rango) & dynamic partition support", () => {
       stage7Blocked: boolean;
       nonAbBlocked: boolean;
       ravenStage7Blocked: boolean;
+      caseAndAblDriftBlocked: boolean;
     };
     expect(parsed.hardcodedMetaKeys).toEqual([]);
     expect(parsed.strictBadCasesRejected).toBe(true);
@@ -2904,6 +3137,7 @@ describe("5-partition Header v4 (rango) & dynamic partition support", () => {
     expect(parsed.stage7Blocked).toBe(true);
     expect(parsed.nonAbBlocked).toBe(true);
     expect(parsed.ravenStage7Blocked).toBe(true);
+    expect(parsed.caseAndAblDriftBlocked).toBe(true);
   });
 
   it("validates 5-partition rango boot set through buildValidatedSlotBoundFlashPlan (dtb in vendor_kernel_boot, none in vendor_boot)", () => {

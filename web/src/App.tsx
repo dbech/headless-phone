@@ -10,6 +10,7 @@ import { InstallStep, type FlashOutcomeSummary } from "./components/InstallStep"
 import { StepIndicator } from "./components/StepIndicator";
 import {
   createDefaultConfig,
+  supportsAutoBootctrlForSelection,
   supportsFlameFrigateForRef,
   supportsRangoFrigateForRef,
   validateHeadlessConfig,
@@ -75,6 +76,11 @@ export function App() {
 
   const fastbootClient = useMemo(() => new WebUsbFastbootClient({ onLog: appendLog }), [appendLog]);
 
+  const selectedReleaseTag =
+    imageSelection.mode === "release"
+      ? (findSelectedRelease(releases, selectedDevice, imageSelection.selectedReleaseTag)?.tag ?? null)
+      : null;
+
   // ── Safety gates ──────────────────────────────────────────────────────────
   const customVbmetaReady =
     imageSelection.vbmeta.mode !== "custom" || Boolean(imageSelection.vbmeta.bytes && imageSelection.vbmeta.consented);
@@ -86,8 +92,14 @@ export function App() {
   const isBootloaderMismatched =
     preflight !== null && preflight.bootloaderAllowlistStatus === "mismatched";
   const needsBootloaderGate = isSwitchingSlot || isBootloaderMismatched || isNonDefaultSlot;
+  const autoBootctrlSupport = supportsAutoBootctrlForSelection(
+    selectedDevice,
+    imageSelection.mode,
+    selectedReleaseTag,
+    imageSelection.bootOnly
+  );
   const needsExperimentalGate =
-    selectedDevice.verificationStatus === "experimental" || selectedDevice.bootctrlBackend === "none";
+    selectedDevice.verificationStatus === "experimental" || autoBootctrlSupport !== true;
   const includeUserdata = !imageSelection.bootOnly;
   const preflightMatchesSession =
     preflight !== null &&
@@ -105,11 +117,6 @@ export function App() {
     (!needsVbmetaGate || vbmetaAttested) &&
     (!includeUserdata || sharedUserdataAcked) &&
     (!needsExperimentalGate || experimentalDeviceAcked);
-
-  const selectedReleaseTag =
-    imageSelection.mode === "release"
-      ? (findSelectedRelease(releases, selectedDevice, imageSelection.selectedReleaseTag)?.tag ?? null)
-      : null;
   const frigateBlockedTag =
     selectedReleaseTag &&
     (isKnownFrigateIncompatibleTag(selectedReleaseTag) ||
@@ -191,6 +198,12 @@ export function App() {
   useEffect(() => {
     void loadReleases();
   }, [loadReleases]);
+
+  // Reset the boot-success/experimental acknowledgement whenever image source or release changes
+  // so an acknowledgement for a different release or mode never carries over.
+  useEffect(() => {
+    setExperimentalDeviceAcked(false);
+  }, [selectedDevice.codename, imageSelection.mode, selectedReleaseTag, imageSelection.bootOnly]);
 
   // Turn optional workloads off whenever an incompatible device or release is selected,
   // and clamp internal camera mode when a GS101 device profile has no verified camera presets.
@@ -400,6 +413,8 @@ export function App() {
               needsBootloaderGate={needsBootloaderGate}
               needsVbmetaGate={needsVbmetaGate}
               needsExperimentalGate={needsExperimentalGate}
+              autoBootctrlSupport={autoBootctrlSupport}
+              selectedReleaseTag={selectedReleaseTag}
               gatesSatisfied={preflightGatesSatisfied}
               bootloaderRiskAcked={bootloaderRiskAcked}
               vbmetaAttested={vbmetaAttested}

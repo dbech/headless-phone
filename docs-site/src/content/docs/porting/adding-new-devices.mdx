@@ -60,7 +60,7 @@ import { Aside, Steps, Tabs, TabItem } from '@astrojs/starlight/components';
 
 5. **Qualify OTA & A/B boot control separately (anti-rollback safety)**
 
-   Keep `BOOTCTRL_BACKEND="none"` and `BOOTCTRL_ALLOW_BOOTLOADERS=""` while iterating. While `BOOTCTRL_BACKEND="none"`, each reboot decrements the bootloader's A/B slot retry counter — check `fastboot getvar slot-retry-count:<slot>` / `slot-successful:<slot>` before multi-reboot/OTA cycles and re-run `fastboot --set-active=<debian-slot>` to refresh retries (if the device unexpectedly falls back to stock Android against Debian's `userdata`, never accept a factory-reset prompt: return to fastboot and `--set-active=<debian-slot>`). Verify checksummed `same-slot` OTA (`os-upgrade apply --slot-policy same-slot` + cold boot + boot/kernel `os-upgrade rollback --reboot` + cold boot) while leaving the opposite stock slot untouched (verified same-slot devices such as `pdx223` may retain `BOOTCTRL_BACKEND="none"`). Only enable `devinfo`, `gpt-ab`, or `bcb` after read-only inspection (`sudo mark-boot-ok --backend <candidate> --inspect`), a controlled active-slot write + read-back, multi-reboot retry-counter/anti-rollback checks, and pinning `BOOTCTRL_ALLOW_BOOTLOADERS` (qualify cross-slot `BOOTCTRL_ALLOW_SLOT_SWITCH="1"` separately).
+   Keep `BOOTCTRL_BACKEND="none"` and `BOOTCTRL_ALLOW_BOOTLOADERS=""` while iterating. While `BOOTCTRL_BACKEND="none"`, each reboot decrements the bootloader's A/B slot retry counter — check `fastboot getvar slot-retry-count:<slot>` / `slot-successful:<slot>` before multi-reboot/OTA cycles and re-run `fastboot --set-active=<debian-slot>` to refresh retries (if the device unexpectedly falls back to stock Android against Debian's `userdata`, never accept a factory-reset prompt: return to fastboot and `--set-active=<debian-slot>`). Verify checksummed `same-slot` OTA (`os-upgrade apply --slot-policy same-slot` + cold boot + boot/kernel `os-upgrade rollback --reboot` + cold boot) while leaving the opposite stock slot untouched (verified same-slot devices may retain `BOOTCTRL_BACKEND="none"` when no safe bootctrl path exists). Only enable `devinfo`, `gpt-ab`, or `bcb` after read-only inspection (`sudo mark-boot-ok --backend <candidate> --inspect`), a controlled active-slot write + read-back, multi-reboot retry-counter/anti-rollback checks, and pinning `BOOTCTRL_ALLOW_BOOTLOADERS` (qualify cross-slot `BOOTCTRL_ALLOW_SLOT_SWITCH="1"` separately).
 
 </Steps>
 
@@ -217,14 +217,17 @@ Every profile is a bash-sourceable `KEY="VALUE"` file validated in CI (`source k
     EXTRA_ROOTFS_PACKAGES="firmware-qcom-soc firmware-atheros firmware-mediatek wireless-regdb protection-domain-mapper qrtr-tools bluez rmtfs tqftpserv libqmi-utils i2c-tools"
     DISABLE_SERVICES="rmtfs.service"
 
-    # Disable GS101-only bionic shims; keep bootctrl disabled until verified
+    # Disable GS101-only bionic shims; active-slot gpt-ab mark-boot-ok only (same-slot OTA)
     BUILD_TPU_RUNTIME="${BUILD_TPU_RUNTIME:-0}"
     BUILD_CAMERA_RUNTIME="${BUILD_CAMERA_RUNTIME:-0}"
     BUILD_GPU_RUNTIME="${BUILD_GPU_RUNTIME:-0}"
     BUILD_SENSORS_RUNTIME="${BUILD_SENSORS_RUNTIME:-0}"
     BUILD_GNSS_RUNTIME="${BUILD_GNSS_RUNTIME:-0}"
-    BOOTCTRL_BACKEND="none"
-    BOOTCTRL_ALLOW_BOOTLOADERS=""
+    BOOTCTRL_BACKEND="gpt-ab"
+    BOOTCTRL_ALLOW_BOOTLOADERS="8450-0001_X_Boot_SM8450_LA2.0_U_205"
+    BOOTCTRL_ALLOW_ABL_SHA256="ac5c53a10f8e9acc5961ea405cfb7681e3446f90f2bb027aed47f8ec5f2f9808"
+    BOOTCTRL_ALLOW_XBL_SHA256="809508ba6f31ce718ea29b41e16465eb441ef16201ab100b7ec9552c7df5c1b9"
+    BOOTCTRL_ALLOW_SLOT_SWITCH="0"
     ```
   </TabItem>
 </Tabs>
