@@ -32,6 +32,60 @@ DRM_IOCTL_MODE_DESTROY_DUMB = 0xC00464B4  # _IOWR('d', 0xB4, struct drm_mode_des
 DRM_MODE_CONNECTED = 1
 DRM_MODE_MODEINFO_SIZE = 68
 DRM_ENUM_MAX_RETRIES = 4
+DEFAULT_DEVICE_CONF = "/etc/headless-phone/device.conf"
+DEFAULT_DISPLAY_CONF = "/etc/headless-phone/display.conf"
+
+
+def _read_conf_value(path: str, key: str) -> str | None:
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            found: str | None = None
+            for raw in fh:
+                line = raw.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                if k.strip() == key:
+                    found = v.strip().strip('"').strip("'")
+            return found
+    except OSError:
+        return None
+
+
+def _parse_bool(val: str | None) -> bool | None:
+    if val is None:
+        return None
+    low = val.strip().lower()
+    if low in ("1", "true", "yes", "on"):
+        return True
+    if low in ("0", "false", "no", "off"):
+        return False
+    return None
+
+
+def should_keep_display_on(
+    device_conf: str | None = None,
+    display_conf: str | None = None,
+) -> tuple[bool, str]:
+    """Resolve whether boot-time auto display-off should keep the display on.
+
+    Priority:
+      1. User override in /etc/headless-phone/display.conf (DISPLAY_ON=1|0)
+      2. Device profile default in /etc/headless-phone/device.conf (DISPLAY_ON_DEFAULT=1|0)
+      3. Fallback default: False (power off display)
+    """
+    disp_path = display_conf or os.environ.get("HEADLESS_DISPLAY_CONF", DEFAULT_DISPLAY_CONF)
+    dev_path = device_conf or os.environ.get("HEADLESS_DEVICE_CONF", DEFAULT_DEVICE_CONF)
+
+    user_override = _parse_bool(_read_conf_value(disp_path, "DISPLAY_ON"))
+    if user_override is not None:
+        return user_override, f"DISPLAY_ON={'1' if user_override else '0'} in {disp_path}"
+
+    dev_default = _parse_bool(_read_conf_value(dev_path, "DISPLAY_ON_DEFAULT"))
+    if dev_default is not None:
+        return dev_default, f"DISPLAY_ON_DEFAULT={'1' if dev_default else '0'} in {dev_path}"
+
+    return False, "default headless policy"
 
 
 def get_resources(fd: int) -> tuple[list[int], list[int]]:
@@ -215,7 +269,18 @@ def main(argv: list[str] | None = None) -> int:
         default=[],
         help="Specific DRM card path(s) to power off (e.g. /dev/dri/card0); defaults to all /dev/dri/card[0-9]*",
     )
+    parser.add_argument(
+        "--auto",
+        action="store_true",
+        help="Honor /etc/headless-phone/display.conf and device.conf DISPLAY_ON_DEFAULT before powering off (used by display-off@.service).",
+    )
     args = parser.parse_args(argv)
+
+    if args.auto:
+        keep_on, reason = should_keep_display_on()
+        if keep_on:
+            print(f"[display-off] keeping display on ({reason}); skipping auto power-off")
+            return 0
 
     cards = list(args.card) if args.card else sorted(glob.glob("/dev/dri/card[0-9]*"))
     if not cards:

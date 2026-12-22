@@ -10,6 +10,7 @@ import importlib.util
 import os
 import pathlib
 import struct
+import tempfile
 import unittest
 from unittest import mock
 
@@ -181,6 +182,39 @@ class TestHeadlessDisplayOff(unittest.TestCase):
         ):
             self.assertEqual(hdo.main(["--card", "/dev/dri/card0"]), 0)
         self.assertEqual(closed_fds, [19])
+
+    def test_auto_respects_device_default_and_user_override(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            dev_conf = pathlib.Path(td) / "device.conf"
+            disp_conf = pathlib.Path(td) / "display.conf"
+            dev_conf.write_text("DEVICE_CODENAME=xun\nDISPLAY_ON_DEFAULT=1\n", encoding="utf-8")
+
+            env = {
+                "HEADLESS_DEVICE_CONF": str(dev_conf),
+                "HEADLESS_DISPLAY_CONF": str(disp_conf),
+            }
+            with mock.patch.dict(os.environ, env, clear=False):
+                with mock.patch.object(hdo, "power_off_card", side_effect=AssertionError("should skip")) as mock_poc:
+                    self.assertEqual(hdo.main(["--auto", "--card", "/dev/dri/card0"]), 0)
+                    mock_poc.assert_not_called()
+
+                # Manual invocation without --auto still powers off.
+                with mock.patch.object(hdo, "power_off_card", return_value=(1, 0)) as mock_poc:
+                    self.assertEqual(hdo.main(["--card", "/dev/dri/card0"]), 0)
+                    mock_poc.assert_called_once_with("/dev/dri/card0")
+
+                # User override DISPLAY_ON=0 overrides device DISPLAY_ON_DEFAULT=1.
+                disp_conf.write_text("DISPLAY_ON=0\n", encoding="utf-8")
+                with mock.patch.object(hdo, "power_off_card", return_value=(1, 0)) as mock_poc:
+                    self.assertEqual(hdo.main(["--auto", "--card", "/dev/dri/card0"]), 0)
+                    mock_poc.assert_called_once_with("/dev/dri/card0")
+
+                # User override DISPLAY_ON=1 overrides headless device DISPLAY_ON_DEFAULT=0.
+                dev_conf.write_text("DEVICE_CODENAME=raven\nDISPLAY_ON_DEFAULT=0\n", encoding="utf-8")
+                disp_conf.write_text("DISPLAY_ON=1\n", encoding="utf-8")
+                with mock.patch.object(hdo, "power_off_card", side_effect=AssertionError("should skip")) as mock_poc:
+                    self.assertEqual(hdo.main(["--auto", "--card", "/dev/dri/card0"]), 0)
+                    mock_poc.assert_not_called()
 
 
 if __name__ == "__main__":

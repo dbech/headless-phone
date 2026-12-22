@@ -1177,6 +1177,7 @@ jobs:
             /usr/local/bin/audio-ctl
             /usr/local/bin/bt-ctl
             /usr/local/bin/camera-ctl
+            /usr/local/bin/display-ctl
             /usr/local/bin/flashlight
             /usr/local/bin/gnss-ctl
             /usr/local/bin/gpu-ctl

@@ -5,4 +5,4 @@ After=dev-dri-%i.device
 [Service]
 Type=oneshot
 TimeoutStartSec=30
-ExecStart=/usr/bin/python3 /usr/local/sbin/display-off --card /dev/dri/%i
+ExecStart=/usr/bin/python3 /usr/local/sbin/display-off --auto --card /dev/dri/%i

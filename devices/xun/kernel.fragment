@@ -115,8 +115,18 @@ CONFIG_IP6_NF_RAW=y
 CONFIG_IP6_NF_NAT=y
 CONFIG_IP6_NF_TARGET_MASQUERADE=y
 
-# --- USB DWC3, SNPS Femto v2 HS PHY, and configfs CDC ACM/NCM recovery console (built-in for Stage 1) ---
+# --- Display (simpledrm bootloader framebuffer + KTZ8866 I2C backlight + VT console) ---
 CONFIG_DRM=y
+CONFIG_DRM_FBDEV_EMULATION=y
+CONFIG_DRM_SIMPLEDRM=y
+CONFIG_FB=y
+CONFIG_FRAMEBUFFER_CONSOLE=y
+CONFIG_VT=y
+CONFIG_VT_CONSOLE=y
+CONFIG_BACKLIGHT_CLASS_DEVICE=y
+CONFIG_BACKLIGHT_KTZ8866=y
+
+# --- USB DWC3, SNPS Femto v2 HS PHY, and configfs CDC ACM/NCM recovery console (built-in for Stage 1) ---
 CONFIG_USB=y
 CONFIG_USB_XHCI_HCD=y
 CONFIG_USB_XHCI_PLATFORM=y
