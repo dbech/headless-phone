@@ -80,16 +80,24 @@ sto0ka tested the 8 GB model with `fastboot boot` and a fresh Debian rootfs in a
 | Wi-Fi | Works | DHCP, DNS, internet |
 | Bluetooth | Works | `bt-ctl scan` finds 20+ devices (patch `0003`) |
 | GPU | Works | `gpu-ctl info` live checks pass |
-| Modem, ADSP and CDSP processors | Works | All `running` |
+| Modem, ADSP and CDSP processors | All reported `running` | On one boot the [audio services](#audio) were missing even though the ADSP was running. |
 | Docker | Works | `docker run hello-world` |
 | Screen | Works | Off by default; `display-ctl on`, `off`, `brightness` and `default on` across a reboot. Read from the backlight chip's registers, not checked by eye |
-| Video codec | One H.264 clip decoded correctly in RAM | [Iris](#video-codec) started and stopped the encoder CAPTURE port after idle. An earlier restart remains unexplained. Encoding is unverified. |
+| Video codec | The same H.264 clip decoded correctly on four RAM boots | [Iris](#video-codec) started and stopped the encoder CAPTURE port after idle. An earlier restart remains unexplained. Encoding is unverified. |
 | Battery level and charger | PC charging observed | `power-metrics` reported 60%, 3.98 V and +150 to +200 mA at the battery. [On a later Debian boot](https://github.com/dbech/headless-phone/pull/31#issuecomment-7994787724), `os-upgrade status --json` reported 60%, 3.979 V, `Charging` and `battery.ok=true`. A percentage change during one Debian session and wall charging remain unverified. |
-| Speakers and microphone | Playback and sustained capture tested | `audio-ctl tone` and `play` ran. A five-second recording contained an 880 Hz tone near each end. Mixer and TX power settings were restored even on SIGTERM. With the changes through `d533a30`, `tone` and a one-second `record` both exited successfully. Listening to the five-second replay is still pending. |
+| Speakers and microphone | Playback and recording passed | [sto0ka heard speech at both ends of a five-second recording](#audio). Sound card detection at boot has been intermittent. |
 | Vibration motor | Absent on the tested 8 GB tablet | [sto0ka found no vibrator in either stock xun overlay or the Android vendor configuration](https://github.com/dbech/headless-phone/pull/31#issuecomment-7991440857). A 1.5 s pulse on PM6125 GPIO 8 produced no vibration. [Notebookcheck](https://www.notebookcheck.net/Xiaomi-Redmi-Pad-SE-Tablet-review-Downgrade-instead-of-improvement.792534.0.html) also reports no motor on the 11-inch model. |
 | microSD, buttons, Hall switch | Not tested | |
 | Flashing the full image set, install on `userdata`, start from power-off, OTA, WebUSB | Not tested | |
 | 4 and 6 GB models | Not tested | |
+
+## Audio
+
+On the 8 GB tablet running Debian, [sto0ka heard speech at both ends of a five-second recording](https://github.com/dbech/headless-phone/pull/31#issuecomment-7999185845) made with `audio-ctl record`. The mixer and SoundWire TX power settings returned to their previous values. The recording was deleted.
+
+The `SM6225-Xun` card appeared automatically on the three preceding boots. On the boot used for this test, the ADSP reported `running`, but QRTR listed no services for node 5 and `qcom,apr` registered no GPR devices. The card appeared after sto0ka restarted the ADSP through `remoteproc`. The cause is unknown.
+
+[Earlier tests](https://github.com/dbech/headless-phone/pull/31#issuecomment-7994143038) confirmed an 880 Hz tone near both ends of a five-second recording and restoration of the mixer and TX power settings even on SIGTERM. With the changes through `d533a30`, [`audio-ctl tone` and a one-second recording](https://github.com/dbech/headless-phone/pull/31#issuecomment-7994787724) both exited successfully.
 
 ## Video Codec
 
@@ -107,7 +115,7 @@ The [Venus test](https://github.com/dbech/headless-phone/pull/31#issuecomment-79
 
 This test branch uses Iris with the stock 7 MiB video region at `0x55b17000`, a 35 MiB ADSP region and reserved gaps on either side of video. The 384 MHz operating point is disabled. The only firmware source is the read-only stock partition via `mount-vendor`. Automatic module loading stays disabled during testing.
 
-The [current RAM test](IRIS-TEST.md) starts both encoder ports with empty queues. Use only `--stop-after streamon-empty`. Test runs with queued user buffers on both active ports are on hold pending a fix for failed firmware shutdown.
+[sto0ka has finished testing on this tablet](https://github.com/dbech/headless-phone/pull/31#issuecomment-7999276663). The [empty queue probe](IRIS-TEST.md) was never run. OUTPUT start and frame submission remain unverified. Tests with queued user buffers on both active ports remain on hold pending a fix for failed firmware shutdown.
 
 ## Zero-Blob Runtime Firmware Staging
 

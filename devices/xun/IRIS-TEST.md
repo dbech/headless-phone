@@ -1,10 +1,15 @@
 # Redmi Pad SE 8 GB encoder test with empty queues
 
+> **Paused.** [sto0ka has finished testing on this tablet](https://github.com/dbech/headless-phone/pull/31#issuecomment-7999276663). The `streamon-empty` probe was never run. No further boots are requested. Hardware encoding remains unverified.
+
 [At `79307d4`](https://github.com/dbech/headless-phone/pull/31#issuecomment-7998837341), sto0ka repeated the byte-exact decode and 16 seconds of idle. The encoder firmware acknowledged OPEN, START and STOP on CAPTURE (port 1), and CLOSE. The codec suspended again. OUTPUT never started and no frame was submitted. [The earlier restart](https://github.com/dbech/headless-phone/pull/31#issuecomment-7996604623) remains unexplained.
 
-This test starts **both encoder ports with empty queues**. Iris requests queue slots and uses internal firmware buffers. The CLI leaves all slots empty, so firmware gets no user DMA-BUF mappings. The pinned kernel allows both queues to start without any queued buffers. The firmware replies will tell us whether both ports started and stopped. This cannot verify encoding.
+The proposed test would start **both encoder ports with empty queues**. Iris requests queue slots and uses internal firmware buffers. The CLI leaves all slots empty, so firmware gets no user DMA-BUF mappings. The pinned kernel allows both queues to start without any queued buffers. Even a successful run would only confirm the port transitions.
 
-Use only `--stop-after streamon-empty`. The older `streamon-output` probe would send four prequeued CAPTURE buffers to firmware. If both STOP and CLOSE fail, the driver can release those user mappings before firmware shutdown. Keep that probe and any frame submission on hold until the driver handles this case.
+The older `streamon-output` probe would send four prequeued CAPTURE buffers to firmware. If both STOP and CLOSE fail, the driver can release those user mappings before firmware shutdown. Keep that probe and any frame submission on hold until the driver handles this case.
+
+<details>
+<summary>Archived procedure for the unrun probe at <code>e2b72e4</code></summary>
 
 **One optional temporary boot only. A hang or restart is possible.** Skip this test if live host capture or safe recovery is unavailable. Stop at the first missing prerequisite, fault, unexpected clock warning, timeout or loss of the live log. Do not flash, change slots, swap firmware, unbind, reload or retry. A userspace timeout cannot recover a stalled kernel. If CLOSE fails, this build blocks new sessions and holds internal DMA buffers until firmware shutdown succeeds. Return to the normal system without reopening the device.
 
@@ -117,3 +122,5 @@ For the encoder step, check the following in the host log. Kernel and CLI timest
 - Check for successful `VIDIOC_STREAMON` on CAPTURE then OUTPUT, `reached streamon-empty`, successful `VIDIOC_STREAMOFF` on OUTPUT then CAPTURE and `ok video close`.
 - Require successful firmware replies for OPEN, START on both ports, STOP on both ports and CLOSE. Look for `flags=0x1` and no driver errors. Check the port numbers on the START and STOP lines. An ioctl result alone cannot confirm a firmware reply. Report missing or unexpected markers without retrying.
 - Require `probe complete streamon-empty`, exit 0, another `suspend done` and a final `suspended` state. If interrupted, report the last host-visible marker. A lost tail is possible.
+
+</details>
