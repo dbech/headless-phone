@@ -1,4 +1,4 @@
-import { isTensorFrigateSoc } from "../types/devices";
+import { isTensorFrigateSoc, type Distro } from "../types/devices";
 import { parseSshKeysBlock, type ValidatedSshKey } from "./ssh-key";
 
 export const FACTORY_USER = "admin";
@@ -88,6 +88,13 @@ export interface HeadlessConfig {
 
   frigate: FrigatePresetConfig;
   kismet: KismetPresetConfig;
+  kdeDesktop: {
+    enabled: boolean;
+    autologin: boolean;
+    pinnedRef: string;
+    pinnedArchiveSha256: string;
+    manualPin?: boolean;
+  };
 }
 
 export function createDefaultConfig(): HeadlessConfig {
@@ -138,6 +145,7 @@ export function createDefaultConfig(): HeadlessConfig {
       pinnedRef: "",
       pinnedArchiveSha256: "",
     },
+    kdeDesktop: { enabled: false, autologin: false, pinnedRef: "", pinnedArchiveSha256: "" },
     kismet: {
       enabled: false,
       webAccess: "loopback",
@@ -380,6 +388,8 @@ export function validateHeadlessConfig(
     frigateSupported?: boolean;
     frigateInternalCameraSupported?: boolean;
     kismetSupported?: boolean;
+    distro?: Distro;
+    kdeDesktopSupported?: boolean;
     selectedReleaseTag?: string | null;
     imageFactoryUser?: string | null;
     rootfsCliLayout?: "descriptive" | "legacy" | "mixed" | "none";
@@ -390,7 +400,7 @@ export function validateHeadlessConfig(
   const { validKeys, errors: sshKeyErrors } = parseSshKeysBlock(cfg.sshKeysText);
   const parsedDns: string[] = [];
 
-  if (!cfg.customize) {
+  if (!cfg.customize && !cfg.kdeDesktop.enabled) {
     return { valid: true, errors: [], warnings: [], parsedSshKeys: [], parsedDns: [] };
   }
 
@@ -655,6 +665,18 @@ export function validateHeadlessConfig(
     }
     if (isTensor && (!Number.isInteger(powerState) || powerState < 0 || powerState > 7)) {
       errors.push("Tensor Edge TPU power state must be an integer in 0..7.");
+    }
+  }
+
+  if (cfg.kdeDesktop.enabled) {
+    if (options?.distro !== "arch" || options.kdeDesktopSupported !== true) {
+      errors.push("KDE Plasma requires Arch Linux ARM on a device with desktop support.");
+    }
+    if (!PINNED_REF_RE.test(cfg.kdeDesktop.pinnedRef.trim())) {
+      errors.push("KDE Plasma requires a pinned release tag or 40-character commit SHA containing examples/kde-desktop/setup.sh.");
+    }
+    if (!SHA256_HEX_RE.test(cfg.kdeDesktop.pinnedArchiveSha256.trim())) {
+      errors.push("KDE Plasma requires a verified SHA-256 digest for the pinned repository archive.");
     }
   }
 

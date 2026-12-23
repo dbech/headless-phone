@@ -1,0 +1,110 @@
+// @vitest-environment jsdom
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { afterEach, expect, it, vi } from "vitest";
+import App from "../src/App";
+import * as environment from "../src/components/Environment";
+import { WebUsbFastbootClient } from "../src/fastboot/client";
+import * as preflight from "../src/fastboot/preflight";
+import { DEVICE_CATALOG } from "../src/types/devices";
+
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
+
+it("selects Arch separately from verified Debian, resets KDE and requires consent after preflight", async () => {
+  const device = {
+    ...DEVICE_CATALOG.devices[0]!,
+    codename: "fixture",
+    name: "Test tablet",
+    fastbootProducts: ["fixture"],
+    supportedDistros: ["debian", "arch"] as const,
+    supportsKdeDesktop: true,
+    allowedBootloaders: ["fixture"],
+  };
+  const catalog = DEVICE_CATALOG.devices;
+  DEVICE_CATALOG.devices = [...catalog, { ...device, supportedDistros: [...device.supportedDistros] }];
+  const tag = "v1.0.0";
+  const release = {
+    tag, checksums: {}, devices: {
+      fixture: {
+        bootBundle: { name: "headless-phone-boot-fixture.tar.zst", size: 128 },
+        rootfs: { name: "userdata-fixture.simg.zst", size: 256 },
+        archRootfs: { name: "userdata-fixture-arch.simg.zst", size: 256 },
+      },
+    },
+  };
+  vi.stubGlobal("fetch", async (url: string) => Response.json(
+    url.startsWith("/api/archive-sha256/") ? { ref: tag, sha256: "a".repeat(64) } : { releases: [release] }
+  ));
+  vi.spyOn(environment, "useBrowserEnvironment").mockReturnValue({
+    webUsbSupported: true, secureContext: true, opfsSupported: false, quotaBytes: null, usageBytes: 0, os: "linux",
+  });
+  vi.spyOn(WebUsbFastbootClient.prototype, "requestAndConnect").mockResolvedValue({} as USBDevice);
+  vi.spyOn(WebUsbFastbootClient.prototype, "sessionId", "get").mockReturnValue(1);
+  vi.spyOn(WebUsbFastbootClient.prototype, "sessionState", "get").mockReturnValue("connected");
+  vi.spyOn(preflight, "runFastbootPreflight").mockImplementation(async (_, dev) => preflight.evaluatePreflight({
+    device: dev, usbSessionId: 1, product: "fixture", isUserspace: false, unlocked: true, slotCount: 2,
+    currentSlot: "b", versionBootloader: "fixture", versionBaseband: "", serialno: "",
+    slots: {
+      a: { slot: "a", successful: "yes", unbootable: "no", retryCount: "7" },
+      b: { slot: "b", successful: "yes", unbootable: "no", retryCount: "7" },
+    },
+    maxDownloadSize: 512 * 1024 * 1024,
+    partitionSizes: {
+      boot_b: 67108864, vendor_boot_b: 67108864, dtbo_b: 16777216, vbmeta_b: 65536,
+      userdata: 64 * 1024 ** 3,
+    },
+  }));
+  try {
+    render(<App />);
+    const phone = screen.getByLabelText("Phone");
+    expect(screen.queryByLabelText("Operating system")).toBeNull();
+    fireEvent.change(phone, { target: { value: "fixture" } });
+    const os = screen.getByLabelText("Operating system") as HTMLSelectElement;
+    expect(os.value).toBe("debian");
+    expect(await screen.findByText("userdata-fixture.simg.zst")).toBeTruthy();
+    expect(screen.getByRole("option", { name: "Arch Linux ARM — experimental" })).toBeTruthy();
+    fireEvent.click(screen.getByText("More options"));
+    expect(screen.queryByText(/KDE Plasma desktop/)).toBeNull();
+    fireEvent.change(os, { target: { value: "arch" } });
+    expect(screen.getByText("userdata-fixture-arch.simg.zst")).toBeTruthy();
+    expect(screen.getByText(/Arch Linux ARM is experimental/)).toBeTruthy();
+    const plasma = () => screen.getByRole("switch", { name: /KDE Plasma desktop/ }) as HTMLInputElement;
+    fireEvent.click(plasma());
+    expect((screen.getByLabelText(/Sign in to Plasma automatically/) as HTMLInputElement).checked).toBe(false);
+    expect(await screen.findByText(/Source archive pinned/)).toBeTruthy();
+    HTMLDialogElement.prototype.showModal = function () { this.open = true; };
+    HTMLDialogElement.prototype.close = function () { this.open = false; };
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+    fireEvent.click(screen.getByRole("button", { name: /Export for CLI/ }));
+    const dialog = within(screen.getByRole("dialog"));
+    expect(dialog.getByText(/--distro arch/)).toBeTruthy();
+    expect(dialog.getByText(/distro: arch/)).toBeTruthy();
+    const yaml = within(dialog.getByRole("heading", { name: "node.yaml" }).closest("section")!);
+    fireEvent.click(yaml.getByRole("button", { name: "Copy" }));
+    expect(writeText).toHaveBeenCalledWith(expect.stringContaining("distro: arch"));
+    fireEvent.click(dialog.getByRole("button", { name: "Close" }));
+    fireEvent.change(os, { target: { value: "debian" } });
+    expect(screen.queryByText(/KDE Plasma desktop/)).toBeNull();
+    fireEvent.change(os, { target: { value: "arch" } });
+    expect(plasma().checked).toBe(false);
+    fireEvent.change(phone, { target: { value: "raven" } });
+    expect(screen.queryByLabelText("Operating system")).toBeNull();
+    fireEvent.change(phone, { target: { value: "fixture" } });
+    expect((screen.getByLabelText("Operating system") as HTMLSelectElement).value).toBe("debian");
+    fireEvent.change(screen.getByLabelText("Operating system"), { target: { value: "arch" } });
+    fireEvent.click(screen.getByRole("button", { name: /Continue to Connect/ }));
+    fireEvent.click(screen.getByRole("button", { name: /Connect phone/ }));
+    const consent = await screen.findByRole("checkbox", { name: /Arch Linux ARM is experimental/ });
+    fireEvent.click(screen.getByLabelText(/Installing erases all data/));
+    const next = screen.getByRole("button", { name: /Continue to Install/ }) as HTMLButtonElement;
+    expect(next.disabled).toBe(true);
+    fireEvent.click(consent);
+    expect(next.disabled).toBe(false);
+  } finally {
+    DEVICE_CATALOG.devices = catalog;
+  }
+});

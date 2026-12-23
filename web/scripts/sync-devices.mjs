@@ -69,6 +69,10 @@ const LITERAL_FLAG_KEYS = new Set([
   "IS_AB_DEVICE",
   "BOOTCTRL_ALLOW_SLOT_SWITCH",
   "DEVICE_VERIFICATION_STATUS",
+  "SUPPORTED_DISTROS",
+  "ARCH_VERIFICATION_STATUS",
+  "PANEL_DTBS",
+  "EXTRA_DTB_FILES",
   "FASTBOOT_PRODUCTS",
   "REQUIRED_DTB_SYMBOLS",
 ]);
@@ -635,6 +639,7 @@ export const DEVICE_METADATA = {
     defaultSlot: "b",
     preferDefaultSlot: false,
     supportsFrigate: true,
+    supportsKdeDesktop: false,
     supportsKismet: true,
     ...DEFAULT_USB_METADATA,
     cameras: [
@@ -655,6 +660,7 @@ export const DEVICE_METADATA = {
     defaultSlot: "a",
     preferDefaultSlot: true,
     supportsFrigate: false,
+    supportsKdeDesktop: false,
     supportsKismet: true,
     usbVendorId: "0fce",
     usbProductId: "0dde",
@@ -674,6 +680,7 @@ export const DEVICE_METADATA = {
     defaultSlot: "b",
     preferDefaultSlot: false,
     supportsFrigate: true,
+    supportsKdeDesktop: false,
     supportsKismet: true,
     ...DEFAULT_USB_METADATA,
     cameras: [],
@@ -685,6 +692,7 @@ export const DEVICE_METADATA = {
     defaultSlot: "b",
     preferDefaultSlot: false,
     supportsFrigate: true,
+    supportsKdeDesktop: false,
     supportsKismet: false,
     ...DEFAULT_USB_METADATA,
     cameras: [
@@ -702,6 +710,7 @@ export const DEVICE_METADATA = {
     defaultSlot: "b",
     preferDefaultSlot: false,
     supportsFrigate: true,
+    supportsKdeDesktop: false,
     supportsKismet: true,
     ...DEFAULT_USB_METADATA,
     cameras: [
@@ -720,11 +729,12 @@ export const DEVICE_METADATA = {
   xun: {
     statusLabel: "Experimental",
     statusSummary:
-      "Mainline Linux (sm6225-mainline 7.2.9) for Xiaomi Redmi Pad SE 11\" (Snapdragon 680 / SM6225). Boots Debian from RAM on an 8 GB tablet; the 4 and 6 GB models, and installing the full image set, are untested. Uses BOOTCTRL_BACKEND=none.",
+      "Mainline Linux (sm6225-mainline 7.2.9) for Xiaomi Redmi Pad SE 11\" (Snapdragon 680 / SM6225). Debian 13 and Arch Linux ARM are experimental. Debian boots from RAM on an 8 GB tablet; the 4 and 6 GB models, and installing the full image set, are untested. Uses BOOTCTRL_BACKEND=none.",
     defaultSlot: "b",
     preferDefaultSlot: false,
     preferInactiveSlot: true,
     supportsFrigate: false,
+    supportsKdeDesktop: true,
     supportsKismet: false,
     usbVendorId: "18d1",
     usbProductId: "d00d",
@@ -738,6 +748,67 @@ export const DEVICE_METADATA = {
     cameras: [],
   },
 };
+
+function parsePanelVariants(parsed) {
+  const variants = {};
+  for (const token of (parsed.EXTRA_DTB_FILES ?? "").split(/[ \t\n]+/).filter(Boolean)) {
+    if (!/^[A-Za-z0-9][A-Za-z0-9._+/:,-]*\.dtb$/.test(token) || token.includes("..")) {
+      throw new Error("Invalid EXTRA_DTB_FILES entry: " + token);
+    }
+  }
+  const files = new Set([parsed.DTB_FILES, parsed.EXTRA_DTB_FILES].join(" ").split(/[ \t\n]+/).filter(Boolean));
+  for (const entry of (parsed.PANEL_DTBS ?? "").split(/[ \t\n]+/).filter(Boolean)) {
+    const match = /^([a-zA-Z0-9_-]+)=((?:[a-zA-Z0-9_-]+\/)*[a-zA-Z0-9_+.-]+\.dtb)$/.exec(entry);
+    if (!match || entry.includes("..") || match[1] in variants || (files.size && !files.has(match[2]))) {
+      throw new Error("Invalid, duplicate or undeclared PANEL_DTBS entry: " + entry);
+    }
+    variants[match[1]] = match[2];
+  }
+  return variants;
+}
+
+export function validateArchVerificationRecord(record, { codename, isAb, bootctrlBackend, bootctrlAllowSlotSwitch, allowedBootloaders }) {
+  const arch = record?.distros?.arch;
+  if (!isAb) throw new Error("Arch WebUSB verification requires an A/B device");
+  if (record?.schema_version !== 1 || record.device !== codename) {
+    throw new Error("Arch hardware-verification.json must have schema_version 1 and match device " + codename);
+  }
+  if (arch?.verified_on_real_hardware !== true) {
+    throw new Error("hardware-verification.json requires distros.arch.verified_on_real_hardware=true");
+  }
+  for (const key of ["verified_date", "verified_by", "hardware_units", "kernel_release", "notes"]) {
+    const value = arch[key];
+    if (typeof value !== "string" || !value.trim() || PLACEHOLDER_RE.test(value) ||
+        (key === "verified_date" && !isValidIsoDate(value))) {
+      throw new Error("Invalid or missing distros.arch." + key);
+    }
+  }
+  if (bootctrlBackend !== "none") {
+    const tested = arch.bootloader_versions === undefined ? record.bootloader_versions : arch.bootloader_versions;
+    if (!Array.isArray(tested) || !tested.length ||
+        !tested.every((v) => typeof v === "string" && v.trim() && allowedBootloaders.includes(v.trim())) ||
+        new Set(tested.map((v) => v.trim())).size !== new Set(allowedBootloaders).size) {
+      throw new Error("distros.arch bootloader_versions must match BOOTCTRL_ALLOW_BOOTLOADERS");
+    }
+  }
+  const checks = {
+    bootloader_unlocked: true,
+    stage1_initramfs_boot: true,
+    os_cold_boot_ssh: true,
+    networking_verified: true,
+    usb_recovery_console: true,
+    docker_verified: true,
+    same_slot_ota_verified: true,
+    webusb_install_verified: true,
+    ab_bootctrl_verified: bootctrlBackend !== "none",
+    cross_slot_ota_verified: bootctrlAllowSlotSwitch,
+  };
+  for (const [key, expected] of Object.entries(checks)) {
+    if (arch.required_checks?.[key] !== expected) {
+      throw new Error("distros.arch.required_checks." + key + " must be " + expected);
+    }
+  }
+}
 
 export function buildDeviceProfile(dirName, parsed, options = {}) {
   const { devDir = null, enforceGate = false, repoRoot = REPO_ROOT } = options || {};
@@ -827,25 +898,49 @@ export function buildDeviceProfile(dirName, parsed, options = {}) {
     );
   }
 
+  const supportedDistros = (parsed.SUPPORTED_DISTROS ?? "debian").split(/[ \t\n]+/).filter(Boolean);
+  if (!supportedDistros.length || supportedDistros.some((d) => d !== "debian" && d !== "arch") ||
+      new Set(supportedDistros).size !== supportedDistros.length) {
+    throw new Error("Invalid SUPPORTED_DISTROS for " + codename);
+  }
+  const archStatus = parsed.ARCH_VERIFICATION_STATUS ?? "experimental";
+  if (!SUPPORTED_VERIFICATION_STATUSES.has(archStatus) ||
+      (parsed.ARCH_VERIFICATION_STATUS !== undefined && !supportedDistros.includes("arch"))) {
+    throw new Error("Invalid ARCH_VERIFICATION_STATUS for " + codename + " (requires arch in SUPPORTED_DISTROS)");
+  }
+
   if (enforceGate) {
+    let record;
     const hwVerPath = devDir ? path.join(devDir, "hardware-verification.json") : null;
-    if (rawVerStatus === "verified") {
-      if (!hwVerPath || !fs.existsSync(hwVerPath)) {
-        const relPath = hwVerPath ? path.relative(repoRoot, hwVerPath) : `devices/${codename}/hardware-verification.json`;
-        throw new Error(
-          `Hardware-verification gate blocked '${codename}': DEVICE_VERIFICATION_STATUS="verified" requires ${relPath}. Devices cannot leave experimental on the website until tested on real hardware.`
-        );
-      }
+    if (hwVerPath && fs.existsSync(hwVerPath)) {
       const rawJsonText = fs.readFileSync(hwVerPath, "utf8");
       if (/"schema_version"\s*:\s*1\./.test(rawJsonText)) {
         throw new Error(`${hwVerPath}: schema_version must be integer 1 (not a float)`);
       }
-      let record;
       try {
         record = JSON.parse(rawJsonText);
       } catch (err) {
         throw new Error(`Invalid JSON in ${hwVerPath}: ${err instanceof Error ? err.message : String(err)}`);
       }
+    } else if (rawVerStatus === "verified" || archStatus === "verified") {
+      const relPath = hwVerPath ? path.relative(repoRoot, hwVerPath) : `devices/${codename}/hardware-verification.json`;
+      const flag = rawVerStatus === "verified" ? "DEVICE_VERIFICATION_STATUS" : "ARCH_VERIFICATION_STATUS";
+      throw new Error(`Hardware-verification gate blocked '${codename}': ${flag}="verified" requires ${relPath}`);
+    }
+    if (record?.distros !== undefined) {
+      const { distros } = record;
+      if (!distros || typeof distros !== "object" || Array.isArray(distros) ||
+          Object.keys(distros).some((name) => name !== "arch") ||
+          ("arch" in distros && (!distros.arch || typeof distros.arch !== "object" || Array.isArray(distros.arch)))) {
+        throw new Error("hardware-verification.json distros may only contain a distros.arch object");
+      }
+    }
+    if (archStatus === "verified") {
+      validateArchVerificationRecord(record, { codename, isAb, bootctrlBackend, bootctrlAllowSlotSwitch, allowedBootloaders });
+    } else if (record?.distros?.arch?.verified_on_real_hardware === true) {
+      throw new Error("distros.arch.verified_on_real_hardware conflicts with experimental ARCH_VERIFICATION_STATUS");
+    }
+    if (rawVerStatus === "verified") {
       const gateErrors = validateHardwareVerificationRecord(record, {
         codename,
         fastbootProducts,
@@ -888,18 +983,8 @@ export function buildDeviceProfile(dirName, parsed, options = {}) {
           `Experimental device '${codename}' must keep BOOTCTRL_ALLOW_XBL_SHA256 empty until verified on real hardware`
         );
       }
-      if (hwVerPath && fs.existsSync(hwVerPath)) {
-        let record;
-        try {
-          record = JSON.parse(fs.readFileSync(hwVerPath, "utf8"));
-        } catch (err) {
-          throw new Error(`Invalid JSON in ${hwVerPath}: ${err instanceof Error ? err.message : String(err)}`);
-        }
-        if (record && typeof record === "object" && record.verified_on_real_hardware === true) {
-          throw new Error(
-            `${hwVerPath} declares verified_on_real_hardware=true while devices/${codename}/device.env still sets DEVICE_VERIFICATION_STATUS=${JSON.stringify(rawVerStatus)}`
-          );
-        }
+      if (record?.verified_on_real_hardware === true) {
+        throw new Error(`${hwVerPath} declares verified_on_real_hardware=true while DEVICE_VERIFICATION_STATUS="experimental"`);
       }
     }
   }
@@ -909,6 +994,10 @@ export function buildDeviceProfile(dirName, parsed, options = {}) {
     throw new Error(
       `DEVICE_METADATA.${codename} must not hardcode verificationStatus; use device.env (DEVICE_VERIFICATION_STATUS) + hardware-verification.json`
     );
+  }
+
+  if (extraMeta && "distroVerificationStatus" in extraMeta) {
+    throw new Error(`DEVICE_METADATA.${codename} must not hardcode distroVerificationStatus`);
   }
 
   const extra = extraMeta ?? {
@@ -923,6 +1012,7 @@ export function buildDeviceProfile(dirName, parsed, options = {}) {
       (parsed.DEVICE_SOC || "").toLowerCase() === "gs101" &&
       parsed.BUILD_TPU_RUNTIME !== "0" &&
       parsed.BUILD_CAMERA_RUNTIME !== "0",
+    supportsKdeDesktop: false,
     supportsKismet: rawVerStatus === "verified",
     ...DEFAULT_USB_METADATA,
     cameras: [
@@ -967,6 +1057,9 @@ export function buildDeviceProfile(dirName, parsed, options = {}) {
     bootctrlBackend,
     allowedBootloaders,
     verificationStatus: rawVerStatus,
+    supportedDistros,
+    distroVerificationStatus: { debian: rawVerStatus, arch: archStatus },
+    panelVariants: parsePanelVariants(parsed),
     statusLabel: extra.statusLabel,
     statusSummary: extra.statusSummary,
     defaultSlot: extra.defaultSlot,
@@ -974,6 +1067,7 @@ export function buildDeviceProfile(dirName, parsed, options = {}) {
     preferInactiveSlot: Boolean(extra.preferInactiveSlot),
     supportsChargeLimit,
     supportsFrigate: extra.supportsFrigate,
+    supportsKdeDesktop: extra.supportsKdeDesktop,
     supportsKismet: extra.supportsKismet ?? false,
     usbVendorId: extra.usbVendorId,
     usbProductId: extra.usbProductId,

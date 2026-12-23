@@ -89,6 +89,98 @@ function makeValidEd25519Key(comment = "test@host"): string {
 
 const VALID_ED25519 = makeValidEd25519Key();
 
+describe("Arch first boot", () => {
+  const nm = "/etc/NetworkManager/system-connections/";
+  const client = {
+    ...createDefaultConfig(), customize: true, wifiEnabled: true, wifiSsid: "Test network", wifiPsk: "x".repeat(12),
+  };
+  const arch = { distro: "arch" } as const;
+
+  it("writes only private NetworkManager keyfiles, preserves PMF defaults and masks secrets", () => {
+    const seed = buildNoCloudSeed(client, arch);
+    const data = seed["user-data"];
+    expect(seed["network-config"]).toBe("config: disabled\n");
+    expect(data).toContain("groups: [wheel, dialout, plugdev, kvm, audio, video, render, input]");
+    expect(data).toContain("for g in wheel dialout plugdev docker kvm audio video render input");
+    expect(data).toContain("nmcli connection reload 2>/dev/null || true");
+    expect(data).toContain("nmcli --wait 0 connection up id headless-wifi");
+    expect(data).toMatch(/sshd\.service.*ssh\.service/);
+    expect(data).toContain('headless-wifi.nmconnection"\n    permissions: "0600"');
+    const wifi = extractWriteFiles(data).get(nm + "headless-wifi.nmconnection")!;
+    expect(wifi).toContain("id=headless-wifi\ntype=wifi\ninterface-name=wlan0\nautoconnect=true\nautoconnect-priority=10");
+    expect(wifi).toContain("mode=infrastructure\nssid=Test network");
+    expect(wifi).toContain("[wifi-security]\nkey-mgmt=wpa-psk\npsk=" + client.wifiPsk);
+    expect(wifi).not.toContain("pmf=");
+    expect(wifi).toContain("[ipv4]\nmethod=auto\n\n[ipv6]\nmethod=auto");
+    expect(buildNoCloudSeed(client, { ...arch, maskSecrets: true })["user-data"]).not.toContain(client.wifiPsk);
+    const sae = buildNoCloudSeed({
+      ...client, wifiSsid: "é", wifiSecurity: "wpa3", staticIpTarget: "wifi", staticIpCidr: "192.0.2.2/24",
+    }, arch)["user-data"];
+    expect(sae).toContain("ssid=195;169;");
+    expect(sae).toMatch(/key-mgmt=sae\s+pmf=3/);
+    expect(sae).toMatch(/method=manual\s+address1=192\.0\.2\.2\/24/);
+    expect(buildNoCloudSeed({ ...client, wifiSecurity: "open" }, arch)["user-data"]).not.toContain("wifi-security");
+    expect(buildNoCloudSeed({ ...client, wifiEnabled: false }, arch)["user-data"]).not.toContain("nmcli");
+  });
+
+  it("separates the shared Wi-Fi AP from static wired Ethernet and exports Arch CLI paths", () => {
+    const cfg = {
+      ...client, wifiMode: "ap" as const, wifiApIpCidr: "192.0.2.1/24", staticIpTarget: "wired" as const,
+      staticIpCidr: "198.51.100.2/24", gateway: "198.51.100.1", dnsServers: "203.0.113.1",
+    };
+    const data = buildNoCloudSeed(cfg, arch)["user-data"];
+    const files = extractWriteFiles(data);
+    expect(files.size).toBe(2);
+    expect(data).not.toMatch(/networkd|headless-wifi-ap\.service|\.network"|wpa_supplicant/);
+    const ap = files.get(nm + "headless-wifi-ap.nmconnection")!;
+    expect(ap).toContain("mode=ap\nband=bg");
+    expect(ap).toContain("method=shared\naddress1=192.0.2.1/24\n\n[ipv6]\nmethod=disabled");
+    const wired = files.get(nm + "headless-wired.nmconnection")!;
+    expect(wired).toContain("autoconnect-priority=100");
+    expect(wired).toContain("interface-name=en*;eth*;");
+    expect(wired).toContain("method=manual\naddress1=198.51.100.2/24,198.51.100.1\ndns=203.0.113.1;");
+    expect(buildNoCloudSeed({ ...cfg, wifiApBand: "5ghz", wifiCountry: "AU" }, arch)["user-data"]).toContain("band=a");
+    expect(buildFlashPyNodeYaml(cfg, arch)).toContain("distro: arch");
+    const commands = buildFlashPyCliCommands({ ...arch, device: "xun", slot: "b", customize: true, includeUserdata: true });
+    expect(commands).toContain("--distro arch");
+    const bootOnly = buildFlashPyCliCommands({ ...arch, device: "xun", slot: "b", customize: false, includeUserdata: false });
+    expect(bootOnly).not.toContain("--distro");
+    expect(commands).toContain("headless-phone-boot-xun.tar.zst");
+    expect(commands).toContain("simg2img userdata-xun-arch.simg rootfs-xun-arch.ext4");
+  });
+
+  it("gates Plasma on the OS, device and pin, and verifies the archive before running setup", () => {
+    const cfg = createDefaultConfig();
+    cfg.customize = true;
+    cfg.username = "operator";
+    cfg.sshKeysText = VALID_ED25519;
+    cfg.kdeDesktop.enabled = true;
+    const allowed = { ...arch, kdeDesktopSupported: true };
+    expect(() => buildNoCloudSeed(cfg, allowed)).toThrow(/pinned release/);
+    cfg.kdeDesktop.pinnedRef = "a".repeat(40);
+    expect(() => buildNoCloudSeed(cfg, allowed)).toThrow(/verified SHA-256/);
+    cfg.kdeDesktop.pinnedArchiveSha256 = "b".repeat(64);
+    expect(() => buildNoCloudSeed(cfg, arch)).toThrow(/desktop support/);
+    expect(() => buildNoCloudSeed(cfg, { ...allowed, distro: "debian" })).toThrow(/Arch Linux ARM/);
+    for (const autologin of [false, true]) {
+      cfg.kdeDesktop.autologin = autologin;
+      const data = buildNoCloudSeed(cfg, allowed)["user-data"];
+      const files = extractWriteFiles(data);
+      const script = files.get("/usr/local/sbin/kde-desktop-bootstrap")!;
+      expect(script).toContain(cfg.kdeDesktop.pinnedArchiveSha256);
+      expect(script).toContain("sha256sum -c -");
+      expect(script.indexOf("sha256sum")).toBeLessThan(script.indexOf("tar -xzf"));
+      expect(script).toContain('bash "${TMP_DIR}/examples/kde-desktop/setup.sh" --user operator ' +
+        (autologin ? "--autologin" : "--no-autologin"));
+      expect(script.indexOf('touch "$STAMP"')).toBeGreaterThan(script.indexOf("setup.sh"));
+      expect(spawnSync("bash", ["-n"], { input: script }).status).toBe(0);
+      expect(files.get("/etc/systemd/system/kde-desktop-bootstrap.service")).toContain("ssh.service sshd.service");
+      expect(files.get("/etc/systemd/system/kde-desktop-bootstrap.timer")).toContain("!/var/lib/headless-phone/kde-desktop-bootstrap-done");
+      expect(data).toContain("enable --now --no-block kde-desktop-bootstrap.timer");
+    }
+  });
+});
+
 describe("SSH key wire-format validation", () => {
   it("accepts a structurally valid ssh-ed25519 key", () => {
     const res = validateSshPublicKey(VALID_ED25519);
@@ -688,8 +780,10 @@ describe("cloud-init NoCloud seed generation (tools/mkconfig.py parity + extensi
     const apNodeYaml = buildFlashPyNodeYaml(cfg);
     expect(getNodeYamlUnsupportedSettings(cfg)).toEqual([]);
     const pyCheck = spawnSync(
-      "python3",
+      process.platform === "win32" ? "wsl" : "python3",
       [
+        ...(process.platform === "win32" ? ["--", "python3"] : []),
+        "-B",
         "-c",
         [
           "import sys, yaml",
