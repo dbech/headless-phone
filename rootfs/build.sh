@@ -304,6 +304,14 @@ tar -C "${REPO_ROOT}/rootfs/overlay" --exclude='__pycache__' --exclude='*.pyc' -
 DEVICE_OVERLAY="${REPO_ROOT}/devices/${DEVICE}/overlay"
 if [[ -d "${DEVICE_OVERLAY}" ]]; then
   tar -C "${DEVICE_OVERLAY}" --exclude='__pycache__' --exclude='*.pyc' -rf "${CONF_STAGE}/overlay.tar" .
+  if [[ -d "${DEVICE_OVERLAY}/etc/systemd/system" ]]; then
+    while IFS= read -r svc_file; do
+      svc_name="$(basename "${svc_file}")"
+      if [[ "${svc_name}" != *@.service ]] && grep -q '^\[Install\]' "${svc_file}"; then
+        ENABLE_SERVICES="${ENABLE_SERVICES} ${svc_name}"
+      fi
+    done < <(find "${DEVICE_OVERLAY}/etc/systemd/system" -maxdepth 1 -type f -name '*.service' | LC_ALL=C sort)
+  fi
 fi
 install -m 0755 "${REPO_ROOT}/rootfs/overlay/usr/local/sbin/apt-repo-sync" "${CONF_STAGE}/apt-repo-sync"
 install -m 0644 "${MODULES_TAR}" "${CONF_STAGE}/modules.tar.zst"

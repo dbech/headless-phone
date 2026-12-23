@@ -22,7 +22,7 @@ source=(
   hexagonrpcd@.service
 )
 sha256sums=(SKIP SKIP SKIP SKIP
-            159e0c82dbd6b363bddb9e3f30d8c23f41ea91eebb5c0e58edc34aa1de27d8f1
+            98d9018b922ef0f8a9cacf49f0cb309be1e9522b6573a8c3a4c5f79da5d174e4
             525c86d801e8c20d7600cd67020930a943fa6b0bbfe9e011eac84ef88259f6f2)
 
 prepare() {
