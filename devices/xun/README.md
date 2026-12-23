@@ -18,7 +18,11 @@ Patches under [`patches/`](patches/) keep upstreamable hardware enablement clean
 5. [`0005-ASoC-wcd937x-bound-the-DT-channel-mapping-to-the-cha.patch`](patches/0005-ASoC-wcd937x-bound-the-DT-channel-mapping-to-the-cha.patch) — *(backport)* Mainline fix: keeps the WCD9370 driver inside its channel mapping array.
 6. [`0006-power-supply-bq25890-accept-the-BQ2589X-of-Xiaomi-ta.patch`](patches/0006-power-supply-bq25890-accept-the-BQ2589X-of-Xiaomi-ta.patch) — *(upstreamable)* The charger has the registers of the BQ25890 but reports part number 4. Only that number is added.
 7. [`0007-arm64-dts-qcom-sm6225-xun-add-sound-battery-gauge-an.patch`](patches/0007-arm64-dts-qcom-sm6225-xun-add-sound-battery-gauge-an.patch) — *(upstreamable)* Device tree nodes for the amplifiers, the WCD9370 codec, AudioReach, the battery gauge and the charger.
-8. [`0008-arm64-dts-qcom-sm6225-xun-xiaomi-abl-compat.patch`](patches/0008-arm64-dts-qcom-sm6225-xun-xiaomi-abl-compat.patch) — *(downstream Xiaomi ABL only)* Adds a `/memory` placeholder that the boot shim fills in, plus the IDs and nodes ABL looks for in a `vendor_boot` DTB.
+8. [`0008-clk-qcom-sm6225-use-lucid-gpll11-and-vcodec0-hw-mode.patch`](patches/0008-clk-qcom-sm6225-use-lucid-gpll11-and-vcodec0-hw-mode.patch) — Use the Lucid GPLL11 configuration and hardware control for the video power domain.
+9. [`0009-arm64-dts-qcom-xun-use-stock-video-memory-and-firmware.patch`](patches/0009-arm64-dts-qcom-xun-use-stock-video-memory-and-firmware.patch) — Reserve the stock 7 MiB video region, select the staged firmware and cap the clock at 300 MHz.
+10. [`0010-media-iris-backport-sm6225-ar50-lite-gen2.patch`](patches/0010-media-iris-backport-sm6225-ar50-lite-gen2.patch) — Backport the SM6225 maintainer’s Iris driver for AR50 Lite with Gen2 firmware.
+11. [`0011-media-iris-adapt-to-7.2.9-and-serialize-startup.patch`](patches/0011-media-iris-adapt-to-7.2.9-and-serialize-startup.patch) — Adapt Iris to 7.2.9 and serialize firmware startup across simultaneous opens.
+12. [`0012-arm64-dts-qcom-sm6225-xun-xiaomi-abl-compat.patch`](patches/0012-arm64-dts-qcom-sm6225-xun-xiaomi-abl-compat.patch) — *(downstream Xiaomi ABL only)* Adds a `/memory` placeholder that the boot shim fills in, plus the IDs and nodes ABL looks for in a `vendor_boot` DTB.
 
 ## Boot Shim and RAM Size
 
@@ -72,7 +76,7 @@ sto0ka tested the 8 GB model with `fastboot boot` and a fresh Debian rootfs in a
 | Modem, ADSP and CDSP processors | Works | All `running` |
 | Docker | Works | `docker run hello-world` |
 | Screen | Works | Off by default; `display-ctl on`, `off`, `brightness` and `default on` across a reboot. Read from the backlight chip's registers, not checked by eye |
-| Video codec | Does not work | See [Video Codec](#video-codec) |
+| Video codec | Gen2 startup tested in RAM | [Iris](#video-codec) loads manually. Encoding and decoding are unverified. |
 | Battery level and charger | PC charging observed | `power-metrics` reported 60%, 3.98 V and +150 to +200 mA at the battery. [On a later Debian boot](https://github.com/dbech/headless-phone/pull/31#issuecomment-7994787724), `os-upgrade status --json` reported 60%, 3.979 V, `Charging` and `battery.ok=true`. A percentage change during one Debian session and wall charging remain unverified. |
 | Speakers and microphone | Playback and sustained capture tested | `audio-ctl tone` and `play` ran. A five-second recording contained an 880 Hz tone near each end. Mixer and TX power settings were restored even on SIGTERM. With the changes through `d533a30`, `tone` and a one-second `record` both exited successfully. Listening to the five-second replay is still pending. |
 | Vibration motor | Absent on the tested 8 GB tablet | [sto0ka found no vibrator in either stock xun overlay or the Android vendor configuration](https://github.com/dbech/headless-phone/pull/31#issuecomment-7991440857). A 1.5 s pulse on PM6125 GPIO 8 produced no vibration. [Notebookcheck](https://www.notebookcheck.net/Xiaomi-Redmi-Pad-SE-Tablet-review-Downgrade-instead-of-improvement.792534.0.html) also reports no motor on the 11-inch model. |
@@ -82,13 +86,13 @@ sto0ka tested the 8 GB model with `fastboot boot` and a fresh Debian rootfs in a
 
 ## Video Codec
 
-The pinned kernel exposes no codec node for `mfc-decode` or `mfc-encode`. The stock firmware needs 7 MiB. The device tree reserves 5 MiB and the Venus driver caps the firmware at 6 MiB. Either check can return `-22` before authentication.
+On the 8 GB tablet, [sto0ka confirmed that the stock Gen2 firmware acknowledged `SYS_INIT`](https://github.com/dbech/headless-phone/pull/31#issuecomment-7995806857) after the GPLL11 fix. That RAM boot exercised one open by udev at 300 MHz. It did not process a frame. **Encoding and decoding remain unverified.**
 
-[sto0ka's RAM-only test](https://github.com/dbech/headless-phone/pull/31#issuecomment-7992375385) raised both limits and [shortened the audio DSP reservation](https://github.com/dbech/headless-phone/pull/31#issuecomment-7989985049) to avoid overlap at the stock video address (`0x55b17000`). Venus booted and resumed, then timed out waiting for the firmware to complete `SYS_INIT` (`-110`).
+The [Venus test](https://github.com/dbech/headless-phone/pull/31#issuecomment-7992375385) timed out at `SYS_INIT` even after fixing the 5 MiB reservation and 6 MiB driver limit. Venus speaks Gen1 on this platform. [Both stock images use Gen2](https://github.com/dbech/headless-phone/pull/31#issuecomment-7992634674).
 
-The pinned Venus driver speaks Gen1. [sto0ka checked the stock files on read-only `vendor_a`](https://github.com/dbech/headless-phone/pull/31#issuecomment-7992634674). Both the preferred `venus.mbn` (2.6) and the fallback `vpu20_1v.mbn` (2.4) use Gen2.
+This test branch uses Iris with the stock 7 MiB video region at `0x55b17000`, a 35 MiB ADSP region and reserved gaps on either side of video. The 384 MHz operating point is disabled. The only firmware source is the read-only stock partition via `mount-vendor`. Automatic module loading stays disabled during testing.
 
-In [a separate RAM-only test with the Iris driver](https://github.com/dbech/headless-phone/pull/31#issuecomment-7994787724), sto0ka confirmed the staged link pointed to the stock Gen2 firmware. The first open failed while enabling `gcc_video_venus_clk_src` (`-16`), before firmware loading. Gen2 initialization, hardware encoding and hardware decoding remain unverified on xun.
+Follow the [RAM-only H.264 test](IRIS-TEST.md) for the combined driver and CLI check. Leave the installed system and boot slots alone.
 
 ## Zero-Blob Runtime Firmware Staging
 
