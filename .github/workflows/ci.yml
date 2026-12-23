@@ -665,6 +665,9 @@ jobs:
               fi
             done
           fi
+          if [[ -n "${BOOT_SHIM:-}" ]]; then
+            cp -a "${BOOT_SHIM}" "${KERNEL_CFG_META}/boot-shim"
+          fi
           cp -a "${DEV_OUT}/kernel/build-info.txt" "${KERNEL_CFG_META}/"
           if [[ ! -s "${DEV_OUT}/kernel/kernel.config" ]]; then
             echo "ERROR: resolved kernel.config missing or empty (required in both custom and baseline builds)" >&2
@@ -857,6 +860,10 @@ jobs:
               fi
             done
             EXTRA_BUNDLE_CFG_LINES+=$'  - sources/dtbo/ (DTBO overlay .dts sources compiled into dtbo.img)\n'
+          fi
+          if [[ -n "${BOOT_SHIM:-}" ]]; then
+            cp -a "${BOOT_SHIM}" "${BUNDLE_STAGE}/sources/boot-shim"
+            EXTRA_BUNDLE_CFG_LINES+=$'  - sources/boot-shim/ (boot shim that starts the kernel in boot.img)\n'
           fi
 
           shopt -s nullglob

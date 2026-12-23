@@ -14,7 +14,7 @@ Everything that can be prepared and verified without physical hardware is alread
 - **Device profile:** [`devices/xun/device.env`](device.env), [`devices/xun/kernel.fragment`](kernel.fragment), [`devices/xun/modules.boot`](modules.boot) (zero Stage 1 `.ko` modules — eMMC, PM6125, USB-C DWC3, and configfs CDC ACM are built-in `=y`), and [`devices/xun/dtbo-noop.dts`](dtbo-noop.dts) (`qcom,msm-id = <0x206 0x10000>`, `qcom,board-id = <0x20022 0>`, `qcom,pmic-id = <0x2d 0 0 0>`).
 - **Mainline Linux backend (`KERNEL_BACKEND="mainline"`):** Pinned to `sm6225-mainline` Linux **7.2.9** (`https://gitlab.nura.eco/sm6225-mainline/kernels/linux-v.7.2.1.git`, branch `stable-sm6225`, commit `b8463e4b9111517f89da970d1e1145b851ce8d48`).
 - **Cleanly separated kernel patches under [`devices/xun/patches/`](patches/):**
-  1. `0001-arm64-dts-qcom-add-xiaomi-xun-headless-dts.patch` *(upstreamable)* — Adds `arch/arm64/boot/dts/qcom/sm6225-xiaomi-xun.dts` + Makefile entry: eMMC 5.1 (`sdhc_1` / `4744000.mmc`), microSD (`sdhc_2` / `4784000.mmc`, GPIO 88 active-low CD + `sdhci-caps-mask`), fixed-peripheral High-Speed USB-C gadget (`usb_dwc3` for Stage 1/2 `ttyGS0` console), `i2c1` bus enabled for Phase 4 read-only probing of WUSB3801 (`0x60`) and the charger IC (`0x6a`), WCN3990 SNOC Wi-Fi + WCN3950 UART3 Bluetooth (`qcom,wcn3950-bt`), Adreno 610 headless render GPU, Venus 6.0 hardware video codec, ADSP/CDSP/MPSS remoteprocs, physical keys + Hall lid switch, `ramoops@5d000000` pstore, `qcom,pshold` shutdown, and early-boot IPS LCD backlight shutoff (KTZ8866 enable GPIO 102 hogged low; `&mdss`/`&dispcc` left disabled).
+  1. `0001-arm64-dts-qcom-add-xiaomi-xun-headless-dts.patch` *(upstreamable)* — Adds `arch/arm64/boot/dts/qcom/sm6225-xiaomi-xun.dts` + Makefile entry: eMMC 5.1 (`sdhc_1` / `4744000.mmc`), microSD (`sdhc_2` / `4784000.mmc`, GPIO 88 active-low CD + `sdhci-caps-mask`), fixed-peripheral High-Speed USB-C gadget (`usb_dwc3` for Stage 1/2 `ttyGS0` console), `i2c1` bus with the KTZ8866 backlight (`0x11`, enable GPIO 102), also used for Phase 4 read-only probing of WUSB3801 (`0x60`) and the charger IC (`0x6a`), WCN3990 SNOC Wi-Fi + WCN3950 UART3 Bluetooth (`qcom,wcn3950-bt`), Adreno 610 headless render GPU, Venus 6.0 hardware video codec, ADSP/CDSP/MPSS remoteprocs, physical keys + Hall lid switch, `ramoops@5d000000` pstore, `qcom,pshold` shutdown, and the bootloader's framebuffer as a `simple-framebuffer` (`&mdss`/`&dispcc` left disabled).
   2. `0002-arm64-dts-qcom-sm6225-xun-xiaomi-abl-compat.patch` *(downstream Xiaomi ABL only)* — Adds a `/memory` placeholder that the boot shim fills with ABL's RAM map (4/6/8 GB), and the IDs and nodes ABL looks for in a `vendor_boot` DTB.
   3. `0003-arm64-dts-qcom-sm6225-use-khaje-cluster-idle-states.patch` *(upstreamable)* — Cluster idle state from the stock SM6225 device tree.
 - **Boot shim:** [`devices/xun/shim/`](shim/start.S) — the "kernel" in `boot.img`; starts our kernel with our own DTB and ramdisk. See [README](README.md#boot-shim-and-ram-size).
@@ -43,8 +43,8 @@ Everything that can be prepared and verified without physical hardware is alread
 | Charger / Gauge | `BQ2589X`-class IC (`4a84000.i2c@0x6a`, deferred to Phase 4) + `SH366101` fuel gauge (`4a88000.i2c@0x55`) | Identify adapter by sysfs path (`4a84000.i2c`) and run targeted read-only `i2cget` in Phase 4 before adding charger DT node |
 | Wi-Fi / BT | Qualcomm `WCN3990` SNOC Wi-Fi 5 (`ath10k_snoc` via `remoteproc_mpss` + `tqftpserv` + `rmtfs`) + `WCN3950` UART3 BT (`qcom,wcn3950-bt`, `cmbtfw*.tlv`/`cmnv*.bin`) | Verify `wlan0` and `hci0` after `mount-vendor` |
 | GPU / Video | Adreno 610 (`msm` with `separate_gpu_kms=1` -> `/dev/dri/renderD128`) + Venus 6.0 (`/dev/video*`) | Verify render node and codec probe |
-| Display / Backlight | 11" 1200×1920 IPS LCD + `KTZ8866` backlight (`hwen` TLMM GPIO 102) | Confirm backlight turns OFF immediately at boot (`gpio-hog` low) |
-| Boot Layout | Android Header v4: `boot` (96 MiB) + `init_boot` (8 MiB) + `vendor_boot` (96 MiB) + `dtbo` (8 MiB) | **Verify exact partition sizes** in live `fastboot getvar all`! |
+| Display / Backlight | 11" 1200×1920 IPS LCD + `KTZ8866` backlight (`i2c1@0x11`, `hwen` TLMM GPIO 102) | Confirm the backlight goes dark once Debian starts, and that `--display-on` and `display-ctl` work |
+| Boot Layout | Android Header v4: `boot` (128 MiB) + `init_boot` (8 MiB) + `vendor_boot` (96 MiB) + `dtbo` (24 MiB) | Sizes read from an 8 GB tablet; compare with your own `fastboot getvar all` |
 | USB Fastboot ID | `18d1:d00d` (Xiaomi Qualcomm ABL fastboot) | Confirm in `lsusb` / Device Manager |
 | A/B Boot Control | Qualcomm GPT A/B (`gpt-ab` in `headless_bootctrl.py`) | **Keep `BOOTCTRL_BACKEND="none"` until Phase 4!** |
 
@@ -133,7 +133,7 @@ Keep stock `boot.img`, `init_boot.img`, `vendor_boot.img`, `dtbo.img`, `vbmeta.i
 
 Compare `build/triage/<serial>/fastboot-getvar-all-*.txt` and `triage.py --inspect-images` output against [`devices/xun/device.env`](device.env):
 
-1. **Partition sizes:** Stock dumps show `boot` = `100663296` (96 MiB), `init_boot` = `8388608` (8 MiB), `vendor_boot` = `100663296` (96 MiB), `dtbo` = `8388608` (8 MiB), while some LineageOS trees report `134217728` (128 MiB) for `boot` and `25165824` (24 MiB) for `dtbo`. Update `*_PARTITION_SIZE` in `devices/xun/device.env` to match your live `fastboot getvar partition-size:*` values (and run `cd web && pnpm run sync-devices`).
+1. **Partition sizes:** An 8 GB tablet reports `boot` = `134217728` (128 MiB), `init_boot` = `8388608` (8 MiB), `vendor_boot` = `100663296` (96 MiB) and `dtbo` = `25165824` (24 MiB). If yours differ, update `*_PARTITION_SIZE` in `devices/xun/device.env` to match your live `fastboot getvar partition-size:*` values (and run `cd web && pnpm run sync-devices`).
 2. **Header metadata (`OS_VERSION`, `OS_PATCH_LEVEL`):** Match your stock `boot.img` / `init_boot.img` if ABL checks header fields.
 3. **AVB hash footers (`AVB_HASH_FOOTER`):** Defaults to `"0"` (matching community `xun` Header v4 boots with disabled `vbmeta`). If your HyperOS ABL rejects unsigned images even after flashing disabled `vbmeta` (`flags=3`), verify exact live partition sizes first, then set `AVB_HASH_FOOTER="1"` in `devices/xun/device.env` (and re-run `initramfs/build.sh xun` + `cd web && pnpm run sync-devices`).
 4. **Confirm your inactive test slot:** Use the `STOCK_SLOT` and `TEST_SLOT` variables recorded in Phase 0 (`TEST_SLOT` is always the opposite inactive slot of `STOCK_SLOT`) throughout Stages 1 and 2. *(The WebUSB installer recommends the inactive slot on first install while the active stock slot is marked `slot-successful=yes`, and keeps targeting your unmarked `TEST_SLOT` on reconnect after Stage 1.)*
@@ -236,7 +236,7 @@ grep -H '^PARTNAME=' /sys/class/block/*/uevent | sort
 ls -la /sys/class/udc
 dmesg | grep -iE 'sdhci|mmc|dwc3|pm6125|ramoops|err|fail' | tail -n 60
 ```
-Also visually confirm the **11" IPS LCD backlight turns OFF** during early boot (via `lcd-backlight-off-hog` on TLMM GPIO 102)!
+The screen stays on in this shell and shows the kernel log; it is Debian that turns it off (Phase 3).
 
 ### Stage 1 Troubleshooting Notes
 - **Back to stock Android anytime:** Hold **Volume Down + Power** until FASTBOOT appears, then switch back to your untouched `${STOCK_SLOT}` recorded in Phase 0:
@@ -247,7 +247,7 @@ Also visually confirm the **11" IPS LCD backlight turns OFF** during early boot 
   1. Check whether your HyperOS ABL requires AVB hash footers on `boot`/`init_boot`/`vendor_boot`/`dtbo`: confirm exact live partition sizes from Phase 0, set `AVB_HASH_FOOTER="1"` in `devices/xun/device.env`, rebuild `initramfs/build.sh xun`, and reflash via `tools/flash.py`.
   2. If ABL still fails AVB on `vbmeta_system_<slot>`, inspect `fastboot getvar all` and your stock `vbmeta.img` chain offline — **do not run ad-hoc raw `fastboot flash` writes outside `tools/flash.py` preflight**; extend `tools/flash.py` with validated `vbmeta_system` handling instead.
   3. Check `/sys/fs/pstore/` on the next boot (stock Android or a subsequent boot) if the kernel panicked after starting — `ramoops@5d000000` preserves the crash log across warm resets!
-- **If you see no USB serial (`0525:a4a7`) and need visual kernel logs:** Temporarily add a `simple-framebuffer` node (`reg = <0x0 0x5c000000 0x0 0x8ca000>`, `1200x1920`, `a8r8g8b8`) in `chosen`, enable `CONFIG_FB_SIMPLE=y` + `CONFIG_FRAMEBUFFER_CONSOLE=y`, and temporarily remove `lcd-backlight-off-hog` during debugging (revert before merging so headless backlight stays off!).
+- **If you see no USB serial (`0525:a4a7`):** Read the kernel log on the tablet's own screen; the framebuffer console is always built in. To keep it once Debian runs, flash with `--display-on`.
 - **If the tablet hangs before Linux prints anything:** the boot shim draws its progress as coloured bands at the top of the screen; [`start.S`](shim/start.S) lists what they mean.
 
 ---
@@ -284,6 +284,13 @@ Once Stage 1 (`SHELL_MODE=1`) gives you a clean `headless-initramfs#` shell with
    ls -la /lib/firmware/updates/qcom/sm6225/xiaomi/xun/ /lib/firmware/updates/qca/ /lib/firmware/updates/qcom/venus-6.0/
    docker run --rm hello-world
    ```
+5. Check the screen. It goes dark once Debian starts, backlight included (look at it in a dark room, a lit backlight still glows behind a black picture):
+   ```bash
+   systemctl status 'display-off@*' --no-pager
+   sudo display-ctl on && sleep 5 && sudo display-ctl off
+   display-ctl status --json
+   ```
+   Then flash once more with `--display-on` added and confirm that the screen comes back on during the first boot and stays on after a reboot.
 
 ---
 
@@ -363,8 +370,8 @@ sudo bash examples/frigate/setup.sh --no-camera --dry-run
 Once live hardware testing succeeds:
 
 1. Update [`devices/xun/device.env`](device.env) with any reconciled partition sizes, `FASTBOOT_PRODUCTS`, kernel patches, and `BOOTCTRL_*` settings.
-2. Update [`web/scripts/sync-devices.mjs`](../../web/scripts/sync-devices.mjs) (`verificationStatus: "verified"`, updated `statusSummary`) and re-run `cd web && pnpm run sync-devices`.
-3. Add `xun` to the default matrix in [`.github/workflows/ci.yml`](../../.github/workflows/ci.yml) (`DEVICES_JSON='["raven","pdx223","xun"]'`).
+2. Record the live results in `devices/xun/hardware-verification.json`, set `DEVICE_VERIFICATION_STATUS="verified"` in `device.env`, update `statusLabel`/`statusSummary` in [`web/scripts/sync-devices.mjs`](../../web/scripts/sync-devices.mjs), and run `python3 tools/verify_device_profiles.py && (cd web && pnpm run sync-devices)`. A real browser WebUSB install has to pass first (see [`AGENTS.md`](../../AGENTS.md)).
+3. Add `xun` to the default matrix in [`.github/workflows/ci.yml`](../../.github/workflows/ci.yml) (every default `DEVICES_JSON`).
 4. Update [`devices/xun/README.md`](README.md), root [`README.md`](../../README.md), and [`docs-site/`](../../docs-site/) (`getting-started/*`, `hardware/overview.mdx`, `porting/*`) with live-verified results and honest notes on any unavailable subsystems.
 5. Run the full verification suite from [`AGENTS.md`](../../AGENTS.md):
    ```bash

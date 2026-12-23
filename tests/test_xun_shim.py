@@ -5,6 +5,7 @@ import ctypes
 import shutil
 import struct
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -98,6 +99,39 @@ class XunShimTest(unittest.TestCase):
                 self.assertEqual(end, start + len(want))
                 self.assertEqual(dst.raw, want.ljust(256, b"\0"))
                 self.assertIn(struct.pack(">Q", end), o.raw)
+
+
+class PackShimTest(unittest.TestCase):
+    def pack(self, **override: bytes) -> tuple[subprocess.CompletedProcess, bytes]:
+        kernel = bytearray(b"K" * 5000)
+        struct.pack_into("<Q", kernel, 16, 9000)
+        kernel[0x38:0x3C] = b"ARM\x64"
+        parts = {"shim": b"S" * 0x1000, "dtb": b"\xd0\x0d\xfe\xed" + b"D" * 100, "kernel": bytes(kernel), "initrd": b"R" * 33}
+        parts.update(override)
+        with tempfile.TemporaryDirectory() as td:
+            for name, data in parts.items():
+                (Path(td) / name).write_bytes(data)
+            cmd = [sys.executable, HANDOFF.with_name("pack-shim.py"), *parts, "out"]
+            proc = subprocess.run(cmd, cwd=td, capture_output=True, text=True, check=False)
+            out = Path(td) / "out"
+            return proc, out.read_bytes() if out.exists() else b""
+
+    def test_descriptor_points_at_every_part(self) -> None:
+        proc, out = self.pack()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        magic, k_off, k_size, k_mem, d_off, d_size, r_off, r_size = struct.unpack_from("<8Q", out, 0x2000)
+        self.assertEqual((magic, k_size, k_mem), (0x4D494853, 5000, 9000))
+        self.assertEqual(out[k_off + 0x38 : k_off + 0x3C], b"ARM\x64")
+        self.assertEqual(out[d_off : d_off + d_size], b"\xd0\x0d\xfe\xed" + b"D" * 100)
+        self.assertEqual(out[r_off : r_off + r_size], (b"R" * 33).ljust(48, b"\0"))
+        self.assertEqual(struct.unpack_from("<Q", out, 16)[0], len(out))
+        self.assertEqual(len(out) % 4096, 0)
+
+    def test_bad_input_is_refused(self) -> None:
+        for name, bad in {"shim": bytes(0x2001), "dtb": b"no", "kernel": b"\x1f\x8b" + bytes(100)}.items():
+            with self.subTest(name):
+                proc, out = self.pack(**{name: bad})
+                self.assertEqual((proc.returncode, out), (1, b""))
 
 
 if __name__ == "__main__":
