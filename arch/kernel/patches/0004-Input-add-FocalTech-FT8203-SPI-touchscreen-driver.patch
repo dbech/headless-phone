@@ -1,0 +1,601 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: sto0ka <86135501+sto0ka@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 16:57:23 +0800
+Subject: [PATCH 4/6] Input: add FocalTech FT8203 SPI touchscreen driver
+
+Based on the GPL-2.0-only driver of the redmi_pad_se_xun_linux project.
+Changes: reload the firmware when the panel was powered down (display and
+touch are one chip), lift all fingers at that point, retry the ROM loader
+faster, take the firmware name from the device tree only.
+---
+ drivers/input/touchscreen/Kconfig      |   7 +
+ drivers/input/touchscreen/Makefile     |   1 +
+ drivers/input/touchscreen/ft8203-spi.c | 551 +++++++++++++++++++++++++
+ 3 files changed, 559 insertions(+)
+ create mode 100644 drivers/input/touchscreen/ft8203-spi.c
+
+diff --git a/drivers/input/touchscreen/Kconfig b/drivers/input/touchscreen/Kconfig
+index d51117923..098e27b61 100644
+--- a/drivers/input/touchscreen/Kconfig
++++ b/drivers/input/touchscreen/Kconfig
+@@ -1416,4 +1416,11 @@ config TOUCHSCREEN_HIMAX_HX83112B
+ 	  To compile this driver as a module, choose M here: the
+ 	  module will be called himax_hx83112b.
+ 
++config TOUCHSCREEN_FT8203_SPI
++	tristate "FocalTech FT8203 SPI touchscreen"
++	depends on SPI_MASTER
++	help
++	  Say Y here if you have a FocalTech FT8203 SPI touchscreen
++	  (Xiaomi Redmi Pad SE / xun).
++
+ endif
+diff --git a/drivers/input/touchscreen/Makefile b/drivers/input/touchscreen/Makefile
+index 13b2db5f6..e98238c88 100644
+--- a/drivers/input/touchscreen/Makefile
++++ b/drivers/input/touchscreen/Makefile
+@@ -120,3 +120,4 @@ obj-$(CONFIG_TOUCHSCREEN_IQS5XX)	+= iqs5xx.o
+ obj-$(CONFIG_TOUCHSCREEN_IQS7211)	+= iqs7211.o
+ obj-$(CONFIG_TOUCHSCREEN_ZINITIX)	+= zinitix.o
+ obj-$(CONFIG_TOUCHSCREEN_HIMAX_HX83112B)	+= himax_hx83112b.o
++obj-$(CONFIG_TOUCHSCREEN_FT8203_SPI)	+= ft8203-spi.o
+diff --git a/drivers/input/touchscreen/ft8203-spi.c b/drivers/input/touchscreen/ft8203-spi.c
+new file mode 100644
+index 000000000..322ce6e45
+--- /dev/null
++++ b/drivers/input/touchscreen/ft8203-spi.c
+@@ -0,0 +1,551 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * FocalTech FT8203 touchscreen on SPI.
++ *
++ * The controller boots into a ROM loader; the application firmware has to be
++ * uploaded over SPI at probe time (the stock driver does the same). Frames are
++ * then read from register 1 on the interrupt line. Every transaction is a
++ * full-duplex SPI transfer: the status byte is at offset 3 and reads carry a
++ * CRC-16/X-25 of the payload.
++ *
++ * Based on build/kernel-touch/ft8203-spi.c (GPL-2.0-only) of
++ * https://github.com/xushengfeng/redmi_pad_se_xun_linux
++ */
++
++#include <drm/drm_panel.h>
++#include <linux/delay.h>
++#include <linux/firmware.h>
++#include <linux/gpio/consumer.h>
++#include <linux/input.h>
++#include <linux/input/mt.h>
++#include <linux/module.h>
++#include <linux/spi/spi.h>
++
++#define FT8203_MAX_TOUCH		10
++#define FT8203_FRAME_BYTES		90
++#define FT8203_CHUNK			4096
++
++/* Controller grid mapped to the 1200x1920 scanout. */
++#define FT8203_RAW_WIDTH		1536
++#define FT8203_RAW_HEIGHT		2400
++
++/* The firmware belongs to the display module; "firmware-name" selects it. */
++#define FT8203_FW_DEFAULT		"focaltech_ts_fw_huaxing_ft8203.bin"
++
++struct ft8203 {
++	struct spi_device *spi;
++	struct input_dev *input;
++	struct gpio_desc *reset;
++	struct mutex lock;		/* serializes transactions */
++	u8 *tx;
++	u8 *rx;
++	struct drm_panel_follower follower;
++	struct delayed_work follower_work;
++	int follower_tries;
++	struct work_struct resume_work;
++	bool suspended;
++};
++
++static u16 ft8203_crc(const u8 *data, size_t length)
++{
++	u16 crc = 0xffff;
++	size_t i;
++	unsigned int bit;
++
++	for (i = 0; i < length; i++) {
++		crc ^= data[i];
++		for (bit = 0; bit < 8; bit++)
++			crc = (crc >> 1) ^ ((crc & 1) ? 0x8408 : 0);
++	}
++	return crc;
++}
++
++static int ft8203_exchange(struct ft8203 *ts, size_t length, bool read,
++			   size_t payload)
++{
++	struct spi_transfer xfer = {
++		.tx_buf = ts->tx,
++		.rx_buf = ts->rx,
++		.len = length,
++	};
++	int ret = -EIO;
++	unsigned int attempt;
++
++	for (attempt = 0; attempt < 3; attempt++) {
++		memset(ts->rx, 0, length);
++		ret = spi_sync_transfer(ts->spi, &xfer, 1);
++		usleep_range(150, 250);
++		if (ret)
++			continue;
++		if (ts->rx[3] & 0xa0) {
++			ret = -EIO;
++			continue;
++		}
++		if (read) {
++			u16 received = ts->rx[7 + payload] |
++				       (ts->rx[8 + payload] << 8);
++
++			if (ft8203_crc(ts->rx + 7, payload) != received) {
++				ret = -EBADMSG;
++				continue;
++			}
++		}
++		return 0;
++	}
++	return ret;
++}
++
++static int ft8203_read(struct ft8203 *ts, u8 command, u8 *data, size_t length)
++{
++	int ret;
++
++	memset(ts->tx, 0, length + 9);
++	ts->tx[0] = command;
++	ts->tx[1] = 0xa0;
++	ts->tx[2] = length >> 8;
++	ts->tx[3] = length;
++
++	ret = ft8203_exchange(ts, length + 9, true, length);
++	if (!ret)
++		memcpy(data, ts->rx + 7, length);
++	return ret;
++}
++
++static int ft8203_write(struct ft8203 *ts, u8 command, const u8 *data,
++			size_t length)
++{
++	size_t total = length ? 7 + length : 4;
++
++	if (length > FT8203_CHUNK)
++		return -EINVAL;
++
++	memset(ts->tx, 0, total);
++	ts->tx[0] = command;
++	ts->tx[2] = length >> 8;
++	ts->tx[3] = length;
++	if (length)
++		memcpy(ts->tx + 7, data, length);
++
++	return ft8203_exchange(ts, total, false, length);
++}
++
++static void ft8203_reset(struct ft8203 *ts)
++{
++	if (!ts->reset)
++		return;
++
++	gpiod_set_value_cansleep(ts->reset, 1);
++	msleep(20);
++	gpiod_set_value_cansleep(ts->reset, 0);
++}
++
++static u16 ft8203_firmware_ecc(const u8 *data, size_t length)
++{
++	u16 ecc = 0;
++	size_t i;
++	unsigned int bit;
++
++	for (i = 0; i + 1 < length; i += 2) {
++		ecc ^= ((u16)data[i] << 8) | data[i + 1];
++		for (bit = 0; bit < 16; bit++)
++			ecc = (ecc >> 1) ^ ((ecc & 1) ? 0x8408 : 0);
++	}
++	return ecc;
++}
++
++static int ft8203_upload(struct ft8203 *ts, const u8 *fw, size_t size)
++{
++	u8 rom[2];
++	u8 status;
++	u8 bytes[2];
++	u8 request[6];
++	unsigned int words, offset;
++	size_t length;
++	u16 expected, device;
++	int ret;
++	unsigned int attempt;
++
++	if (size < 0x104)
++		return -EINVAL;
++
++	words = ((unsigned int)fw[0x100] << 8) | fw[0x101];
++	if ((u16)(words + (((unsigned int)fw[0x102] << 8) | fw[0x103])) != 0xffff)
++		return -EINVAL;
++	length = (size_t)words * 2;
++	if (length < 0x104 || length > 96 * 1024 || length > size)
++		return -EINVAL;
++
++	/* Get the ROM loader running */
++	for (attempt = 0; attempt < 6; attempt++) {
++		ft8203_reset(ts);
++		/* A running application can leave the ROM loader before 150 ms. */
++		if (attempt == 0)
++			msleep(150);
++		else
++			usleep_range(6000 + attempt * 2000, 6500 + attempt * 2000);
++		ret = ft8203_write(ts, 0x55, NULL, 0);
++		if (ret) {
++			msleep(50);
++			continue;
++		}
++		msleep(20);
++		ret = ft8203_read(ts, 0x90, rom, sizeof(rom));
++		dev_dbg(&ts->spi->dev, "rom probe %u: ret=%d id=%02x%02x\n",
++			attempt, ret, rom[0], rom[1]);
++		if (!ret && rom[0] == 0x82 && rom[1] == 0x01)
++			break;
++		ret = -ENODEV;
++	}
++	if (ret)
++		return ret;
++
++	for (offset = 0; offset < length; offset += FT8203_CHUNK) {
++		size_t count = min_t(size_t, length - offset, FT8203_CHUNK);
++		u8 address[3] = { offset >> 16, offset >> 8, offset };
++
++		ret = ft8203_write(ts, 0xad, address, sizeof(address));
++		if (ret)
++			return ret;
++		ret = ft8203_write(ts, 0xae, fw + offset, count);
++		if (ret)
++			return ret;
++	}
++
++	memset(request, 0, sizeof(request));
++	request[3] = length >> 16;
++	request[4] = length >> 8;
++	request[5] = length;
++	ret = ft8203_write(ts, 0xcc, request, sizeof(request));
++	if (ret)
++		return ret;
++
++	msleep(20);
++	status = 0;
++	for (attempt = 0; attempt < 100; attempt++) {
++		ret = ft8203_read(ts, 0xce, &status, 1);
++		if (ret)
++			return ret;
++		if (status == 0xa5)
++			break;
++		usleep_range(1000, 2000);
++	}
++	if (status != 0xa5)
++		return -ETIMEDOUT;
++
++	ret = ft8203_read(ts, 0xcd, bytes, sizeof(bytes));
++	if (ret)
++		return ret;
++	expected = ft8203_firmware_ecc(fw, length);
++	device = ((u16)bytes[0] << 8) | bytes[1];
++	if (expected != device)
++		return -EBADMSG;
++
++	ret = ft8203_write(ts, 0x08, NULL, 0);
++	if (ret)
++		return ret;
++	msleep(210);
++
++	return 0;
++}
++
++static int ft8203_load_firmware(struct ft8203 *ts)
++{
++	const struct firmware *fw = NULL;
++	const char *name = FT8203_FW_DEFAULT;
++	int ret, i;
++
++	device_property_read_string(&ts->spi->dev, "firmware-name", &name);
++	ret = request_firmware(&fw, name, &ts->spi->dev);
++	if (ret)
++		return dev_err_probe(&ts->spi->dev, ret,
++				     "touch firmware not found\n");
++
++	dev_info(&ts->spi->dev, "using touchscreen firmware %s\n", name);
++
++	/* the ROM loader is happier at a low clock */
++	ts->spi->max_speed_hz = 1000000;
++	spi_setup(ts->spi);
++
++	for (ret = 0, i = 0; i < 3; i++) {
++		mutex_lock(&ts->lock);
++		ret = ft8203_upload(ts, fw->data, fw->size);
++		mutex_unlock(&ts->lock);
++		if (!ret)
++			break;
++		dev_info(&ts->spi->dev, "upload attempt %d failed: %d\n",
++			 i, ret);
++		msleep(100);
++	}
++	release_firmware(fw);
++
++	ts->spi->max_speed_hz = 10000000;
++	spi_setup(ts->spi);
++
++	if (ret) {
++		dev_err(&ts->spi->dev, "firmware upload failed: %d\n", ret);
++		return ret;
++	}
++	return 0;
++}
++
++/*
++ * The display and the touch controller are one chip: powering the panel down
++ * or resetting it drops the touch firmware, so load it again afterwards.
++ */
++static void ft8203_resume_work(struct work_struct *work)
++{
++	struct ft8203 *ts = container_of(work, struct ft8203, resume_work);
++
++	if (!ts->suspended) {
++		disable_irq(ts->spi->irq);
++		ts->suspended = true;
++	}
++
++	if (ft8203_load_firmware(ts))
++		return;
++
++	ts->suspended = false;
++	enable_irq(ts->spi->irq);
++}
++
++static int ft8203_panel_enabled(struct drm_panel_follower *follower)
++{
++	struct ft8203 *ts = container_of(follower, struct ft8203, follower);
++
++	schedule_work(&ts->resume_work);
++	return 0;
++}
++
++static int ft8203_panel_disabling(struct drm_panel_follower *follower)
++{
++	struct ft8203 *ts = container_of(follower, struct ft8203, follower);
++
++	cancel_work_sync(&ts->resume_work);
++	if (!ts->suspended) {
++		disable_irq(ts->spi->irq);
++		ts->suspended = true;
++	}
++
++	/* Lift every finger: no release will arrive any more. */
++	input_mt_sync_frame(ts->input);
++	input_report_key(ts->input, BTN_TOUCH, 0);
++	input_sync(ts->input);
++	return 0;
++}
++
++static const struct drm_panel_follower_funcs ft8203_follower_funcs = {
++	.panel_enabled = ft8203_panel_enabled,
++	.panel_disabling = ft8203_panel_disabling,
++};
++
++/* The panel is probed after the touch controller; retry the link until then. */
++static void ft8203_follower_work(struct work_struct *work)
++{
++	struct ft8203 *ts = container_of(work, struct ft8203,
++					 follower_work.work);
++	int ret;
++
++	ret = devm_drm_panel_add_follower(&ts->spi->dev, &ts->follower);
++	if (ret == -EPROBE_DEFER && ++ts->follower_tries < 30) {
++		schedule_delayed_work(&ts->follower_work,
++				      msecs_to_jiffies(1000));
++		return;
++	}
++	if (ret && ret != -ENODEV)
++		dev_info(&ts->spi->dev, "not following a panel: %d\n", ret);
++}
++
++static void ft8203_cancel_follower(void *data)
++{
++	struct ft8203 *ts = data;
++
++	cancel_delayed_work_sync(&ts->follower_work);
++	cancel_work_sync(&ts->resume_work);
++}
++
++static void ft8203_report(struct ft8203 *ts, const u8 *buf)
++{
++	struct input_dev *input = ts->input;
++	unsigned int points = buf[1] & 0x0f;
++	bool touch = false;
++	unsigned int i;
++
++	if (points > FT8203_MAX_TOUCH)
++		return;
++
++	for (i = 0; i < FT8203_MAX_TOUCH; i++) {
++		const u8 *p = &buf[2 + i * 6];
++		unsigned int event = p[0] >> 6;
++		unsigned int id = p[2] >> 4;
++		unsigned int x, y;
++
++		if (id >= FT8203_MAX_TOUCH)
++			break;
++
++		input_mt_slot(input, id);
++
++		if (event == 1 || (p[0] & 0x10)) {
++			input_mt_report_slot_state(input, MT_TOOL_FINGER, false);
++			continue;
++		}
++		if (event != 0 && event != 2)
++			continue;
++
++		x = ((p[0] & 0x0f) << 8) | p[1];
++		y = ((p[2] & 0x0f) << 8) | p[3];
++		if (x >= FT8203_RAW_WIDTH || y >= FT8203_RAW_HEIGHT)
++			continue;
++
++		touch = true;
++		input_mt_report_slot_state(input, MT_TOOL_FINGER, true);
++		input_report_abs(input, ABS_MT_POSITION_X,
++				 1199 - x * 1200 / FT8203_RAW_WIDTH);
++		input_report_abs(input, ABS_MT_POSITION_Y,
++				 1919 - y * 1920 / FT8203_RAW_HEIGHT);
++	}
++
++	input_report_key(input, BTN_TOUCH, touch);
++	input_mt_sync_frame(input);
++	input_sync(input);
++}
++
++static irqreturn_t ft8203_irq(int irq, void *dev_id)
++{
++	struct ft8203 *ts = dev_id;
++	u8 buf[FT8203_FRAME_BYTES];
++	int ret;
++
++	mutex_lock(&ts->lock);
++	ret = ft8203_read(ts, 0x01, buf, sizeof(buf));
++	mutex_unlock(&ts->lock);
++
++	if (ret) {
++		dev_dbg_ratelimited(&ts->spi->dev, "frame read failed: %d\n",
++				    ret);
++		return IRQ_HANDLED;
++	}
++
++	if (buf[1] != 0xff)
++		dev_dbg_ratelimited(&ts->spi->dev,
++				    "frame %*ph points=%u\n", 12, buf,
++				    buf[1] & 0x0f);
++
++	if (buf[1] == 0xff && buf[2] == 0xff && buf[3] == 0xff &&
++	    buf[4] == 0xff && buf[5] == 0xff) {
++		input_mt_sync_frame(ts->input);
++		input_report_key(ts->input, BTN_TOUCH, false);
++		input_sync(ts->input);
++		return IRQ_HANDLED;
++	}
++
++	ft8203_report(ts, buf);
++	return IRQ_HANDLED;
++}
++
++static int ft8203_probe(struct spi_device *spi)
++{
++	struct ft8203 *ts;
++	struct input_dev *input;
++	u8 high, low;
++	int ret;
++
++	ts = devm_kzalloc(&spi->dev, sizeof(*ts), GFP_KERNEL);
++	if (!ts)
++		return -ENOMEM;
++
++	ts->spi = spi;
++	mutex_init(&ts->lock);
++
++	spi->mode = SPI_MODE_0;
++	spi->bits_per_word = 8;
++	spi->max_speed_hz = 10000000;
++	ret = spi_setup(spi);
++	if (ret)
++		return dev_err_probe(&spi->dev, ret, "spi_setup failed\n");
++
++	ts->tx = devm_kzalloc(&spi->dev, FT8203_CHUNK + 9, GFP_KERNEL);
++	ts->rx = devm_kzalloc(&spi->dev, FT8203_CHUNK + 9, GFP_KERNEL);
++	if (!ts->tx || !ts->rx)
++		return -ENOMEM;
++
++	ts->reset = devm_gpiod_get_optional(&spi->dev, "reset",
++					    GPIOD_OUT_LOW);
++	if (IS_ERR(ts->reset))
++		return dev_err_probe(&spi->dev, PTR_ERR(ts->reset),
++				     "failed to get reset gpio\n");
++
++	ret = ft8203_load_firmware(ts);
++	if (ret)
++		return ret;
++
++	mutex_lock(&ts->lock);
++	ret = ft8203_read(ts, 0xa3, &high, 1);
++	if (!ret)
++		ret = ft8203_read(ts, 0x9f, &low, 1);
++	mutex_unlock(&ts->lock);
++	if (ret) {
++		dev_err(&spi->dev, "cannot read chip id: %d\n", ret);
++		return ret;
++	}
++	dev_info(&spi->dev, "FT%02x%02x touchscreen\n", high, low);
++
++	input = devm_input_allocate_device(&spi->dev);
++	if (!input)
++		return -ENOMEM;
++	ts->input = input;
++	input->name = "Focaltech FT8203 Touchscreen";
++	input->id.bustype = BUS_SPI;
++	input->dev.parent = &spi->dev;
++
++	input_set_abs_params(input, ABS_MT_POSITION_X, 0, 1199, 0, 0);
++	input_set_abs_params(input, ABS_MT_POSITION_Y, 0, 1919, 0, 0);
++	input_set_capability(input, EV_KEY, BTN_TOUCH);
++
++	ret = input_mt_init_slots(input, FT8203_MAX_TOUCH,
++				  INPUT_MT_DIRECT | INPUT_MT_DROP_UNUSED);
++	if (ret)
++		return dev_err_probe(&spi->dev, ret,
++				     "failed to init MT slots\n");
++
++	ret = input_register_device(input);
++	if (ret)
++		return dev_err_probe(&spi->dev, ret,
++				     "failed to register input\n");
++
++	ret = devm_request_threaded_irq(&spi->dev, spi->irq, NULL,
++					ft8203_irq,
++					IRQF_ONESHOT | IRQF_TRIGGER_FALLING,
++					"ft8203", ts);
++	if (ret)
++		return dev_err_probe(&spi->dev, ret,
++				     "failed to request irq\n");
++
++	ts->follower.funcs = &ft8203_follower_funcs;
++	INIT_DELAYED_WORK(&ts->follower_work, ft8203_follower_work);
++	INIT_WORK(&ts->resume_work, ft8203_resume_work);
++	ret = devm_add_action_or_reset(&spi->dev, ft8203_cancel_follower, ts);
++	if (ret)
++		return ret;
++	schedule_delayed_work(&ts->follower_work, 0);
++
++	return 0;
++}
++
++static const struct of_device_id ft8203_of_match[] = {
++	{ .compatible = "focaltech,ft8203" },
++	{ /* sentinel */ }
++};
++MODULE_DEVICE_TABLE(of, ft8203_of_match);
++
++static struct spi_driver ft8203_driver = {
++	.probe = ft8203_probe,
++	.driver = {
++		.name = "ft8203-spi",
++		.of_match_table = ft8203_of_match,
++	},
++};
++module_spi_driver(ft8203_driver);
++
++MODULE_AUTHOR("Redmi Pad SE bring-up");
++MODULE_DESCRIPTION("FocalTech FT8203 SPI touchscreen");
++MODULE_LICENSE("GPL");
+-- 
+2.56.1
+

@@ -3,6 +3,8 @@
 > **Status: Experimental — boots Debian 13 on an 8 GB tablet** (see [Hardware Status](#hardware-status)). The 4 and 6 GB models use the same code but are untested.
 > Taking over this port with a physical Xiaomi Redmi Pad SE 11"? Start with **[`BRINGUP-GUIDE.md`](BRINGUP-GUIDE.md)** for the full step-by-step triage, unlock, Stage 1 bring-up, and verification playbook.
 
+To use the tablet as a tablet, with its screen, touch and sound, see [Arch Linux ARM with KDE Plasma](../../arch/README.md).
+
 Mainline Linux (`sm6225-mainline` `7.2.9`) + bare-metal Debian 13 (`trixie`) arm64 + Docker profile for the **Xiaomi Redmi Pad SE 11"** (2023, codename `xun`, models `23073RPBFG` / `23073RPBFC`, Qualcomm Snapdragon 680 / SM6225 "Khaje", 4/6/8 GiB RAM, 128/256 GiB eMMC 5.1, microSD, Wi-Fi 5).
 
 *(Not compatible with the 2024 **Redmi Pad SE 8.7** MediaTek Helio G85 models `flare` / `spark`.)*

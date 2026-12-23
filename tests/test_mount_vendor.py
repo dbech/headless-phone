@@ -271,6 +271,28 @@ class TestHeadlessMountVendorLifecycle(unittest.TestCase):
                 self.assertFalse(hmv.mount_vendor(sup_a_only, mp, None, noexec=True, allow_slot_fallback=False))
             self.assertEqual(tables_seen, ["0 1000 linear 259:10 2048\n"])
 
+    def test_other_partition_gets_its_own_mapping(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            sup = pathlib.Path(td) / "super.bin"
+            slot = make_slot([("vendor_a", [(1000, 0, 2048, 0)]), ("odm_a", [(500, 0, 4096, 0)])])
+            build_super_img(sup, [slot, slot, b""])
+            created: list[tuple[str, str]] = []
+
+            def fake_run(cmd, input=None, **kwargs):
+                if cmd[:2] == ["dmsetup", "create"]:
+                    created.append((cmd[-1], input))
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            with (
+                mock.patch.object(hmv, "build_dm_table", side_effect=lambda dev, exts: f"0 {exts[0][0]} linear 259:10 {exts[0][2]}\n"),
+                mock.patch.object(hmv, "get_mount_entry", return_value=None),
+                mock.patch.object(hmv, "verify_readonly_dm", return_value=True),
+                mock.patch.object(pathlib.Path, "exists", return_value=False),
+                mock.patch.object(hmv.subprocess, "run", side_effect=fake_run),
+            ):
+                self.assertTrue(hmv.mount_vendor(sup, pathlib.Path(td) / "odm", "_a", partition="odm"))
+            self.assertEqual(created, [("headless-odm", "0 500 linear 259:10 4096\n")])
+
     def test_existing_mount_requires_verified_readonly_dm(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             sup = self._make_two_slot_super(td, populate_b=False)
