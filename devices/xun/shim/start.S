@@ -125,6 +125,24 @@ start:
 	add	x25, x20, x25		/* our DTB */
 	ldr	x26, [x21, #D_DTB_SIZE]
 
+	/*
+	 * RAM map and bootconfig from ABL's DTB; stack at the end of the splash
+	 * area. This comes before the copies below: they may well overwrite the
+	 * place where ABL put its DTB and ramdisk.
+	 */
+	mov	x0, #STACK_TOP
+	mov	sp, x0
+	mov	x0, x29
+	mov	x1, x25
+	bl	copy_memory
+	mov	x0, x29
+	mov	x1, x25
+	ldr	x2, [x21, #D_RD_SIZE]
+	mov	x3, #INITRD_DEST
+	add	x2, x3, x2
+	bl	copy_bootconfig
+	mov	x28, x0			/* end of the initrd and bootconfig */
+
 	/* KERNEL_DEST, or KERNEL_ALT if that overlaps the file */
 	mov	x27, #KERNEL_DEST
 	add	x0, x22, x23		/* end of the file */
@@ -178,21 +196,8 @@ start:
 	subs	x12, x12, #16
 	b.gt	16b
 17:
-	/* RAM map and bootconfig from ABL's DTB; stack at the end of the splash area */
-	mov	x0, #STACK_TOP
-	mov	sp, x0
-	mov	x0, x29
-	mov	x1, x25
-	bl	copy_memory
-	mov	x0, x29
-	mov	x1, x25
-	ldr	x2, [x21, #D_RD_SIZE]
-	mov	x3, #INITRD_DEST
-	add	x2, x3, x2
-	bl	copy_bootconfig
-	mov	x3, #INITRD_DEST
-	sub	x1, x0, x3
-	mov	x0, x3
+	mov	x0, #INITRD_DEST
+	sub	x1, x28, x0
 	mov	x6, #0
 	bl	dcache_op
 
