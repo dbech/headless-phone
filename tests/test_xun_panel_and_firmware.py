@@ -151,6 +151,8 @@ class BuildScriptTest(unittest.TestCase):
 
     def test_overlay_files(self) -> None:
         for path in filter(pathlib.Path.is_file, OVERLAY.rglob("*")):
+            if "__pycache__" in path.parts or path.suffix == ".pyc":
+                continue
             self.assertNotIn(b"\r", path.read_bytes(), path)
         if os.name == "posix":
             self.assertTrue(os.access(HELPER, os.X_OK))
