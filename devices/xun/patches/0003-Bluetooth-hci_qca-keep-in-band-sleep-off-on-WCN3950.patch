@@ -1,0 +1,32 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: sto0ka <86135501+sto0ka@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 18:30:00 +0800
+Subject: [PATCH 3/4] Bluetooth: hci_qca: keep in-band sleep off on WCN3950
+
+On the Redmi Pad SE the controller stops answering HCI commands as soon as
+in-band sleep is allowed after the firmware download. Powering it on then
+fails, for example with "BT MGMT SET_POWERED failed".
+---
+ drivers/bluetooth/hci_qca.c | 6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/bluetooth/hci_qca.c b/drivers/bluetooth/hci_qca.c
+index 875093e61..98965331f 100644
+--- a/drivers/bluetooth/hci_qca.c
++++ b/drivers/bluetooth/hci_qca.c
+@@ -2032,7 +2032,11 @@ static int qca_setup(struct hci_uart *hu)
+ 	ret = qca_uart_setup(hdev, qca_baudrate, soc_type, ver,
+ 			firmware_name, rampatch_name);
+ 	if (!ret) {
+-		clear_bit(QCA_IBS_DISABLED, &qca->flags);
++		/* WCN3950 does not answer HCI commands any more once in-band
++		 * sleep is on, so leave it off there.
++		 */
++		if (soc_type != QCA_WCN3950)
++			clear_bit(QCA_IBS_DISABLED, &qca->flags);
+ 		qca_debugfs_init(hdev);
+ 		hu->hdev->hw_error = qca_hw_error;
+ 		hu->hdev->reset = qca_reset;
+-- 
+2.56.1
+

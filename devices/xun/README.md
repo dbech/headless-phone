@@ -13,7 +13,8 @@ Patches under [`patches/`](patches/) keep upstreamable hardware enablement clean
 
 1. [`0001-arm64-dts-qcom-add-xiaomi-xun-headless-dts.patch`](patches/0001-arm64-dts-qcom-add-xiaomi-xun-headless-dts.patch) — *(upstreamable)* Adds `arch/arm64/boot/dts/qcom/sm6225-xiaomi-xun.dts` enabling eMMC 5.1 (`sdhc_1` / `4744000.mmc`), microSD (`sdhc_2` / `4784000.mmc`, GPIO 88 active-low CD), fixed-peripheral High-Speed USB-C gadget (`usb_dwc3` for Stage 1/2 console), `i2c1` bus (KTZ8866 IPS backlight `@0x11` + `TLMM GPIO 102`, plus Phase 4 read-only charger/Type-C probing), 11" 1200×1920 `simple-framebuffer` (`0x5c000000`), WCN3990 Wi-Fi / WCN3950 Bluetooth (`qcom,wcn3950-bt`), Adreno 610 headless render GPU, Venus 6.0 hardware video codec, ADSP/CDSP/MPSS remoteprocs, physical buttons + Hall switch, `ramoops@5d000000` pstore, and `qcom,pshold`.
 2. [`0002-arm64-dts-qcom-sm6225-use-khaje-cluster-idle-states.patch`](patches/0002-arm64-dts-qcom-sm6225-use-khaje-cluster-idle-states.patch) — *(upstreamable)* Uses the cluster idle state of the stock SM6225 device tree instead of the SM6115 ones.
-3. [`0003-arm64-dts-qcom-sm6225-xun-xiaomi-abl-compat.patch`](patches/0003-arm64-dts-qcom-sm6225-xun-xiaomi-abl-compat.patch) — *(downstream Xiaomi ABL only)* Adds a `/memory` placeholder that the boot shim fills in, plus the IDs and nodes ABL looks for in a `vendor_boot` DTB.
+3. [`0003-Bluetooth-hci_qca-keep-in-band-sleep-off-on-WCN3950.patch`](patches/0003-Bluetooth-hci_qca-keep-in-band-sleep-off-on-WCN3950.patch) — Without it the Bluetooth controller stops answering once its firmware is loaded.
+4. [`0004-arm64-dts-qcom-sm6225-xun-xiaomi-abl-compat.patch`](patches/0004-arm64-dts-qcom-sm6225-xun-xiaomi-abl-compat.patch) — *(downstream Xiaomi ABL only)* Adds a `/memory` placeholder that the boot shim fills in, plus the IDs and nodes ABL looks for in a `vendor_boot` DTB.
 
 ## Boot Shim and RAM Size
 
@@ -51,6 +52,10 @@ sudo display-ctl on --brightness 40   # until the next boot
 sudo display-ctl off
 sudo display-ctl default on           # on at every boot; "off" or "reset" goes back
 ```
+
+## Video Codec
+
+Venus does not work yet, so there is no `/dev/video*` and `mfc-decode` / `mfc-encode` have no backend. The stock firmware needs 7 MiB, while the kernel tree reserves less and TrustZone refuses it (`-22`). With 7 MiB at the stock address (`0x55b17000`) the firmware loads, but then does not answer the driver (`-110`).
 
 ## Zero-Blob Runtime Firmware Staging
 

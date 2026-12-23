@@ -198,7 +198,9 @@ CONFIG_BT=m
 CONFIG_BT_HCIUART=m
 CONFIG_BT_HCIUART_QCA=y
 CONFIG_DRM_MSM=m
-CONFIG_SM_GPUCC_6225=m
+# Built in: the GPU IOMMU needs it within 10 s (deferred probe timeout), and
+# modules can load later than that, for example after a disk check.
+CONFIG_SM_GPUCC_6225=y
 CONFIG_VIDEO_QCOM_VENUS=m
 CONFIG_QCOM_Q6V5_PAS=m
 CONFIG_QCOM_RMTFS_MEM=m
