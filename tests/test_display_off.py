@@ -29,6 +29,18 @@ else:
 
 @unittest.skipIf(os.name != "posix", "display-off requires POSIX fcntl")
 class TestHeadlessDisplayOff(unittest.TestCase):
+    def setUp(self) -> None:
+        # Even a mocked DRM card can trigger a backlight write via sysfs.
+        sysfs = tempfile.TemporaryDirectory()
+        self.addCleanup(sysfs.cleanup)
+        env = mock.patch.dict(os.environ, {"HEADLESS_SYSFS_ROOT": sysfs.name})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def _glob_cards(self, pattern: str) -> list[str]:
+        self.assertEqual(pattern, "/dev/dri/card[0-9]*")
+        return ["/dev/dri/card0", "/dev/dri/card1"]
+
     def test_power_off_connector_cleans_up_on_setcrtc_failure(self) -> None:
         calls: list[int] = []
 
@@ -267,7 +279,7 @@ class TestHeadlessDisplayOff(unittest.TestCase):
             return 163 if enc_ids == [10] else 182
 
         with (
-            mock.patch.object(hdo.glob, "glob", return_value=["/dev/dri/card0", "/dev/dri/card1"]),
+            mock.patch.object(hdo.glob, "glob", side_effect=self._glob_cards),
             mock.patch.object(hdo.os, "open", side_effect=lambda p, f: fd_map[p]),
             mock.patch.object(hdo.os, "close", side_effect=lambda fd: closed_fds.append(fd)),
             mock.patch.object(hdo, "get_resources", side_effect=fake_get_resources),
@@ -321,7 +333,7 @@ class TestHeadlessDisplayOff(unittest.TestCase):
                     return 0
 
                 with (
-                    mock.patch.object(hdo.glob, "glob", return_value=["/dev/dri/card0", "/dev/dri/card1"]),
+                    mock.patch.object(hdo.glob, "glob", side_effect=self._glob_cards),
                     mock.patch.object(hdo.os, "open", side_effect=lambda p, f: fd_map[p]),
                     mock.patch.object(hdo.os, "close", side_effect=lambda fd: closed_fds.append(fd)),
                     mock.patch.object(hdo.fcntl, "ioctl", side_effect=fake_ioctl),
@@ -404,7 +416,9 @@ class TestHeadlessDisplayOff(unittest.TestCase):
             bl.mkdir(parents=True)
             card = pathlib.Path(td) / "sys" / "class" / "drm" / "card0" / "device"
             card.mkdir(parents=True)
-            (card / "driver").symlink_to("/sys/bus/platform/drivers/simple-framebuffer")
+            driver = pathlib.Path(td) / "sys/bus/platform/drivers/simple-framebuffer"
+            driver.mkdir(parents=True)
+            (card / "driver").symlink_to(driver)
             disp_conf = pathlib.Path(td) / "display.conf"
             env = {
                 "HEADLESS_SYSFS_ROOT": str(pathlib.Path(td) / "sys"),
