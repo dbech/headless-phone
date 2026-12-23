@@ -4,7 +4,7 @@ This guide is written for **both a human contributor and an AI coding agent** ta
 
 > **Check your hardware first!** This profile targets the **11-inch Xiaomi Redmi Pad SE (2023, codename `xun`, Qualcomm Snapdragon 680 / SM6225)**. It is **not** for the **Redmi Pad SE 8.7** (2024, codenames `flare` Wi-Fi / `spark` 4G, MediaTek Helio G85). Do not flash `xun` images onto `flare` or `spark`.
 
-The [8 GB test results](README.md#hardware-status) cover a boot from RAM with a local initramfs change to mount Debian from a directory on `userdata`. The full install and hardware checks below are still required on the 8 GB model. The 4 and 6 GB models remain untested and are optional for this contribution.
+The [8 GB test results](README.md#hardware-status) cover a boot from RAM with a local initramfs change to mount Debian from a directory on `userdata`. The full install and remaining hardware checks on the 8 GB model are required for verified status. The 4 and 6 GB models remain untested and are optional for this contribution.
 
 Follow the phases in order. Keep `xun` experimental until all applicable checks in the [device parity checklist](../../docs/device-parity-checklist.md) pass on real hardware.
 
@@ -311,7 +311,7 @@ First verify the DTB, full RAM and eMMC partitions in the Stage 1 USB shell. Wit
 
 Work through every applicable subsystem in [`docs/device-parity-checklist.md`](../../docs/device-parity-checklist.md). Record the commit and redacted results. The following checks require working drivers and real operations on the tablet.
 
-- **Video** — Resolve the [Venus probe failure](README.md#video-codec). Encode a clip with `mfc-encode`, inspect it with `ffprobe`, then decode it with `mfc-decode` and verify the frame count.
+- **Video** — Resolve the [Venus probe failure](README.md#video-codec). Do not use the earlier Iris encoder for this check. It can freeze and reset the tablet. Once a working encoder is available, encode a clip with `mfc-encode`, inspect it with `ffprobe`, then decode it with `mfc-decode` and verify the frame count.
 - **Audio** — [Speaker playback and microphone recording passed](README.md#audio) on the 8 GB tablet. The five-second listening check is complete. Sound card detection at boot has been intermittent.
 - **Battery level** — Verify that `power-metrics` reports a percentage that changes as the battery charges or discharges. Check voltage too. On Debian, verify that `sudo os-upgrade status --json` reports both `battery.capacity_percent` and `battery.voltage_uv`.
 
