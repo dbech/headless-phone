@@ -308,9 +308,10 @@ First verify the DTB, full RAM and eMMC partitions in the Stage 1 USB shell. Wit
 Work through every applicable subsystem in [`docs/device-parity-checklist.md`](../../docs/device-parity-checklist.md). Record the commit and redacted results. The following checks require working drivers and real operations on the tablet.
 
 - **Video** — Resolve the [Venus probe failure](README.md#video-codec). Encode a clip with `mfc-encode`, inspect it with `ffprobe`, then decode it with `mfc-decode` and verify the frame count.
-- **Audio** — Verify speaker playback and microphone recording with `audio-ctl`. Play back the recording and confirm the mixer state is restored.
+- **Audio** — After a cold boot, confirm that you hear `audio-ctl tone` through the speakers. Run `audio-ctl record --duration 5 -o mic.wav` in a private scratch directory and make a distinct sound near the start and again near the end. Listen locally with `audio-ctl play mic.wav` and confirm both sounds are audible. Check that the mixer and SoundWire power settings return to their original values. Delete the recording and report only the result.
 - **Battery level** — Verify that `power-metrics` reports a percentage that changes as the battery charges or discharges. Check voltage too. The `os-upgrade` battery check needs both `capacity` and `voltage_now`.
-- **Vibration** — Use `sudo haptics-ctl buzz` and confirm that the motor vibrates and stops. If the board appears to lack a motor, report the board evidence for review. A missing device tree node alone cannot establish this.
+
+The [tested 8 GB tablet has no vibration motor](README.md#hardware-status). Skip the haptics test and leave PM6125 GPIO 8 alone.
 
 Also collect these diagnostics after a cold boot.
 
@@ -373,10 +374,13 @@ sudo bash examples/frigate/setup.sh --no-camera --dry-run
      sudo i2cget -y "${I2C1_BUS}" 0x60 0x01 b   # WUSB3801 REG01: Device ID
      ```
    - Only after verifying the exact charger silicon part ID and safe battery/charging limits on hardware: add a cleanly scoped charger driver patch (avoiding global unchecked part-ID acceptance) + validated DT binding properties (`ti,charge-current`, `ti,battery-regulation-voltage`, etc.), and wire + verify driver-supported USB-C role switching (`wusb3801` + `dwc3`) before enabling USB-C host/Ethernet mode.
-   - Battery percentage (`capacity`) on `xun` comes from the SinoWealth **SH366101** fuel gauge on `i2c2` (`4a88000.i2c@0x55`), which does not yet have an upstream driver in `stable-sm6225`.
+   - The stock tree identifies the gauge at `4a88000.i2c@0x55` as SH366101. [sto0ka read battery percentage on Arch](https://github.com/dbech/headless-phone/pull/31#issuecomment-7989878311) using the `bq27421` binding. Record the binding and live readings when testing Debian. The binding alone does not identify the chip.
 3. **microSD Card-Detect Polarity (`sdhc_2`, GPIO 88):** Configured with `cd-gpios = <&tlmm 88 GPIO_ACTIVE_LOW>` and `sdhci-caps-mask = <0x00000002 0x00000000>` matching the working community `xun` DTS. Verify boot with no card inserted, live insertion, and live removal; adjust polarity if your board revision differs.
 4. **PM6125 Power-Off (`qcom-pon`):** Test `sudo poweroff`. If `poweroff` reboots the tablet instead of powering off (PMIC `PS_HOLD` default reset behavior), check whether `qcom-pon` needs `PON_PS_HOLD_RST_CTL` configured for `SHUTDOWN` before `PS_HOLD` release.
-5. **Audio** — Check the WCD937x SoundWire codec and four FourSemi FS1815 I2C speaker amplifiers (`i2c1@0x34/0x35`, `i2c2@0x34/0x35`) behind ADSP AudioReach (`q6apm`) when wiring `audio-ctl`.
+5. **Audio** — The pinned `sm6225.dtsi` uses APR (`q6afe`, `q6asm`, `q6adm`). Check the four FS1815 amplifiers (`0x34` and `0x35` on both `i2c1` and `i2c2`) and the WCD9370 SoundWire codec.
+   - Compare `audio-ctl status --json` with `/proc/asound/pcm`. The `sm6225` match in `audio-ctl` assumes playback device 0 and capture device 2. Verify both routes on Debian.
+   - [On Arch](https://github.com/dbech/headless-phone/pull/31#issuecomment-7991440857), the capture device suspended after about one second and the remaining samples were all zero. The one-second `audio-ctl loopback-test` can miss this.
+   - If it recurs on Debian, check runtime power management on the TX device (`qcom,tx-port-mapping`). Both RX and TX share the `0217:010a` ID.
 
 ### Same-slot update, rollback and WebUSB install
 

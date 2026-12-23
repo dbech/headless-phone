@@ -69,14 +69,18 @@ Tested by sto0ka on the 8 GB model with `fastboot boot`, at `7a414fb` (screen: `
 | Docker | Works | `docker run hello-world` |
 | Screen | Works | Off by default; `display-ctl on`, `off`, `brightness` and `default on` across a reboot. Read from the backlight chip's registers, not checked by eye |
 | Video codec | Does not work | See [Video Codec](#video-codec) |
-| Battery, audio, haptics | Not supported yet | Not in the device tree |
+| Battery level | Pending on Debian | [sto0ka read the charge percentage on Arch](https://github.com/dbech/headless-phone/pull/31#issuecomment-7989878311) using the `bq27421` binding |
+| Speakers and microphone | Pending on Debian | [Playback and recording worked on Arch](https://github.com/dbech/headless-phone/pull/31#issuecomment-7991440857) with runtime suspend disabled on the WCD9370 capture device |
+| Vibration motor | Absent on the tested 8 GB tablet | [sto0ka found no vibrator in either stock xun overlay or the Android vendor configuration](https://github.com/dbech/headless-phone/pull/31#issuecomment-7991440857). A 1.5 s pulse on PM6125 GPIO 8 produced no vibration. [Notebookcheck](https://www.notebookcheck.net/Xiaomi-Redmi-Pad-SE-Tablet-review-Downgrade-instead-of-improvement.792534.0.html) also reports no motor on the 11-inch model. |
 | microSD, buttons, Hall switch, charging | Not tested | |
 | Flashing the full image set, install on `userdata`, start from power-off, OTA, WebUSB | Not tested | |
 | 4 and 6 GB models | Not tested | |
 
 ## Video Codec
 
-Venus does not work yet, so there is no `/dev/video*` and `mfc-decode` / `mfc-encode` have no backend. The stock firmware needs 7 MiB, while the kernel tree reserves less and TrustZone refuses it (`-22`). With 7 MiB at the stock address (`0x55b17000`) the firmware loads, but then does not answer the driver (`-110`).
+Venus fails to start, so there is no `/dev/video*` for `mfc-decode` or `mfc-encode`. The stock firmware needs 7 MiB. The device tree reserves 5 MiB and the pinned driver caps the firmware at 6 MiB. Either check can return `-22` before authentication.
+
+[sto0ka's separate test build](https://github.com/dbech/headless-phone/pull/31#issuecomment-7989985049) raised both limits and shortened the audio DSP reservation to make room for Venus at `0x55b17000`. Using that address alone would overlap the audio DSP on this branch. The test timed out (`-110`). The exact stage is still unknown.
 
 ## Zero-Blob Runtime Firmware Staging
 
