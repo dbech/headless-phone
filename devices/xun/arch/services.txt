@@ -1,0 +1,5 @@
+xun-firmware.service
+hexagonrpcd@rootpd.service
+hexagonrpcd@sensorspd.service
+rmtfs.service
+tqftpserv.service

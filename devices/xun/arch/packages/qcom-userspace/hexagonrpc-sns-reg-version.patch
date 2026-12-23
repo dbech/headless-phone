@@ -1,0 +1,23 @@
+diff --git a/hexagonrpcd/rpcd_builder.c b/hexagonrpcd/rpcd_builder.c
+index d374958..bd166e8 100644
+--- a/hexagonrpcd/rpcd_builder.c
++++ b/hexagonrpcd/rpcd_builder.c
+@@ -33,0 +34 @@
++#define SNS_REG_VERSION		"/sensors/sns_reg_version"
+@@ -114 +115 @@ struct hexagonfs_dirent *construct_root_dir(const char *prefix, const char *dsp)
+-	char *acdbdata, *dsp_libs, *sns_cfg, *sns_reg, *sns_reg_config, *socinfo;
++	char *acdbdata, *dsp_libs, *sns_cfg, *sns_reg, *sns_reg_config, *sns_reg_version, *socinfo;
+@@ -123,0 +125 @@ struct hexagonfs_dirent *construct_root_dir(const char *prefix, const char *dsp)
++	sns_reg_version = malloc(n_prefix + strlen(SNS_REG_VERSION) + 1);
+@@ -147,0 +150,5 @@ struct hexagonfs_dirent *construct_root_dir(const char *prefix, const char *dsp)
++	if (sns_reg_version != NULL) {
++		strcpy(sns_reg_version, prefix);
++		strcat(sns_reg_version, SNS_REG_VERSION);
++	}
++
+@@ -165,2 +172,3 @@ struct hexagonfs_dirent *construct_root_dir(const char *prefix, const char *dsp)
+-					hfs_mkdir("registry", 1,
+-						hfs_map("registry", sns_reg)
++					hfs_mkdir("registry", 2,
++						hfs_map("registry", sns_reg),
++						hfs_map("sns_reg_version", sns_reg_version)
