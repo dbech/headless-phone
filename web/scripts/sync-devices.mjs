@@ -766,7 +766,7 @@ function parsePanelVariants(parsed) {
   }
   const files = new Set([parsed.DTB_FILES, parsed.EXTRA_DTB_FILES].join(" ").split(/[ \t\n]+/).filter(Boolean));
   for (const entry of (parsed.PANEL_DTBS ?? "").split(/[ \t\n]+/).filter(Boolean)) {
-    const match = /^([a-zA-Z0-9_-]+)=((?:[a-zA-Z0-9_-]+\/)*[a-zA-Z0-9_+.-]+\.dtb)$/.exec(entry);
+    const match = /^([a-z0-9][a-z0-9_-]{0,31})=((?:[a-zA-Z0-9_-]+\/)*[a-zA-Z0-9_+.-]+\.dtb)$/.exec(entry);
     if (!match || entry.includes("..") || match[1] in variants || (files.size && !files.has(match[2]))) {
       throw new Error("Invalid, duplicate or undeclared PANEL_DTBS entry: " + entry);
     }
