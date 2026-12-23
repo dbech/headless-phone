@@ -1,6 +1,6 @@
 # Xiaomi Redmi Pad SE (`xun` / Qualcomm SM6225)
 
-> **Status: Experimental (profile ready — awaiting live hardware bring-up).**
+> **Status: Experimental — boots Debian 13 on an 8 GB tablet** (eMMC, Wi-Fi, GPU, zero-blob firmware staging). The 4 and 6 GB models use the same code but are untested.
 > Taking over this port with a physical Xiaomi Redmi Pad SE 11"? Start with **[`BRINGUP-GUIDE.md`](BRINGUP-GUIDE.md)** for the full step-by-step triage, unlock, Stage 1 bring-up, and verification playbook.
 
 Mainline Linux (`sm6225-mainline` `7.2.9`) + bare-metal Debian 13 (`trixie`) arm64 + Docker profile for the **Xiaomi Redmi Pad SE 11"** (2023, codename `xun`, models `23073RPBFG` / `23073RPBFC`, Qualcomm Snapdragon 680 / SM6225 "Khaje", 4/6/8 GiB RAM, 128/256 GiB eMMC 5.1, microSD, Wi-Fi 5).
@@ -12,7 +12,25 @@ Mainline Linux (`sm6225-mainline` `7.2.9`) + bare-metal Debian 13 (`trixie`) arm
 Patches under [`patches/`](patches/) keep upstreamable hardware enablement cleanly separated from Xiaomi bootloader compatibility:
 
 1. [`0001-arm64-dts-qcom-add-xiaomi-xun-headless-dts.patch`](patches/0001-arm64-dts-qcom-add-xiaomi-xun-headless-dts.patch) — *(upstreamable)* Adds `arch/arm64/boot/dts/qcom/sm6225-xiaomi-xun.dts` enabling eMMC 5.1 (`sdhc_1` / `4744000.mmc`), microSD (`sdhc_2` / `4784000.mmc`, GPIO 88 active-low CD), fixed-peripheral High-Speed USB-C gadget (`usb_dwc3` for Stage 1/2 console), `i2c1` bus (KTZ8866 IPS backlight `@0x11` + `TLMM GPIO 102`, plus Phase 4 read-only charger/Type-C probing), 11" 1200×1920 `simple-framebuffer` (`0x5c000000`), WCN3990 Wi-Fi / WCN3950 Bluetooth (`qcom,wcn3950-bt`), Adreno 610 headless render GPU, Venus 6.0 hardware video codec, ADSP/CDSP/MPSS remoteprocs, physical buttons + Hall switch, `ramoops@5d000000` pstore, and `qcom,pshold`.
-2. [`0002-arm64-dts-qcom-sm6225-xun-xiaomi-abl-compat.patch`](patches/0002-arm64-dts-qcom-sm6225-xun-xiaomi-abl-compat.patch) — *(downstream Xiaomi ABL only — experimental bring-up hypothesis)* Adds `qcom,msm-id` (`0x206 0x10000`), `qcom,board-id` (`0 0`), dynamic ABL-fillable `/memory` (replaces `memory@80000000` to cover 4/6/8 GB RAM SKUs if ABL populates it), `/chosen`, `/ddr-regions`, and `/__symbols__/{firmware,arch_timer,tlmm}` for `libufdt` overlay merges. Confirm DTB selection and full RAM in Stage 1 (`grep '^MemTotal:' /proc/meminfo`) before writing `userdata`.
+2. [`0002-arm64-dts-qcom-sm6225-xun-xiaomi-abl-compat.patch`](patches/0002-arm64-dts-qcom-sm6225-xun-xiaomi-abl-compat.patch) — *(downstream Xiaomi ABL only)* Adds a `/memory` placeholder that the boot shim fills in, plus the IDs and nodes ABL looks for in a `vendor_boot` DTB.
+3. [`0003-arm64-dts-qcom-sm6225-use-khaje-cluster-idle-states.patch`](patches/0003-arm64-dts-qcom-sm6225-use-khaje-cluster-idle-states.patch) — *(upstreamable)* Uses the cluster idle state of the stock SM6225 device tree instead of the SM6115 ones.
+
+## Boot Shim and RAM Size
+
+ABL starts the kernel with the DTB and ramdisk from `vendor_boot`, not with ours. So the "kernel" in `boot.img` is a small [shim](shim/start.S) that carries our DTB, kernel and ramdisk, and starts them. From ABL it takes two things ([`handoff.c`](shim/handoff.c)):
+
+- **The RAM map.** It differs between the 4, 6 and 8 GB models, so it is not hard-coded. It also ends the first bank at `0x7bb00000`; a DTB that claimed the memory above that froze the tablet within minutes under load.
+- **The bootconfig**, which has the active slot (`androidboot.slot_suffix`).
+
+If ABL gives no usable map, Linux starts with the 2 GB that every model has.
+
+Everything Linux needs is in `boot`, and that is how it was tested: started from RAM, with the stock `init_boot`, `vendor_boot` and `dtbo` left in place. It writes nothing, so it is the way to try a build:
+
+```bash
+fastboot boot out/xun/boot/boot.img
+```
+
+The full image set that `tools/flash.py` writes (including our own `init_boot`, `vendor_boot` and `dtbo`) is untested on this tablet.
 
 ## Xiaomi SM6225 ABL Boot Requirements
 

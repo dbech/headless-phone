@@ -1,24 +1,24 @@
-From 2c286c36b95a98939a2c8d69b5d5a6ed246bfad0 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: headless-phone <headless-phone@local>
-Date: Wed, 9 Dec 2026 14:03:52 +0800
-Subject: [PATCH 2/2] arm64: dts: qcom: sm6225-xun: add Xiaomi ABL
+Date: Wed, 23 Dec 2026 15:00:00 +0100
+Subject: [PATCH 2/3] arm64: dts: qcom: sm6225-xun: add Xiaomi ABL
  compatibility nodes
 
-Note: downstream Xiaomi SM6225 ABL compatibility patch (NOT intended for upstream Linux) and currently an experimental bring-up hypothesis awaiting live Stage 1 confirmation on physical hardware.
+Downstream only, not for upstream Linux.
 
-Stock Xiaomi SM6225 (Khaje) Header v4 ABL is expected to perform three operations on the vendor_boot base DTB before launching Linux:
-1. Base DTB matching via qcom,msm-id = <0x206 0x10000> and qcom,board-id = <0x00 0x00>, followed by libufdt overlay merging against dtbo_<slot> (board-id <0x20022 0x00>, pmic-id <0x2d 0 0 0>).
-2. Dynamic RAM population at /memory (allowing 4 GB, 6 GB, and 8 GB Redmi Pad SE SKUs to boot from a single DTB without hardcoded memory ranges), plus /ddr-regions and /chosen/bootargs fixups. Verify full RAM with grep '^MemTotal:' /proc/meminfo in Stage 1 before touching userdata.
-3. Optional hypervisor/ABL symbol resolution exporting /__symbols__/{firmware,arch_timer,tlmm}.
+- /memory: placeholder that the boot shim (devices/xun/shim) fills with the
+  RAM map of the bootloader, so one image fits the 4, 6 and 8 GB models.
+- qcom,msm-id, qcom,board-id, /chosen, /ddr-regions, /firmware and the timer
+  label: for a DTB that ABL picks from vendor_boot and merges with dtbo.
 ---
- .../arm64/boot/dts/qcom/sm6225-xiaomi-xun.dts | 51 +++++++++++++++++++
- 1 file changed, 51 insertions(+)
+ arch/arm64/boot/dts/qcom/sm6225-xiaomi-xun.dts | 61 ++++++++++++++++++++++++++
+ 1 file changed, 61 insertions(+)
 
 diff --git a/arch/arm64/boot/dts/qcom/sm6225-xiaomi-xun.dts b/arch/arm64/boot/dts/qcom/sm6225-xiaomi-xun.dts
-index cd4fc2e..563ac02 100644
+index 2faa137..f27d1b4 100644
 --- a/arch/arm64/boot/dts/qcom/sm6225-xiaomi-xun.dts
 +++ b/arch/arm64/boot/dts/qcom/sm6225-xiaomi-xun.dts
-@@ -28,6 +28,57 @@
+@@ -28,6 +28,67 @@
  	model = "Xiaomi Redmi Pad SE";
  	compatible = "xiaomi,xun", "qcom,sm6225";
  	chassis-type = "tablet";
@@ -26,9 +26,19 @@ index cd4fc2e..563ac02 100644
 +	qcom,board-id = <0x00 0x00>;
 +	/delete-node/ memory@80000000;
 +
-+	memory {
++	/*
++	 * The boot shim overwrites this with the RAM map from the bootloader,
++	 * which knows the 4/6/8 GB models apart; the empty entries make room for
++	 * it. The two real ones exist on every model. Do not extend the first:
++	 * 0x7bb00000 and up is not ours, and using it hangs the CPUs.
++	 */
++	memory@40000000 {
 +		device_type = "memory";
-+		reg = <0x0 0x0 0x0 0x0>;
++		reg = <0x0 0x40000000 0x0 0x3bb00000>,
++		      <0x0 0x80000000 0x0 0x40000000>,
++		      <0x0 0x0 0x0 0x0>, <0x0 0x0 0x0 0x0>,
++		      <0x0 0x0 0x0 0x0>, <0x0 0x0 0x0 0x0>,
++		      <0x0 0x0 0x0 0x0>, <0x0 0x0 0x0 0x0>;
 +	};
 +
 +	chosen {

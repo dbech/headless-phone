@@ -15,7 +15,9 @@ Everything that can be prepared and verified without physical hardware is alread
 - **Mainline Linux backend (`KERNEL_BACKEND="mainline"`):** Pinned to `sm6225-mainline` Linux **7.2.9** (`https://gitlab.nura.eco/sm6225-mainline/kernels/linux-v.7.2.1.git`, branch `stable-sm6225`, commit `b8463e4b9111517f89da970d1e1145b851ce8d48`).
 - **Cleanly separated kernel patches under [`devices/xun/patches/`](patches/):**
   1. `0001-arm64-dts-qcom-add-xiaomi-xun-headless-dts.patch` *(upstreamable)* — Adds `arch/arm64/boot/dts/qcom/sm6225-xiaomi-xun.dts` + Makefile entry: eMMC 5.1 (`sdhc_1` / `4744000.mmc`), microSD (`sdhc_2` / `4784000.mmc`, GPIO 88 active-low CD + `sdhci-caps-mask`), fixed-peripheral High-Speed USB-C gadget (`usb_dwc3` for Stage 1/2 `ttyGS0` console), `i2c1` bus enabled for Phase 4 read-only probing of WUSB3801 (`0x60`) and the charger IC (`0x6a`), WCN3990 SNOC Wi-Fi + WCN3950 UART3 Bluetooth (`qcom,wcn3950-bt`), Adreno 610 headless render GPU, Venus 6.0 hardware video codec, ADSP/CDSP/MPSS remoteprocs, physical keys + Hall lid switch, `ramoops@5d000000` pstore, `qcom,pshold` shutdown, and early-boot IPS LCD backlight shutoff (KTZ8866 enable GPIO 102 hogged low; `&mdss`/`&dispcc` left disabled).
-  2. `0002-arm64-dts-qcom-sm6225-xun-xiaomi-abl-compat.patch` *(downstream Xiaomi ABL only — **experimental bring-up hypothesis**)* — Adds base DTB `qcom,msm-id`/`qcom,board-id`, dynamic ABL-fillable `/memory` (replaces `memory@80000000` so a single DTB can cover 4/6/8 GB SKUs if ABL populates `/memory`), `/chosen`, `/ddr-regions`, and `/__symbols__/{firmware,arch_timer,tlmm}` for `libufdt` overlay merging. *(Note: the published community `xun` Linux port boots via a boot-shim supplying its own DTB/memory map; direct 4-image stock ABL boot is unverified until Stage 1 confirms DTB selection and full RAM via `grep '^MemTotal:' /proc/meminfo`!)*
+  2. `0002-arm64-dts-qcom-sm6225-xun-xiaomi-abl-compat.patch` *(downstream Xiaomi ABL only)* — Adds a `/memory` placeholder that the boot shim fills with ABL's RAM map (4/6/8 GB), and the IDs and nodes ABL looks for in a `vendor_boot` DTB.
+  3. `0003-arm64-dts-qcom-sm6225-use-khaje-cluster-idle-states.patch` *(upstreamable)* — Cluster idle state from the stock SM6225 device tree.
+- **Boot shim:** [`devices/xun/shim/`](shim/start.S) — the "kernel" in `boot.img`; starts our kernel with our own DTB and ramdisk. See [README](README.md#boot-shim-and-ram-size).
 - **Zero-blob runtime firmware staging ([`rootfs/overlay/usr/local/sbin/mount-vendor`](../../rootfs/overlay/usr/local/sbin/mount-vendor)):**
   - Mounts stock `super` (`vendor_<slot>`, EROFS) block-level read-only (`ro=1`, `ro,nosuid,nodev,noexec`), plus active-slot `modem_<slot>` and `bluetooth_<slot>` read-only VFAT.
   - Squashes split PIL ELF `.mdt` + `.bNN` segments into `/lib/firmware/updates/qcom/sm6225/xiaomi/xun/{adsp,cdsp,modem,a610_zap}.mbn` and `qcom/venus-6.0/venus.mbn`, stages `*.jsn`, `wlanmdsp.mbn`, and `bdwlan*`/`bd84*`, and links WCN3950 (`cmbtfw*.tlv`/`cmnv*.bin`, requested by `qcom,wcn3950-bt`) and WCN3990 (`crbtfw*.tlv`/`crnv*.bin`) Bluetooth firmware directly under `/lib/firmware/updates/qca/` with deterministic per-device BD_ADDR setup via the kernel Bluetooth MGMT socket. Reconciles owned firmware symlinks on every boot so stale slot links never survive a rejected mount or slot switch.
@@ -35,7 +37,7 @@ Everything that can be prepared and verified without physical hardware is alread
 | Codename / Models | `xun` (`23073RPBFG` Global, `23073RPBFC` China) | Confirm `fastboot getvar product` == `xun` |
 | SoC / Platform | Qualcomm Snapdragon 680 (`SM6225`, platform `khaje` / `bengal`) | Confirm `ro.board.platform` |
 | PMIC | `PM6125` (`qcom,pmic-id = <0x2d 0 0 0>`) | Verify regulators & RTC |
-| RAM | 4 GB / 6 GB / 8 GB LPDDR4X | **Verify in Stage 1:** confirm full RAM via `grep '^MemTotal:' /proc/meminfo` (proves ABL populated `/memory`) |
+| RAM | 4 GB / 6 GB / 8 GB LPDDR4X | 8 GB verified. The boot shim takes the size from ABL; check `grep '^MemTotal:' /proc/meminfo` on 4/6 GB |
 | Storage | Internal eMMC 5.1 (mainline `4744000.mmc` / `mmcblk0`, stock Android `4744000.sdhci`) + microSD (`4784000.mmc`, CD GPIO 88 active-low) | Verify `readlink -f /sys/class/block/mmcblk0` contains `4744000.mmc` and `PARTNAME=userdata`, `super`, `modem_<slot>`, `bluetooth_<slot>` |
 | USB-C Controller | `4e00000.dwc3` (**USB 2.0 High-Speed**, fixed peripheral for Stage 1/2) + `WUSB3801` CC (`4a84000.i2c@0x60`, deferred to Phase 4) | Verify `/dev/ttyGS0` gadget first; wire + verify role switching & VBUS before USB-C Ethernet |
 | Charger / Gauge | `BQ2589X`-class IC (`4a84000.i2c@0x6a`, deferred to Phase 4) + `SH366101` fuel gauge (`4a88000.i2c@0x55`) | Identify adapter by sysfs path (`4a84000.i2c`) and run targeted read-only `i2cget` in Phase 4 before adding charger DT node |
@@ -186,10 +188,10 @@ SHELL_MODE=1 initramfs/build.sh xun
 
 Verify build outputs before flashing:
 - `out/xun/kernel/build-info.txt` shows `KERNEL_BACKEND=mainline`, `KERNEL_SHA=b8463e4b...`, and `KERNEL_RELEASE=7.2.9*`.
-- `out/xun/kernel/patches-manifest.tsv` shows both patches under `devices/xun/patches/` as `applied`.
+- `out/xun/kernel/patches-manifest.tsv` shows all three patches under `devices/xun/patches/` as `applied`.
 - `out/xun/boot/boot-manifest.json` lists `boot.img`, `init_boot.img`, `vendor_boot.img`, and `dtbo.img`, all under their live partition limits.
 
-> **Experimental direct-ABL boot gate:** Direct 4-image boot (`boot` + `init_boot` + `vendor_boot` + `dtbo`) via stock Xiaomi ABL (relying on ABL to select the DTB and populate `/memory`) is an **unverified bring-up hypothesis** — the published community `xun` Linux port boots via a boot-shim supplying its own DTB and memory map. Treat Stage 1 below as the mandatory gate: confirm exact live partition sizes, AVB requirements, DTB selection, and full RAM (`grep '^MemTotal:' /proc/meminfo`) on `${TEST_SLOT}` before ever moving to Phase 3 (`userdata`).
+> **Try it from RAM first:** `fastboot boot out/xun/boot/boot.img` starts this build without writing anything, with the stock `init_boot`, `vendor_boot` and `dtbo` in place. This is the tested way. Flashing the full set below is untested on this tablet. Either way, confirm full RAM (`grep '^MemTotal:' /proc/meminfo`) before moving to Phase 3 (`userdata`).
 
 ### 2. Flash Stage 1 to the inactive slot (`${TEST_SLOT}`, leaving `userdata` untouched!)
 First, generate a 4 KiB verification-disabled `vbmeta` image (`flags=3`):
@@ -223,8 +225,8 @@ Wait ~10–15 seconds. Watch `dmesg -w` (Linux) or Device Manager (Windows) for 
 At the `headless-initramfs#` prompt, verify every Stage 1 milestone:
 ```sh
 uname -a
-cat /proc/device-tree/model; echo           # Confirm ABL selected sm6225-xiaomi-xun.dtb!
-grep '^MemTotal:' /proc/meminfo             # Confirm full 4 / 6 / 8 GB RAM from ABL /memory fixup!
+cat /proc/device-tree/model; echo           # Confirm the shim passed our DTB
+grep '^MemTotal:' /proc/meminfo             # Confirm full 4 / 6 / 8 GB RAM (about 2 GB = fallback map)
 cat /proc/cmdline
 cat /proc/bootconfig
 ls -la /dev/mmcblk*                         # Confirm internal eMMC (mmcblk0) probed
@@ -246,7 +248,7 @@ Also visually confirm the **11" IPS LCD backlight turns OFF** during early boot 
   2. If ABL still fails AVB on `vbmeta_system_<slot>`, inspect `fastboot getvar all` and your stock `vbmeta.img` chain offline — **do not run ad-hoc raw `fastboot flash` writes outside `tools/flash.py` preflight**; extend `tools/flash.py` with validated `vbmeta_system` handling instead.
   3. Check `/sys/fs/pstore/` on the next boot (stock Android or a subsequent boot) if the kernel panicked after starting — `ramoops@5d000000` preserves the crash log across warm resets!
 - **If you see no USB serial (`0525:a4a7`) and need visual kernel logs:** Temporarily add a `simple-framebuffer` node (`reg = <0x0 0x5c000000 0x0 0x8ca000>`, `1200x1920`, `a8r8g8b8`) in `chosen`, enable `CONFIG_FB_SIMPLE=y` + `CONFIG_FRAMEBUFFER_CONSOLE=y`, and temporarily remove `lcd-backlight-off-hog` during debugging (revert before merging so headless backlight stays off!).
-- **If stock Xiaomi ABL refuses direct 4-image boot or leaves `/memory` empty:** Inspect `fastboot getvar all` + decompile your device's stock `dtbo` and `vendor_boot` DTB to verify `qcom,msm-id`, `qcom,board-id`, `qcom,pmic-id`, and `/memory` vs `/memory@80000000` against [`devices/xun/dtbo-noop.dts`](dtbo-noop.dts) and patch `0002`. If ABL requires a prepended boot-shim (as in `xushengfeng/redmi_pad_se_xun_linux`), evaluate that before proceeding to Phase 3.
+- **If the tablet hangs before Linux prints anything:** the boot shim draws its progress as coloured bands at the top of the screen; [`start.S`](shim/start.S) lists what they mean.
 
 ---
 
