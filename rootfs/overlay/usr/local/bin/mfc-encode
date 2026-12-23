@@ -30,6 +30,7 @@ import ctypes
 import errno
 from fractions import Fraction
 import importlib.util
+import io
 import json
 import math
 import mmap
@@ -850,16 +851,6 @@ def _poll_fd(fd: int, events: int, timeout_ms: int) -> int:
     return revents
 
 
-def _sync_dmabuf(fd: int, flags: int) -> None:
-    """Best-effort DMA_BUF_IOCTL_SYNC for CPU cache coherency on ARM64."""
-    sync = DmaBufSync(flags=flags)
-    try:
-        _ioctl(fd, DMA_BUF_IOCTL_SYNC, sync)
-    except OSError as exc:
-        if exc.errno not in (errno.EINVAL, errno.ENOTTY, errno.EOPNOTSUPP, errno.ENOSYS):
-            raise
-
-
 # ---------------------------------------------------------------------------
 # Dynamic V4L2 M2M & Tensor G5 VPU/BigOcean/JPU backend discovery
 # ---------------------------------------------------------------------------
@@ -1269,6 +1260,79 @@ class _CaptureSlot:
         self.alloc_size = alloc_size
 
 
+# Setup probes share the real encoder path. A stop unwinds open() or the
+# encoder context before reporting success, including any active STREAMOFFs.
+PROBE_STAGES = (
+    "formats", "controls", "reqbufs-output", "reqbufs", "qbuf-capture",
+    "streamon-capture", "streamon-output", "qbuf-output",
+)
+_IOCTL_NAMES = {
+    value: name for name, value in globals().items()
+    if name.startswith(("VIDIOC_", "DMA_HEAP_IOCTL_", "DMA_BUF_IOCTL_"))
+}
+
+
+class _ProbeComplete(Exception):
+    pass
+
+
+class _EncoderTrace:
+    def __init__(self, stop_after: str | None) -> None:
+        self.stop_after = stop_after
+        self.lost = False
+        self.cleanup_failed = False
+
+    def mark(self, message: str) -> None:
+        # Never let a broken log pipe look like a driver errno, or interrupt
+        # resource bookkeeping after a successful open, allocation or STREAMON.
+        try:
+            print(f"[mfc-encode] {time.monotonic():.6f} {message}", file=sys.stderr, flush=True)
+        except (OSError, ValueError):
+            self.lost = True
+
+    def check(self) -> None:
+        if self.lost:
+            raise RuntimeError("encoder trace output lost")
+        if self.cleanup_failed:
+            raise RuntimeError("encoder cleanup failed")
+
+    def ioctl(self, fd: int, req: int, arg: Any) -> int:
+        label = _IOCTL_NAMES.get(req, hex(req))
+        queue = getattr(arg, "type", None)
+        if req in (VIDIOC_STREAMON, VIDIOC_STREAMOFF):
+            queue = arg.value
+        if queue in (V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE, V4L2_BUF_TYPE_VIDEO_OUTPUT):
+            label += " OUTPUT"
+        elif queue == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE:
+            label += " CAPTURE"
+        if req == VIDIOC_S_CTRL:
+            label += f" id={arg.id:#x} value={arg.value}"
+        elif req == VIDIOC_QBUF:
+            label += f" index={arg.index}"
+        elif req == DMA_BUF_IOCTL_SYNC:
+            label += f" flags={arg.flags:#x}"
+
+        cleanup = req == VIDIOC_STREAMOFF or (req == DMA_BUF_IOCTL_SYNC and arg.flags & DMA_BUF_SYNC_END)
+        if not cleanup:
+            self.check()
+        self.mark(f"begin {label}")
+        if not cleanup:
+            self.check()
+        try:
+            result = _ioctl(fd, req, arg)
+        except OSError as exc:
+            self.mark(f"error {label} errno={exc.errno}")
+            if req == VIDIOC_STREAMOFF:
+                self.cleanup_failed = True
+            raise
+        if req == VIDIOC_REQBUFS:
+            label += f" count={arg.count}"
+        elif req == VIDIOC_DQBUF:
+            label += f" index={arg.index} bytes={arg.m.planes[0].bytesused}"
+        self.mark(f"ok {label}")
+        return result
+
+
 class ExynosMfcEncoder:
     """Stateful V4L2 M2M zero-copy DMA-BUF video encoder for Samsung Exynos MFC."""
 
@@ -1289,6 +1353,7 @@ class ExynosMfcEncoder:
         cap_buffers: int = DEFAULT_CAP_BUFFERS,
         poll_timeout_s: float = 5.0,
         verbose: bool = False,
+        trace: _EncoderTrace | None = None,
     ) -> None:
         validate_dimensions(width, height)
         if codec not in CODEC_FOURCC:
@@ -1320,6 +1385,8 @@ class ExynosMfcEncoder:
         self.requested_cap_buffers = cap_buffers
         self.poll_timeout_s = poll_timeout_s
         self.verbose = verbose
+        self.trace = trace
+        self._ioctl = trace.ioctl if trace is not None else _ioctl
 
         self._video_fd: int | None = None
         self._heap_fd: int | None = None
@@ -1367,11 +1434,25 @@ class ExynosMfcEncoder:
         if self.verbose:
             print(f"[mfc-encode] {msg}", file=sys.stderr)
 
+    def _sync_dmabuf(self, fd: int, flags: int) -> None:
+        """Best-effort DMA_BUF_IOCTL_SYNC for CPU cache coherency on ARM64."""
+        sync = DmaBufSync(flags=flags)
+        try:
+            self._ioctl(fd, DMA_BUF_IOCTL_SYNC, sync)
+        except OSError as exc:
+            if exc.errno not in (errno.EINVAL, errno.ENOTTY, errno.EOPNOTSUPP, errno.ENOSYS):
+                raise
+
+    def _checkpoint(self, stage: str) -> None:
+        if self.trace is not None and self.trace.stop_after == stage:
+            self.trace.mark(f"reached {stage}")
+            raise _ProbeComplete
+
     def _set_ctrl_best_effort(self, ctrl_id: int, value: int, name: str, *, warn: bool = True) -> bool:
         assert self._video_fd is not None
         ctrl = V4L2Control(id=ctrl_id, value=value)
         try:
-            _ioctl(self._video_fd, VIDIOC_S_CTRL, ctrl)
+            self._ioctl(self._video_fd, VIDIOC_S_CTRL, ctrl)
             return True
         except OSError as exc:
             if exc.errno in (errno.EINVAL, errno.ENOTTY, errno.ERANGE, errno.EOPNOTSUPP):
@@ -1395,7 +1476,7 @@ class ExynosMfcEncoder:
             fd_flags=os.O_RDWR | O_CLOEXEC,
             heap_flags=0,
         )
-        _ioctl(self._heap_fd, DMA_HEAP_IOCTL_ALLOC, req)
+        self._ioctl(self._heap_fd, DMA_HEAP_IOCTL_ALLOC, req)
         dmabuf_fd = int(req.fd)
         self._dmabuf_fds.append(dmabuf_fd)
         mm = _mmap_dmabuf(dmabuf_fd, alloc_size)
@@ -1417,7 +1498,7 @@ class ExynosMfcEncoder:
         buf.length = 1
         buf.m.planes = planes
 
-        _ioctl(self._video_fd, VIDIOC_QBUF, buf)
+        self._ioctl(self._video_fd, VIDIOC_QBUF, buf)
         self._queued_cap_count += 1
 
     def open(self) -> None:
@@ -1427,22 +1508,41 @@ class ExynosMfcEncoder:
         try:
             if self._auto_device:
                 self.device = resolve_encoder_device(None)
+            if self.trace:
+                self.trace.mark("begin video open")
+                self.trace.check()
             try:
                 self._video_fd = os.open(self.device, os.O_RDWR | O_NONBLOCK | O_CLOEXEC)
             except OSError as exc:
-                if exc.errno == errno.ENOENT:
+                if self.trace:
+                    self.trace.mark(f"error video open errno={exc.errno}")
+                elif exc.errno == errno.ENOENT:
                     info = discover_video_backends(probe_ioctl=False)
                     if info["tensor_g5"]["vpu"]["present"] or info["tensor_g5"]["bigocean"]["present"]:
                         raise RuntimeError(format_tensor_g5_diagnostic(info, role="encoder")) from exc
                 raise
 
+            if self.trace:
+                self.trace.mark("ok video open")
             cap = V4L2Capability()
-            _ioctl(self._video_fd, VIDIOC_QUERYCAP, cap)
+            self._ioctl(self._video_fd, VIDIOC_QUERYCAP, cap)
             self.driver_name = cap.driver.decode("utf-8", errors="replace").rstrip("\x00")
             self.card_name = cap.card.decode("utf-8", errors="replace").rstrip("\x00")
             self._log(f"opened {self.device}: driver={self.driver_name!r} card={self.card_name!r}")
 
-            self._heap_fd = os.open(self.dma_heap, os.O_RDWR | O_CLOEXEC)
+            if self.trace:
+                if self.trace.stop_after and (self.driver_name, self.card_name) != ("iris_driver", "Iris Encoder"):
+                    raise RuntimeError("expected the Iris encoder")
+                self.trace.mark("begin heap open")
+                self.trace.check()
+            try:
+                self._heap_fd = os.open(self.dma_heap, os.O_RDWR | O_CLOEXEC)
+            except OSError as exc:
+                if self.trace:
+                    self.trace.mark(f"error heap open errno={exc.errno}")
+                raise
+            if self.trace:
+                self.trace.mark("ok heap open")
 
             # Strict MFC v14 rule #1: OUT_MPLANE S_FMT MUST precede CAP_MPLANE S_FMT.
             # Iris silently substitutes its default dimensions for unsupported NM12.
@@ -1470,7 +1570,7 @@ class ExynosMfcEncoder:
                     mp.num_planes = 1
                     mp.plane_fmt[0].sizeimage = self.width * self.height * 3 // 2
                 try:
-                    _ioctl(self._video_fd, VIDIOC_S_FMT, out_fmt)
+                    self._ioctl(self._video_fd, VIDIOC_S_FMT, out_fmt)
                     break
                 except OSError as exc:
                     if exc.errno != errno.EINVAL or fcc == formats[-1]:
@@ -1479,7 +1579,7 @@ class ExynosMfcEncoder:
             # Read back actual driver strides and plane sizes via VIDIOC_G_FMT.
             gfmt = V4L2Format()
             gfmt.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE
-            _ioctl(self._video_fd, VIDIOC_G_FMT, gfmt)
+            self._ioctl(self._video_fd, VIDIOC_G_FMT, gfmt)
 
             mp = gfmt.fmt.pix_mp
             num_planes = int(mp.num_planes)
@@ -1503,7 +1603,7 @@ class ExynosMfcEncoder:
                         type=V4L2_BUF_TYPE_VIDEO_OUTPUT, target=V4L2_SEL_TGT_CROP,
                         width=self.width, height=self.height,
                     )
-                    _ioctl(self._video_fd, VIDIOC_S_SELECTION, crop)
+                    self._ioctl(self._video_fd, VIDIOC_S_SELECTION, crop)
                     if (crop.left, crop.top, crop.width, crop.height) != (0, 0, self.width, self.height):
                         raise RuntimeError("Iris encoder did not accept the requested visible frame dimensions")
             if num_planes == 2:
@@ -1559,7 +1659,7 @@ class ExynosMfcEncoder:
             cap_fmt.fmt.pix_mp.field = V4L2_FIELD_NONE
             cap_fmt.fmt.pix_mp.num_planes = 1
             cap_fmt.fmt.pix_mp.plane_fmt[0].sizeimage = cap_hint
-            _ioctl(self._video_fd, VIDIOC_S_FMT, cap_fmt)
+            self._ioctl(self._video_fd, VIDIOC_S_FMT, cap_fmt)
 
             negotiated_fcc = int(cap_fmt.fmt.pix_mp.pixelformat)
             if negotiated_fcc and negotiated_fcc != requested_fcc:
@@ -1567,7 +1667,7 @@ class ExynosMfcEncoder:
                 for idx in range(32):
                     fdsc = V4L2FmtDesc(index=idx, type=V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)
                     try:
-                        _ioctl(self._video_fd, VIDIOC_ENUM_FMT, fdsc)
+                        self._ioctl(self._video_fd, VIDIOC_ENUM_FMT, fdsc)
                     except OSError:
                         break
                     fcc = int(fdsc.pixelformat)
@@ -1591,6 +1691,8 @@ class ExynosMfcEncoder:
                 f"size={self.cap_size} alloc={self.cap_alloc}"
             )
 
+            self._checkpoint("formats")
+
             # Best-effort framerate (S_PARM) and encoder controls (S_CTRL) before REQBUFS.
             s_parm_ok = False
             parm = V4L2StreamParm()
@@ -1599,13 +1701,13 @@ class ExynosMfcEncoder:
             parm.parm.output.timeperframe.numerator = num
             parm.parm.output.timeperframe.denominator = den
             try:
-                _ioctl(self._video_fd, VIDIOC_S_PARM, parm)
+                self._ioctl(self._video_fd, VIDIOC_S_PARM, parm)
                 if is_iris:
                     # Iris uses OUTPUT for operating rate and CAPTURE for bitstream
                     # frame rate. Both streamparm variants share the timeperframe offset.
                     parm = V4L2StreamParm(type=V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)
                     parm.parm.output.timeperframe = V4L2Fract(numerator=num, denominator=den)
-                    _ioctl(self._video_fd, VIDIOC_S_PARM, parm)
+                    self._ioctl(self._video_fd, VIDIOC_S_PARM, parm)
                 s_parm_ok = True
             except OSError as exc:
                 if exc.errno in (errno.EINVAL, errno.ENOTTY, errno.EOPNOTSUPP):
@@ -1684,24 +1786,28 @@ class ExynosMfcEncoder:
                     if self._set_ctrl_best_effort(cid, 1, cname, warn=False):
                         break
 
+            self._checkpoint("controls")
+
             # Request DMABUF queues (Exynos MFC rejects MMAP).
             req_out = V4L2RequestBuffers(
                 count=self.requested_out_buffers,
                 type=V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE,
                 memory=V4L2_MEMORY_DMABUF,
             )
-            _ioctl(self._video_fd, VIDIOC_REQBUFS, req_out)
+            self._ioctl(self._video_fd, VIDIOC_REQBUFS, req_out)
             if req_out.count < 1:
                 raise RuntimeError("driver allocated 0 OUTPUT buffers")
+            self._checkpoint("reqbufs-output")
 
             req_cap = V4L2RequestBuffers(
                 count=self.requested_cap_buffers,
                 type=V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE,
                 memory=V4L2_MEMORY_DMABUF,
             )
-            _ioctl(self._video_fd, VIDIOC_REQBUFS, req_cap)
+            self._ioctl(self._video_fd, VIDIOC_REQBUFS, req_cap)
             if req_cap.count < 1:
                 raise RuntimeError("driver allocated 0 CAPTURE buffers")
+            self._checkpoint("reqbufs")
 
             for idx in range(req_out.count):
                 y_fd, y_mm = self._alloc_dmabuf(self.y_alloc)
@@ -1717,14 +1823,17 @@ class ExynosMfcEncoder:
                 slot = _CaptureSlot(index=idx, fd=cap_fd, mm=cap_mm, alloc_size=self.cap_alloc)
                 self._cap_slots.append(slot)
                 self._qbuf_cap(slot)
+                self._checkpoint("qbuf-capture")
 
             cap_type = ctypes.c_int32(V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)
-            _ioctl(self._video_fd, VIDIOC_STREAMON, cap_type)
+            self._ioctl(self._video_fd, VIDIOC_STREAMON, cap_type)
             self._cap_streaming = True
+            self._checkpoint("streamon-capture")
 
             out_type = ctypes.c_int32(V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE)
-            _ioctl(self._video_fd, VIDIOC_STREAMON, out_type)
+            self._ioctl(self._video_fd, VIDIOC_STREAMON, out_type)
             self._out_streaming = True
+            self._checkpoint("streamon-output")
         except BaseException:
             self.close()
             raise
@@ -1739,7 +1848,7 @@ class ExynosMfcEncoder:
         buf.m.planes = planes
 
         try:
-            _ioctl(self._video_fd, VIDIOC_DQBUF, buf)
+            self._ioctl(self._video_fd, VIDIOC_DQBUF, buf)
         except OSError as exc:
             if exc.errno == errno.EAGAIN:
                 return None
@@ -1764,7 +1873,7 @@ class ExynosMfcEncoder:
         buf.m.planes = planes
 
         try:
-            _ioctl(self._video_fd, VIDIOC_DQBUF, buf)
+            self._ioctl(self._video_fd, VIDIOC_DQBUF, buf)
         except OSError as exc:
             if exc.errno == errno.EAGAIN:
                 return False, False
@@ -1801,11 +1910,11 @@ class ExynosMfcEncoder:
                 fhdr = build_ivf_frame_header(payload_len, self.packets_emitted)
                 out_stream.write(fhdr)
                 self.bytes_written += len(fhdr)
-            _sync_dmabuf(slot.fd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ)
+            self._sync_dmabuf(slot.fd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ)
             try:
                 out_stream.write(slot.mm[data_offset : data_offset + payload_len])
             finally:
-                _sync_dmabuf(slot.fd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ)
+                self._sync_dmabuf(slot.fd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ)
             if not out_stream.seekable():
                 out_stream.flush()
             self.bytes_written += payload_len
@@ -1857,8 +1966,8 @@ class ExynosMfcEncoder:
 
         if self._out_num_planes == 2:
             assert slot.uv_fd is not None and slot.uv_mm is not None
-            _sync_dmabuf(slot.y_fd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE)
-            _sync_dmabuf(slot.uv_fd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE)
+            self._sync_dmabuf(slot.y_fd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE)
+            self._sync_dmabuf(slot.uv_fd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE)
             try:
                 pack_nv12_planes(
                     frame,
@@ -1870,8 +1979,8 @@ class ExynosMfcEncoder:
                     self.uv_stride,
                 )
             finally:
-                _sync_dmabuf(slot.y_fd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE)
-                _sync_dmabuf(slot.uv_fd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE)
+                self._sync_dmabuf(slot.y_fd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE)
+                self._sync_dmabuf(slot.uv_fd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE)
 
             planes = (V4L2Plane * 2)()
             planes[0].m.fd = slot.y_fd
@@ -1883,7 +1992,7 @@ class ExynosMfcEncoder:
             planes[1].bytesused = self.uv_size
             planes[1].data_offset = 0
         else:
-            _sync_dmabuf(slot.y_fd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE)
+            self._sync_dmabuf(slot.y_fd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE)
             try:
                 pack_nv12_single_plane(
                     frame,
@@ -1894,7 +2003,7 @@ class ExynosMfcEncoder:
                     self._coded_height,
                 )
             finally:
-                _sync_dmabuf(slot.y_fd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE)
+                self._sync_dmabuf(slot.y_fd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE)
 
             planes = (V4L2Plane * 1)()
             planes[0].m.fd = slot.y_fd
@@ -1913,13 +2022,14 @@ class ExynosMfcEncoder:
         buf.timestamp.tv_usec = ts_us % 1_000_000
 
         try:
-            _ioctl(self._video_fd, VIDIOC_QBUF, buf)
+            self._ioctl(self._video_fd, VIDIOC_QBUF, buf)
         except BaseException:
             self._free_out.appendleft(idx)
             raise
 
         self._queued_out_count += 1
         self.frames_submitted += 1
+        self._checkpoint("qbuf-output")
         self._drain_available(out_stream)
 
     def flush(self, out_stream: BinaryIO, idle_timeout_s: float = 0.5) -> None:
@@ -1931,7 +2041,7 @@ class ExynosMfcEncoder:
         stop_supported = True
         cmd = V4L2EncoderCmd(cmd=V4L2_ENC_CMD_STOP, flags=0)
         try:
-            _ioctl(self._video_fd, VIDIOC_ENCODER_CMD, cmd)
+            self._ioctl(self._video_fd, VIDIOC_ENCODER_CMD, cmd)
         except OSError as exc:
             if exc.errno in (errno.ENOTTY, errno.EINVAL, errno.EOPNOTSUPP):
                 stop_supported = False
@@ -1993,7 +2103,7 @@ class ExynosMfcEncoder:
         if self._video_fd is not None:
             if self._out_streaming:
                 try:
-                    _ioctl(
+                    self._ioctl(
                         self._video_fd,
                         VIDIOC_STREAMOFF,
                         ctypes.c_int32(V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE),
@@ -2003,7 +2113,7 @@ class ExynosMfcEncoder:
                 self._out_streaming = False
             if self._cap_streaming:
                 try:
-                    _ioctl(
+                    self._ioctl(
                         self._video_fd,
                         VIDIOC_STREAMOFF,
                         ctypes.c_int32(V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE),
@@ -2016,14 +2126,16 @@ class ExynosMfcEncoder:
             try:
                 mm.close()
             except Exception:
-                pass
+                if self.trace:
+                    self.trace.cleanup_failed = True
         self._mmaps.clear()
 
         for fd in self._dmabuf_fds:
             try:
                 os.close(fd)
             except OSError:
-                pass
+                if self.trace:
+                    self.trace.cleanup_failed = True
         self._dmabuf_fds.clear()
 
         self._out_slots.clear()
@@ -2034,15 +2146,25 @@ class ExynosMfcEncoder:
             try:
                 os.close(self._heap_fd)
             except OSError:
-                pass
+                if self.trace:
+                    self.trace.cleanup_failed = True
             self._heap_fd = None
 
         if self._video_fd is not None:
+            if self.trace:
+                self.trace.mark("begin video close")
             try:
                 os.close(self._video_fd)
-            except OSError:
-                pass
+            except OSError as exc:
+                if self.trace:
+                    self.trace.mark(f"error video close errno={exc.errno}")
+                    self.trace.cleanup_failed = True
+            else:
+                if self.trace:
+                    self.trace.mark("ok video close")
             self._video_fd = None
+            if self.trace:
+                self.trace.check()
 
 
 # ---------------------------------------------------------------------------
@@ -2333,13 +2455,31 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=DEFAULT_CAP_BUFFERS,
         help=f"Number of V4L2 CAPTURE DMA-BUF buffers (default: {DEFAULT_CAP_BUFFERS}).",
     )
+    parser.add_argument("--trace-ioctls", action="store_true",
+                        help="Trace raw V4L2 calls to stderr (requires --raw-nv12 and explicit --device).")
+    parser.add_argument("--stop-after", choices=PROBE_STAGES,
+                        help="Trace Iris setup, stop at this stage, then close. Omit --output. "
+                             "Only qbuf-output takes --input (one raw frame).")
     parser.add_argument("-v", "--verbose", action="store_true", help="Log V4L2/MFC negotiation details to stderr.")
     return parser
 
 
 def validate_args(args: argparse.Namespace) -> int:
     """Validate parsed CLI arguments and return normalized bitrate in bps."""
-    if not getattr(args, "info", False) and not args.output:
+    if args.stop_after or args.trace_ioctls:
+        if not args.raw_nv12 or args.info or args.test_pattern or not re.fullmatch(r"/dev/video[0-9]+", args.device or ""):
+            raise ValueError("V4L2 diagnostics require --raw-nv12 and an explicit --device /dev/videoN")
+    if args.stop_after:
+        if args.dma_heap != DEFAULT_DMA_HEAP:
+            raise ValueError("--stop-after requires the default DMA heap")
+        if args.output is not None:
+            raise ValueError("--stop-after does not write media, omit --output")
+        if args.stop_after == "qbuf-output":
+            if not args.input or not pathlib.Path(args.input).is_file():
+                raise ValueError("qbuf-output requires a regular NV12 file as --input")
+        elif args.input is not None:
+            raise ValueError("omit --input for setup-only probes")
+    elif not getattr(args, "info", False) and not args.output:
         raise ValueError("--output is required (or pass --info)")
     if args.codec not in CODEC_FOURCC:
         raise ValueError(f"unsupported codec {args.codec!r}")
@@ -2375,7 +2515,7 @@ def validate_args(args: argparse.Namespace) -> int:
     if args.raw_nv12:
         if args.test_pattern:
             raise ValueError("--raw-nv12 cannot be combined with --test-pattern")
-        if args.input is None:
+        if not args.stop_after and args.input is None:
             raise ValueError("--raw-nv12 requires --input (file path or '-')")
         if args.width is None or args.height is None:
             raise ValueError("--raw-nv12 requires --width and --height")
@@ -2662,7 +2802,14 @@ def _run_wave6_pipeline(
 
 
 def _run_raw_nv12(args: argparse.Namespace, bitrate: int) -> int:
-    ensure_distinct_io_paths(args.input, args.output)
+    trace = _EncoderTrace(args.stop_after) if args.trace_ioctls or args.stop_after else None
+    if args.stop_after:
+        node = pathlib.Path(args.device)
+        name = pathlib.Path("/sys/class/video4linux") / node.name / "name"
+        if not node.is_char_device() or name.read_text().strip() != "qcom-iris-encoder":
+            raise ValueError("--stop-after requires the Iris encoder node")
+    else:
+        ensure_distinct_io_paths(args.input, args.output)
     backend, resolved_dev = select_encoder_backend(args.device, probe_ioctl=True)
     if backend == "wave6-vpu":
         return _run_wave6_raw_nv12(args, bitrate)
@@ -2678,9 +2825,16 @@ def _run_raw_nv12(args: argparse.Namespace, bitrate: int) -> int:
     t0 = time.monotonic()
 
     try:
-        if args.input == "-":
+        probe_frame = None
+        if args.stop_after == "qbuf-output":
+            frame_size = width * height * 3 // 2
+            with open(args.input, "rb") as src:
+                probe_frame = _read_exact(src, frame_size)
+            if len(probe_frame) != frame_size:
+                raise ValueError("expected at least one complete NV12 frame")
+        elif args.input == "-":
             in_fh = sys.stdin.buffer
-        else:
+        elif args.input is not None:
             in_fh = open(args.input, "rb")
             close_in = True
 
@@ -2698,7 +2852,13 @@ def _run_raw_nv12(args: argparse.Namespace, bitrate: int) -> int:
             out_buffers=args.out_buffers,
             cap_buffers=args.cap_buffers,
             verbose=args.verbose,
+            trace=trace,
         ) as enc:
+            if args.stop_after:
+                if probe_frame is not None:
+                    enc.encode_frame(probe_frame, io.BytesIO())
+                raise RuntimeError("requested diagnostic stop was not reached")
+            assert in_fh is not None
             if args.output == "-":
                 out_fh = sys.stdout.buffer
             else:
@@ -2727,6 +2887,10 @@ def _run_raw_nv12(args: argparse.Namespace, bitrate: int) -> int:
             ),
             file=sys.stderr,
         )
+    except _ProbeComplete:
+        assert trace is not None
+        trace.mark(f"probe complete {args.stop_after}")
+        trace.check()
     finally:
         if close_in and in_fh is not None:
             in_fh.close()
@@ -2968,7 +3132,7 @@ def _print_backends_human(info: dict[str, Any]) -> None:
 def main(argv: list[str] | None = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
-    if args.info:
+    if args.info and not (args.trace_ioctls or args.stop_after):
         info = discover_video_backends(probe_ioctl=True)
         if args.json:
             print(json.dumps(info, indent=2))

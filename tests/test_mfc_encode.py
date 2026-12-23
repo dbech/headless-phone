@@ -1724,11 +1724,17 @@ class TestMockedMfcEncodeLifecycle(unittest.TestCase):
             self.assertEqual(rc_def, 0)
             self.assertNotIn("WARNING:", err_default.getvalue())
 
-    def test_iris_nv12_negotiation_padded_geometry_and_drain(self) -> None:
-        width, height = 624, 360
-
+    @staticmethod
+    def _iris_driver(*, stride_pad=0, fail=None, zero_queue=None):
         class IrisDriver(_FakeMfcDriver):
             def ioctl(self, fd, req, arg):
+                queue = arg.value if req in (mfc.VIDIOC_STREAMON, mfc.VIDIOC_STREAMOFF) else getattr(arg, "type", None)
+                self.calls.append((req, queue))
+                if (req, queue) == fail:
+                    raise OSError(errno.EIO, "simulated Iris failure")
+                if req == mfc.VIDIOC_REQBUFS and queue == zero_queue:
+                    arg.count = 0
+                    return 0
                 if req == mfc.VIDIOC_S_FMT and arg.type == mfc.V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE:
                     mp = arg.fmt.pix_mp
                     self.events.append(("RAW", (mp.pixelformat, mp.num_planes, mp.width, mp.height)))
@@ -1754,7 +1760,13 @@ class TestMockedMfcEncodeLifecycle(unittest.TestCase):
                     self.events.append(("NV12", (arg.length, plane.bytesused, mm[640 * 384 : 640 * 384 + 2])))
                 return super().ioctl(fd, req, arg)
 
-        drv = IrisDriver(driver_name=b"iris_driver", card_name=b"Iris Encoder", stride_pad=0)
+        drv = IrisDriver(driver_name=b"iris_driver", card_name=b"Iris Encoder", stride_pad=stride_pad)
+        drv.calls = []
+        return drv
+
+    def test_iris_nv12_negotiation_padded_geometry_and_drain(self) -> None:
+        width, height = 624, 360
+        drv = self._iris_driver()
         out = io.BytesIO()
         with self._run_with_driver(drv):
             with mfc.ExynosMfcEncoder(width, height, "h264", fps=25, device="/dev/video1") as enc:
@@ -1769,10 +1781,167 @@ class TestMockedMfcEncodeLifecycle(unittest.TestCase):
         self.assertIn(("NV12", (1, 640 * 384 * 3 // 2, b"\x89\x78")), drv.events)
         self.assertEqual(drv.open_fds, set())
 
-        bad = IrisDriver(driver_name=b"iris_driver", card_name=b"Iris Encoder", stride_pad=-32)
+        bad = self._iris_driver(stride_pad=-32)
         with self._run_with_driver(bad), self.assertRaisesRegex(RuntimeError, "Invalid Iris NV12 layout"):
             mfc.ExynosMfcEncoder(width, height, "h264", device="/dev/video1").open()
         self.assertEqual(bad.open_fds, set())
+
+    _iris_args = [
+        "--raw-nv12", "--device", "/dev/video1", "--width", "640", "--height", "384",
+        "--out-buffers", "2", "--cap-buffers", "3",
+    ]
+
+    def _run_iris_cli(self, drv, argv, *, name="qcom-iris-encoder", char=True, stderr=None):
+        stderr = stderr or io.StringIO()
+        with (
+            self._run_with_driver(drv),
+            mock.patch.object(pathlib.Path, "is_char_device", return_value=char),
+            mock.patch.object(pathlib.Path, "read_text", return_value=name + "\n"),
+            mock.patch.object(mfc, "discover_video_backends", side_effect=AssertionError("unexpected discovery")),
+            contextlib.redirect_stdout(io.StringIO()) as stdout,
+            contextlib.redirect_stderr(stderr),
+        ):
+            rc = mfc.main(argv)
+        self.assertEqual(stdout.getvalue(), "")
+        self.assertEqual(drv.open_fds, set())
+        self.assertTrue(all(mm.closed for mm in drv.mmaps_by_fd.values()))
+        return rc, stderr.getvalue()
+
+    def test_iris_probe_stops_at_each_requested_ioctl_then_only_cleans_up(self) -> None:
+        out, cap = mfc.V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE, mfc.V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE
+        alloc = (mfc.DMA_HEAP_IOCTL_ALLOC, None)
+        # Each step adds to the preceding prefix. qbuf-capture stops at the first slot.
+        steps = {
+            "formats": [(mfc.VIDIOC_QUERYCAP, None), (mfc.VIDIOC_S_FMT, out),
+                        (mfc.VIDIOC_G_FMT, out), (mfc.VIDIOC_S_FMT, cap)],
+            "controls": [(mfc.VIDIOC_S_PARM, out), (mfc.VIDIOC_S_PARM, cap)] + [(mfc.VIDIOC_S_CTRL, None)] * 9,
+            "reqbufs-output": [(mfc.VIDIOC_REQBUFS, out)],
+            "reqbufs": [(mfc.VIDIOC_REQBUFS, cap)],
+            "qbuf-capture": [alloc] * 3 + [(mfc.VIDIOC_QBUF, cap)],
+            "streamon-capture": [alloc, (mfc.VIDIOC_QBUF, cap)] * 2 + [(mfc.VIDIOC_STREAMON, cap)],
+            "streamon-output": [(mfc.VIDIOC_STREAMON, out)],
+            "qbuf-output": [(mfc.DMA_BUF_IOCTL_SYNC, None)] * 2 + [(mfc.VIDIOC_QBUF, out)],
+        }
+        self.assertEqual(tuple(steps), mfc.PROBE_STAGES)
+        expected = []
+        with tempfile.TemporaryDirectory() as td:
+            src = pathlib.Path(td) / "input.nv12"
+            src.write_bytes(b"\x23" * (640 * 384 * 3))  # Two frames, only the first may be submitted.
+            for stage, operations in steps.items():
+                expected.extend(operations)
+                cleanup = [(mfc.VIDIOC_STREAMOFF, q) for q in (out, cap) if (mfc.VIDIOC_STREAMON, q) in expected]
+                with self.subTest(stage=stage):
+                    drv = self._iris_driver()
+                    drv.reject_ctrl_ids.add(mfc.V4L2_CID_MPEG_VIDEO_GOP_CLOSURE)
+                    args = self._iris_args + ["--stop-after", stage]
+                    if stage == "qbuf-output":
+                        rc, log = self._run_iris_cli(drv, args + ["-i", str(src)])
+                    else:
+                        with mock.patch.object(mfc, "open", create=True, side_effect=AssertionError("media open")):
+                            rc, log = self._run_iris_cli(drv, args)
+                    self.assertEqual(rc, 0, log)
+                    self.assertEqual(drv.calls, expected + cleanup)
+                    self.assertEqual(drv.events.count(("open", "/dev/video1")), 1)
+                    self.assertLess(log.index(f"reached {stage}"), log.index("ok video close"))
+                    self.assertTrue(log.rstrip().endswith(f"probe complete {stage}"))
+                    self.assertNotIn("frames=", log)
+                    if stage == "reqbufs":
+                        self.assertIn(f"error VIDIOC_S_CTRL id=0x9909cc value=1 errno={errno.EINVAL}", log)
+                        self.assertIn("ok VIDIOC_REQBUFS OUTPUT count=2", log)
+                        self.assertIn("ok VIDIOC_REQBUFS CAPTURE count=3", log)
+                        self.assertEqual(drv.mmaps_by_fd, {})
+
+    def test_iris_probe_failure_and_lost_trace_still_release_resources(self) -> None:
+        out, cap = mfc.V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE, mfc.V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE
+        args = self._iris_args + ["--stop-after", "streamon-output"]
+        for queue in (out, cap):
+            drv = self._iris_driver(zero_queue=queue)
+            rc, log = self._run_iris_cli(drv, args)
+            self.assertEqual(rc, 1, log)
+            self.assertNotIn("probe complete", log)
+            self.assertEqual(drv.calls[-1], (mfc.VIDIOC_REQBUFS, queue))
+        for req, label, queues in (
+            (mfc.VIDIOC_REQBUFS, "VIDIOC_REQBUFS", []),
+            (mfc.VIDIOC_STREAMON, "VIDIOC_STREAMON", [cap]),
+            (mfc.VIDIOC_STREAMOFF, "VIDIOC_STREAMOFF", [out, cap]),
+        ):
+            with self.subTest(req=label):
+                drv = self._iris_driver(fail=(req, out))
+                rc, log = self._run_iris_cli(drv, args)
+                self.assertEqual(rc, 1, log)
+                self.assertIn(f"error {label} OUTPUT errno={errno.EIO}", log)
+                self.assertNotIn(f"ok {label} OUTPUT", log)
+                self.assertNotIn("probe complete", log)
+                self.assertEqual([q for op, q in drv.calls if op == mfc.VIDIOC_STREAMOFF], queues)
+                self.assertIn("ok video close", log)
+
+        class BrokenTrace(io.StringIO):
+            def write(self, text):
+                if "ok VIDIOC_STREAMON CAPTURE" in text:
+                    raise BrokenPipeError()
+                return super().write(text)
+
+        drv = self._iris_driver()
+        rc, log = self._run_iris_cli(drv, args, stderr=BrokenTrace())
+        self.assertEqual(rc, 1, log)
+        self.assertIn("trace output lost", log)
+        self.assertEqual(drv.calls[-2:], [(mfc.VIDIOC_STREAMON, cap), (mfc.VIDIOC_STREAMOFF, cap)])
+
+    def test_iris_qbuf_probe_checks_frame_before_open_and_never_retries(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            src = pathlib.Path(td) / "input.nv12"
+            args = self._iris_args + ["--stop-after", "qbuf-output", "-i", str(src)]
+            src.write_bytes(b"short")
+            drv = self._iris_driver()
+            self.assertEqual(self._run_iris_cli(drv, args)[0], 1)
+            self.assertEqual(drv.events, [])
+            src.write_bytes(b"\x20" * (640 * 384 * 3))
+            out, cap = mfc.V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE, mfc.V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE
+            drv = self._iris_driver(fail=(mfc.VIDIOC_QBUF, out))
+            rc, log = self._run_iris_cli(drv, args)
+            self.assertEqual(rc, 1, log)
+            self.assertNotIn("reached qbuf-output", log)
+            self.assertEqual(drv.calls.count((mfc.VIDIOC_QBUF, out)), 1)
+            self.assertEqual(drv.calls[-2:], [(mfc.VIDIOC_STREAMOFF, out), (mfc.VIDIOC_STREAMOFF, cap)])
+
+    def test_iris_probe_rejects_wrong_arguments_and_nodes_before_setup(self) -> None:
+        probe = ["--stop-after", "reqbufs"]
+        args = self._iris_args + probe
+        for argv in (
+            probe, ["--raw-nv12", *probe], [*args, "--info"], [*args, "-i", "-"], [*args, "-o", "-"],
+            [*args, "--dma-heap", "/dev/video2"],
+            [*args, "--device", "/dev/vpu"], [*self._iris_args, "--stop-after", "qbuf-output", "-i", "-"],
+            ["--trace-ioctls", "--info"], [*self._iris_args, "--trace-ioctls", "--test-pattern"],
+            ["--raw-nv12", "--trace-ioctls", "--width", "640", "--height", "384", "-i", "-", "-o", "-"],
+        ):
+            with self.subTest(argv=argv):
+                drv = self._iris_driver()
+                self.assertEqual(self._run_iris_cli(drv, argv)[0], 2)
+                self.assertEqual(drv.events, [])
+        for node in ({"name": "qcom-iris-decoder"}, {"char": False}):
+            drv = self._iris_driver()
+            self.assertEqual(self._run_iris_cli(drv, args, **node)[0], 1)
+            self.assertEqual(drv.events, [])
+        wrong = _FakeMfcDriver(driver_name=b"iris_driver", card_name=b"Iris Decoder")
+        self.assertEqual(self._run_iris_cli(wrong, args)[0], 1)
+        self.assertEqual(wrong.events, [("open", "/dev/video1"), ("QUERYCAP", None), ("close", wrong.video_fd)])
+
+    def test_trace_ioctls_keeps_raw_encode_and_drain_unchanged(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            src = pathlib.Path(td) / "input.nv12"
+            src.write_bytes(b"\x37" * (640 * 384 * 3))
+            for trace in (False, True):
+                drv = self._iris_driver()
+                dst = pathlib.Path(td) / f"out-{trace}.h264"
+                argv = self._iris_args + ["-i", str(src), "-o", str(dst)]
+                rc, log = self._run_iris_cli(drv, argv + (["--trace-ioctls"] if trace else []))
+                self.assertEqual(rc, 0, log)
+                self.assertEqual(dst.read_bytes(), b"PKT[000:37]PKT[001:37]")
+                self.assertTrue(drv.stop_cmd_received)
+                self.assertIn("frames=2", log)
+                self.assertEqual("begin VIDIOC_ENCODER_CMD" in log, trace)
+                self.assertEqual("ok VIDIOC_DQBUF CAPTURE" in log, trace)
+                self.assertNotIn("probe complete", log)
 
     def test_single_plane_nv12_encoder_and_dynamic_v4l2_and_tensor_g5_discovery(self) -> None:
         self.assertNotIn(b"\r", SCRIPT_PATH.read_bytes(), "CRLF detected in mfc-encode")
