@@ -403,8 +403,41 @@ describe("WASM zstd-stream.wasm & ext4-seed.wasm real-world integration", () => 
         return ingestRawExt4Chunks(raw.byteLength, new MemoryBackingStore(), [raw]);
       };
 
-      const adminMarkerStore = buildMarkerStore((d) => fs.writeFileSync(path.join(d, "factory-user"), "admin\n"), "admin");
-      expect(ext4.probeCapabilities(adminMarkerStore).factoryUser).toBe("admin");
+      const adminMarkerStore = buildMarkerStore((d) => {
+        fs.writeFileSync(path.join(d, "device"), "flame\n");
+        fs.writeFileSync(path.join(d, "factory-user"), "admin\n");
+      }, "admin");
+      const adminCaps = ext4.probeCapabilities(adminMarkerStore);
+      expect(adminCaps.deviceCodename).toBe("flame");
+      expect(adminCaps.factoryUser).toBe("admin");
+
+      // Corrupt directory entry (rec_len = 0) on factory-user while keeping `device` readable
+      // MUST fail closed as "unreadable" rather than falsely returning null (legacy pixel).
+      // Build device-only ext4 first and append factory-user via debugfs so `device` always precedes it.
+      const devOnlyStore = buildMarkerStore((d) => {
+        fs.writeFileSync(path.join(d, "device"), "flame\n");
+      }, "dev-before-fuser");
+      devOnlyStore.close();
+      const devOnlyImg = path.join(tmpDir, "fuser-dev-before-fuser.ext4");
+      const tmpFuserFile = path.join(tmpDir, "tmp-fuser.txt");
+      fs.writeFileSync(tmpFuserFile, "admin\n");
+      const dbgAppend = runLinuxTool("debugfs", [
+        "-w",
+        "-R",
+        `write ${toToolPath(tmpFuserFile)} /etc/headless-phone/factory-user`,
+        toToolPath(devOnlyImg),
+      ]);
+      expect(dbgAppend.status).toBe(0);
+      const corruptDirRaw = new Uint8Array(fs.readFileSync(devOnlyImg));
+      const needle = Buffer.from("factory-user");
+      const fuserNameIdx = Buffer.from(corruptDirRaw).indexOf(needle);
+      expect(fuserNameIdx).toBeGreaterThan(8);
+      expect(corruptDirRaw[fuserNameIdx - 2]).toBe(needle.length);
+      corruptDirRaw[fuserNameIdx - 4] = 0;
+      corruptDirRaw[fuserNameIdx - 3] = 0;
+      const corruptDirStore = ingestRawExt4Chunks(corruptDirRaw.byteLength, new MemoryBackingStore(), [corruptDirRaw]);
+      expect(() => ext4.probeCapabilities(corruptDirStore)).toThrow(/invalid or unreadable.*factory-user.*unreadable/i);
+      corruptDirStore.close();
       adminMarkerStore.close();
 
       const oversizedStore = buildMarkerStore((d) => fs.writeFileSync(path.join(d, "factory-user"), "a".repeat(65)), "oversized");

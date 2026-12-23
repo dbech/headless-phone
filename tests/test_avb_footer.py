@@ -1301,24 +1301,68 @@ class TestFlashUserdataPreflight(unittest.TestCase):
                 return raw_p, sp_p
 
             marker_path = tree / "etc" / "headless-phone" / "factory-user"
-            for tag, content in (
-                ("oversized", "a" * 65),
-                ("badname", "Bad User\n"),
-                ("root", "root\n"),
+            for tag, content, err_re in (
+                ("oversized", "a" * 65, r"factory-user.*oversized"),
+                ("badname", "Bad User\n", r"invalid /etc/headless-phone/factory-user"),
+                ("root", "root\n", r"invalid /etc/headless-phone/factory-user"),
             ):
                 if marker_path.is_symlink() or marker_path.exists():
                     marker_path.unlink()
                 marker_path.write_text(content, encoding="utf-8")
                 raw_p, sp_p = _make_ext4_and_sparse(tag)
                 for candidate in (raw_p, sp_p):
-                    with self.assertRaises(SystemExit, msg=f"{tag} should fail closed on {candidate.name}"):
+                    with self.assertRaisesRegex(
+                        SystemExit, err_re, msg=f"{tag} should fail closed on {candidate.name}"
+                    ):
                         flash.validate_userdata_image(candidate)
 
             marker_path.unlink()
             marker_path.symlink_to("/etc/passwd")
             raw_sym, sp_sym = _make_ext4_and_sparse("symlink")
             for candidate in (raw_sym, sp_sym):
-                with self.assertRaises(SystemExit, msg=f"symlink marker should fail closed on {candidate.name}"):
+                with self.assertRaisesRegex(
+                    SystemExit, r"factory-user.*invalid", msg=f"symlink marker should fail closed on {candidate.name}"
+                ):
+                    flash.validate_userdata_image(candidate)
+
+            # Corrupt directory record (rec_len = 0) right AFTER a readable `device` entry must return
+            # "unreadable" rather than falsely treating `factory-user` as absent ("pixel").
+            # Append `factory-user` via debugfs onto a copy of the device-only image so `device`
+            # deterministically precedes `factory-user` on every host filesystem.
+            corrupt_raw_path = root / "corrupt-dir.ext4"
+            corrupt_raw_path.write_bytes(ext4_img.read_bytes())
+            tmp_fuser = root / "fuser.txt"
+            tmp_fuser.write_text("admin\n", encoding="utf-8")
+            dbg = subprocess.run(
+                ["debugfs", "-w", "-R", f"write {tmp_fuser} /etc/headless-phone/factory-user", str(corrupt_raw_path)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(dbg.returncode, 0, dbg.stderr)
+            corrupt_dir_raw = bytearray(corrupt_raw_path.read_bytes())
+            fuser_name_pos = corrupt_dir_raw.index(b"factory-user")
+            self.assertEqual(corrupt_dir_raw[fuser_name_pos - 2], len(b"factory-user"))
+            struct.pack_into("<H", corrupt_dir_raw, fuser_name_pos - 4, 0)
+            corrupt_raw_path.write_bytes(bytes(corrupt_dir_raw))
+            corrupt_simg_path = root / "corrupt-dir.simg"
+            c_nb = len(corrupt_dir_raw) // 4096
+            corrupt_simg_path.write_bytes(
+                struct.pack("<IHHHHIIII", flash.SPARSE_HEADER_MAGIC, 1, 0, 28, 12, 4096, c_nb, 1, 0)
+                + struct.pack("<HHII", flash.SPARSE_CHUNK_RAW, 0, c_nb, 12 + len(corrupt_dir_raw))
+                + bytes(corrupt_dir_raw)
+            )
+            # Confirm `device` entry is still readable while `factory-user` fails closed as unreadable
+            self.assertEqual(
+                flash._read_ext4_small_file_from_reader(
+                    lambda off, n: bytes(corrupt_dir_raw[off : off + n]),
+                    len(corrupt_dir_raw),
+                    "/etc/headless-phone/device",
+                ),
+                b"flame\n",
+            )
+            for candidate in (corrupt_raw_path, corrupt_simg_path):
+                with self.assertRaisesRegex(SystemExit, r"factory-user.*unreadable"):
                     flash.validate_userdata_image(candidate)
 
 

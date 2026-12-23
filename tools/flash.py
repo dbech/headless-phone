@@ -189,8 +189,6 @@ def _lookup_ext4_path_from_reader(
         entries = struct.unpack_from("<H", node, 2)[0]
         depth = struct.unpack_from("<H", node, 6)[0]
         for i in range(entries):
-            if len(out) >= 256:
-                break
             off = 12 + i * 12
             if off + 12 > len(node):
                 return False
@@ -202,7 +200,7 @@ def _lookup_ext4_path_from_reader(
                 start_blk = start_lo | (start_hi << 32)
                 for b in range(ext_len):
                     if len(out) >= 256:
-                        break
+                        return False
                     out.append(start_blk + b)
             else:
                 leaf_lo = struct.unpack_from("<I", node, off + 4)[0]
@@ -224,6 +222,9 @@ def _lookup_ext4_path_from_reader(
                 blk = struct.unpack_from("<I", iblock, i * 4)[0]
                 if blk:
                     out.append(blk)
+            # Fail closed if indirect/double-indirect/triple-indirect blocks exist
+            if any(struct.unpack_from("<I", iblock, i * 4)[0] for i in range(12, 15)):
+                return None
         return out
 
     cur_ino = 2
@@ -234,7 +235,7 @@ def _lookup_ext4_path_from_reader(
         if (inode[0] & S_IFMT) != S_IFDIR:
             return ("invalid", None)
         blocks = collect_blocks(inode[2], inode[3])
-        if blocks is None or (inode[1] > 0 and not blocks):
+        if blocks is None or (inode[1] > 0 and len(blocks) * blk_size < inode[1]):
             return ("unreadable", None)
         next_ino = 0
         for blk in blocks:
@@ -242,13 +243,17 @@ def _lookup_ext4_path_from_reader(
             if not data or len(data) < blk_size:
                 return ("unreadable", None)
             pos = 0
-            while pos + 8 <= blk_size:
+            while pos < blk_size:
+                if pos + 8 > blk_size:
+                    return ("unreadable", None)
                 child_ino = struct.unpack_from("<I", data, pos)[0]
                 rec_len = struct.unpack_from("<H", data, pos + 4)[0]
                 name_len = data[pos + 6]
-                if rec_len < 8 or pos + rec_len > blk_size:
-                    break
-                if child_ino != 0 and name_len > 0 and pos + 8 + name_len <= blk_size:
+                if rec_len < 8 or (rec_len & 3) != 0 or pos + rec_len > blk_size:
+                    return ("unreadable", None)
+                if child_ino != 0:
+                    if name_len == 0 or 8 + name_len > rec_len:
+                        return ("unreadable", None)
                     name = data[pos + 8 : pos + 8 + name_len].decode("utf-8", errors="replace")
                     if name == target_name:
                         next_ino = child_ino

@@ -126,7 +126,7 @@ function lookupExt4RegularFile(store: SparseBlockStore, absPath: string, readMax
     if (dv.getUint16(0, true) !== EXT4_EXT_MAGIC) return false;
     const entries = dv.getUint16(2, true);
     const depth = dv.getUint16(6, true);
-    for (let i = 0; i < entries && out.length < 256; i++) {
+    for (let i = 0; i < entries; i++) {
       const off = 12 + i * 12;
       if (off + 12 > node.byteLength) return false;
       if (depth === 0) {
@@ -135,7 +135,8 @@ function lookupExt4RegularFile(store: SparseBlockStore, absPath: string, readMax
         const startHi = BigInt(dv.getUint16(off + 6, true));
         const startLo = BigInt(dv.getUint32(off + 8, true));
         const startBlk = startLo | (startHi << 32n);
-        for (let b = 0; b < len && out.length < 256; b++) {
+        for (let b = 0; b < len; b++) {
+          if (out.length >= 256) return false;
           out.push(startBlk + BigInt(b));
         }
       } else {
@@ -159,6 +160,10 @@ function lookupExt4RegularFile(store: SparseBlockStore, absPath: string, readMax
         const blk = dv.getUint32(i * 4, true);
         if (blk !== 0) out.push(BigInt(blk));
       }
+      // Fail closed if indirect/double-indirect/triple-indirect blocks exist
+      for (let i = 12; i < 15; i++) {
+        if (dv.getUint32(i * 4, true) !== 0) return null;
+      }
     }
     return out;
   };
@@ -169,7 +174,7 @@ function lookupExt4RegularFile(store: SparseBlockStore, absPath: string, readMax
     if (!dirInode) return { status: "unreadable", bytes: null };
     if ((dirInode.mode & S_IFMT) !== S_IFDIR) return { status: "invalid", bytes: null };
     const dirBlocks = collectBlocks(dirInode);
-    if (!dirBlocks || (dirInode.size > 0n && dirBlocks.length === 0)) {
+    if (!dirBlocks || (dirInode.size > 0n && BigInt(dirBlocks.length) * BigInt(blockSize) < dirInode.size)) {
       return { status: "unreadable", bytes: null };
     }
     const targetName = parts[pIdx]!;
@@ -179,12 +184,18 @@ function lookupExt4RegularFile(store: SparseBlockStore, absPath: string, readMax
       if (!data) return { status: "unreadable", bytes: null };
       const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
       let pos = 0;
-      while (pos + 8 <= blockSize) {
+      while (pos < blockSize) {
+        if (pos + 8 > blockSize) return { status: "unreadable", bytes: null };
         const childIno = dv.getUint32(pos, true);
         const recLen = dv.getUint16(pos + 4, true);
         const nameLen = data[pos + 6]!;
-        if (recLen < 8 || pos + recLen > blockSize) break;
-        if (childIno !== 0 && nameLen > 0 && pos + 8 + nameLen <= blockSize) {
+        if (recLen < 8 || (recLen & 3) !== 0 || pos + recLen > blockSize) {
+          return { status: "unreadable", bytes: null };
+        }
+        if (childIno !== 0) {
+          if (nameLen === 0 || 8 + nameLen > recLen) {
+            return { status: "unreadable", bytes: null };
+          }
           const name = decoder.decode(data.subarray(pos + 8, pos + 8 + nameLen));
           if (name === targetName) {
             nextIno = childIno;
