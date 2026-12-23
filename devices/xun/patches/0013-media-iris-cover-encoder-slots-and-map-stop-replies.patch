@@ -1,0 +1,127 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dbech <18214804+dbech@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 14:45:07 +0000
+Subject: [PATCH] media: iris: cover AR50 Lite Gen2 encoder slots and map stop
+ replies
+
+The COMV property can advertise more slots than the reconstruction
+count requires. Size the encoder allocation for the larger count.
+Map the raw stop reply to the encoder input and the bitstream reply
+to its output. Preserve the decoder mapping.
+---
+ .../media/platform/qcom/iris/iris_hfi_gen2.h  |  5 +++++
+ .../qcom/iris/iris_hfi_gen2_command.c         |  5 +----
+ .../qcom/iris/iris_hfi_gen2_response.c        | 12 +++++++----
+ .../platform/qcom/iris/iris_vpu_buffer.c      | 21 +++++++++++++++----
+ 4 files changed, 31 insertions(+), 12 deletions(-)
+
+diff --git a/drivers/media/platform/qcom/iris/iris_hfi_gen2.h b/drivers/media/platform/qcom/iris/iris_hfi_gen2.h
+index 21ab58e..afce070 100644
+--- a/drivers/media/platform/qcom/iris/iris_hfi_gen2.h
++++ b/drivers/media/platform/qcom/iris/iris_hfi_gen2.h
+@@ -10,6 +10,11 @@
+ 
+ struct iris_core;
+ 
++static inline u32 iris_hfi_gen2_comv_count(const struct iris_inst *inst)
++{
++	return inst->fw_min_count ?: inst->buffers[BUF_OUTPUT].min_count;
++}
++
+ #define to_iris_inst_hfi_gen2(ptr) \
+ 	container_of(ptr, struct iris_inst_hfi_gen2, inst)
+ 
+diff --git a/drivers/media/platform/qcom/iris/iris_hfi_gen2_command.c b/drivers/media/platform/qcom/iris/iris_hfi_gen2_command.c
+index a8f5311..fdc2647 100644
+--- a/drivers/media/platform/qcom/iris/iris_hfi_gen2_command.c
++++ b/drivers/media/platform/qcom/iris/iris_hfi_gen2_command.c
+@@ -1291,10 +1291,7 @@ static u32 iris_hfi_gen2_buf_type_from_driver(u32 domain, enum iris_buffer_type
+ 
+ static int iris_hfi_gen2_set_num_comv(struct iris_inst *inst)
+ {
+-	u32 num_comv = inst->buffers[BUF_OUTPUT].min_count;
+-
+-	if (inst->fw_min_count)
+-		num_comv = inst->fw_min_count;
++	u32 num_comv = iris_hfi_gen2_comv_count(inst);
+ 
+ 	return iris_hfi_gen2_session_set_property(inst,
+ 						  HFI_PROP_COMV_BUFFER_COUNT,
+diff --git a/drivers/media/platform/qcom/iris/iris_hfi_gen2_response.c b/drivers/media/platform/qcom/iris/iris_hfi_gen2_response.c
+index 7033053..d40171c 100644
+--- a/drivers/media/platform/qcom/iris/iris_hfi_gen2_response.c
++++ b/drivers/media/platform/qcom/iris/iris_hfi_gen2_response.c
+@@ -519,10 +519,14 @@ static int iris_hfi_gen2_handle_session_stop(struct iris_inst *inst,
+ {
+ 	int ret = 0;
+ 
+-	if (pkt->port == HFI_PORT_RAW)
+-		ret = iris_inst_sub_state_change_pause(inst, V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE);
+-	else if (pkt->port == HFI_PORT_BITSTREAM)
+-		ret = iris_inst_sub_state_change_pause(inst, V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE);
++	/* Match the port used for this queue by iris_hfi_gen2_get_port(). */
++	if (pkt->port == HFI_PORT_RAW || pkt->port == HFI_PORT_BITSTREAM) {
++		u32 input = inst->domain == ENCODER ? HFI_PORT_RAW : HFI_PORT_BITSTREAM;
++		u32 plane = pkt->port == input ? V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE :
++						V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
++
++		ret = iris_inst_sub_state_change_pause(inst, plane);
++	}
+ 
+ 	complete(&inst->completion);
+ 
+diff --git a/drivers/media/platform/qcom/iris/iris_vpu_buffer.c b/drivers/media/platform/qcom/iris/iris_vpu_buffer.c
+index f51011f..0d8cdb7 100644
+--- a/drivers/media/platform/qcom/iris/iris_vpu_buffer.c
++++ b/drivers/media/platform/qcom/iris/iris_vpu_buffer.c
+@@ -6,6 +6,7 @@
+ #include "iris_instance.h"
+ #include "iris_vpu_buffer.h"
+ #include "iris_hfi_gen1_defines.h"
++#include "iris_hfi_gen2.h"
+ #include "iris_hfi_gen2_defines.h"
+ 
+ #define HFI_MAX_COL_FRAME 6
+@@ -1328,18 +1329,30 @@ u32 hfi_buffer_comv_enc(u32 frame_width, u32 frame_height, u32 lcu_size,
+ 	return size_colloc_mv + size_colloc_rc;
+ }
+ 
+-static u32 iris_vpu_enc_comv_size(struct iris_inst *inst)
++static u32 iris_vpu_enc_comv_size_for_count(struct iris_inst *inst, u32 count)
+ {
+ 	u32 height = iris_vpu_enc_get_bitstream_height(inst);
+ 	u32 width = iris_vpu_enc_get_bitstream_width(inst);
+-	u32 num_recon = hfi_buffer_get_recon_count(inst);
+ 	u32 codec, lcu_size;
+ 
+ 	codec = (inst->codec == V4L2_PIX_FMT_HEVC) ?
+ 		HFI_CODEC_ENCODE_HEVC : HFI_CODEC_ENCODE_AVC;
+ 	lcu_size = (inst->codec == V4L2_PIX_FMT_HEVC) ? 32 : 16;
+ 
+-	return hfi_buffer_comv_enc(width, height, lcu_size, num_recon + 1, codec);
++	return hfi_buffer_comv_enc(width, height, lcu_size, count, codec);
++}
++
++static u32 iris_vpu_enc_comv_size(struct iris_inst *inst)
++{
++	return iris_vpu_enc_comv_size_for_count(inst, hfi_buffer_get_recon_count(inst) + 1);
++}
++
++static u32 iris_vpu_ar50lt_gen2_enc_comv_size(struct iris_inst *inst)
++{
++	u32 count = hfi_buffer_get_recon_count(inst) + 1;
++
++	/* Cover every slot advertised with HFI_PROP_COMV_BUFFER_COUNT. */
++	return iris_vpu_enc_comv_size_for_count(inst, max(count, iris_hfi_gen2_comv_count(inst)));
+ }
+ 
+ static inline
+@@ -2547,7 +2560,7 @@ u32 iris_vpu_ar50lt_gen2_buf_size(struct iris_inst *inst, enum iris_buffer_type
+ 
+ 	static const struct iris_vpu_buf_type_handle enc_internal_buf_type_handle[] = {
+ 		{BUF_BIN,         iris_vpu_enc_bin_size             },
+-		{BUF_COMV,        iris_vpu_enc_comv_size            },
++		{BUF_COMV,        iris_vpu_ar50lt_gen2_enc_comv_size },
+ 		{BUF_NON_COMV,    iris_vpu_enc_non_comv_size        },
+ 		{BUF_LINE,        iris_vpu_enc_line_size            },
+ 		{BUF_ARP,         iris_vpu_enc_arp_size             },

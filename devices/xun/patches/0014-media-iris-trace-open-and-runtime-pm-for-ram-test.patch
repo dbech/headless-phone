@@ -1,0 +1,119 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dbech <18214804+dbech@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 14:46:02 +0000
+Subject: [PATCH] media: iris: trace open and runtime power transitions for the
+ xun RAM test
+
+Temporary diagnostic only. Trace existing calls without extra register
+reads, extra opens or changes to the runtime suspend policy. Remove
+this patch after the cause of the reset has been established.
+---
+ drivers/media/platform/qcom/iris/iris_hfi_common.c | 8 ++++++++
+ drivers/media/platform/qcom/iris/iris_vidc.c       | 3 +++
+ drivers/media/platform/qcom/iris/iris_vpu_common.c | 2 ++
+ 3 files changed, 13 insertions(+)
+
+diff --git a/drivers/media/platform/qcom/iris/iris_hfi_common.c b/drivers/media/platform/qcom/iris/iris_hfi_common.c
+index 4aa2265..3231a63 100644
+--- a/drivers/media/platform/qcom/iris/iris_hfi_common.c
++++ b/drivers/media/platform/qcom/iris/iris_hfi_common.c
+@@ -139,6 +139,7 @@ int iris_hfi_pm_suspend(struct iris_core *core)
+ {
+ 	int ret;
+ 
++	dev_info(core->dev, "xun-iris suspend begin\n");
+ 	ret = iris_vpu_prepare_pc(core);
+ 	if (ret) {
+ 		pm_runtime_mark_last_busy(core->dev);
+@@ -152,6 +153,7 @@ int iris_hfi_pm_suspend(struct iris_core *core)
+ 
+ 	iris_vpu_power_off(core);
+ 
++	dev_info(core->dev, "xun-iris suspend done\n");
+ 	return 0;
+ 
+ error:
+@@ -166,18 +168,22 @@ int iris_hfi_pm_resume(struct iris_core *core)
+ 	const struct iris_hfi_sys_ops *ops = core->hfi_sys_ops;
+ 	int ret;
+ 
++	dev_info(core->dev, "xun-iris resume power-on\n");
+ 	ret = iris_vpu_power_on(core);
+ 	if (ret)
+ 		goto error;
+ 
++	dev_info(core->dev, "xun-iris resume restore\n");
+ 	ret = iris_set_hw_state(core, true);
+ 	if (ret)
+ 		goto err_power_off;
+ 
++	dev_info(core->dev, "xun-iris resume boot firmware\n");
+ 	ret = iris_vpu_boot_firmware(core);
+ 	if (ret)
+ 		goto err_suspend_hw;
+ 
++	dev_info(core->dev, "xun-iris resume hardware mode\n");
+ 	ret = iris_vpu_switch_to_hwmode(core);
+ 	if (ret)
+ 		goto err_suspend_hw;
+@@ -185,10 +191,12 @@ int iris_hfi_pm_resume(struct iris_core *core)
+ 	if (vpu_ops->disable_arp)
+ 		vpu_ops->disable_arp(core);
+ 
++	dev_info(core->dev, "xun-iris resume interframe power collapse\n");
+ 	ret = ops->sys_interframe_powercollapse(core);
+ 	if (ret)
+ 		goto err_suspend_hw;
+ 
++	dev_info(core->dev, "xun-iris resume done\n");
+ 	return 0;
+ 
+ err_suspend_hw:
+diff --git a/drivers/media/platform/qcom/iris/iris_vidc.c b/drivers/media/platform/qcom/iris/iris_vidc.c
+index d83ef4e..77e3d94 100644
+--- a/drivers/media/platform/qcom/iris/iris_vidc.c
++++ b/drivers/media/platform/qcom/iris/iris_vidc.c
+@@ -169,6 +169,7 @@ int iris_open(struct file *filp)
+ 	else
+ 		return -EINVAL;
+ 
++	dev_info(core->dev, "xun-iris %s open begin\n", vdev->name);
+ 	ret = pm_runtime_resume_and_get(core->dev);
+ 	if (ret < 0)
+ 		return ret;
+@@ -182,6 +183,7 @@ int iris_open(struct file *filp)
+ 
+ 	pm_runtime_put_sync(core->dev);
+ 
++	dev_info(core->dev, "xun-iris %s open core ready\n", vdev->name);
+ 	inst = core->hfi_sys_ops->sys_get_instance();
+ 	if (!inst)
+ 		return -ENOMEM;
+@@ -234,6 +236,7 @@ int iris_open(struct file *filp)
+ 	if (ret)
+ 		goto fail_inst_deinit;
+ 
++	dev_info(core->dev, "xun-iris %s open instance ready\n", vdev->name);
+ 	inst->fh.m2m_ctx = inst->m2m_ctx;
+ 
+ 	return 0;
+diff --git a/drivers/media/platform/qcom/iris/iris_vpu_common.c b/drivers/media/platform/qcom/iris/iris_vpu_common.c
+index 9c64236..0608ad9 100644
+--- a/drivers/media/platform/qcom/iris/iris_vpu_common.c
++++ b/drivers/media/platform/qcom/iris/iris_vpu_common.c
+@@ -537,6 +537,7 @@ int iris_vpu_power_on(struct iris_core *core)
+ 	if (ret)
+ 		goto err;
+ 
++	dev_info(core->dev, "xun-iris interconnect ready\n");
+ 	ret = core->iris_platform_data->vpu_ops->power_on_controller(core);
+ 	if (ret)
+ 		goto err_unvote_icc;
+@@ -552,6 +553,7 @@ int iris_vpu_power_on(struct iris_core *core)
+ 	if (ret)
+ 		goto err_power_off_hw;
+ 
++	dev_info(core->dev, "xun-iris clocks ready, programming registers\n");
+ 	core->iris_platform_data->vpu_ops->set_preset_registers(core);
+ 
+ 	core->iris_platform_data->vpu_ops->interrupt_init(core);

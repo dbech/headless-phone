@@ -1,0 +1,251 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dbech <18214804+dbech@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 14:45:07 +0000
+Subject: [PATCH] media: iris: restore interconnect and clock state after idle
+
+Restore the fixed cpu-cfg vote alongside video-mem after power-off.
+Keep runtime PM active during scaling and cache only successful votes.
+Drop the prior workload clock when the last session closes. Do not
+touch preset registers if the clock request fails during power-on.
+
+sto0ka observed a reset after decode and idle on xun. The last
+operation was not captured, so the reset cause remains unknown.
+---
+ .../media/platform/qcom/iris/iris_buffer.c    |  4 +++-
+ .../media/platform/qcom/iris/iris_common.c    |  8 +++++--
+ drivers/media/platform/qcom/iris/iris_power.c | 22 +++++++++----------
+ .../media/platform/qcom/iris/iris_resources.c | 13 ++++++++---
+ drivers/media/platform/qcom/iris/iris_vb2.c   | 12 +++++++++-
+ drivers/media/platform/qcom/iris/iris_vdec.c  |  4 +++-
+ drivers/media/platform/qcom/iris/iris_venc.c  |  8 +++++--
+ drivers/media/platform/qcom/iris/iris_vidc.c  |  3 +++
+ .../platform/qcom/iris/iris_vpu_common.c      |  6 ++++-
+ 9 files changed, 58 insertions(+), 22 deletions(-)
+
+diff --git a/drivers/media/platform/qcom/iris/iris_buffer.c b/drivers/media/platform/qcom/iris/iris_buffer.c
+index eb8de60..a367e27 100644
+--- a/drivers/media/platform/qcom/iris/iris_buffer.c
++++ b/drivers/media/platform/qcom/iris/iris_buffer.c
+@@ -802,7 +802,9 @@ int iris_queue_deferred_buffers(struct iris_inst *inst, enum iris_buffer_type bu
+ 	struct iris_buffer *buf;
+ 	int ret;
+ 
+-	iris_scale_power(inst);
++	ret = iris_scale_power(inst);
++	if (ret)
++		return ret;
+ 
+ 	if (buf_type == BUF_INPUT) {
+ 		v4l2_m2m_for_each_src_buf_safe(m2m_ctx, buffer, n) {
+diff --git a/drivers/media/platform/qcom/iris/iris_common.c b/drivers/media/platform/qcom/iris/iris_common.c
+index 2583656..418e5d7 100644
+--- a/drivers/media/platform/qcom/iris/iris_common.c
++++ b/drivers/media/platform/qcom/iris/iris_common.c
+@@ -52,7 +52,9 @@ int iris_process_streamon_input(struct iris_inst *inst)
+ 	enum iris_inst_sub_state set_sub_state = 0;
+ 	int ret;
+ 
+-	iris_scale_power(inst);
++	ret = iris_scale_power(inst);
++	if (ret)
++		return ret;
+ 
+ 	ret = hfi_ops->session_start(inst, V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE);
+ 	if (ret)
+@@ -95,7 +97,9 @@ int iris_process_streamon_output(struct iris_inst *inst)
+ 	bool drain_active, drc_active, first_ipsc;
+ 	int ret = 0;
+ 
+-	iris_scale_power(inst);
++	ret = iris_scale_power(inst);
++	if (ret)
++		return ret;
+ 
+ 	first_ipsc = inst->sub_state & IRIS_INST_SUB_FIRST_IPSC;
+ 
+diff --git a/drivers/media/platform/qcom/iris/iris_power.c b/drivers/media/platform/qcom/iris/iris_power.c
+index 91aa21d..52abbaf 100644
+--- a/drivers/media/platform/qcom/iris/iris_power.c
++++ b/drivers/media/platform/qcom/iris/iris_power.c
+@@ -90,8 +90,9 @@ static int iris_set_clocks(struct iris_inst *inst)
+ 		freq += instance->power.min_freq;
+ 	}
+ 
+-	core->power.clk_freq = freq;
+ 	ret = iris_opp_set_rate(core->dev, freq);
++	if (!ret)
++		core->power.clk_freq = freq;
+ 	mutex_unlock(&core->lock);
+ 
+ 	return ret;
+@@ -124,17 +125,16 @@ int iris_scale_power(struct iris_inst *inst)
+ 	struct iris_core *core = inst->core;
+ 	int ret;
+ 
+-	if (pm_runtime_suspended(core->dev)) {
+-		ret = pm_runtime_resume_and_get(core->dev);
+-		if (ret < 0)
+-			return ret;
+-
+-		pm_runtime_put_autosuspend(core->dev);
+-	}
++	/* Keep the device awake across both votes, even during autosuspend. */
++	ret = pm_runtime_resume_and_get(core->dev);
++	if (ret < 0)
++		return ret;
+ 
+ 	ret = iris_scale_clocks(inst);
+-	if (ret)
+-		return ret;
++	if (!ret)
++		ret = iris_vote_interconnects(inst);
++
++	pm_runtime_put_autosuspend(core->dev);
+ 
+-	return iris_vote_interconnects(inst);
++	return ret;
+ }
+diff --git a/drivers/media/platform/qcom/iris/iris_resources.c b/drivers/media/platform/qcom/iris/iris_resources.c
+index 883ef7e..bc9005d 100644
+--- a/drivers/media/platform/qcom/iris/iris_resources.c
++++ b/drivers/media/platform/qcom/iris/iris_resources.c
+@@ -25,6 +25,11 @@ int iris_set_icc_bw(struct iris_core *core, unsigned long icc_bw)
+ 
+ 	icc_tbl = core->iris_platform_data->icc_tbl;
+ 
++	/* Power-off zeroes every path, including the fixed cpu-cfg vote. */
++	if (!core->power.icc_bw)
++		for (i = 0; i < core->icc_count; i++)
++			core->icc_tbl[i].avg_bw = icc_tbl[i].bw_min_kbps;
++
+ 	for (i = 0; i < core->icc_count; i++) {
+ 		if (!strcmp(core->icc_tbl[i].name, "video-mem")) {
+ 			bw_kbps = icc_bw;
+@@ -38,13 +43,15 @@ int iris_set_icc_bw(struct iris_core *core, unsigned long icc_bw)
+ 
+ 			core->icc_tbl[i].avg_bw = bw_kbps;
+ 			core->icc_tbl[i].peak_bw = bw_kbps * icc_ib_multiplier;
+-
+-			core->power.icc_bw = bw_kbps;
+ 			break;
+ 		}
+ 	}
+ 
+-	return icc_bulk_set_bw(core->icc_count, core->icc_tbl);
++	ret = icc_bulk_set_bw(core->icc_count, core->icc_tbl);
++	if (!ret)
++		core->power.icc_bw = bw_kbps;
++
++	return ret;
+ }
+ 
+ int iris_unset_icc_bw(struct iris_core *core)
+diff --git a/drivers/media/platform/qcom/iris/iris_vb2.c b/drivers/media/platform/qcom/iris/iris_vb2.c
+index 8faf709..c715f52 100644
+--- a/drivers/media/platform/qcom/iris/iris_vb2.c
++++ b/drivers/media/platform/qcom/iris/iris_vb2.c
+@@ -174,7 +174,9 @@ int iris_vb2_start_streaming(struct vb2_queue *q, unsigned int count)
+ 		goto error;
+ 	}
+ 
+-	iris_scale_power(inst);
++	ret = iris_scale_power(inst);
++	if (ret)
++		goto error;
+ 
+ 	ret = iris_check_session_supported(inst);
+ 	if (ret)
+@@ -340,6 +342,14 @@ void iris_vb2_buf_queue(struct vb2_buffer *vb2)
+ 	else
+ 		ret = iris_venc_qbuf(inst, vbuf);
+ 
++	/* Drop a failed submission before returning the buffer to vb2. */
++	if (ret) {
++		if (V4L2_TYPE_IS_OUTPUT(vb2->type))
++			v4l2_m2m_src_buf_remove_by_buf(m2m_ctx, vbuf);
++		else
++			v4l2_m2m_dst_buf_remove_by_buf(m2m_ctx, vbuf);
++	}
++
+ exit:
+ 	if (ret) {
+ 		iris_inst_change_state(inst, IRIS_INST_ERROR);
+diff --git a/drivers/media/platform/qcom/iris/iris_vdec.c b/drivers/media/platform/qcom/iris/iris_vdec.c
+index 0dd33ff..7433d52 100644
+--- a/drivers/media/platform/qcom/iris/iris_vdec.c
++++ b/drivers/media/platform/qcom/iris/iris_vdec.c
+@@ -469,7 +469,9 @@ int iris_vdec_qbuf(struct iris_inst *inst, struct vb2_v4l2_buffer *vbuf)
+ 		}
+ 	}
+ 
+-	iris_scale_power(inst);
++	ret = iris_scale_power(inst);
++	if (ret)
++		return ret;
+ 
+ 	return iris_queue_buffer(inst, buf);
+ }
+diff --git a/drivers/media/platform/qcom/iris/iris_venc.c b/drivers/media/platform/qcom/iris/iris_venc.c
+index 2f2c56b..2978bef 100644
+--- a/drivers/media/platform/qcom/iris/iris_venc.c
++++ b/drivers/media/platform/qcom/iris/iris_venc.c
+@@ -565,7 +565,9 @@ int iris_venc_qbuf(struct iris_inst *inst, struct vb2_v4l2_buffer *vbuf)
+ 		return 0;
+ 	}
+ 
+-	iris_scale_power(inst);
++	ret = iris_scale_power(inst);
++	if (ret)
++		return ret;
+ 
+ 	return iris_queue_buffer(inst, buf);
+ }
+@@ -623,7 +625,9 @@ int iris_venc_stop_cmd(struct iris_inst *inst)
+ 
+ 	ret = iris_inst_change_sub_state(inst, 0, IRIS_INST_SUB_DRAIN);
+ 
+-	iris_scale_power(inst);
++	/* The drain has already been issued. Do not invite a second one. */
++	if (iris_scale_power(inst))
++		dev_warn(inst->core->dev, "power vote failed during drain\n");
+ 
+ 	return ret;
+ }
+diff --git a/drivers/media/platform/qcom/iris/iris_vidc.c b/drivers/media/platform/qcom/iris/iris_vidc.c
+index c595015..d83ef4e 100644
+--- a/drivers/media/platform/qcom/iris/iris_vidc.c
++++ b/drivers/media/platform/qcom/iris/iris_vidc.c
+@@ -84,6 +84,9 @@ static void iris_remove_session(struct iris_inst *inst)
+ 	list_for_each_entry_safe(iter, temp, &core->instances, list) {
+ 		if (iter->session_id == inst->session_id) {
+ 			list_del_init(&iter->list);
++			/* A fresh session must boot at the initial OPP. */
++			if (list_empty(&core->instances))
++				core->power.clk_freq = 0;
+ 			break;
+ 		}
+ 	}
+diff --git a/drivers/media/platform/qcom/iris/iris_vpu_common.c b/drivers/media/platform/qcom/iris/iris_vpu_common.c
+index c39547d..9c64236 100644
+--- a/drivers/media/platform/qcom/iris/iris_vpu_common.c
++++ b/drivers/media/platform/qcom/iris/iris_vpu_common.c
+@@ -548,7 +548,9 @@ int iris_vpu_power_on(struct iris_core *core)
+ 	freq = core->power.clk_freq ? core->power.clk_freq :
+ 				      (u32)ULONG_MAX;
+ 
+-	iris_opp_set_rate(core->dev, freq);
++	ret = iris_opp_set_rate(core->dev, freq);
++	if (ret)
++		goto err_power_off_hw;
+ 
+ 	core->iris_platform_data->vpu_ops->set_preset_registers(core);
+ 
+@@ -559,6 +561,8 @@ int iris_vpu_power_on(struct iris_core *core)
+ 
+ 	return 0;
+ 
++err_power_off_hw:
++	core->iris_platform_data->vpu_ops->power_off_hw(core);
+ err_power_off_ctrl:
+ 	core->iris_platform_data->vpu_ops->power_off_controller(core);
+ err_unvote_icc:
