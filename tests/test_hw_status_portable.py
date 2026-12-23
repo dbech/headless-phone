@@ -314,5 +314,38 @@ class TestHwStatusPortable(unittest.TestCase):
             self.assertIn("qcom-rng", rep_rng["subsystems"]["hwrng"]["detail"])
 
 
+    def test_xun_bq27421_battery_and_bq25890_charger_fixture(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td) / "xun"
+            (root / "etc" / "headless-phone").mkdir(parents=True)
+            (root / "etc" / "headless-phone" / "device.conf").write_text(
+                'DEVICE_CODENAME="xun"\n'
+                'DEVICE_NAME="Xiaomi Redmi Pad SE"\n'
+                'DEVICE_SOC="sm6225"\n'
+                'KERNEL_BACKEND="mainline"\n',
+                encoding="utf-8",
+            )
+            ps = root / "sys" / "class" / "power_supply"
+            bat = ps / "bq27421-0"
+            chg = ps / "bq25890-charger-0"
+            bat.mkdir(parents=True)
+            chg.mkdir(parents=True)
+            (bat / "type").write_text("Battery\n", encoding="utf-8")
+            (bat / "capacity").write_text("62\n", encoding="utf-8")
+            (bat / "voltage_now").write_text("3950000\n", encoding="utf-8")
+            (bat / "status").write_text("Charging\n", encoding="utf-8")
+            (chg / "type").write_text("USB\n", encoding="utf-8")
+            (chg / "status").write_text("Charging\n", encoding="utf-8")
+            (chg / "voltage_now").write_text("3944000\n", encoding="utf-8")
+            (chg / "online").write_text("1\n", encoding="utf-8")
+
+            rep = hw_status.collect_hardware_status(root)
+            self.assertEqual(rep["device"]["codename"], "xun")
+            self.assertEqual(rep["device"]["soc"], "sm6225")
+            battery = rep["subsystems"]["battery"]
+            self.assertTrue(battery["ready"])
+            self.assertEqual(battery["detail"], "bq27421-0 (62%, Charging)")
+            self.assertNotIn("bq25890", battery["detail"])
+
 if __name__ == "__main__":
     unittest.main()

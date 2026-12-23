@@ -18,6 +18,12 @@ Supports:
     amplifiers on `TERT_MI2S_RX`) using standard PCM playback (`hw:<card>,0`,
     `MultiMedia1`); built-in mic capture reports unavailable honestly when
     no capture PCM/driver is present (Knowles `iaxxx` DSP has no mainline driver).
+  - Xiaomi Redmi Pad SE 11" (`xun`, Qualcomm SM6225 `SM6225-Xun`) WCD9370 codec
+    through RX/TX macros with always-on FS1815 speaker amplifiers (no mixer
+    controls): playback `hw:<card>,0` (`MultiMedia1`), capture `hw:<card>,1`
+    (`MultiMedia2`, signal on channel 0). Capture forces the SoundWire TX
+    `power/control` to `on` and restores it on teardown to avoid runtime suspend
+    after ~1 s. `--volume` maps to `RX_RX0/RX_RX2 Digital Volume` (84 = 0 dB).
 
 Always disables amplifiers and unroutes mixer paths on exit so CS35L36 / CS35L41 /
 CS35L43 amps return to low-power hibernate when idle.
@@ -27,6 +33,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import glob
 import json
 import math
 import os
@@ -70,6 +77,18 @@ QCOM_QDSP6_TOKENS = (
     "sdm845",
     "google pixel 4",
     "sm8150",
+)
+QCOM_XUN_TOKENS = (
+    "sm6225xun",
+    "sm6225-xun",
+)
+XUN_PLAYBACK_DEV = 0
+XUN_CAPTURE_DEV = 1
+XUN_DIG_VOL = 84
+XUN_MIN_DIG_VOL = 0
+XUN_MAX_DIG_VOL = 124
+XUN_SDW_POWER_CONTROL_GLOB = (
+    "/sys/bus/soundwire/devices/sdw:*:0217:010a:00:3/power/control"
 )
 DEFAULT_DEVICE_CONF = pathlib.Path("/etc/headless-phone/device.conf")
 DEFAULT_PROC_MODULES = pathlib.Path("/proc/modules")
@@ -232,6 +251,8 @@ def _classify_card_backend(short_name: str, rest: str) -> str | None:
     r_low = rest.lower()
     if any(tok in s_low or tok in r_low for tok in AOC_CARD_TOKENS):
         return "aoc"
+    if any(tok in s_low or tok in r_low for tok in QCOM_XUN_TOKENS):
+        return "qcom-xun"
     if any(tok in s_low or tok in r_low for tok in QCOM_QDSP6_TOKENS):
         return "qcom-qdsp6"
     if any(tok in s_low or tok in r_low for tok in QCOM_AUDIOREACH_TOKENS):
@@ -257,7 +278,7 @@ def detect_audio_card(
     *,
     requested_card: int = -1,
 ) -> tuple[int, str]:
-    """Auto-detect ALSA card index and backend kind (`aoc` or `qcom-audioreach`)."""
+    """Auto-detect ALSA card index and backend kind (`aoc`, `qcom-audioreach`, `qcom-qdsp6`, or `qcom-xun`)."""
     cards: list[tuple[int, str, str]] = []
     if asound_cards_path.is_file():
         cards = _parse_asound_cards(asound_cards_path)
@@ -276,12 +297,13 @@ def detect_audio_card(
         kind = _classify_card_backend(short_name, rest)
         if kind == "aoc":
             return (idx, "aoc")
-        if kind in ("qcom-qdsp6", "qcom-audioreach") and qcom_match is None:
+        if kind in ("qcom-qdsp6", "qcom-audioreach", "qcom-xun") and qcom_match is None:
             qcom_match = (idx, kind)
     if qcom_match is not None:
         return qcom_match
     raise RuntimeError(
-        "no supported ALSA sound card (google,aoc-snd-card, Qualcomm QDSP6, or Qualcomm AudioReach) found in /proc/asound/cards"
+        "no supported ALSA sound card (google,aoc-snd-card, Qualcomm QDSP6, Qualcomm AudioReach, "
+        "or Qualcomm SM6225-Xun) found in /proc/asound/cards"
     )
 
 
@@ -456,6 +478,57 @@ def build_qcom_capture_disable_controls() -> list[tuple[str, str]]:
     ]
 
 
+def build_qcom_xun_playback_enable_controls(
+    digital_volume: int = XUN_DIG_VOL,
+) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
+    """Return `(strict_controls, optional_controls)` for SM6225-Xun WCD9370 playback."""
+    if not (XUN_MIN_DIG_VOL <= digital_volume <= XUN_MAX_DIG_VOL):
+        raise ValueError(
+            f"digital_volume for qcom-xun must be {XUN_MIN_DIG_VOL}..{XUN_MAX_DIG_VOL}, got {digital_volume}"
+        )
+    optional = [
+        ("RX_MACRO RX0 MUX", "AIF1_PB"),
+        ("RX_MACRO RX1 MUX", "AIF1_PB"),
+        ("RX INT0_1 MIX1 INP0", "RX0"),
+        ("RX INT2_1 MIX1 INP0", "RX1"),
+        ("RX INT0 DEM MUX", "CLSH_DSM_OUT"),
+        ("RX_EAR Mode Switch", "1"),
+        ("RDAC3_MUX", "RX1"),
+        ("HPHL Switch", "1"),
+        ("LO Switch", "1"),
+        ("EAR_RDAC Switch", "1"),
+        ("AUX_RDAC Switch", "1"),
+    ]
+    strict = [
+        ("RX_RX0 Digital Volume", str(digital_volume)),
+        ("RX_RX2 Digital Volume", str(digital_volume)),
+        ("RX_CODEC_DMA_RX_0 Audio Mixer MultiMedia1", "1"),
+    ]
+    return strict, optional
+
+
+def build_qcom_xun_capture_enable_controls() -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
+    """Return `(strict_controls, optional_controls)` for SM6225-Xun WCD9370 microphone capture."""
+    optional = [
+        ("TX DEC0 MUX", "SWR_MIC"),
+        ("TX SMIC MUX0", "SWR_MIC0"),
+        ("TX_AIF1_CAP Mixer DEC0", "1"),
+        ("TX_DEC0 Volume", "100"),
+        ("ADC1_MIXER Switch", "1"),
+        ("ADC1 Switch", "1"),
+    ]
+    strict = [
+        ("MultiMedia2 Mixer TX_CODEC_DMA_TX_3", "1"),
+    ]
+    return strict, optional
+
+
+def default_digital_volume_for_backend(backend: str) -> int:
+    if backend == "qcom-xun":
+        return XUN_DIG_VOL
+    return DEFAULT_DIG_VOL
+
+
 def build_qcom_qdsp6_playback_enable_controls(
     output: str = "stereo",
     *,
@@ -505,6 +578,8 @@ def backend_pcm_devices(card: int, backend: str) -> tuple[str, str]:
         return (f"hw:{card},{QCOM_PLAYBACK_DEV}", f"hw:{card},{QCOM_CAPTURE_DEV}")
     if backend == "qcom-qdsp6":
         return (f"hw:{card},{QCOM_PLAYBACK_DEV}", "")
+    if backend == "qcom-xun":
+        return (f"hw:{card},{XUN_PLAYBACK_DEV}", f"hw:{card},{XUN_CAPTURE_DEV}")
     return (f"hw:{card},{DEFAULT_PLAYBACK_DEV}", f"hw:{card},{DEFAULT_CAPTURE_DEV}")
 
 
@@ -738,6 +813,83 @@ def _validate_qcom_capture_flags(mics: tuple[int, int, int, int], soft_gain_db: 
         )
 
 
+def _validate_qcom_xun_playback_flags(output: str, amp_gain: int | None, digital_volume: int) -> None:
+    unsupported: list[str] = []
+    if output != DEFAULT_OUTPUT:
+        unsupported.append(f"--output={output}")
+    if amp_gain is not None:
+        unsupported.append(f"--gain={amp_gain}")
+    if unsupported:
+        raise ValueError(
+            f"speaker amplifier/routing options ({', '.join(unsupported)}) "
+            "are not supported on the qcom-xun backend (FS1815 amplifiers have no mixer controls)"
+        )
+    if not (XUN_MIN_DIG_VOL <= digital_volume <= XUN_MAX_DIG_VOL):
+        raise ValueError(
+            f"digital_volume for qcom-xun must be {XUN_MIN_DIG_VOL}..{XUN_MAX_DIG_VOL}, got {digital_volume}"
+        )
+
+
+def _validate_qcom_xun_capture_flags(mics: tuple[int, int, int, int], soft_gain_db: int) -> None:
+    unsupported: list[str] = []
+    if mics != DEFAULT_MICS:
+        unsupported.append("--mics")
+    if soft_gain_db != DEFAULT_SOFT_GAIN_DB:
+        unsupported.append(f"--gain-db={soft_gain_db}")
+    if unsupported:
+        raise ValueError(
+            f"Pixel AoC capture options ({', '.join(unsupported)}) "
+            "are not supported on the qcom-xun backend"
+        )
+
+
+def find_xun_sdw_power_control(glob_pattern: str | None = None) -> pathlib.Path | None:
+    pattern = glob_pattern or XUN_SDW_POWER_CONTROL_GLOB
+    matches = sorted(glob.glob(pattern))
+    if not matches:
+        return None
+    return pathlib.Path(matches[0])
+
+
+def _enable_xun_sdw_power_control(
+    saved_out: list[tuple[pathlib.Path, str]],
+    glob_pattern: str | None = None,
+) -> None:
+    """Keep the capture codec awake; the old value goes to `saved_out` before it is changed."""
+    path = find_xun_sdw_power_control(glob_pattern)
+    if path is None:
+        print(
+            f"[audio-ctl] WARNING: SoundWire TX power control not found ({glob_pattern or XUN_SDW_POWER_CONTROL_GLOB}); "
+            "microphone may runtime-suspend after ~1s",
+            file=sys.stderr,
+        )
+        return
+    try:
+        saved = path.read_text(encoding="utf-8").strip()
+    except OSError as exc:
+        print(
+            f"[audio-ctl] WARNING: cannot read {path}: {exc}; microphone may runtime-suspend after ~1s",
+            file=sys.stderr,
+        )
+        return
+    try:
+        saved_out.append((path, saved))
+        path.write_text("on", encoding="utf-8")
+    except OSError as exc:
+        print(
+            f"[audio-ctl] WARNING: cannot write 'on' to {path}: {exc}; microphone may runtime-suspend after ~1s",
+            file=sys.stderr,
+        )
+
+
+def _restore_xun_sdw_power_control(saved: Sequence[tuple[pathlib.Path, str]]) -> None:
+    for path, prev_value in saved:
+        try:
+            path.write_text(prev_value, encoding="utf-8")
+        except OSError as exc:
+            print(f"[audio-ctl] WARNING: cannot restore {path} to {prev_value!r}: {exc}", file=sys.stderr)
+
+
 def apply_mixer_controls(
     card: int,
     controls: Sequence[tuple[str, str]],
@@ -910,11 +1062,15 @@ def play_audio_file(
     backend: str = "aoc",
     output: str = DEFAULT_OUTPUT,
     amp_gain: int | None = None,
-    digital_volume: int = DEFAULT_DIG_VOL,
+    digital_volume: int | None = None,
     codec: str = "auto",
 ) -> None:
+    if digital_volume is None:
+        digital_volume = default_digital_volume_for_backend(backend)
     if backend == "qcom-audioreach":
         _validate_qcom_playback_flags(output, amp_gain, digital_volume)
+    elif backend == "qcom-xun":
+        _validate_qcom_xun_playback_flags(output, amp_gain, digital_volume)
     if not path.is_file():
         raise FileNotFoundError(f"audio file not found: {path}")
     aplay = _require_tool("aplay")
@@ -924,6 +1080,9 @@ def play_audio_file(
     if backend == "qcom-audioreach":
         strict_ctrls, optional_ctrls = build_qcom_playback_enable_controls()
         disable_ctrls: list[tuple[str, str]] = []
+    elif backend == "qcom-xun":
+        strict_ctrls, optional_ctrls = build_qcom_xun_playback_enable_controls(digital_volume)
+        disable_ctrls = []
     elif backend == "qcom-qdsp6":
         strict_ctrls = build_qcom_qdsp6_playback_enable_controls(
             output,
@@ -949,7 +1108,7 @@ def play_audio_file(
         try:
             with _card_lock(card):
                 try:
-                    if backend in ("qcom-audioreach", "qcom-qdsp6"):
+                    if backend in ("qcom-audioreach", "qcom-xun", "qcom-qdsp6"):
                         if optional_ctrls:
                             apply_mixer_controls(
                                 card,
@@ -1002,7 +1161,7 @@ def play_audio_file(
                             raise RuntimeError(f"audio playback pipeline failed (ffmpeg={rc_ff}, aplay={p_ap.returncode})")
                 finally:
                     prev_sigmask = _block_termination_signals()
-                    if backend == "qcom-audioreach":
+                    if backend in ("qcom-audioreach", "qcom-xun"):
                         restore_mixer_controls(card, saved_ctrls)
                     elif backend == "qcom-qdsp6":
                         restore_mixer_controls(card, saved_ctrls)
@@ -1032,6 +1191,8 @@ def record_audio_file(
         )
     if backend == "qcom-audioreach":
         _validate_qcom_capture_flags(mics, soft_gain_db)
+    elif backend == "qcom-xun":
+        _validate_qcom_xun_capture_flags(mics, soft_gain_db)
     if duration_s < 1:
         raise ValueError(f"duration must be >= 1 second, got {duration_s}")
     arecord = _require_tool("arecord")
@@ -1041,18 +1202,24 @@ def record_audio_file(
     if backend == "qcom-audioreach":
         strict_ctrls, optional_ctrls = build_qcom_capture_enable_controls()
         disable_ctrls: list[tuple[str, str]] = []
+    elif backend == "qcom-xun":
+        strict_ctrls, optional_ctrls = build_qcom_xun_capture_enable_controls()
+        disable_ctrls = []
     else:
         strict_ctrls = build_mic_enable_controls(mics, soft_gain_db=soft_gain_db)
         optional_ctrls = []
         disable_ctrls = build_mic_disable_controls()
 
     saved_ctrls: list[tuple[str, str, str]] = []
+    saved_sdw_power: list[tuple[pathlib.Path, str]] = []
     with _sigterm_as_interrupt():
         prev_sigmask: set[int] | None = None
         try:
             with _card_lock(card):
                 try:
-                    if backend == "qcom-audioreach":
+                    if backend == "qcom-xun":
+                        _enable_xun_sdw_power_control(saved_sdw_power)
+                    if backend in ("qcom-audioreach", "qcom-xun"):
                         if optional_ctrls:
                             apply_mixer_controls(
                                 card,
@@ -1083,8 +1250,10 @@ def record_audio_file(
                         raise RuntimeError(f"arecord failed with exit code {proc.returncode}")
                 finally:
                     prev_sigmask = _block_termination_signals()
-                    if backend == "qcom-audioreach":
+                    if backend in ("qcom-audioreach", "qcom-xun"):
                         restore_mixer_controls(card, saved_ctrls)
+                        if backend == "qcom-xun":
+                            _restore_xun_sdw_power_control(saved_sdw_power)
                     else:
                         apply_mixer_controls(card, disable_ctrls, best_effort=True)
         finally:
@@ -1106,6 +1275,8 @@ def run_loopback_test(
         )
     if backend == "qcom-audioreach":
         _validate_qcom_playback_flags(DEFAULT_OUTPUT, amp_gain, DEFAULT_DIG_VOL)
+    elif backend == "qcom-xun":
+        _validate_qcom_xun_playback_flags(DEFAULT_OUTPUT, amp_gain, XUN_DIG_VOL)
     aplay = _require_tool("aplay")
     arecord = _require_tool("arecord")
     pb_dev, cap_dev = backend_pcm_devices(card, backend)
@@ -1118,6 +1289,12 @@ def run_loopback_test(
         strict_ctrls = pb_strict + cap_strict
         optional_ctrls = pb_opt + cap_opt
         disable_ctrls: list[tuple[str, str]] = []
+    elif backend == "qcom-xun":
+        pb_strict, pb_opt = build_qcom_xun_playback_enable_controls(XUN_DIG_VOL)
+        cap_strict, cap_opt = build_qcom_xun_capture_enable_controls()
+        strict_ctrls = pb_strict + cap_strict
+        optional_ctrls = pb_opt + cap_opt
+        disable_ctrls = []
     else:
         strict_ctrls = (
             build_speaker_enable_controls("stereo", amp_gain=amp_gain, digital_volume=760, codec=codec, card=card)
@@ -1127,6 +1304,7 @@ def run_loopback_test(
         disable_ctrls = build_speaker_disable_controls() + build_mic_disable_controls()
 
     saved_ctrls: list[tuple[str, str, str]] = []
+    saved_sdw_power: list[tuple[pathlib.Path, str]] = []
     with tempfile.TemporaryDirectory(prefix="headless-audio-") as td:
         tone_wav = pathlib.Path(td) / "tone.wav"
         cap_wav = pathlib.Path(td) / "cap.wav"
@@ -1137,7 +1315,9 @@ def run_loopback_test(
             try:
                 with _card_lock(card):
                     try:
-                        if backend == "qcom-audioreach":
+                        if backend == "qcom-xun":
+                            _enable_xun_sdw_power_control(saved_sdw_power)
+                        if backend in ("qcom-audioreach", "qcom-xun"):
                             if optional_ctrls:
                                 apply_mixer_controls(
                                     card,
@@ -1183,8 +1363,10 @@ def run_loopback_test(
                                     rec.wait(timeout=2)
                                 except Exception:
                                     pass
-                        if backend == "qcom-audioreach":
+                        if backend in ("qcom-audioreach", "qcom-xun"):
                             restore_mixer_controls(card, saved_ctrls)
+                            if backend == "qcom-xun":
+                                _restore_xun_sdw_power_control(saved_sdw_power)
                         else:
                             apply_mixer_controls(card, disable_ctrls, best_effort=True)
             finally:
@@ -1195,12 +1377,12 @@ def run_loopback_test(
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="audio-ctl",
-        description="Stereo audio playback and built-in microphone capture (Pixel GS101 CS35L41 / Tensor G5 CS35L43 AoC ALSA & Qualcomm AudioReach).",
+        description="Stereo audio playback and built-in microphone capture (Pixel GS101 CS35L41 / Tensor G5 CS35L43 AoC ALSA, Qualcomm AudioReach/QDSP6, and Xiaomi Redmi Pad SE SM6225-Xun WCD9370).",
     )
     p.add_argument("--card", type=int, default=-1, help="ALSA card index (default: auto-detect)")
     p.add_argument(
         "--backend",
-        choices=("auto", "aoc", "qcom-audioreach", "qcom-qdsp6"),
+        choices=("auto", "aoc", "qcom-audioreach", "qcom-qdsp6", "qcom-xun"),
         default="auto",
         help="ALSA backend override (default: auto)",
     )
@@ -1224,7 +1406,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="AoC speaker amp gain 0..20 (default: 12 on CS35L41, 17 on CS35L43)",
     )
-    sp_pl.add_argument("--volume", type=int, default=None, help="Digital PCM Volume (0..817, default: 760)")
+    sp_pl.add_argument(
+        "--volume",
+        type=int,
+        default=None,
+        help="Digital volume (0..817 default 760 on AoC/CS35L3x; 0..124 default 84 = 0 dB on qcom-xun RX digital volume)",
+    )
 
     sp_tn = sub.add_parser("tone", help="Play a synthesized sine tone")
     sp_tn.add_argument("--freq", type=float, default=880.0, help="Tone frequency in Hz (default: 880)")
@@ -1271,10 +1458,17 @@ def main(argv: list[str] | None = None) -> int:
             }
             if backend in ("aoc", "qcom-qdsp6"):
                 info["amp_codec"] = detect_amp_codec(card=card) if args.codec == "auto" else args.codec
+            elif backend == "qcom-xun":
+                info["speaker_amp"] = "fs1815"
             if args.json:
                 print(json.dumps(info, indent=2))
             else:
-                codec_part = f" codec={info['amp_codec']}" if "amp_codec" in info else ""
+                if "amp_codec" in info:
+                    codec_part = f" codec={info['amp_codec']}"
+                elif "speaker_amp" in info:
+                    codec_part = f" amp={info['speaker_amp']}"
+                else:
+                    codec_part = ""
                 print(
                     f"[audio-ctl] card={card} backend={backend}{codec_part} playback={info['playback_device']} "
                     f"capture={info['capture_device'] or 'unavailable'} streams={info['pcm_streams']}"
@@ -1283,7 +1477,7 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.cmd == "play":
             output = DEFAULT_OUTPUT if args.output is None else args.output
-            digital_volume = DEFAULT_DIG_VOL if args.volume is None else args.volume
+            digital_volume = args.volume
             play_audio_file(
                 args.file,
                 card=card,
@@ -1297,9 +1491,14 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.cmd == "tone":
             output = DEFAULT_OUTPUT if args.output is None else args.output
-            digital_volume = DEFAULT_DIG_VOL if args.volume is None else args.volume
+            digital_volume = args.volume
+            resolved_dv = (
+                default_digital_volume_for_backend(backend) if digital_volume is None else digital_volume
+            )
             if backend == "qcom-audioreach":
-                _validate_qcom_playback_flags(output, args.gain, digital_volume)
+                _validate_qcom_playback_flags(output, args.gain, resolved_dv)
+            elif backend == "qcom-xun":
+                _validate_qcom_xun_playback_flags(output, args.gain, resolved_dv)
             with tempfile.TemporaryDirectory(prefix="headless-audio-") as td:
                 wav_p = pathlib.Path(td) / "tone.wav"
                 generate_sine_wav(wav_p, freq_hz=args.freq, duration_s=args.duration, amplitude=args.amplitude)

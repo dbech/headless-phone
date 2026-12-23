@@ -2847,6 +2847,58 @@ class TestHeadlessUpdateBootAndPolicies(unittest.TestCase):
                 rc_sys = hupd.main(["apply", "--system-bundle", str(sys_tar), "--system-only"], ctx=h_sys.ctx)
             self.assertEqual(rc_sys, 0)
 
+    def test_xun_bq27421_battery_and_bq25890_charger_fixture(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            h = FakeDeviceHarness(
+                base / "xun",
+                device="xun",
+                battery_capacity=None,
+                battery_voltage_uv=None,
+                battery_present=None,
+            )
+            ps = h.sysfs / "class" / "power_supply"
+            bat = ps / "bq27421-0"
+            chg = ps / "bq25890-charger-0"
+            bat.mkdir(parents=True)
+            chg.mkdir(parents=True)
+            (bat / "type").write_text("Battery\n", encoding="utf-8")
+            (bat / "capacity").write_text("62\n", encoding="utf-8")
+            (bat / "voltage_now").write_text("3950000\n", encoding="utf-8")
+            (bat / "status").write_text("Charging\n", encoding="utf-8")
+            (chg / "type").write_text("USB\n", encoding="utf-8")
+            (chg / "status").write_text("Charging\n", encoding="utf-8")
+            (chg / "voltage_now").write_text("3944000\n", encoding="utf-8")
+            (chg / "online").write_text("1\n", encoding="utf-8")
+
+            self.assertEqual(hupd._find_battery_sysfs_dirs(h.ctx), [bat])
+            self.assertEqual(hupd._find_battery_sysfs(h.ctx), bat)
+            gate = hupd.check_battery_gate(h.ctx)
+            self.assertTrue(gate["ok"], gate)
+            self.assertTrue(gate["detected"])
+            self.assertEqual(gate["path"], str(bat))
+            self.assertEqual(gate["capacity_percent"], 62)
+            self.assertEqual(gate["voltage_uv"], 3_950_000)
+            self.assertEqual(gate["status"], "Charging")
+
+            # Charger-only (bq25890) must never be treated as a battery supply.
+            h_chg = FakeDeviceHarness(
+                base / "xun_charger_only",
+                device="xun",
+                battery_capacity=None,
+                battery_voltage_uv=None,
+                battery_present=None,
+            )
+            chg_only = h_chg.sysfs / "class" / "power_supply" / "bq25890-charger-0"
+            chg_only.mkdir(parents=True)
+            (chg_only / "type").write_text("USB\n", encoding="utf-8")
+            (chg_only / "status").write_text("Charging\n", encoding="utf-8")
+            (chg_only / "voltage_now").write_text("3944000\n", encoding="utf-8")
+            (chg_only / "online").write_text("1\n", encoding="utf-8")
+            self.assertEqual(hupd._find_battery_sysfs_dirs(h_chg.ctx), [])
+            self.assertIsNone(hupd._find_battery_sysfs(h_chg.ctx))
+            self.assertFalse(hupd.check_battery_gate(h_chg.ctx)["detected"])
+
     def test_enodata_typeerror_resilience_in_read_text_and_battery_gate(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             base = pathlib.Path(td)

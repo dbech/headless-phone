@@ -395,6 +395,39 @@ class TestTelemetryAndClassification(unittest.TestCase):
             self.assertTrue(assess.critical_voltage_condition)
             self.assertFalse(assess.recovery_condition)
 
+    def test_xun_bq27421_battery_and_bq25890_charger_fixture(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            sysfs = _write_sysfs(
+                pathlib.Path(td),
+                battery_name="bq27421-0",
+                battery={
+                    "type": "Battery",
+                    "capacity": "62",
+                    "status": "Charging",
+                    "voltage_now": "3950000",
+                    "current_now": "-120000",
+                    "temp": "300",
+                },
+                extra_ps={
+                    "bq25890-charger-0": {
+                        "type": "USB",
+                        "status": "Charging",
+                        "voltage_now": "3944000",
+                        "online": "1",
+                    },
+                },
+            )
+            tel = hbg.read_power_telemetry(sysfs)
+            self.assertTrue(tel.battery_present)
+            self.assertEqual(tel.battery_supply, "bq27421-0")
+            self.assertEqual(tel.capacity, 62)
+            self.assertEqual(tel.voltage_uv, 3950000)
+            self.assertEqual(tel.current_ua, -120000)
+            self.assertEqual(tel.status, "Charging")
+            self.assertTrue(tel.usb_online)
+            self.assertEqual(tel.usb_supply, "bq25890-charger-0")
+            self.assertEqual(tel.errors, [])
+
     def test_sign_conventions_and_stability_matrix(self) -> None:
         cfg = hbg.GuardConfig()
 

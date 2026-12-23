@@ -14,7 +14,11 @@ Patches under [`patches/`](patches/) keep upstreamable hardware enablement clean
 1. [`0001-arm64-dts-qcom-add-xiaomi-xun-headless-dts.patch`](patches/0001-arm64-dts-qcom-add-xiaomi-xun-headless-dts.patch) — *(upstreamable)* Adds `arch/arm64/boot/dts/qcom/sm6225-xiaomi-xun.dts` enabling eMMC 5.1 (`sdhc_1` / `4744000.mmc`), microSD (`sdhc_2` / `4784000.mmc`, GPIO 88 active-low CD), fixed-peripheral High-Speed USB-C gadget (`usb_dwc3` for Stage 1/2 console), `i2c1` bus (KTZ8866 IPS backlight `@0x11` + `TLMM GPIO 102`, plus Phase 4 read-only charger/Type-C probing), 11" 1200×1920 `simple-framebuffer` (`0x5c000000`), WCN3990 Wi-Fi / WCN3950 Bluetooth (`qcom,wcn3950-bt`), Adreno 610 headless render GPU, Venus 6.0 hardware video codec, ADSP/CDSP/MPSS remoteprocs, physical buttons + Hall switch, `ramoops@5d000000` pstore, and `qcom,pshold`.
 2. [`0002-arm64-dts-qcom-sm6225-use-khaje-cluster-idle-states.patch`](patches/0002-arm64-dts-qcom-sm6225-use-khaje-cluster-idle-states.patch) — *(upstreamable)* Uses the cluster idle state of the stock SM6225 device tree instead of the SM6115 ones.
 3. [`0003-Bluetooth-hci_qca-keep-in-band-sleep-off-on-WCN3950.patch`](patches/0003-Bluetooth-hci_qca-keep-in-band-sleep-off-on-WCN3950.patch) — *(workaround, not upstreamable as is)* Without it the Bluetooth controller stops answering once its firmware is loaded. With it, suspend fails while Bluetooth is on (`qca_suspend()` waits for in-band sleep), which headless-phone does not use.
-4. [`0004-arm64-dts-qcom-sm6225-xun-xiaomi-abl-compat.patch`](patches/0004-arm64-dts-qcom-sm6225-xun-xiaomi-abl-compat.patch) — *(downstream Xiaomi ABL only)* Adds a `/memory` placeholder that the boot shim fills in, plus the IDs and nodes ABL looks for in a `vendor_boot` DTB.
+4. [`0004-ASoC-codecs-add-Foursemi-FS1815-speaker-amplifier.patch`](patches/0004-ASoC-codecs-add-Foursemi-FS1815-speaker-amplifier.patch) — Driver for the four FS1815 speaker amplifiers, from the GPL-2.0-only driver of [redmi_pad_se_xun_linux](https://github.com/xushengfeng/redmi_pad_se_xun_linux).
+5. [`0005-ASoC-wcd937x-bound-the-DT-channel-mapping-to-the-cha.patch`](patches/0005-ASoC-wcd937x-bound-the-DT-channel-mapping-to-the-cha.patch) — *(backport)* Mainline fix: keeps the WCD9370 driver inside its channel mapping array.
+6. [`0006-power-supply-bq25890-accept-the-BQ2589X-of-Xiaomi-ta.patch`](patches/0006-power-supply-bq25890-accept-the-BQ2589X-of-Xiaomi-ta.patch) — *(upstreamable)* The charger has the registers of the BQ25890 but reports part number 4. Only that number is added.
+7. [`0007-arm64-dts-qcom-sm6225-xun-add-sound-battery-gauge-an.patch`](patches/0007-arm64-dts-qcom-sm6225-xun-add-sound-battery-gauge-an.patch) — *(upstreamable)* Device tree nodes for the amplifiers, the WCD9370 codec, AudioReach, the battery gauge and the charger.
+8. [`0008-arm64-dts-qcom-sm6225-xun-xiaomi-abl-compat.patch`](patches/0008-arm64-dts-qcom-sm6225-xun-xiaomi-abl-compat.patch) — *(downstream Xiaomi ABL only)* Adds a `/memory` placeholder that the boot shim fills in, plus the IDs and nodes ABL looks for in a `vendor_boot` DTB.
 
 ## Boot Shim and RAM Size
 
@@ -69,10 +73,10 @@ Tested by sto0ka on the 8 GB model with `fastboot boot`, at `7a414fb` (screen: `
 | Docker | Works | `docker run hello-world` |
 | Screen | Works | Off by default; `display-ctl on`, `off`, `brightness` and `default on` across a reboot. Read from the backlight chip's registers, not checked by eye |
 | Video codec | Does not work | See [Video Codec](#video-codec) |
-| Battery level | Pending on Debian | [sto0ka read the charge percentage on Arch](https://github.com/dbech/headless-phone/pull/31#issuecomment-7989878311) using the `bq27421` binding |
-| Speakers and microphone | Pending on Debian | [Playback and recording worked on Arch](https://github.com/dbech/headless-phone/pull/31#issuecomment-7991440857) with runtime suspend disabled on the WCD9370 capture device |
+| Battery level and charger | Works | `power-metrics` and the `os-upgrade` battery check read percentage and voltage (60 %, 3.98 V); charging from a PC at 500 mA. Not tested with a wall charger |
+| Speakers and microphone | Works | `audio-ctl tone`, `play` and a five-second `record` that picked up a tone near each end. Headphones not tested |
 | Vibration motor | Absent on the tested 8 GB tablet | [sto0ka found no vibrator in either stock xun overlay or the Android vendor configuration](https://github.com/dbech/headless-phone/pull/31#issuecomment-7991440857). A 1.5 s pulse on PM6125 GPIO 8 produced no vibration. [Notebookcheck](https://www.notebookcheck.net/Xiaomi-Redmi-Pad-SE-Tablet-review-Downgrade-instead-of-improvement.792534.0.html) also reports no motor on the 11-inch model. |
-| microSD, buttons, Hall switch, charging | Not tested | |
+| microSD, buttons, Hall switch | Not tested | |
 | Flashing the full image set, install on `userdata`, start from power-off, OTA, WebUSB | Not tested | |
 | 4 and 6 GB models | Not tested | |
 

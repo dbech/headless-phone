@@ -1062,6 +1062,348 @@ class TestHeadlessAudio(unittest.TestCase):
             self.assertIsNone(st["capture_device"])
             self.assertFalse(st["capture_supported"])
 
+    def test_qcom_xun_detection_pcm_devices_and_controls(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cards = pathlib.Path(td) / "cards"
+            cards.write_text(
+                " 0 [SM6225Xun      ]: sm4250 - SM6225-Xun\n"
+                "                      SM6225-Xun\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(aud_mod.detect_audio_card(cards), (0, "qcom-xun"))
+            self.assertEqual(aud_mod.detect_audio_card(cards, requested_card=0), (0, "qcom-xun"))
+            self.assertEqual(aud_mod.backend_pcm_devices(0, "qcom-xun"), ("hw:0,0", "hw:0,1"))
+            self.assertEqual(aud_mod.backend_pcm_devices(2, "qcom-xun"), ("hw:2,0", "hw:2,1"))
+
+        pb_strict, pb_opt = aud_mod.build_qcom_xun_playback_enable_controls()
+        self.assertEqual(
+            pb_strict,
+            [
+                ("RX_RX0 Digital Volume", "84"),
+                ("RX_RX2 Digital Volume", "84"),
+                ("RX_CODEC_DMA_RX_0 Audio Mixer MultiMedia1", "1"),
+            ],
+        )
+        self.assertEqual(
+            pb_opt,
+            [
+                ("RX_MACRO RX0 MUX", "AIF1_PB"),
+                ("RX_MACRO RX1 MUX", "AIF1_PB"),
+                ("RX INT0_1 MIX1 INP0", "RX0"),
+                ("RX INT2_1 MIX1 INP0", "RX1"),
+                ("RX INT0 DEM MUX", "CLSH_DSM_OUT"),
+                ("RX_EAR Mode Switch", "1"),
+                ("RDAC3_MUX", "RX1"),
+                ("HPHL Switch", "1"),
+                ("LO Switch", "1"),
+                ("EAR_RDAC Switch", "1"),
+                ("AUX_RDAC Switch", "1"),
+            ],
+        )
+        pb_quiet, _ = aud_mod.build_qcom_xun_playback_enable_controls(30)
+        self.assertEqual(dict(pb_quiet)["RX_RX0 Digital Volume"], "30")
+        self.assertEqual(dict(pb_quiet)["RX_RX2 Digital Volume"], "30")
+        with self.assertRaises(ValueError):
+            aud_mod.build_qcom_xun_playback_enable_controls(125)
+
+        cap_strict, cap_opt = aud_mod.build_qcom_xun_capture_enable_controls()
+        self.assertEqual(cap_strict, [("MultiMedia2 Mixer TX_CODEC_DMA_TX_3", "1")])
+        self.assertEqual(
+            cap_opt,
+            [
+                ("TX DEC0 MUX", "SWR_MIC"),
+                ("TX SMIC MUX0", "SWR_MIC0"),
+                ("TX_AIF1_CAP Mixer DEC0", "1"),
+                ("TX_DEC0 Volume", "100"),
+                ("ADC1_MIXER Switch", "1"),
+                ("ADC1 Switch", "1"),
+            ],
+        )
+
+    def test_qcom_xun_power_control_restored_when_interrupted_while_set(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ctl = pathlib.Path(td) / "control"
+            ctl.write_text("auto\n", encoding="utf-8")
+            real_write = pathlib.Path.write_text
+
+            def write_then_interrupt(path, *args, **kwargs):
+                real_write(path, *args, **kwargs)
+                raise KeyboardInterrupt
+
+            saved: list = []
+            with mock.patch.object(pathlib.Path, "write_text", write_then_interrupt):
+                with self.assertRaises(KeyboardInterrupt):
+                    aud_mod._enable_xun_sdw_power_control(saved, str(ctl))
+            self.assertEqual(ctl.read_text(encoding="utf-8"), "on")
+            aud_mod._restore_xun_sdw_power_control(saved)
+            self.assertEqual(ctl.read_text(encoding="utf-8"), "auto")
+
+    def test_qcom_xun_playback_capture_power_control_save_restore(self) -> None:
+        import contextlib
+        import io
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            wav = root / "tone.wav"
+            rec_out = root / "rec.wav"
+            aud_mod.generate_sine_wav(wav, freq_hz=880.0, duration_s=0.1, amplitude=0.25)
+
+            pwr_dir = root / "sdw:1:0217:010a:00:3" / "power"
+            pwr_dir.mkdir(parents=True)
+            power_file = pwr_dir / "control"
+            power_file.write_text("auto", encoding="utf-8")
+            glob_pat = str(root / "sdw:*:0217:010a:00:3" / "power" / "control")
+
+            pb_strict, pb_opt = aud_mod.build_qcom_xun_playback_enable_controls()
+            cap_strict, cap_opt = aud_mod.build_qcom_xun_capture_enable_controls()
+            cset_state: dict[str, str] = {
+                name: "off" for name, _ in pb_opt + pb_strict + cap_opt + cap_strict
+            }
+            cset_state["RX_RX0 Digital Volume"] = "60"
+            cset_state["RX_RX2 Digital Volume"] = "65"
+            cset_state["TX DEC0 MUX"] = "0"
+            cset_state["TX SMIC MUX0"] = "0"
+            cset_state["TX_DEC0 Volume"] = "50"
+            cset_state["RX_CODEC_DMA_RX_0 Audio Mixer MultiMedia1"] = "off"
+            cset_state["MultiMedia2 Mixer TX_CODEC_DMA_TX_3"] = "off"
+            initial = dict(cset_state)
+
+            calls: list[list[str]] = []
+            during_aplay: list[tuple[dict[str, str], str]] = []
+            during_record: list[tuple[dict[str, str], str]] = []
+            popen_calls: list[list[str]] = []
+            popen_power: list[str] = []
+
+            def fake_run(cmd, **_kwargs):
+                calls.append(list(cmd))
+                if cmd[0] == "amixer":
+                    op = cmd[3]
+                    if op == "cget":
+                        cname = cmd[4].removeprefix("name=")
+                        if cname in cset_state:
+                            return mock.Mock(
+                                returncode=0,
+                                stdout=f"numid=1,iface=MIXER,name='{cname}'\n  : values={cset_state[cname]}\n",
+                                stderr="",
+                            )
+                        return mock.Mock(returncode=1, stdout="", stderr="not found")
+                    if op == "cset":
+                        cname = cmd[4].removeprefix("name=")
+                        if cname in cset_state:
+                            cset_state[cname] = cmd[5]
+                            return mock.Mock(returncode=0, stdout="", stderr="")
+                        return mock.Mock(returncode=1, stdout="", stderr="not found")
+                    return mock.Mock(returncode=1, stdout="", stderr="not found")
+                if cmd[0] == "aplay":
+                    during_aplay.append((dict(cset_state), power_file.read_text(encoding="utf-8").strip()))
+                    return mock.Mock(returncode=0, stdout="", stderr="")
+                if cmd[0] == "arecord":
+                    during_record.append((dict(cset_state), power_file.read_text(encoding="utf-8").strip()))
+                    aud_mod.generate_sine_wav(
+                        pathlib.Path(cmd[-1]), freq_hz=880.0, duration_s=0.05, amplitude=0.4
+                    )
+                    return mock.Mock(returncode=0, stdout="", stderr="")
+                return mock.Mock(returncode=0, stdout="", stderr="")
+
+            def fake_popen(cmd, *_args, **_kwargs):
+                popen_calls.append(list(cmd))
+                popen_power.append(power_file.read_text(encoding="utf-8").strip())
+                aud_mod.generate_sine_wav(
+                    pathlib.Path(cmd[-1]), freq_hz=880.0, duration_s=0.05, amplitude=0.4
+                )
+                proc = mock.Mock()
+                proc.wait.return_value = 0
+                proc.poll.return_value = 0
+                return proc
+
+            with (
+                mock.patch.object(aud_mod, "XUN_SDW_POWER_CONTROL_GLOB", glob_pat),
+                mock.patch.object(aud_mod.shutil, "which", side_effect=lambda name: name),
+                mock.patch.object(aud_mod.subprocess, "run", side_effect=fake_run),
+                mock.patch.object(aud_mod.subprocess, "Popen", side_effect=fake_popen),
+                mock.patch.object(aud_mod.time, "sleep", lambda _sec: None),
+            ):
+                aud_mod.play_audio_file(wav, card=0, backend="qcom-xun")
+                aplay_cmds = [c for c in calls if c[0] == "aplay"]
+                self.assertEqual(aplay_cmds, [["aplay", "-D", "hw:0,0", str(wav)]])
+                self.assertEqual(cset_state, initial)
+                self.assertEqual(during_aplay[-1][0]["RX_RX0 Digital Volume"], "84")
+                self.assertEqual(during_aplay[-1][0]["RX_RX2 Digital Volume"], "84")
+                self.assertEqual(during_aplay[-1][1], "auto")
+                self.assertEqual(power_file.read_text(encoding="utf-8").strip(), "auto")
+
+                calls.clear()
+                aud_mod.play_audio_file(wav, card=0, backend="qcom-xun", digital_volume=30)
+                self.assertEqual(during_aplay[-1][0]["RX_RX0 Digital Volume"], "30")
+                self.assertEqual(during_aplay[-1][0]["RX_RX2 Digital Volume"], "30")
+                self.assertEqual(cset_state, initial)
+
+                calls.clear()
+                aud_mod.record_audio_file(rec_out, card=0, backend="qcom-xun", duration_s=1)
+                arecord_cmds = [c for c in calls if c[0] == "arecord"]
+                self.assertEqual(len(arecord_cmds), 1)
+                self.assertEqual(
+                    arecord_cmds[0],
+                    [
+                        "arecord",
+                        "-D",
+                        "hw:0,1",
+                        "-f",
+                        "S16_LE",
+                        "-r",
+                        "48000",
+                        "-c",
+                        "2",
+                        "-d",
+                        "1",
+                        str(rec_out),
+                    ],
+                )
+                self.assertEqual(during_record[-1][1], "on")
+                during_cap = during_record[-1][0]
+                self.assertEqual(during_cap["TX DEC0 MUX"], "SWR_MIC")
+                self.assertEqual(during_cap["TX SMIC MUX0"], "SWR_MIC0")
+                self.assertEqual(during_cap["TX_AIF1_CAP Mixer DEC0"], "1")
+                self.assertEqual(during_cap["TX_DEC0 Volume"], "100")
+                self.assertEqual(during_cap["ADC1_MIXER Switch"], "1")
+                self.assertEqual(during_cap["ADC1 Switch"], "1")
+                self.assertEqual(during_cap["MultiMedia2 Mixer TX_CODEC_DMA_TX_3"], "1")
+                self.assertEqual(power_file.read_text(encoding="utf-8").strip(), "auto")
+                self.assertEqual(cset_state, initial)
+
+                calls.clear()
+                res = aud_mod.run_loopback_test(0, backend="qcom-xun")
+                self.assertEqual(len(popen_calls), 1)
+                self.assertEqual(popen_calls[0][0], "arecord")
+                self.assertIn("hw:0,1", popen_calls[0])
+                self.assertEqual(popen_power[-1], "on")
+                aplay_loop = [c for c in calls if c[0] == "aplay"]
+                self.assertEqual(len(aplay_loop), 1)
+                self.assertIn("hw:0,0", aplay_loop[0])
+                self.assertEqual(power_file.read_text(encoding="utf-8").strip(), "auto")
+                self.assertEqual(cset_state, initial)
+                self.assertGreater(float(res["snr_ratio"]), 3.0)
+
+                def failing_arecord(cmd, **kwargs):
+                    if cmd[0] == "arecord":
+                        during_record.append(
+                            (dict(cset_state), power_file.read_text(encoding="utf-8").strip())
+                        )
+                        return mock.Mock(returncode=1, stdout="", stderr="arecord failed")
+                    return fake_run(cmd, **kwargs)
+
+                with mock.patch.object(aud_mod.subprocess, "run", side_effect=failing_arecord):
+                    with self.assertRaises(RuntimeError):
+                        aud_mod.record_audio_file(rec_out, card=0, backend="qcom-xun", duration_s=1)
+                self.assertEqual(during_record[-1][1], "on")
+                self.assertEqual(power_file.read_text(encoding="utf-8").strip(), "auto")
+                self.assertEqual(cset_state, initial)
+
+                def interrupting_arecord(cmd, **kwargs):
+                    if cmd[0] == "arecord":
+                        during_record.append(
+                            (dict(cset_state), power_file.read_text(encoding="utf-8").strip())
+                        )
+                        raise KeyboardInterrupt()
+                    return fake_run(cmd, **kwargs)
+
+                with mock.patch.object(aud_mod.subprocess, "run", side_effect=interrupting_arecord):
+                    with self.assertRaises(KeyboardInterrupt):
+                        aud_mod.record_audio_file(rec_out, card=0, backend="qcom-xun", duration_s=1)
+                self.assertEqual(during_record[-1][1], "on")
+                self.assertEqual(power_file.read_text(encoding="utf-8").strip(), "auto")
+                self.assertEqual(cset_state, initial)
+
+                err = io.StringIO()
+                with (
+                    mock.patch.object(aud_mod, "XUN_SDW_POWER_CONTROL_GLOB", str(root / "missing" / "power" / "control")),
+                    contextlib.redirect_stderr(err),
+                ):
+                    aud_mod.record_audio_file(rec_out, card=0, backend="qcom-xun", duration_s=1)
+                self.assertIn("WARNING", err.getvalue())
+                self.assertIn("SoundWire", err.getvalue())
+                self.assertEqual(cset_state, initial)
+
+                err = io.StringIO()
+                with (
+                    mock.patch.object(
+                        aud_mod.pathlib.Path, "write_text", side_effect=OSError("read-only")
+                    ),
+                    contextlib.redirect_stderr(err),
+                ):
+                    aud_mod.record_audio_file(rec_out, card=0, backend="qcom-xun", duration_s=1)
+                self.assertIn("WARNING", err.getvalue())
+                self.assertIn("cannot write 'on'", err.getvalue())
+                self.assertEqual(cset_state, initial)
+                self.assertEqual(power_file.read_text(encoding="utf-8").strip(), "auto")
+
+    def test_qcom_xun_rejects_unsupported_flags(self) -> None:
+        import contextlib
+        import io
+        import json
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            wav = root / "test.wav"
+            rec_out = root / "rec.wav"
+            aud_mod.generate_sine_wav(wav, freq_hz=880.0, duration_s=0.1, amplitude=0.3)
+
+            with self.assertRaisesRegex(ValueError, "qcom-xun"):
+                aud_mod.play_audio_file(wav, card=0, backend="qcom-xun", output="top")
+            with self.assertRaisesRegex(ValueError, "qcom-xun"):
+                aud_mod.play_audio_file(wav, card=0, backend="qcom-xun", amp_gain=12)
+            with self.assertRaisesRegex(ValueError, "qcom-xun"):
+                aud_mod.play_audio_file(wav, card=0, backend="qcom-xun", digital_volume=125)
+            with self.assertRaisesRegex(ValueError, "qcom-xun"):
+                aud_mod.record_audio_file(rec_out, card=0, backend="qcom-xun", mics=(0, -1, -1, -1))
+            with self.assertRaisesRegex(ValueError, "qcom-xun"):
+                aud_mod.record_audio_file(rec_out, card=0, backend="qcom-xun", soft_gain_db=6)
+            with self.assertRaisesRegex(ValueError, "qcom-xun"):
+                aud_mod.run_loopback_test(0, backend="qcom-xun", amp_gain=12)
+
+            for cli_argv in (
+                ["play", str(wav), "--output", "bottom"],
+                ["play", str(wav), "--gain", "18"],
+                ["play", str(wav), "--volume", "125"],
+                ["tone", "--output", "top"],
+                ["tone", "--gain", "10"],
+                ["tone", "--volume", "200"],
+                ["record", "-o", str(rec_out), "--mics", "0,1"],
+                ["record", "-o", str(rec_out), "--gain-db", "6"],
+                ["loopback-test", "--gain", "16"],
+            ):
+                err = io.StringIO()
+                with (
+                    mock.patch.object(aud_mod, "detect_audio_card", return_value=(0, "qcom-xun")),
+                    contextlib.redirect_stderr(err),
+                ):
+                    rc = aud_mod.main(cli_argv)
+                self.assertEqual(rc, 1, msg=f"expected rc=1 for {cli_argv}")
+                self.assertIn("qcom-xun", err.getvalue())
+
+            buf = io.StringIO()
+            fake_pcm = (
+                "00-00: MultiMedia1 (*) : : playback 1\n"
+                "00-01: MultiMedia2 (*) : : capture 1\n"
+            )
+            with (
+                mock.patch.object(aud_mod, "detect_audio_card", return_value=(0, "qcom-xun")),
+                mock.patch.object(aud_mod.pathlib.Path, "read_text", return_value=fake_pcm),
+                contextlib.redirect_stdout(buf),
+            ):
+                rc = aud_mod.main(["status", "--json"])
+            self.assertEqual(rc, 0)
+            st = json.loads(buf.getvalue())
+            self.assertEqual(st["card"], 0)
+            self.assertEqual(st["backend"], "qcom-xun")
+            self.assertEqual(st["playback_device"], "hw:0,0")
+            self.assertEqual(st["capture_device"], "hw:0,1")
+            self.assertTrue(st["capture_supported"])
+            self.assertEqual(st["speaker_amp"], "fs1815")
+            self.assertEqual(st["pcm_streams"], 2)
+
 
 class TestHeadlessHaptics(unittest.TestCase):
     def test_gain_and_pattern_parsing(self) -> None:

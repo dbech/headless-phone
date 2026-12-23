@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: headless-phone <headless-phone@local>
 Date: Wed, 23 Dec 2026 15:00:00 +0100
-Subject: [PATCH 2/4] arm64: dts: qcom: sm6225: use the Khaje cluster idle
+Subject: [PATCH 2/8] arm64: dts: qcom: sm6225: use the Khaje cluster idle
  states
 
 sm6225.dtsi carries the PSCI parameters of sm6115 (Bengal). The stock device

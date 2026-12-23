@@ -19,7 +19,11 @@ Follow the phases in order. Keep `xun` experimental until all applicable checks 
   1. `0001-arm64-dts-qcom-add-xiaomi-xun-headless-dts.patch` *(upstreamable)* — Adds `arch/arm64/boot/dts/qcom/sm6225-xiaomi-xun.dts` + Makefile entry: eMMC 5.1 (`sdhc_1` / `4744000.mmc`), microSD (`sdhc_2` / `4784000.mmc`, GPIO 88 active-low CD + `sdhci-caps-mask`), fixed-peripheral High-Speed USB-C gadget (`usb_dwc3` for Stage 1/2 `ttyGS0` console), `i2c1` bus with the KTZ8866 backlight (`0x11`, enable GPIO 102), also used for Phase 4 read-only probing of WUSB3801 (`0x60`) and the charger IC (`0x6a`), WCN3990 SNOC Wi-Fi + WCN3950 UART3 Bluetooth (`qcom,wcn3950-bt`), Adreno 610 headless render GPU, Venus 6.0 hardware video codec, ADSP/CDSP/MPSS remoteprocs, physical keys + Hall lid switch, `ramoops@5d000000` pstore, `qcom,pshold` shutdown, and the bootloader's framebuffer as a `simple-framebuffer` (`&mdss`/`&dispcc` left disabled).
   2. `0002-arm64-dts-qcom-sm6225-use-khaje-cluster-idle-states.patch` *(upstreamable)* — Cluster idle state from the stock SM6225 device tree.
   3. `0003-Bluetooth-hci_qca-keep-in-band-sleep-off-on-WCN3950.patch` *(workaround, not upstreamable as is)* — Keeps the Bluetooth controller answering after its firmware is loaded.
-  4. `0004-arm64-dts-qcom-sm6225-xun-xiaomi-abl-compat.patch` *(downstream Xiaomi ABL only)* — Adds a `/memory` placeholder that the boot shim fills with ABL's RAM map (4/6/8 GB), and the IDs and nodes ABL looks for in a `vendor_boot` DTB.
+  4. `0004-ASoC-codecs-add-Foursemi-FS1815-speaker-amplifier.patch` — Driver for the four FS1815 speaker amplifiers.
+  5. `0005-ASoC-wcd937x-bound-the-DT-channel-mapping-to-the-cha.patch` *(backport)* — Mainline fix for the WCD9370 driver.
+  6. `0006-power-supply-bq25890-accept-the-BQ2589X-of-Xiaomi-ta.patch` *(upstreamable)* — Accepts part number 4 of the charger.
+  7. `0007-arm64-dts-qcom-sm6225-xun-add-sound-battery-gauge-an.patch` *(upstreamable)* — Speakers, codec, battery gauge and charger.
+  8. `0008-arm64-dts-qcom-sm6225-xun-xiaomi-abl-compat.patch` *(downstream Xiaomi ABL only)* — Adds a `/memory` placeholder that the boot shim fills with ABL's RAM map (4/6/8 GB), and the IDs and nodes ABL looks for in a `vendor_boot` DTB.
 - **Boot shim:** [`devices/xun/shim/`](shim/start.S) — the "kernel" in `boot.img`; starts our kernel with our own DTB and ramdisk. See [README](README.md#boot-shim-and-ram-size).
 - **Zero-blob runtime firmware staging ([`rootfs/overlay/usr/local/sbin/mount-vendor`](../../rootfs/overlay/usr/local/sbin/mount-vendor)):**
   - Mounts stock `super` (`vendor_<slot>`, EROFS) block-level read-only (`ro=1`, `ro,nosuid,nodev,noexec`), plus active-slot `modem_<slot>` and `bluetooth_<slot>` read-only VFAT.
@@ -356,31 +360,14 @@ sudo bash examples/frigate/setup.sh --no-camera --dry-run
 ### Known Follow-Up Hardware Items to Verify Live on `xun`
 1. **WCN3950 Bluetooth NVM variant:** In-band sleep is already off (patch `0003`), because the controller stopped answering with it. If `hci0` still fails, check `dmesg | grep -i qca` for the exact NVM filename requested (`cmnv13.bin` vs `cmnv13s.bin`/`cmnv13t.bin`) against what is inside `bluetooth_<slot>/image/`.
 2. **Charger IC (`4a84000.i2c@0x6a`), Fuel Gauge (`4a88000.i2c@0x55`) & USB-C Dual-Role Host/OTG (`4a84000.i2c@0x60`):**
-   - Both `charger@6a` and `typec@60` (`wusb3801`) are intentionally **deferred** from initial bring-up: `bq25890_probe()` modifies hardware state (enables charging, disables watchdog, configures ADC) even with read-back properties, and upstream `wusb3801.c` does not yet drive DWC3's `usb-role-switch` (`usb-role` only binds/unbinds the gadget).
-   - Once Stage 2 boots, **do NOT run a default `i2cdetect` bus scan** (default SMBus Quick Write can trigger unintended writes on PMIC/charger/gauge chips) and **do NOT assume DTS label `i2c1` maps to `/dev/i2c-1`**. First locate the exact Linux adapter number for `i2c1` (`4a84000.i2c`) via sysfs, then perform only targeted, datasheet-confirmed single-register reads (`i2cget` byte reads on BQ25890 registers `0x00..0x14` and WUSB3801 ID register `0x01`):
-     ```bash
-     # 1. Inspect I2C adapters and find the bus number N pointing to .../4a84000.i2c (DTS label i2c1):
-     for d in /sys/bus/i2c/devices/i2c-*; do
-       echo "$(basename "$d") -> $(readlink -f "$d/device") ($(cat "$d/name"))"
-     done
-     # Set I2C1_BUS to the confirmed numeric N from the .../4a84000.i2c line above:
-     I2C1_BUS="<N>"
-
-     # 2. Targeted, read-only single-register byte reads (after confirming I2C1_BUS):
-     sudo i2cget -y "${I2C1_BUS}" 0x6a 0x14 b   # BQ25890 REG14: PN[5:3] part ID + DEV_REV[1:0]
-     sudo i2cget -y "${I2C1_BUS}" 0x6a 0x00 b   # BQ25890 REG00: bootloader IINLIM
-     sudo i2cget -y "${I2C1_BUS}" 0x6a 0x04 b   # BQ25890 REG04: bootloader ICHG
-     sudo i2cget -y "${I2C1_BUS}" 0x6a 0x06 b   # BQ25890 REG06: bootloader VREG
-     sudo i2cget -y "${I2C1_BUS}" 0x60 0x01 b   # WUSB3801 REG01: Device ID
-     ```
-   - Only after verifying the exact charger silicon part ID and safe battery/charging limits on hardware: add a cleanly scoped charger driver patch (avoiding global unchecked part-ID acceptance) + validated DT binding properties (`ti,charge-current`, `ti,battery-regulation-voltage`, etc.), and wire + verify driver-supported USB-C role switching (`wusb3801` + `dwc3`) before enabling USB-C host/Ethernet mode.
-   - The stock tree identifies the gauge at `4a88000.i2c@0x55` as SH366101. [sto0ka read battery percentage on Arch](https://github.com/dbech/headless-phone/pull/31#issuecomment-7989878311) using the `bq27421` binding. Record the binding and live readings when testing Debian. The binding alone does not identify the chip.
+   - The charger and the gauge are enabled (patches `0006` and `0007`). The charger is a BQ2589X that reports part number 4 in `REG14`. The gauge is an SH366101 with the registers of the BQ27421. The device tree gives the gauge no `monitored-battery`, because the driver would then reprogram it.
+   - `typec@60` (`wusb3801`) stays **deferred**: upstream `wusb3801.c` does not yet drive DWC3's `usb-role-switch` (`usb-role` only binds and unbinds the gadget). Add and verify that before enabling USB-C host or Ethernet mode.
+   - **Do NOT run a default `i2cdetect` bus scan**: its writes can change settings of the charger and gauge. The DTS label `i2c1` does not have to be `/dev/i2c-1`; look for `4a84000.i2c` in sysfs.
 3. **microSD Card-Detect Polarity (`sdhc_2`, GPIO 88):** Configured with `cd-gpios = <&tlmm 88 GPIO_ACTIVE_LOW>` and `sdhci-caps-mask = <0x00000002 0x00000000>` matching the working community `xun` DTS. Verify boot with no card inserted, live insertion, and live removal; adjust polarity if your board revision differs.
 4. **PM6125 Power-Off (`qcom-pon`):** Test `sudo poweroff`. If `poweroff` reboots the tablet instead of powering off (PMIC `PS_HOLD` default reset behavior), check whether `qcom-pon` needs `PON_PS_HOLD_RST_CTL` configured for `SHUTDOWN` before `PS_HOLD` release.
-5. **Audio** — The pinned `sm6225.dtsi` uses APR (`q6afe`, `q6asm`, `q6adm`). Check the four FS1815 amplifiers (`0x34` and `0x35` on both `i2c1` and `i2c2`) and the WCD9370 SoundWire codec.
-   - Compare `audio-ctl status --json` with `/proc/asound/pcm`. The `sm6225` match in `audio-ctl` assumes playback device 0 and capture device 2. Verify both routes on Debian.
-   - [On Arch](https://github.com/dbech/headless-phone/pull/31#issuecomment-7991440857), the capture device suspended after about one second and the remaining samples were all zero. The one-second `audio-ctl loopback-test` can miss this.
-   - If it recurs on Debian, check runtime power management on the TX device (`qcom,tx-port-mapping`). Both RX and TX share the `0217:010a` ID.
+5. **Audio** — Patch `0007` replaces the APR services of the pinned `sm6225.dtsi` with AudioReach. The four FS1815 amplifiers sit at `0x34` and `0x35` on both `i2c1` and `i2c2`. The card is `SM6225-Xun`, with playback on device 0 and the microphone on device 1 (left channel).
+   - The WCD9370 capture device would suspend after about one second and record zeros from then on. `audio-ctl` keeps it awake while it records and restores the setting afterwards. Other programs need `power/control` set to `on` for `/sys/bus/soundwire/devices/sdw:*:0217:010a:00:3`.
+   - The sound card needs its topology file, which `rootfs/build.sh` builds from [`sound/SM6225-Xun.m4`](sound/SM6225-Xun.m4). `os-upgrade` does not install it, so images from before this change need the full rootfs.
 
 ### Same-slot update, rollback and WebUSB install
 
