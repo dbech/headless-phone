@@ -599,6 +599,15 @@ if [[ "${SHELL_MODE}" == "1" ]]; then
   FINAL_CMDLINE="${FINAL_CMDLINE} headless.shell=1"
 fi
 
+# Devices whose bootloader does not hand our DTB and ramdisk to the kernel wrap
+# them, together with the kernel, into the boot.img payload.
+BOOT_KERNEL="${KERNEL_DIR}/${KERNEL_IMAGE}"
+if [[ -n "${BOOT_SHIM:-}" ]]; then
+  BOOT_KERNEL="${STAGE_DIR}/shim-payload"
+  "${REPO_ROOT}/${BOOT_SHIM}/build.sh" "${DTB_CAT}" "${KERNEL_DIR}/${KERNEL_IMAGE}" \
+    "${STAGE_DIR}/generic_ramdisk.cpio.${RD_EXT}" "${FINAL_CMDLINE}" "${BOOT_KERNEL}"
+fi
+
 BOOTCONFIG_FILE="${STAGE_DIR}/vendor_bootconfig.txt"
 printf '%s\n' "${VENDOR_BOOTCONFIG:-}" > "${BOOTCONFIG_FILE}"
 
@@ -683,7 +692,7 @@ if [[ "${BOOT_HEADER_VERSION}" -lt 3 ]]; then
     --kernel_offset "${KERNEL_OFFSET}"
     --ramdisk_offset "${RAMDISK_OFFSET}"
     --tags_offset "${TAGS_OFFSET}"
-    --kernel "${KERNEL_DIR}/${KERNEL_IMAGE}"
+    --kernel "${BOOT_KERNEL}"
     --ramdisk "${STAGE_DIR}/generic_ramdisk.cpio.${RD_EXT}"
     --cmdline "${FINAL_CMDLINE}"
     --os_version "${OS_VERSION}"
@@ -727,7 +736,7 @@ PY
   if [[ "${HAS_INIT_BOOT}" == "1" ]]; then
     run_mkbootimg \
       --header_version "${BOOT_HEADER_VERSION}" \
-      --kernel "${KERNEL_DIR}/${KERNEL_IMAGE}" \
+      --kernel "${BOOT_KERNEL}" \
       --os_version "${OS_VERSION}" \
       --os_patch_level "${OS_PATCH_LEVEL}" \
       --output "${BOOT_OUT}/boot.img"
@@ -743,7 +752,7 @@ PY
   else
     run_mkbootimg \
       --header_version "${BOOT_HEADER_VERSION}" \
-      --kernel "${KERNEL_DIR}/${KERNEL_IMAGE}" \
+      --kernel "${BOOT_KERNEL}" \
       --ramdisk "${STAGE_DIR}/generic_ramdisk.cpio.${RD_EXT}" \
       --os_version "${OS_VERSION}" \
       --os_patch_level "${OS_PATCH_LEVEL}" \

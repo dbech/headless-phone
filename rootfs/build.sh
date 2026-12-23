@@ -184,6 +184,7 @@ GPU_HOOKS=()
 SENSORS_HOOKS=()
 GNSS_HOOKS=()
 BTOP_HOOKS=()
+TPLG_HOOKS=()
 USER_GROUPS="sudo,dialout,plugdev,kvm,audio,video,render"
 ENABLE_SERVICES="systemd-networkd.service systemd-resolved.service systemd-timesyncd.service ssh.service avahi-daemon.service firstboot-setup.service mount-vendor.service mark-boot-ok.service usb-role.service charge-limit.service brownout-guard.service apt-repo-sync.service"
 DISABLE_SERVICES="${DISABLE_SERVICES:-}"
@@ -408,6 +409,24 @@ if [[ "${INSTALL_BTOP}" == "1" ]]; then
   )
 fi
 
+# AudioReach sound card topology: expand the m4 macros here, compile with Debian's alsatplg.
+if [[ -n "${AUDIOREACH_TPLG_BUILD:-}" ]]; then
+  command -v m4 >/dev/null || { echo "ERROR: m4 is needed to build the sound card topology" >&2; exit 1; }
+  TPLG_DST="/usr/lib/firmware/${AUDIOREACH_TPLG_BUILD%%=*}"
+  git init -q "${CONF_STAGE}/audioreach-topology"
+  git -C "${CONF_STAGE}/audioreach-topology" fetch -q --depth=1 "${AUDIOREACH_TPLG_REPO}" "${AUDIOREACH_TPLG_COMMIT}"
+  git -C "${CONF_STAGE}/audioreach-topology" checkout -q FETCH_HEAD
+  (
+    cd "${CONF_STAGE}/audioreach-topology"
+    unset M4PATH
+    m4 "${REPO_ROOT}/${AUDIOREACH_TPLG_BUILD#*=}"
+  ) > "${CONF_STAGE}/topology.conf"
+  chmod 0644 "${CONF_STAGE}/topology.conf"
+  TPLG_HOOKS+=(
+    --customize-hook="install -m 0644 '${CONF_STAGE}/topology.conf' \"\$1/tmp/topology.conf\" && install -d -m 0755 \"\$1${TPLG_DST%/*}\" && chroot \"\$1\" alsatplg -c /tmp/topology.conf -o '${TPLG_DST}' && rm -f \"\$1/tmp/topology.conf\" && test -s \"\$1${TPLG_DST}\" && chmod 0644 \"\$1${TPLG_DST}\""
+  )
+fi
+
 SYSTEM_BUNDLE_ARGS=(
   --device "${DEVICE}"
   --overlay-dir "${REPO_ROOT}/rootfs/overlay"
@@ -471,6 +490,7 @@ mmdebstrap \
   "${SENSORS_HOOKS[@]}" \
   "${GNSS_HOOKS[@]}" \
   "${BTOP_HOOKS[@]}" \
+  "${TPLG_HOOKS[@]}" \
   --customize-hook="test -L \"\$1/lib\" && chroot \"\$1\" test -e /lib/ld-linux-aarch64.so.1 && chroot \"\$1\" sh -c 'ls /lib/modules/*/modules.dep >/dev/null'" \
   --customize-hook="test ! -s \"\$1/etc/machine-id\"" \
   --customize-hook="test \"\$(readlink \"\$1/etc/resolv.conf\")\" = /run/systemd/resolve/stub-resolv.conf" \

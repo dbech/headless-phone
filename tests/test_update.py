@@ -2847,6 +2847,58 @@ class TestHeadlessUpdateBootAndPolicies(unittest.TestCase):
                 rc_sys = hupd.main(["apply", "--system-bundle", str(sys_tar), "--system-only"], ctx=h_sys.ctx)
             self.assertEqual(rc_sys, 0)
 
+    def test_xun_bq27421_battery_and_bq25890_charger_fixture(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            h = FakeDeviceHarness(
+                base / "xun",
+                device="xun",
+                battery_capacity=None,
+                battery_voltage_uv=None,
+                battery_present=None,
+            )
+            ps = h.sysfs / "class" / "power_supply"
+            bat = ps / "bq27421-0"
+            chg = ps / "bq25890-charger-0"
+            bat.mkdir(parents=True)
+            chg.mkdir(parents=True)
+            (bat / "type").write_text("Battery\n", encoding="utf-8")
+            (bat / "capacity").write_text("62\n", encoding="utf-8")
+            (bat / "voltage_now").write_text("3950000\n", encoding="utf-8")
+            (bat / "status").write_text("Charging\n", encoding="utf-8")
+            (chg / "type").write_text("USB\n", encoding="utf-8")
+            (chg / "status").write_text("Charging\n", encoding="utf-8")
+            (chg / "voltage_now").write_text("3944000\n", encoding="utf-8")
+            (chg / "online").write_text("1\n", encoding="utf-8")
+
+            self.assertEqual(hupd._find_battery_sysfs_dirs(h.ctx), [bat])
+            self.assertEqual(hupd._find_battery_sysfs(h.ctx), bat)
+            gate = hupd.check_battery_gate(h.ctx)
+            self.assertTrue(gate["ok"], gate)
+            self.assertTrue(gate["detected"])
+            self.assertEqual(gate["path"], str(bat))
+            self.assertEqual(gate["capacity_percent"], 62)
+            self.assertEqual(gate["voltage_uv"], 3_950_000)
+            self.assertEqual(gate["status"], "Charging")
+
+            # Charger-only (bq25890) must never be treated as a battery supply.
+            h_chg = FakeDeviceHarness(
+                base / "xun_charger_only",
+                device="xun",
+                battery_capacity=None,
+                battery_voltage_uv=None,
+                battery_present=None,
+            )
+            chg_only = h_chg.sysfs / "class" / "power_supply" / "bq25890-charger-0"
+            chg_only.mkdir(parents=True)
+            (chg_only / "type").write_text("USB\n", encoding="utf-8")
+            (chg_only / "status").write_text("Charging\n", encoding="utf-8")
+            (chg_only / "voltage_now").write_text("3944000\n", encoding="utf-8")
+            (chg_only / "online").write_text("1\n", encoding="utf-8")
+            self.assertEqual(hupd._find_battery_sysfs_dirs(h_chg.ctx), [])
+            self.assertIsNone(hupd._find_battery_sysfs(h_chg.ctx))
+            self.assertFalse(hupd.check_battery_gate(h_chg.ctx)["detected"])
+
     def test_enodata_typeerror_resilience_in_read_text_and_battery_gate(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             base = pathlib.Path(td)
@@ -4599,6 +4651,7 @@ class TestHeadlessUpdateSystemOverlay(unittest.TestCase):
             "/etc/machine-id",
             "/etc/headless-phone/charge-limit.conf",
             "/etc/headless-phone/brownout-guard.conf",
+            "/etc/headless-phone/display.conf",
             "/etc/headless-phone/update.conf",
             "/etc/systemd/system/frigate-camera.service",
             "/etc/systemd/system/headless-frigate-bridge.service",
@@ -4771,6 +4824,37 @@ class TestHeadlessUpdateSystemOverlay(unittest.TestCase):
             self.assertEqual(rc_ov, 0)
             self.assertEqual(sysctl_p.read_bytes(), b"net.ipv4.ping_group_range = 0 999999\n")
             self.assertFalse(any(cmd[:2] == ["systemctl", "restart"] for cmd in h.commands))
+
+    def test_extract_reads_the_archive_to_its_end(self) -> None:
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w") as tf:
+            ti = tarfile.TarInfo(name="file")
+            ti.size = 4
+            tf.addfile(ti, io.BytesIO(b"data"))
+        # More padding than a pipe holds, so zstd is still writing when tarfile is done.
+        raw = buf.getvalue() + bytes(1 << 20)
+        ctx = mock.Mock(zstd_cmd=_test_zstd_cmd())
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            archive = base / "padded.tar.zst"
+            if HAS_REAL_ZSTD:
+                subprocess.run(["zstd", "-q", "--check", "-o", str(archive)], input=raw, check=True)
+            else:
+                archive.write_bytes(zlib.compress(raw))
+            self.assertEqual(hupd.extract_tar_zst(archive, base / "ok", ctx), ["file"])
+            self.assertEqual((base / "ok" / "file").read_bytes(), b"data")
+
+            with self.assertRaisesRegex(hupd.UpdateError, "exceeded extraction size limit"):
+                hupd.extract_tar_zst(archive, base / "limit", ctx, max_total_bytes=64 * 1024)
+
+            # The checksum is the last thing in the file.
+            damaged = bytearray(archive.read_bytes())
+            damaged[-1] ^= 0xFF
+            archive.write_bytes(damaged)
+            # The zlib fallback checks the entire input before emitting any tar data.
+            expected = r"zstd decompression failed .*rc=1" if HAS_REAL_ZSTD else r"failed to unpack padded\.tar\.zst:"
+            with self.assertRaisesRegex(hupd.UpdateError, expected):
+                hupd.extract_tar_zst(archive, base / "damaged", ctx)
 
     def test_bundle_dir_checksums_dry_run_oversize_and_tar_traversal(self) -> None:
         with tempfile.TemporaryDirectory() as td:

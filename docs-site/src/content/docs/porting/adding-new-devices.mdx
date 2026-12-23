@@ -255,6 +255,8 @@ Point a profile at any pinned upstream Linux release or fork using `DEVICE_KERNE
 - Merges `kernel/headless.fragment` + optional `devices/<codename>/kernel.fragment` onto `MAINLINE_DEFCONFIG` with `kernel/merge_fragment.py`, runs `olddefconfig`, and builds with standard arm64 `kbuild`.
 - Automatically resets cached clones before checking out commit bumps or switching to `BUILD_MODE=baseline`.
 
+- `BOOT_SHIM="devices/<codename>/shim"` is for bootloaders that start the kernel with their own DTB and ramdisk instead of yours. `initramfs/build.sh` then runs `<dir>/build.sh DTB IMAGE INITRD CMDLINE OUT` and puts the result into `boot.img` as the kernel. The experimental `xun` is the only user so far.
+
 ### 2. DTBO Overlays & Symbol Validation (`DTBO_DTS_FILES` & `REQUIRED_DTB_SYMBOLS`)
 
 Many modern Qualcomm bootloaders (including Sony SM8450 ABL + Gunyah's `HypOverlay DT`) perform multi-overlay `libufdt` merging before booting Linux:

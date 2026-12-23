@@ -1,14 +1,14 @@
 From 304c7f3153702ae2fff2decce1c8e3bc4eec39b0 Mon Sep 17 00:00:00 2001
 From: headless-phone <headless-phone@local>
 Date: Wed, 9 Dec 2026 14:03:52 +0800
-Subject: [PATCH 1/2] arm64: dts: qcom: add Xiaomi Redmi Pad SE (xun) headless
+Subject: [PATCH 1/8] arm64: dts: qcom: add Xiaomi Redmi Pad SE (xun) headless
  device tree
 
-Add upstreamable headless mainline device tree for the Xiaomi Redmi Pad SE 11" (codename xun, Qualcomm SM6225 / Khaje) enabling eMMC 5.1 (4744000.mmc), microSD (GPIO 88 active-low CD), fixed-peripheral High-Speed USB-C gadget (4e00000.dwc3), I2C1 bus (for Phase 4 read-only probing of charger/CC controllers), WCN3990 Wi-Fi / WCN3950 Bluetooth, Adreno 610 headless render GPU, Venus 6.0 codec, ADSP/CDSP/MPSS remoteprocs, physical keys, ramoops pstore, and early-boot IPS LCD backlight shutoff (KTZ8866 enable GPIO 102 hogged low).
+Add upstreamable mainline device tree for the Xiaomi Redmi Pad SE 11" (codename xun, Qualcomm SM6225 / Khaje) enabling eMMC 5.1 (4744000.mmc), microSD (GPIO 88 active-low CD), fixed-peripheral High-Speed USB-C gadget (4e00000.dwc3), I2C1 bus (with KTZ8866 IPS backlight @ 0x11 / GPIO 102 and Phase 4 read-only probing of charger/CC controllers), simple-framebuffer (1200x1920 @ 0x5c000000), WCN3990 Wi-Fi / WCN3950 Bluetooth, Adreno 610 headless render GPU, Venus 6.0 codec, ADSP/CDSP/MPSS remoteprocs, physical keys, ramoops pstore, and qcom,pshold.
 ---
  arch/arm64/boot/dts/qcom/Makefile             |   1 +
- .../arm64/boot/dts/qcom/sm6225-xiaomi-xun.dts | 423 ++++++++++++++++++
- 2 files changed, 424 insertions(+)
+ .../arm64/boot/dts/qcom/sm6225-xiaomi-xun.dts | 422 ++++++++++++++++++
+ 2 files changed, 423 insertions(+)
  create mode 100644 arch/arm64/boot/dts/qcom/sm6225-xiaomi-xun.dts
 
 diff --git a/arch/arm64/boot/dts/qcom/Makefile b/arch/arm64/boot/dts/qcom/Makefile
@@ -28,7 +28,7 @@ new file mode 100644
 index 0000000..cd4fc2e
 --- /dev/null
 +++ b/arch/arm64/boot/dts/qcom/sm6225-xiaomi-xun.dts
-@@ -0,0 +1,423 @@
+@@ -0,0 +1,440 @@
 +// SPDX-License-Identifier: (GPL-2.0-only OR BSD-3-Clause)
 +/*
 + * Device tree for Xiaomi Redmi Pad SE 11" (xun), Qualcomm SM6225 ("Khaje"),
@@ -41,8 +41,8 @@ index 0000000..cd4fc2e
 + *     I2C1 enabled for Phase 4 read-only probing of WUSB3801 (0x60) and charger (0x6a)
 + *     before enabling charger/OTG writes or USB-C host role switching
 + *   - Wireless: WCN3990 Wi-Fi (SNOC ath10k_snoc via MPSS) + WCN3950 Bluetooth (UART3 qcom,wcn3950-bt)
-+ *   - Headless display: MDSS/DSI/dispcc left disabled + KTZ8866 backlight enable (GPIO 102)
-+ *     held low via gpio-hog so the 11" IPS backlight shuts off immediately on boot
++ *   - Display: 11" 1200x1920 IPS LCD via simple-framebuffer (0x5c000000) +
++ *     KTZ8866 I2C backlight (i2c1@0x11, enable GPIO 102)
 + *   - Compute/media: Adreno 610 headless render GPU (separate_gpu_kms=1), Venus 6.0 codec,
 + *     ADSP/CDSP/MPSS remoteprocs (zero-blob firmware staged at runtime by mount-vendor)
 + */
@@ -87,6 +87,22 @@ index 0000000..cd4fc2e
 +			wakeup-source;
 +		};
 +	};
++
++	chosen {
++		#address-cells = <2>;
++		#size-cells = <2>;
++		ranges;
++
++		framebuffer0: framebuffer@5c000000 {
++			compatible = "simple-framebuffer";
++			reg = <0x0 0x5c000000 0x0 0x8ca000>;
++			width = <1200>;
++			height = <1920>;
++			stride = <(1200 * 4)>;
++			format = "a8r8g8b8";
++			status = "okay";
++		};
++	};
 +};
 +
 +&xo_board {
@@ -98,6 +114,11 @@ index 0000000..cd4fc2e
 +};
 +
 +&reserved_memory {
++	cont_splash_mem: framebuffer@5c000000 {
++		reg = <0x0 0x5c000000 0x0 0x8ca000>;
++		no-map;
++	};
++
 +	ramoops@5d000000 {
 +		compatible = "ramoops";
 +		reg = <0x0 0x5d000000 0x0 0x200000>;
@@ -125,7 +146,6 @@ index 0000000..cd4fc2e
 +};
 +
 +&pm6125_rtc {
-+	allow-set-time;
 +	status = "okay";
 +};
 +
@@ -291,6 +311,14 @@ index 0000000..cd4fc2e
 + */
 +&i2c1 {
 +	status = "okay";
++
++	/* KTZ8866 6-channel WLED IPS backlight driver (verified live on 4a84000.i2c@0x11) */
++	backlight: backlight@11 {
++		compatible = "kinetic,ktz8866";
++		reg = <0x11>;
++		enable-gpios = <&tlmm 102 GPIO_ACTIVE_HIGH>;
++		current-num-sinks = <6>;
++	};
 +};
 +
 +/* Internal 8-bit eMMC 5.1 (4744000.mmc / mmcblk0 / userdata rootfs) */
@@ -433,17 +461,6 @@ index 0000000..cd4fc2e
 +};
 +
 +&tlmm {
-+	/*
-+	 * Hold KTZ8866 IPS backlight hardware-enable (stock bkl,hwen-gpio = GPIO 102)
-+	 * low from early boot so the 11" LCD backlight stays off in headless mode.
-+	 */
-+	lcd-backlight-off-hog {
-+		gpio-hog;
-+		gpios = <102 GPIO_ACTIVE_HIGH>;
-+		output-low;
-+		line-name = "lcd-backlight-en";
-+	};
-+
 +	hall_switch_default: hall-switch-default-state {
 +		pins = "gpio66";
 +		function = "gpio";

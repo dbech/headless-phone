@@ -2053,6 +2053,7 @@ class TestHeadlessMountVendorLifecycle(unittest.TestCase):
                 mock.patch.object(hmv, "mount_vendor", return_value=False),
                 mock.patch.object(hmv, "QCOM_FW_UPDATES_DIR", updates),
                 mock.patch.object(hmv, "QCOM_FW_MOUNT_BASE", root / "mnt"),
+                mock.patch.object(hmv, "QCOM_FW_BASE_DIR", fw_root),
             ):
                 rc = hmv.main(["--mountpoint", str(vendor_mnt), "--no-modprobe"])
 
@@ -2065,6 +2066,61 @@ class TestHeadlessMountVendorLifecycle(unittest.TestCase):
             # User overrides MUST still remain intact!
             self.assertEqual(user_venus.read_bytes(), b"USER_REGULAR_VENUS")
             self.assertEqual(user_sqe_link.readlink(), custom_sqe_target)
+
+    def _wifi_board(self, root: pathlib.Path, subdir: str, bdf: str | None) -> dict:
+        """A board that has wlanmdsp.mbn in both /vendor and the modem partition."""
+        vendor, modem = root / "vendor", root / "mnt" / "modem"
+        (vendor / "firmware").mkdir(parents=True)
+        (modem / "image").mkdir(parents=True)
+        (root / "fw").mkdir()
+        (vendor / "firmware" / "wlanmdsp.mbn").write_bytes(b"FROM_VENDOR")
+        (modem / "image" / "wlanmdsp.mbn").write_bytes(b"FROM_MODEM")
+        (modem / "image" / "adspr.jsn").write_text("{}", encoding="utf-8")
+        if bdf:
+            (vendor / "firmware" / bdf).write_bytes(b"BDF" * 20)
+        with mock.patch.object(hmv, "_mount_readonly_part", side_effect=lambda p, *_: modem if p == "modem" else None):
+            hmv.stage_qcom_firmware(
+                subdir=subdir,
+                vendor_mount=vendor,
+                boot_device="4744000.mmc",
+                preferred_suffix="_a",
+                updates_root=root / "updates",
+                mount_base=root / "mnt",
+                firmware_root=root / "fw",
+            )
+        return {"subdir": subdir, "vendor_mount": vendor, "updates_root": root / "updates",
+                "mount_base": root / "mnt", "firmware_root": root / "fw"}
+
+    def test_wlanmdsp_comes_from_vendor_only_with_the_boards_own_bdf(self) -> None:
+        for subdir, bdf, want in (
+            ("qcom/sm6225/xiaomi/xun", None, b"FROM_MODEM"),
+            ("qcom/sm8150/google/flame", "bdwlan-flame.bin", b"FROM_VENDOR"),
+        ):
+            with self.subTest(subdir=subdir), tempfile.TemporaryDirectory() as td:
+                self._wifi_board(pathlib.Path(td), subdir, bdf)
+                self.assertEqual((pathlib.Path(td) / "updates" / subdir / "wlanmdsp.mbn").read_bytes(), want)
+
+    def test_purge_clears_mirror_links_and_keeps_the_board_file_manifest(self) -> None:
+        subdir = "qcom/sm8150/google/flame"
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            args = self._wifi_board(root, subdir, "bdwlan-flame.bin")
+            staged, mirror = root / "updates" / subdir, root / "fw" / subdir
+            board = root / "updates/ath10k/WCN3990/hw1.0/board-2.bin"
+            packaged = mirror / "packaged.jsn"
+            packaged.write_text("{}", encoding="utf-8")
+            self.assertTrue((mirror / "adspr.jsn").is_symlink() and (mirror / "wlanmdsp.mbn").is_symlink())
+
+            hmv.purge_qcom_staged_firmware(**args)
+            self.assertEqual([p.name for p in mirror.iterdir()], ["packaged.jsn"])
+            self.assertEqual([p.name for p in staged.iterdir()], [".headless-ath10k-manifest.json"])
+            self.assertTrue(board.is_file())
+
+            # The kept manifest lets the next boot replace its own board file: a new BDF gets packed.
+            (args["vendor_mount"] / "firmware/bdwlan-flame.bin").write_bytes(b"NEW" * 20)
+            with mock.patch.object(hmv, "_mount_readonly_part", return_value=None):
+                hmv.stage_qcom_firmware(boot_device="4744000.mmc", preferred_suffix="_b", **args)
+            self.assertIn(b"NEW" * 20, board.read_bytes())
 
 
 if __name__ == "__main__":

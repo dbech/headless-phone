@@ -10,6 +10,7 @@ import importlib.util
 import os
 import pathlib
 import struct
+import tempfile
 import unittest
 from unittest import mock
 
@@ -28,6 +29,18 @@ else:
 
 @unittest.skipIf(os.name != "posix", "display-off requires POSIX fcntl")
 class TestHeadlessDisplayOff(unittest.TestCase):
+    def setUp(self) -> None:
+        # Even a mocked DRM card can trigger a backlight write via sysfs.
+        sysfs = tempfile.TemporaryDirectory()
+        self.addCleanup(sysfs.cleanup)
+        env = mock.patch.dict(os.environ, {"HEADLESS_SYSFS_ROOT": sysfs.name})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def _glob_cards(self, pattern: str) -> list[str]:
+        self.assertEqual(pattern, "/dev/dri/card[0-9]*")
+        return ["/dev/dri/card0", "/dev/dri/card1"]
+
     def test_power_off_connector_cleans_up_on_setcrtc_failure(self) -> None:
         calls: list[int] = []
 
@@ -266,7 +279,7 @@ class TestHeadlessDisplayOff(unittest.TestCase):
             return 163 if enc_ids == [10] else 182
 
         with (
-            mock.patch.object(hdo.glob, "glob", return_value=["/dev/dri/card0", "/dev/dri/card1"]),
+            mock.patch.object(hdo.glob, "glob", side_effect=self._glob_cards),
             mock.patch.object(hdo.os, "open", side_effect=lambda p, f: fd_map[p]),
             mock.patch.object(hdo.os, "close", side_effect=lambda fd: closed_fds.append(fd)),
             mock.patch.object(hdo, "get_resources", side_effect=fake_get_resources),
@@ -320,7 +333,7 @@ class TestHeadlessDisplayOff(unittest.TestCase):
                     return 0
 
                 with (
-                    mock.patch.object(hdo.glob, "glob", return_value=["/dev/dri/card0", "/dev/dri/card1"]),
+                    mock.patch.object(hdo.glob, "glob", side_effect=self._glob_cards),
                     mock.patch.object(hdo.os, "open", side_effect=lambda p, f: fd_map[p]),
                     mock.patch.object(hdo.os, "close", side_effect=lambda fd: closed_fds.append(fd)),
                     mock.patch.object(hdo.fcntl, "ioctl", side_effect=fake_ioctl),
@@ -351,6 +364,76 @@ class TestHeadlessDisplayOff(unittest.TestCase):
         with mock.patch.object(hdo.fcntl, "ioctl", side_effect=fail_second_probe):
             with self.assertRaises(OSError):
                 hdo.get_resources(3)
+
+    def test_auto_powers_off_unless_display_conf_keeps_the_display_on(self) -> None:
+        for conf, args, powers_off in (
+            (None, ["--auto"], True),
+            ("DISPLAY_ON=0\n", ["--auto"], True),
+            ("garbage\n", ["--auto"], True),
+            ("# note\nDISPLAY_ON=1\n", ["--auto"], False),
+            ("DISPLAY_ON=1\n", [], True),
+        ):
+            with self.subTest(conf=conf, args=args), tempfile.TemporaryDirectory() as td:
+                path = pathlib.Path(td) / "display.conf"
+                if conf is not None:
+                    path.write_text(conf, encoding="utf-8")
+                env = {"HEADLESS_DISPLAY_CONF": str(path), "HEADLESS_SYSFS_ROOT": td}
+                with mock.patch.dict(os.environ, env), mock.patch.object(hdo, "power_off_card", return_value=(1, 0)) as off:
+                    self.assertEqual(hdo.main([*args, "--card", "/dev/dri/card0"]), 0)
+                self.assertEqual(off.called, powers_off)
+
+    def test_backlight_is_blanked_only_behind_a_bootloader_framebuffer(self) -> None:
+        for driver, want in (("simple-framebuffer", "4"), ("exynos-drm", "0")):
+            with self.subTest(driver=driver), tempfile.TemporaryDirectory() as td:
+                sysfs = pathlib.Path(td)
+                (sysfs / "drivers" / driver).mkdir(parents=True)
+                (sysfs / "class/drm/card0/device").mkdir(parents=True)
+                (sysfs / "class/drm/card0/device/driver").symlink_to(sysfs / "drivers" / driver)
+                bl = sysfs / "class/backlight/ktz8866"
+                bl.mkdir(parents=True)
+                (bl / "bl_power").write_text("0")
+                (bl / "brightness").write_text("1024")
+                with mock.patch.dict(os.environ, {"HEADLESS_SYSFS_ROOT": td}), mock.patch.object(
+                    hdo, "power_off_card", return_value=(1, 0)
+                ):
+                    self.assertEqual(hdo.main(["--card", "/dev/dri/card0"]), 0)
+                self.assertEqual((bl / "bl_power").read_text(), want)
+                self.assertEqual((bl / "brightness").read_text(), "1024")
+
+    def test_backlight_write_failure_is_reported(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            sysfs = pathlib.Path(td)
+            (sysfs / "simple-framebuffer").mkdir()
+            (sysfs / "class/drm/card0/device").mkdir(parents=True)
+            (sysfs / "class/drm/card0/device/driver").symlink_to(sysfs / "simple-framebuffer")
+            (sysfs / "class/backlight/ktz8866/bl_power").mkdir(parents=True)  # not writable as a file
+            with mock.patch.dict(os.environ, {"HEADLESS_SYSFS_ROOT": td}):
+                self.assertEqual(hdo.blank_backlights("/dev/dri/card0"), 1)
+
+    def test_auto_powers_off_standalone_backlight_only_when_policy_is_off(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            bl = pathlib.Path(td) / "sys" / "class" / "backlight" / "ktz8866-backlight"
+            bl.mkdir(parents=True)
+            card = pathlib.Path(td) / "sys" / "class" / "drm" / "card0" / "device"
+            card.mkdir(parents=True)
+            driver = pathlib.Path(td) / "sys/bus/platform/drivers/simple-framebuffer"
+            driver.mkdir(parents=True)
+            (card / "driver").symlink_to(driver)
+            disp_conf = pathlib.Path(td) / "display.conf"
+            env = {
+                "HEADLESS_SYSFS_ROOT": str(pathlib.Path(td) / "sys"),
+                "HEADLESS_DISPLAY_CONF": str(disp_conf),
+            }
+            with mock.patch.dict(os.environ, env, clear=False), mock.patch.object(
+                hdo, "power_off_card", return_value=(0, 0)
+            ):
+                for policy, expected in (("1", "0"), ("0", "4")):
+                    disp_conf.write_text(f"DISPLAY_ON={policy}\n", encoding="utf-8")
+                    (bl / "bl_power").write_text("0", encoding="ascii")
+                    (bl / "brightness").write_text("900", encoding="ascii")
+                    self.assertEqual(hdo.main(["--auto", "--card", "/dev/dri/card0"]), 0)
+                    self.assertEqual((bl / "bl_power").read_text(encoding="ascii"), expected)
+                    self.assertEqual((bl / "brightness").read_text(encoding="ascii"), "900")
 
 
 if __name__ == "__main__":

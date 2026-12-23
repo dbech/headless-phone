@@ -10,9 +10,8 @@
  * the overlay's compatible property, so "xiaomi,xun" and "qcom,sm6225" must
  * appear first for mainline Linux matching.
  *
- * Omitting Xiaomi's downstream splash_region / M84 panel DTBO nodes together
- * with the base DTS GPIO 102 backlight-off hog keeps the 11" IPS LCD panel
- * and backlight powered off from early boot for minimal headless idle draw.
+ * Xiaomi's downstream splash_region / M84 panel nodes are left out: the base
+ * DTS describes the bootloader's framebuffer and the backlight itself.
  */
 
 /dts-v1/;
