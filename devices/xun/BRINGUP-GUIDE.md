@@ -4,7 +4,9 @@ This guide is written for **both a human contributor and an AI coding agent** ta
 
 > **Check your hardware first!** This profile targets the **11-inch Xiaomi Redmi Pad SE (2023, codename `xun`, Qualcomm Snapdragon 680 / SM6225)**. It is **not** for the **Redmi Pad SE 8.7** (2024, codenames `flare` Wi-Fi / `spark` 4G, MediaTek Helio G85). Do not flash `xun` images onto `flare` or `spark`.
 
-The [8 GB test results](README.md#hardware-status) cover a boot from RAM with a local initramfs change to mount Debian from a directory on `userdata`. The full install and remaining hardware checks on the 8 GB model are required for verified status. The 4 and 6 GB models remain untested and are optional for this contribution.
+This guide uses Debian 13, the default OS. The boot images are the same for [Arch Linux ARM](README.md#arch-linux-arm), so Phases 0 to 2 apply to both. Each OS needs its own hardware verification.
+
+The [8 GB test results](README.md#hardware-status) cover a boot from RAM with a local initramfs change to mount the OS from a directory on `userdata`. [Arch, with and without KDE Plasma](README.md#what-worked-on-arch), was tested the same way, but with images from the original standalone port. The full install and remaining hardware checks on the 8 GB model are required for verified status. The 4 and 6 GB models and the BOE panel remain untested and are optional for this contribution.
 
 Follow the phases in order. Keep `xun` experimental until all applicable checks in the [device parity checklist](../../docs/device-parity-checklist.md) pass on real hardware.
 
@@ -16,15 +18,24 @@ Follow the phases in order. Keep `xun` experimental until all applicable checks 
 - **Device profile:** [`devices/xun/device.env`](device.env), [`devices/xun/kernel.fragment`](kernel.fragment), [`devices/xun/modules.boot`](modules.boot) (zero Stage 1 `.ko` modules — eMMC, PM6125, USB-C DWC3, and configfs CDC ACM are built-in `=y`), and [`devices/xun/dtbo-noop.dts`](dtbo-noop.dts) (`qcom,msm-id = <0x206 0x10000>`, `qcom,board-id = <0x20022 0>`, `qcom,pmic-id = <0x2d 0 0 0>`).
 - **Mainline Linux backend (`KERNEL_BACKEND="mainline"`):** Pinned to `sm6225-mainline` Linux **7.2.9** (`https://gitlab.nura.eco/sm6225-mainline/kernels/linux-v.7.2.1.git`, branch `stable-sm6225`, commit `b8463e4b9111517f89da970d1e1145b851ce8d48`).
 - **Cleanly separated kernel patches under [`devices/xun/patches/`](patches/):**
-  1. `0001-arm64-dts-qcom-add-xiaomi-xun-headless-dts.patch` *(upstreamable)* — Adds `arch/arm64/boot/dts/qcom/sm6225-xiaomi-xun.dts` + Makefile entry: eMMC 5.1 (`sdhc_1` / `4744000.mmc`), microSD (`sdhc_2` / `4784000.mmc`, GPIO 88 active-low CD + `sdhci-caps-mask`), fixed-peripheral High-Speed USB-C gadget (`usb_dwc3` for Stage 1/2 `ttyGS0` console), `i2c1` bus with the KTZ8866 backlight (`0x11`, enable GPIO 102), also used by the charger in patch `0007`, WCN3990 SNOC Wi-Fi + WCN3950 UART3 Bluetooth (`qcom,wcn3950-bt`), Adreno 610 headless render GPU, Venus 6.0 hardware video codec, ADSP/CDSP/MPSS remoteprocs, physical keys + Hall lid switch, `ramoops@5d000000` pstore, `qcom,pshold` shutdown, and the bootloader's framebuffer as a `simple-framebuffer` (`&mdss`/`&dispcc` left disabled).
+  1. `0001-arm64-dts-qcom-add-xiaomi-xun-headless-dts.patch` *(upstreamable)* — Adds `arch/arm64/boot/dts/qcom/sm6225-xiaomi-xun.dts` + Makefile entry: eMMC 5.1 (`sdhc_1` / `4744000.mmc`), microSD (`sdhc_2` / `4784000.mmc`, GPIO 88 active-low CD + `sdhci-caps-mask`), fixed-peripheral High-Speed USB-C gadget (`usb_dwc3` for Stage 1/2 `ttyGS0` console), `i2c1` bus with the KTZ8866 backlight (`0x11`, enable GPIO 102), also used by the charger in patch `0007`, WCN3990 SNOC Wi-Fi + WCN3950 UART3 Bluetooth (`qcom,wcn3950-bt`), Adreno 610 headless render GPU, Venus 6.0 hardware video codec, ADSP/CDSP/MPSS remoteprocs, physical keys + Hall lid switch, `ramoops@5d000000` pstore, `qcom,pshold` shutdown, and the bootloader's framebuffer as a `simple-framebuffer` (the display controller stays disabled until patch `0013`).
   2. `0002-arm64-dts-qcom-sm6225-use-khaje-cluster-idle-states.patch` *(upstreamable)* — Cluster idle state from the stock SM6225 device tree.
   3. `0003-Bluetooth-hci_qca-keep-in-band-sleep-off-on-WCN3950.patch` *(workaround, not upstreamable as is)* — Keeps the Bluetooth controller answering after its firmware is loaded.
   4. `0004-ASoC-codecs-add-Foursemi-FS1815-speaker-amplifier.patch` — Driver for the four FS1815 speaker amplifiers.
   5. `0005-ASoC-wcd937x-bound-the-DT-channel-mapping-to-the-cha.patch` *(backport)* — Mainline fix for the WCD9370 driver.
   6. `0006-power-supply-bq25890-accept-the-BQ2589X-of-Xiaomi-ta.patch` *(upstreamable)* — Accepts part number 4 of the charger.
   7. `0007-arm64-dts-qcom-sm6225-xun-add-sound-battery-gauge-an.patch` *(upstreamable)* — Speakers, codec, battery gauge and charger.
-  8. `0008-arm64-dts-qcom-sm6225-xun-xiaomi-abl-compat.patch` *(downstream Xiaomi ABL only)* — Adds a `/memory` placeholder that the boot shim fills with ABL's RAM map (4/6/8 GB), and the IDs and nodes ABL looks for in a `vendor_boot` DTB.
+  8. `0008-clk-qcom-dispcc-sm6375-make-the-SM6225-variant-usabl.patch` *(upstreamable)* — Makes the display clock controller driver usable on SM6225.
+  9. `0009-drm-msm-dsi-support-more-than-one-DSC-slice-per-pack.patch` *(upstreamable)* — Several DSC slices per DSI packet, which these panels need.
+  10. `0010-drm-panel-add-the-Xiaomi-Redmi-Pad-SE-11-panels.patch` *(upstreamable)* — Driver for the Huaxing and BOE panels.
+  11. `0011-Input-add-FocalTech-FT8203-SPI-touchscreen-driver.patch` — Touchscreen driver.
+  12. `0012-remoteproc-qcom-q6v5-do-not-log-repeated-handovers.patch` — Keeps harmless ADSP messages out of the log.
+  13. `0013-arm64-dts-qcom-sm6225-xun-add-display-panel-and-touchscreen.patch` *(upstreamable)* — Panel and touchscreen nodes in `sm6225-xiaomi-xun.dts` (Huaxing), plus `sm6225-xiaomi-xun-boe.dts`.
+  14. `0014-arm64-dts-qcom-sm6225-xun-xiaomi-abl-compat.patch` *(downstream Xiaomi ABL only, always last)* — Adds a `/memory` placeholder that the boot shim fills with ABL's RAM map (4/6/8 GB), and the IDs and nodes ABL looks for in a `vendor_boot` DTB.
 - **Boot shim:** [`devices/xun/shim/`](shim/start.S) — the "kernel" in `boot.img`; starts our kernel with our own DTB and ramdisk. See [README](README.md#boot-shim-and-ram-size).
+- **Panel variants:** `initramfs/build.sh xun` packs the Huaxing DTB; `PANEL=boe initramfs/build.sh xun` packs the BOE one (untested). See [README](README.md#panel-variants).
+- **Device overlay ([`devices/xun/overlay/`](overlay/)):** `xun-firmware` provides the touchscreen firmware from `odm` and, on Arch, the sensor files from `dsp` and `persist`, all read-only. It also holds the UCM2 profiles and udev rules, and disables suspend. See [README](README.md#device-overlay).
+- **Arch Linux ARM:** `rootfs/build.sh --distro arch xun` with [`devices/xun/arch/`](arch/). `SUPPORTED_DISTROS="debian arch"`, `ARCH_VERIFICATION_STATUS="experimental"`.
 - **Zero-blob runtime firmware staging ([`rootfs/overlay/usr/local/sbin/mount-vendor`](../../rootfs/overlay/usr/local/sbin/mount-vendor)):**
   - Mounts stock `super` (`vendor_<slot>`, EROFS) block-level read-only (`ro=1`, `ro,nosuid,nodev,noexec`), plus active-slot `modem_<slot>` and `bluetooth_<slot>` read-only VFAT.
   - Squashes split PIL ELF `.mdt` + `.bNN` segments into `/lib/firmware/updates/qcom/sm6225/xiaomi/xun/{adsp,cdsp,modem,a610_zap}.mbn` and `qcom/venus-6.0/venus.mbn`, stages `*.jsn`, `wlanmdsp.mbn`, and `bdwlan*`/`bd84*`, and links WCN3950 (`cmbtfw*.tlv`/`cmnv*.bin`, requested by `qcom,wcn3950-bt`) and WCN3990 (`crbtfw*.tlv`/`crnv*.bin`) Bluetooth firmware directly under `/lib/firmware/updates/qca/` with deterministic per-device BD_ADDR setup via the kernel Bluetooth MGMT socket. Reconciles owned firmware symlinks on every boot so stale slot links never survive a rejected mount or slot switch.
@@ -50,14 +61,15 @@ Follow the phases in order. Keep `xun` experimental until all applicable checks 
 | Charger / Gauge | BQ2589X (`4a84000.i2c@0x6a`) and stock SH366101 gauge (`4a88000.i2c@0x55`, `ti,bq27421` binding) | Check `power-metrics` for battery current, percentage and voltage while charging from a PC. |
 | Wi-Fi / BT | Qualcomm `WCN3990` SNOC Wi-Fi 5 (`ath10k_snoc` via `remoteproc_mpss` + `tqftpserv` + `rmtfs`) + `WCN3950` UART3 BT (`qcom,wcn3950-bt`, `cmbtfw*.tlv`/`cmnv*.bin`) | Verify `wlan0` and `hci0` after `mount-vendor` |
 | GPU / Video | Adreno 610 (`msm` with `separate_gpu_kms=1` -> `/dev/dri/renderD128`) + Venus 6.0 | Verify the render node. The video codec does not work yet: its probe fails and there is no `/dev/video*`, see [README](README.md#video-codec) |
-| Display / Backlight | 11" 1200×1920 IPS LCD + `KTZ8866` backlight (`i2c1@0x11`, `hwen` TLMM GPIO 102) | Confirm the backlight goes dark once Debian starts, and that `display-ctl` works |
+| Display / Backlight | 11" 1200×1920 IPS LCD (Huaxing or BOE, DSI with DSC) + `KTZ8866` backlight (`i2c1@0x11`, `hwen` TLMM GPIO 102) | Confirm the backlight goes dark once the OS starts, and that `display-ctl` works. Record which panel you have |
+| Touchscreen | FocalTech `FT8203` on `spi0`, firmware from the stock `odm` partition | Check `systemctl status xun-firmware.service`, then touch events with `display-ctl on` |
 | Boot Layout | Android Header v4: `boot` (128 MiB) + `init_boot` (8 MiB) + `vendor_boot` (96 MiB) + `dtbo` (24 MiB) | Sizes read from an 8 GB tablet; compare with your own `fastboot getvar all` |
 | USB Fastboot ID | `18d1:d00d` (Xiaomi Qualcomm ABL fastboot) | Confirm in `lsusb` / Device Manager |
 | A/B Boot Control | Qualcomm GPT A/B (`gpt-ab` in `headless_bootctrl.py`) | **Keep `BOOTCTRL_BACKEND="none"` while experimental.** |
 
 ### Non-Negotiable Safety Rules
 1. **NEVER re-lock the bootloader** (`fastboot oem lock` / `fastboot flashing lock`) while any modified image (`boot`, `init_boot`, `vendor_boot`, `dtbo`, or disabled `vbmeta`) is flashed. Re-locking Xiaomi devices with modified partitions bricks the device into recovery/EDL!
-2. **NEVER touch factory calibration, radio, or OEM partitions:** `super`, `modem_a/b`, `bluetooth_a/b`, `dsp_a/b`, `persist`, `cust`, `modemst1`, `modemst2`, `fsg`, `fsc`, `efs`, `xbl*`, `abl*`, `tz*`, `hyp*`. All firmware is read strictly read-only at runtime.
+2. **NEVER touch factory calibration, radio, or OEM partitions:** `super`, `modem_a/b`, `bluetooth_a/b`, `dsp_a/b`, `persist`, `cust`, `modemst1`, `modemst2`, `fsg`, `fsc`, `efs`, `xbl*`, `abl*`, `tz*`, `hyp*`. All firmware is read strictly read-only at runtime, including what `xun-firmware` takes from `odm`, `dsp_<slot>` and `persist`.
 3. **Never write `userdata` until Stage 1 (`SHELL_MODE=1`) boots cleanly.** Remember Android A/B devices share a **single `userdata` partition** across both slots — writing Debian to `userdata` erases Android's user data!
 4. **Never commit proprietary firmware blobs** from `/vendor`, `modem`, `bluetooth`, or stock ROM zips into git.
 
@@ -190,6 +202,7 @@ sudo chmod -R a+rX /opt/headless-phone/mkbootimg
 
 BUILD_MODE=custom kernel/build.sh xun
 SHELL_MODE=1 initramfs/build.sh xun
+# With a BOE panel (untested): PANEL=boe SHELL_MODE=1 initramfs/build.sh xun
 ```
 *(Note: cloning `gitlab.nura.eco/sm6225-mainline/kernels/linux-v.7.2.1.git` on first run can take ~5–10 minutes; subsequent builds reuse `/tmp/headless-build/kernel_mainline_xun`.)*
 
@@ -289,7 +302,7 @@ First verify the DTB, full RAM and eMMC partitions in the Stage 1 USB shell. Wit
      --dry-run --reboot
    ```
    *(You can also log in directly over the `/dev/ttyGS0` USB serial gadget console at any time!)*
-4. After first boot completes, shut down and start from power-off. Connect over SSH (`ssh pixel@xun-node1.local`) and verify core boot health without manual mounts or module loads.
+4. After first boot completes, shut down and start from power-off. Connect over SSH (`ssh admin@xun-node1.local`) and verify core boot health without manual mounts or module loads.
    ```bash
    uname -a
    systemctl --failed                                # Target: 0 failed units
@@ -304,6 +317,19 @@ First verify the DTB, full RAM and eMMC partitions in the Stage 1 USB shell. Wit
    display-ctl status --json
    ```
    Then run `sudo display-ctl default on`, reboot, and confirm that the screen stays on. `sudo display-ctl default off` goes back.
+
+### Arch Linux ARM instead of Debian
+
+Use the same boot images and slot. Build with `rootfs/build.sh --distro arch xun` and pass `--userdata out/xun/rootfs-arch/rootfs-xun-arch.ext4` in step 3. `tools/flash.py` detects Arch from the image. **This erases `userdata` again.** In step 4, also check:
+
+```bash
+cat /etc/headless-phone/distro                    # arch
+nmcli device status                               # wlan0 connected
+systemctl status NetworkManager sshd pacman-init xun-firmware rmtfs tqftpserv --no-pager
+sudo pacman -Syu
+```
+
+Test headless Arch first. The [KDE Plasma example](../../examples/kde-desktop/README.md) is optional and comes after that.
 
 ---
 
@@ -379,6 +405,8 @@ sudo bash examples/frigate/setup.sh --no-camera --dry-run
 ---
 
 ## Phase 5: Promoting `xun` & Submitting Your PR
+
+Debian and Arch are promoted separately. The steps below are for Debian. For Arch, run the same tests on an Arch install, record them under `distros.arch` in `hardware-verification.json` and set `ARCH_VERIFICATION_STATUS="verified"` (see the [checklist appendix](../../docs/device-parity-checklist.md#appendix-optional-second-os-arch-linux-arm)).
 
 Once live hardware testing succeeds, follow Stage 7 for promotion. Same-slot OTA can keep `BOOTCTRL_BACKEND="none"`. Enabling `gpt-ab` requires separate hardware qualification, including read-only inspection with `sudo mark-boot-ok --backend gpt-ab --inspect`, controlled write and read-back tests, and pinning the tested bootloader version.
 

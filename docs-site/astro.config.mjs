@@ -80,6 +80,7 @@ export default defineConfig({
           items: [
             { label: 'All-in-One Frigate AI NVR', slug: 'recipes/frigate-nvr' },
             { label: 'Kismet RF Observer & WIDS', slug: 'recipes/kismet-wids' },
+            { label: 'KDE Plasma Desktop (Arch)', slug: 'recipes/kde-desktop' },
             { label: 'Docker & Headless Hardening', slug: 'recipes/docker-and-hardening' },
           ],
         },

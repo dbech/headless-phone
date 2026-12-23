@@ -4,6 +4,8 @@
 
 **Bare-metal Debian 13 (`trixie`) arm64 + Docker directly on repurposed smartphones** — no VM, no emulation, no Android userspace.
 
+Debian is the default on every device. Devices can also support **Arch Linux ARM** on the same kernel and boot images, starting with the Redmi Pad SE (`xun`, experimental).
+
 Turn cracked-screen or retired Pixel phones into silent, low-power Linux servers that behave like a Raspberry Pi and plug cleanly into USB-C docks or USB-C to Ethernet adaptors.
 
 - **Documentation:** [docs.headless-phone.funnyhat.club](https://docs.headless-phone.funnyhat.club/) ([`docs-site/`](docs-site/README.md))
@@ -22,7 +24,7 @@ Turn cracked-screen or retired Pixel phones into silent, low-power Linux servers
 
 ## Supported Devices
 
-`headless-phone` separates a **device-agnostic Debian arm64 rootfs** from small declarative per-device profiles under `devices/<codename>/`.
+`headless-phone` separates a **device-agnostic arm64 rootfs** (Debian 13, or optionally Arch Linux ARM) from small declarative per-device profiles under `devices/<codename>/`.
 
 | Device | Codename | SoC / Kernel Backend | Status | Notes |
 |---|---|---|---|---|
@@ -31,12 +33,21 @@ Turn cracked-screen or retired Pixel phones into silent, low-power Linux servers
 | **Google Pixel 4** | `flame` | Snapdragon 855 (`sm8150`) / `mainline` (`v7.3.8`) | **Verified live** | Native mainline Linux `7.3.8` + Debian 13 + Docker CE, Header v2 `boot` + `dtbo` (AVB hash footers), `gpt-ab` active-slot `mark-boot-ok` (`c2f2-0.5-8906123`) & same-slot OTA, early OLED off (`GPIO_67`), UFS 2.1, Wi-Fi 5 (`ath10k_snoc`), Bluetooth 5.0/BLE (`hci0`), Adreno 640 headless GPU, Venus 5.4 VPU (`mfc-decode`/`mfc-encode` + Frigate `h264_v4l2m2m`), dual CS35L36 stereo speakers, ST54J NFC, QMI LOC GNSS, PM8150L dual-tone torch, `max1720x` fuel gauge, WebUSB flasher & CI ([guide](devices/flame/README.md)) |
 | **Sony Xperia 1 IV** | `pdx223` | Snapdragon 8 Gen 1 (`sm8450`) / `mainline` (`v7.3.8`) | **Verified live** | Native mainline Linux `7.3.8` + bare-metal Debian 13 (`trixie`) + Docker 29.10, active-slot `gpt-ab` A/B slot-success (`8450-0001_X_Boot_SM8450_LA2.0_U_205` with XBL/ABL boot-chain verification) & same-slot OTA, live-verified WebUSB flasher, UFS 3.1, microSD (`mmc0`), OLED off, Wi-Fi 6E (`ath11k_pci` `wlan0`) + USB-C OTG monitor/injection Wi-Fi modules, Bluetooth 5.2/BLE (`hci0`), NFC (`nfc0`), QMI LOC GNSS, ALSA audio (WCD9385 + CS35L41 amps + AudioReach), Adreno 730 headless GPU (`/dev/dri/renderD128`), torch + RGB LEDs, all 5 buttons, USB-C dual-role + Qi telemetry, ADSP/CDSP/SLPI/FastRPC + opt-in MPSS modem & CI ([guide](devices/pdx223/README.md)) |
 | **Google Pixel 6** | `oriole` | Tensor GS101 / `grapheneos-6.1` (`raviole`) | **Profile ready** | Shares `raviole` Kleaf target & Header v4 layout; awaiting hardware verification (`BOOTCTRL_BACKEND="none"`) |
-| **Xiaomi Redmi Pad SE (11")** | `xun` | Snapdragon 680 (`sm6225`) / `mainline` (`7.2.9`) | **Experimental** | Mainline `sm6225-mainline` 7.2.9 + boot shim; boots Debian on an 8 GB tablet with eMMC, Wi-Fi, Bluetooth, GPU and Docker; video codec not working, flashing the full image set and the 4 and 6 GB models untested; screen off by default (`BOOTCTRL_BACKEND="none"`) ([`devices/xun/BRINGUP-GUIDE.md`](devices/xun/BRINGUP-GUIDE.md)) |
+| **Xiaomi Redmi Pad SE (11")** | `xun` | Snapdragon 680 (`sm6225`) / `mainline` (`7.2.9`) | **Experimental** | Mainline `sm6225-mainline` 7.2.9 + boot shim; Debian and Arch Linux ARM have both booted from RAM on an 8 GB tablet; eMMC, Wi-Fi, Bluetooth and GPU work; video codec not working; flashing the full image set, OTA, WebUSB, the BOE panel and the 4 and 6 GB models untested; screen off by default (`BOOTCTRL_BACKEND="none"`) ([`devices/xun/BRINGUP-GUIDE.md`](devices/xun/BRINGUP-GUIDE.md)) |
 | **Pixel 7–9 & 10a** | `pantah`, `lynx`, `shusky`, `akita`, `caimito`, `tegu`, ... | Tensor GS201–G4 / `grapheneos-6.1` | Planned | Same kernel tree & fragment; Header v4 with separate `init_boot` |
 | **Other Pixel 10 series** | `mustang`, `blazer`, `frankel` | Tensor G5 / `grapheneos-6.18` | Planned | Shares `grapheneos-6.18` Kleaf backend & 5-partition Header v4 layout with `rango` |
 | **Other mainline Linux phones** | e.g. future mainline `gs101` and Snapdragon targets | Upstream Linux (`mainline`) | Planned | Standard `Image`/`Image.gz` + DTBs sharing the same Debian rootfs and flasher |
 
-The Redmi Pad SE can also run **Arch Linux ARM**, as a KDE Plasma tablet or headless: see [`arch/`](arch/README.md).
+### Operating Systems
+
+| OS | Devices | Build |
+|---|---|---|
+| **Debian 13 (`trixie`)** | All (default) | `rootfs/build.sh <device>` |
+| **Arch Linux ARM** | `xun` (experimental) | `rootfs/build.sh --distro arch <device>` |
+
+Both use the same boot images, hardware commands, `admin` user, Docker and `os-upgrade`. Arch keeps its own tools, such as `pacman` and NetworkManager. Each OS has to pass its own tests on real hardware before it counts as verified on a device. There are no Arch images in the GitHub Releases yet, so build them locally: see [`devices/xun/README.md`](devices/xun/README.md#arch-linux-arm).
+
+Both are headless by default. On an Arch device with a working screen, the optional [KDE Plasma example](examples/kde-desktop/README.md) turns it into a tablet or desktop.
 
 ## Quick Start
 
@@ -96,6 +107,9 @@ initramfs/build.sh raven
 
 # 3. Build rootless, secret-free Debian 13 arm64 + Docker rootfs images
 rootfs/build.sh raven
+
+# On devices that support it: Arch Linux ARM instead of Debian
+# rootfs/build.sh --distro arch xun
 ```
 
 *(Substitute `oriole` for Pixel 6, `rango` for Pixel 10 Pro Fold, `flame` for Pixel 4 mainline Header v2, or `pdx223` for Sony Xperia 1 IV mainline Header v4. Local build outputs land in `out/<device>/boot/` and `out/<device>/rootfs/`.)*
@@ -350,6 +364,10 @@ Turn a Sony Xperia 1 IV (`pdx223`), Google Pixel 4 (`flame`), Pixel 6 Pro (`rave
 - Configures metadata & WIDS-only logging (`log_types=kismet`, `kis_log_packets=false`, `dot11_keep_eapol=false`) and includes a lightweight hardware companion (`kismet-companion.service` + `kismet-tui`) for the Sony Xperia 1 IV RGB notification LED (`flashlight rgb`), physical buttons (`hw-buttons`), SSH/serial TUI, and auto-detected `/dev/fb0`/KMS displays.
 - See [examples/kismet/README.md](examples/kismet/README.md) for deployment (`sudo bash examples/kismet/setup.sh --portable`).
 
+### Example Project: KDE Plasma Desktop on Arch ([examples/kde-desktop/](examples/kde-desktop/))
+
+Your device, your space: this is one example of what to do with an Arch install on a device with a screen. `sudo bash examples/kde-desktop/setup.sh` installs KDE Plasma from the Arch packages, with tablet defaults for the Redmi Pad SE (`xun`), and `--uninstall` goes back to headless. The installer has not been run on a device yet. See [examples/kde-desktop/README.md](examples/kde-desktop/README.md).
+
 ## Safety & Recovery
 
 - **A/B slot preservation:** Flash `headless-phone` to one slot (`a` or `b`) while keeping the opposite slot as a known-good boot fallback during kernel iteration. Note that `userdata` is shared across slots — returning to stock Android requires wiping/restoring `userdata` with a factory image.
@@ -364,21 +382,22 @@ Turn a Sony Xperia 1 IV (`pdx223`), Google Pixel 4 (`flame`), Pixel 6 Pro (`rave
 - [docs/architecture.md](docs/architecture.md) — System design, multi-device strategy, boot chain, and hardware notes
 - [docs/device-parity-checklist.md](docs/device-parity-checklist.md) & [AGENTS.md](AGENTS.md) — Required 7-stage feature-parity checklist and contributor/agent invariants for porting new devices
 - [docs/plan.md](docs/plan.md) — Bring-up milestones, verification log, and hardware roadmap
-- `devices/<codename>/` — Per-device kernel/boot profiles (`device.env`, `modules.boot`, `kernel.fragment`) and device guides ([`devices/rango/README.md`](devices/rango/README.md), [`devices/flame/README.md`](devices/flame/README.md), [`devices/pdx223/README.md`](devices/pdx223/README.md))
-- `kernel/`, `initramfs/`, `rootfs/` — Reproducible kernel, Header v4 boot image, and Debian rootfs builders
+- `devices/<codename>/` — Per-device kernel/boot profiles (`device.env`, `modules.boot`, `kernel.fragment`) and device guides ([`devices/rango/README.md`](devices/rango/README.md), [`devices/flame/README.md`](devices/flame/README.md), [`devices/pdx223/README.md`](devices/pdx223/README.md), [`devices/xun/README.md`](devices/xun/README.md)), with optional files for one device (`overlay/`) or for Arch on it (`arch/`)
+- `kernel/`, `initramfs/`, `rootfs/` — Reproducible kernel, Header v4 boot image, and rootfs builders (Debian, and Arch Linux ARM in `rootfs/arch/`)
 - `packages/`, `apt/` — Pixel-aware Debian arm64 package builders (`packages/btop/` patched from upstream `btop v1.4.8` with GS101 Mali / Tensor G5 PowerVR GPU, Edge TPU `abrolhos`/`buenos`, ODPM rail watts, cluster thermal including `BIG_MID`, and USB-PD telemetry) and GPG-signed static APT repository builder (`apt/build_repo.py`) published to GitHub Pages
 - `tools/` — Cross-platform host tools (`flash.py`, `mkconfig.py`, `update-firmware.py`) and pure-C Binder-free shims/workers for Tensor Edge TPU (`tools/tpu/`), Pixel camera ISP (`tools/camera/`), Mali-G78 OpenCL (`tools/gpu/`), AoC USF sensors (`tools/sensors/`), and BCM47765 GNSS (`tools/gnss/`)
 - `web/` — WebUSB browser flasher, first-boot setup installer, reproducible WASM `libext2fs`/`zstd` modules, and Cloudflare Pages Functions release proxy ([web/README.md](web/README.md))
-- `examples/` — End-to-end example projects, including [Frigate NVR on Tensor Edge TPU + internal camera](examples/frigate/) and [Kismet RF observer & WIDS](examples/kismet/)
+- `examples/` — End-to-end example projects, including [Frigate NVR on Tensor Edge TPU + internal camera](examples/frigate/), [Kismet RF observer & WIDS](examples/kismet/) and [KDE Plasma desktop on Arch](examples/kde-desktop/)
 - `tests/` — Unit test suite (`python -m unittest discover -s tests -v`)
 
 ## Licensing
 
 - **Original `headless-phone` repository:** Build scripts, initramfs `init`, host tools, rootfs overlay units/configs, and documentation authored in this repository are licensed under the [GNU Affero General Public License v3.0 only (`AGPL-3.0-only`)](LICENSE).
-- **Kernel patches (`kernel/patches/`):** Patches targeting the Linux kernel are licensed under **GPL-2.0-only**, matching the Linux kernel.
+- **Kernel patches (`kernel/patches/`, `devices/<codename>/patches/`):** Patches targeting the Linux kernel are licensed under **GPL-2.0-only**, matching the Linux kernel.
 - **Published binary artifacts (CI & GitHub Releases):** Prebuilt boot bundles (`headless-phone-boot-<device>.tar.zst`) and Debian rootfs images (`userdata-<device>.simg.zst`) redistribute third-party open-source software under their respective licenses, accompanied by complete corresponding source archives from the same download location:
   - **Linux kernel, DTBs, and kernel modules (`GPL-2.0-only`):** Built from pinned GrapheneOS `kernel_pixel_6.1` + `kernel_common-6.1` (GS101), `kernel_pixel` `17-qpr2-muzel` + `kernel_common-6.18` (Tensor G5 `rango`, Linux `6.18.66 LTS`), or upstream stable mainline Linux `v7.3.8` (`flame` / `pdx223`) commits plus `kernel/patches/` (`kernel/patches/grapheneos-6.18/` for 6.18; `devices/<codename>/patches/` for mainline) and `kernel/headless.fragment` (+ optional `devices/<codename>/kernel.fragment`). Every CI boot artifact and GitHub Release uploads the complete patched kernel + out-of-tree module + build source archive (`kernel-source-<device>.tar.zst`, including resolved `kernel.config`, `build-info.txt`, `VERSIONS.env`, `headless.fragment`, and `patches/`), alongside `SOURCES-AND-LICENSES-boot-<device>.txt` (also embedded inside the boot bundle).
   - **BusyBox (`GPL-2.0-only` / `GPL-2.0`) & `e2fsck` (`e2fsprogs`, `GPL-2` / `LGPL-2` / `LGPL-2.1` / `BSD-3-Clause`):** Initramfs embeds Ubuntu Ports `busybox-static:arm64` and pinned `e2fsck-static:arm64` (version & SHA-256 pinned in `kernel/VERSIONS.env` for boot-time ext4 check/repair); complete Debian/Ubuntu copyright files and full license texts (`GPL-2`, `LGPL-2`, `LGPL-2.1`) ship inside every boot bundle under `licenses/`, and their exact matching source packages (`busybox-source-<device>.tar.zst` and `e2fsprogs-source-<device>.tar.zst` covering `e2fsprogs` plus statically linked `util-linux` `libblkid`/`libuuid` and `glibc`) are uploaded alongside every boot bundle artifact and attached to every GitHub Release.
   - **Debian 13 (`trixie`) & Docker Engine (`GPL`/`LGPL`/`Apache-2.0`/`MIT`/`BSD`, plus Debian `non-free-firmware` for `firmware-realtek`):** Every rootfs artifact and GitHub Release includes `rootfs-debian-source-<device>.tar` containing the exact matching Debian `main` source packages (`.dsc`, `.orig.tar.*`, `.debian.tar.*`) for every installed Debian `main` package, plus `SOURCES-AND-LICENSES-rootfs-<device>.txt` containing the complete installed `dpkg` binary-to-source package manifest, Debian `deb-src` URLs, and Apache-2.0 Docker CE upstream source repositories.
+  - **Arch Linux ARM:** Not published in releases yet. Local builds write a package and license inventory (`SOURCES-AND-LICENSES-rootfs-<device>-arch.txt`) and archive the locally built sources. If you distribute an Arch image yourself, you have to provide the complete corresponding source for its GPL and other copyleft packages; the inventory alone is not enough.
   - **Pixel-aware `btop` (`Apache-2.0`):** Preinstalled in fresh rootfs images and published via the GPG-signed `headless-phone` APT repository (`https://dbech.github.io/headless-phone/apt/`). Built from pinned upstream `aristocratos/btop` (`v1.4.8`) plus `packages/btop/src/btop_pixel.hpp` and `packages/btop/patches/` (all `Apache-2.0`).
   - **Proprietary Android `/vendor` and `super` binaries are never redistributed:** stock `/vendor` firmware and bionic runtime files remain on the device's own `super` partition and are read strictly read-only at runtime.

@@ -95,6 +95,33 @@ Every official release artifact is built reproducibly from source using three sc
 
 *(Substitute `oriole` for Pixel 6, `rango` for Pixel 10 Pro Fold, `flame` for Pixel 4 Header v2 mainline, or any custom profile under `devices/<codename>/`.)*
 
+## Arch Linux ARM Rootfs
+
+Devices with `arch` in `SUPPORTED_DISTROS` (so far the experimental `xun`) can also be built with Arch Linux ARM. Kernel and boot images are the same as for Debian; only the last step differs:
+
+```bash
+kernel/build.sh xun
+initramfs/build.sh xun                  # Huaxing panel (default)
+# PANEL=boe initramfs/build.sh xun      # BOE panel (untested)
+rootfs/build.sh --distro arch xun
+```
+
+The output goes to `out/xun/rootfs-arch/`:
+
+| File | Purpose |
+|---|---|
+| `rootfs-xun-arch.ext4` | Raw image, for flashing with Wi-Fi or SSH settings |
+| `userdata-xun-arch.simg` | Sparse image |
+| `headless-phone-system-xun-arch.tar.zst` | System bundle for [`os-upgrade`](/operations/ota-updates/) |
+| `pacman-manifest-xun-arch.tsv` | Installed packages with version and license |
+| `SOURCES-AND-LICENSES-rootfs-xun-arch.txt` | Source and license report |
+| `rootfs-arch-local-source-xun.tar.zst` | Sources of the packages built locally |
+
+- **Host tools:** `unshare`, `gpg`, `gpgv`, `curl`, `git`, `zstd`, `python3`, `mkfs.ext4` and `img2simg`, and on x86_64 also `qemu-user-static` with `binfmt_misc`. No `mmdebstrap` is needed.
+- **Supply chain:** the build downloads the Arch Linux ARM tarball and checks its signature against the pinned key in `rootfs/arch/keys/alarm-builder.asc` before it unpacks anything. `pacman` checks every package signature. Local PKGBUILDs pin their git sources to a commit and list the SHA-256 of every local file.
+- **Not included:** the Pixel hardware workers (`BUILD_*_RUNTIME`) and the Pixel-aware `btop`. The Arch build does not support them yet.
+- **Not reproducible bit for bit:** Arch is a rolling release, so a later build contains newer packages.
+
 ## Build Environment Variables
 
 ### `kernel/build.sh`
@@ -116,6 +143,7 @@ Every official release artifact is built reproducibly from source using three sc
 | Variable | Default | Description |
 |---|---|---|
 | `SHELL_MODE` | `0` | Set `1` to append `headless.shell=1` so Stage 1 drops straight into the USB CDC ACM BusyBox recovery shell without mounting `userdata`. |
+| `PANEL` | *(empty)* | Display module, on devices that list several in `PANEL_DTBS`. Packs that DTB instead of `DTB_FILES`; for example `huaxing` or `boe` on `xun`. |
 | `BUSYBOX_ARM64` | `/opt/headless-phone/arm64/busybox` | Path to static arm64 BusyBox binary. |
 | `E2FSCK_ARM64` | `/opt/headless-phone/arm64/e2fsck` | Path to a statically linked AArch64 ELF `e2fsck` binary (`e2fsck-static:arm64`, pinned in `kernel/VERSIONS.env`) for boot-time ext4 check/repair in Stage 1 initramfs. Set `E2FSCK_ARM64=""` (with `REQUIRE_E2FSCK=0`) to omit it locally. |
 | `REQUIRE_E2FSCK` | `0` (`1` in CI) | Set `1` to fail closed if `E2FSCK_ARM64` is missing or not executable. |
@@ -128,9 +156,11 @@ Every official release artifact is built reproducibly from source using three sc
 
 | Variable | Default | Description |
 |---|---|---|
-| `INSTALL_DOCKER` | `1` | Set `0` to build a slim Debian rootfs without Docker Engine. |
+| `DISTRO` | `debian` | `debian` or `arch`, the same as `--distro`. |
+| `ALARM_URL` | dotsrc.org mirror | Arch only. Another mirror or a local `file://` copy of the root tarball, with its `.sig` next to it. The signature is always checked. |
+| `INSTALL_DOCKER` | `1` | Set `0` to build a slim rootfs without Docker Engine. |
 | `BOOTSTRAP_MODE` | `auto` | `auto` (`root` if UID 0 else `unshare`), `unshare`, or `root`. |
-| `ROOTFS_SIZE` | `2048M` | Initial ext4 image size (expanded online to fill `userdata` on first boot). |
+| `ROOTFS_SIZE` | `2048M` (`3584M` on Arch) | Initial ext4 image size (expanded online to fill `userdata` on first boot). |
 | `DEFAULT_USER` / `DEFAULT_PASS` | `admin` / `headless` | Default admin credentials (`<= v0.6.0` used `pixel`; override at flash time via `cloud-init`). |
 | `BUILD_{TPU,CAMERA,GPU,SENSORS,GNSS}_RUNTIME` | `1` on `gs101`/`lga`, `0` otherwise | Toggle compiling pure-C arm64 bionic shims & workers. |
 | `BUILD_{LM,VPU,GXP}_RUNTIME` | `1` on `lga`, `0` otherwise | Toggle compiling Tensor G5 LiteRT-LM, WAVE6 VPU, and GXP Aurora DSP workers & shims. |
@@ -153,5 +183,6 @@ python3 -m unittest discover -s tests -p "test_*.py" -v
 ## Licensing & Complete Corresponding Source
 
 - **Original repository files:** `AGPL-3.0-only`
-- **Kernel patches (`kernel/patches/`):** `GPL-2.0-only`
+- **Kernel patches (`kernel/patches/`, `devices/<codename>/patches/`):** `GPL-2.0-only`
 - **Published releases:** Every CI run and GitHub Release uploads matching source archives alongside binary assets (`kernel-source-<device>.tar.zst`, `busybox-source-<device>.tar.zst`, `e2fsprogs-source-<device>.tar.zst`, `rootfs-debian-source-<device>.tar`, `SOURCES-AND-LICENSES-*.txt`) and never redistributes proprietary Android `/vendor` or `super` binaries.
+- **Arch Linux ARM images:** Not published yet. If you distribute one, you have to provide the complete corresponding source for the exact GPL and other copyleft packages in it, with patches and build scripts. The report and source archive from the build are a start, but they are not enough: Arch is a rolling release, so links to upstream PKGBUILDs soon point to other versions.

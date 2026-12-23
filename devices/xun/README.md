@@ -1,11 +1,11 @@
 # Xiaomi Redmi Pad SE (`xun` / Qualcomm SM6225)
 
-> **Status: Experimental — boots Debian 13 on an 8 GB tablet** (see [Hardware Status](#hardware-status)). The 4 and 6 GB models use the same code but are untested.
+> **Status: Experimental, for both Debian 13 and Arch Linux ARM.** Both have booted from RAM on one 8 GB tablet with the Huaxing panel (see [Hardware Status](#hardware-status)). Not tested: a full `userdata` flash, a cold boot, the 4 and 6 GB models, the BOE panel, OTA updates and the WebUSB install.
 > Taking over this port with a physical Xiaomi Redmi Pad SE 11"? Start with **[`BRINGUP-GUIDE.md`](BRINGUP-GUIDE.md)** for the full step-by-step triage, unlock, Stage 1 bring-up, and verification playbook.
 
-To use the tablet as a tablet, with its screen, touch and sound, see [Arch Linux ARM with KDE Plasma](../../arch/README.md).
+Debian 13 is the default OS. The same kernel and boot images also run [Arch Linux ARM](#arch-linux-arm). To use the tablet as a tablet, with its screen, touch and sound, add the optional [KDE Plasma example](../../examples/kde-desktop/README.md) to an Arch install.
 
-Mainline Linux (`sm6225-mainline` `7.2.9`) + bare-metal Debian 13 (`trixie`) arm64 + Docker profile for the **Xiaomi Redmi Pad SE 11"** (2023, codename `xun`, models `23073RPBFG` / `23073RPBFC`, Qualcomm Snapdragon 680 / SM6225 "Khaje", 4/6/8 GiB RAM, 128/256 GiB eMMC 5.1, microSD, Wi-Fi 5).
+Mainline Linux (`sm6225-mainline` `7.2.9`) + bare-metal Debian 13 (`trixie`) or Arch Linux ARM + Docker profile for the **Xiaomi Redmi Pad SE 11"** (2023, codename `xun`, models `23073RPBFG` / `23073RPBFC`, Qualcomm Snapdragon 680 / SM6225 "Khaje", 4/6/8 GiB RAM, 128/256 GiB eMMC 5.1, microSD, Wi-Fi 5).
 
 *(Not compatible with the 2024 **Redmi Pad SE 8.7** MediaTek Helio G85 models `flare` / `spark`.)*
 
@@ -20,7 +20,13 @@ Patches under [`patches/`](patches/) keep upstreamable hardware enablement clean
 5. [`0005-ASoC-wcd937x-bound-the-DT-channel-mapping-to-the-cha.patch`](patches/0005-ASoC-wcd937x-bound-the-DT-channel-mapping-to-the-cha.patch) — *(backport)* Mainline fix: keeps the WCD9370 driver inside its channel mapping array.
 6. [`0006-power-supply-bq25890-accept-the-BQ2589X-of-Xiaomi-ta.patch`](patches/0006-power-supply-bq25890-accept-the-BQ2589X-of-Xiaomi-ta.patch) — *(upstreamable)* The charger has the registers of the BQ25890 but reports part number 4. Only that number is added.
 7. [`0007-arm64-dts-qcom-sm6225-xun-add-sound-battery-gauge-an.patch`](patches/0007-arm64-dts-qcom-sm6225-xun-add-sound-battery-gauge-an.patch) — *(upstreamable)* Device tree nodes for the amplifiers, the WCD9370 codec, AudioReach, the battery gauge and the charger.
-8. [`0008-arm64-dts-qcom-sm6225-xun-xiaomi-abl-compat.patch`](patches/0008-arm64-dts-qcom-sm6225-xun-xiaomi-abl-compat.patch) — *(downstream Xiaomi ABL only)* Adds a `/memory` placeholder that the boot shim fills in, plus the IDs and nodes ABL looks for in a `vendor_boot` DTB.
+8. [`0008-clk-qcom-dispcc-sm6375-make-the-SM6225-variant-usabl.patch`](patches/0008-clk-qcom-dispcc-sm6375-make-the-SM6225-variant-usabl.patch) — *(upstreamable)* Builds the display clock controller driver for SM6225 and adds the halt registers it lacked.
+9. [`0009-drm-msm-dsi-support-more-than-one-DSC-slice-per-pack.patch`](patches/0009-drm-msm-dsi-support-more-than-one-DSC-slice-per-pack.patch) — *(upstreamable)* Lets a DSI panel driver ask for several DSC slices in one packet. These panels expect both 600 pixel slices of a line together.
+10. [`0010-drm-panel-add-the-Xiaomi-Redmi-Pad-SE-11-panels.patch`](patches/0010-drm-panel-add-the-Xiaomi-Redmi-Pad-SE-11-panels.patch) — *(upstreamable)* Panel driver for the Huaxing and BOE modules, 1200×1920 at 90 Hz. Only Huaxing has been tested.
+11. [`0011-Input-add-FocalTech-FT8203-SPI-touchscreen-driver.patch`](patches/0011-Input-add-FocalTech-FT8203-SPI-touchscreen-driver.patch) — Touchscreen driver, based on the GPL-2.0-only driver of [redmi_pad_se_xun_linux](https://github.com/xushengfeng/redmi_pad_se_xun_linux).
+12. [`0012-remoteproc-qcom-q6v5-do-not-log-repeated-handovers.patch`](patches/0012-remoteproc-qcom-q6v5-do-not-log-repeated-handovers.patch) — Turns a harmless error into a debug message. The ADSP triggers it about five times a second while a motion sensor is read.
+13. [`0013-arm64-dts-qcom-sm6225-xun-add-display-panel-and-touchscreen.patch`](patches/0013-arm64-dts-qcom-sm6225-xun-add-display-panel-and-touchscreen.patch) — *(upstreamable)* Panel and touchscreen nodes. `sm6225-xiaomi-xun.dts` describes the Huaxing module; `sm6225-xiaomi-xun-boe.dts` changes the two properties that differ for BOE.
+14. [`0014-arm64-dts-qcom-sm6225-xun-xiaomi-abl-compat.patch`](patches/0014-arm64-dts-qcom-sm6225-xun-xiaomi-abl-compat.patch) — *(downstream Xiaomi ABL only, always last)* Adds a `/memory` placeholder that the boot shim fills in, plus the IDs and nodes ABL looks for in a `vendor_boot` DTB.
 
 ## Boot Shim and RAM Size
 
@@ -49,7 +55,7 @@ Stock Xiaomi SM6225 (Khaje) Header v4 ABL boots:
 
 ## Screen
 
-The screen is off by default, as on every other device. The kernel keeps the bootloader's framebuffer (`simple-framebuffer`, 1200×1920 at `0x5c000000`) with a text console on it, so boot messages stay visible until Debian starts. Then `display-off@.service` turns off the KTZ8866 backlight (`i2c1@0x11`, enable GPIO 102).
+The screen is off by default, as on every other device, under Debian and Arch. The kernel starts on the bootloader's framebuffer (`simple-framebuffer`, 1200×1920 at `0x5c000000`) with a text console on it, so boot messages stay visible until the OS starts. The panel driver (patches `0008`–`0010` and `0013`) takes over when `mount-vendor` loads `msm`. `display-off@.service` turns the screen and its KTZ8866 backlight (`i2c1@0x11`, enable GPIO 102) off.
 
 To use the screen, turn it on from the running tablet:
 
@@ -59,9 +65,31 @@ sudo display-ctl off
 sudo display-ctl default on           # on at every boot; "off" or "reset" goes back
 ```
 
+### Panel Variants
+
+The tablet comes with a Huaxing or a BOE display module. Each needs its own panel timing and touchscreen firmware, so each has its own DTB (`PANEL_DTBS` in [`device.env`](device.env)). `kernel/build.sh xun` builds both. `initramfs/build.sh` packs one of them into `boot.img`:
+
+```bash
+initramfs/build.sh xun              # Huaxing (default, tested)
+PANEL=boe initramfs/build.sh xun    # BOE (untested)
+```
+
+If the screen goes black once the OS starts and `display-ctl on` does not bring it back, try the other variant with `fastboot boot`, which writes nothing.
+
+### Device Overlay
+
+[`overlay/`](overlay/) goes into both the Debian and the Arch image, on top of the shared [`rootfs/overlay/`](../../rootfs/overlay/):
+
+- **`xun-firmware.service`** runs after `mount-vendor`. It mounts the stock `odm` partition read-only, links the touchscreen firmware from there and then loads the touchscreen driver. If `hexagonrpcd` is installed, it also mounts `dsp_<slot>` and `persist` read-only for a moment and copies the settings and calibration of the motion and light sensors to `/var/lib/xun-firmware/adsp`, once. The files stay on the tablet and nothing is written to the stock partitions. Only the Arch image has `hexagonrpcd`, so Debian has touch but no sensors.
+- **ALSA UCM2 profiles** describe the speakers, headphones and microphones for PipeWire and other desktop audio software.
+- **udev rules** set the sensor type and orientation, keep the microphone codec awake, hide the stock partitions from file managers and leave the ADSP stopped after a crash, because the sound driver does not survive its restart.
+- **Suspend is disabled** (`sleep.conf.d`), because it is untested on this tablet.
+
 ## Hardware Status
 
 sto0ka tested the 8 GB model with `fastboot boot` and a fresh Debian rootfs in a directory on `userdata`. The initial tests used `7a414fb` and the screen tests used `8417731`. [The audio and power tests](https://github.com/dbech/headless-phone/pull/31#issuecomment-7994143038) used the code in `fd256fa` and `209fbe2` after a warm reboot. That boot lacked Wi-Fi settings and had one failed unit, `systemd-networkd-wait-online`.
+
+The table is about Debian. Its tests are older than the panel and touchscreen patches (`0008`–`0013`), so its screen row describes the bootloader's framebuffer. For Arch, see [What Worked on Arch](#what-worked-on-arch).
 
 | Subsystem | Status | Evidence |
 |---|---|---|
@@ -79,8 +107,8 @@ sto0ka tested the 8 GB model with `fastboot boot` and a fresh Debian rootfs in a
 | Speakers and microphone | Playback and recording passed | [sto0ka heard speech at both ends of a five-second recording](#audio). Sound card detection at boot has been intermittent. |
 | Vibration motor | Absent on the tested 8 GB tablet | [sto0ka found no vibrator in either stock xun overlay or the Android vendor configuration](https://github.com/dbech/headless-phone/pull/31#issuecomment-7991440857). A 1.5 s pulse on PM6125 GPIO 8 produced no vibration. [Notebookcheck](https://www.notebookcheck.net/Xiaomi-Redmi-Pad-SE-Tablet-review-Downgrade-instead-of-improvement.792534.0.html) also reports no motor on the 11-inch model. |
 | microSD, buttons, Hall switch | Not tested | |
-| Flashing the full image set, install on `userdata`, start from power-off, OTA, WebUSB | Not tested | |
-| 4 and 6 GB models | Not tested | |
+| Flashing the full image set, install on `userdata`, start from power-off, OTA, WebUSB | Not tested | Neither Debian nor Arch |
+| 4 and 6 GB models, BOE panel | Not tested | |
 
 ## Audio
 
@@ -128,7 +156,11 @@ initramfs/build.sh xun
 
 # 3. Build Debian 13 (trixie) arm64 + Docker rootfs
 rootfs/build.sh xun
+# or Arch Linux ARM + Docker, with the same boot images
+rootfs/build.sh --distro arch xun
 ```
+
+For the BOE panel, use `PANEL=boe initramfs/build.sh xun` in step 2.
 
 ### First-Time Install (Disables AVB on Inactive Slot + Writes `userdata`)
 
@@ -151,3 +183,72 @@ python3 tools/flash.py \
 ### Routine Kernel / OS Upgrades
 
 Once Debian is installed and verified, upgrade with `sudo os-upgrade apply --boot-bundle headless-phone-boot-xun.tar.zst --kernel-only` (or `--release latest` once promoted to releases). For manual boot-only flashes via `tools/flash.py`, always extract the matching `out/xun/boot/modules-<kver>.tar.zst` onto the tablet (`sudo tar --keep-directory-symlink --zstd -xf modules-<kver>.tar.zst -C /`) before rebooting so `ath10k_snoc` and other modules stay in sync.
+
+## Arch Linux ARM
+
+Arch is an alternative to Debian on `userdata`, not an addition to it. It uses the same kernel, boot images, hardware commands, `mount-vendor`, `os-upgrade` and `admin` user. The rest is normal Arch Linux ARM: `pacman`, NetworkManager and zram.
+
+### Build
+
+Run steps 1 and 2 of [Build and Flash](#build-and-flash), then:
+
+```bash
+rootfs/build.sh --distro arch xun
+```
+
+The host needs `unshare`, `gpg`, `curl`, `git`, `zstd`, `mkfs.ext4` and `img2simg`, and on x86-64 also `qemu-user-static` with binfmt_misc. The output is in `out/xun/rootfs-arch/`: `rootfs-xun-arch.ext4`, `userdata-xun-arch.simg`, `headless-phone-system-xun-arch.tar.zst` and the source and license reports. [`arch/`](arch/) adds what this tablet needs: firmware packages, a PKGBUILD for `rmtfs`, `tqftpserv` and `hexagonrpcd`, and Wi-Fi settings.
+
+### Flash
+
+> **WARNING:** `--userdata` erases the shared `userdata` partition, as with Debian. This install has not been tested on a tablet.
+
+Generate `vbmeta-disabled.img` as in [First-Time Install](#first-time-install-disables-avb-on-inactive-slot--writes-userdata), then preview:
+
+```bash
+python3 tools/flash.py \
+  --boot-dir out/xun/boot \
+  --slot "${TEST_SLOT}" \
+  --vbmeta out/xun/boot/vbmeta-disabled.img \
+  --userdata out/xun/rootfs-arch/rootfs-xun-arch.ext4 \
+  --distro arch \
+  --hostname xun-arch \
+  --wifi-ssid "YourNetwork" \
+  --wifi-psk "YourPassphrase" \
+  --ssh-key ~/.ssh/id_ed25519.pub \
+  --dry-run --reboot
+```
+
+`tools/flash.py` reads the OS from `/etc/headless-phone/distro` in the image and writes the Wi-Fi settings as a NetworkManager profile. `--distro arch` is optional: it refuses an image that is not Arch.
+
+### Use
+
+- Log in as `admin` with the password `headless`, unless you changed them while flashing.
+- **Wi-Fi:** `sudo nmcli device wifi connect "YourNetwork" --ask`. Without a network, use the USB serial console. Protected management frames (802.11w) are off, because the chip receives nothing with them on. A WPA3-only network needs them, so use WPA2 or a mixed WPA2/WPA3 network.
+- **Updates:** `sudo pacman -Syu` for Arch packages. The kernel is not an Arch package; it comes with `os-upgrade`, as on Debian.
+- **Desktop:** `sudo bash examples/kde-desktop/setup.sh` installs KDE Plasma in tablet mode. See [`examples/kde-desktop/`](../../examples/kde-desktop/README.md).
+
+### What Worked on Arch
+
+sto0ka tested headless Arch and KDE Plasma on the 8 GB tablet with the Huaxing panel. Both started from RAM without a failed service, with the root filesystem unpacked into a directory on `userdata`. Those images came from the original standalone Arch port. **Images from `rootfs/build.sh --distro arch` and the current `examples/kde-desktop/setup.sh` have not been run on a tablet yet.**
+
+| Subsystem | Result |
+|---|---|
+| Screen, brightness, GPU | Worked |
+| Touch, on-screen keyboard | Worked |
+| Rotation (accelerometer) | Worked |
+| Wi-Fi | Worked, without 802.11w |
+| Bluetooth | Finds devices; pairing untested |
+| Speakers, internal microphone | Worked |
+| Headphones, headset microphone | Set up, untested |
+| Battery level, charging from USB | Worked |
+| Clock | Kept across restarts and corrected over the network; the hardware clock cannot be set |
+| Video codec | Does not work, see [Video Codec](#video-codec); the CPU decodes video |
+| Cameras | Not supported |
+| Suspend | Untested and disabled |
+
+## Credits and Licenses
+
+- **[sto0ka](https://github.com/sto0ka)** wrote the Arch Linux ARM port with its display, touchscreen and sensor support, and did the hardware testing on this page.
+- **[xushengfeng/redmi_pad_se_xun_linux](https://github.com/xushengfeng/redmi_pad_se_xun_linux)** is the source of the FS1815 amplifier driver (`0004`), the basis of the FT8203 touchscreen driver (`0011`) and of parts of the device tree (GPL-2.0-only), and of the audio topology (BSD-3-Clause).
+
+These files keep their own license headers. Kernel patches are GPL-2.0-only. No vendor firmware is included or downloaded.
