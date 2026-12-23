@@ -100,17 +100,28 @@ export function CliExportDialog({
   }, [open, customize, validation.valid, config, seedOptions, revealSecrets]);
 
   const nodeYaml = useMemo(
-    () => (open && customize ? buildFlashPyNodeYaml(config, { maskSecrets: !revealSecrets, device }) : null),
-    [open, customize, config, revealSecrets, device]
+    () =>
+      open && customize
+        ? buildFlashPyNodeYaml(config, { maskSecrets: !revealSecrets, device, selectedReleaseTag })
+        : null,
+    [open, customize, config, revealSecrets, device, selectedReleaseTag]
   );
   const gaps = useMemo(
-    () => (customize ? getNodeYamlUnsupportedSettings(config, { device }) : []),
-    [customize, config, device]
+    () => (customize ? getNodeYamlUnsupportedSettings(config, { device, selectedReleaseTag }) : []),
+    [customize, config, device, selectedReleaseTag]
   );
   const kismetPostBootCommand = useMemo(
-    () => (customize && device.supportsKismet && config.kismet.enabled && validation.valid ? buildKismetPostBootCommand(config) : null),
-    [customize, device.supportsKismet, config, validation.valid]
+    () =>
+      customize && device.supportsKismet && config.kismet.enabled && validation.valid
+        ? buildKismetPostBootCommand(config, { selectedReleaseTag })
+        : null,
+    [customize, device.supportsKismet, config, validation.valid, selectedReleaseTag]
   );
+  const localUnresolvedNoCreds =
+    customize &&
+    imageSelection.mode === "local" &&
+    !config.password &&
+    validation.parsedSshKeys.length === 0;
   const localCliInfo = useMemo(() => {
     if (imageSelection.mode !== "local") return undefined;
     const loc = imageSelection.local;
@@ -187,11 +198,21 @@ export function CliExportDialog({
                   </button>
                 </div>
 
+                {localUnresolvedNoCreds && (
+                  <p className="text-sm text-warn">
+                    Local image mode assumes a current <code>v0.7.0+</code> rootfs (default user <code>admin</code>). If
+                    you are flashing an older local <code>≤ v0.6.0</code> rootfs (default user <code>pixel</code>), add an
+                    SSH public key or password before exporting so login works on any image version.
+                  </p>
+                )}
+
                 <ExportBlock
                   title="node.yaml"
                   text={nodeYaml}
-                  copyText={() => buildFlashPyNodeYaml(config, { device })}
-                  onDownload={() => downloadTextFile("node.yaml", buildFlashPyNodeYaml(config, { device }))}
+                  copyText={() => buildFlashPyNodeYaml(config, { device, selectedReleaseTag })}
+                  onDownload={() =>
+                    downloadTextFile("node.yaml", buildFlashPyNodeYaml(config, { device, selectedReleaseTag }))
+                  }
                 />
                 {gaps.length > 0 && (
                   <div className="text-sm text-warn">

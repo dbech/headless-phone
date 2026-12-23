@@ -1,4 +1,4 @@
-import type { ComponentProps } from "react";
+import type { ComponentProps, SetStateAction } from "react";
 import type { ConfigValidationResult, HeadlessConfig } from "../config/schema";
 import { DEVICE_CATALOG } from "../types/devices";
 import { FirstBootSettings } from "./FirstBootSettings";
@@ -9,7 +9,7 @@ type ImageSourceProps = ComponentProps<typeof ImageSource>;
 
 interface Props extends ImageSourceProps {
   config: HeadlessConfig;
-  onConfigChange: (next: HeadlessConfig) => void;
+  onConfigChange: (next: SetStateAction<HeadlessConfig>) => void;
   validation: ConfigValidationResult;
   frigateBlockedTag: string | null;
   selectedReleaseTag?: string | null;
@@ -53,6 +53,7 @@ export function ConfigureStep({
           validation={validation}
           frigateBlockedTag={frigateBlockedTag}
           selectedReleaseTag={selectedReleaseTag}
+          releases={imageProps.releases}
         />
       )}
 

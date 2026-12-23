@@ -12,7 +12,7 @@ import { Aside } from '@astrojs/starlight/components';
 Every release image ships with `docker-ce` (`29.10.1`), `docker-ce-cli`, `containerd.io`, `docker-buildx-plugin`, and `docker-compose-plugin` configured with `/etc/apt/sources.list.d/docker.sources` so `sudo apt update && sudo apt upgrade` keeps Docker current on-device — verified live on both Pixel 6 Pro (`raven`, Linux `6.1`) and Pixel 10 Pro Fold (`rango`, Linux `6.18.66 LTS`) with `overlayfs` and unified cgroup v2.
 
 - **Kernel features baked in (`=y`):** Full container namespaces (`PID_NS`, `USER_NS`, `IPC_NS`, `UTS_NS`, `NET_NS`, `SYSVIPC`), unified **cgroups v2** (`systemd.unified_cgroup_hierarchy=1`, `CGROUP_BPF`, `CGROUP_PIDS`, `CFS_BANDWIDTH`), **OverlayFS**, **`nftables` / `iptables-nft` + IPVS + IPv4/IPv6 NAT**, `BRIDGE_NETFILTER`, `VXLAN`, `MACVLAN`, `IPVLAN`, and `SECCOMP_FILTER`.
-- **Non-root Docker access:** The default user (`pixel`, or your custom `cloud-init` admin user) is automatically added to the `docker` group.
+- **Non-root Docker access:** The default user (`admin`, or `pixel` on `<= v0.6.0` images / your custom `cloud-init` admin user) is automatically added to the `docker` group.
 
 Verify Docker health anytime:
 
@@ -50,7 +50,7 @@ sudo sshd -t && sudo systemctl reload ssh
 sudo sshd -T | grep -i passwordauthentication  # should print: passwordauthentication no
 ```
 
-Also change or lock the default `pixel` password (`passwd pixel` or `sudo passwd -l pixel` if you don't need serial `ttyGS0` password login).
+Also change or lock the default `admin` password (`passwd admin` or `sudo passwd -l admin` if you don't need serial `ttyGS0` password login).
 
 ### 2. Enable a Docker-Safe `nftables` Host Firewall
 

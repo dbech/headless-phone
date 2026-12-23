@@ -18,6 +18,8 @@ interface Props {
   needsBootloaderGate: boolean;
   needsVbmetaGate: boolean;
   needsExperimentalGate: boolean;
+  autoBootctrlSupport?: boolean | null;
+  selectedReleaseTag?: string | null;
   gatesSatisfied: boolean;
   bootloaderRiskAcked: boolean;
   vbmetaAttested: boolean;
@@ -49,6 +51,8 @@ export function ConnectStep({
   needsBootloaderGate,
   needsVbmetaGate,
   needsExperimentalGate,
+  autoBootctrlSupport,
+  selectedReleaseTag,
   gatesSatisfied,
   bootloaderRiskAcked,
   vbmetaAttested,
@@ -263,13 +267,23 @@ export function ConnectStep({
               <CheckRow status={preflight.isUserspace ? "fail" : "pass"}>
                 {preflight.isUserspace ? "Phone is in fastbootd, not the bootloader" : "Phone is in bootloader fastboot mode"}
               </CheckRow>
-              <CheckRow status={preflight.bootloaderAllowlistStatus === "matched" ? "pass" : "warn"}>
+              <CheckRow
+                status={
+                  preflight.bootloaderAllowlistStatus === "matched" && !isSwitchingSlot ? "pass" : "warn"
+                }
+              >
                 {preflight.bootloaderAllowlistStatus === "matched"
-                  ? `Bootloader version is supported (${preflight.versionBootloader})`
+                  ? isSwitchingSlot
+                    ? `Active slot ${preflight.currentSlot ?? "?"} bootloader (${preflight.versionBootloader}) is supported, but target slot ${targetSlot}'s bootloader couldn't be checked in fastboot`
+                    : preflight.currentSlot
+                      ? `Bootloader on slot ${preflight.currentSlot} is supported (${preflight.versionBootloader})`
+                      : `Bootloader version is supported (${preflight.versionBootloader})`
                   : preflight.bootloaderAllowlistStatus === "mismatched"
-                    ? `Bootloader version (${preflight.versionBootloader || "unknown"}) is untested`
+                    ? isSwitchingSlot
+                      ? `Bootloader on active slot ${preflight.currentSlot ?? "?"} (${preflight.versionBootloader || "unknown"}) is untested, and target slot ${targetSlot}'s bootloader couldn't be checked`
+                      : `Bootloader on active slot ${preflight.currentSlot ?? "?"} (${preflight.versionBootloader || "unknown"}) is untested`
                     : device.verificationStatus === "verified"
-                      ? `Bootloader (${preflight.versionBootloader || "unknown"}) — automatic boot-success marking not enabled yet`
+                      ? `Bootloader on slot ${preflight.currentSlot ?? "?"} (${preflight.versionBootloader || "unknown"}) — automatic boot-success marking not enabled yet`
                       : "Experimental device — no verified bootloader list"}
               </CheckRow>
             </ul>
@@ -309,14 +323,48 @@ export function ConnectStep({
                     {device.preferDefaultSlot && targetSlot !== device.defaultSlot ? (
                       <>
                         Slot <code>{targetSlot}</code> is kept as the stock Android fallback on {device.name} (
-                        <code>{device.codename}</code>). Select slot <code>{device.defaultSlot}</code> to keep stock
-                        Android intact, or continue anyway to intentionally overwrite slot <code>{targetSlot}</code>.
+                        <code>{device.codename}</code>).
+                        {isSwitchingSlot ? (
+                          <>
+                            {" "}
+                            Slot <code>{targetSlot}</code> also isn't the currently active slot (slot{" "}
+                            <code>{preflight.currentSlot}</code> is active), so slot <code>{targetSlot}</code>'s
+                            bootloader couldn't be checked in fastboot
+                            {preflight.bootloaderAllowlistStatus === "mismatched" ? (
+                              <>
+                                {" "}
+                                (and active slot <code>{preflight.currentSlot}</code>'s bootloader{" "}
+                                <code>{preflight.versionBootloader || "unknown"}</code> is untested)
+                              </>
+                            ) : null}
+                            .
+                          </>
+                        ) : preflight.bootloaderAllowlistStatus === "mismatched" ? (
+                          <>
+                            {" "}
+                            Active slot <code>{targetSlot}</code>'s bootloader (
+                            <code>{preflight.versionBootloader || "unknown"}</code>) is also untested, so automatic
+                            boot-success marking won't run and the phone may fail to boot or roll back after a few
+                            reboots.
+                          </>
+                        ) : null}{" "}
+                        Select slot <code>{device.defaultSlot}</code> to keep stock Android intact, or continue anyway
+                        to intentionally overwrite slot <code>{targetSlot}</code>.
                       </>
                     ) : device.preferDefaultSlot && isSwitchingSlot ? (
                       <>
                         Slot <code>{targetSlot}</code> isn't the currently active slot (slot{" "}
-                        <code>{preflight.currentSlot}</code> is active). Installing to slot <code>{targetSlot}</code>{" "}
-                        preserves slot <code>{preflight.currentSlot}</code> as a stock fallback and activates slot{" "}
+                        <code>{preflight.currentSlot}</code> is active), so slot <code>{targetSlot}</code>'s bootloader
+                        couldn't be checked in fastboot
+                        {preflight.bootloaderAllowlistStatus === "mismatched" ? (
+                          <>
+                            {" "}
+                            (and active slot <code>{preflight.currentSlot}</code>'s bootloader{" "}
+                            <code>{preflight.versionBootloader || "unknown"}</code> is untested)
+                          </>
+                        ) : null}
+                        . Installing to slot <code>{targetSlot}</code> preserves slot{" "}
+                        <code>{preflight.currentSlot}</code> as a stock fallback and activates slot{" "}
                         <code>{targetSlot}</code> after flashing.
                       </>
                     ) : isSwitchingSlot && preflight.bootloaderAllowlistStatus === "mismatched" ? (
@@ -355,7 +403,15 @@ export function ConnectStep({
                   <Check checked={experimentalDeviceAcked} onChange={onExperimentalDeviceAckedChange}>
                     {device.verificationStatus === "experimental"
                       ? `${device.name} (${device.codename}) is an experimental profile without automatic boot-success marking; reboots will count down slot retries until marked successful manually.`
-                      : `${device.name} (${device.codename}) does not mark A/B slot success automatically yet; reboots will count down slot retries until marked successful manually.`}
+                      : device.bootctrlBackend === "none"
+                        ? `${device.name} (${device.codename}) does not mark A/B slot success automatically yet; reboots will count down slot retries until marked successful manually.`
+                        : autoBootctrlSupport === false
+                          ? `Release ${selectedReleaseTag ?? "selected"} predates automatic gpt-ab boot-success marking on ${device.name} (${device.codename}); reboots will count down slot retries until you upgrade via os-upgrade or enable gpt-ab.`
+                          : !includeUserdata
+                            ? `Boot-only installs on ${device.name} (${device.codename}) keep the existing rootfs in place; automatic gpt-ab boot-success marking only runs if that rootfs is v0.7.0+ (older rootfs builds count down slot retries).`
+                            : selectedReleaseTag
+                              ? `Release ${selectedReleaseTag} could not be verified as v0.7.0+ for automatic gpt-ab boot-success marking on ${device.name} (${device.codename}); older rootfs builds count down slot retries.`
+                              : `Local image installs on ${device.name} (${device.codename}) only mark A/B slot success automatically if the rootfs is v0.7.0+ (older rootfs builds count down slot retries).`}
                   </Check>
                 )}
                 {includeUserdata && (

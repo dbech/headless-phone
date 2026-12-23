@@ -43,7 +43,7 @@ import { Aside } from '@astrojs/starlight/components';
 | `/etc/udev/rules.d/90-headless-usb-role.rules` | Triggers `usb-role.service` on `typec`/`udc` events and starts `serial-getty@ttyGS0.service` when `ttyGS0` appears. |
 | `/etc/udev/rules.d/90-headless-hw-access.rules` | Sets `/dev/kvm` to `0660 root:kvm`, creates stable Qualcomm Venus V4L2 M2M symlinks (`/dev/qcom-venus-decoder` and `/dev/qcom-venus-encoder` on Pixel 4 `flame` so cross-boot `video0`/`video1` swaps never break Frigate or `mfc-*`), and locks Exynos MFC DRM-secure V4L2 nodes (`DRIVERS=="s5p-mfc"`, `ATTR{name}=="*-secure*"`, `/dev/video8..11`) to `0600 root:root` so non-root `video`-group tools never probe secure nodes ahead of `/dev/video6..7`. |
 
-The default user (`pixel`) is placed in groups: `sudo`, `dialout`, `plugdev`, `kvm`, `audio`, `video`, `render`, and `docker`.
+The default user (`admin`; `pixel` on `<= v0.6.0` images) is placed in groups: `sudo`, `dialout`, `plugdev`, `kvm`, `audio`, `video`, `render`, and `docker`.
 
 ## Networking Customization
 
@@ -87,7 +87,7 @@ If the active slot has no populated `vendor` extents (common when stock Android 
 | File | Purpose | Preserved on OTA? |
 |---|---|---|
 | `/etc/headless-phone/device` & `device.conf` | Device codename, SoC, and metadata (build-generated) | Managed by OTA |
-| `/etc/headless-phone/bootctrl.conf` | `BOOTCTRL_BACKEND`, `BOOT_DEVICE`, `BOOTCTRL_ALLOW_BOOTLOADERS` | 3-way conffile protected |
+| `/etc/headless-phone/bootctrl.conf` | `BOOTCTRL_BACKEND`, `BOOT_DEVICE`, `BOOTCTRL_ALLOW_BOOTLOADERS`, `BOOTCTRL_ALLOW_ABL_SHA256`, `BOOTCTRL_ALLOW_XBL_SHA256`, `BOOTCTRL_ALLOW_SLOT_SWITCH` | 3-way conffile protected |
 | `/etc/headless-phone/vendor.conf` | `VENDOR_MODULES` loaded after `/vendor` mounts | 3-way conffile protected |
 | `/etc/headless-phone/charge-limit.conf` | Custom `CHARGE_START` / `CHARGE_STOP` battery thresholds | Never overwritten (denylisted) |
 | `/etc/headless-phone/brownout-guard.conf` | Brownout guard thresholds, hysteresis, and `SHED_UNITS` | Never overwritten (denylisted) |
@@ -104,7 +104,7 @@ If the active slot has no populated `vendor` extents (common when stock Android 
 
 | Sysctl | Value | Why It Is Required |
 |---|---|---|
-| `net.ipv4.ping_group_range` | `0 2147483647` | Allows unprivileged users (such as `pixel`) and rootless containers to use ICMP `ping` sockets without SUID root or `CAP_NET_RAW` xattrs. |
+| `net.ipv4.ping_group_range` | `0 2147483647` | Allows unprivileged users (such as `admin`) and rootless containers to use ICMP `ping` sockets without SUID root or `CAP_NET_RAW` xattrs. |
 | `kernel.pid_max` | `32768` | Matches stock Android's PID cap. ARM's proprietary `/vendor/lib64/egl/libGLES_mali.so` formats sync timeline names with `snprintf(buf, 32, "malitl_%d_%p", getpid(), ctx)` (31-char limit). With ARM64 TBI-tagged heap pointers (`0xb400…`, 18 chars), only 5-digit PIDs (`<= 99999`) fit; Debian's default `4194304` causes `CL_OUT_OF_HOST_MEMORY` (`-6`) in `gpu-ctl` and `camera-ctl` (`HdrnetV2Node`) once PIDs cross `99999`. |
 | `vm.max_map_count` | `1048576` | Matches GrapheneOS VMA headroom. On devices whose extracted Bionic runtime comes from GrapheneOS (which integrates `hardened_malloc`, unlike stock AOSP's Scudo allocator), slabs are wrapped in `PROT_NONE` guard VMAs (~20,000+ VMAs per long-lived worker), exhausting Linux's default `65530` limit during multi-hour camera streaming (`malloc()` returning `NULL` / `SIGABRT`). |
 

@@ -1,13 +1,21 @@
-import type { ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode, type SetStateAction } from "react";
+import { fetchArchiveSha256, isKnownFrigateIncompatibleTag, type ReleaseSummary } from "../api/releases";
 import { parseSshKeysBlock } from "../config/ssh-key";
 import {
   CHARGE_PRESET_VALUES,
   DEFAULT_WIFI_AP_IP_CIDR,
+  expectedFactoryUserForRelease,
   FACTORY_USER,
+  isPossibleFactoryUser,
+  LEGACY_FACTORY_USER,
+  PINNED_REF_RE,
+  SHA256_HEX_RE,
   WIFI_AP_BAND_CONFIG,
   isKnownKismetIncompatibleRef,
   resolveChargeThresholds,
+  resolveTargetUsername,
   supportsFlameFrigateForRef,
+  supportsRangoFrigateForRef,
   type ChargeLimitPreset,
   type ConfigValidationResult,
   type HeadlessConfig,
@@ -24,12 +32,18 @@ import { Check, Disclosure, Field, PasswordInput, Section, Switch } from "./ui";
 
 /**
  * The form has no "customise" switch: first-boot seeding is enabled as soon as any setting differs from the
- * stock image defaults, so an untouched form still flashes the pristine rootfs (wired DHCP, pixel / headless).
+ * stock image defaults, so an untouched form still flashes the pristine rootfs (wired DHCP, default factory login).
  */
-export function withDerivedCustomize(cfg: HeadlessConfig, defaults: HeadlessConfig): HeadlessConfig {
+export function withDerivedCustomize(
+  cfg: HeadlessConfig,
+  defaults: HeadlessConfig,
+  knownFactoryUser: string | null = null
+): HeadlessConfig {
+  const effectiveFactoryUser = knownFactoryUser ?? FACTORY_USER;
+  const trimmedUser = cfg.username.trim();
   const customize =
     cfg.hostname.trim() !== "" ||
-    (cfg.username.trim() || FACTORY_USER) !== FACTORY_USER ||
+    (trimmedUser !== "" && trimmedUser !== effectiveFactoryUser) ||
     cfg.password !== "" ||
     cfg.sshKeysText.trim() !== "" ||
     cfg.disablePasswordAuth ||
@@ -45,39 +59,79 @@ export function withDerivedCustomize(cfg: HeadlessConfig, defaults: HeadlessConf
 interface Props {
   device: DeviceProfile;
   config: HeadlessConfig;
-  onChange: (next: HeadlessConfig) => void;
+  onChange: (next: SetStateAction<HeadlessConfig>) => void;
   validation: ConfigValidationResult;
   frigateBlockedTag: string | null;
   selectedReleaseTag?: string | null;
+  releases?: ReleaseSummary[];
 }
 
-export function FirstBootSettings({ device, config, onChange, validation, frigateBlockedTag, selectedReleaseTag }: Props) {
-  const set = <K extends keyof HeadlessConfig>(key: K, value: HeadlessConfig[K]) => onChange({ ...config, [key]: value });
+function isCompatibleFrigateTag(tag: string, deviceSoc: string): boolean {
+  if (!PINNED_REF_RE.test(tag) || isKnownFrigateIncompatibleTag(tag)) return false;
+  const soc = deviceSoc.toLowerCase();
+  if (soc === "sm8150" && supportsFlameFrigateForRef(tag) === false) return false;
+  if (soc === "lga" && supportsRangoFrigateForRef(tag) === false) return false;
+  return true;
+}
+
+export function FirstBootSettings({
+  device,
+  config,
+  onChange,
+  validation,
+  frigateBlockedTag,
+  selectedReleaseTag,
+  releases = [],
+}: Props) {
+  const onChangeRef = useRef(onChange);
+  onChangeRef.current = onChange;
+
+  const set = <K extends keyof HeadlessConfig>(key: K, value: HeadlessConfig[K]) =>
+    onChange((cur) => ({ ...cur, [key]: value }));
   const setFrigate = (patch: Partial<HeadlessConfig["frigate"]>) =>
-    onChange({ ...config, frigate: { ...config.frigate, ...patch } });
+    onChange((cur) => ({ ...cur, frigate: { ...cur.frigate, ...patch } }));
   const setKismet = (patch: Partial<HeadlessConfig["kismet"]>) =>
-    onChange({ ...config, kismet: { ...config.kismet, ...patch } });
+    onChange((cur) => ({ ...cur, kismet: { ...cur.kismet, ...patch } }));
   const kismetRefPlaceholder =
     selectedReleaseTag && !isKnownKismetIncompatibleRef(selectedReleaseTag) ? selectedReleaseTag : "v0.5.0";
 
+  const [frigateResolving, setFrigateResolving] = useState(false);
+  const [kismetResolving, setKismetResolving] = useState(false);
+
+  const defaultFrigateRef =
+    selectedReleaseTag && isCompatibleFrigateTag(selectedReleaseTag, device.soc)
+      ? selectedReleaseTag
+      : (releases.find((r) => isCompatibleFrigateTag(r.tag, device.soc))?.tag ?? "");
+  const defaultKismetRef =
+    selectedReleaseTag && PINNED_REF_RE.test(selectedReleaseTag) && !isKnownKismetIncompatibleRef(selectedReleaseTag)
+      ? selectedReleaseTag
+      : (releases.find((r) => PINNED_REF_RE.test(r.tag) && !isKnownKismetIncompatibleRef(r.tag))?.tag ?? "");
+
   const ssh = parseSshKeysBlock(config.sshKeysText);
   const keyCount = ssh.validKeys.length;
-  const otherErrors = config.customize ? validation.errors.filter((e) => !e.startsWith("SSH key error")) : [];
+  const otherErrors = config.customize
+    ? validation.errors.filter((e) => {
+        if (e.startsWith("SSH key error")) return false;
+        if (frigateResolving && e.startsWith("Frigate example bootstrap requires a verified SHA-256")) return false;
+        if (kismetResolving && e.startsWith("Kismet example bootstrap requires a verified SHA-256")) return false;
+        return true;
+      })
+    : [];
 
   const handleWifiMode = (mode: WifiMode) => {
-    onChange({
-      ...config,
+    onChange((cur) => ({
+      ...cur,
       wifiMode: mode,
-      ...(mode === "ap" && config.staticIpTarget === "wifi" ? { staticIpTarget: "none" } : {}),
-    });
+      ...(mode === "ap" && cur.staticIpTarget === "wifi" ? { staticIpTarget: "none" } : {}),
+    }));
   };
 
   const handleChargePreset = (preset: ChargeLimitPreset) => {
     if (preset === "custom") {
-      onChange({ ...config, chargePreset: "custom" });
+      onChange((cur) => ({ ...cur, chargePreset: "custom" }));
     } else {
       const vals = CHARGE_PRESET_VALUES[preset];
-      onChange({ ...config, chargePreset: preset, chargeStart: vals.start, chargeStop: vals.stop });
+      onChange((cur) => ({ ...cur, chargePreset: preset, chargeStart: vals.start, chargeStop: vals.stop }));
     }
   };
   const thresholds = resolveChargeThresholds(config);
@@ -87,12 +141,30 @@ export function FirstBootSettings({ device, config, onChange, validation, frigat
   const deviceSupportsFrigate = supportsFrigatePreset(device);
   const deviceSupportsInternalCameras = supportsFrigateInternalCamera(device);
   const frigateUnavailable = Boolean(frigateBlockedTag) || !deviceSupportsFrigate;
+  const knownFactoryUser = selectedReleaseTag ? expectedFactoryUserForRelease(selectedReleaseTag) : null;
+  const targetUser = resolveTargetUsername(config.username, knownFactoryUser);
 
   return (
     <Section title="First boot">
       <p className="-mt-2 mb-5 text-sm text-muted">
-        Leave these empty to boot the stock image: wired Ethernet with DHCP, login <code>pixel</code> /{" "}
-        <code>headless</code>. Settings are written into the image in your browser.
+        {knownFactoryUser === LEGACY_FACTORY_USER ? (
+          <>
+            Leave these empty to boot the stock {selectedReleaseTag} image: wired Ethernet with DHCP, login{" "}
+            <code>{LEGACY_FACTORY_USER}</code> / <code>headless</code> (default renamed to <code>{FACTORY_USER}</code> in
+            newer releases). Settings are written into the image in your browser.
+          </>
+        ) : knownFactoryUser === FACTORY_USER ? (
+          <>
+            Leave these empty to boot the stock image: wired Ethernet with DHCP, login <code>{FACTORY_USER}</code> /{" "}
+            <code>headless</code>. Settings are written into the image in your browser.
+          </>
+        ) : (
+          <>
+            Leave these empty to boot the stock image: wired Ethernet with DHCP, login <code>{FACTORY_USER}</code> /{" "}
+            <code>headless</code> (or <code>{LEGACY_FACTORY_USER}</code> on older ≤ v0.6.0 images). Settings are written
+            into the image in your browser.
+          </>
+        )}
       </p>
 
       <div className="space-y-5">
@@ -120,7 +192,13 @@ export function FirstBootSettings({ device, config, onChange, validation, frigat
           <Field
             id="cfg-user"
             label="Username"
-            hint={config.username.trim() && config.username.trim() !== FACTORY_USER ? "The pixel account will be locked." : undefined}
+            hint={
+              config.username.trim() && knownFactoryUser && targetUser !== knownFactoryUser
+                ? `The ${knownFactoryUser} account will be locked.`
+                : config.username.trim() && !knownFactoryUser && targetUser !== FACTORY_USER
+                  ? "The default factory account will be locked."
+                  : undefined
+            }
           >
             <input
               id="cfg-user"
@@ -128,7 +206,7 @@ export function FirstBootSettings({ device, config, onChange, validation, frigat
               spellCheck={false}
               autoCapitalize="none"
               autoCorrect="off"
-              placeholder={FACTORY_USER}
+              placeholder={knownFactoryUser ?? FACTORY_USER}
               value={config.username}
               onChange={(e) => set("username", e.target.value)}
             />
@@ -314,13 +392,13 @@ export function FirstBootSettings({ device, config, onChange, validation, frigat
               >
                 Disable SSH password login
               </Check>
-              {config.disablePasswordAuth && (config.username.trim() || FACTORY_USER) === FACTORY_USER && !config.password && (
+              {config.disablePasswordAuth && isPossibleFactoryUser(targetUser, knownFactoryUser) && !config.password && (
                 <Check
                   checked={config.lockFactoryPassword}
                   onChange={(v) => set("lockFactoryPassword", v)}
                   description="Also stops the default password working on the USB serial console."
                 >
-                  Lock the factory <code>pixel</code> password
+                  Lock the factory <code>{knownFactoryUser ?? targetUser}</code> password
                 </Check>
               )}
             </Group>
@@ -500,80 +578,71 @@ export function FirstBootSettings({ device, config, onChange, validation, frigat
                 redistributed here.
               </p>
               {!frigateUnavailable && config.frigate.enabled && (
-                <div className="grid gap-5 sm:grid-cols-2">
-                  <Field
-                    id="cfg-frig-mode"
-                    label="Cameras"
-                    hint={
-                      !deviceSupportsInternalCameras
-                        ? isFlame
-                          ? "External RTSP cameras only — Pixel 4 uses Qualcomm Venus 5.4 H.264 hardware decode + multi-core CPU detection."
-                          : "No verified internal phone camera presets for this device yet."
-                        : undefined
-                    }
-                  >
-                    <select
+                <div className="space-y-4">
+                  <div className="grid gap-5 sm:grid-cols-2">
+                    <Field
                       id="cfg-frig-mode"
-                      className="input"
-                      value={deviceSupportsInternalCameras ? config.frigate.cameraMode : "external-only"}
-                      onChange={(e) => setFrigate({ cameraMode: e.target.value as "internal" | "external-only" })}
+                      label="Cameras"
+                      hint={
+                        !deviceSupportsInternalCameras
+                          ? isFlame
+                            ? "External RTSP cameras only — Pixel 4 uses Qualcomm Venus 5.4 H.264 hardware decode + multi-core CPU detection."
+                            : "No verified internal phone camera presets for this device yet."
+                          : undefined
+                      }
                     >
-                      {deviceSupportsInternalCameras && <option value="internal">Phone cameras</option>}
-                      <option value="external-only">External RTSP only</option>
-                    </select>
-                  </Field>
-                  {deviceSupportsInternalCameras && config.frigate.cameraMode === "internal" && (
-                    <Field id="cfg-frig-cams" label="Lenses">
                       <select
-                        id="cfg-frig-cams"
+                        id="cfg-frig-mode"
                         className="input"
-                        value={config.frigate.cameras}
-                        onChange={(e) => setFrigate({ cameras: e.target.value })}
+                        value={deviceSupportsInternalCameras ? config.frigate.cameraMode : "external-only"}
+                        onChange={(e) => setFrigate({ cameraMode: e.target.value as "internal" | "external-only" })}
                       >
-                        {device.cameras.map((cam) => (
-                          <option key={cam.id} value={cam.id}>
-                            {cam.label}
-                          </option>
-                        ))}
+                        {deviceSupportsInternalCameras && <option value="internal">Phone cameras</option>}
+                        <option value="external-only">External RTSP only</option>
                       </select>
                     </Field>
-                  )}
-                  <Field
-                    id="cfg-frig-ref"
-                    label="Pinned tag or commit"
-                    hint={
+                    {deviceSupportsInternalCameras && config.frigate.cameraMode === "internal" && (
+                      <Field id="cfg-frig-cams" label="Lenses">
+                        <select
+                          id="cfg-frig-cams"
+                          className="input"
+                          value={config.frigate.cameras}
+                          onChange={(e) => setFrigate({ cameras: e.target.value })}
+                        >
+                          {device.cameras.map((cam) => (
+                            <option key={cam.id} value={cam.id}>
+                              {cam.label}
+                            </option>
+                          ))}
+                        </select>
+                      </Field>
+                    )}
+                  </div>
+                  <WorkloadArchivePin
+                    idPrefix="cfg-frig"
+                    pinnedRef={config.frigate.pinnedRef}
+                    pinnedArchiveSha256={config.frigate.pinnedArchiveSha256}
+                    manualPin={Boolean(config.frigate.manualPin)}
+                    defaultRef={defaultFrigateRef}
+                    refPlaceholder={
+                      isFlame
+                        ? selectedReleaseTag && supportsFlameFrigateForRef(selectedReleaseTag) !== false
+                          ? selectedReleaseTag
+                          : "v0.6.0"
+                        : selectedReleaseTag || (isLga ? "v0.4.0" : "v0.3.0")
+                    }
+                    refHint={
                       isFlame
                         ? "Pixel 4 (flame) Frigate support requires v0.6.0+ or a matching 40-char commit SHA."
                         : isLga
                           ? "Tensor G5 (rango) Frigate support requires v0.4.0+ or a matching commit SHA."
                           : "Must match the selected rootfs release series (v0.2.x vs v0.3.0+)."
                     }
-                  >
-                    <input
-                      id="cfg-frig-ref"
-                      className="input font-mono"
-                      spellCheck={false}
-                      placeholder={
-                        isFlame
-                          ? selectedReleaseTag && supportsFlameFrigateForRef(selectedReleaseTag) !== false
-                            ? selectedReleaseTag
-                            : "v0.6.0"
-                          : selectedReleaseTag || (isLga ? "v0.4.0" : "v0.3.0")
-                      }
-                      value={config.frigate.pinnedRef}
-                      onChange={(e) => setFrigate({ pinnedRef: e.target.value })}
-                    />
-                  </Field>
-                  <Field id="cfg-frig-sha" label="Source archive SHA-256">
-                    <input
-                      id="cfg-frig-sha"
-                      className="input font-mono"
-                      spellCheck={false}
-                      placeholder="64 hex characters"
-                      value={config.frigate.pinnedArchiveSha256}
-                      onChange={(e) => setFrigate({ pinnedArchiveSha256: e.target.value })}
-                    />
-                  </Field>
+                    onUpdate={(patch) => {
+                      onChangeRef.current((cur) => ({ ...cur, frigate: { ...cur.frigate, ...patch } }));
+                    }}
+                    onResolvingChange={setFrigateResolving}
+                  />
                 </div>
               )}
 
@@ -632,32 +701,19 @@ export function FirstBootSettings({ device, config, onChange, validation, frigat
                     >
                       Enable Bluetooth / BLE discovery (<code>hci0</code>)
                     </Check>
-                    <div className="grid gap-5 sm:grid-cols-2">
-                      <Field
-                        id="cfg-kismet-ref"
-                        label="Pinned tag or commit"
-                        hint="Release tag (>= v0.5.0) or 40-char commit SHA with examples/kismet/setup.sh."
-                      >
-                        <input
-                          id="cfg-kismet-ref"
-                          className="input font-mono"
-                          spellCheck={false}
-                          placeholder={kismetRefPlaceholder}
-                          value={config.kismet.pinnedRef}
-                          onChange={(e) => setKismet({ pinnedRef: e.target.value })}
-                        />
-                      </Field>
-                      <Field id="cfg-kismet-sha" label="Source archive SHA-256">
-                        <input
-                          id="cfg-kismet-sha"
-                          className="input font-mono"
-                          spellCheck={false}
-                          placeholder="64 hex characters"
-                          value={config.kismet.pinnedArchiveSha256}
-                          onChange={(e) => setKismet({ pinnedArchiveSha256: e.target.value })}
-                        />
-                      </Field>
-                    </div>
+                    <WorkloadArchivePin
+                      idPrefix="cfg-kismet"
+                      pinnedRef={config.kismet.pinnedRef}
+                      pinnedArchiveSha256={config.kismet.pinnedArchiveSha256}
+                      manualPin={Boolean(config.kismet.manualPin)}
+                      defaultRef={defaultKismetRef}
+                      refPlaceholder={kismetRefPlaceholder}
+                      refHint="Release tag (>= v0.5.0) or 40-char commit SHA with examples/kismet/setup.sh."
+                      onUpdate={(patch) => {
+                        onChangeRef.current((cur) => ({ ...cur, kismet: { ...cur.kismet, ...patch } }));
+                      }}
+                      onResolvingChange={setKismetResolving}
+                    />
                   </div>
                 )}
               </div>
@@ -681,6 +737,177 @@ export function FirstBootSettings({ device, config, onChange, validation, frigat
         )}
       </div>
     </Section>
+  );
+}
+
+interface WorkloadArchivePinProps {
+  idPrefix: string;
+  pinnedRef: string;
+  pinnedArchiveSha256: string;
+  manualPin: boolean;
+  defaultRef: string;
+  refPlaceholder: string;
+  refHint: string;
+  onUpdate: (patch: { pinnedRef?: string; pinnedArchiveSha256?: string; manualPin?: boolean }) => void;
+  onResolvingChange: (resolving: boolean) => void;
+}
+
+function WorkloadArchivePin({
+  idPrefix,
+  pinnedRef,
+  pinnedArchiveSha256,
+  manualPin,
+  defaultRef,
+  refPlaceholder,
+  refHint,
+  onUpdate,
+  onResolvingChange,
+}: WorkloadArchivePinProps) {
+  const onUpdateRef = useRef(onUpdate);
+  onUpdateRef.current = onUpdate;
+  const onResolvingChangeRef = useRef(onResolvingChange);
+  onResolvingChangeRef.current = onResolvingChange;
+
+  const pinnedRefLatest = useRef(pinnedRef);
+  pinnedRefLatest.current = pinnedRef;
+
+  const [resolving, setResolving] = useState(false);
+  const [resolveError, setResolveError] = useState<string | null>(null);
+  const [retryToken, setRetryToken] = useState(0);
+  const [manualExpanded, setManualExpanded] = useState(false);
+
+  const cleanRef = pinnedRef.trim();
+  const cleanSha = pinnedArchiveSha256.trim();
+  const hasValidPin = PINNED_REF_RE.test(cleanRef) && SHA256_HEX_RE.test(cleanSha);
+
+  // Auto-populate pinnedRef from the active or latest compatible GitHub release until the user edits it manually.
+  // Because `manualPin` lives in config, this survives Step 0 -> Step 1 -> Step 0 remounts and never snaps back
+  // when the user clears the input field.
+  useEffect(() => {
+    if (!defaultRef || manualPin) return;
+    if (cleanRef !== defaultRef) {
+      onUpdateRef.current({ pinnedRef: defaultRef, pinnedArchiveSha256: "" });
+    }
+  }, [defaultRef, cleanRef, manualPin]);
+
+  // Automatically resolve the source archive SHA-256 for any valid tag or 40-char commit SHA when SHA is empty.
+  useEffect(() => {
+    if (!PINNED_REF_RE.test(cleanRef) || cleanSha !== "") {
+      setResolving(false);
+      onResolvingChangeRef.current(false);
+      if (cleanSha !== "") setResolveError(null);
+      return;
+    }
+
+    let cancelled = false;
+    setResolving(true);
+    setResolveError(null);
+    onResolvingChangeRef.current(true);
+
+    // Debounce manual typing slightly so we don't fire partial tag lookups mid-keystroke.
+    const delayMs = manualPin ? 300 : 0;
+    const timer = setTimeout(() => {
+      void fetchArchiveSha256(cleanRef)
+        .then((res) => {
+          if (cancelled || pinnedRefLatest.current.trim() !== cleanRef) return;
+          setResolveError(null);
+          onUpdateRef.current({ pinnedArchiveSha256: res.sha256 });
+        })
+        .catch((err) => {
+          if (cancelled) return;
+          setResolveError(err instanceof Error ? err.message : String(err));
+          setManualExpanded(true);
+        })
+        .finally(() => {
+          if (!cancelled) {
+            setResolving(false);
+            onResolvingChangeRef.current(false);
+          }
+        });
+    }, delayMs);
+
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+      onResolvingChangeRef.current(false);
+    };
+  }, [cleanRef, cleanSha, manualPin, retryToken]);
+
+  const showManualFields = manualExpanded || (!hasValidPin && !resolving);
+
+  return (
+    <div className="space-y-2">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        {resolving ? (
+          <p className="text-[13px] text-muted">
+            Resolving source archive SHA-256 for <code className="font-mono">{cleanRef}</code>…
+          </p>
+        ) : hasValidPin ? (
+          <p className="text-[13px] text-ok">
+            Source archive pinned: <code className="font-mono">{cleanRef}</code>{" "}
+            <span className="text-faint">
+              (SHA-256 <code className="font-mono">{cleanSha.slice(0, 12)}…</code>)
+            </span>
+          </p>
+        ) : resolveError ? (
+          <div className="flex flex-wrap items-center gap-3 text-[13px] text-danger">
+            <span>{resolveError}</span>
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              onClick={() => setRetryToken((t) => t + 1)}
+            >
+              Retry
+            </button>
+          </div>
+        ) : (
+          <span />
+        )}
+        {hasValidPin && (
+          <button
+            type="button"
+            className="btn btn-text text-[13px]"
+            aria-expanded={showManualFields}
+            onClick={() => setManualExpanded((v) => !v)}
+          >
+            {showManualFields ? "Hide archive pin" : "Customize tag/SHA"}
+          </button>
+        )}
+      </div>
+
+      {showManualFields && (
+        <div className="grid gap-5 pt-1 sm:grid-cols-2">
+          <Field id={`${idPrefix}-ref`} label="Pinned tag or commit" hint={refHint}>
+            <input
+              id={`${idPrefix}-ref`}
+              className="input font-mono"
+              spellCheck={false}
+              placeholder={refPlaceholder}
+              value={pinnedRef}
+              onChange={(e) => {
+                setManualExpanded(true);
+                setResolveError(null);
+                onUpdate({ pinnedRef: e.target.value, pinnedArchiveSha256: "", manualPin: true });
+              }}
+            />
+          </Field>
+          <Field id={`${idPrefix}-sha`} label="Source archive SHA-256">
+            <input
+              id={`${idPrefix}-sha`}
+              className="input font-mono"
+              spellCheck={false}
+              placeholder="64 hex characters (auto-resolved)"
+              value={pinnedArchiveSha256}
+              onChange={(e) => {
+                setManualExpanded(true);
+                setResolveError(null);
+                onUpdate({ pinnedArchiveSha256: e.target.value, manualPin: true });
+              }}
+            />
+          </Field>
+        </div>
+      )}
+    </div>
   );
 }
 

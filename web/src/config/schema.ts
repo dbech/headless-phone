@@ -1,7 +1,8 @@
 import { isTensorFrigateSoc } from "../types/devices";
 import { parseSshKeysBlock, type ValidatedSshKey } from "./ssh-key";
 
-export const FACTORY_USER = "pixel";
+export const FACTORY_USER = "admin";
+export const LEGACY_FACTORY_USER = "pixel";
 export const FACTORY_PASSWORD_DOC = "headless";
 export const DEFAULT_CHARGE_START = 55;
 export const DEFAULT_CHARGE_STOP = 70;
@@ -29,9 +30,11 @@ export interface FrigatePresetConfig {
   fps: number;
   bitrate: number;
   powerState: number;
-  /** Pinned GitHub release tag or commit SHA + verified SHA-256 of its source archive. */
+  /** Pinned GitHub release tag or commit SHA + SHA-256 of its source archive. */
   pinnedRef: string;
   pinnedArchiveSha256: string;
+  /** True once the user edits the tag/SHA fields manually (disables automatic release-tag tracking). */
+  manualPin?: boolean;
 }
 
 export interface KismetPresetConfig {
@@ -42,13 +45,15 @@ export interface KismetPresetConfig {
   wifiScan: boolean;
   /** Opt in to active Linux HCI Bluetooth/BLE discovery on onboard hci0. */
   enableBluetooth: boolean;
-  /** Pinned GitHub release tag or 40-char commit SHA + verified SHA-256 of its source archive. */
+  /** Pinned GitHub release tag or 40-char commit SHA + SHA-256 of its source archive. */
   pinnedRef: string;
   pinnedArchiveSha256: string;
+  /** True once the user edits the tag/SHA fields manually (disables automatic release-tag tracking). */
+  manualPin?: boolean;
 }
 
 export interface HeadlessConfig {
-  /** If false, flashes stock userdata with zero ext4 edits (wired DHCP + pixel/headless). */
+  /** If false, flashes stock userdata with zero ext4 edits (wired DHCP + default factory account / headless). */
   customize: boolean;
   hostname: string;
   timezone: string;
@@ -57,7 +62,7 @@ export interface HeadlessConfig {
   password: string;
   sshKeysText: string;
   disablePasswordAuth: boolean;
-  /** When disablePasswordAuth is true, keeping user=pixel, and password is empty: lock factory password. */
+  /** When disablePasswordAuth is true, keeping the image's factory user, and password is empty: lock factory password. */
   lockFactoryPassword: boolean;
 
   wifiEnabled: boolean;
@@ -100,7 +105,7 @@ export function createDefaultConfig(): HeadlessConfig {
     customize: false,
     hostname: "",
     timezone: detectedTz,
-    username: FACTORY_USER,
+    username: "",
     password: "",
     sshKeysText: "",
     disablePasswordAuth: false,
@@ -213,8 +218,8 @@ export function parseApIpv4Cidr(raw: string): { ok: true; value: ParsedApIpv4Cid
   };
 }
 const CAMERA_TOKEN_RE = /^(?:wide|ultrawide|telephoto|tele|rear|front|front_outer|outer_front|front_inner|inner_front|0|1|0\.2|0\.3|0\.4|1\.5|1\.6)$/;
-const PINNED_REF_RE = /^(?:v[0-9A-Za-z._-]{1,63}|[0-9a-f]{40})$/;
-const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
+export const PINNED_REF_RE = /^(?:v[0-9A-Za-z._-]{1,63}|[0-9a-f]{40})$/;
+export const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
 const COMMIT_SHA_RE = /^[0-9a-f]{40}$/;
 
 export type ExpectedFrigateCliLayout = "descriptive" | "legacy" | null;
@@ -287,6 +292,78 @@ export function isKnownKismetIncompatibleRef(ref: string): boolean {
   return minor < 4 || (minor === 4 && patch === 0);
 }
 
+/**
+ * Determine whether the selected image/release is known to ship automatic A/B
+ * boot-success marking (`mark-boot-ok`) in its rootfs `/etc/headless-phone/bootctrl.conf`:
+ *   - Returns `false` if the device disables bootctrl (`BOOTCTRL_BACKEND="none"`) or the
+ *     selected release predates the device's bootctrl qualification (e.g. `pdx223` `<= v0.6.0`).
+ *   - Returns `null` when rootfs bootctrl support cannot be verified (boot-only installs, which
+ *     keep the existing rootfs in place, or local images on devices with older `none` releases).
+ *   - Returns `true` when the selected rootfs is known to ship automatic boot-success marking.
+ */
+export function supportsAutoBootctrlForSelection(
+  device: { codename: string; bootctrlBackend: string },
+  mode: "release" | "local",
+  selectedReleaseTag: string | null,
+  bootOnly: boolean
+): boolean | null {
+  if (device.bootctrlBackend === "none") return false;
+  if (device.codename === "pdx223") {
+    if (bootOnly || mode === "local" || !selectedReleaseTag) return null;
+    const m =
+      /^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*))?(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$/.exec(
+        selectedReleaseTag.trim()
+      );
+    if (!m) return null;
+    const major = Number.parseInt(m[1]!, 10);
+    const minor = Number.parseInt(m[2]!, 10);
+    const patch = Number.parseInt(m[3]!, 10);
+    const prerelease = m[4];
+    if (major > 0) return true;
+    if (minor > 7) return true;
+    if (minor < 7) return false;
+    return patch > 0 || !prerelease;
+  }
+  return true;
+}
+
+/**
+ * Infer the baked-in factory admin account (`/etc/headless-phone/factory-user`) for a release tag:
+ *   - <= v0.6.x -> "pixel" (legacy factory account name)
+ *   - >= v0.7.0 -> "admin" (generic device-neutral factory account name)
+ * Returns null for commit SHAs, local images, or unrecognized tags.
+ */
+export function expectedFactoryUserForRelease(tag: string | null | undefined): string | null {
+  if (!tag) return null;
+  const m = /^v(\d+)\.(\d+)(?:\.(\d+))?(?:[-+].*)?$/.exec(tag.trim());
+  if (!m) return null;
+  const major = Number.parseInt(m[1]!, 10);
+  const minor = Number.parseInt(m[2]!, 10);
+  if (major > 0 || minor >= 7) return FACTORY_USER;
+  return LEGACY_FACTORY_USER;
+}
+
+/**
+ * Resolve the effective target username: an explicit non-empty value wins;
+ * otherwise keep the selected image's known factory account (e.g. `pixel` for
+ * `<= v0.6.x` releases, `admin` for `>= v0.7.0` or unresolved local builds).
+ */
+export function resolveTargetUsername(rawUsername: string, knownFactoryUser: string | null): string {
+  const trimmed = rawUsername.trim();
+  if (trimmed) return trimmed;
+  return knownFactoryUser ?? FACTORY_USER;
+}
+
+/**
+ * Return true when `username` matches the image's known factory user, or (for local images whose
+ * `/etc/headless-phone/factory-user` is probed later during staging) matches either the current
+ * generic default (`admin`) or legacy (`pixel`) factory account.
+ */
+export function isPossibleFactoryUser(username: string, imageFactoryUser: string | null): boolean {
+  if (imageFactoryUser) return username === imageFactoryUser;
+  return username === FACTORY_USER || username === LEGACY_FACTORY_USER;
+}
+
 export interface ConfigValidationResult {
   valid: boolean;
   errors: string[];
@@ -304,6 +381,7 @@ export function validateHeadlessConfig(
     frigateInternalCameraSupported?: boolean;
     kismetSupported?: boolean;
     selectedReleaseTag?: string | null;
+    imageFactoryUser?: string | null;
     rootfsCliLayout?: "descriptive" | "legacy" | "mixed" | "none";
   }
 ): ConfigValidationResult {
@@ -326,10 +404,14 @@ export function validateHeadlessConfig(
     errors.push(`Invalid timezone format: ${JSON.stringify(tz)}`);
   }
 
-  const user = (cfg.username.trim() || FACTORY_USER);
+  const knownFactoryUser =
+    options?.imageFactoryUser?.trim() ||
+    (options?.selectedReleaseTag ? expectedFactoryUserForRelease(options.selectedReleaseTag) : null);
+  const effectiveFactoryUser = knownFactoryUser ?? FACTORY_USER;
+  const user = resolveTargetUsername(cfg.username, knownFactoryUser);
   if (user === "root") {
     errors.push(
-      "Username 'root' is not allowed because sshd ships with PermitRootLogin no and the root account is locked; choose a non-root sudo user (e.g. 'pixel' or 'ops')."
+      "Username 'root' is not allowed because sshd ships with PermitRootLogin no and the root account is locked; choose a non-root sudo user (e.g. 'admin' or 'ops')."
     );
   } else if (!USERNAME_RE.test(user)) {
     errors.push(`Invalid Linux username '${user}' (must match ^[a-z_][a-z0-9_-]{0,31}$).`);
@@ -343,21 +425,26 @@ export function validateHeadlessConfig(
     errors.push("Disabling SSH password authentication requires at least one valid SSH public key.");
   }
 
-  // Prevent locking out the user when replacing the factory `pixel` account.
-  if (user !== FACTORY_USER && !cfg.password && validKeys.length === 0) {
+  // Prevent locking out the user when replacing the image's factory account.
+  // For unresolved local images (`knownFactoryUser === null`), only `FACTORY_USER` (`admin`) may omit
+  // credentials here — and the WebUSB worker still verifies `/etc/headless-phone/factory-user` before seeding.
+  if (user !== effectiveFactoryUser && !cfg.password && validKeys.length === 0) {
     errors.push(
-      `Creating custom admin user '${user}' locks the default 'pixel' account — provide a password or at least one valid SSH public key so you can log in.`
+      knownFactoryUser
+        ? `Creating admin user '${user}' locks the selected image's default '${knownFactoryUser}' account — provide a password or at least one valid SSH public key so you can log in (or leave Username blank / set '${knownFactoryUser}').`
+        : `Creating custom admin user '${user}' locks the default '${FACTORY_USER}' account — provide a password or at least one valid SSH public key so you can log in.`
     );
   }
 
-  if (cfg.disablePasswordAuth && user === FACTORY_USER && !cfg.password) {
+  if (cfg.disablePasswordAuth && isPossibleFactoryUser(user, knownFactoryUser) && !cfg.password) {
+    const targetFactoryLabel = knownFactoryUser ?? user;
     if (cfg.lockFactoryPassword) {
       warnings.push(
-        "Factory password for 'pixel' will be locked (key-only SSH + passwordless sudo remain active; USB ttyGS0 serial console will not accept a password login)."
+        `Factory password for '${targetFactoryLabel}' will be locked (key-only SSH + passwordless sudo remain active; USB ttyGS0 serial console will not accept a password login).`
       );
     } else {
       warnings.push(
-        "SSH password auth is disabled, but the factory 'pixel' password ('headless') remains active for USB ttyGS0 serial login unless you set a new password or lock it."
+        `SSH password auth is disabled, but the factory '${targetFactoryLabel}' password ('headless') remains active for USB ttyGS0 serial login unless you set a new password or lock it.`
       );
     }
   }
@@ -575,7 +662,7 @@ export function validateHeadlessConfig(
     if (options?.kismetSupported === false) {
       errors.push("The selected device profile does not support the Kismet RF Observer & WIDS example.");
     }
-    if ((cfg.username.trim() || FACTORY_USER) === "kismet") {
+    if (user === "kismet") {
       errors.push(
         "Username 'kismet' is reserved for the unprivileged kismet.service account when the Kismet example is enabled; choose a different SSH operator username."
       );

@@ -53,7 +53,7 @@ class TestMkConfig(unittest.TestCase):
         self.assertIn('"LabWiFi":', nc)
         self.assertIn('password: "supersecret"', nc)
 
-    def test_non_default_user_locks_factory_pixel_account(self) -> None:
+    def test_non_default_user_locks_factory_account(self) -> None:
         files = mkconfig.build_seed({"user": "ops", "ssh_authorized_keys": [SAMPLE_KEY]})
         self.assertIn('name: "ops"', files["user-data"])
         self.assertIn("groups: [sudo, dialout, plugdev]", files["user-data"])
@@ -63,8 +63,30 @@ class TestMkConfig(unittest.TestCase):
         )
         self.assertIn("bootcmd:", files["user-data"])
         self.assertIn("/etc/headless-phone/factory-user", files["user-data"])
+        self.assertIn('fusers=\\"admin pixel\\"', files["user-data"])
         self.assertIn('passwd -l \\"$fuser\\"', files["user-data"])
         self.assertIn("00-headless-factory-lock-fail.conf", files["user-data"])
+
+    def test_legacy_pixel_image_factory_user_lockout_guard(self) -> None:
+        # Published <= v0.6.0 rootfs images lack /etc/headless-phone/factory-user, so tools/flash.py
+        # infers image_factory_user="pixel". Seeding such an image with default admin and no credentials
+        # must fail closed rather than creating a passwordless admin and locking pixel.
+        with self.assertRaises(SystemExit):
+            mkconfig.build_seed({"hostname": "sony-node1"}, image_factory_user="pixel")
+
+        # Providing an SSH key creates admin and locks legacy pixel via bootcmd.
+        files = mkconfig.build_seed(
+            {"hostname": "sony-node1", "ssh_authorized_keys": [SAMPLE_KEY]},
+            image_factory_user="pixel",
+        )
+        self.assertIn('name: "admin"', files["user-data"])
+        self.assertIn("bootcmd:", files["user-data"])
+        self.assertIn("/etc/headless-phone/factory-user", files["user-data"])
+
+        # Explicitly keeping user=pixel on a legacy pixel image works without credentials or bootcmd lock.
+        keep_legacy = mkconfig.build_seed({"hostname": "sony-node1", "user": "pixel"}, image_factory_user="pixel")
+        self.assertIn('name: "pixel"', keep_legacy["user-data"])
+        self.assertNotIn("bootcmd:", keep_legacy["user-data"])
 
     def test_wifi_ssid_help_is_not_stale(self) -> None:
         res = subprocess.run(

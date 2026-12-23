@@ -1,7 +1,16 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { fetchReleaseSha256Map, formatBytes, type ReleaseSummary } from "../api/releases";
-import { DEFAULT_WIFI_AP_IP_CIDR, FACTORY_USER, parseApIpv4Cidr, type HeadlessConfig } from "../config/schema";
+import {
+  DEFAULT_WIFI_AP_IP_CIDR,
+  expectedFactoryUserForRelease,
+  FACTORY_USER,
+  LEGACY_FACTORY_USER,
+  parseApIpv4Cidr,
+  resolveTargetUsername,
+  type HeadlessConfig,
+} from "../config/schema";
 import { buildNoCloudSeed } from "../config/seed";
+import { parseSshKeysBlock } from "../config/ssh-key";
 import {
   FastbootProtocolError,
   type FastbootLogEntry,
@@ -35,6 +44,10 @@ export interface FlashOutcomeSummary {
   userdataSha256?: string;
   /** Unseeded fallback hostname predicted from the serial number (computed locally). */
   fallbackHostname: string | null;
+  /** True when only boot partitions were flashed (existing userdata and credentials kept untouched). */
+  bootOnly?: boolean;
+  /** Baked-in factory account probed from the flashed rootfs (/etc/headless-phone/factory-user, or pixel on legacy images). */
+  factoryUser?: string | null;
 }
 
 type MilestoneId = "download" | "prepare" | "write" | "reboot";
@@ -117,6 +130,20 @@ export function formatBootSetLogEntry(
     level: "ok",
     message: `Boot set verified (${parts.join(", ")})`,
   };
+}
+
+/**
+ * Resolve the factory account recorded on a finished install:
+ * - Boot-only installs leave existing userdata untouched (`null`).
+ * - Full installs honor the probed `/etc/headless-phone/factory-user`, falling back to
+ *   `LEGACY_FACTORY_USER` (`pixel`) ONLY when a valid image genuinely lacks the marker (`<= v0.6.0`).
+ */
+export function resolveOutcomeFactoryUser(
+  bootOnly: boolean,
+  probedFactoryUser: string | null | undefined
+): string | null {
+  if (bootOnly) return null;
+  return probedFactoryUser ?? LEGACY_FACTORY_USER;
 }
 
 export function InstallStep(props: Props) {
@@ -337,6 +364,15 @@ export function InstallStep(props: Props) {
               maskSecrets: false,
             })
           : undefined;
+        const knownFactoryUser =
+          imageSelection.mode === "release" ? expectedFactoryUserForRelease(selectedRelease?.tag) : null;
+        const seedAccountCheck = config.customize
+          ? {
+              username: resolveTargetUsername(config.username, knownFactoryUser),
+              hasCredentials:
+                Boolean(config.password) || parseSshKeysBlock(config.sshKeysText).validKeys.length > 0,
+            }
+          : undefined;
         const requireFrigateCaps =
           config.customize && deviceSupportsFrigate && config.frigate.enabled
             ? {
@@ -364,6 +400,7 @@ export function InstallStep(props: Props) {
               maxDownloadSize: pf.maxDownloadSize,
               expectedDevice: device.codename,
               seedFiles,
+              seedAccountCheck,
               requireFrigateCaps,
             },
             onPipelineProgress("rootfs")
@@ -380,6 +417,7 @@ export function InstallStep(props: Props) {
               maxDownloadSize: pf.maxDownloadSize,
               expectedDevice: device.codename,
               seedFiles,
+              seedAccountCheck,
               requireFrigateCaps,
             },
             onPipelineProgress("rootfs")
@@ -492,6 +530,8 @@ export function InstallStep(props: Props) {
         bootSha256: bootResult.outerSha256,
         userdataSha256: userdataResult?.outerSha256,
         fallbackHostname: pf.predictedFallbackHostname || null,
+        bootOnly: imageSelection.bootOnly,
+        factoryUser: resolveOutcomeFactoryUser(imageSelection.bootOnly, userdataResult?.capabilities.factoryUser),
       });
     } catch (err) {
       stagingAbortRef.current = null;
@@ -749,9 +789,15 @@ function LogDisclosure({ logs }: { logs: FastbootLogEntry[] }) {
   );
 }
 
-function Completion({ device, config, outcome, onReset }: Props & { outcome: FlashOutcomeSummary }) {
-  const seeded = outcome.seedInjected;
-  const user = seeded && config.username.trim() ? config.username.trim() : FACTORY_USER;
+function Completion({ device, releases, imageSelection, config, outcome, onReset }: Props & { outcome: FlashOutcomeSummary }) {
+  const bootOnly = Boolean(outcome.bootOnly);
+  const seeded = !bootOnly && outcome.seedInjected;
+  const selectedRelease =
+    imageSelection.mode === "release" ? findSelectedRelease(releases, device, imageSelection.selectedReleaseTag) : null;
+  const knownFactoryUser =
+    imageSelection.mode === "release" ? expectedFactoryUserForRelease(selectedRelease?.tag) : null;
+  const unseededUser = outcome.factoryUser ?? knownFactoryUser ?? FACTORY_USER;
+  const user = seeded ? resolveTargetUsername(config.username, knownFactoryUser) : unseededUser;
   const host =
     seeded && config.hostname.trim()
       ? config.hostname.trim()
@@ -765,7 +811,7 @@ function Completion({ device, config, outcome, onReset }: Props & { outcome: Fla
     <div className="space-y-8">
       <StepTitle title="Installation complete">
         {outcome.rebooted
-          ? `Slot ${outcome.slot} is active and the phone is booting Debian. First boot takes about a minute.`
+          ? `Slot ${outcome.slot} is active and the phone is booting Debian. ${bootOnly ? "Boot images updated." : "First boot takes about a minute."}`
           : device.usbVendorId === "0fce"
             ? `Slot ${outcome.slot} is active. Reboot or power-cycle the phone to boot Debian.`
             : `Slot ${outcome.slot} is active. Select Start on the bootloader screen to boot Debian.`}
@@ -773,26 +819,35 @@ function Completion({ device, config, outcome, onReset }: Props & { outcome: Fla
 
       <section className="space-y-2">
         <h2 className="text-base font-semibold">Log in</h2>
-        <div className="flex items-stretch gap-2">
-          <pre className="codeblock min-w-0 flex-1">{sshCmd}</pre>
-          <div className="flex items-center">
-            <CopyButton text={sshCmd} />
-          </div>
-        </div>
-        {isWifiAp && (
-          <div className="flex items-stretch gap-2">
-            <pre className="codeblock min-w-0 flex-1">{`ssh ${user}@${apIp}`}</pre>
-            <div className="flex items-center">
-              <CopyButton text={`ssh ${user}@${apIp}`} />
+        {bootOnly ? (
+          <p className="text-sm text-muted">
+            Boot images only: existing <code>userdata</code>, hostname, network settings, and SSH credentials were kept
+            untouched. Log in via SSH using your existing account and hostname.
+          </p>
+        ) : (
+          <>
+            <div className="flex items-stretch gap-2">
+              <pre className="codeblock min-w-0 flex-1">{sshCmd}</pre>
+              <div className="flex items-center">
+                <CopyButton text={sshCmd} />
+              </div>
             </div>
-          </div>
+            {isWifiAp && (
+              <div className="flex items-stretch gap-2">
+                <pre className="codeblock min-w-0 flex-1">{`ssh ${user}@${apIp}`}</pre>
+                <div className="flex items-center">
+                  <CopyButton text={`ssh ${user}@${apIp}`} />
+                </div>
+              </div>
+            )}
+          </>
         )}
       </section>
 
       <section className="border-t border-line pt-6">
-        <h2 className="mb-3 text-base font-semibold">First boot</h2>
+        <h2 className="mb-3 text-base font-semibold">{bootOnly ? "Next steps" : "First boot"}</h2>
         <ul className="list-disc space-y-2 pl-5 text-sm text-muted marker:text-faint">
-          {seeded ? (
+          {bootOnly ? null : seeded ? (
             isWifiAp ? (
               <li>
                 The phone broadcasts Wi-Fi AP “{config.wifiSsid.trim()}” (<code>{apIp}</code>) with DHCP. Connect to it
@@ -808,7 +863,8 @@ function Completion({ device, config, outcome, onReset }: Props & { outcome: Fla
             <>
               <li>Connect a USB-C Ethernet adapter or dock; the phone gets an address over DHCP.</li>
               <li>
-                Log in as <code>pixel</code> / <code>headless</code>, then change the password with <code>passwd</code>.
+                Log in as <code>{unseededUser}</code> / <code>headless</code>, then change the password with{" "}
+                <code>passwd</code>.
               </li>
             </>
           )}

@@ -45,7 +45,6 @@ const CORE_HARDWARE_CHECKS = [
 // never add new devices here (all newly promoted devices must pass every applicable Stage 7 check).
 const PRE_GATE_GRANDFATHERED_CHECKS = {
   rango: new Set(["same_slot_ota_verified", "webusb_install_verified"]),
-  pdx223: new Set(["same_slot_ota_verified", "webusb_install_verified"]),
 };
 
 const PLACEHOLDER_RE = /\b(todo|tbd|placeholder|untested|changeme|fixme)\b/i;
@@ -75,6 +74,7 @@ const LITERAL_FLAG_KEYS = new Set([
 ]);
 const FASTBOOT_PRODUCT_TOKEN_RE = /^[A-Za-z0-9._+-]{1,64}$/;
 const DTB_SYMBOL_TOKEN_RE = /^[A-Za-z_][A-Za-z0-9_.-]{0,63}$/;
+const ABL_SHA256_RE = /^[0-9a-f]{64}$/;
 
 /**
  * Parse a shell KEY="VALUE" env file, supporting multi-line double-quoted strings
@@ -333,6 +333,8 @@ export function validateHardwareVerificationRecord(
     bootctrlBackend,
     bootctrlAllowSlotSwitch,
     allowedBootloaders,
+    allowedAblSha256 = [],
+    allowedXblSha256 = [],
     isAb,
   }
 ) {
@@ -505,17 +507,66 @@ export function validateHardwareVerificationRecord(
     );
   }
 
+  const ablHashesEnv = Array.isArray(allowedAblSha256) ? allowedAblSha256 : [];
+  ablHashesEnv.forEach((h, idx) => {
+    if (typeof h !== "string" || !ABL_SHA256_RE.test(h)) {
+      errors.push(`${codename}: BOOTCTRL_ALLOW_ABL_SHA256[${idx}] must be a 64-char lowercase hex SHA-256`);
+    }
+  });
+
+  const xblHashesEnv = Array.isArray(allowedXblSha256) ? allowedXblSha256 : [];
+  xblHashesEnv.forEach((h, idx) => {
+    if (typeof h !== "string" || !ABL_SHA256_RE.test(h)) {
+      errors.push(`${codename}: BOOTCTRL_ALLOW_XBL_SHA256[${idx}] must be a 64-char lowercase hex SHA-256`);
+    }
+  });
+
+  const testedAblHashes = [];
+  if (record.abl_sha256 !== undefined) {
+    if (!Array.isArray(record.abl_sha256)) {
+      errors.push(`${codename}: hardware-verification.json abl_sha256 must be an array of 64-char lowercase hex SHA-256 strings`);
+    } else {
+      record.abl_sha256.forEach((item, idx) => {
+        if (typeof item !== "string" || !ABL_SHA256_RE.test(item.trim())) {
+          errors.push(`${codename}: hardware-verification.json abl_sha256[${idx}] must be a 64-char lowercase hex SHA-256`);
+        } else {
+          testedAblHashes.push(item.trim());
+        }
+      });
+    }
+  }
+
+  const testedXblHashes = [];
+  if (record.xbl_sha256 !== undefined) {
+    if (!Array.isArray(record.xbl_sha256)) {
+      errors.push(`${codename}: hardware-verification.json xbl_sha256 must be an array of 64-char lowercase hex SHA-256 strings`);
+    } else {
+      record.xbl_sha256.forEach((item, idx) => {
+        if (typeof item !== "string" || !ABL_SHA256_RE.test(item.trim())) {
+          errors.push(`${codename}: hardware-verification.json xbl_sha256[${idx}] must be a 64-char lowercase hex SHA-256`);
+        } else {
+          testedXblHashes.push(item.trim());
+        }
+      });
+    }
+  }
+
+  const arraysEqual = (a, b) => a.length === b.length && a.every((v, i) => v === b[i]);
+
   if (!isAb) {
     errors.push(
       `${codename}: WebUSB installer requires A/B devices (slot-count=2); non-A/B profiles (IS_AB_DEVICE=0) cannot be marked verified on the website`
     );
+    if (ablHashesEnv.length > 0 || testedAblHashes.length > 0 || xblHashesEnv.length > 0 || testedXblHashes.length > 0) {
+      errors.push(`${codename}: non-A/B device must keep BOOTCTRL_ALLOW_ABL_SHA256, BOOTCTRL_ALLOW_XBL_SHA256, abl_sha256, and xbl_sha256 empty`);
+    }
   } else if (bootctrlBackend !== "none") {
     if (!allowedBootloaders.length) {
       errors.push(`${codename}: verified device with BOOTCTRL_BACKEND="${bootctrlBackend}" must pin at least one bootloader in BOOTCTRL_ALLOW_BOOTLOADERS`);
     }
     if (allowedBootloaders.length && testedBootloaders.length) {
-      const allowedSet = new Set(allowedBootloaders.map((b) => b.toLowerCase()));
-      const testedSet = new Set(testedBootloaders.map((b) => b.toLowerCase()));
+      const allowedSet = new Set(allowedBootloaders);
+      const testedSet = new Set(testedBootloaders);
       const untested = [...allowedSet].filter((b) => !testedSet.has(b));
       const missingInEnv = [...testedSet].filter((b) => !allowedSet.has(b));
       if (untested.length || missingInEnv.length) {
@@ -524,8 +575,35 @@ export function validateHardwareVerificationRecord(
         );
       }
     }
-  } else if (allowedBootloaders.length > 0) {
-    errors.push(`${codename}: device with BOOTCTRL_BACKEND="none" must keep BOOTCTRL_ALLOW_BOOTLOADERS empty`);
+    if (ablHashesEnv.length || testedAblHashes.length || xblHashesEnv.length || testedXblHashes.length) {
+      if (!arraysEqual(ablHashesEnv, testedAblHashes)) {
+        errors.push(
+          `${codename}: BOOTCTRL_ALLOW_ABL_SHA256 must exactly match hardware-tested abl_sha256 in order`
+        );
+      }
+      if (!arraysEqual(xblHashesEnv, testedXblHashes)) {
+        errors.push(
+          `${codename}: BOOTCTRL_ALLOW_XBL_SHA256 must exactly match hardware-tested xbl_sha256 in order`
+        );
+      }
+      if (ablHashesEnv.length !== xblHashesEnv.length) {
+        errors.push(
+          `${codename}: BOOTCTRL_ALLOW_ABL_SHA256 and BOOTCTRL_ALLOW_XBL_SHA256 must have the same number of paired entries`
+        );
+      }
+      if (testedAblHashes.length !== testedXblHashes.length) {
+        errors.push(
+          `${codename}: hardware-verification.json abl_sha256 and xbl_sha256 must have the same number of paired entries`
+        );
+      }
+    }
+  } else {
+    if (allowedBootloaders.length > 0) {
+      errors.push(`${codename}: device with BOOTCTRL_BACKEND="none" must keep BOOTCTRL_ALLOW_BOOTLOADERS empty`);
+    }
+    if (ablHashesEnv.length > 0 || testedAblHashes.length > 0 || xblHashesEnv.length > 0 || testedXblHashes.length > 0) {
+      errors.push(`${codename}: device with BOOTCTRL_BACKEND="none" must keep BOOTCTRL_ALLOW_ABL_SHA256, BOOTCTRL_ALLOW_XBL_SHA256, abl_sha256, and xbl_sha256 empty`);
+    }
   }
 
   return errors;
@@ -573,7 +651,7 @@ export const DEVICE_METADATA = {
   pdx223: {
     statusLabel: "Verified live",
     statusSummary:
-      "Hardware-verified on mainline Linux: UFS 3.1, OLED off, Wi-Fi 6E, Bluetooth 5.2, Adreno 730 headless GPU, Docker CE, and USB-C dual-role. Automatic A/B boot-success marking is not enabled yet, so reboots count down slot retries until marked successful manually.",
+      "Hardware-verified on mainline Linux v7.3.8 (Snapdragon 8 Gen 1 / sm8450, Header v4 boot + vendor_boot + dtbo with AVB footers): UFS 3.1, OLED off, gpt-ab active-slot mark-boot-ok (same-slot OTA), Wi-Fi 6E, Bluetooth 5.2, NFC, QMI LOC GNSS, AudioReach stereo audio, Adreno 730 headless GPU, Docker CE, Kismet, and USB-C dual-role.",
     defaultSlot: "a",
     preferDefaultSlot: true,
     supportsFrigate: false,
@@ -650,6 +728,16 @@ export function buildDeviceProfile(dirName, parsed, options = {}) {
 
   const allowRaw = parsed.BOOTCTRL_ALLOW_BOOTLOADERS || "";
   const allowedBootloaders = allowRaw
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const allowAblRaw = parsed.BOOTCTRL_ALLOW_ABL_SHA256 || "";
+  const allowedAblSha256 = allowAblRaw
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const allowXblRaw = parsed.BOOTCTRL_ALLOW_XBL_SHA256 || "";
+  const allowedXblSha256 = allowXblRaw
     .split(",")
     .map((s) => s.trim())
     .filter(Boolean);
@@ -752,6 +840,8 @@ export function buildDeviceProfile(dirName, parsed, options = {}) {
         bootctrlBackend,
         bootctrlAllowSlotSwitch,
         allowedBootloaders,
+        allowedAblSha256,
+        allowedXblSha256,
         isAb,
       });
       if (gateErrors.length > 0) {
@@ -766,6 +856,16 @@ export function buildDeviceProfile(dirName, parsed, options = {}) {
       if (allowedBootloaders.length > 0) {
         throw new Error(
           `Experimental device '${codename}' must keep BOOTCTRL_ALLOW_BOOTLOADERS empty until verified on real hardware`
+        );
+      }
+      if (allowedAblSha256.length > 0) {
+        throw new Error(
+          `Experimental device '${codename}' must keep BOOTCTRL_ALLOW_ABL_SHA256 empty until verified on real hardware`
+        );
+      }
+      if (allowedXblSha256.length > 0) {
+        throw new Error(
+          `Experimental device '${codename}' must keep BOOTCTRL_ALLOW_XBL_SHA256 empty until verified on real hardware`
         );
       }
       if (hwVerPath && fs.existsSync(hwVerPath)) {

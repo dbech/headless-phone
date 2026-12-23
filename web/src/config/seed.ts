@@ -11,10 +11,14 @@ import {
   buildKismetSetupArgs,
   DEFAULT_CHARGE_START,
   DEFAULT_CHARGE_STOP,
+  expectedFactoryUserForRelease,
   FACTORY_USER,
+  isPossibleFactoryUser,
+  LEGACY_FACTORY_USER,
   WIFI_AP_BAND_CONFIG,
   parseApIpv4Cidr,
   resolveChargeThresholds,
+  resolveTargetUsername,
   validateHeadlessConfig,
   type HeadlessConfig,
 } from "./schema";
@@ -432,13 +436,13 @@ function buildFrigateTimerUnit(): string {
   ].join("\n") + "\n";
 }
 
-function buildKismetBootstrapScript(cfg: HeadlessConfig): string {
+function buildKismetBootstrapScript(cfg: HeadlessConfig, knownFactoryUser: string | null = null): string {
   const k = cfg.kismet;
   const ref = k.pinnedRef.trim();
   const expectedSha = k.pinnedArchiveSha256.trim().toLowerCase();
   const expectedBind = k.webAccess === "lan" ? "0.0.0.0" : "127.0.0.1";
   const setupArgs = buildKismetSetupArgs(cfg).join(" ");
-  const operatorUser = cfg.username.trim() || FACTORY_USER;
+  const operatorUser = resolveTargetUsername(cfg.username, knownFactoryUser);
   if (!/^[a-z_][a-z0-9_-]{0,31}$/.test(operatorUser) || operatorUser === "root" || operatorUser === "kismet") {
     throw new Error(`Invalid operator username for Kismet bootstrap: '${operatorUser}'`);
   }
@@ -598,24 +602,26 @@ function buildEarlyFactoryLockCmd(username: string, forceLockFactory: boolean, i
   const instToken = bytesToHex(sha256(new TextEncoder().encode(instanceId))).slice(0, 32);
   const lockClause = forceLockFactory
     ? 'if id "$fuser" >/dev/null 2>&1; then passwd -l "$fuser" || { fail_closed; exit 1; }; fi'
-    : `if [ "$fuser" != ${username} ]; then if id "$fuser" >/dev/null 2>&1; then passwd -l "$fuser" || { fail_closed; exit 1; }; fi; fi`;
+    : `if [ "$fuser" != "${username}" ]; then if id "$fuser" >/dev/null 2>&1; then passwd -l "$fuser" || { fail_closed; exit 1; }; fi; fi`;
   return (
-    "set -eu; " +
+    "set -euf; " +
     "STAMP=/var/lib/headless-phone/factory-lock-instance; " +
     `[ "$(cat "$STAMP" 2>/dev/null || true)" = "${instToken}" ] && exit 0; ` +
-    `fuser=${FACTORY_USER}; ` +
-    'if [ -r /etc/headless-phone/factory-user ]; then ' +
-    'cand=$(tr -d "[:space:]" < /etc/headless-phone/factory-user); ' +
-    '[ -n "$cand" ] && fuser="$cand"; ' +
-    "fi; " +
     "fail_closed() { " +
     "install -d -m 0755 /etc/ssh/sshd_config.d; " +
     'printf "%s\\n" "# Fail-closed: factory account lock failed" "PasswordAuthentication no" ' +
     "> /etc/ssh/sshd_config.d/00-headless-factory-lock-fail.conf; " +
     "chmod 0644 /etc/ssh/sshd_config.d/00-headless-factory-lock-fail.conf; " +
     "}; " +
+    `fusers="${FACTORY_USER} ${LEGACY_FACTORY_USER}"; ` +
+    'if [ -r /etc/headless-phone/factory-user ]; then ' +
+    'cand=$(tr -d "[:space:]" < /etc/headless-phone/factory-user); ' +
+    '[ -n "$cand" ] && fusers="$cand"; ' +
+    "fi; " +
+    "for fuser in $fusers; do " +
     'if ! printf "%s" "$fuser" | grep -Eq "^[a-z_][a-z0-9_-]{0,31}$"; then fail_closed; exit 1; fi; ' +
     `${lockClause}; ` +
+    "done; " +
     "rm -f /etc/ssh/sshd_config.d/00-headless-factory-lock-fail.conf; " +
     "install -d -m 0755 /var/lib/headless-phone; " +
     `printf "%s\\n" "${instToken}" > "$STAMP"`
@@ -649,6 +655,7 @@ export function buildNoCloudSeed(
     kismetSupported?: boolean;
     supportsChargeLimit?: boolean;
     selectedReleaseTag?: string | null;
+    imageFactoryUser?: string | null;
     rootfsCliLayout?: "descriptive" | "legacy" | "mixed" | "none";
     maskSecrets?: boolean;
   }
@@ -660,6 +667,7 @@ export function buildNoCloudSeed(
     frigateInternalCameraSupported: options?.frigateInternalCameraSupported,
     kismetSupported: options?.kismetSupported,
     selectedReleaseTag: options?.selectedReleaseTag,
+    imageFactoryUser: options?.imageFactoryUser,
     rootfsCliLayout: options?.rootfsCliLayout,
   });
   if (!validation.valid) {
@@ -669,11 +677,14 @@ export function buildNoCloudSeed(
   const mask = Boolean(options?.maskSecrets);
   const hostname = cfg.hostname.trim();
   const timezone = cfg.timezone.trim();
-  const username = cfg.username.trim() || FACTORY_USER;
+  const knownFactoryUser =
+    options?.imageFactoryUser?.trim() ||
+    (options?.selectedReleaseTag ? expectedFactoryUserForRelease(options.selectedReleaseTag) : null);
+  const username = resolveTargetUsername(cfg.username, knownFactoryUser);
   const instanceId = options?.instanceId ?? generateInstanceId();
   const sshKeys = validation.parsedSshKeys.map((k) => k.raw);
   const lockFactory =
-    cfg.disablePasswordAuth && username === FACTORY_USER && !cfg.password && cfg.lockFactoryPassword;
+    cfg.disablePasswordAuth && isPossibleFactoryUser(username, knownFactoryUser) && !cfg.password && cfg.lockFactoryPassword;
 
   // 1. meta-data
   const metaLines = [`instance-id: ${yamlScalar(instanceId)}`];
@@ -717,8 +728,14 @@ export function buildNoCloudSeed(
 
   // Lock the image's actual factory account early in cloud-init bootcmd (before ssh.service starts)
   // whenever replacing the factory user, explicitly locking it, or configuring explicit credentials
-  // (which protects custom DEFAULT_USER builds too).
-  if (username !== FACTORY_USER || lockFactory || Boolean(cfg.password) || sshKeys.length > 0) {
+  // (which protects legacy `pixel` and custom DEFAULT_USER builds too).
+  const effectiveFactoryUser = knownFactoryUser ?? FACTORY_USER;
+  if (
+    username !== effectiveFactoryUser ||
+    lockFactory ||
+    Boolean(cfg.password) ||
+    sshKeys.length > 0
+  ) {
     ud.push("bootcmd:");
     ud.push(`  - ${yamlScalar(buildEarlyFactoryLockCmd(username, lockFactory, instanceId))}`);
   }
@@ -786,7 +803,7 @@ export function buildNoCloudSeed(
       path: "/usr/local/sbin/kismet-bootstrap",
       permissions: "0755",
       owner: "root:root",
-      content: buildKismetBootstrapScript(cfg),
+      content: buildKismetBootstrapScript(cfg, knownFactoryUser),
     });
     writeFiles.push({
       path: "/etc/systemd/system/kismet-bootstrap.service",
