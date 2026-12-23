@@ -5,17 +5,21 @@ Runs after mount-vendor, which mounts the stock `vendor` partition read-only.
   - Touchscreen: mount the stock `odm` partition read-only as well, link the
     firmware from there, then load the driver.
   - Motion and light sensors: the ADSP reads their settings and calibration
-    through hexagonrpcd. Copy them once, from /vendor and from the `dsp` and
-    `persist` partitions, to /var/lib/xun-firmware/adsp. The files stay on
-    this tablet. Skipped where hexagonrpcd is not installed (no `fastrpc` user).
+    through hexagonrpcd. Copy them from /vendor and from the `dsp` and
+    `persist` partitions to /var/lib/xun-firmware/adsp. Later boots only copy
+    them again when the slot or the stock firmware has changed, and then keep
+    the calibration registry that is in use. The files stay on this tablet. Skipped where hexagonrpcd is not installed (no `fastrpc` user).
 
 Partitions are locked read-only at block level and mounted without journal
 replay, so nothing is ever written to them. Links that lead out of a stock
 partition are refused.
 """
 
+import ctypes
+import hashlib
 import importlib.machinery
 import importlib.util
+import json
 import os
 import pathlib
 import shutil
@@ -27,6 +31,8 @@ VENDOR = pathlib.Path("/vendor")
 ODM = pathlib.Path("/run/headless-firmware/odm")
 FIRMWARE = pathlib.Path("/usr/lib/firmware/updates")
 ADSP = pathlib.Path("/var/lib/xun-firmware/adsp")
+STAMP = pathlib.Path("/var/lib/xun-firmware/.stage-stamp.json")  # what ADSP was copied from
+RUN = pathlib.Path("/run")
 FASTRPC_DEVICE = pathlib.Path("/dev/fastrpc-adsp")
 FASTRPC_USER = "fastrpc"
 BOOTCTRL_CONF = pathlib.Path("/etc/headless-phone/bootctrl.conf")
@@ -118,13 +124,69 @@ def copy_tree(root: pathlib.Path, src: pathlib.Path, dst: pathlib.Path) -> None:
     shutil.copytree(inside(root, src), dst, ignore=check)
 
 
-def copy_sensor_files(vendor: pathlib.Path, dsp: pathlib.Path, persist: pathlib.Path, out: pathlib.Path) -> None:
-    """Fill `out`. Keep the timestamps: the ADSP compares them with its registry."""
+def source_stamp(slot_suffix: str, vendor: pathlib.Path, dsp: pathlib.Path) -> dict[str, str]:
+    """Identify the stock files by name, size and timestamp, without reading them."""
+
+    def fail(exc: OSError) -> None:
+        raise exc
+
+    def entry(name: str, path: pathlib.Path) -> tuple[str, int, int]:
+        info = path.lstat()
+        return name, info.st_size, info.st_mtime_ns
+
+    entries = [entry("sns_reg_config", inside(vendor, vendor / "etc/sensors/sns_reg_config"))]
+    for label, tree in (("config", inside(vendor, vendor / "etc/sensors/config")), ("dsp", inside(dsp, dsp / "adsp"))):
+        for directory, _, names in os.walk(tree, onerror=fail):
+            for path in (pathlib.Path(directory, name) for name in names):
+                entries.append(entry(f"{label}/{path.relative_to(tree).as_posix()}", path))
+    digest = hashlib.sha256(json.dumps(sorted(entries)).encode("ascii")).hexdigest()
+    return {"slot_suffix": slot_suffix, "fingerprint": digest}
+
+
+def read_stamp() -> object:
+    try:
+        return json.loads(STAMP.read_text(encoding="ascii"))
+    except (OSError, ValueError):
+        return None
+
+
+def write_stamp(stamp: dict[str, str]) -> None:
+    staging = STAMP.with_name(f"{STAMP.name}.new")
+    staging.write_text(json.dumps(stamp) + "\n", encoding="ascii")
+    os.replace(staging, STAMP)
+
+
+def swap(first: pathlib.Path, second: pathlib.Path) -> None:
+    """Exchange two directories in one step, so that neither name is ever missing."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    at_fdcwd, rename_exchange = -100, 2
+    if libc.renameat2(at_fdcwd, os.fsencode(first), at_fdcwd, os.fsencode(second), ctypes.c_uint(rename_exchange)):
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code), str(second))
+
+
+def copy_sensor_files(
+    vendor: pathlib.Path,
+    dsp: pathlib.Path,
+    persist: pathlib.Path,
+    out: pathlib.Path,
+    previous: pathlib.Path | None = None,
+) -> None:
+    """Fill `out`. Keep the timestamps: the ADSP compares them with its registry.
+
+    The registry in `previous` is preferred to the factory one in `persist`.
+    """
     sensors = out / "sensors"
     copy_tree(vendor, vendor / "etc/sensors/config", sensors / "config")
     copy_file(vendor, vendor / "etc/sensors/sns_reg_config", sensors / "sns_reg.conf")
-    copy_tree(persist, persist / "sensors/registry/registry", sensors / "registry")
-    copy_file(persist, persist / "sensors/registry/sns_reg_version", sensors / "sns_reg_version")
+    for name, stock, copy in (
+        ("registry", "sensors/registry/registry", copy_tree),
+        ("sns_reg_version", "sensors/registry/sns_reg_version", copy_file),
+    ):
+        if previous is not None and (previous / "sensors" / name).exists():
+            copy(previous, previous / "sensors" / name, sensors / name)
+        else:
+            copy(persist, persist / stock, sensors / name)
     copy_tree(dsp, dsp / "adsp", out / "dsp")
     (out / "socinfo").mkdir()
     for name, value in SOCINFO.items():
@@ -168,26 +230,41 @@ def sensors_wanted(mv, boot_device: str) -> bool:
     return False
 
 
-def import_sensor_files(mv, boot_device: str) -> None:
+def import_sensor_files(mv, boot_device: str) -> bool:
+    """Bring ADSP up to date. Return False if it already was."""
     suffix = mv.read_slot_suffix()
     if suffix is None:
         raise RuntimeError("the bootloader did not report the active slot")
     ADSP.parent.mkdir(parents=True, exist_ok=True)
-    staging = pathlib.Path(tempfile.mkdtemp(prefix=".adsp-", dir=ADSP.parent))
-    mounts = pathlib.Path(tempfile.mkdtemp(prefix="xun-firmware-", dir="/run"))
+    staging = None
+    mounts = pathlib.Path(tempfile.mkdtemp(prefix="xun-firmware-", dir=RUN))
     mounted = []
     try:
         for name, partition in (("dsp", f"dsp{suffix}"), ("persist", "persist")):
             mount_readonly(mv, partition, mounts / name, boot_device)
             mounted.append(mounts / name)
-        copy_sensor_files(VENDOR, mounts / "dsp", mounts / "persist", staging)
+        stamp = source_stamp(suffix, VENDOR, mounts / "dsp")
+        previous = ADSP if ADSP.exists() else None
+        if previous and read_stamp() == stamp:
+            return False
+        staging = pathlib.Path(tempfile.mkdtemp(prefix=".adsp-", dir=ADSP.parent))
+        copy_sensor_files(VENDOR, mounts / "dsp", mounts / "persist", staging, previous)
         subprocess.run(["chown", "-R", f"{FASTRPC_USER}:{FASTRPC_USER}", str(staging)], check=True)
         subprocess.run(["chmod", "-R", "u=rwX,go=", str(staging)], check=True)
-        staging.rename(ADSP)
+        # After a crash or power cut there must be no stamp for files that are not complete.
+        STAMP.unlink(missing_ok=True)
+        os.sync()
+        if previous:
+            swap(staging, ADSP)  # the old files are now in `staging`
+        else:
+            staging.rename(ADSP)
+        write_stamp(stamp)
+        return True
     finally:
         for mountpoint in mounted:
             subprocess.run(["umount", str(mountpoint)], check=False)
-        shutil.rmtree(staging, ignore_errors=True)
+        if staging:
+            shutil.rmtree(staging, ignore_errors=True)
         for leftover in (*mounts.iterdir(), mounts):
             leftover.rmdir()
 
@@ -201,12 +278,13 @@ def main() -> int:
     else:
         print("no touchscreen firmware in the odm partition", file=sys.stderr)
         failed = True
-    if not ADSP.exists() and sensors_wanted(mv, boot_device):
+    if sensors_wanted(mv, boot_device):
         try:
-            import_sensor_files(mv, boot_device)
-            print(f"copied the sensor files to {ADSP}")
+            copied = import_sensor_files(mv, boot_device)
+            print(f"copied the sensor files to {ADSP}" if copied else "the sensor files are up to date")
         except (OSError, RuntimeError, shutil.Error, subprocess.CalledProcessError) as exc:
-            print(f"no motion or light sensor: {exc}", file=sys.stderr)
+            problem = "kept the old sensor files" if ADSP.exists() else "no motion or light sensor"
+            print(f"{problem}: {exc}", file=sys.stderr)
             failed = True
     return 1 if failed else 0
 

@@ -84,6 +84,40 @@ class ArchRootfsTests(unittest.TestCase):
                 self.assertIn("QCOM_FIRMWARE_SUBDIR=qcom/sm6225/", (d / "vendor.conf").read_text())
                 self.assertIn("blacklist ath10k_snoc", (d / "90-headless-vendor-fw.conf").read_text())
 
+    def test_experimental_arch_gets_no_bootctrl_writes(self):
+        digest = "a" * 64
+        profile = {"BOOTCTRL_BACKEND": "gpt-ab", "BOOTCTRL_ALLOW_BOOTLOADERS": "BL-1", "BOOTCTRL_ALLOW_SLOT_SWITCH": "1",
+                   "BOOTCTRL_ALLOW_ABL_SHA256": digest, "BOOTCTRL_ALLOW_XBL_SHA256": digest}
+        blocked = {"BOOTCTRL_BACKEND": "none", "BOOTCTRL_ALLOW_BOOTLOADERS": "", "BOOTCTRL_ALLOW_SLOT_SWITCH": "0",
+                   "BOOTCTRL_ALLOW_ABL_SHA256": "", "BOOTCTRL_ALLOW_XBL_SHA256": ""}
+
+        def stage(script, **env):
+            with tempfile.TemporaryDirectory() as td:
+                subprocess.run(["bash", "-euo", "pipefail", "-c", script], check=True, cwd=ROOT,
+                               env={**os.environ, "DEFAULT_USER": "admin", "CONF_STAGE": td, **env})
+                lines = (Path(td) / "bootctrl.conf").read_text().splitlines()
+            conf = dict(line.split("=", 1) for line in lines)
+            self.assertTrue(conf.pop("BOOT_DEVICE"))
+            return conf
+
+        script = "source rootfs/build.sh; stage_device_config"
+        common = {"DEVICE": "test", "BOOT_DEVICE": "1.ufs", **profile}
+        for distro, status, want in (
+            ("arch", {"ARCH_VERIFICATION_STATUS": "experimental"}, blocked),
+            ("arch", {}, blocked),
+            ("arch", {"ARCH_VERIFICATION_STATUS": "verified"}, profile),
+            ("debian", {"ARCH_VERIFICATION_STATUS": "experimental"}, profile),
+            ("debian", {}, profile),
+        ):
+            with self.subTest(distro=distro, status=status):
+                self.assertEqual(stage(script, DISTRO=distro, **common, **status), want)
+
+        # A real Debian-verified profile. The caller's environment cannot promote Arch.
+        script = 'source rootfs/build.sh; REPO_ROOT="$PWD"; load_device_profile; stage_device_config'
+        env = {"DEVICE": "pdx223", "ALLOW_UNSUPPORTED_DISTRO": "1", "ARCH_VERIFICATION_STATUS": "verified"}
+        self.assertEqual(stage(script, DISTRO="arch", **env), blocked)
+        self.assertEqual(stage(script, DISTRO="debian", **env)["BOOTCTRL_BACKEND"], "gpt-ab")
+
     def test_pinned_key(self):
         with tempfile.TemporaryDirectory() as home:
             output = subprocess.check_output(
@@ -145,6 +179,40 @@ class ArchRootfsTests(unittest.TestCase):
             self.assertEqual(subprocess.check_output(["tar", "--zstd", "-xOf", archive, local.name]), b"fixture")
             for path in (local, archive):
                 self.assertIn(hashlib.sha256(path.read_bytes()).hexdigest(), report)
+
+    def test_device_services_are_enabled_by_the_system_bundle(self):
+        found = subprocess.run(
+            ["bash", "-euo", "pipefail", "-c", 'source rootfs/build.sh; for d in "$@"; do overlay_services "$d"; done',
+             "_", "devices/xun/overlay", "no/such/overlay"],
+            check=True, cwd=ROOT, capture_output=True, text=True,
+        ).stdout.split()
+        self.assertEqual(found, ["xun-firmware.service"])
+        for script in ("rootfs/build.sh", "rootfs/arch/build.sh"):
+            self.assertIn("--enable-service", (ROOT / script).read_text())
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            for filename in ("device", "device.conf", "bootctrl.conf", "vendor.conf"):
+                (tmp / filename).write_text("xun\n")
+
+            def bundle(distro, *services):
+                command = [sys.executable, ROOT / "rootfs/build_system_bundle.py", "--distro", distro, "--device", "xun",
+                           "--conf-stage", tmp, "--output-tar", tmp / "bundle.tar.zst",
+                           "--output-manifest", tmp / "installed.json",
+                           "--extra-overlay-dir", ROOT / "devices/xun/overlay"]
+                for service in services:
+                    command += ["--enable-service", service]
+                result = subprocess.run(command, capture_output=True, text=True)
+                return result, json.loads((tmp / "installed.json").read_text())["default_enabled_services"]
+
+            for distro in ("debian", "arch"):
+                with self.subTest(distro=distro):
+                    base = [s for s in build_system_bundle.DEFAULT_ENABLED_SERVICES
+                            if distro == "debian" or s != "apt-repo-sync.service"]
+                    self.assertEqual(bundle(distro)[1], base)
+                    self.assertEqual(bundle(distro, *found)[1], [*base, "xun-firmware.service"])
+                    listed = bundle(distro, "z.service", *found, "usb-role.service", *found)[1]
+                    self.assertEqual(listed, [*base, "xun-firmware.service", "z.service"])
+            self.assertNotEqual(bundle("debian", "bad name")[0].returncode, 0)
 
     def test_arch_bundle_cli_overlay_precedence_and_policy(self):
         with tempfile.TemporaryDirectory() as td:

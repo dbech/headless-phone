@@ -82,6 +82,10 @@ for tree in "$REPO_ROOT/rootfs/overlay" "$HERE/overlay" "$DEVICE_DIR/overlay" "$
       --exclude='./etc/systemd/system/apt-repo-sync.service' --exclude='./usr/local/sbin/apt-repo-sync' -cf - . |
     tar --keep-directory-symlink --no-same-owner -C "$overlay" -xf -
 done
+mapfile -t device_services < <(overlay_services "$DEVICE_DIR/overlay")
+for svc in "${device_services[@]}"; do
+  bundle_args+=(--enable-service "$svc")
+done
 stage_device_config
 if [[ -f "$CONF_STAGE/90-headless-vendor-fw.conf" ]]; then
   install -Dm644 "$CONF_STAGE/90-headless-vendor-fw.conf" "$overlay/etc/modprobe.d/90-headless-vendor-fw.conf"

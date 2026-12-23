@@ -258,6 +258,7 @@ def build_system_bundle(
     sensors_stage: pathlib.Path | None = None,
     gnss_stage: pathlib.Path | None = None,
     default_enabled_services: Sequence[str] = DEFAULT_ENABLED_SERVICES,
+    extra_enabled_services: Sequence[str] = (),
     live_restart_services: Sequence[str] = DEFAULT_LIVE_RESTART_SERVICES,
     renamed_services: Mapping[str, str] = DEFAULT_RENAMED_SERVICES,
     built_at: str | None = None,
@@ -323,6 +324,11 @@ def build_system_bundle(
             }
         )
 
+    default_enabled_services = [
+        *default_enabled_services,
+        *sorted(set(extra_enabled_services) - set(default_enabled_services)),
+    ]
+    updater._validate_unit_list(default_enabled_services, "default_enabled_services")
     if distro == "arch":
         default_enabled_services = [s for s in default_enabled_services if s != "apt-repo-sync.service"]
         live_restart_services = [s for s in live_restart_services if s != "apt-repo-sync.service"]
@@ -420,6 +426,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--distro", choices=("debian", "arch"), default="debian")
     parser.add_argument("--extra-overlay-dir", type=pathlib.Path, action="append", default=[],
                         help="Add managed files from another overlay (repeatable, last wins)")
+    parser.add_argument("--enable-service", action="append", default=[], metavar="UNIT",
+                        help="Also enable this unit on update, e.g. one from a device overlay (repeatable)")
     parser.add_argument("--version", default="")
     parser.add_argument("--git-sha", default="")
     parser.add_argument("--overlay-dir", type=pathlib.Path, default=REPO_ROOT / "rootfs" / "overlay")
@@ -443,6 +451,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         device=args.device,
         distro=args.distro,
         extra_overlay_dirs=args.extra_overlay_dir,
+        extra_enabled_services=args.enable_service,
         version=version,
         git_sha=git_sha,
         overlay_dir=args.overlay_dir,

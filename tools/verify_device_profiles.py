@@ -13,7 +13,8 @@ Policy enforced fail-closed in CI (ci.yml, web.yml, docs.yml) and before web ins
     bootctrl backend, tested bootloader versions, fastboot product allowlist, and required checks.
   - `SUPPORTED_DISTROS` (default "debian") declares which OS images a profile builds. The top-level
     record attests Debian; Arch has its own `ARCH_VERIFICATION_STATUS` (default "experimental") and
-    can only be "verified" with a separate real-hardware attestation under `distros.arch`.
+    can only be "verified" with a separate real-hardware attestation under `distros.arch`, which
+    binds the same kernel, partition layout, bootctrl and bootloader fields as the Debian record.
 
 License: AGPL-3.0-only
 """
@@ -99,10 +100,16 @@ LITERAL_FLAG_KEYS = frozenset(
 FASTBOOT_PRODUCT_TOKEN_RE = re.compile(r"^[A-Za-z0-9._+-]{1,64}$")
 DTB_SYMBOL_TOKEN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]{0,63}$")
 DTB_LIST_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+/=:,-]*$")
+# Same path rules as parsePanelVariants() in web/scripts/sync-devices.mjs.
+PANEL_DTB_TOKEN_RE = re.compile(
+    r"^(?P<name>[a-z0-9][a-z0-9_-]{0,31})=(?P<dtb>(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_+.-]+\.dtb)$"
+)
 ABL_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 DEVICES_JSON_RE = re.compile(r"""^DEVICES_JSON='(\[[^\n']*\])'(?:\s+#.*)?$""")
-ARCH_DEVICES_JSON_RE = re.compile(r"""^ARCH_DEVICES_JSON='(\[[^\n']*\])'(?:\s+#.*)?$""")
-ARCH_DEVICES_EMPTY_RE = re.compile(r"""^ARCH_DEVICES_JSON=(?:""|''|"?\[\]"?)?(?:\s+#.*)?$""")
+ARCH_DEVICES_JSON_RE = re.compile(r"""^(?:export\s+)?ARCH_DEVICES_JSON='(\[[^\n']*\])'(?:\s+#.*)?$""")
+ARCH_DEVICES_EMPTY_RE = re.compile(r"""^(?:export\s+)?ARCH_DEVICES_JSON=(?:""|''|"?\[\]"?)?(?:\s+#.*)?$""")
+# Any assignment, also after `export`, with `+=` or behind another command.
+ARCH_DEVICES_ASSIGN_RE = re.compile(r"(?<![A-Za-z0-9_])ARCH_DEVICES_JSON\+?=")
 WORKFLOW_DISPATCH_IF_RE = re.compile(r"""==\s*["']?workflow_dispatch\b""")
 
 BASH_CROSSCHECK_KEYS = (
@@ -324,6 +331,25 @@ def parse_supported_distros(raw: str | None) -> list[str]:
     return tokens
 
 
+def validate_panel_dtbs(raw: str, declared_dtbs: set[str]) -> list[str]:
+    """Check PANEL_DTBS (`<name>=<dtb> ...`): unique names, and only DTBs that kernel/build.sh builds."""
+    errors: list[str] = []
+    seen: set[str] = set()
+    for tok in re.split(r"[ \t\n]+", raw.strip(" \t\n")):
+        if not tok:
+            continue
+        m = PANEL_DTB_TOKEN_RE.fullmatch(tok)
+        if not m or ".." in tok:
+            errors.append(f"invalid PANEL_DTBS token: {tok!r} (expected <name>=<path>.dtb)")
+            continue
+        if m["name"] in seen:
+            errors.append(f"duplicate PANEL_DTBS panel name: {m['name']!r}")
+        seen.add(m["name"])
+        if m["dtb"] not in declared_dtbs:
+            errors.append(f"PANEL_DTBS entry {tok!r} is not declared in DTB_FILES or EXTRA_DTB_FILES")
+    return errors
+
+
 def _crosscheck_with_bash(
     env_path: pathlib.Path,
     versions_path: pathlib.Path | None,
@@ -426,10 +452,11 @@ def _expected_kernel_commit(kernel_backend: str, parsed: dict[str, str]) -> str:
     return (parsed.get("DEVICE_KERNEL_COMMIT") or parsed.get("MAINLINE_KERNEL_COMMIT") or "").strip()
 
 
-def validate_hardware_verification_record(
-    record: Any,
+def _validate_build_binding(
+    record: dict[str, Any],
+    source_label: str,
+    errors: list[str],
     *,
-    codename: str,
     fastboot_products: list[str],
     kernel_backend: str,
     expected_kernel_commit: str,
@@ -441,34 +468,9 @@ def validate_hardware_verification_record(
     avb_hash_footer: bool,
     bootctrl_backend: str,
     bootctrl_allow_slot_switch: bool,
-    allowed_bootloaders: list[str],
     is_ab: bool,
-    source_label: str,
-    allowed_abl_sha256: list[str] | None = None,
-    allowed_xbl_sha256: list[str] | None = None,
 ) -> list[str]:
-    """Validate a parsed hardware-verification.json dict against strict promotion rules."""
-    errors: list[str] = []
-    if not isinstance(record, dict):
-        return [f"{source_label}: root value must be a JSON object"]
-
-    schema_version = record.get("schema_version")
-    if type(schema_version) is not int or schema_version != 1:
-        errors.append(f"{source_label}: schema_version must be integer 1 (got {schema_version!r})")
-
-    rec_dev_raw = record.get("device")
-    if not isinstance(rec_dev_raw, str) or rec_dev_raw.strip() != codename:
-        errors.append(f"{source_label}: device {rec_dev_raw!r} must be a string matching codename {codename!r}")
-
-    if record.get("verified_on_real_hardware") is not True:
-        errors.append(f"{source_label}: verified_on_real_hardware must be boolean true")
-
-    _require_iso_date(record, "verified_date", source_label, errors)
-    _require_nonempty_string(record, "verified_by", source_label, errors)
-    _require_nonempty_string(record, "hardware_units", source_label, errors)
-    _require_nonempty_string(record, "kernel_release", source_label, errors)
-    _require_nonempty_string(record, "notes", source_label, errors)
-
+    """Check that an attestation (Debian or Arch) is for this exact build; return its bootloader versions."""
     rec_backend = _require_nonempty_string(record, "kernel_backend", source_label, errors)
     if rec_backend and rec_backend != kernel_backend:
         errors.append(
@@ -532,6 +534,69 @@ def validate_hardware_verification_record(
                         f"{source_label}: bootloader_versions[{idx}] contains placeholder text ({cleaned!r})"
                     )
                 tested_bootloaders.append(cleaned)
+    return tested_bootloaders
+
+
+def validate_hardware_verification_record(
+    record: Any,
+    *,
+    codename: str,
+    fastboot_products: list[str],
+    kernel_backend: str,
+    expected_kernel_commit: str,
+    boot_header_version: int,
+    has_init_boot: bool,
+    has_vendor_boot: bool,
+    has_vendor_kernel_boot: bool,
+    has_dtbo: bool,
+    avb_hash_footer: bool,
+    bootctrl_backend: str,
+    bootctrl_allow_slot_switch: bool,
+    allowed_bootloaders: list[str],
+    is_ab: bool,
+    source_label: str,
+    allowed_abl_sha256: list[str] | None = None,
+    allowed_xbl_sha256: list[str] | None = None,
+) -> list[str]:
+    """Validate a parsed hardware-verification.json dict against strict promotion rules."""
+    errors: list[str] = []
+    if not isinstance(record, dict):
+        return [f"{source_label}: root value must be a JSON object"]
+
+    schema_version = record.get("schema_version")
+    if type(schema_version) is not int or schema_version != 1:
+        errors.append(f"{source_label}: schema_version must be integer 1 (got {schema_version!r})")
+
+    rec_dev_raw = record.get("device")
+    if not isinstance(rec_dev_raw, str) or rec_dev_raw.strip() != codename:
+        errors.append(f"{source_label}: device {rec_dev_raw!r} must be a string matching codename {codename!r}")
+
+    if record.get("verified_on_real_hardware") is not True:
+        errors.append(f"{source_label}: verified_on_real_hardware must be boolean true")
+
+    _require_iso_date(record, "verified_date", source_label, errors)
+    _require_nonempty_string(record, "verified_by", source_label, errors)
+    _require_nonempty_string(record, "hardware_units", source_label, errors)
+    _require_nonempty_string(record, "kernel_release", source_label, errors)
+    _require_nonempty_string(record, "notes", source_label, errors)
+
+    tested_bootloaders = _validate_build_binding(
+        record,
+        source_label,
+        errors,
+        fastboot_products=fastboot_products,
+        kernel_backend=kernel_backend,
+        expected_kernel_commit=expected_kernel_commit,
+        boot_header_version=boot_header_version,
+        has_init_boot=has_init_boot,
+        has_vendor_boot=has_vendor_boot,
+        has_vendor_kernel_boot=has_vendor_kernel_boot,
+        has_dtbo=has_dtbo,
+        avb_hash_footer=avb_hash_footer,
+        bootctrl_backend=bootctrl_backend,
+        bootctrl_allow_slot_switch=bootctrl_allow_slot_switch,
+        is_ab=is_ab,
+    )
 
     checks = record.get("required_checks")
     if not isinstance(checks, dict):
@@ -726,6 +791,15 @@ def validate_arch_verification_record(
     record: Any,
     *,
     codename: str,
+    fastboot_products: list[str],
+    kernel_backend: str,
+    expected_kernel_commit: str,
+    boot_header_version: int,
+    has_init_boot: bool,
+    has_vendor_boot: bool,
+    has_vendor_kernel_boot: bool,
+    has_dtbo: bool,
+    avb_hash_footer: bool,
     bootctrl_backend: str,
     bootctrl_allow_slot_switch: bool,
     allowed_bootloaders: list[str],
@@ -760,6 +834,23 @@ def validate_arch_verification_record(
     _require_iso_date(arch, "verified_date", label, errors)
     for field in ("verified_by", "hardware_units", "kernel_release", "notes"):
         _require_nonempty_string(arch, field, label, errors)
+    tested_bootloaders = _validate_build_binding(
+        arch,
+        label,
+        errors,
+        fastboot_products=fastboot_products,
+        kernel_backend=kernel_backend,
+        expected_kernel_commit=expected_kernel_commit,
+        boot_header_version=boot_header_version,
+        has_init_boot=has_init_boot,
+        has_vendor_boot=has_vendor_boot,
+        has_vendor_kernel_boot=has_vendor_kernel_boot,
+        has_dtbo=has_dtbo,
+        avb_hash_footer=avb_hash_footer,
+        bootctrl_backend=bootctrl_backend,
+        bootctrl_allow_slot_switch=bootctrl_allow_slot_switch,
+        is_ab=is_ab,
+    )
 
     expected_checks = dict.fromkeys((*ARCH_CORE_HARDWARE_CHECKS, "same_slot_ota_verified"), True)
     expected_checks["webusb_install_verified"] = is_ab
@@ -783,16 +874,12 @@ def validate_arch_verification_record(
             errors.append(f"{label}: BOOTCTRL_BACKEND='none' requires an empty BOOTCTRL_ALLOW_BOOTLOADERS")
     elif not is_ab:
         errors.append(f"{label}: non-A/B device '{codename}' must use BOOTCTRL_BACKEND='none'")
-    else:
-        # The allowlist is shared by both OSes. An Arch run on other bootloaders can record its own list.
-        tested = arch.get("bootloader_versions", record.get("bootloader_versions"))
-        if not isinstance(tested, list) or not tested or not all(isinstance(v, str) and v.strip() for v in tested):
-            errors.append(f"{label}: bootloader_versions must be a non-empty JSON array of tested version strings")
-        elif {v.strip() for v in tested} != set(allowed_bootloaders):
-            errors.append(
-                f"{label}: BOOTCTRL_ALLOW_BOOTLOADERS {sorted(allowed_bootloaders)} must exactly match "
-                f"hardware-tested bootloader_versions {sorted(tested)}"
-            )
+    elif set(tested_bootloaders) != set(allowed_bootloaders):
+        # The allowlist is shared by both OSes, so Arch must have been tested on all of it.
+        errors.append(
+            f"{label}: BOOTCTRL_ALLOW_BOOTLOADERS {sorted(allowed_bootloaders)} must exactly match "
+            f"hardware-tested bootloader_versions {sorted(tested_bootloaders)}"
+        )
     return errors
 
 
@@ -826,6 +913,11 @@ def validate_device_profile_dir(
     codename = parsed.get("DEVICE_CODENAME", "")
     if codename != dir_name:
         errors.append(f"{env_path}: DEVICE_CODENAME={codename!r} must match directory name {dir_name!r}")
+    if codename.endswith("-arch") or dir_name.endswith("-arch"):
+        errors.append(
+            f"{env_path}: DEVICE_CODENAME={codename!r} must not end in '-arch'; "
+            "that suffix marks Arch images (userdata-<codename>-arch.simg.zst)"
+        )
 
     if not parsed.get("DEVICE_NAME", "").strip():
         errors.append(f"{env_path}: DEVICE_NAME must be non-empty")
@@ -918,10 +1010,12 @@ def validate_device_profile_dir(
                     f"{env_path}: invalid REQUIRED_DTB_SYMBOLS token: {sym!r} (must be ASCII space-separated FDT symbols)"
                 )
 
-    for list_key in ("EXTRA_DTB_FILES", "PANEL_DTBS"):
-        for tok in re.split(r"[ \t\n]+", parsed.get(list_key, "").strip(" \t\n")):
-            if tok and (not DTB_LIST_TOKEN_RE.fullmatch(tok) or ".." in tok):
-                errors.append(f"{env_path}: invalid {list_key} token: {tok!r}")
+    extra_dtbs = [tok for tok in re.split(r"[ \t\n]+", parsed.get("EXTRA_DTB_FILES", "")) if tok]
+    for tok in extra_dtbs:
+        if not DTB_LIST_TOKEN_RE.fullmatch(tok) or ".." in tok:
+            errors.append(f"{env_path}: invalid EXTRA_DTB_FILES token: {tok!r}")
+    declared_dtbs = {*re.split(r"[ \t\n]+", parsed.get("DTB_FILES", "")), *extra_dtbs}
+    errors.extend(f"{env_path}: {err}" for err in validate_panel_dtbs(parsed.get("PANEL_DTBS", ""), declared_dtbs))
 
     allow_raw = parsed.get("BOOTCTRL_ALLOW_BOOTLOADERS", "")
     allowed_bootloaders = [item.strip() for item in allow_raw.split(",") if item.strip()]
@@ -1019,6 +1113,15 @@ def validate_device_profile_dir(
                 validate_arch_verification_record(
                     record,
                     codename=codename or dir_name,
+                    fastboot_products=fastboot_products,
+                    kernel_backend=backend,
+                    expected_kernel_commit=expected_commit,
+                    boot_header_version=boot_hdr_int,
+                    has_init_boot=has_init_boot,
+                    has_vendor_boot=has_vendor_boot,
+                    has_vendor_kernel_boot=has_vendor_kernel_boot,
+                    has_dtbo=has_dtbo,
+                    avb_hash_footer=avb_hash_footer,
                     bootctrl_backend=bootctrl_backend,
                     bootctrl_allow_slot_switch=bootctrl_allow_slot_switch,
                     allowed_bootloaders=allowed_bootloaders,
@@ -1105,12 +1208,19 @@ def validate_ci_devices_json(
     return errors
 
 
-def validate_ci_arch_devices_json(devices_json: str, arch_statuses: dict[str, str], *, source_label: str) -> list[str]:
+def validate_ci_arch_devices_json(
+    devices_json: str,
+    arch_statuses: dict[str, str],
+    *,
+    source_label: str = "--check-ci-arch-devices",
+) -> list[str]:
     """Validate an ARCH_DEVICES_JSON matrix: every device supports Arch and is Arch-verified (may be empty)."""
     try:
         devices = json.loads(devices_json)
     except json.JSONDecodeError as exc:
         return [f"{source_label}: invalid ARCH_DEVICES_JSON literal: {exc}"]
+    if not isinstance(devices, list):
+        return [f"{source_label}: ARCH_DEVICES_JSON must be a JSON array of device codenames"]
     errors: list[str] = []
     for dev in devices:
         if not isinstance(dev, str) or dev not in arch_statuses:
@@ -1135,11 +1245,11 @@ def _validate_ci_arch_matrices(
         is_dispatch = bool(WORKFLOW_DISPATCH_IF_RE.search(stripped)) and "||" not in stripped
         if stripped.startswith("if ") and stripped.endswith("then"):
             branches.append(is_dispatch)
-        elif branches and (stripped.startswith("elif ") or stripped == "else"):
+        elif branches and re.match(r"(?:elif|else)\b", stripped):
             branches[-1] = is_dispatch
         elif branches and stripped == "fi":
             branches.pop()
-        elif stripped.startswith("ARCH_DEVICES_JSON=") and not any(branches):
+        if ARCH_DEVICES_ASSIGN_RE.search(stripped) and not stripped.startswith("#") and not any(branches):
             label = f"{ci_path}:{line_no}"
             m = ARCH_DEVICES_JSON_RE.fullmatch(stripped)
             if m:
@@ -1278,11 +1388,19 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Optional resolved JSON array of CI target devices to validate as verified-only",
     )
+    parser.add_argument(
+        "--check-ci-arch-devices",
+        default=None,
+        metavar="JSON",
+        help="Optional resolved JSON array of CI Arch devices to validate as Arch-verified only (may be [])",
+    )
     args = parser.parse_args(argv)
     errors, summary = validate_repo_devices(args.repo_root)
     if args.check_ci_devices is not None:
         errors.extend(validate_ci_devices_json(args.check_ci_devices, dict(summary)))
     arch_statuses = collect_arch_statuses(args.repo_root)
+    if args.check_ci_arch_devices is not None:
+        errors.extend(validate_ci_arch_devices_json(args.check_ci_arch_devices, arch_statuses))
     for codename, status in summary:
         arch_note = f" (arch={arch_statuses[codename]})" if codename in arch_statuses else ""
         print(f"  device profile {codename:12s}: verification_status={status}{arch_note}")

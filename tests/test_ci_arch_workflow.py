@@ -58,12 +58,13 @@ class ArchWorkflowTests(unittest.TestCase):
             errors = profiles.validate_ci_default_matrices(Path(tmp), dict(statuses), {"xun": "experimental"})
             self.assertIn("unverified device 'xun'", "\n".join(errors))
 
-    def plan(self, device, distro, *, event="workflow_dispatch", ref="refs/heads/master", error=None):
-        env = dict(INPUT_DEVICE=device, INPUT_DISTRO=distro, INPUT_BUILD_MODE="custom",
+    def plan(self, device, distro, *, event="workflow_dispatch", ref="refs/heads/master", panel="", error=None,
+             script=PLAN):
+        env = dict(INPUT_PANEL=panel, INPUT_DEVICE=device, INPUT_DISTRO=distro, INPUT_BUILD_MODE="custom",
                    GITHUB_EVENT_NAME=event, GITHUB_REF=ref, GITHUB_EVENT_BEFORE="")
         setup = "".join(f"{key}={shlex.quote(value)}\n" for key, value in env.items())
         setup += 'set -e\nGITHUB_OUTPUT="$(mktemp)"\ntrap \'rm -f "$GITHUB_OUTPUT"\' EXIT\n'
-        result = bash(setup + "(\n" + PLAN + ') >/dev/null\ncat "$GITHUB_OUTPUT"\n')
+        result = bash(setup + "(\n" + script + ') >/dev/null\ncat "$GITHUB_OUTPUT"\n')
         if error:
             self.assertNotEqual(result.returncode, 0)
             self.assertIn(error, result.stderr.decode())
@@ -103,6 +104,30 @@ class ArchWorkflowTests(unittest.TestCase):
                 self.assertEqual(out["run_arch_build"], "true" if arch else "false")
         self.plan("raven", "arch", error="SUPPORTED_DISTROS")
         self.plan("xun", "unknown", error="unknown distro")
+
+    def test_automatic_arch_matrix_is_checked_when_it_runs(self):
+        # The static check does not follow `read`; the check of the resolved list has to refuse it.
+        start = 'RUN_ARCH_BUILD="false"\n'
+        self.assertEqual(PLAN.count(start), 1)
+        script = PLAN.replace(start, start + "read -r ARCH_DEVICES_JSON <<< '[\"xun\"]'\n")
+        self.plan("xun", "", event="push", ref="refs/tags/v1", script=script, error="unverified device 'xun'")
+
+    def test_panel_needs_one_device_that_has_it(self):
+        for device, distro, panel in (("xun", "debian", "boe"), ("xun", "all", "huaxing"), ("all", "arch", "boe")):
+            with self.subTest(device=device, distro=distro, panel=panel):
+                self.assertEqual(json.loads(self.plan(device, distro, panel=panel)["devices"]), ["xun"])
+        for device, distro, panel, error in (
+            ("all", "debian", "boe", "needs a single device"),
+            ("all", "all", "boe", "needs a single device"),
+            ("raven", "debian", "boe", "raven has no panel 'boe'"),
+            ("xun", "debian", "BOE", "xun has no panel 'BOE'"),
+            ("xun", "arch", "*", "xun has no panel '*'"),
+            ("xun", "debian", "boe=qcom/sm6225-xiaomi-xun-boe.dtb", "xun has no panel"),
+        ):
+            with self.subTest(device=device, distro=distro, panel=panel):
+                self.plan(device, distro, panel=panel, error=error)
+        plan_step = next(step for step in JOBS["checks"]["steps"] if step.get("id") == "plan")
+        self.assertEqual(plan_step["env"]["INPUT_PANEL"], "${{ inputs.panel }}")
 
     def test_rootfs_jobs_and_release(self):
         arch = JOBS["rootfs-arch"]
