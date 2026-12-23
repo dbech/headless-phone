@@ -73,8 +73,8 @@ sto0ka tested the 8 GB model with `fastboot boot` and a fresh Debian rootfs in a
 | Docker | Works | `docker run hello-world` |
 | Screen | Works | Off by default; `display-ctl on`, `off`, `brightness` and `default on` across a reboot. Read from the backlight chip's registers, not checked by eye |
 | Video codec | Does not work | See [Video Codec](#video-codec) |
-| Battery level and charger | PC charging observed | `power-metrics` reported 60%, 3.98 V and +150 to +200 mA at the battery. A percentage change and the `os-upgrade` battery check were observed only under the Arch kernel. Wall charging is untested. |
-| Speakers and microphone | Playback and sustained capture tested | `audio-ctl tone` and `play` ran. A five-second recording contained an 880 Hz tone near each end. Listening to the replay is still pending. Mixer and TX power settings were restored even on SIGTERM. |
+| Battery level and charger | PC charging observed | `power-metrics` reported 60%, 3.98 V and +150 to +200 mA at the battery. [On a later Debian boot](https://github.com/dbech/headless-phone/pull/31#issuecomment-7994787724), `os-upgrade status --json` reported 60%, 3.979 V, `Charging` and `battery.ok=true`. A percentage change during one Debian session and wall charging remain unverified. |
+| Speakers and microphone | Playback and sustained capture tested | `audio-ctl tone` and `play` ran. A five-second recording contained an 880 Hz tone near each end. Mixer and TX power settings were restored even on SIGTERM. With the changes through `d533a30`, `tone` and a one-second `record` both exited successfully. Listening to the five-second replay is still pending. |
 | Vibration motor | Absent on the tested 8 GB tablet | [sto0ka found no vibrator in either stock xun overlay or the Android vendor configuration](https://github.com/dbech/headless-phone/pull/31#issuecomment-7991440857). A 1.5 s pulse on PM6125 GPIO 8 produced no vibration. [Notebookcheck](https://www.notebookcheck.net/Xiaomi-Redmi-Pad-SE-Tablet-review-Downgrade-instead-of-improvement.792534.0.html) also reports no motor on the 11-inch model. |
 | microSD, buttons, Hall switch | Not tested | |
 | Flashing the full image set, install on `userdata`, start from power-off, OTA, WebUSB | Not tested | |
@@ -86,7 +86,9 @@ The pinned kernel exposes no codec node for `mfc-decode` or `mfc-encode`. The st
 
 [sto0ka's RAM-only test](https://github.com/dbech/headless-phone/pull/31#issuecomment-7992375385) raised both limits and [shortened the audio DSP reservation](https://github.com/dbech/headless-phone/pull/31#issuecomment-7989985049) to avoid overlap at the stock video address (`0x55b17000`). Venus booted and resumed, then timed out waiting for the firmware to complete `SYS_INIT` (`-110`).
 
-The pinned Venus driver speaks Gen1. [sto0ka checked the stock files on read-only `vendor_a`](https://github.com/dbech/headless-phone/pull/31#issuecomment-7992634674). Both the preferred `venus.mbn` (2.6) and the fallback `vpu20_1v.mbn` (2.4) use Gen2. The staging link from the test boot was already gone. A driver that supports Gen2 on AR50 Lite still needs to pass hardware encode and decode on xun.
+The pinned Venus driver speaks Gen1. [sto0ka checked the stock files on read-only `vendor_a`](https://github.com/dbech/headless-phone/pull/31#issuecomment-7992634674). Both the preferred `venus.mbn` (2.6) and the fallback `vpu20_1v.mbn` (2.4) use Gen2.
+
+In [a separate RAM-only test with the Iris driver](https://github.com/dbech/headless-phone/pull/31#issuecomment-7994787724), sto0ka confirmed the staged link pointed to the stock Gen2 firmware. The first open failed while enabling `gcc_video_venus_clk_src` (`-16`), before firmware loading. Gen2 initialization, hardware encoding and hardware decoding remain unverified on xun.
 
 ## Zero-Blob Runtime Firmware Staging
 
