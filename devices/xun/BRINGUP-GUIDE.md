@@ -45,7 +45,7 @@ Follow the phases in order. Keep `xun` experimental until all applicable checks 
   - `btop` detects `qcom,sm6225` as `"Qualcomm Snapdragon 680"`.
   - `tools/update-firmware.py` protects Xiaomi `cust` alongside `persist`, `modemst1`, `modemst2`, `fsg`, `fsc` and fails closed for non-Pixel profiles.
 - **CI & WebUSB Installer:**
-  - [`.github/workflows/ci.yml`](../../.github/workflows/ci.yml) accepts `device=xun` via `workflow_dispatch` (kept out of default release matrix while experimental).
+  - [`.github/workflows/ci.yml`](../../.github/workflows/ci.yml) accepts `device=xun` (plus `distro=arch` / `distro=all` and optional `panel=boe`) via `workflow_dispatch` (kept out of default push/PR/release matrices while experimental).
   - `web/` includes `xun` under **Experimental** (`Show experimental devices`) with Xiaomi fastboot instructions (`18d1:d00d`) and Mi Unlock guidance.
 
 ### Known Hardware Specifications (`xun`)
