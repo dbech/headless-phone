@@ -78,9 +78,11 @@ Tested by sto0ka on the 8 GB model with `fastboot boot`, at `7a414fb` (screen: `
 
 ## Video Codec
 
-Venus fails to start, so there is no `/dev/video*` for `mfc-decode` or `mfc-encode`. The stock firmware needs 7 MiB. The device tree reserves 5 MiB and the pinned driver caps the firmware at 6 MiB. Either check can return `-22` before authentication.
+The pinned kernel exposes no codec node for `mfc-decode` or `mfc-encode`. The stock firmware needs 7 MiB. The device tree reserves 5 MiB and the Venus driver caps the firmware at 6 MiB. Either check can return `-22` before authentication.
 
-[sto0ka's separate test build](https://github.com/dbech/headless-phone/pull/31#issuecomment-7989985049) raised both limits and shortened the audio DSP reservation to make room for Venus at `0x55b17000`. Using that address alone would overlap the audio DSP on this branch. The test timed out (`-110`). The exact stage is still unknown.
+[sto0ka's RAM-only test](https://github.com/dbech/headless-phone/pull/31#issuecomment-7992375385) raised both limits and [shortened the audio DSP reservation](https://github.com/dbech/headless-phone/pull/31#issuecomment-7989985049) to avoid overlap at the stock video address (`0x55b17000`). Venus booted and resumed, then timed out waiting for the firmware to complete `SYS_INIT` (`-110`).
+
+The pinned Venus driver speaks Gen1. [sto0ka checked the stock files on read-only `vendor_a`](https://github.com/dbech/headless-phone/pull/31#issuecomment-7992634674). Both the preferred `venus.mbn` (2.6) and the fallback `vpu20_1v.mbn` (2.4) use Gen2. The staging link from the test boot was already gone. A driver that supports Gen2 on AR50 Lite still needs to pass hardware encode and decode on xun.
 
 ## Zero-Blob Runtime Firmware Staging
 
