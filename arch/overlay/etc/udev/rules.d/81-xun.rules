@@ -1,0 +1,14 @@
+# Accelerometer and light sensor sit behind the ADSP and are read through
+# libssc. Their axes match the panel.
+SUBSYSTEM=="misc", KERNEL=="fastrpc-adsp", ENV{IIO_SENSOR_PROXY_TYPE}="ssc-accel ssc-light", ENV{ACCEL_MOUNT_MATRIX}="1, 0, 0; 0, 1, 0; 0, 0, 1"
+
+# The sound driver does not survive a restart of the ADSP: after a crash stay
+# without sound until the next boot rather than hang.
+ACTION=="add|change", SUBSYSTEM=="remoteproc", ATTR{name}=="adsp", ATTR{recovery}="disabled"
+
+# Keep the stock Android partitions out of file managers.
+ACTION!="remove", SUBSYSTEM=="block", KERNEL=="mmcblk*", ATTRS{type}=="MMC", ENV{ID_PART_ENTRY_NAME}!="userdata", ENV{UDISKS_IGNORE}="1"
+
+# WCD9370, capture side: the kernel suspends it in the middle of a recording,
+# which is silent from then on. Keep it awake.
+ACTION=="add", SUBSYSTEM=="soundwire", KERNEL=="sdw:*:0217:010a:00:3", ATTR{power/control}="on"

@@ -351,7 +351,9 @@ def mount_vendor(
     *,
     noexec: bool = False,
     allow_slot_fallback: bool = True,
+    partition: str = "vendor",
 ) -> bool:
+    dm_name = DM_NAME if partition == "vendor" else f"headless-{partition}"
     # Always resolve and validate the expected LP vendor extents first so even an
     # already-mounted /vendor is verified against the expected read-only DM device.
     # On Pixel (allow_slot_fallback=True), fall back to the opposite LP metadata slot if the
@@ -362,7 +364,7 @@ def mount_vendor(
     if not allow_slot_fallback and preferred_suffix not in ("_a", "_b"):
         print(
             f"[mount-vendor] ERROR: active A/B slot suffix is missing or conflicting ({preferred_suffix!r}); "
-            "refusing vendor mount without a confirmed slot",
+            f"refusing {partition} mount without a confirmed slot",
             file=sys.stderr,
         )
         return False
@@ -383,11 +385,11 @@ def mount_vendor(
             print(f"[mount-vendor] WARN: LP metadata slot {slot_idx} invalid: {exc}", file=sys.stderr)
             continue
 
-        for cand in (f"vendor{slot_sfx}", "vendor"):
+        for cand in (f"{partition}{slot_sfx}", partition):
             if cand in parts and parts[cand]:
                 if idx > 0:
                     print(
-                        f"[mount-vendor] note: active slot {primary_slot} has no populated vendor partition; "
+                        f"[mount-vendor] note: active slot {primary_slot} has no populated {partition} partition; "
                         f"falling back to metadata slot {slot_idx} ({cand})"
                     )
                 chosen_name = cand
@@ -398,11 +400,11 @@ def mount_vendor(
             break
 
     if not chosen_name or chosen_slot is None:
-        print(f"[mount-vendor] ERROR: no valid populated vendor logical partition in {super_dev}", file=sys.stderr)
+        print(f"[mount-vendor] ERROR: no valid populated {partition} logical partition in {super_dev}", file=sys.stderr)
         return False
 
     expected_table = build_dm_table(super_dev, chosen_exts)
-    dm_dev = pathlib.Path("/dev/mapper") / DM_NAME
+    dm_dev = pathlib.Path("/dev/mapper") / dm_name
 
     existing_mount = get_mount_entry(mountpoint)
     if existing_mount is not None:
@@ -410,7 +412,7 @@ def mount_vendor(
         if (
             not required_opts.issubset(set(opts))
             or not same_block_device(pathlib.Path(src), dm_dev)
-            or not verify_readonly_dm(DM_NAME, expected_table)
+            or not verify_readonly_dm(dm_name, expected_table)
         ):
             print(
                 f"[mount-vendor] ERROR: existing mount on {mountpoint} ({src}, opts={','.join(opts)}) "
@@ -423,7 +425,7 @@ def mount_vendor(
 
     created_dm = False
     if dm_dev.exists():
-        if not verify_readonly_dm(DM_NAME, expected_table):
+        if not verify_readonly_dm(dm_name, expected_table):
             print(
                 f"[mount-vendor] ERROR: existing {dm_dev} does not match expected read-only table; refusing reuse",
                 file=sys.stderr,
@@ -431,21 +433,21 @@ def mount_vendor(
             return False
     else:
         dm = subprocess.run(
-            ["dmsetup", "create", "--readonly", DM_NAME],
+            ["dmsetup", "create", "--readonly", dm_name],
             input=expected_table,
             text=True,
             capture_output=True,
             check=False,
         )
         if dm.returncode != 0:
-            print(f"[mount-vendor] ERROR: dmsetup create --readonly {DM_NAME} failed: {dm.stderr.strip()}", file=sys.stderr)
+            print(f"[mount-vendor] ERROR: dmsetup create --readonly {dm_name} failed: {dm.stderr.strip()}", file=sys.stderr)
             return False
         created_dm = True
 
     try:
-        if created_dm and not verify_readonly_dm(DM_NAME, expected_table):
+        if created_dm and not verify_readonly_dm(dm_name, expected_table):
             print(f"[mount-vendor] ERROR: newly created {dm_dev} failed read-only/table verification", file=sys.stderr)
-            remove_dm_mapping(DM_NAME)
+            remove_dm_mapping(dm_name)
             return False
 
         mountpoint.mkdir(parents=True, exist_ok=True)
@@ -453,7 +455,7 @@ def mount_vendor(
         if res.returncode != 0:
             print(f"[mount-vendor] ERROR: mount {dm_dev} -> {mountpoint} failed: {res.stderr.strip()}", file=sys.stderr)
             if created_dm:
-                remove_dm_mapping(DM_NAME)
+                remove_dm_mapping(dm_name)
             return False
         if noexec:
             post_mount = get_mount_entry(mountpoint)
@@ -470,12 +472,12 @@ def mount_vendor(
                 )
                 subprocess.run(["umount", str(mountpoint)], capture_output=True, text=True, check=False)
                 if created_dm:
-                    remove_dm_mapping(DM_NAME)
+                    remove_dm_mapping(dm_name)
                 return False
     except Exception as exc:
         print(f"[mount-vendor] ERROR: unexpected failure while mounting {dm_dev}: {exc}", file=sys.stderr)
         if created_dm:
-            remove_dm_mapping(DM_NAME)
+            remove_dm_mapping(dm_name)
         return False
 
     total_mib = sum(n for n, _, _ in chosen_exts) * SECTOR_SIZE // (1024 * 1024)
