@@ -207,17 +207,18 @@ export function evaluatePreflight(input: PreflightEvalInput): PreflightReport {
         : `${device.name} (${device.codename}) does not mark A/B slot success automatically yet. Reboots will count down slot retries until marked successful manually.`
     );
   } else {
-    const allowedLower = new Set(device.allowedBootloaders.map((v) => v.toLowerCase()));
+    const allowedSet = new Set(device.allowedBootloaders);
     const activeMatched = Boolean(
-      input.versionBootloader && allowedLower.has(input.versionBootloader.toLowerCase())
+      input.versionBootloader && allowedSet.has(input.versionBootloader)
     );
 
     if (activeMatched) {
       bootloaderAllowlistStatus = "matched";
     } else {
       bootloaderAllowlistStatus = "mismatched";
+      const slotDesc = input.currentSlot ? `Active slot ${input.currentSlot}'s` : "This phone's";
       warnings.push(
-        `This phone's bootloader (${input.versionBootloader || "unknown"}) isn't on the tested list (${device.allowedBootloaders.join(", ")}). Automatic boot-success marking won't run, so the phone may fail to boot or roll back after a few reboots. Update to a supported firmware version and reconnect to re-check before installing.`
+        `${slotDesc} bootloader (${input.versionBootloader || "unknown"}) isn't on the tested list (${device.allowedBootloaders.join(", ")}). If the installed slot boots an untested bootloader, automatic boot-success marking won't run and the phone may fail to boot or roll back after a few reboots. Update to a supported firmware version (or verify the target slot's bootloader) and reconnect to re-check before installing.`
       );
     }
   }

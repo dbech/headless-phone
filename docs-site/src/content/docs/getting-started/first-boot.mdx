@@ -39,7 +39,7 @@ On first boot, `headless-phone` turns a generic, secret-free Debian rootfs into 
    - `systemd-networkd` brings up wired Ethernet (fallback `/etc/systemd/network/90-wired-dhcp.network`, overridden by Netplan `10-netplan-*` when seeded) and Wi-Fi.
    - `display-off@.service` shuts off connected OLED CRTCs via DRM KMS as soon as `/dev/dri/card*` appears (single panel on `raven`; both inner `panel-gs-rgea` and outer `panel-gs-rgeb` panels on `rango` via `display-off@card1`). On Pixel 4 (`flame`), `&tlmm` `panel-reset-hog` (`GPIO_67=0`) powers off the OLED panel even earlier at kernel pinctrl probe.
    - `charge-limit.service` caps battery charge at **55%–70%** on Tensor Pixels (`CHARGE_LIMIT_ENABLED="0"` on mainline Qualcomm devices `flame` and `pdx223`), `brownout-guard.service` monitors battery/charger health (including dual-battery fuel gauges on `rango`), and `/etc/headless-phone/logind/90-headless-phone.conf` (symlinked into `/run/systemd/logind.conf.d/90-headless-phone.conf` at early boot via `/etc/tmpfiles.d/90-headless-logind.conf`) sets `HandleLidSwitch=ignore` so folding a Pixel 10 Pro Fold shut never suspends the server.
-   - Once `ssh.service` and a carrier-up global IP uplink are confirmed, `mark-boot-ok.service` marks the A/B slot successful on verified, allowlisted bootloaders (`raven` via `devinfo`, active-slot `rango` via `devinfo`, and active-slot `flame` via `gpt-ab` on `c2f2-0.5-8906123` — where `BOOTCTRL_ALLOW_SLOT_SWITCH="0"` on `rango` and `flame` keeps automatic `os-upgrade` on `same-slot` and rejects `inactive-ab`; disabled by default on `BOOTCTRL_BACKEND="none"` profiles such as `oriole` and `pdx223`).
+   - Once `ssh.service` and a carrier-up global IP uplink are confirmed, `mark-boot-ok.service` marks the A/B slot successful on verified, allowlisted bootloaders (`raven` via `devinfo`, active-slot `rango` via `devinfo`, active-slot `flame` via `gpt-ab` on `c2f2-0.5-8906123`, and active-slot `pdx223` via `gpt-ab` on `8450-0001_X_Boot_SM8450_LA2.0_U_205` verified in Linux via paired active-slot signed `abl_<slot>` + `xbl_<slot>` ELF SHA-256 `BOOTCTRL_ALLOW_ABL_SHA256` / `BOOTCTRL_ALLOW_XBL_SHA256` — where `BOOTCTRL_ALLOW_SLOT_SWITCH="0"` on `rango`, `flame`, and `pdx223` keeps automatic `os-upgrade` on `same-slot` and rejects `inactive-ab`; disabled by default on `BOOTCTRL_BACKEND="none"` experimental profiles such as `oriole`).
 
 </Steps>
 
@@ -49,13 +49,13 @@ On first boot, `headless-phone` turns a generic, secret-free Debian rootfs into 
 
 ```bash
 # Seeded install (custom hostname)
-ssh pixel@pixel-node1.local
+ssh admin@pixel-node1.local
 
 # Unseeded install (auto-generated from codename + last 6 chars of serial)
-ssh pixel@raven-a1b2c3.local
+ssh admin@raven-a1b2c3.local
 ```
 
-- **Default credentials** (when unseeded): user `pixel`, password `headless` (passwordless `sudo` enabled via `/etc/sudoers.d/90-headless-phone`; root login is locked and `PermitRootLogin no` is enforced).
+- **Default credentials** (when unseeded): user `admin`, password `headless` (`<= v0.6.0` releases used `pixel` / `headless`; passwordless `sudo` enabled via `/etc/sudoers.d/90-headless-phone`; root login is locked and `PermitRootLogin no` is enforced).
 - **Wired Ethernet:** Plug into any USB-C Gigabit Ethernet adapter or USB-C PD dock (`r8152`, `r8153_ecm`, `cdc_ncm`, `cdc_ether` are preloaded via `/etc/modules-load.d/headless-phone.conf`).
 
 ### Over USB-C Recovery Console (`ttyGS0`)
@@ -74,7 +74,7 @@ Both `tools/flash.py --config` and `tools/mkconfig.py --config` accept a YAML ma
 
 ```yaml title="node.yaml"
 hostname: pixel-node1
-user: ops                         # Default: pixel. Non-pixel locks the factory pixel account.
+user: ops                         # Default: admin. Non-default locks the image's factory account.
 # password: "initial-password"    # Optional cleartext chpasswd override
 ssh_authorized_keys:
   - "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI... daniel@workstation"
@@ -105,11 +105,11 @@ runcmd:
 
 <Aside type="caution" title="Lockout prevention">
   - `user: root` is rejected (root is locked and `PermitRootLogin no` is enforced).
-  - If you enable `disable_password_auth: true` with `user: pixel` and leave no password set, the WebUSB installer optionally locks the factory `headless` password too (`passwd -l pixel`). Note that locking the account password also blocks password login on the `ttyGS0` USB serial console — keep a backup password or confirm SSH access first if you rely on serial console login.
+  - If you enable `disable_password_auth: true` with `user: admin` (or `pixel` on `<= v0.6.0` images) and leave no password set, the WebUSB installer optionally locks the factory `headless` password too (`passwd -l <factory-user>`). Note that locking the account password also blocks password login on the `ttyGS0` USB serial console — keep a backup password or confirm SSH access first if you rely on serial console login.
 </Aside>
 
 ## Emergency Recovery Modes
 
 1. **Fastboot Recovery:** Hold **Volume Down** while rebooting to enter fastboot. From there you can switch to the opposite A/B boot slot (`fastboot --set-active=<a|b>`) or re-flash a boot image set. Note that `userdata` is shared across slots — switching back to a stock Android boot slot only restores Android's boot chain; booting stock Android again requires wiping/restoring `userdata` with a factory image.
 2. **Stage 1 Initramfs USB Shell (`headless.shell=1` or fsck/mount failure):** On devices whose USB PHY works in Stage 1 (`raven`, `oriole`, `pdx223`, `flame`), if `userdata` fails to mount, fails superblock identity verification, lacks `/sbin/init`, fails boot-time `e2fsck -p` (exit code `>= 4`), or the boot image was built with `SHELL_MODE=1`, Stage 1 initramfs automatically brings up the `0525:a4a7` CDC ACM gadget (`product="headless-initramfs-serial"`) and drops into an interactive BusyBox recovery shell (`headless-initramfs# `) on `/dev/ttyGS0` (`115200 8N1`, `/dev/ttyACM0` on Linux). Inspect `/run/headless-init.log`, confirm the exact `userdata` block device and `headless-root` label, and run `/sbin/e2fsck -fn <root-dev>` read-only first before deciding to approve `/sbin/e2fsck -fy <root-dev>` (which can discard or truncate damaged metadata). On split Header v4 GS101 Pixels (`raven`/`oriole`), flash the matched `SHELL_MODE=1` recovery boot set to an A/B slot without `--userdata` (`python tools/flash.py --boot-dir <dir> --slot <a|b> --reboot`, adding `--vbmeta path/to/stock-vbmeta.img` if AVB verification is still enabled on that slot — see [Offline CLI Flashing](/getting-started/cli-flashing/)). On devices with self-contained non-split recovery images (Header v2), you can RAM-boot non-destructively with `python tools/flash.py --boot-dir <dir> --ram-boot`. *(On Pixel 10 Pro Fold `rango`, USB-C PHY firmware `usb_phy_fw_2.27.0.bin` lives on read-only `/vendor` and is only loaded in Stage 2 — Stage 1 `headless.shell=1` stays in the recovery loop without mounting `/vendor`, so use **Fastboot Recovery** above to recover `rango` until Stage 1 can load the phone's own PHY firmware read-only.)*
-3. **Automatic Rollback & Flat-Battery Slot Fallback (Sony Xperia 1 IV `pdx223`):** If a newly flashed kernel fails to reach SSH + network uplink, `mark-boot-ok.service` never marks the slot successful, and ABL automatically falls back after retry count exhaustion. On profiles that currently keep `BOOTCTRL_BACKEND="none"` (such as `pdx223` prior to live `gpt-ab` qualification), the Debian slot remains unconfirmed (`slot-successful=no`), so **every** reboot or flat-battery restart decrements `slot-retry-count` on that slot until ABL falls back to the opposite stock Android slot — where Android displays a corruption/wipe screen because `userdata` holds Debian's ext4 rootfs. To recover without reflashing: charge briefly, enter fastboot (hold **Volume Up** while plugging in USB-C on Sony until the LED turns solid blue), run `fastboot getvar all` to identify which slot (`a` or `b`) holds Debian (`slot-successful=no`, `slot-retry-count=0` / `slot-unbootable=yes`), then run `fastboot --set-active=<slot> && fastboot reboot` (resets the retry counter without touching `userdata`). See [Firmware, Watchdog & A/B Safety](/operations/firmware-and-ab/).
+3. **Automatic Rollback & Flat-Battery Slot Fallback (Sony Xperia 1 IV `pdx223`):** If a newly flashed kernel fails to reach SSH + network uplink, `mark-boot-ok.service` never marks the slot successful, and ABL automatically falls back after retry count exhaustion. Current `pdx223` builds enable active-slot `gpt-ab` (`BOOTCTRL_ALLOW_SLOT_SWITCH="0"`) so an allowlisted Xperia automatically marks `slot-successful=yes` once online, while older `BOOTCTRL_BACKEND="none"` installs or unlisted bootloaders leave the Debian slot unconfirmed (`slot-successful=no`) so **every** reboot or flat-battery restart decrements `slot-retry-count` until ABL falls back to the opposite stock Android slot — where Android displays a corruption/wipe screen because `userdata` holds Debian's ext4 rootfs. To recover without reflashing: charge briefly, enter fastboot (hold **Volume Up** while plugging in USB-C on Sony until the LED turns solid blue), run `fastboot getvar all` to identify which slot (`a` or `b`) holds Debian (`slot-successful=no`, `slot-retry-count=0` / `slot-unbootable=yes`), then run `fastboot --set-active=<slot> && fastboot reboot` (resets the retry counter without touching `userdata`). See [Firmware, Watchdog & A/B Safety](/operations/firmware-and-ab/).

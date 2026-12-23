@@ -57,6 +57,7 @@ export type WorkerRequest =
       maxDownloadSize: number;
       expectedDevice?: string;
       seedFiles?: NoCloudSeedFiles;
+      seedAccountCheck?: { username: string; hasCredentials: boolean };
       requireFrigateCaps?: { internalCamera: boolean; pinnedRef?: string; deviceSoc?: string };
     }
   | {

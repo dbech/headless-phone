@@ -171,7 +171,7 @@ describe("cloud-init NoCloud seed generation (tools/mkconfig.py parity + extensi
     expect(v.errors.some((e) => e.includes("PermitRootLogin no"))).toBe(true);
   });
 
-  it("prevents account lockout when changing username away from pixel without credentials", () => {
+  it("prevents account lockout when changing username away from factory user without credentials", () => {
     const cfg = createDefaultConfig();
     cfg.customize = true;
     cfg.username = "ops";
@@ -179,10 +179,45 @@ describe("cloud-init NoCloud seed generation (tools/mkconfig.py parity + extensi
     cfg.sshKeysText = "";
     const v = validateHeadlessConfig(cfg);
     expect(v.valid).toBe(false);
-    expect(v.errors.some((e) => e.includes("locks the default 'pixel' account"))).toBe(true);
+    expect(v.errors.some((e) => e.includes("locks the default 'admin' account"))).toBe(true);
+
+    // Explicit `pixel` without credentials on an unresolved/local image must also be rejected (prevents locking admin on v0.7.0+)
+    const localPixelCfg = createDefaultConfig();
+    localPixelCfg.customize = true;
+    localPixelCfg.username = "pixel";
+    expect(validateHeadlessConfig(localPixelCfg).valid).toBe(false);
+
+    // Blank username on a legacy <= v0.6.0 release inherits `pixel` cleanly (hostname-only works without lockout)
+    const legacyBlankCfg = createDefaultConfig();
+    legacyBlankCfg.customize = true;
+    legacyBlankCfg.hostname = "pdx223-node1";
+    expect(validateHeadlessConfig(legacyBlankCfg, { selectedReleaseTag: "v0.6.0" }).valid).toBe(true);
+    const legacyBlankSeed = buildNoCloudSeed(legacyBlankCfg, {
+      selectedReleaseTag: "v0.6.0",
+      instanceId: "headless-leg00",
+    });
+    expect(legacyBlankSeed["user-data"]).toContain('name: "pixel"');
+    expect(buildFlashPyNodeYaml(legacyBlankCfg, { selectedReleaseTag: "v0.6.0" })).toContain('user: "pixel"');
+
+    // Explicit `admin` on a legacy <= v0.6.0 release without credentials fails closed; with SSH key it creates `admin` and locks `pixel`
+    const legacyAdminCfg = createDefaultConfig();
+    legacyAdminCfg.customize = true;
+    legacyAdminCfg.hostname = "pdx223-node1";
+    legacyAdminCfg.username = "admin";
+    const vLegacy = validateHeadlessConfig(legacyAdminCfg, { selectedReleaseTag: "v0.6.0" });
+    expect(vLegacy.valid).toBe(false);
+    expect(vLegacy.errors.some((e) => e.includes("default 'pixel' account"))).toBe(true);
+
+    legacyAdminCfg.sshKeysText = VALID_ED25519;
+    expect(validateHeadlessConfig(legacyAdminCfg, { selectedReleaseTag: "v0.6.0" }).valid).toBe(true);
+    const legacySeed = buildNoCloudSeed(legacyAdminCfg, { selectedReleaseTag: "v0.6.0", instanceId: "headless-leg01" });
+    expect(legacySeed["user-data"]).toContain('name: "admin"');
+    expect(legacySeed["user-data"]).toContain("bootcmd:");
+    expect(legacySeed["user-data"]).toContain("/etc/headless-phone/factory-user");
+    expect(buildFlashPyNodeYaml(legacyAdminCfg, { selectedReleaseTag: "v0.6.0" })).toContain('user: "admin"');
   });
 
-  it("locks factory pixel account when custom username has valid SSH key", () => {
+  it("locks factory admin account when custom username has valid SSH key", () => {
     const cfg = createDefaultConfig();
     cfg.customize = true;
     cfg.username = "ops";
@@ -198,6 +233,7 @@ describe("cloud-init NoCloud seed generation (tools/mkconfig.py parity + extensi
     );
     expect(seed["user-data"]).toContain("bootcmd:");
     expect(seed["user-data"]).toContain("/etc/headless-phone/factory-user");
+    expect(seed["user-data"]).toContain('fusers=\\"admin pixel\\"');
     expect(seed["user-data"]).toContain('passwd -l \\"$fuser\\"');
     expect(seed["user-data"]).toContain("00-headless-factory-lock-fail.conf");
   });
@@ -259,6 +295,7 @@ describe("cloud-init NoCloud seed generation (tools/mkconfig.py parity + extensi
   it("gates Frigate bootstrap on rootfs support and emits SHA-256 verified non-blocking timer", () => {
     const cfg = createDefaultConfig();
     cfg.customize = true;
+    cfg.sshKeysText = VALID_ED25519;
     cfg.frigate.enabled = true;
     cfg.frigate.cameras = "ultrawide,telephoto";
     cfg.frigate.pinnedRef = "v0.2.0";
@@ -292,6 +329,7 @@ describe("cloud-init NoCloud seed generation (tools/mkconfig.py parity + extensi
 
     const cfgV3 = createDefaultConfig();
     cfgV3.customize = true;
+    cfgV3.sshKeysText = VALID_ED25519;
     cfgV3.frigate.enabled = true;
     cfgV3.frigate.pinnedRef = "v0.3.0";
     cfgV3.frigate.pinnedArchiveSha256 = "b".repeat(64);
@@ -306,6 +344,7 @@ describe("cloud-init NoCloud seed generation (tools/mkconfig.py parity + extensi
     // Raw 40-char commit SHA emits an explicit compatibility warning
     const cfgSha = createDefaultConfig();
     cfgSha.customize = true;
+    cfgSha.sshKeysText = VALID_ED25519;
     cfgSha.frigate.enabled = true;
     cfgSha.frigate.pinnedRef = "0123456789abcdef0123456789abcdef01234567";
     cfgSha.frigate.pinnedArchiveSha256 = "c".repeat(64);
@@ -439,7 +478,7 @@ describe("cloud-init NoCloud seed generation (tools/mkconfig.py parity + extensi
     expect(vLoop.warnings.some((w) => w.includes("external USB-C"))).toBe(true);
     const seedLoop = buildNoCloudSeed(cfgLoop, { kismetSupported: true, instanceId: "headless-kismet02" });
     expect(seedLoop["user-data"]).toContain(
-      'HEADLESS_OPERATOR_USER=pixel bash "${TMP_DIR}/examples/kismet/setup.sh" --user kismet --bind-address 127.0.0.1 --no-bluetooth --force-config'
+      'HEADLESS_OPERATOR_USER=admin bash "${TMP_DIR}/examples/kismet/setup.sh" --user kismet --bind-address 127.0.0.1 --no-bluetooth --force-config'
     );
     expect(seedLoop["user-data"]).toContain(
       'verify_local_listener_pid("127.0.0.1", 2501, int(sys.argv[1]), exact_bind=True)'
@@ -450,6 +489,7 @@ describe("cloud-init NoCloud seed generation (tools/mkconfig.py parity + extensi
     // Enabling both Frigate and Kismet enables both timers and serializes setup.sh via bounded flock
     const cfgBoth = createDefaultConfig();
     cfgBoth.customize = true;
+    cfgBoth.sshKeysText = VALID_ED25519;
     cfgBoth.frigate.enabled = true;
     cfgBoth.frigate.pinnedRef = "v0.3.0";
     cfgBoth.frigate.pinnedArchiveSha256 = "a".repeat(64);
@@ -901,6 +941,7 @@ describe("cloud-init NoCloud seed generation (tools/mkconfig.py parity + extensi
     const cfg = createDefaultConfig();
     cfg.customize = true;
     cfg.hostname = "pdx-lab";
+    cfg.sshKeysText = VALID_ED25519;
     cfg.frigate.enabled = true;
     cfg.frigate.cameraMode = "internal";
     cfg.frigate.cameras = "";

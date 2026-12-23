@@ -118,6 +118,7 @@ export class ImagePipelineClient {
       maxDownloadSize: number;
       expectedDevice?: string;
       seedFiles?: NoCloudSeedFiles;
+      seedAccountCheck?: { username: string; hasCredentials: boolean };
       requireFrigateCaps?: { internalCamera: boolean; pinnedRef?: string; deviceSoc?: string };
     },
     onProgress?: (ev: WorkerProgressEvent) => void
@@ -130,6 +131,7 @@ export class ImagePipelineClient {
         maxDownloadSize: params.maxDownloadSize,
         expectedDevice: params.expectedDevice,
         seedFiles: params.seedFiles,
+        seedAccountCheck: params.seedAccountCheck,
         requireFrigateCaps: params.requireFrigateCaps,
       },
       onProgress

@@ -20,6 +20,8 @@ export function validateHardwareVerificationRecord(
     bootctrlBackend: string;
     bootctrlAllowSlotSwitch: boolean;
     allowedBootloaders: string[];
+    allowedAblSha256?: string[];
+    allowedXblSha256?: string[];
     isAb: boolean;
   }
 ): string[];

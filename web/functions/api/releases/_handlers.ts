@@ -4,9 +4,14 @@
  * Cloudflare Workers runtime both typecheck strictly without DOM vs Workers type collisions.
  */
 
+import { sha256 } from "@noble/hashes/sha256";
+import { bytesToHex } from "@noble/hashes/utils";
 import {
+  ALLOWED_ARCHIVE_REDIRECT_HOSTS,
+  ARCHIVE_REF_RE,
   ASSET_RE,
   CACHE_BUST_RE,
+  COMMIT_SHA_RE,
   GITHUB_OWNER,
   GITHUB_REPO,
   TAG_RE,
@@ -182,9 +187,13 @@ export async function handleReleasesIndex(
     method: "GET",
   });
 
-  if (cache && request.method === "GET") {
+  if (cache) {
     const hit = await cache.match(canonicalCacheKey);
     if (hit) {
+      if (request.method === "HEAD") {
+        await hit.body?.cancel().catch(() => undefined);
+        return new Response(null, { status: hit.status, headers: hit.headers });
+      }
       return hit;
     }
   }
@@ -235,13 +244,8 @@ export async function handleReleasesIndex(
     })
   );
 
-  const response = new Response(request.method === "HEAD" ? null : payload, {
-    status: 200,
-    headers,
-  });
-
-  if (cache && request.method === "GET") {
-    const putPromise = cache.put(canonicalCacheKey, response.clone());
+  if (cache) {
+    const putPromise = cache.put(canonicalCacheKey, new Response(payload, { status: 200, headers }));
     if (deps?.waitUntil) {
       deps.waitUntil(putPromise);
     } else {
@@ -249,7 +253,10 @@ export async function handleReleasesIndex(
     }
   }
 
-  return response;
+  if (request.method === "HEAD") {
+    return new Response(null, { status: 200, headers });
+  }
+  return new Response(payload, { status: 200, headers });
 }
 
 export async function handleReleaseAsset(
@@ -358,4 +365,149 @@ export async function handleReleaseAsset(
     headers.set("Content-Length", String(trustedLength));
   }
   return new Response(upstream.body, { status: 200, headers });
+}
+
+const MAX_SOURCE_ARCHIVE_BYTES = 32 * 1024 * 1024;
+
+export async function handleArchiveSha256(
+  request: Request,
+  params: { ref?: string },
+  deps?: {
+    fetchImpl?: typeof fetch;
+    cache?: Cache | null;
+    waitUntil?: (p: Promise<unknown>) => void;
+  }
+): Promise<Response> {
+  if (request.method !== "GET" && request.method !== "HEAD") {
+    const resp = jsonError(405, "Method Not Allowed");
+    resp.headers.set("Allow", "GET, HEAD");
+    return resp;
+  }
+
+  const ref = (params.ref ?? "").trim();
+  if (!ARCHIVE_REF_RE.test(ref)) {
+    return jsonError(400, "Invalid archive ref (expected a release tag like v0.6.0 or a 40-char lowercase commit SHA)");
+  }
+
+  const cache =
+    deps?.cache !== undefined
+      ? deps.cache
+      : typeof caches !== "undefined"
+        ? ((caches as unknown as { default?: Cache }).default ?? null)
+        : null;
+  const canonicalCacheKey = new Request(
+    `https://headless-phone-cache.internal/api/archive-sha256/v1/${encodeURIComponent(ref)}`,
+    { method: "GET" }
+  );
+
+  if (cache) {
+    const hit = await cache.match(canonicalCacheKey);
+    if (hit) {
+      if (request.method === "HEAD") {
+        await hit.body?.cancel().catch(() => undefined);
+        return new Response(null, { status: hit.status, headers: hit.headers });
+      }
+      return hit;
+    }
+  }
+
+  const archiveUrl = `https://github.com/${GITHUB_OWNER}/${GITHUB_REPO}/archive/${encodeURIComponent(ref)}.tar.gz`;
+  let upstream: Response;
+  try {
+    upstream = await fetchWithValidatedRedirects(archiveUrl, {
+      method: "GET",
+      fetchImpl: deps?.fetchImpl,
+      allowedHosts: ALLOWED_ARCHIVE_REDIRECT_HOSTS,
+      acceptEncoding: "identity",
+    });
+  } catch (err) {
+    return jsonError(502, err instanceof Error ? err.message : "Upstream redirect validation failed");
+  }
+
+  if (!upstream.ok) {
+    await upstream.body?.cancel().catch(() => undefined);
+    return jsonError(
+      upstream.status === 404 ? 404 : 502,
+      upstream.status === 404
+        ? `Source archive for '${ref}' was not found on GitHub`
+        : `Upstream GitHub archive returned HTTP ${upstream.status}`
+    );
+  }
+
+  const contentEncoding = (upstream.headers.get("Content-Encoding") ?? "").trim().toLowerCase();
+  if (contentEncoding && contentEncoding !== "identity") {
+    await upstream.body?.cancel().catch(() => undefined);
+    return jsonError(502, `Unexpected Content-Encoding '${contentEncoding}' on upstream source archive`);
+  }
+
+  const declaredLenHeader = (upstream.headers.get("Content-Length") ?? "").trim();
+  if (/^[0-9]+$/.test(declaredLenHeader)) {
+    const declaredLen = Number.parseInt(declaredLenHeader, 10);
+    if (declaredLen > MAX_SOURCE_ARCHIVE_BYTES) {
+      await upstream.body?.cancel().catch(() => undefined);
+      return jsonError(502, `Source archive for '${ref}' exceeds ${MAX_SOURCE_ARCHIVE_BYTES}-byte safety limit`);
+    }
+  }
+
+  if (!upstream.body) {
+    return jsonError(502, "Upstream archive returned an empty body");
+  }
+
+  const hasher = sha256.create();
+  let totalBytes = 0;
+  const reader = upstream.body.getReader();
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      totalBytes += value.byteLength;
+      if (totalBytes > MAX_SOURCE_ARCHIVE_BYTES) {
+        await reader.cancel().catch(() => undefined);
+        return jsonError(502, `Source archive for '${ref}' exceeds ${MAX_SOURCE_ARCHIVE_BYTES}-byte safety limit`);
+      }
+      hasher.update(value);
+    }
+  } catch (err) {
+    await reader.cancel().catch(() => undefined);
+    return jsonError(502, err instanceof Error ? err.message : "Failed while streaming GitHub archive");
+  } finally {
+    reader.releaseLock();
+  }
+
+  if (totalBytes === 0) {
+    return jsonError(502, `Source archive for '${ref}' was empty`);
+  }
+
+  const digestHex = bytesToHex(hasher.digest());
+  const payload = JSON.stringify({
+    ref,
+    archiveUrl,
+    sha256: digestHex,
+    bytes: totalBytes,
+  });
+
+  const cacheControl = COMMIT_SHA_RE.test(ref)
+    ? "public, max-age=86400, immutable"
+    : "public, max-age=3600, must-revalidate";
+  const headers = applyFunctionSecurityHeaders(
+    new Headers({
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": cacheControl,
+    })
+  );
+
+  if (cache) {
+    const putPromise = cache.put(canonicalCacheKey, new Response(payload, { status: 200, headers }));
+    if (deps?.waitUntil) {
+      deps.waitUntil(putPromise);
+    } else {
+      await putPromise;
+    }
+  }
+
+  if (request.method === "HEAD") {
+    return new Response(null, { status: 200, headers });
+  }
+  return new Response(payload, { status: 200, headers });
 }

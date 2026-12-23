@@ -92,7 +92,7 @@ Connect your phone or laptop to the `headless-kismet-pdx223` Wi-Fi network and o
 sudo bash examples/kismet/setup.sh
 
 # Access first-boot admin enrollment securely over SSH forwarding:
-ssh -L 2501:127.0.0.1:2501 pixel@<phone-ip>
+ssh -L 2501:127.0.0.1:2501 admin@<phone-ip>
 # Open http://127.0.0.1:2501
 ```
 

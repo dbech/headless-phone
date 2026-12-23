@@ -29,9 +29,9 @@ boot image set (`boot`, `init_boot`, `vendor_boot`, `vendor_kernel_boot`,
 Note on `slot-successful` after `--set-active`:
   `fastboot --set-active=<slot>` resets `slot-successful:<slot>` to `no`.
   - On devices with `BOOTCTRL_BACKEND=devinfo` (e.g. `raven`, `rango`) or `gpt-ab`
-    (e.g. `flame`), Linux marks the active slot successful again automatically on
+    (e.g. `flame`, `pdx223`), Linux marks the active slot successful again automatically on
     the next healthy boot.
-  - On devices with `BOOTCTRL_BACKEND=none` (e.g. `oriole`, `pdx223`), `slot-retry-count`
+  - On devices with `BOOTCTRL_BACKEND=none` (e.g. `oriole`), `slot-retry-count`
     will decrement on each reboot unless slot-success is marked manually.
 
 Every fastboot command passes a strict allowlist/denylist guard that refuses
@@ -167,9 +167,9 @@ DEFAULT_POLL_INTERVAL_SECONDS = 1.0
 
 SLOT_SUCCESSFUL_NOTE = (
     "Note: `fastboot --set-active=<slot>` resets `slot-successful:<slot>` to `no`.\n"
-    "  - On devices with BOOTCTRL_BACKEND=devinfo (e.g. raven, rango) or gpt-ab (e.g. flame),\n"
+    "  - On devices with BOOTCTRL_BACKEND=devinfo (e.g. raven, rango) or gpt-ab (e.g. flame, pdx223),\n"
     "    Linux marks the active slot successful again automatically on the next healthy boot.\n"
-    "  - On devices with BOOTCTRL_BACKEND=none (e.g. oriole, pdx223), `slot-retry-count` will\n"
+    "  - On devices with BOOTCTRL_BACKEND=none (e.g. oriole), `slot-retry-count` will\n"
     "    decrement on reboot unless slot-success is marked manually.\n"
     "  - Scope: Pixel/GrapheneOS factory images (bootloader + radio + super) only.\n"
     "    Sony Xperia / mainline devices (e.g. pdx223) must use official Sony/Newflasher tooling."

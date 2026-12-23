@@ -339,6 +339,7 @@ describe("WASM zstd-stream.wasm & ext4-seed.wasm real-world integration", () => 
       const mixedTree = path.join(tmpDir, "mixed-tree");
       fs.mkdirSync(path.join(mixedTree, "etc", "headless-phone"), { recursive: true });
       fs.writeFileSync(path.join(mixedTree, "etc", "headless-phone", "device"), "rango\n");
+      fs.writeFileSync(path.join(mixedTree, "etc", "headless-phone", "factory-user"), "admin\n");
       fs.mkdirSync(path.join(mixedTree, "usr", "local", "bin"), { recursive: true });
       fs.mkdirSync(path.join(mixedTree, "usr", "bin"), { recursive: true });
       fs.mkdirSync(path.join(mixedTree, "usr", "libexec", "docker", "cli-plugins"), { recursive: true });
@@ -363,6 +364,7 @@ describe("WASM zstd-stream.wasm & ext4-seed.wasm real-world integration", () => 
       const mixedStore = ingestRawExt4Chunks(mixedBytes.byteLength, new MemoryBackingStore(), [mixedBytes]);
       const capsMixed = ext4.probeCapabilities(mixedStore);
       expect(capsMixed.deviceCodename).toBe("rango");
+      expect(capsMixed.factoryUser).toBe("admin");
       expect(capsMixed.cliLayout).toBe("mixed");
       expect(capsMixed.supportsFrigateExternalOnly).toBe(false);
       expect(capsMixed.supportsFrigateInternalCamera).toBe(false);
@@ -373,6 +375,86 @@ describe("WASM zstd-stream.wasm & ext4-seed.wasm real-world integration", () => 
       const truncatedStore = ingestRawExt4Chunks(truncatedBytes.byteLength, new MemoryBackingStore(), [truncatedBytes]);
       expect(() => ext4.probeCapabilities(truncatedStore)).toThrow(/truncated or inconsistent/i);
       truncatedStore.close();
+
+      // 5e. /etc/headless-phone/factory-user distinguishes genuine absence (null -> legacy pixel)
+      //     from valid "admin" and rejects malformed, oversized (>64 B), "root", or non-regular markers.
+      expect(capsBefore.factoryUser).toBeNull();
+      const buildMarkerStore = (setup: (etcDir: string) => void, tag: string): SparseBlockStore => {
+        const mTree = path.join(tmpDir, `fuser-tree-${tag}`);
+        const etcDir = path.join(mTree, "etc", "headless-phone");
+        fs.mkdirSync(etcDir, { recursive: true });
+        setup(etcDir);
+        const mImg = path.join(tmpDir, `fuser-${tag}.ext4`);
+        fs.writeFileSync(mImg, "");
+        fs.truncateSync(mImg, 4 * 1024 * 1024);
+        const res = runLinuxTool("mkfs.ext4", [
+          "-q",
+          "-F",
+          "-b",
+          String(BLOCK_SIZE),
+          "-O",
+          "^has_journal",
+          "-d",
+          toToolPath(mTree),
+          toToolPath(mImg),
+        ]);
+        expect(res.status).toBe(0);
+        const raw = fs.readFileSync(mImg);
+        return ingestRawExt4Chunks(raw.byteLength, new MemoryBackingStore(), [raw]);
+      };
+
+      const adminMarkerStore = buildMarkerStore((d) => {
+        fs.writeFileSync(path.join(d, "device"), "flame\n");
+        fs.writeFileSync(path.join(d, "factory-user"), "admin\n");
+      }, "admin");
+      const adminCaps = ext4.probeCapabilities(adminMarkerStore);
+      expect(adminCaps.deviceCodename).toBe("flame");
+      expect(adminCaps.factoryUser).toBe("admin");
+
+      // Corrupt directory entry (rec_len = 0) on factory-user while keeping `device` readable
+      // MUST fail closed as "unreadable" rather than falsely returning null (legacy pixel).
+      // Build device-only ext4 first and append factory-user via debugfs so `device` always precedes it.
+      const devOnlyStore = buildMarkerStore((d) => {
+        fs.writeFileSync(path.join(d, "device"), "flame\n");
+      }, "dev-before-fuser");
+      devOnlyStore.close();
+      const devOnlyImg = path.join(tmpDir, "fuser-dev-before-fuser.ext4");
+      const tmpFuserFile = path.join(tmpDir, "tmp-fuser.txt");
+      fs.writeFileSync(tmpFuserFile, "admin\n");
+      const dbgAppend = runLinuxTool("debugfs", [
+        "-w",
+        "-R",
+        `write ${toToolPath(tmpFuserFile)} /etc/headless-phone/factory-user`,
+        toToolPath(devOnlyImg),
+      ]);
+      expect(dbgAppend.status).toBe(0);
+      const corruptDirRaw = new Uint8Array(fs.readFileSync(devOnlyImg));
+      const needle = Buffer.from("factory-user");
+      const fuserNameIdx = Buffer.from(corruptDirRaw).indexOf(needle);
+      expect(fuserNameIdx).toBeGreaterThan(8);
+      expect(corruptDirRaw[fuserNameIdx - 2]).toBe(needle.length);
+      corruptDirRaw[fuserNameIdx - 4] = 0;
+      corruptDirRaw[fuserNameIdx - 3] = 0;
+      const corruptDirStore = ingestRawExt4Chunks(corruptDirRaw.byteLength, new MemoryBackingStore(), [corruptDirRaw]);
+      expect(() => ext4.probeCapabilities(corruptDirStore)).toThrow(/invalid or unreadable.*factory-user.*unreadable/i);
+      corruptDirStore.close();
+      adminMarkerStore.close();
+
+      const oversizedStore = buildMarkerStore((d) => fs.writeFileSync(path.join(d, "factory-user"), "a".repeat(65)), "oversized");
+      expect(() => ext4.probeCapabilities(oversizedStore)).toThrow(/invalid or unreadable.*factory-user.*oversized/i);
+      oversizedStore.close();
+
+      const badNameStore = buildMarkerStore((d) => fs.writeFileSync(path.join(d, "factory-user"), "Bad User\n"), "badname");
+      expect(() => ext4.probeCapabilities(badNameStore)).toThrow(/invalid.*factory-user/i);
+      badNameStore.close();
+
+      const rootMarkerStore = buildMarkerStore((d) => fs.writeFileSync(path.join(d, "factory-user"), "root\n"), "root");
+      expect(() => ext4.probeCapabilities(rootMarkerStore)).toThrow(/invalid.*factory-user/i);
+      rootMarkerStore.close();
+
+      const symlinkStore = buildMarkerStore((d) => fs.symlinkSync("/etc/passwd", path.join(d, "factory-user")), "symlink");
+      expect(() => ext4.probeCapabilities(symlinkStore)).toThrow(/invalid or unreadable.*factory-user.*invalid/i);
+      symlinkStore.close();
 
       // 6. Full filesystem (ENOSPC) returns structured error without crashing WASM
       const tinyImg = path.join(tmpDir, "tiny.ext4");

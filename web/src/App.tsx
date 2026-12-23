@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useReducer, useRef, useState, type SetStateAction } from "react";
 import { fetchReleases, isKnownFrigateIncompatibleTag, type ReleaseSummary } from "./api/releases";
 import { CliExportDialog } from "./components/CliExport";
 import { ConfigureStep } from "./components/ConfigureStep";
@@ -10,6 +10,8 @@ import { InstallStep, type FlashOutcomeSummary } from "./components/InstallStep"
 import { StepIndicator } from "./components/StepIndicator";
 import {
   createDefaultConfig,
+  expectedFactoryUserForRelease,
+  supportsAutoBootctrlForSelection,
   supportsFlameFrigateForRef,
   supportsRangoFrigateForRef,
   validateHeadlessConfig,
@@ -74,6 +76,12 @@ export function App() {
 
   const fastbootClient = useMemo(() => new WebUsbFastbootClient({ onLog: appendLog }), [appendLog]);
 
+  const selectedReleaseTag =
+    imageSelection.mode === "release"
+      ? (findSelectedRelease(releases, selectedDevice, imageSelection.selectedReleaseTag)?.tag ?? null)
+      : null;
+  const knownFactoryUser = selectedReleaseTag ? expectedFactoryUserForRelease(selectedReleaseTag) : null;
+
   // ── Safety gates ──────────────────────────────────────────────────────────
   const customVbmetaReady =
     imageSelection.vbmeta.mode !== "custom" || Boolean(imageSelection.vbmeta.bytes && imageSelection.vbmeta.consented);
@@ -88,8 +96,14 @@ export function App() {
     preflight !== null && preflight.bootloaderAllowlistStatus === "mismatched";
   const needsBootloaderGate =
     isSwitchingSlot || isBootloaderMismatched || isNonDefaultSlot || isInactiveSlotDeviceCheck;
+  const autoBootctrlSupport = supportsAutoBootctrlForSelection(
+    selectedDevice,
+    imageSelection.mode,
+    selectedReleaseTag,
+    imageSelection.bootOnly
+  );
   const needsExperimentalGate =
-    selectedDevice.verificationStatus === "experimental" || selectedDevice.bootctrlBackend === "none";
+    selectedDevice.verificationStatus === "experimental" || autoBootctrlSupport !== true;
   const includeUserdata = !imageSelection.bootOnly;
   const preflightMatchesSession =
     preflight !== null &&
@@ -107,11 +121,6 @@ export function App() {
     (!needsVbmetaGate || vbmetaAttested) &&
     (!includeUserdata || sharedUserdataAcked) &&
     (!needsExperimentalGate || experimentalDeviceAcked);
-
-  const selectedReleaseTag =
-    imageSelection.mode === "release"
-      ? (findSelectedRelease(releases, selectedDevice, imageSelection.selectedReleaseTag)?.tag ?? null)
-      : null;
   const frigateBlockedTag =
     selectedReleaseTag &&
     (isKnownFrigateIncompatibleTag(selectedReleaseTag) ||
@@ -194,6 +203,17 @@ export function App() {
     void loadReleases();
   }, [loadReleases]);
 
+  // Reset the boot-success/experimental acknowledgement whenever image source or release changes
+  // so an acknowledgement for a different release or mode never carries over.
+  useEffect(() => {
+    dispatchImage({ type: "set_experimental_device_acked", acked: false });
+  }, [selectedDevice.codename, imageSelection.mode, selectedReleaseTag, imageSelection.bootOnly]);
+
+  // Re-derive customize when the selected release's factory user changes (e.g. v0.6.0 pixel vs v0.7.0 admin).
+  useEffect(() => {
+    setConfig((prev) => withDerivedCustomize(prev, configDefaults, knownFactoryUser));
+  }, [configDefaults, knownFactoryUser]);
+
   // Turn optional workloads off whenever an incompatible device or release is selected,
   // and clamp internal camera mode when a GS101 device profile has no verified camera presets.
   useEffect(() => {
@@ -216,7 +236,8 @@ export function App() {
                 : prev.frigate,
             kismet: disableKismet ? { ...prev.kismet, enabled: false } : prev.kismet,
           },
-          configDefaults
+          configDefaults,
+          knownFactoryUser
         )
       );
     }
@@ -228,6 +249,7 @@ export function App() {
     config.frigate.cameraMode,
     config.kismet.enabled,
     configDefaults,
+    knownFactoryUser,
   ]);
 
   const invalidatePreflight = useCallback(() => {
@@ -296,7 +318,8 @@ export function App() {
             enabled: dev.supportsKismet ? prev.kismet.enabled : false,
           },
         },
-        configDefaults
+        configDefaults,
+        knownFactoryUser
       )
     );
     const latest = releases.find((r) => Boolean(r.devices[dev.codename]?.bootBundle));
@@ -316,7 +339,15 @@ export function App() {
     setTargetSlot(slot);
   };
 
-  const handleConfigChange = (next: HeadlessConfig) => setConfig(withDerivedCustomize(next, configDefaults));
+  const handleConfigChange = useCallback(
+    (next: SetStateAction<HeadlessConfig>) => {
+      setConfig((prev) => {
+        const resolved = typeof next === "function" ? next(prev) : next;
+        return withDerivedCustomize(resolved, configDefaults, knownFactoryUser);
+      });
+    },
+    [configDefaults, knownFactoryUser]
+  );
 
   const goToStep = (next: number) => {
     if (isFlashing || isConnecting) return;
@@ -400,6 +431,8 @@ export function App() {
               needsBootloaderGate={needsBootloaderGate}
               needsVbmetaGate={needsVbmetaGate}
               needsExperimentalGate={needsExperimentalGate}
+              autoBootctrlSupport={autoBootctrlSupport}
+              selectedReleaseTag={selectedReleaseTag}
               gatesSatisfied={preflightGatesSatisfied}
               bootloaderRiskAcked={bootloaderRiskAcked}
               vbmetaAttested={vbmetaAttested}

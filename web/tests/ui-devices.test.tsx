@@ -3,8 +3,8 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { FirstBootSettings } from "../src/components/FirstBootSettings";
 import { ImageSource } from "../src/components/ImageSource";
-import { InstallStep, formatBootSetLogEntry } from "../src/components/InstallStep";
-import { createDefaultConfig, validateHeadlessConfig } from "../src/config/schema";
+import { InstallStep, formatBootSetLogEntry, resolveOutcomeFactoryUser } from "../src/components/InstallStep";
+import { createDefaultConfig, validateHeadlessConfig, type HeadlessConfig } from "../src/config/schema";
 import { WebUsbFastbootClient, type FastbootLogEntry } from "../src/fastboot/client";
 import type { PreflightReport } from "../src/fastboot/preflight";
 import { getDeviceProfile, type DeviceProfile } from "../src/types/devices";
@@ -544,18 +544,18 @@ describe("UI multi-partition & non-GS101 device rendering", () => {
   });
 
   it("switches Wi-Fi between Client and Access Point modes in FirstBootSettings and updates Completion copy", () => {
-    let currentCfg = {
+    let currentCfg: HeadlessConfig = {
       ...createDefaultConfig(),
       customize: true,
       wifiEnabled: true,
-      wifiMode: "client" as const,
+      wifiMode: "client",
       wifiSsid: "LabNet",
       wifiPsk: "testpass123",
-      staticIpTarget: "wifi" as const,
+      staticIpTarget: "wifi",
       staticIpCidr: "192.168.1.50/24",
     };
-    const handleChange = vi.fn((next) => {
-      currentCfg = next;
+    const handleChange = vi.fn((next: HeadlessConfig | ((prev: HeadlessConfig) => HeadlessConfig)) => {
+      currentCfg = typeof next === "function" ? next(currentCfg) : next;
     });
 
     const { rerender } = render(
@@ -628,6 +628,84 @@ describe("UI multi-partition & non-GS101 device rendering", () => {
       />
     );
     expect(screen.getByText(/broadcasts Wi-Fi AP “PixelAP”/i)).toBeTruthy();
-    expect(screen.getAllByText(/ssh pixel@192\.168\.4\.1/).length).toBeGreaterThanOrEqual(2);
+    expect(screen.getAllByText(/ssh admin@192\.168\.4\.1/).length).toBeGreaterThanOrEqual(2);
+
+    // Unseeded local completion resolves missing factory-user marker -> legacy pixel via resolveOutcomeFactoryUser
+    expect(resolveOutcomeFactoryUser(false, null)).toBe("pixel");
+    expect(resolveOutcomeFactoryUser(false, "admin")).toBe("admin");
+    expect(resolveOutcomeFactoryUser(true, "admin")).toBeNull();
+
+    cleanup();
+    const localSelection = { ...createInitialImageSelection(), mode: "local" as const };
+    render(
+      <InstallStep
+        device={raven}
+        releases={[]}
+        imageSelection={localSelection}
+        config={createDefaultConfig()}
+        preflight={null}
+        preflightGatesSatisfied={true}
+        targetSlot="b"
+        client={new WebUsbFastbootClient()}
+        workerClient={() => ({}) as ImagePipelineClient}
+        onAbortWorker={vi.fn()}
+        onSweepScratch={vi.fn(async () => undefined)}
+        logs={[]}
+        outcome={{
+          slot: "b",
+          flashedPartitions: ["boot_b", "vendor_boot_b", "dtbo_b", "userdata"],
+          rebooted: true,
+          seedInjected: false,
+          fallbackHostname: "raven-a1b2c3",
+          factoryUser: resolveOutcomeFactoryUser(false, null),
+        }}
+        onFlashingChange={vi.fn()}
+        onAppendLog={vi.fn()}
+        onUncertainDisconnect={vi.fn()}
+        onComplete={vi.fn()}
+        onBack={vi.fn()}
+        onReset={vi.fn()}
+      />
+    );
+    expect(screen.getByText("ssh pixel@raven-a1b2c3.local")).toBeTruthy();
+
+    // Boot-only completion preserves existing userdata/credentials without a copyable placeholder SSH command
+    cleanup();
+    render(
+      <InstallStep
+        device={raven}
+        releases={[]}
+        imageSelection={{ ...createInitialImageSelection(), bootOnly: true }}
+        config={createDefaultConfig()}
+        preflight={null}
+        preflightGatesSatisfied={true}
+        targetSlot="b"
+        client={new WebUsbFastbootClient()}
+        workerClient={() => ({}) as ImagePipelineClient}
+        onAbortWorker={vi.fn()}
+        onSweepScratch={vi.fn(async () => undefined)}
+        logs={[]}
+        outcome={{
+          slot: "b",
+          flashedPartitions: ["boot_b", "vendor_boot_b", "dtbo_b"],
+          rebooted: true,
+          seedInjected: false,
+          bootOnly: true,
+          fallbackHostname: "raven-a1b2c3",
+          factoryUser: resolveOutcomeFactoryUser(true, null),
+        }}
+        onFlashingChange={vi.fn()}
+        onAppendLog={vi.fn()}
+        onUncertainDisconnect={vi.fn()}
+        onComplete={vi.fn()}
+        onBack={vi.fn()}
+        onReset={vi.fn()}
+      />
+    );
+    expect(screen.getByText(/Log in via SSH using your existing account and hostname/i)).toBeTruthy();
+    expect(screen.queryByText(/^ssh /)).toBeNull();
+    expect(document.querySelector("pre.codeblock")).toBeNull();
+    expect(screen.queryByRole("button", { name: /^Copy$/i })).toBeNull();
+    expect(screen.queryByText(/Log in as/i)).toBeNull();
   });
 });

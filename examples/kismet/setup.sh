@@ -645,7 +645,7 @@ elif [[ -n "${SUDO_USER:-}" && "${SUDO_USER}" != "root" && "${SUDO_USER}" != "${
   OPERATOR_USER="${SUDO_USER}"
   OPERATOR_GRANT_USERS+=("${OPERATOR_USER}")
 else
-  _factory_user="pixel"
+  _factory_user="admin"
   if [[ -r /etc/headless-phone/factory-user ]]; then
     _fraw="$(tr -d '[:space:]' < /etc/headless-phone/factory-user)"
     if [[ -n "${_fraw}" ]]; then
@@ -679,10 +679,12 @@ else
     OPERATOR_USER="${_factory_user}"
     OPERATOR_GRANT_USERS+=("${OPERATOR_USER}")
   fi
-  if [[ -z "${OPERATOR_USER}" && "${KISMET_USER}" != "pixel" ]] && id pixel >/dev/null 2>&1 && [[ "$(id -u pixel)" -ne 0 ]]; then
-    OPERATOR_USER="pixel"
-    OPERATOR_GRANT_USERS+=("${OPERATOR_USER}")
-  fi
+  for _legacy_user in admin pixel; do
+    if [[ -z "${OPERATOR_USER}" && "${KISMET_USER}" != "${_legacy_user}" ]] && id "${_legacy_user}" >/dev/null 2>&1 && [[ "$(id -u "${_legacy_user}")" -ne 0 ]]; then
+      OPERATOR_USER="${_legacy_user}"
+      OPERATOR_GRANT_USERS+=("${OPERATOR_USER}")
+    fi
+  done
 fi
 if [[ "${#OPERATOR_GRANT_USERS[@]}" -gt 0 ]]; then
   if [[ "${KISMET_GROUP}" == "kismet" ]] && getent group kismet >/dev/null 2>&1; then
@@ -1364,7 +1366,7 @@ if [[ "${AP_MODE}" == "1" ]]; then
   fi
 elif [[ "${EFF_BIND}" == "127.0.0.1" || "${EFF_BIND}" == "localhost" || "${EFF_BIND}" == "::1" ]]; then
   echo "Kismet Web UI:    http://127.0.0.1:${EFF_PORT} (loopback-only for safe first-boot enrollment)"
-  echo "SSH forward:      ssh -L ${EFF_PORT}:127.0.0.1:${EFF_PORT} ${OPERATOR_USER:-pixel}@${DISPLAY_HOST}"
+  echo "SSH forward:      ssh -L ${EFF_PORT}:127.0.0.1:${EFF_PORT} ${OPERATOR_USER:-admin}@${DISPLAY_HOST}"
 else
   echo "Kismet Web UI:    http://${DISPLAY_HOST}:${EFF_PORT}"
   if [[ -s "${ADMIN_CREDS}" ]]; then

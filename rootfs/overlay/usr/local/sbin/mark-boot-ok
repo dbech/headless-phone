@@ -132,8 +132,25 @@ def read_slot_suffix(sources: tuple[str, ...] = ("/proc/cmdline", "/proc/bootcon
     return _bc.read_slot_suffix(sources=sources, log_prefix=LOG_PREFIX)
 
 
+def read_bootloader_version_detailed(
+    sources: tuple[str, ...] = ("/proc/cmdline", "/proc/bootconfig"),
+) -> tuple[str | None, str]:
+    return _bc.read_bootloader_version_detailed(sources=sources, log_prefix=LOG_PREFIX)
+
+
 def read_bootloader_version(sources: tuple[str, ...] = ("/proc/cmdline", "/proc/bootconfig")) -> str | None:
     return _bc.read_bootloader_version(sources=sources, log_prefix=LOG_PREFIX)
+
+
+def read_active_bootchain_digests(
+    slot: int | str,
+    boot_device: str = "",
+) -> tuple[str | None, str | None, str]:
+    return _bc.read_active_bootchain_digests(slot, boot_device=boot_device, log_prefix=LOG_PREFIX)
+
+
+def read_active_abl_elf_sha256(slot: int | str, boot_device: str = "") -> tuple[str | None, str]:
+    return _bc.read_active_abl_elf_sha256(slot, boot_device=boot_device, log_prefix=LOG_PREFIX)
 
 
 def read_config() -> dict[str, str]:
@@ -152,8 +169,23 @@ def check_bootloader_allowlist(
     allowlist_csv: str,
     bootloader: str | None,
     allow_unverified: bool = False,
+    *,
+    allow_abl_sha256_csv: str = "",
+    allow_xbl_sha256_csv: str = "",
+    abl_sha256: str | None = None,
+    xbl_sha256: str | None = None,
+    bootloader_status: str = "",
 ) -> tuple[bool, str]:
-    return _bc.check_bootloader_allowlist(allowlist_csv, bootloader, allow_unverified=allow_unverified)
+    return _bc.check_bootloader_allowlist(
+        allowlist_csv,
+        bootloader,
+        allow_unverified=allow_unverified,
+        allow_abl_sha256_csv=allow_abl_sha256_csv,
+        allow_xbl_sha256_csv=allow_xbl_sha256_csv,
+        abl_sha256=abl_sha256,
+        xbl_sha256=xbl_sha256,
+        bootloader_status=bootloader_status,
+    )
 
 
 def parse_gpt_header(raw: bytes, sector_size: int, expected_lba: int | None = None) -> tuple[dict | None, str]:
@@ -307,6 +339,16 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--allow-bootloaders", default=None, help="Override comma-separated verified bootloader allowlist")
     parser.add_argument(
+        "--allow-abl-sha256",
+        default=None,
+        help="Override comma-separated verified active-slot abl_<slot> ELF SHA-256 allowlist",
+    )
+    parser.add_argument(
+        "--allow-xbl-sha256",
+        default=None,
+        help="Override comma-separated verified active-slot xbl_<slot> chained-ELF SHA-256 allowlist (paired with --allow-abl-sha256)",
+    )
+    parser.add_argument(
         "--allow-unverified-bootloader",
         action="store_true",
         help="Explicitly bypass BOOTCTRL_ALLOW_BOOTLOADERS gate for manual testing",
@@ -327,6 +369,12 @@ def main(argv: list[str] | None = None) -> int:
     allow_bootloaders = (
         args.allow_bootloaders if args.allow_bootloaders is not None else cfg["BOOTCTRL_ALLOW_BOOTLOADERS"]
     )
+    allow_abl_sha256 = (
+        args.allow_abl_sha256 if args.allow_abl_sha256 is not None else cfg.get("BOOTCTRL_ALLOW_ABL_SHA256", "")
+    )
+    allow_xbl_sha256 = (
+        args.allow_xbl_sha256 if args.allow_xbl_sha256 is not None else cfg.get("BOOTCTRL_ALLOW_XBL_SHA256", "")
+    )
     print(f"{LOG_PREFIX} slot_suffix={suffix or '<unknown>'} backend={backend} boot_device={boot_device or '<any>'}")
 
     if backend == "none":
@@ -344,10 +392,22 @@ def main(argv: list[str] | None = None) -> int:
     slot = 0 if suffix == "_a" else 1
 
     if backend in ("devinfo", "gpt-ab", "bcb") and not args.inspect:
+        bl_val, bl_status = read_bootloader_version_detailed()
+        abl_sha: str | None = None
+        xbl_sha: str | None = None
+        if bl_val is None and bl_status == "absent" and allow_abl_sha256.strip() and allow_xbl_sha256.strip():
+            abl_sha, xbl_sha, bc_detail = read_active_bootchain_digests(slot, boot_device=boot_device)
+            if abl_sha is None or xbl_sha is None:
+                print(f"{LOG_PREFIX} ERROR: {bc_detail}", file=sys.stderr)
         bl_ok, bl_reason = check_bootloader_allowlist(
             allow_bootloaders,
-            read_bootloader_version(),
+            bl_val,
             allow_unverified=args.allow_unverified_bootloader,
+            allow_abl_sha256_csv=allow_abl_sha256,
+            allow_xbl_sha256_csv=allow_xbl_sha256,
+            abl_sha256=abl_sha,
+            xbl_sha256=xbl_sha,
+            bootloader_status=bl_status,
         )
         if not bl_ok:
             print(f"{LOG_PREFIX} ERROR: {bl_reason}", file=sys.stderr)

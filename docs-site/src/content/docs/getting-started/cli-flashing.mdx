@@ -88,7 +88,7 @@ Always preview your plan with `--dry-run` before writing.
       --reboot
     ```
 
-    Default credentials are `pixel` / `headless` (change on first login).
+    Default credentials are `admin` / `headless` (change on first login; `<= v0.6.0` releases used `pixel` / `headless`).
   </TabItem>
 
   <TabItem label="Option B: Wi-Fi + SSH Key">
@@ -215,7 +215,7 @@ Sony Xperia 1 IV hardware reports regional fastboot product names (`XQ-CT72`, `X
 | `--vbmeta <PATH>` | Stock AVB0 `vbmeta.img` or a generated disabled image from `tools/avb_footer.py make-vbmeta-disabled`, flashed to `vbmeta[_<slot>]` with `--disable-verity --disable-verification`. |
 | `--serial <STR>` | Pin a specific fastboot serial (required when >1 fastboot device is connected). |
 | `--config <PATH>` | YAML provisioning config file (requires `pyyaml`). CLI seed flags override YAML keys. |
-| `--hostname`, `--user`, `--password` | Override hostname, admin user (default `pixel`), or password. |
+| `--hostname`, `--user`, `--password` | Override hostname, admin user (default `admin`), or password. |
 | `--ssh-key <STR_OR_PATH>` | Repeatable. SSH public key string or path to `.pub` file. |
 | `--disable-password-auth` | Set `ssh_pwauth: false` (hard-fails if no valid SSH key is provided). |
 | `--wifi-mode {client,ap}` | Wi-Fi operating mode for `wlan0`: `client` (default, join a network) or `ap` (local hotspot with built-in `systemd-networkd` DHCP server). |
