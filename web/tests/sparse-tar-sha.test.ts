@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
+import { extractAndVerifyBootBundleTar } from "../src/archive/boot-bundle";
 import { StreamingTarExtractor } from "../src/archive/tar";
 import { assertSha256Match, parseSha256Sums, sha256Hex, StreamingSha256 } from "../src/crypto/sha256";
+import type { DevicePartitionLimits } from "../src/types/devices";
 import {
   BLOCK_DONT_CARE,
   BLOCK_SIZE,
@@ -148,6 +150,260 @@ describe("Streaming tar parser", () => {
     // Enforce size cap
     const strict = new StreamingTarExtractor({ wantedFiles: new Map([["boot.img", 3]]) });
     expect(() => strict.push(tar)).toThrow(/exceeds partition\/safety limit/);
+  });
+
+  it("extracts, inner-SHA256-verifies, and transfers 5-partition rango bundles with vendor_kernel_boot.img + init_boot.img", () => {
+    const boot = new Uint8Array([0x10, 0x11, 0x12, 0x13]);
+    const initBoot = new Uint8Array([0x20, 0x21, 0x22, 0x23]);
+    const vendorBoot = new Uint8Array([0x30, 0x31, 0x32, 0x33]);
+    const vendorKernelBoot = new Uint8Array([0x40, 0x41, 0x42, 0x43, 0x44]);
+    const dtbo = new Uint8Array([0x50, 0x51]);
+
+    const sumsText = [
+      `${sha256Hex(boot)}  boot.img`,
+      `${sha256Hex(initBoot)}  init_boot.img`,
+      `${sha256Hex(vendorBoot)}  vendor_boot.img`,
+      `${sha256Hex(vendorKernelBoot)}  vendor_kernel_boot.img`,
+      `${sha256Hex(dtbo)}  dtbo.img`,
+    ].join("\n") + "\n";
+
+    const tar = makeTarBuffer([
+      { name: "./boot.img", data: boot },
+      { name: "./init_boot.img", data: initBoot },
+      { name: "./vendor_boot.img", data: vendorBoot },
+      { name: "./vendor_kernel_boot.img", data: vendorKernelBoot },
+      { name: "./dtbo.img", data: dtbo },
+      { name: "./SHA256SUMS.txt", data: new TextEncoder().encode(sumsText) },
+      { name: "./boot-manifest.json", data: new TextEncoder().encode('{"device":"rango"}\n') },
+      { name: "./build-info.txt", data: new TextEncoder().encode("DEVICE=rango\nKERNEL_BACKEND=grapheneos-6.18\n") },
+    ]);
+
+    const limits: DevicePartitionLimits = {
+      boot: 64 * 1024 * 1024,
+      init_boot: 8 * 1024 * 1024,
+      vendor_boot: 64 * 1024 * 1024,
+      vendor_kernel_boot: 64 * 1024 * 1024,
+      dtbo: 16 * 1024 * 1024,
+    };
+
+    const { result, transferables } = extractAndVerifyBootBundleTar(tar, limits, {
+      expectedDevice: "rango",
+      requireInitBoot: true,
+      requireVendorBoot: true,
+      requireVendorKernelBoot: true,
+      requireDtbo: true,
+    });
+
+    expect(result.innerVerified).toBe(true);
+    expect(result.bootImg).toEqual(boot);
+    expect(result.initBootImg).toEqual(initBoot);
+    expect(result.vendorBootImg).toEqual(vendorBoot);
+    expect(result.vendorKernelBootImg).toEqual(vendorKernelBoot);
+    expect(result.dtboImg).toEqual(dtbo);
+    expect(result.innerSha256["vendor_kernel_boot.img"]).toBe(sha256Hex(vendorKernelBoot));
+    expect(result.innerSha256["init_boot.img"]).toBe(sha256Hex(initBoot));
+    expect(transferables).toHaveLength(5);
+    expect(transferables).toContain(result.vendorKernelBootImg!.buffer);
+    expect(transferables).toContain(result.initBootImg!.buffer);
+
+    // Rejects mismatched expectedDevice
+    expect(() =>
+      extractAndVerifyBootBundleTar(tar, limits, {
+        expectedDevice: "raven",
+        requireInitBoot: false,
+        requireVendorBoot: true,
+        requireVendorKernelBoot: false,
+        requireDtbo: true,
+      })
+    ).toThrow(/targets 'rango', expected 'raven'/);
+
+    // Enforces partitionLimits.vendor_kernel_boot cap
+    expect(() =>
+      extractAndVerifyBootBundleTar(
+        tar,
+        { ...limits, vendor_kernel_boot: 4 },
+        {
+          expectedDevice: "rango",
+          requireInitBoot: true,
+          requireVendorBoot: true,
+          requireVendorKernelBoot: true,
+          requireDtbo: true,
+        }
+      )
+    ).toThrow(/vendor_kernel_boot\.img.*exceeds partition\/safety limit/);
+  });
+
+  it("fails closed when required vendor_kernel_boot.img is missing or fails inner SHA-256 verification", () => {
+    const boot = new Uint8Array([1, 2, 3, 4]);
+    const initBoot = new Uint8Array([5, 6, 7, 8]);
+    const vendorBoot = new Uint8Array([9, 10, 11, 12]);
+    const dtbo = new Uint8Array([13, 14]);
+    const limits: DevicePartitionLimits = {
+      boot: 1024,
+      init_boot: 1024,
+      vendor_boot: 1024,
+      vendor_kernel_boot: 1024,
+      dtbo: 1024,
+    };
+
+    // Missing vendor_kernel_boot.img when required -> fails closed
+    const missingVkbTar = makeTarBuffer([
+      { name: "boot.img", data: boot },
+      { name: "init_boot.img", data: initBoot },
+      { name: "vendor_boot.img", data: vendorBoot },
+      { name: "dtbo.img", data: dtbo },
+    ]);
+    expect(() =>
+      extractAndVerifyBootBundleTar(missingVkbTar, limits, {
+        requireInitBoot: true,
+        requireVendorBoot: true,
+        requireVendorKernelBoot: true,
+        requireDtbo: true,
+      })
+    ).toThrow(/missing required image\(s\): vendor_kernel_boot\.img/i);
+
+    // Tampered vendor_kernel_boot.img against SHA256SUMS.txt -> fails closed
+    const vkbGood = new Uint8Array([0xaa, 0xbb, 0xcc]);
+    const vkbBad = new Uint8Array([0xaa, 0xbb, 0xcd]);
+    const badSums = [
+      `${sha256Hex(boot)}  boot.img`,
+      `${sha256Hex(initBoot)}  init_boot.img`,
+      `${sha256Hex(vendorBoot)}  vendor_boot.img`,
+      `${sha256Hex(vkbGood)}  vendor_kernel_boot.img`,
+      `${sha256Hex(dtbo)}  dtbo.img`,
+    ].join("\n") + "\n";
+    const tamperedTar = makeTarBuffer([
+      { name: "boot.img", data: boot },
+      { name: "init_boot.img", data: initBoot },
+      { name: "vendor_boot.img", data: vendorBoot },
+      { name: "vendor_kernel_boot.img", data: vkbBad },
+      { name: "dtbo.img", data: dtbo },
+      { name: "SHA256SUMS.txt", data: new TextEncoder().encode(badSums) },
+    ]);
+    expect(() =>
+      extractAndVerifyBootBundleTar(tamperedTar, limits, {
+        requireInitBoot: true,
+        requireVendorBoot: true,
+        requireVendorKernelBoot: true,
+        requireDtbo: true,
+      })
+    ).toThrow(/SHA-256 verification failed.*vendor_kernel_boot\.img/);
+
+    // Missing vendor_kernel_boot.img entry in SHA256SUMS.txt -> fails closed
+    const incompleteSums = [
+      `${sha256Hex(boot)}  boot.img`,
+      `${sha256Hex(initBoot)}  init_boot.img`,
+      `${sha256Hex(vendorBoot)}  vendor_boot.img`,
+      `${sha256Hex(dtbo)}  dtbo.img`,
+    ].join("\n") + "\n";
+    const missingSumTar = makeTarBuffer([
+      { name: "boot.img", data: boot },
+      { name: "init_boot.img", data: initBoot },
+      { name: "vendor_boot.img", data: vendorBoot },
+      { name: "vendor_kernel_boot.img", data: vkbGood },
+      { name: "dtbo.img", data: dtbo },
+      { name: "SHA256SUMS.txt", data: new TextEncoder().encode(incompleteSums) },
+    ]);
+    expect(() =>
+      extractAndVerifyBootBundleTar(missingSumTar, limits, {
+        requireInitBoot: true,
+        requireVendorBoot: true,
+        requireVendorKernelBoot: true,
+        requireDtbo: true,
+      })
+    ).toThrow(/Inner SHA256SUMS\.txt is missing an entry for vendor_kernel_boot\.img/);
+
+    // Local boot bundle missing SHA256SUMS.txt completely (outerVerified falsy) -> preserves legacy
+    // local archive compatibility, flagging innerVerified=false so InstallStep logs a warning
+    // while device/binary/DTB validation still runs.
+    const noSumsTar = makeTarBuffer([
+      { name: "boot.img", data: boot },
+      { name: "init_boot.img", data: initBoot },
+      { name: "vendor_boot.img", data: vendorBoot },
+      { name: "vendor_kernel_boot.img", data: vkbGood },
+      { name: "dtbo.img", data: dtbo },
+    ]);
+    const localUnverifiedRes = extractAndVerifyBootBundleTar(noSumsTar, limits, {
+      requireInitBoot: true,
+      requireVendorBoot: true,
+      requireVendorKernelBoot: true,
+      requireDtbo: true,
+    });
+    expect(localUnverifiedRes.result.outerVerified).toBe(false);
+    expect(localUnverifiedRes.result.innerVerified).toBe(false);
+    expect(localUnverifiedRes.result.vendorKernelBootImg).toEqual(vkbGood);
+
+    // Release bundle with verified outer SHA-256 still succeeds when inner SHA256SUMS.txt is absent
+    const outerVerifiedRes = extractAndVerifyBootBundleTar(noSumsTar, limits, {
+      requireInitBoot: true,
+      requireVendorBoot: true,
+      requireVendorKernelBoot: true,
+      requireDtbo: true,
+      outerSha256: "a".repeat(64),
+      outerVerified: true,
+    });
+    expect(outerVerifiedRes.result.outerVerified).toBe(true);
+    expect(outerVerifiedRes.result.innerVerified).toBe(false);
+    expect(outerVerifiedRes.result.vendorKernelBootImg).toEqual(vkbGood);
+  });
+
+  it("preserves 3-partition raven extraction and allows omitting optional vendor_boot/dtbo when disabled", () => {
+    const boot = new Uint8Array([1, 2, 3, 4]);
+    const vendorBoot = new Uint8Array([5, 6, 7, 8]);
+    const dtbo = new Uint8Array([9, 10]);
+    const limits: DevicePartitionLimits = {
+      boot: 1024,
+      init_boot: 1024,
+      vendor_boot: 1024,
+      vendor_kernel_boot: 1024,
+      dtbo: 1024,
+    };
+
+    // 3-partition raven bundle succeeds without init_boot / vendor_kernel_boot
+    const ravenSums = [
+      `${sha256Hex(boot)}  boot.img`,
+      `${sha256Hex(vendorBoot)}  vendor_boot.img`,
+      `${sha256Hex(dtbo)}  dtbo.img`,
+    ].join("\n") + "\n";
+    const ravenTar = makeTarBuffer([
+      { name: "boot.img", data: boot },
+      { name: "vendor_boot.img", data: vendorBoot },
+      { name: "dtbo.img", data: dtbo },
+      { name: "SHA256SUMS.txt", data: new TextEncoder().encode(ravenSums) },
+      { name: "boot-manifest.json", data: new TextEncoder().encode('{"device":"raven"}\n') },
+    ]);
+    const ravenRes = extractAndVerifyBootBundleTar(ravenTar, limits, {
+      expectedDevice: "raven",
+      requireInitBoot: false,
+      requireVendorBoot: true,
+      requireVendorKernelBoot: false,
+      requireDtbo: true,
+    });
+    expect(ravenRes.result.innerVerified).toBe(true);
+    expect(ravenRes.result.bootImg).toEqual(boot);
+    expect(ravenRes.result.vendorBootImg).toEqual(vendorBoot);
+    expect(ravenRes.result.dtboImg).toEqual(dtbo);
+    expect(ravenRes.result.initBootImg).toBeUndefined();
+    expect(ravenRes.result.vendorKernelBootImg).toBeUndefined();
+    expect(ravenRes.transferables).toHaveLength(3);
+
+    // Optional vendor_boot + dtbo disabled -> boot-only bundle succeeds
+    const bootOnlySums = `${sha256Hex(boot)}  boot.img\n`;
+    const bootOnlyTar = makeTarBuffer([
+      { name: "boot.img", data: boot },
+      { name: "SHA256SUMS.txt", data: new TextEncoder().encode(bootOnlySums) },
+    ]);
+    const bootOnlyRes = extractAndVerifyBootBundleTar(bootOnlyTar, limits, {
+      requireInitBoot: false,
+      requireVendorBoot: false,
+      requireVendorKernelBoot: false,
+      requireDtbo: false,
+    });
+    expect(bootOnlyRes.result.innerVerified).toBe(true);
+    expect(bootOnlyRes.result.bootImg).toEqual(boot);
+    expect(bootOnlyRes.result.vendorBootImg).toBeUndefined();
+    expect(bootOnlyRes.result.dtboImg).toBeUndefined();
+    expect(bootOnlyRes.transferables).toHaveLength(1);
   });
 });
 

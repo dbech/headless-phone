@@ -79,6 +79,7 @@ export default defineConfig({
           label: 'Recipes & Workloads',
           items: [
             { label: 'All-in-One Frigate AI NVR', slug: 'recipes/frigate-nvr' },
+            { label: 'Kismet RF Observer & WIDS', slug: 'recipes/kismet-wids' },
             { label: 'Docker & Headless Hardening', slug: 'recipes/docker-and-hardening' },
           ],
         },

@@ -1,3 +1,6 @@
+import { execFileSync } from "node:child_process";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { describe, expect, it } from "vitest";
 import { sha256Hex, StreamingSha256 } from "../src/crypto/sha256";
 import { FastbootProtocolError, WebUsbFastbootClient } from "../src/fastboot/client";
@@ -14,7 +17,9 @@ import {
 import {
   buildValidatedSlotBoundFlashPlan,
   evaluatePreflight,
+  getPreflightBlockingErrorsForSlot,
   predictFallbackHostname,
+  runFastbootPreflight,
   validateImageSizesAgainstPartitions,
 } from "../src/fastboot/preflight";
 import {
@@ -42,14 +47,22 @@ function roundUp(value: number, align: number): number {
   return rem === 0 ? value : value + (align - rem);
 }
 
-function makeSyntheticBootImg(opts?: { headerVersion?: number; kernelSize?: number; ramdiskSize?: number }): Uint8Array {
+function makeSyntheticBootImg(opts?: {
+  headerVersion?: number;
+  kernelSize?: number;
+  ramdiskSize?: number;
+  dtbBytes?: Uint8Array;
+}): Uint8Array {
   const headerVersion = opts?.headerVersion ?? 4;
   const kernelSize = opts?.kernelSize ?? 1024;
   const ramdiskSize = opts?.ramdiskSize ?? 512;
+  const dtbBytes = headerVersion === 2 ? opts?.dtbBytes : undefined;
+  const dtbSize = dtbBytes?.byteLength ?? 0;
   const pageSize = 4096;
   const kPages = kernelSize > 0 ? Math.ceil(kernelSize / pageSize) : 0;
   const rPages = ramdiskSize > 0 ? Math.ceil(ramdiskSize / pageSize) : 0;
-  const total = pageSize * (1 + kPages + rPages);
+  const dPages = dtbSize > 0 ? Math.ceil(dtbSize / pageSize) : 0;
+  const total = pageSize * (1 + kPages + rPages + dPages);
   const buf = new Uint8Array(total);
   buf.set(new TextEncoder().encode("ANDROID!"), 0);
   const view = new DataView(buf.buffer);
@@ -66,11 +79,18 @@ function makeSyntheticBootImg(opts?: { headerVersion?: number; kernelSize?: numb
     if (headerVersion >= 1) {
       view.setUint32(1644, headerVersion === 1 ? 1648 : 1660, true);
     }
+    if (headerVersion === 2 && dtbSize > 0) {
+      view.setUint32(1648, dtbSize, true);
+      view.setBigUint64(1652, 0x01f00000n, true);
+    }
   }
   // Fill deterministic non-zero kernel & ramdisk bytes
   buf.fill(0x5a, pageSize, pageSize + kernelSize);
   if (ramdiskSize > 0) {
     buf.fill(0xa5, pageSize * (1 + kPages), pageSize * (1 + kPages) + ramdiskSize);
+  }
+  if (dtbBytes && dtbSize > 0) {
+    buf.set(dtbBytes, pageSize * (1 + kPages + rPages));
   }
   return buf;
 }
@@ -485,10 +505,17 @@ describe("Fastboot safety guardrails", () => {
       "getvar:slot-successful:b",
       "getvar:partition-size:boot_a",
       "download:00010000",
+      "flash:vbmeta_a",
       "flash:vbmeta_b",
+      "flash:boot_a",
       "flash:boot_b",
+      "flash:init_boot_a",
       "flash:init_boot_b",
+      "flash:vendor_boot_a",
       "flash:vendor_boot_b",
+      "flash:vendor_kernel_boot_a",
+      "flash:vendor_kernel_boot_b",
+      "flash:dtbo_a",
       "flash:dtbo_b",
       "flash:userdata",
       "set_active:b",
@@ -497,9 +524,11 @@ describe("Fastboot safety guardrails", () => {
     ]) {
       expect(() => assertSafeFastbootCommand(cmd)).not.toThrow();
     }
+    expect(() => assertAllowedFlashPartition("vendor_kernel_boot_a")).not.toThrow();
+    expect(() => assertAllowedFlashPartition("vendor_kernel_boot_b")).not.toThrow();
   });
 
-  it("hard-blocks dangerous operations and firmware partitions", () => {
+  it("hard-blocks dangerous operations, non-slotted partitions, and firmware partitions", () => {
     for (const cmd of [
       "erase:userdata",
       "format:userdata",
@@ -515,12 +544,15 @@ describe("Fastboot safety guardrails", () => {
       "flash:persist",
       "flash:efs",
       "flash:vbmeta",
+      "flash:vendor_kernel_boot",
+      "flash:vendor_kernel_boot_c",
       "set_active:c",
       "download:00000000",
     ]) {
       expect(() => assertSafeFastbootCommand(cmd)).toThrow(FastbootGuardrailError);
     }
     expect(() => assertAllowedFlashPartition("super")).toThrow(FastbootGuardrailError);
+    expect(() => assertAllowedFlashPartition("vendor_kernel_boot")).toThrow(FastbootGuardrailError);
   });
 
   it("validates boot bundle device metadata from boot-manifest.json and build-info.txt", () => {
@@ -874,8 +906,18 @@ describe("Device catalog sync & multi-product matching (pdx223 / XQ-CT72)", () =
     expect(raven.avbHashFooter).toBe(false);
     expect(raven.supportsFrigate).toBe(true);
 
-    // Ordering keeps raven first, then verified devices (pdx223), then experimental (oriole, xun)
-    expect(DEVICE_CATALOG.devices.map((d) => d.codename)).toEqual(["raven", "pdx223", "oriole", "xun"]);
+    // Ordering keeps raven first, then verified devices (flame, pdx223, rango), then experimental (oriole, xun)
+    expect(DEVICE_CATALOG.devices.map((d) => d.codename)).toEqual(["raven", "flame", "pdx223", "rango", "oriole", "xun"]);
+    const flame = getDeviceProfile("flame");
+    expect(flame).toBeDefined();
+    expect(flame!.bootHeaderVersion).toBe(2);
+    expect(flame!.hasVendorBoot).toBe(false);
+    expect(flame!.hasDtbo).toBe(true);
+    expect(flame!.avbHashFooter).toBe(true);
+    expect(flame!.requiredDtbSymbols).toEqual(["tlmm"]);
+    expect(flame!.supportsKismet).toBe(true);
+    expect(flame!.supportsFrigate).toBe(true);
+    expect(flame!.cameras).toEqual([]);
 
     const xun = getDeviceProfile("xun");
     expect(xun).toBeDefined();
@@ -988,7 +1030,17 @@ describe("Preflight & anti-rollback evaluation", () => {
     versionBaseband: "g5123b",
     usbSessionId: 42,
     maxDownloadSize: 256 * 1024 * 1024,
-    partitionSizes: { boot_b: 67108864, userdata: 100 * 1024 * 1024 * 1024 },
+    partitionSizes: {
+      boot_a: 67108864,
+      boot_b: 67108864,
+      vendor_boot_a: 67108864,
+      vendor_boot_b: 67108864,
+      dtbo_a: 16777216,
+      dtbo_b: 16777216,
+      vbmeta_a: 65536,
+      vbmeta_b: 65536,
+      userdata: 100 * 1024 * 1024 * 1024,
+    },
     serialno: "1A2B3C99F0E1",
   };
 
@@ -1038,6 +1090,18 @@ describe("Preflight & anti-rollback evaluation", () => {
   });
 
   it("evaluates Xiaomi Redmi Pad SE (xun) as experimental, recommends inactive slot regardless of stock slot, and shows Mi Unlock hint when locked", () => {
+    const xunPartitionSizes = {
+      ...Object.fromEntries(
+        (["a", "b"] as const).flatMap((s) => [
+          [`boot_${s}`, xun.partitionLimits.boot],
+          [`init_boot_${s}`, xun.partitionLimits.init_boot],
+          [`vendor_boot_${s}`, xun.partitionLimits.vendor_boot],
+          [`dtbo_${s}`, xun.partitionLimits.dtbo],
+          [`vbmeta_${s}`, 65536],
+        ])
+      ),
+      userdata: 110 * 1024 * 1024 * 1024,
+    };
     const unlockedSlotAActive = evaluatePreflight({
       ...baseInput,
       device: xun,
@@ -1045,14 +1109,7 @@ describe("Preflight & anti-rollback evaluation", () => {
       currentSlot: "a",
       versionBootloader: "",
       serialno: "XUN00112233",
-      partitionSizes: {
-        boot_b: 100663296,
-        init_boot_b: 8388608,
-        vendor_boot_b: 100663296,
-        dtbo_b: 8388608,
-        vbmeta_b: 65536,
-        userdata: 110 * 1024 * 1024 * 1024,
-      },
+      partitionSizes: xunPartitionSizes,
     });
     expect(unlockedSlotAActive.blockingErrors).toEqual([]);
     expect(unlockedSlotAActive.recommendedSlot).toBe("b");
@@ -1068,14 +1125,7 @@ describe("Preflight & anti-rollback evaluation", () => {
       currentSlot: "b",
       versionBootloader: "",
       serialno: "XUN00112233",
-      partitionSizes: {
-        boot_a: 100663296,
-        init_boot_a: 8388608,
-        vendor_boot_a: 100663296,
-        dtbo_a: 8388608,
-        vbmeta_a: 65536,
-        userdata: 110 * 1024 * 1024 * 1024,
-      },
+      partitionSizes: xunPartitionSizes,
     });
     expect(unlockedSlotBActive.blockingErrors).toEqual([]);
     expect(unlockedSlotBActive.recommendedSlot).toBe("a");
@@ -1093,6 +1143,7 @@ describe("Preflight & anti-rollback evaluation", () => {
       },
       versionBootloader: "",
       serialno: "XUN00112233",
+      partitionSizes: xunPartitionSizes,
     });
     expect(afterStage1OnSlotB.blockingErrors).toEqual([]);
     expect(afterStage1OnSlotB.recommendedSlot).toBe("b");
@@ -1109,6 +1160,7 @@ describe("Preflight & anti-rollback evaluation", () => {
       },
       versionBootloader: "",
       serialno: "XUN00112233",
+      partitionSizes: xunPartitionSizes,
     });
     expect(afterStage1OnSlotA.blockingErrors).toEqual([]);
     expect(afterStage1OnSlotA.recommendedSlot).toBe("a");
@@ -1128,7 +1180,7 @@ describe("Preflight & anti-rollback evaluation", () => {
       device: pdx223,
       product: "XQ-CT72",
       versionBootloader: "8450-0001_X_Boot_SM8450_LA2.0_U_200",
-      serialno: "QV7701SECG",
+      serialno: "PDX223TEST01",
       partitionSizes: {
         boot_a: 100663296,
         vendor_boot_a: 100663296,
@@ -1147,7 +1199,7 @@ describe("Preflight & anti-rollback evaluation", () => {
       product: "XQ-CT72",
       currentSlot: "b",
       versionBootloader: "8450-0001_X_Boot_SM8450_LA2.0_U_200",
-      serialno: "QV7701SECG",
+      serialno: "PDX223TEST01",
       partitionSizes: {
         boot_a: 100663296,
         vendor_boot_a: 100663296,
@@ -1169,7 +1221,7 @@ describe("Preflight & anti-rollback evaluation", () => {
     expect(report.warnings).toHaveLength(1);
     expect(report.warnings[0]).not.toMatch(/experimental profile/i);
     expect(report.warnings[0]).toMatch(/slot retries/i);
-    expect(report.predictedFallbackHostname).toBe("pdx223-01secg");
+    expect(report.predictedFallbackHostname).toBe("pdx223-test01");
 
     // Exact-case product alias XQ-CT54 passes; wrong-case xq-ct54 is rejected (matching tools/flash.py)
     const exactAlias = evaluatePreflight({
@@ -1368,7 +1420,7 @@ describe("Pre-flash boot image, AVB v1.0 hash footer, live partition presence, a
         dtbo_a: 25165824,
         userdata: 200 * 1024 * 1024 * 1024,
       },
-      serialno: "QV7701SECG",
+      serialno: "PDX223TEST01",
     });
 
     await expect(
@@ -1577,7 +1629,7 @@ describe("Pre-flash boot image, AVB v1.0 hash footer, live partition presence, a
         dtbo_a: dtboPartSize,
         userdata: 200 * 1024 * 1024 * 1024,
       },
-      serialno: "QV7701SECG",
+      serialno: "PDX223TEST01",
     });
 
     // Valid AVB-footered set builds cleanly
@@ -2126,6 +2178,48 @@ describe("Pre-flash boot image, AVB v1.0 hash footer, live partition presence, a
       )
     ).toThrow(/unresolved \/__fixups__ symbol 'missing_node'/i);
 
+    // Header v2 Pixel 4 (flame): validates base DTB /__symbols__/tlmm + DTBO mergeability from boot.img + AVB footers
+    const flame = getDeviceProfile("flame")!;
+    const flameSizes = { boot_b: partSize, dtbo_b: partSize };
+    const goodFlameBoot = appendAvbHashFooter(
+      makeSyntheticBootImg({ headerVersion: 2, dtbBytes: DTC_PDX223_BASE_FDT }),
+      "boot",
+      partSize
+    );
+    expect(() =>
+      assertValidBootImageSet(
+        flame,
+        { bootImg: goodFlameBoot, dtboImg: pdxDtbo },
+        { slot: "b", livePartitionSizes: flameSizes }
+      )
+    ).not.toThrow();
+
+    const noTlmmFlameBoot = appendAvbHashFooter(
+      makeSyntheticBootImg({ headerVersion: 2, dtbBytes: DTC_MINIMAL_FDT }),
+      "boot",
+      partSize
+    );
+    expect(() =>
+      assertValidBootImageSet(
+        flame,
+        { bootImg: noTlmmFlameBoot, dtboImg: pdxDtbo },
+        { slot: "b", livePartitionSizes: flameSizes }
+      )
+    ).toThrow(/missing required \/__symbols__\/tlmm/i);
+
+    const noDtbFlameBoot = appendAvbHashFooter(
+      makeSyntheticBootImg({ headerVersion: 2 }),
+      "boot",
+      partSize
+    );
+    expect(() =>
+      assertValidBootImageSet(
+        flame,
+        { bootImg: noDtbFlameBoot, dtboImg: pdxDtbo },
+        { slot: "b", livePartitionSizes: flameSizes }
+      )
+    ).toThrow(/dtb_size=0/i);
+
     const noPhandleVendor = appendAvbHashFooter(
       makeSyntheticVendorBootImg({ headerVersion: 4, dtbBytes: DTC_PDX223_TLMM_NO_PHANDLE_FDT }),
       "vendor_boot",
@@ -2261,5 +2355,977 @@ describe("Pre-flash boot image, AVB v1.0 hash footer, live partition presence, a
         { slot: "a", livePartitionSizes: pdxSizes }
       )
     ).toThrow(/not found in base DTB/i);
+  });
+});
+
+function createFastbootVarMockDevice(vars: Record<string, string | null>): {
+  device: USBDevice;
+  queriedVars: string[];
+} {
+  const queriedVars: string[] = [];
+  let pendingResponse = "OKAY";
+  let opened = false;
+
+  const mock = {
+    get opened() {
+      return opened;
+    },
+    manufacturerName: "Google",
+    productName: "Android Bootloader",
+    configuration: { configurationValue: 1 },
+    configurations: [
+      {
+        configurationValue: 1,
+        interfaces: [
+          {
+            interfaceNumber: 0,
+            alternates: [
+              {
+                alternateSetting: 0,
+                interfaceClass: 0xff,
+                interfaceSubclass: 0x42,
+                interfaceProtocol: 0x03,
+                endpoints: [
+                  { direction: "in", type: "bulk", endpointNumber: 1 },
+                  { direction: "out", type: "bulk", endpointNumber: 2 },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+    ],
+    open: async () => {
+      opened = true;
+    },
+    close: async () => {
+      opened = false;
+    },
+    selectConfiguration: async () => undefined,
+    claimInterface: async () => undefined,
+    releaseInterface: async () => undefined,
+    selectAlternateInterface: async () => undefined,
+    transferOut: async (_ep: number, data: BufferSource) => {
+      const bytes =
+        data instanceof ArrayBuffer
+          ? new Uint8Array(data)
+          : new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+      const cmd = new TextDecoder().decode(bytes);
+      if (cmd.startsWith("getvar:")) {
+        const name = cmd.slice("getvar:".length);
+        queriedVars.push(name);
+        const val = vars[name];
+        pendingResponse = val === undefined || val === null ? `FAILunknown var ${name}` : `OKAY${val}`;
+      } else {
+        pendingResponse = "OKAY";
+      }
+      return { status: "ok", bytesWritten: bytes.byteLength } as USBOutTransferResult;
+    },
+    transferIn: async () => {
+      const encoded = new TextEncoder().encode(pendingResponse);
+      return {
+        status: "ok",
+        data: new DataView(encoded.buffer, encoded.byteOffset, encoded.byteLength),
+      } as USBInTransferResult;
+    },
+  };
+
+  return { device: mock as unknown as USBDevice, queriedVars };
+}
+
+describe("5-partition Header v4 (rango) & dynamic partition support", () => {
+  const raven = getDeviceProfile("raven")!;
+  const oriole = getDeviceProfile("oriole")!;
+  const rangoFixture: DeviceProfile = getDeviceProfile("rango") ?? {
+    codename: "rango",
+    name: "Google Pixel 10 Pro Fold",
+    arch: "arm64",
+    soc: "lga",
+    fastbootProducts: ["rango"],
+    kernelBackend: "grapheneos-6.18",
+    kleafTarget: "rango",
+    bootHeaderVersion: 4,
+    hasInitBoot: true,
+    hasVendorBoot: true,
+    hasVendorKernelBoot: true,
+    hasDtbo: true,
+    avbHashFooter: false,
+    rootfsPartition: "userdata",
+    rootfsLabel: "headless-root",
+    partitionLimits: {
+      boot: 67108864,
+      init_boot: 8388608,
+      vendor_boot: 67108864,
+      vendor_kernel_boot: 67108864,
+      dtbo: 16777216,
+    },
+    bootctrlBackend: "none",
+    allowedBootloaders: [],
+    verificationStatus: "experimental",
+    statusLabel: "Experimental (verified live boot)",
+    statusSummary: "Pixel 10 Pro Fold live-boot verified experimental profile.",
+    defaultSlot: "b",
+    preferDefaultSlot: false,
+    supportsChargeLimit: true,
+    supportsFrigate: false,
+    supportsKismet: true,
+    usbVendorId: "18d1",
+    usbProductId: "4ee0",
+    fastbootInterfaceLabel: "Android Bootloader Interface",
+    fastbootEntrySteps: [
+      "Power off the phone.",
+      "Hold Volume Down + Power until Fastboot Mode appears.",
+      "Connect it to this computer with a USB-C data cable.",
+    ],
+    fastbootReturnHint: "Hold Volume Down while it restarts to get back to Fastboot Mode.",
+    cameras: [],
+  };
+
+  it("keeps raven and oriole synced as 3-partition GS101 profiles with vendor_kernel_boot disabled", () => {
+    for (const dev of [raven, oriole]) {
+      expect(dev.soc).toBe("gs101");
+      expect(dev.hasInitBoot).toBe(false);
+      expect(dev.hasVendorBoot).toBe(true);
+      expect(dev.hasVendorKernelBoot).toBe(false);
+      expect(dev.hasDtbo).toBe(true);
+      expect(dev.partitionLimits.vendor_kernel_boot).toBe(67108864);
+      expect(dev.cameras.length).toBeGreaterThan(0);
+    }
+    expect(raven.verificationStatus).toBe("verified");
+    expect(oriole.verificationStatus).toBe("experimental");
+  });
+
+  it("queries partition-size:vendor_kernel_boot_{a,b} & init_boot_{a,b} for rango and skips disabled partitions", async () => {
+    const rangoVars: Record<string, string> = {
+      product: "rango",
+      "is-userspace": "no",
+      unlocked: "yes",
+      "slot-count": "2",
+      "current-slot": "b",
+      "slot-successful:a": "yes",
+      "slot-unbootable:a": "no",
+      "slot-retry-count:a": "7",
+      "slot-successful:b": "yes",
+      "slot-unbootable:b": "no",
+      "slot-retry-count:b": "7",
+      "version-bootloader": "deepspace-17.4-16433848",
+      "version-baseband": "g5400",
+      serialno: "00000000A1B2C3",
+      "max-download-size": "0x10000000",
+      "partition-size:boot_a": "0x4000000",
+      "partition-size:boot_b": "0x4000000",
+      "partition-size:init_boot_a": "0x800000",
+      "partition-size:init_boot_b": "0x800000",
+      "partition-size:vendor_boot_a": "0x4000000",
+      "partition-size:vendor_boot_b": "0x4000000",
+      "partition-size:vendor_kernel_boot_a": "0x4000000",
+      "partition-size:vendor_kernel_boot_b": "0x4000000",
+      "partition-size:dtbo_a": "0x1000000",
+      "partition-size:dtbo_b": "0x1000000",
+      "partition-size:vbmeta_a": "0x10000",
+      "partition-size:vbmeta_b": "0x10000",
+      "partition-size:userdata": "0x7d0000000",
+    };
+
+    const { device: rangoUsb, queriedVars: rangoQueries } = createFastbootVarMockDevice(rangoVars);
+    const client = new WebUsbFastbootClient();
+    await client.connectDevice(rangoUsb);
+    const report = await runFastbootPreflight(client, rangoFixture);
+    await client.disconnect();
+
+    expect(report.blockingErrors).toEqual([]);
+    expect(report.bootloaderAllowlistStatus).toBe("matched");
+    expect(report.recommendedSlot).toBe("b");
+    expect(report.predictedFallbackHostname).toBe("rango-a1b2c3");
+    expect(rangoQueries).toContain("partition-size:init_boot_a");
+    expect(rangoQueries).toContain("partition-size:init_boot_b");
+    expect(rangoQueries).toContain("partition-size:vendor_boot_a");
+    expect(rangoQueries).toContain("partition-size:vendor_boot_b");
+    expect(rangoQueries).toContain("partition-size:vendor_kernel_boot_a");
+    expect(rangoQueries).toContain("partition-size:vendor_kernel_boot_b");
+    expect(rangoQueries).toContain("partition-size:dtbo_a");
+    expect(rangoQueries).toContain("partition-size:dtbo_b");
+    expect(report.partitionSizes.vendor_kernel_boot_b).toBe(67108864);
+    expect(report.partitionSizes.init_boot_b).toBe(8388608);
+
+    // Validate 5-partition image sizes against live partition sizes
+    expect(
+      validateImageSizesAgainstPartitions(report, "b", [
+        { partition: "boot_b", byteLength: 32 * 1024 * 1024 },
+        { partition: "init_boot_b", byteLength: 4 * 1024 * 1024 },
+        { partition: "vendor_boot_b", byteLength: 16 * 1024 * 1024 },
+        { partition: "vendor_kernel_boot_b", byteLength: 67108864 },
+        { partition: "dtbo_b", byteLength: 8 * 1024 * 1024 },
+      ])
+    ).toEqual([]);
+
+    const overflow = validateImageSizesAgainstPartitions(report, "b", [
+      { partition: "vendor_kernel_boot_b", byteLength: 67108865 },
+      { partition: "init_boot_b", byteLength: 8388609 },
+    ]);
+    expect(overflow).toHaveLength(2);
+    expect(overflow[0]).toContain("vendor_kernel_boot_b");
+    expect(overflow[1]).toContain("init_boot_b");
+
+    // Missing or zero-size target partition must fail both preflight and size validation before any USB write
+    const missingVkbVars: Record<string, string | null> = {
+      ...rangoVars,
+      "partition-size:vendor_kernel_boot_b": null,
+    };
+    const { device: missingVkbUsb } = createFastbootVarMockDevice(missingVkbVars);
+    await client.connectDevice(missingVkbUsb);
+    const missingVkbReport = await runFastbootPreflight(client, rangoFixture);
+    await client.disconnect();
+    expect(missingVkbReport.partitionSizes.vendor_kernel_boot_b).toBeUndefined();
+    expect(missingVkbReport.blockingErrors).toContain(
+      "Target partition 'vendor_kernel_boot_b' was not reported by the bootloader (missing or zero size); refusing to flash."
+    );
+    expect(getPreflightBlockingErrorsForSlot(missingVkbReport, "b")).toContain(
+      "Target partition 'vendor_kernel_boot_b' was not reported by the bootloader (missing or zero size); refusing to flash."
+    );
+    // Slot 'a' still reports all 5 required partitions, so targeting slot 'a' is not blocked by missing slot 'b'
+    expect(getPreflightBlockingErrorsForSlot(missingVkbReport, "a")).toEqual([]);
+    const missingSizeErrors = validateImageSizesAgainstPartitions(missingVkbReport, "b", [
+      { partition: "boot_b", byteLength: 4096 },
+      { partition: "vendor_kernel_boot_b", byteLength: 4096 },
+    ]);
+    expect(missingSizeErrors).toHaveLength(1);
+    expect(missingSizeErrors[0]).toMatch(
+      /Target partition 'vendor_kernel_boot_b' was not reported by the bootloader.*missing live partition-size:vendor_kernel_boot_b.*refusing to flash/i
+    );
+
+    const zeroVkbReport = {
+      ...report,
+      partitionSizes: { ...report.partitionSizes, vendor_kernel_boot_b: 0 },
+    };
+    const zeroSizeErrors = validateImageSizesAgainstPartitions(zeroVkbReport, "b", [
+      { partition: "vendor_kernel_boot_b", byteLength: 4096 },
+    ]);
+    expect(zeroSizeErrors).toHaveLength(1);
+    expect(zeroSizeErrors[0]).toMatch(
+      /Target partition 'vendor_kernel_boot_b' was not reported by the bootloader.*missing live partition-size:vendor_kernel_boot_b.*refusing to flash/i
+    );
+
+    // Regression: raven must NOT query init_boot or vendor_kernel_boot
+    const { device: ravenUsb, queriedVars: ravenQueries } = createFastbootVarMockDevice({
+      ...rangoVars,
+      product: "raven",
+      "version-bootloader": "slider-17.0-15681480",
+    });
+    await client.connectDevice(ravenUsb);
+    const ravenReport = await runFastbootPreflight(client, raven);
+    await client.disconnect();
+    expect(ravenReport.blockingErrors).toEqual([]);
+    expect(ravenReport.bootloaderAllowlistStatus).toBe("matched");
+    expect(ravenQueries).toContain("partition-size:vendor_boot_a");
+    expect(ravenQueries).toContain("partition-size:dtbo_a");
+    expect(ravenQueries).not.toContain("partition-size:init_boot_a");
+    expect(ravenQueries).not.toContain("partition-size:vendor_kernel_boot_a");
+
+    // Device with hasVendorBoot=false and hasDtbo=false must NOT query vendor_boot or dtbo
+    const minimalDevice: DeviceProfile = {
+      ...rangoFixture,
+      codename: "minimal",
+      fastbootProducts: ["minimal"],
+      hasInitBoot: false,
+      hasVendorBoot: false,
+      hasVendorKernelBoot: true,
+      hasDtbo: false,
+    };
+    const { device: minUsb, queriedVars: minQueries } = createFastbootVarMockDevice({
+      ...rangoVars,
+      product: "minimal",
+    });
+    await client.connectDevice(minUsb);
+    await runFastbootPreflight(client, minimalDevice);
+    await client.disconnect();
+    expect(minQueries).toContain("partition-size:boot_a");
+    expect(minQueries).toContain("partition-size:vendor_kernel_boot_a");
+    expect(minQueries).not.toContain("partition-size:vendor_boot_a");
+    expect(minQueries).not.toContain("partition-size:vendor_boot_b");
+    expect(minQueries).not.toContain("partition-size:dtbo_a");
+    expect(minQueries).not.toContain("partition-size:dtbo_b");
+    expect(minQueries).not.toContain("partition-size:init_boot_a");
+  });
+
+  it("enforces required local files dynamically in imageSelectionProblem for rango, raven, and optional-partition profiles", () => {
+    const f = (name: string) => new File(["x"], name);
+
+    // 5-partition rango (bootOnly=true to isolate boot image checks)
+    let state = createInitialImageFlowState();
+    state = imageFlowReducer(state, { type: "set_mode", mode: "local" });
+    state = imageFlowReducer(state, { type: "set_boot_only", bootOnly: true });
+    state = imageFlowReducer(state, { type: "set_local_file", field: "bootImgFile", file: f("boot.img") });
+    state = imageFlowReducer(state, { type: "set_local_file", field: "vendorBootImgFile", file: f("vendor_boot.img") });
+    state = imageFlowReducer(state, { type: "set_local_file", field: "dtboImgFile", file: f("dtbo.img") });
+
+    // Complete for raven & oriole (3 partitions), but INCOMPLETE for rango (needs init_boot + vendor_kernel_boot)
+    expect(imageSelectionProblem(state.selection, raven, [], false)).toBeNull();
+    expect(imageSelectionProblem(state.selection, oriole, [], false)).toBeNull();
+    expect(imageSelectionProblem(state.selection, rangoFixture, [], false)).toMatch(/complete set of boot images/i);
+
+    // Adding init_boot alone is still incomplete for rango without vendor_kernel_boot
+    state = imageFlowReducer(state, { type: "set_local_file", field: "initBootImgFile", file: f("init_boot.img") });
+    expect(imageSelectionProblem(state.selection, rangoFixture, [], false)).toMatch(/complete set of boot images/i);
+
+    // Adding vendor_kernel_boot completes the 5-partition set
+    state = imageFlowReducer(state, {
+      type: "set_local_file",
+      field: "vendorKernelBootImgFile",
+      file: f("vendor_kernel_boot.img"),
+    });
+    expect(imageSelectionProblem(state.selection, rangoFixture, [], false)).toBeNull();
+
+    // Optional vendor_boot / dtbo: device with hasVendorBoot=false & hasDtbo=false only requires boot + vendor_kernel_boot
+    const noVendorNoDtbo: DeviceProfile = {
+      ...rangoFixture,
+      hasInitBoot: false,
+      hasVendorBoot: false,
+      hasVendorKernelBoot: true,
+      hasDtbo: false,
+    };
+    let minState = createInitialImageFlowState();
+    minState = imageFlowReducer(minState, { type: "set_mode", mode: "local" });
+    minState = imageFlowReducer(minState, { type: "set_boot_only", bootOnly: true });
+    minState = imageFlowReducer(minState, { type: "set_local_file", field: "bootImgFile", file: f("boot.img") });
+    expect(imageSelectionProblem(minState.selection, noVendorNoDtbo, [], false)).toMatch(/complete set/i);
+    minState = imageFlowReducer(minState, {
+      type: "set_local_file",
+      field: "vendorKernelBootImgFile",
+      file: f("vendor_kernel_boot.img"),
+    });
+    expect(imageSelectionProblem(minState.selection, noVendorNoDtbo, [], false)).toBeNull();
+  });
+
+  it("clears all device-specific local files and custom vbmeta when switching devices (rango -> raven)", () => {
+    const f = (name: string) => new File(["x"], name);
+    const vbFile = f("rango-vbmeta.img");
+    const vbBytes = makeFakeVbmeta();
+    const vbInsp = inspectVbmetaImage(vbBytes);
+
+    let state = createInitialImageFlowState();
+    state = imageFlowReducer(state, { type: "set_mode", mode: "local" });
+    state = imageFlowReducer(state, { type: "set_boot_only", bootOnly: false });
+    state = imageFlowReducer(state, { type: "set_local_file", field: "bootBundleFile", file: f("rango-boot.tar.zst") });
+    state = imageFlowReducer(state, { type: "set_local_file", field: "bootImgFile", file: f("rango-boot.img") });
+    state = imageFlowReducer(state, { type: "set_local_file", field: "initBootImgFile", file: f("rango-init_boot.img") });
+    state = imageFlowReducer(state, { type: "set_local_file", field: "vendorBootImgFile", file: f("rango-vendor_boot.img") });
+    state = imageFlowReducer(state, {
+      type: "set_local_file",
+      field: "vendorKernelBootImgFile",
+      file: f("rango-vendor_kernel_boot.img"),
+    });
+    state = imageFlowReducer(state, { type: "set_local_file", field: "dtboImgFile", file: f("rango-dtbo.img") });
+    state = imageFlowReducer(state, { type: "set_local_file", field: "userdataFile", file: f("userdata-rango.simg.zst") });
+    state = imageFlowReducer(state, { type: "set_vbmeta_mode", mode: "custom" });
+    state = imageFlowReducer(state, {
+      type: "set_vbmeta",
+      vbmeta: { file: vbFile, bytes: vbBytes, inspection: vbInsp, error: null, consented: false },
+    });
+    state = imageFlowReducer(state, { type: "set_vbmeta_consent", file: vbFile, consented: true });
+    expect(imageSelectionProblem(state.selection, rangoFixture, [], false)).toBeNull();
+
+    // Switching rango -> raven must wipe all local files and custom vbmeta so wrong-device images cannot flash
+    state = imageFlowReducer(state, { type: "select_device", releaseTag: "v0.3.0" });
+    expect(state.selection.mode).toBe("local");
+    expect(state.selection.local).toEqual({
+      bootBundleFile: null,
+      bootImgFile: null,
+      initBootImgFile: null,
+      vendorBootImgFile: null,
+      vendorKernelBootImgFile: null,
+      dtboImgFile: null,
+      userdataFile: null,
+    });
+    expect(state.selection.vbmeta.mode).toBe("custom");
+    expect(state.selection.vbmeta.file).toBeNull();
+    expect(state.selection.vbmeta.bytes).toBeNull();
+    expect(state.selection.vbmeta.consented).toBe(false);
+    expect(imageSelectionProblem(state.selection, raven, [], false)).not.toBeNull();
+
+    // Even in auto vbmeta + bootOnly mode, stale rango boot images are gone and raven blocks until re-selected
+    state = imageFlowReducer(state, { type: "set_vbmeta_mode", mode: "auto" });
+    state = imageFlowReducer(state, { type: "set_boot_only", bootOnly: true });
+    expect(imageSelectionProblem(state.selection, raven, [], false)).toMatch(/complete set of boot images/i);
+  });
+
+  it("executes a 5-partition slot-bound flash plan including vendor_kernel_boot_b and init_boot_b", async () => {
+    const { device, sentCommands } = createMockUsbDevice({
+      responses: [
+        // 5 partitions: each does download (DATA + OKAY) + flash (OKAY) = 3 responses per partition
+        "DATA00000004", "OKAY", "OKAY",
+        "DATA00000004", "OKAY", "OKAY",
+        "DATA00000004", "OKAY", "OKAY",
+        "DATA00000004", "OKAY", "OKAY",
+        "DATA00000004", "OKAY", "OKAY",
+        "OKAY", // set_active:b
+        "OKAYb", // getvar:current-slot
+      ],
+    });
+    const client = new WebUsbFastbootClient();
+    await client.connectDevice(device);
+
+    const payload = new Uint8Array([1, 2, 3, 4]);
+    await client.executeSlotBoundFlashPlan({
+      slot: "b",
+      rebootAfter: false,
+      steps: [
+        { partition: "boot_b", label: "boot_b", totalBytes: 4, rawBytes: payload },
+        { partition: "init_boot_b", label: "init_boot_b", totalBytes: 4, rawBytes: payload },
+        { partition: "vendor_boot_b", label: "vendor_boot_b", totalBytes: 4, rawBytes: payload },
+        { partition: "vendor_kernel_boot_b", label: "vendor_kernel_boot_b", totalBytes: 4, rawBytes: payload },
+        { partition: "dtbo_b", label: "dtbo_b", totalBytes: 4, rawBytes: payload },
+      ],
+    });
+
+    expect(sentCommands.filter((c) => c.startsWith("flash:"))).toEqual([
+      "flash:boot_b",
+      "flash:init_boot_b",
+      "flash:vendor_boot_b",
+      "flash:vendor_kernel_boot_b",
+      "flash:dtbo_b",
+    ]);
+    expect(sentCommands).toContain("set_active:b");
+    await client.disconnect();
+  });
+
+  it("sync-devices.mjs derives hasVendorBoot, hasVendorKernelBoot, hasDtbo, vendor_kernel_boot limits, and rango metadata", () => {
+    const syncScript = pathToFileURL(path.resolve(__dirname, "../scripts/sync-devices.mjs")).href;
+    const evalScript = `
+      import { DEVICE_METADATA, parseEnvFile, buildDeviceProfile, buildDeviceCatalog } from ${JSON.stringify(syncScript)};
+      const rangoEnv = parseEnvFile(\`
+        DEVICE_CODENAME="rango"
+        DEVICE_NAME="Google Pixel 10 Pro Fold"
+        DEVICE_SOC="lga"
+        BOOT_HEADER_VERSION="4"
+        HAS_INIT_BOOT="1"
+        HAS_VENDOR_BOOT="1"
+        HAS_VENDOR_KERNEL_BOOT="1"
+        HAS_DTBO="1"
+        BOOT_PARTITION_SIZE="67108864"
+        INIT_BOOT_PARTITION_SIZE="8388608"
+        VENDOR_BOOT_PARTITION_SIZE="67108864"
+        VENDOR_KERNEL_BOOT_PARTITION_SIZE="134217728"
+        DTBO_PARTITION_SIZE="16777216"
+        DEVICE_VERIFICATION_STATUS="verified"
+      \`);
+      const rango = buildDeviceProfile("rango", rangoEnv);
+      const catalog = buildDeviceCatalog();
+      const catalogRango = catalog.devices.find((d) => d.codename === "rango");
+      const fallbackLimits = buildDeviceProfile("rango-default", parseEnvFile(\`
+        DEVICE_CODENAME="rango"
+        BOOT_HEADER_VERSION="4"
+        HAS_VENDOR_KERNEL_BOOT="1"
+      \`));
+      const v2 = buildDeviceProfile("legacy-v2", parseEnvFile(\`
+        DEVICE_CODENAME="legacy-v2"
+        BOOT_HEADER_VERSION="2"
+        HAS_DTBO="0"
+      \`));
+      const noVb = buildDeviceProfile("no-vb", parseEnvFile(\`
+        DEVICE_CODENAME="no-vb"
+        BOOT_HEADER_VERSION="4"
+        HAS_VENDOR_BOOT="0"
+        HAS_VENDOR_KERNEL_BOOT="1"
+        HAS_DTBO="0"
+      \`));
+      console.log(JSON.stringify({ rangoMeta: DEVICE_METADATA.rango, catalogRango, rango, fallbackLimits, v2, noVb }));
+    `;
+    const out = execFileSync(process.execPath, ["--input-type=module", "-e", evalScript], { encoding: "utf8" });
+    const parsed = JSON.parse(out) as {
+      rangoMeta: { verificationStatus?: string; statusLabel: string; cameras: unknown[] };
+      catalogRango: DeviceProfile;
+      rango: DeviceProfile;
+      fallbackLimits: DeviceProfile;
+      v2: DeviceProfile;
+      noVb: DeviceProfile;
+    };
+
+    expect(parsed.rangoMeta.verificationStatus).toBeUndefined();
+    expect(parsed.catalogRango.verificationStatus).toBe("verified");
+    expect(parsed.rangoMeta.statusLabel).toBe("Verified live");
+    expect(parsed.rangoMeta.cameras.length).toBeGreaterThanOrEqual(8);
+
+    expect(parsed.rango.hasInitBoot).toBe(true);
+    expect(parsed.rango.hasVendorBoot).toBe(true);
+    expect(parsed.rango.hasVendorKernelBoot).toBe(true);
+    expect(parsed.rango.hasDtbo).toBe(true);
+    expect(parsed.rango.partitionLimits.vendor_kernel_boot).toBe(134217728);
+    expect(parsed.rango.cameras.length).toBeGreaterThanOrEqual(8);
+
+    expect(parsed.fallbackLimits.hasVendorBoot).toBe(true);
+    expect(parsed.fallbackLimits.hasVendorKernelBoot).toBe(true);
+    expect(parsed.fallbackLimits.hasDtbo).toBe(true);
+    expect(parsed.fallbackLimits.partitionLimits.vendor_kernel_boot).toBe(67108864);
+
+    expect(parsed.v2.hasVendorBoot).toBe(false);
+    expect(parsed.v2.hasVendorKernelBoot).toBe(false);
+    expect(parsed.v2.hasDtbo).toBe(false);
+
+    expect(parsed.noVb.hasVendorBoot).toBe(false);
+    expect(parsed.noVb.hasVendorKernelBoot).toBe(true);
+    expect(parsed.noVb.hasDtbo).toBe(false);
+  });
+
+  it("sync-devices.mjs enforces the hardware-verification gate and rejects unverified or non-A/B promotions", () => {
+    const syncScript = pathToFileURL(path.resolve(__dirname, "../scripts/sync-devices.mjs")).href;
+    const evalScript = `
+      import fs from "node:fs";
+      import os from "node:os";
+      import path from "node:path";
+      import { DEVICE_METADATA, parseEnvFile, buildDeviceProfile, validateHardwareVerificationRecord } from ${JSON.stringify(syncScript)};
+
+      const results = {};
+      // 1. DEVICE_METADATA never hardcodes verificationStatus
+      results.hardcodedMetaKeys = Object.entries(DEVICE_METADATA)
+        .filter(([, meta]) => "verificationStatus" in meta)
+        .map(([k]) => k);
+
+      // 2. Strict env parser rejects shell injection / export / whitespace after '=' / literal-only flag expansion
+      const badEnvCases = [
+        'export DEVICE_CODENAME="bad"\\n',
+        'FOO=bar evil_cmd\\n',
+        'FOO= evil_cmd\\n',
+        'FOO= "bar"\\n',
+        'FOO=bar>out\\n',
+        'FOO=#notcomment\\n',
+        'REQUIRED_DTB_SYMBOLS=firmware\\u00a0\\n',
+        'FOO=bar\\u00a0#notcomment\\n',
+        'FOO="bar"\\u00a0\\n',
+        'FOO="a\\\\"#evil"\\n',
+        'AVB_HASH_FOOTER="\${AVB_HASH_FOOTER:-1}"\\n',
+        'FASTBOOT_PRODUCTS="\${FASTBOOT_PRODUCTS:-fake}"\\n',
+        'REQUIRED_DTB_SYMBOLS="\${SYMS:-firmware}"\\n',
+        'REQUIRED_DTB_SYMBOLS="firmware $$"\\n',
+        'FOO="$?"\\n',
+        'FOO="\${0:-label}"\\n',
+        'FOO=\${1:-label}\\n',
+        'KERNEL_BACKEND="\${PORT_BACKEND:-grapheneos-6.1}"\\n',
+        'DEVICE_CODENAME="\${DEV:-raven}"\\n',
+      ];
+      results.strictBadCasesRejected = badEnvCases.every((snippet) => {
+        try {
+          parseEnvFile(snippet, {}, { strict: true });
+          return false;
+        } catch {
+          return true;
+        }
+      });
+
+      // 3. Verified device without hardware-verification.json is blocked
+      const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "hp-sync-gate-"));
+      try {
+        const devDir = path.join(tmp, "devices", "fake");
+        fs.mkdirSync(devDir, { recursive: true });
+        const envParsed = parseEnvFile(
+          'DEVICE_CODENAME="fake"\\nDEVICE_NAME="Fake"\\nKERNEL_BACKEND="mainline"\\nMAINLINE_KERNEL_COMMIT="v7.3.8"\\nBOOT_HEADER_VERSION="4"\\nDEVICE_VERIFICATION_STATUS="verified"\\nBOOTCTRL_BACKEND="none"\\n',
+          {},
+          { strict: true },
+        );
+        try {
+          buildDeviceProfile("fake", envParsed, { devDir, enforceGate: true, repoRoot: tmp });
+          results.missingRecordBlocked = false;
+        } catch (e) {
+          results.missingRecordBlocked = /hardware-verification\\.json/i.test(e.message);
+        }
+
+        // 4. Experimental device with BOOTCTRL_BACKEND=devinfo is blocked
+        const expEnv = parseEnvFile(
+          'DEVICE_CODENAME="fake"\\nDEVICE_NAME="Fake"\\nKERNEL_BACKEND="mainline"\\nBOOT_HEADER_VERSION="4"\\nDEVICE_VERIFICATION_STATUS="experimental"\\nBOOTCTRL_BACKEND="devinfo"\\n',
+          {},
+          { strict: true },
+        );
+        try {
+          buildDeviceProfile("fake", expEnv, { devDir, enforceGate: true, repoRoot: tmp });
+          results.experimentalBootctrlBlocked = false;
+        } catch (e) {
+          results.experimentalBootctrlBlocked = /BOOTCTRL_BACKEND="none"/i.test(e.message);
+        }
+
+        // 4b. Invalid, comma-separated, or NBSP REQUIRED_DTB_SYMBOLS tokens are blocked
+        results.badDtbSymbolBlocked = [
+          "firmware bad/sym",
+          "firmware,arch_timer",
+          "firmware\\u00a0arch_timer",
+          "\\u00a0firmware",
+        ].every((badVal) => {
+          const badSymEnv = parseEnvFile(
+            'DEVICE_CODENAME="fake"\\nDEVICE_NAME="Fake"\\nKERNEL_BACKEND="mainline"\\nBOOT_HEADER_VERSION="4"\\nDEVICE_VERIFICATION_STATUS="experimental"\\nREQUIRED_DTB_SYMBOLS="' +
+              badVal +
+              '"\\n',
+            {},
+            { strict: true },
+          );
+          try {
+            buildDeviceProfile("fake", badSymEnv, { devDir, enforceGate: true, repoRoot: tmp });
+            return false;
+          } catch (e) {
+            return /REQUIRED_DTB_SYMBOLS/i.test(e.message);
+          }
+        });
+
+        // 5. Stage 7 OTA/WebUSB, cross-slot default, and avb_hash_footer mismatches are rejected
+        const stage7Errors = validateHardwareVerificationRecord(
+          {
+            schema_version: 1,
+            device: "fake",
+            verified_on_real_hardware: true,
+            verified_date: "2026-12-01",
+            verified_by: "test",
+            hardware_units: "Fake unit",
+            kernel_backend: "mainline",
+            kernel_commit: "v7.3.8",
+            kernel_release: "7.3.8",
+            is_ab_device: true,
+            boot_header_version: 4,
+            has_init_boot: false,
+            has_vendor_boot: true,
+            has_vendor_kernel_boot: false,
+            has_dtbo: true,
+            avb_hash_footer: true,
+            bootctrl_backend: "devinfo",
+            bootctrl_allow_slot_switch: false,
+            fastboot_product: "fake",
+            bootloader_versions: ["bl-1"],
+            required_checks: {
+              bootloader_unlocked: true,
+              stage1_initramfs_boot: true,
+              debian_cold_boot_ssh: true,
+              networking_verified: true,
+              usb_recovery_console: true,
+              docker_verified: true,
+              ab_bootctrl_verified: true,
+              same_slot_ota_verified: false,
+              webusb_install_verified: false,
+              cross_slot_ota_verified: false,
+            },
+            notes: "Synthetic Stage 7 check test",
+          },
+          {
+            codename: "fake",
+            fastbootProducts: ["fake"],
+            kernelBackend: "mainline",
+            expectedKernelCommit: "v7.3.8",
+            bootHeaderVersion: 4,
+            hasInitBoot: false,
+            hasVendorBoot: true,
+            hasVendorKernelBoot: false,
+            hasDtbo: true,
+            avbHashFooter: false,
+            bootctrlBackend: "devinfo",
+            bootctrlAllowSlotSwitch: true,
+            allowedBootloaders: ["bl-1"],
+            isAb: true,
+          },
+        );
+        results.stage7Blocked =
+          stage7Errors.some((e) => /avb_hash_footer/.test(e)) &&
+          stage7Errors.some((e) => /bootctrl_allow_slot_switch/.test(e)) &&
+          stage7Errors.some((e) => /same_slot_ota_verified/.test(e)) &&
+          stage7Errors.some((e) => /webusb_install_verified/.test(e)) &&
+          stage7Errors.some((e) => /cross_slot_ota_verified/.test(e));
+
+        // 6. Non-A/B device cannot be promoted to verified on WebUSB
+        const nonAbErrors = validateHardwareVerificationRecord(
+          {
+            schema_version: 1,
+            device: "fake",
+            verified_on_real_hardware: true,
+            verified_date: "2026-12-01",
+            verified_by: "test",
+            hardware_units: "Fake unit",
+            kernel_backend: "mainline",
+            kernel_commit: "v7.3.8",
+            kernel_release: "7.3.8",
+            is_ab_device: false,
+            boot_header_version: 2,
+            has_init_boot: false,
+            has_vendor_boot: false,
+            has_vendor_kernel_boot: false,
+            has_dtbo: false,
+            avb_hash_footer: false,
+            bootctrl_backend: "none",
+            bootctrl_allow_slot_switch: false,
+            fastboot_product: "fake",
+            bootloader_versions: ["bl-1"],
+            required_checks: {
+              bootloader_unlocked: true,
+              stage1_initramfs_boot: true,
+              debian_cold_boot_ssh: true,
+              networking_verified: true,
+              usb_recovery_console: true,
+              docker_verified: true,
+              ab_bootctrl_verified: false,
+              same_slot_ota_verified: true,
+              webusb_install_verified: false,
+              cross_slot_ota_verified: false,
+            },
+            notes: "Synthetic non-A/B test",
+          },
+          {
+            codename: "fake",
+            fastbootProducts: ["fake"],
+            kernelBackend: "mainline",
+            expectedKernelCommit: "v7.3.8",
+            bootHeaderVersion: 2,
+            hasInitBoot: false,
+            hasVendorBoot: false,
+            hasVendorKernelBoot: false,
+            hasDtbo: false,
+            avbHashFooter: false,
+            bootctrlBackend: "none",
+            bootctrlAllowSlotSwitch: false,
+            allowedBootloaders: [],
+            isAb: false,
+          },
+        );
+        results.nonAbBlocked = nonAbErrors.some((e) => /non-A\\/B/i.test(e));
+
+        // 7. raven is no longer grandfathered: all Stage 7 checks are enforced
+        const ravenStage7Errors = validateHardwareVerificationRecord(
+          {
+            schema_version: 1,
+            device: "raven",
+            verified_on_real_hardware: true,
+            verified_date: "2026-12-10",
+            verified_by: "test",
+            hardware_units: "Test unit",
+            kernel_backend: "grapheneos-6.1",
+            kernel_commit: "0f4cb276261d7a272c2e96b5c3b2cd98241ea76d",
+            kernel_release: "6.1.193+ LTS",
+            is_ab_device: true,
+            boot_header_version: 4,
+            has_init_boot: false,
+            has_vendor_boot: true,
+            has_vendor_kernel_boot: false,
+            has_dtbo: true,
+            avb_hash_footer: false,
+            bootctrl_backend: "devinfo",
+            bootctrl_allow_slot_switch: true,
+            fastboot_product: "raven",
+            bootloader_versions: ["slider-17.0-15681480"],
+            required_checks: {
+              bootloader_unlocked: true,
+              stage1_initramfs_boot: true,
+              debian_cold_boot_ssh: true,
+              networking_verified: true,
+              usb_recovery_console: true,
+              docker_verified: true,
+              ab_bootctrl_verified: true,
+              same_slot_ota_verified: false,
+              webusb_install_verified: false,
+              cross_slot_ota_verified: false,
+            },
+            notes: "Synthetic raven ungrandfathered check",
+          },
+          {
+            codename: "raven",
+            fastbootProducts: ["raven"],
+            kernelBackend: "grapheneos-6.1",
+            expectedKernelCommit: "0f4cb276261d7a272c2e96b5c3b2cd98241ea76d",
+            bootHeaderVersion: 4,
+            hasInitBoot: false,
+            hasVendorBoot: true,
+            hasVendorKernelBoot: false,
+            hasDtbo: true,
+            avbHashFooter: false,
+            bootctrlBackend: "devinfo",
+            bootctrlAllowSlotSwitch: true,
+            allowedBootloaders: ["slider-17.0-15681480"],
+            isAb: true,
+          },
+        );
+        results.ravenStage7Blocked =
+          ravenStage7Errors.some((e) => /same_slot_ota_verified/.test(e)) &&
+          ravenStage7Errors.some((e) => /webusb_install_verified/.test(e)) &&
+          ravenStage7Errors.some((e) => /cross_slot_ota_verified/.test(e));
+      } finally {
+        fs.rmSync(tmp, { recursive: true, force: true });
+      }
+      console.log(JSON.stringify(results));
+    `;
+    const out = execFileSync(process.execPath, ["--input-type=module", "-e", evalScript], { encoding: "utf8" });
+    const parsed = JSON.parse(out) as {
+      hardcodedMetaKeys: string[];
+      strictBadCasesRejected: boolean;
+      missingRecordBlocked: boolean;
+      experimentalBootctrlBlocked: boolean;
+      badDtbSymbolBlocked: boolean;
+      stage7Blocked: boolean;
+      nonAbBlocked: boolean;
+      ravenStage7Blocked: boolean;
+    };
+    expect(parsed.hardcodedMetaKeys).toEqual([]);
+    expect(parsed.strictBadCasesRejected).toBe(true);
+    expect(parsed.missingRecordBlocked).toBe(true);
+    expect(parsed.experimentalBootctrlBlocked).toBe(true);
+    expect(parsed.badDtbSymbolBlocked).toBe(true);
+    expect(parsed.stage7Blocked).toBe(true);
+    expect(parsed.nonAbBlocked).toBe(true);
+    expect(parsed.ravenStage7Blocked).toBe(true);
+  });
+
+  it("validates 5-partition rango boot set through buildValidatedSlotBoundFlashPlan (dtb in vendor_kernel_boot, none in vendor_boot)", () => {
+    const rangoBootSet = {
+      bootImg: makeSyntheticBootImg({ headerVersion: 4, kernelSize: 1024, ramdiskSize: 0 }),
+      initBootImg: makeSyntheticBootImg({ headerVersion: 4, kernelSize: 0, ramdiskSize: 512 }),
+      vendorBootImg: makeSyntheticVendorBootImg({ headerVersion: 4, pageSize: 2048, dtbSize: 0 }),
+      vendorKernelBootImg: makeSyntheticVendorBootImg({ headerVersion: 4, pageSize: 2048 }),
+      dtboImg: makeSyntheticDtboImg(),
+    };
+    const pf = evaluatePreflight({
+      device: rangoFixture,
+      usbSessionId: 9,
+      product: "rango",
+      isUserspace: false,
+      unlocked: true,
+      slotCount: 2,
+      currentSlot: "b",
+      slots: {
+        a: { slot: "a", successful: "yes", unbootable: "no", retryCount: "7" },
+        b: { slot: "b", successful: "yes", unbootable: "no", retryCount: "7" },
+      },
+      versionBootloader: "rango-1.0",
+      versionBaseband: "g5400",
+      maxDownloadSize: 256 * 1024 * 1024,
+      partitionSizes: {
+        vbmeta_b: 65536,
+        boot_b: 67108864,
+        init_boot_b: 8388608,
+        vendor_boot_b: 67108864,
+        vendor_kernel_boot_b: 67108864,
+        dtbo_b: 16777216,
+      },
+      serialno: "00000000A1B2C3",
+    });
+    const plan = buildValidatedSlotBoundFlashPlan({
+      device: rangoFixture,
+      preflight: pf,
+      slot: "b",
+      bootImages: rangoBootSet,
+      vbmetaStep: { label: "vbmeta_b (AVB disabled)", rawBytes: createEmptyDisabledVbmeta() },
+      rebootAfter: false,
+    });
+    expect(plan.steps.map((s) => s.partition)).toEqual([
+      "vbmeta_b",
+      "boot_b",
+      "init_boot_b",
+      "vendor_boot_b",
+      "vendor_kernel_boot_b",
+      "dtbo_b",
+    ]);
+
+    // Missing DTB inside vendor_kernel_boot must fail closed
+    expect(() =>
+      assertValidBootImageSet(rangoFixture, {
+        ...rangoBootSet,
+        vendorKernelBootImg: makeSyntheticVendorBootImg({ headerVersion: 4, pageSize: 2048, dtbSize: 0 }),
+      })
+    ).toThrow(/vendor_kernel_boot.*dtb_size is 0/i);
+  });
+
+  it("validates verified Header v2 flame profile, gpt-ab allowlist, and AVB-footed boot+dtbo flash plan", () => {
+    const flame = getDeviceProfile("flame")!;
+    expect(flame.verificationStatus).toBe("verified");
+    expect(flame.bootHeaderVersion).toBe(2);
+    expect(flame.hasVendorBoot).toBe(false);
+    expect(flame.hasInitBoot).toBe(false);
+    expect(flame.hasVendorKernelBoot).toBe(false);
+    expect(flame.hasDtbo).toBe(true);
+    expect(flame.avbHashFooter).toBe(true);
+    expect(flame.bootctrlBackend).toBe("gpt-ab");
+    expect(flame.allowedBootloaders).toEqual(["c2f2-0.5-8906123"]);
+    expect(flame.requiredDtbSymbols).toEqual(["tlmm"]);
+    expect(flame.supportsChargeLimit).toBe(false);
+    expect(flame.supportsKismet).toBe(true);
+    expect(flame.supportsFrigate).toBe(true);
+    expect(flame.cameras).toEqual([]);
+
+    const pfVerified = evaluatePreflight({
+      device: flame,
+      usbSessionId: 10,
+      product: "flame",
+      isUserspace: false,
+      unlocked: true,
+      slotCount: 2,
+      currentSlot: "b",
+      slots: {
+        a: { slot: "a", successful: "yes", unbootable: "no", retryCount: "3" },
+        b: { slot: "b", successful: "yes", unbootable: "no", retryCount: "3" },
+      },
+      versionBootloader: "c2f2-0.5-8906123",
+      versionBaseband: "g8150-00126-220420-B-8477556",
+      maxDownloadSize: 268435456,
+      partitionSizes: {
+        vbmeta_b: 65536,
+        boot_b: 65536,
+        dtbo_b: 32768,
+        userdata: 110 * 1024 * 1024 * 1024,
+      },
+      serialno: "00000000FLAME1",
+    });
+    expect(pfVerified.blockingErrors).toEqual([]);
+    expect(pfVerified.bootloaderAllowlistStatus).toBe("matched");
+
+    const pfUntested = evaluatePreflight({
+      device: flame,
+      usbSessionId: 11,
+      product: "flame",
+      isUserspace: false,
+      unlocked: true,
+      slotCount: 2,
+      currentSlot: "b",
+      slots: {
+        a: { slot: "a", successful: "yes", unbootable: "no", retryCount: "3" },
+        b: { slot: "b", successful: "yes", unbootable: "no", retryCount: "3" },
+      },
+      versionBootloader: "c2f2-0.5-9999999",
+      versionBaseband: "",
+      maxDownloadSize: 268435456,
+      partitionSizes: {
+        vbmeta_b: 65536,
+        boot_b: 67108864,
+        dtbo_b: 8388608,
+      },
+      serialno: "00000000FLAME1",
+    });
+    expect(pfUntested.bootloaderAllowlistStatus).toBe("mismatched");
+
+    const flameBootSet = {
+      bootImg: appendAvbHashFooter(
+        makeSyntheticBootImg({ headerVersion: 2, kernelSize: 1024, ramdiskSize: 512, dtbBytes: DTC_PDX223_BASE_FDT }),
+        "boot",
+        65536
+      ),
+      dtboImg: appendAvbHashFooter(makeSyntheticDtboImg({ entryCount: 2 }), "dtbo", 32768),
+    };
+    const plan = buildValidatedSlotBoundFlashPlan({
+      device: flame,
+      preflight: pfVerified,
+      slot: "b",
+      bootImages: flameBootSet,
+      vbmetaStep: { label: "vbmeta_b (AVB disabled)", rawBytes: createEmptyDisabledVbmeta() },
+      rebootAfter: false,
+    });
+    expect(plan.steps.map((s) => s.partition)).toEqual(["vbmeta_b", "boot_b", "dtbo_b"]);
+
+    // Missing required FDT symbol (`tlmm`) in Header v2 boot.img DTB must fail closed
+    expect(() =>
+      buildValidatedSlotBoundFlashPlan({
+        device: flame,
+        preflight: pfVerified,
+        slot: "b",
+        bootImages: {
+          ...flameBootSet,
+          bootImg: appendAvbHashFooter(
+            makeSyntheticBootImg({ headerVersion: 2, kernelSize: 1024, ramdiskSize: 512, dtbBytes: DTC_MINIMAL_FDT }),
+            "boot",
+            65536
+          ),
+        },
+        vbmetaStep: { label: "vbmeta_b (AVB disabled)", rawBytes: createEmptyDisabledVbmeta() },
+        rebootAfter: false,
+      })
+    ).toThrow(/tlmm/i);
   });
 });

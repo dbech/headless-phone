@@ -65,10 +65,159 @@ class TestPropertyParsing(unittest.TestCase):
     def test_missing_files_fall_back_to_gs101_defaults(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             missing = pathlib.Path(td) / "nonexistent"
-            env = cam.build_worker_prop_env(bootconfig_path=missing, vendor_prop_path=missing)
+            env = cam.build_worker_prop_env(
+                bootconfig_path=missing,
+                vendor_prop_path=missing,
+                device_conf_path=missing,
+            )
             self.assertEqual(env["HEADLESS_CAMERA_PLATFORM"], "gs101")
             self.assertEqual(env["HEADLESS_CAMERA_SOC_REV"], "3")
             self.assertEqual(env["HEADLESS_CAMERA_EGL"], "mali")
+
+    def test_rango_device_conf_avoids_gs101_fallbacks_and_status_reports_lwis_sensors(self) -> None:
+        self.assertNotIn(b"\r", SCRIPT_PATH.read_bytes(), "CRLF detected in camera-ctl")
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            missing = root / "nonexistent"
+
+            # 1. device.conf with DEVICE=rango / DEVICE_SOC=lga avoids gs101/raven/mali fallbacks
+            dc_short = root / "device_short.conf"
+            dc_short.write_text("DEVICE=rango\nDEVICE_SOC=lga\n", encoding="utf-8")
+            env_rango = cam.build_worker_prop_env(
+                bootconfig_path=missing,
+                vendor_prop_path=missing,
+                device_conf_path=dc_short,
+            )
+            self.assertEqual(env_rango["HEADLESS_CAMERA_PLATFORM"], "laguna")
+            self.assertEqual(env_rango["HEADLESS_CAMERA_DEVICE"], "rango")
+            self.assertEqual(env_rango["HEADLESS_CAMERA_MODEL"], "Pixel 10 Pro Fold")
+            self.assertEqual(env_rango["HEADLESS_CAMERA_SOC_MODEL"], "Tensor G5")
+            self.assertEqual(env_rango["HEADLESS_CAMERA_SOC_MANUFACTURER"], "Google")
+            self.assertEqual(env_rango["HEADLESS_CAMERA_EGL"], "powervr")
+            self.assertEqual(env_rango["HEADLESS_CAMERA_VULKAN"], "powervr")
+            self.assertNotIn("HEADLESS_CAMERA_SOC_REV", env_rango)
+            self.assertNotIn("HEADLESS_CAMERA_SKU", env_rango)
+
+            # 2. device.conf with DEVICE_CODENAME=rango + live vendor/bootconfig props
+            dc_full = root / "device_full.conf"
+            dc_full.write_text(
+                "DEVICE_CODENAME=rango\nDEVICE_NAME=Google Pixel 10 Pro Fold\nDEVICE_SOC=lga\n",
+                encoding="utf-8",
+            )
+            bc = root / "bootconfig"
+            bc.write_text(
+                'androidboot.hardware = "rango"\n'
+                'androidboot.revision = "MP1.0"\n'
+                'androidboot.hardware.sku = "GU0NP"\n',
+                encoding="utf-8",
+            )
+            vp = root / "build.prop"
+            vp.write_text(
+                "ro.board.platform=laguna\n"
+                "ro.product.vendor.device=rango\n"
+                "ro.product.vendor.model=Pixel 10 Pro Fold\n"
+                "ro.vendor.build.version.sdk=36\n"
+                "ro.product.first_api_level=36\n"
+                "ro.board.api_level=202504\n"
+                "ro.hardware.egl=powervr\n"
+                "ro.hardware.vulkan=powervr\n",
+                encoding="utf-8",
+            )
+            env_live = cam.build_worker_prop_env(
+                bootconfig_path=bc,
+                vendor_prop_path=vp,
+                device_conf_path=dc_full,
+            )
+            self.assertEqual(env_live["HEADLESS_CAMERA_PLATFORM"], "laguna")
+            self.assertEqual(env_live["HEADLESS_CAMERA_DEVICE"], "rango")
+            self.assertEqual(env_live["HEADLESS_CAMERA_SKU"], "GU0NP")
+            self.assertEqual(env_live["HEADLESS_CAMERA_EGL"], "powervr")
+
+            # 3. Verify 5-sensor foldable rango constants & collect_status reporting
+            expected_sensor_nodes = {
+                "lwis-sensor-barghest": "rango_rear_barghest_normal",
+                "lwis-sensor-imentet": "rango_rear_imentet_wide",
+                "lwis-sensor-dokkaebi-tele": "rango_rear_dokkaebi_tele",
+                "lwis-sensor-svarog-outer": "rango_frontouter_svarog_normal",
+                "lwis-sensor-svarog": "rango_frontinner_svarog_normal",
+            }
+            self.assertEqual(len(cam.RANGO_CAMERA_SENSORS), 5)
+            for node_name, sensor_name in expected_sensor_nodes.items():
+                self.assertIn(node_name, cam.RANGO_LWIS_SENSOR_BY_NAME)
+                self.assertEqual(cam.RANGO_LWIS_SENSOR_BY_NAME[node_name]["sensor"], sensor_name)
+
+            fake_dev = root / "dev"
+            fake_dev.mkdir()
+            for node_name in expected_sensor_nodes:
+                (fake_dev / node_name).write_text("", encoding="utf-8")
+            for idx in range(24):
+                (fake_dev / f"lwis-isp-{idx}").write_text("", encoding="utf-8")
+
+            fake_apex = root / "com.google.pixel.camera.hal.apex"
+            fake_apex.write_bytes(b"APEX")
+            fake_mapper = root / "mapper.pixel.so"
+            fake_mapper.write_bytes(b"ELF")
+            rt = root / "rt"
+            rt.mkdir()
+            lib = root / "lib"
+            lib.mkdir()
+
+            st = cam.collect_status(
+                rt,
+                lib,
+                fake_apex,
+                dev_dir=fake_dev,
+                mapper_pixel=fake_mapper,
+                device_conf_path=dc_short,
+                bootconfig_path=missing,
+                vendor_prop_path=missing,
+            )
+            # Existing GS101 status keys preserved
+            for key in (
+                "runtime_dir",
+                "runtime_ready",
+                "apex_mounted",
+                "binder_ready",
+                "vendor_apex",
+                "vendor_apex_present",
+                "lwis_device_count",
+                "worker_binary_present",
+                "usf_shim_present",
+                "catpipe_shim_present",
+                "properties",
+            ):
+                self.assertIn(key, st)
+            self.assertEqual(st["lwis_device_count"], 29)
+            self.assertTrue(st["vendor_apex_present"])
+            self.assertTrue(st["camera_apex_present"])
+            self.assertTrue(st["mapper_pixel_present"])
+            self.assertEqual(len(st["lwis_sensor_nodes"]), 5)
+            self.assertEqual(
+                {pathlib.Path(p).name for p in st["lwis_sensor_nodes"]},
+                set(expected_sensor_nodes),
+            )
+            sensors_by_name = {entry["name"]: entry for entry in st["lwis_sensors"]}
+            for node_name, sensor_name in expected_sensor_nodes.items():
+                self.assertEqual(sensors_by_name[node_name]["sensor"], sensor_name)
+            self.assertEqual(st["properties"]["HEADLESS_CAMERA_PLATFORM"], "laguna")
+            self.assertEqual(st["properties"]["HEADLESS_CAMERA_DEVICE"], "rango")
+            self.assertEqual(st["properties"]["HEADLESS_CAMERA_EGL"], "powervr")
+
+            # Missing APEX and mapper.pixel.so cleanly reported as False
+            st_absent = cam.collect_status(
+                rt,
+                lib,
+                missing,
+                dev_dir=fake_dev,
+                mapper_pixel=missing,
+                device_conf_path=missing,
+                bootconfig_path=missing,
+                vendor_prop_path=missing,
+            )
+            self.assertFalse(st_absent["vendor_apex_present"])
+            self.assertFalse(st_absent["camera_apex_present"])
+            self.assertFalse(st_absent["mapper_pixel_present"])
+            self.assertEqual(st_absent["properties"]["HEADLESS_CAMERA_PLATFORM"], "gs101")
 
 
 class TestApexPayloadSpan(unittest.TestCase):
@@ -351,6 +500,29 @@ class TestMountAndOwnershipSafety(unittest.TestCase):
 
             # Extra unexpected file in bionic must be rejected
             (gen / "bionic" / "evil.so").write_bytes(b"BAD")
+            with self.assertRaisesRegex(RuntimeError, "unexpected files"):
+                cam._validate_generation_tree_trusted(gen)
+            (gen / "bionic" / "evil.so").unlink()
+
+            # Optional Android 17+ system library (graphicsenv_flags_c_lib.so) is allowed when valid
+            opt_rel = cam.OPTIONAL_SYSTEM_LIB64_FILES[0]
+            opt_file = gen / "syslib64" / opt_rel
+            opt_file.write_bytes(b"SO")
+            os.chmod(opt_file, 0o644)
+            cam._validate_generation_tree_trusted(gen)
+
+            # Empty or writable optional system library must still be rejected
+            opt_file.write_bytes(b"")
+            with self.assertRaisesRegex(RuntimeError, "empty optional system library"):
+                cam._validate_generation_tree_trusted(gen)
+            opt_file.write_bytes(b"SO")
+            os.chmod(opt_file, 0o666)
+            with self.assertRaises(PermissionError):
+                cam._validate_generation_tree_trusted(gen)
+            os.chmod(opt_file, 0o644)
+
+            # Unexpected extra file in syslib64 must still be rejected
+            (gen / "syslib64" / "evil_sys.so").write_bytes(b"BAD")
             with self.assertRaisesRegex(RuntimeError, "unexpected files"):
                 cam._validate_generation_tree_trusted(gen)
 
@@ -993,8 +1165,10 @@ class TestWorkerCommandBuilder(unittest.TestCase):
 
             rt = root / "rt"
             lib = root / "lib"
+            fake_mali0 = root / "mali0"
+            fake_mali0.write_text("", encoding="utf-8")
 
-            # 1. cmd_stream: warns on stderr before execvpe, leaves NV12 stdout untouched
+            # 1. cmd_stream: warns on stderr before execvpe on Mali host, leaves NV12 stdout untouched
             stream_args = cam.build_parser().parse_args(
                 ["--runtime-dir", str(rt), "--lib-dir", str(lib), "stream", "--camera", "0.3"]
             )
@@ -1002,6 +1176,7 @@ class TestWorkerCommandBuilder(unittest.TestCase):
             buf_err = io.StringIO()
             with (
                 mock.patch.object(bio, "DEFAULT_PROC_SYS_ROOT", ps),
+                mock.patch.object(bio, "DEFAULT_MALI_PATHS", (fake_mali0,)),
                 mock.patch.object(bio.os, "getpid", return_value=2345),
                 mock.patch.object(cam, "_require_root"),
                 mock.patch.object(cam, "_acquire_camera_locks", return_value=[]),
@@ -1038,6 +1213,7 @@ class TestWorkerCommandBuilder(unittest.TestCase):
             buf_snap_err = io.StringIO()
             with (
                 mock.patch.object(bio, "DEFAULT_PROC_SYS_ROOT", ps),
+                mock.patch.object(bio, "DEFAULT_MALI_PATHS", (fake_mali0,)),
                 mock.patch.object(bio.os, "getpid", return_value=2345),
                 mock.patch.object(cam, "_require_root"),
                 mock.patch.object(cam, "_camera_hw_lock", side_effect=lambda *_a, **_kw: contextlib.nullcontext()),
@@ -1056,6 +1232,24 @@ class TestWorkerCommandBuilder(unittest.TestCase):
             self.assertEqual(snap_out.read_bytes(), frame_bytes)
             self.assertIn("[camera-ctl] WARNING:", buf_snap_err.getvalue())
             self.assertIn("kernel.pid_max = 32768", buf_snap_err.getvalue())
+
+            # 2b. Non-Mali host (PowerVR rango / Adreno pdx223): suppresses Mali PID warning, keeps max_map_count warning
+            buf_nomali_err = io.StringIO()
+            with (
+                mock.patch.object(bio, "DEFAULT_PROC_SYS_ROOT", ps),
+                mock.patch.object(bio, "DEFAULT_MALI_PATHS", (root / "no_mali0",)),
+                mock.patch.object(bio.os, "getpid", return_value=150000),
+                mock.patch.object(cam, "_require_root"),
+                mock.patch.object(cam, "_acquire_camera_locks", return_value=[]),
+                mock.patch.object(cam, "_release_lock_fds"),
+                mock.patch.object(cam, "_verify_runtime_and_assets", return_value=(rt, lib)),
+                mock.patch.object(cam, "build_worker_command", return_value=(["true"], {})),
+                mock.patch.object(cam.os, "execvpe"),
+                contextlib.redirect_stderr(buf_nomali_err),
+            ):
+                self.assertEqual(cam.cmd_stream(stream_args), 0)
+            self.assertNotIn("malitl_%d_%p", buf_nomali_err.getvalue())
+            self.assertIn("vm.max_map_count=65530", buf_nomali_err.getvalue())
 
             # 3. Safe Android-compatible sysctls + 5-digit PID -> zero warnings on stderr
             (ps / "kernel" / "pid_max").write_text("32768\n", encoding="utf-8")
@@ -1092,6 +1286,119 @@ class TestWorkerCommandBuilder(unittest.TestCase):
 
             with mock.patch.object(cam, "_load_bionic_helper", side_effect=ImportError("broken helper")):
                 self.assertEqual(cam._warn_android_compat_sysctls(), [])
+
+    def test_worker_tensor_g5_gralloc_and_android17_hal_abi(self) -> None:
+        for rel in ("worker.c", "shim_usf.c", "shim_catpipe.c"):
+            p = REPO_ROOT / "tools" / "camera" / rel
+            self.assertNotIn(b"\r", p.read_bytes(), f"CRLF detected in tools/camera/{rel}")
+
+        worker_src = (REPO_ROOT / "tools" / "camera" / "worker.c").read_text(encoding="utf-8")
+        # Both GS101 (Path 1) and Tensor G5 / Android 17 (Path 2) paths must remain intact
+        for marker in (
+            "/vendor/lib64/hw/android.hardware.graphics.allocator-aidl-impl.so",
+            "/vendor/lib64/hw/mapper.pixel.so",
+            "_ZN7android17google_camera_hal14CameraProvider6CreateENSt3__110unique_ptrINS0_17CameraProviderHwlENS2_14default_deleteIS4_EEEE",
+            "_ZN7android17google_camera_hal14CameraProvider6CreateERKNS0_11EntryPointsE",
+            "on_capture_result",
+            "on_batch_capture_result",
+            "TAG_SCALER_ROTATE_AND_CROP",
+            "vendor.gxp.force_disable_tachyon",
+            "AServiceManager_registerForServiceNotifications",
+            ".globl pixel_alloc_allocate_thunk",
+            ".globl pixel_alloc_allocate2_thunk",
+            ".globl pixel_alloc_is_supported_thunk",
+            ".globl pixel_alloc_get_mapper_suffix_thunk",
+            ".globl ep_create_hwl_thunk",
+        ):
+            self.assertIn(marker, worker_src, f"missing expected symbol/marker {marker!r}")
+
+        abi_start = worker_src.index("/* Tensor G5 (rango) AIMapper / mapper.pixel.so in-process BnAllocator ABI structs */")
+        abi_end = worker_src.index("static void *g_alloc_binder = NULL;", abi_start)
+        abi_code = worker_src[abi_start:abi_end]
+
+        str_start = worker_src.index("static const char *cpp_string_data(")
+        str_end = worker_src.index("static void free_pixel_gralloc_handle(", str_start)
+        str_code = worker_src[str_start:str_end]
+
+        desc_start = worker_src.index("static void pixel_desc_from_info(")
+        desc_end = worker_src.index("static void pixel_alloc_common(", desc_start)
+        desc_code = worker_src[desc_start:desc_end]
+
+        roles_start = worker_src.index("typedef struct {\n    const char *lead;")
+        roles_end = worker_src.index("static const char *env_or_default(", roles_start)
+        roles_code = worker_src[roles_start:roles_end]
+
+        focal_start = worker_src.index("static const char *lyric_rear_cam_name_from_focal(")
+        focal_end = worker_src.index("static const char *facing_str(", focal_start)
+        focal_code = worker_src[focal_start:focal_end]
+
+        gcc = shutil.which("gcc")
+        if gcc:
+            with tempfile.TemporaryDirectory() as td:
+                src_c = pathlib.Path(td) / "test_rango_abi.c"
+                bin_c = pathlib.Path(td) / "test_rango_abi"
+                src_c.write_text(
+                    "#include <stddef.h>\n"
+                    "#include <stdint.h>\n"
+                    "#include <stdio.h>\n"
+                    "#include <string.h>\n"
+                    "typedef struct { void *begin; void *end; void *cap; } cpp_vec_t;\n"
+                    "typedef struct { uint8_t bytes[24]; } cpp_string_t;\n"
+                    + abi_code
+                    + "\n"
+                    + str_code
+                    + "\n"
+                    + desc_code
+                    + "\n"
+                    + roles_code
+                    + "\n"
+                    + focal_code
+                    + "\nint main(void) {\n"
+                    "  /* Verify Tensor G5 rango focal lengths map cleanly to Lyric multicam names */\n"
+                    "  if (strcmp(lyric_rear_cam_name_from_focal(1.54f), \"Ultrawide\") != 0) return 1;\n"
+                    "  if (strcmp(lyric_rear_cam_name_from_focal(4.53f), \"Wide\") != 0) return 2;\n"
+                    "  if (strcmp(lyric_rear_cam_name_from_focal(14.20f), \"Tele\") != 0) return 3;\n"
+                    "  const multicam_roles_t *roles = NULL;\n"
+                    "  if (resolve_mixed_multicam_roles(1, 1, 1, 1, 1.54f, 14.20f, &roles) != 0 ||\n"
+                    "      !roles || strcmp(roles->lead, \"Ultrawide\") != 0 || strcmp(roles->follower, \"Tele\") != 0) return 4;\n"
+                    "  /* Verify pixel_desc_from_info with long libc++ string option and 128-byte unterminated name */\n"
+                    "  aidl_buf_desc_info_t info;\n"
+                    "  memset(&info, 0, sizeof(info));\n"
+                    "  memset(info.name, 'A', sizeof(info.name));\n"
+                    "  info.width = 1280; info.height = 720; info.layer_count = 1;\n"
+                    "  info.format = 0x23; info.usage = 0x20003LL; info.reserved_size = 4096;\n"
+                    "  aidl_ext_opt_t opts[2];\n"
+                    "  memset(opts, 0, sizeof(opts));\n"
+                    "  /* Short-string (SSO) non-matching option */\n"
+                    "  opts[0].name.bytes[0] = (uint8_t)(4U << 1);\n"
+                    "  memcpy(opts[0].name.bytes + 1, \"test\", 5);\n"
+                    "  opts[0].value = 99;\n"
+                    "  /* Long-string (heap) matching pixel.gralloc.compression option */\n"
+                    "  const char *comp_key = \"pixel.gralloc.compression\";\n"
+                    "  size_t comp_len = strlen(comp_key);\n"
+                    "  size_t cap_flag = 32U | 1U;\n"
+                    "  memcpy(opts[1].name.bytes, &cap_flag, sizeof(cap_flag));\n"
+                    "  memcpy(opts[1].name.bytes + 8, &comp_len, sizeof(comp_len));\n"
+                    "  memcpy(opts[1].name.bytes + 16, &comp_key, sizeof(comp_key));\n"
+                    "  opts[1].value = 7;\n"
+                    "  info.additional_options.begin = opts;\n"
+                    "  info.additional_options.end = opts + 2;\n"
+                    "  info.additional_options.cap = opts + 2;\n"
+                    "  pixel_gralloc_desc_t desc;\n"
+                    "  pixel_desc_from_info(&info, &desc);\n"
+                    "  if (strlen(desc.name) != 127 || desc.name[127] != '\\0') return 5;\n"
+                    "  if (desc.width != 1280 || desc.height != 720 || desc.layer_count != 1) return 6;\n"
+                    "  if (desc.format != 0x23 || desc.usage != 0x20003ULL || desc.reserved_size != 4096ULL) return 7;\n"
+                    "  if (desc.compression != 7) return 8;\n"
+                    "  (void)g_multicam_roles;\n"
+                    "  return 0;\n"
+                    "}\n",
+                    encoding="utf-8",
+                )
+                rc_comp = subprocess.run([gcc, "-Wall", "-Wextra", str(src_c), "-o", str(bin_c)], capture_output=True, text=True)
+                self.assertEqual(rc_comp.returncode, 0, rc_comp.stderr)
+                rc_run = subprocess.run([str(bin_c)], capture_output=True, text=True)
+                self.assertEqual(rc_run.returncode, 0, rc_run.stderr)
 
 
 if __name__ == "__main__":

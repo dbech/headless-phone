@@ -5,7 +5,7 @@ Browser-based **WebUSB fastboot flasher** and **Raspberry Pi Imager-style setup 
 ## Features
 
 - **Zero native CLI installs on Chromium desktop browsers** (Chrome, Edge, Brave over HTTPS or `localhost`). Firefox/Safari automatically get **Config & CLI Companion Mode** (download `node.yaml` / NoCloud seed files + copy exact `tools/flash.py` commands).
-- **Device profiles synced directly from `devices/*/device.env`** (`scripts/sync-devices.mjs`) so partition sizes, `HAS_INIT_BOOT`, `BOOTCTRL_BACKEND`, and `BOOTCTRL_ALLOW_BOOTLOADERS` never drift.
+- **Device profiles synced directly from `devices/*/device.env`** (`scripts/sync-devices.mjs`) so partition sizes, `HAS_INIT_BOOT`, `HAS_VENDOR_BOOT`, `HAS_VENDOR_KERNEL_BOOT`, `HAS_DTBO`, `BOOTCTRL_BACKEND`, and `BOOTCTRL_ALLOW_BOOTLOADERS` never drift.
 - **Constant-memory streaming pipeline (~40–60 MiB peak JS/WASM RAM):**
   - Streams GitHub Release `.tar.zst` and `.simg.zst` through a hardened same-origin Cloudflare Pages Functions proxy (`/api/releases/*`).
   - Verifies streaming SHA-256 against release `SHA256SUMS.txt` and inner boot bundle `SHA256SUMS.txt` *before* flashing a single byte.
@@ -13,7 +13,7 @@ Browser-based **WebUSB fastboot flasher** and **Raspberry Pi Imager-style setup 
   - Injects `/var/lib/cloud/seed/nocloud/{meta-data,user-data,network-config}` via real upstream `e2fsprogs` `libext2fs` compiled to WebAssembly (`ext4-seed.wasm`), enforcing `0700`/`0600` `root:root` permissions, full inode/block reclamation, stale `network-config` removal, and read-only re-open byte-for-byte verification.
   - Resplits sparse chunks strictly `<= max-download-size` with full-partition leading/internal/trailing `DONT_CARE` headers (matching AOSP `libsparse`).
 - **Safety & Anti-Rollback Guardrails:**
-  - Hard partition allowlist (`vbmeta_{a,b}`, `boot_{a,b}`, `init_boot_{a,b}`, `vendor_boot_{a,b}`, `dtbo_{a,b}`, `userdata`); hard-refuses `super`, `metadata`, `misc`, `devinfo`, `bootloader`, `radio`, `erase`, `format`, `oem`, `flashing`.
+  - Hard partition allowlist (`vbmeta_{a,b}`, `boot_{a,b}`, `init_boot_{a,b}`, `vendor_boot_{a,b}`, `vendor_kernel_boot_{a,b}`, `dtbo_{a,b}`, `userdata`); hard-refuses `super`, `metadata`, `misc`, `devinfo`, `bootloader`, `radio`, `erase`, `format`, `oem`, `flashing`.
   - Preflight checks `product`, `unlocked`, `is-userspace`, `slot-count`, A/B slot states, and active `version-bootloader` without mutating A/B slot flags; defaults to installing on the verified active slot so installs don't jump onto an unverified inactive slot.
   - Browser-generated 4 KiB empty AVB0 `vbmeta` (`flags = 0x03`, `algorithm_type = 0`, zero proprietary blobs redistributed) flashed to `vbmeta_<slot>` automatically by default — with optional stock `vbmeta.img` flag patching (`flags |= 0x03`) or skip overrides under Image options.
 

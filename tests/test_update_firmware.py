@@ -96,6 +96,7 @@ def create_firmware_dir(
     manifest_max_download_size: str | None = "0xf900000",
     version_bootloader: str | None = "slider-17.0-15681480",
     version_baseband: str | None = "g5123b-145971-260721-B-15910359",
+    extra_android_info_lines: tuple[str, ...] = (),
     include_decoys: bool = True,
 ) -> pathlib.Path:
     root.mkdir(parents=True, exist_ok=True)
@@ -117,6 +118,7 @@ def create_firmware_dir(
             lines.append(f"require version-bootloader={version_bootloader}")
         if version_baseband is not None:
             lines.append(f"require version-baseband={version_baseband}")
+        lines.extend(extra_android_info_lines)
         (root / "android-info.txt").write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
 
     write_flash_all = (super_chunks is not None) if include_flash_all is None else include_flash_all
@@ -150,6 +152,7 @@ def create_firmware_dir(
         for decoy in (
             "boot.img",
             "vendor_boot.img",
+            "vendor_kernel_boot.img",
             "init_boot.img",
             "dtbo.img",
             "vbmeta.img",
@@ -183,6 +186,9 @@ class FakePixelFastboot:
         refuse_switch_to_slot_a: bool = False,
         never_return_after_reboot: bool = False,
         other_serial_only_after_reboot: str | None = None,
+        has_slot: dict[str, str] | None = None,
+        partition_types: dict[str, str] | None = None,
+        partition_sizes: dict[str, str] | None = None,
     ) -> None:
         self.serial = serial
         self.product = product
@@ -204,6 +210,9 @@ class FakePixelFastboot:
         self.refuse_switch_to_slot_a = refuse_switch_to_slot_a
         self.never_return_after_reboot = never_return_after_reboot
         self.other_serial_only_after_reboot = other_serial_only_after_reboot
+        self.has_slot = dict(has_slot or {})
+        self.partition_types = dict(partition_types or {})
+        self.partition_sizes = dict(partition_sizes or {})
 
         self.calls: list[list[str]] = []
         self.reboot_count = 0
@@ -265,6 +274,33 @@ class FakePixelFastboot:
             if var == "max-download-size":
                 return subprocess.CompletedProcess(
                     cmd, 0, stdout="", stderr=f"max-download-size: {self.max_download_size}\n"
+                )
+            if var.startswith("has-slot:"):
+                part = var.split(":", 1)[1]
+                if part in self.has_slot:
+                    return subprocess.CompletedProcess(
+                        cmd, 0, stdout="", stderr=f"{var}: {self.has_slot[part]}\n"
+                    )
+                return subprocess.CompletedProcess(
+                    cmd, 0, stdout="", stderr="getvar:has-slot FAILED (remote: 'GetVar Variable Not found')\n"
+                )
+            if var.startswith("partition-type:"):
+                part = var.split(":", 1)[1]
+                if part in self.partition_types:
+                    return subprocess.CompletedProcess(
+                        cmd, 0, stdout="", stderr=f"{var}: {self.partition_types[part]}\n"
+                    )
+                return subprocess.CompletedProcess(
+                    cmd, 0, stdout="", stderr="getvar:partition-type FAILED (remote: 'GetVar Variable Not found')\n"
+                )
+            if var.startswith("partition-size:"):
+                part = var.split(":", 1)[1]
+                if part in self.partition_sizes:
+                    return subprocess.CompletedProcess(
+                        cmd, 0, stdout="", stderr=f"{var}: {self.partition_sizes[part]}\n"
+                    )
+                return subprocess.CompletedProcess(
+                    cmd, 0, stdout="", stderr="getvar:partition-size FAILED (remote: 'GetVar Variable Not found')\n"
                 )
             raise AssertionError(f"Unhandled getvar {var!r} in cmd {cmd}")
 
@@ -639,7 +675,8 @@ class TestUpdateFirmwareValidation(unittest.TestCase):
                 )
             self.assertEqual(rc, 0)
             bl_ver_queries = [c for c in fake_dev.calls if c[-2:] == ["getvar", "version-bootloader"]]
-            self.assertEqual(len(bl_ver_queries), 2)
+            # 1 pre-flash anti-rollback check + 2 post-reboot verification checks (pass 1 & pass 2).
+            self.assertEqual(len(bl_ver_queries), 3)
 
             # With --expected-bootloader, stale bootloader after pass 1 still aborts BEFORE pass 2
             stale_dev = FakePixelFastboot(
@@ -916,6 +953,7 @@ class TestUpdateFirmwarePlanAndExecution(unittest.TestCase):
                 "userdata",
                 "metadata",
                 "vendor_boot",
+                "vendor_kernel_boot",
                 "init_boot",
                 "dtbo",
                 "vbmeta",
@@ -1261,6 +1299,8 @@ class TestUpdateFirmwarePlanAndExecution(unittest.TestCase):
                     return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="slot-count: 2\n")
                 if cmd[-2:] == ["getvar", "unlocked"]:
                     return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="unlocked: yes\n")
+                if cmd[-2:] == ["getvar", "version-bootloader"]:
+                    return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="version-bootloader: slider-16.0-11111111\n")
                 if cmd[-2:] == ["getvar", "current-slot"]:
                     return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="current-slot: a\n")
                 # Fail on first bootloader flash
@@ -1274,8 +1314,8 @@ class TestUpdateFirmwarePlanAndExecution(unittest.TestCase):
                 with self.assertRaises(SystemExit) as ctx:
                     ufw.main(["--firmware-dir", str(fw), "--reboot-wait", "0"])
             self.assertIn("exit code 1", str(ctx.exception))
-            # Stopped right after the 1st mutating command (devices + 4 getvars + 1 failed flash = 6)
-            self.assertEqual(len(executed), 6)
+            # Stopped right after the 1st mutating command (devices + 5 getvars + 1 failed flash = 7)
+            self.assertEqual(len(executed), 7)
 
     def test_slot_successful_note_in_help_text(self) -> None:
         help_text = ufw.build_arg_parser().format_help()
@@ -1284,7 +1324,193 @@ class TestUpdateFirmwarePlanAndExecution(unittest.TestCase):
         self.assertIn("raven", help_text)
         self.assertIn("BOOTCTRL_BACKEND=none", help_text)
         self.assertIn("oriole", help_text)
+        self.assertIn("rango", help_text)
+        self.assertIn("init_boot", help_text)
+        self.assertIn("vendor_kernel_boot", help_text)
         self.assertIn("slot-retry-count", help_text)
+
+    def test_rango_install_2026120600_layout_and_partition_exists(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            bl_ver = "deepspace-17.4-16075580"
+            bb_ver = "g5400i-150000-261201-B-16075580"
+            fw = create_firmware_dir(
+                pathlib.Path(td) / "rango-install-2026120600",
+                board="rango",
+                bootloader_name=f"bootloader-rango-{bl_ver}.img",
+                radio_name="radio-rango-g5400i-150000-261201-b-16075580.img",
+                super_chunks=18,
+                include_android_info=True,
+                include_flash_all=True,
+                include_script_txt=True,
+                manifest_product="rango",
+                manifest_super_count=18,
+                manifest_max_download_size="0xf900000",
+                version_bootloader=bl_ver,
+                version_baseband=bb_ver,
+                extra_android_info_lines=(
+                    "require partition-exists=vendor_kernel_boot",
+                    "require partition-exists=init_boot",
+                ),
+                include_decoys=True,
+            )
+
+            bundle = ufw.validate_firmware_dir(fw, expected_device="rango")
+            self.assertEqual(bundle.expected_products, ("rango",))
+            self.assertEqual(bundle.expected_bootloader_versions, (bl_ver,))
+            self.assertTrue(bundle.super_is_split)
+            self.assertEqual(len(bundle.super_imgs), 18)
+            self.assertEqual(bundle.super_imgs[0].name, "super_1.img")
+            self.assertEqual(bundle.super_imgs[1].name, "super_2.img")
+            self.assertEqual(bundle.super_imgs[9].name, "super_10.img")
+            self.assertEqual(bundle.super_imgs[17].name, "super_18.img")
+            self.assertIsNotNone(bundle.android_info)
+            assert bundle.android_info is not None
+            self.assertEqual(bundle.android_info.boards, ("rango",))
+            self.assertEqual(bundle.android_info.required_partitions, ("vendor_kernel_boot", "init_boot"))
+
+            out_buf = io.StringIO()
+            err_buf = io.StringIO()
+            with (
+                mock.patch.object(ufw, "find_fastboot", return_value="fastboot"),
+                mock.patch.object(ufw.subprocess, "run") as mock_run,
+                contextlib.redirect_stdout(out_buf),
+                contextlib.redirect_stderr(err_buf),
+            ):
+                rc = ufw.main(
+                    [
+                        "--firmware-dir",
+                        str(fw),
+                        "--device",
+                        "rango",
+                        "--serial",
+                        "RANGOTEST00001",
+                        "--slot",
+                        "a",
+                        "--dry-run",
+                    ]
+                )
+
+            self.assertEqual(rc, 0)
+            self.assertEqual(err_buf.getvalue(), "")
+            mock_run.assert_not_called()
+
+            out_text = out_buf.getvalue()
+            self.assertIn("init_boot", out_text)
+            self.assertIn("vendor_kernel_boot", out_text)
+
+            printed_cmds = [ln[2:] for ln in out_text.splitlines() if ln.startswith("+ ")]
+            self.assertLess(
+                printed_cmds.index(f"fastboot -s RANGOTEST00001 flash super {fw / 'super_2.img'}"),
+                printed_cmds.index(f"fastboot -s RANGOTEST00001 flash super {fw / 'super_10.img'}"),
+            )
+            self.assertLess(
+                printed_cmds.index(f"fastboot -s RANGOTEST00001 flash super {fw / 'super_10.img'}"),
+                printed_cmds.index(f"fastboot -s RANGOTEST00001 flash super {fw / 'super_18.img'}"),
+            )
+            joined = "\n".join(printed_cmds).lower()
+            for forbidden in (
+                "userdata",
+                "metadata",
+                "vendor_boot",
+                "vendor_kernel_boot",
+                "init_boot",
+                "dtbo",
+                "vbmeta",
+                "boot.img",
+            ):
+                self.assertNotIn(forbidden, joined)
+
+    def test_required_partitions_enforced_in_live_preflight_before_any_write(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            fw = create_firmware_dir(
+                pathlib.Path(td) / "rango-live-req",
+                board="rango",
+                bootloader_name="bootloader-rango-deepspace-17.4-16433848.img",
+                radio_name="radio-rango-g5400i-260604-260807-b-16035863.img",
+                version_bootloader="deepspace-17.4-16433848",
+                version_baseband="g5400i-260604-260807-B-16035863",
+                super_chunks=2,
+                manifest_max_download_size="0x10000000",
+                extra_android_info_lines=(
+                    "require partition-exists=vendor_kernel_boot",
+                    "require partition-exists=init_boot",
+                    "require partition-exists=super",
+                ),
+            )
+
+            # 1. Missing required partition -> aborts before ANY flash or slot change!
+            fake_missing = FakePixelFastboot(
+                serial="RANGOTEST00001",
+                product="rango",
+                initial_slot="b",
+                slot_bootloaders={"a": "deepspace-17.4-16119390", "b": "deepspace-17.4-16119390"},
+                new_bootloader_version="deepspace-17.4-16433848",
+                max_download_size="0x10000000",
+                has_slot={"vendor_kernel_boot": "yes", "init_boot": "yes", "super": "no"},
+                partition_types={"init_boot_b": "raw", "super": "raw"},
+                partition_sizes={"vendor_kernel_boot_b": "0x0"},
+            )
+            with (
+                mock.patch.object(ufw, "find_fastboot", return_value="fastboot"),
+                mock.patch.object(ufw.subprocess, "run", side_effect=fake_missing),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                with self.assertRaises(SystemExit) as ctx:
+                    ufw.main(
+                        [
+                            "--firmware-dir",
+                            str(fw),
+                            "--device",
+                            "rango",
+                            "--serial",
+                            "RANGOTEST00001",
+                            "--reboot-wait",
+                            "0",
+                        ]
+                    )
+            self.assertIn("vendor_kernel_boot", str(ctx.exception))
+            self.assertIn("vendor_kernel_boot_b", str(ctx.exception))
+            self.assertFalse(any("flash" in c for c in fake_missing.calls))
+            self.assertFalse(any(any(arg.startswith("--set-active") for arg in c) for c in fake_missing.calls))
+
+            # 2. All required partitions present (mix of partition-type and partition-size fallback) -> succeeds!
+            fake_ok = FakePixelFastboot(
+                serial="RANGOTEST00001",
+                product="rango",
+                initial_slot="b",
+                slot_bootloaders={"a": "deepspace-17.4-16119390", "b": "deepspace-17.4-16119390"},
+                new_bootloader_version="deepspace-17.4-16433848",
+                max_download_size="0x10000000",
+                has_slot={"vendor_kernel_boot": "yes", "init_boot": "yes", "super": "no"},
+                partition_types={"vendor_kernel_boot_b": "raw", "super": "raw"},
+                partition_sizes={"init_boot_b": "0x800000"},
+            )
+            with (
+                mock.patch.object(ufw, "find_fastboot", return_value="fastboot"),
+                mock.patch.object(ufw.subprocess, "run", side_effect=fake_ok),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                rc = ufw.main(
+                    [
+                        "--firmware-dir",
+                        str(fw),
+                        "--device",
+                        "rango",
+                        "--serial",
+                        "RANGOTEST00001",
+                        "--reboot-wait",
+                        "0",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            self.assertIn(
+                ["fastboot", "-s", "RANGOTEST00001", "getvar", "partition-type:vendor_kernel_boot_b"],
+                fake_ok.calls,
+            )
+            self.assertIn(
+                ["fastboot", "-s", "RANGOTEST00001", "getvar", "partition-size:init_boot_b"],
+                fake_ok.calls,
+            )
 
 
 class TestSafetyGuardrail(unittest.TestCase):
@@ -1305,8 +1531,12 @@ class TestSafetyGuardrail(unittest.TestCase):
             ["flash", "vendor_boot", "vendor_boot.img"],
             ["flash", "vendor_boot_a", "vendor_boot.img"],
             ["flash", "vendor_boot_b", "vendor_boot.img"],
+            ["flash", "vendor_kernel_boot", "vendor_kernel_boot.img"],
+            ["flash", "vendor_kernel_boot_a", "vendor_kernel_boot.img"],
+            ["flash", "vendor_kernel_boot_b", "vendor_kernel_boot.img"],
             ["flash", "init_boot", "init_boot.img"],
             ["flash", "init_boot_a", "init_boot.img"],
+            ["flash", "init_boot_b", "init_boot.img"],
             ["flash", "dtbo", "dtbo.img"],
             ["flash", "dtbo_a", "dtbo.img"],
             ["flash", "dtbo_b", "dtbo.img"],
@@ -1363,7 +1593,7 @@ class TestSafetyGuardrail(unittest.TestCase):
 
             # Connected Sony Xperia device without --device also fails fast before any flash
             fw = create_firmware_dir(pathlib.Path(td) / "raven-fw", board="raven")
-            fake_sony = FakePixelFastboot(serial="QV7701SECG", product="XQ-CT72")
+            fake_sony = FakePixelFastboot(serial="PDX223TEST01", product="XQ-CT72")
             with (
                 mock.patch.object(ufw, "find_fastboot", return_value="fastboot"),
                 mock.patch.object(ufw.subprocess, "run", side_effect=fake_sony),
@@ -1375,7 +1605,7 @@ class TestSafetyGuardrail(unittest.TestCase):
                 fake_sony.calls,
                 [
                     ["fastboot", "devices"],
-                    ["fastboot", "-s", "QV7701SECG", "getvar", "product"],
+                    ["fastboot", "-s", "PDX223TEST01", "getvar", "product"],
                 ],
             )
 
@@ -1482,6 +1712,83 @@ class TestSafetyGuardrail(unittest.TestCase):
                         with self.assertRaises(SystemExit) as ctx:
                             ufw.assert_supported_firmware_device(bad_prof)
                         self.assertIn("Pixel/GrapheneOS", str(ctx.exception))
+
+    def test_bootloader_downgrade_guard_blocks_older_and_unorderable_before_any_write(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            fw = create_firmware_dir(
+                pathlib.Path(td) / "fw",
+                board="raven",
+                bootloader_name="bootloader-raven-slider-16.4-14091529.img",
+                version_bootloader="slider-16.4-14091529",
+            )
+            # 1. Newer live bootloader -> refuse BEFORE any flash command
+            newer_dev = FakePixelFastboot(
+                serial="DEV1",
+                product="raven",
+                slot_bootloaders={"a": "slider-17.0-15681480", "b": "slider-17.0-15681480"},
+                new_bootloader_version="slider-16.4-14091529",
+            )
+            with (
+                mock.patch.object(ufw, "find_fastboot", return_value="fastboot"),
+                mock.patch.object(ufw.subprocess, "run", side_effect=newer_dev),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                with self.assertRaises(SystemExit) as ctx:
+                    ufw.main(["--firmware-dir", str(fw), "--skip-super", "--reboot-wait", "0"])
+            self.assertIn("downgrade", str(ctx.exception).lower())
+            self.assertFalse(any("flash" in c for c in newer_dev.calls))
+
+            # 2. Unorderable / different-family live bootloader -> fail closed BEFORE any flash command
+            weird_dev = FakePixelFastboot(
+                serial="DEV1",
+                product="raven",
+                slot_bootloaders={"a": "custom-unparseable", "b": "custom-unparseable"},
+                new_bootloader_version="slider-16.4-14091529",
+            )
+            with (
+                mock.patch.object(ufw, "find_fastboot", return_value="fastboot"),
+                mock.patch.object(ufw.subprocess, "run", side_effect=weird_dev),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                with self.assertRaises(SystemExit) as ctx:
+                    ufw.main(["--firmware-dir", str(fw), "--skip-super", "--reboot-wait", "0"])
+            self.assertIn("anti-rollback", str(ctx.exception).lower())
+            self.assertFalse(any("flash" in c for c in weird_dev.calls))
+
+            # 3. Same-version re-flash passes cleanly without override
+            same_dev = FakePixelFastboot(
+                serial="DEV1",
+                product="raven",
+                slot_bootloaders={"a": "slider-16.4-14091529", "b": "slider-16.4-14091529"},
+                new_bootloader_version="slider-16.4-14091529",
+            )
+            with (
+                mock.patch.object(ufw, "find_fastboot", return_value="fastboot"),
+                mock.patch.object(ufw.subprocess, "run", side_effect=same_dev),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                rc = ufw.main(["--firmware-dir", str(fw), "--skip-super", "--reboot-wait", "0"])
+            self.assertEqual(rc, 0)
+
+            # 4. Explicit --allow-bootloader-downgrade permits proceeding with warning
+            override_dev = FakePixelFastboot(
+                serial="DEV1",
+                product="raven",
+                slot_bootloaders={"a": "slider-17.0-15681480", "b": "slider-17.0-15681480"},
+                new_bootloader_version="slider-16.4-14091529",
+            )
+            err_buf = io.StringIO()
+            with (
+                mock.patch.object(ufw, "find_fastboot", return_value="fastboot"),
+                mock.patch.object(ufw.subprocess, "run", side_effect=override_dev),
+                contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stderr(err_buf),
+            ):
+                rc = ufw.main(
+                    ["--firmware-dir", str(fw), "--skip-super", "--allow-bootloader-downgrade", "--reboot-wait", "0"]
+                )
+            self.assertEqual(rc, 0)
+            self.assertIn("--allow-bootloader-downgrade", err_buf.getvalue())
 
 
 if __name__ == "__main__":

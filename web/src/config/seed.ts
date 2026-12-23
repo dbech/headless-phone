@@ -1,13 +1,19 @@
 /**
  * Cloud-init NoCloud seed generator matching tools/mkconfig.py semantics plus
  * timezone, Wi-Fi regulatory-domain / WPA3 SAE, numeric charge-limit.conf, and
- * capability-gated non-blocking Frigate NVR first-boot bootstrap.
+ * capability-gated non-blocking Frigate NVR / Kismet RF Observer first-boot bootstraps.
  */
 
+import { isTensorFrigateSoc } from "../types/devices";
+import { sha256 } from "@noble/hashes/sha256";
+import { bytesToHex } from "@noble/hashes/utils";
 import {
+  buildKismetSetupArgs,
   DEFAULT_CHARGE_START,
   DEFAULT_CHARGE_STOP,
   FACTORY_USER,
+  WIFI_AP_BAND_CONFIG,
+  parseApIpv4Cidr,
   resolveChargeThresholds,
   validateHeadlessConfig,
   type HeadlessConfig,
@@ -45,10 +51,99 @@ function indentBlock(text: string, spaces: number): string {
     .join("\n");
 }
 
-function buildFrigateBootstrapScript(cfg: HeadlessConfig): string {
+function buildFrigateBootstrapScript(cfg: HeadlessConfig, deviceSoc?: string): string {
   const f = cfg.frigate;
   const ref = f.pinnedRef.trim();
   const expectedSha = f.pinnedArchiveSha256.trim().toLowerCase();
+  const isTensor = !deviceSoc || isTensorFrigateSoc(deviceSoc);
+
+  if (!isTensor) {
+    return [
+      "#!/usr/bin/env bash",
+      "# Non-blocking first-boot bootstrap for the optional Frigate NVR example (external RTSP).",
+      "# Pulls upstream MIT ghcr.io/blakeblackshear/frigate:stable on-device after SSH is up.",
+      "set -euo pipefail",
+      "",
+      'STAMP="/var/lib/headless-phone/frigate-bootstrap-done"',
+      'if [[ -f "${STAMP}" ]]; then exit 0; fi',
+      "",
+      "# Bounded wait for DNS + HTTPS reachability (max 120s) without blocking multi-user.target.",
+      "READY=0",
+      "for _ in $(seq 1 24); do",
+      '  if curl -fsSIL --connect-timeout 5 --max-time 10 "https://github.com" >/dev/null 2>&1; then',
+      "    READY=1",
+      "    break",
+      "  fi",
+      "  sleep 5",
+      "done",
+      'if [[ "${READY}" != "1" ]]; then',
+      '  echo "[frigate-bootstrap] network unreachable after 120s; will retry on next boot" >&2',
+      "  exit 1",
+      "fi",
+      "",
+      "# Verify Docker Compose exists before downloading anything.",
+      "if ! docker compose version >/dev/null 2>&1; then",
+      '  echo "[frigate-bootstrap] ERROR: docker compose plugin not available" >&2',
+      "  exit 1",
+      "fi",
+      "",
+      'TMP_DIR="$(mktemp -d /tmp/headless-frigate-src-XXXXXX)"',
+      'trap \'rm -rf "${TMP_DIR}"\' EXIT',
+      `ARCHIVE_URL="https://github.com/dbech/headless-phone/archive/${ref}.tar.gz"`,
+      `EXPECTED_SHA256="${expectedSha}"`,
+      "",
+      'curl -fsSL --retry 3 --connect-timeout 10 --max-time 120 "${ARCHIVE_URL}" -o "${TMP_DIR}/repo.tar.gz"',
+      'GOT_SHA256="$(sha256sum "${TMP_DIR}/repo.tar.gz" | awk \'{print $1}\')"',
+      'if [[ "${GOT_SHA256}" != "${EXPECTED_SHA256}" ]]; then',
+      '  echo "[frigate-bootstrap] ERROR: SHA-256 mismatch (got ${GOT_SHA256}, want ${EXPECTED_SHA256})" >&2',
+      "  exit 1",
+      "fi",
+      "",
+      'tar -xzf "${TMP_DIR}/repo.tar.gz" -C "${TMP_DIR}" --strip-components=1',
+      'if [[ ! -f "${TMP_DIR}/examples/frigate/setup.sh" ]]; then',
+      `  echo "[frigate-bootstrap] ERROR: pinned archive '${ref}' does not contain examples/frigate/setup.sh" >&2`,
+      "  exit 1",
+      "fi",
+      'if ! grep -q -- "--hwaccel" "${TMP_DIR}/examples/frigate/setup.sh"; then',
+      `  echo "[frigate-bootstrap] ERROR: pinned archive '${ref}' predates Qualcomm Venus 5.4 (--hwaccel auto) Frigate support" >&2`,
+      "  exit 1",
+      "fi",
+      "# Serialize package/systemd mutations across optional bootstrap jobs with a bounded lock wait.",
+      "exec 9>/run/headless-phone-bootstrap.lock",
+      "if ! flock -w 600 9; then",
+      '  echo "[frigate-bootstrap] ERROR: timed out waiting for bootstrap lock; will retry on next boot" >&2',
+      "  exit 1",
+      "fi",
+      'if [[ -f "${STAMP}" ]]; then',
+      "  flock -u 9",
+      "  exec 9>&-",
+      "  exit 0",
+      "fi",
+      "# setup.sh defaults to --hwaccel auto (enables Qualcomm Venus h264_v4l2m2m when present) and stays idempotent on retry.",
+      'bash "${TMP_DIR}/examples/frigate/setup.sh" --no-camera',
+      "flock -u 9",
+      "exec 9>&-",
+      "",
+      "# Health-check Frigate HTTP readiness.",
+      "FRIGATE_READY=0",
+      "for _ in $(seq 1 30); do",
+      '  if docker exec frigate curl -fsS --max-time 3 http://127.0.0.1:5000/api/version >/dev/null 2>&1; then',
+      "    FRIGATE_READY=1",
+      "    break",
+      "  fi",
+      "  sleep 2",
+      "done",
+      'if [[ "${FRIGATE_READY}" != "1" ]]; then',
+      '  echo "[frigate-bootstrap] ERROR: Frigate HTTP API did not become ready within 60s" >&2',
+      "  exit 1",
+      "fi",
+      "mkdir -p /var/lib/headless-phone",
+      'touch "${STAMP}"',
+      "systemctl disable frigate-bootstrap.timer 2>/dev/null || true",
+      'echo "[frigate-bootstrap] completed and verified"',
+    ].join("\n") + "\n";
+  }
+
   const cameraArgs =
     f.cameraMode === "external-only"
       ? "--no-camera"
@@ -132,11 +227,45 @@ function buildFrigateBootstrapScript(cfg: HeadlessConfig): string {
         ]
       : []),
     "fi",
+    "# On Tensor G5 (rango / WAVE6 VPU), verify both the rootfs and pinned archive include the rango backend.",
+    'if [[ -c /dev/vpu && ! -c /dev/video7 ]]; then',
+    ...(f.cameraMode === "internal"
+      ? [
+          '  if [[ ! -x /usr/local/lib/headless-vpu/headless-vpu-worker ]]; then',
+          '    echo "[frigate-bootstrap] ERROR: Tensor G5 internal-camera Frigate requires /usr/local/lib/headless-vpu/headless-vpu-worker in this rootfs" >&2',
+          "    exit 1",
+          "  fi",
+          '  if ! grep -q "headless-vpu-worker" "${TMP_DIR}/examples/frigate/setup.sh"; then',
+          `    echo "[frigate-bootstrap] ERROR: pinned archive '${ref}' predates Tensor G5 WAVE6 VPU internal-camera Frigate support" >&2`,
+          "    exit 1",
+          "  fi",
+        ]
+      : []),
+    '  if [[ -c /dev/edgetpu-soc || -c /dev/buenos ]] && ! grep -q "/dev/edgetpu-soc" "${TMP_DIR}/examples/frigate/setup.sh"; then',
+    `    echo "[frigate-bootstrap] ERROR: pinned archive '${ref}' predates Tensor G5 Buenos Edge TPU Frigate support" >&2`,
+    "    exit 1",
+    "  fi",
+    "fi",
+    "# Serialize package/systemd mutations across optional bootstrap jobs with a bounded lock wait.",
+    "exec 9>/run/headless-phone-bootstrap.lock",
+    "if ! flock -w 600 9; then",
+    '  echo "[frigate-bootstrap] ERROR: timed out waiting for bootstrap lock; will retry on next boot" >&2',
+    "  exit 1",
+    "fi",
+    'if [[ -f "${STAMP}" ]]; then',
+    "  flock -u 9",
+    "  exec 9>&-",
+    "  exit 0",
+    "fi",
     `bash "\${TMP_DIR}/examples/frigate/setup.sh" ${cameraArgs} --power-state ${f.powerState}`,
+    "flock -u 9",
+    "exec 9>&-",
     "",
-    "# Health-check TPU bridge, optional internal camera publisher, and Frigate HTTP readiness before marking done.",
-    "systemctl is-active --quiet frigate-tpu.service || systemctl is-active --quiet headless-frigate-tpu.service",
-    'test -S /run/headless-frigate/zmq_detector',
+    "# Health-check the detector actually selected by setup.sh, optional internal camera publisher, and Frigate HTTP readiness.",
+    'if [[ -f /var/lib/headless-frigate/config/config.yml ]] && grep -Eq "^[[:space:]]+type:[[:space:]]*zmq([[:space:]]|$)" /var/lib/headless-frigate/config/config.yml; then',
+    "  systemctl is-active --quiet frigate-tpu.service || systemctl is-active --quiet headless-frigate-tpu.service",
+    '  test -S /run/headless-frigate/zmq_detector',
+    "fi",
     ...(f.cameraMode === "internal"
       ? ["systemctl is-active --quiet frigate-camera.service || systemctl is-active --quiet headless-frigate-camera.service"]
       : []),
@@ -176,6 +305,117 @@ function buildFrigateServiceUnit(): string {
   ].join("\n") + "\n";
 }
 
+function formatWpaSupplicantSsid(ssid: string): string {
+  // Use plain double-quoted ASCII when safe; otherwise encode exact UTF-8 bytes as unquoted hex
+  // so quotes, backslashes, '#', and non-ASCII characters can never break or inject wpa_supplicant.conf.
+  if (/^[A-Za-z0-9 ._:@+-]+$/.test(ssid)) {
+    return `"${ssid}"`;
+  }
+  const bytes = new TextEncoder().encode(ssid);
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function buildWifiApWpaConfig(cfg: HeadlessConfig, mask: boolean): string {
+  const ssid = cfg.wifiSsid.trim();
+  const cc = cfg.wifiCountry.trim().toUpperCase();
+  const band = WIFI_AP_BAND_CONFIG[cfg.wifiApBand];
+  const lines = [
+    "# Managed by headless-phone first-boot cloud-init seed (Wi-Fi Access Point mode).",
+    "ctrl_interface=DIR=/run/wpa_supplicant GROUP=netdev",
+    "ap_scan=2",
+    "p2p_disabled=1",
+  ];
+  if (cc) {
+    lines.push(`country=${cc}`);
+  }
+  if (cfg.wifiSecurity !== "open") {
+    lines.push("sae_pwe=2");
+  }
+  lines.push("network={");
+  lines.push(`    ssid=${formatWpaSupplicantSsid(ssid)}`);
+  lines.push("    mode=2");
+  lines.push(`    frequency=${band.frequency}`);
+  if (cfg.wifiSecurity === "open") {
+    lines.push("    key_mgmt=NONE");
+  } else if (cfg.wifiSecurity === "wpa3") {
+    lines.push("    proto=RSN");
+    lines.push("    key_mgmt=SAE");
+    lines.push("    pairwise=CCMP");
+    lines.push("    ieee80211w=2");
+    lines.push(`    psk="${mask ? "••••••••" : cfg.wifiPsk}"`);
+  } else {
+    lines.push("    proto=RSN");
+    lines.push("    key_mgmt=WPA-PSK SAE");
+    lines.push("    pairwise=CCMP");
+    lines.push("    ieee80211w=1");
+    lines.push(`    psk="${mask ? "••••••••" : cfg.wifiPsk}"`);
+  }
+  lines.push("}");
+  return lines.join("\n") + "\n";
+}
+
+function buildWifiApNetworkUnit(cfg: HeadlessConfig): string {
+  const parsed = parseApIpv4Cidr(cfg.wifiApIpCidr);
+  if (!parsed.ok) {
+    throw new Error(parsed.error);
+  }
+  const { cidr, poolOffset, poolSize } = parsed.value;
+  const lines = [
+    "# Managed by headless-phone first-boot cloud-init seed (Wi-Fi Access Point mode).",
+    "[Match]",
+    "Name=wlan0",
+    "",
+    "[Link]",
+    "RequiredForOnline=no",
+    "",
+    "[Network]",
+    `Address=${cidr}`,
+    "DHCPServer=yes",
+    "ConfigureWithoutCarrier=yes",
+    "KeepConfiguration=static",
+    "MulticastDNS=no",
+    "",
+    "[DHCPServer]",
+  ];
+  if (poolOffset !== null && poolSize !== null) {
+    lines.push(`PoolOffset=${poolOffset}`);
+    lines.push(`PoolSize=${poolSize}`);
+  }
+  lines.push("EmitDNS=no", "EmitRouter=no", "DefaultLeaseTimeSec=12h");
+  return lines.join("\n") + "\n";
+}
+
+function buildWifiApServiceUnit(country: string): string {
+  const cc = country.trim().toUpperCase();
+  const lines = [
+    "[Unit]",
+    "Description=Headless-phone Wi-Fi Access Point (wlan0)",
+    "After=mount-vendor.service headless-mount-vendor.service sys-subsystem-net-devices-wlan0.device systemd-networkd.service",
+    "Wants=sys-subsystem-net-devices-wlan0.device systemd-networkd.service",
+    "Conflicts=wpa_supplicant@wlan0.service wpa_supplicant-nl80211@wlan0.service",
+    "Before=network-online.target",
+    "",
+    "[Service]",
+    "Type=simple",
+    "ExecStartPre=-/usr/sbin/rfkill unblock wifi",
+  ];
+  if (cc) {
+    lines.push(`ExecStartPre=-/usr/sbin/iw reg set ${cc}`);
+  }
+  lines.push(
+    `ExecStartPre=/bin/sh -c 'for _ in $(seq 1 30); do [ -d /sys/class/net/wlan0 ] && exit 0; sleep 0.5; done; echo "[headless-wifi-ap] wlan0 not found" >&2; exit 1'`,
+    "ExecStartPre=-/bin/rm -f /run/wpa_supplicant/wlan0",
+    "ExecStart=/usr/sbin/wpa_supplicant -c /etc/headless-phone/wifi-ap-wpa.conf -D nl80211 -i wlan0",
+    "ExecReload=/bin/kill -HUP $MAINPID",
+    "Restart=on-failure",
+    "RestartSec=3",
+    "",
+    "[Install]",
+    "WantedBy=multi-user.target"
+  );
+  return lines.join("\n") + "\n";
+}
+
 function buildFrigateTimerUnit(): string {
   return [
     "[Unit]",
@@ -192,11 +432,221 @@ function buildFrigateTimerUnit(): string {
   ].join("\n") + "\n";
 }
 
+function buildKismetBootstrapScript(cfg: HeadlessConfig): string {
+  const k = cfg.kismet;
+  const ref = k.pinnedRef.trim();
+  const expectedSha = k.pinnedArchiveSha256.trim().toLowerCase();
+  const expectedBind = k.webAccess === "lan" ? "0.0.0.0" : "127.0.0.1";
+  const setupArgs = buildKismetSetupArgs(cfg).join(" ");
+  const operatorUser = cfg.username.trim() || FACTORY_USER;
+  if (!/^[a-z_][a-z0-9_-]{0,31}$/.test(operatorUser) || operatorUser === "root" || operatorUser === "kismet") {
+    throw new Error(`Invalid operator username for Kismet bootstrap: '${operatorUser}'`);
+  }
+
+  return [
+    "#!/usr/bin/env bash",
+    "# Non-blocking first-boot bootstrap for the optional Kismet RF Observer & WIDS example.",
+    "# Installs upstream GPL-2.0 Kismet from official Debian APT on-device after SSH is up.",
+    "set -euo pipefail",
+    "",
+    'STAMP="/var/lib/headless-phone/kismet-bootstrap-done"',
+    'if [[ -f "${STAMP}" ]]; then exit 0; fi',
+    "",
+    "# Bounded wait for DNS + HTTPS reachability (max 120s) without blocking multi-user.target.",
+    "READY=0",
+    "for _ in $(seq 1 24); do",
+    '  if curl -fsSIL --connect-timeout 5 --max-time 10 "https://github.com" >/dev/null 2>&1; then',
+    "    READY=1",
+    "    break",
+    "  fi",
+    "  sleep 5",
+    "done",
+    'if [[ "${READY}" != "1" ]]; then',
+    '  echo "[kismet-bootstrap] network unreachable after 120s; will retry on next boot" >&2',
+    "  exit 1",
+    "fi",
+    "",
+    'TMP_DIR="$(mktemp -d /tmp/headless-kismet-src-XXXXXX)"',
+    'KISMET_SETUP_RAN="0"',
+    'KISMET_BOOTSTRAP_VERIFIED="0"',
+    "cleanup_kismet_bootstrap() {",
+    '  if [[ "${KISMET_SETUP_RAN}" == "1" && "${KISMET_BOOTSTRAP_VERIFIED}" != "1" ]]; then',
+    k.wifiScan
+      ? "    for u in kismet-companion.service kismet-wifi-scan.service kismet-gnss.service kismet.service kismet-ap.service; do"
+      : "    for u in kismet-companion.service kismet-gnss.service kismet.service kismet-ap.service; do",
+    '      systemctl stop "$u" 2>/dev/null || true',
+    '      systemctl disable "$u" 2>/dev/null || true',
+    "    done",
+    "  fi",
+    '  rm -rf "${TMP_DIR}" 2>/dev/null || true',
+    "}",
+    "trap cleanup_kismet_bootstrap EXIT",
+    `ARCHIVE_URL="https://github.com/dbech/headless-phone/archive/${ref}.tar.gz"`,
+    `EXPECTED_SHA256="${expectedSha}"`,
+    "",
+    'curl -fsSL --retry 3 --connect-timeout 10 --max-time 120 "${ARCHIVE_URL}" -o "${TMP_DIR}/repo.tar.gz"',
+    'GOT_SHA256="$(sha256sum "${TMP_DIR}/repo.tar.gz" | awk \'{print $1}\')"',
+    'if [[ "${GOT_SHA256}" != "${EXPECTED_SHA256}" ]]; then',
+    '  echo "[kismet-bootstrap] ERROR: SHA-256 mismatch (got ${GOT_SHA256}, want ${EXPECTED_SHA256})" >&2',
+    "  exit 1",
+    "fi",
+    "",
+    'tar -xzf "${TMP_DIR}/repo.tar.gz" -C "${TMP_DIR}" --strip-components=1',
+    'if [[ ! -f "${TMP_DIR}/examples/kismet/setup.sh" ]]; then',
+    `  echo "[kismet-bootstrap] ERROR: pinned archive '${ref}' does not contain examples/kismet/setup.sh" >&2`,
+    "  exit 1",
+    "fi",
+    "# Serialize APT/systemd mutations across optional bootstrap jobs with a bounded lock wait.",
+    "exec 9>/run/headless-phone-bootstrap.lock",
+    "if ! flock -w 600 9; then",
+    '  echo "[kismet-bootstrap] ERROR: timed out waiting for bootstrap lock; will retry on next boot" >&2',
+    "  exit 1",
+    "fi",
+    'if [[ -f "${STAMP}" ]]; then',
+    "  flock -u 9",
+    "  exec 9>&-",
+    "  exit 0",
+    "fi",
+    "# Legacy v0.5.0/v0.6.0 setup.sh lacks the sudo check and calls useradd without -g; enforce both upfront.",
+    "if id kismet >/dev/null 2>&1 && id -nG kismet 2>/dev/null | grep -qw sudo; then",
+    `  echo "[kismet-bootstrap] ERROR: refusing to run kismet.service as sudo-privileged account 'kismet'" >&2`,
+    "  exit 1",
+    "fi",
+    "if ! id kismet >/dev/null 2>&1 && getent group kismet >/dev/null 2>&1; then",
+    "  useradd --system --home-dir /var/lib/headless-kismet --shell /usr/sbin/nologin -g kismet kismet",
+    "fi",
+    'KISMET_SETUP_RAN="1"',
+    `HEADLESS_OPERATOR_USER=${operatorUser} bash "\${TMP_DIR}/examples/kismet/setup.sh" ${setupArgs}`,
+    "# Ensure legacy pinned archives (v0.5.0/v0.6.0) also tighten .kismet and grant operator log access.",
+    "if [[ -d /var/lib/headless-kismet/.kismet && ! -L /var/lib/headless-kismet/.kismet ]]; then",
+    "  chmod 0700 /var/lib/headless-kismet/.kismet",
+    "fi",
+    `if id ${operatorUser} >/dev/null 2>&1 && getent group kismet >/dev/null 2>&1; then`,
+    `  usermod -aG kismet ${operatorUser}`,
+    "fi",
+    "flock -u 9",
+    "exec 9>&-",
+    "",
+    "# Health-check Kismet PID ownership of the exact bind address on port 2501, API response, and optional Wi-Fi scan submission before marking done.",
+    "KISMET_READY=0",
+    'KISMET_PID="0"',
+    "for _ in $(seq 1 30); do",
+    "  if ! systemctl is-active --quiet kismet.service; then",
+    '    echo "[kismet-bootstrap] ERROR: kismet.service is not active" >&2',
+    "    exit 1",
+    "  fi",
+    '  KISMET_PID="$(systemctl show -p MainPID --value kismet.service 2>/dev/null || echo 0)"',
+    `  if [[ "\${KISMET_PID}" =~ ^[1-9][0-9]*$ ]] && python3 -c 'import sys; sys.path.insert(0, "/usr/local/lib/headless-kismet"); import kismet_config as k; sys.exit(0 if k.verify_local_listener_pid("${expectedBind}", 2501, int(sys.argv[1]), exact_bind=True) else 1)' "\${KISMET_PID}"; then`,
+    '    HTTP_CODE="$(curl -sS --connect-timeout 3 --max-time 5 -o /dev/null -w \'%{http_code}\' "http://127.0.0.1:2501/system/status.json" || true)"',
+    '    if [[ "${HTTP_CODE}" == "200" || "${HTTP_CODE}" == "401" ]]; then',
+    "      KISMET_READY=1",
+    "      break",
+    "    fi",
+    "  fi",
+    "  sleep 2",
+    "done",
+    'if [[ "${KISMET_READY}" != "1" ]]; then',
+    `  echo "[kismet-bootstrap] ERROR: Kismet (MainPID=\${KISMET_PID}) did not own and serve ${expectedBind}:2501 within 60s" >&2`,
+    "  exit 1",
+    "fi",
+    ...(k.wifiScan
+      ? [
+          "systemctl is-active --quiet kismet-wifi-scan.service",
+          'python3 /usr/local/lib/headless-kismet/kismet_config.py check-token --kismet-url http://127.0.0.1:2501 --token-file /etc/headless-kismet/scanreport.key --role scanreport --expect-pid "${KISMET_PID}" --timeout 15',
+          "SCAN_OK=0",
+          "for _ in $(seq 1 3); do",
+          "  if python3 /usr/local/lib/headless-kismet/wifi-scan-bridge.py --iface wlan0 --kismet-url http://127.0.0.1:2501 --token-file /etc/headless-kismet/scanreport.key --once; then",
+          "    SCAN_OK=1",
+          "    break",
+          "  fi",
+          "  sleep 3",
+          "done",
+          'if [[ "${SCAN_OK}" != "1" ]]; then',
+          '  echo "[kismet-bootstrap] ERROR: internal wlan0 scan submission to Kismet failed" >&2',
+          "  exit 1",
+          "fi",
+          "systemctl is-active --quiet kismet-wifi-scan.service",
+        ]
+      : []),
+    "systemctl is-active --quiet kismet.service",
+    'KISMET_BOOTSTRAP_VERIFIED="1"',
+    "mkdir -p /var/lib/headless-phone",
+    'touch "${STAMP}"',
+    "systemctl disable kismet-bootstrap.timer 2>/dev/null || true",
+    'echo "[kismet-bootstrap] completed and verified"',
+  ].join("\n") + "\n";
+}
+
+function buildKismetServiceUnit(): string {
+  return [
+    "[Unit]",
+    "Description=Optional headless-phone Kismet RF Observer & WIDS example first-boot setup",
+    "After=network-online.target ssh.service mount-vendor.service headless-mount-vendor.service",
+    "Wants=network-online.target",
+    "ConditionPathExists=!/var/lib/headless-phone/kismet-bootstrap-done",
+    "",
+    "[Service]",
+    "Type=simple",
+    "ExecStart=/usr/local/sbin/kismet-bootstrap",
+    "StandardOutput=append:/var/log/kismet-bootstrap.log",
+    "StandardError=inherit",
+    "Restart=no",
+  ].join("\n") + "\n";
+}
+
+function buildEarlyFactoryLockCmd(username: string, forceLockFactory: boolean, instanceId: string): string {
+  const instToken = bytesToHex(sha256(new TextEncoder().encode(instanceId))).slice(0, 32);
+  const lockClause = forceLockFactory
+    ? 'if id "$fuser" >/dev/null 2>&1; then passwd -l "$fuser" || { fail_closed; exit 1; }; fi'
+    : `if [ "$fuser" != ${username} ]; then if id "$fuser" >/dev/null 2>&1; then passwd -l "$fuser" || { fail_closed; exit 1; }; fi; fi`;
+  return (
+    "set -eu; " +
+    "STAMP=/var/lib/headless-phone/factory-lock-instance; " +
+    `[ "$(cat "$STAMP" 2>/dev/null || true)" = "${instToken}" ] && exit 0; ` +
+    `fuser=${FACTORY_USER}; ` +
+    'if [ -r /etc/headless-phone/factory-user ]; then ' +
+    'cand=$(tr -d "[:space:]" < /etc/headless-phone/factory-user); ' +
+    '[ -n "$cand" ] && fuser="$cand"; ' +
+    "fi; " +
+    "fail_closed() { " +
+    "install -d -m 0755 /etc/ssh/sshd_config.d; " +
+    'printf "%s\\n" "# Fail-closed: factory account lock failed" "PasswordAuthentication no" ' +
+    "> /etc/ssh/sshd_config.d/00-headless-factory-lock-fail.conf; " +
+    "chmod 0644 /etc/ssh/sshd_config.d/00-headless-factory-lock-fail.conf; " +
+    "}; " +
+    'if ! printf "%s" "$fuser" | grep -Eq "^[a-z_][a-z0-9_-]{0,31}$"; then fail_closed; exit 1; fi; ' +
+    `${lockClause}; ` +
+    "rm -f /etc/ssh/sshd_config.d/00-headless-factory-lock-fail.conf; " +
+    "install -d -m 0755 /var/lib/headless-phone; " +
+    `printf "%s\\n" "${instToken}" > "$STAMP"`
+  );
+}
+
+function buildKismetTimerUnit(): string {
+  return [
+    "[Unit]",
+    "Description=Deferred non-blocking trigger for kismet-bootstrap.service",
+    "ConditionPathExists=!/var/lib/headless-phone/kismet-bootstrap-done",
+    "",
+    "[Timer]",
+    "OnBootSec=10s",
+    "AccuracySec=2s",
+    "Unit=kismet-bootstrap.service",
+    "",
+    "[Install]",
+    "WantedBy=timers.target",
+  ].join("\n") + "\n";
+}
+
 export function buildNoCloudSeed(
   cfg: HeadlessConfig,
   options?: {
     instanceId?: string;
+    deviceSoc?: string;
+    allowedCameraIds?: string[];
     frigateSupported?: boolean;
+    frigateInternalCameraSupported?: boolean;
+    kismetSupported?: boolean;
     supportsChargeLimit?: boolean;
     selectedReleaseTag?: string | null;
     rootfsCliLayout?: "descriptive" | "legacy" | "mixed" | "none";
@@ -204,7 +654,11 @@ export function buildNoCloudSeed(
   }
 ): NoCloudSeedFiles {
   const validation = validateHeadlessConfig(cfg, {
+    deviceSoc: options?.deviceSoc,
+    allowedCameraIds: options?.allowedCameraIds,
     frigateSupported: options?.frigateSupported,
+    frigateInternalCameraSupported: options?.frigateInternalCameraSupported,
+    kismetSupported: options?.kismetSupported,
     selectedReleaseTag: options?.selectedReleaseTag,
     rootfsCliLayout: options?.rootfsCliLayout,
   });
@@ -261,8 +715,20 @@ export function buildNoCloudSeed(
     ud.push("      type: text");
   }
 
+  // Lock the image's actual factory account early in cloud-init bootcmd (before ssh.service starts)
+  // whenever replacing the factory user, explicitly locking it, or configuring explicit credentials
+  // (which protects custom DEFAULT_USER builds too).
+  if (username !== FACTORY_USER || lockFactory || Boolean(cfg.password) || sshKeys.length > 0) {
+    ud.push("bootcmd:");
+    ud.push(`  - ${yamlScalar(buildEarlyFactoryLockCmd(username, lockFactory, instanceId))}`);
+  }
+
   // Non-deferred write_files (executed in cloud-config.service, before charge-limit.service).
   const writeFiles: Array<{ path: string; permissions: string; owner: string; content: string }> = [];
+  const hasWifi = cfg.wifiEnabled && Boolean(cfg.wifiSsid.trim());
+  const hasWifiClient = hasWifi && cfg.wifiMode === "client";
+  const hasWifiAp = hasWifi && cfg.wifiMode === "ap";
+
   const { start, stop } = resolveChargeThresholds(cfg);
   if (options?.supportsChargeLimit !== false && (start !== DEFAULT_CHARGE_START || stop !== DEFAULT_CHARGE_STOP)) {
     writeFiles.push({
@@ -273,12 +739,33 @@ export function buildNoCloudSeed(
     });
   }
 
+  if (hasWifiAp) {
+    writeFiles.push({
+      path: "/etc/headless-phone/wifi-ap-wpa.conf",
+      permissions: "0600",
+      owner: "root:root",
+      content: buildWifiApWpaConfig(cfg, mask),
+    });
+    writeFiles.push({
+      path: "/etc/systemd/network/05-headless-wifi-ap.network",
+      permissions: "0644",
+      owner: "root:root",
+      content: buildWifiApNetworkUnit(cfg),
+    });
+    writeFiles.push({
+      path: "/etc/systemd/system/headless-wifi-ap.service",
+      permissions: "0644",
+      owner: "root:root",
+      content: buildWifiApServiceUnit(cfg.wifiCountry),
+    });
+  }
+
   if (cfg.frigate.enabled) {
     writeFiles.push({
       path: "/usr/local/sbin/frigate-bootstrap",
       permissions: "0755",
       owner: "root:root",
-      content: buildFrigateBootstrapScript(cfg),
+      content: buildFrigateBootstrapScript(cfg, options?.deviceSoc),
     });
     writeFiles.push({
       path: "/etc/systemd/system/frigate-bootstrap.service",
@@ -291,6 +778,27 @@ export function buildNoCloudSeed(
       permissions: "0644",
       owner: "root:root",
       content: buildFrigateTimerUnit(),
+    });
+  }
+
+  if (cfg.kismet.enabled) {
+    writeFiles.push({
+      path: "/usr/local/sbin/kismet-bootstrap",
+      permissions: "0755",
+      owner: "root:root",
+      content: buildKismetBootstrapScript(cfg),
+    });
+    writeFiles.push({
+      path: "/etc/systemd/system/kismet-bootstrap.service",
+      permissions: "0644",
+      owner: "root:root",
+      content: buildKismetServiceUnit(),
+    });
+    writeFiles.push({
+      path: "/etc/systemd/system/kismet-bootstrap.timer",
+      permissions: "0644",
+      owner: "root:root",
+      content: buildKismetTimerUnit(),
     });
   }
 
@@ -309,13 +817,16 @@ export function buildNoCloudSeed(
   const runcmd: string[] = [
     `for g in docker kvm audio video render; do if getent group "$g" >/dev/null; then usermod -aG "$g" ${username}; fi; done`,
   ];
-  if (username !== FACTORY_USER || lockFactory) {
-    runcmd.push(`passwd -l ${FACTORY_USER}`);
-  }
-  if (cfg.frigate.enabled) {
+  if (hasWifiAp) {
     runcmd.push(
-      "systemctl daemon-reload && systemctl enable --now --no-block frigate-bootstrap.timer"
+      "systemctl daemon-reload && (networkctl reload 2>/dev/null || true) && (networkctl reconfigure wlan0 2>/dev/null || true) && systemctl enable --now --no-block headless-wifi-ap.service"
     );
+  }
+  const enabledTimers: string[] = [];
+  if (cfg.frigate.enabled) enabledTimers.push("frigate-bootstrap.timer");
+  if (cfg.kismet.enabled) enabledTimers.push("kismet-bootstrap.timer");
+  if (enabledTimers.length > 0) {
+    runcmd.push(`systemctl daemon-reload && systemctl enable --now --no-block ${enabledTimers.join(" ")}`);
   }
 
   ud.push("runcmd:");
@@ -329,10 +840,11 @@ export function buildNoCloudSeed(
   };
 
   // 3. Optional network-config (Netplan v2 -> systemd-networkd + wpa_supplicant).
-  const hasWifi = cfg.wifiEnabled && Boolean(cfg.wifiSsid.trim());
+  // In Wi-Fi AP mode we still emit explicit ethernets: stanzas (without wifis: wlan0:)
+  // so cloud-init never falls back to generating an auto-DHCP profile on wlan0/dummy0.
   const hasStatic = cfg.staticIpTarget !== "none" && Boolean(cfg.staticIpCidr.trim());
 
-  if (hasWifi || hasStatic) {
+  if (hasWifiClient || hasWifiAp || hasStatic) {
     const nc: string[] = ["version: 2", "renderer: networkd", "ethernets:"];
     const wiredStanzas: Array<{ name: string; pattern: "en*" | "eth*" }> = [
       { name: "wired-en", pattern: "en*" },
@@ -367,7 +879,7 @@ export function buildNoCloudSeed(
       }
     }
 
-    if (hasWifi) {
+    if (hasWifiClient) {
       const ssid = cfg.wifiSsid.trim();
       const cc = cfg.wifiCountry.trim().toUpperCase();
       const staticWifi = hasStatic && cfg.staticIpTarget === "wifi";

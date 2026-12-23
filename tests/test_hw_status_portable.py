@@ -8,6 +8,7 @@ import importlib.util
 import pathlib
 import tempfile
 import unittest
+from unittest import mock
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 HW_STATUS_PATH = REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / "bin" / "hw-status"
@@ -107,7 +108,7 @@ class TestHwStatusPortable(unittest.TestCase):
             mmc0 = root / "sys" / "class" / "mmc_host" / "mmc0"
             mmc0.mkdir(parents=True)
 
-            # Remoteproc DSPs (adsp/cdsp/slpi running, mpss offline)
+            # Remoteproc DSPs (adsp/cdsp/slpi running, modem/mpss offline with staged fw + IPA bound)
             for idx, (rname, rstate) in enumerate(
                 [("adsp", "running"), ("cdsp", "running"), ("slpi", "running"), ("mpss", "offline")]
             ):
@@ -115,11 +116,17 @@ class TestHwStatusPortable(unittest.TestCase):
                 rp.mkdir(parents=True)
                 (rp / "name").write_text(f"{rname}\n")
                 (rp / "state").write_text(f"{rstate}\n")
+                if rname == "mpss":
+                    (rp / "firmware").write_text("qcom/sm8450/Sony/nagara/modem.mbn\n")
+            modem_fw = root / "lib" / "firmware" / "updates" / "qcom" / "sm8450" / "Sony" / "nagara" / "modem.mbn"
+            modem_fw.parent.mkdir(parents=True)
+            modem_fw.write_bytes(b"\x7fELF")
+            (root / "sys" / "bus" / "platform" / "drivers" / "ipa" / "3f40000.ipa").mkdir(parents=True)
 
             rep = hw_status.collect_hardware_status(root)
             self.assertEqual(rep["device"]["codename"], "pdx223")
             self.assertEqual(rep["device"]["soc"], "sm8450")
-            self.assertEqual(rep["total_count"], 17)
+            self.assertEqual(rep["total_count"], 18)
 
             subs = rep["subsystems"]
             self.assertTrue(subs["nfc"]["ready"])
@@ -138,6 +145,16 @@ class TestHwStatusPortable(unittest.TestCase):
             self.assertIn("cdsp=running", subs["remoteproc_dsp"]["detail"])
             self.assertIn("mpss=offline", subs["remoteproc_dsp"]["detail"])
             self.assertIn("2 fastrpc", subs["remoteproc_dsp"]["detail"])
+
+            self.assertTrue(subs["gnss"]["ready"])
+            self.assertIn("QMI LOC", subs["gnss"]["detail"])
+            self.assertIn("ipa bound", subs["gnss"]["detail"])
+
+            # Without IPA bound, offline MPSS reports gnss ready=False honestly
+            (root / "sys" / "bus" / "platform" / "drivers" / "ipa" / "3f40000.ipa").rmdir()
+            rep_no_ipa = hw_status.collect_hardware_status(root)
+            self.assertFalse(rep_no_ipa["subsystems"]["gnss"]["ready"])
+            self.assertIn("ipa driver unbound", rep_no_ipa["subsystems"]["gnss"]["detail"])
 
             self.assertTrue(subs["wireless_power"]["ready"])
             self.assertIn("qcom-battmgr-wls", subs["wireless_power"]["detail"])
@@ -219,6 +236,82 @@ class TestHwStatusPortable(unittest.TestCase):
             (mmc_base / "mmc3" / "mmc3:aaaa" / "type").write_text("SD\n", encoding="utf-8")
             rep_sd_card = hw_status.collect_hardware_status(root)
             self.assertEqual(rep_sd_card["subsystems"]["microsd"]["detail"], "mmc3 (card present)")
+
+    def test_remoteproc_compatible_read_bytes_none_falls_back_cleanly(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td) / "qcom_none_compat"
+            (root / "etc" / "headless-phone").mkdir(parents=True)
+            (root / "etc" / "headless-phone" / "device.conf").write_text(
+                "DEVICE_CODENAME=pdx223\nDEVICE_SOC=sm8450\n",
+                encoding="utf-8",
+            )
+            rp0 = root / "sys" / "class" / "remoteproc" / "remoteproc0"
+            (rp0 / "device" / "of_node").mkdir(parents=True)
+            (rp0 / "name").write_text("4080000.remoteproc\n", encoding="utf-8")
+            (rp0 / "state").write_text("offline\n", encoding="utf-8")
+            (rp0 / "firmware").write_text("qcom/sm8450/sony/pdx223/modem.mbn\n", encoding="utf-8")
+            compat_file = rp0 / "device" / "of_node" / "compatible"
+            compat_file.write_bytes(b"qcom,sm8450-mpss-pas\x00")
+
+            orig_read_bytes = pathlib.Path.read_bytes
+
+            def _none_for_compat(self_path: pathlib.Path) -> bytes:
+                if self_path == compat_file:
+                    return None  # type: ignore[return-value]
+                return orig_read_bytes(self_path)
+
+            with mock.patch.object(pathlib.Path, "read_bytes", _none_for_compat):
+                rep = hw_status.collect_hardware_status(root)
+            self.assertIn("remoteproc_dsp", rep["subsystems"])
+            self.assertIn("gnss", rep["subsystems"])
+            self.assertIn("Qualcomm MPSS QMI LOC", rep["subsystems"]["gnss"]["detail"])
+
+    def test_flame_sm8150_st54j_nfc_and_portable_subsystems(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td) / "flame"
+            (root / "etc" / "headless-phone").mkdir(parents=True)
+            (root / "etc" / "headless-phone" / "device.conf").write_text(
+                'DEVICE_CODENAME="flame"\n'
+                'DEVICE_NAME="Google Pixel 4"\n'
+                'DEVICE_SOC="sm8150"\n'
+                'KERNEL_BACKEND="mainline"\n',
+                encoding="utf-8",
+            )
+            (root / "proc" / "device-tree").mkdir(parents=True)
+            (root / "proc" / "device-tree" / "compatible").write_bytes(b"google,flame\x00qcom,sm8150\x00")
+            (root / "dev").mkdir(parents=True)
+            (root / "dev" / "i2c-1").write_text("")
+            (root / "dev" / "gpiochip3").write_text("")
+
+            i2c_real = root / "sys" / "devices" / "platform" / "soc@0" / "a84000.i2c" / "i2c-1"
+            i2c_real.mkdir(parents=True)
+            (root / "sys" / "bus" / "i2c" / "devices").mkdir(parents=True)
+            (root / "sys" / "bus" / "i2c" / "devices" / "i2c-1").symlink_to(i2c_real)
+            gpio_real = root / "sys" / "devices" / "platform" / "soc@0" / "3100000.pinctrl" / "gpiochip3"
+            gpio_real.mkdir(parents=True)
+            (root / "sys" / "bus" / "gpio" / "devices").mkdir(parents=True)
+            (root / "sys" / "bus" / "gpio" / "devices" / "gpiochip3").symlink_to(gpio_real)
+
+            rep = hw_status.collect_hardware_status(root)
+            self.assertEqual(rep["device"]["codename"], "flame")
+            self.assertIn("nfc", rep["subsystems"])
+            self.assertTrue(rep["subsystems"]["nfc"]["ready"])
+            self.assertIn("ST54J NCI 2.0", rep["subsystems"]["nfc"]["detail"])
+            self.assertIn("/dev/i2c-1@0x08", rep["subsystems"]["nfc"]["detail"])
+
+            # /dev/hwrng without an active driver (rng_current == "none") must report ready=False
+            (root / "dev" / "hwrng").write_text("")
+            rng_dir = root / "sys" / "class" / "misc" / "hw_random"
+            rng_dir.mkdir(parents=True)
+            (rng_dir / "rng_current").write_text("none\n", encoding="utf-8")
+            rep_no_rng = hw_status.collect_hardware_status(root)
+            self.assertFalse(rep_no_rng["subsystems"]["hwrng"]["ready"])
+            self.assertIn("no hardware RNG driver", rep_no_rng["subsystems"]["hwrng"]["detail"])
+
+            (rng_dir / "rng_current").write_text("qcom-rng\n", encoding="utf-8")
+            rep_rng = hw_status.collect_hardware_status(root)
+            self.assertTrue(rep_rng["subsystems"]["hwrng"]["ready"])
+            self.assertIn("qcom-rng", rep_rng["subsystems"]["hwrng"]["detail"])
 
 
 if __name__ == "__main__":

@@ -2,13 +2,24 @@ import type { ReactNode } from "react";
 import { parseSshKeysBlock } from "../config/ssh-key";
 import {
   CHARGE_PRESET_VALUES,
+  DEFAULT_WIFI_AP_IP_CIDR,
   FACTORY_USER,
+  WIFI_AP_BAND_CONFIG,
+  isKnownKismetIncompatibleRef,
   resolveChargeThresholds,
+  supportsFlameFrigateForRef,
   type ChargeLimitPreset,
   type ConfigValidationResult,
   type HeadlessConfig,
+  type KismetWebAccessMode,
+  type WifiApBand,
+  type WifiMode,
 } from "../config/schema";
-import type { DeviceProfile } from "../types/devices";
+import {
+  supportsFrigateInternalCamera,
+  supportsFrigatePreset,
+  type DeviceProfile,
+} from "../types/devices";
 import { Check, Disclosure, Field, PasswordInput, Section, Switch } from "./ui";
 
 /**
@@ -26,7 +37,8 @@ export function withDerivedCustomize(cfg: HeadlessConfig, defaults: HeadlessConf
     cfg.staticIpTarget !== "none" ||
     cfg.timezone.trim() !== defaults.timezone ||
     cfg.chargePreset !== defaults.chargePreset ||
-    cfg.frigate.enabled;
+    cfg.frigate.enabled ||
+    cfg.kismet.enabled;
   return cfg.customize === customize ? cfg : { ...cfg, customize };
 }
 
@@ -43,10 +55,22 @@ export function FirstBootSettings({ device, config, onChange, validation, frigat
   const set = <K extends keyof HeadlessConfig>(key: K, value: HeadlessConfig[K]) => onChange({ ...config, [key]: value });
   const setFrigate = (patch: Partial<HeadlessConfig["frigate"]>) =>
     onChange({ ...config, frigate: { ...config.frigate, ...patch } });
+  const setKismet = (patch: Partial<HeadlessConfig["kismet"]>) =>
+    onChange({ ...config, kismet: { ...config.kismet, ...patch } });
+  const kismetRefPlaceholder =
+    selectedReleaseTag && !isKnownKismetIncompatibleRef(selectedReleaseTag) ? selectedReleaseTag : "v0.5.0";
 
   const ssh = parseSshKeysBlock(config.sshKeysText);
   const keyCount = ssh.validKeys.length;
   const otherErrors = config.customize ? validation.errors.filter((e) => !e.startsWith("SSH key error")) : [];
+
+  const handleWifiMode = (mode: WifiMode) => {
+    onChange({
+      ...config,
+      wifiMode: mode,
+      ...(mode === "ap" && config.staticIpTarget === "wifi" ? { staticIpTarget: "none" } : {}),
+    });
+  };
 
   const handleChargePreset = (preset: ChargeLimitPreset) => {
     if (preset === "custom") {
@@ -57,6 +81,12 @@ export function FirstBootSettings({ device, config, onChange, validation, frigat
     }
   };
   const thresholds = resolveChargeThresholds(config);
+  const socLower = device.soc.toLowerCase();
+  const isFlame = socLower === "sm8150";
+  const isLga = socLower === "lga";
+  const deviceSupportsFrigate = supportsFrigatePreset(device);
+  const deviceSupportsInternalCameras = supportsFrigateInternalCamera(device);
+  const frigateUnavailable = Boolean(frigateBlockedTag) || !deviceSupportsFrigate;
 
   return (
     <Section title="First boot">
@@ -141,11 +171,31 @@ export function FirstBootSettings({ device, config, onChange, validation, frigat
           </Switch>
           {config.wifiEnabled && (
             <div className="grid gap-5 sm:grid-cols-2">
+              <Field
+                id="cfg-wifi-mode"
+                label="Mode"
+                hint={
+                  config.wifiMode === "ap"
+                    ? "Broadcasts a Wi-Fi hotspot with a built-in DHCP server."
+                    : "Joins an existing Wi-Fi network."
+                }
+              >
+                <select
+                  id="cfg-wifi-mode"
+                  className="input"
+                  value={config.wifiMode}
+                  onChange={(e) => handleWifiMode(e.target.value as WifiMode)}
+                >
+                  <option value="client">Client (join network)</option>
+                  <option value="ap">Access point (hotspot)</option>
+                </select>
+              </Field>
               <Field id="cfg-ssid" label="Network name (SSID)">
                 <input
                   id="cfg-ssid"
                   className="input"
                   spellCheck={false}
+                  placeholder={config.wifiMode === "ap" ? `${device.codename}-ap` : undefined}
                   value={config.wifiSsid}
                   onChange={(e) => set("wifiSsid", e.target.value)}
                 />
@@ -163,7 +213,11 @@ export function FirstBootSettings({ device, config, onChange, validation, frigat
                 </select>
               </Field>
               {config.wifiSecurity !== "open" && (
-                <Field id="cfg-psk" label="Passphrase">
+                <Field
+                  id="cfg-psk"
+                  label="Passphrase"
+                  hint={config.wifiMode === "ap" ? '8–63 ASCII characters (no double quotes ").' : undefined}
+                >
                   <PasswordInput
                     id="cfg-psk"
                     labelName="Wi-Fi passphrase"
@@ -173,17 +227,57 @@ export function FirstBootSettings({ device, config, onChange, validation, frigat
                   />
                 </Field>
               )}
-              <Field id="cfg-cc" label="Country" hint="Two-letter code, e.g. US, AU, DE">
+              <Field
+                id="cfg-cc"
+                label="Country"
+                hint={
+                  config.wifiMode === "ap" && config.wifiApBand === "5ghz"
+                    ? "Required for 5 GHz AP (2-letter code, e.g. US, AU, DE)."
+                    : "Two-letter code, e.g. US, AU, DE"
+                }
+              >
                 <input
                   id="cfg-cc"
                   className="input font-mono uppercase placeholder:normal-case"
                   maxLength={2}
                   spellCheck={false}
-                  placeholder="Optional"
+                  placeholder={config.wifiMode === "ap" && config.wifiApBand === "5ghz" ? "Required (e.g. US)" : "Optional"}
                   value={config.wifiCountry}
                   onChange={(e) => set("wifiCountry", e.target.value.toUpperCase())}
                 />
               </Field>
+              {config.wifiMode === "ap" && (
+                <>
+                  <Field id="cfg-wifi-band" label="Band">
+                    <select
+                      id="cfg-wifi-band"
+                      className="input"
+                      value={config.wifiApBand}
+                      onChange={(e) => set("wifiApBand", e.target.value as WifiApBand)}
+                    >
+                      {(Object.keys(WIFI_AP_BAND_CONFIG) as WifiApBand[]).map((b) => (
+                        <option key={b} value={b}>
+                          {WIFI_AP_BAND_CONFIG[b].label}
+                        </option>
+                      ))}
+                    </select>
+                  </Field>
+                  <Field
+                    id="cfg-wifi-ap-cidr"
+                    label="AP IPv4 address"
+                    hint={`Blank: ${DEFAULT_WIFI_AP_IP_CIDR} (DHCP hands out client IPs automatically).`}
+                  >
+                    <input
+                      id="cfg-wifi-ap-cidr"
+                      className="input font-mono"
+                      spellCheck={false}
+                      placeholder={DEFAULT_WIFI_AP_IP_CIDR}
+                      value={config.wifiApIpCidr}
+                      onChange={(e) => set("wifiApIpCidr", e.target.value)}
+                    />
+                  </Field>
+                </>
+              )}
             </div>
           )}
         </div>
@@ -233,7 +327,15 @@ export function FirstBootSettings({ device, config, onChange, validation, frigat
 
             <Group title="Static IPv4">
               <div className="grid gap-5 sm:grid-cols-2">
-                <Field id="cfg-static-target" label="Address">
+                <Field
+                  id="cfg-static-target"
+                  label="Address"
+                  hint={
+                    config.wifiEnabled && config.wifiMode === "ap"
+                      ? "Static Ethernet IP can be used alongside Wi-Fi AP mode."
+                      : undefined
+                  }
+                >
                   <select
                     id="cfg-static-target"
                     className="input"
@@ -242,7 +344,7 @@ export function FirstBootSettings({ device, config, onChange, validation, frigat
                   >
                     <option value="none">DHCP</option>
                     <option value="wired">Static on Ethernet</option>
-                    <option value="wifi" disabled={!config.wifiEnabled}>
+                    <option value="wifi" disabled={!config.wifiEnabled || config.wifiMode === "ap"}>
                       Static on Wi-Fi
                     </option>
                   </select>
@@ -352,20 +454,40 @@ export function FirstBootSettings({ device, config, onChange, validation, frigat
             <Group title="Workloads">
               <p className="text-sm text-muted">Docker CE is preinstalled.</p>
               <Switch
-                checked={device.supportsFrigate && !frigateBlockedTag && config.frigate.enabled}
-                disabled={!device.supportsFrigate || Boolean(frigateBlockedTag)}
-                onChange={(enabled) => setFrigate({ enabled })}
+                checked={!frigateUnavailable && config.frigate.enabled}
+                disabled={frigateUnavailable}
+                onChange={(enabled) =>
+                  setFrigate({
+                    enabled,
+                    ...(enabled && !deviceSupportsInternalCameras ? { cameraMode: "external-only" } : {}),
+                  })
+                }
                 description={
-                  !device.supportsFrigate ? (
+                  !deviceSupportsFrigate ? (
                     <>
-                      Unavailable on {device.name} ({device.codename}): the Frigate NVR preset requires Google Tensor
-                      GS101 hardware acceleration (Edge TPU, MFC, ISP).
+                      Unavailable on {device.name} ({device.codename}) — <code>{device.soc}</code>: the Frigate NVR
+                      preset requires a supported Pixel Tensor Edge TPU or Pixel 4 (Qualcomm Venus 5.4) profile. Docker CE is
+                      still preinstalled for your own containers.
                     </>
                   ) : frigateBlockedTag ? (
-                    <>
-                      Unavailable on {frigateBlockedTag}: this release predates the Frigate example and the camera, TPU
-                      and encoder helpers it needs. Choose v0.2.0 or later, or a current local build.
-                    </>
+                    isFlame ? (
+                      <>
+                        Unavailable on {frigateBlockedTag}: this release predates Pixel 4 (flame) external-RTSP +
+                        Qualcomm Venus 5.4 Frigate support. Choose v0.6.0 or later, or a current local build.
+                      </>
+                    ) : isLga ? (
+                      <>
+                        Unavailable on {frigateBlockedTag}: this release predates Tensor G5 (rango) Frigate support.
+                        Choose v0.4.0 or later, or a current local build.
+                      </>
+                    ) : (
+                      <>
+                        Unavailable on {frigateBlockedTag}: this release predates the Frigate example and the camera, TPU
+                        and encoder helpers it needs. Choose v0.2.0 or later, or a current local build.
+                      </>
+                    )
+                  ) : isFlame ? (
+                    "Pulls the upstream Frigate container on first boot for external RTSP cameras (multi-core CPU detection + automatic Qualcomm Venus 5.4 H.264 hardware decode)."
                   ) : (
                     "Pulls the upstream Frigate container on first boot, after SSH is up."
                   )
@@ -377,20 +499,30 @@ export function FirstBootSettings({ device, config, onChange, validation, frigat
                 Frigate is a third-party MIT-licensed project, not affiliated with headless-phone. No Frigate binaries are
                 redistributed here.
               </p>
-              {device.supportsFrigate && !frigateBlockedTag && config.frigate.enabled && (
+              {!frigateUnavailable && config.frigate.enabled && (
                 <div className="grid gap-5 sm:grid-cols-2">
-                  <Field id="cfg-frig-mode" label="Cameras">
+                  <Field
+                    id="cfg-frig-mode"
+                    label="Cameras"
+                    hint={
+                      !deviceSupportsInternalCameras
+                        ? isFlame
+                          ? "External RTSP cameras only — Pixel 4 uses Qualcomm Venus 5.4 H.264 hardware decode + multi-core CPU detection."
+                          : "No verified internal phone camera presets for this device yet."
+                        : undefined
+                    }
+                  >
                     <select
                       id="cfg-frig-mode"
                       className="input"
-                      value={config.frigate.cameraMode}
+                      value={deviceSupportsInternalCameras ? config.frigate.cameraMode : "external-only"}
                       onChange={(e) => setFrigate({ cameraMode: e.target.value as "internal" | "external-only" })}
                     >
-                      <option value="internal">Phone cameras</option>
+                      {deviceSupportsInternalCameras && <option value="internal">Phone cameras</option>}
                       <option value="external-only">External RTSP only</option>
                     </select>
                   </Field>
-                  {config.frigate.cameraMode === "internal" && (
+                  {deviceSupportsInternalCameras && config.frigate.cameraMode === "internal" && (
                     <Field id="cfg-frig-cams" label="Lenses">
                       <select
                         id="cfg-frig-cams"
@@ -409,13 +541,25 @@ export function FirstBootSettings({ device, config, onChange, validation, frigat
                   <Field
                     id="cfg-frig-ref"
                     label="Pinned tag or commit"
-                    hint="Must match the selected rootfs release series (v0.2.x vs v0.3.0+)."
+                    hint={
+                      isFlame
+                        ? "Pixel 4 (flame) Frigate support requires v0.6.0+ or a matching 40-char commit SHA."
+                        : isLga
+                          ? "Tensor G5 (rango) Frigate support requires v0.4.0+ or a matching commit SHA."
+                          : "Must match the selected rootfs release series (v0.2.x vs v0.3.0+)."
+                    }
                   >
                     <input
                       id="cfg-frig-ref"
                       className="input font-mono"
                       spellCheck={false}
-                      placeholder={selectedReleaseTag || "v0.3.0"}
+                      placeholder={
+                        isFlame
+                          ? selectedReleaseTag && supportsFlameFrigateForRef(selectedReleaseTag) !== false
+                            ? selectedReleaseTag
+                            : "v0.6.0"
+                          : selectedReleaseTag || (isLga ? "v0.4.0" : "v0.3.0")
+                      }
                       value={config.frigate.pinnedRef}
                       onChange={(e) => setFrigate({ pinnedRef: e.target.value })}
                     />
@@ -432,6 +576,91 @@ export function FirstBootSettings({ device, config, onChange, validation, frigat
                   </Field>
                 </div>
               )}
+
+              <div className="space-y-4 border-t border-line pt-4">
+                <Switch
+                  checked={device.supportsKismet && config.kismet.enabled}
+                  disabled={!device.supportsKismet}
+                  onChange={(enabled) => setKismet({ enabled })}
+                  description={
+                    !device.supportsKismet ? (
+                      <>Unavailable on {device.name} ({device.codename}).</>
+                    ) : (
+                      "Installs upstream Kismet over your Wi-Fi or Ethernet connection on first boot, after SSH is up. Passive observation and defensive WIDS only (no packet capture)."
+                    )
+                  }
+                >
+                  Set up Kismet RF Observer &amp; WIDS
+                </Switch>
+                <p className="text-[13px] text-faint">
+                  Kismet is a third-party GPL-2.0 project, not affiliated with headless-phone. No Kismet binaries are
+                  redistributed here.
+                </p>
+                {device.supportsKismet && config.kismet.enabled && (
+                  <div className="space-y-4">
+                    <Field
+                      id="cfg-kismet-access"
+                      label="Web UI access"
+                      hint={
+                        config.kismet.webAccess === "lan"
+                          ? "Pre-provisions a random login in /etc/headless-kismet/admin.creds; serves plaintext HTTP on port 2501 (trusted networks only)."
+                          : "Recommended: binds 127.0.0.1:2501 only so credentials stay encrypted over SSH port forwarding."
+                      }
+                      className="sm:max-w-sm"
+                    >
+                      <select
+                        id="cfg-kismet-access"
+                        className="input"
+                        value={config.kismet.webAccess}
+                        onChange={(e) => setKismet({ webAccess: e.target.value as KismetWebAccessMode })}
+                      >
+                        <option value="loopback">Localhost only (127.0.0.1:2501, SSH tunnel — recommended)</option>
+                        <option value="lan">Wi-Fi / LAN (0.0.0.0:2501, plaintext HTTP + generated login)</option>
+                      </select>
+                    </Field>
+                    <Check
+                      checked={config.kismet.wifiScan}
+                      onChange={(wifiScan) => setKismet({ wifiScan })}
+                      description="Scans nearby Wi-Fi APs on internal wlan0 while staying connected to your Wi-Fi network."
+                    >
+                      Scan nearby Wi-Fi APs (internal <code>wlan0</code>)
+                    </Check>
+                    <Check
+                      checked={config.kismet.enableBluetooth}
+                      onChange={(enableBluetooth) => setKismet({ enableBluetooth })}
+                      description="Opt in to active Linux HCI Bluetooth / BLE discovery on onboard hci0."
+                    >
+                      Enable Bluetooth / BLE discovery (<code>hci0</code>)
+                    </Check>
+                    <div className="grid gap-5 sm:grid-cols-2">
+                      <Field
+                        id="cfg-kismet-ref"
+                        label="Pinned tag or commit"
+                        hint="Release tag (>= v0.5.0) or 40-char commit SHA with examples/kismet/setup.sh."
+                      >
+                        <input
+                          id="cfg-kismet-ref"
+                          className="input font-mono"
+                          spellCheck={false}
+                          placeholder={kismetRefPlaceholder}
+                          value={config.kismet.pinnedRef}
+                          onChange={(e) => setKismet({ pinnedRef: e.target.value })}
+                        />
+                      </Field>
+                      <Field id="cfg-kismet-sha" label="Source archive SHA-256">
+                        <input
+                          id="cfg-kismet-sha"
+                          className="input font-mono"
+                          spellCheck={false}
+                          placeholder="64 hex characters"
+                          value={config.kismet.pinnedArchiveSha256}
+                          onChange={(e) => setKismet({ pinnedArchiveSha256: e.target.value })}
+                        />
+                      </Field>
+                    </div>
+                  </div>
+                )}
+              </div>
             </Group>
           </div>
         </Disclosure>

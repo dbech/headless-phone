@@ -13,6 +13,8 @@ on:
           - raven
           - oriole
           - pdx223
+          - rango
+          - flame
           - xun
           - all
       build_mode:
@@ -23,10 +25,11 @@ on:
           - custom
           - baseline
       lto_mode:
-        description: Kernel LTO mode (Kleaf backends only)
+        description: Kernel LTO mode (Kleaf backends only; auto = none on 6.18, thin on 6.1)
         type: choice
-        default: thin
+        default: auto
         options:
+          - auto
           - thin
           - full
           - none
@@ -81,18 +84,21 @@ jobs:
 
           if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" && -n "${INPUT_DEVICE}" ]]; then
             if [[ "${INPUT_DEVICE}" == "all" ]]; then
-              DEVICES_JSON='["raven","oriole","pdx223","xun"]'
+              DEVICES_JSON='["raven","oriole","pdx223","rango","flame","xun"]'
             else
               DEVICES_JSON="[\"${INPUT_DEVICE}\"]"
             fi
+          elif [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            # Build & publish all hardware-verified devices on tagged releases
+            DEVICES_JSON='["raven","pdx223","rango","flame"]'
           else
-            # Build & publish all hardware-verified devices on push/PR/tag releases
-            # (oriole and xun remain selectable via workflow_dispatch while awaiting live verification).
-            DEVICES_JSON='["raven","pdx223"]'
+            # Build all hardware-verified default devices on push/PR
+            # (oriole and xun remain selectable via workflow_dispatch while experimental).
+            DEVICES_JSON='["raven","pdx223","rango","flame"]'
           fi
 
-          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" && "${INPUT_BUILD_MODE:-custom}" == "baseline" && ( "${DEVICES_JSON}" == *'"pdx223"'* || "${DEVICES_JSON}" == *'"xun"'* ) ]]; then
-            echo "ERROR: build_mode=baseline cannot build a bootable pdx223 or xun bundle (both require mainline DTS and ABL compatibility patches). Select build_mode=custom or target raven/oriole for baseline builds." >&2
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" && "${INPUT_BUILD_MODE:-custom}" == "baseline" && ("${DEVICES_JSON}" == *'"pdx223"'* || "${DEVICES_JSON}" == *'"rango"'* || "${DEVICES_JSON}" == *'"flame"'* || "${DEVICES_JSON}" == *'"xun"'*) ]]; then
+            echo "ERROR: build_mode=baseline cannot build a bootable pdx223, rango, flame, or xun bundle (pdx223 requires UFS/ABL patches; rango stock lga_defconfig disables devtmpfs and enables BTF exceeding ABL's Image size limit; flame requires board DTS and text_offset=0x80000 ABL patches; xun requires board DTS and ABL patches). Select build_mode=custom or target raven/oriole for baseline builds." >&2
             exit 1
           fi
 
@@ -112,7 +118,7 @@ jobs:
                 echo "  (none)"
               fi
               set +e
-              git diff --quiet "${GITHUB_EVENT_BEFORE}" HEAD -- kernel/ initramfs/ rootfs/ devices/ packages/ apt/ tools/avb_footer.py tools/tpu/ tools/camera/ tools/gpu/ tools/sensors/ tools/gnss/ .github/workflows/ci.yml
+              git diff --quiet "${GITHUB_EVENT_BEFORE}" HEAD -- kernel/ initramfs/ rootfs/ devices/ packages/ apt/ tools/avb_footer.py tools/tpu/ tools/lm/ tools/vpu/ tools/gxp/ tools/camera/ tools/gpu/ tools/sensors/ tools/gnss/ .github/workflows/ci.yml
               diff_rc=$?
               set -e
               if [[ "${diff_rc}" -eq 1 ]]; then
@@ -139,7 +145,7 @@ jobs:
                 echo "  (none)"
               fi
               set +e
-              git diff --quiet "${BASE}" HEAD -- kernel/ initramfs/ rootfs/ devices/ packages/ apt/ tools/avb_footer.py tools/tpu/ tools/camera/ tools/gpu/ tools/sensors/ tools/gnss/ .github/workflows/ci.yml
+              git diff --quiet "${BASE}" HEAD -- kernel/ initramfs/ rootfs/ devices/ packages/ apt/ tools/avb_footer.py tools/tpu/ tools/lm/ tools/vpu/ tools/gxp/ tools/camera/ tools/gpu/ tools/sensors/ tools/gnss/ .github/workflows/ci.yml
               diff_rc=$?
               set -e
               if [[ "${diff_rc}" -eq 1 ]]; then
@@ -154,6 +160,10 @@ jobs:
               echo "WARN: HEAD^1 not available; defaulting to full kernel/rootfs build" >&2
               RUN_BUILD="true"
             fi
+          fi
+
+          if [[ "${GITHUB_EVENT_NAME}" != "workflow_dispatch" ]]; then
+            python3 tools/verify_device_profiles.py --check-ci-devices "${DEVICES_JSON}"
           fi
 
           echo "run_build=${RUN_BUILD}" | tee -a "${GITHUB_OUTPUT}"
@@ -212,6 +222,8 @@ jobs:
           test "${#py_files[@]}" -gt 0
           python3 -m py_compile "${py_files[@]}"
 
+          python3 tools/verify_device_profiles.py
+
           python3 -m unittest discover -s tests -p 'test_*.py' -v
 
           PYTHONPATH="${PWD}" python3 - <<'PY'
@@ -245,7 +257,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        device: ${{ fromJson(needs.checks.outputs.devices || '["raven","pdx223"]') }}
+        device: ${{ fromJson(needs.checks.outputs.devices || '["raven","pdx223","rango","flame"]') }}
     env:
       DEBIAN_FRONTEND: noninteractive
       DEVICE: ${{ matrix.device }}
@@ -287,7 +299,7 @@ jobs:
           echo "=== Disk usage after cleanup ==="
           df -h
 
-      - name: Install kernel/initramfs deps, arm64 BusyBox, and check-config.sh
+      - name: Install kernel/initramfs deps, arm64 BusyBox/e2fsck, and check-config.sh
         run: |
           set -euo pipefail
 
@@ -307,6 +319,8 @@ jobs:
             if [[ "$(uname -m)" != "aarch64" ]]; then
               APT_PKGS+=(gcc-aarch64-linux-gnu)
             fi
+          elif [[ "${KERNEL_BACKEND:-}" == "grapheneos-6.18" ]]; then
+            APT_PKGS+=(repo)
           fi
 
           sudo apt-get -o Acquire::Retries=3 update -qq
@@ -322,19 +336,27 @@ jobs:
             else
               gcc --version | head -n 1
             fi
+          elif [[ "${KERNEL_BACKEND:-}" == "grapheneos-6.18" ]]; then
+            command -v repo >/dev/null 2>&1
+            # Non-interactive repo init (invoked by GrapheneOS 6.18 sync.sh) requires git identity.
+            git config --global user.name >/dev/null 2>&1 || git config --global user.name "headless-phone-ci"
+            git config --global user.email >/dev/null 2>&1 || git config --global user.email "ci@headless-phone.invalid"
+            git config --global color.ui false
           fi
 
-          # Fetch GPG-verified arm64 static BusyBox AND its exact GPLv2 corresponding
-          # source package from Ubuntu Ports (noble) using a fully isolated APT config
-          # so host /etc/apt/apt.conf.d/* hooks and amd64-only repos are never loaded.
+          # Fetch GPG-verified arm64 static BusyBox and e2fsck AND their exact GPL
+          # corresponding source packages from Ubuntu Ports (noble) using a fully
+          # isolated APT config so host /etc/apt/apt.conf.d/* hooks and amd64-only
+          # repos are never loaded.
           BB_APT="$(mktemp -d /tmp/bb-apt-XXXXXX)"
           BB_TMP="$(mktemp -d /tmp/bb-dl-XXXXXX)"
           MK_TMP=""
           BB_SRC_STAGE="${PWD}/out/ci/busybox-source-stage-${DEVICE}"
+          E2FSCK_SRC_STAGE="${PWD}/out/ci/e2fsprogs-source-stage-${DEVICE}"
           cleanup_bb() { rm -rf "${BB_APT}" "${BB_TMP}" "${MK_TMP}"; }
           trap cleanup_bb EXIT
 
-          rm -rf "${BB_SRC_STAGE}"
+          rm -rf "${BB_SRC_STAGE}" "${E2FSCK_SRC_STAGE}"
           mkdir -p \
             "${BB_APT}/etc/apt/apt.conf.d" \
             "${BB_APT}/etc/apt/preferences.d" \
@@ -342,7 +364,10 @@ jobs:
             "${BB_APT}/state/lists/partial" \
             "${BB_APT}/cache/archives/partial" \
             "${BB_APT}/log" \
-            "${BB_SRC_STAGE}/sources"
+            "${BB_SRC_STAGE}/sources" \
+            "${BB_SRC_STAGE}/licenses" \
+            "${E2FSCK_SRC_STAGE}/sources" \
+            "${E2FSCK_SRC_STAGE}/licenses"
           : > "${BB_APT}/etc/apt/apt.conf"
           : > "${BB_APT}/status"
 
@@ -374,12 +399,23 @@ jobs:
           APT_CONFIG="${BB_APT}/apt.conf" apt-get update -qq
           (
             cd "${BB_TMP}"
-            APT_CONFIG="${BB_APT}/apt.conf" apt-get download busybox-static:arm64
+            APT_CONFIG="${BB_APT}/apt.conf" apt-get download \
+              busybox-static:arm64 \
+              "e2fsck-static:arm64=${E2FSCK_STATIC_VERSION}"
           )
 
           BB_DEB="$(find "${BB_TMP}" -maxdepth 1 -name 'busybox-static_*_arm64.deb' -print -quit)"
           test -n "${BB_DEB}"
           dpkg-deb -x "${BB_DEB}" "${BB_TMP}/extract"
+
+          E2FSCK_DEB="$(find "${BB_TMP}" -maxdepth 1 -name 'e2fsck-static_*_arm64.deb' -print -quit)"
+          test -n "${E2FSCK_DEB}"
+          E2FSCK_DEB_ACTUAL_SHA256="$(sha256sum "${E2FSCK_DEB}" | awk '{print $1}')"
+          if [[ "${E2FSCK_DEB_ACTUAL_SHA256}" != "${E2FSCK_STATIC_DEB_SHA256}" ]]; then
+            echo "ERROR: e2fsck-static .deb SHA-256 mismatch: got ${E2FSCK_DEB_ACTUAL_SHA256}, expected ${E2FSCK_STATIC_DEB_SHA256}" >&2
+            exit 1
+          fi
+          dpkg-deb -x "${E2FSCK_DEB}" "${BB_TMP}/extract-e2fsck"
 
           BB_VER="$(dpkg-deb -f "${BB_DEB}" Version)"
           BB_SRC_RAW="$(dpkg-deb -f "${BB_DEB}" Source)"
@@ -392,14 +428,79 @@ jobs:
             BB_SRC_VER="${BB_VER}"
           fi
 
+          E2FSCK_VER="$(dpkg-deb -f "${E2FSCK_DEB}" Version)"
+          E2FSCK_SRC_RAW="$(dpkg-deb -f "${E2FSCK_DEB}" Source)"
+          E2FSCK_SRC_PKG="${E2FSCK_SRC_RAW%% *}"
+          E2FSCK_SRC_PKG="${E2FSCK_SRC_PKG:-e2fsprogs}"
+          if [[ "${E2FSCK_SRC_RAW}" == *"("*")" ]]; then
+            E2FSCK_SRC_VER="${E2FSCK_SRC_RAW#*(}"
+            E2FSCK_SRC_VER="${E2FSCK_SRC_VER%)}"
+          else
+            E2FSCK_SRC_VER="${E2FSCK_VER}"
+          fi
+
           (
             cd "${BB_SRC_STAGE}/sources"
             APT_CONFIG="${BB_APT}/apt.conf" apt-get -o Acquire::Retries=3 source --download-only --only-source "${BB_SRC_PKG}=${BB_SRC_VER}"
           )
           ls -lh "${BB_SRC_STAGE}/sources"
           test -n "$(find "${BB_SRC_STAGE}/sources" -maxdepth 1 -name 'busybox_*.dsc' -print -quit)"
-          test -n "$(find "${BB_SRC_STAGE}/sources" -maxdepth 1 -name 'busybox_*.orig.tar.*' -print -quit)"
-          test -n "$(find "${BB_SRC_STAGE}/sources" -maxdepth 1 \( -name 'busybox_*.debian.tar.*' -o -name 'busybox_*.diff.gz' \) -print -quit)"
+          test -n "$(find "${BB_SRC_STAGE}/sources" -maxdepth 1 -name 'busybox_*.orig.tar.*' ! -name '*.asc' ! -name '*.sig' -print -quit)"
+          test -n "$(find "${BB_SRC_STAGE}/sources" -maxdepth 1 \( -name 'busybox_*.debian.tar.*' -o -name 'busybox_*.diff.gz' \) ! -name '*.asc' ! -name '*.sig' -print -quit)"
+
+          (
+            cd "${E2FSCK_SRC_STAGE}/sources"
+            APT_CONFIG="${BB_APT}/apt.conf" apt-get -o Acquire::Retries=3 source --download-only --only-source \
+              "${E2FSCK_SRC_PKG}=${E2FSCK_SRC_VER}" \
+              "glibc=${E2FSCK_STATIC_GLIBC_SRC_VERSION}"
+
+            # Fetch exact Launchpad primary archive util-linux source matching e2fsprogs buildinfo
+            # (libblkid-dev & uuid-dev 2.39.3-9ubuntu4 in build/28034949) with strict SHA-256 verification.
+            UL_VER="${E2FSCK_STATIC_UTIL_LINUX_SRC_VERSION}"
+            UL_UPSTREAM="${UL_VER%%-*}"
+            curl -fsSL --retry 3 -o "util-linux_${UL_VER}.dsc" \
+              "${E2FSCK_STATIC_UTIL_LINUX_BASE_URL}/util-linux_${UL_VER}.dsc"
+            curl -fsSL --retry 3 -o "util-linux_${UL_UPSTREAM}.orig.tar.xz" \
+              "${E2FSCK_STATIC_UTIL_LINUX_BASE_URL}/util-linux_${UL_UPSTREAM}.orig.tar.xz"
+            curl -fsSL --retry 3 -o "util-linux_${UL_VER}.debian.tar.xz" \
+              "${E2FSCK_STATIC_UTIL_LINUX_BASE_URL}/util-linux_${UL_VER}.debian.tar.xz"
+            printf '%s  %s\n' \
+              "${E2FSCK_STATIC_UTIL_LINUX_DSC_SHA256}" "util-linux_${UL_VER}.dsc" \
+              "${E2FSCK_STATIC_UTIL_LINUX_ORIG_SHA256}" "util-linux_${UL_UPSTREAM}.orig.tar.xz" \
+              "${E2FSCK_STATIC_UTIL_LINUX_DEBIAN_SHA256}" "util-linux_${UL_VER}.debian.tar.xz" \
+              | sha256sum -c -
+          )
+          ls -lh "${E2FSCK_SRC_STAGE}/sources"
+          for req_src in e2fsprogs util-linux glibc; do
+            test -n "$(find "${E2FSCK_SRC_STAGE}/sources" -maxdepth 1 -name "${req_src}_*.dsc" -print -quit)"
+            test -n "$(find "${E2FSCK_SRC_STAGE}/sources" -maxdepth 1 -name "${req_src}_*.orig.tar.*" ! -name '*.asc' ! -name '*.sig' -print -quit)"
+            test -n "$(find "${E2FSCK_SRC_STAGE}/sources" -maxdepth 1 \( -name "${req_src}_*.debian.tar.*" -o -name "${req_src}_*.diff.gz" \) ! -name '*.asc' ! -name '*.sig' -print -quit)"
+          done
+
+          # Verify e2fsck.static's upstream static-link inventory matches our bundled source offer
+          # (e2fsprogs internal libs + util-linux libblkid/libuuid + glibc libc; no unexpected libs).
+          E2FSCK_ORIG_TAR="$(find "${E2FSCK_SRC_STAGE}/sources" -maxdepth 1 -name 'e2fsprogs_*.orig.tar.*' ! -name '*.asc' ! -name '*.sig' -print -quit)"
+          test -n "${E2FSCK_ORIG_TAR}"
+          E2FSCK_MAKEFILE_IN="$(tar -xOf "${E2FSCK_ORIG_TAR}" --wildcards '*/e2fsck/Makefile.in')"
+          grep -q 'STATIC_LIBEXT2FS' <<<"${E2FSCK_MAKEFILE_IN}"
+          grep -q 'STATIC_LIBBLKID' <<<"${E2FSCK_MAKEFILE_IN}"
+          grep -q 'STATIC_LIBUUID' <<<"${E2FSCK_MAKEFILE_IN}"
+
+          # Preserve Ubuntu copyright files and referenced license texts for boot bundle distribution.
+          test -f "${BB_TMP}/extract/usr/share/doc/busybox-static/copyright"
+          cp -a "${BB_TMP}/extract/usr/share/doc/busybox-static/copyright" "${BB_SRC_STAGE}/licenses/busybox-static.copyright"
+          test -f "${BB_TMP}/extract-e2fsck/usr/share/doc/e2fsck-static/copyright"
+          cp -a "${BB_TMP}/extract-e2fsck/usr/share/doc/e2fsck-static/copyright" "${E2FSCK_SRC_STAGE}/licenses/e2fsck-static.copyright"
+          UL_DEB_TAR="$(find "${E2FSCK_SRC_STAGE}/sources" -maxdepth 1 -name 'util-linux_*.debian.tar.*' ! -name '*.asc' ! -name '*.sig' -print -quit)"
+          test -n "${UL_DEB_TAR}"
+          tar -xOf "${UL_DEB_TAR}" debian/copyright > "${E2FSCK_SRC_STAGE}/licenses/util-linux.copyright"
+          GLIBC_DEB_TAR="$(find "${E2FSCK_SRC_STAGE}/sources" -maxdepth 1 -name 'glibc_*.debian.tar.*' ! -name '*.asc' ! -name '*.sig' -print -quit)"
+          test -n "${GLIBC_DEB_TAR}"
+          tar -xOf "${GLIBC_DEB_TAR}" debian/copyright > "${E2FSCK_SRC_STAGE}/licenses/glibc.copyright"
+          for common_lic in GPL-2 LGPL-2 LGPL-2.1; do
+            test -f "/usr/share/common-licenses/${common_lic}"
+            cp -a "/usr/share/common-licenses/${common_lic}" "${E2FSCK_SRC_STAGE}/licenses/${common_lic}"
+          done
 
           sudo mkdir -p /opt/headless-phone/arm64
           if [[ -x "${BB_TMP}/extract/usr/bin/busybox" ]]; then
@@ -411,6 +512,19 @@ jobs:
           echo "${BB_FILE_INFO}"
           grep -q "ARM aarch64" <<<"${BB_FILE_INFO}"
 
+          if [[ -x "${BB_TMP}/extract-e2fsck/usr/sbin/e2fsck.static" ]]; then
+            sudo install -m 0755 "${BB_TMP}/extract-e2fsck/usr/sbin/e2fsck.static" /opt/headless-phone/arm64/e2fsck
+          elif [[ -x "${BB_TMP}/extract-e2fsck/sbin/e2fsck.static" ]]; then
+            sudo install -m 0755 "${BB_TMP}/extract-e2fsck/sbin/e2fsck.static" /opt/headless-phone/arm64/e2fsck
+          else
+            echo "ERROR: e2fsck.static not found in ${E2FSCK_DEB}" >&2
+            exit 1
+          fi
+          E2FSCK_FILE_INFO="$(file /opt/headless-phone/arm64/e2fsck)"
+          echo "${E2FSCK_FILE_INFO}"
+          grep -q "ARM aarch64" <<<"${E2FSCK_FILE_INFO}"
+          grep -q "statically linked" <<<"${E2FSCK_FILE_INFO}"
+
           {
             printf 'BUSYBOX_BINARY_PACKAGE=%q\n' "busybox-static:arm64"
             printf 'BUSYBOX_BINARY_VERSION=%q\n' "${BB_VER}"
@@ -421,6 +535,18 @@ jobs:
             printf 'BUSYBOX_BIN_SHA256=%q\n' "$(sha256sum /opt/headless-phone/arm64/busybox | awk '{print $1}')"
           } > "${BB_SRC_STAGE}/busybox-meta.env"
 
+          {
+            printf 'E2FSCK_BINARY_PACKAGE=%q\n' "e2fsck-static:arm64"
+            printf 'E2FSCK_BINARY_VERSION=%q\n' "${E2FSCK_VER}"
+            printf 'E2FSCK_SOURCE_PACKAGE=%q\n' "${E2FSCK_SRC_PKG}"
+            printf 'E2FSCK_SOURCE_VERSION=%q\n' "${E2FSCK_SRC_VER}"
+            printf 'E2FSCK_UTIL_LINUX_SOURCE_VERSION=%q\n' "${E2FSCK_STATIC_UTIL_LINUX_SRC_VERSION}"
+            printf 'E2FSCK_GLIBC_SOURCE_VERSION=%q\n' "${E2FSCK_STATIC_GLIBC_SRC_VERSION}"
+            printf 'E2FSCK_DEB_FILENAME=%q\n' "$(basename "${E2FSCK_DEB}")"
+            printf 'E2FSCK_DEB_SHA256=%q\n' "${E2FSCK_DEB_ACTUAL_SHA256}"
+            printf 'E2FSCK_BIN_SHA256=%q\n' "$(sha256sum /opt/headless-phone/arm64/e2fsck | awk '{print $1}')"
+          } > "${E2FSCK_SRC_STAGE}/e2fsprogs-meta.env"
+
           # Pin Docker's official kernel config checker (moby/moby).
           sudo curl -fsSL --retry 3 \
             "https://raw.githubusercontent.com/moby/moby/${MOBY_CHECK_CONFIG_COMMIT}/contrib/check-config.sh" \
@@ -428,6 +554,7 @@ jobs:
           sudo chmod 0755 /opt/headless-phone/check-config.sh
 
           if [[ "${KERNEL_BACKEND:-}" != "grapheneos-6.1" ]]; then
+            # GrapheneOS 6.18 Kleaf and mainline builds do not bundle tools/mkbootimg, and
             # Ubuntu 24.04's apt mkbootimg package omits gki/generate_gki_certificate.py;
             # stage pinned AOSP system/tools/mkbootimg where initramfs/build.sh auto-discovers it.
             MK_TMP="$(mktemp -d /tmp/aosp-mkbootimg-XXXXXX)"
@@ -437,7 +564,7 @@ jobs:
               git init -q "${MK_TMP}/mkbootimg"
               if git -C "${MK_TMP}/mkbootimg" -c http.version=HTTP/1.1 fetch --depth 1 \
                 https://android.googlesource.com/platform/system/tools/mkbootimg "${AOSP_MKBOOTIMG_COMMIT}" && \
-                git -C "${MK_TMP}/mkbootimg" checkout -q FETCH_HEAD; then
+                git -C "${MK_TMP}/mkbootimg" checkout -q --detach FETCH_HEAD; then
                 mk_ok=1
                 break
               fi
@@ -461,7 +588,10 @@ jobs:
           set -euo pipefail
 
           BUILD_MODE="${INPUT_BUILD_MODE:-custom}"
-          LTO_MODE="${INPUT_LTO_MODE:-thin}"
+          LTO_MODE_OVERRIDE=""
+          if [[ -n "${INPUT_LTO_MODE:-}" && "${INPUT_LTO_MODE}" != "auto" ]]; then
+            LTO_MODE_OVERRIDE="${INPUT_LTO_MODE}"
+          fi
           DEV_OUT="${PWD}/out/${DEVICE}"
           LOG_DIR="${PWD}/out/ci/logs-${DEVICE}"
           KERNEL_SRC_STAGE="${PWD}/out/ci/kernel-source-stage-${DEVICE}"
@@ -471,7 +601,7 @@ jobs:
           trap 'rm -rf "${BUILD_WORKDIR}"' EXIT
 
           BUILD_MODE="${BUILD_MODE}" \
-          LTO_MODE="${LTO_MODE}" \
+          LTO_MODE="${LTO_MODE_OVERRIDE}" \
           OUT_DIR="${DEV_OUT}" \
           BUILD_WORKDIR="${BUILD_WORKDIR}" \
             bash kernel/build.sh "${DEVICE}" 2>&1 | tee "${LOG_DIR}/kernel-build.log"
@@ -499,11 +629,13 @@ jobs:
               ;;
             grapheneos-6.18)
               KERNEL_SRC_DIRNAME="kernel_pixel_6.18"
+              # Reclaim Bazel/Kleaf build outputs, VCS metadata (.repo), and prebuilt host compiler toolchains before archiving source.
               rm -rf \
                 "${BUILD_WORKDIR}/home" \
                 "${BUILD_WORKDIR}/${KERNEL_SRC_DIRNAME}/out" \
                 "${BUILD_WORKDIR}/${KERNEL_SRC_DIRNAME}/bazel-"* \
-                "${BUILD_WORKDIR}/${KERNEL_SRC_DIRNAME}/prebuilts"
+                "${BUILD_WORKDIR}/${KERNEL_SRC_DIRNAME}/prebuilts" \
+                "${BUILD_WORKDIR}/${KERNEL_SRC_DIRNAME}/.repo"
               ;;
             mainline)
               KERNEL_SRC_DIRNAME="kernel_mainline_${DEVICE}"
@@ -568,7 +700,7 @@ jobs:
             cp -a "${dev_patches[@]}" "${KERNEL_CFG_META}/patches/"
           fi
 
-          tar --exclude='.git' -cf - -C "${BUILD_WORKDIR}" "${KERNEL_SRC_DIRNAME}" \
+          tar --exclude='.git' --exclude='.repo' -cf - -C "${BUILD_WORKDIR}" "${KERNEL_SRC_DIRNAME}" \
             | zstd -T0 -o "${KERNEL_SRC_STAGE}/kernel-source-${DEVICE}.tar.zst"
           test -s "${KERNEL_SRC_STAGE}/kernel-source-${DEVICE}.tar.zst"
           ls -lh "${KERNEL_SRC_STAGE}/kernel-source-${DEVICE}.tar.zst"
@@ -584,9 +716,10 @@ jobs:
           mkdir -p "${LOG_DIR}"
           OUT_DIR="${DEV_OUT}" \
           SHELL_MODE="${SHELL_MODE}" \
+          REQUIRE_E2FSCK="1" \
             bash initramfs/build.sh "${DEVICE}" 2>&1 | tee "${LOG_DIR}/initramfs-build.log"
 
-      - name: Audit kernel/headless.fragment against resolved .config
+      - name: Audit Kconfig fragments against resolved .config
         id: audit
         run: |
           set -euo pipefail
@@ -673,12 +806,13 @@ jobs:
           set -euo pipefail
 
           BUILD_MODE="${INPUT_BUILD_MODE:-custom}"
-          LTO_MODE="${INPUT_LTO_MODE:-thin}"
+          LTO_MODE=""
           SHELL_MODE="${INPUT_SHELL_MODE:-0}"
           DEV_OUT="${PWD}/out/${DEVICE}"
           LOG_DIR="${PWD}/out/ci/logs-${DEVICE}"
           ARTIFACT_DIR="${PWD}/out/ci/boot-bundle-${DEVICE}"
           BB_SRC_STAGE="${PWD}/out/ci/busybox-source-stage-${DEVICE}"
+          E2FSCK_SRC_STAGE="${PWD}/out/ci/e2fsprogs-source-stage-${DEVICE}"
           KERNEL_SRC_STAGE="${PWD}/out/ci/kernel-source-stage-${DEVICE}"
           BUNDLE_STAGE="/tmp/headless-bundle-${DEVICE}"
 
@@ -687,7 +821,7 @@ jobs:
 
           rm -rf "${BUNDLE_STAGE}" "${ARTIFACT_DIR}"
           mkdir -p "${BUNDLE_STAGE}/sources/patches" "${ARTIFACT_DIR}" "${LOG_DIR}"
-          trap 'rm -rf "${BUNDLE_STAGE}" "${BB_SRC_STAGE}" "${KERNEL_SRC_STAGE}"' EXIT
+          trap 'rm -rf "${BUNDLE_STAGE}" "${BB_SRC_STAGE}" "${E2FSCK_SRC_STAGE}" "${KERNEL_SRC_STAGE}"' EXIT
 
           # shellcheck source=/dev/null
           source "kernel/VERSIONS.env"
@@ -697,6 +831,11 @@ jobs:
           source "${DEV_OUT}/kernel/build-info.txt"
           # shellcheck source=/dev/null
           source "${BB_SRC_STAGE}/busybox-meta.env"
+          # shellcheck source=/dev/null
+          source "${E2FSCK_SRC_STAGE}/e2fsprogs-meta.env"
+
+          LTO_MODE="${LTO_MODE:-auto}"
+          KERNEL_COMMON_SHA_DISPLAY="${KERNEL_COMMON_SHA:-unknown}"
 
           # Stage boot images, modules-*.tar.zst, build metadata, and kernel source inputs inside the bundle.
           cp -a "${DEV_OUT}/boot/." "${BUNDLE_STAGE}/"
@@ -803,6 +942,25 @@ jobs:
             find . -maxdepth 1 -type f -printf '%P\0' | LC_ALL=C sort -z | xargs -0 sha256sum
           )"
 
+          # Archive exact e2fsprogs (+ statically linked util-linux libblkid/libuuid & glibc)
+          # corresponding sources alongside the boot bundle for GPLv2/LGPLv2.1 compliance.
+          E2FSCK_SRC_ARCHIVE="e2fsprogs-source-${DEVICE}.tar.zst"
+          tar --zstd -cf "${ARTIFACT_DIR}/${E2FSCK_SRC_ARCHIVE}" -C "${E2FSCK_SRC_STAGE}/sources" .
+          E2FSCK_SRC_ARCHIVE_SHA256="$(sha256sum "${ARTIFACT_DIR}/${E2FSCK_SRC_ARCHIVE}" | awk '{print $1}')"
+          E2FSCK_SRC_FILES_SHA256="$(
+            cd "${E2FSCK_SRC_STAGE}/sources"
+            find . -maxdepth 1 -type f -printf '%P\0' | LC_ALL=C sort -z | xargs -0 sha256sum
+          )"
+
+          # Embed complete Debian/Ubuntu copyright files and referenced license texts in the boot bundle.
+          mkdir -p "${BUNDLE_STAGE}/licenses"
+          cp -a "${BB_SRC_STAGE}/licenses/." "${BUNDLE_STAGE}/licenses/"
+          cp -a "${E2FSCK_SRC_STAGE}/licenses/." "${BUNDLE_STAGE}/licenses/"
+          BUNDLE_LICENSES_SHA256="$(
+            cd "${BUNDLE_STAGE}/licenses"
+            find . -maxdepth 1 -type f -printf '%P\0' | LC_ALL=C sort -z | xargs -0 sha256sum
+          )"
+
           BUNDLE_NAME="headless-phone-boot-${DEVICE}.tar.zst"
           LICENSE_NOTICE_NAME="SOURCES-AND-LICENSES-boot-${DEVICE}.txt"
 
@@ -814,8 +972,13 @@ jobs:
               MAINLINE_SHA="${KERNEL_SHA:-unknown}"
               TARGET_LINE="Device / Backend      : ${DEVICE} / mainline (${MAINLINE_DEFCONFIG:-defconfig}, kernel ${KERNEL_RELEASE:-unknown})"
               MODE_LINE="Build mode            : ${BUILD_MODE} (initramfs shell=${SHELL_MODE})"
+              if [[ "${BOOT_HEADER_VERSION:-4}" == "2" ]]; then
+                MAINLINE_DTB_LOC="DTBs in boot.img"
+              else
+                MAINLINE_DTB_LOC="DTBs in vendor_boot.img"
+              fi
               KERNEL_LICENSE_BULLET="- Linux kernel image (${KERNEL_IMAGE:-Image} inside boot.img), device trees (dtbo.img and
-            DTBs in vendor_boot.img), and kernel modules (modules-*.tar.zst) are distributed
+            ${MAINLINE_DTB_LOC}), and kernel modules (modules-*.tar.zst) are distributed
             under the GNU General Public License, version 2 only (GPL-2.0-only)."
               PATCHES_LICENSE_BULLET="- Kernel patches under devices/${DEVICE}/patches/ (and kernel/patches/) are
             licensed under GPL-2.0-only to match the Linux kernel."
@@ -834,18 +997,19 @@ jobs:
               TARGET_LINE="Device / Kleaf target : ${DEVICE} / ${KLEAF_TARGET}"
               MODE_LINE="Build mode / LTO      : ${BUILD_MODE} / ${LTO_MODE} (initramfs shell=${SHELL_MODE})"
               KERNEL_LICENSE_BULLET="- Linux kernel image (${KERNEL_IMAGE:-Image.lz4} inside boot.img), device trees (dtbo.img and
-            DTBs in vendor_boot.img), and kernel modules (modules-*.tar.zst and first-stage
-            .ko modules in vendor_boot.img) are distributed under the GNU General Public
+            DTBs in vendor_boot.img / vendor_kernel_boot.img), and kernel modules
+            (modules-*.tar.zst and first-stage .ko modules in vendor_boot.img /
+            vendor_kernel_boot.img) are distributed under the GNU General Public
             License, version 2 only (GPL-2.0-only)."
               PATCHES_LICENSE_BULLET="- Kernel patches under kernel/patches/ are licensed under GPL-2.0-only to match
             the Linux kernel."
               KERNEL_SRC_DESC="Complete patched kernel + out-of-tree module + Kleaf build source archive
           (excluding VCS metadata, build outputs, and prebuilt host compiler toolchains):"
-              EMBEDDED_CFG_DESC="${KERNEL_SRC_DIRNAME}/headless-phone-config/ (kernel.config, build-info.txt, VERSIONS.env, headless.fragment, patches/)"
+              EMBEDDED_CFG_DESC="${KERNEL_SRC_DIRNAME}/headless-phone-config/ (kernel.config, build-info.txt, VERSIONS.env, device.env, headless.fragment, device-kernel.fragment, patches/)"
               UPSTREAM_REPOS_TEXT="  kernel_pixel_6.18: ${GRAPHENEOS_KERNEL_6_18_REPO:-upstream} (branch ${GRAPHENEOS_KERNEL_6_18_BRANCH:-HEAD}, SHA ${KERNEL_PIXEL_SHA:-unknown})
-            common           : (SHA ${KERNEL_COMMON_SHA:-unknown})"
+            common           : https://github.com/GrapheneOS/kernel_common-6.18 (SHA ${KERNEL_COMMON_SHA_DISPLAY})"
               SUMMARY_MODE_ROW="| Mode / LTO / Shell | \`${BUILD_MODE}\` / \`${LTO_MODE}\` / \`shell=${SHELL_MODE}\` |"
-              SUMMARY_SOURCE_ROW="| Kernel source | \`kernel_pixel_6.18@${KERNEL_PIXEL_SHA:0:12}\` + \`common@${KERNEL_COMMON_SHA:0:12}\` |"
+              SUMMARY_SOURCE_ROW="| Kernel source | \`kernel_pixel_6.18@${KERNEL_PIXEL_SHA:0:12}\` + \`kernel_common-6.18@${KERNEL_COMMON_SHA_DISPLAY:0:12}\` |"
               SUMMARY_TARGET_ROW="| Kleaf target | \`${KLEAF_TARGET}\` |"
               SUMMARY_MODULES_ROW="| Signed modules | \`${MODULE_COUNT}\` (signature verified on every \`.ko\`) |"
               SUMMARY_SCRATCH_ROW="| Peak Kleaf scratch | \`${SCRATCH_MIB:-0} MiB\` |"
@@ -887,6 +1051,11 @@ jobs:
           ${KERNEL_LICENSE_BULLET}
           - The statically linked BusyBox binary embedded in the initramfs is distributed
             under the GNU General Public License, version 2 (GPL-2.0-only / GPL-2.0).
+          - The statically linked e2fsck binary embedded in the initramfs (e2fsprogs,
+            statically linked with util-linux libblkid/libuuid and glibc libc) is
+            distributed under GPL-2 / LGPL-2 / LGPL-2.1 / BSD-3-Clause / MIT (complete
+            Ubuntu copyright notices and license texts are bundled under licenses/ inside
+            ${BUNDLE_NAME}).
           - Original headless-phone build scripts, initramfs/init, host tools, and
             documentation are licensed under the GNU Affero General Public License,
             version 3 only (AGPL-3.0-only; see LICENSE in repository).
@@ -924,6 +1093,25 @@ jobs:
 
           Corresponding source files inside ${BB_SRC_ARCHIVE}:
           ${BB_SRC_FILES_SHA256}
+
+          3. e2fsprogs / e2fsck Corresponding Source (GPL-2 / LGPL-2 / LGPL-2.1)
+          ----------------------------------------------------------------------
+          Binary package   : ${E2FSCK_BINARY_PACKAGE} (pinned via kernel/VERSIONS.env)
+          Binary version   : ${E2FSCK_BINARY_VERSION}
+          Binary .deb      : ${E2FSCK_DEB_FILENAME}
+          Binary .deb SHA  : ${E2FSCK_DEB_SHA256}
+          /sbin/e2fsck SHA : ${E2FSCK_BIN_SHA256}
+          Upstream APT     : http://ports.ubuntu.com/ubuntu-ports (Suites: noble noble-updates, Components: main universe, Arch: arm64)
+          Ubuntu buildinfo : https://launchpad.net/ubuntu/+source/e2fsprogs/1.47.0-2.4~exp1ubuntu4/+build/28034949/+files/e2fsprogs_1.47.0-2.4~exp1ubuntu4_arm64.buildinfo
+          Source packages  : ${E2FSCK_SOURCE_PACKAGE} (${E2FSCK_SOURCE_VERSION}), util-linux (${E2FSCK_UTIL_LINUX_SOURCE_VERSION}; exact buildinfo static libblkid/libuuid), glibc (${E2FSCK_GLIBC_SOURCE_VERSION}; exact buildinfo static libc)
+          Source archive   : ${E2FSCK_SRC_ARCHIVE} (uploaded alongside ${BUNDLE_NAME} in CI artifacts and attached to GitHub Releases)
+          Archive SHA-256  : ${E2FSCK_SRC_ARCHIVE_SHA256}
+
+          Corresponding source files inside ${E2FSCK_SRC_ARCHIVE}:
+          ${E2FSCK_SRC_FILES_SHA256}
+
+          Bundled copyright & license texts inside ${BUNDLE_NAME} (licenses/):
+          ${BUNDLE_LICENSES_SHA256}
           EOF
 
           cp -a "${BUNDLE_STAGE}/SOURCES-AND-LICENSES.txt" "${ARTIFACT_DIR}/${LICENSE_NOTICE_NAME}"
@@ -942,6 +1130,7 @@ jobs:
               "${BUNDLE_NAME}" \
               "${KERNEL_SRC_ARCHIVE}" \
               "${BB_SRC_ARCHIVE}" \
+              "${E2FSCK_SRC_ARCHIVE}" \
               "${LICENSE_NOTICE_NAME}" \
               > SHA256SUMS.txt
           )
@@ -960,6 +1149,7 @@ jobs:
           BUNDLE_SZ="$(stat -c%s "${ARTIFACT_DIR}/${BUNDLE_NAME}")"
           KERNEL_SRC_SZ="$(stat -c%s "${ARTIFACT_DIR}/${KERNEL_SRC_ARCHIVE}")"
           BB_SRC_SZ="$(stat -c%s "${ARTIFACT_DIR}/${BB_SRC_ARCHIVE}")"
+          E2FSCK_SRC_SZ="$(stat -c%s "${ARTIFACT_DIR}/${E2FSCK_SRC_ARCHIVE}")"
 
           cat >> "${GITHUB_STEP_SUMMARY}" <<EOF
           ### Kernel & Boot Bundle (\`${DEVICE}\`)
@@ -976,6 +1166,7 @@ jobs:
           | Bundle archive | \`${BUNDLE_NAME}\` (${BUNDLE_SZ} bytes) |
           | Kernel source archive | \`${KERNEL_SRC_ARCHIVE}\` (${KERNEL_SRC_SZ} bytes) |
           | BusyBox source archive | \`${BB_SRC_ARCHIVE}\` (\`${BUSYBOX_BINARY_VERSION}\`, ${BB_SRC_SZ} bytes) |
+          | e2fsprogs source archive | \`${E2FSCK_SRC_ARCHIVE}\` (\`${E2FSCK_BINARY_VERSION}\`, ${E2FSCK_SRC_SZ} bytes) |
           EOF
 
       - name: Upload boot bundle artifact
@@ -1005,7 +1196,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        device: ${{ fromJson(needs.checks.outputs.devices || '["raven","pdx223"]') }}
+        device: ${{ fromJson(needs.checks.outputs.devices || '["raven","pdx223","rango","flame"]') }}
     env:
       DEBIAN_FRONTEND: noninteractive
       DEVICE: ${{ matrix.device }}
@@ -1121,15 +1312,23 @@ jobs:
           source "devices/${DEVICE}/device.env"
 
           DEFAULT_GS101_RUNTIME="0"
+          DEFAULT_PIXEL_ACCEL_RUNTIME="0"
+          DEFAULT_LGA_RUNTIME="0"
           if [[ "${DEVICE_SOC:-}" == "gs101" ]]; then
             DEFAULT_GS101_RUNTIME="1"
+            DEFAULT_PIXEL_ACCEL_RUNTIME="1"
+          elif [[ "${DEVICE_SOC:-}" == "lga" ]]; then
+            DEFAULT_PIXEL_ACCEL_RUNTIME="1"
+            DEFAULT_LGA_RUNTIME="1"
           fi
-          BUILD_TPU_RUNTIME="${BUILD_TPU_RUNTIME:-${DEFAULT_GS101_RUNTIME}}"
-          BUILD_CAMERA_RUNTIME="${BUILD_CAMERA_RUNTIME:-${DEFAULT_GS101_RUNTIME}}"
-          BUILD_GPU_RUNTIME="${BUILD_GPU_RUNTIME:-${DEFAULT_GS101_RUNTIME}}"
-          BUILD_SENSORS_RUNTIME="${BUILD_SENSORS_RUNTIME:-${DEFAULT_GS101_RUNTIME}}"
-          BUILD_GNSS_RUNTIME="${BUILD_GNSS_RUNTIME:-${DEFAULT_GS101_RUNTIME}}"
-
+          BUILD_TPU_RUNTIME="${BUILD_TPU_RUNTIME:-${DEFAULT_PIXEL_ACCEL_RUNTIME}}"
+          BUILD_LM_RUNTIME="${BUILD_LM_RUNTIME:-${DEFAULT_LGA_RUNTIME}}"
+          BUILD_VPU_RUNTIME="${BUILD_VPU_RUNTIME:-${DEFAULT_LGA_RUNTIME}}"
+          BUILD_GXP_RUNTIME="${BUILD_GXP_RUNTIME:-${DEFAULT_LGA_RUNTIME}}"
+          BUILD_CAMERA_RUNTIME="${BUILD_CAMERA_RUNTIME:-${DEFAULT_PIXEL_ACCEL_RUNTIME}}"
+          BUILD_GPU_RUNTIME="${BUILD_GPU_RUNTIME:-${DEFAULT_PIXEL_ACCEL_RUNTIME}}"
+          BUILD_SENSORS_RUNTIME="${BUILD_SENSORS_RUNTIME:-${DEFAULT_PIXEL_ACCEL_RUNTIME}}"
+          BUILD_GNSS_RUNTIME="${BUILD_GNSS_RUNTIME:-${DEFAULT_PIXEL_ACCEL_RUNTIME}}"
           RAW_IMG="out/${DEVICE}/rootfs/rootfs-${DEVICE}.ext4"
           SPARSE_IMG="out/${DEVICE}/rootfs/userdata-${DEVICE}.simg"
           SYS_BUNDLE="out/${DEVICE}/rootfs/headless-phone-system-${DEVICE}.tar.zst"
@@ -1181,10 +1380,12 @@ jobs:
             /usr/local/bin/flashlight
             /usr/local/bin/gnss-ctl
             /usr/local/bin/gpu-ctl
+            /usr/local/bin/gxp-ctl
             /usr/local/bin/haptics-ctl
             /usr/local/bin/hw-buttons
             /usr/local/bin/hw-jpeg
             /usr/local/bin/hw-status
+            /usr/local/bin/lm-ctl
             /usr/local/bin/mfc-decode
             /usr/local/bin/mfc-encode
             /usr/local/bin/nfc-ctl
@@ -1220,6 +1421,32 @@ jobs:
               /usr/local/lib/headless-tpu/shim/liblog.so
             )
           fi
+          if [[ "${BUILD_LM_RUNTIME}" == "1" ]]; then
+            tool_paths+=(
+              /usr/local/lib/headless-lm/headless-lm-worker
+              /usr/local/lib/headless-lm/shim/libedgetpu_client.google.so
+              /usr/local/lib/headless-lm/shim/libbinder_ndk.so
+              /usr/local/lib/headless-lm/shim/libandroid.so
+              /usr/local/lib/headless-lm/shim/libnativewindow.so
+              /usr/local/lib/headless-lm/shim/libEGL.so
+              /usr/local/lib/headless-lm/shim/libGLESv2.so
+              /usr/local/lib/headless-lm/shim/libGLESv3.so
+              /usr/local/lib/headless-lm/shim/liblog.so
+              /usr/local/lib/headless-lm/shim/libmetrics_logger.so
+            )
+          fi
+          if [[ "${BUILD_VPU_RUNTIME}" == "1" ]]; then
+            tool_paths+=(
+              /usr/local/lib/headless-vpu/headless-vpu-worker
+            )
+          fi
+          if [[ "${BUILD_GXP_RUNTIME}" == "1" ]]; then
+            tool_paths+=(
+              /usr/local/lib/headless-gxp/headless-gxp-worker
+              /usr/local/lib/headless-gxp/shim/libheadless_gxp_props.so
+              /usr/local/lib/headless-gxp/shim/gxp_metrics_logger.so
+            )
+          fi
           if [[ "${BUILD_GPU_RUNTIME}" == "1" ]]; then
             tool_paths+=(
               /usr/local/lib/headless-gpu/headless-gpu-worker
@@ -1235,6 +1462,8 @@ jobs:
             tool_paths+=(
               /usr/local/lib/headless-gnss/shim/libheadless_gnss_stubs.so
               /usr/local/lib/headless-gnss/shim/libcom.android.tethering.connectivity_native.so
+              /usr/local/lib/headless-gnss/shim/libcustomgnss.so
+              /usr/local/lib/headless-gnss/shim/libsitril-gps.so
             )
           fi
           for tool_path in "${tool_paths[@]}"; do
@@ -1807,6 +2036,7 @@ jobs:
           boot_tars=(release-artifacts/boot-bundle-*/headless-phone-boot-*.tar.zst)
           kernel_src_tars=(release-artifacts/boot-bundle-*/kernel-source-*.tar.zst)
           bb_src_tars=(release-artifacts/boot-bundle-*/busybox-source-*.tar.zst)
+          e2fsck_src_tars=(release-artifacts/boot-bundle-*/e2fsprogs-source-*.tar.zst)
           boot_license_docs=(release-artifacts/boot-bundle-*/SOURCES-AND-LICENSES*.txt)
           rootfs_imgs=(release-artifacts/rootfs-*/userdata-*.simg.zst)
           system_tars=(release-artifacts/rootfs-*/headless-phone-system-*.tar.zst)
@@ -1815,6 +2045,7 @@ jobs:
           test "${#boot_tars[@]}" -gt 0
           test "${#kernel_src_tars[@]}" -gt 0
           test "${#bb_src_tars[@]}" -gt 0
+          test "${#e2fsck_src_tars[@]}" -gt 0
           test "${#boot_license_docs[@]}" -gt 0
           test "${#rootfs_imgs[@]}" -gt 0
           test "${#system_tars[@]}" -gt 0
@@ -1825,6 +2056,7 @@ jobs:
             "${boot_tars[@]}" \
             "${kernel_src_tars[@]}" \
             "${bb_src_tars[@]}" \
+            "${e2fsck_src_tars[@]}" \
             "${boot_license_docs[@]}" \
             "${rootfs_imgs[@]}" \
             "${system_tars[@]}" \
@@ -1838,6 +2070,7 @@ jobs:
               headless-phone-system-*.tar.zst \
               kernel-source-*.tar.zst \
               busybox-source-*.tar.zst \
+              e2fsprogs-source-*.tar.zst \
               userdata-*.simg.zst \
               rootfs-debian-source-*.tar \
               SOURCES-AND-LICENSES*.txt \

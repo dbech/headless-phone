@@ -15,10 +15,8 @@ if command -v flock >/dev/null 2>&1 && [[ -w /run && ! -L /run/headless-usb-role
 fi
 
 detect_role() {
-  local has_role_iface=0
   for p in /sys/class/typec/port*/data_role; do
     [[ -r "${p}" ]] || continue
-    has_role_iface=1
     val="$(cat "${p}" 2>/dev/null || true)"
     if [[ "${val}" == *"[host]"* ]]; then
       echo "host"
@@ -32,16 +30,22 @@ detect_role() {
   # switch already reports device/host before /sys/class/typec/port* registers.
   for r in /sys/class/usb_role/*/role; do
     [[ -r "${r}" ]] || continue
-    has_role_iface=1
     val="$(tr -d '[:space:]' < "${r}" 2>/dev/null || true)"
     if [[ "${val}" == "host" || "${val}" == "device" ]]; then
       echo "${val}"
       return 0
     fi
   done
-  # Fixed-peripheral UDCs (e.g. dr_mode = "peripheral" with no typec/usb_role
-  # controller registered) only operate in device mode; bind the recovery gadget.
-  if [[ "${has_role_iface}" -eq 0 ]]; then
+  # Fallback for peripheral-only UDCs (dr_mode="peripheral") that expose no
+  # /sys/class/typec/port* or /sys/class/usb_role/* switch at all.
+  local has_role_ctrl=0
+  for p in /sys/class/typec/port* /sys/class/usb_role/*; do
+    if [[ -e "${p}" ]]; then
+      has_role_ctrl=1
+      break
+    fi
+  done
+  if [[ "${has_role_ctrl}" -eq 0 ]]; then
     for u in /sys/class/udc/*; do
       if [[ -e "${u}" ]]; then
         echo "device"
@@ -134,6 +138,16 @@ bind_gadget() {
   for tc in /sys/class/typec/port*/device/update_sdp_enum_timeout; do
     if [[ -w "${tc}" ]]; then
       echo 0x1 > "${tc}" 2>/dev/null || true
+    fi
+  done
+  # On Tensor G5 (dwc3-google + google-usb-phy), usb3/repeater role switches may remain
+  # in "none" until explicitly switched to "device" after deferred PHY probe.
+  for rs in /sys/class/usb_role/*usb3-role-switch/role /sys/class/usb_role/*eusb2-repeater-role-switch/role; do
+    if [[ -w "${rs}" ]]; then
+      cur_role="$(tr -d '[:space:]' < "${rs}" 2>/dev/null || true)"
+      if [[ "${cur_role}" == "none" || -z "${cur_role}" ]]; then
+        echo device > "${rs}" 2>/dev/null || true
+      fi
     fi
   done
   echo "[usb-role] bound cdc_acm gadget to UDC ${UDC}"

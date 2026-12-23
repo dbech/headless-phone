@@ -35,11 +35,250 @@ export interface RootfsCapabilities {
   hasTpu: boolean;
   hasMfc: boolean;
   hasCamera: boolean;
+  hasWave6VpuWorker: boolean;
   hasDockerCompose: boolean;
   hasDocker: boolean;
+  deviceCodename: string | null;
   cliLayout: FrigateCliLayout;
+  supportsFrigateContainerOnly: boolean;
   supportsFrigateExternalOnly: boolean;
   supportsFrigateInternalCamera: boolean;
+  supportsRangoFrigateInternalCamera: boolean;
+}
+
+const EXT4_SUPER_MAGIC = 0xef53;
+const EXT4_EXTENTS_FL = 0x80000;
+const EXT4_EXT_MAGIC = 0xf30a;
+const S_IFMT = 0xf000;
+const S_IFDIR = 0x4000;
+const S_IFREG = 0x8000;
+
+interface Ext4SmallFileLookup {
+  exists: boolean;
+  bytes: Uint8Array | null;
+}
+
+function lookupExt4RegularFile(store: SparseBlockStore, absPath: string, readMaxBytes: number): Ext4SmallFileLookup {
+  const parts = absPath.split("/").filter(Boolean);
+  if (parts.length === 0 || store.logicalByteSize < 2048) return { exists: false, bytes: null };
+
+  const sb = new Uint8Array(1024);
+  try {
+    store.readBytes(1024n, sb);
+  } catch {
+    return { exists: false, bytes: null };
+  }
+  const sbv = new DataView(sb.buffer, sb.byteOffset, sb.byteLength);
+  if (sbv.getUint16(0x38, true) !== EXT4_SUPER_MAGIC) return { exists: false, bytes: null };
+  const logBlockSize = sbv.getUint32(0x18, true);
+  if (logBlockSize > 6) return { exists: false, bytes: null };
+  const blockSize = 1024 << logBlockSize;
+  const inodesPerGroup = sbv.getUint32(0x28, true);
+  if (inodesPerGroup === 0) return { exists: false, bytes: null };
+  const revLevel = sbv.getUint32(0x4c, true);
+  const inodeSize = revLevel >= 1 ? sbv.getUint16(0x58, true) : 128;
+  if (inodeSize < 128 || inodeSize > blockSize) return { exists: false, bytes: null };
+  const featureIncompat = sbv.getUint32(0x60, true);
+  const rawDescSize = (featureIncompat & 0x80) !== 0 ? sbv.getUint16(0xfe, true) : 32;
+  const descSize = rawDescSize >= 32 ? rawDescSize : 32;
+  const gdtOffset = BigInt(blockSize === 1024 ? 2048 : blockSize);
+  const maxByte = BigInt(store.logicalByteSize);
+
+  const readAt = (off: bigint, len: number): Uint8Array | null => {
+    if (off < 0n || off + BigInt(len) > maxByte) return null;
+    const buf = new Uint8Array(len);
+    try {
+      store.readBytes(off, buf);
+      return buf;
+    } catch {
+      return null;
+    }
+  };
+
+  const readInode = (ino: number): { mode: number; size: bigint; flags: number; iBlock: Uint8Array } | null => {
+    if (ino < 1) return null;
+    const group = Math.floor((ino - 1) / inodesPerGroup);
+    const idx = (ino - 1) % inodesPerGroup;
+    const gd = readAt(gdtOffset + BigInt(group) * BigInt(descSize), descSize);
+    if (!gd) return null;
+    const gdv = new DataView(gd.buffer, gd.byteOffset, gd.byteLength);
+    const itLo = BigInt(gdv.getUint32(0x08, true));
+    const itHi = descSize >= 64 ? BigInt(gdv.getUint32(0x28, true)) : 0n;
+    const inodeTableBlk = itLo | (itHi << 32n);
+    const raw = readAt(inodeTableBlk * BigInt(blockSize) + BigInt(idx) * BigInt(inodeSize), inodeSize);
+    if (!raw) return null;
+    const iv = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+    const mode = iv.getUint16(0x00, true);
+    const sizeLo = iv.getUint32(0x04, true);
+    const sizeHi = raw.byteLength >= 0x70 && (mode & S_IFMT) === S_IFREG ? iv.getUint32(0x6c, true) : 0;
+    return {
+      mode,
+      size: BigInt(sizeLo) | (BigInt(sizeHi) << 32n),
+      flags: iv.getUint32(0x20, true),
+      iBlock: raw.subarray(0x28, 0x64),
+    };
+  };
+
+  const collectExtentBlocks = (node: Uint8Array, out: bigint[], depthGuard: number): void => {
+    if (depthGuard > 6 || node.byteLength < 12 || out.length >= 256) return;
+    const dv = new DataView(node.buffer, node.byteOffset, node.byteLength);
+    if (dv.getUint16(0, true) !== EXT4_EXT_MAGIC) return;
+    const entries = dv.getUint16(2, true);
+    const depth = dv.getUint16(6, true);
+    for (let i = 0; i < entries && out.length < 256; i++) {
+      const off = 12 + i * 12;
+      if (off + 12 > node.byteLength) break;
+      if (depth === 0) {
+        const rawLen = dv.getUint16(off + 4, true);
+        const len = rawLen > 32768 ? rawLen - 32768 : rawLen;
+        const startHi = BigInt(dv.getUint16(off + 6, true));
+        const startLo = BigInt(dv.getUint32(off + 8, true));
+        const startBlk = startLo | (startHi << 32n);
+        for (let b = 0; b < len && out.length < 256; b++) {
+          out.push(startBlk + BigInt(b));
+        }
+      } else {
+        const leafLo = BigInt(dv.getUint32(off + 4, true));
+        const leafHi = BigInt(dv.getUint16(off + 8, true));
+        const child = readAt((leafLo | (leafHi << 32n)) * BigInt(blockSize), blockSize);
+        if (child) collectExtentBlocks(child, out, depthGuard + 1);
+      }
+    }
+  };
+
+  const collectBlocks = (inode: { flags: number; iBlock: Uint8Array }): bigint[] => {
+    const out: bigint[] = [];
+    if ((inode.flags & EXT4_EXTENTS_FL) !== 0) {
+      collectExtentBlocks(inode.iBlock, out, 0);
+    } else {
+      const dv = new DataView(inode.iBlock.buffer, inode.iBlock.byteOffset, inode.iBlock.byteLength);
+      for (let i = 0; i < 12; i++) {
+        const blk = dv.getUint32(i * 4, true);
+        if (blk !== 0) out.push(BigInt(blk));
+      }
+    }
+    return out;
+  };
+
+  let curIno = 2; // EXT2_ROOT_INO
+  for (let pIdx = 0; pIdx < parts.length; pIdx++) {
+    const dirInode = readInode(curIno);
+    if (!dirInode || (dirInode.mode & S_IFMT) !== S_IFDIR) return { exists: false, bytes: null };
+    const targetName = parts[pIdx]!;
+    let nextIno = 0;
+    for (const blk of collectBlocks(dirInode)) {
+      const data = readAt(blk * BigInt(blockSize), blockSize);
+      if (!data) continue;
+      const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
+      let pos = 0;
+      while (pos + 8 <= blockSize) {
+        const childIno = dv.getUint32(pos, true);
+        const recLen = dv.getUint16(pos + 4, true);
+        const nameLen = data[pos + 6]!;
+        if (recLen < 8 || pos + recLen > blockSize) break;
+        if (childIno !== 0 && nameLen > 0 && pos + 8 + nameLen <= blockSize) {
+          const name = decoder.decode(data.subarray(pos + 8, pos + 8 + nameLen));
+          if (name === targetName) {
+            nextIno = childIno;
+            break;
+          }
+        }
+        pos += recLen;
+      }
+      if (nextIno !== 0) break;
+    }
+    if (nextIno === 0) return { exists: false, bytes: null };
+    curIno = nextIno;
+  }
+
+  const leaf = readInode(curIno);
+  if (leaf === null || (leaf.mode & S_IFMT) !== S_IFREG) {
+    return { exists: false, bytes: null };
+  }
+  if (readMaxBytes <= 0) {
+    return { exists: true, bytes: null };
+  }
+  if (leaf.size > BigInt(readMaxBytes)) {
+    return { exists: true, bytes: null };
+  }
+  const fsize = Number(leaf.size);
+  if (fsize === 0) {
+    return { exists: true, bytes: new Uint8Array(0) };
+  }
+  const out = new Uint8Array(fsize);
+  let written = 0;
+  for (const blk of collectBlocks(leaf)) {
+    if (written >= fsize) break;
+    const take = Math.min(blockSize, fsize - written);
+    const data = readAt(blk * BigInt(blockSize), take);
+    if (!data) return { exists: true, bytes: null };
+    out.set(data, written);
+    written += take;
+  }
+  return { exists: true, bytes: written === fsize ? out : null };
+}
+
+/**
+ * Validate ext4 superblock magic and filesystem geometry against store.logicalByteSize
+ * (rejecting truncated images whose declared filesystem exceeds the staged backing image).
+ */
+export function validateExt4SuperblockGeometry(store: SparseBlockStore): void {
+  if (!Number.isSafeInteger(store.logicalByteSize) || store.logicalByteSize < 2048) {
+    throw new Error(
+      `Rootfs image is not a valid ext4 filesystem (image size ${store.logicalByteSize} bytes is smaller than the ext4 superblock).`
+    );
+  }
+  const sb = new Uint8Array(1024);
+  store.readBytes(1024n, sb);
+  const sbv = new DataView(sb.buffer, sb.byteOffset, sb.byteLength);
+  if (sbv.getUint16(0x38, true) !== EXT4_SUPER_MAGIC) {
+    throw new Error("Rootfs image is not a valid ext4 filesystem (missing ext4 superblock magic 0xEF53).");
+  }
+  const logBlockSize = sbv.getUint32(0x18, true);
+  if (logBlockSize > 6) {
+    throw new Error(`Rootfs image has invalid ext4 log_block_size (${logBlockSize}).`);
+  }
+  const blockSize = 1024 << logBlockSize;
+  const blocksPerGroup = sbv.getUint32(0x20, true);
+  const inodesPerGroup = sbv.getUint32(0x28, true);
+  if (blocksPerGroup === 0 || inodesPerGroup === 0) {
+    throw new Error("Rootfs image has corrupt ext4 superblock group counts.");
+  }
+  const revLevel = sbv.getUint32(0x4c, true);
+  const inodeSize = revLevel >= 1 ? sbv.getUint16(0x58, true) : 128;
+  if (inodeSize < 128 || inodeSize > blockSize || (inodeSize & (inodeSize - 1)) !== 0) {
+    throw new Error(`Rootfs image has invalid ext4 inode size (${inodeSize}).`);
+  }
+  const featureIncompat = sbv.getUint32(0x60, true);
+  const blocksLo = BigInt(sbv.getUint32(0x04, true));
+  const blocksHi = (featureIncompat & 0x80) !== 0 ? BigInt(sbv.getUint32(0x150, true)) : 0n;
+  const totalBlocks = blocksLo | (blocksHi << 32n);
+  const fsBytes = totalBlocks * BigInt(blockSize);
+  const logicalBytes = BigInt(store.logicalByteSize);
+  const gdtEnd = BigInt((blockSize === 1024 ? 2048 : blockSize) + 32);
+  if (totalBlocks === 0n || fsBytes > logicalBytes || logicalBytes < gdtEnd) {
+    throw new Error(
+      `Rootfs image ext4 filesystem geometry (${fsBytes.toString()} bytes, ${totalBlocks.toString()} x ${blockSize} B blocks) ` +
+        `is truncated or inconsistent with image size (${logicalBytes.toString()} bytes).`
+    );
+  }
+}
+
+/**
+ * Minimal read-only ext4 path probe over SparseBlockStore (handles 32/64-bit group descriptors,
+ * extent trees, and direct blocks without mutating the image or following symlinks).
+ */
+export function probeExt4RegularFile(store: SparseBlockStore, absPath: string): boolean {
+  return lookupExt4RegularFile(store, absPath, 0).exists;
+}
+
+/**
+ * Minimal read-only ext4 small regular file reader over SparseBlockStore (e.g. /etc/headless-phone/device).
+ */
+export function readExt4SmallTextFile(store: SparseBlockStore, absPath: string, maxBytes = 256): string | null {
+  const res = lookupExt4RegularFile(store, absPath, maxBytes);
+  if (!res.exists || res.bytes === null) return null;
+  return decoder.decode(res.bytes);
 }
 
 const encoder = new TextEncoder();
@@ -155,6 +394,7 @@ export class Ext4SeedWasm {
   }
 
   probeCapabilities(store: SparseBlockStore): RootfsCapabilities {
+    validateExt4SuperblockGeometry(store);
     this.activeStore = store;
     this.lastIoError = null;
     try {
@@ -179,7 +419,11 @@ export class Ext4SeedWasm {
       const cliLayout: FrigateCliLayout =
         hasAnyNew && hasAnyLegacy ? "mixed" : hasAnyNew ? "descriptive" : hasAnyLegacy ? "legacy" : "none";
 
+      const hasWave6VpuWorker = probeExt4RegularFile(store, "/usr/local/lib/headless-vpu/headless-vpu-worker");
+      const rawDeviceMarker = readExt4SmallTextFile(store, "/etc/headless-phone/device");
+      const deviceCodename = rawDeviceMarker ? rawDeviceMarker.trim().toLowerCase() || null : null;
       const hasDockerStack = hasDocker && hasDockerCompose;
+      const supportsFrigateContainerOnly = hasDockerStack;
       const supportsFrigateExternalOnly =
         hasDockerStack &&
         ((cliLayout === "descriptive" && hasTpuNew && hasMfcNew) ||
@@ -188,16 +432,22 @@ export class Ext4SeedWasm {
         hasDockerStack &&
         ((cliLayout === "descriptive" && hasTpuNew && hasMfcNew && hasCameraNew) ||
           (cliLayout === "legacy" && hasTpuLegacy && hasMfcLegacy && hasCameraLegacy));
+      const supportsRangoFrigateInternalCamera =
+        supportsFrigateInternalCamera && cliLayout === "descriptive" && hasWave6VpuWorker;
 
       return {
         hasTpu,
         hasMfc,
         hasCamera,
+        hasWave6VpuWorker,
         hasDockerCompose,
         hasDocker,
+        deviceCodename,
         cliLayout,
+        supportsFrigateContainerOnly,
         supportsFrigateExternalOnly,
         supportsFrigateInternalCamera,
+        supportsRangoFrigateInternalCamera,
       };
     } finally {
       this.activeStore = null;

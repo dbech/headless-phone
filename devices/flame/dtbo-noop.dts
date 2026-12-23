@@ -1,0 +1,27 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/*
+ * Minimal no-op DTBO overlay (entry 0: Flame MP/PVT board-id 0x61e05) for
+ * Google Pixel 4 (flame / SM8150) mainline Linux.
+ *
+ * Stock Pixel 4 Header v2 ABL selects a matching overlay in dtbo_<slot> by
+ * qcom,msm-id and qcom,board-id, then applies it via libufdt. AOSP libufdt
+ * copies the overlay's root compatible string onto the merged DTB, so
+ * "google,flame" and "qcom,sm8150" must appear first for mainline Linux.
+ *
+ * Omitting Google's downstream panel / splash nodes keeps the OLED display
+ * powered off from early boot for minimal headless idle power.
+ */
+
+/dts-v1/;
+/plugin/;
+
+/ {
+	model = "Google Pixel 4 (headless-phone mainline)";
+	compatible = "google,flame", "qcom,sm8150", "google,floral-sm8150";
+	qcom,msm-id = <0x153 0x20000>;
+	qcom,board-id = <0x61e05 0x00>;
+};
+
+&tlmm {
+	headless-phone-dtbo = "ok";
+};

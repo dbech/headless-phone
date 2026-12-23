@@ -126,9 +126,10 @@ describe("WASM zstd-stream.wasm & ext4-seed.wasm real-world integration", () => 
       const rawBytes = fs.readFileSync(imgPath);
       const store = ingestRawExt4Chunks(rawBytes.byteLength, new MemoryBackingStore(), [rawBytes]);
 
-      // 1. Capability probe on v0.1.0-like image (no TPU/MFC/camera helpers)
+      // 1. Capability probe on v0.1.0-like image (no TPU/MFC/camera/Docker helpers)
       const capsBefore = ext4.probeCapabilities(store);
       expect(capsBefore.hasTpu).toBe(false);
+      expect(capsBefore.supportsFrigateContainerOnly).toBe(false);
       expect(capsBefore.supportsFrigateExternalOnly).toBe(false);
       expect(capsBefore.supportsFrigateInternalCamera).toBe(false);
 
@@ -221,12 +222,36 @@ describe("WASM zstd-stream.wasm & ext4-seed.wasm real-world integration", () => 
       expect(() => ext4.injectNoCloudSeed(dirtyStore, seed2)).toThrow();
       dirtyStore.close();
 
-      // 5. Capability probe on full Frigate-capable rootfs (current descriptive CLI names)
+      // 5. Capability probe on container-only Docker rootfs (sufficient for Pixel 4 external-RTSP Frigate without TPU/MFC)
+      fs.writeFileSync(path.join(treeDir, "usr", "bin", "docker"), "bin");
+      fs.writeFileSync(path.join(treeDir, "usr", "libexec", "docker", "cli-plugins", "docker-compose"), "bin");
+      const dockerOnlyImg = path.join(tmpDir, "rootfs-docker-only.ext4");
+      fs.writeFileSync(dockerOnlyImg, "");
+      fs.truncateSync(dockerOnlyImg, 16 * 1024 * 1024);
+      const mkfsDockerOnly = runLinuxTool("mkfs.ext4", [
+        "-q",
+        "-F",
+        "-b",
+        "4096",
+        "-d",
+        toToolPath(treeDir),
+        toToolPath(dockerOnlyImg),
+      ]);
+      expect(mkfsDockerOnly.status).toBe(0);
+      const dockerOnlyBytes = fs.readFileSync(dockerOnlyImg);
+      const dockerOnlyStore = ingestRawExt4Chunks(dockerOnlyBytes.byteLength, new MemoryBackingStore(), [dockerOnlyBytes]);
+      const capsDockerOnly = ext4.probeCapabilities(dockerOnlyStore);
+      expect(capsDockerOnly.hasDocker).toBe(true);
+      expect(capsDockerOnly.hasDockerCompose).toBe(true);
+      expect(capsDockerOnly.supportsFrigateContainerOnly).toBe(true);
+      expect(capsDockerOnly.supportsFrigateExternalOnly).toBe(false);
+      expect(capsDockerOnly.supportsFrigateInternalCamera).toBe(false);
+      dockerOnlyStore.close();
+
+      // 5a. Capability probe on full Frigate-capable rootfs (current descriptive CLI names)
       fs.writeFileSync(path.join(treeDir, "usr", "local", "bin", "tpu-ctl"), "#!/usr/bin/env python3\n");
       fs.writeFileSync(path.join(treeDir, "usr", "local", "bin", "mfc-encode"), "#!/usr/bin/env python3\n");
       fs.writeFileSync(path.join(treeDir, "usr", "local", "bin", "camera-ctl"), "#!/usr/bin/env python3\n");
-      fs.writeFileSync(path.join(treeDir, "usr", "bin", "docker"), "bin");
-      fs.writeFileSync(path.join(treeDir, "usr", "libexec", "docker", "cli-plugins", "docker-compose"), "bin");
 
       const fullImg = path.join(tmpDir, "rootfs-full.ext4");
       fs.writeFileSync(fullImg, "");
@@ -250,8 +275,34 @@ describe("WASM zstd-stream.wasm & ext4-seed.wasm real-world integration", () => 
       expect(capsAfter.hasDocker).toBe(true);
       expect(capsAfter.hasDockerCompose).toBe(true);
       expect(capsAfter.cliLayout).toBe("descriptive");
+      expect(capsAfter.supportsFrigateContainerOnly).toBe(true);
       expect(capsAfter.supportsFrigateExternalOnly).toBe(true);
       expect(capsAfter.supportsFrigateInternalCamera).toBe(true);
+      expect(capsAfter.hasWave6VpuWorker).toBe(false);
+      expect(capsAfter.supportsRangoFrigateInternalCamera).toBe(false);
+
+      // 5a. Adding /usr/local/lib/headless-vpu/headless-vpu-worker unlocks Tensor G5 (rango) internal-camera preflight
+      fs.mkdirSync(path.join(treeDir, "usr", "local", "lib", "headless-vpu"), { recursive: true });
+      fs.writeFileSync(path.join(treeDir, "usr", "local", "lib", "headless-vpu", "headless-vpu-worker"), "elf");
+      const rangoImg = path.join(tmpDir, "rootfs-rango.ext4");
+      fs.writeFileSync(rangoImg, "");
+      fs.truncateSync(rangoImg, 16 * 1024 * 1024);
+      const mkfsRango = runLinuxTool("mkfs.ext4", [
+        "-q",
+        "-F",
+        "-b",
+        "4096",
+        "-d",
+        toToolPath(treeDir),
+        toToolPath(rangoImg),
+      ]);
+      expect(mkfsRango.status).toBe(0);
+      const rangoBytes = fs.readFileSync(rangoImg);
+      const rangoStore = ingestRawExt4Chunks(rangoBytes.byteLength, new MemoryBackingStore(), [rangoBytes]);
+      const capsRango = ext4.probeCapabilities(rangoStore);
+      expect(capsRango.hasWave6VpuWorker).toBe(true);
+      expect(capsRango.supportsRangoFrigateInternalCamera).toBe(true);
+      rangoStore.close();
 
       // 5b. Capability probe also recognizes legacy v0.2.0 rootfs CLI names and reports cliLayout="legacy"
       const legacyTree = path.join(tmpDir, "legacy-tree");
@@ -286,6 +337,8 @@ describe("WASM zstd-stream.wasm & ext4-seed.wasm real-world integration", () => 
 
       // 5c. Mixed CLI layouts (partial old + new tools) are flagged as "mixed" and rejected
       const mixedTree = path.join(tmpDir, "mixed-tree");
+      fs.mkdirSync(path.join(mixedTree, "etc", "headless-phone"), { recursive: true });
+      fs.writeFileSync(path.join(mixedTree, "etc", "headless-phone", "device"), "rango\n");
       fs.mkdirSync(path.join(mixedTree, "usr", "local", "bin"), { recursive: true });
       fs.mkdirSync(path.join(mixedTree, "usr", "bin"), { recursive: true });
       fs.mkdirSync(path.join(mixedTree, "usr", "libexec", "docker", "cli-plugins"), { recursive: true });
@@ -309,10 +362,17 @@ describe("WASM zstd-stream.wasm & ext4-seed.wasm real-world integration", () => 
       const mixedBytes = fs.readFileSync(mixedImg);
       const mixedStore = ingestRawExt4Chunks(mixedBytes.byteLength, new MemoryBackingStore(), [mixedBytes]);
       const capsMixed = ext4.probeCapabilities(mixedStore);
+      expect(capsMixed.deviceCodename).toBe("rango");
       expect(capsMixed.cliLayout).toBe("mixed");
       expect(capsMixed.supportsFrigateExternalOnly).toBe(false);
       expect(capsMixed.supportsFrigateInternalCamera).toBe(false);
       mixedStore.close();
+
+      // 5d. Truncated ext4 image (64 KiB slice of a 16 MiB filesystem) is rejected before probing/planning
+      const truncatedBytes = mixedBytes.subarray(0, 64 * 1024);
+      const truncatedStore = ingestRawExt4Chunks(truncatedBytes.byteLength, new MemoryBackingStore(), [truncatedBytes]);
+      expect(() => ext4.probeCapabilities(truncatedStore)).toThrow(/truncated or inconsistent/i);
+      truncatedStore.close();
 
       // 6. Full filesystem (ENOSPC) returns structured error without crashing WASM
       const tinyImg = path.join(tmpDir, "tiny.ext4");

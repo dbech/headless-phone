@@ -1,19 +1,23 @@
 ---
 title: Hardware Video (MFC) & JPEG Codecs
-description: Zero-copy DMA-BUF 4K hardware H.264/HEVC/VP8/VP9/AV1 video encoding and decoding on Samsung Exynos MFC plus hardware SMFC JPEG encoding and decoding.
+description: Zero-copy DMA-BUF 4K hardware H.264/HEVC/VP8/VP9/AV1 video encoding and decoding across Exynos MFC (GS101), Chips&Media WAVE6 (Tensor G5), and Qualcomm Venus 5.4 (Pixel 4 SM8150), plus hardware SMFC JPEG.
 ---
 
 import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
 
-Google Tensor GS101 includes Samsung's **Exynos MFC v14** hardware video codec engine (`/dev/video6` decode, `/dev/video7` encode) and **Exynos SMFC** hardware JPEG engine (`/dev/video12`). Because stock FFmpeg `v4l2m2m` fails on Exynos MFC's strict DMA-BUF, plane-ordering, and EOS ioctl requirements, `headless-phone` ships purpose-built zero-copy V4L2 M2M CLIs.
+Google Tensor GS101 includes Samsung's **Exynos MFC v14** hardware video codec engine (`/dev/video6` decode, `/dev/video7` encode) and **Exynos SMFC** hardware JPEG engine (`/dev/video12`). On **Pixel 10 Pro Fold (`rango` / Tensor G5 `lga`)**, all hardware video encoding and decoding runs on **Chips&Media WAVE6770 (`/dev/vpu`)**, driven by the zero-shim pure-Bionic `headless-vpu-worker`. On **Pixel 4 (`flame` / Snapdragon 855 `sm8150`)**, mainline **Qualcomm Venus 5.4** (`/dev/qcom-venus-decoder` and `/dev/qcom-venus-encoder` V4L2 M2M symlinks) handles hardware H.264/HEVC/VP8/VP9 decode and VP8 encode behind the exact same `mfc-encode` and `mfc-decode` CLIs.
 
-## Verified Performance *(Pixel 6 Pro `raven`)*
+## Verified Performance
 
-| Engine | Device Node | Codecs / Formats | Measured Live Speed |
+| Platform / Engine | Device Node | Codecs / Formats | Measured Live Speed |
 |---|---|---|---|
-| **MFC Encode** | `/dev/video7` + `/dev/dma_heap/system` | H.264, HEVC, VP8, VP9 | **251 FPS** 1080p H.264; **84.8 FPS** 4K HEVC at **0.67 W** SoC |
-| **MFC Decode** | `/dev/video6` + `/dev/dma_heap/system` | H.264, HEVC, VP8, VP9, AV1 | **464.7 FPS** 1080p H.264; **156.6 FPS** 4K HEVC |
-| **SMFC JPEG** | `/dev/video12` (`USERPTR`) | Baseline JFIF (`nv12`, `rgb24`, `bgr24`, `yuyv`) | **3.7 ms** 720p enc / **4.6 ms** dec; **28.5 ms** 4K enc |
+| **GS101 MFC Encode** (`raven`) | `/dev/video7` + `/dev/dma_heap/system` | H.264, HEVC, VP8, VP9 | **251 FPS** 1080p H.264; **84.8 FPS** 4K HEVC at **0.67 W** SoC |
+| **GS101 MFC Decode** (`raven`) | `/dev/video6` + `/dev/dma_heap/system` | H.264, HEVC, VP8, VP9, AV1 | **464.7 FPS** 1080p H.264; **156.6 FPS** 4K HEVC |
+| **GS101 SMFC JPEG** (`raven`) | `/dev/video12` (`USERPTR`) | Baseline JFIF (`nv12`, `rgb24`, `bgr24`, `yuyv`) | **3.7 ms** 720p enc / **4.6 ms** dec; **28.5 ms** 4K enc |
+| **Tensor G5 WAVE6 Encode** (`rango`) | `/dev/vpu` (`headless-vpu-worker`) | H.264, HEVC, AV1 | **77.3 FPS** 720p H.264 Frigate pipe; **75.4 FPS** 720p AV1; **41.7 FPS** 1080p HEVC; **144.3 FPS** 480p H.264 |
+| **Tensor G5 WAVE6 Decode** (`rango`) | `/dev/vpu` (`headless-vpu-worker`) | H.264, HEVC, VP9, AV1 | **58.3 FPS** 1080p H.264; **52.8 FPS** 1080p HEVC; **82.0 FPS** 720p AV1; **116.2 FPS** 480p VP9; **144.9 FPS** 480p H.264 (99.90 dB PSNR) |
+| **SM8150 Venus 5.4 Decode** (`flame`) | `/dev/qcom-venus-decoder` (`qcom-venus`) | H.264, HEVC, VP8, VP9 | **~240 FPS** 1080p H.264; **~1000 FPS** 480p HEVC; **~890 FPS** 480p VP9; **~510 FPS** 720p VP8 (also auto-wired into Frigate `h264_v4l2m2m`) |
+| **SM8150 Venus 5.4 Encode** (`flame`) | `/dev/qcom-venus-encoder` (`qcom-venus`) | VP8 *(H.264/HEVC honestly gated)* | **~360 FPS** 480p VP8; **~169 FPS** 720p VP8 |
 
 ---
 
@@ -60,7 +64,7 @@ Allocates zero-copy `V4L2_MEMORY_DMABUF` buffers from `/dev/dma_heap/system` (re
 | `-o`, `--output <STR>` | *(required)* | Output container (`.mp4/.mkv/.ts/.m2ts/.mov/.webm`), raw bitstream (`.h264/.hevc/.ivf/.vp8/.vp9`), or `-` for stdout. |
 | `--raw-nv12` | Off | Read packed NV12 frames directly without `ffmpeg` (requires `--input`, `--width`, `--height`). |
 | `--test-pattern` | Off | Generate synthetic `ffmpeg` `testsrc2` input (defaults: `1920×1080`, `30.0` fps, `5.0` s). |
-| `--codec` | `h264` | `h264`, `hevc`, `vp8`, or `vp9`. |
+| `--codec` | `h264` | `h264`, `hevc`, `vp8`, `vp9` (V4L2 M2M), or `av1` (WAVE6 VPU). |
 | `--h264-profile` | `high` | `baseline` (CAVLC), `main` (CABAC), or `high` (CABAC + 8×8 DCT, 0 B-frames); `--codec h264` only. |
 | `--width`, `--height` | Auto / `1920×1080` | Even integers `>= 32` (must be given together). |
 | `--fps <FLOAT>` | Probed / `30.0` | Frame rate. |
@@ -135,3 +139,27 @@ Top-level option: `--device <PATH>` (default `/dev/video12`). Supported `--pix-f
 | `encode` | `<input>` *(positional)*, `-o/--output <PATH>` *(required)*, `--pix-fmt rgb24`, `--width 0` *(auto for `.ppm`)*, `--height 0`, `-q/--quality 90` (`1..100`) |
 | `decode` | `<input>` *(positional)*, `-o/--output <PATH>` *(required)*, `--pix-fmt rgb24` *(auto `rgb24` if output ends in `.ppm`)* |
 | `benchmark` | `--width 1280`, `--height 720`, `--pix-fmt nv12`, `-q/--quality 90`, `--iters 10`, `--json` |
+
+---
+
+## Pixel 10 Pro Fold (`rango` / Tensor G5 WAVE6 VPU)
+
+Tensor G5 (`lga`) consolidates all hardware video encode and decode onto a **Chips&Media WAVE6770 VPU** (`/dev/vpu`, `vpu.ko` + `samsung_dma_heap`, FW `0x265ad9a`) and has **no** separate BigOcean or Chips&Media JPU JPEG hardware block:
+
+- **Hardware video encode (`mfc-encode`, live-verified):** Auto-detects `/dev/vpu` and invokes the zero-shim pure-Bionic `headless-vpu-worker` (`libgc2_vdi_vpu.so`) for **H.264, HEVC, and AV1** encode — including raw NV12 stdin piping (`--raw-nv12`, **77.3 FPS** 720p Frigate H.264 with SPS+PPS on every IDR, **75.4 FPS** 720p AV1, **41.7 FPS** 1080p HEVC).
+- **Hardware video decode (`mfc-decode`, live-verified):** Auto-detects `/dev/vpu` for **H.264, HEVC, VP9, and AV1** hardware decode (**58.3 FPS** 1080p H.264, **52.8 FPS** 1080p HEVC, **82.0 FPS** 720p AV1, **116.2 FPS** 480p VP9, **144.9 FPS** 480p H.264 roundtrip at 99.90 dB Y PSNR).
+- **Hardware JPEG (`hw-jpeg`):** Accurately detects and reports that Tensor G5 (`lga`) has no dedicated JPU silicon block (`camera-ctl` handles JPEG output directly via standard software/libjpeg encoding).
+
+<Aside type="note" title="Unified CLI across Exynos MFC (GS101), WAVE6 VPU (Tensor G5), and Qualcomm Venus 5.4 (Pixel 4)">
+  `mfc-encode` and `mfc-decode` automatically select Exynos V4L2 M2M (`/dev/video7` / `/dev/video6`) on GS101 (`raven`/`oriole`), the Chips&Media WAVE6770 backend (`/dev/vpu` + `headless-vpu-worker`) on Tensor G5 (`rango`), and mainline Qualcomm Venus 5.4 V4L2 M2M (`/dev/qcom-venus-encoder` / `/dev/qcom-venus-decoder`) on Pixel 4 (`flame`).
+</Aside>
+
+---
+
+## Qualcomm Venus 5.4 VPU (`Pixel 4` `flame` / SM8150)
+
+Pixel 4 (`flame`) runs upstream mainline `qcom-venus` (`VIDEO.IR.1.2-00053-PROD-1`, staged read-only from `super/vendor` by `mount-vendor`) with stable udev symlinks (`/dev/qcom-venus-decoder` and `/dev/qcom-venus-encoder`, because `/dev/video0` and `/dev/video1` enumeration order can swap across cold boots):
+
+- **Hardware decode (`mfc-decode` & FFmpeg `h264_v4l2m2m`, live-verified):** Supports H.264, HEVC, VP8, and VP9 back-to-back and across runtime PM autosuspend (**~240 FPS** 1080p H.264, **~1000 FPS** 480p HEVC, **~890 FPS** 480p VP9, **~510 FPS** 720p VP8). `examples/frigate/setup.sh` automatically detects `/dev/qcom-venus-decoder` on Pixel 4 and enables hardware `h264_v4l2m2m` decode inside the unprivileged Frigate container.
+- **Hardware encode (`mfc-encode`, live-verified for VP8):** Encodes VP8 at **~360 FPS** (480p) and **~169 FPS** (720p). H.264 and HEVC encode are honestly gated off in both the Venus driver and `mfc-encode` because SM8150 Venus 5.4 H.264/HEVC encoding requires downstream `fastcvpd` + LLCC `vidsc1` subcache allocation (requesting `--codec h264` or `--codec hevc` fails cleanly with a clear explanation rather than hanging).
+- **Hardware JPEG (`hw-jpeg`):** SM8150 has no dedicated mainline JPU block (`hw-jpeg` reports unsupported cleanly).

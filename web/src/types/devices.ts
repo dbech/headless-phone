@@ -10,6 +10,7 @@ export interface CameraPresetOption {
 export interface DevicePartitionLimits {
   boot: number;
   vendor_boot: number;
+  vendor_kernel_boot: number;
   dtbo: number;
   init_boot: number;
 }
@@ -25,6 +26,7 @@ export interface DeviceProfile {
   bootHeaderVersion: number;
   hasInitBoot: boolean;
   hasVendorBoot: boolean;
+  hasVendorKernelBoot: boolean;
   hasDtbo: boolean;
   avbHashFooter: boolean;
   requiredDtbSymbols?: string[];
@@ -41,6 +43,7 @@ export interface DeviceProfile {
   preferInactiveSlot?: boolean;
   supportsChargeLimit: boolean;
   supportsFrigate: boolean;
+  supportsKismet: boolean;
   usbVendorId: string;
   usbProductId: string;
   fastbootInterfaceLabel: string;
@@ -98,4 +101,29 @@ export function matchesDeviceProduct(
 
 export function findDeviceByFastbootProduct(product: string): DeviceProfile | undefined {
   return DEVICE_CATALOG.devices.find((d) => matchesDeviceProduct(product, d));
+}
+
+/** Whether the SoC is a Pixel Tensor platform with Edge TPU + ISP camera bridge support. */
+export function isTensorFrigateSoc(soc: string): boolean {
+  const s = soc.toLowerCase();
+  return s === "gs101" || s === "lga";
+}
+
+/**
+ * Whether the device profile supports the Frigate NVR preset (Pixel Tensor Edge TPU + ISP
+ * or verified external-RTSP container targets such as Pixel 4 / sm8150 with Qualcomm Venus 5.4).
+ */
+export function supportsFrigatePreset(
+  device: Pick<DeviceProfile, "soc"> & { supportsFrigate?: boolean }
+): boolean {
+  if (device.supportsFrigate === true) return true;
+  if (device.supportsFrigate === false) return false;
+  return isTensorFrigateSoc(device.soc);
+}
+
+/** Whether the device has curated internal camera presets supported by the Pixel Frigate ISP pipeline. */
+export function supportsFrigateInternalCamera(
+  device: Pick<DeviceProfile, "soc" | "cameras"> & { supportsFrigate?: boolean }
+): boolean {
+  return isTensorFrigateSoc(device.soc) && supportsFrigatePreset(device) && device.cameras.length > 0;
 }

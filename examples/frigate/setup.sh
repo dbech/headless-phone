@@ -1,21 +1,27 @@
 #!/usr/bin/env bash
 # Deploy Frigate NVR on headless-phone:
 #   - Pixel 6 / 6 Pro (GS101): Google Tensor Edge TPU (/dev/abrolhos) via Frigate's
-#     built-in ZMQ detector + 1-2 internal cameras via camera-ctl + Exynos MFC H.264
-#   - Non-GS101 devices (e.g. Sony Xperia 1 IV / pdx223): external LAN RTSP cameras
-#     with Frigate's built-in multi-core CPU or ONNX object detector (auto-detected)
+#     built-in ZMQ detector + 1-2 internal cameras via camera-ctl + Exynos MFC H.264 (/dev/video7)
+#   - Pixel 10 Pro Fold (rango / Tensor G5): Google Tensor G5 Edge TPU (Buenos,
+#     /dev/edgetpu-soc or /dev/buenos) via Frigate's ZMQ detector + 1-2 internal
+#     cameras via camera-ctl + Chips&Media WAVE6 VPU H.264 (/dev/vpu)
+#   - Mainline Qualcomm devices (e.g. Pixel 4 / flame SM8150, Sony Xperia 1 IV / pdx223):
+#     external LAN RTSP cameras with Frigate's built-in multi-core CPU or ONNX detector
+#     (plus automatic Qualcomm Venus 5.4 V4L2 M2M hardware decode on flame)
 #
 # Usage:
 #   sudo bash examples/frigate/setup.sh --cameras LIST [options]
 #   sudo bash examples/frigate/setup.sh --no-camera [--rtsp-camera NAME=URL ...] [options]
 #   sudo bash examples/frigate/setup.sh --teardown
 #
-# Camera selection (required on Pixel GS101 unless --teardown; non-GS101 defaults to --no-camera):
+# Camera selection (required on Pixel GS101 / Tensor G5 unless --teardown; other devices default to --no-camera):
 #   --cameras LIST    1 or 2 comma-separated Pixel internal cameras (aliases, raw specs, or name=spec):
-#                       Aliases (Pixel 6 Pro):
+#                       Aliases (Pixel GS101 & Pixel 10 Pro Fold):
 #                         ultrawide (0.3), telephoto/tele (0.4), wide (0.2),
 #                         rear (0), front (1)
-#                       Valid 2-camera pairs (GS101 ISP supports 2 concurrent sensors):
+#                       Additional Pixel 10 Pro Fold (rango) foldable front aliases:
+#                         front_outer/outer_front (1.5), front_inner/inner_front (1.6)
+#                       Valid 2-camera pairs (ISP supports 2 concurrent sensors):
 #                         ultrawide,telephoto  | wide,ultrawide | wide,telephoto | rear,front
 #                       Custom names:
 #                         --cameras yard=ultrawide,gate=telephoto
@@ -24,7 +30,7 @@
 #   --rtsp-camera S   External RTSP camera as NAME=rtsp://... (repeatable; rendered into config.yml)
 #
 # Detector options:
-#   --detector MODE   Detector backend: auto (default: tpu if /dev/abrolhos present, else cpu),
+#   --detector MODE   Detector backend: auto (default: tpu if Tensor Edge TPU present, else cpu),
 #                     tpu, cpu, or onnx
 #   --cpu-threads N   CPU detector thread count 1..32 (default: 4; used with --detector cpu)
 #   --onnx-model-path P Container path to ONNX model (e.g. /config/model_cache/yolov9-t-320.onnx);
@@ -34,6 +40,8 @@
 #   --onnx-width W    ONNX model input width 32..4096 (default: 320; used with --detector onnx)
 #   --onnx-height H   ONNX model input height 32..4096 (default: 320; used with --detector onnx)
 #   --power-state N   Tensor Edge TPU DVFS power state 0..7 (default: 6; TPU mode only)
+#   --hwaccel MODE    FFmpeg hardware decode: auto (default: v4l2m2m-h264 when Qualcomm Venus
+#                     decoder is present, else none), none, v4l2m2m-h264, or v4l2m2m-hevc
 #
 # Pixel internal camera options:
 #   --width W         Camera capture width (default: 1600)
@@ -41,8 +49,8 @@
 #   --detect-width W  Frigate detect width (default: auto 960x720 at 1600x1200; <= --width;
 #                     requires --force-config if config.yml already exists)
 #   --detect-height H Frigate detect height (default: auto aspect-preserving; <= --height)
-#   --fps F           Camera capture & MFC encode FPS (default: 10)
-#   --bitrate BPS     MFC H.264 bitrate in bps per stream (default: 3000000)
+#   --fps F           Camera capture & HW H.264 encode FPS (default: 10; Exynos MFC or WAVE6 VPU)
+#   --bitrate BPS     HW H.264 bitrate in bps per stream (default: 3000000; Exynos MFC or WAVE6 VPU)
 #   --night-mode M    Color night-vision AE: off (default), auto, or on
 #   --max-exposure-ms N Max shutter ms in night mode 33..500 (default: 200)
 #   --max-iso N       Max sensor ISO in night mode 400..10000 (default: 4800)
@@ -70,6 +78,10 @@ RTSP_CAMERAS=()
 RTSP_RENDER_ARGS=()
 DETECTOR_MODE="auto"
 DETECTOR=""
+HWACCEL_MODE="auto"
+HWACCEL="none"
+HAS_HWACCEL_FLAG="0"
+V4L2_DECODER_DEV=""
 CPU_THREADS="4"
 ONNX_MODEL_PATH=""
 ONNX_MODEL_TYPE="yolo-generic"
@@ -139,6 +151,7 @@ while [[ $# -gt 0 ]]; do
     --focus-distance)    FOCUS_DISTANCE="${2:?--focus-distance requires a value}"; shift 2 ;;
     --power-state)       POWER_STATE="${2:?--power-state requires a value}"; shift 2 ;;
     --detector)          DETECTOR_MODE="${2:?--detector requires a value}"; shift 2 ;;
+    --hwaccel)           HWACCEL_MODE="${2:?--hwaccel requires a value}"; HAS_HWACCEL_FLAG="1"; shift 2 ;;
     --cpu-threads)       CPU_THREADS="${2:?--cpu-threads requires a value}"; shift 2 ;;
     --onnx-model-path)   ONNX_MODEL_PATH="${2:?--onnx-model-path requires a value}"; HAS_ONNX_MODEL_OPT="1"; shift 2 ;;
     --onnx-model-type)   ONNX_MODEL_TYPE="${2:?--onnx-model-type requires a value}"; HAS_ONNX_MODEL_OPT="1"; shift 2 ;;
@@ -160,7 +173,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 if [[ "$(id -u)" -ne 0 ]]; then
-  echo "ERROR: run with sudo (required for systemd and Docker setup)" >&2
+  echo "ERROR: run with sudo (required for systemd, Docker, and hardware device setup)" >&2
   exit 1
 fi
 
@@ -215,6 +228,39 @@ if removed:
 PY
 }
 
+HWACCEL_COMPOSE="${STATE_DIR}/docker-compose.hwaccel.yml"
+LEGACY_HWACCEL_OVERRIDE="${STATE_DIR}/docker-compose.override.yml"
+
+is_unmodified_legacy_hwaccel_override() {
+  local path="${1}"
+  local active_dev="${V4L2_DECODER_DEV:-}"
+  [[ -f "${path}" && ! -L "${path}" ]] || return 1
+  python3 - "${path}" "${active_dev}" <<'PY'
+import pathlib, re, sys
+text = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace")
+allowed_devs = {"/dev/qcom-venus-decoder"}
+if sys.argv[2]:
+    allowed_devs.add(sys.argv[2])
+dev_alt = "|".join(re.escape(d) for d in sorted(allowed_devs))
+pattern = re.compile(
+    r"\A# Auto-generated by examples/frigate/setup\.sh for hardware V4L2 M2M video decode \((?:v4l2m2m-h264|v4l2m2m-hevc)\)\.\r?\n"
+    r"services:\r?\n"
+    r"  frigate:\r?\n"
+    r"    devices:\r?\n"
+    rf"      - (?:{dev_alt}):/dev/video10\r?\n\Z"
+)
+sys.exit(0 if pattern.fullmatch(text) else 1)
+PY
+}
+
+cleanup_legacy_hwaccel_override() {
+  if is_unmodified_legacy_hwaccel_override "${LEGACY_HWACCEL_OVERRIDE}"; then
+    rm -f "${LEGACY_HWACCEL_OVERRIDE}"
+  elif [[ -f "${LEGACY_HWACCEL_OVERRIDE}" ]] && head -n 1 "${LEGACY_HWACCEL_OVERRIDE}" 2>/dev/null | grep -q '^# Auto-generated by examples/frigate/setup.sh'; then
+    echo "NOTE: Preserving customized ${LEGACY_HWACCEL_OVERRIDE} (not removing edited legacy override)." >&2
+  fi
+}
+
 if [[ "${DO_TEARDOWN}" == "1" ]]; then
   echo "=== Stopping Frigate NVR and host accelerator services ==="
   systemctl disable --now frigate-camera.service 2>/dev/null || true
@@ -222,8 +268,17 @@ if [[ "${DO_TEARDOWN}" == "1" ]]; then
   systemctl disable --now headless-frigate-camera.service 2>/dev/null || true
   systemctl disable --now headless-frigate-tpu.service 2>/dev/null || true
   if [[ -f "${STATE_DIR}/docker-compose.yml" ]]; then
-    docker compose -f "${STATE_DIR}/docker-compose.yml" down 2>/dev/null || true
+    TEARDOWN_COMPOSE_ARGS=(-f "${STATE_DIR}/docker-compose.yml")
+    if [[ -f "${HWACCEL_COMPOSE}" ]]; then
+      TEARDOWN_COMPOSE_ARGS+=(-f "${HWACCEL_COMPOSE}")
+    fi
+    if [[ -f "${LEGACY_HWACCEL_OVERRIDE}" ]]; then
+      TEARDOWN_COMPOSE_ARGS+=(-f "${LEGACY_HWACCEL_OVERRIDE}")
+    fi
+    docker compose "${TEARDOWN_COMPOSE_ARGS[@]}" down 2>/dev/null || true
   fi
+  rm -f "${HWACCEL_COMPOSE}"
+  cleanup_legacy_hwaccel_override
   rm -f /etc/systemd/system/frigate-camera.service /etc/systemd/system/frigate-tpu.service \
         /etc/systemd/system/headless-frigate-camera.service /etc/systemd/system/headless-frigate-tpu.service
   systemctl daemon-reload
@@ -233,18 +288,21 @@ if [[ "${DO_TEARDOWN}" == "1" ]]; then
   exit 0
 fi
 
-# Auto-detect Pixel GS101 hardware capabilities (Tensor Edge TPU and internal camera ISP + MFC).
+# Auto-detect Google Tensor Edge TPU (GS101 /dev/abrolhos or Tensor G5 Buenos
+# /dev/edgetpu-soc, /dev/buenos) and Pixel internal camera ISP + hardware H.264
+# encoder (GS101 Exynos MFC /dev/video7 or Tensor G5 WAVE6 VPU /dev/vpu).
 if [[ "${HEADLESS_FRIGATE_FORCE_GS101_TPU:-}" == "0" || "${HEADLESS_FRIGATE_FORCE_GS101_TPU:-}" == "1" ]]; then
-  HAS_GS101_TPU="${HEADLESS_FRIGATE_FORCE_GS101_TPU}"
-elif [[ -c /dev/abrolhos && -x /usr/local/lib/headless-tpu/headless-tpu-worker ]]; then
-  HAS_GS101_TPU="1"
+  HAS_TENSOR_TPU="${HEADLESS_FRIGATE_FORCE_GS101_TPU}"
+elif [[ ( -c /dev/abrolhos || -c /dev/edgetpu-soc || -c /dev/buenos ) && -x /usr/local/lib/headless-tpu/headless-tpu-worker ]]; then
+  HAS_TENSOR_TPU="1"
 else
-  HAS_GS101_TPU="0"
+  HAS_TENSOR_TPU="0"
 fi
 
 if [[ "${HEADLESS_FRIGATE_FORCE_GS101_CAMERA:-}" == "0" || "${HEADLESS_FRIGATE_FORCE_GS101_CAMERA:-}" == "1" ]]; then
   HAS_GS101_CAMERA="${HEADLESS_FRIGATE_FORCE_GS101_CAMERA}"
-elif [[ -x /usr/local/lib/headless-camera/headless-camera-worker && -c /dev/video7 ]]; then
+elif [[ -x /usr/local/lib/headless-camera/headless-camera-worker ]] && \
+     { [[ -c /dev/video7 ]] || [[ -c /dev/vpu && -x /usr/local/lib/headless-vpu/headless-vpu-worker ]]; }; then
   HAS_GS101_CAMERA="1"
 else
   HAS_GS101_CAMERA="0"
@@ -255,10 +313,30 @@ if [[ "${HAS_CAMERA_FLAG}" == "1" && "${HAS_NO_CAMERA_FLAG}" == "1" ]]; then
   exit 2
 fi
 
+HOST_DEVICE=""
+HOST_SOC=""
+DEVICE_FILE="${HEADLESS_DEVICE_FILE:-/etc/headless-phone/device}"
+DEVICE_CONF="${HEADLESS_DEVICE_CONF:-/etc/headless-phone/device.conf}"
+if [[ -r "${DEVICE_FILE}" ]]; then
+  HOST_DEVICE="$(tr -d '[:space:]' < "${DEVICE_FILE}")"
+fi
+if [[ -r "${DEVICE_CONF}" ]]; then
+  while IFS='=' read -r k v; do
+    v="${v%\"}"
+    v="${v#\"}"
+    v="${v%\'}"
+    v="${v#\'}"
+    case "${k}" in
+      DEVICE_CODENAME|DEVICE) [[ -z "${HOST_DEVICE}" ]] && HOST_DEVICE="${v}" ;;
+      DEVICE_SOC) HOST_SOC="${v}" ;;
+    esac
+  done < "${DEVICE_CONF}"
+fi
+
 ENABLE_CAMERA="1"
 if [[ "${HAS_CAMERA_FLAG}" == "1" ]]; then
   if [[ "${HAS_GS101_CAMERA}" != "1" ]]; then
-    echo "ERROR: internal camera ISP capture (--cameras/--camera) requires Pixel GS101 hardware (/usr/local/lib/headless-camera/headless-camera-worker and /dev/video7)." >&2
+    echo "ERROR: internal camera ISP capture (--cameras/--camera) requires Pixel camera + HW H.264 encoder hardware (/usr/local/lib/headless-camera/headless-camera-worker and either /dev/video7 or /dev/vpu + /usr/local/lib/headless-vpu/headless-vpu-worker)." >&2
     echo "On this device, run with --no-camera and external LAN RTSP cameras (e.g. --no-camera --rtsp-camera front=rtsp://...)." >&2
     exit 2
   fi
@@ -266,7 +344,7 @@ elif [[ "${HAS_NO_CAMERA_FLAG}" == "1" ]]; then
   ENABLE_CAMERA="0"
 elif [[ "${HAS_GS101_CAMERA}" == "0" ]]; then
   ENABLE_CAMERA="0"
-  echo "No Pixel GS101 internal camera ISP detected; automatically enabling --no-camera mode (external RTSP cameras)."
+  echo "No Pixel internal camera ISP + HW H.264 encoder detected; automatically enabling --no-camera mode (external RTSP cameras)."
 elif [[ "${#RTSP_CAMERAS[@]}" -gt 0 ]]; then
   ENABLE_CAMERA="0"
   echo "External --rtsp-camera specified without --cameras; enabling --no-camera mode."
@@ -278,21 +356,20 @@ Inspect the sensors on this phone:
   sudo camera-ctl setup && sudo camera-ctl list-cameras
 
 Examples:
-  # Rear Ultrawide + Rear 4x Telephoto simultaneously (Pixel 6 Pro):
+  # Rear Ultrawide + Rear Telephoto simultaneously (Pixel 6 Pro):
   sudo bash examples/frigate/setup.sh --cameras ultrawide,telephoto
 
   # Rear + Front simultaneously (Pixel 6 / 6 Pro):
   sudo bash examples/frigate/setup.sh --cameras rear,front
 
-  # Single front camera:
+  # Single front camera (Pixel 6 / 6 Pro):
   sudo bash examples/frigate/setup.sh --cameras front
 
-  # External LAN RTSP cameras only (Tensor Edge TPU detector without phone camera):
+  # External LAN RTSP cameras only (TPU on GS101 & Tensor G5 rango; multi-core CPU/ONNX on mainline):
   sudo bash examples/frigate/setup.sh --no-camera
 EOF
   exit 2
 fi
-
 normalize_uint() {
   local raw="$1"
   if [[ ! "${raw}" =~ ^[0-9]+$ ]]; then
@@ -447,7 +524,7 @@ case "${DETECTOR_MODE}" in
     ;;
 esac
 if [[ "${DETECTOR_MODE}" == "auto" ]]; then
-  if [[ "${HAS_GS101_TPU}" == "1" ]]; then
+  if [[ "${HAS_TENSOR_TPU}" == "1" ]]; then
     DETECTOR="tpu"
   else
     DETECTOR="cpu"
@@ -455,15 +532,65 @@ if [[ "${DETECTOR_MODE}" == "auto" ]]; then
   fi
 else
   DETECTOR="${DETECTOR_MODE}"
-  if [[ "${DETECTOR}" == "tpu" && "${HAS_GS101_TPU}" != "1" ]]; then
-    echo "ERROR: --detector tpu requires Google Tensor Edge TPU hardware (/dev/abrolhos and /usr/local/lib/headless-tpu/headless-tpu-worker)." >&2
-    echo "Re-run with --detector cpu (or --detector auto) on non-GS101 devices." >&2
+  if [[ "${DETECTOR}" == "tpu" && "${HAS_TENSOR_TPU}" != "1" ]]; then
+    echo "ERROR: --detector tpu requires Google Tensor Edge TPU hardware (/dev/abrolhos, /dev/edgetpu-soc, or /dev/buenos and /usr/local/lib/headless-tpu/headless-tpu-worker)." >&2
+    echo "Re-run with --detector cpu (or --detector auto) on this device." >&2
     exit 2
   fi
 fi
 if [[ "${HAS_ONNX_MODEL_OPT}" == "1" && "${DETECTOR}" != "onnx" ]]; then
   echo "ERROR: --onnx-model-path/--onnx-model-type/--onnx-width/--onnx-height can only be used with --detector onnx" >&2
   exit 2
+fi
+
+detect_v4l2m2m_decoder() {
+  if [[ -n "${HEADLESS_FRIGATE_V4L2_DECODER:-}" ]]; then
+    if [[ "${HEADLESS_FRIGATE_V4L2_DECODER}" == "none" ]]; then
+      return 1
+    fi
+    printf '%s\n' "${HEADLESS_FRIGATE_V4L2_DECODER}"
+    return 0
+  fi
+  if [[ -c /dev/qcom-venus-decoder ]]; then
+    printf '%s\n' "/dev/qcom-venus-decoder"
+    return 0
+  fi
+  local d name
+  for d in /sys/class/video4linux/video*; do
+    [[ -r "${d}/name" ]] || continue
+    name="$(cat "${d}/name" 2>/dev/null || true)"
+    if [[ "${name}" == "qcom-venus-decoder" ]]; then
+      printf '/dev/%s\n' "$(basename "${d}")"
+      return 0
+    fi
+  done
+  return 1
+}
+
+case "${HWACCEL_MODE}" in
+  auto|none|v4l2m2m-h264|v4l2m2m-hevc) ;;
+  *)
+    echo "ERROR: --hwaccel must be auto, none, v4l2m2m-h264, or v4l2m2m-hevc (got '${HWACCEL_MODE}')" >&2
+    exit 2
+    ;;
+esac
+
+if [[ "${HWACCEL_MODE}" == "none" ]]; then
+  HWACCEL="none"
+elif V4L2_DECODER_DEV="$(detect_v4l2m2m_decoder)"; then
+  if [[ "${HWACCEL_MODE}" == "auto" ]]; then
+    HWACCEL="v4l2m2m-h264"
+    echo "Detected Qualcomm Venus V4L2 M2M decoder (${V4L2_DECODER_DEV}); enabling hardware H.264 decode (--hwaccel v4l2m2m-h264)"
+  else
+    HWACCEL="${HWACCEL_MODE}"
+  fi
+else
+  if [[ "${HWACCEL_MODE}" == "auto" ]]; then
+    HWACCEL="none"
+  else
+    echo "ERROR: --hwaccel ${HWACCEL_MODE} requires a Qualcomm Venus V4L2 M2M decoder (/dev/qcom-venus-decoder or qcom-venus-decoder sysfs node)." >&2
+    exit 2
+  fi
 fi
 case "${NIGHT_MODE}" in
   off|auto|on) ;;
@@ -751,7 +878,7 @@ if [[ "${FORCE_CONFIG}" == "0" && -f "${CONFIG_PATH}" ]]; then
   if [[ "${CONFIG_DETECTOR}" == "tpu" && "${DETECTOR:-}" != "tpu" ]]; then
     echo "ERROR: existing ${CONFIG_PATH} is configured for detector 'tpu' (type: zmq), which conflicts with resolved detector '${DETECTOR:-cpu}'." >&2
     if [[ "${DETECTOR_MODE:-auto}" == "auto" ]]; then
-      echo "Tensor Edge TPU hardware (/dev/abrolhos) is currently unavailable; continuing would stop frigate-tpu.service while config.yml still expects it." >&2
+      echo "Google Tensor Edge TPU hardware (/dev/abrolhos, /dev/edgetpu-soc, /dev/buenos) is currently unavailable; continuing would stop frigate-tpu.service while config.yml still expects it." >&2
       echo "Restore TPU access or re-run with --detector ${DETECTOR:-cpu} --force-config to rewrite ${CONFIG_PATH}." >&2
     else
       echo "Pass --force-config to rewrite ${CONFIG_PATH} for --detector ${DETECTOR:-cpu}, or match the existing detector." >&2
@@ -771,6 +898,11 @@ if [[ "${FORCE_CONFIG}" == "0" && -f "${CONFIG_PATH}" ]]; then
   if [[ "${HAS_ONNX_MODEL_OPT:-0}" == "1" ]]; then
     echo "ERROR: --onnx-* options cannot update existing ${CONFIG_PATH} without --force-config" >&2
     echo "Pass --force-config to regenerate config.yml, or update model: manually." >&2
+    exit 2
+  fi
+  if [[ "${HAS_HWACCEL_FLAG:-0}" == "1" ]]; then
+    echo "ERROR: --hwaccel cannot update existing ${CONFIG_PATH} without --force-config" >&2
+    echo "Pass --force-config to regenerate config.yml, or update ffmpeg.hwaccel_args manually." >&2
     exit 2
   fi
   if [[ "${#RTSP_CAMERAS[@]}" -gt 0 ]]; then
@@ -968,10 +1100,50 @@ chmod 0700 "${STATE_DIR}/config"
 install -d -m 0755 "${STATE_DIR}/media" "${STATE_DIR}/models"
 install -d -m 0700 /run/headless-frigate
 install -m 0644 "${SCRIPT_DIR}/docker-compose.yml" "${STATE_DIR}/docker-compose.yml"
+COMPOSE_ARGS=(-f "${STATE_DIR}/docker-compose.yml")
+RETAINED_CONFIG_USES_V4L2M2M="0"
+if [[ "${FORCE_CONFIG}" != "1" && -f "${CONFIG_PATH}" ]]; then
+  if python3 "${SCRIPT_DIR}/frigate_config.py" has-v4l2m2m-hwaccel "${CONFIG_PATH}" >/dev/null 2>&1; then
+    RETAINED_CONFIG_USES_V4L2M2M="1"
+  fi
+fi
+if [[ "${HWACCEL}" != "none" ]]; then
+  tmp_hwaccel="$(mktemp "${STATE_DIR}/.docker-compose.hwaccel.yml.XXXXXX")"
+  cat > "${tmp_hwaccel}" <<EOF
+# Auto-generated by examples/frigate/setup.sh for hardware V4L2 M2M video decode (${HWACCEL}).
+services:
+  frigate:
+    devices:
+      - ${V4L2_DECODER_DEV}:/dev/video10
+EOF
+  chmod 0644 "${tmp_hwaccel}"
+  mv -f "${tmp_hwaccel}" "${HWACCEL_COMPOSE}"
+  cleanup_legacy_hwaccel_override
+  COMPOSE_ARGS+=(-f "${HWACCEL_COMPOSE}")
+elif [[ "${RETAINED_CONFIG_USES_V4L2M2M}" == "1" ]]; then
+  if [[ "${HWACCEL_MODE}" == "none" ]]; then
+    echo "ERROR: existing ${CONFIG_PATH} still configures V4L2 M2M hwaccel (h264_v4l2m2m / hevc_v4l2m2m)." >&2
+    echo "Re-run with --hwaccel none --force-config to regenerate config.yml without hwaccel, or remove hwaccel_args manually." >&2
+    exit 2
+  else
+    echo "ERROR: existing ${CONFIG_PATH} configures V4L2 M2M hwaccel (h264_v4l2m2m / hevc_v4l2m2m), but Qualcomm Venus decoder is currently unavailable." >&2
+    echo "Preserving ${HWACCEL_COMPOSE} untouched; restore the Venus decoder device or re-run with --hwaccel none --force-config." >&2
+    exit 2
+  fi
+else
+  rm -f "${HWACCEL_COMPOSE}"
+  cleanup_legacy_hwaccel_override
+fi
+if [[ -f "${LEGACY_HWACCEL_OVERRIDE}" ]]; then
+  # Explicit -f flags disable Docker Compose's implicit docker-compose.override.yml merge;
+  # include any operator-managed override last so custom mounts/env/ports stay active.
+  COMPOSE_ARGS+=(-f "${LEGACY_HWACCEL_OVERRIDE}")
+fi
 if [[ "${FORCE_CONFIG}" == "1" || ! -f "${CONFIG_PATH}" ]]; then
   RENDER_ARGS=(
     --cameras "${CAMERAS_SPEC}"
     --detector "${DETECTOR}"
+    --hwaccel "${HWACCEL}"
     --cpu-threads "${CPU_THREADS}"
     --width "${WIDTH}"
     --height "${HEIGHT}"
@@ -1071,7 +1243,7 @@ if [[ "${ENABLE_CAMERA}" == "1" ]]; then
   fi
   cat > /etc/systemd/system/frigate-camera.service <<EOF
 [Unit]
-Description=Frigate NVR Pixel Internal Camera + Exynos MFC H.264 Publisher
+Description=Frigate NVR Pixel Internal Camera + Hardware H.264 (Exynos MFC / WAVE6 VPU) Publisher
 After=mount-vendor.service docker.service
 
 [Service]
@@ -1130,16 +1302,16 @@ if [[ "${SKIP_DOCKER_START}" == "1" ]]; then
   echo "  1. Place your ONNX model under ${STATE_DIR}/config/model_cache/ (container path /config/model_cache/<model>.onnx)"
   echo "     or under ${STATE_DIR}/models/ (mount into docker-compose.yml if storing models there)."
   echo "  2. Uncomment and edit the 'model:' block in ${CONFIG_PATH}, then start Frigate:"
-  echo "       docker compose -f ${STATE_DIR}/docker-compose.yml up -d"
+  echo "       docker compose ${COMPOSE_ARGS[*]} up -d"
   echo "  Or re-run setup.sh with --detector onnx --onnx-model-path /config/model_cache/<model>.onnx --force-config"
 else
   echo "=== Starting Frigate NVR container ==="
-  docker compose -f "${STATE_DIR}/docker-compose.yml" up -d
+  docker compose "${COMPOSE_ARGS[@]}" up -d
   NEW_CID="$(docker inspect -f '{{.Id}}' frigate 2>/dev/null || true)"
   if [[ -n "${OLD_CID}" && "${OLD_CID}" == "${NEW_CID}" ]]; then
     # Restart Frigate so it picks up any updated config.yml changes (and reconnects
     # to the restarted TPU bridge when running in TPU mode).
-    docker compose -f "${STATE_DIR}/docker-compose.yml" restart frigate
+    docker compose "${COMPOSE_ARGS[@]}" restart frigate
   fi
 fi
 
@@ -1170,6 +1342,9 @@ if [[ "${DETECTOR}" == "cpu" ]]; then
   echo "Detector: cpu (${CPU_THREADS} threads)"
 else
   echo "Detector: ${DETECTOR}"
+fi
+if [[ "${HWACCEL}" != "none" ]]; then
+  echo "Hardware video decode: ${HWACCEL} (${V4L2_DECODER_DEV} -> /dev/video10)"
 fi
 if [[ "${ENABLE_CAMERA}" == "1" ]]; then
   echo "Configured internal camera(s): ${CAMERA_NAMES[*]}"

@@ -5,9 +5,17 @@
  */
 
 import {
+  supportsFrigateInternalCamera,
+  supportsFrigatePreset,
+  type DeviceProfile,
+} from "../types/devices";
+import {
+  buildKismetSetupArgs,
   DEFAULT_CHARGE_START,
   DEFAULT_CHARGE_STOP,
+  DEFAULT_WIFI_AP_IP_CIDR,
   FACTORY_USER,
+  parseApIpv4Cidr,
   resolveChargeThresholds,
   validateHeadlessConfig,
   type HeadlessConfig,
@@ -21,8 +29,42 @@ function formatShellPathArg(raw: string | null | undefined, fallback: string): s
   return `'${cleaned.replace(/'/g, "'\\''")}'`;
 }
 
+export interface CliExportDeviceOptions {
+  device?: Pick<DeviceProfile, "soc" | "cameras"> & {
+    supportsFrigate?: boolean;
+    supportsKismet?: boolean;
+    supportsChargeLimit?: boolean;
+  };
+}
+
 function yamlScalar(val: string): string {
   return JSON.stringify(val);
+}
+
+/**
+ * Build a self-contained, SHA-256-verified post-boot shell command for the phone that downloads
+ * the pinned headless-phone archive and runs examples/kismet/setup.sh with the selected options.
+ */
+export function buildKismetPostBootCommand(cfg: Pick<HeadlessConfig, "username" | "kismet">): string {
+  const ref = cfg.kismet.pinnedRef.trim();
+  const sha = cfg.kismet.pinnedArchiveSha256.trim().toLowerCase();
+  const args = buildKismetSetupArgs(cfg).join(" ");
+  const operatorUser = cfg.username.trim() || FACTORY_USER;
+  if (!/^[a-z_][a-z0-9_-]{0,31}$/.test(operatorUser) || operatorUser === "root" || operatorUser === "kismet") {
+    throw new Error(`Invalid operator username for Kismet post-boot command: '${operatorUser}'`);
+  }
+  return (
+    `(set -euo pipefail; ` +
+    `TMP_DIR="$(mktemp -d /tmp/headless-kismet-src-XXXXXX)"; ` +
+    `trap 'rm -rf "$TMP_DIR"' EXIT; ` +
+    `curl -fsSL "https://github.com/dbech/headless-phone/archive/${ref}.tar.gz" -o "$TMP_DIR/repo.tar.gz"; ` +
+    `printf '%s  %s\\n' '${sha}' "$TMP_DIR/repo.tar.gz" | sha256sum -c -; ` +
+    `tar -xzf "$TMP_DIR/repo.tar.gz" -C "$TMP_DIR" --strip-components=1; ` +
+    `sudo sh -c 'if id kismet >/dev/null 2>&1 && id -nG kismet 2>/dev/null | grep -qw sudo; then echo "ERROR: refusing to run kismet.service as sudo-privileged account kismet" >&2; exit 1; fi; if ! id kismet >/dev/null 2>&1 && getent group kismet >/dev/null 2>&1; then useradd --system --home-dir /var/lib/headless-kismet --shell /usr/sbin/nologin -g kismet kismet; fi'; ` +
+    `sudo env HEADLESS_OPERATOR_USER=${operatorUser} bash "$TMP_DIR/examples/kismet/setup.sh" ${args}; ` +
+    `sudo sh -c 'if [ -d /var/lib/headless-kismet/.kismet ] && [ ! -L /var/lib/headless-kismet/.kismet ]; then chmod 0700 /var/lib/headless-kismet/.kismet; fi'; ` +
+    `if id ${operatorUser} >/dev/null 2>&1 && getent group kismet >/dev/null 2>&1; then sudo usermod -aG kismet ${operatorUser}; fi)`
+  );
 }
 
 /**
@@ -30,15 +72,12 @@ function yamlScalar(val: string): string {
  * schema does not natively express (in which case users should flash via Chromium WebUSB
  * or inject the exported standalone meta-data / user-data / network-config files directly).
  */
-export function getNodeYamlUnsupportedSettings(cfg: HeadlessConfig): string[] {
+export function getNodeYamlUnsupportedSettings(
+  cfg: HeadlessConfig,
+  options?: CliExportDeviceOptions
+): string[] {
   if (!cfg.customize) return [];
   const gaps: string[] = [];
-  if (cfg.wifiEnabled && cfg.wifiSecurity === "wpa3") {
-    gaps.push("WPA3-Personal SAE-only Wi-Fi auth (tools/mkconfig.py writes standard Netplan password:)");
-  }
-  if (cfg.wifiEnabled && cfg.wifiCountry.trim()) {
-    gaps.push(`Wi-Fi regulatory-domain '${cfg.wifiCountry.trim().toUpperCase()}'`);
-  }
   if (cfg.staticIpTarget === "wifi") {
     gaps.push("Static IPv4 on Wi-Fi wlan0 (tools/mkconfig.py applies static_ip to wired Ethernet only)");
   }
@@ -46,10 +85,33 @@ export function getNodeYamlUnsupportedSettings(cfg: HeadlessConfig): string[] {
     gaps.push("eth*-only static IP scoping (tools/mkconfig.py applies static_ip to both en* and eth*)");
   }
   if (cfg.disablePasswordAuth && (cfg.username.trim() || FACTORY_USER) === FACTORY_USER && !cfg.password && cfg.lockFactoryPassword) {
-    gaps.push("Locking factory 'pixel' password (use exported user-data directly or add passwd -l pixel to runcmd)");
+    gaps.push("Locking factory 'pixel' password (use exported user-data directly for early bootcmd locking)");
   }
   if (cfg.frigate.enabled) {
-    gaps.push("Optional Frigate NVR first-boot bootstrap timer (use exported user-data directly or run examples/frigate/setup.sh after boot)");
+    const dev = options?.device;
+    if (dev && !supportsFrigatePreset(dev)) {
+      gaps.push(
+        `Frigate NVR preset requires a supported Pixel Tensor device (GS101 / Tensor G5) or Pixel 4 (sm8150) and is unavailable on ${dev.soc} devices (omitted from node.yaml)`
+      );
+    } else if (dev && cfg.frigate.cameraMode === "internal" && !supportsFrigateInternalCamera(dev)) {
+      gaps.push(
+        "Frigate internal-camera preset is unavailable on this device (no verified camera presets); use external RTSP only or configure Frigate manually after boot"
+      );
+    } else {
+      gaps.push(
+        "Optional Frigate NVR first-boot bootstrap timer (use exported user-data directly or run examples/frigate/setup.sh after boot)"
+      );
+    }
+  }
+  if (cfg.kismet.enabled) {
+    const dev = options?.device;
+    if (dev && dev.supportsKismet === false) {
+      gaps.push("Kismet RF Observer preset is unavailable on this device (omitted from node.yaml)");
+    } else {
+      gaps.push(
+        "Optional Kismet RF Observer & WIDS first-boot bootstrap timer (inject exported meta-data/user-data/network-config directly into rootfs without --config node.yaml, or run the SHA-256-verified post-boot command below on the phone after boot)"
+      );
+    }
   }
   return gaps;
 }
@@ -60,11 +122,26 @@ export function getNodeYamlUnsupportedSettings(cfg: HeadlessConfig): string[] {
  */
 export function buildFlashPyNodeYaml(
   cfg: HeadlessConfig,
-  options?: { maskSecrets?: boolean; supportsChargeLimit?: boolean }
+  options?: {
+    maskSecrets?: boolean;
+    supportsChargeLimit?: boolean;
+    device?: Pick<DeviceProfile, "soc" | "cameras"> & {
+      supportsFrigate?: boolean;
+      supportsKismet?: boolean;
+      supportsChargeLimit?: boolean;
+    };
+  }
 ): string {
   const mask = Boolean(options?.maskSecrets);
-  const validation = validateHeadlessConfig(cfg);
-  const gaps = getNodeYamlUnsupportedSettings(cfg);
+  const dev = options?.device;
+  const validation = validateHeadlessConfig(cfg, {
+    deviceSoc: dev?.soc,
+    allowedCameraIds: dev?.cameras.map((c) => c.id),
+    frigateSupported: dev ? supportsFrigatePreset(dev) : undefined,
+    frigateInternalCameraSupported: dev ? supportsFrigateInternalCamera(dev) : undefined,
+    kismetSupported: dev?.supportsKismet,
+  });
+  const gaps = getNodeYamlUnsupportedSettings(cfg, { device: dev });
   const lines: string[] = [
     "# Generated by headless-phone Web Installer for tools/flash.py --config node.yaml",
   ];
@@ -96,9 +173,25 @@ export function buildFlashPyNodeYaml(
     lines.push("disable_password_auth: true");
   }
   if (cfg.wifiEnabled && cfg.wifiSsid.trim()) {
+    if (cfg.wifiMode === "ap") {
+      lines.push(`wifi_mode: ${yamlScalar("ap")}`);
+    }
     lines.push(`wifi_ssid: ${yamlScalar(cfg.wifiSsid.trim())}`);
+    if (cfg.wifiMode === "ap" || cfg.wifiSecurity !== "wpa2") {
+      lines.push(`wifi_security: ${yamlScalar(cfg.wifiSecurity)}`);
+    }
     if (cfg.wifiSecurity !== "open" && cfg.wifiPsk) {
       lines.push(`wifi_psk: ${yamlScalar(mask ? "••••••••" : cfg.wifiPsk)}`);
+    }
+    const cc = cfg.wifiCountry.trim().toUpperCase();
+    if (cc) {
+      lines.push(`wifi_country: ${yamlScalar(cc)}`);
+    }
+    if (cfg.wifiMode === "ap") {
+      lines.push(`wifi_ap_band: ${yamlScalar(cfg.wifiApBand)}`);
+      const parsedAp = parseApIpv4Cidr(cfg.wifiApIpCidr);
+      const apCidr = parsedAp.ok ? parsedAp.value.cidr : cfg.wifiApIpCidr.trim() || DEFAULT_WIFI_AP_IP_CIDR;
+      lines.push(`wifi_ap_ip: ${yamlScalar(apCidr)}`);
     }
   }
   if (cfg.staticIpTarget === "wired" && cfg.staticIpCidr.trim()) {
@@ -119,7 +212,8 @@ export function buildFlashPyNodeYaml(
     extraRuncmd.push(`timedatectl set-timezone ${cfg.timezone.trim()} || true`);
   }
   const { start, stop } = resolveChargeThresholds(cfg);
-  if (options?.supportsChargeLimit !== false && (start !== DEFAULT_CHARGE_START || stop !== DEFAULT_CHARGE_STOP)) {
+  const supportsChargeLimit = options?.supportsChargeLimit ?? dev?.supportsChargeLimit ?? true;
+  if (supportsChargeLimit && (start !== DEFAULT_CHARGE_START || stop !== DEFAULT_CHARGE_STOP)) {
     extraRuncmd.push(
       `printf 'CHARGE_START=${start}\\nCHARGE_STOP=${stop}\\n' > /etc/headless-phone/charge-limit.conf && (systemctl restart charge-limit.service 2>/dev/null || systemctl restart headless-charge-limit.service)`
     );
@@ -134,41 +228,167 @@ export function buildFlashPyNodeYaml(
   return lines.join("\n") + "\n";
 }
 
+function shellQuote(arg: string): string {
+  const cleaned = arg.replace(/[\r\n\0]/g, "");
+  if (/^[A-Za-z0-9._/@:+-]+$/.test(cleaned)) return cleaned;
+  return `'${cleaned.replace(/'/g, "'\\''")}'`;
+}
+
+export interface LocalCliImageSelection {
+  bootBundleName?: string | null;
+  looseBootFiles?: Array<{ partition: string; fileName: string }>;
+  userdataFileName?: string | null;
+  userdataFormat?: "simg.zst" | "simg" | "ext4" | null;
+  vbmetaFileName?: string | null;
+}
+
 export function buildFlashPyCliCommands(params: {
   device: string;
   slot: "a" | "b";
   customize: boolean;
-  vbmetaMode: VbmetaMode;
+  vbmetaMode?: VbmetaMode;
+  includeVbmeta?: boolean;
   customVbmetaFileName?: string | null;
+  vbmetaFileName?: string | null;
   includeUserdata: boolean;
   avbHashFooter?: boolean;
+  sourceMode?: "release" | "local";
+  local?: LocalCliImageSelection;
+  kismetPostBootCommand?: string | null;
 }): string {
-  const { device, slot, customize, vbmetaMode, customVbmetaFileName, includeUserdata } = params;
-  const cmds: string[] = [
-    "# 1. Verify release checksums and extract matched boot bundle",
-    "sha256sum -c --ignore-missing SHA256SUMS.txt",
-    `mkdir -p boot-${device} && tar --zstd -xf headless-phone-boot-${device}.tar.zst -C boot-${device}/`,
-  ];
+  const { device, slot, customize, includeUserdata, kismetPostBootCommand } = params;
+  const isLocal = params.sourceMode === "local";
+  const local = params.local;
+  const effectiveVbmetaMode: VbmetaMode =
+    params.vbmetaMode ?? (params.includeVbmeta ? "custom" : "skip");
+  const resolvedVbmeta =
+    (params.customVbmetaFileName ?? params.vbmetaFileName ?? local?.vbmetaFileName ?? "").trim() || null;
 
-  let stepNum = 2;
+  const cmds: string[] = ["set -euo pipefail", ""];
+  let stepNum = 1;
+  let bootDirArg = '"$BOOT_DIR"';
+
+  if (!isLocal) {
+    cmds.push(
+      `# ${stepNum}. Verify release checksums and extract matched boot bundle into a fresh staging directory`,
+      "sha256sum -c --ignore-missing SHA256SUMS.txt",
+      `BOOT_DIR="$(mktemp -d "./boot-${device}-XXXXXX")"`,
+      `tar --zstd -xf headless-phone-boot-${device}.tar.zst -C "$BOOT_DIR"/`
+    );
+    stepNum += 1;
+  } else if (local?.bootBundleName) {
+    cmds.push(
+      `# ${stepNum}. Extract local boot bundle into a fresh staging directory and verify inner SHA256SUMS.txt when present`,
+      `BOOT_DIR="$(mktemp -d "./boot-${device}-XXXXXX")"`,
+      `tar --zstd -xf ${shellQuote(local.bootBundleName)} -C "$BOOT_DIR"/`,
+      "(",
+      '  cd "$BOOT_DIR"',
+      "  if [ -e SHA256SUMS.txt ]; then",
+      "    if [ ! -f SHA256SUMS.txt ] || [ ! -s SHA256SUMS.txt ]; then",
+      '      echo "ERROR: SHA256SUMS.txt is empty or not a regular file" >&2',
+      "      exit 1",
+      "    fi",
+      "    found=0",
+      "    for f in *.img; do",
+      '      [ -e "$f" ] || continue',
+      "      found=1",
+      `      TARGET_FILE="$f" awk '{ h=substr($0, 1, 64); s=substr($0, 65, 2); n=substr($0, 67); f=ENVIRON["TARGET_FILE"]; if (length(h) == 64 && h ~ /^[0-9a-fA-F]+$/ && (s == "  " || s == " *") && (n == f || n == "./" f)) ok=1 } END { exit !ok }' SHA256SUMS.txt || { echo "ERROR: missing SHA-256 digest for $f in SHA256SUMS.txt" >&2; exit 1; }`,
+      "    done",
+      '    if [ "$found" -ne 1 ]; then',
+      '      echo "ERROR: no *.img files found in boot bundle" >&2',
+      "      exit 1",
+      "    fi",
+      "    sha256sum -c SHA256SUMS.txt",
+      "  else",
+      '    echo "WARNING: local boot bundle is missing SHA256SUMS.txt; skipping inner checksum verification" >&2',
+      "  fi",
+      ")"
+    );
+    stepNum += 1;
+  } else if (local?.looseBootFiles && local.looseBootFiles.length > 0) {
+    cmds.push(
+      `# ${stepNum}. Stage local boot partition images into a fresh directory for tools/flash.py`,
+      `BOOT_DIR="$(mktemp -d "./boot-${device}-XXXXXX")"`
+    );
+    for (const f of local.looseBootFiles) {
+      cmds.push(`cp ${shellQuote(f.fileName)} "$BOOT_DIR/${f.partition}.img"`);
+    }
+    stepNum += 1;
+  } else {
+    bootDirArg = `out/${device}`;
+    cmds.push(`# ${stepNum}. Point --boot-dir at your local build directory (e.g. out/${device})`);
+    stepNum += 1;
+  }
+
   let userdataArg = "";
   if (includeUserdata) {
-    cmds.push("", `# ${stepNum}. Decompress rootfs image`);
-    stepNum += 1;
-    cmds.push(`zstd -d userdata-${device}.simg.zst`);
-    if (customize) {
-      cmds.push(
-        "# tools/flash.py requires raw .ext4 (not .simg) when injecting --config node.yaml:",
-        `simg2img userdata-${device}.simg rootfs-${device}.ext4`
-      );
-      userdataArg = ` \\\n  --userdata rootfs-${device}.ext4 \\\n  --config node.yaml`;
+    if (!isLocal) {
+      cmds.push("", `# ${stepNum}. Decompress rootfs image`);
+      stepNum += 1;
+      cmds.push(`zstd -d userdata-${device}.simg.zst`);
+      if (customize) {
+        cmds.push(
+          "# tools/flash.py requires raw .ext4 (not .simg) when injecting --config node.yaml:",
+          `simg2img userdata-${device}.simg rootfs-${device}.ext4`
+        );
+        userdataArg = ` \\\n  --userdata rootfs-${device}.ext4 \\\n  --config node.yaml`;
+      } else {
+        userdataArg = ` \\\n  --userdata userdata-${device}.simg`;
+      }
     } else {
-      userdataArg = ` \\\n  --userdata userdata-${device}.simg`;
+      const udFile = local?.userdataFileName?.trim() || "";
+      const udFmt = local?.userdataFormat ?? null;
+      if (udFile && udFmt === "ext4") {
+        userdataArg = customize
+          ? ` \\\n  --userdata ${shellQuote(udFile)} \\\n  --config node.yaml`
+          : ` \\\n  --userdata ${shellQuote(udFile)}`;
+      } else if (udFile && udFmt === "simg") {
+        if (customize) {
+          cmds.push(
+            "",
+            `# ${stepNum}. Convert local sparse rootfs to raw .ext4 (required for --config node.yaml)`,
+            `simg2img ${shellQuote(udFile)} rootfs-${device}.ext4`
+          );
+          stepNum += 1;
+          userdataArg = ` \\\n  --userdata rootfs-${device}.ext4 \\\n  --config node.yaml`;
+        } else {
+          userdataArg = ` \\\n  --userdata ${shellQuote(udFile)}`;
+        }
+      } else if (udFile && udFmt === "simg.zst") {
+        const decompressed = udFile.replace(/\.zst$/i, "");
+        cmds.push("", `# ${stepNum}. Decompress local rootfs image`, `zstd -d ${shellQuote(udFile)}`);
+        if (customize) {
+          cmds.push(
+            "# tools/flash.py requires raw .ext4 (not .simg) when injecting --config node.yaml:",
+            `simg2img ${shellQuote(decompressed)} rootfs-${device}.ext4`
+          );
+          userdataArg = ` \\\n  --userdata rootfs-${device}.ext4 \\\n  --config node.yaml`;
+        } else {
+          userdataArg = ` \\\n  --userdata ${shellQuote(decompressed)}`;
+        }
+        stepNum += 1;
+      } else if (udFile) {
+        userdataArg = customize
+          ? ` \\\n  --userdata ${shellQuote(udFile)} \\\n  --config node.yaml`
+          : ` \\\n  --userdata ${shellQuote(udFile)}`;
+      } else {
+        cmds.push(
+          "",
+          `# ${stepNum}. Prepare your local rootfs image (.simg.zst -> .simg, or raw .ext4 for --config)`
+        );
+        if (customize) {
+          cmds.push(`# simg2img out/${device}/userdata-${device}.simg rootfs-${device}.ext4`);
+          userdataArg = ` \\\n  --userdata rootfs-${device}.ext4 \\\n  --config node.yaml`;
+        } else {
+          userdataArg = ` \\\n  --userdata out/${device}/userdata-${device}.simg`;
+        }
+        stepNum += 1;
+      }
     }
   }
 
   let vbmetaArg = "";
-  if (vbmetaMode === "auto") {
+  if (effectiveVbmetaMode === "auto") {
     cmds.push(
       "",
       `# ${stepNum}. Generate unsigned AVB-disabled vbmeta.img (flags=3) for first-time flash`,
@@ -176,8 +396,8 @@ export function buildFlashPyCliCommands(params: {
     );
     stepNum += 1;
     vbmetaArg = " \\\n  --vbmeta vbmeta.img";
-  } else if (vbmetaMode === "custom") {
-    const customPath = formatShellPathArg(customVbmetaFileName, "path/to/stock-vbmeta.img");
+  } else if (effectiveVbmetaMode === "custom") {
+    const customPath = formatShellPathArg(resolvedVbmeta, "path/to/stock-vbmeta.img");
     vbmetaArg = ` \\\n  --vbmeta ${customPath}`;
   }
 
@@ -185,12 +405,24 @@ export function buildFlashPyCliCommands(params: {
     "",
     `# ${stepNum}. Preview with --dry-run, then remove --dry-run to flash`,
     `python3 tools/flash.py \\`,
-    `  --boot-dir boot-${device} \\`,
+    `  --boot-dir ${bootDirArg} \\`,
     `  --device ${device} \\`,
     `  --slot ${slot}${vbmetaArg}${userdataArg} \\`,
     "  --reboot \\",
     "  --dry-run"
   );
+
+  if (includeUserdata && customize && kismetPostBootCommand) {
+    stepNum += 1;
+    cmds.push(
+      "",
+      `# ${stepNum}. Kismet first-boot timer is not expressed in node.yaml. Choose ONE of:`,
+      "#    (a) Flash with --config node.yaml above, then run this SHA-256-verified command on the phone after boot:",
+      `#        ${kismetPostBootCommand}`,
+      `#    (b) Or inject the exported meta-data/user-data/network-config seed files into rootfs-${device}.ext4`,
+      "#        (/var/lib/cloud/seed/nocloud/) and OMIT '--config node.yaml' from tools/flash.py so it is not overwritten."
+    );
+  }
 
   return cmds.join("\n");
 }

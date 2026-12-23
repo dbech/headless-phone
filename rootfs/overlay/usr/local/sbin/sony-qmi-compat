@@ -1,0 +1,284 @@
+#!/usr/bin/env python3
+"""Minimal zero-blob Sony Xperia QMI compatibility responder for Qualcomm MPSS.
+
+On Sony Xperia Qualcomm targets (e.g. pdx223 / SM8450), stock modem firmware
+(modem.mbn) queries Sony-specific APPS QMI services during initialization:
+  - 227 (0xE3): Sony TA QMI
+  - 228 (0xE4): Sony MiscTA QMI
+  - 230 (0xE6): Sony Modem Log QMI
+
+Without a QRTR responder for service 228, MPSS stalls until its watchdog resets
+the subsystem at ~40s ("DOG detects stalled initialization") before registering
+standard Qualcomm QMI services (LOC/DMS/WDS/NAS).
+
+This daemon implements clean-room open-source QMI responses with zero
+proprietary blobs and zero block-device access (never opens, reads, or modifies
+the factory TA partition):
+  - Services 227 and 228 reply with TA status -22 (unavailable), allowing MPSS
+    to continue cleanly with its built-in defaults.
+  - Service 230 replies with status 0 (acknowledged).
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import pathlib
+import select
+import signal
+import socket
+import struct
+import sys
+from typing import Any, Callable
+
+AF_QIPCRTR = getattr(socket, "AF_QIPCRTR", 42)
+QRTR_PORT_CTRL = 0xFFFFFFFE
+QRTR_TYPE_NEW_SERVER = 4
+QRTR_TYPE_DEL_SERVER = 5
+
+QMI_FLAG_REQUEST = 0x00
+QMI_FLAG_RESPONSE = 0x02
+
+# (service_id, version, instance, status_int32, label)
+SONY_QMI_SERVICES: tuple[tuple[int, int, int, int, str], ...] = (
+    (227, 1, 0, -22, "sony-ta"),
+    (228, 1, 0, -22, "sony-miscta"),
+    (230, 1, 0, 0, "sony-mlog"),
+)
+
+DEFAULT_DT_COMPATIBLE = pathlib.Path("/sys/firmware/devicetree/base/compatible")
+
+
+def is_sony_device(compatible_path: pathlib.Path = DEFAULT_DT_COMPATIBLE) -> bool:
+    """Return True when the Device Tree root compatible contains a 'sony,' entry."""
+    try:
+        raw = compatible_path.read_bytes()
+    except OSError:
+        return False
+    for entry in raw.split(b"\x00"):
+        text = entry.decode("ascii", errors="ignore").strip().lower()
+        if text.startswith("sony,"):
+            return True
+    return False
+
+
+def build_qmi_status_response(request_data: bytes, status_code: int) -> bytes | None:
+    """Parse a well-formed QMI request and build a status-TLV response, or None if invalid."""
+    if len(request_data) < 7:
+        return None
+    flags, tx_id, msg_id, payload_len = struct.unpack_from("<BHHH", request_data, 0)
+    if flags != QMI_FLAG_REQUEST:
+        return None
+    end = 7 + payload_len
+    if end != len(request_data):
+        return None
+    off = 7
+    while off < end:
+        if off + 3 > end:
+            return None
+        _tlv_type, tlv_len = struct.unpack_from("<BH", request_data, off)
+        off += 3
+        if off + tlv_len > end:
+            return None
+        off += tlv_len
+    tlv = struct.pack("<BHi", 0x01, 4, int(status_code))
+    return struct.pack("<BHHH", QMI_FLAG_RESPONSE, tx_id, msg_id, len(tlv)) + tlv
+
+
+def sd_notify(state: str, notify_socket: str | None = None) -> bool:
+    """Send a systemd sd_notify datagram (supports both filesystem and @abstract paths)."""
+    addr_str = notify_socket if notify_socket is not None else os.environ.get("NOTIFY_SOCKET", "")
+    if not addr_str:
+        return False
+    addr: str | bytes = addr_str
+    if addr_str.startswith("@"):
+        addr = b"\x00" + addr_str[1:].encode("utf-8")
+    sock: socket.socket | None = None
+    try:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        sock.sendto(state.encode("utf-8"), addr)
+        return True
+    except OSError:
+        return False
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+
+class SonyQmiCompatServer:
+    """Event-loop QRTR responder for Sony MPSS startup QMI services."""
+
+    def __init__(
+        self,
+        *,
+        services: tuple[tuple[int, int, int, int, str], ...] = SONY_QMI_SERVICES,
+        socket_factory: Callable[..., Any] | None = None,
+        local_node: int = 1,
+        verbose: bool = False,
+    ) -> None:
+        self.services = services
+        self._socket_factory = socket_factory or socket.socket
+        self._local_node = local_node
+        self.verbose = verbose
+        self._socks: dict[Any, tuple[int, int, int, int, str]] = {}
+        self.request_count = 0
+
+    def open(self) -> None:
+        """Bind AF_QIPCRTR sockets and register all configured services with qrtr-ns."""
+        if self._socks:
+            return
+        try:
+            for svc, ver, inst, status_code, label in self.services:
+                sock = self._socket_factory(AF_QIPCRTR, socket.SOCK_DGRAM)
+                try:
+                    sock.setblocking(False)
+                    inst_ver = ((inst & 0xFFFFFF) << 8) | (ver & 0xFF)
+                    reg_pkt = struct.pack("<IIIII", QRTR_TYPE_NEW_SERVER, svc, inst_ver, 0, 0)
+                    sock.sendto(reg_pkt, (self._local_node, QRTR_PORT_CTRL))
+                except BaseException:
+                    try:
+                        sock.close()
+                    except OSError:
+                        pass
+                    raise
+                self._socks[sock] = (svc, ver, inst, status_code, label)
+                if self.verbose:
+                    print(
+                        f"sony-qmi-compat: registered {label} (svc={svc}, ver={ver}, inst={inst})",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+        except BaseException:
+            self.close()
+            raise
+
+    def close(self) -> None:
+        """Unregister services best-effort and close all QRTR sockets."""
+        for sock, (svc, ver, inst, _status, _label) in list(self._socks.items()):
+            try:
+                inst_ver = ((inst & 0xFFFFFF) << 8) | (ver & 0xFF)
+                local_addr = sock.getsockname()
+                node = int(local_addr[0]) if local_addr else self._local_node
+                port = int(local_addr[1]) if local_addr else 0
+                del_pkt = struct.pack("<IIIII", QRTR_TYPE_DEL_SERVER, svc, inst_ver, node, port)
+                sock.sendto(del_pkt, (self._local_node, QRTR_PORT_CTRL))
+            except OSError:
+                pass
+            try:
+                sock.close()
+            except OSError:
+                pass
+        self._socks.clear()
+
+    def handle_readable(self, sock: Any) -> bool:
+        """Drain one packet from sock; reply if it is a valid QMI request. Returns True if replied."""
+        meta = self._socks.get(sock)
+        if meta is None:
+            return False
+        svc, _ver, _inst, status_code, label = meta
+        try:
+            data, addr = sock.recvfrom(65535)
+        except BlockingIOError:
+            return False
+        except OSError:
+            return False
+        if not isinstance(addr, tuple) or len(addr) < 2:
+            return False
+        # Drain QRTR control messages (BYE/DEL_CLIENT) silently so the kernel socket
+        # receive queue never backs up with -ENOSPC during MPSS restarts.
+        if addr[1] == QRTR_PORT_CTRL:
+            return False
+        rsp = build_qmi_status_response(data, status_code)
+        if rsp is None:
+            return False
+        try:
+            sock.sendto(rsp, addr)
+        except OSError:
+            return False
+        self.request_count += 1
+        if self.verbose:
+            _fl, tx_id, msg_id, _mlen = struct.unpack_from("<BHHH", data, 0)
+            print(
+                f"sony-qmi-compat: {label}(svc={svc}) peer={addr} tx={tx_id} msg=0x{msg_id:04x} -> {status_code}",
+                file=sys.stderr,
+                flush=True,
+            )
+        return True
+
+    def serve_forever(self) -> int:
+        """Run until SIGTERM/SIGINT using a lock-free self-pipe for signal wakeups."""
+        self.open()
+        r_fd, w_fd = os.pipe()
+        os.set_blocking(r_fd, False)
+        os.set_blocking(w_fd, False)
+
+        def _on_signal(_signum: int, _frame: Any) -> None:
+            try:
+                os.write(w_fd, b"\x01")
+            except OSError:
+                pass
+
+        old_term = signal.signal(signal.SIGTERM, _on_signal)
+        old_int = signal.signal(signal.SIGINT, _on_signal)
+        try:
+            sd_notify("READY=1")
+            while True:
+                watch: list[Any] = [r_fd, *self._socks.keys()]
+                try:
+                    ready, _, _ = select.select(watch, [], [], 5.0)
+                except InterruptedError:
+                    continue
+                if r_fd in ready:
+                    break
+                for sock in ready:
+                    if sock in self._socks:
+                        self.handle_readable(sock)
+        finally:
+            sd_notify("STOPPING=1")
+            signal.signal(signal.SIGTERM, old_term)
+            signal.signal(signal.SIGINT, old_int)
+            for fd in (r_fd, w_fd):
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            self.close()
+        return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="sony-qmi-compat",
+        description="Zero-blob Sony Xperia QMI compatibility responder for Qualcomm MPSS",
+    )
+    p.add_argument(
+        "--check-device",
+        action="store_true",
+        help="Exit 0 on Sony Xperia Device Trees, 1 otherwise (for systemd ExecCondition)",
+    )
+    p.add_argument(
+        "--compatible-path",
+        default=str(DEFAULT_DT_COMPATIBLE),
+        help="Path to Device Tree root compatible file",
+    )
+    p.add_argument("--verbose", action="store_true", help="Log QMI requests to stderr")
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    if args.check_device:
+        return 0 if is_sony_device(pathlib.Path(args.compatible_path)) else 1
+    server = SonyQmiCompatServer(verbose=args.verbose)
+    try:
+        return server.serve_forever()
+    except OSError as exc:
+        print(f"sony-qmi-compat: ERROR: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

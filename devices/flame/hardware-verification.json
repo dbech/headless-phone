@@ -1,0 +1,37 @@
+{
+  "schema_version": 1,
+  "device": "flame",
+  "verified_on_real_hardware": true,
+  "verified_date": "2026-12-13",
+  "verified_by": "dbech",
+  "hardware_units": "Google Pixel 4 (flame MP1.0, Qualcomm SM8150, 6 GiB RAM, 128 GiB UFS 2.1)",
+  "kernel_backend": "mainline",
+  "kernel_commit": "5c986616994475d0e5f56f22dfddd2fadcd2c07b",
+  "is_ab_device": true,
+  "boot_header_version": 2,
+  "has_init_boot": false,
+  "has_vendor_boot": false,
+  "has_vendor_kernel_boot": false,
+  "has_dtbo": true,
+  "avb_hash_footer": true,
+  "bootctrl_backend": "gpt-ab",
+  "bootctrl_allow_slot_switch": false,
+  "bootloader_versions": [
+    "c2f2-0.5-8906123"
+  ],
+  "fastboot_product": "flame",
+  "kernel_release": "7.3.8 (upstream mainline stable + SM8150 Pixel 4 flame patches)",
+  "required_checks": {
+    "bootloader_unlocked": true,
+    "stage1_initramfs_boot": true,
+    "debian_cold_boot_ssh": true,
+    "networking_verified": true,
+    "usb_recovery_console": true,
+    "docker_verified": true,
+    "ab_bootctrl_verified": true,
+    "same_slot_ota_verified": true,
+    "webusb_install_verified": true,
+    "cross_slot_ota_verified": false
+  },
+  "notes": "Verified live on Google Pixel 4 (flame MP1.0, stock TP1A.221005.002.B2, ABL c2f2-0.5-8906123) running mainline Linux v7.3.8 + Debian 13 + Docker CE: Header v2 boot.img + 2-entry dtbo.img with AVB hash footers, cold boot with 0 failed systemd units, online resize2fs, early OLED shutoff via panel-reset-hog GPIO_67 with positive PC USB charging (+243..+367 mA), zero-blob runtime firmware staging from read-only modem_<slot> and super/vendor, deterministic wlan0 MAC, Wi-Fi 5 (ath10k_snoc WCN3998), Bluetooth 5.0/BLE (hci0), Adreno 640 headless DRM render (gpu-ctl), Qualcomm Venus 5.4 VPU (mfc-decode H.264/HEVC/VP8/VP9, mfc-encode VP8, and Frigate h264_v4l2m2m HW decode), dual CS35L36 stereo speakers (audio-ctl), ST54J NCI 2.0 NFC (nfc-ctl), QMI LOC GNSS (gnss-ctl), PM8150L dual-tone torch (flashlight), physical buttons (hw-buttons), USB-C dual-role + ttyGS0 recovery console, qcom_wdt, btop 1.4.8 SM8150 telemetry, gpt-ab active-slot mark-boot-ok across 3 consecutive cold boots (BOOTCTRL_ALLOW_SLOT_SWITCH=0, slot a stock preserved), live same-slot OTA apply/cold-boot/rollback/cold-boot, live Chromium WebUSB install via Cloudflare Pages preview build, and cold-boot-verified Kismet RF Observer + Frigate NVR examples."
+}

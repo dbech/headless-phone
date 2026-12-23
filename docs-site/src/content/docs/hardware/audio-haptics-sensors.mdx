@@ -1,6 +1,6 @@
 ---
 title: Audio, Haptics, Sensors & Optics
-description: Control Pixel stereo speakers and MEMS mics (audio-ctl), LRA haptics (haptics-ctl), 38 AoC Context Hub sensors (sensors-ctl), VL53L3 laser ToF, LM3644TT dual-LED torch, and physical buttons.
+description: Control Pixel stereo speakers and MEMS mics (audio-ctl), LRA haptics (haptics-ctl), AoC Context Hub sensors (sensors-ctl), VL53L3 / VL53L8CX laser ToF, LM3644TT dual-LED torch, and physical buttons.
 ---
 
 import { Aside } from '@astrojs/starlight/components';
@@ -11,7 +11,16 @@ Beyond compute and cameras, a Pixel phone packs studio-grade audio, calibrated M
 
 ## Stereo Audio & MEMS Microphones (`audio-ctl`)
 
-Drives `google,aoc-snd-card` (dual Cirrus CS35L41 stereo speakers + 3× MEMS microphones over AoC DSP) via ALSA MMAP (`aplay -M` / `arecord -M`). Works **without `sudo`** for the default user (`audio` group). Always disables speaker amps and unroutes mixer paths on exit or `SIGTERM` so the CS35L41 amps return to hibernate.
+Drives `google,aoc-snd-card` (`card=0`: dual Cirrus Logic CS35L41 stereo speakers + 3× MEMS microphones over AoC DSP on Pixel 6 / 6 Pro; dual Cirrus Logic CS35L43 speakers + AoC built-in mics via `aoc_alsa_dev` on Pixel 10 Pro Fold) via ALSA MMAP (`aplay -M` / `arecord -M`). Works **without `sudo`** for the default user (`audio` group). Always disables speaker amps and unroutes mixer paths on exit or `SIGTERM` so the speaker amps return to hibernate.
+
+- **Verified live (`raven`):** `audio-ctl loopback-test` measured **498.2× SNR** at 880 Hz.
+- **Verified live (`rango`, Dec 2026 QPR2 `rango-install-2026120600` / `deepspace-17.4-16433848`):** `google,aoc-snd-card` (`card=0`, dual Cirrus Logic CS35L43 speakers + AoC built-in mics) probes cleanly and `audio-ctl loopback-test` measured **1071.39× SNR** at 880 Hz!
+- **Verified live (`flame`, Pixel 4 / SM8150 mainline):** Dual Cirrus Logic **CS35L36 Rev B0** stereo speakers on `TERTIARY_MI2S_RX` (`sdm845` QDSP6 ADSP, `1.536 MHz` SCLK PLL locked) driven automatically by `audio-ctl status`/`play`/`tone` (`stereo`, `top`, `bottom`). Built-in Knowles IA8508 microphones lack an upstream mainline driver (`audio-ctl record` reports this honestly).
+- **Verified live (`pdx223`, Sony Xperia 1 IV / SM8450 mainline):** WCD9385 + dual CS35L41 amps + LPASS AudioReach stereo playback and 48 kHz microphone capture.
+
+<Aside type="caution" title="Pixel 10 Pro Fold (rango) requires matching Dec 2026 QPR2 /vendor firmware">
+  On `rango`, `aoc_core` + `aoc_alsa_dev` require stock `super/vendor` firmware matching the **`17-qpr2-muzel` Dec 2026 QPR2** release (`rango-install-2026120600` / `deepspace-17.4-16433848`). Booting `17-qpr2-muzel` over older Oct 2026 QPR1 (`CP3A.261005.005`) `/vendor` blobs logs a clean, non-fatal AoC signature mismatch; update factory firmware via `tools/update-firmware.py` before using AoC audio or Context Hub sensors on `rango`.
+</Aside>
 
 ```bash
 # Detect ALSA card and stream counts
@@ -26,7 +35,7 @@ audio-ctl play alert.wav --output bottom --gain 14 --volume 760
 # Record 5 seconds from all 3 built-in MEMS microphones (48 kHz stereo)
 audio-ctl record -o capture.wav --duration 5 --mics 0,1,2 --gain-db 6
 
-# Acoustic speaker-to-mic self-test (verified 498.2x SNR at 880 Hz on raven)
+# Acoustic speaker-to-mic self-test (verified 498.2x SNR on raven; 1071.39x SNR on rango at 880 Hz)
 audio-ctl loopback-test --freq 880 --gain 12 --json
 ```
 
@@ -44,13 +53,17 @@ Top-level option: `--card <INT>` (`-1` = auto-detect `google,aoc-snd-card`).
 
 ## Precision Haptics (`haptics-ctl`)
 
-Controls the Cirrus Logic CS40L25A linear resonant actuator (`/sys/class/leds/vibrator`) with exclusive `flock` serialization (`/run/headless-haptics.lock`) and fail-safe `activate=0` teardown on exit or `SIGTERM`.
+Controls Cirrus Logic linear resonant actuators with automatic backend detection, exclusive `flock` serialization (`/run/headless-haptics.lock`), and fail-safe teardown on exit or `SIGTERM`:
+
+- **Pixel 6 / 6 Pro (`cs40l2x` / CS40L25A):** LED class `/sys/class/leds/vibrator` with `transient` trigger and fail-safe `activate=0` teardown.
+- **Pixel 10 Pro Fold (`cs40l26` / CS40L26, verified live on `rango`):** Linux `input-ff` (`cs40l26_input` `/dev/input/event2` with `EV_FF` + `FF_PERIODIC` / `FF_CUSTOM`, clicked live on hardware).
 
 ```bash
-# Inspect firmware version, wavetable count, and resonant frequency calibration (unprivileged)
+# Inspect backend, firmware version, wavetable count, and calibration (unprivileged)
 haptics-ctl info --json
 
-# Play a crisp preloaded ROM waveform (indices 1..num_waves-1; index 0 is reserved/continuous)
+# Play a crisp haptic click or preloaded ROM waveform
+sudo haptics-ctl click
 sudo haptics-ctl effect 1 --gain 25
 
 # Timed buzz (milliseconds, 1..10000)
@@ -59,24 +72,28 @@ sudo haptics-ctl buzz --duration 120 --gain 60
 # Built-in haptic patterns: click, double, triple, alert, heartbeat
 sudo haptics-ctl pattern double --gain 70
 
-# Custom on/off millisecond cadence (up to 32 segments)
+# Custom on/off millisecond cadence (up to 32 segments) or International Morse Code
 sudo haptics-ctl pattern 40,80,40,80,150 --gain 80
+sudo haptics-ctl morse "OK" --gain 60
 
 # Emergency stop
 sudo haptics-ctl stop
 ```
 
-Top-level option: `--led-dir <PATH>` (default `/sys/class/leds/vibrator`). `--gain` accepts `1..100%` (default `80`).
+Top-level options: `--led-dir <PATH>` (`cs40l2x`, default `/sys/class/leds/vibrator`), `--input-dev <PATH>` (`cs40l26`, auto-detected). `--gain` accepts `1..100%` (default `80`).
 
 ---
 
 ## AoC Context Hub Sensors (`sensors-ctl`)
 
-Exposes all **38** Always-On Compute (AoC) Context Hub sensors (`LSM6DSR` IMU, `ICP-10101` barometer, `MMC56X3X` magnetometer, `TMD3719` ambient light/proximity, `VD6282` rear light, IMU/baro temperatures, step counter, rotation vectors) via `/dev/acd-com.google.usf` and `/run/headless-bionic`.
+Exposes all **38** Always-On Compute (AoC) Context Hub sensors (`LSM6DSR` IMU, `ICP-10101` barometer, `MMC56X3X` magnetometer, `TMD3719` ambient light/proximity, `VD6282` rear light, IMU/baro temperatures, step counter, rotation vectors) via `/dev/acd-com.google.usf` and `/run/headless-bionic` on GS101 (`raven`), plus AoC Context Hub `/sys/bus/aoc/devices/com.google.usf` (`driver=aoc_chan`, `/dev/acd-com.google.usf`, **verified live** on Dec 2026 QPR2 firmware) and **foldable hinge Hall switch telemetry** (`hall_sensor` `/dev/input/event1` `SW_LID`) on Pixel 10 Pro Fold (`rango`).
 
 ```bash
-# Check AoC USF driver binding & runtime readiness (unprivileged)
+# Check AoC USF driver binding, hinge Hall switch, & runtime readiness (unprivileged)
 sensors-ctl status
+
+# Read foldable hinge Hall switch state on Pixel 10 Pro Fold (rango)
+sudo sensors-ctl hinge
 
 # List all 38 sensors (handle, Android type ID, minDelay us, name)
 sudo sensors-ctl list
@@ -97,35 +114,47 @@ Top-level options (must precede subcommand): `--runtime-dir /run/headless-bionic
 
 | Subcommand | Flags & Defaults |
 |---|---|
-| `setup` / `teardown` / `status` / `list` | `setup [--force]`; `status` unprivileged |
+| `setup` / `teardown` / `status` / `hinge` / `list` | `setup [--force]`; `status` unprivileged; `hinge` reads `hall_sensor` `SW_LID` on foldables |
 | `read` | `--sensors accel,gyro,mag,baro,light,prox`, `--samples 3`, `--rate 20.0`, `--timeout 3.0` |
 | `stream` | `--sensors accel,gyro,baro`, `--rate 10.0`, `--duration 0.0` *(infinite)*, `--count 0` *(infinite)* |
+
+<Aside type="note" title="Pixel 10 Pro Fold (rango) hinge & AoC Context Hub notes">
+  - **Live-verified on Dec 2026 QPR2 (`rango`):** `sensors-ctl` ships prebuilt with `headless-sensors-worker` (`BUILD_SENSORS_RUNTIME=1`) and exposes **58 live AoC Context Hub sensors** over `/dev/acd-com.google.usf` (`driver=aoc_chan`, with `f2fs` RO `norecovery` persist mounting), including dual IMUs (`ICM45631` + `ICM45621`), magnetometers, `SPL07003` barometer, `TCS3743`/`TMD3743` ALS & proximity, `Hinge Angle (wake-up)`, `VD6282` rear light sensor, and dual `DRV5032` Hall sensors (`--sensors hall`).
+  - **Foldable hinge safety:** `sensors-ctl hinge` reads `hall_sensor` (`/dev/input/event1` `SW_LID`) open/closed posture cleanly, and `/etc/headless-phone/logind/90-headless-phone.conf` sets `HandleLidSwitch=ignore` so folding the phone shut never suspends the headless server.
+</Aside>
 
 ---
 
 ## Laser Time-of-Flight (`tof-range`)
 
-Drives the rear ST VL53L3 multi-object (up to 2 targets) 30 Hz laser Time-of-Flight sensor (`/dev/ispolin_ranging1` + I2C `1-0029` `stmvl53l1`), reporting distance (mm), sigma, SPAD count, and signal/ambient MCPS. Automatically stops and powers down the laser on exit or `SIGTERM`.
+Auto-detects the onboard ToF hardware:
+- **Pixel 6 / 6 Pro (`stmvl53l1`):** Drives the rear ST VL53L3 multi-object (up to 2 targets) 30 Hz laser Time-of-Flight sensor (`/dev/ispolin_ranging1` + I2C `1-0029` `stmvl53l1`), reporting distance (mm), sigma, SPAD count, and signal/ambient MCPS. Automatically stops and powers down the laser on exit or `SIGTERM`.
+- **Pixel 10 Pro Fold (`lwis-tof`):** Drives the rear ST VL53L8CX/VL53L8CH (`device_id=0xF0`, `rev=0x0C`) multi-zone laser Time-of-Flight sensor directly over LWIS SPI (`/dev/lwis-tof-tarasque`, verified live on `rango`). Loads the volatile-SRAM firmware strictly read-only at runtime from `/vendor/apex/com.google.pixel.camera.hal.apex` (zero blobs bundled), coordinates with `/run/headless-camera-isp.lock`, and outputs unified center-median distance, target list, sigma, SPADs, signal/ambient MCPS, silicon temperature, and full **8×8 (64-zone) or 4×4 (16-zone)** depth grids (`--grid 8x8|4x4`). Automatically stops ranging and disables LWIS power on exit or `SIGINT`/`SIGTERM`.
 
 ```bash
-# Check I2C binding and input event node (unprivileged)
+# Check hardware binding, SPI chip ID, and RO firmware readiness
+sudo tof-range status
 tof-range info
 
-# Take 5 millimeter distance readings (auto-binds stmvl53l1 unless --no-auto-bind)
+# Take 5 millimeter distance readings (auto-binds stmvl53l1 on GS101; 8x8 default on rango)
 sudo tof-range read --samples 5
+sudo tof-range read --grid 4x4 --samples 3
 sudo tof-range --json read --samples 10 --timeout 2.0
 
 # Stream real-time distance readings as NDJSON
 sudo tof-range --json stream --duration 10
 ```
 
-Top-level options (must precede subcommand): `--device /dev/ispolin_ranging1`, `--i2c-dev 1-0029`, `--no-auto-bind`, `--json`.
+Top-level options (must precede subcommand): `--device /dev/ispolin_ranging1` (or `/dev/lwis-tof-tarasque`), `--i2c-dev 1-0029`, `--no-auto-bind`, `--json`. `read` and `stream` also accept `--grid 8x8|4x4` on `lwis-tof`.
 
 ---
 
 ## Dual-LED Rear Torch (`flashlight`)
 
-Controls the TI LM3644 / LM3644TT dual-tone rear LED flash directly over `/dev/lwis-flash-lm3644` LWIS ioctls (zero Android HAL). Closing the file descriptor immediately drops the LWIS power vote, providing **fail-safe hardware shutoff even if the process crashes**.
+Controls the rear LED flash/torch across supported hardware:
+- **Pixel 6 Pro (`raven`) & Pixel 10 Pro Fold (`rango`):** TI LM3644 / LM3644TT dual-tone flash over `/dev/lwis-flash-lm3644` LWIS ioctls (zero Android HAL). Closing the file descriptor immediately drops the LWIS power vote, providing **fail-safe hardware shutoff even if the process crashes**.
+- **Pixel 4 (`flame`):** Mainline PM8150L dual-tone flash LEDs (`white:flash` + `amber:flash` under `/sys/class/leds/`), visually verified live on hardware (`flashlight info`, `on`, `off`, `blink`).
+- **Sony Xperia 1 IV (`pdx223`):** Mainline PM8350C rear flash (`white:flash`) plus top-bezel RGB notification LED (`flashlight rgb`).
 
 ```bash
 # Inspect chip ID (LM3644 / LM3644TT) and hardware fault flags
@@ -148,7 +177,7 @@ Top-level options (must precede subcommand): `--device /dev/lwis-flash-lm3644`, 
 
 ## Physical Buttons (`hw-buttons`)
 
-Monitors the physical **Power**, **Volume Up**, and **Volume Down** buttons (`gpio_keys` evdev), automatically classifying `short_press` vs. `long_press` (`--long-press-ms 1000` default) and ignoring kernel autorepeat. Ideal for triggering custom local actions (e.g., blinking status LEDs, triggering snapshots, or safe shutdown).
+Monitors physical **Power**, **Volume Up**, and **Volume Down** buttons (plus Sony Camera Focus / Shutter keys on `pdx223`) across multi-device Linux `evdev` inputs (`gpio_keys`, `pm8941_pwrkey`, `pm8941_resin`, verified live on `raven`, `rango`, `flame`, and `pdx223`), automatically classifying `short_press` vs. `long_press` (`--long-press-ms 1000` default) and ignoring kernel autorepeat. Ideal for triggering custom local actions (e.g., blinking status LEDs, triggering snapshots, or safe shutdown).
 
 ```bash
 # Verify gpio_keys evdev node (unprivileged)

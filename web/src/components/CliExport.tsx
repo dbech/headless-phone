@@ -1,10 +1,19 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { buildFlashPyCliCommands, buildFlashPyNodeYaml, getNodeYamlUnsupportedSettings } from "../config/cli-export";
+import {
+  buildFlashPyCliCommands,
+  buildFlashPyNodeYaml,
+  buildKismetPostBootCommand,
+  getNodeYamlUnsupportedSettings,
+} from "../config/cli-export";
 import { validateHeadlessConfig, type HeadlessConfig } from "../config/schema";
 import { buildNoCloudSeed } from "../config/seed";
 import type { SlotName } from "../fastboot/guardrails";
-import type { DeviceProfile } from "../types/devices";
-import type { VbmetaMode } from "../types/image-selection";
+import {
+  supportsFrigateInternalCamera,
+  supportsFrigatePreset,
+  type DeviceProfile,
+} from "../types/devices";
+import { detectLocalUserdataFormat, type ImageSelectionState } from "../types/image-selection";
 import { CopyButton } from "./ui";
 
 function downloadTextFile(filename: string, content: string): void {
@@ -21,9 +30,7 @@ interface Props {
   onClose: () => void;
   device: DeviceProfile;
   config: HeadlessConfig;
-  bootOnly: boolean;
-  vbmetaMode: VbmetaMode;
-  customVbmetaFileName?: string | null;
+  imageSelection: ImageSelectionState;
   targetSlot: SlotName;
   frigateSupported: boolean;
   selectedReleaseTag?: string | null;
@@ -36,9 +43,7 @@ export function CliExportDialog({
   onClose,
   device,
   config,
-  bootOnly,
-  vbmetaMode,
-  customVbmetaFileName,
+  imageSelection,
   targetSlot,
   frigateSupported,
   selectedReleaseTag,
@@ -53,43 +58,89 @@ export function CliExportDialog({
     if (!open && dialog.open) dialog.close();
   }, [open]);
 
+  const bootOnly = imageSelection.bootOnly;
+  const vbmetaMode = imageSelection.vbmeta.mode;
   const customize = config.customize && !bootOnly;
-  const validation = useMemo(
-    () =>
-      validateHeadlessConfig(config, {
-        allowedCameraIds: device.cameras.map((c) => c.id),
-        frigateSupported,
-        selectedReleaseTag,
-      }),
-    [config, device.cameras, frigateSupported, selectedReleaseTag]
+  const effectiveFrigateSupported = frigateSupported && supportsFrigatePreset(device);
+  const frigateInternalCameraSupported = supportsFrigateInternalCamera(device);
+  const seedOptions = useMemo(
+    () => ({
+      deviceSoc: device.soc,
+      allowedCameraIds: device.cameras.map((c) => c.id),
+      frigateSupported: effectiveFrigateSupported,
+      frigateInternalCameraSupported,
+      kismetSupported: device.supportsKismet,
+      supportsChargeLimit: device.supportsChargeLimit,
+      selectedReleaseTag,
+    }),
+    [
+      device.soc,
+      device.cameras,
+      device.supportsChargeLimit,
+      device.supportsKismet,
+      effectiveFrigateSupported,
+      frigateInternalCameraSupported,
+      selectedReleaseTag,
+    ]
   );
+
+  const validation = useMemo(() => validateHeadlessConfig(config, seedOptions), [config, seedOptions]);
 
   const seed = useMemo(() => {
     if (!open || !customize || !validation.valid) return null;
     try {
       return buildNoCloudSeed(config, {
+        ...seedOptions,
         instanceId: "headless-preview0000",
-        frigateSupported,
-        supportsChargeLimit: device.supportsChargeLimit,
-        selectedReleaseTag,
         maskSecrets: !revealSecrets,
       });
     } catch {
       return null;
     }
-  }, [open, customize, validation.valid, config, frigateSupported, device.supportsChargeLimit, selectedReleaseTag, revealSecrets]);
+  }, [open, customize, validation.valid, config, seedOptions, revealSecrets]);
 
   const nodeYaml = useMemo(
-    () =>
-      open && customize
-        ? buildFlashPyNodeYaml(config, {
-            maskSecrets: !revealSecrets,
-            supportsChargeLimit: device.supportsChargeLimit,
-          })
-        : null,
-    [open, customize, config, revealSecrets, device.supportsChargeLimit]
+    () => (open && customize ? buildFlashPyNodeYaml(config, { maskSecrets: !revealSecrets, device }) : null),
+    [open, customize, config, revealSecrets, device]
   );
-  const gaps = useMemo(() => (customize ? getNodeYamlUnsupportedSettings(config) : []), [customize, config]);
+  const gaps = useMemo(
+    () => (customize ? getNodeYamlUnsupportedSettings(config, { device }) : []),
+    [customize, config, device]
+  );
+  const kismetPostBootCommand = useMemo(
+    () => (customize && device.supportsKismet && config.kismet.enabled && validation.valid ? buildKismetPostBootCommand(config) : null),
+    [customize, device.supportsKismet, config, validation.valid]
+  );
+  const localCliInfo = useMemo(() => {
+    if (imageSelection.mode !== "local") return undefined;
+    const loc = imageSelection.local;
+    const looseBootFiles: Array<{ partition: string; fileName: string }> = [];
+    if (!loc.bootBundleFile) {
+      if (loc.bootImgFile) looseBootFiles.push({ partition: "boot", fileName: loc.bootImgFile.name });
+      if (device.hasInitBoot && loc.initBootImgFile) {
+        looseBootFiles.push({ partition: "init_boot", fileName: loc.initBootImgFile.name });
+      }
+      if (device.hasVendorBoot && loc.vendorBootImgFile) {
+        looseBootFiles.push({ partition: "vendor_boot", fileName: loc.vendorBootImgFile.name });
+      }
+      if (device.hasVendorKernelBoot && loc.vendorKernelBootImgFile) {
+        looseBootFiles.push({ partition: "vendor_kernel_boot", fileName: loc.vendorKernelBootImgFile.name });
+      }
+      if (device.hasDtbo && loc.dtboImgFile) {
+        looseBootFiles.push({ partition: "dtbo", fileName: loc.dtboImgFile.name });
+      }
+    }
+    return {
+      bootBundleName: loc.bootBundleFile?.name ?? null,
+      looseBootFiles,
+      userdataFileName: loc.userdataFile?.name ?? null,
+      userdataFormat: loc.userdataFile ? detectLocalUserdataFormat(loc.userdataFile) : null,
+      vbmetaFileName: imageSelection.vbmeta.mode === "custom" ? (imageSelection.vbmeta.file?.name ?? null) : null,
+    };
+  }, [imageSelection, device.hasInitBoot, device.hasVendorBoot, device.hasVendorKernelBoot, device.hasDtbo]);
+
+  const customVbmetaFileName =
+    imageSelection.vbmeta.mode === "custom" ? (imageSelection.vbmeta.file?.name ?? null) : null;
   const commands = open
     ? buildFlashPyCliCommands({
         device: device.codename,
@@ -99,6 +150,9 @@ export function CliExportDialog({
         customVbmetaFileName,
         includeUserdata: !bootOnly,
         avbHashFooter: device.avbHashFooter,
+        sourceMode: imageSelection.mode,
+        local: localCliInfo,
+        kismetPostBootCommand,
       })
     : "";
 
@@ -136,25 +190,25 @@ export function CliExportDialog({
                 <ExportBlock
                   title="node.yaml"
                   text={nodeYaml}
-                  copyText={() =>
-                    buildFlashPyNodeYaml(config, { supportsChargeLimit: device.supportsChargeLimit })
-                  }
-                  onDownload={() =>
-                    downloadTextFile(
-                      "node.yaml",
-                      buildFlashPyNodeYaml(config, { supportsChargeLimit: device.supportsChargeLimit })
-                    )
-                  }
+                  copyText={() => buildFlashPyNodeYaml(config, { device })}
+                  onDownload={() => downloadTextFile("node.yaml", buildFlashPyNodeYaml(config, { device }))}
                 />
                 {gaps.length > 0 && (
                   <div className="text-sm text-warn">
-                    <p>node.yaml can't express these settings; inject the cloud-init files below instead:</p>
+                    <p>
+                      node.yaml can't express these settings; to use the cloud-init files below instead, inject them into
+                      the rootfs and omit <code>--config node.yaml</code> from <code>tools/flash.py</code>:
+                    </p>
                     <ul className="mt-1 list-disc pl-5">
                       {gaps.map((g) => (
                         <li key={g}>{g}</li>
                       ))}
                     </ul>
                   </div>
+                )}
+
+                {kismetPostBootCommand && (
+                  <ExportBlock title="Post-boot Kismet command (run on phone)" text={kismetPostBootCommand} />
                 )}
 
                 {seed &&
@@ -166,19 +220,9 @@ export function CliExportDialog({
                         key={name}
                         title={`cloud-init ${name}`}
                         text={content}
-                        copyText={() =>
-                          buildNoCloudSeed(config, {
-                            frigateSupported,
-                            supportsChargeLimit: device.supportsChargeLimit,
-                            maskSecrets: false,
-                          })[name] ?? ""
-                        }
+                        copyText={() => buildNoCloudSeed(config, { ...seedOptions, maskSecrets: false })[name] ?? ""}
                         onDownload={() => {
-                          const real = buildNoCloudSeed(config, {
-                            frigateSupported,
-                            supportsChargeLimit: device.supportsChargeLimit,
-                            maskSecrets: false,
-                          })[name];
+                          const real = buildNoCloudSeed(config, { ...seedOptions, maskSecrets: false })[name];
                           if (real) downloadTextFile(name, real);
                         }}
                       />

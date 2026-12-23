@@ -1,0 +1,27 @@
+From cad4369d007b78ae2139ff0bb44c572b2aa24752 Mon Sep 17 00:00:00 2001
+From: headless-phone <maintainers@headless-phone.local>
+Date: Fri, 11 Dec 2026 14:41:42 +0000
+Subject: [PATCH 6/6] arm64: head: set text_offset to 0x80000 for Google Pixel
+ 4 ABL
+
+DOWNSTREAM GOOGLE PIXEL 4 ABL COMPATIBILITY ONLY (do not upstream).
+
+Google Pixel 4 ABL (c2f2-0.5-8906123) expects a non-zero arm64 Image
+header text_offset (0x80000) and fails to boot images with text_offset=0.
+---
+ arch/arm64/kernel/head.S | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/arch/arm64/kernel/head.S b/arch/arm64/kernel/head.S
+index 87a822e5c..fccc16bd0 100644
+--- a/arch/arm64/kernel/head.S
++++ b/arch/arm64/kernel/head.S
+@@ -60,7 +60,7 @@
+ 	 */
+ 	efi_signature_nop			// special NOP to identity as PE/COFF executable
+ 	b	primary_entry			// branch to kernel start, magic
+-	.quad	0				// Image load offset from start of RAM, little-endian
++	.quad	0x80000				// Image load offset from start of RAM, little-endian (Pixel 4 ABL)
+ 	le64sym	_kernel_size_le			// Effective size of kernel image, little-endian
+ 	le64sym	_kernel_flags_le		// Informative flags, little-endian
+ 	.quad	0				// reserved

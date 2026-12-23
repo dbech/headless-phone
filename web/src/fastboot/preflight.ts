@@ -1,7 +1,7 @@
 /**
  * Fastboot preflight inspection and bootloader verification.
  *
- * Addresses key safety invariants on Google Tensor (GS101) A/B devices:
+ * Addresses key safety invariants on Google Tensor A/B devices:
  *   - Verifies product == selected device, unlocked == yes, slot-count == 2, is-userspace != yes.
  *   - Reads live max-download-size and live partition sizes before flashing.
  *   - Recommends the currently active slot (whose bootloader was just verified in fastboot)
@@ -54,6 +54,10 @@ export interface PreflightReport {
   serialno: string;
   predictedFallbackHostname: string;
   bootloaderAllowlistStatus: "matched" | "mismatched" | "unverified_device";
+  /** Slot-independent blocking errors (product, unlocked, fastbootd, slot-count). */
+  baseBlockingErrors?: string[];
+  /** Per-slot required partition presence errors. */
+  slotPartitionErrors?: Record<SlotName, string[]>;
   blockingErrors: string[];
   warnings: string[];
 }
@@ -79,11 +83,12 @@ export function parseFastbootSize(raw: string | null, fallback: number): number 
  * Return the ordered boot partition kinds required by a device profile.
  */
 export function getRequiredBootPartitions(
-  device: Pick<DeviceProfile, "hasInitBoot" | "hasVendorBoot" | "hasDtbo">
+  device: Pick<DeviceProfile, "hasInitBoot" | "hasVendorBoot" | "hasVendorKernelBoot" | "hasDtbo">
 ): BootPartitionKind[] {
   const parts: BootPartitionKind[] = ["boot"];
   if (device.hasInitBoot) parts.push("init_boot");
   if (device.hasVendorBoot) parts.push("vendor_boot");
+  if (device.hasVendorKernelBoot) parts.push("vendor_kernel_boot");
   if (device.hasDtbo) parts.push("dtbo");
   return parts;
 }
@@ -114,27 +119,35 @@ export interface PreflightEvalInput {
   serialno: string;
 }
 
+/** Return the required slotted boot partition names for a device profile on a given slot. */
+export function requiredBootPartitionsForSlot(
+  device: Pick<DeviceProfile, "hasInitBoot" | "hasVendorBoot" | "hasVendorKernelBoot" | "hasDtbo">,
+  slot: SlotName
+): string[] {
+  return getRequiredBootPartitions(device).map((kind) => `${kind}_${slot}`);
+}
+
 export function evaluatePreflight(input: PreflightEvalInput): PreflightReport {
   const { device } = input;
-  const blockingErrors: string[] = [];
+  const baseBlockingErrors: string[] = [];
   const warnings: string[] = [];
   const product = input.product.trim();
 
   if (!product) {
-    blockingErrors.push("Could not read fastboot variable 'product' from connected device.");
+    baseBlockingErrors.push("Could not read fastboot variable 'product' from connected device.");
   } else if (!matchesDeviceProduct(product, device)) {
     const accepted = getAcceptedFastbootProducts(device);
     const expectedDesc =
       accepted.length > 1
         ? `'${device.codename}' (${device.name}; accepted products: ${accepted.join(", ")})`
         : `'${device.codename}' (${device.name})`;
-    blockingErrors.push(
+    baseBlockingErrors.push(
       `Product mismatch: connected device reports '${product}', but you selected ${expectedDesc}.`
     );
   }
 
   if (input.isUserspace) {
-    blockingErrors.push(
+    baseBlockingErrors.push(
       "Device is in userspace fastbootd (is-userspace=yes). Reboot into the bootloader first before flashing."
     );
   }
@@ -146,14 +159,43 @@ export function evaluatePreflight(input: PreflightEvalInput): PreflightReport {
         : device.codename === "xun"
           ? "Enable OEM unlocking in Android Developer Options and unlock the bootloader via Xiaomi Mi Unlock first."
           : "Enable OEM unlocking in Android Developer Options and run `fastboot flashing unlock` first.";
-    blockingErrors.push(`Bootloader is locked (unlocked != yes). ${unlockHint}`);
+    baseBlockingErrors.push(`Bootloader is locked (unlocked != yes). ${unlockHint}`);
   }
 
+  const slotPartitionErrors: Record<SlotName, string[]> = { a: [], b: [] };
   if (input.slotCount !== 2 || !input.currentSlot) {
-    blockingErrors.push(
+    baseBlockingErrors.push(
       `Expected an A/B device with slot-count=2 and valid current-slot (got slot-count=${input.slotCount}, current-slot=${input.currentSlot ?? "<unknown>"}).`
     );
+  } else {
+    for (const s of ["a", "b"] as const) {
+      for (const part of requiredBootPartitionsForSlot(device, s)) {
+        const limit = input.partitionSizes[part];
+        if (limit === undefined || !Number.isFinite(limit) || limit <= 0) {
+          slotPartitionErrors[s].push(
+            `Target partition '${part}' was not reported by the bootloader (missing or zero size); refusing to flash.`
+          );
+        }
+      }
+    }
   }
+
+  let recommendedSlot: SlotName;
+  if (device.preferDefaultSlot) {
+    recommendedSlot = device.defaultSlot;
+  } else if (
+    device.preferInactiveSlot &&
+    input.currentSlot &&
+    input.slots[input.currentSlot]?.successful.toLowerCase() === "yes"
+  ) {
+    // Install next to a stock slot that boots. An active slot not marked successful is the
+    // Stage 1 test slot itself (BOOTCTRL_BACKEND=none never marks it): stay on it, so a
+    // second install does not overwrite the stock slot.
+    recommendedSlot = input.currentSlot === "a" ? "b" : "a";
+  } else {
+    recommendedSlot = input.currentSlot ?? device.defaultSlot;
+  }
+  const blockingErrors = [...baseBlockingErrors, ...slotPartitionErrors[recommendedSlot]];
 
   let bootloaderAllowlistStatus: PreflightReport["bootloaderAllowlistStatus"];
 
@@ -180,29 +222,6 @@ export function evaluatePreflight(input: PreflightEvalInput): PreflightReport {
     }
   }
 
-  const inactiveSlot: SlotName | null =
-    input.currentSlot === "a" ? "b" : input.currentSlot === "b" ? "a" : null;
-  let recommendedSlot: SlotName;
-  if (device.preferDefaultSlot) {
-    recommendedSlot = device.defaultSlot;
-  } else if (device.preferInactiveSlot && input.currentSlot && inactiveSlot) {
-    // Only recommend flipping to the inactive slot when the currently active slot is marked
-    // boot-successful (e.g. first install over stock Android). After a Stage 1 bring-up flash
-    // (where BOOTCTRL_BACKEND=none leaves the active test slot unmarked while the stock slot
-    // stays successful), keep targeting the active test slot so we never overwrite stock!
-    const activeOk = input.slots[input.currentSlot]?.successful.toLowerCase() === "yes";
-    const inactiveOk = input.slots[inactiveSlot]?.successful.toLowerCase() === "yes";
-    if (activeOk) {
-      recommendedSlot = inactiveSlot;
-    } else if (inactiveOk) {
-      recommendedSlot = input.currentSlot;
-    } else {
-      recommendedSlot = input.currentSlot;
-    }
-  } else {
-    recommendedSlot = input.currentSlot ?? device.defaultSlot;
-  }
-
   return {
     deviceCodename: device.codename,
     usbSessionId: input.usbSessionId ?? 0,
@@ -220,9 +239,21 @@ export function evaluatePreflight(input: PreflightEvalInput): PreflightReport {
     serialno: input.serialno,
     predictedFallbackHostname: predictFallbackHostname(device.codename, input.serialno),
     bootloaderAllowlistStatus,
+    baseBlockingErrors,
+    slotPartitionErrors,
     blockingErrors,
     warnings,
   };
+}
+
+/**
+ * Evaluate blocking preflight errors for the user's currently selected target slot
+ * (using slot-independent checks plus required partitions on `targetSlot`).
+ */
+export function getPreflightBlockingErrorsForSlot(report: PreflightReport, targetSlot: SlotName): string[] {
+  const base = report.baseBlockingErrors ?? report.blockingErrors;
+  const slotErrs = report.slotPartitionErrors?.[targetSlot] ?? [];
+  return [...base, ...slotErrs];
 }
 
 export async function runFastbootPreflight(
@@ -260,10 +291,11 @@ export async function runFastbootPreflight(
   );
 
   const partitionSizes: Partial<Record<string, number>> = {};
-  const partQueries = ["vbmeta_a", "vbmeta_b", "userdata"];
+  const partQueries: string[] = [];
   for (const kind of getRequiredBootPartitions(device)) {
     partQueries.push(`${kind}_a`, `${kind}_b`);
   }
+  partQueries.push("vbmeta_a", "vbmeta_b", "userdata");
   for (const part of partQueries) {
     const sz = await client.getVar(`partition-size:${part}`);
     if (sz) {
@@ -290,8 +322,8 @@ export async function runFastbootPreflight(
 }
 
 /**
- * Validate that every image in a planned flash has a live positive target partition size
- * reported by the connected device (fail-closed) and fits within that partition.
+ * Validate that every image in a planned flash targets an existing live partition
+ * with a positive reported size (fail-closed) and fits inside that partition.
  */
 export function validateImageSizesAgainstPartitions(
   report: PreflightReport,
@@ -303,7 +335,7 @@ export function validateImageSizesAgainstPartitions(
     const limit = report.partitionSizes[item.partition];
     if (limit === undefined || !Number.isSafeInteger(limit) || limit <= 0) {
       errors.push(
-        `Target partition '${item.partition}' was not reported by the connected device (missing live partition-size:${item.partition}). Refusing to flash on slot ${slot}.`
+        `Target partition '${item.partition}' was not reported by the bootloader (missing live partition-size:${item.partition} or zero size); refusing to flash on slot ${slot}.`
       );
       continue;
     }
@@ -375,10 +407,11 @@ export function buildValidatedSlotBoundFlashPlan(params: BuildValidatedFlashPlan
   const { device, preflight, slot, bootImages, vbmetaStep, userdataStep, rebootAfter } = params;
   assertValidSlot(slot);
 
+  const baseErrors = preflight.baseBlockingErrors ?? preflight.blockingErrors;
   if (
     preflight.deviceCodename !== device.codename ||
     !matchesDeviceProduct(preflight.product, device) ||
-    preflight.blockingErrors.length > 0
+    baseErrors.length > 0
   ) {
     throw new FastbootGuardrailError(
       "Preflight report does not match the selected device or has unresolved blocking errors."
@@ -417,6 +450,7 @@ export function buildValidatedSlotBoundFlashPlan(params: BuildValidatedFlashPlan
     boot: bootImages.bootImg,
     init_boot: bootImages.initBootImg,
     vendor_boot: bootImages.vendorBootImg,
+    vendor_kernel_boot: bootImages.vendorKernelBootImg,
     dtbo: bootImages.dtboImg,
   };
 
@@ -447,9 +481,10 @@ export function buildValidatedSlotBoundFlashPlan(params: BuildValidatedFlashPlan
 
   const staticLimits: Record<string, number> = {
     [`boot_${slot}`]: device.partitionLimits.boot,
-    [`vendor_boot_${slot}`]: device.partitionLimits.vendor_boot,
-    [`dtbo_${slot}`]: device.partitionLimits.dtbo,
     [`init_boot_${slot}`]: device.partitionLimits.init_boot,
+    [`vendor_boot_${slot}`]: device.partitionLimits.vendor_boot,
+    [`vendor_kernel_boot_${slot}`]: device.partitionLimits.vendor_kernel_boot,
+    [`dtbo_${slot}`]: device.partitionLimits.dtbo,
   };
 
   for (const st of steps) {

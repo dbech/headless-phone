@@ -37,6 +37,10 @@ KERNEL_DIR="${OUT_DIR}/kernel"
 BOOT_OUT="${OUT_DIR}/boot"
 STAGE_DIR="${OUT_DIR}/.stage-initramfs"
 BUSYBOX_ARM64="${BUSYBOX_ARM64:-/opt/headless-phone/arm64/busybox}"
+E2FSCK_ARM64_EXPLICIT="${E2FSCK_ARM64+1}"
+E2FSCK_ARM64="${E2FSCK_ARM64-/opt/headless-phone/arm64/e2fsck}"
+REQUIRE_E2FSCK="${REQUIRE_E2FSCK:-0}"
+ROOTFS_LABEL="${ROOTFS_LABEL:-headless-root}"
 SHELL_MODE="${SHELL_MODE:-0}"
 OS_VERSION="${OS_VERSION:-17.0.0}"
 OS_PATCH_LEVEL="${OS_PATCH_LEVEL:-2026-11}"
@@ -149,6 +153,61 @@ if [[ ! -x "${BUSYBOX_ARM64}" ]]; then
   echo "ERROR: static arm64 busybox not found at ${BUSYBOX_ARM64}" >&2
   exit 1
 fi
+if ! [[ "${ROOTFS_LABEL}" =~ ^[A-Za-z0-9._:+-]{1,16}$ ]] || [[ "$(LC_ALL=C printf '%s' "${ROOTFS_LABEL}" | wc -c | tr -d '[:space:]')" -gt 16 ]]; then
+  echo "ERROR: invalid ROOTFS_LABEL='${ROOTFS_LABEL}' (must be 1..16 ASCII bytes matching [A-Za-z0-9._:+-], no whitespace)" >&2
+  exit 1
+fi
+
+HAS_E2FSCK="0"
+if [[ -z "${E2FSCK_ARM64}" ]]; then
+  if [[ "${REQUIRE_E2FSCK}" == "1" ]]; then
+    echo "ERROR: REQUIRE_E2FSCK=1 but E2FSCK_ARM64 is empty" >&2
+    exit 1
+  fi
+  echo "  boot-time e2fsck     : disabled (E2FSCK_ARM64 empty)"
+elif [[ -x "${E2FSCK_ARM64}" ]]; then
+  python3 - "${E2FSCK_ARM64}" <<'PY'
+import pathlib, struct, sys
+
+path = pathlib.Path(sys.argv[1])
+data = path.read_bytes()
+if len(data) < 64 or data[:4] != b"\x7fELF":
+    sys.exit(f"ERROR: E2FSCK_ARM64 ({path}) is not an ELF binary")
+ei_class, ei_data = data[4], data[5]
+if ei_class != 2 or ei_data != 1:
+    sys.exit(f"ERROR: E2FSCK_ARM64 ({path}) must be a 64-bit little-endian ELF (class={ei_class}, data={ei_data})")
+e_type, e_machine = struct.unpack_from("<HH", data, 16)
+if e_machine != 183:
+    sys.exit(f"ERROR: E2FSCK_ARM64 ({path}) must target AArch64 (EM_AARCH64=183, got {e_machine})")
+if e_type not in (2, 3):
+    sys.exit(f"ERROR: E2FSCK_ARM64 ({path}) must be an executable ELF (e_type={e_type})")
+e_phoff = struct.unpack_from("<Q", data, 32)[0]
+e_phentsize, e_phnum = struct.unpack_from("<HH", data, 54)
+if e_phnum == 0 or e_phentsize < 56 or e_phoff + e_phentsize * e_phnum > len(data):
+    sys.exit(f"ERROR: E2FSCK_ARM64 ({path}) has invalid ELF program headers")
+for i in range(e_phnum):
+    off = e_phoff + i * e_phentsize
+    p_type, _p_flags, p_offset, _p_vaddr, _p_paddr, p_filesz = struct.unpack_from("<IIQQQQ", data, off)
+    if p_type == 3:  # PT_INTERP
+        sys.exit(f"ERROR: E2FSCK_ARM64 ({path}) is dynamically linked (PT_INTERP present); a static arm64 e2fsck binary is required")
+    if p_type == 2:  # PT_DYNAMIC (permitted only for static-PIE with zero DT_NEEDED entries)
+        if p_offset + p_filesz > len(data):
+            sys.exit(f"ERROR: E2FSCK_ARM64 ({path}) has truncated PT_DYNAMIC segment")
+        for d_off in range(p_offset, p_offset + p_filesz - 15, 16):
+            d_tag, _d_val = struct.unpack_from("<qQ", data, d_off)
+            if d_tag == 0:
+                break
+            if d_tag == 1:  # DT_NEEDED
+                sys.exit(f"ERROR: E2FSCK_ARM64 ({path}) has dynamic library dependency (DT_NEEDED); a static arm64 e2fsck binary is required")
+PY
+  HAS_E2FSCK="1"
+else
+  if [[ "${REQUIRE_E2FSCK}" == "1" || -n "${E2FSCK_ARM64_EXPLICIT}" ]]; then
+    echo "ERROR: static arm64 e2fsck not found or not executable at ${E2FSCK_ARM64}" >&2
+    exit 1
+  fi
+  echo "WARN: static arm64 e2fsck not found at ${E2FSCK_ARM64}; building initramfs without boot-time ext4 repair (install e2fsck-static:arm64 or set E2FSCK_ARM64)" >&2
+fi
 if [[ ! -f "${KERNEL_DIR}/${KERNEL_IMAGE}" ]]; then
   echo "ERROR: kernel image missing: ${KERNEL_DIR}/${KERNEL_IMAGE}" >&2
   exit 1
@@ -216,6 +275,12 @@ if [[ -z "${KVER}" && -d "${KERNEL_DIR}/lib/modules" ]]; then
   fi
 fi
 if [[ -z "${KVER}" ]]; then
+  SAMPLE_KO="$(find "${KERNEL_DIR}" -type f -name '*.ko' -print -quit 2>/dev/null || true)"
+  if [[ -n "${SAMPLE_KO}" ]]; then
+    KVER="$(modinfo -F vermagic "${SAMPLE_KO}" | awk '{print $1}')"
+  fi
+fi
+if [[ -z "${KVER}" ]]; then
   echo "ERROR: could not determine kernel release (missing kernel.release and .ko modules in ${KERNEL_DIR})" >&2
   exit 1
 fi
@@ -239,12 +304,20 @@ shopt -u nullglob
 if [[ "${#FLAT_KOS[@]}" -gt 0 ]]; then
   cp -a "${FLAT_KOS[@]}" "${ALL_MOD_DIR}/"
 fi
+# Also collect nested .ko files if Kleaf stages modules under subdirs outside lib/modules.
+while IFS= read -r nested_ko; do
+  [[ -z "${nested_ko}" ]] && continue
+  base_ko="$(basename "${nested_ko}")"
+  if [[ ! -f "${ALL_MOD_DIR}/${base_ko}" ]]; then
+    cp -a "${nested_ko}" "${ALL_MOD_DIR}/${base_ko}"
+  fi
+done < <(find "${KERNEL_DIR}" -mindepth 2 -not -path "${KERNEL_DIR}/lib/modules/*" -type f -name '*.ko' 2>/dev/null | sort || true)
 for bfile in modules.builtin modules.builtin.modinfo modules.order; do
   if [[ -f "${KERNEL_DIR}/${bfile}" && ! -f "${ALL_MOD_DIR}/${bfile}" ]]; then
     cp -a "${KERNEL_DIR}/${bfile}" "${ALL_MOD_DIR}/"
   fi
 done
-for meta in modules.load vendor_dlkm.modules.load vendor_dlkm.modules.blocklist init.insmod.*.cfg; do
+for meta in modules.load vendor_kernel_boot.modules.load system_dlkm.modules.load vendor_dlkm.modules.load vendor_dlkm.modules.blocklist init.insmod.*.cfg; do
   for f in "${KERNEL_DIR}"/${meta}; do
     if [[ -f "${f}" ]]; then
       cp -a "${f}" "${ALL_MOD_DIR}/"
@@ -279,7 +352,9 @@ VEN_MOD_DIR="${VEN}/lib/modules/${KVER}"
 mkdir -p "${VEN_MOD_DIR}"
 
 BOOT_MOD_LIST="${REPO_ROOT}/devices/${DEVICE}/modules.boot"
-if [[ ! -f "${BOOT_MOD_LIST}" && -f "${KERNEL_DIR}/modules.load" ]]; then
+if [[ ! -f "${BOOT_MOD_LIST}" && -f "${KERNEL_DIR}/vendor_kernel_boot.modules.load" ]]; then
+  BOOT_MOD_LIST="${KERNEL_DIR}/vendor_kernel_boot.modules.load"
+elif [[ ! -f "${BOOT_MOD_LIST}" && -f "${KERNEL_DIR}/modules.load" ]]; then
   BOOT_MOD_LIST="${KERNEL_DIR}/modules.load"
 fi
 
@@ -428,10 +503,25 @@ done
 cp "${REPO_ROOT}/initramfs/init" "${GEN}/init"
 chmod 0755 "${GEN}/init"
 
-# Stamp kernel release inside generic ramdisk so os-upgrade / headless_bootimg can
-# identify module_kvers even for zero-module boot images (all boot header versions v2/v3/v4).
+if [[ "${HAS_E2FSCK}" == "1" ]]; then
+  cp "${E2FSCK_ARM64}" "${GEN}/sbin/e2fsck"
+  chmod 0755 "${GEN}/sbin/e2fsck"
+  ln -sf /sbin/e2fsck "${GEN}/sbin/fsck.ext4"
+  echo "  boot-time e2fsck     : included (${E2FSCK_ARM64})"
+fi
+# Tolerate RTC reset (e.g. 1970 epoch after a flat battery) during boot-time e2fsck -p.
+cat > "${GEN}/etc/e2fsck.conf" <<'EOF'
+[options]
+broken_system_clock = true
+EOF
+chmod 0644 "${GEN}/etc/e2fsck.conf"
+ln -sf /proc/mounts "${GEN}/etc/mtab"
+
+# Stamp kernel release and expected ext4 root volume label inside generic ramdisk.
 printf '%s\n' "${KVER}" > "${GEN}/etc/headless-kver"
 chmod 0644 "${GEN}/etc/headless-kver"
+printf '%s\n' "${ROOTFS_LABEL}" > "${GEN}/etc/headless-root-label"
+chmod 0644 "${GEN}/etc/headless-root-label"
 
 if [[ "${BOOT_HEADER_VERSION}" -lt 3 ]]; then
   # Header v2 has a single ramdisk in boot.img: merge boot modules directly into GEN.
@@ -502,6 +592,9 @@ if [[ -n "${DTB_FILES:-}" ]]; then
 fi
 
 FINAL_CMDLINE="${KERNEL_CMDLINE} headless.root_part=${ROOTFS_PARTITION}"
+if [[ -n "${ROOTFS_LABEL:-}" && "${ROOTFS_LABEL}" != "headless-root" ]]; then
+  FINAL_CMDLINE="${FINAL_CMDLINE} headless.root_label=${ROOTFS_LABEL}"
+fi
 if [[ "${SHELL_MODE}" == "1" ]]; then
   FINAL_CMDLINE="${FINAL_CMDLINE} headless.shell=1"
 fi
@@ -517,6 +610,73 @@ fi
 
 BOOTCONFIG_FILE="${STAGE_DIR}/vendor_bootconfig.txt"
 printf '%s\n' "${VENDOR_BOOTCONFIG:-}" > "${BOOTCONFIG_FILE}"
+
+# ---------------------------------------------------------------------------
+# 4b. Mandatory vermagic verification across ALL modules + packed kernel payload
+# ---------------------------------------------------------------------------
+if [[ "${ALL_KO_COUNT}" -gt 0 ]]; then
+  MODINFO_BIN="$(command -v modinfo 2>/dev/null || true)"
+  if [[ -z "${MODINFO_BIN}" && -x /usr/sbin/modinfo ]]; then
+    MODINFO_BIN="/usr/sbin/modinfo"
+  elif [[ -z "${MODINFO_BIN}" && -x /sbin/modinfo ]]; then
+    MODINFO_BIN="/sbin/modinfo"
+  fi
+  if [[ -z "${MODINFO_BIN}" ]]; then
+    echo "ERROR: modinfo not found (install kmod) — cannot verify vermagic for ${ALL_KO_COUNT} kernel module(s)" >&2
+    exit 1
+  fi
+
+  EXPECTED_VM=""
+  VM_MISMATCH=0
+  while IFS= read -r ko_path; do
+    ko_vm="$("${MODINFO_BIN}" -F vermagic "${ko_path}" 2>/dev/null | sed 's/[[:space:]]*$//' || true)"
+    if [[ -z "${ko_vm}" ]]; then
+      echo "ERROR: empty vermagic in module $(basename "${ko_path}")" >&2
+      VM_MISMATCH=$((VM_MISMATCH + 1))
+    elif [[ "${ko_vm%% *}" != "${KVER}" ]]; then
+      echo "ERROR: module $(basename "${ko_path}") vermagic release '${ko_vm%% *}' != KVER '${KVER}'" >&2
+      VM_MISMATCH=$((VM_MISMATCH + 1))
+    elif [[ -z "${EXPECTED_VM}" ]]; then
+      EXPECTED_VM="${ko_vm}"
+    elif [[ "${ko_vm}" != "${EXPECTED_VM}" ]]; then
+      echo "ERROR: module vermagic mismatch in $(basename "${ko_path}"): '${ko_vm}' != '${EXPECTED_VM}'" >&2
+      VM_MISMATCH=$((VM_MISMATCH + 1))
+    fi
+  done < <(find "${ALL_MOD_DIR}" -type f \( -name '*.ko' -o -name '*.ko.*' \) | sort)
+  if [[ "${VM_MISMATCH}" -gt 0 || -z "${EXPECTED_VM}" ]]; then
+    echo "ERROR: ${VM_MISMATCH}/${ALL_KO_COUNT} module(s) have invalid or mismatched vermagic (refusing to pack)" >&2
+    exit 1
+  fi
+
+  PACKED_KERNEL="${KERNEL_DIR}/${KERNEL_IMAGE}"
+  case "${KERNEL_IMAGE}" in
+    *.lz4)
+      if ! lz4 -dc "${PACKED_KERNEL}" | grep -aF -- "${EXPECTED_VM}" >/dev/null; then
+        echo "ERROR: packed kernel ${PACKED_KERNEL} does not match module vermagic '${EXPECTED_VM}'" >&2
+        exit 1
+      fi
+      ;;
+    *.gz)
+      if ! gzip -dc "${PACKED_KERNEL}" | grep -aF -- "${EXPECTED_VM}" >/dev/null; then
+        echo "ERROR: packed kernel ${PACKED_KERNEL} does not match module vermagic '${EXPECTED_VM}'" >&2
+        exit 1
+      fi
+      ;;
+    *.zst)
+      if ! zstd -dc "${PACKED_KERNEL}" | grep -aF -- "${EXPECTED_VM}" >/dev/null; then
+        echo "ERROR: packed kernel ${PACKED_KERNEL} does not match module vermagic '${EXPECTED_VM}'" >&2
+        exit 1
+      fi
+      ;;
+    *)
+      if ! grep -aF -- "${EXPECTED_VM}" "${PACKED_KERNEL}" >/dev/null; then
+        echo "ERROR: packed kernel ${PACKED_KERNEL} does not match module vermagic '${EXPECTED_VM}'" >&2
+        exit 1
+      fi
+      ;;
+  esac
+  echo "  vermagic verified    : ${EXPECTED_VM} (${ALL_KO_COUNT} module(s) + ${KERNEL_IMAGE})"
+fi
 
 # ---------------------------------------------------------------------------
 # 5. Pack matched boot images via mkbootimg
@@ -602,7 +762,7 @@ PY
 
   pack_vendor_boot_image() {
     local out_img="$1"
-    local mode="$2" # full | dlkm_only | plat_only
+    local mode="$2" # full | dlkm_only | plat_cmdline | vkb_dtb_only
     local vargs=(
       --header_version "${BOOT_HEADER_VERSION}"
       --pagesize "${VENDOR_BOOT_PAGESIZE}"
@@ -612,17 +772,17 @@ PY
       --tags_offset "${TAGS_OFFSET}"
       --dtb_offset "${DTB_OFFSET}"
     )
-    if [[ "${HAS_DTB_PAYLOAD}" == "1" && "${mode}" != "plat_only" ]]; then
+    if [[ "${HAS_DTB_PAYLOAD}" == "1" && "${mode}" != "plat_cmdline" ]]; then
       vargs+=(--dtb "${DTB_CAT}")
     fi
-    if [[ "${mode}" != "plat_only" ]]; then
+    if [[ "${mode}" != "vkb_dtb_only" ]]; then
       vargs+=(--vendor_cmdline "${FINAL_CMDLINE}")
     fi
     if [[ "${BOOT_HEADER_VERSION}" -ge 4 ]]; then
-      if [[ "${mode}" != "plat_only" ]]; then
+      if [[ "${mode}" != "vkb_dtb_only" ]]; then
         vargs+=(--vendor_bootconfig "${BOOTCONFIG_FILE}")
       fi
-      if [[ "${mode}" == "full" || "${mode}" == "plat_only" ]]; then
+      if [[ "${mode}" == "full" || "${mode}" == "plat_cmdline" ]]; then
         vargs+=(
           --ramdisk_type platform
           --ramdisk_name ""
@@ -639,6 +799,15 @@ PY
             --vendor_ramdisk_fragment "${STAGE_DIR}/vendor_dlkm_ramdisk.cpio.${RD_EXT}"
           )
         fi
+      elif [[ "${mode}" == "vkb_dtb_only" ]]; then
+        # Stock Pixel 10 (rango) vendor_kernel_boot packs early-boot modules as a single
+        # platform ramdisk fragment (type=1, name="") alongside DTB, with cmdline/bootconfig
+        # carried in vendor_boot.img.
+        vargs+=(
+          --ramdisk_type platform
+          --ramdisk_name ""
+          --vendor_ramdisk_fragment "${STAGE_DIR}/vendor_dlkm_ramdisk.cpio.${RD_EXT}"
+        )
       fi
     else
       vargs+=(--vendor_ramdisk "${STAGE_DIR}/vendor_dlkm_ramdisk.cpio.${RD_EXT}")
@@ -648,11 +817,17 @@ PY
   }
 
   if [[ "${HAS_VENDOR_KERNEL_BOOT}" == "1" ]]; then
-    pack_vendor_boot_image "${BOOT_OUT}/vendor_kernel_boot.img" "dlkm_only"
-    MANIFEST_ENTRIES+=("vendor_kernel_boot:vendor_kernel_boot.img")
     if [[ "${HAS_VENDOR_BOOT}" == "1" ]]; then
-      pack_vendor_boot_image "${BOOT_OUT}/vendor_boot.img" "plat_only"
+      # Split 5-partition Pixel 10 layout (verified against stock rango headers):
+      #   - vendor_boot.img        : platform ramdisk + cmdline + bootconfig (no DTB)
+      #   - vendor_kernel_boot.img : DTB + boot modules ramdisk (no cmdline/bootconfig)
+      pack_vendor_boot_image "${BOOT_OUT}/vendor_boot.img" "plat_cmdline"
       MANIFEST_ENTRIES+=("vendor_boot:vendor_boot.img")
+      pack_vendor_boot_image "${BOOT_OUT}/vendor_kernel_boot.img" "vkb_dtb_only"
+      MANIFEST_ENTRIES+=("vendor_kernel_boot:vendor_kernel_boot.img")
+    else
+      pack_vendor_boot_image "${BOOT_OUT}/vendor_kernel_boot.img" "dlkm_only"
+      MANIFEST_ENTRIES+=("vendor_kernel_boot:vendor_kernel_boot.img")
     fi
   elif [[ "${HAS_VENDOR_BOOT}" == "1" ]]; then
     pack_vendor_boot_image "${BOOT_OUT}/vendor_boot.img" "full"
@@ -778,6 +953,19 @@ PY
 
 # Archive complete signed/built module tree for Phase 2 Debian rootfs.
 tar --zstd -cf "${BOOT_OUT}/modules-${KVER}.tar.zst" -C "${ALL_MOD_ROOT}" lib
+
+# Emit SHA256SUMS.txt covering all packed boot images, manifest, and modules archive so
+# both local bundles and CI release bundles pass strict WebUSB inner-checksum verification.
+(
+  cd "${BOOT_OUT}"
+  sum_files=()
+  for f in boot.img init_boot.img vendor_boot.img vendor_kernel_boot.img dtbo.img boot-manifest.json "modules-${KVER}.tar.zst"; do
+    [[ -f "${f}" ]] && sum_files+=("${f}")
+  done
+  if [[ "${#sum_files[@]}" -gt 0 ]]; then
+    sha256sum "${sum_files[@]}" > SHA256SUMS.txt
+  fi
+)
 
 rm -rf "${STAGE_DIR}"
 echo "=== Boot images ready in ${BOOT_OUT} ==="

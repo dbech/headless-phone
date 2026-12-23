@@ -1,0 +1,55 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: headless-phone <headless-phone@localhost>
+Date: Tue, 8 Dec 2026 00:00:00 +0000
+Subject: [PATCH] ipc: export init_ipc_ns and put_ipc_ns for modular rust_binder with CONFIG_IPC_NS=y
+
+Stock Android GKI 6.18 builds with CONFIG_IPC_NS=n and
+CONFIG_ANDROID_BINDER_IPC_RUST=m. Enabling CONFIG_IPC_NS=y (required by
+Docker / Linux container runtimes) causes rust_binder.ko to call the
+out-of-line put_ipc_ns() and reference init_ipc_ns, failing modpost with
+undefined symbols. Export both symbols with EXPORT_SYMBOL_GPL().
+---
+ ipc/msgutil.c   | 2 ++
+ ipc/namespace.c | 2 ++
+ 2 files changed, 4 insertions(+)
+
+diff --git a/ipc/msgutil.c b/ipc/msgutil.c
+index 000000000000..111111111111 100644
+--- a/ipc/msgutil.c
++++ b/ipc/msgutil.c
+@@ -5,6 +5,7 @@
+  */
+ 
+ #include <linux/spinlock.h>
++#include <linux/export.h>
+ #include <linux/init.h>
+ #include <linux/security.h>
+ #include <linux/slab.h>
+@@ -35,6 +36,7 @@ struct ipc_namespace init_ipc_ns = {
+ #endif
+ 	.ns.ns_type = ns_common_type(&init_ipc_ns),
+ };
++EXPORT_SYMBOL_GPL(init_ipc_ns);
+ 
+ struct msg_msgseg {
+ 	struct msg_msgseg *next;
+diff --git a/ipc/namespace.c b/ipc/namespace.c
+index 000000000000..111111111111 100644
+--- a/ipc/namespace.c
++++ b/ipc/namespace.c
+@@ -5,6 +5,7 @@
+  */
+ 
+ #include <linux/ipc.h>
++#include <linux/export.h>
+ #include <linux/msg.h>
+ #include <linux/ipc_namespace.h>
+ #include <linux/rcupdate.h>
+@@ -209,6 +210,7 @@ void put_ipc_ns(struct ipc_namespace *ns)
+ 			schedule_work(&free_ipc_work);
+ 	}
+ }
++EXPORT_SYMBOL_GPL(put_ipc_ns);
+ 
+ static struct ns_common *ipcns_get(struct task_struct *task)
+ {

@@ -1,0 +1,31 @@
+[Unit]
+Description=Sony Xperia QMI compatibility responder for Qualcomm MPSS
+Documentation=https://github.com/dbech/headless-phone
+ConditionPathExists=/sys/firmware/devicetree/base/compatible
+After=mount-vendor.service pd-mapper.service
+Before=rmtfs.service
+
+[Service]
+Type=notify
+ExecCondition=/usr/local/sbin/sony-qmi-compat --check-device
+ExecStart=/usr/local/sbin/sony-qmi-compat
+Restart=on-failure
+RestartSec=2
+DynamicUser=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictAddressFamilies=AF_QIPCRTR AF_UNIX
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

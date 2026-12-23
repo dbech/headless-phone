@@ -1,0 +1,59 @@
+From: headless-phone <headless-phone@local>
+Subject: [PATCH] kbuild: keep randstruct_hash.h in sync with localversion on Kleaf local cache builds
+
+Under Kleaf --config=local, kernel_config runs syncconfig before localversion
+is copied into OUT_DIR, generating a random include/generated/randstruct_hash.h
+that is later rsynced over OUT_DIR/include/ at the start of kernel_build and
+modules_prepare. On incremental cache rebuilds where scripts/basic/randstruct.seed
+already exists with a matching .cmd, if_changed skips re-running
+gen-randstruct-seed.sh, leaving Image and external .ko modules compiled with
+mismatched RANDSTRUCT_HASHED_SEED vermagics.
+
+Always invoke gen-randstruct-seed.sh for randstruct.seed, but only rewrite
+randstruct.seed or randstruct_hash.h when their contents actually change so
+incremental builds stay fast and Image + in-tree + out-of-tree modules always
+agree on RANDSTRUCT_HASHED_SEED.
+---
+ scripts/basic/Makefile       |  2 +-
+ scripts/gen-randstruct-seed.sh | 17 +++++++++++++----
+ 2 files changed, 14 insertions(+), 5 deletions(-)
+
+diff --git a/scripts/basic/Makefile b/scripts/basic/Makefile
+index 448f3d016147..5f8a2b1c9d0e 100644
+--- a/scripts/basic/Makefile
++++ b/scripts/basic/Makefile
+@@ -14,7 +14,7 @@ cmd_create_randstruct_seed = \
+ 		$@ $(objtree)/include/generated/randstruct_hash.h \
+ 		'$(call escsq,$(randstruct-localversion))'
+ $(obj)/randstruct.seed: $(gen-randstruct-seed) FORCE
+-	$(call if_changed,create_randstruct_seed)
++	$(call cmd,create_randstruct_seed)
+ always-$(CONFIG_RANDSTRUCT) += randstruct.seed
+ 
+ # integer-wrap: if the .scl file changes, we need to do a full rebuild.
+diff --git a/scripts/gen-randstruct-seed.sh b/scripts/gen-randstruct-seed.sh
+index 67221a5b185b..a4c3e2f1b0d9 100755
+--- a/scripts/gen-randstruct-seed.sh
++++ b/scripts/gen-randstruct-seed.sh
+@@ -3,9 +3,18 @@
+ 
+ if [ -n "$3" ]; then
+ 	SEED=$(printf %s "$3" | sha256sum | cut -d" " -f1)
++elif [ -s "$1" ]; then
++	SEED=$(cat "$1")
+ else
+ 	SEED=$(od -A n -t x8 -N 32 /dev/urandom | tr -d ' \n')
+ fi
+-echo "$SEED" > "$1"
+-HASH=$(echo -n "$SEED" | sha256sum | cut -d" " -f1)
+-echo "#define RANDSTRUCT_HASHED_SEED \"$HASH\"" > "$2"
++HASH=$(printf %s "$SEED" | sha256sum | cut -d" " -f1)
++HASH_LINE="#define RANDSTRUCT_HASHED_SEED \"$HASH\""
++
++if [ ! -f "$1" ] || [ "$(cat "$1" 2>/dev/null)" != "$SEED" ]; then
++	rm -f "$1" && printf '%s\n' "$SEED" > "$1"
++fi
++if [ ! -f "$2" ] || [ "$(cat "$2" 2>/dev/null)" != "$HASH_LINE" ]; then
++	mkdir -p "$(dirname "$2")"
++	rm -f "$2" && printf '%s\n' "$HASH_LINE" > "$2"
++fi

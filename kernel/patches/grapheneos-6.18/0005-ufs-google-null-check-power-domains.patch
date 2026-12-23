@@ -1,0 +1,47 @@
+From: headless-phone <headless-phone@local>
+Subject: [PATCH] ufs: google: guard NULL power-domain pointers in ufs_google_detach_power_domains
+
+In ufs_google_init(), host->cpu_top_cl is optional and explicitly set to NULL
+when dev_pm_domain_attach_by_name(hba->dev, "cpu_top_cl") fails or is absent in
+the device tree (e.g., Pixel 10 Pro Fold rango). However, if a later step such as
+ufs_google_setup_devfreqs() returns -EPROBE_DEFER, ufs_google_detach_power_domains()
+unconditionally calls pm_runtime_disable(host->cpu_top_cl) and
+dev_pm_domain_detach(host->cpu_top_cl, true), causing an immediate NULL pointer
+dereference inside _raw_spin_lock_irq().
+
+Check each power-domain pointer before disabling runtime PM and detaching it.
+---
+diff --git a/private/google-modules/soc/rdo/drivers/ufs/ufs-google.c b/private/google-modules/soc/rdo/drivers/ufs/ufs-google.c
+index c077d6ba..eec29ff7 100644
+--- a/private/google-modules/soc/rdo/drivers/ufs/ufs-google.c
++++ b/private/google-modules/soc/rdo/drivers/ufs/ufs-google.c
+@@ -729,14 +729,23 @@ static void ufs_google_detach_power_domains(struct ufs_google_host *host)
+ 	if (!(host->caps & GCAP_RSC_UFS_PD))
+ 		return;
+ 
+-	pm_runtime_disable(host->ufs_pd);
+-	dev_pm_domain_detach(host->ufs_pd, true);
++	if (host->ufs_pd) {
++		pm_runtime_disable(host->ufs_pd);
++		dev_pm_domain_detach(host->ufs_pd, true);
++		host->ufs_pd = NULL;
++	}
+ 
+-	pm_runtime_disable(host->ufs_prep_pd);
+-	dev_pm_domain_detach(host->ufs_prep_pd, true);
++	if (host->ufs_prep_pd) {
++		pm_runtime_disable(host->ufs_prep_pd);
++		dev_pm_domain_detach(host->ufs_prep_pd, true);
++		host->ufs_prep_pd = NULL;
++	}
+ 
+-	pm_runtime_disable(host->cpu_top_cl);
+-	dev_pm_domain_detach(host->cpu_top_cl, true);
++	if (host->cpu_top_cl) {
++		pm_runtime_disable(host->cpu_top_cl);
++		dev_pm_domain_detach(host->cpu_top_cl, true);
++		host->cpu_top_cl = NULL;
++	}
+ }
+ 
+ static void ufs_google_init_caps(struct ufs_hba *hba)
