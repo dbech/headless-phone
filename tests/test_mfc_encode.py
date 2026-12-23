@@ -1822,7 +1822,7 @@ class TestMockedMfcEncodeLifecycle(unittest.TestCase):
             "streamon-output": [(mfc.VIDIOC_STREAMON, out)],
             "qbuf-output": [(mfc.DMA_BUF_IOCTL_SYNC, None)] * 2 + [(mfc.VIDIOC_QBUF, out)],
         }
-        self.assertEqual(tuple(steps), mfc.PROBE_STAGES)
+        self.assertEqual((*steps, "streamon-empty"), mfc.PROBE_STAGES)
         expected = []
         with tempfile.TemporaryDirectory() as td:
             src = pathlib.Path(td) / "input.nv12"
@@ -1855,6 +1855,31 @@ class TestMockedMfcEncodeLifecycle(unittest.TestCase):
                         self.assertIn("ok VIDIOC_REQBUFS OUTPUT count=2", log)
                         self.assertIn("ok VIDIOC_REQBUFS CAPTURE count=3", log)
                         self.assertEqual(drv.mmaps_by_fd, {})
+
+    def test_iris_empty_probe_starts_both_ports_without_user_buffers(self) -> None:
+        out, cap = mfc.V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE, mfc.V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE
+        on, off = mfc.VIDIOC_STREAMON, mfc.VIDIOC_STREAMOFF
+        args = self._iris_args + ["--stop-after", "streamon-empty"]
+        both = [(on, cap), (on, out), (off, out), (off, cap)]
+        for failure, expected in (
+            (None, both),
+            ((on, cap), [(on, cap)]),
+            ((on, out), [(on, cap), (on, out), (off, cap)]),
+            ((off, out), both),
+            ((off, cap), both),
+        ):
+            with self.subTest(failure=failure):
+                drv = self._iris_driver(fail=failure)
+                with mock.patch.object(mfc, "open", create=True, side_effect=AssertionError("media open")):
+                    rc, log = self._run_iris_cli(drv, args)
+                self.assertEqual(rc, 0 if failure is None else 1, log)
+                self.assertEqual([v for k, v in drv.events if k == "open"], ["/dev/video1"])
+                self.assertEqual(drv.mmaps_by_fd, {})
+                self.assertTrue(all(req not in (mfc.DMA_HEAP_IOCTL_ALLOC, mfc.VIDIOC_QBUF) for req, _ in drv.calls))
+                start = drv.calls.index((mfc.VIDIOC_REQBUFS, out))
+                self.assertEqual(drv.calls[start:], [(mfc.VIDIOC_REQBUFS, out), (mfc.VIDIOC_REQBUFS, cap)] + expected)
+                self.assertIn("ok video close", log)
+                self.assertEqual("probe complete streamon-empty" in log, failure is None)
 
     def test_iris_capture_probe_stops_on_allocation_queue_or_stream_failure(self) -> None:
         cap = mfc.V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE

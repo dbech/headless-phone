@@ -1264,7 +1264,7 @@ class _CaptureSlot:
 # encoder context before reporting success, including any active STREAMOFFs.
 PROBE_STAGES = (
     "formats", "controls", "reqbufs-output", "reqbufs", "qbuf-capture",
-    "streamon-capture", "streamon-output", "qbuf-output",
+    "streamon-capture", "streamon-output", "qbuf-output", "streamon-empty",
 )
 _IOCTL_NAMES = {
     value: name for name, value in globals().items()
@@ -1501,6 +1501,36 @@ class ExynosMfcEncoder:
         self._ioctl(self._video_fd, VIDIOC_QBUF, buf)
         self._queued_cap_count += 1
 
+    def _open_dma_heap(self) -> None:
+        if self.trace:
+            self.trace.mark("begin heap open")
+            self.trace.check()
+        try:
+            self._heap_fd = os.open(self.dma_heap, os.O_RDWR | O_CLOEXEC)
+        except OSError as exc:
+            if self.trace:
+                self.trace.mark(f"error heap open errno={exc.errno}")
+            raise
+        if self.trace:
+            self.trace.mark("ok heap open")
+
+    def _allocate_buffers(self, out_count: int, cap_count: int) -> None:
+        for idx in range(out_count):
+            y_fd, y_mm = self._alloc_dmabuf(self.y_alloc)
+            if self._out_num_planes == 2:
+                uv_fd, uv_mm = self._alloc_dmabuf(self.uv_alloc)
+                self._out_slots.append(_OutputSlot(index=idx, y_fd=y_fd, y_mm=y_mm, uv_fd=uv_fd, uv_mm=uv_mm))
+            else:
+                self._out_slots.append(_OutputSlot(index=idx, y_fd=y_fd, y_mm=y_mm))
+            self._free_out.append(idx)
+
+        for idx in range(cap_count):
+            cap_fd, cap_mm = self._alloc_dmabuf(self.cap_alloc)
+            slot = _CaptureSlot(index=idx, fd=cap_fd, mm=cap_mm, alloc_size=self.cap_alloc)
+            self._cap_slots.append(slot)
+            self._qbuf_cap(slot)
+            self._checkpoint("qbuf-capture")
+
     def open(self) -> None:
         """Open V4L2 encoder and DMA-BUF heap, negotiate formats, and start streaming."""
         if ctypes.sizeof(ctypes.c_void_p) == 8:
@@ -1530,19 +1560,12 @@ class ExynosMfcEncoder:
             self.card_name = cap.card.decode("utf-8", errors="replace").rstrip("\x00")
             self._log(f"opened {self.device}: driver={self.driver_name!r} card={self.card_name!r}")
 
-            if self.trace:
-                if self.trace.stop_after and (self.driver_name, self.card_name) != ("iris_driver", "Iris Encoder"):
-                    raise RuntimeError("expected the Iris encoder")
-                self.trace.mark("begin heap open")
-                self.trace.check()
-            try:
-                self._heap_fd = os.open(self.dma_heap, os.O_RDWR | O_CLOEXEC)
-            except OSError as exc:
-                if self.trace:
-                    self.trace.mark(f"error heap open errno={exc.errno}")
-                raise
-            if self.trace:
-                self.trace.mark("ok heap open")
+            stop_after = self.trace.stop_after if self.trace else None
+            if stop_after and (self.driver_name, self.card_name) != ("iris_driver", "Iris Encoder"):
+                raise RuntimeError("expected the Iris encoder")
+            empty_queues = stop_after == "streamon-empty"
+            if not empty_queues:
+                self._open_dma_heap()
 
             # Strict MFC v14 rule #1: OUT_MPLANE S_FMT MUST precede CAP_MPLANE S_FMT.
             # Iris silently substitutes its default dimensions for unsupported NM12.
@@ -1809,21 +1832,10 @@ class ExynosMfcEncoder:
                 raise RuntimeError("driver allocated 0 CAPTURE buffers")
             self._checkpoint("reqbufs")
 
-            for idx in range(req_out.count):
-                y_fd, y_mm = self._alloc_dmabuf(self.y_alloc)
-                if self._out_num_planes == 2:
-                    uv_fd, uv_mm = self._alloc_dmabuf(self.uv_alloc)
-                    self._out_slots.append(_OutputSlot(index=idx, y_fd=y_fd, y_mm=y_mm, uv_fd=uv_fd, uv_mm=uv_mm))
-                else:
-                    self._out_slots.append(_OutputSlot(index=idx, y_fd=y_fd, y_mm=y_mm))
-                self._free_out.append(idx)
-
-            for idx in range(req_cap.count):
-                cap_fd, cap_mm = self._alloc_dmabuf(self.cap_alloc)
-                slot = _CaptureSlot(index=idx, fd=cap_fd, mm=cap_mm, alloc_size=self.cap_alloc)
-                self._cap_slots.append(slot)
-                self._qbuf_cap(slot)
-                self._checkpoint("qbuf-capture")
+            # Iris can start with no queued buffers. Isolate both port transitions
+            # without handing the firmware any user DMA-BUF mappings.
+            if not empty_queues:
+                self._allocate_buffers(req_out.count, req_cap.count)
 
             cap_type = ctypes.c_int32(V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)
             self._ioctl(self._video_fd, VIDIOC_STREAMON, cap_type)
@@ -1833,7 +1845,7 @@ class ExynosMfcEncoder:
             out_type = ctypes.c_int32(V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE)
             self._ioctl(self._video_fd, VIDIOC_STREAMON, out_type)
             self._out_streaming = True
-            self._checkpoint("streamon-output")
+            self._checkpoint("streamon-empty" if empty_queues else "streamon-output")
         except BaseException:
             self.close()
             raise
@@ -2459,6 +2471,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
                         help="Trace raw V4L2 calls to stderr (requires --raw-nv12 and explicit --device).")
     parser.add_argument("--stop-after", choices=PROBE_STAGES,
                         help="Trace Iris setup, stop at this stage, then close. Omit --output. "
+                             "streamon-empty starts both queues without allocating or queuing DMA-BUFs. "
                              "Only qbuf-output takes --input (one raw frame).")
     parser.add_argument("-v", "--verbose", action="store_true", help="Log V4L2/MFC negotiation details to stderr.")
     return parser
