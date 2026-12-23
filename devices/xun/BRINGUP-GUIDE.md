@@ -4,7 +4,9 @@ This guide is written for **both a human contributor and an AI coding agent** ta
 
 > **Check your hardware first!** This profile targets the **11-inch Xiaomi Redmi Pad SE (2023, codename `xun`, Qualcomm Snapdragon 680 / SM6225)**. It is **not** for the **Redmi Pad SE 8.7** (2024, codenames `flare` Wi-Fi / `spark` 4G, MediaTek Helio G85). Do not flash `xun` images onto `flare` or `spark`.
 
-Everything that can be prepared and verified without physical hardware is already wired up on this branch. Follow the phases below in order. **Do not skip safety checks**, and **never promote `xun` out of `experimental` until every applicable check in Phase 4 passes on real hardware** (see [`docs/device-parity-checklist.md`](../../docs/device-parity-checklist.md)).
+The [8 GB test results](README.md#hardware-status) cover a boot from RAM with a local initramfs change to mount Debian from a directory on `userdata`. The full install and hardware checks below are still required on the 8 GB model. The 4 and 6 GB models remain untested and are optional for this contribution.
+
+Follow the phases in order. Keep `xun` experimental until all applicable checks in the [device parity checklist](../../docs/device-parity-checklist.md) pass on real hardware.
 
 ---
 
@@ -38,7 +40,7 @@ Everything that can be prepared and verified without physical hardware is alread
 | Codename / Models | `xun` (`23073RPBFG` Global, `23073RPBFC` China) | Confirm `fastboot getvar product` == `xun` |
 | SoC / Platform | Qualcomm Snapdragon 680 (`SM6225`, platform `khaje` / `bengal`) | Confirm `ro.board.platform` |
 | PMIC | `PM6125` (`qcom,pmic-id = <0x2d 0 0 0>`) | Verify regulators & RTC |
-| RAM | 4 GB / 6 GB / 8 GB LPDDR4X | 8 GB verified. The boot shim takes the size from ABL; check `grep '^MemTotal:' /proc/meminfo` on 4/6 GB |
+| RAM | 4 GB / 6 GB / 8 GB LPDDR4X | The shim reads the RAM map from ABL. Only the 8 GB model has booted in testing. |
 | Storage | Internal eMMC 5.1 (mainline `4744000.mmc`, `mmcblk0` or `mmcblk1`; stock Android `4744000.sdhci`) + microSD (`4784000.mmc`, CD GPIO 88 active-low) | Verify `readlink -f /sys/class/block/mmcblk[01]` contains `4744000.mmc` and `PARTNAME=userdata`, `super`, `modem_<slot>`, `bluetooth_<slot>` |
 | USB-C Controller | `4e00000.dwc3` (**USB 2.0 High-Speed**, fixed peripheral for Stage 1/2) + `WUSB3801` CC (`4a84000.i2c@0x60`, deferred to Phase 4) | Verify `/dev/ttyGS0` gadget first; wire + verify role switching & VBUS before USB-C Ethernet |
 | Charger / Gauge | `BQ2589X`-class IC (`4a84000.i2c@0x6a`, deferred to Phase 4) + `SH366101` fuel gauge (`4a88000.i2c@0x55`) | Identify adapter by sysfs path (`4a84000.i2c`) and run targeted read-only `i2cget` in Phase 4 before adding charger DT node |
@@ -47,7 +49,7 @@ Everything that can be prepared and verified without physical hardware is alread
 | Display / Backlight | 11" 1200×1920 IPS LCD + `KTZ8866` backlight (`i2c1@0x11`, `hwen` TLMM GPIO 102) | Confirm the backlight goes dark once Debian starts, and that `display-ctl` works |
 | Boot Layout | Android Header v4: `boot` (128 MiB) + `init_boot` (8 MiB) + `vendor_boot` (96 MiB) + `dtbo` (24 MiB) | Sizes read from an 8 GB tablet; compare with your own `fastboot getvar all` |
 | USB Fastboot ID | `18d1:d00d` (Xiaomi Qualcomm ABL fastboot) | Confirm in `lsusb` / Device Manager |
-| A/B Boot Control | Qualcomm GPT A/B (`gpt-ab` in `headless_bootctrl.py`) | **Keep `BOOTCTRL_BACKEND="none"` until Phase 4!** |
+| A/B Boot Control | Qualcomm GPT A/B (`gpt-ab` in `headless_bootctrl.py`) | **Keep `BOOTCTRL_BACKEND="none"` while experimental.** |
 
 ### Non-Negotiable Safety Rules
 1. **NEVER re-lock the bootloader** (`fastboot oem lock` / `fastboot flashing lock`) while any modified image (`boot`, `init_boot`, `vendor_boot`, `dtbo`, or disabled `vbmeta`) is flashed. Re-locking Xiaomi devices with modified partitions bricks the device into recovery/EDL!
@@ -137,7 +139,7 @@ Compare `build/triage/<serial>/fastboot-getvar-all-*.txt` and `triage.py --inspe
 1. **Partition sizes:** An 8 GB tablet reports `boot` = `134217728` (128 MiB), `init_boot` = `8388608` (8 MiB), `vendor_boot` = `100663296` (96 MiB) and `dtbo` = `25165824` (24 MiB). If yours differ, update `*_PARTITION_SIZE` in `devices/xun/device.env` to match your live `fastboot getvar partition-size:*` values (and run `cd web && pnpm run sync-devices`).
 2. **Header metadata (`OS_VERSION`, `OS_PATCH_LEVEL`):** Match your stock `boot.img` / `init_boot.img` if ABL checks header fields.
 3. **AVB hash footers (`AVB_HASH_FOOTER`):** Defaults to `"0"` (matching community `xun` Header v4 boots with disabled `vbmeta`). If your HyperOS ABL rejects unsigned images even after flashing disabled `vbmeta` (`flags=3`), verify exact live partition sizes first, then set `AVB_HASH_FOOTER="1"` in `devices/xun/device.env` (and re-run `initramfs/build.sh xun` + `cd web && pnpm run sync-devices`).
-4. **Confirm your inactive test slot:** Use the `STOCK_SLOT` and `TEST_SLOT` variables recorded in Phase 0 (`TEST_SLOT` is always the opposite inactive slot of `STOCK_SLOT`) throughout Stages 1 and 2. *(The WebUSB installer recommends the inactive slot on first install while the active stock slot is marked `slot-successful=yes`, and keeps targeting your unmarked `TEST_SLOT` on reconnect after Stage 1.)*
+4. **Confirm your test slot.** Keep the `STOCK_SLOT` and `TEST_SLOT` values recorded in Phase 0. Flashing Stage 1 activates the initially inactive `TEST_SLOT`. Recomputing the inactive slot afterwards would target the stock boot partitions.
 
 ---
 
@@ -240,7 +242,7 @@ dmesg | grep -iE 'sdhci|mmc|dwc3|pm6125|ramoops|err|fail' | tail -n 60
 The screen stays on in this shell and shows the kernel log; it is Debian that turns it off (Phase 3).
 
 ### Stage 1 Troubleshooting Notes
-- **Back to stock Android anytime:** Hold **Volume Down + Power** until FASTBOOT appears, then switch back to your untouched `${STOCK_SLOT}` recorded in Phase 0:
+- **Return to Android only while its shared `userdata` is intact.** During Stage 1, hold **Volume Down + Power** until FASTBOOT appears, then switch back to the untouched `${STOCK_SLOT}` recorded in Phase 0.
   ```bash
   fastboot --set-active="${STOCK_SLOT}" && fastboot reboot
   ```
@@ -255,15 +257,21 @@ The screen stays on in this shell and shows the kernel log; it is Debian that tu
 
 ## Phase 3: Stage 2 Full Debian 13 + Docker Cold Boot
 
-Once Stage 1 (`SHELL_MODE=1`) gives you a clean `headless-initramfs#` shell with confirmed DTB, full RAM (`grep '^MemTotal:' /proc/meminfo`), and eMMC (`4744000.mmc` with `PARTNAME=userdata` and `PARTNAME=super`) visible:
+First verify the DTB, full RAM and eMMC partitions in the Stage 1 USB shell. With `BOOTCTRL_BACKEND="none"`, check `slot-retry-count` and `slot-successful` for the test slot in fastboot before repeated boots or updates. Follow the [Stage 7 retry instructions](../../docs/device-parity-checklist.md#stage-7--live-cold-boot-hardware-verification-hygiene-tests-review--release) to avoid falling back to Android. Never accept an Android factory reset prompt after installing Debian.
 
-1. **Back up Android data!** Writing `--userdata` replaces the shared `userdata` partition across both A/B slots (even though `${STOCK_SLOT}`'s boot images stay intact).
-2. Build production boot images (`SHELL_MODE=0`) and the Debian 13 arm64 + Docker rootfs (via CI `workflow_dispatch` with `device=xun`, `shell_mode=0`, or locally):
+1. **Only proceed on a backed-up tablet whose owner agrees to erase it.** Both the CLI install and the WebUSB install overwrite `userdata`, which Android shares across both slots. Leave the boot partitions on `${STOCK_SLOT}` untouched.
+2. Build production boot images and the Debian 13 arm64 + Docker rootfs locally.
    ```bash
    SHELL_MODE=0 initramfs/build.sh xun
    rootfs/build.sh xun
    ```
-3. Flash boot images + Debian rootfs to your inactive `${TEST_SLOT}` (seeding Wi-Fi + SSH key using the raw `.ext4` image — recommended for initial bring-up since USB-C starts in fixed peripheral gadget mode):
+   For CI builds (`device=xun`, `shell_mode=0`), verify both artifacts' checksums and unpack the production boot bundle as in Phase 2. Decompress `userdata-xun.simg.zst` with `zstd -d` and convert the sparse image with `simg2img` to `out/xun/rootfs/rootfs-xun.ext4`.
+
+   The initramfs build recreates `out/xun/boot/`. Generate `vbmeta` again after building or unpacking the production images.
+   ```bash
+   python3 tools/avb_footer.py make-vbmeta-disabled --output out/xun/boot/vbmeta-disabled.img
+   ```
+3. Return to bootloader fastboot. Use the same `${TEST_SLOT}` recorded in Phase 0, even if Stage 1 made it active. Preview the plan with your Wi-Fi and SSH settings. Check every target before removing `--dry-run` to flash.
    ```bash
    python3 tools/flash.py \
      --boot-dir out/xun/boot \
@@ -274,10 +282,10 @@ Once Stage 1 (`SHELL_MODE=1`) gives you a clean `headless-initramfs#` shell with
      --wifi-ssid "YourNetwork" \
      --wifi-psk "YourPassphrase" \
      --ssh-key ~/.ssh/id_ed25519.pub \
-     --reboot
+     --dry-run --reboot
    ```
    *(You can also log in directly over the `/dev/ttyGS0` USB serial gadget console at any time!)*
-4. Connect over SSH (`ssh pixel@xun-node1.local` or `ssh pixel@xun-<last6>.local`, or log in via `/dev/ttyGS0` USB serial console) and verify core boot health:
+4. After first boot completes, shut down and start from power-off. Connect over SSH (`ssh pixel@xun-node1.local`) and verify core boot health without manual mounts or module loads.
    ```bash
    uname -a
    systemctl --failed                                # Target: 0 failed units
@@ -297,7 +305,14 @@ Once Stage 1 (`SHELL_MODE=1`) gives you a clean `headless-initramfs#` shell with
 
 ## Phase 4: Hardware Parity Verification & Follow-Up Tuning
 
-Work through every applicable subsystem in [`docs/device-parity-checklist.md`](../../docs/device-parity-checklist.md):
+Work through every applicable subsystem in [`docs/device-parity-checklist.md`](../../docs/device-parity-checklist.md). Record the commit and redacted results. The following checks require working drivers and real operations on the tablet.
+
+- **Video** — Resolve the [Venus probe failure](README.md#video-codec). Encode a clip with `mfc-encode`, inspect it with `ffprobe`, then decode it with `mfc-decode` and verify the frame count.
+- **Audio** — Verify speaker playback and microphone recording with `audio-ctl`. Play back the recording and confirm the mixer state is restored.
+- **Battery level** — Verify that `power-metrics` reports a percentage that changes as the battery charges or discharges. Check voltage too. The `os-upgrade` battery check needs both `capacity` and `voltage_now`.
+- **Vibration** — Use `sudo haptics-ctl buzz` and confirm that the motor vibrates and stops. If the board appears to lack a motor, report the board evidence for review. A missing device tree node alone cannot establish this.
+
+Also collect these diagnostics after a cold boot.
 
 ```bash
 # 1. Unified hardware dashboard
@@ -361,14 +376,19 @@ sudo bash examples/frigate/setup.sh --no-camera --dry-run
    - Battery percentage (`capacity`) on `xun` comes from the SinoWealth **SH366101** fuel gauge on `i2c2` (`4a88000.i2c@0x55`), which does not yet have an upstream driver in `stable-sm6225`.
 3. **microSD Card-Detect Polarity (`sdhc_2`, GPIO 88):** Configured with `cd-gpios = <&tlmm 88 GPIO_ACTIVE_LOW>` and `sdhci-caps-mask = <0x00000002 0x00000000>` matching the working community `xun` DTS. Verify boot with no card inserted, live insertion, and live removal; adjust polarity if your board revision differs.
 4. **PM6125 Power-Off (`qcom-pon`):** Test `sudo poweroff`. If `poweroff` reboots the tablet instead of powering off (PMIC `PS_HOLD` default reset behavior), check whether `qcom-pon` needs `PON_PS_HOLD_RST_CTL` configured for `SHUTDOWN` before `PS_HOLD` release.
-5. **Audio (Optional — WCD937x + 4× FS1815 amps):** `xun` uses WCD937x over SoundWire + four FourSemi FS1815 I2C speaker amplifiers (`i2c1@0x34/0x35`, `i2c2@0x34/0x35`) behind ADSP AudioReach (`q6apm`). Leave audio deferred until core server bring-up is rock-solid, then wire `audio-ctl` if needed.
-6. **A/B Boot Control (`gpt-ab`):** Keep `BOOTCTRL_BACKEND="none"` until you explicitly inspect live GPT partition attribute bits with `sudo mark-boot-ok --backend gpt-ab --inspect`, verify `slot-successful:<slot>` flips cleanly across reboots, and pin your exact tested `version-bootloader` in `BOOTCTRL_ALLOW_BOOTLOADERS`.
+5. **Audio** — Check the WCD937x SoundWire codec and four FourSemi FS1815 I2C speaker amplifiers (`i2c1@0x34/0x35`, `i2c2@0x34/0x35`) behind ADSP AudioReach (`q6apm`) when wiring `audio-ctl`.
+
+### Same-slot update, rollback and WebUSB install
+
+1. Put the matching production boot and system bundles on the tablet in one directory. Include both entries from the CI artifacts' outer checksum files in a single `SHA256SUMS.txt` there.
+2. Run `sudo os-upgrade apply --slot-policy same-slot --require-checksums --bundle-dir <directory>`. Cold boot and verify the update. Run `sudo os-upgrade rollback --reboot`, then start from power-off and verify the previous kernel and modules.
+3. Install the local boot and rootfs bundles through WebUSB in Chromium from the Cloudflare Pages HTTPS branch preview. Check the flash plan targets the original test slot. **This erases shared `userdata` again.** Confirm a clean cold boot and login with the seeded SSH key.
 
 ---
 
 ## Phase 5: Promoting `xun` & Submitting Your PR
 
-Once live hardware testing succeeds:
+Once live hardware testing succeeds, follow Stage 7 for promotion. Same-slot OTA can keep `BOOTCTRL_BACKEND="none"`. Enabling `gpt-ab` requires separate hardware qualification, including read-only inspection with `sudo mark-boot-ok --backend gpt-ab --inspect`, controlled write and read-back tests, and pinning the tested bootloader version.
 
 1. Update [`devices/xun/device.env`](device.env) with any reconciled partition sizes, `FASTBOOT_PRODUCTS`, kernel patches, and `BOOTCTRL_*` settings.
 2. Record the live results in `devices/xun/hardware-verification.json`, set `DEVICE_VERIFICATION_STATUS="verified"` in `device.env`, update `statusLabel`/`statusSummary` in [`web/scripts/sync-devices.mjs`](../../web/scripts/sync-devices.mjs), and run `python3 tools/verify_device_profiles.py && (cd web && pnpm run sync-devices)`. A real browser WebUSB install has to pass first (see [`AGENTS.md`](../../AGENTS.md)).
