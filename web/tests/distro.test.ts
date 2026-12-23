@@ -1,0 +1,102 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { describe, expect, it } from "vitest";
+import { buildDeviceProfile, DEVICE_METADATA, parseEnvFile } from "../scripts/sync-devices.mjs";
+import { getDeviceProfile, getEffectiveVerificationStatus } from "../src/types/devices";
+import { createInitialImageFlowState, imageFlowReducer, imageSelectionProblem } from "../src/types/image-selection";
+
+const profile = { KERNEL_BACKEND: "mainline", SUPPORTED_DISTROS: "debian arch" };
+const verified = { ...profile, ARCH_VERIFICATION_STATUS: "verified" };
+
+describe("per-OS device verification", () => {
+  it("parses panel variants and literal OS flags, preserving the Debian-only default", () => {
+    expect(buildDeviceProfile("fake", {}).supportedDistros).toEqual(["debian"]);
+    const device = buildDeviceProfile("xun", {
+      ...profile,
+      DTB_FILES: "qcom/sm6225-xiaomi-xun.dtb",
+      EXTRA_DTB_FILES: "qcom/sm6225-xiaomi-xun-boe.dtb",
+      PANEL_DTBS: "huaxing=qcom/sm6225-xiaomi-xun.dtb boe=qcom/sm6225-xiaomi-xun-boe.dtb",
+    }, { enforceGate: true });
+    expect(device.supportedDistros).toEqual(["debian", "arch"]);
+    expect(device.distroVerificationStatus).toEqual({ debian: "experimental", arch: "experimental" });
+    expect(device.supportsKdeDesktop).toBe(true);
+    expect(device.panelVariants).toEqual({ huaxing: "qcom/sm6225-xiaomi-xun.dtb", boe: "qcom/sm6225-xiaomi-xun-boe.dtb" });
+    for (const value of ["", "arch linux", "debian,arch", "arch arch", "debian\u00a0arch"]) {
+      expect(() => buildDeviceProfile("fake", { SUPPORTED_DISTROS: value })).toThrow(/SUPPORTED_DISTROS/);
+    }
+    for (const key of ["SUPPORTED_DISTROS", "ARCH_VERIFICATION_STATUS"]) {
+      expect(() => parseEnvFile(key + '="${VALUE}"', {}, { strict: true })).toThrow(/literal/);
+    }
+    expect(() => buildDeviceProfile("fake", { ARCH_VERIFICATION_STATUS: "experimental" })).toThrow(/requires arch/);
+    expect(() => buildDeviceProfile("fake", { ...profile, ARCH_VERIFICATION_STATUS: "yes" })).toThrow(/ARCH_VERIFICATION_STATUS/);
+    for (const panel of ["boe=../a.dtb", "boe=a.dtb boe=b.dtb", "a.dtb"]) {
+      expect(() => buildDeviceProfile("fake", { PANEL_DTBS: panel })).toThrow(/PANEL_DTBS/);
+    }
+    for (const meta of Object.values(DEVICE_METADATA)) expect(meta).not.toHaveProperty("distroVerificationStatus");
+    const meta = DEVICE_METADATA.xun!;
+    try {
+      meta.distroVerificationStatus = { arch: "verified" };
+      expect(() => buildDeviceProfile("xun", profile)).toThrow(/must not hardcode distroVerificationStatus/);
+    } finally {
+      delete meta.distroVerificationStatus;
+    }
+  });
+
+  it("requires independent evidence for every Arch check, including WebUSB, OTA, date and board identity", () => {
+    const devDir = fs.mkdtempSync(path.join(os.tmpdir(), "arch-gate-"));
+    const sync = (env: Record<string, string> = verified) =>
+      buildDeviceProfile("xun", env, { devDir, enforceGate: true });
+    const checks = {
+      bootloader_unlocked: true, stage1_initramfs_boot: true, os_cold_boot_ssh: true,
+      networking_verified: true, usb_recovery_console: true, docker_verified: true,
+      same_slot_ota_verified: true, webusb_install_verified: true,
+      ab_bootctrl_verified: false, cross_slot_ota_verified: false,
+    };
+    const evidence = {
+      verified_on_real_hardware: true, verified_date: "2026-12-01", verified_by: "fixture",
+      hardware_units: "synthetic", kernel_release: "7.2", notes: "Simulated checks", required_checks: checks,
+    };
+    const write = (arch?: unknown, device = "xun") => fs.writeFileSync(
+      path.join(devDir, "hardware-verification.json"),
+      JSON.stringify({ schema_version: 1, device, distros: { arch } })
+    );
+    try {
+      expect(sync(profile).distroVerificationStatus.arch).toBe("experimental");
+      expect(() => sync()).toThrow(/hardware-verification.json/);
+      write();
+      expect(() => sync()).toThrow(/distros.arch/);
+      for (const [key, expected] of Object.entries(checks)) {
+        write({ ...evidence, required_checks: { ...checks, [key]: !expected } });
+        expect(() => sync()).toThrow(key);
+      }
+      write({ ...evidence, verified_date: "2026-02-30" });
+      expect(() => sync()).toThrow(/verified_date/);
+      write({ ...evidence, notes: "TBD" });
+      expect(() => sync()).toThrow(/notes/);
+      write(evidence, "fake");
+      expect(() => sync()).toThrow(/match device/);
+      write(evidence);
+      expect(() => sync(profile)).toThrow(/experimental/);
+      expect(() => sync({ ...verified, IS_AB_DEVICE: "0" })).toThrow(/A\/B/);
+      expect(sync().distroVerificationStatus.arch).toBe("verified");
+    } finally {
+      fs.rmSync(devDir, { recursive: true, force: true });
+    }
+  });
+
+  it("drops acknowledgements on OS changes and refuses unsupported selections", () => {
+    const initial = createInitialImageFlowState();
+    const device = getDeviceProfile("raven")!;
+    const arch = imageFlowReducer(
+      { ...initial, experimentalDeviceAcked: true, sharedUserdataAcked: true },
+      { type: "set_distro", distro: "arch" }
+    );
+    expect(arch.experimentalDeviceAcked).toBe(false);
+    expect(arch.sharedUserdataAcked).toBe(false);
+    expect(getEffectiveVerificationStatus(device, "debian")).toBe("verified");
+    expect(getEffectiveVerificationStatus(device, "arch")).toBe("experimental");
+    expect(imageSelectionProblem(arch.selection, device, [], false)).toMatch(/unavailable/);
+    expect(imageFlowReducer(arch, { type: "select_device", releaseTag: "" }).selection.selectedDistro).toBe("debian");
+  });
+});

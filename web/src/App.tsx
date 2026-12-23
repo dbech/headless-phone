@@ -23,6 +23,7 @@ import { getPreflightBlockingErrorsForSlot, type PreflightReport } from "./fastb
 import {
   DEVICE_CATALOG,
   DOCS_URL,
+  getEffectiveVerificationStatus,
   matchesDeviceProduct,
   supportsFrigateInternalCamera,
   supportsFrigatePreset,
@@ -103,7 +104,8 @@ export function App() {
     imageSelection.bootOnly
   );
   const needsExperimentalGate =
-    selectedDevice.verificationStatus === "experimental" || autoBootctrlSupport !== true;
+    getEffectiveVerificationStatus(selectedDevice, imageSelection.selectedDistro) === "experimental" ||
+    autoBootctrlSupport !== true;
   const includeUserdata = !imageSelection.bootOnly;
   const preflightMatchesSession =
     preflight !== null &&
@@ -132,6 +134,8 @@ export function App() {
   const deviceSupportsInternalCameras = supportsFrigateInternalCamera(selectedDevice);
   const frigateSupported = deviceSupportsFrigate && !frigateBlockedTag;
   const kismetSupported = selectedDevice.supportsKismet;
+  const distro = imageSelection.selectedDistro;
+  const kdeDesktopSupported = distro === "arch" && selectedDevice.supportsKdeDesktop;
 
   const validation = useMemo(
     () =>
@@ -141,9 +145,11 @@ export function App() {
         frigateSupported,
         frigateInternalCameraSupported: deviceSupportsInternalCameras,
         kismetSupported,
+        distro,
+        kdeDesktopSupported,
         selectedReleaseTag,
       }),
-    [config, selectedDevice.soc, selectedDevice.cameras, frigateSupported, deviceSupportsInternalCameras, kismetSupported, selectedReleaseTag]
+    [config, selectedDevice.soc, selectedDevice.cameras, frigateSupported, deviceSupportsInternalCameras, kismetSupported, distro, kdeDesktopSupported, selectedReleaseTag]
   );
 
   const configureBlocker =
@@ -224,7 +230,8 @@ export function App() {
       config.frigate.enabled &&
       config.frigate.cameraMode === "internal";
     const disableKismet = !kismetSupported && config.kismet.enabled;
-    if (disableFrigate || clampCamera || disableKismet) {
+    const disableKde = !kdeDesktopSupported && config.kdeDesktop.enabled;
+    if (disableFrigate || clampCamera || disableKismet || disableKde) {
       setConfig((prev) =>
         withDerivedCustomize(
           {
@@ -234,6 +241,7 @@ export function App() {
               : clampCamera
                 ? { ...prev.frigate, cameraMode: "external-only" }
                 : prev.frigate,
+            kdeDesktop: disableKde ? { ...prev.kdeDesktop, enabled: false } : prev.kdeDesktop,
             kismet: disableKismet ? { ...prev.kismet, enabled: false } : prev.kismet,
           },
           configDefaults,
@@ -248,6 +256,8 @@ export function App() {
     config.frigate.enabled,
     config.frigate.cameraMode,
     config.kismet.enabled,
+    kdeDesktopSupported,
+    config.kdeDesktop.enabled,
     configDefaults,
     knownFactoryUser,
   ]);
@@ -323,7 +333,11 @@ export function App() {
       )
     );
     const latest = releases.find((r) => Boolean(r.devices[dev.codename]?.bootBundle));
-    dispatchImage({ type: "select_device", releaseTag: latest?.tag ?? "" });
+    dispatchImage({
+      type: "select_device",
+      releaseTag: latest?.tag ?? "",
+      distro: dev.supportedDistros.includes(distro) ? distro : dev.supportedDistros[0]!,
+    });
   };
 
   const handleShowExperimental = (show: boolean) => {
@@ -431,6 +445,7 @@ export function App() {
               needsBootloaderGate={needsBootloaderGate}
               needsVbmetaGate={needsVbmetaGate}
               needsExperimentalGate={needsExperimentalGate}
+              distro={distro}
               autoBootctrlSupport={autoBootctrlSupport}
               selectedReleaseTag={selectedReleaseTag}
               gatesSatisfied={preflightGatesSatisfied}

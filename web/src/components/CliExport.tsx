@@ -59,6 +59,7 @@ export function CliExportDialog({
   }, [open]);
 
   const bootOnly = imageSelection.bootOnly;
+  const distro = imageSelection.selectedDistro;
   const vbmetaMode = imageSelection.vbmeta.mode;
   const customize = config.customize && !bootOnly;
   const effectiveFrigateSupported = frigateSupported && supportsFrigatePreset(device);
@@ -70,6 +71,8 @@ export function CliExportDialog({
       frigateSupported: effectiveFrigateSupported,
       frigateInternalCameraSupported,
       kismetSupported: device.supportsKismet,
+      distro,
+      kdeDesktopSupported: device.supportsKdeDesktop,
       supportsChargeLimit: device.supportsChargeLimit,
       selectedReleaseTag,
     }),
@@ -78,6 +81,8 @@ export function CliExportDialog({
       device.cameras,
       device.supportsChargeLimit,
       device.supportsKismet,
+      device.supportsKdeDesktop,
+      distro,
       effectiveFrigateSupported,
       frigateInternalCameraSupported,
       selectedReleaseTag,
@@ -102,13 +107,13 @@ export function CliExportDialog({
   const nodeYaml = useMemo(
     () =>
       open && customize
-        ? buildFlashPyNodeYaml(config, { maskSecrets: !revealSecrets, device, selectedReleaseTag })
+        ? buildFlashPyNodeYaml(config, { maskSecrets: !revealSecrets, device, distro, selectedReleaseTag })
         : null,
-    [open, customize, config, revealSecrets, device, selectedReleaseTag]
+    [open, customize, config, revealSecrets, device, distro, selectedReleaseTag]
   );
   const gaps = useMemo(
-    () => (customize ? getNodeYamlUnsupportedSettings(config, { device, selectedReleaseTag }) : []),
-    [customize, config, device, selectedReleaseTag]
+    () => (customize ? getNodeYamlUnsupportedSettings(config, { device, distro, selectedReleaseTag }) : []),
+    [customize, config, device, distro, selectedReleaseTag]
   );
   const kismetPostBootCommand = useMemo(
     () =>
@@ -119,6 +124,7 @@ export function CliExportDialog({
   );
   const localUnresolvedNoCreds =
     customize &&
+    distro === "debian" &&
     imageSelection.mode === "local" &&
     !config.password &&
     validation.parsedSshKeys.length === 0;
@@ -152,9 +158,11 @@ export function CliExportDialog({
 
   const customVbmetaFileName =
     imageSelection.vbmeta.mode === "custom" ? (imageSelection.vbmeta.file?.name ?? null) : null;
+  const exportNodeYaml = () => buildFlashPyNodeYaml(config, { device, distro, selectedReleaseTag });
   const commands = open
     ? buildFlashPyCliCommands({
         device: device.codename,
+        distro,
         slot: targetSlot,
         customize,
         vbmetaMode,
@@ -209,10 +217,8 @@ export function CliExportDialog({
                 <ExportBlock
                   title="node.yaml"
                   text={nodeYaml}
-                  copyText={() => buildFlashPyNodeYaml(config, { device, selectedReleaseTag })}
-                  onDownload={() =>
-                    downloadTextFile("node.yaml", buildFlashPyNodeYaml(config, { device, selectedReleaseTag }))
-                  }
+                  copyText={exportNodeYaml}
+                  onDownload={() => downloadTextFile("node.yaml", exportNodeYaml())}
                 />
                 {gaps.length > 0 && (
                   <div className="text-sm text-warn">

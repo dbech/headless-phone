@@ -25,10 +25,14 @@ export function validateHardwareVerificationRecord(
     isAb: boolean;
   }
 ): string[];
+export function validateArchVerificationRecord(
+  record: unknown,
+  context: { codename: string; isAb: boolean; bootctrlBackend: string; bootctrlAllowSlotSwitch: boolean; allowedBootloaders: string[] }
+): void;
 export function buildDeviceProfile(
   dirName: string,
   parsed: Record<string, string>,
   options?: { devDir?: string | null; enforceGate?: boolean; repoRoot?: string }
-): unknown;
-export function buildDeviceCatalog(repoRoot?: string): unknown;
+): import("../src/types/devices").DeviceProfile;
+export function buildDeviceCatalog(repoRoot?: string): import("../src/types/devices").DeviceCatalog;
 export const DEVICE_METADATA: Record<string, Record<string, unknown>>;

@@ -8,6 +8,7 @@ import {
   supportsFrigateInternalCamera,
   supportsFrigatePreset,
   type DeviceProfile,
+  type Distro,
 } from "../types/devices";
 import {
   buildKismetSetupArgs,
@@ -33,6 +34,7 @@ function formatShellPathArg(raw: string | null | undefined, fallback: string): s
 }
 
 export interface CliExportDeviceOptions {
+  distro?: Distro;
   device?: Pick<DeviceProfile, "soc" | "cameras"> & {
     supportsFrigate?: boolean;
     supportsKismet?: boolean;
@@ -91,7 +93,7 @@ export function getNodeYamlUnsupportedSettings(
   if (cfg.staticIpTarget === "wifi") {
     gaps.push("Static IPv4 on Wi-Fi wlan0 (tools/mkconfig.py applies static_ip to wired Ethernet only)");
   }
-  if (cfg.staticIpTarget === "wired" && cfg.wiredMatchGlob === "eth*") {
+  if (options?.distro !== "arch" && cfg.staticIpTarget === "wired" && cfg.wiredMatchGlob === "eth*") {
     gaps.push("eth*-only static IP scoping (tools/mkconfig.py applies static_ip to both en* and eth*)");
   }
   const knownFactoryUser = options?.selectedReleaseTag
@@ -123,6 +125,9 @@ export function getNodeYamlUnsupportedSettings(
       );
     }
   }
+  if (cfg.kdeDesktop.enabled) {
+    gaps.push("KDE Plasma desktop bootstrap (use the exported user-data directly or run examples/kde-desktop/setup.sh after boot)");
+  }
   if (cfg.kismet.enabled) {
     const dev = options?.device;
     if (dev && dev.supportsKismet === false) {
@@ -144,11 +149,13 @@ export function buildFlashPyNodeYaml(
   cfg: HeadlessConfig,
   options?: {
     maskSecrets?: boolean;
+    distro?: Distro;
     supportsChargeLimit?: boolean;
     selectedReleaseTag?: string | null;
     device?: Pick<DeviceProfile, "soc" | "cameras"> & {
       supportsFrigate?: boolean;
       supportsKismet?: boolean;
+      supportsKdeDesktop?: boolean;
       supportsChargeLimit?: boolean;
     };
   }
@@ -161,10 +168,13 @@ export function buildFlashPyNodeYaml(
     frigateSupported: dev ? supportsFrigatePreset(dev) : undefined,
     frigateInternalCameraSupported: dev ? supportsFrigateInternalCamera(dev) : undefined,
     kismetSupported: dev?.supportsKismet,
+    distro: options?.distro,
+    kdeDesktopSupported: dev?.supportsKdeDesktop,
     selectedReleaseTag: options?.selectedReleaseTag,
   });
   const gaps = getNodeYamlUnsupportedSettings(cfg, {
     device: dev,
+    distro: options?.distro,
     selectedReleaseTag: options?.selectedReleaseTag,
   });
   const lines: string[] = [
@@ -178,6 +188,7 @@ export function buildFlashPyNodeYaml(
     lines.push("# For full fidelity, flash via Chromium WebUSB or use the exported meta-data/user-data/network-config files.");
   }
 
+  if (options?.distro === "arch") lines.push("distro: arch");
   if (cfg.hostname.trim()) {
     lines.push(`hostname: ${yamlScalar(cfg.hostname.trim())}`);
   }
@@ -272,6 +283,7 @@ export interface LocalCliImageSelection {
 
 export function buildFlashPyCliCommands(params: {
   device: string;
+  distro?: Distro;
   slot: "a" | "b";
   customize: boolean;
   vbmetaMode?: VbmetaMode;
@@ -348,20 +360,21 @@ export function buildFlashPyCliCommands(params: {
     stepNum += 1;
   }
 
+  const imageName = params.distro === "arch" ? `${device}-arch` : device;
   let userdataArg = "";
   if (includeUserdata) {
     if (!isLocal) {
       cmds.push("", `# ${stepNum}. Decompress rootfs image`);
       stepNum += 1;
-      cmds.push(`zstd -d userdata-${device}.simg.zst`);
+      cmds.push(`zstd -d userdata-${imageName}.simg.zst`);
       if (customize) {
         cmds.push(
           "# tools/flash.py requires raw .ext4 (not .simg) when injecting --config node.yaml:",
-          `simg2img userdata-${device}.simg rootfs-${device}.ext4`
+          `simg2img userdata-${imageName}.simg rootfs-${imageName}.ext4`
         );
-        userdataArg = ` \\\n  --userdata rootfs-${device}.ext4 \\\n  --config node.yaml`;
+        userdataArg = ` \\\n  --userdata rootfs-${imageName}.ext4 \\\n  --config node.yaml`;
       } else {
-        userdataArg = ` \\\n  --userdata userdata-${device}.simg`;
+        userdataArg = ` \\\n  --userdata userdata-${imageName}.simg`;
       }
     } else {
       const udFile = local?.userdataFileName?.trim() || "";
@@ -375,10 +388,10 @@ export function buildFlashPyCliCommands(params: {
           cmds.push(
             "",
             `# ${stepNum}. Convert local sparse rootfs to raw .ext4 (required for --config node.yaml)`,
-            `simg2img ${shellQuote(udFile)} rootfs-${device}.ext4`
+            `simg2img ${shellQuote(udFile)} rootfs-${imageName}.ext4`
           );
           stepNum += 1;
-          userdataArg = ` \\\n  --userdata rootfs-${device}.ext4 \\\n  --config node.yaml`;
+          userdataArg = ` \\\n  --userdata rootfs-${imageName}.ext4 \\\n  --config node.yaml`;
         } else {
           userdataArg = ` \\\n  --userdata ${shellQuote(udFile)}`;
         }
@@ -388,9 +401,9 @@ export function buildFlashPyCliCommands(params: {
         if (customize) {
           cmds.push(
             "# tools/flash.py requires raw .ext4 (not .simg) when injecting --config node.yaml:",
-            `simg2img ${shellQuote(decompressed)} rootfs-${device}.ext4`
+            `simg2img ${shellQuote(decompressed)} rootfs-${imageName}.ext4`
           );
-          userdataArg = ` \\\n  --userdata rootfs-${device}.ext4 \\\n  --config node.yaml`;
+          userdataArg = ` \\\n  --userdata rootfs-${imageName}.ext4 \\\n  --config node.yaml`;
         } else {
           userdataArg = ` \\\n  --userdata ${shellQuote(decompressed)}`;
         }
@@ -405,10 +418,10 @@ export function buildFlashPyCliCommands(params: {
           `# ${stepNum}. Prepare your local rootfs image (.simg.zst -> .simg, or raw .ext4 for --config)`
         );
         if (customize) {
-          cmds.push(`# simg2img out/${device}/userdata-${device}.simg rootfs-${device}.ext4`);
-          userdataArg = ` \\\n  --userdata rootfs-${device}.ext4 \\\n  --config node.yaml`;
+          cmds.push(`# simg2img out/${device}/userdata-${imageName}.simg rootfs-${imageName}.ext4`);
+          userdataArg = ` \\\n  --userdata rootfs-${imageName}.ext4 \\\n  --config node.yaml`;
         } else {
-          userdataArg = ` \\\n  --userdata out/${device}/userdata-${device}.simg`;
+          userdataArg = ` \\\n  --userdata out/${device}/userdata-${imageName}.simg`;
         }
         stepNum += 1;
       }
@@ -435,6 +448,7 @@ export function buildFlashPyCliCommands(params: {
     `python3 tools/flash.py \\`,
     `  --boot-dir ${bootDirArg} \\`,
     `  --device ${device} \\`,
+    ...(includeUserdata && params.distro === "arch" ? ["  --distro arch \\"] : []),
     `  --slot ${slot}${vbmetaArg}${userdataArg} \\`,
     "  --reboot \\",
     "  --dry-run"
@@ -447,7 +461,7 @@ export function buildFlashPyCliCommands(params: {
       `# ${stepNum}. Kismet first-boot timer is not expressed in node.yaml. Choose ONE of:`,
       "#    (a) Flash with --config node.yaml above, then run this SHA-256-verified command on the phone after boot:",
       `#        ${kismetPostBootCommand}`,
-      `#    (b) Or inject the exported meta-data/user-data/network-config seed files into rootfs-${device}.ext4`,
+      `#    (b) Or inject the exported meta-data/user-data/network-config seed files into rootfs-${imageName}.ext4`,
       "#        (/var/lib/cloud/seed/nocloud/) and OMIT '--config node.yaml' from tools/flash.py so it is not overwritten."
     );
   }

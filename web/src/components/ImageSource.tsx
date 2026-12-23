@@ -1,8 +1,8 @@
 import { useEffect, useRef } from "react";
-import { formatBytes, type ReleaseSummary } from "../api/releases";
+import { formatBytes, rootfsForDistro, type ReleaseSummary } from "../api/releases";
 import { supportsAutoBootctrlForSelection } from "../config/schema";
 import { inspectVbmetaImage } from "../fastboot/vbmeta";
-import { DEVICE_CATALOG, type DeviceProfile } from "../types/devices";
+import { DEVICE_CATALOG, DISTRO_LABELS, getEffectiveVerificationStatus, type DeviceProfile, type Distro } from "../types/devices";
 import {
   detectLocalUserdataFormat,
   findSelectedRelease,
@@ -51,6 +51,8 @@ export function ImageSource({
     selection.bootOnly
   );
   const bundle = release?.devices[device.codename] ?? null;
+  const rootfs = rootfsForDistro(bundle, selection.selectedDistro);
+  const experimentalOs = getEffectiveVerificationStatus(device, selection.selectedDistro) === "experimental";
 
   return (
     <Section title="Phone and image">
@@ -79,6 +81,23 @@ export function ImageSource({
             </p>
           )}
         </Field>
+
+        {device.supportedDistros.length > 1 && (
+          <Field id="distro" label="Operating system">
+            <select
+              id="distro"
+              className="input"
+              value={selection.selectedDistro}
+              onChange={(e) => onDispatchImage({ type: "set_distro", distro: e.target.value as Distro })}
+            >
+              {device.supportedDistros.map((distro) => (
+                <option key={distro} value={distro}>
+                  {DISTRO_LABELS[distro]}{getEffectiveVerificationStatus(device, distro) === "experimental" ? " — experimental" : ""}
+                </option>
+              ))}
+            </select>
+          </Field>
+        )}
 
         <Field id="release" label="Release">
           {selection.mode === "local" ? (
@@ -119,6 +138,11 @@ export function ImageSource({
         </Field>
       </div>
 
+      {experimentalOs && device.verificationStatus === "verified" && (
+        <p className="mt-3 text-sm text-warn">
+          {DISTRO_LABELS[selection.selectedDistro]} is experimental on {device.name}. This installation has not been verified on hardware.
+        </p>
+      )}
       {(device.verificationStatus === "experimental" ||
         device.bootctrlBackend === "none" ||
         autoBootctrlSupport === false ||
@@ -142,12 +166,12 @@ export function ImageSource({
             <span className="font-mono">{bundle.bootBundle.name}</span> · {formatBytes(bundle.bootBundle.size)}
           </li>
           {!selection.bootOnly &&
-            (bundle.rootfs ? (
+            (rootfs ? (
               <li>
-                <span className="font-mono">{bundle.rootfs.name}</span> · {formatBytes(bundle.rootfs.size)}
+                <span className="font-mono">{rootfs.name}</span> · {formatBytes(rootfs.size)}
               </li>
             ) : (
-              <li className="text-warn">This release has no rootfs image for {device.codename}.</li>
+              <li className="text-warn">This release has no rootfs image for {device.codename} ({DISTRO_LABELS[selection.selectedDistro]}).</li>
             ))}
           {!release?.checksums && <li className="text-danger">SHA256SUMS.txt is missing; this release can't be verified.</li>}
         </ul>

@@ -2,7 +2,7 @@ import { useEffect, useState, type ReactNode } from "react";
 import { describeWebUsbError, type WebUsbFastbootClient } from "../fastboot/client";
 import type { SlotName } from "../fastboot/guardrails";
 import { getPreflightBlockingErrorsForSlot, runFastbootPreflight, type PreflightReport } from "../fastboot/preflight";
-import { matchesDeviceProduct, type DeviceProfile } from "../types/devices";
+import { DISTRO_LABELS, getEffectiveVerificationStatus, matchesDeviceProduct, type DeviceProfile, type Distro } from "../types/devices";
 import type { BrowserEnvironment } from "./Environment";
 import { Check, Disclosure, Notice, StepTitle, cx } from "./ui";
 
@@ -18,6 +18,7 @@ interface Props {
   needsBootloaderGate: boolean;
   needsVbmetaGate: boolean;
   needsExperimentalGate: boolean;
+  distro?: Distro;
   autoBootctrlSupport?: boolean | null;
   selectedReleaseTag?: string | null;
   gatesSatisfied: boolean;
@@ -51,6 +52,7 @@ export function ConnectStep({
   needsBootloaderGate,
   needsVbmetaGate,
   needsExperimentalGate,
+  distro = "debian",
   autoBootctrlSupport,
   selectedReleaseTag,
   gatesSatisfied,
@@ -438,10 +440,14 @@ export function ConnectStep({
                 )}
                 {needsExperimentalGate && (
                   <Check checked={experimentalDeviceAcked} onChange={onExperimentalDeviceAckedChange}>
+                    {getEffectiveVerificationStatus(device, distro) === "experimental" && (
+                      <span>{DISTRO_LABELS[distro]} is experimental on {device.name}. I accept the risks of installing an unverified OS. </span>
+                    )}
                     {device.verificationStatus === "experimental"
                       ? includeUserdata
                         ? `${device.name} (${device.codename}) is an unverified experimental profile without automatic boot-success marking. Confirm you have already verified a non-destructive Stage 1 (boot-only) boot on this device before writing shared userdata, and note that reboots will count down slot retries until marked successful manually.`
                         : `${device.name} (${device.codename}) is an experimental profile without automatic boot-success marking; reboots will count down slot retries until marked successful manually.`
+                      : autoBootctrlSupport === true ? null
                       : device.bootctrlBackend === "none"
                         ? `${device.name} (${device.codename}) does not mark A/B slot success automatically yet; reboots will count down slot retries until marked successful manually.`
                         : autoBootctrlSupport === false

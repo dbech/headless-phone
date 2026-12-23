@@ -27,6 +27,7 @@ import {
   supportsFrigateInternalCamera,
   supportsFrigatePreset,
   type DeviceProfile,
+  type Distro,
 } from "../types/devices";
 import { Check, Disclosure, Field, PasswordInput, Section, Switch } from "./ui";
 
@@ -52,12 +53,14 @@ export function withDerivedCustomize(
     cfg.timezone.trim() !== defaults.timezone ||
     cfg.chargePreset !== defaults.chargePreset ||
     cfg.frigate.enabled ||
-    cfg.kismet.enabled;
+    cfg.kismet.enabled ||
+    cfg.kdeDesktop.enabled;
   return cfg.customize === customize ? cfg : { ...cfg, customize };
 }
 
 interface Props {
   device: DeviceProfile;
+  distro?: Distro;
   config: HeadlessConfig;
   onChange: (next: SetStateAction<HeadlessConfig>) => void;
   validation: ConfigValidationResult;
@@ -76,6 +79,7 @@ function isCompatibleFrigateTag(tag: string, deviceSoc: string): boolean {
 
 export function FirstBootSettings({
   device,
+  distro = "debian",
   config,
   onChange,
   validation,
@@ -92,6 +96,11 @@ export function FirstBootSettings({
     onChange((cur) => ({ ...cur, frigate: { ...cur.frigate, ...patch } }));
   const setKismet = (patch: Partial<HeadlessConfig["kismet"]>) =>
     onChange((cur) => ({ ...cur, kismet: { ...cur.kismet, ...patch } }));
+  const setKde = (patch: Partial<HeadlessConfig["kdeDesktop"]>) =>
+    onChangeRef.current((cur) => ({ ...cur, kdeDesktop: { ...cur.kdeDesktop, ...patch } }));
+  const [kdeResolving, setKdeResolving] = useState(false);
+  const defaultKdeRef = selectedReleaseTag ??
+    releases.find((r) => r.devices[device.codename]?.archRootfs && PINNED_REF_RE.test(r.tag))?.tag ?? "";
   const kismetRefPlaceholder =
     selectedReleaseTag && !isKnownKismetIncompatibleRef(selectedReleaseTag) ? selectedReleaseTag : "v0.5.0";
 
@@ -113,6 +122,7 @@ export function FirstBootSettings({
     ? validation.errors.filter((e) => {
         if (e.startsWith("SSH key error")) return false;
         if (frigateResolving && e.startsWith("Frigate example bootstrap requires a verified SHA-256")) return false;
+        if (kdeResolving && e.startsWith("KDE Plasma requires a verified SHA-256")) return false;
         if (kismetResolving && e.startsWith("Kismet example bootstrap requires a verified SHA-256")) return false;
         return true;
       })
@@ -335,7 +345,7 @@ export function FirstBootSettings({
                     >
                       {(Object.keys(WIFI_AP_BAND_CONFIG) as WifiApBand[]).map((b) => (
                         <option key={b} value={b}>
-                          {WIFI_AP_BAND_CONFIG[b].label}
+                          {distro === "arch" ? (b === "5ghz" ? "5 GHz" : "2.4 GHz") : WIFI_AP_BAND_CONFIG[b].label}
                         </option>
                       ))}
                     </select>
@@ -427,7 +437,7 @@ export function FirstBootSettings({
                     </option>
                   </select>
                 </Field>
-                {config.staticIpTarget === "wired" && (
+                {distro === "debian" && config.staticIpTarget === "wired" && (
                   <Field id="cfg-wired-glob" label="Interface">
                     <select
                       id="cfg-wired-glob"
@@ -530,7 +540,36 @@ export function FirstBootSettings({
             )}
 
             <Group title="Workloads">
-              <p className="text-sm text-muted">Docker CE is preinstalled.</p>
+              <p className="text-sm text-muted">Docker is preinstalled.</p>
+              {distro === "arch" && device.supportsKdeDesktop && (
+                <>
+                  <Switch
+                    checked={config.kdeDesktop.enabled}
+                    onChange={(enabled) => setKde({ enabled })}
+                    description="Optional tablet or desktop setup for Arch Linux ARM. Installs Plasma in the background on first boot and requires internet access."
+                  >
+                    KDE Plasma desktop (example)
+                  </Switch>
+                  {config.kdeDesktop.enabled && (
+                    <div className="space-y-4">
+                      <Check checked={config.kdeDesktop.autologin} onChange={(autologin) => setKde({ autologin })}>
+                        Sign in to Plasma automatically as {targetUser}. Anyone with physical access can use this account.
+                      </Check>
+                      <WorkloadArchivePin
+                        idPrefix="cfg-kde"
+                        pinnedRef={config.kdeDesktop.pinnedRef}
+                        pinnedArchiveSha256={config.kdeDesktop.pinnedArchiveSha256}
+                        manualPin={Boolean(config.kdeDesktop.manualPin)}
+                        defaultRef={defaultKdeRef}
+                        refPlaceholder={defaultKdeRef || "Tag or commit SHA"}
+                        refHint="Release tag or 40-character commit SHA containing examples/kde-desktop/setup.sh."
+                        onUpdate={setKde}
+                        onResolvingChange={setKdeResolving}
+                      />
+                    </div>
+                  )}
+                </>
+              )}
               <Switch
                 checked={!frigateUnavailable && config.frigate.enabled}
                 disabled={frigateUnavailable}
@@ -544,7 +583,7 @@ export function FirstBootSettings({
                   !deviceSupportsFrigate ? (
                     <>
                       Unavailable on {device.name} ({device.codename}) — <code>{device.soc}</code>: the Frigate NVR
-                      preset requires a supported Pixel Tensor Edge TPU or Pixel 4 (Qualcomm Venus 5.4) profile. Docker CE is
+                      preset requires a supported Pixel Tensor Edge TPU or Pixel 4 (Qualcomm Venus 5.4) profile. Docker is
                       still preinstalled for your own containers.
                     </>
                   ) : frigateBlockedTag ? (
