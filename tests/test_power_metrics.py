@@ -504,5 +504,63 @@ class TestHeadlessPowerMetrics(unittest.TestCase):
             self.assertTrue(any("failed to read energy_value" in e for e in errs))
 
 
+    def test_xun_bq27421_fuel_gauge_and_bq25890_charger_fixture(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            ps = root / "power_supply"
+            bat = ps / "bq27421-0"
+            chg = ps / "bq25890-charger-0"
+            bat.mkdir(parents=True)
+            chg.mkdir(parents=True)
+
+            (bat / "type").write_text("Battery\n", encoding="utf-8")
+            (bat / "capacity").write_text("62\n", encoding="utf-8")
+            (bat / "voltage_now").write_text("3950000\n", encoding="utf-8")
+            (bat / "current_now").write_text("-120000\n", encoding="utf-8")
+            (bat / "status").write_text("Charging\n", encoding="utf-8")
+            (bat / "temp").write_text("300\n", encoding="utf-8")
+
+            (chg / "type").write_text("USB\n", encoding="utf-8")
+            (chg / "status").write_text("Charging\n", encoding="utf-8")
+            (chg / "voltage_now").write_text("3944000\n", encoding="utf-8")
+            (chg / "online").write_text("1\n", encoding="utf-8")
+            (chg / "current_now").write_text("-1500000\n", encoding="utf-8")
+            drv = root / "bus" / "i2c" / "drivers" / "bq25890-charger"
+            drv.mkdir(parents=True)
+            (chg / "device").mkdir()
+            (chg / "device" / "driver").symlink_to(drv)
+
+            self.assertEqual(hpm.discover_battery_supplies(ps), [bat])
+            self.assertEqual(hpm.discover_battery_supply(ps), bat)
+            self.assertEqual(hpm.discover_charger_supplies(ps), [chg])
+
+            tel = hpm.read_battery_telemetry(power_supply_root=ps)
+            self.assertEqual(tel["supply"], "bq27421-0")
+            self.assertEqual(tel["capacity_percent"], 62)
+            self.assertAlmostEqual(tel["voltage_v"], 3.95)
+            self.assertEqual(tel["status"], "Charging")
+            self.assertAlmostEqual(tel["temp_c"], 30.0)
+            self.assertAlmostEqual(tel["power_mw"], -474.0)
+
+            chargers = hpm.read_charger_telemetry(ps)
+            self.assertEqual(len(chargers), 1)
+            self.assertEqual(chargers[0]["name"], "bq25890-charger-0")
+            self.assertEqual(chargers[0]["type"], "USB")
+            self.assertEqual(chargers[0]["online"], 1)
+            # bq25890 measures the battery side, not the USB input.
+            self.assertNotIn("voltage_v", chargers[0])
+            self.assertNotIn("current_ma", chargers[0])
+
+            prom = hpm.format_prometheus([], tel, chargers=chargers)
+            self.assertIn("headless_phone_battery_capacity_percent 62", prom)
+            self.assertIn("headless_phone_battery_voltage_volts 3.9500", prom)
+            self.assertIn('headless_phone_charger_online{supply="bq25890-charger-0",type="USB"} 1', prom)
+            self.assertNotIn('headless_phone_charger_voltage_volts{supply="bq25890-charger-0"}', prom)
+
+            table = hpm.format_table([], tel, chargers=chargers)
+            self.assertIn("Battery (bq27421-0): soc=62% status=Charging v=3.950V", table)
+            self.assertIn("Charger (bq25890-charger-0): type=USB online=1", table)
+            self.assertNotIn("v=3.944V", table)
+
 if __name__ == "__main__":
     unittest.main()
