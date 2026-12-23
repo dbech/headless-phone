@@ -4851,7 +4851,9 @@ class TestHeadlessUpdateSystemOverlay(unittest.TestCase):
             damaged = bytearray(archive.read_bytes())
             damaged[-1] ^= 0xFF
             archive.write_bytes(damaged)
-            with self.assertRaisesRegex(hupd.UpdateError, r"zstd decompression failed .*rc=1"):
+            # The zlib fallback checks the entire input before emitting any tar data.
+            expected = r"zstd decompression failed .*rc=1" if HAS_REAL_ZSTD else r"failed to unpack padded\.tar\.zst:"
+            with self.assertRaisesRegex(hupd.UpdateError, expected):
                 hupd.extract_tar_zst(archive, base / "damaged", ctx)
 
     def test_bundle_dir_checksums_dry_run_oversize_and_tar_traversal(self) -> None:
