@@ -182,6 +182,176 @@ class TestHeadlessDisplayOff(unittest.TestCase):
             self.assertEqual(hdo.main(["--card", "/dev/dri/card0"]), 0)
         self.assertEqual(closed_fds, [19])
 
+    def test_pick_crtc_prefers_active_encoder_crtc_then_bitmask(self) -> None:
+        def fake_ioctl(fd: int, req: int, buf: bytearray) -> int:
+            # Encoder 10 is already active on CRTC 182 and compatible with both CRTCs (0b11).
+            struct.pack_into("<IIIII", buf, 0, 10, 0, 182, 0b11, 0)
+            return 0
+
+        with mock.patch.object(hdo.fcntl, "ioctl", side_effect=fake_ioctl):
+            self.assertEqual(hdo.pick_crtc_for_encoders(3, [163, 182], [10]), 182)
+
+    def test_render_only_eopnotsupp_and_enotsup_exit_zero(self) -> None:
+        for err_no in (errno.EOPNOTSUPP, errno.ENOTSUP):
+            with self.subTest(errno=err_no):
+                with mock.patch.object(
+                    hdo.fcntl,
+                    "ioctl",
+                    side_effect=OSError(err_no, "Operation not supported"),
+                ):
+                    self.assertEqual(hdo.get_resources(3), ([], []))
+
+                closed_fds: list[int] = []
+                with (
+                    mock.patch.object(hdo.os, "open", return_value=21),
+                    mock.patch.object(hdo.os, "close", side_effect=lambda fd: closed_fds.append(fd)),
+                    mock.patch.object(
+                        hdo.fcntl,
+                        "ioctl",
+                        side_effect=OSError(err_no, "Operation not supported"),
+                    ),
+                ):
+                    self.assertEqual(hdo.main(["--card", "/dev/dri/card0"]), 0)
+                self.assertEqual(closed_fds, [21])
+
+                # Also verify direct get_resources raising EOPNOTSUPP/ENOTSUP is benign in power_off_card.
+                closed_fds2: list[int] = []
+                with (
+                    mock.patch.object(hdo.os, "open", return_value=22),
+                    mock.patch.object(hdo.os, "close", side_effect=lambda fd: closed_fds2.append(fd)),
+                    mock.patch.object(
+                        hdo,
+                        "get_resources",
+                        side_effect=OSError(err_no, "Operation not supported"),
+                    ),
+                ):
+                    self.assertEqual(hdo.main(["--card", "/dev/dri/card0"]), 0)
+                self.assertEqual(closed_fds2, [22])
+
+        # Real ioctl errors (e.g. EACCES) must still fail nonzero and close fd.
+        closed_err: list[int] = []
+        with (
+            mock.patch.object(hdo.os, "open", return_value=23),
+            mock.patch.object(hdo.os, "close", side_effect=lambda fd: closed_err.append(fd)),
+            mock.patch.object(hdo.fcntl, "ioctl", side_effect=OSError(errno.EACCES, "Permission denied")),
+        ):
+            self.assertEqual(hdo.main(["--card", "/dev/dri/card0"]), 1)
+        self.assertEqual(closed_err, [23])
+
+    def test_mixed_render_only_card_and_dual_panel_foldable_kms_card(self) -> None:
+        # card0: PowerVR render-only (EOPNOTSUPP on GETRESOURCES)
+        # card1: Foldable dual-panel KMS with outer panel (conn 190 -> CRTC 163) and inner panel (conn 200 -> CRTC 182)
+        outer_mode = bytearray(68)
+        struct.pack_into("<IHHHHHH", outer_mode, 0, 150000, 1080, 0, 0, 0, 0, 2424)
+        inner_mode = bytearray(68)
+        struct.pack_into("<IHHHHHH", inner_mode, 0, 300000, 2076, 0, 0, 0, 0, 2152)
+
+        fd_map = {"/dev/dri/card0": 30, "/dev/dri/card1": 31}
+        closed_fds: list[int] = []
+        powered_off: list[tuple[int, int, int]] = []
+        disabled_crtcs: list[tuple[int, int]] = []
+
+        def fake_get_resources(fd: int) -> tuple[list[int], list[int]]:
+            if fd == 30:
+                raise OSError(errno.EOPNOTSUPP, "Operation not supported")
+            return [163, 182], [190, 200]
+
+        def fake_get_conn(fd: int, conn_id: int) -> tuple[int, bytes | None, list[int]]:
+            self.assertEqual(fd, 31)
+            if conn_id == 190:
+                return hdo.DRM_MODE_CONNECTED, bytes(outer_mode), [10]
+            return hdo.DRM_MODE_CONNECTED, bytes(inner_mode), [11]
+
+        def fake_pick_crtc(fd: int, crtcs: list[int], enc_ids: list[int]) -> int:
+            return 163 if enc_ids == [10] else 182
+
+        with (
+            mock.patch.object(hdo.glob, "glob", return_value=["/dev/dri/card0", "/dev/dri/card1"]),
+            mock.patch.object(hdo.os, "open", side_effect=lambda p, f: fd_map[p]),
+            mock.patch.object(hdo.os, "close", side_effect=lambda fd: closed_fds.append(fd)),
+            mock.patch.object(hdo, "get_resources", side_effect=fake_get_resources),
+            mock.patch.object(hdo, "get_connector_info", side_effect=fake_get_conn),
+            mock.patch.object(hdo, "pick_crtc_for_encoders", side_effect=fake_pick_crtc),
+            mock.patch.object(
+                hdo,
+                "power_off_connector",
+                side_effect=lambda fd, conn, crtc, mode: powered_off.append((fd, conn, crtc)),
+            ),
+            mock.patch.object(
+                hdo,
+                "disable_crtc",
+                side_effect=lambda fd, crtc: disabled_crtcs.append((fd, crtc)),
+            ),
+        ):
+            self.assertEqual(hdo.main([]), 0)
+
+        self.assertEqual(closed_fds, [30, 31])
+        self.assertEqual(powered_off, [(31, 190, 163), (31, 200, 182)])
+        self.assertEqual(disabled_crtcs, [(31, 163), (31, 182)])
+
+    def test_render_only_enotty_and_einval_skip_without_aborting_kms_cards(self) -> None:
+        mode0 = bytearray(68)
+        struct.pack_into("<IHHHHHH", mode0, 0, 150000, 1080, 0, 0, 0, 0, 2424)
+
+        for err_no in (errno.ENOTTY, errno.EINVAL):
+            with self.subTest(errno=err_no):
+                with mock.patch.object(
+                    hdo.fcntl,
+                    "ioctl",
+                    side_effect=OSError(err_no, "Non-KMS DRM node"),
+                ):
+                    self.assertEqual(hdo.get_resources(3), ([], []))
+
+                # Mixed cards: card0 (PowerVR pvrsrvkm returning ENOTTY/EINVAL) + card1 (KMS display)
+                fd_map = {"/dev/dri/card0": 40, "/dev/dri/card1": 41}
+                closed_fds: list[int] = []
+                powered_off: list[tuple[int, int, int]] = []
+
+                def fake_ioctl(fd: int, req: int, buf: bytearray) -> int:
+                    if fd == 40:
+                        raise OSError(err_no, "Non-KMS DRM node")
+                    _, crtc_p, conn_p, _, _, cap_crtc, cap_conn, *_ = struct.unpack("<QQQQIIIIIIII", buf)
+                    if cap_crtc == 0:
+                        struct.pack_into("<II", buf, 36, 1, 1)
+                    else:
+                        (ctypes.c_uint32 * 1).from_address(crtc_p)[0] = 163
+                        (ctypes.c_uint32 * 1).from_address(conn_p)[0] = 190
+                        struct.pack_into("<II", buf, 36, 1, 1)
+                    return 0
+
+                with (
+                    mock.patch.object(hdo.glob, "glob", return_value=["/dev/dri/card0", "/dev/dri/card1"]),
+                    mock.patch.object(hdo.os, "open", side_effect=lambda p, f: fd_map[p]),
+                    mock.patch.object(hdo.os, "close", side_effect=lambda fd: closed_fds.append(fd)),
+                    mock.patch.object(hdo.fcntl, "ioctl", side_effect=fake_ioctl),
+                    mock.patch.object(hdo, "get_connector_info", return_value=(hdo.DRM_MODE_CONNECTED, bytes(mode0), [10])),
+                    mock.patch.object(hdo, "pick_crtc_for_encoders", return_value=163),
+                    mock.patch.object(
+                        hdo,
+                        "power_off_connector",
+                        side_effect=lambda fd, conn, crtc, mode: powered_off.append((fd, conn, crtc)),
+                    ),
+                    mock.patch.object(hdo, "disable_crtc"),
+                ):
+                    self.assertEqual(hdo.main([]), 0)
+
+                self.assertEqual(closed_fds, [40, 41])
+                self.assertEqual(powered_off, [(41, 190, 163)])
+
+        # EINVAL on a retry AFTER initial KMS probe succeeded (cap_crtc > 0) must still raise.
+        attempt = {"n": 0}
+
+        def fail_second_probe(fd: int, req: int, buf: bytearray) -> int:
+            attempt["n"] += 1
+            if attempt["n"] == 1:
+                struct.pack_into("<II", buf, 36, 1, 1)
+                return 0
+            raise OSError(errno.EINVAL, "unexpected second-pass EINVAL")
+
+        with mock.patch.object(hdo.fcntl, "ioctl", side_effect=fail_second_probe):
+            with self.assertRaises(OSError):
+                hdo.get_resources(3)
+
 
 if __name__ == "__main__":
     unittest.main()

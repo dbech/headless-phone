@@ -8,11 +8,24 @@ import { withDerivedCustomize } from "./components/FirstBootSettings";
 import { Footer } from "./components/Footer";
 import { InstallStep, type FlashOutcomeSummary } from "./components/InstallStep";
 import { StepIndicator } from "./components/StepIndicator";
-import { createDefaultConfig, validateHeadlessConfig, type HeadlessConfig } from "./config/schema";
+import {
+  createDefaultConfig,
+  supportsFlameFrigateForRef,
+  supportsRangoFrigateForRef,
+  validateHeadlessConfig,
+  type HeadlessConfig,
+} from "./config/schema";
 import { WebUsbFastbootClient, type FastbootLogEntry } from "./fastboot/client";
 import type { SlotName } from "./fastboot/guardrails";
-import type { PreflightReport } from "./fastboot/preflight";
-import { DEVICE_CATALOG, DOCS_URL, matchesDeviceProduct, type DeviceProfile } from "./types/devices";
+import { getPreflightBlockingErrorsForSlot, type PreflightReport } from "./fastboot/preflight";
+import {
+  DEVICE_CATALOG,
+  DOCS_URL,
+  matchesDeviceProduct,
+  supportsFrigateInternalCamera,
+  supportsFrigatePreset,
+  type DeviceProfile,
+} from "./types/devices";
 import {
   createInitialImageFlowState,
   findSelectedRelease,
@@ -85,9 +98,10 @@ export function App() {
     preflight.usbSessionId > 0 &&
     preflight.usbSessionId === fastbootClient.sessionId &&
     fastbootClient.sessionState === "connected";
+  const targetSlotBlockingErrors = preflight ? getPreflightBlockingErrorsForSlot(preflight, targetSlot) : [];
   const preflightGatesSatisfied =
     preflightMatchesSession &&
-    preflight.blockingErrors.length === 0 &&
+    targetSlotBlockingErrors.length === 0 &&
     customVbmetaReady &&
     (!needsBootloaderGate || bootloaderRiskAcked) &&
     (!needsVbmetaGate || vbmetaAttested) &&
@@ -99,17 +113,28 @@ export function App() {
       ? (findSelectedRelease(releases, selectedDevice, imageSelection.selectedReleaseTag)?.tag ?? null)
       : null;
   const frigateBlockedTag =
-    selectedReleaseTag && isKnownFrigateIncompatibleTag(selectedReleaseTag) ? selectedReleaseTag : null;
-  const frigateSupported = selectedDevice.supportsFrigate && !frigateBlockedTag;
+    selectedReleaseTag &&
+    (isKnownFrigateIncompatibleTag(selectedReleaseTag) ||
+      (selectedDevice.soc.toLowerCase() === "lga" && supportsRangoFrigateForRef(selectedReleaseTag) === false) ||
+      (selectedDevice.soc.toLowerCase() === "sm8150" && supportsFlameFrigateForRef(selectedReleaseTag) === false))
+      ? selectedReleaseTag
+      : null;
+  const deviceSupportsFrigate = supportsFrigatePreset(selectedDevice);
+  const deviceSupportsInternalCameras = supportsFrigateInternalCamera(selectedDevice);
+  const frigateSupported = deviceSupportsFrigate && !frigateBlockedTag;
+  const kismetSupported = selectedDevice.supportsKismet;
 
   const validation = useMemo(
     () =>
       validateHeadlessConfig(config, {
+        deviceSoc: selectedDevice.soc,
         allowedCameraIds: selectedDevice.cameras.map((c) => c.id),
         frigateSupported,
+        frigateInternalCameraSupported: deviceSupportsInternalCameras,
+        kismetSupported,
         selectedReleaseTag,
       }),
-    [config, selectedDevice.cameras, frigateSupported, selectedReleaseTag]
+    [config, selectedDevice.soc, selectedDevice.cameras, frigateSupported, deviceSupportsInternalCameras, kismetSupported, selectedReleaseTag]
   );
 
   const configureBlocker =
@@ -169,12 +194,41 @@ export function App() {
     void loadReleases();
   }, [loadReleases]);
 
-  // Turn the Frigate preset off whenever an incompatible device or release (v0.1.0) is selected.
+  // Turn optional workloads off whenever an incompatible device or release is selected,
+  // and clamp internal camera mode when a GS101 device profile has no verified camera presets.
   useEffect(() => {
-    if (!frigateSupported && config.frigate.enabled) {
-      setConfig((prev) => withDerivedCustomize({ ...prev, frigate: { ...prev.frigate, enabled: false } }, configDefaults));
+    const disableFrigate = !frigateSupported && config.frigate.enabled;
+    const clampCamera =
+      frigateSupported &&
+      !deviceSupportsInternalCameras &&
+      config.frigate.enabled &&
+      config.frigate.cameraMode === "internal";
+    const disableKismet = !kismetSupported && config.kismet.enabled;
+    if (disableFrigate || clampCamera || disableKismet) {
+      setConfig((prev) =>
+        withDerivedCustomize(
+          {
+            ...prev,
+            frigate: disableFrigate
+              ? { ...prev.frigate, enabled: false }
+              : clampCamera
+                ? { ...prev.frigate, cameraMode: "external-only" }
+                : prev.frigate,
+            kismet: disableKismet ? { ...prev.kismet, enabled: false } : prev.kismet,
+          },
+          configDefaults
+        )
+      );
     }
-  }, [frigateSupported, config.frigate.enabled, configDefaults]);
+  }, [
+    frigateSupported,
+    deviceSupportsInternalCameras,
+    kismetSupported,
+    config.frigate.enabled,
+    config.frigate.cameraMode,
+    config.kismet.enabled,
+    configDefaults,
+  ]);
 
   const invalidatePreflight = useCallback(() => {
     preflightEpochRef.current += 1;
@@ -210,9 +264,12 @@ export function App() {
   );
 
   const handleSelectDevice = (dev: DeviceProfile) => {
+    if (dev.codename === selectedDevice.codename) return;
     setSelectedDevice(dev);
     invalidatePreflight();
     setTargetSlot(dev.defaultSlot);
+    const devFrigateOk = supportsFrigatePreset(dev);
+    const devInternalCamOk = supportsFrigateInternalCamera(dev);
     setConfig((prev) =>
       withDerivedCustomize(
         {
@@ -224,7 +281,20 @@ export function App() {
                 chargeStart: configDefaults.chargeStart,
                 chargeStop: configDefaults.chargeStop,
               }),
-          frigate: { ...prev.frigate, cameras: dev.cameras[0]?.id ?? "rear,front" },
+          frigate: {
+            ...prev.frigate,
+            enabled: devFrigateOk ? prev.frigate.enabled : false,
+            cameraMode: !devInternalCamOk
+              ? "external-only"
+              : prev.frigate.enabled
+                ? prev.frigate.cameraMode
+                : "internal",
+            cameras: dev.cameras[0]?.id ?? "",
+          },
+          kismet: {
+            ...prev.kismet,
+            enabled: dev.supportsKismet ? prev.kismet.enabled : false,
+          },
         },
         configDefaults
       )
@@ -390,9 +460,7 @@ export function App() {
         onClose={() => setCliExportOpen(false)}
         device={selectedDevice}
         config={config}
-        bootOnly={imageSelection.bootOnly}
-        vbmetaMode={imageSelection.vbmeta.mode}
-        customVbmetaFileName={imageSelection.vbmeta.file?.name ?? null}
+        imageSelection={imageSelection}
         targetSlot={targetSlot}
         frigateSupported={frigateSupported}
         selectedReleaseTag={selectedReleaseTag}

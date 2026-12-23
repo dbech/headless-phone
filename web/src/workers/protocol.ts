@@ -5,11 +5,13 @@ import type { RootfsCapabilities } from "../wasm/ext4-seed";
 
 export interface BootBundleResult {
   bootImg: Uint8Array;
-  vendorBootImg?: Uint8Array;
-  dtboImg?: Uint8Array;
   initBootImg?: Uint8Array;
+  vendorBootImg?: Uint8Array;
+  vendorKernelBootImg?: Uint8Array;
+  dtboImg?: Uint8Array;
   buildInfoText?: string;
   outerSha256?: string;
+  outerVerified?: boolean;
   innerVerified: boolean;
   innerSha256: Record<string, string>;
 }
@@ -40,9 +42,10 @@ export type WorkerRequest =
       expectedDevice?: string;
       connectedProduct?: string;
       partitionLimits: DevicePartitionLimits;
-      requireVendorBoot: boolean;
-      requireDtbo: boolean;
       requireInitBoot: boolean;
+      requireVendorBoot: boolean;
+      requireVendorKernelBoot: boolean;
+      requireDtbo: boolean;
     }
   | {
       id: number;
@@ -52,8 +55,9 @@ export type WorkerRequest =
         | { kind: "file"; file: File; format: "simg.zst" | "simg" | "ext4"; expectedSha256?: string };
       maxLogicalBytes: number;
       maxDownloadSize: number;
+      expectedDevice?: string;
       seedFiles?: NoCloudSeedFiles;
-      requireFrigateCaps?: { internalCamera: boolean; pinnedRef?: string };
+      requireFrigateCaps?: { internalCamera: boolean; pinnedRef?: string; deviceSoc?: string };
     }
   | {
       id: number;

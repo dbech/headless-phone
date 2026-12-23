@@ -15,7 +15,7 @@ Available in rootfs images built after `v0.2.0`, `brownout-guard.service` (`/usr
 
 ### Why It Exists & How Triggers Work
 
-When running sustained workloads (such as Frigate camera capture + Exynos MFC encoding + Tensor Edge TPU) on a 5 V / 500 mA USB-SDP host port — or unplugged on battery — Pixel fuel gauges (`max1720x` / `google_battery`) report active net discharge (`status=Not charging` or `Discharging` with negative `current_now`). Without intervention, sustained drain eventually triggers voltage sag, I2C errors, and latched accelerator failures (for example on Mali-G78 OpenCL).
+When running sustained workloads (such as Frigate camera capture + Exynos MFC encoding + Tensor Edge TPU) on a 5 V / 500 mA USB-SDP host port — or unplugged on battery — Pixel fuel gauges (`max1720x` / `google_battery` on GS101, or dual-battery `battery` + `dualbatt` + `maxfg_base` + `maxfg_secondary` on Pixel 10 Pro Fold `rango`) report active net discharge (`status=Not charging` or `Discharging` with negative `current_now`). Without intervention, sustained drain eventually triggers voltage sag, I2C errors, and latched accelerator failures (for example on Mali-G78 OpenCL).
 
 Two **independent** shedding triggers protect the device regardless of whether a weak USB charger is attached:
 - **Sustained low SOC:** Active battery discharge (`>= DISCHARGE_CURRENT_UA`) with capacity **`<= SHED_SOC`** (default `15%`) sustained for `SUSTAINED_SECONDS` (default `60 s`).
@@ -23,7 +23,21 @@ Two **independent** shedding triggers protect the device regardless of whether a
 
 *(Weak-charger detection independently logs rate-limited journal warnings and surfaces reasons in `--status` whenever active drain occurs while `usb_online` is true with `SDP`, `<= 500 mA` ICL, or `pd_partner=no`.)*
 
-When either shedding trigger fires, the guard **stops configured active systemd units** (default: `frigate-camera.service`), records shed state with `flock`-serialized persistence in `/run/headless-phone/brownout-guard-state.json`, keeps enforcement active through recovery hysteresis (`>= RECOVER_SOC` and `>= RECOVER_VOLTAGE_MV` while charging/stable for `RECOVER_SECONDS`), and resumes shed units automatically (or manually via `--resume`).
+When either shedding trigger fires, the guard **stops configured active systemd units** (default: `frigate-camera.service` and legacy `headless-frigate-camera.service`), records shed state with `flock`-serialized persistence in `/run/headless-phone/brownout-guard-state.json`, keeps enforcement active through recovery hysteresis (`>= RECOVER_SOC` and `>= RECOVER_VOLTAGE_MV` while charging/stable for `RECOVER_SECONDS`), and resumes shed units automatically (or manually via `--resume`).
+
+### Graceful Critical Low-Battery Poweroff
+
+If the battery continues draining after load shedding (for example, unplugged operation or a load not listed in `SHED_UNITS` draining faster than a weak charger), `brownout-guard` prevents an abrupt 0% PMIC UVLO power cut — which can corrupt uncommitted ext4/UFS writes — by queuing `systemctl poweroff --no-block` cleanly when `POWEROFF_ENABLED=1` (enabled by default):
+
+- **Sustained critical SOC drain:** Active discharge (`is_draining == true`) with capacity **`<= POWEROFF_SOC`** (default `5%`) sustained for `POWEROFF_SUSTAINED_SECONDS` (default `60 s`).
+- **Sustained critical voltage drain:** Active discharge (`is_draining == true`) with battery voltage **`<= POWEROFF_VOLTAGE_MV`** (default `3250 mV`) sustained for `POWEROFF_VOLTAGE_SUSTAINED_SECONDS` (default `30 s`).
+
+Both poweroff triggers require **active discharge** (`status=Discharging` or net negative `current_now <= -DISCHARGE_CURRENT_UA`), so:
+- A nearly flat phone on an adequate charger (`status=Charging` or stable `Not charging` with `current_now > -DISCHARGE_CURRENT_UA`) **never** enters a boot-shutdown loop while charging back up. Conversely, a weak charger that cannot keep up with system draw (`status=Charging` or `Not charging` with `current_now <= -DISCHARGE_CURRENT_UA`) is still draining and can still trigger shutdown once the sustained countdown expires.
+- Load shedding gets priority: momentary heavy-load voltage dips shed units first (`15 s`), and if active `SHED_UNITS` are stopped on the same poll a poweroff deadline expires, poweroff defers by one poll (`POLL_INTERVAL_SECONDS`) so load relief can stop net drain before shutting down.
+- Plugging in a charger that stops net drain cancels any active poweroff countdown on the next qualifying poll and logs the cancellation. Missing/unusable battery telemetry or telemetry gaps beyond `max(2 * POLL_INTERVAL_SECONDS, 30 s)` also clear active poweroff countdowns so unmeasured intervals never count toward sustained discharge.
+- **OTA write/rollback coordination:** If [`os-upgrade`](/operations/ota-updates/) actively holds `/var/lib/headless-phone/critical-write.lock` during a raw boot-partition flash or auto-restore rollback, `brownout-guard` defers `systemctl poweroff --no-block` for up to `90 s` so the write or rollback can finish cleanly before shutdown. Conversely, once `brownout-guard` queues emergency poweroff, it holds `critical-write.lock` and writes the tmpfs sentinel `/run/headless-phone/poweroff-pending` so `os-upgrade` refuses to start new boot-partition writes while shutdown is in progress.
+- Once `systemctl poweroff --no-block` accepts a request, duplicate requests are suppressed for `120 s` (failed requests retry on the next poll). Set `POWEROFF_ENABLED=0` in `/etc/headless-phone/brownout-guard.conf` to disable automatic poweroff while keeping load shedding active.
 
 ### Day-to-Day Commands
 
@@ -81,6 +95,13 @@ WARN_WEAK_CHARGER=1
 
 # Net discharge current threshold (uA) treated as active battery drain
 DISCHARGE_CURRENT_UA=50000
+
+# Graceful critical low-battery poweroff before 0% PMIC UVLO hard cut
+POWEROFF_ENABLED=1
+POWEROFF_SOC=5
+POWEROFF_VOLTAGE_MV=3250
+POWEROFF_SUSTAINED_SECONDS=60
+POWEROFF_VOLTAGE_SUSTAINED_SECONDS=30
 ```
 
 #### Full Configuration Reference
@@ -95,10 +116,15 @@ DISCHARGE_CURRENT_UA=50000
 | `VOLTAGE_SUSTAINED_SECONDS` | `--voltage-sustained-seconds` | `15` | Seconds critical voltage sag must persist before shedding. |
 | `RECOVER_SECONDS` | `--recover-seconds` | `30` | Sustained healthy-power duration before resuming shed units. |
 | `POLL_INTERVAL_SECONDS` | `--poll-interval-seconds` | `15` | Daemon poll interval in seconds. |
-| `SHED_UNITS` | `--shed-units` | `frigate-camera.service` | Space/comma-separated allowlisted unit names (`.service`, `.timer`, `.socket`, `.target`, `.mount`, etc.). Disabled or masked units are skipped on resume. |
+| `SHED_UNITS` | `--shed-units` | `frigate-camera.service headless-frigate-camera.service` | Space/comma-separated allowlisted unit names (`.service`, `.timer`, `.socket`, `.target`, `.mount`, etc.). Disabled or masked units are skipped on resume. |
 | `RESUME_ON_RECOVER` | `--resume-on-recover` | `1` | `1` auto-resumes previously active shed units on recovery; `0` leaves them stopped until manual `--resume`. |
 | `WARN_WEAK_CHARGER` | `--warn-weak-charger` | `1` | `1` logs a rate-limited journal warning (~every 15 min) when draining on a weak charger. |
 | `DISCHARGE_CURRENT_UA` | `--discharge-current-ua` | `50000` | Net discharge current threshold (`50 mA`) used to confirm active battery drain. |
+| `POWEROFF_ENABLED` | `--poweroff-enabled` | `1` | `1` queues graceful `systemctl poweroff --no-block` on sustained critical low-battery drain; `0` disables automatic poweroff. |
+| `POWEROFF_SOC` | `--poweroff-soc` | `5` (or `<= SHED_SOC` if omitted) | `1..50` (%, `<= SHED_SOC` when explicitly set and enabled). Critical draining SOC threshold before graceful poweroff. |
+| `POWEROFF_VOLTAGE_MV` | `--poweroff-voltage-mv` | `3250` (or `min(3250, CRITICAL_VOLTAGE_MV)` if omitted) | `2800..3800` (mV, `<= CRITICAL_VOLTAGE_MV` when explicitly set and enabled). Omitted values derive cleanly from `CRITICAL_VOLTAGE_MV` across OTA upgrades. |
+| `POWEROFF_SUSTAINED_SECONDS` | `--poweroff-sustained-seconds` | `60` | `0..86400`. Seconds active drain `<= POWEROFF_SOC` must persist before graceful poweroff. |
+| `POWEROFF_VOLTAGE_SUSTAINED_SECONDS` | `--poweroff-voltage-sustained-seconds` | `30` | `0..86400`. Seconds active drain `<= POWEROFF_VOLTAGE_MV` must persist before graceful poweroff. |
 
 Additional CLI options: `--config <PATH>`, `--sysfs-root <PATH>` (or `HEADLESS_SYSFS_ROOT`), `--state-file <PATH>`, `--once`, `--dry-run`, `--status`, `--json`, `--resume`.
 
@@ -108,7 +134,7 @@ Additional CLI options: `--config <PATH>`, `--sysfs-root <PATH>` (or `HEADLESS_S
 
 ## Battery Charge Capping (`charge-limit.service`)
 
-For safe 24/7 plugged-in operation without battery swelling, `charge-limit.service` runs `/usr/local/sbin/charge-limit` on boot and configures hardware battery thresholds to **55% start / 70% stop** by default.
+For safe 24/7 plugged-in operation without battery swelling, `charge-limit.service` runs `/usr/local/sbin/charge-limit` on boot and configures hardware battery thresholds to **55% start / 70% stop** by default on Tensor Pixels (`raven`, `rango`, `oriole`). On mainline Qualcomm profiles (`flame` PM8150B SMB5 and `pdx223` `somc_battmngr`) where upstream drivers do not expose charge-threshold sysfs controls, `CHARGE_LIMIT_ENABLED="0"` disables the daemon cleanly.
 
 ### Customizing Thresholds
 
@@ -134,7 +160,7 @@ sudo systemctl restart charge-limit.service
 
 ## 16-Rail ODPM Power Telemetry (`power-metrics`)
 
-Google Tensor SoCs expose 16 hardware power-rail energy accumulators (`s2mpg10-odpm` and `s2mpg11-odpm`) through Linux IIO (`/sys/bus/iio/devices/iio:device*`). `/usr/local/sbin/power-metrics` samples two snapshots over `--interval` seconds (default `1.0`) to compute exact milliwatt draw per rail alongside Linux battery telemetry.
+Google Tensor SoCs expose hardware power-rail energy accumulators through Linux IIO (`/sys/bus/iio/devices/iio:device*`): **16 rails** (`s2mpg10-odpm` and `s2mpg11-odpm`) on GS101 (`raven`) and **32 rails** (`cpm:ODPM` / `google_odpm`) on Tensor G5 (`rango`, verified live). `/usr/local/sbin/power-metrics` samples two snapshots over `--interval` seconds (default `1.0`) to compute exact milliwatt draw per rail alongside single- or dual-battery Linux telemetry.
 
 ```bash
 # Live human-readable power breakdown across all 16 ODPM rails + battery
@@ -165,9 +191,12 @@ sudo power-metrics --prom-file /var/lib/node_exporter/textfile_collector/headles
 
 ## OLED Display Shutoff (`display-off`)
 
-The Pixel bootloader leaves continuous-splash enabled on the OLED panel (~0.8–1.1 W draw and burn-in risk on intact screens). Udev rule `/etc/udev/rules.d/90-headless-display-off.rules` automatically invokes `display-off@card0.service` whenever a DRM display card appears.
+The Pixel bootloader leaves continuous-splash enabled on the OLED panel (~0.8–1.1 W draw and burn-in risk on intact screens). Udev rule `/etc/udev/rules.d/90-headless-display-off.rules` automatically invokes `display-off@<card>.service` whenever a DRM display card appears (`display-off@card0` on `raven`; `display-off@card1` on `rango`).
 
-`/usr/local/sbin/display-off` uses pure-Python Linux DRM KMS ioctls (no `libdrm`, no Wayland/X11) to take DRM master ownership with a temporary black dumb buffer, disable every connected CRTC, and drop idle power from ~1.34 W down to **0.22 W** (`VSYS_PWR_DISPLAY = 0.00 mW`).
+`/usr/local/sbin/display-off` uses pure-Python Linux DRM KMS ioctls (no `libdrm`, no Wayland/X11) to take DRM master ownership with a temporary black dumb buffer and disable every connected CRTC:
+- **Pixel 6 Pro (`raven`):** Cuts idle power from ~1.34 W down to **0.22 W** (`VSYS_PWR_DISPLAY = 0.00 mW`).
+- **Pixel 10 Pro Fold (`rango`):** Disables **both** OLED panels automatically (`panel-gs-rgea` 2152×2076 inner + `panel-gs-rgeb` 1080×2364 outer → `powered off 2 display connector(s)`).
+- **Pixel 4 (`flame`):** Cuts OLED power even earlier at kernel pinctrl probe via `&tlmm` `panel-reset-hog` (`GPIO_67=0`), dropping draw by ~1.3 W (~312 mA) compared to ABL's lit splash and yielding positive PC USB charging (`+243..+367 mA` on `maxim,max17201`). `options msm separate_gpu_kms=1` keeps Adreno 640 render-only (`/dev/dri/renderD128`).
 
 ```bash
 # Run manually across all /dev/dri/card* nodes or a specific card
@@ -184,7 +213,7 @@ sudo display-off --card /dev/dri/card0
 Pixels feature a dual-role USB-C port (Host/DFP for Ethernet adapters, USB 3.0 hubs, and PD docks; Device/UFP for a PC recovery serial console). Udev rule `/etc/udev/rules.d/90-headless-usb-role.rules` triggers `usb-role.service` on `typec` and `udc` events with `StartLimitIntervalSec=0` so rapid PD dock negotiation bursts never trip systemd rate limits.
 
 - **In `host` (or `unknown`) role:** Unbinds `/sys/kernel/config/usb_gadget/headless/UDC` so `xhci-exynos` and USB-C Ethernet adapters/docks cleanly own the bus.
-- **In `device` role:** Mounts `configfs`, configures the CDC ACM serial gadget (`0525:a4a7`, `acm.usb0` — chosen to bind Windows inbox `usbser.sys` cleanly without colliding with Google ADB `18d1:4ee7`), applies GS101 DWC3 enumeration knobs (`usb_data_enabled=1`, `force_speed=high-speed`, `update_sdp_enum_timeout=0x1`), and triggers `serial-getty@ttyGS0.service`.
+- **In `device` role:** Mounts `configfs`, configures the CDC ACM serial gadget (`0525:a4a7`, `acm.usb0` — chosen to bind Windows inbox `usbser.sys` cleanly without colliding with Google ADB `18d1:4ee7`), applies GS101 DWC3 enumeration knobs (`usb_data_enabled=1`, `force_speed=high-speed`, `update_sdp_enum_timeout=0x1`) when present, and triggers `serial-getty@ttyGS0.service`. *(On Pixel 10 Pro Fold `rango`, `google-usb-phy` + `dwc3-google` `c400000.dwc3` + `max77759tcpc-spmi` defer probe until `mount-vendor.service` mounts `/vendor` read-only so `usb_phy_fw_2.27.0.bin` is never packed into ramdisks, then bring up the same `ttyGS0` Windows/Linux serial console.)*
 
 ```bash
 # Force a specific USB role manually (defaults to auto-detecting /sys/class/typec/port*/data_role)
@@ -196,7 +225,10 @@ sudo /usr/local/sbin/usb-role device
 
 ## Qi Wireless Charging & Reverse Battery Share
 
-Pixel 6 Pro's Renesas P9412 Qi wireless coil (`p9221` at `8-003c`) supports both wireless charging telemetry (RX) and **Reverse Wireless Power Share (Battery Share / RTX)** via `wireless-power`:
+`wireless-power` auto-detects onboard wireless charging controllers across Pixel generations:
+
+- **Pixel 6 / 6 Pro (`p9221`, Renesas P9412 at `8-003c`):** Supports both Qi wireless charging telemetry (RX) and **Reverse Wireless Power Share (Battery Share / RTX)**.
+- **Pixel 10 Pro Fold (`google_wlc`, ConvenientPower CPS4041, verified live):** Supports **Qi2 wireless charging telemetry (RX)**; Reverse Wireless Power Share (`rtx`) is not supported in hardware on `rango`.
 
 ```bash
 # Inspect Qi RX voltage/current/alignment/negotiated power & RTX state (unprivileged)

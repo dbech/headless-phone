@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { fetchReleaseSha256Map, formatBytes, type ReleaseSummary } from "../api/releases";
-import { FACTORY_USER, type HeadlessConfig } from "../config/schema";
+import { DEFAULT_WIFI_AP_IP_CIDR, FACTORY_USER, parseApIpv4Cidr, type HeadlessConfig } from "../config/schema";
 import { buildNoCloudSeed } from "../config/seed";
 import {
   FastbootProtocolError,
@@ -15,7 +15,12 @@ import {
   type PreflightReport,
 } from "../fastboot/preflight";
 import { createEmptyDisabledVbmeta, patchVbmetaDisableVerityAndVerification } from "../fastboot/vbmeta";
-import { matchesDeviceProduct, type DeviceProfile } from "../types/devices";
+import {
+  matchesDeviceProduct,
+  supportsFrigateInternalCamera,
+  supportsFrigatePreset,
+  type DeviceProfile,
+} from "../types/devices";
 import { detectLocalUserdataFormat, findSelectedRelease, type ImageSelectionState } from "../types/image-selection";
 import type { ImagePipelineClient } from "../workers/client";
 import type { BootBundleResult, UserdataPrepareResult, WorkerProgressEvent as PipelineProgress } from "../workers/protocol";
@@ -76,6 +81,42 @@ const STAGE_VERB: Record<PipelineProgress["stage"], string> = {
 
 function makeLog(level: FastbootLogEntry["level"], message: string): FastbootLogEntry {
   return { timestamp: new Date().toISOString().slice(11, 19), level, message };
+}
+
+export function formatBootSetLogEntry(
+  device: Pick<DeviceProfile, "hasInitBoot" | "hasVendorBoot" | "hasVendorKernelBoot" | "hasDtbo">,
+  bootResult: BootBundleResult,
+  isLooseLocal: boolean
+): { level: FastbootLogEntry["level"]; message: string } {
+  const parts = [`boot.img=${formatBytes(bootResult.bootImg.byteLength)}`];
+  if (device.hasInitBoot && bootResult.initBootImg) {
+    parts.push(`init_boot.img=${formatBytes(bootResult.initBootImg.byteLength)}`);
+  }
+  if (device.hasVendorBoot && bootResult.vendorBootImg) {
+    parts.push(`vendor_boot.img=${formatBytes(bootResult.vendorBootImg.byteLength)}`);
+  }
+  if (device.hasVendorKernelBoot && bootResult.vendorKernelBootImg) {
+    parts.push(`vendor_kernel_boot.img=${formatBytes(bootResult.vendorKernelBootImg.byteLength)}`);
+  }
+  if (device.hasDtbo && bootResult.dtboImg) {
+    parts.push(`dtbo.img=${formatBytes(bootResult.dtboImg.byteLength)}`);
+  }
+  if (isLooseLocal) {
+    return {
+      level: "warn",
+      message: `Local loose boot images loaded (unverified — no SHA256SUMS.txt) (${parts.join(", ")})`,
+    };
+  }
+  if (!bootResult.innerVerified && !bootResult.outerVerified) {
+    return {
+      level: "warn",
+      message: `Local boot bundle is missing SHA256SUMS.txt (unverified archive — validating device & binary headers only) (${parts.join(", ")})`,
+    };
+  }
+  return {
+    level: "ok",
+    message: `Boot set verified (${parts.join(", ")})`,
+  };
 }
 
 export function InstallStep(props: Props) {
@@ -199,6 +240,7 @@ export function InstallStep(props: Props) {
 
       // 2. Boot images
       let bootResult: BootBundleResult;
+      let isLooseLocalBoot = false;
       if (imageSelection.mode === "release" && devBundle?.bootBundle) {
         const expectedSha = releaseSums?.get(devBundle.bootBundle.name);
         if (!expectedSha) throw new Error(`SHA256SUMS.txt missing digest for ${devBundle.bootBundle.name}`);
@@ -215,9 +257,10 @@ export function InstallStep(props: Props) {
             expectedDevice: device.codename,
             connectedProduct: pf.product,
             partitionLimits: device.partitionLimits,
-            requireVendorBoot: device.hasVendorBoot,
-            requireDtbo: device.hasDtbo,
             requireInitBoot: device.hasInitBoot,
+            requireVendorBoot: device.hasVendorBoot,
+            requireVendorKernelBoot: device.hasVendorKernelBoot,
+            requireDtbo: device.hasDtbo,
           },
           onPipelineProgress("boot images")
         );
@@ -230,31 +273,36 @@ export function InstallStep(props: Props) {
             expectedDevice: device.codename,
             connectedProduct: pf.product,
             partitionLimits: device.partitionLimits,
-            requireVendorBoot: device.hasVendorBoot,
-            requireDtbo: device.hasDtbo,
             requireInitBoot: device.hasInitBoot,
+            requireVendorBoot: device.hasVendorBoot,
+            requireVendorKernelBoot: device.hasVendorKernelBoot,
+            requireDtbo: device.hasDtbo,
           },
           onPipelineProgress("boot images")
         );
       } else {
+        isLooseLocalBoot = true;
         const b = imageSelection.local.bootImgFile;
-        const vb = device.hasVendorBoot ? imageSelection.local.vendorBootImgFile : null;
-        const dt = device.hasDtbo ? imageSelection.local.dtboImgFile : null;
         const ib = device.hasInitBoot ? imageSelection.local.initBootImgFile : null;
+        const vb = device.hasVendorBoot ? imageSelection.local.vendorBootImgFile : null;
+        const vkb = device.hasVendorKernelBoot ? imageSelection.local.vendorKernelBootImgFile : null;
+        const dt = device.hasDtbo ? imageSelection.local.dtboImgFile : null;
         const missingLocal: string[] = [];
         if (!b) missingLocal.push("boot.img");
-        if (device.hasVendorBoot && !vb) missingLocal.push("vendor_boot.img");
-        if (device.hasDtbo && !dt) missingLocal.push("dtbo.img");
         if (device.hasInitBoot && !ib) missingLocal.push("init_boot.img");
+        if (device.hasVendorBoot && !vb) missingLocal.push("vendor_boot.img");
+        if (device.hasVendorKernelBoot && !vkb) missingLocal.push("vendor_kernel_boot.img");
+        if (device.hasDtbo && !dt) missingLocal.push("dtbo.img");
         if (missingLocal.length > 0) {
           throw new Error(`Missing required local boot image(s): ${missingLocal.join(", ")}.`);
         }
         report("local-boot", "Reading boot images…");
         bootResult = {
           bootImg: new Uint8Array(await b!.arrayBuffer()),
-          vendorBootImg: vb ? new Uint8Array(await vb.arrayBuffer()) : undefined,
-          dtboImg: dt ? new Uint8Array(await dt.arrayBuffer()) : undefined,
           initBootImg: ib ? new Uint8Array(await ib.arrayBuffer()) : undefined,
+          vendorBootImg: vb ? new Uint8Array(await vb.arrayBuffer()) : undefined,
+          vendorKernelBootImg: vkb ? new Uint8Array(await vkb.arrayBuffer()) : undefined,
+          dtboImg: dt ? new Uint8Array(await dt.arrayBuffer()) : undefined,
           innerVerified: false,
           innerSha256: {},
         };
@@ -266,14 +314,8 @@ export function InstallStep(props: Props) {
         slot: targetSlot,
         livePartitionSizes: pf.partitionSizes,
       });
-
-      const bootSummary = [
-        `boot.img=${formatBytes(bootResult.bootImg.byteLength)}`,
-        ...(bootResult.initBootImg ? [`init_boot.img=${formatBytes(bootResult.initBootImg.byteLength)}`] : []),
-        ...(bootResult.vendorBootImg ? [`vendor_boot.img=${formatBytes(bootResult.vendorBootImg.byteLength)}`] : []),
-        ...(bootResult.dtboImg ? [`dtbo.img=${formatBytes(bootResult.dtboImg.byteLength)}`] : []),
-      ].join(", ");
-      log("ok", `Boot set verified (${bootSummary})`);
+      const bootLog = formatBootSetLogEntry(device, bootResult, isLooseLocalBoot);
+      log(bootLog.level, bootLog.message);
 
       // 3. Userdata (+ optional NoCloud seed injection)
       let userdataResult: UserdataPrepareResult | null = null;
@@ -281,19 +323,26 @@ export function InstallStep(props: Props) {
         const maxLogical = pf.partitionSizes.userdata
           ? Math.min(pf.partitionSizes.userdata, 4 * 1024 * 1024 * 1024)
           : 4 * 1024 * 1024 * 1024;
+        const deviceSupportsFrigate = supportsFrigatePreset(device);
+        const deviceSupportsInternalCameras = supportsFrigateInternalCamera(device);
         const seedFiles = config.customize
           ? buildNoCloudSeed(config, {
-              frigateSupported: device.supportsFrigate,
+              deviceSoc: device.soc,
+              allowedCameraIds: device.cameras.map((c) => c.id),
+              frigateSupported: deviceSupportsFrigate,
+              frigateInternalCameraSupported: deviceSupportsInternalCameras,
+              kismetSupported: device.supportsKismet,
               supportsChargeLimit: device.supportsChargeLimit,
               selectedReleaseTag: imageSelection.mode === "release" ? selectedRelease?.tag ?? null : null,
               maskSecrets: false,
             })
           : undefined;
         const requireFrigateCaps =
-          config.customize && config.frigate.enabled && device.supportsFrigate
+          config.customize && deviceSupportsFrigate && config.frigate.enabled
             ? {
-                internalCamera: config.frigate.cameraMode === "internal",
+                internalCamera: deviceSupportsInternalCameras && config.frigate.cameraMode === "internal",
                 pinnedRef: config.frigate.pinnedRef.trim(),
+                deviceSoc: device.soc,
               }
             : undefined;
 
@@ -313,6 +362,7 @@ export function InstallStep(props: Props) {
               },
               maxLogicalBytes: maxLogical,
               maxDownloadSize: pf.maxDownloadSize,
+              expectedDevice: device.codename,
               seedFiles,
               requireFrigateCaps,
             },
@@ -328,6 +378,7 @@ export function InstallStep(props: Props) {
               source: { kind: "file", file: imageSelection.local.userdataFile, format: fmt },
               maxLogicalBytes: maxLogical,
               maxDownloadSize: pf.maxDownloadSize,
+              expectedDevice: device.codename,
               seedFiles,
               requireFrigateCaps,
             },
@@ -706,6 +757,9 @@ function Completion({ device, config, outcome, onReset }: Props & { outcome: Fla
       ? config.hostname.trim()
       : (outcome.fallbackHostname ?? `${device.codename}-<serial>`);
   const sshCmd = `ssh ${user}@${host}.local`;
+  const isWifiAp = seeded && config.wifiEnabled && config.wifiMode === "ap";
+  const parsedAp = isWifiAp ? parseApIpv4Cidr(config.wifiApIpCidr) : null;
+  const apIp = parsedAp && parsedAp.ok ? parsedAp.value.ip : DEFAULT_WIFI_AP_IP_CIDR.split("/")[0]!;
 
   return (
     <div className="space-y-8">
@@ -725,15 +779,31 @@ function Completion({ device, config, outcome, onReset }: Props & { outcome: Fla
             <CopyButton text={sshCmd} />
           </div>
         </div>
+        {isWifiAp && (
+          <div className="flex items-stretch gap-2">
+            <pre className="codeblock min-w-0 flex-1">{`ssh ${user}@${apIp}`}</pre>
+            <div className="flex items-center">
+              <CopyButton text={`ssh ${user}@${apIp}`} />
+            </div>
+          </div>
+        )}
       </section>
 
       <section className="border-t border-line pt-6">
         <h2 className="mb-3 text-base font-semibold">First boot</h2>
         <ul className="list-disc space-y-2 pl-5 text-sm text-muted marker:text-faint">
           {seeded ? (
-            <li>
-              The phone joins {config.wifiEnabled ? `Wi-Fi “${config.wifiSsid}”` : "wired Ethernet"} with your settings.
-            </li>
+            isWifiAp ? (
+              <li>
+                The phone broadcasts Wi-Fi AP “{config.wifiSsid.trim()}” (<code>{apIp}</code>) with DHCP. Connect to it
+                and log in with <code>{sshCmd}</code> or <code>ssh {user}@{apIp}</code>.
+              </li>
+            ) : (
+              <li>
+                The phone joins {config.wifiEnabled ? `Wi-Fi “${config.wifiSsid.trim()}”` : "wired Ethernet"} with your
+                settings.
+              </li>
+            )
           ) : (
             <>
               <li>Connect a USB-C Ethernet adapter or dock; the phone gets an address over DHCP.</li>
@@ -747,9 +817,34 @@ function Completion({ device, config, outcome, onReset }: Props & { outcome: Fla
             port.
           </li>
           <li>{device.fastbootReturnHint}</li>
-          {config.customize && config.frigate.enabled && seeded && (
+          {config.customize && supportsFrigatePreset(device) && config.frigate.enabled && seeded && (
             <li>
               Frigate installs in the background after SSH is up: <code>tail -f /var/log/frigate-bootstrap.log</code>
+            </li>
+          )}
+          {config.customize && config.kismet.enabled && seeded && (
+            <li>
+              Kismet installs in the background after SSH is up: <code>tail -f /var/log/kismet-bootstrap.log</code>.{" "}
+              {config.kismet.webAccess === "lan" ? (
+                <>
+                  Once running, view generated Web UI credentials with{" "}
+                  <code>sudo cat /etc/headless-kismet/admin.creds</code> and open{" "}
+                  <code>{`http://${host}.local:2501`}</code>.
+                </>
+              ) : config.kismet.wifiScan ? (
+                <>
+                  Once running, view generated Web UI credentials with{" "}
+                  <code>sudo cat /etc/headless-kismet/admin.creds</code>, forward port 2501 with{" "}
+                  <code>{`ssh -L 2501:127.0.0.1:2501 ${user}@${host}.local`}</code>, and open{" "}
+                  <code>http://127.0.0.1:2501</code>.
+                </>
+              ) : (
+                <>
+                  Once running, forward port 2501 with{" "}
+                  <code>{`ssh -L 2501:127.0.0.1:2501 ${user}@${host}.local`}</code> and open{" "}
+                  <code>http://127.0.0.1:2501</code> to set up your login.
+                </>
+              )}
             </li>
           )}
         </ul>

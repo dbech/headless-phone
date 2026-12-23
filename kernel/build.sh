@@ -549,7 +549,8 @@ PY
     src_sha="$(git -C "${src_dir}" rev-parse HEAD)"
   fi
   local scratch_kb
-  scratch_kb="$(du -sk "${BUILD_WORKDIR}" 2>/dev/null | awk '{print $1}' || echo 0)"
+  scratch_kb="$(du -sk "${BUILD_WORKDIR}" 2>/dev/null | awk 'NR==1{print $1}' || true)"
+  scratch_kb="${scratch_kb:-0}"
   cat > "${KERNEL_OUT}/build-info.txt" <<EOF
 DEVICE=${DEVICE}
 KERNEL_BACKEND=${KERNEL_BACKEND}
@@ -587,14 +588,30 @@ build_kleaf_grapheneos() {
   cd "${src_dir}"
 
   if [[ "${sync_mode}" == "sync-script" ]]; then
-    # GrapheneOS 6.18 (10th-gen Pixel / muzel / rango) syncs common + vendor trees via sync.sh
+    # GrapheneOS 6.18 (10th-gen Pixel / muzel / rango) syncs common + vendor trees via sync.sh (repo),
+    # and Kleaf's workspace_status_stamp.py also relies on `repo` in PATH even when SKIP_SYNC=1.
+    if ! command -v repo >/dev/null 2>&1 && [[ -x "${HOME}/.local/bin/repo" ]]; then
+      export PATH="${HOME}/.local/bin:${PATH}"
+    fi
     if [[ "${SKIP_SYNC:-0}" != "1" ]]; then
       if [[ ! -f "${src_dir}/sync.sh" ]]; then
         echo "ERROR: expected ${src_dir}/sync.sh for ${KERNEL_BACKEND} checkout" >&2
         exit 1
       fi
       echo "--- Running ${src_dir}/sync.sh ---"
-      (cd "${src_dir}" && bash "${src_dir}/sync.sh")
+      local sync_ok=0
+      for attempt in 1 2 3; do
+        if (cd "${src_dir}" && bash "${src_dir}/sync.sh" "-j${CI_JOBS}"); then
+          sync_ok=1
+          break
+        fi
+        echo "WARN: sync.sh attempt ${attempt}/3 failed; retrying in 10s..." >&2
+        sleep 10
+      done
+      if [[ "${sync_ok}" != "1" ]]; then
+        echo "ERROR: failed to run sync.sh after 3 attempts" >&2
+        exit 1
+      fi
     fi
   elif [[ "${sync_mode}" == "submodule-ack" ]]; then
     if [[ -f "${src_dir}/.gitmodules" ]] && grep -q "common/ack" "${src_dir}/.gitmodules"; then
@@ -693,16 +710,21 @@ build_kleaf_grapheneos() {
   fi
 
   local kleaf_pkg="${KLEAF_PACKAGE:-//private/devices/google/${KLEAF_TARGET}}"
+  local kleaf_pkg_rel="${kleaf_pkg#//}"
   local kleaf_dist="${KLEAF_DIST_TARGET:-${kleaf_pkg}:${KLEAF_TARGET}/dist}"
+  local stamp_args=(--config=stamp)
+  if [[ "${KERNEL_BACKEND}" == "grapheneos-6.18" ]]; then
+    stamp_args+=(--extra_git_project=private)
+  fi
   echo "--- Running Kleaf bazel dist for ${KLEAF_TARGET}: ${bazel_args[*]} ---"
   HOME="${bazel_home}" KLEAF_REPO_MANIFEST="${KLEAF_REPO_MANIFEST:-aosp_manifest.xml}" \
     "${src_dir}/tools/bazel" run \
-    --config=stamp \
+    "${stamp_args[@]}" \
     --config="${KLEAF_TARGET}" \
     "${kleaf_dist}" \
     "${bazel_args[@]}"
 
-  local dist_dir="${src_dir}/out/${KLEAF_TARGET}/dist"
+  local dist_dir="${KLEAF_DIST_DIR:-${src_dir}/out/${KLEAF_TARGET}/dist}"
   if [[ ! -d "${dist_dir}" ]]; then
     echo "ERROR: expected Kleaf dist directory missing: ${dist_dir}" >&2
     exit 1
@@ -714,16 +736,22 @@ build_kleaf_grapheneos() {
 
   echo "--- Signing kernel modules with GKI (${ack_rel}) key ---"
   local sign_key=""
-  while IFS= read -r cand; do
-    [[ -z "${cand}" ]] && continue
+  local cand=""
+  for cand in "${src_dir}/bazel-bin/${ack_rel}/kernel_aarch64/certs/signing_key.pem"; do
     if [[ -f "${cand}" && -f "$(dirname "${cand}")/signing_key.x509" ]]; then
       sign_key="${cand}"
       break
     fi
-  done < <(
-    printf '%s\n' "${src_dir}/bazel-bin/${ack_rel}/kernel_aarch64/certs/signing_key.pem"
-    find "${src_dir}/out/cache" "${src_dir}/out/bazel" -path "*/${ack_rel}/*" -name 'signing_key.pem' 2>/dev/null | sort || true
-  )
+  done
+  if [[ -z "${sign_key}" ]]; then
+    while IFS= read -r cand; do
+      [[ -z "${cand}" ]] && continue
+      if [[ -f "${cand}" && -f "$(dirname "${cand}")/signing_key.x509" ]]; then
+        sign_key="${cand}"
+        break
+      fi
+    done < <(find "${src_dir}/out/cache" "${src_dir}/out/bazel" -path "*/${ack_rel}/*" -name 'signing_key.pem' -print -quit 2>/dev/null || true)
+  fi
   if [[ -z "${sign_key}" ]]; then
     echo "ERROR: could not locate ${ack_rel} signing_key.pem + signing_key.x509" >&2
     find "${src_dir}/out" -name 'signing_key.*' 2>/dev/null >&2 || true
@@ -747,7 +775,7 @@ build_kleaf_grapheneos() {
       "${SIGN_BIN}" sha256 "${sign_key}" "${sign_x509}" "${ko}"
       signed_now=$((signed_now + 1))
     fi
-  done < <(find "${KERNEL_OUT}" -maxdepth 1 -name '*.ko' | sort)
+  done < <(find "${KERNEL_OUT}" -type f -name '*.ko' | sort)
   echo "  Signed ${signed_now} modules (${already_signed} already signed by Kleaf, total ${total_ko})"
 
   echo "--- Verifying module signatures ---"
@@ -757,7 +785,7 @@ build_kleaf_grapheneos() {
       echo "ERROR: module is NOT signed: ${ko}" >&2
       unsigned_count=$((unsigned_count + 1))
     fi
-  done < <(find "${KERNEL_OUT}" -maxdepth 1 -name '*.ko' | sort)
+  done < <(find "${KERNEL_OUT}" -type f -name '*.ko' | sort)
 
   if [[ "${total_ko}" -eq 0 ]]; then
     echo "ERROR: zero .ko modules found in ${KERNEL_OUT}" >&2
@@ -768,6 +796,57 @@ build_kleaf_grapheneos() {
     exit 1
   fi
   echo "  Verified ${total_ko}/${total_ko} signed .ko modules"
+
+  local modinfo_bin=""
+  modinfo_bin="$(command -v modinfo 2>/dev/null || true)"
+  if [[ -z "${modinfo_bin}" && -x /usr/sbin/modinfo ]]; then
+    modinfo_bin="/usr/sbin/modinfo"
+  elif [[ -z "${modinfo_bin}" && -x /sbin/modinfo ]]; then
+    modinfo_bin="/sbin/modinfo"
+  fi
+  if [[ -z "${modinfo_bin}" ]]; then
+    echo "ERROR: modinfo not found (install kmod) — cannot verify module vermagic consistency" >&2
+    exit 1
+  fi
+
+  echo "--- Verifying module vermagic consistency with Image ---"
+  local expected_vm="" vm_mismatch=0 ko_vm=""
+  while IFS= read -r ko; do
+    ko_vm="$("${modinfo_bin}" -F vermagic "${ko}" 2>/dev/null | sed 's/[[:space:]]*$//' || true)"
+    if [[ -z "${ko_vm}" ]]; then
+      echo "ERROR: empty vermagic in $(basename "${ko}")" >&2
+      vm_mismatch=$((vm_mismatch + 1))
+    elif [[ -z "${expected_vm}" ]]; then
+      expected_vm="${ko_vm}"
+    elif [[ "${ko_vm}" != "${expected_vm}" ]]; then
+      echo "ERROR: vermagic mismatch in $(basename "${ko}"): '${ko_vm}' != '${expected_vm}'" >&2
+      vm_mismatch=$((vm_mismatch + 1))
+    fi
+  done < <(find "${KERNEL_OUT}" -type f -name '*.ko' | sort)
+  if [[ "${vm_mismatch}" -gt 0 || -z "${expected_vm}" ]]; then
+    echo "ERROR: ${vm_mismatch}/${total_ko} modules have invalid or mismatched vermagic (e.g. stale RANDSTRUCT seed)" >&2
+    exit 1
+  fi
+  if [[ -f "${KERNEL_OUT}/Image" ]]; then
+    if ! grep -aF -- "${expected_vm}" "${KERNEL_OUT}/Image" >/dev/null; then
+      echo "ERROR: Image does not contain module vermagic '${expected_vm}'" >&2
+      exit 1
+    fi
+  elif [[ -f "${KERNEL_OUT}/Image.lz4" ]]; then
+    if ! lz4 -dc "${KERNEL_OUT}/Image.lz4" | grep -aF -- "${expected_vm}" >/dev/null; then
+      echo "ERROR: Image.lz4 does not contain module vermagic '${expected_vm}'" >&2
+      exit 1
+    fi
+  elif [[ -f "${KERNEL_OUT}/Image.gz" ]]; then
+    if ! gzip -dc "${KERNEL_OUT}/Image.gz" | grep -aF -- "${expected_vm}" >/dev/null; then
+      echo "ERROR: Image.gz does not contain module vermagic '${expected_vm}'" >&2
+      exit 1
+    fi
+  else
+    echo "ERROR: no kernel Image found in ${KERNEL_OUT} to verify against module vermagic '${expected_vm}'" >&2
+    exit 1
+  fi
+  echo "  Verified vermagic across Image + ${total_ko} modules: ${expected_vm}"
 
   if [[ -d "${src_dir}/tools/mkbootimg" ]]; then
     cp -a "${src_dir}/tools/mkbootimg" "${KERNEL_OUT}/mkbootimg"
@@ -782,28 +861,29 @@ build_kleaf_grapheneos() {
 
   for bfile in modules.builtin modules.builtin.modinfo; do
     local found_b
-    found_b="$(find "${src_dir}/bazel-bin/${ack_rel}" "${src_dir}/bazel-bin/private/devices/google/${KLEAF_TARGET}" -name "${bfile}" -print -quit 2>/dev/null || true)"
+    found_b="$(find "${src_dir}/bazel-bin/${ack_rel}" "${src_dir}/bazel-bin/${kleaf_pkg_rel}" -name "${bfile}" -print -quit 2>/dev/null || true)"
     if [[ -n "${found_b}" ]]; then
       cp -a "${found_b}" "${KERNEL_OUT}/${bfile}"
     fi
   done
 
   local gki_cfg="" dev_cfg=""
-  while IFS= read -r cand; do
-    [[ -z "${cand}" ]] && continue
+  for cand in \
+    "${src_dir}/bazel-bin/${ack_rel}/kernel_aarch64/.config" \
+    "${src_dir}/bazel-bin/${ack_rel}/kernel_aarch64_config/.config" \
+    "${src_dir}/out/cache/last_build/${ack_rel}/.config" \
+    "${src_dir}/out/cache/last_config/${ack_rel}/.config"; do
     if [[ -f "${cand}" ]]; then
       gki_cfg="${cand}"
       break
     fi
-  done < <(
-    printf '%s\n' \
-      "${src_dir}/bazel-bin/${ack_rel}/kernel_aarch64/.config" \
-      "${src_dir}/bazel-bin/${ack_rel}/kernel_aarch64_config/.config"
-    find "${src_dir}/out/cache" "${src_dir}/out/bazel" -path "*/${ack_rel}/.config" 2>/dev/null | sort || true
-  )
+  done
+  if [[ -z "${gki_cfg}" ]]; then
+    gki_cfg="$(find "${src_dir}/out/cache" -maxdepth 3 -path "*/${ack_rel}/.config" -print -quit 2>/dev/null || true)"
+  fi
   for cand in \
     "${KERNEL_OUT}/.config" \
-    "${src_dir}/bazel-bin/private/devices/google/${KLEAF_TARGET}/${KLEAF_TARGET}/kernel/.config"; do
+    "${src_dir}/bazel-bin/${kleaf_pkg_rel}/${KLEAF_TARGET}/kernel/.config"; do
     if [[ -f "${cand}" ]]; then
       dev_cfg="${cand}"
       break
@@ -829,7 +909,8 @@ build_kleaf_grapheneos() {
   fi
 
   local scratch_kb
-  scratch_kb="$(du -sk "${BUILD_WORKDIR}" 2>/dev/null | awk '{print $1}' || echo 0)"
+  scratch_kb="$(du -sk "${BUILD_WORKDIR}" 2>/dev/null | awk 'NR==1{print $1}' || true)"
+  scratch_kb="${scratch_kb:-0}"
   local common_sha=""
   if [[ -d "${ack_dir}/.git" || -f "${ack_dir}/.git" ]]; then
     common_sha="$(git -C "${ack_dir}" rev-parse HEAD)"

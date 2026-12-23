@@ -8,6 +8,7 @@ import { createDefaultConfig } from "../src/config/schema";
 import { WebUsbFastbootClient } from "../src/fastboot/client";
 import { evaluatePreflight } from "../src/fastboot/preflight";
 import { getDeviceProfile } from "../src/types/devices";
+import { createEmptyVbmetaSelection, createInitialImageSelection } from "../src/types/image-selection";
 
 afterEach(() => {
   cleanup();
@@ -31,7 +32,17 @@ describe("Sony Xperia 1 IV (pdx223 / XQ-CT72) UI flows", () => {
     const deviceSelect = screen.getByRole("combobox", { name: "Phone" }) as HTMLSelectElement;
     expect(deviceSelect.value).toBe("raven");
     const optionTexts = () => Array.from(deviceSelect.options).map((o) => o.textContent ?? "");
-    expect(optionTexts()).toEqual(["Google Pixel 6 Pro (raven)", "Sony Xperia 1 IV (pdx223)"]);
+    expect(optionTexts()).toEqual([
+      "Google Pixel 6 Pro (raven)",
+      "Google Pixel 4 (flame)",
+      "Sony Xperia 1 IV (pdx223)",
+      "Google Pixel 10 Pro Fold (rango)",
+    ]);
+
+    expect(getDeviceProfile("raven")?.supportsKismet).toBe(true);
+    expect(getDeviceProfile("flame")?.supportsKismet).toBe(true);
+    expect(getDeviceProfile("pdx223")?.supportsKismet).toBe(true);
+    expect(getDeviceProfile("oriole")?.supportsKismet).toBe(false);
 
     // Experimental devices stay hidden until opted in
     fireEvent.click(screen.getByText("Image options"));
@@ -39,23 +50,46 @@ describe("Sony Xperia 1 IV (pdx223 / XQ-CT72) UI flows", () => {
     fireEvent.click(expCheckbox);
     expect(optionTexts()).toEqual([
       "Google Pixel 6 Pro (raven)",
+      "Google Pixel 4 (flame)",
       "Sony Xperia 1 IV (pdx223)",
+      "Google Pixel 10 Pro Fold (rango)",
       "Google Pixel 6 (oriole) — experimental",
       "Xiaomi Redmi Pad SE (xun) — experimental",
     ]);
     fireEvent.click(expCheckbox);
-    expect(optionTexts()).toEqual(["Google Pixel 6 Pro (raven)", "Sony Xperia 1 IV (pdx223)"]);
+    expect(optionTexts()).toEqual([
+      "Google Pixel 6 Pro (raven)",
+      "Google Pixel 4 (flame)",
+      "Sony Xperia 1 IV (pdx223)",
+      "Google Pixel 10 Pro Fold (rango)",
+    ]);
 
-    // Switch to pdx223: Frigate NVR switch is disabled, Battery charge-limit is hidden, and CLI export defaults to slot a
+    // Switch to pdx223: Frigate NVR switch is disabled, Kismet switch is enabled, Battery charge-limit is hidden, and CLI export defaults to slot a
     fireEvent.change(deviceSelect, { target: { value: "pdx223" } });
     expect(screen.getByText(/Automatic A\/B boot-success marking is not enabled yet/i)).toBeTruthy();
     fireEvent.click(screen.getByText("More options"));
     const frigateSwitch = screen.getByRole("switch", { name: /Set up Frigate NVR/i }) as HTMLInputElement;
     expect(frigateSwitch.disabled).toBe(true);
+    const kismetSwitch = screen.getByRole("switch", { name: /Set up Kismet RF Observer/i }) as HTMLInputElement;
+    expect(kismetSwitch.disabled).toBe(false);
     expect(screen.getByText(/Unavailable on Sony Xperia 1 IV \(pdx223\)/i)).toBeTruthy();
     expect(screen.queryByLabelText(/Charge limit/i)).toBeNull();
 
-    // Switching back to raven restores the Battery charge-limit control
+    // Enabling Kismet on pdx223 defaults to loopback (SSH tunnel), exposes internal wlan0 scan, Bluetooth, and archive pin fields
+    fireEvent.click(kismetSwitch);
+    const webAccessSelect = screen.getByLabelText(/Web UI access/i) as HTMLSelectElement;
+    expect(webAccessSelect.value).toBe("loopback");
+    expect((screen.getByLabelText(/Scan nearby Wi-Fi APs/i) as HTMLInputElement).checked).toBe(true);
+    expect((screen.getByLabelText(/Enable Bluetooth/i) as HTMLInputElement).checked).toBe(true);
+    fireEvent.change(screen.getByLabelText(/Pinned tag or commit/i), { target: { value: "v0.5.0" } });
+    fireEvent.change(screen.getByLabelText(/Source archive SHA-256/i), { target: { value: "f".repeat(64) } });
+
+    // Switching Web UI access to LAN displays an explicit plaintext HTTP warning
+    fireEvent.change(webAccessSelect, { target: { value: "lan" } });
+    expect(screen.getByText(/plaintext HTTP on port 2501; only enable this on trusted networks/i)).toBeTruthy();
+    fireEvent.change(webAccessSelect, { target: { value: "loopback" } });
+
+    // Switching back to raven restores the Battery charge-limit control while keeping Kismet enabled
     fireEvent.change(deviceSelect, { target: { value: "raven" } });
     expect(screen.getByLabelText(/Charge limit/i)).toBeTruthy();
     // Selecting a non-default charge limit on raven and then switching to pdx223 resets it & defaults CLI export to --slot a
@@ -73,6 +107,12 @@ describe("Sony Xperia 1 IV (pdx223 / XQ-CT72) UI flows", () => {
     expect(screen.getByText(/--device pdx223[\s\S]*--slot a/)).toBeTruthy();
     expect(screen.queryByText(/--slot b/)).toBeNull();
     expect(screen.queryByText(/charge-limit\.conf/)).toBeNull();
+    expect(screen.getByText(/kismet-bootstrap\.timer/)).toBeTruthy();
+    expect(screen.getByText(/Post-boot Kismet command \(run on phone\)/)).toBeTruthy();
+    expect(
+      screen.getAllByText(/sha256sum -c -[\s\S]*--user kismet --bind-address 127\.0\.0\.1 --wifi-scan --enable-bluetooth --force-config/).length
+    ).toBeGreaterThanOrEqual(1);
+    expect(screen.getByText(/OMIT '--config node\.yaml'/)).toBeTruthy();
   });
 
   it("renders Sony fastboot/driver help and passes ConnectStep product & bootloader checks for XQ-CT72", () => {
@@ -100,7 +140,7 @@ describe("Sony Xperia 1 IV (pdx223 / XQ-CT72) UI flows", () => {
         vbmeta_a: 65536,
         userdata: 200 * 1024 * 1024 * 1024,
       },
-      serialno: "QV7701SECG",
+      serialno: "PDX223TEST01",
     });
 
     render(
@@ -186,7 +226,7 @@ describe("Sony Xperia 1 IV (pdx223 / XQ-CT72) UI flows", () => {
         vbmeta_a: 65536,
         userdata: 200 * 1024 * 1024 * 1024,
       },
-      serialno: "QV7701SECG",
+      serialno: "PDX223TEST01",
     });
     expect(preflight.recommendedSlot).toBe("a");
 
@@ -243,14 +283,26 @@ describe("Sony Xperia 1 IV (pdx223 / XQ-CT72) UI flows", () => {
       this.removeAttribute("open");
     });
 
+    const autoSelection = createInitialImageSelection();
+    const customSelection = {
+      ...createInitialImageSelection(),
+      vbmeta: {
+        ...createEmptyVbmetaSelection("custom"),
+        file: new File(["vbmeta"], "stock-pdx223-vbmeta.img"),
+      },
+    };
+    const skipSelection = {
+      ...createInitialImageSelection(),
+      vbmeta: createEmptyVbmetaSelection("skip"),
+    };
+
     const { rerender } = render(
       <CliExportDialog
         open={true}
         onClose={vi.fn()}
         device={pdx223}
         config={cfg}
-        bootOnly={false}
-        vbmetaMode="auto"
+        imageSelection={autoSelection}
         targetSlot="a"
         frigateSupported={false}
       />
@@ -264,9 +316,7 @@ describe("Sony Xperia 1 IV (pdx223 / XQ-CT72) UI flows", () => {
         onClose={vi.fn()}
         device={pdx223}
         config={cfg}
-        bootOnly={false}
-        vbmetaMode="custom"
-        customVbmetaFileName="stock-pdx223-vbmeta.img"
+        imageSelection={customSelection}
         targetSlot="a"
         frigateSupported={false}
       />
@@ -280,8 +330,7 @@ describe("Sony Xperia 1 IV (pdx223 / XQ-CT72) UI flows", () => {
         onClose={vi.fn()}
         device={pdx223}
         config={cfg}
-        bootOnly={false}
-        vbmetaMode="skip"
+        imageSelection={skipSelection}
         targetSlot="a"
         frigateSupported={false}
       />

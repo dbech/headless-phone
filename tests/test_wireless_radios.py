@@ -3,15 +3,22 @@
 
 from __future__ import annotations
 
+import contextlib
 import importlib.machinery
 import importlib.util
+import io
+import json
+import os
 import pathlib
 import struct
+import tempfile
 import unittest
+from unittest import mock
 
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 BT_PATH = REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / "bin" / "bt-ctl"
+BT_SERVICE_PATH = REPO_ROOT / "rootfs" / "overlay" / "etc" / "systemd" / "system" / "bt-init.service"
 NFC_PATH = REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / "bin" / "nfc-ctl"
 UWB_PATH = REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / "bin" / "uwb-ctl"
 
@@ -319,6 +326,265 @@ class TestHeadlessBluetooth(unittest.TestCase):
             bt_mod.scan_native_hci_mgmt(index=0, duration=0.05, sock=s_stop_warn)
         self.assertIn("STOP_DISCOVERY", err.getvalue())
 
+    @staticmethod
+    def _make_fake_tty(
+        tty_sysfs: pathlib.Path,
+        dev_dir: pathlib.Path,
+        name: str,
+        *,
+        driver: str = "",
+        port_type: str | None = "4",
+        of_compatible: str | None = None,
+        of_subnode: tuple[str, str] | None = None,
+        uevent: str | None = None,
+    ) -> pathlib.Path:
+        dev_node = dev_dir / name
+        dev_node.write_text("", encoding="utf-8")
+        entry = tty_sysfs / name
+        dev = entry / "device"
+        dev.mkdir(parents=True, exist_ok=True)
+        if port_type is not None:
+            (entry / "type").write_text(f"{port_type}\n", encoding="utf-8")
+        if driver:
+            drv_dir = tty_sysfs.parent / "drivers" / driver
+            drv_dir.mkdir(parents=True, exist_ok=True)
+            (dev / "driver").symlink_to(drv_dir)
+        if of_compatible is not None or of_subnode is not None:
+            of_dir = dev / "of_node"
+            of_dir.mkdir(parents=True, exist_ok=True)
+            if of_compatible is not None:
+                (of_dir / "compatible").write_bytes(of_compatible.encode("utf-8") + b"\x00")
+            if of_subnode is not None:
+                sub = of_dir / of_subnode[0]
+                sub.mkdir(parents=True, exist_ok=True)
+                (sub / "compatible").write_bytes(of_subnode[1].encode("utf-8") + b"\x00")
+        if uevent is not None:
+            (dev / "uevent").write_text(uevent, encoding="utf-8")
+        return dev_node
+
+    def test_uart_discovery_prefers_gs101_then_bt_bound_then_google_8250_dw(self) -> None:
+        # 1. GS101 /dev/ttySAC16 always wins when present.
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            tty_sysfs = root / "tty"
+            dev_dir = root / "dev"
+            cmdline = root / "cmdline"
+            tty_sysfs.mkdir()
+            dev_dir.mkdir()
+            cmdline.write_text("console=ttyS0,115200\n", encoding="utf-8")
+            sac16 = dev_dir / "ttySAC16"
+            sac16.write_text("", encoding="utf-8")
+            self._make_fake_tty(tty_sysfs, dev_dir, "ttyS1", driver="google_8250_dw")
+            self.assertEqual(
+                bt_mod.discover_bt_uart(tty_sysfs=tty_sysfs, dev_dir=dev_dir, cmdline_path=cmdline),
+                str(sac16),
+            )
+
+        # 2. Pixel 10 Pro Fold (rango): no ttySAC16, skips PORT_UNKNOWN and kernel console, picks google_8250_dw.
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            tty_sysfs = root / "tty"
+            dev_dir = root / "dev"
+            cmdline = root / "cmdline"
+            tty_sysfs.mkdir()
+            dev_dir.mkdir()
+            (tty_sysfs / "console").mkdir()
+            (tty_sysfs / "console" / "active").write_text("ttyS0\n", encoding="utf-8")
+            cmdline.write_text("earlycon console=ttyS0,115200n8\n", encoding="utf-8")
+
+            self._make_fake_tty(tty_sysfs, dev_dir, "ttyS0", driver="google_8250_dw", port_type="4")
+            self._make_fake_tty(tty_sysfs, dev_dir, "ttyS1", driver="google_8250_dw", port_type="0")
+            tty_s10 = self._make_fake_tty(tty_sysfs, dev_dir, "ttyS10", driver="google_8250_dw", port_type="4")
+            tty_s2 = self._make_fake_tty(tty_sysfs, dev_dir, "ttyS2", driver="google_8250_dw", port_type="4")
+
+            # Natural numeric sort picks ttyS2 before ttyS10!
+            self.assertEqual(
+                bt_mod.discover_bt_uart(tty_sysfs=tty_sysfs, dev_dir=dev_dir, cmdline_path=cmdline),
+                str(tty_s2),
+            )
+            self.assertTrue(tty_s10.exists())
+
+            # Explicit BT binding (e.g. DT bluetooth child or btbcm/nitrous) takes precedence over plain google_8250_dw.
+            tty_s5 = self._make_fake_tty(
+                tty_sysfs,
+                dev_dir,
+                "ttyS5",
+                driver="google_8250_dw",
+                of_subnode=("bluetooth", "brcm,bcm4390-bt"),
+            )
+            self.assertEqual(
+                bt_mod.discover_bt_uart(tty_sysfs=tty_sysfs, dev_dir=dev_dir, cmdline_path=cmdline),
+                str(tty_s5),
+            )
+
+            # Precedence: explicit --uart > BT_UART env > discovered UART.
+            self.assertEqual(
+                bt_mod.resolve_bt_uart(
+                    None,
+                    env={"BT_UART": "/dev/ttyS9"},
+                    tty_sysfs=tty_sysfs,
+                    dev_dir=dev_dir,
+                    cmdline_path=cmdline,
+                ),
+                "/dev/ttyS9",
+            )
+            self.assertEqual(
+                bt_mod.resolve_bt_uart(
+                    "/dev/ttyS7",
+                    env={"BT_UART": "/dev/ttyS9"},
+                    tty_sysfs=tty_sysfs,
+                    dev_dir=dev_dir,
+                    cmdline_path=cmdline,
+                ),
+                "/dev/ttyS7",
+            )
+
+    def test_uart_discovery_linux_6_18_serial_base_goog_dw_apb_uart_skips_serial8250(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            sysfs = root / "sys"
+            tty_sysfs = sysfs / "class" / "tty"
+            dev_dir = root / "dev"
+            cmdline = root / "cmdline"
+            tty_sysfs.mkdir(parents=True)
+            dev_dir.mkdir(parents=True)
+            cmdline.write_text("", encoding="utf-8")
+
+            drivers_root = sysfs / "bus" / "platform" / "drivers"
+            serial_base_drivers = sysfs / "bus" / "serial-base" / "drivers"
+            for drv in ("goog-dw-apb-uart", "serial8250"):
+                (drivers_root / drv).mkdir(parents=True)
+            for drv in ("port", "ctrl"):
+                (serial_base_drivers / drv).mkdir(parents=True)
+
+            def _make_serial_base_tty(
+                tty_name: str,
+                plat_name: str,
+                port_idx: int,
+                *,
+                plat_driver: str | None,
+                of_compat: str | None = None,
+                port_type: str = "4",
+            ) -> pathlib.Path:
+                dev_node = dev_dir / tty_name
+                dev_node.write_text("", encoding="utf-8")
+                plat_dir = sysfs / "devices" / "platform" / plat_name
+                ctrl_dir = plat_dir / f"{plat_name}:0"
+                port_dir = ctrl_dir / f"{plat_name}:0.{port_idx}"
+                port_dir.mkdir(parents=True, exist_ok=True)
+                if plat_driver and not (plat_dir / "driver").exists():
+                    (plat_dir / "driver").symlink_to(drivers_root / plat_driver)
+                if of_compat is not None:
+                    (plat_dir / "of_node").mkdir(exist_ok=True)
+                    (plat_dir / "of_node" / "compatible").write_bytes(of_compat.encode("utf-8") + b"\x00")
+                if not (ctrl_dir / "driver").exists():
+                    (ctrl_dir / "driver").symlink_to(serial_base_drivers / "ctrl")
+                if not (port_dir / "driver").exists():
+                    (port_dir / "driver").symlink_to(serial_base_drivers / "port")
+                entry = tty_sysfs / tty_name
+                entry.mkdir(parents=True, exist_ok=True)
+                (entry / "type").write_text(f"{port_type}\n", encoding="utf-8")
+                (entry / "device").symlink_to(port_dir)
+                return dev_node
+
+            # Plain serial8250 ports (even with non-zero port type and non-console) must be ignored.
+            _make_serial_base_tty("ttyS0", "serial8250", 0, plat_driver="serial8250", port_type="4")
+            _make_serial_base_tty("ttyS1", "serial8250", 1, plat_driver="serial8250", port_type="4")
+            _make_serial_base_tty("ttyS3", "serial8250", 2, plat_driver="serial8250", port_type="4")
+
+            # Without any goog-dw-apb-uart present, serial8250 alone must yield None.
+            self.assertIsNone(
+                bt_mod.discover_bt_uart(tty_sysfs=tty_sysfs, dev_dir=dev_dir, cmdline_path=cmdline)
+            )
+
+            # Live rango 6.18 layout: ttyS2 -> 3a322000.uart/3a322000.uart:0/3a322000.uart:0.0
+            tty_s2 = _make_serial_base_tty(
+                "ttyS2",
+                "3a322000.uart",
+                0,
+                plat_driver="goog-dw-apb-uart",
+                of_compat="goog,goog-dw-apb-uart",
+                port_type="4",
+            )
+            self.assertEqual(
+                bt_mod.discover_bt_uart(tty_sysfs=tty_sysfs, dev_dir=dev_dir, cmdline_path=cmdline),
+                str(tty_s2),
+            )
+
+            # Also succeeds via grandparent of_node/compatible=goog,goog-dw-apb-uart even without driver symlink.
+            (sysfs / "devices" / "platform" / "3a322000.uart" / "driver").unlink()
+            self.assertEqual(
+                bt_mod.discover_bt_uart(tty_sysfs=tty_sysfs, dev_dir=dev_dir, cmdline_path=cmdline),
+                str(tty_s2),
+            )
+
+    def test_firmware_fallback_and_graceful_lpm_power_toggle(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            fw_primary = root / "BCM.hcd"
+            fw_fallback = root / "BTFW_B.hcd"
+
+            # Neither present -> defaults to primary path.
+            self.assertEqual(bt_mod.resolve_bt_firmware(None, candidates=(fw_primary, fw_fallback)), fw_primary)
+            # Fallback BTFW_B.hcd used when BCM.hcd absent.
+            fw_fallback.write_bytes(b"\x00")
+            self.assertEqual(bt_mod.resolve_bt_firmware(None, candidates=(fw_primary, fw_fallback)), fw_fallback)
+            # Primary BCM.hcd preferred when both present.
+            fw_primary.write_bytes(b"\x00")
+            self.assertEqual(bt_mod.resolve_bt_firmware(None, candidates=(fw_primary, fw_fallback)), fw_primary)
+            # Explicit --firmware path preserved even if missing.
+            explicit = root / "custom.hcd"
+            self.assertEqual(bt_mod.resolve_bt_firmware(explicit, candidates=(fw_primary, fw_fallback)), explicit)
+
+            # set_bt_power works when /proc/bluetooth/sleep/{lpm,btwrite} are absent (Pixel 10 6.18).
+            rfkill_dir = root / "rfkill"
+            rfk0 = rfkill_dir / "rfkill0"
+            rfk0.mkdir(parents=True)
+            (rfk0 / "type").write_text("bluetooth\n", encoding="utf-8")
+            (rfk0 / "name").write_text("nitrous_bluetooth\n", encoding="utf-8")
+            (rfk0 / "state").write_text("0\n", encoding="utf-8")
+            (rfk0 / "soft").write_text("1\n", encoding="utf-8")
+
+            missing_sleep = root / "no_sleep"
+            bt_mod.set_bt_power(True, rfkill_base=rfkill_dir, sleep_dir=missing_sleep, settle=False)
+            self.assertEqual((rfk0 / "state").read_text(encoding="utf-8").strip(), "1")
+            bt_mod.set_bt_power(False, rfkill_base=rfkill_dir, sleep_dir=missing_sleep, settle=False)
+            self.assertEqual((rfk0 / "state").read_text(encoding="utf-8").strip(), "0")
+
+            # Also writes lpm + btwrite when present.
+            sleep_dir = root / "sleep"
+            sleep_dir.mkdir()
+            (sleep_dir / "lpm").write_text("0\n", encoding="utf-8")
+            (sleep_dir / "btwrite").write_text("0\n", encoding="utf-8")
+            bt_mod.set_bt_power(True, rfkill_base=rfkill_dir, sleep_dir=sleep_dir, settle=False)
+            self.assertEqual((sleep_dir / "lpm").read_text(encoding="utf-8").strip(), "1")
+            self.assertEqual((sleep_dir / "btwrite").read_text(encoding="utf-8").strip(), "1")
+
+            # cmd_status --json reports discovered UART, firmware, and rfkill state.
+            buf = io.StringIO()
+            with (
+                mock.patch.object(bt_mod, "resolve_bt_uart", return_value="/dev/ttyS2"),
+                mock.patch.object(bt_mod, "resolve_bt_firmware", return_value=fw_primary),
+                mock.patch.object(bt_mod, "find_bt_rfkill", return_value=rfk0),
+                mock.patch.object(bt_mod, "DEFAULT_BT_SLEEP_DIR", missing_sleep),
+                contextlib.redirect_stdout(buf),
+            ):
+                rc = bt_mod.main(["status", "--json"])
+            self.assertEqual(rc, 0)
+            st = json.loads(buf.getvalue())
+            self.assertEqual(st["uart"], "/dev/ttyS2")
+            self.assertEqual(st["firmware"], str(fw_primary))
+            self.assertTrue(st["firmware_present"])
+            self.assertFalse(st["lpm_present"])
+            self.assertEqual(st["rfkill_soft_blocked"], "1")
+
+    def test_bt_ctl_and_service_lf_and_pixel_6_10_help(self) -> None:
+        for p in (BT_PATH, BT_SERVICE_PATH):
+            self.assertNotIn(b"\r", p.read_bytes(), f"CRLF detected in {p.name}")
+        help_text = bt_mod.build_parser().format_help()
+        self.assertIn("Pixel 6-10", help_text)
+        self.assertIn("BT_UART", help_text)
+
 
 class TestHeadlessNfc(unittest.TestCase):
     def test_parse_st21nfc_reset_init_and_nfca_tag(self) -> None:
@@ -618,6 +884,159 @@ class TestHeadlessNfc(unittest.TestCase):
                 [nfc_mod.NFC_CMD_DEV_UP],
             )
 
+    def test_st21nfc_pixel_10_ioctl_parity_and_other_technologies(self) -> None:
+        self.assertNotIn(b"\r", NFC_PATH.read_bytes(), "CRLF detected in nfc-ctl")
+        # Verified identical across GS101 6.1 and Tensor G5 6.18 st21nfc.h
+        self.assertEqual(nfc_mod.DEFAULT_DEVICE, "/dev/st21nfc")
+        self.assertEqual(nfc_mod.ST21NFC_GET_WAKEUP, 0x8004EA01)
+        self.assertEqual(nfc_mod.ST21NFC_PULSE_RESET, 0x8004EA02)
+        self.assertEqual(nfc_mod.ST21NFC_SET_POLARITY_RISING, 0x8004EA03)
+        help_text = nfc_mod.build_parser().format_help()
+        self.assertIn("Pixel 6-10", help_text)
+        self.assertIn("ST54L", help_text)
+
+        # NFC-B tag (PUPI = 11:22:33:44)
+        sensb = bytes([0x50, 0x11, 0x22, 0x33, 0x44, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])
+        tp_b = bytes([len(sensb)]) + sensb
+        body_b = bytes([2, 2, 4, 1, 0, 0, len(tp_b)]) + tp_b
+        tag_b = nfc_mod.parse_rf_intf_activated_ntf(bytes([0x61, 0x05, len(body_b)]) + body_b)
+        self.assertEqual(tag_b["technology"], "NFC-B (ISO 14443-B)")
+        self.assertEqual(tag_b["uid"], "11:22:33:44")
+
+        # NFC-V tag (ISO 15693, UID reversed from LSB-first)
+        tp_v = bytes([0x00, 0x01, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x01, 0xE0])
+        body_v = bytes([3, 1, 6, 6, 0, 0, len(tp_v)]) + tp_v
+        tag_v = nfc_mod.parse_rf_intf_activated_ntf(bytes([0x61, 0x05, len(body_v)]) + body_v)
+        self.assertEqual(tag_v["technology"], "NFC-V (ISO 15693)")
+        self.assertEqual(tag_v["dsfid"], "0x01")
+        self.assertEqual(tag_v["uid"], "E0:01:FF:EE:DD:CC:BB:AA")
+
+    def test_st54j_pixel4_i2c_detection_and_nci_protocol(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            (root / "proc" / "device-tree").mkdir(parents=True)
+            (root / "proc" / "device-tree" / "compatible").write_bytes(b"google,flame\x00qcom,sm8150\x00")
+
+            # Fake SM8150 i2c9 (a84000.i2c -> i2c-1) and TLMM pinctrl (3100000.pinctrl -> gpiochip3)
+            i2c_real = root / "sys" / "devices" / "platform" / "soc@0" / "a84000.i2c" / "i2c-1"
+            i2c_real.mkdir(parents=True)
+            (root / "sys" / "bus" / "i2c" / "devices").mkdir(parents=True)
+            (root / "sys" / "bus" / "i2c" / "devices" / "i2c-1").symlink_to(i2c_real)
+            gpio_real = root / "sys" / "devices" / "platform" / "soc@0" / "3100000.pinctrl" / "gpiochip3"
+            gpio_real.mkdir(parents=True)
+            (root / "sys" / "bus" / "gpio" / "devices").mkdir(parents=True)
+            (root / "sys" / "bus" / "gpio" / "devices" / "gpiochip3").symlink_to(gpio_real)
+            (root / "dev").mkdir(parents=True)
+            (root / "dev" / "i2c-1").write_text("", encoding="utf-8")
+            (root / "dev" / "gpiochip3").write_text("", encoding="utf-8")
+
+            cfg = nfc_mod.find_st54j_i2c_device(root=root)
+            self.assertIsNotNone(cfg)
+            assert cfg is not None
+            self.assertEqual(cfg["i2c_addr"], 0x08)
+            self.assertEqual(cfg["reset_gpio"], 21)
+            self.assertEqual(cfg["irq_gpio"], 47)
+            self.assertTrue(str(cfg["i2c_device"]).endswith("i2c-1"))
+            self.assertTrue(str(cfg["gpiochip"]).endswith("gpiochip3"))
+
+            # Auto-select picks st54j-i2c when neither /dev/st21nfc nor /sys/class/nfc exists
+            with unittest.mock.patch.object(nfc_mod.os.path, "exists", return_value=False):
+                backend, target = nfc_mod._select_backend(None, nfc_sysfs=root / "no-nfc", root=root)
+            self.assertEqual(backend, "st54j-i2c")
+            self.assertEqual(target["i2c_addr"], 0x08)
+
+            # Explicit spec parsing works cleanly
+            backend2, target2 = nfc_mod._select_backend("st54j:/dev/i2c-2:0x08:/dev/gpiochip4:21:47", root=root)
+            self.assertEqual(backend2, "st54j-i2c")
+            self.assertEqual(target2["i2c_device"], "/dev/i2c-2")
+            self.assertEqual(target2["gpiochip"], "/dev/gpiochip4")
+
+            # GPIO v2 line request struct size & offsets match Linux UAPI (592 bytes)
+            req = nfc_mod._pack_gpio_v2_line_request(21, nfc_mod.GPIO_V2_LINE_FLAG_OUTPUT, "nfc-ctl-rst")
+            self.assertEqual(len(req), 592)
+            self.assertEqual(struct.unpack_from("=I", req, 0)[0], 21)
+            self.assertEqual(struct.unpack_from("=Q", req, 288)[0], nfc_mod.GPIO_V2_LINE_FLAG_OUTPUT)
+            self.assertEqual(struct.unpack_from("=I", req, 560)[0], 1)
+
+            # Non-Pixel-4 board does NOT false-match st54j-i2c
+            (root / "proc" / "device-tree" / "compatible").write_bytes(b"sony,pdx223\x00qcom,sm8450\x00")
+            self.assertIsNone(nfc_mod.find_st54j_i2c_device(root=root))
+
+    def test_st54j_drain_honors_deadline_and_signal_cancellation(self) -> None:
+        import unittest.mock as mock
+
+        # 1. Endless unsolicited packets during post-reset drain must stop cleanly (bounded count/deadline)
+        client_bounded = nfc_mod.St54jI2cClient("/dev/i2c-1", gpiochip="/dev/gpiochip3")
+        read_calls = 0
+
+        def _endless_pkt(_timeout: float = 0.5) -> bytes:
+            nonlocal read_calls
+            read_calls += 1
+            return b"\x60\x00\x01\x00"
+
+        ioctl_calls: list[tuple[int, int, int]] = []
+
+        def _record_ioctl(fd: int, req: int, arg: int) -> int:
+            ioctl_calls.append((fd, req, arg))
+            return 0
+
+        with (
+            mock.patch.object(nfc_mod.os, "open", side_effect=[10, 13]),
+            mock.patch.object(nfc_mod.os, "close"),
+            mock.patch.object(nfc_mod.fcntl, "ioctl", side_effect=_record_ioctl),
+            mock.patch.object(nfc_mod.time, "sleep"),
+            mock.patch.object(client_bounded, "_request_gpio_line", side_effect=[11, 12]),
+            mock.patch.object(client_bounded, "_set_reset"),
+            mock.patch.object(client_bounded, "read_packet", side_effect=_endless_pkt),
+            mock.patch.object(client_bounded, "send_cmd"),
+        ):
+            with client_bounded:
+                self.assertEqual(read_calls, 16)
+        self.assertIn((13, nfc_mod.I2C_SLAVE, nfc_mod.PIXEL4_ST54J_I2C_ADDR), ioctl_calls)
+        self.assertIn((13, nfc_mod.I2C_TIMEOUT, 10), ioctl_calls)
+
+        # 1b. read_packet handles ETIMEDOUT from kernel I2C_TIMEOUT cleanly without crashing
+        client_tmo = nfc_mod.St54jI2cClient("/dev/i2c-1", gpiochip="/dev/gpiochip3")
+        client_tmo.i2c_fd = 30
+        with (
+            mock.patch.object(client_tmo, "_irq_high", return_value=True),
+            mock.patch.object(nfc_mod.os, "read", side_effect=OSError(nfc_mod.errno.ETIMEDOUT, "timed out")),
+            mock.patch.object(nfc_mod.time, "sleep"),
+        ):
+            self.assertEqual(client_tmo.read_packet(timeout=0.02), b"")
+
+        # 2. Signal cancellation mid-drain must raise InterruptedError and release I2C & GPIO fds
+        stopped = False
+        closed_fds: list[int] = []
+        client_sig = nfc_mod.St54jI2cClient(
+            "/dev/i2c-1",
+            gpiochip="/dev/gpiochip3",
+            stop_check=lambda: stopped,
+        )
+
+        def _pkt_then_sig(_timeout: float = 0.5) -> bytes:
+            nonlocal stopped
+            stopped = True
+            return b"\x60\x00\x01\x00"
+
+        with (
+            mock.patch.object(nfc_mod.os, "open", side_effect=[20, 23]),
+            mock.patch.object(nfc_mod.os, "close", side_effect=lambda fd: closed_fds.append(fd)),
+            mock.patch.object(nfc_mod.fcntl, "ioctl"),
+            mock.patch.object(nfc_mod.time, "sleep"),
+            mock.patch.object(client_sig, "_request_gpio_line", side_effect=[21, 22]),
+            mock.patch.object(client_sig, "_set_reset"),
+            mock.patch.object(client_sig, "read_packet", side_effect=_pkt_then_sig),
+        ):
+            with self.assertRaises(InterruptedError):
+                client_sig.__enter__()
+        self.assertIn(21, closed_fds)
+        self.assertIn(22, closed_fds)
+        self.assertIn(23, closed_fds)
+        self.assertEqual(client_sig.i2c_fd, -1)
+        self.assertEqual(client_sig.reset_fd, -1)
+        self.assertEqual(client_sig.irq_fd, -1)
+
 
 class TestHeadlessUwb(unittest.TestCase):
     def test_calibration_and_hex_u16_parsing(self) -> None:
@@ -628,6 +1047,256 @@ class TestHeadlessUwb(unittest.TestCase):
         self.assertEqual(uwb_mod.parse_hex_u16("0xBEEF", "pan"), 0xBEEF)
         with self.assertRaises(ValueError):
             uwb_mod.parse_hex_u16("0x10000", "pan")
+
+    def test_uci_core_command_framing_and_response_parsing(self) -> None:
+        self.assertNotIn(b"\r", UWB_PATH.read_bytes(), "CRLF detected in uwb-ctl")
+        reset_cmd = uwb_mod.build_uci_core_reset_cmd()
+        self.assertEqual(reset_cmd, bytes([0x20, 0x00, 0x00, 0x01, 0x00]))
+        self.assertEqual(reset_cmd, uwb_mod.UCI_CORE_RESET_CMD)
+
+        info_cmd = uwb_mod.build_uci_get_device_info_cmd()
+        self.assertEqual(info_cmd, bytes([0x20, 0x02, 0x00, 0x00]))
+        self.assertEqual(info_cmd, uwb_mod.UCI_CORE_GET_DEVICE_INFO_CMD)
+
+        # CORE_RESET_RSP: MT=2, GID=0, OID=0, len=1, status=STATUS_OK (0x00)
+        rst_ok = uwb_mod.parse_uci_core_reset_rsp(bytes([0x40, 0x00, 0x00, 0x01, 0x00]))
+        self.assertTrue(rst_ok["ok"])
+        self.assertEqual(rst_ok["status"], "STATUS_OK")
+        rst_fail = uwb_mod.parse_uci_core_reset_rsp(bytes([0x40, 0x00, 0x00, 0x01, 0x02]))
+        self.assertFalse(rst_fail["ok"])
+        self.assertEqual(rst_fail["status"], "STATUS_FAILED")
+
+        # CORE_DEVICE_STATUS_NTF: MT=3, GID=0, OID=1, len=1, state=READY (0x01)
+        ntf = uwb_mod.parse_uci_device_status_ntf(bytes([0x60, 0x01, 0x00, 0x01, 0x01]))
+        self.assertEqual(ntf["device_state_code"], 0x01)
+        self.assertEqual(ntf["device_state"], "DEVICE_STATE_READY")
+
+        # CORE_GET_DEVICE_INFO_RSP: status=0, uci=2.0.0, mac=1.1.0, phy=1.0.2, test=1.0.1, vendor=4B
+        vendor_bytes = b"\xde\xad\xbe\xef"
+        payload = bytes([0x00, 0x02, 0x00, 0x01, 0x10, 0x01, 0x02, 0x01, 0x01, len(vendor_bytes)]) + vendor_bytes
+        raw_info = uwb_mod.build_uci_packet(
+            uwb_mod.UCI_MT_RSP,
+            uwb_mod.UCI_GID_CORE,
+            uwb_mod.UCI_OID_CORE_GET_DEVICE_INFO,
+            payload,
+        )
+        info = uwb_mod.parse_uci_device_info_rsp(raw_info)
+        self.assertTrue(info["ok"])
+        self.assertEqual(info["uci_version"], "2.0.0")
+        self.assertEqual(info["mac_version"], "1.1.0")
+        self.assertEqual(info["phy_version"], "1.0.2")
+        self.assertEqual(info["uci_test_version"], "1.0.1")
+        self.assertEqual(info["vendor_info_len"], 4)
+        self.assertEqual(info["vendor_info_hex"], "deadbeef")
+
+        # Error cases: truncated packet, mismatched OID, truncated vendor info
+        with self.assertRaises(ValueError):
+            uwb_mod.parse_uci_packet(b"\x40\x00\x00")
+        with self.assertRaises(ValueError):
+            uwb_mod.parse_uci_packet(b"\x40\x00\x00\x05\x00")
+        with self.assertRaises(ValueError):
+            uwb_mod.parse_uci_core_reset_rsp(raw_info)
+        bad_vendor = uwb_mod.build_uci_packet(
+            uwb_mod.UCI_MT_RSP,
+            uwb_mod.UCI_GID_CORE,
+            uwb_mod.UCI_OID_CORE_GET_DEVICE_INFO,
+            bytes([0x00, 0x02, 0x00, 0x01, 0x00, 0x01, 0x00, 0x01, 0x00, 0x08, 0x01]),
+        )
+        with self.assertRaises(ValueError):
+            uwb_mod.parse_uci_device_info_rsp(bad_vendor)
+
+    def test_u100_uci_and_dw3000_backend_detection_status_and_mesh_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+
+            # 1. Pixel 10 Pro Fold (rango): Samsung SLSI U100 over /dev/uci
+            uci_dev = root / "dev" / "uci"
+            uci_dev.parent.mkdir(parents=True)
+            uci_dev.write_text("", encoding="utf-8")
+
+            spi_dev_dir = root / "sys" / "devices" / "platform" / "10970000.spi" / "spi_master" / "spi12" / "spi12.0"
+            spi_dev_dir.mkdir(parents=True)
+            drv_dir = root / "sys" / "bus" / "spi" / "drivers" / "u100"
+            drv_dir.mkdir(parents=True)
+            (spi_dev_dir / "driver").symlink_to(drv_dir)
+            (spi_dev_dir / "modalias").write_text("spi:u100\n", encoding="utf-8")
+            (spi_dev_dir / "uevent").write_text("DRIVER=u100\nOF_COMPATIBLE_0=samsung,u100\n", encoding="utf-8")
+
+            uci_sysfs = root / "sys" / "class" / "misc" / "uci"
+            uci_sysfs.mkdir(parents=True)
+            (uci_sysfs / "dev").write_text("10:124\n", encoding="utf-8")
+            (uci_sysfs / "device").symlink_to(spi_dev_dir)
+
+            proc_mods = root / "proc_modules"
+            proc_mods.write_text(
+                "u100 131072 0 - Live 0x0\n"
+                "aoc_uwb_platform_drv 16384 1 u100, Live 0x0\n"
+                "aoc_uwb_service_dev 20480 0 - Live 0x0\n",
+                encoding="utf-8",
+            )
+            fw = root / "vendor" / "firmware" / "u100FwUpdate.bin"
+            fw.parent.mkdir(parents=True)
+            fw.write_bytes(b"\x00\x01")
+            hal = root / "vendor" / "bin" / "hw" / "android.hardware.samsung.uwb-service"
+            hal.parent.mkdir(parents=True)
+            hal.write_bytes(b"\x7fELF")
+            cal_dir = root / "vendor" / "etc" / "uwb"
+            cal_dir.mkdir(parents=True)
+            (cal_dir / "samsung_uwb_hal_conf.json").write_text('{"uwb_chip":"u100"}\n', encoding="utf-8")
+            (cal_dir / "samsung_uwb_region.json").write_text('{"regions":["US","EU"]}\n', encoding="utf-8")
+            (cal_dir / "samsung_uwb_cal_region-US.json").write_text('{"tx_power":10}\n', encoding="utf-8")
+            (cal_dir / "samsung_uwb_cal_region-EU.json").write_text('{"tx_power":8}\n', encoding="utf-8")
+
+            empty_ieee = root / "empty_ieee"
+            empty_net = root / "empty_net"
+
+            st = uwb_mod.read_uwb_status(
+                "default",
+                uci_dev=uci_dev,
+                uci_sysfs=uci_sysfs,
+                ieee802154_dir=empty_ieee,
+                net_dir=empty_net,
+                proc_modules=proc_mods,
+                calib_dir=cal_dir,
+                u100_fw=fw,
+                u100_hal=hal,
+            )
+            self.assertEqual(st["backend"], "u100-uci")
+            self.assertEqual(st["phys"], [])
+            self.assertIsNone(st["genl_nl802154_id"])
+            self.assertTrue(st["u100"]["uci_present"])
+            self.assertTrue(st["u100"]["ready"])
+            self.assertTrue(st["u100"]["u100_module_loaded"])
+            self.assertEqual(st["u100"]["aoc_uwb_modules_loaded"], ["aoc_uwb_platform_drv", "aoc_uwb_service_dev"])
+            self.assertTrue(st["u100"]["firmware_present"])
+            self.assertTrue(st["u100"]["hal_service_present"])
+            self.assertEqual(st["u100"]["uci_sysfs"]["driver"], "u100")
+            self.assertEqual(st["u100"]["uci_sysfs"]["spi_device"], "spi12.0")
+            self.assertEqual(st["u100"]["uci_sysfs"]["dev"], "10:124")
+            self.assertEqual(len(st["u100"]["cal_region_files"]), 2)
+
+            # CLI `info --json` and `calib-info --json` under u100-uci
+            out_buf = io.StringIO()
+            with (
+                mock.patch.object(uwb_mod, "read_uwb_status", return_value=st),
+                contextlib.redirect_stdout(out_buf),
+            ):
+                rc = uwb_mod.main(["info", "--json"])
+            self.assertEqual(rc, 0)
+            self.assertEqual(json.loads(out_buf.getvalue())["backend"], "u100-uci")
+
+            cal_buf = io.StringIO()
+            with (
+                mock.patch.object(uwb_mod, "UWB_CALIB_DIR", cal_dir),
+                mock.patch.object(uwb_mod, "detect_uwb_backend", return_value="u100-uci"),
+                contextlib.redirect_stdout(cal_buf),
+            ):
+                rc_cal = uwb_mod.main(["calib-info", "--country", "US", "--json"])
+            self.assertEqual(rc_cal, 0)
+            cal_json = json.loads(cal_buf.getvalue())
+            self.assertEqual(cal_json["backend"], "u100-uci")
+            self.assertEqual(cal_json["hal_conf"]["uwb_chip"], "u100")
+            self.assertEqual(cal_json["selected_cal_region"]["tx_power"], 10)
+
+            # mesh-up and mesh-down must fail gracefully with clear U100 UCI message
+            for mesh_cmd in (["mesh-up"], ["mesh-down"]):
+                err_buf = io.StringIO()
+                with (
+                    mock.patch.object(uwb_mod, "detect_uwb_backend", return_value="u100-uci"),
+                    contextlib.redirect_stderr(err_buf),
+                ):
+                    rc_mesh = uwb_mod.main(mesh_cmd)
+                self.assertEqual(rc_mesh, 1)
+                self.assertIn("SLSI U100", err_buf.getvalue())
+                self.assertIn("/dev/uci", err_buf.getvalue())
+                self.assertIn("DW3000", err_buf.getvalue())
+
+            # 2. Pixel 6 / 6 Pro: DW3000 backend preserved cleanly
+            ieee_dir = root / "sys_ieee"
+            (ieee_dir / "phy0").mkdir(parents=True)
+            net_dir = root / "sys_net"
+            (net_dir / "wpan0").mkdir(parents=True)
+            dw_mods = root / "dw_mods"
+            dw_mods.write_text("dw3000 65536 0 - Live 0x0\nmcps802154 49152 1 dw3000, Live 0x0\n", encoding="utf-8")
+            dw_cal = root / "dw_cal"
+            dw_cal.mkdir()
+            (dw_cal / "UWB-calibration-default.conf").write_text("ant0.ch9.prf64.ant_delay=16440\n", encoding="utf-8")
+
+            with mock.patch.object(uwb_mod, "resolve_genl_family_id", return_value=31):
+                st_dw = uwb_mod.read_uwb_status(
+                    "default",
+                    uci_dev=root / "no_uci",
+                    uci_sysfs=root / "no_uci_sysfs",
+                    ieee802154_dir=ieee_dir,
+                    net_dir=net_dir,
+                    proc_modules=dw_mods,
+                    calib_dir=dw_cal,
+                    u100_fw=root / "no_fw",
+                    u100_hal=root / "no_hal",
+                )
+            self.assertEqual(st_dw["backend"], "dw3000")
+            self.assertEqual(st_dw["phys"], ["phy0"])
+            self.assertEqual(st_dw["interfaces"], ["wpan0"])
+            self.assertEqual(st_dw["calibration_keys"], 1)
+            self.assertEqual(st_dw["genl_nl802154_id"], 31)
+
+            # 3. No UWB hardware -> backend == "none"
+            st_none = uwb_mod.read_uwb_status(
+                "default",
+                uci_dev=root / "no_uci",
+                uci_sysfs=root / "no_uci_sysfs",
+                ieee802154_dir=empty_ieee,
+                net_dir=empty_net,
+                proc_modules=root / "no_mods",
+                calib_dir=root / "no_cal",
+                u100_fw=root / "no_fw",
+                u100_hal=root / "no_hal",
+            )
+            self.assertEqual(st_none["backend"], "none")
+
+    def test_uci_probe_and_reset_transaction(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            fake_dev = pathlib.Path(td) / "uci"
+            fake_dev.write_text("", encoding="utf-8")
+
+            rst_rsp = bytes([0x40, 0x00, 0x00, 0x01, 0x00])
+            status_ntf = bytes([0x60, 0x01, 0x00, 0x01, 0x01])
+            info_payload = bytes([0x00, 0x02, 0x00, 0x01, 0x10, 0x01, 0x00, 0x01, 0x00, 0x02, 0xAB, 0xCD])
+            info_rsp = uwb_mod.build_uci_packet(
+                uwb_mod.UCI_MT_RSP,
+                uwb_mod.UCI_GID_CORE,
+                uwb_mod.UCI_OID_CORE_GET_DEVICE_INFO,
+                info_payload,
+            )
+
+            writes: list[bytes] = []
+            rx_queue = [status_ntf, rst_rsp, info_rsp]
+
+            def fake_write(_fd: int, data: bytes) -> int:
+                writes.append(bytes(data))
+                return len(data)
+
+            def fake_read_pkt(_fd: int, _timeout: float) -> bytes:
+                if not rx_queue:
+                    raise TimeoutError("no more packets")
+                return rx_queue.pop(0)
+
+            buf = io.StringIO()
+            with (
+                mock.patch.object(uwb_mod.os, "open", return_value=42),
+                mock.patch.object(uwb_mod.os, "close"),
+                mock.patch.object(uwb_mod.os, "write", side_effect=fake_write),
+                mock.patch.object(uwb_mod, "_uci_read_packet", side_effect=fake_read_pkt),
+                contextlib.redirect_stdout(buf),
+            ):
+                rc = uwb_mod.main(["probe", "--device", str(fake_dev), "--json"])
+            self.assertEqual(rc, 0)
+            self.assertEqual(writes, [uwb_mod.UCI_CORE_RESET_CMD, uwb_mod.UCI_CORE_GET_DEVICE_INFO_CMD])
+            parsed = json.loads(buf.getvalue())
+            self.assertTrue(parsed["reset"]["ok"])
+            self.assertEqual(parsed["device_info"]["uci_version"], "2.0.0")
+            self.assertEqual(parsed["device_info"]["vendor_info_hex"], "abcd")
+            self.assertEqual(parsed["notifications"][0]["device_state"], "DEVICE_STATE_READY")
 
 
 if __name__ == "__main__":

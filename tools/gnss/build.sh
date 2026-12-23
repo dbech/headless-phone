@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Build pure-bionic ARM64 standalone shims for Pixel 6 / 6 Pro BCM47765 GNSS
-# (lhd + gpsd) with zero Android headers, zero NDK, and zero proprietary blobs.
+# (lhd + gpsd) and Pixel 10 Pro Fold Samsung SLSI GNSS (gnssd) with zero
+# Android headers, zero NDK, and zero proprietary blobs.
 #
 # Usage:
 #   tools/gnss/build.sh [OUT_DIR]
@@ -37,6 +38,15 @@ int AConnectivityNative_getNetworkBlockedReason(int uid, int *reason) {
 }
 EOF
 
+# Empty pure-bionic stubs for SLSI gnssd's optional RIL/CP dlopen plugins so
+# /vendor/bin/hw/gnssd stays 100% Binder-free instead of loading vendor
+# libsitril-client.so and spinning forever on /dev/vndbinder.
+cat > "${TMP_DIR}/shim_empty.c" <<'EOF'
+int headless_gnss_slsi_noop_marker(void) {
+    return 0;
+}
+EOF
+
 COMMON_FLAGS=(
   -O2
   -Wall
@@ -60,7 +70,19 @@ COMMON_FLAGS=(
   "${SCRIPT_DIR}/shim_gnss.c" \
   -o "${OUT_DIR}/shim/libheadless_gnss_stubs.so"
 
+"${COMPILER}" "${COMMON_FLAGS[@]}" \
+  -Wl,-soname,libcustomgnss.so \
+  "${TMP_DIR}/shim_empty.c" \
+  -o "${OUT_DIR}/shim/libcustomgnss.so"
+
+"${COMPILER}" "${COMMON_FLAGS[@]}" \
+  -Wl,-soname,libsitril-gps.so \
+  "${TMP_DIR}/shim_empty.c" \
+  -o "${OUT_DIR}/shim/libsitril-gps.so"
+
 chmod 0755 \
   "${OUT_DIR}/shim/libcom.android.tethering.connectivity_native.so" \
-  "${OUT_DIR}/shim/libheadless_gnss_stubs.so"
-echo "Built BCM47765 GNSS shims in ${OUT_DIR}/shim"
+  "${OUT_DIR}/shim/libheadless_gnss_stubs.so" \
+  "${OUT_DIR}/shim/libcustomgnss.so" \
+  "${OUT_DIR}/shim/libsitril-gps.so"
+echo "Built GNSS shims (BCM47765 + SLSI) in ${OUT_DIR}/shim"

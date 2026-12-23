@@ -1,0 +1,28 @@
+From: Esteban Urrutia <esteuwu@proton.me>
+Date: Wed, 9 Sep 2026 03:11:04 +0000
+Subject: [PATCH 12/16] dt-bindings: net: qcom,ipa: Add SM8450 compatible
+
+Add support for the SM8450 SoC, which uses IPA v5.1.
+
+Acked-by: Krzysztof Kozlowski <krzysztof.kozlowski@oss.qualcomm.com>
+Co-developed-by: Nazar Kompanets <xlie7669@gmail.com>
+Signed-off-by: Nazar Kompanets <xlie7669@gmail.com>
+Signed-off-by: Esteban Urrutia <esteuwu@proton.me>
+---
+ Documentation/devicetree/bindings/net/qcom,ipa.yaml | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/Documentation/devicetree/bindings/net/qcom,ipa.yaml b/Documentation/devicetree/bindings/net/qcom,ipa.yaml
+index 68ec76fe4473..db91bfaaf833 100644
+--- a/Documentation/devicetree/bindings/net/qcom,ipa.yaml
++++ b/Documentation/devicetree/bindings/net/qcom,ipa.yaml
+@@ -53,6 +53,7 @@ properties:
+           - qcom,sdx65-ipa
+           - qcom,sm6350-ipa
+           - qcom,sm8350-ipa
++          - qcom,sm8450-ipa
+           - qcom,sm8550-ipa
+       - items:
+           - enum:
+-- 
+2.55.0

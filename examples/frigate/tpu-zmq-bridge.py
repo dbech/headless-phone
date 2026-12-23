@@ -1,19 +1,19 @@
 #!/usr/bin/env python3
-"""ZeroMQ IPC detector bridge for Frigate NVR on Google Tensor Edge TPU (/dev/abrolhos).
+"""ZeroMQ IPC detector bridge for Frigate NVR on Google Tensor Edge TPU (/dev/abrolhos | /dev/buenos).
 
 Implements Frigate's built-in `type: zmq` detector protocol (`zmq_ipc.py`) over
 a local ZMQ REP IPC socket, backed by a persistent `tpu-ctl serve` worker
-process running on the Pixel 6 / 6 Pro Google Tensor Edge TPU.
+process running on the Pixel Google Tensor Edge TPU (GS101 Abrolhos or Tensor G5 Buenos).
 
 Highlights:
   - Works with stock, unmodified `ghcr.io/blakeblackshear/frigate:stable`.
-  - No privileged Docker containers and no /dev/abrolhos passthrough needed.
+  - No privileged Docker containers and no /dev/abrolhos or /dev/buenos passthrough needed.
   - Accepts Frigate's built-in `/cpu_model.tflite` (SSD MobileDet) or custom
     uncompiled INT8 YOLO `.tflite` models (YOLOv9/v8/v11) automatically via ZMQ
     model transfer, auto-detects the model type via `tpu-ctl inspect`, compiles
-    natively to an Abrolhos `.dgc` executable (~0.7-2.1s), caches it, hot-swaps
-    when Frigate changes `model.path`, and runs hardware TPU inference at
-    ~3-4 ms/frame (~250-300 FPS).
+    natively to a DarwiNN `.dgc` executable (GS101 Abrolhos / Tensor G5 Buenos,
+    ~0.7-2.1s), caches it, hot-swaps when Frigate changes `model.path`, and runs
+    hardware TPU inference at ~3-4 ms/frame (~250-300 FPS).
   - Performs fast vectorized NumPy SSD and YOLO box decoding + per-class NMS
     (<0.5 ms), with a pure-Python fallback if NumPy is unavailable.
 
@@ -1509,7 +1509,7 @@ class TpuServeClient:
                 proc.wait(timeout=3)
 
     def infer(self, tensor_bytes: bytes) -> tuple[bytes, ...]:
-        """Run one synchronous inference on /dev/abrolhos and return canonical raw output tensors."""
+        """Run one synchronous inference on the Tensor Edge TPU (/dev/abrolhos or /dev/buenos) and return canonical raw output tensors."""
         if len(tensor_bytes) != self.input_bytes_len:
             raise ValueError(
                 f"input tensor size {len(tensor_bytes)} != expected {self.input_bytes_len}"
@@ -1699,7 +1699,7 @@ class FrigateZmqBridge:
             score_threshold=self.score_threshold,
             iou_threshold=self.iou_threshold,
         )
-        # /dev/abrolhos supports concurrent DarwiNN contexts, so start the new
+        # Tensor Edge TPU (/dev/abrolhos & /dev/buenos) supports concurrent DarwiNN contexts, so start the new
         # worker before stopping the old one to keep atomic rollback on failure.
         new_client = self._client_factory(dgc_path, decoder)
         if self.client is not None:
@@ -1857,7 +1857,7 @@ class FrigateZmqBridge:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="tpu-zmq-bridge.py",
-        description="Frigate NVR ZeroMQ IPC detector bridge for Google Tensor Edge TPU.",
+        description="Frigate NVR ZeroMQ IPC detector bridge for Google Tensor Edge TPU (GS101 abrolhos / Tensor G5 buenos).",
     )
     p.add_argument("--endpoint", default=DEFAULT_ENDPOINT, help=f"ZMQ REP bind endpoint (default: {DEFAULT_ENDPOINT}).")
     p.add_argument(

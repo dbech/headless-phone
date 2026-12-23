@@ -822,7 +822,7 @@ class TestHeadlessMountVendorLifecycle(unittest.TestCase):
             mock.patch.object(pathlib.Path, "exists", return_value=True),
             mock.patch.object(hmv, "_open_bt_mgmt_socket", return_value=fake_sock),
             mock.patch.object(hmv, "_bt_mgmt_cmd", side_effect=fake_cmd),
-            mock.patch.object(hmv, "_read_bt_addr_seed", return_value="QV7701SECG"),
+            mock.patch.object(hmv, "_read_bt_addr_seed", return_value="PDX223TEST01"),
         ):
             hmv.configure_qcom_bt_addr()
         self.assertEqual([c[0] for c in calls], [
@@ -869,6 +869,35 @@ class TestHeadlessMountVendorLifecycle(unittest.TestCase):
         ):
             hmv.configure_qcom_bt_addr()
         self.assertEqual([c[0] for c in calls], [hmv.MGMT_OP_READ_INDEX_LIST, hmv.MGMT_OP_READ_UNCONF_INDEX_LIST])
+
+    def test_configure_qcom_wifi_mac_writes_deterministic_laa_link(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            link_dir = pathlib.Path(td) / "network"
+            out1 = hmv.configure_qcom_wifi_mac(link_dir=link_dir, seed="test-machine-id-1234", reload_udev=False)
+            self.assertIsNotNone(out1)
+            assert out1 is not None
+            self.assertEqual(out1.name, "05-qcom-wifi-wlan0.link")
+            text1 = out1.read_text(encoding="utf-8")
+            self.assertIn("Driver=ath10k_snoc", text1)
+            self.assertIn("Name=wlan0", text1)
+            mac_line = [ln for ln in text1.splitlines() if ln.startswith("MACAddress=")][0]
+            mac = mac_line.split("=", 1)[1]
+            octets = [int(x, 16) for x in mac.split(":")]
+            self.assertEqual(len(octets), 6)
+            # Locally administered, unicast (bit 1 = 1, bit 0 = 0)
+            self.assertEqual(octets[0] & 0x03, 0x02)
+
+            # Idempotent on same seed, different on different seed
+            out2 = hmv.configure_qcom_wifi_mac(link_dir=link_dir, seed="test-machine-id-1234", reload_udev=False)
+            self.assertEqual(out2.read_text(encoding="utf-8"), text1)
+            out3 = hmv.configure_qcom_wifi_mac(link_dir=link_dir, seed="different-machine-id", reload_udev=False)
+            self.assertNotEqual(out3.read_text(encoding="utf-8"), text1)
+
+            # Missing seed skips without writing
+            empty_dir = pathlib.Path(td) / "empty"
+            with mock.patch.object(hmv, "_read_bt_addr_seed", return_value=None):
+                self.assertIsNone(hmv.configure_qcom_wifi_mac(link_dir=empty_dir, reload_udev=False))
+            self.assertFalse((empty_dir / "05-qcom-wifi-wlan0.link").exists())
 
     def test_stage_qcom_firmware_audioreach_tplg_fallback(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -1152,6 +1181,576 @@ class TestHeadlessMountVendorLifecycle(unittest.TestCase):
             self.assertEqual((nagara / "adsp.mbn").read_bytes()[80:84], b"SLTA")
             self.assertEqual((nagara / "modem.mbn").read_bytes()[80:84], b"SLTA")
             self.assertTrue((nagara / ".headless-stage-stamp.json").is_file())
+
+    def test_reprobe_deferred_usb_phy_binds_unbound_only_and_never_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            sysfs = pathlib.Path(td) / "sys"
+            plat = sysfs / "bus" / "platform"
+            devs = plat / "devices"
+            devs.mkdir(parents=True)
+            drivers_probe = plat / "drivers_probe"
+            drivers_probe.write_text("", encoding="utf-8")
+
+            # Unbound Tensor G5 usb_phy device (no `driver` symlink) -> must be probed.
+            unbound_phy = devs / "c450000.usb_phy"
+            unbound_phy.mkdir()
+
+            # Already-bound usb_phy device (`driver` present) -> must be skipped.
+            bound_phy = devs / "11110000.usb_phy"
+            bound_phy.mkdir()
+            (bound_phy / "driver").mkdir()
+
+            # Unrelated unbound platform device -> must be skipped.
+            other_dev = devs / "3c400000.ufs"
+            other_dev.mkdir()
+
+            probed = hmv.reprobe_deferred_usb_phy(sysfs_root=sysfs)
+            self.assertEqual(probed, ["c450000.usb_phy"])
+            self.assertEqual(drivers_probe.read_text(encoding="utf-8").strip(), "c450000.usb_phy")
+
+            # Write failure (e.g. ENODEV) must be non-fatal and return [].
+            with mock.patch.object(pathlib.Path, "open", side_effect=OSError(errno.ENODEV, "no driver")):
+                self.assertEqual(hmv.reprobe_deferred_usb_phy(sysfs_root=sysfs), [])
+
+            # Missing drivers_probe or missing sysfs tree must silently no-op without creating files.
+            drivers_probe.unlink()
+            self.assertEqual(hmv.reprobe_deferred_usb_phy(sysfs_root=sysfs), [])
+            self.assertFalse(drivers_probe.exists())
+            self.assertEqual(hmv.reprobe_deferred_usb_phy(sysfs_root=pathlib.Path(td) / "missing"), [])
+
+        # main() invokes reprobe_deferred_usb_phy() after mounting /vendor and loading VENDOR_MODULES.
+        order: list[str] = []
+        with (
+            mock.patch.object(hmv, "read_config", return_value={"BOOT_DEVICE": "3c400000.ufs", "WIFI_MODULE": "", "VENDOR_MODULES": "bcmdhd4390"}),
+            mock.patch.object(hmv, "wait_for_super_device", return_value=pathlib.Path("/dev/sda1")),
+            mock.patch.object(hmv, "read_slot_suffix", return_value="_b"),
+            mock.patch.object(hmv, "mount_vendor", side_effect=lambda *_a, **_kw: (order.append("mount"), True)[1]),
+            mock.patch.object(
+                hmv.subprocess,
+                "run",
+                side_effect=lambda cmd, **_kw: (order.append(f"modprobe:{cmd[1]}"), subprocess.CompletedProcess(cmd, 0, stdout="", stderr=""))[1],
+            ),
+            mock.patch.object(hmv, "reprobe_deferred_usb_phy", side_effect=lambda: (order.append("reprobe"), ["c450000.usb_phy"])[1]),
+        ):
+            self.assertEqual(hmv.main(["--wait-seconds", "0"]), 0)
+        self.assertEqual(order, ["mount", "modprobe:bcmdhd4390", "reprobe"])
+
+    def test_reprobe_deferred_stmvl53l1_verifies_driver_link_and_retries_delayed_bind(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            sysfs = pathlib.Path(td) / "sys"
+            i2c_devs = sysfs / "bus" / "i2c" / "devices"
+            i2c_devs.mkdir(parents=True)
+            drv_dir = sysfs / "bus" / "i2c" / "drivers" / "stmvl53l1"
+            drv_dir.mkdir(parents=True)
+            bind_path = drv_dir / "bind"
+            bind_path.write_text("", encoding="utf-8")
+
+            # Unbound stmvl53l1 device (1-0029) -> must be rebound.
+            dev_unbound = i2c_devs / "1-0029"
+            dev_unbound.mkdir()
+            (dev_unbound / "name").write_text("stmvl53l1\n", encoding="utf-8")
+
+            # Already-bound stmvl53l1 device (2-0029) -> must be skipped.
+            dev_bound = i2c_devs / "2-0029"
+            dev_bound.mkdir()
+            (dev_bound / "name").write_text("stmvl53l1\n", encoding="utf-8")
+            (dev_bound / "driver").symlink_to(drv_dir)
+
+            # Unrelated unbound I2C device -> must be ignored.
+            dev_other = i2c_devs / "7-0075"
+            dev_other.mkdir()
+            (dev_other / "name").write_text("slg51000\n", encoding="utf-8")
+
+            # 1. A bind write that does NOT create dev/driver must NOT falsely report success.
+            self.assertEqual(
+                hmv.reprobe_deferred_stmvl53l1(sysfs_root=sysfs, wait_seconds=0.0, poll_interval=0.01),
+                [],
+            )
+
+            # 1b. A bind write that leaves a dangling symlink, wrong-driver symlink, or regular file
+            #     at dev/driver must NOT be treated as a successful stmvl53l1 rebind!
+            other_drv = sysfs / "bus" / "i2c" / "drivers" / "other_driver"
+            other_drv.mkdir(parents=True)
+            orig_open = pathlib.Path.open
+            for mode in ("dangling", "wrong_drv", "regular_file"):
+                drv_entry = dev_unbound / "driver"
+                if drv_entry.is_symlink() or drv_entry.exists():
+                    drv_entry.unlink()
+
+                class _BadBindWriter:
+                    def __enter__(self):
+                        return self
+
+                    def __exit__(self, *_exc):
+                        return False
+
+                    def write(self, data: str) -> int:
+                        target = i2c_devs / data.strip() / "driver"
+                        if not target.is_symlink() and not target.exists():
+                            if mode == "dangling":
+                                target.symlink_to(sysfs / "bus" / "i2c" / "drivers" / "nonexistent")
+                            elif mode == "wrong_drv":
+                                target.symlink_to(other_drv)
+                            else:
+                                target.write_text("not a symlink", encoding="utf-8")
+                        return len(data)
+
+                def _bad_open(self_path: pathlib.Path, *args, **kwargs):
+                    if self_path == bind_path:
+                        return _BadBindWriter()
+                    return orig_open(self_path, *args, **kwargs)
+
+                with mock.patch.object(pathlib.Path, "open", _bad_open):
+                    self.assertEqual(
+                        hmv.reprobe_deferred_stmvl53l1(sysfs_root=sysfs, wait_seconds=0.0, poll_interval=0.01),
+                        [],
+                        f"expected negative result for mode={mode}",
+                    )
+                if drv_entry.is_symlink() or drv_entry.exists():
+                    drv_entry.unlink()
+
+            # 2. Delayed-bind test: attempts 1 & 2 fail with ENXIO (regulator not yet ready),
+            #    attempt 3 binds and creates the driver symlink -> succeeds within deadline!
+            attempts = {"count": 0, "written": []}
+
+            class _FakeBindWriter:
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *_exc):
+                    return False
+
+                def write(self, data: str) -> int:
+                    dev_id = data.strip()
+                    attempts["count"] += 1
+                    attempts["written"].append(dev_id)
+                    if attempts["count"] < 3:
+                        raise OSError(errno.ENXIO, "vio regulator not ready")
+                    (i2c_devs / dev_id / "driver").symlink_to(drv_dir)
+                    return len(data)
+
+            def _patched_open(self_path: pathlib.Path, *args, **kwargs):
+                if self_path == bind_path:
+                    return _FakeBindWriter()
+                return orig_open(self_path, *args, **kwargs)
+
+            with mock.patch.object(pathlib.Path, "open", _patched_open):
+                rebound = hmv.reprobe_deferred_stmvl53l1(sysfs_root=sysfs, wait_seconds=0.5, poll_interval=0.01)
+            self.assertEqual(rebound, ["1-0029"])
+            self.assertEqual(attempts["written"], ["1-0029", "1-0029", "1-0029"])
+            self.assertTrue((dev_unbound / "driver").is_symlink())
+
+            # 3. Calling again once 1-0029 is bound must be an immediate no-op.
+            self.assertEqual(
+                hmv.reprobe_deferred_stmvl53l1(sysfs_root=sysfs, wait_seconds=0.5, poll_interval=0.01),
+                [],
+            )
+
+            # 4. Persistent ENXIO on an unbound device must be non-fatal and return [].
+            (dev_unbound / "driver").unlink()
+            with mock.patch.object(pathlib.Path, "open", side_effect=OSError(errno.ENXIO, "no ack")):
+                self.assertEqual(
+                    hmv.reprobe_deferred_stmvl53l1(sysfs_root=sysfs, wait_seconds=0.0, poll_interval=0.01),
+                    [],
+                )
+
+            # 5. Missing bind file silently no-ops.
+            bind_path.unlink()
+            self.assertEqual(
+                hmv.reprobe_deferred_stmvl53l1(sysfs_root=sysfs, wait_seconds=0.0, poll_interval=0.01),
+                [],
+            )
+
+    def test_usb_role_service_orders_after_mount_vendor(self) -> None:
+        unit_path = REPO_ROOT / "rootfs" / "overlay" / "etc" / "systemd" / "system" / "usb-role.service"
+        raw = unit_path.read_bytes()
+        self.assertNotIn(b"\r", raw, "CRLF detected in usb-role.service")
+        text = raw.decode("utf-8")
+        self.assertIn("After=sys-kernel-config.mount mount-vendor.service", text)
+        self.assertLess(text.index("After=sys-kernel-config.mount mount-vendor.service"), text.index("[Service]"))
+
+    def test_stage_qcom_firmware_squashes_ipa_fws_and_mirrors_tqftpserv_tree(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            vendor_mnt = root / "vendor"
+            (vendor_mnt / "firmware").mkdir(parents=True)
+
+            modem_a = root / "modem_a"
+            modem_b = root / "modem_b"
+            (modem_a / "image" / "modem_pr" / "mcfg").mkdir(parents=True)
+            (modem_a / "image" / "nvconfig").mkdir(parents=True)
+            (modem_a / "image" / "waipio").mkdir(parents=True)
+            (modem_a / "image" / "modem_pr" / "mcfg" / "mcfg_sw.mbn").write_bytes(b"MCFG-A")
+            (modem_a / "image" / "Data.msc").write_bytes(b"DATA-A")
+            (modem_a / "image" / "modemr.jsn").write_text('{"sr_domain":{"domain":"modem"}}', encoding="utf-8")
+
+            # Slot B has an escaping symlink for nvconfig (must be rejected) and no Data.msc
+            outside_dir = root / "outside_dir"
+            outside_dir.mkdir()
+            (modem_b / "image" / "modem_pr").mkdir(parents=True)
+            (modem_b / "image" / "nvconfig").symlink_to(outside_dir)
+            (modem_b / "image" / "modemr.jsn").write_text('{"sr_domain":{"domain":"modem_b"}}', encoding="utf-8")
+
+            def _write_elf(d: pathlib.Path, name: str, tag: bytes) -> None:
+                hdr = bytearray(84)
+                hdr[0:4] = b"\x7fELF"
+                hdr[4] = 1
+                struct.pack_into("<I", hdr, 28, 52)
+                struct.pack_into("<HH", hdr, 42, 32, 1)
+                struct.pack_into("<8I", hdr, 52, 0, 0, 0, 0, len(hdr), len(hdr), 0, 0)
+                hdr[80:84] = tag
+                (d / f"{name}.mdt").write_bytes(bytes(hdr))
+                (d / f"{name}.b00").write_bytes(bytes(hdr))
+
+            _write_elf(modem_a / "image", "ipa_fws", b"IPAA")
+            _write_elf(modem_b / "image", "ipa_fws", b"IPAB")
+
+            updates = root / "updates"
+            fw_root = root / "fw"
+            fw_root.mkdir()
+
+            with mock.patch.object(hmv, "_mount_readonly_part", side_effect=lambda p, *_: modem_a if p == "modem" else None):
+                hmv.stage_qcom_firmware(
+                    subdir="qcom/sm8450/Sony/nagara",
+                    vendor_mount=vendor_mnt,
+                    boot_device="1d84000.ufshc",
+                    preferred_suffix="_a",
+                    updates_root=updates,
+                    mount_base=root / "mnt",
+                    firmware_root=fw_root,
+                )
+
+            nagara_upd = updates / "qcom/sm8450/Sony/nagara"
+            nagara_fw = fw_root / "qcom/sm8450/Sony/nagara"
+            self.assertEqual((nagara_upd / "ipa_fws.mbn").read_bytes()[80:84], b"IPAA")
+            self.assertTrue((nagara_fw / "modemr.jsn").is_symlink())
+            self.assertEqual((nagara_fw / "modemr.jsn").read_text(encoding="utf-8"), '{"sr_domain":{"domain":"modem"}}')
+            self.assertTrue((nagara_fw / "modem_pr").is_symlink())
+            self.assertEqual((nagara_fw / "modem_pr" / "mcfg" / "mcfg_sw.mbn").read_bytes(), b"MCFG-A")
+            self.assertTrue((nagara_fw / "nvconfig").is_symlink())
+            self.assertTrue((nagara_fw / "waipio").is_symlink())
+            self.assertTrue((nagara_fw / "Data.msc").is_symlink())
+
+            # Switch to slot B -> ipa_fws.mbn updates, escaping nvconfig symlink & absent Data.msc/waipio cleaned up
+            with mock.patch.object(hmv, "_mount_readonly_part", side_effect=lambda p, *_: modem_b if p == "modem" else None):
+                hmv.stage_qcom_firmware(
+                    subdir="qcom/sm8450/Sony/nagara",
+                    vendor_mount=vendor_mnt,
+                    boot_device="1d84000.ufshc",
+                    preferred_suffix="_b",
+                    updates_root=updates,
+                    mount_base=root / "mnt",
+                    firmware_root=fw_root,
+                )
+
+            self.assertEqual((nagara_upd / "ipa_fws.mbn").read_bytes()[80:84], b"IPAB")
+            self.assertTrue((nagara_fw / "modem_pr").is_symlink())
+            self.assertFalse((nagara_fw / "nvconfig").exists() or (nagara_fw / "nvconfig").is_symlink())
+            self.assertFalse((nagara_fw / "waipio").exists() or (nagara_fw / "waipio").is_symlink())
+            self.assertFalse((nagara_fw / "Data.msc").exists() or (nagara_fw / "Data.msc").is_symlink())
+
+            # Package-owned regular files and package-internal symlinks under /lib/firmware/<subdir>/
+            # MUST be preserved (never unlinked/replaced), while mount-vendor-owned mirrors ARE cleaned up
+            # even when a subsequent boot fails to mount the active modem partition (modem_mnt=None).
+            pkg_file = nagara_fw / "adspr.jsn"
+            pkg_file.write_text('{"pkg":"debian"}', encoding="utf-8")
+            pkg_target = fw_root / "qcom" / "pkg-shared.jsn"
+            pkg_target.parent.mkdir(parents=True, exist_ok=True)
+            pkg_target.write_text('{"pkg":"symlink"}', encoding="utf-8")
+            pkg_link = nagara_fw / "slpir.jsn"
+            pkg_link.symlink_to(pkg_target)
+            (modem_a / "image" / "adspr.jsn").write_text('{"modem":"A"}', encoding="utf-8")
+            (modem_a / "image" / "slpir.jsn").write_text('{"modem":"A"}', encoding="utf-8")
+
+            with mock.patch.object(hmv, "_mount_readonly_part", side_effect=lambda p, *_: modem_a if p == "modem" else None):
+                hmv.stage_qcom_firmware(
+                    subdir="qcom/sm8450/Sony/nagara",
+                    vendor_mount=vendor_mnt,
+                    boot_device="1d84000.ufshc",
+                    preferred_suffix="_a",
+                    updates_root=updates,
+                    mount_base=root / "mnt",
+                    firmware_root=fw_root,
+                )
+            self.assertFalse(pkg_file.is_symlink())
+            self.assertEqual(pkg_file.read_text(encoding="utf-8"), '{"pkg":"debian"}')
+            self.assertEqual(pkg_link.readlink(), pkg_target)
+            self.assertTrue((nagara_fw / "modemr.jsn").is_symlink())
+            self.assertTrue((nagara_fw / "modem_pr").is_symlink())
+            self.assertTrue((nagara_upd / ".headless-fw-mirror.json").is_file())
+
+            # Simulate a Debian package upgrade replacing a previously mount-vendor-mirrored file
+            # (modemr.jsn) with a RELATIVE symlink to another packaged firmware file. On a subsequent
+            # boot where active modem mount fails (returns None), mount-vendor MUST preserve that
+            # package-replaced relative symlink while still cleaning up its own untouched mirrors!
+            (nagara_fw / "modemr.jsn").unlink()
+            (nagara_fw / "modemr.jsn").symlink_to(pathlib.Path("../pkg-relative-modemr.jsn"))
+
+            with mock.patch.object(hmv, "_mount_readonly_part", return_value=None):
+                hmv.stage_qcom_firmware(
+                    subdir="qcom/sm8450/Sony/nagara",
+                    vendor_mount=vendor_mnt,
+                    boot_device="1d84000.ufshc",
+                    preferred_suffix="_a",
+                    updates_root=updates,
+                    mount_base=root / "mnt",
+                    firmware_root=fw_root,
+                )
+            self.assertTrue((nagara_fw / "modemr.jsn").is_symlink())
+            self.assertEqual((nagara_fw / "modemr.jsn").readlink(), pathlib.Path("../pkg-relative-modemr.jsn"))
+            self.assertFalse((nagara_fw / "modem_pr").exists() or (nagara_fw / "modem_pr").is_symlink())
+            self.assertFalse((nagara_fw / "Data.msc").exists() or (nagara_fw / "Data.msc").is_symlink())
+            self.assertEqual(pkg_file.read_text(encoding="utf-8"), '{"pkg":"debian"}')
+            self.assertEqual(pkg_link.readlink(), pkg_target)
+
+    def test_pack_ath10k_board_2_and_flame_sm8150_staging(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            vendor_mnt = root / "vendor"
+            modem_b = root / "modem_b"
+            updates = root / "lib" / "firmware" / "updates"
+            fw_root = root / "lib" / "firmware"
+            (vendor_mnt / "firmware").mkdir(parents=True)
+            (modem_b / "image").mkdir(parents=True)
+            updates.mkdir(parents=True, exist_ok=True)
+            fw_root.mkdir(parents=True, exist_ok=True)
+
+            # Raw Pixel 4 WCN3998 BDF + GPU zap/SQE/GMU + BT firmware
+            bdf_payload = b"FLAME-WCN3998-BDF-PAYLOAD" + (b"\x5a" * 33)  # non-4B-aligned length
+            (vendor_mnt / "firmware" / "bdwlan-flame.bin").write_bytes(bdf_payload)
+            (vendor_mnt / "firmware" / "a630_sqe.fw").write_bytes(b"SQE630")
+            (vendor_mnt / "firmware" / "a640_gmu.bin").write_bytes(b"GMU640")
+            (vendor_mnt / "firmware" / "crbtfw21.tlv").write_bytes(b"BTFW21")
+            (vendor_mnt / "firmware" / "crnv21.bin").write_bytes(b"BTNV21")
+
+            def _write_elf(d: pathlib.Path, name: str, tag: bytes) -> None:
+                hdr = bytearray(84)
+                hdr[0:4] = b"\x7fELF"
+                hdr[4] = 1
+                struct.pack_into("<I", hdr, 28, 52)
+                struct.pack_into("<HH", hdr, 42, 32, 1)
+                struct.pack_into("<8I", hdr, 52, 0, 0, 0, 0, len(hdr), len(hdr), 0, 0)
+                hdr[80:84] = tag[:4].ljust(4, b"0")
+                (d / f"{name}.mdt").write_bytes(bytes(hdr))
+                (d / f"{name}.b00").write_bytes(bytes(hdr))
+
+            (vendor_mnt / "firmware" / "a640_zap.elf").write_bytes(b"\x7fELF_ZAP640")
+            # Synthetic split ELF for venus + modem + adsp + cdsp + ipa_fws
+            for base_dir, stem, tag in (
+                (modem_b / "image", "venus", b"VEN5"),
+                (modem_b / "image", "modem", b"MPSS"),
+                (modem_b / "image", "adsp", b"ADSP"),
+                (modem_b / "image", "cdsp", b"CDSP"),
+                (modem_b / "image", "ipa_fws", b"IPAF"),
+            ):
+                _write_elf(base_dir, stem, tag)
+            (vendor_mnt / "firmware" / "wlanmdsp.mbn").write_bytes(b"WLANMDSP")
+            (modem_b / "image" / "modemr.jsn").write_text('{"sr_version":1}', encoding="utf-8")
+
+            def _parse_ath10k_board2(path: pathlib.Path) -> dict[str, bytes]:
+                raw = path.read_bytes()
+                self.assertTrue(raw.startswith(hmv.ATH10K_BOARD_MAGIC))
+                pos = (len(hmv.ATH10K_BOARD_MAGIC) + 3) & ~3
+                entries: dict[str, bytes] = {}
+                while pos + 8 <= len(raw):
+                    ie_id, ie_len = struct.unpack_from("<II", raw, pos)
+                    pos += 8
+                    payload = raw[pos : pos + ie_len]
+                    pos += (ie_len + 3) & ~3
+                    if ie_id != hmv.ATH11K_BD_IE_BOARD:
+                        continue
+                    sub_pos = 0
+                    bname: str | None = None
+                    bdata: bytes | None = None
+                    while sub_pos + 8 <= len(payload):
+                        sid, slen = struct.unpack_from("<II", payload, sub_pos)
+                        sub_pos += 8
+                        sp = payload[sub_pos : sub_pos + slen]
+                        sub_pos += (slen + 3) & ~3
+                        if sid == hmv.ATH11K_BD_IE_BOARD_NAME:
+                            bname = sp.rstrip(b"\x00").decode("ascii")
+                        elif sid == hmv.ATH11K_BD_IE_BOARD_DATA:
+                            bdata = sp
+                    if bname is not None and bdata is not None:
+                        entries[bname] = bdata
+                return entries
+
+            # Direct pack_ath10k_board_2 round-trip check
+            b2_out = root / "board-2.bin"
+            written = hmv.pack_ath10k_board_2(
+                vendor_mnt / "firmware" / "bdwlan-flame.bin",
+                ("bus=snoc,qmi-board-id=ff", "bus=snoc,qmi-board-id=00"),
+                b2_out,
+            )
+            self.assertEqual(written, b2_out.stat().st_size)
+            parsed_b2 = _parse_ath10k_board2(b2_out)
+            self.assertEqual(parsed_b2["bus=snoc,qmi-board-id=ff"], bdf_payload)
+            self.assertEqual(parsed_b2["bus=snoc,qmi-board-id=00"], bdf_payload)
+
+            with mock.patch.object(hmv, "_mount_readonly_part", side_effect=lambda p, *_: modem_b if p == "modem" else None):
+                hmv.stage_qcom_firmware(
+                    subdir="qcom/sm8150/google/flame",
+                    vendor_mount=vendor_mnt,
+                    boot_device="1d84000.ufshc",
+                    preferred_suffix="_b",
+                    updates_root=updates,
+                    mount_base=root / "mnt",
+                    firmware_root=fw_root,
+                )
+
+            flame_upd = updates / "qcom" / "sm8150" / "google" / "flame"
+            flame_fw = fw_root / "qcom" / "sm8150" / "google" / "flame"
+            for name in ("a640_zap.mbn", "venus.mbn", "modem.mbn", "adsp.mbn", "cdsp.mbn", "ipa_fws.mbn"):
+                self.assertTrue((flame_upd / name).is_file(), f"missing {name}")
+            self.assertTrue((updates / "qcom" / "a630_sqe.fw").is_symlink())
+            self.assertTrue((updates / "qcom" / "a640_gmu.bin").is_symlink())
+            self.assertTrue((updates / "qca" / "crbtfw21.tlv").is_symlink())
+            self.assertTrue((updates / "qca" / "crnv21.bin").is_symlink())
+            self.assertTrue((flame_fw / "wlanmdsp.mbn").is_symlink())
+            self.assertTrue((flame_fw / "modemr.jsn").is_symlink())
+            staged_b2 = updates / "ath10k" / "WCN3990" / "hw1.0" / "board-2.bin"
+            self.assertTrue(staged_b2.is_file())
+            self.assertEqual(_parse_ath10k_board2(staged_b2)["bus=snoc,qmi-board-id=ff"], bdf_payload)
+            stamp_file = flame_upd / ".headless-stage-stamp.json"
+            self.assertTrue(stamp_file.is_file())
+            self.assertIn("bdwlan-flame.bin", stamp_file.read_text(encoding="utf-8"))
+
+            # Same-slot firmware update changing ONLY bdwlan-flame.bin (same byte length) MUST invalidate stamp & repack
+            bdf_payload_v2 = b"FLAME-WCN3998-BDF-UPDATED" + (b"\xa5" * 33)
+            self.assertEqual(len(bdf_payload_v2), len(bdf_payload))
+            (vendor_mnt / "firmware" / "bdwlan-flame.bin").write_bytes(bdf_payload_v2)
+            with mock.patch.object(hmv, "_mount_readonly_part", side_effect=lambda p, *_: modem_b if p == "modem" else None):
+                hmv.stage_qcom_firmware(
+                    subdir="qcom/sm8150/google/flame",
+                    vendor_mount=vendor_mnt,
+                    boot_device="1d84000.ufshc",
+                    preferred_suffix="_b",
+                    updates_root=updates,
+                    mount_base=root / "mnt",
+                    firmware_root=fw_root,
+                )
+            self.assertEqual(_parse_ath10k_board2(staged_b2)["bus=snoc,qmi-board-id=ff"], bdf_payload_v2)
+
+            # A failed repack MUST NOT commit the stamp and MUST NOT leave stale board-2.bin behind
+            bdf_payload_v3 = b"FLAME-WCN3998-BDF-REPACK3" + (b"\x3c" * 33)
+            (vendor_mnt / "firmware" / "bdwlan-flame.bin").write_bytes(bdf_payload_v3)
+            with (
+                mock.patch.object(hmv, "_mount_readonly_part", side_effect=lambda p, *_: modem_b if p == "modem" else None),
+                mock.patch.object(hmv, "pack_ath10k_board_2", side_effect=OSError("disk full")),
+            ):
+                hmv.stage_qcom_firmware(
+                    subdir="qcom/sm8150/google/flame",
+                    vendor_mount=vendor_mnt,
+                    boot_device="1d84000.ufshc",
+                    preferred_suffix="_b",
+                    updates_root=updates,
+                    mount_base=root / "mnt",
+                    firmware_root=fw_root,
+                )
+            self.assertFalse(stamp_file.exists())
+            self.assertFalse(staged_b2.exists())
+
+            # Next boot retries cleanly once repack succeeds and commits the stamp
+            with mock.patch.object(hmv, "_mount_readonly_part", side_effect=lambda p, *_: modem_b if p == "modem" else None):
+                hmv.stage_qcom_firmware(
+                    subdir="qcom/sm8150/google/flame",
+                    vendor_mount=vendor_mnt,
+                    boot_device="1d84000.ufshc",
+                    preferred_suffix="_b",
+                    updates_root=updates,
+                    mount_base=root / "mnt",
+                    firmware_root=fw_root,
+                )
+            self.assertTrue(stamp_file.is_file())
+            self.assertEqual(_parse_ath10k_board2(staged_b2)["bus=snoc,qmi-board-id=ff"], bdf_payload_v3)
+
+            # If bdwlan-flame.bin disappears on a later boot, ONLY mount-vendor-owned artifacts are removed
+            (vendor_mnt / "firmware" / "bdwlan-flame.bin").unlink()
+            with mock.patch.object(hmv, "_mount_readonly_part", side_effect=lambda p, *_: modem_b if p == "modem" else None):
+                hmv.stage_qcom_firmware(
+                    subdir="qcom/sm8150/google/flame",
+                    vendor_mount=vendor_mnt,
+                    boot_device="1d84000.ufshc",
+                    preferred_suffix="_b",
+                    updates_root=updates,
+                    mount_base=root / "mnt",
+                    firmware_root=fw_root,
+                )
+            self.assertFalse(staged_b2.exists() or staged_b2.is_symlink())
+            self.assertFalse((updates / "ath10k" / "WCN3990" / "hw1.0" / "board.bin").is_symlink())
+
+            # Unowned operator files under ath10k/WCN3990/hw1.0/ MUST NEVER be deleted (including on pdx223 or when BDF is absent)
+            op_b2 = updates / "ath10k" / "WCN3990" / "hw1.0" / "board-2.bin"
+            op_b2.parent.mkdir(parents=True, exist_ok=True)
+            op_b2.write_bytes(b"OPERATOR-CUSTOM-BOARD2")
+            with mock.patch.object(hmv, "_mount_readonly_part", side_effect=lambda p, *_: modem_b if p == "modem" else None):
+                hmv.stage_qcom_firmware(
+                    subdir="qcom/sm8450/Sony/nagara",
+                    vendor_mount=vendor_mnt,
+                    boot_device="1d84000.ufshc",
+                    preferred_suffix="_a",
+                    updates_root=updates,
+                    mount_base=root / "mnt",
+                    firmware_root=fw_root,
+                )
+            self.assertEqual(op_b2.read_bytes(), b"OPERATOR-CUSTOM-BOARD2")
+            op_b2.unlink()
+
+            # If an operator replaces a previously mount-vendor-owned board-2.bin:
+            # (a) a subsequent cache-hit boot MUST NOT adopt the operator file into the manifest
+            # (b) a subsequent slot/BDF update MUST NOT overwrite the operator file
+            # (c) removing the factory BDF MUST preserve the operator file
+            (vendor_mnt / "firmware" / "bdwlan-flame.bin").write_bytes(bdf_payload_v3)
+            with mock.patch.object(hmv, "_mount_readonly_part", side_effect=lambda p, *_: modem_b if p == "modem" else None):
+                hmv.stage_qcom_firmware(
+                    subdir="qcom/sm8150/google/flame",
+                    vendor_mount=vendor_mnt,
+                    boot_device="1d84000.ufshc",
+                    preferred_suffix="_b",
+                    updates_root=updates,
+                    mount_base=root / "mnt",
+                    firmware_root=fw_root,
+                )
+            self.assertEqual(_parse_ath10k_board2(staged_b2)["bus=snoc,qmi-board-id=ff"], bdf_payload_v3)
+            staged_b2.write_bytes(b"OPERATOR-REPLACED-BOARD2")
+            # (a) cache hit boot
+            with mock.patch.object(hmv, "_mount_readonly_part", side_effect=lambda p, *_: modem_b if p == "modem" else None):
+                hmv.stage_qcom_firmware(
+                    subdir="qcom/sm8150/google/flame",
+                    vendor_mount=vendor_mnt,
+                    boot_device="1d84000.ufshc",
+                    preferred_suffix="_b",
+                    updates_root=updates,
+                    mount_base=root / "mnt",
+                    firmware_root=fw_root,
+                )
+            self.assertEqual(staged_b2.read_bytes(), b"OPERATOR-REPLACED-BOARD2")
+            # (b) slot switch / BDF update boot while BDF is still present
+            (vendor_mnt / "firmware" / "bdwlan-flame.bin").write_bytes(bdf_payload_v2)
+            with mock.patch.object(hmv, "_mount_readonly_part", side_effect=lambda p, *_: modem_b if p == "modem" else None):
+                hmv.stage_qcom_firmware(
+                    subdir="qcom/sm8150/google/flame",
+                    vendor_mount=vendor_mnt,
+                    boot_device="1d84000.ufshc",
+                    preferred_suffix="_a",
+                    updates_root=updates,
+                    mount_base=root / "mnt",
+                    firmware_root=fw_root,
+                )
+            self.assertEqual(staged_b2.read_bytes(), b"OPERATOR-REPLACED-BOARD2")
+            # (c) factory BDF disappears
+            (vendor_mnt / "firmware" / "bdwlan-flame.bin").unlink()
+            with mock.patch.object(hmv, "_mount_readonly_part", side_effect=lambda p, *_: modem_b if p == "modem" else None):
+                hmv.stage_qcom_firmware(
+                    subdir="qcom/sm8150/google/flame",
+                    vendor_mount=vendor_mnt,
+                    boot_device="1d84000.ufshc",
+                    preferred_suffix="_a",
+                    updates_root=updates,
+                    mount_base=root / "mnt",
+                    firmware_root=fw_root,
+                )
+            self.assertEqual(staged_b2.read_bytes(), b"OPERATOR-REPLACED-BOARD2")
 
     def test_stage_qcom_firmware_reconciles_stale_external_links_on_pdx223(self) -> None:
         with tempfile.TemporaryDirectory() as td:

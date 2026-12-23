@@ -227,9 +227,14 @@ function ImageOptions({
 
   const looseBootFields: Array<[keyof LocalImageSelection, string]> = [
     ["bootImgFile", "boot.img"],
-    ...(device.hasVendorBoot ? ([["vendorBootImgFile", "vendor_boot.img"]] as Array<[keyof LocalImageSelection, string]>) : []),
-    ...(device.hasDtbo ? ([["dtboImgFile", "dtbo.img"]] as Array<[keyof LocalImageSelection, string]>) : []),
     ...(device.hasInitBoot ? ([["initBootImgFile", "init_boot.img"]] as Array<[keyof LocalImageSelection, string]>) : []),
+    ...(device.hasVendorBoot
+      ? ([["vendorBootImgFile", "vendor_boot.img"]] as Array<[keyof LocalImageSelection, string]>)
+      : []),
+    ...(device.hasVendorKernelBoot
+      ? ([["vendorKernelBootImgFile", "vendor_kernel_boot.img"]] as Array<[keyof LocalImageSelection, string]>)
+      : []),
+    ...(device.hasDtbo ? ([["dtboImgFile", "dtbo.img"]] as Array<[keyof LocalImageSelection, string]>) : []),
   ];
 
   const userdataFormat = selection.local.userdataFile ? detectLocalUserdataFormat(selection.local.userdataFile) : null;
@@ -320,7 +325,7 @@ function ImageOptions({
                 ? "Generates a 4 KiB AVB0 header (flags=3) in your browser to disable verity and verification on the target slot (required on first flash over stock firmware). No stock vbmeta.img needed."
                 : "Generates a minimal AVB0 header in your browser to disable verity and verification on the target slot. No stock vbmeta.img needed."
               : vb.mode === "custom"
-                ? device.soc === "gs101"
+                ? device.soc === "gs101" || device.soc === "lga"
                   ? "Patches a matching stock or GrapheneOS vbmeta.img in your browser to disable verity and verification on the target slot."
                   : "Patches a matching stock vbmeta.img in your browser to disable verity and verification on the target slot."
                 : "Leaves vbmeta on the target slot untouched. Only use this if AVB is already disabled on that slot."

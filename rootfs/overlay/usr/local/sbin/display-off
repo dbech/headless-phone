@@ -32,6 +32,10 @@ DRM_IOCTL_MODE_DESTROY_DUMB = 0xC00464B4  # _IOWR('d', 0xB4, struct drm_mode_des
 DRM_MODE_CONNECTED = 1
 DRM_MODE_MODEINFO_SIZE = 68
 DRM_ENUM_MAX_RETRIES = 4
+# Standard Linux DRM returns EOPNOTSUPP/ENOTSUP when DRIVER_MODESET is absent;
+# out-of-tree render-only GPU DRM nodes (e.g. PowerVR pvrsrvkm) may also return
+# ENOTTY or EINVAL on DRM_IOCTL_MODE_GETRESOURCES.
+NON_KMS_ERRNOS = frozenset({errno.EOPNOTSUPP, errno.ENOTSUP, errno.ENOTTY, errno.EINVAL})
 
 
 def get_resources(fd: int) -> tuple[list[int], list[int]]:
@@ -58,7 +62,12 @@ def get_resources(fd: int) -> tuple[list[int], list[int]]:
                 0,
             )
         )
-        fcntl.ioctl(fd, DRM_IOCTL_MODE_GETRESOURCES, buf)
+        try:
+            fcntl.ioctl(fd, DRM_IOCTL_MODE_GETRESOURCES, buf)
+        except OSError as exc:
+            if exc.errno in NON_KMS_ERRNOS and cap_crtc == 0 and cap_conn == 0:
+                return [], []
+            raise
         _, _, _, _, _, out_crtc, out_conn, _, _, _, _, _ = struct.unpack("<QQQQIIIIIIII", buf)
         if out_crtc == 0:
             return [], []
@@ -111,17 +120,24 @@ def get_connector_info(fd: int, conn_id: int) -> tuple[int, bytes | None, list[i
 
 
 def pick_crtc_for_encoders(fd: int, crtcs: list[int], enc_ids: list[int]) -> int:
+    fallback_crtc: int | None = None
     for enc_id in enc_ids:
         eb = bytearray(struct.pack("<IIIII", enc_id, 0, 0, 0, 0))
         try:
             fcntl.ioctl(fd, DRM_IOCTL_MODE_GETENCODER, eb)
         except OSError:
             continue
-        _, _, _, possible_crtcs, _ = struct.unpack("<IIIII", eb)
-        for idx, crtc_id in enumerate(crtcs):
-            if possible_crtcs & (1 << idx):
-                return crtc_id
-    return crtcs[0]
+        _, _, current_crtc_id, possible_crtcs, _ = struct.unpack("<IIIII", eb)
+        if current_crtc_id and current_crtc_id in crtcs:
+            idx = crtcs.index(current_crtc_id)
+            if possible_crtcs == 0 or (possible_crtcs & (1 << idx)):
+                return current_crtc_id
+        if fallback_crtc is None:
+            for idx, crtc_id in enumerate(crtcs):
+                if possible_crtcs & (1 << idx):
+                    fallback_crtc = crtc_id
+                    break
+    return fallback_crtc if fallback_crtc is not None else crtcs[0]
 
 
 def disable_crtc(fd: int, crtc_id: int) -> None:
@@ -176,12 +192,14 @@ def power_off_card(card_path: str) -> tuple[int, int]:
         try:
             crtcs, conns = get_resources(fd)
         except OSError as exc:
-            if exc.errno in (errno.EOPNOTSUPP, errno.ENOTSUP):
-                # Render-only DRM GPU (e.g. Qualcomm Adreno with separate_gpu_kms=1)
-                # has no KMS display pipeline or connectors to power off.
+            if exc.errno in NON_KMS_ERRNOS:
+                # Render-only DRM GPU (e.g. Qualcomm Adreno with separate_gpu_kms=1 or
+                # PowerVR pvrsrvkm) has no KMS display pipeline or connectors to power off.
+                print(f"[display-off] {card_path}: render-only / non-KMS DRM node; skipping")
                 return 0, 0
             raise
         if not crtcs or not conns:
+            print(f"[display-off] {card_path}: no KMS CRTCs/connectors (render-only / non-KMS); skipping")
             return 0, 0
         for conn_id in conns:
             try:

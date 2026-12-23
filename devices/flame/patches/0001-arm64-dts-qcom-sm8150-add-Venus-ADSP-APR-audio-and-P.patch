@@ -1,0 +1,181 @@
+From aaa1c3ea9976a17b70bcf7730ca180a7788d0045 Mon Sep 17 00:00:00 2001
+From: headless-phone <maintainers@headless-phone.local>
+Date: Fri, 11 Dec 2026 14:41:41 +0000
+Subject: [PATCH 1/6] arm64: dts: qcom: sm8150: add Venus, ADSP APR audio, and
+ PRNG nodes
+
+Add the SM8150 Venus 5.4 video codec node (with OPP table), ADSP GLINK
+APR audio service nodes (q6core, q6afe, q6asm, q6adm), top-level sound
+placeholder, and PRNG-EE node to sm8150.dtsi.
+---
+ arch/arm64/boot/dts/qcom/sm8150.dtsi | 131 +++++++++++++++++++++++++++
+ 1 file changed, 131 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm8150.dtsi b/arch/arm64/boot/dts/qcom/sm8150.dtsi
+index e83fe8daa..32ff0ec76 100644
+--- a/arch/arm64/boot/dts/qcom/sm8150.dtsi
++++ b/arch/arm64/boot/dts/qcom/sm8150.dtsi
+@@ -19,6 +19,9 @@
+ #include <dt-bindings/interconnect/qcom,osm-l3.h>
+ #include <dt-bindings/interconnect/qcom,sm8150.h>
+ #include <dt-bindings/clock/qcom,sm8150-camcc.h>
++#include <dt-bindings/soc/qcom,apr.h>
++#include <dt-bindings/sound/qcom,q6afe.h>
++#include <dt-bindings/sound/qcom,q6asm.h>
+ #include <dt-bindings/thermal/thermal.h>
+ 
+ / {
+@@ -976,6 +979,13 @@ gpu_speed_bin: gpu-speed-bin@133 {
+ 			};
+ 		};
+ 
++		rng: rng@793000 {
++			compatible = "qcom,prng-ee";
++			reg = <0 0x00793000 0 0x1000>;
++			clocks = <&gcc GCC_PRNG_AHB_CLK>;
++			clock-names = "core";
++		};
++
+ 		qupv3_id_0: geniqup@8c0000 {
+ 			compatible = "qcom,geni-se-qup";
+ 			reg = <0x0 0x008c0000 0x0 0x6000>;
+@@ -3758,6 +3768,66 @@ usb_2_dwc3: usb@a800000 {
+ 			};
+ 		};
+ 
++		venus: video-codec@aa00000 {
++			compatible = "qcom,sm8150-venus";
++			reg = <0 0x0aa00000 0 0x100000>;
++			interrupts = <GIC_SPI 174 IRQ_TYPE_LEVEL_HIGH>;
++			power-domains = <&videocc VENUS_GDSC>,
++					<&videocc VCODEC0_GDSC>,
++					<&videocc VCODEC1_GDSC>,
++					<&rpmhpd SM8150_MMCX>;
++			power-domain-names = "venus", "vcodec0", "vcodec1", "mmcx";
++			operating-points-v2 = <&venus_opp_table>;
++			clocks = <&videocc VIDEO_CC_MVSC_CORE_CLK>,
++				 <&videocc VIDEO_CC_IRIS_AHB_CLK>,
++				 <&gcc GCC_VIDEO_AXIC_CLK>,
++				 <&videocc VIDEO_CC_MVS0_CORE_CLK>,
++				 <&gcc GCC_VIDEO_AXI0_CLK>,
++				 <&videocc VIDEO_CC_MVS1_CORE_CLK>,
++				 <&gcc GCC_VIDEO_AXI1_CLK>;
++			clock-names = "core", "iface", "bus",
++				      "vcodec0_core", "vcodec0_bus",
++				      "vcodec1_core", "vcodec1_bus";
++			resets = <&gcc GCC_VIDEO_AXIC_CLK_BCR>,
++				 <&videocc VIDEO_CC_MVSC_CORE_CLK_BCR>;
++			reset-names = "bus", "core";
++			iommus = <&apps_smmu 0x2300 0x60>;
++			memory-region = <&venus_mem>;
++			interconnects = <&mmss_noc MASTER_VIDEO_P0 0 &mc_virt SLAVE_EBI_CH0 0>,
++					<&gem_noc MASTER_AMPSS_M0 0 &config_noc SLAVE_VENUS_CFG 0>;
++			interconnect-names = "video-mem", "cpu-cfg";
++			status = "disabled";
++
++			venus_opp_table: opp-table {
++				compatible = "operating-points-v2";
++
++				opp-240000000 {
++					opp-hz = /bits/ 64 <240000000>;
++					required-opps = <&rpmhpd_opp_low_svs>;
++				};
++
++				opp-338000000 {
++					opp-hz = /bits/ 64 <338000000>;
++					required-opps = <&rpmhpd_opp_svs>;
++				};
++
++				opp-365000000 {
++					opp-hz = /bits/ 64 <365000000>;
++					required-opps = <&rpmhpd_opp_svs_l1>;
++				};
++
++				opp-444000000 {
++					opp-hz = /bits/ 64 <444000000>;
++					required-opps = <&rpmhpd_opp_nom>;
++				};
++
++				opp-533000000 {
++					opp-hz = /bits/ 64 <533000000>;
++					required-opps = <&rpmhpd_opp_turbo>;
++				};
++			};
++		};
++
+ 		videocc: clock-controller@ab00000 {
+ 			compatible = "qcom,sm8150-videocc";
+ 			reg = <0 0x0ab00000 0 0x10000>;
+@@ -4357,6 +4427,63 @@ glink-edge {
+ 				qcom,remote-pid = <2>;
+ 				mboxes = <&apss_shared 8>;
+ 
++				apr {
++					compatible = "qcom,apr-v2";
++					qcom,glink-channels = "apr_audio_svc";
++					qcom,domain = <APR_DOMAIN_ADSP>;
++					#address-cells = <1>;
++					#size-cells = <0>;
++
++					service@3 {
++						reg = <APR_SVC_ADSP_CORE>;
++						compatible = "qcom,q6core";
++						qcom,protection-domain = "avs/audio", "msm/adsp/audio_pd";
++					};
++
++					q6afe: service@4 {
++						compatible = "qcom,q6afe";
++						reg = <APR_SVC_AFE>;
++						qcom,protection-domain = "avs/audio", "msm/adsp/audio_pd";
++
++						q6afedai: dais {
++							compatible = "qcom,q6afe-dais";
++							#address-cells = <1>;
++							#size-cells = <0>;
++							#sound-dai-cells = <1>;
++						};
++
++						q6afecc: clock-controller {
++							compatible = "qcom,q6afe-clocks";
++							#clock-cells = <2>;
++						};
++					};
++
++					q6asm: service@7 {
++						compatible = "qcom,q6asm";
++						reg = <APR_SVC_ASM>;
++						qcom,protection-domain = "avs/audio", "msm/adsp/audio_pd";
++
++						q6asmdai: dais {
++							compatible = "qcom,q6asm-dais";
++							#address-cells = <1>;
++							#size-cells = <0>;
++							#sound-dai-cells = <1>;
++							iommus = <&apps_smmu 0x1b21 0x0>;
++						};
++					};
++
++					q6adm: service@8 {
++						compatible = "qcom,q6adm";
++						reg = <APR_SVC_ADM>;
++						qcom,protection-domain = "avs/audio", "msm/adsp/audio_pd";
++
++						q6routing: routing {
++							compatible = "qcom,q6adm-routing";
++							#sound-dai-cells = <0>;
++						};
++					};
++				};
++
+ 				fastrpc {
+ 					compatible = "qcom,fastrpc";
+ 					qcom,glink-channels = "fastrpcglink-apps-dsp";
+@@ -5422,4 +5549,8 @@ trip-point2 {
+ 			};
+ 		};
+ 	};
++
++	sound: sound {
++		status = "disabled";
++	};
+ };

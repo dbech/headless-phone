@@ -6,10 +6,15 @@
  * bounded-slice resparse streaming for WebUSB fastboot.
  */
 
+import { buildBootBundleWantedFiles, finalizeBootBundle } from "../archive/boot-bundle";
 import { StreamingTarExtractor } from "../archive/tar";
-import { expectedFrigateCliLayoutForRef } from "../config/schema";
-import { assertSha256Match, parseSha256Sums, sha256Hex, StreamingSha256 } from "../crypto/sha256";
-import { assertBootBundleDeviceMatch } from "../fastboot/guardrails";
+import {
+  expectedFrigateCliLayoutForRef,
+  supportsFlameFrigateForRef,
+  supportsRangoFrigateForRef,
+} from "../config/schema";
+import { isTensorFrigateSoc } from "../types/devices";
+import { assertSha256Match, StreamingSha256 } from "../crypto/sha256";
 import {
   BLOCK_SIZE,
   OpfsSyncBackingStore,
@@ -160,15 +165,7 @@ async function handlePrepareBootBundle(
   const zstd = await getZstd();
   zstd.reset();
 
-  const wanted = new Map<string, number>([
-    ["boot.img", req.partitionLimits.boot],
-    ["SHA256SUMS.txt", 256 * 1024],
-    ["build-info.txt", 256 * 1024],
-    ["boot-manifest.json", 256 * 1024],
-  ]);
-  if (req.requireVendorBoot) wanted.set("vendor_boot.img", req.partitionLimits.vendor_boot);
-  if (req.requireDtbo) wanted.set("dtbo.img", req.partitionLimits.dtbo);
-  if (req.requireInitBoot) wanted.set("init_boot.img", req.partitionLimits.init_boot);
+  const wanted = buildBootBundleWantedFiles(req.partitionLimits);
   const tar = new StreamingTarExtractor({ wantedFiles: wanted, maxEntries: 256 });
   const outerHasher = new StreamingSha256();
 
@@ -202,6 +199,7 @@ async function handlePrepareBootBundle(
 
   zstd.finish();
   const outerSha256 = outerHasher.digestHex();
+  let outerVerified = false;
   if (req.source.expectedSha256) {
     postProgress({
       requestId: req.id,
@@ -211,77 +209,20 @@ async function handlePrepareBootBundle(
       detail: "Checking outer boot bundle SHA-256",
     });
     assertSha256Match("boot bundle archive", outerSha256, req.source.expectedSha256);
+    outerVerified = true;
   }
 
   const extracted = tar.finish();
-  const bootImg = extracted.get("boot.img");
-  const vendorBootImg = req.requireVendorBoot ? extracted.get("vendor_boot.img") : undefined;
-  const dtboImg = req.requireDtbo ? extracted.get("dtbo.img") : undefined;
-  const initBootImg = req.requireInitBoot ? extracted.get("init_boot.img") : undefined;
-
-  const missing: string[] = [];
-  if (!bootImg) missing.push("boot.img");
-  if (req.requireVendorBoot && !vendorBootImg) missing.push("vendor_boot.img");
-  if (req.requireDtbo && !dtboImg) missing.push("dtbo.img");
-  if (req.requireInitBoot && !initBootImg) missing.push("init_boot.img");
-  if (missing.length > 0) {
-    throw new Error(`Boot bundle is missing required image(s): ${missing.join(", ")}.`);
-  }
-
-  const innerSumsRaw = extracted.get("SHA256SUMS.txt");
-  const innerSha256: Record<string, string> = {};
-  let innerVerified = false;
-
-  const imagesToVerify: Array<[string, Uint8Array]> = [["boot.img", bootImg!]];
-  if (vendorBootImg) imagesToVerify.push(["vendor_boot.img", vendorBootImg]);
-  if (dtboImg) imagesToVerify.push(["dtbo.img", dtboImg]);
-  if (initBootImg) imagesToVerify.push(["init_boot.img", initBootImg]);
-
-  if (innerSumsRaw) {
-    const sumsMap = parseSha256Sums(new TextDecoder("utf-8").decode(innerSumsRaw));
-    for (const [name, data] of imagesToVerify) {
-      const actual = sha256Hex(data);
-      const expected = sumsMap.get(name);
-      if (!expected) {
-        throw new Error(`Inner SHA256SUMS.txt is missing an entry for ${name}`);
-      }
-      assertSha256Match(`boot bundle inner ${name}`, actual, expected);
-      innerSha256[name] = actual;
-    }
-    innerVerified = true;
-  } else {
-    for (const [name, data] of imagesToVerify) {
-      innerSha256[name] = sha256Hex(data);
-    }
-  }
-
-  const buildInfoRaw = extracted.get("build-info.txt");
-  const buildInfoText = buildInfoRaw ? new TextDecoder("utf-8").decode(buildInfoRaw) : undefined;
-  const bootManifestRaw = extracted.get("boot-manifest.json");
-  const bootManifestText = bootManifestRaw ? new TextDecoder("utf-8").decode(bootManifestRaw) : undefined;
-
-  if (req.expectedDevice) {
-    assertBootBundleDeviceMatch(req.expectedDevice, bootManifestText, buildInfoText, req.connectedProduct);
-  }
-
-  const transferables: Transferable[] = [bootImg!.buffer];
-  if (vendorBootImg) transferables.push(vendorBootImg.buffer);
-  if (dtboImg) transferables.push(dtboImg.buffer);
-  if (initBootImg) transferables.push(initBootImg.buffer);
-
-  return {
-    result: {
-      bootImg: bootImg!,
-      vendorBootImg,
-      dtboImg,
-      initBootImg,
-      buildInfoText,
-      outerSha256,
-      innerVerified,
-      innerSha256,
-    },
-    transferables,
-  };
+  return finalizeBootBundle(extracted, {
+    expectedDevice: req.expectedDevice,
+    connectedProduct: req.connectedProduct,
+    requireInitBoot: req.requireInitBoot,
+    requireVendorBoot: req.requireVendorBoot,
+    requireVendorKernelBoot: req.requireVendorKernelBoot,
+    requireDtbo: req.requireDtbo,
+    outerSha256,
+    outerVerified,
+  });
 }
 
 async function handlePrepareUserdata(
@@ -417,34 +358,83 @@ async function handlePrepareUserdata(
     const ext4 = await getExt4();
     const capabilities = ext4.probeCapabilities(store);
 
+    const expectedDevice = req.expectedDevice?.trim().toLowerCase();
+    if (expectedDevice) {
+      if (!capabilities.deviceCodename) {
+        throw new Error(
+          `Rootfs device verification failed: image is missing readable /etc/headless-phone/device (expected '${expectedDevice}'). ` +
+            `Select a valid headless-phone rootfs image built for '${expectedDevice}'.`
+        );
+      }
+      if (capabilities.deviceCodename !== expectedDevice) {
+        throw new Error(
+          `Rootfs device mismatch: image /etc/headless-phone/device is '${capabilities.deviceCodename}', ` +
+            `but target device is '${expectedDevice}'. Select the rootfs image built for '${expectedDevice}'.`
+        );
+      }
+    }
+
     if (req.requireFrigateCaps) {
-      if (capabilities.cliLayout === "mixed") {
-        throw new Error(
-          "Selected rootfs image mixes legacy headless-*.py tools and renamed CLI tools; refusing Frigate bootstrap."
-        );
-      }
-      const ok = req.requireFrigateCaps.internalCamera
-        ? capabilities.supportsFrigateInternalCamera
-        : capabilities.supportsFrigateExternalOnly;
-      if (!ok) {
-        throw new Error(
-          "Selected rootfs image does not include tpu-ctl, mfc-encode, camera-ctl (or a matching legacy v0.2.x set), and Docker Compose required for the Frigate NVR example preset."
-        );
-      }
+      const socLower = req.requireFrigateCaps.deviceSoc?.toLowerCase() ?? "";
+      const isTensor = !socLower || isTensorFrigateSoc(socLower);
+      const isLga = socLower === "lga";
+      const isFlame = socLower === "sm8150";
       const pinnedRef = req.requireFrigateCaps.pinnedRef?.trim() ?? "";
-      const expectedLayout = pinnedRef ? expectedFrigateCliLayoutForRef(pinnedRef) : null;
-      if (expectedLayout && capabilities.cliLayout !== expectedLayout) {
-        const pinDesc =
-          expectedLayout === "legacy"
-            ? "legacy v0.2.x CLIs (headless-tpu.py / headless-mfc-encode.py / headless-camera.py)"
-            : "v0.3.0+ descriptive CLIs (tpu-ctl / mfc-encode / camera-ctl)";
-        const imgDesc =
-          capabilities.cliLayout === "legacy"
-            ? "legacy v0.2.x CLIs (headless-*.py)"
-            : "v0.3.0+ descriptive CLIs (tpu-ctl / mfc-encode / camera-ctl)";
-        throw new Error(
-          `Incompatible Frigate pin '${pinnedRef}': archive expects ${pinDesc}, but the selected rootfs image contains ${imgDesc}. Pin a release tag or commit matching this rootfs image.`
-        );
+
+      if (!isTensor) {
+        if (req.requireFrigateCaps.internalCamera) {
+          throw new Error(
+            `Internal phone cameras for Frigate are only supported on Pixel Tensor devices (not ${req.requireFrigateCaps.deviceSoc}).`
+          );
+        }
+        if (!capabilities.supportsFrigateContainerOnly) {
+          throw new Error(
+            "Selected rootfs image does not include Docker and Docker Compose required for the Frigate NVR example preset."
+          );
+        }
+        if (isFlame && pinnedRef && supportsFlameFrigateForRef(pinnedRef) === false) {
+          throw new Error(
+            `Incompatible Frigate pin '${pinnedRef}': archive predates Pixel 4 (flame) external-RTSP + Qualcomm Venus 5.4 (--hwaccel auto) Frigate support. Pin v0.6.0+ or a commit SHA containing the flame Frigate backend.`
+          );
+        }
+      } else {
+        if (capabilities.cliLayout === "mixed") {
+          throw new Error(
+            "Selected rootfs image mixes legacy headless-*.py tools and renamed CLI tools; refusing Frigate bootstrap."
+          );
+        }
+        const ok = req.requireFrigateCaps.internalCamera
+          ? capabilities.supportsFrigateInternalCamera
+          : capabilities.supportsFrigateExternalOnly;
+        if (!ok) {
+          throw new Error(
+            "Selected rootfs image does not include tpu-ctl, mfc-encode, camera-ctl (or a matching legacy v0.2.x set), and Docker Compose required for the Frigate NVR example preset."
+          );
+        }
+        if (isLga && req.requireFrigateCaps.internalCamera && !capabilities.supportsRangoFrigateInternalCamera) {
+          throw new Error(
+            "Selected rootfs image does not include /usr/local/lib/headless-vpu/headless-vpu-worker required for Tensor G5 (rango) internal-camera Frigate support."
+          );
+        }
+        if (isLga && pinnedRef && supportsRangoFrigateForRef(pinnedRef) === false) {
+          throw new Error(
+            `Incompatible Frigate pin '${pinnedRef}': archive predates Tensor G5 (rango) Buenos Edge TPU / WAVE6 VPU support. Pin v0.4.0+ or a commit SHA containing the rango Frigate backend.`
+          );
+        }
+        const expectedLayout = pinnedRef ? expectedFrigateCliLayoutForRef(pinnedRef) : null;
+        if (expectedLayout && capabilities.cliLayout !== expectedLayout) {
+          const pinDesc =
+            expectedLayout === "legacy"
+              ? "legacy v0.2.x CLIs (headless-tpu.py / headless-mfc-encode.py / headless-camera.py)"
+              : "v0.3.0+ descriptive CLIs (tpu-ctl / mfc-encode / camera-ctl)";
+          const imgDesc =
+            capabilities.cliLayout === "legacy"
+              ? "legacy v0.2.x CLIs (headless-*.py)"
+              : "v0.3.0+ descriptive CLIs (tpu-ctl / mfc-encode / camera-ctl)";
+          throw new Error(
+            `Incompatible Frigate pin '${pinnedRef}': archive expects ${pinDesc}, but the selected rootfs image contains ${imgDesc}. Pin a release tag or commit matching this rootfs image.`
+          );
+        }
       }
     }
 

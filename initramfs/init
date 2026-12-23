@@ -6,8 +6,9 @@
 #   2. Load first-stage kernel modules (clocks, PMIC, IOMMU, UFS, USB-C).
 #   3. Resolve rootfs partition by GPT PARTNAME (from /sys/class/block/*/uevent)
 #      because BusyBox + devtmpfs does not create Android /dev/block/by-name/*.
-#   4. Mount rootfs (ext4) and switch_root to Debian /sbin/init, OR drop to
-#      a USB configfs cdc_acm recovery shell if headless.shell=1 or mount fails.
+#   4. Probe rootfs read-only, run non-interactive ext4 check/repair (`e2fsck -p`)
+#      before mounting read-write, and switch_root to Debian /sbin/init, OR drop
+#      to a USB configfs cdc_acm recovery shell if headless.shell=1 or mount/fsck fails.
 
 set -u
 
@@ -15,7 +16,7 @@ export PATH="/sbin:/bin:/usr/sbin:/usr/bin"
 
 log() {
     echo "[headless-init] $*" >> /run/headless-init.log 2>/dev/null || true
-    echo "[headless-init] $*" > /dev/kmsg 2>/dev/null || echo "[headless-init] $*"
+    echo "[headless-init] $*" > /dev/kmsg 2>/dev/null || echo "[headless-init] $*" >&2
 }
 
 mount_early_fs() {
@@ -40,15 +41,135 @@ mount_early_fs() {
     fi
 }
 
+is_valid_ext4_label() {
+    lbl="$1"
+    [ -n "$lbl" ] || return 1
+    case "$lbl" in
+        *[!A-Za-z0-9._:+-]*) return 1 ;;
+    esac
+    lbl_len="$(printf '%s' "$lbl" | wc -c | tr -d ' \n\r\t')"
+    [ -n "$lbl_len" ] && [ "$lbl_len" -ge 1 ] && [ "$lbl_len" -le 16 ]
+}
+
 parse_cmdline() {
     ROOT_PARTNAME="userdata"
+    ROOT_LABEL="headless-root"
+    if [ -r /etc/headless-root-label ]; then
+        cfg_label=""
+        IFS= read -r cfg_label < /etc/headless-root-label || true
+        if [ -n "$cfg_label" ]; then
+            ROOT_LABEL="$cfg_label"
+        fi
+    fi
     SHELL_MODE="0"
+    FSCK_MODE="preen"
+    FSCK_FORCE="0"
     for arg in $(cat /proc/cmdline); do
         case "$arg" in
-            headless.root_part=*) ROOT_PARTNAME="${arg#headless.root_part=}" ;;
-            headless.shell=1)     SHELL_MODE="1" ;;
+            headless.root_part=*)  ROOT_PARTNAME="${arg#headless.root_part=}" ;;
+            headless.root_label=*) ROOT_LABEL="${arg#headless.root_label=}" ;;
+            headless.shell=1)      SHELL_MODE="1" ;;
+            headless.fsck=skip|fsck.mode=skip|fsck.repair=no)
+                FSCK_MODE="skip" ;;
+            headless.fsck=preen|fsck.repair=preen)
+                FSCK_MODE="preen" ;;
+            headless.fsck=yes|fsck.repair=yes)
+                FSCK_MODE="yes" ;;
+            headless.fsck=force|fsck.mode=force)
+                FSCK_FORCE="1" ;;
         esac
     done
+}
+
+# Read-only superblock check: confirm ext4 magic (0xEF53 at byte 1080) and
+# the COMPLETE 16-byte volume label (s_volume_name at byte 1144, NUL-padded)
+# match expected_label byte-for-byte without writing a single byte to storage.
+is_headless_ext4_superblock() {
+    dev="$1"
+    expected_label="$2"
+    if ! is_valid_ext4_label "$expected_label"; then
+        log "ERROR: invalid expected ext4 root label '$expected_label' (must be 1..16 bytes matching [A-Za-z0-9._:+-])"
+        return 1
+    fi
+    rm -f /run/.root-sb
+    dd if="$dev" of=/run/.root-sb bs=4096 count=1 2>/dev/null || { rm -f /run/.root-sb; return 1; }
+    sb_magic="$(dd if=/run/.root-sb bs=1 skip=1080 count=2 2>/dev/null | od -An -tx1 | tr -d ' \n\r\t')"
+    sb_label_hex="$(dd if=/run/.root-sb bs=1 skip=1144 count=16 2>/dev/null | od -An -tx1 | tr -d ' \n\r\t')"
+    rm -f /run/.root-sb
+    exp_label_hex="$(printf '%s\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000' "$expected_label" | dd bs=1 count=16 2>/dev/null | od -An -tx1 | tr -d ' \n\r\t')"
+    [ "$sb_magic" = "53ef" ] \
+        && [ "${#sb_label_hex}" -eq 32 ] \
+        && [ "${#exp_label_hex}" -eq 32 ] \
+        && [ "$sb_label_hex" = "$exp_label_hex" ]
+}
+
+# Non-destructive read-only probe checking whether $1 is a mountable ext4 rootfs
+# containing an executable /sbin/init. Returns:
+#   0 = mounted ro,noload and /sbin/init is executable
+#   1 = mounted ro,noload but /sbin/init is missing or not executable
+#   2 = mount -t ext4 -o ro,noload failed
+probe_debian_init() {
+    dev="$1"
+    if ! mount -t ext4 -o ro,noload "$dev" /mnt/root 2>>/run/headless-init.log; then
+        return 2
+    fi
+    has_init=0
+    if [ -x /mnt/root/sbin/init ]; then
+        has_init=1
+    fi
+    if ! umount /mnt/root; then
+        log "ERROR: failed to unmount read-only probe mount /mnt/root; dropping to recovery shell"
+        start_usb_acm_shell
+    fi
+    [ "$has_init" = "1" ] && return 0
+    return 1
+}
+
+run_root_fsck() {
+    dev="$1"
+    if [ "$FSCK_MODE" = "skip" ]; then
+        log "skipping boot-time e2fsck (fsck mode=skip)"
+        return 0
+    fi
+    if [ ! -x /sbin/e2fsck ]; then
+        log "warn: /sbin/e2fsck not present in initramfs; skipping boot-time ext4 check"
+        return 0
+    fi
+
+    fsck_flag="-p"
+    if [ "$FSCK_MODE" = "yes" ]; then
+        fsck_flag="-y"
+    fi
+    if [ "$FSCK_FORCE" = "1" ]; then
+        fsck_flag="${fsck_flag}f"
+    fi
+
+    log "checking ext4 rootfs $dev (/sbin/e2fsck $fsck_flag)"
+    fsck_rc=0
+    /sbin/e2fsck "$fsck_flag" "$dev" </dev/null >>/run/headless-init.log 2>&1 || fsck_rc=$?
+    log "e2fsck $fsck_flag $dev exited with code $fsck_rc"
+
+    # e2fsck exit code bitmask:
+    #   0   = clean (no errors)
+    #   1   = filesystem errors corrected on unmounted device (sync & proceed)
+    #   2/3 = FSCK_REBOOT bit set (unexpected on unmounted initramfs check; sync & reboot)
+    #   >=4 = uncorrected errors (4) or operational/usage error -> fail closed
+    if [ "$fsck_rc" -eq 0 ] || [ "$fsck_rc" -eq 1 ]; then
+        if [ "$fsck_rc" -ne 0 ]; then
+            sync
+        fi
+        mkdir -p /run/initramfs
+        : > /run/initramfs/fsck-root
+        return 0
+    fi
+    if [ "$fsck_rc" -eq 2 ] || [ "$fsck_rc" -eq 3 ]; then
+        log "WARN: e2fsck requested reboot (exit=$fsck_rc) on $dev; syncing before reboot"
+        sync
+        return 2
+    fi
+
+    log "ERROR: e2fsck failed on $dev (exit=$fsck_rc); inspect /run/headless-init.log or run '/sbin/e2fsck -fn $dev' before repairing"
+    return 1
 }
 
 load_boot_modules() {
@@ -77,23 +198,39 @@ load_boot_modules() {
 
 find_part_by_name() {
     target="$1"
+    found_dev=""
+    found_uev=""
+    found_list=""
+    match_count=0
     for uev in /sys/class/block/*/uevent; do
         [ -r "$uev" ] || continue
         if grep -Fqx "PARTNAME=${target}" "$uev" 2>/dev/null; then
             devname="$(awk -F= '$1=="DEVNAME"{print $2}' "$uev")"
-            if [ -n "$devname" ]; then
-                if [ ! -b "/dev/$devname" ]; then
-                    maj="$(awk -F= '$1=="MAJOR"{print $2}' "$uev")"
-                    min="$(awk -F= '$1=="MINOR"{print $2}' "$uev")"
-                    [ -n "$maj" ] && [ -n "$min" ] && mknod -m 0600 "/dev/$devname" b "$maj" "$min" 2>/dev/null || true
-                fi
-                if [ -b "/dev/$devname" ]; then
-                    echo "/dev/$devname"
-                    return 0
-                fi
-            fi
+            [ -n "$devname" ] || continue
+            case " $found_list " in
+                *" $devname "*) continue ;;
+            esac
+            found_dev="$devname"
+            found_uev="$uev"
+            found_list="${found_list:+$found_list }$devname"
+            match_count=$((match_count + 1))
         fi
     done
+    if [ "$match_count" -gt 1 ]; then
+        log "ERROR: ambiguous PARTNAME=$target matched $match_count devices ($found_list); refusing to guess"
+        return 2
+    fi
+    if [ "$match_count" -eq 1 ]; then
+        if [ ! -b "/dev/$found_dev" ]; then
+            maj="$(awk -F= '$1=="MAJOR"{print $2}' "$found_uev")"
+            min="$(awk -F= '$1=="MINOR"{print $2}' "$found_uev")"
+            [ -n "$maj" ] && [ -n "$min" ] && mknod -m 0600 "/dev/$found_dev" b "$maj" "$min" 2>/dev/null || true
+        fi
+        if [ -b "/dev/$found_dev" ]; then
+            echo "/dev/$found_dev"
+            return 0
+        fi
+    fi
     return 1
 }
 
@@ -101,7 +238,15 @@ wait_for_partition() {
     target="$1"
     tries=0
     while [ "$tries" -lt 100 ]; do
-        dev="$(find_part_by_name "$target")" && { echo "$dev"; return 0; }
+        rc=0
+        dev="$(find_part_by_name "$target")" || rc=$?
+        if [ "$rc" -eq 0 ] && [ -n "$dev" ]; then
+            echo "$dev"
+            return 0
+        fi
+        if [ "$rc" -eq 2 ]; then
+            return 2
+        fi
         tries=$((tries + 1))
         sleep 0.1
     done
@@ -243,42 +388,83 @@ start_usb_acm_shell() {
 
 mount_early_fs
 parse_cmdline
-log "booting headless-phone initramfs (root_part=$ROOT_PARTNAME shell=$SHELL_MODE)"
+log "booting headless-phone initramfs (root_part=$ROOT_PARTNAME root_label=$ROOT_LABEL shell=$SHELL_MODE fsck=$FSCK_MODE force=$FSCK_FORCE)"
 load_boot_modules
 
 if [ "$SHELL_MODE" = "1" ]; then
     start_usb_acm_shell
 fi
 
-ROOT_DEV="$(wait_for_partition "$ROOT_PARTNAME" || true)"
-if [ -z "$ROOT_DEV" ]; then
+wait_rc=0
+ROOT_DEV="$(wait_for_partition "$ROOT_PARTNAME")" || wait_rc=$?
+if [ "$wait_rc" -eq 2 ]; then
+    log "ERROR: ambiguous partition PARTNAME=$ROOT_PARTNAME; leaving storage untouched and dropping to recovery shell"
+    start_usb_acm_shell
+fi
+if [ "$wait_rc" -ne 0 ] || [ -z "$ROOT_DEV" ]; then
     log "ERROR: partition PARTNAME=$ROOT_PARTNAME not found; dropping to recovery shell"
     start_usb_acm_shell
 fi
 
-log "probing $ROOT_DEV read-only (no journal replay) -> /mnt/root"
-if ! mount -t ext4 -o ro,noload "$ROOT_DEV" /mnt/root; then
-    log "ERROR: failed to probe $ROOT_DEV read-only as ext4; dropping to recovery shell"
+# Strict read-only storage identity check BEFORE ANY mount, e2fsck, or rw write path:
+# never touch stock Android F2FS, encrypted userdata, unlabeled ext4, or a wrong-label volume
+# even if it happens to contain an executable /sbin/init.
+if ! is_headless_ext4_superblock "$ROOT_DEV" "$ROOT_LABEL"; then
+    log "ERROR: $ROOT_DEV does not match expected headless-phone ext4 superblock (label=$ROOT_LABEL); leaving storage untouched and dropping to recovery shell"
     start_usb_acm_shell
 fi
 
-HAS_DEBIAN_INIT=0
-if [ -x /mnt/root/sbin/init ]; then
-    HAS_DEBIAN_INIT=1
-fi
-if ! umount /mnt/root; then
-    log "ERROR: failed to unmount read-only probe mount /mnt/root; dropping to recovery shell"
-    start_usb_acm_shell
-fi
+log "probing verified ext4 ($ROOT_LABEL) $ROOT_DEV read-only (no journal replay) -> /mnt/root"
+probe_rc=0
+probe_debian_init "$ROOT_DEV" || probe_rc=$?
 
-if [ "$HAS_DEBIAN_INIT" != "1" ]; then
-    log "ERROR: /mnt/root/sbin/init missing or not executable; leaving storage untouched and dropping to recovery shell"
-    start_usb_acm_shell
+if [ "$probe_rc" -eq 0 ]; then
+    fsck_status=0
+    run_root_fsck "$ROOT_DEV" || fsck_status=$?
+    if [ "$fsck_status" -eq 2 ]; then
+        log "rebooting system after e2fsck reboot-required status"
+        reboot -f 2>>/run/headless-init.log || true
+        start_usb_acm_shell
+    elif [ "$fsck_status" -ne 0 ]; then
+        log "ERROR: boot-time ext4 check failed on $ROOT_DEV; dropping to recovery shell"
+        start_usb_acm_shell
+    fi
+else
+    if [ "$FSCK_MODE" = "skip" ] || [ ! -x /sbin/e2fsck ]; then
+        log "ERROR: $ROOT_DEV (label=$ROOT_LABEL) failed initial probe (rc=$probe_rc) and e2fsck is unavailable or skipped; dropping to recovery shell"
+        start_usb_acm_shell
+    fi
+
+    log "warn: initial ro,noload probe failed (rc=$probe_rc) on ext4 label=$ROOT_LABEL; attempting boot-time e2fsck recovery"
+    fsck_status=0
+    run_root_fsck "$ROOT_DEV" || fsck_status=$?
+    if [ "$fsck_status" -eq 2 ]; then
+        log "rebooting system after e2fsck reboot-required status"
+        reboot -f 2>>/run/headless-init.log || true
+        start_usb_acm_shell
+    elif [ "$fsck_status" -ne 0 ]; then
+        log "ERROR: boot-time ext4 recovery failed on $ROOT_DEV; dropping to recovery shell"
+        start_usb_acm_shell
+    fi
+
+    log "re-probing repaired $ROOT_DEV read-only -> /mnt/root"
+    reprobe_rc=0
+    probe_debian_init "$ROOT_DEV" || reprobe_rc=$?
+    if [ "$reprobe_rc" -ne 0 ]; then
+        log "ERROR: repaired $ROOT_DEV still lacks executable /sbin/init (probe rc=$reprobe_rc); dropping to recovery shell"
+        start_usb_acm_shell
+    fi
 fi
 
 log "mounting verified Debian rootfs $ROOT_DEV -> /mnt/root"
-if ! mount -t ext4 "$ROOT_DEV" /mnt/root; then
+if ! mount -t ext4 "$ROOT_DEV" /mnt/root 2>>/run/headless-init.log; then
     log "ERROR: failed to mount $ROOT_DEV read-write; dropping to recovery shell"
+    start_usb_acm_shell
+fi
+
+if [ ! -x /mnt/root/sbin/init ]; then
+    log "ERROR: /mnt/root/sbin/init missing or not executable after mount; dropping to recovery shell"
+    umount /mnt/root 2>/dev/null || true
     start_usb_acm_shell
 fi
 

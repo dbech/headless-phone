@@ -40,9 +40,13 @@ from triage import (
     parse_fastboot_getvar,
     verify_dtb_and_overlays,
 )
+from verify_device_profiles import parse_env_file
 
 SEED_EXT4_DIR = "/var/lib/cloud/seed/nocloud"
 ALLOWED_BOOT_PARTITIONS = ("boot", "init_boot", "vendor_boot", "vendor_kernel_boot", "dtbo")
+DEVICE_REQUIRED_BOOT_PARTITIONS: dict[str, tuple[str, ...]] = {
+    "rango": ("boot", "init_boot", "vendor_boot", "vendor_kernel_boot", "dtbo"),
+}
 SPARSE_HEADER_MAGIC = 0xED26FF3A
 MAX_INITRAMFS_DECOMPRESSED = 64 * 1024 * 1024
 LZ4_LEGACY_MAGIC = 0x184C2102
@@ -102,6 +106,392 @@ def run_debugfs(is_win: bool, args: list[str]) -> subprocess.CompletedProcess[st
     return subprocess.run(cmd, capture_output=True, text=True, check=False)
 
 
+EXT4_SUPER_MAGIC = 0xEF53
+EXT4_EXTENTS_FL = 0x80000
+EXT4_EXT_MAGIC = 0xF30A
+S_IFMT = 0xF000
+S_IFDIR = 0x4000
+S_IFREG = 0x8000
+SPARSE_CHUNK_RAW = 0xCAC1
+SPARSE_CHUNK_FILL = 0xCAC2
+SPARSE_CHUNK_DONT_CARE = 0xCAC3
+SPARSE_CHUNK_CRC32 = 0xCAC4
+
+_COMPRESSED_MAGICS: tuple[tuple[bytes, str], ...] = (
+    (b"\x28\xb5\x2f\xfd", "Zstandard (.zst)"),
+    (b"\x1f\x8b", "gzip (.gz)"),
+    (b"\xfd7zXZ\x00", "XZ (.xz)"),
+    (b"BZh", "bzip2 (.bz2)"),
+    (b"PK\x03\x04", "ZIP (.zip)"),
+    (b"PK\x05\x06", "ZIP (.zip)"),
+    (b"\x04\x22\x4d\x18", "LZ4 (.lz4)"),
+)
+_COMPRESSED_SUFFIXES = frozenset({".zst", ".gz", ".xz", ".bz2", ".zip", ".lz4", ".tar", ".tgz"})
+
+
+def _read_ext4_small_file_from_reader(
+    read_at: Any,
+    logical_size: int,
+    abs_path: str,
+    *,
+    max_bytes: int = 256,
+) -> bytes | None:
+    """Read a small regular file from an ext4 image via a read_at(offset, length) callback."""
+    parts = [p for p in abs_path.split("/") if p]
+    if not parts or logical_size < 2048:
+        return None
+    sb = read_at(1024, 1024)
+    if not sb or len(sb) < 1024:
+        return None
+    if struct.unpack_from("<H", sb, 0x38)[0] != EXT4_SUPER_MAGIC:
+        return None
+    log_blk = struct.unpack_from("<I", sb, 0x18)[0]
+    if log_blk > 6:
+        return None
+    blk_size = 1024 << log_blk
+    inodes_per_group = struct.unpack_from("<I", sb, 0x28)[0]
+    if inodes_per_group == 0:
+        return None
+    rev_level = struct.unpack_from("<I", sb, 0x4C)[0]
+    inode_size = struct.unpack_from("<H", sb, 0x58)[0] if rev_level >= 1 else 128
+    if inode_size < 128 or inode_size > blk_size:
+        return None
+    feature_incompat = struct.unpack_from("<I", sb, 0x60)[0]
+    raw_desc_size = struct.unpack_from("<H", sb, 0xFE)[0] if (feature_incompat & 0x80) else 32
+    desc_size = raw_desc_size if raw_desc_size >= 32 else 32
+    gdt_off = 2048 if blk_size == 1024 else blk_size
+
+    def read_inode(ino: int) -> tuple[int, int, int, bytes] | None:
+        if ino < 1:
+            return None
+        group = (ino - 1) // inodes_per_group
+        idx = (ino - 1) % inodes_per_group
+        gd = read_at(gdt_off + group * desc_size, desc_size)
+        if not gd or len(gd) < 32:
+            return None
+        it_lo = struct.unpack_from("<I", gd, 0x08)[0]
+        it_hi = struct.unpack_from("<I", gd, 0x28)[0] if desc_size >= 64 else 0
+        it_blk = it_lo | (it_hi << 32)
+        raw = read_at(it_blk * blk_size + idx * inode_size, inode_size)
+        if not raw or len(raw) < 0x64:
+            return None
+        mode = struct.unpack_from("<H", raw, 0x00)[0]
+        size_lo = struct.unpack_from("<I", raw, 0x04)[0]
+        size_hi = struct.unpack_from("<I", raw, 0x6C)[0] if len(raw) >= 0x70 and (mode & S_IFMT) == S_IFREG else 0
+        flags = struct.unpack_from("<I", raw, 0x20)[0]
+        return mode, size_lo | (size_hi << 32), flags, raw[0x28:0x64]
+
+    def collect_extents(node: bytes, out: list[int], depth_guard: int) -> None:
+        if depth_guard > 6 or len(node) < 12 or len(out) >= 256:
+            return
+        if struct.unpack_from("<H", node, 0)[0] != EXT4_EXT_MAGIC:
+            return
+        entries = struct.unpack_from("<H", node, 2)[0]
+        depth = struct.unpack_from("<H", node, 6)[0]
+        for i in range(entries):
+            if len(out) >= 256:
+                break
+            off = 12 + i * 12
+            if off + 12 > len(node):
+                break
+            if depth == 0:
+                raw_len = struct.unpack_from("<H", node, off + 4)[0]
+                ext_len = raw_len - 32768 if raw_len > 32768 else raw_len
+                start_hi = struct.unpack_from("<H", node, off + 6)[0]
+                start_lo = struct.unpack_from("<I", node, off + 8)[0]
+                start_blk = start_lo | (start_hi << 32)
+                for b in range(ext_len):
+                    if len(out) >= 256:
+                        break
+                    out.append(start_blk + b)
+            else:
+                leaf_lo = struct.unpack_from("<I", node, off + 4)[0]
+                leaf_hi = struct.unpack_from("<H", node, off + 8)[0]
+                child = read_at((leaf_lo | (leaf_hi << 32)) * blk_size, blk_size)
+                if child and len(child) == blk_size:
+                    collect_extents(child, out, depth_guard + 1)
+
+    def collect_blocks(flags: int, iblock: bytes) -> list[int]:
+        out: list[int] = []
+        if flags & EXT4_EXTENTS_FL:
+            collect_extents(iblock, out, 0)
+        else:
+            for i in range(12):
+                blk = struct.unpack_from("<I", iblock, i * 4)[0]
+                if blk:
+                    out.append(blk)
+        return out
+
+    cur_ino = 2
+    for target_name in parts:
+        inode = read_inode(cur_ino)
+        if inode is None or (inode[0] & S_IFMT) != S_IFDIR:
+            return None
+        next_ino = 0
+        for blk in collect_blocks(inode[2], inode[3]):
+            data = read_at(blk * blk_size, blk_size)
+            if not data or len(data) < blk_size:
+                continue
+            pos = 0
+            while pos + 8 <= blk_size:
+                child_ino = struct.unpack_from("<I", data, pos)[0]
+                rec_len = struct.unpack_from("<H", data, pos + 4)[0]
+                name_len = data[pos + 6]
+                if rec_len < 8 or pos + rec_len > blk_size:
+                    break
+                if child_ino != 0 and name_len > 0 and pos + 8 + name_len <= blk_size:
+                    name = data[pos + 8 : pos + 8 + name_len].decode("utf-8", errors="replace")
+                    if name == target_name:
+                        next_ino = child_ino
+                        break
+                pos += rec_len
+            if next_ino != 0:
+                break
+        if next_ino == 0:
+            return None
+        cur_ino = next_ino
+
+    leaf = read_inode(cur_ino)
+    if leaf is None or (leaf[0] & S_IFMT) != S_IFREG:
+        return None
+    fsize = leaf[1]
+    if fsize > max_bytes:
+        return None
+    if fsize == 0:
+        return b""
+    chunks: list[bytes] = []
+    remaining = fsize
+    for blk in collect_blocks(leaf[2], leaf[3]):
+        if remaining <= 0:
+            break
+        take = min(blk_size, remaining)
+        block_bytes = read_at(blk * blk_size, take)
+        if not block_bytes or len(block_bytes) < take:
+            return None
+        chunks.append(block_bytes)
+        remaining -= take
+    if remaining != 0:
+        return None
+    return b"".join(chunks)
+
+
+def _validate_ext4_superblock_geometry(sb: bytes, logical_size: int, path: Path) -> None:
+    """Validate ext4 superblock magic and filesystem geometry against the image's logical size."""
+    if len(sb) < 1024 or struct.unpack_from("<H", sb, 0x38)[0] != EXT4_SUPER_MAGIC:
+        raise SystemExit(
+            f"ERROR: userdata image {path} is not a valid ext4 filesystem "
+            "(missing ext4 superblock magic 0xEF53)"
+        )
+    log_blk = struct.unpack_from("<I", sb, 0x18)[0]
+    if log_blk > 6:
+        raise SystemExit(f"ERROR: userdata image {path} has invalid ext4 log_block_size ({log_blk})")
+    blk_size = 1024 << log_blk
+    blocks_per_group = struct.unpack_from("<I", sb, 0x20)[0]
+    inodes_per_group = struct.unpack_from("<I", sb, 0x28)[0]
+    if blocks_per_group == 0 or inodes_per_group == 0:
+        raise SystemExit(f"ERROR: userdata image {path} has corrupt ext4 superblock group counts")
+    rev_level = struct.unpack_from("<I", sb, 0x4C)[0]
+    inode_size = struct.unpack_from("<H", sb, 0x58)[0] if rev_level >= 1 else 128
+    if inode_size < 128 or inode_size > blk_size or (inode_size & (inode_size - 1)) != 0:
+        raise SystemExit(f"ERROR: userdata image {path} has invalid ext4 inode size ({inode_size})")
+    feature_incompat = struct.unpack_from("<I", sb, 0x60)[0]
+    blocks_lo = struct.unpack_from("<I", sb, 0x04)[0]
+    blocks_hi = struct.unpack_from("<I", sb, 0x150)[0] if (feature_incompat & 0x80) else 0
+    total_blocks = blocks_lo | (blocks_hi << 32)
+    fs_bytes = total_blocks * blk_size
+    gdt_end = (2048 if blk_size == 1024 else blk_size) + 32
+    if total_blocks == 0 or fs_bytes > logical_size or logical_size < gdt_end:
+        raise SystemExit(
+            f"ERROR: userdata image {path} ext4 filesystem geometry ({fs_bytes} bytes, "
+            f"{total_blocks} x {blk_size} B blocks) is truncated or inconsistent with image size ({logical_size} bytes)"
+        )
+
+
+def validate_userdata_image(
+    path: Path,
+    *,
+    require_raw_ext4: bool = False,
+) -> dict[str, Any]:
+    """Validate that a userdata image is a well-formed raw ext4 or Android sparse ext4 image."""
+    if not path.is_file():
+        raise SystemExit(f"ERROR: missing userdata image: {path}")
+    raw_size = path.stat().st_size
+    if raw_size <= 0:
+        raise SystemExit(f"ERROR: userdata image {path} is empty (0 bytes)")
+
+    suffixes = {s.lower() for s in path.suffixes}
+    with path.open("rb") as fp:
+        head = fp.read(512)
+        for magic_bytes, label in _COMPRESSED_MAGICS:
+            if head.startswith(magic_bytes):
+                hint = (
+                    f"decompress it first (e.g. `zstd -d {path.name}`)"
+                    if label.startswith("Zstandard")
+                    else "decompress/extract it first"
+                )
+                raise SystemExit(
+                    f"ERROR: userdata image {path} is a compressed {label} file, not a flashable ext4/sparse image; {hint}"
+                )
+        if len(head) >= 262 and head[257:262] == b"ustar":
+            raise SystemExit(
+                f"ERROR: userdata image {path} is a tar archive, not a flashable ext4/sparse image"
+            )
+        if suffixes & _COMPRESSED_SUFFIXES:
+            raise SystemExit(
+                f"ERROR: userdata image {path} has a compressed/archive extension ({''.join(path.suffixes)}); "
+                "decompress it to a raw .ext4 or Android sparse .simg before flashing"
+            )
+
+        if len(head) >= 28 and struct.unpack_from("<I", head, 0)[0] == SPARSE_HEADER_MAGIC:
+            if require_raw_ext4:
+                raise SystemExit(
+                    f"ERROR: {path} is an Android sparse image; pass the raw .ext4 rootfs image when injecting pre-boot config"
+                )
+            magic, maj, _min, file_hdr_sz, chunk_hdr_sz, blk_sz, total_blks, total_chunks, _crc = (
+                struct.unpack_from("<IHHHHIIII", head, 0)
+            )
+            if (
+                magic != SPARSE_HEADER_MAGIC
+                or maj != 1
+                or file_hdr_sz < 28
+                or chunk_hdr_sz < 12
+                or blk_sz == 0
+                or (blk_sz % 4) != 0
+                or total_blks == 0
+                or total_chunks == 0
+                or file_hdr_sz > raw_size
+            ):
+                raise SystemExit(f"ERROR: malformed Android sparse header in userdata image {path}")
+
+            logical_size = blk_sz * total_blks
+            cursor = file_hdr_sz
+            out_blks = 0
+            # Map of (logical_start, logical_end, ctype, data_off, fill_word)
+            chunk_map: list[tuple[int, int, int, int, bytes]] = []
+            for idx in range(total_chunks):
+                if cursor + chunk_hdr_sz > raw_size:
+                    raise SystemExit(
+                        f"ERROR: truncated Android sparse userdata image {path} at chunk {idx}/{total_chunks}"
+                    )
+                fp.seek(cursor)
+                chdr = fp.read(12)
+                if len(chdr) < 12:
+                    raise SystemExit(f"ERROR: truncated Android sparse chunk header in {path}")
+                ctype, _res, chunk_sz, total_sz = struct.unpack("<HHII", chdr)
+                if total_sz < chunk_hdr_sz or cursor + total_sz > raw_size:
+                    raise SystemExit(
+                        f"ERROR: truncated or invalid Android sparse chunk {idx} size ({total_sz}) in {path}"
+                    )
+                data_off = cursor + chunk_hdr_sz
+                data_len = total_sz - chunk_hdr_sz
+                log_start = out_blks * blk_sz
+                log_len = chunk_sz * blk_sz
+                if ctype == SPARSE_CHUNK_RAW:
+                    if data_len != log_len:
+                        raise SystemExit(
+                            f"ERROR: malformed RAW chunk {idx} in sparse userdata image {path} "
+                            f"(payload={data_len}, expected={log_len})"
+                        )
+                    chunk_map.append((log_start, log_start + log_len, ctype, data_off, b""))
+                    out_blks += chunk_sz
+                elif ctype == SPARSE_CHUNK_FILL:
+                    if data_len != 4:
+                        raise SystemExit(f"ERROR: malformed FILL chunk {idx} in sparse userdata image {path}")
+                    fp.seek(data_off)
+                    fill_word = fp.read(4)
+                    chunk_map.append((log_start, log_start + log_len, ctype, data_off, fill_word))
+                    out_blks += chunk_sz
+                elif ctype == SPARSE_CHUNK_DONT_CARE:
+                    if data_len != 0:
+                        raise SystemExit(f"ERROR: malformed DONT_CARE chunk {idx} in sparse userdata image {path}")
+                    chunk_map.append((log_start, log_start + log_len, ctype, 0, b""))
+                    out_blks += chunk_sz
+                elif ctype == SPARSE_CHUNK_CRC32:
+                    if chunk_sz != 0 or data_len != 4:
+                        raise SystemExit(f"ERROR: malformed CRC32 chunk {idx} in sparse userdata image {path}")
+                else:
+                    raise SystemExit(
+                        f"ERROR: unknown Android sparse chunk type 0x{ctype:04x} in userdata image {path}"
+                    )
+                cursor += total_sz
+
+            if out_blks != total_blks or cursor != raw_size:
+                raise SystemExit(
+                    f"ERROR: malformed Android sparse userdata image {path} "
+                    f"(blocks={out_blks}/{total_blks}, bytes={cursor}/{raw_size})"
+                )
+
+            def read_sparse_at(off: int, length: int) -> bytes | None:
+                if off < 0 or off + length > logical_size:
+                    return None
+                out = bytearray(length)
+                pos = 0
+                cur = off
+                for c_start, c_end, ctype, data_off, fill_word in chunk_map:
+                    if c_end <= cur:
+                        continue
+                    if c_start >= off + length:
+                        break
+                    seg_start = max(cur, c_start)
+                    seg_end = min(off + length, c_end)
+                    seg_len = seg_end - seg_start
+                    if seg_len <= 0:
+                        continue
+                    if ctype == SPARSE_CHUNK_RAW:
+                        fp.seek(data_off + (seg_start - c_start))
+                        data = fp.read(seg_len)
+                        if len(data) != seg_len:
+                            return None
+                        out[pos : pos + seg_len] = data
+                    elif ctype == SPARSE_CHUNK_FILL:
+                        rel = seg_start - c_start
+                        for i in range(seg_len):
+                            out[pos + i] = fill_word[(rel + i) & 3]
+                    # DONT_CARE remains zero-filled.
+                    pos += seg_len
+                    cur = seg_end
+                return bytes(out)
+
+            sb_bytes = read_sparse_at(1024, 1024)
+            if not sb_bytes:
+                raise SystemExit(
+                    f"ERROR: sparse userdata image {path} is too small to contain an ext4 superblock"
+                )
+            _validate_ext4_superblock_geometry(sb_bytes, logical_size, path)
+            dev_raw = _read_ext4_small_file_from_reader(read_sparse_at, logical_size, "/etc/headless-phone/device")
+            device_marker = dev_raw.decode("utf-8", errors="replace").strip().lower() if dev_raw is not None else None
+            return {
+                "format": "sparse",
+                "payload_size": logical_size,
+                "device_marker": device_marker or None,
+            }
+
+        if path.suffix.lower() == ".simg":
+            raise SystemExit(f"ERROR: {path} has a .simg extension but does not start with Android sparse magic")
+        if raw_size < 2048:
+            raise SystemExit(
+                f"ERROR: userdata image {path} ({raw_size} bytes) is too small to be a valid ext4 filesystem"
+            )
+        fp.seek(1024)
+        sb_bytes = fp.read(1024)
+        _validate_ext4_superblock_geometry(sb_bytes, raw_size, path)
+
+        def read_raw_at(off: int, length: int) -> bytes | None:
+            if off < 0 or off + length > raw_size:
+                return None
+            fp.seek(off)
+            data = fp.read(length)
+            return data if len(data) == length else None
+
+        dev_raw = _read_ext4_small_file_from_reader(read_raw_at, raw_size, "/etc/headless-phone/device")
+        device_marker = dev_raw.decode("utf-8", errors="replace").strip().lower() if dev_raw is not None else None
+        return {
+            "format": "ext4",
+            "payload_size": raw_size,
+            "device_marker": device_marker or None,
+        }
+
+
 def image_payload_size(path: Path) -> int:
     """Return uncompressed payload bytes for Android sparse images, else file size on disk."""
     raw_size = path.stat().st_size
@@ -143,9 +533,16 @@ def _verify_avb_bounded_image(
     orig_sz = int(avb_info["original_image_size"])
     with image_path.open("rb") as fp:
         bounded = parse_boot_image_stream(fp, name=image_path.name, max_size=orig_sz)
-    if expected_partition == "vendor_boot" and require_dtb:
+    if expected_partition in ("vendor_boot", "vendor_kernel_boot") and require_dtb:
         if int(bounded.get("dtb_size") or 0) <= 0 or not bounded.get("dtb_valid"):
-            raise ValueError(f"{image_path.name}: vendor_boot has missing or invalid base FDT DTB within original_image_size")
+            raise ValueError(
+                f"{image_path.name}: {expected_partition} has missing or invalid base FDT DTB within original_image_size"
+            )
+    elif expected_partition == "boot" and bounded.get("header_version") == 2:
+        if int(bounded.get("dtb_size") or 0) <= 0 or not bounded.get("dtb_valid"):
+            raise ValueError(
+                f"{image_path.name}: boot Header v2 image has missing or invalid base FDT DTB within original_image_size"
+            )
     elif expected_partition == "dtbo":
         if int(bounded.get("entry_count") or 0) <= 0 or not bounded.get("all_entries_valid_fdt"):
             raise ValueError(f"{image_path.name}: dtbo has 0 entries or invalid FDT overlay payload within original_image_size")
@@ -227,10 +624,15 @@ def _validate_boot_plan_binaries(
             raise SystemExit(
                 f"ERROR: Header v{boot_hdr} boot set is incomplete (missing vendor_boot or vendor_kernel_boot)"
             )
-        if "vendor_boot" in parsed and "vendor_kernel_boot" not in parsed:
-            if int(parsed["vendor_boot"].get("dtb_size") or 0) <= 0 or not parsed["vendor_boot"].get("dtb_valid"):
+        dtb_part = (
+            "vendor_kernel_boot"
+            if "vendor_kernel_boot" in parsed
+            else ("vendor_boot" if "vendor_boot" in parsed else None)
+        )
+        if dtb_part is not None:
+            if int(parsed[dtb_part].get("dtb_size") or 0) <= 0 or not parsed[dtb_part].get("dtb_valid"):
                 raise SystemExit(
-                    f"ERROR: {by_part['vendor_boot']} is missing a valid base FDT DTB (dtb_size={parsed['vendor_boot'].get('dtb_size', 0)})"
+                    f"ERROR: {by_part[dtb_part]} is missing a valid base FDT DTB (dtb_size={parsed[dtb_part].get('dtb_size', 0)})"
                 )
         if boot_rd_size == 0 and "init_boot" not in parsed:
             raise SystemExit(
@@ -244,7 +646,61 @@ def _validate_boot_plan_binaries(
     return parsed
 
 
-def resolve_boot_plan(boot_dir: Path) -> tuple[list[tuple[str, Path]], dict[str, Any]]:
+def _required_partitions_for_device(device: str) -> tuple[str, ...]:
+    """Return device-specific mandatory boot partitions when defined."""
+    dev = device.strip()
+    if not dev:
+        return ()
+    if dev in DEVICE_REQUIRED_BOOT_PARTITIONS:
+        return DEVICE_REQUIRED_BOOT_PARTITIONS[dev]
+    env_path = Path(__file__).resolve().parent.parent / "devices" / dev / "device.env"
+    if env_path.is_file():
+        try:
+            vals = parse_env_file(env_path.read_text(encoding="utf-8"), source_label=str(env_path), strict=True)
+        except OSError:
+            return ()
+        except ValueError as exc:
+            raise SystemExit(f"ERROR: invalid device profile {env_path}: {exc}") from exc
+        if vals.get("HAS_VENDOR_KERNEL_BOOT") == "1":
+            req = ["boot"]
+            if vals.get("HAS_INIT_BOOT") == "1":
+                req.append("init_boot")
+            if vals.get("HAS_VENDOR_BOOT", "1") == "1":
+                req.append("vendor_boot")
+            req.append("vendor_kernel_boot")
+            if vals.get("HAS_DTBO", "1") == "1":
+                req.append("dtbo")
+            return tuple(req)
+    return ()
+
+
+def _enforce_device_required_boot_partitions(
+    plan: list[tuple[str, Path]],
+    device: str,
+    keep_stock_partitions: set[str] | None = None,
+) -> None:
+    """Fail closed when a boot set omits mandatory partitions for a known device layout."""
+    required = _required_partitions_for_device(device)
+    if not required:
+        return
+    planned = {p for p, _ in plan}
+    allowed_omissions = keep_stock_partitions or set()
+    missing = [p for p in required if p not in planned and p not in allowed_omissions]
+    if missing:
+        raise SystemExit(
+            f"ERROR: incomplete boot set for device {device!r}: missing required partition(s) "
+            f"{', '.join(missing)} (planned: {', '.join(sorted(planned))}; pass --keep-stock-partition "
+            "explicitly only if retaining stock partitions is intended)"
+        )
+
+
+def resolve_boot_plan(
+    boot_dir: Path,
+    *,
+    expected_device: str | None = None,
+    keep_stock_partitions: set[str] | None = None,
+    enforce_device_requirements: bool = True,
+) -> tuple[list[tuple[str, Path]], dict[str, Any]]:
     """Resolve and strictly validate the exact (partition, path) list and binary metadata."""
     manifest_path = boot_dir / "boot-manifest.json"
     if manifest_path.is_file():
@@ -304,6 +760,9 @@ def resolve_boot_plan(boot_dir: Path) -> tuple[list[tuple[str, Path]], dict[str,
         if device_raw is not None and not isinstance(device_raw, str):
             raise SystemExit(f"ERROR: invalid device in boot-manifest.json: {device_raw!r}")
         device_name = (device_raw or "").strip()
+        effective_device = (expected_device or device_name or "").strip()
+        if enforce_device_requirements:
+            _enforce_device_required_boot_partitions(plan, effective_device, keep_stock_partitions)
         fastboot_products: list[str] = []
         if "fastboot_products" in manifest:
             raw_products = manifest.get("fastboot_products")
@@ -358,6 +817,8 @@ def resolve_boot_plan(boot_dir: Path) -> tuple[list[tuple[str, Path]], dict[str,
             plan.append(("dtbo", boot_dir / "dtbo.img"))
 
     parsed = _validate_boot_plan_binaries(plan, expected_hdr_ver=hdr_ver)
+    if enforce_device_requirements and expected_device:
+        _enforce_device_required_boot_partitions(plan, expected_device, keep_stock_partitions)
     return plan, {
         "device": "",
         "fastboot_products": [],
@@ -1106,6 +1567,26 @@ def preflight_fastboot_device(
                 f"ERROR: target partition {target_part!r} does not exist on device {serial} ({actual_product or 'unknown'})"
             )
         need = image_payload_size(fpath)
+        if target_part == "userdata":
+            ud_info = validate_userdata_image(fpath)
+            need = int(ud_info["payload_size"])
+            ud_dev = ud_info.get("device_marker")
+            target_codename = (
+                connected_profile["codename"]
+                if connected_profile is not None
+                else (expected_device.strip().lower() if expected_device else None)
+            )
+            if target_codename:
+                if not ud_dev:
+                    raise SystemExit(
+                        f"ERROR: userdata rootfs image {fpath} is missing readable /etc/headless-phone/device "
+                        f"(expected {target_codename!r}); refusing to flash unverified rootfs image"
+                    )
+                if ud_dev != target_codename:
+                    raise SystemExit(
+                        f"ERROR: userdata rootfs image {fpath} targets device {ud_dev!r}, "
+                        f"but connected target device is {target_codename!r} (refusing mismatched rootfs)"
+                    )
         if need > limit:
             raise SystemExit(
                 f"ERROR: image {fpath} ({need} bytes) exceeds partition {target_part!r} size ({limit} bytes) on {serial}"
@@ -1126,7 +1607,7 @@ def preflight_fastboot_device(
                         image_path=fpath,
                         expected_partition=base_part,
                         expected_partition_size=limit,
-                        require_dtb=(base_part == "vendor_boot" and not has_vkb),
+                        require_dtb=(base_part == "vendor_kernel_boot") if has_vkb else (base_part == "vendor_boot"),
                     )
                     avb_orig_sizes[base_part] = int(avb_info["original_image_size"])
                 except (ValueError, struct.error, OSError) as exc:
@@ -1145,12 +1626,25 @@ def preflight_fastboot_device(
         else "vendor_kernel_boot" in target_by_base
     )
     req_dtb_syms = list(connected_profile["required_dtb_symbols"]) if connected_profile is not None else []
-    if "vendor_boot" in target_by_base and not has_vkb_all and (req_dtb_syms or "dtbo" in target_by_base):
+    dtb_holder: str | None = None
+    if has_vkb_all and "vendor_kernel_boot" in target_by_base:
+        dtb_holder = "vendor_kernel_boot"
+    elif not has_vkb_all and "vendor_boot" in target_by_base:
+        dtb_holder = "vendor_boot"
+    elif (
+        not has_vkb_all
+        and "vendor_boot" not in target_by_base
+        and "boot" in target_by_base
+        and connected_profile is not None
+        and connected_profile.get("boot_header_version") == 2
+    ):
+        dtb_holder = "boot"
+    if dtb_holder is not None and (req_dtb_syms or "dtbo" in target_by_base):
         try:
             verify_dtb_and_overlays(
-                target_by_base["vendor_boot"],
+                target_by_base[dtb_holder],
                 target_by_base.get("dtbo"),
-                vendor_boot_max_size=avb_orig_sizes.get("vendor_boot"),
+                vendor_boot_max_size=avb_orig_sizes.get(dtb_holder),
                 dtbo_max_size=avb_orig_sizes.get("dtbo"),
                 required_dtb_symbols=req_dtb_syms,
             )
@@ -1223,6 +1717,20 @@ def inject_seed_into_ext4(raw_ext4: Path, seed_dir: Path, files: dict[str, str])
         if f"Mode:  {mode_oct}" not in st.stdout and f"Mode: {mode_oct}" not in st.stdout and want_tail not in st.stdout:
             raise SystemExit(f"ERROR: mode verification failed for {dst_path}:\n{st.stdout}")
 
+    # Remove obsolete optional seed files (such as stale Wi-Fi credentials in network-config)
+    # when re-seeding an already provisioned rootfs image without network overrides.
+    for obsolete in ("network-config",):
+        if obsolete not in files:
+            obs_path = f"{SEED_EXT4_DIR}/{obsolete}"
+            run_debugfs(is_win, ["-w", "-R", f'rm "{obs_path}"', img_arg])
+            chk = run_debugfs(is_win, ["-R", f'stat "{obs_path}"', img_arg])
+            combined = f"{chk.stdout}\n{chk.stderr}".lower()
+            if chk.returncode != 0 or "inode:" in combined or "file not found" not in combined:
+                raise SystemExit(
+                    f"ERROR: failed to confirm removal of stale seed file {obs_path} from {work_ext4} "
+                    f"(rc={chk.returncode}): {chk.stderr.strip() or chk.stdout.strip()}"
+                )
+
     print(f"Verified NoCloud seed injection ({', '.join(files)}) -> {SEED_EXT4_DIR}")
 
     sparse_out = seed_dir / "userdata-provisioned.simg"
@@ -1240,57 +1748,21 @@ def inject_seed_into_ext4(raw_ext4: Path, seed_dir: Path, files: dict[str, str])
 
 def _parse_profile_env(env_path: Path) -> dict[str, Any]:
     codename = env_path.parent.name
-    products: list[str] = []
-    avb_hash_footer = False
-    boot_header_version = 4
-    has_init_boot = False
-    has_vendor_boot: bool | None = None
-    has_vendor_kernel_boot = False
-    has_dtbo: bool | None = None
-    required_dtb_symbols: list[str] = []
+    try:
+        vals = parse_env_file(env_path.read_text(encoding="utf-8"), source_label=str(env_path), strict=True)
+    except ValueError as exc:
+        raise SystemExit(f"ERROR: invalid device profile {env_path}: {exc}") from exc
 
-    def _extract(line: str, key: str) -> str | None:
-        m = re.match(rf'^{key}\s*=\s*(?:"([^"]*)"|\'([^\']*)\'|([^\s#]+))', line)
-        if not m:
-            return None
-        return next(g for g in m.groups() if g is not None).strip()
-
-    for raw_line in env_path.read_text(encoding="utf-8", errors="replace").splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("#"):
-            continue
-        val = _extract(line, "FASTBOOT_PRODUCTS")
-        if val is not None:
-            products = [tok for tok in re.split(r"[\s,]+", val) if tok]
-            continue
-        val = _extract(line, "AVB_HASH_FOOTER")
-        if val is not None:
-            avb_hash_footer = val == "1"
-            continue
-        val = _extract(line, "BOOT_HEADER_VERSION")
-        if val is not None and val.isdigit():
-            boot_header_version = int(val)
-            continue
-        val = _extract(line, "HAS_INIT_BOOT")
-        if val is not None:
-            has_init_boot = val == "1"
-            continue
-        val = _extract(line, "HAS_VENDOR_BOOT")
-        if val is not None:
-            has_vendor_boot = val == "1"
-            continue
-        val = _extract(line, "HAS_VENDOR_KERNEL_BOOT")
-        if val is not None:
-            has_vendor_kernel_boot = val == "1"
-            continue
-        val = _extract(line, "HAS_DTBO")
-        if val is not None:
-            has_dtbo = val == "1"
-            continue
-        val = _extract(line, "REQUIRED_DTB_SYMBOLS")
-        if val is not None:
-            required_dtb_symbols = [tok for tok in re.split(r"[\s,]+", val) if tok]
-            continue
+    products = [tok for tok in re.split(r"[\s,]+", vals.get("FASTBOOT_PRODUCTS", "")) if tok]
+    avb_hash_footer = vals.get("AVB_HASH_FOOTER", "0") == "1"
+    boot_hdr_raw = vals.get("BOOT_HEADER_VERSION", "4")
+    boot_header_version = int(boot_hdr_raw) if boot_hdr_raw.isdigit() else 4
+    has_init_boot = vals.get("HAS_INIT_BOOT", "0") == "1"
+    has_vendor_boot: bool | None = (vals["HAS_VENDOR_BOOT"] == "1") if "HAS_VENDOR_BOOT" in vals else None
+    has_vendor_kernel_boot = vals.get("HAS_VENDOR_KERNEL_BOOT", "0") == "1"
+    has_dtbo: bool | None = (vals["HAS_DTBO"] == "1") if "HAS_DTBO" in vals else None
+    req_dtb_raw = vals.get("REQUIRED_DTB_SYMBOLS", "").strip(" \t\n")
+    required_dtb_symbols = re.split(r"[ \t\n]+", req_dtb_raw) if req_dtb_raw else []
 
     if not products:
         products = [codename]
@@ -1425,8 +1897,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--password", default=None, help="Optional admin password override")
     parser.add_argument("--ssh-key", action="append", default=[], help="Optional SSH public key or .pub file (repeatable)")
     parser.add_argument("--disable-password-auth", action="store_true", help="Opt-in: disable SSH password auth (requires --ssh-key)")
-    parser.add_argument("--wifi-ssid", default=None, help="Optional Wi-Fi SSID (Phase 3+)")
+    parser.add_argument("--wifi-mode", choices=["client", "ap"], default=None, help="Optional Wi-Fi mode: client (default) or ap (hotspot)")
+    parser.add_argument("--wifi-ssid", default=None, help="Optional Wi-Fi SSID")
+    parser.add_argument("--wifi-security", choices=["wpa2", "wpa3", "open"], default=None, help="Optional Wi-Fi security (wpa2, wpa3, open)")
     parser.add_argument("--wifi-psk", default=None, help="Optional Wi-Fi passphrase")
+    parser.add_argument("--wifi-country", default=None, help="Optional 2-letter Wi-Fi regulatory country code")
+    parser.add_argument("--wifi-ap-band", choices=["2.4ghz", "5ghz"], default=None, help="Optional AP band when --wifi-mode ap (2.4ghz or 5ghz)")
+    parser.add_argument("--wifi-ap-ip", default=None, help="Optional AP IPv4 CIDR when --wifi-mode ap (default: 10.42.0.1/24)")
     parser.add_argument("--static-ip", default=None, help="Optional wired CIDR (e.g. 192.168.88.50/24)")
     parser.add_argument("--gateway", default=None, help="Optional default gateway for --static-ip")
     parser.add_argument("--dns", action="append", default=[], help="Optional DNS server IP (repeatable)")
@@ -1436,7 +1913,12 @@ def main(argv: list[str] | None = None) -> int:
 
     # 1. Validate ALL local files and binary headers before touching fastboot.
     boot_dir = args.boot_dir
-    plan, boot_meta = resolve_boot_plan(boot_dir)
+    plan, boot_meta = resolve_boot_plan(
+        boot_dir,
+        expected_device=args.device,
+        keep_stock_partitions=set(args.keep_stock_partition),
+        enforce_device_requirements=not args.ram_boot,
+    )
 
     bundle_device = str(boot_meta.get("device") or "").strip()
     bundle_products: list[str] = list(boot_meta.get("fastboot_products") or [])
@@ -1501,7 +1983,7 @@ def main(argv: list[str] | None = None) -> int:
                 avb_info = _verify_avb_bounded_image(
                     image_path=fpath,
                     expected_partition=part,
-                    require_dtb=(part == "vendor_boot" and not has_vkb),
+                    require_dtb=(part == "vendor_kernel_boot") if has_vkb else (part == "vendor_boot"),
                 )
                 main_avb_orig_sizes[part] = int(avb_info["original_image_size"])
             except (ValueError, struct.error, OSError) as exc:
@@ -1513,12 +1995,21 @@ def main(argv: list[str] | None = None) -> int:
         plan_by_part = dict(plan)
         has_vkb_plan = "vendor_kernel_boot" in plan_by_part
         req_dtb_syms_plan = list(active_profile["required_dtb_symbols"]) if active_profile is not None else []
-        if "vendor_boot" in plan_by_part and not has_vkb_plan and (req_dtb_syms_plan or "dtbo" in plan_by_part):
+        dtb_holder = (
+            "vendor_kernel_boot"
+            if has_vkb_plan
+            else (
+                "vendor_boot"
+                if "vendor_boot" in plan_by_part
+                else ("boot" if int(boot_meta.get("header_version") or 0) == 2 else None)
+            )
+        )
+        if dtb_holder is not None and (req_dtb_syms_plan or "dtbo" in plan_by_part):
             try:
                 verify_dtb_and_overlays(
-                    plan_by_part["vendor_boot"],
+                    plan_by_part[dtb_holder],
                     plan_by_part.get("dtbo"),
-                    vendor_boot_max_size=main_avb_orig_sizes.get("vendor_boot"),
+                    vendor_boot_max_size=main_avb_orig_sizes.get(dtb_holder),
                     dtbo_max_size=main_avb_orig_sizes.get("dtbo"),
                     required_dtb_symbols=req_dtb_syms_plan,
                 )
@@ -1567,8 +2058,13 @@ def main(argv: list[str] | None = None) -> int:
             args.password is not None,
             args.ssh_key,
             args.disable_password_auth,
+            args.wifi_mode,
             args.wifi_ssid,
+            args.wifi_security,
             args.wifi_psk is not None,
+            args.wifi_country,
+            args.wifi_ap_band,
+            args.wifi_ap_ip,
             args.static_ip,
             args.gateway,
             args.dns,
@@ -1576,6 +2072,25 @@ def main(argv: list[str] | None = None) -> int:
     )
     if has_seed_opts and args.userdata is None:
         raise SystemExit("ERROR: pre-boot provisioning flags require --userdata <rootfs.ext4>")
+    if args.userdata is not None:
+        ud_meta = validate_userdata_image(args.userdata, require_raw_ext4=has_seed_opts)
+        ud_dev = ud_meta.get("device_marker")
+        expected_codename = (
+            active_profile["codename"]
+            if active_profile is not None
+            else (expected_device.strip().lower() if expected_device else None)
+        )
+        if expected_codename:
+            if not ud_dev:
+                raise SystemExit(
+                    f"ERROR: userdata rootfs image {args.userdata} is missing readable /etc/headless-phone/device "
+                    f"(expected {expected_codename!r}); refusing to flash unverified rootfs image"
+                )
+            if ud_dev != expected_codename:
+                raise SystemExit(
+                    f"ERROR: userdata rootfs image {args.userdata} targets device {ud_dev!r}, "
+                    f"but flashing plan targets {expected_codename!r} (refusing mismatched rootfs)"
+                )
 
     fastboot = find_fastboot() if not args.dry_run else (shutil.which("fastboot") or "fastboot")
     pinned_serial = args.serial
@@ -1619,10 +2134,20 @@ def main(argv: list[str] | None = None) -> int:
                 cfg["password"] = args.password
             if args.disable_password_auth:
                 cfg["disable_password_auth"] = True
+            if args.wifi_mode:
+                cfg["wifi_mode"] = args.wifi_mode
             if args.wifi_ssid:
                 cfg["wifi_ssid"] = args.wifi_ssid
+            if args.wifi_security:
+                cfg["wifi_security"] = args.wifi_security
             if args.wifi_psk is not None:
                 cfg["wifi_psk"] = args.wifi_psk
+            if args.wifi_country:
+                cfg["wifi_country"] = args.wifi_country
+            if args.wifi_ap_band:
+                cfg["wifi_ap_band"] = args.wifi_ap_band
+            if args.wifi_ap_ip:
+                cfg["wifi_ap_ip"] = args.wifi_ap_ip
             if args.static_ip:
                 cfg["static_ip"] = args.static_ip
             if args.gateway:

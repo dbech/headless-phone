@@ -18,7 +18,7 @@ import { Aside, Steps, Tabs, TabItem } from '@astrojs/starlight/components';
 
 Every GitHub Release publishes:
 
-- `headless-phone-boot-<device>.tar.zst` — matched `boot.img`, `vendor_boot.img`, `dtbo.img`, `boot-manifest.json`, `modules-*.tar.zst`, `kernel.config`, and `SOURCES-AND-LICENSES.txt`
+- `headless-phone-boot-<device>.tar.zst` — matched Android boot images (`boot.img` + `dtbo.img` Header v2 with AVB hash footers on Pixel 4 `flame`; `boot.img`, `vendor_boot.img`, `dtbo.img` Header v4 on GS101 `raven`/`oriole` and `pdx223`; plus `init_boot.img` and `vendor_kernel_boot.img` on 5-partition Tensor G5 `rango`), `boot-manifest.json`, `modules-*.tar.zst`, `kernel.config`, and `SOURCES-AND-LICENSES.txt`
 - `userdata-<device>.simg.zst` — Zstandard-compressed Android sparse ext4 Debian 13 + Docker rootfs
 - `headless-phone-system-<device>.tar.zst` *(releases built with [PR #3](https://github.com/dbech/headless-phone/pull/3) / post-`v0.2.0`)* — on-device OTA system overlay bundle (used later by [`os-upgrade`](/operations/ota-updates/))
 - Combined `SHA256SUMS.txt` (GitHub Actions CI artifacts instead place a separate `SHA256SUMS.txt` inside each artifact folder)
@@ -38,7 +38,7 @@ zstd -d userdata-raven.simg.zst
 simg2img userdata-raven.simg rootfs-raven.ext4
 ```
 
-*(If you built locally with `kernel/build.sh`, `initramfs/build.sh`, and `rootfs/build.sh`, substitute `out/<device>/boot` and `out/<device>/rootfs/rootfs-<device>.ext4` — for example `out/raven/...` or `out/pdx223/...`.)*
+*(If you built locally with `kernel/build.sh`, `initramfs/build.sh`, and `rootfs/build.sh`, substitute `out/<device>/boot` and `out/<device>/rootfs/rootfs-<device>.ext4` — for example `out/raven/...`, `out/flame/...`, `out/rango/...`, or `out/pdx223/...`. On Pixel 4 `flame`, `tools/flash.py` automatically flashes Header v2 `boot` + `dtbo` with verified AVB v1.0 hash footers and omits `vendor_boot`/`init_boot`. On Pixel 10 Pro Fold `rango`, `tools/flash.py` automatically flashes all 5 Header v4 partitions — `boot`, `init_boot`, `vendor_boot`, `vendor_kernel_boot`, `dtbo` — plus the 31.3 GiB conventional non-zoned `userdata` partition, leaving the separate 427.5 GiB `host-managed` ZUFS `/dev/sde` untouched.)*
 
 ## 2. Choose Your Inactive Slot & Flash with `tools/flash.py`
 
@@ -149,6 +149,23 @@ Always preview your plan with `--dry-run` before writing.
   </TabItem>
 </Tabs>
 
+## Flashing Google Pixel 4 (`flame`)
+
+Google Pixel 4 (`flame`, Snapdragon 855 / `sm8150`, ABL `c2f2-0.5-8906123`) uses **Android Boot Header v2** (`boot_<slot>` containing `Image.gz` + gzip ramdisk + base DTB, plus a 2-entry `dtbo_<slot>` — no `vendor_boot` or `init_boot` partitions) with **AVB v1.0 SHA-256 hash footers** (`AVB_HASH_FOOTER=1`):
+
+```bash
+# 1. First flash on a fresh slot: generate an unsigned 4 KiB disabled vbmeta (flags=3)
+python3 tools/avb_footer.py make-vbmeta-disabled --output vbmeta-disabled.img
+
+# 2. Preview and flash Slot b + userdata (keeping stock Android boot partitions untouched on Slot a)
+python3 tools/flash.py \
+  --boot-dir out/flame/boot \
+  --slot b \
+  --vbmeta vbmeta-disabled.img \
+  --userdata out/flame/rootfs/userdata-flame.simg \
+  --reboot
+```
+
 ## Flashing Sony Xperia 1 IV (`pdx223`)
 
 Sony's SM8450 ABL (`8450-0001_X_Boot_SM8450_LA2.0`) disables `fastboot boot` (so `--ram-boot` is not supported) and requires AVB v1.0 SHA-256 hash footers on `boot`, `vendor_boot`, and `dtbo` — which `initramfs/build.sh pdx223` appends automatically via `AVB_HASH_FOOTER=1`.
@@ -201,7 +218,12 @@ Sony Xperia 1 IV hardware reports regional fastboot product names (`XQ-CT72`, `X
 | `--hostname`, `--user`, `--password` | Override hostname, admin user (default `pixel`), or password. |
 | `--ssh-key <STR_OR_PATH>` | Repeatable. SSH public key string or path to `.pub` file. |
 | `--disable-password-auth` | Set `ssh_pwauth: false` (hard-fails if no valid SSH key is provided). |
-| `--wifi-ssid`, `--wifi-psk` | Wi-Fi credentials for `wlan0` (omit `--wifi-psk` for open networks). |
+| `--wifi-mode {client,ap}` | Wi-Fi operating mode for `wlan0`: `client` (default, join a network) or `ap` (local hotspot with built-in `systemd-networkd` DHCP server). |
+| `--wifi-ssid`, `--wifi-psk` | Wi-Fi network name and passphrase (`8–63` printable ASCII chars; required for `wpa2`/`wpa3`, omit with `--wifi-security open`). |
+| `--wifi-security {wpa2,wpa3,open}` | Wi-Fi security (`wpa2` = WPA2/WPA3 transition, `wpa3` = SAE only, `open` = unencrypted). AP mode defaults to `wpa2` and fails closed without a passphrase unless `open` is explicit. |
+| `--wifi-country <CC>` | Optional 2-letter ISO-3166-1 alpha-2 regulatory country code (e.g. `US`, `AU`, `DE`). |
+| `--wifi-ap-band {2.4ghz,5ghz}` | AP mode only: `2.4ghz` (channel 6, default) or `5ghz` (channel 36; requires `--wifi-country`). |
+| `--wifi-ap-ip <CIDR>` | AP mode only: IPv4 gateway/subnet CIDR for the AP DHCP server (default `10.42.0.1/24`). |
 | `--static-ip <CIDR>`, `--gateway <IP>`, `--dns <IP>` | Static IPv4 config for wired interfaces (`en*` and `eth*`); `--dns` is repeatable. |
 | `--keep-stock-partition <PART>` | Repeatable (`init_boot`, `vendor_boot`, `vendor_kernel_boot`, `dtbo`). Explicitly allow omitting an existing device boot partition. |
 | `--ram-boot` | Non-destructive RAM-only boot (`fastboot boot boot.img`). Cannot combine with `--slot`, `--userdata`, or `--vbmeta` *(unsupported on bootloaders that disable `fastboot boot`, such as Sony SM8450 ABL)*. |

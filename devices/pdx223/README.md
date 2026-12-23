@@ -4,7 +4,7 @@ Mainline Linux (`v7.3.8`) + bare-metal Debian 13 (`trixie`) arm64 + Docker profi
 
 ## Patch Organization (Upstreamable vs Downstream)
 
-Patches under [`patches/`](patches/) are ordered so upstreamable Linux contributions stay cleanly separated from Sony bootloader compatibility (before submitting `0001`–`0010` upstream to `linux-arm-msm` / `alsa-devel` / `linux-pm`, replace the placeholder author with your real `Signed-off-by:`, run `make dtbs_check`, and split `0002` into USB-C vs VADC/thermal patches):
+Patches under [`patches/`](patches/) are ordered so upstreamable Linux contributions stay cleanly separated from Sony bootloader compatibility (before submitting `0001`–`0015` upstream to `linux-arm-msm` / `netdev` / `alsa-devel` / `linux-pm`, replace placeholder authors with your real `Signed-off-by:`, run `make dtbs_check`, and split `0002` into USB-C vs VADC/thermal patches):
 
 1. [`0001-arm64-dts-qcom-sm8450-sony-xperia-nagara-enable-ufs.patch`](patches/0001-arm64-dts-qcom-sm8450-sony-xperia-nagara-enable-ufs.patch) — *(upstreamable)* Enable UFS 3.1 host controller and QMP UFS PHY (`pm8350_l7`/`l9`/`l5`/`l6`, TLMM GPIO 210).
 2. [`0002-arm64-dts-qcom-sm8450-sony-xperia-nagara-enable-pmic-glink.patch`](patches/0002-arm64-dts-qcom-sm8450-sony-xperia-nagara-enable-pmic-glink.patch) — *(upstreamable)* Enable PMIC GLINK USB-C dual-role (`role-switch-default-mode = "peripheral"`, `usb-psy-name = "qcom-battmgr-usb"`, orientation TLMM GPIO 91), `pmk8350_vadc` die-temp channels, and PM8350/PM8350B/PMR735A temp alarms.
@@ -16,7 +16,12 @@ Patches under [`patches/`](patches/) are ordered so upstreamable Linux contribut
 8. [`0008-arm64-dts-qcom-sm8450-sony-xperia-nagara-enable-mpss.patch`](patches/0008-arm64-dts-qcom-sm8450-sony-xperia-nagara-enable-mpss.patch) — *(upstreamable)* Enable MPSS cellular modem remoteproc (`remoteproc3`, `modem.mbn`, opt-in via `auto_boot = false` once `rmtfs`/`tqftpserv` are running).
 9. [`0009-ASoC-codecs-wcd-common-guard-NULL-regmap-in-wcd_interrupt_callback.patch`](patches/0009-ASoC-codecs-wcd-common-guard-NULL-regmap-in-wcd_interrupt_callback.patch) — *(upstreamable)* Guard NULL `regmap` and `slave_irq` in `wcd_interrupt_callback()` so WCD9385 RX SoundWire slave alerts do not crash the `soundwire_qcom` IRQ thread and deadlock ALSA during playback.
 10. [`0010-power-supply-qcom_battmgr-support-usb-sdp-input-current-limit.patch`](patches/0010-power-supply-qcom_battmgr-support-usb-sdp-input-current-limit.patch) — *(upstreamable)* Support `POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT` writes (`BATTMGR_USB_PROPERTY_SET` / `USB_INPUT_CURR_LIMIT`) on `qcom-battmgr-usb`, gating writes to `SDP` host ports (with early-boot caching, bounded `UNKNOWN`/offline retries, opcode/echoed-property reply matching — note same-opcode/same-property late replies after a timeout remain indistinguishable at the GLINK protocol layer — and synchronized devres shutdown).
-11. [`0011-arm64-dts-qcom-sm8450-pdx223-sony-abl-gunyah-compat.patch`](patches/0011-arm64-dts-qcom-sm8450-pdx223-sony-abl-gunyah-compat.patch) — *(downstream Sony ABL only)* Adds `qcom,msm-id`, `qcom,board-id`, `/memory`, `/chosen`, `/ddr-regions`, `/soc`, and `/__symbols__` labels (`firmware`, `arch_timer`) required by Sony ABL + Gunyah's `HypOverlay DT` multi-overlay pass (pre-declaring `/firmware/qcom_scm` as `status = "disabled"` so mainline only probes `/firmware/scm`).
+11. [`0011-net-ipa-add-IPA_MEM_MODEM_STATS_DROP-memory-region.patch`](patches/0011-net-ipa-add-IPA_MEM_MODEM_STATS_DROP-memory-region.patch) — *(upstream patch by Esteban Urrutia & Nazar Kompanets)* Declare `IPA_MEM_MODEM_STATS_DROP` for IPA v5.0+.
+12. [`0012-dt-bindings-net-qcom-ipa-add-SM8450-compatible.patch`](patches/0012-dt-bindings-net-qcom-ipa-add-SM8450-compatible.patch) — *(upstream patch by Esteban Urrutia & Nazar Kompanets)* Document `qcom,sm8450-ipa` compatible string in `Documentation/devicetree/bindings/net/qcom,ipa.yaml`.
+13. [`0013-net-ipa-add-IPA-v5.1-configuration-data.patch`](patches/0013-net-ipa-add-IPA-v5.1-configuration-data.patch) — *(upstream patch by Esteban Urrutia & Nazar Kompanets)* Add Qualcomm SM8450 IPA v5.1 / GSI 3.0 driver data (`ipa_data-v5.1.c`, `qcom,sm8450-ipa`).
+14. [`0014-arm64-dts-qcom-sm8450-add-IPA-node.patch`](patches/0014-arm64-dts-qcom-sm8450-add-IPA-node.patch) — *(upstreamable)* Add `ipa@3f40000` (`qcom,sm8450-ipa`, `qcom,gsi-loader = "self"`, `memory-region = <&ipa_fw_mem>`, `ipa_modem_tables` SRAM) in `sm8450.dtsi`.
+15. [`0015-arm64-dts-qcom-sm8450-sony-xperia-nagara-enable-ipa.patch`](patches/0015-arm64-dts-qcom-sm8450-sony-xperia-nagara-enable-ipa.patch) — *(upstreamable)* Enable `&ipa` pointing to `qcom/sm8450/Sony/nagara/ipa_fws.mbn` so AP IPA completes the QMI/SMP2P handshake required by MPSS (`remoteproc3`) for QMI LOC GNSS and modem services.
+16. [`0016-arm64-dts-qcom-sm8450-pdx223-sony-abl-gunyah-compat.patch`](patches/0016-arm64-dts-qcom-sm8450-pdx223-sony-abl-gunyah-compat.patch) — *(downstream Sony ABL only)* Adds `qcom,msm-id`, `qcom,board-id`, `/memory`, `/chosen`, `/ddr-regions`, `/soc`, and `/__symbols__` labels (`firmware`, `arch_timer`) required by Sony ABL + Gunyah's `HypOverlay DT` multi-overlay pass (pre-declaring `/firmware/qcom_scm` as `status = "disabled"` so mainline only probes `/firmware/scm`).
 
 *(Note on battery charge limits: Sony's SM8450 ADSP firmware does not implement Qualcomm's SM8550 `BATTMGR_CHG_CTRL_LIMIT_EN` `0x48` opcode—it uses OEM `somc_battmngr` properties instead—so `qcom_battmgr` intentionally uses upstream's `QCOM_BATTMGR_SM8350` profile.)*
 
@@ -34,7 +39,7 @@ Stock Sony ABL (`8450-0001_X_Boot_SM8450_LA2.0`) disables `fastboot boot` and en
 No proprietary Qualcomm or Sony firmware blobs are redistributed in this repository. At boot, [`mount-vendor`](../../rootfs/overlay/usr/local/sbin/mount-vendor) (`QCOM_FIRMWARE_SUBDIR="qcom/sm8450/Sony/nagara"`) reads strictly from the device's own read-only partitions:
 
 - `super` (`vendor_a`/`vendor_b`, block-level read-only `dm-linear` ext4 at `/vendor`): links `a730_zap.mbn`, `a730_sqe.fw`, `gmu_gen70000.bin`, Cirrus `*cs35l41*` amp firmware (`updates/cirrus/`), and reads the OEM `bdwlan.eXX` board ID (`0x8d`) to select the matching Bluetooth NVM file.
-- Active-slot `modem_<slot>` (read-only VFAT, `nosuid,nodev,noexec`): squashes split PIL ELF `.mdt` + `.bNN` segments into `/lib/firmware/updates/qcom/sm8450/Sony/nagara/{adsp,cdsp,slpi,modem}.mbn` and copies `*.jsn` manifests for `protection-domain-mapper`.
+- Active-slot `modem_<slot>` (read-only VFAT, `nosuid,nodev,noexec`): squashes split PIL ELF `.mdt` + `.bNN` segments into `/lib/firmware/updates/qcom/sm8450/Sony/nagara/{adsp,cdsp,slpi,modem,ipa_fws}.mbn`, copies `*.jsn` manifests, and mirrors `*.jsn` + read-only `modem_pr`/`nvconfig`/`waipio`/`Data.msc` symlinks into `/lib/firmware/qcom/sm8450/Sony/nagara/` for `protection-domain-mapper` and `tqftpserv`.
 - Active-slot `bluetooth_<slot>` (read-only VFAT, `nosuid,nodev,noexec`): links `hpbtfw21.tlv` and board-matched `hpnv21.b8d` into `/lib/firmware/updates/qca/wcnhpbtfw21.tlv` and `/lib/firmware/updates/qca/wcnhpnv21.b8d`, then assigns a deterministic per-device BD_ADDR over the kernel Bluetooth MGMT socket (`HCI_CHANNEL_CONTROL`).
 
 Debian's redistributable `non-free-firmware` (`firmware-atheros`, `firmware-qcom-soc`, `firmware-mediatek`, `firmware-realtek`, `wireless-regdb`) supplies:
@@ -91,10 +96,67 @@ python3 tools/flash.py \
   --reboot
 ```
 
-### Optional MPSS Cellular Modem (`rmtfs`)
+### Optional MPSS Cellular Modem & Onboard GNSS (`gnss-ctl` / `rmtfs`)
 
-The MPSS cellular modem (`remoteproc3`) is opt-in: `auto_boot = false` in DTS and Debian's `rmtfs.service` (whose `-s` flag auto-starts the modem) is disabled by default (`DISABLE_SERVICES="rmtfs.service"`). To enable cellular modem EFS + QMI on demand after boot:
+The MPSS subsystem (`remoteproc3`) is opt-in: `auto_boot = false` in DTS and Debian's `rmtfs.service` (whose `-s` flag auto-starts the modem) is disabled by default (`DISABLE_SERVICES="rmtfs.service"`). Stock Sony `modem.mbn` requires SM8450 IPA v5.1 (`ipa_fws.mbn` + `qcom,sm8450-ipa`), `pd-mapper`, `tqftpserv`, read-only `rmtfs` (`-r -P -s`), and the unprivileged zero-blob `sony-qmi-compat.service` (`DynamicUser=yes`, `PrivateDevices=yes`, never touches the factory `TA` partition; answers MPSS startup QMI services `227`/`228`/`230` so MPSS finishes initialization cleanly instead of tripping its 40 s watchdog).
+
+Use the unified `gnss-ctl` CLI to bring up MPSS + `QMI_LOC` (QRTR service `16`) on demand for standalone multi-constellation NMEA/GPS:
+
+```bash
+gnss-ctl status
+sudo gnss-ctl setup
+sudo gnss-ctl nmea --duration 10
+sudo gnss-ctl fix --timeout 30
+```
+
+Or enable MPSS permanently across reboots (its drop-in automatically orders and pulls in `sony-qmi-compat.service` and `tqftpserv.service`):
 
 ```bash
 sudo systemctl enable --now tqftpserv.service rmtfs.service
 ```
+
+## Troubleshooting: Flat Battery, A/B Retry Exhaustion & Recovery Console
+
+Two separate issues can make a Sony Xperia 1 IV (`pdx223`) look "corrupted" after draining its battery completely flat:
+
+1. **A/B retry-count exhaustion on an unconfirmed slot falling back to stock Android:** Because `devices/pdx223/device.env` keeps `BOOTCTRL_BACKEND="none"` until `gpt-ab` is qualified live on hardware, the Debian slot stays marked `slot-successful:<slot>=no`. Per the AOSP A/B contract, Sony's SM8450 ABL decrements `slot-retry-count:<slot>` on every reboot or flat-battery restart of an unsuccessful slot. Once retries reach `0`, ABL marks that slot `slot-unbootable=yes` and switches to the opposite stock Android slot — which then fails to boot or displays a corruption/factory-reset prompt because the shared `userdata` partition contains Debian's ext4 rootfs.
+2. **Unclean ext4 shutdown after 0% PMIC UVLO cutoff:** Older boot images without initramfs `e2fsck` mounted `userdata` directly without preening; current boot images verify ext4 magic + the full 16-byte `headless-root` volume label read-only before running `/sbin/e2fsck -p` (with `broken_system_clock = true` to tolerate a flat-battery RTC reset to 1970) and mounting read-write, while `brownout-guard` now queues a graceful `systemctl poweroff --no-block` on sustained critical low-battery drain (`<= 5%` SOC for 60 s or `<= 3.25 V` for 30 s) before UVLO hits.
+
+### Part 1 — Non-Destructive A/B Slot Recovery (Preserves `userdata`)
+
+1. **Pre-charge briefly if completely dead:** Plug the phone into a reliable USB-C charger until it has enough charge to hold fastboot mode (a completely depleted battery may show a red LED and brown out during boot if started immediately).
+2. **Enter Fastboot Mode:** Unplug, hold **Volume Up**, and plug the USB-C cable into your host PC until the top-bezel LED turns solid **blue**.
+3. **Inspect A/B slot state and identify your Debian slot:**
+   ```bash
+   fastboot getvar all 2>&1 | grep -E 'current-slot|slot-retry-count|slot-successful|slot-unbootable|product|version-bootloader'
+   ```
+   Confirm which slot (`a` or `b`) holds your Debian install (default installs use `a`, where you will typically see `current-slot: b`, `slot-retry-count:a: 0`, `slot-unbootable:a: yes`, and `slot-successful:a: no`).
+4. **Re-activate your Debian slot (non-destructive):** Replace `<slot>` with your verified Debian slot (`a` or `b`). Setting the slot active resets its retry counter and clears `slot-unbootable` without modifying `userdata`:
+   ```bash
+   fastboot --set-active=<slot>
+   fastboot reboot
+   ```
+
+### Part 2 — Filesystem Inspection & Repair Over USB CDC ACM (`ttyACM0`)
+
+Perform this **only** if Debian still fails to boot after restoring the right A/B slot and drops to Stage 1 initramfs recovery:
+
+1. Leave the phone plugged into your PC over USB-C. Stage 1 binds the `0525:a4a7` CDC ACM gadget (`headless-initramfs-serial`) and spawns `headless-initramfs# ` on `/dev/ttyGS0` (`/dev/ttyACM0` on Linux, `/dev/cu.usbmodem*` on macOS, COM port on Windows; `115200 8N1`).
+2. Connect with `screen /dev/ttyACM0 115200` (or `picocom -b 115200 /dev/ttyACM0`) and read the Stage 1 boot log first:
+   ```sh
+   cat /run/headless-init.log
+   ```
+3. **Confirm the target block device and volume label before any write** (never run `e2fsck` blindly on an unverified partition):
+   ```sh
+   grep -H '^PARTNAME=userdata$' /sys/class/block/*/uevent
+   # Verify the exact device path logged in /run/headless-init.log (e.g. /dev/sdaXX)
+   # and inspect filesystem damage READ-ONLY first:
+   /sbin/e2fsck -fn /dev/sdaXX
+   ```
+4. **Approve repair only after reviewing `-fn` output** (note that `e2fsck -fy` can discard or truncate damaged metadata and move orphaned files to `lost+found`):
+   ```sh
+   /sbin/e2fsck -fy /dev/sdaXX
+   sync
+   reboot -f
+   ```
+5. On a healthy boot, `/run/headless-init.log` is preserved into Debian's `/run/` so you can review boot-time `e2fsck` output over SSH (`cat /run/headless-init.log`).

@@ -9,14 +9,16 @@ Turn cracked-screen or retired Pixel phones into silent, low-power Linux servers
 - **Documentation:** [docs.headless-phone.funnyhat.club](https://docs.headless-phone.funnyhat.club/) ([`docs-site/`](docs-site/README.md))
 - **WebUSB Installer:** [headless-phone.funnyhat.club](https://headless-phone.funnyhat.club/) ([`web/`](web/README.md))
 
-## Highlights *(verified live on Pixel 6 Pro `raven`)*
+## Highlights *(verified live on Pixel 6 Pro `raven`, Pixel 10 Pro Fold `rango`, Pixel 4 `flame`, & Xperia 1 IV `pdx223`)*
 
-- **14.7 s cold boot** to full `systemd`, Docker Engine, SSH, and Wi-Fi 6 (10.7 s on wired USB-C dock)
-- **0.22 W idle** with OLED CRTC shut off via DRM KMS (`VSYS_PWR_DISPLAY = 0.00 mW`, 5× lower than ABL splash)
-- **936 Mbps wired Gigabit Ethernet** over USB-C docks (`r8152`, USB 3.0 hubs, simultaneous PD power sink) and **Wi-Fi 6** (`bcmdhd4389` over standard `nl80211` / `wpa_supplicant`)
+- **14.7 s cold boot** to full `systemd`, Docker Engine, SSH, and Wi-Fi 6 on `raven` (10.7 s on wired USB-C dock), plus full **Debian 13 + Docker 29.10.1 + Linux 6.18.66 LTS** live bring-up on Pixel 10 Pro Fold (`rango` / Tensor G5)
+- **0.22 W idle** on `raven` with OLED CRTC shut off via DRM KMS (`VSYS_PWR_DISPLAY = 0.00 mW`, 5× lower than ABL splash); **dual inner+outer OLED panels** shut off automatically via DRM KMS (`display-off@card1`) on `rango`
+- **936 Mbps wired Gigabit Ethernet** over USB-C docks (`r8152`, USB 3.0 hubs, simultaneous PD power sink), **Wi-Fi 6** (`bcmdhd4389`, `raven`), and **Wi-Fi 7** (`bcmdhd4390`, `rango`) over standard `nl80211` / `wpa_supplicant`
 - **First-class Docker** — `docker-ce`, `containerd`, `buildx`, and `compose` on cgroups v2, OverlayFS, and `iptables-nft`
 - **Zero proprietary Android blobs redistributed** — stock `/vendor` firmware and bionic runtime libraries remain on the device's own `super` partition and are accessed strictly read-only (`dm-linear` with AOSP `liblp` SHA-256 verification) at runtime (the Debian rootfs includes Debian's redistributable `non-free-firmware` `firmware-realtek` package for USB-C Ethernet NICs)
-- **Full onboard hardware unlocked on pure Linux (22/22 subsystems verified live via `hw-status`)** — 16-rail `s2mpg10/11-odpm` power telemetry (`power-metrics`), **4K hardware H.264/HEVC/VP8/VP9/AV1 video decode & encode** (`mfc-decode` up to 464.7 FPS 1080p H.264 / 156.6 FPS 4K HEVC; `mfc-encode` up to 84.8 FPS 4K HEVC at 0.67 W SoC), **hardware JPEG codec** (`hw-jpeg`, 720p in 3.7 ms / 4K in 28.5 ms), **Mali-G78 MP20 OpenCL 3.0 GPU compute** (`gpu-ctl`, 20 CUs @ 848 MHz, **549.7 GFLOPS** FP32 / **21.5 GB/s** SAXPY), **Google Tensor Edge TPU** (`tpu-ctl`, ~300 FPS MobileDet COCO at 0.31 W TPU rail), **internal 4-lens camera ISP capture** (`camera-ctl`), **38 AoC Context Hub sensors** (`sensors-ctl`: IMU, barometer, magnetometer, light, proximity, temperatures), **stereo CS35L41 speakers + 3× MEMS mics** (`audio-ctl`), **CS40L25A precision haptics** (`haptics-ctl`), **Bluetooth 5.2/BLE** (`bt-ctl`), **NFC NCI 2.0** (`nfc-ctl`), **8 GHz UWB 6LoWPAN + FiRa** (`uwb-ctl`), **dual-frequency L1+L5 GNSS + 1PPS** (`gnss-ctl`), **VL53L3 laser ToF** (`tof-range`), **LM3644TT dual-LED torch** (`flashlight`), **Qi wireless RX & reverse Battery Share TX** (`wireless-power`), **`/dev/kvm` EL2 hypervisor**, physical buttons (`hw-buttons`), and a **turnkey Frigate NVR example** ([examples/frigate/](examples/frigate/))
+- **Full onboard hardware unlocked on pure Linux:**
+  - **Pixel 6 Pro (`raven` / GS101 — 22/22 subsystems verified live via `hw-status`):** 16-rail `s2mpg10/11-odpm` power telemetry (`power-metrics`), **4K hardware H.264/HEVC/VP8/VP9/AV1 video decode & encode** (`mfc-decode` up to 464.7 FPS 1080p H.264 / 156.6 FPS 4K HEVC; `mfc-encode` up to 84.8 FPS 4K HEVC at 0.67 W SoC), **hardware JPEG codec** (`hw-jpeg`, 720p in 3.7 ms / 4K in 28.5 ms), **Mali-G78 MP20 OpenCL 3.0 GPU compute** (`gpu-ctl`, 20 CUs @ 848 MHz, **549.7 GFLOPS** FP32 / **21.5 GB/s** SAXPY), **Google Tensor Edge TPU** (`tpu-ctl`, ~300 FPS MobileDet COCO at 0.31 W TPU rail), **internal 4-lens camera ISP capture** (`camera-ctl`), **38 AoC Context Hub sensors** (`sensors-ctl`: IMU, barometer, magnetometer, light, proximity, temperatures), **stereo CS35L41 speakers + 3× MEMS mics** (`audio-ctl`), **CS40L25A precision haptics** (`haptics-ctl`), **Bluetooth 5.2/BLE** (`bt-ctl`), **NFC NCI 2.0** (`nfc-ctl`), **8 GHz UWB 6LoWPAN + FiRa** (`uwb-ctl`), **dual-frequency L1+L5 GNSS + 1PPS** (`gnss-ctl`), **VL53L3 laser ToF** (`tof-range`), **LM3644TT dual-LED torch** (`flashlight`), **Qi wireless RX & reverse Battery Share TX** (`wireless-power`), **`/dev/kvm` EL2 hypervisor**, physical buttons (`hw-buttons`), and a **turnkey Frigate NVR example** ([examples/frigate/](examples/frigate/))
+  - **Pixel 4 (`flame` / Snapdragon 855 `sm8150` — mainline Linux `v7.3.8` + Debian 13 + Docker CE):** Header v2 `boot` + 2-entry `dtbo` with AVB v1.0 hash footers, `gpt-ab` active-slot `mark-boot-ok` (`c2f2-0.5-8906123`) + verified same-slot OTA apply/rollback, early OLED shutoff (`panel-reset-hog` `GPIO_67`, ~1.3 W drop yielding positive PC USB charging), `qcom_wdt`, zero-blob read-only `super/vendor` + `modem_<slot>` staging, Wi-Fi 5 (`ath10k_snoc` with deterministic MAC), Bluetooth 5.0/BLE (`hci0`), Adreno 640 headless DRM GPU (`gpu-ctl`), **Qualcomm Venus 5.4 VPU** (`mfc-decode` H.264 1080p ~240 FPS / HEVC 480p ~1000 FPS / VP9 480p ~890 FPS / VP8 720p ~510 FPS; `mfc-encode` VP8 480p ~360 FPS / 720p ~169 FPS; automatic Frigate `h264_v4l2m2m` hardware decode), dual CS35L36 stereo speakers (`audio-ctl`), ST54J NCI 2.0 NFC (`nfc-ctl`), QMI LOC GNSS (`gnss-ctl`), PM8150L dual-tone torch (`flashlight`), physical buttons (`hw-buttons`), USB-C OTG + PD 3.0 + `ttyGS0`, `max1720x` fuel gauge + SM8150 `btop`, live Chromium WebUSB install, and cold-boot-verified Kismet + Frigate examples ([guide](devices/flame/README.md))
 
 ## Supported Devices
 
@@ -24,13 +26,15 @@ Turn cracked-screen or retired Pixel phones into silent, low-power Linux servers
 
 | Device | Codename | SoC / Kernel Backend | Status | Notes |
 |---|---|---|---|---|
-| **Google Pixel 6 Pro** | `raven` | Tensor GS101 / `grapheneos-6.1` (`raviole`) | **Verified live** | Wired GigE, Wi-Fi 6, Docker, `devinfo` A/B slot-success, OLED off, charge cap, watchdog |
-| **Sony Xperia 1 IV** | `pdx223` | Snapdragon 8 Gen 1 (`sm8450`) / `mainline` (`v7.3.8`) | **Verified live** | Native mainline Linux `7.3.8` + bare-metal Debian 13 (`trixie`) + Docker 29.10, UFS 3.1, microSD (`mmc0`), OLED off, Wi-Fi 6E (`ath11k_pci` `wlan0`) + USB-C OTG monitor/injection Wi-Fi modules, Bluetooth 5.2/BLE (`hci0`), NFC (`nfc0`), ALSA audio (WCD9385 + CS35L41 amps + AudioReach), Adreno 730 headless GPU (`/dev/dri/renderD128`), torch + RGB LEDs, all 5 buttons, USB-C dual-role + Qi telemetry, ADSP/CDSP/SLPI/FastRPC + opt-in MPSS modem, WebUSB flasher & CI |
+| **Google Pixel 6 Pro** | `raven` | Tensor GS101 / `grapheneos-6.1` (`raviole`) | **Verified live** | Wired GigE, Wi-Fi 6, Docker, `devinfo` A/B slot-success, OLED off, charge cap, watchdog, 22/22 subsystems |
+| **Google Pixel 10 Pro Fold** | `rango` | Tensor G5 (`lga`) / `grapheneos-6.18` (`rango`, Linux `6.18.66 LTS`) | **Verified live** | 5-partition Header v4, `devinfo` v3.19 A/B `mark-boot-ok`, Debian 13, Docker, `/dev/kvm`, dual OLED off, Wi-Fi 7, PowerVR DXT-48-1536 OpenCL 3.0 GPU (831.36 GFLOPS), Buenos Edge TPU (`tpu-ctl` 411.2 FPS MobileDet & `lm-ctl` Gemma 3 1B at 209.8 prefill / 10.7 decode tok/s), GXP Aurora DSP (`gxp-ctl`), WAVE6 VPU (`mfc-encode`/`mfc-decode` H.264/HEVC/VP9/AV1), all 5 Dublin ISP cameras (`camera-ctl`) + Frigate NVR, 58 AoC sensors (`sensors-ctl`), AoC stereo audio (1071.39× SNR), radios/haptics/torch/ToF/hinge, 32-rail ODPM (`25/26` onboard `hw-status`; [guide](devices/rango/README.md)); requires matching `17-qpr2-muzel` (Dec 2026 QPR2) `/vendor` firmware |
+| **Google Pixel 4** | `flame` | Snapdragon 855 (`sm8150`) / `mainline` (`v7.3.8`) | **Verified live** | Native mainline Linux `7.3.8` + Debian 13 + Docker CE, Header v2 `boot` + `dtbo` (AVB hash footers), `gpt-ab` active-slot `mark-boot-ok` (`c2f2-0.5-8906123`) & same-slot OTA, early OLED off (`GPIO_67`), UFS 2.1, Wi-Fi 5 (`ath10k_snoc`), Bluetooth 5.0/BLE (`hci0`), Adreno 640 headless GPU, Venus 5.4 VPU (`mfc-decode`/`mfc-encode` + Frigate `h264_v4l2m2m`), dual CS35L36 stereo speakers, ST54J NFC, QMI LOC GNSS, PM8150L dual-tone torch, `max1720x` fuel gauge, WebUSB flasher & CI ([guide](devices/flame/README.md)) |
+| **Sony Xperia 1 IV** | `pdx223` | Snapdragon 8 Gen 1 (`sm8450`) / `mainline` (`v7.3.8`) | **Verified live** | Native mainline Linux `7.3.8` + bare-metal Debian 13 (`trixie`) + Docker 29.10, UFS 3.1, microSD (`mmc0`), OLED off, Wi-Fi 6E (`ath11k_pci` `wlan0`) + USB-C OTG monitor/injection Wi-Fi modules, Bluetooth 5.2/BLE (`hci0`), NFC (`nfc0`), ALSA audio (WCD9385 + CS35L41 amps + AudioReach), Adreno 730 headless GPU (`/dev/dri/renderD128`), torch + RGB LEDs, all 5 buttons, USB-C dual-role + Qi telemetry, ADSP/CDSP/SLPI/FastRPC + opt-in MPSS modem, WebUSB flasher & CI ([guide](devices/pdx223/README.md)) |
 | **Google Pixel 6** | `oriole` | Tensor GS101 / `grapheneos-6.1` (`raviole`) | **Profile ready** | Shares `raviole` Kleaf target & Header v4 layout; awaiting hardware verification (`BOOTCTRL_BACKEND="none"`) |
 | **Xiaomi Redmi Pad SE (11")** | `xun` | Snapdragon 680 (`sm6225`) / `mainline` (`7.2.9`) | **Experimental (profile ready)** | Mainline `sm6225-mainline` 7.2.9 + Header v4 (`boot` + `init_boot` + `vendor_boot` + `dtbo`), eMMC 5.1, microSD, IPS backlight shutoff, WCN3990 Wi-Fi / WCN3950 BT, Adreno 610, Venus 6.0; awaiting live bring-up ([`devices/xun/BRINGUP-GUIDE.md`](devices/xun/BRINGUP-GUIDE.md)) |
 | **Pixel 7–9 & 10a** | `pantah`, `lynx`, `shusky`, `akita`, `caimito`, `tegu`, ... | Tensor GS201–G4 / `grapheneos-6.1` | Planned | Same kernel tree & fragment; Header v4 with separate `init_boot` |
-| **Pixel 10 series** | `rango`, `mustang`, `blazer`, `frankel` | Tensor G5 / `grapheneos-6.18` | Planned | Kleaf 6.18 backend with `init_boot` |
-| **Other mainline Linux phones** | e.g. `flame` (Pixel 4), future mainline `gs101` | Upstream Linux (`mainline`) | Planned | Standard `Image`/`Image.gz` + DTBs sharing the same Debian rootfs and flasher |
+| **Other Pixel 10 series** | `mustang`, `blazer`, `frankel` | Tensor G5 / `grapheneos-6.18` | Planned | Shares `grapheneos-6.18` Kleaf backend & 5-partition Header v4 layout with `rango` |
+| **Other mainline Linux phones** | e.g. future mainline `gs101` and Snapdragon targets | Upstream Linux (`mainline`) | Planned | Standard `Image`/`Image.gz` + DTBs sharing the same Debian rootfs and flasher |
 
 ## Quick Start
 
@@ -52,9 +56,9 @@ Turn cracked-screen or retired Pixel phones into silent, low-power Linux servers
 
 Each GitHub Release and CI build publishes:
 
-- `headless-phone-boot-raven.tar.zst` — matched `boot.img`, `vendor_boot.img`, `dtbo.img`, `modules-*.tar.zst`, `kernel.config`, and `SOURCES-AND-LICENSES.txt`
-- `userdata-raven.simg.zst` — compressed Android sparse ext4 Debian 13 arm64 + Docker rootfs
-- Corresponding source archives and license notices (`kernel-source-raven.tar.zst`, `busybox-source-raven.tar.zst`, `rootfs-debian-source-raven.tar`, and `SOURCES-AND-LICENSES-*.txt`)
+- `headless-phone-boot-<device>.tar.zst` — matched Android boot images (`boot.img`, `vendor_boot.img`, `dtbo.img` on GS101 `raven`/`oriole` and `pdx223`; `boot.img` + `dtbo.img` Header v2 with AVB hash footers on Pixel 4 `flame`; plus `init_boot.img` and `vendor_kernel_boot.img` on Tensor G5 `rango`), `modules-*.tar.zst`, `kernel.config`, and `SOURCES-AND-LICENSES.txt`
+- `userdata-<device>.simg.zst` — compressed Android sparse ext4 Debian 13 arm64 + Docker rootfs
+- Corresponding source archives and license notices (`kernel-source-raven.tar.zst`, `busybox-source-raven.tar.zst`, `e2fsprogs-source-raven.tar.zst`, `rootfs-debian-source-raven.tar`, and `SOURCES-AND-LICENSES-*.txt`)
 - Checksums: **GitHub Releases** publish one combined `SHA256SUMS.txt` covering all assets; **GitHub Actions CI runs** publish a separate `SHA256SUMS.txt` inside each artifact (`boot-bundle-raven/SHA256SUMS.txt` and `rootfs-raven/SHA256SUMS.txt`)
 
 Unpack the release archives before flashing:
@@ -92,7 +96,7 @@ initramfs/build.sh raven
 rootfs/build.sh raven
 ```
 
-*(Substitute `oriole` for Pixel 6. Local build outputs land in `out/<device>/boot/` and `out/<device>/rootfs/`.)*
+*(Substitute `oriole` for Pixel 6, `rango` for Pixel 10 Pro Fold, `flame` for Pixel 4 mainline Header v2, or `pdx223` for Sony Xperia 1 IV mainline Header v4. Local build outputs land in `out/<device>/boot/` and `out/<device>/rootfs/`.)*
 
 ### 3. Flash
 
@@ -176,7 +180,7 @@ You can also pass `--config node.yaml` (or generate standalone seed files with `
   sudo apt update && sudo apt upgrade
   ```
   *(On devices flashed from older images before `systemd-timesyncd` was baked in, if `apt update` fails OpenPGP/TLS date checks due to clock skew, set the UTC clock once with `sudo date -u -s "YYYY-MM-DD HH:MM:SS"` and run `sudo apt update && sudo apt install -y systemd-timesyncd`.)*
-- **Stock bootloader, radio & `/vendor` firmware blobs:** Use `tools/update-firmware.py` with an unpacked, signature-verified GrapheneOS or Google factory image directory. It updates `bootloader` across both A/B slots safely (`--slot=other` + `reboot-bootloader`), updates `radio`, and refreshes `super` **without touching `userdata`, `metadata`, `boot`, `vendor_boot`, or `dtbo`**:
+- **Stock bootloader, radio & `/vendor` firmware blobs:** On GrapheneOS-backed Google Tensor Pixel profiles (`raven`, `oriole`, `rango`), use `tools/update-firmware.py` with an unpacked, signature-verified GrapheneOS or Google factory image directory. It updates `bootloader` across both A/B slots safely (`--slot=other` + `reboot-bootloader`), updates `radio`, and refreshes `super` **without touching `userdata`, `metadata`, `boot`, `vendor_boot`, or `dtbo`** *(EOL Pixel 4 `flame` runs Google's final stock Android 13 `TP1A.221005.002.B2` / `c2f2-0.5-8906123` factory firmware and is outside `tools/update-firmware.py`'s GrapheneOS Pixel scope — note that Google's standard stock factory-image `flash-all` procedure wipes Debian's `userdata` partition; non-Pixel OEMs fail closed and use their vendor's verified firmware update procedure)*:
   ```bash
   # Always preview the plan first with --dry-run
   python tools/update-firmware.py \
@@ -192,11 +196,11 @@ You can also pass `--config node.yaml` (or generate standalone seed files with `
     --slot b
   ```
 
-## Hardware Acceleration & Onboard Peripherals *(Pixel 6 Pro `raven`)*
+## Hardware Acceleration & Onboard Peripherals
 
 Every hardware CLI below is preinstalled in the Debian rootfs image and redistributes **zero proprietary Android `/vendor` or `super` binaries** (stock `/vendor` firmware and bionic runtime libraries remain on the phone's own read-only `super` partition and are extracted ephemerally at runtime into `/run/headless-*`; the base Debian rootfs includes Debian's redistributable `non-free-firmware` `firmware-realtek` package for USB-C Ethernet NICs).
 
-Run **`sudo hw-status`** (or `--json`) for a single-command health dashboard across all **22** onboard subsystems:
+Run **`sudo hw-status`** (or `--json`) for a single-command health dashboard across all **22** GS101 subsystems (`raven`) or **26** Tensor G5 subsystems (`rango`):
 
 | Subsystem | Hardware / Kernel Node | CLI Tool | Verified Live Result (`raven`) |
 |---|---|---|---|
@@ -219,6 +223,24 @@ Run **`sudo hw-status`** (or `--json`) for a single-command health dashboard acr
 | **Virtualization** | ARM64 EL2 KVM (`/dev/kvm`) | `90-headless-hw-access.rules` | `KVM_API_VERSION=12` (`kvm` group `0660`), DRM-secure MFC nodes locked `0600 root` |
 | **Buttons / Power** | `gpio_keys`, `s2mpg10/11-odpm` | `hw-buttons`, `power-metrics`, `btop` | Power/Vol+/Vol- short & long-press triggers; 16-rail ODPM mW + Prometheus exporter; Pixel-aware `btop` (Mali-G78, Edge TPU, ODPM W, cluster temps, USB-PD) |
 
+### Pixel 10 Pro Fold (`rango` / Tensor G5 `lga` / Linux 6.18.66 LTS)
+
+Live-verified on `rango` (`MP1.0`, Dec 2026 QPR2 `rango-install-2026120600` / `deepspace-17.4-16433848`, 16 GiB Micron LPDDR5, 512 GiB Micron UFS 4.0 ZUFS — 31.3 GiB conventional non-zoned `userdata` ext4 + 427.5 GiB `host-managed` ZUFS `/dev/sde`) running GrapheneOS `kernel_pixel` `17-qpr2-muzel` (**Linux 6.18.66 LTS**, `CONFIG_RANDSTRUCT_FULL=y`, hardware MTE `bootloader.pixel.MTE_FORCE_ON`, `CONFIG_DEBUG_INFO_BTF=n`, 6 clean kernel patches in `kernel/patches/grapheneos-6.18/`) with **25/26 onboard `hw-status` subsystems ready** (26/26 when optional USB-C Ethernet is attached; see [`devices/rango/README.md`](devices/rango/README.md)):
+
+- **Core Linux, A/B Bootctrl & Foldable Ergonomics:** Full `systemd` boot, `firstboot-setup` online `resize2fs` to 31 GiB, `devinfo` v3.19 A/B `mark-boot-ok` (`BOOTCTRL_BACKEND="devinfo"`, `deepspace-17.4-16433848`, `0x80..0x1FFF` preserved), unique hostname (`rango-<serial6>`), `dockerd` 29.10.1 (`overlayfs`, cgroup v2), `/dev/kvm` EL2 hypervisor, `/dev/hwrng`, dual `google_wdt` watchdogs (`/dev/watchdog0`, `/dev/watchdog1`), dual OLED DRM KMS shutoff (`display-off@card1`: `panel-gs-rgea` 2152×2076 inner + `panel-gs-rgeb` 1080×2364 outer), deferred zero-blob USB-C console (`google-usb-phy` + `dwc3-google` `c400000.dwc3` + `max77759tcpc-spmi`), `charge-limit` (`55–70%`), dual-battery `brownout-guard` (`battery` + `dualbatt` + `maxfg_base` + `maxfg_secondary`), 32-rail `cpm:ODPM` `power-metrics`, `google_wlc` CPS4041 Qi2 RX (no hardware RTX), Tensor G5 multi-tier `btop` telemetry (PowerVR/Buenos/ODPM/`BIG_MID`), and foldable hinge Hall switch (`hall_sensor` `/dev/input/event1` `SW_LID` + `HandleLidSwitch=ignore` in `/etc/headless-phone/logind/90-headless-phone.conf`, symlinked into `/run/systemd/logind.conf.d/90-headless-phone.conf` at early boot via `/etc/tmpfiles.d/90-headless-logind.conf`, so folding shut never suspends the server).
+- **Compute Accelerators (Edge TPU + On-Device LLM, PowerVR GPU, GXP DSP) *(all live-verified)*:**
+  - **Buenos Edge TPU (`tpu-ctl` & `lm-ctl`):** `/dev/edgetpu-soc` (`/dev/buenos`, prod fw `1.1 vii=3 kci=3`): MobileDet COCO compiles in **0.97 s** and runs at **411.2 FPS** (`power_state=7`) / **280.8 FPS** persistent `serve` with 2 s idle WakeLock auto-suspend (`0 mW` idle). **`lm-ctl`** runs open-source Apache-2.0 **LiteRT-LM** directly on the Tensor G5 NPU via Binder-free Tachyon + DMA-BUF shims (**Gemma 3 1B-IT** INT8 AOT at **209.8 tok/s prefill / 10.7 tok/s decode** at `449 mW` TPU rail, multi-turn interactive `chat`, zero crashes).
+  - **PowerVR D-Series DXT-48-1536 GPU (`gpu-ctl`):** `/dev/dri/renderD128` (`pvrsrvkm` `34f00000.gpu0` + `gpu_pf_state`), OpenCL 3.0, driver `26.1@6967606`, 6 CUs @ 1094 MHz, 15.5 GB global mem; **831.36 FP32 GFLOPS / 12.57 GB/s SAXPY** (0 verify errors).
+  - **GXP Aurora DSP (`gxp-ctl`):** `/dev/gxp` (`gxp_ganymede`, 3 DSP cores, `GxpCapi 1.74` / Kernel `1.34`, 15 virtual devices); `gxp-ctl probe` boots MCU firmware `cl=962493364`, scales DVFS to `230.4 MHz`, and suspends cleanly back to `0.0 MHz`.
+- **WAVE6 VPU Codecs, All 5 Dublin ISP Cameras & Frigate NVR *(all live-verified)*:**
+  - **Chips&Media WAVE6770 VPU (`mfc-encode` / `mfc-decode`):** Zero-shim pure-Bionic worker over `/dev/vpu` (`vpu.ko`, FW `0x265ad9a`) supporting **H.264/HEVC/AV1 encode** (77.3 FPS 720p Frigate H.264 pipe, 75.4 FPS 720p AV1, 41.7 FPS 1080p HEVC) and **H.264/HEVC/VP9/AV1 decode** (58.3 FPS 1080p H.264, 82.0 FPS 720p AV1, 116.2 FPS 480p VP9, 144.9 FPS 480p H.264 @ 99.90 dB PSNR).
+  - **All 5 Foldable Dublin ISP Cameras (`camera-ctl` & `examples/frigate/`):** Rear wide (`0.2` `barghest`), ultrawide (`0.3` `imentet`), 5× tele (`0.4` `dokkaebi-tele`), cover front (`1.5` `svarog-outer`), and inner front (`1.6` `svarog`) — single capture, continuous 15 fps streaming, 4 concurrent `stream-multi` pairs, night mode, manual/per-lens focus, and turnkey Frigate NVR (`--cameras` + WAVE6 H.264 + Buenos TPU).
+- **AoC Sensors, Audio, Optics & Radios *(all live-verified)*:** **58 live AoC Context Hub sensors** (`sensors-ctl`: dual IMUs `ICM45631`/`ICM45621`, magnetometers, `SPL07003` barometer, ALS/prox, hinge angle, dual Hall sensors), **AoC ALSA stereo audio** (`google,aoc-snd-card` `card=0`, dual CS35L43 speakers + AoC built-in mics, **1071.39× SNR** loopback), **direct 8×8 / 4×4 multi-zone ST VL53L8CX/CH laser ToF millimeter ranging** (`tof-range read`/`stream` over `/dev/lwis-tof-tarasque` using runtime RO APEX firmware), rear torch (`LM3644TT` blinked live), `cs40l26_input` `EV_FF` haptics (clicked live), `gpio_keys` physical buttons, Wi-Fi 7 (`bcmdhd4390`), Bluetooth UART (`/dev/ttyS2`), NFC (`st21nfc`), UWB (`u100` FiRa UCI `/dev/uci` + 5 regional cal JSONs), and Binder-free SLSI GNSS (`gnss-ctl` + `gnssd` `S.LSI,K042`, `@GNSSND` BETP+CRC32 ready).
+- **Explicit hardware & firmware notes:**
+  - **Matching Dec 2026 QPR2 `/vendor` firmware required for GPU & AoC:** PowerVR DXT GPU (`pvrsrvkm`, RGX ABI 41) and AoC DSP (`aoc_core` → `google,aoc-snd-card` + `/sys/bus/aoc/devices/com.google.usf`) require stock `super/vendor` firmware matching the **`17-qpr2-muzel` Dec 2026 QPR2** release (`rango-install-2026120600` / `deepspace-17.4-16433848`, installable safely via `tools/update-firmware.py`).
+  - **No separate JPU/BigOcean block:** Tensor G5 (`lga`) handles all hardware video encode/decode on Chips&Media WAVE6 (`/dev/vpu`) and has no dedicated JPU JPEG silicon (`hw-jpeg` reports this cleanly).
+  - **Cellular modem offline by default:** SLSI Kepler GNSS (`K042`) is hosted inside the Exynos 5400 (`cpif`) cellular modem; `headless-phone` keeps the cellular modem offline by default (never touching `modem`/`efs`), so `gnss-ctl nmea`/`fix` cleanly report `modem_state=OFFLINE` unless the modem is explicitly brought online.
+
 > **Note:** The `--test-pattern`, container muxing (`.mp4`/`.mkv`), and JPEG/PNG auto-resize examples below use `ffmpeg` (`sudo apt install ffmpeg`). Raw `--raw-nv12` piping, SMFC JPEG, OpenCL GPU compute, AoC sensors, audio, haptics, radios, and raw `.rgb` TPU inference work out of the box.
 
 ### 4K Hardware Video Encoding (`mfc-encode`)
@@ -234,9 +256,9 @@ ffmpeg -i input.mp4 -pix_fmt nv12 -f rawvideo pipe:1 \
   | sudo mfc-encode --raw-nv12 -i - --width 1920 --height 1080 --codec h264 -o out.h264
 ```
 
-### Google Tensor Edge TPU (`tpu-ctl`)
+### Google Tensor Edge TPU & On-Device LLM (`tpu-ctl`, `lm-ctl`)
 
-Compiles standard INT8 `.tflite` models on-device for Abrolhos (`chip_type=5`) and runs inference directly over `/dev/abrolhos` without Android Binder or `servicemanager`:
+Compiles standard INT8 `.tflite` models on-device for Abrolhos (`raven`/`oriole`, `chip_type=5`) or Buenos (`rango` Tensor G5) and runs inference directly over `/dev/abrolhos` or `/dev/edgetpu-soc` without Android Binder or `servicemanager`. On Tensor G5 (`rango`), `lm-ctl` additionally runs open-source **LiteRT-LM** `.litertlm` models directly on the Buenos Edge TPU:
 
 ```bash
 # Check TPU status & firmware counters
@@ -251,6 +273,11 @@ sudo tpu-ctl detect-ssd mobiledet_tpu.dgc --meta mobiledet_tpu.json --input phot
 
 # Or launch persistent stdin/stdout binary-frame worker (~3.3 ms/frame, ready for Frigate custom detectors)
 sudo tpu-ctl serve mobiledet_tpu.dgc --power-state 6
+
+# On Tensor G5 (rango): on-device LiteRT-LM LLM inference on the Buenos Edge TPU
+sudo lm-ctl setup
+sudo lm-ctl pull gemma3-1b
+sudo lm-ctl chat /var/lib/headless-lm/models/Gemma3-1B-IT_int8_aot_ekv4096_G5.litertlm
 ```
 
 ### Internal Camera ISP Capture (`camera-ctl`)
@@ -312,12 +339,21 @@ Turn a single Pixel 6 / 6 Pro into a ~1 W AI NVR running stock, unprivileged `gh
 - Streams **1 or 2 user-chosen internal phone cameras simultaneously** (e.g. `--cameras ultrawide,telephoto` or `--cameras rear,front`, or `--no-camera` for external RTSP only) via `camera-ctl stream-multi` → 2× Exynos MFC H.264 (`/dev/video7`) → Frigate's built-in `go2rtc` RTSP server, drawing **0.78 W** (1 camera) or **1.30 W** (2 simultaneous cameras) total SoC ODPM power while running live detection, recording, and Web UI.
 - See [examples/frigate/README.md](examples/frigate/README.md) for sensor specs, benchmarks, and deployment (`sudo bash examples/frigate/setup.sh --cameras ultrawide,telephoto`).
 
+### Example Project: Kismet RF Observer & WIDS ([examples/kismet/](examples/kismet/))
+
+Turn a Sony Xperia 1 IV (`pdx223`), Google Pixel 4 (`flame`), Pixel 6 Pro (`raven`), or Pixel 10 Pro Fold (`rango`) into a low-power wireless device/MAC observer and defensive WIDS running official upstream [Kismet](https://www.kismetwireless.net/) (Debian 13 `trixie` `arm64` APT):
+
+- **Self-contained `--portable` mode (100% internal hardware):** Broadcasts a local WPA2 hotspot on virtual `ap0` (`10.42.0.1/24` via `hostapd` + isolated `dnsmasq` alongside managed `wlan0`) for the Kismet Web UI, feeds internal `iw dev wlan0 scan` AP results into Kismet's Wi-Fi Scanning Mode API (`scanreport` token), enables onboard Bluetooth 5.2 (`hci0`), and pre-provisions random admin + hotspot credentials.
+- **Zero-transmit passive mode (default):** Auto-detects external USB-C OTG Wi-Fi adapters (`wlx*`, using pre-installed `mt76*`/`ath9k_htc`/`rt2800usb`/`rtw88_*` drivers while protecting management `wlan0`), optional USB-C RTL-SDR dongles (`rtl433`/`rtladsb`), and onboard GNSS (`gnss-ctl` → `kismet-gnss.service`), binding `127.0.0.1:2501` for safe SSH-tunnel enrollment.
+- Configures metadata & WIDS-only logging (`log_types=kismet`, `kis_log_packets=false`, `dot11_keep_eapol=false`) and includes a lightweight hardware companion (`kismet-companion.service` + `kismet-tui`) for the Sony Xperia 1 IV RGB notification LED (`flashlight rgb`), physical buttons (`hw-buttons`), SSH/serial TUI, and auto-detected `/dev/fb0`/KMS displays.
+- See [examples/kismet/README.md](examples/kismet/README.md) for deployment (`sudo bash examples/kismet/setup.sh --portable`).
+
 ## Safety & Recovery
 
 - **A/B slot preservation:** Flash `headless-phone` to one slot (`a` or `b`) while keeping the opposite slot as a known-good boot fallback during kernel iteration. Note that `userdata` is shared across slots — returning to stock Android requires wiping/restoring `userdata` with a factory image.
-- **Bootloader anti-rollback warning:** On Google Tensor devices, marking a slot successful (`DEVINFO_FLAG_SUCCESSFUL=1`) causes ABL to advance one-way, device-wide anti-rollback counters (`ap-ar-ns` / `ap-ar-s`) on the next boot. Always keep **both** A/B slots on the same bootloader version (`tools/update-firmware.py` handles this automatically). `mark-boot-ok` refuses to write `devinfo` unless `ssh.service` and a carrier-up global uplink are verified **and** the running bootloader matches `BOOTCTRL_ALLOW_BOOTLOADERS` (kept `BOOTCTRL_BACKEND="none"` on unverified profiles like `oriole`).
-- **Hardware watchdog:** `s3c2410_wdt` loads in Stage 1 initramfs to keep ABL's ~180 s boot watchdog alive and hands off to `systemd` (`RuntimeWatchdogSec=30s`, `RebootWatchdogSec=2min`) so a wedged headless node automatically reboots.
-- **Battery swelling protection:** `charge-limit` configures `google,charger` sysfs limits on boot to cap battery charge between **55% and 70%** for safe 24/7 operation.
+- **Bootloader anti-rollback & A/B slot-success:** On Google Tensor devices, marking a slot successful (`DEVINFO_FLAG_SUCCESSFUL=1`) causes ABL to advance one-way, device-wide anti-rollback counters (`ap-ar-ns` / `ap-ar-s`) on the next boot. Always keep **both** A/B slots on the same bootloader version (`tools/update-firmware.py` handles this automatically). `mark-boot-ok` refuses to write A/B metadata unless `ssh.service` and a carrier-up global uplink are verified **and** the running bootloader matches `BOOTCTRL_ALLOW_BOOTLOADERS` (enabled via `devinfo` on `raven` and active-slot `rango`, via `gpt-ab` on active-slot `flame` `c2f2-0.5-8906123`, and kept `BOOTCTRL_BACKEND="none"` on experimental or non-bootctrl profiles such as `oriole` and `pdx223`).
+- **Hardware watchdog:** `s3c2410_wdt` (GS101), `google_wdt` (Tensor G5 `rango`, dual `/dev/watchdog0` + `/dev/watchdog1`), `qcom_wdt` (Qualcomm mainline `flame`), or `softdog` (`pdx223`) loads in early boot to keep ABL's boot watchdog alive and hands off to `systemd` (`RuntimeWatchdogSec=30s`, `RebootWatchdogSec=2min`) so a wedged headless node automatically reboots.
+- **Battery swelling protection & foldable hinge safety:** `charge-limit` configures `google,charger` sysfs limits on boot to cap battery charge between **55% and 70%** for safe 24/7 operation. On foldables (`rango`), `/etc/headless-phone/logind/90-headless-phone.conf` (symlinked into `/run/systemd/logind.conf.d/90-headless-phone.conf` at early boot via `/etc/tmpfiles.d/90-headless-logind.conf` to preserve OTA allowlist compatibility) sets `HandleLidSwitch=ignore` so closing the hinge (`hall_sensor` `SW_LID`) never suspends the server.
 - **Recovery:** Hold **Volume Down** while rebooting (or use the USB `ttyGS0` serial console) to enter fastboot, switch slots (`fastboot --set-active=<a|b>`), or re-flash a boot image set.
 
 ## Documentation & Layout
@@ -326,12 +362,12 @@ Turn a single Pixel 6 / 6 Pro into a ~1 W AI NVR running stock, unprivileged `gh
 - [docs/architecture.md](docs/architecture.md) — System design, multi-device strategy, boot chain, and hardware notes
 - [docs/device-parity-checklist.md](docs/device-parity-checklist.md) & [AGENTS.md](AGENTS.md) — Required 7-stage feature-parity checklist and contributor/agent invariants for porting new devices
 - [docs/plan.md](docs/plan.md) — Bring-up milestones, verification log, and hardware roadmap
-- `devices/<codename>/` — Per-device kernel/boot profiles (`device.env`, `modules.boot`)
+- `devices/<codename>/` — Per-device kernel/boot profiles (`device.env`, `modules.boot`, `kernel.fragment`) and device guides ([`devices/rango/README.md`](devices/rango/README.md), [`devices/flame/README.md`](devices/flame/README.md), [`devices/pdx223/README.md`](devices/pdx223/README.md))
 - `kernel/`, `initramfs/`, `rootfs/` — Reproducible kernel, Header v4 boot image, and Debian rootfs builders
-- `packages/`, `apt/` — Pixel-aware Debian arm64 package builders (`packages/btop/` patched from upstream `btop v1.4.8` with Mali GPU, Edge TPU, ODPM rail watts, cluster thermal, and USB-PD telemetry) and GPG-signed static APT repository builder (`apt/build_repo.py`) published to GitHub Pages
+- `packages/`, `apt/` — Pixel-aware Debian arm64 package builders (`packages/btop/` patched from upstream `btop v1.4.8` with GS101 Mali / Tensor G5 PowerVR GPU, Edge TPU `abrolhos`/`buenos`, ODPM rail watts, cluster thermal including `BIG_MID`, and USB-PD telemetry) and GPG-signed static APT repository builder (`apt/build_repo.py`) published to GitHub Pages
 - `tools/` — Cross-platform host tools (`flash.py`, `mkconfig.py`, `update-firmware.py`) and pure-C Binder-free shims/workers for Tensor Edge TPU (`tools/tpu/`), Pixel camera ISP (`tools/camera/`), Mali-G78 OpenCL (`tools/gpu/`), AoC USF sensors (`tools/sensors/`), and BCM47765 GNSS (`tools/gnss/`)
 - `web/` — WebUSB browser flasher, first-boot setup installer, reproducible WASM `libext2fs`/`zstd` modules, and Cloudflare Pages Functions release proxy ([web/README.md](web/README.md))
-- `examples/` — End-to-end example projects, including [Frigate NVR on Tensor Edge TPU + internal camera](examples/frigate/)
+- `examples/` — End-to-end example projects, including [Frigate NVR on Tensor Edge TPU + internal camera](examples/frigate/) and [Kismet RF observer & WIDS](examples/kismet/)
 - `tests/` — Unit test suite (`python -m unittest discover -s tests -v`)
 
 ## Licensing
@@ -339,8 +375,8 @@ Turn a single Pixel 6 / 6 Pro into a ~1 W AI NVR running stock, unprivileged `gh
 - **Original `headless-phone` repository:** Build scripts, initramfs `init`, host tools, rootfs overlay units/configs, and documentation authored in this repository are licensed under the [GNU Affero General Public License v3.0 only (`AGPL-3.0-only`)](LICENSE).
 - **Kernel patches (`kernel/patches/`):** Patches targeting the Linux kernel are licensed under **GPL-2.0-only**, matching the Linux kernel.
 - **Published binary artifacts (CI & GitHub Releases):** Prebuilt boot bundles (`headless-phone-boot-<device>.tar.zst`) and Debian rootfs images (`userdata-<device>.simg.zst`) redistribute third-party open-source software under their respective licenses, accompanied by complete corresponding source archives from the same download location:
-  - **Linux kernel, DTBs, and kernel modules (`GPL-2.0-only`):** Built from pinned GrapheneOS `kernel_pixel_6.1` and `kernel_common-6.1` commits plus `kernel/patches/` and `kernel/headless.fragment`. Every CI boot artifact and GitHub Release uploads the complete patched kernel + out-of-tree module + Kleaf build source archive (`kernel-source-<device>.tar.zst`, including resolved `kernel.config`, `build-info.txt`, `VERSIONS.env`, `headless.fragment`, and `patches/`), alongside `SOURCES-AND-LICENSES-boot-<device>.txt` (also embedded inside the boot bundle).
-  - **BusyBox (`GPL-2.0-only` / `GPL-2.0`):** Initramfs embeds Ubuntu Ports `busybox-static:arm64`; its exact matching Debian/Ubuntu source package (`busybox-source-<device>.tar.zst`, containing `.dsc`, `.orig.tar.*`, and `.debian.tar.*`) is uploaded alongside every boot bundle artifact and attached to every GitHub Release.
+  - **Linux kernel, DTBs, and kernel modules (`GPL-2.0-only`):** Built from pinned GrapheneOS `kernel_pixel_6.1` + `kernel_common-6.1` (GS101), `kernel_pixel` `17-qpr2-muzel` + `kernel_common-6.18` (Tensor G5 `rango`, Linux `6.18.66 LTS`), or upstream stable mainline Linux `v7.3.8` (`flame` / `pdx223`) commits plus `kernel/patches/` (`kernel/patches/grapheneos-6.18/` for 6.18; `devices/<codename>/patches/` for mainline) and `kernel/headless.fragment` (+ optional `devices/<codename>/kernel.fragment`). Every CI boot artifact and GitHub Release uploads the complete patched kernel + out-of-tree module + build source archive (`kernel-source-<device>.tar.zst`, including resolved `kernel.config`, `build-info.txt`, `VERSIONS.env`, `headless.fragment`, and `patches/`), alongside `SOURCES-AND-LICENSES-boot-<device>.txt` (also embedded inside the boot bundle).
+  - **BusyBox (`GPL-2.0-only` / `GPL-2.0`) & `e2fsck` (`e2fsprogs`, `GPL-2` / `LGPL-2` / `LGPL-2.1` / `BSD-3-Clause`):** Initramfs embeds Ubuntu Ports `busybox-static:arm64` and pinned `e2fsck-static:arm64` (version & SHA-256 pinned in `kernel/VERSIONS.env` for boot-time ext4 check/repair); complete Debian/Ubuntu copyright files and full license texts (`GPL-2`, `LGPL-2`, `LGPL-2.1`) ship inside every boot bundle under `licenses/`, and their exact matching source packages (`busybox-source-<device>.tar.zst` and `e2fsprogs-source-<device>.tar.zst` covering `e2fsprogs` plus statically linked `util-linux` `libblkid`/`libuuid` and `glibc`) are uploaded alongside every boot bundle artifact and attached to every GitHub Release.
   - **Debian 13 (`trixie`) & Docker Engine (`GPL`/`LGPL`/`Apache-2.0`/`MIT`/`BSD`, plus Debian `non-free-firmware` for `firmware-realtek`):** Every rootfs artifact and GitHub Release includes `rootfs-debian-source-<device>.tar` containing the exact matching Debian `main` source packages (`.dsc`, `.orig.tar.*`, `.debian.tar.*`) for every installed Debian `main` package, plus `SOURCES-AND-LICENSES-rootfs-<device>.txt` containing the complete installed `dpkg` binary-to-source package manifest, Debian `deb-src` URLs, and Apache-2.0 Docker CE upstream source repositories.
   - **Pixel-aware `btop` (`Apache-2.0`):** Preinstalled in fresh rootfs images and published via the GPG-signed `headless-phone` APT repository (`https://dbech.github.io/headless-phone/apt/`). Built from pinned upstream `aristocratos/btop` (`v1.4.8`) plus `packages/btop/src/btop_pixel.hpp` and `packages/btop/patches/` (all `Apache-2.0`).
   - **Proprietary Android `/vendor` and `super` binaries are never redistributed:** stock `/vendor` firmware and bionic runtime files remain on the device's own `super` partition and are read strictly read-only at runtime.

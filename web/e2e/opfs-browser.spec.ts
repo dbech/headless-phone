@@ -75,12 +75,14 @@ test("renders the 3-step installer, gates experimental devices and Frigate, expo
     page.getByRole("contentinfo").getByRole("link", { name: "Docs", exact: true })
   ).toHaveAttribute("href", "https://docs.headless-phone.funnyhat.club/");
 
-  // Step 1: Configure. Verified devices (raven, pdx223) are offered by default; experimental ones stay hidden.
+  // Step 1: Configure. Verified devices (raven, flame, pdx223, rango) are offered by default; experimental ones stay hidden.
   await expect(page.getByRole("heading", { name: "Configure", exact: true })).toBeVisible();
   const deviceSelect = page.getByRole("combobox", { name: "Phone", exact: true });
   await expect(deviceSelect).toHaveValue("raven");
   await expect(deviceSelect.locator("option", { hasText: "Google Pixel 6 Pro (raven)" })).toHaveCount(1);
+  await expect(deviceSelect.locator("option", { hasText: "Google Pixel 4 (flame)" })).toHaveCount(1);
   await expect(deviceSelect.locator("option", { hasText: "Sony Xperia 1 IV (pdx223)" })).toHaveCount(1);
+  await expect(deviceSelect.locator("option", { hasText: "Google Pixel 10 Pro Fold (rango)" })).toHaveCount(1);
   await expect(deviceSelect.locator("option", { hasText: "Google Pixel 6 (oriole)" })).toHaveCount(0);
 
   // Experimental devices stay hidden until explicitly opted into.
@@ -105,9 +107,16 @@ test("renders the 3-step installer, gates experimental devices and Frigate, expo
   await expect(page.getByText("headless-phone-boot-raven.tar.zst")).toBeVisible();
   await expect(page.getByText("userdata-raven.simg.zst")).toBeVisible();
 
-  // First-boot settings + password visibility toggles + Frigate gate for v0.1.0 inside More options.
+  // First-boot settings + Wi-Fi client/AP mode switch + password visibility toggles + Frigate gate for v0.1.0 inside More options.
   await page.getByLabel("Hostname").fill("raven-e2e");
   await page.getByRole("switch", { name: "Wi-Fi" }).check();
+  const wifiModeSelect = page.getByRole("combobox", { name: "Mode", exact: true });
+  await expect(wifiModeSelect).toHaveValue("client");
+  await wifiModeSelect.selectOption("ap");
+  await expect(page.getByRole("combobox", { name: "Band", exact: true })).toHaveValue("2.4ghz");
+  await expect(page.getByLabel("AP IPv4 address", { exact: true })).toHaveAttribute("placeholder", "10.42.0.1/24");
+  await wifiModeSelect.selectOption("client");
+  await expect(page.getByLabel("AP IPv4 address", { exact: true })).toHaveCount(0);
   const pskInput = page.getByLabel("Passphrase", { exact: true });
   await pskInput.fill("sample-wifi-pass");
   await expect(pskInput).toHaveAttribute("type", "password");
@@ -132,6 +141,18 @@ test("renders the 3-step installer, gates experimental devices and Frigate, expo
   await expect(sshPassInput).toHaveValue("sample-ssh-pass");
   await sshPassInput.fill("");
   await expect(page.getByText(/Unavailable on v0\.1\.0/)).toBeVisible();
+  await expect(page.getByRole("switch", { name: /Set up Frigate NVR/ })).toBeDisabled();
+
+  // Pixel 4 (flame) enables external-RTSP Frigate (with Qualcomm Venus 5.4) without internal camera lenses.
+  await deviceSelect.selectOption("flame");
+  const flameFrigateSwitch = page.getByRole("switch", { name: /Set up Frigate NVR/ });
+  await expect(flameFrigateSwitch).toBeEnabled();
+  await flameFrigateSwitch.check();
+  await expect(page.getByRole("combobox", { name: "Cameras", exact: true })).toHaveValue("external-only");
+  await expect(page.getByRole("combobox", { name: "Lenses", exact: true })).toHaveCount(0);
+  await expect(page.getByText(/Pixel 4 \(flame\) Frigate support requires v0\.6\.0\+/)).toBeVisible();
+  await flameFrigateSwitch.uncheck();
+  await deviceSelect.selectOption("raven");
   await expect(page.getByRole("switch", { name: /Set up Frigate NVR/ })).toBeDisabled();
 
   // CLI export.
