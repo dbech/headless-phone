@@ -27,7 +27,10 @@ Follow the phases in order. Keep `xun` experimental until all applicable checks 
   9. `0009-arm64-dts-qcom-xun-use-stock-video-memory-and-firmware.patch` — Reserve the stock 7 MiB video region, select the staged firmware and cap the clock at 300 MHz.
   10. `0010-media-iris-backport-sm6225-ar50-lite-gen2.patch` — Backport the SM6225 maintainer’s Iris driver for AR50 Lite with Gen2 firmware.
   11. `0011-media-iris-adapt-to-7.2.9-and-serialize-startup.patch` — Adapt Iris to 7.2.9 and serialize firmware startup across simultaneous opens.
-  12. `0012-arm64-dts-qcom-sm6225-xun-xiaomi-abl-compat.patch` *(downstream Xiaomi ABL only)* — Adds a `/memory` placeholder that the boot shim fills with ABL's RAM map (4/6/8 GB), and the IDs and nodes ABL looks for in a `vendor_boot` DTB.
+  12. `0012-media-iris-restore-interconnect-and-clock-state-after-idle.patch` — Restore the configuration bus vote and reset the clock request after the last session.
+  13. `0013-media-iris-cover-encoder-slots-and-map-stop-replies.patch` — Size AR50 Lite encoder motion-vector storage for the advertised slot count and match stop replies to the correct queue.
+  14. `0014-media-iris-trace-open-and-runtime-pm-for-ram-test.patch` — Trace opens, suspend and resume during the temporary RAM test.
+  15. `0015-arm64-dts-qcom-sm6225-xun-xiaomi-abl-compat.patch` *(downstream Xiaomi ABL only)* — Adds a `/memory` placeholder that the boot shim fills with ABL's RAM map (4/6/8 GB), and the IDs and nodes ABL looks for in a `vendor_boot` DTB.
 - **Boot shim:** [`devices/xun/shim/`](shim/start.S) — the "kernel" in `boot.img`; starts our kernel with our own DTB and ramdisk. See [README](README.md#boot-shim-and-ram-size).
 - **Zero-blob runtime firmware staging ([`rootfs/overlay/usr/local/sbin/mount-vendor`](../../rootfs/overlay/usr/local/sbin/mount-vendor)):**
   - Mounts stock `super` (`vendor_<slot>`, EROFS) block-level read-only (`ro=1`, `ro,nosuid,nodev,noexec`), plus active-slot `modem_<slot>` and `bluetooth_<slot>` read-only VFAT.
@@ -53,7 +56,7 @@ Follow the phases in order. Keep `xun` experimental until all applicable checks 
 | USB-C Controller | `4e00000.dwc3` (**USB 2.0 High-Speed**, fixed peripheral for Stage 1/2) + `WUSB3801` CC (`4a84000.i2c@0x60`, deferred to Phase 4) | Verify `/dev/ttyGS0` gadget first; wire + verify role switching & VBUS before USB-C Ethernet |
 | Charger / Gauge | BQ2589X (`4a84000.i2c@0x6a`) and stock SH366101 gauge (`4a88000.i2c@0x55`, `ti,bq27421` binding) | Check `power-metrics` for battery current, percentage and voltage while charging from a PC. |
 | Wi-Fi / BT | Qualcomm `WCN3990` SNOC Wi-Fi 5 (`ath10k_snoc` via `remoteproc_mpss` + `tqftpserv` + `rmtfs`) + `WCN3950` UART3 BT (`qcom,wcn3950-bt`, `cmbtfw*.tlv`/`cmnv*.bin`) | Verify `wlan0` and `hci0` after `mount-vendor` |
-| GPU / Video | Adreno 610 (`msm` with `separate_gpu_kms=1` -> `/dev/dri/renderD128`) + AR50 Lite | Verify the render node. [Iris firmware startup](README.md#video-codec) passed in RAM. Encoding and decoding are unverified. |
+| GPU / Video | Adreno 610 (`msm` with `separate_gpu_kms=1` -> `/dev/dri/renderD128`) + AR50 Lite | Verify the render node. [Iris](README.md#video-codec) decoded one H.264 clip exactly in RAM. A later restart remains unexplained. Encoding is unverified. |
 | Display / Backlight | 11" 1200×1920 IPS LCD + `KTZ8866` backlight (`i2c1@0x11`, `hwen` TLMM GPIO 102) | Confirm the backlight goes dark once Debian starts, and that `display-ctl` works |
 | Boot Layout | Android Header v4: `boot` (128 MiB) + `init_boot` (8 MiB) + `vendor_boot` (96 MiB) + `dtbo` (24 MiB) | Sizes read from an 8 GB tablet; compare with your own `fastboot getvar all` |
 | USB Fastboot ID | `18d1:d00d` (Xiaomi Qualcomm ABL fastboot) | Confirm in `lsusb` / Device Manager |
@@ -315,7 +318,7 @@ First verify the DTB, full RAM and eMMC partitions in the Stage 1 USB shell. Wit
 
 Work through every applicable subsystem in [`docs/device-parity-checklist.md`](../../docs/device-parity-checklist.md). Record the commit and redacted results. The following checks require working drivers and real operations on the tablet.
 
-- **Video** — Run the [RAM-only H.264 test](IRIS-TEST.md) with `mfc-decode` and `mfc-encode`. Record frame counts and check the output on the host.
+- **Video** — Follow the [RAM-only resume test](IRIS-TEST.md). Use live host logging and stop after one encoder open and close. Leave streaming off pending investigation of the restart.
 - **Audio** — After a cold boot, confirm that you hear `audio-ctl tone` through the speakers. Run `sudo audio-ctl record --duration 5 -o mic.wav` in a private scratch directory and make a distinct sound near the start and again near the end. Listen locally with `sudo audio-ctl play mic.wav` and confirm both sounds are audible. Check that the mixer and SoundWire power settings return to their original values. Delete the recording and report only the result.
 - **Battery level** — Verify that `power-metrics` reports a percentage that changes as the battery charges or discharges. Check voltage too. On Debian, verify that `sudo os-upgrade status --json` reports both `battery.capacity_percent` and `battery.voltage_uv`.
 

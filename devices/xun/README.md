@@ -22,7 +22,10 @@ Patches under [`patches/`](patches/) keep upstreamable hardware enablement clean
 9. [`0009-arm64-dts-qcom-xun-use-stock-video-memory-and-firmware.patch`](patches/0009-arm64-dts-qcom-xun-use-stock-video-memory-and-firmware.patch) — Reserve the stock 7 MiB video region, select the staged firmware and cap the clock at 300 MHz.
 10. [`0010-media-iris-backport-sm6225-ar50-lite-gen2.patch`](patches/0010-media-iris-backport-sm6225-ar50-lite-gen2.patch) — Backport the SM6225 maintainer’s Iris driver for AR50 Lite with Gen2 firmware.
 11. [`0011-media-iris-adapt-to-7.2.9-and-serialize-startup.patch`](patches/0011-media-iris-adapt-to-7.2.9-and-serialize-startup.patch) — Adapt Iris to 7.2.9 and serialize firmware startup across simultaneous opens.
-12. [`0012-arm64-dts-qcom-sm6225-xun-xiaomi-abl-compat.patch`](patches/0012-arm64-dts-qcom-sm6225-xun-xiaomi-abl-compat.patch) — *(downstream Xiaomi ABL only)* Adds a `/memory` placeholder that the boot shim fills in, plus the IDs and nodes ABL looks for in a `vendor_boot` DTB.
+12. [`0012-media-iris-restore-interconnect-and-clock-state-after-idle.patch`](patches/0012-media-iris-restore-interconnect-and-clock-state-after-idle.patch) — Restore the configuration bus vote and reset the clock request after the last session.
+13. [`0013-media-iris-cover-encoder-slots-and-map-stop-replies.patch`](patches/0013-media-iris-cover-encoder-slots-and-map-stop-replies.patch) — Size AR50 Lite encoder motion-vector storage for the advertised slot count and match stop replies to the correct queue.
+14. [`0014-media-iris-trace-open-and-runtime-pm-for-ram-test.patch`](patches/0014-media-iris-trace-open-and-runtime-pm-for-ram-test.patch) — Trace opens, suspend and resume during the temporary RAM test.
+15. [`0015-arm64-dts-qcom-sm6225-xun-xiaomi-abl-compat.patch`](patches/0015-arm64-dts-qcom-sm6225-xun-xiaomi-abl-compat.patch) — *(downstream Xiaomi ABL only)* Adds a `/memory` placeholder that the boot shim fills in, plus the IDs and nodes ABL looks for in a `vendor_boot` DTB.
 
 ## Boot Shim and RAM Size
 
@@ -76,7 +79,7 @@ sto0ka tested the 8 GB model with `fastboot boot` and a fresh Debian rootfs in a
 | Modem, ADSP and CDSP processors | Works | All `running` |
 | Docker | Works | `docker run hello-world` |
 | Screen | Works | Off by default; `display-ctl on`, `off`, `brightness` and `default on` across a reboot. Read from the backlight chip's registers, not checked by eye |
-| Video codec | Gen2 startup tested in RAM | [Iris](#video-codec) loads manually. Encoding and decoding are unverified. |
+| Video codec | One H.264 clip decoded correctly in RAM | [Iris](#video-codec) loads manually. The tablet later restarted. Encoding remains unverified. |
 | Battery level and charger | PC charging observed | `power-metrics` reported 60%, 3.98 V and +150 to +200 mA at the battery. [On a later Debian boot](https://github.com/dbech/headless-phone/pull/31#issuecomment-7994787724), `os-upgrade status --json` reported 60%, 3.979 V, `Charging` and `battery.ok=true`. A percentage change during one Debian session and wall charging remain unverified. |
 | Speakers and microphone | Playback and sustained capture tested | `audio-ctl tone` and `play` ran. A five-second recording contained an 880 Hz tone near each end. Mixer and TX power settings were restored even on SIGTERM. With the changes through `d533a30`, `tone` and a one-second `record` both exited successfully. Listening to the five-second replay is still pending. |
 | Vibration motor | Absent on the tested 8 GB tablet | [sto0ka found no vibrator in either stock xun overlay or the Android vendor configuration](https://github.com/dbech/headless-phone/pull/31#issuecomment-7991440857). A 1.5 s pulse on PM6125 GPIO 8 produced no vibration. [Notebookcheck](https://www.notebookcheck.net/Xiaomi-Redmi-Pad-SE-Tablet-review-Downgrade-instead-of-improvement.792534.0.html) also reports no motor on the 11-inch model. |
@@ -86,13 +89,15 @@ sto0ka tested the 8 GB model with `fastboot boot` and a fresh Debian rootfs in a
 
 ## Video Codec
 
-On the 8 GB tablet, [sto0ka confirmed that the stock Gen2 firmware acknowledged `SYS_INIT`](https://github.com/dbech/headless-phone/pull/31#issuecomment-7995806857) after the GPLL11 fix. That RAM boot exercised one open by udev at 300 MHz. It did not process a frame. **Encoding and decoding remain unverified.**
+On the 8 GB tablet, [sto0ka first confirmed Gen2 firmware startup](https://github.com/dbech/headless-phone/pull/31#issuecomment-7995806857) with the GPLL11 fix. On [the next RAM boot at `9058807`](https://github.com/dbech/headless-phone/pull/31#issuecomment-7996604623), `mfc-decode` returned all 30 frames of a 640×384 H.264 clip. All 11,059,200 NV12 bytes matched the software reference.
+
+Six idle samples showed `suspended` before the tablet restarted. The saved log ends before the encoder launch marker. There was no persistent panic record. **The cause is unknown and hardware encoding remains unverified.** The raw encoder creates its output file only after both queues start, so the missing file cannot establish whether the command ran.
 
 The [Venus test](https://github.com/dbech/headless-phone/pull/31#issuecomment-7992375385) timed out at `SYS_INIT` even after fixing the 5 MiB reservation and 6 MiB driver limit. Venus speaks Gen1 on this platform. [Both stock images use Gen2](https://github.com/dbech/headless-phone/pull/31#issuecomment-7992634674).
 
 This test branch uses Iris with the stock 7 MiB video region at `0x55b17000`, a 35 MiB ADSP region and reserved gaps on either side of video. The 384 MHz operating point is disabled. The only firmware source is the read-only stock partition via `mount-vendor`. Automatic module loading stays disabled during testing.
 
-Follow the [RAM-only H.264 test](IRIS-TEST.md) for the combined driver and CLI check. Leave the installed system and boot slots alone.
+The [current RAM test](IRIS-TEST.md) checks resume after decoding. Stop after one encoder node open and close. Do not stream on the encoder or repeat the previous test.
 
 ## Zero-Blob Runtime Firmware Staging
 
