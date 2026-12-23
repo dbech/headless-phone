@@ -1,6 +1,6 @@
 # Xiaomi Redmi Pad SE (`xun` / Qualcomm SM6225)
 
-> **Status: Experimental — boots Debian 13 on an 8 GB tablet** (eMMC, Wi-Fi, GPU, zero-blob firmware staging). The 4 and 6 GB models use the same code but are untested.
+> **Status: Experimental — boots Debian 13 on an 8 GB tablet** (see [Hardware Status](#hardware-status)). The 4 and 6 GB models use the same code but are untested.
 > Taking over this port with a physical Xiaomi Redmi Pad SE 11"? Start with **[`BRINGUP-GUIDE.md`](BRINGUP-GUIDE.md)** for the full step-by-step triage, unlock, Stage 1 bring-up, and verification playbook.
 
 Mainline Linux (`sm6225-mainline` `7.2.9`) + bare-metal Debian 13 (`trixie`) arm64 + Docker profile for the **Xiaomi Redmi Pad SE 11"** (2023, codename `xun`, models `23073RPBFG` / `23073RPBFC`, Qualcomm Snapdragon 680 / SM6225 "Khaje", 4/6/8 GiB RAM, 128/256 GiB eMMC 5.1, microSD, Wi-Fi 5).
@@ -52,6 +52,27 @@ sudo display-ctl on --brightness 40   # until the next boot
 sudo display-ctl off
 sudo display-ctl default on           # on at every boot; "off" or "reset" goes back
 ```
+
+## Hardware Status
+
+Tested by sto0ka on the 8 GB model with `fastboot boot`, at `7a414fb` (screen: `8417731`). The rootfs was a fresh `rootfs/build.sh xun` build that ran from a folder on `userdata`.
+
+| Subsystem | Status | Evidence |
+|---|---|---|
+| Boot | Works | `systemctl is-system-running` says `running` after about 30 s, 0 failed units; `SHELL_MODE=1` shell over USB |
+| RAM | Works | `MemTotal` 7748684 kB |
+| eMMC and firmware staging | Works | All partitions found; `mount-vendor` mounts them read-only |
+| Wi-Fi | Works | DHCP, DNS, internet |
+| Bluetooth | Works | `bt-ctl scan` finds 20+ devices (patch `0003`) |
+| GPU | Works | `gpu-ctl info` live checks pass |
+| Modem, ADSP and CDSP processors | Works | All `running` |
+| Docker | Works | `docker run hello-world` |
+| Screen | Works | Off by default; `display-ctl on`, `off`, `brightness` and `default on` across a reboot. Read from the backlight chip's registers, not checked by eye |
+| Video codec | Does not work | See [Video Codec](#video-codec) |
+| Battery, audio, haptics | Not supported yet | Not in the device tree |
+| microSD, buttons, Hall switch, charging | Not tested | |
+| Flashing the full image set, install on `userdata`, start from power-off, OTA, WebUSB | Not tested | |
+| 4 and 6 GB models | Not tested | |
 
 ## Video Codec
 
