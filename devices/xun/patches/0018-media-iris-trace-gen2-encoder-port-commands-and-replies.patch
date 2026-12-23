@@ -1,0 +1,54 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dbech <18214804+dbech@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 15:30:53 +0000
+Subject: [PATCH] media: iris: trace Gen2 encoder port commands and replies
+
+Temporary xun RAM test diagnostics. Record the firmware port and
+reply flags for START and STOP without printing buffer addresses.
+---
+ drivers/media/platform/qcom/iris/iris_hfi_gen2_command.c  | 8 ++++++++
+ drivers/media/platform/qcom/iris/iris_hfi_gen2_response.c | 5 +++++
+ 2 files changed, 13 insertions(+)
+
+diff --git a/drivers/media/platform/qcom/iris/iris_hfi_gen2_command.c b/drivers/media/platform/qcom/iris/iris_hfi_gen2_command.c
+index af104bd..b7efcb7 100644
+--- a/drivers/media/platform/qcom/iris/iris_hfi_gen2_command.c
++++ b/drivers/media/platform/qcom/iris/iris_hfi_gen2_command.c
+@@ -1137,6 +1137,10 @@ static int iris_hfi_gen2_session_start(struct iris_inst *inst, u32 plane)
+ 	if (ret)
+ 		return ret;
+ 
++	if (inst->domain == ENCODER)
++		dev_info(inst->core->dev, "xun-iris encoder START begin port=%u\n",
++			 iris_hfi_gen2_get_port(inst, plane));
++
+ 	iris_hfi_gen2_packet_session_command(inst,
+ 					     HFI_CMD_START,
+ 					     (HFI_HOST_FLAGS_RESPONSE_REQUIRED |
+@@ -1169,6 +1173,10 @@ static int iris_hfi_gen2_session_stop(struct iris_inst *inst, u32 plane)
+ 	 */
+ 	inst->stop_port = iris_hfi_gen2_get_port(inst, plane);
+ 
++	if (inst->domain == ENCODER)
++		dev_info(inst->core->dev, "xun-iris encoder STOP begin port=%u\n",
++			 iris_hfi_gen2_get_port(inst, plane));
++
+ 	iris_hfi_gen2_packet_session_command(inst,
+ 					     HFI_CMD_STOP,
+ 					     (HFI_HOST_FLAGS_RESPONSE_REQUIRED |
+diff --git a/drivers/media/platform/qcom/iris/iris_hfi_gen2_response.c b/drivers/media/platform/qcom/iris/iris_hfi_gen2_response.c
+index f813f74..3df61fa 100644
+--- a/drivers/media/platform/qcom/iris/iris_hfi_gen2_response.c
++++ b/drivers/media/platform/qcom/iris/iris_hfi_gen2_response.c
+@@ -777,6 +777,11 @@ static int iris_hfi_gen2_handle_session_command(struct iris_inst *inst,
+ {
+ 	int ret = 0;
+ 
++	if (inst->domain == ENCODER &&
++	    (pkt->type == HFI_CMD_START || pkt->type == HFI_CMD_STOP))
++		dev_info(inst->core->dev, "xun-iris encoder %s reply port=%u flags=%#x\n",
++			 pkt->type == HFI_CMD_START ? "START" : "STOP", pkt->port, pkt->flags);
++
+ 	switch (pkt->type) {
+ 	case HFI_CMD_OPEN:
+ 		dev_info(inst->core->dev, "xun-iris OPEN reply flags=%#x\n", pkt->flags);
