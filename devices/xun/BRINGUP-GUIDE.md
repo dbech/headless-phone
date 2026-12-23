@@ -16,7 +16,7 @@ Follow the phases in order. Keep `xun` experimental until all applicable checks 
 - **Device profile:** [`devices/xun/device.env`](device.env), [`devices/xun/kernel.fragment`](kernel.fragment), [`devices/xun/modules.boot`](modules.boot) (zero Stage 1 `.ko` modules — eMMC, PM6125, USB-C DWC3, and configfs CDC ACM are built-in `=y`), and [`devices/xun/dtbo-noop.dts`](dtbo-noop.dts) (`qcom,msm-id = <0x206 0x10000>`, `qcom,board-id = <0x20022 0>`, `qcom,pmic-id = <0x2d 0 0 0>`).
 - **Mainline Linux backend (`KERNEL_BACKEND="mainline"`):** Pinned to `sm6225-mainline` Linux **7.2.9** (`https://gitlab.nura.eco/sm6225-mainline/kernels/linux-v.7.2.1.git`, branch `stable-sm6225`, commit `b8463e4b9111517f89da970d1e1145b851ce8d48`).
 - **Cleanly separated kernel patches under [`devices/xun/patches/`](patches/):**
-  1. `0001-arm64-dts-qcom-add-xiaomi-xun-headless-dts.patch` *(upstreamable)* — Adds `arch/arm64/boot/dts/qcom/sm6225-xiaomi-xun.dts` + Makefile entry: eMMC 5.1 (`sdhc_1` / `4744000.mmc`), microSD (`sdhc_2` / `4784000.mmc`, GPIO 88 active-low CD + `sdhci-caps-mask`), fixed-peripheral High-Speed USB-C gadget (`usb_dwc3` for Stage 1/2 `ttyGS0` console), `i2c1` bus with the KTZ8866 backlight (`0x11`, enable GPIO 102), also used for Phase 4 read-only probing of WUSB3801 (`0x60`) and the charger IC (`0x6a`), WCN3990 SNOC Wi-Fi + WCN3950 UART3 Bluetooth (`qcom,wcn3950-bt`), Adreno 610 headless render GPU, Venus 6.0 hardware video codec, ADSP/CDSP/MPSS remoteprocs, physical keys + Hall lid switch, `ramoops@5d000000` pstore, `qcom,pshold` shutdown, and the bootloader's framebuffer as a `simple-framebuffer` (`&mdss`/`&dispcc` left disabled).
+  1. `0001-arm64-dts-qcom-add-xiaomi-xun-headless-dts.patch` *(upstreamable)* — Adds `arch/arm64/boot/dts/qcom/sm6225-xiaomi-xun.dts` + Makefile entry: eMMC 5.1 (`sdhc_1` / `4744000.mmc`), microSD (`sdhc_2` / `4784000.mmc`, GPIO 88 active-low CD + `sdhci-caps-mask`), fixed-peripheral High-Speed USB-C gadget (`usb_dwc3` for Stage 1/2 `ttyGS0` console), `i2c1` bus with the KTZ8866 backlight (`0x11`, enable GPIO 102), also used by the charger in patch `0007`, WCN3990 SNOC Wi-Fi + WCN3950 UART3 Bluetooth (`qcom,wcn3950-bt`), Adreno 610 headless render GPU, Venus 6.0 hardware video codec, ADSP/CDSP/MPSS remoteprocs, physical keys + Hall lid switch, `ramoops@5d000000` pstore, `qcom,pshold` shutdown, and the bootloader's framebuffer as a `simple-framebuffer` (`&mdss`/`&dispcc` left disabled).
   2. `0002-arm64-dts-qcom-sm6225-use-khaje-cluster-idle-states.patch` *(upstreamable)* — Cluster idle state from the stock SM6225 device tree.
   3. `0003-Bluetooth-hci_qca-keep-in-band-sleep-off-on-WCN3950.patch` *(workaround, not upstreamable as is)* — Keeps the Bluetooth controller answering after its firmware is loaded.
   4. `0004-ASoC-codecs-add-Foursemi-FS1815-speaker-amplifier.patch` — Driver for the four FS1815 speaker amplifiers.
@@ -47,7 +47,7 @@ Follow the phases in order. Keep `xun` experimental until all applicable checks 
 | RAM | 4 GB / 6 GB / 8 GB LPDDR4X | The shim reads the RAM map from ABL. Only the 8 GB model has booted in testing. |
 | Storage | Internal eMMC 5.1 (mainline `4744000.mmc`, `mmcblk0` or `mmcblk1`; stock Android `4744000.sdhci`) + microSD (`4784000.mmc`, CD GPIO 88 active-low) | Verify `readlink -f /sys/class/block/mmcblk[01]` contains `4744000.mmc` and `PARTNAME=userdata`, `super`, `modem_<slot>`, `bluetooth_<slot>` |
 | USB-C Controller | `4e00000.dwc3` (**USB 2.0 High-Speed**, fixed peripheral for Stage 1/2) + `WUSB3801` CC (`4a84000.i2c@0x60`, deferred to Phase 4) | Verify `/dev/ttyGS0` gadget first; wire + verify role switching & VBUS before USB-C Ethernet |
-| Charger / Gauge | `BQ2589X`-class IC (`4a84000.i2c@0x6a`, deferred to Phase 4) + `SH366101` fuel gauge (`4a88000.i2c@0x55`) | Identify adapter by sysfs path (`4a84000.i2c`) and run targeted read-only `i2cget` in Phase 4 before adding charger DT node |
+| Charger / Gauge | BQ2589X (`4a84000.i2c@0x6a`) and stock SH366101 gauge (`4a88000.i2c@0x55`, `ti,bq27421` binding) | Check `power-metrics` for battery current, percentage and voltage while charging from a PC. |
 | Wi-Fi / BT | Qualcomm `WCN3990` SNOC Wi-Fi 5 (`ath10k_snoc` via `remoteproc_mpss` + `tqftpserv` + `rmtfs`) + `WCN3950` UART3 BT (`qcom,wcn3950-bt`, `cmbtfw*.tlv`/`cmnv*.bin`) | Verify `wlan0` and `hci0` after `mount-vendor` |
 | GPU / Video | Adreno 610 (`msm` with `separate_gpu_kms=1` -> `/dev/dri/renderD128`) + Venus 6.0 | Verify the render node. The video codec does not work yet: its probe fails and there is no `/dev/video*`, see [README](README.md#video-codec) |
 | Display / Backlight | 11" 1200×1920 IPS LCD + `KTZ8866` backlight (`i2c1@0x11`, `hwen` TLMM GPIO 102) | Confirm the backlight goes dark once Debian starts, and that `display-ctl` works |
@@ -170,7 +170,7 @@ tar --zstd -xf boot-bundle-xun/headless-phone-boot-xun.tar.zst -C out/xun/boot/
 ```bash
 sudo apt-get update && sudo apt-get install -y \
   gcc-aarch64-linux-gnu make device-tree-compiler libelf-dev libssl-dev openssl \
-  lz4 cpio kmod bc bison flex perl python3 git zstd rsync curl
+  lz4 cpio kmod bc bison flex perl python3 git zstd rsync curl m4
 
 # Provision pinned AOSP mkbootimg (do NOT use Ubuntu's apt mkbootimg — it lacks `gki`)
 AOSP_MKBOOTIMG_COMMIT="d2bb0af5ba6d3198a3e99529c97eda1be0b5a093"
@@ -312,8 +312,8 @@ First verify the DTB, full RAM and eMMC partitions in the Stage 1 USB shell. Wit
 Work through every applicable subsystem in [`docs/device-parity-checklist.md`](../../docs/device-parity-checklist.md). Record the commit and redacted results. The following checks require working drivers and real operations on the tablet.
 
 - **Video** — Resolve the [Venus probe failure](README.md#video-codec). Encode a clip with `mfc-encode`, inspect it with `ffprobe`, then decode it with `mfc-decode` and verify the frame count.
-- **Audio** — After a cold boot, confirm that you hear `audio-ctl tone` through the speakers. Run `audio-ctl record --duration 5 -o mic.wav` in a private scratch directory and make a distinct sound near the start and again near the end. Listen locally with `audio-ctl play mic.wav` and confirm both sounds are audible. Check that the mixer and SoundWire power settings return to their original values. Delete the recording and report only the result.
-- **Battery level** — Verify that `power-metrics` reports a percentage that changes as the battery charges or discharges. Check voltage too. The `os-upgrade` battery check needs both `capacity` and `voltage_now`.
+- **Audio** — After a cold boot, confirm that you hear `audio-ctl tone` through the speakers. Run `sudo audio-ctl record --duration 5 -o mic.wav` in a private scratch directory and make a distinct sound near the start and again near the end. Listen locally with `sudo audio-ctl play mic.wav` and confirm both sounds are audible. Check that the mixer and SoundWire power settings return to their original values. Delete the recording and report only the result.
+- **Battery level** — Verify that `power-metrics` reports a percentage that changes as the battery charges or discharges. Check voltage too. On Debian, verify that `sudo os-upgrade status --json` reports both `battery.capacity_percent` and `battery.voltage_uv`.
 
 The [tested 8 GB tablet has no vibration motor](README.md#hardware-status). Skip the haptics test and leave PM6125 GPIO 8 alone.
 
@@ -366,7 +366,7 @@ sudo bash examples/frigate/setup.sh --no-camera --dry-run
 3. **microSD Card-Detect Polarity (`sdhc_2`, GPIO 88):** Configured with `cd-gpios = <&tlmm 88 GPIO_ACTIVE_LOW>` and `sdhci-caps-mask = <0x00000002 0x00000000>` matching the working community `xun` DTS. Verify boot with no card inserted, live insertion, and live removal; adjust polarity if your board revision differs.
 4. **PM6125 Power-Off (`qcom-pon`):** Test `sudo poweroff`. If `poweroff` reboots the tablet instead of powering off (PMIC `PS_HOLD` default reset behavior), check whether `qcom-pon` needs `PON_PS_HOLD_RST_CTL` configured for `SHUTDOWN` before `PS_HOLD` release.
 5. **Audio** — Patch `0007` replaces the APR services of the pinned `sm6225.dtsi` with AudioReach. The four FS1815 amplifiers sit at `0x34` and `0x35` on both `i2c1` and `i2c2`. The card is `SM6225-Xun`, with playback on device 0 and the microphone on device 1 (left channel).
-   - The WCD9370 capture device would suspend after about one second and record zeros from then on. `audio-ctl` keeps it awake while it records and restores the setting afterwards. Other programs need `power/control` set to `on` for `/sys/bus/soundwire/devices/sdw:*:0217:010a:00:3`.
+   - The WCD9370 capture device would suspend after about one second and record zeros from then on. `audio-ctl` keeps it awake while it records and restores the setting afterwards. Recording and loopback need write access to the TX device’s `power/control` when it is set to `auto`. Use `sudo` for those operations.
    - The sound card needs its topology file, which `rootfs/build.sh` builds from [`sound/SM6225-Xun.m4`](sound/SM6225-Xun.m4). `os-upgrade` does not install it, so images from before this change need the full rootfs.
 
 ### Same-slot update, rollback and WebUSB install
