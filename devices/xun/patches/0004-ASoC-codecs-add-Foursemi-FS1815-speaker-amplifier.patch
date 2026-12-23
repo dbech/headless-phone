@@ -7,8 +7,8 @@ From the GPL-2.0-only driver of the redmi_pad_se_xun_linux project.
 ---
  sound/soc/codecs/Kconfig  |   7 +
  sound/soc/codecs/Makefile |   3 +
- sound/soc/codecs/fs1815.c | 317 ++++++++++++++++++++++++++++++++++++++
- 3 files changed, 327 insertions(+)
+ sound/soc/codecs/fs1815.c | 326 ++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 336 insertions(+)
  create mode 100644 sound/soc/codecs/fs1815.c
 
 diff --git a/sound/soc/codecs/Kconfig b/sound/soc/codecs/Kconfig
@@ -42,10 +42,10 @@ index d81724f26..3e2218714 100644
 +obj-$(CONFIG_SND_SOC_FS1815) += snd-soc-fs1815.o
 diff --git a/sound/soc/codecs/fs1815.c b/sound/soc/codecs/fs1815.c
 new file mode 100644
-index 000000000..6edd2d193
+index 000000000..4bf104657
 --- /dev/null
 +++ b/sound/soc/codecs/fs1815.c
-@@ -0,0 +1,317 @@
+@@ -0,0 +1,326 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Foursemi FS1815 smart speaker amplifier (I2C).
@@ -198,9 +198,14 @@ index 000000000..6edd2d193
 +	int ret, i;
 +
 +	ret = fs1815_write(client, FS1815_REG_PWRCTRL, 0x0002);
++	if (ret)
++		return ret;
++	/* Read back to flush the reset request before waiting for the chip. */
 +	fs1815_read(client, FS1815_REG_PWRCTRL, &val);
 +	msleep(15);
-+	fs1815_write(client, FS1815_REG_PWRCTRL, 0x0001);
++	ret = fs1815_write(client, FS1815_REG_PWRCTRL, 0x0001);
++	if (ret)
++		return ret;
 +
 +	for (i = 0; i < 20; i++) {
 +		ret = fs1815_read(client, FS1815_REG_CHIPINI, &val);
@@ -209,6 +214,8 @@ index 000000000..6edd2d193
 +		usleep_range(1000, 2000);
 +	}
 +
++	if (ret)
++		return ret;
 +	dev_err(&client->dev, "chip init did not finish (0x%04x)\n", val);
 +	return -ETIMEDOUT;
 +}
@@ -253,7 +260,9 @@ index 000000000..6edd2d193
 +	if (ret)
 +		return ret;
 +
-+	fs1815_read(client, FS1815_REG_REVID, &revid);
++	ret = fs1815_read(client, FS1815_REG_REVID, &revid);
++	if (ret)
++		return ret;
 +	if (revid == 0x0011) {
 +		ret = fs1815_write(client, 0xbc, 0x9433);
 +		if (ret)

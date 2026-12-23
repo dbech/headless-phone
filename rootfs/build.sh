@@ -416,11 +416,14 @@ if [[ -n "${AUDIOREACH_TPLG_BUILD:-}" ]]; then
   git init -q "${CONF_STAGE}/audioreach-topology"
   git -C "${CONF_STAGE}/audioreach-topology" fetch -q --depth=1 "${AUDIOREACH_TPLG_REPO}" "${AUDIOREACH_TPLG_COMMIT}"
   git -C "${CONF_STAGE}/audioreach-topology" checkout -q FETCH_HEAD
-  m4 -I "${CONF_STAGE}/audioreach-topology" "${REPO_ROOT}/${AUDIOREACH_TPLG_BUILD#*=}" > "${CONF_STAGE}/topology.conf"
+  (
+    cd "${CONF_STAGE}/audioreach-topology"
+    unset M4PATH
+    m4 "${REPO_ROOT}/${AUDIOREACH_TPLG_BUILD#*=}"
+  ) > "${CONF_STAGE}/topology.conf"
   chmod 0644 "${CONF_STAGE}/topology.conf"
-  # alsatplg returns an error for warnings, so check its output file instead.
   TPLG_HOOKS+=(
-    --customize-hook="install -m 0644 '${CONF_STAGE}/topology.conf' \"\$1/tmp/topology.conf\" && install -d -m 0755 \"\$1${TPLG_DST%/*}\" && { chroot \"\$1\" alsatplg -c /tmp/topology.conf -o '${TPLG_DST}' || true; } && rm -f \"\$1/tmp/topology.conf\" && test -s \"\$1${TPLG_DST}\" && chmod 0644 \"\$1${TPLG_DST}\""
+    --customize-hook="install -m 0644 '${CONF_STAGE}/topology.conf' \"\$1/tmp/topology.conf\" && install -d -m 0755 \"\$1${TPLG_DST%/*}\" && chroot \"\$1\" alsatplg -c /tmp/topology.conf -o '${TPLG_DST}' && rm -f \"\$1/tmp/topology.conf\" && test -s \"\$1${TPLG_DST}\" && chmod 0644 \"\$1${TPLG_DST}\""
   )
 fi
 

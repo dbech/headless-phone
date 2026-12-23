@@ -11,13 +11,19 @@ BQ27421) and the BQ2589X charger.
 The sound, amplifier and charger nodes are based on the device tree of
 https://github.com/xushengfeng/redmi_pad_se_xun_linux (GPL-2.0-only).
 ---
- .../arm64/boot/dts/qcom/sm6225-xiaomi-xun.dts | 492 ++++++++++++++++++
- 1 file changed, 492 insertions(+)
+ .../arm64/boot/dts/qcom/sm6225-xiaomi-xun.dts | 493 +++++++++++++++++-
+ 1 file changed, 492 insertions(+), 1 deletion(-)
 
 diff --git a/arch/arm64/boot/dts/qcom/sm6225-xiaomi-xun.dts b/arch/arm64/boot/dts/qcom/sm6225-xiaomi-xun.dts
-index 6444b9dbf..678462630 100644
+index 6444b9dbf..04f14b340 100644
 --- a/arch/arm64/boot/dts/qcom/sm6225-xiaomi-xun.dts
 +++ b/arch/arm64/boot/dts/qcom/sm6225-xiaomi-xun.dts
+@@ -1,4 +1,4 @@
+-// SPDX-License-Identifier: (GPL-2.0-only OR BSD-3-Clause)
++// SPDX-License-Identifier: GPL-2.0-only
+ /*
+  * Device tree for Xiaomi Redmi Pad SE 11" (xun), Qualcomm SM6225 ("Khaje"),
+  * configured for headless-phone bare-metal Linux server operation.
 @@ -21,6 +21,9 @@
  #include <dt-bindings/gpio/gpio.h>
  #include <dt-bindings/input/linux-event-codes.h>
@@ -28,7 +34,7 @@ index 6444b9dbf..678462630 100644
  #include "sm6225.dtsi"
  #include "pm6125.dtsi"
  
-@@ -438,3 +441,492 @@ hall_switch_default: hall-switch-default-state {
+@@ -438,3 +441,491 @@ hall_switch_default: hall-switch-default-state {
  		input-enable;
  	};
  };
@@ -86,7 +92,6 @@ index 6444b9dbf..678462630 100644
 +		ti,boost-voltage = <5000000>;
 +		ti,boost-max-current = <1500000>;
 +		ti,enable-auto-dpdm;
-+		ti,enable-termination;
 +	};
 +};
 +

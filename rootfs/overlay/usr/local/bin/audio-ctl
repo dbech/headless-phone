@@ -858,28 +858,24 @@ def _enable_xun_sdw_power_control(
     """Keep the capture codec awake; the old value goes to `saved_out` before it is changed."""
     path = find_xun_sdw_power_control(glob_pattern)
     if path is None:
-        print(
-            f"[audio-ctl] WARNING: SoundWire TX power control not found ({glob_pattern or XUN_SDW_POWER_CONTROL_GLOB}); "
-            "microphone may runtime-suspend after ~1s",
-            file=sys.stderr,
-        )
-        return
+        raise RuntimeError("SoundWire TX power control missing, cannot keep the xun microphone awake")
     try:
         saved = path.read_text(encoding="utf-8").strip()
     except OSError as exc:
-        print(
-            f"[audio-ctl] WARNING: cannot read {path}: {exc}; microphone may runtime-suspend after ~1s",
-            file=sys.stderr,
-        )
+        raise RuntimeError(f"cannot read SoundWire TX power control {path}: {exc}") from exc
+    if saved == "on":
         return
+    if saved != "auto":
+        raise RuntimeError(f"unexpected SoundWire TX power setting {saved!r} at {path}")
+
+    # An interrupt may arrive between the sysfs write and its return to Python.
+    saved_out.append((path, saved))
     try:
-        saved_out.append((path, saved))
         path.write_text("on", encoding="utf-8")
     except OSError as exc:
-        print(
-            f"[audio-ctl] WARNING: cannot write 'on' to {path}: {exc}; microphone may runtime-suspend after ~1s",
-            file=sys.stderr,
-        )
+        saved_out.pop()
+        hint = " Try running audio-ctl with sudo." if isinstance(exc, PermissionError) else ""
+        raise RuntimeError(f"cannot keep the xun microphone awake via {path}: {exc}.{hint}") from exc
 
 
 def _restore_xun_sdw_power_control(saved: Sequence[tuple[pathlib.Path, str]]) -> None:
@@ -1251,8 +1247,9 @@ def record_audio_file(
                 finally:
                     prev_sigmask = _block_termination_signals()
                     if backend in ("qcom-audioreach", "qcom-xun"):
-                        restore_mixer_controls(card, saved_ctrls)
-                        if backend == "qcom-xun":
+                        try:
+                            restore_mixer_controls(card, saved_ctrls)
+                        finally:
                             _restore_xun_sdw_power_control(saved_sdw_power)
                     else:
                         apply_mixer_controls(card, disable_ctrls, best_effort=True)
@@ -1364,8 +1361,9 @@ def run_loopback_test(
                                 except Exception:
                                     pass
                         if backend in ("qcom-audioreach", "qcom-xun"):
-                            restore_mixer_controls(card, saved_ctrls)
-                            if backend == "qcom-xun":
+                            try:
+                                restore_mixer_controls(card, saved_ctrls)
+                            finally:
                                 _restore_xun_sdw_power_control(saved_sdw_power)
                         else:
                             apply_mixer_controls(card, disable_ctrls, best_effort=True)

@@ -1139,8 +1139,6 @@ class TestHeadlessAudio(unittest.TestCase):
             self.assertEqual(ctl.read_text(encoding="utf-8"), "auto")
 
     def test_qcom_xun_playback_capture_power_control_save_restore(self) -> None:
-        import contextlib
-        import io
         from unittest import mock
 
         with tempfile.TemporaryDirectory() as td:
@@ -1315,28 +1313,23 @@ class TestHeadlessAudio(unittest.TestCase):
                 self.assertEqual(power_file.read_text(encoding="utf-8").strip(), "auto")
                 self.assertEqual(cset_state, initial)
 
-                err = io.StringIO()
-                with (
-                    mock.patch.object(aud_mod, "XUN_SDW_POWER_CONTROL_GLOB", str(root / "missing" / "power" / "control")),
-                    contextlib.redirect_stderr(err),
-                ):
-                    aud_mod.record_audio_file(rec_out, card=0, backend="qcom-xun", duration_s=1)
-                self.assertIn("WARNING", err.getvalue())
-                self.assertIn("SoundWire", err.getvalue())
-                self.assertEqual(cset_state, initial)
+                calls.clear()
+                with mock.patch.object(aud_mod, "XUN_SDW_POWER_CONTROL_GLOB", str(root / "missing")):
+                    with self.assertRaisesRegex(RuntimeError, "SoundWire"):
+                        aud_mod.record_audio_file(rec_out, card=0, backend="qcom-xun", duration_s=5)
+                with mock.patch.object(pathlib.Path, "write_text", side_effect=PermissionError) as write:
+                    with self.assertRaisesRegex(RuntimeError, "sudo"):
+                        aud_mod.record_audio_file(rec_out, card=0, backend="qcom-xun", duration_s=5)
+                    write.assert_called_once_with("on", encoding="utf-8")
+                self.assertFalse(calls)  # No mixer changes or PCM I/O on failure.
+                self.assertEqual(power_file.read_text(encoding="utf-8"), "auto")
 
-                err = io.StringIO()
-                with (
-                    mock.patch.object(
-                        aud_mod.pathlib.Path, "write_text", side_effect=OSError("read-only")
-                    ),
-                    contextlib.redirect_stderr(err),
-                ):
-                    aud_mod.record_audio_file(rec_out, card=0, backend="qcom-xun", duration_s=1)
-                self.assertIn("WARNING", err.getvalue())
-                self.assertIn("cannot write 'on'", err.getvalue())
+                power_file.write_text("on", encoding="utf-8")
+                with mock.patch.object(pathlib.Path, "write_text") as write:
+                    aud_mod.record_audio_file(rec_out, card=0, backend="qcom-xun", duration_s=5)
+                    write.assert_not_called()
+                self.assertTrue(any(c[0] == "arecord" for c in calls))
                 self.assertEqual(cset_state, initial)
-                self.assertEqual(power_file.read_text(encoding="utf-8").strip(), "auto")
 
     def test_qcom_xun_rejects_unsupported_flags(self) -> None:
         import contextlib
