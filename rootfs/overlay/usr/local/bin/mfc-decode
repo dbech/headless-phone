@@ -1207,6 +1207,8 @@ def decode_access_units(
         card_name = cap.card.decode("ascii", errors="replace").rstrip("\x00")
         is_mfc = is_exynos_mfc_driver(driver_name, card_name)
         is_iris = driver_name == "iris_driver"
+        if is_iris and card_name == "Iris Encoder":
+            raise RuntimeError("Selected the Iris Encoder for decoding. Use the Iris Decoder node.")
 
         heap_fd = os.open(dma_heap, os.O_RDWR | O_CLOEXEC)
 

@@ -985,6 +985,20 @@ def is_wave6_device(device: str | None) -> bool:
     return base == "vpu" or base.startswith("vpu")
 
 
+_XUN_ENCODER_ERROR = "Iris encoding is disabled on xun: submitting a frame can freeze and reset the tablet"
+
+
+def _xun_board(sysfs_root: pathlib.Path = pathlib.Path("/sys")) -> bool | None:
+    """Old xun test kernels still expose the unsafe encoder. An unreadable board ID is inconclusive."""
+    try:
+        compat = (sysfs_root / "firmware/devicetree/base/compatible").read_bytes()
+    except OSError:
+        return None
+    if not compat.endswith(b"\0") or not compat.strip(b"\0"):
+        return None
+    return b"xiaomi,xun" in compat.split(b"\0")
+
+
 def discover_video_backends(
     *,
     sysfs_root: pathlib.Path = pathlib.Path("/sys"),
@@ -1013,6 +1027,8 @@ def discover_video_backends(
                 continue
             name_file = entry / "name"
             vname = name_file.read_text(encoding="utf-8", errors="replace").strip() if name_file.is_file() else ""
+            if vname == "qcom-iris-encoder" and _xun_board(sysfs_root) is not False:
+                continue
             drv_link = entry / "device" / "driver"
             driver = ""
             if drv_link.exists():
@@ -1533,6 +1549,9 @@ class ExynosMfcEncoder:
 
     def open(self) -> None:
         """Open V4L2 encoder and DMA-BUF heap, negotiate formats, and start streaming."""
+        xun = _xun_board()
+        if xun:
+            raise RuntimeError(_XUN_ENCODER_ERROR)
         if ctypes.sizeof(ctypes.c_void_p) == 8:
             verify_v4l2_abi_sizes()
         try:
@@ -1559,6 +1578,10 @@ class ExynosMfcEncoder:
             self.driver_name = cap.driver.decode("utf-8", errors="replace").rstrip("\x00")
             self.card_name = cap.card.decode("utf-8", errors="replace").rstrip("\x00")
             self._log(f"opened {self.device}: driver={self.driver_name!r} card={self.card_name!r}")
+
+            # An explicit path or symlink can bypass sysfs discovery, including in containers.
+            if self.driver_name == "iris_driver" and xun is None:
+                raise RuntimeError("Cannot identify the board. Refusing Iris encoding because it can reset xun")
 
             stop_after = self.trace.stop_after if self.trace else None
             if stop_after and (self.driver_name, self.card_name) != ("iris_driver", "Iris Encoder"):
@@ -3159,6 +3182,8 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     try:
+        if _xun_board():
+            raise RuntimeError(_XUN_ENCODER_ERROR)
         if args.raw_nv12:
             return _run_raw_nv12(args, bitrate)
         return _run_ffmpeg_mode(args, bitrate)

@@ -170,6 +170,7 @@ class TestSmfcJpegHelpers(unittest.TestCase):
             ("qcom-venus", "NV12", dec_mod.PIX_FMT_NV12, 1, None),
             ("qcom-venus", "NM12", dec_mod.PIX_FMT_NV12M, 2, None),
             ("iris_driver", "NV12", dec_mod.PIX_FMT_NV12, 1, None),
+            ("iris_driver", "NV12", dec_mod.PIX_FMT_NV12, 1, "Iris Encoder"),
             ("iris_driver", "NV12", dec_mod.PIX_FMT_NV12, 1, "P010"),
             ("iris_driver", "NV12", dec_mod.PIX_FMT_NV12, 1, "V4L2_BUF_FLAG_ERROR"),
         ):
@@ -186,6 +187,8 @@ class TestSmfcJpegHelpers(unittest.TestCase):
                 cap_fmt_selected = [0]
 
                 def fake_open(path: str, _flags: int) -> int:
+                    if failure == "Iris Encoder":
+                        self.assertEqual(path, "/dev/video32")
                     fd = 100 if "video" in path else 101
                     open_fds.add(fd)
                     return fd
@@ -228,6 +231,8 @@ class TestSmfcJpegHelpers(unittest.TestCase):
                         assert isinstance(arg, dec_mod.V4L2Capability)
                         arg.driver = driver.encode()
                         arg.card = b"Iris Decoder" if iris else b"Qualcomm Venus"
+                        if failure == "Iris Encoder":
+                            arg.card = b"Iris Encoder"
                         return 0
                     if req == dec_mod.VIDIOC_SUBSCRIBE_EVENT:
                         self.assertTrue(iris)

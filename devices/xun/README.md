@@ -29,7 +29,8 @@ Patches under [`patches/`](patches/) keep upstreamable hardware enablement clean
 16. [`0016-media-iris-trace-gen2-session-setup-for-ram-test.patch`](patches/0016-media-iris-trace-gen2-session-setup-for-ram-test.patch) — Trace Gen2 session commands and firmware replies during the temporary RAM test.
 17. [`0017-media-iris-handle-encoder-setup-and-stop-failures.patch`](patches/0017-media-iris-handle-encoder-setup-and-stop-failures.patch) — Handle failures during encoder setup and wait for firmware close when a port fails to stop.
 18. [`0018-media-iris-trace-gen2-encoder-port-commands-and-replies.patch`](patches/0018-media-iris-trace-gen2-encoder-port-commands-and-replies.patch) — Trace encoder START and STOP commands, ports and reply flags during the temporary RAM test.
-19. [`0019-arm64-dts-qcom-sm6225-xun-xiaomi-abl-compat.patch`](patches/0019-arm64-dts-qcom-sm6225-xun-xiaomi-abl-compat.patch) — *(downstream Xiaomi ABL only)* Adds a `/memory` placeholder that the boot shim fills in, plus the IDs and nodes ABL looks for in a `vendor_boot` DTB.
+19. [`0019-media-iris-disable-encoder-on-xun.patch`](patches/0019-media-iris-disable-encoder-on-xun.patch) — Register only the decoder on `xun`. Hardware encoding can freeze and reset the tablet.
+20. [`0020-arm64-dts-qcom-sm6225-xun-xiaomi-abl-compat.patch`](patches/0020-arm64-dts-qcom-sm6225-xun-xiaomi-abl-compat.patch) — *(downstream Xiaomi ABL only)* Adds a `/memory` placeholder that the boot shim fills in, plus the IDs and nodes ABL looks for in a `vendor_boot` DTB.
 
 ## Boot Shim and RAM Size
 
@@ -83,7 +84,7 @@ sto0ka tested the 8 GB model with `fastboot boot` and a fresh Debian rootfs in a
 | Modem, ADSP and CDSP processors | All reported `running` | On one boot the [audio services](#audio) were missing even though the ADSP was running. |
 | Docker | Works | `docker run hello-world` |
 | Screen | Works | Off by default; `display-ctl on`, `off`, `brightness` and `default on` across a reboot. Read from the backlight chip's registers, not checked by eye |
-| Video codec | The same H.264 clip decoded correctly on four RAM boots | [Iris](#video-codec) started and stopped the encoder CAPTURE port after idle. An earlier restart remains unexplained. Encoding is unverified. |
+| Video codec | H.264 decoding passed on five RAM boots | [Iris encoding freezes the tablet](IRIS-TEST.md). The driver disables the encoder on `xun`. |
 | Battery level and charger | PC charging observed | `power-metrics` reported 60%, 3.98 V and +150 to +200 mA at the battery. [On a later Debian boot](https://github.com/dbech/headless-phone/pull/31#issuecomment-7994787724), `os-upgrade status --json` reported 60%, 3.979 V, `Charging` and `battery.ok=true`. A percentage change during one Debian session and wall charging remain unverified. |
 | Speakers and microphone | Playback and recording passed | [sto0ka heard speech at both ends of a five-second recording](#audio). Sound card detection at boot has been intermittent. |
 | Vibration motor | Absent on the tested 8 GB tablet | [sto0ka found no vibrator in either stock xun overlay or the Android vendor configuration](https://github.com/dbech/headless-phone/pull/31#issuecomment-7991440857). A 1.5 s pulse on PM6125 GPIO 8 produced no vibration. [Notebookcheck](https://www.notebookcheck.net/Xiaomi-Redmi-Pad-SE-Tablet-review-Downgrade-instead-of-improvement.792534.0.html) also reports no motor on the 11-inch model. |
@@ -101,9 +102,11 @@ The `SM6225-Xun` card appeared automatically on the three preceding boots. On th
 
 ## Video Codec
 
+**Iris is decoder-only on this test branch.** Do not try to encode with older modules. The tablet froze and reset during H.264 encoding in [sto0ka’s final test](https://github.com/dbech/headless-phone/pull/31#issuecomment-8000107876). Patch `0019` prevents registration of the encoder node on `xun`. The guarded build has not been tested on hardware.
+
 On the 8 GB tablet, [sto0ka first confirmed Gen2 firmware startup](https://github.com/dbech/headless-phone/pull/31#issuecomment-7995806857) with the GPLL11 fix. On [the next RAM boot at `9058807`](https://github.com/dbech/headless-phone/pull/31#issuecomment-7996604623), `mfc-decode` returned all 30 frames of a 640×384 H.264 clip. All 11,059,200 NV12 bytes matched the software reference.
 
-Six idle samples showed `suspended` before the tablet restarted. The saved log ends before the encoder launch marker. There was no persistent panic record. **The cause is unknown and hardware encoding remains unverified.** The raw encoder creates its output file only after both queues start, so the missing file cannot establish whether the command ran.
+Six idle samples showed `suspended` before the tablet restarted. The saved log ends before the encoder launch marker. There was no persistent panic record. The first restart cannot be attributed to a particular operation. The raw encoder creates its output file only after both queues start, so the missing file cannot establish whether the command ran.
 
 On [a separate RAM boot at `905459c`](https://github.com/dbech/headless-phone/pull/31#issuecomment-7997493758), sto0ka repeated the exact decode, observed 16 seconds of idle, opened the encoder in 48 ms and closed it. The codec returned to `suspended`. That test stopped before buffer requests or streaming. The earlier gap between the last saved sample and USB loss was roughly eight seconds by host timing. The two-second interval was the log save period.
 
@@ -115,7 +118,7 @@ The [Venus test](https://github.com/dbech/headless-phone/pull/31#issuecomment-79
 
 This test branch uses Iris with the stock 7 MiB video region at `0x55b17000`, a 35 MiB ADSP region and reserved gaps on either side of video. The 384 MHz operating point is disabled. The only firmware source is the read-only stock partition via `mount-vendor`. Automatic module loading stays disabled during testing.
 
-[sto0ka has finished testing on this tablet](https://github.com/dbech/headless-phone/pull/31#issuecomment-7999276663). The [empty queue probe](IRIS-TEST.md) was never run. OUTPUT start and frame submission remain unverified. Tests with queued user buffers on both active ports remain on hold pending a fix for failed firmware shutdown.
+On the [final RAM boot](IRIS-TEST.md), the same H.264 clip matched the reference for a fifth time. Both encoder ports started and stopped with empty queues. A real encode froze after the first raw frame was queued. No further testing is planned on this tablet.
 
 ## Zero-Blob Runtime Firmware Staging
 

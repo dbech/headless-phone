@@ -725,6 +725,8 @@ class TestCliValidationAndFfmpegBuilders(unittest.TestCase):
 class TestMockedMfcEncodeLifecycle(unittest.TestCase):
     def _run_with_driver(self, drv: _FakeMfcDriver):
         stack = contextlib.ExitStack()
+        # Model a different board for the generic V4L2 paths, independent of the host.
+        stack.enter_context(mock.patch.object(mfc, "_xun_board", return_value=False))
         stack.enter_context(mock.patch.object(mfc.os, "open", side_effect=drv.open))
         stack.enter_context(mock.patch.object(mfc.os, "close", side_effect=drv.close))
         stack.enter_context(mock.patch.object(mfc, "_ioctl", side_effect=drv.ioctl))
@@ -1790,6 +1792,73 @@ class TestMockedMfcEncodeLifecycle(unittest.TestCase):
         "--raw-nv12", "--device", "/dev/video1", "--width", "640", "--height", "384",
         "--out-buffers", "2", "--cap-buffers", "3",
     ]
+
+    def test_xun_old_iris_module_is_decoder_only_in_discovery(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            dev = root / "dev"
+            dev.mkdir()
+            compat = root / "firmware/devicetree/base/compatible"
+            compat.parent.mkdir(parents=True)
+            for i, role in enumerate(("decoder", "encoder")):
+                node = "video" + str(i)
+                (dev / node).touch()
+                folder = root / "class/video4linux" / node
+                folder.mkdir(parents=True)
+                (folder / "name").write_text(f"qcom-iris-{role}\n")
+            for data, expected in (
+                (None, None), (b"", None), (b"xiaomi,xun", None),
+                (b"qcom,sm6225\0xiaomi,xun\0", True),
+                (b"xiaomi,xun-other\0qcom,sm6225\0", False),
+            ):
+                with self.subTest(data=data), mock.patch.object(mfc.os, "open") as op:
+                    if data is not None:
+                        compat.write_bytes(data)
+                    self.assertIs(mfc._xun_board(root), expected)
+                    info = mfc.discover_video_backends(
+                        sysfs_root=root, dev_dir=dev, proc_modules=root / "modules", probe_ioctl=True,
+                    )["v4l2_m2m"]
+                    self.assertEqual([d["name"] for d in info["decoders"]], ["qcom-iris-decoder"])
+                    self.assertEqual(len(info["encoders"]), int(expected is False))
+                    op.assert_not_called()
+
+    def test_xun_refuses_encoding_and_all_probes_before_open(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            src = pathlib.Path(td) / "in.nv12"
+            src.write_bytes(b"\0" * (640 * 384 * 3 // 2))
+            dst = pathlib.Path(td) / "out.h264"
+            dst.write_bytes(b"existing")
+            paths = ["-i", str(src), "-o", str(dst)]
+            cases = [
+                [*self._iris_args, *paths],
+                [*self._iris_args, "--trace-ioctls", *paths],
+                ["--raw-nv12", "--width", "640", "--height", "384", *paths],
+                ["--test-pattern", "-o", str(dst)],
+                *[[*self._iris_args, "--stop-after", stage,
+                   *(["-i", str(src)] if stage == "qbuf-output" else [])] for stage in mfc.PROBE_STAGES],
+            ]
+            with (
+                mock.patch.object(mfc, "_xun_board", return_value=True),
+                mock.patch.object(mfc.os, "open") as op,
+                mock.patch.object(mfc.subprocess, "Popen") as popen,
+            ):
+                for argv in cases:
+                    with self.subTest(argv=argv), contextlib.redirect_stderr(io.StringIO()) as err:
+                        self.assertEqual(mfc.main(argv), 1, err.getvalue())
+                        self.assertIn("disabled on xun", err.getvalue())
+                with self.assertRaisesRegex(RuntimeError, "disabled on xun"):
+                    mfc.ExynosMfcEncoder(640, 384, "h264", device="/dev/video1").open()
+                op.assert_not_called()
+                popen.assert_not_called()
+            self.assertEqual(dst.read_bytes(), b"existing")
+
+    def test_iris_explicit_path_without_device_tree_stops_at_querycap(self) -> None:
+        drv = self._iris_driver()
+        with self._run_with_driver(drv), mock.patch.object(mfc, "_xun_board", return_value=None):
+            with self.assertRaisesRegex(RuntimeError, "Cannot identify the board"):
+                mfc.ExynosMfcEncoder(640, 384, "h264", device="/dev/video1").open()
+        self.assertEqual([req for req, _ in drv.calls], [mfc.VIDIOC_QUERYCAP])
+        self.assertFalse(drv.open_fds)
 
     def _run_iris_cli(self, drv, argv, *, name="qcom-iris-encoder", char=True, stderr=None):
         stderr = stderr or io.StringIO()

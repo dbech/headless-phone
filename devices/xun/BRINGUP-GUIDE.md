@@ -34,7 +34,8 @@ Follow the phases in order. Keep `xun` experimental until all applicable checks 
   16. `0016-media-iris-trace-gen2-session-setup-for-ram-test.patch` — Trace Gen2 session commands and firmware replies during the temporary RAM test.
   17. `0017-media-iris-handle-encoder-setup-and-stop-failures.patch` — Handle failures during encoder setup and wait for firmware close when a port fails to stop.
   18. `0018-media-iris-trace-gen2-encoder-port-commands-and-replies.patch` — Trace encoder START and STOP commands, ports and reply flags during the temporary RAM test.
-  19. `0019-arm64-dts-qcom-sm6225-xun-xiaomi-abl-compat.patch` *(downstream Xiaomi ABL only)* — Adds a `/memory` placeholder that the boot shim fills with ABL's RAM map (4/6/8 GB), and the IDs and nodes ABL looks for in a `vendor_boot` DTB.
+  19. `0019-media-iris-disable-encoder-on-xun.patch` — Register only the decoder on `xun`. Hardware encoding can freeze and reset the tablet.
+  20. `0020-arm64-dts-qcom-sm6225-xun-xiaomi-abl-compat.patch` *(downstream Xiaomi ABL only)* — Adds a `/memory` placeholder that the boot shim fills with ABL's RAM map (4/6/8 GB), and the IDs and nodes ABL looks for in a `vendor_boot` DTB.
 - **Boot shim:** [`devices/xun/shim/`](shim/start.S) — the "kernel" in `boot.img`; starts our kernel with our own DTB and ramdisk. See [README](README.md#boot-shim-and-ram-size).
 - **Zero-blob runtime firmware staging ([`rootfs/overlay/usr/local/sbin/mount-vendor`](../../rootfs/overlay/usr/local/sbin/mount-vendor)):**
   - Mounts stock `super` (`vendor_<slot>`, EROFS) block-level read-only (`ro=1`, `ro,nosuid,nodev,noexec`), plus active-slot `modem_<slot>` and `bluetooth_<slot>` read-only VFAT.
@@ -60,7 +61,7 @@ Follow the phases in order. Keep `xun` experimental until all applicable checks 
 | USB-C Controller | `4e00000.dwc3` (**USB 2.0 High-Speed**, fixed peripheral for Stage 1/2) + `WUSB3801` CC (`4a84000.i2c@0x60`, deferred to Phase 4) | Verify `/dev/ttyGS0` gadget first; wire + verify role switching & VBUS before USB-C Ethernet |
 | Charger / Gauge | BQ2589X (`4a84000.i2c@0x6a`) and stock SH366101 gauge (`4a88000.i2c@0x55`, `ti,bq27421` binding) | Check `power-metrics` for battery current, percentage and voltage while charging from a PC. |
 | Wi-Fi / BT | Qualcomm `WCN3990` SNOC Wi-Fi 5 (`ath10k_snoc` via `remoteproc_mpss` + `tqftpserv` + `rmtfs`) + `WCN3950` UART3 BT (`qcom,wcn3950-bt`, `cmbtfw*.tlv`/`cmnv*.bin`) | Verify `wlan0` and `hci0` after `mount-vendor` |
-| GPU / Video | Adreno 610 (`msm` with `separate_gpu_kms=1` -> `/dev/dri/renderD128`) + AR50 Lite | Verify the render node. [Iris](README.md#video-codec) decoded one H.264 clip exactly in RAM. The encoder CAPTURE port started and stopped cleanly after idle. The first restart remains unexplained. Encoding is unverified. |
+| GPU / Video | Adreno 610 (`msm` with `separate_gpu_kms=1` -> `/dev/dri/renderD128`) + AR50 Lite | Verify the render node. [Iris](README.md#video-codec) decoded one H.264 clip exactly on five RAM boots. Encoding can freeze and reset the tablet and is disabled. |
 | Display / Backlight | 11" 1200×1920 IPS LCD + `KTZ8866` backlight (`i2c1@0x11`, `hwen` TLMM GPIO 102) | Confirm the backlight goes dark once Debian starts, and that `display-ctl` works |
 | Boot Layout | Android Header v4: `boot` (128 MiB) + `init_boot` (8 MiB) + `vendor_boot` (96 MiB) + `dtbo` (24 MiB) | Sizes read from an 8 GB tablet; compare with your own `fastboot getvar all` |
 | USB Fastboot ID | `18d1:d00d` (Xiaomi Qualcomm ABL fastboot) | Confirm in `lsusb` / Device Manager |
@@ -322,7 +323,7 @@ First verify the DTB, full RAM and eMMC partitions in the Stage 1 USB shell. Wit
 
 Work through every applicable subsystem in [`docs/device-parity-checklist.md`](../../docs/device-parity-checklist.md). Record the commit and redacted results. The following checks require working drivers and real operations on the tablet.
 
-- **Video** — [H.264 decoding passed on four RAM boots](README.md#video-codec). Encoder testing is paused. The [empty queue probe](IRIS-TEST.md) was never run.
+- **Video** — [H.264 decoding passed on five RAM boots](README.md#video-codec). The driver exposes only the decoder on `xun`. [Hardware encoding freezes the tablet](IRIS-TEST.md). Do not use older encoder builds.
 - **Audio** — [Speaker playback and microphone recording passed](README.md#audio) on the 8 GB tablet. The five-second listening check is complete. Sound card detection at boot has been intermittent.
 - **Battery level** — Verify that `power-metrics` reports a percentage that changes as the battery charges or discharges. Check voltage too. On Debian, verify that `sudo os-upgrade status --json` reports both `battery.capacity_percent` and `battery.voltage_uv`.
 
@@ -347,7 +348,7 @@ sudo bt-ctl scan --duration 5
 # 4. Physical buttons + Hall switch (Power, Vol+, Vol-, SW_LID)
 hw-buttons info
 
-# 5. GPU (Adreno 610 render-only). Iris encoder testing is paused.
+# 5. GPU (Adreno 610 render-only). The Iris encoder is disabled on xun.
 ls -la /dev/dri
 
 # 6. Storage (eMMC 5.1 + microSD — test boot with no card, live insert, and removal!)

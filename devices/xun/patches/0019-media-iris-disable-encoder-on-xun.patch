@@ -1,0 +1,45 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dbech <18214804+dbech@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 16:28:27 +0000
+Subject: [PATCH] media: iris: skip encoder registration on the Redmi Pad SE
+
+An H.264 encode on xun froze the tablet after the first raw frame
+was queued. Keep the encoder inaccessible to every V4L2 client.
+The same tablet successfully decoded on five RAM boots, so keep
+decoder registration intact.
+
+The core is zero-initialized and video_unregister_device(NULL) is
+safe on both probe failure and remove. Other boards retain both
+devices.
+
+Link: https://github.com/dbech/headless-phone/pull/31#issuecomment-8000107876
+---
+ drivers/media/platform/qcom/iris/iris_probe.c | 12 +++++++++---
+ 1 file changed, 9 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/media/platform/qcom/iris/iris_probe.c b/drivers/media/platform/qcom/iris/iris_probe.c
+index 7b0d539..38c6ada 100644
+--- a/drivers/media/platform/qcom/iris/iris_probe.c
++++ b/drivers/media/platform/qcom/iris/iris_probe.c
+@@ -7,4 +7,5 @@
+ #include <linux/interconnect.h>
+ #include <linux/module.h>
++#include <linux/of.h>
+ #include <linux/pm_domain.h>
+ #include <linux/pm_opp.h>
+@@ -348,7 +349,12 @@ static int iris_probe(struct platform_device *pdev)
+ 		goto err_v4l2_unreg;
+ 
+-	ret = iris_register_video_device(core, ENCODER);
+-	if (ret)
+-		goto err_vdev_unreg_dec;
++	/* The first raw frame can freeze and reset the Redmi Pad SE. */
++	if (of_machine_is_compatible("xiaomi,xun")) {
++		dev_warn(dev, "encoder disabled on xun due to system freezes\n");
++	} else {
++		ret = iris_register_video_device(core, ENCODER);
++		if (ret)
++			goto err_vdev_unreg_dec;
++	}
+ 
+ 	platform_set_drvdata(pdev, core);
