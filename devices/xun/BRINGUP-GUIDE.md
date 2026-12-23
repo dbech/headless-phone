@@ -15,8 +15,8 @@ Everything that can be prepared and verified without physical hardware is alread
 - **Mainline Linux backend (`KERNEL_BACKEND="mainline"`):** Pinned to `sm6225-mainline` Linux **7.2.9** (`https://gitlab.nura.eco/sm6225-mainline/kernels/linux-v.7.2.1.git`, branch `stable-sm6225`, commit `b8463e4b9111517f89da970d1e1145b851ce8d48`).
 - **Cleanly separated kernel patches under [`devices/xun/patches/`](patches/):**
   1. `0001-arm64-dts-qcom-add-xiaomi-xun-headless-dts.patch` *(upstreamable)* — Adds `arch/arm64/boot/dts/qcom/sm6225-xiaomi-xun.dts` + Makefile entry: eMMC 5.1 (`sdhc_1` / `4744000.mmc`), microSD (`sdhc_2` / `4784000.mmc`, GPIO 88 active-low CD + `sdhci-caps-mask`), fixed-peripheral High-Speed USB-C gadget (`usb_dwc3` for Stage 1/2 `ttyGS0` console), `i2c1` bus with the KTZ8866 backlight (`0x11`, enable GPIO 102), also used for Phase 4 read-only probing of WUSB3801 (`0x60`) and the charger IC (`0x6a`), WCN3990 SNOC Wi-Fi + WCN3950 UART3 Bluetooth (`qcom,wcn3950-bt`), Adreno 610 headless render GPU, Venus 6.0 hardware video codec, ADSP/CDSP/MPSS remoteprocs, physical keys + Hall lid switch, `ramoops@5d000000` pstore, `qcom,pshold` shutdown, and the bootloader's framebuffer as a `simple-framebuffer` (`&mdss`/`&dispcc` left disabled).
-  2. `0002-arm64-dts-qcom-sm6225-xun-xiaomi-abl-compat.patch` *(downstream Xiaomi ABL only)* — Adds a `/memory` placeholder that the boot shim fills with ABL's RAM map (4/6/8 GB), and the IDs and nodes ABL looks for in a `vendor_boot` DTB.
-  3. `0003-arm64-dts-qcom-sm6225-use-khaje-cluster-idle-states.patch` *(upstreamable)* — Cluster idle state from the stock SM6225 device tree.
+  2. `0002-arm64-dts-qcom-sm6225-use-khaje-cluster-idle-states.patch` *(upstreamable)* — Cluster idle state from the stock SM6225 device tree.
+  3. `0003-arm64-dts-qcom-sm6225-xun-xiaomi-abl-compat.patch` *(downstream Xiaomi ABL only)* — Adds a `/memory` placeholder that the boot shim fills with ABL's RAM map (4/6/8 GB), and the IDs and nodes ABL looks for in a `vendor_boot` DTB.
 - **Boot shim:** [`devices/xun/shim/`](shim/start.S) — the "kernel" in `boot.img`; starts our kernel with our own DTB and ramdisk. See [README](README.md#boot-shim-and-ram-size).
 - **Zero-blob runtime firmware staging ([`rootfs/overlay/usr/local/sbin/mount-vendor`](../../rootfs/overlay/usr/local/sbin/mount-vendor)):**
   - Mounts stock `super` (`vendor_<slot>`, EROFS) block-level read-only (`ro=1`, `ro,nosuid,nodev,noexec`), plus active-slot `modem_<slot>` and `bluetooth_<slot>` read-only VFAT.
@@ -284,7 +284,7 @@ Once Stage 1 (`SHELL_MODE=1`) gives you a clean `headless-initramfs#` shell with
    ls -la /lib/firmware/updates/qcom/sm6225/xiaomi/xun/ /lib/firmware/updates/qca/ /lib/firmware/updates/qcom/venus-6.0/
    docker run --rm hello-world
    ```
-5. Check the screen. It goes dark once Debian starts, backlight included (look at it in a dark room, a lit backlight still glows behind a black picture):
+5. Check the screen. The backlight goes off once Debian starts (check in a dark room: a lit backlight still glows behind a black picture):
    ```bash
    systemctl status 'display-off@*' --no-pager
    sudo display-ctl on && sleep 5 && sudo display-ctl off

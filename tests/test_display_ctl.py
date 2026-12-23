@@ -106,13 +106,26 @@ class TestDisplayCtl(unittest.TestCase):
         self.assertTrue(self.off_log.exists())
         self.assertEqual((self._read(bl / "bl_power"), self._read(fb / "blank")), ("0", "4"))
 
+    def test_off_failure_names_missing_root(self) -> None:
+        self._tablet()
+        self._files(self.root / "dev/dri", card0="")
+        (self.root / "display-off").write_text("raise SystemExit(1)\n", encoding="utf-8")
+        for uid, want in ((1000, "needs root"), (0, "could not power down")):
+            with self.subTest(uid=uid), mock.patch.object(dctl.os, "geteuid", return_value=uid):
+                rc, _, err = self._run("off")
+                self.assertEqual(rc, 1)
+                self.assertIn(want, err)
+
     def test_on_reports_a_panel_it_cannot_bring_back(self) -> None:
         bl, _ = self._tablet()
         self._connector("disabled")
-        rc, _, err = self._run("on")
-        self.assertEqual(rc, 1)
-        self.assertIn("card0-DSI-1", err)
-        self.assertEqual(self._read(bl / "bl_power"), "0")
+        (bl / "bl_power").write_text("4\n", encoding="utf-8")
+        for argv in (("on",), ("on", "--brightness", "50"), ("brightness", "50")):
+            with self.subTest(argv=argv):
+                rc, _, err = self._run(*argv)
+                self.assertEqual(rc, 1)
+                self.assertIn("card0-DSI-1", err)
+                self.assertEqual(self._read(bl / "bl_power"), "4")
 
     def test_no_display_is_an_error_except_for_status(self) -> None:
         self.assertEqual(self._run("status")[0], 0)

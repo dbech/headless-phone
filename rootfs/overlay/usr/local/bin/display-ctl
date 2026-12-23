@@ -182,19 +182,9 @@ def _require_display() -> None:
         raise DisplayError("no display on this device (no backlight, framebuffer or DRM output)")
 
 
-def cmd_brightness(percent: int, device: str | None) -> None:
-    backlights = [bl for bl in list_backlights(device) if bl["max_brightness"]]
-    if not backlights:
-        raise DisplayError("this device has no controllable backlight")
-    for bl in backlights:
-        _set_level(bl, max(1, round(bl["max_brightness"] * percent / 100)) if percent else 0)
-
-
-def cmd_on(percent: int | None, device: str | None) -> None:
-    _require_display()
-    _blank_framebuffers(POWER_ON)
-    # A panel that display-off shut down through its own driver needs a KMS client to
-    # come back, and there is none here: say so rather than claim the screen is on.
+def _require_live_output() -> None:
+    """A panel that display-off shut down through its own driver needs a KMS client to
+    come back, and there is none here: say so rather than claim the screen is on."""
     outputs = [c for c in list_drm_connectors() if c["status"] == "connected"]
     if outputs and all(c["enabled"] == "disabled" for c in outputs):
         names = ", ".join(c["connector"] for c in outputs)
@@ -202,6 +192,22 @@ def cmd_on(percent: int | None, device: str | None) -> None:
             f"{names} is powered down and cannot be re-enabled at runtime; "
             "run `display-ctl default on` and reboot to keep it on"
         )
+
+
+def cmd_brightness(percent: int, device: str | None) -> None:
+    backlights = [bl for bl in list_backlights(device) if bl["max_brightness"]]
+    if not backlights:
+        raise DisplayError("this device has no controllable backlight")
+    if percent:
+        _require_live_output()
+    for bl in backlights:
+        _set_level(bl, max(1, round(bl["max_brightness"] * percent / 100)) if percent else 0)
+
+
+def cmd_on(percent: int | None, device: str | None) -> None:
+    _require_display()
+    _blank_framebuffers(POWER_ON)
+    _require_live_output()
     if percent is not None:
         cmd_brightness(percent, device)
         return
@@ -221,6 +227,8 @@ def cmd_off(device: str | None) -> None:
         # progress goes to stderr so that stdout stays ours (--json).
         display_off = _env_path("HEADLESS_DISPLAY_OFF_BIN", DEFAULT_DISPLAY_OFF_BIN)
         if subprocess.run([sys.executable, str(display_off)], stdout=2, check=False).returncode != 0:
+            if os.geteuid() != 0:
+                raise PermissionError
             raise DisplayError("display-off could not power down every output")
     else:
         for bl in list_backlights():

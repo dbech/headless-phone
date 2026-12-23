@@ -8,7 +8,7 @@ and immediately disabling every CRTC transitions the DSI panel cleanly to Off
 (0 mW on VSYS_PWR_DISPLAY) without requiring any userspace compositor or library.
 
 On a bootloader framebuffer (simpledrm) there is no panel driver behind the CRTC,
-so disabling it only paints the screen black. There the backlight is blanked too.
+so disabling it does not make the screen dark. There the backlight is blanked too.
 """
 
 from __future__ import annotations
@@ -301,10 +301,11 @@ def main(argv: list[str] | None = None) -> int:
         try:
             off, fail = power_off_card(card)
             total_off += off
-            total_failures += fail + blank_backlights(card)
+            total_failures += fail
         except OSError as exc:
             total_failures += 1
             print(f"[display-off] ERROR: failed on {card}: {exc}", file=sys.stderr)
+        total_failures += blank_backlights(card)
 
     print(f"[display-off] powered off {total_off} display connector(s) across {len(cards)} card(s)")
     if total_failures:
