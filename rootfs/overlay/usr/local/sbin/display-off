@@ -261,6 +261,25 @@ def power_off_card(card_path: str) -> tuple[int, int]:
     return turned_off, failures
 
 
+def power_off_backlights() -> tuple[int, int]:
+    """Power down backlights that no DRM panel controls (e.g. an I2C KTZ8866).
+
+    Only bl_power is written, so the brightness is kept for `display-ctl on`.
+    """
+    root = os.path.join(os.environ.get("HEADLESS_SYSFS_ROOT", "/sys"), "class", "backlight")
+    turned_off = 0
+    failures = 0
+    for path in sorted(glob.glob(os.path.join(root, "*", "bl_power"))):
+        try:
+            with open(path, "w", encoding="ascii") as fh:
+                fh.write("4")  # FB_BLANK_POWERDOWN
+            turned_off += 1
+        except OSError as exc:
+            failures += 1
+            print(f"[display-off] ERROR: {path}: {exc}", file=sys.stderr)
+    return turned_off, failures
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="display-off", description="Power off bootloader splash displays via DRM KMS.")
     parser.add_argument(
@@ -298,9 +317,15 @@ def main(argv: list[str] | None = None) -> int:
             total_failures += 1
             print(f"[display-off] ERROR: failed on {card}: {exc}", file=sys.stderr)
 
+    if args.auto:
+        bl_off, bl_fail = power_off_backlights()
+        total_failures += bl_fail
+        if bl_off:
+            print(f"[display-off] powered off {bl_off} backlight(s)")
+
     print(f"[display-off] powered off {total_off} display connector(s) across {len(cards)} card(s)")
     if total_failures:
-        print(f"[display-off] ERROR: {total_failures} DRM operation(s) failed", file=sys.stderr)
+        print(f"[display-off] ERROR: {total_failures} operation(s) failed", file=sys.stderr)
         return 1
     return 0
 

@@ -887,10 +887,10 @@ describe("Device catalog sync & multi-product matching (pdx223 / XQ-CT72)", () =
     expect(xun!.hasVendorBoot).toBe(true);
     expect(xun!.hasDtbo).toBe(true);
     expect(xun!.avbHashFooter).toBe(false);
-    expect(xun!.partitionLimits.boot).toBe(100663296);
+    expect(xun!.partitionLimits.boot).toBe(134217728);
     expect(xun!.partitionLimits.init_boot).toBe(8388608);
     expect(xun!.partitionLimits.vendor_boot).toBe(100663296);
-    expect(xun!.partitionLimits.dtbo).toBe(8388608);
+    expect(xun!.partitionLimits.dtbo).toBe(25165824);
     expect(xun!.bootctrlBackend).toBe("none");
     expect(xun!.allowedBootloaders).toEqual([]);
     expect(xun!.fastbootProducts).toEqual(["xun"]);

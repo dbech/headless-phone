@@ -216,6 +216,27 @@ class TestHeadlessDisplayOff(unittest.TestCase):
                     self.assertEqual(hdo.main(["--auto", "--card", "/dev/dri/card0"]), 0)
                     mock_poc.assert_not_called()
 
+    def test_auto_powers_off_standalone_backlight_only_when_policy_is_off(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            bl = pathlib.Path(td) / "sys" / "class" / "backlight" / "ktz8866-backlight"
+            bl.mkdir(parents=True)
+            disp_conf = pathlib.Path(td) / "display.conf"
+            env = {
+                "HEADLESS_SYSFS_ROOT": str(pathlib.Path(td) / "sys"),
+                "HEADLESS_DEVICE_CONF": str(pathlib.Path(td) / "missing"),
+                "HEADLESS_DISPLAY_CONF": str(disp_conf),
+            }
+            with mock.patch.dict(os.environ, env, clear=False), mock.patch.object(
+                hdo, "power_off_card", return_value=(0, 0)
+            ):
+                for policy, expected in (("1", "0"), ("0", "4")):
+                    disp_conf.write_text(f"DISPLAY_ON={policy}\n", encoding="utf-8")
+                    (bl / "bl_power").write_text("0", encoding="ascii")
+                    (bl / "brightness").write_text("900", encoding="ascii")
+                    self.assertEqual(hdo.main(["--auto", "--card", "/dev/dri/card0"]), 0)
+                    self.assertEqual((bl / "bl_power").read_text(encoding="ascii"), expected)
+                    self.assertEqual((bl / "brightness").read_text(encoding="ascii"), "900")
+
 
 if __name__ == "__main__":
     unittest.main()
