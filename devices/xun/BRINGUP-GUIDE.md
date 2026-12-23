@@ -312,7 +312,7 @@ First verify the DTB, full RAM and eMMC partitions in the Stage 1 USB shell. Wit
 Work through every applicable subsystem in [`docs/device-parity-checklist.md`](../../docs/device-parity-checklist.md). Record the commit and redacted results. The following checks require working drivers and real operations on the tablet.
 
 - **Video** — Resolve the [Venus probe failure](README.md#video-codec). Encode a clip with `mfc-encode`, inspect it with `ffprobe`, then decode it with `mfc-decode` and verify the frame count.
-- **Audio** — After a cold boot, confirm that you hear `audio-ctl tone` through the speakers. Run `sudo audio-ctl record --duration 5 -o mic.wav` in a private scratch directory and make a distinct sound near the start and again near the end. Listen locally with `sudo audio-ctl play mic.wav` and confirm both sounds are audible. Check that the mixer and SoundWire power settings return to their original values. Delete the recording and report only the result.
+- **Audio** — [Speaker playback and microphone recording passed](README.md#audio) on the 8 GB tablet. The five-second listening check is complete. Sound card detection at boot has been intermittent.
 - **Battery level** — Verify that `power-metrics` reports a percentage that changes as the battery charges or discharges. Check voltage too. On Debian, verify that `sudo os-upgrade status --json` reports both `battery.capacity_percent` and `battery.voltage_uv`.
 
 The [tested 8 GB tablet has no vibration motor](README.md#hardware-status). Skip the haptics test and leave PM6125 GPIO 8 alone.
@@ -366,6 +366,7 @@ sudo bash examples/frigate/setup.sh --no-camera --dry-run
 3. **microSD Card-Detect Polarity (`sdhc_2`, GPIO 88):** Configured with `cd-gpios = <&tlmm 88 GPIO_ACTIVE_LOW>` and `sdhci-caps-mask = <0x00000002 0x00000000>` matching the working community `xun` DTS. Verify boot with no card inserted, live insertion, and live removal; adjust polarity if your board revision differs.
 4. **PM6125 Power-Off (`qcom-pon`):** Test `sudo poweroff`. If `poweroff` reboots the tablet instead of powering off (PMIC `PS_HOLD` default reset behavior), check whether `qcom-pon` needs `PON_PS_HOLD_RST_CTL` configured for `SHUTDOWN` before `PS_HOLD` release.
 5. **Audio** — Patch `0007` replaces the APR services of the pinned `sm6225.dtsi` with AudioReach. The four FS1815 amplifiers sit at `0x34` and `0x35` on both `i2c1` and `i2c2`. The card is `SM6225-Xun`, with playback on device 0 and the microphone on device 1 (left channel).
+   - When the card is available, `audio-ctl status` reports `backend=qcom-xun`. On [one Debian boot](README.md#audio), the ADSP reported `running` but QRTR services for node 5 and the GPR devices under `qcom,apr` were missing. The cause is unknown.
    - The WCD9370 capture device would suspend after about one second and record zeros from then on. `audio-ctl` keeps it awake while it records and restores the setting afterwards. Recording and loopback need write access to the TX device’s `power/control` when it is set to `auto`. Use `sudo` for those operations.
    - The sound card needs its topology file, which `rootfs/build.sh` builds from [`sound/SM6225-Xun.m4`](sound/SM6225-Xun.m4). `os-upgrade` does not install it, so images from before this change need the full rootfs.
 

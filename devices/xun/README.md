@@ -69,16 +69,24 @@ sto0ka tested the 8 GB model with `fastboot boot` and a fresh Debian rootfs in a
 | Wi-Fi | Works | DHCP, DNS, internet |
 | Bluetooth | Works | `bt-ctl scan` finds 20+ devices (patch `0003`) |
 | GPU | Works | `gpu-ctl info` live checks pass |
-| Modem, ADSP and CDSP processors | Works | All `running` |
+| Modem, ADSP and CDSP processors | All reported `running` | On one boot the [audio services](#audio) were missing even though the ADSP was running. |
 | Docker | Works | `docker run hello-world` |
 | Screen | Works | Off by default; `display-ctl on`, `off`, `brightness` and `default on` across a reboot. Read from the backlight chip's registers, not checked by eye |
-| Video codec | Does not work | See [Video Codec](#video-codec) |
+| Video codec | Venus does not work in this build | [H.264 decoding passed on a separate Iris branch](#video-codec). Hardware encoding remains unverified. |
 | Battery level and charger | PC charging observed | `power-metrics` reported 60%, 3.98 V and +150 to +200 mA at the battery. [On a later Debian boot](https://github.com/dbech/headless-phone/pull/31#issuecomment-7994787724), `os-upgrade status --json` reported 60%, 3.979 V, `Charging` and `battery.ok=true`. A percentage change during one Debian session and wall charging remain unverified. |
-| Speakers and microphone | Playback and sustained capture tested | `audio-ctl tone` and `play` ran. A five-second recording contained an 880 Hz tone near each end. Mixer and TX power settings were restored even on SIGTERM. With the changes through `d533a30`, `tone` and a one-second `record` both exited successfully. Listening to the five-second replay is still pending. |
+| Speakers and microphone | Playback and recording passed | [sto0ka heard speech at both ends of a five-second recording](#audio). Sound card detection at boot has been intermittent. |
 | Vibration motor | Absent on the tested 8 GB tablet | [sto0ka found no vibrator in either stock xun overlay or the Android vendor configuration](https://github.com/dbech/headless-phone/pull/31#issuecomment-7991440857). A 1.5 s pulse on PM6125 GPIO 8 produced no vibration. [Notebookcheck](https://www.notebookcheck.net/Xiaomi-Redmi-Pad-SE-Tablet-review-Downgrade-instead-of-improvement.792534.0.html) also reports no motor on the 11-inch model. |
 | microSD, buttons, Hall switch | Not tested | |
 | Flashing the full image set, install on `userdata`, start from power-off, OTA, WebUSB | Not tested | |
 | 4 and 6 GB models | Not tested | |
+
+## Audio
+
+On the 8 GB tablet running Debian, [sto0ka heard speech at both ends of a five-second recording](https://github.com/dbech/headless-phone/pull/31#issuecomment-7999185845) made with `audio-ctl record`. The mixer and SoundWire TX power settings returned to their previous values. The recording was deleted.
+
+The `SM6225-Xun` card appeared automatically on the three preceding boots. On the boot used for this test, the ADSP reported `running`, but QRTR listed no services for node 5 and `qcom,apr` registered no GPR devices. The card appeared after sto0ka restarted the ADSP through `remoteproc`. The cause is unknown.
+
+[Earlier tests](https://github.com/dbech/headless-phone/pull/31#issuecomment-7994143038) confirmed an 880 Hz tone near both ends of a five-second recording and restoration of the mixer and TX power settings even on SIGTERM. With the changes through `d533a30`, [`audio-ctl tone` and a one-second recording](https://github.com/dbech/headless-phone/pull/31#issuecomment-7994787724) both exited successfully.
 
 ## Video Codec
 
@@ -88,7 +96,9 @@ The pinned kernel exposes no codec node for `mfc-decode` or `mfc-encode`. The st
 
 The pinned Venus driver speaks Gen1. [sto0ka checked the stock files on read-only `vendor_a`](https://github.com/dbech/headless-phone/pull/31#issuecomment-7992634674). Both the preferred `venus.mbn` (2.6) and the fallback `vpu20_1v.mbn` (2.4) use Gen2.
 
-In [a separate RAM-only test with the Iris driver](https://github.com/dbech/headless-phone/pull/31#issuecomment-7994787724), sto0ka confirmed the staged link pointed to the stock Gen2 firmware. The first open failed while enabling `gcc_video_venus_clk_src` (`-16`), before firmware loading. Gen2 initialization, hardware encoding and hardware decoding remain unverified on xun.
+On [the first Iris diagnostic boot](https://github.com/dbech/headless-phone/pull/31#issuecomment-7994787724), opening the codec failed while enabling `gcc_video_venus_clk_src` (`-16`). After the GPLL11 fix, [the stock Gen2 firmware answered `SYS_INIT`](https://github.com/dbech/headless-phone/pull/31#issuecomment-7995806857). On the separate [Iris test branch](https://github.com/dbech/headless-phone/tree/test/xun-iris), sto0ka decoded the same 30-frame H.264 clip with `mfc-decode` on [four RAM boots](https://github.com/dbech/headless-phone/pull/31#issuecomment-7999276663). Every frame matched the software reference byte for byte.
+
+The [restart at `9058807`](https://github.com/dbech/headless-phone/pull/31#issuecomment-7996604623) remains unexplained. It did not recur on the three later boots, which stopped short of encoding a frame. [At `79307d4`](https://github.com/dbech/headless-phone/pull/31#issuecomment-7998837341), the encoder session opened and closed, and the CAPTURE port started and stopped. OUTPUT start, frame submission and hardware encoding remain unverified. Testing on this tablet has ended.
 
 ## Zero-Blob Runtime Firmware Staging
 
