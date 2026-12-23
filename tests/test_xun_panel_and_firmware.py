@@ -351,7 +351,7 @@ class XunFirmwareTest(unittest.TestCase):
         )
         return types.SimpleNamespace(**{**members, **override})
 
-    def run_main(self, mv, *, user: bool, device: bool = True, touch: int = 1):
+    def run_main(self, mv, *, user: bool, device: bool = True, touch: int = 1, sensors: dict | None = None):
         """main() with everything that needs a tablet replaced."""
         device_node = self.write("fastrpc-adsp") if device else self.tmp / "no-device"
         run = mock.Mock(return_value=subprocess.CompletedProcess([], 0))
@@ -360,7 +360,7 @@ class XunFirmwareTest(unittest.TestCase):
             mock.patch.object(self.mod, "read_boot_device", return_value="1.mmc"),
             mock.patch.object(self.mod, "link_touch_firmware", return_value=touch),
             mock.patch.object(self.mod, "has_user", return_value=user),
-            mock.patch.object(self.mod, "import_sensor_files") as sensors,
+            mock.patch.object(self.mod, "import_sensor_files", **(sensors or {})) as sensors,
             mock.patch.object(self.mod, "ADSP", self.tmp / "adsp"),
             mock.patch.object(self.mod, "FASTRPC_DEVICE", device_node),
             mock.patch.object(self.mod.subprocess, "run", run),
@@ -387,6 +387,133 @@ class XunFirmwareTest(unittest.TestCase):
                 mv = self.mount_vendor(**({"find_unique_part_block_device": find} if find else {}))
                 code, _, sensors = self.run_main(mv, user=True, device=device)
                 self.assertEqual((code, sensors.called), (0, wanted))
+
+    def test_sensor_files_are_checked_again_when_they_exist(self) -> None:
+        (self.tmp / "adsp").mkdir()
+        self.assertTrue(self.run_main(self.mount_vendor(), user=True)[2].called)
+        code, _, _ = self.run_main(self.mount_vendor(), user=True, sensors={"side_effect": RuntimeError("no dsp")})
+        self.assertEqual(code, 1)
+
+    def import_sensors(self, suffix: str = "_a", *, broken: bool = False) -> tuple[bool, list[str]]:
+        """import_sensor_files() with the fake partitions dsp<suffix> and persist."""
+        mounted = []
+
+        def mount(_mv, partition, mountpoint, _boot_device) -> None:
+            mounted.append(partition)
+            shutil.copytree(self.tmp / partition, mountpoint)
+
+        def run(command, **_kwargs):
+            if command[0] == "umount":
+                shutil.rmtree(command[1])
+                pathlib.Path(command[1]).mkdir()
+            elif command[0] == "chown":  # needs root
+                self.assertEqual(command[:3], ["chown", "-R", "fastrpc:fastrpc"])
+                if broken:
+                    raise subprocess.CalledProcessError(1, command)
+            else:
+                subprocess.run(command, check=True)
+
+        state, run_dir = self.tmp / "state", self.tmp / "run"
+        run_dir.mkdir(exist_ok=True)
+        fake = types.SimpleNamespace(run=run, CalledProcessError=subprocess.CalledProcessError)
+        try:
+            with (
+                mock.patch.object(self.mod, "VENDOR", self.tmp / "vendor"),
+                mock.patch.object(self.mod, "ADSP", state / "adsp"),
+                mock.patch.object(self.mod, "STAMP", state / ".stage-stamp.json"),
+                mock.patch.object(self.mod, "RUN", run_dir),
+                mock.patch.object(self.mod, "mount_readonly", mount),
+                mock.patch.object(self.mod, "subprocess", fake),
+            ):
+                mv = self.mount_vendor(read_slot_suffix=mock.Mock(return_value=suffix))
+                return self.mod.import_sensor_files(mv, "1.mmc"), mounted
+        finally:
+            self.assertEqual(list(run_dir.iterdir()), [])
+            self.assertEqual([p.name for p in state.glob(".adsp-*")], [])
+
+    def slot_sources(self) -> pathlib.Path:
+        self.sensor_sources()
+        (self.tmp / "dsp").rename(self.tmp / "dsp_a")
+        self.write("dsp_b/adsp/skel.so", "new code", 1_600_000_005)
+        self.write("dsp_b/adsp/sub/extra.so", "extra", 1_600_000_006)
+        return self.tmp / "state/adsp"
+
+    @unittest.skipUnless(os.name == "posix", "needs chmod and a POSIX file system")
+    def test_first_import_writes_a_stamp(self) -> None:
+        adsp = self.slot_sources()
+        self.assertEqual(self.import_sensors(), (True, ["dsp_a", "persist"]))
+        self.assertEqual((adsp / "dsp/skel.so").read_text(encoding="ascii"), "code")
+        self.assertEqual((adsp / "sensors/registry/accel.cal").read_text(encoding="ascii"), "calibration")
+        self.assertEqual((adsp.stat().st_mode & 0o777, (adsp / "dsp/skel.so").stat().st_mode & 0o777), (0o700, 0o600))
+        stamp = json.loads((self.tmp / "state/.stage-stamp.json").read_text(encoding="ascii"))
+        self.assertEqual(stamp["slot_suffix"], "_a")
+        self.assertRegex(stamp["fingerprint"], r"^[0-9a-f]{64}$")
+        self.assertEqual({p.name for p in (self.tmp / "state").iterdir()}, {"adsp", ".stage-stamp.json"})
+
+    @unittest.skipUnless(os.name == "posix", "needs chmod and a POSIX file system")
+    def test_matching_stamp_skips_the_copy(self) -> None:
+        adsp = self.slot_sources()
+        self.import_sensors()
+        inode = adsp.stat().st_ino
+        with mock.patch.object(self.mod, "copy_sensor_files") as copy:
+            self.assertFalse(self.import_sensors()[0])
+        copy.assert_not_called()
+        self.assertEqual(adsp.stat().st_ino, inode)
+
+    @unittest.skipUnless(sys.platform == "linux", "needs renameat2")
+    def test_slot_switch_refreshes_the_files_and_keeps_the_registry(self) -> None:
+        adsp = self.slot_sources()
+        self.import_sensors("_a")
+        (adsp / "sensors/registry/accel.cal").write_text("calibrated by the owner", encoding="ascii")
+        (adsp / "sensors/registry/new.cal").write_text("made by the ADSP", encoding="ascii")
+        (adsp / "sensors/sns_reg_version").write_text("2", encoding="ascii")
+        self.write("vendor/etc/sensors/config/gyro.json", "added by an update", 1_700_000_000)
+
+        self.assertEqual(self.import_sensors("_b"), (True, ["dsp_b", "persist"]))
+        for path, text in {
+            "dsp/skel.so": "new code",
+            "dsp/sub/extra.so": "extra",
+            "sensors/config/gyro.json": "added by an update",
+            "sensors/registry/accel.cal": "calibrated by the owner",
+            "sensors/registry/new.cal": "made by the ADSP",
+            "sensors/sns_reg_version": "2",
+            "socinfo/soc_id": "518\n",
+        }.items():
+            self.assertEqual((adsp / path).read_text(encoding="ascii"), text, path)
+        self.assertFalse(self.import_sensors("_b")[0])
+        self.assertTrue(self.import_sensors("_a")[0])
+        self.assertEqual((adsp / "dsp/skel.so").read_text(encoding="ascii"), "code")
+        self.assertFalse((adsp / "dsp/sub").exists())
+
+    @unittest.skipUnless(sys.platform == "linux", "needs renameat2")
+    def test_changed_firmware_or_an_unusable_stamp_refreshes_the_files(self) -> None:
+        adsp = self.slot_sources()
+        self.import_sensors()
+        stamp = self.tmp / "state/.stage-stamp.json"
+        for change in (
+            lambda: self.write("vendor/etc/sensors/sns_reg_config", "paths", 1_700_000_000),
+            lambda: self.write("vendor/etc/sensors/config/accel.json", "longer config", 1_600_000_000),
+            lambda: self.write("dsp_a/adsp/skel.so", "patched", 1_600_000_004),
+            lambda: self.write("dsp_a/adsp/new.so", "new", 1_600_000_004),
+            lambda: stamp.write_text("", encoding="ascii"),
+            stamp.unlink,  # tablets that copied the files before there was a stamp
+            lambda: shutil.rmtree(adsp / "sensors/registry"),
+        ):
+            change()
+            if not (adsp / "sensors/registry").exists():
+                stamp.unlink()
+            self.assertTrue(self.import_sensors()[0])
+            self.assertFalse(self.import_sensors()[0])
+            self.assertEqual((adsp / "sensors/registry/accel.cal").read_text(encoding="ascii"), "calibration")
+
+    @unittest.skipUnless(os.name == "posix", "needs chmod and a POSIX file system")
+    def test_failed_refresh_keeps_the_old_files(self) -> None:
+        adsp = self.slot_sources()
+        self.import_sensors("_a")
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.import_sensors("_b", broken=True)
+        self.assertEqual((adsp / "dsp/skel.so").read_text(encoding="ascii"), "code")
+        self.assertFalse(self.import_sensors("_a")[0])
 
     def test_missing_touch_firmware_is_a_failure(self) -> None:
         code, run, _ = self.run_main(self.mount_vendor(), user=False, touch=0)

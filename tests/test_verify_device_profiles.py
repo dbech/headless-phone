@@ -776,7 +776,20 @@ def _arch_attestation(checks: dict[str, object] | None = None, **overrides: obje
         "verified_date": "2026-12-20",
         "verified_by": "test-harness",
         "hardware_units": "Test Device (synthetic fixture)",
+        "kernel_backend": "grapheneos-6.1",
+        "kernel_commit": BASE_VERSIONS["GRAPHENEOS_KERNEL_6_1_COMMIT"],
         "kernel_release": "7.2.9-headless-test",
+        "is_ab_device": True,
+        "boot_header_version": 4,
+        "has_init_boot": False,
+        "has_vendor_boot": True,
+        "has_vendor_kernel_boot": False,
+        "has_dtbo": True,
+        "avb_hash_footer": False,
+        "bootctrl_backend": "none",
+        "bootctrl_allow_slot_switch": False,
+        "fastboot_product": "testdev",
+        "bootloader_versions": ["test-bl-1.0"],
         "notes": "Synthetic Arch attestation.",
         "required_checks": {
             "bootloader_unlocked": True,
@@ -853,6 +866,26 @@ class TestPerDistroGate(unittest.TestCase):
                 self.assert_error(self.validate(f'EXTRA_DTB_FILES="{bad}"'), "invalid EXTRA_DTB_FILES token")
         self.assert_error(self.validate("PANEL_DTBS='$(id).dtb'"), "invalid PANEL_DTBS token")
 
+    def test_panel_dtbs(self) -> None:
+        dtbs = ('DTB_FILES="qcom/a.dtb"', 'EXTRA_DTB_FILES="qcom/b.dtb"')
+        self.assertEqual(self.validate(*dtbs, 'PANEL_DTBS="one=qcom/a.dtb two=qcom/b.dtb"'), [])
+        for value in ("qcom/a.dtb", "=qcom/a.dtb", "one=", "One=qcom/a.dtb", "-one=qcom/a.dtb", "x" * 33 + "=qcom/a.dtb",
+                      "one=/qcom/a.dtb", "one=../a.dtb", "one=qcom/a.dts", "one=two=qcom/a.dtb", "one=qcom/a.dtb,two"):
+            with self.subTest(value=value):
+                self.assert_error(self.validate(*dtbs, f'PANEL_DTBS="{value}"'), "invalid PANEL_DTBS token")
+        errors = self.validate(*dtbs, 'PANEL_DTBS="one=qcom/a.dtb one=qcom/b.dtb"')
+        self.assert_error(errors, "duplicate PANEL_DTBS panel name: 'one'")
+        self.assert_error(self.validate(*dtbs, 'PANEL_DTBS="one=qcom/c.dtb"'), "not declared in DTB_FILES")
+        self.assert_error(self.validate('PANEL_DTBS="one=qcom/a.dtb"'), "not declared in DTB_FILES")
+
+    def test_arch_codename_suffix_is_reserved(self) -> None:
+        for codename, reserved in (("xun-arch", True), ("arch", False), ("xun-arch2", False), ("xunarch", False)):
+            with self.subTest(codename=codename), tempfile.TemporaryDirectory() as td:
+                env = [f'DEVICE_CODENAME="{codename}"', 'DEVICE_NAME="Test"', 'KERNEL_BACKEND="mainline"']
+                dev_dir = _write_synthetic_device(pathlib.Path(td), codename, env)
+                errors = vdp.validate_device_profile_dir(dev_dir, {}, crosscheck_bash=False)
+                self.assertEqual(any("must not end in '-arch'" in e for e in errors), reserved, errors)
+
     def test_arch_status_needs_arch_support_and_a_known_value(self) -> None:
         for status in ("experimental", "verified"):
             with self.subTest(status=status):
@@ -891,16 +924,66 @@ class TestPerDistroGate(unittest.TestCase):
             ("kernel_release", None),
             ("notes", "todo"),
             ("required_checks", []),
+            ("kernel_backend", "mainline"),
+            ("kernel_commit", "deadbeef" * 5),
+            ("boot_header_version", 3),
+            ("boot_header_version", "4"),
+            ("bootctrl_backend", "gpt-ab"),
+            ("fastboot_product", "otherdev"),
+            ("bootloader_versions", []),
+            ("bootloader_versions", "test-bl-1.0"),
+            ("bootloader_versions", [""]),
+            ("bootloader_versions", ["TBD"]),
         ):
             with self.subTest(field=field, bad=bad):
                 self.assert_error(self.arch_verified(_arch_attestation(**{field: bad})), field)
+        for field in (
+            "is_ab_device",
+            "has_init_boot",
+            "has_vendor_boot",
+            "has_vendor_kernel_boot",
+            "has_dtbo",
+            "avb_hash_footer",
+            "bootctrl_allow_slot_switch",
+        ):
+            flipped = not _arch_attestation()[field]
+            with self.subTest(field=field):
+                self.assert_error(self.arch_verified(_arch_attestation(**{field: flipped})), f"distros.arch: {field}=")
         self.assert_error(self.arch_verified(_arch_attestation(), device="other"), "must match codename")
         self.assert_error(self.arch_verified(_arch_attestation(), schema_version=1.0), "schema_version")
+
+    def test_arch_build_fields_are_required_and_follow_the_profile(self) -> None:
+        for field in (
+            "kernel_backend",
+            "kernel_commit",
+            "is_ab_device",
+            "boot_header_version",
+            "has_init_boot",
+            "has_vendor_boot",
+            "has_vendor_kernel_boot",
+            "has_dtbo",
+            "avb_hash_footer",
+            "bootctrl_backend",
+            "bootctrl_allow_slot_switch",
+            "fastboot_product",
+            "bootloader_versions",
+        ):
+            arch = _arch_attestation()
+            del arch[field]
+            with self.subTest(missing=field):
+                # Debian's value at the top level does not stand in for a missing one
+                errors = self.arch_verified(arch, **{field: _arch_attestation()[field]})
+                self.assertTrue(any("distros.arch" in e and field in e for e in errors), errors)
+        # A later change of the profile makes an attestation stale.
+        self.assert_error(self.arch_verified(_arch_attestation(), 'HAS_INIT_BOOT="1"'), "has_init_boot")
+        self.assert_error(self.arch_verified(_arch_attestation(), 'AVB_HASH_FOOTER="1"'), "avb_hash_footer")
+        sku = _arch_attestation(fastboot_product="TEST-SKU")
+        self.assertEqual(self.arch_verified(sku, 'FASTBOOT_PRODUCTS="testdev TEST-SKU"'), [])
 
     def test_arch_non_ab_device_is_cli_only(self) -> None:
         errors = self.arch_verified(_arch_attestation(), 'IS_AB_DEVICE="0"')
         self.assert_error(errors, "webusb_install_verified must be boolean false")
-        cli_only = _arch_attestation({"webusb_install_verified": False})
+        cli_only = _arch_attestation({"webusb_install_verified": False}, is_ab_device=False)
         self.assertEqual(self.arch_verified(cli_only, 'IS_AB_DEVICE="0"'), [])
 
     def test_arch_and_debian_verified_with_bootctrl(self) -> None:
@@ -916,10 +999,12 @@ class TestPerDistroGate(unittest.TestCase):
             record = _make_valid_verified_record(distros={"arch": arch})
             return self.validate(*env, 'ARCH_VERIFICATION_STATUS="verified"', record=record)
 
-        self.assertEqual(both(_arch_attestation(checks)), [])
+        bootctrl: dict[str, object] = {"bootctrl_backend": "devinfo", "bootctrl_allow_slot_switch": True}
+        self.assertEqual(both(_arch_attestation(checks, **bootctrl)), [])
         self.assert_error(both(_arch_attestation()), "ab_bootctrl_verified must be boolean true")
         self.assert_error(
-            both(_arch_attestation(checks, bootloader_versions=["other-bl"])), "distros.arch: BOOTCTRL_ALLOW_BOOTLOADERS"
+            both(_arch_attestation(checks, **bootctrl, bootloader_versions=["other-bl"])),
+            "distros.arch: BOOTCTRL_ALLOW_BOOTLOADERS",
         )
         # Debian's record alone never promotes Arch, and does not have to mention it.
         self.assertEqual(self.validate(*env, record=_make_valid_verified_record()), [])
@@ -965,6 +1050,10 @@ class TestPerDistroGate(unittest.TestCase):
             "ARCH_DEVICES_JSON='[]'\n",
             'ARCH_DEVICES_JSON="[]"\n',
             "ARCH_DEVICES_JSON='[\"alpha\"]'  # verified\n",
+            "export ARCH_DEVICES_JSON='[\"alpha\"]'\n",
+            "export ARCH_DEVICES_JSON='[]'\n",
+            "# ARCH_DEVICES_JSON='[\"beta\"]'\n",
+            'echo "arch_devices=${ARCH_DEVICES_JSON}"\n',
         ):
             with self.subTest(line=line):
                 self.assertEqual(self.ci_errors(line), [])
@@ -974,6 +1063,12 @@ class TestPerDistroGate(unittest.TestCase):
             ("ARCH_DEVICES_JSON='[\"nosuch\"]'\n", "'nosuch', which has no 'arch'"),
             ("ARCH_DEVICES_JSON='[alpha]'\n", "invalid ARCH_DEVICES_JSON"),
             ('ARCH_DEVICES_JSON="$(list_devices)"\n', "single-quoted JSON array literal"),
+            ("export ARCH_DEVICES_JSON='[\"beta\"]'\n", "unverified device 'beta'"),
+            ("  export  ARCH_DEVICES_JSON='[\"gamma\"]'\n", "'gamma', which has no 'arch'"),
+            ("ARCH_DEVICES_JSON+='[\"alpha\"]'\n", "single-quoted JSON array literal"),
+            ("export ARCH_DEVICES_JSON+='[\"beta\"]'\n", "single-quoted JSON array literal"),
+            ("declare -x ARCH_DEVICES_JSON='[\"beta\"]'\n", "single-quoted JSON array literal"),
+            ("true && ARCH_DEVICES_JSON='[\"beta\"]'\n", "single-quoted JSON array literal"),
         ):
             with self.subTest(line=line):
                 errors = self.ci_errors(line)
@@ -996,6 +1091,30 @@ class TestPerDistroGate(unittest.TestCase):
         self.assertEqual(self.ci_errors(script.format(op="==", default="[]")), [])
         self.assertEqual(len(self.ci_errors(script.format(op="==", default='["beta"]'))), 1)
         self.assertEqual(len(self.ci_errors(script.format(op="!=", default="[]"))), 2)
+
+    def test_check_ci_arch_devices(self) -> None:
+        for value, text in (
+            ("[]", None),
+            ('["alpha"]', None),
+            ('["alpha","beta"]', "unverified device 'beta'"),
+            ('["gamma"]', "'gamma', which has no 'arch'"),
+            ('["nosuch"]', "'nosuch', which has no 'arch'"),
+            ("[1]", "1, which has no 'arch'"),
+            ("", "invalid ARCH_DEVICES_JSON"),
+            ('"alpha"', "must be a JSON array"),
+            ("{}", "must be a JSON array"),
+            ("null", "must be a JSON array"),
+        ):
+            with self.subTest(value=value):
+                errors = vdp.validate_ci_arch_devices_json(value, {"alpha": "verified", "beta": "experimental"})
+                self.assertEqual(len(errors), 1 if text else 0, errors)
+                if text:
+                    self.assertIn(text, errors[0])
+        for value, code in (("[]", 0), ('["xun"]', 1), ('["raven"]', 1), ("null", 1)):
+            with self.subTest(value=value), contextlib.redirect_stderr(io.StringIO()) as err:
+                args = ["--repo-root", str(REPO_ROOT), "--check-ci-arch-devices", value]
+                self.assertEqual(vdp.main(args), code)
+                self.assertEqual("--check-ci-arch-devices: " in err.getvalue(), bool(code))
 
     def test_summary_shows_the_arch_status(self) -> None:
         with tempfile.TemporaryDirectory() as td:

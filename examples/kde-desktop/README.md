@@ -45,7 +45,7 @@ sudo bash examples/kde-desktop/setup.sh --uninstall
 sudo reboot
 ```
 
-This disables SDDM, removes its configuration and the unchanged files in `/etc/skel`, turns the screen off at boot and restores `multi-user.target`. Packages, your files and `~/.config` stay. To remove the main packages as well, look at the list `pacman` shows before you confirm:
+This disables SDDM and `iio-sensor-proxy`, removes the SDDM configuration and the unchanged files in `/etc/skel`, turns the screen off at boot and restores `multi-user.target`. Packages, your files and `~/.config` stay, and `hexagonrpcd` stays enabled, because the `xun` image enables it itself. To remove the main packages as well, look at the list `pacman` shows before you confirm:
 
 ```bash
 sudo pacman -Rns plasma-desktop plasma-workspace sddm sddm-kcm

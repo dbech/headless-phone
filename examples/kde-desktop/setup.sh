@@ -196,6 +196,9 @@ uninstall() {
   if [[ "${DRY_RUN}" == "1" ]] || systemctl cat sddm.service >/dev/null 2>&1; then
     run systemctl disable sddm.service
   fi
+  if [[ "${DRY_RUN}" == "1" ]] || systemctl cat iio-sensor-proxy.service >/dev/null 2>&1; then
+    run systemctl disable iio-sensor-proxy.service || warn "could not disable iio-sensor-proxy.service"
+  fi
   run rm -f "${SDDM_CONF}"
   for src in "${SKEL_SRC}"/*; do
     if cmp -s "${src}" "${SKEL_DST}/${src##*/}"; then run rm -f "${SKEL_DST}/${src##*/}"; fi

@@ -137,6 +137,7 @@ class TestKdeSetup(unittest.TestCase):
         plan = self.plan("--uninstall")
         for command in (
             "systemctl disable sddm.service",
+            "systemctl disable iio-sensor-proxy.service",
             "rm -f /etc/sddm.conf.d/10-headless-kde.conf",
             "systemctl set-default multi-user.target",
         ):

@@ -410,6 +410,11 @@ Debian and Arch are promoted separately. The steps below are for Debian. For Arc
 
 Once live hardware testing succeeds, follow Stage 7 for promotion. Same-slot OTA can keep `BOOTCTRL_BACKEND="none"`. Enabling `gpt-ab` requires separate hardware qualification, including read-only inspection with `sudo mark-boot-ok --backend gpt-ab --inspect`, controlled write and read-back tests, and pinning the tested bootloader version.
 
+Two more checks are needed on the tablet before promotion:
+
+- [ ] **Touch after a headless boot:** boot with the screen off (`sudo display-ctl default off`, then reboot). Run `sudo display-ctl on` and verify that the touchscreen still delivers events. `ft8203-spi` uploads its firmware in `probe()`, before it registers as a panel follower, so the controller may not recover from the panel's power cycle.
+- [ ] **BOE panel:** on a tablet with that panel, verify that `PANEL=boe` images show a picture and that touch works. Nothing stops a boot image for the wrong panel yet: add panel-mismatch checks to `os-upgrade` and `tools/flash.py` before BOE images go into a release.
+
 1. Update [`devices/xun/device.env`](device.env) with any reconciled partition sizes, `FASTBOOT_PRODUCTS`, kernel patches, and `BOOTCTRL_*` settings.
 2. Record the live results in `devices/xun/hardware-verification.json`, set `DEVICE_VERIFICATION_STATUS="verified"` in `device.env`, update `statusLabel`/`statusSummary` in [`web/scripts/sync-devices.mjs`](../../web/scripts/sync-devices.mjs), and run `python3 tools/verify_device_profiles.py && (cd web && pnpm run sync-devices)`. A real browser WebUSB install has to pass first (see [`AGENTS.md`](../../AGENTS.md)).
 3. Add `xun` to the default matrix in [`.github/workflows/ci.yml`](../../.github/workflows/ci.yml) (every default `DEVICES_JSON`).

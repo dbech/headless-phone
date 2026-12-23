@@ -25,6 +25,17 @@ stage_device_config() {
   printf '%s\n' "${DEVICE}" > "${CONF_STAGE}/device"
   printf '%s\n' "${DEFAULT_USER}" > "${CONF_STAGE}/factory-user"
   local DEFAULT_HAS_VENDOR_BOOT="0" mod
+  local bootctrl_backend="${BOOTCTRL_BACKEND:-none}"
+  local bootctrl_bootloaders="${BOOTCTRL_ALLOW_BOOTLOADERS:-}"
+  local bootctrl_abl="${BOOTCTRL_ALLOW_ABL_SHA256:-}" bootctrl_xbl="${BOOTCTRL_ALLOW_XBL_SHA256:-}"
+  local bootctrl_slot_switch="${BOOTCTRL_ALLOW_SLOT_SWITCH:-1}"
+  # BOOTCTRL_* in device.env is qualified on Debian. Arch gets no bootloader
+  # writes until it has passed its own hardware tests.
+  if [[ "${DISTRO}" == arch && "${ARCH_VERIFICATION_STATUS:-experimental}" != verified ]]; then
+    bootctrl_backend="none"
+    bootctrl_bootloaders="" bootctrl_abl="" bootctrl_xbl=""
+    bootctrl_slot_switch="0"
+  fi
   if (( ${BOOT_HEADER_VERSION:-4} >= 3 )); then
     DEFAULT_HAS_VENDOR_BOOT="1"
   fi
@@ -45,12 +56,12 @@ stage_device_config() {
     printf 'CHARGE_LIMIT_ENABLED=%s\n' "${CHARGE_LIMIT_ENABLED:-1}"
   } > "${CONF_STAGE}/device.conf"
   {
-    printf 'BOOTCTRL_BACKEND=%s\n' "${BOOTCTRL_BACKEND:-none}"
+    printf 'BOOTCTRL_BACKEND=%s\n' "${bootctrl_backend}"
     printf 'BOOT_DEVICE=%s\n' "${BOOT_DEVICE:-}"
-    printf 'BOOTCTRL_ALLOW_BOOTLOADERS=%s\n' "${BOOTCTRL_ALLOW_BOOTLOADERS:-}"
-    printf 'BOOTCTRL_ALLOW_ABL_SHA256=%s\n' "${BOOTCTRL_ALLOW_ABL_SHA256:-}"
-    printf 'BOOTCTRL_ALLOW_XBL_SHA256=%s\n' "${BOOTCTRL_ALLOW_XBL_SHA256:-}"
-    printf 'BOOTCTRL_ALLOW_SLOT_SWITCH=%s\n' "${BOOTCTRL_ALLOW_SLOT_SWITCH:-1}"
+    printf 'BOOTCTRL_ALLOW_BOOTLOADERS=%s\n' "${bootctrl_bootloaders}"
+    printf 'BOOTCTRL_ALLOW_ABL_SHA256=%s\n' "${bootctrl_abl}"
+    printf 'BOOTCTRL_ALLOW_XBL_SHA256=%s\n' "${bootctrl_xbl}"
+    printf 'BOOTCTRL_ALLOW_SLOT_SWITCH=%s\n' "${bootctrl_slot_switch}"
   } > "${CONF_STAGE}/bootctrl.conf"
   {
     printf 'WIFI_MODULE=%s\n' "${WIFI_MODULE:-}"
@@ -75,6 +86,17 @@ stage_device_config() {
   fi
 }
 
+# Print the services of an overlay that can be enabled: they have [Install] and are no templates.
+overlay_services() {
+  local units="$1/etc/systemd/system" unit
+  [[ -d "${units}" ]] || return 0
+  while IFS= read -r unit; do
+    if [[ "${unit}" != *@.service ]] && grep -q '^\[Install\]' "${unit}"; then
+      printf '%s\n' "${unit##*/}"
+    fi
+  done < <(find "${units}" -maxdepth 1 -type f -name '*.service' | LC_ALL=C sort)
+}
+
 load_device_profile() {
   if ! [[ "${DEVICE}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
     echo "ERROR: invalid device name '${DEVICE}'" >&2
@@ -85,7 +107,7 @@ load_device_profile() {
     echo "ERROR: unknown device '${DEVICE}' (missing ${DEVICE_ENV})" >&2
     exit 1
   fi
-  unset SUPPORTED_DISTROS
+  unset SUPPORTED_DISTROS ARCH_VERIFICATION_STATUS
   # shellcheck source=/dev/null
   source "${REPO_ROOT}/kernel/VERSIONS.env"
   if [[ "${DISTRO}" == debian ]]; then
@@ -304,15 +326,11 @@ tar -C "${REPO_ROOT}/rootfs/overlay" --exclude='__pycache__' --exclude='*.pyc' -
 DEVICE_OVERLAY="${REPO_ROOT}/devices/${DEVICE}/overlay"
 if [[ -d "${DEVICE_OVERLAY}" ]]; then
   tar -C "${DEVICE_OVERLAY}" --exclude='__pycache__' --exclude='*.pyc' -rf "${CONF_STAGE}/overlay.tar" .
-  if [[ -d "${DEVICE_OVERLAY}/etc/systemd/system" ]]; then
-    while IFS= read -r svc_file; do
-      svc_name="$(basename "${svc_file}")"
-      if [[ "${svc_name}" != *@.service ]] && grep -q '^\[Install\]' "${svc_file}"; then
-        ENABLE_SERVICES="${ENABLE_SERVICES} ${svc_name}"
-      fi
-    done < <(find "${DEVICE_OVERLAY}/etc/systemd/system" -maxdepth 1 -type f -name '*.service' | LC_ALL=C sort)
-  fi
 fi
+mapfile -t DEVICE_SERVICES < <(overlay_services "${DEVICE_OVERLAY}")
+for svc in "${DEVICE_SERVICES[@]}"; do
+  ENABLE_SERVICES="${ENABLE_SERVICES} ${svc}"
+done
 install -m 0755 "${REPO_ROOT}/rootfs/overlay/usr/local/sbin/apt-repo-sync" "${CONF_STAGE}/apt-repo-sync"
 install -m 0644 "${MODULES_TAR}" "${CONF_STAGE}/modules.tar.zst"
 chmod 0644 "${CONF_STAGE}/overlay.tar"
@@ -498,6 +516,9 @@ SYSTEM_BUNDLE_ARGS=(
 if [[ -d "${DEVICE_OVERLAY}" ]]; then
   SYSTEM_BUNDLE_ARGS+=(--extra-overlay-dir "${DEVICE_OVERLAY}")
 fi
+for svc in "${DEVICE_SERVICES[@]}"; do
+  SYSTEM_BUNDLE_ARGS+=(--enable-service "${svc}")
+done
 if [[ -n "${HEADLESS_VERSION:-}" ]]; then
   SYSTEM_BUNDLE_ARGS+=(--version "${HEADLESS_VERSION}")
 fi

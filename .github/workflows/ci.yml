@@ -90,6 +90,7 @@ jobs:
         env:
           INPUT_DEVICE: ${{ inputs.device }}
           INPUT_DISTRO: ${{ inputs.distro }}
+          INPUT_PANEL: ${{ inputs.panel }}
           INPUT_BUILD_MODE: ${{ inputs.build_mode }}
           GITHUB_EVENT_BEFORE: ${{ github.event.before }}
         run: |
@@ -135,6 +136,26 @@ jobs:
                 ;;
               *) echo "ERROR: unknown distro '${INPUT_DISTRO}'" >&2; exit 1 ;;
             esac
+
+            # A panel belongs to one device: refuse it before any kernel is built.
+            if [[ -n "${INPUT_PANEL:-}" ]]; then
+              if [[ "${DEVICES_JSON}" == *,* ]]; then
+                echo "ERROR: panel='${INPUT_PANEL}' needs a single device, not ${DEVICES_JSON}" >&2
+                exit 1
+              fi
+              PANEL_DEVICE="${DEVICES_JSON//[^a-z0-9_-]/}"
+              PANEL_DTBS="$(unset PANEL_DTBS; source "devices/${PANEL_DEVICE}/device.env"; echo "${PANEL_DTBS:-}")"
+              PANEL_FOUND="false"
+              for entry in ${PANEL_DTBS}; do
+                if [[ "${entry}" == *=?* && "${entry%%=*}" == "${INPUT_PANEL}" ]]; then
+                  PANEL_FOUND="true"
+                fi
+              done
+              if [[ "${PANEL_FOUND}" != "true" ]]; then
+                echo "ERROR: ${PANEL_DEVICE} has no panel '${INPUT_PANEL}' in PANEL_DTBS (${PANEL_DTBS:-none})" >&2
+                exit 1
+              fi
+            fi
           fi
 
           if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" && "${INPUT_BUILD_MODE:-custom}" == "baseline" && ("${DEVICES_JSON}" == *'"pdx223"'* || "${DEVICES_JSON}" == *'"rango"'* || "${DEVICES_JSON}" == *'"flame"'* || "${DEVICES_JSON}" == *'"xun"'*) ]]; then
@@ -205,6 +226,7 @@ jobs:
           RUN_DEBIAN_BUILD="${RUN_BUILD}"
           if [[ "${GITHUB_EVENT_NAME}" != "workflow_dispatch" ]]; then
             python3 tools/verify_device_profiles.py --check-ci-devices "${DEVICES_JSON}"
+            python3 tools/verify_device_profiles.py --check-ci-arch-devices "${ARCH_DEVICES_JSON}"
           elif [[ "${INPUT_DISTRO:-debian}" == arch ]]; then
             RUN_DEBIAN_BUILD="false"
           fi
