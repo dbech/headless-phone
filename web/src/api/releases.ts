@@ -46,7 +46,11 @@ export interface ArchiveSha256Response {
   bytes: number;
 }
 
-const archiveSha256Cache = new Map<string, Promise<ArchiveSha256Response>>();
+const ARCHIVE_TAG_TTL_MS = 60 * 60 * 1000;
+const ARCHIVE_COMMIT_TTL_MS = 24 * 60 * 60 * 1000;
+const ARCHIVE_COMMIT_SHA_RE = /^[0-9a-f]{40}$/;
+
+const archiveSha256Cache = new Map<string, { promise: Promise<ArchiveSha256Response>; expiresAt: number }>();
 
 export function clearArchiveSha256Cache(): void {
   archiveSha256Cache.clear();
@@ -54,9 +58,13 @@ export function clearArchiveSha256Cache(): void {
 
 export async function fetchArchiveSha256(ref: string): Promise<ArchiveSha256Response> {
   const cleanRef = ref.trim();
+  const now = Date.now();
   const cached = archiveSha256Cache.get(cleanRef);
+  if (cached && now < cached.expiresAt) {
+    return cached.promise;
+  }
   if (cached) {
-    return cached;
+    archiveSha256Cache.delete(cleanRef);
   }
 
   const req = (async (): Promise<ArchiveSha256Response> => {
@@ -92,9 +100,11 @@ export async function fetchArchiveSha256(ref: string): Promise<ArchiveSha256Resp
     };
   })();
 
-  archiveSha256Cache.set(cleanRef, req);
+  const ttlMs = ARCHIVE_COMMIT_SHA_RE.test(cleanRef) ? ARCHIVE_COMMIT_TTL_MS : ARCHIVE_TAG_TTL_MS;
+  const entry = { promise: req, expiresAt: now + ttlMs };
+  archiveSha256Cache.set(cleanRef, entry);
   req.catch(() => {
-    if (archiveSha256Cache.get(cleanRef) === req) {
+    if (archiveSha256Cache.get(cleanRef) === entry) {
       archiveSha256Cache.delete(cleanRef);
     }
   });

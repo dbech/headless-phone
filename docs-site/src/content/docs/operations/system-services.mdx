@@ -87,7 +87,7 @@ If the active slot has no populated `vendor` extents (common when stock Android 
 | File | Purpose | Preserved on OTA? |
 |---|---|---|
 | `/etc/headless-phone/device` & `device.conf` | Device codename, SoC, and metadata (build-generated) | Managed by OTA |
-| `/etc/headless-phone/bootctrl.conf` | `BOOTCTRL_BACKEND`, `BOOT_DEVICE`, `BOOTCTRL_ALLOW_BOOTLOADERS` | 3-way conffile protected |
+| `/etc/headless-phone/bootctrl.conf` | `BOOTCTRL_BACKEND`, `BOOT_DEVICE`, `BOOTCTRL_ALLOW_BOOTLOADERS`, `BOOTCTRL_ALLOW_ABL_SHA256`, `BOOTCTRL_ALLOW_XBL_SHA256`, `BOOTCTRL_ALLOW_SLOT_SWITCH` | 3-way conffile protected |
 | `/etc/headless-phone/vendor.conf` | `VENDOR_MODULES` loaded after `/vendor` mounts | 3-way conffile protected |
 | `/etc/headless-phone/charge-limit.conf` | Custom `CHARGE_START` / `CHARGE_STOP` battery thresholds | Never overwritten (denylisted) |
 | `/etc/headless-phone/brownout-guard.conf` | Brownout guard thresholds, hysteresis, and `SHED_UNITS` | Never overwritten (denylisted) |

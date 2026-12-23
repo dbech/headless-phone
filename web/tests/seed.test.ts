@@ -171,7 +171,7 @@ describe("cloud-init NoCloud seed generation (tools/mkconfig.py parity + extensi
     expect(v.errors.some((e) => e.includes("PermitRootLogin no"))).toBe(true);
   });
 
-  it("prevents account lockout when changing username away from admin without credentials", () => {
+  it("prevents account lockout when changing username away from factory user without credentials", () => {
     const cfg = createDefaultConfig();
     cfg.customize = true;
     cfg.username = "ops";
@@ -181,24 +181,40 @@ describe("cloud-init NoCloud seed generation (tools/mkconfig.py parity + extensi
     expect(v.valid).toBe(false);
     expect(v.errors.some((e) => e.includes("locks the default 'admin' account"))).toBe(true);
 
-    // Selecting a legacy <= v0.6.0 release (factory user = pixel) with default admin and no credentials also fails closed
-    const legacyCfg = createDefaultConfig();
-    legacyCfg.customize = true;
-    legacyCfg.hostname = "pdx223-node1";
-    const vLegacy = validateHeadlessConfig(legacyCfg, { selectedReleaseTag: "v0.6.0" });
+    // Explicit `pixel` without credentials on an unresolved/local image must also be rejected (prevents locking admin on v0.7.0+)
+    const localPixelCfg = createDefaultConfig();
+    localPixelCfg.customize = true;
+    localPixelCfg.username = "pixel";
+    expect(validateHeadlessConfig(localPixelCfg).valid).toBe(false);
+
+    // Blank username on a legacy <= v0.6.0 release inherits `pixel` cleanly (hostname-only works without lockout)
+    const legacyBlankCfg = createDefaultConfig();
+    legacyBlankCfg.customize = true;
+    legacyBlankCfg.hostname = "pdx223-node1";
+    expect(validateHeadlessConfig(legacyBlankCfg, { selectedReleaseTag: "v0.6.0" }).valid).toBe(true);
+    const legacyBlankSeed = buildNoCloudSeed(legacyBlankCfg, {
+      selectedReleaseTag: "v0.6.0",
+      instanceId: "headless-leg00",
+    });
+    expect(legacyBlankSeed["user-data"]).toContain('name: "pixel"');
+    expect(buildFlashPyNodeYaml(legacyBlankCfg, { selectedReleaseTag: "v0.6.0" })).toContain('user: "pixel"');
+
+    // Explicit `admin` on a legacy <= v0.6.0 release without credentials fails closed; with SSH key it creates `admin` and locks `pixel`
+    const legacyAdminCfg = createDefaultConfig();
+    legacyAdminCfg.customize = true;
+    legacyAdminCfg.hostname = "pdx223-node1";
+    legacyAdminCfg.username = "admin";
+    const vLegacy = validateHeadlessConfig(legacyAdminCfg, { selectedReleaseTag: "v0.6.0" });
     expect(vLegacy.valid).toBe(false);
     expect(vLegacy.errors.some((e) => e.includes("default 'pixel' account"))).toBe(true);
 
-    // Adding an SSH key on v0.6.0 creates admin and locks legacy pixel via bootcmd
-    legacyCfg.sshKeysText = VALID_ED25519;
-    const vLegacyOk = validateHeadlessConfig(legacyCfg, { selectedReleaseTag: "v0.6.0" });
-    expect(vLegacyOk.valid).toBe(true);
-    const legacySeed = buildNoCloudSeed(legacyCfg, { selectedReleaseTag: "v0.6.0", instanceId: "headless-leg01" });
+    legacyAdminCfg.sshKeysText = VALID_ED25519;
+    expect(validateHeadlessConfig(legacyAdminCfg, { selectedReleaseTag: "v0.6.0" }).valid).toBe(true);
+    const legacySeed = buildNoCloudSeed(legacyAdminCfg, { selectedReleaseTag: "v0.6.0", instanceId: "headless-leg01" });
     expect(legacySeed["user-data"]).toContain('name: "admin"');
     expect(legacySeed["user-data"]).toContain("bootcmd:");
     expect(legacySeed["user-data"]).toContain("/etc/headless-phone/factory-user");
-    const legacyYaml = buildFlashPyNodeYaml(legacyCfg, { selectedReleaseTag: "v0.6.0" });
-    expect(legacyYaml).toContain('user: "admin"');
+    expect(buildFlashPyNodeYaml(legacyAdminCfg, { selectedReleaseTag: "v0.6.0" })).toContain('user: "admin"');
   });
 
   it("locks factory admin account when custom username has valid SSH key", () => {

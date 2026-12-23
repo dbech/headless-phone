@@ -68,6 +68,12 @@ export function assertAllowedRedirectUrl(
   if (resolved.protocol !== "https:") {
     throw new Error(`Blocked non-HTTPS redirect target: ${resolved.protocol}`);
   }
+  if (resolved.username || resolved.password) {
+    throw new Error("Blocked redirect URL containing userinfo credentials");
+  }
+  if (resolved.port) {
+    throw new Error(`Blocked redirect URL with explicit port: ${resolved.port}`);
+  }
   if (!allowedHosts.has(resolved.hostname.toLowerCase())) {
     throw new Error(`Blocked redirect to non-allowlisted host: ${resolved.hostname}`);
   }
@@ -84,6 +90,7 @@ export async function fetchWithValidatedRedirects(
     method: "GET" | "HEAD";
     fetchImpl?: typeof fetch;
     allowedHosts?: ReadonlySet<string>;
+    acceptEncoding?: string;
   }
 ): Promise<Response> {
   const doFetch = options.fetchImpl ?? fetch;
@@ -91,13 +98,17 @@ export async function fetchWithValidatedRedirects(
   let currentUrl = assertAllowedRedirectUrl(initialUrl, initialUrl, hosts).toString();
 
   for (let hop = 0; hop <= MAX_REDIRECT_HOPS; hop += 1) {
+    const reqHeaders: Record<string, string> = {
+      "User-Agent": USER_AGENT,
+      Accept: "application/octet-stream, text/plain;q=0.9, */*;q=0.1",
+    };
+    if (options.acceptEncoding) {
+      reqHeaders["Accept-Encoding"] = options.acceptEncoding;
+    }
     const resp = await doFetch(currentUrl, {
       method: options.method,
       redirect: "manual",
-      headers: {
-        "User-Agent": USER_AGENT,
-        Accept: "application/octet-stream, text/plain;q=0.9, */*;q=0.1",
-      },
+      headers: reqHeaders,
     });
 
     if (resp.status >= 300 && resp.status < 400) {

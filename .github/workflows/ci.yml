@@ -1353,8 +1353,11 @@ jobs:
           echo "--- Running e2fsck -fn ---"
           e2fsck -fn "${RAW_IMG}"
 
-          echo "--- Checking /home/pixel ownership (1000:1000) ---"
-          HOME_STAT="$(debugfs -R 'stat /home/pixel' "${RAW_IMG}")"
+          echo "--- Checking /etc/headless-phone/factory-user and home ownership (1000:1000) ---"
+          FACTORY_USER="$(debugfs -R 'cat /etc/headless-phone/factory-user' "${RAW_IMG}" | tr -d '[:space:]')"
+          echo "factory_user=${FACTORY_USER}"
+          test "${FACTORY_USER}" = "admin"
+          HOME_STAT="$(debugfs -R "stat /home/${FACTORY_USER}" "${RAW_IMG}")"
           echo "${HOME_STAT}"
           grep -Eq 'User:[[:space:]]+1000[[:space:]]+Group:[[:space:]]+1000' <<<"${HOME_STAT}"
 

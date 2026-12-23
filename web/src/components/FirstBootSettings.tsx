@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode, type SetStateAction } from "react";
 import { fetchArchiveSha256, isKnownFrigateIncompatibleTag, type ReleaseSummary } from "../api/releases";
 import { parseSshKeysBlock } from "../config/ssh-key";
 import {
@@ -13,6 +13,7 @@ import {
   WIFI_AP_BAND_CONFIG,
   isKnownKismetIncompatibleRef,
   resolveChargeThresholds,
+  resolveTargetUsername,
   supportsFlameFrigateForRef,
   supportsRangoFrigateForRef,
   type ChargeLimitPreset,
@@ -33,10 +34,16 @@ import { Check, Disclosure, Field, PasswordInput, Section, Switch } from "./ui";
  * The form has no "customise" switch: first-boot seeding is enabled as soon as any setting differs from the
  * stock image defaults, so an untouched form still flashes the pristine rootfs (wired DHCP, default factory login).
  */
-export function withDerivedCustomize(cfg: HeadlessConfig, defaults: HeadlessConfig): HeadlessConfig {
+export function withDerivedCustomize(
+  cfg: HeadlessConfig,
+  defaults: HeadlessConfig,
+  knownFactoryUser: string | null = null
+): HeadlessConfig {
+  const effectiveFactoryUser = knownFactoryUser ?? FACTORY_USER;
+  const trimmedUser = cfg.username.trim();
   const customize =
     cfg.hostname.trim() !== "" ||
-    (cfg.username.trim() || FACTORY_USER) !== FACTORY_USER ||
+    (trimmedUser !== "" && trimmedUser !== effectiveFactoryUser) ||
     cfg.password !== "" ||
     cfg.sshKeysText.trim() !== "" ||
     cfg.disablePasswordAuth ||
@@ -52,7 +59,7 @@ export function withDerivedCustomize(cfg: HeadlessConfig, defaults: HeadlessConf
 interface Props {
   device: DeviceProfile;
   config: HeadlessConfig;
-  onChange: (next: HeadlessConfig) => void;
+  onChange: (next: SetStateAction<HeadlessConfig>) => void;
   validation: ConfigValidationResult;
   frigateBlockedTag: string | null;
   selectedReleaseTag?: string | null;
@@ -76,16 +83,15 @@ export function FirstBootSettings({
   selectedReleaseTag,
   releases = [],
 }: Props) {
-  const configRef = useRef(config);
-  configRef.current = config;
   const onChangeRef = useRef(onChange);
   onChangeRef.current = onChange;
 
-  const set = <K extends keyof HeadlessConfig>(key: K, value: HeadlessConfig[K]) => onChange({ ...config, [key]: value });
+  const set = <K extends keyof HeadlessConfig>(key: K, value: HeadlessConfig[K]) =>
+    onChange((cur) => ({ ...cur, [key]: value }));
   const setFrigate = (patch: Partial<HeadlessConfig["frigate"]>) =>
-    onChange({ ...config, frigate: { ...config.frigate, ...patch } });
+    onChange((cur) => ({ ...cur, frigate: { ...cur.frigate, ...patch } }));
   const setKismet = (patch: Partial<HeadlessConfig["kismet"]>) =>
-    onChange({ ...config, kismet: { ...config.kismet, ...patch } });
+    onChange((cur) => ({ ...cur, kismet: { ...cur.kismet, ...patch } }));
   const kismetRefPlaceholder =
     selectedReleaseTag && !isKnownKismetIncompatibleRef(selectedReleaseTag) ? selectedReleaseTag : "v0.5.0";
 
@@ -113,19 +119,19 @@ export function FirstBootSettings({
     : [];
 
   const handleWifiMode = (mode: WifiMode) => {
-    onChange({
-      ...config,
+    onChange((cur) => ({
+      ...cur,
       wifiMode: mode,
-      ...(mode === "ap" && config.staticIpTarget === "wifi" ? { staticIpTarget: "none" } : {}),
-    });
+      ...(mode === "ap" && cur.staticIpTarget === "wifi" ? { staticIpTarget: "none" } : {}),
+    }));
   };
 
   const handleChargePreset = (preset: ChargeLimitPreset) => {
     if (preset === "custom") {
-      onChange({ ...config, chargePreset: "custom" });
+      onChange((cur) => ({ ...cur, chargePreset: "custom" }));
     } else {
       const vals = CHARGE_PRESET_VALUES[preset];
-      onChange({ ...config, chargePreset: preset, chargeStart: vals.start, chargeStop: vals.stop });
+      onChange((cur) => ({ ...cur, chargePreset: preset, chargeStart: vals.start, chargeStop: vals.stop }));
     }
   };
   const thresholds = resolveChargeThresholds(config);
@@ -136,7 +142,7 @@ export function FirstBootSettings({
   const deviceSupportsInternalCameras = supportsFrigateInternalCamera(device);
   const frigateUnavailable = Boolean(frigateBlockedTag) || !deviceSupportsFrigate;
   const knownFactoryUser = selectedReleaseTag ? expectedFactoryUserForRelease(selectedReleaseTag) : null;
-  const targetUser = config.username.trim() || FACTORY_USER;
+  const targetUser = resolveTargetUsername(config.username, knownFactoryUser);
 
   return (
     <Section title="First boot">
@@ -187,9 +193,9 @@ export function FirstBootSettings({
             id="cfg-user"
             label="Username"
             hint={
-              knownFactoryUser && targetUser !== knownFactoryUser
+              config.username.trim() && knownFactoryUser && targetUser !== knownFactoryUser
                 ? `The ${knownFactoryUser} account will be locked.`
-                : !knownFactoryUser && config.username.trim() && targetUser !== FACTORY_USER
+                : config.username.trim() && !knownFactoryUser && targetUser !== FACTORY_USER
                   ? "The default factory account will be locked."
                   : undefined
             }
@@ -200,7 +206,7 @@ export function FirstBootSettings({
               spellCheck={false}
               autoCapitalize="none"
               autoCorrect="off"
-              placeholder={FACTORY_USER}
+              placeholder={knownFactoryUser ?? FACTORY_USER}
               value={config.username}
               onChange={(e) => set("username", e.target.value)}
             />
@@ -616,6 +622,7 @@ export function FirstBootSettings({
                     idPrefix="cfg-frig"
                     pinnedRef={config.frigate.pinnedRef}
                     pinnedArchiveSha256={config.frigate.pinnedArchiveSha256}
+                    manualPin={Boolean(config.frigate.manualPin)}
                     defaultRef={defaultFrigateRef}
                     refPlaceholder={
                       isFlame
@@ -632,8 +639,7 @@ export function FirstBootSettings({
                           : "Must match the selected rootfs release series (v0.2.x vs v0.3.0+)."
                     }
                     onUpdate={(patch) => {
-                      const cur = configRef.current;
-                      onChangeRef.current({ ...cur, frigate: { ...cur.frigate, ...patch } });
+                      onChangeRef.current((cur) => ({ ...cur, frigate: { ...cur.frigate, ...patch } }));
                     }}
                     onResolvingChange={setFrigateResolving}
                   />
@@ -699,12 +705,12 @@ export function FirstBootSettings({
                       idPrefix="cfg-kismet"
                       pinnedRef={config.kismet.pinnedRef}
                       pinnedArchiveSha256={config.kismet.pinnedArchiveSha256}
+                      manualPin={Boolean(config.kismet.manualPin)}
                       defaultRef={defaultKismetRef}
                       refPlaceholder={kismetRefPlaceholder}
                       refHint="Release tag (>= v0.5.0) or 40-char commit SHA with examples/kismet/setup.sh."
                       onUpdate={(patch) => {
-                        const cur = configRef.current;
-                        onChangeRef.current({ ...cur, kismet: { ...cur.kismet, ...patch } });
+                        onChangeRef.current((cur) => ({ ...cur, kismet: { ...cur.kismet, ...patch } }));
                       }}
                       onResolvingChange={setKismetResolving}
                     />
@@ -738,10 +744,11 @@ interface WorkloadArchivePinProps {
   idPrefix: string;
   pinnedRef: string;
   pinnedArchiveSha256: string;
+  manualPin: boolean;
   defaultRef: string;
   refPlaceholder: string;
   refHint: string;
-  onUpdate: (patch: { pinnedRef?: string; pinnedArchiveSha256?: string }) => void;
+  onUpdate: (patch: { pinnedRef?: string; pinnedArchiveSha256?: string; manualPin?: boolean }) => void;
   onResolvingChange: (resolving: boolean) => void;
 }
 
@@ -749,6 +756,7 @@ function WorkloadArchivePin({
   idPrefix,
   pinnedRef,
   pinnedArchiveSha256,
+  manualPin,
   defaultRef,
   refPlaceholder,
   refHint,
@@ -762,8 +770,6 @@ function WorkloadArchivePin({
 
   const pinnedRefLatest = useRef(pinnedRef);
   pinnedRefLatest.current = pinnedRef;
-  const userEditedRef = useRef(false);
-  const autoAppliedRef = useRef<string | null>(null);
 
   const [resolving, setResolving] = useState(false);
   const [resolveError, setResolveError] = useState<string | null>(null);
@@ -774,17 +780,17 @@ function WorkloadArchivePin({
   const cleanSha = pinnedArchiveSha256.trim();
   const hasValidPin = PINNED_REF_RE.test(cleanRef) && SHA256_HEX_RE.test(cleanSha);
 
-  // Auto-populate pinnedRef from the active or latest compatible GitHub release when unset
-  // (or when switching releases while still on an auto-managed tag).
+  // Auto-populate pinnedRef from the active or latest compatible GitHub release until the user edits it manually.
+  // Because `manualPin` lives in config, this survives Step 0 -> Step 1 -> Step 0 remounts and never snaps back
+  // when the user clears the input field.
   useEffect(() => {
-    if (!defaultRef) return;
-    if (!cleanRef || (!userEditedRef.current && autoAppliedRef.current === cleanRef && defaultRef !== cleanRef)) {
-      autoAppliedRef.current = defaultRef;
+    if (!defaultRef || manualPin) return;
+    if (cleanRef !== defaultRef) {
       onUpdateRef.current({ pinnedRef: defaultRef, pinnedArchiveSha256: "" });
     }
-  }, [defaultRef, cleanRef]);
+  }, [defaultRef, cleanRef, manualPin]);
 
-  // Automatically resolve the verified SHA-256 for any valid tag or 40-char commit SHA when SHA is empty.
+  // Automatically resolve the source archive SHA-256 for any valid tag or 40-char commit SHA when SHA is empty.
   useEffect(() => {
     if (!PINNED_REF_RE.test(cleanRef) || cleanSha !== "") {
       setResolving(false);
@@ -799,7 +805,7 @@ function WorkloadArchivePin({
     onResolvingChangeRef.current(true);
 
     // Debounce manual typing slightly so we don't fire partial tag lookups mid-keystroke.
-    const delayMs = userEditedRef.current ? 300 : 0;
+    const delayMs = manualPin ? 300 : 0;
     const timer = setTimeout(() => {
       void fetchArchiveSha256(cleanRef)
         .then((res) => {
@@ -825,7 +831,7 @@ function WorkloadArchivePin({
       clearTimeout(timer);
       onResolvingChangeRef.current(false);
     };
-  }, [cleanRef, cleanSha, retryToken]);
+  }, [cleanRef, cleanSha, manualPin, retryToken]);
 
   const showManualFields = manualExpanded || (!hasValidPin && !resolving);
 
@@ -834,7 +840,7 @@ function WorkloadArchivePin({
       <div className="flex flex-wrap items-center justify-between gap-2">
         {resolving ? (
           <p className="text-[13px] text-muted">
-            Resolving verified source archive checksum for <code className="font-mono">{cleanRef}</code>…
+            Resolving source archive SHA-256 for <code className="font-mono">{cleanRef}</code>…
           </p>
         ) : hasValidPin ? (
           <p className="text-[13px] text-ok">
@@ -879,11 +885,9 @@ function WorkloadArchivePin({
               placeholder={refPlaceholder}
               value={pinnedRef}
               onChange={(e) => {
-                userEditedRef.current = true;
-                autoAppliedRef.current = null;
                 setManualExpanded(true);
                 setResolveError(null);
-                onUpdate({ pinnedRef: e.target.value, pinnedArchiveSha256: "" });
+                onUpdate({ pinnedRef: e.target.value, pinnedArchiveSha256: "", manualPin: true });
               }}
             />
           </Field>
@@ -895,10 +899,9 @@ function WorkloadArchivePin({
               placeholder="64 hex characters (auto-resolved)"
               value={pinnedArchiveSha256}
               onChange={(e) => {
-                userEditedRef.current = true;
                 setManualExpanded(true);
                 setResolveError(null);
-                onUpdate({ pinnedArchiveSha256: e.target.value });
+                onUpdate({ pinnedArchiveSha256: e.target.value, manualPin: true });
               }}
             />
           </Field>

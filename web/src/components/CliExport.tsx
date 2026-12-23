@@ -111,9 +111,17 @@ export function CliExportDialog({
     [customize, config, device, selectedReleaseTag]
   );
   const kismetPostBootCommand = useMemo(
-    () => (customize && device.supportsKismet && config.kismet.enabled && validation.valid ? buildKismetPostBootCommand(config) : null),
-    [customize, device.supportsKismet, config, validation.valid]
+    () =>
+      customize && device.supportsKismet && config.kismet.enabled && validation.valid
+        ? buildKismetPostBootCommand(config, { selectedReleaseTag })
+        : null,
+    [customize, device.supportsKismet, config, validation.valid, selectedReleaseTag]
   );
+  const localUnresolvedNoCreds =
+    customize &&
+    imageSelection.mode === "local" &&
+    !config.password &&
+    validation.parsedSshKeys.length === 0;
   const localCliInfo = useMemo(() => {
     if (imageSelection.mode !== "local") return undefined;
     const loc = imageSelection.local;
@@ -189,6 +197,14 @@ export function CliExportDialog({
                     {revealSecrets ? "Mask secrets" : "Show secrets"}
                   </button>
                 </div>
+
+                {localUnresolvedNoCreds && (
+                  <p className="text-sm text-warn">
+                    Local image mode assumes a current <code>v0.7.0+</code> rootfs (default user <code>admin</code>). If
+                    you are flashing an older local <code>≤ v0.6.0</code> rootfs (default user <code>pixel</code>), add an
+                    SSH public key or password before exporting so login works on any image version.
+                  </p>
+                )}
 
                 <ExportBlock
                   title="node.yaml"

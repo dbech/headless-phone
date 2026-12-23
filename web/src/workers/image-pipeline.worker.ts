@@ -449,7 +449,7 @@ async function handlePrepareUserdata(
           throw new Error(
             `Account lockout prevented: this rootfs image's default user is '${imgFactory}', ` +
               `but first-boot config targets '${req.seedAccountCheck.username}' with no password or SSH public key. ` +
-              `Go back to Configure and add an SSH public key or password (or set Username to '${imgFactory}').`
+              `Go back to Configure and add an SSH public key or password.`
           );
         }
       }

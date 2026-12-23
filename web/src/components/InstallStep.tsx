@@ -4,7 +4,9 @@ import {
   DEFAULT_WIFI_AP_IP_CIDR,
   expectedFactoryUserForRelease,
   FACTORY_USER,
+  LEGACY_FACTORY_USER,
   parseApIpv4Cidr,
+  resolveTargetUsername,
   type HeadlessConfig,
 } from "../config/schema";
 import { buildNoCloudSeed } from "../config/seed";
@@ -42,7 +44,9 @@ export interface FlashOutcomeSummary {
   userdataSha256?: string;
   /** Unseeded fallback hostname predicted from the serial number (computed locally). */
   fallbackHostname: string | null;
-  /** Baked-in factory account probed from the flashed rootfs (/etc/headless-phone/factory-user). */
+  /** True when only boot partitions were flashed (existing userdata and credentials kept untouched). */
+  bootOnly?: boolean;
+  /** Baked-in factory account probed from the flashed rootfs (/etc/headless-phone/factory-user, or pixel on legacy images). */
   factoryUser?: string | null;
 }
 
@@ -346,9 +350,11 @@ export function InstallStep(props: Props) {
               maskSecrets: false,
             })
           : undefined;
+        const knownFactoryUser =
+          imageSelection.mode === "release" ? expectedFactoryUserForRelease(selectedRelease?.tag) : null;
         const seedAccountCheck = config.customize
           ? {
-              username: config.username.trim() || FACTORY_USER,
+              username: resolveTargetUsername(config.username, knownFactoryUser),
               hasCredentials:
                 Boolean(config.password) || parseSshKeysBlock(config.sshKeysText).validKeys.length > 0,
             }
@@ -510,10 +516,8 @@ export function InstallStep(props: Props) {
         bootSha256: bootResult.outerSha256,
         userdataSha256: userdataResult?.outerSha256,
         fallbackHostname: pf.predictedFallbackHostname || null,
-        factoryUser:
-          userdataResult?.capabilities.factoryUser ??
-          (imageSelection.mode === "release" ? expectedFactoryUserForRelease(selectedRelease?.tag) : null) ??
-          FACTORY_USER,
+        bootOnly: imageSelection.bootOnly,
+        factoryUser: userdataResult ? (userdataResult.capabilities.factoryUser ?? LEGACY_FACTORY_USER) : null,
       });
     } catch (err) {
       stagingAbortRef.current = null;
@@ -771,15 +775,20 @@ function LogDisclosure({ logs }: { logs: FastbootLogEntry[] }) {
   );
 }
 
-function Completion({ device, config, outcome, onReset }: Props & { outcome: FlashOutcomeSummary }) {
-  const seeded = outcome.seedInjected;
+function Completion({ device, releases, imageSelection, config, outcome, onReset }: Props & { outcome: FlashOutcomeSummary }) {
+  const bootOnly = Boolean(outcome.bootOnly);
+  const seeded = !bootOnly && outcome.seedInjected;
+  const selectedRelease =
+    imageSelection.mode === "release" ? findSelectedRelease(releases, device, imageSelection.selectedReleaseTag) : null;
+  const knownFactoryUser =
+    imageSelection.mode === "release" ? expectedFactoryUserForRelease(selectedRelease?.tag) : null;
   const unseededUser = outcome.factoryUser || FACTORY_USER;
-  const user = seeded ? (config.username.trim() || FACTORY_USER) : unseededUser;
+  const user = seeded ? resolveTargetUsername(config.username, knownFactoryUser) : unseededUser;
   const host =
     seeded && config.hostname.trim()
       ? config.hostname.trim()
       : (outcome.fallbackHostname ?? `${device.codename}-<serial>`);
-  const sshCmd = `ssh ${user}@${host}.local`;
+  const sshCmd = bootOnly ? `ssh <your-user>@${host}.local` : `ssh ${user}@${host}.local`;
   const isWifiAp = seeded && config.wifiEnabled && config.wifiMode === "ap";
   const parsedAp = isWifiAp ? parseApIpv4Cidr(config.wifiApIpCidr) : null;
   const apIp = parsedAp && parsedAp.ok ? parsedAp.value.ip : DEFAULT_WIFI_AP_IP_CIDR.split("/")[0]!;
@@ -788,7 +797,7 @@ function Completion({ device, config, outcome, onReset }: Props & { outcome: Fla
     <div className="space-y-8">
       <StepTitle title="Installation complete">
         {outcome.rebooted
-          ? `Slot ${outcome.slot} is active and the phone is booting Debian. First boot takes about a minute.`
+          ? `Slot ${outcome.slot} is active and the phone is booting Debian. ${bootOnly ? "Boot images updated." : "First boot takes about a minute."}`
           : device.usbVendorId === "0fce"
             ? `Slot ${outcome.slot} is active. Reboot or power-cycle the phone to boot Debian.`
             : `Slot ${outcome.slot} is active. Select Start on the bootloader screen to boot Debian.`}
@@ -813,9 +822,14 @@ function Completion({ device, config, outcome, onReset }: Props & { outcome: Fla
       </section>
 
       <section className="border-t border-line pt-6">
-        <h2 className="mb-3 text-base font-semibold">First boot</h2>
+        <h2 className="mb-3 text-base font-semibold">{bootOnly ? "Next steps" : "First boot"}</h2>
         <ul className="list-disc space-y-2 pl-5 text-sm text-muted marker:text-faint">
-          {seeded ? (
+          {bootOnly ? (
+            <li>
+              Boot images only: existing <code>userdata</code>, network settings, hostname, and SSH credentials were
+              kept untouched. Log in with your existing account.
+            </li>
+          ) : seeded ? (
             isWifiAp ? (
               <li>
                 The phone broadcasts Wi-Fi AP “{config.wifiSsid.trim()}” (<code>{apIp}</code>) with DHCP. Connect to it

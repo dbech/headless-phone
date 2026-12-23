@@ -248,14 +248,75 @@ describe("Cloudflare Pages Functions: /api/releases & /api/releases/:tag/:asset"
     expect(body.sha256).toBe(expectedDigest);
     expect(body.bytes).toBe(archiveBytes.byteLength);
 
-    // Valid 40-char commit SHA gets immutable cache header
+    // Valid 40-char commit SHA gets immutable cache header, and HEAD uses & populates edge cache
     const commitSha = "a".repeat(40);
-    const okCommit = await handleArchiveSha256(
-      new Request(`https://installer.example/api/archive-sha256/${commitSha}`),
+    let fetchCount = 0;
+    const countingFetch: typeof fetch = async (input, init) => {
+      fetchCount += 1;
+      return goodFetch(input, init);
+    };
+    const cacheMap = new Map<string, { status: number; headers: [string, string][]; body: string }>();
+    const fakeCache = {
+      match: async (req: RequestInfo | URL) => {
+        const key = typeof req === "string" ? req : req instanceof URL ? req.toString() : req.url;
+        const hit = cacheMap.get(key);
+        return hit ? new Response(hit.body, { status: hit.status, headers: hit.headers }) : undefined;
+      },
+      put: async (req: RequestInfo | URL, resp: Response) => {
+        const key = typeof req === "string" ? req : req instanceof URL ? req.toString() : req.url;
+        cacheMap.set(key, {
+          status: resp.status,
+          headers: Array.from(resp.headers.entries()),
+          body: await resp.text(),
+        });
+      },
+    } as unknown as Cache;
+
+    const headMiss = await handleArchiveSha256(
+      new Request(`https://installer.example/api/archive-sha256/${commitSha}`, { method: "HEAD" }),
       { ref: commitSha },
-      { fetchImpl: goodFetch, cache: null }
+      { fetchImpl: countingFetch, cache: fakeCache }
     );
-    expect(okCommit.status).toBe(200);
-    expect(okCommit.headers.get("Cache-Control")).toContain("immutable");
+    expect(headMiss.status).toBe(200);
+    expect(headMiss.headers.get("Cache-Control")).toContain("immutable");
+    expect(await headMiss.text()).toBe("");
+    const fetchesAfterFirst = fetchCount;
+
+    const headHit = await handleArchiveSha256(
+      new Request(`https://installer.example/api/archive-sha256/${commitSha}`, { method: "HEAD" }),
+      { ref: commitSha },
+      { fetchImpl: countingFetch, cache: fakeCache }
+    );
+    expect(headHit.status).toBe(200);
+    expect(await headHit.text()).toBe("");
+    expect(fetchCount).toBe(fetchesAfterFirst);
+
+    const getHit = await handleArchiveSha256(
+      new Request(`https://installer.example/api/archive-sha256/${commitSha}`, { method: "GET" }),
+      { ref: commitSha },
+      { fetchImpl: countingFetch, cache: fakeCache }
+    );
+    expect(getHit.status).toBe(200);
+    expect(((await getHit.json()) as { sha256: string }).sha256).toBe(expectedDigest);
+    expect(fetchCount).toBe(fetchesAfterFirst);
+
+    // Block explicit redirect port and non-identity Content-Encoding
+    const portFetch: typeof fetch = async () =>
+      new Response(null, { status: 302, headers: { Location: "https://codeload.github.com:8443/dbech/headless-phone/tar.gz/v0.6.0" } });
+    const badPort = await handleArchiveSha256(
+      new Request("https://installer.example/api/archive-sha256/v0.6.0"),
+      { ref: "v0.6.0" },
+      { fetchImpl: portFetch, cache: null }
+    );
+    expect(badPort.status).toBe(502);
+
+    const encodedFetch: typeof fetch = async () =>
+      new Response(archiveBytes, { status: 200, headers: { "Content-Encoding": "gzip" } });
+    const badEncoding = await handleArchiveSha256(
+      new Request("https://installer.example/api/archive-sha256/v0.6.0"),
+      { ref: "v0.6.0" },
+      { fetchImpl: encodedFetch, cache: null }
+    );
+    expect(badEncoding.status).toBe(502);
   });
 });

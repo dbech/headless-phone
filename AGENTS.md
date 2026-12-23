@@ -42,7 +42,7 @@ A physical device port is **only complete** when all six pillars below are finis
 3. **Keep ALL device families regression-free:** Audit all active device families before modifying shared code:
    - **Pixel Tensor GS101** (`raven` — `grapheneos-6.1`, 3-part Header v4)
    - **Pixel Tensor G5** (`rango` — `grapheneos-6.18`, 5-part Header v4 with `init_boot` + `vendor_kernel_boot`)
-   - **Mainline Linux / Qualcomm** (`pdx223` — `mainline`, 3-part Header v4 + `AVB_HASH_FOOTER=1` + `QCOM_FIRMWARE_SUBDIR`; `flame` — `mainline`, 2-part Header v2 `boot`+`dtbo` + `AVB_HASH_FOOTER=1` + `gpt-ab` + `QCOM_FIRMWARE_SUBDIR`)
+   - **Mainline Linux / Qualcomm** (`pdx223` — `mainline`, 3-part Header v4 + `AVB_HASH_FOOTER=1` + `gpt-ab` + `QCOM_FIRMWARE_SUBDIR`; `flame` — `mainline`, 2-part Header v2 `boot`+`dtbo` + `AVB_HASH_FOOTER=1` + `gpt-ab` + `QCOM_FIRMWARE_SUBDIR`)
    - Never let SoC-specific assumptions (`/dev/abrolhos`, `/dev/edgetpu-soc`, `/dev/lwis-*`, `/dev/video7`, `google,charger`, `devinfo`, `/dev/ttySAC16`, `/dev/ttyS2`) break or stall boot on other targets.
 4. **Real-hardware verification gate (machine-enforced — never claim untested hardware as supported):**
    - Never set `DEVICE_VERIFICATION_STATUS="verified"` in `devices/<codename>/device.env`, never commit a real-hardware `devices/<codename>/hardware-verification.json` record, never add a device to default push/PR/release matrices in `.github/workflows/ci.yml`, and never enable `BOOTCTRL_BACKEND` writes (`devinfo` / `gpt-ab` / `bcb`) until verified live on physical hardware (including a real browser WebUSB install before WebUSB promotion).

@@ -157,7 +157,7 @@ def _build_early_factory_lock_cmd(username: str, instance_id: str) -> str:
     """Build an instance-scoped cloud-init bootcmd that locks the factory user before sshd starts."""
     inst_token = hashlib.sha256(instance_id.encode("utf-8")).hexdigest()[:32]
     lock_clause = (
-        f'if [ "$fuser" != {username} ]; then '
+        f'if [ "$fuser" != "{username}" ]; then '
         'if id "$fuser" >/dev/null 2>&1; then passwd -l "$fuser" || { fail_closed; exit 1; }; fi; '
         "fi"
     )
@@ -374,9 +374,14 @@ def build_seed(cfg: dict, *, image_factory_user: str | None = None) -> dict[str,
     if disable_pwauth and not ssh_keys:
         raise SystemExit("ERROR: disable_password_auth requires at least one valid SSH public key")
     if username != effective_factory_user and password is None and not ssh_keys:
+        alt_hint = (
+            f" (or pass --user {effective_factory_user} to keep the legacy account)"
+            if effective_factory_user != FACTORY_USER
+            else ""
+        )
         raise SystemExit(
             f"ERROR: creating admin user {username!r} locks the image's default {effective_factory_user!r} account — "
-            "provide a non-empty password or at least one valid SSH public key so you are not locked out"
+            f"provide a non-empty password or at least one valid SSH public key so you are not locked out{alt_hint}"
         )
 
     instance_id = cfg.get("instance_id") or f"headless-{uuid.uuid4().hex[:12]}"
@@ -415,7 +420,7 @@ def build_seed(cfg: dict, *, image_factory_user: str | None = None) -> dict[str,
 
     # Lock the image's actual factory account early in cloud-init bootcmd (before ssh.service starts)
     # whenever switching users or providing explicit login credentials on a potentially custom DEFAULT_USER build.
-    if username != effective_factory_user or username != FACTORY_USER or password is not None or ssh_keys:
+    if username != effective_factory_user or password is not None or ssh_keys:
         ud.append("bootcmd:")
         ud.append(f"  - {yaml_scalar(_build_early_factory_lock_cmd(username, str(instance_id)))}")
 

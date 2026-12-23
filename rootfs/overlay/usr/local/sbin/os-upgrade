@@ -4898,8 +4898,9 @@ def collect_status(ctx: UpdateContext) -> dict[str, Any]:
     allow_xbl = bc_cfg.get("BOOTCTRL_ALLOW_XBL_SHA256", "")
     abl_sha256: str | None = None
     xbl_sha256: str | None = None
+    bootchain_err: str | None = None
     if bootloader is None and bl_status == "absent" and allow_abl.strip() and allow_xbl.strip() and active_slot:
-        abl_sha256, xbl_sha256, _ = read_active_bootchain_digests(ctx, active_slot, boot_device)
+        abl_sha256, xbl_sha256, bootchain_err = read_active_bootchain_digests(ctx, active_slot, boot_device)
     bl_ok, bl_reason = bootctrl.check_bootloader_allowlist(
         bc_cfg.get("BOOTCTRL_ALLOW_BOOTLOADERS", ""),
         bootloader,
@@ -4910,6 +4911,8 @@ def collect_status(ctx: UpdateContext) -> dict[str, Any]:
         xbl_sha256=xbl_sha256,
         bootloader_status=bl_status,
     )
+    if not bl_ok and bootchain_err:
+        bl_reason = f"{bl_reason} ({bootchain_err})"
     bc_state = inspect_bootctrl_state(ctx, bc_cfg)
 
     inactive_info = inspect_slot_state(ctx, inactive_slot, boot_device) if inactive_slot else None

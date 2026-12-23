@@ -31,7 +31,7 @@ from pathlib import Path
 from typing import Any
 
 from avb_footer import verify_hash_footer
-from mkconfig import build_seed, load_yaml_config, write_seed_dir
+from mkconfig import LEGACY_FACTORY_USER, USERNAME_RE, build_seed, load_yaml_config, write_seed_dir
 from triage import (
     _parse_int_size,
     classify_fastboot_layout,
@@ -460,10 +460,22 @@ def validate_userdata_image(
             _validate_ext4_superblock_geometry(sb_bytes, logical_size, path)
             dev_raw = _read_ext4_small_file_from_reader(read_sparse_at, logical_size, "/etc/headless-phone/device")
             device_marker = dev_raw.decode("utf-8", errors="replace").strip().lower() if dev_raw is not None else None
+            fuser_raw = _read_ext4_small_file_from_reader(
+                read_sparse_at, logical_size, "/etc/headless-phone/factory-user", max_bytes=64
+            )
+            if fuser_raw is None:
+                factory_user = LEGACY_FACTORY_USER
+            else:
+                factory_user = fuser_raw.decode("utf-8", errors="replace").strip()
+                if not factory_user or not USERNAME_RE.match(factory_user):
+                    raise SystemExit(
+                        f"ERROR: invalid /etc/headless-phone/factory-user in {path}: {factory_user!r}"
+                    )
             return {
                 "format": "sparse",
                 "payload_size": logical_size,
                 "device_marker": device_marker or None,
+                "factory_user": factory_user,
             }
 
         if path.suffix.lower() == ".simg":
@@ -485,10 +497,22 @@ def validate_userdata_image(
 
         dev_raw = _read_ext4_small_file_from_reader(read_raw_at, raw_size, "/etc/headless-phone/device")
         device_marker = dev_raw.decode("utf-8", errors="replace").strip().lower() if dev_raw is not None else None
+        fuser_raw = _read_ext4_small_file_from_reader(
+            read_raw_at, raw_size, "/etc/headless-phone/factory-user", max_bytes=64
+        )
+        if fuser_raw is None:
+            factory_user = LEGACY_FACTORY_USER
+        else:
+            factory_user = fuser_raw.decode("utf-8", errors="replace").strip()
+            if not factory_user or not USERNAME_RE.match(factory_user):
+                raise SystemExit(
+                    f"ERROR: invalid /etc/headless-phone/factory-user in {path}: {factory_user!r}"
+                )
         return {
             "format": "ext4",
             "payload_size": raw_size,
             "device_marker": device_marker or None,
+            "factory_user": factory_user,
         }
 
 
@@ -1656,21 +1680,6 @@ def preflight_fastboot_device(
     return layout
 
 
-def probe_ext4_factory_user(raw_ext4: Path) -> str | None:
-    """Best-effort read-only lookup of /etc/headless-phone/factory-user inside raw_ext4 via debugfs."""
-    is_win = platform.system() == "Windows"
-    if (not is_win and not shutil.which("debugfs")) or (is_win and not shutil.which("wsl")):
-        return None
-    img_arg = to_wsl_path(raw_ext4) if is_win else str(raw_ext4)
-    res = run_debugfs(is_win, ["-R", 'cat "/etc/headless-phone/factory-user"', img_arg])
-    if res.returncode != 0:
-        return None
-    cand = res.stdout.strip()
-    if cand and re.match(r"^[a-z_][a-z0-9_-]{0,31}\Z", cand):
-        return cand
-    return None
-
-
 def inject_seed_into_ext4(raw_ext4: Path, seed_dir: Path, files: dict[str, str]) -> Path:
     """Inject cloud-init NoCloud seed files into a copy of raw_ext4 via debugfs -w,
     set root-only ownership/mode, verify byte-for-byte read-back, and convert to sparse
@@ -2176,8 +2185,7 @@ def main(argv: list[str] | None = None) -> int:
             if keys:
                 cfg["ssh_authorized_keys"] = keys
 
-            probed_factory_user = probe_ext4_factory_user(args.userdata) if args.userdata is not None else None
-            files = build_seed(cfg, image_factory_user=probed_factory_user)
+            files = build_seed(cfg, image_factory_user=ud_meta.get("factory_user"))
             write_seed_dir(tmp_dir, files)
 
             if not args.dry_run:

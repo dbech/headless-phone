@@ -1248,6 +1248,8 @@ class TestFlashUserdataPreflight(unittest.TestCase):
             info = flash.validate_userdata_image(ext4_img, require_raw_ext4=True)
             self.assertEqual(info["format"], "ext4")
             self.assertEqual(info["device_marker"], "flame")
+            # Missing /etc/headless-phone/factory-user matches published <= v0.6.0 legacy pixel images
+            self.assertEqual(info["factory_user"], "pixel")
 
             # Valid single-chunk sparse wrapping the same ext4 payload
             raw_bytes = ext4_img.read_bytes()
@@ -1260,8 +1262,22 @@ class TestFlashUserdataPreflight(unittest.TestCase):
             self.assertEqual(sinfo["format"], "sparse")
             self.assertEqual(sinfo["payload_size"], len(raw_bytes))
             self.assertEqual(sinfo["device_marker"], "flame")
+            self.assertEqual(sinfo["factory_user"], "pixel")
             with self.assertRaises(SystemExit):
                 flash.validate_userdata_image(simg, require_raw_ext4=True)
+
+            # Explicit /etc/headless-phone/factory-user = admin is read cleanly (v0.7.0+ layout)
+            (tree / "etc" / "headless-phone" / "factory-user").write_text("admin\n", encoding="utf-8")
+            admin_ext4 = root / "rootfs-flame-admin.ext4"
+            admin_ext4.write_bytes(b"\x00" * (4 * 1024 * 1024))
+            mkfs_admin = subprocess.run(
+                ["mkfs.ext4", "-q", "-F", "-b", "4096", "-d", str(tree), str(admin_ext4)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(mkfs_admin.returncode, 0, mkfs_admin.stderr)
+            self.assertEqual(flash.validate_userdata_image(admin_ext4)["factory_user"], "admin")
 
 
 if __name__ == "__main__":

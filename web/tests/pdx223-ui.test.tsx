@@ -615,9 +615,118 @@ describe("Sony Xperia 1 IV (pdx223 / XQ-CT72) UI flows", () => {
     expect(screen.queryByLabelText(/Source archive SHA-256/i)).toBeNull();
     expect(screen.queryByText(/Kismet example bootstrap requires/i)).toBeNull();
 
-    // Clicking "Customize tag/SHA" reveals the populated fields for power users
+    // Clicking "Customize tag/SHA" reveals the populated fields for power users,
+    // and clearing the tag field must NOT snap back to the default tag.
     fireEvent.click(screen.getByRole("button", { name: /Customize tag\/SHA/i }));
-    expect((screen.getByLabelText(/Pinned tag or commit/i) as HTMLInputElement).value).toBe("v0.6.0");
+    const refInput = screen.getByLabelText(/Pinned tag or commit/i) as HTMLInputElement;
+    expect(refInput.value).toBe("v0.6.0");
     expect((screen.getByLabelText(/Source archive SHA-256/i) as HTMLInputElement).value).toBe(mockSha);
+    fireEvent.change(refInput, { target: { value: "" } });
+    expect((screen.getByLabelText(/Pinned tag or commit/i) as HTMLInputElement).value).toBe("");
+  });
+
+  it("updates both Frigate and Kismet pins together on release switch without clobbering, even after step remount", async () => {
+    const sha05 = "1".repeat(64);
+    const sha06 = "2".repeat(64);
+    const makeRel = (tag: string) => ({
+      tag,
+      name: `headless-phone ${tag}`,
+      prerelease: false,
+      publishedAt: "2026-12-16T00:00:00Z",
+      htmlUrl: `https://github.com/dbech/headless-phone/releases/tag/${tag}`,
+      targetCommitish: "master",
+      checksums: null,
+      devices: {
+        raven: {
+          codename: "raven",
+          bootBundle: {
+            id: 1,
+            name: "headless-phone-boot-raven.tar.zst",
+            size: 30_000_000,
+            updatedAt: "2026-12-16T00:00:00Z",
+            proxyUrl: `/api/releases/${tag}/headless-phone-boot-raven.tar.zst`,
+            githubUrl: `https://github.com/dbech/headless-phone/releases/download/${tag}/headless-phone-boot-raven.tar.zst`,
+            digest: null,
+          },
+          rootfs: {
+            id: 2,
+            name: "userdata-raven.simg.zst",
+            size: 400_000_000,
+            updatedAt: "2026-12-16T00:00:00Z",
+            proxyUrl: `/api/releases/${tag}/userdata-raven.simg.zst`,
+            githubUrl: `https://github.com/dbech/headless-phone/releases/download/${tag}/userdata-raven.simg.zst`,
+            digest: null,
+          },
+          licenseDocs: [],
+          sourceArchives: [],
+        },
+      },
+    });
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url === "/api/releases") {
+          return new Response(
+            JSON.stringify({
+              repository: "dbech/headless-phone",
+              fetchedAt: "2026-12-18T00:00:00Z",
+              releases: [makeRel("v0.5.0"), makeRel("v0.6.0")],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } }
+          );
+        }
+        if (url === "/api/archive-sha256/v0.5.0") {
+          return new Response(
+            JSON.stringify({
+              ref: "v0.5.0",
+              archiveUrl: "https://github.com/dbech/headless-phone/archive/v0.5.0.tar.gz",
+              sha256: sha05,
+              bytes: 1_000_000,
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } }
+          );
+        }
+        if (url === "/api/archive-sha256/v0.6.0") {
+          return new Response(
+            JSON.stringify({
+              ref: "v0.6.0",
+              archiveUrl: "https://github.com/dbech/headless-phone/archive/v0.6.0.tar.gz",
+              sha256: sha06,
+              bytes: 1_000_000,
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } }
+          );
+        }
+        return new Response("not found", { status: 404 });
+      })
+    );
+
+    render(<App />);
+    const releaseSelect = (await screen.findByRole("combobox", { name: "Release" })) as HTMLSelectElement;
+    expect(releaseSelect.value).toBe("v0.5.0");
+
+    // Enable BOTH Frigate and Kismet on raven at v0.5.0
+    fireEvent.click(screen.getByText("More options"));
+    fireEvent.click(screen.getByRole("switch", { name: /Set up Frigate NVR/i }));
+    fireEvent.click(screen.getByRole("switch", { name: /Set up Kismet RF Observer/i }));
+
+    await waitFor(() => {
+      expect(screen.getAllByText(/Source archive pinned:/i).length).toBe(2);
+      expect(screen.getAllByText(/111111111111/i).length).toBe(2);
+    });
+
+    // Navigate to Connect and back to Configure (remounting FirstBootSettings), then switch to v0.6.0
+    fireEvent.click(screen.getByRole("button", { name: /Continue to Connect/i }));
+    fireEvent.click(screen.getByRole("button", { name: /^Back$/i }));
+    fireEvent.change(await screen.findByRole("combobox", { name: "Release" }), { target: { value: "v0.6.0" } });
+
+    // Open More options to inspect both workload pins after remount + simultaneous update
+    fireEvent.click(screen.getByText("More options"));
+    await waitFor(() => {
+      expect(screen.getAllByText(/222222222222/i).length).toBe(2);
+    });
+    expect(screen.queryByText(/111111111111/i)).toBeNull();
   });
 });

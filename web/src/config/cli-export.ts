@@ -19,6 +19,7 @@ import {
   isPossibleFactoryUser,
   parseApIpv4Cidr,
   resolveChargeThresholds,
+  resolveTargetUsername,
   validateHeadlessConfig,
   type HeadlessConfig,
 } from "./schema";
@@ -48,11 +49,17 @@ function yamlScalar(val: string): string {
  * Build a self-contained, SHA-256-verified post-boot shell command for the phone that downloads
  * the pinned headless-phone archive and runs examples/kismet/setup.sh with the selected options.
  */
-export function buildKismetPostBootCommand(cfg: Pick<HeadlessConfig, "username" | "kismet">): string {
+export function buildKismetPostBootCommand(
+  cfg: Pick<HeadlessConfig, "username" | "kismet">,
+  options?: { selectedReleaseTag?: string | null }
+): string {
   const ref = cfg.kismet.pinnedRef.trim();
   const sha = cfg.kismet.pinnedArchiveSha256.trim().toLowerCase();
   const args = buildKismetSetupArgs(cfg).join(" ");
-  const operatorUser = cfg.username.trim() || FACTORY_USER;
+  const knownFactoryUser = options?.selectedReleaseTag
+    ? expectedFactoryUserForRelease(options.selectedReleaseTag)
+    : null;
+  const operatorUser = resolveTargetUsername(cfg.username, knownFactoryUser);
   if (!/^[a-z_][a-z0-9_-]{0,31}$/.test(operatorUser) || operatorUser === "root" || operatorUser === "kismet") {
     throw new Error(`Invalid operator username for Kismet post-boot command: '${operatorUser}'`);
   }
@@ -87,10 +94,10 @@ export function getNodeYamlUnsupportedSettings(
   if (cfg.staticIpTarget === "wired" && cfg.wiredMatchGlob === "eth*") {
     gaps.push("eth*-only static IP scoping (tools/mkconfig.py applies static_ip to both en* and eth*)");
   }
-  const targetUser = cfg.username.trim() || FACTORY_USER;
   const knownFactoryUser = options?.selectedReleaseTag
     ? expectedFactoryUserForRelease(options.selectedReleaseTag)
     : null;
+  const targetUser = resolveTargetUsername(cfg.username, knownFactoryUser);
   if (
     cfg.disablePasswordAuth &&
     isPossibleFactoryUser(targetUser, knownFactoryUser) &&
@@ -174,10 +181,10 @@ export function buildFlashPyNodeYaml(
   if (cfg.hostname.trim()) {
     lines.push(`hostname: ${yamlScalar(cfg.hostname.trim())}`);
   }
-  const user = cfg.username.trim() || FACTORY_USER;
   const knownFactoryUser = options?.selectedReleaseTag
     ? expectedFactoryUserForRelease(options.selectedReleaseTag)
     : null;
+  const user = resolveTargetUsername(cfg.username, knownFactoryUser);
   if (user !== FACTORY_USER || (knownFactoryUser !== null && user !== knownFactoryUser)) {
     lines.push(`user: ${yamlScalar(user)}`);
   }

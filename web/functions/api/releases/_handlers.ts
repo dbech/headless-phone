@@ -240,13 +240,8 @@ export async function handleReleasesIndex(
     })
   );
 
-  const response = new Response(request.method === "HEAD" ? null : payload, {
-    status: 200,
-    headers,
-  });
-
-  if (cache && request.method === "GET") {
-    const putPromise = cache.put(canonicalCacheKey, response.clone());
+  if (cache) {
+    const putPromise = cache.put(canonicalCacheKey, new Response(payload, { status: 200, headers }));
     if (deps?.waitUntil) {
       deps.waitUntil(putPromise);
     } else {
@@ -254,7 +249,10 @@ export async function handleReleasesIndex(
     }
   }
 
-  return response;
+  if (request.method === "HEAD") {
+    return new Response(null, { status: 200, headers });
+  }
+  return new Response(payload, { status: 200, headers });
 }
 
 export async function handleReleaseAsset(
@@ -398,9 +396,13 @@ export async function handleArchiveSha256(
     { method: "GET" }
   );
 
-  if (cache && request.method === "GET") {
+  if (cache) {
     const hit = await cache.match(canonicalCacheKey);
     if (hit) {
+      if (request.method === "HEAD") {
+        await hit.body?.cancel().catch(() => undefined);
+        return new Response(null, { status: hit.status, headers: hit.headers });
+      }
       return hit;
     }
   }
@@ -412,6 +414,7 @@ export async function handleArchiveSha256(
       method: "GET",
       fetchImpl: deps?.fetchImpl,
       allowedHosts: ALLOWED_ARCHIVE_REDIRECT_HOSTS,
+      acceptEncoding: "identity",
     });
   } catch (err) {
     return jsonError(502, err instanceof Error ? err.message : "Upstream redirect validation failed");
@@ -425,6 +428,21 @@ export async function handleArchiveSha256(
         ? `Source archive for '${ref}' was not found on GitHub`
         : `Upstream GitHub archive returned HTTP ${upstream.status}`
     );
+  }
+
+  const contentEncoding = (upstream.headers.get("Content-Encoding") ?? "").trim().toLowerCase();
+  if (contentEncoding && contentEncoding !== "identity") {
+    await upstream.body?.cancel().catch(() => undefined);
+    return jsonError(502, `Unexpected Content-Encoding '${contentEncoding}' on upstream source archive`);
+  }
+
+  const declaredLenHeader = (upstream.headers.get("Content-Length") ?? "").trim();
+  if (/^[0-9]+$/.test(declaredLenHeader)) {
+    const declaredLen = Number.parseInt(declaredLenHeader, 10);
+    if (declaredLen > MAX_SOURCE_ARCHIVE_BYTES) {
+      await upstream.body?.cancel().catch(() => undefined);
+      return jsonError(502, `Source archive for '${ref}' exceeds ${MAX_SOURCE_ARCHIVE_BYTES}-byte safety limit`);
+    }
   }
 
   if (!upstream.body) {
@@ -475,13 +493,8 @@ export async function handleArchiveSha256(
     })
   );
 
-  const response = new Response(request.method === "HEAD" ? null : payload, {
-    status: 200,
-    headers,
-  });
-
-  if (cache && request.method === "GET") {
-    const putPromise = cache.put(canonicalCacheKey, response.clone());
+  if (cache) {
+    const putPromise = cache.put(canonicalCacheKey, new Response(payload, { status: 200, headers }));
     if (deps?.waitUntil) {
       deps.waitUntil(putPromise);
     } else {
@@ -489,5 +502,8 @@ export async function handleArchiveSha256(
     }
   }
 
-  return response;
+  if (request.method === "HEAD") {
+    return new Response(null, { status: 200, headers });
+  }
+  return new Response(payload, { status: 200, headers });
 }

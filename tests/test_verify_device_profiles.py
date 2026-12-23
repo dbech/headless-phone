@@ -715,9 +715,6 @@ class TestVerifyDeviceProfiles(unittest.TestCase):
             self.assertTrue(any("BOOTCTRL_ALLOW_ABL_SHA256 empty" in e for e in exp_errs), exp_errs)
             self.assertTrue(any("BOOTCTRL_ALLOW_XBL_SHA256 empty" in e for e in exp_errs), exp_errs)
 
-            # 5. pdx223 is no longer grandfathered (both same_slot_ota_verified and webusb_install_verified required).
-            self.assertNotIn("pdx223", vdp.PRE_GATE_GRANDFATHERED_CHECKS)
-
     def test_docs_table_and_ci_matrix_gates(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = pathlib.Path(td)

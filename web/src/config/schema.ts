@@ -30,9 +30,11 @@ export interface FrigatePresetConfig {
   fps: number;
   bitrate: number;
   powerState: number;
-  /** Pinned GitHub release tag or commit SHA + verified SHA-256 of its source archive. */
+  /** Pinned GitHub release tag or commit SHA + SHA-256 of its source archive. */
   pinnedRef: string;
   pinnedArchiveSha256: string;
+  /** True once the user edits the tag/SHA fields manually (disables automatic release-tag tracking). */
+  manualPin?: boolean;
 }
 
 export interface KismetPresetConfig {
@@ -43,9 +45,11 @@ export interface KismetPresetConfig {
   wifiScan: boolean;
   /** Opt in to active Linux HCI Bluetooth/BLE discovery on onboard hci0. */
   enableBluetooth: boolean;
-  /** Pinned GitHub release tag or 40-char commit SHA + verified SHA-256 of its source archive. */
+  /** Pinned GitHub release tag or 40-char commit SHA + SHA-256 of its source archive. */
   pinnedRef: string;
   pinnedArchiveSha256: string;
+  /** True once the user edits the tag/SHA fields manually (disables automatic release-tag tracking). */
+  manualPin?: boolean;
 }
 
 export interface HeadlessConfig {
@@ -101,7 +105,7 @@ export function createDefaultConfig(): HeadlessConfig {
     customize: false,
     hostname: "",
     timezone: detectedTz,
-    username: FACTORY_USER,
+    username: "",
     password: "",
     sshKeysText: "",
     disablePasswordAuth: false,
@@ -340,6 +344,17 @@ export function expectedFactoryUserForRelease(tag: string | null | undefined): s
 }
 
 /**
+ * Resolve the effective target username: an explicit non-empty value wins;
+ * otherwise keep the selected image's known factory account (e.g. `pixel` for
+ * `<= v0.6.x` releases, `admin` for `>= v0.7.0` or unresolved local builds).
+ */
+export function resolveTargetUsername(rawUsername: string, knownFactoryUser: string | null): string {
+  const trimmed = rawUsername.trim();
+  if (trimmed) return trimmed;
+  return knownFactoryUser ?? FACTORY_USER;
+}
+
+/**
  * Return true when `username` matches the image's known factory user, or (for local images whose
  * `/etc/headless-phone/factory-user` is probed later during staging) matches either the current
  * generic default (`admin`) or legacy (`pixel`) factory account.
@@ -389,7 +404,11 @@ export function validateHeadlessConfig(
     errors.push(`Invalid timezone format: ${JSON.stringify(tz)}`);
   }
 
-  const user = (cfg.username.trim() || FACTORY_USER);
+  const knownFactoryUser =
+    options?.imageFactoryUser?.trim() ||
+    (options?.selectedReleaseTag ? expectedFactoryUserForRelease(options.selectedReleaseTag) : null);
+  const effectiveFactoryUser = knownFactoryUser ?? FACTORY_USER;
+  const user = resolveTargetUsername(cfg.username, knownFactoryUser);
   if (user === "root") {
     errors.push(
       "Username 'root' is not allowed because sshd ships with PermitRootLogin no and the root account is locked; choose a non-root sudo user (e.g. 'admin' or 'ops')."
@@ -406,15 +425,13 @@ export function validateHeadlessConfig(
     errors.push("Disabling SSH password authentication requires at least one valid SSH public key.");
   }
 
-  const knownFactoryUser =
-    options?.imageFactoryUser?.trim() ||
-    (options?.selectedReleaseTag ? expectedFactoryUserForRelease(options.selectedReleaseTag) : null);
-
   // Prevent locking out the user when replacing the image's factory account.
-  if (!isPossibleFactoryUser(user, knownFactoryUser) && !cfg.password && validKeys.length === 0) {
+  // For unresolved local images (`knownFactoryUser === null`), only `FACTORY_USER` (`admin`) may omit
+  // credentials here — and the WebUSB worker still verifies `/etc/headless-phone/factory-user` before seeding.
+  if (user !== effectiveFactoryUser && !cfg.password && validKeys.length === 0) {
     errors.push(
       knownFactoryUser
-        ? `Creating admin user '${user}' locks the selected image's default '${knownFactoryUser}' account — provide a password or at least one valid SSH public key so you can log in (or set Username to '${knownFactoryUser}').`
+        ? `Creating admin user '${user}' locks the selected image's default '${knownFactoryUser}' account — provide a password or at least one valid SSH public key so you can log in (or leave Username blank / set '${knownFactoryUser}').`
         : `Creating custom admin user '${user}' locks the default '${FACTORY_USER}' account — provide a password or at least one valid SSH public key so you can log in.`
     );
   }
@@ -645,7 +662,7 @@ export function validateHeadlessConfig(
     if (options?.kismetSupported === false) {
       errors.push("The selected device profile does not support the Kismet RF Observer & WIDS example.");
     }
-    if ((cfg.username.trim() || FACTORY_USER) === "kismet") {
+    if (user === "kismet") {
       errors.push(
         "Username 'kismet' is reserved for the unprivileged kismet.service account when the Kismet example is enabled; choose a different SSH operator username."
       );
