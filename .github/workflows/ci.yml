@@ -208,6 +208,11 @@ jobs:
             bash -c 'set -euo pipefail; source "$1"; source "$2"' _ kernel/VERSIONS.env "${env_file}"
           done
 
+      - name: Install device tree tools for the DTBO verification test
+        run: |
+          sudo apt-get -o Acquire::Retries=3 update -qq
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends device-tree-compiler
+
       - name: Python compile, unit tests, and merge_fragment self-test
         run: |
           set -euo pipefail
