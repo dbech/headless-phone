@@ -83,7 +83,7 @@ sto0ka tested the 8 GB model with `fastboot boot` and a fresh Debian rootfs in a
 | Modem, ADSP and CDSP processors | Works | All `running` |
 | Docker | Works | `docker run hello-world` |
 | Screen | Works | Off by default; `display-ctl on`, `off`, `brightness` and `default on` across a reboot. Read from the backlight chip's registers, not checked by eye |
-| Video codec | One H.264 clip decoded correctly in RAM | [Iris](#video-codec) opened and closed a firmware encoder session after idle. An earlier restart remains unexplained. Encoding is unverified. |
+| Video codec | One H.264 clip decoded correctly in RAM | [Iris](#video-codec) started and stopped the encoder CAPTURE port after idle. An earlier restart remains unexplained. Encoding is unverified. |
 | Battery level and charger | PC charging observed | `power-metrics` reported 60%, 3.98 V and +150 to +200 mA at the battery. [On a later Debian boot](https://github.com/dbech/headless-phone/pull/31#issuecomment-7994787724), `os-upgrade status --json` reported 60%, 3.979 V, `Charging` and `battery.ok=true`. A percentage change during one Debian session and wall charging remain unverified. |
 | Speakers and microphone | Playback and sustained capture tested | `audio-ctl tone` and `play` ran. A five-second recording contained an 880 Hz tone near each end. Mixer and TX power settings were restored even on SIGTERM. With the changes through `d533a30`, `tone` and a one-second `record` both exited successfully. Listening to the five-second replay is still pending. |
 | Vibration motor | Absent on the tested 8 GB tablet | [sto0ka found no vibrator in either stock xun overlay or the Android vendor configuration](https://github.com/dbech/headless-phone/pull/31#issuecomment-7991440857). A 1.5 s pulse on PM6125 GPIO 8 produced no vibration. [Notebookcheck](https://www.notebookcheck.net/Xiaomi-Redmi-Pad-SE-Tablet-review-Downgrade-instead-of-improvement.792534.0.html) also reports no motor on the 11-inch model. |
@@ -101,11 +101,13 @@ On [a separate RAM boot at `905459c`](https://github.com/dbech/headless-phone/pu
 
 [At `372d049`](https://github.com/dbech/headless-phone/pull/31#issuecomment-7998202756), sto0ka repeated the byte-exact decode and 16 seconds of idle. Both encoder queues returned four slots. Firmware acknowledged OPEN and CLOSE with `flags=0x1` and the codec suspended again. The driver rejected two optional controls, GOP closure and H.264 8×8 transform. This probe stopped before DMA-BUF allocation, queueing or streaming.
 
+[At `79307d4`](https://github.com/dbech/headless-phone/pull/31#issuecomment-7998837341), sto0ka repeated the pixel match and idle check, allocated eight DMA-BUFs and queued four empty CAPTURE buffers. The firmware acknowledged OPEN, CAPTURE START and STOP (port 1) and CLOSE, all with `flags=0x1`. The codec suspended without a restart. OUTPUT stayed off, so Iris deferred the four buffers and no frame was encoded.
+
 The [Venus test](https://github.com/dbech/headless-phone/pull/31#issuecomment-7992375385) timed out at `SYS_INIT` even after fixing the 5 MiB reservation and 6 MiB driver limit. Venus speaks Gen1 on this platform. [Both stock images use Gen2](https://github.com/dbech/headless-phone/pull/31#issuecomment-7992634674).
 
 This test branch uses Iris with the stock 7 MiB video region at `0x55b17000`, a 35 MiB ADSP region and reserved gaps on either side of video. The 384 MHz operating point is disabled. The only firmware source is the read-only stock partition via `mount-vendor`. Automatic module loading stays disabled during testing.
 
-The [current RAM test](IRIS-TEST.md) starts and stops only the encoder CAPTURE queue. Leave the raw input queue stopped. Do not submit a frame or retry.
+The [current RAM test](IRIS-TEST.md) starts both encoder ports with empty queues. Use only `--stop-after streamon-empty`. Test runs with queued user buffers on both active ports are on hold pending a fix for failed firmware shutdown.
 
 ## Zero-Blob Runtime Firmware Staging
 

@@ -1,34 +1,18 @@
-# Redmi Pad SE 8 GB encoder CAPTURE test in RAM
+# Redmi Pad SE 8 GB encoder test with empty queues
 
-[At `372d049`](https://github.com/dbech/headless-phone/pull/31#issuecomment-7998202756), sto0ka repeated a pixel-exact decode and 16 seconds of idle. The encoder returned four slots on each queue, firmware acknowledged OPEN and CLOSE with `flags=0x1`, and the codec suspended again. [The earlier restart](https://github.com/dbech/headless-phone/pull/31#issuecomment-7996604623) remains unexplained.
+[At `79307d4`](https://github.com/dbech/headless-phone/pull/31#issuecomment-7998837341), sto0ka repeated the byte-exact decode and 16 seconds of idle. The encoder firmware acknowledged OPEN, START and STOP on CAPTURE (port 1), and CLOSE. The codec suspended again. OUTPUT never started and no frame was submitted. [The earlier restart](https://github.com/dbech/headless-phone/pull/31#issuecomment-7996604623) remains unexplained.
 
-This test starts **only the encoder CAPTURE queue** (compressed bitstream, firmware port 1). It allocates DMA-BUFs for both queues and queues empty CAPTURE buffers. Iris configures the encoder and submits internal buffers to firmware. In this driver the empty CAPTURE buffers stay deferred until both ports start. Leave OUTPUT (raw input, port 2) stopped. No frame is submitted and no encoded file is expected.
+This test starts **both encoder ports with empty queues**. Iris requests queue slots and uses internal firmware buffers. The CLI leaves all slots empty, so firmware gets no user DMA-BUF mappings. The pinned kernel allows both queues to start without any queued buffers. The firmware replies will tell us whether both ports started and stopped. This cannot verify encoding.
+
+Use only `--stop-after streamon-empty`. The older `streamon-output` probe would send four prequeued CAPTURE buffers to firmware. If both STOP and CLOSE fail, the driver can release those user mappings before firmware shutdown. Keep that probe and any frame submission on hold until the driver handles this case.
 
 **One optional temporary boot only. A hang or restart is possible.** Skip this test if live host capture or safe recovery is unavailable. Stop at the first missing prerequisite, fault, unexpected clock warning, timeout or loss of the live log. Do not flash, change slots, swap firmware, unbind, reload or retry. A userspace timeout cannot recover a stalled kernel. If CLOSE fails, this build blocks new sessions and holds internal DMA buffers until firmware shutdown succeeds. Return to the normal system without reopening the device.
 
-## Update the module on the host
+## Update the CLI only
 
-Use `test/xun-iris` and the disposable build tree from the last test. Only the Iris module changed in the kernel. The previous Xiaomi ABL patch moved from 0017 to 0019 unchanged. For a tree already patched at `372d049`, apply only 0017 and 0018 once. Set `KERNEL_SRC_DIR` to that source tree and `KBUILD` to its existing configured output directory. From the repo root, with the same cross-toolchain and environment as before, run the following in Bash.
+Reuse the same kernel, DTB, boot image, manually loaded `qcom-iris.ko`, `mfc-decode` and directory-based initramfs as the successful `79307d4` boot. No patch or rebuild is needed. Keep the 300 MHz ceiling and the same read-only stock firmware.
 
-```bash
-(
-  set -euo pipefail
-  : "${KERNEL_SRC_DIR:?}" "${KBUILD:?}"
-  patches=("$PWD"/devices/xun/patches/001[78]-media-iris-*.patch)
-  test "${#patches[@]}" -eq 2
-  cat "${patches[@]}" | git -C "$KERNEL_SRC_DIR" apply --check
-  cat "${patches[@]}" | git -C "$KERNEL_SRC_DIR" apply
-  make -C "$KERNEL_SRC_DIR" O="$KBUILD" ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- \
-    -j1 M=drivers/media/platform/qcom/iris MO="$KBUILD/iris-test" modules
-  ko="$KBUILD/iris-test/qcom-iris.ko"
-  modinfo -F vermagic "$ko"
-  grep -aFq 'encoder START begin port=' "$ko"
-)
-```
-
-If rebuilding from the clean pinned kernel instead, use the normal `CI_JOBS=1 kernel/build.sh xun` with all 19 patches. Use only a matching kernel, DTB and modules. Confirm the module release matches the Image and the new module contains `encoder START begin port=`. Use the matching `qcom-iris.ko` in a freshly unpacked Debian directory with its module index updated. Keep the 300 MHz ceiling, the previous manual-load settings and the same directory-based initramfs. Do not install anything into the normal system.
-
-Reuse the unmodified `mfc-encode` and `mfc-decode` from `372d049` in the disposable Debian directory. Confirm `/usr/local/bin/mfc-encode --help` lists `streamon-capture` before loading Iris.
+Copy this commit’s `rootfs/overlay/usr/local/bin/mfc-encode` to `/usr/local/bin/mfc-encode` in the freshly unpacked disposable Debian directory (mode 0755). Leave the normal system untouched. Before loading Iris, confirm `/usr/local/bin/mfc-encode --help` lists `streamon-empty`. Stop if the new option is missing.
 
 Reuse the original `reference.h264` and `reference.nv12` in a private scratch directory. To regenerate them on the host, run this in an empty directory.
 
@@ -104,9 +88,9 @@ do
 done
 ```
 
-## Start and stop CAPTURE once
+## Start and stop both ports once
 
-Proceed only after the host has saved the clean decode and idle trace, including `suspend done` and several consecutive `suspended` samples at the end. Skip the earlier probes. Run this command once with no input or output file. It closes the device automatically after stopping CAPTURE.
+Proceed only after the host has saved the clean decode and idle trace, including `suspend done` and several consecutive `suspended` samples at the end. Skip the earlier probes. Run this command once with no input or output file. It starts CAPTURE (bitstream, port 1) then OUTPUT (raw input, port 2), stops them in reverse order and closes the device.
 
 ```sh
 (
@@ -114,7 +98,7 @@ Proceed only after the host has saved the clean decode and idle trace, including
   test "$(cat "$power/control")" = auto
   test "$(cat "$power/runtime_status")" = suspended
   sudo timeout -k 5s 15s /usr/local/bin/mfc-encode --device "$enc" \
-    --raw-nv12 --codec h264 --width 640 --height 384 --fps 30 --stop-after streamon-capture
+    --raw-nv12 --codec h264 --width 640 --height 384 --fps 30 --stop-after streamon-empty
   for i in 1 2 3 4 5
   do
     sleep 1
@@ -129,6 +113,7 @@ Stop here even on success. Return to the normal system as before. Share the comm
 For the encoder step, check the following in the host log. Kernel and CLI timestamps come from different clocks. START is asynchronous, so STOP can begin before the START reply arrives.
 
 - Expect the same two optional `EINVAL` results for GOP closure (`0x9909cc`) and H.264 8×8 transform (`0x990a63`). Keep these lines in the trace.
-- With four slots on each queue, expect eight successful `DMA_HEAP_IOCTL_ALLOC` calls and four `VIDIOC_QBUF CAPTURE` calls (indices 0–3). Look for `ok VIDIOC_STREAMON CAPTURE`, `reached streamon-capture`, `ok VIDIOC_STREAMOFF CAPTURE` and `ok video close`. There must be no encoder `VIDIOC_STREAMON OUTPUT`, `VIDIOC_QBUF OUTPUT` or `VIDIOC_ENCODER_CMD`.
-- Require `OPEN reply`, `encoder START reply port=1`, `encoder STOP reply port=1` and `encoder CLOSE reply` with successful flags and no driver errors. The expected flags are `0x1`. A successful ioctl alone cannot confirm a firmware reply. Report any missing or unexpected markers without retrying.
-- Require `probe complete streamon-capture`, exit 0, another `suspend done` and a final `suspended` state. If interrupted, report the last host-visible marker. A lost tail is possible.
+- Expect four slots on each queue from `VIDIOC_REQBUFS`. The encoder trace should contain no heap open, `DMA_HEAP_IOCTL_ALLOC`, `VIDIOC_QBUF`, `VIDIOC_DQBUF` or `VIDIOC_ENCODER_CMD`.
+- Check for successful `VIDIOC_STREAMON` on CAPTURE then OUTPUT, `reached streamon-empty`, successful `VIDIOC_STREAMOFF` on OUTPUT then CAPTURE and `ok video close`.
+- Require successful firmware replies for OPEN, START on both ports, STOP on both ports and CLOSE. Look for `flags=0x1` and no driver errors. Check the port numbers on the START and STOP lines. An ioctl result alone cannot confirm a firmware reply. Report missing or unexpected markers without retrying.
+- Require `probe complete streamon-empty`, exit 0, another `suspend done` and a final `suspended` state. If interrupted, report the last host-visible marker. A lost tail is possible.
