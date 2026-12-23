@@ -132,6 +132,20 @@ export function formatBootSetLogEntry(
   };
 }
 
+/**
+ * Resolve the factory account recorded on a finished install:
+ * - Boot-only installs leave existing userdata untouched (`null`).
+ * - Full installs honor the probed `/etc/headless-phone/factory-user`, falling back to
+ *   `LEGACY_FACTORY_USER` (`pixel`) ONLY when a valid image genuinely lacks the marker (`<= v0.6.0`).
+ */
+export function resolveOutcomeFactoryUser(
+  bootOnly: boolean,
+  probedFactoryUser: string | null | undefined
+): string | null {
+  if (bootOnly) return null;
+  return probedFactoryUser ?? LEGACY_FACTORY_USER;
+}
+
 export function InstallStep(props: Props) {
   const {
     device,
@@ -517,7 +531,7 @@ export function InstallStep(props: Props) {
         userdataSha256: userdataResult?.outerSha256,
         fallbackHostname: pf.predictedFallbackHostname || null,
         bootOnly: imageSelection.bootOnly,
-        factoryUser: userdataResult ? (userdataResult.capabilities.factoryUser ?? LEGACY_FACTORY_USER) : null,
+        factoryUser: resolveOutcomeFactoryUser(imageSelection.bootOnly, userdataResult?.capabilities.factoryUser),
       });
     } catch (err) {
       stagingAbortRef.current = null;
@@ -782,13 +796,13 @@ function Completion({ device, releases, imageSelection, config, outcome, onReset
     imageSelection.mode === "release" ? findSelectedRelease(releases, device, imageSelection.selectedReleaseTag) : null;
   const knownFactoryUser =
     imageSelection.mode === "release" ? expectedFactoryUserForRelease(selectedRelease?.tag) : null;
-  const unseededUser = outcome.factoryUser || FACTORY_USER;
+  const unseededUser = outcome.factoryUser ?? knownFactoryUser ?? FACTORY_USER;
   const user = seeded ? resolveTargetUsername(config.username, knownFactoryUser) : unseededUser;
   const host =
     seeded && config.hostname.trim()
       ? config.hostname.trim()
       : (outcome.fallbackHostname ?? `${device.codename}-<serial>`);
-  const sshCmd = bootOnly ? `ssh <your-user>@${host}.local` : `ssh ${user}@${host}.local`;
+  const sshCmd = `ssh ${user}@${host}.local`;
   const isWifiAp = seeded && config.wifiEnabled && config.wifiMode === "ap";
   const parsedAp = isWifiAp ? parseApIpv4Cidr(config.wifiApIpCidr) : null;
   const apIp = parsedAp && parsedAp.ok ? parsedAp.value.ip : DEFAULT_WIFI_AP_IP_CIDR.split("/")[0]!;
@@ -805,31 +819,35 @@ function Completion({ device, releases, imageSelection, config, outcome, onReset
 
       <section className="space-y-2">
         <h2 className="text-base font-semibold">Log in</h2>
-        <div className="flex items-stretch gap-2">
-          <pre className="codeblock min-w-0 flex-1">{sshCmd}</pre>
-          <div className="flex items-center">
-            <CopyButton text={sshCmd} />
-          </div>
-        </div>
-        {isWifiAp && (
-          <div className="flex items-stretch gap-2">
-            <pre className="codeblock min-w-0 flex-1">{`ssh ${user}@${apIp}`}</pre>
-            <div className="flex items-center">
-              <CopyButton text={`ssh ${user}@${apIp}`} />
+        {bootOnly ? (
+          <p className="text-sm text-muted">
+            Boot images only: existing <code>userdata</code>, hostname, network settings, and SSH credentials were kept
+            untouched. Log in via SSH using your existing account and hostname.
+          </p>
+        ) : (
+          <>
+            <div className="flex items-stretch gap-2">
+              <pre className="codeblock min-w-0 flex-1">{sshCmd}</pre>
+              <div className="flex items-center">
+                <CopyButton text={sshCmd} />
+              </div>
             </div>
-          </div>
+            {isWifiAp && (
+              <div className="flex items-stretch gap-2">
+                <pre className="codeblock min-w-0 flex-1">{`ssh ${user}@${apIp}`}</pre>
+                <div className="flex items-center">
+                  <CopyButton text={`ssh ${user}@${apIp}`} />
+                </div>
+              </div>
+            )}
+          </>
         )}
       </section>
 
       <section className="border-t border-line pt-6">
         <h2 className="mb-3 text-base font-semibold">{bootOnly ? "Next steps" : "First boot"}</h2>
         <ul className="list-disc space-y-2 pl-5 text-sm text-muted marker:text-faint">
-          {bootOnly ? (
-            <li>
-              Boot images only: existing <code>userdata</code>, network settings, hostname, and SSH credentials were
-              kept untouched. Log in with your existing account.
-            </li>
-          ) : seeded ? (
+          {bootOnly ? null : seeded ? (
             isWifiAp ? (
               <li>
                 The phone broadcasts Wi-Fi AP “{config.wifiSsid.trim()}” (<code>{apIp}</code>) with DHCP. Connect to it

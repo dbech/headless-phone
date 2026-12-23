@@ -187,9 +187,13 @@ export async function handleReleasesIndex(
     method: "GET",
   });
 
-  if (cache && request.method === "GET") {
+  if (cache) {
     const hit = await cache.match(canonicalCacheKey);
     if (hit) {
+      if (request.method === "HEAD") {
+        await hit.body?.cancel().catch(() => undefined);
+        return new Response(null, { status: hit.status, headers: hit.headers });
+      }
       return hit;
     }
   }

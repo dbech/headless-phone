@@ -54,31 +54,31 @@ const S_IFMT = 0xf000;
 const S_IFDIR = 0x4000;
 const S_IFREG = 0x8000;
 
-interface Ext4SmallFileLookup {
-  exists: boolean;
-  bytes: Uint8Array | null;
-}
+type Ext4SmallFileLookup =
+  | { status: "absent"; bytes: null }
+  | { status: "ok"; bytes: Uint8Array | null }
+  | { status: "invalid" | "oversized" | "unreadable"; bytes: null };
 
 function lookupExt4RegularFile(store: SparseBlockStore, absPath: string, readMaxBytes: number): Ext4SmallFileLookup {
   const parts = absPath.split("/").filter(Boolean);
-  if (parts.length === 0 || store.logicalByteSize < 2048) return { exists: false, bytes: null };
+  if (parts.length === 0 || store.logicalByteSize < 2048) return { status: "unreadable", bytes: null };
 
   const sb = new Uint8Array(1024);
   try {
     store.readBytes(1024n, sb);
   } catch {
-    return { exists: false, bytes: null };
+    return { status: "unreadable", bytes: null };
   }
   const sbv = new DataView(sb.buffer, sb.byteOffset, sb.byteLength);
-  if (sbv.getUint16(0x38, true) !== EXT4_SUPER_MAGIC) return { exists: false, bytes: null };
+  if (sbv.getUint16(0x38, true) !== EXT4_SUPER_MAGIC) return { status: "unreadable", bytes: null };
   const logBlockSize = sbv.getUint32(0x18, true);
-  if (logBlockSize > 6) return { exists: false, bytes: null };
+  if (logBlockSize > 6) return { status: "unreadable", bytes: null };
   const blockSize = 1024 << logBlockSize;
   const inodesPerGroup = sbv.getUint32(0x28, true);
-  if (inodesPerGroup === 0) return { exists: false, bytes: null };
+  if (inodesPerGroup === 0) return { status: "unreadable", bytes: null };
   const revLevel = sbv.getUint32(0x4c, true);
   const inodeSize = revLevel >= 1 ? sbv.getUint16(0x58, true) : 128;
-  if (inodeSize < 128 || inodeSize > blockSize) return { exists: false, bytes: null };
+  if (inodeSize < 128 || inodeSize > blockSize) return { status: "unreadable", bytes: null };
   const featureIncompat = sbv.getUint32(0x60, true);
   const rawDescSize = (featureIncompat & 0x80) !== 0 ? sbv.getUint16(0xfe, true) : 32;
   const descSize = rawDescSize >= 32 ? rawDescSize : 32;
@@ -120,15 +120,15 @@ function lookupExt4RegularFile(store: SparseBlockStore, absPath: string, readMax
     };
   };
 
-  const collectExtentBlocks = (node: Uint8Array, out: bigint[], depthGuard: number): void => {
-    if (depthGuard > 6 || node.byteLength < 12 || out.length >= 256) return;
+  const collectExtentBlocks = (node: Uint8Array, out: bigint[], depthGuard: number): boolean => {
+    if (depthGuard > 6 || node.byteLength < 12) return false;
     const dv = new DataView(node.buffer, node.byteOffset, node.byteLength);
-    if (dv.getUint16(0, true) !== EXT4_EXT_MAGIC) return;
+    if (dv.getUint16(0, true) !== EXT4_EXT_MAGIC) return false;
     const entries = dv.getUint16(2, true);
     const depth = dv.getUint16(6, true);
     for (let i = 0; i < entries && out.length < 256; i++) {
       const off = 12 + i * 12;
-      if (off + 12 > node.byteLength) break;
+      if (off + 12 > node.byteLength) return false;
       if (depth === 0) {
         const rawLen = dv.getUint16(off + 4, true);
         const len = rawLen > 32768 ? rawLen - 32768 : rawLen;
@@ -142,15 +142,17 @@ function lookupExt4RegularFile(store: SparseBlockStore, absPath: string, readMax
         const leafLo = BigInt(dv.getUint32(off + 4, true));
         const leafHi = BigInt(dv.getUint16(off + 8, true));
         const child = readAt((leafLo | (leafHi << 32n)) * BigInt(blockSize), blockSize);
-        if (child) collectExtentBlocks(child, out, depthGuard + 1);
+        if (!child) return false;
+        if (!collectExtentBlocks(child, out, depthGuard + 1)) return false;
       }
     }
+    return true;
   };
 
-  const collectBlocks = (inode: { flags: number; iBlock: Uint8Array }): bigint[] => {
+  const collectBlocks = (inode: { flags: number; iBlock: Uint8Array }): bigint[] | null => {
     const out: bigint[] = [];
     if ((inode.flags & EXT4_EXTENTS_FL) !== 0) {
-      collectExtentBlocks(inode.iBlock, out, 0);
+      if (!collectExtentBlocks(inode.iBlock, out, 0)) return null;
     } else {
       const dv = new DataView(inode.iBlock.buffer, inode.iBlock.byteOffset, inode.iBlock.byteLength);
       for (let i = 0; i < 12; i++) {
@@ -164,12 +166,17 @@ function lookupExt4RegularFile(store: SparseBlockStore, absPath: string, readMax
   let curIno = 2; // EXT2_ROOT_INO
   for (let pIdx = 0; pIdx < parts.length; pIdx++) {
     const dirInode = readInode(curIno);
-    if (!dirInode || (dirInode.mode & S_IFMT) !== S_IFDIR) return { exists: false, bytes: null };
+    if (!dirInode) return { status: "unreadable", bytes: null };
+    if ((dirInode.mode & S_IFMT) !== S_IFDIR) return { status: "invalid", bytes: null };
+    const dirBlocks = collectBlocks(dirInode);
+    if (!dirBlocks || (dirInode.size > 0n && dirBlocks.length === 0)) {
+      return { status: "unreadable", bytes: null };
+    }
     const targetName = parts[pIdx]!;
     let nextIno = 0;
-    for (const blk of collectBlocks(dirInode)) {
+    for (const blk of dirBlocks) {
       const data = readAt(blk * BigInt(blockSize), blockSize);
-      if (!data) continue;
+      if (!data) return { status: "unreadable", bytes: null };
       const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
       let pos = 0;
       while (pos + 8 <= blockSize) {
@@ -188,35 +195,42 @@ function lookupExt4RegularFile(store: SparseBlockStore, absPath: string, readMax
       }
       if (nextIno !== 0) break;
     }
-    if (nextIno === 0) return { exists: false, bytes: null };
+    if (nextIno === 0) return { status: "absent", bytes: null };
     curIno = nextIno;
   }
 
   const leaf = readInode(curIno);
-  if (leaf === null || (leaf.mode & S_IFMT) !== S_IFREG) {
-    return { exists: false, bytes: null };
+  if (leaf === null) {
+    return { status: "unreadable", bytes: null };
+  }
+  if ((leaf.mode & S_IFMT) !== S_IFREG) {
+    return { status: "invalid", bytes: null };
   }
   if (readMaxBytes <= 0) {
-    return { exists: true, bytes: null };
+    return { status: "ok", bytes: null };
   }
   if (leaf.size > BigInt(readMaxBytes)) {
-    return { exists: true, bytes: null };
+    return { status: "oversized", bytes: null };
   }
   const fsize = Number(leaf.size);
   if (fsize === 0) {
-    return { exists: true, bytes: new Uint8Array(0) };
+    return { status: "ok", bytes: new Uint8Array(0) };
+  }
+  const leafBlocks = collectBlocks(leaf);
+  if (!leafBlocks) {
+    return { status: "unreadable", bytes: null };
   }
   const out = new Uint8Array(fsize);
   let written = 0;
-  for (const blk of collectBlocks(leaf)) {
+  for (const blk of leafBlocks) {
     if (written >= fsize) break;
     const take = Math.min(blockSize, fsize - written);
     const data = readAt(blk * BigInt(blockSize), take);
-    if (!data) return { exists: true, bytes: null };
+    if (!data) return { status: "unreadable", bytes: null };
     out.set(data, written);
     written += take;
   }
-  return { exists: true, bytes: written === fsize ? out : null };
+  return written === fsize ? { status: "ok", bytes: out } : { status: "unreadable", bytes: null };
 }
 
 /**
@@ -270,7 +284,7 @@ export function validateExt4SuperblockGeometry(store: SparseBlockStore): void {
  * extent trees, and direct blocks without mutating the image or following symlinks).
  */
 export function probeExt4RegularFile(store: SparseBlockStore, absPath: string): boolean {
-  return lookupExt4RegularFile(store, absPath, 0).exists;
+  return lookupExt4RegularFile(store, absPath, 0).status === "ok";
 }
 
 /**
@@ -278,12 +292,13 @@ export function probeExt4RegularFile(store: SparseBlockStore, absPath: string): 
  */
 export function readExt4SmallTextFile(store: SparseBlockStore, absPath: string, maxBytes = 256): string | null {
   const res = lookupExt4RegularFile(store, absPath, maxBytes);
-  if (!res.exists || res.bytes === null) return null;
+  if (res.status !== "ok" || res.bytes === null) return null;
   return decoder.decode(res.bytes);
 }
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8");
+const strictUtf8Decoder = new TextDecoder("utf-8", { fatal: true });
 
 export class Ext4SeedWasm {
   private readonly exports: Ext4WasmExports;
@@ -423,9 +438,32 @@ export class Ext4SeedWasm {
       const hasWave6VpuWorker = probeExt4RegularFile(store, "/usr/local/lib/headless-vpu/headless-vpu-worker");
       const rawDeviceMarker = readExt4SmallTextFile(store, "/etc/headless-phone/device");
       const deviceCodename = rawDeviceMarker ? rawDeviceMarker.trim().toLowerCase() || null : null;
-      const rawFactoryUser = readExt4SmallTextFile(store, "/etc/headless-phone/factory-user", 64);
-      const candFactoryUser = rawFactoryUser ? rawFactoryUser.trim() : "";
-      const factoryUser = /^[a-z_][a-z0-9_-]{0,31}$/.test(candFactoryUser) ? candFactoryUser : null;
+      const fuserLookup = lookupExt4RegularFile(store, "/etc/headless-phone/factory-user", 64);
+      let factoryUser: string | null = null;
+      if (fuserLookup.status === "absent") {
+        // Genuine legacy <= v0.6.0 rootfs image predating /etc/headless-phone/factory-user
+        factoryUser = null;
+      } else if (fuserLookup.status !== "ok" || fuserLookup.bytes === null) {
+        throw new Error(
+          `Rootfs image has an invalid or unreadable /etc/headless-phone/factory-user marker (${fuserLookup.status}). Refusing to flash.`
+        );
+      } else {
+        let rawFactoryUser: string;
+        try {
+          rawFactoryUser = strictUtf8Decoder.decode(fuserLookup.bytes);
+        } catch {
+          throw new Error(
+            "Rootfs image has a non-UTF-8 /etc/headless-phone/factory-user marker. Refusing to flash."
+          );
+        }
+        const candFactoryUser = rawFactoryUser.trim();
+        if (!/^[a-z_][a-z0-9_-]{0,31}$/.test(candFactoryUser) || candFactoryUser === "root") {
+          throw new Error(
+            `Rootfs image has an invalid /etc/headless-phone/factory-user value (${JSON.stringify(candFactoryUser)}). Refusing to flash.`
+          );
+        }
+        factoryUser = candFactoryUser;
+      }
       const hasDockerStack = hasDocker && hasDockerCompose;
       const supportsFrigateContainerOnly = hasDockerStack;
       const supportsFrigateExternalOnly =

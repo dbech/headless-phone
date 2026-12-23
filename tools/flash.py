@@ -129,33 +129,33 @@ _COMPRESSED_MAGICS: tuple[tuple[bytes, str], ...] = (
 _COMPRESSED_SUFFIXES = frozenset({".zst", ".gz", ".xz", ".bz2", ".zip", ".lz4", ".tar", ".tgz"})
 
 
-def _read_ext4_small_file_from_reader(
+def _lookup_ext4_path_from_reader(
     read_at: Any,
     logical_size: int,
     abs_path: str,
     *,
     max_bytes: int = 256,
-) -> bytes | None:
-    """Read a small regular file from an ext4 image via a read_at(offset, length) callback."""
+) -> tuple[str, bytes | None]:
+    """Read a small regular file from an ext4 image, distinguishing absent vs invalid/oversized/unreadable."""
     parts = [p for p in abs_path.split("/") if p]
     if not parts or logical_size < 2048:
-        return None
+        return ("unreadable", None)
     sb = read_at(1024, 1024)
     if not sb or len(sb) < 1024:
-        return None
+        return ("unreadable", None)
     if struct.unpack_from("<H", sb, 0x38)[0] != EXT4_SUPER_MAGIC:
-        return None
+        return ("unreadable", None)
     log_blk = struct.unpack_from("<I", sb, 0x18)[0]
     if log_blk > 6:
-        return None
+        return ("unreadable", None)
     blk_size = 1024 << log_blk
     inodes_per_group = struct.unpack_from("<I", sb, 0x28)[0]
     if inodes_per_group == 0:
-        return None
+        return ("unreadable", None)
     rev_level = struct.unpack_from("<I", sb, 0x4C)[0]
     inode_size = struct.unpack_from("<H", sb, 0x58)[0] if rev_level >= 1 else 128
     if inode_size < 128 or inode_size > blk_size:
-        return None
+        return ("unreadable", None)
     feature_incompat = struct.unpack_from("<I", sb, 0x60)[0]
     raw_desc_size = struct.unpack_from("<H", sb, 0xFE)[0] if (feature_incompat & 0x80) else 32
     desc_size = raw_desc_size if raw_desc_size >= 32 else 32
@@ -181,11 +181,11 @@ def _read_ext4_small_file_from_reader(
         flags = struct.unpack_from("<I", raw, 0x20)[0]
         return mode, size_lo | (size_hi << 32), flags, raw[0x28:0x64]
 
-    def collect_extents(node: bytes, out: list[int], depth_guard: int) -> None:
-        if depth_guard > 6 or len(node) < 12 or len(out) >= 256:
-            return
+    def collect_extents(node: bytes, out: list[int], depth_guard: int) -> bool:
+        if depth_guard > 6 or len(node) < 12:
+            return False
         if struct.unpack_from("<H", node, 0)[0] != EXT4_EXT_MAGIC:
-            return
+            return False
         entries = struct.unpack_from("<H", node, 2)[0]
         depth = struct.unpack_from("<H", node, 6)[0]
         for i in range(entries):
@@ -193,7 +193,7 @@ def _read_ext4_small_file_from_reader(
                 break
             off = 12 + i * 12
             if off + 12 > len(node):
-                break
+                return False
             if depth == 0:
                 raw_len = struct.unpack_from("<H", node, off + 4)[0]
                 ext_len = raw_len - 32768 if raw_len > 32768 else raw_len
@@ -208,13 +208,17 @@ def _read_ext4_small_file_from_reader(
                 leaf_lo = struct.unpack_from("<I", node, off + 4)[0]
                 leaf_hi = struct.unpack_from("<H", node, off + 8)[0]
                 child = read_at((leaf_lo | (leaf_hi << 32)) * blk_size, blk_size)
-                if child and len(child) == blk_size:
-                    collect_extents(child, out, depth_guard + 1)
+                if not child or len(child) != blk_size:
+                    return False
+                if not collect_extents(child, out, depth_guard + 1):
+                    return False
+        return True
 
-    def collect_blocks(flags: int, iblock: bytes) -> list[int]:
+    def collect_blocks(flags: int, iblock: bytes) -> list[int] | None:
         out: list[int] = []
         if flags & EXT4_EXTENTS_FL:
-            collect_extents(iblock, out, 0)
+            if not collect_extents(iblock, out, 0):
+                return None
         else:
             for i in range(12):
                 blk = struct.unpack_from("<I", iblock, i * 4)[0]
@@ -225,13 +229,18 @@ def _read_ext4_small_file_from_reader(
     cur_ino = 2
     for target_name in parts:
         inode = read_inode(cur_ino)
-        if inode is None or (inode[0] & S_IFMT) != S_IFDIR:
-            return None
+        if inode is None:
+            return ("unreadable", None)
+        if (inode[0] & S_IFMT) != S_IFDIR:
+            return ("invalid", None)
+        blocks = collect_blocks(inode[2], inode[3])
+        if blocks is None or (inode[1] > 0 and not blocks):
+            return ("unreadable", None)
         next_ino = 0
-        for blk in collect_blocks(inode[2], inode[3]):
+        for blk in blocks:
             data = read_at(blk * blk_size, blk_size)
             if not data or len(data) < blk_size:
-                continue
+                return ("unreadable", None)
             pos = 0
             while pos + 8 <= blk_size:
                 child_ino = struct.unpack_from("<I", data, pos)[0]
@@ -248,31 +257,76 @@ def _read_ext4_small_file_from_reader(
             if next_ino != 0:
                 break
         if next_ino == 0:
-            return None
+            return ("absent", None)
         cur_ino = next_ino
 
     leaf = read_inode(cur_ino)
-    if leaf is None or (leaf[0] & S_IFMT) != S_IFREG:
-        return None
+    if leaf is None:
+        return ("unreadable", None)
+    if (leaf[0] & S_IFMT) != S_IFREG:
+        return ("invalid", None)
     fsize = leaf[1]
     if fsize > max_bytes:
-        return None
+        return ("oversized", None)
     if fsize == 0:
-        return b""
+        return ("ok", b"")
+    leaf_blocks = collect_blocks(leaf[2], leaf[3])
+    if leaf_blocks is None:
+        return ("unreadable", None)
     chunks: list[bytes] = []
     remaining = fsize
-    for blk in collect_blocks(leaf[2], leaf[3]):
+    for blk in leaf_blocks:
         if remaining <= 0:
             break
         take = min(blk_size, remaining)
         block_bytes = read_at(blk * blk_size, take)
         if not block_bytes or len(block_bytes) < take:
-            return None
+            return ("unreadable", None)
         chunks.append(block_bytes)
         remaining -= take
     if remaining != 0:
-        return None
-    return b"".join(chunks)
+        return ("unreadable", None)
+    return ("ok", b"".join(chunks))
+
+
+def _read_ext4_small_file_from_reader(
+    read_at: Any,
+    logical_size: int,
+    abs_path: str,
+    *,
+    max_bytes: int = 256,
+) -> bytes | None:
+    """Read a small regular file from an ext4 image via a read_at(offset, length) callback."""
+    status, data = _lookup_ext4_path_from_reader(read_at, logical_size, abs_path, max_bytes=max_bytes)
+    return data if status == "ok" else None
+
+
+def _resolve_ext4_factory_user_from_reader(
+    read_at: Any,
+    logical_size: int,
+    path: Path,
+) -> str:
+    """Read /etc/headless-phone/factory-user, falling back to legacy pixel ONLY when genuinely absent."""
+    status, fuser_raw = _lookup_ext4_path_from_reader(
+        read_at, logical_size, "/etc/headless-phone/factory-user", max_bytes=64
+    )
+    if status == "absent":
+        return LEGACY_FACTORY_USER
+    if status != "ok" or fuser_raw is None:
+        raise SystemExit(
+            f"ERROR: invalid or unreadable /etc/headless-phone/factory-user in {path} ({status})"
+        )
+    try:
+        factory_user = fuser_raw.decode("utf-8").strip()
+    except UnicodeDecodeError as exc:
+        raise SystemExit(
+            f"ERROR: non-UTF-8 /etc/headless-phone/factory-user in {path}: {exc}"
+        ) from exc
+    if not factory_user or factory_user == "root" or not USERNAME_RE.match(factory_user):
+        raise SystemExit(
+            f"ERROR: invalid /etc/headless-phone/factory-user in {path}: {factory_user!r}"
+        )
+    return factory_user
 
 
 def _validate_ext4_superblock_geometry(sb: bytes, logical_size: int, path: Path) -> None:
@@ -460,17 +514,7 @@ def validate_userdata_image(
             _validate_ext4_superblock_geometry(sb_bytes, logical_size, path)
             dev_raw = _read_ext4_small_file_from_reader(read_sparse_at, logical_size, "/etc/headless-phone/device")
             device_marker = dev_raw.decode("utf-8", errors="replace").strip().lower() if dev_raw is not None else None
-            fuser_raw = _read_ext4_small_file_from_reader(
-                read_sparse_at, logical_size, "/etc/headless-phone/factory-user", max_bytes=64
-            )
-            if fuser_raw is None:
-                factory_user = LEGACY_FACTORY_USER
-            else:
-                factory_user = fuser_raw.decode("utf-8", errors="replace").strip()
-                if not factory_user or not USERNAME_RE.match(factory_user):
-                    raise SystemExit(
-                        f"ERROR: invalid /etc/headless-phone/factory-user in {path}: {factory_user!r}"
-                    )
+            factory_user = _resolve_ext4_factory_user_from_reader(read_sparse_at, logical_size, path)
             return {
                 "format": "sparse",
                 "payload_size": logical_size,
@@ -497,17 +541,7 @@ def validate_userdata_image(
 
         dev_raw = _read_ext4_small_file_from_reader(read_raw_at, raw_size, "/etc/headless-phone/device")
         device_marker = dev_raw.decode("utf-8", errors="replace").strip().lower() if dev_raw is not None else None
-        fuser_raw = _read_ext4_small_file_from_reader(
-            read_raw_at, raw_size, "/etc/headless-phone/factory-user", max_bytes=64
-        )
-        if fuser_raw is None:
-            factory_user = LEGACY_FACTORY_USER
-        else:
-            factory_user = fuser_raw.decode("utf-8", errors="replace").strip()
-            if not factory_user or not USERNAME_RE.match(factory_user):
-                raise SystemExit(
-                    f"ERROR: invalid /etc/headless-phone/factory-user in {path}: {factory_user!r}"
-                )
+        factory_user = _resolve_ext4_factory_user_from_reader(read_raw_at, raw_size, path)
         return {
             "format": "ext4",
             "payload_size": raw_size,

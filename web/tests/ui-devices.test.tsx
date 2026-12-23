@@ -3,7 +3,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { FirstBootSettings } from "../src/components/FirstBootSettings";
 import { ImageSource } from "../src/components/ImageSource";
-import { InstallStep, formatBootSetLogEntry } from "../src/components/InstallStep";
+import { InstallStep, formatBootSetLogEntry, resolveOutcomeFactoryUser } from "../src/components/InstallStep";
 import { createDefaultConfig, validateHeadlessConfig, type HeadlessConfig } from "../src/config/schema";
 import { WebUsbFastbootClient, type FastbootLogEntry } from "../src/fastboot/client";
 import type { PreflightReport } from "../src/fastboot/preflight";
@@ -630,7 +630,11 @@ describe("UI multi-partition & non-GS101 device rendering", () => {
     expect(screen.getByText(/broadcasts Wi-Fi AP “PixelAP”/i)).toBeTruthy();
     expect(screen.getAllByText(/ssh admin@192\.168\.4\.1/).length).toBeGreaterThanOrEqual(2);
 
-    // Unseeded local completion honors probed factoryUser (e.g. legacy <= v0.6.0 rootfs without factory-user marker -> pixel)
+    // Unseeded local completion resolves missing factory-user marker -> legacy pixel via resolveOutcomeFactoryUser
+    expect(resolveOutcomeFactoryUser(false, null)).toBe("pixel");
+    expect(resolveOutcomeFactoryUser(false, "admin")).toBe("admin");
+    expect(resolveOutcomeFactoryUser(true, "admin")).toBeNull();
+
     cleanup();
     const localSelection = { ...createInitialImageSelection(), mode: "local" as const };
     render(
@@ -653,7 +657,7 @@ describe("UI multi-partition & non-GS101 device rendering", () => {
           rebooted: true,
           seedInjected: false,
           fallbackHostname: "raven-a1b2c3",
-          factoryUser: "pixel",
+          factoryUser: resolveOutcomeFactoryUser(false, null),
         }}
         onFlashingChange={vi.fn()}
         onAppendLog={vi.fn()}
@@ -665,7 +669,7 @@ describe("UI multi-partition & non-GS101 device rendering", () => {
     );
     expect(screen.getByText("ssh pixel@raven-a1b2c3.local")).toBeTruthy();
 
-    // Boot-only completion preserves existing userdata/credentials and does NOT claim default admin/headless login
+    // Boot-only completion preserves existing userdata/credentials without a copyable placeholder SSH command
     cleanup();
     render(
       <InstallStep
@@ -688,7 +692,7 @@ describe("UI multi-partition & non-GS101 device rendering", () => {
           seedInjected: false,
           bootOnly: true,
           fallbackHostname: "raven-a1b2c3",
-          factoryUser: null,
+          factoryUser: resolveOutcomeFactoryUser(true, null),
         }}
         onFlashingChange={vi.fn()}
         onAppendLog={vi.fn()}
@@ -698,8 +702,10 @@ describe("UI multi-partition & non-GS101 device rendering", () => {
         onReset={vi.fn()}
       />
     );
-    expect(screen.getByText("ssh <your-user>@raven-a1b2c3.local")).toBeTruthy();
-    expect(screen.getByText(/existing/i)).toBeTruthy();
+    expect(screen.getByText(/Log in via SSH using your existing account and hostname/i)).toBeTruthy();
+    expect(screen.queryByText(/^ssh /)).toBeNull();
+    expect(document.querySelector("pre.codeblock")).toBeNull();
+    expect(screen.queryByRole("button", { name: /^Copy$/i })).toBeNull();
     expect(screen.queryByText(/Log in as/i)).toBeNull();
   });
 });

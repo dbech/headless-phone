@@ -1279,6 +1279,48 @@ class TestFlashUserdataPreflight(unittest.TestCase):
             self.assertEqual(mkfs_admin.returncode, 0, mkfs_admin.stderr)
             self.assertEqual(flash.validate_userdata_image(admin_ext4)["factory_user"], "admin")
 
+            # Oversized (>64 B), invalid-value ("Bad User" / "root"), and non-regular (symlink)
+            # /etc/headless-phone/factory-user markers must fail closed on BOTH raw ext4 and sparse .simg
+            # rather than silently falling back to legacy "pixel".
+            def _make_ext4_and_sparse(tag: str) -> tuple[Path, Path]:
+                raw_p = root / f"bad-{tag}.ext4"
+                raw_p.write_bytes(b"\x00" * (4 * 1024 * 1024))
+                r = subprocess.run(
+                    ["mkfs.ext4", "-q", "-F", "-b", "4096", "-d", str(tree), str(raw_p)],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(r.returncode, 0, r.stderr)
+                rb = raw_p.read_bytes()
+                nb = len(rb) // 4096
+                sp_p = root / f"bad-{tag}.simg"
+                sh = struct.pack("<IHHHHIIII", flash.SPARSE_HEADER_MAGIC, 1, 0, 28, 12, 4096, nb, 1, 0)
+                sc = struct.pack("<HHII", flash.SPARSE_CHUNK_RAW, 0, nb, 12 + len(rb))
+                sp_p.write_bytes(sh + sc + rb)
+                return raw_p, sp_p
+
+            marker_path = tree / "etc" / "headless-phone" / "factory-user"
+            for tag, content in (
+                ("oversized", "a" * 65),
+                ("badname", "Bad User\n"),
+                ("root", "root\n"),
+            ):
+                if marker_path.is_symlink() or marker_path.exists():
+                    marker_path.unlink()
+                marker_path.write_text(content, encoding="utf-8")
+                raw_p, sp_p = _make_ext4_and_sparse(tag)
+                for candidate in (raw_p, sp_p):
+                    with self.assertRaises(SystemExit, msg=f"{tag} should fail closed on {candidate.name}"):
+                        flash.validate_userdata_image(candidate)
+
+            marker_path.unlink()
+            marker_path.symlink_to("/etc/passwd")
+            raw_sym, sp_sym = _make_ext4_and_sparse("symlink")
+            for candidate in (raw_sym, sp_sym):
+                with self.assertRaises(SystemExit, msg=f"symlink marker should fail closed on {candidate.name}"):
+                    flash.validate_userdata_image(candidate)
+
 
 if __name__ == "__main__":
     unittest.main()

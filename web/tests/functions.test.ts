@@ -192,6 +192,43 @@ describe("Cloudflare Pages Functions: /api/releases & /api/releases/:tag/:asset"
       { fetchImpl: redirectFetch, cache: null }
     );
     expect(resp.status).toBe(502);
+
+    // HEAD /api/releases reads & populates edge cache (avoiding repeated GitHub API calls)
+    let apiCalls = 0;
+    const okApiFetch: typeof fetch = async () => {
+      apiCalls += 1;
+      return new Response("[]", { status: 200, headers: { "Content-Type": "application/json" } });
+    };
+    const relCacheMap = new Map<string, { status: number; headers: [string, string][]; body: string }>();
+    const relCache = {
+      match: async (req: RequestInfo | URL) => {
+        const key = typeof req === "string" ? req : req instanceof URL ? req.toString() : req.url;
+        const hit = relCacheMap.get(key);
+        return hit ? new Response(hit.body, { status: hit.status, headers: hit.headers }) : undefined;
+      },
+      put: async (req: RequestInfo | URL, r: Response) => {
+        const key = typeof req === "string" ? req : req instanceof URL ? req.toString() : req.url;
+        relCacheMap.set(key, { status: r.status, headers: Array.from(r.headers.entries()), body: await r.text() });
+      },
+    } as unknown as Cache;
+
+    const head1 = await handleReleasesIndex(
+      new Request("https://installer.example/api/releases", { method: "HEAD" }),
+      {},
+      { fetchImpl: okApiFetch, cache: relCache }
+    );
+    expect(head1.status).toBe(200);
+    expect(await head1.text()).toBe("");
+    expect(apiCalls).toBe(1);
+
+    const head2 = await handleReleasesIndex(
+      new Request("https://installer.example/api/releases", { method: "HEAD" }),
+      {},
+      { fetchImpl: okApiFetch, cache: relCache }
+    );
+    expect(head2.status).toBe(200);
+    expect(await head2.text()).toBe("");
+    expect(apiCalls).toBe(1);
   });
 
   it("resolves /api/archive-sha256/:ref via codeload.github.com and rejects mutable refs or bad redirects", async () => {
@@ -220,25 +257,26 @@ describe("Cloudflare Pages Functions: /api/releases & /api/releases/:tag/:asset"
     );
     expect(blocked.status).toBe(502);
 
-    // Valid tag redirects github.com -> codeload.github.com and returns exact streaming SHA-256
+    // Valid tag and 40-char commit SHA each redirect github.com/archive/<ref>.tar.gz -> codeload.github.com
     const archiveBytes = new TextEncoder().encode("synthetic-tar-gz-payload-for-v0.6.0");
     const expectedDigest = sha256Hex(archiveBytes);
-    const goodFetch: typeof fetch = async (input) => {
-      const url = String(input);
-      if (url.startsWith("https://github.com/")) {
-        return new Response(null, {
-          status: 302,
-          headers: { Location: "https://codeload.github.com/dbech/headless-phone/tar.gz/refs/tags/v0.6.0" },
-        });
-      }
-      expect(url).toBe("https://codeload.github.com/dbech/headless-phone/tar.gz/refs/tags/v0.6.0");
-      return new Response(archiveBytes, { status: 200, headers: { "Content-Type": "application/x-gzip" } });
+    const makeArchiveFetch = (expectedRef: string): typeof fetch => {
+      const expectedGithubUrl = `https://github.com/dbech/headless-phone/archive/${expectedRef}.tar.gz`;
+      const expectedCodeloadUrl = `https://codeload.github.com/dbech/headless-phone/tar.gz/${expectedRef}`;
+      return async (input) => {
+        const url = String(input);
+        if (url === expectedGithubUrl) {
+          return new Response(null, { status: 302, headers: { Location: expectedCodeloadUrl } });
+        }
+        expect(url).toBe(expectedCodeloadUrl);
+        return new Response(archiveBytes, { status: 200, headers: { "Content-Type": "application/x-gzip" } });
+      };
     };
 
     const okTag = await handleArchiveSha256(
       new Request("https://installer.example/api/archive-sha256/v0.6.0"),
       { ref: "v0.6.0" },
-      { fetchImpl: goodFetch, cache: null }
+      { fetchImpl: makeArchiveFetch("v0.6.0"), cache: null }
     );
     expect(okTag.status).toBe(200);
     expect(okTag.headers.get("Cache-Control")).toContain("max-age=3600");
@@ -248,12 +286,14 @@ describe("Cloudflare Pages Functions: /api/releases & /api/releases/:tag/:asset"
     expect(body.sha256).toBe(expectedDigest);
     expect(body.bytes).toBe(archiveBytes.byteLength);
 
-    // Valid 40-char commit SHA gets immutable cache header, and HEAD uses & populates edge cache
+    // Valid 40-char commit SHA gets immutable cache header, constructs exact commit archive URL,
+    // and HEAD uses & populates edge cache
     const commitSha = "a".repeat(40);
     let fetchCount = 0;
+    const commitFetch = makeArchiveFetch(commitSha);
     const countingFetch: typeof fetch = async (input, init) => {
       fetchCount += 1;
-      return goodFetch(input, init);
+      return commitFetch(input, init);
     };
     const cacheMap = new Map<string, { status: number; headers: [string, string][]; body: string }>();
     const fakeCache = {

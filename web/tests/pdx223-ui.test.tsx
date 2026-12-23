@@ -340,6 +340,35 @@ describe("Sony Xperia 1 IV (pdx223 / XQ-CT72) UI flows", () => {
     );
     expect(screen.queryByText(/avb_footer\.py/)).toBeNull();
     expect(screen.queryByText(/--vbmeta/)).toBeNull();
+
+    // Local-mode customized export with no password/SSH key warns about legacy <= v0.6.0 rootfs
+    const localSelection = { ...createInitialImageSelection(), mode: "local" as const };
+    rerender(
+      <CliExportDialog
+        open={true}
+        onClose={vi.fn()}
+        device={pdx223}
+        config={{ ...cfg, customize: true, hostname: "sony-local" }}
+        imageSelection={localSelection}
+        targetSlot="a"
+        frigateSupported={false}
+      />
+    );
+    expect(screen.getByText(/Local image mode assumes a current/i)).toBeTruthy();
+
+    // Adding a password resolves the cross-version warning
+    rerender(
+      <CliExportDialog
+        open={true}
+        onClose={vi.fn()}
+        device={pdx223}
+        config={{ ...cfg, customize: true, hostname: "sony-local", password: "test-password-123" }}
+        imageSelection={localSelection}
+        targetSlot="a"
+        frigateSupported={false}
+      />
+    );
+    expect(screen.queryByText(/Local image mode assumes a current/i)).toBeNull();
   });
 
   it("gates older pdx223 releases (v0.6.0), boot-only mode, and observed stock slot-b U_206 mismatch through real App gates", async () => {

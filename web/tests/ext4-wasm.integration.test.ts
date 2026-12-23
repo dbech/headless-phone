@@ -376,6 +376,53 @@ describe("WASM zstd-stream.wasm & ext4-seed.wasm real-world integration", () => 
       expect(() => ext4.probeCapabilities(truncatedStore)).toThrow(/truncated or inconsistent/i);
       truncatedStore.close();
 
+      // 5e. /etc/headless-phone/factory-user distinguishes genuine absence (null -> legacy pixel)
+      //     from valid "admin" and rejects malformed, oversized (>64 B), "root", or non-regular markers.
+      expect(capsBefore.factoryUser).toBeNull();
+      const buildMarkerStore = (setup: (etcDir: string) => void, tag: string): SparseBlockStore => {
+        const mTree = path.join(tmpDir, `fuser-tree-${tag}`);
+        const etcDir = path.join(mTree, "etc", "headless-phone");
+        fs.mkdirSync(etcDir, { recursive: true });
+        setup(etcDir);
+        const mImg = path.join(tmpDir, `fuser-${tag}.ext4`);
+        fs.writeFileSync(mImg, "");
+        fs.truncateSync(mImg, 4 * 1024 * 1024);
+        const res = runLinuxTool("mkfs.ext4", [
+          "-q",
+          "-F",
+          "-b",
+          String(BLOCK_SIZE),
+          "-O",
+          "^has_journal",
+          "-d",
+          toToolPath(mTree),
+          toToolPath(mImg),
+        ]);
+        expect(res.status).toBe(0);
+        const raw = fs.readFileSync(mImg);
+        return ingestRawExt4Chunks(raw.byteLength, new MemoryBackingStore(), [raw]);
+      };
+
+      const adminMarkerStore = buildMarkerStore((d) => fs.writeFileSync(path.join(d, "factory-user"), "admin\n"), "admin");
+      expect(ext4.probeCapabilities(adminMarkerStore).factoryUser).toBe("admin");
+      adminMarkerStore.close();
+
+      const oversizedStore = buildMarkerStore((d) => fs.writeFileSync(path.join(d, "factory-user"), "a".repeat(65)), "oversized");
+      expect(() => ext4.probeCapabilities(oversizedStore)).toThrow(/invalid or unreadable.*factory-user.*oversized/i);
+      oversizedStore.close();
+
+      const badNameStore = buildMarkerStore((d) => fs.writeFileSync(path.join(d, "factory-user"), "Bad User\n"), "badname");
+      expect(() => ext4.probeCapabilities(badNameStore)).toThrow(/invalid.*factory-user/i);
+      badNameStore.close();
+
+      const rootMarkerStore = buildMarkerStore((d) => fs.writeFileSync(path.join(d, "factory-user"), "root\n"), "root");
+      expect(() => ext4.probeCapabilities(rootMarkerStore)).toThrow(/invalid.*factory-user/i);
+      rootMarkerStore.close();
+
+      const symlinkStore = buildMarkerStore((d) => fs.symlinkSync("/etc/passwd", path.join(d, "factory-user")), "symlink");
+      expect(() => ext4.probeCapabilities(symlinkStore)).toThrow(/invalid or unreadable.*factory-user.*invalid/i);
+      symlinkStore.close();
+
       // 6. Full filesystem (ENOSPC) returns structured error without crashing WASM
       const tinyImg = path.join(tmpDir, "tiny.ext4");
       // 2 MiB ext4 filled almost completely with a filler file
