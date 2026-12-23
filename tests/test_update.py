@@ -4773,6 +4773,35 @@ class TestHeadlessUpdateSystemOverlay(unittest.TestCase):
             self.assertEqual(sysctl_p.read_bytes(), b"net.ipv4.ping_group_range = 0 999999\n")
             self.assertFalse(any(cmd[:2] == ["systemctl", "restart"] for cmd in h.commands))
 
+    def test_extract_reads_the_archive_to_its_end(self) -> None:
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w") as tf:
+            ti = tarfile.TarInfo(name="file")
+            ti.size = 4
+            tf.addfile(ti, io.BytesIO(b"data"))
+        # More padding than a pipe holds, so zstd is still writing when tarfile is done.
+        raw = buf.getvalue() + bytes(1 << 20)
+        ctx = mock.Mock(zstd_cmd=_test_zstd_cmd())
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            archive = base / "padded.tar.zst"
+            if HAS_REAL_ZSTD:
+                subprocess.run(["zstd", "-q", "--check", "-o", str(archive)], input=raw, check=True)
+            else:
+                archive.write_bytes(zlib.compress(raw))
+            self.assertEqual(hupd.extract_tar_zst(archive, base / "ok", ctx), ["file"])
+            self.assertEqual((base / "ok" / "file").read_bytes(), b"data")
+
+            with self.assertRaisesRegex(hupd.UpdateError, "exceeded extraction size limit"):
+                hupd.extract_tar_zst(archive, base / "limit", ctx, max_total_bytes=64 * 1024)
+
+            # The checksum is the last thing in the file.
+            damaged = bytearray(archive.read_bytes())
+            damaged[-1] ^= 0xFF
+            archive.write_bytes(damaged)
+            with self.assertRaisesRegex(hupd.UpdateError, r"zstd decompression failed .*rc=1"):
+                hupd.extract_tar_zst(archive, base / "damaged", ctx)
+
     def test_bundle_dir_checksums_dry_run_oversize_and_tar_traversal(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             base = pathlib.Path(td)

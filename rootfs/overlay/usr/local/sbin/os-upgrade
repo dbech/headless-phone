@@ -1275,6 +1275,12 @@ def extract_tar_zst(
                 if os.name == "posix":
                     os.chmod(target, member.mode & 0o777)
                 extracted.append(rel)
+        # tarfile stops at the end-of-archive marker. Read the padding after it too, or
+        # zstd dies of SIGPIPE before it has checked the frame checksum.
+        while buf := proc.stdout.read(CHUNK_SIZE):
+            total_bytes += len(buf)
+            if total_bytes > max_total_bytes:
+                raise UpdateError(f"archive {archive_path.name} exceeded extraction size limit ({max_total_bytes} bytes)")
     except Exception as exc:
         err_exc = exc
         with contextlib.suppress(OSError):
