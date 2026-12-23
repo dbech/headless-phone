@@ -1,0 +1,227 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dbech <18214804+dbech@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 15:10:19 +0000
+Subject: [PATCH] media: iris: keep queues alive through firmware close
+
+Iris submits buffers from vb2. Avoid scheduling a dummy mem2mem job
+whose abort work can outlive the per-open device. Stop active queues
+before closing the firmware session, then unlink the instance and
+drain pending IRQ replies before destroying queues and controls.
+
+Report STOP and CLOSE failures and check the right buffer tables for
+each domain. Clear unmatched timecodes instead of reading beyond the
+timestamp array when the insertion cursor is at the end.
+---
+ .../media/platform/qcom/iris/iris_buffer.c    |  8 +--
+ .../media/platform/qcom/iris/iris_buffer.h    |  2 +
+ .../qcom/iris/iris_hfi_gen2_response.c        | 18 ++++--
+ drivers/media/platform/qcom/iris/iris_vidc.c  | 55 +++++++++++--------
+ 4 files changed, 49 insertions(+), 34 deletions(-)
+
+diff --git a/drivers/media/platform/qcom/iris/iris_buffer.c b/drivers/media/platform/qcom/iris/iris_buffer.c
+index a367e27..7ba6689 100644
+--- a/drivers/media/platform/qcom/iris/iris_buffer.c
++++ b/drivers/media/platform/qcom/iris/iris_buffer.c
+@@ -492,8 +492,8 @@ static void iris_fill_internal_buf_info(struct iris_inst *inst,
+ 	buffers->min_count = iris_vpu_buf_count(inst, buffer_type);
+ }
+ 
+-static void iris_get_int_buf_tbl(struct iris_inst *inst, u32 plane,
+-				 const u32 **internal_buf_type, u32 *internal_buffer_count)
++void iris_get_int_buf_tbl(struct iris_inst *inst, u32 plane,
++			  const u32 **internal_buf_type, u32 *internal_buffer_count)
+ {
+ 	const struct iris_firmware_data *firmware_data = inst->core->iris_firmware_data;
+ 
+@@ -867,9 +867,9 @@ static void iris_get_ts_metadata(struct iris_inst *inst, u64 timestamp_ns,
+ 		return;
+ 	}
+ 
++	/* No match. metadata_idx is a write cursor and can be one past the end. */
+ 	vbuf->flags &= ~mask;
+-	vbuf->flags |= inst->tss[inst->metadata_idx].flags;
+-	vbuf->timecode = inst->tss[inst->metadata_idx].tc;
++	memset(&vbuf->timecode, 0, sizeof(vbuf->timecode));
+ }
+ 
+ int iris_vb2_buffer_done(struct iris_inst *inst, struct iris_buffer *buf)
+diff --git a/drivers/media/platform/qcom/iris/iris_buffer.h b/drivers/media/platform/qcom/iris/iris_buffer.h
+index ab8e5d9..db8be07 100644
+--- a/drivers/media/platform/qcom/iris/iris_buffer.h
++++ b/drivers/media/platform/qcom/iris/iris_buffer.h
+@@ -108,6 +108,8 @@ struct iris_buffers {
+ };
+ 
+ int iris_get_buffer_size(struct iris_inst *inst, enum iris_buffer_type buffer_type);
++void iris_get_int_buf_tbl(struct iris_inst *inst, u32 plane,
++			  const u32 **internal_buf_type, u32 *internal_buffer_count);
+ void iris_get_internal_buffers(struct iris_inst *inst, u32 plane);
+ int iris_create_internal_buffers(struct iris_inst *inst, u32 plane);
+ int iris_queue_internal_buffers(struct iris_inst *inst, u32 plane);
+diff --git a/drivers/media/platform/qcom/iris/iris_hfi_gen2_response.c b/drivers/media/platform/qcom/iris/iris_hfi_gen2_response.c
+index d40171c..cfe00c7 100644
+--- a/drivers/media/platform/qcom/iris/iris_hfi_gen2_response.c
++++ b/drivers/media/platform/qcom/iris/iris_hfi_gen2_response.c
+@@ -314,8 +314,8 @@ static void iris_hfi_gen2_handle_session_close(struct iris_inst *inst,
+ 					       struct iris_hfi_packet *pkt)
+ {
+ 	if (!(pkt->flags & HFI_FW_FLAGS_SUCCESS)) {
++		dev_err(inst->core->dev, "session close rejected: flags=%#x\n", pkt->flags);
+ 		iris_inst_change_state(inst, IRIS_INST_ERROR);
+-		return;
+ 	}
+ 
+ 	complete(&inst->completion);
+@@ -514,13 +514,15 @@ static int iris_hfi_gen2_handle_release_internal_buffer(struct iris_inst *inst,
+ 	return 0;
+ }
+ 
+-static int iris_hfi_gen2_handle_session_stop(struct iris_inst *inst,
+-					     struct iris_hfi_packet *pkt)
++static void iris_hfi_gen2_handle_session_stop(struct iris_inst *inst,
++					      struct iris_hfi_packet *pkt)
+ {
+ 	int ret = 0;
+ 
+ 	/* Match the port used for this queue by iris_hfi_gen2_get_port(). */
+-	if (pkt->port == HFI_PORT_RAW || pkt->port == HFI_PORT_BITSTREAM) {
++	if (!(pkt->flags & HFI_FW_FLAGS_SUCCESS)) {
++		ret = -EIO;
++	} else if (pkt->port == HFI_PORT_RAW || pkt->port == HFI_PORT_BITSTREAM) {
+ 		u32 input = inst->domain == ENCODER ? HFI_PORT_RAW : HFI_PORT_BITSTREAM;
+ 		u32 plane = pkt->port == input ? V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE :
+ 						V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+@@ -528,9 +530,13 @@ static int iris_hfi_gen2_handle_session_stop(struct iris_inst *inst,
+ 		ret = iris_inst_sub_state_change_pause(inst, plane);
+ 	}
+ 
+-	complete(&inst->completion);
++	if (ret) {
++		dev_err(inst->core->dev, "session stop failed: %d flags=%#x port=%u\n",
++			ret, pkt->flags, pkt->port);
++		iris_inst_change_state(inst, IRIS_INST_ERROR);
++	}
+ 
+-	return ret;
++	complete(&inst->completion);
+ }
+ 
+ static int iris_hfi_gen2_handle_session_buffer(struct iris_inst *inst,
+diff --git a/drivers/media/platform/qcom/iris/iris_vidc.c b/drivers/media/platform/qcom/iris/iris_vidc.c
+index 77e3d94..ee5aa8f 100644
+--- a/drivers/media/platform/qcom/iris/iris_vidc.c
++++ b/drivers/media/platform/qcom/iris/iris_vidc.c
+@@ -3,6 +3,7 @@
+  * Copyright (c) 2022-2024 Qualcomm Innovation Center, Inc. All rights reserved.
+  */
+ 
++#include <linux/interrupt.h>
+ #include <linux/pm_runtime.h>
+ #include <media/v4l2-event.h>
+ #include <media/v4l2-ioctl.h>
+@@ -102,17 +103,19 @@ static void iris_m2m_device_run(void *priv)
+ {
+ }
+ 
+-static void iris_m2m_job_abort(void *priv)
++static int iris_m2m_job_ready(void *priv)
+ {
+-	struct iris_inst *inst = priv;
+-	struct v4l2_m2m_ctx *m2m_ctx = inst->m2m_ctx;
+-
+-	v4l2_m2m_job_finish(inst->m2m_dev, m2m_ctx);
++	/*
++	 * Iris submits buffers directly from vb2. Starting a dummy job here
++	 * would queue job_work on abort, just before we free the per-open
++	 * m2m device in iris_close().
++	 */
++	return 0;
+ }
+ 
+ static const struct v4l2_m2m_ops iris_m2m_ops = {
+ 	.device_run = iris_m2m_device_run,
+-	.job_abort = iris_m2m_job_abort,
++	.job_ready = iris_m2m_job_ready,
+ };
+ 
+ static int
+@@ -260,7 +263,6 @@ fail_v4l2_fh_deinit:
+ static void iris_session_close(struct iris_inst *inst)
+ {
+ 	const struct iris_hfi_session_ops *hfi_ops = inst->hfi_session_ops;
+-	bool wait_for_response = true;
+ 	int ret;
+ 
+ 	if (inst->state == IRIS_INST_DEINIT)
+@@ -269,29 +271,21 @@ static void iris_session_close(struct iris_inst *inst)
+ 	reinit_completion(&inst->completion);
+ 
+ 	ret = hfi_ops->session_close(inst);
++	if (!ret)
++		ret = iris_wait_for_session_response(inst, false);
+ 	if (ret)
+-		wait_for_response = false;
+-
+-	if (wait_for_response)
+-		iris_wait_for_session_response(inst, false);
++		dev_err(inst->core->dev, "session close failed: %d\n", ret);
+ }
+ 
+ static void iris_check_num_queued_internal_buffers(struct iris_inst *inst, u32 plane)
+ {
+-	const struct iris_firmware_data *firmware_data = inst->core->iris_firmware_data;
+ 	struct iris_buffer *buf, *next;
+ 	struct iris_buffers *buffers;
+ 	const u32 *internal_buf_type;
+ 	u32 internal_buffer_count, i;
+ 	u32 count = 0;
+ 
+-	if (V4L2_TYPE_IS_OUTPUT(plane)) {
+-		internal_buf_type = firmware_data->dec_ip_int_buf_tbl;
+-		internal_buffer_count = firmware_data->dec_ip_int_buf_tbl_size;
+-	} else {
+-		internal_buf_type = firmware_data->dec_op_int_buf_tbl;
+-		internal_buffer_count = firmware_data->dec_op_int_buf_tbl_size;
+-	}
++	iris_get_int_buf_tbl(inst, plane, &internal_buf_type, &internal_buffer_count);
+ 
+ 	for (i = 0; i < internal_buffer_count; i++) {
+ 		buffers = &inst->buffers[internal_buf_type[i]];
+@@ -320,19 +314,32 @@ int iris_close(struct file *filp)
+ {
+ 	struct iris_inst *inst = iris_get_inst(filp);
+ 
+-	v4l2_ctrl_handler_free(&inst->ctrl_handler);
+-	v4l2_m2m_ctx_release(inst->m2m_ctx);
+-	v4l2_m2m_release(inst->m2m_dev);
++	/* STREAMOFF takes inst->lock and can wait for a firmware reply. */
++	if (vb2_is_streaming(v4l2_m2m_get_dst_vq(inst->m2m_ctx)))
++		v4l2_m2m_streamoff(filp, inst->m2m_ctx, V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE);
++	if (vb2_is_streaming(v4l2_m2m_get_src_vq(inst->m2m_ctx)))
++		v4l2_m2m_streamoff(filp, inst->m2m_ctx, V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE);
++
+ 	mutex_lock(&inst->lock);
+ 	iris_session_close(inst);
+ 	iris_inst_change_state(inst, IRIS_INST_DEINIT);
++	iris_remove_session(inst);
++	mutex_unlock(&inst->lock);
++
++	/*
++	 * No new lookup can find this instance. A threaded reply that already
++	 * holds a reference can still touch its queues, controls and file handle.
++	 */
++	synchronize_irq(inst->core->irq);
++
++	v4l2_ctrl_handler_free(&inst->ctrl_handler);
++	v4l2_m2m_ctx_release(inst->m2m_ctx);
++	v4l2_m2m_release(inst->m2m_dev);
+ 	iris_v4l2_fh_deinit(inst, filp);
+ 	iris_destroy_all_internal_buffers(inst, V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE);
+ 	iris_destroy_all_internal_buffers(inst, V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE);
+ 	iris_check_num_queued_internal_buffers(inst, V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE);
+ 	iris_check_num_queued_internal_buffers(inst, V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE);
+-	iris_remove_session(inst);
+-	mutex_unlock(&inst->lock);
+ 	iris_inst_put(inst);
+ 
+ 	return 0;

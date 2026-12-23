@@ -1,0 +1,73 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dbech <18214804+dbech@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 15:10:19 +0000
+Subject: [PATCH] media: iris: trace Gen2 firmware session setup for the xun
+ RAM test
+
+Temporary diagnostic. Show submissions separately from firmware
+replies without dumping packets, session identifiers or buffers.
+---
+ drivers/media/platform/qcom/iris/iris_hfi_gen2_command.c  | 5 +++++
+ drivers/media/platform/qcom/iris/iris_hfi_gen2_response.c | 8 ++++++++
+ 2 files changed, 13 insertions(+)
+
+diff --git a/drivers/media/platform/qcom/iris/iris_hfi_gen2_command.c b/drivers/media/platform/qcom/iris/iris_hfi_gen2_command.c
+index fdc2647..8f0a3d5 100644
+--- a/drivers/media/platform/qcom/iris/iris_hfi_gen2_command.c
++++ b/drivers/media/platform/qcom/iris/iris_hfi_gen2_command.c
+@@ -826,10 +826,13 @@ static int iris_hfi_gen2_session_open(struct iris_inst *inst)
+ 	if (ret)
+ 		goto fail_free_packet;
+ 
++	dev_info(inst->core->dev, "xun-iris %s OPEN submitted\n",
++		 inst->domain == ENCODER ? "encoder" : "decoder");
+ 	ret = iris_hfi_gen2_session_set_codec(inst);
+ 	if (ret)
+ 		goto fail_free_packet;
+ 
++	dev_info(inst->core->dev, "xun-iris codec submitted\n");
+ 	if (inst->domain == DECODER) {
+ 		ret = iris_hfi_gen2_session_set_default_header(inst);
+ 		if (ret)
+@@ -864,6 +867,8 @@ static int iris_hfi_gen2_session_close(struct iris_inst *inst)
+ 					     NULL,
+ 					     0);
+ 
++	dev_info(inst->core->dev, "xun-iris %s CLOSE begin\n",
++		 inst->domain == ENCODER ? "encoder" : "decoder");
+ 	ret = iris_hfi_queue_cmd_write(inst->core, inst_hfi_gen2->packet,
+ 				       inst_hfi_gen2->packet->size);
+ 
+diff --git a/drivers/media/platform/qcom/iris/iris_hfi_gen2_response.c b/drivers/media/platform/qcom/iris/iris_hfi_gen2_response.c
+index cfe00c7..fa3f425 100644
+--- a/drivers/media/platform/qcom/iris/iris_hfi_gen2_response.c
++++ b/drivers/media/platform/qcom/iris/iris_hfi_gen2_response.c
+@@ -296,6 +296,9 @@ static int iris_hfi_gen2_handle_system_error(struct iris_core *core,
+ static int iris_hfi_gen2_handle_system_init(struct iris_core *core,
+ 					    struct iris_hfi_packet *pkt)
+ {
++	if (pkt->type == HFI_CMD_OPEN)
++		dev_info(core->dev, "xun-iris OPEN reply flags=%#x\n", pkt->flags);
++
+ 	if (pkt->type != HFI_CMD_INIT)
+ 		return 0;
+ 
+@@ -313,6 +316,8 @@ static int iris_hfi_gen2_handle_system_init(struct iris_core *core,
+ static void iris_hfi_gen2_handle_session_close(struct iris_inst *inst,
+ 					       struct iris_hfi_packet *pkt)
+ {
++	dev_info(inst->core->dev, "xun-iris %s CLOSE reply flags=%#x\n",
++		 inst->domain == ENCODER ? "encoder" : "decoder", pkt->flags);
+ 	if (!(pkt->flags & HFI_FW_FLAGS_SUCCESS)) {
+ 		dev_err(inst->core->dev, "session close rejected: flags=%#x\n", pkt->flags);
+ 		iris_inst_change_state(inst, IRIS_INST_ERROR);
+@@ -760,6 +765,9 @@ static int iris_hfi_gen2_handle_session_command(struct iris_inst *inst,
+ 	int ret = 0;
+ 
+ 	switch (pkt->type) {
++	case HFI_CMD_OPEN:
++		dev_info(inst->core->dev, "xun-iris OPEN reply flags=%#x\n", pkt->flags);
++		break;
+ 	case HFI_CMD_CLOSE:
+ 		iris_hfi_gen2_handle_session_close(inst, pkt);
+ 		break;
