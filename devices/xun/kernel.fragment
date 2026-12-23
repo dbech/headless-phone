@@ -159,7 +159,7 @@ CONFIG_PSTORE_CONSOLE=y
 CONFIG_PSTORE_PMSG=y
 CONFIG_PSTORE_RAM=y
 
-# --- Stage 2 peripherals (WUSB3801 Type-C, BQ2589X charger, WCN3990 Wi-Fi/BT, Adreno 610, Venus, DSPs, Ethernet) ---
+# --- Stage 2 peripherals (WUSB3801 Type-C, BQ2589X charger, WCN3990 Wi-Fi/BT, Adreno 610, Iris, DSPs, Ethernet) ---
 CONFIG_TYPEC=y
 CONFIG_TYPEC_WUSB3801=m
 CONFIG_CHARGER_BQ25890=m
@@ -206,7 +206,12 @@ CONFIG_DRM_MSM=m
 # Built in: the GPU IOMMU needs it within 10 s (deferred probe timeout), and
 # modules can load later than that, for example after a disk check.
 CONFIG_SM_GPUCC_6225=y
-CONFIG_VIDEO_QCOM_VENUS=m
+# AR50 Lite on xun ships with Gen2 firmware. Keep the older Venus driver
+# from binding the same DT node and make the V4L2 DMA heap available.
+# CONFIG_VIDEO_QCOM_VENUS is not set
+CONFIG_VIDEO_QCOM_IRIS=m
+CONFIG_DMABUF_HEAPS=y
+CONFIG_DMABUF_HEAPS_SYSTEM=y
 CONFIG_QCOM_Q6V5_PAS=m
 CONFIG_QCOM_RMTFS_MEM=m
 CONFIG_CRYPTO_DEV_QCOM_RNG=m

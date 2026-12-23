@@ -1,0 +1,129 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: headless-phone <headless-phone@local>
+Date: Wed, 23 Dec 2026 14:19:59 +0000
+Subject: [PATCH] clk: qcom: sm6225: use the Lucid GPLL11 clock and enable
+ codec HW mode
+
+Adapt onurbbr's ea64436fa8b4 and 9d27a8b33885 and William Floyd's
+898ed660c3ad from https://gitlab.nura.eco/sm6225-mainline/kernels/linux.
+Xiaomi's xun-t-oss gcc-khaje.c also configures GPLL11 as Lucid with
+legacy FSM support. DEFAULT_EVO timed out switching the video RCG.
+
+Keep GPLL10 unchanged. Avoid changing GPLL8's boot mode now that Trion
+honours SUPPORTS_FSM_LEGACY_MODE. Permit hardware control of the
+vcodec0 GDSC only, as required by AR50 Lite.
+---
+ drivers/clk/qcom/clk-alpha-pll.c |  4 +++
+ drivers/clk/qcom/gcc-sm6225.c    | 43 +++++++++++++-------------------
+ 2 files changed, 21 insertions(+), 26 deletions(-)
+
+diff --git a/drivers/clk/qcom/clk-alpha-pll.c b/drivers/clk/qcom/clk-alpha-pll.c
+index 4b42b1d..51e8570 100644
+--- a/drivers/clk/qcom/clk-alpha-pll.c
++++ b/drivers/clk/qcom/clk-alpha-pll.c
+@@ -1749,6 +1749,10 @@ void clk_trion_pll_configure(struct clk_alpha_pll *pll, struct regmap *regmap,
+ 	regmap_update_bits(regmap, PLL_MODE(pll), PLL_UPDATE_BYPASS,
+ 			   PLL_UPDATE_BYPASS);
+ 
++	if (pll->flags & SUPPORTS_FSM_LEGACY_MODE)
++		regmap_update_bits(regmap, PLL_MODE(pll), PLL_FSM_LEGACY_MODE,
++				   PLL_FSM_LEGACY_MODE);
++
+ 	/* Disable PLL output */
+ 	regmap_update_bits(regmap, PLL_MODE(pll),  PLL_OUTCTRL, 0);
+ 
+diff --git a/drivers/clk/qcom/gcc-sm6225.c b/drivers/clk/qcom/gcc-sm6225.c
+index bb262f9..15fc48c 100644
+--- a/drivers/clk/qcom/gcc-sm6225.c
++++ b/drivers/clk/qcom/gcc-sm6225.c
+@@ -62,16 +62,6 @@ static const struct pll_vco zonda_vco[] = {
+ 	{ 595200000, 3600000000, 0 },
+ };
+ 
+-/* GPLL10/11 use DEFAULT_EVO (taken from SM6115, the closest brother SoC).
+- * Field-tested: with Lucid both PLLs time out in wait_for_pll (-110, and
+- * the RCG then hangs with -16); with EVO they enable silently, including
+- * with the MX vote active. Frequencies unchanged (1152/600MHz) so RCG
+- * freq tables are unchanged.
+- */
+-static const struct pll_vco gpll11_evo_vco[] = {
+-	{ 500000000, 1000000000, 2 },
+-};
+-
+ static const struct pll_vco gpll10_evo_vco[] = {
+ 	{ 750000000, 1500000000, 1 },
+ };
+@@ -164,25 +154,24 @@ static struct clk_alpha_pll gpll10 = {
+ 	},
+ };
+ 
+-/* 600MHz configuration - taken from SM6115 (DEFAULT_EVO) */
++/* GPLL11 feeds the video clock generator on SM6225. */
+ static const struct alpha_pll_config gpll11_config = {
+ 	.l = 0x1F,
+-	.alpha = 0x0,
+-	.alpha_hi = 0x40,
+-	.alpha_en_mask = BIT(24),
+-	.vco_val = 0x2 << 20,
+-	.vco_mask = GENMASK(21, 20),
+-	.config_ctl_val = 0x4001055b,
+-	.test_ctl_hi_val = 0x1,
+-	.test_ctl_hi_mask = 0x1,
++	.alpha = 0x4000,
++	.config_ctl_val = 0x20485699,
++	.config_ctl_hi_val = 0x00002261,
++	.config_ctl_hi1_val = 0x329A299C,
++	.user_ctl_val = 0x00000001,
++	.user_ctl_hi_val = 0x00000805,
++	.user_ctl_hi1_val = 0x00000000,
+ };
+ 
+ static struct clk_alpha_pll gpll11 = {
+ 	.offset = 0xb000,
+-	.vco_table = gpll11_evo_vco,
+-	.num_vco = ARRAY_SIZE(gpll11_evo_vco),
+-	.flags = SUPPORTS_DYNAMIC_UPDATE,
+-	.regs = clk_alpha_pll_regs[CLK_ALPHA_PLL_TYPE_DEFAULT_EVO],
++	.vco_table = lucid_vco,
++	.num_vco = ARRAY_SIZE(lucid_vco),
++	.flags = SUPPORTS_FSM_LEGACY_MODE,
++	.regs = clk_alpha_pll_regs[CLK_ALPHA_PLL_TYPE_LUCID],
+ 	.clkr = {
+ 		.enable_reg = 0x79000,
+ 		.enable_mask = BIT(11),
+@@ -192,7 +181,7 @@ static struct clk_alpha_pll gpll11 = {
+ 				.index = DT_BI_TCXO,
+ 			},
+ 			.num_parents = 1,
+-			.ops = &clk_alpha_pll_ops,
++			.ops = &clk_alpha_pll_lucid_ops,
+ 		},
+ 	},
+ };
+@@ -339,7 +328,8 @@ static struct clk_alpha_pll gpll8 = {
+ 	.vco_table = lucid_vco,
+ 	.num_vco = ARRAY_SIZE(lucid_vco),
+ 	.regs = clk_alpha_pll_regs[CLK_ALPHA_PLL_TYPE_LUCID],
+-	.flags = SUPPORTS_DYNAMIC_UPDATE | SUPPORTS_FSM_LEGACY_MODE,
++	/* Preserve the existing GPLL8 mode when configuring Lucid PLLs. */
++	.flags = SUPPORTS_DYNAMIC_UPDATE,
+ 	.clkr = {
+ 		.enable_reg = 0x79000,
+ 		.enable_mask = BIT(8),
+@@ -3165,6 +3155,7 @@ static struct gdsc gcc_vcodec0_gdsc = {
+ 	.pd = {
+ 		.name = "gcc_vcodec0",
+ 	},
++	.flags = HW_CTRL_TRIGGER,
+ 	.pwrsts = PWRSTS_OFF_ON,
+ };
+ 
+@@ -3462,7 +3453,7 @@ static int gcc_sm6225_probe(struct platform_device *pdev)
+ 		return ret;
+ 
+ 	clk_alpha_pll_configure(&gpll10, regmap, &gpll10_config);
+-	clk_alpha_pll_configure(&gpll11, regmap, &gpll11_config);
++	clk_lucid_pll_configure(&gpll11, regmap, &gpll11_config);
+ 	clk_lucid_pll_configure(&gpll8, regmap, &gpll8_config);
+ 	clk_zonda_pll_configure(&gpll9, regmap, &gpll9_config);
+ 

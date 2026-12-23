@@ -1,0 +1,390 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: headless-phone <headless-phone@local>
+Date: Wed, 23 Dec 2026 14:21:34 +0000
+Subject: [PATCH] media: iris: adapt AR50 Lite to 7.2.9 and serialize firmware
+ startup
+
+Use the pinned SCM and allocation APIs. Match the protected address
+range and the DMA reservation to the stock AR50 Lite firmware tested
+by sto0ka. Other platforms retain their existing address limits.
+
+The two udev opens and subsequent codec sessions share one SYS_INIT.
+Serialize callers through the response without holding the IRQ mutex.
+Require a successful INIT response and drain the error IRQ before
+teardown. Do not restart a failed firmware session automatically.
+
+Balance the IRQ disable across autosuspend and the runtime PM reference
+on resume failure. Drain pending threaded IRQs before removing the core.
+---
+ drivers/media/platform/qcom/iris/iris_core.c  | 37 +++++++------------
+ drivers/media/platform/qcom/iris/iris_core.h  | 10 ++---
+ .../media/platform/qcom/iris/iris_firmware.c  |  9 ++---
+ .../platform/qcom/iris/iris_hfi_common.c      |  4 +-
+ .../qcom/iris/iris_hfi_gen2_response.c        | 15 +++++---
+ .../media/platform/qcom/iris/iris_hfi_queue.c |  2 +-
+ .../qcom/iris/iris_platform_vpu_ar50lt.c      |  2 +-
+ drivers/media/platform/qcom/iris/iris_probe.c | 30 +++++++--------
+ drivers/media/platform/qcom/iris/iris_vidc.c  |  4 ++
+ 9 files changed, 54 insertions(+), 59 deletions(-)
+
+diff --git a/drivers/media/platform/qcom/iris/iris_core.c b/drivers/media/platform/qcom/iris/iris_core.c
+index b94ee4a..380e2e3 100644
+--- a/drivers/media/platform/qcom/iris/iris_core.c
++++ b/drivers/media/platform/qcom/iris/iris_core.c
+@@ -15,6 +15,7 @@ void iris_core_deinit(struct iris_core *core)
+ {
+ 	int ret;
+ 
++	guard(mutex)(&core->init_lock);
+ 	ret = pm_runtime_resume_and_get(core->dev);
+ 
+ 	mutex_lock(&core->lock);
+@@ -25,15 +26,9 @@ void iris_core_deinit(struct iris_core *core)
+ 			iris_vpu_power_off(core);
+ 
+ 		iris_hfi_queues_deinit(core);
++		if (core->state == IRIS_CORE_ERROR)
++			core->init_failed = true;
+ 		core->state = IRIS_CORE_DEINIT;
+-		/*
+-		 * Cleared only when this actually tore the hardware down. A core
+-		 * that failed init already cleaned up and left the state at
+-		 * IRIS_CORE_DEINIT, so this block is skipped and the latch
+-		 * survives -- otherwise the sys_error handler's deinit + init
+-		 * would walk straight back into the init that failed.
+-		 */
+-		core->init_failed = false;
+ 	}
+ 	mutex_unlock(&core->lock);
+ 
+@@ -43,16 +38,15 @@ void iris_core_deinit(struct iris_core *core)
+ 
+ static int iris_wait_for_system_response(struct iris_core *core)
+ {
+-	int ret;
+-
+-	if (core->state == IRIS_CORE_ERROR)
+-		return -EIO;
++	unsigned long done;
+ 
+-	ret = wait_for_completion_timeout(&core->core_init_done,
+-					  msecs_to_jiffies(HW_RESPONSE_TIMEOUT_VALUE));
+-	if (!ret) {
++	done = wait_for_completion_timeout(&core->core_init_done,
++					   msecs_to_jiffies(HW_RESPONSE_TIMEOUT_VALUE));
++	guard(mutex)(&core->lock);
++	if (!done || core->state == IRIS_CORE_ERROR) {
+ 		core->state = IRIS_CORE_ERROR;
+-		return -ETIMEDOUT;
++		schedule_delayed_work(&core->sys_error_handler, 0);
++		return done ? -EIO : -ETIMEDOUT;
+ 	}
+ 
+ 	return 0;
+@@ -63,6 +57,8 @@ int iris_core_init(struct iris_core *core)
+ 	const struct vpu_ops *vpu_ops = core->iris_platform_data->vpu_ops;
+ 	int ret;
+ 
++	/* Block concurrent opens through SYS_INIT, leaving the IRQ lock free. */
++	guard(mutex)(&core->init_lock);
+ 	mutex_lock(&core->lock);
+ 	if (core->state == IRIS_CORE_INIT) {
+ 		ret = 0;
+@@ -72,14 +68,7 @@ int iris_core_init(struct iris_core *core)
+ 		goto exit;
+ 	}
+ 
+-	/*
+-	 * A previous init failed and cleaned the hardware back up, so the state
+-	 * is an honest IRIS_CORE_DEINIT -- but the core is known bad. Re-running
+-	 * the power-on and firmware-boot sequence against it is not recoverable
+-	 * on every part, and iris registers two video nodes, so udev opening the
+-	 * second one walks straight back in here. Refuse until an explicit
+-	 * deinit clears the latch.
+-	 */
++	/* A second udev open must not retry a failed initialization. */
+ 	if (core->init_failed) {
+ 		ret = -EIO;
+ 		goto exit;
+diff --git a/drivers/media/platform/qcom/iris/iris_core.h b/drivers/media/platform/qcom/iris/iris_core.h
+index 1898254..0fd9a1d 100644
+--- a/drivers/media/platform/qcom/iris/iris_core.h
++++ b/drivers/media/platform/qcom/iris/iris_core.h
+@@ -69,7 +69,8 @@ struct qcom_ubwc_cfg_data;
+  * @command_queue: shared interface queue to send commands to firmware
+  * @message_queue: shared interface queue to receive responses from firmware
+  * @debug_queue: shared interface queue to receive debug info from firmware
+- * @lock: a lock for this strucure
++ * @init_lock: serialize core startup and shutdown across both video nodes
++ * @lock: protect core state and sessions
+  * @response_packet: a pointer to response packet from fw to driver
+  * @header_id: id of packet header
+  * @packet_id: id of packet
+@@ -108,11 +109,7 @@ struct iris_core {
+ 	const struct iris_firmware_desc		*iris_firmware_desc;
+ 	const struct qcom_ubwc_cfg_data		*ubwc_cfg;
+ 	enum iris_core_state			state;
+-	/*
+-	 * Latched when core init failed and cleaned up after itself, leaving
+-	 * the state at IRIS_CORE_DEINIT but the core known bad. Cleared only
+-	 * by a deinit that actually tore the hardware down.
+-	 */
++	/* A failed firmware boot or system error requires a fresh boot. */
+ 	bool					init_failed;
+ 	/*
+ 	 * True only while the controller/HW rails and clocks are up, so the
+@@ -126,6 +123,7 @@ struct iris_core {
+ 	struct iris_iface_q_info		command_queue;
+ 	struct iris_iface_q_info		message_queue;
+ 	struct iris_iface_q_info		debug_queue;
++	struct mutex				init_lock;
+ 	struct mutex				lock; /* lock for core related operations */
+ 	u8					*response_packet;
+ 	u32					header_id;
+diff --git a/drivers/media/platform/qcom/iris/iris_firmware.c b/drivers/media/platform/qcom/iris/iris_firmware.c
+index 21f57d3..fba1c6c 100644
+--- a/drivers/media/platform/qcom/iris/iris_firmware.c
++++ b/drivers/media/platform/qcom/iris/iris_firmware.c
+@@ -4,7 +4,6 @@
+  */
+ 
+ #include <linux/firmware.h>
+-#include <linux/firmware/qcom/qcom_pas.h>
+ #include <linux/firmware/qcom/qcom_scm.h>
+ #include <linux/of_address.h>
+ #include <linux/of_reserved_mem.h>
+@@ -233,7 +232,7 @@ int iris_fw_load(struct iris_core *core)
+ 		return ret;
+ 	}
+ 
+-	ret = qcom_pas_auth_and_reset(IRIS_PAS_ID);
++	ret = qcom_scm_pas_auth_and_reset(IRIS_PAS_ID);
+ 	if (ret)  {
+ 		dev_err(core->dev, "auth and reset failed: %d\n", ret);
+ 		return ret;
+@@ -247,7 +246,7 @@ int iris_fw_load(struct iris_core *core)
+ 						     cp_config->cp_nonpixel_size);
+ 		if (ret) {
+ 			dev_err(core->dev, "qcom_scm_mem_protect_video_var failed: %d\n", ret);
+-			qcom_pas_shutdown(IRIS_PAS_ID);
++			qcom_scm_pas_shutdown(IRIS_PAS_ID);
+ 			return ret;
+ 		}
+ 	}
+@@ -257,10 +256,10 @@ int iris_fw_load(struct iris_core *core)
+ 
+ int iris_fw_unload(struct iris_core *core)
+ {
+-	return qcom_pas_shutdown(IRIS_PAS_ID);
++	return qcom_scm_pas_shutdown(IRIS_PAS_ID);
+ }
+ 
+ int iris_set_hw_state(struct iris_core *core, bool resume)
+ {
+-	return qcom_pas_set_remote_state(resume, 0);
++	return qcom_scm_set_remote_state(resume, 0);
+ }
+diff --git a/drivers/media/platform/qcom/iris/iris_hfi_common.c b/drivers/media/platform/qcom/iris/iris_hfi_common.c
+index a80bbe5..4aa2265 100644
+--- a/drivers/media/platform/qcom/iris/iris_hfi_common.c
++++ b/drivers/media/platform/qcom/iris/iris_hfi_common.c
+@@ -117,7 +117,8 @@ irqreturn_t iris_hfi_isr_handler(int irq, void *data)
+ 	 */
+ 	if (!core->power_enabled) {
+ 		mutex_unlock(&core->lock);
+-		return IRQ_HANDLED;
++		/* Balance the ISR's disable. Power-off holds its own. */
++		goto out;
+ 	}
+ 
+ 	pm_runtime_mark_last_busy(core->dev);
+@@ -127,6 +128,7 @@ irqreturn_t iris_hfi_isr_handler(int irq, void *data)
+ 	if (core->hfi_sys_ops)
+ 		core->hfi_sys_ops->sys_hfi_response_handler(core);
+ 
++out:
+ 	if (!iris_vpu_watchdog(core, core->intr_status))
+ 		enable_irq(irq);
+ 
+diff --git a/drivers/media/platform/qcom/iris/iris_hfi_gen2_response.c b/drivers/media/platform/qcom/iris/iris_hfi_gen2_response.c
+index 1b0ccd6..7033053 100644
+--- a/drivers/media/platform/qcom/iris/iris_hfi_gen2_response.c
++++ b/drivers/media/platform/qcom/iris/iris_hfi_gen2_response.c
+@@ -281,9 +281,9 @@ static int iris_hfi_gen2_handle_system_error(struct iris_core *core,
+ 	if (pkt)
+ 		dev_err(core->dev, "received system error of type %#x\n", pkt->type);
+ 
+-	core->state = IRIS_CORE_ERROR;
+-
+ 	mutex_lock(&core->lock);
++	core->state = IRIS_CORE_ERROR;
++	complete(&core->core_init_done);
+ 	list_for_each_entry(instance, &core->instances, list)
+ 		iris_inst_change_state(instance, IRIS_INST_ERROR);
+ 	mutex_unlock(&core->lock);
+@@ -296,10 +296,14 @@ static int iris_hfi_gen2_handle_system_error(struct iris_core *core,
+ static int iris_hfi_gen2_handle_system_init(struct iris_core *core,
+ 					    struct iris_hfi_packet *pkt)
+ {
+-	if (!(pkt->flags & HFI_FW_FLAGS_SUCCESS)) {
+-		core->state = IRIS_CORE_ERROR;
++	if (pkt->type != HFI_CMD_INIT)
+ 		return 0;
+-	}
++
++	guard(mutex)(&core->lock);
++	if (!(pkt->flags & HFI_FW_FLAGS_SUCCESS))
++		core->state = IRIS_CORE_ERROR;
++	else
++		dev_info(core->dev, "Gen2 firmware acknowledged SYS_INIT\n");
+ 
+ 	complete(&core->core_init_done);
+ 
+@@ -1073,7 +1077,6 @@ void iris_hfi_gen2_response_handler(struct iris_core *core)
+ 		struct iris_hfi_packet pkt = {.type = HFI_SYS_ERROR_WD_TIMEOUT};
+ 
+ 		dev_err(core->dev, "cpu watchdog error received\n");
+-		core->state = IRIS_CORE_ERROR;
+ 		iris_hfi_gen2_handle_system_error(core, &pkt);
+ 
+ 		return;
+diff --git a/drivers/media/platform/qcom/iris/iris_hfi_queue.c b/drivers/media/platform/qcom/iris/iris_hfi_queue.c
+index bf6db23..545bbe7 100644
+--- a/drivers/media/platform/qcom/iris/iris_hfi_queue.c
++++ b/drivers/media/platform/qcom/iris/iris_hfi_queue.c
+@@ -132,7 +132,7 @@ int iris_hfi_queue_cmd_write(struct iris_core *core, void *pkt, u32 pkt_size)
+ 
+ 	ret = pm_runtime_resume_and_get(core->dev);
+ 	if (ret < 0)
+-		goto exit;
++		return ret;
+ 
+ 	mutex_lock(&core->lock);
+ 	ret = iris_hfi_queue_cmd_write_locked(core, pkt, pkt_size);
+diff --git a/drivers/media/platform/qcom/iris/iris_platform_vpu_ar50lt.c b/drivers/media/platform/qcom/iris/iris_platform_vpu_ar50lt.c
+index 6c7062a..8eaa40d 100644
+--- a/drivers/media/platform/qcom/iris/iris_platform_vpu_ar50lt.c
++++ b/drivers/media/platform/qcom/iris/iris_platform_vpu_ar50lt.c
+@@ -64,7 +64,7 @@ static const char * const iris_opp_clk_table_ar50lt[] = {
+ static const struct tz_cp_config tz_cp_config_ar50lt[] = {
+ 	{
+ 		.cp_start = 0,
+-		.cp_size = 0x25800000,
++		.cp_size = 0x70800000,
+ 		.cp_nonpixel_start = 0x01000000,
+ 		.cp_nonpixel_size = 0x24800000,
+ 	},
+diff --git a/drivers/media/platform/qcom/iris/iris_probe.c b/drivers/media/platform/qcom/iris/iris_probe.c
+index 8fa6791..5ebe5ec 100644
+--- a/drivers/media/platform/qcom/iris/iris_probe.c
++++ b/drivers/media/platform/qcom/iris/iris_probe.c
+@@ -167,7 +167,7 @@ static int iris_reserve_iova_region(struct device *dev, struct dma_iova_state **
+ 	unsigned int count = 0;
+ 	int ret = -ENOMEM;
+ 
+-	state = devm_kzalloc_objs(dev, *state, BITS_PER_TYPE(dma_addr_t) + 1);
++	state = devm_kcalloc(dev, BITS_PER_TYPE(dma_addr_t) + 1, sizeof(*state), GFP_KERNEL);
+ 	if (!state)
+ 		return ret;
+ 
+@@ -229,12 +229,11 @@ static int iris_register_video_device(struct iris_core *core, enum domain_type t
+ 		goto err_vdev_release;
+ 	}
+ 
++	video_set_drvdata(vdev, core);
+ 	ret = video_register_device(vdev, VFL_TYPE_VIDEO, -1);
+ 	if (ret)
+ 		goto err_vdev_release;
+ 
+-	video_set_drvdata(vdev, core);
+-
+ 	return 0;
+ 
+ err_vdev_release:
+@@ -251,18 +250,11 @@ static void iris_remove(struct platform_device *pdev)
+ 	if (!core)
+ 		return;
+ 
+-	/*
+-	 * Stop the sys_error work before anything it touches goes away. It
+-	 * re-arms itself on every firmware error -- deinit + init, and init
+-	 * failing raises the next error -- so on a core the firmware is
+-	 * rejecting it is pending essentially all the time, and nothing below
+-	 * waits for it: core is devm memory, core->lock is destroyed at the end
+-	 * of this function, and on module unload the work function itself is
+-	 * freed with the module text.
+-	 */
++	/* Drain error work before freeing the core and its queues. */
+ 	disable_delayed_work_sync(&core->sys_error_handler);
+ 
+ 	iris_core_deinit(core);
++	synchronize_irq(core->irq);
+ 
+ 	video_unregister_device(core->vdev_dec);
+ 	video_unregister_device(core->vdev_enc);
+@@ -272,6 +264,7 @@ static void iris_remove(struct platform_device *pdev)
+ 	iris_unreserve_iova_region(core->dev, core->iova_state);
+ 
+ 	mutex_destroy(&core->lock);
++	mutex_destroy(&core->init_lock);
+ }
+ 
+ static void iris_sys_error_handler(struct work_struct *work)
+@@ -279,23 +272,26 @@ static void iris_sys_error_handler(struct work_struct *work)
+ 	struct iris_core *core =
+ 			container_of(work, struct iris_core, sys_error_handler.work);
+ 
++	/* Let the error response finish using the queues before teardown. */
++	synchronize_irq(core->irq);
+ 	iris_core_deinit(core);
+-	iris_core_init(core);
+ }
+ 
+ static int iris_probe(struct platform_device *pdev)
+ {
+ 	struct device *dev = &pdev->dev;
+ 	struct iris_core *core;
++	unsigned long reserved_size = IRIS_NP_RESERVE_IOVA_SIZE;
+ 	u64 dma_mask;
+ 	int ret;
+ 
+-	core = devm_kzalloc_obj(&pdev->dev, *core);
++	core = devm_kzalloc(dev, sizeof(*core), GFP_KERNEL);
+ 	if (!core)
+ 		return -ENOMEM;
+ 	core->dev = dev;
+ 
+ 	core->state = IRIS_CORE_DEINIT;
++	mutex_init(&core->init_lock);
+ 	mutex_init(&core->lock);
+ 	init_completion(&core->core_init_done);
+ 
+@@ -333,8 +329,12 @@ static int iris_probe(struct platform_device *pdev)
+ 	if (ret)
+ 		return ret;
+ 
++	/* Keep non-secure DMA above the range protected by the firmware. */
++	if (core->iris_platform_data->tz_cp_config_data_size)
++		reserved_size = core->iris_platform_data->tz_cp_config_data[0].cp_size;
++
+ 	ret = iris_reserve_iova_region(dev, &core->iova_state, IRIS_NP_RESERVE_IOVA_START,
+-				       IRIS_NP_RESERVE_IOVA_SIZE);
++				       reserved_size);
+ 	if (ret)
+ 		return ret;
+ 
+diff --git a/drivers/media/platform/qcom/iris/iris_vidc.c b/drivers/media/platform/qcom/iris/iris_vidc.c
+index 05aab6e..c595015 100644
+--- a/drivers/media/platform/qcom/iris/iris_vidc.c
++++ b/drivers/media/platform/qcom/iris/iris_vidc.c
+@@ -154,6 +154,10 @@ int iris_open(struct file *filp)
+ 	u32 session_type;
+ 	int ret;
+ 
++	/* A udev open can race probe before runtime PM is ready. */
++	if (!core || !pm_runtime_enabled(core->dev))
++		return -EAGAIN;
++
+ 	vdev = video_devdata(filp);
+ 	if (strcmp(vdev->name, "qcom-iris-decoder") == 0)
+ 		session_type = DECODER;
