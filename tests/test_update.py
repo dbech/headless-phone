@@ -4599,6 +4599,7 @@ class TestHeadlessUpdateSystemOverlay(unittest.TestCase):
             "/etc/machine-id",
             "/etc/headless-phone/charge-limit.conf",
             "/etc/headless-phone/brownout-guard.conf",
+            "/etc/headless-phone/display.conf",
             "/etc/headless-phone/update.conf",
             "/etc/systemd/system/frigate-camera.service",
             "/etc/systemd/system/headless-frigate-bridge.service",

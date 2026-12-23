@@ -225,6 +225,7 @@ Sony Xperia 1 IV hardware reports regional fastboot product names (`XQ-CT72`, `X
 | `--wifi-ap-band {2.4ghz,5ghz}` | AP mode only: `2.4ghz` (channel 6, default) or `5ghz` (channel 36; requires `--wifi-country`). |
 | `--wifi-ap-ip <CIDR>` | AP mode only: IPv4 gateway/subnet CIDR for the AP DHCP server (default `10.42.0.1/24`). |
 | `--static-ip <CIDR>`, `--gateway <IP>`, `--dns <IP>` | Static IPv4 config for wired interfaces (`en*` and `eth*`); `--dns` is repeatable. |
+| `--display-on` | Keep the screen on. It is off by default, and only devices that set `SUPPORTS_DISPLAY_ON="1"` (currently the experimental `xun`) accept this. |
 | `--keep-stock-partition <PART>` | Repeatable (`init_boot`, `vendor_boot`, `vendor_kernel_boot`, `dtbo`). Explicitly allow omitting an existing device boot partition. |
 | `--ram-boot` | Non-destructive RAM-only boot (`fastboot boot boot.img`). Cannot combine with `--slot`, `--userdata`, or `--vbmeta` *(unsupported on bootloaders that disable `fastboot boot`, such as Sony SM8450 ABL)*. |
 | `--force-ram-boot` | Allow `--ram-boot` even when `vendor_boot`/`vendor_kernel_boot`/`init_boot` exist in `--boot-dir`. |

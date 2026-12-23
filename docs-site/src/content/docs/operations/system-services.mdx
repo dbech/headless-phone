@@ -16,7 +16,7 @@ import { Aside } from '@astrojs/starlight/components';
 | `charge-limit.service` | `oneshot`, `RemainAfterExit=yes` | Yes | Sets battery charge window (`55%–70%` default, `/etc/headless-phone/charge-limit.conf`). |
 | `brownout-guard.service` | `simple`, `Restart=on-failure` | Yes | Monitors battery/charger sysfs, sheds heavy units before brownout, and initiates graceful `systemctl poweroff` on sustained critical low-battery drain (`/etc/headless-phone/brownout-guard.conf`). |
 | `usb-role.service` | `oneshot`, `StartLimitIntervalSec=0` | Yes + udev | Switches USB-C between Host/DFP (Ethernet/docks) and Device/UFP (CDC ACM `ttyGS0` serial console). |
-| `display-off@.service` | `oneshot` | Udev-triggered | Disables connected OLED CRTCs on `/dev/dri/card*` via DRM KMS. |
+| `display-off@.service` | `oneshot` | Udev-triggered | Disables connected display CRTCs on `/dev/dri/card*` via DRM KMS, and the backlight behind a bootloader framebuffer. Skipped if `display.conf` sets `DISPLAY_ON=1`. |
 | `mark-boot-ok.service` | `exec`, retries exit `75` every 15s | Yes | Marks booted A/B slot `successful=1` once `ssh.service` + global uplink are live. |
 | `bt-init.service` | `simple`, `Restart=on-failure` | Opt-in (`disabled`) | Runs `bt-ctl attach` to download BCM4389 firmware and expose native Linux `hci0`. Enable with `sudo systemctl enable --now bt-init.service`. |
 | `docker.service` / `containerd.service` | Standard Debian/Docker | Yes (`INSTALL_DOCKER=1`) | Docker Engine on cgroups v2, OverlayFS, and `iptables-nft`. |
@@ -91,6 +91,7 @@ If the active slot has no populated `vendor` extents (common when stock Android 
 | `/etc/headless-phone/vendor.conf` | `VENDOR_MODULES` loaded after `/vendor` mounts | 3-way conffile protected |
 | `/etc/headless-phone/charge-limit.conf` | Custom `CHARGE_START` / `CHARGE_STOP` battery thresholds | Never overwritten (denylisted) |
 | `/etc/headless-phone/brownout-guard.conf` | Brownout guard thresholds, hysteresis, and `SHED_UNITS` | Never overwritten (denylisted) |
+| `/etc/headless-phone/display.conf` | `DISPLAY_ON=1` keeps the screen on at boot (written by the flashers or `display-ctl default on`) | Never overwritten (denylisted) |
 | `/etc/headless-phone/update.conf` | Custom default `UPDATE_REPO=owner/repo` for `os-upgrade` | Never overwritten (denylisted) |
 | `/etc/ssh/sshd_config.d/90-headless-phone.conf` | Base SSH policy (`PermitRootLogin no`, `KbdInteractiveAuthentication no`; overridden by `50-cloud-init.conf` when key-only) | 3-way conffile protected |
 | `/etc/sysctl.d/90-headless-phone.conf` | `net.ipv4.ping_group_range = 0 2147483647` (unprivileged ping), `kernel.pid_max = 32768` (Mali OpenCL 5-digit PID limit), and `vm.max_map_count = 1048576` (GrapheneOS Bionic `hardened_malloc` guard-VMA headroom) | 3-way conffile protected |

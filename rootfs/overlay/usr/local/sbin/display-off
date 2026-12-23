@@ -6,6 +6,9 @@ the static splash logo (continuous splash), burning ~0.8-1.1 W and risking OLED
 burn-in on intact screens. Taking DRM ownership with a transient black dumb buffer
 and immediately disabling every CRTC transitions the DSI panel cleanly to Off
 (0 mW on VSYS_PWR_DISPLAY) without requiring any userspace compositor or library.
+
+On a bootloader framebuffer (simpledrm) there is no panel driver behind the CRTC,
+so disabling it only paints the screen black. There the backlight is blanked too.
 """
 
 from __future__ import annotations
@@ -36,60 +39,49 @@ DRM_ENUM_MAX_RETRIES = 4
 # out-of-tree render-only GPU DRM nodes (e.g. PowerVR pvrsrvkm) may also return
 # ENOTTY or EINVAL on DRM_IOCTL_MODE_GETRESOURCES.
 NON_KMS_ERRNOS = frozenset({errno.EOPNOTSUPP, errno.ENOTSUP, errno.ENOTTY, errno.EINVAL})
-DEFAULT_DEVICE_CONF = "/etc/headless-phone/device.conf"
 DEFAULT_DISPLAY_CONF = "/etc/headless-phone/display.conf"
+DEFAULT_SYSFS_ROOT = "/sys"
+FIRMWARE_FB_DRIVER = "simple-framebuffer"  # platform driver name of simpledrm
+BACKLIGHT_POWER_OFF = "4"  # include/linux/backlight.h
 
 
-def _read_conf_value(path: str, key: str) -> str | None:
+def should_keep_display_on() -> bool:
+    """DISPLAY_ON=1 in display.conf (written by the flashers or `display-ctl default on`)."""
+    keep = False
     try:
-        with open(path, "r", encoding="utf-8") as fh:
-            found: str | None = None
-            for raw in fh:
-                line = raw.strip()
-                if not line or line.startswith("#") or "=" not in line:
-                    continue
-                k, v = line.split("=", 1)
-                if k.strip() == key:
-                    found = v.strip().strip('"').strip("'")
-            return found
-    except OSError:
-        return None
-
-
-def _parse_bool(val: str | None) -> bool | None:
-    if val is None:
-        return None
-    low = val.strip().lower()
-    if low in ("1", "true", "yes", "on"):
-        return True
-    if low in ("0", "false", "no", "off"):
+        with open(os.environ.get("HEADLESS_DISPLAY_CONF", DEFAULT_DISPLAY_CONF), encoding="utf-8") as fh:
+            for line in fh:
+                key, _, value = line.partition("=")
+                if key.strip() == "DISPLAY_ON":
+                    keep = value.strip().strip("\"'") == "1"
+    except (OSError, UnicodeDecodeError):
         return False
-    return None
+    return keep
 
 
-def should_keep_display_on(
-    device_conf: str | None = None,
-    display_conf: str | None = None,
-) -> tuple[bool, str]:
-    """Resolve whether boot-time auto display-off should keep the display on.
+def blank_backlights(card_path: str) -> int:
+    """Turn the backlight off if `card_path` is a bootloader framebuffer; returns the failure count.
 
-    Priority:
-      1. User override in /etc/headless-phone/display.conf (DISPLAY_ON=1|0)
-      2. Device profile default in /etc/headless-phone/device.conf (DISPLAY_ON_DEFAULT=1|0)
-      3. Fallback default: False (power off display)
+    `brightness` is left alone so `display-ctl on` comes back at the same level. Cards
+    with a real panel driver are skipped: disabling the CRTC powers those panels down.
     """
-    disp_path = display_conf or os.environ.get("HEADLESS_DISPLAY_CONF", DEFAULT_DISPLAY_CONF)
-    dev_path = device_conf or os.environ.get("HEADLESS_DEVICE_CONF", DEFAULT_DEVICE_CONF)
-
-    user_override = _parse_bool(_read_conf_value(disp_path, "DISPLAY_ON"))
-    if user_override is not None:
-        return user_override, f"DISPLAY_ON={'1' if user_override else '0'} in {disp_path}"
-
-    dev_default = _parse_bool(_read_conf_value(dev_path, "DISPLAY_ON_DEFAULT"))
-    if dev_default is not None:
-        return dev_default, f"DISPLAY_ON_DEFAULT={'1' if dev_default else '0'} in {dev_path}"
-
-    return False, "default headless policy"
+    sysfs = os.environ.get("HEADLESS_SYSFS_ROOT", DEFAULT_SYSFS_ROOT)
+    driver = os.path.realpath(os.path.join(sysfs, "class/drm", os.path.basename(card_path), "device/driver"))
+    if os.path.basename(driver) != FIRMWARE_FB_DRIVER:
+        return 0
+    controls = sorted(glob.glob(os.path.join(sysfs, "class/backlight/*/bl_power")))
+    if not controls:
+        print(f"[display-off] WARNING: {card_path} is a bootloader framebuffer and no backlight was found; the panel may stay lit")
+    failures = 0
+    for path in controls:
+        try:
+            with open(path, "w", encoding="ascii") as fh:
+                fh.write(BACKLIGHT_POWER_OFF)
+            print(f"[display-off] {os.path.basename(os.path.dirname(path))}: backlight off")
+        except OSError as exc:
+            failures += 1
+            print(f"[display-off] ERROR: {path}: {exc}", file=sys.stderr)
+    return failures
 
 
 def get_resources(fd: int) -> tuple[list[int], list[int]]:
@@ -290,15 +282,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--auto",
         action="store_true",
-        help="Honor /etc/headless-phone/display.conf and device.conf DISPLAY_ON_DEFAULT before powering off (used by display-off@.service).",
+        help="Do nothing if /etc/headless-phone/display.conf sets DISPLAY_ON=1 (used by display-off@.service).",
     )
     args = parser.parse_args(argv)
 
-    if args.auto:
-        keep_on, reason = should_keep_display_on()
-        if keep_on:
-            print(f"[display-off] keeping display on ({reason}); skipping auto power-off")
-            return 0
+    if args.auto and should_keep_display_on():
+        print("[display-off] keeping the display on (DISPLAY_ON=1 in display.conf)")
+        return 0
 
     cards = list(args.card) if args.card else sorted(glob.glob("/dev/dri/card[0-9]*"))
     if not cards:
@@ -311,14 +301,14 @@ def main(argv: list[str] | None = None) -> int:
         try:
             off, fail = power_off_card(card)
             total_off += off
-            total_failures += fail
+            total_failures += fail + blank_backlights(card)
         except OSError as exc:
             total_failures += 1
             print(f"[display-off] ERROR: failed on {card}: {exc}", file=sys.stderr)
 
     print(f"[display-off] powered off {total_off} display connector(s) across {len(cards)} card(s)")
     if total_failures:
-        print(f"[display-off] ERROR: {total_failures} DRM operation(s) failed", file=sys.stderr)
+        print(f"[display-off] ERROR: {total_failures} operation(s) failed", file=sys.stderr)
         return 1
     return 0
 

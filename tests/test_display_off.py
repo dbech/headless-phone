@@ -353,38 +353,50 @@ class TestHeadlessDisplayOff(unittest.TestCase):
             with self.assertRaises(OSError):
                 hdo.get_resources(3)
 
-    def test_auto_respects_device_default_and_user_override(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            dev_conf = pathlib.Path(td) / "device.conf"
-            disp_conf = pathlib.Path(td) / "display.conf"
-            dev_conf.write_text("DEVICE_CODENAME=xun\nDISPLAY_ON_DEFAULT=1\n", encoding="utf-8")
+    def test_auto_powers_off_unless_display_conf_keeps_the_display_on(self) -> None:
+        for conf, args, powers_off in (
+            (None, ["--auto"], True),
+            ("DISPLAY_ON=0\n", ["--auto"], True),
+            ("garbage\n", ["--auto"], True),
+            ("# note\nDISPLAY_ON=1\n", ["--auto"], False),
+            ("DISPLAY_ON=1\n", [], True),
+        ):
+            with self.subTest(conf=conf, args=args), tempfile.TemporaryDirectory() as td:
+                path = pathlib.Path(td) / "display.conf"
+                if conf is not None:
+                    path.write_text(conf, encoding="utf-8")
+                env = {"HEADLESS_DISPLAY_CONF": str(path), "HEADLESS_SYSFS_ROOT": td}
+                with mock.patch.dict(os.environ, env), mock.patch.object(hdo, "power_off_card", return_value=(1, 0)) as off:
+                    self.assertEqual(hdo.main([*args, "--card", "/dev/dri/card0"]), 0)
+                self.assertEqual(off.called, powers_off)
 
-            env = {
-                "HEADLESS_DEVICE_CONF": str(dev_conf),
-                "HEADLESS_DISPLAY_CONF": str(disp_conf),
-            }
-            with mock.patch.dict(os.environ, env, clear=False):
-                with mock.patch.object(hdo, "power_off_card", side_effect=AssertionError("should skip")) as mock_poc:
-                    self.assertEqual(hdo.main(["--auto", "--card", "/dev/dri/card0"]), 0)
-                    mock_poc.assert_not_called()
-
-                # Manual invocation without --auto still powers off.
-                with mock.patch.object(hdo, "power_off_card", return_value=(1, 0)) as mock_poc:
+    def test_backlight_is_blanked_only_behind_a_bootloader_framebuffer(self) -> None:
+        for driver, want in (("simple-framebuffer", "4"), ("exynos-drm", "0")):
+            with self.subTest(driver=driver), tempfile.TemporaryDirectory() as td:
+                sysfs = pathlib.Path(td)
+                (sysfs / "drivers" / driver).mkdir(parents=True)
+                (sysfs / "class/drm/card0/device").mkdir(parents=True)
+                (sysfs / "class/drm/card0/device/driver").symlink_to(sysfs / "drivers" / driver)
+                bl = sysfs / "class/backlight/ktz8866"
+                bl.mkdir(parents=True)
+                (bl / "bl_power").write_text("0")
+                (bl / "brightness").write_text("1024")
+                with mock.patch.dict(os.environ, {"HEADLESS_SYSFS_ROOT": td}), mock.patch.object(
+                    hdo, "power_off_card", return_value=(1, 0)
+                ):
                     self.assertEqual(hdo.main(["--card", "/dev/dri/card0"]), 0)
-                    mock_poc.assert_called_once_with("/dev/dri/card0")
+                self.assertEqual((bl / "bl_power").read_text(), want)
+                self.assertEqual((bl / "brightness").read_text(), "1024")
 
-                # User override DISPLAY_ON=0 overrides device DISPLAY_ON_DEFAULT=1.
-                disp_conf.write_text("DISPLAY_ON=0\n", encoding="utf-8")
-                with mock.patch.object(hdo, "power_off_card", return_value=(1, 0)) as mock_poc:
-                    self.assertEqual(hdo.main(["--auto", "--card", "/dev/dri/card0"]), 0)
-                    mock_poc.assert_called_once_with("/dev/dri/card0")
-
-                # User override DISPLAY_ON=1 overrides headless device DISPLAY_ON_DEFAULT=0.
-                dev_conf.write_text("DEVICE_CODENAME=raven\nDISPLAY_ON_DEFAULT=0\n", encoding="utf-8")
-                disp_conf.write_text("DISPLAY_ON=1\n", encoding="utf-8")
-                with mock.patch.object(hdo, "power_off_card", side_effect=AssertionError("should skip")) as mock_poc:
-                    self.assertEqual(hdo.main(["--auto", "--card", "/dev/dri/card0"]), 0)
-                    mock_poc.assert_not_called()
+    def test_backlight_write_failure_is_reported(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            sysfs = pathlib.Path(td)
+            (sysfs / "simple-framebuffer").mkdir()
+            (sysfs / "class/drm/card0/device").mkdir(parents=True)
+            (sysfs / "class/drm/card0/device/driver").symlink_to(sysfs / "simple-framebuffer")
+            (sysfs / "class/backlight/ktz8866/bl_power").mkdir(parents=True)  # not writable as a file
+            with mock.patch.dict(os.environ, {"HEADLESS_SYSFS_ROOT": td}):
+                self.assertEqual(hdo.blank_backlights("/dev/dri/card0"), 1)
 
 
 if __name__ == "__main__":

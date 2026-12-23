@@ -34,6 +34,7 @@ export interface CliExportDeviceOptions {
     supportsFrigate?: boolean;
     supportsKismet?: boolean;
     supportsChargeLimit?: boolean;
+    supportsDisplayOn?: boolean;
   };
 }
 
@@ -129,6 +130,7 @@ export function buildFlashPyNodeYaml(
       supportsFrigate?: boolean;
       supportsKismet?: boolean;
       supportsChargeLimit?: boolean;
+      supportsDisplayOn?: boolean;
     };
   }
 ): string {
@@ -205,6 +207,10 @@ export function buildFlashPyNodeYaml(
         lines.push(`  - ${yamlScalar(d)}`);
       }
     }
+  }
+
+  if (dev?.supportsDisplayOn && cfg.displayOn) {
+    lines.push("display_on: true");
   }
 
   const extraRuncmd: string[] = [];

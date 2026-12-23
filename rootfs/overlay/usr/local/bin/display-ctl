@@ -1,16 +1,17 @@
 #!/usr/bin/env python3
-"""Unified display and backlight control CLI for headless-phone.
+"""Display and backlight control for headless-phone.
 
-Supports standard Linux backlight sysfs (/sys/class/backlight/*), framebuffer
-blanking (/sys/class/graphics/fb*/blank), DRM KMS power-off (/usr/local/sbin/display-off),
-and persistent boot-time display policy (/etc/headless-phone/display.conf +
-device.conf DISPLAY_ON_DEFAULT).
+The screen is off by default on every device: `display-off@.service` powers it down
+as soon as the DRM card appears. `display-ctl on|off|brightness` changes it until the
+next boot, `display-ctl default on|off` changes what happens at boot. The flashers
+write the same setting (tools/flash.py --display-on).
+
+Switching off keeps the backlight's `brightness`, so switching on returns to it.
 """
 
 from __future__ import annotations
 
 import argparse
-import glob
 import json
 import os
 import pathlib
@@ -19,427 +20,294 @@ import sys
 import tempfile
 from typing import Any
 
-DEFAULT_DEVICE_CONF = "/etc/headless-phone/device.conf"
 DEFAULT_DISPLAY_CONF = "/etc/headless-phone/display.conf"
-DEFAULT_STATE_FILE = "/run/headless-phone/display-brightness.json"
 DEFAULT_SYSFS_ROOT = "/sys"
+DEFAULT_DEV_ROOT = "/dev"
 DEFAULT_DISPLAY_OFF_BIN = "/usr/local/sbin/display-off"
+# include/linux/backlight.h; FB_BLANK_* in linux/fb.h uses the same two values
+POWER_ON = "0"
+POWER_OFF = "4"
+DEFAULT_LEVEL = 0.7  # of max_brightness, when `brightness` is 0
 
 
-def _sysfs_root() -> pathlib.Path:
-    return pathlib.Path(os.environ.get("HEADLESS_SYSFS_ROOT", DEFAULT_SYSFS_ROOT))
+class DisplayError(Exception):
+    pass
 
 
-def _device_conf_path() -> pathlib.Path:
-    return pathlib.Path(os.environ.get("HEADLESS_DEVICE_CONF", DEFAULT_DEVICE_CONF))
+def _env_path(name: str, default: str) -> pathlib.Path:
+    return pathlib.Path(os.environ.get(name, default))
 
 
-def _display_conf_path() -> pathlib.Path:
-    return pathlib.Path(os.environ.get("HEADLESS_DISPLAY_CONF", DEFAULT_DISPLAY_CONF))
+def _sysfs(*parts: str) -> pathlib.Path:
+    return _env_path("HEADLESS_SYSFS_ROOT", DEFAULT_SYSFS_ROOT).joinpath("class", *parts)
 
 
-def _state_file_path() -> pathlib.Path:
-    return pathlib.Path(os.environ.get("HEADLESS_DISPLAY_STATE", DEFAULT_STATE_FILE))
+def _entries(path: pathlib.Path) -> list[pathlib.Path]:
+    return sorted(path.iterdir(), key=lambda p: p.name) if path.is_dir() else []
 
 
 def _read_text(path: pathlib.Path) -> str | None:
     try:
         return path.read_text(encoding="utf-8").strip()
-    except OSError:
+    except (OSError, UnicodeDecodeError):
         return None
 
 
 def _read_int(path: pathlib.Path) -> int | None:
-    txt = _read_text(path)
-    if txt is None:
-        return None
     try:
-        return int(txt)
+        return int(_read_text(path) or "")
     except ValueError:
         return None
 
 
-def _read_conf_value(path: pathlib.Path, key: str) -> str | None:
-    try:
-        found: str | None = None
-        for raw in path.read_text(encoding="utf-8").splitlines():
-            line = raw.strip()
-            if not line or line.startswith("#") or "=" not in line:
-                continue
-            k, v = line.split("=", 1)
-            if k.strip() == key:
-                found = v.strip().strip('"').strip("'")
-        return found
-    except OSError:
-        return None
-
-
-def _parse_bool(val: str | None) -> bool | None:
-    if val is None:
-        return None
-    low = val.strip().lower()
-    if low in ("1", "true", "yes", "on"):
-        return True
-    if low in ("0", "false", "no", "off"):
-        return False
-    return None
-
-
-def resolve_boot_policy() -> dict[str, Any]:
-    disp_path = _display_conf_path()
-    dev_path = _device_conf_path()
-
-    user_override = _parse_bool(_read_conf_value(disp_path, "DISPLAY_ON"))
-    dev_default = _parse_bool(_read_conf_value(dev_path, "DISPLAY_ON_DEFAULT"))
-
-    if user_override is not None:
-        effective = user_override
-        source = f"override ({disp_path})"
-    elif dev_default is not None:
-        effective = dev_default
-        source = f"device ({dev_path})"
-    else:
-        effective = False
-        source = "default (headless)"
-
+def boot_policy() -> dict[str, Any]:
+    path = _env_path("HEADLESS_DISPLAY_CONF", DEFAULT_DISPLAY_CONF)
+    value = None
+    for line in (_read_text(path) or "").splitlines():
+        key, _, raw = line.partition("=")
+        if key.strip() == "DISPLAY_ON":
+            value = raw.strip().strip("\"'")
     return {
-        "display_on_boot": effective,
-        "source": source,
-        "override": user_override,
-        "device_default": dev_default if dev_default is not None else False,
+        "display_on_boot": value == "1",
+        "source": str(path) if value in ("0", "1") else "default",
     }
 
 
-def list_backlights(device_filter: str | None = None) -> list[dict[str, Any]]:
-    bl_root = _sysfs_root() / "class" / "backlight"
-    if not bl_root.is_dir():
-        return []
+def list_backlights(device: str | None = None) -> list[dict[str, Any]]:
     items: list[dict[str, Any]] = []
-    for entry in sorted(bl_root.iterdir(), key=lambda p: p.name):
-        if device_filter and entry.name != device_filter:
+    for entry in _entries(_sysfs("backlight")):
+        if device and entry.name != device:
             continue
         cur = _read_int(entry / "brightness")
-        actual = _read_int(entry / "actual_brightness")
         max_b = _read_int(entry / "max_brightness")
         bl_power = _read_int(entry / "bl_power")
-        pct = None
-        if cur is not None and max_b and max_b > 0:
-            pct = round((cur * 100) / max_b)
         items.append(
             {
                 "name": entry.name,
                 "path": str(entry),
                 "brightness": cur,
-                "actual_brightness": actual,
+                "actual_brightness": _read_int(entry / "actual_brightness"),
                 "max_brightness": max_b,
-                "percent": pct,
+                "percent": round(cur * 100 / max_b) if cur is not None and max_b else None,
                 "bl_power": bl_power,
-                "powered_on": (bl_power in (None, 0)) and (cur is None or cur > 0),
+                "powered_on": bl_power in (None, 0) and (cur is None or cur > 0),
             }
         )
+    if device and not items:
+        raise DisplayError(f"no backlight named {device!r} under {_sysfs('backlight')}")
     return items
 
 
 def list_framebuffers() -> list[dict[str, Any]]:
-    fb_root = _sysfs_root() / "class" / "graphics"
-    if not fb_root.is_dir():
-        return []
-    items: list[dict[str, Any]] = []
-    for entry in sorted(fb_root.iterdir(), key=lambda p: p.name):
-        if not entry.name.startswith("fb") or not entry.name[2:].isdigit():
-            continue
-        items.append(
-            {
-                "name": entry.name,
-                "driver": _read_text(entry / "name"),
-                "virtual_size": _read_text(entry / "virtual_size"),
-                "blank": _read_int(entry / "blank"),
-            }
-        )
-    return items
+    return [
+        {
+            "name": entry.name,
+            "path": str(entry),
+            "driver": _read_text(entry / "name"),
+            "virtual_size": _read_text(entry / "virtual_size"),
+        }
+        for entry in _entries(_sysfs("graphics"))
+        if entry.name.startswith("fb") and entry.name[2:].isdigit()
+    ]
 
 
 def list_drm_connectors() -> list[dict[str, Any]]:
-    drm_root = _sysfs_root() / "class" / "drm"
-    if not drm_root.is_dir():
-        return []
-    items: list[dict[str, Any]] = []
-    for entry in sorted(drm_root.iterdir(), key=lambda p: p.name):
-        status_path = entry / "status"
-        if not status_path.exists():
-            continue
-        items.append(
-            {
-                "connector": entry.name,
-                "status": _read_text(status_path),
-                "enabled": _read_text(entry / "enabled"),
-                "dpms": _read_text(entry / "dpms"),
-            }
-        )
-    return items
+    return [
+        {
+            "connector": entry.name,
+            "status": _read_text(entry / "status"),
+            "enabled": _read_text(entry / "enabled"),
+            "dpms": _read_text(entry / "dpms"),
+        }
+        for entry in _entries(_sysfs("drm"))
+        if (entry / "status").exists()
+    ]
 
 
-def _save_brightness_state(values: dict[str, int]) -> None:
-    if not values:
-        return
-    state_path = _state_file_path()
-    try:
-        state_path.parent.mkdir(parents=True, exist_ok=True)
-        existing = _load_brightness_state()
-        existing.update(values)
-        fd, tmp = tempfile.mkstemp(dir=str(state_path.parent), prefix=".display-bl-")
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                json.dump(existing, fh, indent=2, sort_keys=True)
-                fh.write("\n")
-            os.replace(tmp, state_path)
-        except Exception:
-            try:
-                os.unlink(tmp)
-            except OSError:
-                pass
-            raise
-    except OSError:
-        pass
+def collect_status() -> dict[str, Any]:
+    backlights = list_backlights()
+    framebuffers = list_framebuffers()
+    connectors = list_drm_connectors()
+    return {
+        "available": bool(backlights or framebuffers or connectors),
+        "policy": boot_policy(),
+        "backlights": backlights,
+        "framebuffers": framebuffers,
+        "drm_connectors": connectors,
+    }
 
 
-def _load_brightness_state() -> dict[str, int]:
-    state_path = _state_file_path()
-    try:
-        data = json.loads(state_path.read_text(encoding="utf-8"))
-        if isinstance(data, dict):
-            return {str(k): int(v) for k, v in data.items() if isinstance(v, int) and v > 0}
-    except (OSError, ValueError, TypeError):
-        pass
-    return {}
-
-
-def _write_sysfs(path: pathlib.Path, value: str) -> None:
-    path.write_text(f"{value}\n", encoding="utf-8")
-
-
-def _write_atomic_conf(path: pathlib.Path, content: str) -> None:
+def _write_atomic(path: pathlib.Path, content: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".display-conf-")
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}-")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(content)
         os.chmod(tmp, 0o644)
         os.replace(tmp, path)
-    except Exception:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
+    except BaseException:
+        pathlib.Path(tmp).unlink(missing_ok=True)
         raise
 
 
-def cmd_status(as_json: bool) -> int:
-    data = {
-        "policy": resolve_boot_policy(),
-        "backlights": list_backlights(),
-        "framebuffers": list_framebuffers(),
-        "drm_connectors": list_drm_connectors(),
-    }
-    if as_json:
-        print(json.dumps(data, indent=2))
-        return 0
-
-    pol = data["policy"]
-    state_str = "on" if pol["display_on_boot"] else "off"
-    print(f"Boot default : {state_str} ({pol['source']})")
-
-    if data["backlights"]:
-        print("Backlights   :")
-        for bl in data["backlights"]:
-            pct = f"{bl['percent']}%" if bl["percent"] is not None else "n/a"
-            pwr = "on" if bl["powered_on"] else "off"
-            print(
-                f"  - {bl['name']}: {pwr} ({bl['brightness']}/{bl['max_brightness']}, {pct}, bl_power={bl['bl_power']})"
-            )
-    else:
-        print("Backlights   : none")
-
-    if data["framebuffers"]:
-        print("Framebuffers :")
-        for fb in data["framebuffers"]:
-            print(
-                f"  - {fb['name']}: {fb['driver'] or 'unknown'} size={fb['virtual_size'] or 'n/a'} blank={fb['blank']}"
-            )
-    else:
-        print("Framebuffers : none")
-
-    if data["drm_connectors"]:
-        print("DRM outputs  :")
-        for c in data["drm_connectors"]:
-            print(
-                f"  - {c['connector']}: status={c['status']} enabled={c['enabled']} dpms={c['dpms']}"
-            )
-    else:
-        print("DRM outputs  : none")
-    return 0
+def _write_sysfs(path: pathlib.Path, value: str) -> None:
+    if path.exists():
+        path.write_text(value, encoding="ascii")
 
 
-def cmd_brightness(percent: int, device_filter: str | None = None) -> int:
-    if percent < 0 or percent > 100:
-        print("ERROR: brightness percentage must be between 0 and 100", file=sys.stderr)
-        return 2
-
-    backlights = list_backlights(device_filter)
-    if not backlights:
-        print("ERROR: no matching backlight devices under /sys/class/backlight", file=sys.stderr)
-        return 1
-
-    saved: dict[str, int] = {}
-    for bl in backlights:
-        bl_dir = pathlib.Path(bl["path"])
-        max_b = bl["max_brightness"]
-        if not max_b or max_b <= 0:
-            continue
-        raw = 0 if percent == 0 else max(1, round((max_b * percent) / 100))
-        bl_power_path = bl_dir / "bl_power"
-        if percent == 0:
-            _write_sysfs(bl_dir / "brightness", "0")
-            if bl_power_path.exists():
-                _write_sysfs(bl_power_path, "1")
-        else:
-            if bl_power_path.exists():
-                _write_sysfs(bl_power_path, "0")
-            _write_sysfs(bl_dir / "brightness", str(raw))
-            saved[bl["name"]] = raw
-        print(f"[display-ctl] {bl['name']}: {percent}% ({raw}/{max_b})")
-
-    _save_brightness_state(saved)
-    return 0
-
-
-def cmd_on(brightness_pct: int | None = None, device_filter: str | None = None) -> int:
-    # Unblank framebuffers first so console output resumes immediately.
-    fb_root = _sysfs_root() / "class" / "graphics"
-    if fb_root.is_dir():
-        for entry in sorted(fb_root.iterdir(), key=lambda p: p.name):
-            blank_path = entry / "blank"
-            if entry.name.startswith("fb") and entry.name[2:].isdigit() and blank_path.exists():
-                try:
-                    _write_sysfs(blank_path, "0")
-                except OSError:
-                    pass
-
-    backlights = list_backlights(device_filter)
-    if not backlights:
-        print("[display-ctl] display unblanked (no backlight sysfs devices found)")
-        return 0
-
-    if brightness_pct is not None:
-        return cmd_brightness(brightness_pct, device_filter)
-
-    saved = _load_brightness_state()
-    for bl in backlights:
-        bl_dir = pathlib.Path(bl["path"])
-        max_b = bl["max_brightness"] or 255
-        cur = bl["brightness"] or 0
-        target = saved.get(bl["name"]) or (cur if cur > 0 else max(1, round(max_b * 0.7)))
-        target = min(max_b, max(1, target))
-        bl_power_path = bl_dir / "bl_power"
-        if bl_power_path.exists():
-            _write_sysfs(bl_power_path, "0")
-        _write_sysfs(bl_dir / "brightness", str(target))
-        pct = round((target * 100) / max_b)
-        print(f"[display-ctl] {bl['name']}: on ({pct}%, {target}/{max_b})")
-    return 0
-
-
-def cmd_off(device_filter: str | None = None) -> int:
-    backlights = list_backlights(device_filter)
-    to_save: dict[str, int] = {}
-    for bl in backlights:
-        bl_dir = pathlib.Path(bl["path"])
-        cur = bl["brightness"]
-        if cur is not None and cur > 0:
-            to_save[bl["name"]] = cur
-        _write_sysfs(bl_dir / "brightness", "0")
-        bl_power_path = bl_dir / "bl_power"
-        if bl_power_path.exists():
-            _write_sysfs(bl_power_path, "1")
-        print(f"[display-ctl] {bl['name']}: off")
-    _save_brightness_state(to_save)
-
-    fb_root = _sysfs_root() / "class" / "graphics"
-    if fb_root.is_dir():
-        for entry in sorted(fb_root.iterdir(), key=lambda p: p.name):
-            blank_path = entry / "blank"
-            if entry.name.startswith("fb") and entry.name[2:].isdigit() and blank_path.exists():
-                try:
-                    _write_sysfs(blank_path, "4")
-                except OSError:
-                    pass
-
-    display_off_bin = os.environ.get("HEADLESS_DISPLAY_OFF_BIN", DEFAULT_DISPLAY_OFF_BIN)
-    if os.path.exists(display_off_bin) and glob.glob("/dev/dri/card[0-9]*"):
-        res = subprocess.run([sys.executable, display_off_bin], check=False)
-        if res.returncode != 0:
-            return res.returncode
-    return 0
-
-
-def cmd_default(mode: str) -> int:
-    disp_path = _display_conf_path()
-    if mode == "reset":
+def _blank_framebuffers(value: str) -> None:
+    for fb in list_framebuffers():
         try:
-            disp_path.unlink()
-            print(f"[display-ctl] removed override {disp_path}; using device default")
-        except FileNotFoundError:
-            print(f"[display-ctl] no override at {disp_path}; already using device default")
-        return 0
+            _write_sysfs(pathlib.Path(fb["path"]) / "blank", value)
+        except OSError as exc:
+            if isinstance(exc, PermissionError) and os.geteuid() != 0:
+                raise
+            # not every fbdev driver implements blanking
 
-    val = "1" if mode == "on" else "0"
-    _write_atomic_conf(
-        disp_path,
-        f"# Managed by display-ctl default {mode}\nDISPLAY_ON={val}\n",
-    )
-    print(f"[display-ctl] boot default set to {mode} (DISPLAY_ON={val} in {disp_path})")
-    return 0
+
+def _set_level(bl: dict[str, Any], level: int) -> None:
+    """Level 0 switches the backlight off and leaves `brightness` as it is."""
+    path = pathlib.Path(bl["path"])
+    if not (path / "bl_power").exists():
+        _write_sysfs(path / "brightness", str(level))
+    elif level == 0:
+        _write_sysfs(path / "bl_power", POWER_OFF)
+    else:
+        _write_sysfs(path / "bl_power", POWER_ON)
+        _write_sysfs(path / "brightness", str(level))
+
+
+def _require_display() -> None:
+    if not collect_status()["available"]:
+        raise DisplayError("no display on this device (no backlight, framebuffer or DRM output)")
+
+
+def cmd_brightness(percent: int, device: str | None) -> None:
+    backlights = [bl for bl in list_backlights(device) if bl["max_brightness"]]
+    if not backlights:
+        raise DisplayError("this device has no controllable backlight")
+    for bl in backlights:
+        _set_level(bl, max(1, round(bl["max_brightness"] * percent / 100)) if percent else 0)
+
+
+def cmd_on(percent: int | None, device: str | None) -> None:
+    _require_display()
+    _blank_framebuffers(POWER_ON)
+    # A panel that display-off shut down through its own driver needs a KMS client to
+    # come back, and there is none here: say so rather than claim the screen is on.
+    outputs = [c for c in list_drm_connectors() if c["status"] == "connected"]
+    if outputs and all(c["enabled"] == "disabled" for c in outputs):
+        names = ", ".join(c["connector"] for c in outputs)
+        raise DisplayError(
+            f"{names} is powered down and cannot be re-enabled at runtime; "
+            "run `display-ctl default on` and reboot to keep it on"
+        )
+    if percent is not None:
+        cmd_brightness(percent, device)
+        return
+    for bl in list_backlights(device):
+        if bl["max_brightness"]:
+            _set_level(bl, bl["brightness"] or round(bl["max_brightness"] * DEFAULT_LEVEL))
+
+
+def cmd_off(device: str | None) -> None:
+    _require_display()
+    if device:
+        for bl in list_backlights(device):
+            _set_level(bl, 0)
+        return
+    if any(_env_path("HEADLESS_DEV_ROOT", DEFAULT_DEV_ROOT).glob("dri/card[0-9]*")):
+        # Also blanks the backlight where the panel has no driver of its own. Its
+        # progress goes to stderr so that stdout stays ours (--json).
+        display_off = _env_path("HEADLESS_DISPLAY_OFF_BIN", DEFAULT_DISPLAY_OFF_BIN)
+        if subprocess.run([sys.executable, str(display_off)], stdout=2, check=False).returncode != 0:
+            raise DisplayError("display-off could not power down every output")
+    else:
+        for bl in list_backlights():
+            _set_level(bl, 0)
+    _blank_framebuffers(POWER_OFF)
+
+
+def cmd_default(mode: str) -> None:
+    path = _env_path("HEADLESS_DISPLAY_CONF", DEFAULT_DISPLAY_CONF)
+    if mode == "reset":
+        path.unlink(missing_ok=True)
+    else:
+        _write_atomic(path, f"# Managed by display-ctl default {mode}\nDISPLAY_ON={int(mode == 'on')}\n")
+
+
+def print_status(state: dict[str, Any]) -> None:
+    policy = state["policy"]
+    print(f"At boot      : {'on' if policy['display_on_boot'] else 'off'} ({policy['source']})")
+    if not state["available"]:
+        print("Display      : none on this device")
+        return
+    for bl in state["backlights"]:
+        level = f"{bl['percent']}%" if bl["percent"] is not None else "level unknown"
+        print(f"Backlight    : {bl['name']} {'on' if bl['powered_on'] else 'off'}, {level} ({bl['brightness']}/{bl['max_brightness']})")
+    for fb in state["framebuffers"]:
+        print(f"Framebuffer  : {fb['name']} {fb['driver'] or 'unknown'}, {fb['virtual_size'] or 'size unknown'}")
+    for c in state["drm_connectors"]:
+        print(f"DRM output   : {c['connector']} {c['status']}, {c['enabled']}, dpms {c['dpms']}")
+
+
+def _percent(minimum: int):
+    def parse(raw: str) -> int:
+        value = int(raw)
+        if not minimum <= value <= 100:
+            raise argparse.ArgumentTypeError(f"must be between {minimum} and 100")
+        return value
+
+    parse.__name__ = "percentage"
+    return parse
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="display-ctl", description="Show and control the display, its backlight and its boot default.")
+    parser.add_argument("--json", action="store_true", help="Emit JSON output")
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Emit JSON output")
+    target = argparse.ArgumentParser(add_help=False)
+    target.add_argument("--device", default=None, help="Only this backlight (a name under /sys/class/backlight)")
+
+    sub = parser.add_subparsers(dest="command", required=True)
+    sub.add_parser("status", aliases=["info"], parents=[common], help="Show display, backlight and boot default")
+    p_on = sub.add_parser("on", parents=[common, target], help="Turn the display on until the next boot")
+    p_on.add_argument("--brightness", type=_percent(1), default=None, help="Backlight percentage (1-100)")
+    sub.add_parser("off", parents=[common, target], help="Turn the display off until the next boot")
+    p_bl = sub.add_parser("brightness", parents=[common, target], help="Set the backlight (0-100)")
+    p_bl.add_argument("percent", type=_percent(0), help="Backlight percentage (0-100)")
+    p_def = sub.add_parser("default", parents=[common], help="Choose whether the display stays on at boot")
+    p_def.add_argument("mode", choices=("on", "off", "reset"), help="reset removes the setting (off)")
+    return parser
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(
-        prog="display-ctl",
-        description="Inspect and control display/backlight power and boot-time default.",
-    )
-    sub = parser.add_subparsers(dest="command", required=True)
-
-    p_status = sub.add_parser("status", help="Show display/backlight state and boot default")
-    p_status.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
-
-    p_on = sub.add_parser("on", help="Turn display and backlight on")
-    p_on.add_argument("--brightness", type=int, default=None, help="Optional brightness percentage (1-100)")
-    p_on.add_argument("--device", default=None, help="Specific backlight device name")
-
-    p_off = sub.add_parser("off", help="Turn display and backlight off")
-    p_off.add_argument("--device", default=None, help="Specific backlight device name")
-
-    p_bl = sub.add_parser("brightness", help="Set backlight brightness percentage (0-100)")
-    p_bl.add_argument("percent", type=int, help="Brightness percentage (0-100)")
-    p_bl.add_argument("--device", default=None, help="Specific backlight device name")
-
-    p_def = sub.add_parser("default", help="Configure whether display stays on at boot")
-    p_def.add_argument("mode", choices=("on", "off", "reset"), help="Boot-time display policy")
-
-    args = parser.parse_args(argv)
-    if args.command == "status":
-        return cmd_status(args.json)
-    if args.command == "on":
-        if args.brightness is not None and (args.brightness < 1 or args.brightness > 100):
-            print("ERROR: --brightness for 'on' must be between 1 and 100", file=sys.stderr)
-            return 2
-        return cmd_on(args.brightness, args.device)
-    if args.command == "off":
-        return cmd_off(args.device)
-    if args.command == "brightness":
-        return cmd_brightness(args.percent, args.device)
-    if args.command == "default":
-        return cmd_default(args.mode)
-    return 2
+    args = build_parser().parse_args(argv)
+    try:
+        if args.command == "on":
+            cmd_on(args.brightness, args.device)
+        elif args.command == "off":
+            cmd_off(args.device)
+        elif args.command == "brightness":
+            cmd_brightness(args.percent, args.device)
+        elif args.command == "default":
+            cmd_default(args.mode)
+        state = collect_status()
+    except (DisplayError, OSError) as exc:
+        message = str(exc)
+        if isinstance(exc, PermissionError) and os.geteuid() != 0:
+            message = f"display-ctl {args.command} needs root (sudo)"
+        if args.json:
+            print(json.dumps({"ok": False, "error": message}, indent=2))
+        else:
+            print(f"ERROR: {message}", file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps({"ok": True, **state}, indent=2))
+    else:
+        print_status(state)
+    return 0
 
 
 if __name__ == "__main__":

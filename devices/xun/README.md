@@ -38,7 +38,19 @@ Stock Xiaomi SM6225 (Khaje) Header v4 ABL boots:
 
 - **Android Boot Header v4 with split `init_boot`**: uncompressed arm64 `Image` in `boot_<slot>` (128 MiB), LZ4 generic ramdisk in `init_boot_<slot>` (8 MiB), 4096-byte page `vendor_boot_<slot>` (96 MiB, single `platform` ramdisk fragment, base DTB + bootconfig), and no-op `dtbo_<slot>` (24 MiB, [`dtbo-noop.dts`](dtbo-noop.dts) matching `board-id <0x20022 0>` and `pmic-id <0x2d 0 0 0>`).
 - **Disabled AVB (`vbmeta_<slot>`, `flags=3`)**: generated via `tools/avb_footer.py make-vbmeta-disabled` (or automatically by the WebUSB installer).
-- **Display & backlight ON by default**: `simple-framebuffer` (`1200×1920` @ `0x5c000000`, `DRM_SIMPLEDRM` + `FRAMEBUFFER_CONSOLE`) + `KTZ8866` backlight (`i2c1@0x11`, `TLMM GPIO 102`) keep the 11" IPS screen active at boot (`DISPLAY_ON_DEFAULT="1"`). Toggle power, brightness, or boot-time default anytime via `display-ctl on|off|brightness|default`. `options msm separate_gpu_kms=1` keeps Adreno 610 exposed as a render GPU node.
+- **`options msm separate_gpu_kms=1`** keeps Adreno 610 exposed as a render GPU node.
+
+## Screen
+
+The screen is off by default, as on every other device. The kernel keeps the bootloader's framebuffer (`simple-framebuffer`, 1200×1920 at `0x5c000000`) with a text console on it, so boot messages stay visible until Debian starts. Then `display-off@.service` turns off the picture and the KTZ8866 backlight (`i2c1@0x11`, enable GPIO 102).
+
+To keep the screen on, choose it when flashing: `tools/flash.py --display-on`, `display_on: true` in `node.yaml`, or **Keep the screen on** in the web installer. On a running tablet:
+
+```bash
+sudo display-ctl on --brightness 40   # until the next boot
+sudo display-ctl off
+sudo display-ctl default on           # on at every boot; "off" or "reset" goes back
+```
 
 ## Zero-Blob Runtime Firmware Staging
 

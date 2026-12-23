@@ -26,6 +26,15 @@ class TestMkConfig(unittest.TestCase):
         self.assertIn('local-hostname: "raven-lab"', files["meta-data"])
         self.assertNotIn("network-config", files)
 
+    def test_display_stays_off_unless_requested(self) -> None:
+        self.assertNotIn("display", mkconfig.build_seed({})["user-data"])
+        data = yaml.safe_load(mkconfig.build_seed({"display_on": True, "runcmd": ["true"]})["user-data"])
+        self.assertEqual(
+            [(f["path"], f["content"].strip()) for f in data["write_files"]],
+            [("/etc/headless-phone/display.conf", "DISPLAY_ON=1")],
+        )
+        self.assertEqual(data["runcmd"][1:], ["/usr/local/bin/display-ctl on", "true"])
+
     def test_disable_password_auth_requires_valid_key(self) -> None:
         with self.assertRaises(SystemExit):
             mkconfig.build_seed({"disable_password_auth": True})

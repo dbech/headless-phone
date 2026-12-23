@@ -204,6 +204,22 @@ sudo display-off
 sudo display-off --card /dev/dri/card0
 ```
 
+### Keeping the screen on (`display-ctl`)
+
+The screen is off by default on every device. `display-ctl` shows its state and changes it:
+
+```bash
+display-ctl status                    # add --json for scripts
+sudo display-ctl on --brightness 40   # until the next boot
+sudo display-ctl brightness 80
+sudo display-ctl off
+sudo display-ctl default on           # stay on at every boot; "off" or "reset" goes back
+```
+
+`default` writes `DISPLAY_ON=1` or `0` to `/etc/headless-phone/display.conf`, which OTA updates leave alone. On devices that set `SUPPORTS_DISPLAY_ON="1"` in `device.env` (currently the experimental Redmi Pad SE `xun`), you can also choose this when flashing: `tools/flash.py --display-on`, or **Keep the screen on** in the web installer.
+
+A Pixel OLED that `display-off` has powered down cannot be switched back on at runtime, because nothing on the device takes over the display again. `display-ctl on` says so; use `default on` and reboot.
+
 *(Note: `systemd-backlight@.service` is masked in the rootfs so systemd never restores stale backlight brightness.)*
 
 ---

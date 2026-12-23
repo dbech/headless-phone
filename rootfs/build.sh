@@ -198,12 +198,6 @@ if [[ -n "${DISABLE_SERVICES}" ]]; then
     )
   done
 fi
-BACKLIGHT_MASK_HOOK=()
-if [[ "${DISPLAY_ON_DEFAULT:-0}" != "1" ]]; then
-  BACKLIGHT_MASK_HOOK+=(
-    --customize-hook="chroot \"\$1\" systemctl mask systemd-backlight@.service"
-  )
-fi
 
 # Stage device metadata and modprobe files directly on the host so arbitrary characters
 # (e.g. apostrophes in DEVICE_NAME) are never interpolated into mmdebstrap hook shell strings.
@@ -227,7 +221,6 @@ fi
   printf 'HAS_DTBO=%s\n' "${HAS_DTBO:-1}"
   printf 'REQUIRED_DTB_SYMBOLS=%s\n' "${REQUIRED_DTB_SYMBOLS:-}"
   printf 'CHARGE_LIMIT_ENABLED=%s\n' "${CHARGE_LIMIT_ENABLED:-1}"
-  printf 'DISPLAY_ON_DEFAULT=%s\n' "${DISPLAY_ON_DEFAULT:-0}"
 } > "${CONF_STAGE}/device.conf"
 {
   printf 'BOOTCTRL_BACKEND=%s\n' "${BOOTCTRL_BACKEND:-none}"
@@ -463,7 +456,7 @@ mmdebstrap \
   --customize-hook="rm -f \"\$1/etc/machine-id\" \"\$1/var/lib/dbus/machine-id\" && : > \"\$1/etc/machine-id\"" \
   --customize-hook="install -d -m 0700 -o 0 -g 0 \"\$1/var/lib/cloud/seed/nocloud\"" \
   --customize-hook="chroot \"\$1\" systemctl enable ${ENABLE_SERVICES}" \
-  "${BACKLIGHT_MASK_HOOK[@]}" \
+  --customize-hook="chroot \"\$1\" systemctl mask systemd-backlight@.service" \
   "${DISABLE_SERVICE_HOOKS[@]}" \
   --customize-hook="ln -sf /run/systemd/resolve/stub-resolv.conf \"\$1/etc/resolv.conf\"" \
   --customize-hook="printf 'deb [signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] %s %s main non-free-firmware\ndeb [signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] %s %s-updates main non-free-firmware\ndeb [signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] https://security.debian.org/debian-security %s-security main non-free-firmware\n' '${DEBIAN_MIRROR}' '${DEBIAN_SUITE}' '${DEBIAN_MIRROR}' '${DEBIAN_SUITE}' '${DEBIAN_SUITE}' > \"\$1/etc/apt/sources.list\" && chmod 0644 \"\$1/etc/apt/sources.list\"" \

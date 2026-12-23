@@ -81,6 +81,9 @@ export interface HeadlessConfig {
   chargeStart: number;
   chargeStop: number;
 
+  /** Keep the screen on after boot (only on devices with supportsDisplayOn). */
+  displayOn: boolean;
+
   frigate: FrigatePresetConfig;
   kismet: KismetPresetConfig;
 }
@@ -121,6 +124,7 @@ export function createDefaultConfig(): HeadlessConfig {
     chargePreset: "server-safe",
     chargeStart: DEFAULT_CHARGE_START,
     chargeStop: DEFAULT_CHARGE_STOP,
+    displayOn: false,
     frigate: {
       enabled: false,
       cameraMode: "internal",

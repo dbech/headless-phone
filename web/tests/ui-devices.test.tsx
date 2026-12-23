@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { FirstBootSettings } from "../src/components/FirstBootSettings";
+import { FirstBootSettings, withDerivedCustomize } from "../src/components/FirstBootSettings";
 import { ImageSource } from "../src/components/ImageSource";
 import { InstallStep, formatBootSetLogEntry } from "../src/components/InstallStep";
 import { createDefaultConfig, validateHeadlessConfig } from "../src/config/schema";
@@ -47,6 +47,7 @@ const rangoFixture: DeviceProfile = getDeviceProfile("rango") ?? {
   defaultSlot: "b",
   preferDefaultSlot: false,
   supportsChargeLimit: true,
+  supportsDisplayOn: false,
   supportsFrigate: false,
   supportsKismet: true,
   usbVendorId: "18d1",
@@ -247,6 +248,24 @@ describe("UI multi-partition & non-GS101 device rendering", () => {
     const smSwitch = screen.getByRole("switch", { name: /Set up Frigate NVR/i }) as HTMLInputElement;
     expect(smSwitch.disabled).toBe(true);
     expect(screen.getByText(/requires a supported Pixel Tensor/i)).toBeTruthy();
+
+    // The screen option only shows up on devices that support it, and turns first-boot seeding on
+    expect(screen.queryByRole("checkbox", { name: /Keep the screen on/i })).toBeNull();
+    const onChange = vi.fn();
+    rerender(
+      <FirstBootSettings
+        device={{ ...sm8450Device, supportsDisplayOn: true }}
+        config={cfg}
+        onChange={onChange}
+        validation={validation}
+        frigateBlockedTag={null}
+      />
+    );
+    const screenOn = screen.getByRole("checkbox", { name: /Keep the screen on/i }) as HTMLInputElement;
+    expect(screenOn.checked).toBe(false);
+    fireEvent.click(screenOn);
+    expect(onChange).toHaveBeenCalledWith({ ...cfg, displayOn: true });
+    expect(withDerivedCustomize({ ...cfg, displayOn: true }, cfg).customize).toBe(true);
 
     // Rango (Tensor G5 with foldable cameras) enables Frigate switch and shows internal camera lens selector
     const enabledRangoCfg = {

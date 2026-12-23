@@ -42,7 +42,7 @@ index 0000000..cd4fc2e
 + *     before enabling charger/OTG writes or USB-C host role switching
 + *   - Wireless: WCN3990 Wi-Fi (SNOC ath10k_snoc via MPSS) + WCN3950 Bluetooth (UART3 qcom,wcn3950-bt)
 + *   - Display: 11" 1200x1920 IPS LCD via simple-framebuffer (0x5c000000) +
-+ *     KTZ8866 I2C backlight (i2c1@0x11, enable GPIO 102) on by default
++ *     KTZ8866 I2C backlight (i2c1@0x11, enable GPIO 102)
 + *   - Compute/media: Adreno 610 headless render GPU (separate_gpu_kms=1), Venus 6.0 codec,
 + *     ADSP/CDSP/MPSS remoteprocs (zero-blob firmware staged at runtime by mount-vendor)
 + */

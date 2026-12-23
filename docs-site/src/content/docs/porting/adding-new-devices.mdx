@@ -229,6 +229,10 @@ Every profile is a bash-sourceable `KEY="VALUE"` file validated in CI (`source k
   </TabItem>
 </Tabs>
 
+### Optional Flash-Time Features
+
+The screen is off by default on every device. If yours is also useful with its screen on, set `SUPPORTS_DISPLAY_ON="1"`: `tools/flash.py` then accepts `--display-on` and the web installer shows **Keep the screen on**. Verify the option and [`display-ctl`](/operations/power-and-brownout/#keeping-the-screen-on-display-ctl) on the device before you set it.
+
 ### Supported Boot Image Layouts (`initramfs/build.sh`)
 
 | Layout | Devices | Partitions Built |
@@ -254,6 +258,8 @@ Point a profile at any pinned upstream Linux release or fork using `DEVICE_KERNE
 - Applies ordered per-device patches from `devices/<codename>/patches/*.patch` in `BUILD_MODE=custom` (on `pdx223`, upstreamable hardware/driver patches `0001`–`0010` stay cleanly separated from downstream Sony ABL/Gunyah compatibility `0011`).
 - Merges `kernel/headless.fragment` + optional `devices/<codename>/kernel.fragment` onto `MAINLINE_DEFCONFIG` with `kernel/merge_fragment.py`, runs `olddefconfig`, and builds with standard arm64 `kbuild`.
 - Automatically resets cached clones before checking out commit bumps or switching to `BUILD_MODE=baseline`.
+
+- `BOOT_SHIM="devices/<codename>/shim"` is for bootloaders that start the kernel with their own DTB and ramdisk instead of yours. `initramfs/build.sh` then runs `<dir>/build.sh DTB IMAGE INITRD CMDLINE OUT` and puts the result into `boot.img` as the kernel. The experimental `xun` is the only user so far.
 
 ### 2. DTBO Overlays & Symbol Validation (`DTBO_DTS_FILES` & `REQUIRED_DTB_SYMBOLS`)
 

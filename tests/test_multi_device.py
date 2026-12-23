@@ -972,6 +972,25 @@ class FlashMultiLayoutTests(unittest.TestCase):
         self.assertEqual(rc, 0)
         return recorded
 
+    def test_flash_display_on_needs_device_support(self) -> None:
+        self.assertTrue(flash_mod._load_trusted_profile("xun")["supports_display_on"])
+        rango = flash_mod._load_trusted_profile("rango")
+        self.assertFalse(rango["supports_display_on"])
+        with tempfile.TemporaryDirectory() as td:
+            bundle = pathlib.Path(td) / "boot"
+            self._write_v4_5part_bundle(bundle)
+            rootfs = pathlib.Path(td) / "rootfs.ext4"
+            rootfs.write_bytes(b"x")
+            args = ["--boot-dir", str(bundle), "--slot", "b", "--userdata", str(rootfs), "--display-on"]
+            with mock.patch.object(flash_mod, "validate_userdata_image", return_value={"device_marker": "rango"}):
+                with self.assertRaisesRegex(SystemExit, "keeping the screen on is not supported on rango"):
+                    self._run_flash_dry(args)
+                with mock.patch.object(
+                    flash_mod, "_load_trusted_profile", return_value={**rango, "supports_display_on": True}
+                ), mock.patch.object(flash_mod, "build_seed", wraps=flash_mod.build_seed) as seed:
+                    self._run_flash_dry(args)
+                self.assertEqual(seed.call_args.args[0], {"display_on": True})
+
     def test_flash_manifest_validation_v2_ram_boot_and_fail_closed(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             # 1. Valid 5-part bundle

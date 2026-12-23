@@ -42,6 +42,8 @@ export interface DeviceProfile {
   preferDefaultSlot: boolean;
   preferInactiveSlot?: boolean;
   supportsChargeLimit: boolean;
+  /** The screen can be left on; off by default like everywhere else. */
+  supportsDisplayOn: boolean;
   supportsFrigate: boolean;
   supportsKismet: boolean;
   usbVendorId: string;

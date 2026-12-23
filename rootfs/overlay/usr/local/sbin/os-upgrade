@@ -128,6 +128,7 @@ SYSTEM_DENYLIST_EXACT: frozenset[str] = frozenset(
         "/etc/sudoers",
         "/etc/headless-phone/charge-limit.conf",
         "/etc/headless-phone/brownout-guard.conf",
+        "/etc/headless-phone/display.conf",
         "/etc/headless-phone/update.conf",
         "/etc/headless-phone/factory-user",
         "/etc/headless-phone/wifi-ap-wpa.conf",

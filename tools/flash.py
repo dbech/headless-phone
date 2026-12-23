@@ -1793,6 +1793,7 @@ def _parse_profile_env(env_path: Path) -> dict[str, Any]:
         "required_partitions": required_partitions,
         "allowed_partitions": allowed_partitions,
         "required_dtb_symbols": required_dtb_symbols,
+        "supports_display_on": vals.get("SUPPORTS_DISPLAY_ON", "0") == "1",
     }
 
 
@@ -1907,6 +1908,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--static-ip", default=None, help="Optional wired CIDR (e.g. 192.168.88.50/24)")
     parser.add_argument("--gateway", default=None, help="Optional default gateway for --static-ip")
     parser.add_argument("--dns", action="append", default=[], help="Optional DNS server IP (repeatable)")
+    parser.add_argument("--display-on", action="store_true", help="Keep the screen on (default: off; only for devices that support it)")
     parser.add_argument("--reboot", action="store_true", help="Reboot device after flashing")
     parser.add_argument("--dry-run", action="store_true", help="Print fastboot commands without executing them")
     args = parser.parse_args(argv)
@@ -2068,6 +2070,7 @@ def main(argv: list[str] | None = None) -> int:
             args.static_ip,
             args.gateway,
             args.dns,
+            args.display_on,
         ]
     )
     if has_seed_opts and args.userdata is None:
@@ -2154,6 +2157,13 @@ def main(argv: list[str] | None = None) -> int:
                 cfg["gateway"] = args.gateway
             if args.dns:
                 cfg["dns"] = list(cfg.get("dns") or []) + list(args.dns)
+            if args.display_on:
+                cfg["display_on"] = True
+            if cfg.get("display_on") and not (active_profile and active_profile["supports_display_on"]):
+                raise SystemExit(
+                    f"ERROR: keeping the screen on is not supported on {expected_device or bundle_device or 'this device'} "
+                    "(its device.env does not set SUPPORTS_DISPLAY_ON=1)"
+                )
             keys = list(cfg.get("ssh_authorized_keys") or [])
             for item in args.ssh_key:
                 p = Path(item)

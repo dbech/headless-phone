@@ -69,6 +69,7 @@ const LITERAL_FLAG_KEYS = new Set([
   "HAS_DTBO",
   "IS_AB_DEVICE",
   "BOOTCTRL_ALLOW_SLOT_SWITCH",
+  "SUPPORTS_DISPLAY_ON",
   "DEVICE_VERIFICATION_STATUS",
   "FASTBOOT_PRODUCTS",
   "REQUIRED_DTB_SYMBOLS",
@@ -640,9 +641,9 @@ export const DEVICE_METADATA = {
     ],
   },
   xun: {
-    statusLabel: "Experimental (profile ready)",
+    statusLabel: "Experimental",
     statusSummary:
-      "Mainline Linux (sm6225-mainline 7.2.9) profile for Xiaomi Redmi Pad SE 11\" (Snapdragon 680 / SM6225); awaiting live hardware bring-up. Uses Header v4 (boot + init_boot + vendor_boot + dtbo) and BOOTCTRL_BACKEND=none.",
+      "Mainline Linux (sm6225-mainline 7.2.9) for Xiaomi Redmi Pad SE 11\" (Snapdragon 680 / SM6225). Boots Debian from RAM on an 8 GB tablet; the 4 and 6 GB models, and installing the full image set, are untested. Uses BOOTCTRL_BACKEND=none.",
     defaultSlot: "b",
     preferDefaultSlot: false,
     preferInactiveSlot: true,
@@ -719,6 +720,7 @@ export function buildDeviceProfile(dirName, parsed, options = {}) {
       "HAS_DTBO",
       "AVB_HASH_FOOTER",
       "BOOTCTRL_ALLOW_SLOT_SWITCH",
+      "SUPPORTS_DISPLAY_ON",
     ]) {
       if (parsed[flagName] !== undefined && parsed[flagName] !== "0" && parsed[flagName] !== "1") {
         throw new Error(`Invalid ${flagName}=${JSON.stringify(parsed[flagName])} for '${codename}' (expected "0" or "1")`);
@@ -873,6 +875,7 @@ export function buildDeviceProfile(dirName, parsed, options = {}) {
     preferDefaultSlot: extra.preferDefaultSlot,
     preferInactiveSlot: Boolean(extra.preferInactiveSlot),
     supportsChargeLimit,
+    supportsDisplayOn: parsed.SUPPORTS_DISPLAY_ON === "1",
     supportsFrigate: extra.supportsFrigate,
     supportsKismet: extra.supportsKismet ?? false,
     usbVendorId: extra.usbVendorId,

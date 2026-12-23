@@ -118,7 +118,7 @@ Sony Xperia 1 IV (`pdx223` / `XQ-CT72`, Snapdragon 8 Gen 1 `sm8450`, 12 GiB RAM,
 | **Unavailable on Mainline `v7.3.8`** | KVM (EL1 under Gunyah), HW video (`qcom_iris`), cameras (`camss`), haptics (`CS40L25A`), color sensor (`TCS3490`) | — | **Upstream / firmware limit** — Bootloader drops to EL1 (no `/dev/kvm`); SM8450 `iris`/`camss` and `cs40l25a`/`tcs3490` lack upstream `v7.3.8` drivers |
 
 <Aside type="note" title="Unified CLIs across Google Pixel and Qualcomm mainline">
-  Core hardware CLIs (`hw-status`, `gnss-ctl`, `flashlight`, `hw-buttons`, `audio-ctl`, `bt-ctl`, `nfc-ctl`, `wireless-power`, `power-metrics`, `gpu-ctl`) auto-detect the running platform and work across **Google Tensor GS101 (`raven`)**, **Tensor G5 (`rango`)**, **Google Pixel 4 (`flame`)**, and **Sony Xperia 1 IV (`pdx223`)** (with `mfc-decode`/`mfc-encode` also driving Qualcomm Venus 5.4 on `flame`). Pixel Tensor-specific bionic accelerator CLIs (`camera-ctl`, `hw-jpeg`, `tpu-ctl`, `lm-ctl`, `gxp-ctl`, `sensors-ctl`, `haptics-ctl`, `uwb-ctl`, `tof-range`) target Tensor hardware (`BUILD_*_RUNTIME=0` skips Pixel bionic shims on mainline `flame` and `pdx223`).
+  Core hardware CLIs (`hw-status`, `gnss-ctl`, `flashlight`, `hw-buttons`, `audio-ctl`, `bt-ctl`, `nfc-ctl`, `wireless-power`, `power-metrics`, `gpu-ctl`, `display-ctl`) auto-detect the running platform and work across **Google Tensor GS101 (`raven`)**, **Tensor G5 (`rango`)**, **Google Pixel 4 (`flame`)**, and **Sony Xperia 1 IV (`pdx223`)** (with `mfc-decode`/`mfc-encode` also driving Qualcomm Venus 5.4 on `flame`). Pixel Tensor-specific bionic accelerator CLIs (`camera-ctl`, `hw-jpeg`, `tpu-ctl`, `lm-ctl`, `gxp-ctl`, `sensors-ctl`, `haptics-ctl`, `uwb-ctl`, `tof-range`) target Tensor hardware (`BUILD_*_RUNTIME=0` skips Pixel bionic shims on mainline `flame` and `pdx223`).
 </Aside>
 
 ## Permissions & CLI Conventions
@@ -129,5 +129,6 @@ Sony Xperia 1 IV (`pdx223` / `XQ-CT72`, Snapdragon 8 Gen 1 `sm8450`, 12 GiB RAM,
   - **`--json` flag position:**
     - **Before subcommand** (`tool --json <cmd>`): `gpu-ctl`, `lm-ctl`, `sensors-ctl`, `gnss-ctl`, `tof-range`, `flashlight`, `wireless-power`, `hw-buttons`.
     - **After subcommand** (`tool <cmd> --json`): `hw-jpeg benchmark`, `audio-ctl status|loopback-test`, `haptics-ctl info`, `bt-ctl status|scan`, `nfc-ctl info|poll`, `uwb-ctl status|calib-info`.
+    - **Either position:** [`display-ctl`](/operations/power-and-brownout/#keeping-the-screen-on-display-ctl).
     - **Single-command tools:** `hw-status --json`, `mfc-decode <in> --null --json`.
 </Aside>
