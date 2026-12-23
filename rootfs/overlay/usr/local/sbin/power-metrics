@@ -451,8 +451,10 @@ def read_charger_telemetry(ps_root: pathlib.Path | None = None) -> list[dict[str
     for cdir in discover_charger_supplies(ps_root):
         entry: dict[str, object] = {}
         online = _read_sysfs_int(cdir / "online")
-        volt_uv = _read_sysfs_int(cdir / "voltage_now")
-        curr_ua = _read_sysfs_int(cdir / "current_now")
+        volt_uv = curr_ua = None
+        if not _charger_adc_is_battery(cdir):
+            volt_uv = _read_sysfs_int(cdir / "voltage_now")
+            curr_ua = _read_sysfs_int(cdir / "current_now")
         icl_ua = _read_sysfs_int(cdir / "input_current_limit")
         if icl_ua is None:
             icl_ua = _read_sysfs_int(cdir / "current_max")
@@ -460,8 +462,6 @@ def read_charger_telemetry(ps_root: pathlib.Path | None = None) -> list[dict[str
         ptype = _read_sysfs_text(cdir / "type")
         if online is not None:
             entry["online"] = 1 if online > 0 else 0
-        if _charger_adc_is_battery(cdir):
-            volt_uv = curr_ua = None
         if volt_uv is not None and volt_uv >= 0:
             entry["voltage_v"] = volt_uv / 1_000_000.0
         if curr_ua is not None:

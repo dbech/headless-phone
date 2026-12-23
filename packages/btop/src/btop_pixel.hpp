@@ -647,9 +647,13 @@ inline UsbPdStatus read_usb_pd_status(const std::filesystem::path& sysfs_root = 
 			}
 		}
 
+		// The bq25890 charger ADC reports battery-side readings. Keep its online status.
+		std::error_code ec;
+		const bool battery_adc = fname.starts_with("bq25890")
+			or std::filesystem::read_symlink(entry / "device/driver", ec).filename().string().starts_with("bq25890");
+		const int64_t raw_uv = battery_adc ? 0 : detail::read_int_file<int64_t>(entry / "voltage_now").value_or(0);
+		const int64_t raw_ua = battery_adc ? 0 : detail::read_int_file<int64_t>(entry / "current_now").value_or(0);
 		// Validate plausible USB-PD ranges in 64-bit before narrowing (0..60 V, 0..20 A)
-		const int64_t raw_uv = detail::read_int_file<int64_t>(entry / "voltage_now").value_or(0);
-		const int64_t raw_ua = detail::read_int_file<int64_t>(entry / "current_now").value_or(0);
 		const int v_mv = (raw_uv >= 0 and raw_uv <= 60'000'000LL) ? static_cast<int>(raw_uv / 1000LL) : 0;
 		const int c_ma = (raw_ua >= 0 and raw_ua <= 20'000'000LL) ? static_cast<int>(raw_ua / 1000LL) : 0;
 

@@ -405,7 +405,7 @@ class TestTelemetryAndClassification(unittest.TestCase):
                     "capacity": "62",
                     "status": "Charging",
                     "voltage_now": "3950000",
-                    "current_now": "-120000",
+                    "current_now": "150000",
                     "temp": "300",
                 },
                 extra_ps={
@@ -422,7 +422,8 @@ class TestTelemetryAndClassification(unittest.TestCase):
             self.assertEqual(tel.battery_supply, "bq27421-0")
             self.assertEqual(tel.capacity, 62)
             self.assertEqual(tel.voltage_uv, 3950000)
-            self.assertEqual(tel.current_ua, -120000)
+            self.assertEqual(tel.current_ua, 150000)
+            self.assertTrue(hbg.assess_power(tel, hbg.GuardConfig()).is_charging_or_stable)
             self.assertEqual(tel.status, "Charging")
             self.assertTrue(tel.usb_online)
             self.assertEqual(tel.usb_supply, "bq25890-charger-0")

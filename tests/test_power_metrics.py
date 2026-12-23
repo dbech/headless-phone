@@ -516,7 +516,7 @@ class TestHeadlessPowerMetrics(unittest.TestCase):
             (bat / "type").write_text("Battery\n", encoding="utf-8")
             (bat / "capacity").write_text("62\n", encoding="utf-8")
             (bat / "voltage_now").write_text("3950000\n", encoding="utf-8")
-            (bat / "current_now").write_text("-120000\n", encoding="utf-8")
+            (bat / "current_now").write_text("150000\n", encoding="utf-8")
             (bat / "status").write_text("Charging\n", encoding="utf-8")
             (bat / "temp").write_text("300\n", encoding="utf-8")
 
@@ -540,9 +540,12 @@ class TestHeadlessPowerMetrics(unittest.TestCase):
             self.assertAlmostEqual(tel["voltage_v"], 3.95)
             self.assertEqual(tel["status"], "Charging")
             self.assertAlmostEqual(tel["temp_c"], 30.0)
-            self.assertAlmostEqual(tel["power_mw"], -474.0)
+            self.assertAlmostEqual(tel["power_mw"], 592.5)
 
-            chargers = hpm.read_charger_telemetry(ps)
+            with mock.patch.object(hpm, "_read_sysfs_int", wraps=hpm._read_sysfs_int) as read:
+                chargers = hpm.read_charger_telemetry(ps)
+            self.assertNotIn(mock.call(chg / "voltage_now"), read.call_args_list)
+            self.assertNotIn(mock.call(chg / "current_now"), read.call_args_list)
             self.assertEqual(len(chargers), 1)
             self.assertEqual(chargers[0]["name"], "bq25890-charger-0")
             self.assertEqual(chargers[0]["type"], "USB")
