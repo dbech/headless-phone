@@ -492,10 +492,6 @@ def build_seed(cfg: dict) -> dict[str, str]:
             )
         )
 
-    display_on = bool(cfg.get("display_on", False))
-    if display_on:
-        write_files.append(("/etc/headless-phone/display.conf", "0644", "root:root", "DISPLAY_ON=1\n"))
-
     if write_files:
         ud.append("write_files:")
         for wf_path, wf_perms, wf_owner, wf_content in write_files:
@@ -515,9 +511,6 @@ def build_seed(cfg: dict) -> dict[str, str]:
         runcmd.append(
             "systemctl daemon-reload && (networkctl reload 2>/dev/null || true) && (networkctl reconfigure wlan0 2>/dev/null || true) && systemctl enable --now --no-block headless-wifi-ap.service"
         )
-    if display_on:
-        # display-off@.service has already run by the time cloud-init writes display.conf.
-        runcmd.append("/usr/local/bin/display-ctl on")
     runcmd.extend(str(c) for c in (cfg.get("runcmd") or []))
 
     if runcmd:
@@ -618,7 +611,6 @@ def main() -> int:
     parser.add_argument("--static-ip", default=None, help="Optional wired CIDR (e.g. 192.168.88.50/24)")
     parser.add_argument("--gateway", default=None, help="Default gateway for --static-ip")
     parser.add_argument("--dns", action="append", default=[], help="DNS server IP (repeatable)")
-    parser.add_argument("--display-on", action="store_true", help="Keep the screen on (default: off; only for devices with SUPPORTS_DISPLAY_ON=1)")
     parser.add_argument("--instance-id", default=None, help="Explicit cloud-init instance-id (auto-generated if omitted)")
     args = parser.parse_args()
 
@@ -652,8 +644,6 @@ def main() -> int:
         cfg["gateway"] = args.gateway
     if args.dns:
         cfg["dns"] = list(cfg.get("dns") or []) + list(args.dns)
-    if args.display_on:
-        cfg["display_on"] = True
     if args.instance_id:
         cfg["instance_id"] = args.instance_id
 

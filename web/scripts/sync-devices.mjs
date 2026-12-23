@@ -69,7 +69,6 @@ const LITERAL_FLAG_KEYS = new Set([
   "HAS_DTBO",
   "IS_AB_DEVICE",
   "BOOTCTRL_ALLOW_SLOT_SWITCH",
-  "SUPPORTS_DISPLAY_ON",
   "DEVICE_VERIFICATION_STATUS",
   "FASTBOOT_PRODUCTS",
   "REQUIRED_DTB_SYMBOLS",
@@ -720,7 +719,6 @@ export function buildDeviceProfile(dirName, parsed, options = {}) {
       "HAS_DTBO",
       "AVB_HASH_FOOTER",
       "BOOTCTRL_ALLOW_SLOT_SWITCH",
-      "SUPPORTS_DISPLAY_ON",
     ]) {
       if (parsed[flagName] !== undefined && parsed[flagName] !== "0" && parsed[flagName] !== "1") {
         throw new Error(`Invalid ${flagName}=${JSON.stringify(parsed[flagName])} for '${codename}' (expected "0" or "1")`);
@@ -875,7 +873,6 @@ export function buildDeviceProfile(dirName, parsed, options = {}) {
     preferDefaultSlot: extra.preferDefaultSlot,
     preferInactiveSlot: Boolean(extra.preferInactiveSlot),
     supportsChargeLimit,
-    supportsDisplayOn: parsed.SUPPORTS_DISPLAY_ON === "1",
     supportsFrigate: extra.supportsFrigate,
     supportsKismet: extra.supportsKismet ?? false,
     usbVendorId: extra.usbVendorId,

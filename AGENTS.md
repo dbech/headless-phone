@@ -84,7 +84,7 @@ Always extend the existing command for a subsystem instead of inventing a new na
 | `tof-range` | Laser Time-of-Flight | `status`, `read`, `stream` returning real millimeter distance readings | ST VL53L3 (`stmvl53l1`), VL53L8CX (`/dev/lwis-tof-*`) |
 | `flashlight` | Torch & status LEDs | `info`, `on`, `off`, `blink` (+ `rgb` if present) with fail-safe auto-off watchdog | LM3644TT LWIS, `/sys/class/leds/*:{flash,torch}` & `rgb:status` |
 | `wireless-power` | Qi wireless RX/TX | `status` (live Qi RX telemetry + honest `rtx_supported` reporting), `rtx on/off` (when hardware has Qi) | `p9221`, `google_wlc`, generic `power_supply` (`type == Wireless`) |
-| `display-ctl` | Screen & backlight | `status`, `on`, `off`, `brightness`, `default on\|off` (the screen is off by default everywhere; `SUPPORTS_DISPLAY_ON="1"` lets the flashers offer to keep it on) | Linux backlight, fbdev blanking, DRM KMS via `display-off` |
+| `display-ctl` | Screen & backlight | `status`, `on`, `off`, `brightness`, `default on\|off` (the screen is off by default everywhere) | Linux backlight, fbdev blanking, DRM KMS via `display-off` |
 | `hw-buttons` | Physical buttons | `info`, `watch`, `wait` across all PMIC/GPIO keys (incl. camera shutter/focus) | Multi-device Linux `evdev` |
 
 ### System Daemons & Helpers (`rootfs/overlay/usr/local/sbin/`)

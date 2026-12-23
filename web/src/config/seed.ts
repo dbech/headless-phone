@@ -648,7 +648,6 @@ export function buildNoCloudSeed(
     frigateInternalCameraSupported?: boolean;
     kismetSupported?: boolean;
     supportsChargeLimit?: boolean;
-    supportsDisplayOn?: boolean;
     selectedReleaseTag?: string | null;
     rootfsCliLayout?: "descriptive" | "legacy" | "mixed" | "none";
     maskSecrets?: boolean;
@@ -740,16 +739,6 @@ export function buildNoCloudSeed(
     });
   }
 
-  const displayOn = Boolean(options?.supportsDisplayOn) && cfg.displayOn;
-  if (displayOn) {
-    writeFiles.push({
-      path: "/etc/headless-phone/display.conf",
-      permissions: "0644",
-      owner: "root:root",
-      content: "DISPLAY_ON=1\n",
-    });
-  }
-
   if (hasWifiAp) {
     writeFiles.push({
       path: "/etc/headless-phone/wifi-ap-wpa.conf",
@@ -832,10 +821,6 @@ export function buildNoCloudSeed(
     runcmd.push(
       "systemctl daemon-reload && (networkctl reload 2>/dev/null || true) && (networkctl reconfigure wlan0 2>/dev/null || true) && systemctl enable --now --no-block headless-wifi-ap.service"
     );
-  }
-  if (displayOn) {
-    // display-off@.service has already run by the time cloud-init writes display.conf.
-    runcmd.push("/usr/local/bin/display-ctl on");
   }
   const enabledTimers: string[] = [];
   if (cfg.frigate.enabled) enabledTimers.push("frigate-bootstrap.timer");

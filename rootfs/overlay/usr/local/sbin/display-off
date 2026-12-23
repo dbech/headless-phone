@@ -46,7 +46,7 @@ BACKLIGHT_POWER_OFF = "4"  # include/linux/backlight.h
 
 
 def should_keep_display_on() -> bool:
-    """DISPLAY_ON=1 in display.conf (written by the flashers or `display-ctl default on`)."""
+    """DISPLAY_ON=1 in display.conf (written by `display-ctl default on`)."""
     keep = False
     try:
         with open(os.environ.get("HEADLESS_DISPLAY_CONF", DEFAULT_DISPLAY_CONF), encoding="utf-8") as fh:

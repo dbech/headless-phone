@@ -216,7 +216,7 @@ sudo display-ctl off
 sudo display-ctl default on           # stay on at every boot; "off" or "reset" goes back
 ```
 
-`default` writes `DISPLAY_ON=1` or `0` to `/etc/headless-phone/display.conf`, which OTA updates leave alone. On devices that set `SUPPORTS_DISPLAY_ON="1"` in `device.env` (currently the experimental Redmi Pad SE `xun`), you can also choose this when flashing: `tools/flash.py --display-on`, or **Keep the screen on** in the web installer.
+`default` writes `DISPLAY_ON=1` or `0` to `/etc/headless-phone/display.conf`, which OTA updates leave alone.
 
 A Pixel OLED that `display-off` has powered down cannot be switched back on at runtime, because nothing on the device takes over the display again; `display-ctl on` says so. `default on` and a reboot would leave the bootloader's splash lit, with the power draw and burn-in risk described above, so keep it for short tests.
 

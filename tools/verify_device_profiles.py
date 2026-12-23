@@ -79,7 +79,6 @@ LITERAL_FLAG_KEYS = frozenset(
         "HAS_DTBO",
         "IS_AB_DEVICE",
         "BOOTCTRL_ALLOW_SLOT_SWITCH",
-        "SUPPORTS_DISPLAY_ON",
         "DEVICE_VERIFICATION_STATUS",
         "FASTBOOT_PRODUCTS",
         "REQUIRED_DTB_SYMBOLS",
@@ -646,7 +645,6 @@ def validate_device_profile_dir(
         "HAS_DTBO",
         "AVB_HASH_FOOTER",
         "BOOTCTRL_ALLOW_SLOT_SWITCH",
-        "SUPPORTS_DISPLAY_ON",
     ):
         if flag_name in parsed and parsed[flag_name] not in ("0", "1"):
             errors.append(f"{env_path}: {flag_name}={parsed[flag_name]!r} must be '0' or '1'")

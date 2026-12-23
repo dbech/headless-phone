@@ -3,8 +3,7 @@
 
 The screen is off by default on every device: `display-off@.service` powers it down
 as soon as the DRM card appears. `display-ctl on|off|brightness` changes it until the
-next boot, `display-ctl default on|off` changes what happens at boot. The flashers
-write the same setting (tools/flash.py --display-on).
+next boot, `display-ctl default on|off` changes what happens at boot.
 
 Switching off keeps the backlight's `brightness`, so switching on returns to it.
 """

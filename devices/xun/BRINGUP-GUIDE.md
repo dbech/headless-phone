@@ -43,7 +43,7 @@ Everything that can be prepared and verified without physical hardware is alread
 | Charger / Gauge | `BQ2589X`-class IC (`4a84000.i2c@0x6a`, deferred to Phase 4) + `SH366101` fuel gauge (`4a88000.i2c@0x55`) | Identify adapter by sysfs path (`4a84000.i2c`) and run targeted read-only `i2cget` in Phase 4 before adding charger DT node |
 | Wi-Fi / BT | Qualcomm `WCN3990` SNOC Wi-Fi 5 (`ath10k_snoc` via `remoteproc_mpss` + `tqftpserv` + `rmtfs`) + `WCN3950` UART3 BT (`qcom,wcn3950-bt`, `cmbtfw*.tlv`/`cmnv*.bin`) | Verify `wlan0` and `hci0` after `mount-vendor` |
 | GPU / Video | Adreno 610 (`msm` with `separate_gpu_kms=1` -> `/dev/dri/renderD128`) + Venus 6.0 (`/dev/video*`) | Verify render node and codec probe |
-| Display / Backlight | 11" 1200×1920 IPS LCD + `KTZ8866` backlight (`i2c1@0x11`, `hwen` TLMM GPIO 102) | Confirm the backlight goes dark once Debian starts, and that `--display-on` and `display-ctl` work |
+| Display / Backlight | 11" 1200×1920 IPS LCD + `KTZ8866` backlight (`i2c1@0x11`, `hwen` TLMM GPIO 102) | Confirm the backlight goes dark once Debian starts, and that `display-ctl` works |
 | Boot Layout | Android Header v4: `boot` (128 MiB) + `init_boot` (8 MiB) + `vendor_boot` (96 MiB) + `dtbo` (24 MiB) | Sizes read from an 8 GB tablet; compare with your own `fastboot getvar all` |
 | USB Fastboot ID | `18d1:d00d` (Xiaomi Qualcomm ABL fastboot) | Confirm in `lsusb` / Device Manager |
 | A/B Boot Control | Qualcomm GPT A/B (`gpt-ab` in `headless_bootctrl.py`) | **Keep `BOOTCTRL_BACKEND="none"` until Phase 4!** |
@@ -247,7 +247,7 @@ The screen stays on in this shell and shows the kernel log; it is Debian that tu
   1. Check whether your HyperOS ABL requires AVB hash footers on `boot`/`init_boot`/`vendor_boot`/`dtbo`: confirm exact live partition sizes from Phase 0, set `AVB_HASH_FOOTER="1"` in `devices/xun/device.env`, rebuild `initramfs/build.sh xun`, and reflash via `tools/flash.py`.
   2. If ABL still fails AVB on `vbmeta_system_<slot>`, inspect `fastboot getvar all` and your stock `vbmeta.img` chain offline — **do not run ad-hoc raw `fastboot flash` writes outside `tools/flash.py` preflight**; extend `tools/flash.py` with validated `vbmeta_system` handling instead.
   3. Check `/sys/fs/pstore/` on the next boot (stock Android or a subsequent boot) if the kernel panicked after starting — `ramoops@5d000000` preserves the crash log across warm resets!
-- **If you see no USB serial (`0525:a4a7`):** Read the kernel log on the tablet's own screen; the framebuffer console is always built in. To keep it once Debian runs, flash with `--display-on`.
+- **If you see no USB serial (`0525:a4a7`):** Read the kernel log on the tablet's own screen; the framebuffer console is always built in. To keep it once Debian runs, use `sudo display-ctl default on`.
 - **If the tablet hangs before Linux prints anything:** the boot shim draws its progress as coloured bands at the top of the screen; [`start.S`](shim/start.S) lists what they mean.
 
 ---
@@ -290,7 +290,7 @@ Once Stage 1 (`SHELL_MODE=1`) gives you a clean `headless-initramfs#` shell with
    sudo display-ctl on && sleep 5 && sudo display-ctl off
    display-ctl status --json
    ```
-   Then flash once more with `--display-on` added and confirm that the screen comes back on during the first boot and stays on after a reboot.
+   Then run `sudo display-ctl default on`, reboot, and confirm that the screen stays on. `sudo display-ctl default off` goes back.
 
 ---
 

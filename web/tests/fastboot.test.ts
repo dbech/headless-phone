@@ -941,7 +941,6 @@ describe("Device catalog sync & multi-product matching (pdx223 / XQ-CT72)", () =
     expect(xun!.verificationStatus).toBe("experimental");
     expect(xun!.defaultSlot).toBe("b");
     expect(xun!.preferInactiveSlot).toBe(true);
-    expect(DEVICE_CATALOG.devices.filter((d) => d.supportsDisplayOn).map((d) => d.codename)).toEqual(["xun"]);
   });
 
   it("parses FASTBOOT_PRODUCTS with codename fallback, exact-case dedup, and strict token validation", () => {
@@ -2468,7 +2467,6 @@ describe("5-partition Header v4 (rango) & dynamic partition support", () => {
     defaultSlot: "b",
     preferDefaultSlot: false,
     supportsChargeLimit: true,
-    supportsDisplayOn: false,
     supportsFrigate: false,
     supportsKismet: true,
     usbVendorId: "18d1",

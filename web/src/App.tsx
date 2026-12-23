@@ -281,7 +281,6 @@ export function App() {
                 chargeStart: configDefaults.chargeStart,
                 chargeStop: configDefaults.chargeStop,
               }),
-          displayOn: dev.supportsDisplayOn && prev.displayOn,
           frigate: {
             ...prev.frigate,
             enabled: devFrigateOk ? prev.frigate.enabled : false,

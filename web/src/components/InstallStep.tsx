@@ -333,7 +333,6 @@ export function InstallStep(props: Props) {
               frigateInternalCameraSupported: deviceSupportsInternalCameras,
               kismetSupported: device.supportsKismet,
               supportsChargeLimit: device.supportsChargeLimit,
-              supportsDisplayOn: device.supportsDisplayOn,
               selectedReleaseTag: imageSelection.mode === "release" ? selectedRelease?.tag ?? null : null,
               maskSecrets: false,
             })

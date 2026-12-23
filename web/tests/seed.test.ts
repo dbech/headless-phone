@@ -256,23 +256,6 @@ describe("cloud-init NoCloud seed generation (tools/mkconfig.py parity + extensi
     expect(nodeYamlUnsupported).not.toContain("CHARGE_START=");
   });
 
-  it("keeps the screen on only when asked to, on devices that support it", () => {
-    const on = { ...createDefaultConfig(), customize: true, displayOn: true };
-    const device = { soc: "sm6225", cameras: [], supportsDisplayOn: true };
-
-    const userData = buildNoCloudSeed(on, { supportsDisplayOn: true })["user-data"];
-    expect(userData).toContain('path: "/etc/headless-phone/display.conf"');
-    expect(userData).toContain("      DISPLAY_ON=1\n");
-    expect(userData).toContain('  - "/usr/local/bin/display-ctl on"');
-    expect(buildFlashPyNodeYaml(on, { device })).toContain("display_on: true\n");
-
-    const off = { ...on, displayOn: false };
-    expect(buildNoCloudSeed(off, { supportsDisplayOn: true })["user-data"]).not.toContain("display");
-    expect(buildFlashPyNodeYaml(off, { device })).not.toContain("display_on");
-    expect(buildNoCloudSeed(on)["user-data"]).not.toContain("display");
-    expect(buildFlashPyNodeYaml(on, { device: { ...device, supportsDisplayOn: false } })).not.toContain("display_on");
-  });
-
   it("gates Frigate bootstrap on rootfs support and emits SHA-256 verified non-blocking timer", () => {
     const cfg = createDefaultConfig();
     cfg.customize = true;

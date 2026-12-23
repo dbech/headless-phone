@@ -44,7 +44,7 @@ Stock Xiaomi SM6225 (Khaje) Header v4 ABL boots:
 
 The screen is off by default, as on every other device. The kernel keeps the bootloader's framebuffer (`simple-framebuffer`, 1200×1920 at `0x5c000000`) with a text console on it, so boot messages stay visible until Debian starts. Then `display-off@.service` turns off the KTZ8866 backlight (`i2c1@0x11`, enable GPIO 102).
 
-To keep the screen on, choose it when flashing: `tools/flash.py --display-on`, `display_on: true` in `node.yaml`, or **Keep the screen on** in the web installer. On a running tablet:
+To use the screen, turn it on from the running tablet:
 
 ```bash
 sudo display-ctl on --brightness 40   # until the next boot

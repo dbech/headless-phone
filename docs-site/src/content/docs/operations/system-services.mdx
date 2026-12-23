@@ -91,7 +91,7 @@ If the active slot has no populated `vendor` extents (common when stock Android 
 | `/etc/headless-phone/vendor.conf` | `VENDOR_MODULES` loaded after `/vendor` mounts | 3-way conffile protected |
 | `/etc/headless-phone/charge-limit.conf` | Custom `CHARGE_START` / `CHARGE_STOP` battery thresholds | Never overwritten (denylisted) |
 | `/etc/headless-phone/brownout-guard.conf` | Brownout guard thresholds, hysteresis, and `SHED_UNITS` | Never overwritten (denylisted) |
-| `/etc/headless-phone/display.conf` | `DISPLAY_ON=1` keeps the screen on at boot (written by the flashers or `display-ctl default on`) | Never overwritten (denylisted) |
+| `/etc/headless-phone/display.conf` | `DISPLAY_ON=1` keeps the screen on at boot (written by `display-ctl default on`) | Never overwritten (denylisted) |
 | `/etc/headless-phone/update.conf` | Custom default `UPDATE_REPO=owner/repo` for `os-upgrade` | Never overwritten (denylisted) |
 | `/etc/ssh/sshd_config.d/90-headless-phone.conf` | Base SSH policy (`PermitRootLogin no`, `KbdInteractiveAuthentication no`; overridden by `50-cloud-init.conf` when key-only) | 3-way conffile protected |
 | `/etc/sysctl.d/90-headless-phone.conf` | `net.ipv4.ping_group_range = 0 2147483647` (unprivileged ping), `kernel.pid_max = 32768` (Mali OpenCL 5-digit PID limit), and `vm.max_map_count = 1048576` (GrapheneOS Bionic `hardened_malloc` guard-VMA headroom) | 3-way conffile protected |

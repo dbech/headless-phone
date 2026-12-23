@@ -37,7 +37,6 @@ export function withDerivedCustomize(cfg: HeadlessConfig, defaults: HeadlessConf
     cfg.staticIpTarget !== "none" ||
     cfg.timezone.trim() !== defaults.timezone ||
     cfg.chargePreset !== defaults.chargePreset ||
-    cfg.displayOn ||
     cfg.frigate.enabled ||
     cfg.kismet.enabled;
   return cfg.customize === customize ? cfg : { ...cfg, customize };
@@ -449,18 +448,6 @@ export function FirstBootSettings({ device, config, onChange, validation, frigat
                     </Field>
                   </div>
                 )}
-              </Group>
-            )}
-
-            {device.supportsDisplayOn && (
-              <Group title="Screen">
-                <Check
-                  checked={config.displayOn}
-                  onChange={(v) => set("displayOn", v)}
-                  description="Off by default. You can change this later with display-ctl default on|off."
-                >
-                  Keep the screen on
-                </Check>
               </Group>
             )}
 
