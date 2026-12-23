@@ -380,9 +380,14 @@ export interface ConfigValidationResult {
   parsedDns: string[];
 }
 
+export function isXun(codename?: string, soc?: string): boolean {
+  return codename === "xun" || soc?.toLowerCase() === "sm6225";
+}
+
 export function validateHeadlessConfig(
   cfg: HeadlessConfig,
   options?: {
+    deviceCodename?: string;
     deviceSoc?: string;
     allowedCameraIds?: string[];
     frigateSupported?: boolean;
@@ -471,6 +476,11 @@ export function validateHeadlessConfig(
       errors.push("Wi-Fi SSID cannot contain control characters or newlines.");
     } else if (new TextEncoder().encode(ssid).byteLength > 32) {
       errors.push("Wi-Fi SSID cannot exceed 32 UTF-8 bytes.");
+    }
+    if (cfg.wifiMode === "client" && cfg.wifiSecurity === "wpa3" && isXun(options?.deviceCodename, options?.deviceSoc)) {
+      errors.push(
+        "WCN3990 on xun cannot receive unicast frames with the 802.11w protected management frames (PMF) required by WPA3-only networks. Choose WPA2 / WPA3 transition or Open."
+      );
     }
     if (cfg.wifiSecurity !== "open") {
       if (!cfg.wifiPsk) {
@@ -669,6 +679,11 @@ export function validateHeadlessConfig(
   }
 
   if (cfg.kdeDesktop.enabled) {
+    const keepsFactoryPassword =
+      user === knownFactoryUser && !cfg.password && !(cfg.disablePasswordAuth && cfg.lockFactoryPassword);
+    if (!cfg.kdeDesktop.autologin && !cfg.password.trim() && !keepsFactoryPassword) {
+      errors.push("Set a local password or enable automatic sign-in for KDE Plasma. SSH keys cannot unlock the login screen.");
+    }
     if (options?.distro !== "arch" || options.kdeDesktopSupported !== true) {
       errors.push("KDE Plasma requires Arch Linux ARM on a device with desktop support.");
     }

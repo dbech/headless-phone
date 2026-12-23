@@ -7,6 +7,7 @@ import {
   expectedFactoryUserForRelease,
   FACTORY_USER,
   isPossibleFactoryUser,
+  isXun,
   LEGACY_FACTORY_USER,
   PINNED_REF_RE,
   SHA256_HEX_RE,
@@ -128,10 +129,13 @@ export function FirstBootSettings({
       })
     : [];
 
+  const xun = isXun(device.codename, device.soc);
+  const wpa3Unavailable = xun && config.wifiMode === "client";
   const handleWifiMode = (mode: WifiMode) => {
     onChange((cur) => ({
       ...cur,
       wifiMode: mode,
+      wifiSecurity: xun && mode === "client" && cur.wifiSecurity === "wpa3" ? "wpa2" : cur.wifiSecurity,
       ...(mode === "ap" && cur.staticIpTarget === "wifi" ? { staticIpTarget: "none" } : {}),
     }));
   };
@@ -157,7 +161,12 @@ export function FirstBootSettings({
   return (
     <Section title="First boot">
       <p className="-mt-2 mb-5 text-sm text-muted">
-        {knownFactoryUser === LEGACY_FACTORY_USER ? (
+        {xun ? (
+          <>
+            Set up Wi-Fi here or use the USB serial console after boot. The stock login is{" "}
+            <code>{knownFactoryUser ?? FACTORY_USER}</code> / <code>headless</code>.
+          </>
+        ) : knownFactoryUser === LEGACY_FACTORY_USER ? (
           <>
             Leave these empty to boot the stock {selectedReleaseTag} image: wired Ethernet with DHCP, login{" "}
             <code>{LEGACY_FACTORY_USER}</code> / <code>headless</code> (default renamed to <code>{FACTORY_USER}</code> in
@@ -253,7 +262,7 @@ export function FirstBootSettings({
           <Switch
             checked={config.wifiEnabled}
             onChange={(v) => set("wifiEnabled", v)}
-            description={config.wifiEnabled ? undefined : "Off: wired Ethernet with DHCP."}
+            description={config.wifiEnabled ? undefined : xun ? "Off: use the USB serial console." : "Off: wired Ethernet with DHCP."}
           >
             Wi-Fi
           </Switch>
@@ -288,7 +297,11 @@ export function FirstBootSettings({
                   onChange={(e) => set("wifiSsid", e.target.value)}
                 />
               </Field>
-              <Field id="cfg-wifi-sec" label="Security">
+              <Field
+                id="cfg-wifi-sec"
+                label="Security"
+                hint={wpa3Unavailable ? "WCN3990 cannot receive traffic with the protected management frames required by WPA3 only." : undefined}
+              >
                 <select
                   id="cfg-wifi-sec"
                   className="input"
@@ -296,7 +309,7 @@ export function FirstBootSettings({
                   onChange={(e) => set("wifiSecurity", e.target.value as HeadlessConfig["wifiSecurity"])}
                 >
                   <option value="wpa2">WPA2 / WPA3 transition</option>
-                  <option value="wpa3">WPA3 only</option>
+                  <option value="wpa3" disabled={wpa3Unavailable}>WPA3 only</option>
                   <option value="open">Open</option>
                 </select>
               </Field>
@@ -555,6 +568,11 @@ export function FirstBootSettings({
                       <Check checked={config.kdeDesktop.autologin} onChange={(autologin) => setKde({ autologin })}>
                         Sign in to Plasma automatically as {targetUser}. Anyone with physical access can use this account.
                       </Check>
+                      {!config.password.trim() && !config.kdeDesktop.autologin && (
+                        <p className="text-sm text-muted">
+                          Plasma needs a local password for manual sign-in. SSH keys cannot unlock the screen.
+                        </p>
+                      )}
                       <WorkloadArchivePin
                         idPrefix="cfg-kde"
                         pinnedRef={config.kdeDesktop.pinnedRef}

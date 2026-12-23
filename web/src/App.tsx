@@ -11,6 +11,7 @@ import { StepIndicator } from "./components/StepIndicator";
 import {
   createDefaultConfig,
   expectedFactoryUserForRelease,
+  isXun,
   supportsAutoBootctrlForSelection,
   supportsFlameFrigateForRef,
   supportsRangoFrigateForRef,
@@ -140,6 +141,7 @@ export function App() {
   const validation = useMemo(
     () =>
       validateHeadlessConfig(config, {
+        deviceCodename: selectedDevice.codename,
         deviceSoc: selectedDevice.soc,
         allowedCameraIds: selectedDevice.cameras.map((c) => c.id),
         frigateSupported,
@@ -149,7 +151,7 @@ export function App() {
         kdeDesktopSupported,
         selectedReleaseTag,
       }),
-    [config, selectedDevice.soc, selectedDevice.cameras, frigateSupported, deviceSupportsInternalCameras, kismetSupported, distro, kdeDesktopSupported, selectedReleaseTag]
+    [config, selectedDevice, frigateSupported, deviceSupportsInternalCameras, kismetSupported, distro, kdeDesktopSupported, selectedReleaseTag]
   );
 
   const configureBlocker =
@@ -306,6 +308,8 @@ export function App() {
       withDerivedCustomize(
         {
           ...prev,
+          wifiSecurity: isXun(dev.codename, dev.soc) && prev.wifiMode === "client" && prev.wifiSecurity === "wpa3"
+            ? "wpa2" : prev.wifiSecurity,
           ...(dev.supportsChargeLimit
             ? {}
             : {
@@ -510,6 +514,7 @@ export function App() {
         config={config}
         imageSelection={imageSelection}
         targetSlot={targetSlot}
+        slotConfirmed={preflightMatchesSession && targetSlotBlockingErrors.length === 0}
         frigateSupported={frigateSupported}
         selectedReleaseTag={selectedReleaseTag}
       />

@@ -1166,6 +1166,20 @@ describe("Preflight & anti-rollback evaluation", () => {
     expect(afterStage1OnSlotA.blockingErrors).toEqual([]);
     expect(afterStage1OnSlotA.recommendedSlot).toBe("a");
 
+    for (const currentSlot of ["a", "b"] as const) {
+      for (const unknown of ["a", "b"] as const) {
+        const report = evaluatePreflight({
+          ...baseInput, device: xun, product: "xun", currentSlot, partitionSizes: xunPartitionSizes,
+          slots: {
+            a: { ...baseInput.slots.a, successful: unknown === "a" ? "unknown" : "no" },
+            b: { ...baseInput.slots.b, successful: unknown === "b" ? "unknown" : "no" },
+          },
+        });
+        expect(report.recommendedSlot).toBe(currentSlot === "a" ? "b" : "a");
+        expect(report.warnings.join(" ")).toMatch(/slot-successful.*unavailable.*verify.*stock Android/i);
+      }
+    }
+
     const lockedReport = evaluatePreflight({
       ...baseInput,
       device: xun,

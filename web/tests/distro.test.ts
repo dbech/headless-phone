@@ -7,11 +7,12 @@ import { getDeviceProfile, getEffectiveVerificationStatus } from "../src/types/d
 import { createInitialImageFlowState, imageFlowReducer, imageSelectionProblem } from "../src/types/image-selection";
 
 const profile = { KERNEL_BACKEND: "mainline", SUPPORTED_DISTROS: "debian arch" };
-const verified = { ...profile, ARCH_VERIFICATION_STATUS: "verified" };
+const verified = { ...profile, ARCH_VERIFICATION_STATUS: "verified", DEVICE_KERNEL_COMMIT: "a".repeat(40) };
 
 describe("per-OS device verification", () => {
   it("parses panel variants and literal OS flags, preserving the Debian-only default", () => {
     expect(buildDeviceProfile("fake", {}).supportedDistros).toEqual(["debian"]);
+    expect(() => buildDeviceProfile("fake-arch", { DEVICE_CODENAME: "fake-arch" })).toThrow(/-arch.*reserved/);
     const device = buildDeviceProfile("xun", {
       ...profile,
       DTB_FILES: "qcom/sm6225-xiaomi-xun.dtb",
@@ -56,16 +57,40 @@ describe("per-OS device verification", () => {
     const evidence = {
       verified_on_real_hardware: true, verified_date: "2026-12-01", verified_by: "fixture",
       hardware_units: "synthetic", kernel_release: "7.2", notes: "Simulated checks", required_checks: checks,
+      kernel_backend: "mainline", kernel_commit: verified.DEVICE_KERNEL_COMMIT, is_ab_device: true,
+      boot_header_version: 4, has_init_boot: false, has_vendor_boot: true, has_vendor_kernel_boot: false,
+      has_dtbo: true, avb_hash_footer: false, bootctrl_backend: "none", bootctrl_allow_slot_switch: false,
+      fastboot_product: "xun", bootloader_versions: ["bl-1"],
     };
     const write = (arch?: unknown, device = "xun") => fs.writeFileSync(
       path.join(devDir, "hardware-verification.json"),
-      JSON.stringify({ schema_version: 1, device, distros: { arch } })
+      JSON.stringify({ schema_version: 1, device, bootloader_versions: ["bl-1"], distros: { arch } })
     );
     try {
       expect(sync(profile).distroVerificationStatus.arch).toBe("experimental");
       expect(() => sync()).toThrow(/hardware-verification.json/);
       write();
       expect(() => sync()).toThrow(/distros.arch/);
+      const mismatches = {
+        kernel_backend: "grapheneos-6.1", kernel_commit: "b".repeat(40), is_ab_device: false,
+        boot_header_version: 3, has_init_boot: true, has_vendor_boot: false, has_vendor_kernel_boot: true,
+        has_dtbo: false, avb_hash_footer: true, bootctrl_backend: "gpt-ab", bootctrl_allow_slot_switch: true,
+        fastboot_product: "other", bootloader_versions: ["TBD"],
+      };
+      for (const [key, value] of Object.entries(mismatches)) {
+        for (const invalid of [undefined, value]) {
+          write({ ...evidence, [key]: invalid });
+          expect(() => sync()).toThrow(key);
+        }
+      }
+      for (const versions of [[], [""], [42]]) {
+        write({ ...evidence, bootloader_versions: versions });
+        expect(() => sync()).toThrow(/bootloader_versions/);
+      }
+      write({ ...evidence, bootctrl_backend: "gpt-ab", bootctrl_allow_slot_switch: true,
+        required_checks: { ...checks, ab_bootctrl_verified: true, cross_slot_ota_verified: true } });
+      expect(() => sync({ ...verified, BOOTCTRL_BACKEND: "gpt-ab", BOOTCTRL_ALLOW_BOOTLOADERS: "bl-1,bl-2" }))
+        .toThrow(/exactly match.*bootloader_versions/);
       for (const [key, expected] of Object.entries(checks)) {
         write({ ...evidence, required_checks: { ...checks, [key]: !expected } });
         expect(() => sync()).toThrow(key);

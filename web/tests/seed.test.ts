@@ -96,6 +96,38 @@ describe("Arch first boot", () => {
   };
   const arch = { distro: "arch" } as const;
 
+  it("blocks WPA3-only clients on xun by codename or SoC without blocking hotspots or other boards", () => {
+    const cfg = { ...client, wifiSecurity: "wpa3" as const };
+    for (const device of [{ deviceCodename: "xun" }, { deviceSoc: "SM6225" }]) {
+      for (const distro of ["debian", "arch"] as const) {
+        const options = { ...device, distro };
+        expect(() => buildNoCloudSeed(cfg, options)).toThrow(/WCN3990.*802\.11w.*WPA3-only.*transition or Open/);
+        expect(validateHeadlessConfig({ ...cfg, wifiMode: "ap" }, options).valid).toBe(true);
+        expect(validateHeadlessConfig(client, options).valid).toBe(true);
+        expect(validateHeadlessConfig({ ...cfg, wifiSecurity: "open" }, options).valid).toBe(true);
+      }
+    }
+    expect(validateHeadlessConfig(cfg, { deviceSoc: "gs101" }).valid).toBe(true);
+  });
+
+  it("requires a usable local Plasma login unless autologin is enabled", () => {
+    const cfg = createDefaultConfig();
+    cfg.customize = true;
+    cfg.sshKeysText = VALID_ED25519;
+    cfg.kdeDesktop = { enabled: true, autologin: false, pinnedRef: "v1.0.0", pinnedArchiveSha256: "a".repeat(64) };
+    const options = { ...arch, kdeDesktopSupported: true, imageFactoryUser: "admin" };
+    expect(validateHeadlessConfig(cfg, options).valid).toBe(true);
+    expect(() => buildNoCloudSeed({ ...cfg, password: "   " }, options)).toThrow(/local password/);
+    expect(validateHeadlessConfig({ ...cfg, disablePasswordAuth: true, lockFactoryPassword: false }, options).valid).toBe(true);
+    expect(() => buildNoCloudSeed({ ...cfg, disablePasswordAuth: true }, options)).toThrow(/local password.*KDE Plasma/);
+    expect(() => buildNoCloudSeed(cfg, { ...options, imageFactoryUser: null })).toThrow(/local password/);
+    cfg.username = "operator";
+    expect(() => buildNoCloudSeed(cfg, options)).toThrow(/local password/);
+    expect(() => buildNoCloudSeed({ ...cfg, password: "   " }, options)).toThrow(/local password/);
+    cfg.kdeDesktop.autologin = true;
+    expect(validateHeadlessConfig(cfg, options).valid).toBe(true);
+  });
+
   it("writes only private NetworkManager keyfiles, preserves PMF defaults and masks secrets", () => {
     const seed = buildNoCloudSeed(client, arch);
     const data = seed["user-data"];
@@ -154,6 +186,7 @@ describe("Arch first boot", () => {
     cfg.customize = true;
     cfg.username = "operator";
     cfg.sshKeysText = VALID_ED25519;
+    cfg.password = "fixture";
     cfg.kdeDesktop.enabled = true;
     const allowed = { ...arch, kdeDesktopSupported: true };
     expect(() => buildNoCloudSeed(cfg, allowed)).toThrow(/pinned release/);

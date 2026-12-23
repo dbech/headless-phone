@@ -16,6 +16,39 @@ afterEach(() => {
 });
 
 const raven = getDeviceProfile("raven")!;
+
+it.each(["arch", "debian"] as const)("guides unseeded xun users through USB serial on %s", (selectedDistro) => {
+  render(
+    <InstallStep
+      device={getDeviceProfile("xun")!}
+      releases={[]}
+      imageSelection={{ ...createInitialImageSelection(), mode: "local", selectedDistro }}
+      config={createDefaultConfig()}
+      preflight={null}
+      preflightGatesSatisfied={true}
+      targetSlot="b"
+      client={new WebUsbFastbootClient()}
+      workerClient={() => ({}) as ImagePipelineClient}
+      onAbortWorker={vi.fn()}
+      onSweepScratch={vi.fn(async () => undefined)}
+      logs={[]}
+      outcome={{
+        slot: "b", flashedPartitions: ["userdata"], rebooted: true, seedInjected: false,
+        factoryUser: "admin", fallbackHostname: null,
+      }}
+      onFlashingChange={vi.fn()}
+      onAppendLog={vi.fn()}
+      onUncertainDisconnect={vi.fn()}
+      onComplete={vi.fn()}
+      onBack={vi.fn()}
+      onReset={vi.fn()}
+    />
+  );
+  expect(screen.getByText("/dev/ttyACM0")).toBeTruthy();
+  expect(screen.queryByText(/Ethernet/)).toBeNull();
+  expect(Boolean(screen.queryByText(/nmcli device wifi connect .* --ask/))).toBe(selectedDistro === "arch");
+});
+
 const rangoFixture: DeviceProfile = getDeviceProfile("rango") ?? {
   codename: "rango",
   name: "Google Pixel 10 Pro Fold",

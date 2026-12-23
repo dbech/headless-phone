@@ -747,6 +747,7 @@ export function buildNoCloudSeed(
   cfg: HeadlessConfig,
   options?: {
     instanceId?: string;
+    deviceCodename?: string;
     deviceSoc?: string;
     allowedCameraIds?: string[];
     frigateSupported?: boolean;
@@ -762,6 +763,7 @@ export function buildNoCloudSeed(
   }
 ): NoCloudSeedFiles {
   const validation = validateHeadlessConfig(cfg, {
+    deviceCodename: options?.deviceCodename,
     deviceSoc: options?.deviceSoc,
     allowedCameraIds: options?.allowedCameraIds,
     frigateSupported: options?.frigateSupported,

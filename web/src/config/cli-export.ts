@@ -153,6 +153,7 @@ export function buildFlashPyNodeYaml(
     supportsChargeLimit?: boolean;
     selectedReleaseTag?: string | null;
     device?: Pick<DeviceProfile, "soc" | "cameras"> & {
+      codename?: string;
       supportsFrigate?: boolean;
       supportsKismet?: boolean;
       supportsKdeDesktop?: boolean;
@@ -163,6 +164,7 @@ export function buildFlashPyNodeYaml(
   const mask = Boolean(options?.maskSecrets);
   const dev = options?.device;
   const validation = validateHeadlessConfig(cfg, {
+    deviceCodename: dev?.codename,
     deviceSoc: dev?.soc,
     allowedCameraIds: dev?.cameras.map((c) => c.id),
     frigateSupported: dev ? supportsFrigatePreset(dev) : undefined,
@@ -188,7 +190,7 @@ export function buildFlashPyNodeYaml(
     lines.push("# For full fidelity, flash via Chromium WebUSB or use the exported meta-data/user-data/network-config files.");
   }
 
-  if (options?.distro === "arch") lines.push("distro: arch");
+  lines.push(`distro: ${options?.distro ?? "debian"}`);
   if (cfg.hostname.trim()) {
     lines.push(`hostname: ${yamlScalar(cfg.hostname.trim())}`);
   }
@@ -284,7 +286,8 @@ export interface LocalCliImageSelection {
 export function buildFlashPyCliCommands(params: {
   device: string;
   distro?: Distro;
-  slot: "a" | "b";
+  /** Null when selecting a test slot requires live fastboot information. */
+  slot: "a" | "b" | null;
   customize: boolean;
   vbmetaMode?: VbmetaMode;
   includeVbmeta?: boolean;
@@ -305,6 +308,14 @@ export function buildFlashPyCliCommands(params: {
     (params.customVbmetaFileName ?? params.vbmetaFileName ?? local?.vbmetaFileName ?? "").trim() || null;
 
   const cmds: string[] = ["set -euo pipefail", ""];
+  if (slot === null) {
+    cmds.push(
+      "# Check fastboot getvar current-slot. Never overwrite the stock Android fallback.",
+      "# For a reinstall, reuse your existing test slot even if it is now active.",
+      'TEST_SLOT="${TEST_SLOT:?Set TEST_SLOT to a or b (the inactive slot for a first install)}"',
+      ""
+    );
+  }
   let stepNum = 1;
   let bootDirArg = '"$BOOT_DIR"';
 
@@ -448,8 +459,8 @@ export function buildFlashPyCliCommands(params: {
     `python3 tools/flash.py \\`,
     `  --boot-dir ${bootDirArg} \\`,
     `  --device ${device} \\`,
-    ...(includeUserdata && params.distro === "arch" ? ["  --distro arch \\"] : []),
-    `  --slot ${slot}${vbmetaArg}${userdataArg} \\`,
+    ...(includeUserdata ? [`  --distro ${params.distro ?? "debian"} \\`] : []),
+    `  --slot ${slot ?? '"$TEST_SLOT"'}${vbmetaArg}${userdataArg} \\`,
     "  --reboot \\",
     "  --dry-run"
   );

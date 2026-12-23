@@ -316,12 +316,7 @@ function expectedKernelCommit(kernelBackend, parsed) {
   return (parsed.DEVICE_KERNEL_COMMIT || parsed.MAINLINE_KERNEL_COMMIT || "").trim();
 }
 
-/**
- * Enforce the real-hardware verification gate before allowing `verificationStatus === "verified"`.
- * Mirrors `tools/verify_device_profiles.py` and additionally requires A/B (`isAb === true`) for
- * website promotion since `web/src/fastboot/preflight.ts` requires `slot-count === 2`.
- */
-export function validateHardwareVerificationRecord(
+function validateHardwareBindings(
   record,
   {
     codename,
@@ -337,22 +332,10 @@ export function validateHardwareVerificationRecord(
     bootctrlBackend,
     bootctrlAllowSlotSwitch,
     allowedBootloaders,
-    allowedAblSha256 = [],
-    allowedXblSha256 = [],
     isAb,
   }
 ) {
   const errors = [];
-  if (!record || typeof record !== "object" || Array.isArray(record)) {
-    return [`${codename}: hardware-verification.json must be a JSON object`];
-  }
-
-  if (typeof record.schema_version !== "number" || !Number.isInteger(record.schema_version) || record.schema_version !== 1) {
-    errors.push(`${codename}: hardware-verification.json schema_version must be integer 1`);
-  }
-  if (typeof record.device !== "string" || record.device.trim() !== codename) {
-    errors.push(`${codename}: hardware-verification.json device must be a string matching '${codename}'`);
-  }
   if (record.verified_on_real_hardware !== true) {
     errors.push(`${codename}: hardware-verification.json verified_on_real_hardware must be true`);
   }
@@ -454,6 +437,48 @@ export function validateHardwareVerificationRecord(
       }
     });
   }
+
+  if (isAb && bootctrlBackend !== "none") {
+    if (!allowedBootloaders.length) {
+      errors.push(`${codename}: verified device with BOOTCTRL_BACKEND="${bootctrlBackend}" must pin at least one bootloader in BOOTCTRL_ALLOW_BOOTLOADERS`);
+    }
+    if (allowedBootloaders.length && testedBootloaders.length) {
+      const allowedSet = new Set(allowedBootloaders);
+      const testedSet = new Set(testedBootloaders);
+      const untested = [...allowedSet].filter((b) => !testedSet.has(b));
+      const missingInEnv = [...testedSet].filter((b) => !allowedSet.has(b));
+      if (untested.length || missingInEnv.length) {
+        errors.push(
+          `${codename}: BOOTCTRL_ALLOW_BOOTLOADERS must exactly match hardware-tested bootloader_versions`
+        );
+      }
+    }
+  } else if (bootctrlBackend === "none" && allowedBootloaders.length > 0) {
+    errors.push(`${codename}: device with BOOTCTRL_BACKEND="none" must keep BOOTCTRL_ALLOW_BOOTLOADERS empty`);
+  }
+
+  return errors;
+}
+
+/**
+ * Enforce the real-hardware verification gate before allowing `verificationStatus === "verified"`.
+ * Mirrors `tools/verify_device_profiles.py` and additionally requires A/B (`isAb === true`) for
+ * website promotion since `web/src/fastboot/preflight.ts` requires `slot-count === 2`.
+ */
+export function validateHardwareVerificationRecord(record, profile) {
+  const { codename, isAb, bootctrlBackend, bootctrlAllowSlotSwitch, allowedAblSha256, allowedXblSha256 } = profile;
+  const errors = [];
+  if (!record || typeof record !== "object" || Array.isArray(record)) {
+    return [`${codename}: hardware-verification.json must be a JSON object`];
+  }
+
+  if (typeof record.schema_version !== "number" || !Number.isInteger(record.schema_version) || record.schema_version !== 1) {
+    errors.push(`${codename}: hardware-verification.json schema_version must be integer 1`);
+  }
+  if (typeof record.device !== "string" || record.device.trim() !== codename) {
+    errors.push(`${codename}: hardware-verification.json device must be a string matching '${codename}'`);
+  }
+  errors.push(...validateHardwareBindings(record, profile));
 
   const checks = record.required_checks;
   if (!checks || typeof checks !== "object" || Array.isArray(checks)) {
@@ -565,20 +590,6 @@ export function validateHardwareVerificationRecord(
       errors.push(`${codename}: non-A/B device must keep BOOTCTRL_ALLOW_ABL_SHA256, BOOTCTRL_ALLOW_XBL_SHA256, abl_sha256, and xbl_sha256 empty`);
     }
   } else if (bootctrlBackend !== "none") {
-    if (!allowedBootloaders.length) {
-      errors.push(`${codename}: verified device with BOOTCTRL_BACKEND="${bootctrlBackend}" must pin at least one bootloader in BOOTCTRL_ALLOW_BOOTLOADERS`);
-    }
-    if (allowedBootloaders.length && testedBootloaders.length) {
-      const allowedSet = new Set(allowedBootloaders);
-      const testedSet = new Set(testedBootloaders);
-      const untested = [...allowedSet].filter((b) => !testedSet.has(b));
-      const missingInEnv = [...testedSet].filter((b) => !allowedSet.has(b));
-      if (untested.length || missingInEnv.length) {
-        errors.push(
-          `${codename}: BOOTCTRL_ALLOW_BOOTLOADERS must exactly match hardware-tested bootloader_versions`
-        );
-      }
-    }
     if (ablHashesEnv.length || testedAblHashes.length || xblHashesEnv.length || testedXblHashes.length) {
       if (!arraysEqual(ablHashesEnv, testedAblHashes)) {
         errors.push(
@@ -602,9 +613,6 @@ export function validateHardwareVerificationRecord(
       }
     }
   } else {
-    if (allowedBootloaders.length > 0) {
-      errors.push(`${codename}: device with BOOTCTRL_BACKEND="none" must keep BOOTCTRL_ALLOW_BOOTLOADERS empty`);
-    }
     if (ablHashesEnv.length > 0 || testedAblHashes.length > 0 || xblHashesEnv.length > 0 || testedXblHashes.length > 0) {
       errors.push(`${codename}: device with BOOTCTRL_BACKEND="none" must keep BOOTCTRL_ALLOW_ABL_SHA256, BOOTCTRL_ALLOW_XBL_SHA256, abl_sha256, and xbl_sha256 empty`);
     }
@@ -767,30 +775,18 @@ function parsePanelVariants(parsed) {
   return variants;
 }
 
-export function validateArchVerificationRecord(record, { codename, isAb, bootctrlBackend, bootctrlAllowSlotSwitch, allowedBootloaders }) {
+export function validateArchVerificationRecord(record, profile) {
+  const { codename, isAb, bootctrlBackend, bootctrlAllowSlotSwitch } = profile;
   const arch = record?.distros?.arch;
-  if (!isAb) throw new Error("Arch WebUSB verification requires an A/B device");
+  if (isAb !== true) throw new Error("Arch WebUSB verification requires an A/B device");
   if (record?.schema_version !== 1 || record.device !== codename) {
     throw new Error("Arch hardware-verification.json must have schema_version 1 and match device " + codename);
   }
-  if (arch?.verified_on_real_hardware !== true) {
-    throw new Error("hardware-verification.json requires distros.arch.verified_on_real_hardware=true");
+  if (!arch || typeof arch !== "object" || Array.isArray(arch)) {
+    throw new Error("hardware-verification.json requires a distros.arch object");
   }
-  for (const key of ["verified_date", "verified_by", "hardware_units", "kernel_release", "notes"]) {
-    const value = arch[key];
-    if (typeof value !== "string" || !value.trim() || PLACEHOLDER_RE.test(value) ||
-        (key === "verified_date" && !isValidIsoDate(value))) {
-      throw new Error("Invalid or missing distros.arch." + key);
-    }
-  }
-  if (bootctrlBackend !== "none") {
-    const tested = arch.bootloader_versions === undefined ? record.bootloader_versions : arch.bootloader_versions;
-    if (!Array.isArray(tested) || !tested.length ||
-        !tested.every((v) => typeof v === "string" && v.trim() && allowedBootloaders.includes(v.trim())) ||
-        new Set(tested.map((v) => v.trim())).size !== new Set(allowedBootloaders).size) {
-      throw new Error("distros.arch bootloader_versions must match BOOTCTRL_ALLOW_BOOTLOADERS");
-    }
-  }
+  const errors = validateHardwareBindings(arch, profile);
+  if (errors.length) throw new Error("distros.arch: " + errors.join("\n"));
   const checks = {
     bootloader_unlocked: true,
     stage1_initramfs_boot: true,
@@ -813,6 +809,9 @@ export function validateArchVerificationRecord(record, { codename, isAb, bootctr
 export function buildDeviceProfile(dirName, parsed, options = {}) {
   const { devDir = null, enforceGate = false, repoRoot = REPO_ROOT } = options || {};
   const codename = parsed.DEVICE_CODENAME || dirName;
+  if (codename.endsWith("-arch")) {
+    throw new Error(`DEVICE_CODENAME '${codename}' ends in -arch, reserved for Arch rootfs images`);
+  }
   if (enforceGate && codename !== dirName) {
     throw new Error(`Device codename mismatch in devices/${dirName}/device.env: '${codename}' !== '${dirName}'`);
   }
@@ -935,30 +934,31 @@ export function buildDeviceProfile(dirName, parsed, options = {}) {
         throw new Error("hardware-verification.json distros may only contain a distros.arch object");
       }
     }
+    const profile = {
+      codename,
+      fastbootProducts,
+      kernelBackend,
+      expectedKernelCommit: expectedKernelCommit(kernelBackend, parsed),
+      bootHeaderVersion,
+      hasInitBoot,
+      hasVendorBoot,
+      hasVendorKernelBoot,
+      hasDtbo,
+      avbHashFooter,
+      bootctrlBackend,
+      bootctrlAllowSlotSwitch,
+      allowedBootloaders,
+      allowedAblSha256,
+      allowedXblSha256,
+      isAb,
+    };
     if (archStatus === "verified") {
-      validateArchVerificationRecord(record, { codename, isAb, bootctrlBackend, bootctrlAllowSlotSwitch, allowedBootloaders });
+      validateArchVerificationRecord(record, profile);
     } else if (record?.distros?.arch?.verified_on_real_hardware === true) {
       throw new Error("distros.arch.verified_on_real_hardware conflicts with experimental ARCH_VERIFICATION_STATUS");
     }
     if (rawVerStatus === "verified") {
-      const gateErrors = validateHardwareVerificationRecord(record, {
-        codename,
-        fastbootProducts,
-        kernelBackend,
-        expectedKernelCommit: expectedKernelCommit(kernelBackend, parsed),
-        bootHeaderVersion,
-        hasInitBoot,
-        hasVendorBoot,
-        hasVendorKernelBoot,
-        hasDtbo,
-        avbHashFooter,
-        bootctrlBackend,
-        bootctrlAllowSlotSwitch,
-        allowedBootloaders,
-        allowedAblSha256,
-        allowedXblSha256,
-        isAb,
-      });
+      const gateErrors = validateHardwareVerificationRecord(record, profile);
       if (gateErrors.length > 0) {
         throw new Error(`Hardware-verification gate failed for '${codename}':\n  - ${gateErrors.join("\n  - ")}`);
       }

@@ -183,15 +183,19 @@ export function evaluatePreflight(input: PreflightEvalInput): PreflightReport {
   let recommendedSlot: SlotName;
   if (device.preferDefaultSlot) {
     recommendedSlot = device.defaultSlot;
-  } else if (
-    device.preferInactiveSlot &&
-    input.currentSlot &&
-    input.slots[input.currentSlot]?.successful.toLowerCase() === "yes"
-  ) {
-    // Install next to a stock slot that boots. An active slot not marked successful is the
-    // Stage 1 test slot itself (BOOTCTRL_BACKEND=none never marks it): stay on it, so a
-    // second install does not overwrite the stock slot.
-    recommendedSlot = input.currentSlot === "a" ? "b" : "a";
+  } else if (device.preferInactiveSlot && input.currentSlot) {
+    const inactive = input.currentSlot === "a" ? "b" : "a";
+    const activeSuccess = input.slots[input.currentSlot]?.successful?.trim().toLowerCase();
+    const inactiveSuccess = input.slots[inactive]?.successful?.trim().toLowerCase();
+    // Stage 1 leaves its slot explicitly unsuccessful. Missing metadata cannot establish that.
+    if (![activeSuccess, inactiveSuccess].every((value) => value === "yes" || value === "no")) {
+      recommendedSlot = inactive;
+      warnings.push(
+        "Fastboot slot-successful metadata was unavailable for one or both slots. Verify which slot holds stock Android before flashing. Keep that fallback slot untouched."
+      );
+    } else {
+      recommendedSlot = activeSuccess === "no" ? input.currentSlot : inactive;
+    }
   } else {
     recommendedSlot = input.currentSlot ?? device.defaultSlot;
   }

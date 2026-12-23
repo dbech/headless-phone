@@ -4,6 +4,7 @@ import {
   DEFAULT_WIFI_AP_IP_CIDR,
   expectedFactoryUserForRelease,
   FACTORY_USER,
+  isXun,
   LEGACY_FACTORY_USER,
   parseApIpv4Cidr,
   resolveTargetUsername,
@@ -357,6 +358,7 @@ export function InstallStep(props: Props) {
         const deviceSupportsInternalCameras = supportsFrigateInternalCamera(device);
         const seedFiles = config.customize
           ? buildNoCloudSeed(config, {
+              deviceCodename: device.codename,
               deviceSoc: device.soc,
               allowedCameraIds: device.cameras.map((c) => c.id),
               frigateSupported: deviceSupportsFrigate,
@@ -815,6 +817,9 @@ function Completion({ device, releases, imageSelection, config, outcome, onReset
       : (outcome.fallbackHostname ?? `${device.codename}-<serial>`);
   const sshCmd = `ssh ${user}@${host}.local`;
   const isWifiAp = seeded && config.wifiEnabled && config.wifiMode === "ap";
+  const useSerial = !bootOnly && isXun(device.codename, device.soc) && !(seeded && config.wifiEnabled);
+  const serialLocked = seeded && !config.password &&
+    (user !== unseededUser || (config.disablePasswordAuth && config.lockFactoryPassword));
   const parsedAp = isWifiAp ? parseApIpv4Cidr(config.wifiApIpCidr) : null;
   const apIp = parsedAp && parsedAp.ok ? parsedAp.value.ip : DEFAULT_WIFI_AP_IP_CIDR.split("/")[0]!;
 
@@ -858,7 +863,27 @@ function Completion({ device, releases, imageSelection, config, outcome, onReset
       <section className="border-t border-line pt-6">
         <h2 className="mb-3 text-base font-semibold">{bootOnly ? "Next steps" : "First boot"}</h2>
         <ul className="list-disc space-y-2 pl-5 text-sm text-muted marker:text-faint">
-          {bootOnly ? null : seeded ? (
+          {bootOnly ? null : useSerial && serialLocked ? (
+            <li>
+              This account has no local password for the USB serial console. To connect, provision Wi-Fi or set a
+              local password in first-boot settings before reinstalling.
+            </li>
+          ) : useSerial ? (
+            <>
+              <li>
+                Connect the tablet to a computer and open the USB serial recovery console on <code>/dev/ttyACM0</code>{" "}
+                or the corresponding COM port. Log in as <code>{user}</code>
+                {seeded && config.password
+                  ? " with your configured password."
+                  : <> / <code>headless</code> and change the password with <code>passwd</code>.</>}
+              </li>
+              <li>
+                {imageSelection.selectedDistro === "arch" ? (
+                  <>Join Wi-Fi with <code>sudo nmcli device wifi connect "YourNetwork" --ask</code>, then use SSH.</>
+                ) : "Configure Wi-Fi with Netplan before using SSH."}
+              </li>
+            </>
+          ) : seeded ? (
             isWifiAp ? (
               <li>
                 The phone broadcasts Wi-Fi AP “{config.wifiSsid.trim()}” (<code>{apIp}</code>) with DHCP. Connect to it
@@ -879,10 +904,12 @@ function Completion({ device, releases, imageSelection, config, outcome, onReset
               </li>
             </>
           )}
-          <li>
-            Not on the network? Plug it into a computer: a serial console appears as <code>/dev/ttyACM0</code> or a COM
-            port.
-          </li>
+          {!useSerial && (
+            <li>
+              Not on the network? Plug it into a computer: a serial console appears as <code>/dev/ttyACM0</code> or a COM
+              port.
+            </li>
+          )}
           <li>{device.fastbootReturnHint}</li>
           {config.customize && supportsFrigatePreset(device) && config.frigate.enabled && seeded && (
             <li>

@@ -32,6 +32,7 @@ interface Props {
   config: HeadlessConfig;
   imageSelection: ImageSelectionState;
   targetSlot: SlotName;
+  slotConfirmed?: boolean;
   frigateSupported: boolean;
   selectedReleaseTag?: string | null;
 }
@@ -45,6 +46,7 @@ export function CliExportDialog({
   config,
   imageSelection,
   targetSlot,
+  slotConfirmed = false,
   frigateSupported,
   selectedReleaseTag,
 }: Props) {
@@ -66,6 +68,7 @@ export function CliExportDialog({
   const frigateInternalCameraSupported = supportsFrigateInternalCamera(device);
   const seedOptions = useMemo(
     () => ({
+      deviceCodename: device.codename,
       deviceSoc: device.soc,
       allowedCameraIds: device.cameras.map((c) => c.id),
       frigateSupported: effectiveFrigateSupported,
@@ -77,6 +80,7 @@ export function CliExportDialog({
       selectedReleaseTag,
     }),
     [
+      device.codename,
       device.soc,
       device.cameras,
       device.supportsChargeLimit,
@@ -163,7 +167,7 @@ export function CliExportDialog({
     ? buildFlashPyCliCommands({
         device: device.codename,
         distro,
-        slot: targetSlot,
+        slot: device.preferInactiveSlot && !slotConfirmed ? null : targetSlot,
         customize,
         vbmetaMode,
         customVbmetaFileName,

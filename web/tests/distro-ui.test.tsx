@@ -2,15 +2,54 @@
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import App from "../src/App";
+import { CliExportDialog } from "../src/components/CliExport";
 import * as environment from "../src/components/Environment";
+import { createDefaultConfig } from "../src/config/schema";
 import { WebUsbFastbootClient } from "../src/fastboot/client";
 import * as preflight from "../src/fastboot/preflight";
-import { DEVICE_CATALOG } from "../src/types/devices";
+import { DEVICE_CATALOG, getDeviceProfile } from "../src/types/devices";
+import { createInitialImageSelection } from "../src/types/image-selection";
 
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
+});
+
+it("switches a WPA3 client to transition mode on xun and preserves WPA3 for hotspots", async () => {
+  vi.stubGlobal("fetch", async () => Response.json({ releases: [] }));
+  render(<App />);
+  fireEvent.click(screen.getByText("Image options"));
+  fireEvent.click(screen.getByLabelText(/Show experimental devices/i));
+  fireEvent.click(screen.getByRole("switch", { name: /^Wi-Fi/ }));
+  const security = screen.getByLabelText("Security") as HTMLSelectElement;
+  const wpa3 = () => within(security).getByRole("option", { name: "WPA3 only" }) as HTMLOptionElement;
+  fireEvent.change(security, { target: { value: "wpa3" } });
+  expect(security.value).toBe("wpa3");
+  fireEvent.change(screen.getByLabelText("Phone"), { target: { value: "xun" } });
+  expect(security.value).toBe("wpa2");
+  expect(wpa3().disabled).toBe(true);
+  expect(await screen.findByText(/WCN3990 cannot receive/)).toBeTruthy();
+  const mode = screen.getByLabelText("Mode");
+  fireEvent.change(mode, { target: { value: "ap" } });
+  expect(wpa3().disabled).toBe(false);
+  fireEvent.change(security, { target: { value: "wpa3" } });
+  fireEvent.change(mode, { target: { value: "client" } });
+  expect(security.value).toBe("wpa2");
+});
+
+it("uses the live xun target only after preflight confirms it", () => {
+  HTMLDialogElement.prototype.showModal = function () { this.open = true; };
+  const props = {
+    open: true, onClose: vi.fn(), device: getDeviceProfile("xun")!, config: createDefaultConfig(),
+    imageSelection: createInitialImageSelection(), frigateSupported: false,
+  };
+  const { rerender } = render(<CliExportDialog {...props} targetSlot="b" />);
+  expect(screen.getByText(/--slot "\$TEST_SLOT"/)).toBeTruthy();
+  expect(screen.queryByText(/--slot b/)).toBeNull();
+  rerender(<CliExportDialog {...props} targetSlot="a" slotConfirmed />);
+  expect(screen.getByText(/--slot a/)).toBeTruthy();
+  expect(screen.queryByText(/TEST_SLOT/)).toBeNull();
 });
 
 it("selects Arch separately from verified Debian, resets KDE and requires consent after preflight", async () => {
@@ -74,6 +113,7 @@ it("selects Arch separately from verified Debian, resets KDE and requires consen
     const plasma = () => screen.getByRole("switch", { name: /KDE Plasma desktop/ }) as HTMLInputElement;
     fireEvent.click(plasma());
     expect((screen.getByLabelText(/Sign in to Plasma automatically/) as HTMLInputElement).checked).toBe(false);
+    expect(screen.getByText(/Plasma needs a local password/)).toBeTruthy();
     expect(await screen.findByText(/Source archive pinned/)).toBeTruthy();
     HTMLDialogElement.prototype.showModal = function () { this.open = true; };
     HTMLDialogElement.prototype.close = function () { this.open = false; };
