@@ -44,7 +44,6 @@ CORE_HARDWARE_CHECKS = (
 # never add new devices here (all newly promoted devices must pass every applicable Stage 7 check).
 PRE_GATE_GRANDFATHERED_CHECKS: dict[str, frozenset[str]] = {
     "rango": frozenset({"same_slot_ota_verified", "webusb_install_verified"}),
-    "pdx223": frozenset({"webusb_install_verified"}),
 }
 DOCS_VERIFIED_STATUS_LABELS = frozenset({"verified", "verified live"})
 DOCS_EXPERIMENTAL_STATUS_LABELS = frozenset(

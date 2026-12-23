@@ -2968,7 +2968,7 @@ describe("5-partition Header v4 (rango) & dynamic partition support", () => {
               docker_verified: true,
               ab_bootctrl_verified: true,
               same_slot_ota_verified: true,
-              webusb_install_verified: false,
+              webusb_install_verified: true,
               cross_slot_ota_verified: false,
             },
             notes: "Synthetic case-drift + abl_sha256/xbl_sha256 mismatch check",
@@ -3025,7 +3025,7 @@ describe("5-partition Header v4 (rango) & dynamic partition support", () => {
               docker_verified: true,
               ab_bootctrl_verified: true,
               same_slot_ota_verified: true,
-              webusb_install_verified: false,
+              webusb_install_verified: true,
               cross_slot_ota_verified: false,
             },
             notes: "Synthetic abl_sha256/xbl_sha256 null rejection check",
@@ -3081,7 +3081,7 @@ describe("5-partition Header v4 (rango) & dynamic partition support", () => {
               docker_verified: true,
               ab_bootctrl_verified: true,
               same_slot_ota_verified: true,
-              webusb_install_verified: false,
+              webusb_install_verified: true,
               cross_slot_ota_verified: false,
             },
             notes: "Synthetic unpaired abl_sha256 without xbl_sha256 rejection check",
@@ -3105,13 +3105,71 @@ describe("5-partition Header v4 (rango) & dynamic partition support", () => {
             isAb: true,
           },
         );
+        const pdxWebUsbBlocked = validateHardwareVerificationRecord(
+          {
+            schema_version: 1,
+            device: "pdx223",
+            verified_on_real_hardware: true,
+            verified_date: "2026-12-18",
+            verified_by: "test",
+            hardware_units: "Test unit",
+            kernel_backend: "mainline",
+            kernel_commit: "v7.3.8",
+            kernel_release: "7.3.8",
+            is_ab_device: true,
+            boot_header_version: 4,
+            has_init_boot: false,
+            has_vendor_boot: true,
+            has_vendor_kernel_boot: false,
+            has_dtbo: true,
+            avb_hash_footer: true,
+            bootctrl_backend: "gpt-ab",
+            bootctrl_allow_slot_switch: false,
+            fastboot_product: "XQ-CT72",
+            bootloader_versions: ["8450-0001_X_Boot_SM8450_LA2.0_U_205"],
+            abl_sha256: ["a".repeat(64)],
+            xbl_sha256: ["b".repeat(64)],
+            required_checks: {
+              bootloader_unlocked: true,
+              stage1_initramfs_boot: true,
+              debian_cold_boot_ssh: true,
+              networking_verified: true,
+              usb_recovery_console: true,
+              docker_verified: true,
+              ab_bootctrl_verified: true,
+              same_slot_ota_verified: true,
+              webusb_install_verified: false,
+              cross_slot_ota_verified: false,
+            },
+            notes: "Synthetic pdx223 ungrandfathered webusb check",
+          },
+          {
+            codename: "pdx223",
+            fastbootProducts: ["pdx223", "XQ-CT72"],
+            kernelBackend: "mainline",
+            expectedKernelCommit: "v7.3.8",
+            bootHeaderVersion: 4,
+            hasInitBoot: false,
+            hasVendorBoot: true,
+            hasVendorKernelBoot: false,
+            hasDtbo: true,
+            avbHashFooter: true,
+            bootctrlBackend: "gpt-ab",
+            bootctrlAllowSlotSwitch: false,
+            allowedBootloaders: ["8450-0001_X_Boot_SM8450_LA2.0_U_205"],
+            allowedAblSha256: ["a".repeat(64)],
+            allowedXblSha256: ["b".repeat(64)],
+            isAb: true,
+          },
+        );
         results.caseAndAblDriftBlocked =
           caseDriftErrors.some((e) => /BOOTCTRL_ALLOW_BOOTLOADERS must exactly match/.test(e)) &&
           caseDriftErrors.some((e) => /BOOTCTRL_ALLOW_ABL_SHA256 must exactly match/.test(e)) &&
           caseDriftErrors.some((e) => /BOOTCTRL_ALLOW_XBL_SHA256 must exactly match/.test(e)) &&
           nullAblErrors.some((e) => /abl_sha256 must be an array/.test(e)) &&
           nullAblErrors.some((e) => /xbl_sha256 must be an array/.test(e)) &&
-          unpairedErrors.some((e) => /same number of paired entries/.test(e));
+          unpairedErrors.some((e) => /same number of paired entries/.test(e)) &&
+          pdxWebUsbBlocked.some((e) => /webusb_install_verified/.test(e));
       } finally {
         fs.rmSync(tmp, { recursive: true, force: true });
       }

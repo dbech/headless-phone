@@ -357,8 +357,8 @@ class TestVerifyDeviceProfiles(unittest.TestCase):
                 errors = vdp.validate_device_profile_dir(dev_dir, base_versions, crosscheck_bash=False)
                 self.assertTrue(any(check in e for e in errors), f"expected {check} error, got: {errors}")
 
-    def test_pdx223_enforces_same_slot_ota_and_gpt_ab(self) -> None:
-        self.assertNotIn("same_slot_ota_verified", vdp.PRE_GATE_GRANDFATHERED_CHECKS.get("pdx223", frozenset()))
+    def test_pdx223_enforces_stage7_checks_and_gpt_ab(self) -> None:
+        self.assertNotIn("pdx223", vdp.PRE_GATE_GRANDFATHERED_CHECKS)
         base_versions = vdp.parse_env_file(
             (REPO_ROOT / "kernel" / "VERSIONS.env").read_text("utf-8"),
             strict=False,
@@ -370,16 +370,18 @@ class TestVerifyDeviceProfiles(unittest.TestCase):
         self.assertFalse(pdx_rec["bootctrl_allow_slot_switch"])
         self.assertTrue(pdx_rec["required_checks"]["ab_bootctrl_verified"])
         self.assertTrue(pdx_rec["required_checks"]["same_slot_ota_verified"])
+        self.assertTrue(pdx_rec["required_checks"]["webusb_install_verified"])
 
-        # Turning same_slot_ota_verified back to False must now fail closed on pdx223.
-        bad_rec = dict(pdx_rec)
-        bad_checks = dict(pdx_rec["required_checks"])
-        bad_checks["same_slot_ota_verified"] = False
-        bad_rec["required_checks"] = bad_checks
-        with tempfile.TemporaryDirectory() as td:
-            dev_dir = _write_synthetic_device(pathlib.Path(td), "pdx223", pdx_env, record=bad_rec)
-            errors = vdp.validate_device_profile_dir(dev_dir, base_versions, crosscheck_bash=False)
-            self.assertTrue(any("same_slot_ota_verified" in e for e in errors), errors)
+        # Turning same_slot_ota_verified or webusb_install_verified back to False must now fail closed on pdx223.
+        for check in ("same_slot_ota_verified", "webusb_install_verified"):
+            bad_rec = dict(pdx_rec)
+            bad_checks = dict(pdx_rec["required_checks"])
+            bad_checks[check] = False
+            bad_rec["required_checks"] = bad_checks
+            with tempfile.TemporaryDirectory() as td:
+                dev_dir = _write_synthetic_device(pathlib.Path(td), "pdx223", pdx_env, record=bad_rec)
+                errors = vdp.validate_device_profile_dir(dev_dir, base_versions, crosscheck_bash=False)
+                self.assertTrue(any(check in e for e in errors), f"expected {check} error, got: {errors}")
 
     def test_verified_none_bootctrl_ab_device_like_pdx223(self) -> None:
         base_versions = {"MAINLINE_KERNEL_COMMIT": "v7.3.8"}
@@ -713,9 +715,8 @@ class TestVerifyDeviceProfiles(unittest.TestCase):
             self.assertTrue(any("BOOTCTRL_ALLOW_ABL_SHA256 empty" in e for e in exp_errs), exp_errs)
             self.assertTrue(any("BOOTCTRL_ALLOW_XBL_SHA256 empty" in e for e in exp_errs), exp_errs)
 
-            # 5. pdx223 same_slot_ota_verified is no longer grandfathered (must be true).
-            self.assertNotIn("same_slot_ota_verified", vdp.PRE_GATE_GRANDFATHERED_CHECKS.get("pdx223", frozenset()))
-            self.assertIn("webusb_install_verified", vdp.PRE_GATE_GRANDFATHERED_CHECKS.get("pdx223", frozenset()))
+            # 5. pdx223 is no longer grandfathered (both same_slot_ota_verified and webusb_install_verified required).
+            self.assertNotIn("pdx223", vdp.PRE_GATE_GRANDFATHERED_CHECKS)
 
     def test_docs_table_and_ci_matrix_gates(self) -> None:
         with tempfile.TemporaryDirectory() as td:
