@@ -1137,6 +1137,17 @@ class TestHeadlessMarkBootOk(unittest.TestCase):
             self.assertFalse(ready)
             self.assertIn("ssh.service", reason)
 
+        # Arch ships sshd.service. Keep the same IP and carrier requirements.
+        def arch_run(cmd, **kwargs):
+            if cmd[0] == "systemctl":
+                return subprocess.CompletedProcess(cmd, 0 if cmd[-1] == "sshd.service" else 3)
+            return make_runner(0, [{"dev": "wlan0"}], [], ADDR_WLAN0_READY)(cmd, **kwargs)
+
+        with mock.patch.object(hmb.subprocess, "run", side_effect=arch_run):
+            ready, reason = hmb.check_network_and_ssh_ready()
+            self.assertTrue(ready)
+            self.assertIn("wlan0", reason)
+
         # ip addr non-zero -> not ready
         with mock.patch.object(hmb.subprocess, "run", side_effect=make_runner(0, [], [], [], addr_rc=1)):
             ready, reason = hmb.check_network_and_ssh_ready()

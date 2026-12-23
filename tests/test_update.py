@@ -4639,6 +4639,53 @@ class TestHeadlessUpdateBootAndPolicies(unittest.TestCase):
 
 
 class TestHeadlessUpdateSystemOverlay(unittest.TestCase):
+    def test_arch_connections_desktop_and_service_protection(self) -> None:
+        for path in (
+            "/etc/NetworkManager/system-connections/wlan0.nmconnection",
+            "/etc/sddm.conf.d/autologin.conf",
+            "/etc/systemd/system/kde-desktop-setup.service",
+            "/etc/headless-phone/distro",
+        ):
+            allowed, reason = hupd.validate_managed_path(path)
+            self.assertFalse(allowed)
+            self.assertIn("denylist", reason)
+        for unit in ("NetworkManager.service", "sshd.service"):
+            self.assertIn(unit, hupd.NEVER_RESTART_SERVICES)
+
+    def test_arch_release_discovery_status_and_cross_distro_refusal(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            h = FakeDeviceHarness(base / "node")
+            marker = h.root / "etc/headless-phone/distro"
+            names = ["headless-phone-system-raven.tar.zst", "headless-phone-system-raven-arch.tar.zst"]
+            release = {"tag_name": "v2", "assets": [{"name": n} for n in names]}
+            for distro, name in zip(("debian", "arch"), names):
+                if distro == "arch":
+                    marker.write_text("arch\n")
+                self.assertEqual(hupd.collect_status(h.ctx)["distro"], distro)
+                with mock.patch.object(hupd, "fetch_github_release", return_value=release), \
+                        contextlib.redirect_stdout(io.StringIO()) as output:
+                    self.assertEqual(hupd.main(["check", "--json"], ctx=h.ctx), 0)
+                self.assertEqual(json.loads(output.getvalue())["assets"]["system_bundle"], name)
+
+            make_system_bundle_tar(base, files={"/usr/local/bin/probe": (b"ok", "0755")})
+            tree = base / "sys-stage-v0.2.0"
+            # Legacy schema-1 bundles without a distro marker are Debian.
+            with self.assertRaisesRegex(hupd.UpdateError, "distro mismatch"):
+                hupd.validate_system_bundle_dir(tree, installed_device="raven", ctx=h.ctx)
+            manifest = tree / "system-manifest.json"
+            doc = json.loads(manifest.read_text())
+            doc["distro"] = "arch"
+            manifest.write_text(json.dumps(doc))
+            bundle = hupd.validate_system_bundle_dir(tree, installed_device="raven", ctx=h.ctx)
+            self.assertEqual(bundle["distro"], "arch")
+            marker.write_text("debian\n")
+            with self.assertRaisesRegex(hupd.UpdateError, "distro mismatch"):
+                hupd.validate_system_bundle_dir(tree, installed_device="raven", ctx=h.ctx)
+            marker.write_text("unknown\n")
+            with self.assertRaisesRegex(hupd.UpdateError, "unsupported distro"):
+                hupd.read_distro(h.ctx)
+
     def test_allowlist_denylist_path_traversal_and_symlink_escape_rejection(self) -> None:
         denied_paths = [
             "/home/pixel/.bashrc",

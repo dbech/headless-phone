@@ -1,0 +1,14 @@
+[Unit]
+Description=Create the pacman keyring for this device
+Before=cloud-config.service cloud-final.service
+ConditionPathExists=!/etc/pacman.d/gnupg/.populated
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/pacman-key --init
+ExecStart=/usr/bin/pacman-key --populate archlinuxarm
+ExecStart=/usr/bin/touch /etc/pacman.d/gnupg/.populated
+
+[Install]
+WantedBy=multi-user.target
