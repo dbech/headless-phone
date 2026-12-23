@@ -401,6 +401,8 @@ class TestAbiAndHelpers(unittest.TestCase):
         self.assertEqual(ctypes.sizeof(mfc.V4L2Control), 8)
         self.assertEqual(ctypes.sizeof(mfc.V4L2StreamParm), 204)
         self.assertEqual(ctypes.sizeof(mfc.V4L2EncoderCmd), 40)
+        self.assertEqual(ctypes.sizeof(mfc.V4L2Selection), 64)
+        self.assertEqual(mfc.V4L2Selection.width.offset, 20)
 
         # Verify ioctl numbers match _IOC(dir, type, nr, sizeof(struct))
         def _ioc(direction: int, typ: str, nr: int, size: int) -> int:
@@ -409,6 +411,7 @@ class TestAbiAndHelpers(unittest.TestCase):
         self.assertEqual(mfc.DMA_HEAP_IOCTL_ALLOC, _ioc(3, "H", 0, ctypes.sizeof(mfc.DmaHeapAllocationData)))
         self.assertEqual(mfc.VIDIOC_QUERYCAP, _ioc(2, "V", 0, ctypes.sizeof(mfc.V4L2Capability)))
         self.assertEqual(mfc.VIDIOC_G_FMT, _ioc(3, "V", 4, ctypes.sizeof(mfc.V4L2Format)))
+        self.assertEqual(mfc.VIDIOC_S_SELECTION, _ioc(3, "V", 95, ctypes.sizeof(mfc.V4L2Selection)))
         self.assertEqual(mfc.VIDIOC_S_FMT, _ioc(3, "V", 5, ctypes.sizeof(mfc.V4L2Format)))
         self.assertEqual(mfc.VIDIOC_REQBUFS, _ioc(3, "V", 8, ctypes.sizeof(mfc.V4L2RequestBuffers)))
         self.assertEqual(mfc.VIDIOC_QBUF, _ioc(3, "V", 15, ctypes.sizeof(mfc.V4L2Buffer)))
@@ -433,7 +436,7 @@ class TestAbiAndHelpers(unittest.TestCase):
         self.assertEqual(mfc.V4L2_MPEG_VIDEO_H264_PROFILE_BASELINE, 0)
         self.assertEqual(mfc.V4L2_MPEG_VIDEO_H264_PROFILE_MAIN, 2)
         self.assertEqual(mfc.V4L2_MPEG_VIDEO_H264_PROFILE_HIGH, 4)
-        self.assertEqual(mfc.V4L2_CID_MPEG_VIDEO_PREPEND_SPSPPS_TO_IDR, 0x00990A84)
+        self.assertEqual(mfc.V4L2_CID_MPEG_VIDEO_PREPEND_SPSPPS_TO_IDR, 0x00990900 + 644)
         self.assertEqual(mfc.V4L2_CID_MPEG_MFC_H264_FPS, 0x00992015)
         self.assertEqual(mfc.V4L2_CID_MPEG_MFC_H264_PREPEND_SPSPPS_TO_IDR, 0x0099202E)
         self.assertEqual(mfc.V4L2_CID_MPEG_MFC_VP8_FPS, 0x0099203D)
@@ -1720,6 +1723,56 @@ class TestMockedMfcEncodeLifecycle(unittest.TestCase):
                 )
             self.assertEqual(rc_def, 0)
             self.assertNotIn("WARNING:", err_default.getvalue())
+
+    def test_iris_nv12_negotiation_padded_geometry_and_drain(self) -> None:
+        width, height = 624, 360
+
+        class IrisDriver(_FakeMfcDriver):
+            def ioctl(self, fd, req, arg):
+                if req == mfc.VIDIOC_S_FMT and arg.type == mfc.V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE:
+                    mp = arg.fmt.pix_mp
+                    self.events.append(("RAW", (mp.pixelformat, mp.num_planes, mp.width, mp.height)))
+                    self.out_fmt_set = True
+                    self.width, self.height = mp.width, mp.height
+                    return 0
+                if req == mfc.VIDIOC_G_FMT:
+                    mp = arg.fmt.pix_mp
+                    mp.pixelformat, mp.num_planes = mfc.PIX_FMT_NV12, 1
+                    mp.width, mp.height = 640, 384
+                    mp.plane_fmt[0].bytesperline = 640 + self.stride_pad
+                    mp.plane_fmt[0].sizeimage = 640 * 384 * 3 // 2
+                    return 0
+                if req == mfc.VIDIOC_S_SELECTION:
+                    self.events.append(("CROP", (arg.type, arg.target, arg.width, arg.height)))
+                    return 0
+                if req == mfc.VIDIOC_S_PARM:
+                    tpf = arg.parm.output.timeperframe
+                    self.events.append(("RATE", (arg.type, tpf.numerator, tpf.denominator)))
+                if req == mfc.VIDIOC_QBUF and arg.type == mfc.V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE:
+                    plane = arg.m.planes[0]
+                    mm = self.mmaps_by_fd[plane.m.fd]
+                    self.events.append(("NV12", (arg.length, plane.bytesused, mm[640 * 384 : 640 * 384 + 2])))
+                return super().ioctl(fd, req, arg)
+
+        drv = IrisDriver(driver_name=b"iris_driver", card_name=b"Iris Encoder", stride_pad=0)
+        out = io.BytesIO()
+        with self._run_with_driver(drv):
+            with mfc.ExynosMfcEncoder(width, height, "h264", fps=25, device="/dev/video1") as enc:
+                enc.encode_frame(b"\x20" * (width * height) + b"\x89\x78" * (width * height // 4), out)
+                enc.flush(out)
+                self.assertEqual(enc.packets_emitted, 1)
+        self.assertEqual([v for k, v in drv.events if k == "RAW"], [(mfc.PIX_FMT_NV12, 1, width, height)])
+        self.assertIn(("CROP", (2, 0, width, height)), drv.events)
+        self.assertEqual(drv.ctrls_set[mfc.V4L2_CID_MPEG_VIDEO_PREPEND_SPSPPS_TO_IDR], 1)
+        self.assertNotIn(0x00990900 + 388, drv.ctrls_set)  # H264_P_FRAME_MAX_QP
+        self.assertEqual([v for k, v in drv.events if k == "RATE"], [(10, 1, 25), (9, 1, 25)])
+        self.assertIn(("NV12", (1, 640 * 384 * 3 // 2, b"\x89\x78")), drv.events)
+        self.assertEqual(drv.open_fds, set())
+
+        bad = IrisDriver(driver_name=b"iris_driver", card_name=b"Iris Encoder", stride_pad=-32)
+        with self._run_with_driver(bad), self.assertRaisesRegex(RuntimeError, "Invalid Iris NV12 layout"):
+            mfc.ExynosMfcEncoder(width, height, "h264", device="/dev/video1").open()
+        self.assertEqual(bad.open_fds, set())
 
     def test_single_plane_nv12_encoder_and_dynamic_v4l2_and_tensor_g5_discovery(self) -> None:
         self.assertNotIn(b"\r", SCRIPT_PATH.read_bytes(), "CRLF detected in mfc-encode")

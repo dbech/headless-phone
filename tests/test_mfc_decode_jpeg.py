@@ -40,8 +40,27 @@ jpg_mod = _load("headless_jpeg", JPG_PATH)
 class TestMfcDecodeHelpers(unittest.TestCase):
     def test_abi_struct_sizes(self) -> None:
         dec_mod.verify_v4l2_abi_sizes()
+        self.assertEqual(dec_mod.V4L2Event.u.offset, 8)
+        self.assertEqual(dec_mod.V4L2Event.timestamp.offset, 80)
+        self.assertEqual(dec_mod.VIDIOC_DQEVENT, 0x80885659)
+        self.assertEqual(dec_mod.VIDIOC_SUBSCRIBE_EVENT, 0x4020565A)
         self.assertEqual(dec_mod.fourcc_to_str(dec_mod.CODEC_FOURCC["av1"]), "AV01")
         self.assertEqual(dec_mod.fourcc_to_str(dec_mod.PIX_FMT_NV12_SINGLE), "NN12")
+
+    def test_iris_requires_resolution_event_before_allocating_capture(self) -> None:
+        def unrelated_event(fd, req, event):
+            self.assertEqual(req, dec_mod.VIDIOC_DQEVENT)
+            event.type = dec_mod.V4L2_EVENT_SOURCE_CHANGE
+            event.u.changes = 0
+
+        with (
+            mock.patch.object(dec_mod.select, "select", side_effect=[([], [], [11]), ([], [], [])]) as wait,
+            mock.patch.object(dec_mod, "_ioctl", side_effect=unrelated_event),
+            self.assertRaisesRegex(TimeoutError, "initial resolution"),
+        ):
+            dec_mod._wait_iris_resolution(11, dec_mod.time.monotonic() + 1)
+        self.assertEqual(wait.call_count, 2)
+        self.assertEqual(wait.call_args.args[:3], ([], [], [11]))
 
     def test_split_annexb_h264_groups_sps_pps_and_handles_multi_slice(self) -> None:
         sps = b"\x00\x00\x00\x01\x67\x42\x00\x1f"
@@ -147,9 +166,15 @@ class TestSmfcJpegHelpers(unittest.TestCase):
         expected = b"".join(r[:6] for r in y_rows[:4]) + b"".join(r[:6] for r in uv_rows[:2])
         self.assertEqual(nv12, expected)
 
-        # Mocked non-Exynos V4L2 M2M decoder (Qualcomm Venus): negotiates NV12 / NM12 + VIDIOC_DECODER_CMD(STOP)
-        for cap_fmt_name, cap_fcc, cap_planes in (("NV12", dec_mod.PIX_FMT_NV12, 1), ("NM12", dec_mod.PIX_FMT_NV12M, 2)):
-            with self.subTest(cap_fmt=cap_fmt_name):
+        for driver, cap_fmt_name, cap_fcc, cap_planes, failure in (
+            ("qcom-venus", "NV12", dec_mod.PIX_FMT_NV12, 1, None),
+            ("qcom-venus", "NM12", dec_mod.PIX_FMT_NV12M, 2, None),
+            ("iris_driver", "NV12", dec_mod.PIX_FMT_NV12, 1, None),
+            ("iris_driver", "NV12", dec_mod.PIX_FMT_NV12, 1, "P010"),
+            ("iris_driver", "NV12", dec_mod.PIX_FMT_NV12, 1, "V4L2_BUF_FLAG_ERROR"),
+        ):
+            with self.subTest(driver=driver, cap_fmt=cap_fmt_name, failure=failure):
+                iris = driver == "iris_driver"
                 next_fd = [200]
                 mmaps: dict[int, mmap.mmap] = {}
                 open_fds: set[int] = set()
@@ -173,6 +198,21 @@ class TestSmfcJpegHelpers(unittest.TestCase):
                     mmaps[fd] = mm
                     return mm
 
+                def fake_select(readers, writers, exceptional, timeout):
+                    self.assertTrue(iris)
+                    self.assertEqual(exceptional, [100])
+                    if not readers:
+                        self.assertEqual(writers, [])
+                        self.assertIn(("STREAMON", dec_mod.V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE), events)
+                        return [], [], [100]
+                    if not eos_received:
+                        self.assertEqual(writers, [100])
+                        self.assertEqual(pending_frames, 2)
+                        # Iris returns an input slot before any CAPTURE frame.
+                        return [], [100], []
+                    self.assertEqual(writers, [])
+                    return [100], [], []
+
                 def fake_ioctl(fd: int, req: int, arg: object) -> int:
                     nonlocal pending_frames, eos_received
                     if req == dec_mod.DMA_BUF_IOCTL_SYNC:
@@ -186,8 +226,20 @@ class TestSmfcJpegHelpers(unittest.TestCase):
                         return 0
                     if req == dec_mod.VIDIOC_QUERYCAP:
                         assert isinstance(arg, dec_mod.V4L2Capability)
-                        arg.driver = b"qcom-venus"
-                        arg.card = b"Qualcomm Venus"
+                        arg.driver = driver.encode()
+                        arg.card = b"Iris Decoder" if iris else b"Qualcomm Venus"
+                        return 0
+                    if req == dec_mod.VIDIOC_SUBSCRIBE_EVENT:
+                        self.assertTrue(iris)
+                        self.assertEqual(arg.type, dec_mod.V4L2_EVENT_SOURCE_CHANGE)
+                        self.assertFalse(queued_out)
+                        events.append(("SUBSCRIBE", arg.type))
+                        return 0
+                    if req == dec_mod.VIDIOC_DQEVENT:
+                        self.assertIn(("SUBSCRIBE", dec_mod.V4L2_EVENT_SOURCE_CHANGE), events)
+                        arg.type = dec_mod.V4L2_EVENT_SOURCE_CHANGE
+                        arg.u.changes = dec_mod.V4L2_EVENT_SRC_CH_RESOLUTION
+                        events.append(("DQEVENT", arg.type))
                         return 0
                     if req == dec_mod.VIDIOC_S_FMT:
                         assert isinstance(arg, dec_mod.V4L2Format)
@@ -198,9 +250,11 @@ class TestSmfcJpegHelpers(unittest.TestCase):
                         return 0
                     if req == dec_mod.VIDIOC_G_FMT:
                         assert isinstance(arg, dec_mod.V4L2Format)
+                        if iris:
+                            self.assertIn(("DQEVENT", dec_mod.V4L2_EVENT_SOURCE_CHANGE), events)
                         arg.fmt.pix_mp.width = 8
                         arg.fmt.pix_mp.height = 6
-                        arg.fmt.pix_mp.pixelformat = cap_fcc
+                        arg.fmt.pix_mp.pixelformat = dec_mod.fourcc("P010") if failure == "P010" else cap_fcc
                         arg.fmt.pix_mp.num_planes = cap_planes
                         arg.fmt.pix_mp.plane_fmt[0].bytesperline = 8
                         arg.fmt.pix_mp.plane_fmt[0].sizeimage = 8 * 6 * (3 // 2 if cap_planes == 1 else 1) if cap_planes == 2 else 8 * 6 * 3 // 2
@@ -226,6 +280,8 @@ class TestSmfcJpegHelpers(unittest.TestCase):
                         arg.count = 2
                         return 0
                     if req in (dec_mod.VIDIOC_STREAMON, dec_mod.VIDIOC_STREAMOFF):
+                        if req == dec_mod.VIDIOC_STREAMON:
+                            events.append(("STREAMON", arg.value))
                         return 0
                     if req == dec_mod.VIDIOC_QBUF:
                         assert isinstance(arg, dec_mod.V4L2Buffer)
@@ -244,14 +300,20 @@ class TestSmfcJpegHelpers(unittest.TestCase):
                     if req == dec_mod.VIDIOC_DQBUF:
                         assert isinstance(arg, dec_mod.V4L2Buffer)
                         if arg.type == dec_mod.V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE:
-                            if not queued_out:
+                            if not queued_out or (iris and pending_frames < 2):
                                 raise OSError(errno.EAGAIN, "empty out")
                             arg.index = queued_out.pop(0)
                             return 0
                         if pending_frames > 0 and queued_cap:
-                            pending_frames -= 1
                             c_idx, pfds = queued_cap.pop(0)
                             arg.index = c_idx
+                            if failure == "V4L2_BUF_FLAG_ERROR":
+                                arg.flags = dec_mod.V4L2_BUF_FLAG_ERROR
+                                return 0
+                            if iris and ("EMPTY", None) not in events:
+                                events.append(("EMPTY", None))
+                                return 0
+                            pending_frames -= 1
                             y_bytes = b"".join(y_rows)
                             uv_bytes = b"".join(uv_rows)
                             if cap_planes == 1:
@@ -276,20 +338,30 @@ class TestSmfcJpegHelpers(unittest.TestCase):
                     mock.patch.object(dec_mod, "_ioctl", side_effect=fake_ioctl),
                     mock.patch.object(dec_mod, "_mmap_dmabuf", side_effect=fake_mmap),
                     mock.patch.object(dec_mod, "_select_readable", return_value=True),
+                    mock.patch.object(dec_mod.select, "select", side_effect=fake_select),
                 ):
+                    aus = [b"\x00\x00\x00\x01\x65\x88", b"\x00\x00\x00\x01\x41\x9a"]
+                    if iris:
+                        aus.append(aus[-1])
+                    if failure:
+                        with self.assertRaisesRegex(RuntimeError, failure):
+                            dec_mod.decode_access_units(aus, "h264", device="/dev/video32", out_stream=out_stream)
+                        self.assertEqual(open_fds, set())
+                        self.assertEqual(out_stream.getvalue(), b"")
+                        continue
                     stats = dec_mod.decode_access_units(
-                        [b"\x00\x00\x00\x01\x65\x88", b"\x00\x00\x00\x01\x41\x9a"],
+                        aus,
                         "h264",
                         device="/dev/video32",
                         out_stream=out_stream,
                     )
 
-                self.assertEqual(stats["driver"], "qcom-venus")
+                self.assertEqual(stats["driver"], driver)
                 self.assertEqual(stats["capture_format"], cap_fmt_name)
-                self.assertEqual(stats["decoded_frames"], 2)
-                self.assertEqual(out_stream.getvalue(), expected * 2)
+                self.assertEqual(stats["decoded_frames"], len(aus))
+                self.assertEqual(out_stream.getvalue(), expected * len(aus))
                 self.assertIn(("DECODER_CMD", dec_mod.V4L2_DEC_CMD_STOP), events)
-                # Exynos private SRC_BUF_FLAG must NEVER be sent to Qualcomm Venus
+                # Exynos private SRC_BUF_FLAG must never be sent to Qualcomm.
                 self.assertNotIn(("S_CTRL", dec_mod.V4L2_CID_MPEG_VIDEO_SRC_BUF_FLAG), events)
                 self.assertEqual(open_fds, set())
 

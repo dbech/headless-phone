@@ -136,6 +136,8 @@ VIDIOC_STREAMON = 0x40045612
 VIDIOC_STREAMOFF = 0x40045613
 VIDIOC_G_CTRL = 0xC008561B
 VIDIOC_S_CTRL = 0xC008561C
+VIDIOC_DQEVENT = 0x80885659
+VIDIOC_SUBSCRIBE_EVENT = 0x4020565A
 VIDIOC_G_SELECTION = 0xC040565E
 VIDIOC_DECODER_CMD = 0xC0485660
 
@@ -147,6 +149,9 @@ V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE = 9
 V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE = 10
 V4L2_MEMORY_DMABUF = 4
 V4L2_SEL_TGT_COMPOSE = 0x0100
+V4L2_EVENT_SOURCE_CHANGE = 5
+V4L2_EVENT_SRC_CH_RESOLUTION = 1
+V4L2_BUF_FLAG_ERROR = 0x00000040
 V4L2_BUF_FLAG_LAST = 0x00100000
 
 V4L2_DEC_CMD_START = 0
@@ -317,6 +322,31 @@ class V4L2Control(ctypes.Structure):
     _fields_ = [("id", ctypes.c_uint32), ("value", ctypes.c_int32)]
 
 
+class V4L2EventSubscription(ctypes.Structure):
+    _fields_ = [
+        ("type", ctypes.c_uint32),
+        ("id", ctypes.c_uint32),
+        ("flags", ctypes.c_uint32),
+        ("reserved", ctypes.c_uint32 * 5),
+    ]
+
+
+class V4L2EventData(ctypes.Union):
+    _fields_ = [("changes", ctypes.c_uint32), ("data", ctypes.c_uint64 * 8)]
+
+
+class V4L2Event(ctypes.Structure):
+    _fields_ = [
+        ("type", ctypes.c_uint32),
+        ("u", V4L2EventData),
+        ("pending", ctypes.c_uint32),
+        ("sequence", ctypes.c_uint32),
+        ("timestamp", ctypes.c_int64 * 2),
+        ("id", ctypes.c_uint32),
+        ("reserved", ctypes.c_uint32 * 8),
+    ]
+
+
 class V4L2Rect(ctypes.Structure):
     _fields_ = [
         ("left", ctypes.c_int32),
@@ -356,6 +386,8 @@ EXPECTED_ABI_SIZES: dict[type[ctypes.Structure], int] = {
     V4L2Plane: 64,
     V4L2Buffer: 88,
     V4L2Control: 8,
+    V4L2EventSubscription: 32,
+    V4L2Event: 136,
     V4L2Selection: 64,
     V4L2DecoderCmd: 72,
 }
@@ -406,6 +438,22 @@ def _mmap_dmabuf(fd: int, size: int) -> mmap.mmap:
 def _select_readable(fd: int, timeout_s: float) -> bool:
     rlist, _, _ = select.select([fd], [], [], timeout_s)
     return bool(rlist)
+
+
+def _wait_iris_resolution(fd: int, deadline: float) -> None:
+    # Iris reports a valid placeholder geometry until it parses the first AU.
+    # V4L2 events signal POLLPRI (select's exceptional condition).
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not select.select([], [], [fd], remaining)[2]:
+            raise TimeoutError("Iris decoder timed out waiting for the initial resolution")
+        event = V4L2Event()
+        try:
+            _ioctl(fd, VIDIOC_DQEVENT, event)
+        except BlockingIOError:
+            continue
+        if event.type == V4L2_EVENT_SOURCE_CHANGE and event.u.changes & V4L2_EVENT_SRC_CH_RESOLUTION:
+            return
 
 
 def _read_loaded_modules(proc_modules: pathlib.Path) -> set[str]:
@@ -1158,6 +1206,7 @@ def decode_access_units(
         driver_name = cap.driver.decode("ascii", errors="replace").rstrip("\x00")
         card_name = cap.card.decode("ascii", errors="replace").rstrip("\x00")
         is_mfc = is_exynos_mfc_driver(driver_name, card_name)
+        is_iris = driver_name == "iris_driver"
 
         heap_fd = os.open(dma_heap, os.O_RDWR | O_CLOEXEC)
 
@@ -1254,12 +1303,17 @@ def decode_access_units(
             _ioctl(dev_fd, VIDIOC_DECODER_CMD, V4L2DecoderCmd(cmd=V4L2_DEC_CMD_STOP, flags=0))
 
         # 3. Queue first AU and STREAMON OUTPUT so decoder parses sequence header
+        if is_iris:
+            sub = V4L2EventSubscription(type=V4L2_EVENT_SOURCE_CHANGE)
+            _ioctl(dev_fd, VIDIOC_SUBSCRIBE_EVENT, sub)
         _qbuf_out(0, aus[0])
         _ioctl(dev_fd, VIDIOC_STREAMON, ctypes.c_int(V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE))
         out_streaming = True
 
-        # Wait for header parse (G_FMT succeeds once sequence header is parsed)
+        # Some drivers defer G_FMT until the header is parsed. Iris signals it separately.
         deadline = time.monotonic() + timeout_s
+        if is_iris:
+            _wait_iris_resolution(dev_fd, deadline)
         fmt_cap = V4L2Format(type=V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)
         while True:
             try:
@@ -1277,6 +1331,11 @@ def decode_access_units(
         coded_w = int(mp.width)
         coded_h = int(mp.height)
         cap_pixfmt = int(mp.pixelformat)
+        if is_iris and (cap_pixfmt != PIX_FMT_NV12 or mp.num_planes != 1 or mp.plane_fmt[0].bytesperline < coded_w):
+            raise RuntimeError(
+                f"Iris decoder requires single-plane NV12, got {fourcc_to_str(cap_pixfmt)} "
+                f"with {mp.num_planes} planes and stride {mp.plane_fmt[0].bytesperline} for width {coded_w}"
+            )
         cap_num_planes = max(1, int(mp.num_planes))
         if cap_num_planes not in (1, 2):
             raise RuntimeError(f"unsupported CAPTURE plane count {cap_num_planes} for {fourcc_to_str(cap_pixfmt)}")
@@ -1293,8 +1352,18 @@ def decode_access_units(
         try:
             _ioctl(dev_fd, VIDIOC_G_SELECTION, sel)
             crop_left, crop_top = int(sel.r.left), int(sel.r.top)
+            if is_iris and (
+                not sel.r.width or not sel.r.height or crop_left < 0 or crop_top < 0
+                or crop_left + sel.r.width > coded_w or crop_top + sel.r.height > coded_h
+            ):
+                raise RuntimeError(
+                    f"Invalid Iris crop ({crop_left},{crop_top} {sel.r.width}x{sel.r.height}) "
+                    f"for coded size {coded_w}x{coded_h}"
+                )
             crop_w, crop_h = int(sel.r.width) or coded_w, int(sel.r.height) or coded_h
         except OSError:
+            if is_iris:
+                raise
             crop_left, crop_top, crop_w, crop_h = 0, 0, coded_w, coded_h
 
         min_cap = V4L2Control(id=V4L2_CID_MIN_BUFFERS_FOR_CAPTURE)
@@ -1365,6 +1434,8 @@ def decode_access_units(
                 vb_o.m.planes = pl
                 try:
                     _ioctl(dev_fd, VIDIOC_DQBUF, vb_o)
+                    if is_iris and vb_o.flags & V4L2_BUF_FLAG_ERROR:
+                        raise RuntimeError(f"Iris decoder flagged OUTPUT buffer {vb_o.index} with V4L2_BUF_FLAG_ERROR")
                     out_free.append(int(vb_o.index))
                 except BlockingIOError:
                     break
@@ -1398,7 +1469,19 @@ def decode_access_units(
                     _send_decoder_stop()
                     eos_sent = True
 
-            if not _select_readable(dev_fd, timeout_s):
+            if is_iris:
+                # Firmware can consume additional input before returning its first frame.
+                readable, writable, changed = select.select(
+                    [dev_fd], [] if all_submitted else [dev_fd], [dev_fd], timeout_s
+                )
+                if changed:
+                    raise RuntimeError("mfc-decode cannot handle a mid-stream resolution change on Iris")
+                if writable and not readable:
+                    continue
+                ready = bool(readable)
+            else:
+                ready = _select_readable(dev_fd, timeout_s)
+            if not ready:
                 raise TimeoutError(
                     f"V4L2 decode stalled after {decoded_frames}/{len(aus)} frames (eos_sent={eos_sent})"
                 )
@@ -1426,6 +1509,8 @@ def decode_access_units(
 
                 bytesused = int(pl[0].bytesused)
                 c_idx = int(vb_c.index)
+                if is_iris and vb_c.flags & V4L2_BUF_FLAG_ERROR:
+                    raise RuntimeError(f"Iris decoder flagged CAPTURE buffer {c_idx} with V4L2_BUF_FLAG_ERROR")
                 if bytesused > 0 and (max_frames <= 0 or decoded_frames < max_frames):
                     decoded_frames += 1
                     if out_stream is not None:
@@ -1473,12 +1558,16 @@ def decode_access_units(
                     else:
                         total_out_bytes += crop_w * crop_h * 3 // 2
 
-                if bytesused == 0 or (vb_c.flags & V4L2_BUF_FLAG_LAST):
+                # Only LAST signals a completed Iris drain. An unused buffer
+                # carries no frame and should be recycled like other buffers.
+                if (vb_c.flags & V4L2_BUF_FLAG_LAST) or (bytesused == 0 and not is_iris):
                     eos_done = True
                     break
 
                 _qbuf_cap(c_idx)
 
+        if is_iris and not decoded_frames:
+            raise RuntimeError("Iris decoder reached end of stream without returning a frame")
         elapsed = max(time.monotonic() - t0, 1e-6)
         return {
             "device": resolved_device,
