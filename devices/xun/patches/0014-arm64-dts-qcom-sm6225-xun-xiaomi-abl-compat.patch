@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: headless-phone <headless-phone@local>
 Date: Wed, 23 Dec 2026 15:00:00 +0100
-Subject: [PATCH 8/8] arm64: dts: qcom: sm6225-xun: add Xiaomi ABL
+Subject: [PATCH 14/14] arm64: dts: qcom: sm6225-xun: add Xiaomi ABL
  compatibility nodes
 
 Downstream only, not for upstream Linux.
@@ -15,10 +15,10 @@ Downstream only, not for upstream Linux.
  1 file changed, 61 insertions(+)
 
 diff --git a/arch/arm64/boot/dts/qcom/sm6225-xiaomi-xun.dts b/arch/arm64/boot/dts/qcom/sm6225-xiaomi-xun.dts
-index 04f14b340..fcc59b3f2 100644
+index 565dea61f..33e28a461 100644
 --- a/arch/arm64/boot/dts/qcom/sm6225-xiaomi-xun.dts
 +++ b/arch/arm64/boot/dts/qcom/sm6225-xiaomi-xun.dts
-@@ -28,6 +28,67 @@
+@@ -31,6 +31,67 @@
  	model = "Xiaomi Redmi Pad SE";
  	compatible = "xiaomi,xun", "qcom,sm6225";
  	chassis-type = "tablet";
@@ -88,4 +88,3 @@ index 04f14b340..fcc59b3f2 100644
  		serial0 = &uart4;
 -- 
 2.43.0
-

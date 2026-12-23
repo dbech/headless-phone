@@ -14,6 +14,10 @@
 #
 # Usage:
 #   initramfs/build.sh <device>
+#
+# Environment variables:
+#   PANEL    Display module, for devices that list several in PANEL_DTBS (<name>=<dtb> ...):
+#            pack that DTB instead of DTB_FILES (default: empty, pack DTB_FILES)
 
 set -euo pipefail
 
@@ -42,6 +46,7 @@ E2FSCK_ARM64="${E2FSCK_ARM64-/opt/headless-phone/arm64/e2fsck}"
 REQUIRE_E2FSCK="${REQUIRE_E2FSCK:-0}"
 ROOTFS_LABEL="${ROOTFS_LABEL:-headless-root}"
 SHELL_MODE="${SHELL_MODE:-0}"
+PANEL="${PANEL:-}"
 OS_VERSION="${OS_VERSION:-17.0.0}"
 OS_PATCH_LEVEL="${OS_PATCH_LEVEL:-2026-11}"
 
@@ -64,6 +69,25 @@ BOOT_PAGESIZE="${BOOT_PAGESIZE:-4096}"
 VENDOR_BOOT_PAGESIZE="${VENDOR_BOOT_PAGESIZE:-2048}"
 AVB_HASH_FOOTER="${AVB_HASH_FOOTER:-0}"
 VENDOR_BOOT_SINGLE_PLATFORM_RAMDISK="${VENDOR_BOOT_SINGLE_PLATFORM_RAMDISK:-0}"
+
+if [[ -n "${PANEL}" ]]; then
+  if [[ -z "${PANEL_DTBS:-}" ]]; then
+    echo "ERROR: PANEL='${PANEL}' is set, but devices/${DEVICE}/device.env has no PANEL_DTBS" >&2
+    exit 1
+  fi
+  PANEL_DTB=""
+  for entry in ${PANEL_DTBS}; do
+    if [[ "${entry%%=*}" == "${PANEL}" && "${entry}" == *=?* ]]; then
+      PANEL_DTB="${entry#*=}"
+      break
+    fi
+  done
+  if [[ -z "${PANEL_DTB}" ]]; then
+    echo "ERROR: unknown PANEL='${PANEL}' for ${DEVICE} (PANEL_DTBS: ${PANEL_DTBS})" >&2
+    exit 1
+  fi
+  DTB_FILES="${PANEL_DTB}"
+fi
 
 # Strict profile geometry validation before building any images.
 if [[ -z "${BOOT_PARTITION_SIZE:-}" ]]; then
@@ -284,7 +308,7 @@ if [[ -z "${KVER}" ]]; then
   echo "ERROR: could not determine kernel release (missing kernel.release and .ko modules in ${KERNEL_DIR})" >&2
   exit 1
 fi
-echo "=== Packaging matched boot set for ${DEVICE} (hdr=v${BOOT_HEADER_VERSION}, kver=${KVER}, comp=${RAMDISK_COMPRESSION}, shell=${SHELL_MODE}) ==="
+echo "=== Packaging matched boot set for ${DEVICE} (hdr=v${BOOT_HEADER_VERSION}, kver=${KVER}, comp=${RAMDISK_COMPRESSION}, shell=${SHELL_MODE}${PANEL:+, panel=${PANEL}}) ==="
 
 # ---------------------------------------------------------------------------
 # 1. Full module tree + depmod dependency resolution (supports Kleaf flat .ko
@@ -928,7 +952,7 @@ if [[ -f "${BOOT_OUT}/dtbo.img" && -n "${DTBO_PARTITION_SIZE:-}" ]]; then
 fi
 
 # Emit boot-manifest.json so tools/flash.py knows the exact partition layout and fails closed.
-python3 - "${BOOT_OUT}" "${DEVICE}" "${KVER}" "${BOOT_HEADER_VERSION}" "${RAMDISK_COMPRESSION}" "${SHELL_MODE}" "${FASTBOOT_PRODUCTS:-}" "${MANIFEST_ENTRIES[@]}" <<'PY'
+python3 - "${BOOT_OUT}" "${DEVICE}" "${KVER}" "${BOOT_HEADER_VERSION}" "${RAMDISK_COMPRESSION}" "${SHELL_MODE}" "${FASTBOOT_PRODUCTS:-}" "${PANEL}" "${MANIFEST_ENTRIES[@]}" <<'PY'
 import json, pathlib, sys
 
 boot_out = pathlib.Path(sys.argv[1])
@@ -944,7 +968,9 @@ manifest = {
 }
 if fastboot_products:
     manifest["fastboot_products"] = fastboot_products
-for item in sys.argv[8:]:
+if sys.argv[8]:
+    manifest["panel"] = sys.argv[8]
+for item in sys.argv[9:]:
     part, fname = item.split(":", 1)
     fp = boot_out / fname
     manifest["images"].append({"partition": part, "file": fname, "size": fp.stat().st_size})

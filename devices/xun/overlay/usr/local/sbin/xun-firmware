@@ -1,0 +1,215 @@
+#!/usr/bin/env python3
+"""Provide the stock files that mount-vendor does not know about.
+
+Runs after mount-vendor, which mounts the stock `vendor` partition read-only.
+  - Touchscreen: mount the stock `odm` partition read-only as well, link the
+    firmware from there, then load the driver.
+  - Motion and light sensors: the ADSP reads their settings and calibration
+    through hexagonrpcd. Copy them once, from /vendor and from the `dsp` and
+    `persist` partitions, to /var/lib/xun-firmware/adsp. The files stay on
+    this tablet. Skipped where hexagonrpcd is not installed (no `fastrpc` user).
+
+Partitions are locked read-only at block level and mounted without journal
+replay, so nothing is ever written to them. Links that lead out of a stock
+partition are refused.
+"""
+
+import importlib.machinery
+import importlib.util
+import os
+import pathlib
+import shutil
+import subprocess
+import sys
+import tempfile
+
+VENDOR = pathlib.Path("/vendor")
+ODM = pathlib.Path("/run/headless-firmware/odm")
+FIRMWARE = pathlib.Path("/usr/lib/firmware/updates")
+ADSP = pathlib.Path("/var/lib/xun-firmware/adsp")
+FASTRPC_DEVICE = pathlib.Path("/dev/fastrpc-adsp")
+FASTRPC_USER = "fastrpc"
+BOOTCTRL_CONF = pathlib.Path("/etc/headless-phone/bootctrl.conf")
+DEFAULT_BOOT_DEVICE = "4744000.mmc"
+# What the sensor registry expects from Android's /sys/devices/soc0 to pick the
+# settings of this board.
+SOCINFO = {
+    "hw_platform": "IDP",
+    "platform_subtype": "Unknown",
+    "platform_subtype_id": "0",
+    "platform_version": "65536",
+    "revision": "1.0",
+    "soc_id": "518",
+}
+
+
+def load_mount_vendor():
+    sys.dont_write_bytecode = True  # no __pycache__ in /usr/local/sbin
+    loader = importlib.machinery.SourceFileLoader("mount_vendor", "/usr/local/sbin/mount-vendor")
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader("mount_vendor", loader))
+    loader.exec_module(module)
+    return module
+
+
+def read_boot_device(conf: pathlib.Path = BOOTCTRL_CONF) -> str:
+    try:
+        lines = conf.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return DEFAULT_BOOT_DEVICE
+    for line in lines:
+        key, _, value = line.partition("=")
+        if key.strip() == "BOOT_DEVICE":
+            return value.strip().strip("\"'") or DEFAULT_BOOT_DEVICE
+    return DEFAULT_BOOT_DEVICE
+
+
+def has_user(name: str) -> bool:
+    import pwd
+
+    try:
+        pwd.getpwnam(name)
+    except KeyError:
+        return False
+    return True
+
+
+def inside(root: pathlib.Path, path: pathlib.Path) -> pathlib.Path:
+    """Resolve `path` to a file or directory that is really below `root`."""
+    resolved = path.resolve(strict=True)
+    if not resolved.is_relative_to(root.resolve(strict=True)):
+        raise RuntimeError(f"{path} leads out of {root}")
+    if not (resolved.is_file() or resolved.is_dir()):
+        raise RuntimeError(f"{path} is not a regular file or directory")
+    return resolved
+
+
+def link_touch_firmware(odm: pathlib.Path = ODM, firmware: pathlib.Path = FIRMWARE) -> int:
+    found = 0
+    for src in sorted(odm.glob("firmware/focaltech_ts_fw_*_ft8203.bin")):
+        try:
+            target = inside(odm, src)
+            if not target.is_file():
+                raise RuntimeError(f"{src} is not a regular file")
+        except (OSError, RuntimeError) as exc:
+            print(f"skipped touchscreen firmware: {exc}", file=sys.stderr)
+            continue
+        firmware.mkdir(parents=True, exist_ok=True)
+        # replace in one step: the driver may ask for the file at any time
+        staging = firmware / f".{src.name}.new"
+        staging.unlink(missing_ok=True)
+        staging.symlink_to(target)
+        os.replace(staging, firmware / src.name)
+        found += 1
+    return found
+
+
+def copy_file(root: pathlib.Path, src: pathlib.Path, dst: pathlib.Path) -> None:
+    shutil.copy2(inside(root, src), dst)
+
+
+def copy_tree(root: pathlib.Path, src: pathlib.Path, dst: pathlib.Path) -> None:
+    def check(directory: str, names: list[str]) -> tuple[str, ...]:
+        for name in names:
+            path = pathlib.Path(directory, name)
+            if inside(root, path).is_dir() and path.is_symlink():
+                raise RuntimeError(f"{path} is a link to a directory")
+        return ()
+
+    shutil.copytree(inside(root, src), dst, ignore=check)
+
+
+def copy_sensor_files(vendor: pathlib.Path, dsp: pathlib.Path, persist: pathlib.Path, out: pathlib.Path) -> None:
+    """Fill `out`. Keep the timestamps: the ADSP compares them with its registry."""
+    sensors = out / "sensors"
+    copy_tree(vendor, vendor / "etc/sensors/config", sensors / "config")
+    copy_file(vendor, vendor / "etc/sensors/sns_reg_config", sensors / "sns_reg.conf")
+    copy_tree(persist, persist / "sensors/registry/registry", sensors / "registry")
+    copy_file(persist, persist / "sensors/registry/sns_reg_version", sensors / "sns_reg_version")
+    copy_tree(dsp, dsp / "adsp", out / "dsp")
+    (out / "socinfo").mkdir()
+    for name, value in SOCINFO.items():
+        (out / "socinfo" / name).write_text(value + "\n", encoding="ascii")
+
+
+def mount_readonly(mv, partition: str, mountpoint: pathlib.Path, boot_device: str) -> None:
+    dev = mv.find_unique_part_block_device(partition, boot_device=boot_device)
+    if dev is None:
+        raise RuntimeError(f"partition {partition} not found")
+    if not mv._ensure_block_readonly(dev):
+        raise RuntimeError(f"{partition} could not be locked read-only")
+    mountpoint.mkdir()
+    subprocess.run(
+        ["mount", "-t", "ext4", "-o", "ro,noload,nosuid,nodev,noexec", str(dev), str(mountpoint)], check=True
+    )
+    entry = mv.get_mount_entry(mountpoint)
+    if entry is None or not {"ro", "nosuid", "nodev", "noexec"}.issubset(entry[1]):
+        subprocess.run(["umount", str(mountpoint)], check=False)
+        raise RuntimeError(f"{partition} was not mounted read-only")
+
+
+def mount_odm(mv, boot_device: str) -> bool:
+    super_dev = mv.wait_for_super_device(boot_device, 10)
+    return super_dev is not None and mv.mount_vendor(
+        super_dev, ODM, mv.read_slot_suffix(), noexec=True, allow_slot_fallback=False, partition="odm"
+    )
+
+
+def sensors_wanted(mv, boot_device: str) -> bool:
+    if not has_user(FASTRPC_USER):
+        print(f"no {FASTRPC_USER} user: hexagonrpcd is not installed, sensor files are not needed")
+        return False
+    if FASTRPC_DEVICE.exists():
+        return True
+    # the device node can appear later than this service
+    partitions = (f"dsp{mv.read_slot_suffix() or ''}", "persist")
+    if all(mv.find_unique_part_block_device(name, boot_device=boot_device) for name in partitions):
+        return True
+    print("neither the ADSP nor its stock partitions are there: no sensor files to copy")
+    return False
+
+
+def import_sensor_files(mv, boot_device: str) -> None:
+    suffix = mv.read_slot_suffix()
+    if suffix is None:
+        raise RuntimeError("the bootloader did not report the active slot")
+    ADSP.parent.mkdir(parents=True, exist_ok=True)
+    staging = pathlib.Path(tempfile.mkdtemp(prefix=".adsp-", dir=ADSP.parent))
+    mounts = pathlib.Path(tempfile.mkdtemp(prefix="xun-firmware-", dir="/run"))
+    mounted = []
+    try:
+        for name, partition in (("dsp", f"dsp{suffix}"), ("persist", "persist")):
+            mount_readonly(mv, partition, mounts / name, boot_device)
+            mounted.append(mounts / name)
+        copy_sensor_files(VENDOR, mounts / "dsp", mounts / "persist", staging)
+        subprocess.run(["chown", "-R", f"{FASTRPC_USER}:{FASTRPC_USER}", str(staging)], check=True)
+        subprocess.run(["chmod", "-R", "u=rwX,go=", str(staging)], check=True)
+        staging.rename(ADSP)
+    finally:
+        for mountpoint in mounted:
+            subprocess.run(["umount", str(mountpoint)], check=False)
+        shutil.rmtree(staging, ignore_errors=True)
+        for leftover in (*mounts.iterdir(), mounts):
+            leftover.rmdir()
+
+
+def main() -> int:
+    failed = False
+    mv = load_mount_vendor()
+    boot_device = read_boot_device()
+    if mount_odm(mv, boot_device) and link_touch_firmware():
+        failed |= subprocess.run(["modprobe", "ft8203-spi"], check=False).returncode != 0
+    else:
+        print("no touchscreen firmware in the odm partition", file=sys.stderr)
+        failed = True
+    if not ADSP.exists() and sensors_wanted(mv, boot_device):
+        try:
+            import_sensor_files(mv, boot_device)
+            print(f"copied the sensor files to {ADSP}")
+        except (OSError, RuntimeError, shutil.Error, subprocess.CalledProcessError) as exc:
+            print(f"no motion or light sensor: {exc}", file=sys.stderr)
+            failed = True
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
