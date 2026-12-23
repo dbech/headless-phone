@@ -1,20 +1,20 @@
-# Redmi Pad SE 8 GB encoder session test in RAM
+# Redmi Pad SE 8 GB encoder CAPTURE test in RAM
 
-[At `905459c`](https://github.com/dbech/headless-phone/pull/31#issuecomment-7997493758), sto0ka repeated a pixel-exact decode, waited 16 seconds, opened and closed the encoder and saw the codec suspend again. [The earlier restart](https://github.com/dbech/headless-phone/pull/31#issuecomment-7996604623) remains unexplained.
+[At `372d049`](https://github.com/dbech/headless-phone/pull/31#issuecomment-7998202756), sto0ka repeated a pixel-exact decode and 16 seconds of idle. The encoder returned four slots on each queue, firmware acknowledged OPEN and CLOSE with `flags=0x1`, and the codec suspended again. [The earlier restart](https://github.com/dbech/headless-phone/pull/31#issuecomment-7996604623) remains unexplained.
 
-This test goes one step further. The first `VIDIOC_REQBUFS` on OUTPUT makes Iris submit a firmware OPEN and select H.264. CAPTURE uses the same session. The probe then closes the device before allocating DMA-BUFs, queuing buffers or starting either encoder stream.
+This test starts **only the encoder CAPTURE queue** (compressed bitstream, firmware port 1). It allocates DMA-BUFs for both queues and queues empty CAPTURE buffers. Iris configures the encoder and submits internal buffers to firmware. In this driver the empty CAPTURE buffers stay deferred until both ports start. Leave OUTPUT (raw input, port 2) stopped. No frame is submitted and no encoded file is expected.
 
-**One optional temporary boot only. A hang or restart is possible.** Skip this test if live host capture or safe recovery is unavailable. Stop at the first missing prerequisite, fault, unexpected clock warning, timeout or loss of the live log. Do not flash, change slots, swap firmware, unbind, reload or retry. A userspace timeout cannot recover a stalled kernel.
+**One optional temporary boot only. A hang or restart is possible.** Skip this test if live host capture or safe recovery is unavailable. Stop at the first missing prerequisite, fault, unexpected clock warning, timeout or loss of the live log. Do not flash, change slots, swap firmware, unbind, reload or retry. A userspace timeout cannot recover a stalled kernel. If CLOSE fails, this build blocks new sessions and holds internal DMA buffers until firmware shutdown succeeds. Return to the normal system without reopening the device.
 
 ## Update the module on the host
 
-Use `test/xun-iris` and the disposable build tree from the last test. Only the Iris module changed in the kernel. The previous Xiaomi ABL patch moved from 0015 to 0017 unchanged. For a tree already patched at `905459c`, apply only 0015 and 0016 once. Set `KERNEL_SRC_DIR` to that source tree and `KBUILD` to its existing configured output directory. From the repo root, with the same cross-toolchain and environment as before, run the following in Bash.
+Use `test/xun-iris` and the disposable build tree from the last test. Only the Iris module changed in the kernel. The previous Xiaomi ABL patch moved from 0017 to 0019 unchanged. For a tree already patched at `372d049`, apply only 0017 and 0018 once. Set `KERNEL_SRC_DIR` to that source tree and `KBUILD` to its existing configured output directory. From the repo root, with the same cross-toolchain and environment as before, run the following in Bash.
 
 ```bash
 (
   set -euo pipefail
   : "${KERNEL_SRC_DIR:?}" "${KBUILD:?}"
-  patches=("$PWD"/devices/xun/patches/001[56]-media-iris-*.patch)
+  patches=("$PWD"/devices/xun/patches/001[78]-media-iris-*.patch)
   test "${#patches[@]}" -eq 2
   cat "${patches[@]}" | git -C "$KERNEL_SRC_DIR" apply --check
   cat "${patches[@]}" | git -C "$KERNEL_SRC_DIR" apply
@@ -22,13 +22,13 @@ Use `test/xun-iris` and the disposable build tree from the last test. Only the I
     -j1 M=drivers/media/platform/qcom/iris MO="$KBUILD/iris-test" modules
   ko="$KBUILD/iris-test/qcom-iris.ko"
   modinfo -F vermagic "$ko"
-  grep -aFq 'CLOSE reply flags=' "$ko"
+  grep -aFq 'encoder START begin port=' "$ko"
 )
 ```
 
-If rebuilding from the clean pinned kernel instead, use the normal `CI_JOBS=1 kernel/build.sh xun` with all 17 patches. Use only a matching kernel, DTB and modules. Confirm the module release matches the Image and the new module contains `CLOSE reply flags=`. Use the matching `qcom-iris.ko` in a freshly unpacked Debian directory with its module index updated. Keep the 300 MHz ceiling, the previous manual-load settings and the same directory-based initramfs. Do not install anything into the normal system.
+If rebuilding from the clean pinned kernel instead, use the normal `CI_JOBS=1 kernel/build.sh xun` with all 19 patches. Use only a matching kernel, DTB and modules. Confirm the module release matches the Image and the new module contains `encoder START begin port=`. Use the matching `qcom-iris.ko` in a freshly unpacked Debian directory with its module index updated. Keep the 300 MHz ceiling, the previous manual-load settings and the same directory-based initramfs. Do not install anything into the normal system.
 
-Copy this branch’s `rootfs/overlay/usr/local/bin/mfc-encode` to `/usr/local/bin/mfc-encode` in the disposable Debian directory only (mode 0755). Confirm its `--help` lists `--stop-after` and `reqbufs` before loading Iris. Keep the matching `mfc-decode`.
+Reuse the unmodified `mfc-encode` and `mfc-decode` from `372d049` in the disposable Debian directory. Confirm `/usr/local/bin/mfc-encode --help` lists `streamon-capture` before loading Iris.
 
 Reuse the original `reference.h264` and `reference.nv12` in a private scratch directory. To regenerate them on the host, run this in an empty directory.
 
@@ -104,9 +104,9 @@ do
 done
 ```
 
-## Request the encoder queues once and close
+## Start and stop CAPTURE once
 
-Proceed only after the host has saved the clean decode and idle trace, including `suspend done` and several consecutive `suspended` samples at the end. Skip the previous bare open. Use exactly this stop point, with no input or output file.
+Proceed only after the host has saved the clean decode and idle trace, including `suspend done` and several consecutive `suspended` samples at the end. Skip the earlier probes. Run this command once with no input or output file. It closes the device automatically after stopping CAPTURE.
 
 ```sh
 (
@@ -114,7 +114,7 @@ Proceed only after the host has saved the clean decode and idle trace, including
   test "$(cat "$power/control")" = auto
   test "$(cat "$power/runtime_status")" = suspended
   sudo timeout -k 5s 15s /usr/local/bin/mfc-encode --device "$enc" \
-    --raw-nv12 --codec h264 --width 640 --height 384 --fps 30 --stop-after reqbufs
+    --raw-nv12 --codec h264 --width 640 --height 384 --fps 30 --stop-after streamon-capture
   for i in 1 2 3 4 5
   do
     sleep 1
@@ -126,6 +126,9 @@ Proceed only after the host has saved the clean decode and idle trace, including
 
 Stop here even on success. Return to the normal system as before. Share the commit, decoder JSON, comparison result, idle states, exit status and filtered live trace including stderr. Keep full logs, firmware, media and personal identifiers private.
 
-- The CLI flushes a timestamp before each ioctl and prints its result. An optional control can return `EINVAL`. Keep those lines. Both `ok VIDIOC_REQBUFS` counts must be positive. No encoder `DMA_HEAP_IOCTL_ALLOC`, `VIDIOC_QBUF` or `VIDIOC_STREAMON` should appear.
-- Look for `encoder OPEN submitted`, `codec submitted`, `encoder CLOSE begin` and `encoder CLOSE reply flags=`. Report any `OPEN reply` too. Check the same success and error bits on replies as for decoder close. A submission alone cannot confirm a firmware reply.
-- Require `ok video close`, `probe complete reqbufs`, exit 0, another `suspend done` and a final `suspended` state. A clean CLI exit alone cannot rule out a kernel timeout. If interrupted, report the last host-visible marker. A lost tail is possible.
+For the encoder step, check the following in the host log. Kernel and CLI timestamps come from different clocks. START is asynchronous, so STOP can begin before the START reply arrives.
+
+- Expect the same two optional `EINVAL` results for GOP closure (`0x9909cc`) and H.264 8×8 transform (`0x990a63`). Keep these lines in the trace.
+- With four slots on each queue, expect eight successful `DMA_HEAP_IOCTL_ALLOC` calls and four `VIDIOC_QBUF CAPTURE` calls (indices 0–3). Look for `ok VIDIOC_STREAMON CAPTURE`, `reached streamon-capture`, `ok VIDIOC_STREAMOFF CAPTURE` and `ok video close`. There must be no encoder `VIDIOC_STREAMON OUTPUT`, `VIDIOC_QBUF OUTPUT` or `VIDIOC_ENCODER_CMD`.
+- Require `OPEN reply`, `encoder START reply port=1`, `encoder STOP reply port=1` and `encoder CLOSE reply` with successful flags and no driver errors. The expected flags are `0x1`. A successful ioctl alone cannot confirm a firmware reply. Report any missing or unexpected markers without retrying.
+- Require `probe complete streamon-capture`, exit 0, another `suspend done` and a final `suspended` state. If interrupted, report the last host-visible marker. A lost tail is possible.
