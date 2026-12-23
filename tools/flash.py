@@ -31,7 +31,7 @@ from pathlib import Path
 from typing import Any
 
 from avb_footer import verify_hash_footer
-from mkconfig import LEGACY_FACTORY_USER, USERNAME_RE, build_seed, load_yaml_config, write_seed_dir
+from mkconfig import DISTROS, LEGACY_FACTORY_USER, USERNAME_RE, build_seed, load_yaml_config, write_seed_dir
 from triage import (
     _parse_int_size,
     classify_fastboot_layout,
@@ -334,6 +334,21 @@ def _resolve_ext4_factory_user_from_reader(
     return factory_user
 
 
+def _resolve_ext4_distro_from_reader(read_at: Any, logical_size: int, path: Path) -> str:
+    """Read /etc/headless-phone/distro; only images without the file are taken to be Debian."""
+    status, raw = _lookup_ext4_path_from_reader(read_at, logical_size, "/etc/headless-phone/distro", max_bytes=64)
+    if status == "absent":
+        return "debian"
+    if status != "ok" or raw is None:
+        raise SystemExit(f"ERROR: invalid or unreadable /etc/headless-phone/distro in {path} ({status})")
+    distro = raw.decode("utf-8", errors="replace").strip()
+    if distro not in DISTROS:
+        raise SystemExit(
+            f"ERROR: invalid /etc/headless-phone/distro in {path}: {distro!r} (expected 'debian' or 'arch')"
+        )
+    return distro
+
+
 def _validate_ext4_superblock_geometry(sb: bytes, logical_size: int, path: Path) -> None:
     """Validate ext4 superblock magic and filesystem geometry against the image's logical size."""
     if len(sb) < 1024 or struct.unpack_from("<H", sb, 0x38)[0] != EXT4_SUPER_MAGIC:
@@ -520,11 +535,13 @@ def validate_userdata_image(
             dev_raw = _read_ext4_small_file_from_reader(read_sparse_at, logical_size, "/etc/headless-phone/device")
             device_marker = dev_raw.decode("utf-8", errors="replace").strip().lower() if dev_raw is not None else None
             factory_user = _resolve_ext4_factory_user_from_reader(read_sparse_at, logical_size, path)
+            distro = _resolve_ext4_distro_from_reader(read_sparse_at, logical_size, path)
             return {
                 "format": "sparse",
                 "payload_size": logical_size,
                 "device_marker": device_marker or None,
                 "factory_user": factory_user,
+                "distro": distro,
             }
 
         if path.suffix.lower() == ".simg":
@@ -547,11 +564,13 @@ def validate_userdata_image(
         dev_raw = _read_ext4_small_file_from_reader(read_raw_at, raw_size, "/etc/headless-phone/device")
         device_marker = dev_raw.decode("utf-8", errors="replace").strip().lower() if dev_raw is not None else None
         factory_user = _resolve_ext4_factory_user_from_reader(read_raw_at, raw_size, path)
+        distro = _resolve_ext4_distro_from_reader(read_raw_at, raw_size, path)
         return {
             "format": "ext4",
             "payload_size": raw_size,
             "device_marker": device_marker or None,
             "factory_user": factory_user,
+            "distro": distro,
         }
 
 
@@ -1947,7 +1966,13 @@ def main(argv: list[str] | None = None) -> int:
         help="Explicitly allow retaining an existing device boot partition omitted from the bundle (repeatable)",
     )
     parser.add_argument("--serial", default=None, help="Fastboot device serial (optional if only one device connected)")
-    parser.add_argument("--userdata", type=Path, default=None, help="Optional Debian rootfs image (.ext4 or .simg) to flash to userdata")
+    parser.add_argument("--userdata", type=Path, default=None, help="Optional rootfs image (.ext4 or .simg) to flash to userdata")
+    parser.add_argument(
+        "--distro",
+        choices=["auto", *DISTROS],
+        default="auto",
+        help="Expected OS of --userdata (default: auto, read from the image); a different image is refused",
+    )
     parser.add_argument(
         "--vbmeta",
         type=Path,
@@ -2135,8 +2160,15 @@ def main(argv: list[str] | None = None) -> int:
     )
     if has_seed_opts and args.userdata is None:
         raise SystemExit("ERROR: pre-boot provisioning flags require --userdata <rootfs.ext4>")
+    if args.distro != "auto" and args.userdata is None:
+        raise SystemExit("ERROR: --distro requires --userdata <rootfs.ext4>")
     if args.userdata is not None:
         ud_meta = validate_userdata_image(args.userdata, require_raw_ext4=has_seed_opts)
+        if args.distro not in ("auto", ud_meta["distro"]):
+            raise SystemExit(
+                f"ERROR: --distro {args.distro} does not match userdata rootfs image {args.userdata}, "
+                f"which is {ud_meta['distro']!r} (/etc/headless-phone/distro)"
+            )
         ud_dev = ud_meta.get("device_marker")
         expected_codename = (
             active_profile["codename"]
@@ -2224,7 +2256,7 @@ def main(argv: list[str] | None = None) -> int:
             if keys:
                 cfg["ssh_authorized_keys"] = keys
 
-            files = build_seed(cfg, image_factory_user=ud_meta.get("factory_user"))
+            files = build_seed(cfg, image_factory_user=ud_meta.get("factory_user"), distro=ud_meta["distro"])
             write_seed_dir(tmp_dir, files)
 
             if not args.dry_run:
