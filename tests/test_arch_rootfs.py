@@ -9,6 +9,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import textwrap
 import unittest
 
 from rootfs import build_system_bundle
@@ -17,6 +18,32 @@ from rootfs.arch import collect_arch_sources
 ROOT = Path(__file__).resolve().parents[1]
 ARCH = ROOT / "rootfs/arch"
 XUN = ROOT / "devices/xun/arch"
+BTOP = ROOT / "packages/btop"
+
+
+def lf_sha256(path):
+    """Checksum of a file as Git stores it; Windows may check it out as CRLF."""
+    return hashlib.sha256(path.read_bytes().replace(b"\r\n", b"\n")).hexdigest()
+
+
+def read_pkgbuild(path):
+    """Let bash expand the variables and arrays of a PKGBUILD."""
+    script = path.read_text(encoding="utf-8") + textwrap.dedent("""
+        for name in pkgname pkgver arch license depends makedepends provides conflicts source sha256sums; do
+          list="$name[@]"
+          printf '%s' "$name"
+          for value in "${!list}"; do printf '\\t%s' "$value"; done
+          echo
+        done
+    """)
+    output = subprocess.run(["bash", "-euo", "pipefail", "-s"], input=script.encode(), check=True, capture_output=True)
+    lines = (line.split("\t") for line in output.stdout.decode().splitlines())
+    return {name: values for name, *values in lines}
+
+
+def read_list(path):
+    lines = path.read_text(encoding="utf-8").splitlines()
+    return [line for line in lines if line and not line.startswith("#")]
 
 
 class ArchRootfsTests(unittest.TestCase):
@@ -42,22 +69,24 @@ class ArchRootfsTests(unittest.TestCase):
         self.assertNotEqual(self.run_builder(direct=True).returncode, 0)
 
     def test_profile_gate_and_dispatch(self):
-        for args in (("--distro", "arch", "raven"), ("raven", "--distro", "arch")):
+        for args in (("--distro", "arch", "pdx223"), ("pdx223", "--distro", "arch")):
             result = self.run_builder(*args)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("does not support distro", result.stderr)
-        self.assertIn("does not support distro", self.run_builder("raven", DISTRO="arch").stderr)
-        self.assertIn("does not support distro", self.run_builder("raven", direct=True).stderr)
+        self.assertIn("does not support distro", self.run_builder("pdx223", DISTRO="arch").stderr)
+        self.assertIn("does not support distro", self.run_builder("pdx223", direct=True).stderr)
         for args, distro in ((("raven",), "debian"), (("raven", "--distro", "debian"), "arch")):
             result = self.run_builder(*args, DISTRO=distro, BOOTSTRAP_MODE="bad")
             self.assertIn("unsupported BOOTSTRAP_MODE", result.stderr)
-        result = self.run_builder("xun", DISTRO="arch", ALLOW_UNSUPPORTED_DISTRO="1")
-        self.assertIn("modules archive", result.stderr)
+        for device in ("xun", "flame", "raven"):
+            with self.subTest(device=device):
+                self.assertIn("modules archive", self.run_builder(device, DISTRO="arch").stderr)
 
     def test_arch_env_validation(self):
         for name, bad in (("BOOTSTRAP_MODE", "fake"), ("DEFAULT_USER", "bad:user"),
                           ("DEFAULT_PASS", "one\ntwo"), ("ROOTFS_SIZE", "-1"),
-                          ("CI_JOBS", "0"), ("INSTALL_DOCKER", "yes")):
+                          ("CI_JOBS", "0"), ("INSTALL_DOCKER", "yes"), ("INSTALL_BTOP", "yes"),
+                          ("BUILD_TPU_RUNTIME", "yes"), ("BUILD_GNSS_RUNTIME", "2")):
             with self.subTest(name=name):
                 result = self.run_builder("xun", direct=True, ALLOW_UNSUPPORTED_DISTRO="1", **{name: bad})
                 self.assertNotEqual(result.returncode, 0)
@@ -112,11 +141,21 @@ class ArchRootfsTests(unittest.TestCase):
             with self.subTest(distro=distro, status=status):
                 self.assertEqual(stage(script, DISTRO=distro, **common, **status), want)
 
-        # A real Debian-verified profile. The caller's environment cannot promote Arch.
+        # Real Debian-verified profiles. The caller's environment cannot promote Arch.
         script = 'source rootfs/build.sh; REPO_ROOT="$PWD"; load_device_profile; stage_device_config'
-        env = {"DEVICE": "pdx223", "ALLOW_UNSUPPORTED_DISTRO": "1", "ARCH_VERIFICATION_STATUS": "verified"}
-        self.assertEqual(stage(script, DISTRO="arch", **env), blocked)
-        self.assertEqual(stage(script, DISTRO="debian", **env)["BOOTCTRL_BACKEND"], "gpt-ab")
+        for device, backend, bootloader, slot_switch in (
+            ("pdx223", "gpt-ab", "8450-0001_X_Boot_SM8450_LA2.0_U_205", "0"),
+            ("flame", "gpt-ab", "c2f2-0.5-8906123", "0"),
+            ("raven", "devinfo", "slider-17.0-15681480", "1"),
+        ):
+            with self.subTest(device=device):
+                env = {"DEVICE": device, "ARCH_VERIFICATION_STATUS": "verified", "RAVEN_BOOTLOADER_VERSION": "",
+                       "ALLOW_UNSUPPORTED_DISTRO": "1" if device == "pdx223" else "0"}
+                self.assertEqual(stage(script, DISTRO="arch", **env), blocked)
+                debian = stage(script, DISTRO="debian", **env)
+                self.assertEqual(debian["BOOTCTRL_BACKEND"], backend)
+                self.assertEqual(debian["BOOTCTRL_ALLOW_BOOTLOADERS"], bootloader)
+                self.assertEqual(debian["BOOTCTRL_ALLOW_SLOT_SWITCH"], slot_switch)
 
     def test_pinned_key(self):
         with tempfile.TemporaryDirectory() as home:
@@ -128,32 +167,182 @@ class ArchRootfsTests(unittest.TestCase):
         self.assertEqual(re.search(r"^fpr:+([0-9A-F]+):", output, re.M)[1],
                          "68B3537F39A313B3E574D06777193F152BDBE6A6")
 
-    def test_package_lists_and_qcom_sources(self):
+    def test_package_and_service_lists(self):
         def packages(path):
-            names = [line for line in path.read_text().splitlines() if line and not line.startswith("#")]
+            names = read_list(path)
             for name in names:
                 self.assertRegex(name, r"^[a-z0-9][a-z0-9@._+-]*$")
             self.assertEqual(len(names), len(set(names)))
             return set(names)
 
         base = packages(ARCH / "packages/base.txt")
-        device = packages(XUN / "packages.txt")
         self.assertTrue({"networkmanager", "cloud-init", "dnsmasq", "zram-generator", "openssh"} <= base)
-        self.assertTrue({"linux-firmware-qcom", "linux-firmware-atheros", "i2c-tools"} <= device)
-        self.assertFalse(base & device)
         self.assertNotIn("docker", base)
-        recipe = XUN / "packages/qcom-userspace"
-        data = (recipe / "PKGBUILD").read_text()
-        sources = re.search(r"^source=\((.*?)\)", data, re.M | re.S)[1].replace("'", "").split()
-        checksums = re.search(r"^sha256sums=\((.*?)\)", data, re.M | re.S)[1].split()
-        self.assertEqual(len(sources), 6)
-        self.assertEqual(len(checksums), len(sources))
-        self.assertEqual(checksums.count("SKIP"), 4)
-        for name, digest in zip(sources, checksums):
-            if digest == "SKIP":
-                self.assertRegex(name, r"^git\+https://\S+#commit=[0-9a-f]{40}$")
-            else:
-                self.assertEqual(digest, hashlib.sha256((recipe / name).read_bytes()).hexdigest())
+        for device, wanted in (
+            ("xun", {"linux-firmware-qcom", "linux-firmware-atheros", "i2c-tools"}),
+            ("flame", {"linux-firmware-qcom", "linux-firmware-atheros", "linux-firmware-mediatek", "libqmi", "i2c-tools"}),
+            ("raven", {"libnl"}),
+        ):
+            with self.subTest(device=device):
+                listed = packages(ROOT / "devices" / device / "arch/packages.txt")
+                self.assertTrue(wanted <= listed)
+                self.assertFalse(base & listed)
+        services = read_list(ROOT / "devices/flame/arch/services.txt")
+        self.assertEqual(services, ["rmtfs.service", "tqftpserv.service", "pd-mapper.service"])
+
+    def test_pkgbuild_sources_are_pinned(self):
+        recipes = [*ARCH.glob("packages/*/PKGBUILD"), *ROOT.glob("devices/*/arch/packages/*/PKGBUILD")]
+        self.assertGreaterEqual(len(recipes), 4)
+        for path in recipes:
+            with self.subTest(recipe=path.relative_to(ROOT).as_posix()):
+                recipe = read_pkgbuild(path)
+                self.assertEqual(recipe["arch"], ["aarch64"])
+                self.assertTrue(recipe["license"])
+                self.assertEqual(len(recipe["source"]), len(recipe["sha256sums"]))
+                for name, digest in zip(recipe["source"], recipe["sha256sums"]):
+                    if name.startswith("git+"):
+                        self.assertRegex(name, r"^git\+https://\S+#commit=[0-9a-f]{40}$")
+                        self.assertEqual(digest, "SKIP")
+                    else:
+                        self.assertRegex(digest, r"^[0-9a-f]{64}$")
+                    if "://" not in name:
+                        local = path.parent / name
+                        # rootfs/arch/build.sh copies these from packages/btop.
+                        if path.parent == ARCH / "packages/btop":
+                            local = next(BTOP.glob(f"*/{name}"))
+                        self.assertEqual(digest, lf_sha256(local))
+
+    def test_btop_recipe_matches_the_debian_package(self):
+        output = subprocess.run(
+            ["bash", "-c", 'source packages/btop/VERSIONS.env; printf "%s\\n" "$BTOP_UPSTREAM_VERSION" '
+             '"$BTOP_UPSTREAM_TARBALL_URL" "$BTOP_UPSTREAM_TARBALL_SHA256"'],
+            cwd=ROOT, check=True, capture_output=True, text=True,
+        )
+        version, url, digest = output.stdout.split()
+        recipe = read_pkgbuild(ARCH / "packages/btop/PKGBUILD")
+        self.assertEqual(recipe["pkgver"], [version])
+        self.assertEqual(recipe["provides"], [f"btop={version}"])
+        self.assertEqual(recipe["conflicts"], ["btop"])
+        self.assertEqual(recipe["source"][0], f"btop-{version}.tar.gz::{url}")
+        self.assertEqual(recipe["sha256sums"][0], digest)
+        # A new Debian patch has to reach the Arch package too.
+        files = sorted(path.name for path in BTOP.glob("*/*") if path.parent.name in ("src", "patches"))
+        self.assertEqual(sorted(recipe["source"][1:]), files)
+
+    def test_device_recipes(self):
+        def commits(recipe):
+            return dict(source.split("#commit=") for source in recipe["source"] if source.startswith("git+"))
+
+        xun = read_pkgbuild(XUN / "packages/qcom-userspace/PKGBUILD")
+        flame = read_pkgbuild(ROOT / "devices/flame/arch/packages/qcom-userspace/PKGBUILD")
+        shared = {url: commit for url, commit in commits(xun).items() if "linux-msm" in url}
+        pd_mapper = {"git+https://github.com/linux-msm/pd-mapper.git": "34ae9570a7ab70850c84ba65bcc6994a73eabc79"}
+        self.assertEqual(len(shared), 3)
+        self.assertEqual(commits(flame), {**shared, **pd_mapper})
+        for field in ("provides", "conflicts"):
+            self.assertEqual(flame[field], ["qrtr", "rmtfs", "tqftpserv", "pd-mapper"])
+        wpan = read_pkgbuild(ROOT / "devices/raven/arch/packages/wpan-tools/PKGBUILD")
+        self.assertEqual(commits(wpan),
+                         {"git+https://github.com/linux-wpan/wpan-tools.git": "91b0f038aef2f62cb6a222d190b887fdfd6bc164"})
+        self.assertIn("libnl", wpan["depends"])
+
+    def stage_build(self, device, tmp, **env):
+        """Run the real builder with a fake compiler up to its first download; return its stage and OTA bundle."""
+        out, captured, tools = tmp / "out", tmp / "captured", tmp / "tools"
+        for path in (out / "boot", captured, tools):
+            path.mkdir(parents=True)
+        (out / "boot/modules-6.1.0-test.tar.zst").touch()
+        for name, body in {
+            "uname": "echo aarch64",
+            "unshare": "exit 0",
+            "img2simg": "exit 1",
+            # Write the output name into the -o file, and keep a log of all calls.
+            "gcc": 'while [[ "$1" != -o ]]; do shift; done; echo "${2##*/}" > "$2"; echo "$2" >> "$CAPTURED/compiled"',
+            # The first download comes after staging. Keep the stage and stop the build.
+            "curl": 'while [[ "$1" != -o ]]; do shift; done; cp -R "${2%/*}/stage" "${2%/*}/output" "$CAPTURED/"; exit 22',
+        }.items():
+            (tools / name).write_text(f"#!/usr/bin/env bash\nset -eu\n{body}\n", encoding="utf-8", newline="\n")
+            (tools / name).chmod(0o755)
+        env = {**os.environ, "OUT_DIR": str(out), "CAPTURED": str(captured), "BUILD_WORKDIR": str(tmp),
+               "BOOTSTRAP_MODE": "unshare",
+               "PATH": f"{tools}:{os.environ['PATH']}", **env}
+        env.pop("CC", None)
+        result = subprocess.run(["bash", str(ARCH / "build.sh"), device], cwd=ROOT, env=env,
+                                capture_output=True, text=True, timeout=120)
+        self.assertEqual(result.returncode, 22, result.stderr)
+        bundle = captured / f"output/headless-phone-system-{device}-arch.tar.zst"
+        manifest = json.loads(subprocess.check_output(["tar", "--zstd", "-xOf", bundle, "system-manifest.json"]))
+        workers = {entry["path"]: entry for entry in manifest["files"] if entry["path"].startswith("/usr/local/lib/headless-")}
+        return captured, workers
+
+    def test_pixel_runtimes_reach_the_image_and_the_bundle(self):
+        def staged(captured):
+            root = captured / "stage/overlay"
+            return {"/" + path.relative_to(root).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
+                    for path in (root / "usr/local/lib").glob("headless-*/**/*") if path.is_file()}
+
+        with tempfile.TemporaryDirectory() as td:
+            captured, workers = self.stage_build("raven", Path(td))
+            self.assertEqual({path.split("/")[4] for path in workers},
+                             {f"headless-{name}" for name in ("tpu", "camera", "gpu", "sensors", "gnss")})
+            for path in ("/usr/local/lib/headless-tpu/headless-tpu-worker", "/usr/local/lib/headless-tpu/shim/liblog.so",
+                         "/usr/local/lib/headless-gnss/shim/libheadless_gnss_stubs.so"):
+                self.assertIn(path, workers)
+            self.assertEqual({entry["mode"] for entry in workers.values()}, {"0755"})
+            self.assertEqual(staged(captured), {path: entry["sha256"] for path, entry in workers.items()})
+            packages = captured / "stage/packages"
+            self.assertEqual(sorted(path.name for path in packages.iterdir()), ["btop", "wpan-tools"])
+            recipe = read_pkgbuild(packages / "btop/PKGBUILD")
+            for name, digest in list(zip(recipe["source"], recipe["sha256sums"]))[1:]:
+                self.assertEqual(hashlib.sha256((packages / "btop" / name).read_bytes()).hexdigest(), digest)
+
+            # The builder resets all staged modes, so the chroot has to restore these.
+            line = next(line for line in (ARCH / "setup-rootfs.sh").read_text(encoding="utf-8").splitlines()
+                        if line.startswith("for dir in /usr/local/lib/headless-*/"))
+            lib = captured / "stage/overlay/usr/local/lib"
+            for path in lib.rglob("*"):
+                path.chmod(0o755 if path.is_dir() else 0o644)
+            subprocess.run(["bash", "-euc", "shopt -s nullglob; " + line.replace("/usr/local/lib", str(lib))], check=True)
+            for path in lib.rglob("*"):
+                if path.is_file():
+                    want = 0o644 if path.parent == lib else 0o755
+                    self.assertEqual(path.stat().st_mode & 0o777, want, path)
+
+        # The caller can turn single runtimes off, and btop.
+        with tempfile.TemporaryDirectory() as td:
+            off = {f"BUILD_{name}_RUNTIME": "0" for name in ("TPU", "CAMERA", "SENSORS", "GNSS")}
+            captured, workers = self.stage_build("raven", Path(td), INSTALL_BTOP="0", **off)
+            self.assertEqual(list(workers), ["/usr/local/lib/headless-gpu/headless-gpu-worker"])
+            self.assertEqual(set(staged(captured)), set(workers))
+            self.assertFalse((captured / "stage/packages/btop").exists())
+
+        # Qualcomm devices need neither the workers nor an arm64 compiler.
+        with tempfile.TemporaryDirectory() as td:
+            captured, workers = self.stage_build("flame", Path(td))
+            self.assertEqual((workers, staged(captured)), ({}, {}))
+            self.assertFalse((captured / "compiled").exists())
+            self.assertEqual(sorted(path.name for path in (captured / "stage/packages").iterdir()),
+                             ["btop", "qcom-userspace"])
+
+    def test_runtime_defaults_match_debian(self):
+        # Both builders pick the runtimes from DEVICE_SOC. Compare them without running a build.
+        debian = (ROOT / "rootfs/build.sh").read_text(encoding="utf-8")
+        debian = debian[debian.index('DEFAULT_GS101_RUNTIME="0"'):debian.index('if [[ "${BOOTSTRAP_MODE}" == "auto"')]
+        arch = (ARCH / "build.sh").read_text(encoding="utf-8")
+        arch = arch[arch.index("accel=0 lga=0"):arch.index('if [[ "$BOOTSTRAP_MODE" == auto')]
+        names = ("TPU", "LM", "VPU", "GXP", "CAMERA", "GPU", "SENSORS", "GNSS")
+        debian += "".join(f'if [[ "$BUILD_{name}_RUNTIME" == 1 ]]; then echo {name.lower()}; fi\n' for name in names)
+        arch += 'for name in "${runtimes[@]}"; do echo "$name"; done\n'
+        env = {key: value for key, value in os.environ.items() if not key.startswith("BUILD_")}
+        for soc, count in (("gs101", 5), ("lga", 8), ("sm8150", 0), ("sm6225", 0)):
+            with self.subTest(soc=soc):
+                want, got = (
+                    subprocess.run(["bash", "-euo", "pipefail", "-s"], input=script.encode(), check=True,
+                                   capture_output=True, env={**env, "DEVICE_SOC": soc}).stdout.split()
+                    for script in (debian, arch)
+                )
+                self.assertEqual(len(want), count)
+                self.assertEqual(got, want)
 
     def test_source_report_and_invalid_records(self):
         with tempfile.TemporaryDirectory() as td:

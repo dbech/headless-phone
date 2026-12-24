@@ -1,0 +1,39 @@
+# btop with Pixel and Qualcomm telemetry. The header and the patch come from
+# packages/btop, which also builds the Debian package; rootfs/arch/build.sh puts
+# them next to this file. Keep version and checksums in step with VERSIONS.env.
+pkgname=headless-btop
+pkgver=1.4.8
+pkgrel=1
+pkgdesc='Resource monitor with telemetry for Pixel and Qualcomm phones'
+arch=(aarch64)
+url='https://github.com/aristocratos/btop'
+license=(Apache-2.0)
+depends=(glibc gcc-libs)
+provides=("btop=$pkgver")
+conflicts=(btop)
+options=(!debug)
+source=(
+  "btop-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz"
+  btop_pixel.hpp
+  0001-pixel-gs101-telemetry.patch
+)
+sha256sums=(67e07c21b770a6d884c5e50ba1d2cfc90732ea57459367d8732ec7ecbeb3be5f
+            0f01dbe7830b4ddabce71ca4fa7d149bb2a3751a74e269b5530c6796939bf0c5
+            f6e8fc8f6138fda1979de2b27cac91cb509c08fdf9bfaba928386a20b019a64d)
+
+prepare() {
+  install -m644 btop_pixel.hpp "btop-$pkgver/src/linux/btop_pixel.hpp"
+  patch -d "btop-$pkgver" -p1 --fuzz=0 -i "$srcdir/0001-pixel-gs101-telemetry.patch"
+}
+
+build() {
+  # makepkg sets the number of jobs in MAKEFLAGS
+  make -C "btop-$pkgver" PLATFORM=Linux ARCH=aarch64 GPU_SUPPORT=true \
+    INTEL_GPU_SUPPORT=false STATIC=false STRIP=true LTO=""
+}
+
+package() {
+  make -C "btop-$pkgver" PLATFORM=Linux ARCH=aarch64 GPU_SUPPORT=true \
+    INTEL_GPU_SUPPORT=false STATIC=false STRIP=true LTO="" \
+    DESTDIR="$pkgdir" PREFIX=/usr install
+}

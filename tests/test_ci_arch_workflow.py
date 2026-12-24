@@ -49,14 +49,18 @@ class ArchWorkflowTests(unittest.TestCase):
     def test_matrix_verification_gate(self):
         errors, statuses = profiles.validate_repo_devices(ROOT)
         self.assertEqual(errors, [])
-        # Prove the actual default assignment is visible to the verifier.
-        with tempfile.TemporaryDirectory() as tmp:
-            ci = Path(tmp) / ".github/workflows/ci.yml"
-            ci.parent.mkdir(parents=True)
-            ci.write_text(CI.replace("ARCH_DEVICES_JSON='[]'", """ARCH_DEVICES_JSON='["xun"]'"""),
-                          encoding="utf-8")
-            errors = profiles.validate_ci_default_matrices(Path(tmp), dict(statuses), {"xun": "experimental"})
-            self.assertIn("unverified device 'xun'", "\n".join(errors))
+        arch_statuses = profiles.collect_arch_statuses(ROOT)
+        self.assertEqual(arch_statuses, dict.fromkeys(("flame", "raven", "xun"), "experimental"))
+        # Prove the actual default assignment is visible to the verifier. A
+        # Debian-verified device is refused like any other.
+        for device in arch_statuses:
+            with self.subTest(device=device), tempfile.TemporaryDirectory() as tmp:
+                ci = Path(tmp) / ".github/workflows/ci.yml"
+                ci.parent.mkdir(parents=True)
+                ci.write_text(CI.replace("ARCH_DEVICES_JSON='[]'", f"""ARCH_DEVICES_JSON='["{device}"]'"""),
+                              encoding="utf-8")
+                errors = profiles.validate_ci_default_matrices(Path(tmp), dict(statuses), arch_statuses)
+                self.assertIn(f"unverified device '{device}'", "\n".join(errors))
 
     def plan(self, device, distro, *, event="workflow_dispatch", ref="refs/heads/master", panel="", error=None,
              script=PLAN):
@@ -91,9 +95,12 @@ class ArchWorkflowTests(unittest.TestCase):
             ("xun", "debian", ["xun"], []),
             ("xun", "arch", ["xun"], ["xun"]),
             ("xun", "all", ["xun"], ["xun"]),
-            ("raven", "all", ["raven"], []),
-            ("all", "arch", ["xun"], ["xun"]),
-            ("all", "all", all_devices, ["xun"]),
+            ("raven", "all", ["raven"], ["raven"]),
+            ("raven", "arch", ["raven"], ["raven"]),
+            ("flame", "arch", ["flame"], ["flame"]),
+            ("pdx223", "all", ["pdx223"], []),
+            ("all", "arch", ["raven", "flame", "xun"], ["raven", "flame", "xun"]),
+            ("all", "all", all_devices, ["raven", "flame", "xun"]),
         ):
             with self.subTest(device=device, distro=distro):
                 out = self.plan(device, distro)
@@ -102,7 +109,7 @@ class ArchWorkflowTests(unittest.TestCase):
                 self.assertEqual(out["run_build"], "true")
                 self.assertEqual(out["run_debian_build"], "false" if distro == "arch" else "true")
                 self.assertEqual(out["run_arch_build"], "true" if arch else "false")
-        self.plan("raven", "arch", error="SUPPORTED_DISTROS")
+        self.plan("pdx223", "arch", error="SUPPORTED_DISTROS")
         self.plan("xun", "unknown", error="unknown distro")
 
     def test_automatic_arch_matrix_is_checked_when_it_runs(self):
@@ -113,12 +120,13 @@ class ArchWorkflowTests(unittest.TestCase):
         self.plan("xun", "", event="push", ref="refs/tags/v1", script=script, error="unverified device 'xun'")
 
     def test_panel_needs_one_device_that_has_it(self):
-        for device, distro, panel in (("xun", "debian", "boe"), ("xun", "all", "huaxing"), ("all", "arch", "boe")):
+        for device, distro, panel in (("xun", "debian", "boe"), ("xun", "all", "huaxing"), ("xun", "arch", "boe")):
             with self.subTest(device=device, distro=distro, panel=panel):
                 self.assertEqual(json.loads(self.plan(device, distro, panel=panel)["devices"]), ["xun"])
         for device, distro, panel, error in (
             ("all", "debian", "boe", "needs a single device"),
             ("all", "all", "boe", "needs a single device"),
+            ("all", "arch", "boe", "needs a single device"),
             ("raven", "debian", "boe", "raven has no panel 'boe'"),
             ("xun", "debian", "BOE", "xun has no panel 'BOE'"),
             ("xun", "arch", "*", "xun has no panel '*'"),
@@ -147,20 +155,20 @@ class ArchWorkflowTests(unittest.TestCase):
         verify = scripts["Verify Arch system bundle and ext4 image"]
         package = scripts["Compress sparse Arch rootfs and stage build artifacts"]
         # Use the real overlay and a small unmounted ext4 fixture, without sudo.
-        setup = textwrap.dedent(r"""
+        fixture = textwrap.dedent(r"""
             set -euo pipefail
             repo="$PWD"
             tmp="$(mktemp -d)"
             trap 'rm -rf -- "$tmp"' EXIT
             cd "$tmp"
-            export DEVICE=xun INSTALL_DOCKER=0 GITHUB_STEP_SUMMARY="$tmp/summary"
-            out=out/xun/rootfs-arch
-            mkdir -p "$out" root/{home/admin,etc/headless-phone,usr/local,var/lib/headless-phone}
+            export DEVICE=@DEVICE@ INSTALL_DOCKER=0 GITHUB_STEP_SUMMARY="$tmp/summary"
+            out=out/@DEVICE@/rootfs-arch
+            mkdir -p "$out" root/{home/admin,etc/headless-phone,usr/bin,usr/local,var/lib/headless-phone}
             cp -R "$repo/rootfs/overlay/usr/local/"{bin,sbin} root/usr/local/
             chmod 755 root/usr/local/{bin,sbin}/*
             ln -s /usr/local/sbin/cloud-init-lite root/usr/local/bin/cloud-init
             echo admin > root/etc/headless-phone/factory-user
-            echo xun > root/etc/headless-phone/device
+            echo @DEVICE@ > root/etc/headless-phone/device
             echo arch > root/etc/headless-phone/distro
             echo '{}' > root/var/lib/headless-phone/installed-system-manifest.json
             mkdir -p root/etc/systemd/system/{multi-user,sysinit}.target.wants
@@ -169,30 +177,80 @@ class ArchWorkflowTests(unittest.TestCase):
               case "$unit" in mount-vendor|firstboot-setup) target=sysinit ;; esac
               ln -s "../$unit.service" "root/etc/systemd/system/$target.target.wants/$unit.service"
             done
-            img="$out/rootfs-xun-arch.ext4"
+            for tool in btop @TOOLS@; do install -m755 /dev/null "root/usr/bin/$tool"; done
+            for unit in @UNITS@; do
+              ln -s "/usr/lib/systemd/system/$unit" "root/etc/systemd/system/multi-user.target.wants/$unit"
+            done
+            mkdir -p payload/usr/local/sbin
+            for file in @WORKERS@; do
+              install -Dm755 /dev/null "root/usr/local/lib/$file"
+              install -Dm755 /dev/null "payload/usr/local/lib/$file"
+            done
+            @BREAK@
+            img="$out/rootfs-@DEVICE@-arch.ext4"
             mkfs.ext4 -q -F -d root "$img" 16M
             for field in uid gid; do debugfs -w -R "sif /home/admin $field 1000" "$img"; done
-            mkdir -p payload/usr/local/sbin
             touch SHA256SUMS.txt payload/usr/local/sbin/os-upgrade
-            echo '{"distro":"arch","device":"xun"}' > system-manifest.json
-            tar --zstd -cf "$out/headless-phone-system-xun-arch.tar.zst" system-manifest.json SHA256SUMS.txt payload
-            echo sparse > "$out/userdata-xun-arch.simg"
-            echo licenses > "$out/SOURCES-AND-LICENSES-rootfs-xun-arch.txt"
-            echo packages > "$out/pacman-manifest-xun-arch.tsv"
-            echo source > "$out/rootfs-arch-local-source-xun.tar.zst"
+            echo '@MANIFEST@' > system-manifest.json
+            tar --zstd -cf "$out/headless-phone-system-@DEVICE@-arch.tar.zst" system-manifest.json SHA256SUMS.txt payload
+            echo sparse > "$out/userdata-@DEVICE@-arch.simg"
+            echo licenses > "$out/SOURCES-AND-LICENSES-rootfs-@DEVICE@-arch.txt"
+            echo packages > "$out/pacman-manifest-@DEVICE@-arch.tsv"
+            echo source > "$out/rootfs-arch-local-source-@DEVICE@.tar.zst"
         """)
         check = textwrap.dedent(r"""
-            cd out/ci/rootfs-arch-xun
+            cd out/ci/rootfs-arch-@DEVICE@
             sha256sum -c SHA256SUMS.txt
-            test "$(zstd -dc userdata-xun-arch.simg.zst)" = sparse
-            test -s rootfs-arch-local-source-xun.tar.zst
+            test "$(zstd -dc userdata-@DEVICE@-arch.simg.zst)" = sparse
+            test -s rootfs-arch-local-source-@DEVICE@.tar.zst
             test -s "$GITHUB_STEP_SUMMARY"
         """)
-        result = bash(setup + "(\n" + verify + ")\n(\n" + package + ")\n" + check)
-        self.assertEqual(result.returncode, 0, result.stderr.decode())
-        result = bash(setup + "INSTALL_DOCKER=1\n" + verify)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("/usr/bin/docker", result.stderr.decode())
+        workers = ["headless-tpu/headless-tpu-worker", "headless-camera/headless-camera-worker",
+                   "headless-gpu/headless-gpu-worker", "headless-sensors/headless-sensors-worker",
+                   "headless-gnss/shim/libheadless_gnss_stubs.so"]
+        qcom = ["rmtfs", "tqftpserv", "pd-mapper"]
+
+        def run(device, script, broken="true", worker_mode="0755"):
+            files = workers if device == "raven" else []
+            manifest = {"distro": "arch", "device": device, "files": [
+                {"path": "/usr/local/bin/cloud-init", "type": "symlink", "target": "/usr/local/sbin/cloud-init-lite"},
+                *({"path": f"/usr/local/lib/{file}", "type": "file", "mode": worker_mode} for file in files),
+            ]}
+            setup = fixture
+            for name, value in {
+                "DEVICE": device,
+                "TOOLS": " ".join({"raven": ["iwpan"], "flame": qcom}.get(device, [])),
+                "UNITS": " ".join(f"{name}.service" for name in qcom) if device == "flame" else "",
+                "WORKERS": " ".join(files),
+                "MANIFEST": json.dumps(manifest),
+                "BREAK": broken,
+            }.items():
+                setup = setup.replace(f"@{name}@", value)
+            return bash(setup + script.replace("@DEVICE@", device))
+
+        for device in ("xun", "flame", "raven"):
+            with self.subTest(device=device):
+                result = run(device, "(\n" + verify + ")\n(\n" + package + ")\n" + check)
+                self.assertEqual(result.returncode, 0, result.stderr.decode())
+        for device, script, broken, error in (
+            ("xun", "INSTALL_DOCKER=1\n", "true", "/usr/bin/docker"),
+            ("xun", "", "rm root/usr/bin/btop", "/usr/bin/btop"),
+            ("raven", "", "rm root/usr/bin/iwpan", "/usr/bin/iwpan"),
+            ("raven", "", f"chmod 644 root/usr/local/lib/{workers[-1]}", workers[-1]),
+            ("raven", "", f"rm payload/usr/local/lib/{workers[0]}", workers[0]),
+            ("flame", "", "chmod 644 root/usr/bin/pd-mapper", "/usr/bin/pd-mapper"),
+            ("flame", "", "rm root/etc/systemd/system/multi-user.target.wants/pd-mapper.service", "wants/pd-mapper.service"),
+        ):
+            with self.subTest(device=device, script=script, broken=broken):
+                result = run(device, script + verify, broken)
+                self.assertNotEqual(result.returncode, 0)
+                # The last check that was started is the one that failed.
+                checks = [line for line in result.stderr.decode().splitlines() if line.startswith("Checking ")]
+                self.assertIn(error, checks[-1])
+        self.assertNotEqual(run("raven", verify, worker_mode="0644").returncode, 0)
+        leftover = "printf 'gcc\\t16-1\\n' >> out/xun/rootfs-arch/pacman-manifest-xun-arch.tsv\n"
+        self.assertIn("build tools were left", run("xun", leftover + verify).stderr.decode())
+        self.assertEqual(run("xun", "INSTALL_BTOP=0\n" + verify, "rm root/usr/bin/btop").returncode, 0)
 
 
 if __name__ == "__main__":

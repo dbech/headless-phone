@@ -37,6 +37,7 @@ build_deps=()
 if (( ${#recipes[@]} )); then build_deps+=(base-devel git meson); fi
 if [[ -n "$topology" ]]; then build_deps+=(m4); fi
 if (( ${#build_deps[@]} )); then
+  pacman -Qq > before-build.txt
   pac -S --needed --asdeps "${build_deps[@]}"
 fi
 if (( ${#recipes[@]} )); then
@@ -67,13 +68,17 @@ if [[ -n "$topology" ]]; then
   tar --exclude=.git -caf sources/audioreach-topology.tar.zst topology.m4 audioreach-topology
 fi
 if (( ${#build_deps[@]} )); then
-  mapfile -t orphans < <(pacman -Qdtq || true)
+  # -tt also lists base-devel, which is an optional dependency of pacman. Keep
+  # what was there before the build.
+  mapfile -t orphans < <(pacman -Qdttq | grep -vxFf before-build.txt)
   if (( ${#orphans[@]} )); then pac -Rns "${orphans[@]}"; fi
 fi
 
 tar -C overlay --owner=0 --group=0 -cf - . | tar -C / --keep-directory-symlink -xf -
 chmod 755 /usr/local/{bin,sbin}/*
 chmod 644 /usr/local/lib/headless_*.py
+# Pixel workers and shims, with the modes that the OTA bundle records for them.
+for dir in /usr/local/lib/headless-*/; do find "$dir" -type f -exec chmod 755 {} +; done
 install -d -m700 /etc/NetworkManager/system-connections /var/lib/cloud/seed/nocloud
 depmod "$kver"
 systemd-sysusers

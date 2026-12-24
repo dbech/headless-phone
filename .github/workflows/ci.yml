@@ -2065,7 +2065,7 @@ jobs:
           test "$(uname -m)" = aarch64
           sudo apt-get -o Acquire::Retries=3 update -qq
           sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
-            e2fsprogs android-sdk-libsparse-utils zstd curl gnupg ca-certificates git python3 tar util-linux
+            e2fsprogs android-sdk-libsparse-utils gcc zstd curl gnupg ca-certificates git python3 tar util-linux
 
       - name: Download boot bundle artifact from kernel job
         uses: actions/download-artifact@v8
@@ -2108,6 +2108,10 @@ jobs:
           test -s "userdata-${DEVICE}-arch.simg"
           test -s "SOURCES-AND-LICENSES-rootfs-${DEVICE}-arch.txt"
           test -s "pacman-manifest-${DEVICE}-arch.tsv"
+          if cut -f1 "pacman-manifest-${DEVICE}-arch.tsv" | grep -Eqx 'base-devel|gcc|meson'; then
+            echo "ERROR: build tools were left in the Arch image" >&2
+            exit 1
+          fi
 
           SYS_LIST="$(tar --zstd -tf "${SYS_BUNDLE}")"
           grep -Fqx 'system-manifest.json' <<<"${SYS_LIST}"
@@ -2151,9 +2155,38 @@ jobs:
           if [[ "${INSTALL_DOCKER}" == 1 ]]; then
             check_file /usr/bin/docker 0755
           fi
+          if [[ "${INSTALL_BTOP:-1}" == 1 ]]; then
+            check_file /usr/bin/btop 0755
+          fi
+
+          DEVICE_UNITS=()
+          case "${DEVICE}" in
+            raven)
+              check_file /usr/bin/iwpan 0755
+              # Workers and shims must be the same in the image and in the OTA bundle.
+              BUNDLE_MODES="$(tar --zstd -xOf "${SYS_BUNDLE}" system-manifest.json | python3 -c '
+          import json, sys
+          for entry in json.load(sys.stdin)["files"]:
+              print(entry.get("mode", "-"), entry["path"])
+          ')"
+              for file in headless-tpu/headless-tpu-worker headless-camera/headless-camera-worker \
+                  headless-gpu/headless-gpu-worker headless-sensors/headless-sensors-worker \
+                  headless-gnss/shim/libheadless_gnss_stubs.so; do
+                check_file "/usr/local/lib/${file}" 0755
+                grep -Fqx "payload/usr/local/lib/${file}" <<<"${SYS_LIST}"
+                grep -Fqx "0755 /usr/local/lib/${file}" <<<"${BUNDLE_MODES}"
+              done
+              ;;
+            flame)
+              for tool in rmtfs tqftpserv pd-mapper; do
+                check_file "/usr/bin/${tool}" 0755
+                DEVICE_UNITS+=("${tool}.service")
+              done
+              ;;
+          esac
 
           # The two early-boot units declare WantedBy=sysinit.target.
-          for unit in NetworkManager.service sshd.service pacman-init.service mark-boot-ok.service; do
+          for unit in NetworkManager.service sshd.service pacman-init.service mark-boot-ok.service "${DEVICE_UNITS[@]}"; do
             image_stat "/etc/systemd/system/multi-user.target.wants/${unit}" | grep -Eq 'Type:[[:space:]]+symlink'
           done
           for unit in mount-vendor.service firstboot-setup.service; do

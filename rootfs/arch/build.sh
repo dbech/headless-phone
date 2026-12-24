@@ -13,7 +13,8 @@ usage() {
 Usage: rootfs/arch/build.sh <device>
 Requires OUT_DIR/boot/modules-*.tar.zst and a native arm64 host or qemu-aarch64
 binfmt_misc. OUT_DIR defaults to out/<device>. Outputs go to OUT_DIR/rootfs-arch.
-BOOTSTRAP_MODE=auto|root|unshare  ROOTFS_SIZE=3584M  INSTALL_DOCKER=1
+BOOTSTRAP_MODE=auto|root|unshare  ROOTFS_SIZE=3584M  INSTALL_DOCKER=1  INSTALL_BTOP=1
+BUILD_{TPU,LM,VPU,GXP,CAMERA,GPU,SENSORS,GNSS}_RUNTIME=0|1 (default: by SoC, as on Debian)
 DEFAULT_USER=admin  DEFAULT_PASS=headless  BUILD_WORKDIR=/tmp  CI_JOBS=nproc
 ALARM_URL may point to a mirror or local file:// archive with adjacent .sig.
 EOF
@@ -32,13 +33,29 @@ ROOTFS_OUT="$OUT_DIR/rootfs-arch"
 DEFAULT_USER="${DEFAULT_USER:-admin}"
 DEFAULT_PASS="${DEFAULT_PASS:-headless}"
 INSTALL_DOCKER="${INSTALL_DOCKER:-1}"
+INSTALL_BTOP="${INSTALL_BTOP:-1}"
 CI_JOBS="${CI_JOBS:-$(nproc)}"
 BOOTSTRAP_MODE="${BOOTSTRAP_MODE:-auto}"
 [[ "$DEFAULT_USER" =~ ^[a-z_][a-z0-9_-]{0,31}$ && "$DEFAULT_USER" != root ]] || die "invalid DEFAULT_USER"
 [[ "$DEFAULT_PASS" != *$'\n'* && "$DEFAULT_PASS" != *$'\r'* ]] || die "invalid DEFAULT_PASS"
 [[ "$INSTALL_DOCKER" =~ ^[01]$ ]] || die "INSTALL_DOCKER must be 0 or 1"
+[[ "$INSTALL_BTOP" =~ ^[01]$ ]] || die "INSTALL_BTOP must be 0 or 1"
 [[ "$ROOTFS_SIZE" =~ ^[1-9][0-9]*[KMGTP]?$ ]] || die "invalid ROOTFS_SIZE"
 [[ "$CI_JOBS" =~ ^[1-9][0-9]*$ ]] || die "invalid CI_JOBS"
+# Pixel workers and shims from tools/<name>/build.sh, with the same defaults as Debian.
+accel=0 lga=0
+case "${DEVICE_SOC:-}" in
+  gs101) accel=1 ;;
+  lga) accel=1 lga=1 ;;
+esac
+runtimes=()
+for spec in "tpu:$accel" "lm:$lga" "vpu:$lga" "gxp:$lga" "camera:$accel" "gpu:$accel" "sensors:$accel" "gnss:$accel"; do
+  name="${spec%:*}"
+  var="BUILD_${name^^}_RUNTIME"
+  enabled="${!var:-${spec#*:}}"
+  [[ "$enabled" =~ ^[01]$ ]] || die "$var must be 0 or 1"
+  if [[ "$enabled" == 1 ]]; then runtimes+=("$name"); fi
+done
 if [[ "$BOOTSTRAP_MODE" == auto ]]; then
   if (( EUID == 0 )); then BOOTSTRAP_MODE=root; else BOOTSTRAP_MODE=unshare; fi
 fi
@@ -57,6 +74,11 @@ KVER="${KVER%.tar.zst}"
 for tool in unshare gpg gpgv curl zstd tar python3 mkfs.ext4 img2simg chroot; do
   command -v "$tool" >/dev/null || die "missing host tool: $tool"
 done
+if (( ${#runtimes[@]} )) && [[ -z "${CC:-}" ]]; then
+  cc=aarch64-linux-gnu-gcc
+  if [[ "$(uname -m)" == aarch64 ]]; then cc=gcc; fi
+  command -v "$cc" >/dev/null || die "missing host tool: $cc (needed for the ${runtimes[*]} runtimes)"
+fi
 if [[ "$(uname -m)" != aarch64 ]]; then
   grep -qs '^enabled' /proc/sys/fs/binfmt_misc/qemu-aarch64* ||
     die "install qemu-user with aarch64 binfmt_misc support"
@@ -90,6 +112,15 @@ stage_device_config
 if [[ -f "$CONF_STAGE/90-headless-vendor-fw.conf" ]]; then
   install -Dm644 "$CONF_STAGE/90-headless-vendor-fw.conf" "$overlay/etc/modprobe.d/90-headless-vendor-fw.conf"
 fi
+# The image and the OTA bundle get the same files from the same build.
+for name in "${runtimes[@]}"; do
+  runtime="$work/runtimes/$name"
+  mkdir -p "$runtime"
+  bash "$REPO_ROOT/tools/$name/build.sh" "$runtime"
+  mkdir -p "$overlay/usr/local/lib/headless-$name"
+  cp -R "$runtime/." "$overlay/usr/local/lib/headless-$name/"
+  bundle_args+=("--$name-stage" "$runtime")
+done
 python3 "$REPO_ROOT/rootfs/build_system_bundle.py" "${bundle_args[@]}"
 rm -f "$CONF_STAGE/90-headless-vendor-fw.conf"
 ln -s /usr/local/sbin/cloud-init-lite "$overlay/usr/local/bin/cloud-init"
@@ -103,6 +134,15 @@ done
 for recipe in "$DEVICE_DIR"/arch/packages/*/PKGBUILD; do
   cp -R "${recipe%/*}" "$stage/packages/"
 done
+if [[ "$INSTALL_BTOP" == 1 ]]; then
+  # One source for both distros. The checksums are of the LF files, but Git may
+  # check them out as CRLF on Windows.
+  mkdir "$stage/packages/btop"
+  for file in "$HERE/packages/btop/PKGBUILD" "$REPO_ROOT/packages/btop/src/btop_pixel.hpp" \
+      "$REPO_ROOT/packages/btop/patches/0001-pixel-gs101-telemetry.patch"; do
+    sed 's/\r$//' "$file" > "$stage/packages/btop/${file##*/}"
+  done
+fi
 tplg=""
 if [[ -n "${AUDIOREACH_TPLG_BUILD:-}" ]]; then
   tplg="${AUDIOREACH_TPLG_BUILD%%=*}"
