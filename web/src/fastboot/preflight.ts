@@ -13,8 +13,10 @@
 
 import {
   getAcceptedFastbootProducts,
+  getEffectiveVerificationStatus,
   matchesDeviceProduct,
   type DeviceProfile,
+  type Distro,
 } from "../types/devices";
 import {
   assertValidBootImageSet,
@@ -37,6 +39,8 @@ export interface SlotStatus {
 export interface PreflightReport {
   /** Target device profile codename this report was evaluated against. */
   deviceCodename: string;
+  /** Selected OS distro this report was evaluated against. */
+  distro?: Distro;
   /** Monotonic WebUSB session identifier bound to the connected device handle. */
   usbSessionId: number;
   product: string;
@@ -105,6 +109,7 @@ export function predictFallbackHostname(codename: string, serialno: string): str
 
 export interface PreflightEvalInput {
   device: DeviceProfile;
+  distro?: Distro;
   usbSessionId?: number;
   product: string;
   isUserspace: boolean;
@@ -129,6 +134,14 @@ export function requiredBootPartitionsForSlot(
 
 export function evaluatePreflight(input: PreflightEvalInput): PreflightReport {
   const { device } = input;
+  const effectiveDistro: Distro = input.distro ?? "debian";
+  const effectiveVerification = getEffectiveVerificationStatus(device, effectiveDistro);
+  const isExperimentalArchOnVerifiedDevice =
+    effectiveDistro === "arch" &&
+    effectiveVerification === "experimental" &&
+    device.verificationStatus === "verified";
+  const effectiveBootctrlBackend =
+    effectiveVerification === "experimental" ? "none" : device.bootctrlBackend;
   const baseBlockingErrors: string[] = [];
   const warnings: string[] = [];
   const product = input.product.trim();
@@ -183,7 +196,7 @@ export function evaluatePreflight(input: PreflightEvalInput): PreflightReport {
   let recommendedSlot: SlotName;
   if (device.preferDefaultSlot) {
     recommendedSlot = device.defaultSlot;
-  } else if (device.preferInactiveSlot && input.currentSlot) {
+  } else if ((device.preferInactiveSlot || isExperimentalArchOnVerifiedDevice) && input.currentSlot) {
     const inactive = input.currentSlot === "a" ? "b" : "a";
     const activeSuccess = input.slots[input.currentSlot]?.successful?.trim().toLowerCase();
     const inactiveSuccess = input.slots[inactive]?.successful?.trim().toLowerCase();
@@ -203,12 +216,14 @@ export function evaluatePreflight(input: PreflightEvalInput): PreflightReport {
 
   let bootloaderAllowlistStatus: PreflightReport["bootloaderAllowlistStatus"];
 
-  if (device.bootctrlBackend === "none" || device.allowedBootloaders.length === 0) {
+  if (effectiveBootctrlBackend === "none" || device.allowedBootloaders.length === 0) {
     bootloaderAllowlistStatus = "unverified_device";
     warnings.push(
-      device.verificationStatus === "experimental"
-        ? `${device.name} (${device.codename}) is an experimental profile without automatic boot-success marking. Reboots will count down slot retries until marked successful manually.`
-        : `${device.name} (${device.codename}) does not mark A/B slot success automatically yet. Reboots will count down slot retries until marked successful manually.`
+      isExperimentalArchOnVerifiedDevice
+        ? `Arch Linux ARM on ${device.name} (${device.codename}) is experimental and ships with automatic boot-success marking disabled (BOOTCTRL_BACKEND=none). Reboots will count down slot retries until marked successful manually.`
+        : device.verificationStatus === "experimental"
+          ? `${device.name} (${device.codename}) is an experimental profile without automatic boot-success marking. Reboots will count down slot retries until marked successful manually.`
+          : `${device.name} (${device.codename}) does not mark A/B slot success automatically yet. Reboots will count down slot retries until marked successful manually.`
     );
   } else {
     const allowedSet = new Set(device.allowedBootloaders);
@@ -229,6 +244,7 @@ export function evaluatePreflight(input: PreflightEvalInput): PreflightReport {
 
   return {
     deviceCodename: device.codename,
+    distro: effectiveDistro,
     usbSessionId: input.usbSessionId ?? 0,
     product,
     isUserspace: input.isUserspace,
@@ -263,7 +279,8 @@ export function getPreflightBlockingErrorsForSlot(report: PreflightReport, targe
 
 export async function runFastbootPreflight(
   client: WebUsbFastbootClient,
-  device: DeviceProfile
+  device: DeviceProfile,
+  distro: Distro = "debian"
 ): Promise<PreflightReport> {
   const usbSessionId = client.sessionId;
   const product = (await client.getVar("product")) ?? "";
@@ -311,6 +328,7 @@ export async function runFastbootPreflight(
 
   return evaluatePreflight({
     device,
+    distro,
     usbSessionId,
     product,
     isUserspace,

@@ -77,8 +77,13 @@ kernel/build.sh flame
 # 2. Package Header v2 boot.img and dtbo.img with AVB v1.0 hash footers
 initramfs/build.sh flame
 
-# 3. Build Debian 13 (trixie) arm64 + Docker rootfs
+# 3. Build Debian 13 (trixie) arm64 + Docker rootfs (verified default)
 rootfs/build.sh flame
+
+# 3b. Optional experimental Arch Linux ARM rootfs (uses the same boot bundle;
+# builds qrtr/rmtfs/tqftpserv/pd-mapper + headless-btop; ships BOOTCTRL_BACKEND=none
+# until verified on Pixel 4 hardware)
+rootfs/build.sh --distro arch flame
 ```
 
 ### First-Time Install (Disables AVB on Slot `b` + Writes `userdata`)

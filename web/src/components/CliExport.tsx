@@ -9,6 +9,7 @@ import { validateHeadlessConfig, type HeadlessConfig } from "../config/schema";
 import { buildNoCloudSeed } from "../config/seed";
 import type { SlotName } from "../fastboot/guardrails";
 import {
+  getEffectiveVerificationStatus,
   supportsFrigateInternalCamera,
   supportsFrigatePreset,
   type DeviceProfile,
@@ -64,7 +65,8 @@ export function CliExportDialog({
   const distro = imageSelection.selectedDistro;
   const vbmetaMode = imageSelection.vbmeta.mode;
   const customize = config.customize && !bootOnly;
-  const effectiveFrigateSupported = frigateSupported && supportsFrigatePreset(device);
+  const effectiveFrigateSupported = distro === "debian" && frigateSupported && supportsFrigatePreset(device);
+  const effectiveKismetSupported = distro === "debian" && device.supportsKismet;
   const frigateInternalCameraSupported = supportsFrigateInternalCamera(device);
   const seedOptions = useMemo(
     () => ({
@@ -73,7 +75,7 @@ export function CliExportDialog({
       allowedCameraIds: device.cameras.map((c) => c.id),
       frigateSupported: effectiveFrigateSupported,
       frigateInternalCameraSupported,
-      kismetSupported: device.supportsKismet,
+      kismetSupported: effectiveKismetSupported,
       distro,
       kdeDesktopSupported: device.supportsKdeDesktop,
       supportsChargeLimit: device.supportsChargeLimit,
@@ -84,7 +86,7 @@ export function CliExportDialog({
       device.soc,
       device.cameras,
       device.supportsChargeLimit,
-      device.supportsKismet,
+      effectiveKismetSupported,
       device.supportsKdeDesktop,
       distro,
       effectiveFrigateSupported,
@@ -121,10 +123,10 @@ export function CliExportDialog({
   );
   const kismetPostBootCommand = useMemo(
     () =>
-      customize && device.supportsKismet && config.kismet.enabled && validation.valid
+      customize && effectiveKismetSupported && config.kismet.enabled && validation.valid
         ? buildKismetPostBootCommand(config, { selectedReleaseTag })
         : null,
-    [customize, device.supportsKismet, config, validation.valid, selectedReleaseTag]
+    [customize, effectiveKismetSupported, config, validation.valid, selectedReleaseTag]
   );
   const localUnresolvedNoCreds =
     customize &&
@@ -163,11 +165,18 @@ export function CliExportDialog({
   const customVbmetaFileName =
     imageSelection.vbmeta.mode === "custom" ? (imageSelection.vbmeta.file?.name ?? null) : null;
   const exportNodeYaml = () => buildFlashPyNodeYaml(config, { device, distro, selectedReleaseTag });
+  const requireExplicitTestSlot =
+    (device.preferInactiveSlot ||
+      (!bootOnly &&
+        !device.preferDefaultSlot &&
+        distro === "arch" &&
+        getEffectiveVerificationStatus(device, distro) === "experimental")) &&
+    !slotConfirmed;
   const commands = open
     ? buildFlashPyCliCommands({
         device: device.codename,
         distro,
-        slot: device.preferInactiveSlot && !slotConfirmed ? null : targetSlot,
+        slot: requireExplicitTestSlot ? null : targetSlot,
         customize,
         vbmetaMode,
         customVbmetaFileName,

@@ -83,8 +83,8 @@ it("selects Arch separately from verified Debian, resets KDE and requires consen
   vi.spyOn(WebUsbFastbootClient.prototype, "requestAndConnect").mockResolvedValue({} as USBDevice);
   vi.spyOn(WebUsbFastbootClient.prototype, "sessionId", "get").mockReturnValue(1);
   vi.spyOn(WebUsbFastbootClient.prototype, "sessionState", "get").mockReturnValue("connected");
-  vi.spyOn(preflight, "runFastbootPreflight").mockImplementation(async (_, dev) => preflight.evaluatePreflight({
-    device: dev, usbSessionId: 1, product: "fixture", isUserspace: false, unlocked: true, slotCount: 2,
+  vi.spyOn(preflight, "runFastbootPreflight").mockImplementation(async (_, dev, selectedDistro) => preflight.evaluatePreflight({
+    device: dev, distro: selectedDistro, usbSessionId: 1, product: "fixture", isUserspace: false, unlocked: true, slotCount: 2,
     currentSlot: "b", versionBootloader: "fixture", versionBaseband: "", serialno: "",
     slots: {
       a: { slot: "a", successful: "yes", unbootable: "no", retryCount: "7" },
@@ -92,6 +92,7 @@ it("selects Arch separately from verified Debian, resets KDE and requires consen
     },
     maxDownloadSize: 512 * 1024 * 1024,
     partitionSizes: {
+      boot_a: 67108864, vendor_boot_a: 67108864, dtbo_a: 16777216, vbmeta_a: 65536,
       boot_b: 67108864, vendor_boot_b: 67108864, dtbo_b: 16777216, vbmeta_b: 65536,
       userdata: 64 * 1024 ** 3,
     },
@@ -99,6 +100,8 @@ it("selects Arch separately from verified Debian, resets KDE and requires consen
   try {
     render(<App />);
     const phone = screen.getByLabelText("Phone");
+    expect(screen.getByLabelText("Operating system")).toBeTruthy();
+    fireEvent.change(phone, { target: { value: "pdx223" } });
     expect(screen.queryByLabelText("Operating system")).toBeNull();
     fireEvent.change(phone, { target: { value: "fixture" } });
     const os = screen.getByLabelText("Operating system") as HTMLSelectElement;
@@ -131,7 +134,7 @@ it("selects Arch separately from verified Debian, resets KDE and requires consen
     expect(screen.queryByText(/KDE Plasma desktop/)).toBeNull();
     fireEvent.change(os, { target: { value: "arch" } });
     expect(plasma().checked).toBe(false);
-    fireEvent.change(phone, { target: { value: "raven" } });
+    fireEvent.change(phone, { target: { value: "pdx223" } });
     expect(screen.queryByLabelText("Operating system")).toBeNull();
     fireEvent.change(phone, { target: { value: "fixture" } });
     expect((screen.getByLabelText("Operating system") as HTMLSelectElement).value).toBe("debian");
@@ -139,8 +142,11 @@ it("selects Arch separately from verified Debian, resets KDE and requires consen
     fireEvent.click(screen.getByRole("button", { name: /Continue to Connect/ }));
     fireEvent.click(screen.getByRole("button", { name: /Connect phone/ }));
     const consent = await screen.findByRole("checkbox", { name: /Arch Linux ARM is experimental/ });
+    const slotConsent = screen.getByRole("checkbox", { name: /Confirm flashing inactive slot/ });
     fireEvent.click(screen.getByLabelText(/Installing erases all data/));
     const next = screen.getByRole("button", { name: /Continue to Install/ }) as HTMLButtonElement;
+    expect(next.disabled).toBe(true);
+    fireEvent.click(slotConsent);
     expect(next.disabled).toBe(true);
     fireEvent.click(consent);
     expect(next.disabled).toBe(false);

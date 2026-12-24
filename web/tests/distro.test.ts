@@ -3,6 +3,8 @@ import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { buildDeviceProfile, DEVICE_METADATA, parseEnvFile } from "../scripts/sync-devices.mjs";
+import { createDefaultConfig, supportsAutoBootctrlForSelection, validateHeadlessConfig } from "../src/config/schema";
+import { evaluatePreflight } from "../src/fastboot/preflight";
 import { getDeviceProfile, getEffectiveVerificationStatus } from "../src/types/devices";
 import { createInitialImageFlowState, imageFlowReducer, imageSelectionProblem } from "../src/types/image-selection";
 
@@ -112,16 +114,89 @@ describe("per-OS device verification", () => {
 
   it("drops acknowledgements on OS changes and refuses unsupported selections", () => {
     const initial = createInitialImageFlowState();
-    const device = getDeviceProfile("raven")!;
+    const debianOnly = getDeviceProfile("pdx223")!;
     const arch = imageFlowReducer(
       { ...initial, experimentalDeviceAcked: true, sharedUserdataAcked: true },
       { type: "set_distro", distro: "arch" }
     );
     expect(arch.experimentalDeviceAcked).toBe(false);
     expect(arch.sharedUserdataAcked).toBe(false);
-    expect(getEffectiveVerificationStatus(device, "debian")).toBe("verified");
-    expect(getEffectiveVerificationStatus(device, "arch")).toBe("experimental");
-    expect(imageSelectionProblem(arch.selection, device, [], false)).toMatch(/unavailable/);
+    expect(getEffectiveVerificationStatus(debianOnly, "debian")).toBe("verified");
+    expect(getEffectiveVerificationStatus(debianOnly, "arch")).toBe("experimental");
+    expect(imageSelectionProblem(arch.selection, debianOnly, [], false)).toMatch(/unavailable/);
     expect(imageFlowReducer(arch, { type: "select_device", releaseTag: "" }).selection.selectedDistro).toBe("debian");
+  });
+
+  it("handles mixed verified-Debian and experimental-Arch profiles (raven and flame) safely", () => {
+    const raven = getDeviceProfile("raven")!;
+    const flame = getDeviceProfile("flame")!;
+    for (const dev of [raven, flame]) {
+      expect(dev.verificationStatus).toBe("verified");
+      expect(dev.supportedDistros).toEqual(["debian", "arch"]);
+      expect(dev.distroVerificationStatus).toEqual({ debian: "verified", arch: "experimental" });
+      expect(dev.supportsKdeDesktop).toBe(false);
+      expect(getEffectiveVerificationStatus(dev, "debian")).toBe("verified");
+      expect(getEffectiveVerificationStatus(dev, "arch")).toBe("experimental");
+      expect(supportsAutoBootctrlForSelection(dev, "release", "v0.7.0", false, "debian")).toBe(true);
+      expect(supportsAutoBootctrlForSelection(dev, "release", "v0.7.0", false, "arch")).toBe(false);
+      expect(supportsAutoBootctrlForSelection(dev, "local", null, true, "arch")).toBe(true);
+    }
+
+    const baseSlots = {
+      a: { slot: "a" as const, successful: "yes", unbootable: "no", retryCount: "7" },
+      b: { slot: "b" as const, successful: "yes", unbootable: "no", retryCount: "7" },
+    };
+    const ravenParts = {
+      boot_a: raven.partitionLimits.boot, boot_b: raven.partitionLimits.boot,
+      vendor_boot_a: raven.partitionLimits.vendor_boot, vendor_boot_b: raven.partitionLimits.vendor_boot,
+      dtbo_a: raven.partitionLimits.dtbo, dtbo_b: raven.partitionLimits.dtbo,
+      userdata: 100 * 1024 * 1024 * 1024,
+    };
+    const ravenDeb = evaluatePreflight({
+      device: raven, distro: "debian", product: "raven", isUserspace: false, unlocked: true,
+      slotCount: 2, currentSlot: "a", slots: baseSlots, versionBootloader: raven.allowedBootloaders[0]!,
+      versionBaseband: "", maxDownloadSize: 256 * 1024 * 1024, partitionSizes: ravenParts, serialno: "AABBCC112233",
+    });
+    expect(ravenDeb.recommendedSlot).toBe("a");
+    expect(ravenDeb.bootloaderAllowlistStatus).toBe("matched");
+
+    const ravenArch = evaluatePreflight({
+      device: raven, distro: "arch", product: "raven", isUserspace: false, unlocked: true,
+      slotCount: 2, currentSlot: "a", slots: baseSlots, versionBootloader: raven.allowedBootloaders[0]!,
+      versionBaseband: "", maxDownloadSize: 256 * 1024 * 1024, partitionSizes: ravenParts, serialno: "AABBCC112233",
+    });
+    expect(ravenArch.recommendedSlot).toBe("b");
+    expect(ravenArch.bootloaderAllowlistStatus).toBe("unverified_device");
+    expect(ravenArch.warnings.join(" ")).toContain("BOOTCTRL_BACKEND=none");
+
+    const flameParts = {
+      boot_a: flame.partitionLimits.boot, boot_b: flame.partitionLimits.boot,
+      dtbo_a: flame.partitionLimits.dtbo, dtbo_b: flame.partitionLimits.dtbo,
+      userdata: 100 * 1024 * 1024 * 1024,
+    };
+    const flameArch = evaluatePreflight({
+      device: flame, distro: "arch", product: "flame", isUserspace: false, unlocked: true,
+      slotCount: 2, currentSlot: "a", slots: baseSlots, versionBootloader: flame.allowedBootloaders[0]!,
+      versionBaseband: "", maxDownloadSize: 256 * 1024 * 1024, partitionSizes: flameParts, serialno: "DDEEFF445566",
+    });
+    expect(flameArch.recommendedSlot).toBe("b");
+    expect(flameArch.bootloaderAllowlistStatus).toBe("unverified_device");
+    expect(flameArch.warnings.join(" ")).toContain("BOOTCTRL_BACKEND=none");
+
+    const cfg = createDefaultConfig();
+    const sha = "a".repeat(64);
+    const frigateOnArch = validateHeadlessConfig(
+      { ...cfg, customize: true, frigate: { ...cfg.frigate, enabled: true, pinnedRef: "v0.7.0", pinnedArchiveSha256: sha } },
+      { deviceCodename: "raven", deviceSoc: "gs101", distro: "arch", frigateSupported: false }
+    );
+    expect(frigateOnArch.valid).toBe(false);
+    expect(frigateOnArch.errors.join(" ")).toMatch(/Frigate.*Debian only/);
+
+    const kismetOnArch = validateHeadlessConfig(
+      { ...cfg, customize: true, kismet: { ...cfg.kismet, enabled: true, pinnedRef: "v0.7.0", pinnedArchiveSha256: sha } },
+      { deviceCodename: "flame", deviceSoc: "sm8150", distro: "arch", kismetSupported: false }
+    );
+    expect(kismetOnArch.valid).toBe(false);
+    expect(kismetOnArch.errors.join(" ")).toMatch(/Kismet.*Debian only/);
   });
 });

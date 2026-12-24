@@ -97,7 +97,7 @@ Every official release artifact is built reproducibly from source using three sc
 
 ## Arch Linux ARM Rootfs
 
-Devices with `arch` in `SUPPORTED_DISTROS` (so far the experimental `xun`) can also be built with Arch Linux ARM. Kernel and boot images are the same as for Debian; only the last step differs:
+Devices with `arch` in `SUPPORTED_DISTROS` (currently `raven`, `flame`, and `xun` — all experimental for Arch) can also be built with Arch Linux ARM. Kernel and boot images are the same as for Debian; only the last step differs:
 
 ```bash
 kernel/build.sh xun
@@ -117,9 +117,9 @@ The output goes to `out/xun/rootfs-arch/`:
 | `SOURCES-AND-LICENSES-rootfs-xun-arch.txt` | Source and license report |
 | `rootfs-arch-local-source-xun.tar.zst` | Sources of the packages built locally |
 
-- **Host tools:** `unshare`, `gpg`, `gpgv`, `curl`, `git`, `zstd`, `python3`, `mkfs.ext4` and `img2simg`, and on x86_64 also `qemu-user-static` with `binfmt_misc`. No `mmdebstrap` is needed.
+- **Host tools:** `unshare`, `gpg`, `gpgv`, `curl`, `git`, `zstd`, `python3`, `mkfs.ext4` and `img2simg`, an arm64 C compiler (`gcc` on aarch64 or `aarch64-linux-gnu-gcc` on x86_64) when building Pixel pure-Bionic workers (`BUILD_*_RUNTIME=1`), and on x86_64 also `qemu-user-static` with `binfmt_misc`. No `mmdebstrap` is needed.
 - **Supply chain:** the build downloads the Arch Linux ARM tarball and checks its signature against the pinned key in `rootfs/arch/keys/alarm-builder.asc` before it unpacks anything. `pacman` checks every package signature. Local PKGBUILDs pin their git sources to a commit and list the SHA-256 of every local file.
-- **Not included:** the Pixel hardware workers (`BUILD_*_RUNTIME`) and the Pixel-aware `btop`. The Arch build does not support them yet.
+- **Included runtimes & telemetry:** Pixel pure-Bionic workers/shims (`BUILD_*_RUNTIME`, enabled by default on `gs101`/`lga`) and Pixel/SM8150-aware `headless-btop` (`INSTALL_BTOP=1`, default) are built and packaged into both the ext4 image and `headless-phone-system-<device>-arch.tar.zst`. Set `INSTALL_BTOP=0` to skip building `btop` during fast local iterations.
 - **Not reproducible bit for bit:** Arch is a rolling release, so a later build contains newer packages.
 
 ## Build Environment Variables
@@ -159,6 +159,7 @@ The output goes to `out/xun/rootfs-arch/`:
 | `DISTRO` | `debian` | `debian` or `arch`, the same as `--distro`. |
 | `ALARM_URL` | dotsrc.org mirror | Arch only. Another mirror or a local `file://` copy of the root tarball, with its `.sig` next to it. The signature is always checked. |
 | `INSTALL_DOCKER` | `1` | Set `0` to build a slim rootfs without Docker Engine. |
+| `INSTALL_BTOP` | `1` | Set `0` to skip building and installing Pixel/SM8150-aware `btop` (supported on both Debian and Arch). |
 | `BOOTSTRAP_MODE` | `auto` | `auto` (`root` if UID 0 else `unshare`), `unshare`, or `root`. |
 | `ROOTFS_SIZE` | `2048M` (`3584M` on Arch) | Initial ext4 image size (expanded online to fill `userdata` on first boot). |
 | `DEFAULT_USER` / `DEFAULT_PASS` | `admin` / `headless` | Default admin credentials (`<= v0.6.0` used `pixel`; override at flash time via `cloud-init`). |

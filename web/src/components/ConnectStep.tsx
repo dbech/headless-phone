@@ -97,7 +97,7 @@ export function ConnectStep({
     try {
       await client.requestAndConnect();
       setStatusMsg("Running read-only checks…");
-      const report = await runFastbootPreflight(client, device);
+      const report = await runFastbootPreflight(client, device, distro);
       const committed = onCommitPreflight(epoch, targetCodename, report);
       if (committed) {
         setStatusMsg(null);
@@ -284,9 +284,11 @@ export function ConnectStep({
                     ? isSwitchingSlot
                       ? `Bootloader on active slot ${preflight.currentSlot ?? "?"} (${preflight.versionBootloader || "unknown"}) is untested, and target slot ${targetSlot}'s bootloader couldn't be checked`
                       : `Bootloader on active slot ${preflight.currentSlot ?? "?"} (${preflight.versionBootloader || "unknown"}) is untested`
-                    : device.verificationStatus === "verified"
-                      ? `Bootloader on slot ${preflight.currentSlot ?? "?"} (${preflight.versionBootloader || "unknown"}) — automatic boot-success marking not enabled yet`
-                      : "Experimental device — no verified bootloader list"}
+                    : distro === "arch" && getEffectiveVerificationStatus(device, distro) === "experimental" && device.verificationStatus === "verified"
+                      ? `Bootloader on slot ${preflight.currentSlot ?? "?"} (${preflight.versionBootloader || "unknown"}) — automatic boot-success marking is disabled on experimental Arch Linux ARM (BOOTCTRL_BACKEND=none)`
+                      : device.verificationStatus === "verified"
+                        ? `Bootloader on slot ${preflight.currentSlot ?? "?"} (${preflight.versionBootloader || "unknown"}) — automatic boot-success marking not enabled yet`
+                        : "Experimental device — no verified bootloader list"}
               </CheckRow>
             </ul>
 
@@ -353,7 +355,7 @@ export function ConnectStep({
                         Select slot <code>{device.defaultSlot}</code> to keep stock Android intact, or continue anyway
                         to intentionally overwrite slot <code>{targetSlot}</code>.
                       </>
-                    ) : device.preferInactiveSlot && preflight.currentSlot !== null ? (
+                    ) : (device.preferInactiveSlot || (!device.preferDefaultSlot && distro === "arch" && getEffectiveVerificationStatus(device, distro) === "experimental" && device.verificationStatus === "verified")) && preflight.currentSlot !== null ? (
                       targetSlot !== preflight.recommendedSlot ? (
                         <>
                           Slot <code>{targetSlot}</code> (
@@ -440,23 +442,34 @@ export function ConnectStep({
                 )}
                 {needsExperimentalGate && (
                   <Check checked={experimentalDeviceAcked} onChange={onExperimentalDeviceAckedChange}>
-                    {getEffectiveVerificationStatus(device, distro) === "experimental" && (
-                      <span>{DISTRO_LABELS[distro]} is experimental on {device.name}. I accept the risks of installing an unverified OS. </span>
+                    {getEffectiveVerificationStatus(device, distro) === "experimental" && device.verificationStatus === "verified" ? (
+                      <>
+                        {DISTRO_LABELS[distro]} is experimental on {device.name} (<code>{device.codename}</code>) and
+                        ships with automatic boot-success marking disabled (<code>BOOTCTRL_BACKEND=none</code>). Reboots
+                        will count down slot retries until marked successful manually. I accept the risks of installing
+                        an unverified OS.
+                      </>
+                    ) : (
+                      <>
+                        {getEffectiveVerificationStatus(device, distro) === "experimental" && (
+                          <span>{DISTRO_LABELS[distro]} is experimental on {device.name}. I accept the risks of installing an unverified OS. </span>
+                        )}
+                        {device.verificationStatus === "experimental"
+                          ? includeUserdata
+                            ? `${device.name} (${device.codename}) is an unverified experimental profile without automatic boot-success marking. Confirm you have already verified a non-destructive Stage 1 (boot-only) boot on this device before writing shared userdata, and note that reboots will count down slot retries until marked successful manually.`
+                            : `${device.name} (${device.codename}) is an experimental profile without automatic boot-success marking; reboots will count down slot retries until marked successful manually.`
+                          : autoBootctrlSupport === true ? null
+                          : device.bootctrlBackend === "none"
+                            ? `${device.name} (${device.codename}) does not mark A/B slot success automatically yet; reboots will count down slot retries until marked successful manually.`
+                            : autoBootctrlSupport === false
+                              ? `Release ${selectedReleaseTag ?? "selected"} predates automatic gpt-ab boot-success marking on ${device.name} (${device.codename}); reboots will count down slot retries until you upgrade via os-upgrade or enable gpt-ab.`
+                              : !includeUserdata
+                                ? `Boot-only installs on ${device.name} (${device.codename}) keep the existing rootfs in place; automatic gpt-ab boot-success marking only runs if that rootfs is v0.7.0+ (older rootfs builds count down slot retries).`
+                                : selectedReleaseTag
+                                  ? `Release ${selectedReleaseTag} could not be verified as v0.7.0+ for automatic gpt-ab boot-success marking on ${device.name} (${device.codename}); older rootfs builds count down slot retries.`
+                                  : `Local image installs on ${device.name} (${device.codename}) only mark A/B slot success automatically if the rootfs is v0.7.0+ (older rootfs builds count down slot retries).`}
+                      </>
                     )}
-                    {device.verificationStatus === "experimental"
-                      ? includeUserdata
-                        ? `${device.name} (${device.codename}) is an unverified experimental profile without automatic boot-success marking. Confirm you have already verified a non-destructive Stage 1 (boot-only) boot on this device before writing shared userdata, and note that reboots will count down slot retries until marked successful manually.`
-                        : `${device.name} (${device.codename}) is an experimental profile without automatic boot-success marking; reboots will count down slot retries until marked successful manually.`
-                      : autoBootctrlSupport === true ? null
-                      : device.bootctrlBackend === "none"
-                        ? `${device.name} (${device.codename}) does not mark A/B slot success automatically yet; reboots will count down slot retries until marked successful manually.`
-                        : autoBootctrlSupport === false
-                          ? `Release ${selectedReleaseTag ?? "selected"} predates automatic gpt-ab boot-success marking on ${device.name} (${device.codename}); reboots will count down slot retries until you upgrade via os-upgrade or enable gpt-ab.`
-                          : !includeUserdata
-                            ? `Boot-only installs on ${device.name} (${device.codename}) keep the existing rootfs in place; automatic gpt-ab boot-success marking only runs if that rootfs is v0.7.0+ (older rootfs builds count down slot retries).`
-                            : selectedReleaseTag
-                              ? `Release ${selectedReleaseTag} could not be verified as v0.7.0+ for automatic gpt-ab boot-success marking on ${device.name} (${device.codename}); older rootfs builds count down slot retries.`
-                              : `Local image installs on ${device.name} (${device.codename}) only mark A/B slot success automatically if the rootfs is v0.7.0+ (older rootfs builds count down slot retries).`}
                   </Check>
                 )}
                 {includeUserdata && (

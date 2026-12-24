@@ -85,6 +85,13 @@ export function App() {
   const knownFactoryUser = selectedReleaseTag ? expectedFactoryUserForRelease(selectedReleaseTag) : null;
 
   // ── Safety gates ──────────────────────────────────────────────────────────
+  const distro = imageSelection.selectedDistro;
+  const effectiveVerificationStatus = getEffectiveVerificationStatus(selectedDevice, distro);
+  const isExperimentalArchOnVerified =
+    !imageSelection.bootOnly &&
+    distro === "arch" &&
+    effectiveVerificationStatus === "experimental" &&
+    selectedDevice.verificationStatus === "verified";
   const customVbmetaReady =
     imageSelection.vbmeta.mode !== "custom" || Boolean(imageSelection.vbmeta.bytes && imageSelection.vbmeta.consented);
   const needsVbmetaGate = imageSelection.vbmeta.mode === "skip";
@@ -93,7 +100,9 @@ export function App() {
   const isNonDefaultSlot =
     selectedDevice.preferDefaultSlot && targetSlot !== selectedDevice.defaultSlot;
   const isInactiveSlotDeviceCheck =
-    Boolean(selectedDevice.preferInactiveSlot) && preflight !== null && preflight.currentSlot !== null;
+    (Boolean(selectedDevice.preferInactiveSlot) || (isExperimentalArchOnVerified && !selectedDevice.preferDefaultSlot)) &&
+    preflight !== null &&
+    preflight.currentSlot !== null;
   const isBootloaderMismatched =
     preflight !== null && preflight.bootloaderAllowlistStatus === "mismatched";
   const needsBootloaderGate =
@@ -102,15 +111,17 @@ export function App() {
     selectedDevice,
     imageSelection.mode,
     selectedReleaseTag,
-    imageSelection.bootOnly
+    imageSelection.bootOnly,
+    distro
   );
   const needsExperimentalGate =
-    getEffectiveVerificationStatus(selectedDevice, imageSelection.selectedDistro) === "experimental" ||
+    effectiveVerificationStatus === "experimental" ||
     autoBootctrlSupport !== true;
   const includeUserdata = !imageSelection.bootOnly;
   const preflightMatchesSession =
     preflight !== null &&
     preflight.deviceCodename === selectedDevice.codename &&
+    (!preflight.distro || preflight.distro === distro) &&
     matchesDeviceProduct(preflight.product, selectedDevice) &&
     preflight.usbSessionId > 0 &&
     preflight.usbSessionId === fastbootClient.sessionId &&
@@ -133,9 +144,8 @@ export function App() {
       : null;
   const deviceSupportsFrigate = supportsFrigatePreset(selectedDevice);
   const deviceSupportsInternalCameras = supportsFrigateInternalCamera(selectedDevice);
-  const frigateSupported = deviceSupportsFrigate && !frigateBlockedTag;
-  const kismetSupported = selectedDevice.supportsKismet;
-  const distro = imageSelection.selectedDistro;
+  const frigateSupported = distro === "debian" && deviceSupportsFrigate && !frigateBlockedTag;
+  const kismetSupported = distro === "debian" && selectedDevice.supportsKismet;
   const kdeDesktopSupported = distro === "arch" && selectedDevice.supportsKdeDesktop;
 
   const validation = useMemo(
@@ -211,11 +221,23 @@ export function App() {
     void loadReleases();
   }, [loadReleases]);
 
-  // Reset the boot-success/experimental acknowledgement whenever image source or release changes
-  // so an acknowledgement for a different release or mode never carries over.
+  // Reset the boot-success/experimental acknowledgement whenever OS, image source, or release changes
+  // so an acknowledgement for a different OS, release, or mode never carries over.
   useEffect(() => {
     dispatchImage({ type: "set_experimental_device_acked", acked: false });
-  }, [selectedDevice.codename, imageSelection.mode, selectedReleaseTag, imageSelection.bootOnly]);
+  }, [selectedDevice.codename, imageSelection.selectedDistro, imageSelection.mode, selectedReleaseTag, imageSelection.bootOnly]);
+
+  // Invalidate any prior preflight report when switching OS so slot recommendations and
+  // bootctrl allowlist status are re-evaluated for the newly selected distro.
+  const prevDistroRef = useRef(distro);
+  useEffect(() => {
+    if (prevDistroRef.current !== distro) {
+      prevDistroRef.current = distro;
+      preflightEpochRef.current += 1;
+      setPreflight(null);
+      setBootloaderRiskAcked(false);
+    }
+  }, [distro]);
 
   // Re-derive customize when the selected release's factory user changes (e.g. v0.6.0 pixel vs v0.7.0 admin).
   useEffect(() => {

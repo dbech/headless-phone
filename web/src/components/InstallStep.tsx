@@ -911,7 +911,7 @@ function Completion({ device, releases, imageSelection, config, outcome, onReset
             </li>
           )}
           <li>{device.fastbootReturnHint}</li>
-          {config.customize && supportsFrigatePreset(device) && config.frigate.enabled && seeded && (
+          {config.customize && imageSelection.selectedDistro === "debian" && supportsFrigatePreset(device) && config.frigate.enabled && seeded && (
             <li>
               Frigate installs in the background after SSH is up: <code>tail -f /var/log/frigate-bootstrap.log</code>
             </li>
@@ -921,7 +921,7 @@ function Completion({ device, releases, imageSelection, config, outcome, onReset
               KDE Plasma installs in the background. Follow progress with <code>journalctl -fu kde-desktop-bootstrap.service</code>.
             </li>
           )}
-          {config.customize && config.kismet.enabled && seeded && (
+          {config.customize && imageSelection.selectedDistro === "debian" && config.kismet.enabled && seeded && (
             <li>
               Kismet installs in the background after SSH is up: <code>tail -f /var/log/kismet-bootstrap.log</code>.{" "}
               {config.kismet.webAccess === "lan" ? (

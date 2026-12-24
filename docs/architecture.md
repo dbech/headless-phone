@@ -47,7 +47,7 @@ Debian 13 (default)                                   Arch Linux ARM (rootfs/arc
 
 | | Debian 13 | Arch Linux ARM |
 |---|---|---|
-| Devices | All (default) | Those with `arch` in `SUPPORTED_DISTROS`; so far `xun` (experimental) |
+| Devices | All (default) | Those with `arch` in `SUPPORTED_DISTROS`; currently `raven`, `flame`, and `xun` (all experimental) |
 | Base | `mmdebstrap` from the Debian archive | Arch Linux ARM tarball, checked against the pinned `rootfs/arch/keys/alarm-builder.asc` |
 | Packages | `apt` | `pacman`; the kernel is not an Arch package |
 | Network | `systemd-networkd`, Netplan | NetworkManager (`nmcli`) |

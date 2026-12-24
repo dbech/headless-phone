@@ -134,7 +134,7 @@ Do **not** leave working kernel hardware buried behind raw `sysfs`, `amixer`, or
 | `wireless-power` | If Qi wireless charging hardware is present: dynamic `type == Wireless` + `type == Battery` `power_supply` discovery for live Qi RX `status` (and `rtx on/off` with SOC guard if reverse TX exists; `rtx_supported: false` honestly otherwise). |
 | `hw-buttons` | Multi-device `evdev` across `gpio_keys`, `gpio-keys`, `pmic_pwrkey`, `pmic_resin` (including camera focus/shutter keys) verified live with `info`/`watch`/`wait`. |
 
-- [ ] **New compiled runtime wiring (whenever adding `tools/<subsys>/`):** Wire `BUILD_<SUBSYS>_RUNTIME` into **all four** places: `rootfs/build.sh`, `rootfs/build_system_bundle.py`, `rootfs/overlay/usr/local/sbin/os-upgrade` (managed path policy), and `.github/workflows/ci.yml` (changed-file triggers + cross-compile checks).
+- [ ] **New compiled runtime wiring (whenever adding `tools/<subsys>/`):** Wire `BUILD_<SUBSYS>_RUNTIME` into **all five** places: `rootfs/build.sh`, `rootfs/arch/build.sh`, `rootfs/build_system_bundle.py`, `rootfs/overlay/usr/local/sbin/os-upgrade` (managed path policy), and `.github/workflows/ci.yml` (changed-file triggers + cross-compile checks).
 
 ---
 
@@ -225,7 +225,7 @@ Do **not** leave working kernel hardware buried behind raw `sysfs`, `amixer`, or
 
 ## Appendix: Optional Second OS (Arch Linux ARM)
 
-Arch Linux ARM shares the kernel, boot bundle, CLIs, core daemons, `admin` user, Docker and `os-upgrade` with Debian. Only the rootfs differs, and Arch keeps its own tools: NetworkManager, `pacman`, `zram-generator`. `xun` is the first device with it.
+Arch Linux ARM shares the kernel, boot bundle, CLIs, core daemons, `admin` user, Docker, Pixel pure-Bionic workers (`BUILD_*_RUNTIME`), `packages/btop/` telemetry (`INSTALL_BTOP=1`), and `os-upgrade` with Debian. Only the rootfs differs, and Arch keeps its own tools: NetworkManager, `pacman`, `zram-generator`. Currently `xun`, `flame`, and `raven` declare experimental Arch support.
 
 - [ ] **Enable it in `devices/<codename>/device.env`:** `SUPPORTED_DISTROS="debian arch"` and `ARCH_VERIFICATION_STATUS="experimental"`.
 - [ ] **Add only what the device needs in `devices/<codename>/arch/`** (every part is optional):
@@ -233,7 +233,7 @@ Arch Linux ARM shares the kernel, boot bundle, CLIs, core daemons, `admin` user,
   - `overlay/` — files for Arch on this device, such as NetworkManager settings.
   - `packages/<name>/PKGBUILD` — software that Arch Linux ARM does not package.
   - Files that Debian needs too go in `devices/<codename>/overlay/`.
-- [ ] **Know what the Arch builder leaves out:** it does not build the Pixel Bionic runtimes (`BUILD_*_RUNTIME`) or the Pixel-aware `btop`. Add what the device needs before you claim hardware parity on Arch.
+- [ ] **Host compiler requirements:** `rootfs/arch/build.sh` compiles Pixel pure-Bionic workers (`BUILD_*_RUNTIME`, enabled by default on `gs101`/`lga`) on the build host (requires `gcc` on `aarch64` or `aarch64-linux-gnu-gcc` on `x86_64`) and builds `headless-btop` inside the Arch chroot when `INSTALL_BTOP=1` (default). Keep `BOOTCTRL_BACKEND=none` forced on unverified Arch images until Arch passes its own hardware checks.
 - [ ] **Build it with the unchanged boot bundle:** `rootfs/build.sh --distro arch <codename>` writes to `out/<codename>/rootfs-arch/`. Do not make a separate kernel or initramfs. The static arm64 `e2fsck` comes from the shared `initramfs/build.sh`.
 - [ ] **Supply chain:** the root tarball must verify against the pinned `rootfs/arch/keys/alarm-builder.asc`. PKGBUILDs pin git sources to a full commit and list the real SHA-256 of every local file.
 - [ ] **Test on hardware, on an Arch install.** Debian results do not count. Repeat the Stage 7 checks: cold boot with 0 failed units, SSH, Wi-Fi through a seeded NetworkManager profile, USB recovery console, Docker, same-slot OTA with `headless-phone-system-<codename>-arch.tar.zst` plus rollback, and a browser WebUSB install. Also check `pacman-init.service` and `sudo pacman -Syu`.

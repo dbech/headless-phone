@@ -154,7 +154,9 @@ export function FirstBootSettings({
   const isLga = socLower === "lga";
   const deviceSupportsFrigate = supportsFrigatePreset(device);
   const deviceSupportsInternalCameras = supportsFrigateInternalCamera(device);
-  const frigateUnavailable = Boolean(frigateBlockedTag) || !deviceSupportsFrigate;
+  const frigateArchUnsupported = distro === "arch";
+  const frigateUnavailable = frigateArchUnsupported || Boolean(frigateBlockedTag) || !deviceSupportsFrigate;
+  const kismetAvailable = distro === "debian" && device.supportsKismet;
   const knownFactoryUser = selectedReleaseTag ? expectedFactoryUserForRelease(selectedReleaseTag) : null;
   const targetUser = resolveTargetUsername(config.username, knownFactoryUser);
 
@@ -598,7 +600,12 @@ export function FirstBootSettings({
                   })
                 }
                 description={
-                  !deviceSupportsFrigate ? (
+                  frigateArchUnsupported ? (
+                    <>
+                      Currently Debian-only (<code>examples/frigate/setup.sh</code> uses APT). Docker is preinstalled on
+                      Arch Linux ARM if you want to run Frigate manually.
+                    </>
+                  ) : !deviceSupportsFrigate ? (
                     <>
                       Unavailable on {device.name} ({device.codename}) — <code>{device.soc}</code>: the Frigate NVR
                       preset requires a supported Pixel Tensor Edge TPU or Pixel 4 (Qualcomm Venus 5.4) profile. Docker is
@@ -705,11 +712,16 @@ export function FirstBootSettings({
 
               <div className="space-y-4 border-t border-line pt-4">
                 <Switch
-                  checked={device.supportsKismet && config.kismet.enabled}
-                  disabled={!device.supportsKismet}
+                  checked={kismetAvailable && config.kismet.enabled}
+                  disabled={!kismetAvailable}
                   onChange={(enabled) => setKismet({ enabled })}
                   description={
-                    !device.supportsKismet ? (
+                    distro === "arch" ? (
+                      <>
+                        Currently Debian-only (<code>examples/kismet/setup.sh</code> installs from the Debian Kismet APT
+                        repository).
+                      </>
+                    ) : !device.supportsKismet ? (
                       <>Unavailable on {device.name} ({device.codename}).</>
                     ) : (
                       "Installs upstream Kismet over your Wi-Fi or Ethernet connection on first boot, after SSH is up. Passive observation and defensive WIDS only (no packet capture)."
@@ -722,7 +734,7 @@ export function FirstBootSettings({
                   Kismet is a third-party GPL-2.0 project, not affiliated with headless-phone. No Kismet binaries are
                   redistributed here.
                 </p>
-                {device.supportsKismet && config.kismet.enabled && (
+                {kismetAvailable && config.kismet.enabled && (
                   <div className="space-y-4">
                     <Field
                       id="cfg-kismet-access"

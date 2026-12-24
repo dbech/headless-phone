@@ -48,7 +48,8 @@ export function ImageSource({
     device,
     selection.mode,
     release?.tag ?? null,
-    selection.bootOnly
+    selection.bootOnly,
+    selection.selectedDistro
   );
   const bundle = release?.devices[device.codename] ?? null;
   const rootfs = rootfsForDistro(bundle, selection.selectedDistro);
@@ -140,13 +141,14 @@ export function ImageSource({
 
       {experimentalOs && device.verificationStatus === "verified" && (
         <p className="mt-3 text-sm text-warn">
-          {DISTRO_LABELS[selection.selectedDistro]} is experimental on {device.name}. This installation has not been verified on hardware.
+          {DISTRO_LABELS[selection.selectedDistro]} is experimental on {device.name}. This OS has not been verified on hardware yet and ships with automatic boot-success marking disabled (<code>BOOTCTRL_BACKEND=none</code>).
         </p>
       )}
-      {(device.verificationStatus === "experimental" ||
-        device.bootctrlBackend === "none" ||
-        autoBootctrlSupport === false ||
-        (autoBootctrlSupport === null && (selection.bootOnly || selection.mode === "local" || Boolean(release)))) && (
+      {!(experimentalOs && device.verificationStatus === "verified") &&
+        (device.verificationStatus === "experimental" ||
+          device.bootctrlBackend === "none" ||
+          autoBootctrlSupport === false ||
+          (autoBootctrlSupport === null && (selection.bootOnly || selection.mode === "local" || Boolean(release)))) && (
         <p className="mt-3 text-sm text-warn">
           {device.verificationStatus === "experimental" || device.bootctrlBackend === "none"
             ? device.statusSummary

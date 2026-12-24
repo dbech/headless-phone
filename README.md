@@ -4,7 +4,7 @@
 
 **Bare-metal Debian 13 (`trixie`) arm64 + Docker directly on repurposed smartphones** — no VM, no emulation, no Android userspace.
 
-Debian is the default on every device. Devices can also support **Arch Linux ARM** on the same kernel and boot images, starting with the Redmi Pad SE (`xun`, experimental).
+Debian is the default on every device. Devices can also support **Arch Linux ARM** on the same kernel and boot images — currently Pixel 6 Pro (`raven`), Pixel 4 (`flame`), and Redmi Pad SE (`xun`), all experimental for Arch until verified on hardware.
 
 Turn cracked-screen or retired Pixel phones into silent, low-power Linux servers that behave like a Raspberry Pi and plug cleanly into USB-C docks or USB-C to Ethernet adaptors.
 
