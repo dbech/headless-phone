@@ -165,12 +165,10 @@ export function CliExportDialog({
   const customVbmetaFileName =
     imageSelection.vbmeta.mode === "custom" ? (imageSelection.vbmeta.file?.name ?? null) : null;
   const exportNodeYaml = () => buildFlashPyNodeYaml(config, { device, distro, selectedReleaseTag });
+  const experimentalArchSelection =
+    distro === "arch" && getEffectiveVerificationStatus(device, distro) === "experimental";
   const requireExplicitTestSlot =
-    (device.preferInactiveSlot ||
-      (!bootOnly &&
-        !device.preferDefaultSlot &&
-        distro === "arch" &&
-        getEffectiveVerificationStatus(device, distro) === "experimental")) &&
+    (device.preferInactiveSlot || (!device.preferDefaultSlot && experimentalArchSelection)) &&
     !slotConfirmed;
   const commands = open
     ? buildFlashPyCliCommands({
@@ -182,6 +180,7 @@ export function CliExportDialog({
         customVbmetaFileName,
         includeUserdata: !bootOnly,
         avbHashFooter: device.avbHashFooter,
+        experimentalDistro: experimentalArchSelection,
         sourceMode: imageSelection.mode,
         local: localCliInfo,
         kismetPostBootCommand,

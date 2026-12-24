@@ -86,9 +86,10 @@ def rewrite_manifest_xml(
     xml_text: str,
     *,
     remotes: Iterable[str] = ("grapheneos",),
-    ls_remote: LsRemoteFn = default_ls_remote_heads,
+    ls_remote: LsRemoteFn | None = None,
 ) -> tuple[str, list[str]]:
     """Return (possibly rewritten xml_text, list of human-readable change notes)."""
+    ls_fn = default_ls_remote_heads if ls_remote is None else ls_remote
     target_remotes = set(remotes)
     root = ET.fromstring(xml_text)
 
@@ -119,7 +120,7 @@ def rewrite_manifest_xml(
 
         remote_url = fetch_base.rstrip("/") + "/" + name.lstrip("/")
         if remote_url not in cache:
-            cache[remote_url] = ls_remote(remote_url)
+            cache[remote_url] = ls_fn(remote_url)
         heads = cache[remote_url]
 
         norm_upstream = _normalize_head_ref(upstream)
@@ -128,6 +129,12 @@ def rewrite_manifest_xml(
 
         replacement, exact_tip = _choose_replacement_ref(norm_upstream, revision, heads)
         if replacement is None:
+            head_list = ", ".join(sorted(heads)) or "<none>"
+            print(
+                f"[resolve-manifest] WARN: {name}: upstream ref {upstream} is missing on remote and no "
+                f"unambiguous replacement branch matched rev {revision[:12]} (available heads: {head_list})",
+                file=sys.stderr,
+            )
             continue
 
         new_attr = replacement if upstream.startswith("refs/heads/") else replacement.removeprefix("refs/heads/")
@@ -137,11 +144,14 @@ def rewrite_manifest_xml(
             proj.attrib["dest-branch"] = (
                 replacement if old_dest.startswith("refs/heads/") else replacement.removeprefix("refs/heads/")
             )
-        depth_note = ""
-        if not exact_tip and "clone-depth" in proj.attrib:
-            del proj.attrib["clone-depth"]
-            depth_note = " (dropped clone-depth)"
-        changes.append(f"{name}: {upstream} -> {new_attr} [rev {revision[:12]}]{depth_note}")
+        tip_note = ""
+        if not exact_tip:
+            if "clone-depth" in proj.attrib:
+                del proj.attrib["clone-depth"]
+                tip_note = " (branch tip differs from pinned commit; dropped clone-depth)"
+            else:
+                tip_note = " (branch tip differs from pinned commit)"
+        changes.append(f"{name}: {upstream} -> {new_attr} [rev {revision[:12]}]{tip_note}")
 
     if not changes:
         return xml_text, []

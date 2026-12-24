@@ -83,8 +83,8 @@ it("selects Arch separately from verified Debian, resets KDE and requires consen
   vi.spyOn(WebUsbFastbootClient.prototype, "requestAndConnect").mockResolvedValue({} as USBDevice);
   vi.spyOn(WebUsbFastbootClient.prototype, "sessionId", "get").mockReturnValue(1);
   vi.spyOn(WebUsbFastbootClient.prototype, "sessionState", "get").mockReturnValue("connected");
-  vi.spyOn(preflight, "runFastbootPreflight").mockImplementation(async (_, dev, selectedDistro) => preflight.evaluatePreflight({
-    device: dev, distro: selectedDistro, usbSessionId: 1, product: "fixture", isUserspace: false, unlocked: true, slotCount: 2,
+  vi.spyOn(preflight, "runFastbootPreflight").mockImplementation(async (_, dev, selectedDistro, bootOnly) => preflight.evaluatePreflight({
+    device: dev, distro: selectedDistro, bootOnly, usbSessionId: 1, product: "fixture", isUserspace: false, unlocked: true, slotCount: 2,
     currentSlot: "b", versionBootloader: "fixture", versionBaseband: "", serialno: "",
     slots: {
       a: { slot: "a", successful: "yes", unbootable: "no", retryCount: "7" },
@@ -124,6 +124,8 @@ it("selects Arch separately from verified Debian, resets KDE and requires consen
     Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
     fireEvent.click(screen.getByRole("button", { name: /Export for CLI/ }));
     const dialog = within(screen.getByRole("dialog"));
+    expect(dialog.getByText(/WARNING: Arch Linux ARM on fixture is experimental/)).toBeTruthy();
+    expect(dialog.getByText(/--slot "\$TEST_SLOT"/)).toBeTruthy();
     expect(dialog.getByText(/--distro arch/)).toBeTruthy();
     expect(dialog.getByText(/distro: arch/)).toBeTruthy();
     const yaml = within(dialog.getByRole("heading", { name: "node.yaml" }).closest("section")!);
@@ -142,14 +144,34 @@ it("selects Arch separately from verified Debian, resets KDE and requires consen
     fireEvent.click(screen.getByRole("button", { name: /Continue to Connect/ }));
     fireEvent.click(screen.getByRole("button", { name: /Connect phone/ }));
     const consent = await screen.findByRole("checkbox", { name: /Arch Linux ARM is experimental/ });
-    const slotConsent = screen.getByRole("checkbox", { name: /Confirm flashing inactive slot/ });
     fireEvent.click(screen.getByLabelText(/Installing erases all data/));
     const next = screen.getByRole("button", { name: /Continue to Install/ }) as HTMLButtonElement;
     expect(next.disabled).toBe(true);
-    fireEvent.click(slotConsent);
-    expect(next.disabled).toBe(true);
     fireEvent.click(consent);
     expect(next.disabled).toBe(false);
+
+    // Switching target slot to 'a' on Arch and then returning to Debian must reset targetSlot to defaultSlot ('b')
+    fireEvent.click(screen.getByRole("radio", { name: /^a$/ }));
+    fireEvent.click(screen.getByRole("button", { name: /^Back$/ }));
+    fireEvent.change(screen.getByLabelText("Operating system"), { target: { value: "debian" } });
+    fireEvent.click(screen.getByRole("button", { name: /Export for CLI/ }));
+    const debDialog = within(screen.getByRole("dialog"));
+    expect(debDialog.getByText(/--slot b/)).toBeTruthy();
+    expect(debDialog.queryByText(/--slot a/)).toBeNull();
+    fireEvent.click(debDialog.getByRole("button", { name: "Close" }));
+
+    // Boot-only Arch CLI export without a confirmed live slot still requires TEST_SLOT and notes experimental Arch
+    const livePhone = screen.getByLabelText("Phone");
+    fireEvent.change(livePhone, { target: { value: "pdx223" } });
+    fireEvent.change(livePhone, { target: { value: "fixture" } });
+    fireEvent.change(screen.getByLabelText("Operating system"), { target: { value: "arch" } });
+    fireEvent.click(screen.getByText("Image options"));
+    fireEvent.click(screen.getByLabelText(/Boot images only/i));
+    fireEvent.click(screen.getByRole("button", { name: /Export for CLI/ }));
+    const bootOnlyDialog = within(screen.getByRole("dialog"));
+    expect(bootOnlyDialog.getByText(/--slot "\$TEST_SLOT"/)).toBeTruthy();
+    expect(bootOnlyDialog.getByText(/WARNING: Arch Linux ARM on fixture is experimental; boot-only/)).toBeTruthy();
+    fireEvent.click(bootOnlyDialog.getByRole("button", { name: "Close" }));
   } finally {
     DEVICE_CATALOG.devices = catalog;
   }

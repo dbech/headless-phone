@@ -513,6 +513,8 @@ describe("UI multi-partition & non-GS101 device rendering", () => {
 
     const preflightMissingVkb: PreflightReport = {
       deviceCodename: "rango",
+      distro: "debian",
+      bootOnly: true,
       usbSessionId: client.sessionId,
       product: "rango",
       isUserspace: false,

@@ -3,10 +3,13 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import pathlib
 import tempfile
 import unittest
 import xml.etree.ElementTree as ET
+from unittest import mock
 
 from kernel import resolve_manifest_refs as mod
 
@@ -67,35 +70,70 @@ class ResolveManifestRefsTests(unittest.TestCase):
 
         out_xml, changes = mod.rewrite_manifest_xml(SAMPLE_MANIFEST, ls_remote=fake_ls_remote)
         self.assertEqual(len(changes), 1)
+        self.assertIn("branch tip differs from pinned commit; dropped clone-depth", changes[0])
         root = ET.fromstring(out_xml)
         by_name = {p.attrib["name"]: p.attrib for p in root.findall("project")}
         self.assertEqual(by_name["kernel_prebuilts_clang-tools"]["upstream"], "refs/heads/17-qpr2")
         self.assertNotIn("clone-depth", by_name["kernel_prebuilts_clang-tools"])
 
-    def test_no_rewrite_when_upstream_refs_exist(self) -> None:
-        def fake_ls_remote(_url: str) -> dict[str, str]:
+    def test_warns_when_missing_upstream_ref_has_no_unambiguous_replacement(self) -> None:
+        def fake_ls_remote(url: str) -> dict[str, str]:
+            if url.endswith("/kernel_build"):
+                return {
+                    "refs/heads/18": "1111111111111111111111111111111111111111",
+                    "refs/heads/19": "2222222222222222222222222222222222222222",
+                }
+            return {
+                "refs/heads/17": "08326849a1d2fa63cea307c4fa7b673a7c706da2",
+                "refs/heads/17-qpr2-muzel": "2938dcca8d10a2af70d0739f83412a202ffdaabb",
+            }
+
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            out_xml, changes = mod.rewrite_manifest_xml(SAMPLE_MANIFEST, ls_remote=fake_ls_remote)
+        self.assertEqual(changes, [])
+        self.assertEqual(out_xml, SAMPLE_MANIFEST)
+        self.assertIn("WARN: kernel_build: upstream ref refs/heads/17 is missing on remote", stderr.getvalue())
+
+    def test_main_returns_input_when_unchanged_and_writes_output_when_rewritten(self) -> None:
+        def fake_unchanged(_url: str) -> dict[str, str]:
             return {
                 "refs/heads/17": "5720ea70c1823c44acb7703edc68be3946312880",
                 "refs/heads/17-qpr2-muzel": "2938dcca8d10a2af70d0739f83412a202ffdaabb",
             }
 
-        out_xml, changes = mod.rewrite_manifest_xml(SAMPLE_MANIFEST, ls_remote=fake_ls_remote)
-        self.assertEqual(changes, [])
-        self.assertEqual(out_xml, SAMPLE_MANIFEST)
+        def fake_renamed(url: str) -> dict[str, str]:
+            if url.endswith("/kernel_build"):
+                return {"refs/heads/17-qpr2": "5720ea70c1823c44acb7703edc68be3946312880"}
+            if url.endswith("/kernel_prebuilts_clang-tools"):
+                return {"refs/heads/17-qpr2": "08326849a1d2fa63cea307c4fa7b673a7c706da2"}
+            return {"refs/heads/17-qpr2-muzel": "2938dcca8d10a2af70d0739f83412a202ffdaabb"}
 
         with tempfile.TemporaryDirectory() as td:
             inp = pathlib.Path(td) / "aosp_manifest.xml"
             outp = pathlib.Path(td) / "out.xml"
             inp.write_text(SAMPLE_MANIFEST, encoding="utf-8")
-            orig = mod.default_ls_remote_heads
-            try:
-                mod.default_ls_remote_heads = fake_ls_remote  # type: ignore[assignment]
-                # Direct rewrite check ensures output file is not written when unchanged.
-                _, ch = mod.rewrite_manifest_xml(inp.read_text(encoding="utf-8"), ls_remote=fake_ls_remote)
-                self.assertEqual(ch, [])
-                self.assertFalse(outp.exists())
-            finally:
-                mod.default_ls_remote_heads = orig  # type: ignore[assignment]
+
+            stdout = io.StringIO()
+            with mock.patch.object(mod, "default_ls_remote_heads", side_effect=fake_unchanged), contextlib.redirect_stdout(stdout):
+                rc = mod.main(["--input", str(inp), "--output", str(outp)])
+            self.assertEqual(rc, 0)
+            self.assertEqual(stdout.getvalue().strip(), str(inp.resolve()))
+            self.assertFalse(outp.exists())
+
+            stdout2 = io.StringIO()
+            stderr2 = io.StringIO()
+            with (
+                mock.patch.object(mod, "default_ls_remote_heads", side_effect=fake_renamed),
+                contextlib.redirect_stdout(stdout2),
+                contextlib.redirect_stderr(stderr2),
+            ):
+                rc2 = mod.main(["--input", str(inp), "--output", str(outp)])
+            self.assertEqual(rc2, 0)
+            self.assertEqual(stdout2.getvalue().strip(), str(outp.resolve()))
+            self.assertTrue(outp.exists())
+            self.assertIn("refs/heads/17-qpr2", outp.read_text(encoding="utf-8"))
+            self.assertIn("rewrote stale upstream ref: kernel_build", stderr2.getvalue())
 
 
 if __name__ == "__main__":

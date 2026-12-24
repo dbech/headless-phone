@@ -295,6 +295,7 @@ export function buildFlashPyCliCommands(params: {
   vbmetaFileName?: string | null;
   includeUserdata: boolean;
   avbHashFooter?: boolean;
+  experimentalDistro?: boolean;
   sourceMode?: "release" | "local";
   local?: LocalCliImageSelection;
   kismetPostBootCommand?: string | null;
@@ -308,6 +309,14 @@ export function buildFlashPyCliCommands(params: {
     (params.customVbmetaFileName ?? params.vbmetaFileName ?? local?.vbmetaFileName ?? "").trim() || null;
 
   const cmds: string[] = ["set -euo pipefail", ""];
+  if (params.experimentalDistro && params.distro === "arch") {
+    cmds.push(
+      includeUserdata
+        ? `# WARNING: Arch Linux ARM on ${device} is experimental (not yet verified on hardware; ships BOOTCTRL_BACKEND=none).`
+        : `# WARNING: Arch Linux ARM on ${device} is experimental; boot-only keeps the existing rootfs in place.`,
+      ""
+    );
+  }
   if (slot === null) {
     cmds.push(
       "# Check fastboot getvar current-slot. Never overwrite the stock Android fallback.",

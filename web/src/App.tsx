@@ -20,7 +20,7 @@ import {
 } from "./config/schema";
 import { WebUsbFastbootClient, type FastbootLogEntry } from "./fastboot/client";
 import type { SlotName } from "./fastboot/guardrails";
-import { getPreflightBlockingErrorsForSlot, type PreflightReport } from "./fastboot/preflight";
+import { evaluatePreflight, getPreflightBlockingErrorsForSlot, type PreflightReport } from "./fastboot/preflight";
 import {
   DEVICE_CATALOG,
   DOCS_URL,
@@ -63,6 +63,8 @@ export function App() {
   const [config, setConfig] = useState<HeadlessConfig>(createDefaultConfig);
 
   const [preflight, setPreflight] = useState<PreflightReport | null>(null);
+  const preflightRef = useRef<PreflightReport | null>(null);
+  preflightRef.current = preflight;
   const preflightEpochRef = useRef(0);
   const [isConnecting, setIsConnecting] = useState(false);
   const [targetSlot, setTargetSlot] = useState<SlotName>(DEFAULT_DEVICE.defaultSlot);
@@ -87,11 +89,6 @@ export function App() {
   // ── Safety gates ──────────────────────────────────────────────────────────
   const distro = imageSelection.selectedDistro;
   const effectiveVerificationStatus = getEffectiveVerificationStatus(selectedDevice, distro);
-  const isExperimentalArchOnVerified =
-    !imageSelection.bootOnly &&
-    distro === "arch" &&
-    effectiveVerificationStatus === "experimental" &&
-    selectedDevice.verificationStatus === "verified";
   const customVbmetaReady =
     imageSelection.vbmeta.mode !== "custom" || Boolean(imageSelection.vbmeta.bytes && imageSelection.vbmeta.consented);
   const needsVbmetaGate = imageSelection.vbmeta.mode === "skip";
@@ -100,7 +97,7 @@ export function App() {
   const isNonDefaultSlot =
     selectedDevice.preferDefaultSlot && targetSlot !== selectedDevice.defaultSlot;
   const isInactiveSlotDeviceCheck =
-    (Boolean(selectedDevice.preferInactiveSlot) || (isExperimentalArchOnVerified && !selectedDevice.preferDefaultSlot)) &&
+    Boolean(selectedDevice.preferInactiveSlot) &&
     preflight !== null &&
     preflight.currentSlot !== null;
   const isBootloaderMismatched =
@@ -121,7 +118,8 @@ export function App() {
   const preflightMatchesSession =
     preflight !== null &&
     preflight.deviceCodename === selectedDevice.codename &&
-    (!preflight.distro || preflight.distro === distro) &&
+    preflight.distro === distro &&
+    preflight.bootOnly === imageSelection.bootOnly &&
     matchesDeviceProduct(preflight.product, selectedDevice) &&
     preflight.usbSessionId > 0 &&
     preflight.usbSessionId === fastbootClient.sessionId &&
@@ -227,17 +225,45 @@ export function App() {
     dispatchImage({ type: "set_experimental_device_acked", acked: false });
   }, [selectedDevice.codename, imageSelection.selectedDistro, imageSelection.mode, selectedReleaseTag, imageSelection.bootOnly]);
 
-  // Invalidate any prior preflight report when switching OS so slot recommendations and
-  // bootctrl allowlist status are re-evaluated for the newly selected distro.
+  // Re-evaluate any existing preflight report (or reset target slot when offline) whenever
+  // OS or boot-only mode changes so slot selection and bootctrl warnings never leak across modes.
   const prevDistroRef = useRef(distro);
+  const prevBootOnlyRef = useRef(imageSelection.bootOnly);
   useEffect(() => {
-    if (prevDistroRef.current !== distro) {
+    if (prevDistroRef.current !== distro || prevBootOnlyRef.current !== imageSelection.bootOnly) {
+      const distroChanged = prevDistroRef.current !== distro;
       prevDistroRef.current = distro;
-      preflightEpochRef.current += 1;
-      setPreflight(null);
+      prevBootOnlyRef.current = imageSelection.bootOnly;
       setBootloaderRiskAcked(false);
+      const prev = preflightRef.current;
+      if (!prev || prev.deviceCodename !== selectedDeviceRef.current.codename) {
+        setPreflight(null);
+        setTargetSlot(selectedDeviceRef.current.defaultSlot);
+      } else {
+        const reevaluated = evaluatePreflight({
+          device: selectedDeviceRef.current,
+          distro,
+          bootOnly: imageSelection.bootOnly,
+          usbSessionId: prev.usbSessionId,
+          product: prev.product,
+          isUserspace: prev.isUserspace,
+          unlocked: prev.unlocked,
+          slotCount: prev.slotCount,
+          currentSlot: prev.currentSlot,
+          slots: prev.slots,
+          versionBootloader: prev.versionBootloader,
+          versionBaseband: prev.versionBaseband,
+          maxDownloadSize: prev.maxDownloadSize,
+          partitionSizes: prev.partitionSizes,
+          serialno: prev.serialno,
+        });
+        setPreflight(reevaluated);
+        if (distroChanged) {
+          setTargetSlot(reevaluated.recommendedSlot);
+        }
+      }
     }
-  }, [distro]);
+  }, [distro, imageSelection.bootOnly]);
 
   // Re-derive customize when the selected release's factory user changes (e.g. v0.6.0 pixel vs v0.7.0 admin).
   useEffect(() => {

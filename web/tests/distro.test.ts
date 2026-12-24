@@ -162,12 +162,32 @@ describe("per-OS device verification", () => {
 
     const ravenArch = evaluatePreflight({
       device: raven, distro: "arch", product: "raven", isUserspace: false, unlocked: true,
-      slotCount: 2, currentSlot: "a", slots: baseSlots, versionBootloader: raven.allowedBootloaders[0]!,
+      slotCount: 2, currentSlot: "b", slots: baseSlots, versionBootloader: raven.allowedBootloaders[0]!,
       versionBaseband: "", maxDownloadSize: 256 * 1024 * 1024, partitionSizes: ravenParts, serialno: "AABBCC112233",
     });
     expect(ravenArch.recommendedSlot).toBe("b");
-    expect(ravenArch.bootloaderAllowlistStatus).toBe("unverified_device");
+    expect(ravenArch.bootloaderAllowlistStatus).toBe("matched");
     expect(ravenArch.warnings.join(" ")).toContain("BOOTCTRL_BACKEND=none");
+
+    // Unlisted bootloader must still report mismatched and warn even when Arch is selected
+    const ravenArchBadBl = evaluatePreflight({
+      device: raven, distro: "arch", product: "raven", isUserspace: false, unlocked: true,
+      slotCount: 2, currentSlot: "b", slots: baseSlots, versionBootloader: "slider-untested-999",
+      versionBaseband: "", maxDownloadSize: 256 * 1024 * 1024, partitionSizes: ravenParts, serialno: "AABBCC112233",
+    });
+    expect(ravenArchBadBl.bootloaderAllowlistStatus).toBe("mismatched");
+    expect(ravenArchBadBl.warnings.join(" ")).toContain("isn't on the tested list");
+    expect(ravenArchBadBl.warnings.join(" ")).toContain("BOOTCTRL_BACKEND=none");
+
+    // Boot-only with Arch selected keeps existing rootfs and must not claim BOOTCTRL_BACKEND=none is shipped
+    const ravenArchBootOnly = evaluatePreflight({
+      device: raven, distro: "arch", bootOnly: true, product: "raven", isUserspace: false, unlocked: true,
+      slotCount: 2, currentSlot: "b", slots: baseSlots, versionBootloader: raven.allowedBootloaders[0]!,
+      versionBaseband: "", maxDownloadSize: 256 * 1024 * 1024, partitionSizes: ravenParts, serialno: "AABBCC112233",
+    });
+    expect(ravenArchBootOnly.bootOnly).toBe(true);
+    expect(ravenArchBootOnly.recommendedSlot).toBe("b");
+    expect(ravenArchBootOnly.warnings.join(" ")).not.toContain("BOOTCTRL_BACKEND=none");
 
     const flameParts = {
       boot_a: flame.partitionLimits.boot, boot_b: flame.partitionLimits.boot,
@@ -176,11 +196,11 @@ describe("per-OS device verification", () => {
     };
     const flameArch = evaluatePreflight({
       device: flame, distro: "arch", product: "flame", isUserspace: false, unlocked: true,
-      slotCount: 2, currentSlot: "a", slots: baseSlots, versionBootloader: flame.allowedBootloaders[0]!,
+      slotCount: 2, currentSlot: "b", slots: baseSlots, versionBootloader: flame.allowedBootloaders[0]!,
       versionBaseband: "", maxDownloadSize: 256 * 1024 * 1024, partitionSizes: flameParts, serialno: "DDEEFF445566",
     });
     expect(flameArch.recommendedSlot).toBe("b");
-    expect(flameArch.bootloaderAllowlistStatus).toBe("unverified_device");
+    expect(flameArch.bootloaderAllowlistStatus).toBe("matched");
     expect(flameArch.warnings.join(" ")).toContain("BOOTCTRL_BACKEND=none");
 
     const cfg = createDefaultConfig();

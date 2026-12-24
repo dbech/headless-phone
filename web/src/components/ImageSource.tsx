@@ -2,7 +2,7 @@ import { useEffect, useRef } from "react";
 import { formatBytes, rootfsForDistro, type ReleaseSummary } from "../api/releases";
 import { supportsAutoBootctrlForSelection } from "../config/schema";
 import { inspectVbmetaImage } from "../fastboot/vbmeta";
-import { DEVICE_CATALOG, DISTRO_LABELS, getEffectiveVerificationStatus, type DeviceProfile, type Distro } from "../types/devices";
+import { DEVICE_CATALOG, DISTRO_LABELS, getEffectiveVerificationStatus, isExperimentalArchInstall, type DeviceProfile, type Distro } from "../types/devices";
 import {
   detectLocalUserdataFormat,
   findSelectedRelease,
@@ -54,6 +54,7 @@ export function ImageSource({
   const bundle = release?.devices[device.codename] ?? null;
   const rootfs = rootfsForDistro(bundle, selection.selectedDistro);
   const experimentalOs = getEffectiveVerificationStatus(device, selection.selectedDistro) === "experimental";
+  const experimentalArchRootfs = isExperimentalArchInstall(device, selection.selectedDistro, selection.bootOnly);
 
   return (
     <Section title="Phone and image">
@@ -141,7 +142,15 @@ export function ImageSource({
 
       {experimentalOs && device.verificationStatus === "verified" && (
         <p className="mt-3 text-sm text-warn">
-          {DISTRO_LABELS[selection.selectedDistro]} is experimental on {device.name}. This OS has not been verified on hardware yet and ships with automatic boot-success marking disabled (<code>BOOTCTRL_BACKEND=none</code>).
+          {experimentalArchRootfs ? (
+            <>
+              {DISTRO_LABELS[selection.selectedDistro]} is experimental on {device.name}. This OS has not been verified on hardware yet and ships with automatic boot-success marking disabled (<code>BOOTCTRL_BACKEND=none</code>).
+            </>
+          ) : (
+            <>
+              Boot-only updates only the shared boot images on {device.name} and keeps your existing rootfs in place. {DISTRO_LABELS[selection.selectedDistro]} is experimental on this device.
+            </>
+          )}
         </p>
       )}
       {!(experimentalOs && device.verificationStatus === "verified") &&

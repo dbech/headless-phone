@@ -119,7 +119,7 @@ The output goes to `out/xun/rootfs-arch/`:
 
 - **Host tools:** `unshare`, `gpg`, `gpgv`, `curl`, `git`, `zstd`, `python3`, `mkfs.ext4` and `img2simg`, an arm64 C compiler (`gcc` on aarch64 or `aarch64-linux-gnu-gcc` on x86_64) when building Pixel pure-Bionic workers (`BUILD_*_RUNTIME=1`), and on x86_64 also `qemu-user-static` with `binfmt_misc`. No `mmdebstrap` is needed.
 - **Supply chain:** the build downloads the Arch Linux ARM tarball and checks its signature against the pinned key in `rootfs/arch/keys/alarm-builder.asc` before it unpacks anything. `pacman` checks every package signature. Local PKGBUILDs pin their git sources to a commit and list the SHA-256 of every local file.
-- **Included runtimes & telemetry:** Pixel pure-Bionic workers/shims (`BUILD_*_RUNTIME`, enabled by default on `gs101`/`lga`) and Pixel/SM8150-aware `headless-btop` (`INSTALL_BTOP=1`, default) are built and packaged into both the ext4 image and `headless-phone-system-<device>-arch.tar.zst`. Set `INSTALL_BTOP=0` to skip building `btop` during fast local iterations.
+- **Included runtimes & telemetry:** Pixel pure-Bionic workers/shims (`BUILD_*_RUNTIME`, enabled by default on `gs101`/`lga`) are packaged into both the ext4 image and `headless-phone-system-<device>-arch.tar.zst`. Pixel/SM8150-aware `headless-btop` (`INSTALL_BTOP=1`, default) is built and installed as a `pacman` package inside the ext4 image; set `INSTALL_BTOP=0` to skip building `btop` during fast local iterations.
 - **Not reproducible bit for bit:** Arch is a rolling release, so a later build contains newer packages.
 
 ## Build Environment Variables

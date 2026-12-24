@@ -227,7 +227,7 @@ python3 tools/flash.py \
 - The seed options are the same for both. On Arch, Wi-Fi, access point and static IP settings become NetworkManager profiles (`headless-wifi`, `headless-wifi-ap` and `headless-wired`, as `.nmconnection` files in `/etc/NetworkManager/system-connections/`), not Netplan.
 
 <Aside type="caution" title="Untested on hardware">
-  Flashing the full image set, for Debian or Arch, has not been tested on `xun` yet. Read the [`xun` guide](https://github.com/dbech/headless-phone/blob/master/devices/xun/README.md) first.
+  Arch Linux ARM is currently experimental on all three profiles (`raven`, `flame`, and `xun`) and ships with `BOOTCTRL_BACKEND=none` until verified live on hardware. Full `userdata` flashes have not been tested on `xun` (for either OS) or for Arch on `raven` and `flame` yet. Read the [`xun` guide](https://github.com/dbech/headless-phone/blob/master/devices/xun/README.md) first before flashing a Redmi Pad SE.
 </Aside>
 
 ## `tools/flash.py` Flag Reference

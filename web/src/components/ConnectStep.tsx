@@ -2,7 +2,7 @@ import { useEffect, useState, type ReactNode } from "react";
 import { describeWebUsbError, type WebUsbFastbootClient } from "../fastboot/client";
 import type { SlotName } from "../fastboot/guardrails";
 import { getPreflightBlockingErrorsForSlot, runFastbootPreflight, type PreflightReport } from "../fastboot/preflight";
-import { DISTRO_LABELS, getEffectiveVerificationStatus, matchesDeviceProduct, type DeviceProfile, type Distro } from "../types/devices";
+import { DISTRO_LABELS, getEffectiveVerificationStatus, isExperimentalArchInstall, matchesDeviceProduct, type DeviceProfile, type Distro } from "../types/devices";
 import type { BrowserEnvironment } from "./Environment";
 import { Check, Disclosure, Notice, StepTitle, cx } from "./ui";
 
@@ -97,7 +97,7 @@ export function ConnectStep({
     try {
       await client.requestAndConnect();
       setStatusMsg("Running read-only checks…");
-      const report = await runFastbootPreflight(client, device, distro);
+      const report = await runFastbootPreflight(client, device, distro, !includeUserdata);
       const committed = onCommitPreflight(epoch, targetCodename, report);
       if (committed) {
         setStatusMsg(null);
@@ -284,11 +284,9 @@ export function ConnectStep({
                     ? isSwitchingSlot
                       ? `Bootloader on active slot ${preflight.currentSlot ?? "?"} (${preflight.versionBootloader || "unknown"}) is untested, and target slot ${targetSlot}'s bootloader couldn't be checked`
                       : `Bootloader on active slot ${preflight.currentSlot ?? "?"} (${preflight.versionBootloader || "unknown"}) is untested`
-                    : distro === "arch" && getEffectiveVerificationStatus(device, distro) === "experimental" && device.verificationStatus === "verified"
-                      ? `Bootloader on slot ${preflight.currentSlot ?? "?"} (${preflight.versionBootloader || "unknown"}) — automatic boot-success marking is disabled on experimental Arch Linux ARM (BOOTCTRL_BACKEND=none)`
-                      : device.verificationStatus === "verified"
-                        ? `Bootloader on slot ${preflight.currentSlot ?? "?"} (${preflight.versionBootloader || "unknown"}) — automatic boot-success marking not enabled yet`
-                        : "Experimental device — no verified bootloader list"}
+                    : device.verificationStatus === "verified"
+                      ? `Bootloader on slot ${preflight.currentSlot ?? "?"} (${preflight.versionBootloader || "unknown"}) — automatic boot-success marking not enabled yet`
+                      : "Experimental device — no verified bootloader list"}
               </CheckRow>
             </ul>
 
@@ -355,7 +353,7 @@ export function ConnectStep({
                         Select slot <code>{device.defaultSlot}</code> to keep stock Android intact, or continue anyway
                         to intentionally overwrite slot <code>{targetSlot}</code>.
                       </>
-                    ) : (device.preferInactiveSlot || (!device.preferDefaultSlot && distro === "arch" && getEffectiveVerificationStatus(device, distro) === "experimental" && device.verificationStatus === "verified")) && preflight.currentSlot !== null ? (
+                    ) : device.preferInactiveSlot && preflight.currentSlot !== null ? (
                       targetSlot !== preflight.recommendedSlot ? (
                         <>
                           Slot <code>{targetSlot}</code> (
@@ -442,12 +440,19 @@ export function ConnectStep({
                 )}
                 {needsExperimentalGate && (
                   <Check checked={experimentalDeviceAcked} onChange={onExperimentalDeviceAckedChange}>
-                    {getEffectiveVerificationStatus(device, distro) === "experimental" && device.verificationStatus === "verified" ? (
+                    {isExperimentalArchInstall(device, distro, !includeUserdata) && device.verificationStatus === "verified" ? (
                       <>
                         {DISTRO_LABELS[distro]} is experimental on {device.name} (<code>{device.codename}</code>) and
                         ships with automatic boot-success marking disabled (<code>BOOTCTRL_BACKEND=none</code>). Reboots
                         will count down slot retries until marked successful manually. I accept the risks of installing
                         an unverified OS.
+                      </>
+                    ) : !includeUserdata && distro === "arch" && getEffectiveVerificationStatus(device, distro) === "experimental" && device.verificationStatus === "verified" ? (
+                      <>
+                        Boot-only updates only the shared boot images on {device.name} (<code>{device.codename}</code>)
+                        and keeps the existing rootfs in place. {DISTRO_LABELS[distro]} is experimental on this device
+                        and ships with <code>BOOTCTRL_BACKEND=none</code>; if the installed rootfs is Arch Linux ARM,
+                        reboots will count down slot retries until marked successful manually.
                       </>
                     ) : (
                       <>
