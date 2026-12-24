@@ -229,7 +229,7 @@ python3 tools/flash.py \
 
 ### What Worked on Arch
 
-sto0ka tested headless Arch and KDE Plasma on the 8 GB tablet with the Huaxing panel. Both started from RAM without a failed service, with the root filesystem unpacked into a directory on `userdata`. Those images came from the original standalone Arch port. **Images from `rootfs/build.sh --distro arch` and the current `examples/kde-desktop/setup.sh` have not been run on a tablet yet.**
+sto0ka tested both the original standalone Arch port and the unified `rootfs/build.sh --distro arch xun` build (`fbb6f6e`, plus `examples/kde-desktop/setup.sh`) via `fastboot boot` with the root filesystem in a directory on `userdata` on the 8 GB tablet (Huaxing panel). On the unified build, `xun-firmware.service` staged sensors and touch firmware cleanly (`_a` stamp), modem/ADSP/CDSP and the sound card came up, Wi-Fi scanned networks, `ft8203_spi` loaded and reloaded via the panel follower, and `examples/kde-desktop/setup.sh` reached Plasma with autologin and 0 failed units. *(Touch input after a screen-off boot, Plasma `--no-autologin`, screen rotation under the new example, a full `userdata` flash, OTA, WebUSB, BOE panel, and 4/6 GB models remain untested.)*
 
 | Subsystem | Result |
 |---|---|

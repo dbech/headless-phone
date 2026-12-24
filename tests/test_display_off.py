@@ -435,6 +435,44 @@ class TestHeadlessDisplayOff(unittest.TestCase):
                     self.assertEqual((bl / "bl_power").read_text(encoding="ascii"), expected)
                     self.assertEqual((bl / "brightness").read_text(encoding="ascii"), "900")
 
+    def test_vanished_card_exits_zero_without_touching_backlight(self) -> None:
+        for err_no in (errno.ENOENT, errno.ENODEV):
+            with self.subTest(errno=err_no):
+                with (
+                    mock.patch.object(hdo.os, "open", side_effect=OSError(err_no, "No such device")),
+                    mock.patch.object(hdo, "blank_backlights") as mock_bl,
+                    mock.patch.object(hdo, "blank_framebuffers") as mock_fb,
+                ):
+                    self.assertEqual(hdo.main(["--auto", "--card", "/dev/dri/card0"]), 0)
+                mock_bl.assert_not_called()
+                mock_fb.assert_not_called()
+
+    def test_blanks_fbdev_after_power_off_to_prevent_drm_lastclose_relight(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            sysfs = pathlib.Path(td)
+            fb0 = sysfs / "class" / "graphics" / "fb0"
+            fb0.mkdir(parents=True)
+            blank = fb0 / "blank"
+            blank.write_text("0", encoding="ascii")
+            with mock.patch.dict(os.environ, {"HEADLESS_SYSFS_ROOT": td}):
+                # Render-only / 0 connectors turned off leaves fb0 untouched.
+                with mock.patch.object(hdo, "power_off_card", return_value=(0, 0)):
+                    self.assertEqual(hdo.main(["--card", "/dev/dri/card0"]), 0)
+                self.assertEqual(blank.read_text(encoding="ascii"), "0")
+
+                # Turning off >= 1 connector blanks fb0 afterwards so drm_lastclose() cannot light it back up.
+                with mock.patch.object(hdo, "power_off_card", return_value=(1, 0)):
+                    self.assertEqual(hdo.main(["--card", "/dev/dri/card1"]), 0)
+                self.assertEqual(blank.read_text(encoding="ascii"), "4")
+
+                # Benign driver errnos (e.g. fbdev without blank support) do not fail display-off.
+                with mock.patch("builtins.open", side_effect=OSError(errno.EINVAL, "not supported")):
+                    self.assertEqual(hdo.blank_framebuffers(), 0)
+
+                # Permission errors still fail nonzero.
+                with mock.patch("builtins.open", side_effect=OSError(errno.EACCES, "denied")):
+                    self.assertEqual(hdo.blank_framebuffers(), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
