@@ -474,5 +474,44 @@ class TestHeadlessDisplayOff(unittest.TestCase):
                     self.assertEqual(hdo.blank_framebuffers(), 1)
 
 
+class TestDisplayOffOverlayPackaging(unittest.TestCase):
+    def test_getty_tty1_keep_dark_dropin_present_and_packaged_for_both_distros(self) -> None:
+        dropin_rel = "/etc/systemd/system/getty@tty1.service.d/10-keep-dark.conf"
+        dropin = REPO_ROOT / "rootfs" / "overlay" / dropin_rel.lstrip("/")
+        self.assertTrue(dropin.is_file(), f"missing drop-in: {dropin}")
+        body = dropin.read_text(encoding="utf-8")
+        self.assertIn("[Service]", body)
+        for directive in ("TTYReset=no", "TTYVHangup=no", "TTYVTDisallocate=no"):
+            self.assertIn(directive, body)
+
+        spec = importlib.util.spec_from_file_location(
+            "build_system_bundle_for_display_test",
+            REPO_ROOT / "rootfs" / "build_system_bundle.py",
+        )
+        assert spec and spec.loader
+        bundler = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(bundler)
+
+        updater = bundler._load_os_upgrade()
+        ok, reason = updater.validate_managed_path(dropin_rel)
+        self.assertTrue(ok, f"os-upgrade rejected {dropin_rel}: {reason}")
+
+        with tempfile.TemporaryDirectory() as td:
+            conf_stage = pathlib.Path(td)
+            for name in ("device", "device.conf", "bootctrl.conf", "vendor.conf"):
+                (conf_stage / name).write_text("xun\n", encoding="utf-8")
+            for distro in ("debian", "arch"):
+                with self.subTest(distro=distro):
+                    staged = bundler._collect_staged_files(
+                        overlay_dir=REPO_ROOT / "rootfs" / "overlay",
+                        conf_stage=conf_stage,
+                        distro=distro,
+                    )
+                    self.assertIn(dropin_rel, staged)
+                    data, mode = staged[dropin_rel]
+                    self.assertEqual(mode, 0o644)
+                    self.assertIn(b"TTYVTDisallocate=no", data)
+
+
 if __name__ == "__main__":
     unittest.main()

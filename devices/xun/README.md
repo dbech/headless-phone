@@ -55,7 +55,7 @@ Stock Xiaomi SM6225 (Khaje) Header v4 ABL boots:
 
 ## Screen
 
-The screen is off by default, as on every other device, under Debian and Arch. The kernel starts on the bootloader's framebuffer (`simple-framebuffer`, 1200×1920 at `0x5c000000`) with a text console on it, so boot messages stay visible until the OS starts. The panel driver (patches `0008`–`0010` and `0013`) takes over when `mount-vendor` loads `msm`. `display-off@.service` turns the screen and its KTZ8866 backlight (`i2c1@0x11`, enable GPIO 102) off.
+The screen is off by default, as on every other device, under Debian and Arch. The kernel starts on the bootloader's framebuffer (`simple-framebuffer`, 1200×1920 at `0x5c000000`) with a text console on it, so boot messages stay visible until the OS starts. The panel driver (patches `0008`–`0010` and `0013`) takes over when `mount-vendor` loads `msm`. `display-off@.service` turns the screen and its KTZ8866 backlight (`i2c1@0x11`, enable GPIO 102) off, blanks `fb*` so closing DRM does not re-enable the framebuffer console, and `/etc/systemd/system/getty@tty1.service.d/10-keep-dark.conf` disables systemd's TTY reset/vhangup/VT disallocation on `tty1` so `getty@tty1` does not unblank the panel on boot or shutdown.
 
 To use the screen, turn it on from the running tablet:
 
@@ -114,7 +114,7 @@ The table is about Debian. Its tests are older than the panel and touchscreen pa
 
 On the 8 GB tablet running Debian, [sto0ka heard speech at both ends of a five-second recording](https://github.com/dbech/headless-phone/pull/31#issuecomment-7999185845) made with `audio-ctl record`. The mixer and SoundWire TX power settings returned to their previous values. The recording was deleted.
 
-The `SM6225-Xun` card appeared automatically on the three preceding boots. On the boot used for this test, the ADSP reported `running`, but QRTR listed no services for node 5 and `qcom,apr` registered no GPR devices. The card appeared after sto0ka restarted the ADSP through `remoteproc`. The cause is unknown.
+The `SM6225-Xun` card appeared automatically on the three preceding boots. On the boot used for this test, the ADSP reported `running`, but QRTR listed no services for node 5 and `qcom,apr` registered no GPR devices. The card appeared after sto0ka restarted the ADSP through `remoteproc`. The same intermittent startup behavior was later seen on 1 of 4 unified Arch boots (`ccd9b3a`, where `qcom,apr` never logged `gprsvc:service:2:1` while ADSP and sensors came up). The root cause is still unknown.
 
 [Earlier tests](https://github.com/dbech/headless-phone/pull/31#issuecomment-7994143038) confirmed an 880 Hz tone near both ends of a five-second recording and restoration of the mixer and TX power settings even on SIGTERM. With the changes through `d533a30`, [`audio-ctl tone` and a one-second recording](https://github.com/dbech/headless-phone/pull/31#issuecomment-7994787724) both exited successfully.
 
@@ -229,7 +229,7 @@ python3 tools/flash.py \
 
 ### What Worked on Arch
 
-sto0ka tested both the original standalone Arch port and the unified `rootfs/build.sh --distro arch xun` build (`fbb6f6e`, plus `examples/kde-desktop/setup.sh`) via `fastboot boot` with the root filesystem in a directory on `userdata` on the 8 GB tablet (Huaxing panel). On the unified build, `xun-firmware.service` staged sensors and touch firmware cleanly (`_a` stamp), modem/ADSP/CDSP and the sound card came up, Wi-Fi scanned networks, `ft8203_spi` loaded and reloaded via the panel follower, and `examples/kde-desktop/setup.sh` reached Plasma with autologin and 0 failed units. *(Touch input after a screen-off boot, Plasma `--no-autologin`, screen rotation under the new example, a full `userdata` flash, OTA, WebUSB, BOE panel, and 4/6 GB models remain untested.)*
+sto0ka tested both the original standalone Arch port and the unified `rootfs/build.sh --distro arch xun` build (`fbb6f6e` and `ccd9b3a`, plus `examples/kde-desktop/setup.sh`) via `fastboot boot` with the root filesystem in a directory on `userdata` on the 8 GB tablet (Huaxing panel). On `ccd9b3a`, both headless and KDE boots reached `running` with 0 failed units, `zram0` ran on `zstd`, `xun-firmware.service` staged sensors and touch firmware cleanly (`_a` stamp), modem/ADSP/CDSP came up (with the intermittent ADSP sound-card race seen on 1 of 4 boots), Wi-Fi scanned networks, `ft8203_spi` loaded and reloaded via the panel follower, build tools (`base-devel`/`gcc`) were absent, and `examples/kde-desktop/setup.sh` reached Plasma with autologin plus hand-verified touch input and auto-rotation. The `getty@tty1` keep-dark drop-in verified on headless boot and shutdown is shipped in the shared overlay. *(Plasma `--no-autologin`, headless touch after `display-ctl on` without KDE, a full `userdata` flash, OTA, WebUSB, BOE panel, and 4/6 GB models remain untested.)*
 
 | Subsystem | Result |
 |---|---|

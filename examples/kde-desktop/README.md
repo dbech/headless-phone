@@ -4,7 +4,7 @@ This is your space. A headless Arch device is a normal Arch Linux ARM install, a
 
 The settings are sto0ka's tablet defaults from the original `xun` Arch port: touch mode, on-screen keyboard, rotation, no lock screen and no automatic suspend.
 
-> **Status:** the package list and the KDE settings come from that port, which was tested on one `xun` tablet. This installer has not been run on a device yet, and neither has the login screen of `--no-autologin`.
+> **Status:** tested on one 8 GB `xun` tablet (Huaxing panel) from a `fastboot boot` rootfs: Plasma reached desktop with autologin, 0 failed units, and hand-verified touch and auto-rotation. The login screen of `--no-autologin`, the BOE panel, and 4/6 GB models have not been tested yet.
 
 ## You need
 
