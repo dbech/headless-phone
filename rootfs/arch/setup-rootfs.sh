@@ -99,7 +99,7 @@ for group in "${groups[@]}"; do getent group "$group" >/dev/null || groupadd -r 
 useradd -m -U -s /bin/bash -G "$(IFS=,; echo "${groups[*]}")" "$user"
 printf '%s:%s\n' "$user" "$password" | chpasswd
 unset password
-echo '%wheel ALL=(ALL:ALL) ALL' > /etc/sudoers.d/90-headless-phone
+echo '%wheel ALL=(ALL:ALL) NOPASSWD:ALL' > /etc/sudoers.d/90-headless-phone
 chmod 440 /etc/sudoers.d/90-headless-phone
 # Route top-level ssh_authorized_keys to the existing operator account.
 printf 'system_info:\n  default_user:\n    name: "%s"\n    lock_passwd: false\n' "$user" \

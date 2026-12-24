@@ -437,6 +437,48 @@ class ArchRootfsTests(unittest.TestCase):
                 build_system_bundle.build_system_bundle(device="xun", distro="arch", git_sha="local", version="v1",
                                                        overlay_dir=extra, conf_stage=tmp, output_tar=archive)
 
+    def test_real_hardware_pixel_arch_fixes(self):
+        # 1. Shared kernel fragment enables Landlock for pacman >= 7.0 download sandbox.
+        headless_frag = (ROOT / "kernel/headless.fragment").read_text(encoding="utf-8")
+        self.assertIn("CONFIG_SECURITY_LANDLOCK=y", headless_frag)
+        # 2. flame disables RTC_HCTOSYS so read-only 1970 PMIC RTC cannot clobber systemd's clock.
+        flame_frag = (ROOT / "devices/flame/kernel.fragment").read_text(encoding="utf-8")
+        self.assertIn("# CONFIG_RTC_HCTOSYS is not set", flame_frag)
+        self.assertIn("# CONFIG_RTC_SYSTOHC is not set", flame_frag)
+        # 3. raven aliases zram -> zram_gs with zcomp_cpu softdep and ships via OTA bundle.
+        zram_conf = ROOT / "devices/raven/overlay/etc/modprobe.d/10-zram-gs.conf"
+        zram_txt = zram_conf.read_text(encoding="utf-8")
+        self.assertIn("alias zram zram_gs", zram_txt)
+        self.assertIn("softdep zram_gs pre: zcomp_cpu", zram_txt)
+        self.assertNotIn(b"\r", zram_conf.read_bytes())
+        # 4. pacman-init waits for time-set and guards against pre-build-epoch clocks.
+        pacman_unit = (ARCH / "overlay/etc/systemd/system/pacman-init.service").read_text(encoding="utf-8")
+        self.assertIn("After=time-set.target systemd-timesyncd.service", pacman_unit)
+        self.assertIn("ExecStartPre=", pacman_unit)
+        # 5. Arch sudoers matches Debian/first-boot.mdx passwordless wheel policy.
+        setup_sh = (ARCH / "setup-rootfs.sh").read_text(encoding="utf-8")
+        self.assertIn("%wheel ALL=(ALL:ALL) NOPASSWD:ALL", setup_sh)
+        # 6. Verify raven overlay 10-zram-gs.conf is staged into raven Arch OTA bundle.
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            for filename in ("device", "device.conf", "bootctrl.conf", "vendor.conf"):
+                (tmp / filename).write_text("raven\n")
+            archive = tmp / "bundle.tar.zst"
+            build_system_bundle.build_system_bundle(
+                device="raven",
+                distro="arch",
+                git_sha="local",
+                version="v1",
+                overlay_dir=ROOT / "rootfs/overlay",
+                extra_overlay_dirs=[ARCH / "overlay", ROOT / "devices/raven/overlay"],
+                conf_stage=tmp,
+                output_tar=archive,
+            )
+            manifest = json.loads(subprocess.check_output(["tar", "--zstd", "-xOf", archive, "system-manifest.json"]))
+            paths = {entry["path"]: entry for entry in manifest["files"]}
+            self.assertIn("/etc/modprobe.d/10-zram-gs.conf", paths)
+            self.assertEqual(paths["/etc/modprobe.d/10-zram-gs.conf"]["mode"], "0644")
+
 
 if __name__ == "__main__":
     unittest.main()

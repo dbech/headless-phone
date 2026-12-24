@@ -1,11 +1,17 @@
 [Unit]
 Description=Create the pacman keyring for this device
+After=time-set.target systemd-timesyncd.service
+Wants=time-set.target
 Before=cloud-config.service cloud-final.service
 ConditionPathExists=!/etc/pacman.d/gnupg/.populated
 
 [Service]
 Type=oneshot
 RemainAfterExit=yes
+# Ensure the system clock is at least the rootfs build timestamp before GPG
+# imports the Arch Linux ARM signing key (guards against read-only 1970 PMIC
+# RTCs), and clear any partial keyring left by an interrupted prior attempt.
+ExecStartPre=/bin/sh -c 'floor=$(stat -c %%Y /etc/headless-phone/distro 2>/dev/null || echo 0); now=$(date +%%s); if [ "$floor" -gt "$now" ]; then date -u -s "@$floor" >/dev/null; fi; rm -rf /etc/pacman.d/gnupg'
 ExecStart=/usr/bin/pacman-key --init
 ExecStart=/usr/bin/pacman-key --populate archlinuxarm
 ExecStart=/usr/bin/touch /etc/pacman.d/gnupg/.populated

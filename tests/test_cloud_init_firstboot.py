@@ -455,6 +455,12 @@ class TestCloudInitFirstBootPackaging(unittest.TestCase):
         self.assertIn("/usr/local/sbin/cloud-init-lite", build_txt)
         self.assertIn("ln -sf /usr/local/sbin/cloud-init-lite", build_txt)
 
+        nocloud_cfg = REPO_ROOT / "rootfs" / "overlay" / "etc" / "cloud" / "cloud.cfg.d" / "90-headless-nocloud.cfg"
+        self.assertNotIn(b"\r", nocloud_cfg.read_bytes())
+        nocloud_txt = nocloud_cfg.read_text(encoding="utf-8")
+        self.assertIn("datasource_list: [ NoCloud, None ]", nocloud_txt)
+        self.assertIn("resize_rootfs: false", nocloud_txt)
+
     def test_gitattributes_pins_lf_for_extensionless_overlay_scripts(self) -> None:
         gitattr = (REPO_ROOT / ".gitattributes").read_text(encoding="utf-8")
         self.assertIn("rootfs/overlay/usr/local/bin/* text eol=lf", gitattr)

@@ -229,3 +229,9 @@ CONFIG_CRYPTO_LZ4=y
 CONFIG_FW_LOADER_COMPRESS=y
 CONFIG_FW_LOADER_COMPRESS_XZ=y
 CONFIG_FW_LOADER_COMPRESS_ZSTD=y
+
+# The PMIC RTC (rtc-pm8xxx) is read-only and reports 1970 (Android stores the
+# offset in userspace). Do not let rtc_hctosys clobber systemd's restored clock
+# back to 1970 during module probe; systemd-timesyncd syncs time via NTP.
+# CONFIG_RTC_HCTOSYS is not set
+# CONFIG_RTC_SYSTOHC is not set
