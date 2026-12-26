@@ -294,7 +294,7 @@ def same_block_device(a: pathlib.Path, b: pathlib.Path) -> bool:
     return stat.S_ISBLK(sa.st_mode) and stat.S_ISBLK(sb.st_mode) and sa.st_rdev == sb.st_rdev
 
 
-def remove_dm_mapping(dm_name: str) -> None:
+def remove_dm_mapping(dm_name: str) -> bool:
     try:
         rm = subprocess.run(["dmsetup", "remove", dm_name], capture_output=True, text=True, check=False)
         if rm.returncode != 0:
@@ -302,8 +302,11 @@ def remove_dm_mapping(dm_name: str) -> None:
                 f"[mount-vendor] WARN: cleanup dmsetup remove {dm_name} failed: {rm.stderr.strip()}",
                 file=sys.stderr,
             )
+            return False
+        return True
     except OSError as exc:
         print(f"[mount-vendor] WARN: cleanup dmsetup remove {dm_name} error: {exc}", file=sys.stderr)
+        return False
 
 
 def build_dm_table(super_dev: pathlib.Path, exts: list[tuple[int, int, int]]) -> str:
@@ -412,17 +415,27 @@ def mount_vendor(
         )
         return False
 
-    for pos, (chosen_slot, chosen_name, chosen_exts) in enumerate(candidates):
+    reused_candidate: tuple[int, str, list[tuple[int, int, int]]] | None = None
+    if dm_dev.exists():
+        for cand in candidates:
+            expected_table = build_dm_table(super_dev, cand[2])
+            if verify_readonly_dm(DM_NAME, expected_table):
+                reused_candidate = cand
+                break
+        if reused_candidate is None:
+            print(
+                f"[mount-vendor] ERROR: existing {dm_dev} does not match any expected read-only table; refusing reuse",
+                file=sys.stderr,
+            )
+            return False
+        candidates_to_try = [reused_candidate]
+    else:
+        candidates_to_try = candidates
+
+    for pos, (chosen_slot, chosen_name, chosen_exts) in enumerate(candidates_to_try):
         expected_table = build_dm_table(super_dev, chosen_exts)
         created_dm = False
-        if dm_dev.exists():
-            if not verify_readonly_dm(DM_NAME, expected_table):
-                print(
-                    f"[mount-vendor] ERROR: existing {dm_dev} does not match expected read-only table; refusing reuse",
-                    file=sys.stderr,
-                )
-                return False
-        else:
+        if reused_candidate is None:
             dm = subprocess.run(
                 ["dmsetup", "create", "--readonly", DM_NAME],
                 input=expected_table,
@@ -445,9 +458,17 @@ def mount_vendor(
             res = subprocess.run(["mount", "-o", mount_opts, str(dm_dev), str(mountpoint)], capture_output=True, text=True, check=False)
             if res.returncode != 0:
                 mount_err = res.stderr.strip()
+                removed_dm = True
                 if created_dm:
-                    remove_dm_mapping(DM_NAME)
-                if pos + 1 < len(candidates):
+                    removed_dm = remove_dm_mapping(DM_NAME)
+                if pos + 1 < len(candidates_to_try):
+                    if not removed_dm:
+                        print(
+                            f"[mount-vendor] ERROR: failed to remove {dm_dev} after slot {chosen_slot} "
+                            f"{chosen_name} mount failure ({mount_err}); aborting fallback",
+                            file=sys.stderr,
+                        )
+                        return False
                     print(
                         f"[mount-vendor] WARN: slot {chosen_slot} {chosen_name} mount failed ({mount_err}); "
                         "trying next vendor candidate",
