@@ -643,7 +643,7 @@ export const DEVICE_METADATA = {
   raven: {
     statusLabel: "Verified live",
     statusSummary:
-      "Hardware-verified: wired GigE, Wi-Fi 6, Docker CE, OLED KMS off (0.22 W idle), devinfo A/B slot-success, Tensor Edge TPU, MFC 4K encode, and 4-lens ISP.",
+      "Hardware-verified (Debian 13 & Arch Linux ARM): wired GigE, Wi-Fi 6, Docker, OLED KMS off (0.22 W idle), devinfo A/B slot-success + cross-slot OTA, Tensor Edge TPU, MFC 4K encode, and 4-lens ISP.",
     defaultSlot: "b",
     preferDefaultSlot: false,
     supportsFrigate: true,

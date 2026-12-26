@@ -142,12 +142,12 @@ class ArchRootfsTests(unittest.TestCase):
                 self.assertEqual(stage(script, DISTRO=distro, **common, **status), want)
 
         # Real Debian-verified profiles. The caller's environment cannot promote experimental Arch,
-        # while Arch-verified profiles (flame) receive their real bootctrl configuration.
+        # while Arch-verified profiles (flame, raven) receive their real bootctrl configuration.
         script = 'source rootfs/build.sh; REPO_ROOT="$PWD"; load_device_profile; stage_device_config'
         for device, backend, bootloader, slot_switch, arch_verified in (
             ("pdx223", "gpt-ab", "8450-0001_X_Boot_SM8450_LA2.0_U_205", "0", False),
             ("flame", "gpt-ab", "c2f2-0.5-8906123", "0", True),
-            ("raven", "devinfo", "slider-17.0-15681480", "1", False),
+            ("raven", "devinfo", "slider-17.0-15681480", "1", True),
         ):
             with self.subTest(device=device):
                 env = {"DEVICE": device, "ARCH_VERIFICATION_STATUS": "verified", "RAVEN_BOOTLOADER_VERSION": "",

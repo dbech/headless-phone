@@ -1,6 +1,6 @@
 # headless-phone: Architecture
 
-Status: rev 7, 2026-12-26 (verified Arch Linux ARM end-to-end on Pixel 4 `flame` alongside live hardware verification on Pixel 6 Pro `raven` / Linux 6.1, Pixel 10 Pro Fold `rango` / Tensor G5 `lga` / Linux 6.18.66 LTS, Sony Xperia 1 IV `pdx223` / SM8450 / mainline Linux 7.3.8, and Google Pixel 4 `flame` / SM8150 / mainline Linux 7.3.8). Research-backed and hardware-verified against GrapheneOS 6.1 (`17-qpr2`), GrapheneOS 6.18 (`17-qpr2-muzel`), mainline Linux `v7.3.8`, and standard USB-C Ethernet adapters/PD docks; see [plan.md](plan.md) for per-milestone verification results.
+Status: rev 7, 2026-12-26 (verified Arch Linux ARM end-to-end on Pixel 6 Pro `raven` and Pixel 4 `flame` alongside live hardware verification on Pixel 6 Pro `raven` / Linux 6.1, Pixel 10 Pro Fold `rango` / Tensor G5 `lga` / Linux 6.18.66 LTS, Sony Xperia 1 IV `pdx223` / SM8450 / mainline Linux 7.3.8, and Google Pixel 4 `flame` / SM8150 / mainline Linux 7.3.8). Research-backed and hardware-verified against GrapheneOS 6.1 (`17-qpr2`), GrapheneOS 6.18 (`17-qpr2-muzel`), mainline Linux `v7.3.8`, and standard USB-C Ethernet adapters/PD docks; see [plan.md](plan.md) for per-milestone verification results.
 
 ## Goal
 
@@ -47,7 +47,7 @@ Debian 13 (default)                                   Arch Linux ARM (rootfs/arc
 
 | | Debian 13 | Arch Linux ARM |
 |---|---|---|
-| Devices | All (default) | Those with `arch` in `SUPPORTED_DISTROS`; currently `flame` (**verified live**), `raven` (experimental), and `xun` (experimental) |
+| Devices | All (default) | Those with `arch` in `SUPPORTED_DISTROS`; currently `raven` and `flame` (**verified live**), plus `xun` (experimental) |
 | Base | `mmdebstrap` from the Debian archive | Arch Linux ARM tarball, checked against the pinned `rootfs/arch/keys/alarm-builder.asc` |
 | Packages | `apt` | `pacman`; the kernel is not an Arch package |
 | Network | `systemd-networkd`, Netplan | NetworkManager (`nmcli`) |

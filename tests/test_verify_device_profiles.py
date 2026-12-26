@@ -1112,7 +1112,8 @@ class TestPerDistroGate(unittest.TestCase):
                 if text:
                     self.assertIn(text, errors[0])
         for value, code in (
-            ("[]", 0), ('["flame"]', 0), ('["xun"]', 1), ('["raven"]', 1), ('["pdx223"]', 1), ("null", 1)
+            ("[]", 0), ('["flame"]', 0), ('["raven"]', 0), ('["flame","raven"]', 0),
+            ('["xun"]', 1), ('["pdx223"]', 1), ("null", 1)
         ):
             with self.subTest(value=value), contextlib.redirect_stderr(io.StringIO()) as err:
                 args = ["--repo-root", str(REPO_ROOT), "--check-ci-arch-devices", value]
@@ -1123,7 +1124,7 @@ class TestPerDistroGate(unittest.TestCase):
         errors, statuses = vdp.validate_repo_devices(REPO_ROOT)
         self.assertEqual(errors, [])
         arch_statuses = vdp.collect_arch_statuses(REPO_ROOT)
-        for device, backend, expected_arch in (("flame", "gpt-ab", "verified"), ("raven", "devinfo", "experimental")):
+        for device, backend, expected_arch in (("flame", "gpt-ab", "verified"), ("raven", "devinfo", "verified")):
             with self.subTest(device=device):
                 self.assertEqual(dict(statuses)[device], "verified")
                 self.assertEqual(arch_statuses[device], expected_arch)

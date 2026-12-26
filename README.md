@@ -4,7 +4,7 @@
 
 **Bare-metal Debian 13 (`trixie`) arm64 + Docker directly on repurposed smartphones** — no VM, no emulation, no Android userspace.
 
-Debian is the default on every device. Devices can also support **Arch Linux ARM** on the same kernel and boot images — verified live on **Pixel 4 (`flame`)**, and experimental on Pixel 6 Pro (`raven`) and Redmi Pad SE (`xun`).
+Debian is the default on every device. Devices can also support **Arch Linux ARM** on the same kernel and boot images — verified live on **Pixel 6 Pro (`raven`)** and **Pixel 4 (`flame`)**, and experimental on Redmi Pad SE (`xun`).
 
 Turn cracked-screen or retired Pixel phones into silent, low-power Linux servers that behave like a Raspberry Pi and plug cleanly into USB-C docks or USB-C to Ethernet adaptors.
 
@@ -28,7 +28,7 @@ Turn cracked-screen or retired Pixel phones into silent, low-power Linux servers
 
 | Device | Codename | SoC / Kernel Backend | Status | Notes |
 |---|---|---|---|---|
-| **Google Pixel 6 Pro** | `raven` | Tensor GS101 / `grapheneos-6.1` (`raviole`) | **Verified live** | Wired GigE, Wi-Fi 6, Docker, `devinfo` A/B slot-success, OLED off, charge cap, watchdog, 22/22 subsystems |
+| **Google Pixel 6 Pro** | `raven` | Tensor GS101 / `grapheneos-6.1` (`raviole`) | **Verified live** | Debian 13 & Arch Linux ARM, wired GigE, Wi-Fi 6, Docker, `devinfo` A/B slot-success + cross-slot OTA, OLED off, charge cap, watchdog, 22/22 subsystems |
 | **Google Pixel 10 Pro Fold** | `rango` | Tensor G5 (`lga`) / `grapheneos-6.18` (`rango`, Linux `6.18.66 LTS`) | **Verified live** | 5-partition Header v4, `devinfo` v3.19 A/B `mark-boot-ok`, Debian 13, Docker, `/dev/kvm`, dual OLED off, Wi-Fi 7, PowerVR DXT-48-1536 OpenCL 3.0 GPU (831.36 GFLOPS), Buenos Edge TPU (`tpu-ctl` 411.2 FPS MobileDet & `lm-ctl` Gemma 3 1B at 209.8 prefill / 10.7 decode tok/s), GXP Aurora DSP (`gxp-ctl`), WAVE6 VPU (`mfc-encode`/`mfc-decode` H.264/HEVC/VP9/AV1), all 5 Dublin ISP cameras (`camera-ctl`) + Frigate NVR, 58 AoC sensors (`sensors-ctl`), AoC stereo audio (1071.39× SNR), radios/haptics/torch/ToF/hinge, 32-rail ODPM (`25/26` onboard `hw-status`; [guide](devices/rango/README.md)); requires matching `17-qpr2-muzel` (Dec 2026 QPR2) `/vendor` firmware |
 | **Google Pixel 4** | `flame` | Snapdragon 855 (`sm8150`) / `mainline` (`v7.3.8`) | **Verified live** | Native mainline Linux `7.3.8` + Debian 13 & Arch Linux ARM + Docker, Header v2 `boot` + `dtbo` (AVB hash footers), `gpt-ab` active-slot `mark-boot-ok` (`c2f2-0.5-8906123`) & same-slot OTA, early OLED off (`GPIO_67`), UFS 2.1, Wi-Fi 5 (`ath10k_snoc`), Bluetooth 5.0/BLE (`hci0`), Adreno 640 headless GPU, Venus 5.4 VPU (`mfc-decode`/`mfc-encode` + Frigate `h264_v4l2m2m`), dual CS35L36 stereo speakers, ST54J NFC, QMI LOC GNSS, PM8150L dual-tone torch, `max1720x` fuel gauge, WebUSB flasher & CI ([guide](devices/flame/README.md)) |
 | **Sony Xperia 1 IV** | `pdx223` | Snapdragon 8 Gen 1 (`sm8450`) / `mainline` (`v7.3.8`) | **Verified live** | Native mainline Linux `7.3.8` + bare-metal Debian 13 (`trixie`) + Docker 29.10, active-slot `gpt-ab` A/B slot-success (`8450-0001_X_Boot_SM8450_LA2.0_U_205` with XBL/ABL boot-chain verification) & same-slot OTA, live-verified WebUSB flasher, UFS 3.1, microSD (`mmc0`), OLED off, Wi-Fi 6E (`ath11k_pci` `wlan0`) + USB-C OTG monitor/injection Wi-Fi modules, Bluetooth 5.2/BLE (`hci0`), NFC (`nfc0`), QMI LOC GNSS, ALSA audio (WCD9385 + CS35L41 amps + AudioReach), Adreno 730 headless GPU (`/dev/dri/renderD128`), torch + RGB LEDs, all 5 buttons, USB-C dual-role + Qi telemetry, ADSP/CDSP/SLPI/FastRPC + opt-in MPSS modem & CI ([guide](devices/pdx223/README.md)) |
@@ -43,7 +43,7 @@ Turn cracked-screen or retired Pixel phones into silent, low-power Linux servers
 | OS | Devices | Build |
 |---|---|---|
 | **Debian 13 (`trixie`)** | All (default) | `rootfs/build.sh <device>` |
-| **Arch Linux ARM** | `flame` (**verified live**); `raven`, `xun` (experimental) | `rootfs/build.sh --distro arch <device>` |
+| **Arch Linux ARM** | `raven`, `flame` (**verified live**); `xun` (experimental) | `rootfs/build.sh --distro arch <device>` |
 
 Both use the same boot images, hardware commands, `admin` user, Docker and `os-upgrade`. Arch keeps its own tools, such as `pacman` and NetworkManager. Each OS has to pass its own tests on real hardware before it counts as verified on a device. There are no Arch images in the GitHub Releases yet (until full GPL corresponding source publication is wired for rolling Arch packages), so build them locally: see [`devices/flame/README.md`](devices/flame/README.md#build-and-flash) or [`devices/xun/README.md`](devices/xun/README.md#arch-linux-arm).
 

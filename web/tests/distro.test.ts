@@ -127,31 +127,33 @@ describe("per-OS device verification", () => {
     expect(imageFlowReducer(arch, { type: "select_device", releaseTag: "" }).selection.selectedDistro).toBe("debian");
   });
 
-  it("handles mixed (raven) and dual-verified (flame) Debian/Arch profiles safely", () => {
+  it("handles dual-verified (raven, flame) and mixed experimental-Arch profiles safely", () => {
     const raven = getDeviceProfile("raven")!;
     const flame = getDeviceProfile("flame")!;
 
-    // raven: Debian verified, Arch experimental
-    expect(raven.verificationStatus).toBe("verified");
-    expect(raven.supportedDistros).toEqual(["debian", "arch"]);
-    expect(raven.distroVerificationStatus).toEqual({ debian: "verified", arch: "experimental" });
-    expect(raven.supportsKdeDesktop).toBe(false);
-    expect(getEffectiveVerificationStatus(raven, "debian")).toBe("verified");
-    expect(getEffectiveVerificationStatus(raven, "arch")).toBe("experimental");
-    expect(supportsAutoBootctrlForSelection(raven, "release", "v0.7.0", false, "debian")).toBe(true);
-    expect(supportsAutoBootctrlForSelection(raven, "release", "v0.7.0", false, "arch")).toBe(false);
-    expect(supportsAutoBootctrlForSelection(raven, "local", null, true, "arch")).toBe(true);
+    // Both raven and flame are hardware-verified on Debian and Arch Linux ARM
+    for (const dev of [raven, flame]) {
+      expect(dev.verificationStatus).toBe("verified");
+      expect(dev.supportedDistros).toEqual(["debian", "arch"]);
+      expect(dev.distroVerificationStatus).toEqual({ debian: "verified", arch: "verified" });
+      expect(dev.supportsKdeDesktop).toBe(false);
+      expect(getEffectiveVerificationStatus(dev, "debian")).toBe("verified");
+      expect(getEffectiveVerificationStatus(dev, "arch")).toBe("verified");
+      expect(supportsAutoBootctrlForSelection(dev, "release", "v0.7.0", false, "debian")).toBe(true);
+      expect(supportsAutoBootctrlForSelection(dev, "release", "v0.7.0", false, "arch")).toBe(true);
+      expect(supportsAutoBootctrlForSelection(dev, "local", null, false, "arch")).toBe(true);
+    }
 
-    // flame: both Debian and Arch verified live on hardware (gpt-ab active-slot mark-boot-ok)
-    expect(flame.verificationStatus).toBe("verified");
-    expect(flame.supportedDistros).toEqual(["debian", "arch"]);
-    expect(flame.distroVerificationStatus).toEqual({ debian: "verified", arch: "verified" });
-    expect(flame.supportsKdeDesktop).toBe(false);
-    expect(getEffectiveVerificationStatus(flame, "debian")).toBe("verified");
-    expect(getEffectiveVerificationStatus(flame, "arch")).toBe("verified");
-    expect(supportsAutoBootctrlForSelection(flame, "release", "v0.7.0", false, "debian")).toBe(true);
-    expect(supportsAutoBootctrlForSelection(flame, "release", "v0.7.0", false, "arch")).toBe(true);
-    expect(supportsAutoBootctrlForSelection(flame, "local", null, false, "arch")).toBe(true);
+    // Synthetic mixed-status profile (verified Debian, experimental Arch) retains full safety gates
+    const mixedRaven = {
+      ...raven,
+      distroVerificationStatus: { debian: "verified" as const, arch: "experimental" as const },
+    };
+    expect(getEffectiveVerificationStatus(mixedRaven, "debian")).toBe("verified");
+    expect(getEffectiveVerificationStatus(mixedRaven, "arch")).toBe("experimental");
+    expect(supportsAutoBootctrlForSelection(mixedRaven, "release", "v0.7.0", false, "debian")).toBe(true);
+    expect(supportsAutoBootctrlForSelection(mixedRaven, "release", "v0.7.0", false, "arch")).toBe(false);
+    expect(supportsAutoBootctrlForSelection(mixedRaven, "local", null, true, "arch")).toBe(true);
 
     const baseSlots = {
       a: { slot: "a" as const, successful: "yes", unbootable: "no", retryCount: "7" },
@@ -178,27 +180,36 @@ describe("per-OS device verification", () => {
     });
     expect(ravenArch.recommendedSlot).toBe("b");
     expect(ravenArch.bootloaderAllowlistStatus).toBe("matched");
-    expect(ravenArch.warnings.join(" ")).toContain("BOOTCTRL_BACKEND=none");
+    expect(ravenArch.warnings.join(" ")).not.toContain("BOOTCTRL_BACKEND=none");
 
-    // Unlisted bootloader must still report mismatched and warn even when Arch is selected
-    const ravenArchBadBl = evaluatePreflight({
-      device: raven, distro: "arch", product: "raven", isUserspace: false, unlocked: true,
-      slotCount: 2, currentSlot: "b", slots: baseSlots, versionBootloader: "slider-untested-999",
-      versionBaseband: "", maxDownloadSize: 256 * 1024 * 1024, partitionSizes: ravenParts, serialno: "AABBCC112233",
-    });
-    expect(ravenArchBadBl.bootloaderAllowlistStatus).toBe("mismatched");
-    expect(ravenArchBadBl.warnings.join(" ")).toContain("isn't on the tested list");
-    expect(ravenArchBadBl.warnings.join(" ")).toContain("BOOTCTRL_BACKEND=none");
-
-    // Boot-only with Arch selected keeps existing rootfs and must not claim BOOTCTRL_BACKEND=none is shipped
-    const ravenArchBootOnly = evaluatePreflight({
-      device: raven, distro: "arch", bootOnly: true, product: "raven", isUserspace: false, unlocked: true,
+    const mixedArch = evaluatePreflight({
+      device: mixedRaven, distro: "arch", product: "raven", isUserspace: false, unlocked: true,
       slotCount: 2, currentSlot: "b", slots: baseSlots, versionBootloader: raven.allowedBootloaders[0]!,
       versionBaseband: "", maxDownloadSize: 256 * 1024 * 1024, partitionSizes: ravenParts, serialno: "AABBCC112233",
     });
-    expect(ravenArchBootOnly.bootOnly).toBe(true);
-    expect(ravenArchBootOnly.recommendedSlot).toBe("b");
-    expect(ravenArchBootOnly.warnings.join(" ")).not.toContain("BOOTCTRL_BACKEND=none");
+    expect(mixedArch.recommendedSlot).toBe("b");
+    expect(mixedArch.bootloaderAllowlistStatus).toBe("matched");
+    expect(mixedArch.warnings.join(" ")).toContain("BOOTCTRL_BACKEND=none");
+
+    // Unlisted bootloader must still report mismatched and warn even when experimental Arch is selected
+    const mixedArchBadBl = evaluatePreflight({
+      device: mixedRaven, distro: "arch", product: "raven", isUserspace: false, unlocked: true,
+      slotCount: 2, currentSlot: "b", slots: baseSlots, versionBootloader: "slider-untested-999",
+      versionBaseband: "", maxDownloadSize: 256 * 1024 * 1024, partitionSizes: ravenParts, serialno: "AABBCC112233",
+    });
+    expect(mixedArchBadBl.bootloaderAllowlistStatus).toBe("mismatched");
+    expect(mixedArchBadBl.warnings.join(" ")).toContain("isn't on the tested list");
+    expect(mixedArchBadBl.warnings.join(" ")).toContain("BOOTCTRL_BACKEND=none");
+
+    // Boot-only with experimental Arch selected keeps existing rootfs and must not claim BOOTCTRL_BACKEND=none is shipped
+    const mixedArchBootOnly = evaluatePreflight({
+      device: mixedRaven, distro: "arch", bootOnly: true, product: "raven", isUserspace: false, unlocked: true,
+      slotCount: 2, currentSlot: "b", slots: baseSlots, versionBootloader: raven.allowedBootloaders[0]!,
+      versionBaseband: "", maxDownloadSize: 256 * 1024 * 1024, partitionSizes: ravenParts, serialno: "AABBCC112233",
+    });
+    expect(mixedArchBootOnly.bootOnly).toBe(true);
+    expect(mixedArchBootOnly.recommendedSlot).toBe("b");
+    expect(mixedArchBootOnly.warnings.join(" ")).not.toContain("BOOTCTRL_BACKEND=none");
 
     const flameParts = {
       boot_a: flame.partitionLimits.boot, boot_b: flame.partitionLimits.boot,
