@@ -46,7 +46,9 @@ import sys
 import tarfile
 import tempfile
 import urllib.error
+import urllib.parse
 import urllib.request
+import uuid
 from typing import Any
 
 _DAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
@@ -646,8 +648,19 @@ def verify_and_extract_inrelease(
         return rel_text
 
 
-def _http_get_bytes(url: str, *, max_bytes: int, timeout: float = 30.0) -> bytes:
-    req = urllib.request.Request(url, headers={"User-Agent": "headless-phone-apt-sync/1"})
+def _http_get_bytes(url: str, *, max_bytes: int, timeout: float = 30.0, cache_bust: str | None = None) -> bytes:
+    fetch_url = url
+    if cache_bust and url.startswith(("http://", "https://")):
+        sep = "&" if "?" in url else "?"
+        fetch_url = f"{url}{sep}cb={urllib.parse.quote(cache_bust, safe='')}"
+    req = urllib.request.Request(
+        fetch_url,
+        headers={
+            "User-Agent": "headless-phone-apt-sync/1",
+            "Cache-Control": "no-cache",
+            "Pragma": "no-cache",
+        },
+    )
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             status = getattr(resp, "status", 200)
@@ -692,9 +705,10 @@ def fetch_verified_live_repo(
     """
     base_url = repo_url.rstrip("/")
     expected_fpr, pub_bytes = validate_and_export_public_key(public_key)
+    cb = uuid.uuid4().hex
 
     inrel_url = f"{base_url}/dists/{suite}/InRelease"
-    inrel_bytes = _http_get_bytes(inrel_url, max_bytes=_MAX_INDEX_BLOB_BYTES, timeout=timeout)
+    inrel_bytes = _http_get_bytes(inrel_url, max_bytes=_MAX_INDEX_BLOB_BYTES, timeout=timeout, cache_bust=cb)
     rel_text = verify_and_extract_inrelease(
         inrel_bytes,
         pub_bytes,
@@ -725,7 +739,7 @@ def fetch_verified_live_repo(
         if want_sz256 != want_sz512:
             raise RuntimeError(f"inconsistent signed Release sizes for {rel_key}")
 
-        blob = _http_get_bytes(f"{base_url}/dists/{suite}/{rel_key}", max_bytes=_MAX_INDEX_BLOB_BYTES, timeout=timeout)
+        blob = _http_get_bytes(f"{base_url}/dists/{suite}/{rel_key}", max_bytes=_MAX_INDEX_BLOB_BYTES, timeout=timeout, cache_bust=cb)
         h = compute_hashes(blob)
         if len(blob) != want_sz256 or h["sha256"] != want_sha256 or h["sha512"] != want_sha512:
             raise RuntimeError(f"signed index checksum mismatch for {rel_key}")
@@ -745,7 +759,7 @@ def fetch_verified_live_repo(
         rel_fn = meta["filename"]
         want_sha256 = meta["sha256"]
         want_size = meta["size"]
-        deb_bytes = _http_get_bytes(f"{base_url}/{rel_fn}", max_bytes=_MAX_DEB_BYTES, timeout=timeout)
+        deb_bytes = _http_get_bytes(f"{base_url}/{rel_fn}", max_bytes=_MAX_DEB_BYTES, timeout=timeout, cache_bust=cb)
         got_sha256 = hashlib.sha256(deb_bytes).hexdigest()
         if got_sha256 != want_sha256:
             raise RuntimeError(
@@ -777,7 +791,15 @@ def fetch_verified_live_repo(
     max_fetch_gens = 1 + max(retain_by_hash_generations, 0)
     if max_fetch_gens > 1:
         hist_url = f"{base_url}/dists/{suite}/{bin_rel}/by-hash-generations.json"
-        req = urllib.request.Request(hist_url, headers={"User-Agent": "headless-phone-apt-sync/1"})
+        hist_fetch_url = f"{hist_url}?cb={urllib.parse.quote(cb, safe='')}" if hist_url.startswith(("http://", "https://")) else hist_url
+        req = urllib.request.Request(
+            hist_fetch_url,
+            headers={
+                "User-Agent": "headless-phone-apt-sync/1",
+                "Cache-Control": "no-cache",
+                "Pragma": "no-cache",
+            },
+        )
         hist_raw: bytes | None = None
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -820,6 +842,7 @@ def fetch_verified_live_repo(
                             f"{base_url}/dists/{suite}/{bin_rel}/by-hash/SHA256/{s256}",
                             max_bytes=_MAX_INDEX_BLOB_BYTES,
                             timeout=timeout,
+                            cache_bust=cb,
                         )
                         h = compute_hashes(blob)
                         if len(blob) != sz or h["sha256"] != s256 or h["sha512"] != s512:

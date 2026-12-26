@@ -181,22 +181,27 @@ class ArchWorkflowTests(unittest.TestCase):
         # Use the real overlay and a small unmounted ext4 fixture, without sudo.
         fixture = textwrap.dedent(r"""
             set -euo pipefail
+            umask 022
             repo="$PWD"
             tmp="$(mktemp -d)"
             trap 'rm -rf -- "$tmp"' EXIT
             cd "$tmp"
             export DEVICE=@DEVICE@ INSTALL_DOCKER=0 GITHUB_STEP_SUMMARY="$tmp/summary"
             out=out/@DEVICE@/rootfs-arch
-            mkdir -p "$out" root/{home/admin,etc/headless-phone,usr/bin,usr/local,var/lib/headless-phone}
+            mkdir -p "$out" root/{home/admin,etc/headless-phone,etc/pacman.d,usr/bin,usr/local,usr/share/pacman/keyrings,var/lib/headless-phone}
             cp -R "$repo/rootfs/overlay/usr/local/"{bin,sbin} root/usr/local/
+            cp "$repo/rootfs/arch/overlay/usr/local/sbin/pacman-repo-sync" root/usr/local/sbin/
             chmod 755 root/usr/local/{bin,sbin}/*
+            install -m644 /dev/null root/etc/pacman.d/headless-phone.conf
+            install -m644 /dev/null root/usr/share/pacman/keyrings/headless-phone.gpg
+            install -m644 /dev/null root/usr/share/pacman/keyrings/headless-phone-trusted
             ln -s /usr/local/sbin/cloud-init-lite root/usr/local/bin/cloud-init
             echo admin > root/etc/headless-phone/factory-user
             echo @DEVICE@ > root/etc/headless-phone/device
             echo arch > root/etc/headless-phone/distro
             echo '{}' > root/var/lib/headless-phone/installed-system-manifest.json
             mkdir -p root/etc/systemd/system/{multi-user,sysinit}.target.wants
-            for unit in NetworkManager sshd pacman-init mark-boot-ok mount-vendor firstboot-setup; do
+            for unit in NetworkManager sshd pacman-init pacman-repo-sync mark-boot-ok mount-vendor firstboot-setup; do
               target=multi-user
               case "$unit" in mount-vendor|firstboot-setup) target=sysinit ;; esac
               ln -s "../$unit.service" "root/etc/systemd/system/$target.target.wants/$unit.service"
@@ -205,7 +210,7 @@ class ArchWorkflowTests(unittest.TestCase):
             for unit in @UNITS@; do
               ln -s "/usr/lib/systemd/system/$unit" "root/etc/systemd/system/multi-user.target.wants/$unit"
             done
-            mkdir -p payload/usr/local/sbin
+            mkdir -p payload/usr/local/sbin payload/etc/systemd/system
             for file in @WORKERS@; do
               install -Dm755 /dev/null "root/usr/local/lib/$file"
               install -Dm755 /dev/null "payload/usr/local/lib/$file"
@@ -214,7 +219,7 @@ class ArchWorkflowTests(unittest.TestCase):
             img="$out/rootfs-@DEVICE@-arch.ext4"
             mkfs.ext4 -q -F -d root "$img" 16M
             for field in uid gid; do debugfs -w -R "sif /home/admin $field 1000" "$img"; done
-            touch SHA256SUMS.txt payload/usr/local/sbin/os-upgrade
+            touch SHA256SUMS.txt payload/usr/local/sbin/os-upgrade payload/usr/local/sbin/pacman-repo-sync payload/etc/systemd/system/pacman-repo-sync.service
             echo '@MANIFEST@' > system-manifest.json
             tar --zstd -cf "$out/headless-phone-system-@DEVICE@-arch.tar.zst" system-manifest.json SHA256SUMS.txt payload
             echo sparse > "$out/userdata-@DEVICE@-arch.simg"

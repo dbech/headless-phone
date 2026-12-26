@@ -2245,6 +2245,8 @@ jobs:
           grep -Fqx 'system-manifest.json' <<<"${SYS_LIST}"
           grep -Fqx 'SHA256SUMS.txt' <<<"${SYS_LIST}"
           grep -Fqx 'payload/usr/local/sbin/os-upgrade' <<<"${SYS_LIST}"
+          grep -Fqx 'payload/usr/local/sbin/pacman-repo-sync' <<<"${SYS_LIST}"
+          grep -Fqx 'payload/etc/systemd/system/pacman-repo-sync.service' <<<"${SYS_LIST}"
           if grep -Fq 'apt-repo-sync.service' <<<"${SYS_LIST}"; then
             echo "ERROR: Debian APT service in Arch bundle" >&2
             exit 1
@@ -2275,8 +2277,13 @@ jobs:
             check_file "/usr/local/bin/${tool}" 0755
           done
           for tool in mount-vendor firstboot-setup mark-boot-ok os-upgrade brownout-guard \
-              charge-limit power-metrics usb-role display-off cloud-init-lite sony-qmi-compat; do
+              charge-limit power-metrics usb-role display-off cloud-init-lite sony-qmi-compat \
+              pacman-repo-sync; do
             check_file "/usr/local/sbin/${tool}" 0755
+          done
+          for cfg in /etc/pacman.d/headless-phone.conf /usr/share/pacman/keyrings/headless-phone.gpg \
+              /usr/share/pacman/keyrings/headless-phone-trusted; do
+            check_file "${cfg}" 0644
           done
           image_stat /usr/local/bin/cloud-init | grep -Fq 'Fast link dest: "/usr/local/sbin/cloud-init-lite"'
           check_file /var/lib/headless-phone/installed-system-manifest.json 0644
@@ -2314,7 +2321,7 @@ jobs:
           esac
 
           # The two early-boot units declare WantedBy=sysinit.target.
-          for unit in NetworkManager.service sshd.service pacman-init.service mark-boot-ok.service "${DEVICE_UNITS[@]}"; do
+          for unit in NetworkManager.service sshd.service pacman-init.service pacman-repo-sync.service mark-boot-ok.service "${DEVICE_UNITS[@]}"; do
             image_stat "/etc/systemd/system/multi-user.target.wants/${unit}" | grep -Eq 'Type:[[:space:]]+symlink'
           done
           for unit in mount-vendor.service firstboot-setup.service; do
@@ -2408,7 +2415,7 @@ jobs:
 
           LIVE_DEB="${TMP_VER}/debs/btop_${BTOP_DEB_VERSION}_arm64.deb"
           if [[ ! -s "${LIVE_DEB}" ]]; then
-            echo "ERROR: live signed APT repo does not publish btop_${BTOP_DEB_VERSION}_arm64.deb; run/wait for 'APT Repository (arm64)' before releasing." >&2
+            echo "ERROR: live signed APT repo does not publish btop_${BTOP_DEB_VERSION}_arm64.deb; run/wait for 'Package Repositories (APT & Pacman arm64)' before releasing." >&2
             exit 1
           fi
           LIVE_SHA="$(sha256sum "${LIVE_DEB}" | awk '{print $1}')"
