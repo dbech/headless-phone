@@ -1,6 +1,6 @@
 import type { NoCloudSeedFiles } from "../config/seed";
 import type { SparseIngestStats } from "../storage/sparse-store";
-import type { DevicePartitionLimits } from "../types/devices";
+import type { DevicePartitionLimits, Distro } from "../types/devices";
 import type { RootfsCapabilities } from "../wasm/ext4-seed";
 
 export interface BootBundleResult {
@@ -56,6 +56,7 @@ export type WorkerRequest =
       maxLogicalBytes: number;
       maxDownloadSize: number;
       expectedDevice?: string;
+      expectedDistro: Distro;
       seedFiles?: NoCloudSeedFiles;
       seedAccountCheck?: { username: string; hasCredentials: boolean };
       requireFrigateCaps?: { internalCamera: boolean; pinnedRef?: string; deviceSoc?: string };

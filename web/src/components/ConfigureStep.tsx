@@ -1,6 +1,6 @@
 import type { ComponentProps, SetStateAction } from "react";
 import type { ConfigValidationResult, HeadlessConfig } from "../config/schema";
-import { DEVICE_CATALOG } from "../types/devices";
+import { DISTRO_LABELS } from "../types/devices";
 import { FirstBootSettings } from "./FirstBootSettings";
 import { ImageSource } from "./ImageSource";
 import { StepTitle } from "./ui";
@@ -33,7 +33,9 @@ export function ConfigureStep({
   return (
     <div className="space-y-8">
       <StepTitle title="Configure">
-        Install headless Debian {DEVICE_CATALOG.debianSuite} on your phone from this browser.
+        {imageProps.selection.bootOnly
+          ? "Update boot images and keep your existing operating system."
+          : `Install ${DISTRO_LABELS[imageProps.selection.selectedDistro]} from this browser.`}
       </StepTitle>
 
       <ImageSource {...imageProps} />
@@ -48,6 +50,7 @@ export function ConfigureStep({
       ) : (
         <FirstBootSettings
           device={imageProps.device}
+          distro={imageProps.selection.selectedDistro}
           config={config}
           onChange={onConfigChange}
           validation={validation}

@@ -1,5 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { handleArchiveSha256, handleReleaseAsset, handleReleasesIndex } from "../functions/api/releases/_handlers";
+import type { ReleasesResponse } from "../src/api/releases";
+import { buildDeviceProfile } from "../scripts/sync-devices.mjs";
+import { createInitialImageSelection, imageSelectionProblem } from "../src/types/image-selection";
 import { sha256Hex } from "../src/crypto/sha256";
 
 describe("Cloudflare Pages Functions: /api/releases & /api/releases/:tag/:asset", () => {
@@ -90,6 +93,36 @@ describe("Cloudflare Pages Functions: /api/releases & /api/releases/:tag/:asset"
     expect(body.releases[0]!.devices.pdx223!.rootfs.proxyUrl).toMatch(
       /^\/api\/releases\/v0\.1\.0\/userdata-pdx223\.simg\.zst\?v=105-\d+$/
     );
+  });
+
+  it("groups Arch and Debian images with the same boot bundle and license documents", async () => {
+    const names = [
+      "headless-phone-boot-flame.tar.zst", "userdata-flame-arch.simg.zst",
+      "userdata-flame.simg.zst", "SOURCES-AND-LICENSES-rootfs-flame-arch.txt",
+    ];
+    const assets = names.map((name, id) => ({
+      name, id, size: 512, updated_at: "2026-12-01T00:00:00Z", browser_download_url: "https://example.org/" + name,
+    }));
+    const response = await handleReleasesIndex(new Request("https://installer.example/api/releases"), {}, {
+      cache: null,
+      fetchImpl: async () => Response.json([{ tag_name: "v1.0.0", assets }]),
+    });
+    const { releases } = await response.json() as ReleasesResponse;
+    const devices = releases[0]!.devices;
+    expect(Object.keys(devices)).toEqual(["flame"]);
+    const bundle = devices.flame!;
+    expect(bundle.bootBundle?.name).toBe(names[0]);
+    expect(bundle.archRootfs?.name).toBe(names[1]);
+    expect(bundle.rootfs?.name).toBe(names[2]);
+    expect(bundle.licenseDocs.map((a) => a.name)).toEqual([names[3]]);
+    const device = buildDeviceProfile("flame", { SUPPORTED_DISTROS: "debian arch" });
+    const selection = createInitialImageSelection();
+    selection.selectedDistro = "arch";
+    expect(imageSelectionProblem(selection, device, releases, false)).toBeNull();
+    bundle.archRootfs = null;
+    expect(imageSelectionProblem(selection, device, releases, false)).toMatch(/Arch Linux ARM/);
+    selection.bootOnly = true;
+    expect(imageSelectionProblem(selection, device, releases, false)).toBeNull();
   });
 
   it("rejects non-allowlisted assets, invalid tags, path traversal, and non-GET/HEAD methods", async () => {

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { fetchReleaseSha256Map, formatBytes, type ReleaseSummary } from "../api/releases";
+import { fetchReleaseSha256Map, formatBytes, rootfsForDistro, type ReleaseSummary } from "../api/releases";
 import {
   DEFAULT_WIFI_AP_IP_CIDR,
   expectedFactoryUserForRelease,
@@ -25,6 +25,7 @@ import {
 } from "../fastboot/preflight";
 import { createEmptyDisabledVbmeta, patchVbmetaDisableVerityAndVerification } from "../fastboot/vbmeta";
 import {
+  DISTRO_LABELS,
   matchesDeviceProduct,
   supportsFrigateInternalCamera,
   supportsFrigatePreset,
@@ -181,6 +182,7 @@ export function InstallStep(props: Props) {
   const selectedRelease =
     imageSelection.mode === "release" ? findSelectedRelease(releases, device, imageSelection.selectedReleaseTag) : null;
 
+  const distro = imageSelection.selectedDistro;
   const plannedPartitions: string[] = [];
   if (imageSelection.vbmeta.mode !== "skip") plannedPartitions.push(`vbmeta_${targetSlot}`);
   for (const kind of getRequiredBootPartitions(device)) {
@@ -247,6 +249,7 @@ export function InstallStep(props: Props) {
     const log = (level: FastbootLogEntry["level"], msg: string) => onAppendLog(makeLog(level, msg));
 
     try {
+      if (!device.supportedDistros.includes(distro)) throw new Error("Unsupported OS for the selected device.");
       // 0. Fail closed before downloading or flashing if any planned partition size is missing on the device.
       assertLivePartitionsPresent(pf, targetSlot, plannedPartitions);
 
@@ -359,6 +362,7 @@ export function InstallStep(props: Props) {
               frigateSupported: deviceSupportsFrigate,
               frigateInternalCameraSupported: deviceSupportsInternalCameras,
               kismetSupported: device.supportsKismet,
+              distro,
               supportsChargeLimit: device.supportsChargeLimit,
               selectedReleaseTag: imageSelection.mode === "release" ? selectedRelease?.tag ?? null : null,
               maskSecrets: false,
@@ -382,30 +386,32 @@ export function InstallStep(props: Props) {
               }
             : undefined;
 
-        if (imageSelection.mode === "release" && devBundle?.rootfs) {
-          const expectedSha = releaseSums?.get(devBundle.rootfs.name);
-          if (!expectedSha) throw new Error(`SHA256SUMS.txt missing digest for ${devBundle.rootfs.name}`);
-          log("info", `Streaming ${devBundle.rootfs.name} (${formatBytes(devBundle.rootfs.size)}) into OPFS...`);
+        const rootfs = rootfsForDistro(devBundle, distro);
+        if (imageSelection.mode === "release" && rootfs) {
+          const expectedSha = releaseSums?.get(rootfs.name);
+          if (!expectedSha) throw new Error(`SHA256SUMS.txt missing digest for ${rootfs.name}`);
+          log("info", `Streaming ${rootfs.name} (${formatBytes(rootfs.size)}) into OPFS...`);
           report("rootfs:start", "Downloading rootfs…");
           userdataResult = await workerClient.prepareUserdata(
             {
               source: {
                 kind: "url",
-                url: devBundle.rootfs.proxyUrl,
+                url: rootfs.proxyUrl,
                 format: "simg.zst",
-                expectedSize: devBundle.rootfs.size,
+                expectedSize: rootfs.size,
                 expectedSha256: expectedSha,
               },
               maxLogicalBytes: maxLogical,
               maxDownloadSize: pf.maxDownloadSize,
               expectedDevice: device.codename,
+              expectedDistro: distro,
               seedFiles,
               seedAccountCheck,
               requireFrigateCaps,
             },
             onPipelineProgress("rootfs")
           );
-        } else if (imageSelection.local.userdataFile) {
+        } else if (imageSelection.mode === "local" && imageSelection.local.userdataFile) {
           const fmt = detectLocalUserdataFormat(imageSelection.local.userdataFile);
           if (!fmt) throw new Error("Unsupported local userdata image extension");
           log("info", `Staging local ${imageSelection.local.userdataFile.name} (${fmt}) into OPFS...`);
@@ -416,6 +422,7 @@ export function InstallStep(props: Props) {
               maxLogicalBytes: maxLogical,
               maxDownloadSize: pf.maxDownloadSize,
               expectedDevice: device.codename,
+              expectedDistro: distro,
               seedFiles,
               seedAccountCheck,
               requireFrigateCaps,
@@ -454,7 +461,7 @@ export function InstallStep(props: Props) {
 
       const userdataStep = userdataResult
         ? {
-            label: "userdata (Debian rootfs)",
+            label: `userdata (${DISTRO_LABELS[distro]} rootfs)`,
             logicalByteSize: userdataResult.stats.logicalByteSize,
             totalEncodedBytes: userdataResult.pieces.reduce((s, p) => s + p.encodedByteSize, 0),
             sparsePieces: userdataResult.pieces.map((meta) => ({
@@ -602,6 +609,8 @@ export function InstallStep(props: Props) {
           </dd>
           <dt>Image</dt>
           <dd className="font-mono">{releaseLabel}</dd>
+          <dt>Operating system</dt>
+          <dd>{imageSelection.bootOnly ? "Keep existing OS" : DISTRO_LABELS[distro]}</dd>
           <dt>Slot</dt>
           <dd className="font-mono">{targetSlot}</dd>
           <dt>Writes</dt>
@@ -625,7 +634,7 @@ export function InstallStep(props: Props) {
         </dl>
         <div className="mt-4">
           <Check checked={rebootAfter} disabled={running} onChange={setRebootAfter}>
-            Reboot into Debian when finished
+            Reboot into {imageSelection.bootOnly ? "the existing OS" : DISTRO_LABELS[distro]} when finished
           </Check>
         </div>
       </section>
@@ -791,6 +800,7 @@ function LogDisclosure({ logs }: { logs: FastbootLogEntry[] }) {
 
 function Completion({ device, releases, imageSelection, config, outcome, onReset }: Props & { outcome: FlashOutcomeSummary }) {
   const bootOnly = Boolean(outcome.bootOnly);
+  const os = bootOnly ? "the existing OS" : DISTRO_LABELS[imageSelection.selectedDistro];
   const seeded = !bootOnly && outcome.seedInjected;
   const selectedRelease =
     imageSelection.mode === "release" ? findSelectedRelease(releases, device, imageSelection.selectedReleaseTag) : null;
@@ -811,10 +821,10 @@ function Completion({ device, releases, imageSelection, config, outcome, onReset
     <div className="space-y-8">
       <StepTitle title="Installation complete">
         {outcome.rebooted
-          ? `Slot ${outcome.slot} is active and the phone is booting Debian. ${bootOnly ? "Boot images updated." : "First boot takes about a minute."}`
+          ? `Slot ${outcome.slot} is active and the phone is booting ${os}. ${bootOnly ? "Boot images updated." : "First boot takes about a minute."}`
           : device.usbVendorId === "0fce"
-            ? `Slot ${outcome.slot} is active. Reboot or power-cycle the phone to boot Debian.`
-            : `Slot ${outcome.slot} is active. Select Start on the bootloader screen to boot Debian.`}
+            ? `Slot ${outcome.slot} is active. Reboot or power-cycle the phone to boot ${os}.`
+            : `Slot ${outcome.slot} is active. Select Start on the bootloader screen to boot ${os}.`}
       </StepTitle>
 
       <section className="space-y-2">
@@ -873,12 +883,12 @@ function Completion({ device, releases, imageSelection, config, outcome, onReset
             port.
           </li>
           <li>{device.fastbootReturnHint}</li>
-          {config.customize && supportsFrigatePreset(device) && config.frigate.enabled && seeded && (
+          {config.customize && imageSelection.selectedDistro === "debian" && supportsFrigatePreset(device) && config.frigate.enabled && seeded && (
             <li>
               Frigate installs in the background after SSH is up: <code>tail -f /var/log/frigate-bootstrap.log</code>
             </li>
           )}
-          {config.customize && config.kismet.enabled && seeded && (
+          {config.customize && imageSelection.selectedDistro === "debian" && config.kismet.enabled && seeded && (
             <li>
               Kismet installs in the background after SSH is up: <code>tail -f /var/log/kismet-bootstrap.log</code>.{" "}
               {config.kismet.webAccess === "lan" ? (

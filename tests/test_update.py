@@ -4587,6 +4587,51 @@ class TestHeadlessUpdateBootAndPolicies(unittest.TestCase):
 
 
 class TestHeadlessUpdateSystemOverlay(unittest.TestCase):
+    def test_arch_connections_and_service_protection(self) -> None:
+        for path in (
+            "/etc/NetworkManager/system-connections/wlan0.nmconnection",
+            "/etc/headless-phone/distro",
+        ):
+            allowed, reason = hupd.validate_managed_path(path)
+            self.assertFalse(allowed)
+            self.assertIn("denylist", reason)
+        for unit in ("NetworkManager.service", "sshd.service"):
+            self.assertIn(unit, hupd.NEVER_RESTART_SERVICES)
+
+    def test_arch_release_discovery_status_and_cross_distro_refusal(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            h = FakeDeviceHarness(base / "node")
+            marker = h.root / "etc/headless-phone/distro"
+            names = ["headless-phone-system-raven.tar.zst", "headless-phone-system-raven-arch.tar.zst"]
+            release = {"tag_name": "v2", "assets": [{"name": n} for n in names]}
+            for distro, name in zip(("debian", "arch"), names):
+                if distro == "arch":
+                    marker.write_text("arch\n")
+                self.assertEqual(hupd.collect_status(h.ctx)["distro"], distro)
+                with mock.patch.object(hupd, "fetch_github_release", return_value=release), \
+                        contextlib.redirect_stdout(io.StringIO()) as output:
+                    self.assertEqual(hupd.main(["check", "--json"], ctx=h.ctx), 0)
+                self.assertEqual(json.loads(output.getvalue())["assets"]["system_bundle"], name)
+
+            make_system_bundle_tar(base, files={"/usr/local/bin/probe": (b"ok", "0755")})
+            tree = base / "sys-stage-v0.2.0"
+            # Legacy schema-1 bundles without a distro marker are Debian.
+            with self.assertRaisesRegex(hupd.UpdateError, "distro mismatch"):
+                hupd.validate_system_bundle_dir(tree, installed_device="raven", ctx=h.ctx)
+            manifest = tree / "system-manifest.json"
+            doc = json.loads(manifest.read_text())
+            doc["distro"] = "arch"
+            manifest.write_text(json.dumps(doc))
+            bundle = hupd.validate_system_bundle_dir(tree, installed_device="raven", ctx=h.ctx)
+            self.assertEqual(bundle["distro"], "arch")
+            marker.write_text("debian\n")
+            with self.assertRaisesRegex(hupd.UpdateError, "distro mismatch"):
+                hupd.validate_system_bundle_dir(tree, installed_device="raven", ctx=h.ctx)
+            marker.write_text("unknown\n")
+            with self.assertRaisesRegex(hupd.UpdateError, "unsupported distro"):
+                hupd.read_distro(h.ctx)
+
     def test_allowlist_denylist_path_traversal_and_symlink_escape_rejection(self) -> None:
         denied_paths = [
             "/home/pixel/.bashrc",
@@ -4771,6 +4816,37 @@ class TestHeadlessUpdateSystemOverlay(unittest.TestCase):
             self.assertEqual(rc_ov, 0)
             self.assertEqual(sysctl_p.read_bytes(), b"net.ipv4.ping_group_range = 0 999999\n")
             self.assertFalse(any(cmd[:2] == ["systemctl", "restart"] for cmd in h.commands))
+
+    def test_extract_reads_the_archive_to_its_end(self) -> None:
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w") as tf:
+            ti = tarfile.TarInfo(name="file")
+            ti.size = 4
+            tf.addfile(ti, io.BytesIO(b"data"))
+        # More padding than a pipe holds, so zstd is still writing when tarfile is done.
+        raw = buf.getvalue() + bytes(1 << 20)
+        ctx = mock.Mock(zstd_cmd=_test_zstd_cmd())
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            archive = base / "padded.tar.zst"
+            if HAS_REAL_ZSTD:
+                subprocess.run(["zstd", "-q", "--check", "-o", str(archive)], input=raw, check=True)
+            else:
+                archive.write_bytes(zlib.compress(raw))
+            self.assertEqual(hupd.extract_tar_zst(archive, base / "ok", ctx), ["file"])
+            self.assertEqual((base / "ok" / "file").read_bytes(), b"data")
+
+            with self.assertRaisesRegex(hupd.UpdateError, "exceeded extraction size limit"):
+                hupd.extract_tar_zst(archive, base / "limit", ctx, max_total_bytes=64 * 1024)
+
+            # The checksum is the last thing in the file.
+            damaged = bytearray(archive.read_bytes())
+            damaged[-1] ^= 0xFF
+            archive.write_bytes(damaged)
+            # The zlib fallback checks the entire input before emitting any tar data.
+            expected = r"zstd decompression failed .*rc=1" if HAS_REAL_ZSTD else r"failed to unpack padded\.tar\.zst:"
+            with self.assertRaisesRegex(hupd.UpdateError, expected):
+                hupd.extract_tar_zst(archive, base / "damaged", ctx)
 
     def test_bundle_dir_checksums_dry_run_oversize_and_tar_traversal(self) -> None:
         with tempfile.TemporaryDirectory() as td:

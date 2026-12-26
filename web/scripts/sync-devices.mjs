@@ -69,6 +69,8 @@ const LITERAL_FLAG_KEYS = new Set([
   "IS_AB_DEVICE",
   "BOOTCTRL_ALLOW_SLOT_SWITCH",
   "DEVICE_VERIFICATION_STATUS",
+  "SUPPORTED_DISTROS",
+  "ARCH_VERIFICATION_STATUS",
   "FASTBOOT_PRODUCTS",
   "REQUIRED_DTB_SYMBOLS",
 ]);
@@ -312,12 +314,7 @@ function expectedKernelCommit(kernelBackend, parsed) {
   return (parsed.DEVICE_KERNEL_COMMIT || parsed.MAINLINE_KERNEL_COMMIT || "").trim();
 }
 
-/**
- * Enforce the real-hardware verification gate before allowing `verificationStatus === "verified"`.
- * Mirrors `tools/verify_device_profiles.py` and additionally requires A/B (`isAb === true`) for
- * website promotion since `web/src/fastboot/preflight.ts` requires `slot-count === 2`.
- */
-export function validateHardwareVerificationRecord(
+function validateHardwareBindings(
   record,
   {
     codename,
@@ -333,22 +330,10 @@ export function validateHardwareVerificationRecord(
     bootctrlBackend,
     bootctrlAllowSlotSwitch,
     allowedBootloaders,
-    allowedAblSha256 = [],
-    allowedXblSha256 = [],
     isAb,
   }
 ) {
   const errors = [];
-  if (!record || typeof record !== "object" || Array.isArray(record)) {
-    return [`${codename}: hardware-verification.json must be a JSON object`];
-  }
-
-  if (typeof record.schema_version !== "number" || !Number.isInteger(record.schema_version) || record.schema_version !== 1) {
-    errors.push(`${codename}: hardware-verification.json schema_version must be integer 1`);
-  }
-  if (typeof record.device !== "string" || record.device.trim() !== codename) {
-    errors.push(`${codename}: hardware-verification.json device must be a string matching '${codename}'`);
-  }
   if (record.verified_on_real_hardware !== true) {
     errors.push(`${codename}: hardware-verification.json verified_on_real_hardware must be true`);
   }
@@ -450,6 +435,48 @@ export function validateHardwareVerificationRecord(
       }
     });
   }
+
+  if (isAb && bootctrlBackend !== "none") {
+    if (!allowedBootloaders.length) {
+      errors.push(`${codename}: verified device with BOOTCTRL_BACKEND="${bootctrlBackend}" must pin at least one bootloader in BOOTCTRL_ALLOW_BOOTLOADERS`);
+    }
+    if (allowedBootloaders.length && testedBootloaders.length) {
+      const allowedSet = new Set(allowedBootloaders);
+      const testedSet = new Set(testedBootloaders);
+      const untested = [...allowedSet].filter((b) => !testedSet.has(b));
+      const missingInEnv = [...testedSet].filter((b) => !allowedSet.has(b));
+      if (untested.length || missingInEnv.length) {
+        errors.push(
+          `${codename}: BOOTCTRL_ALLOW_BOOTLOADERS must exactly match hardware-tested bootloader_versions`
+        );
+      }
+    }
+  } else if (bootctrlBackend === "none" && allowedBootloaders.length > 0) {
+    errors.push(`${codename}: device with BOOTCTRL_BACKEND="none" must keep BOOTCTRL_ALLOW_BOOTLOADERS empty`);
+  }
+
+  return errors;
+}
+
+/**
+ * Enforce the real-hardware verification gate before allowing `verificationStatus === "verified"`.
+ * Mirrors `tools/verify_device_profiles.py` and additionally requires A/B (`isAb === true`) for
+ * website promotion since `web/src/fastboot/preflight.ts` requires `slot-count === 2`.
+ */
+export function validateHardwareVerificationRecord(record, profile) {
+  const { codename, isAb, bootctrlBackend, bootctrlAllowSlotSwitch, allowedAblSha256, allowedXblSha256 } = profile;
+  const errors = [];
+  if (!record || typeof record !== "object" || Array.isArray(record)) {
+    return [`${codename}: hardware-verification.json must be a JSON object`];
+  }
+
+  if (typeof record.schema_version !== "number" || !Number.isInteger(record.schema_version) || record.schema_version !== 1) {
+    errors.push(`${codename}: hardware-verification.json schema_version must be integer 1`);
+  }
+  if (typeof record.device !== "string" || record.device.trim() !== codename) {
+    errors.push(`${codename}: hardware-verification.json device must be a string matching '${codename}'`);
+  }
+  errors.push(...validateHardwareBindings(record, profile));
 
   const checks = record.required_checks;
   if (!checks || typeof checks !== "object" || Array.isArray(checks)) {
@@ -561,20 +588,6 @@ export function validateHardwareVerificationRecord(
       errors.push(`${codename}: non-A/B device must keep BOOTCTRL_ALLOW_ABL_SHA256, BOOTCTRL_ALLOW_XBL_SHA256, abl_sha256, and xbl_sha256 empty`);
     }
   } else if (bootctrlBackend !== "none") {
-    if (!allowedBootloaders.length) {
-      errors.push(`${codename}: verified device with BOOTCTRL_BACKEND="${bootctrlBackend}" must pin at least one bootloader in BOOTCTRL_ALLOW_BOOTLOADERS`);
-    }
-    if (allowedBootloaders.length && testedBootloaders.length) {
-      const allowedSet = new Set(allowedBootloaders);
-      const testedSet = new Set(testedBootloaders);
-      const untested = [...allowedSet].filter((b) => !testedSet.has(b));
-      const missingInEnv = [...testedSet].filter((b) => !allowedSet.has(b));
-      if (untested.length || missingInEnv.length) {
-        errors.push(
-          `${codename}: BOOTCTRL_ALLOW_BOOTLOADERS must exactly match hardware-tested bootloader_versions`
-        );
-      }
-    }
     if (ablHashesEnv.length || testedAblHashes.length || xblHashesEnv.length || testedXblHashes.length) {
       if (!arraysEqual(ablHashesEnv, testedAblHashes)) {
         errors.push(
@@ -598,9 +611,6 @@ export function validateHardwareVerificationRecord(
       }
     }
   } else {
-    if (allowedBootloaders.length > 0) {
-      errors.push(`${codename}: device with BOOTCTRL_BACKEND="none" must keep BOOTCTRL_ALLOW_BOOTLOADERS empty`);
-    }
     if (ablHashesEnv.length > 0 || testedAblHashes.length > 0 || xblHashesEnv.length > 0 || testedXblHashes.length > 0) {
       errors.push(`${codename}: device with BOOTCTRL_BACKEND="none" must keep BOOTCTRL_ALLOW_ABL_SHA256, BOOTCTRL_ALLOW_XBL_SHA256, abl_sha256, and xbl_sha256 empty`);
     }
@@ -631,7 +641,7 @@ export const DEVICE_METADATA = {
   raven: {
     statusLabel: "Verified live",
     statusSummary:
-      "Hardware-verified: wired GigE, Wi-Fi 6, Docker CE, OLED KMS off (0.22 W idle), devinfo A/B slot-success, Tensor Edge TPU, MFC 4K encode, and 4-lens ISP.",
+      "Hardware-verified (Debian 13 & Arch Linux ARM): wired GigE, Wi-Fi 6, Docker, OLED KMS off (0.22 W idle), devinfo A/B slot-success + cross-slot OTA, Tensor Edge TPU, MFC 4K encode, and 4-lens ISP.",
     defaultSlot: "b",
     preferDefaultSlot: false,
     supportsFrigate: true,
@@ -670,7 +680,7 @@ export const DEVICE_METADATA = {
   flame: {
     statusLabel: "Verified live",
     statusSummary:
-      "Hardware-verified on mainline Linux v7.3.8 (Snapdragon 855 / sm8150, Header v2 boot + dtbo with AVB footers): UFS 2.1, early OLED shutoff, gpt-ab active-slot mark-boot-ok (same-slot OTA), Wi-Fi 5 (ath10k_snoc), Bluetooth 5.0/BLE, Adreno 640 headless DRM GPU, Qualcomm Venus 5.4 VPU (H.264/HEVC/VP8/VP9 decode, VP8 encode, Frigate h264_v4l2m2m), dual CS35L36 stereo speakers, QMI LOC GNSS, ST54J NFC, rear dual flash/torch, max1720x fuel gauge, Docker CE, and Kismet.",
+      "Hardware-verified on mainline Linux v7.3.8 (Snapdragon 855 / sm8150, Header v2 boot + dtbo with AVB footers): Debian 13 & Arch Linux ARM, UFS 2.1, early OLED shutoff, gpt-ab active-slot mark-boot-ok (same-slot OTA), Wi-Fi 5 (ath10k_snoc), Bluetooth 5.0/BLE, Adreno 640 headless DRM GPU, Qualcomm Venus 5.4 VPU (H.264/HEVC/VP8/VP9 decode, VP8 encode, Frigate h264_v4l2m2m), dual CS35L36 stereo speakers, QMI LOC GNSS, ST54J NFC, rear dual flash/torch, max1720x fuel gauge, Docker, and Kismet.",
     defaultSlot: "b",
     preferDefaultSlot: false,
     supportsFrigate: true,
@@ -719,9 +729,43 @@ export const DEVICE_METADATA = {
   },
 };
 
+export function validateArchVerificationRecord(record, profile) {
+  const { codename, isAb, bootctrlBackend, bootctrlAllowSlotSwitch } = profile;
+  const arch = record?.distros?.arch;
+  if (isAb !== true) throw new Error("Arch WebUSB verification requires an A/B device");
+  if (record?.schema_version !== 1 || record.device !== codename) {
+    throw new Error("Arch hardware-verification.json must have schema_version 1 and match device " + codename);
+  }
+  if (!arch || typeof arch !== "object" || Array.isArray(arch)) {
+    throw new Error("hardware-verification.json requires a distros.arch object");
+  }
+  const errors = validateHardwareBindings(arch, profile);
+  if (errors.length) throw new Error("distros.arch: " + errors.join("\n"));
+  const checks = {
+    bootloader_unlocked: true,
+    stage1_initramfs_boot: true,
+    os_cold_boot_ssh: true,
+    networking_verified: true,
+    usb_recovery_console: true,
+    docker_verified: true,
+    same_slot_ota_verified: true,
+    webusb_install_verified: true,
+    ab_bootctrl_verified: bootctrlBackend !== "none",
+    cross_slot_ota_verified: bootctrlAllowSlotSwitch,
+  };
+  for (const [key, expected] of Object.entries(checks)) {
+    if (arch.required_checks?.[key] !== expected) {
+      throw new Error("distros.arch.required_checks." + key + " must be " + expected);
+    }
+  }
+}
+
 export function buildDeviceProfile(dirName, parsed, options = {}) {
   const { devDir = null, enforceGate = false, repoRoot = REPO_ROOT } = options || {};
   const codename = parsed.DEVICE_CODENAME || dirName;
+  if (codename.endsWith("-arch")) {
+    throw new Error(`DEVICE_CODENAME '${codename}' ends in -arch, reserved for Arch rootfs images`);
+  }
   if (enforceGate && codename !== dirName) {
     throw new Error(`Device codename mismatch in devices/${dirName}/device.env: '${codename}' !== '${dirName}'`);
   }
@@ -807,43 +851,68 @@ export function buildDeviceProfile(dirName, parsed, options = {}) {
     );
   }
 
+  const supportedDistros = (parsed.SUPPORTED_DISTROS ?? "debian").split(/[ \t\n]+/).filter(Boolean);
+  if (!supportedDistros.length || supportedDistros.some((d) => d !== "debian" && d !== "arch") ||
+      new Set(supportedDistros).size !== supportedDistros.length) {
+    throw new Error("Invalid SUPPORTED_DISTROS for " + codename);
+  }
+  const archStatus = parsed.ARCH_VERIFICATION_STATUS ?? "experimental";
+  if (!SUPPORTED_VERIFICATION_STATUSES.has(archStatus) ||
+      (parsed.ARCH_VERIFICATION_STATUS !== undefined && !supportedDistros.includes("arch"))) {
+    throw new Error("Invalid ARCH_VERIFICATION_STATUS for " + codename + " (requires arch in SUPPORTED_DISTROS)");
+  }
+
   if (enforceGate) {
+    let record;
     const hwVerPath = devDir ? path.join(devDir, "hardware-verification.json") : null;
-    if (rawVerStatus === "verified") {
-      if (!hwVerPath || !fs.existsSync(hwVerPath)) {
-        const relPath = hwVerPath ? path.relative(repoRoot, hwVerPath) : `devices/${codename}/hardware-verification.json`;
-        throw new Error(
-          `Hardware-verification gate blocked '${codename}': DEVICE_VERIFICATION_STATUS="verified" requires ${relPath}. Devices cannot leave experimental on the website until tested on real hardware.`
-        );
-      }
+    if (hwVerPath && fs.existsSync(hwVerPath)) {
       const rawJsonText = fs.readFileSync(hwVerPath, "utf8");
       if (/"schema_version"\s*:\s*1\./.test(rawJsonText)) {
         throw new Error(`${hwVerPath}: schema_version must be integer 1 (not a float)`);
       }
-      let record;
       try {
         record = JSON.parse(rawJsonText);
       } catch (err) {
         throw new Error(`Invalid JSON in ${hwVerPath}: ${err instanceof Error ? err.message : String(err)}`);
       }
-      const gateErrors = validateHardwareVerificationRecord(record, {
-        codename,
-        fastbootProducts,
-        kernelBackend,
-        expectedKernelCommit: expectedKernelCommit(kernelBackend, parsed),
-        bootHeaderVersion,
-        hasInitBoot,
-        hasVendorBoot,
-        hasVendorKernelBoot,
-        hasDtbo,
-        avbHashFooter,
-        bootctrlBackend,
-        bootctrlAllowSlotSwitch,
-        allowedBootloaders,
-        allowedAblSha256,
-        allowedXblSha256,
-        isAb,
-      });
+    } else if (rawVerStatus === "verified" || archStatus === "verified") {
+      const relPath = hwVerPath ? path.relative(repoRoot, hwVerPath) : `devices/${codename}/hardware-verification.json`;
+      const flag = rawVerStatus === "verified" ? "DEVICE_VERIFICATION_STATUS" : "ARCH_VERIFICATION_STATUS";
+      throw new Error(`Hardware-verification gate blocked '${codename}': ${flag}="verified" requires ${relPath}`);
+    }
+    if (record?.distros !== undefined) {
+      const { distros } = record;
+      if (!distros || typeof distros !== "object" || Array.isArray(distros) ||
+          Object.keys(distros).some((name) => name !== "arch") ||
+          ("arch" in distros && (!distros.arch || typeof distros.arch !== "object" || Array.isArray(distros.arch)))) {
+        throw new Error("hardware-verification.json distros may only contain a distros.arch object");
+      }
+    }
+    const profile = {
+      codename,
+      fastbootProducts,
+      kernelBackend,
+      expectedKernelCommit: expectedKernelCommit(kernelBackend, parsed),
+      bootHeaderVersion,
+      hasInitBoot,
+      hasVendorBoot,
+      hasVendorKernelBoot,
+      hasDtbo,
+      avbHashFooter,
+      bootctrlBackend,
+      bootctrlAllowSlotSwitch,
+      allowedBootloaders,
+      allowedAblSha256,
+      allowedXblSha256,
+      isAb,
+    };
+    if (archStatus === "verified") {
+      validateArchVerificationRecord(record, profile);
+    } else if (record?.distros?.arch?.verified_on_real_hardware === true) {
+      throw new Error("distros.arch.verified_on_real_hardware conflicts with experimental ARCH_VERIFICATION_STATUS");
+    }
+    if (rawVerStatus === "verified") {
+      const gateErrors = validateHardwareVerificationRecord(record, profile);
       if (gateErrors.length > 0) {
         throw new Error(`Hardware-verification gate failed for '${codename}':\n  - ${gateErrors.join("\n  - ")}`);
       }
@@ -868,18 +937,8 @@ export function buildDeviceProfile(dirName, parsed, options = {}) {
           `Experimental device '${codename}' must keep BOOTCTRL_ALLOW_XBL_SHA256 empty until verified on real hardware`
         );
       }
-      if (hwVerPath && fs.existsSync(hwVerPath)) {
-        let record;
-        try {
-          record = JSON.parse(fs.readFileSync(hwVerPath, "utf8"));
-        } catch (err) {
-          throw new Error(`Invalid JSON in ${hwVerPath}: ${err instanceof Error ? err.message : String(err)}`);
-        }
-        if (record && typeof record === "object" && record.verified_on_real_hardware === true) {
-          throw new Error(
-            `${hwVerPath} declares verified_on_real_hardware=true while devices/${codename}/device.env still sets DEVICE_VERIFICATION_STATUS=${JSON.stringify(rawVerStatus)}`
-          );
-        }
+      if (record?.verified_on_real_hardware === true) {
+        throw new Error(`${hwVerPath} declares verified_on_real_hardware=true while DEVICE_VERIFICATION_STATUS="experimental"`);
       }
     }
   }
@@ -889,6 +948,10 @@ export function buildDeviceProfile(dirName, parsed, options = {}) {
     throw new Error(
       `DEVICE_METADATA.${codename} must not hardcode verificationStatus; use device.env (DEVICE_VERIFICATION_STATUS) + hardware-verification.json`
     );
+  }
+
+  if (extraMeta && "distroVerificationStatus" in extraMeta) {
+    throw new Error(`DEVICE_METADATA.${codename} must not hardcode distroVerificationStatus`);
   }
 
   const extra = extraMeta ?? {
@@ -947,6 +1010,8 @@ export function buildDeviceProfile(dirName, parsed, options = {}) {
     bootctrlBackend,
     allowedBootloaders,
     verificationStatus: rawVerStatus,
+    supportedDistros,
+    distroVerificationStatus: { debian: rawVerStatus, arch: archStatus },
     statusLabel: extra.statusLabel,
     statusSummary: extra.statusSummary,
     defaultSlot: extra.defaultSlot,

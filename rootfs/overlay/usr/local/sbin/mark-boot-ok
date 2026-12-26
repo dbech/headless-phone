@@ -275,10 +275,12 @@ def _extract_ready_interfaces(
 
 
 def check_network_and_ssh_ready() -> tuple[bool, str]:
-    """Require ssh.service active AND a usable global IP on a carrier-up uplink."""
-    ssh = subprocess.run(["systemctl", "is-active", "--quiet", "ssh.service"], check=False)
-    if ssh.returncode != 0:
-        return False, "ssh.service is not active"
+    """Require an active SSH server and a usable global IP on a carrier-up uplink."""
+    if not any(
+        subprocess.run(["systemctl", "is-active", "--quiet", unit], check=False).returncode == 0
+        for unit in ("ssh.service", "sshd.service")
+    ):
+        return False, "neither ssh.service nor sshd.service is active"
 
     default_devs: set[str] = set()
     for family_flag in ("-4", "-6"):
@@ -319,7 +321,7 @@ def check_network_and_ssh_ready() -> tuple[bool, str]:
 
 
 def wait_for_network_and_ssh_ready(wait_seconds: int) -> tuple[bool, str]:
-    """Poll ssh.service + uplink IP up to `wait_seconds` (handles optional Wi-Fi/DHCP settle)."""
+    """Poll SSH + uplink IP up to `wait_seconds` (handles optional Wi-Fi/DHCP settle)."""
     deadline = time.monotonic() + max(0, wait_seconds)
     while True:
         ready, reason = check_network_and_ssh_ready()
@@ -358,7 +360,7 @@ def main(argv: list[str] | None = None) -> int:
         "--wait-seconds",
         type=int,
         default=30,
-        help="Bounded wait for ssh.service + uplink IP readiness before deferring with exit 75 (default: 30)",
+        help="Bounded wait for SSH + uplink IP readiness before deferring with exit 75 (default: 30)",
     )
     args = parser.parse_args(argv)
 

@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# Debian arm64 rootfs builder for headless-phone.
+# Debian and Arch arm64 rootfs builder for headless-phone.
 #
 # Uses mmdebstrap in a real chroot mode (`--mode=unshare` when user namespaces are
 # available, or `--mode=root` when run as root / native arm64 builder), rather than
 # fragile fakechroot/LD_PRELOAD cross-arch emulation.
 #
 # Usage:
-#   rootfs/build.sh <device>
+#   rootfs/build.sh [--distro debian|arch] <device>
 #
 # Environment variables:
 #   OUT_DIR        Directory containing boot/modules-*.tar.zst (default: <repo>/out/<device>)
@@ -17,26 +17,143 @@
 
 set -euo pipefail
 
+# Shared with rootfs/arch/build.sh. Keep boot layout and firmware policy identical.
+stage_device_config() {
+  # Stage device metadata and modprobe files directly on the host so arbitrary characters
+  # (e.g. apostrophes in DEVICE_NAME) are never interpolated into mmdebstrap hook shell strings.
+  printf '%s\n' "${DISTRO}" > "${CONF_STAGE}/distro"
+  printf '%s\n' "${DEVICE}" > "${CONF_STAGE}/device"
+  printf '%s\n' "${DEFAULT_USER}" > "${CONF_STAGE}/factory-user"
+  local DEFAULT_HAS_VENDOR_BOOT="0" mod
+  local bootctrl_backend="${BOOTCTRL_BACKEND:-none}"
+  local bootctrl_bootloaders="${BOOTCTRL_ALLOW_BOOTLOADERS:-}"
+  local bootctrl_abl="${BOOTCTRL_ALLOW_ABL_SHA256:-}" bootctrl_xbl="${BOOTCTRL_ALLOW_XBL_SHA256:-}"
+  local bootctrl_slot_switch="${BOOTCTRL_ALLOW_SLOT_SWITCH:-1}"
+  # BOOTCTRL_* in device.env is qualified on Debian. Arch gets no bootloader
+  # writes until it has passed its own hardware tests.
+  if [[ "${DISTRO}" == arch && "${ARCH_VERIFICATION_STATUS:-experimental}" != verified ]]; then
+    bootctrl_backend="none"
+    bootctrl_bootloaders="" bootctrl_abl="" bootctrl_xbl=""
+    bootctrl_slot_switch="0"
+  fi
+  if (( ${BOOT_HEADER_VERSION:-4} >= 3 )); then
+    DEFAULT_HAS_VENDOR_BOOT="1"
+  fi
+  {
+    printf 'OS_DISTRO=%s\n' "${DISTRO}"
+    printf 'DEVICE_CODENAME=%s\n' "${DEVICE}"
+    printf 'DEVICE_NAME=%s\n' "${DEVICE_NAME:-${DEVICE}}"
+    printf 'DEVICE_SOC=%s\n' "${DEVICE_SOC:-unknown}"
+    printf 'KERNEL_BACKEND=%s\n' "${KERNEL_BACKEND:-unknown}"
+    printf 'IS_AB_DEVICE=%s\n' "${IS_AB_DEVICE:-1}"
+    printf 'AVB_HASH_FOOTER=%s\n' "${AVB_HASH_FOOTER:-0}"
+    printf 'BOOT_HEADER_VERSION=%s\n' "${BOOT_HEADER_VERSION:-4}"
+    printf 'HAS_INIT_BOOT=%s\n' "${HAS_INIT_BOOT:-0}"
+    printf 'HAS_VENDOR_BOOT=%s\n' "${HAS_VENDOR_BOOT:-${DEFAULT_HAS_VENDOR_BOOT}}"
+    printf 'HAS_VENDOR_KERNEL_BOOT=%s\n' "${HAS_VENDOR_KERNEL_BOOT:-0}"
+    printf 'HAS_DTBO=%s\n' "${HAS_DTBO:-1}"
+    printf 'REQUIRED_DTB_SYMBOLS=%s\n' "${REQUIRED_DTB_SYMBOLS:-}"
+    printf 'CHARGE_LIMIT_ENABLED=%s\n' "${CHARGE_LIMIT_ENABLED:-1}"
+  } > "${CONF_STAGE}/device.conf"
+  {
+    printf 'BOOTCTRL_BACKEND=%s\n' "${bootctrl_backend}"
+    printf 'BOOT_DEVICE=%s\n' "${BOOT_DEVICE:-}"
+    printf 'BOOTCTRL_ALLOW_BOOTLOADERS=%s\n' "${bootctrl_bootloaders}"
+    printf 'BOOTCTRL_ALLOW_ABL_SHA256=%s\n' "${bootctrl_abl}"
+    printf 'BOOTCTRL_ALLOW_XBL_SHA256=%s\n' "${bootctrl_xbl}"
+    printf 'BOOTCTRL_ALLOW_SLOT_SWITCH=%s\n' "${bootctrl_slot_switch}"
+  } > "${CONF_STAGE}/bootctrl.conf"
+  {
+    printf 'WIFI_MODULE=%s\n' "${WIFI_MODULE:-}"
+    printf 'VENDOR_MODULES=%s\n' "${VENDOR_MODULES:-}"
+    printf 'QCOM_FIRMWARE_SUBDIR=%s\n' "${QCOM_FIRMWARE_SUBDIR:-}"
+    printf 'QCOM_AUDIOREACH_TPLG=%s\n' "${QCOM_AUDIOREACH_TPLG:-}"
+    printf 'VENDOR_ALLOW_SLOT_FALLBACK=%s\n' "${VENDOR_ALLOW_SLOT_FALLBACK:-}"
+  } > "${CONF_STAGE}/vendor.conf"
+  chmod 0644 "${CONF_STAGE}/distro" "${CONF_STAGE}/device" "${CONF_STAGE}/factory-user" "${CONF_STAGE}/device.conf" "${CONF_STAGE}/bootctrl.conf" "${CONF_STAGE}/vendor.conf"
+
+  if [[ -n "${VENDOR_BLACKLIST_MODULES:-}" || -n "${VENDOR_MODPROBE_OPTIONS:-}" ]]; then
+    {
+      printf '# Generated from devices/%s/device.env: defer /vendor firmware modules until mount-vendor.service.\n' "${DEVICE}"
+      for mod in ${VENDOR_BLACKLIST_MODULES:-}; do
+        printf 'blacklist %s\n' "${mod}"
+      done
+      if [[ -n "${VENDOR_MODPROBE_OPTIONS:-}" ]]; then
+        printf '%s\n' "${VENDOR_MODPROBE_OPTIONS}"
+      fi
+    } > "${CONF_STAGE}/90-headless-vendor-fw.conf"
+    chmod 0644 "${CONF_STAGE}/90-headless-vendor-fw.conf"
+  fi
+}
+
+# Print the services of an overlay that can be enabled: they have [Install] and are no templates.
+overlay_services() {
+  local units="$1/etc/systemd/system" unit
+  [[ -d "${units}" ]] || return 0
+  while IFS= read -r unit; do
+    if [[ "${unit}" != *@.service ]] && grep -q '^\[Install\]' "${unit}"; then
+      printf '%s\n' "${unit##*/}"
+    fi
+  done < <(find "${units}" -maxdepth 1 -type f -name '*.service' | LC_ALL=C sort)
+}
+
+load_device_profile() {
+  if ! [[ "${DEVICE}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+    echo "ERROR: invalid device name '${DEVICE}'" >&2
+    exit 1
+  fi
+  DEVICE_ENV="${REPO_ROOT}/devices/${DEVICE}/device.env"
+  if [[ ! -f "${DEVICE_ENV}" ]]; then
+    echo "ERROR: unknown device '${DEVICE}' (missing ${DEVICE_ENV})" >&2
+    exit 1
+  fi
+  unset SUPPORTED_DISTROS ARCH_VERIFICATION_STATUS
+  # shellcheck source=/dev/null
+  source "${REPO_ROOT}/kernel/VERSIONS.env"
+  if [[ "${DISTRO}" == debian ]]; then
+    # shellcheck source=/dev/null
+    source "${REPO_ROOT}/packages/btop/VERSIONS.env"
+  fi
+  # shellcheck source=/dev/null
+  source "${DEVICE_ENV}"
+  if [[ " ${SUPPORTED_DISTROS:-debian} " != *" ${DISTRO} "* && "${ALLOW_UNSUPPORTED_DISTRO:-0}" != 1 ]]; then
+    echo "ERROR: ${DEVICE} does not support distro '${DISTRO}' (supported: ${SUPPORTED_DISTROS:-debian})" >&2
+    exit 1
+  fi
+}
+
+if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then return; fi
+
+usage() {
+  echo "Usage: rootfs/build.sh [--distro debian|arch] <device>"
+  echo "Defaults to DISTRO=debian and device raven. --distro may follow the device."
+}
+
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-DEVICE="${1:-raven}"
-if ! [[ "${DEVICE}" =~ ^[A-Za-z0-9._-]+$ ]]; then
-  echo "ERROR: invalid device name '${DEVICE}'" >&2
-  exit 1
-fi
-DEVICE_ENV="${REPO_ROOT}/devices/${DEVICE}/device.env"
-VERSIONS_ENV="${REPO_ROOT}/kernel/VERSIONS.env"
-
-if [[ ! -f "${DEVICE_ENV}" ]]; then
-  echo "ERROR: unknown device '${DEVICE}' (missing ${DEVICE_ENV})" >&2
-  exit 1
-fi
-
-# shellcheck source=/dev/null
-source "${VERSIONS_ENV}"
-# shellcheck source=/dev/null
-source "${REPO_ROOT}/packages/btop/VERSIONS.env"
-# shellcheck source=/dev/null
-source "${DEVICE_ENV}"
+DISTRO="${DISTRO-debian}"
+DEVICE=""
+while (( $# )); do
+  case "$1" in
+    -h|--help) usage; exit 0 ;;
+    --distro)
+      if (( $# < 2 )); then usage >&2; exit 1; fi
+      DISTRO="$2"; shift ;;
+    --distro=*) DISTRO="${1#*=}" ;;
+    -*) usage >&2; exit 1 ;;
+    *)
+      if [[ -n "${DEVICE}" || -z "$1" ]]; then usage >&2; exit 1; fi
+      DEVICE="$1" ;;
+  esac
+  shift
+done
+DEVICE="${DEVICE:-raven}"
+case "${DISTRO}" in
+  # The Arch entry point loads and validates its own profile, preserving the
+  # caller's environment before Debian-specific defaults can take effect.
+  arch) exec "${REPO_ROOT}/rootfs/arch/build.sh" "${DEVICE}" ;;
+  debian) load_device_profile ;;
+  *) echo "ERROR: invalid distro '${DISTRO}' (use debian or arch)" >&2; exit 1 ;;
+esac
 
 OUT_DIR="${OUT_DIR:-${REPO_ROOT}/out/${DEVICE}}"
 ROOTFS_OUT="${OUT_DIR}/rootfs"
@@ -199,65 +316,25 @@ if [[ -n "${DISABLE_SERVICES}" ]]; then
   done
 fi
 
-# Stage device metadata and modprobe files directly on the host so arbitrary characters
-# (e.g. apostrophes in DEVICE_NAME) are never interpolated into mmdebstrap hook shell strings.
-printf '%s\n' "${DEVICE}" > "${CONF_STAGE}/device"
-printf '%s\n' "${DEFAULT_USER}" > "${CONF_STAGE}/factory-user"
-DEFAULT_HAS_VENDOR_BOOT="0"
-if (( ${BOOT_HEADER_VERSION:-4} >= 3 )); then
-  DEFAULT_HAS_VENDOR_BOOT="1"
-fi
-{
-  printf 'DEVICE_CODENAME=%s\n' "${DEVICE}"
-  printf 'DEVICE_NAME=%s\n' "${DEVICE_NAME:-${DEVICE}}"
-  printf 'DEVICE_SOC=%s\n' "${DEVICE_SOC:-unknown}"
-  printf 'KERNEL_BACKEND=%s\n' "${KERNEL_BACKEND:-unknown}"
-  printf 'IS_AB_DEVICE=%s\n' "${IS_AB_DEVICE:-1}"
-  printf 'AVB_HASH_FOOTER=%s\n' "${AVB_HASH_FOOTER:-0}"
-  printf 'BOOT_HEADER_VERSION=%s\n' "${BOOT_HEADER_VERSION:-4}"
-  printf 'HAS_INIT_BOOT=%s\n' "${HAS_INIT_BOOT:-0}"
-  printf 'HAS_VENDOR_BOOT=%s\n' "${HAS_VENDOR_BOOT:-${DEFAULT_HAS_VENDOR_BOOT}}"
-  printf 'HAS_VENDOR_KERNEL_BOOT=%s\n' "${HAS_VENDOR_KERNEL_BOOT:-0}"
-  printf 'HAS_DTBO=%s\n' "${HAS_DTBO:-1}"
-  printf 'REQUIRED_DTB_SYMBOLS=%s\n' "${REQUIRED_DTB_SYMBOLS:-}"
-  printf 'CHARGE_LIMIT_ENABLED=%s\n' "${CHARGE_LIMIT_ENABLED:-1}"
-} > "${CONF_STAGE}/device.conf"
-{
-  printf 'BOOTCTRL_BACKEND=%s\n' "${BOOTCTRL_BACKEND:-none}"
-  printf 'BOOT_DEVICE=%s\n' "${BOOT_DEVICE:-}"
-  printf 'BOOTCTRL_ALLOW_BOOTLOADERS=%s\n' "${BOOTCTRL_ALLOW_BOOTLOADERS:-}"
-  printf 'BOOTCTRL_ALLOW_ABL_SHA256=%s\n' "${BOOTCTRL_ALLOW_ABL_SHA256:-}"
-  printf 'BOOTCTRL_ALLOW_XBL_SHA256=%s\n' "${BOOTCTRL_ALLOW_XBL_SHA256:-}"
-  printf 'BOOTCTRL_ALLOW_SLOT_SWITCH=%s\n' "${BOOTCTRL_ALLOW_SLOT_SWITCH:-1}"
-} > "${CONF_STAGE}/bootctrl.conf"
-{
-  printf 'WIFI_MODULE=%s\n' "${WIFI_MODULE:-}"
-  printf 'VENDOR_MODULES=%s\n' "${VENDOR_MODULES:-}"
-  printf 'QCOM_FIRMWARE_SUBDIR=%s\n' "${QCOM_FIRMWARE_SUBDIR:-}"
-  printf 'QCOM_AUDIOREACH_TPLG=%s\n' "${QCOM_AUDIOREACH_TPLG:-}"
-  printf 'VENDOR_ALLOW_SLOT_FALLBACK=%s\n' "${VENDOR_ALLOW_SLOT_FALLBACK:-}"
-} > "${CONF_STAGE}/vendor.conf"
-chmod 0644 "${CONF_STAGE}/device" "${CONF_STAGE}/factory-user" "${CONF_STAGE}/device.conf" "${CONF_STAGE}/bootctrl.conf" "${CONF_STAGE}/vendor.conf"
+stage_device_config
 
 # Stage overlay archive, apt-repo-sync helper, and modules archive into 0755 CONF_STAGE
 # so mmdebstrap --mode=unshare hooks can read them even when REPO_ROOT / OUT_DIR sits
 # beneath a 0700 parent directory (e.g. ~/.t3/worktrees or a private $HOME).
 tar -C "${REPO_ROOT}/rootfs/overlay" --exclude='__pycache__' --exclude='*.pyc' -cf "${CONF_STAGE}/overlay.tar" .
+DEVICE_OVERLAY="${REPO_ROOT}/devices/${DEVICE}/overlay"
+if [[ -d "${DEVICE_OVERLAY}" ]]; then
+  tar -C "${DEVICE_OVERLAY}" --exclude='__pycache__' --exclude='*.pyc' -rf "${CONF_STAGE}/overlay.tar" .
+fi
+mapfile -t DEVICE_SERVICES < <(overlay_services "${DEVICE_OVERLAY}")
+for svc in "${DEVICE_SERVICES[@]}"; do
+  ENABLE_SERVICES="${ENABLE_SERVICES} ${svc}"
+done
 install -m 0755 "${REPO_ROOT}/rootfs/overlay/usr/local/sbin/apt-repo-sync" "${CONF_STAGE}/apt-repo-sync"
 install -m 0644 "${MODULES_TAR}" "${CONF_STAGE}/modules.tar.zst"
 chmod 0644 "${CONF_STAGE}/overlay.tar"
 
-if [[ -n "${VENDOR_BLACKLIST_MODULES:-}" || -n "${VENDOR_MODPROBE_OPTIONS:-}" ]]; then
-  {
-    printf '# Generated from devices/%s/device.env: defer /vendor firmware modules until mount-vendor.service.\n' "${DEVICE}"
-    for mod in ${VENDOR_BLACKLIST_MODULES:-}; do
-      printf 'blacklist %s\n' "${mod}"
-    done
-    if [[ -n "${VENDOR_MODPROBE_OPTIONS:-}" ]]; then
-      printf '%s\n' "${VENDOR_MODPROBE_OPTIONS}"
-    fi
-  } > "${CONF_STAGE}/90-headless-vendor-fw.conf"
-  chmod 0644 "${CONF_STAGE}/90-headless-vendor-fw.conf"
+if [[ -f "${CONF_STAGE}/90-headless-vendor-fw.conf" ]]; then
   MODPROBE_HOOKS+=(
     --customize-hook="install -d -m 0755 \"\$1/etc/modprobe.d\" && install -m 0644 '${CONF_STAGE}/90-headless-vendor-fw.conf' \"\$1/etc/modprobe.d/90-headless-vendor-fw.conf\""
   )
@@ -417,6 +494,12 @@ SYSTEM_BUNDLE_ARGS=(
   --output-tar "${ROOTFS_OUT}/headless-phone-system-${DEVICE}.tar.zst"
   --output-manifest "${CONF_STAGE}/installed-system-manifest.json"
 )
+if [[ -d "${DEVICE_OVERLAY}" ]]; then
+  SYSTEM_BUNDLE_ARGS+=(--extra-overlay-dir "${DEVICE_OVERLAY}")
+fi
+for svc in "${DEVICE_SERVICES[@]}"; do
+  SYSTEM_BUNDLE_ARGS+=(--enable-service "${svc}")
+done
 if [[ -n "${HEADLESS_VERSION:-}" ]]; then
   SYSTEM_BUNDLE_ARGS+=(--version "${HEADLESS_VERSION}")
 fi
@@ -445,8 +528,8 @@ mmdebstrap \
   --variant=minbase \
   --components="main,non-free-firmware" \
   --include="${PKG_CSV}" \
-  --customize-hook="set -eu; tar --keep-directory-symlink --no-same-owner --no-same-permissions -C \"\$1\" -xf '${CONF_STAGE}/overlay.tar'; for d in \"\$1/etc/headless-phone\" \"\$1/etc/cloud/cloud.cfg.d\" \"\$1/etc/ssh/sshd_config.d\" \"\$1/etc/sysctl.d\" \"\$1/etc/systemd\" \"\$1/etc/tmpfiles.d\" \"\$1/etc/udev/rules.d\" \"\$1/etc/modules-load.d\"; do if [ -d \"\$d\" ]; then find \"\$d\" -type f -exec chmod 0644 {} +; fi; done; bash '${CONF_STAGE}/apt-repo-sync' --root \"\$1\"" \
-  --customize-hook="install -d -m 0755 \"\$1/etc/headless-phone\" && install -m 0644 '${CONF_STAGE}/device' \"\$1/etc/headless-phone/device\" && install -m 0644 '${CONF_STAGE}/factory-user' \"\$1/etc/headless-phone/factory-user\" && install -m 0644 '${CONF_STAGE}/device.conf' \"\$1/etc/headless-phone/device.conf\" && install -m 0644 '${CONF_STAGE}/bootctrl.conf' \"\$1/etc/headless-phone/bootctrl.conf\" && install -m 0644 '${CONF_STAGE}/vendor.conf' \"\$1/etc/headless-phone/vendor.conf\"" \
+  --customize-hook="set -eu; tar --keep-directory-symlink --no-same-owner --no-same-permissions -C \"\$1\" -xf '${CONF_STAGE}/overlay.tar'; for d in \"\$1/etc/headless-phone\" \"\$1/etc/cloud/cloud.cfg.d\" \"\$1/etc/ssh/sshd_config.d\" \"\$1/etc/sysctl.d\" \"\$1/etc/systemd\" \"\$1/etc/tmpfiles.d\" \"\$1/etc/udev/rules.d\" \"\$1/etc/modules-load.d\" \"\$1/etc/modprobe.d\"; do if [ -d \"\$d\" ]; then find \"\$d\" -type f -exec chmod 0644 {} +; fi; done; bash '${CONF_STAGE}/apt-repo-sync' --root \"\$1\"" \
+  --customize-hook="install -d -m 0755 \"\$1/etc/headless-phone\" && install -m 0644 '${CONF_STAGE}/distro' \"\$1/etc/headless-phone/distro\" && install -m 0644 '${CONF_STAGE}/device' \"\$1/etc/headless-phone/device\" && install -m 0644 '${CONF_STAGE}/factory-user' \"\$1/etc/headless-phone/factory-user\" && install -m 0644 '${CONF_STAGE}/device.conf' \"\$1/etc/headless-phone/device.conf\" && install -m 0644 '${CONF_STAGE}/bootctrl.conf' \"\$1/etc/headless-phone/bootctrl.conf\" && install -m 0644 '${CONF_STAGE}/vendor.conf' \"\$1/etc/headless-phone/vendor.conf\"" \
   --customize-hook="printf '%s\n' 'headless-phone' > \"\$1/etc/hostname\"" \
   --customize-hook="tar --keep-directory-symlink --zstd -xf '${CONF_STAGE}/modules.tar.zst' -C \"\$1\"" \
   --customize-hook="chroot \"\$1\" sh -c 'for g in plugdev kvm audio video render; do getent group \"\$g\" >/dev/null || groupadd -r \"\$g\"; done; useradd -m -s /bin/bash -G ${USER_GROUPS} \"${DEFAULT_USER}\"'" \

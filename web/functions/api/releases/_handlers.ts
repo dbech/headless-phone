@@ -57,6 +57,7 @@ export interface NormalizedDeviceRelease {
   codename: string;
   bootBundle: NormalizedAsset | null;
   rootfs: NormalizedAsset | null;
+  archRootfs: NormalizedAsset | null;
   licenseDocs: NormalizedAsset[];
   sourceArchives: Array<{ name: string; size: number; githubUrl: string }>;
 }
@@ -73,8 +74,8 @@ export interface NormalizedRelease {
 }
 
 const BOOT_RE = /^headless-phone-boot-([a-z0-9_-]+)\.tar\.zst$/;
-const ROOTFS_RE = /^userdata-([a-z0-9_-]+)\.simg\.zst$/;
-const LICENSE_RE = /^SOURCES-AND-LICENSES-(?:boot|rootfs)-([a-z0-9_-]+)\.txt$/;
+const ROOTFS_RE = /^userdata-([a-z0-9_-]+?)(-arch)?\.simg\.zst$/;
+const LICENSE_RE = /^SOURCES-AND-LICENSES-(?:boot|rootfs)-([a-z0-9_-]+?)(?:-arch)?\.txt$/;
 const SOURCE_RE = /^(?:kernel-source|busybox-source|rootfs-debian-source)-([a-z0-9_-]+)\.tar(?:\.zst)?$/;
 
 function toProxyAsset(tag: string, a: GitHubReleaseAsset): NormalizedAsset {
@@ -107,6 +108,7 @@ export function normalizeGitHubReleases(raw: GitHubRelease[]): NormalizedRelease
           codename,
           bootBundle: null,
           rootfs: null,
+          archRootfs: null,
           licenseDocs: [],
           sourceArchives: [],
         };
@@ -127,7 +129,7 @@ export function normalizeGitHubReleases(raw: GitHubRelease[]): NormalizedRelease
       }
       const mRoot = ROOTFS_RE.exec(asset.name);
       if (mRoot && ASSET_RE.test(asset.name)) {
-        ensureDev(mRoot[1]!).rootfs = toProxyAsset(rel.tag_name, asset);
+        ensureDev(mRoot[1]!)[mRoot[2] ? "archRootfs" : "rootfs"] = toProxyAsset(rel.tag_name, asset);
         continue;
       }
       const mLic = LICENSE_RE.exec(asset.name);
