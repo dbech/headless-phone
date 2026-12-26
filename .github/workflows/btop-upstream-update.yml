@@ -1,0 +1,561 @@
+name: Upstream btop Update Check
+
+on:
+  schedule:
+    # Daily check for new stable aristocratos/btop releases.
+    - cron: '23 6 * * *'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Optional explicit aristocratos/btop release tag (e.g. v1.4.9; blank = latest)'
+        type: string
+        default: ''
+      dry_run:
+        description: 'Verify patches & builds without pushing a branch or opening a PR/issue'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  check:
+    name: Check Latest Upstream btop Release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+      issues: read
+    outputs:
+      update_available: ${{ steps.check.outputs.update_available }}
+      should_run: ${{ steps.gate.outputs.should_run }}
+      old_version: ${{ steps.check.outputs.old_version }}
+      new_version: ${{ steps.check.outputs.new_version }}
+      new_tag: ${{ steps.check.outputs.new_tag }}
+      release_url: ${{ steps.check.outputs.release_url }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Check aristocratos/btop for newer stable release
+        id: check
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          ARGS=(--check-only --github-output "${GITHUB_OUTPUT}")
+          if [[ -n "${INPUT_TAG}" ]]; then
+            ARGS+=(--tag "${INPUT_TAG}")
+          fi
+          python3 packages/btop/update_upstream.py "${ARGS[@]}"
+
+      - name: Skip redundant daily ARM64 build if PR or issue already exists
+        id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UPDATE_AVAILABLE: ${{ steps.check.outputs.update_available }}
+          NEW_TAG: ${{ steps.check.outputs.new_tag }}
+        run: |
+          set -euo pipefail
+          if [[ "${UPDATE_AVAILABLE}" != "true" ]]; then
+            echo "should_run=false" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+          [[ "${NEW_TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Invalid tag: ${NEW_TAG}" >&2; exit 1; }
+
+          if [[ "${GITHUB_EVENT_NAME}" == "schedule" ]]; then
+            BRANCH="chore/btop-${NEW_TAG}"
+            EXISTING_PR="$(gh pr list --head "${BRANCH}" --base master --state open --json number,isCrossRepository | \
+              python3 -c 'import json, sys; print(next((str(p["number"]) for p in json.load(sys.stdin) if not p.get("isCrossRepository")), ""))')"
+            if [[ -n "${EXISTING_PR}" ]]; then
+              echo "Open PR #${EXISTING_PR} already exists for ${NEW_TAG}; skipping scheduled rebuild."
+              echo "should_run=false" >> "${GITHUB_OUTPUT}"
+              exit 0
+            fi
+            ISSUE_TITLE="btop: upstream ${NEW_TAG} requires patch/build update"
+            EXISTING_ISSUE="$(gh issue list --state all --search "\"${ISSUE_TITLE}\" in:title" --limit 100 --json number,title,author | \
+              ISSUE_TITLE="${ISSUE_TITLE}" python3 -c 'import json, os, sys; want = os.environ["ISSUE_TITLE"]; bots = {"app/github-actions", "github-actions[bot]", "github-actions"}; print(next((str(i["number"]) for i in json.load(sys.stdin) if i.get("title") == want and (i.get("author") or {}).get("login") in bots), ""))')"
+            if [[ -n "${EXISTING_ISSUE}" ]]; then
+              echo "Issue #${EXISTING_ISSUE} already recorded for ${NEW_TAG}; skipping scheduled rebuild."
+              echo "should_run=false" >> "${GITHUB_OUTPUT}"
+              exit 0
+            fi
+          fi
+
+          echo "should_run=true" >> "${GITHUB_OUTPUT}"
+
+  verify-update:
+    name: Unprivileged Patch & Build Verification (arm64)
+    needs: [check]
+    if: needs.check.outputs.should_run == 'true'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    # Strictly read-only with no persisted credentials: executes unreviewed upstream btop builds.
+    permissions:
+      contents: read
+    outputs:
+      verdict: ${{ steps.report.outputs.verdict }}
+      patch_ok: ${{ steps.report.outputs.patch_ok }}
+      build_ok: ${{ steps.report.outputs.build_ok }}
+      new_commit: ${{ steps.report.outputs.new_commit }}
+      tarball_sha256: ${{ steps.report.outputs.tarball_sha256 }}
+    steps:
+      - name: Checkout repository (read-only, no persisted credentials)
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install build & verification host tools
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = "aarch64"
+          sudo apt-get -o Acquire::Retries=3 update -qq
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
+            ca-certificates curl file dpkg-dev gnupg patch \
+            python3 python3-yaml zstd tar util-linux
+
+      - name: Fetch release tarball, verify commit/patches (--fuzz=0), and update local checkout
+        id: update
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          NEW_TAG: ${{ needs.check.outputs.new_tag }}
+        run: |
+          set -euo pipefail
+          [[ "${NEW_TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Invalid tag: ${NEW_TAG}" >&2; exit 1; }
+          python3 packages/btop/update_upstream.py \
+            --tag "${NEW_TAG}" \
+            --verify-patches \
+            --json > "${RUNNER_TEMP}/update-meta.json"
+          python3 - "${RUNNER_TEMP}/update-meta.json" "${GITHUB_OUTPUT}" <<'PY'
+          import json, pathlib, sys
+          doc = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+          with pathlib.Path(sys.argv[2]).open("a", encoding="utf-8") as fh:
+              fh.write(f"patch_ok={'true' if doc.get('patch_ok') else 'false'}\n")
+          print(f"patch_ok={doc.get('patch_ok')}, commit={doc.get('new_commit', '')[:12]}")
+          PY
+
+      - name: Prefetch pinned Debian container and verified ALARM tarball (infra-separated)
+        id: prefetch
+        if: steps.update.outputs.patch_ok == 'true'
+        run: |
+          set -euo pipefail
+          # shellcheck source=/dev/null
+          source packages/btop/VERSIONS.env
+
+          docker pull "${BTOP_BUILD_CONTAINER_IMAGE}"
+
+          mkdir -p "${RUNNER_TEMP}/alarm-cache" "${RUNNER_TEMP}/btop-cache"
+          ALARM_URL="https://mirrors.dotsrc.org/archlinuxarm/os/ArchLinuxARM-aarch64-latest.tar.gz"
+          ALARM_TAR="${RUNNER_TEMP}/alarm-cache/ArchLinuxARM-aarch64-latest.tar.gz"
+          ALARM_SIG="${ALARM_TAR}.sig"
+          curl -fsSL --retry 3 -o "${ALARM_SIG}.tmp" "${ALARM_URL}.sig"
+          curl -fsSL --retry 3 -o "${ALARM_TAR}.tmp" "${ALARM_URL}"
+          mv -f "${ALARM_SIG}.tmp" "${ALARM_SIG}"
+          mv -f "${ALARM_TAR}.tmp" "${ALARM_TAR}"
+
+          GPG_TMP="$(mktemp -d /tmp/alarm-prefetch-gpg-XXXXXX)"
+          trap 'rm -rf "${GPG_TMP}"' EXIT
+          gpg --batch --dearmor < rootfs/arch/keys/alarm-builder.asc > "${GPG_TMP}/alarm.gpg"
+          gpgv --keyring "${GPG_TMP}/alarm.gpg" "${ALARM_SIG}" "${ALARM_TAR}"
+
+      - name: Test-build Debian .deb and Arch .pkg.tar.zst on arm64
+        id: build
+        if: steps.update.outputs.patch_ok == 'true' && steps.prefetch.outcome == 'success'
+        run: |
+          set -euo pipefail
+          BUILD_LOG="${RUNNER_TEMP}/btop-update-build.log"
+          BUILD_SCRIPT="${RUNNER_TEMP}/btop-update-build.sh"
+          : > "${BUILD_LOG}"
+
+          cat > "${BUILD_SCRIPT}" <<'BUILD_EOF'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          # shellcheck source=/dev/null
+          source packages/btop/VERSIONS.env
+
+          echo "=== Python unit tests (APT, Pacman, Arch, Updater) ==="
+          python3 -m unittest \
+            tests/test_apt_repo.py \
+            tests/test_pacman_repo.py \
+            tests/test_arch_rootfs.py \
+            tests/test_btop_upstream_update.py -v
+
+          echo "=== C++23 tests & Debian arm64 .deb build ==="
+          mkdir -p "${PWD}/out/packages/btop" "${PWD}/out/packages/btop-arch" \
+            "${RUNNER_TEMP}/alarm-cache" "${RUNNER_TEMP}/btop-cache"
+          HOST_UID="$(id -u)"
+          HOST_GID="$(id -g)"
+
+          docker run --rm \
+            -v "${PWD}:/work" \
+            -e HOST_UID="${HOST_UID}" \
+            -e HOST_GID="${HOST_GID}" \
+            "${BTOP_BUILD_CONTAINER_IMAGE}" \
+            bash -euo pipefail -c '
+              export DEBIAN_FRONTEND=noninteractive
+              apt-get -o Acquire::Retries=3 update -qq
+              apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
+                ca-certificates curl file make patch python3 \
+                g++-14 binutils dpkg-dev >/dev/null
+
+              g++-14 -std=c++23 -Wall -Wextra -Wpedantic -Werror -O2 \
+                /work/tests/test_btop_pixel.cpp -o /tmp/test_btop_pixel
+              /tmp/test_btop_pixel
+              rm -f /tmp/test_btop_pixel
+
+              bash /work/packages/btop/build-deb.sh /work/out/packages/btop
+              chown -R "${HOST_UID}:${HOST_GID}" /work/out/packages/btop
+            '
+
+          TMP_EXT="$(mktemp -d /tmp/btop-update-smoke-XXXXXX)"
+          trap 'rm -rf "${TMP_EXT}"' EXIT
+          DEB_FILE="${PWD}/out/packages/btop/btop_${BTOP_DEB_VERSION}_arm64.deb"
+          test -s "${DEB_FILE}"
+          dpkg-deb -x "${DEB_FILE}" "${TMP_EXT}"
+          VER_OUT="$("${TMP_EXT}/usr/bin/btop" --version)"
+          VER_CLEAN="$(printf '%s\n' "${VER_OUT}" | sed -E 's/\x1b\[[0-9;]*[[:alpha:]]//g')"
+          echo "${VER_CLEAN}"
+          grep -Eq "^btop version: ${BTOP_UPSTREAM_VERSION}([+[:space:]]|\$)" <<<"${VER_CLEAN}"
+          grep -Fq "GPU_SUPPORT=true" <<<"${VER_CLEAN}"
+
+          echo "=== Arch Linux ARM aarch64 .pkg.tar.zst build & smoke test ==="
+          sudo env \
+            BOOTSTRAP_MODE=root \
+            ALARM_CACHE="${RUNNER_TEMP}/alarm-cache" \
+            TARBALL_CACHE="${RUNNER_TEMP}/btop-cache" \
+            bash packages/btop/build-arch-pkg.sh "${PWD}/out/packages/btop-arch"
+          sudo chown -R "$(id -u):$(id -g)" "${PWD}/out/packages/btop-arch"
+          test -s "${PWD}/out/packages/btop-arch/headless-btop-${BTOP_UPSTREAM_VERSION}-${BTOP_ARCH_PKGREL}-aarch64.pkg.tar.zst"
+          BUILD_EOF
+          chmod 0755 "${BUILD_SCRIPT}"
+
+          set +e
+          bash "${BUILD_SCRIPT}" 2>&1 | tee "${BUILD_LOG}"
+          BUILD_RC="${PIPESTATUS[0]}"
+          set -e
+
+          if [[ "${BUILD_RC}" -eq 0 ]]; then
+            echo "build_ok=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "build_ok=false" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Record structured verification result
+        id: report
+        if: always() && !cancelled()
+        env:
+          UPDATE_OUTCOME: ${{ steps.update.outcome }}
+          BUILD_OUTCOME: ${{ steps.build.outcome }}
+          BUILD_OK: ${{ steps.build.outputs.build_ok }}
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/verify-artifact"
+          python3 - "${RUNNER_TEMP}/update-meta.json" "${RUNNER_TEMP}/btop-update-build.log" \
+            "${RUNNER_TEMP}/verify-artifact/verify-result.json" "${GITHUB_OUTPUT}" <<'PY'
+          import json, os, pathlib, re, sys
+
+          meta_path = pathlib.Path(sys.argv[1])
+          log_path = pathlib.Path(sys.argv[2])
+          out_json = pathlib.Path(sys.argv[3])
+          gh_out = pathlib.Path(sys.argv[4])
+
+          meta = {}
+          if meta_path.is_file():
+              raw_meta = meta_path.read_text(encoding="utf-8", errors="replace").strip()
+              if raw_meta:
+                  try:
+                      parsed = json.loads(raw_meta)
+                      if isinstance(parsed, dict):
+                          meta = parsed
+                  except json.JSONDecodeError:
+                      meta = {}
+
+          update_outcome = os.environ.get("UPDATE_OUTCOME", "")
+          build_outcome = os.environ.get("BUILD_OUTCOME", "")
+          build_ok_env = os.environ.get("BUILD_OK", "")
+
+          commit = str(meta.get("new_commit", "")).strip().lower()
+          tar_sha = str(meta.get("tarball_sha256", "")).strip().lower()
+          if not re.fullmatch(r"[0-9a-f]{40}", commit):
+              commit = ""
+          if not re.fullmatch(r"[0-9a-f]{64}", tar_sha):
+              tar_sha = ""
+
+          if update_outcome != "success" or "patch_ok" not in meta:
+              verdict = "infra_error"
+              patch_ok = False
+              build_ok = False
+              stage = f"verification setup / fetch ({update_outcome or 'skipped'})"
+              detail = "Verification job failed before patch verification completed (transient setup or network error)."
+          elif not bool(meta.get("patch_ok")):
+              verdict = "patch_failed"
+              patch_ok = False
+              build_ok = False
+              stage = "patch application (--fuzz=0)"
+              detail = str(meta.get("patch_error", "")).strip() or "patch verification failed without details"
+          elif build_outcome == "success" and build_ok_env == "true":
+              verdict = "passed"
+              patch_ok = True
+              build_ok = True
+              stage = "passed"
+              detail = ""
+          elif build_outcome == "success" and build_ok_env == "false":
+              verdict = "build_failed"
+              patch_ok = True
+              build_ok = False
+              stage = "arm64 Debian/Arch build or tests"
+              lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines() if log_path.is_file() else []
+              detail = "\n".join(lines[-80:])[-3500:].strip() or "build failed without log output"
+          else:
+              verdict = "infra_error"
+              patch_ok = True
+              build_ok = False
+              stage = f"build step infrastructure error ({build_outcome or 'unknown'})"
+              lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines() if log_path.is_file() else []
+              detail = "\n".join(lines[-80:])[-3500:].strip() or "build step exited unexpectedly"
+
+          report = {
+              "verdict": verdict,
+              "patch_ok": patch_ok,
+              "build_ok": build_ok,
+              "new_commit": commit,
+              "tarball_sha256": tar_sha,
+              "stage": stage,
+              "detail": detail[:3500],
+          }
+          out_json.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+
+          with gh_out.open("a", encoding="utf-8") as fh:
+              fh.write(f"verdict={verdict}\n")
+              fh.write(f"patch_ok={'true' if patch_ok else 'false'}\n")
+              fh.write(f"build_ok={'true' if build_ok else 'false'}\n")
+              fh.write(f"new_commit={commit}\n")
+              fh.write(f"tarball_sha256={tar_sha}\n")
+          PY
+
+      - name: Upload verification diagnostic report
+        if: always() && !cancelled()
+        uses: actions/upload-artifact@v7
+        with:
+          name: btop-update-verify
+          path: ${{ runner.temp }}/verify-artifact/verify-result.json
+          retention-days: 7
+          if-no-files-found: ignore
+
+      - name: Enforce failure exit on dry-run or infrastructure errors
+        if: >-
+          always() &&
+          !cancelled() &&
+          (
+            steps.report.outputs.verdict == 'infra_error' ||
+            (inputs.dry_run == true && steps.report.outputs.verdict != 'passed')
+          )
+        env:
+          VERDICT: ${{ steps.report.outputs.verdict }}
+        run: |
+          echo "Verification ended with verdict=${VERDICT}." >&2
+          exit 1
+
+  publish-update:
+    name: Open Update PR or Failure Issue (Privileged, No Upstream Execution)
+    needs: [check, verify-update]
+    if: >-
+      always() &&
+      !cancelled() &&
+      needs.check.result == 'success' &&
+      needs.check.outputs.should_run == 'true' &&
+      inputs.dry_run != true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+    steps:
+      - name: Checkout clean repository
+        uses: actions/checkout@v7
+        with:
+          token: ${{ secrets.BTOP_UPDATE_PR_TOKEN || github.token }}
+          fetch-depth: 0
+
+      - name: Download verification diagnostic report
+        continue-on-error: true
+        uses: actions/download-artifact@v8
+        with:
+          name: btop-update-verify
+          path: ${{ runner.temp }}/verify-artifact
+
+      - name: Regenerate pin files and open/update PR when verification succeeded
+        if: >-
+          needs.verify-update.result == 'success' &&
+          needs.verify-update.outputs.verdict == 'passed'
+        env:
+          GH_TOKEN: ${{ secrets.BTOP_UPDATE_PR_TOKEN || github.token }}
+          GITHUB_TOKEN: ${{ github.token }}
+          OLD_VERSION: ${{ needs.check.outputs.old_version }}
+          NEW_VERSION: ${{ needs.check.outputs.new_version }}
+          NEW_TAG: ${{ needs.check.outputs.new_tag }}
+          RELEASE_URL: ${{ needs.check.outputs.release_url }}
+          VERIFIED_COMMIT: ${{ needs.verify-update.outputs.new_commit }}
+          VERIFIED_TARBALL_SHA256: ${{ needs.verify-update.outputs.tarball_sha256 }}
+        run: |
+          set -euo pipefail
+          [[ "${NEW_TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Invalid tag: ${NEW_TAG}" >&2; exit 1; }
+          [[ "${VERIFIED_COMMIT}" =~ ^[0-9a-f]{40}$ ]] || { echo "Invalid verified commit" >&2; exit 1; }
+          [[ "${VERIFIED_TARBALL_SHA256}" =~ ^[0-9a-f]{64}$ ]] || { echo "Invalid verified tarball SHA-256" >&2; exit 1; }
+
+          # Advance to live origin/master before regenerating so concurrent merges
+          # between check and publish-update are detected accurately.
+          git fetch --no-tags origin master
+          git checkout --detach FETCH_HEAD
+
+          # Independently regenerate VERSIONS.env & PKGBUILD from clean origin/master without
+          # executing upstream build scripts, and verify exact commit + tarball SHA parity.
+          python3 packages/btop/update_upstream.py --tag "${NEW_TAG}" --json > "${RUNNER_TEMP}/regen-meta.json"
+          REGEN_STATE="$(python3 - "${RUNNER_TEMP}/regen-meta.json" "${VERIFIED_COMMIT}" "${VERIFIED_TARBALL_SHA256}" <<'PY'
+          import json, pathlib, sys
+          doc = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+          if not doc.get("update_available"):
+              print("already_merged")
+              raise SystemExit(0)
+          if doc.get("new_commit") != sys.argv[2] or doc.get("tarball_sha256") != sys.argv[3]:
+              raise SystemExit(
+                  f"ERROR: upstream tag changed between verification and publication: "
+                  f"verified=({sys.argv[2]}, {sys.argv[3]}), regenerated=({doc.get('new_commit')}, {doc.get('tarball_sha256')})"
+              )
+          print("ok")
+          PY
+          )"
+          if [[ "${REGEN_STATE}" == "already_merged" ]]; then
+            echo "master is already at or ahead of ${NEW_TAG}; nothing to publish."
+            exit 0
+          fi
+
+          # shellcheck source=/dev/null
+          source packages/btop/VERSIONS.env
+
+          BRANCH="chore/btop-${NEW_TAG}"
+          TITLE="btop: update upstream to ${NEW_TAG}"
+          BOT_EMAIL="41898282+github-actions[bot]@users.noreply.github.com"
+
+          git fetch --no-tags origin "refs/heads/${BRANCH}:refs/remotes/origin/${BRANCH}" 2>/dev/null || true
+          if git rev-parse --verify "refs/remotes/origin/${BRANCH}" >/dev/null 2>&1; then
+            # Refuse to overwrite manual maintainer commits on an existing update branch.
+            NON_BOT="$(git log --format='%ae' "HEAD..refs/remotes/origin/${BRANCH}" | grep -vxF "${BOT_EMAIL}" || true)"
+            if [[ -n "${NON_BOT}" ]]; then
+              echo "Remote branch ${BRANCH} contains non-bot maintainer commits; skipping force-push to preserve manual work."
+              exit 0
+            fi
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "${BOT_EMAIL}"
+          git checkout -B "${BRANCH}"
+          git add packages/btop/VERSIONS.env rootfs/arch/packages/btop/PKGBUILD
+          if git diff --cached --quiet; then
+            echo "No staged changes to commit."
+            exit 0
+          fi
+          git commit -m "${TITLE}"
+
+          if git rev-parse --verify "refs/remotes/origin/${BRANCH}" >/dev/null 2>&1 && \
+             git diff --quiet "refs/remotes/origin/${BRANCH}" HEAD -- packages/btop/VERSIONS.env rootfs/arch/packages/btop/PKGBUILD; then
+            echo "Remote branch ${BRANCH} already matches regenerated pins; skipping push."
+          else
+            git push --force-with-lease origin "${BRANCH}"
+          fi
+
+          BODY_FILE="$(mktemp /tmp/btop-pr-body-XXXXXX.md)"
+          trap 'rm -f "${BODY_FILE}"' EXIT
+          cat > "${BODY_FILE}" <<EOF
+          Automated upstream \`btop\` update from \`v${OLD_VERSION}\` to \`${NEW_TAG}\`.
+
+          - **Upstream release:** ${RELEASE_URL}
+          - **Upstream commit:** \`${VERIFIED_COMMIT}\`
+          - **Tarball SHA-256:** \`${VERIFIED_TARBALL_SHA256}\`
+          - **Debian APT version:** \`${BTOP_DEB_VERSION}\`
+          - **Arch Pacman version:** \`${BTOP_UPSTREAM_VERSION}-${BTOP_ARCH_PKGREL}\`
+
+          ### Automated verification (unprivileged read-only arm64 job)
+          - Tarball git-archive PAX commit header verified against resolved tag commit
+          - \`packages/btop/patches/*.patch\` applied cleanly with \`--fuzz=0\`
+          - C++23 Pixel telemetry unit tests (\`tests/test_btop_pixel.cpp\`) passed
+          - Python APT, Pacman, Arch rootfs, and updater unit tests passed
+          - Native arm64 Debian \`.deb\` built and smoke-tested (\`btop --version\`, \`GPU_SUPPORT=true\`)
+          - Native aarch64 Arch Linux ARM \`.pkg.tar.zst\` built and smoke-tested (\`btop --version\`, \`GPU_SUPPORT=true\`)
+
+          Merging this PR into \`master\` will trigger **Package Repositories (APT & Pacman arm64)** to sign and publish updated Debian APT and Arch Pacman repositories to GitHub Pages.
+          EOF
+
+          EXISTING_PR="$(gh pr list --head "${BRANCH}" --base master --state open --json number,isCrossRepository,headRefName | \
+            BRANCH="${BRANCH}" python3 -c 'import json, os, sys; want = os.environ["BRANCH"]; print(next((str(p["number"]) for p in json.load(sys.stdin) if not p.get("isCrossRepository") and p.get("headRefName") == want), ""))')"
+          if [[ -n "${EXISTING_PR}" ]]; then
+            gh pr edit "${EXISTING_PR}" --title "${TITLE}" --body-file "${BODY_FILE}"
+            echo "Updated existing PR #${EXISTING_PR}."
+          else
+            gh pr create --base master --head "${BRANCH}" --title "${TITLE}" --body-file "${BODY_FILE}"
+          fi
+
+      - name: Open deduplicated issue when patch or build verification fails
+        if: >-
+          needs.verify-update.outputs.verdict == 'patch_failed' ||
+          needs.verify-update.outputs.verdict == 'build_failed'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OLD_VERSION: ${{ needs.check.outputs.old_version }}
+          NEW_TAG: ${{ needs.check.outputs.new_tag }}
+          RELEASE_URL: ${{ needs.check.outputs.release_url }}
+          VERIFY_RESULT: ${{ needs.verify-update.result }}
+        run: |
+          set -euo pipefail
+          [[ "${NEW_TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Invalid tag: ${NEW_TAG}" >&2; exit 1; }
+          TITLE="btop: upstream ${NEW_TAG} requires patch/build update"
+
+          EXISTING_ISSUE="$(gh issue list --state all --search "\"${TITLE}\" in:title" --limit 100 --json number,title,author | \
+            ISSUE_TITLE="${TITLE}" python3 -c 'import json, os, sys; want = os.environ["ISSUE_TITLE"]; bots = {"app/github-actions", "github-actions[bot]", "github-actions"}; print(next((str(i["number"]) for i in json.load(sys.stdin) if i.get("title") == want and (i.get("author") or {}).get("login") in bots), ""))')"
+          if [[ -n "${EXISTING_ISSUE}" ]]; then
+            echo "Issue #${EXISTING_ISSUE} already exists for ${NEW_TAG}; skipping duplicate."
+            exit 0
+          fi
+
+          BODY_FILE="$(mktemp /tmp/btop-issue-body-XXXXXX.md)"
+          trap 'rm -f "${BODY_FILE}"' EXIT
+          python3 - "${RUNNER_TEMP}/verify-artifact/verify-result.json" "${BODY_FILE}" <<'PY'
+          import json, os, pathlib, sys
+
+          report_path = pathlib.Path(sys.argv[1])
+          body_path = pathlib.Path(sys.argv[2])
+          report = json.loads(report_path.read_text(encoding="utf-8")) if report_path.is_file() else {}
+          stage = str(report.get("stage") or f"verification job ({os.environ.get('VERIFY_RESULT', 'failed')})")
+          detail = str(report.get("detail") or "Verification job failed before emitting a diagnostic report.").strip()
+          # Avoid breaking the surrounding Markdown code fence if logs contain triple backticks.
+          detail = detail.replace("```", "'''")
+
+          body = (
+              f"Upstream `aristocratos/btop` released **{os.environ['NEW_TAG']}** "
+              f"(currently pinned at `v{os.environ['OLD_VERSION']}`), and automated verification failed during **{stage}**.\n\n"
+              f"- **Upstream release:** {os.environ['RELEASE_URL']}\n"
+              f"- **Workflow run:** {os.environ['GITHUB_SERVER_URL']}/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{os.environ['GITHUB_RUN_ID']}\n\n"
+              f"### Failure details\n"
+              f"```text\n{detail}\n```\n\n"
+              f"### Next steps\n"
+              f"1. Rebase `packages/btop/patches/0001-pixel-gs101-telemetry.patch` (and `packages/btop/src/btop_pixel.hpp` if needed) against `{os.environ['NEW_TAG']}`.\n"
+              f"2. Update `packages/btop/VERSIONS.env` and `rootfs/arch/packages/btop/PKGBUILD`.\n"
+              f"3. Merge to `master` so **Package Repositories (APT & Pacman arm64)** signs and publishes both the Debian APT and Arch Pacman repositories.\n"
+          )
+          body_path.write_text(body, encoding="utf-8")
+          PY
+
+          gh issue create --title "${TITLE}" --body-file "${BODY_FILE}"

@@ -79,6 +79,7 @@ chmod 755 /usr/local/{bin,sbin}/*
 chmod 644 /usr/local/lib/headless_*.py
 # Pixel workers and shims, with the modes that the OTA bundle records for them.
 for dir in /usr/local/lib/headless-*/; do find "$dir" -type f -exec chmod 755 {} +; done
+/usr/local/sbin/pacman-repo-sync --root / --no-keyring
 install -d -m700 /etc/NetworkManager/system-connections /var/lib/cloud/seed/nocloud
 depmod "$kver"
 systemd-sysusers
@@ -110,9 +111,9 @@ systemctl mask systemd-backlight@.service
 services=(
   NetworkManager.service systemd-resolved.service systemd-timesyncd.service sshd.service
   avahi-daemon.service bluetooth.service cloud-init-local.service cloud-config.service
-  cloud-final.service pacman-init.service firstboot-setup.service mount-vendor.service
-  mark-boot-ok.service usb-role.service charge-limit.service brownout-guard.service
-  serial-getty@ttyGS0.service
+  cloud-final.service pacman-init.service pacman-repo-sync.service firstboot-setup.service
+  mount-vendor.service mark-boot-ok.service usb-role.service charge-limit.service
+  brownout-guard.service serial-getty@ttyGS0.service
 )
 if [[ -f /usr/lib/systemd/system/cloud-init-main.service ]]; then
   services+=(cloud-init-main.service)

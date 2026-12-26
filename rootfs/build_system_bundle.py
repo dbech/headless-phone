@@ -328,10 +328,16 @@ def build_system_bundle(
         *default_enabled_services,
         *sorted(set(extra_enabled_services) - set(default_enabled_services)),
     ]
-    updater._validate_unit_list(default_enabled_services, "default_enabled_services")
     if distro == "arch":
-        default_enabled_services = [s for s in default_enabled_services if s != "apt-repo-sync.service"]
-        live_restart_services = [s for s in live_restart_services if s != "apt-repo-sync.service"]
+        default_enabled_services = [
+            "pacman-repo-sync.service" if s == "apt-repo-sync.service" else s
+            for s in default_enabled_services
+        ]
+        live_restart_services = [
+            "pacman-repo-sync.service" if s == "apt-repo-sync.service" else s
+            for s in live_restart_services
+        ]
+    updater._validate_unit_list(default_enabled_services, "default_enabled_services")
 
     ts = built_at or datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     # Arch system bundles emit schema_version=2 so legacy Debian updaters (which only

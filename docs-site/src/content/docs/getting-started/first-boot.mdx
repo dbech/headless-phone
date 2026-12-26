@@ -49,8 +49,8 @@ The initramfs, `mount-vendor`, `cloud-init`, `firstboot-setup` and the default l
 
 - **Network:** NetworkManager instead of `systemd-networkd` and Netplan. Wired Ethernet uses DHCP. To join a Wi-Fi network, run `sudo nmcli device wifi connect "MyHomeWiFi" --ask`.
 - **SSH:** the unit is `sshd.service`, not `ssh.service`.
-- **Pacman keys:** `pacman-init.service` creates the device's own keyring on the first boot. If `pacman` complains about keys, check that this unit has finished.
-- **Updates:** `sudo pacman -Syu` for Arch packages. The kernel comes from [`os-upgrade`](/operations/ota-updates/), not from `pacman`.
+- **Pacman keys & signed repo:** `pacman-init.service` creates the device's own keyring on the first boot, and `pacman-repo-sync.service` configures and trusts the signed `[headless-phone]` Pacman repository (`https://dbech.github.io/headless-phone/pacman/$arch`) for `headless-btop`. If `pacman` complains about keys, check that both units have finished.
+- **Updates:** `sudo pacman -Syu` for Arch packages (including `headless-btop`). The kernel comes from [`os-upgrade`](/operations/ota-updates/), not from `pacman`.
 
 The YAML file below works for both. Commands under `runcmd` run as written, so use `pacman` there instead of `apt-get`.
 

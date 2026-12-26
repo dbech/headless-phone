@@ -29,7 +29,7 @@ def lf_sha256(path):
 def read_pkgbuild(path):
     """Let bash expand the variables and arrays of a PKGBUILD."""
     script = path.read_text(encoding="utf-8") + textwrap.dedent("""
-        for name in pkgname pkgver arch license depends makedepends provides conflicts source sha256sums; do
+        for name in pkgname pkgver pkgrel arch license depends makedepends provides conflicts source sha256sums; do
           list="$name[@]"
           printf '%s' "$name"
           for value in "${!list}"; do printf '\\t%s' "$value"; done
@@ -220,12 +220,13 @@ class ArchRootfsTests(unittest.TestCase):
     def test_btop_recipe_matches_the_debian_package(self):
         output = subprocess.run(
             ["bash", "-c", 'source packages/btop/VERSIONS.env; printf "%s\\n" "$BTOP_UPSTREAM_VERSION" '
-             '"$BTOP_UPSTREAM_TARBALL_URL" "$BTOP_UPSTREAM_TARBALL_SHA256"'],
+             '"$BTOP_ARCH_PKGREL" "$BTOP_UPSTREAM_TARBALL_URL" "$BTOP_UPSTREAM_TARBALL_SHA256"'],
             cwd=ROOT, check=True, capture_output=True, text=True,
         )
-        version, url, digest = output.stdout.split()
+        version, pkgrel, url, digest = output.stdout.split()
         recipe = read_pkgbuild(ARCH / "packages/btop/PKGBUILD")
         self.assertEqual(recipe["pkgver"], [version])
+        self.assertEqual(recipe["pkgrel"], [pkgrel])
         self.assertEqual(recipe["provides"], [f"btop={version}"])
         self.assertEqual(recipe["conflicts"], ["btop"])
         self.assertEqual(recipe["source"][0], f"btop-{version}.tar.gz::{url}")
@@ -397,10 +398,29 @@ class ArchRootfsTests(unittest.TestCase):
                 result = subprocess.run(command, capture_output=True, text=True)
                 return result, json.loads((tmp / "installed.json").read_text())["default_enabled_services"]
 
+            expected_base = {
+                "debian": [
+                    "firstboot-setup.service",
+                    "mount-vendor.service",
+                    "mark-boot-ok.service",
+                    "usb-role.service",
+                    "charge-limit.service",
+                    "brownout-guard.service",
+                    "apt-repo-sync.service",
+                ],
+                "arch": [
+                    "firstboot-setup.service",
+                    "mount-vendor.service",
+                    "mark-boot-ok.service",
+                    "usb-role.service",
+                    "charge-limit.service",
+                    "brownout-guard.service",
+                    "pacman-repo-sync.service",
+                ],
+            }
             for distro in ("debian", "arch"):
                 with self.subTest(distro=distro):
-                    base = [s for s in build_system_bundle.DEFAULT_ENABLED_SERVICES
-                            if distro == "debian" or s != "apt-repo-sync.service"]
+                    base = expected_base[distro]
                     self.assertEqual(bundle(distro)[1], base)
                     self.assertEqual(bundle(distro, *found)[1], [*base, "xun-firmware.service"])
                     listed = bundle(distro, "z.service", *found, "usb-role.service", *found)[1]
@@ -443,6 +463,7 @@ class ArchRootfsTests(unittest.TestCase):
             self.assertEqual(json.loads(deb_installed.read_text())["schema_version"], 1)
             for key in ("default_enabled_services", "live_restart_services"):
                 self.assertNotIn("apt-repo-sync.service", manifest[key])
+                self.assertIn("pacman-repo-sync.service", manifest[key])
             files = {entry["path"]: entry for entry in manifest["files"]}
             for path in files:
                 for token in ("/apt/", "apt-repo-sync", "NetworkManager/conf.d", "ucm2", "sleep.conf.d",
@@ -450,6 +471,12 @@ class ArchRootfsTests(unittest.TestCase):
                     self.assertNotIn(token, path)
             self.assertIn("/usr/local/bin/hw-status", files)
             self.assertIn("/etc/systemd/system/pacman-init.service", files)
+            self.assertIn("/etc/systemd/system/pacman-repo-sync.service", files)
+            self.assertIn("/usr/local/sbin/pacman-repo-sync", files)
+            self.assertEqual(files["/usr/local/sbin/pacman-repo-sync"]["mode"], "0755")
+            self.assertIn("/etc/headless-phone/pacman/headless-phone.asc", files)
+            self.assertIn("/etc/headless-phone/pacman/headless-phone.conf", files)
+            self.assertIn("/etc/headless-phone/pacman/headless-phone-trusted", files)
             self.assertEqual(files["/etc/cloud/cloud.cfg.d/90-headless-phone-arch.cfg"]["sha256"],
                              hashlib.sha256(b"override\n").hexdigest())
             with self.assertRaisesRegex(RuntimeError, "violates os-upgrade policy"):

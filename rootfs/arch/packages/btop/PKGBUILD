@@ -3,7 +3,7 @@
 # them next to this file. Keep version and checksums in step with VERSIONS.env.
 pkgname=headless-btop
 pkgver=1.4.8
-pkgrel=1
+pkgrel=6
 pkgdesc='Resource monitor with telemetry for Pixel and Qualcomm phones'
 arch=(aarch64)
 url='https://github.com/aristocratos/btop'

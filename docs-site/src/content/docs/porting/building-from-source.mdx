@@ -119,7 +119,7 @@ The output goes to `out/xun/rootfs-arch/`:
 
 - **Host tools:** `unshare`, `gpg`, `gpgv`, `curl`, `git`, `zstd`, `python3`, `mkfs.ext4` and `img2simg`, an arm64 C compiler (`gcc` on aarch64 or `aarch64-linux-gnu-gcc` on x86_64) when building Pixel pure-Bionic workers (`BUILD_*_RUNTIME=1`), and on x86_64 also `qemu-user-static` with `binfmt_misc`. No `mmdebstrap` is needed.
 - **Supply chain:** the build downloads the Arch Linux ARM tarball and checks its signature against the pinned key in `rootfs/arch/keys/alarm-builder.asc` before it unpacks anything. `pacman` checks every package signature. Local PKGBUILDs pin their git sources to a commit and list the SHA-256 of every local file.
-- **Included runtimes & telemetry:** Pixel pure-Bionic workers/shims (`BUILD_*_RUNTIME`, enabled by default on `gs101`/`lga`) are packaged into both the ext4 image and `headless-phone-system-<device>-arch.tar.zst`. Pixel/SM8150-aware `headless-btop` (`INSTALL_BTOP=1`, default) is built and installed as a `pacman` package inside the ext4 image; set `INSTALL_BTOP=0` to skip building `btop` during fast local iterations.
+- **Included runtimes & telemetry:** Pixel pure-Bionic workers/shims (`BUILD_*_RUNTIME`, enabled by default on `gs101`/`lga`) are packaged into both the ext4 image and `headless-phone-system-<device>-arch.tar.zst`. Pixel/SM8150-aware `headless-btop` (`INSTALL_BTOP=1`, default) is built and installed as a `pacman` package inside the ext4 image, and `pacman-repo-sync.service` configures the signed `[headless-phone]` Pacman repository (`https://dbech.github.io/headless-phone/pacman/$arch`) for subsequent `pacman -Syu` upgrades; set `INSTALL_BTOP=0` to skip building `btop` during fast local iterations.
 - **Not reproducible bit for bit:** Arch is a rolling release, so a later build contains newer packages.
 
 ## Build Environment Variables
@@ -167,6 +167,13 @@ The output goes to `out/xun/rootfs-arch/`:
 | `BUILD_{LM,VPU,GXP}_RUNTIME` | `1` on `lga`, `0` otherwise | Toggle compiling Tensor G5 LiteRT-LM, WAVE6 VPU, and GXP Aurora DSP workers & shims. |
 | `EXTRA_ROOTFS_PACKAGES` / `QCOM_FIRMWARE_SUBDIR` | *(from `device.env`)* | Extra Debian packages installed in the rootfs and Qualcomm firmware staging subdirectory written to `/etc/headless-phone/vendor.conf` for `mount-vendor.service`. |
 | `HEADLESS_VERSION` / `GITHUB_SHA` | Auto from git | Version metadata embedded into `installed-system-manifest.json` and `headless-phone-system-<device>.tar.zst`. |
+
+## Package Repositories & Automated `btop` Updates
+
+GitHub Pages (`https://dbech.github.io/headless-phone/`) serves both the Debian APT repository (`/apt/`) and the Arch Linux ARM Pacman repository (`/pacman/aarch64/`) from a single atomic deployment built by `.github/workflows/apt-repo.yml` using the `APT_GPG_PRIVATE_KEY` repository secret.
+
+- **Initial repository bootstrap:** Both repositories fail closed if the live URL returns HTTP 404. On a first-time Pacman rollout (while APT is already live), run **Package Repositories (APT & Pacman arm64)** once via `workflow_dispatch` with `bootstrap_pacman=true` (`bootstrap=false`). On a fork hosting its own GitHub Pages repositories, first point the repository URLs in `.github/workflows/apt-repo.yml`, `rootfs/overlay/etc/headless-phone/apt/headless-phone.sources`, and `rootfs/arch/overlay/etc/headless-phone/pacman/headless-phone.conf` at your Pages URL and commit your own `headless-phone.asc` / `headless-phone-trusted` public key, then run once with both `bootstrap=true` and `bootstrap_pacman=true`. Both flags refuse to run once the live repository exists.
+- **Automated upstream `btop` updates:** `.github/workflows/btop-upstream-update.yml` checks `aristocratos/btop` daily, verifies patches and arm64 Debian + Arch builds in an unprivileged read-only job, and opens a PR from a separate write-scoped job (or a deduplicated issue if patches/builds fail). Enable **Allow GitHub Actions to create and approve pull requests** in repo Settings → Actions → General, and optionally configure a `BTOP_UPDATE_PR_TOKEN` secret if you want `pull_request` workflows to trigger automatically on bot-created PRs.
 
 ## Running the Test Suite
 

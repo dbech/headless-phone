@@ -1,0 +1,14 @@
+[Unit]
+Description=Install and sync headless-phone signed Pacman repository configuration
+ConditionPathExists=/usr/bin/pacman
+After=local-fs.target pacman-init.service
+Wants=pacman-init.service
+Before=cloud-config.service cloud-final.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/pacman-repo-sync
+
+[Install]
+WantedBy=multi-user.target

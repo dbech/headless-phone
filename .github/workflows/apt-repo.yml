@@ -1,4 +1,4 @@
-name: APT Repository (arm64)
+name: Package Repositories (APT & Pacman arm64)
 
 on:
   push:
@@ -7,30 +7,49 @@ on:
     paths:
       - 'packages/**'
       - 'apt/**'
+      - 'pacman/**'
       - 'rootfs/overlay/etc/headless-phone/apt/**'
+      - 'rootfs/arch/packages/btop/**'
+      - 'rootfs/arch/overlay/etc/headless-phone/pacman/**'
+      - 'rootfs/arch/overlay/usr/local/sbin/pacman-repo-sync'
+      - 'rootfs/arch/overlay/etc/systemd/system/pacman-repo-sync.service'
       - 'tests/test_btop_pixel.cpp'
       - 'tests/test_apt_repo.py'
+      - 'tests/test_pacman_repo.py'
+      - 'tests/test_btop_upstream_update.py'
       - '.github/workflows/apt-repo.yml'
   pull_request:
     paths:
       - 'packages/**'
       - 'apt/**'
+      - 'pacman/**'
       - 'rootfs/overlay/etc/headless-phone/apt/**'
+      - 'rootfs/arch/packages/btop/**'
+      - 'rootfs/arch/overlay/etc/headless-phone/pacman/**'
+      - 'rootfs/arch/overlay/usr/local/sbin/pacman-repo-sync'
+      - 'rootfs/arch/overlay/etc/systemd/system/pacman-repo-sync.service'
       - 'tests/test_btop_pixel.cpp'
       - 'tests/test_apt_repo.py'
+      - 'tests/test_pacman_repo.py'
+      - 'tests/test_btop_upstream_update.py'
       - '.github/workflows/apt-repo.yml'
   schedule:
-    # Weekly signature renewal using the verified published .deb bytes (no rebuild)
-    # so Release Valid-Until (180 days) stays continuously fresh.
+    # Weekly signature renewal using the verified published APT & Pacman package bytes
+    # (no rebuild) so Debian Release Valid-Until (180 days) stays continuously fresh
+    # while preserving the live Pacman repository atomically on GitHub Pages.
     - cron: '17 3 * * 1'
   workflow_dispatch:
     inputs:
       bootstrap:
-        description: 'Initial GitHub Pages APT repository bootstrap (refuses if live repo already exists)'
+        description: 'Initial GitHub Pages APT repository bootstrap (refuses if live APT repo already exists)'
+        type: boolean
+        default: false
+      bootstrap_pacman:
+        description: 'Initial GitHub Pages Pacman repository bootstrap (refuses if live Pacman repo already exists)'
         type: boolean
         default: false
       renew_signatures_only:
-        description: 'Renew GPG signatures on currently published .deb packages without rebuilding'
+        description: 'Renew GPG signatures on currently published APT & Pacman packages without rebuilding'
         type: boolean
         default: false
 
@@ -48,29 +67,33 @@ defaults:
 
 jobs:
   build-and-verify:
-    name: Build arm64 .deb & Verify APT Repo (PR/Unprivileged)
+    name: Build arm64 .deb & Arch .pkg.tar.zst & Verify Repos (PR/Unprivileged)
     if: github.event_name != 'schedule' && !(github.event_name == 'workflow_dispatch' && inputs.renew_signatures_only == true)
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 30
+    timeout-minutes: 45
     permissions:
       contents: read
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Install host APT and GPG verification tools
+      - name: Install host APT, Pacman build, and GPG verification tools
         run: |
           set -euo pipefail
           test "$(uname -m)" = "aarch64"
           sudo apt-get -o Acquire::Retries=3 update -qq
           sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
             ca-certificates curl file dpkg-dev gnupg \
-            debian-archive-keyring python3
+            debian-archive-keyring python3 python3-yaml zstd tar util-linux
 
-      - name: Run APT repo Python unit tests
+      - name: Run APT, Pacman, Arch, and btop updater Python unit tests
         run: |
           set -euo pipefail
-          python3 -m unittest tests/test_apt_repo.py -v
+          python3 -m unittest \
+            tests/test_apt_repo.py \
+            tests/test_pacman_repo.py \
+            tests/test_arch_rootfs.py \
+            tests/test_btop_upstream_update.py -v
 
       - name: Run C++23 tests and build Pixel-aware btop arm64 .deb in pinned Debian trixie container
         run: |
@@ -112,8 +135,28 @@ jobs:
           test -s "${DEB_FILE}"
           dpkg-deb -x "${DEB_FILE}" "${TMP_EXT}"
           VER_OUT="$("${TMP_EXT}/usr/bin/btop" --version)"
-          echo "${VER_OUT}"
-          grep -Fq "GPU_SUPPORT=true" <<<"${VER_OUT}"
+          VER_CLEAN="$(printf '%s\n' "${VER_OUT}" | sed -E 's/\x1b\[[0-9;]*[[:alpha:]]//g')"
+          echo "${VER_CLEAN}"
+          grep -Eq "^btop version: ${BTOP_UPSTREAM_VERSION}([+[:space:]]|\$)" <<<"${VER_CLEAN}"
+          grep -Fq "GPU_SUPPORT=true" <<<"${VER_CLEAN}"
+
+      - name: Build Pixel-aware headless-btop aarch64 Arch package in verified ALARM chroot
+        run: |
+          set -euo pipefail
+          # shellcheck source=/dev/null
+          source packages/btop/VERSIONS.env
+
+          mkdir -p "${PWD}/out/packages/btop-arch" "${RUNNER_TEMP}/alarm-cache" "${RUNNER_TEMP}/btop-cache"
+          sudo env \
+            BOOTSTRAP_MODE=root \
+            ALARM_CACHE="${RUNNER_TEMP}/alarm-cache" \
+            TARBALL_CACHE="${RUNNER_TEMP}/btop-cache" \
+            bash packages/btop/build-arch-pkg.sh "${PWD}/out/packages/btop-arch"
+          sudo chown -R "$(id -u):$(id -g)" "${PWD}/out/packages/btop-arch"
+
+          PKG_FILE="${PWD}/out/packages/btop-arch/headless-btop-${BTOP_UPSTREAM_VERSION}-${BTOP_ARCH_PKGREL}-aarch64.pkg.tar.zst"
+          test -s "${PKG_FILE}"
+          test -s "${PWD}/out/packages/btop-arch/RECIPE-SHA256.txt"
 
       - name: Verify signed APT repo & scoped Pin-Priority 900 with ephemeral key
         run: |
@@ -223,6 +266,120 @@ jobs:
           fi
           echo "Verified ephemeral-signed APT repo, by-hash index, and scoped Pin-Priority 900."
 
+      - name: Verify signed Pacman repo & pacman-repo-sync in verified ALARM chroot
+        run: |
+          set -euo pipefail
+          # shellcheck source=/dev/null
+          source packages/btop/VERSIONS.env
+
+          GPG_WORK_DIR="$(mktemp -d /tmp/pacman-pr-gpg-XXXXXX)"
+          REPO_DIR="$(mktemp -d /tmp/pacman-pr-repo-XXXXXX)"
+          CHROOT_WORK="$(mktemp -d /tmp/pacman-pr-chroot-XXXXXX)"
+          trap 'sudo rm -rf "${CHROOT_WORK}"; rm -rf "${GPG_WORK_DIR}" "${REPO_DIR}"' EXIT
+          chmod 0700 "${GPG_WORK_DIR}"
+          export GNUPGHOME="${GPG_WORK_DIR}"
+
+          cat <<'BATCH' | gpg --batch --gen-key >/dev/null 2>&1
+          %no-protection
+          Key-Type: RSA
+          Key-Length: 2048
+          Key-Usage: sign
+          Name-Real: headless-phone Pacman PR Ephemeral Key
+          Name-Email: pacman-pr-test@headless-phone.invalid
+          Expire-Date: 0
+          %commit
+          BATCH
+          FPR="$(gpg --list-secret-keys --with-colons | awk -F: '$1 == "fpr" {print $10; exit}')"
+          test -n "${FPR}"
+          PUB_KEY="${REPO_DIR}/ephemeral-pub.asc"
+          gpg --batch --armor --export "${FPR}" > "${PUB_KEY}"
+
+          python3 pacman/build_repo.py \
+            --pkg-dir "${PWD}/out/packages/btop-arch" \
+            --recipe-digest-file "${PWD}/out/packages/btop-arch/RECIPE-SHA256.txt" \
+            --output-dir "${REPO_DIR}/site" \
+            --repo-name headless-phone \
+            --arch aarch64 \
+            --public-key "${PUB_KEY}" \
+            --gpg-key-id "${FPR}" \
+            --gpg-homedir "${GPG_WORK_DIR}"
+
+          python3 pacman/build_repo.py \
+            --verify-local-dir "${REPO_DIR}/site" \
+            --repo-name headless-phone \
+            --arch aarch64 \
+            --public-key "${PUB_KEY}"
+
+          # Verify with real pacman + pacman-repo-sync inside the cached, GPG-verified ALARM rootfs.
+          ALARM_TAR="${RUNNER_TEMP}/alarm-cache/ArchLinuxARM-aarch64-latest.tar.gz"
+          ALARM_SIG="${ALARM_TAR}.sig"
+          gpg --batch --dearmor < rootfs/arch/keys/alarm-builder.asc > "${CHROOT_WORK}/alarm.gpg"
+          gpgv --keyring "${CHROOT_WORK}/alarm.gpg" "${ALARM_SIG}" "${ALARM_TAR}"
+
+          ROOT_DIR="${CHROOT_WORK}/root"
+          mkdir -p "${ROOT_DIR}"
+          sudo tar --warning=no-unknown-keyword --numeric-owner --exclude='dev/*' --exclude='./dev/*' \
+            -xzpf "${ALARM_TAR}" -C "${ROOT_DIR}"
+          sudo mkdir -p "${ROOT_DIR}"/{dev,proc,run,tmp,repo,etc/headless-phone/pacman,usr/local/sbin}
+          sudo cp -a "${REPO_DIR}/site/." "${ROOT_DIR}/repo/"
+          sudo cp "${PUB_KEY}" "${ROOT_DIR}/etc/headless-phone/pacman/headless-phone.asc"
+          printf '%s:4:\n' "${FPR}" | sudo tee "${ROOT_DIR}/etc/headless-phone/pacman/headless-phone-trusted" >/dev/null
+          printf '[headless-phone]\nSigLevel = Required DatabaseRequired\nServer = file:///repo/$arch\n' | \
+            sudo tee "${ROOT_DIR}/etc/headless-phone/pacman/headless-phone.conf" >/dev/null
+          sudo install -m 0755 rootfs/arch/overlay/usr/local/sbin/pacman-repo-sync \
+            "${ROOT_DIR}/usr/local/sbin/pacman-repo-sync"
+          sudo tee "${ROOT_DIR}/verify-pacman.sh" >/dev/null <<'VERIFY_EOF'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          ver="$1"
+          pkgrel="$2"
+          # Exercise pacman-repo-sync against the real unmodified ALARM /etc/pacman.conf first.
+          pacman-key --init
+          /usr/local/sbin/pacman-repo-sync
+          /usr/local/sbin/pacman-repo-sync
+          test "$(grep -cF 'Include = /etc/pacman.d/headless-phone.conf' /etc/pacman.conf)" = "1"
+          # Disable network upstream repos while keeping our appended Include for offline pacman verification.
+          sed -i '/^CheckSpace/s/^/#/' /etc/pacman.conf
+          sed -i '/^\[core\]/,/^# headless-phone signed package repository/{ /^# headless-phone/!s/^/#/ }' /etc/pacman.conf
+          pacman --noconfirm --disable-sandbox -Sy
+          info="$(pacman --disable-sandbox -Si headless-phone/headless-btop)"
+          echo "${info}"
+          grep -Fq "Version         : ${ver}-${pkgrel}" <<<"${info}"
+          grep -Fq "Signature" <<<"${info}"
+          pacman --noconfirm --disable-sandbox -S headless-phone/headless-btop
+          out="$(/usr/bin/btop --version)"
+          clean="$(printf '%s\n' "${out}" | sed -E 's/\x1b\[[0-9;]*[[:alpha:]]//g')"
+          echo "${clean}"
+          grep -Eq "^btop version: ${ver}([+[:space:]]|\$)" <<<"${clean}"
+          grep -Fq "GPU_SUPPORT=true" <<<"${clean}"
+          pacman --noconfirm --disable-sandbox -Fy
+          pacman --disable-sandbox -Fl headless-phone/headless-btop | grep -Fq "usr/bin/btop"
+          VERIFY_EOF
+          sudo chmod 0755 "${ROOT_DIR}/verify-pacman.sh"
+
+          sudo unshare --mount --pid --fork --kill-child bash -euo pipefail -c '
+            root="$1"; ver="$2"; pkgrel="$3"
+            mount -t proc proc "$root/proc"
+            mount -t tmpfs -o mode=0755 tmpfs "$root/dev"
+            for dev in null zero random urandom tty full; do
+              touch "$root/dev/$dev"
+              mount --bind "/dev/$dev" "$root/dev/$dev"
+            done
+            mkdir -p "$root/dev/pts" "$root/dev/shm"
+            mount -t devpts -o newinstance,ptmxmode=0666,mode=0620 devpts "$root/dev/pts"
+            mount -t tmpfs tmpfs "$root/dev/shm"
+            ln -s pts/ptmx "$root/dev/ptmx"
+            ln -s /proc/self/fd "$root/dev/fd"
+            ln -s /proc/self/fd/0 "$root/dev/stdin"
+            ln -s /proc/self/fd/1 "$root/dev/stdout"
+            ln -s /proc/self/fd/2 "$root/dev/stderr"
+            mount -t tmpfs tmpfs "$root/tmp"
+            mount -t tmpfs tmpfs "$root/run"
+            exec chroot "$root" /usr/bin/env -i HOME=/root PATH=/usr/local/sbin:/usr/local/bin:/usr/bin \
+              TERM=dumb LANG=C.UTF-8 /bin/bash /verify-pacman.sh "${ver}" "${pkgrel}"
+          ' _ "${ROOT_DIR}" "${BTOP_UPSTREAM_VERSION}" "${BTOP_ARCH_PKGREL}"
+          echo "Verified ephemeral-signed Pacman repo, pacman-repo-sync, and real pacman -Sy/-S/-Fy install."
+
       - name: Upload built arm64 .deb artifact
         uses: actions/upload-artifact@v7
         with:
@@ -231,8 +388,16 @@ jobs:
           retention-days: 14
           if-no-files-found: error
 
+      - name: Upload built aarch64 Arch package artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: pacman-packages-arm64
+          path: out/packages/btop-arch
+          retention-days: 14
+          if-no-files-found: error
+
   sign-and-stage:
-    name: Sign & Stage Production APT Repo
+    name: Sign & Stage Production APT & Pacman Repos
     needs: [build-and-verify]
     if: >-
       !cancelled() &&
@@ -254,6 +419,9 @@ jobs:
     outputs:
       artifact_name: ${{ steps.stage.outputs.artifact_name }}
       inrelease_sha256: ${{ steps.stage.outputs.inrelease_sha256 }}
+      pacman_db_sha256: ${{ steps.stage.outputs.pacman_db_sha256 }}
+      pacman_db_sig_sha256: ${{ steps.stage.outputs.pacman_db_sig_sha256 }}
+      pacman_manifest_sig_sha256: ${{ steps.stage.outputs.pacman_manifest_sig_sha256 }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -265,18 +433,26 @@ jobs:
           name: apt-packages-arm64
           path: out/packages/btop
 
-      - name: Install GPG and APT verification tools
+      - name: Download built aarch64 Arch package artifact
+        if: needs.build-and-verify.result == 'success'
+        uses: actions/download-artifact@v8
+        with:
+          name: pacman-packages-arm64
+          path: out/packages/btop-arch
+
+      - name: Install GPG, APT, and zstd verification tools
         run: |
           set -euo pipefail
           sudo apt-get -o Acquire::Retries=3 update -qq
           sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
-            ca-certificates curl dpkg-dev gnupg debian-archive-keyring python3
+            ca-certificates curl dpkg-dev gnupg debian-archive-keyring python3 zstd
 
-      - name: Sign production APT repository and verify against committed public key
+      - name: Sign production APT & Pacman repositories and verify against committed public key
         id: stage
         env:
           APT_GPG_PRIVATE_KEY: ${{ secrets.APT_GPG_PRIVATE_KEY }}
           INPUT_BOOTSTRAP: ${{ inputs.bootstrap }}
+          INPUT_BOOTSTRAP_PACMAN: ${{ inputs.bootstrap_pacman }}
           INPUT_RENEW_ONLY: ${{ inputs.renew_signatures_only }}
         run: |
           set -euo pipefail
@@ -292,22 +468,27 @@ jobs:
           if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" && "${INPUT_BOOTSTRAP}" == "true" ]]; then
             IS_BOOTSTRAP="true"
           fi
+          IS_BOOTSTRAP_PACMAN="false"
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" && "${INPUT_BOOTSTRAP_PACMAN}" == "true" ]]; then
+            IS_BOOTSTRAP_PACMAN="true"
+          fi
           IS_RENEW_ONLY="false"
           if [[ "${GITHUB_EVENT_NAME}" == "schedule" ]] || \
              [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" && "${INPUT_RENEW_ONLY}" == "true" ]]; then
             IS_RENEW_ONLY="true"
           fi
-          if [[ "${IS_BOOTSTRAP}" == "true" && "${IS_RENEW_ONLY}" == "true" ]]; then
-            echo "ERROR: bootstrap and renew_signatures_only cannot both be true" >&2
+          if [[ "${IS_RENEW_ONLY}" == "true" && ( "${IS_BOOTSTRAP}" == "true" || "${IS_BOOTSTRAP_PACMAN}" == "true" ) ]]; then
+            echo "ERROR: renew_signatures_only cannot be combined with bootstrap or bootstrap_pacman" >&2
             exit 1
           fi
 
           # Keep cleanup path in GPG_WORK_DIR so unsetting GNUPGHOME after signing
           # never triggers an unbound-variable error in the EXIT trap under set -u.
-          GPG_WORK_DIR="$(mktemp -d /tmp/apt-prod-gpg-XXXXXX)"
+          GPG_WORK_DIR="$(mktemp -d /tmp/pkg-prod-gpg-XXXXXX)"
           TEST_APT="$(mktemp -d /tmp/apt-prod-verify-XXXXXX)"
-          LIVE_SNAP="$(mktemp -d /tmp/apt-live-snap-XXXXXX)"
-          trap 'rm -rf "${GPG_WORK_DIR}" "${TEST_APT}" "${LIVE_SNAP}"' EXIT
+          LIVE_APT_SNAP="$(mktemp -d /tmp/apt-live-snap-XXXXXX)"
+          LIVE_PACMAN_SNAP="$(mktemp -d /tmp/pacman-live-snap-XXXXXX)"
+          trap 'rm -rf "${GPG_WORK_DIR}" "${TEST_APT}" "${LIVE_APT_SNAP}" "${LIVE_PACMAN_SNAP}"' EXIT
           chmod 0700 "${GPG_WORK_DIR}"
           export GNUPGHOME="${GPG_WORK_DIR}"
 
@@ -320,49 +501,102 @@ jobs:
           test -n "${FPR}"
 
           PUB_KEY="${PWD}/rootfs/overlay/etc/headless-phone/apt/headless-phone.asc"
-          LIVE_URL="https://dbech.github.io/headless-phone/apt"
+          PACMAN_PUB_KEY="${PWD}/rootfs/arch/overlay/etc/headless-phone/pacman/headless-phone.asc"
+          cmp -s "${PUB_KEY}" "${PACMAN_PUB_KEY}" || {
+            echo "ERROR: committed APT and Pacman public keys diverge!" >&2
+            exit 1
+          }
 
-          BUILD_EXTRA_ARGS=()
+          LIVE_APT_URL="https://dbech.github.io/headless-phone/apt"
+          LIVE_PACMAN_URL="https://dbech.github.io/headless-phone/pacman"
+
+          # --- 1. Fetch & authenticate live APT repo (or verify clean bootstrap) ---
+          APT_EXTRA_ARGS=()
           DEB_INPUT_DIR="${PWD}/out/packages/btop"
 
           if [[ "${IS_BOOTSTRAP}" == "true" ]]; then
             # Refuse bootstrap if a live repo already exists (or on non-404 errors)
             # so pool immutability can never be bypassed accidentally.
-            PROBE_CODE="$(curl -sS -o /dev/null -w '%{http_code}' "${LIVE_URL}/dists/trixie/InRelease" || echo "000")"
+            PROBE_CODE="$(curl -sS -o /dev/null -w '%{http_code}' "${LIVE_APT_URL}/dists/trixie/InRelease" || echo "000")"
             if [[ "${PROBE_CODE}" != "404" ]]; then
-              echo "ERROR: bootstrap=true refused because ${LIVE_URL}/dists/trixie/InRelease returned HTTP ${PROBE_CODE} (expected 404 for uninitialized Pages site)." >&2
+              echo "ERROR: bootstrap=true refused because ${LIVE_APT_URL}/dists/trixie/InRelease returned HTTP ${PROBE_CODE} (expected 404 for uninitialized Pages site)." >&2
               exit 1
             fi
-            echo "Verified initial bootstrap state (HTTP 404 on live InRelease)."
+            echo "Verified initial APT bootstrap state (HTTP 404 on live InRelease)."
           else
-            # Fail-closed authenticated fetch of the currently published repository:
-            # verifies InRelease GPG VALIDSIG, Packages/index SHA-256 & SHA-512,
-            # every published .deb SHA-256, and previous 2 by-hash generations.
+            # Fail-closed authenticated fetch of the currently published APT repository.
             if ! python3 apt/build_repo.py \
-              --fetch-live-url "${LIVE_URL}" \
+              --fetch-live-url "${LIVE_APT_URL}" \
               --public-key "${PUB_KEY}" \
-              --output-dir "${LIVE_SNAP}" \
+              --output-dir "${LIVE_APT_SNAP}" \
               --suite trixie \
               --component main \
               --arch arm64 \
               --retain-by-hash-generations 2; then
-              echo "ERROR: failed to fetch & authenticate live APT repository at ${LIVE_URL}." >&2
+              echo "ERROR: failed to fetch & authenticate live APT repository at ${LIVE_APT_URL}." >&2
               echo "If this is the very first deployment to GitHub Pages, trigger workflow_dispatch with bootstrap=true." >&2
               exit 1
             fi
-            BUILD_EXTRA_ARGS+=(
-              --carry-forward-dir "${LIVE_SNAP}"
-              --existing-packages "${LIVE_SNAP}/dists/trixie/main/binary-arm64/Packages"
+            APT_EXTRA_ARGS+=(
+              --carry-forward-dir "${LIVE_APT_SNAP}"
+              --existing-packages "${LIVE_APT_SNAP}/dists/trixie/main/binary-arm64/Packages"
               --retain-by-hash-generations 2
             )
             if [[ "${IS_RENEW_ONLY}" == "true" ]]; then
-              echo "Signature-renewal mode: re-signing verified published .deb bytes without rebuilding."
-              DEB_INPUT_DIR="${LIVE_SNAP}/debs"
+              echo "Signature-renewal mode (APT): re-signing verified published .deb bytes without rebuilding."
+              DEB_INPUT_DIR="${LIVE_APT_SNAP}/debs"
+            elif [[ "${IS_BOOTSTRAP_PACMAN}" == "true" ]] && \
+                 [[ -f "${LIVE_APT_SNAP}/debs/btop_${BTOP_DEB_VERSION}_arm64.deb" ]]; then
+              echo "Pacman bootstrap mode: preserving live verified APT .deb bytes for btop=${BTOP_DEB_VERSION}."
+              DEB_INPUT_DIR="${LIVE_APT_SNAP}/debs"
             fi
           fi
 
+          # --- 2. Fetch & authenticate live Pacman repo (or verify clean bootstrap) ---
+          PACMAN_EXTRA_ARGS=()
+          PKG_INPUT_DIR="${PWD}/out/packages/btop-arch"
+
+          if [[ "${IS_BOOTSTRAP_PACMAN}" == "true" ]]; then
+            PAC_PROBE="$(curl -sS -o /dev/null -w '%{http_code}' "${LIVE_PACMAN_URL}/aarch64/headless-phone.db" || echo "000")"
+            if [[ "${PAC_PROBE}" != "404" ]]; then
+              echo "ERROR: bootstrap_pacman=true refused because ${LIVE_PACMAN_URL}/aarch64/headless-phone.db returned HTTP ${PAC_PROBE} (expected 404)." >&2
+              exit 1
+            fi
+            echo "Verified initial Pacman bootstrap state (HTTP 404 on live headless-phone.db)."
+            PACMAN_EXTRA_ARGS+=(
+              --recipe-digest-file "${PWD}/out/packages/btop-arch/RECIPE-SHA256.txt"
+            )
+          else
+            if ! python3 pacman/build_repo.py \
+              --fetch-live-url "${LIVE_PACMAN_URL}" \
+              --public-key "${PUB_KEY}" \
+              --output-dir "${LIVE_PACMAN_SNAP}" \
+              --repo-name headless-phone \
+              --arch aarch64 \
+              --retain-prior-versions 4; then
+              echo "ERROR: failed to fetch & authenticate live Pacman repository at ${LIVE_PACMAN_URL}." >&2
+              echo "If this is the very first Pacman deployment to GitHub Pages, trigger workflow_dispatch with bootstrap_pacman=true." >&2
+              exit 1
+            fi
+            PACMAN_EXTRA_ARGS+=(
+              --carry-forward-dir "${LIVE_PACMAN_SNAP}"
+              --retain-prior-versions 4
+            )
+            if [[ "${IS_RENEW_ONLY}" == "true" ]]; then
+              echo "Signature-renewal mode (Pacman): staging verified published .pkg.tar.zst bytes without rebuilding."
+              PKG_INPUT_DIR="${LIVE_PACMAN_SNAP}/pkgs"
+            else
+              PACMAN_EXTRA_ARGS+=(
+                --recipe-digest-file "${PWD}/out/packages/btop-arch/RECIPE-SHA256.txt"
+                --reuse-live-on-matching-recipe
+              )
+            fi
+          fi
+
+          # --- 3. Build & sign both repositories into site/ ---
           rm -rf "${PWD}/site"
-          mkdir -p "${PWD}/site/apt"
+          mkdir -p "${PWD}/site/apt" "${PWD}/site/pacman"
+
           python3 apt/build_repo.py \
             --deb-dir "${DEB_INPUT_DIR}" \
             --output-dir "${PWD}/site/apt" \
@@ -370,12 +604,23 @@ jobs:
             --component main \
             --origin headless-phone \
             --label headless-phone \
-            --repo-url "${LIVE_URL}" \
+            --repo-url "${LIVE_APT_URL}" \
             --public-key "${PUB_KEY}" \
             --gpg-key-id "${FPR}" \
             --gpg-homedir "${GPG_WORK_DIR}" \
             --valid-days 180 \
-            "${BUILD_EXTRA_ARGS[@]}"
+            "${APT_EXTRA_ARGS[@]}"
+
+          python3 pacman/build_repo.py \
+            --pkg-dir "${PKG_INPUT_DIR}" \
+            --output-dir "${PWD}/site/pacman" \
+            --repo-name headless-phone \
+            --arch aarch64 \
+            --repo-url "${LIVE_PACMAN_URL}" \
+            --public-key "${PUB_KEY}" \
+            --gpg-key-id "${FPR}" \
+            --gpg-homedir "${GPG_WORK_DIR}" \
+            "${PACMAN_EXTRA_ARGS[@]}"
 
           # Immediately shred temporary private keyring before verification/upload steps.
           rm -rf "${GPG_WORK_DIR}"
@@ -386,16 +631,26 @@ jobs:
           <html lang="en">
           <head>
           <meta charset="utf-8">
-          <meta http-equiv="refresh" content="0; url=./apt/">
-          <title>headless-phone APT Repository</title>
+          <meta name="viewport" content="width=device-width, initial-scale=1">
+          <title>headless-phone Package Repositories</title>
+          <style>
+            body { font-family: system-ui, -apple-system, sans-serif; max-width: 760px; margin: 2rem auto; padding: 0 1rem; line-height: 1.5; color: #1f2328; }
+            code { background: #f6f8fa; border-radius: 6px; padding: 0.15em 0.35em; font-size: 0.9em; }
+            ul { line-height: 1.9; }
+          </style>
           </head>
           <body>
-          <p>Redirecting to <a href="./apt/">headless-phone APT Repository</a>…</p>
+          <h1>headless-phone Package Repositories</h1>
+          <p>Signed arm64 / aarch64 package repositories for <a href="https://github.com/dbech/headless-phone">dbech/headless-phone</a>:</p>
+          <ul>
+            <li><a href="./apt/"><strong>Debian 13 (trixie) APT Repository</strong></a> (<code>arm64</code>) — Pixel/Qualcomm-aware <code>btop</code></li>
+            <li><a href="./pacman/"><strong>Arch Linux ARM Pacman Repository</strong></a> (<code>aarch64</code>) — Pixel/Qualcomm-aware <code>headless-btop</code></li>
+          </ul>
           </body>
           </html>
           HTML
 
-          # Verify the production signed repository with isolated apt-get against Debian trixie
+          # --- 4. Verify staged production APT repository with isolated apt-get ---
           mkdir -p \
             "${TEST_APT}/etc/apt/apt.conf.d" \
             "${TEST_APT}/etc/apt/keyrings" \
@@ -453,7 +708,6 @@ jobs:
           echo "${POLICY}"
           VERIFY_VER="${BTOP_DEB_VERSION}"
           if [[ "${IS_RENEW_ONLY}" == "true" ]]; then
-            # In renew-only mode, verify the highest published btop version from the live index
             VERIFY_VER="$(awk '/^Package: btop$/{in_b=1; next} /^$/{in_b=0} in_b && /^Version: /{print $2}' \
               "${PWD}/site/apt/dists/trixie/main/binary-arm64/Packages" | sort -V | tail -n 1)"
             test -n "${VERIFY_VER}"
@@ -462,8 +716,21 @@ jobs:
           grep -Fq "${VERIFY_VER} 900" <<<"${POLICY}"
           grep -Fq "file:${PWD}/site/apt" <<<"${POLICY}"
 
+          # --- 5. Verify staged production Pacman repository offline against committed public key ---
+          python3 pacman/build_repo.py \
+            --verify-local-dir "${PWD}/site/pacman" \
+            --repo-name headless-phone \
+            --arch aarch64 \
+            --public-key "${PUB_KEY}"
+
           INRELEASE_SHA256="$(sha256sum "${PWD}/site/apt/dists/trixie/InRelease" | awk '{print $1}')"
+          PACMAN_DB_SHA256="$(sha256sum "${PWD}/site/pacman/aarch64/headless-phone.db" | awk '{print $1}')"
+          PACMAN_DB_SIG_SHA256="$(sha256sum "${PWD}/site/pacman/aarch64/headless-phone.db.sig" | awk '{print $1}')"
+          PACMAN_MANIFEST_SIG_SHA256="$(sha256sum "${PWD}/site/pacman/aarch64/repo-manifest.json.sig" | awk '{print $1}')"
           echo "inrelease_sha256=${INRELEASE_SHA256}" >> "${GITHUB_OUTPUT}"
+          echo "pacman_db_sha256=${PACMAN_DB_SHA256}" >> "${GITHUB_OUTPUT}"
+          echo "pacman_db_sig_sha256=${PACMAN_DB_SIG_SHA256}" >> "${GITHUB_OUTPUT}"
+          echo "pacman_manifest_sig_sha256=${PACMAN_MANIFEST_SIG_SHA256}" >> "${GITHUB_OUTPUT}"
           echo "artifact_name=github-pages-${GITHUB_RUN_ATTEMPT}" >> "${GITHUB_OUTPUT}"
 
       - name: Upload GitHub Pages artifact
@@ -491,35 +758,53 @@ jobs:
         with:
           artifact_name: ${{ needs.sign-and-stage.outputs.artifact_name }}
 
-      - name: Verify live GitHub Pages InRelease matches staged artifact
+      - name: Verify live GitHub Pages APT InRelease & Pacman DB/signatures match staged artifacts
         env:
           EXPECTED_INRELEASE_SHA256: ${{ needs.sign-and-stage.outputs.inrelease_sha256 }}
+          EXPECTED_PACMAN_DB_SHA256: ${{ needs.sign-and-stage.outputs.pacman_db_sha256 }}
+          EXPECTED_PACMAN_DB_SIG_SHA256: ${{ needs.sign-and-stage.outputs.pacman_db_sig_sha256 }}
+          EXPECTED_PACMAN_MANIFEST_SIG_SHA256: ${{ needs.sign-and-stage.outputs.pacman_manifest_sig_sha256 }}
         run: |
           set -euo pipefail
           test -n "${EXPECTED_INRELEASE_SHA256}"
-          LIVE_INRELEASE="https://dbech.github.io/headless-phone/apt/dists/trixie/InRelease"
-          BODY_FILE="$(mktemp /tmp/live-inrelease-XXXXXX)"
-          trap 'rm -f "${BODY_FILE}"' EXIT
-          # GitHub Pages serves Cache-Control: max-age=600 on Fastly edges, so poll up to
-          # 660s (44 x 15s) to cover a recently warmed edge while passing immediately on a miss.
-          MAX_ATTEMPTS=44
-          for attempt in $(seq 1 "${MAX_ATTEMPTS}"); do
-            if ! HTTP_CODE="$(curl -sS --max-time 15 -H 'Cache-Control: no-cache' -o "${BODY_FILE}" -w '%{http_code}' "${LIVE_INRELEASE}?cb=${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${attempt}")"; then
-              HTTP_CODE="000"
-            fi
-            if [[ "${HTTP_CODE}" == "200" ]]; then
-              GOT_SHA256="$(sha256sum "${BODY_FILE}" | awk '{print $1}')"
-              if [[ "${GOT_SHA256}" == "${EXPECTED_INRELEASE_SHA256}" ]]; then
-                echo "Verified live InRelease matches staged SHA-256 (${GOT_SHA256}) on attempt ${attempt}."
-                exit 0
+          test -n "${EXPECTED_PACMAN_DB_SHA256}"
+          test -n "${EXPECTED_PACMAN_DB_SIG_SHA256}"
+          test -n "${EXPECTED_PACMAN_MANIFEST_SIG_SHA256}"
+
+          verify_live_sha() {
+            local label="$1" url="$2" expected="$3"
+            local body_file
+            body_file="$(mktemp /tmp/live-verify-XXXXXX)"
+            # GitHub Pages serves Cache-Control: max-age=600 on Fastly edges, so poll up to
+            # 660s (44 x 15s) to cover a recently warmed edge while passing immediately on a miss.
+            local max_attempts=44
+            for attempt in $(seq 1 "${max_attempts}"); do
+              local http_code
+              if ! http_code="$(curl -sS --max-time 15 -H 'Cache-Control: no-cache' -o "${body_file}" -w '%{http_code}' "${url}?cb=${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${attempt}")"; then
+                http_code="000"
               fi
-              echo "Attempt ${attempt}/${MAX_ATTEMPTS}: live InRelease SHA-256 ${GOT_SHA256} != expected ${EXPECTED_INRELEASE_SHA256} (waiting for CDN propagation)..."
-            else
-              echo "Attempt ${attempt}/${MAX_ATTEMPTS}: live InRelease returned HTTP ${HTTP_CODE} (waiting for Pages propagation)..."
-            fi
-            if [[ "${attempt}" -lt "${MAX_ATTEMPTS}" ]]; then
-              sleep 15
-            fi
-          done
-          echo "ERROR: live ${LIVE_INRELEASE} did not match staged SHA-256 ${EXPECTED_INRELEASE_SHA256} within 660s." >&2
-          exit 1
+              if [[ "${http_code}" == "200" ]]; then
+                local got_sha
+                got_sha="$(sha256sum "${body_file}" | awk '{print $1}')"
+                if [[ "${got_sha}" == "${expected}" ]]; then
+                  echo "Verified live ${label} matches staged SHA-256 (${got_sha}) on attempt ${attempt}."
+                  rm -f "${body_file}"
+                  return 0
+                fi
+                echo "Attempt ${attempt}/${max_attempts}: live ${label} SHA-256 ${got_sha} != expected ${expected} (waiting for CDN propagation)..."
+              else
+                echo "Attempt ${attempt}/${max_attempts}: live ${label} returned HTTP ${http_code} (waiting for Pages propagation)..."
+              fi
+              if [[ "${attempt}" -lt "${max_attempts}" ]]; then
+                sleep 15
+              fi
+            done
+            rm -f "${body_file}"
+            echo "ERROR: live ${url} did not match staged SHA-256 ${expected} within 660s." >&2
+            return 1
+          }
+
+          verify_live_sha "APT InRelease" "https://dbech.github.io/headless-phone/apt/dists/trixie/InRelease" "${EXPECTED_INRELEASE_SHA256}"
+          verify_live_sha "Pacman headless-phone.db" "https://dbech.github.io/headless-phone/pacman/aarch64/headless-phone.db" "${EXPECTED_PACMAN_DB_SHA256}"
+          verify_live_sha "Pacman headless-phone.db.sig" "https://dbech.github.io/headless-phone/pacman/aarch64/headless-phone.db.sig" "${EXPECTED_PACMAN_DB_SIG_SHA256}"
+          verify_live_sha "Pacman repo-manifest.json.sig" "https://dbech.github.io/headless-phone/pacman/aarch64/repo-manifest.json.sig" "${EXPECTED_PACMAN_MANIFEST_SIG_SHA256}"
