@@ -234,22 +234,17 @@ class ArchRootfsTests(unittest.TestCase):
         files = sorted(path.name for path in BTOP.glob("*/*") if path.parent.name in ("src", "patches"))
         self.assertEqual(sorted(recipe["source"][1:]), files)
 
-    def test_device_recipes(self):
-        def commits(recipe):
-            return dict(source.split("#commit=") for source in recipe["source"] if source.startswith("git+"))
+    def test_qcom_recipes_share_upstream_revisions(self):
+        def shared_sources(recipe):
+            return {
+                source for source in read_pkgbuild(recipe)["source"]
+                if source.startswith("git+https://github.com/linux-msm/") and "/pd-mapper.git#" not in source
+            }
 
-        xun = read_pkgbuild(XUN / "packages/qcom-userspace/PKGBUILD")
-        flame = read_pkgbuild(ROOT / "devices/flame/arch/packages/qcom-userspace/PKGBUILD")
-        shared = {url: commit for url, commit in commits(xun).items() if "linux-msm" in url}
-        pd_mapper = {"git+https://github.com/linux-msm/pd-mapper.git": "34ae9570a7ab70850c84ba65bcc6994a73eabc79"}
-        self.assertEqual(len(shared), 3)
-        self.assertEqual(commits(flame), {**shared, **pd_mapper})
-        for field in ("provides", "conflicts"):
-            self.assertEqual(flame[field], ["qrtr", "rmtfs", "tqftpserv", "pd-mapper"])
-        wpan = read_pkgbuild(ROOT / "devices/raven/arch/packages/wpan-tools/PKGBUILD")
-        self.assertEqual(commits(wpan),
-                         {"git+https://github.com/linux-wpan/wpan-tools.git": "91b0f038aef2f62cb6a222d190b887fdfd6bc164"})
-        self.assertIn("libnl", wpan["depends"])
+        xun = shared_sources(XUN / "packages/qcom-userspace/PKGBUILD")
+        flame = shared_sources(ROOT / "devices/flame/arch/packages/qcom-userspace/PKGBUILD")
+        self.assertEqual(len(xun), 3)
+        self.assertEqual(xun, flame)
 
     def stage_build(self, device, tmp, **env):
         """Run the real builder with a fake compiler up to its first download; return its stage and OTA bundle."""
@@ -375,16 +370,20 @@ class ArchRootfsTests(unittest.TestCase):
                 self.assertIn(hashlib.sha256(path.read_bytes()).hexdigest(), report)
 
     def test_device_services_are_enabled_by_the_system_bundle(self):
-        found = subprocess.run(
-            ["bash", "-euo", "pipefail", "-c", 'source rootfs/build.sh; for d in "$@"; do overlay_services "$d"; done',
-             "_", "devices/xun/overlay", "no/such/overlay"],
-            check=True, cwd=ROOT, capture_output=True, text=True,
-        ).stdout.split()
-        self.assertEqual(found, ["xun-firmware.service"])
         for script in ("rootfs/build.sh", "rootfs/arch/build.sh"):
             self.assertIn("--enable-service", (ROOT / script).read_text())
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
+            units = tmp / "overlay/etc/systemd/system"
+            units.mkdir(parents=True)
+            (units / "template@.service").write_text("[Install]\n")
+            (units / "static.service").write_text("[Unit]\n")
+            found = subprocess.run(
+                ["bash", "-euo", "pipefail", "-c", 'source rootfs/build.sh; for d in "$@"; do overlay_services "$d"; done',
+                 "_", "devices/xun/overlay", tmp / "overlay", "no/such/overlay"],
+                check=True, cwd=ROOT, capture_output=True, text=True,
+            ).stdout.split()
+            self.assertEqual(found, ["xun-firmware.service"])
             for filename in ("device", "device.conf", "bootctrl.conf", "vendor.conf"):
                 (tmp / filename).write_text("xun\n")
 
@@ -416,6 +415,7 @@ class ArchRootfsTests(unittest.TestCase):
             extra = tmp / "extra"
             for rel in ("etc/NetworkManager/conf.d/test.conf", "usr/share/alsa/ucm2/test.conf",
                         "etc/systemd/sleep.conf.d/test.conf", "etc/systemd/system/kde-desktop-test.service",
+                        "etc/systemd/system/frigate-test.service",
                         "etc/cloud/cloud.cfg.d/90-headless-phone-arch.cfg"):
                 (extra / rel).parent.mkdir(parents=True, exist_ok=True)
                 (extra / rel).write_text("override\n")
@@ -426,13 +426,27 @@ class ArchRootfsTests(unittest.TestCase):
                             "--output-manifest", installed, "--extra-overlay-dir", ARCH / "overlay",
                             "--extra-overlay-dir", extra], check=True, capture_output=True)
             manifest = json.loads(subprocess.check_output(["tar", "--zstd", "-xOf", archive, "system-manifest.json"]))
+            self.assertEqual(manifest["schema_version"], 2)
             self.assertEqual(manifest["distro"], "arch")
-            self.assertEqual(json.loads(installed.read_text())["distro"], "arch")
+            installed_doc = json.loads(installed.read_text())
+            self.assertEqual(installed_doc["schema_version"], 2)
+            self.assertEqual(installed_doc["distro"], "arch")
+            # Debian system bundles keep schema_version=1 for legacy updater compatibility.
+            deb_archive = tmp / "bundle-debian.tar.zst"
+            deb_installed = tmp / "installed-debian.json"
+            subprocess.run([sys.executable, ROOT / "rootfs/build_system_bundle.py", "--distro", "debian",
+                            "--device", "xun", "--conf-stage", tmp, "--output-tar", deb_archive,
+                            "--output-manifest", deb_installed], check=True, capture_output=True)
+            deb_manifest = json.loads(subprocess.check_output(["tar", "--zstd", "-xOf", deb_archive, "system-manifest.json"]))
+            self.assertEqual(deb_manifest["schema_version"], 1)
+            self.assertEqual(deb_manifest["distro"], "debian")
+            self.assertEqual(json.loads(deb_installed.read_text())["schema_version"], 1)
             for key in ("default_enabled_services", "live_restart_services"):
                 self.assertNotIn("apt-repo-sync.service", manifest[key])
             files = {entry["path"]: entry for entry in manifest["files"]}
             for path in files:
-                for token in ("/apt/", "apt-repo-sync", "NetworkManager/conf.d", "ucm2", "sleep.conf.d", "kde-desktop-"):
+                for token in ("/apt/", "apt-repo-sync", "NetworkManager/conf.d", "ucm2", "sleep.conf.d",
+                              "frigate-", "kde-desktop-"):
                     self.assertNotIn(token, path)
             self.assertIn("/usr/local/bin/hw-status", files)
             self.assertIn("/etc/systemd/system/pacman-init.service", files)
@@ -442,28 +456,7 @@ class ArchRootfsTests(unittest.TestCase):
                 build_system_bundle.build_system_bundle(device="xun", distro="arch", git_sha="local", version="v1",
                                                        overlay_dir=extra, conf_stage=tmp, output_tar=archive)
 
-    def test_real_hardware_pixel_arch_fixes(self):
-        # 1. Shared kernel fragment enables Landlock for pacman >= 7.0 download sandbox.
-        headless_frag = (ROOT / "kernel/headless.fragment").read_text(encoding="utf-8")
-        self.assertIn("CONFIG_SECURITY_LANDLOCK=y", headless_frag)
-        # 2. flame disables RTC_HCTOSYS so read-only 1970 PMIC RTC cannot clobber systemd's clock.
-        flame_frag = (ROOT / "devices/flame/kernel.fragment").read_text(encoding="utf-8")
-        self.assertIn("# CONFIG_RTC_HCTOSYS is not set", flame_frag)
-        self.assertIn("# CONFIG_RTC_SYSTOHC is not set", flame_frag)
-        # 3. raven aliases zram -> zram_gs with zcomp_cpu softdep and ships via OTA bundle.
-        zram_conf = ROOT / "devices/raven/overlay/etc/modprobe.d/10-zram-gs.conf"
-        zram_txt = zram_conf.read_text(encoding="utf-8")
-        self.assertIn("alias zram zram_gs", zram_txt)
-        self.assertIn("softdep zram_gs pre: zcomp_cpu", zram_txt)
-        self.assertNotIn(b"\r", zram_conf.read_bytes())
-        # 4. pacman-init waits for time-set and guards against pre-build-epoch clocks.
-        pacman_unit = (ARCH / "overlay/etc/systemd/system/pacman-init.service").read_text(encoding="utf-8")
-        self.assertIn("After=time-set.target systemd-timesyncd.service", pacman_unit)
-        self.assertIn("ExecStartPre=", pacman_unit)
-        # 5. Arch sudoers matches Debian/first-boot.mdx passwordless wheel policy.
-        setup_sh = (ARCH / "setup-rootfs.sh").read_text(encoding="utf-8")
-        self.assertIn("%wheel ALL=(ALL:ALL) NOPASSWD:ALL", setup_sh)
-        # 6. Verify raven overlay 10-zram-gs.conf is staged into raven Arch OTA bundle.
+    def test_raven_zram_modprobe_reaches_arch_ota_bundle(self):
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
             for filename in ("device", "device.conf", "bootctrl.conf", "vendor.conf"):

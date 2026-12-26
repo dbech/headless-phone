@@ -16,6 +16,8 @@
 *.cfg text eol=lf
 *.boot text eol=lf
 *.patch text eol=lf
+# Preserve unified-diff context prefixes and git format-patch signature separators.
+devices/xun/**/*.patch whitespace=-space-before-tab,-trailing-space
 *.dts text eol=lf
 *.mjs text eol=lf
 *.m4 text eol=lf

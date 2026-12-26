@@ -473,8 +473,8 @@ export function validateHeadlessConfig(
   }
 
   if (cfg.wifiEnabled) {
-    const ssid = cfg.wifiSsid.trim();
     const isAp = cfg.wifiMode === "ap";
+    const ssid = isAp ? cfg.wifiSsid.trim() : cfg.wifiSsid;
     if (cfg.wifiMode !== "client" && cfg.wifiMode !== "ap") {
       errors.push(`Unsupported Wi-Fi mode: '${String(cfg.wifiMode)}'.`);
     }

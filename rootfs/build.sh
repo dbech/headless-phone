@@ -116,7 +116,9 @@ load_device_profile() {
   fi
   # shellcheck source=/dev/null
   source "${DEVICE_ENV}"
-  if [[ " ${SUPPORTED_DISTROS:-debian} " != *" ${DISTRO} "* && "${ALLOW_UNSUPPORTED_DISTRO:-0}" != 1 ]]; then
+  local _supported_distros
+  _supported_distros="$(printf '%s' "${SUPPORTED_DISTROS:-debian}" | tr '\t\n' '  ')"
+  if [[ " ${_supported_distros} " != *" ${DISTRO} "* && "${ALLOW_UNSUPPORTED_DISTRO:-0}" != 1 ]]; then
     echo "ERROR: ${DEVICE} does not support distro '${DISTRO}' (supported: ${SUPPORTED_DISTROS:-debian})" >&2
     exit 1
   fi

@@ -73,6 +73,10 @@ it("selects Arch separately from verified Debian, resets KDE and requires consen
         rootfs: { name: "userdata-fixture.simg.zst", size: 256 },
         archRootfs: { name: "userdata-fixture-arch.simg.zst", size: 256 },
       },
+      raven: {
+        bootBundle: { name: "headless-phone-boot-raven.tar.zst", size: 128 },
+        rootfs: { name: "userdata-raven.simg.zst", size: 256 },
+      },
     },
   };
   vi.stubGlobal("fetch", async (url: string) => Response.json(
@@ -161,6 +165,30 @@ it("selects Arch separately from verified Debian, resets KDE and requires consen
     expect(debDialog.queryByText(/--slot a/)).toBeNull();
     fireEvent.click(debDialog.getByRole("button", { name: "Close" }));
 
+    // Attesting vbmeta skip on slot 'a' under Arch and then switching OS back to Debian
+    // (which resets targetSlot to 'b') must clear vbmetaAttested before Continue to Install unlocks.
+    fireEvent.click(screen.getByText("Image options"));
+    fireEvent.change(screen.getByLabelText(/Verified Boot/), { target: { value: "skip" } });
+    fireEvent.change(screen.getByLabelText("Operating system"), { target: { value: "arch" } });
+    fireEvent.click(screen.getByRole("button", { name: /Continue to Connect/ }));
+    fireEvent.click(screen.getByRole("radio", { name: /^a$/ }));
+    const vbmetaCheckA = screen.getByLabelText(/AVB verification is already disabled on slot/) as HTMLInputElement;
+    expect(vbmetaCheckA.checked).toBe(false);
+    fireEvent.click(vbmetaCheckA);
+    expect(vbmetaCheckA.checked).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: /^Back$/ }));
+    fireEvent.change(screen.getByLabelText("Operating system"), { target: { value: "debian" } });
+    fireEvent.click(screen.getByRole("button", { name: /Continue to Connect/ }));
+    expect((screen.getByRole("radio", { name: /^b\b/ }) as HTMLInputElement).checked).toBe(true);
+    const vbmetaCheckB = screen.getByLabelText(/AVB verification is already disabled on slot/) as HTMLInputElement;
+    expect(vbmetaCheckB.checked).toBe(false);
+    fireEvent.click(screen.getByLabelText(/Installing erases all data/));
+    const installBtn = screen.getByRole("button", { name: /Continue to Install/ }) as HTMLButtonElement;
+    expect(installBtn.disabled).toBe(true);
+    fireEvent.click(vbmetaCheckB);
+    expect(installBtn.disabled).toBe(false);
+    fireEvent.click(screen.getByRole("button", { name: /^Back$/ }));
+
     // Boot-only Arch CLI export without a confirmed live slot still requires TEST_SLOT and notes experimental Arch
     const livePhone = screen.getByLabelText("Phone");
     fireEvent.change(livePhone, { target: { value: "pdx223" } });
@@ -173,6 +201,21 @@ it("selects Arch separately from verified Debian, resets KDE and requires consen
     expect(bootOnlyDialog.getByText(/--slot "\$TEST_SLOT"/)).toBeTruthy();
     expect(bootOnlyDialog.getByText(/WARNING: Arch Linux ARM on fixture is experimental; boot-only/)).toBeTruthy();
     fireEvent.click(bootOnlyDialog.getByRole("button", { name: "Close" }));
+
+    // Selecting Arch on a Debian-only release suppresses release CLI commands; local mode requires TEST_SLOT offline
+    fireEvent.change(livePhone, { target: { value: "raven" } });
+    fireEvent.click(screen.getByLabelText(/Boot images only/i)); // uncheck boot-only
+    fireEvent.change(screen.getByLabelText("Operating system"), { target: { value: "arch" } });
+    fireEvent.click(screen.getByRole("button", { name: /Export for CLI/ }));
+    const missingRelDialog = within(screen.getByRole("dialog"));
+    expect(missingRelDialog.getByText(/does not include an Arch Linux ARM rootfs for raven/)).toBeTruthy();
+    expect(missingRelDialog.queryByRole("heading", { name: "Commands" })).toBeNull();
+    fireEvent.click(missingRelDialog.getByRole("button", { name: "Close" }));
+    fireEvent.click(screen.getByRole("switch", { name: /Use local image files/i }));
+    fireEvent.click(screen.getByRole("button", { name: /Export for CLI/ }));
+    const verifiedArchLocalDialog = within(screen.getByRole("dialog"));
+    expect(verifiedArchLocalDialog.getByText(/--slot "\$TEST_SLOT"/)).toBeTruthy();
+    fireEvent.click(verifiedArchLocalDialog.getByRole("button", { name: "Close" }));
   } finally {
     DEVICE_CATALOG.devices = catalog;
   }

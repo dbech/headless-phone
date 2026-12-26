@@ -328,6 +328,10 @@ def parse_supported_distros(raw: str | None) -> list[str]:
             )
     if len(set(tokens)) != len(tokens):
         raise ValueError(f"SUPPORTED_DISTROS lists a distro more than once: {text!r}")
+    if tokens[0] != "debian":
+        raise ValueError(
+            f"SUPPORTED_DISTROS must list 'debian' first as the default OS (got {text!r})"
+        )
     return tokens
 
 
@@ -655,6 +659,71 @@ def validate_hardware_verification_record(
             else "when cross-slot OTA switching is disabled",
         )
 
+    errors.extend(
+        _validate_boot_chain_hashes(
+            record,
+            codename=codename,
+            is_ab=is_ab,
+            bootctrl_backend=bootctrl_backend,
+            allowed_abl_sha256=allowed_abl_sha256,
+            allowed_xbl_sha256=allowed_xbl_sha256,
+            source_label=source_label,
+        )
+    )
+
+    if is_ab:
+        if bootctrl_backend != "none":
+            if not allowed_bootloaders:
+                errors.append(
+                    f"{source_label}: verified device '{codename}' with BOOTCTRL_BACKEND={bootctrl_backend!r} "
+                    "must pin at least one tested bootloader in BOOTCTRL_ALLOW_BOOTLOADERS"
+                )
+            if allowed_bootloaders and tested_bootloaders:
+                allowed_set = set(allowed_bootloaders)
+                tested_set = set(tested_bootloaders)
+                if allowed_set != tested_set:
+                    untested = sorted(allowed_set - tested_set)
+                    missing_in_env = sorted(tested_set - allowed_set)
+                    detail = []
+                    if untested:
+                        detail.append(f"untested in BOOTCTRL_ALLOW_BOOTLOADERS: {untested}")
+                    if missing_in_env:
+                        detail.append(f"recorded in bootloader_versions but absent from device.env: {missing_in_env}")
+                    errors.append(
+                        f"{source_label}: BOOTCTRL_ALLOW_BOOTLOADERS must exactly match hardware-tested "
+                        f"bootloader_versions ({'; '.join(detail)})"
+                    )
+        else:
+            if allowed_bootloaders:
+                errors.append(
+                    f"{source_label}: device '{codename}' uses BOOTCTRL_BACKEND='none' "
+                    "so BOOTCTRL_ALLOW_BOOTLOADERS must be empty"
+                )
+    else:
+        if bootctrl_backend != "none":
+            errors.append(
+                f"{source_label}: non-A/B device '{codename}' must use BOOTCTRL_BACKEND='none' (got {bootctrl_backend!r})"
+            )
+        if allowed_bootloaders:
+            errors.append(
+                f"{source_label}: non-A/B device '{codename}' must keep BOOTCTRL_ALLOW_BOOTLOADERS empty"
+            )
+
+    return errors
+
+
+def _validate_boot_chain_hashes(
+    record: dict[str, Any],
+    *,
+    codename: str,
+    is_ab: bool,
+    bootctrl_backend: str,
+    allowed_abl_sha256: list[str] | None,
+    allowed_xbl_sha256: list[str] | None,
+    source_label: str,
+) -> list[str]:
+    """Validate paired ordered ABL/XBL SHA-256 allowlists against a hardware attestation."""
+    errors: list[str] = []
     abl_hashes_env = list(allowed_abl_sha256 or [])
     for idx, h in enumerate(abl_hashes_env):
         if not ABL_SHA256_RE.fullmatch(h):
@@ -699,26 +768,6 @@ def validate_hardware_verification_record(
 
     if is_ab:
         if bootctrl_backend != "none":
-            if not allowed_bootloaders:
-                errors.append(
-                    f"{source_label}: verified device '{codename}' with BOOTCTRL_BACKEND={bootctrl_backend!r} "
-                    "must pin at least one tested bootloader in BOOTCTRL_ALLOW_BOOTLOADERS"
-                )
-            if allowed_bootloaders and tested_bootloaders:
-                allowed_set = set(allowed_bootloaders)
-                tested_set = set(tested_bootloaders)
-                if allowed_set != tested_set:
-                    untested = sorted(allowed_set - tested_set)
-                    missing_in_env = sorted(tested_set - allowed_set)
-                    detail = []
-                    if untested:
-                        detail.append(f"untested in BOOTCTRL_ALLOW_BOOTLOADERS: {untested}")
-                    if missing_in_env:
-                        detail.append(f"recorded in bootloader_versions but absent from device.env: {missing_in_env}")
-                    errors.append(
-                        f"{source_label}: BOOTCTRL_ALLOW_BOOTLOADERS must exactly match hardware-tested "
-                        f"bootloader_versions ({'; '.join(detail)})"
-                    )
             if abl_hashes_env or tested_abl_hashes or xbl_hashes_env or tested_xbl_hashes:
                 if abl_hashes_env != tested_abl_hashes:
                     errors.append(
@@ -736,32 +785,16 @@ def validate_hardware_verification_record(
                     errors.append(
                         f"{source_label}: abl_sha256 and xbl_sha256 must have the same number of paired entries"
                     )
-        else:
-            if allowed_bootloaders:
-                errors.append(
-                    f"{source_label}: device '{codename}' uses BOOTCTRL_BACKEND='none' "
-                    "so BOOTCTRL_ALLOW_BOOTLOADERS must be empty"
-                )
-            if abl_hashes_env or tested_abl_hashes or xbl_hashes_env or tested_xbl_hashes:
-                errors.append(
-                    f"{source_label}: device '{codename}' uses BOOTCTRL_BACKEND='none' "
-                    "so BOOTCTRL_ALLOW_ABL_SHA256, BOOTCTRL_ALLOW_XBL_SHA256, abl_sha256, and xbl_sha256 must be empty"
-                )
-    else:
-        if bootctrl_backend != "none":
+        elif abl_hashes_env or tested_abl_hashes or xbl_hashes_env or tested_xbl_hashes:
             errors.append(
-                f"{source_label}: non-A/B device '{codename}' must use BOOTCTRL_BACKEND='none' (got {bootctrl_backend!r})"
+                f"{source_label}: device '{codename}' uses BOOTCTRL_BACKEND='none' "
+                "so BOOTCTRL_ALLOW_ABL_SHA256, BOOTCTRL_ALLOW_XBL_SHA256, abl_sha256, and xbl_sha256 must be empty"
             )
-        if allowed_bootloaders:
-            errors.append(
-                f"{source_label}: non-A/B device '{codename}' must keep BOOTCTRL_ALLOW_BOOTLOADERS empty"
-            )
-        if abl_hashes_env or tested_abl_hashes or xbl_hashes_env or tested_xbl_hashes:
-            errors.append(
-                f"{source_label}: non-A/B device '{codename}' must keep BOOTCTRL_ALLOW_ABL_SHA256, "
-                "BOOTCTRL_ALLOW_XBL_SHA256, abl_sha256, and xbl_sha256 empty"
-            )
-
+    elif abl_hashes_env or tested_abl_hashes or xbl_hashes_env or tested_xbl_hashes:
+        errors.append(
+            f"{source_label}: non-A/B device '{codename}' must keep BOOTCTRL_ALLOW_ABL_SHA256, "
+            "BOOTCTRL_ALLOW_XBL_SHA256, abl_sha256, and xbl_sha256 empty"
+        )
     return errors
 
 
@@ -805,6 +838,8 @@ def validate_arch_verification_record(
     allowed_bootloaders: list[str],
     is_ab: bool,
     source_label: str,
+    allowed_abl_sha256: list[str] | None = None,
+    allowed_xbl_sha256: list[str] | None = None,
 ) -> list[str]:
     """Validate the `distros.arch` attestation required by ARCH_VERIFICATION_STATUS='verified'.
 
@@ -880,6 +915,17 @@ def validate_arch_verification_record(
             f"{label}: BOOTCTRL_ALLOW_BOOTLOADERS {sorted(allowed_bootloaders)} must exactly match "
             f"hardware-tested bootloader_versions {sorted(tested_bootloaders)}"
         )
+    errors.extend(
+        _validate_boot_chain_hashes(
+            arch,
+            codename=codename,
+            is_ab=is_ab,
+            bootctrl_backend=bootctrl_backend,
+            allowed_abl_sha256=allowed_abl_sha256,
+            allowed_xbl_sha256=allowed_xbl_sha256,
+            source_label=label,
+        )
+    )
     return errors
 
 
@@ -1127,6 +1173,8 @@ def validate_device_profile_dir(
                     allowed_bootloaders=allowed_bootloaders,
                     is_ab=is_ab,
                     source_label=str(hw_ver_path),
+                    allowed_abl_sha256=allowed_abl_sha256,
+                    allowed_xbl_sha256=allowed_xbl_sha256,
                 )
             )
         else:
@@ -1140,8 +1188,12 @@ def validate_device_profile_dir(
     return errors
 
 
-def validate_docs_device_tables(repo_root: pathlib.Path, statuses: dict[str, str]) -> list[str]:
-    """Ensure README.md and docs-site overview never label an experimental device as Verified."""
+def validate_docs_device_tables(
+    repo_root: pathlib.Path,
+    statuses: dict[str, str],
+    arch_statuses: dict[str, str] | None = None,
+) -> list[str]:
+    """Ensure README.md and docs-site overview never label an experimental device or OS as Verified."""
     errors: list[str] = []
     targets = (
         repo_root / "README.md",
@@ -1155,6 +1207,35 @@ def validate_docs_device_tables(repo_root: pathlib.Path, statuses: dict[str, str
             if not stripped.startswith("|"):
                 continue
             cells = [c.strip() for c in stripped.strip("|").split("|")]
+            if arch_statuses is not None and len(cells) >= 2:
+                os_label = " ".join(cells[0].replace("*", "").replace("_", "").replace("`", "").split()).lower()
+                if os_label == "arch linux arm":
+                    # A semicolon separates device groups with independent status labels.
+                    for cell_text in cells[1].split(";"):
+                        cell_norm = " ".join(cell_text.replace("*", "").replace("_", "").split()).lower()
+                        has_verified_lbl = any(
+                            re.search(rf"\b{re.escape(lbl)}\b", cell_norm) for lbl in DOCS_VERIFIED_STATUS_LABELS
+                        )
+                        has_exp_lbl = any(
+                            re.search(rf"\b{re.escape(lbl)}\b", cell_norm) for lbl in DOCS_EXPERIMENTAL_STATUS_LABELS
+                        )
+                        claims_verified = has_verified_lbl or not has_exp_lbl
+                        listed_devs = list(dict.fromkeys(re.findall(r"`([a-z0-9][a-z0-9._-]*)`", cell_text)))
+                        for known_dev in sorted(set(statuses) | set(arch_statuses)):
+                            if known_dev not in listed_devs and re.search(rf"\b{re.escape(known_dev)}\b", cell_norm):
+                                listed_devs.append(known_dev)
+                        for dev in listed_devs:
+                            if dev not in arch_statuses:
+                                errors.append(
+                                    f"{doc_path}:{line_no}: Arch Linux ARM table lists '{dev}', "
+                                    "which does not declare 'arch' in SUPPORTED_DISTROS"
+                                )
+                            elif claims_verified and arch_statuses[dev] != "verified":
+                                errors.append(
+                                    f"{doc_path}:{line_no}: Arch Linux ARM table claims '{dev}' is verified, "
+                                    f"but devices/{dev}/device.env has ARCH_VERIFICATION_STATUS={arch_statuses[dev]!r}"
+                                )
+                    continue
             if len(cells) < 4:
                 continue
             codename_cell = cells[1].strip("` ")
@@ -1178,6 +1259,15 @@ def validate_docs_device_tables(repo_root: pathlib.Path, statuses: dict[str, str
                         f"devices/{codename_cell}/device.env but table claims {cells[3]!r} "
                         f"(expected one of {sorted(DOCS_EXPERIMENTAL_STATUS_LABELS)})"
                     )
+            if arch_statuses is not None and len(cells) >= 5:
+                notes_norm = " ".join(cells[4].replace("*", "").replace("_", "").split()).lower()
+                if "arch linux arm" in notes_norm and "experimental" not in notes_norm:
+                    if arch_statuses.get(codename_cell) != "verified":
+                        errors.append(
+                            f"{doc_path}:{line_no}: device '{codename_cell}' Notes mention 'Arch Linux ARM' "
+                            f"without an experimental qualifier, but ARCH_VERIFICATION_STATUS="
+                            f"{arch_statuses.get(codename_cell)!r}"
+                        )
     return errors
 
 
@@ -1368,8 +1458,9 @@ def validate_repo_devices(
                 summary.append((ddir.name, "<parse-error>"))
 
     statuses = dict(summary)
-    all_errors.extend(validate_docs_device_tables(repo_root, statuses))
-    all_errors.extend(validate_ci_default_matrices(repo_root, statuses))
+    arch_statuses = collect_arch_statuses(repo_root)
+    all_errors.extend(validate_docs_device_tables(repo_root, statuses, arch_statuses=arch_statuses))
+    all_errors.extend(validate_ci_default_matrices(repo_root, statuses, arch_statuses=arch_statuses))
     return all_errors, summary
 
 

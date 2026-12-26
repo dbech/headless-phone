@@ -213,11 +213,12 @@ export function buildFlashPyNodeYaml(
   if (cfg.disablePasswordAuth) {
     lines.push("disable_password_auth: true");
   }
-  if (cfg.wifiEnabled && cfg.wifiSsid.trim()) {
+  const wifiSsid = cfg.wifiMode === "ap" ? cfg.wifiSsid.trim() : cfg.wifiSsid;
+  if (cfg.wifiEnabled && wifiSsid) {
     if (cfg.wifiMode === "ap") {
       lines.push(`wifi_mode: ${yamlScalar("ap")}`);
     }
-    lines.push(`wifi_ssid: ${yamlScalar(cfg.wifiSsid.trim())}`);
+    lines.push(`wifi_ssid: ${yamlScalar(wifiSsid)}`);
     if (cfg.wifiMode === "ap" || cfg.wifiSecurity !== "wpa2") {
       lines.push(`wifi_security: ${yamlScalar(cfg.wifiSecurity)}`);
     }
@@ -328,10 +329,19 @@ export function buildFlashPyCliCommands(params: {
   let stepNum = 1;
   let bootDirArg = '"$BOOT_DIR"';
 
+  const imageName = params.distro === "arch" ? `${device}-arch` : device;
+  const rootfsSubdir = params.distro === "arch" ? "rootfs-arch" : "rootfs";
   if (!isLocal) {
+    const requiredFiles = [
+      `headless-phone-boot-${device}.tar.zst`,
+      ...(includeUserdata ? [`userdata-${imageName}.simg.zst`] : []),
+    ];
     cmds.push(
-      `# ${stepNum}. Verify release checksums and extract matched boot bundle into a fresh staging directory`,
-      "sha256sum -c --ignore-missing SHA256SUMS.txt",
+      `# ${stepNum}. Verify exact SHA-256 digests for required release assets and extract matched boot bundle`,
+      `for f in ${requiredFiles.map(shellQuote).join(" ")}; do`,
+      `  line="$(TARGET_FILE="$f" awk '{ sub(/\\r$/, ""); h=substr($0, 1, 64); s=substr($0, 65, 2); n=substr($0, 67); f=ENVIRON["TARGET_FILE"]; if (length(h) == 64 && h ~ /^[0-9a-fA-F]+$/ && (s == "  " || s == " *") && (n == f || n == "./" f)) { print; found=1; exit 0 } } END { if (!found) exit 1 }' SHA256SUMS.txt)" || { echo "ERROR: missing SHA-256 digest for $f in SHA256SUMS.txt" >&2; exit 1; }`,
+      `  printf '%s\\n' "$line" | sha256sum -c -`,
+      "done",
       `BOOT_DIR="$(mktemp -d "./boot-${device}-XXXXXX")"`,
       `tar --zstd -xf headless-phone-boot-${device}.tar.zst -C "$BOOT_DIR"/`
     );
@@ -375,12 +385,11 @@ export function buildFlashPyCliCommands(params: {
     }
     stepNum += 1;
   } else {
-    bootDirArg = `out/${device}`;
-    cmds.push(`# ${stepNum}. Point --boot-dir at your local build directory (e.g. out/${device})`);
+    bootDirArg = `out/${device}/boot`;
+    cmds.push(`# ${stepNum}. Point --boot-dir at your local build directory (e.g. out/${device}/boot)`);
     stepNum += 1;
   }
 
-  const imageName = params.distro === "arch" ? `${device}-arch` : device;
   let userdataArg = "";
   if (includeUserdata) {
     if (!isLocal) {
@@ -438,10 +447,12 @@ export function buildFlashPyCliCommands(params: {
           `# ${stepNum}. Prepare your local rootfs image (.simg.zst -> .simg, or raw .ext4 for --config)`
         );
         if (customize) {
-          cmds.push(`# simg2img out/${device}/userdata-${imageName}.simg rootfs-${imageName}.ext4`);
-          userdataArg = ` \\\n  --userdata rootfs-${imageName}.ext4 \\\n  --config node.yaml`;
+          cmds.push(
+            `# Local builds write out/${device}/${rootfsSubdir}/rootfs-${imageName}.ext4 directly (or convert .simg via: simg2img out/${device}/${rootfsSubdir}/userdata-${imageName}.simg out/${device}/${rootfsSubdir}/rootfs-${imageName}.ext4)`
+          );
+          userdataArg = ` \\\n  --userdata out/${device}/${rootfsSubdir}/rootfs-${imageName}.ext4 \\\n  --config node.yaml`;
         } else {
-          userdataArg = ` \\\n  --userdata out/${device}/userdata-${imageName}.simg`;
+          userdataArg = ` \\\n  --userdata out/${device}/${rootfsSubdir}/userdata-${imageName}.simg`;
         }
         stepNum += 1;
       }

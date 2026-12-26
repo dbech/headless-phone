@@ -101,6 +101,7 @@ export function imageFlowReducer(state: ImageFlowState, action: ImageFlowAction)
         selection: { ...state.selection, selectedDistro: action.distro },
         experimentalDeviceAcked: false,
         sharedUserdataAcked: false,
+        vbmetaAttested: false,
       };
     case "set_mode":
       return { ...state, selection: { ...state.selection, mode: action.mode } };
