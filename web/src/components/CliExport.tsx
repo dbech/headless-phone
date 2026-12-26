@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { rootfsForDistro, type ReleaseSummary } from "../api/releases";
 import {
   buildFlashPyCliCommands,
   buildFlashPyNodeYaml,
@@ -9,11 +10,13 @@ import { validateHeadlessConfig, type HeadlessConfig } from "../config/schema";
 import { buildNoCloudSeed } from "../config/seed";
 import type { SlotName } from "../fastboot/guardrails";
 import {
+  DISTRO_LABELS,
+  getEffectiveVerificationStatus,
   supportsFrigateInternalCamera,
   supportsFrigatePreset,
   type DeviceProfile,
 } from "../types/devices";
-import { detectLocalUserdataFormat, type ImageSelectionState } from "../types/image-selection";
+import { detectLocalUserdataFormat, findSelectedRelease, type ImageSelectionState } from "../types/image-selection";
 import { CopyButton } from "./ui";
 
 function downloadTextFile(filename: string, content: string): void {
@@ -31,7 +34,10 @@ interface Props {
   device: DeviceProfile;
   config: HeadlessConfig;
   imageSelection: ImageSelectionState;
+  releases?: ReleaseSummary[];
+  releasesLoading?: boolean;
   targetSlot: SlotName;
+  slotConfirmed?: boolean;
   frigateSupported: boolean;
   selectedReleaseTag?: string | null;
 }
@@ -44,7 +50,10 @@ export function CliExportDialog({
   device,
   config,
   imageSelection,
+  releases = [],
+  releasesLoading = false,
   targetSlot,
+  slotConfirmed = false,
   frigateSupported,
   selectedReleaseTag,
 }: Props) {
@@ -59,9 +68,11 @@ export function CliExportDialog({
   }, [open]);
 
   const bootOnly = imageSelection.bootOnly;
+  const distro = imageSelection.selectedDistro;
   const vbmetaMode = imageSelection.vbmeta.mode;
   const customize = config.customize && !bootOnly;
-  const effectiveFrigateSupported = frigateSupported && supportsFrigatePreset(device);
+  const effectiveFrigateSupported = distro === "debian" && frigateSupported && supportsFrigatePreset(device);
+  const effectiveKismetSupported = distro === "debian" && device.supportsKismet;
   const frigateInternalCameraSupported = supportsFrigateInternalCamera(device);
   const seedOptions = useMemo(
     () => ({
@@ -69,7 +80,8 @@ export function CliExportDialog({
       allowedCameraIds: device.cameras.map((c) => c.id),
       frigateSupported: effectiveFrigateSupported,
       frigateInternalCameraSupported,
-      kismetSupported: device.supportsKismet,
+      kismetSupported: effectiveKismetSupported,
+      distro,
       supportsChargeLimit: device.supportsChargeLimit,
       selectedReleaseTag,
     }),
@@ -77,7 +89,8 @@ export function CliExportDialog({
       device.soc,
       device.cameras,
       device.supportsChargeLimit,
-      device.supportsKismet,
+      effectiveKismetSupported,
+      distro,
       effectiveFrigateSupported,
       frigateInternalCameraSupported,
       selectedReleaseTag,
@@ -102,23 +115,24 @@ export function CliExportDialog({
   const nodeYaml = useMemo(
     () =>
       open && customize
-        ? buildFlashPyNodeYaml(config, { maskSecrets: !revealSecrets, device, selectedReleaseTag })
+        ? buildFlashPyNodeYaml(config, { maskSecrets: !revealSecrets, device, distro, selectedReleaseTag })
         : null,
-    [open, customize, config, revealSecrets, device, selectedReleaseTag]
+    [open, customize, config, revealSecrets, device, distro, selectedReleaseTag]
   );
   const gaps = useMemo(
-    () => (customize ? getNodeYamlUnsupportedSettings(config, { device, selectedReleaseTag }) : []),
-    [customize, config, device, selectedReleaseTag]
+    () => (customize ? getNodeYamlUnsupportedSettings(config, { device, distro, selectedReleaseTag }) : []),
+    [customize, config, device, distro, selectedReleaseTag]
   );
   const kismetPostBootCommand = useMemo(
     () =>
-      customize && device.supportsKismet && config.kismet.enabled && validation.valid
+      customize && effectiveKismetSupported && config.kismet.enabled && validation.valid
         ? buildKismetPostBootCommand(config, { selectedReleaseTag })
         : null,
-    [customize, device.supportsKismet, config, validation.valid, selectedReleaseTag]
+    [customize, effectiveKismetSupported, config, validation.valid, selectedReleaseTag]
   );
   const localUnresolvedNoCreds =
     customize &&
+    distro === "debian" &&
     imageSelection.mode === "local" &&
     !config.password &&
     validation.parsedSshKeys.length === 0;
@@ -152,20 +166,44 @@ export function CliExportDialog({
 
   const customVbmetaFileName =
     imageSelection.vbmeta.mode === "custom" ? (imageSelection.vbmeta.file?.name ?? null) : null;
-  const commands = open
-    ? buildFlashPyCliCommands({
-        device: device.codename,
-        slot: targetSlot,
-        customize,
-        vbmetaMode,
-        customVbmetaFileName,
-        includeUserdata: !bootOnly,
-        avbHashFooter: device.avbHashFooter,
-        sourceMode: imageSelection.mode,
-        local: localCliInfo,
-        kismetPostBootCommand,
-      })
-    : "";
+  const exportNodeYaml = () => buildFlashPyNodeYaml(config, { device, distro, selectedReleaseTag });
+  const experimentalArchSelection =
+    distro === "arch" && getEffectiveVerificationStatus(device, distro) === "experimental";
+  const requireExplicitTestSlot =
+    !device.preferDefaultSlot && distro === "arch" && !slotConfirmed;
+  const releaseUnavailableMsg = useMemo(() => {
+    if (imageSelection.mode !== "release" || bootOnly) return null;
+    const rel = findSelectedRelease(releases, device, imageSelection.selectedReleaseTag);
+    const bundle = rel?.devices[device.codename] ?? null;
+    if (rel && bundle?.bootBundle && !rootfsForDistro(bundle, distro)) {
+      return distro === "arch"
+        ? `Release ${rel.tag} does not include an Arch Linux ARM rootfs for ${device.codename}. Build one locally with "rootfs/build.sh --distro arch ${device.codename}" and switch to "Use local image files" to generate flash commands.`
+        : `Release ${rel.tag} does not include a ${DISTRO_LABELS[distro]} rootfs for ${device.codename}. Choose boot images only or switch to "Use local image files".`;
+    }
+    if (distro === "arch" && (!rel || !bundle?.bootBundle || !rootfsForDistro(bundle, distro))) {
+      return releasesLoading && releases.length === 0
+        ? "Loading release metadata…"
+        : `No published GitHub Release includes an Arch Linux ARM rootfs for ${device.codename} yet. Build one locally with "rootfs/build.sh --distro arch ${device.codename}" and switch to "Use local image files" to generate flash commands.`;
+    }
+    return null;
+  }, [imageSelection.mode, imageSelection.selectedReleaseTag, releases, releasesLoading, device, bootOnly, distro]);
+  const commands =
+    open && !releaseUnavailableMsg
+      ? buildFlashPyCliCommands({
+          device: device.codename,
+          distro,
+          slot: requireExplicitTestSlot ? null : targetSlot,
+          customize,
+          vbmetaMode,
+          customVbmetaFileName,
+          includeUserdata: !bootOnly,
+          avbHashFooter: device.avbHashFooter,
+          experimentalDistro: experimentalArchSelection,
+          sourceMode: imageSelection.mode,
+          local: localCliInfo,
+          kismetPostBootCommand,
+        })
+      : "";
 
   return (
     <dialog ref={ref} className="sheet m-auto" aria-labelledby="cli-export-title" onClose={onClose}>
@@ -184,7 +222,13 @@ export function CliExportDialog({
             Flash from a terminal with <code>tools/flash.py</code> from the repository. Use this in browsers without WebUSB.
           </p>
 
-          <ExportBlock title="Commands" text={commands} />
+          {releaseUnavailableMsg ? (
+            <p role="alert" className="text-sm text-warn">
+              {releaseUnavailableMsg}
+            </p>
+          ) : (
+            <ExportBlock title="Commands" text={commands} />
+          )}
 
           {customize ? (
             validation.valid && nodeYaml ? (
@@ -209,10 +253,8 @@ export function CliExportDialog({
                 <ExportBlock
                   title="node.yaml"
                   text={nodeYaml}
-                  copyText={() => buildFlashPyNodeYaml(config, { device, selectedReleaseTag })}
-                  onDownload={() =>
-                    downloadTextFile("node.yaml", buildFlashPyNodeYaml(config, { device, selectedReleaseTag }))
-                  }
+                  copyText={exportNodeYaml}
+                  onDownload={() => downloadTextFile("node.yaml", exportNodeYaml())}
                 />
                 {gaps.length > 0 && (
                   <div className="text-sm text-warn">

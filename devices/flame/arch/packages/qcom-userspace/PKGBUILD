@@ -1,0 +1,55 @@
+# Userspace that the Pixel 4 modem DSP needs before Wi-Fi works: rmtfs, tqftpserv
+# and pd-mapper. None of it is in the Arch Linux ARM repositories, so it is one
+# local package.
+pkgname=headless-qcom-userspace
+pkgver=1
+pkgrel=1
+pkgdesc='rmtfs, tqftpserv, pd-mapper and qrtr for Qualcomm phones'
+arch=(aarch64)
+url='https://github.com/linux-msm'
+license=(BSD-3-Clause)
+depends=(glibc systemd-libs xz zstd)
+makedepends=(git meson systemd)
+provides=(qrtr rmtfs tqftpserv pd-mapper)
+conflicts=(qrtr rmtfs tqftpserv pd-mapper)
+options=(!debug)
+source=(
+  'git+https://github.com/linux-msm/qrtr.git#commit=29e36ae164389580a0f8ea7a7fdb728140ae978d'
+  'git+https://github.com/linux-msm/rmtfs.git#commit=b30a3eb38f9af283f18dbd3c7755653efc52c094'
+  'git+https://github.com/linux-msm/tqftpserv.git#commit=eb4b9a04ff92d2753ededf32cc3b6ed287f6e29b'
+  'git+https://github.com/linux-msm/pd-mapper.git#commit=34ae9570a7ab70850c84ba65bcc6994a73eabc79'
+)
+sha256sums=(SKIP SKIP SKIP SKIP)
+
+prepare() {
+  # generated from the .qmi file; an older one would be rebuilt with qmic
+  touch rmtfs/qmi_rmtfs.[ch]
+}
+
+build() {
+  arch-meson qrtr build-qrtr
+  meson compile -C build-qrtr
+  # the others link against the qrtr built here
+  meson install -C build-qrtr --destdir "$srcdir/qrtr-root"
+  export CFLAGS+=" -I$srcdir/qrtr-root/usr/include"
+  export LDFLAGS+=" -L$srcdir/qrtr-root/usr/lib"
+  make -C rmtfs prefix=/usr LDFLAGS="$LDFLAGS -lqrtr -ludev -lpthread" rmtfs rmtfs.service
+  make -C pd-mapper prefix=/usr LDFLAGS="$LDFLAGS -lqrtr -llzma" pd-mapper pd-mapper.service
+  PKG_CONFIG_SYSROOT_DIR="$srcdir/qrtr-root" \
+    PKG_CONFIG_PATH="$srcdir/qrtr-root/usr/lib/pkgconfig" \
+    arch-meson tqftpserv build-tqftpserv -Dsystemd-unit-prefix=/usr/lib/systemd/system
+  meson compile -C build-tqftpserv
+}
+
+package() {
+  meson install -C build-qrtr --destdir "$pkgdir" --no-rebuild
+  meson install -C build-tqftpserv --destdir "$pkgdir" --no-rebuild
+  # This unit copies files out of `persist`; nothing here needs it.
+  rm -f "$pkgdir"/usr/lib/systemd/system/tqftpserv-populate-readwrite.service
+  install -Dm755 rmtfs/rmtfs pd-mapper/pd-mapper -t "$pkgdir/usr/bin"
+  install -Dm644 rmtfs/rmtfs.service pd-mapper/pd-mapper.service -t "$pkgdir/usr/lib/systemd/system"
+  install -Dm644 rmtfs/rmtfs.rules "$pkgdir/usr/lib/udev/rules.d/65-rmtfs.rules"
+  for name in qrtr rmtfs tqftpserv pd-mapper; do
+    install -Dm644 "$name/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/$name"
+  done
+}

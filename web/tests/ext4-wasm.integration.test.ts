@@ -11,7 +11,7 @@ import {
   SparseBlockStore,
   ingestRawExt4Chunks,
 } from "../src/storage/sparse-store";
-import { Ext4SeedWasm } from "../src/wasm/ext4-seed";
+import { assertRootfsDistro, Ext4SeedWasm } from "../src/wasm/ext4-seed";
 import { ZstdStreamDecoder } from "../src/wasm/zstd-stream";
 
 const EXT4_WASM_PATH = path.resolve(__dirname, "../src/wasm/ext4-seed.wasm");
@@ -52,6 +52,30 @@ function writeStoreToRawFile(store: SparseBlockStore, outPath: string): void {
   fs.writeFileSync(outPath, out);
 }
 
+function buildMarkerStore(tmpDir: string, setup: (etcDir: string) => void, tag: string): SparseBlockStore {
+  const mTree = path.join(tmpDir, `fuser-tree-${tag}`);
+  const etcDir = path.join(mTree, "etc", "headless-phone");
+  fs.mkdirSync(etcDir, { recursive: true });
+  setup(etcDir);
+  const mImg = path.join(tmpDir, `fuser-${tag}.ext4`);
+  fs.writeFileSync(mImg, "");
+  fs.truncateSync(mImg, 4 * 1024 * 1024);
+  const res = runLinuxTool("mkfs.ext4", [
+    "-q",
+    "-F",
+    "-b",
+    String(BLOCK_SIZE),
+    "-O",
+    "^has_journal",
+    "-d",
+    toToolPath(mTree),
+    toToolPath(mImg),
+  ]);
+  expect(res.status).toBe(0);
+  const raw = fs.readFileSync(mImg);
+  return ingestRawExt4Chunks(raw.byteLength, new MemoryBackingStore(), [raw]);
+}
+
 describe("WASM zstd-stream.wasm & ext4-seed.wasm real-world integration", () => {
   it("streams zstd decompression cleanly and rejects truncated frames", async () => {
     const wasmBytes = fs.readFileSync(ZSTD_WASM_PATH);
@@ -87,6 +111,29 @@ describe("WASM zstd-stream.wasm & ext4-seed.wasm real-world integration", () => 
     dec.push(frame.subarray(0, 12), () => undefined);
     expect(() => dec.finish()).toThrow(/Truncated Zstandard frame/);
     dec.dispose();
+  });
+
+  it("accepts Arch rootfs markers and rejects mismatched or malformed markers", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "headless-distro-"));
+    try {
+      const ext4 = await Ext4SeedWasm.create(fs.readFileSync(EXT4_WASM_PATH));
+      const archStore = buildMarkerStore(tmpDir, (d) => {
+        fs.writeFileSync(path.join(d, "distro"), "arch\n");
+        fs.writeFileSync(path.join(d, "factory-user"), "admin\n");
+      }, "arch");
+      const archCaps = ext4.probeCapabilities(archStore);
+      expect(archCaps.distro).toBe("arch");
+      expect(() => assertRootfsDistro(archCaps.distro, "debian")).toThrow(/mismatch/i);
+      assertRootfsDistro(archCaps.distro, "arch");
+      for (const [index, value] of ["", "arch\ndebian", "a".repeat(65), Buffer.from([0xff])].entries()) {
+        const bad = buildMarkerStore(tmpDir, (d) => fs.writeFileSync(path.join(d, "distro"), value), `bad-distro-${index}`);
+        expect(() => ext4.probeCapabilities(bad)).toThrow(/distro/i);
+        bad.close();
+      }
+      archStore.close();
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 
   it("injects, replaces, removes stale network-config, probes capabilities, and passes e2fsck -fn + debugfs", async () => {
@@ -379,42 +426,19 @@ describe("WASM zstd-stream.wasm & ext4-seed.wasm real-world integration", () => 
       // 5e. /etc/headless-phone/factory-user distinguishes genuine absence (null -> legacy pixel)
       //     from valid "admin" and rejects malformed, oversized (>64 B), "root", or non-regular markers.
       expect(capsBefore.factoryUser).toBeNull();
-      const buildMarkerStore = (setup: (etcDir: string) => void, tag: string): SparseBlockStore => {
-        const mTree = path.join(tmpDir, `fuser-tree-${tag}`);
-        const etcDir = path.join(mTree, "etc", "headless-phone");
-        fs.mkdirSync(etcDir, { recursive: true });
-        setup(etcDir);
-        const mImg = path.join(tmpDir, `fuser-${tag}.ext4`);
-        fs.writeFileSync(mImg, "");
-        fs.truncateSync(mImg, 4 * 1024 * 1024);
-        const res = runLinuxTool("mkfs.ext4", [
-          "-q",
-          "-F",
-          "-b",
-          String(BLOCK_SIZE),
-          "-O",
-          "^has_journal",
-          "-d",
-          toToolPath(mTree),
-          toToolPath(mImg),
-        ]);
-        expect(res.status).toBe(0);
-        const raw = fs.readFileSync(mImg);
-        return ingestRawExt4Chunks(raw.byteLength, new MemoryBackingStore(), [raw]);
-      };
-
-      const adminMarkerStore = buildMarkerStore((d) => {
+      const adminMarkerStore = buildMarkerStore(tmpDir, (d) => {
         fs.writeFileSync(path.join(d, "device"), "flame\n");
         fs.writeFileSync(path.join(d, "factory-user"), "admin\n");
       }, "admin");
       const adminCaps = ext4.probeCapabilities(adminMarkerStore);
       expect(adminCaps.deviceCodename).toBe("flame");
       expect(adminCaps.factoryUser).toBe("admin");
-
+      expect(adminCaps.distro).toBe("debian");
+      expect(() => assertRootfsDistro(adminCaps.distro, "arch")).toThrow(/switch Operating system/i);
       // Corrupt directory entry (rec_len = 0) on factory-user while keeping `device` readable
       // MUST fail closed as "unreadable" rather than falsely returning null (legacy pixel).
       // Build device-only ext4 first and append factory-user via debugfs so `device` always precedes it.
-      const devOnlyStore = buildMarkerStore((d) => {
+      const devOnlyStore = buildMarkerStore(tmpDir, (d) => {
         fs.writeFileSync(path.join(d, "device"), "flame\n");
       }, "dev-before-fuser");
       devOnlyStore.close();
@@ -440,19 +464,19 @@ describe("WASM zstd-stream.wasm & ext4-seed.wasm real-world integration", () => 
       corruptDirStore.close();
       adminMarkerStore.close();
 
-      const oversizedStore = buildMarkerStore((d) => fs.writeFileSync(path.join(d, "factory-user"), "a".repeat(65)), "oversized");
+      const oversizedStore = buildMarkerStore(tmpDir, (d) => fs.writeFileSync(path.join(d, "factory-user"), "a".repeat(65)), "oversized");
       expect(() => ext4.probeCapabilities(oversizedStore)).toThrow(/invalid or unreadable.*factory-user.*oversized/i);
       oversizedStore.close();
 
-      const badNameStore = buildMarkerStore((d) => fs.writeFileSync(path.join(d, "factory-user"), "Bad User\n"), "badname");
+      const badNameStore = buildMarkerStore(tmpDir, (d) => fs.writeFileSync(path.join(d, "factory-user"), "Bad User\n"), "badname");
       expect(() => ext4.probeCapabilities(badNameStore)).toThrow(/invalid.*factory-user/i);
       badNameStore.close();
 
-      const rootMarkerStore = buildMarkerStore((d) => fs.writeFileSync(path.join(d, "factory-user"), "root\n"), "root");
+      const rootMarkerStore = buildMarkerStore(tmpDir, (d) => fs.writeFileSync(path.join(d, "factory-user"), "root\n"), "root");
       expect(() => ext4.probeCapabilities(rootMarkerStore)).toThrow(/invalid.*factory-user/i);
       rootMarkerStore.close();
 
-      const symlinkStore = buildMarkerStore((d) => fs.symlinkSync("/etc/passwd", path.join(d, "factory-user")), "symlink");
+      const symlinkStore = buildMarkerStore(tmpDir, (d) => fs.symlinkSync("/etc/passwd", path.join(d, "factory-user")), "symlink");
       expect(() => ext4.probeCapabilities(symlinkStore)).toThrow(/invalid or unreadable.*factory-user.*invalid/i);
       symlinkStore.close();
 

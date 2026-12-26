@@ -1,4 +1,4 @@
-import { isTensorFrigateSoc } from "../types/devices";
+import { isTensorFrigateSoc, type Distro } from "../types/devices";
 import { parseSshKeysBlock, type ValidatedSshKey } from "./ssh-key";
 
 export const FACTORY_USER = "admin";
@@ -302,12 +302,20 @@ export function isKnownKismetIncompatibleRef(ref: string): boolean {
  *   - Returns `true` when the selected rootfs is known to ship automatic boot-success marking.
  */
 export function supportsAutoBootctrlForSelection(
-  device: { codename: string; bootctrlBackend: string },
+  device: {
+    codename: string;
+    bootctrlBackend: string;
+    distroVerificationStatus?: Record<Distro, "verified" | "experimental">;
+  },
   mode: "release" | "local",
   selectedReleaseTag: string | null,
-  bootOnly: boolean
+  bootOnly: boolean,
+  distro: Distro = "debian"
 ): boolean | null {
   if (device.bootctrlBackend === "none") return false;
+  if (!bootOnly && distro === "arch" && device.distroVerificationStatus?.arch !== "verified") {
+    return false;
+  }
   if (device.codename === "pdx223") {
     if (bootOnly || mode === "local" || !selectedReleaseTag) return null;
     const m =
@@ -380,6 +388,7 @@ export function validateHeadlessConfig(
     frigateSupported?: boolean;
     frigateInternalCameraSupported?: boolean;
     kismetSupported?: boolean;
+    distro?: Distro;
     selectedReleaseTag?: string | null;
     imageFactoryUser?: string | null;
     rootfsCliLayout?: "descriptive" | "legacy" | "mixed" | "none";
@@ -450,8 +459,8 @@ export function validateHeadlessConfig(
   }
 
   if (cfg.wifiEnabled) {
-    const ssid = cfg.wifiSsid.trim();
     const isAp = cfg.wifiMode === "ap";
+    const ssid = isAp ? cfg.wifiSsid.trim() : cfg.wifiSsid;
     if (cfg.wifiMode !== "client" && cfg.wifiMode !== "ap") {
       errors.push(`Unsupported Wi-Fi mode: '${String(cfg.wifiMode)}'.`);
     }
@@ -533,7 +542,11 @@ export function validateHeadlessConfig(
     const isTensor = !socLower || isTensorFrigateSoc(socLower);
     const isLga = socLower === "lga";
     const isFlame = socLower === "sm8150";
-    if (!isTensor && options?.frigateSupported !== true) {
+    if (options?.distro === "arch") {
+      errors.push(
+        "The Frigate NVR example preset currently supports Debian only (examples/frigate/setup.sh uses APT)."
+      );
+    } else if (!isTensor && options?.frigateSupported !== true) {
       errors.push(
         `The Frigate NVR preset requires a supported Pixel Tensor device (GS101 or Tensor G5) or Pixel 4 (sm8150); it is not supported on ${options?.deviceSoc}.`
       );
@@ -659,7 +672,11 @@ export function validateHeadlessConfig(
   }
 
   if (cfg.kismet.enabled) {
-    if (options?.kismetSupported === false) {
+    if (options?.distro === "arch") {
+      errors.push(
+        "The Kismet RF Observer & WIDS example preset currently supports Debian only (examples/kismet/setup.sh uses APT)."
+      );
+    } else if (options?.kismetSupported === false) {
       errors.push("The selected device profile does not support the Kismet RF Observer & WIDS example.");
     }
     if (user === "kismet") {

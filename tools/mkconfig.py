@@ -9,6 +9,9 @@ Outputs (0700 dir, 0600 credential-bearing files on POSIX):
   <out-dir>/meta-data
   <out-dir>/user-data
   <out-dir>/network-config   (only when network overrides/Wi-Fi are specified)
+
+Debian images get their network settings as Netplan. Arch Linux ARM images (--distro arch) get
+NetworkManager profiles through user-data, and network-config only stops cloud-init from adding its own.
 """
 
 from __future__ import annotations
@@ -46,6 +49,12 @@ FACTORY_USER = "admin"
 LEGACY_FACTORY_USER = "pixel"
 DEFAULT_WIFI_AP_IP = "10.42.0.1/24"
 WIFI_AP_BAND_FREQ = {"2.4ghz": 2437, "5ghz": 5180}
+DISTROS = ("debian", "arch")
+NM_WIFI_AP_BAND = {"2.4ghz": "bg", "5ghz": "a"}
+NM_CONNECTIONS_DIR = "/etc/NetworkManager/system-connections"
+# SSIDs NetworkManager reads back unchanged as plain text; anything else is written as a byte list.
+NM_PLAIN_SSID_RE = re.compile(r"^(?=.*[A-Za-z])[A-Za-z0-9._:@+-](?:[A-Za-z0-9 ._:@+-]*[A-Za-z0-9._:@+-])?\Z")
+WPA_RAW_PSK_RE = re.compile(r"^[0-9A-Fa-f]{64}\Z")
 
 
 def load_yaml_config(path: Path) -> dict:
@@ -339,7 +348,137 @@ def _build_wifi_ap_files(
     ]
 
 
-def build_seed(cfg: dict, *, image_factory_user: str | None = None) -> dict[str, str]:
+def resolve_distro(cfg: dict, distro: str | None = None) -> str:
+    """Pick the target distro from the caller and the config file; they must agree when both are set."""
+    raw_cfg = cfg.get("distro")
+    from_cfg = str(raw_cfg).strip().lower() if raw_cfg is not None else ""
+    for value in (distro, from_cfg):
+        if value and value not in DISTROS:
+            raise SystemExit(f"ERROR: invalid distro {value!r} (expected 'debian' or 'arch')")
+    if distro and from_cfg and distro != from_cfg:
+        raise SystemExit(f"ERROR: config sets distro {from_cfg!r}, but the target image is {distro!r}")
+    return distro or from_cfg or "debian"
+
+
+def _nm_ssid(ssid: str) -> str:
+    if NM_PLAIN_SSID_RE.match(ssid):
+        return ssid
+    return "".join(f"{byte};" for byte in ssid.encode("utf-8"))
+
+
+def _nm_value(val: str) -> str:
+    """Escape a string for a NetworkManager keyfile (GKeyFile rules)."""
+    if CONTROL_CHAR_RE.search(val):
+        raise SystemExit("ERROR: network settings cannot contain control characters or newlines")
+    out = val.replace("\\", "\\\\")
+    if out.startswith(" "):
+        out = "\\s" + out[1:]
+    if out.endswith(" "):
+        out = out[:-1] + "\\s"
+    return out
+
+
+def _nm_file(name: str, sections: list[tuple[str, list[str]]]) -> tuple[str, str, str, str]:
+    lines = ["# Managed by headless-phone first-boot cloud-init seed."]
+    for section, entries in sections:
+        lines += ["", f"[{section}]", *entries]
+    return (f"{NM_CONNECTIONS_DIR}/{name}.nmconnection", "0600", "root:root", "\n".join(lines) + "\n")
+
+
+def _nm_wifi_security(security: str, psk: str, *, ap: bool) -> list[tuple[str, list[str]]]:
+    if security == "open":
+        return []
+    if security == "wpa3":
+        entries = ["key-mgmt=sae", "pmf=3"]
+    else:
+        # A client leaves pmf unset, so that a device's own NetworkManager default applies.
+        entries = ["key-mgmt=wpa-psk"]
+        if ap:
+            entries += ["proto=rsn;", "pairwise=ccmp;", "group=ccmp;"]
+    return [("wifi-security", [*entries, f"psk={_nm_value(psk)}"])]
+
+
+def _build_nm_wifi_client_file(ssid: str, security: str, psk: str) -> tuple[str, str, str, str]:
+    # NetworkManager ignores the whole profile if the passphrase is invalid, so check it here.
+    if security == "wpa2" and not (
+        WPA_RAW_PSK_RE.match(psk) or (8 <= len(psk) <= 63 and PRINTABLE_ASCII_RE.match(psk))
+    ):
+        raise SystemExit("ERROR: wifi_psk must be 8-63 printable ASCII characters or 64 hex digits")
+    return _nm_file(
+        "headless-wifi",
+        [
+            (
+                "connection",
+                [
+                    "id=headless-wifi",
+                    "type=wifi",
+                    "interface-name=wlan0",
+                    "autoconnect=true",
+                    "autoconnect-priority=10",
+                ],
+            ),
+            ("wifi", ["mode=infrastructure", f"ssid={_nm_ssid(ssid)}"]),
+            *_nm_wifi_security(security, psk, ap=False),
+            ("ipv4", ["method=auto"]),
+            ("ipv6", ["method=auto"]),
+        ],
+    )
+
+
+def _build_nm_wifi_ap_file(ssid: str, security: str, psk: str, band: str, ap_cidr: str) -> tuple[str, str, str, str]:
+    return _nm_file(
+        "headless-wifi-ap",
+        [
+            (
+                "connection",
+                [
+                    "id=headless-wifi-ap",
+                    "type=wifi",
+                    "interface-name=wlan0",
+                    "autoconnect=true",
+                    "autoconnect-priority=20",
+                ],
+            ),
+            ("wifi", ["mode=ap", f"band={NM_WIFI_AP_BAND[band]}", f"ssid={_nm_ssid(ssid)}"]),
+            *_nm_wifi_security(security, psk, ap=True),
+            ("ipv4", ["method=shared", f"address1={ap_cidr}"]),
+            ("ipv6", ["method=disabled"]),
+        ],
+    )
+
+
+def _build_nm_wired_file(static_ip: str, gateway: str, dns: list[str]) -> tuple[str, str, str, str]:
+    if "/" not in static_ip:
+        raise SystemExit(f"ERROR: static_ip must be an IPv4 CIDR (for example: 192.0.2.50/24): {static_ip!r}")
+    try:
+        address = ipaddress.IPv4Interface(static_ip).with_prefixlen
+        if gateway:
+            address += f",{ipaddress.IPv4Address(gateway)}"
+        servers = [ipaddress.ip_address(item) for item in dns]
+    except ValueError as exc:
+        raise SystemExit(f"ERROR: invalid static_ip, gateway or dns: {exc}") from exc
+    dns4 = "".join(f"{ip};" for ip in servers if ip.version == 4)
+    dns6 = "".join(f"{ip};" for ip in servers if ip.version == 6)
+    return _nm_file(
+        "headless-wired",
+        [
+            ("connection", ["id=headless-wired", "type=ethernet", "autoconnect=true", "autoconnect-priority=100"]),
+            # The same interfaces as the Debian seed: not the USB gadget link or container interfaces.
+            ("match", ["interface-name=en*;eth*;"]),
+            ("ipv4", ["method=manual", f"address1={address}", *([f"dns={dns4}"] if dns4 else [])]),
+            ("ipv6", ["method=auto", *([f"dns={dns6}"] if dns6 else [])]),
+        ],
+    )
+
+
+def build_seed(
+    cfg: dict,
+    *,
+    image_factory_user: str | None = None,
+    distro: str | None = None,
+) -> dict[str, str]:
+    """Render the NoCloud files. `distro` defaults to cfg["distro"], then "debian"."""
+    is_arch = resolve_distro(cfg, distro) == "arch"
     raw_hostname = cfg.get("hostname")
     hostname = str(raw_hostname).strip() if raw_hostname is not None else ""
     if hostname and not HOSTNAME_RE.match(hostname):
@@ -401,7 +540,10 @@ def build_seed(cfg: dict, *, image_factory_user: str | None = None) -> dict[str,
     ud.append(f"ssh_pwauth: {'false' if disable_pwauth else 'true'}")
     ud.append("users:")
     ud.append(f"  - name: {yaml_scalar(username)}")
-    ud.append("    groups: [sudo, dialout, plugdev]")
+    if is_arch:
+        ud.append("    groups: [wheel, dialout, plugdev, kvm, audio, video, render, input]")
+    else:
+        ud.append("    groups: [sudo, dialout, plugdev]")
     ud.append("    shell: /bin/bash")
     ud.append("    sudo: ALL=(ALL) NOPASSWD:ALL")
     ud.append("    lock_passwd: false")
@@ -491,8 +633,35 @@ def build_seed(cfg: dict, *, image_factory_user: str | None = None) -> dict[str,
                 raise SystemExit("ERROR: wifi_country (2-letter code, e.g. US) is required for a 5 GHz Access Point")
             ap_cidr, ap_pool_offset, ap_pool_size = _parse_ap_ipv4_cidr(raw_wifi_ap_ip)
 
+    static_ip = cfg.get("static_ip")
+    gateway = cfg.get("gateway")
+    dns = list(cfg.get("dns") or [])
+
     write_files: list[tuple[str, str, str, str]] = []
-    if has_wifi_ap:
+    nm_profiles: list[str] = []
+    if is_arch:
+        # As on Debian, static_ip is for wired Ethernet; Wi-Fi clients use DHCP.
+        if static_ip:
+            nm_profiles.append("headless-wired")
+            write_files.append(
+                _build_nm_wired_file(str(static_ip).strip(), str(gateway or "").strip(), [str(d).strip() for d in dns])
+            )
+        if has_wifi_client:
+            nm_profiles.append("headless-wifi")
+            write_files.append(_build_nm_wifi_client_file(wifi_ssid, wifi_security, wifi_psk))
+        elif has_wifi_ap:
+            nm_profiles.append("headless-wifi-ap")
+            write_files.append(_build_nm_wifi_ap_file(wifi_ssid, wifi_security, wifi_psk, wifi_ap_band, ap_cidr))
+        if wifi_country:
+            write_files.append(
+                (
+                    "/etc/modprobe.d/90-headless-regdom.conf",
+                    "0644",
+                    "root:root",
+                    f"options cfg80211 ieee80211_regdom={wifi_country}\n",
+                )
+            )
+    elif has_wifi_ap:
         write_files.extend(
             _build_wifi_ap_files(
                 ssid=wifi_ssid,
@@ -516,12 +685,31 @@ def build_seed(cfg: dict, *, image_factory_user: str | None = None) -> dict[str,
             ud.append("    content: |")
             ud.append(_indent_block(wf_content.rstrip("\n"), 6))
 
+    # cloud-init applies `groups:` only to users it creates, so an existing Arch user needs all of them here.
+    optional_groups = "docker kvm audio video render"
+    if is_arch:
+        optional_groups = f"wheel dialout plugdev {optional_groups} input"
     runcmd: list[str] = [
         # Grant optional container/hardware groups only when present in the image
         # (consistent across INSTALL_DOCKER=0/1 and devices with varying hardware groups).
-        f'for g in docker kvm audio video render; do if getent group "$g" >/dev/null; then usermod -aG "$g" {username}; fi; done',
+        f'for g in {optional_groups}; do if getent group "$g" >/dev/null; then usermod -aG "$g" {username}; fi; done',
     ]
-    if has_wifi_ap:
+    if is_arch:
+        if has_wifi:
+            runcmd.append("rfkill unblock wifi 2>/dev/null || true")
+        if wifi_country:
+            runcmd.append(f"iw reg set {wifi_country} 2>/dev/null || true")
+        if nm_profiles:
+            runcmd.append("nmcli connection reload 2>/dev/null || true")
+            # Replaces a default DHCP profile that is already up. Without a link this fails,
+            # and NetworkManager connects by itself later.
+            runcmd.extend(f"nmcli --wait 0 connection up id {name} 2>/dev/null || true" for name in nm_profiles)
+        # The unit is sshd.service on Arch; pick up the ssh_pwauth setting.
+        runcmd.append(
+            "systemctl try-reload-or-restart sshd.service 2>/dev/null || "
+            "systemctl try-reload-or-restart ssh.service 2>/dev/null || true"
+        )
+    elif has_wifi_ap:
         runcmd.append(
             "systemctl daemon-reload && (networkctl reload 2>/dev/null || true) && (networkctl reconfigure wlan0 2>/dev/null || true) && systemctl enable --now --no-block headless-wifi-ap.service"
         )
@@ -538,11 +726,11 @@ def build_seed(cfg: dict, *, image_factory_user: str | None = None) -> dict[str,
     # Use separate en* and eth* stanzas because Netplan match.name takes a single glob, not "|".
     # In Wi-Fi AP mode, keep explicit ethernets: stanzas (without wifis: wlan0:) so cloud-init never
     # generates an auto-DHCP fallback on wlan0/dummy0 while 05-headless-wifi-ap.network owns wlan0.
-    static_ip = cfg.get("static_ip")
-    gateway = cfg.get("gateway")
-    dns = list(cfg.get("dns") or [])
-
-    if has_wifi or static_ip:
+    if is_arch:
+        if nm_profiles:
+            # Otherwise cloud-init writes its own DHCP profile, with a higher priority than ours.
+            files["network-config"] = "config: disabled\n"
+    elif has_wifi or static_ip:
         nc: list[str] = ["version: 2", "renderer: networkd", "ethernets:"]
         for stanza, pattern in (("wired-en", "en*"), ("wired-eth", "eth*")):
             nc.append(f"  {stanza}:")
@@ -610,6 +798,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Build an optional cloud-init NoCloud seed directory.")
     parser.add_argument("-o", "--out", type=Path, required=True, help="Output directory for NoCloud seed files")
     parser.add_argument("--config", type=Path, default=None, help="Optional YAML config file")
+    parser.add_argument("--distro", choices=DISTROS, default=None, help="OS of the target image (default: debian)")
     parser.add_argument("--hostname", default=None, help="Device hostname")
     parser.add_argument("--user", default=None, help="Admin username (default: admin; non-default locks factory user)")
     parser.add_argument("--password", default=None, help="Admin password override")
@@ -630,6 +819,8 @@ def main() -> int:
 
     cfg: dict = load_yaml_config(args.config) if args.config else {}
 
+    if args.distro:
+        cfg["distro"] = args.distro
     if args.hostname:
         cfg["hostname"] = args.hostname
     if args.user:

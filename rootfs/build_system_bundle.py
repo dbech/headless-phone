@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build a headless-phone-system-<device>.tar.zst OTA bundle and Schema v1 manifest.
+"""Build a headless-phone-system-<device>.tar.zst OTA bundle and Schema v1/v2 manifest.
 
 Packages the managed overlay tree (`rootfs/overlay/`), device-generated
 `/etc/headless-phone/*` and `/etc/modprobe.d/90-headless-vendor-fw.conf`,
@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import datetime
+import functools
 import hashlib
 import importlib.machinery
 import importlib.util
@@ -30,6 +31,7 @@ from typing import Any, Mapping, Sequence
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 
 
+@functools.cache
 def _load_os_upgrade():
     mod_path = REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / "sbin" / "os-upgrade"
     loader = importlib.machinery.SourceFileLoader("os_upgrade_validator", str(mod_path))
@@ -90,6 +92,8 @@ def _collect_staged_files(
     *,
     overlay_dir: pathlib.Path,
     conf_stage: pathlib.Path,
+    distro: str = "debian",
+    extra_overlay_dirs: Sequence[pathlib.Path] = (),
     tpu_stage: pathlib.Path | None = None,
     lm_stage: pathlib.Path | None = None,
     vpu_stage: pathlib.Path | None = None,
@@ -102,19 +106,35 @@ def _collect_staged_files(
     """Return {abs_posix_path: (content_bytes, mode)} for all regular managed files."""
     files: dict[str, tuple[bytes, int]] = {}
 
-    if not overlay_dir.is_dir():
-        raise RuntimeError(f"overlay directory missing: {overlay_dir}")
-
-    for src in sorted(overlay_dir.rglob("*")):
-        rel_parts = src.relative_to(overlay_dir).parts
-        if "__pycache__" in rel_parts or src.suffix == ".pyc":
-            continue
-        if src.is_dir():
-            continue
-        if src.is_symlink():
-            raise RuntimeError(f"unexpected symlink in overlay tree: {src}")
-        abs_path = "/" + "/".join(rel_parts)
-        files[abs_path] = (src.read_bytes(), _canonical_mode(abs_path))
+    if distro not in ("debian", "arch"):
+        raise ValueError(f"unsupported distro: {distro!r}")
+    updater = _load_os_upgrade()
+    # Apply the same precedence as image construction. Only additional overlays
+    # may contain unmanaged data such as UCM, zram and NetworkManager settings.
+    for index, tree in enumerate((overlay_dir, *extra_overlay_dirs)):
+        if not tree.is_dir():
+            raise RuntimeError(f"overlay directory missing: {tree}")
+        for src in sorted(tree.rglob("*")):
+            rel_parts = src.relative_to(tree).parts
+            if "__pycache__" in rel_parts or src.suffix == ".pyc":
+                continue
+            if src.is_dir() and not src.is_symlink():
+                continue
+            abs_path = "/" + "/".join(rel_parts)
+            ok, reason = updater.validate_managed_path(abs_path)
+            if not ok:
+                if index == 0:
+                    raise RuntimeError(f"overlay path violates os-upgrade policy: {abs_path} ({reason})")
+                print(f"[build-system-bundle] rootfs only: {abs_path} ({reason})", file=sys.stderr)
+                continue
+            if src.is_symlink() or not src.is_file():
+                raise RuntimeError(f"unexpected symlink or special file in overlay tree: {src}")
+            if distro == "arch" and (
+                abs_path.startswith("/etc/headless-phone/apt/")
+                or abs_path in ("/etc/systemd/system/apt-repo-sync.service", "/usr/local/sbin/apt-repo-sync")
+            ):
+                continue
+            files[abs_path] = (src.read_bytes(), _canonical_mode(abs_path))
 
     # Required device-generated config files from CONF_STAGE.
     for fname, dest in (
@@ -225,6 +245,8 @@ def build_system_bundle(
     git_sha: str,
     overlay_dir: pathlib.Path,
     conf_stage: pathlib.Path,
+    distro: str = "debian",
+    extra_overlay_dirs: Sequence[pathlib.Path] = (),
     output_tar: pathlib.Path,
     output_manifest: pathlib.Path | None = None,
     tpu_stage: pathlib.Path | None = None,
@@ -236,11 +258,12 @@ def build_system_bundle(
     sensors_stage: pathlib.Path | None = None,
     gnss_stage: pathlib.Path | None = None,
     default_enabled_services: Sequence[str] = DEFAULT_ENABLED_SERVICES,
+    extra_enabled_services: Sequence[str] = (),
     live_restart_services: Sequence[str] = DEFAULT_LIVE_RESTART_SERVICES,
     renamed_services: Mapping[str, str] = DEFAULT_RENAMED_SERVICES,
     built_at: str | None = None,
 ) -> dict[str, Any]:
-    """Assemble Schema v1 `system-manifest.json` and compressed `.tar.zst` bundle."""
+    """Assemble Schema v1 (Debian) / v2 (Arch) `system-manifest.json` and `.tar.zst` bundle."""
     updater = _load_os_upgrade()
     zstd_bin = shutil.which("zstd")
     if not zstd_bin:
@@ -248,6 +271,8 @@ def build_system_bundle(
 
     files_map = _collect_staged_files(
         overlay_dir=overlay_dir,
+        distro=distro,
+        extra_overlay_dirs=extra_overlay_dirs,
         conf_stage=conf_stage,
         tpu_stage=tpu_stage,
         lm_stage=lm_stage,
@@ -299,10 +324,23 @@ def build_system_bundle(
             }
         )
 
+    default_enabled_services = [
+        *default_enabled_services,
+        *sorted(set(extra_enabled_services) - set(default_enabled_services)),
+    ]
+    updater._validate_unit_list(default_enabled_services, "default_enabled_services")
+    if distro == "arch":
+        default_enabled_services = [s for s in default_enabled_services if s != "apt-repo-sync.service"]
+        live_restart_services = [s for s in live_restart_services if s != "apt-repo-sync.service"]
+
     ts = built_at or datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    # Arch system bundles emit schema_version=2 so legacy Debian updaters (which only
+    # accept schema_version=1 and ignore the distro key) fail closed on Arch bundles.
+    schema_version = 2 if distro == "arch" else 1
     manifest: dict[str, Any] = {
-        "schema_version": 1,
+        "schema_version": schema_version,
         "device": device,
+        "distro": distro,
         "version": version,
         "git_sha": git_sha,
         "built_at": ts,
@@ -385,9 +423,14 @@ def _default_git_sha() -> str:
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Package headless-phone-system-<device>.tar.zst and Schema v1 manifest."
+        description="Package headless-phone-system-<device>.tar.zst and Schema v1/v2 manifest."
     )
     parser.add_argument("--device", required=True)
+    parser.add_argument("--distro", choices=("debian", "arch"), default="debian")
+    parser.add_argument("--extra-overlay-dir", type=pathlib.Path, action="append", default=[],
+                        help="Add managed files from another overlay (repeatable, last wins)")
+    parser.add_argument("--enable-service", action="append", default=[], metavar="UNIT",
+                        help="Also enable this unit on update, e.g. one from a device overlay (repeatable)")
     parser.add_argument("--version", default="")
     parser.add_argument("--git-sha", default="")
     parser.add_argument("--overlay-dir", type=pathlib.Path, default=REPO_ROOT / "rootfs" / "overlay")
@@ -409,6 +452,9 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     manifest = build_system_bundle(
         device=args.device,
+        distro=args.distro,
+        extra_overlay_dirs=args.extra_overlay_dir,
+        extra_enabled_services=args.enable_service,
         version=version,
         git_sha=git_sha,
         overlay_dir=args.overlay_dir,
