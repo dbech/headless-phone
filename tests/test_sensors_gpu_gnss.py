@@ -53,6 +53,54 @@ class TestHwStatus(unittest.TestCase):
             self.assertTrue(report["subsystems"]["wifi"]["ready"])
             self.assertTrue(report["subsystems"]["rear_torch"]["ready"])
             self.assertFalse(report["subsystems"]["mali_gpu"]["ready"])
+            self.assertFalse(report["subsystems"]["uwb"]["ready"])
+            self.assertIn("not present", report["subsystems"]["uwb"]["detail"])
+
+            # Empty /sys/class/ieee802154 directory without phy* must stay not ready.
+            (root / "sys" / "class" / "ieee802154").mkdir(parents=True)
+            rep_empty_ieee = hw_status.collect_hardware_status(root)
+            self.assertFalse(rep_empty_ieee["subsystems"]["uwb"]["ready"])
+            self.assertIn("not present", rep_empty_ieee["subsystems"]["uwb"]["detail"])
+
+            # Populated phy0 marks DW3000 UWB ready with accurate phy detail.
+            (root / "sys" / "class" / "ieee802154" / "phy0").mkdir()
+            rep_phy = hw_status.collect_hardware_status(root)
+            self.assertTrue(rep_phy["subsystems"]["uwb"]["ready"])
+            self.assertIn("phy0 present", rep_phy["subsystems"]["uwb"]["detail"])
+
+    def test_gs101_oriole_omits_absent_uwb_subsystem(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            (root / "etc" / "headless-phone").mkdir(parents=True)
+            (root / "etc" / "headless-phone" / "device.conf").write_text(
+                'DEVICE_CODENAME="oriole"\nDEVICE_SOC="gs101"\n',
+                encoding="utf-8",
+            )
+            rep_conf = hw_status.collect_hardware_status(root)
+            self.assertEqual(rep_conf["total_count"], 21)
+            self.assertNotIn("uwb", rep_conf["subsystems"])
+
+            # Also omit when DT compatible identifies Pixel 6 (GrapheneOS "google,GS101 Oriole"
+            # or mainline "google,gs101-oriole"), even if an adapted raven rootfs device.conf is present.
+            for idx, dt_compat in enumerate(
+                (
+                    b"google,oriole\x00google,gs101\x00",
+                    b"google,GS101 Oriole\x00google,GS101\x00",
+                    b"google,gs101-oriole\x00google,gs101\x00",
+                )
+            ):
+                root_dt = pathlib.Path(td) / f"dt_{idx}"
+                (root_dt / "proc" / "device-tree").mkdir(parents=True)
+                (root_dt / "proc" / "device-tree" / "compatible").write_bytes(dt_compat)
+                if idx == 1:
+                    (root_dt / "etc" / "headless-phone").mkdir(parents=True)
+                    (root_dt / "etc" / "headless-phone" / "device.conf").write_text(
+                        'DEVICE_CODENAME="raven"\nDEVICE_SOC="gs101"\n',
+                        encoding="utf-8",
+                    )
+                rep_dt = hw_status.collect_hardware_status(root_dt)
+                self.assertEqual(rep_dt["total_count"], 21)
+                self.assertNotIn("uwb", rep_dt["subsystems"])
 
 
 class TestBionicHelper(unittest.TestCase):
@@ -111,6 +159,112 @@ class TestBionicHelper(unittest.TestCase):
             self.assertEqual(len(entries), 1)
             self.assertEqual(entries[0]["mount_id"], 55)
             self.assertEqual(entries[0]["mount_point"], f"{nbsp_dir}/apex")
+
+    def test_setup_runtime_falls_back_when_active_system_slot_fails_mount(self) -> None:
+        import contextlib
+        import io
+        import zipfile
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            rt = pathlib.Path(td) / "rt"
+            rt.mkdir(mode=0o755)
+            fake_vendor = mock.Mock()
+            fake_vendor.find_unique_part_block_device.return_value = pathlib.Path("/dev/sda99")
+            fake_vendor.read_slot_suffix.return_value = "_b"
+            fake_vendor.parse_lp_slot_with_backup.side_effect = [
+                {"system_b": [(2000, 0, 4096)]},
+                {"system_a": [(1000, 0, 2048)]},
+            ]
+            fake_vendor.build_dm_table.side_effect = lambda _dev, exts: f"0 {exts[0][0]} linear 259:10 {exts[0][2]}\n"
+            fake_vendor.verify_readonly_dm.return_value = True
+
+            cmds: list[list[str]] = []
+            tables: list[str] = []
+            sys_mount_attempts = 0
+
+            def fake_run(cmd: list[str], input=None, **_kwargs: object) -> mock.Mock:
+                cmds.append(cmd)
+                if cmd[:3] == ["dmsetup", "create", "--readonly"]:
+                    tables.append(input or "")
+                return mock.Mock(returncode=0, stdout="", stderr="")
+
+            def fake_mount(src: pathlib.Path, dst: pathlib.Path, *, loop: bool = False, **_kw: object) -> None:
+                nonlocal sys_mount_attempts
+                if not loop:
+                    sys_mount_attempts += 1
+                    if sys_mount_attempts == 1:
+                        raise RuntimeError("bad geometry: block count exceeds size of device")
+                    rt_apex = dst / "system" / "apex" / "com.android.runtime.apex"
+                    rt_apex.parent.mkdir(parents=True, exist_ok=True)
+                    with zipfile.ZipFile(rt_apex, "w", compression=zipfile.ZIP_STORED) as zf:
+                        zf.writestr("apex_payload.img", b"FAKE_RT_APEX")
+                    for rel in bionic.SYSTEM_LIB64_FILES:
+                        f = dst / "system" / "lib64" / rel
+                        f.parent.mkdir(parents=True, exist_ok=True)
+                        f.write_bytes(b"ELF_SYSLIB")
+                else:
+                    for rel_src, _, _ in bionic.BIONIC_FILES:
+                        f = dst / rel_src
+                        f.parent.mkdir(parents=True, exist_ok=True)
+                        f.write_bytes(b"ELF_BIONIC")
+
+            stderr = io.StringIO()
+            with (
+                mock.patch.object(bionic, "require_root"),
+                mock.patch.object(bionic, "verify_trusted_path", side_effect=lambda p, **_kw: p),
+                mock.patch.object(bionic, "_validate_generation_tree_trusted"),
+                mock.patch.object(bionic, "_load_vendor_lp_module", return_value=fake_vendor),
+                mock.patch.object(bionic, "_mount_ro", side_effect=fake_mount),
+                mock.patch.object(bionic, "get_exact_mountinfo_entries", side_effect=[[{"mount_id": 101}], [{"mount_id": 102}]]),
+                mock.patch.object(bionic, "verify_stage_sys_mount", return_value=(True, "ok")),
+                mock.patch.object(bionic, "verify_stage_apex_mount", return_value=(True, "ok")),
+                mock.patch.object(bionic, "is_mountpoint_active", return_value=False),
+                mock.patch.object(bionic.subprocess, "run", side_effect=fake_run),
+                contextlib.redirect_stderr(stderr),
+            ):
+                res = bionic.setup_runtime(rt, force=True)
+
+            self.assertEqual(res["source_partition"], "system_a")
+            self.assertEqual(tables, ["0 2000 linear 259:10 4096\n", "0 1000 linear 259:10 2048\n"])
+            dm_cmds = [c for c in cmds if c[0] == "dmsetup"]
+            self.assertEqual(
+                [c[:2] for c in dm_cmds],
+                [["dmsetup", "create"], ["dmsetup", "remove"], ["dmsetup", "create"], ["dmsetup", "remove"]],
+            )
+            self.assertEqual(dm_cmds[0][3], dm_cmds[1][2])
+            self.assertEqual(dm_cmds[2][3], dm_cmds[3][2])
+            self.assertTrue((rt / "runtime").is_symlink())
+            self.assertIn("trying next system candidate", stderr.getvalue())
+            self.assertIn("falling back to metadata slot 0 (system_a)", stderr.getvalue())
+
+            # Fail closed without creating a second DM if removing the first failed DM fails.
+            rt2 = pathlib.Path(td) / "rt2"
+            rt2.mkdir(mode=0o755)
+            fake_vendor.parse_lp_slot_with_backup.side_effect = [
+                {"system_b": [(2000, 0, 4096)]},
+                {"system_a": [(1000, 0, 2048)]},
+            ]
+            fail_cmds: list[list[str]] = []
+
+            def fail_rm_run(cmd: list[str], **_kwargs: object) -> mock.Mock:
+                fail_cmds.append(cmd)
+                if cmd[:2] == ["dmsetup", "remove"]:
+                    return mock.Mock(returncode=1, stdout="", stderr="device busy")
+                return mock.Mock(returncode=0, stdout="", stderr="")
+
+            with (
+                mock.patch.object(bionic, "require_root"),
+                mock.patch.object(bionic, "verify_trusted_path", side_effect=lambda p, **_kw: p),
+                mock.patch.object(bionic, "_validate_generation_tree_trusted"),
+                mock.patch.object(bionic, "_load_vendor_lp_module", return_value=fake_vendor),
+                mock.patch.object(bionic, "_mount_ro", side_effect=RuntimeError("bad geometry")),
+                mock.patch.object(bionic, "is_mountpoint_active", return_value=False),
+                mock.patch.object(bionic.subprocess, "run", side_effect=fail_rm_run),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "failed to remove DM"):
+                    bionic.setup_runtime(rt2, force=True)
+            self.assertEqual(sum(1 for c in fail_cmds if c[:2] == ["dmsetup", "create"]), 1)
 
     def test_cleanup_stage_dir_refuses_foreign_mounts_and_verifies_owned_mounts(self) -> None:
         from unittest import mock

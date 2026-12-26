@@ -270,6 +270,131 @@ class TestHeadlessMountVendorLifecycle(unittest.TestCase):
                 self.assertFalse(hmv.mount_vendor(sup_a_only, mp, None, noexec=True, allow_slot_fallback=False))
             self.assertEqual(tables_seen, ["0 1000 linear 259:10 2048\n"])
 
+    def test_populated_but_unmountable_active_vendor_falls_back(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            sup = self._make_two_slot_super(td, populate_b=True)
+            mp = pathlib.Path(td) / "vendor"
+            cmds: list[list[str]] = []
+            tables: list[str] = []
+            mount_attempts = 0
+
+            def fake_run(cmd, input=None, **kwargs):
+                nonlocal mount_attempts
+                cmds.append(cmd)
+                if cmd[:3] == ["dmsetup", "create", "--readonly"]:
+                    tables.append(input or "")
+                    return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+                if cmd[0] == "mount":
+                    mount_attempts += 1
+                    if mount_attempts == 1:
+                        return subprocess.CompletedProcess(cmd, 32, stdout="", stderr="wrong fs type, bad superblock")
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            with (
+                mock.patch.object(hmv, "get_mount_entry", return_value=None),
+                mock.patch.object(hmv, "verify_readonly_dm", return_value=True),
+                mock.patch.object(pathlib.Path, "exists", return_value=False),
+                mock.patch.object(hmv.subprocess, "run", side_effect=fake_run),
+                mock.patch.object(hmv, "build_dm_table", side_effect=lambda dev, exts: f"0 {exts[0][0]} linear 259:10 {exts[0][2]}\n"),
+            ):
+                self.assertTrue(hmv.mount_vendor(sup, mp, "_b"))
+
+            self.assertEqual(tables, ["0 2000 linear 259:10 4096\n", "0 1000 linear 259:10 2048\n"])
+            self.assertEqual([c[:2] for c in cmds], [
+                ["dmsetup", "create"],
+                ["mount", "-o"],
+                ["dmsetup", "remove"],
+                ["dmsetup", "create"],
+                ["mount", "-o"],
+            ])
+
+            # Strict active-slot-only mode (Qualcomm firmware staging) must not try the fallback.
+            strict_tables: list[str] = []
+
+            def strict_run(cmd, input=None, **kwargs):
+                if cmd[:2] == ["dmsetup", "create"]:
+                    strict_tables.append(input or "")
+                return subprocess.CompletedProcess(
+                    cmd,
+                    32 if cmd[0] == "mount" else 0,
+                    stdout="",
+                    stderr="wrong fs type" if cmd[0] == "mount" else "",
+                )
+
+            with (
+                mock.patch.object(hmv, "get_mount_entry", return_value=None),
+                mock.patch.object(hmv, "verify_readonly_dm", return_value=True),
+                mock.patch.object(pathlib.Path, "exists", return_value=False),
+                mock.patch.object(hmv.subprocess, "run", side_effect=strict_run),
+                mock.patch.object(hmv, "build_dm_table", side_effect=lambda dev, exts: f"0 {exts[0][0]} linear 259:10 {exts[0][2]}\n"),
+            ):
+                self.assertFalse(hmv.mount_vendor(sup, mp, "_b", noexec=True, allow_slot_fallback=False))
+            self.assertEqual(strict_tables, ["0 2000 linear 259:10 4096\n"])
+
+    def test_reuses_existing_unmounted_fallback_dm_and_refuses_in_strict_mode(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            sup = self._make_two_slot_super(td, populate_b=True)
+            mp = pathlib.Path(td) / "vendor"
+            fallback_table = "0 1000 linear 259:10 2048\n"
+            cmds: list[list[str]] = []
+
+            def ok_run(cmd, **kwargs):
+                cmds.append(cmd)
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            with (
+                mock.patch.object(hmv, "get_mount_entry", return_value=None),
+                mock.patch.object(pathlib.Path, "exists", return_value=True),
+                mock.patch.object(hmv, "verify_readonly_dm", side_effect=lambda _n, tbl: tbl == fallback_table),
+                mock.patch.object(hmv.subprocess, "run", side_effect=ok_run),
+                mock.patch.object(hmv, "build_dm_table", side_effect=lambda dev, exts: f"0 {exts[0][0]} linear 259:10 {exts[0][2]}\n"),
+            ):
+                self.assertTrue(hmv.mount_vendor(sup, mp, "_b"))
+            self.assertEqual([c[0] for c in cmds], ["mount"])
+
+            # Strict mode must refuse an existing DM matching the inactive fallback slot.
+            cmds.clear()
+            with (
+                mock.patch.object(hmv, "get_mount_entry", return_value=None),
+                mock.patch.object(pathlib.Path, "exists", return_value=True),
+                mock.patch.object(hmv, "verify_readonly_dm", side_effect=lambda _n, tbl: tbl == fallback_table),
+                mock.patch.object(hmv.subprocess, "run", side_effect=ok_run),
+                mock.patch.object(hmv, "build_dm_table", side_effect=lambda dev, exts: f"0 {exts[0][0]} linear 259:10 {exts[0][2]}\n"),
+            ):
+                self.assertFalse(hmv.mount_vendor(sup, mp, "_b", noexec=True, allow_slot_fallback=False))
+            self.assertEqual(cmds, [])
+
+            # Already-mounted fallback DM is accepted when fallback is allowed and refused in strict mode.
+            with (
+                mock.patch.object(hmv, "get_mount_entry", return_value=("/dev/dm-0", ["ro", "nosuid", "nodev", "noexec"])),
+                mock.patch.object(hmv, "same_block_device", return_value=True),
+                mock.patch.object(hmv, "verify_readonly_dm", side_effect=lambda _n, tbl: tbl == fallback_table),
+                mock.patch.object(hmv, "build_dm_table", side_effect=lambda dev, exts: f"0 {exts[0][0]} linear 259:10 {exts[0][2]}\n"),
+            ):
+                self.assertTrue(hmv.mount_vendor(sup, mp, "_b"))
+                self.assertFalse(hmv.mount_vendor(sup, mp, "_b", noexec=True, allow_slot_fallback=False))
+
+            # If removing the failed active-slot DM fails, abort cleanly without attempting a second create.
+            rm_fail_cmds: list[list[str]] = []
+
+            def rm_fail_run(cmd, input=None, **kwargs):
+                rm_fail_cmds.append(cmd)
+                if cmd[0] == "mount":
+                    return subprocess.CompletedProcess(cmd, 32, stdout="", stderr="wrong fs type")
+                if cmd[:2] == ["dmsetup", "remove"]:
+                    return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="device busy")
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            with (
+                mock.patch.object(hmv, "get_mount_entry", return_value=None),
+                mock.patch.object(hmv, "verify_readonly_dm", return_value=True),
+                mock.patch.object(pathlib.Path, "exists", return_value=False),
+                mock.patch.object(hmv.subprocess, "run", side_effect=rm_fail_run),
+                mock.patch.object(hmv, "build_dm_table", side_effect=lambda dev, exts: f"0 {exts[0][0]} linear 259:10 {exts[0][2]}\n"),
+            ):
+                self.assertFalse(hmv.mount_vendor(sup, mp, "_b"))
+            self.assertEqual([c[:2] for c in rm_fail_cmds], [["dmsetup", "create"], ["mount", "-o"], ["dmsetup", "remove"]])
+
     def test_existing_mount_requires_verified_readonly_dm(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             sup = self._make_two_slot_super(td, populate_b=False)

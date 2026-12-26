@@ -1254,6 +1254,22 @@ class TestHeadlessUwb(unittest.TestCase):
             )
             self.assertEqual(st_none["backend"], "none")
 
+            # 4. Pixel 6 (oriole) loads shared `aoc_uwb_platform_drv` with no UWB silicon -> must NOT report u100-uci!
+            oriole_mods = root / "oriole_mods"
+            oriole_mods.write_text("aoc_uwb_platform_drv 16384 0 - Live 0x0\n", encoding="utf-8")
+            st_oriole = uwb_mod.read_uwb_status(
+                "default",
+                uci_dev=root / "no_uci",
+                uci_sysfs=root / "no_uci_sysfs",
+                ieee802154_dir=empty_ieee,
+                net_dir=empty_net,
+                proc_modules=oriole_mods,
+                calib_dir=root / "no_cal",
+                u100_fw=root / "no_fw",
+                u100_hal=root / "no_hal",
+            )
+            self.assertEqual(st_oriole["backend"], "none")
+
     def test_uci_probe_and_reset_transaction(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             fake_dev = pathlib.Path(td) / "uci"

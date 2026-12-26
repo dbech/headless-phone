@@ -71,8 +71,24 @@ class TestPropertyParsing(unittest.TestCase):
                 device_conf_path=missing,
             )
             self.assertEqual(env["HEADLESS_CAMERA_PLATFORM"], "gs101")
+            self.assertEqual(env["HEADLESS_CAMERA_DEVICE"], "raven")
+            self.assertEqual(env["HEADLESS_CAMERA_MODEL"], "Pixel 6 Pro")
             self.assertEqual(env["HEADLESS_CAMERA_SOC_REV"], "3")
             self.assertEqual(env["HEADLESS_CAMERA_EGL"], "mali")
+
+            dc_oriole = pathlib.Path(td) / "oriole.conf"
+            dc_oriole.write_text(
+                'DEVICE_CODENAME="oriole"\nDEVICE_NAME="Google Pixel 6"\nDEVICE_SOC="gs101"\n',
+                encoding="utf-8",
+            )
+            env_oriole = cam.build_worker_prop_env(
+                bootconfig_path=missing,
+                vendor_prop_path=missing,
+                device_conf_path=dc_oriole,
+            )
+            self.assertEqual(env_oriole["HEADLESS_CAMERA_PLATFORM"], "gs101")
+            self.assertEqual(env_oriole["HEADLESS_CAMERA_DEVICE"], "oriole")
+            self.assertEqual(env_oriole["HEADLESS_CAMERA_MODEL"], "Google Pixel 6")
 
     def test_rango_device_conf_avoids_gs101_fallbacks_and_status_reports_lwis_sensors(self) -> None:
         self.assertNotIn(b"\r", SCRIPT_PATH.read_bytes(), "CRLF detected in camera-ctl")
@@ -1399,6 +1415,125 @@ class TestWorkerCommandBuilder(unittest.TestCase):
                 self.assertEqual(rc_comp.returncode, 0, rc_comp.stderr)
                 rc_run = subprocess.run([str(bin_c)], capture_output=True, text=True)
                 self.assertEqual(rc_run.returncode, 0, rc_run.stderr)
+
+    def test_setup_runtime_falls_back_when_active_system_slot_fails_mount(self) -> None:
+        import contextlib
+        import io
+        import zipfile
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            rt = root / "rt"
+            rt.mkdir(mode=0o755)
+            vendor_apex = root / "com.google.pixel.camera.hal.apex"
+            with zipfile.ZipFile(vendor_apex, "w", compression=zipfile.ZIP_STORED) as zf:
+                zf.writestr("apex_payload.img", b"FAKE_VENDOR_APEX")
+
+            fake_vendor = mock.Mock()
+            fake_vendor.find_unique_part_block_device.return_value = pathlib.Path("/dev/sda99")
+            fake_vendor.read_slot_suffix.return_value = "_b"
+            fake_vendor.parse_lp_slot_with_backup.side_effect = [
+                {"system_b": [(2000, 0, 4096)]},
+                {"system_a": [(1000, 0, 2048)]},
+            ]
+            fake_vendor.build_dm_table.side_effect = lambda _dev, exts: f"0 {exts[0][0]} linear 259:10 {exts[0][2]}\n"
+            fake_vendor.verify_readonly_dm.return_value = True
+
+            cmds: list[list[str]] = []
+            tables: list[str] = []
+            sys_mount_attempts = 0
+
+            def fake_run(cmd: list[str], input=None, **_kwargs: object) -> mock.Mock:
+                cmds.append(cmd)
+                if cmd[:3] == ["dmsetup", "create", "--readonly"]:
+                    tables.append(input or "")
+                return mock.Mock(returncode=0, stdout="", stderr="")
+
+            def fake_mount(src: pathlib.Path, target: pathlib.Path, *, loop: bool = False, **_kw: object) -> None:
+                nonlocal sys_mount_attempts
+                if not loop:
+                    sys_mount_attempts += 1
+                    if sys_mount_attempts == 1:
+                        raise RuntimeError("bad geometry: block count exceeds size of device")
+                    rt_apex = target / "system" / "apex" / "com.android.runtime.apex"
+                    rt_apex.parent.mkdir(parents=True, exist_ok=True)
+                    with zipfile.ZipFile(rt_apex, "w", compression=zipfile.ZIP_STORED) as zf:
+                        zf.writestr("apex_payload.img", b"FAKE_RT_APEX")
+                    for rel in cam.SYSTEM_LIB64_FILES:
+                        f = target / "system" / "lib64" / rel
+                        f.parent.mkdir(parents=True, exist_ok=True)
+                        f.write_bytes(b"ELF_SYSLIB")
+                elif target.name == "apex" and target.parent.name.startswith(".stage-"):
+                    for rel_src, _, _ in cam.BIONIC_FILES:
+                        f = target / rel_src
+                        f.parent.mkdir(parents=True, exist_ok=True)
+                        f.write_bytes(b"ELF_BIONIC")
+
+            stderr = io.StringIO()
+            with (
+                mock.patch.object(cam, "_require_root"),
+                mock.patch.object(cam, "ensure_binderfs"),
+                mock.patch.object(cam, "APEX_MOUNTPOINT_IN_NS", root / "ns_apex"),
+                mock.patch.object(cam, "SYSLIB_MOUNTPOINT_IN_NS", root / "ns_syslib"),
+                mock.patch.object(cam, "verify_trusted_path", side_effect=lambda p, **_kw: p),
+                mock.patch.object(cam, "verify_apex_loop_mount", return_value=(True, "ok")),
+                mock.patch.object(cam, "is_mountpoint_active", return_value=False),
+                mock.patch.object(cam, "_load_vendor_lp_module", return_value=fake_vendor),
+                mock.patch.object(cam, "_mount_readonly", side_effect=fake_mount),
+                mock.patch.object(cam.subprocess, "run", side_effect=fake_run),
+                contextlib.redirect_stderr(stderr),
+            ):
+                cam.setup_runtime(rt, vendor_apex=vendor_apex, force=True)
+
+            self.assertEqual(tables, ["0 2000 linear 259:10 4096\n", "0 1000 linear 259:10 2048\n"])
+            dm_cmds = [c for c in cmds if c[0] == "dmsetup"]
+            self.assertEqual(
+                [c[:2] for c in dm_cmds],
+                [["dmsetup", "create"], ["dmsetup", "remove"], ["dmsetup", "create"], ["dmsetup", "remove"]],
+            )
+            self.assertEqual(dm_cmds[0][3], dm_cmds[1][2])
+            self.assertEqual(dm_cmds[2][3], dm_cmds[3][2])
+            self.assertTrue((rt / "runtime").is_symlink())
+            self.assertIn("trying next system candidate", stderr.getvalue())
+            self.assertIn("falling back to metadata slot 0 (system_a)", stderr.getvalue())
+
+            # Fail closed without creating a second DM if removing the first failed DM fails.
+            rt2 = root / "rt2"
+            rt2.mkdir(mode=0o755)
+            fake_vendor.parse_lp_slot_with_backup.side_effect = [
+                {"system_b": [(2000, 0, 4096)]},
+                {"system_a": [(1000, 0, 2048)]},
+            ]
+            fail_cmds: list[list[str]] = []
+
+            def fail_rm_run(cmd: list[str], **_kwargs: object) -> mock.Mock:
+                fail_cmds.append(cmd)
+                if cmd[:2] == ["dmsetup", "remove"]:
+                    return mock.Mock(returncode=1, stdout="", stderr="device busy")
+                return mock.Mock(returncode=0, stdout="", stderr="")
+
+            with (
+                mock.patch.object(cam, "_require_root"),
+                mock.patch.object(cam, "ensure_binderfs"),
+                mock.patch.object(cam, "APEX_MOUNTPOINT_IN_NS", root / "ns_apex2"),
+                mock.patch.object(cam, "SYSLIB_MOUNTPOINT_IN_NS", root / "ns_syslib2"),
+                mock.patch.object(cam, "verify_trusted_path", side_effect=lambda p, **_kw: p),
+                mock.patch.object(cam, "verify_apex_loop_mount", return_value=(True, "ok")),
+                mock.patch.object(cam, "is_mountpoint_active", return_value=False),
+                mock.patch.object(cam, "_load_vendor_lp_module", return_value=fake_vendor),
+                mock.patch.object(
+                    cam,
+                    "_mount_readonly",
+                    side_effect=lambda _s, _t, *, loop=False, **_kw: (
+                        (_ for _ in ()).throw(RuntimeError("bad geometry")) if not loop else None
+                    ),
+                ),
+                mock.patch.object(cam.subprocess, "run", side_effect=fail_rm_run),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "failed to remove DM"):
+                    cam.setup_runtime(rt2, vendor_apex=vendor_apex, force=True)
+            self.assertEqual(sum(1 for c in fail_cmds if c[:2] == ["dmsetup", "create"]), 1)
 
 
 if __name__ == "__main__":

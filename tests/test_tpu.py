@@ -922,6 +922,94 @@ class TestRuntimeHelpersAndCli(unittest.TestCase):
             self.assertTrue((stage_dirs[0] / tpu.STAGE_DM_NAME_FILE).is_file())
             self.assertFalse(tpu.is_runtime_ready(rt))
 
+    def test_setup_runtime_falls_back_when_active_system_slot_fails_mount(self) -> None:
+        import zipfile
+
+        with tempfile.TemporaryDirectory() as td:
+            rt = pathlib.Path(td) / "rt"
+            fake_vendor = mock.Mock()
+            fake_vendor.find_unique_part_block_device.return_value = pathlib.Path("/dev/sda99")
+            fake_vendor.read_slot_suffix.return_value = "_b"
+            fake_vendor.parse_lp_slot_with_backup.side_effect = [
+                {"system_b": [(2000, 0, 4096)]},
+                {"system_a": [(1000, 0, 2048)]},
+            ]
+            fake_vendor.build_dm_table.side_effect = lambda _dev, exts: f"0 {exts[0][0]} linear 259:10 {exts[0][2]}\n"
+            fake_vendor.verify_readonly_dm.return_value = True
+
+            cmds: list[list[str]] = []
+            tables: list[str] = []
+            sys_mount_attempts = 0
+
+            def fake_run(cmd: list[str], input=None, **_kwargs: object) -> mock.Mock:
+                cmds.append(cmd)
+                if cmd[:3] == ["dmsetup", "create", "--readonly"]:
+                    tables.append(input or "")
+                return mock.Mock(returncode=0, stdout="", stderr="")
+
+            def fake_mount(src: pathlib.Path, target: pathlib.Path, *, loop: bool = False) -> None:
+                nonlocal sys_mount_attempts
+                if not loop:
+                    sys_mount_attempts += 1
+                    if sys_mount_attempts == 1:
+                        raise RuntimeError("bad geometry: block count exceeds size of device")
+                    apex_path = target / "system" / "apex" / "com.android.runtime.apex"
+                    apex_path.parent.mkdir(parents=True, exist_ok=True)
+                    with zipfile.ZipFile(apex_path, "w", compression=zipfile.ZIP_STORED) as zf:
+                        zf.writestr("apex_payload.img", b"FAKE_APEX")
+                else:
+                    for rel_src, _, _ in tpu.BIONIC_FILES:
+                        f = target / rel_src
+                        f.parent.mkdir(parents=True, exist_ok=True)
+                        f.write_bytes(b"ELF_BIONIC")
+
+            stderr = io.StringIO()
+            with (
+                mock.patch.object(tpu, "_require_root"),
+                mock.patch.object(tpu, "_load_vendor_lp_module", return_value=fake_vendor),
+                mock.patch.object(tpu, "_mount_readonly", side_effect=fake_mount),
+                mock.patch.object(tpu, "is_mountpoint_active", return_value=False),
+                mock.patch.object(tpu.subprocess, "run", side_effect=fake_run),
+                contextlib.redirect_stderr(stderr),
+            ):
+                bionic_link = tpu.setup_runtime(rt, force=True)
+
+            self.assertTrue(tpu.is_runtime_ready(rt))
+            self.assertTrue(bionic_link.is_symlink())
+            self.assertEqual(tables, ["0 2000 linear 259:10 4096\n", "0 1000 linear 259:10 2048\n"])
+            dm_ops = [c[:2] for c in cmds if c[0] == "dmsetup"]
+            self.assertEqual(
+                dm_ops,
+                [["dmsetup", "create"], ["dmsetup", "remove"], ["dmsetup", "create"], ["dmsetup", "remove"]],
+            )
+            self.assertIn("trying next system candidate", stderr.getvalue())
+            self.assertIn("falling back to metadata slot 0 (system_a)", stderr.getvalue())
+
+            # If removing the failed DM fails, setup_runtime must fail closed without creating a second DM.
+            rt2 = pathlib.Path(td) / "rt2"
+            fake_vendor.parse_lp_slot_with_backup.side_effect = [
+                {"system_b": [(2000, 0, 4096)]},
+                {"system_a": [(1000, 0, 2048)]},
+            ]
+            fail_cmds: list[list[str]] = []
+
+            def fail_rm_run(cmd: list[str], **_kwargs: object) -> mock.Mock:
+                fail_cmds.append(cmd)
+                if cmd[:2] == ["dmsetup", "remove"]:
+                    return mock.Mock(returncode=1, stdout="", stderr="device busy")
+                return mock.Mock(returncode=0, stdout="", stderr="")
+
+            with (
+                mock.patch.object(tpu, "_require_root"),
+                mock.patch.object(tpu, "_load_vendor_lp_module", return_value=fake_vendor),
+                mock.patch.object(tpu, "_mount_readonly", side_effect=RuntimeError("bad geometry")),
+                mock.patch.object(tpu, "is_mountpoint_active", return_value=False),
+                mock.patch.object(tpu.subprocess, "run", side_effect=fail_rm_run),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "failed to remove DM"):
+                    tpu.setup_runtime(rt2, force=True)
+            self.assertEqual(sum(1 for c in fail_cmds if c[:2] == ["dmsetup", "create"]), 1)
+
     def test_teardown_and_setup_ownership_guards_preserve_unrelated_files_and_lock_inode(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             # 1. Unrelated directory with lookalike names (`.stage-notes`, `.bionic.foo`, `.bionic.1.2` with
