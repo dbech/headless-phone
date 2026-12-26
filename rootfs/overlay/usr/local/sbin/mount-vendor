@@ -9,7 +9,8 @@ Safety & format guarantees (matching AOSP fs_mgr/liblp):
   - Validates LP geometry (primary 0x1000 + backup 0x2000) including SHA-256 checksum.
   - Selects LP metadata slot from booted androidboot.slot_suffix (with explicit
     logged cross-slot fallback when the active slot has no populated `vendor`
-    extents, e.g. Linux booted on slot _b while factory Android super lives in _a).
+    extents or its extents cannot be mounted, e.g. Linux booted on slot _b while
+    factory Android super lives in _a or carries stale incomplete `vendor_b` metadata).
   - Validates LP header version (10.0..10.2), bounds within `metadata_max_size`,
     table SHA-256 checksum, and header SHA-256 checksum (with backup fallback).
   - Validates extent indexes, nonzero lengths, backing block_device == `super`,
@@ -352,11 +353,12 @@ def mount_vendor(
     noexec: bool = False,
     allow_slot_fallback: bool = True,
 ) -> bool:
-    # Always resolve and validate the expected LP vendor extents first so even an
-    # already-mounted /vendor is verified against the expected read-only DM device.
+    # Always resolve and validate the LP vendor candidates first so even an
+    # already-mounted /vendor is verified against a known read-only DM device table.
     # On Pixel (allow_slot_fallback=True), fall back to the opposite LP metadata slot if the
-    # active slot has no vendor extents. On Qualcomm/Xperia firmware staging (allow_slot_fallback=False),
-    # require active-slot vendor extents so vendor/board-id never mix slots with modem/bluetooth.
+    # active slot has no populated vendor extents or its candidate cannot be mounted.
+    # On Qualcomm/Xperia firmware staging (allow_slot_fallback=False), require active-slot
+    # vendor extents so vendor/board-id never mix slots with modem/bluetooth.
     mount_opts = "ro,nosuid,nodev,noexec" if noexec else "ro"
     required_opts = {"ro", "nosuid", "nodev", "noexec"} if noexec else {"ro"}
     if not allow_slot_fallback and preferred_suffix not in ("_a", "_b"):
@@ -372,11 +374,8 @@ def mount_vendor(
         other_slot = 1 - primary_slot
         slot_order.append((other_slot, "_b" if other_slot == 1 else "_a"))
 
-    chosen_name: str | None = None
-    chosen_exts: list[tuple[int, int, int]] = []
-    chosen_slot: int | None = None
-
-    for idx, (slot_idx, slot_sfx) in enumerate(slot_order):
+    candidates: list[tuple[int, str, list[tuple[int, int, int]]]] = []
+    for slot_idx, slot_sfx in slot_order:
         try:
             parts = parse_lp_slot_with_backup(super_dev, slot_idx)
         except (ValueError, OSError) as exc:
@@ -385,105 +384,114 @@ def mount_vendor(
 
         for cand in (f"vendor{slot_sfx}", "vendor"):
             if cand in parts and parts[cand]:
-                if idx > 0:
-                    print(
-                        f"[mount-vendor] note: active slot {primary_slot} has no populated vendor partition; "
-                        f"falling back to metadata slot {slot_idx} ({cand})"
-                    )
-                chosen_name = cand
-                chosen_exts = parts[cand]
-                chosen_slot = slot_idx
+                candidates.append((slot_idx, cand, parts[cand]))
                 break
-        if chosen_name:
-            break
 
-    if not chosen_name or chosen_slot is None:
+    if not candidates:
         print(f"[mount-vendor] ERROR: no valid populated vendor logical partition in {super_dev}", file=sys.stderr)
         return False
 
-    expected_table = build_dm_table(super_dev, chosen_exts)
     dm_dev = pathlib.Path("/dev/mapper") / DM_NAME
 
     existing_mount = get_mount_entry(mountpoint)
     if existing_mount is not None:
         src, opts = existing_mount
-        if (
-            not required_opts.issubset(set(opts))
-            or not same_block_device(pathlib.Path(src), dm_dev)
-            or not verify_readonly_dm(DM_NAME, expected_table)
-        ):
-            print(
-                f"[mount-vendor] ERROR: existing mount on {mountpoint} ({src}, opts={','.join(opts)}) "
-                f"does not match verified read-only {dm_dev} (require {mount_opts}); refusing reuse",
-                file=sys.stderr,
-            )
-            return False
-        print(f"[mount-vendor] {mountpoint} is already mounted from verified read-only {dm_dev} ({mount_opts})")
-        return True
-
-    created_dm = False
-    if dm_dev.exists():
-        if not verify_readonly_dm(DM_NAME, expected_table):
-            print(
-                f"[mount-vendor] ERROR: existing {dm_dev} does not match expected read-only table; refusing reuse",
-                file=sys.stderr,
-            )
-            return False
-    else:
-        dm = subprocess.run(
-            ["dmsetup", "create", "--readonly", DM_NAME],
-            input=expected_table,
-            text=True,
-            capture_output=True,
-            check=False,
+        for _slot_idx, _cand_name, cand_exts in candidates:
+            expected_table = build_dm_table(super_dev, cand_exts)
+            if (
+                required_opts.issubset(set(opts))
+                and same_block_device(pathlib.Path(src), dm_dev)
+                and verify_readonly_dm(DM_NAME, expected_table)
+            ):
+                print(f"[mount-vendor] {mountpoint} is already mounted from verified read-only {dm_dev} ({mount_opts})")
+                return True
+        print(
+            f"[mount-vendor] ERROR: existing mount on {mountpoint} ({src}, opts={','.join(opts)}) "
+            f"does not match any verified read-only {dm_dev} candidate (require {mount_opts}); refusing reuse",
+            file=sys.stderr,
         )
-        if dm.returncode != 0:
-            print(f"[mount-vendor] ERROR: dmsetup create --readonly {DM_NAME} failed: {dm.stderr.strip()}", file=sys.stderr)
-            return False
-        created_dm = True
+        return False
 
-    try:
-        if created_dm and not verify_readonly_dm(DM_NAME, expected_table):
-            print(f"[mount-vendor] ERROR: newly created {dm_dev} failed read-only/table verification", file=sys.stderr)
-            remove_dm_mapping(DM_NAME)
-            return False
+    for pos, (chosen_slot, chosen_name, chosen_exts) in enumerate(candidates):
+        expected_table = build_dm_table(super_dev, chosen_exts)
+        created_dm = False
+        if dm_dev.exists():
+            if not verify_readonly_dm(DM_NAME, expected_table):
+                print(
+                    f"[mount-vendor] ERROR: existing {dm_dev} does not match expected read-only table; refusing reuse",
+                    file=sys.stderr,
+                )
+                return False
+        else:
+            dm = subprocess.run(
+                ["dmsetup", "create", "--readonly", DM_NAME],
+                input=expected_table,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            if dm.returncode != 0:
+                print(f"[mount-vendor] ERROR: dmsetup create --readonly {DM_NAME} failed: {dm.stderr.strip()}", file=sys.stderr)
+                return False
+            created_dm = True
 
-        mountpoint.mkdir(parents=True, exist_ok=True)
-        res = subprocess.run(["mount", "-o", mount_opts, str(dm_dev), str(mountpoint)], capture_output=True, text=True, check=False)
-        if res.returncode != 0:
-            print(f"[mount-vendor] ERROR: mount {dm_dev} -> {mountpoint} failed: {res.stderr.strip()}", file=sys.stderr)
+        try:
+            if created_dm and not verify_readonly_dm(DM_NAME, expected_table):
+                print(f"[mount-vendor] ERROR: newly created {dm_dev} failed read-only/table verification", file=sys.stderr)
+                remove_dm_mapping(DM_NAME)
+                return False
+
+            mountpoint.mkdir(parents=True, exist_ok=True)
+            res = subprocess.run(["mount", "-o", mount_opts, str(dm_dev), str(mountpoint)], capture_output=True, text=True, check=False)
+            if res.returncode != 0:
+                mount_err = res.stderr.strip()
+                if created_dm:
+                    remove_dm_mapping(DM_NAME)
+                if pos + 1 < len(candidates):
+                    print(
+                        f"[mount-vendor] WARN: slot {chosen_slot} {chosen_name} mount failed ({mount_err}); "
+                        "trying next vendor candidate",
+                        file=sys.stderr,
+                    )
+                    continue
+                print(f"[mount-vendor] ERROR: mount {dm_dev} -> {mountpoint} failed: {mount_err}", file=sys.stderr)
+                return False
+            if noexec:
+                post_mount = get_mount_entry(mountpoint)
+                if (
+                    post_mount is None
+                    or not required_opts.issubset(set(post_mount[1]))
+                    or not same_block_device(pathlib.Path(post_mount[0]), dm_dev)
+                ):
+                    got_desc = f"{post_mount[0]}, opts={','.join(post_mount[1])}" if post_mount else "missing"
+                    print(
+                        f"[mount-vendor] ERROR: post-mount verification failed on {mountpoint} "
+                        f"({got_desc}; require {mount_opts})",
+                        file=sys.stderr,
+                    )
+                    subprocess.run(["umount", str(mountpoint)], capture_output=True, text=True, check=False)
+                    if created_dm:
+                        remove_dm_mapping(DM_NAME)
+                    return False
+        except Exception as exc:
+            print(f"[mount-vendor] ERROR: unexpected failure while mounting {dm_dev}: {exc}", file=sys.stderr)
             if created_dm:
                 remove_dm_mapping(DM_NAME)
             return False
-        if noexec:
-            post_mount = get_mount_entry(mountpoint)
-            if (
-                post_mount is None
-                or not required_opts.issubset(set(post_mount[1]))
-                or not same_block_device(pathlib.Path(post_mount[0]), dm_dev)
-            ):
-                got_desc = f"{post_mount[0]}, opts={','.join(post_mount[1])}" if post_mount else "missing"
-                print(
-                    f"[mount-vendor] ERROR: post-mount verification failed on {mountpoint} "
-                    f"({got_desc}; require {mount_opts})",
-                    file=sys.stderr,
-                )
-                subprocess.run(["umount", str(mountpoint)], capture_output=True, text=True, check=False)
-                if created_dm:
-                    remove_dm_mapping(DM_NAME)
-                return False
-    except Exception as exc:
-        print(f"[mount-vendor] ERROR: unexpected failure while mounting {dm_dev}: {exc}", file=sys.stderr)
-        if created_dm:
-            remove_dm_mapping(DM_NAME)
-        return False
 
-    total_mib = sum(n for n, _, _ in chosen_exts) * SECTOR_SIZE // (1024 * 1024)
-    print(
-        f"[mount-vendor] mounted slot {chosen_slot} {chosen_name} "
-        f"({total_mib} MiB, {len(chosen_exts)} extent(s)) -> {mountpoint} (block-level {mount_opts})"
-    )
-    return True
+        if chosen_slot != primary_slot:
+            print(
+                f"[mount-vendor] note: active slot {primary_slot} has no usable vendor partition; "
+                f"falling back to metadata slot {chosen_slot} ({chosen_name})"
+            )
+        total_mib = sum(n for n, _, _ in chosen_exts) * SECTOR_SIZE // (1024 * 1024)
+        print(
+            f"[mount-vendor] mounted slot {chosen_slot} {chosen_name} "
+            f"({total_mib} MiB, {len(chosen_exts)} extent(s)) -> {mountpoint} (block-level {mount_opts})"
+        )
+        return True
+
+    return False
 
 
 QCOM_FW_MOUNT_BASE = pathlib.Path("/run/headless-firmware")
