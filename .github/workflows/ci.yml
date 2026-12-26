@@ -2,6 +2,10 @@ name: CI
 
 on:
   push:
+    branches:
+      - master
+    tags:
+      - 'v*'
   pull_request:
   workflow_dispatch:
     inputs:
@@ -51,6 +55,10 @@ on:
         options:
           - '1'
           - '0'
+      package_sources:
+        description: Package full GPL corresponding-source archives and upload downloadable binary artifacts (always enabled on v* release tags)
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -73,7 +81,9 @@ jobs:
       run_debian_build: ${{ steps.plan.outputs.run_debian_build }}
       run_arch_build: ${{ steps.plan.outputs.run_arch_build }}
       devices: ${{ steps.plan.outputs.devices }}
+      rootfs_devices: ${{ steps.plan.outputs.rootfs_devices }}
       arch_devices: ${{ steps.plan.outputs.arch_devices }}
+      package_sources: ${{ steps.plan.outputs.package_sources }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -86,6 +96,7 @@ jobs:
           INPUT_DEVICE: ${{ inputs.device }}
           INPUT_DISTRO: ${{ inputs.distro }}
           INPUT_BUILD_MODE: ${{ inputs.build_mode }}
+          INPUT_PACKAGE_SOURCES: ${{ inputs.package_sources }}
           GITHUB_EVENT_BEFORE: ${{ github.event.before }}
         run: |
           set -euo pipefail
@@ -94,6 +105,13 @@ jobs:
           DEVICES_JSON='["raven","pdx223","rango","flame"]'
           ARCH_DEVICES_JSON='[]'
           RUN_ARCH_BUILD="false"
+          KERNEL_DEVICES_JSON="${DEVICES_JSON}"
+          ROOTFS_DEVICES_JSON="${DEVICES_JSON}"
+          PACKAGE_SOURCES="false"
+          RUN_BUILD="false"
+          RUN_DEBIAN_BUILD="false"
+          PLAN_REASONS=""
+
           if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
             if [[ "${INPUT_DEVICE}" == "all" ]]; then
               DEVICES_JSON='["raven","oriole","pdx223","rango","flame"]'
@@ -130,86 +148,84 @@ jobs:
                 ;;
               *) echo "ERROR: unknown distro '${INPUT_DISTRO}'" >&2; exit 1 ;;
             esac
-          fi
 
-          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" && "${INPUT_BUILD_MODE:-custom}" == "baseline" && ("${DEVICES_JSON}" == *'"pdx223"'* || "${DEVICES_JSON}" == *'"rango"'* || "${DEVICES_JSON}" == *'"flame"'*) ]]; then
-            echo "ERROR: build_mode=baseline cannot build a bootable pdx223, rango, or flame bundle (pdx223 requires UFS/ABL patches; rango stock lga_defconfig disables devtmpfs and enables BTF exceeding ABL's Image size limit; flame requires board DTS and text_offset=0x80000 ABL patches). Select build_mode=custom or target raven/oriole for baseline builds." >&2
-            exit 1
-          fi
+            if [[ "${INPUT_BUILD_MODE:-custom}" == "baseline" && ("${DEVICES_JSON}" == *'"pdx223"'* || "${DEVICES_JSON}" == *'"rango"'* || "${DEVICES_JSON}" == *'"flame"'*) ]]; then
+              echo "ERROR: build_mode=baseline cannot build a bootable pdx223, rango, or flame bundle (pdx223 requires UFS/ABL patches; rango stock lga_defconfig disables devtmpfs and enables BTF exceeding ABL's Image size limit; flame requires board DTS and text_offset=0x80000 ABL patches). Select build_mode=custom or target raven/oriole for baseline builds." >&2
+              exit 1
+            fi
 
-          RUN_BUILD="false"
-          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]] || \
-             [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             RUN_BUILD="true"
-          elif [[ "${GITHUB_EVENT_NAME}" == "push" && "${GITHUB_REF}" == "refs/heads/master" ]]; then
-            if [[ -n "${GITHUB_EVENT_BEFORE}" ]] && \
-               [[ "${GITHUB_EVENT_BEFORE}" != "0000000000000000000000000000000000000000" ]] && \
-               git cat-file -e "${GITHUB_EVENT_BEFORE}^{commit}" 2>/dev/null; then
-              CHANGED_FILES="$(git diff --name-only "${GITHUB_EVENT_BEFORE}" HEAD)"
-              echo "Changed files pushed to master:"
-              if [[ -n "${CHANGED_FILES}" ]]; then
-                printf '%s\n' "${CHANGED_FILES}" | sed 's/^/  /'
-              else
-                echo "  (none)"
-              fi
-              set +e
-              git diff --quiet "${GITHUB_EVENT_BEFORE}" HEAD -- kernel/ initramfs/ rootfs/ devices/ packages/ apt/ tools/avb_footer.py tools/tpu/ tools/lm/ tools/vpu/ tools/gxp/ tools/camera/ tools/gpu/ tools/sensors/ tools/gnss/ .github/workflows/ci.yml
-              diff_rc=$?
-              set -e
-              if [[ "${diff_rc}" -eq 1 ]]; then
-                RUN_BUILD="true"
-              elif [[ "${diff_rc}" -eq 0 ]]; then
-                RUN_BUILD="false"
-              else
-                echo "ERROR: git diff failed (rc=${diff_rc})" >&2
-                exit "${diff_rc}"
-              fi
+            KERNEL_DEVICES_JSON="${DEVICES_JSON}"
+            if [[ "${INPUT_DISTRO:-debian}" == arch ]]; then
+              RUN_DEBIAN_BUILD="false"
+              ROOTFS_DEVICES_JSON='[]'
             else
-              echo "WARN: github.event.before unavailable or unreachable; defaulting to full kernel/rootfs build" >&2
-              RUN_BUILD="true"
+              RUN_DEBIAN_BUILD="true"
+              ROOTFS_DEVICES_JSON="${DEVICES_JSON}"
             fi
-          elif [[ "${GITHUB_EVENT_NAME}" == "pull_request" ]]; then
-            # On pull_request, actions/checkout checks out the PR merge commit (HEAD^1 = base).
-            if git rev-parse --verify HEAD^1 >/dev/null 2>&1; then
-              BASE="HEAD^1"
-              CHANGED_FILES="$(git diff --name-only "${BASE}" HEAD)"
-              echo "Changed files in PR:"
-              if [[ -n "${CHANGED_FILES}" ]]; then
-                printf '%s\n' "${CHANGED_FILES}" | sed 's/^/  /'
-              else
-                echo "  (none)"
-              fi
-              set +e
-              git diff --quiet "${BASE}" HEAD -- kernel/ initramfs/ rootfs/ devices/ packages/ apt/ tools/avb_footer.py tools/tpu/ tools/lm/ tools/vpu/ tools/gxp/ tools/camera/ tools/gpu/ tools/sensors/ tools/gnss/ .github/workflows/ci.yml
-              diff_rc=$?
-              set -e
-              if [[ "${diff_rc}" -eq 1 ]]; then
-                RUN_BUILD="true"
-              elif [[ "${diff_rc}" -eq 0 ]]; then
-                RUN_BUILD="false"
-              else
-                echo "ERROR: git diff failed (rc=${diff_rc})" >&2
-                exit "${diff_rc}"
-              fi
-            else
-              echo "WARN: HEAD^1 not available; defaulting to full kernel/rootfs build" >&2
-              RUN_BUILD="true"
+            if [[ "${INPUT_PACKAGE_SOURCES:-true}" == "true" || "${GITHUB_REF:-}" == refs/tags/v* ]]; then
+              PACKAGE_SOURCES="true"
+            elif [[ "${RUN_ARCH_BUILD}" == "true" ]]; then
+              echo "ERROR: workflow_dispatch with distro=arch or distro=all requires package_sources=true so rootfs-arch receives the matching boot-bundle artifact." >&2
+              exit 1
             fi
-          fi
+            PLAN_REASONS="workflow_dispatch: device=${INPUT_DEVICE}, distro=${INPUT_DISTRO:-debian}, package_sources=${PACKAGE_SOURCES}"
+          else
+            PLAN_JSON="$(python3 tools/ci_plan.py plan \
+              --event "${GITHUB_EVENT_NAME}" \
+              --ref "${GITHUB_REF}" \
+              --verified-devices "${DEVICES_JSON}" \
+              --event-before "${GITHUB_EVENT_BEFORE:-}")"
+            PLAN_ENV="$(python3 - "${PLAN_JSON}" <<'PY'
+          import json, shlex, sys
 
-          RUN_DEBIAN_BUILD="${RUN_BUILD}"
-          if [[ "${GITHUB_EVENT_NAME}" != "workflow_dispatch" ]]; then
+          p = json.loads(sys.argv[1])
+          pairs = {
+              "RUN_BUILD": "true" if p["run_build"] else "false",
+              "RUN_DEBIAN_BUILD": "true" if p["run_debian_build"] else "false",
+              "KERNEL_DEVICES_JSON": json.dumps(p["kernel_devices"], separators=(",", ":")),
+              "ROOTFS_DEVICES_JSON": json.dumps(p["rootfs_devices"], separators=(",", ":")),
+              "PACKAGE_SOURCES": "true" if p["package_sources"] else "false",
+              "PLAN_REASONS": "; ".join(p["reasons"]).replace("\n", " "),
+          }
+          for k, v in pairs.items():
+              print(f"{k}={shlex.quote(v)}")
+          PY
+            )"
+            eval "${PLAN_ENV}"
+
             python3 tools/verify_device_profiles.py --check-ci-devices "${DEVICES_JSON}"
+            if [[ "${KERNEL_DEVICES_JSON}" != "[]" ]]; then
+              python3 tools/verify_device_profiles.py --check-ci-devices "${KERNEL_DEVICES_JSON}"
+            fi
+            if [[ "${ROOTFS_DEVICES_JSON}" != "[]" ]]; then
+              python3 tools/verify_device_profiles.py --check-ci-devices "${ROOTFS_DEVICES_JSON}"
+            fi
             python3 tools/verify_device_profiles.py --check-ci-arch-devices "${ARCH_DEVICES_JSON}"
-          elif [[ "${INPUT_DISTRO:-debian}" == arch ]]; then
-            RUN_DEBIAN_BUILD="false"
           fi
 
+          echo "CI build plan: ${PLAN_REASONS}"
           echo "run_build=${RUN_BUILD}" | tee -a "${GITHUB_OUTPUT}"
           echo "run_debian_build=${RUN_DEBIAN_BUILD}" | tee -a "${GITHUB_OUTPUT}"
           echo "run_arch_build=${RUN_ARCH_BUILD}" | tee -a "${GITHUB_OUTPUT}"
-          echo "devices=${DEVICES_JSON}" | tee -a "${GITHUB_OUTPUT}"
+          echo "devices=${KERNEL_DEVICES_JSON}" | tee -a "${GITHUB_OUTPUT}"
+          echo "rootfs_devices=${ROOTFS_DEVICES_JSON}" | tee -a "${GITHUB_OUTPUT}"
           echo "arch_devices=${ARCH_DEVICES_JSON}" | tee -a "${GITHUB_OUTPUT}"
+          echo "package_sources=${PACKAGE_SOURCES}" | tee -a "${GITHUB_OUTPUT}"
+
+          if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
+            cat >> "${GITHUB_STEP_SUMMARY}" <<EOF
+          ### CI Build Plan
+
+          | Field | Value |
+          |---|---|
+          | Kernel & Boot matrix | \`${KERNEL_DEVICES_JSON}\` (run=\`${RUN_BUILD}\`) |
+          | Debian Rootfs matrix | \`${ROOTFS_DEVICES_JSON}\` (run=\`${RUN_DEBIAN_BUILD}\`) |
+          | Arch Rootfs matrix | \`${ARCH_DEVICES_JSON}\` (run=\`${RUN_ARCH_BUILD}\`) |
+          | Package GPL sources & upload binaries | \`${PACKAGE_SOURCES}\` |
+          | Scope rationale | ${PLAN_REASONS} |
+          EOF
+          fi
 
       - name: Shell syntax and device profile checks
         run: |
@@ -321,6 +337,7 @@ jobs:
       INPUT_BUILD_MODE: ${{ inputs.build_mode }}
       INPUT_LTO_MODE: ${{ inputs.lto_mode }}
       INPUT_SHELL_MODE: ${{ inputs.shell_mode }}
+      PACKAGE_SOURCES: ${{ needs.checks.outputs.package_sources }}
       MOBY_CHECK_CONFIG_COMMIT: 01573380f945924cd2b4d99330fb233bc5117bb8
       AOSP_MKBOOTIMG_COMMIT: d2bb0af5ba6d3198a3e99529c97eda1be0b5a093
     steps:
@@ -496,68 +513,73 @@ jobs:
             E2FSCK_SRC_VER="${E2FSCK_VER}"
           fi
 
-          (
-            cd "${BB_SRC_STAGE}/sources"
-            APT_CONFIG="${BB_APT}/apt.conf" apt-get -o Acquire::Retries=3 source --download-only --only-source "${BB_SRC_PKG}=${BB_SRC_VER}"
-          )
-          ls -lh "${BB_SRC_STAGE}/sources"
-          test -n "$(find "${BB_SRC_STAGE}/sources" -maxdepth 1 -name 'busybox_*.dsc' -print -quit)"
-          test -n "$(find "${BB_SRC_STAGE}/sources" -maxdepth 1 -name 'busybox_*.orig.tar.*' ! -name '*.asc' ! -name '*.sig' -print -quit)"
-          test -n "$(find "${BB_SRC_STAGE}/sources" -maxdepth 1 \( -name 'busybox_*.debian.tar.*' -o -name 'busybox_*.diff.gz' \) ! -name '*.asc' ! -name '*.sig' -print -quit)"
-
-          (
-            cd "${E2FSCK_SRC_STAGE}/sources"
-            APT_CONFIG="${BB_APT}/apt.conf" apt-get -o Acquire::Retries=3 source --download-only --only-source \
-              "${E2FSCK_SRC_PKG}=${E2FSCK_SRC_VER}" \
-              "glibc=${E2FSCK_STATIC_GLIBC_SRC_VERSION}"
-
-            # Fetch exact Launchpad primary archive util-linux source matching e2fsprogs buildinfo
-            # (libblkid-dev & uuid-dev 2.39.3-9ubuntu4 in build/28034949) with strict SHA-256 verification.
-            UL_VER="${E2FSCK_STATIC_UTIL_LINUX_SRC_VERSION}"
-            UL_UPSTREAM="${UL_VER%%-*}"
-            curl -fsSL --retry 3 -o "util-linux_${UL_VER}.dsc" \
-              "${E2FSCK_STATIC_UTIL_LINUX_BASE_URL}/util-linux_${UL_VER}.dsc"
-            curl -fsSL --retry 3 -o "util-linux_${UL_UPSTREAM}.orig.tar.xz" \
-              "${E2FSCK_STATIC_UTIL_LINUX_BASE_URL}/util-linux_${UL_UPSTREAM}.orig.tar.xz"
-            curl -fsSL --retry 3 -o "util-linux_${UL_VER}.debian.tar.xz" \
-              "${E2FSCK_STATIC_UTIL_LINUX_BASE_URL}/util-linux_${UL_VER}.debian.tar.xz"
-            printf '%s  %s\n' \
-              "${E2FSCK_STATIC_UTIL_LINUX_DSC_SHA256}" "util-linux_${UL_VER}.dsc" \
-              "${E2FSCK_STATIC_UTIL_LINUX_ORIG_SHA256}" "util-linux_${UL_UPSTREAM}.orig.tar.xz" \
-              "${E2FSCK_STATIC_UTIL_LINUX_DEBIAN_SHA256}" "util-linux_${UL_VER}.debian.tar.xz" \
-              | sha256sum -c -
-          )
-          ls -lh "${E2FSCK_SRC_STAGE}/sources"
-          for req_src in e2fsprogs util-linux glibc; do
-            test -n "$(find "${E2FSCK_SRC_STAGE}/sources" -maxdepth 1 -name "${req_src}_*.dsc" -print -quit)"
-            test -n "$(find "${E2FSCK_SRC_STAGE}/sources" -maxdepth 1 -name "${req_src}_*.orig.tar.*" ! -name '*.asc' ! -name '*.sig' -print -quit)"
-            test -n "$(find "${E2FSCK_SRC_STAGE}/sources" -maxdepth 1 \( -name "${req_src}_*.debian.tar.*" -o -name "${req_src}_*.diff.gz" \) ! -name '*.asc' ! -name '*.sig' -print -quit)"
-          done
-
-          # Verify e2fsck.static's upstream static-link inventory matches our bundled source offer
-          # (e2fsprogs internal libs + util-linux libblkid/libuuid + glibc libc; no unexpected libs).
-          E2FSCK_ORIG_TAR="$(find "${E2FSCK_SRC_STAGE}/sources" -maxdepth 1 -name 'e2fsprogs_*.orig.tar.*' ! -name '*.asc' ! -name '*.sig' -print -quit)"
-          test -n "${E2FSCK_ORIG_TAR}"
-          E2FSCK_MAKEFILE_IN="$(tar -xOf "${E2FSCK_ORIG_TAR}" --wildcards '*/e2fsck/Makefile.in')"
-          grep -q 'STATIC_LIBEXT2FS' <<<"${E2FSCK_MAKEFILE_IN}"
-          grep -q 'STATIC_LIBBLKID' <<<"${E2FSCK_MAKEFILE_IN}"
-          grep -q 'STATIC_LIBUUID' <<<"${E2FSCK_MAKEFILE_IN}"
-
           # Preserve Ubuntu copyright files and referenced license texts for boot bundle distribution.
           test -f "${BB_TMP}/extract/usr/share/doc/busybox-static/copyright"
           cp -a "${BB_TMP}/extract/usr/share/doc/busybox-static/copyright" "${BB_SRC_STAGE}/licenses/busybox-static.copyright"
           test -f "${BB_TMP}/extract-e2fsck/usr/share/doc/e2fsck-static/copyright"
           cp -a "${BB_TMP}/extract-e2fsck/usr/share/doc/e2fsck-static/copyright" "${E2FSCK_SRC_STAGE}/licenses/e2fsck-static.copyright"
-          UL_DEB_TAR="$(find "${E2FSCK_SRC_STAGE}/sources" -maxdepth 1 -name 'util-linux_*.debian.tar.*' ! -name '*.asc' ! -name '*.sig' -print -quit)"
-          test -n "${UL_DEB_TAR}"
-          tar -xOf "${UL_DEB_TAR}" debian/copyright > "${E2FSCK_SRC_STAGE}/licenses/util-linux.copyright"
-          GLIBC_DEB_TAR="$(find "${E2FSCK_SRC_STAGE}/sources" -maxdepth 1 -name 'glibc_*.debian.tar.*' ! -name '*.asc' ! -name '*.sig' -print -quit)"
-          test -n "${GLIBC_DEB_TAR}"
-          tar -xOf "${GLIBC_DEB_TAR}" debian/copyright > "${E2FSCK_SRC_STAGE}/licenses/glibc.copyright"
           for common_lic in GPL-2 LGPL-2 LGPL-2.1; do
             test -f "/usr/share/common-licenses/${common_lic}"
             cp -a "/usr/share/common-licenses/${common_lic}" "${E2FSCK_SRC_STAGE}/licenses/${common_lic}"
           done
+
+          if [[ "${PACKAGE_SOURCES:-false}" == "true" ]]; then
+            (
+              cd "${BB_SRC_STAGE}/sources"
+              APT_CONFIG="${BB_APT}/apt.conf" apt-get -o Acquire::Retries=3 source --download-only --only-source "${BB_SRC_PKG}=${BB_SRC_VER}"
+            )
+            ls -lh "${BB_SRC_STAGE}/sources"
+            test -n "$(find "${BB_SRC_STAGE}/sources" -maxdepth 1 -name 'busybox_*.dsc' -print -quit)"
+            test -n "$(find "${BB_SRC_STAGE}/sources" -maxdepth 1 -name 'busybox_*.orig.tar.*' ! -name '*.asc' ! -name '*.sig' -print -quit)"
+            test -n "$(find "${BB_SRC_STAGE}/sources" -maxdepth 1 \( -name 'busybox_*.debian.tar.*' -o -name 'busybox_*.diff.gz' \) ! -name '*.asc' ! -name '*.sig' -print -quit)"
+
+            (
+              cd "${E2FSCK_SRC_STAGE}/sources"
+              APT_CONFIG="${BB_APT}/apt.conf" apt-get -o Acquire::Retries=3 source --download-only --only-source \
+                "${E2FSCK_SRC_PKG}=${E2FSCK_SRC_VER}" \
+                "glibc=${E2FSCK_STATIC_GLIBC_SRC_VERSION}"
+
+              # Fetch exact Launchpad primary archive util-linux source matching e2fsprogs buildinfo
+              # (libblkid-dev & uuid-dev 2.39.3-9ubuntu4 in build/28034949) with strict SHA-256 verification.
+              UL_VER="${E2FSCK_STATIC_UTIL_LINUX_SRC_VERSION}"
+              UL_UPSTREAM="${UL_VER%%-*}"
+              curl -fsSL --retry 3 -o "util-linux_${UL_VER}.dsc" \
+                "${E2FSCK_STATIC_UTIL_LINUX_BASE_URL}/util-linux_${UL_VER}.dsc"
+              curl -fsSL --retry 3 -o "util-linux_${UL_UPSTREAM}.orig.tar.xz" \
+                "${E2FSCK_STATIC_UTIL_LINUX_BASE_URL}/util-linux_${UL_UPSTREAM}.orig.tar.xz"
+              curl -fsSL --retry 3 -o "util-linux_${UL_VER}.debian.tar.xz" \
+                "${E2FSCK_STATIC_UTIL_LINUX_BASE_URL}/util-linux_${UL_VER}.debian.tar.xz"
+              printf '%s  %s\n' \
+                "${E2FSCK_STATIC_UTIL_LINUX_DSC_SHA256}" "util-linux_${UL_VER}.dsc" \
+                "${E2FSCK_STATIC_UTIL_LINUX_ORIG_SHA256}" "util-linux_${UL_UPSTREAM}.orig.tar.xz" \
+                "${E2FSCK_STATIC_UTIL_LINUX_DEBIAN_SHA256}" "util-linux_${UL_VER}.debian.tar.xz" \
+                | sha256sum -c -
+            )
+            ls -lh "${E2FSCK_SRC_STAGE}/sources"
+            for req_src in e2fsprogs util-linux glibc; do
+              test -n "$(find "${E2FSCK_SRC_STAGE}/sources" -maxdepth 1 -name "${req_src}_*.dsc" -print -quit)"
+              test -n "$(find "${E2FSCK_SRC_STAGE}/sources" -maxdepth 1 -name "${req_src}_*.orig.tar.*" ! -name '*.asc' ! -name '*.sig' -print -quit)"
+              test -n "$(find "${E2FSCK_SRC_STAGE}/sources" -maxdepth 1 \( -name "${req_src}_*.debian.tar.*" -o -name "${req_src}_*.diff.gz" \) ! -name '*.asc' ! -name '*.sig' -print -quit)"
+            done
+
+            # Verify e2fsck.static's upstream static-link inventory matches our bundled source offer
+            # (e2fsprogs internal libs + util-linux libblkid/libuuid + glibc libc; no unexpected libs).
+            E2FSCK_ORIG_TAR="$(find "${E2FSCK_SRC_STAGE}/sources" -maxdepth 1 -name 'e2fsprogs_*.orig.tar.*' ! -name '*.asc' ! -name '*.sig' -print -quit)"
+            test -n "${E2FSCK_ORIG_TAR}"
+            E2FSCK_MAKEFILE_IN="$(tar -xOf "${E2FSCK_ORIG_TAR}" --wildcards '*/e2fsck/Makefile.in')"
+            grep -q 'STATIC_LIBEXT2FS' <<<"${E2FSCK_MAKEFILE_IN}"
+            grep -q 'STATIC_LIBBLKID' <<<"${E2FSCK_MAKEFILE_IN}"
+            grep -q 'STATIC_LIBUUID' <<<"${E2FSCK_MAKEFILE_IN}"
+
+            UL_DEB_TAR="$(find "${E2FSCK_SRC_STAGE}/sources" -maxdepth 1 -name 'util-linux_*.debian.tar.*' ! -name '*.asc' ! -name '*.sig' -print -quit)"
+            test -n "${UL_DEB_TAR}"
+            tar -xOf "${UL_DEB_TAR}" debian/copyright > "${E2FSCK_SRC_STAGE}/licenses/util-linux.copyright"
+            GLIBC_DEB_TAR="$(find "${E2FSCK_SRC_STAGE}/sources" -maxdepth 1 -name 'glibc_*.debian.tar.*' ! -name '*.asc' ! -name '*.sig' -print -quit)"
+            test -n "${GLIBC_DEB_TAR}"
+            tar -xOf "${GLIBC_DEB_TAR}" debian/copyright > "${E2FSCK_SRC_STAGE}/licenses/glibc.copyright"
+          else
+            echo "Skipping BusyBox/e2fsprogs deb-src downloads (PACKAGE_SOURCES=${PACKAGE_SOURCES:-false}; packaged on v* release tags and workflow_dispatch)."
+          fi
 
           sudo mkdir -p /opt/headless-phone/arm64
           if [[ -x "${BB_TMP}/extract/usr/bin/busybox" ]]; then
@@ -673,94 +695,99 @@ jobs:
           echo "=== Disk usage at build peak ==="
           df -h /tmp "${PWD}"
 
-          echo "=== Archiving complete patched kernel corresponding source (GPL-2.0-only) ==="
-          case "${KERNEL_BACKEND:-grapheneos-6.1}" in
-            grapheneos-6.1)
-              KERNEL_SRC_DIRNAME="kernel_pixel_6.1"
-              # Reclaim Bazel/Kleaf build outputs and prebuilt host compiler toolchains before archiving source.
-              rm -rf \
-                "${BUILD_WORKDIR}/home" \
-                "${BUILD_WORKDIR}/${KERNEL_SRC_DIRNAME}/out" \
-                "${BUILD_WORKDIR}/${KERNEL_SRC_DIRNAME}/bazel-"* \
-                "${BUILD_WORKDIR}/${KERNEL_SRC_DIRNAME}/prebuilts"
-              ;;
-            grapheneos-6.18)
-              KERNEL_SRC_DIRNAME="kernel_pixel_6.18"
-              # Reclaim Bazel/Kleaf build outputs, VCS metadata (.repo), and prebuilt host compiler toolchains before archiving source.
-              rm -rf \
-                "${BUILD_WORKDIR}/home" \
-                "${BUILD_WORKDIR}/${KERNEL_SRC_DIRNAME}/out" \
-                "${BUILD_WORKDIR}/${KERNEL_SRC_DIRNAME}/bazel-"* \
-                "${BUILD_WORKDIR}/${KERNEL_SRC_DIRNAME}/prebuilts" \
-                "${BUILD_WORKDIR}/${KERNEL_SRC_DIRNAME}/.repo"
-              ;;
-            mainline)
-              KERNEL_SRC_DIRNAME="kernel_mainline_${DEVICE}"
-              # Reclaim out-of-tree kbuild objects before archiving corresponding source.
-              rm -rf "${BUILD_WORKDIR}/kbuild_${DEVICE}"
-              ;;
-            *)
-              echo "ERROR: unsupported KERNEL_BACKEND='${KERNEL_BACKEND}' for source archiving" >&2
-              exit 1
-              ;;
-          esac
-
-          test -d "${BUILD_WORKDIR}/${KERNEL_SRC_DIRNAME}"
-          KERNEL_CFG_META="${BUILD_WORKDIR}/${KERNEL_SRC_DIRNAME}/headless-phone-config"
-          rm -rf "${KERNEL_CFG_META}" "${KERNEL_SRC_STAGE}"
-          mkdir -p "${KERNEL_CFG_META}/patches" "${KERNEL_SRC_STAGE}"
-          cp -a "kernel/VERSIONS.env" "kernel/headless.fragment" "${KERNEL_CFG_META}/"
-          cp -a "devices/${DEVICE}/device.env" "${KERNEL_CFG_META}/"
-          if [[ -f "devices/${DEVICE}/kernel.fragment" ]]; then
-            cp -a "devices/${DEVICE}/kernel.fragment" "${KERNEL_CFG_META}/device-kernel.fragment"
-          fi
-          if [[ -n "${DTBO_DTS_FILES:-}" ]]; then
-            mkdir -p "${KERNEL_CFG_META}/dtbo"
-            for dts_rel in ${DTBO_DTS_FILES}; do
-              if [[ -f "${dts_rel}" ]]; then
-                cp -a "${dts_rel}" "${KERNEL_CFG_META}/dtbo/"
-              fi
-            done
-          fi
-          cp -a "${DEV_OUT}/kernel/build-info.txt" "${KERNEL_CFG_META}/"
           if [[ ! -s "${DEV_OUT}/kernel/kernel.config" ]]; then
             echo "ERROR: resolved kernel.config missing or empty (required in both custom and baseline builds)" >&2
             exit 1
           fi
-          cp -a "${DEV_OUT}/kernel/kernel.config" "${KERNEL_CFG_META}/"
-          if [[ -f "${DEV_OUT}/kernel/patches-manifest.tsv" ]]; then
-            cp -a "${DEV_OUT}/kernel/patches-manifest.tsv" "${KERNEL_CFG_META}/"
-          fi
-          shopt -s nullglob
-          kpatch_rels=()
-          if [[ "${KERNEL_BACKEND:-grapheneos-6.1}" == "grapheneos-6.1" ]]; then
-            for pf in kernel/patches/*.patch; do
-              kpatch_rels+=("${pf#kernel/patches/}")
-            done
-          fi
-          if [[ -n "${KERNEL_BACKEND:-}" && -d "kernel/patches/${KERNEL_BACKEND}" ]]; then
-            for pf in "kernel/patches/${KERNEL_BACKEND}"/*.patch; do
-              kpatch_rels+=("${pf#kernel/patches/}")
-            done
-          fi
-          dev_patches=()
-          if [[ "${KERNEL_BACKEND:-}" == "mainline" && -d "devices/${DEVICE}/patches" ]]; then
-            for pf in "devices/${DEVICE}/patches"/*.patch; do
-              dev_patches+=("${pf}")
-            done
-          fi
-          shopt -u nullglob
-          if [[ "${#kpatch_rels[@]}" -gt 0 ]]; then
-            (cd kernel/patches && cp -a --parents "${kpatch_rels[@]}" "${KERNEL_CFG_META}/patches/")
-          fi
-          if [[ "${#dev_patches[@]}" -gt 0 ]]; then
-            cp -a "${dev_patches[@]}" "${KERNEL_CFG_META}/patches/"
-          fi
 
-          tar --exclude='.git' --exclude='.repo' -cf - -C "${BUILD_WORKDIR}" "${KERNEL_SRC_DIRNAME}" \
-            | zstd -T0 -o "${KERNEL_SRC_STAGE}/kernel-source-${DEVICE}.tar.zst"
-          test -s "${KERNEL_SRC_STAGE}/kernel-source-${DEVICE}.tar.zst"
-          ls -lh "${KERNEL_SRC_STAGE}/kernel-source-${DEVICE}.tar.zst"
+          if [[ "${PACKAGE_SOURCES:-false}" == "true" ]]; then
+            echo "=== Archiving complete patched kernel corresponding source (GPL-2.0-only) ==="
+            case "${KERNEL_BACKEND:-grapheneos-6.1}" in
+              grapheneos-6.1)
+                KERNEL_SRC_DIRNAME="kernel_pixel_6.1"
+                # Reclaim Bazel/Kleaf build outputs and prebuilt host compiler toolchains before archiving source.
+                rm -rf \
+                  "${BUILD_WORKDIR}/home" \
+                  "${BUILD_WORKDIR}/${KERNEL_SRC_DIRNAME}/out" \
+                  "${BUILD_WORKDIR}/${KERNEL_SRC_DIRNAME}/bazel-"* \
+                  "${BUILD_WORKDIR}/${KERNEL_SRC_DIRNAME}/prebuilts"
+                ;;
+              grapheneos-6.18)
+                KERNEL_SRC_DIRNAME="kernel_pixel_6.18"
+                # Reclaim Bazel/Kleaf build outputs, VCS metadata (.repo), and prebuilt host compiler toolchains before archiving source.
+                rm -rf \
+                  "${BUILD_WORKDIR}/home" \
+                  "${BUILD_WORKDIR}/${KERNEL_SRC_DIRNAME}/out" \
+                  "${BUILD_WORKDIR}/${KERNEL_SRC_DIRNAME}/bazel-"* \
+                  "${BUILD_WORKDIR}/${KERNEL_SRC_DIRNAME}/prebuilts" \
+                  "${BUILD_WORKDIR}/${KERNEL_SRC_DIRNAME}/.repo"
+                ;;
+              mainline)
+                KERNEL_SRC_DIRNAME="kernel_mainline_${DEVICE}"
+                # Reclaim out-of-tree kbuild objects before archiving corresponding source.
+                rm -rf "${BUILD_WORKDIR}/kbuild_${DEVICE}"
+                ;;
+              *)
+                echo "ERROR: unsupported KERNEL_BACKEND='${KERNEL_BACKEND}' for source archiving" >&2
+                exit 1
+                ;;
+            esac
+
+            test -d "${BUILD_WORKDIR}/${KERNEL_SRC_DIRNAME}"
+            KERNEL_CFG_META="${BUILD_WORKDIR}/${KERNEL_SRC_DIRNAME}/headless-phone-config"
+            rm -rf "${KERNEL_CFG_META}" "${KERNEL_SRC_STAGE}"
+            mkdir -p "${KERNEL_CFG_META}/patches" "${KERNEL_SRC_STAGE}"
+            cp -a "kernel/VERSIONS.env" "kernel/headless.fragment" "${KERNEL_CFG_META}/"
+            cp -a "devices/${DEVICE}/device.env" "${KERNEL_CFG_META}/"
+            if [[ -f "devices/${DEVICE}/kernel.fragment" ]]; then
+              cp -a "devices/${DEVICE}/kernel.fragment" "${KERNEL_CFG_META}/device-kernel.fragment"
+            fi
+            if [[ -n "${DTBO_DTS_FILES:-}" ]]; then
+              mkdir -p "${KERNEL_CFG_META}/dtbo"
+              for dts_rel in ${DTBO_DTS_FILES}; do
+                if [[ -f "${dts_rel}" ]]; then
+                  cp -a "${dts_rel}" "${KERNEL_CFG_META}/dtbo/"
+                fi
+              done
+            fi
+            cp -a "${DEV_OUT}/kernel/build-info.txt" "${KERNEL_CFG_META}/"
+            cp -a "${DEV_OUT}/kernel/kernel.config" "${KERNEL_CFG_META}/"
+            if [[ -f "${DEV_OUT}/kernel/patches-manifest.tsv" ]]; then
+              cp -a "${DEV_OUT}/kernel/patches-manifest.tsv" "${KERNEL_CFG_META}/"
+            fi
+            shopt -s nullglob
+            kpatch_rels=()
+            if [[ "${KERNEL_BACKEND:-grapheneos-6.1}" == "grapheneos-6.1" ]]; then
+              for pf in kernel/patches/*.patch; do
+                kpatch_rels+=("${pf#kernel/patches/}")
+              done
+            fi
+            if [[ -n "${KERNEL_BACKEND:-}" && -d "kernel/patches/${KERNEL_BACKEND}" ]]; then
+              for pf in "kernel/patches/${KERNEL_BACKEND}"/*.patch; do
+                kpatch_rels+=("${pf#kernel/patches/}")
+              done
+            fi
+            dev_patches=()
+            if [[ "${KERNEL_BACKEND:-}" == "mainline" && -d "devices/${DEVICE}/patches" ]]; then
+              for pf in "devices/${DEVICE}/patches"/*.patch; do
+                dev_patches+=("${pf}")
+              done
+            fi
+            shopt -u nullglob
+            if [[ "${#kpatch_rels[@]}" -gt 0 ]]; then
+              (cd kernel/patches && cp -a --parents "${kpatch_rels[@]}" "${KERNEL_CFG_META}/patches/")
+            fi
+            if [[ "${#dev_patches[@]}" -gt 0 ]]; then
+              cp -a "${dev_patches[@]}" "${KERNEL_CFG_META}/patches/"
+            fi
+
+            tar --exclude='.git' --exclude='.repo' -cf - -C "${BUILD_WORKDIR}" "${KERNEL_SRC_DIRNAME}" \
+              | zstd -T0 -o "${KERNEL_SRC_STAGE}/kernel-source-${DEVICE}.tar.zst"
+            test -s "${KERNEL_SRC_STAGE}/kernel-source-${DEVICE}.tar.zst"
+            ls -lh "${KERNEL_SRC_STAGE}/kernel-source-${DEVICE}.tar.zst"
+          else
+            echo "Skipping full kernel source archive (PACKAGE_SOURCES=${PACKAGE_SOURCES:-false}; packaged on v* release tags and workflow_dispatch)."
+          fi
 
       - name: Build Header v4 boot images and modules archive
         run: |
@@ -984,30 +1011,38 @@ jobs:
             cp -a "${DEV_OUT}/boot/bootimg-headers.txt" "${LOG_DIR}/"
           fi
 
-          # Stage complete patched kernel source archive alongside the boot bundle for GPLv2 §3(a) compliance.
           KERNEL_SRC_ARCHIVE="kernel-source-${DEVICE}.tar.zst"
-          test -s "${KERNEL_SRC_STAGE}/${KERNEL_SRC_ARCHIVE}"
-          mv "${KERNEL_SRC_STAGE}/${KERNEL_SRC_ARCHIVE}" "${ARTIFACT_DIR}/${KERNEL_SRC_ARCHIVE}"
-          KERNEL_SRC_ARCHIVE_SHA256="$(sha256sum "${ARTIFACT_DIR}/${KERNEL_SRC_ARCHIVE}" | awk '{print $1}')"
-
-          # Archive exact BusyBox corresponding source alongside the boot bundle for GPLv2 §3(a) compliance.
           BB_SRC_ARCHIVE="busybox-source-${DEVICE}.tar.zst"
-          tar --zstd -cf "${ARTIFACT_DIR}/${BB_SRC_ARCHIVE}" -C "${BB_SRC_STAGE}/sources" .
-          BB_SRC_ARCHIVE_SHA256="$(sha256sum "${ARTIFACT_DIR}/${BB_SRC_ARCHIVE}" | awk '{print $1}')"
-          BB_SRC_FILES_SHA256="$(
-            cd "${BB_SRC_STAGE}/sources"
-            find . -maxdepth 1 -type f -printf '%P\0' | LC_ALL=C sort -z | xargs -0 sha256sum
-          )"
-
-          # Archive exact e2fsprogs (+ statically linked util-linux libblkid/libuuid & glibc)
-          # corresponding sources alongside the boot bundle for GPLv2/LGPLv2.1 compliance.
           E2FSCK_SRC_ARCHIVE="e2fsprogs-source-${DEVICE}.tar.zst"
-          tar --zstd -cf "${ARTIFACT_DIR}/${E2FSCK_SRC_ARCHIVE}" -C "${E2FSCK_SRC_STAGE}/sources" .
-          E2FSCK_SRC_ARCHIVE_SHA256="$(sha256sum "${ARTIFACT_DIR}/${E2FSCK_SRC_ARCHIVE}" | awk '{print $1}')"
-          E2FSCK_SRC_FILES_SHA256="$(
-            cd "${E2FSCK_SRC_STAGE}/sources"
-            find . -maxdepth 1 -type f -printf '%P\0' | LC_ALL=C sort -z | xargs -0 sha256sum
-          )"
+          if [[ "${PACKAGE_SOURCES:-false}" == "true" ]]; then
+            # Stage complete patched kernel source archive alongside the boot bundle for GPLv2 §3(a) compliance.
+            test -s "${KERNEL_SRC_STAGE}/${KERNEL_SRC_ARCHIVE}"
+            mv "${KERNEL_SRC_STAGE}/${KERNEL_SRC_ARCHIVE}" "${ARTIFACT_DIR}/${KERNEL_SRC_ARCHIVE}"
+            KERNEL_SRC_ARCHIVE_SHA256="$(sha256sum "${ARTIFACT_DIR}/${KERNEL_SRC_ARCHIVE}" | awk '{print $1}')"
+
+            # Archive exact BusyBox corresponding source alongside the boot bundle for GPLv2 §3(a) compliance.
+            tar --zstd -cf "${ARTIFACT_DIR}/${BB_SRC_ARCHIVE}" -C "${BB_SRC_STAGE}/sources" .
+            BB_SRC_ARCHIVE_SHA256="$(sha256sum "${ARTIFACT_DIR}/${BB_SRC_ARCHIVE}" | awk '{print $1}')"
+            BB_SRC_FILES_SHA256="$(
+              cd "${BB_SRC_STAGE}/sources"
+              find . -maxdepth 1 -type f -printf '%P\0' | LC_ALL=C sort -z | xargs -0 sha256sum
+            )"
+
+            # Archive exact e2fsprogs (+ statically linked util-linux libblkid/libuuid & glibc)
+            # corresponding sources alongside the boot bundle for GPLv2/LGPLv2.1 compliance.
+            tar --zstd -cf "${ARTIFACT_DIR}/${E2FSCK_SRC_ARCHIVE}" -C "${E2FSCK_SRC_STAGE}/sources" .
+            E2FSCK_SRC_ARCHIVE_SHA256="$(sha256sum "${ARTIFACT_DIR}/${E2FSCK_SRC_ARCHIVE}" | awk '{print $1}')"
+            E2FSCK_SRC_FILES_SHA256="$(
+              cd "${E2FSCK_SRC_STAGE}/sources"
+              find . -maxdepth 1 -type f -printf '%P\0' | LC_ALL=C sort -z | xargs -0 sha256sum
+            )"
+          else
+            KERNEL_SRC_ARCHIVE_SHA256="omitted (verification-only CI build; packaged on v* release tags and workflow_dispatch)"
+            BB_SRC_ARCHIVE_SHA256="omitted (verification-only CI build; packaged on v* release tags and workflow_dispatch)"
+            BB_SRC_FILES_SHA256="  (omitted on verification-only CI builds; packaged on v* release tags and workflow_dispatch)"
+            E2FSCK_SRC_ARCHIVE_SHA256="omitted (verification-only CI build; packaged on v* release tags and workflow_dispatch)"
+            E2FSCK_SRC_FILES_SHA256="  (omitted on verification-only CI builds; packaged on v* release tags and workflow_dispatch)"
+          fi
 
           # Embed complete Debian/Ubuntu copyright files and referenced license texts in the boot bundle.
           mkdir -p "${BUNDLE_STAGE}/licenses"
@@ -1183,14 +1218,27 @@ jobs:
           tar --zstd -cf "${ARTIFACT_DIR}/${BUNDLE_NAME}" -C "${BUNDLE_STAGE}" .
           (
             cd "${ARTIFACT_DIR}"
-            LC_ALL=C sha256sum \
-              "${BUNDLE_NAME}" \
-              "${KERNEL_SRC_ARCHIVE}" \
-              "${BB_SRC_ARCHIVE}" \
-              "${E2FSCK_SRC_ARCHIVE}" \
-              "${LICENSE_NOTICE_NAME}" \
-              > SHA256SUMS.txt
+            if [[ "${PACKAGE_SOURCES:-false}" == "true" ]]; then
+              LC_ALL=C sha256sum \
+                "${BUNDLE_NAME}" \
+                "${KERNEL_SRC_ARCHIVE}" \
+                "${BB_SRC_ARCHIVE}" \
+                "${E2FSCK_SRC_ARCHIVE}" \
+                "${LICENSE_NOTICE_NAME}" \
+                > SHA256SUMS.txt
+            else
+              LC_ALL=C sha256sum \
+                "${BUNDLE_NAME}" \
+                "${LICENSE_NOTICE_NAME}" \
+                > SHA256SUMS.txt
+            fi
           )
+
+          # Verify the built kernel modules archive contains modules.dep even on verification-only runs.
+          MOD_TAR_PATH="$(find "${DEV_OUT}/boot" -maxdepth 1 -name 'modules-*.tar.zst' -print -quit)"
+          test -s "${MOD_TAR_PATH}"
+          MOD_LIST="$(tar --zstd -tf "${MOD_TAR_PATH}")"
+          grep -Eq '^(\./)?lib/modules/[^/]+/modules\.dep$' <<<"${MOD_LIST}"
 
           ls -lh "${ARTIFACT_DIR}"
           cat "${ARTIFACT_DIR}/SHA256SUMS.txt"
@@ -1204,9 +1252,19 @@ jobs:
             fi
           done
           BUNDLE_SZ="$(stat -c%s "${ARTIFACT_DIR}/${BUNDLE_NAME}")"
-          KERNEL_SRC_SZ="$(stat -c%s "${ARTIFACT_DIR}/${KERNEL_SRC_ARCHIVE}")"
-          BB_SRC_SZ="$(stat -c%s "${ARTIFACT_DIR}/${BB_SRC_ARCHIVE}")"
-          E2FSCK_SRC_SZ="$(stat -c%s "${ARTIFACT_DIR}/${E2FSCK_SRC_ARCHIVE}")"
+          if [[ "${PACKAGE_SOURCES:-false}" == "true" ]]; then
+            KERNEL_SRC_SZ="$(stat -c%s "${ARTIFACT_DIR}/${KERNEL_SRC_ARCHIVE}")"
+            BB_SRC_SZ="$(stat -c%s "${ARTIFACT_DIR}/${BB_SRC_ARCHIVE}")"
+            E2FSCK_SRC_SZ="$(stat -c%s "${ARTIFACT_DIR}/${E2FSCK_SRC_ARCHIVE}")"
+            SOURCE_SUMMARY_ROWS="$(cat <<SRC_EOF
+          | Kernel source archive | \`${KERNEL_SRC_ARCHIVE}\` (${KERNEL_SRC_SZ} bytes) |
+          | BusyBox source archive | \`${BB_SRC_ARCHIVE}\` (\`${BUSYBOX_BINARY_VERSION}\`, ${BB_SRC_SZ} bytes) |
+          | e2fsprogs source archive | \`${E2FSCK_SRC_ARCHIVE}\` (\`${E2FSCK_BINARY_VERSION}\`, ${E2FSCK_SRC_SZ} bytes) |
+          SRC_EOF
+            )"
+          else
+            SOURCE_SUMMARY_ROWS="| Corresponding source archives | skipped (verification-only CI build; packaged & uploaded on \`v*\` tags and \`workflow_dispatch\`) |"
+          fi
 
           cat >> "${GITHUB_STEP_SUMMARY}" <<EOF
           ### Kernel & Boot Bundle (\`${DEVICE}\`)
@@ -1221,12 +1279,11 @@ jobs:
           | Kconfig audit | ${KCFG_STATUS} |
           | Boot images | ${BOOT_IMAGES_DESC} |
           | Bundle archive | \`${BUNDLE_NAME}\` (${BUNDLE_SZ} bytes) |
-          | Kernel source archive | \`${KERNEL_SRC_ARCHIVE}\` (${KERNEL_SRC_SZ} bytes) |
-          | BusyBox source archive | \`${BB_SRC_ARCHIVE}\` (\`${BUSYBOX_BINARY_VERSION}\`, ${BB_SRC_SZ} bytes) |
-          | e2fsprogs source archive | \`${E2FSCK_SRC_ARCHIVE}\` (\`${E2FSCK_BINARY_VERSION}\`, ${E2FSCK_SRC_SZ} bytes) |
+          ${SOURCE_SUMMARY_ROWS}
           EOF
 
       - name: Upload boot bundle artifact
+        if: needs.checks.outputs.package_sources == 'true'
         uses: actions/upload-artifact@v7
         with:
           name: boot-bundle-${{ matrix.device }}
@@ -1247,17 +1304,25 @@ jobs:
   rootfs:
     name: Rootfs (${{ matrix.device }}, arm64)
     needs: [checks, kernel]
-    if: needs.checks.outputs.run_debian_build == 'true'
+    if: >-
+      !cancelled() &&
+      needs.checks.result == 'success' &&
+      needs.checks.outputs.run_debian_build == 'true' &&
+      (
+        needs.kernel.result == 'success' ||
+        (needs.kernel.result == 'skipped' && needs.checks.outputs.run_build == 'false')
+      )
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        device: ${{ fromJson(needs.checks.outputs.devices || '["raven","pdx223","rango","flame"]') }}
+        device: ${{ fromJson(needs.checks.outputs.rootfs_devices || '["raven","pdx223","rango","flame"]') }}
     env:
       DEBIAN_FRONTEND: noninteractive
       DEVICE: ${{ matrix.device }}
       INPUT_INSTALL_DOCKER: ${{ inputs.install_docker }}
+      PACKAGE_SOURCES: ${{ needs.checks.outputs.package_sources }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -1288,28 +1353,47 @@ jobs:
             debian-archive-keyring
 
       - name: Download boot bundle artifact from kernel job
+        if: needs.checks.outputs.package_sources == 'true'
         uses: actions/download-artifact@v8
         with:
           name: boot-bundle-${{ matrix.device }}
           path: out/ci/boot-bundle-${{ matrix.device }}
 
-      - name: Verify boot bundle and extract kernel modules archive
+      - name: Verify boot bundle or prepare verification modules archive
+        id: modules
         run: |
           set -euo pipefail
 
-          BUNDLE_DIR="out/ci/boot-bundle-${DEVICE}"
-          BUNDLE_TAR="${BUNDLE_DIR}/headless-phone-boot-${DEVICE}.tar.zst"
-
-          (cd "${BUNDLE_DIR}" && sha256sum -c SHA256SUMS.txt)
-
           mkdir -p "out/${DEVICE}/boot"
-          MOD_MEMBER="$(tar --zstd -tf "${BUNDLE_TAR}" | grep -E '^(\./)?modules-[^/]+\.tar\.zst$')"
-          test -n "${MOD_MEMBER}"
-          tar --zstd -xf "${BUNDLE_TAR}" -C "out/${DEVICE}/boot" "${MOD_MEMBER}"
+          if [[ "${PACKAGE_SOURCES:-false}" == "true" ]]; then
+            BUNDLE_DIR="out/ci/boot-bundle-${DEVICE}"
+            BUNDLE_TAR="${BUNDLE_DIR}/headless-phone-boot-${DEVICE}.tar.zst"
+
+            (cd "${BUNDLE_DIR}" && sha256sum -c SHA256SUMS.txt)
+
+            MOD_MEMBER="$(tar --zstd -tf "${BUNDLE_TAR}" | grep -E '^(\./)?modules-[^/]+\.tar\.zst$')"
+            test -n "${MOD_MEMBER}"
+            tar --zstd -xf "${BUNDLE_TAR}" -C "out/${DEVICE}/boot" "${MOD_MEMBER}"
+            MODULES_SOURCE="fresh-kernel-build"
+          elif [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
+            echo "ERROR: release tag builds require PACKAGE_SOURCES=true and a real boot-bundle artifact." >&2
+            exit 1
+          else
+            # Verification-only CI builds (PRs, non-tag master pushes, or manual package_sources=false)
+            # do not upload downloadable rootfs images or store GPL kernel modules in cross-run caches.
+            echo "Preparing minimal verification-only modules archive (no binary rootfs artifact will be uploaded)."
+            TMP_MOD="$(mktemp -d /tmp/ci-verify-mod-XXXXXX)"
+            trap 'rm -rf "${TMP_MOD}"' EXIT
+            mkdir -p "${TMP_MOD}/lib/modules/0.0.0-ci-verify"
+            : > "${TMP_MOD}/lib/modules/0.0.0-ci-verify/modules.dep"
+            tar --zstd -cf "out/${DEVICE}/boot/modules-0.0.0-ci-verify.tar.zst" -C "${TMP_MOD}" lib
+            MODULES_SOURCE="ci-verify-stub"
+          fi
 
           MOD_FOUND="$(find "out/${DEVICE}/boot" -maxdepth 1 -name 'modules-*.tar.zst' -print -quit)"
-          test -n "${MOD_FOUND}"
+          test -s "${MOD_FOUND}"
           ls -lh "out/${DEVICE}/boot"
+          echo "source=${MODULES_SOURCE}" | tee -a "${GITHUB_OUTPUT}"
 
       - name: Build Debian arm64 rootfs natively
         run: |
@@ -1358,6 +1442,8 @@ jobs:
           sudo chown -R "$(id -u):$(id -g)" "out/${DEVICE}/rootfs"
 
       - name: Verify ext4 image with e2fsck and debugfs spot-checks
+        env:
+          MODULES_SOURCE: ${{ steps.modules.outputs.source }}
         run: |
           set -euo pipefail
 
@@ -1410,6 +1496,20 @@ jobs:
 
           echo "--- Running e2fsck -fn ---"
           e2fsck -fn "${RAW_IMG}"
+
+          if [[ "${MODULES_SOURCE:-fresh-kernel-build}" == "ci-verify-stub" ]]; then
+            echo "--- Checking ext4 free-space headroom for real kernel modules (>= 128 MiB) ---"
+            DUMPE2FS_HDR="$(dumpe2fs -h "${RAW_IMG}" 2>/dev/null)"
+            FREE_BLOCKS="$(awk -F: '/^Free blocks:/ {gsub(/[[:space:]]/, "", $2); print $2}' <<<"${DUMPE2FS_HDR}")"
+            BLOCK_SIZE="$(awk -F: '/^Block size:/ {gsub(/[[:space:]]/, "", $2); print $2}' <<<"${DUMPE2FS_HDR}")"
+            FREE_BYTES=$(( FREE_BLOCKS * BLOCK_SIZE ))
+            FREE_MIB=$(( FREE_BYTES / 1048576 ))
+            echo "ext4 free headroom: ${FREE_MIB} MiB (${FREE_BLOCKS} x ${BLOCK_SIZE} B)"
+            if (( FREE_BYTES < 134217728 )); then
+              echo "ERROR: ext4 free headroom (${FREE_MIB} MiB) is below 128 MiB reserve needed for real kernel modules; bump ROOTFS_SIZE for ${DEVICE}" >&2
+              exit 1
+            fi
+          fi
 
           echo "--- Checking /etc/headless-phone/factory-user and home ownership (1000:1000) ---"
           FACTORY_USER="$(debugfs -R 'cat /etc/headless-phone/factory-user' "${RAW_IMG}" | tr -d '[:space:]')"
@@ -1669,6 +1769,8 @@ jobs:
           echo "All rootfs verification checks passed."
 
       - name: Compress sparse rootfs, package Debian corresponding sources, and write summary
+        env:
+          MODULES_SOURCE: ${{ steps.modules.outputs.source }}
         run: |
           set -euo pipefail
 
@@ -1744,21 +1846,25 @@ jobs:
           DEBIAN_SRC_COUNT="$(wc -l < "${TMP_DPKG}/debian-source-specs.tsv")"
           echo "Resolved ${DEBIAN_SRC_COUNT} unique Debian main (+ Built-Using) source packages."
 
-          # Fetch exact Debian deb-src packages using a fully isolated temporary APT configuration.
-          SRC_APT="${TMP_DPKG}/apt"
-          SRC_DL="${TMP_DPKG}/debian-sources"
-          mkdir -p \
-            "${SRC_APT}/etc/apt/apt.conf.d" \
-            "${SRC_APT}/etc/apt/preferences.d" \
-            "${SRC_APT}/etc/apt/sources.list.d" \
-            "${SRC_APT}/state/lists/partial" \
-            "${SRC_APT}/cache/archives/partial" \
-            "${SRC_APT}/log" \
-            "${SRC_DL}"
-          : > "${SRC_APT}/etc/apt/apt.conf"
-          : > "${SRC_APT}/status"
+          rm -rf "${STAGE}"
+          mkdir -p "${STAGE}"
 
-          cat > "${SRC_APT}/etc/apt/sources.list.d/debian-src.sources" <<EOF
+          if [[ "${PACKAGE_SOURCES:-false}" == "true" ]]; then
+            # Fetch exact Debian deb-src packages using a fully isolated temporary APT configuration.
+            SRC_APT="${TMP_DPKG}/apt"
+            SRC_DL="${TMP_DPKG}/debian-sources"
+            mkdir -p \
+              "${SRC_APT}/etc/apt/apt.conf.d" \
+              "${SRC_APT}/etc/apt/preferences.d" \
+              "${SRC_APT}/etc/apt/sources.list.d" \
+              "${SRC_APT}/state/lists/partial" \
+              "${SRC_APT}/cache/archives/partial" \
+              "${SRC_APT}/log" \
+              "${SRC_DL}"
+            : > "${SRC_APT}/etc/apt/apt.conf"
+            : > "${SRC_APT}/status"
+
+            cat > "${SRC_APT}/etc/apt/sources.list.d/debian-src.sources" <<EOF
           Types: deb-src
           URIs: ${DEBIAN_MIRROR}
           Suites: ${DEBIAN_SUITE} ${DEBIAN_SUITE}-updates
@@ -1772,7 +1878,7 @@ jobs:
           Signed-By: /usr/share/keyrings/debian-archive-keyring.gpg
           EOF
 
-          cat > "${SRC_APT}/apt.conf" <<EOF
+            cat > "${SRC_APT}/apt.conf" <<EOF
           Acquire::Languages "none";
           Dir::Etc "${SRC_APT}/etc/apt";
           Dir::Etc::main "${SRC_APT}/etc/apt/apt.conf";
@@ -1785,21 +1891,21 @@ jobs:
           Dir::Log "${SRC_APT}/log";
           EOF
 
-          APT_CONFIG="${SRC_APT}/apt.conf" apt-get -o Acquire::Retries=3 update -qq
+            APT_CONFIG="${SRC_APT}/apt.conf" apt-get -o Acquire::Retries=3 update -qq
 
-          mapfile -t SRC_ARGS < <(awk -F'\t' '{print $1 "=" $2}' "${TMP_DPKG}/debian-source-specs.tsv")
-          (
-            cd "${SRC_DL}"
-            batch_size=25
-            for ((i = 0; i < ${#SRC_ARGS[@]}; i += batch_size)); do
-              batch=("${SRC_ARGS[@]:i:batch_size}")
-              APT_CONFIG="${SRC_APT}/apt.conf" apt-get -o Acquire::Retries=3 \
-                source --download-only --only-source "${batch[@]}" >/dev/null
-            done
-          )
+            mapfile -t SRC_ARGS < <(awk -F'\t' '{print $1 "=" $2}' "${TMP_DPKG}/debian-source-specs.tsv")
+            (
+              cd "${SRC_DL}"
+              batch_size=25
+              for ((i = 0; i < ${#SRC_ARGS[@]}; i += batch_size)); do
+                batch=("${SRC_ARGS[@]:i:batch_size}")
+                APT_CONFIG="${SRC_APT}/apt.conf" apt-get -o Acquire::Retries=3 \
+                  source --download-only --only-source "${batch[@]}" >/dev/null
+              done
+            )
 
-          # Verify every single expected .dsc AND every file listed in its Checksums-Sha256 exists with matching SHA-256.
-          python3 - "${TMP_DPKG}/debian-source-specs.tsv" "${SRC_DL}" <<'PY'
+            # Verify every single expected .dsc AND every file listed in its Checksums-Sha256 exists with matching SHA-256.
+            python3 - "${TMP_DPKG}/debian-source-specs.tsv" "${SRC_DL}" <<'PY'
           import hashlib, pathlib, re, sys
 
           specs_path = pathlib.Path(sys.argv[1])
@@ -1843,17 +1949,18 @@ jobs:
           print(f"Verified {checked_pkgs} Debian source packages ({len(verified_files)} referenced source archives + .dsc files).")
           PY
 
-          rm -rf "${STAGE}"
-          mkdir -p "${STAGE}"
-
-          (
-            cd "${SRC_DL}"
-            find . -maxdepth 1 -type f -printf '%P\0' \
-              | LC_ALL=C sort -z \
-              | tar --null -T - -cf "${STAGE}/${ROOTFS_SRC_ARCHIVE}"
-          )
-          test -s "${STAGE}/${ROOTFS_SRC_ARCHIVE}"
-          ROOTFS_SRC_ARCHIVE_SHA256="$(sha256sum "${STAGE}/${ROOTFS_SRC_ARCHIVE}" | awk '{print $1}')"
+            (
+              cd "${SRC_DL}"
+              find . -maxdepth 1 -type f -printf '%P\0' \
+                | LC_ALL=C sort -z \
+                | tar --null -T - -cf "${STAGE}/${ROOTFS_SRC_ARCHIVE}"
+            )
+            test -s "${STAGE}/${ROOTFS_SRC_ARCHIVE}"
+            ROOTFS_SRC_ARCHIVE_SHA256="$(sha256sum "${STAGE}/${ROOTFS_SRC_ARCHIVE}" | awk '{print $1}')"
+          else
+            echo "Skipping Debian deb-src archive packaging (PACKAGE_SOURCES=${PACKAGE_SOURCES:-false}; packaged on v* release tags and workflow_dispatch)."
+            ROOTFS_SRC_ARCHIVE_SHA256="omitted (verification-only CI build; packaged on v* release tags and workflow_dispatch)"
+          fi
 
           if [[ "${INSTALL_DOCKER}" == "1" ]]; then
             DOCKER_VERSIONS_SECTION="$(cat <<DOCKER_EOF
@@ -1892,6 +1999,12 @@ jobs:
             read-only super partition."
           fi
 
+          if [[ "${PACKAGE_SOURCES:-false}" == "true" ]]; then
+            DEBIAN_SRC_HEADER_NOTE="${DEBIAN_SRC_COUNT} Debian main + Built-Using source packages archived"
+          else
+            DEBIAN_SRC_HEADER_NOTE="${DEBIAN_SRC_COUNT} Debian main + Built-Using source packages resolved; archived on v* release tags and workflow_dispatch"
+          fi
+
           {
             cat <<EOF
           headless-phone Debian Rootfs — Corresponding Source & License Notice
@@ -1901,7 +2014,7 @@ jobs:
           Architecture          : arm64 (aarch64)
           Debian suite          : ${DEBIAN_SUITE}
           Docker Engine baked   : ${INSTALL_DOCKER}
-          Installed packages    : ${PKG_COUNT} (${DEBIAN_SRC_COUNT} Debian main + Built-Using source packages archived)
+          Installed packages    : ${PKG_COUNT} (${DEBIAN_SRC_HEADER_NOTE})
           headless-phone repo   : ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}
           headless-phone commit : ${GITHUB_SHA}
 
@@ -1950,19 +2063,27 @@ jobs:
             cat "${TMP_DPKG}/manifest.tsv"
           } > "${STAGE}/${ROOTFS_NOTICE_NAME}"
 
-          zstd -T0 -c "${SPARSE_IMG}" > "${STAGE}/userdata-${DEVICE}.simg.zst"
+          STAGE_SUM_FILES=()
+          if [[ "${PACKAGE_SOURCES:-false}" == "true" ]]; then
+            zstd -T0 -c "${SPARSE_IMG}" > "${STAGE}/userdata-${DEVICE}.simg.zst"
+            ZST_SZ="$(stat -c%s "${STAGE}/userdata-${DEVICE}.simg.zst")"
+            ZST_DESC="${ZST_SZ} bytes"
+            STAGE_SUM_FILES+=("userdata-${DEVICE}.simg.zst")
+          else
+            ZST_DESC="skipped (verification-only CI run; downloadable artifacts uploaded with GPL sources on v* tags & workflow_dispatch)"
+          fi
           cp -a "${SYS_BUNDLE_SRC}" "${STAGE}/${SYS_BUNDLE_NAME}"
+          STAGE_SUM_FILES+=("${SYS_BUNDLE_NAME}")
+          if [[ "${PACKAGE_SOURCES:-false}" == "true" ]]; then
+            STAGE_SUM_FILES+=("${ROOTFS_SRC_ARCHIVE}")
+          fi
+          STAGE_SUM_FILES+=("${ROOTFS_NOTICE_NAME}")
           test -s "${PWD}/out/${DEVICE}/rootfs/btop-deb.sha256"
           cp -a "${PWD}/out/${DEVICE}/rootfs/btop-deb.sha256" "${STAGE}/btop-deb.sha256"
+          STAGE_SUM_FILES+=("btop-deb.sha256")
           (
             cd "${STAGE}"
-            LC_ALL=C sha256sum \
-              "userdata-${DEVICE}.simg.zst" \
-              "${SYS_BUNDLE_NAME}" \
-              "${ROOTFS_SRC_ARCHIVE}" \
-              "${ROOTFS_NOTICE_NAME}" \
-              "btop-deb.sha256" \
-              > SHA256SUMS.txt
+            LC_ALL=C sha256sum "${STAGE_SUM_FILES[@]}" > SHA256SUMS.txt
           )
 
           ls -lh "${STAGE}"
@@ -1970,9 +2091,15 @@ jobs:
 
           RAW_SZ="$(stat -c%s "${RAW_IMG}")"
           SPARSE_SZ="$(stat -c%s "${SPARSE_IMG}")"
-          ZST_SZ="$(stat -c%s "${STAGE}/userdata-${DEVICE}.simg.zst")"
           SYS_SZ="$(stat -c%s "${STAGE}/${SYS_BUNDLE_NAME}")"
-          ROOTFS_SRC_SZ="$(stat -c%s "${STAGE}/${ROOTFS_SRC_ARCHIVE}")"
+          if [[ "${PACKAGE_SOURCES:-false}" == "true" ]]; then
+            ROOTFS_SRC_SZ="$(stat -c%s "${STAGE}/${ROOTFS_SRC_ARCHIVE}")"
+            ROOTFS_SRC_DESC="\`${ROOTFS_SRC_ARCHIVE}\` (${DEBIAN_SRC_COUNT} source pkgs, ${ROOTFS_SRC_SZ} bytes)"
+            VERIFY_DESC="\`e2fsck -fn\` + \`debugfs\` spot-checks + \`.dsc\` SHA-256 audit PASS"
+          else
+            ROOTFS_SRC_DESC="skipped (${DEBIAN_SRC_COUNT} source pkgs resolved; archived on \`v*\` tags & \`workflow_dispatch\`)"
+            VERIFY_DESC="\`e2fsck -fn\` + \`debugfs\` spot-checks PASS"
+          fi
           if [[ "${INSTALL_DOCKER}" == "1" ]]; then
             DOCKER_DESC="enabled (\`docker-ce=${DOCKER_CE_VERSION}\`)"
           else
@@ -1986,17 +2113,19 @@ jobs:
           |---|---|
           | Runner architecture | \`$(uname -m)\` (native) |
           | Debian suite | \`${DEBIAN_SUITE}\` (arm64, ${PKG_COUNT} packages in manifest) |
+          | Kernel modules source | \`${MODULES_SOURCE:-fresh-kernel-build}\` |
           | Docker Engine | ${DOCKER_DESC} |
           | Raw ext4 | ${RAW_SZ} bytes |
           | Android sparse (\`.simg\`) | ${SPARSE_SZ} bytes |
-          | Compressed artifact (\`.simg.zst\`) | ${ZST_SZ} bytes |
+          | Compressed artifact (\`.simg.zst\`) | ${ZST_DESC} |
           | System OTA bundle | \`${SYS_BUNDLE_NAME}\` (${SYS_SZ} bytes) |
-          | Debian source archive | \`${ROOTFS_SRC_ARCHIVE}\` (${DEBIAN_SRC_COUNT} source pkgs, ${ROOTFS_SRC_SZ} bytes) |
+          | Debian source archive | ${ROOTFS_SRC_DESC} |
           | Source & license notice | \`${ROOTFS_NOTICE_NAME}\` |
-          | Verification | \`e2fsck -fn\` + \`debugfs\` spot-checks + \`.dsc\` SHA-256 audit PASS |
+          | Verification | ${VERIFY_DESC} |
           EOF
 
       - name: Upload rootfs artifact
+        if: needs.checks.outputs.package_sources == 'true'
         uses: actions/upload-artifact@v7
         with:
           name: rootfs-${{ matrix.device }}

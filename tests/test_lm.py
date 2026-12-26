@@ -482,9 +482,6 @@ class TestSourcesBuildAndOtaBundle(unittest.TestCase):
         self.assertIn("validate_api_for_run", worker_c)
         self.assertIn("if (!copy) return NULL;", binder_c)
 
-        ci_yml = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-        self.assertEqual(ci_yml.count("tools/lm/"), 2)
-
     def test_rootfs_build_and_ota_bundle_wiring(self) -> None:
         rootfs_sh = (REPO_ROOT / "rootfs" / "build.sh").read_text(encoding="utf-8")
         self.assertIn('DEFAULT_LGA_RUNTIME="0"', rootfs_sh)
