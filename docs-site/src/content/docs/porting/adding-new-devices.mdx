@@ -312,7 +312,7 @@ A Debian result does not count for Arch. `DEVICE_VERIFICATION_STATUS` and the to
 }
 ```
 
-The last two checks must match the profile: `ab_bootctrl_verified` is `true` only with a `BOOTCTRL_BACKEND` other than `none`, and `cross_slot_ota_verified` only if slot switching is enabled. `tools/verify_device_profiles.py` and `web/scripts/sync-devices.mjs` refuse a status without a matching record. The website shows Arch as verified only on a device where Debian is verified too.
+The last two checks must match the profile: `ab_bootctrl_verified` is `true` only with a `BOOTCTRL_BACKEND` other than `none`, and `cross_slot_ota_verified` only if slot switching is enabled. `tools/verify_device_profiles.py` and `web/scripts/sync-devices.mjs` refuse a status without a matching record. The website shows Arch as verified only on a device where Debian is verified too. See [Submitting & Promoting via Pull Request](#submitting--promoting-via-pull-request) and [`CONTRIBUTING.md`](https://github.com/dbech/headless-phone/blob/master/CONTRIBUTING.md) for the promotion PR checklist.
 
 Before Arch images go into a public release, the complete corresponding source has to be published with them. See [Licensing](/porting/building-from-source/#licensing--complete-corresponding-source).
 
@@ -400,8 +400,15 @@ Booting Debian is Milestone 1, not done. Every new device port must achieve as c
 5. **WebUSB Gate, Safety Guardrails, CI & Docs:** Keep `DEVICE_VERIFICATION_STATUS="experimental"`, `BOOTCTRL_BACKEND="none"`, and the device out of default CI/release matrices until live-verified on real hardware — including a real browser WebUSB install — then record `devices/<codename>/hardware-verification.json` and promote `DEVICE_VERIFICATION_STATUS="verified"` (enforced fail-closed by `tools/verify_device_profiles.py` and `web/scripts/sync-devices.mjs`, which never hardcodes `verificationStatus`). Never claim untested profiles as supported. Sync `web/src/generated/devices.json`, update release-version floor hints, protect OEM partitions in `tools/update-firmware.py` `FORBIDDEN_PARTITIONS`, update `devices/<codename>/README.md`, `README.md`, `docs/architecture.md`, and all relevant `docs-site/` pages (registering new pages in `docs-site/astro.config.mjs`) with a stale-claim grep audit, and pass the full Linux/WSL2 test suite (`tests/`, `web/` unit + `test:browser`, `docs-site/`) + independent code review.
 
 <Aside type="note" title="Preparing a pre-hardware contributor branch?">
-  When preparing a branch without physical hardware attached, keep `DEVICE_VERIFICATION_STATUS="experimental"` and `BOOTCTRL_BACKEND="none"` in `device.env` (omit `hardware-verification.json`), compile-verify the kernel/DTB/Stage-1 initramfs where possible, and add a `devices/<codename>/BRINGUP-GUIDE.md` following the Pre-Hardware Contributor Handoff appendix in [`docs/device-parity-checklist.md`](https://github.com/dbech/headless-phone/blob/master/docs/device-parity-checklist.md).
+  When preparing a branch without physical hardware attached, keep `DEVICE_VERIFICATION_STATUS="experimental"` and `BOOTCTRL_BACKEND="none"` in `device.env` (omit `hardware-verification.json`), compile-verify the kernel/DTB/Stage-1 initramfs where possible, and add a `devices/<codename>/BRINGUP-GUIDE.md` following the Pre-Hardware Contributor Handoff appendix in [`docs/device-parity-checklist.md`](https://github.com/dbech/headless-phone/blob/master/docs/device-parity-checklist.md) and [`CONTRIBUTING.md`](https://github.com/dbech/headless-phone/blob/master/CONTRIBUTING.md).
 </Aside>
+
+## Submitting & Promoting via Pull Request
+
+Device additions and promotions follow a two-step PR workflow documented in [`CONTRIBUTING.md`](https://github.com/dbech/headless-phone/blob/master/CONTRIBUTING.md) and [`.github/PULL_REQUEST_TEMPLATE.md`](https://github.com/dbech/headless-phone/blob/master/.github/PULL_REQUEST_TEMPLATE.md):
+
+- **Add a new device (`experimental`):** Keep `DEVICE_VERIFICATION_STATUS="experimental"` and `BOOTCTRL_BACKEND="none"` (with empty `BOOTCTRL_ALLOW_*`), omit `devices/<codename>/hardware-verification.json`, keep the profile out of default `.github/workflows/ci.yml` push/PR/release matrices, and include compile/boot status plus any bring-up notes or `devices/<codename>/BRINGUP-GUIDE.md` in the PR description.
+- **Promote `experimental` → `verified` (Debian or Arch Linux ARM):** Commit `devices/<codename>/hardware-verification.json` (top-level for Debian; `distros.arch` for Arch), flip `DEVICE_VERIFICATION_STATUS="verified"` (or `ARCH_VERIFICATION_STATUS="verified"`), update `web/scripts/sync-devices.mjs` and verify `cd web && pnpm run sync-devices`, update the `README.md` / `docs-site` tables and CI verified matrices, and include **proof of all hardware, WebUSB, and OTA gates passed** alongside **any bring-up fixes or workarounds needed** in the PR description.
 
 ## Syncing Device Profiles to the WebUSB Installer
 

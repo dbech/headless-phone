@@ -7,6 +7,7 @@ This playbook defines the **Definition of Done** for adding a new phone to `head
 > - **Example-only work on already-verified devices:** Jump to [Stage 5](#stage-5--turnkey-example-projects-examples--live-deployed--web-flasher-wired) and complete its applicable WebUSB, docs, cold-reboot, test, and review checks (skip device unlock, boot-image flashing, and device-promotion gates).
 > - **Adding Arch Linux ARM to a device:** Debian 13 is the default OS and comes first. Then follow [Optional Second OS: Arch Linux ARM](#appendix-optional-second-os-arch-linux-arm).
 > - **Preparing a branch without physical hardware in hand:** Follow the [Pre-Hardware Contributor Handoff Mode](#appendix-pre-hardware-contributor-handoff-mode) at the end of this document.
+> - **Opening an `experimental` device or `experimental` → `verified` promotion PR:** Follow [`CONTRIBUTING.md`](../CONTRIBUTING.md) and [`.github/PULL_REQUEST_TEMPLATE.md`](../.github/PULL_REQUEST_TEMPLATE.md) (including gate proof and any bring-up fixes needed in the PR description).
 
 ---
 
@@ -213,7 +214,7 @@ Do **not** leave working kernel hardware buried behind raw `sysfs`, `amixer`, or
   - Confirm LF line endings and `100755` executable mode on every touched/added script under `rootfs/overlay/usr/local/{bin,sbin}/` and `*.sh` build scripts (via the touched-file check in `AGENTS.md` §6).
   - If handing the physical phone off to someone else, clear temporary personal SSH keys (`~/.ssh/authorized_keys`) and personal Wi-Fi configs from the phone and provide the clean login block.
 - [ ] **Full automated verification suite & promotion gate:**
-  - Once live hardware verification passes, record `devices/<codename>/hardware-verification.json` (zero personal serials/IPs) and promote `DEVICE_VERIFICATION_STATUS="verified"` in `devices/<codename>/device.env`.
+  - Once live hardware verification passes, record `devices/<codename>/hardware-verification.json` (zero personal serials/IPs), promote `DEVICE_VERIFICATION_STATUS="verified"` in `devices/<codename>/device.env`, and document proof of all passed gates plus any bring-up fixes in the promotion PR per [`CONTRIBUTING.md`](../CONTRIBUTING.md).
   - Run every check in `AGENTS.md` Section 6 on Linux/WSL2 with zero-skip host tools installed (`gpg`, `zstd`, `e2fsprogs`, `tar`, `g++`/`g++-14`, `python3-yaml`, `aarch64-linux-gnu-gcc`), including `python3 tools/verify_device_profiles.py`, full `unittest` (0 skips), `tests/test_btop_pixel.cpp`, arm64 `tools/*/build.sh` cross-compiles, `web` (`sync-devices`, `typecheck`, `test`, `test:browser`, `build`), and `docs-site` (`check`, `build`).
 - [ ] **Independent code review, merge & release verification:**
   - Send the full diff for independent code review, fix every actionable finding, re-verify modified paths live on hardware, and merge with all CI checks green.
