@@ -10,7 +10,7 @@ import { Aside, Steps } from '@astrojs/starlight/components';
 The drivers for the screen, touchscreen and sensors are part of the base system, so you can just as well install another desktop, or none.
 
 <Aside type="caution" title="Experimental">
-  The package list and KDE settings come from sto0ka's Arch port for `xun`. `examples/kde-desktop/setup.sh` has been verified on one 8 GB tablet with the Huaxing panel (reaching Plasma with autologin, 0 failed units, and hand-verified touch and auto-rotation from a `fastboot boot` rootfs). The `--no-autologin` login screen, BOE panel, and 4/6 GB models have not been tested yet, and Arch Linux ARM on `xun` remains experimental.
+  The package list and KDE settings come from sto0ka's Arch port for `xun`. `examples/kde-desktop/setup.sh` has been verified on one 8 GB tablet with the Huaxing panel (from a `fastboot boot` rootfs: Plasma reached desktop with autologin, 0 failed units, and hand-verified touch and auto-rotation; `--no-autologin` verified touch login via Breeze + `plasma-keyboard` and `/var/lib/sddm/.config/kwinoutputconfig.json`). The BOE panel and 4/6 GB models have not been tested yet, and Arch Linux ARM on `xun` remains experimental.
 </Aside>
 
 ## Before You Start
@@ -78,7 +78,7 @@ sudo reboot
 ## What It Changes
 
 - **Packages:** updates the system and installs the packages in [`packages-arch.txt`](https://github.com/dbech/headless-phone/blob/master/examples/kde-desktop/packages-arch.txt) with `pacman -Syu`.
-- **Login:** configures SDDM for Wayland in `/etc/sddm.conf.d/10-headless-kde.conf`, enables `sddm.service` and boots to `graphical.target`.
+- **Login:** configures SDDM for Wayland (Breeze theme + `kwin_wayland ... --inputmethod plasma-keyboard`) in `/etc/sddm.conf.d/10-headless-kde.conf`, copies `kwinoutputconfig.json` to `/var/lib/sddm/.config/kwinoutputconfig.json` (owned by `sddm`) so the login screen matches the tablet's orientation, enables `sddm.service`, and boots to `graphical.target`.
 - **Screen:** runs `display-ctl default on`. Without it, the screen is turned off at every boot.
 - **Rotation:** enables `iio-sensor-proxy.service`. On Qualcomm devices that have it, it also enables `hexagonrpcd`, which gives the sensor processor its files.
 - **KDE settings:** copies tablet defaults to `/etc/skel/.config` and `~/.config`: touch mode, on-screen keyboard, no lock screen and no automatic suspend. Files that already exist are kept, unless you pass `--force`.
@@ -97,7 +97,7 @@ sudo bash examples/kde-desktop/setup.sh --uninstall
 sudo reboot
 ```
 
-This disables SDDM, removes its configuration and the unchanged files in `/etc/skel`, turns the screen off at boot and restores `multi-user.target`. Packages, your files and `~/.config` stay.
+This disables SDDM, removes its configuration and the unchanged files in `/etc/skel` and `/var/lib/sddm/.config/kwinoutputconfig.json`, turns the screen off at boot and restores `multi-user.target`. Packages, your files and `~/.config` stay.
 
 To remove the main packages as well, check the list that `pacman` shows before you confirm:
 

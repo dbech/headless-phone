@@ -1112,24 +1112,24 @@ class TestPerDistroGate(unittest.TestCase):
                 if text:
                     self.assertIn(text, errors[0])
         for value, code in (
-            ("[]", 0), ('["xun"]', 1), ('["raven"]', 1), ('["flame"]', 1), ('["pdx223"]', 1), ("null", 1)
+            ("[]", 0), ('["flame"]', 0), ('["xun"]', 1), ('["raven"]', 1), ('["pdx223"]', 1), ("null", 1)
         ):
             with self.subTest(value=value), contextlib.redirect_stderr(io.StringIO()) as err:
                 args = ["--repo-root", str(REPO_ROOT), "--check-ci-arch-devices", value]
                 self.assertEqual(vdp.main(args), code)
                 self.assertEqual("--check-ci-arch-devices: " in err.getvalue(), bool(code))
 
-    def test_real_debian_verified_profiles_keep_arch_experimental(self) -> None:
+    def test_real_debian_verified_profiles_enforce_per_os_arch_gate(self) -> None:
         errors, statuses = vdp.validate_repo_devices(REPO_ROOT)
         self.assertEqual(errors, [])
         arch_statuses = vdp.collect_arch_statuses(REPO_ROOT)
-        for device, backend in (("flame", "gpt-ab"), ("raven", "devinfo")):
+        for device, backend, expected_arch in (("flame", "gpt-ab", "verified"), ("raven", "devinfo", "experimental")):
             with self.subTest(device=device):
                 self.assertEqual(dict(statuses)[device], "verified")
-                self.assertEqual(arch_statuses[device], "experimental")
+                self.assertEqual(arch_statuses[device], expected_arch)
                 text = (REPO_ROOT / "devices" / device / "device.env").read_text(encoding="utf-8")
                 self.assertIn(f'\nBOOTCTRL_BACKEND="{backend}"\n', text)
-                # Claiming Arch without its own attestation is refused.
+                # Claiming Arch without its own distros.arch attestation is refused.
                 with tempfile.TemporaryDirectory() as td:
                     root = pathlib.Path(td)
                     shutil.copytree(REPO_ROOT / "devices" / device, root / "devices" / device)
@@ -1137,6 +1137,10 @@ class TestPerDistroGate(unittest.TestCase):
                     shutil.copy(REPO_ROOT / "kernel/VERSIONS.env", root / "kernel")
                     promoted = text.replace('ARCH_VERIFICATION_STATUS="experimental"', 'ARCH_VERIFICATION_STATUS="verified"')
                     (root / "devices" / device / "device.env").write_text(promoted, encoding="utf-8", newline="\n")
+                    hw_path = root / "devices" / device / "hardware-verification.json"
+                    hw_data = json.loads(hw_path.read_text(encoding="utf-8"))
+                    hw_data.pop("distros", None)
+                    hw_path.write_text(json.dumps(hw_data, indent=2) + "\n", encoding="utf-8", newline="\n")
                     self.assert_error(vdp.validate_repo_devices(root)[0], "requires a distros.arch attestation")
 
     def test_summary_shows_the_arch_status(self) -> None:

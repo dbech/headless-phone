@@ -113,6 +113,12 @@ class TestKdeSetup(unittest.TestCase):
             self.assertIn(f"/etc/skel/.config/{name}\n", plan)
             self.assertIn(f"/etc/skel/.config/{name} /home/kdetester/.config/{name}\n", plan)
         self.assertIn("runuser -u kdetester -- mkdir -p /home/kdetester/.config", plan)
+        self.assertIn("runuser -u sddm -- mkdir -p /var/lib/sddm/.config", plan)
+        self.assertIn(
+            "runuser -u sddm -- install -m 0644 /etc/skel/.config/kwinoutputconfig.json "
+            "/var/lib/sddm/.config/kwinoutputconfig.json\n",
+            plan,
+        )
         for command in ("enable sddm.service", "set-default graphical.target", "enable iio-sensor-proxy.service"):
             self.assertIn(f"[dry-run] systemctl {command}\n", plan)
         self.assertTrue("display-ctl default on" in plan or "DISPLAY_ON=1" in plan, plan)
@@ -120,17 +126,22 @@ class TestKdeSetup(unittest.TestCase):
         conf = self.sddm_conf(plan)
         self.assertEqual(dict(conf["Autologin"]), {"User": "kdetester", "Session": "plasma"})
         self.assertEqual(conf["General"]["DisplayServer"], "wayland")
+        self.assertEqual(conf["General"]["InputMethod"], "")
+        self.assertEqual(conf["Theme"]["Current"], "breeze")
+        self.assertIn("--inputmethod plasma-keyboard", conf["Wayland"]["CompositorCommand"])
 
     def test_no_autologin_and_default_user(self) -> None:
         conf = self.sddm_conf(self.plan("--user", "kdetester", "--no-autologin"))
         self.assertNotIn("Autologin", conf)
-        self.assertEqual(conf["General"]["InputMethod"], "qtvirtualkeyboard")
+        self.assertEqual(conf["General"]["InputMethod"], "")
+        self.assertEqual(conf["Theme"]["Current"], "breeze")
+        self.assertIn("--inputmethod plasma-keyboard", conf["Wayland"]["CompositorCommand"])
         if not pathlib.Path("/etc/headless-phone/factory-user").exists():
             self.assertEqual(self.sddm_conf(self.plan())["Autologin"]["User"], "admin")
 
     def test_force_keeps_backups(self) -> None:
         plan = self.plan("--user", "kdetester", "--force")
-        self.assertEqual(plan.count("--backup=numbered"), 2 * len(CONFIG_FILES))
+        self.assertEqual(plan.count("--backup=numbered"), 2 * len(CONFIG_FILES) + 1)
         self.assertNotIn("--backup", self.plan("--user", "kdetester"))
 
     def test_uninstall_plan(self) -> None:

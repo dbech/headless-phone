@@ -50,17 +50,22 @@ class ArchWorkflowTests(unittest.TestCase):
         errors, statuses = profiles.validate_repo_devices(ROOT)
         self.assertEqual(errors, [])
         arch_statuses = profiles.collect_arch_statuses(ROOT)
-        self.assertEqual(arch_statuses, dict.fromkeys(("flame", "raven", "xun"), "experimental"))
-        # Prove the actual default assignment is visible to the verifier. A
-        # Debian-verified device is refused like any other.
-        for device in arch_statuses:
+        self.assertEqual(arch_statuses, {"flame": "verified", "raven": "experimental", "xun": "experimental"})
+        # Prove the actual default assignment is visible to the verifier:
+        # experimental Arch profiles (even when Debian-verified like raven) are refused,
+        # while Arch-verified flame passes the profile gate (ci.yml still keeps [] until
+        # complete GPL corresponding source publication is wired for public releases).
+        for device, status in arch_statuses.items():
             with self.subTest(device=device), tempfile.TemporaryDirectory() as tmp:
                 ci = Path(tmp) / ".github/workflows/ci.yml"
                 ci.parent.mkdir(parents=True)
                 ci.write_text(CI.replace("ARCH_DEVICES_JSON='[]'", f"""ARCH_DEVICES_JSON='["{device}"]'"""),
                               encoding="utf-8")
                 errors = profiles.validate_ci_default_matrices(Path(tmp), dict(statuses), arch_statuses)
-                self.assertIn(f"unverified device '{device}'", "\n".join(errors))
+                if status == "verified":
+                    self.assertEqual(errors, [])
+                else:
+                    self.assertIn(f"unverified device '{device}'", "\n".join(errors))
 
     def plan(self, device, distro, *, event="workflow_dispatch", ref="refs/heads/master", panel="", error=None,
              script=PLAN):

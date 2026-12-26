@@ -4,7 +4,7 @@
 
 **Bare-metal Debian 13 (`trixie`) arm64 + Docker directly on repurposed smartphones** — no VM, no emulation, no Android userspace.
 
-Debian is the default on every device. Devices can also support **Arch Linux ARM** on the same kernel and boot images — currently Pixel 6 Pro (`raven`), Pixel 4 (`flame`), and Redmi Pad SE (`xun`), all experimental for Arch until verified on hardware.
+Debian is the default on every device. Devices can also support **Arch Linux ARM** on the same kernel and boot images — verified live on **Pixel 4 (`flame`)**, and experimental on Pixel 6 Pro (`raven`) and Redmi Pad SE (`xun`).
 
 Turn cracked-screen or retired Pixel phones into silent, low-power Linux servers that behave like a Raspberry Pi and plug cleanly into USB-C docks or USB-C to Ethernet adaptors.
 
@@ -30,7 +30,7 @@ Turn cracked-screen or retired Pixel phones into silent, low-power Linux servers
 |---|---|---|---|---|
 | **Google Pixel 6 Pro** | `raven` | Tensor GS101 / `grapheneos-6.1` (`raviole`) | **Verified live** | Wired GigE, Wi-Fi 6, Docker, `devinfo` A/B slot-success, OLED off, charge cap, watchdog, 22/22 subsystems |
 | **Google Pixel 10 Pro Fold** | `rango` | Tensor G5 (`lga`) / `grapheneos-6.18` (`rango`, Linux `6.18.66 LTS`) | **Verified live** | 5-partition Header v4, `devinfo` v3.19 A/B `mark-boot-ok`, Debian 13, Docker, `/dev/kvm`, dual OLED off, Wi-Fi 7, PowerVR DXT-48-1536 OpenCL 3.0 GPU (831.36 GFLOPS), Buenos Edge TPU (`tpu-ctl` 411.2 FPS MobileDet & `lm-ctl` Gemma 3 1B at 209.8 prefill / 10.7 decode tok/s), GXP Aurora DSP (`gxp-ctl`), WAVE6 VPU (`mfc-encode`/`mfc-decode` H.264/HEVC/VP9/AV1), all 5 Dublin ISP cameras (`camera-ctl`) + Frigate NVR, 58 AoC sensors (`sensors-ctl`), AoC stereo audio (1071.39× SNR), radios/haptics/torch/ToF/hinge, 32-rail ODPM (`25/26` onboard `hw-status`; [guide](devices/rango/README.md)); requires matching `17-qpr2-muzel` (Dec 2026 QPR2) `/vendor` firmware |
-| **Google Pixel 4** | `flame` | Snapdragon 855 (`sm8150`) / `mainline` (`v7.3.8`) | **Verified live** | Native mainline Linux `7.3.8` + Debian 13 + Docker CE, Header v2 `boot` + `dtbo` (AVB hash footers), `gpt-ab` active-slot `mark-boot-ok` (`c2f2-0.5-8906123`) & same-slot OTA, early OLED off (`GPIO_67`), UFS 2.1, Wi-Fi 5 (`ath10k_snoc`), Bluetooth 5.0/BLE (`hci0`), Adreno 640 headless GPU, Venus 5.4 VPU (`mfc-decode`/`mfc-encode` + Frigate `h264_v4l2m2m`), dual CS35L36 stereo speakers, ST54J NFC, QMI LOC GNSS, PM8150L dual-tone torch, `max1720x` fuel gauge, WebUSB flasher & CI ([guide](devices/flame/README.md)) |
+| **Google Pixel 4** | `flame` | Snapdragon 855 (`sm8150`) / `mainline` (`v7.3.8`) | **Verified live** | Native mainline Linux `7.3.8` + Debian 13 & Arch Linux ARM + Docker, Header v2 `boot` + `dtbo` (AVB hash footers), `gpt-ab` active-slot `mark-boot-ok` (`c2f2-0.5-8906123`) & same-slot OTA, early OLED off (`GPIO_67`), UFS 2.1, Wi-Fi 5 (`ath10k_snoc`), Bluetooth 5.0/BLE (`hci0`), Adreno 640 headless GPU, Venus 5.4 VPU (`mfc-decode`/`mfc-encode` + Frigate `h264_v4l2m2m`), dual CS35L36 stereo speakers, ST54J NFC, QMI LOC GNSS, PM8150L dual-tone torch, `max1720x` fuel gauge, WebUSB flasher & CI ([guide](devices/flame/README.md)) |
 | **Sony Xperia 1 IV** | `pdx223` | Snapdragon 8 Gen 1 (`sm8450`) / `mainline` (`v7.3.8`) | **Verified live** | Native mainline Linux `7.3.8` + bare-metal Debian 13 (`trixie`) + Docker 29.10, active-slot `gpt-ab` A/B slot-success (`8450-0001_X_Boot_SM8450_LA2.0_U_205` with XBL/ABL boot-chain verification) & same-slot OTA, live-verified WebUSB flasher, UFS 3.1, microSD (`mmc0`), OLED off, Wi-Fi 6E (`ath11k_pci` `wlan0`) + USB-C OTG monitor/injection Wi-Fi modules, Bluetooth 5.2/BLE (`hci0`), NFC (`nfc0`), QMI LOC GNSS, ALSA audio (WCD9385 + CS35L41 amps + AudioReach), Adreno 730 headless GPU (`/dev/dri/renderD128`), torch + RGB LEDs, all 5 buttons, USB-C dual-role + Qi telemetry, ADSP/CDSP/SLPI/FastRPC + opt-in MPSS modem & CI ([guide](devices/pdx223/README.md)) |
 | **Google Pixel 6** | `oriole` | Tensor GS101 / `grapheneos-6.1` (`raviole`) | **Profile ready** | Shares `raviole` Kleaf target & Header v4 layout; awaiting hardware verification (`BOOTCTRL_BACKEND="none"`) |
 | **Xiaomi Redmi Pad SE (11")** | `xun` | Snapdragon 680 (`sm6225`) / `mainline` (`7.2.9`) | **Experimental** | Mainline `sm6225-mainline` 7.2.9 + boot shim; Debian and Arch Linux ARM have both booted from RAM on an 8 GB tablet; eMMC, Wi-Fi, Bluetooth and GPU work; video codec not working; flashing the full image set, OTA, WebUSB, the BOE panel and the 4 and 6 GB models untested; screen off by default (`BOOTCTRL_BACKEND="none"`) ([`devices/xun/BRINGUP-GUIDE.md`](devices/xun/BRINGUP-GUIDE.md)) |
@@ -43,9 +43,9 @@ Turn cracked-screen or retired Pixel phones into silent, low-power Linux servers
 | OS | Devices | Build |
 |---|---|---|
 | **Debian 13 (`trixie`)** | All (default) | `rootfs/build.sh <device>` |
-| **Arch Linux ARM** | `xun` (experimental) | `rootfs/build.sh --distro arch <device>` |
+| **Arch Linux ARM** | `flame` (**verified live**); `raven`, `xun` (experimental) | `rootfs/build.sh --distro arch <device>` |
 
-Both use the same boot images, hardware commands, `admin` user, Docker and `os-upgrade`. Arch keeps its own tools, such as `pacman` and NetworkManager. Each OS has to pass its own tests on real hardware before it counts as verified on a device. There are no Arch images in the GitHub Releases yet, so build them locally: see [`devices/xun/README.md`](devices/xun/README.md#arch-linux-arm).
+Both use the same boot images, hardware commands, `admin` user, Docker and `os-upgrade`. Arch keeps its own tools, such as `pacman` and NetworkManager. Each OS has to pass its own tests on real hardware before it counts as verified on a device. There are no Arch images in the GitHub Releases yet (until full GPL corresponding source publication is wired for rolling Arch packages), so build them locally: see [`devices/flame/README.md`](devices/flame/README.md#build-and-flash) or [`devices/xun/README.md`](devices/xun/README.md#arch-linux-arm).
 
 Both are headless by default. On an Arch device with a working screen, the optional [KDE Plasma example](examples/kde-desktop/README.md) turns it into a tablet or desktop.
 
@@ -366,7 +366,7 @@ Turn a Sony Xperia 1 IV (`pdx223`), Google Pixel 4 (`flame`), Pixel 6 Pro (`rave
 
 ### Example Project: KDE Plasma Desktop on Arch ([examples/kde-desktop/](examples/kde-desktop/))
 
-Your device, your space: this is one example of what to do with an Arch install on a device with a screen. `sudo bash examples/kde-desktop/setup.sh` installs KDE Plasma from the Arch packages, with tablet defaults for the Redmi Pad SE (`xun`), and `--uninstall` goes back to headless. The installer has not been run on a device yet. See [examples/kde-desktop/README.md](examples/kde-desktop/README.md).
+Your device, your space: this is one example of what to do with an Arch install on a device with a screen. `sudo bash examples/kde-desktop/setup.sh` installs KDE Plasma from the Arch packages, with tablet defaults for the Redmi Pad SE (`xun`), and `--uninstall` goes back to headless. Verified on an 8 GB `xun` tablet (Huaxing panel) from a `fastboot boot` rootfs, including both autologin and `--no-autologin` touch login. See [examples/kde-desktop/README.md](examples/kde-desktop/README.md).
 
 ## Safety & Recovery
 

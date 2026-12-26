@@ -13,7 +13,7 @@ Mainline Linux (`sm6225-mainline` `7.2.9`) + bare-metal Debian 13 (`trixie`) or 
 
 Patches under [`patches/`](patches/) keep upstreamable hardware enablement cleanly separated from Xiaomi bootloader compatibility:
 
-1. [`0001-arm64-dts-qcom-add-xiaomi-xun-headless-dts.patch`](patches/0001-arm64-dts-qcom-add-xiaomi-xun-headless-dts.patch) — *(upstreamable)* Adds `arch/arm64/boot/dts/qcom/sm6225-xiaomi-xun.dts` enabling eMMC 5.1 (`sdhc_1` / `4744000.mmc`), microSD (`sdhc_2` / `4784000.mmc`, GPIO 88 active-low CD), fixed-peripheral High-Speed USB-C gadget (`usb_dwc3` for Stage 1/2 console), `i2c1` bus (KTZ8866 IPS backlight `@0x11` + `TLMM GPIO 102`, plus the Type-C controller bus), 11" 1200×1920 `simple-framebuffer` (`0x5c000000`), WCN3990 Wi-Fi / WCN3950 Bluetooth (`qcom,wcn3950-bt`), Adreno 610 headless render GPU, Venus 6.0 hardware video codec, ADSP/CDSP/MPSS remoteprocs, physical buttons + Hall switch, `ramoops@5d000000` pstore, and `qcom,pshold`.
+1. [`0001-arm64-dts-qcom-add-xiaomi-xun-headless-dts.patch`](patches/0001-arm64-dts-qcom-add-xiaomi-xun-headless-dts.patch) — *(upstreamable)* Adds `arch/arm64/boot/dts/qcom/sm6225-xiaomi-xun.dts` enabling eMMC 5.1 (`sdhc_1` / `4744000.mmc`), microSD (`sdhc_2` / `4784000.mmc`, GPIO 88 active-high CD), fixed-peripheral High-Speed USB-C gadget (`usb_dwc3` for Stage 1/2 console), `i2c1` bus (KTZ8866 IPS backlight `@0x11` + `TLMM GPIO 102`, plus the Type-C controller bus), 11" 1200×1920 `simple-framebuffer` (`0x5c000000`), WCN3990 Wi-Fi / WCN3950 Bluetooth (`qcom,wcn3950-bt`), Adreno 610 headless render GPU, Venus 6.0 hardware video codec, ADSP/CDSP/MPSS remoteprocs, physical buttons + Hall switch, `ramoops@5d000000` pstore, and `qcom,pshold`.
 2. [`0002-arm64-dts-qcom-sm6225-use-khaje-cluster-idle-states.patch`](patches/0002-arm64-dts-qcom-sm6225-use-khaje-cluster-idle-states.patch) — *(upstreamable)* Uses the cluster idle state of the stock SM6225 device tree instead of the SM6115 ones.
 3. [`0003-Bluetooth-hci_qca-keep-in-band-sleep-off-on-WCN3950.patch`](patches/0003-Bluetooth-hci_qca-keep-in-band-sleep-off-on-WCN3950.patch) — *(workaround, not upstreamable as is)* Without it the Bluetooth controller stops answering once its firmware is loaded. With it, suspend fails while Bluetooth is on (`qca_suspend()` waits for in-band sleep), which headless-phone does not use.
 4. [`0004-ASoC-codecs-add-Foursemi-FS1815-speaker-amplifier.patch`](patches/0004-ASoC-codecs-add-Foursemi-FS1815-speaker-amplifier.patch) — Driver for the four FS1815 speaker amplifiers, from the GPL-2.0-only driver of [redmi_pad_se_xun_linux](https://github.com/xushengfeng/redmi_pad_se_xun_linux).
@@ -87,9 +87,9 @@ If the screen goes black once the OS starts and `display-ctl on` does not bring 
 
 ## Hardware Status
 
-sto0ka tested the 8 GB model with `fastboot boot` and a fresh Debian rootfs in a directory on `userdata`. The initial tests used `7a414fb` and the screen tests used `8417731`. [The audio and power tests](https://github.com/dbech/headless-phone/pull/31#issuecomment-7994143038) used the code in `fd256fa` and `209fbe2` after a warm reboot. That boot lacked Wi-Fi settings and had one failed unit, `systemd-networkd-wait-online`.
+sto0ka tested the 8 GB model with `fastboot boot` and a fresh Debian rootfs in a directory on `userdata`. The initial tests used `7a414fb`, the screen tests used `8417731`, [the audio and power tests](https://github.com/dbech/headless-phone/pull/31#issuecomment-7994143038) used `fd256fa` and `209fbe2`, and [the panel, touch, and microSD tests](https://github.com/dbech/headless-phone/pull/32#issuecomment-8063990720) used `43eee89` (where panel and touch drivers loaded, the screen stayed dark on boot, `display-ctl on`/`off` worked, and the active-high microSD fix detected the card; the only failed unit was `systemd-networkd-wait-online` because no Wi-Fi was configured).
 
-The table is about Debian. Its tests are older than the panel and touchscreen patches (`0008`–`0013`), so its screen row describes the bootloader's framebuffer. For Arch, see [What Worked on Arch](#what-worked-on-arch).
+The table covers Debian. For Arch, see [What Worked on Arch](#what-worked-on-arch).
 
 | Subsystem | Status | Evidence |
 |---|---|---|
@@ -101,12 +101,14 @@ The table is about Debian. Its tests are older than the panel and touchscreen pa
 | GPU | Works | `gpu-ctl info` live checks pass |
 | Modem, ADSP and CDSP processors | All reported `running` | On one boot the [audio services](#audio) were missing even though the ADSP was running. |
 | Docker | Works | `docker run hello-world` |
-| Screen | Works | Off by default; `display-ctl on`, `off`, `brightness` and `default on` across a reboot. Read from the backlight chip's registers, not checked by eye |
+| Screen | Works | Off by default; `display-ctl on`, `off`, `brightness` and `default on` across a reboot. Verified with both the bootloader framebuffer and the new DSI panel driver (`43eee89`). |
 | Video codec | Venus does not work in this build | [A separate Iris build decoded H.264](#video-codec). Encoding froze and reset the tablet. |
 | Battery level and charger | PC charging observed | `power-metrics` reported 60%, 3.98 V and +150 to +200 mA at the battery. [On a later Debian boot](https://github.com/dbech/headless-phone/pull/31#issuecomment-7994787724), `os-upgrade status --json` reported 60%, 3.979 V, `Charging` and `battery.ok=true`. A percentage change during one Debian session and wall charging remain unverified. |
 | Speakers and microphone | Playback and recording passed | [sto0ka heard speech at both ends of a five-second recording](#audio). Sound card detection at boot has been intermittent. |
 | Vibration motor | Absent on the tested 8 GB tablet | [sto0ka found no vibrator in either stock xun overlay or the Android vendor configuration](https://github.com/dbech/headless-phone/pull/31#issuecomment-7991440857). A 1.5 s pulse on PM6125 GPIO 8 produced no vibration. [Notebookcheck](https://www.notebookcheck.net/Xiaomi-Redmi-Pad-SE-Tablet-review-Downgrade-instead-of-improvement.792534.0.html) also reports no motor on the 11-inch model. |
-| microSD, buttons, Hall switch | Not tested | |
+| microSD | Works | Verified on both Arch and Debian with `GPIO_ACTIVE_HIGH` CD on GPIO 88 (128 GB exFAT UHS-I DDR50 detected at boot and on hotplug; 64 MB R/W check passed at 28 MB/s write / 35 MB/s read). |
+| Physical buttons | Works | `hw-buttons` verified Power, Volume Up, and Volume Down press/release on Arch (`43eee89`). |
+| Hall switch | Not tested | No magnetic cover on hand during testing. |
 | Flashing the full image set, install on `userdata`, start from power-off, OTA, WebUSB | Not tested | Neither Debian nor Arch |
 | 4 and 6 GB models, BOE panel | Not tested | |
 
@@ -114,7 +116,7 @@ The table is about Debian. Its tests are older than the panel and touchscreen pa
 
 On the 8 GB tablet running Debian, [sto0ka heard speech at both ends of a five-second recording](https://github.com/dbech/headless-phone/pull/31#issuecomment-7999185845) made with `audio-ctl record`. The mixer and SoundWire TX power settings returned to their previous values. The recording was deleted.
 
-The `SM6225-Xun` card appeared automatically on the three preceding boots. On the boot used for this test, the ADSP reported `running`, but QRTR listed no services for node 5 and `qcom,apr` registered no GPR devices. The card appeared after sto0ka restarted the ADSP through `remoteproc`. The same intermittent startup behavior was later seen on 1 of 4 unified Arch boots (`ccd9b3a`, where `qcom,apr` never logged `gprsvc:service:2:1` while ADSP and sensors came up). The root cause is still unknown.
+The `SM6225-Xun` card appeared automatically on the three preceding boots. On the boot used for this test, the ADSP reported `running`, but QRTR listed no services for node 5 and `qcom,apr` registered no GPR devices. The card appeared after sto0ka restarted the ADSP through `remoteproc`. The same intermittent startup behavior was later seen on 2 of 9 boots across `ccd9b3a` and `43eee89` (1 Arch, 1 Debian — both coinciding with unusually fast ~240 ms ADSP startup where `qcom,apr` never logged `Adding APR/GPR dev`). The root cause is still unknown.
 
 [Earlier tests](https://github.com/dbech/headless-phone/pull/31#issuecomment-7994143038) confirmed an 880 Hz tone near both ends of a five-second recording and restoration of the mixer and TX power settings even on SIGTERM. With the changes through `d533a30`, [`audio-ctl tone` and a one-second recording](https://github.com/dbech/headless-phone/pull/31#issuecomment-7994787724) both exited successfully.
 
@@ -229,16 +231,19 @@ python3 tools/flash.py \
 
 ### What Worked on Arch
 
-sto0ka tested both the original standalone Arch port and the unified `rootfs/build.sh --distro arch xun` build (`fbb6f6e` and `ccd9b3a`, plus `examples/kde-desktop/setup.sh`) via `fastboot boot` with the root filesystem in a directory on `userdata` on the 8 GB tablet (Huaxing panel). On `ccd9b3a`, both headless and KDE boots reached `running` with 0 failed units, `zram0` ran on `zstd`, `xun-firmware.service` staged sensors and touch firmware cleanly (`_a` stamp), modem/ADSP/CDSP came up (with the intermittent ADSP sound-card race seen on 1 of 4 boots), Wi-Fi scanned networks, `ft8203_spi` loaded and reloaded via the panel follower, build tools (`base-devel`/`gcc`) were absent, and `examples/kde-desktop/setup.sh` reached Plasma with autologin plus hand-verified touch input and auto-rotation. The `getty@tty1` keep-dark drop-in verified on headless boot and shutdown is shipped in the shared overlay. *(Plasma `--no-autologin`, headless touch after `display-ctl on` without KDE, a full `userdata` flash, OTA, WebUSB, BOE panel, and 4/6 GB models remain untested.)*
+sto0ka tested both the original standalone Arch port and the unified `rootfs/build.sh --distro arch xun` build (`fbb6f6e`, `ccd9b3a`, and `43eee89`, plus `examples/kde-desktop/setup.sh`) via `fastboot boot` with the root filesystem in a directory on `userdata` on the 8 GB tablet (Huaxing panel). On `43eee89`, headless Arch reached `running` with 0 failed units, `zram0` ran on `zstd`, `10-keep-dark.conf` kept the panel dark on boot and shutdown, touch worked after `display-ctl on` from a screen-off boot, `docker run --rm hello-world`, `pacman -Sy`, passwordless `sudo`, `hw-buttons` (power/vol+/vol-), and 128 GB exFAT UHS-I DDR50 microSD (hotplug + 64 MB R/W at 28/35 MB/s with `GPIO_ACTIVE_HIGH`) all passed. Both KDE autologin (hand-verified touch + auto-rotation) and `--no-autologin` (touch login via Breeze + `plasma-keyboard` and `/var/lib/sddm/.config/kwinoutputconfig.json`) passed. *(Hall switch, a full `userdata` flash, OTA, WebUSB, BOE panel, and 4/6 GB models remain untested.)*
 
 | Subsystem | Result |
 |---|---|
-| Screen, brightness, GPU | Worked |
-| Touch, on-screen keyboard | Worked |
+| Screen, brightness, GPU | Worked (stays dark on boot/shutdown via `10-keep-dark.conf`; `display-ctl on`/`off` works) |
+| Touch, on-screen keyboard | Worked (both in Plasma and headless after `display-ctl on` from screen-off boot; `--no-autologin` SDDM touch login verified with Breeze + `plasma-keyboard`) |
 | Rotation (accelerometer) | Worked |
+| microSD (`sdhc_2`) | Worked (`GPIO_ACTIVE_HIGH` CD on GPIO 88; 128 GB exFAT UHS-I DDR50 hotplug + 64 MB R/W) |
+| Physical buttons | Worked (`hw-buttons`: Power, Volume Up, Volume Down) |
+| Docker & `pacman` | Worked (`docker run --rm hello-world`, native Landlock `pacman -Sy`, passwordless `sudo`) |
 | Wi-Fi | Worked, without 802.11w |
 | Bluetooth | Finds devices; pairing untested |
-| Speakers, internal microphone | Worked |
+| Speakers, internal microphone | Worked (intermittent ADSP sound-card race seen on 2 of 9 boots) |
 | Headphones, headset microphone | Set up, untested |
 | Battery level, charging from USB | Worked |
 | Clock | Kept across restarts and corrected over the network; the hardware clock cannot be set |

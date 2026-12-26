@@ -105,6 +105,7 @@ class PatchSeriesTest(unittest.TestCase):
             "&pm6125_l4 {\n\tregulator-always-on;\n};",
             'compatible = "xiaomi,xun-panel";',
             'firmware-name = "focaltech_ts_fw_huaxing_ft8203.bin";',
+            "cd-gpios = <&tlmm 88 GPIO_ACTIVE_HIGH>;",
             "qcom,board-id",  # from the ABL patch, which comes last
             "firmware: firmware {",
         ):
@@ -133,6 +134,7 @@ class ProfileTest(unittest.TestCase):
         for key in ("DEVICE_VERIFICATION_STATUS", "ARCH_VERIFICATION_STATUS"):
             self.assertEqual(env[key], "experimental")
         self.assertEqual((env["BOOTCTRL_BACKEND"], env["BOOTCTRL_ALLOW_BOOTLOADERS"]), ("none", ""))
+        self.assertIn("ssbd=force-on", env["KERNEL_CMDLINE"].split())
 
     def test_kernel_fragment(self) -> None:
         ours, shared = fragment(XUN / "kernel.fragment"), fragment(REPO / "kernel/headless.fragment")

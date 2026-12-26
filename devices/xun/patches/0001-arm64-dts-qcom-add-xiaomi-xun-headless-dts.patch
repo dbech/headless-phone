@@ -4,7 +4,7 @@ Date: Wed, 9 Dec 2026 14:03:52 +0800
 Subject: [PATCH 1/8] arm64: dts: qcom: add Xiaomi Redmi Pad SE (xun) headless
  device tree
 
-Add upstreamable mainline device tree for the Xiaomi Redmi Pad SE 11" (codename xun, Qualcomm SM6225 / Khaje) enabling eMMC 5.1 (4744000.mmc), microSD (GPIO 88 active-low CD), fixed-peripheral High-Speed USB-C gadget (4e00000.dwc3), I2C1 bus (with KTZ8866 IPS backlight @ 0x11 / GPIO 102 and Phase 4 read-only probing of charger/CC controllers), simple-framebuffer (1200x1920 @ 0x5c000000), WCN3990 Wi-Fi / WCN3950 Bluetooth, Adreno 610 headless render GPU, Venus 6.0 codec, ADSP/CDSP/MPSS remoteprocs, physical keys, ramoops pstore, and qcom,pshold.
+Add upstreamable mainline device tree for the Xiaomi Redmi Pad SE 11" (codename xun, Qualcomm SM6225 / Khaje) enabling eMMC 5.1 (4744000.mmc), microSD (GPIO 88 active-high CD), fixed-peripheral High-Speed USB-C gadget (4e00000.dwc3), I2C1 bus (with KTZ8866 IPS backlight @ 0x11 / GPIO 102 and Phase 4 read-only probing of charger/CC controllers), simple-framebuffer (1200x1920 @ 0x5c000000), WCN3990 Wi-Fi / WCN3950 Bluetooth, Adreno 610 headless render GPU, Venus 6.0 codec, ADSP/CDSP/MPSS remoteprocs, physical keys, ramoops pstore, and qcom,pshold.
 ---
  arch/arm64/boot/dts/qcom/Makefile             |   1 +
  .../arm64/boot/dts/qcom/sm6225-xiaomi-xun.dts | 422 ++++++++++++++++++
@@ -341,7 +341,7 @@ index 0000000..cd4fc2e
 +	status = "okay";
 +};
 +
-+/* Dedicated microSD card slot (4784000.mmc, card-detect TLMM GPIO 88 active-low) */
++/* Dedicated microSD card slot (4784000.mmc, card-detect TLMM GPIO 88 active-high) */
 +&sdhc_2 {
 +	pinctrl-names = "default", "sleep";
 +	pinctrl-0 = <&sdc2_state_on>;
@@ -354,7 +354,7 @@ index 0000000..cd4fc2e
 +	no-sdio;
 +	no-mmc;
 +	sdhci-caps-mask = <0x00000002 0x00000000>;
-+	cd-gpios = <&tlmm 88 GPIO_ACTIVE_LOW>;
++	cd-gpios = <&tlmm 88 GPIO_ACTIVE_HIGH>;
 +	status = "okay";
 +};
 +

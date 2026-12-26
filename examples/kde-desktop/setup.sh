@@ -23,6 +23,8 @@ PACKAGE_LIST="${SCRIPT_DIR}/packages-arch.txt"
 SKEL_SRC="${SCRIPT_DIR}/overlay/etc/skel/.config"
 SKEL_DST="/etc/skel/.config"
 SDDM_CONF="/etc/sddm.conf.d/10-headless-kde.conf"
+SDDM_HOME="/var/lib/sddm"
+SDDM_OUTPUT_CONF="${SDDM_HOME}/.config/kwinoutputconfig.json"
 DISPLAY_CONF="/etc/headless-phone/display.conf"
 
 DESKTOP_USER=""
@@ -155,23 +157,36 @@ install_settings() {
 }
 
 configure_login() {
+  local output_src="${SKEL_SRC}/kwinoutputconfig.json"
   log "Login screen"
   {
     echo "# Managed by headless-phone examples/kde-desktop/setup.sh"
     if [[ "${AUTOLOGIN}" == "1" ]]; then
       printf '[Autologin]\nUser=%s\nSession=plasma\n\n' "${DESKTOP_USER}"
     fi
-    printf '[General]\nDisplayServer=wayland\n'
-    if [[ "${AUTOLOGIN}" == "1" ]]; then
-      echo "InputMethod="
-    else
-      # a tablet needs an on-screen keyboard to type the password
-      echo "InputMethod=qtvirtualkeyboard"
-    fi
-    # SDDM's own default compositor, weston, is not installed
-    printf 'GreeterEnvironment=QT_WAYLAND_SHELL_INTEGRATION=layer-shell\n\n[Wayland]\n'
-    echo "CompositorCommand=kwin_wayland --drm --no-lockscreen --no-global-shortcuts --locale1"
+    printf '[General]\nDisplayServer=wayland\nInputMethod=\n'
+    # SDDM's own default compositor, weston, is not installed; Breeze + KWin's
+    # plasma-keyboard inputmethod enables the touch keyboard on the login screen.
+    printf 'GreeterEnvironment=QT_WAYLAND_SHELL_INTEGRATION=layer-shell\n\n'
+    printf '[Theme]\nCurrent=breeze\n\n[Wayland]\n'
+    echo "CompositorCommand=kwin_wayland --drm --no-lockscreen --no-global-shortcuts --locale1 --inputmethod plasma-keyboard"
   } | write_file "${SDDM_CONF}"
+  # Give SDDM's KWin the same display rotation/scale as the desktop session so
+  # the login screen is upright on panels mounted upside down (such as xun).
+  if [[ "${DRY_RUN}" == "1" ]] || id -u sddm >/dev/null 2>&1; then
+    [[ -d "${SDDM_HOME}" ]] || run install -d -m 0750 -o sddm -g sddm "${SDDM_HOME}"
+    run runuser -u sddm -- mkdir -p "${SDDM_HOME}/.config"
+    if [[ "${FORCE}" == "1" ]]; then
+      cmp -s "${output_src}" "${SDDM_OUTPUT_CONF}" 2>/dev/null ||
+        run runuser -u sddm -- install -m 0644 --backup=numbered "${SKEL_DST}/kwinoutputconfig.json" "${SDDM_OUTPUT_CONF}"
+    elif [[ -e "${SDDM_OUTPUT_CONF}" || -L "${SDDM_OUTPUT_CONF}" ]]; then
+      echo "keeping ${SDDM_OUTPUT_CONF} (--force replaces it)"
+    else
+      run runuser -u sddm -- install -m 0644 "${SKEL_DST}/kwinoutputconfig.json" "${SDDM_OUTPUT_CONF}"
+    fi
+  else
+    warn "user 'sddm' does not exist; skipping ${SDDM_OUTPUT_CONF}"
+  fi
   run systemctl enable sddm.service
   run systemctl set-default graphical.target
 }
@@ -200,6 +215,14 @@ uninstall() {
     run systemctl disable iio-sensor-proxy.service || warn "could not disable iio-sensor-proxy.service"
   fi
   run rm -f "${SDDM_CONF}"
+  if [[ ! -L "${SDDM_HOME}" && ! -L "${SDDM_HOME}/.config" && ! -L "${SDDM_OUTPUT_CONF}" ]] &&
+    cmp -s "${SKEL_SRC}/kwinoutputconfig.json" "${SDDM_OUTPUT_CONF}" 2>/dev/null; then
+    if [[ "${DRY_RUN}" == "1" ]] || id -u sddm >/dev/null 2>&1; then
+      run runuser -u sddm -- rm -f "${SDDM_OUTPUT_CONF}"
+    else
+      run rm -f "${SDDM_OUTPUT_CONF}"
+    fi
+  fi
   for src in "${SKEL_SRC}"/*; do
     if cmp -s "${src}" "${SKEL_DST}/${src##*/}"; then run rm -f "${SKEL_DST}/${src##*/}"; fi
   done

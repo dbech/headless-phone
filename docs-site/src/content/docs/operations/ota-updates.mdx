@@ -26,7 +26,7 @@ import { Aside, Steps, Tabs, TabItem } from '@astrojs/starlight/components';
   - `os-upgrade` works the same way, with the same boot bundle but its own system bundle: `headless-phone-system-<device>-arch.tar.zst`. It reads `/etc/headless-phone/distro` to pick the right one and refuses a bundle for the other OS.
   - Update Arch packages, including Docker, with `sudo pacman -Syu`. The kernel is not an Arch package.
   - GitHub Releases do not include Arch bundles yet. Use `--bundle-dir` or `--system-bundle` with a [local build](/porting/building-from-source/#arch-linux-arm-rootfs), or `--kernel-only` for the shared boot bundle.
-  - OTA updates have not been tested on an Arch device yet.
+  - Same-slot `os-upgrade` apply + cold boot + `rollback` + cold boot has been verified live on Arch Linux ARM on Pixel 4 (`flame`) and Pixel 6 Pro (`raven`).
 </Aside>
 
 ## Quick Workflow

@@ -127,20 +127,31 @@ describe("per-OS device verification", () => {
     expect(imageFlowReducer(arch, { type: "select_device", releaseTag: "" }).selection.selectedDistro).toBe("debian");
   });
 
-  it("handles mixed verified-Debian and experimental-Arch profiles (raven and flame) safely", () => {
+  it("handles mixed (raven) and dual-verified (flame) Debian/Arch profiles safely", () => {
     const raven = getDeviceProfile("raven")!;
     const flame = getDeviceProfile("flame")!;
-    for (const dev of [raven, flame]) {
-      expect(dev.verificationStatus).toBe("verified");
-      expect(dev.supportedDistros).toEqual(["debian", "arch"]);
-      expect(dev.distroVerificationStatus).toEqual({ debian: "verified", arch: "experimental" });
-      expect(dev.supportsKdeDesktop).toBe(false);
-      expect(getEffectiveVerificationStatus(dev, "debian")).toBe("verified");
-      expect(getEffectiveVerificationStatus(dev, "arch")).toBe("experimental");
-      expect(supportsAutoBootctrlForSelection(dev, "release", "v0.7.0", false, "debian")).toBe(true);
-      expect(supportsAutoBootctrlForSelection(dev, "release", "v0.7.0", false, "arch")).toBe(false);
-      expect(supportsAutoBootctrlForSelection(dev, "local", null, true, "arch")).toBe(true);
-    }
+
+    // raven: Debian verified, Arch experimental
+    expect(raven.verificationStatus).toBe("verified");
+    expect(raven.supportedDistros).toEqual(["debian", "arch"]);
+    expect(raven.distroVerificationStatus).toEqual({ debian: "verified", arch: "experimental" });
+    expect(raven.supportsKdeDesktop).toBe(false);
+    expect(getEffectiveVerificationStatus(raven, "debian")).toBe("verified");
+    expect(getEffectiveVerificationStatus(raven, "arch")).toBe("experimental");
+    expect(supportsAutoBootctrlForSelection(raven, "release", "v0.7.0", false, "debian")).toBe(true);
+    expect(supportsAutoBootctrlForSelection(raven, "release", "v0.7.0", false, "arch")).toBe(false);
+    expect(supportsAutoBootctrlForSelection(raven, "local", null, true, "arch")).toBe(true);
+
+    // flame: both Debian and Arch verified live on hardware (gpt-ab active-slot mark-boot-ok)
+    expect(flame.verificationStatus).toBe("verified");
+    expect(flame.supportedDistros).toEqual(["debian", "arch"]);
+    expect(flame.distroVerificationStatus).toEqual({ debian: "verified", arch: "verified" });
+    expect(flame.supportsKdeDesktop).toBe(false);
+    expect(getEffectiveVerificationStatus(flame, "debian")).toBe("verified");
+    expect(getEffectiveVerificationStatus(flame, "arch")).toBe("verified");
+    expect(supportsAutoBootctrlForSelection(flame, "release", "v0.7.0", false, "debian")).toBe(true);
+    expect(supportsAutoBootctrlForSelection(flame, "release", "v0.7.0", false, "arch")).toBe(true);
+    expect(supportsAutoBootctrlForSelection(flame, "local", null, false, "arch")).toBe(true);
 
     const baseSlots = {
       a: { slot: "a" as const, successful: "yes", unbootable: "no", retryCount: "7" },
@@ -201,7 +212,7 @@ describe("per-OS device verification", () => {
     });
     expect(flameArch.recommendedSlot).toBe("b");
     expect(flameArch.bootloaderAllowlistStatus).toBe("matched");
-    expect(flameArch.warnings.join(" ")).toContain("BOOTCTRL_BACKEND=none");
+    expect(flameArch.warnings.join(" ")).not.toContain("BOOTCTRL_BACKEND=none");
 
     const cfg = createDefaultConfig();
     const sha = "a".repeat(64);

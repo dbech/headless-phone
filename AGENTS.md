@@ -29,7 +29,7 @@ A physical device port is **only complete** when all six pillars below are finis
 
 ### OS Model: Debian by Default, Arch Linux ARM Optional
 
-**Debian 13 (`trixie`) is the default OS on every device.** A profile can also support **Arch Linux ARM** by listing it in `SUPPORTED_DISTROS`. Currently `xun`, `flame` (Pixel 4), and `raven` (Pixel 6 Pro) declare Arch support (all experimental until hardware-verified).
+**Debian 13 (`trixie`) is the default OS on every device.** A profile can also support **Arch Linux ARM** by listing it in `SUPPORTED_DISTROS`. Currently `flame` (Pixel 4, Arch-verified live on hardware), `raven` (Pixel 6 Pro, experimental pending cross-slot OTA), and `xun` (Redmi Pad SE, experimental) declare Arch support.
 
 - **Shared by both:** the kernel and boot bundle (`kernel/build.sh` + `initramfs/build.sh`), the `/usr/local/bin/*` CLIs, the core daemons, the `admin` user, Docker, `cloud-init` seeding and `os-upgrade`. Never fork the kernel, patches or initramfs per OS.
 - **Different on purpose:** let Arch stay Arch. It uses NetworkManager (`nmcli`), `pacman`, `sshd.service` and `zram-generator`; Debian uses `systemd-networkd`/Netplan, `apt` and `ssh.service`. Do not port Debian's network stack or APT setup to Arch.

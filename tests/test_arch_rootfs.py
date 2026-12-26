@@ -141,21 +141,26 @@ class ArchRootfsTests(unittest.TestCase):
             with self.subTest(distro=distro, status=status):
                 self.assertEqual(stage(script, DISTRO=distro, **common, **status), want)
 
-        # Real Debian-verified profiles. The caller's environment cannot promote Arch.
+        # Real Debian-verified profiles. The caller's environment cannot promote experimental Arch,
+        # while Arch-verified profiles (flame) receive their real bootctrl configuration.
         script = 'source rootfs/build.sh; REPO_ROOT="$PWD"; load_device_profile; stage_device_config'
-        for device, backend, bootloader, slot_switch in (
-            ("pdx223", "gpt-ab", "8450-0001_X_Boot_SM8450_LA2.0_U_205", "0"),
-            ("flame", "gpt-ab", "c2f2-0.5-8906123", "0"),
-            ("raven", "devinfo", "slider-17.0-15681480", "1"),
+        for device, backend, bootloader, slot_switch, arch_verified in (
+            ("pdx223", "gpt-ab", "8450-0001_X_Boot_SM8450_LA2.0_U_205", "0", False),
+            ("flame", "gpt-ab", "c2f2-0.5-8906123", "0", True),
+            ("raven", "devinfo", "slider-17.0-15681480", "1", False),
         ):
             with self.subTest(device=device):
                 env = {"DEVICE": device, "ARCH_VERIFICATION_STATUS": "verified", "RAVEN_BOOTLOADER_VERSION": "",
                        "ALLOW_UNSUPPORTED_DISTRO": "1" if device == "pdx223" else "0"}
-                self.assertEqual(stage(script, DISTRO="arch", **env), blocked)
+                arch_staged = stage(script, DISTRO="arch", **env)
                 debian = stage(script, DISTRO="debian", **env)
                 self.assertEqual(debian["BOOTCTRL_BACKEND"], backend)
                 self.assertEqual(debian["BOOTCTRL_ALLOW_BOOTLOADERS"], bootloader)
                 self.assertEqual(debian["BOOTCTRL_ALLOW_SLOT_SWITCH"], slot_switch)
+                if arch_verified:
+                    self.assertEqual(arch_staged, debian)
+                else:
+                    self.assertEqual(arch_staged, blocked)
 
     def test_pinned_key(self):
         with tempfile.TemporaryDirectory() as home:

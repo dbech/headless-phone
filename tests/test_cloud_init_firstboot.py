@@ -461,6 +461,11 @@ class TestCloudInitFirstBootPackaging(unittest.TestCase):
         self.assertIn("datasource_list: [ NoCloud, None ]", nocloud_txt)
         self.assertIn("resize_rootfs: false", nocloud_txt)
 
+        usb_role_unit = REPO_ROOT / "rootfs" / "overlay" / "etc" / "systemd" / "system" / "usb-role.service"
+        self.assertNotIn(b"\r", usb_role_unit.read_bytes())
+        usb_role_txt = usb_role_unit.read_text(encoding="utf-8")
+        self.assertIn("After=sys-kernel-config.mount mount-vendor.service firstboot-setup.service", usb_role_txt)
+
     def test_gitattributes_pins_lf_for_extensionless_overlay_scripts(self) -> None:
         gitattr = (REPO_ROOT / ".gitattributes").read_text(encoding="utf-8")
         self.assertIn("rootfs/overlay/usr/local/bin/* text eol=lf", gitattr)

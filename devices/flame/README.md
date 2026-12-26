@@ -1,6 +1,6 @@
 # Google Pixel 4 (`flame` / Qualcomm SM8150)
 
-Mainline Linux (`v7.3.8`) + bare-metal Debian 13 (`trixie`) arm64 + Docker profile for the Google Pixel 4 (`flame`, Snapdragon 855, 6 GiB RAM, 64/128 GiB UFS 2.1).
+Mainline Linux (`v7.3.8`) + bare-metal Debian 13 (`trixie`) or Arch Linux ARM + Docker profile for the Google Pixel 4 (`flame`, Snapdragon 855, 6 GiB RAM, 64/128 GiB UFS 2.1). Both Debian 13 (default) and Arch Linux ARM are verified live on real Pixel 4 hardware (cold boot, `gpt-ab` active-slot `mark-boot-ok`, same-slot `os-upgrade` + rollback, Docker, all onboard hardware CLIs, and Chromium WebUSB install).
 
 ## Patch Organization (Upstreamable vs Downstream)
 
@@ -80,9 +80,9 @@ initramfs/build.sh flame
 # 3. Build Debian 13 (trixie) arm64 + Docker rootfs (verified default)
 rootfs/build.sh flame
 
-# 3b. Optional experimental Arch Linux ARM rootfs (uses the same boot bundle;
-# builds qrtr/rmtfs/tqftpserv/pd-mapper + headless-btop; ships BOOTCTRL_BACKEND=none
-# until verified on Pixel 4 hardware)
+# 3b. Optional hardware-verified Arch Linux ARM rootfs (uses the same boot bundle;
+# builds qrtr/rmtfs/tqftpserv/pd-mapper + headless-btop; ships active-slot gpt-ab
+# mark-boot-ok on c2f2-0.5-8906123)
 rootfs/build.sh --distro arch flame
 ```
 

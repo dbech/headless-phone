@@ -225,7 +225,7 @@ Do **not** leave working kernel hardware buried behind raw `sysfs`, `amixer`, or
 
 ## Appendix: Optional Second OS (Arch Linux ARM)
 
-Arch Linux ARM shares the kernel, boot bundle, CLIs, core daemons, `admin` user, Docker, Pixel pure-Bionic workers (`BUILD_*_RUNTIME`), `packages/btop/` telemetry (`INSTALL_BTOP=1`), and `os-upgrade` with Debian. Only the rootfs differs, and Arch keeps its own tools: NetworkManager, `pacman`, `zram-generator`. Currently `xun`, `flame`, and `raven` declare experimental Arch support.
+Arch Linux ARM shares the kernel, boot bundle, CLIs, core daemons, `admin` user, Docker, Pixel pure-Bionic workers (`BUILD_*_RUNTIME`), `packages/btop/` telemetry (`INSTALL_BTOP=1`), and `os-upgrade` with Debian. Only the rootfs differs, and Arch keeps its own tools: NetworkManager, `pacman`, `zram-generator`. Currently `flame` is Arch-verified live on hardware, while `raven` and `xun` declare experimental Arch support.
 
 - [ ] **Enable it in `devices/<codename>/device.env`:** `SUPPORTED_DISTROS="debian arch"` and `ARCH_VERIFICATION_STATUS="experimental"`.
 - [ ] **Add only what the device needs in `devices/<codename>/arch/`** (every part is optional):
