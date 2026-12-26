@@ -927,8 +927,9 @@ describe("Device catalog sync & multi-product matching (pdx223 / XQ-CT72)", () =
     expect(xun!.kernelBackend).toBe("mainline");
     expect(xun!.bootHeaderVersion).toBe(4);
     expect(xun!.hasInitBoot).toBe(true);
-    expect(xun!.hasVendorBoot).toBe(true);
-    expect(xun!.hasDtbo).toBe(true);
+    // The Xiaomi ABL only boots with the stock vendor_boot and dtbo, so the installer leaves them alone.
+    expect(xun!.hasVendorBoot).toBe(false);
+    expect(xun!.hasDtbo).toBe(false);
     expect(xun!.avbHashFooter).toBe(false);
     expect(xun!.partitionLimits.boot).toBe(134217728);
     expect(xun!.partitionLimits.init_boot).toBe(8388608);
@@ -1510,12 +1511,6 @@ describe("Pre-flash boot image, AVB v1.0 hash footer, live partition presence, a
     const validXunSet = {
       bootImg: makeSyntheticBootImg({ headerVersion: 4, kernelSize: 4096, ramdiskSize: 0 }),
       initBootImg: makeSyntheticBootImg({ headerVersion: 4, kernelSize: 0, ramdiskSize: 4096 }),
-      vendorBootImg: makeSyntheticVendorBootImg({
-        headerVersion: 4,
-        pageSize: 4096,
-        dtbBytes: DTC_PDX223_BASE_FDT,
-      }),
-      dtboImg: makeSyntheticDtboImg(),
     };
 
     const { device: mockUsb, sentCommands } = createMockUsbDevice({ responses: [] });
@@ -1538,14 +1533,12 @@ describe("Pre-flash boot image, AVB v1.0 hash footer, live partition presence, a
         vbmeta_b: 65536,
         boot_b: 100663296,
         init_boot_b: 8388608,
-        vendor_boot_b: 100663296,
-        dtbo_b: 8388608,
         userdata: 110 * 1024 * 1024 * 1024,
       },
       serialno: "XUN00112233",
     });
 
-    // 1. Complete 4-image split-v4 bundle builds a valid slot-bound plan on inactive slot b
+    // 1. Complete 2-image split-v4 bundle (keeping stock vendor_boot & dtbo) builds a valid slot-bound plan on inactive slot b
     const okPlan = buildValidatedSlotBoundFlashPlan({
       device: xun,
       preflight: xunPreflight,
@@ -1558,9 +1551,26 @@ describe("Pre-flash boot image, AVB v1.0 hash footer, live partition presence, a
       "vbmeta_b",
       "boot_b",
       "init_boot_b",
-      "vendor_boot_b",
-      "dtbo_b",
     ]);
+
+    // 1b. Unexpected vendor_boot.img or dtbo.img is rejected before any USB write (ABL requires stock vendor_boot & dtbo)
+    await expect(
+      tryBuildAndFlash(client, {
+        device: xun,
+        preflight: xunPreflight,
+        slot: "b",
+        bootImages: {
+          ...validXunSet,
+          vendorBootImg: makeSyntheticVendorBootImg({
+            headerVersion: 4,
+            pageSize: 4096,
+            dtbBytes: DTC_PDX223_BASE_FDT,
+          }),
+        },
+        vbmetaStep: { label: "vbmeta_b (AVB disabled)", rawBytes: createEmptyDisabledVbmeta() },
+        rebootAfter: false,
+      })
+    ).rejects.toThrow(/Unexpected vendor_boot\.img/i);
 
     // 2. Missing init_boot.img is rejected before any USB write
     await expect(
@@ -1570,8 +1580,6 @@ describe("Pre-flash boot image, AVB v1.0 hash footer, live partition presence, a
         slot: "b",
         bootImages: {
           bootImg: validXunSet.bootImg,
-          vendorBootImg: validXunSet.vendorBootImg,
-          dtboImg: validXunSet.dtboImg,
         },
         vbmetaStep: { label: "vbmeta_b (AVB disabled)", rawBytes: createEmptyDisabledVbmeta() },
         rebootAfter: false,

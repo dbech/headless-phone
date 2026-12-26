@@ -3165,6 +3165,21 @@ class TestHeadlessUpdateBootAndPolicies(unittest.TestCase):
             self.assertTrue(parsed_vkb_ok["vendor_kernel_boot"]["dtb_valid"])
             self.assertEqual(parsed_vkb_ok["vendor_boot"]["dtb_size"], 0)
 
+    def test_v4_bundle_without_vendor_boot_only_when_profile_keeps_the_stock_one(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            (base / "boot.img").write_bytes(build_boot_v3_v4(kernel_payload=b"K", ramdisk_payload=b""))
+            (base / "init_boot.img").write_bytes(
+                build_boot_v3_v4(kernel_payload=b"", ramdisk_payload=make_headless_ramdisk(comp="gzip"))
+            )
+            both = [("boot", base / "boot.img"), ("init_boot", base / "init_boot.img")]
+            with self.assertRaisesRegex(hupd.UpdateError, "missing vendor_boot"):
+                hupd._validate_boot_images(both, expected_hdr_ver=4)
+            parsed = hupd._validate_boot_images(both, expected_hdr_ver=4, keeps_stock_vendor_boot=True)
+            self.assertEqual(set(parsed), {"boot", "init_boot"})
+            with self.assertRaisesRegex(hupd.UpdateError, "missing vendor_boot"):
+                hupd._validate_boot_images(both[:1], expected_hdr_ver=4, keeps_stock_vendor_boot=True)
+
     def test_auto_slot_policy_preserves_android_and_uses_inactive_ab_when_safe(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             base = pathlib.Path(td)

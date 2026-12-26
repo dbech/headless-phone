@@ -104,7 +104,9 @@ if [[ "${BOOT_HEADER_VERSION}" -lt 3 ]]; then
     exit 1
   fi
 else
-  if [[ "${HAS_VENDOR_BOOT}" != "1" && "${HAS_VENDOR_KERNEL_BOOT}" != "1" ]]; then
+  # With a boot shim, boot.img carries our DTB and ramdisk, so the stock vendor_boot can stay.
+  if [[ "${HAS_VENDOR_BOOT}" != "1" && "${HAS_VENDOR_KERNEL_BOOT}" != "1" \
+    && ( -z "${BOOT_SHIM:-}" || "${HAS_INIT_BOOT}" != "1" ) ]]; then
     echo "ERROR: Header v${BOOT_HEADER_VERSION} requires HAS_VENDOR_BOOT=1 and/or HAS_VENDOR_KERNEL_BOOT=1" >&2
     exit 1
   fi

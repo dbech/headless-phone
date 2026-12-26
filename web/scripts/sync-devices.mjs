@@ -745,7 +745,7 @@ export const DEVICE_METADATA = {
   xun: {
     statusLabel: "Experimental",
     statusSummary:
-      "Mainline Linux (sm6225-mainline 7.2.9) for Xiaomi Redmi Pad SE 11\" (Snapdragon 680 / SM6225). Debian 13 and Arch Linux ARM are experimental. Debian boots from RAM on an 8 GB tablet; the 4 and 6 GB models, and installing the full image set, are untested. Uses BOOTCTRL_BACKEND=none.",
+      "Mainline Linux (sm6225-mainline 7.2.9) for Xiaomi Redmi Pad SE 11\" (Snapdragon 680 / SM6225). Experimental for both Debian 13 and Arch Linux ARM: CLI full install (`boot` + `init_boot` keeping stock `vendor_boot`/`dtbo`) and same-slot `os-upgrade` apply/rollback passed on an 8 GB Huaxing tablet; WebUSB install, 4/6 GB models, and the BOE panel remain untested. Uses BOOTCTRL_BACKEND=none.",
     defaultSlot: "b",
     preferDefaultSlot: false,
     preferInactiveSlot: true,

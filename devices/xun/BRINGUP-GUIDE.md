@@ -6,7 +6,7 @@ This guide is written for **both a human contributor and an AI coding agent** ta
 
 This guide uses Debian 13, the default OS. The boot images are the same for [Arch Linux ARM](README.md#arch-linux-arm), so Phases 0 to 2 apply to both. Each OS needs its own hardware verification.
 
-The [8 GB test results](README.md#hardware-status) cover a boot from RAM with a local initramfs change to mount the OS from a directory on `userdata`. [Arch, with and without KDE Plasma](README.md#what-worked-on-arch), was tested the same way, but with images from the original standalone port. The full install and remaining hardware checks on the 8 GB model are required for verified status. The 4 and 6 GB models and the BOE panel remain untested and are optional for this contribution.
+On the 8 GB / Huaxing tablet, full CLI installs (`boot` + `init_boot` keeping stock `vendor_boot` and `dtbo`) and same-slot `os-upgrade` apply/rollback have passed for both [Debian](README.md#hardware-status) and [Arch](README.md#what-worked-on-arch), plus power-off cold boot (cable out) on Debian. A live Chromium WebUSB install (with `HAS_VENDOR_BOOT="0"` / `HAS_DTBO="0"`) and Arch power-off cold boot remain before promoting `xun` to `verified` (`hardware-verification.json`). The 4 and 6 GB models and the BOE panel remain untested and are optional for promotion. Note that `fastboot --set-active=<slot>` takes ~2.5 minutes after writing `userdata`, and `poweroff` with USB plugged in restarts after ~9 seconds.
 
 Follow the phases in order. Keep `xun` experimental until all applicable checks in the [device parity checklist](../../docs/device-parity-checklist.md) pass on real hardware.
 
@@ -15,7 +15,7 @@ Follow the phases in order. Keep `xun` experimental until all applicable checks 
 ## 0. Current Branch Status (What Is Done vs. Needs Hardware)
 
 ### Already implemented & verified offline on this branch
-- **Device profile:** [`devices/xun/device.env`](device.env), [`devices/xun/kernel.fragment`](kernel.fragment), [`devices/xun/modules.boot`](modules.boot) (zero Stage 1 `.ko` modules — eMMC, PM6125, USB-C DWC3, and configfs CDC ACM are built-in `=y`), and [`devices/xun/dtbo-noop.dts`](dtbo-noop.dts) (`qcom,msm-id = <0x206 0x10000>`, `qcom,board-id = <0x20022 0>`, `qcom,pmic-id = <0x2d 0 0 0>`).
+- **Device profile:** [`devices/xun/device.env`](device.env), [`devices/xun/kernel.fragment`](kernel.fragment), and [`devices/xun/modules.boot`](modules.boot) (zero Stage 1 `.ko` modules — eMMC, PM6125, USB-C DWC3, and configfs CDC ACM are built-in `=y`). `vendor_boot` and `dtbo` stay stock, because ABL refuses to start with any others.
 - **Mainline Linux backend (`KERNEL_BACKEND="mainline"`):** Pinned to `sm6225-mainline` Linux **7.2.9** (`https://gitlab.nura.eco/sm6225-mainline/kernels/linux-v.7.2.1.git`, branch `stable-sm6225`, commit `b8463e4b9111517f89da970d1e1145b851ce8d48`).
 - **Cleanly separated kernel patches under [`devices/xun/patches/`](patches/):**
   1. `0001-arm64-dts-qcom-add-xiaomi-xun-headless-dts.patch` *(upstreamable)* — Adds `arch/arm64/boot/dts/qcom/sm6225-xiaomi-xun.dts` + Makefile entry: eMMC 5.1 (`sdhc_1` / `4744000.mmc`), microSD (`sdhc_2` / `4784000.mmc`, GPIO 88 active-high CD + `sdhci-caps-mask`), fixed-peripheral High-Speed USB-C gadget (`usb_dwc3` for Stage 1/2 `ttyGS0` console), `i2c1` bus with the KTZ8866 backlight (`0x11`, enable GPIO 102), also used by the charger in patch `0007`, WCN3990 SNOC Wi-Fi + WCN3950 UART3 Bluetooth (`qcom,wcn3950-bt`), Adreno 610 headless render GPU, Venus 6.0 hardware video codec, ADSP/CDSP/MPSS remoteprocs, physical keys + Hall lid switch, `ramoops@5d000000` pstore, `qcom,pshold` shutdown, and the bootloader's framebuffer as a `simple-framebuffer` (the display controller stays disabled until patch `0013`).
@@ -41,7 +41,7 @@ Follow the phases in order. Keep `xun` experimental until all applicable checks 
   - Squashes split PIL ELF `.mdt` + `.bNN` segments into `/lib/firmware/updates/qcom/sm6225/xiaomi/xun/{adsp,cdsp,modem,a610_zap}.mbn` and `qcom/venus-6.0/venus.mbn`, stages `*.jsn`, `wlanmdsp.mbn`, and `bdwlan*`/`bd84*`, and links WCN3950 (`cmbtfw*.tlv`/`cmnv*.bin`, requested by `qcom,wcn3950-bt`) and WCN3990 (`crbtfw*.tlv`/`crnv*.bin`) Bluetooth firmware directly under `/lib/firmware/updates/qca/` with deterministic per-device BD_ADDR setup via the kernel Bluetooth MGMT socket. Reconciles owned firmware symlinks on every boot so stale slot links never survive a rejected mount or slot switch.
 - **Networking, OTA & Telemetry parity:**
   - [`10-qcom-wifi-wlan0.link`](../../rootfs/overlay/etc/systemd/network/10-qcom-wifi-wlan0.link) pins `ath10k_snoc` to `wlan0` so flash-time `cloud-init`/WebUSB Wi-Fi works out of the box without renaming USB Wi-Fi dongles (`wlx*`).
-  - `os-upgrade` recognizes `xun`'s 4-partition Header v4 layout (`boot`, `init_boot`, `vendor_boot`, `dtbo`) and required DTB symbols.
+  - `os-upgrade` writes only `boot` and `init_boot` on `xun` and leaves the stock `vendor_boot` and `dtbo` alone.
   - `btop` detects `qcom,sm6225` as `"Qualcomm Snapdragon 680"`.
   - `tools/update-firmware.py` protects Xiaomi `cust` alongside `persist`, `modemst1`, `modemst2`, `fsg`, `fsc` and fails closed for non-Pixel profiles.
 - **CI & WebUSB Installer:**
@@ -63,7 +63,7 @@ Follow the phases in order. Keep `xun` experimental until all applicable checks 
 | GPU / Video | Adreno 610 (`msm` with `separate_gpu_kms=1` -> `/dev/dri/renderD128`) + Venus 6.0 | Verify the render node. The video codec does not work yet: its probe fails and there is no `/dev/video*`, see [README](README.md#video-codec) |
 | Display / Backlight | 11" 1200×1920 IPS LCD (Huaxing or BOE, DSI with DSC) + `KTZ8866` backlight (`i2c1@0x11`, `hwen` TLMM GPIO 102) | Confirm the backlight goes dark once the OS starts, and that `display-ctl` works. Record which panel you have |
 | Touchscreen | FocalTech `FT8203` on `spi0`, firmware from the stock `odm` partition | Check `systemctl status xun-firmware.service`, then touch events with `display-ctl on` |
-| Boot Layout | Android Header v4: `boot` (128 MiB) + `init_boot` (8 MiB) + `vendor_boot` (96 MiB) + `dtbo` (24 MiB) | Sizes read from an 8 GB tablet; compare with your own `fastboot getvar all` |
+| Boot Layout | Android Header v4: `boot` (128 MiB) + `init_boot` (8 MiB); stock `vendor_boot` (96 MiB) + `dtbo` (24 MiB) kept untouched | Sizes read from an 8 GB tablet; ABL returns to fastboot after ~8 s if `vendor_boot` or `dtbo` is modified |
 | USB Fastboot ID | `18d1:d00d` (Xiaomi Qualcomm ABL fastboot) | Confirm in `lsusb` / Device Manager |
 | A/B Boot Control | Qualcomm GPT A/B (`gpt-ab` in `headless_bootctrl.py`) | **Keep `BOOTCTRL_BACKEND="none"` while experimental.** |
 
@@ -209,9 +209,9 @@ SHELL_MODE=1 initramfs/build.sh xun
 Verify build outputs before flashing:
 - `out/xun/kernel/build-info.txt` shows `KERNEL_BACKEND=mainline`, `KERNEL_SHA=b8463e4b...`, and `KERNEL_RELEASE=7.2.9*`.
 - `out/xun/kernel/patches-manifest.tsv` shows all patches under `devices/xun/patches/` as `applied`.
-- `out/xun/boot/boot-manifest.json` lists `boot.img`, `init_boot.img`, `vendor_boot.img`, and `dtbo.img`, all under their live partition limits.
+- `out/xun/boot/boot-manifest.json` lists `boot.img` and `init_boot.img`, both under their live partition limits.
 
-> **Try it from RAM first:** `fastboot boot out/xun/boot/boot.img` starts this build without writing anything, with the stock `init_boot`, `vendor_boot` and `dtbo` in place. This is the tested way. Flashing the full set below is untested on this tablet. Either way, confirm full RAM (`grep '^MemTotal:' /proc/meminfo`) before moving to Phase 3 (`userdata`).
+> **Try it from RAM first:** `fastboot boot out/xun/boot/boot.img` starts this build without writing anything, with the stock `init_boot`, `vendor_boot` and `dtbo` in place. Either way, confirm full RAM (`grep '^MemTotal:' /proc/meminfo`) before moving to Phase 3 (`userdata`).
 
 ### 2. Flash Stage 1 to the inactive slot (`${TEST_SLOT}`, leaving `userdata` untouched!)
 First, generate a 4 KiB verification-disabled `vbmeta` image (`flags=3`):
@@ -224,6 +224,7 @@ Preview with `--dry-run` first using your inactive `${TEST_SLOT}` recorded in Ph
 python3 tools/flash.py \
   --boot-dir out/xun/boot \
   --slot "${TEST_SLOT}" \
+  --keep-stock-partition vendor_boot --keep-stock-partition dtbo \
   --vbmeta out/xun/boot/vbmeta-disabled.img \
   --dry-run
 ```
@@ -233,6 +234,7 @@ Then flash Stage 1 (no `--userdata`!) and reboot:
 python3 tools/flash.py \
   --boot-dir out/xun/boot \
   --slot "${TEST_SLOT}" \
+  --keep-stock-partition vendor_boot --keep-stock-partition dtbo \
   --vbmeta out/xun/boot/vbmeta-disabled.img \
   --reboot
 ```
@@ -264,7 +266,7 @@ The screen stays on in this shell and shows the kernel log; it is Debian that tu
   fastboot --set-active="${STOCK_SLOT}" && fastboot reboot
   ```
 - **If the tablet reboots immediately or fails AVB:**
-  1. Check whether your HyperOS ABL requires AVB hash footers on `boot`/`init_boot`/`vendor_boot`/`dtbo`: confirm exact live partition sizes from Phase 0, set `AVB_HASH_FOOTER="1"` in `devices/xun/device.env`, rebuild `initramfs/build.sh xun`, and reflash via `tools/flash.py`.
+  1. Check that `vendor_boot_<slot>` and `dtbo_<slot>` are the stock ones: with any others ABL goes back to fastboot after about 8 seconds. AVB hash footers make no difference.
   2. If ABL still fails AVB on `vbmeta_system_<slot>`, inspect `fastboot getvar all` and your stock `vbmeta.img` chain offline — **do not run ad-hoc raw `fastboot flash` writes outside `tools/flash.py` preflight**; extend `tools/flash.py` with validated `vbmeta_system` handling instead.
   3. Check `/sys/fs/pstore/` on the next boot (stock Android or a subsequent boot) if the kernel panicked after starting — `ramoops@5d000000` preserves the crash log across warm resets!
 - **If you see no USB serial (`0525:a4a7`):** Read the kernel log on the tablet's own screen; the framebuffer console is always built in. To keep it once Debian runs, use `sudo display-ctl default on`.
@@ -293,6 +295,7 @@ First verify the DTB, full RAM and eMMC partitions in the Stage 1 USB shell. Wit
    python3 tools/flash.py \
      --boot-dir out/xun/boot \
      --slot "${TEST_SLOT}" \
+     --keep-stock-partition vendor_boot --keep-stock-partition dtbo \
      --vbmeta out/xun/boot/vbmeta-disabled.img \
      --userdata out/xun/rootfs/rootfs-xun.ext4 \
      --hostname xun-node1 \

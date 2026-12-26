@@ -191,6 +191,10 @@ export function CliExportDialog({
     }
     return null;
   }, [imageSelection.mode, imageSelection.selectedReleaseTag, releases, releasesLoading, device, bootOnly, distro]);
+  const keepStockPartitions = [
+    ...(device.bootHeaderVersion >= 3 && !device.hasVendorBoot && !device.hasVendorKernelBoot ? ["vendor_boot"] : []),
+    ...(!device.hasDtbo ? ["dtbo"] : []),
+  ];
   const commands =
     open && !releaseUnavailableMsg
       ? buildFlashPyCliCommands({
@@ -201,6 +205,7 @@ export function CliExportDialog({
           vbmetaMode,
           customVbmetaFileName,
           includeUserdata: !bootOnly,
+          keepStockPartitions,
           avbHashFooter: device.avbHashFooter,
           experimentalDistro: experimentalArchSelection,
           sourceMode: imageSelection.mode,

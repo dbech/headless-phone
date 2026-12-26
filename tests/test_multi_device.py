@@ -1487,6 +1487,32 @@ class FlashMultiLayoutTests(unittest.TestCase):
             )
             self.assertEqual(len(ok_keep), 3)
 
+            # 1b2. A boot + init_boot set is only accepted when vendor_boot is explicitly kept stock (xun).
+            b_shim = pathlib.Path(td) / "xun_stock_vendor_boot"
+            b_shim.mkdir()
+            raw_ib = build_synthetic_boot_v4(kernel_payload=b"", ramdisk_payload=b"\x02\x21\x4c\x18RD")
+            raw_nk = build_synthetic_boot_v4()
+            (b_shim / "boot.img").write_bytes(raw_nk)
+            (b_shim / "init_boot.img").write_bytes(raw_ib)
+            (b_shim / "boot-manifest.json").write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "device": "xun",
+                        "boot_header_version": 4,
+                        "images": [
+                            {"partition": "boot", "file": "boot.img", "size": len(raw_nk)},
+                            {"partition": "init_boot", "file": "init_boot.img", "size": len(raw_ib)},
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(SystemExit, "missing vendor_boot"):
+                flash_mod.resolve_boot_plan(b_shim)
+            plan_shim, _ = flash_mod.resolve_boot_plan(b_shim, keep_stock_partitions={"vendor_boot", "dtbo"})
+            self.assertEqual([p for p, _ in plan_shim], ["boot", "init_boot"])
+
             # 1c. R5b P1-2: Companion partition omission MUST also be caught when `getvar all`
             #     omits `partition-size:dtbo_b` and only reports `has-slot:dtbo: yes` OR only
             #     answers direct `getvar partition-size:dtbo_b` / `getvar has-slot:dtbo` probes!
@@ -3501,7 +3527,7 @@ class PortableHwStatusTests(unittest.TestCase):
                     'printf "%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s" '
                     '"$DEVICE_CODENAME" "$DEVICE_SOC" "$KERNEL_BACKEND" "$BOOT_HEADER_VERSION" '
                     '"$HAS_INIT_BOOT" "$HAS_VENDOR_BOOT" "$HAS_DTBO" "$BOOT_DEVICE" '
-                    '"$DISABLE_SERVICES" "$BOOTCTRL_BACKEND" "$REQUIRED_DTB_SYMBOLS"',
+                    '"$DISABLE_SERVICES" "$BOOTCTRL_BACKEND" "${REQUIRED_DTB_SYMBOLS:-}"',
                     "_",
                     str(REPO_ROOT / "kernel" / "VERSIONS.env"),
                     str(REPO_ROOT / "devices" / "xun" / "device.env"),
@@ -3512,10 +3538,10 @@ class PortableHwStatusTests(unittest.TestCase):
             self.assertEqual(res.returncode, 0, res.stderr)
             self.assertEqual(
                 res.stdout,
-                "xun|sm6225|mainline|4|1|1|1|4744000.mmc||none|firmware arch_timer tlmm",
+                "xun|sm6225|mainline|4|1|0|0|4744000.mmc||none|",
             )
 
-        # Verify os-upgrade knows xun's exact Header v4 split init_boot partition layout
+        # os-upgrade writes only boot + init_boot on xun: its ABL needs the stock vendor_boot and dtbo
         os_upgrade_path = REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / "sbin" / "os-upgrade"
         ou_loader = importlib.machinery.SourceFileLoader("headless_os_upgrade_xun", str(os_upgrade_path))
         ou_spec = importlib.util.spec_from_file_location("headless_os_upgrade_xun", os_upgrade_path, loader=ou_loader)
@@ -3526,7 +3552,7 @@ class PortableHwStatusTests(unittest.TestCase):
         xun_prof = ou_mod._KNOWN_DEVICE_BOOT_PROFILES.get("xun")
         self.assertEqual(
             xun_prof,
-            (4, ("boot", "init_boot", "vendor_boot", "dtbo"), ("firmware", "arch_timer", "tlmm")),
+            (4, ("boot", "init_boot"), ()),
         )
 
         # Verify audio-ctl recognizes sm6225 AudioReach token

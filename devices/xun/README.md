@@ -1,6 +1,6 @@
 # Xiaomi Redmi Pad SE (`xun` / Qualcomm SM6225)
 
-> **Status: Experimental, for both Debian 13 and Arch Linux ARM.** Both have booted from RAM on one 8 GB tablet with the Huaxing panel (see [Hardware Status](#hardware-status)). Not tested: a full `userdata` flash, a cold boot, the 4 and 6 GB models, the BOE panel, OTA updates and the WebUSB install.
+> **Status: Experimental, for both Debian 13 and Arch Linux ARM.** Full CLI install (`boot` + `init_boot` keeping stock `vendor_boot` and `dtbo`) and same-slot `os-upgrade` apply/rollback passed on one 8 GB Huaxing tablet for both Debian and Arch, plus power-off cold boot on Debian (see [Hardware Status](#hardware-status)). Not yet tested: WebUSB install, Arch power-off cold boot, Hall switch, the 4 and 6 GB models, and the BOE panel.
 > Taking over this port with a physical Xiaomi Redmi Pad SE 11"? Start with **[`BRINGUP-GUIDE.md`](BRINGUP-GUIDE.md)** for the full step-by-step triage, unlock, Stage 1 bring-up, and verification playbook.
 
 Debian 13 is the default OS. The same kernel and boot images also run [Arch Linux ARM](#arch-linux-arm). To use the tablet as a tablet, with its screen, touch and sound, add the optional [KDE Plasma example](../../examples/kde-desktop/README.md) to an Arch install.
@@ -37,19 +37,19 @@ ABL starts the kernel with the DTB and ramdisk from `vendor_boot`, not with ours
 
 If ABL gives no usable map, Linux starts with the 2 GB that every model has.
 
-Everything Linux needs is in `boot`, and that is how it was tested: started from RAM, with the stock `init_boot`, `vendor_boot` and `dtbo` left in place. It writes nothing, so it is the way to try a build:
+Everything Linux needs is in `boot`. It also starts from RAM, which writes nothing, so that is the way to try a build:
 
 ```bash
 fastboot boot out/xun/boot/boot.img
 ```
 
-The full image set that `tools/flash.py` writes (including our own `init_boot`, `vendor_boot` and `dtbo`) is untested on this tablet.
+**Keep the stock `vendor_boot` and `dtbo`.** With our own `vendor_boot`, our own no-op `dtbo`, or both, ABL goes back to fastboot after about 8 seconds, with or without AVB hash footers (tested on an 8 GB tablet). So the profile has `HAS_VENDOR_BOOT="0"` and `HAS_DTBO="0"`, and only `boot` and `init_boot` are built, flashed and updated. If they were overwritten, flash the ones from your backup of the stock firmware.
 
 ## Xiaomi SM6225 ABL Boot Requirements
 
 Stock Xiaomi SM6225 (Khaje) Header v4 ABL boots:
 
-- **Android Boot Header v4 with split `init_boot`**: uncompressed arm64 `Image` in `boot_<slot>` (128 MiB), LZ4 generic ramdisk in `init_boot_<slot>` (8 MiB), 4096-byte page `vendor_boot_<slot>` (96 MiB, single `platform` ramdisk fragment, base DTB + bootconfig), and no-op `dtbo_<slot>` (24 MiB, [`dtbo-noop.dts`](dtbo-noop.dts) matching `board-id <0x20022 0>` and `pmic-id <0x2d 0 0 0>`).
+- **Android Boot Header v4 with split `init_boot`**: uncompressed arm64 `Image` in `boot_<slot>` (128 MiB), LZ4 generic ramdisk in `init_boot_<slot>` (8 MiB), and the stock `vendor_boot_<slot>` (96 MiB) and `dtbo_<slot>` (24 MiB). No AVB hash footers are needed.
 - **Disabled AVB (`vbmeta_<slot>`, `flags=3`)**: generated via `tools/avb_footer.py make-vbmeta-disabled` (or automatically by the WebUSB installer).
 - **`options msm separate_gpu_kms=1`** keeps Adreno 610 exposed as a render GPU node.
 
@@ -93,7 +93,7 @@ The table covers Debian. For Arch, see [What Worked on Arch](#what-worked-on-arc
 
 | Subsystem | Status | Evidence |
 |---|---|---|
-| Boot | Works from RAM | The initial Debian boot reached `running` in about 30 s with 0 failed units. `SHELL_MODE=1` provided a USB shell. |
+| Boot | Works from flash and RAM | Full CLI install (`boot` + `init_boot`, disabled `vbmeta`, `userdata`, stock `vendor_boot`/`dtbo`) reached `running` with 0 failed units on Debian and Arch (`6a0e80c`); `/` grew to 220 GB; power-off cold boot (cable out) passed on Debian. Note: `poweroff` with USB plugged in restarts after ~9 s, and `fastboot --set-active=a` takes ~2.5 min after writing `userdata`. |
 | RAM | Works | `MemTotal` 7748684 kB |
 | eMMC and firmware staging | Works | All partitions found; `mount-vendor` mounts them read-only |
 | Wi-Fi | Works | DHCP, DNS, internet |
@@ -109,7 +109,8 @@ The table covers Debian. For Arch, see [What Worked on Arch](#what-worked-on-arc
 | microSD | Works | Verified on both Arch and Debian with `GPIO_ACTIVE_HIGH` CD on GPIO 88 (128 GB exFAT UHS-I DDR50 detected at boot and on hotplug; 64 MB R/W check passed at 28 MB/s write / 35 MB/s read). |
 | Physical buttons | Works | `hw-buttons` verified Power, Volume Up, and Volume Down press/release on Arch (`43eee89`). |
 | Hall switch | Not tested | No magnetic cover on hand during testing. |
-| Flashing the full image set, install on `userdata`, start from power-off, OTA, WebUSB | Not tested | Neither Debian nor Arch |
+| Same-slot OTA & rollback | Works (Debian & Arch) | `os-upgrade apply --slot-policy same-slot --require-checksums --bundle-dir` + restart and `os-upgrade rollback --reboot` passed on both Debian and Arch (`6a0e80c` ↔ `43eee89`), with all 10 boot images matching pre-update checksums and slot `b`/modem/calibration/`super` untouched. |
+| WebUSB install | Not tested | Needs live Chromium WebUSB test with the `HAS_VENDOR_BOOT=0` / `HAS_DTBO=0` layout. |
 | 4 and 6 GB models, BOE panel | Not tested | |
 
 ## Audio
@@ -149,10 +150,10 @@ Debian's redistributable `non-free-firmware` (`firmware-atheros`, `firmware-qcom
 Install `m4` on the build host for the AudioReach topology. The first installation of this topology needs a fresh rootfs. The system overlay in `os-upgrade` does not install firmware files.
 
 ```bash
-# 1. Build sm6225-mainline Linux 7.2.9 kernel + DTB + no-op DTBO
+# 1. Build sm6225-mainline Linux 7.2.9 kernel + DTB
 kernel/build.sh xun
 
-# 2. Package Header v4 boot/init_boot/vendor_boot/dtbo
+# 2. Package Header v4 boot/init_boot (vendor_boot and dtbo stay stock)
 #    (Pass SHELL_MODE=1 for initial non-destructive Stage 1 bring-up!)
 initramfs/build.sh xun
 
@@ -177,6 +178,7 @@ python3 tools/avb_footer.py make-vbmeta-disabled --output out/xun/boot/vbmeta-di
 python3 tools/flash.py \
   --boot-dir out/xun/boot \
   --slot "${TEST_SLOT}" \
+  --keep-stock-partition vendor_boot --keep-stock-partition dtbo \
   --vbmeta out/xun/boot/vbmeta-disabled.img \
   --userdata out/xun/rootfs/userdata-xun.simg \
   --reboot
@@ -202,7 +204,7 @@ The host needs `unshare`, `gpg`, `curl`, `git`, `zstd`, `mkfs.ext4` and `img2sim
 
 ### Flash
 
-> **WARNING:** `--userdata` erases the shared `userdata` partition, as with Debian. This install has not been tested on a tablet.
+> **WARNING:** `--userdata` erases the shared `userdata` partition, as with Debian. Note that `fastboot --set-active=<slot>` takes ~2.5 minutes after flashing `userdata` (it is not stuck).
 
 Generate `vbmeta-disabled.img` as in [First-Time Install](#first-time-install-disables-avb-on-inactive-slot--writes-userdata), then preview:
 
@@ -210,6 +212,7 @@ Generate `vbmeta-disabled.img` as in [First-Time Install](#first-time-install-di
 python3 tools/flash.py \
   --boot-dir out/xun/boot \
   --slot "${TEST_SLOT}" \
+  --keep-stock-partition vendor_boot --keep-stock-partition dtbo \
   --vbmeta out/xun/boot/vbmeta-disabled.img \
   --userdata out/xun/rootfs-arch/rootfs-xun-arch.ext4 \
   --distro arch \
@@ -231,7 +234,7 @@ python3 tools/flash.py \
 
 ### What Worked on Arch
 
-sto0ka tested both the original standalone Arch port and the unified `rootfs/build.sh --distro arch xun` build (`fbb6f6e`, `ccd9b3a`, and `43eee89`, plus `examples/kde-desktop/setup.sh`) via `fastboot boot` with the root filesystem in a directory on `userdata` on the 8 GB tablet (Huaxing panel). On `43eee89`, headless Arch reached `running` with 0 failed units, `zram0` ran on `zstd`, `10-keep-dark.conf` kept the panel dark on boot and shutdown, touch worked after `display-ctl on` from a screen-off boot, `docker run --rm hello-world`, `pacman -Sy`, passwordless `sudo`, `hw-buttons` (power/vol+/vol-), and 128 GB exFAT UHS-I DDR50 microSD (hotplug + 64 MB R/W at 28/35 MB/s with `GPIO_ACTIVE_HIGH`) all passed. Both KDE autologin (hand-verified touch + auto-rotation) and `--no-autologin` (touch login via Breeze + `plasma-keyboard` and `/var/lib/sddm/.config/kwinoutputconfig.json`) passed. *(Hall switch, a full `userdata` flash, OTA, WebUSB, BOE panel, and 4/6 GB models remain untested.)*
+sto0ka tested both RAM boots (`43eee89`, including KDE Plasma autologin and `--no-autologin` with Breeze + `plasma-keyboard`) and a full CLI install onto `userdata` (slot `a`, `6a0e80c` with stock `vendor_boot` and `dtbo`) on the 8 GB / Huaxing tablet. On the full install, headless Arch reached `running` with 0 failed units, `/` expanded to 220 GB, Wi-Fi, SSH, `ttyGS0`, Docker, `pacman -Sy`, PC charging, microSD, and same-slot `os-upgrade` apply + rollback (`6a0e80c` → `43eee89` and back, with slot `b`/modem/calibration/`super` checksums unchanged) all passed. *(Arch power-off cold boot with cable removed, WebUSB install, Hall switch, BOE panel, and 4/6 GB models remain untested.)*
 
 | Subsystem | Result |
 |---|---|

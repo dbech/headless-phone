@@ -295,6 +295,7 @@ export function buildFlashPyCliCommands(params: {
   customVbmetaFileName?: string | null;
   vbmetaFileName?: string | null;
   includeUserdata: boolean;
+  keepStockPartitions?: string[];
   avbHashFooter?: boolean;
   experimentalDistro?: boolean;
   sourceMode?: "release" | "local";
@@ -473,12 +474,16 @@ export function buildFlashPyCliCommands(params: {
     vbmetaArg = ` \\\n  --vbmeta ${customPath}`;
   }
 
+  const keepStockArgs = (params.keepStockPartitions ?? []).map(
+    (part) => `  --keep-stock-partition ${shellQuote(part)} \\`
+  );
   cmds.push(
     "",
     `# ${stepNum}. Preview with --dry-run, then remove --dry-run to flash`,
     `python3 tools/flash.py \\`,
     `  --boot-dir ${bootDirArg} \\`,
     `  --device ${device} \\`,
+    ...keepStockArgs,
     ...(includeUserdata ? [`  --distro ${params.distro ?? "debian"} \\`] : []),
     `  --slot ${slot ?? '"$TEST_SLOT"'}${vbmetaArg}${userdataArg} \\`,
     "  --reboot \\",
