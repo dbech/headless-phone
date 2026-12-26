@@ -21,7 +21,7 @@ New devices — including pre-hardware contributor ports and early bring-up bran
 
 1. **`devices/<codename>/device.env` (fail-closed defaults):**
    - Set `DEVICE_VERIFICATION_STATUS="experimental"`.
-   - Keep `BOOTCTRL_BACKEND="none"` and leave `BOOTCTRL_ALLOW_BOOTLOADERS=""` (as well as `BOOTCTRL_ALLOW_ABL_SHA256` and `BOOTCTRL_ALLOW_XBL_SHA256`) empty.
+   - Keep `BOOTCTRL_BACKEND="none"`, leave bootloader and ABL/XBL allowlists empty (`BOOTCTRL_ALLOW_BOOTLOADERS=""`, `BOOTCTRL_ALLOW_ABL_SHA256=""`, `BOOTCTRL_ALLOW_XBL_SHA256=""`), and omit `BOOTCTRL_ALLOW_SLOT_SWITCH` or set it to `"0"`.
    - Use strict bare `KEY="VALUE"` syntax (validated against Bash sourcing by `tools/verify_device_profiles.py`).
 2. **Omit `devices/<codename>/hardware-verification.json`:** Do not commit speculative, partial, or placeholder attestation records.
 3. **CI & WebUSB metadata:**
@@ -52,12 +52,12 @@ In the promotion PR:
 1. **Commit `devices/<codename>/hardware-verification.json`:**
    - Bind the exact tested `schema_version` (`1`), `device`, `verified_on_real_hardware: true`, `verified_date` (`YYYY-MM-DD`), `verified_by`, `hardware_units`, `kernel_backend`, pinned `kernel_commit`, `kernel_release`, `is_ab_device`, boot header & partition layout flags (`boot_header_version`, `has_init_boot`, `has_vendor_boot`, `has_vendor_kernel_boot`, `has_dtbo`, `avb_hash_footer`), `bootctrl_backend`, `bootctrl_allow_slot_switch`, `fastboot_product`, tested `bootloader_versions` (plus paired ordered `abl_sha256` / `xbl_sha256` when used), `notes`, and `required_checks`:
      - Core checks: `bootloader_unlocked`, `stage1_initramfs_boot`, `debian_cold_boot_ssh`, `networking_verified`, `usb_recovery_console`, `docker_verified` (all `true`).
-     - Stage 7 checks: `same_slot_ota_verified: true`, `webusb_install_verified` (`true` for A/B devices; `false` for CLI-only non-A/B), `ab_bootctrl_verified` (`true` iff `BOOTCTRL_BACKEND != "none"`), `cross_slot_ota_verified` (`true` iff `BOOTCTRL_ALLOW_SLOT_SWITCH` is enabled).
+     - Stage 7 checks: `same_slot_ota_verified: true`, `webusb_install_verified: true`, `ab_bootctrl_verified` (`true` iff `BOOTCTRL_BACKEND != "none"`), `cross_slot_ota_verified` (`true` iff `BOOTCTRL_ALLOW_SLOT_SWITCH` is enabled).
    - Keep zero personal serial numbers or LAN IPs in the record.
 2. **Flip `devices/<codename>/device.env`:**
    - Set `DEVICE_VERIFICATION_STATUS="verified"`.
    - If A/B boot control was separately qualified on hardware, set `BOOTCTRL_BACKEND` (`devinfo`, `gpt-ab`, or `bcb`), exact matching `BOOTCTRL_ALLOW_BOOTLOADERS` (and paired `BOOTCTRL_ALLOW_ABL_SHA256` / `BOOTCTRL_ALLOW_XBL_SHA256` if applicable), and `BOOTCTRL_ALLOW_SLOT_SWITCH` (`"0"` for active-slot only, `"1"` only after live cross-slot OTA + rollback verification).
-   - *(Note: WebUSB preflight requires A/B `slot-count === 2`; non-A/B `IS_AB_DEVICE="0"` profiles cannot be marked `verified` on the WebUSB site unless non-A/B WebUSB support is implemented.)*
+   - *(Note: Although `tools/verify_device_profiles.py` accepts CLI-only non-A/B records with `webusb_install_verified: false`, `web/scripts/sync-devices.mjs` — enforced by Web Installer CI — currently rejects **any** `verified` non-A/B `IS_AB_DEVICE="0"` profile for both Debian and Arch because WebUSB preflight requires A/B `slot-count === 2`. Keep non-A/B profiles `experimental` until non-A/B WebUSB support or WebUSB catalog exclusion is implemented.)*
 3. **Update WebUSB catalog, docs tables, and CI verified matrix:**
    - Update `DEVICE_METADATA` (`statusLabel`, `statusSummary`, workload/camera flags) in `web/scripts/sync-devices.mjs` (never hardcoding `verificationStatus`) and run `cd web && pnpm run sync-devices` to verify the generated `web/src/generated/devices.json` catalog.
    - Update `devices/<codename>/README.md`, `README.md`, `docs/architecture.md`, and `docs-site/src/content/docs/` (especially `getting-started/overview.mdx` status table and relevant hardware/operations/recipe pages), scrubbing all stale experimental caveats.
@@ -67,13 +67,13 @@ In the promotion PR:
 
 Devices that list `SUPPORTED_DISTROS="debian arch"` (`debian` must come first) track Arch separately via `ARCH_VERIFICATION_STATUS` (default `"experimental"`).
 
-1. **Test on real hardware on an Arch install:** Repeat the Stage 7 checks on Arch — cold boot (`0` failed systemd units), SSH, seeded NetworkManager Wi-Fi, USB recovery console (`ttyGS0`), Docker, `pacman-init` + `pacman -Syu`, checksummed same-slot `os-upgrade` with the `-arch` system bundle + rollback, and (on A/B devices) a live browser WebUSB install (plus cross-slot OTA if `BOOTCTRL_ALLOW_SLOT_SWITCH` is enabled).
-2. **Add `distros.arch` to `devices/<codename>/hardware-verification.json`:** Bind the same kernel, partition layout, `bootctrl`, `fastboot_product`, `bootloader_versions`, and paired `abl_sha256`/`xbl_sha256` fields, using `os_cold_boot_ssh` in `required_checks`.
+1. **Test on real hardware on an Arch install:** Repeat the Stage 7 checks on Arch — cold boot (`0` failed systemd units), SSH, seeded NetworkManager Wi-Fi, USB recovery console (`ttyGS0`), Docker, `pacman-init` + `pacman -Syu`, checksummed same-slot `os-upgrade` with the `-arch` system bundle + rollback, and a live browser WebUSB install (plus cross-slot OTA if `BOOTCTRL_ALLOW_SLOT_SWITCH` is enabled; non-A/B `IS_AB_DEVICE="0"` profiles remain `experimental` until WebUSB support or catalog exclusion is implemented).
+2. **Add `distros.arch` to `devices/<codename>/hardware-verification.json`:** Include the same attestation fields and `required_checks` as the top-level Debian record (except root-level `schema_version` and `device`) — explicitly binding `verified_on_real_hardware: true`, `verified_date`, `verified_by`, `hardware_units`, `kernel_backend`, `kernel_commit`, `kernel_release`, `is_ab_device`, `boot_header_version`, `has_init_boot`, `has_vendor_boot`, `has_vendor_kernel_boot`, `has_dtbo`, `avb_hash_footer`, `bootctrl_backend`, `bootctrl_allow_slot_switch`, `fastboot_product`, `bootloader_versions` (plus paired `abl_sha256` / `xbl_sha256` if used), and `notes` — replacing `debian_cold_boot_ssh` with `os_cold_boot_ssh` in `required_checks`.
 3. **Flip `ARCH_VERIFICATION_STATUS="verified"` in `devices/<codename>/device.env`.**
 4. **Update WebUSB catalog, docs tables, and CI notes:**
    - Run `cd web && pnpm run sync-devices` (the WebUSB site displays Arch as verified only when Debian is also verified on that device).
    - Update the Operating Systems and Supported Devices tables in `README.md` and `docs-site/src/content/docs/getting-started/overview.mdx` (validated by `tools/verify_device_profiles.py`).
-   - In `.github/workflows/ci.yml`, `ARCH_DEVICES_JSON` outside `workflow_dispatch` may list only Arch-verified devices and remains `'[]'` until complete corresponding source for rolling Arch packages is published for public GitHub Releases.
+   - In `.github/workflows/ci.yml`, keep `ARCH_DEVICES_JSON='[]'` outside `workflow_dispatch` (enforced by `tests/test_ci_arch_workflow.py` — Arch builds remain manual-only until complete corresponding source for rolling Arch packages is packaged for public GitHub Releases).
 
 ### 3. Required Evidence in the Promotion PR Description
 
