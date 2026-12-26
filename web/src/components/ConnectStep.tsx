@@ -2,7 +2,7 @@ import { useEffect, useState, type ReactNode } from "react";
 import { describeWebUsbError, type WebUsbFastbootClient } from "../fastboot/client";
 import type { SlotName } from "../fastboot/guardrails";
 import { getPreflightBlockingErrorsForSlot, runFastbootPreflight, type PreflightReport } from "../fastboot/preflight";
-import { matchesDeviceProduct, type DeviceProfile } from "../types/devices";
+import { DISTRO_LABELS, getEffectiveVerificationStatus, isExperimentalArchInstall, matchesDeviceProduct, type DeviceProfile, type Distro } from "../types/devices";
 import type { BrowserEnvironment } from "./Environment";
 import { Check, Disclosure, Notice, StepTitle, cx } from "./ui";
 
@@ -18,6 +18,7 @@ interface Props {
   needsBootloaderGate: boolean;
   needsVbmetaGate: boolean;
   needsExperimentalGate: boolean;
+  distro?: Distro;
   autoBootctrlSupport?: boolean | null;
   selectedReleaseTag?: string | null;
   gatesSatisfied: boolean;
@@ -51,6 +52,7 @@ export function ConnectStep({
   needsBootloaderGate,
   needsVbmetaGate,
   needsExperimentalGate,
+  distro = "debian",
   autoBootctrlSupport,
   selectedReleaseTag,
   gatesSatisfied,
@@ -95,7 +97,7 @@ export function ConnectStep({
     try {
       await client.requestAndConnect();
       setStatusMsg("Running read-only checks…");
-      const report = await runFastbootPreflight(client, device);
+      const report = await runFastbootPreflight(client, device, distro, !includeUserdata);
       const committed = onCommitPreflight(epoch, targetCodename, report);
       if (committed) {
         setStatusMsg(null);
@@ -351,6 +353,43 @@ export function ConnectStep({
                         Select slot <code>{device.defaultSlot}</code> to keep stock Android intact, or continue anyway
                         to intentionally overwrite slot <code>{targetSlot}</code>.
                       </>
+                    ) : device.preferInactiveSlot && preflight.currentSlot !== null ? (
+                      targetSlot !== preflight.recommendedSlot ? (
+                        <>
+                          Slot <code>{targetSlot}</code> (
+                          <code>slot-successful:{targetSlot}={preflight.slots[targetSlot].successful}</code>) is not the
+                          recommended target slot for {device.name} (<code>{device.codename}</code>) and may hold your
+                          stock Android fallback. Select slot <code>{preflight.recommendedSlot}</code> (
+                          <code>
+                            slot-successful:{preflight.recommendedSlot}=
+                            {preflight.slots[preflight.recommendedSlot].successful}
+                          </code>
+                          ) unless you intentionally want to overwrite slot <code>{targetSlot}</code>.
+                        </>
+                      ) : isSwitchingSlot ? (
+                        <>
+                          Confirm flashing inactive slot <code>{targetSlot}</code> (
+                          <code>slot-successful:{targetSlot}={preflight.slots[targetSlot].successful}</code>) and
+                          activating it after flashing. Active slot <code>{preflight.currentSlot}</code> (
+                          <code>
+                            slot-successful:{preflight.currentSlot}={preflight.slots[preflight.currentSlot].successful}
+                          </code>
+                          ) boot images will remain untouched. Verify slot <code>{targetSlot}</code> is your chosen test
+                          slot, not your stock fallback.
+                        </>
+                      ) : (
+                        <>
+                          Confirm flashing active slot <code>{targetSlot}</code> (
+                          <code>slot-successful:{targetSlot}={preflight.slots[targetSlot].successful}</code>; other slot{" "}
+                          <code>{targetSlot === "a" ? "b" : "a"}</code> is{" "}
+                          <code>
+                            slot-successful:{targetSlot === "a" ? "b" : "a"}=
+                            {preflight.slots[targetSlot === "a" ? "b" : "a"].successful}
+                          </code>
+                          ). Verify slot <code>{targetSlot}</code> is your chosen test slot so your stock Android
+                          fallback slot stays intact.
+                        </>
+                      )
                     ) : device.preferDefaultSlot && isSwitchingSlot ? (
                       <>
                         Slot <code>{targetSlot}</code> isn't the currently active slot (slot{" "}
@@ -401,17 +440,41 @@ export function ConnectStep({
                 )}
                 {needsExperimentalGate && (
                   <Check checked={experimentalDeviceAcked} onChange={onExperimentalDeviceAckedChange}>
-                    {device.verificationStatus === "experimental"
-                      ? `${device.name} (${device.codename}) is an experimental profile without automatic boot-success marking; reboots will count down slot retries until marked successful manually.`
-                      : device.bootctrlBackend === "none"
-                        ? `${device.name} (${device.codename}) does not mark A/B slot success automatically yet; reboots will count down slot retries until marked successful manually.`
-                        : autoBootctrlSupport === false
-                          ? `Release ${selectedReleaseTag ?? "selected"} predates automatic gpt-ab boot-success marking on ${device.name} (${device.codename}); reboots will count down slot retries until you upgrade via os-upgrade or enable gpt-ab.`
-                          : !includeUserdata
-                            ? `Boot-only installs on ${device.name} (${device.codename}) keep the existing rootfs in place; automatic gpt-ab boot-success marking only runs if that rootfs is v0.7.0+ (older rootfs builds count down slot retries).`
-                            : selectedReleaseTag
-                              ? `Release ${selectedReleaseTag} could not be verified as v0.7.0+ for automatic gpt-ab boot-success marking on ${device.name} (${device.codename}); older rootfs builds count down slot retries.`
-                              : `Local image installs on ${device.name} (${device.codename}) only mark A/B slot success automatically if the rootfs is v0.7.0+ (older rootfs builds count down slot retries).`}
+                    {isExperimentalArchInstall(device, distro, !includeUserdata) && device.verificationStatus === "verified" ? (
+                      <>
+                        {DISTRO_LABELS[distro]} is experimental on {device.name} (<code>{device.codename}</code>) and
+                        ships with automatic boot-success marking disabled (<code>BOOTCTRL_BACKEND=none</code>). Reboots
+                        will count down slot retries until marked successful manually. I accept the risks of installing
+                        an unverified OS.
+                      </>
+                    ) : !includeUserdata && distro === "arch" && getEffectiveVerificationStatus(device, distro) === "experimental" && device.verificationStatus === "verified" ? (
+                      <>
+                        Boot-only updates only the shared boot images on {device.name} (<code>{device.codename}</code>)
+                        and keeps the existing rootfs in place. {DISTRO_LABELS[distro]} is experimental on this device
+                        and ships with <code>BOOTCTRL_BACKEND=none</code>; if the installed rootfs is Arch Linux ARM,
+                        reboots will count down slot retries until marked successful manually.
+                      </>
+                    ) : (
+                      <>
+                        {getEffectiveVerificationStatus(device, distro) === "experimental" && (
+                          <span>{DISTRO_LABELS[distro]} is experimental on {device.name}. I accept the risks of installing an unverified OS. </span>
+                        )}
+                        {device.verificationStatus === "experimental"
+                          ? includeUserdata
+                            ? `${device.name} (${device.codename}) is an unverified experimental profile without automatic boot-success marking. Confirm you have already verified a non-destructive Stage 1 (boot-only) boot on this device before writing shared userdata, and note that reboots will count down slot retries until marked successful manually.`
+                            : `${device.name} (${device.codename}) is an experimental profile without automatic boot-success marking; reboots will count down slot retries until marked successful manually.`
+                          : autoBootctrlSupport === true ? null
+                          : device.bootctrlBackend === "none"
+                            ? `${device.name} (${device.codename}) does not mark A/B slot success automatically yet; reboots will count down slot retries until marked successful manually.`
+                            : autoBootctrlSupport === false
+                              ? `Release ${selectedReleaseTag ?? "selected"} predates automatic gpt-ab boot-success marking on ${device.name} (${device.codename}); reboots will count down slot retries until you upgrade via os-upgrade or enable gpt-ab.`
+                              : !includeUserdata
+                                ? `Boot-only installs on ${device.name} (${device.codename}) keep the existing rootfs in place; automatic gpt-ab boot-success marking only runs if that rootfs is v0.7.0+ (older rootfs builds count down slot retries).`
+                                : selectedReleaseTag
+                                  ? `Release ${selectedReleaseTag} could not be verified as v0.7.0+ for automatic gpt-ab boot-success marking on ${device.name} (${device.codename}); older rootfs builds count down slot retries.`
+                                  : `Local image installs on ${device.name} (${device.codename}) only mark A/B slot success automatically if the rootfs is v0.7.0+ (older rootfs builds count down slot retries).`}
+                      </>
+                    )}
                   </Check>
                 )}
                 {includeUserdata && (

@@ -1,0 +1,29 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: sto0ka <86135501+sto0ka@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 19:30:00 +0800
+Subject: [PATCH 12/14] remoteproc: qcom: q6v5: do not log repeated handovers
+
+While a motion sensor is read, the ADSP of the SM6225 goes to sleep and
+wakes up about five times a second, and signals the handover each time.
+That is harmless, but filled the log with errors.
+---
+ drivers/remoteproc/qcom_q6v5.c | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/remoteproc/qcom_q6v5.c b/drivers/remoteproc/qcom_q6v5.c
+index 241478ea2..326f2a398 100644
+--- a/drivers/remoteproc/qcom_q6v5.c
++++ b/drivers/remoteproc/qcom_q6v5.c
+@@ -164,8 +164,9 @@ static irqreturn_t q6v5_handover_interrupt(int irq, void *data)
+ {
+ 	struct qcom_q6v5 *q6v5 = data;
+ 
++	/* The SM6225 ADSP signals this again whenever it wakes up from sleep */
+ 	if (q6v5->handover_issued) {
+-		dev_err(q6v5->dev, "Handover signaled, but it already happened\n");
++		dev_dbg(q6v5->dev, "Handover signaled, but it already happened\n");
+ 		return IRQ_HANDLED;
+ 	}
+ 
+-- 
+2.56.1

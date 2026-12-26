@@ -1,0 +1,5 @@
+linux-firmware-qcom
+linux-firmware-atheros
+linux-firmware-mediatek
+libqmi
+i2c-tools

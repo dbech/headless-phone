@@ -319,9 +319,9 @@ build_mainline() {
     cp "${boot_img_dir}/${img_target}" "${KERNEL_OUT}/${KERNEL_IMAGE:-${img_target}}"
   fi
 
-  # Copy requested DTBs cleanly (preserving basename in KERNEL_OUT and relative path in KERNEL_OUT/dtbs/)
+  # Copy requested DTBs, and the EXTRA_DTB_FILES of other board variants, cleanly (preserving basename in KERNEL_OUT and relative path in KERNEL_OUT/dtbs/)
   mkdir -p "${KERNEL_OUT}/dtbs"
-  for dtb in ${DTB_FILES:-}; do
+  for dtb in ${DTB_FILES:-} ${EXTRA_DTB_FILES:-}; do
     local dtb_src="${boot_img_dir}/dts/${dtb}"
     if [[ ! -f "${dtb_src}" ]]; then
       dtb_src="$(find "${boot_img_dir}/dts" -name "$(basename "${dtb}")" -print -quit 2>/dev/null || true)"
@@ -435,7 +435,7 @@ PY
         exit 1
       fi
       local sym_checked_dtbs=0
-      for dtb in ${DTB_FILES:-}; do
+      for dtb in ${DTB_FILES:-} ${EXTRA_DTB_FILES:-}; do
         local base_dtb="${KERNEL_OUT}/$(basename "${dtb}")"
         if [[ -f "${base_dtb}" ]]; then
           sym_checked_dtbs=$((sym_checked_dtbs + 1))
@@ -466,7 +466,7 @@ PY
       exit 1
     fi
     local ovl_checked_dtbs=0
-    for dtb in ${DTB_FILES:-}; do
+    for dtb in ${DTB_FILES:-} ${EXTRA_DTB_FILES:-}; do
       local base_dtb="${KERNEL_OUT}/$(basename "${dtb}")"
       if [[ -f "${base_dtb}" ]]; then
         ovl_checked_dtbs=$((ovl_checked_dtbs + 1))
@@ -599,9 +599,28 @@ build_kleaf_grapheneos() {
         exit 1
       fi
       echo "--- Running ${src_dir}/sync.sh ---"
+      local sync_manifest="${src_dir}/aosp_manifest.xml"
+      local staged_manifest="${BUILD_WORKDIR}/aosp_manifest.${DEVICE}.synced.xml"
       local sync_ok=0
       for attempt in 1 2 3; do
-        if (cd "${src_dir}" && bash "${src_dir}/sync.sh" "-j${CI_JOBS}"); then
+        local resolved_manifest="${sync_manifest}"
+        if [[ -f "${sync_manifest}" ]]; then
+          if resolved_manifest="$(python3 "${REPO_ROOT}/kernel/resolve_manifest_refs.py" --input "${sync_manifest}" --output "${staged_manifest}")"; then
+            :
+          else
+            echo "WARN: resolve_manifest_refs.py failed on attempt ${attempt}/3; retrying..." >&2
+            sleep 10
+            continue
+          fi
+        fi
+        if [[ "${resolved_manifest}" != "$(realpath "${sync_manifest}" 2>/dev/null || printf '%s' "${sync_manifest}")" ]]; then
+          if (cd "${src_dir}" && \
+              repo init --standalone-manifest -u "file://${resolved_manifest}" --groups=dependencies --partial-clone && \
+              repo sync --current-branch --no-tags "-j${CI_JOBS}"); then
+            sync_ok=1
+            break
+          fi
+        elif (cd "${src_dir}" && bash "${src_dir}/sync.sh" "-j${CI_JOBS}"); then
           sync_ok=1
           break
         fi

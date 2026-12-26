@@ -1,7 +1,7 @@
 # Keep onboard Qualcomm Wi-Fi (PCIe ath11k / SNOC ath10k) named wlan0 so
 # cloud-init / Netplan flash-time Wi-Fi provisioning (wifis: wlan0:) matches
-# across Pixel (GS101/G5/SM8150) and Sony Xperia 1 IV (SM8450) without affecting
-# external USB Wi-Fi adapters or wired USB Ethernet interfaces.
+# across Pixel (GS101/G5/SM8150), Sony Xperia 1 IV (SM8450), and Xiaomi Redmi Pad SE
+# (SM6225) without affecting external USB Wi-Fi adapters or wired USB Ethernet interfaces.
 [Match]
 Driver=ath11k_pci ath10k_snoc
 Type=wlan

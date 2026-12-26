@@ -15,6 +15,28 @@ export interface DevicePartitionLimits {
   init_boot: number;
 }
 
+export type Distro = "debian" | "arch";
+export type VerificationStatus = "verified" | "experimental";
+export const DISTRO_LABELS = { debian: "Debian 13 (trixie)", arch: "Arch Linux ARM" };
+
+export function getEffectiveVerificationStatus(device: DeviceProfile, distro: Distro): VerificationStatus {
+  return device.verificationStatus === "verified" && device.supportedDistros.includes(distro) &&
+    device.distroVerificationStatus[distro] === "verified" ? "verified" : "experimental";
+}
+
+/**
+ * True when flashing a full rootfs image of an experimental Arch Linux ARM build
+ * (where `rootfs/build.sh` forces `BOOTCTRL_BACKEND=none` until verified on hardware).
+ * Boot-only installs keep the existing rootfs in place and do not write an Arch rootfs.
+ */
+export function isExperimentalArchInstall(
+  device: DeviceProfile,
+  distro: Distro,
+  bootOnly: boolean
+): boolean {
+  return !bootOnly && distro === "arch" && getEffectiveVerificationStatus(device, distro) === "experimental";
+}
+
 export interface DeviceProfile {
   codename: string;
   name: string;
@@ -35,11 +57,16 @@ export interface DeviceProfile {
   partitionLimits: DevicePartitionLimits;
   bootctrlBackend: string;
   allowedBootloaders: string[];
-  verificationStatus: "verified" | "experimental";
+  verificationStatus: VerificationStatus;
+  supportedDistros: Distro[];
+  distroVerificationStatus: Record<Distro, VerificationStatus>;
+  panelVariants: Record<string, string>;
+  supportsKdeDesktop: boolean;
   statusLabel: string;
   statusSummary: string;
   defaultSlot: "a" | "b";
   preferDefaultSlot: boolean;
+  preferInactiveSlot?: boolean;
   supportsChargeLimit: boolean;
   supportsFrigate: boolean;
   supportsKismet: boolean;

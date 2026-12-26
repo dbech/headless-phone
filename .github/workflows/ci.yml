@@ -15,7 +15,17 @@ on:
           - pdx223
           - rango
           - flame
+          - xun
           - all
+      distro:
+        description: Target rootfs distro (debian, arch, or all supported distros for the device)
+        type: choice
+        default: debian
+        options: [debian, arch, all]
+      panel:
+        description: Optional display panel DTB variant (e.g. boe on xun; empty = device default)
+        type: string
+        default: ''
       build_mode:
         description: Kernel build mode (custom applies kernel/headless.fragment, optional device fragment, and patches)
         type: choice
@@ -33,14 +43,14 @@ on:
           - full
           - none
       shell_mode:
-        description: Initramfs shell mode (0 = boot Debian rootfs, 1 = USB ACM recovery shell)
+        description: Initramfs shell mode (0 = boot rootfs, 1 = USB ACM recovery shell)
         type: choice
         default: '0'
         options:
           - '0'
           - '1'
       install_docker:
-        description: Bake pinned Docker Engine into Debian rootfs
+        description: Install Docker Engine in the rootfs
         type: choice
         default: '1'
         options:
@@ -65,7 +75,10 @@ jobs:
     timeout-minutes: 10
     outputs:
       run_build: ${{ steps.plan.outputs.run_build }}
+      run_debian_build: ${{ steps.plan.outputs.run_debian_build }}
+      run_arch_build: ${{ steps.plan.outputs.run_arch_build }}
       devices: ${{ steps.plan.outputs.devices }}
+      arch_devices: ${{ steps.plan.outputs.arch_devices }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -76,28 +89,77 @@ jobs:
         id: plan
         env:
           INPUT_DEVICE: ${{ inputs.device }}
+          INPUT_DISTRO: ${{ inputs.distro }}
+          INPUT_PANEL: ${{ inputs.panel }}
           INPUT_BUILD_MODE: ${{ inputs.build_mode }}
           GITHUB_EVENT_BEFORE: ${{ github.event.before }}
         run: |
           set -euo pipefail
 
-          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" && -n "${INPUT_DEVICE}" ]]; then
+          # Push, PR and release builds are limited to hardware-verified profiles.
+          DEVICES_JSON='["raven","pdx223","rango","flame"]'
+          ARCH_DEVICES_JSON='[]'
+          RUN_ARCH_BUILD="false"
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
             if [[ "${INPUT_DEVICE}" == "all" ]]; then
-              DEVICES_JSON='["raven","oriole","pdx223","rango","flame"]'
-            else
+              DEVICES_JSON='["raven","oriole","pdx223","rango","flame","xun"]'
+            elif [[ "${INPUT_DEVICE}" =~ ^[a-z0-9_-]+$ && -f "devices/${INPUT_DEVICE}/device.env" ]]; then
               DEVICES_JSON="[\"${INPUT_DEVICE}\"]"
+            else
+              echo "ERROR: unknown device '${INPUT_DEVICE}'" >&2
+              exit 1
             fi
-          elif [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-            # Build & publish all hardware-verified devices on tagged releases
-            DEVICES_JSON='["raven","pdx223","rango","flame"]'
-          else
-            # Build all hardware-verified default devices on push/PR
-            # (oriole remains selectable via workflow_dispatch).
-            DEVICES_JSON='["raven","pdx223","rango","flame"]'
+
+            case "${INPUT_DISTRO:-debian}" in
+              debian) ;;
+              arch|all)
+                # Only manual builds may include experimental Arch profiles.
+                ARCH_DEVICES_JSON="$(python3 - "${DEVICES_JSON}" <<'PY'
+          import json, sys
+          from pathlib import Path
+          from tools.verify_device_profiles import collect_arch_statuses
+
+          supported = collect_arch_statuses(Path.cwd())
+          print(json.dumps([dev for dev in json.loads(sys.argv[1]) if dev in supported], separators=(",", ":")))
+          PY
+                )"
+                if [[ "${ARCH_DEVICES_JSON}" != '[]' ]]; then
+                  RUN_ARCH_BUILD="true"
+                elif [[ "${INPUT_DISTRO}" == arch ]]; then
+                  echo "ERROR: ${INPUT_DEVICE} does not list arch in SUPPORTED_DISTROS" >&2
+                  exit 1
+                fi
+                if [[ "${INPUT_DISTRO}" == arch ]]; then
+                  # Build kernels only for devices that will consume them.
+                  DEVICES_JSON="${ARCH_DEVICES_JSON}"
+                fi
+                ;;
+              *) echo "ERROR: unknown distro '${INPUT_DISTRO}'" >&2; exit 1 ;;
+            esac
+
+            # A panel belongs to one device: refuse it before any kernel is built.
+            if [[ -n "${INPUT_PANEL:-}" ]]; then
+              if [[ "${DEVICES_JSON}" == *,* ]]; then
+                echo "ERROR: panel='${INPUT_PANEL}' needs a single device, not ${DEVICES_JSON}" >&2
+                exit 1
+              fi
+              PANEL_DEVICE="${DEVICES_JSON//[^a-z0-9_-]/}"
+              PANEL_DTBS="$(unset PANEL_DTBS; source "devices/${PANEL_DEVICE}/device.env"; echo "${PANEL_DTBS:-}")"
+              PANEL_FOUND="false"
+              for entry in ${PANEL_DTBS}; do
+                if [[ "${entry}" == *=?* && "${entry%%=*}" == "${INPUT_PANEL}" ]]; then
+                  PANEL_FOUND="true"
+                fi
+              done
+              if [[ "${PANEL_FOUND}" != "true" ]]; then
+                echo "ERROR: ${PANEL_DEVICE} has no panel '${INPUT_PANEL}' in PANEL_DTBS (${PANEL_DTBS:-none})" >&2
+                exit 1
+              fi
+            fi
           fi
 
-          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" && "${INPUT_BUILD_MODE:-custom}" == "baseline" && ("${DEVICES_JSON}" == *'"pdx223"'* || "${DEVICES_JSON}" == *'"rango"'* || "${DEVICES_JSON}" == *'"flame"'*) ]]; then
-            echo "ERROR: build_mode=baseline cannot build a bootable pdx223, rango, or flame bundle (pdx223 requires UFS/ABL patches; rango stock lga_defconfig disables devtmpfs and enables BTF exceeding ABL's Image size limit; flame requires board DTS and text_offset=0x80000 ABL patches). Select build_mode=custom or target raven/oriole for baseline builds." >&2
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" && "${INPUT_BUILD_MODE:-custom}" == "baseline" && ("${DEVICES_JSON}" == *'"pdx223"'* || "${DEVICES_JSON}" == *'"rango"'* || "${DEVICES_JSON}" == *'"flame"'* || "${DEVICES_JSON}" == *'"xun"'*) ]]; then
+            echo "ERROR: build_mode=baseline cannot build a bootable pdx223, rango, flame, or xun bundle (pdx223 requires UFS/ABL patches; rango stock lga_defconfig disables devtmpfs and enables BTF exceeding ABL's Image size limit; flame requires board DTS and text_offset=0x80000 ABL patches; xun requires board DTS and ABL patches). Select build_mode=custom or target raven/oriole for baseline builds." >&2
             exit 1
           fi
 
@@ -161,12 +223,19 @@ jobs:
             fi
           fi
 
+          RUN_DEBIAN_BUILD="${RUN_BUILD}"
           if [[ "${GITHUB_EVENT_NAME}" != "workflow_dispatch" ]]; then
             python3 tools/verify_device_profiles.py --check-ci-devices "${DEVICES_JSON}"
+            python3 tools/verify_device_profiles.py --check-ci-arch-devices "${ARCH_DEVICES_JSON}"
+          elif [[ "${INPUT_DISTRO:-debian}" == arch ]]; then
+            RUN_DEBIAN_BUILD="false"
           fi
 
           echo "run_build=${RUN_BUILD}" | tee -a "${GITHUB_OUTPUT}"
+          echo "run_debian_build=${RUN_DEBIAN_BUILD}" | tee -a "${GITHUB_OUTPUT}"
+          echo "run_arch_build=${RUN_ARCH_BUILD}" | tee -a "${GITHUB_OUTPUT}"
           echo "devices=${DEVICES_JSON}" | tee -a "${GITHUB_OUTPUT}"
+          echo "arch_devices=${ARCH_DEVICES_JSON}" | tee -a "${GITHUB_OUTPUT}"
 
       - name: Shell syntax and device profile checks
         run: |
@@ -178,7 +247,9 @@ jobs:
             if [[ "${first_line}" == *bash* ]]; then
               sh_files+=("${overlay_script}")
             fi
-          done < <(git ls-files 'rootfs/overlay/usr/local/bin/*' 'rootfs/overlay/usr/local/sbin/*')
+          done < <(git ls-files 'rootfs/overlay/usr/local/bin/*' 'rootfs/overlay/usr/local/sbin/*' \
+            'devices/*/overlay/usr/local/bin/*' 'devices/*/overlay/usr/local/sbin/*' \
+            'rootfs/arch/overlay/usr/local/bin/*' 'rootfs/arch/overlay/usr/local/sbin/*')
           test "${#sh_files[@]}" -gt 0
           for f in "${sh_files[@]}"; do
             echo "bash -n ${f}"
@@ -207,19 +278,32 @@ jobs:
             bash -c 'set -euo pipefail; source "$1"; source "$2"' _ kernel/VERSIONS.env "${env_file}"
           done
 
+      - name: Install device tree and YAML test dependencies
+        run: |
+          sudo apt-get -o Acquire::Retries=3 update -qq
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends device-tree-compiler python3-yaml
+
       - name: Python compile, unit tests, and merge_fragment self-test
         run: |
           set -euo pipefail
 
           mapfile -t py_files < <(git ls-files '*.py')
-          while IFS= read -r overlay_script; do
-            first_line="$(head -n 1 "${overlay_script}" || true)"
+          git ls-files --stage '*.sh' 'rootfs/overlay/usr/local/bin/*' 'rootfs/overlay/usr/local/sbin/*' \
+            'devices/*/overlay/usr/local/bin/*' 'devices/*/overlay/usr/local/sbin/*' \
+            'rootfs/arch/overlay/usr/local/bin/*' 'rootfs/arch/overlay/usr/local/sbin/*' > "${RUNNER_TEMP}/scripts"
+          while read -r mode _ _ overlay_script; do
+            if [[ "${mode}" != 100755 ]] || grep -q $'\r' "${overlay_script}"; then
+              echo "ERROR: ${overlay_script} must be tracked as 100755 with LF line endings" >&2
+              exit 1
+            fi
+            first_line="$(head -n 1 "${overlay_script}")"
             if [[ "${first_line}" == *python3* ]]; then
               py_files+=("${overlay_script}")
             fi
-          done < <(git ls-files 'rootfs/overlay/usr/local/bin/*' 'rootfs/overlay/usr/local/sbin/*')
+          done < "${RUNNER_TEMP}/scripts"
           test "${#py_files[@]}" -gt 0
-          python3 -m py_compile "${py_files[@]}"
+          # Keep generated bytecode out of device and distro overlays.
+          PYTHONPYCACHEPREFIX="${RUNNER_TEMP}/pycache" python3 -m py_compile "${py_files[@]}"
 
           python3 tools/verify_device_profiles.py
 
@@ -263,6 +347,7 @@ jobs:
       INPUT_BUILD_MODE: ${{ inputs.build_mode }}
       INPUT_LTO_MODE: ${{ inputs.lto_mode }}
       INPUT_SHELL_MODE: ${{ inputs.shell_mode }}
+      INPUT_PANEL: ${{ inputs.panel }}
       MOBY_CHECK_CONFIG_COMMIT: 01573380f945924cd2b4d99330fb233bc5117bb8
       AOSP_MKBOOTIMG_COMMIT: d2bb0af5ba6d3198a3e99529c97eda1be0b5a093
     steps:
@@ -664,6 +749,9 @@ jobs:
               fi
             done
           fi
+          if [[ -n "${BOOT_SHIM:-}" ]]; then
+            cp -a "${BOOT_SHIM}" "${KERNEL_CFG_META}/boot-shim"
+          fi
           cp -a "${DEV_OUT}/kernel/build-info.txt" "${KERNEL_CFG_META}/"
           if [[ ! -s "${DEV_OUT}/kernel/kernel.config" ]]; then
             echo "ERROR: resolved kernel.config missing or empty (required in both custom and baseline builds)" >&2
@@ -715,6 +803,7 @@ jobs:
           mkdir -p "${LOG_DIR}"
           OUT_DIR="${DEV_OUT}" \
           SHELL_MODE="${SHELL_MODE}" \
+          PANEL="${INPUT_PANEL:-}" \
           REQUIRE_E2FSCK="1" \
             bash initramfs/build.sh "${DEVICE}" 2>&1 | tee "${LOG_DIR}/initramfs-build.log"
 
@@ -856,6 +945,10 @@ jobs:
               fi
             done
             EXTRA_BUNDLE_CFG_LINES+=$'  - sources/dtbo/ (DTBO overlay .dts sources compiled into dtbo.img)\n'
+          fi
+          if [[ -n "${BOOT_SHIM:-}" ]]; then
+            cp -a "${BOOT_SHIM}" "${BUNDLE_STAGE}/sources/boot-shim"
+            EXTRA_BUNDLE_CFG_LINES+=$'  - sources/boot-shim/ (boot shim that starts the kernel in boot.img)\n'
           fi
 
           shopt -s nullglob
@@ -1189,7 +1282,7 @@ jobs:
   rootfs:
     name: Rootfs (${{ matrix.device }}, arm64)
     needs: [checks, kernel]
-    if: needs.checks.outputs.run_build == 'true'
+    if: needs.checks.outputs.run_debian_build == 'true'
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 45
     strategy:
@@ -1215,6 +1308,7 @@ jobs:
           sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
             mmdebstrap \
             e2fsprogs \
+            m4 \
             android-sdk-libsparse-utils \
             gcc \
             g++-14 \
@@ -1378,6 +1472,7 @@ jobs:
             /usr/local/bin/audio-ctl
             /usr/local/bin/bt-ctl
             /usr/local/bin/camera-ctl
+            /usr/local/bin/display-ctl
             /usr/local/bin/flashlight
             /usr/local/bin/gnss-ctl
             /usr/local/bin/gpu-ctl
@@ -1947,6 +2042,197 @@ jobs:
           retention-days: 14
           if-no-files-found: error
 
+  rootfs-arch:
+    name: Rootfs Arch (${{ matrix.device }}, arm64)
+    needs: [checks, kernel]
+    if: needs.checks.outputs.run_arch_build == 'true'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        device: ${{ fromJson(needs.checks.outputs.arch_devices || '[]') }}
+    env:
+      DEVICE: ${{ matrix.device }}
+      INSTALL_DOCKER: ${{ inputs.install_docker || '1' }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install native ARM64 Arch rootfs build dependencies
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = aarch64
+          sudo apt-get -o Acquire::Retries=3 update -qq
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
+            e2fsprogs android-sdk-libsparse-utils gcc zstd curl gnupg ca-certificates git python3 tar util-linux
+
+      - name: Download boot bundle artifact from kernel job
+        uses: actions/download-artifact@v8
+        with:
+          name: boot-bundle-${{ matrix.device }}
+          path: out/ci/boot-bundle-${{ matrix.device }}
+
+      - name: Verify boot bundle and extract kernel modules archive
+        run: |
+          set -euo pipefail
+          BUNDLE_DIR="out/ci/boot-bundle-${DEVICE}"
+          BUNDLE_TAR="${BUNDLE_DIR}/headless-phone-boot-${DEVICE}.tar.zst"
+          (cd "${BUNDLE_DIR}" && sha256sum -c SHA256SUMS.txt)
+          mkdir -p "out/${DEVICE}/boot"
+          MOD_MEMBER="$(tar --zstd -tf "${BUNDLE_TAR}" | grep -E '^(\./)?modules-[^/]+\.tar\.zst$')"
+          tar --zstd -xf "${BUNDLE_TAR}" -C "out/${DEVICE}/boot" "${MOD_MEMBER}"
+
+      - name: Build Arch Linux ARM rootfs natively
+        run: |
+          set -euo pipefail
+          HEADLESS_VERSION="git-${GITHUB_SHA:0:12}"
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            HEADLESS_VERSION="${GITHUB_REF_NAME}"
+          fi
+          sudo env \
+            OUT_DIR="${PWD}/out/${DEVICE}" \
+            BOOTSTRAP_MODE=root \
+            INSTALL_DOCKER="${INSTALL_DOCKER}" \
+            GITHUB_SHA="${GITHUB_SHA:-}" \
+            HEADLESS_VERSION="${HEADLESS_VERSION}" \
+            bash rootfs/build.sh --distro arch "${DEVICE}"
+          sudo chown -R "$(id -u):$(id -g)" "out/${DEVICE}/rootfs-arch"
+
+      - name: Verify Arch system bundle and ext4 image
+        run: |
+          set -euo pipefail
+          cd "out/${DEVICE}/rootfs-arch"
+          RAW_IMG="rootfs-${DEVICE}-arch.ext4"
+          SYS_BUNDLE="headless-phone-system-${DEVICE}-arch.tar.zst"
+          test -s "userdata-${DEVICE}-arch.simg"
+          test -s "SOURCES-AND-LICENSES-rootfs-${DEVICE}-arch.txt"
+          test -s "pacman-manifest-${DEVICE}-arch.tsv"
+          if cut -f1 "pacman-manifest-${DEVICE}-arch.tsv" | grep -Eqx 'base-devel|gcc|meson'; then
+            echo "ERROR: build tools were left in the Arch image" >&2
+            exit 1
+          fi
+
+          SYS_LIST="$(tar --zstd -tf "${SYS_BUNDLE}")"
+          grep -Fqx 'system-manifest.json' <<<"${SYS_LIST}"
+          grep -Fqx 'SHA256SUMS.txt' <<<"${SYS_LIST}"
+          grep -Fqx 'payload/usr/local/sbin/os-upgrade' <<<"${SYS_LIST}"
+          if grep -Fq 'apt-repo-sync.service' <<<"${SYS_LIST}"; then
+            echo "ERROR: Debian APT service in Arch bundle" >&2
+            exit 1
+          fi
+          tar --zstd -xOf "${SYS_BUNDLE}" system-manifest.json | python3 -c '
+          import json, os, sys
+          manifest = json.load(sys.stdin)
+          if manifest["distro"] != "arch" or manifest["device"] != os.environ["DEVICE"]:
+              sys.exit("ERROR: wrong distro or device in Arch system manifest")
+          '
+
+          e2fsck -fn "${RAW_IMG}"
+          image_stat() {
+            echo "Checking $1" >&2
+            debugfs -R "stat $1" "${RAW_IMG}"
+          }
+          check_file() {
+            image_stat "$1" | grep -Eq "Type:[[:space:]]+regular[[:space:]]+Mode:[[:space:]]+$2([[:space:]]|$)"
+          }
+          image_stat /home/admin | grep -Eq 'User:[[:space:]]+1000[[:space:]]+Group:[[:space:]]+1000([[:space:]]|$)'
+          test "$(debugfs -R 'cat /etc/headless-phone/device' "${RAW_IMG}")" = "${DEVICE}"
+          test "$(debugfs -R 'cat /etc/headless-phone/distro' "${RAW_IMG}")" = arch
+          test "$(debugfs -R 'cat /etc/headless-phone/factory-user' "${RAW_IMG}")" = admin
+
+          for tool in audio-ctl bt-ctl camera-ctl display-ctl flashlight gnss-ctl gpu-ctl gxp-ctl \
+              haptics-ctl hw-buttons hw-jpeg hw-status lm-ctl mfc-decode mfc-encode nfc-ctl \
+              sensors-ctl tof-range tpu-ctl uwb-ctl wireless-power; do
+            check_file "/usr/local/bin/${tool}" 0755
+          done
+          for tool in mount-vendor firstboot-setup mark-boot-ok os-upgrade brownout-guard \
+              charge-limit power-metrics usb-role display-off cloud-init-lite sony-qmi-compat; do
+            check_file "/usr/local/sbin/${tool}" 0755
+          done
+          image_stat /usr/local/bin/cloud-init | grep -Fq 'Fast link dest: "/usr/local/sbin/cloud-init-lite"'
+          check_file /var/lib/headless-phone/installed-system-manifest.json 0644
+          if [[ "${INSTALL_DOCKER}" == 1 ]]; then
+            check_file /usr/bin/docker 0755
+          fi
+          if [[ "${INSTALL_BTOP:-1}" == 1 ]]; then
+            check_file /usr/bin/btop 0755
+          fi
+
+          DEVICE_UNITS=()
+          case "${DEVICE}" in
+            raven)
+              check_file /usr/bin/iwpan 0755
+              # Workers and shims must be the same in the image and in the OTA bundle.
+              BUNDLE_MODES="$(tar --zstd -xOf "${SYS_BUNDLE}" system-manifest.json | python3 -c '
+          import json, sys
+          for entry in json.load(sys.stdin)["files"]:
+              print(entry.get("mode", "-"), entry["path"])
+          ')"
+              for file in headless-tpu/headless-tpu-worker headless-camera/headless-camera-worker \
+                  headless-gpu/headless-gpu-worker headless-sensors/headless-sensors-worker \
+                  headless-gnss/shim/libheadless_gnss_stubs.so; do
+                check_file "/usr/local/lib/${file}" 0755
+                grep -Fqx "payload/usr/local/lib/${file}" <<<"${SYS_LIST}"
+                grep -Fqx "0755 /usr/local/lib/${file}" <<<"${BUNDLE_MODES}"
+              done
+              ;;
+            flame)
+              for tool in rmtfs tqftpserv pd-mapper; do
+                check_file "/usr/bin/${tool}" 0755
+                DEVICE_UNITS+=("${tool}.service")
+              done
+              ;;
+          esac
+
+          # The two early-boot units declare WantedBy=sysinit.target.
+          for unit in NetworkManager.service sshd.service pacman-init.service mark-boot-ok.service "${DEVICE_UNITS[@]}"; do
+            image_stat "/etc/systemd/system/multi-user.target.wants/${unit}" | grep -Eq 'Type:[[:space:]]+symlink'
+          done
+          for unit in mount-vendor.service firstboot-setup.service; do
+            image_stat "/etc/systemd/system/sysinit.target.wants/${unit}" | grep -Eq 'Type:[[:space:]]+symlink'
+          done
+          for dir in /usr/lib/systemd/system /etc/systemd/system /etc/systemd/system/multi-user.target.wants; do
+            if image_stat "${dir}/apt-repo-sync.service" | grep -q 'Inode:'; then
+              echo "ERROR: unexpected ${dir}/apt-repo-sync.service" >&2
+              exit 1
+            fi
+          done
+
+      - name: Compress sparse Arch rootfs and stage build artifacts
+        run: |
+          set -euo pipefail
+          DEST="${PWD}/out/ci/rootfs-arch-${DEVICE}"
+          mkdir -p "${DEST}"
+          cd "out/${DEVICE}/rootfs-arch"
+          zstd -T0 -c "userdata-${DEVICE}-arch.simg" > "${DEST}/userdata-${DEVICE}-arch.simg.zst"
+          cp "headless-phone-system-${DEVICE}-arch.tar.zst" \
+             "SOURCES-AND-LICENSES-rootfs-${DEVICE}-arch.txt" \
+             "pacman-manifest-${DEVICE}-arch.tsv" "${DEST}/"
+          LOCAL_SOURCE="rootfs-arch-local-source-${DEVICE}.tar.zst"
+          if [[ -f "${LOCAL_SOURCE}" ]]; then
+            cp "${LOCAL_SOURCE}" "${DEST}/"
+          fi
+          cd "${DEST}"
+          sha256sum * > SHA256SUMS.txt
+          {
+            echo "### Arch Linux ARM rootfs (${DEVICE})"
+            echo "Experimental workflow artifact only. Docker enabled = ${INSTALL_DOCKER}."
+            echo
+            sed 's/^/    /' SHA256SUMS.txt
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Upload Arch rootfs artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: rootfs-arch-${{ matrix.device }}
+          path: out/ci/rootfs-arch-${{ matrix.device }}
+          compression-level: 0
+          retention-days: 14
+          if-no-files-found: error
+
+  # Debian only. Arch releases require ARCH_VERIFICATION_STATUS="verified"
+  # and full GPL corresponding-source packaging for the shipped Arch binaries.
   release:
     name: Publish GitHub Release
     needs: [checks, kernel, rootfs]
@@ -2027,6 +2313,11 @@ jobs:
 
           shopt -s nullglob
           mkdir -p release-dist
+
+          if compgen -G 'release-artifacts/rootfs-arch-*' >/dev/null; then
+            echo "ERROR: Arch artifacts cannot be published in Debian releases" >&2
+            exit 1
+          fi
 
           for dir in release-artifacts/boot-bundle-* release-artifacts/rootfs-*; do
             [[ -d "${dir}" ]] || continue

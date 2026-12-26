@@ -1,0 +1,40 @@
+# The Arch providers for rfkill and iptables-nft are util-linux and iptables.
+base
+sudo
+openssh
+networkmanager
+wpa_supplicant
+dnsmasq
+wireless-regdb
+iw
+bluez
+bluez-utils
+avahi
+nss-mdns
+cloud-init
+zram-generator
+python
+python-yaml
+device-mapper
+e2fsprogs
+alsa-utils
+alsa-ucm-conf
+zstd
+curl
+gnupg
+ca-certificates
+iproute2
+iputils
+# hostname for firstboot-setup and the USB gadget serial
+inetutils
+ethtool
+usbutils
+nftables
+iptables-nft
+rfkill
+htop
+less
+nano
+vim
+# USB Ethernet adapters
+linux-firmware-realtek

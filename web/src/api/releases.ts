@@ -2,6 +2,7 @@
  * Client for same-origin Cloudflare Pages Functions (/api/releases and /api/releases/:tag/:asset).
  */
 
+import type { Distro } from "../types/devices";
 import { parseSha256Sums } from "../crypto/sha256";
 
 export interface ReleaseAssetInfo {
@@ -18,8 +19,13 @@ export interface DeviceReleaseBundle {
   codename: string;
   bootBundle: ReleaseAssetInfo | null;
   rootfs: ReleaseAssetInfo | null;
+  archRootfs: ReleaseAssetInfo | null;
   licenseDocs: ReleaseAssetInfo[];
   sourceArchives: Array<{ name: string; size: number; githubUrl: string }>;
+}
+
+export function rootfsForDistro(bundle: DeviceReleaseBundle | null, distro: Distro): ReleaseAssetInfo | null {
+  return (distro === "arch" ? bundle?.archRootfs : bundle?.rootfs) ?? null;
 }
 
 export interface ReleaseSummary {

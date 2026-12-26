@@ -804,6 +804,12 @@ void test_soc_name_and_usb_pd() {
 	CHECK(not Pixel::is_tensor_soc(proc));
 	CHECK(Pixel::detect_soc_name(proc) == "Qualcomm Snapdragon 8 Gen 1");
 
+	std::string compat_sm6225("xiaomi,xun\0qcom,sm6225\0", 23);
+	write_file(proc / "device-tree/compatible", compat_sm6225);
+	write_file(proc / "device-tree/model", "Xiaomi Redmi Pad SE\0");
+	CHECK(not Pixel::is_tensor_soc(proc));
+	CHECK(Pixel::detect_soc_name(proc) == "Qualcomm Snapdragon 680");
+
 	// USB-PD online via tcpm-source-psy
 	const fs::path tcpm = sys / "class/power_supply/tcpm-source-psy-i2c-max77759tcpc";
 	write_file(tcpm / "type", "USB\n");
@@ -851,6 +857,21 @@ void test_soc_name_and_usb_pd() {
 	auto off = Pixel::read_usb_pd_status(sys);
 	CHECK(not off.ac_online);
 	CHECK(off.label.empty());
+
+	// The Redmi Pad SE charger measures battery voltage, even when listed as USB.
+	const auto bq = sys / "class/power_supply/bq25890-charger-0";
+	write_file(bq / "type", "USB\n");
+	write_file(bq / "online", "1\n");
+	write_file(bq / "voltage_now", "4200000\n");
+	write_file(bq / "current_now", "150000\n");
+	auto xun = Pixel::read_usb_pd_status(sys);
+	CHECK(xun.ac_online and xun.label == "AC");
+	CHECK(xun.voltage_mv == 0 and xun.current_ma == 0);
+	write_file(usb / "online", "1\n");
+	CHECK(Pixel::read_usb_pd_status(sys).label == "USB 5V");
+	fs::create_directories(usb / "device");
+	fs::create_symlink("../../../bus/i2c/drivers/bq25890-charger", usb / "device/driver");
+	CHECK(Pixel::read_usb_pd_status(sys).voltage_mv == 0);
 
 	// Qualcomm SM8450 qcom-battmgr-usb (USB_PD_DRP, USB_PD_PPS, [PD_DRP], and -usb fallback)
 	TempDir tmp_qcom("qcom_usb");

@@ -907,8 +907,8 @@ describe("Device catalog sync & multi-product matching (pdx223 / XQ-CT72)", () =
     expect(raven.avbHashFooter).toBe(false);
     expect(raven.supportsFrigate).toBe(true);
 
-    // Ordering keeps raven first, then verified devices (flame, pdx223, rango), then experimental (oriole)
-    expect(DEVICE_CATALOG.devices.map((d) => d.codename)).toEqual(["raven", "flame", "pdx223", "rango", "oriole"]);
+    // Ordering keeps raven first, then verified devices (flame, pdx223, rango), then experimental (oriole, xun)
+    expect(DEVICE_CATALOG.devices.map((d) => d.codename)).toEqual(["raven", "flame", "pdx223", "rango", "oriole", "xun"]);
     const flame = getDeviceProfile("flame");
     expect(flame).toBeDefined();
     expect(flame!.bootHeaderVersion).toBe(2);
@@ -919,6 +919,29 @@ describe("Device catalog sync & multi-product matching (pdx223 / XQ-CT72)", () =
     expect(flame!.supportsKismet).toBe(true);
     expect(flame!.supportsFrigate).toBe(true);
     expect(flame!.cameras).toEqual([]);
+
+    const xun = getDeviceProfile("xun");
+    expect(xun).toBeDefined();
+    expect(xun!.name).toBe("Xiaomi Redmi Pad SE");
+    expect(xun!.soc).toBe("sm6225");
+    expect(xun!.kernelBackend).toBe("mainline");
+    expect(xun!.bootHeaderVersion).toBe(4);
+    expect(xun!.hasInitBoot).toBe(true);
+    expect(xun!.hasVendorBoot).toBe(true);
+    expect(xun!.hasDtbo).toBe(true);
+    expect(xun!.avbHashFooter).toBe(false);
+    expect(xun!.partitionLimits.boot).toBe(134217728);
+    expect(xun!.partitionLimits.init_boot).toBe(8388608);
+    expect(xun!.partitionLimits.vendor_boot).toBe(100663296);
+    expect(xun!.partitionLimits.dtbo).toBe(25165824);
+    expect(xun!.bootctrlBackend).toBe("none");
+    expect(xun!.allowedBootloaders).toEqual([]);
+    expect(xun!.fastbootProducts).toEqual(["xun"]);
+    expect(xun!.supportsFrigate).toBe(false);
+    expect(xun!.usbVendorId).toBe("18d1");
+    expect(xun!.verificationStatus).toBe("experimental");
+    expect(xun!.defaultSlot).toBe("b");
+    expect(xun!.preferInactiveSlot).toBe(true);
   });
 
   it("parses FASTBOOT_PRODUCTS with codename fallback, exact-case dedup, and strict token validation", () => {
@@ -982,6 +1005,7 @@ describe("Device catalog sync & multi-product matching (pdx223 / XQ-CT72)", () =
     expect(findDeviceByFastbootProduct("XQ-CT54")?.codename).toBe("pdx223");
     expect(findDeviceByFastbootProduct("xq-ct54")).toBeUndefined();
     expect(findDeviceByFastbootProduct("raven")?.codename).toBe("raven");
+    expect(findDeviceByFastbootProduct("xun")?.codename).toBe("xun");
     expect(findDeviceByFastbootProduct("unknown-phone")).toBeUndefined();
   });
 });
@@ -990,6 +1014,7 @@ describe("Preflight & anti-rollback evaluation", () => {
   const raven = getDeviceProfile("raven")!;
   const oriole = getDeviceProfile("oriole")!;
   const pdx223 = getDeviceProfile("pdx223")!;
+  const xun = getDeviceProfile("xun")!;
 
   const baseInput = {
     device: raven,
@@ -1063,6 +1088,105 @@ describe("Preflight & anti-rollback evaluation", () => {
     expect(report.bootloaderAllowlistStatus).toBe("unverified_device");
     expect(report.warnings.some((w) => w.includes("experimental profile"))).toBe(true);
     expect(predictFallbackHostname("oriole", "AB-123456")).toBe("oriole-123456");
+  });
+
+  it("evaluates Xiaomi Redmi Pad SE (xun) as experimental, recommends inactive slot regardless of stock slot, and shows Mi Unlock hint when locked", () => {
+    const xunPartitionSizes = {
+      ...Object.fromEntries(
+        (["a", "b"] as const).flatMap((s) => [
+          [`boot_${s}`, xun.partitionLimits.boot],
+          [`init_boot_${s}`, xun.partitionLimits.init_boot],
+          [`vendor_boot_${s}`, xun.partitionLimits.vendor_boot],
+          [`dtbo_${s}`, xun.partitionLimits.dtbo],
+          [`vbmeta_${s}`, 65536],
+        ])
+      ),
+      userdata: 110 * 1024 * 1024 * 1024,
+    };
+    const unlockedSlotAActive = evaluatePreflight({
+      ...baseInput,
+      device: xun,
+      product: "xun",
+      currentSlot: "a",
+      versionBootloader: "",
+      serialno: "XUN00112233",
+      partitionSizes: xunPartitionSizes,
+    });
+    expect(unlockedSlotAActive.blockingErrors).toEqual([]);
+    expect(unlockedSlotAActive.recommendedSlot).toBe("b");
+    expect(unlockedSlotAActive.bootloaderAllowlistStatus).toBe("unverified_device");
+    expect(unlockedSlotAActive.warnings.some((w) => w.includes("experimental profile"))).toBe(true);
+    expect(unlockedSlotAActive.predictedFallbackHostname).toBe("xun-112233");
+
+    // When stock Android starts on slot b, xun MUST recommend inactive slot a!
+    const unlockedSlotBActive = evaluatePreflight({
+      ...baseInput,
+      device: xun,
+      product: "xun",
+      currentSlot: "b",
+      versionBootloader: "",
+      serialno: "XUN00112233",
+      partitionSizes: xunPartitionSizes,
+    });
+    expect(unlockedSlotBActive.blockingErrors).toEqual([]);
+    expect(unlockedSlotBActive.recommendedSlot).toBe("a");
+
+    // After Stage 1 activates test slot b (BOOTCTRL_BACKEND=none -> slot-successful:b=no, stock slot a=yes),
+    // reconnecting MUST keep recommending test slot b and MUST NOT flip onto stock slot a!
+    const afterStage1OnSlotB = evaluatePreflight({
+      ...baseInput,
+      device: xun,
+      product: "xun",
+      currentSlot: "b",
+      slots: {
+        a: { slot: "a", successful: "yes", unbootable: "no", retryCount: "7" },
+        b: { slot: "b", successful: "no", unbootable: "no", retryCount: "6" },
+      },
+      versionBootloader: "",
+      serialno: "XUN00112233",
+      partitionSizes: xunPartitionSizes,
+    });
+    expect(afterStage1OnSlotB.blockingErrors).toEqual([]);
+    expect(afterStage1OnSlotB.recommendedSlot).toBe("b");
+
+    // Mirror case: after Stage 1 activates test slot a (stock slot b=yes, test slot a=no), keep slot a!
+    const afterStage1OnSlotA = evaluatePreflight({
+      ...baseInput,
+      device: xun,
+      product: "xun",
+      currentSlot: "a",
+      slots: {
+        a: { slot: "a", successful: "no", unbootable: "no", retryCount: "6" },
+        b: { slot: "b", successful: "yes", unbootable: "no", retryCount: "7" },
+      },
+      versionBootloader: "",
+      serialno: "XUN00112233",
+      partitionSizes: xunPartitionSizes,
+    });
+    expect(afterStage1OnSlotA.blockingErrors).toEqual([]);
+    expect(afterStage1OnSlotA.recommendedSlot).toBe("a");
+
+    for (const currentSlot of ["a", "b"] as const) {
+      for (const unknown of ["a", "b"] as const) {
+        const report = evaluatePreflight({
+          ...baseInput, device: xun, product: "xun", currentSlot, partitionSizes: xunPartitionSizes,
+          slots: {
+            a: { ...baseInput.slots.a, successful: unknown === "a" ? "unknown" : "no" },
+            b: { ...baseInput.slots.b, successful: unknown === "b" ? "unknown" : "no" },
+          },
+        });
+        expect(report.recommendedSlot).toBe(currentSlot === "a" ? "b" : "a");
+        expect(report.warnings.join(" ")).toMatch(/slot-successful.*unavailable.*verify.*stock Android/i);
+      }
+    }
+
+    const lockedReport = evaluatePreflight({
+      ...baseInput,
+      device: xun,
+      product: "xun",
+      unlocked: false,
+    });
+    expect(lockedReport.blockingErrors.some((e) => e.includes("Xiaomi Mi Unlock"))).toBe(true);
   });
 
   it("accepts Sony Xperia 1 IV product aliases (XQ-CT72 / xq-ct54) and Sony bootloader strings", () => {
@@ -1231,10 +1355,13 @@ describe("Preflight & anti-rollback evaluation", () => {
     expect(state.selection.bootOnly).toBe(true);
     expect(imageSelectionProblem(state.selection, raven, [], false)).toMatch(/consent/i);
 
-    // Switching back from boot-only clears sharedUserdataAcked
+    // Switching back from boot-only clears BOTH sharedUserdataAcked AND experimentalDeviceAcked
+    // so a boot-only experimental acknowledgment can never carry over to a userdata write!
     state = imageFlowReducer(state, { type: "set_shared_userdata_acked", acked: true });
+    state = imageFlowReducer(state, { type: "set_experimental_device_acked", acked: true });
     state = imageFlowReducer(state, { type: "set_boot_only", bootOnly: false });
     expect(state.sharedUserdataAcked).toBe(false);
+    expect(state.experimentalDeviceAcked).toBe(false);
 
     // Consent for fileA is ignored if fileB is now active
     state = imageFlowReducer(state, {
@@ -1375,6 +1502,152 @@ describe("Pre-flash boot image, AVB v1.0 hash footer, live partition presence, a
     ).rejects.toThrow(/missing required AVB v1\.0 hash footer/i);
 
     // Zero fastboot write calls (`download:` / `flash:` / `set_active:`) were issued
+    expect(sentCommands).toEqual([]);
+  });
+
+  it("validates split-v4 Xiaomi Redmi Pad SE (xun) flash plans and rejects missing init_boot, wrong product, oversized image, and missing AVB footer before USB writes", async () => {
+    const xun = getDeviceProfile("xun")!;
+    const validXunSet = {
+      bootImg: makeSyntheticBootImg({ headerVersion: 4, kernelSize: 4096, ramdiskSize: 0 }),
+      initBootImg: makeSyntheticBootImg({ headerVersion: 4, kernelSize: 0, ramdiskSize: 4096 }),
+      vendorBootImg: makeSyntheticVendorBootImg({
+        headerVersion: 4,
+        pageSize: 4096,
+        dtbBytes: DTC_PDX223_BASE_FDT,
+      }),
+      dtboImg: makeSyntheticDtboImg(),
+    };
+
+    const { device: mockUsb, sentCommands } = createMockUsbDevice({ responses: [] });
+    const client = new WebUsbFastbootClient();
+    await client.connectDevice(mockUsb);
+
+    const xunPreflight = evaluatePreflight({
+      device: xun,
+      usbSessionId: client.sessionId,
+      product: "xun",
+      isUserspace: false,
+      unlocked: true,
+      slotCount: 2,
+      currentSlot: "a",
+      slots: makeSlots(),
+      versionBootloader: "",
+      versionBaseband: "",
+      maxDownloadSize: 256 * 1024 * 1024,
+      partitionSizes: {
+        vbmeta_b: 65536,
+        boot_b: 100663296,
+        init_boot_b: 8388608,
+        vendor_boot_b: 100663296,
+        dtbo_b: 8388608,
+        userdata: 110 * 1024 * 1024 * 1024,
+      },
+      serialno: "XUN00112233",
+    });
+
+    // 1. Complete 4-image split-v4 bundle builds a valid slot-bound plan on inactive slot b
+    const okPlan = buildValidatedSlotBoundFlashPlan({
+      device: xun,
+      preflight: xunPreflight,
+      slot: "b",
+      bootImages: validXunSet,
+      vbmetaStep: { label: "vbmeta_b (AVB disabled)", rawBytes: createEmptyDisabledVbmeta() },
+      rebootAfter: false,
+    });
+    expect(okPlan.steps.map((s) => s.partition)).toEqual([
+      "vbmeta_b",
+      "boot_b",
+      "init_boot_b",
+      "vendor_boot_b",
+      "dtbo_b",
+    ]);
+
+    // 2. Missing init_boot.img is rejected before any USB write
+    await expect(
+      tryBuildAndFlash(client, {
+        device: xun,
+        preflight: xunPreflight,
+        slot: "b",
+        bootImages: {
+          bootImg: validXunSet.bootImg,
+          vendorBootImg: validXunSet.vendorBootImg,
+          dtboImg: validXunSet.dtboImg,
+        },
+        vbmetaStep: { label: "vbmeta_b (AVB disabled)", rawBytes: createEmptyDisabledVbmeta() },
+        rebootAfter: false,
+      })
+    ).rejects.toThrow(/init_boot/i);
+
+    // 3. Wrong connected product is rejected before any USB write
+    const wrongProductPreflight = evaluatePreflight({
+      device: xun,
+      usbSessionId: client.sessionId,
+      product: "raven",
+      isUserspace: false,
+      unlocked: true,
+      slotCount: 2,
+      currentSlot: "a",
+      slots: makeSlots(),
+      versionBootloader: "",
+      versionBaseband: "",
+      maxDownloadSize: 256 * 1024 * 1024,
+      partitionSizes: xunPreflight.partitionSizes,
+      serialno: "XUN00112233",
+    });
+    await expect(
+      tryBuildAndFlash(client, {
+        device: xun,
+        preflight: wrongProductPreflight,
+        slot: "b",
+        bootImages: validXunSet,
+        vbmetaStep: { label: "vbmeta_b (AVB disabled)", rawBytes: createEmptyDisabledVbmeta() },
+        rebootAfter: false,
+      })
+    ).rejects.toThrow(/product|preflight/i);
+
+    // 4. Oversized init_boot image exceeding live partition size is rejected before any USB write
+    const tightPreflight = evaluatePreflight({
+      device: xun,
+      usbSessionId: client.sessionId,
+      product: "xun",
+      isUserspace: false,
+      unlocked: true,
+      slotCount: 2,
+      currentSlot: "a",
+      slots: makeSlots(),
+      versionBootloader: "",
+      versionBaseband: "",
+      maxDownloadSize: 256 * 1024 * 1024,
+      partitionSizes: {
+        ...xunPreflight.partitionSizes,
+        init_boot_b: 4096, // smaller than 8192-byte synthetic init_boot.img
+      },
+      serialno: "XUN00112233",
+    });
+    await expect(
+      tryBuildAndFlash(client, {
+        device: xun,
+        preflight: tightPreflight,
+        slot: "b",
+        bootImages: validXunSet,
+        vbmetaStep: { label: "vbmeta_b (AVB disabled)", rawBytes: createEmptyDisabledVbmeta() },
+        rebootAfter: false,
+      })
+    ).rejects.toThrow(/exceeds|partition/i);
+
+    // 5. Missing required AVB v1.0 hash footer (if AVB_HASH_FOOTER=1 is enabled on xun) is rejected before any USB write
+    const avbXun: DeviceProfile = { ...xun, avbHashFooter: true };
+    await expect(
+      tryBuildAndFlash(client, {
+        device: avbXun,
+        preflight: xunPreflight,
+        slot: "b",
+        bootImages: validXunSet,
+        vbmetaStep: { label: "vbmeta_b (AVB disabled)", rawBytes: createEmptyDisabledVbmeta() },
+        rebootAfter: false,
+      })
+    ).rejects.toThrow(/missing required AVB v1\.0 hash footer/i);
+
     expect(sentCommands).toEqual([]);
   });
 
@@ -2256,6 +2529,10 @@ describe("5-partition Header v4 (rango) & dynamic partition support", () => {
     bootctrlBackend: "none",
     allowedBootloaders: [],
     verificationStatus: "experimental",
+    supportedDistros: ["debian"],
+    distroVerificationStatus: { debian: "experimental", arch: "experimental" },
+    panelVariants: {},
+    supportsKdeDesktop: false,
     statusLabel: "Experimental (verified live boot)",
     statusSummary: "Pixel 10 Pro Fold live-boot verified experimental profile.",
     defaultSlot: "b",

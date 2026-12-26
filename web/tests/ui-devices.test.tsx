@@ -16,6 +16,39 @@ afterEach(() => {
 });
 
 const raven = getDeviceProfile("raven")!;
+
+it.each(["arch", "debian"] as const)("guides unseeded xun users through USB serial on %s", (selectedDistro) => {
+  render(
+    <InstallStep
+      device={getDeviceProfile("xun")!}
+      releases={[]}
+      imageSelection={{ ...createInitialImageSelection(), mode: "local", selectedDistro }}
+      config={createDefaultConfig()}
+      preflight={null}
+      preflightGatesSatisfied={true}
+      targetSlot="b"
+      client={new WebUsbFastbootClient()}
+      workerClient={() => ({}) as ImagePipelineClient}
+      onAbortWorker={vi.fn()}
+      onSweepScratch={vi.fn(async () => undefined)}
+      logs={[]}
+      outcome={{
+        slot: "b", flashedPartitions: ["userdata"], rebooted: true, seedInjected: false,
+        factoryUser: "admin", fallbackHostname: null,
+      }}
+      onFlashingChange={vi.fn()}
+      onAppendLog={vi.fn()}
+      onUncertainDisconnect={vi.fn()}
+      onComplete={vi.fn()}
+      onBack={vi.fn()}
+      onReset={vi.fn()}
+    />
+  );
+  expect(screen.getByText("/dev/ttyACM0")).toBeTruthy();
+  expect(screen.queryByText(/Ethernet/)).toBeNull();
+  expect(Boolean(screen.queryByText(/nmcli device wifi connect .* --ask/))).toBe(selectedDistro === "arch");
+});
+
 const rangoFixture: DeviceProfile = getDeviceProfile("rango") ?? {
   codename: "rango",
   name: "Google Pixel 10 Pro Fold",
@@ -42,6 +75,10 @@ const rangoFixture: DeviceProfile = getDeviceProfile("rango") ?? {
   bootctrlBackend: "none",
   allowedBootloaders: [],
   verificationStatus: "experimental",
+  supportedDistros: ["debian"],
+  distroVerificationStatus: { debian: "experimental", arch: "experimental" },
+  panelVariants: {},
+  supportsKdeDesktop: false,
   statusLabel: "Experimental (bring-up in progress)",
   statusSummary: "Pixel 10 Pro Fold experimental bring-up.",
   defaultSlot: "b",
@@ -352,6 +389,21 @@ describe("UI multi-partition & non-GS101 device rendering", () => {
     const flameBlockedSwitch = screen.getByRole("switch", { name: /Set up Frigate NVR/i }) as HTMLInputElement;
     expect(flameBlockedSwitch.disabled).toBe(true);
     expect(screen.getByText(/Unavailable on v0\.5\.0.*Pixel 4 \(flame\)/i)).toBeTruthy();
+
+    // Arch Linux ARM disables Debian-only Frigate and Kismet switches on raven and flame
+    rerender(
+      <FirstBootSettings
+        device={raven}
+        distro="arch"
+        config={cfg}
+        onChange={vi.fn()}
+        validation={validation}
+        frigateBlockedTag={null}
+      />
+    );
+    expect((screen.getByRole("switch", { name: /Set up Frigate NVR/i }) as HTMLInputElement).disabled).toBe(true);
+    expect((screen.getByRole("switch", { name: /Set up Kismet RF Observer/i }) as HTMLInputElement).disabled).toBe(true);
+    expect(screen.getAllByText(/Currently Debian-only/i).length).toBe(2);
   });
 
   it("logs loose local boot images as unverified, rejects unverified boot bundles, and blocks flashing before USB writes when vendor_kernel_boot_b is missing", async () => {
@@ -461,6 +513,8 @@ describe("UI multi-partition & non-GS101 device rendering", () => {
 
     const preflightMissingVkb: PreflightReport = {
       deviceCodename: "rango",
+      distro: "debian",
+      bootOnly: true,
       usbSessionId: client.sessionId,
       product: "rango",
       isUserspace: false,

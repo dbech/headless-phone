@@ -600,6 +600,7 @@ inline std::string detect_soc_name(const std::filesystem::path& proc_root = "/pr
 			or lc.find("google,rango") != std::string::npos) return "Google Tensor G5";
 		if (lc.find("qcom,sm8150") != std::string::npos) return "Qualcomm Snapdragon 855";
 		if (lc.find("qcom,sm8450") != std::string::npos) return "Qualcomm Snapdragon 8 Gen 1";
+		if (lc.find("qcom,sm6225") != std::string::npos) return "Qualcomm Snapdragon 680";
 	}
 	if (auto model = detail::read_text_file(proc_root / "device-tree" / "model", 256)) {
 		std::string cleaned = detail::trim_copy(*model);
@@ -646,9 +647,13 @@ inline UsbPdStatus read_usb_pd_status(const std::filesystem::path& sysfs_root = 
 			}
 		}
 
+		// The bq25890 charger ADC reports battery-side readings. Keep its online status.
+		std::error_code ec;
+		const bool battery_adc = fname.starts_with("bq25890")
+			or std::filesystem::read_symlink(entry / "device/driver", ec).filename().string().starts_with("bq25890");
+		const int64_t raw_uv = battery_adc ? 0 : detail::read_int_file<int64_t>(entry / "voltage_now").value_or(0);
+		const int64_t raw_ua = battery_adc ? 0 : detail::read_int_file<int64_t>(entry / "current_now").value_or(0);
 		// Validate plausible USB-PD ranges in 64-bit before narrowing (0..60 V, 0..20 A)
-		const int64_t raw_uv = detail::read_int_file<int64_t>(entry / "voltage_now").value_or(0);
-		const int64_t raw_ua = detail::read_int_file<int64_t>(entry / "current_now").value_or(0);
 		const int v_mv = (raw_uv >= 0 and raw_uv <= 60'000'000LL) ? static_cast<int>(raw_uv / 1000LL) : 0;
 		const int c_ma = (raw_ua >= 0 and raw_ua <= 20'000'000LL) ? static_cast<int>(raw_ua / 1000LL) : 0;
 

@@ -9,6 +9,7 @@ import { validateHeadlessConfig, type HeadlessConfig } from "../config/schema";
 import { buildNoCloudSeed } from "../config/seed";
 import type { SlotName } from "../fastboot/guardrails";
 import {
+  getEffectiveVerificationStatus,
   supportsFrigateInternalCamera,
   supportsFrigatePreset,
   type DeviceProfile,
@@ -32,6 +33,7 @@ interface Props {
   config: HeadlessConfig;
   imageSelection: ImageSelectionState;
   targetSlot: SlotName;
+  slotConfirmed?: boolean;
   frigateSupported: boolean;
   selectedReleaseTag?: string | null;
 }
@@ -45,6 +47,7 @@ export function CliExportDialog({
   config,
   imageSelection,
   targetSlot,
+  slotConfirmed = false,
   frigateSupported,
   selectedReleaseTag,
 }: Props) {
@@ -59,25 +62,33 @@ export function CliExportDialog({
   }, [open]);
 
   const bootOnly = imageSelection.bootOnly;
+  const distro = imageSelection.selectedDistro;
   const vbmetaMode = imageSelection.vbmeta.mode;
   const customize = config.customize && !bootOnly;
-  const effectiveFrigateSupported = frigateSupported && supportsFrigatePreset(device);
+  const effectiveFrigateSupported = distro === "debian" && frigateSupported && supportsFrigatePreset(device);
+  const effectiveKismetSupported = distro === "debian" && device.supportsKismet;
   const frigateInternalCameraSupported = supportsFrigateInternalCamera(device);
   const seedOptions = useMemo(
     () => ({
+      deviceCodename: device.codename,
       deviceSoc: device.soc,
       allowedCameraIds: device.cameras.map((c) => c.id),
       frigateSupported: effectiveFrigateSupported,
       frigateInternalCameraSupported,
-      kismetSupported: device.supportsKismet,
+      kismetSupported: effectiveKismetSupported,
+      distro,
+      kdeDesktopSupported: device.supportsKdeDesktop,
       supportsChargeLimit: device.supportsChargeLimit,
       selectedReleaseTag,
     }),
     [
+      device.codename,
       device.soc,
       device.cameras,
       device.supportsChargeLimit,
-      device.supportsKismet,
+      effectiveKismetSupported,
+      device.supportsKdeDesktop,
+      distro,
       effectiveFrigateSupported,
       frigateInternalCameraSupported,
       selectedReleaseTag,
@@ -102,23 +113,24 @@ export function CliExportDialog({
   const nodeYaml = useMemo(
     () =>
       open && customize
-        ? buildFlashPyNodeYaml(config, { maskSecrets: !revealSecrets, device, selectedReleaseTag })
+        ? buildFlashPyNodeYaml(config, { maskSecrets: !revealSecrets, device, distro, selectedReleaseTag })
         : null,
-    [open, customize, config, revealSecrets, device, selectedReleaseTag]
+    [open, customize, config, revealSecrets, device, distro, selectedReleaseTag]
   );
   const gaps = useMemo(
-    () => (customize ? getNodeYamlUnsupportedSettings(config, { device, selectedReleaseTag }) : []),
-    [customize, config, device, selectedReleaseTag]
+    () => (customize ? getNodeYamlUnsupportedSettings(config, { device, distro, selectedReleaseTag }) : []),
+    [customize, config, device, distro, selectedReleaseTag]
   );
   const kismetPostBootCommand = useMemo(
     () =>
-      customize && device.supportsKismet && config.kismet.enabled && validation.valid
+      customize && effectiveKismetSupported && config.kismet.enabled && validation.valid
         ? buildKismetPostBootCommand(config, { selectedReleaseTag })
         : null,
-    [customize, device.supportsKismet, config, validation.valid, selectedReleaseTag]
+    [customize, effectiveKismetSupported, config, validation.valid, selectedReleaseTag]
   );
   const localUnresolvedNoCreds =
     customize &&
+    distro === "debian" &&
     imageSelection.mode === "local" &&
     !config.password &&
     validation.parsedSshKeys.length === 0;
@@ -152,15 +164,23 @@ export function CliExportDialog({
 
   const customVbmetaFileName =
     imageSelection.vbmeta.mode === "custom" ? (imageSelection.vbmeta.file?.name ?? null) : null;
+  const exportNodeYaml = () => buildFlashPyNodeYaml(config, { device, distro, selectedReleaseTag });
+  const experimentalArchSelection =
+    distro === "arch" && getEffectiveVerificationStatus(device, distro) === "experimental";
+  const requireExplicitTestSlot =
+    (device.preferInactiveSlot || (!device.preferDefaultSlot && experimentalArchSelection)) &&
+    !slotConfirmed;
   const commands = open
     ? buildFlashPyCliCommands({
         device: device.codename,
-        slot: targetSlot,
+        distro,
+        slot: requireExplicitTestSlot ? null : targetSlot,
         customize,
         vbmetaMode,
         customVbmetaFileName,
         includeUserdata: !bootOnly,
         avbHashFooter: device.avbHashFooter,
+        experimentalDistro: experimentalArchSelection,
         sourceMode: imageSelection.mode,
         local: localCliInfo,
         kismetPostBootCommand,
@@ -209,10 +229,8 @@ export function CliExportDialog({
                 <ExportBlock
                   title="node.yaml"
                   text={nodeYaml}
-                  copyText={() => buildFlashPyNodeYaml(config, { device, selectedReleaseTag })}
-                  onDownload={() =>
-                    downloadTextFile("node.yaml", buildFlashPyNodeYaml(config, { device, selectedReleaseTag }))
-                  }
+                  copyText={exportNodeYaml}
+                  onDownload={() => downloadTextFile("node.yaml", exportNodeYaml())}
                 />
                 {gaps.length > 0 && (
                   <div className="text-sm text-warn">

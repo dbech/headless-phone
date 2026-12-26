@@ -1,17 +1,25 @@
 #!/usr/bin/env python3
-"""Unit tests for tools/mkconfig.py."""
+"""Unit tests for tools/mkconfig.py and the distro detection in tools/flash.py."""
 
 from __future__ import annotations
 
+import configparser
+import contextlib
+import io
 import pathlib
+import shutil
+import struct
 import subprocess
 import sys
+import tempfile
 import unittest
+from unittest import mock
 
 import yaml
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "tools"))
+import flash  # noqa: E402
 import mkconfig  # noqa: E402
 
 
@@ -258,6 +266,272 @@ class TestMkConfig(unittest.TestCase):
             self.assertTrue((out_dir / "network-config").is_file())
             mkconfig.write_seed_dir(out_dir, custom_files)
             self.assertFalse((out_dir / "network-config").exists())
+
+
+class TestArchSeed(unittest.TestCase):
+    NM_DIR = "/etc/NetworkManager/system-connections"
+
+    def seed(self, cfg: dict) -> tuple[dict, dict[str, str]]:
+        """Return the parsed user-data and the written files by path."""
+        files = mkconfig.build_seed(cfg, distro="arch")
+        ud = yaml.safe_load(files["user-data"])
+        written = {entry["path"]: entry["content"] for entry in ud.get("write_files", [])}
+        for entry in ud.get("write_files", []):
+            if entry["path"].endswith(".nmconnection"):
+                self.assertEqual((entry["permissions"], entry["owner"]), ("0600", "root:root"))
+        if any(path.endswith(".nmconnection") for path in written):
+            # cloud-init must not add a DHCP profile of its own
+            self.assertEqual(files["network-config"], "config: disabled\n")
+            self.assertTrue(any(cmd.startswith("nmcli connection reload") for cmd in ud["runcmd"]))
+        else:
+            self.assertNotIn("network-config", files)
+        self.assertFalse([path for path in written if path.startswith("/etc/systemd/")])
+        for cmd in ud["runcmd"]:
+            check = subprocess.run(["sh", "-n"], input=cmd, text=True, capture_output=True, check=False)
+            self.assertEqual(check.returncode, 0, f"{cmd}: {check.stderr}")
+        return ud, written
+
+    def profile(self, written: dict[str, str], name: str) -> configparser.ConfigParser:
+        ini = configparser.ConfigParser(interpolation=None, delimiters=("=",), comment_prefixes=("#",))
+        ini.read_string(written[f"{self.NM_DIR}/{name}.nmconnection"])
+        return ini
+
+    def test_debian_is_the_default_and_unchanged(self) -> None:
+        cfg = {
+            "instance_id": "i-1",
+            "hostname": "node",
+            "wifi_ssid": "Lab",
+            "wifi_psk": "supersecret",
+            "static_ip": "192.0.2.5/24",
+        }
+        plain = mkconfig.build_seed(cfg)
+        self.assertEqual(plain, mkconfig.build_seed(cfg, distro="debian"))
+        self.assertEqual(plain, mkconfig.build_seed({**cfg, "distro": "debian"}))
+        self.assertIn("wifis:", plain["network-config"])
+        self.assertNotIn("nmconnection", plain["user-data"])
+
+    def test_distro_from_config_file_and_conflicts(self) -> None:
+        self.assertIn("wheel", mkconfig.build_seed({"distro": "arch"})["user-data"])
+        with self.assertRaisesRegex(SystemExit, "config sets distro 'arch'"):
+            mkconfig.build_seed({"distro": "arch"}, distro="debian")
+        with self.assertRaisesRegex(SystemExit, "invalid distro"):
+            mkconfig.build_seed({"distro": "fedora"})
+
+    def test_cli_option(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cmd = [sys.executable, str(REPO_ROOT / "tools" / "mkconfig.py"), "-o", td, "--wifi-ssid", "Lab"]
+            subprocess.run([*cmd, "--distro", "arch"], check=True, capture_output=True)
+            self.assertIn("headless-wifi.nmconnection", (pathlib.Path(td) / "user-data").read_text("utf-8"))
+            bad = subprocess.run([*cmd, "--distro", "fedora"], check=False, capture_output=True)
+            self.assertNotEqual(bad.returncode, 0)
+
+    def test_user_groups_and_login(self) -> None:
+        ud, written = self.seed(
+            {"user": "ops", "password": "pw", "ssh_authorized_keys": [SAMPLE_KEY], "runcmd": ["echo last"]}
+        )
+        user = ud["users"][0]
+        self.assertEqual(
+            user["groups"], ["wheel", "dialout", "plugdev", "kvm", "audio", "video", "render", "input"]
+        )
+        self.assertEqual(user["sudo"], "ALL=(ALL) NOPASSWD:ALL")
+        self.assertEqual(user["ssh_authorized_keys"], [SAMPLE_KEY])
+        self.assertEqual(ud["chpasswd"]["users"][0]["password"], "pw")
+        self.assertIn("passwd -l", ud["bootcmd"][0])
+        self.assertIn("wheel dialout plugdev docker kvm audio video render input", ud["runcmd"][0])
+        self.assertTrue(any("sshd.service" in cmd for cmd in ud["runcmd"]))
+        self.assertEqual(ud["runcmd"][-1], "echo last")
+        self.assertEqual(written, {})
+
+    def test_wifi_client(self) -> None:
+        cases = {
+            "open": ({}, None),
+            "wpa2": ({"wifi_psk": "supersecret"}, {"key-mgmt": "wpa-psk", "psk": "supersecret"}),
+            "raw key": ({"wifi_psk": "a" * 64}, {"key-mgmt": "wpa-psk", "psk": "a" * 64}),
+            "wpa3": (
+                {"wifi_psk": "supersecret", "wifi_security": "wpa3"},
+                {"key-mgmt": "sae", "pmf": "3", "psk": "supersecret"},
+            ),
+        }
+        for name, (extra, security) in cases.items():
+            with self.subTest(name=name):
+                _, written = self.seed({"wifi_ssid": "Lab WiFi", **extra})
+                ini = self.profile(written, "headless-wifi")
+                self.assertEqual(
+                    dict(ini["connection"]),
+                    {
+                        "id": "headless-wifi",
+                        "type": "wifi",
+                        "interface-name": "wlan0",
+                        "autoconnect": "true",
+                        "autoconnect-priority": "10",
+                    },
+                )
+                self.assertEqual(dict(ini["wifi"]), {"mode": "infrastructure", "ssid": "Lab WiFi"})
+                self.assertEqual(ini["ipv4"]["method"], "auto")
+                self.assertEqual(ini["ipv6"]["method"], "auto")
+                self.assertEqual(dict(ini["wifi-security"]) if "wifi-security" in ini else None, security)
+
+    def test_wifi_country(self) -> None:
+        ud, written = self.seed({"wifi_ssid": "Lab", "wifi_country": "au"})
+        self.assertEqual(
+            written["/etc/modprobe.d/90-headless-regdom.conf"].strip(), "options cfg80211 ieee80211_regdom=AU"
+        )
+        self.assertIn("iw reg set AU 2>/dev/null || true", ud["runcmd"])
+
+    def test_special_characters_are_escaped(self) -> None:
+        for ssid in (" Lab ", "Lab\U0001f4f6", "a;b", "12345", 'x="y"', "back\\slash"):
+            with self.subTest(ssid=ssid):
+                _, written = self.seed({"wifi_ssid": ssid})
+                value = self.profile(written, "headless-wifi")["wifi"]["ssid"]
+                self.assertRegex(value, r"^(\d+;)+$")
+                self.assertEqual(bytes(int(b) for b in value.split(";")[:-1]).decode("utf-8"), ssid)
+        _, written = self.seed({"wifi_ssid": "Lab", "wifi_psk": r" a\b;#=c "})
+        self.assertIn("\npsk=\\sa\\\\b;#=c\\s\n", written[f"{self.NM_DIR}/headless-wifi.nmconnection"])
+
+    def test_bad_network_values_are_refused(self) -> None:
+        for cfg in (
+            {"wifi_ssid": "Lab\n[ipv4]"},
+            {"wifi_ssid": "Lab", "wifi_psk": "short"},
+            {"wifi_ssid": "Lab", "wifi_psk": "g" * 64},
+            {"wifi_ssid": "Lab", "wifi_psk": "supersecret\npmf=1"},
+            {"wifi_ssid": "Lab", "wifi_psk": "supersecret\npmf=1", "wifi_security": "wpa3"},
+            {"static_ip": "192.0.2.5"},
+            {"static_ip": "192.0.2.5/24\nmethod=auto"},
+            {"static_ip": "192.0.2.5/24", "gateway": "router"},
+            {"static_ip": "192.0.2.5/24", "dns": ["1.1.1.1;evil"]},
+        ):
+            with self.subTest(cfg=cfg), self.assertRaises(SystemExit):
+                mkconfig.build_seed(cfg, distro="arch")
+
+    def test_wifi_access_point(self) -> None:
+        base = {"wifi_mode": "ap", "wifi_ssid": "LabAP", "wifi_psk": "hotspotpass"}
+        _, written = self.seed(base)
+        ini = self.profile(written, "headless-wifi-ap")
+        self.assertEqual(ini["connection"]["autoconnect-priority"], "20")
+        self.assertEqual(ini["connection"]["interface-name"], "wlan0")
+        self.assertEqual(dict(ini["wifi"]), {"mode": "ap", "band": "bg", "ssid": "LabAP"})
+        self.assertEqual(
+            dict(ini["wifi-security"]),
+            {"key-mgmt": "wpa-psk", "proto": "rsn;", "pairwise": "ccmp;", "group": "ccmp;", "psk": "hotspotpass"},
+        )
+        self.assertEqual(dict(ini["ipv4"]), {"method": "shared", "address1": "10.42.0.1/24"})
+        self.assertEqual(ini["ipv6"]["method"], "disabled")
+
+        _, written = self.seed(
+            {
+                **base,
+                "wifi_security": "wpa3",
+                "wifi_ap_band": "5ghz",
+                "wifi_country": "US",
+                "wifi_ap_ip": "10.99.0.1/28",
+            }
+        )
+        ini = self.profile(written, "headless-wifi-ap")
+        self.assertEqual(ini["wifi"]["band"], "a")
+        self.assertEqual(ini["ipv4"]["address1"], "10.99.0.1/28")
+        self.assertEqual(dict(ini["wifi-security"]), {"key-mgmt": "sae", "pmf": "3", "psk": "hotspotpass"})
+
+        _, written = self.seed({"wifi_mode": "ap", "wifi_ssid": "LabAP", "wifi_security": "open"})
+        self.assertNotIn("wifi-security", self.profile(written, "headless-wifi-ap"))
+        with self.assertRaises(SystemExit):  # never an open access point by accident
+            mkconfig.build_seed({"wifi_mode": "ap", "wifi_ssid": "LabAP"}, distro="arch")
+
+    def test_static_ip_is_for_wired_ethernet(self) -> None:
+        _, written = self.seed(
+            {
+                "static_ip": "192.0.2.5/24",
+                "gateway": "192.0.2.1",
+                "dns": ["192.0.2.53", "2001:db8::53", "192.0.2.54"],
+                "wifi_ssid": "Lab",
+            }
+        )
+        ini = self.profile(written, "headless-wired")
+        self.assertEqual(ini["connection"]["type"], "ethernet")
+        self.assertEqual(ini["connection"]["autoconnect-priority"], "100")
+        self.assertEqual(ini["match"]["interface-name"], "en*;eth*;")
+        self.assertEqual(
+            dict(ini["ipv4"]),
+            {"method": "manual", "address1": "192.0.2.5/24,192.0.2.1", "dns": "192.0.2.53;192.0.2.54;"},
+        )
+        self.assertEqual(dict(ini["ipv6"]), {"method": "auto", "dns": "2001:db8::53;"})
+        self.assertEqual(self.profile(written, "headless-wifi")["ipv4"]["method"], "auto")
+
+        _, written = self.seed({"static_ip": "192.0.2.5/24"})
+        self.assertEqual(dict(self.profile(written, "headless-wired")["ipv4"]), {"method": "manual", "address1": "192.0.2.5/24"})
+
+
+@unittest.skipUnless(shutil.which("mkfs.ext4"), "mkfs.ext4 (e2fsprogs) is not installed")
+class TestFlashDistroDetection(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = pathlib.Path(tmp.name)
+
+    def image(self, distro: str | None, name: str = "rootfs.ext4") -> pathlib.Path:
+        tree = self.tmp / f"{name}.d"
+        conf = tree / "etc" / "headless-phone"
+        conf.mkdir(parents=True)
+        (conf / "device").write_text("xun\n", encoding="utf-8")
+        (conf / "factory-user").write_text("admin\n", encoding="utf-8")
+        if distro is not None:
+            (conf / "distro").write_text(distro, encoding="utf-8")
+        img = self.tmp / name
+        img.write_bytes(b"\0" * (4 * 1024 * 1024))
+        subprocess.run(["mkfs.ext4", "-q", "-F", "-b", "4096", "-d", str(tree), str(img)], check=True, capture_output=True)
+        return img
+
+    def sparse(self, img: pathlib.Path) -> pathlib.Path:
+        raw = img.read_bytes()
+        blocks = len(raw) // 4096
+        out = img.with_suffix(".simg")
+        out.write_bytes(
+            struct.pack("<IHHHHIIII", flash.SPARSE_HEADER_MAGIC, 1, 0, 28, 12, 4096, blocks, 1, 0)
+            + struct.pack("<HHII", flash.SPARSE_CHUNK_RAW, 0, blocks, 12 + len(raw))
+            + raw
+        )
+        return out
+
+    def test_marker_is_read_from_raw_and_sparse_images(self) -> None:
+        for index, (content, want) in enumerate(((None, "debian"), ("debian\n", "debian"), ("arch\n", "arch"))):
+            img = self.image(content, f"ok{index}.ext4")
+            for candidate in (img, self.sparse(img)):
+                with self.subTest(content=content, image=candidate.name):
+                    self.assertEqual(flash.validate_userdata_image(candidate)["distro"], want)
+        for index, content in enumerate(("fedora\n", "", "Arch\n", "debian arch\n", "a" * 65)):
+            img = self.image(content, f"bad{index}.ext4")
+            for candidate in (img, self.sparse(img)):
+                with self.subTest(content=content, image=candidate.name):
+                    with self.assertRaisesRegex(SystemExit, "/etc/headless-phone/distro"):
+                        flash.validate_userdata_image(candidate)
+
+    def run_flash(self, img: pathlib.Path | None, *args: str) -> dict:
+        """Run flash.py --dry-run past a stubbed boot set and return the arguments given to build_seed()."""
+        boot = self.tmp / "boot.img"
+        boot.write_bytes(b"")
+        userdata = ["--userdata", str(img)] if img else []
+        with (
+            mock.patch.object(flash, "resolve_boot_plan", return_value=([("boot", boot)], {"header_version": 4})),
+            mock.patch.object(flash, "build_seed", wraps=flash.build_seed) as seed,
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            flash.main(["--boot-dir", str(self.tmp), "--slot", "a", "--dry-run", *userdata, *args])
+        return dict(seed.call_args.kwargs) if seed.called else {}
+
+    def test_flash_passes_the_distro_on_and_refuses_a_mismatch(self) -> None:
+        arch, debian = self.image("arch\n", "arch.ext4"), self.image(None, "debian.ext4")
+        self.assertEqual(self.run_flash(arch, "--hostname", "node")["distro"], "arch")
+        self.assertEqual(self.run_flash(arch, "--distro", "arch", "--hostname", "node")["distro"], "arch")
+        self.assertEqual(self.run_flash(debian, "--distro", "auto", "--hostname", "node")["distro"], "debian")
+        self.assertEqual(self.run_flash(debian, "--distro", "debian"), {})
+        for img, distro in ((arch, "debian"), (debian, "arch")):
+            with self.subTest(distro=distro), self.assertRaisesRegex(SystemExit, f"--distro {distro} does not match"):
+                self.run_flash(img, "--distro", distro)
+        with self.assertRaisesRegex(SystemExit, "--distro requires --userdata"):
+            self.run_flash(None, "--distro", "arch")
+        config = self.tmp / "node.yaml"
+        config.write_text("distro: debian\nhostname: node\n", encoding="utf-8")
+        with self.assertRaisesRegex(SystemExit, "config sets distro 'debian'"):
+            self.run_flash(arch, "--config", str(config))
 
 
 if __name__ == "__main__":

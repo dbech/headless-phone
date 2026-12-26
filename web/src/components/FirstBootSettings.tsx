@@ -7,6 +7,7 @@ import {
   expectedFactoryUserForRelease,
   FACTORY_USER,
   isPossibleFactoryUser,
+  isXun,
   LEGACY_FACTORY_USER,
   PINNED_REF_RE,
   SHA256_HEX_RE,
@@ -27,6 +28,7 @@ import {
   supportsFrigateInternalCamera,
   supportsFrigatePreset,
   type DeviceProfile,
+  type Distro,
 } from "../types/devices";
 import { Check, Disclosure, Field, PasswordInput, Section, Switch } from "./ui";
 
@@ -52,12 +54,14 @@ export function withDerivedCustomize(
     cfg.timezone.trim() !== defaults.timezone ||
     cfg.chargePreset !== defaults.chargePreset ||
     cfg.frigate.enabled ||
-    cfg.kismet.enabled;
+    cfg.kismet.enabled ||
+    cfg.kdeDesktop.enabled;
   return cfg.customize === customize ? cfg : { ...cfg, customize };
 }
 
 interface Props {
   device: DeviceProfile;
+  distro?: Distro;
   config: HeadlessConfig;
   onChange: (next: SetStateAction<HeadlessConfig>) => void;
   validation: ConfigValidationResult;
@@ -76,6 +80,7 @@ function isCompatibleFrigateTag(tag: string, deviceSoc: string): boolean {
 
 export function FirstBootSettings({
   device,
+  distro = "debian",
   config,
   onChange,
   validation,
@@ -92,6 +97,11 @@ export function FirstBootSettings({
     onChange((cur) => ({ ...cur, frigate: { ...cur.frigate, ...patch } }));
   const setKismet = (patch: Partial<HeadlessConfig["kismet"]>) =>
     onChange((cur) => ({ ...cur, kismet: { ...cur.kismet, ...patch } }));
+  const setKde = (patch: Partial<HeadlessConfig["kdeDesktop"]>) =>
+    onChangeRef.current((cur) => ({ ...cur, kdeDesktop: { ...cur.kdeDesktop, ...patch } }));
+  const [kdeResolving, setKdeResolving] = useState(false);
+  const defaultKdeRef = selectedReleaseTag ??
+    releases.find((r) => r.devices[device.codename]?.archRootfs && PINNED_REF_RE.test(r.tag))?.tag ?? "";
   const kismetRefPlaceholder =
     selectedReleaseTag && !isKnownKismetIncompatibleRef(selectedReleaseTag) ? selectedReleaseTag : "v0.5.0";
 
@@ -113,15 +123,19 @@ export function FirstBootSettings({
     ? validation.errors.filter((e) => {
         if (e.startsWith("SSH key error")) return false;
         if (frigateResolving && e.startsWith("Frigate example bootstrap requires a verified SHA-256")) return false;
+        if (kdeResolving && e.startsWith("KDE Plasma requires a verified SHA-256")) return false;
         if (kismetResolving && e.startsWith("Kismet example bootstrap requires a verified SHA-256")) return false;
         return true;
       })
     : [];
 
+  const xun = isXun(device.codename, device.soc);
+  const wpa3Unavailable = xun && config.wifiMode === "client";
   const handleWifiMode = (mode: WifiMode) => {
     onChange((cur) => ({
       ...cur,
       wifiMode: mode,
+      wifiSecurity: xun && mode === "client" && cur.wifiSecurity === "wpa3" ? "wpa2" : cur.wifiSecurity,
       ...(mode === "ap" && cur.staticIpTarget === "wifi" ? { staticIpTarget: "none" } : {}),
     }));
   };
@@ -140,14 +154,21 @@ export function FirstBootSettings({
   const isLga = socLower === "lga";
   const deviceSupportsFrigate = supportsFrigatePreset(device);
   const deviceSupportsInternalCameras = supportsFrigateInternalCamera(device);
-  const frigateUnavailable = Boolean(frigateBlockedTag) || !deviceSupportsFrigate;
+  const frigateArchUnsupported = distro === "arch";
+  const frigateUnavailable = frigateArchUnsupported || Boolean(frigateBlockedTag) || !deviceSupportsFrigate;
+  const kismetAvailable = distro === "debian" && device.supportsKismet;
   const knownFactoryUser = selectedReleaseTag ? expectedFactoryUserForRelease(selectedReleaseTag) : null;
   const targetUser = resolveTargetUsername(config.username, knownFactoryUser);
 
   return (
     <Section title="First boot">
       <p className="-mt-2 mb-5 text-sm text-muted">
-        {knownFactoryUser === LEGACY_FACTORY_USER ? (
+        {xun ? (
+          <>
+            Set up Wi-Fi here or use the USB serial console after boot. The stock login is{" "}
+            <code>{knownFactoryUser ?? FACTORY_USER}</code> / <code>headless</code>.
+          </>
+        ) : knownFactoryUser === LEGACY_FACTORY_USER ? (
           <>
             Leave these empty to boot the stock {selectedReleaseTag} image: wired Ethernet with DHCP, login{" "}
             <code>{LEGACY_FACTORY_USER}</code> / <code>headless</code> (default renamed to <code>{FACTORY_USER}</code> in
@@ -243,7 +264,7 @@ export function FirstBootSettings({
           <Switch
             checked={config.wifiEnabled}
             onChange={(v) => set("wifiEnabled", v)}
-            description={config.wifiEnabled ? undefined : "Off: wired Ethernet with DHCP."}
+            description={config.wifiEnabled ? undefined : xun ? "Off: use the USB serial console." : "Off: wired Ethernet with DHCP."}
           >
             Wi-Fi
           </Switch>
@@ -278,7 +299,11 @@ export function FirstBootSettings({
                   onChange={(e) => set("wifiSsid", e.target.value)}
                 />
               </Field>
-              <Field id="cfg-wifi-sec" label="Security">
+              <Field
+                id="cfg-wifi-sec"
+                label="Security"
+                hint={wpa3Unavailable ? "WCN3990 cannot receive traffic with the protected management frames required by WPA3 only." : undefined}
+              >
                 <select
                   id="cfg-wifi-sec"
                   className="input"
@@ -286,7 +311,7 @@ export function FirstBootSettings({
                   onChange={(e) => set("wifiSecurity", e.target.value as HeadlessConfig["wifiSecurity"])}
                 >
                   <option value="wpa2">WPA2 / WPA3 transition</option>
-                  <option value="wpa3">WPA3 only</option>
+                  <option value="wpa3" disabled={wpa3Unavailable}>WPA3 only</option>
                   <option value="open">Open</option>
                 </select>
               </Field>
@@ -335,7 +360,7 @@ export function FirstBootSettings({
                     >
                       {(Object.keys(WIFI_AP_BAND_CONFIG) as WifiApBand[]).map((b) => (
                         <option key={b} value={b}>
-                          {WIFI_AP_BAND_CONFIG[b].label}
+                          {distro === "arch" ? (b === "5ghz" ? "5 GHz" : "2.4 GHz") : WIFI_AP_BAND_CONFIG[b].label}
                         </option>
                       ))}
                     </select>
@@ -427,7 +452,7 @@ export function FirstBootSettings({
                     </option>
                   </select>
                 </Field>
-                {config.staticIpTarget === "wired" && (
+                {distro === "debian" && config.staticIpTarget === "wired" && (
                   <Field id="cfg-wired-glob" label="Interface">
                     <select
                       id="cfg-wired-glob"
@@ -530,7 +555,41 @@ export function FirstBootSettings({
             )}
 
             <Group title="Workloads">
-              <p className="text-sm text-muted">Docker CE is preinstalled.</p>
+              <p className="text-sm text-muted">Docker is preinstalled.</p>
+              {distro === "arch" && device.supportsKdeDesktop && (
+                <>
+                  <Switch
+                    checked={config.kdeDesktop.enabled}
+                    onChange={(enabled) => setKde({ enabled })}
+                    description="Optional tablet or desktop setup for Arch Linux ARM. Installs Plasma in the background on first boot and requires internet access."
+                  >
+                    KDE Plasma desktop (example)
+                  </Switch>
+                  {config.kdeDesktop.enabled && (
+                    <div className="space-y-4">
+                      <Check checked={config.kdeDesktop.autologin} onChange={(autologin) => setKde({ autologin })}>
+                        Sign in to Plasma automatically as {targetUser}. Anyone with physical access can use this account.
+                      </Check>
+                      {!config.password.trim() && !config.kdeDesktop.autologin && (
+                        <p className="text-sm text-muted">
+                          Plasma needs a local password for manual sign-in. SSH keys cannot unlock the screen.
+                        </p>
+                      )}
+                      <WorkloadArchivePin
+                        idPrefix="cfg-kde"
+                        pinnedRef={config.kdeDesktop.pinnedRef}
+                        pinnedArchiveSha256={config.kdeDesktop.pinnedArchiveSha256}
+                        manualPin={Boolean(config.kdeDesktop.manualPin)}
+                        defaultRef={defaultKdeRef}
+                        refPlaceholder={defaultKdeRef || "Tag or commit SHA"}
+                        refHint="Release tag or 40-character commit SHA containing examples/kde-desktop/setup.sh."
+                        onUpdate={setKde}
+                        onResolvingChange={setKdeResolving}
+                      />
+                    </div>
+                  )}
+                </>
+              )}
               <Switch
                 checked={!frigateUnavailable && config.frigate.enabled}
                 disabled={frigateUnavailable}
@@ -541,10 +600,15 @@ export function FirstBootSettings({
                   })
                 }
                 description={
-                  !deviceSupportsFrigate ? (
+                  frigateArchUnsupported ? (
+                    <>
+                      Currently Debian-only (<code>examples/frigate/setup.sh</code> uses APT). Docker is preinstalled on
+                      Arch Linux ARM if you want to run Frigate manually.
+                    </>
+                  ) : !deviceSupportsFrigate ? (
                     <>
                       Unavailable on {device.name} ({device.codename}) — <code>{device.soc}</code>: the Frigate NVR
-                      preset requires a supported Pixel Tensor Edge TPU or Pixel 4 (Qualcomm Venus 5.4) profile. Docker CE is
+                      preset requires a supported Pixel Tensor Edge TPU or Pixel 4 (Qualcomm Venus 5.4) profile. Docker is
                       still preinstalled for your own containers.
                     </>
                   ) : frigateBlockedTag ? (
@@ -648,11 +712,16 @@ export function FirstBootSettings({
 
               <div className="space-y-4 border-t border-line pt-4">
                 <Switch
-                  checked={device.supportsKismet && config.kismet.enabled}
-                  disabled={!device.supportsKismet}
+                  checked={kismetAvailable && config.kismet.enabled}
+                  disabled={!kismetAvailable}
                   onChange={(enabled) => setKismet({ enabled })}
                   description={
-                    !device.supportsKismet ? (
+                    distro === "arch" ? (
+                      <>
+                        Currently Debian-only (<code>examples/kismet/setup.sh</code> installs from the Debian Kismet APT
+                        repository).
+                      </>
+                    ) : !device.supportsKismet ? (
                       <>Unavailable on {device.name} ({device.codename}).</>
                     ) : (
                       "Installs upstream Kismet over your Wi-Fi or Ethernet connection on first boot, after SSH is up. Passive observation and defensive WIDS only (no packet capture)."
@@ -665,7 +734,7 @@ export function FirstBootSettings({
                   Kismet is a third-party GPL-2.0 project, not affiliated with headless-phone. No Kismet binaries are
                   redistributed here.
                 </p>
-                {device.supportsKismet && config.kismet.enabled && (
+                {kismetAvailable && config.kismet.enabled && (
                   <div className="space-y-4">
                     <Field
                       id="cfg-kismet-access"

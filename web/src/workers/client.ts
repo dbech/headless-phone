@@ -3,7 +3,7 @@
  */
 
 import type { NoCloudSeedFiles } from "../config/seed";
-import type { DevicePartitionLimits } from "../types/devices";
+import type { DevicePartitionLimits, Distro } from "../types/devices";
 import type {
   BootBundleResult,
   UserdataPrepareResult,
@@ -117,6 +117,7 @@ export class ImagePipelineClient {
       maxLogicalBytes: number;
       maxDownloadSize: number;
       expectedDevice?: string;
+      expectedDistro: Distro;
       seedFiles?: NoCloudSeedFiles;
       seedAccountCheck?: { username: string; hasCredentials: boolean };
       requireFrigateCaps?: { internalCamera: boolean; pinnedRef?: string; deviceSoc?: string };
@@ -130,6 +131,7 @@ export class ImagePipelineClient {
         maxLogicalBytes: params.maxLogicalBytes,
         maxDownloadSize: params.maxDownloadSize,
         expectedDevice: params.expectedDevice,
+        expectedDistro: params.expectedDistro,
         seedFiles: params.seedFiles,
         seedAccountCheck: params.seedAccountCheck,
         requireFrigateCaps: params.requireFrigateCaps,

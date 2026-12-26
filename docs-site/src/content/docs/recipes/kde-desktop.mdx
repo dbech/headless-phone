@@ -1,0 +1,106 @@
+---
+title: KDE Plasma Desktop (Arch)
+description: An optional example that turns a display-enabled Arch Linux ARM device, such as the Redmi Pad SE (xun), into a KDE Plasma tablet or desktop, and back to headless.
+---
+
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+`headless-phone` is headless by default, on every device and on both operating systems. What you put on top is up to you: **it's your space, and this is one example.** [`examples/kde-desktop/`](https://github.com/dbech/headless-phone/tree/master/examples/kde-desktop) turns an Arch Linux ARM device with a working screen, like the Redmi Pad SE (`xun`), into a KDE Plasma tablet or desktop with upstream Arch packages.
+
+The drivers for the screen, touchscreen and sensors are part of the base system, so you can just as well install another desktop, or none.
+
+<Aside type="caution" title="Experimental">
+  The package list and KDE settings come from sto0ka's Arch port for `xun`. `examples/kde-desktop/setup.sh` has been verified on one 8 GB tablet with the Huaxing panel (from a `fastboot boot` rootfs: Plasma reached desktop with autologin, 0 failed units, and hand-verified touch and auto-rotation; `--no-autologin` verified touch login via Breeze + `plasma-keyboard` and `/var/lib/sddm/.config/kwinoutputconfig.json`). The BOE panel and 4/6 GB models have not been tested yet, and Arch Linux ARM on `xun` remains experimental.
+</Aside>
+
+## Before You Start
+
+- **Arch Linux ARM** from this project, on a device whose screen works. The script refuses to run on Debian.
+- An existing user other than `root`, a network connection and a few GB of free space.
+
+## Install on the Device
+
+<Steps>
+
+1. **Get the repository**
+
+   ```bash
+   sudo pacman -Syu --needed git
+   git clone https://github.com/dbech/headless-phone.git
+   cd headless-phone
+   ```
+
+2. **Preview the changes**
+
+   ```bash
+   sudo bash examples/kde-desktop/setup.sh --dry-run
+   ```
+
+3. **Install and reboot**
+
+   ```bash
+   sudo bash examples/kde-desktop/setup.sh
+   sudo reboot
+   ```
+
+</Steps>
+
+| Option | What it does |
+|---|---|
+| `--user NAME` | Desktop user. Default: the name in `/etc/headless-phone/factory-user`, or `admin` |
+| `--autologin` | Start Plasma without asking for a password (default) |
+| `--no-autologin` | Show the SDDM login screen with an on-screen keyboard |
+| `--force` | Replace KDE settings that differ. The old files are kept as numbered backups (`kwinrc.~1~`) |
+| `--dry-run` | Print what would be done and change nothing |
+| `--uninstall` | Go back to headless |
+
+<Aside type="caution" title="Autologin means no password">
+  The example also turns the lock screen off. With autologin, **anyone who holds the device can use it as that user**. If that matters, use `--no-autologin` and turn the lock screen on in System Settings.
+</Aside>
+
+## Install from the WebUSB Installer
+
+The [WebUSB installer](/getting-started/web-installer/) can set this up on first boot:
+
+1. Turn on **Show experimental devices** under **Image options**, select the Redmi Pad SE and choose **Arch Linux ARM** as the operating system.
+2. Set up Wi-Fi, because the packages are downloaded on the device.
+3. Under **More options → Workloads**, turn on **KDE Plasma desktop (example)**.
+
+The installer pins a release tag or commit that contains the example, together with the SHA-256 of its source archive. The device downloads and checks that archive after its first boot. **Automatic sign-in is off by default here**, unlike in the script.
+
+Follow the installation over SSH, then reboot to start Plasma:
+
+```bash
+journalctl -fu kde-desktop-bootstrap.service
+sudo reboot
+```
+
+## What It Changes
+
+- **Packages:** updates the system and installs the packages in [`packages-arch.txt`](https://github.com/dbech/headless-phone/blob/master/examples/kde-desktop/packages-arch.txt) with `pacman -Syu`.
+- **Login:** configures SDDM for Wayland (Breeze theme + `kwin_wayland ... --inputmethod plasma-keyboard`) in `/etc/sddm.conf.d/10-headless-kde.conf`, copies `kwinoutputconfig.json` to `/var/lib/sddm/.config/kwinoutputconfig.json` (owned by `sddm`) so the login screen matches the tablet's orientation, enables `sddm.service`, and boots to `graphical.target`.
+- **Screen:** runs `display-ctl default on`. Without it, the screen is turned off at every boot.
+- **Rotation:** enables `iio-sensor-proxy.service`. On Qualcomm devices that have it, it also enables `hexagonrpcd`, which gives the sensor processor its files.
+- **KDE settings:** copies tablet defaults to `/etc/skel/.config` and `~/.config`: touch mode, on-screen keyboard, no lock screen and no automatic suspend. Files that already exist are kept, unless you pass `--force`.
+
+`os-upgrade` does not touch `/etc/sddm.conf.d/` or your KDE settings.
+
+### On a Device Other Than `xun`
+
+- `kwinoutputconfig.json` describes the panel of `xun`: `DSI-1`, 1200×1920, mounted upside down, scale 1.5. Delete `~/.config/kwinoutputconfig.json` or set the screen up in System Settings.
+- `kwinrc` turns tablet mode on. Remove `TabletMode=on` if you use a keyboard and mouse.
+
+## Back to Headless
+
+```bash
+sudo bash examples/kde-desktop/setup.sh --uninstall
+sudo reboot
+```
+
+This disables SDDM, removes its configuration and the unchanged files in `/etc/skel` and `/var/lib/sddm/.config/kwinoutputconfig.json`, turns the screen off at boot and restores `multi-user.target`. Packages, your files and `~/.config` stay.
+
+To remove the main packages as well, check the list that `pacman` shows before you confirm:
+
+```bash
+sudo pacman -Rns plasma-desktop plasma-workspace sddm sddm-kcm
+```

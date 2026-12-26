@@ -1,0 +1,90 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: headless-phone <headless-phone@local>
+Date: Wed, 23 Dec 2026 15:00:00 +0100
+Subject: [PATCH 14/14] arm64: dts: qcom: sm6225-xun: add Xiaomi ABL
+ compatibility nodes
+
+Downstream only, not for upstream Linux.
+
+- /memory: placeholder that the boot shim (devices/xun/shim) fills with the
+  RAM map of the bootloader, so one image fits the 4, 6 and 8 GB models.
+- qcom,msm-id, qcom,board-id, /chosen, /ddr-regions, /firmware and the timer
+  label: for a DTB that ABL picks from vendor_boot and merges with dtbo.
+---
+ arch/arm64/boot/dts/qcom/sm6225-xiaomi-xun.dts | 61 ++++++++++++++++++++++++++
+ 1 file changed, 61 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm6225-xiaomi-xun.dts b/arch/arm64/boot/dts/qcom/sm6225-xiaomi-xun.dts
+index 565dea61f..33e28a461 100644
+--- a/arch/arm64/boot/dts/qcom/sm6225-xiaomi-xun.dts
++++ b/arch/arm64/boot/dts/qcom/sm6225-xiaomi-xun.dts
+@@ -31,6 +31,67 @@
+ 	model = "Xiaomi Redmi Pad SE";
+ 	compatible = "xiaomi,xun", "qcom,sm6225";
+ 	chassis-type = "tablet";
++	qcom,msm-id = <0x206 0x10000>;
++	qcom,board-id = <0x00 0x00>;
++	/delete-node/ memory@80000000;
++
++	/*
++	 * The boot shim overwrites this with the RAM map from the bootloader,
++	 * which knows the 4/6/8 GB models apart; the empty entries make room for
++	 * it. The two real ones exist on every model. Do not extend the first:
++	 * 0x7bb00000 and up is not ours, and using it hangs the CPUs.
++	 */
++	memory@40000000 {
++		device_type = "memory";
++		reg = <0x0 0x40000000 0x0 0x3bb00000>,
++		      <0x0 0x80000000 0x0 0x40000000>,
++		      <0x0 0x0 0x0 0x0>, <0x0 0x0 0x0 0x0>,
++		      <0x0 0x0 0x0 0x0>, <0x0 0x0 0x0 0x0>,
++		      <0x0 0x0 0x0 0x0>, <0x0 0x0 0x0 0x0>;
++	};
++
++	chosen {
++		bootargs = "";
++	};
++
++	ddr-regions {
++	};
++
++	arch_timer: timer {
++	};
++
++	firmware: firmware {
++		/*
++		 * Pre-declare /firmware/qcom_scm disabled so any bootloader/hypervisor
++		 * overlay targeting &firmware applies cleanly without colliding with
++		 * mainline /firmware/scm.
++		 */
++		qcom_scm {
++			status = "disabled";
++		};
++
++		android {
++			compatible = "android,firmware";
++
++			vbmeta {
++				compatible = "android,vbmeta";
++				parts = "vbmeta,boot,init_boot,system,vendor,dtbo,recovery";
++			};
++
++			fstab {
++				compatible = "android,fstab";
++
++				vendor {
++					compatible = "android,vendor";
++					dev = "/dev/block/platform/soc/4744000.sdhci/by-name/vendor";
++					type = "erofs";
++					mnt_flags = "ro";
++					fsmgr_flags = "wait,slotselect,avb";
++					status = "ok";
++				};
++			};
++		};
++	};
+ 
+ 	aliases {
+ 		serial0 = &uart4;
+-- 
+2.43.0

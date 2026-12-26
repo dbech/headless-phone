@@ -1,10 +1,10 @@
 /**
  * Cloud-init NoCloud seed generator matching tools/mkconfig.py semantics plus
  * timezone, Wi-Fi regulatory-domain / WPA3 SAE, numeric charge-limit.conf, and
- * capability-gated non-blocking Frigate NVR / Kismet RF Observer first-boot bootstraps.
+ * capability-gated Frigate, Kismet and KDE Plasma first-boot bootstraps.
  */
 
-import { isTensorFrigateSoc } from "../types/devices";
+import { isTensorFrigateSoc, type Distro } from "../types/devices";
 import { sha256 } from "@noble/hashes/sha256";
 import { bytesToHex } from "@noble/hashes/utils";
 import {
@@ -296,7 +296,7 @@ function buildFrigateServiceUnit(): string {
   return [
     "[Unit]",
     "Description=Optional headless-phone Frigate NVR example first-boot setup",
-    "After=network-online.target ssh.service docker.service mount-vendor.service headless-mount-vendor.service",
+    "After=network-online.target ssh.service sshd.service docker.service mount-vendor.service headless-mount-vendor.service",
     "Wants=network-online.target",
     "ConditionPathExists=!/var/lib/headless-phone/frigate-bootstrap-done",
     "",
@@ -585,7 +585,7 @@ function buildKismetServiceUnit(): string {
   return [
     "[Unit]",
     "Description=Optional headless-phone Kismet RF Observer & WIDS example first-boot setup",
-    "After=network-online.target ssh.service mount-vendor.service headless-mount-vendor.service",
+    "After=network-online.target ssh.service sshd.service mount-vendor.service headless-mount-vendor.service",
     "Wants=network-online.target",
     "ConditionPathExists=!/var/lib/headless-phone/kismet-bootstrap-done",
     "",
@@ -644,15 +644,117 @@ function buildKismetTimerUnit(): string {
   ].join("\n") + "\n";
 }
 
+// GKeyFile interprets backslash escapes and strips leading whitespace.
+function keyfileString(value: string): string {
+  return value.replace(/\\/g, "\\\\").replace(/^ /, "\\s").replace(/ $/, "\\s");
+}
+
+function buildNetworkManagerProfile(cfg: HeadlessConfig, wifi: boolean, dns: string[], mask: boolean) {
+  const ap = wifi && cfg.wifiMode === "ap";
+  const id = wifi ? (ap ? "headless-wifi-ap" : "headless-wifi") : "headless-wired";
+  const lines = [
+    "# Managed by headless-phone first-boot cloud-init seed.",
+    "",
+    "[connection]",
+    `id=${id}`,
+    wifi ? "type=wifi" : "type=ethernet",
+    ...(wifi ? ["interface-name=wlan0"] : []),
+    "autoconnect=true",
+    `autoconnect-priority=${ap ? 20 : wifi ? 10 : 100}`,
+  ];
+  if (wifi) {
+    const ssid = cfg.wifiSsid.trim();
+    // Match mkconfig.py's unambiguous ASCII subset. Encode other SSIDs as UTF-8 bytes.
+    const encoded = /^(?=.*[A-Za-z])[A-Za-z0-9._:@+-](?:[A-Za-z0-9 ._:@+-]*[A-Za-z0-9._:@+-])?$/.test(ssid)
+      ? ssid
+      : Array.from(new TextEncoder().encode(ssid)).join(";") + ";";
+    lines.push("", "[wifi]", ap ? "mode=ap" : "mode=infrastructure");
+    if (ap) lines.push(`band=${cfg.wifiApBand === "5ghz" ? "a" : "bg"}`);
+    lines.push(`ssid=${encoded}`);
+    if (cfg.wifiSecurity !== "open") {
+      lines.push("", "[wifi-security]");
+      if (cfg.wifiSecurity === "wpa3") {
+        lines.push("key-mgmt=sae", "pmf=3");
+      } else {
+        lines.push("key-mgmt=wpa-psk"); // Preserve device-specific PMF defaults.
+        if (ap) lines.push("proto=rsn;", "pairwise=ccmp;", "group=ccmp;");
+      }
+      lines.push(`psk=${mask ? "••••••••" : keyfileString(cfg.wifiPsk)}`);
+    }
+  }
+  if (!wifi) lines.push("", "[match]", "interface-name=en*;eth*;");
+  lines.push("", "[ipv4]");
+  if (ap) {
+    const parsed = parseApIpv4Cidr(cfg.wifiApIpCidr);
+    if (!parsed.ok) throw new Error(parsed.error);
+    lines.push("method=shared", `address1=${parsed.value.cidr}`);
+  } else if (!wifi || cfg.staticIpTarget === "wifi") {
+    const gateway = cfg.gateway.trim();
+    lines.push("method=manual", `address1=${cfg.staticIpCidr.trim()}${gateway ? "," + gateway : ""}`);
+    if (dns.length) lines.push(`dns=${dns.join(";")};`);
+  } else {
+    lines.push("method=auto");
+  }
+  lines.push("", "[ipv6]", ap ? "method=disabled" : "method=auto");
+  return {
+    path: `/etc/NetworkManager/system-connections/${id}.nmconnection`,
+    permissions: "0600",
+    owner: "root:root",
+    content: lines.join("\n") + "\n",
+  };
+}
+
+function buildKdeDesktopBootstrap(preset: HeadlessConfig["kdeDesktop"], user: string) {
+  const name = "kde-desktop-bootstrap";
+  const stamp = `/var/lib/headless-phone/${name}-done`;
+  const script = [
+    "#!/bin/bash",
+    "set -euo pipefail",
+    `STAMP="${stamp}"`,
+    '[[ ! -e "$STAMP" ]] || exit 0',
+    'TMP_DIR="$(mktemp -d)"',
+    "trap 'rm -rf -- \"$TMP_DIR\"' EXIT",
+    `ARCHIVE_URL="https://github.com/dbech/headless-phone/archive/${preset.pinnedRef.trim()}.tar.gz"`,
+    `EXPECTED_SHA256="${preset.pinnedArchiveSha256.trim().toLowerCase()}"`,
+    'curl -fsSL --retry 3 --connect-timeout 10 --max-time 120 "$ARCHIVE_URL" -o "$TMP_DIR/repo.tar.gz"',
+    'echo "$EXPECTED_SHA256  $TMP_DIR/repo.tar.gz" | sha256sum -c -',
+    'tar -xzf "$TMP_DIR/repo.tar.gz" -C "$TMP_DIR" --strip-components=1',
+    `bash "\${TMP_DIR}/examples/kde-desktop/setup.sh" --user ${user} ${preset.autologin ? "--autologin" : "--no-autologin"}`,
+    "install -d -m 0755 /var/lib/headless-phone",
+    'touch "$STAMP"',
+  ];
+  const unit = ["[Unit]", "Description=Install KDE Plasma desktop example", `ConditionPathExists=!${stamp}`];
+  const service = [
+    ...unit,
+    "Wants=network-online.target",
+    "After=network-online.target ssh.service sshd.service",
+    "",
+    "[Service]",
+    "Type=oneshot",
+    `ExecStart=/usr/local/sbin/${name}`,
+  ];
+  const timer = [...unit, "", "[Timer]", "OnBootSec=10s", `Unit=${name}.service`, "", "[Install]", "WantedBy=timers.target"];
+  const file = (path: string, lines: string[], permissions = "0644") =>
+    ({ path, owner: "root:root", permissions, content: lines.join("\n") + "\n" });
+  return [
+    file(`/usr/local/sbin/${name}`, script, "0755"),
+    file(`/etc/systemd/system/${name}.service`, service),
+    file(`/etc/systemd/system/${name}.timer`, timer),
+  ];
+}
+
 export function buildNoCloudSeed(
   cfg: HeadlessConfig,
   options?: {
     instanceId?: string;
+    deviceCodename?: string;
     deviceSoc?: string;
     allowedCameraIds?: string[];
     frigateSupported?: boolean;
     frigateInternalCameraSupported?: boolean;
     kismetSupported?: boolean;
+    distro?: Distro;
+    kdeDesktopSupported?: boolean;
     supportsChargeLimit?: boolean;
     selectedReleaseTag?: string | null;
     imageFactoryUser?: string | null;
@@ -661,11 +763,14 @@ export function buildNoCloudSeed(
   }
 ): NoCloudSeedFiles {
   const validation = validateHeadlessConfig(cfg, {
+    deviceCodename: options?.deviceCodename,
     deviceSoc: options?.deviceSoc,
     allowedCameraIds: options?.allowedCameraIds,
     frigateSupported: options?.frigateSupported,
     frigateInternalCameraSupported: options?.frigateInternalCameraSupported,
     kismetSupported: options?.kismetSupported,
+    distro: options?.distro,
+    kdeDesktopSupported: options?.kdeDesktopSupported,
     selectedReleaseTag: options?.selectedReleaseTag,
     imageFactoryUser: options?.imageFactoryUser,
     rootfsCliLayout: options?.rootfsCliLayout,
@@ -706,7 +811,11 @@ export function buildNoCloudSeed(
   ud.push(`ssh_pwauth: ${cfg.disablePasswordAuth ? "false" : "true"}`);
   ud.push("users:");
   ud.push(`  - name: ${yamlScalar(username)}`);
-  ud.push("    groups: [sudo, dialout, plugdev]");
+  const arch = options?.distro === "arch";
+  // Docker is optional on custom Arch builds. Add its group below only when installed, like mkconfig.py.
+  ud.push(arch
+    ? "    groups: [wheel, dialout, plugdev, kvm, audio, video, render, input]"
+    : "    groups: [sudo, dialout, plugdev]");
   ud.push("    shell: /bin/bash");
   ud.push("    sudo: ALL=(ALL) NOPASSWD:ALL");
   ud.push(`    lock_passwd: ${lockFactory ? "true" : "false"}`);
@@ -756,7 +865,26 @@ export function buildNoCloudSeed(
     });
   }
 
-  if (hasWifiAp) {
+  const nmProfiles: string[] = [];
+  const country = hasWifi ? cfg.wifiCountry.trim().toUpperCase() : "";
+  if (arch) {
+    if (cfg.staticIpTarget === "wired") {
+      writeFiles.push(buildNetworkManagerProfile(cfg, false, validation.parsedDns, mask));
+      nmProfiles.push("headless-wired");
+    }
+    if (hasWifi) {
+      writeFiles.push(buildNetworkManagerProfile(cfg, true, validation.parsedDns, mask));
+      nmProfiles.push(hasWifiAp ? "headless-wifi-ap" : "headless-wifi");
+    }
+    if (country) {
+      writeFiles.push({
+        path: "/etc/modprobe.d/90-headless-regdom.conf",
+        owner: "root:root",
+        permissions: "0644",
+        content: `options cfg80211 ieee80211_regdom=${country}\n`,
+      });
+    }
+  } else if (hasWifiAp) {
     writeFiles.push({
       path: "/etc/headless-phone/wifi-ap-wpa.conf",
       permissions: "0600",
@@ -819,6 +947,8 @@ export function buildNoCloudSeed(
     });
   }
 
+  if (cfg.kdeDesktop.enabled) writeFiles.push(...buildKdeDesktopBootstrap(cfg.kdeDesktop, username));
+
   if (writeFiles.length > 0) {
     ud.push("write_files:");
     for (const wf of writeFiles) {
@@ -831,10 +961,21 @@ export function buildNoCloudSeed(
     }
   }
 
+  const groups = arch ? "wheel dialout plugdev docker kvm audio video render input" : "docker kvm audio video render";
   const runcmd: string[] = [
-    `for g in docker kvm audio video render; do if getent group "$g" >/dev/null; then usermod -aG "$g" ${username}; fi; done`,
+    `for g in ${groups}; do if getent group "$g" >/dev/null; then usermod -aG "$g" ${username}; fi; done`,
   ];
-  if (hasWifiAp) {
+  if (arch) {
+    if (hasWifi) runcmd.push("rfkill unblock wifi 2>/dev/null || true");
+    if (country) runcmd.push(`iw reg set ${country} 2>/dev/null || true`);
+    if (nmProfiles.length) {
+      runcmd.push("nmcli connection reload 2>/dev/null || true");
+      for (const name of nmProfiles) runcmd.push(`nmcli --wait 0 connection up id ${name} 2>/dev/null || true`);
+    }
+    runcmd.push(
+      "systemctl try-reload-or-restart sshd.service 2>/dev/null || systemctl try-reload-or-restart ssh.service 2>/dev/null || true"
+    );
+  } else if (hasWifiAp) {
     runcmd.push(
       "systemctl daemon-reload && (networkctl reload 2>/dev/null || true) && (networkctl reconfigure wlan0 2>/dev/null || true) && systemctl enable --now --no-block headless-wifi-ap.service"
     );
@@ -842,6 +983,7 @@ export function buildNoCloudSeed(
   const enabledTimers: string[] = [];
   if (cfg.frigate.enabled) enabledTimers.push("frigate-bootstrap.timer");
   if (cfg.kismet.enabled) enabledTimers.push("kismet-bootstrap.timer");
+  if (cfg.kdeDesktop.enabled) enabledTimers.push("kde-desktop-bootstrap.timer");
   if (enabledTimers.length > 0) {
     runcmd.push(`systemctl daemon-reload && systemctl enable --now --no-block ${enabledTimers.join(" ")}`);
   }
@@ -861,7 +1003,10 @@ export function buildNoCloudSeed(
   // so cloud-init never falls back to generating an auto-DHCP profile on wlan0/dummy0.
   const hasStatic = cfg.staticIpTarget !== "none" && Boolean(cfg.staticIpCidr.trim());
 
-  if (hasWifiClient || hasWifiAp || hasStatic) {
+  if (arch) {
+    // Stop cloud-init from creating a competing auto-DHCP connection.
+    if (nmProfiles.length) files["network-config"] = "config: disabled\n";
+  } else if (hasWifiClient || hasWifiAp || hasStatic) {
     const nc: string[] = ["version: 2", "renderer: networkd", "ethernets:"];
     const wiredStanzas: Array<{ name: string; pattern: "en*" | "eth*" }> = [
       { name: "wired-en", pattern: "en*" },

@@ -87,3 +87,6 @@ CONFIG_USB_CONFIGFS_NCM=y
 
 # --- Allow selinux=0 boot parameter until a Debian policy exists ---
 CONFIG_SECURITY_SELINUX_BOOTPARAM=y
+
+# --- Landlock LSM (required by Arch pacman >= 7.0 download sandbox) ---
+CONFIG_SECURITY_LANDLOCK=y

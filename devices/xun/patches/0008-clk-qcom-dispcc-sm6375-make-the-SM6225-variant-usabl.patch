@@ -1,0 +1,86 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: sto0ka <86135501+sto0ka@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 16:57:22 +0800
+Subject: [PATCH 8/14] clk: qcom: dispcc-sm6375: make the SM6225 variant usable
+
+The SM6225 display clock controller is handled by the SM6375 driver, but the
+driver was never built for it and its compatible was compiled out when the
+option was =m. The sleep and XO branches also lacked their halt register, so
+enabling them polled offset 0.
+---
+ drivers/clk/qcom/Makefile        |  2 +-
+ drivers/clk/qcom/dispcc-sm6375.c | 10 ++++++----
+ 2 files changed, 7 insertions(+), 5 deletions(-)
+
+diff --git a/drivers/clk/qcom/Makefile b/drivers/clk/qcom/Makefile
+index c97718827..861446cdc 100644
+--- a/drivers/clk/qcom/Makefile
++++ b/drivers/clk/qcom/Makefile
+@@ -160,7 +160,7 @@ obj-$(CONFIG_SM_CAMCC_MILOS) += camcc-milos.o
+ obj-$(CONFIG_SM_DISPCC_4450) += dispcc-sm4450.o
+ obj-$(CONFIG_SM_DISPCC_6115) += dispcc-sm6115.o
+ obj-$(CONFIG_SM_DISPCC_6125) += dispcc-sm6125.o
+-#obj-$(CONFIG_SM_DISPCC_6225) += dispcc-sm6225.o
++obj-$(CONFIG_SM_DISPCC_6225) += dispcc-sm6375.o
+ obj-$(CONFIG_SM_DISPCC_6350) += dispcc-sm6350.o
+ obj-$(CONFIG_SM_DISPCC_6375) += dispcc-sm6375.o
+ obj-$(CONFIG_SM_DISPCC_7150) += dispcc-sm7150.o
+diff --git a/drivers/clk/qcom/dispcc-sm6375.c b/drivers/clk/qcom/dispcc-sm6375.c
+index de118b17a..54fb3efad 100644
+--- a/drivers/clk/qcom/dispcc-sm6375.c
++++ b/drivers/clk/qcom/dispcc-sm6375.c
+@@ -477,6 +477,7 @@ static struct clk_branch disp_cc_mdss_vsync_clk = {
+ };
+ 
+ static struct clk_branch disp_cc_sleep_clk = {
++	.halt_reg = 0x5004,
+ 	.halt_check = BRANCH_HALT,
+ 	.clkr = {
+ 		.enable_reg = 0x5004,
+@@ -490,6 +491,7 @@ static struct clk_branch disp_cc_sleep_clk = {
+ };
+ 
+ static struct clk_branch disp_cc_xo_clk = {
++	.halt_reg = 0x5008,
+ 	.halt_check = BRANCH_HALT,
+ 	.clkr = {
+ 		.enable_reg = 0x5008,
+@@ -567,7 +569,7 @@ static const struct qcom_cc_desc disp_cc_sm6375_desc = {
+ 	.num_gdscs = ARRAY_SIZE(disp_cc_sm6375_gdscs),
+ };
+ 
+-#if CONFIG_SM_DISPCC_6225
++#if IS_ENABLED(CONFIG_SM_DISPCC_6225)
+ static const struct qcom_cc_desc disp_cc_sm6225_desc = {
+ 	.config = &disp_cc_sm6375_regmap_config,
+ 	.clks = disp_cc_sm6375_clocks,
+@@ -581,7 +583,7 @@ static const struct qcom_cc_desc disp_cc_sm6225_desc = {
+ 
+ static const struct of_device_id disp_cc_sm6375_match_table[] = {
+ 	{ .compatible = "qcom,sm6375-dispcc" },
+-#if CONFIG_SM_DISPCC_6225
++#if IS_ENABLED(CONFIG_SM_DISPCC_6225)
+ 	{ .compatible = "qcom,sm6225-dispcc" },
+ #endif
+ 	{ }
+@@ -593,7 +595,7 @@ static int disp_cc_sm6375_probe(struct platform_device *pdev)
+ 	struct regmap *regmap;
+ 	const struct qcom_cc_desc *desc = &disp_cc_sm6375_desc;
+ 
+-#if CONFIG_SM_DISPCC_6225
++#if IS_ENABLED(CONFIG_SM_DISPCC_6225)
+ 	if (of_device_is_compatible(pdev->dev.of_node, "qcom,sm6225-dispcc"))
+ 		desc = &disp_cc_sm6225_desc;
+ #endif
+@@ -604,7 +606,7 @@ static int disp_cc_sm6375_probe(struct platform_device *pdev)
+ 
+ 	clk_lucid_pll_configure(&disp_cc_pll0, regmap, &disp_cc_pll0_config);
+ 
+-#if CONFIG_SM_DISPCC_6225
++#if IS_ENABLED(CONFIG_SM_DISPCC_6225)
+ 	if (desc == &disp_cc_sm6225_desc) {
+ 		regmap_update_bits(regmap, 0x5004, BIT(0), BIT(0));
+ 		regmap_update_bits(regmap, 0x5008, BIT(0), BIT(0));
+-- 
+2.56.1
+

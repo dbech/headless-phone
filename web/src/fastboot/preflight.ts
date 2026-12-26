@@ -13,8 +13,10 @@
 
 import {
   getAcceptedFastbootProducts,
+  isExperimentalArchInstall,
   matchesDeviceProduct,
   type DeviceProfile,
+  type Distro,
 } from "../types/devices";
 import {
   assertValidBootImageSet,
@@ -37,6 +39,10 @@ export interface SlotStatus {
 export interface PreflightReport {
   /** Target device profile codename this report was evaluated against. */
   deviceCodename: string;
+  /** Selected OS distro this report was evaluated against. */
+  distro: Distro;
+  /** Whether the install is boot-only (keeps existing rootfs untouched). */
+  bootOnly: boolean;
   /** Monotonic WebUSB session identifier bound to the connected device handle. */
   usbSessionId: number;
   product: string;
@@ -105,6 +111,8 @@ export function predictFallbackHostname(codename: string, serialno: string): str
 
 export interface PreflightEvalInput {
   device: DeviceProfile;
+  distro?: Distro;
+  bootOnly?: boolean;
   usbSessionId?: number;
   product: string;
   isUserspace: boolean;
@@ -129,6 +137,9 @@ export function requiredBootPartitionsForSlot(
 
 export function evaluatePreflight(input: PreflightEvalInput): PreflightReport {
   const { device } = input;
+  const effectiveDistro: Distro = input.distro ?? "debian";
+  const effectiveBootOnly = Boolean(input.bootOnly);
+  const experimentalArchRootfs = isExperimentalArchInstall(device, effectiveDistro, effectiveBootOnly);
   const baseBlockingErrors: string[] = [];
   const warnings: string[] = [];
   const product = input.product.trim();
@@ -156,7 +167,9 @@ export function evaluatePreflight(input: PreflightEvalInput): PreflightReport {
     const unlockHint =
       device.usbVendorId === "0fce"
         ? "Unlock the bootloader with Sony's unlock code (`fastboot oem unlock 0x<KEY>`) first."
-        : "Enable OEM unlocking in Android Developer Options and run `fastboot flashing unlock` first.";
+        : device.codename === "xun"
+          ? "Enable OEM unlocking in Android Developer Options and unlock the bootloader via Xiaomi Mi Unlock first."
+          : "Enable OEM unlocking in Android Developer Options and run `fastboot flashing unlock` first.";
     baseBlockingErrors.push(`Bootloader is locked (unlocked != yes). ${unlockHint}`);
   }
 
@@ -178,9 +191,25 @@ export function evaluatePreflight(input: PreflightEvalInput): PreflightReport {
     }
   }
 
-  const recommendedSlot: SlotName = device.preferDefaultSlot
-    ? device.defaultSlot
-    : (input.currentSlot ?? device.defaultSlot);
+  let recommendedSlot: SlotName;
+  if (device.preferDefaultSlot) {
+    recommendedSlot = device.defaultSlot;
+  } else if (device.preferInactiveSlot && input.currentSlot) {
+    const inactive = input.currentSlot === "a" ? "b" : "a";
+    const activeSuccess = input.slots[input.currentSlot]?.successful?.trim().toLowerCase();
+    const inactiveSuccess = input.slots[inactive]?.successful?.trim().toLowerCase();
+    // Stage 1 leaves its slot explicitly unsuccessful. Missing metadata cannot establish that.
+    if (![activeSuccess, inactiveSuccess].every((value) => value === "yes" || value === "no")) {
+      recommendedSlot = inactive;
+      warnings.push(
+        "Fastboot slot-successful metadata was unavailable for one or both slots. Verify which slot holds stock Android before flashing. Keep that fallback slot untouched."
+      );
+    } else {
+      recommendedSlot = activeSuccess === "no" ? input.currentSlot : inactive;
+    }
+  } else {
+    recommendedSlot = input.currentSlot ?? device.defaultSlot;
+  }
   const blockingErrors = [...baseBlockingErrors, ...slotPartitionErrors[recommendedSlot]];
 
   let bootloaderAllowlistStatus: PreflightReport["bootloaderAllowlistStatus"];
@@ -207,10 +236,17 @@ export function evaluatePreflight(input: PreflightEvalInput): PreflightReport {
         `${slotDesc} bootloader (${input.versionBootloader || "unknown"}) isn't on the tested list (${device.allowedBootloaders.join(", ")}). If the installed slot boots an untested bootloader, automatic boot-success marking won't run and the phone may fail to boot or roll back after a few reboots. Update to a supported firmware version (or verify the target slot's bootloader) and reconnect to re-check before installing.`
       );
     }
+    if (experimentalArchRootfs && device.verificationStatus === "verified") {
+      warnings.push(
+        `Arch Linux ARM on ${device.name} (${device.codename}) is experimental and ships with automatic boot-success marking disabled (BOOTCTRL_BACKEND=none). Reboots will count down slot retries until marked successful manually.`
+      );
+    }
   }
 
   return {
     deviceCodename: device.codename,
+    distro: effectiveDistro,
+    bootOnly: effectiveBootOnly,
     usbSessionId: input.usbSessionId ?? 0,
     product,
     isUserspace: input.isUserspace,
@@ -245,7 +281,9 @@ export function getPreflightBlockingErrorsForSlot(report: PreflightReport, targe
 
 export async function runFastbootPreflight(
   client: WebUsbFastbootClient,
-  device: DeviceProfile
+  device: DeviceProfile,
+  distro: Distro = "debian",
+  bootOnly = false
 ): Promise<PreflightReport> {
   const usbSessionId = client.sessionId;
   const product = (await client.getVar("product")) ?? "";
@@ -293,6 +331,8 @@ export async function runFastbootPreflight(
 
   return evaluatePreflight({
     device,
+    distro,
+    bootOnly,
     usbSessionId,
     product,
     isUserspace,

@@ -128,8 +128,10 @@ SYSTEM_DENYLIST_EXACT: frozenset[str] = frozenset(
         "/etc/sudoers",
         "/etc/headless-phone/charge-limit.conf",
         "/etc/headless-phone/brownout-guard.conf",
+        "/etc/headless-phone/display.conf",
         "/etc/headless-phone/update.conf",
         "/etc/headless-phone/factory-user",
+        "/etc/headless-phone/distro",
         "/etc/headless-phone/wifi-ap-wpa.conf",
         "/etc/ssh/sshd_config.d/00-headless-factory-lock-fail.conf",
         "/etc/systemd/network/05-headless-wifi-ap.network",
@@ -144,6 +146,9 @@ SYSTEM_DENYLIST_PREFIXES: tuple[str, ...] = (
     "/var/lib/cloud/",
     "/var/lib/headless-phone/",
     "/etc/netplan/",
+    "/etc/NetworkManager/system-connections/",
+    "/etc/sddm.conf.d/",
+    "/etc/systemd/system/kde-desktop-",
     "/etc/ssh/ssh_host_",
     "/etc/systemd/system/frigate-",
     "/etc/systemd/system/headless-frigate-",
@@ -395,7 +400,27 @@ _KNOWN_DEVICE_BOOT_PROFILES: dict[str, tuple[int, tuple[str, ...], tuple[str, ..
     "pdx223": (4, ("boot", "vendor_boot", "dtbo"), ("firmware", "arch_timer", "tlmm")),
     "rango": (4, ("boot", "init_boot", "vendor_boot", "vendor_kernel_boot", "dtbo"), ()),
     "flame": (2, ("boot", "dtbo"), ("tlmm",)),
+    "xun": (4, ("boot", "init_boot", "vendor_boot", "dtbo"), ("firmware", "arch_timer", "tlmm")),
 }
+
+
+def read_distro(ctx: UpdateContext) -> str:
+    """Only legacy Debian installations lack a distro marker."""
+    path = ctx.root_dir / "etc/headless-phone/distro"
+    try:
+        distro = path.read_text(encoding="utf-8").strip()
+    except FileNotFoundError:
+        return "debian"
+    except (OSError, UnicodeError) as exc:
+        raise UpdateError(f"cannot read {path}: {exc}") from exc
+    if distro not in ("debian", "arch"):
+        raise UpdateError(f"unsupported distro in {path}: {distro!r}")
+    return distro
+
+
+def system_bundle_name(ctx: UpdateContext, device: str) -> str:
+    suffix = "-arch" if read_distro(ctx) == "arch" else ""
+    return f"headless-phone-system-{device}{suffix}.tar.zst"
 
 
 def read_device_info(ctx: UpdateContext) -> dict[str, str]:
@@ -1210,7 +1235,7 @@ def resolve_zstd_cmd(ctx: UpdateContext) -> list[str]:
     if not exe:
         raise UpdateError(
             "'zstd' binary is required to unpack .tar.zst bundles but was not found on PATH.\n"
-            "Install it with: sudo apt-get install -y zstd"
+            "Install it with sudo apt-get install -y zstd or sudo pacman -S zstd"
         )
     return [exe, "-dc"]
 
@@ -1327,6 +1352,12 @@ def extract_tar_zst(
                 if os.name == "posix":
                     os.chmod(target, member.mode & 0o777)
                 extracted.append(rel)
+        # tarfile stops at the end-of-archive marker. Read the padding after it too, or
+        # zstd dies of SIGPIPE before it has checked the frame checksum.
+        while buf := proc.stdout.read(CHUNK_SIZE):
+            total_bytes += len(buf)
+            if total_bytes > max_total_bytes:
+                raise UpdateError(f"archive {archive_path.name} exceeded extraction size limit ({max_total_bytes} bytes)")
     except Exception as exc:
         err_exc = exc
         with contextlib.suppress(OSError):
@@ -2903,6 +2934,11 @@ def validate_system_bundle_dir(
     if dev != installed_device:
         raise UpdateError(f"device mismatch: system bundle is for {dev!r}, but this device is {installed_device!r}")
 
+    distro = read_distro(ctx)
+    bundle_distro = manifest.get("distro", "debian")
+    if bundle_distro != distro:
+        raise UpdateError(f"distro mismatch: system bundle is for {bundle_distro!r}, installed distro is {distro!r}")
+
     version = str(manifest.get("version") or "").strip()
     if not version:
         raise UpdateError("system-manifest.json missing version")
@@ -3014,6 +3050,7 @@ def validate_system_bundle_dir(
     return {
         "schema_version": 1,
         "device": dev,
+        "distro": distro,
         "version": version,
         "git_sha": str(manifest.get("git_sha") or ""),
         "built_at": str(manifest.get("built_at") or ""),
@@ -3227,6 +3264,7 @@ def _persist_installed_system_manifest(
     doc = {
         "schema_version": 1,
         "device": sys_bundle["device"],
+        "distro": sys_bundle.get("distro", "debian"),
         "version": sys_bundle["version"],
         "git_sha": sys_bundle["git_sha"],
         "built_at": sys_bundle["built_at"],
@@ -4938,6 +4976,7 @@ def collect_status(ctx: UpdateContext) -> dict[str, Any]:
 
     return {
         "device": dev_info,
+        "distro": read_distro(ctx),
         "running_kver": running_kver,
         "active_slot": active_slot or "none",
         "inactive_slot": inactive_slot,
@@ -5099,7 +5138,7 @@ def cmd_check(ctx: UpdateContext, args: argparse.Namespace) -> int:
         if isinstance(a, dict) and a.get("name")
     }
     boot_asset = f"headless-phone-boot-{dev}.tar.zst"
-    sys_asset = f"headless-phone-system-{dev}.tar.zst"
+    sys_asset = system_bundle_name(ctx, dev)
     installed_sys = load_installed_system_manifest(ctx)
     installed_ver = installed_sys.get("version") if installed_sys else None
 
@@ -5161,7 +5200,7 @@ def _resolve_apply_sources(
         raise UpdateError("specify --release <latest|vX.Y.Z> or local --boot-bundle/--system-bundle/--bundle-dir")
 
     boot_name = f"headless-phone-boot-{device}.tar.zst"
-    sys_name = f"headless-phone-system-{device}.tar.zst"
+    sys_name = system_bundle_name(ctx, device)
 
     if has_online:
         uconf = read_update_conf(ctx)
@@ -7275,7 +7314,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_apply.add_argument("--repo", default=None, help=f"GitHub repo owner/name (default: {DEFAULT_REPO})")
     p_apply.add_argument("--prerelease", action="store_true", help="Allow prereleases with --release latest")
     p_apply.add_argument("--boot-bundle", default=None, help="Local headless-phone-boot-<device>.tar.zst path")
-    p_apply.add_argument("--system-bundle", default=None, help="Local headless-phone-system-<device>.tar.zst path")
+    p_apply.add_argument("--system-bundle", default=None, help="Local headless-phone-system-<device>[-arch].tar.zst path")
     p_apply.add_argument("--bundle-dir", default=None, help="Local directory containing bundle(s) and optional SHA256SUMS.txt")
     p_apply.add_argument("--checksums", default=None, help="Explicit outer SHA256SUMS.txt path")
     p_apply.add_argument("--require-checksums", action="store_true", help="Require outer SHA256SUMS.txt verification")

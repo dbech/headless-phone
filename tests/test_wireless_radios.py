@@ -940,7 +940,7 @@ class TestHeadlessNfc(unittest.TestCase):
             self.assertTrue(str(cfg["gpiochip"]).endswith("gpiochip3"))
 
             # Auto-select picks st54j-i2c when neither /dev/st21nfc nor /sys/class/nfc exists
-            with unittest.mock.patch.object(nfc_mod.os.path, "exists", return_value=False):
+            with unittest.mock.patch.object(nfc_mod, "DEFAULT_DEVICE", str(root / "dev" / "st21nfc")):
                 backend, target = nfc_mod._select_backend(None, nfc_sysfs=root / "no-nfc", root=root)
             self.assertEqual(backend, "st54j-i2c")
             self.assertEqual(target["i2c_addr"], 0x08)

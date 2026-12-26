@@ -204,6 +204,32 @@ Sony Xperia 1 IV hardware reports regional fastboot product names (`XQ-CT72`, `X
 - **Default (no `--device`, or `--device pdx223`):** `tools/flash.py` accepts any connected product in `boot-manifest.json`'s `fastboot_products` allowlist while rejecting unrelated devices.
 - **Pinned SKU check (e.g. `--device XQ-CT72`):** Narrows preflight strictly to that exact fastboot product string while still verifying it belongs to the bundle's `fastboot_products` list.
 
+## Flashing Arch Linux ARM
+
+On devices that support it (currently `raven` and `flame` **verified live**, plus experimental `xun`), pass the Arch image to `--userdata`. The boot images are the same as for Debian. GitHub Releases do not include Arch images yet, so [build it first](/porting/building-from-source/#arch-linux-arm-rootfs).
+
+```bash
+python3 tools/flash.py \
+  --boot-dir out/xun/boot \
+  --slot <inactive-slot> \
+  --vbmeta vbmeta-disabled.img \
+  --userdata out/xun/rootfs-arch/rootfs-xun-arch.ext4 \
+  --distro arch \
+  --hostname xun-arch \
+  --wifi-ssid "YourNetwork" \
+  --wifi-psk "YourPassphrase" \
+  --ssh-key ~/.ssh/id_ed25519.pub \
+  --dry-run
+```
+
+- **`--distro auto`** (the default) reads the OS from `/etc/headless-phone/distro` in the image. Images without that file are treated as Debian.
+- **`--distro debian`** or **`--distro arch`** does the same, but refuses the image if it is a different OS.
+- The seed options are the same for both. On Arch, Wi-Fi, access point and static IP settings become NetworkManager profiles (`headless-wifi`, `headless-wifi-ap` and `headless-wired`, as `.nmconnection` files in `/etc/NetworkManager/system-connections/`), not Netplan.
+
+<Aside type="caution" title="Per-device Arch verification status">
+  Arch Linux ARM is **verified live on Pixel 6 Pro (`raven`)** (cold boot, `devinfo` `mark-boot-ok`, same-slot and cross-slot `inactive-ab` OTA + rollback, Docker, all 21 onboard GS101 hardware CLIs, and Chromium WebUSB install) and **Pixel 4 (`flame`)** (cold boot, `gpt-ab` active-slot `mark-boot-ok`, same-slot OTA + rollback, Docker, all onboard hardware CLIs, and Chromium WebUSB install). Arch remains **experimental** on `xun` (RAM-booted only; full `userdata` flashes have not been tested on `xun` for either OS), where images ship with `BOOTCTRL_BACKEND=none`. Read the [`xun` guide](https://github.com/dbech/headless-phone/blob/master/devices/xun/README.md) first before flashing a Redmi Pad SE.
+</Aside>
+
 ## `tools/flash.py` Flag Reference
 
 | Flag | Description |
@@ -211,18 +237,19 @@ Sony Xperia 1 IV hardware reports regional fastboot product names (`XQ-CT72`, `X
 | `--boot-dir <PATH>` *(required)* | Directory containing boot images and optional `boot-manifest.json`. |
 | `--device <CODENAME>` | Expected `fastboot` `product` string (defaults to `boot-manifest.json`'s `device` and accepts any alias listed in `fastboot_products`, or pins one specific allowed alias such as `XQ-CT72`). |
 | `--slot {a,b,none}` | Target A/B slot (`a`/`b`), or `none` for non-A/B devices. Required unless `--ram-boot` is set. |
-| `--userdata <PATH>` | Debian rootfs image (`.simg` or raw `.ext4`). Must be raw `.ext4` when passing any seed option. |
+| `--userdata <PATH>` | Debian or Arch rootfs image (`.simg` or raw `.ext4`). Must be raw `.ext4` when passing any seed option. |
+| `--distro {auto,debian,arch}` | Expected OS of the `--userdata` image. `auto` (default) reads it from the image; the others refuse an image with a different OS. |
 | `--vbmeta <PATH>` | Stock AVB0 `vbmeta.img` or a generated disabled image from `tools/avb_footer.py make-vbmeta-disabled`, flashed to `vbmeta[_<slot>]` with `--disable-verity --disable-verification`. |
 | `--serial <STR>` | Pin a specific fastboot serial (required when >1 fastboot device is connected). |
 | `--config <PATH>` | YAML provisioning config file (requires `pyyaml`). CLI seed flags override YAML keys. |
 | `--hostname`, `--user`, `--password` | Override hostname, admin user (default `admin`), or password. |
 | `--ssh-key <STR_OR_PATH>` | Repeatable. SSH public key string or path to `.pub` file. |
 | `--disable-password-auth` | Set `ssh_pwauth: false` (hard-fails if no valid SSH key is provided). |
-| `--wifi-mode {client,ap}` | Wi-Fi operating mode for `wlan0`: `client` (default, join a network) or `ap` (local hotspot with built-in `systemd-networkd` DHCP server). |
+| `--wifi-mode {client,ap}` | Wi-Fi operating mode for `wlan0`: `client` (default, join a network) or `ap` (local hotspot with a built-in DHCP server from `systemd-networkd`, or from NetworkManager on Arch). |
 | `--wifi-ssid`, `--wifi-psk` | Wi-Fi network name and passphrase (`8–63` printable ASCII chars; required for `wpa2`/`wpa3`, omit with `--wifi-security open`). |
 | `--wifi-security {wpa2,wpa3,open}` | Wi-Fi security (`wpa2` = WPA2/WPA3 transition, `wpa3` = SAE only, `open` = unencrypted). AP mode defaults to `wpa2` and fails closed without a passphrase unless `open` is explicit. |
 | `--wifi-country <CC>` | Optional 2-letter ISO-3166-1 alpha-2 regulatory country code (e.g. `US`, `AU`, `DE`). |
-| `--wifi-ap-band {2.4ghz,5ghz}` | AP mode only: `2.4ghz` (channel 6, default) or `5ghz` (channel 36; requires `--wifi-country`). |
+| `--wifi-ap-band {2.4ghz,5ghz}` | AP mode only: `2.4ghz` (channel 6, default) or `5ghz` (channel 36; requires `--wifi-country`). On Arch, NetworkManager picks the channel. |
 | `--wifi-ap-ip <CIDR>` | AP mode only: IPv4 gateway/subnet CIDR for the AP DHCP server (default `10.42.0.1/24`). |
 | `--static-ip <CIDR>`, `--gateway <IP>`, `--dns <IP>` | Static IPv4 config for wired interfaces (`en*` and `eth*`); `--dns` is repeatable. |
 | `--keep-stock-partition <PART>` | Repeatable (`init_boot`, `vendor_boot`, `vendor_kernel_boot`, `dtbo`). Explicitly allow omitting an existing device boot partition. |
@@ -261,5 +288,7 @@ python tools/mkconfig.py \
   --dns 1.1.1.1 \
   --dns 9.9.9.9
 ```
+
+For an Arch image, add `--distro arch`. `tools/mkconfig.py` does not see the image, so it has no `auto` and assumes `debian`. You can also set `distro: arch` in the YAML file; `tools/flash.py` then refuses a Debian image.
 
 `tools/mkconfig.py` also accepts `--instance-id <STR>` (auto-generated as `headless-<sha256[:8]>-<uuid4[:6]>` when omitted) and `--config node.yaml`. See [First Boot, Cloud-Init & Recovery](/getting-started/first-boot/) for the complete YAML schema.

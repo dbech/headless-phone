@@ -1610,6 +1610,7 @@ class TestSafetyGuardrail(unittest.TestCase):
             )
 
     def test_strict_pixel_allowlist_rejects_unknown_empty_backend_and_foreign_dry_run_bundles(self) -> None:
+        self.assertIn("cust", ufw.FORBIDDEN_PARTITIONS)
         with tempfile.TemporaryDirectory() as td:
             base = pathlib.Path(td)
 
@@ -1638,6 +1639,13 @@ class TestSafetyGuardrail(unittest.TestCase):
                     "pdx223",
                     "bootloader-pdx223-8450-1.0.img",
                     "radio-pdx223-64.2.img",
+                    True,
+                ),
+                (
+                    "xun-bundle",
+                    "xun",
+                    "bootloader-xun-sm6225-1.0.img",
+                    "radio-xun-1.0.img",
                     True,
                 ),
                 (
