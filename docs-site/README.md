@@ -29,4 +29,4 @@ Create a Cloudflare Pages project connected to `dbech/headless-phone` and bind t
 | **Build command** | `pnpm run build` *(Cloudflare Pages automatically runs `pnpm install` when `pnpm-lock.yaml` is present)* |
 | **Build output directory** | `dist` |
 | **Environment variable `NODE_VERSION`** | `22.23.5` *(current 22.x security release; satisfies `astro@7.4.14`'s `>= 22.23.4` engine minimum)* |
-| **Environment variable `PNPM_VERSION`** | `12.15.0` *(pins Pages v3 to match `packageManager` and the pnpm v12 lockfile format instead of Pages' default pnpm 10)* |
+| **Environment variable `PNPM_VERSION`** | `12.30.1` *(pins Pages v3 to match `packageManager` and the pnpm v12 lockfile format instead of Pages' default pnpm 10)* |

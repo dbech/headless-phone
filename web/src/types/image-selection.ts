@@ -1,6 +1,6 @@
-import type { ReleaseSummary } from "../api/releases";
+import { rootfsForDistro, type ReleaseSummary } from "../api/releases";
 import type { VbmetaInspection } from "../fastboot/vbmeta";
-import type { DeviceProfile } from "./devices";
+import { DISTRO_LABELS, type Distro, type DeviceProfile } from "./devices";
 
 export type ImageSourceMode = "release" | "local";
 
@@ -27,6 +27,7 @@ export interface VbmetaSelection {
 
 export interface ImageSelectionState {
   mode: ImageSourceMode;
+  selectedDistro: Distro;
   selectedReleaseTag: string;
   bootOnly: boolean;
   local: LocalImageSelection;
@@ -52,6 +53,7 @@ export function createEmptyLocalSelection(): LocalImageSelection {
 export function createInitialImageSelection(): ImageSelectionState {
   return {
     mode: "release",
+    selectedDistro: "debian",
     selectedReleaseTag: "",
     bootOnly: false,
     local: createEmptyLocalSelection(),
@@ -62,10 +64,12 @@ export function createInitialImageSelection(): ImageSelectionState {
 export interface ImageFlowState {
   selection: ImageSelectionState;
   sharedUserdataAcked: boolean;
+  experimentalDeviceAcked: boolean;
   vbmetaAttested: boolean;
 }
 
 export type ImageFlowAction =
+  | { type: "set_distro"; distro: Distro }
   | { type: "set_mode"; mode: ImageSourceMode }
   | { type: "set_release_tag"; tag: string; onlyIfEmpty?: boolean }
   | { type: "set_boot_only"; bootOnly: boolean }
@@ -74,21 +78,31 @@ export type ImageFlowAction =
   | { type: "set_vbmeta"; vbmeta: Omit<VbmetaSelection, "mode"> }
   | { type: "set_vbmeta_consent"; file: File; consented: boolean }
   | { type: "set_shared_userdata_acked"; acked: boolean }
+  | { type: "set_experimental_device_acked"; acked: boolean }
   | { type: "set_vbmeta_attested"; attested: boolean }
   | { type: "reset_acks" }
-  | { type: "select_device"; releaseTag: string }
+  | { type: "select_device"; releaseTag: string; distro?: Distro }
   | { type: "reset_all"; releaseTag: string };
 
 export function createInitialImageFlowState(): ImageFlowState {
   return {
     selection: createInitialImageSelection(),
     sharedUserdataAcked: false,
+    experimentalDeviceAcked: false,
     vbmetaAttested: false,
   };
 }
 
 export function imageFlowReducer(state: ImageFlowState, action: ImageFlowAction): ImageFlowState {
   switch (action.type) {
+    case "set_distro":
+      return {
+        ...state,
+        selection: { ...state.selection, selectedDistro: action.distro },
+        experimentalDeviceAcked: false,
+        sharedUserdataAcked: false,
+        vbmetaAttested: false,
+      };
     case "set_mode":
       return { ...state, selection: { ...state.selection, mode: action.mode } };
     case "set_release_tag":
@@ -99,6 +113,8 @@ export function imageFlowReducer(state: ImageFlowState, action: ImageFlowAction)
         ...state,
         selection: { ...state.selection, bootOnly: action.bootOnly },
         sharedUserdataAcked: state.selection.bootOnly && !action.bootOnly ? false : state.sharedUserdataAcked,
+        experimentalDeviceAcked:
+          state.selection.bootOnly !== action.bootOnly ? false : state.experimentalDeviceAcked,
       };
     case "set_local_file":
       return {
@@ -134,26 +150,31 @@ export function imageFlowReducer(state: ImageFlowState, action: ImageFlowAction)
     }
     case "set_shared_userdata_acked":
       return { ...state, sharedUserdataAcked: action.acked };
+    case "set_experimental_device_acked":
+      return { ...state, experimentalDeviceAcked: action.acked };
     case "set_vbmeta_attested":
       if (action.attested && state.selection.vbmeta.mode !== "skip") return state;
       return { ...state, vbmetaAttested: action.attested };
     case "reset_acks":
-      return { ...state, sharedUserdataAcked: false, vbmetaAttested: false };
+      return { ...state, sharedUserdataAcked: false, experimentalDeviceAcked: false, vbmetaAttested: false };
     case "select_device":
       return {
         selection: {
           ...state.selection,
           selectedReleaseTag: action.releaseTag,
+          selectedDistro: action.distro ?? "debian",
           local: createEmptyLocalSelection(),
           vbmeta: createEmptyVbmetaSelection(state.selection.vbmeta.mode),
         },
         sharedUserdataAcked: false,
+        experimentalDeviceAcked: false,
         vbmetaAttested: false,
       };
     case "reset_all":
       return {
         selection: { ...createInitialImageSelection(), selectedReleaseTag: action.releaseTag },
         sharedUserdataAcked: false,
+        experimentalDeviceAcked: false,
         vbmetaAttested: false,
       };
   }
@@ -187,6 +208,9 @@ export function imageSelectionProblem(
   releases: ReleaseSummary[],
   releasesLoading: boolean
 ): string | null {
+  if (!device.supportedDistros.includes(selection.selectedDistro)) {
+    return `${DISTRO_LABELS[selection.selectedDistro]} is unavailable for ${device.codename}.`;
+  }
   if (selection.vbmeta.mode === "custom") {
     if (!selection.vbmeta.file) return "Select a stock vbmeta.img in Image options, or switch Verified Boot to Automatic.";
     if (selection.vbmeta.error) return "The selected vbmeta.img is not valid.";
@@ -200,8 +224,8 @@ export function imageSelectionProblem(
     if (!release || !bundle?.bootBundle) {
       return releasesLoading ? "Loading releases…" : `No published release for ${device.codename}. Use local image files.`;
     }
-    if (!selection.bootOnly && !bundle.rootfs) {
-      return `Release ${release.tag} has no rootfs for ${device.codename}. Choose boot images only or local files.`;
+    if (!selection.bootOnly && !rootfsForDistro(bundle, selection.selectedDistro)) {
+      return `Release ${release.tag} has no rootfs for ${device.codename} (${DISTRO_LABELS[selection.selectedDistro]}). Choose boot images only or local files.`;
     }
     return null;
   }

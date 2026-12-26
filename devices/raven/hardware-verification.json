@@ -33,5 +33,42 @@
     "webusb_install_verified": true,
     "cross_slot_ota_verified": true
   },
-  "notes": "Verified live on Pixel 6 Pro Units 1, 2 & 3 with GrapheneOS 2026111800 / CP3A.261005.002.A1 (slider-17.0-15681480). Units 1 & 2: 14.7s cold boot (10.7s wired), 0.22W OLED-off idle, 936 Mbps USB-C GigE, Wi-Fi 6, Docker CE, devinfo slot-success marking, and 22/22 hw-status subsystems (with external USB-C Ethernet). Unit 3 (2026-12-10, PC USB without external USB-C Ethernet NIC): same-slot OTA apply/rollback (v0.4.0 <-> v0.5.0), inactive-ab cross-slot OTA apply/rollback (_b <-> _a) via devinfo + UFS pixel/boot_lun_enabled, live Chromium WebUSB browser install (v0.5.0 to slot _b with seeded Wi-Fi/SSH key, auto-expanded rootfs, mark-boot-ok successful=1, and 0 failed units), Docker CE 29.10.1, Frigate NVR, Kismet RF observer, and 21/22 hw-status subsystems (all 21 onboard subsystems OK; external USB-C ethernet unplugged)."
+  "notes": "Verified live on Pixel 6 Pro Units 1, 2 & 3 with GrapheneOS 2026111800 / CP3A.261005.002.A1 (slider-17.0-15681480). Units 1 & 2: 14.7s cold boot (10.7s wired), 0.22W OLED-off idle, 936 Mbps USB-C GigE, Wi-Fi 6, Docker CE, devinfo slot-success marking, and 22/22 hw-status subsystems (with external USB-C Ethernet). Unit 3 (2026-12-10, PC USB without external USB-C Ethernet NIC): same-slot OTA apply/rollback (v0.4.0 <-> v0.5.0), inactive-ab cross-slot OTA apply/rollback (_b <-> _a) via devinfo + UFS pixel/boot_lun_enabled, live Chromium WebUSB browser install (v0.5.0 to slot _b with seeded Wi-Fi/SSH key, auto-expanded rootfs, mark-boot-ok successful=1, and 0 failed units), Docker CE 29.10.1, Frigate NVR, Kismet RF observer, and 21/22 hw-status subsystems (all 21 onboard subsystems OK; external USB-C ethernet unplugged).",
+  "distros": {
+    "arch": {
+      "verified_on_real_hardware": true,
+      "verified_date": "2026-12-26",
+      "verified_by": "dbech",
+      "hardware_units": "Google Pixel 6 Pro (raven, GrapheneOS 2026111800 / slider-17.0-15681480)",
+      "kernel_backend": "grapheneos-6.1",
+      "kernel_commit": "0f4cb276261d7a272c2e96b5c3b2cd98241ea76d",
+      "is_ab_device": true,
+      "boot_header_version": 4,
+      "has_init_boot": false,
+      "has_vendor_boot": true,
+      "has_vendor_kernel_boot": false,
+      "has_dtbo": true,
+      "avb_hash_footer": false,
+      "bootctrl_backend": "devinfo",
+      "bootctrl_allow_slot_switch": true,
+      "bootloader_versions": [
+        "slider-17.0-15681480"
+      ],
+      "fastboot_product": "raven",
+      "kernel_release": "6.1.193+ LTS (grapheneos-6.1 17-qpr2)",
+      "required_checks": {
+        "bootloader_unlocked": true,
+        "stage1_initramfs_boot": true,
+        "os_cold_boot_ssh": true,
+        "networking_verified": true,
+        "usb_recovery_console": true,
+        "docker_verified": true,
+        "ab_bootctrl_verified": true,
+        "same_slot_ota_verified": true,
+        "webusb_install_verified": true,
+        "cross_slot_ota_verified": true
+      },
+      "notes": "Verified live on Google Pixel 6 Pro (raven, slider-17.0-15681480 across both Boot LUNs) running grapheneos-6.1 Linux 6.1.193+ LTS + Arch Linux ARM (native ARM64 CI build) + Docker 29.10.2: cold boot in ~24-33 s with 0 failed systemd units, online resize2fs (109 GiB), /dev/zram0 zstd 4 GiB swap (10-zram-gs.conf), passwordless sudo, pacman-init + native Landlock pacman -Sy (CONFIG_SECURITY_LANDLOCK=y), NetworkManager Wi-Fi 6 + mDNS + SSH key auth, USB ttyGS0 console, Docker hello-world, hw-status 21/22 (all 21 onboard GS101 subsystems ready including pure-Bionic workers: Mali-G78 OpenCL 609.54 GFLOPS, Abrolhos Edge TPU, all 5 ISP cameras, 38 AoC sensors, AoC audio, ST21NFC, VL53L3 ToF, LM3644TT torch, DW3000 UWB wpan0 + iwpan, BLE scan, SMFC hw-jpeg, BCM47765 GNSS, P9412 Qi), headless-btop 1.4.8 GS101/TPU/ODPM telemetry, devinfo mark-boot-ok across 3 consecutive cold boots, live Chromium WebUSB install via Cloudflare Pages preview, live same-slot os-upgrade apply/cold-boot/rollback/cold-boot, and live cross-slot inactive-ab os-upgrade apply (_b -> _a, boot_lun=1, automatic slot_a mark-boot-ok successful=1, 25.6 s cold boot, 0 failed units, Docker + pacman -Sy) + rollback (_a -> _b, boot_lun=2, 23.9 s cold boot, 0 failed units, both slots successful=1)."
+    }
+  }
 }

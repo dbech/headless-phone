@@ -1231,10 +1231,13 @@ describe("Preflight & anti-rollback evaluation", () => {
     expect(state.selection.bootOnly).toBe(true);
     expect(imageSelectionProblem(state.selection, raven, [], false)).toMatch(/consent/i);
 
-    // Switching back from boot-only clears sharedUserdataAcked
+    // Switching back from boot-only clears BOTH sharedUserdataAcked AND experimentalDeviceAcked
+    // so a boot-only experimental acknowledgment can never carry over to a userdata write!
     state = imageFlowReducer(state, { type: "set_shared_userdata_acked", acked: true });
+    state = imageFlowReducer(state, { type: "set_experimental_device_acked", acked: true });
     state = imageFlowReducer(state, { type: "set_boot_only", bootOnly: false });
     expect(state.sharedUserdataAcked).toBe(false);
+    expect(state.experimentalDeviceAcked).toBe(false);
 
     // Consent for fileA is ignored if fileB is now active
     state = imageFlowReducer(state, {
@@ -2256,6 +2259,8 @@ describe("5-partition Header v4 (rango) & dynamic partition support", () => {
     bootctrlBackend: "none",
     allowedBootloaders: [],
     verificationStatus: "experimental",
+    supportedDistros: ["debian"],
+    distroVerificationStatus: { debian: "experimental", arch: "experimental" },
     statusLabel: "Experimental (verified live boot)",
     statusSummary: "Pixel 10 Pro Fold live-boot verified experimental profile.",
     defaultSlot: "b",

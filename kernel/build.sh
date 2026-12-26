@@ -599,9 +599,28 @@ build_kleaf_grapheneos() {
         exit 1
       fi
       echo "--- Running ${src_dir}/sync.sh ---"
+      local sync_manifest="${src_dir}/aosp_manifest.xml"
+      local staged_manifest="${BUILD_WORKDIR}/aosp_manifest.${DEVICE}.synced.xml"
       local sync_ok=0
       for attempt in 1 2 3; do
-        if (cd "${src_dir}" && bash "${src_dir}/sync.sh" "-j${CI_JOBS}"); then
+        local resolved_manifest="${sync_manifest}"
+        if [[ -f "${sync_manifest}" ]]; then
+          if resolved_manifest="$(python3 "${REPO_ROOT}/kernel/resolve_manifest_refs.py" --input "${sync_manifest}" --output "${staged_manifest}")"; then
+            :
+          else
+            echo "WARN: resolve_manifest_refs.py failed on attempt ${attempt}/3; retrying..." >&2
+            sleep 10
+            continue
+          fi
+        fi
+        if [[ "${resolved_manifest}" != "$(realpath "${sync_manifest}" 2>/dev/null || printf '%s' "${sync_manifest}")" ]]; then
+          if (cd "${src_dir}" && \
+              repo init --standalone-manifest -u "file://${resolved_manifest}" --groups=dependencies --partial-clone && \
+              repo sync --current-branch --no-tags "-j${CI_JOBS}"); then
+            sync_ok=1
+            break
+          fi
+        elif (cd "${src_dir}" && bash "${src_dir}/sync.sh" "-j${CI_JOBS}"); then
           sync_ok=1
           break
         fi

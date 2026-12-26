@@ -95,6 +95,32 @@ Every official release artifact is built reproducibly from source using three sc
 
 *(Substitute `oriole` for Pixel 6, `rango` for Pixel 10 Pro Fold, `flame` for Pixel 4 Header v2 mainline, or any custom profile under `devices/<codename>/`.)*
 
+## Arch Linux ARM Rootfs
+
+Devices with `arch` in `SUPPORTED_DISTROS` (currently `raven` and `flame` **verified live**) can also be built with Arch Linux ARM. Kernel and boot images are the same as for Debian; only the last step differs:
+
+```bash
+kernel/build.sh flame
+initramfs/build.sh flame
+rootfs/build.sh --distro arch flame
+```
+
+The output goes to `out/flame/rootfs-arch/`:
+
+| File | Purpose |
+|---|---|
+| `rootfs-flame-arch.ext4` | Raw image, for flashing with Wi-Fi or SSH settings |
+| `userdata-flame-arch.simg` | Sparse image |
+| `headless-phone-system-flame-arch.tar.zst` | System bundle for [`os-upgrade`](/operations/ota-updates/) |
+| `pacman-manifest-flame-arch.tsv` | Installed packages with version and license |
+| `SOURCES-AND-LICENSES-rootfs-flame-arch.txt` | Source and license report |
+| `rootfs-arch-local-source-flame.tar.zst` | Sources of the packages built locally |
+
+- **Host tools:** `unshare`, `gpg`, `gpgv`, `curl`, `git`, `zstd`, `python3`, `mkfs.ext4` and `img2simg`, an arm64 C compiler (`gcc` on aarch64 or `aarch64-linux-gnu-gcc` on x86_64) when building Pixel pure-Bionic workers (`BUILD_*_RUNTIME=1`), and on x86_64 also `qemu-user-static` with `binfmt_misc`. No `mmdebstrap` is needed.
+- **Supply chain:** the build downloads the Arch Linux ARM tarball and checks its signature against the pinned key in `rootfs/arch/keys/alarm-builder.asc` before it unpacks anything. `pacman` checks every package signature. Local PKGBUILDs pin their git sources to a commit and list the SHA-256 of every local file.
+- **Included runtimes & telemetry:** Pixel pure-Bionic workers/shims (`BUILD_*_RUNTIME`, enabled by default on `gs101`/`lga`) are packaged into both the ext4 image and `headless-phone-system-<device>-arch.tar.zst`. Pixel/SM8150-aware `headless-btop` (`INSTALL_BTOP=1`, default) is built and installed as a `pacman` package inside the ext4 image; set `INSTALL_BTOP=0` to skip building `btop` during fast local iterations.
+- **Not reproducible bit for bit:** Arch is a rolling release, so a later build contains newer packages.
+
 ## Build Environment Variables
 
 ### `kernel/build.sh`
@@ -128,9 +154,12 @@ Every official release artifact is built reproducibly from source using three sc
 
 | Variable | Default | Description |
 |---|---|---|
-| `INSTALL_DOCKER` | `1` | Set `0` to build a slim Debian rootfs without Docker Engine. |
+| `DISTRO` | `debian` | `debian` or `arch`, the same as `--distro`. |
+| `ALARM_URL` | dotsrc.org mirror | Arch only. Another mirror or a local `file://` copy of the root tarball, with its `.sig` next to it. The signature is always checked. |
+| `INSTALL_DOCKER` | `1` | Set `0` to build a slim rootfs without Docker Engine. |
+| `INSTALL_BTOP` | `1` | Set `0` to skip building and installing Pixel/SM8150-aware `btop` (supported on both Debian and Arch). |
 | `BOOTSTRAP_MODE` | `auto` | `auto` (`root` if UID 0 else `unshare`), `unshare`, or `root`. |
-| `ROOTFS_SIZE` | `2048M` | Initial ext4 image size (expanded online to fill `userdata` on first boot). |
+| `ROOTFS_SIZE` | `2048M` (`3584M` on Arch) | Initial ext4 image size (expanded online to fill `userdata` on first boot). |
 | `DEFAULT_USER` / `DEFAULT_PASS` | `admin` / `headless` | Default admin credentials (`<= v0.6.0` used `pixel`; override at flash time via `cloud-init`). |
 | `BUILD_{TPU,CAMERA,GPU,SENSORS,GNSS}_RUNTIME` | `1` on `gs101`/`lga`, `0` otherwise | Toggle compiling pure-C arm64 bionic shims & workers. |
 | `BUILD_{LM,VPU,GXP}_RUNTIME` | `1` on `lga`, `0` otherwise | Toggle compiling Tensor G5 LiteRT-LM, WAVE6 VPU, and GXP Aurora DSP workers & shims. |
@@ -155,3 +184,4 @@ python3 -m unittest discover -s tests -p "test_*.py" -v
 - **Original repository files:** `AGPL-3.0-only`
 - **Kernel patches (`kernel/patches/`):** `GPL-2.0-only`
 - **Published releases:** Every CI run and GitHub Release uploads matching source archives alongside binary assets (`kernel-source-<device>.tar.zst`, `busybox-source-<device>.tar.zst`, `e2fsprogs-source-<device>.tar.zst`, `rootfs-debian-source-<device>.tar`, `SOURCES-AND-LICENSES-*.txt`) and never redistributes proprietary Android `/vendor` or `super` binaries.
+- **Arch Linux ARM images:** Not published yet. If you distribute one, you have to provide the complete corresponding source for the exact GPL and other copyleft packages in it, with patches and build scripts. The report and source archive from the build are a start, but they are not enough: Arch is a rolling release, so links to upstream PKGBUILDs soon point to other versions.

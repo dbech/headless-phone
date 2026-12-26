@@ -7,6 +7,7 @@
  *   2. Inject & byte-for-byte verify cloud-init NoCloud seed files (headless_inject_nocloud_seed)
  */
 
+import type { Distro } from "../types/devices";
 import type { NoCloudSeedFiles } from "../config/seed";
 import type { SparseBlockStore } from "../storage/sparse-store";
 import { createMinimalWasiImports } from "./wasi-stubs";
@@ -40,6 +41,7 @@ export interface RootfsCapabilities {
   hasDocker: boolean;
   deviceCodename: string | null;
   factoryUser: string | null;
+  distro: Distro;
   cliLayout: FrigateCliLayout;
   supportsFrigateContainerOnly: boolean;
   supportsFrigateExternalOnly: boolean;
@@ -311,6 +313,29 @@ const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8");
 const strictUtf8Decoder = new TextDecoder("utf-8", { fatal: true });
 
+function readMarker(store: SparseBlockStore, name: string): string | null {
+  const path = `/etc/headless-phone/${name}`;
+  const lookup = lookupExt4RegularFile(store, path, 64);
+  if (lookup.status === "absent") return null;
+  if (lookup.status !== "ok" || lookup.bytes === null) {
+    throw new Error(`Rootfs image has an invalid or unreadable ${path} marker (${lookup.status}). Refusing to flash.`);
+  }
+  try {
+    return strictUtf8Decoder.decode(lookup.bytes).trim();
+  } catch {
+    throw new Error(`Rootfs image has a non-UTF-8 ${path} marker. Refusing to flash.`);
+  }
+}
+
+export function assertRootfsDistro(actual: Distro, expected: Distro): void {
+  if (actual !== expected) {
+    throw new Error(
+      `Rootfs OS mismatch. The image contains '${actual}', but you selected '${expected}'. ` +
+      "Return to Configure and switch Operating system or choose the matching rootfs image."
+    );
+  }
+}
+
 export class Ext4SeedWasm {
   private readonly exports: Ext4WasmExports;
   private activeStore: SparseBlockStore | null = null;
@@ -449,31 +474,14 @@ export class Ext4SeedWasm {
       const hasWave6VpuWorker = probeExt4RegularFile(store, "/usr/local/lib/headless-vpu/headless-vpu-worker");
       const rawDeviceMarker = readExt4SmallTextFile(store, "/etc/headless-phone/device");
       const deviceCodename = rawDeviceMarker ? rawDeviceMarker.trim().toLowerCase() || null : null;
-      const fuserLookup = lookupExt4RegularFile(store, "/etc/headless-phone/factory-user", 64);
-      let factoryUser: string | null = null;
-      if (fuserLookup.status === "absent") {
-        // Genuine legacy <= v0.6.0 rootfs image predating /etc/headless-phone/factory-user
-        factoryUser = null;
-      } else if (fuserLookup.status !== "ok" || fuserLookup.bytes === null) {
-        throw new Error(
-          `Rootfs image has an invalid or unreadable /etc/headless-phone/factory-user marker (${fuserLookup.status}). Refusing to flash.`
-        );
-      } else {
-        let rawFactoryUser: string;
-        try {
-          rawFactoryUser = strictUtf8Decoder.decode(fuserLookup.bytes);
-        } catch {
-          throw new Error(
-            "Rootfs image has a non-UTF-8 /etc/headless-phone/factory-user marker. Refusing to flash."
-          );
-        }
-        const candFactoryUser = rawFactoryUser.trim();
-        if (!/^[a-z_][a-z0-9_-]{0,31}$/.test(candFactoryUser) || candFactoryUser === "root") {
-          throw new Error(
-            `Rootfs image has an invalid /etc/headless-phone/factory-user value (${JSON.stringify(candFactoryUser)}). Refusing to flash.`
-          );
-        }
-        factoryUser = candFactoryUser;
+      const factoryUser = readMarker(store, "factory-user");
+      if (factoryUser !== null && (!/^[a-z_][a-z0-9_-]{0,31}$/.test(factoryUser) || factoryUser === "root")) {
+        throw new Error("Rootfs image has an invalid /etc/headless-phone/factory-user value. Refusing to flash.");
+      }
+      // Only a genuinely absent marker indicates a legacy Debian image.
+      const distro = readMarker(store, "distro") ?? "debian";
+      if (distro !== "debian" && distro !== "arch") {
+        throw new Error("Rootfs image has an invalid /etc/headless-phone/distro value. Refusing to flash.");
       }
       const hasDockerStack = hasDocker && hasDockerCompose;
       const supportsFrigateContainerOnly = hasDockerStack;
@@ -497,6 +505,7 @@ export class Ext4SeedWasm {
         hasDocker,
         deviceCodename,
         factoryUser,
+        distro,
         cliLayout,
         supportsFrigateContainerOnly,
         supportsFrigateExternalOnly,

@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # First-boot setup for headless-phone.
 # Runs before network/avahi/sshd:
-#   1. Independently retryable ext4 rootfs expansion (own stamp, never silently skipped).
-#   2. Fallback unique default hostname (<codename>-<serial6>) if cloud-init hasn't
+#   1. Fallback unique default hostname (<codename>-<serial6>) if cloud-init hasn't
 #      already configured a custom hostname (runs before avahi/DHCP advertise it).
-#   3. Fallback unique SSH host key generation if keys are still missing.
+#   2. Fallback unique SSH host key generation if keys are still missing.
+#   3. Independently retryable ext4 rootfs expansion (bounded timeout so slow/hung
+#      resizes never block usb-role / ttyGS0 or prevent SSH host key creation).
 
 set -euo pipefail
 
@@ -13,20 +14,7 @@ RESIZE_STAMP="${STATE_DIR}/resize-done"
 HOST_STAMP="${STATE_DIR}/hostname-done"
 mkdir -p "${STATE_DIR}"
 
-# 1. Online rootfs expansion (independently retryable if resize2fs fails).
-if [[ ! -f "${RESIZE_STAMP}" ]]; then
-  ROOT_DEV="$(findmnt -n -o SOURCE / || true)"
-  if [[ -b "${ROOT_DEV}" ]] && command -v resize2fs >/dev/null 2>&1; then
-    echo "[firstboot-setup] expanding ${ROOT_DEV}"
-    if resize2fs "${ROOT_DEV}"; then
-      touch "${RESIZE_STAMP}"
-    else
-      echo "[firstboot-setup] WARN: resize2fs failed; will retry on next boot" >&2
-    fi
-  fi
-fi
-
-# 2. Unique per-device default hostname if still on generic placeholder.
+# 1. Unique per-device default hostname if still on generic placeholder.
 if [[ ! -f "${HOST_STAMP}" ]]; then
   CUR_HOST="$(tr -d '[:space:]' < /etc/hostname 2>/dev/null || true)"
   if [[ -z "${CUR_HOST}" || "${CUR_HOST}" == "headless-phone" ]]; then
@@ -60,8 +48,25 @@ if [[ ! -f "${HOST_STAMP}" ]]; then
   touch "${HOST_STAMP}"
 fi
 
-# 3. Fallback SSH host keys if cloud-init did not already generate them.
+# 2. Fallback SSH host keys if cloud-init did not already generate them.
 if ! ls /etc/ssh/ssh_host_*_key >/dev/null 2>&1; then
   echo "[firstboot-setup] generating unique SSH host keys"
   ssh-keygen -A
+fi
+
+# 3. Online rootfs expansion (independently retryable if resize2fs fails or times out).
+if [[ ! -f "${RESIZE_STAMP}" ]]; then
+  ROOT_DEV="$(findmnt -n -o SOURCE / || true)"
+  if [[ -b "${ROOT_DEV}" ]] && command -v resize2fs >/dev/null 2>&1; then
+    echo "[firstboot-setup] expanding ${ROOT_DEV}"
+    RESIZE_CMD=(resize2fs "${ROOT_DEV}")
+    if command -v timeout >/dev/null 2>&1; then
+      RESIZE_CMD=(timeout 600 resize2fs "${ROOT_DEV}")
+    fi
+    if "${RESIZE_CMD[@]}"; then
+      touch "${RESIZE_STAMP}"
+    else
+      echo "[firstboot-setup] WARN: resize2fs failed or timed out; will retry on next boot" >&2
+    fi
+  fi
 fi

@@ -90,7 +90,11 @@ bind_gadget() {
   echo 0x00 > "${G}/bDeviceSubClass"
   echo 0x00 > "${G}/bDeviceProtocol"
   echo "headless-phone" > "${G}/strings/0x409/manufacturer"
-  echo "headless-debian" > "${G}/strings/0x409/product"
+  local DISTRO=debian
+  if [[ -r /etc/headless-phone/distro && $(< /etc/headless-phone/distro) == arch ]]; then
+    DISTRO=arch
+  fi
+  echo "headless-${DISTRO}" > "${G}/strings/0x409/product"
   hostname > "${G}/strings/0x409/serialnumber"
   echo "CDC ACM Console" > "${G}/configs/c.1/strings/0x409/configuration"
   # Request 896 mA (exact USB 3.0 8 mA-unit bMaxPower; composite.c clamps USB 2.0 to 500 mA).

@@ -20,3 +20,7 @@ initramfs/init text eol=lf
 LICENSE text eol=lf
 rootfs/overlay/usr/local/bin/* text eol=lf
 rootfs/overlay/usr/local/sbin/* text eol=lf
+*.mjs text eol=lf
+rootfs/arch/** text eol=lf
+devices/*/arch/** text eol=lf
+devices/*/overlay/** text eol=lf

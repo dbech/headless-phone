@@ -43,6 +43,17 @@ On first boot, `headless-phone` turns a generic, secret-free Debian rootfs into 
 
 </Steps>
 
+## Differences on Arch Linux ARM
+
+The initramfs, `mount-vendor`, `cloud-init`, `firstboot-setup` and the default login are the same as on Debian. These parts differ:
+
+- **Network:** NetworkManager instead of `systemd-networkd` and Netplan. Wired Ethernet uses DHCP. To join a Wi-Fi network, run `sudo nmcli device wifi connect "MyHomeWiFi" --ask`.
+- **SSH:** the unit is `sshd.service`, not `ssh.service`.
+- **Pacman keys:** `pacman-init.service` creates the device's own keyring on the first boot. If `pacman` complains about keys, check that this unit has finished.
+- **Updates:** `sudo pacman -Syu` for Arch packages. The kernel comes from [`os-upgrade`](/operations/ota-updates/), not from `pacman`.
+
+The YAML file below works for both. Commands under `runcmd` run as written, so use `pacman` there instead of `apt-get`.
+
 ## Connecting to Your Phone
 
 ### Over the Network (mDNS or IP)
@@ -80,8 +91,10 @@ ssh_authorized_keys:
   - "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI... daniel@workstation"
 disable_password_auth: true       # Requires >= 1 valid SSH key; sets ssh_pwauth: false
 instance_id: pixel-node1-v1       # Optional explicit NoCloud instance-id
+# distro: arch                    # Only for Arch Linux ARM images. Default: debian (flash.py reads it from the image)
 
-# Optional Wi-Fi (wlan0 — client mode via Netplan/DHCPv4, or AP mode via wpa_supplicant + systemd-networkd DHCPServer)
+# Optional Wi-Fi (wlan0 — client mode via Netplan/DHCPv4, or AP mode via wpa_supplicant + systemd-networkd DHCPServer;
+# NetworkManager does both on Arch)
 wifi_mode: "client"               # "client" (default) or "ap" (local hotspot)
 wifi_ssid: "MyHomeWiFi"
 wifi_security: "wpa2"             # "wpa2" (WPA2/WPA3 transition), "wpa3" (SAE only), or "open"
