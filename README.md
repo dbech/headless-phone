@@ -109,7 +109,7 @@ rootfs/build.sh raven
 # rootfs/build.sh --distro arch raven
 ```
 
-*(Substitute `oriole` for Pixel 6, `rango` for Pixel 10 Pro Fold, `flame` for Pixel 4 mainline Header v2, or `pdx223` for Sony Xperia 1 IV mainline Header v4. Local build outputs land in `out/<device>/boot/` and `out/<device>/rootfs/`.)*
+*(Substitute `oriole` for Pixel 6, `rango` for Pixel 10 Pro Fold, `flame` for Pixel 4 mainline Header v2, or `pdx223` for Sony Xperia 1 IV mainline Header v4. Local build outputs land in `out/<device>/boot/` and `out/<device>/rootfs/` — or `out/<device>/rootfs-arch/` with the `-arch` filename suffix for Arch Linux ARM.)*
 
 ### 3. Flash
 

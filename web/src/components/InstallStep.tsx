@@ -865,7 +865,7 @@ function Completion({ device, releases, imageSelection, config, outcome, onReset
               </li>
             ) : (
               <li>
-                The phone joins {config.wifiEnabled ? `Wi-Fi “${config.wifiSsid.trim()}”` : "wired Ethernet"} with your
+                The phone joins {config.wifiEnabled ? `Wi-Fi “${config.wifiSsid}”` : "wired Ethernet"} with your
                 settings.
               </li>
             )

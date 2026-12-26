@@ -8,7 +8,6 @@ Before=network-pre.target systemd-networkd.service NetworkManager.service ssh.se
 Type=oneshot
 ExecStart=/usr/local/sbin/firstboot-setup
 RemainAfterExit=yes
-TimeoutStartSec=120s
 
 [Install]
 WantedBy=sysinit.target

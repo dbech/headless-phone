@@ -1177,11 +1177,17 @@ def validate_docs_device_tables(
                 if os_label == "arch linux arm":
                     cell_text = cells[1]
                     cell_norm = " ".join(cell_text.replace("*", "").replace("_", "").split()).lower()
-                    claims_verified = (
-                        any(lbl in cell_norm for lbl in DOCS_VERIFIED_STATUS_LABELS)
-                        or not any(lbl in cell_norm for lbl in DOCS_EXPERIMENTAL_STATUS_LABELS)
+                    has_verified_lbl = any(
+                        re.search(rf"\b{re.escape(lbl)}\b", cell_norm) for lbl in DOCS_VERIFIED_STATUS_LABELS
                     )
-                    listed_devs = re.findall(r"`([a-z0-9][a-z0-9._-]*)`", cell_text)
+                    has_exp_lbl = any(
+                        re.search(rf"\b{re.escape(lbl)}\b", cell_norm) for lbl in DOCS_EXPERIMENTAL_STATUS_LABELS
+                    )
+                    claims_verified = has_verified_lbl or not has_exp_lbl
+                    listed_devs = list(dict.fromkeys(re.findall(r"`([a-z0-9][a-z0-9._-]*)`", cell_text)))
+                    for known_dev in sorted(set(statuses) | set(arch_statuses)):
+                        if known_dev not in listed_devs and re.search(rf"\b{re.escape(known_dev)}\b", cell_norm):
+                            listed_devs.append(known_dev)
                     for dev in listed_devs:
                         if dev not in arch_statuses:
                             errors.append(
