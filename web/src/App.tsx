@@ -19,10 +19,11 @@ import {
 } from "./config/schema";
 import { WebUsbFastbootClient, type FastbootLogEntry } from "./fastboot/client";
 import type { SlotName } from "./fastboot/guardrails";
-import { getPreflightBlockingErrorsForSlot, type PreflightReport } from "./fastboot/preflight";
+import { evaluatePreflight, getPreflightBlockingErrorsForSlot, type PreflightReport } from "./fastboot/preflight";
 import {
   DEVICE_CATALOG,
   DOCS_URL,
+  getEffectiveVerificationStatus,
   matchesDeviceProduct,
   supportsFrigateInternalCamera,
   supportsFrigatePreset,
@@ -56,16 +57,17 @@ export function App() {
   const [releasesError, setReleasesError] = useState<string | null>(null);
 
   const [imageFlow, dispatchImage] = useReducer(imageFlowReducer, undefined, createInitialImageFlowState);
-  const { selection: imageSelection, sharedUserdataAcked, vbmetaAttested } = imageFlow;
+  const { selection: imageSelection, sharedUserdataAcked, experimentalDeviceAcked, vbmetaAttested } = imageFlow;
   const configDefaults = useMemo(createDefaultConfig, []);
   const [config, setConfig] = useState<HeadlessConfig>(createDefaultConfig);
 
   const [preflight, setPreflight] = useState<PreflightReport | null>(null);
+  const preflightRef = useRef<PreflightReport | null>(null);
+  preflightRef.current = preflight;
   const preflightEpochRef = useRef(0);
   const [isConnecting, setIsConnecting] = useState(false);
   const [targetSlot, setTargetSlot] = useState<SlotName>(DEFAULT_DEVICE.defaultSlot);
   const [bootloaderRiskAcked, setBootloaderRiskAcked] = useState(false);
-  const [experimentalDeviceAcked, setExperimentalDeviceAcked] = useState(false);
 
   const [logs, setLogs] = useState<FastbootLogEntry[]>([]);
   const [flashOutcome, setFlashOutcome] = useState<FlashOutcomeSummary | null>(null);
@@ -84,6 +86,8 @@ export function App() {
   const knownFactoryUser = selectedReleaseTag ? expectedFactoryUserForRelease(selectedReleaseTag) : null;
 
   // ── Safety gates ──────────────────────────────────────────────────────────
+  const distro = imageSelection.selectedDistro;
+  const effectiveVerificationStatus = getEffectiveVerificationStatus(selectedDevice, distro);
   const customVbmetaReady =
     imageSelection.vbmeta.mode !== "custom" || Boolean(imageSelection.vbmeta.bytes && imageSelection.vbmeta.consented);
   const needsVbmetaGate = imageSelection.vbmeta.mode === "skip";
@@ -98,14 +102,18 @@ export function App() {
     selectedDevice,
     imageSelection.mode,
     selectedReleaseTag,
-    imageSelection.bootOnly
+    imageSelection.bootOnly,
+    distro
   );
   const needsExperimentalGate =
-    selectedDevice.verificationStatus === "experimental" || autoBootctrlSupport !== true;
+    effectiveVerificationStatus === "experimental" ||
+    autoBootctrlSupport !== true;
   const includeUserdata = !imageSelection.bootOnly;
   const preflightMatchesSession =
     preflight !== null &&
     preflight.deviceCodename === selectedDevice.codename &&
+    preflight.distro === distro &&
+    preflight.bootOnly === imageSelection.bootOnly &&
     matchesDeviceProduct(preflight.product, selectedDevice) &&
     preflight.usbSessionId > 0 &&
     preflight.usbSessionId === fastbootClient.sessionId &&
@@ -128,8 +136,8 @@ export function App() {
       : null;
   const deviceSupportsFrigate = supportsFrigatePreset(selectedDevice);
   const deviceSupportsInternalCameras = supportsFrigateInternalCamera(selectedDevice);
-  const frigateSupported = deviceSupportsFrigate && !frigateBlockedTag;
-  const kismetSupported = selectedDevice.supportsKismet;
+  const frigateSupported = distro === "debian" && deviceSupportsFrigate && !frigateBlockedTag;
+  const kismetSupported = distro === "debian" && selectedDevice.supportsKismet;
 
   const validation = useMemo(
     () =>
@@ -139,9 +147,10 @@ export function App() {
         frigateSupported,
         frigateInternalCameraSupported: deviceSupportsInternalCameras,
         kismetSupported,
+        distro,
         selectedReleaseTag,
       }),
-    [config, selectedDevice.soc, selectedDevice.cameras, frigateSupported, deviceSupportsInternalCameras, kismetSupported, selectedReleaseTag]
+    [config, selectedDevice, frigateSupported, deviceSupportsInternalCameras, kismetSupported, distro, selectedReleaseTag]
   );
 
   const configureBlocker =
@@ -201,11 +210,51 @@ export function App() {
     void loadReleases();
   }, [loadReleases]);
 
-  // Reset the boot-success/experimental acknowledgement whenever image source or release changes
-  // so an acknowledgement for a different release or mode never carries over.
+  // Reset the boot-success/experimental acknowledgement whenever OS, image source, or release changes
+  // so an acknowledgement for a different OS, release, or mode never carries over.
   useEffect(() => {
-    setExperimentalDeviceAcked(false);
-  }, [selectedDevice.codename, imageSelection.mode, selectedReleaseTag, imageSelection.bootOnly]);
+    dispatchImage({ type: "set_experimental_device_acked", acked: false });
+  }, [selectedDevice.codename, imageSelection.selectedDistro, imageSelection.mode, selectedReleaseTag, imageSelection.bootOnly]);
+
+  // Re-evaluate any existing preflight report (or reset target slot when offline) whenever
+  // OS or boot-only mode changes so slot selection and bootctrl warnings never leak across modes.
+  const prevDistroRef = useRef(distro);
+  const prevBootOnlyRef = useRef(imageSelection.bootOnly);
+  useEffect(() => {
+    if (prevDistroRef.current !== distro || prevBootOnlyRef.current !== imageSelection.bootOnly) {
+      const distroChanged = prevDistroRef.current !== distro;
+      prevDistroRef.current = distro;
+      prevBootOnlyRef.current = imageSelection.bootOnly;
+      setBootloaderRiskAcked(false);
+      const prev = preflightRef.current;
+      if (!prev || prev.deviceCodename !== selectedDeviceRef.current.codename) {
+        setPreflight(null);
+        setTargetSlot(selectedDeviceRef.current.defaultSlot);
+      } else {
+        const reevaluated = evaluatePreflight({
+          device: selectedDeviceRef.current,
+          distro,
+          bootOnly: imageSelection.bootOnly,
+          usbSessionId: prev.usbSessionId,
+          product: prev.product,
+          isUserspace: prev.isUserspace,
+          unlocked: prev.unlocked,
+          slotCount: prev.slotCount,
+          currentSlot: prev.currentSlot,
+          slots: prev.slots,
+          versionBootloader: prev.versionBootloader,
+          versionBaseband: prev.versionBaseband,
+          maxDownloadSize: prev.maxDownloadSize,
+          partitionSizes: prev.partitionSizes,
+          serialno: prev.serialno,
+        });
+        setPreflight(reevaluated);
+        if (distroChanged) {
+          setTargetSlot(reevaluated.recommendedSlot);
+        }
+      }
+    }
+  }, [distro, imageSelection.bootOnly]);
 
   // Re-derive customize when the selected release's factory user changes (e.g. v0.6.0 pixel vs v0.7.0 admin).
   useEffect(() => {
@@ -254,7 +303,6 @@ export function App() {
     preflightEpochRef.current += 1;
     setPreflight(null);
     setBootloaderRiskAcked(false);
-    setExperimentalDeviceAcked(false);
     dispatchImage({ type: "reset_acks" });
   }, []);
 
@@ -262,7 +310,6 @@ export function App() {
     preflightEpochRef.current += 1;
     setPreflight(null);
     setBootloaderRiskAcked(false);
-    setExperimentalDeviceAcked(false);
     dispatchImage({ type: "reset_acks" });
     return preflightEpochRef.current;
   }, []);
@@ -323,7 +370,11 @@ export function App() {
       )
     );
     const latest = releases.find((r) => Boolean(r.devices[dev.codename]?.bootBundle));
-    dispatchImage({ type: "select_device", releaseTag: latest?.tag ?? "" });
+    dispatchImage({
+      type: "select_device",
+      releaseTag: latest?.tag ?? "",
+      distro: dev.supportedDistros.includes(distro) ? distro : dev.supportedDistros[0]!,
+    });
   };
 
   const handleShowExperimental = (show: boolean) => {
@@ -431,6 +482,7 @@ export function App() {
               needsBootloaderGate={needsBootloaderGate}
               needsVbmetaGate={needsVbmetaGate}
               needsExperimentalGate={needsExperimentalGate}
+              distro={distro}
               autoBootctrlSupport={autoBootctrlSupport}
               selectedReleaseTag={selectedReleaseTag}
               gatesSatisfied={preflightGatesSatisfied}
@@ -446,7 +498,9 @@ export function App() {
               onBootloaderRiskAckedChange={setBootloaderRiskAcked}
               onVbmetaAttestedChange={(attested) => dispatchImage({ type: "set_vbmeta_attested", attested })}
               onSharedUserdataAckedChange={(acked) => dispatchImage({ type: "set_shared_userdata_acked", acked })}
-              onExperimentalDeviceAckedChange={setExperimentalDeviceAcked}
+              onExperimentalDeviceAckedChange={(acked) =>
+                dispatchImage({ type: "set_experimental_device_acked", acked })
+              }
               onOpenCliExport={() => setCliExportOpen(true)}
               onBack={() => goToStep(0)}
               onNext={() => {
@@ -492,7 +546,10 @@ export function App() {
         device={selectedDevice}
         config={config}
         imageSelection={imageSelection}
+        releases={releases}
+        releasesLoading={releasesLoading}
         targetSlot={targetSlot}
+        slotConfirmed={preflightMatchesSession && targetSlotBlockingErrors.length === 0}
         frigateSupported={frigateSupported}
         selectedReleaseTag={selectedReleaseTag}
       />

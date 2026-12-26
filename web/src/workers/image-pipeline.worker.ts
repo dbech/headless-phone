@@ -23,7 +23,7 @@ import {
   StreamingSparseDecoder,
   type ResparsePiece,
 } from "../storage/sparse-store";
-import { Ext4SeedWasm } from "../wasm/ext4-seed";
+import { assertRootfsDistro, Ext4SeedWasm } from "../wasm/ext4-seed";
 import { ZstdStreamDecoder } from "../wasm/zstd-stream";
 import ext4WasmUrl from "../wasm/ext4-seed.wasm?url";
 import zstdWasmUrl from "../wasm/zstd-stream.wasm?url";
@@ -360,6 +360,7 @@ async function handlePrepareUserdata(
 
     const ext4 = await getExt4();
     const capabilities = ext4.probeCapabilities(store);
+    assertRootfsDistro(capabilities.distro, req.expectedDistro);
 
     const expectedDevice = req.expectedDevice?.trim().toLowerCase();
     if (expectedDevice) {

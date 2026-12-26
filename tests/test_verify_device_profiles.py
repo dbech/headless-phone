@@ -3,8 +3,12 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
+import os
 import pathlib
+import shutil
 import sys
 import tempfile
 import unittest
@@ -762,6 +766,440 @@ class TestVerifyDeviceProfiles(unittest.TestCase):
             )
             commented_errs = vdp.validate_ci_default_matrices(root, statuses)
             self.assertTrue(any("no non-workflow_dispatch DEVICES_JSON" in e for e in commented_errs), commented_errs)
+
+
+BASE_VERSIONS = {"GRAPHENEOS_KERNEL_6_1_COMMIT": "0123456789abcdef0123456789abcdef01234567"}
+
+
+def _arch_attestation(checks: dict[str, object] | None = None, **overrides: object) -> dict[str, object]:
+    arch: dict[str, object] = {
+        "verified_on_real_hardware": True,
+        "verified_date": "2026-12-20",
+        "verified_by": "test-harness",
+        "hardware_units": "Test Device (synthetic fixture)",
+        "kernel_backend": "grapheneos-6.1",
+        "kernel_commit": BASE_VERSIONS["GRAPHENEOS_KERNEL_6_1_COMMIT"],
+        "kernel_release": "7.2.9-headless-test",
+        "is_ab_device": True,
+        "boot_header_version": 4,
+        "has_init_boot": False,
+        "has_vendor_boot": True,
+        "has_vendor_kernel_boot": False,
+        "has_dtbo": True,
+        "avb_hash_footer": False,
+        "bootctrl_backend": "none",
+        "bootctrl_allow_slot_switch": False,
+        "fastboot_product": "testdev",
+        "bootloader_versions": ["test-bl-1.0"],
+        "notes": "Synthetic Arch attestation.",
+        "required_checks": {
+            "bootloader_unlocked": True,
+            "stage1_initramfs_boot": True,
+            "os_cold_boot_ssh": True,
+            "networking_verified": True,
+            "usb_recovery_console": True,
+            "docker_verified": True,
+            "same_slot_ota_verified": True,
+            "webusb_install_verified": True,
+            "ab_bootctrl_verified": False,
+            "cross_slot_ota_verified": False,
+            **(checks or {}),
+        },
+    }
+    arch.update(overrides)
+    return arch
+
+
+class TestPerDistroGate(unittest.TestCase):
+    def validate(
+        self, *extra_env: str, record: dict[str, object] | None = None, crosscheck_bash: bool = False
+    ) -> list[str]:
+        env = [
+            'DEVICE_CODENAME="testdev"',
+            'DEVICE_NAME="Test Phone"',
+            'KERNEL_BACKEND="grapheneos-6.1"',
+            'BOOT_HEADER_VERSION="4"',
+            *extra_env,
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            dev_dir = _write_synthetic_device(pathlib.Path(td), "testdev", env, record)
+            return vdp.validate_device_profile_dir(dev_dir, BASE_VERSIONS, crosscheck_bash=crosscheck_bash)
+
+    def assert_error(self, errors: list[str], text: str) -> None:
+        self.assertTrue(any(text in e for e in errors), f"no {text!r} in {errors}")
+
+    def arch_verified(self, arch: object, *extra_env: str, **top: object) -> list[str]:
+        """Arch verified while Debian is still experimental."""
+        record = {"schema_version": 1, "device": "testdev", "distros": {"arch": arch}, **top}
+        return self.validate(
+            'SUPPORTED_DISTROS="debian arch"', 'ARCH_VERIFICATION_STATUS="verified"', *extra_env, record=record
+        )
+
+    def test_supported_distros(self) -> None:
+        self.assertEqual(vdp.parse_supported_distros(None), ["debian"])
+        self.assertEqual(vdp.parse_supported_distros("debian arch"), ["debian", "arch"])
+        self.assertEqual(self.validate('SUPPORTED_DISTROS="debian arch"', crosscheck_bash=True), [])
+        for value in ("", "  ", "arch", "arch debian", "debian fedora", "arch arch", "debian,arch", "debian\u00a0arch", "Arch"):
+            with self.subTest(value=value):
+                self.assert_error(self.validate(f'SUPPORTED_DISTROS="{value}"'), "SUPPORTED_DISTROS")
+
+    def test_new_keys_are_literal_and_checked_against_bash(self) -> None:
+        for key in ("SUPPORTED_DISTROS", "ARCH_VERIFICATION_STATUS"):
+            with self.subTest(key=key):
+                self.assertIn(key, vdp.BASH_CROSSCHECK_KEYS)
+                with self.assertRaisesRegex(ValueError, "literal value"):
+                    vdp.parse_env_file(f'{key}="${{OTHER:-arch}}"\n')
+
+    @unittest.skipUnless(os.name == "posix", "the bash crosscheck only runs on POSIX hosts")
+    def test_bash_crosscheck_reports_a_different_distro_list(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            env_path = pathlib.Path(td) / "device.env"
+            env_path.write_text('SUPPORTED_DISTROS="debian arch"\n', encoding="utf-8")
+            self.assertEqual(vdp._crosscheck_with_bash(env_path, None, {"SUPPORTED_DISTROS": "debian arch"}), [])
+            errors = vdp._crosscheck_with_bash(env_path, None, {"SUPPORTED_DISTROS": "debian"})
+        self.assert_error(errors, "parser/bash mismatch for SUPPORTED_DISTROS")
+
+    def test_arch_codename_suffix_is_reserved(self) -> None:
+        for codename, reserved in (("dev-arch", True), ("arch", False), ("dev-arch2", False), ("devarch", False)):
+            with self.subTest(codename=codename), tempfile.TemporaryDirectory() as td:
+                env = [f'DEVICE_CODENAME="{codename}"', 'DEVICE_NAME="Test"', 'KERNEL_BACKEND="mainline"']
+                dev_dir = _write_synthetic_device(pathlib.Path(td), codename, env)
+                errors = vdp.validate_device_profile_dir(dev_dir, {}, crosscheck_bash=False)
+                self.assertEqual(any("must not end in '-arch'" in e for e in errors), reserved, errors)
+
+    def test_arch_status_needs_arch_support_and_a_known_value(self) -> None:
+        for status in ("experimental", "verified"):
+            with self.subTest(status=status):
+                errors = self.validate(f'ARCH_VERIFICATION_STATUS="{status}"')
+                self.assert_error(errors, "requires 'arch' in SUPPORTED_DISTROS")
+        errors = self.validate('SUPPORTED_DISTROS="debian arch"', 'ARCH_VERIFICATION_STATUS="done"')
+        self.assert_error(errors, "unsupported ARCH_VERIFICATION_STATUS")
+
+    def test_arch_verified_needs_an_attestation(self) -> None:
+        env = ('SUPPORTED_DISTROS="debian arch"', 'ARCH_VERIFICATION_STATUS="verified"')
+        self.assert_error(self.validate(*env), "missing hardware-verification.json")
+        record: dict[str, object] = {"schema_version": 1, "device": "testdev"}
+        self.assert_error(self.validate(*env, record=record), "requires a distros.arch attestation")
+        self.assert_error(self.arch_verified("yes"), "distros.arch must be a JSON object")
+        self.assert_error(self.validate(*env, record={**record, "distros": []}), "distros must be a JSON object")
+        self.assert_error(self.validate(*env, record={**record, "distros": {"fedora": {}}}), "distros.fedora")
+
+    def test_arch_verified_passes_and_every_check_counts(self) -> None:
+        self.assertEqual(self.arch_verified(_arch_attestation()), [])
+        checks = _arch_attestation()["required_checks"]
+        assert isinstance(checks, dict)
+        for name, value in checks.items():
+            for bad in (not value, None, int(value)):
+                with self.subTest(check=name, bad=bad):
+                    errors = self.arch_verified(_arch_attestation({name: bad}))
+                    self.assert_error(errors, f"required_checks.{name} must be boolean {str(value).lower()}")
+
+    def test_arch_attestation_fields(self) -> None:
+        for field, bad in (
+            ("verified_on_real_hardware", "true"),
+            ("verified_on_real_hardware", 1),
+            ("verified_date", "20 Dec 2026"),
+            ("verified_date", "2026-02-30"),
+            ("verified_by", "TBD"),
+            ("hardware_units", ""),
+            ("kernel_release", None),
+            ("notes", "todo"),
+            ("required_checks", []),
+            ("kernel_backend", "mainline"),
+            ("kernel_commit", "deadbeef" * 5),
+            ("boot_header_version", 3),
+            ("boot_header_version", "4"),
+            ("bootctrl_backend", "gpt-ab"),
+            ("fastboot_product", "otherdev"),
+            ("bootloader_versions", []),
+            ("bootloader_versions", "test-bl-1.0"),
+            ("bootloader_versions", [""]),
+            ("bootloader_versions", ["TBD"]),
+        ):
+            with self.subTest(field=field, bad=bad):
+                self.assert_error(self.arch_verified(_arch_attestation(**{field: bad})), field)
+        for field in (
+            "is_ab_device",
+            "has_init_boot",
+            "has_vendor_boot",
+            "has_vendor_kernel_boot",
+            "has_dtbo",
+            "avb_hash_footer",
+            "bootctrl_allow_slot_switch",
+        ):
+            flipped = not _arch_attestation()[field]
+            with self.subTest(field=field):
+                self.assert_error(self.arch_verified(_arch_attestation(**{field: flipped})), f"distros.arch: {field}=")
+        self.assert_error(self.arch_verified(_arch_attestation(), device="other"), "must match codename")
+        self.assert_error(self.arch_verified(_arch_attestation(), schema_version=1.0), "schema_version")
+
+    def test_arch_build_fields_are_required_and_follow_the_profile(self) -> None:
+        for field in (
+            "kernel_backend",
+            "kernel_commit",
+            "is_ab_device",
+            "boot_header_version",
+            "has_init_boot",
+            "has_vendor_boot",
+            "has_vendor_kernel_boot",
+            "has_dtbo",
+            "avb_hash_footer",
+            "bootctrl_backend",
+            "bootctrl_allow_slot_switch",
+            "fastboot_product",
+            "bootloader_versions",
+        ):
+            arch = _arch_attestation()
+            del arch[field]
+            with self.subTest(missing=field):
+                # Debian's value at the top level does not stand in for a missing one
+                errors = self.arch_verified(arch, **{field: _arch_attestation()[field]})
+                self.assertTrue(any("distros.arch" in e and field in e for e in errors), errors)
+        # A later change of the profile makes an attestation stale.
+        self.assert_error(self.arch_verified(_arch_attestation(), 'HAS_INIT_BOOT="1"'), "has_init_boot")
+        self.assert_error(self.arch_verified(_arch_attestation(), 'AVB_HASH_FOOTER="1"'), "avb_hash_footer")
+        sku = _arch_attestation(fastboot_product="TEST-SKU")
+        self.assertEqual(self.arch_verified(sku, 'FASTBOOT_PRODUCTS="testdev TEST-SKU"'), [])
+
+    def test_arch_non_ab_device_is_cli_only(self) -> None:
+        errors = self.arch_verified(_arch_attestation(), 'IS_AB_DEVICE="0"')
+        self.assert_error(errors, "webusb_install_verified must be boolean false")
+        cli_only = _arch_attestation({"webusb_install_verified": False}, is_ab_device=False)
+        self.assertEqual(self.arch_verified(cli_only, 'IS_AB_DEVICE="0"'), [])
+
+    def test_arch_and_debian_verified_with_bootctrl(self) -> None:
+        env = (
+            'DEVICE_VERIFICATION_STATUS="verified"',
+            'BOOTCTRL_BACKEND="devinfo"',
+            'BOOTCTRL_ALLOW_BOOTLOADERS="test-bl-1.0"',
+            'SUPPORTED_DISTROS="debian arch"',
+        )
+        checks: dict[str, object] = {"ab_bootctrl_verified": True, "cross_slot_ota_verified": True}
+
+        def both(arch: dict[str, object]) -> list[str]:
+            record = _make_valid_verified_record(distros={"arch": arch})
+            return self.validate(*env, 'ARCH_VERIFICATION_STATUS="verified"', record=record)
+
+        bootctrl: dict[str, object] = {"bootctrl_backend": "devinfo", "bootctrl_allow_slot_switch": True}
+        self.assertEqual(both(_arch_attestation(checks, **bootctrl)), [])
+        self.assert_error(both(_arch_attestation()), "ab_bootctrl_verified must be boolean true")
+        self.assert_error(
+            both(_arch_attestation(checks, **bootctrl, bootloader_versions=["other-bl"])),
+            "distros.arch: BOOTCTRL_ALLOW_BOOTLOADERS",
+        )
+        # Debian's record alone never promotes Arch, and does not have to mention it.
+        self.assertEqual(self.validate(*env, record=_make_valid_verified_record()), [])
+
+    def test_arch_boot_chain_hashes(self) -> None:
+        abl1, abl2 = "a" * 64, "b" * 64
+        xbl1, xbl2 = "c" * 64, "d" * 64
+        env = (
+            'DEVICE_VERIFICATION_STATUS="verified"',
+            'BOOTCTRL_BACKEND="gpt-ab"',
+            'BOOTCTRL_ALLOW_BOOTLOADERS="test-bl-1.0"',
+            f'BOOTCTRL_ALLOW_ABL_SHA256="{abl1},{abl2}"',
+            f'BOOTCTRL_ALLOW_XBL_SHA256="{xbl1},{xbl2}"',
+            'SUPPORTED_DISTROS="debian arch"',
+            'ARCH_VERIFICATION_STATUS="verified"',
+        )
+        checks: dict[str, object] = {"ab_bootctrl_verified": True, "cross_slot_ota_verified": True}
+        bootctrl: dict[str, object] = {"bootctrl_backend": "gpt-ab", "bootctrl_allow_slot_switch": True}
+
+        def check_arch(**arch_overrides: object) -> list[str]:
+            record = _make_valid_verified_record(
+                bootctrl_backend="gpt-ab",
+                abl_sha256=[abl1, abl2],
+                xbl_sha256=[xbl1, xbl2],
+                distros={"arch": _arch_attestation(checks, **bootctrl, **arch_overrides)},
+            )
+            return self.validate(*env, record=record)
+
+        self.assertEqual(check_arch(abl_sha256=[abl1, abl2], xbl_sha256=[xbl1, xbl2]), [])
+        self.assert_error(check_arch(), "distros.arch: BOOTCTRL_ALLOW_ABL_SHA256 must exactly match")
+        self.assert_error(check_arch(abl_sha256=[abl2, abl1], xbl_sha256=[xbl1, xbl2]), "distros.arch: BOOTCTRL_ALLOW_ABL_SHA256")
+        self.assert_error(check_arch(abl_sha256=[abl1, abl2], xbl_sha256=[xbl2, xbl1]), "distros.arch: BOOTCTRL_ALLOW_XBL_SHA256")
+        self.assert_error(check_arch(abl_sha256=[abl1], xbl_sha256=[xbl1, xbl2]), "distros.arch: abl_sha256 and xbl_sha256")
+        self.assert_error(check_arch(abl_sha256=None, xbl_sha256=None), "distros.arch: abl_sha256 must be a JSON array")
+        self.assert_error(check_arch(abl_sha256=[abl1.upper(), abl2], xbl_sha256=[xbl1, xbl2]), "64-char lowercase hex")
+        # BOOTCTRL_BACKEND="none" must reject non-empty ABL/XBL hashes on Arch too.
+        self.assert_error(
+            self.arch_verified(_arch_attestation(abl_sha256=[abl1], xbl_sha256=[xbl1])),
+            "distros.arch: device 'testdev' uses BOOTCTRL_BACKEND='none'",
+        )
+
+    def test_arch_alone_cannot_enable_bootctrl(self) -> None:
+        arch = _arch_attestation({"ab_bootctrl_verified": True, "cross_slot_ota_verified": True})
+        errors = self.arch_verified(
+            arch,
+            'BOOTCTRL_BACKEND="devinfo"',
+            'BOOTCTRL_ALLOW_BOOTLOADERS="test-bl-1.0"',
+            bootloader_versions=["test-bl-1.0"],
+        )
+        self.assert_error(errors, "must keep BOOTCTRL_BACKEND='none'")
+
+    def test_undeclared_arch_attestation_is_blocked(self) -> None:
+        record: dict[str, object] = {"schema_version": 1, "device": "testdev", "distros": {"arch": _arch_attestation()}}
+        for env in (
+            ('SUPPORTED_DISTROS="debian arch"', 'ARCH_VERIFICATION_STATUS="experimental"'),
+            ('SUPPORTED_DISTROS="debian arch"',),
+            (),
+        ):
+            with self.subTest(env=env):
+                self.assert_error(self.validate(*env, record=record), "distros.arch.verified_on_real_hardware is true")
+        draft = {**record, "distros": {"arch": {"verified_on_real_hardware": False}}}
+        self.assertEqual(self.validate('SUPPORTED_DISTROS="debian arch"', record=draft), [])
+
+    def ci_errors(self, script: str, arch_statuses: dict[str, str] | None = None) -> list[str]:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            ci_dir = root / ".github" / "workflows"
+            ci_dir.mkdir(parents=True)
+            (ci_dir / "ci.yml").write_text("DEVICES_JSON='[\"alpha\"]'\n" + script, encoding="utf-8")
+            _write_synthetic_device(
+                root, "alpha", ['SUPPORTED_DISTROS="debian arch"', 'ARCH_VERIFICATION_STATUS="verified"']
+            )
+            _write_synthetic_device(root, "beta", ['SUPPORTED_DISTROS="debian arch"'])
+            _write_synthetic_device(root, "gamma", ['DEVICE_VERIFICATION_STATUS="verified"'])
+            return vdp.validate_ci_default_matrices(root, {"alpha": "verified"}, arch_statuses)
+
+    def test_arch_ci_matrix(self) -> None:
+        for line in (
+            "",
+            "ARCH_DEVICES_JSON='[]'\n",
+            'ARCH_DEVICES_JSON="[]"\n',
+            "ARCH_DEVICES_JSON='[\"alpha\"]'  # verified\n",
+            "export ARCH_DEVICES_JSON='[\"alpha\"]'\n",
+            "export ARCH_DEVICES_JSON='[]'\n",
+            "# ARCH_DEVICES_JSON='[\"beta\"]'\n",
+            'echo "arch_devices=${ARCH_DEVICES_JSON}"\n',
+        ):
+            with self.subTest(line=line):
+                self.assertEqual(self.ci_errors(line), [])
+        for line, text in (
+            ("ARCH_DEVICES_JSON='[\"alpha\",\"beta\"]'\n", "unverified device 'beta'"),
+            ("ARCH_DEVICES_JSON='[\"gamma\"]'\n", "'gamma', which has no 'arch'"),
+            ("ARCH_DEVICES_JSON='[\"nosuch\"]'\n", "'nosuch', which has no 'arch'"),
+            ("ARCH_DEVICES_JSON='[alpha]'\n", "invalid ARCH_DEVICES_JSON"),
+            ('ARCH_DEVICES_JSON="$(list_devices)"\n', "single-quoted JSON array literal"),
+            ("export ARCH_DEVICES_JSON='[\"beta\"]'\n", "unverified device 'beta'"),
+            ("  export  ARCH_DEVICES_JSON='[\"gamma\"]'\n", "'gamma', which has no 'arch'"),
+            ("ARCH_DEVICES_JSON+='[\"alpha\"]'\n", "single-quoted JSON array literal"),
+            ("export ARCH_DEVICES_JSON+='[\"beta\"]'\n", "single-quoted JSON array literal"),
+            ("declare -x ARCH_DEVICES_JSON='[\"beta\"]'\n", "single-quoted JSON array literal"),
+            ("true && ARCH_DEVICES_JSON='[\"beta\"]'\n", "single-quoted JSON array literal"),
+        ):
+            with self.subTest(line=line):
+                errors = self.ci_errors(line)
+                self.assertEqual(len(errors), 1, errors)
+                self.assertIn(text, errors[0])
+        self.assertIn("unverified", self.ci_errors("ARCH_DEVICES_JSON='[\"alpha\"]'\n", {"alpha": "experimental"})[0])
+
+    def test_arch_ci_matrix_is_free_only_inside_workflow_dispatch(self) -> None:
+        script = (
+            'if [[ "${{GITHUB_EVENT_NAME}}" {op} "workflow_dispatch" ]]; then\n'
+            '  if [[ "${{INPUT_DEVICE}}" == "all" ]]; then\n'
+            "    ARCH_DEVICES_JSON='[\"beta\"]'\n"
+            "  else\n"
+            '    ARCH_DEVICES_JSON="[\\"${{INPUT_DEVICE}}\\"]"\n'
+            "  fi\n"
+            "else\n"
+            "  ARCH_DEVICES_JSON='{default}'\n"
+            "fi\n"
+        )
+        self.assertEqual(self.ci_errors(script.format(op="==", default="[]")), [])
+        self.assertEqual(len(self.ci_errors(script.format(op="==", default='["beta"]'))), 1)
+        self.assertEqual(len(self.ci_errors(script.format(op="!=", default="[]"))), 2)
+
+    def test_check_ci_arch_devices(self) -> None:
+        for value, text in (
+            ("[]", None),
+            ('["alpha"]', None),
+            ('["alpha","beta"]', "unverified device 'beta'"),
+            ('["gamma"]', "'gamma', which has no 'arch'"),
+            ('["nosuch"]', "'nosuch', which has no 'arch'"),
+            ("[1]", "1, which has no 'arch'"),
+            ("", "invalid ARCH_DEVICES_JSON"),
+            ('"alpha"', "must be a JSON array"),
+            ("{}", "must be a JSON array"),
+            ("null", "must be a JSON array"),
+        ):
+            with self.subTest(value=value):
+                errors = vdp.validate_ci_arch_devices_json(value, {"alpha": "verified", "beta": "experimental"})
+                self.assertEqual(len(errors), 1 if text else 0, errors)
+                if text:
+                    self.assertIn(text, errors[0])
+        for value, code in (
+            ("[]", 0), ('["flame"]', 0), ('["raven"]', 0), ('["flame","raven"]', 0),
+            ('["dev"]', 1), ('["pdx223"]', 1), ("null", 1)
+        ):
+            with self.subTest(value=value), contextlib.redirect_stderr(io.StringIO()) as err:
+                args = ["--repo-root", str(REPO_ROOT), "--check-ci-arch-devices", value]
+                self.assertEqual(vdp.main(args), code)
+                self.assertEqual("--check-ci-arch-devices: " in err.getvalue(), bool(code))
+
+    def test_real_debian_verified_profiles_enforce_per_os_arch_gate(self) -> None:
+        errors, statuses = vdp.validate_repo_devices(REPO_ROOT)
+        self.assertEqual(errors, [])
+        arch_statuses = vdp.collect_arch_statuses(REPO_ROOT)
+        for device, backend, expected_arch in (("flame", "gpt-ab", "verified"), ("raven", "devinfo", "verified")):
+            with self.subTest(device=device):
+                self.assertEqual(dict(statuses)[device], "verified")
+                self.assertEqual(arch_statuses[device], expected_arch)
+                text = (REPO_ROOT / "devices" / device / "device.env").read_text(encoding="utf-8")
+                self.assertIn(f'\nBOOTCTRL_BACKEND="{backend}"\n', text)
+                # Claiming Arch without its own distros.arch attestation is refused.
+                with tempfile.TemporaryDirectory() as td:
+                    root = pathlib.Path(td)
+                    shutil.copytree(REPO_ROOT / "devices" / device, root / "devices" / device)
+                    (root / "kernel").mkdir()
+                    shutil.copy(REPO_ROOT / "kernel/VERSIONS.env", root / "kernel")
+                    hw_path = root / "devices" / device / "hardware-verification.json"
+                    hw_data = json.loads(hw_path.read_text(encoding="utf-8"))
+                    hw_data.pop("distros", None)
+                    hw_path.write_text(json.dumps(hw_data, indent=2) + "\n", encoding="utf-8", newline="\n")
+                    self.assert_error(vdp.validate_repo_devices(root)[0], "requires a distros.arch attestation")
+
+    def test_docs_table_arch_verification_gate(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            statuses = {"alpha": "verified", "beta": "verified", "gamma": "experimental"}
+            arch_statuses = {"alpha": "verified", "beta": "experimental"}
+            (root / "README.md").write_text(
+                "| Device | Codename | SoC | Status | Notes |\n"
+                "|---|---|---|---|---|\n"
+                "| A | `alpha` | SoC | **Verified live** | Debian 13 & Arch Linux ARM |\n"
+                "| B | `beta` | SoC | **Verified live** | Debian 13 & Arch Linux ARM |\n"
+                "| OS | Devices | Build |\n"
+                "|---|---|---|\n"
+                "| **Arch Linux ARM** | `alpha`, `beta`, `gamma` (**verified live**) | `rootfs/build.sh --distro arch` |\n",
+                encoding="utf-8",
+            )
+            errs = vdp.validate_docs_device_tables(root, statuses, arch_statuses=arch_statuses)
+            self.assert_error(errs, "Notes mention 'Arch Linux ARM'")
+            self.assert_error(errs, "claims 'beta' is verified")
+            self.assert_error(errs, "lists 'gamma', which does not declare 'arch'")
+            # Clean verified-only Arch row passes.
+            (root / "README.md").write_text(
+                "| OS | Devices | Build |\n"
+                "|---|---|---|\n"
+                "| **Arch Linux ARM** | `alpha` (**verified live**) | `rootfs/build.sh --distro arch` |\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(vdp.validate_docs_device_tables(root, statuses, arch_statuses=arch_statuses), [])
+
+    def test_summary_shows_the_arch_status(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            (root / "kernel").mkdir()
+            (root / "kernel" / "VERSIONS.env").write_text("", encoding="utf-8")
+            common = ['DEVICE_NAME="Test"', 'KERNEL_BACKEND="mainline"']
+            _write_synthetic_device(root, "dev", ['DEVICE_CODENAME="dev"', *common, 'SUPPORTED_DISTROS="debian arch"'])
+            _write_synthetic_device(root, "plain", ['DEVICE_CODENAME="plain"', *common])
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(vdp.main(["--repo-root", str(root)]), 0)
+        self.assertIn("device profile dev         : verification_status=experimental (arch=experimental)\n", out.getvalue())
+        self.assertIn("device profile plain       : verification_status=experimental\n", out.getvalue())
 
 
 if __name__ == "__main__":

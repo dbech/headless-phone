@@ -6,10 +6,13 @@ Browser-based **WebUSB fastboot flasher** and **Raspberry Pi Imager-style setup 
 
 - **Zero native CLI installs on Chromium desktop browsers** (Chrome, Edge, Brave over HTTPS or `localhost`). Firefox/Safari automatically get **Config & CLI Companion Mode** (download `node.yaml` / NoCloud seed files + copy exact `tools/flash.py` commands).
 - **Device profiles synced directly from `devices/*/device.env`** (`scripts/sync-devices.mjs`) so partition sizes, `HAS_INIT_BOOT`, `HAS_VENDOR_BOOT`, `HAS_VENDOR_KERNEL_BOOT`, `HAS_DTBO`, `BOOTCTRL_BACKEND`, and `BOOTCTRL_ALLOW_BOOTLOADERS` never drift.
+- **Operating system selection** appears on devices that list multiple options in `SUPPORTED_DISTROS`. Debian 13 uses `userdata-<codename>.simg.zst` and Arch Linux ARM uses `userdata-<codename>-arch.simg.zst`. Both use the same boot bundle. Arch requires separate hardware verification, even on a verified Debian device.
+- **Arch first boot** uses NetworkManager for Wi-Fi, access points and static Ethernet.
 - **Constant-memory streaming pipeline (~40–60 MiB peak JS/WASM RAM):**
   - Streams GitHub Release `.tar.zst` and `.simg.zst` through a hardened same-origin Cloudflare Pages Functions proxy (`/api/releases/*`), and auto-resolves pinned source archive SHA-256 digests for Frigate/Kismet presets via `/api/archive-sha256/:ref`.
   - Verifies streaming SHA-256 against release `SHA256SUMS.txt` and inner boot bundle `SHA256SUMS.txt` *before* flashing a single byte.
   - Decompresses Zstandard in WASM (`zstd-stream.wasm`, capped at 32 MiB window) directly into a per-session **OPFS** sparse block store (`FileSystemSyncAccessHandle`).
+  - Checks the image’s `/etc/headless-phone/distro` before writing. A missing marker identifies a legacy Debian image. An unreadable, malformed or mismatched marker stops the install.
   - Injects `/var/lib/cloud/seed/nocloud/{meta-data,user-data,network-config}` via real upstream `e2fsprogs` `libext2fs` compiled to WebAssembly (`ext4-seed.wasm`), probing `/etc/headless-phone/device` and `/etc/headless-phone/factory-user` (enforcing legacy `<= v0.6.0` `pixel` vs `admin` lockout protection), enforcing `0700`/`0600` `root:root` permissions, full inode/block reclamation, stale `network-config` removal, and read-only re-open byte-for-byte verification.
   - Resplits sparse chunks strictly `<= min(max-download-size, 256 MiB)` with full-partition leading/internal/trailing `DONT_CARE` headers (matching AOSP `libsparse`).
 - **Safety & Anti-Rollback Guardrails:**

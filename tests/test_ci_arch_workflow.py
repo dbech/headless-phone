@@ -1,0 +1,235 @@
+"""Exercise the CI planner and Arch artifact checks without building a kernel."""
+
+import json
+from pathlib import Path
+import shlex
+import subprocess
+import tempfile
+import textwrap
+import unittest
+
+import yaml
+
+from tools import verify_device_profiles as profiles
+
+
+ROOT = Path(__file__).resolve().parents[1]
+WORKFLOWS = ROOT / ".github/workflows"
+CI = (WORKFLOWS / "ci.yml").read_text(encoding="utf-8")
+WORKFLOW = yaml.safe_load(CI)
+JOBS = WORKFLOW["jobs"]
+PLAN = next(step["run"] for step in JOBS["checks"]["steps"] if step.get("id") == "plan")
+
+
+def bash(script, *args):
+    # Feed LF bytes through stdin so the same tests also work with Windows' WSL launcher.
+    return subprocess.run(
+        ["bash", *args, "-s"], cwd=ROOT, input=script.encode(), capture_output=True, timeout=60
+    )
+
+
+class ArchWorkflowTests(unittest.TestCase):
+    def test_workflow_syntax_and_inputs(self):
+        for path in WORKFLOWS.glob("*.yml"):
+            with self.subTest(path=path):
+                self.assertIn("jobs", yaml.safe_load(path.read_text(encoding="utf-8")))
+        # PyYAML treats the unquoted key "on" as True.
+        inputs = WORKFLOW[True]["workflow_dispatch"]["inputs"]
+        self.assertEqual(inputs["distro"]["type"], "choice")
+        self.assertEqual(inputs["distro"]["options"], ["debian", "arch", "all"])
+        self.assertEqual(inputs["distro"]["default"], "debian")
+        scripts = [step["run"] for job in JOBS.values() for step in job["steps"] if "run" in step]
+        result = bash("\n".join(scripts), "-n")
+        self.assertEqual(result.returncode, 0, result.stderr.decode())
+
+    def test_matrix_verification_gate(self):
+        errors, statuses = profiles.validate_repo_devices(ROOT)
+        self.assertEqual(errors, [])
+        arch_statuses = profiles.collect_arch_statuses(ROOT)
+        self.assertEqual(arch_statuses, {"flame": "verified", "raven": "verified"})
+        arch_statuses["fixture"] = "experimental"
+        for device, status in arch_statuses.items():
+            with self.subTest(device=device), tempfile.TemporaryDirectory() as tmp:
+                ci = Path(tmp) / ".github/workflows/ci.yml"
+                ci.parent.mkdir(parents=True)
+                ci.write_text(CI.replace("ARCH_DEVICES_JSON='[]'", f"""ARCH_DEVICES_JSON='["{device}"]'"""),
+                              encoding="utf-8")
+                errors = profiles.validate_ci_default_matrices(Path(tmp), dict(statuses), arch_statuses)
+                if status == "verified":
+                    self.assertEqual(errors, [])
+                else:
+                    self.assertIn(f"unverified device '{device}'", "\n".join(errors))
+
+    def plan(self, device, distro, *, event="workflow_dispatch", ref="refs/heads/master", error=None,
+             script=PLAN):
+        env = dict(INPUT_DEVICE=device, INPUT_DISTRO=distro, INPUT_BUILD_MODE="custom",
+                   GITHUB_EVENT_NAME=event, GITHUB_REF=ref, GITHUB_EVENT_BEFORE="")
+        setup = "".join(f"{key}={shlex.quote(value)}\n" for key, value in env.items())
+        setup += 'set -e\nGITHUB_OUTPUT="$(mktemp)"\ntrap \'rm -f "$GITHUB_OUTPUT"\' EXIT\n'
+        result = bash(setup + "(\n" + script + ') >/dev/null\ncat "$GITHUB_OUTPUT"\n')
+        if error:
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(error, result.stderr.decode())
+            return
+        self.assertEqual(result.returncode, 0, result.stderr.decode())
+        return dict(line.split("=", 1) for line in result.stdout.decode().splitlines())
+
+    def test_automatic_builds_stay_debian_only(self):
+        for event, ref in (("push", "refs/heads/master"), ("push", "refs/tags/v1"), ("pull_request", "refs/pull/1/merge")):
+            with self.subTest(event=event, ref=ref):
+                out = self.plan("flame", "arch", event=event, ref=ref)
+                self.assertEqual(json.loads(out["devices"]), ["raven", "pdx223", "rango", "flame"])
+                self.assertEqual(out["arch_devices"], "[]")
+                self.assertEqual(out["run_arch_build"], "false")
+                self.assertEqual(out["run_debian_build"], out["run_build"])
+                if event == "push":
+                    self.assertEqual(out["run_build"], "true")
+
+    def test_manual_builds(self):
+        options = WORKFLOW[True]["workflow_dispatch"]["inputs"]["device"]["options"]
+        all_devices = [device for device in options if device != "all"]
+        for device, distro, kernels, arch in (
+            ("flame", "", ["flame"], []),
+            ("flame", "debian", ["flame"], []),
+            ("raven", "all", ["raven"], ["raven"]),
+            ("raven", "arch", ["raven"], ["raven"]),
+            ("flame", "arch", ["flame"], ["flame"]),
+            ("pdx223", "all", ["pdx223"], []),
+            ("all", "arch", ["raven", "flame"], ["raven", "flame"]),
+            ("all", "all", all_devices, ["raven", "flame"]),
+        ):
+            with self.subTest(device=device, distro=distro):
+                out = self.plan(device, distro)
+                self.assertEqual(json.loads(out["devices"]), kernels)
+                self.assertEqual(json.loads(out["arch_devices"]), arch)
+                self.assertEqual(out["run_build"], "true")
+                self.assertEqual(out["run_debian_build"], "false" if distro == "arch" else "true")
+                self.assertEqual(out["run_arch_build"], "true" if arch else "false")
+        self.plan("pdx223", "arch", error="SUPPORTED_DISTROS")
+        self.plan("flame", "unknown", error="unknown distro")
+
+    def test_automatic_arch_matrix_is_checked_when_it_runs(self):
+        # The static check does not follow `read`; the check of the resolved list has to refuse it.
+        start = 'RUN_ARCH_BUILD="false"\n'
+        self.assertEqual(PLAN.count(start), 1)
+        script = PLAN.replace(start, start + "read -r ARCH_DEVICES_JSON <<< '[\"oriole\"]'\n")
+        self.plan("oriole", "", event="push", ref="refs/tags/v1", script=script, error="'oriole', which has no 'arch' in SUPPORTED_DISTROS")
+
+    def test_rootfs_jobs_and_release(self):
+        arch = JOBS["rootfs-arch"]
+        self.assertEqual(arch["runs-on"], "ubuntu-24.04-arm")
+        self.assertEqual(arch["needs"], ["checks", "kernel"])
+        self.assertEqual(arch["if"], "needs.checks.outputs.run_arch_build == 'true'")
+        self.assertIn("outputs.arch_devices", arch["strategy"]["matrix"]["device"])
+        self.assertEqual(JOBS["rootfs"]["if"], "needs.checks.outputs.run_debian_build == 'true'")
+        self.assertEqual(JOBS["kernel"]["if"], "needs.checks.outputs.run_build == 'true'")
+        self.assertEqual(arch["steps"][-1]["with"]["name"], "rootfs-arch-${{ matrix.device }}")
+        self.assertNotIn("rootfs-arch", JOBS["release"]["needs"])
+        self.assertIn("github.event_name == 'push'", JOBS["release"]["if"])
+        self.assertIn("refs/tags/v", JOBS["release"]["if"])
+
+    def test_arch_image_checks_and_packaging(self):
+        scripts = {s["name"]: s["run"] for s in JOBS["rootfs-arch"]["steps"] if "run" in s}
+        verify = scripts["Verify Arch system bundle and ext4 image"]
+        package = scripts["Compress sparse Arch rootfs and stage build artifacts"]
+        # Use the real overlay and a small unmounted ext4 fixture, without sudo.
+        fixture = textwrap.dedent(r"""
+            set -euo pipefail
+            repo="$PWD"
+            tmp="$(mktemp -d)"
+            trap 'rm -rf -- "$tmp"' EXIT
+            cd "$tmp"
+            export DEVICE=@DEVICE@ INSTALL_DOCKER=0 GITHUB_STEP_SUMMARY="$tmp/summary"
+            out=out/@DEVICE@/rootfs-arch
+            mkdir -p "$out" root/{home/admin,etc/headless-phone,usr/bin,usr/local,var/lib/headless-phone}
+            cp -R "$repo/rootfs/overlay/usr/local/"{bin,sbin} root/usr/local/
+            chmod 755 root/usr/local/{bin,sbin}/*
+            ln -s /usr/local/sbin/cloud-init-lite root/usr/local/bin/cloud-init
+            echo admin > root/etc/headless-phone/factory-user
+            echo @DEVICE@ > root/etc/headless-phone/device
+            echo arch > root/etc/headless-phone/distro
+            echo '{}' > root/var/lib/headless-phone/installed-system-manifest.json
+            mkdir -p root/etc/systemd/system/{multi-user,sysinit}.target.wants
+            for unit in NetworkManager sshd pacman-init mark-boot-ok mount-vendor firstboot-setup; do
+              target=multi-user
+              case "$unit" in mount-vendor|firstboot-setup) target=sysinit ;; esac
+              ln -s "../$unit.service" "root/etc/systemd/system/$target.target.wants/$unit.service"
+            done
+            for tool in btop @TOOLS@; do install -m755 /dev/null "root/usr/bin/$tool"; done
+            for unit in @UNITS@; do
+              ln -s "/usr/lib/systemd/system/$unit" "root/etc/systemd/system/multi-user.target.wants/$unit"
+            done
+            mkdir -p payload/usr/local/sbin
+            for file in @WORKERS@; do
+              install -Dm755 /dev/null "root/usr/local/lib/$file"
+              install -Dm755 /dev/null "payload/usr/local/lib/$file"
+            done
+            @BREAK@
+            img="$out/rootfs-@DEVICE@-arch.ext4"
+            mkfs.ext4 -q -F -d root "$img" 16M
+            for field in uid gid; do debugfs -w -R "sif /home/admin $field 1000" "$img"; done
+            touch SHA256SUMS.txt payload/usr/local/sbin/os-upgrade
+            echo '@MANIFEST@' > system-manifest.json
+            tar --zstd -cf "$out/headless-phone-system-@DEVICE@-arch.tar.zst" system-manifest.json SHA256SUMS.txt payload
+            echo sparse > "$out/userdata-@DEVICE@-arch.simg"
+            echo licenses > "$out/SOURCES-AND-LICENSES-rootfs-@DEVICE@-arch.txt"
+            echo packages > "$out/pacman-manifest-@DEVICE@-arch.tsv"
+            echo source > "$out/rootfs-arch-local-source-@DEVICE@.tar.zst"
+        """)
+        check = textwrap.dedent(r"""
+            cd out/ci/rootfs-arch-@DEVICE@
+            sha256sum -c SHA256SUMS.txt
+            test "$(zstd -dc userdata-@DEVICE@-arch.simg.zst)" = sparse
+            test -s rootfs-arch-local-source-@DEVICE@.tar.zst
+            test -s "$GITHUB_STEP_SUMMARY"
+        """)
+        workers = ["headless-tpu/headless-tpu-worker", "headless-camera/headless-camera-worker",
+                   "headless-gpu/headless-gpu-worker", "headless-sensors/headless-sensors-worker",
+                   "headless-gnss/shim/libheadless_gnss_stubs.so"]
+        qcom = ["rmtfs", "tqftpserv", "pd-mapper"]
+
+        def run(device, script, broken="true", worker_mode="0755"):
+            files = workers if device == "raven" else []
+            manifest = {"distro": "arch", "device": device, "files": [
+                {"path": "/usr/local/bin/cloud-init", "type": "symlink", "target": "/usr/local/sbin/cloud-init-lite"},
+                *({"path": f"/usr/local/lib/{file}", "type": "file", "mode": worker_mode} for file in files),
+            ]}
+            setup = fixture
+            for name, value in {
+                "DEVICE": device,
+                "TOOLS": " ".join({"raven": ["iwpan"], "flame": qcom}.get(device, [])),
+                "UNITS": " ".join(f"{name}.service" for name in qcom) if device == "flame" else "",
+                "WORKERS": " ".join(files),
+                "MANIFEST": json.dumps(manifest),
+                "BREAK": broken,
+            }.items():
+                setup = setup.replace(f"@{name}@", value)
+            return bash(setup + script.replace("@DEVICE@", device))
+
+        for device in ("flame", "raven"):
+            with self.subTest(device=device):
+                result = run(device, "(\n" + verify + ")\n(\n" + package + ")\n" + check)
+                self.assertEqual(result.returncode, 0, result.stderr.decode())
+        for device, script, broken, error in (
+            ("flame", "INSTALL_DOCKER=1\n", "true", "/usr/bin/docker"),
+            ("flame", "", "rm root/usr/bin/btop", "/usr/bin/btop"),
+            ("raven", "", "rm root/usr/bin/iwpan", "/usr/bin/iwpan"),
+            ("raven", "", f"chmod 644 root/usr/local/lib/{workers[-1]}", workers[-1]),
+            ("raven", "", f"rm payload/usr/local/lib/{workers[0]}", workers[0]),
+            ("flame", "", "chmod 644 root/usr/bin/pd-mapper", "/usr/bin/pd-mapper"),
+            ("flame", "", "rm root/etc/systemd/system/multi-user.target.wants/pd-mapper.service", "wants/pd-mapper.service"),
+        ):
+            with self.subTest(device=device, script=script, broken=broken):
+                result = run(device, script + verify, broken)
+                self.assertNotEqual(result.returncode, 0)
+                # The last check that was started is the one that failed.
+                checks = [line for line in result.stderr.decode().splitlines() if line.startswith("Checking ")]
+                self.assertIn(error, checks[-1])
+        self.assertNotEqual(run("raven", verify, worker_mode="0644").returncode, 0)
+        leftover = "printf 'gcc\\t16-1\\n' >> out/flame/rootfs-arch/pacman-manifest-flame-arch.tsv\n"
+        self.assertIn("build tools were left", run("flame", leftover + verify).stderr.decode())
+        self.assertEqual(run("flame", "INSTALL_BTOP=0\n" + verify, "rm root/usr/bin/btop").returncode, 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

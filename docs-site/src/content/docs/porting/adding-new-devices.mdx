@@ -246,6 +246,76 @@ Every profile is a bash-sourceable `KEY="VALUE"` file validated in CI (`source k
   All devices share `kernel/headless.fragment` (systemd, Docker, cgroups v2, `nftables`, USB-C gadget/Ethernet). If your target device needs additional Kconfig symbols or overrides — for example `devices/rango/kernel.fragment` (which keeps `# CONFIG_SLAB_CANARY is not set` for hardware MTE and `# CONFIG_DEBUG_INFO_BTF is not set` so the uncompressed `Image` ~34 MiB stays well under `deepspace` ABL's 40 MiB limit) or `devices/pdx223/kernel.fragment` (which trims unrelated arm64 SoC families and compiles Stage 1 drivers built-in `=y`) — place them in `devices/<codename>/kernel.fragment`; both Kleaf (`grapheneos-6.1` / `6.18`) and `mainline` (`kernel/merge_fragment.py`) merge it automatically.
 </Aside>
 
+### Files for One Device (`devices/<codename>/overlay/`)
+
+This tree is copied over `rootfs/overlay/` in every image for the device, on Debian and Arch. Use it for helpers, udev rules or audio profiles that no other device needs. `os-upgrade` only updates the files under its allowlisted prefixes; the rest needs a new rootfs image.
+
+## Optional: Arch Linux ARM
+
+Debian 13 is the default and comes first. To offer Arch as well, add this to `device.env`:
+
+```bash title="devices/<codename>/device.env (excerpt)"
+SUPPORTED_DISTROS="debian arch"
+ARCH_VERIFICATION_STATUS="experimental"
+```
+
+`rootfs/build.sh --distro arch <codename>` then builds an Arch image for the same boot images. What the device needs beyond the base goes into `devices/<codename>/arch/`, and every part is optional:
+
+| Path | Purpose |
+|---|---|
+| `packages.txt` | More Arch packages, one per line |
+| `services.txt` | More systemd units to enable |
+| `overlay/` | Files for Arch on this device |
+| `packages/<name>/PKGBUILD` | Software that Arch Linux ARM does not package |
+
+### Verification per OS
+
+A Debian result does not count for Arch. `DEVICE_VERIFICATION_STATUS` and the top level of `hardware-verification.json` are about Debian. To set `ARCH_VERIFICATION_STATUS="verified"`, repeat the tests on an Arch install and record them under `distros.arch`:
+
+```json title="devices/<codename>/hardware-verification.json (excerpt)"
+{
+  "distros": {
+    "arch": {
+      "verified_on_real_hardware": true,
+      "verified_date": "YYYY-MM-DD",
+      "verified_by": "<github-user>",
+      "hardware_units": "<model and number of units>",
+      "kernel_backend": "mainline",
+      "kernel_commit": "<pinned-40-char-sha>",
+      "kernel_release": "<uname -r>",
+      "is_ab_device": true,
+      "boot_header_version": 4,
+      "has_init_boot": true,
+      "has_vendor_boot": true,
+      "has_vendor_kernel_boot": false,
+      "has_dtbo": true,
+      "avb_hash_footer": false,
+      "bootctrl_backend": "none",
+      "bootctrl_allow_slot_switch": false,
+      "fastboot_product": "<product>",
+      "bootloader_versions": ["<bootloader-version>"],
+      "required_checks": {
+        "bootloader_unlocked": true,
+        "stage1_initramfs_boot": true,
+        "os_cold_boot_ssh": true,
+        "networking_verified": true,
+        "usb_recovery_console": true,
+        "docker_verified": true,
+        "same_slot_ota_verified": true,
+        "webusb_install_verified": true,
+        "ab_bootctrl_verified": false,
+        "cross_slot_ota_verified": false
+      },
+      "notes": "<what was tested>"
+    }
+  }
+}
+```
+
+The last two checks must match the profile: `ab_bootctrl_verified` is `true` only with a `BOOTCTRL_BACKEND` other than `none`, and `cross_slot_ota_verified` only if slot switching is enabled. `tools/verify_device_profiles.py` and `web/scripts/sync-devices.mjs` refuse a status without a matching record. The website shows Arch as verified only on a device where Debian is verified too.
+
+Before Arch images go into a public release, the complete corresponding source has to be published with them. See [Licensing](/porting/building-from-source/#licensing--complete-corresponding-source).
+
 ## Mainline Linux & Qualcomm Porting Features
 
 Bringing up **Sony Xperia 1 IV (`pdx223` / SM8450)** and **Google Pixel 4 (`flame` / SM8150)** on upstream Linux `v7.3.8` established five reusable declarative primitives for mainline and Qualcomm ABL targets:

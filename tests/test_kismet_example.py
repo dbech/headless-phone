@@ -1134,20 +1134,36 @@ BSS 99:88:77:66:55:44(on wlan0)
     def test_run_daemon_sigterm_wakes_promptly(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             missing_tok = pathlib.Path(td) / "missing.key"
+            orig_wait = wifi_scan_mod._wait_interruptible
+            entered_wait = threading.Event()
+            daemon_done = threading.Event()
 
-            def send_term_soon() -> None:
-                time.sleep(0.15)
+            def wait_wrapper(*args, **kwargs):
+                entered_wait.set()
+                return orig_wait(*args, **kwargs)
+
+            def send_term_in_wait() -> None:
+                if not entered_wait.wait(timeout=10.0) or daemon_done.is_set():
+                    return
+                if daemon_done.wait(timeout=0.05):
+                    return
                 os.kill(os.getpid(), signal.SIGTERM)
 
-            t = threading.Thread(target=send_term_soon, daemon=True)
+            t = threading.Thread(target=send_term_in_wait, daemon=True)
             t.start()
             t0 = time.monotonic()
-            rc = wifi_scan_mod.run_daemon(
-                iface="wlan0",
-                token_file=missing_tok,
-                interval_s=30.0,
-                install_signals=True,
-            )
+            try:
+                with mock.patch.object(wifi_scan_mod, "_wait_interruptible", side_effect=wait_wrapper):
+                    rc = wifi_scan_mod.run_daemon(
+                        iface="wlan0",
+                        token_file=missing_tok,
+                        interval_s=30.0,
+                        install_signals=True,
+                    )
+            finally:
+                daemon_done.set()
+                entered_wait.set()
+                t.join(timeout=2.0)
             elapsed = time.monotonic() - t0
             self.assertEqual(rc, 0)
             self.assertLess(elapsed, 2.5)
@@ -1393,6 +1409,7 @@ class TestGnssNmeaBridge(unittest.TestCase):
         rc = gnss_mod.run_bridge(
             host="127.0.0.1",
             port=0,
+            gnss_ctl_bin="/nonexistent/gnss-ctl",
             install_signals=True,
             popen_factory=fake_popen_and_sigterm,
         )
@@ -1403,29 +1420,51 @@ class TestGnssNmeaBridge(unittest.TestCase):
         self.assertTrue(spawned[0].stdout.closed)
 
     def test_bridge_sigterm_during_restart_wait_wakes_promptly(self) -> None:
+        orig_wait = gnss_mod._wait_interruptible
+        entered_wait = threading.Event()
+        bridge_done = threading.Event()
+        spawned_count = 0
+
         def fake_immediate_exit(_cmd, **kwargs):
+            nonlocal spawned_count
+            spawned_count += 1
             return subprocess.Popen(
                 [sys.executable, "-c", "pass"],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
             )
 
-        def send_term_soon() -> None:
-            time.sleep(0.15)
+        def wait_wrapper(*args, **kwargs):
+            entered_wait.set()
+            return orig_wait(*args, **kwargs)
+
+        def send_term_in_wait() -> None:
+            if not entered_wait.wait(timeout=10.0) or bridge_done.is_set():
+                return
+            if bridge_done.wait(timeout=0.05):
+                return
             os.kill(os.getpid(), signal.SIGTERM)
 
-        t = threading.Thread(target=send_term_soon, daemon=True)
+        t = threading.Thread(target=send_term_in_wait, daemon=True)
         t.start()
         t0 = time.monotonic()
-        rc = gnss_mod.run_bridge(
-            host="127.0.0.1",
-            port=0,
-            restart_delay_s=30.0,
-            install_signals=True,
-            popen_factory=fake_immediate_exit,
-        )
+        try:
+            with mock.patch.object(gnss_mod, "_wait_interruptible", side_effect=wait_wrapper):
+                rc = gnss_mod.run_bridge(
+                    host="127.0.0.1",
+                    port=0,
+                    gnss_ctl_bin="/nonexistent/gnss-ctl",
+                    restart_delay_s=30.0,
+                    install_signals=True,
+                    popen_factory=fake_immediate_exit,
+                )
+        finally:
+            bridge_done.set()
+            entered_wait.set()
+            t.join(timeout=2.0)
         elapsed = time.monotonic() - t0
         self.assertEqual(rc, 0)
+        self.assertEqual(spawned_count, 1)
         self.assertLess(elapsed, 2.5)
 
 

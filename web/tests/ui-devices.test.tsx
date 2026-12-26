@@ -42,6 +42,8 @@ const rangoFixture: DeviceProfile = getDeviceProfile("rango") ?? {
   bootctrlBackend: "none",
   allowedBootloaders: [],
   verificationStatus: "experimental",
+  supportedDistros: ["debian"],
+  distroVerificationStatus: { debian: "experimental", arch: "experimental" },
   statusLabel: "Experimental (bring-up in progress)",
   statusSummary: "Pixel 10 Pro Fold experimental bring-up.",
   defaultSlot: "b",
@@ -352,6 +354,21 @@ describe("UI multi-partition & non-GS101 device rendering", () => {
     const flameBlockedSwitch = screen.getByRole("switch", { name: /Set up Frigate NVR/i }) as HTMLInputElement;
     expect(flameBlockedSwitch.disabled).toBe(true);
     expect(screen.getByText(/Unavailable on v0\.5\.0.*Pixel 4 \(flame\)/i)).toBeTruthy();
+
+    // Arch Linux ARM disables Debian-only Frigate and Kismet switches on raven and flame
+    rerender(
+      <FirstBootSettings
+        device={raven}
+        distro="arch"
+        config={cfg}
+        onChange={vi.fn()}
+        validation={validation}
+        frigateBlockedTag={null}
+      />
+    );
+    expect((screen.getByRole("switch", { name: /Set up Frigate NVR/i }) as HTMLInputElement).disabled).toBe(true);
+    expect((screen.getByRole("switch", { name: /Set up Kismet RF Observer/i }) as HTMLInputElement).disabled).toBe(true);
+    expect(screen.getAllByText(/Currently Debian-only/i).length).toBe(2);
   });
 
   it("logs loose local boot images as unverified, rejects unverified boot bundles, and blocks flashing before USB writes when vendor_kernel_boot_b is missing", async () => {
@@ -461,6 +478,8 @@ describe("UI multi-partition & non-GS101 device rendering", () => {
 
     const preflightMissingVkb: PreflightReport = {
       deviceCodename: "rango",
+      distro: "debian",
+      bootOnly: true,
       usbSessionId: client.sessionId,
       product: "rango",
       isUserspace: false,
