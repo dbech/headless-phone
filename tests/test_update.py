@@ -2847,6 +2847,58 @@ class TestHeadlessUpdateBootAndPolicies(unittest.TestCase):
                 rc_sys = hupd.main(["apply", "--system-bundle", str(sys_tar), "--system-only"], ctx=h_sys.ctx)
             self.assertEqual(rc_sys, 0)
 
+    def test_xun_bq27421_battery_and_bq25890_charger_fixture(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            h = FakeDeviceHarness(
+                base / "xun",
+                device="xun",
+                battery_capacity=None,
+                battery_voltage_uv=None,
+                battery_present=None,
+            )
+            ps = h.sysfs / "class" / "power_supply"
+            bat = ps / "bq27421-0"
+            chg = ps / "bq25890-charger-0"
+            bat.mkdir(parents=True)
+            chg.mkdir(parents=True)
+            (bat / "type").write_text("Battery\n", encoding="utf-8")
+            (bat / "capacity").write_text("62\n", encoding="utf-8")
+            (bat / "voltage_now").write_text("3950000\n", encoding="utf-8")
+            (bat / "status").write_text("Charging\n", encoding="utf-8")
+            (chg / "type").write_text("USB\n", encoding="utf-8")
+            (chg / "status").write_text("Charging\n", encoding="utf-8")
+            (chg / "voltage_now").write_text("3944000\n", encoding="utf-8")
+            (chg / "online").write_text("1\n", encoding="utf-8")
+
+            self.assertEqual(hupd._find_battery_sysfs_dirs(h.ctx), [bat])
+            self.assertEqual(hupd._find_battery_sysfs(h.ctx), bat)
+            gate = hupd.check_battery_gate(h.ctx)
+            self.assertTrue(gate["ok"], gate)
+            self.assertTrue(gate["detected"])
+            self.assertEqual(gate["path"], str(bat))
+            self.assertEqual(gate["capacity_percent"], 62)
+            self.assertEqual(gate["voltage_uv"], 3_950_000)
+            self.assertEqual(gate["status"], "Charging")
+
+            # Charger-only (bq25890) must never be treated as a battery supply.
+            h_chg = FakeDeviceHarness(
+                base / "xun_charger_only",
+                device="xun",
+                battery_capacity=None,
+                battery_voltage_uv=None,
+                battery_present=None,
+            )
+            chg_only = h_chg.sysfs / "class" / "power_supply" / "bq25890-charger-0"
+            chg_only.mkdir(parents=True)
+            (chg_only / "type").write_text("USB\n", encoding="utf-8")
+            (chg_only / "status").write_text("Charging\n", encoding="utf-8")
+            (chg_only / "voltage_now").write_text("3944000\n", encoding="utf-8")
+            (chg_only / "online").write_text("1\n", encoding="utf-8")
+            self.assertEqual(hupd._find_battery_sysfs_dirs(h_chg.ctx), [])
+            self.assertIsNone(hupd._find_battery_sysfs(h_chg.ctx))
+            self.assertFalse(hupd.check_battery_gate(h_chg.ctx)["detected"])
+
     def test_enodata_typeerror_resilience_in_read_text_and_battery_gate(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             base = pathlib.Path(td)
@@ -3112,6 +3164,21 @@ class TestHeadlessUpdateBootAndPolicies(unittest.TestCase):
             parsed_vkb_ok = hupd._validate_boot_images(rango_imgs, expected_hdr_ver=4)
             self.assertTrue(parsed_vkb_ok["vendor_kernel_boot"]["dtb_valid"])
             self.assertEqual(parsed_vkb_ok["vendor_boot"]["dtb_size"], 0)
+
+    def test_v4_bundle_without_vendor_boot_only_when_profile_keeps_the_stock_one(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            (base / "boot.img").write_bytes(build_boot_v3_v4(kernel_payload=b"K", ramdisk_payload=b""))
+            (base / "init_boot.img").write_bytes(
+                build_boot_v3_v4(kernel_payload=b"", ramdisk_payload=make_headless_ramdisk(comp="gzip"))
+            )
+            both = [("boot", base / "boot.img"), ("init_boot", base / "init_boot.img")]
+            with self.assertRaisesRegex(hupd.UpdateError, "missing vendor_boot"):
+                hupd._validate_boot_images(both, expected_hdr_ver=4)
+            parsed = hupd._validate_boot_images(both, expected_hdr_ver=4, keeps_stock_vendor_boot=True)
+            self.assertEqual(set(parsed), {"boot", "init_boot"})
+            with self.assertRaisesRegex(hupd.UpdateError, "missing vendor_boot"):
+                hupd._validate_boot_images(both[:1], expected_hdr_ver=4, keeps_stock_vendor_boot=True)
 
     def test_auto_slot_policy_preserves_android_and_uses_inactive_ab_when_safe(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -4587,9 +4654,11 @@ class TestHeadlessUpdateBootAndPolicies(unittest.TestCase):
 
 
 class TestHeadlessUpdateSystemOverlay(unittest.TestCase):
-    def test_arch_connections_and_service_protection(self) -> None:
+    def test_arch_connections_desktop_and_service_protection(self) -> None:
         for path in (
             "/etc/NetworkManager/system-connections/wlan0.nmconnection",
+            "/etc/sddm.conf.d/autologin.conf",
+            "/etc/systemd/system/kde-desktop-setup.service",
             "/etc/headless-phone/distro",
         ):
             allowed, reason = hupd.validate_managed_path(path)
@@ -4663,6 +4732,7 @@ class TestHeadlessUpdateSystemOverlay(unittest.TestCase):
             "/etc/machine-id",
             "/etc/headless-phone/charge-limit.conf",
             "/etc/headless-phone/brownout-guard.conf",
+            "/etc/headless-phone/display.conf",
             "/etc/headless-phone/update.conf",
             "/etc/systemd/system/frigate-camera.service",
             "/etc/systemd/system/headless-frigate-bridge.service",

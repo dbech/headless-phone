@@ -1,0 +1,2 @@
+# These files are copied to the device: keep LF even in a Windows checkout.
+* text eol=lf

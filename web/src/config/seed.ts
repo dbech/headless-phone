@@ -1,7 +1,7 @@
 /**
  * Cloud-init NoCloud seed generator matching tools/mkconfig.py semantics plus
  * timezone, Wi-Fi regulatory-domain / WPA3 SAE, numeric charge-limit.conf, and
- * capability-gated non-blocking Frigate NVR / Kismet RF Observer first-boot bootstraps.
+ * capability-gated Frigate, Kismet and KDE Plasma first-boot bootstraps.
  */
 
 import { isTensorFrigateSoc, type Distro } from "../types/devices";
@@ -704,16 +704,57 @@ function buildNetworkManagerProfile(cfg: HeadlessConfig, wifi: boolean, dns: str
   };
 }
 
+function buildKdeDesktopBootstrap(preset: HeadlessConfig["kdeDesktop"], user: string) {
+  const name = "kde-desktop-bootstrap";
+  const stamp = `/var/lib/headless-phone/${name}-done`;
+  const script = [
+    "#!/bin/bash",
+    "set -euo pipefail",
+    `STAMP="${stamp}"`,
+    '[[ ! -e "$STAMP" ]] || exit 0',
+    'TMP_DIR="$(mktemp -d)"',
+    "trap 'rm -rf -- \"$TMP_DIR\"' EXIT",
+    `ARCHIVE_URL="https://github.com/dbech/headless-phone/archive/${preset.pinnedRef.trim()}.tar.gz"`,
+    `EXPECTED_SHA256="${preset.pinnedArchiveSha256.trim().toLowerCase()}"`,
+    'curl -fsSL --retry 3 --connect-timeout 10 --max-time 120 "$ARCHIVE_URL" -o "$TMP_DIR/repo.tar.gz"',
+    'echo "$EXPECTED_SHA256  $TMP_DIR/repo.tar.gz" | sha256sum -c -',
+    'tar -xzf "$TMP_DIR/repo.tar.gz" -C "$TMP_DIR" --strip-components=1',
+    `bash "\${TMP_DIR}/examples/kde-desktop/setup.sh" --user ${user} ${preset.autologin ? "--autologin" : "--no-autologin"}`,
+    "install -d -m 0755 /var/lib/headless-phone",
+    'touch "$STAMP"',
+  ];
+  const unit = ["[Unit]", "Description=Install KDE Plasma desktop example", `ConditionPathExists=!${stamp}`];
+  const service = [
+    ...unit,
+    "Wants=network-online.target",
+    "After=network-online.target ssh.service sshd.service",
+    "",
+    "[Service]",
+    "Type=oneshot",
+    `ExecStart=/usr/local/sbin/${name}`,
+  ];
+  const timer = [...unit, "", "[Timer]", "OnBootSec=10s", `Unit=${name}.service`, "", "[Install]", "WantedBy=timers.target"];
+  const file = (path: string, lines: string[], permissions = "0644") =>
+    ({ path, owner: "root:root", permissions, content: lines.join("\n") + "\n" });
+  return [
+    file(`/usr/local/sbin/${name}`, script, "0755"),
+    file(`/etc/systemd/system/${name}.service`, service),
+    file(`/etc/systemd/system/${name}.timer`, timer),
+  ];
+}
+
 export function buildNoCloudSeed(
   cfg: HeadlessConfig,
   options?: {
     instanceId?: string;
+    deviceCodename?: string;
     deviceSoc?: string;
     allowedCameraIds?: string[];
     frigateSupported?: boolean;
     frigateInternalCameraSupported?: boolean;
     kismetSupported?: boolean;
     distro?: Distro;
+    kdeDesktopSupported?: boolean;
     supportsChargeLimit?: boolean;
     selectedReleaseTag?: string | null;
     imageFactoryUser?: string | null;
@@ -722,12 +763,14 @@ export function buildNoCloudSeed(
   }
 ): NoCloudSeedFiles {
   const validation = validateHeadlessConfig(cfg, {
+    deviceCodename: options?.deviceCodename,
     deviceSoc: options?.deviceSoc,
     allowedCameraIds: options?.allowedCameraIds,
     frigateSupported: options?.frigateSupported,
     frigateInternalCameraSupported: options?.frigateInternalCameraSupported,
     kismetSupported: options?.kismetSupported,
     distro: options?.distro,
+    kdeDesktopSupported: options?.kdeDesktopSupported,
     selectedReleaseTag: options?.selectedReleaseTag,
     imageFactoryUser: options?.imageFactoryUser,
     rootfsCliLayout: options?.rootfsCliLayout,
@@ -904,6 +947,8 @@ export function buildNoCloudSeed(
     });
   }
 
+  if (cfg.kdeDesktop.enabled) writeFiles.push(...buildKdeDesktopBootstrap(cfg.kdeDesktop, username));
+
   if (writeFiles.length > 0) {
     ud.push("write_files:");
     for (const wf of writeFiles) {
@@ -938,6 +983,7 @@ export function buildNoCloudSeed(
   const enabledTimers: string[] = [];
   if (cfg.frigate.enabled) enabledTimers.push("frigate-bootstrap.timer");
   if (cfg.kismet.enabled) enabledTimers.push("kismet-bootstrap.timer");
+  if (cfg.kdeDesktop.enabled) enabledTimers.push("kde-desktop-bootstrap.timer");
   if (enabledTimers.length > 0) {
     runcmd.push(`systemctl daemon-reload && systemctl enable --now --no-block ${enabledTimers.join(" ")}`);
   }

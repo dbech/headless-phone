@@ -1,0 +1,63 @@
+# Userspace that the Qualcomm DSPs need: rmtfs and tqftpserv (Wi-Fi firmware)
+# and hexagonrpcd (motion and light sensors). None of it is in the Arch Linux
+# ARM repositories, so it is one local package.
+pkgname=headless-qcom-userspace
+pkgver=1
+pkgrel=1
+pkgdesc='rmtfs, tqftpserv, qrtr and hexagonrpcd for Qualcomm tablets and phones'
+arch=(aarch64)
+url='https://github.com/linux-msm'
+license=(BSD-3-Clause GPL-3.0-or-later)
+depends=(glibc systemd-libs xz zstd)
+makedepends=(git meson systemd)
+provides=(qrtr rmtfs tqftpserv hexagonrpcd)
+conflicts=(qrtr rmtfs tqftpserv hexagonrpcd)
+options=(!debug)
+source=(
+  'git+https://github.com/linux-msm/qrtr.git#commit=29e36ae164389580a0f8ea7a7fdb728140ae978d'
+  'git+https://github.com/linux-msm/rmtfs.git#commit=b30a3eb38f9af283f18dbd3c7755653efc52c094'
+  'git+https://github.com/linux-msm/tqftpserv.git#commit=eb4b9a04ff92d2753ededf32cc3b6ed287f6e29b'
+  'git+https://gitlab.com/sdm670-mainline/hexagonrpc.git#commit=b7eff23db1b11541d11175bd3f42bd4c85214baf'
+  hexagonrpc-sns-reg-version.patch
+  hexagonrpcd@.service
+)
+sha256sums=(SKIP SKIP SKIP SKIP
+            98d9018b922ef0f8a9cacf49f0cb309be1e9522b6573a8c3a4c5f79da5d174e4
+            525c86d801e8c20d7600cd67020930a943fa6b0bbfe9e011eac84ef88259f6f2)
+
+prepare() {
+  patch -d hexagonrpc -p1 -i "$srcdir/hexagonrpc-sns-reg-version.patch"
+  # generated from the .qmi file; an older one would be rebuilt with qmic
+  touch rmtfs/qmi_rmtfs.[ch]
+}
+
+build() {
+  arch-meson qrtr build-qrtr
+  meson compile -C build-qrtr
+  # the others link against the qrtr built here
+  meson install -C build-qrtr --destdir "$srcdir/qrtr-root"
+  export CFLAGS+=" -I$srcdir/qrtr-root/usr/include"
+  export LDFLAGS+=" -L$srcdir/qrtr-root/usr/lib"
+  make -C rmtfs prefix=/usr LDFLAGS="$LDFLAGS -lqrtr -ludev -lpthread" rmtfs rmtfs.service
+  PKG_CONFIG_SYSROOT_DIR="$srcdir/qrtr-root" \
+    PKG_CONFIG_PATH="$srcdir/qrtr-root/usr/lib/pkgconfig" \
+    arch-meson tqftpserv build-tqftpserv -Dsystemd-unit-prefix=/usr/lib/systemd/system
+  meson compile -C build-tqftpserv
+  arch-meson hexagonrpc build-hexagonrpc
+  meson compile -C build-hexagonrpc
+}
+
+package() {
+  meson install -C build-qrtr --destdir "$pkgdir" --no-rebuild
+  meson install -C build-tqftpserv --destdir "$pkgdir" --no-rebuild
+  meson install -C build-hexagonrpc --destdir "$pkgdir" --no-rebuild
+  # This unit copies files out of `persist`; nothing here needs it.
+  rm -f "$pkgdir"/usr/lib/systemd/system/tqftpserv-populate-readwrite.service
+  install -Dm755 rmtfs/rmtfs -t "$pkgdir/usr/bin"
+  install -Dm644 rmtfs/rmtfs.service hexagonrpcd@.service -t "$pkgdir/usr/lib/systemd/system"
+  install -Dm644 rmtfs/rmtfs.rules "$pkgdir/usr/lib/udev/rules.d/65-rmtfs.rules"
+  echo 'u fastrpc - "Qualcomm FastRPC file service" /' |
+    install -Dm644 /dev/stdin "$pkgdir/usr/lib/sysusers.d/fastrpc.conf"
+  echo 'SUBSYSTEM=="misc", KERNEL=="fastrpc-*", OWNER="fastrpc", GROUP="fastrpc", MODE="0600", TAG+="systemd"' |
+    install -Dm644 /dev/stdin "$pkgdir/usr/lib/udev/rules.d/60-fastrpc.rules"
+}

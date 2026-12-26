@@ -844,7 +844,7 @@ class TestPerDistroGate(unittest.TestCase):
                 self.assert_error(self.validate(f'SUPPORTED_DISTROS="{value}"'), "SUPPORTED_DISTROS")
 
     def test_new_keys_are_literal_and_checked_against_bash(self) -> None:
-        for key in ("SUPPORTED_DISTROS", "ARCH_VERIFICATION_STATUS"):
+        for key in ("SUPPORTED_DISTROS", "ARCH_VERIFICATION_STATUS", "EXTRA_DTB_FILES", "PANEL_DTBS"):
             with self.subTest(key=key):
                 self.assertIn(key, vdp.BASH_CROSSCHECK_KEYS)
                 with self.assertRaisesRegex(ValueError, "literal value"):
@@ -859,8 +859,28 @@ class TestPerDistroGate(unittest.TestCase):
             errors = vdp._crosscheck_with_bash(env_path, None, {"SUPPORTED_DISTROS": "debian"})
         self.assert_error(errors, "parser/bash mismatch for SUPPORTED_DISTROS")
 
+    def test_dtb_lists(self) -> None:
+        good = ('EXTRA_DTB_FILES="qcom/a.dtb qcom/b.dtb"', 'PANEL_DTBS="huaxing=qcom/a.dtb boe=qcom/b.dtb"')
+        self.assertEqual(self.validate(*good, crosscheck_bash=True), [])
+        for bad in ("../a.dtb", "/etc/a.dtb", "a;b.dtb"):
+            with self.subTest(bad=bad):
+                self.assert_error(self.validate(f'EXTRA_DTB_FILES="{bad}"'), "invalid EXTRA_DTB_FILES token")
+        self.assert_error(self.validate("PANEL_DTBS='$(id).dtb'"), "invalid PANEL_DTBS token")
+
+    def test_panel_dtbs(self) -> None:
+        dtbs = ('DTB_FILES="qcom/a.dtb"', 'EXTRA_DTB_FILES="qcom/b.dtb"')
+        self.assertEqual(self.validate(*dtbs, 'PANEL_DTBS="one=qcom/a.dtb two=qcom/b.dtb"'), [])
+        for value in ("qcom/a.dtb", "=qcom/a.dtb", "one=", "One=qcom/a.dtb", "-one=qcom/a.dtb", "x" * 33 + "=qcom/a.dtb",
+                      "one=/qcom/a.dtb", "one=../a.dtb", "one=qcom/a.dts", "one=two=qcom/a.dtb", "one=qcom/a.dtb,two"):
+            with self.subTest(value=value):
+                self.assert_error(self.validate(*dtbs, f'PANEL_DTBS="{value}"'), "invalid PANEL_DTBS token")
+        errors = self.validate(*dtbs, 'PANEL_DTBS="one=qcom/a.dtb one=qcom/b.dtb"')
+        self.assert_error(errors, "duplicate PANEL_DTBS panel name: 'one'")
+        self.assert_error(self.validate(*dtbs, 'PANEL_DTBS="one=qcom/c.dtb"'), "not declared in DTB_FILES")
+        self.assert_error(self.validate('PANEL_DTBS="one=qcom/a.dtb"'), "not declared in DTB_FILES")
+
     def test_arch_codename_suffix_is_reserved(self) -> None:
-        for codename, reserved in (("dev-arch", True), ("arch", False), ("dev-arch2", False), ("devarch", False)):
+        for codename, reserved in (("xun-arch", True), ("arch", False), ("xun-arch2", False), ("xunarch", False)):
             with self.subTest(codename=codename), tempfile.TemporaryDirectory() as td:
                 env = [f'DEVICE_CODENAME="{codename}"', 'DEVICE_NAME="Test"', 'KERNEL_BACKEND="mainline"']
                 dev_dir = _write_synthetic_device(pathlib.Path(td), codename, env)
@@ -1130,7 +1150,7 @@ class TestPerDistroGate(unittest.TestCase):
                     self.assertIn(text, errors[0])
         for value, code in (
             ("[]", 0), ('["flame"]', 0), ('["raven"]', 0), ('["flame","raven"]', 0),
-            ('["dev"]', 1), ('["pdx223"]', 1), ("null", 1)
+            ('["xun"]', 1), ('["pdx223"]', 1), ("null", 1)
         ):
             with self.subTest(value=value), contextlib.redirect_stderr(io.StringIO()) as err:
                 args = ["--repo-root", str(REPO_ROOT), "--check-ci-arch-devices", value]
@@ -1187,18 +1207,34 @@ class TestPerDistroGate(unittest.TestCase):
             )
             self.assertEqual(vdp.validate_docs_device_tables(root, statuses, arch_statuses=arch_statuses), [])
 
+    def test_arch_table_checks_each_status_group(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            statuses = {"alpha": "verified", "beta": "verified", "gamma": "experimental"}
+            arch = {"alpha": "verified", "beta": "experimental"}
+
+            def errors(devices):
+                (root / "README.md").write_text(f"| **Arch Linux ARM** | {devices} | Build |\n", encoding="utf-8")
+                return vdp.validate_docs_device_tables(root, statuses, arch_statuses=arch)
+
+            self.assertEqual(errors("`alpha` (**verified live**); beta (experimental)"), [])
+            self.assertEqual(errors("`beta` (experimental); alpha (verified live)"), [])
+            self.assert_error(errors("alpha (experimental); beta (verified live)"), "claims 'beta' is verified")
+            self.assert_error(errors("alpha (experimental); `beta`"), "claims 'beta' is verified")
+            self.assert_error(errors("alpha (verified); gamma (experimental)"), "lists 'gamma'")
+
     def test_summary_shows_the_arch_status(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = pathlib.Path(td)
             (root / "kernel").mkdir()
             (root / "kernel" / "VERSIONS.env").write_text("", encoding="utf-8")
             common = ['DEVICE_NAME="Test"', 'KERNEL_BACKEND="mainline"']
-            _write_synthetic_device(root, "dev", ['DEVICE_CODENAME="dev"', *common, 'SUPPORTED_DISTROS="debian arch"'])
+            _write_synthetic_device(root, "xun", ['DEVICE_CODENAME="xun"', *common, 'SUPPORTED_DISTROS="debian arch"'])
             _write_synthetic_device(root, "plain", ['DEVICE_CODENAME="plain"', *common])
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
                 self.assertEqual(vdp.main(["--repo-root", str(root)]), 0)
-        self.assertIn("device profile dev         : verification_status=experimental (arch=experimental)\n", out.getvalue())
+        self.assertIn("device profile xun         : verification_status=experimental (arch=experimental)\n", out.getvalue())
         self.assertIn("device profile plain       : verification_status=experimental\n", out.getvalue())
 
 

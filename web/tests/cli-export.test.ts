@@ -4,7 +4,7 @@ import { buildFlashPyCliCommands, buildFlashPyNodeYaml } from "../src/config/cli
 import { createDefaultConfig } from "../src/config/schema";
 
 it("stops before staging files when the offline test slot is unset", () => {
-  const commands = buildFlashPyCliCommands({ device: "flame", slot: null, customize: false, includeUserdata: false });
+  const commands = buildFlashPyCliCommands({ device: "xun", slot: null, customize: false, includeUserdata: false });
   expect(commands).toContain("fastboot getvar current-slot");
   expect(commands).toContain("stock Android fallback");
   expect(commands).toContain('--slot "$TEST_SLOT"');
@@ -20,7 +20,7 @@ it.each(["debian", "arch"] as const)("pins %s for local and release userdata and
   expect(buildFlashPyNodeYaml(cfg)).toContain("distro: debian\n");
   for (const sourceMode of ["local", "release"] as const) {
     const options = {
-      device: "flame", slot: "a" as const, sourceMode, distro,
+      device: "xun", slot: "a" as const, sourceMode, distro,
       local: { userdataFileName: "local.ext4", userdataFormat: "ext4" as const },
     };
     for (const customize of [true, false]) {

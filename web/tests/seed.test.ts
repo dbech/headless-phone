@@ -96,6 +96,38 @@ describe("Arch first boot", () => {
   };
   const arch = { distro: "arch" } as const;
 
+  it("blocks WPA3-only clients on xun by codename or SoC without blocking hotspots or other boards", () => {
+    const cfg = { ...client, wifiSecurity: "wpa3" as const };
+    for (const device of [{ deviceCodename: "xun" }, { deviceSoc: "SM6225" }]) {
+      for (const distro of ["debian", "arch"] as const) {
+        const options = { ...device, distro };
+        expect(() => buildNoCloudSeed(cfg, options)).toThrow(/WCN3990.*802\.11w.*WPA3-only.*transition or Open/);
+        expect(validateHeadlessConfig({ ...cfg, wifiMode: "ap" }, options).valid).toBe(true);
+        expect(validateHeadlessConfig(client, options).valid).toBe(true);
+        expect(validateHeadlessConfig({ ...cfg, wifiSecurity: "open" }, options).valid).toBe(true);
+      }
+    }
+    expect(validateHeadlessConfig(cfg, { deviceSoc: "gs101" }).valid).toBe(true);
+  });
+
+  it("requires a usable local Plasma login unless autologin is enabled", () => {
+    const cfg = createDefaultConfig();
+    cfg.customize = true;
+    cfg.sshKeysText = VALID_ED25519;
+    cfg.kdeDesktop = { enabled: true, autologin: false, pinnedRef: "v1.0.0", pinnedArchiveSha256: "a".repeat(64) };
+    const options = { ...arch, kdeDesktopSupported: true, imageFactoryUser: "admin" };
+    expect(validateHeadlessConfig(cfg, options).valid).toBe(true);
+    expect(() => buildNoCloudSeed({ ...cfg, password: "   " }, options)).toThrow(/local password/);
+    expect(validateHeadlessConfig({ ...cfg, disablePasswordAuth: true, lockFactoryPassword: false }, options).valid).toBe(true);
+    expect(() => buildNoCloudSeed({ ...cfg, disablePasswordAuth: true }, options)).toThrow(/local password.*KDE Plasma/);
+    expect(() => buildNoCloudSeed(cfg, { ...options, imageFactoryUser: null })).toThrow(/local password/);
+    cfg.username = "operator";
+    expect(() => buildNoCloudSeed(cfg, options)).toThrow(/local password/);
+    expect(() => buildNoCloudSeed({ ...cfg, password: "   " }, options)).toThrow(/local password/);
+    cfg.kdeDesktop.autologin = true;
+    expect(validateHeadlessConfig(cfg, options).valid).toBe(true);
+  });
+
   it("writes only private NetworkManager keyfiles, preserves PMF defaults and masks secrets", () => {
     const seed = buildNoCloudSeed(client, arch);
     const data = seed["user-data"];
@@ -145,12 +177,44 @@ describe("Arch first boot", () => {
     expect(wired).toContain("method=manual\naddress1=198.51.100.2/24,198.51.100.1\ndns=203.0.113.1;");
     expect(buildNoCloudSeed({ ...cfg, wifiApBand: "5ghz", wifiCountry: "AU" }, arch)["user-data"]).toContain("band=a");
     expect(buildFlashPyNodeYaml(cfg, arch)).toContain("distro: arch");
-    const commands = buildFlashPyCliCommands({ ...arch, device: "flame", slot: "b", customize: true, includeUserdata: true });
+    const commands = buildFlashPyCliCommands({ ...arch, device: "xun", slot: "b", customize: true, includeUserdata: true });
     expect(commands).toContain("--distro arch");
-    const bootOnly = buildFlashPyCliCommands({ ...arch, device: "flame", slot: "b", customize: false, includeUserdata: false });
+    const bootOnly = buildFlashPyCliCommands({ ...arch, device: "xun", slot: "b", customize: false, includeUserdata: false });
     expect(bootOnly).not.toContain("--distro");
-    expect(commands).toContain("headless-phone-boot-flame.tar.zst");
-    expect(commands).toContain("simg2img userdata-flame-arch.simg rootfs-flame-arch.ext4");
+    expect(commands).toContain("headless-phone-boot-xun.tar.zst");
+    expect(commands).toContain("simg2img userdata-xun-arch.simg rootfs-xun-arch.ext4");
+  });
+
+  it("gates Plasma on the OS, device and pin, and verifies the archive before running setup", () => {
+    const cfg = createDefaultConfig();
+    cfg.customize = true;
+    cfg.username = "operator";
+    cfg.sshKeysText = VALID_ED25519;
+    cfg.password = "fixture";
+    cfg.kdeDesktop.enabled = true;
+    const allowed = { ...arch, kdeDesktopSupported: true };
+    expect(() => buildNoCloudSeed(cfg, allowed)).toThrow(/pinned release/);
+    cfg.kdeDesktop.pinnedRef = "a".repeat(40);
+    expect(() => buildNoCloudSeed(cfg, allowed)).toThrow(/verified SHA-256/);
+    cfg.kdeDesktop.pinnedArchiveSha256 = "b".repeat(64);
+    expect(() => buildNoCloudSeed(cfg, arch)).toThrow(/desktop support/);
+    expect(() => buildNoCloudSeed(cfg, { ...allowed, distro: "debian" })).toThrow(/Arch Linux ARM/);
+    for (const autologin of [false, true]) {
+      cfg.kdeDesktop.autologin = autologin;
+      const data = buildNoCloudSeed(cfg, allowed)["user-data"];
+      const files = extractWriteFiles(data);
+      const script = files.get("/usr/local/sbin/kde-desktop-bootstrap")!;
+      expect(script).toContain(cfg.kdeDesktop.pinnedArchiveSha256);
+      expect(script).toContain("sha256sum -c -");
+      expect(script.indexOf("sha256sum")).toBeLessThan(script.indexOf("tar -xzf"));
+      expect(script).toContain('bash "${TMP_DIR}/examples/kde-desktop/setup.sh" --user operator ' +
+        (autologin ? "--autologin" : "--no-autologin"));
+      expect(script.indexOf('touch "$STAMP"')).toBeGreaterThan(script.indexOf("setup.sh"));
+      expect(spawnSync("bash", ["-n"], { input: script }).status).toBe(0);
+      expect(files.get("/etc/systemd/system/kde-desktop-bootstrap.service")).toContain("ssh.service sshd.service");
+      expect(files.get("/etc/systemd/system/kde-desktop-bootstrap.timer")).toContain("!/var/lib/headless-phone/kde-desktop-bootstrap-done");
+      expect(data).toContain("enable --now --no-block kde-desktop-bootstrap.timer");
+    }
   });
 });
 

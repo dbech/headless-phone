@@ -6,7 +6,7 @@ Status: rev 7, 2026-12-26 (verified Arch Linux ARM end-to-end on Pixel 6 Pro `ra
 
 Turn headless / broken-screen phones into Raspberry Pi-like Linux servers — spanning **Google Tensor Pixels** (`raven`, `rango`) and **mainline Linux Qualcomm phones** (**Google Pixel 4 `flame` / `sm8150`** and **Sony Xperia 1 IV `pdx223` / `sm8450`**):
 
-- **No desktop environment, no Android user space** (for core operation)
+- **No desktop environment by default, no Android user space** (for core operation)
 - **Device-agnostic arm64 rootfs, Debian 13 by default** (`systemd`, `bash`, OpenSSH, `systemd-networkd`, `systemd-timesyncd`, mDNS) paired with small per-device profiles (`devices/<codename>/`), with Arch Linux ARM as an option on the same boot images
 - **Zero-config wired networking over USB-C** (DHCP by default via standard USB-C Ethernet adapters and PD docks)
 - **Optional pre-first-boot configuration** (Wi-Fi credentials, hostname, SSH keys/password, static IP) injected at flash time without rebuilding the base OS image
@@ -24,7 +24,7 @@ The codebase is split into a **device-agnostic rootfs + provisioning layer** (De
 |---|---|---|---|
 | **Pixels 6–9 & 10a** | `grapheneos-6.1` (`kernel_pixel_6.1`, Kleaf) | `raven` *(first target)*, `oriole`, `bluejay`, `pantah`, `lynx`, `tangorpro`, `felix`, `shusky`, `akita`, `caimito`, `comet`, `tegu`, `stallion` | All 16+ devices share **one** `kernel_common-6.1` tree + **one** `headless.fragment`; adding a device is mainly its `devices/<codename>/device.env` (boot header version, `init_boot` vs `boot`, cmdline, module list) + Kleaf target name. |
 | **Pixel 10 series** | `grapheneos-6.18` (`kernel_pixel` `17-qpr2-muzel`, Linux `6.18.66 LTS`, Kleaf) | `rango` *(verified live)*; planned: `mustang`, `blazer`, `frankel` | 5-partition Android Header v4 (`boot`, `init_boot`, `vendor_boot`, `vendor_kernel_boot`, `dtbo`), `CONFIG_RANDSTRUCT_FULL=y`, hardware MTE (`bootloader.pixel.MTE_FORCE_ON`), `CONFIG_DEBUG_INFO_BTF=n` (~34 MiB `Image` under ABL's 40 MiB limit), and 6 kernel patches under `kernel/patches/grapheneos-6.18/`. |
-| **Mainline-supported phones** | `mainline` (upstream Linux / postmarketOS-style) | Google Pixel 4 (`flame` / `sm8150`, *verified live*), Sony Xperia 1 IV (`pdx223` / `sm8450`, *verified live*); planned: future mainline `gs101` | Standard `make Image.gz dtbs modules` backend feeding the exact same Debian rootfs, initramfs, and flasher (`flame`: Header v2 `boot`+`dtbo` + AVB hash footers + `gpt-ab`; `pdx223`: Header v4 `boot`+`vendor_boot`+`dtbo` + AVB hash footers + `gpt-ab`). |
+| **Mainline-supported phones** | `mainline` (upstream Linux / postmarketOS-style) | Google Pixel 4 (`flame` / `sm8150`, *verified live*), Sony Xperia 1 IV (`pdx223` / `sm8450`, *verified live*), Xiaomi Redmi Pad SE (`xun` / `sm6225`, *experimental*); planned: future mainline `gs101` | Standard `make Image.gz dtbs modules` backend feeding the exact same Debian rootfs, initramfs, and flasher (`flame`: Header v2 `boot`+`dtbo` + AVB hash footers + `gpt-ab`; `pdx223`: Header v4 `boot`+`vendor_boot`+`dtbo` + AVB hash footers + `gpt-ab`). |
 
 > **Boot-partition difference handled declaratively in `device.env`:** Pixel 4 (`flame`) uses a **2-partition Android Header v2 layout** (`boot.img` carrying `Image.gz` with `text_offset=0x80000` + gzip ramdisk + base DTB, plus a 2-entry no-op `dtbo.img`, both signed with AVB v1.0 SHA-256 hash footers; no `vendor_boot` or `init_boot`). Pixel 6 (`raven`/`oriole`/`bluejay`) and Xperia 1 IV (`pdx223`) use a **3-partition Header v4 layout** (`boot` + `vendor_boot` + `dtbo`, no `init_boot`). Pixel 10 Pro Fold (`rango`) uses a **5-partition Android Header v4 layout**: `boot.img` (kernel only, `Image.lz4`), `init_boot.img` (generic BusyBox + `/init` ramdisk), `vendor_boot.img` (vendor cmdline + bootconfig), `vendor_kernel_boot.img` (DTBs `lga-a0.dtb` + `lga-b0.dtb` + 130 Stage-1 early-boot modules), and `dtbo.img` (`lga-rango-*.dtbo`). Keeping this declarative in `devices/<codename>/device.env` lets `initramfs/build.sh`, `tools/flash.py`, `os-upgrade`, and the WebUSB installer support all device families without special-casing scripts.
 
@@ -47,7 +47,7 @@ Debian 13 (default)                                   Arch Linux ARM (rootfs/arc
 
 | | Debian 13 | Arch Linux ARM |
 |---|---|---|
-| Devices | All (default) | Those with `arch` in `SUPPORTED_DISTROS`; currently `raven` and `flame` (**verified live**) |
+| Devices | All (default) | Those with `arch` in `SUPPORTED_DISTROS`; currently `raven` and `flame` (**verified live**), plus `xun` (experimental) |
 | Base | `mmdebstrap` from the Debian archive | Arch Linux ARM tarball, checked against the pinned `rootfs/arch/keys/alarm-builder.asc` |
 | Packages | `apt` | `pacman`; the kernel is not an Arch package |
 | Network | `systemd-networkd`, Netplan | NetworkManager (`nmcli`) |
@@ -63,6 +63,8 @@ The hardware commands in `/usr/local/bin/`, the core daemons, the `admin` user, 
 **The marker `/etc/headless-phone/distro`** (`debian` or `arch`) ties this together. `tools/flash.py` and the WebUSB installer read it from the image to choose the seed format, and refuse an image that is not the OS you asked for. `os-upgrade` reads it on the device to choose the system bundle, and refuses a bundle for the other OS. It never changes the marker, so switching OS means flashing `userdata` again. Images without the marker are older Debian images.
 
 **Verification is per OS.** `ARCH_VERIFICATION_STATUS` and `distros.arch` in `hardware-verification.json` are separate from the Debian record, and a result on one OS does not count for the other.
+
+**The default stays headless.** Display, touchscreen and sensor drivers are part of the device profile. A desktop is an example workload on top, such as [`examples/kde-desktop/`](../examples/kde-desktop/README.md).
 
 ---
 
@@ -179,7 +181,7 @@ Pixel 6 Pro uses **Android Boot Image Header v4** (`mkbootimg --header_version 4
 | `dtbo_a` / `dtbo_b` | 16 MiB | `dtbo.img` built by Kleaf. |
 | `vbmeta_a` / `vbmeta_b` (+ `vbmeta_system`, `vbmeta_vendor`) | 64 KiB each | Inspect stock chained AVB descriptors first; apply `--disable-verity --disable-verification` only to the `vbmeta` partitions required by the unlocked baseline. |
 | `super` | ~7.95 GiB | **Preserved untouched** (contains stock `vendor` with firmware blobs and Android vendor libs for future `libhybris` camera/NPU support). Never overwritten by routine flashes. |
-| `userdata` | ~110+ GiB | **The OS rootfs, Debian or Arch on `raven`** (`ext4`, `LABEL=headless-root`), flashed as a sparse image (`img2simg`) and expanded to fill the partition on first boot (`resize2fs`). Also holds the optional injected `cloud-init` NoCloud seed. |
+| `userdata` | ~110+ GiB | **The OS rootfs, Debian on `raven`** (`ext4`, `LABEL=headless-root`), flashed as a sparse image (`img2simg`) and expanded to fill the partition on first boot (`resize2fs`). Also holds the optional injected `cloud-init` NoCloud seed. |
 | `metadata` | 16 MiB | **Do not touch.** Android's GS101 fstab stores `userdata` metadata-encryption keys under `/metadata/vold/metadata_encryption`; overwriting it corrupts Android state. |
 | `misc` | 1 MiB | **Keep intact** — read by bootloader (BCB) for reboot commands (`bootonce-bootloader`); Tensor Pixels store A/B slot state in `devinfo`, not `misc`. |
 | `devinfo` | 4 MiB (LUN `sdd1`) | Google Tensor `devinfo_t` (`DEVI` v3.3+): stores A/B slot retry counters and flags (`active`, `successful`, `unbootable`, `fastboot_ok`) at offset `0x30`/`0x34`. |

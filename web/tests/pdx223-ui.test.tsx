@@ -58,6 +58,7 @@ describe("Sony Xperia 1 IV (pdx223 / XQ-CT72) UI flows", () => {
       "Sony Xperia 1 IV (pdx223)",
       "Google Pixel 10 Pro Fold (rango)",
       "Google Pixel 6 (oriole) — experimental",
+      "Xiaomi Redmi Pad SE (xun) — experimental",
     ]);
     fireEvent.click(expCheckbox);
     expect(optionTexts()).toEqual([

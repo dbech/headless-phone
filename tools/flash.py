@@ -634,6 +634,7 @@ def _verify_avb_bounded_image(
 def _validate_boot_plan_binaries(
     plan: list[tuple[str, Path]],
     expected_hdr_ver: int | None,
+    keep_stock_partitions: set[str] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Validate actual binary headers and cross-partition completeness of a boot image set."""
     by_part = dict(plan)
@@ -702,9 +703,11 @@ def _validate_boot_plan_binaries(
         if forbidden:
             raise SystemExit(f"ERROR: Header v{boot_hdr} boot set cannot include split partitions {forbidden}")
     else:
-        if "vendor_boot" not in parsed and "vendor_kernel_boot" not in parsed:
+        keeps_stock_vendor_boot = "vendor_boot" in (keep_stock_partitions or set()) and "init_boot" in parsed
+        if "vendor_boot" not in parsed and "vendor_kernel_boot" not in parsed and not keeps_stock_vendor_boot:
             raise SystemExit(
-                f"ERROR: Header v{boot_hdr} boot set is incomplete (missing vendor_boot or vendor_kernel_boot)"
+                f"ERROR: Header v{boot_hdr} boot set is incomplete (missing vendor_boot or vendor_kernel_boot; "
+                "pass --keep-stock-partition vendor_boot only for a device that boots with the stock one)"
             )
         dtb_part = (
             "vendor_kernel_boot"
@@ -836,7 +839,7 @@ def resolve_boot_plan(
             seen_parts.add(part)
             plan.append((part, fpath))
 
-        parsed = _validate_boot_plan_binaries(plan, expected_hdr_ver=hdr_ver)
+        parsed = _validate_boot_plan_binaries(plan, hdr_ver, keep_stock_partitions)
         shell_mode = manifest.get("shell_mode")
         device_raw = manifest.get("device")
         if device_raw is not None and not isinstance(device_raw, str):

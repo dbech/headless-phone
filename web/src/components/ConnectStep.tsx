@@ -353,6 +353,43 @@ export function ConnectStep({
                         Select slot <code>{device.defaultSlot}</code> to keep stock Android intact, or continue anyway
                         to intentionally overwrite slot <code>{targetSlot}</code>.
                       </>
+                    ) : device.preferInactiveSlot && preflight.currentSlot !== null ? (
+                      targetSlot !== preflight.recommendedSlot ? (
+                        <>
+                          Slot <code>{targetSlot}</code> (
+                          <code>slot-successful:{targetSlot}={preflight.slots[targetSlot].successful}</code>) is not the
+                          recommended target slot for {device.name} (<code>{device.codename}</code>) and may hold your
+                          stock Android fallback. Select slot <code>{preflight.recommendedSlot}</code> (
+                          <code>
+                            slot-successful:{preflight.recommendedSlot}=
+                            {preflight.slots[preflight.recommendedSlot].successful}
+                          </code>
+                          ) unless you intentionally want to overwrite slot <code>{targetSlot}</code>.
+                        </>
+                      ) : isSwitchingSlot ? (
+                        <>
+                          Confirm flashing inactive slot <code>{targetSlot}</code> (
+                          <code>slot-successful:{targetSlot}={preflight.slots[targetSlot].successful}</code>) and
+                          activating it after flashing. Active slot <code>{preflight.currentSlot}</code> (
+                          <code>
+                            slot-successful:{preflight.currentSlot}={preflight.slots[preflight.currentSlot].successful}
+                          </code>
+                          ) boot images will remain untouched. Verify slot <code>{targetSlot}</code> is your chosen test
+                          slot, not your stock fallback.
+                        </>
+                      ) : (
+                        <>
+                          Confirm flashing active slot <code>{targetSlot}</code> (
+                          <code>slot-successful:{targetSlot}={preflight.slots[targetSlot].successful}</code>; other slot{" "}
+                          <code>{targetSlot === "a" ? "b" : "a"}</code> is{" "}
+                          <code>
+                            slot-successful:{targetSlot === "a" ? "b" : "a"}=
+                            {preflight.slots[targetSlot === "a" ? "b" : "a"].successful}
+                          </code>
+                          ). Verify slot <code>{targetSlot}</code> is your chosen test slot so your stock Android
+                          fallback slot stays intact.
+                        </>
+                      )
                     ) : device.preferDefaultSlot && isSwitchingSlot ? (
                       <>
                         Slot <code>{targetSlot}</code> isn't the currently active slot (slot{" "}

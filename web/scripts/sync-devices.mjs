@@ -71,6 +71,8 @@ const LITERAL_FLAG_KEYS = new Set([
   "DEVICE_VERIFICATION_STATUS",
   "SUPPORTED_DISTROS",
   "ARCH_VERIFICATION_STATUS",
+  "PANEL_DTBS",
+  "EXTRA_DTB_FILES",
   "FASTBOOT_PRODUCTS",
   "REQUIRED_DTB_SYMBOLS",
 ]);
@@ -653,6 +655,7 @@ export const DEVICE_METADATA = {
     defaultSlot: "b",
     preferDefaultSlot: false,
     supportsFrigate: true,
+    supportsKdeDesktop: false,
     supportsKismet: true,
     ...DEFAULT_USB_METADATA,
     cameras: [
@@ -673,6 +676,7 @@ export const DEVICE_METADATA = {
     defaultSlot: "a",
     preferDefaultSlot: true,
     supportsFrigate: false,
+    supportsKdeDesktop: false,
     supportsKismet: true,
     usbVendorId: "0fce",
     usbProductId: "0dde",
@@ -692,6 +696,7 @@ export const DEVICE_METADATA = {
     defaultSlot: "b",
     preferDefaultSlot: false,
     supportsFrigate: true,
+    supportsKdeDesktop: false,
     supportsKismet: true,
     ...DEFAULT_USB_METADATA,
     cameras: [],
@@ -703,6 +708,7 @@ export const DEVICE_METADATA = {
     defaultSlot: "b",
     preferDefaultSlot: false,
     supportsFrigate: true,
+    supportsKdeDesktop: false,
     supportsKismet: false,
     ...DEFAULT_USB_METADATA,
     cameras: [
@@ -720,6 +726,7 @@ export const DEVICE_METADATA = {
     defaultSlot: "b",
     preferDefaultSlot: false,
     supportsFrigate: true,
+    supportsKdeDesktop: false,
     supportsKismet: true,
     ...DEFAULT_USB_METADATA,
     cameras: [
@@ -735,7 +742,46 @@ export const DEVICE_METADATA = {
       { id: "front_inner", label: "Inner Unfolded Front (1.6)", dual: false },
     ],
   },
+  xun: {
+    statusLabel: "Experimental",
+    statusSummary:
+      "Mainline Linux (sm6225-mainline 7.2.9) for Xiaomi Redmi Pad SE 11\" (Snapdragon 680 / SM6225). Experimental for both Debian 13 and Arch Linux ARM: CLI full install (`boot` + `init_boot` keeping stock `vendor_boot`/`dtbo`) and same-slot `os-upgrade` apply/rollback passed on an 8 GB Huaxing tablet; WebUSB install, 4/6 GB models, and the BOE panel remain untested. Uses BOOTCTRL_BACKEND=none.",
+    defaultSlot: "b",
+    preferDefaultSlot: false,
+    preferInactiveSlot: true,
+    supportsFrigate: false,
+    supportsKdeDesktop: true,
+    supportsKismet: false,
+    usbVendorId: "18d1",
+    usbProductId: "d00d",
+    fastbootInterfaceLabel: "Android Bootloader Interface",
+    fastbootEntrySteps: [
+      "Power off the tablet.",
+      "Hold Volume Down + Power until the Xiaomi FASTBOOT screen appears.",
+      "Connect it to this computer with a USB-C data cable.",
+    ],
+    fastbootReturnHint: "Hold Volume Down + Power while it restarts to get back to Fastboot Mode.",
+    cameras: [],
+  },
 };
+
+function parsePanelVariants(parsed) {
+  const variants = {};
+  for (const token of (parsed.EXTRA_DTB_FILES ?? "").split(/[ \t\n]+/).filter(Boolean)) {
+    if (!/^[A-Za-z0-9][A-Za-z0-9._+/:,-]*\.dtb$/.test(token) || token.includes("..")) {
+      throw new Error("Invalid EXTRA_DTB_FILES entry: " + token);
+    }
+  }
+  const files = new Set([parsed.DTB_FILES, parsed.EXTRA_DTB_FILES].join(" ").split(/[ \t\n]+/).filter(Boolean));
+  for (const entry of (parsed.PANEL_DTBS ?? "").split(/[ \t\n]+/).filter(Boolean)) {
+    const match = /^([a-z0-9][a-z0-9_-]{0,31})=((?:[a-zA-Z0-9_-]+\/)*[a-zA-Z0-9_+.-]+\.dtb)$/.exec(entry);
+    if (!match || entry.includes("..") || match[1] in variants || (files.size && !files.has(match[2]))) {
+      throw new Error("Invalid, duplicate or undeclared PANEL_DTBS entry: " + entry);
+    }
+    variants[match[1]] = match[2];
+  }
+  return variants;
+}
 
 export function validateArchVerificationRecord(record, profile) {
   const { codename, isAb, bootctrlBackend, bootctrlAllowSlotSwitch } = profile;
@@ -975,6 +1021,7 @@ export function buildDeviceProfile(dirName, parsed, options = {}) {
       (parsed.DEVICE_SOC || "").toLowerCase() === "gs101" &&
       parsed.BUILD_TPU_RUNTIME !== "0" &&
       parsed.BUILD_CAMERA_RUNTIME !== "0",
+    supportsKdeDesktop: false,
     supportsKismet: rawVerStatus === "verified",
     ...DEFAULT_USB_METADATA,
     cameras: [
@@ -1021,12 +1068,15 @@ export function buildDeviceProfile(dirName, parsed, options = {}) {
     verificationStatus: rawVerStatus,
     supportedDistros,
     distroVerificationStatus: { debian: rawVerStatus, arch: archStatus },
+    panelVariants: parsePanelVariants(parsed),
     statusLabel: extra.statusLabel,
     statusSummary: extra.statusSummary,
     defaultSlot: extra.defaultSlot,
     preferDefaultSlot: extra.preferDefaultSlot,
+    preferInactiveSlot: Boolean(extra.preferInactiveSlot),
     supportsChargeLimit,
     supportsFrigate: extra.supportsFrigate,
+    supportsKdeDesktop: extra.supportsKdeDesktop,
     supportsKismet: extra.supportsKismet ?? false,
     usbVendorId: extra.usbVendorId,
     usbProductId: extra.usbProductId,

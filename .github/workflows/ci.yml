@@ -19,12 +19,17 @@ on:
           - pdx223
           - rango
           - flame
+          - xun
           - all
       distro:
         description: Target rootfs distro (debian, arch, or all supported distros for the device)
         type: choice
         default: debian
         options: [debian, arch, all]
+      panel:
+        description: Optional display panel DTB variant (e.g. boe on xun; empty = device default)
+        type: string
+        default: ''
       build_mode:
         description: Kernel build mode (custom applies kernel/headless.fragment, optional device fragment, and patches)
         type: choice
@@ -95,6 +100,7 @@ jobs:
         env:
           INPUT_DEVICE: ${{ inputs.device }}
           INPUT_DISTRO: ${{ inputs.distro }}
+          INPUT_PANEL: ${{ inputs.panel }}
           INPUT_BUILD_MODE: ${{ inputs.build_mode }}
           INPUT_PACKAGE_SOURCES: ${{ inputs.package_sources }}
           GITHUB_EVENT_BEFORE: ${{ github.event.before }}
@@ -114,7 +120,7 @@ jobs:
 
           if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
             if [[ "${INPUT_DEVICE}" == "all" ]]; then
-              DEVICES_JSON='["raven","oriole","pdx223","rango","flame"]'
+              DEVICES_JSON='["raven","oriole","pdx223","rango","flame","xun"]'
             elif [[ "${INPUT_DEVICE}" =~ ^[a-z0-9_-]+$ && -f "devices/${INPUT_DEVICE}/device.env" ]]; then
               DEVICES_JSON="[\"${INPUT_DEVICE}\"]"
             else
@@ -148,9 +154,28 @@ jobs:
                 ;;
               *) echo "ERROR: unknown distro '${INPUT_DISTRO}'" >&2; exit 1 ;;
             esac
+            # A panel belongs to one device: refuse it before any kernel is built.
+            if [[ -n "${INPUT_PANEL:-}" ]]; then
+              if [[ "${DEVICES_JSON}" == *,* ]]; then
+                echo "ERROR: panel='${INPUT_PANEL}' needs a single device, not ${DEVICES_JSON}" >&2
+                exit 1
+              fi
+              PANEL_DEVICE="${DEVICES_JSON//[^a-z0-9_-]/}"
+              PANEL_DTBS="$(unset PANEL_DTBS; source "devices/${PANEL_DEVICE}/device.env"; echo "${PANEL_DTBS:-}")"
+              PANEL_FOUND="false"
+              for entry in ${PANEL_DTBS}; do
+                if [[ "${entry}" == *=?* && "${entry%%=*}" == "${INPUT_PANEL}" ]]; then
+                  PANEL_FOUND="true"
+                fi
+              done
+              if [[ "${PANEL_FOUND}" != "true" ]]; then
+                echo "ERROR: ${PANEL_DEVICE} has no panel '${INPUT_PANEL}' in PANEL_DTBS (${PANEL_DTBS:-none})" >&2
+                exit 1
+              fi
+            fi
 
-            if [[ "${INPUT_BUILD_MODE:-custom}" == "baseline" && ("${DEVICES_JSON}" == *'"pdx223"'* || "${DEVICES_JSON}" == *'"rango"'* || "${DEVICES_JSON}" == *'"flame"'*) ]]; then
-              echo "ERROR: build_mode=baseline cannot build a bootable pdx223, rango, or flame bundle (pdx223 requires UFS/ABL patches; rango stock lga_defconfig disables devtmpfs and enables BTF exceeding ABL's Image size limit; flame requires board DTS and text_offset=0x80000 ABL patches). Select build_mode=custom or target raven/oriole for baseline builds." >&2
+            if [[ "${INPUT_BUILD_MODE:-custom}" == "baseline" && ("${DEVICES_JSON}" == *'"pdx223"'* || "${DEVICES_JSON}" == *'"rango"'* || "${DEVICES_JSON}" == *'"flame"'* || "${DEVICES_JSON}" == *'"xun"'*) ]]; then
+              echo "ERROR: build_mode=baseline cannot build a bootable pdx223, rango, flame, or xun bundle (pdx223 requires UFS/ABL patches; rango stock lga_defconfig disables devtmpfs and enables BTF exceeding ABL's Image size limit; flame requires board DTS and text_offset=0x80000 ABL patches; xun requires board DTS and ABL patches). Select build_mode=custom or target raven/oriole for baseline builds." >&2
               exit 1
             fi
 
@@ -337,6 +362,7 @@ jobs:
       INPUT_BUILD_MODE: ${{ inputs.build_mode }}
       INPUT_LTO_MODE: ${{ inputs.lto_mode }}
       INPUT_SHELL_MODE: ${{ inputs.shell_mode }}
+      INPUT_PANEL: ${{ inputs.panel }}
       PACKAGE_SOURCES: ${{ needs.checks.outputs.package_sources }}
       MOBY_CHECK_CONFIG_COMMIT: 01573380f945924cd2b4d99330fb233bc5117bb8
       AOSP_MKBOOTIMG_COMMIT: d2bb0af5ba6d3198a3e99529c97eda1be0b5a093
@@ -750,6 +776,9 @@ jobs:
                 fi
               done
             fi
+            if [[ -n "${BOOT_SHIM:-}" ]]; then
+              cp -a "${BOOT_SHIM}" "${KERNEL_CFG_META}/boot-shim"
+            fi
             cp -a "${DEV_OUT}/kernel/build-info.txt" "${KERNEL_CFG_META}/"
             cp -a "${DEV_OUT}/kernel/kernel.config" "${KERNEL_CFG_META}/"
             if [[ -f "${DEV_OUT}/kernel/patches-manifest.tsv" ]]; then
@@ -800,6 +829,7 @@ jobs:
           mkdir -p "${LOG_DIR}"
           OUT_DIR="${DEV_OUT}" \
           SHELL_MODE="${SHELL_MODE}" \
+          PANEL="${INPUT_PANEL:-}" \
           REQUIRE_E2FSCK="1" \
             bash initramfs/build.sh "${DEVICE}" 2>&1 | tee "${LOG_DIR}/initramfs-build.log"
 
@@ -941,6 +971,10 @@ jobs:
               fi
             done
             EXTRA_BUNDLE_CFG_LINES+=$'  - sources/dtbo/ (DTBO overlay .dts sources compiled into dtbo.img)\n'
+          fi
+          if [[ -n "${BOOT_SHIM:-}" ]]; then
+            cp -a "${BOOT_SHIM}" "${BUNDLE_STAGE}/sources/boot-shim"
+            EXTRA_BUNDLE_CFG_LINES+=$'  - sources/boot-shim/ (boot shim that starts the kernel in boot.img)\n'
           fi
 
           shopt -s nullglob
@@ -1338,6 +1372,7 @@ jobs:
           sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
             mmdebstrap \
             e2fsprogs \
+            m4 \
             android-sdk-libsparse-utils \
             gcc \
             g++-14 \
@@ -1536,6 +1571,7 @@ jobs:
             /usr/local/bin/audio-ctl
             /usr/local/bin/bt-ctl
             /usr/local/bin/camera-ctl
+            /usr/local/bin/display-ctl
             /usr/local/bin/flashlight
             /usr/local/bin/gnss-ctl
             /usr/local/bin/gpu-ctl
@@ -2233,7 +2269,7 @@ jobs:
           test "$(debugfs -R 'cat /etc/headless-phone/distro' "${RAW_IMG}")" = arch
           test "$(debugfs -R 'cat /etc/headless-phone/factory-user' "${RAW_IMG}")" = admin
 
-          for tool in audio-ctl bt-ctl camera-ctl flashlight gnss-ctl gpu-ctl gxp-ctl \
+          for tool in audio-ctl bt-ctl camera-ctl display-ctl flashlight gnss-ctl gpu-ctl gxp-ctl \
               haptics-ctl hw-buttons hw-jpeg hw-status lm-ctl mfc-decode mfc-encode nfc-ctl \
               sensors-ctl tof-range tpu-ctl uwb-ctl wireless-power; do
             check_file "/usr/local/bin/${tool}" 0755

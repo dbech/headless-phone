@@ -2,10 +2,13 @@
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import App from "../src/App";
+import { CliExportDialog } from "../src/components/CliExport";
 import * as environment from "../src/components/Environment";
+import { createDefaultConfig } from "../src/config/schema";
 import { WebUsbFastbootClient } from "../src/fastboot/client";
 import * as preflight from "../src/fastboot/preflight";
-import { DEVICE_CATALOG } from "../src/types/devices";
+import { DEVICE_CATALOG, getDeviceProfile } from "../src/types/devices";
+import { createInitialImageSelection } from "../src/types/image-selection";
 
 afterEach(() => {
   cleanup();
@@ -13,14 +16,51 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-it("selects Arch separately from verified Debian and requires consent after preflight", async () => {
+it("switches a WPA3 client to transition mode on xun and preserves WPA3 for hotspots", async () => {
+  vi.stubGlobal("fetch", async () => Response.json({ releases: [] }));
+  render(<App />);
+  fireEvent.click(screen.getByText("Image options"));
+  fireEvent.click(screen.getByLabelText(/Show experimental devices/i));
+  fireEvent.click(screen.getByRole("switch", { name: /^Wi-Fi/ }));
+  const security = screen.getByLabelText("Security") as HTMLSelectElement;
+  const wpa3 = () => within(security).getByRole("option", { name: "WPA3 only" }) as HTMLOptionElement;
+  fireEvent.change(security, { target: { value: "wpa3" } });
+  expect(security.value).toBe("wpa3");
+  fireEvent.change(screen.getByLabelText("Phone"), { target: { value: "xun" } });
+  expect(security.value).toBe("wpa2");
+  expect(wpa3().disabled).toBe(true);
+  expect(await screen.findByText(/WCN3990 cannot receive/)).toBeTruthy();
+  const mode = screen.getByLabelText("Mode");
+  fireEvent.change(mode, { target: { value: "ap" } });
+  expect(wpa3().disabled).toBe(false);
+  fireEvent.change(security, { target: { value: "wpa3" } });
+  fireEvent.change(mode, { target: { value: "client" } });
+  expect(security.value).toBe("wpa2");
+});
+
+it("uses the live xun target only after preflight confirms it", () => {
+  HTMLDialogElement.prototype.showModal = function () { this.open = true; };
+  const props = {
+    open: true, onClose: vi.fn(), device: getDeviceProfile("xun")!, config: createDefaultConfig(),
+    imageSelection: createInitialImageSelection(), frigateSupported: false,
+  };
+  const { rerender } = render(<CliExportDialog {...props} targetSlot="b" />);
+  expect(screen.getByText(/--slot "\$TEST_SLOT"/)).toBeTruthy();
+  expect(screen.queryByText(/--slot b/)).toBeNull();
+  rerender(<CliExportDialog {...props} targetSlot="a" slotConfirmed />);
+  expect(screen.getByText(/--slot a/)).toBeTruthy();
+  expect(screen.queryByText(/TEST_SLOT/)).toBeNull();
+});
+
+it("selects Arch separately from verified Debian, resets KDE and requires consent after preflight", async () => {
   const device = {
     ...DEVICE_CATALOG.devices[0]!,
     codename: "fixture",
-    name: "Test phone",
+    name: "Test tablet",
     fastbootProducts: ["fixture"],
     supportedDistros: ["debian", "arch"] as const,
     distroVerificationStatus: { debian: "verified" as const, arch: "experimental" as const },
+    supportsKdeDesktop: true,
     allowedBootloaders: ["fixture"],
   };
   const catalog = DEVICE_CATALOG.devices;
@@ -39,7 +79,9 @@ it("selects Arch separately from verified Debian and requires consent after pref
       },
     },
   };
-  vi.stubGlobal("fetch", async () => Response.json({ releases: [release] }));
+  vi.stubGlobal("fetch", async (url: string) => Response.json(
+    url.startsWith("/api/archive-sha256/") ? { ref: tag, sha256: "a".repeat(64) } : { releases: [release] }
+  ));
   vi.spyOn(environment, "useBrowserEnvironment").mockReturnValue({
     webUsbSupported: true, secureContext: true, opfsSupported: false, quotaBytes: null, usageBytes: 0, os: "linux",
   });
@@ -71,10 +113,16 @@ it("selects Arch separately from verified Debian and requires consent after pref
     expect(os.value).toBe("debian");
     expect(await screen.findByText("userdata-fixture.simg.zst")).toBeTruthy();
     expect(screen.getByRole("option", { name: "Arch Linux ARM — experimental" })).toBeTruthy();
+    fireEvent.click(screen.getByText("More options"));
+    expect(screen.queryByText(/KDE Plasma desktop/)).toBeNull();
     fireEvent.change(os, { target: { value: "arch" } });
     expect(screen.getByText("userdata-fixture-arch.simg.zst")).toBeTruthy();
     expect(screen.getByText(/Arch Linux ARM is experimental/)).toBeTruthy();
-    fireEvent.change(screen.getByLabelText(/Hostname/), { target: { value: "arch-node" } });
+    const plasma = () => screen.getByRole("switch", { name: /KDE Plasma desktop/ }) as HTMLInputElement;
+    fireEvent.click(plasma());
+    expect((screen.getByLabelText(/Sign in to Plasma automatically/) as HTMLInputElement).checked).toBe(false);
+    expect(screen.getByText(/Plasma needs a local password/)).toBeTruthy();
+    expect(await screen.findByText(/Source archive pinned/)).toBeTruthy();
     HTMLDialogElement.prototype.showModal = function () { this.open = true; };
     HTMLDialogElement.prototype.close = function () { this.open = false; };
     const writeText = vi.fn().mockResolvedValue(undefined);
@@ -90,7 +138,9 @@ it("selects Arch separately from verified Debian and requires consent after pref
     expect(writeText).toHaveBeenCalledWith(expect.stringContaining("distro: arch"));
     fireEvent.click(dialog.getByRole("button", { name: "Close" }));
     fireEvent.change(os, { target: { value: "debian" } });
+    expect(screen.queryByText(/KDE Plasma desktop/)).toBeNull();
     fireEvent.change(os, { target: { value: "arch" } });
+    expect(plasma().checked).toBe(false);
     fireEvent.change(phone, { target: { value: "pdx223" } });
     expect(screen.queryByLabelText("Operating system")).toBeNull();
     fireEvent.change(phone, { target: { value: "fixture" } });

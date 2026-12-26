@@ -152,6 +152,17 @@ if [[ "$INSTALL_BTOP" == 1 ]]; then
     sed 's/\r$//' "$file" > "$stage/packages/btop/${file##*/}"
   done
 fi
+tplg=""
+if [[ -n "${AUDIOREACH_TPLG_BUILD:-}" ]]; then
+  tplg="${AUDIOREACH_TPLG_BUILD%%=*}"
+  [[ "$tplg" != /* && "$tplg" != *..* && "$AUDIOREACH_TPLG_COMMIT" =~ ^[a-f0-9]{40}$ ]] ||
+    die "invalid AudioReach path or commit"
+  git -C "$stage" init -q audioreach-topology
+  git -C "$stage/audioreach-topology" fetch -q --depth=1 "$AUDIOREACH_TPLG_REPO" "$AUDIOREACH_TPLG_COMMIT"
+  git -C "$stage/audioreach-topology" checkout -q --detach "$AUDIOREACH_TPLG_COMMIT"
+  install -m644 "$REPO_ROOT/${AUDIOREACH_TPLG_BUILD#*=}" "$stage/topology.m4"
+  sed -i 's/\r$//' "$stage/topology.m4"
+fi
 
 # Never trust a downloaded or cached archive until its detached signature verifies.
 key="$HERE/keys/alarm-builder.asc"
@@ -212,7 +223,7 @@ build_image() {
     mount -t tmpfs -o mode=0755 tmpfs "$root/var/cache/pacman/pkg"
     exec chroot "$root" /usr/bin/env -i HOME=/root PATH=/usr/local/sbin:/usr/local/bin:/usr/bin \
       TERM=dumb LANG=C.UTF-8 /bin/bash /build/setup-rootfs.sh "$@"
-  ' _ "$root" "$DEFAULT_USER" "$KVER" "$INSTALL_DOCKER" "$CI_JOBS" \
+  ' _ "$root" "$DEFAULT_USER" "$KVER" "$INSTALL_DOCKER" "$CI_JOBS" "$tplg" \
       "${ARCH_ENABLE_SERVICES:-}" "${DISABLE_SERVICES:-}" "$ROOTFS_LABEL"
   cp "$root/build/pacman-manifest.tsv" "$work/output/pacman-manifest-$DEVICE-arch.tsv"
   if [[ -d "$root/build/sources" ]]; then
@@ -227,7 +238,7 @@ build_image() {
   mkfs.ext4 -q -F -L "$ROOTFS_LABEL" -d "$root" "$raw"
 }
 export -f build_image
-export work stage MODULES_TAR KVER DEFAULT_USER INSTALL_DOCKER CI_JOBS ARCH_ENABLE_SERVICES DISABLE_SERVICES
+export work stage MODULES_TAR KVER DEFAULT_USER INSTALL_DOCKER CI_JOBS tplg ARCH_ENABLE_SERVICES DISABLE_SERVICES
 export ROOTFS_LABEL ROOTFS_SIZE DEVICE
 # Pass the password only on stdin, never in the command line or chroot environment.
 export -n DEFAULT_PASS

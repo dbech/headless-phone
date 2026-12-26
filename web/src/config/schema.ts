@@ -88,6 +88,13 @@ export interface HeadlessConfig {
 
   frigate: FrigatePresetConfig;
   kismet: KismetPresetConfig;
+  kdeDesktop: {
+    enabled: boolean;
+    autologin: boolean;
+    pinnedRef: string;
+    pinnedArchiveSha256: string;
+    manualPin?: boolean;
+  };
 }
 
 export function createDefaultConfig(): HeadlessConfig {
@@ -138,6 +145,7 @@ export function createDefaultConfig(): HeadlessConfig {
       pinnedRef: "",
       pinnedArchiveSha256: "",
     },
+    kdeDesktop: { enabled: false, autologin: false, pinnedRef: "", pinnedArchiveSha256: "" },
     kismet: {
       enabled: false,
       webAccess: "loopback",
@@ -380,15 +388,21 @@ export interface ConfigValidationResult {
   parsedDns: string[];
 }
 
+export function isXun(codename?: string, soc?: string): boolean {
+  return codename === "xun" || soc?.toLowerCase() === "sm6225";
+}
+
 export function validateHeadlessConfig(
   cfg: HeadlessConfig,
   options?: {
+    deviceCodename?: string;
     deviceSoc?: string;
     allowedCameraIds?: string[];
     frigateSupported?: boolean;
     frigateInternalCameraSupported?: boolean;
     kismetSupported?: boolean;
     distro?: Distro;
+    kdeDesktopSupported?: boolean;
     selectedReleaseTag?: string | null;
     imageFactoryUser?: string | null;
     rootfsCliLayout?: "descriptive" | "legacy" | "mixed" | "none";
@@ -399,7 +413,7 @@ export function validateHeadlessConfig(
   const { validKeys, errors: sshKeyErrors } = parseSshKeysBlock(cfg.sshKeysText);
   const parsedDns: string[] = [];
 
-  if (!cfg.customize) {
+  if (!cfg.customize && !cfg.kdeDesktop.enabled) {
     return { valid: true, errors: [], warnings: [], parsedSshKeys: [], parsedDns: [] };
   }
 
@@ -470,6 +484,11 @@ export function validateHeadlessConfig(
       errors.push("Wi-Fi SSID cannot contain control characters or newlines.");
     } else if (new TextEncoder().encode(ssid).byteLength > 32) {
       errors.push("Wi-Fi SSID cannot exceed 32 UTF-8 bytes.");
+    }
+    if (cfg.wifiMode === "client" && cfg.wifiSecurity === "wpa3" && isXun(options?.deviceCodename, options?.deviceSoc)) {
+      errors.push(
+        "WCN3990 on xun cannot receive unicast frames with the 802.11w protected management frames (PMF) required by WPA3-only networks. Choose WPA2 / WPA3 transition or Open."
+      );
     }
     if (cfg.wifiSecurity !== "open") {
       if (!cfg.wifiPsk) {
@@ -668,6 +687,23 @@ export function validateHeadlessConfig(
     }
     if (isTensor && (!Number.isInteger(powerState) || powerState < 0 || powerState > 7)) {
       errors.push("Tensor Edge TPU power state must be an integer in 0..7.");
+    }
+  }
+
+  if (cfg.kdeDesktop.enabled) {
+    const keepsFactoryPassword =
+      user === knownFactoryUser && !cfg.password && !(cfg.disablePasswordAuth && cfg.lockFactoryPassword);
+    if (!cfg.kdeDesktop.autologin && !cfg.password.trim() && !keepsFactoryPassword) {
+      errors.push("Set a local password or enable automatic sign-in for KDE Plasma. SSH keys cannot unlock the login screen.");
+    }
+    if (options?.distro !== "arch" || options.kdeDesktopSupported !== true) {
+      errors.push("KDE Plasma requires Arch Linux ARM on a device with desktop support.");
+    }
+    if (!PINNED_REF_RE.test(cfg.kdeDesktop.pinnedRef.trim())) {
+      errors.push("KDE Plasma requires a pinned release tag or 40-character commit SHA containing examples/kde-desktop/setup.sh.");
+    }
+    if (!SHA256_HEX_RE.test(cfg.kdeDesktop.pinnedArchiveSha256.trim())) {
+      errors.push("KDE Plasma requires a verified SHA-256 digest for the pinned repository archive.");
     }
   }
 

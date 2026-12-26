@@ -93,10 +93,17 @@ LITERAL_FLAG_KEYS = frozenset(
         "REQUIRED_DTB_SYMBOLS",
         "SUPPORTED_DISTROS",
         "ARCH_VERIFICATION_STATUS",
+        "EXTRA_DTB_FILES",
+        "PANEL_DTBS",
     }
 )
 FASTBOOT_PRODUCT_TOKEN_RE = re.compile(r"^[A-Za-z0-9._+-]{1,64}$")
 DTB_SYMBOL_TOKEN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]{0,63}$")
+DTB_LIST_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+/=:,-]*$")
+# Same path rules as parsePanelVariants() in web/scripts/sync-devices.mjs.
+PANEL_DTB_TOKEN_RE = re.compile(
+    r"^(?P<name>[a-z0-9][a-z0-9_-]{0,31})=(?P<dtb>(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_+.-]+\.dtb)$"
+)
 ABL_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 DEVICES_JSON_RE = re.compile(r"""^DEVICES_JSON='(\[[^\n']*\])'(?:\s+#.*)?$""")
 ARCH_DEVICES_JSON_RE = re.compile(r"""^(?:export\s+)?ARCH_DEVICES_JSON='(\[[^\n']*\])'(?:\s+#.*)?$""")
@@ -129,6 +136,8 @@ BASH_CROSSCHECK_KEYS = (
     "DEVICE_KERNEL_COMMIT",
     "SUPPORTED_DISTROS",
     "ARCH_VERIFICATION_STATUS",
+    "EXTRA_DTB_FILES",
+    "PANEL_DTBS",
 )
 
 
@@ -324,6 +333,25 @@ def parse_supported_distros(raw: str | None) -> list[str]:
             f"SUPPORTED_DISTROS must list 'debian' first as the default OS (got {text!r})"
         )
     return tokens
+
+
+def validate_panel_dtbs(raw: str, declared_dtbs: set[str]) -> list[str]:
+    """Check PANEL_DTBS (`<name>=<dtb> ...`): unique names, and only DTBs that kernel/build.sh builds."""
+    errors: list[str] = []
+    seen: set[str] = set()
+    for tok in re.split(r"[ \t\n]+", raw.strip(" \t\n")):
+        if not tok:
+            continue
+        m = PANEL_DTB_TOKEN_RE.fullmatch(tok)
+        if not m or ".." in tok:
+            errors.append(f"invalid PANEL_DTBS token: {tok!r} (expected <name>=<path>.dtb)")
+            continue
+        if m["name"] in seen:
+            errors.append(f"duplicate PANEL_DTBS panel name: {m['name']!r}")
+        seen.add(m["name"])
+        if m["dtb"] not in declared_dtbs:
+            errors.append(f"PANEL_DTBS entry {tok!r} is not declared in DTB_FILES or EXTRA_DTB_FILES")
+    return errors
 
 
 def _crosscheck_with_bash(
@@ -1028,6 +1056,13 @@ def validate_device_profile_dir(
                     f"{env_path}: invalid REQUIRED_DTB_SYMBOLS token: {sym!r} (must be ASCII space-separated FDT symbols)"
                 )
 
+    extra_dtbs = [tok for tok in re.split(r"[ \t\n]+", parsed.get("EXTRA_DTB_FILES", "")) if tok]
+    for tok in extra_dtbs:
+        if not DTB_LIST_TOKEN_RE.fullmatch(tok) or ".." in tok:
+            errors.append(f"{env_path}: invalid EXTRA_DTB_FILES token: {tok!r}")
+    declared_dtbs = {*re.split(r"[ \t\n]+", parsed.get("DTB_FILES", "")), *extra_dtbs}
+    errors.extend(f"{env_path}: {err}" for err in validate_panel_dtbs(parsed.get("PANEL_DTBS", ""), declared_dtbs))
+
     allow_raw = parsed.get("BOOTCTRL_ALLOW_BOOTLOADERS", "")
     allowed_bootloaders = [item.strip() for item in allow_raw.split(",") if item.strip()]
     allow_abl_raw = parsed.get("BOOTCTRL_ALLOW_ABL_SHA256", "")
@@ -1175,30 +1210,31 @@ def validate_docs_device_tables(
             if arch_statuses is not None and len(cells) >= 2:
                 os_label = " ".join(cells[0].replace("*", "").replace("_", "").replace("`", "").split()).lower()
                 if os_label == "arch linux arm":
-                    cell_text = cells[1]
-                    cell_norm = " ".join(cell_text.replace("*", "").replace("_", "").split()).lower()
-                    has_verified_lbl = any(
-                        re.search(rf"\b{re.escape(lbl)}\b", cell_norm) for lbl in DOCS_VERIFIED_STATUS_LABELS
-                    )
-                    has_exp_lbl = any(
-                        re.search(rf"\b{re.escape(lbl)}\b", cell_norm) for lbl in DOCS_EXPERIMENTAL_STATUS_LABELS
-                    )
-                    claims_verified = has_verified_lbl or not has_exp_lbl
-                    listed_devs = list(dict.fromkeys(re.findall(r"`([a-z0-9][a-z0-9._-]*)`", cell_text)))
-                    for known_dev in sorted(set(statuses) | set(arch_statuses)):
-                        if known_dev not in listed_devs and re.search(rf"\b{re.escape(known_dev)}\b", cell_norm):
-                            listed_devs.append(known_dev)
-                    for dev in listed_devs:
-                        if dev not in arch_statuses:
-                            errors.append(
-                                f"{doc_path}:{line_no}: Arch Linux ARM table lists '{dev}', "
-                                "which does not declare 'arch' in SUPPORTED_DISTROS"
-                            )
-                        elif claims_verified and arch_statuses[dev] != "verified":
-                            errors.append(
-                                f"{doc_path}:{line_no}: Arch Linux ARM table claims '{dev}' is verified, "
-                                f"but devices/{dev}/device.env has ARCH_VERIFICATION_STATUS={arch_statuses[dev]!r}"
-                            )
+                    # A semicolon separates device groups with independent status labels.
+                    for cell_text in cells[1].split(";"):
+                        cell_norm = " ".join(cell_text.replace("*", "").replace("_", "").split()).lower()
+                        has_verified_lbl = any(
+                            re.search(rf"\b{re.escape(lbl)}\b", cell_norm) for lbl in DOCS_VERIFIED_STATUS_LABELS
+                        )
+                        has_exp_lbl = any(
+                            re.search(rf"\b{re.escape(lbl)}\b", cell_norm) for lbl in DOCS_EXPERIMENTAL_STATUS_LABELS
+                        )
+                        claims_verified = has_verified_lbl or not has_exp_lbl
+                        listed_devs = list(dict.fromkeys(re.findall(r"`([a-z0-9][a-z0-9._-]*)`", cell_text)))
+                        for known_dev in sorted(set(statuses) | set(arch_statuses)):
+                            if known_dev not in listed_devs and re.search(rf"\b{re.escape(known_dev)}\b", cell_norm):
+                                listed_devs.append(known_dev)
+                        for dev in listed_devs:
+                            if dev not in arch_statuses:
+                                errors.append(
+                                    f"{doc_path}:{line_no}: Arch Linux ARM table lists '{dev}', "
+                                    "which does not declare 'arch' in SUPPORTED_DISTROS"
+                                )
+                            elif claims_verified and arch_statuses[dev] != "verified":
+                                errors.append(
+                                    f"{doc_path}:{line_no}: Arch Linux ARM table claims '{dev}' is verified, "
+                                    f"but devices/{dev}/device.env has ARCH_VERIFICATION_STATUS={arch_statuses[dev]!r}"
+                                )
                     continue
             if len(cells) < 4:
                 continue

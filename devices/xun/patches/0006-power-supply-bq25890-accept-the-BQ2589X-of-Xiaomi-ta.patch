@@ -1,0 +1,38 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: sto0ka <86135501+sto0ka@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 16:57:52 +0800
+Subject: [PATCH 6/8] power: supply: bq25890: accept the BQ2589X of Xiaomi tablets
+
+The charger of the Redmi Pad SE has the register map of the BQ25890 but
+reports part number 4, which the driver refused.
+---
+ drivers/power/supply/bq25890_charger.c | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/drivers/power/supply/bq25890_charger.c b/drivers/power/supply/bq25890_charger.c
+index d67d90c12..afd3ebf95 100644
+--- a/drivers/power/supply/bq25890_charger.c
++++ b/drivers/power/supply/bq25890_charger.c
+@@ -26,6 +26,7 @@
+ #define BQ25890_ID			3
+ #define BQ25895_ID			7
+ #define BQ25896_ID			0
++#define BQ2589X_ID			4
+ 
+ #define PUMP_EXPRESS_START_DELAY	(5 * HZ)
+ #define PUMP_EXPRESS_MAX_TRIES		6
+@@ -1368,6 +1369,11 @@ static int bq25890_get_chip_version(struct bq25890_device *bq)
+ 		bq->chip_version = BQ25890;
+ 		break;
+ 
++	/* The BQ2589X of Xiaomi tablets: BQ25890 registers, part number 4 */
++	case BQ2589X_ID:
++		bq->chip_version = BQ25890;
++		break;
++
+ 	/* BQ25892 and BQ25896 share same ID 0 */
+ 	case BQ25896_ID:
+ 		switch (rev) {
+-- 
+2.56.1
+

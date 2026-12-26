@@ -125,6 +125,9 @@ export function getNodeYamlUnsupportedSettings(
       );
     }
   }
+  if (cfg.kdeDesktop.enabled) {
+    gaps.push("KDE Plasma desktop bootstrap (use the exported user-data directly or run examples/kde-desktop/setup.sh after boot)");
+  }
   if (cfg.kismet.enabled) {
     const dev = options?.device;
     if (dev && dev.supportsKismet === false) {
@@ -150,8 +153,10 @@ export function buildFlashPyNodeYaml(
     supportsChargeLimit?: boolean;
     selectedReleaseTag?: string | null;
     device?: Pick<DeviceProfile, "soc" | "cameras"> & {
+      codename?: string;
       supportsFrigate?: boolean;
       supportsKismet?: boolean;
+      supportsKdeDesktop?: boolean;
       supportsChargeLimit?: boolean;
     };
   }
@@ -159,12 +164,14 @@ export function buildFlashPyNodeYaml(
   const mask = Boolean(options?.maskSecrets);
   const dev = options?.device;
   const validation = validateHeadlessConfig(cfg, {
+    deviceCodename: dev?.codename,
     deviceSoc: dev?.soc,
     allowedCameraIds: dev?.cameras.map((c) => c.id),
     frigateSupported: dev ? supportsFrigatePreset(dev) : undefined,
     frigateInternalCameraSupported: dev ? supportsFrigateInternalCamera(dev) : undefined,
     kismetSupported: dev?.supportsKismet,
     distro: options?.distro,
+    kdeDesktopSupported: dev?.supportsKdeDesktop,
     selectedReleaseTag: options?.selectedReleaseTag,
   });
   const gaps = getNodeYamlUnsupportedSettings(cfg, {
@@ -288,6 +295,7 @@ export function buildFlashPyCliCommands(params: {
   customVbmetaFileName?: string | null;
   vbmetaFileName?: string | null;
   includeUserdata: boolean;
+  keepStockPartitions?: string[];
   avbHashFooter?: boolean;
   experimentalDistro?: boolean;
   sourceMode?: "release" | "local";
@@ -466,12 +474,16 @@ export function buildFlashPyCliCommands(params: {
     vbmetaArg = ` \\\n  --vbmeta ${customPath}`;
   }
 
+  const keepStockArgs = (params.keepStockPartitions ?? []).map(
+    (part) => `  --keep-stock-partition ${shellQuote(part)} \\`
+  );
   cmds.push(
     "",
     `# ${stepNum}. Preview with --dry-run, then remove --dry-run to flash`,
     `python3 tools/flash.py \\`,
     `  --boot-dir ${bootDirArg} \\`,
     `  --device ${device} \\`,
+    ...keepStockArgs,
     ...(includeUserdata ? [`  --distro ${params.distro ?? "debian"} \\`] : []),
     `  --slot ${slot ?? '"$TEST_SLOT"'}${vbmetaArg}${userdataArg} \\`,
     "  --reboot \\",

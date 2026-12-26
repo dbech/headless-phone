@@ -76,20 +76,24 @@ export function CliExportDialog({
   const frigateInternalCameraSupported = supportsFrigateInternalCamera(device);
   const seedOptions = useMemo(
     () => ({
+      deviceCodename: device.codename,
       deviceSoc: device.soc,
       allowedCameraIds: device.cameras.map((c) => c.id),
       frigateSupported: effectiveFrigateSupported,
       frigateInternalCameraSupported,
       kismetSupported: effectiveKismetSupported,
       distro,
+      kdeDesktopSupported: device.supportsKdeDesktop,
       supportsChargeLimit: device.supportsChargeLimit,
       selectedReleaseTag,
     }),
     [
+      device.codename,
       device.soc,
       device.cameras,
       device.supportsChargeLimit,
       effectiveKismetSupported,
+      device.supportsKdeDesktop,
       distro,
       effectiveFrigateSupported,
       frigateInternalCameraSupported,
@@ -170,7 +174,7 @@ export function CliExportDialog({
   const experimentalArchSelection =
     distro === "arch" && getEffectiveVerificationStatus(device, distro) === "experimental";
   const requireExplicitTestSlot =
-    !device.preferDefaultSlot && distro === "arch" && !slotConfirmed;
+    (device.preferInactiveSlot || (!device.preferDefaultSlot && distro === "arch")) && !slotConfirmed;
   const releaseUnavailableMsg = useMemo(() => {
     if (imageSelection.mode !== "release" || bootOnly) return null;
     const rel = findSelectedRelease(releases, device, imageSelection.selectedReleaseTag);
@@ -187,6 +191,10 @@ export function CliExportDialog({
     }
     return null;
   }, [imageSelection.mode, imageSelection.selectedReleaseTag, releases, releasesLoading, device, bootOnly, distro]);
+  const keepStockPartitions = [
+    ...(device.bootHeaderVersion >= 3 && !device.hasVendorBoot && !device.hasVendorKernelBoot ? ["vendor_boot"] : []),
+    ...(!device.hasDtbo ? ["dtbo"] : []),
+  ];
   const commands =
     open && !releaseUnavailableMsg
       ? buildFlashPyCliCommands({
@@ -197,6 +205,7 @@ export function CliExportDialog({
           vbmetaMode,
           customVbmetaFileName,
           includeUserdata: !bootOnly,
+          keepStockPartitions,
           avbHashFooter: device.avbHashFooter,
           experimentalDistro: experimentalArchSelection,
           sourceMode: imageSelection.mode,

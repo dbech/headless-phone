@@ -17,6 +17,7 @@ from rootfs.arch import collect_arch_sources
 
 ROOT = Path(__file__).resolve().parents[1]
 ARCH = ROOT / "rootfs/arch"
+XUN = ROOT / "devices/xun/arch"
 BTOP = ROOT / "packages/btop"
 
 
@@ -60,11 +61,11 @@ class ArchRootfsTests(unittest.TestCase):
             result = self.run_builder("--help", direct=direct)
             self.assertEqual(result.returncode, 0)
             self.assertIn("Usage:", result.stdout)
-            for arg in ("../flame", "a/b", "..", "not-a-device"):
+            for arg in ("../xun", "a/b", "..", "not-a-device"):
                 self.assertNotEqual(self.run_builder(arg, direct=direct).returncode, 0)
-        for args in (("--distro", "invalid"), ("--distro",), ("flame", "raven")):
+        for args in (("--distro", "invalid"), ("--distro",), ("xun", "raven")):
             self.assertNotEqual(self.run_builder(*args).returncode, 0)
-        self.assertIn("invalid distro", self.run_builder("flame", DISTRO="bad").stderr)
+        self.assertIn("invalid distro", self.run_builder("xun", DISTRO="bad").stderr)
         self.assertNotEqual(self.run_builder(direct=True).returncode, 0)
 
     def test_profile_gate_and_dispatch(self):
@@ -77,7 +78,7 @@ class ArchRootfsTests(unittest.TestCase):
         for args, distro in ((("raven",), "debian"), (("raven", "--distro", "debian"), "arch")):
             result = self.run_builder(*args, DISTRO=distro, BOOTSTRAP_MODE="bad")
             self.assertIn("unsupported BOOTSTRAP_MODE", result.stderr)
-        for device in ("flame", "raven"):
+        for device in ("xun", "flame", "raven"):
             with self.subTest(device=device):
                 self.assertIn("modules archive", self.run_builder(device, DISTRO="arch").stderr)
 
@@ -87,7 +88,7 @@ class ArchRootfsTests(unittest.TestCase):
                           ("CI_JOBS", "0"), ("INSTALL_DOCKER", "yes"), ("INSTALL_BTOP", "yes"),
                           ("BUILD_TPU_RUNTIME", "yes"), ("BUILD_GNSS_RUNTIME", "2")):
             with self.subTest(name=name):
-                result = self.run_builder("flame", direct=True, **{name: bad})
+                result = self.run_builder("xun", direct=True, ALLOW_UNSUPPORTED_DISTRO="1", **{name: bad})
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(name, result.stderr)
 
@@ -98,7 +99,8 @@ class ArchRootfsTests(unittest.TestCase):
                     source rootfs/build.sh
                     REPO_ROOT="$PWD"
                     DEFAULT_USER=operator
-                    DEVICE=flame
+                    DEVICE=xun
+                    ALLOW_UNSUPPORTED_DISTRO=1
                     load_device_profile
                     stage_device_config
                 """], check=True, cwd=ROOT, env={**os.environ, "DISTRO": distro, "CONF_STAGE": td})
@@ -107,8 +109,8 @@ class ArchRootfsTests(unittest.TestCase):
                 self.assertEqual((d / "distro").stat().st_mode & 0o777, 0o644)
                 self.assertEqual((d / "factory-user").read_text(), "operator\n")
                 self.assertIn(f"OS_DISTRO={distro}\n", (d / "device.conf").read_text())
-                self.assertIn("BOOTCTRL_BACKEND=gpt-ab", (d / "bootctrl.conf").read_text())
-                self.assertIn("QCOM_FIRMWARE_SUBDIR=qcom/sm8150/google/flame", (d / "vendor.conf").read_text())
+                self.assertIn("BOOTCTRL_BACKEND=none", (d / "bootctrl.conf").read_text())
+                self.assertIn("QCOM_FIRMWARE_SUBDIR=qcom/sm6225/", (d / "vendor.conf").read_text())
                 self.assertIn("blacklist ath10k_snoc", (d / "90-headless-vendor-fw.conf").read_text())
 
     def test_experimental_arch_gets_no_bootctrl_writes(self):
@@ -182,6 +184,7 @@ class ArchRootfsTests(unittest.TestCase):
         self.assertTrue({"networkmanager", "cloud-init", "dnsmasq", "zram-generator", "openssh"} <= base)
         self.assertNotIn("docker", base)
         for device, wanted in (
+            ("xun", {"linux-firmware-qcom", "linux-firmware-atheros", "i2c-tools"}),
             ("flame", {"linux-firmware-qcom", "linux-firmware-atheros", "linux-firmware-mediatek", "libqmi", "i2c-tools"}),
             ("raven", {"libnl"}),
         ):
@@ -194,7 +197,7 @@ class ArchRootfsTests(unittest.TestCase):
 
     def test_pkgbuild_sources_are_pinned(self):
         recipes = [*ARCH.glob("packages/*/PKGBUILD"), *ROOT.glob("devices/*/arch/packages/*/PKGBUILD")]
-        self.assertGreaterEqual(len(recipes), 3)
+        self.assertGreaterEqual(len(recipes), 4)
         for path in recipes:
             with self.subTest(recipe=path.relative_to(ROOT).as_posix()):
                 recipe = read_pkgbuild(path)
@@ -230,6 +233,18 @@ class ArchRootfsTests(unittest.TestCase):
         # A new Debian patch has to reach the Arch package too.
         files = sorted(path.name for path in BTOP.glob("*/*") if path.parent.name in ("src", "patches"))
         self.assertEqual(sorted(recipe["source"][1:]), files)
+
+    def test_qcom_recipes_share_upstream_revisions(self):
+        def shared_sources(recipe):
+            return {
+                source for source in read_pkgbuild(recipe)["source"]
+                if source.startswith("git+https://github.com/linux-msm/") and "/pd-mapper.git#" not in source
+            }
+
+        xun = shared_sources(XUN / "packages/qcom-userspace/PKGBUILD")
+        flame = shared_sources(ROOT / "devices/flame/arch/packages/qcom-userspace/PKGBUILD")
+        self.assertEqual(len(xun), 3)
+        self.assertEqual(xun, flame)
 
     def stage_build(self, device, tmp, **env):
         """Run the real builder with a fake compiler up to its first download; return its stage and OTA bundle."""
@@ -319,7 +334,7 @@ class ArchRootfsTests(unittest.TestCase):
         debian += "".join(f'if [[ "$BUILD_{name}_RUNTIME" == 1 ]]; then echo {name.lower()}; fi\n' for name in names)
         arch += 'for name in "${runtimes[@]}"; do echo "$name"; done\n'
         env = {key: value for key, value in os.environ.items() if not key.startswith("BUILD_")}
-        for soc, count in (("gs101", 5), ("lga", 8), ("sm8150", 0)):
+        for soc, count in (("gs101", 5), ("lga", 8), ("sm8150", 0), ("sm6225", 0)):
             with self.subTest(soc=soc):
                 want, got = (
                     subprocess.run(["bash", "-euo", "pipefail", "-s"], input=script.encode(), check=True,
@@ -344,12 +359,12 @@ class ArchRootfsTests(unittest.TestCase):
             src.mkdir()
             local = src / "local-1-1.src.tar.gz"
             local.write_bytes(b"fixture")
-            subprocess.run([sys.executable, ARCH / "collect_arch_sources.py", "--device", "flame",
+            subprocess.run([sys.executable, ARCH / "collect_arch_sources.py", "--device", "xun",
                             "--manifest", manifest, "--sources-dir", src, "--output-dir", tmp], check=True)
-            report = (tmp / "SOURCES-AND-LICENSES-rootfs-flame-arch.txt").read_text()
+            report = (tmp / "SOURCES-AND-LICENSES-rootfs-xun-arch.txt").read_text()
             self.assertIn("https://archlinuxarm.org/packages/aarch64/base/files", report)
             self.assertIn("complete corresponding", report)
-            archive = tmp / "rootfs-arch-local-source-flame.tar.zst"
+            archive = tmp / "rootfs-arch-local-source-xun.tar.zst"
             self.assertEqual(subprocess.check_output(["tar", "--zstd", "-xOf", archive, local.name]), b"fixture")
             for path in (local, archive):
                 self.assertIn(hashlib.sha256(path.read_bytes()).hexdigest(), report)
@@ -359,26 +374,24 @@ class ArchRootfsTests(unittest.TestCase):
             self.assertIn("--enable-service", (ROOT / script).read_text())
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
-            overlay = tmp / "overlay"
-            units = overlay / "etc/systemd/system"
+            units = tmp / "overlay/etc/systemd/system"
             units.mkdir(parents=True)
-            (units / "fixture.service").write_text("[Install]\nWantedBy=multi-user.target\n")
             (units / "template@.service").write_text("[Install]\n")
             (units / "static.service").write_text("[Unit]\n")
             found = subprocess.run(
                 ["bash", "-euo", "pipefail", "-c", 'source rootfs/build.sh; for d in "$@"; do overlay_services "$d"; done',
-                 "_", overlay, "no/such/overlay"],
+                 "_", "devices/xun/overlay", tmp / "overlay", "no/such/overlay"],
                 check=True, cwd=ROOT, capture_output=True, text=True,
             ).stdout.split()
-            self.assertEqual(found, ["fixture.service"])
+            self.assertEqual(found, ["xun-firmware.service"])
             for filename in ("device", "device.conf", "bootctrl.conf", "vendor.conf"):
-                (tmp / filename).write_text("flame\n")
+                (tmp / filename).write_text("xun\n")
 
             def bundle(distro, *services):
-                command = [sys.executable, ROOT / "rootfs/build_system_bundle.py", "--distro", distro, "--device", "flame",
+                command = [sys.executable, ROOT / "rootfs/build_system_bundle.py", "--distro", distro, "--device", "xun",
                            "--conf-stage", tmp, "--output-tar", tmp / "bundle.tar.zst",
                            "--output-manifest", tmp / "installed.json",
-                           "--extra-overlay-dir", overlay]
+                           "--extra-overlay-dir", ROOT / "devices/xun/overlay"]
                 for service in services:
                     command += ["--enable-service", service]
                 result = subprocess.run(command, capture_output=True, text=True)
@@ -389,26 +402,27 @@ class ArchRootfsTests(unittest.TestCase):
                     base = [s for s in build_system_bundle.DEFAULT_ENABLED_SERVICES
                             if distro == "debian" or s != "apt-repo-sync.service"]
                     self.assertEqual(bundle(distro)[1], base)
-                    self.assertEqual(bundle(distro, *found)[1], [*base, "fixture.service"])
+                    self.assertEqual(bundle(distro, *found)[1], [*base, "xun-firmware.service"])
                     listed = bundle(distro, "z.service", *found, "usb-role.service", *found)[1]
-                    self.assertEqual(listed, [*base, "fixture.service", "z.service"])
+                    self.assertEqual(listed, [*base, "xun-firmware.service", "z.service"])
             self.assertNotEqual(bundle("debian", "bad name")[0].returncode, 0)
 
     def test_arch_bundle_cli_overlay_precedence_and_policy(self):
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
             for filename in ("device", "device.conf", "bootctrl.conf", "vendor.conf"):
-                (tmp / filename).write_text("flame\n")
+                (tmp / filename).write_text("xun\n")
             extra = tmp / "extra"
             for rel in ("etc/NetworkManager/conf.d/test.conf", "usr/share/alsa/ucm2/test.conf",
-                        "etc/systemd/sleep.conf.d/test.conf", "etc/systemd/system/frigate-test.service",
+                        "etc/systemd/sleep.conf.d/test.conf", "etc/systemd/system/kde-desktop-test.service",
+                        "etc/systemd/system/frigate-test.service",
                         "etc/cloud/cloud.cfg.d/90-headless-phone-arch.cfg"):
                 (extra / rel).parent.mkdir(parents=True, exist_ok=True)
                 (extra / rel).write_text("override\n")
             archive = tmp / "bundle.tar.zst"
             installed = tmp / "installed.json"
             subprocess.run([sys.executable, ROOT / "rootfs/build_system_bundle.py", "--distro", "arch",
-                            "--device", "flame", "--conf-stage", tmp, "--output-tar", archive,
+                            "--device", "xun", "--conf-stage", tmp, "--output-tar", archive,
                             "--output-manifest", installed, "--extra-overlay-dir", ARCH / "overlay",
                             "--extra-overlay-dir", extra], check=True, capture_output=True)
             manifest = json.loads(subprocess.check_output(["tar", "--zstd", "-xOf", archive, "system-manifest.json"]))
@@ -421,7 +435,7 @@ class ArchRootfsTests(unittest.TestCase):
             deb_archive = tmp / "bundle-debian.tar.zst"
             deb_installed = tmp / "installed-debian.json"
             subprocess.run([sys.executable, ROOT / "rootfs/build_system_bundle.py", "--distro", "debian",
-                            "--device", "flame", "--conf-stage", tmp, "--output-tar", deb_archive,
+                            "--device", "xun", "--conf-stage", tmp, "--output-tar", deb_archive,
                             "--output-manifest", deb_installed], check=True, capture_output=True)
             deb_manifest = json.loads(subprocess.check_output(["tar", "--zstd", "-xOf", deb_archive, "system-manifest.json"]))
             self.assertEqual(deb_manifest["schema_version"], 1)
@@ -431,14 +445,15 @@ class ArchRootfsTests(unittest.TestCase):
                 self.assertNotIn("apt-repo-sync.service", manifest[key])
             files = {entry["path"]: entry for entry in manifest["files"]}
             for path in files:
-                for token in ("/apt/", "apt-repo-sync", "NetworkManager/conf.d", "ucm2", "sleep.conf.d", "frigate-"):
+                for token in ("/apt/", "apt-repo-sync", "NetworkManager/conf.d", "ucm2", "sleep.conf.d",
+                              "frigate-", "kde-desktop-"):
                     self.assertNotIn(token, path)
             self.assertIn("/usr/local/bin/hw-status", files)
             self.assertIn("/etc/systemd/system/pacman-init.service", files)
             self.assertEqual(files["/etc/cloud/cloud.cfg.d/90-headless-phone-arch.cfg"]["sha256"],
                              hashlib.sha256(b"override\n").hexdigest())
             with self.assertRaisesRegex(RuntimeError, "violates os-upgrade policy"):
-                build_system_bundle.build_system_bundle(device="flame", distro="arch", git_sha="local", version="v1",
+                build_system_bundle.build_system_bundle(device="xun", distro="arch", git_sha="local", version="v1",
                                                        overlay_dir=extra, conf_stage=tmp, output_tar=archive)
 
     def test_raven_zram_modprobe_reaches_arch_ota_bundle(self):

@@ -12,12 +12,19 @@ const profile = { KERNEL_BACKEND: "mainline", SUPPORTED_DISTROS: "debian arch" }
 const verified = { ...profile, ARCH_VERIFICATION_STATUS: "verified", DEVICE_KERNEL_COMMIT: "a".repeat(40) };
 
 describe("per-OS device verification", () => {
-  it("parses literal OS flags, preserving the Debian-only default", () => {
+  it("parses panel variants and literal OS flags, preserving the Debian-only default", () => {
     expect(buildDeviceProfile("fake", {}).supportedDistros).toEqual(["debian"]);
     expect(() => buildDeviceProfile("fake-arch", { DEVICE_CODENAME: "fake-arch" })).toThrow(/-arch.*reserved/);
-    const device = buildDeviceProfile("fixture", profile, { enforceGate: true });
+    const device = buildDeviceProfile("xun", {
+      ...profile,
+      DTB_FILES: "qcom/sm6225-xiaomi-xun.dtb",
+      EXTRA_DTB_FILES: "qcom/sm6225-xiaomi-xun-boe.dtb",
+      PANEL_DTBS: "huaxing=qcom/sm6225-xiaomi-xun.dtb boe=qcom/sm6225-xiaomi-xun-boe.dtb",
+    }, { enforceGate: true });
     expect(device.supportedDistros).toEqual(["debian", "arch"]);
     expect(device.distroVerificationStatus).toEqual({ debian: "experimental", arch: "experimental" });
+    expect(device.supportsKdeDesktop).toBe(true);
+    expect(device.panelVariants).toEqual({ huaxing: "qcom/sm6225-xiaomi-xun.dtb", boe: "qcom/sm6225-xiaomi-xun-boe.dtb" });
     for (const value of ["", "arch", "arch debian", "arch linux", "debian,arch", "arch arch", "debian\u00a0arch"]) {
       expect(() => buildDeviceProfile("fake", { SUPPORTED_DISTROS: value })).toThrow(/SUPPORTED_DISTROS/);
     }
@@ -26,11 +33,14 @@ describe("per-OS device verification", () => {
     }
     expect(() => buildDeviceProfile("fake", { ARCH_VERIFICATION_STATUS: "experimental" })).toThrow(/requires arch/);
     expect(() => buildDeviceProfile("fake", { ...profile, ARCH_VERIFICATION_STATUS: "yes" })).toThrow(/ARCH_VERIFICATION_STATUS/);
+    for (const panel of ["boe=../a.dtb", "boe=a.dtb boe=b.dtb", "a.dtb"]) {
+      expect(() => buildDeviceProfile("fake", { PANEL_DTBS: panel })).toThrow(/PANEL_DTBS/);
+    }
     for (const meta of Object.values(DEVICE_METADATA)) expect(meta).not.toHaveProperty("distroVerificationStatus");
-    const meta = DEVICE_METADATA.flame!;
+    const meta = DEVICE_METADATA.xun!;
     try {
       meta.distroVerificationStatus = { arch: "verified" };
-      expect(() => buildDeviceProfile("flame", profile)).toThrow(/must not hardcode distroVerificationStatus/);
+      expect(() => buildDeviceProfile("xun", profile)).toThrow(/must not hardcode distroVerificationStatus/);
     } finally {
       delete meta.distroVerificationStatus;
     }
@@ -171,6 +181,7 @@ describe("per-OS device verification", () => {
       expect(dev.verificationStatus).toBe("verified");
       expect(dev.supportedDistros).toEqual(["debian", "arch"]);
       expect(dev.distroVerificationStatus).toEqual({ debian: "verified", arch: "verified" });
+      expect(dev.supportsKdeDesktop).toBe(false);
       expect(getEffectiveVerificationStatus(dev, "debian")).toBe("verified");
       expect(getEffectiveVerificationStatus(dev, "arch")).toBe("verified");
       expect(supportsAutoBootctrlForSelection(dev, "release", "v0.7.0", false, "debian")).toBe(true);
@@ -202,7 +213,7 @@ describe("per-OS device verification", () => {
     const ravenDeb = evaluatePreflight({
       device: raven, distro: "debian", product: "raven", isUserspace: false, unlocked: true,
       slotCount: 2, currentSlot: "a", slots: baseSlots, versionBootloader: raven.allowedBootloaders[0]!,
-      versionBaseband: "", maxDownloadSize: 256 * 1024 * 1024, partitionSizes: ravenParts, serialno: "",
+      versionBaseband: "", maxDownloadSize: 256 * 1024 * 1024, partitionSizes: ravenParts, serialno: "AABBCC112233",
     });
     expect(ravenDeb.recommendedSlot).toBe("a");
     expect(ravenDeb.bootloaderAllowlistStatus).toBe("matched");
@@ -210,7 +221,7 @@ describe("per-OS device verification", () => {
     const ravenArch = evaluatePreflight({
       device: raven, distro: "arch", product: "raven", isUserspace: false, unlocked: true,
       slotCount: 2, currentSlot: "b", slots: baseSlots, versionBootloader: raven.allowedBootloaders[0]!,
-      versionBaseband: "", maxDownloadSize: 256 * 1024 * 1024, partitionSizes: ravenParts, serialno: "",
+      versionBaseband: "", maxDownloadSize: 256 * 1024 * 1024, partitionSizes: ravenParts, serialno: "AABBCC112233",
     });
     expect(ravenArch.recommendedSlot).toBe("b");
     expect(ravenArch.bootloaderAllowlistStatus).toBe("matched");
@@ -219,7 +230,7 @@ describe("per-OS device verification", () => {
     const mixedArch = evaluatePreflight({
       device: mixedRaven, distro: "arch", product: "raven", isUserspace: false, unlocked: true,
       slotCount: 2, currentSlot: "b", slots: baseSlots, versionBootloader: raven.allowedBootloaders[0]!,
-      versionBaseband: "", maxDownloadSize: 256 * 1024 * 1024, partitionSizes: ravenParts, serialno: "",
+      versionBaseband: "", maxDownloadSize: 256 * 1024 * 1024, partitionSizes: ravenParts, serialno: "AABBCC112233",
     });
     expect(mixedArch.recommendedSlot).toBe("b");
     expect(mixedArch.bootloaderAllowlistStatus).toBe("matched");
@@ -229,7 +240,7 @@ describe("per-OS device verification", () => {
     const mixedArchBadBl = evaluatePreflight({
       device: mixedRaven, distro: "arch", product: "raven", isUserspace: false, unlocked: true,
       slotCount: 2, currentSlot: "b", slots: baseSlots, versionBootloader: "slider-untested-999",
-      versionBaseband: "", maxDownloadSize: 256 * 1024 * 1024, partitionSizes: ravenParts, serialno: "",
+      versionBaseband: "", maxDownloadSize: 256 * 1024 * 1024, partitionSizes: ravenParts, serialno: "AABBCC112233",
     });
     expect(mixedArchBadBl.bootloaderAllowlistStatus).toBe("mismatched");
     expect(mixedArchBadBl.warnings.join(" ")).toContain("isn't on the tested list");
@@ -239,7 +250,7 @@ describe("per-OS device verification", () => {
     const mixedArchBootOnly = evaluatePreflight({
       device: mixedRaven, distro: "arch", bootOnly: true, product: "raven", isUserspace: false, unlocked: true,
       slotCount: 2, currentSlot: "b", slots: baseSlots, versionBootloader: raven.allowedBootloaders[0]!,
-      versionBaseband: "", maxDownloadSize: 256 * 1024 * 1024, partitionSizes: ravenParts, serialno: "",
+      versionBaseband: "", maxDownloadSize: 256 * 1024 * 1024, partitionSizes: ravenParts, serialno: "AABBCC112233",
     });
     expect(mixedArchBootOnly.bootOnly).toBe(true);
     expect(mixedArchBootOnly.recommendedSlot).toBe("b");
@@ -253,7 +264,7 @@ describe("per-OS device verification", () => {
     const flameArch = evaluatePreflight({
       device: flame, distro: "arch", product: "flame", isUserspace: false, unlocked: true,
       slotCount: 2, currentSlot: "b", slots: baseSlots, versionBootloader: flame.allowedBootloaders[0]!,
-      versionBaseband: "", maxDownloadSize: 256 * 1024 * 1024, partitionSizes: flameParts, serialno: "",
+      versionBaseband: "", maxDownloadSize: 256 * 1024 * 1024, partitionSizes: flameParts, serialno: "DDEEFF445566",
     });
     expect(flameArch.recommendedSlot).toBe("b");
     expect(flameArch.bootloaderAllowlistStatus).toBe("matched");
@@ -263,14 +274,14 @@ describe("per-OS device verification", () => {
     const sha = "a".repeat(64);
     const frigateOnArch = validateHeadlessConfig(
       { ...cfg, customize: true, frigate: { ...cfg.frigate, enabled: true, pinnedRef: "v0.7.0", pinnedArchiveSha256: sha } },
-      { deviceSoc: "gs101", distro: "arch", frigateSupported: false }
+      { deviceCodename: "raven", deviceSoc: "gs101", distro: "arch", frigateSupported: false }
     );
     expect(frigateOnArch.valid).toBe(false);
     expect(frigateOnArch.errors.join(" ")).toMatch(/Frigate.*Debian only/);
 
     const kismetOnArch = validateHeadlessConfig(
       { ...cfg, customize: true, kismet: { ...cfg.kismet, enabled: true, pinnedRef: "v0.7.0", pinnedArchiveSha256: sha } },
-      { deviceSoc: "sm8150", distro: "arch", kismetSupported: false }
+      { deviceCodename: "flame", deviceSoc: "sm8150", distro: "arch", kismetSupported: false }
     );
     expect(kismetOnArch.valid).toBe(false);
     expect(kismetOnArch.errors.join(" ")).toMatch(/Kismet.*Debian only/);

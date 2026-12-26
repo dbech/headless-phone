@@ -414,7 +414,7 @@ class TestArchSeed(unittest.TestCase):
             dict(ini["wifi-security"]),
             {"key-mgmt": "wpa-psk", "proto": "rsn;", "pairwise": "ccmp;", "group": "ccmp;", "psk": "hotspotpass"},
         )
-        self.assertEqual(dict(ini["ipv4"]), {"method": "shared", "address1": mkconfig.DEFAULT_WIFI_AP_IP})
+        self.assertEqual(dict(ini["ipv4"]), {"method": "shared", "address1": "10.42.0.1/24"})
         self.assertEqual(ini["ipv6"]["method"], "disabled")
 
         _, written = self.seed(
@@ -423,12 +423,12 @@ class TestArchSeed(unittest.TestCase):
                 "wifi_security": "wpa3",
                 "wifi_ap_band": "5ghz",
                 "wifi_country": "US",
-                "wifi_ap_ip": "192.0.2.1/28",
+                "wifi_ap_ip": "10.99.0.1/28",
             }
         )
         ini = self.profile(written, "headless-wifi-ap")
         self.assertEqual(ini["wifi"]["band"], "a")
-        self.assertEqual(ini["ipv4"]["address1"], "192.0.2.1/28")
+        self.assertEqual(ini["ipv4"]["address1"], "10.99.0.1/28")
         self.assertEqual(dict(ini["wifi-security"]), {"key-mgmt": "sae", "pmf": "3", "psk": "hotspotpass"})
 
         _, written = self.seed({"wifi_mode": "ap", "wifi_ssid": "LabAP", "wifi_security": "open"})
@@ -471,7 +471,7 @@ class TestFlashDistroDetection(unittest.TestCase):
         tree = self.tmp / f"{name}.d"
         conf = tree / "etc" / "headless-phone"
         conf.mkdir(parents=True)
-        (conf / "device").write_text("flame\n", encoding="utf-8")
+        (conf / "device").write_text("xun\n", encoding="utf-8")
         (conf / "factory-user").write_text("admin\n", encoding="utf-8")
         if distro is not None:
             (conf / "distro").write_text(distro, encoding="utf-8")

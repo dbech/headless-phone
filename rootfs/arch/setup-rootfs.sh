@@ -2,9 +2,9 @@
 # Run only in the temporary ALARM chroot. The login password arrives on stdin.
 set -euo pipefail
 umask 022
-user="$1" kver="$2" docker="$3" jobs="$4" label="$7"
-read -ra extra_services <<< "$5"
-read -ra disabled <<< "$6"
+user="$1" kver="$2" docker="$3" jobs="$4" topology="$5" label="$8"
+read -ra extra_services <<< "$6"
+read -ra disabled <<< "$7"
 IFS= read -r password
 cd /build
 shopt -s nullglob
@@ -35,6 +35,7 @@ pac -Syu --needed "${packages[@]}"
 recipes=(packages/*/PKGBUILD)
 build_deps=()
 if (( ${#recipes[@]} )); then build_deps+=(base-devel git meson); fi
+if [[ -n "$topology" ]]; then build_deps+=(m4); fi
 if (( ${#build_deps[@]} )); then
   pacman -Qq > before-build.txt
   pac -S --needed --asdeps "${build_deps[@]}"
@@ -55,6 +56,16 @@ if (( ${#recipes[@]} )); then
     )
   done
   userdel builder
+fi
+if [[ -n "$topology" ]]; then
+  m4 -I audioreach-topology topology.m4 > topology.conf
+  dest="/usr/lib/firmware/$topology"
+  install -d "${dest%/*}"
+  alsatplg -c topology.conf -o "$dest"
+  test -s "$dest"
+  chmod 644 "$dest"
+  mkdir -p sources
+  tar --exclude=.git -caf sources/audioreach-topology.tar.zst topology.m4 audioreach-topology
 fi
 if (( ${#build_deps[@]} )); then
   # -tt also lists base-devel, which is an optional dependency of pacman. Keep

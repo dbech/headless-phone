@@ -182,9 +182,9 @@ The system overlay bundle (`headless-phone-system-<device>.tar.zst`, built by `r
 ### Protected User Data (Never Touched)
 
 `os-upgrade` hard-denies writing or deleting any path in:
-- `/home/`, `/root/`, `/var/lib/docker/`, `/var/lib/cloud/`, `/var/lib/headless-phone/`, `/etc/netplan/`, `/etc/NetworkManager/system-connections/`, `/etc/ssh/ssh_host_*`, `/etc/systemd/system/frigate-*`, `/etc/sudoers.d/`
+- `/home/`, `/root/`, `/var/lib/docker/`, `/var/lib/cloud/`, `/var/lib/headless-phone/`, `/etc/netplan/`, `/etc/NetworkManager/system-connections/`, `/etc/sddm.conf.d/`, `/etc/ssh/ssh_host_*`, `/etc/systemd/system/frigate-*`, `/etc/systemd/system/kde-desktop-*`, `/etc/sudoers.d/`
 - `/etc/hostname`, `/etc/hosts`, `/etc/machine-id`, `/etc/resolv.conf`, `/etc/fstab`, `/etc/passwd`, `/etc/shadow`, `/etc/group`, `/etc/gshadow`, `/etc/sudoers`
-- User config files: `/etc/headless-phone/charge-limit.conf`, `/etc/headless-phone/brownout-guard.conf`, `/etc/headless-phone/update.conf`
+- User config files: `/etc/headless-phone/charge-limit.conf`, `/etc/headless-phone/brownout-guard.conf`, `/etc/headless-phone/display.conf`, `/etc/headless-phone/update.conf`
 - Image identity: `/etc/headless-phone/distro`, `/etc/headless-phone/factory-user`
 
 ### 3-Way `/etc/` Conffile Preservation

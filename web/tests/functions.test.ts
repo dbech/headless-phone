@@ -97,8 +97,8 @@ describe("Cloudflare Pages Functions: /api/releases & /api/releases/:tag/:asset"
 
   it("groups Arch and Debian images with the same boot bundle and license documents", async () => {
     const names = [
-      "headless-phone-boot-flame.tar.zst", "userdata-flame-arch.simg.zst",
-      "userdata-flame.simg.zst", "SOURCES-AND-LICENSES-rootfs-flame-arch.txt",
+      "headless-phone-boot-xun.tar.zst", "userdata-xun-arch.simg.zst",
+      "userdata-xun.simg.zst", "SOURCES-AND-LICENSES-rootfs-xun-arch.txt",
     ];
     const assets = names.map((name, id) => ({
       name, id, size: 512, updated_at: "2026-12-01T00:00:00Z", browser_download_url: "https://example.org/" + name,
@@ -109,13 +109,13 @@ describe("Cloudflare Pages Functions: /api/releases & /api/releases/:tag/:asset"
     });
     const { releases } = await response.json() as ReleasesResponse;
     const devices = releases[0]!.devices;
-    expect(Object.keys(devices)).toEqual(["flame"]);
-    const bundle = devices.flame!;
+    expect(Object.keys(devices)).toEqual(["xun"]);
+    const bundle = devices.xun!;
     expect(bundle.bootBundle?.name).toBe(names[0]);
     expect(bundle.archRootfs?.name).toBe(names[1]);
     expect(bundle.rootfs?.name).toBe(names[2]);
     expect(bundle.licenseDocs.map((a) => a.name)).toEqual([names[3]]);
-    const device = buildDeviceProfile("flame", { SUPPORTED_DISTROS: "debian arch" });
+    const device = buildDeviceProfile("xun", { SUPPORTED_DISTROS: "debian arch" });
     const selection = createInitialImageSelection();
     selection.selectedDistro = "arch";
     expect(imageSelectionProblem(selection, device, releases, false)).toBeNull();

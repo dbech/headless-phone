@@ -1,0 +1,9 @@
+[Input]
+TabletMode=on
+
+[Wayland]
+InputMethod[$e]=/usr/share/applications/org.kde.plasma.keyboard.desktop
+VirtualKeyboardEnabled=true
+
+[Xwayland]
+Scale=1.5

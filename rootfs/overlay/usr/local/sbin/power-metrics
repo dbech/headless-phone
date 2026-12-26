@@ -427,14 +427,34 @@ def read_battery_telemetry(
     return summary
 
 
+def _charger_adc_is_battery(cdir: pathlib.Path) -> bool:
+    """Return True when a charger reports battery voltage and current, not its input.
+
+    The mainline bq25890 driver measures both on the battery side of the charger.
+    Reporting them as USB input would be wrong, so they are left out for it.
+    """
+    if cdir.name.lower().startswith("bq25890"):
+        return True
+    try:
+        driver = cdir / "device" / "driver"
+        if driver.exists() or driver.is_symlink():
+            if driver.resolve().name.lower().startswith("bq25890"):
+                return True
+    except (OSError, RuntimeError):
+        pass
+    return False
+
+
 def read_charger_telemetry(ps_root: pathlib.Path | None = None) -> list[dict[str, object]]:
     """Read Linux power_supply charger telemetry (USB, USB-PD, wireless, mains)."""
     chargers: list[dict[str, object]] = []
     for cdir in discover_charger_supplies(ps_root):
         entry: dict[str, object] = {}
         online = _read_sysfs_int(cdir / "online")
-        volt_uv = _read_sysfs_int(cdir / "voltage_now")
-        curr_ua = _read_sysfs_int(cdir / "current_now")
+        volt_uv = curr_ua = None
+        if not _charger_adc_is_battery(cdir):
+            volt_uv = _read_sysfs_int(cdir / "voltage_now")
+            curr_ua = _read_sysfs_int(cdir / "current_now")
         icl_ua = _read_sysfs_int(cdir / "input_current_limit")
         if icl_ua is None:
             icl_ua = _read_sysfs_int(cdir / "current_max")

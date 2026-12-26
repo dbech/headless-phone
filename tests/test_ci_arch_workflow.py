@@ -41,7 +41,11 @@ class ArchWorkflowTests(unittest.TestCase):
         self.assertEqual(inputs["distro"]["type"], "choice")
         self.assertEqual(inputs["distro"]["options"], ["debian", "arch", "all"])
         self.assertEqual(inputs["distro"]["default"], "debian")
+        self.assertEqual(inputs["panel"]["type"], "string")
+        self.assertEqual(inputs["panel"]["default"], "")
+        self.assertEqual(JOBS["kernel"]["env"]["INPUT_PANEL"], "${{ inputs.panel }}")
         scripts = [step["run"] for job in JOBS.values() for step in job["steps"] if "run" in step]
+        self.assertIn('PANEL="${INPUT_PANEL:-}"', "\n".join(scripts))
         result = bash("\n".join(scripts), "-n")
         self.assertEqual(result.returncode, 0, result.stderr.decode())
 
@@ -49,8 +53,11 @@ class ArchWorkflowTests(unittest.TestCase):
         errors, statuses = profiles.validate_repo_devices(ROOT)
         self.assertEqual(errors, [])
         arch_statuses = profiles.collect_arch_statuses(ROOT)
-        self.assertEqual(arch_statuses, {"flame": "verified", "raven": "verified"})
-        arch_statuses["fixture"] = "experimental"
+        self.assertEqual(arch_statuses, {"flame": "verified", "raven": "verified", "xun": "experimental"})
+        # Prove the actual default assignment is visible to the verifier:
+        # experimental Arch profiles (xun) are refused, while Arch-verified flame and
+        # raven pass the profile gate (ci.yml still keeps [] until complete GPL
+        # corresponding source publication is wired for public releases).
         for device, status in arch_statuses.items():
             with self.subTest(device=device), tempfile.TemporaryDirectory() as tmp:
                 ci = Path(tmp) / ".github/workflows/ci.yml"
@@ -63,9 +70,9 @@ class ArchWorkflowTests(unittest.TestCase):
                 else:
                     self.assertIn(f"unverified device '{device}'", "\n".join(errors))
 
-    def plan(self, device, distro, *, event="workflow_dispatch", ref="refs/heads/master", error=None,
+    def plan(self, device, distro, *, event="workflow_dispatch", ref="refs/heads/master", panel="", error=None,
              script=PLAN):
-        env = dict(INPUT_DEVICE=device, INPUT_DISTRO=distro, INPUT_BUILD_MODE="custom",
+        env = dict(INPUT_PANEL=panel, INPUT_DEVICE=device, INPUT_DISTRO=distro, INPUT_BUILD_MODE="custom",
                    GITHUB_EVENT_NAME=event, GITHUB_REF=ref, GITHUB_EVENT_BEFORE="")
         setup = "".join(f"{key}={shlex.quote(value)}\n" for key, value in env.items())
         setup += 'set -e\nGITHUB_OUTPUT="$(mktemp)"\ntrap \'rm -f "$GITHUB_OUTPUT"\' EXIT\n'
@@ -81,7 +88,7 @@ class ArchWorkflowTests(unittest.TestCase):
         verified = ["raven", "pdx223", "rango", "flame"]
         for event, ref in (("push", "refs/heads/master"), ("push", "refs/tags/v1"), ("pull_request", "refs/pull/1/merge")):
             with self.subTest(event=event, ref=ref):
-                out = self.plan("flame", "arch", event=event, ref=ref)
+                out = self.plan("xun", "arch", event=event, ref=ref)
                 kernel_devs = json.loads(out["devices"])
                 rootfs_devs = json.loads(out["rootfs_devices"])
                 self.assertTrue(set(kernel_devs).issubset(verified))
@@ -102,14 +109,16 @@ class ArchWorkflowTests(unittest.TestCase):
         options = WORKFLOW[True]["workflow_dispatch"]["inputs"]["device"]["options"]
         all_devices = [device for device in options if device != "all"]
         for device, distro, kernels, arch in (
-            ("flame", "", ["flame"], []),
-            ("flame", "debian", ["flame"], []),
+            ("xun", "", ["xun"], []),
+            ("xun", "debian", ["xun"], []),
+            ("xun", "arch", ["xun"], ["xun"]),
+            ("xun", "all", ["xun"], ["xun"]),
             ("raven", "all", ["raven"], ["raven"]),
             ("raven", "arch", ["raven"], ["raven"]),
             ("flame", "arch", ["flame"], ["flame"]),
             ("pdx223", "all", ["pdx223"], []),
-            ("all", "arch", ["raven", "flame"], ["raven", "flame"]),
-            ("all", "all", all_devices, ["raven", "flame"]),
+            ("all", "arch", ["raven", "flame", "xun"], ["raven", "flame", "xun"]),
+            ("all", "all", all_devices, ["raven", "flame", "xun"]),
         ):
             with self.subTest(device=device, distro=distro):
                 out = self.plan(device, distro)
@@ -119,14 +128,32 @@ class ArchWorkflowTests(unittest.TestCase):
                 self.assertEqual(out["run_debian_build"], "false" if distro == "arch" else "true")
                 self.assertEqual(out["run_arch_build"], "true" if arch else "false")
         self.plan("pdx223", "arch", error="SUPPORTED_DISTROS")
-        self.plan("flame", "unknown", error="unknown distro")
+        self.plan("xun", "unknown", error="unknown distro")
 
     def test_automatic_arch_matrix_is_checked_when_it_runs(self):
         # The static check does not follow `read`; the check of the resolved list has to refuse it.
         start = 'RUN_ARCH_BUILD="false"\n'
         self.assertEqual(PLAN.count(start), 1)
-        script = PLAN.replace(start, start + "read -r ARCH_DEVICES_JSON <<< '[\"oriole\"]'\n")
-        self.plan("oriole", "", event="push", ref="refs/tags/v1", script=script, error="'oriole', which has no 'arch' in SUPPORTED_DISTROS")
+        script = PLAN.replace(start, start + "read -r ARCH_DEVICES_JSON <<< '[\"xun\"]'\n")
+        self.plan("xun", "", event="push", ref="refs/tags/v1", script=script, error="unverified device 'xun'")
+
+    def test_panel_needs_one_device_that_has_it(self):
+        for device, distro, panel in (("xun", "debian", "boe"), ("xun", "all", "huaxing"), ("xun", "arch", "boe")):
+            with self.subTest(device=device, distro=distro, panel=panel):
+                self.assertEqual(json.loads(self.plan(device, distro, panel=panel)["devices"]), ["xun"])
+        for device, distro, panel, error in (
+            ("all", "debian", "boe", "needs a single device"),
+            ("all", "all", "boe", "needs a single device"),
+            ("all", "arch", "boe", "needs a single device"),
+            ("raven", "debian", "boe", "raven has no panel 'boe'"),
+            ("xun", "debian", "BOE", "xun has no panel 'BOE'"),
+            ("xun", "arch", "*", "xun has no panel '*'"),
+            ("xun", "debian", "boe=qcom/sm6225-xiaomi-xun-boe.dtb", "xun has no panel"),
+        ):
+            with self.subTest(device=device, distro=distro, panel=panel):
+                self.plan(device, distro, panel=panel, error=error)
+        plan_step = next(step for step in JOBS["checks"]["steps"] if step.get("id") == "plan")
+        self.assertEqual(plan_step["env"]["INPUT_PANEL"], "${{ inputs.panel }}")
 
     def test_rootfs_jobs_and_release(self):
         arch = JOBS["rootfs-arch"]
@@ -225,13 +252,13 @@ class ArchWorkflowTests(unittest.TestCase):
                 setup = setup.replace(f"@{name}@", value)
             return bash(setup + script.replace("@DEVICE@", device))
 
-        for device in ("flame", "raven"):
+        for device in ("xun", "flame", "raven"):
             with self.subTest(device=device):
                 result = run(device, "(\n" + verify + ")\n(\n" + package + ")\n" + check)
                 self.assertEqual(result.returncode, 0, result.stderr.decode())
         for device, script, broken, error in (
-            ("flame", "INSTALL_DOCKER=1\n", "true", "/usr/bin/docker"),
-            ("flame", "", "rm root/usr/bin/btop", "/usr/bin/btop"),
+            ("xun", "INSTALL_DOCKER=1\n", "true", "/usr/bin/docker"),
+            ("xun", "", "rm root/usr/bin/btop", "/usr/bin/btop"),
             ("raven", "", "rm root/usr/bin/iwpan", "/usr/bin/iwpan"),
             ("raven", "", f"chmod 644 root/usr/local/lib/{workers[-1]}", workers[-1]),
             ("raven", "", f"rm payload/usr/local/lib/{workers[0]}", workers[0]),
@@ -245,9 +272,9 @@ class ArchWorkflowTests(unittest.TestCase):
                 checks = [line for line in result.stderr.decode().splitlines() if line.startswith("Checking ")]
                 self.assertIn(error, checks[-1])
         self.assertNotEqual(run("raven", verify, worker_mode="0644").returncode, 0)
-        leftover = "printf 'gcc\\t16-1\\n' >> out/flame/rootfs-arch/pacman-manifest-flame-arch.tsv\n"
-        self.assertIn("build tools were left", run("flame", leftover + verify).stderr.decode())
-        self.assertEqual(run("flame", "INSTALL_BTOP=0\n" + verify, "rm root/usr/bin/btop").returncode, 0)
+        leftover = "printf 'gcc\\t16-1\\n' >> out/xun/rootfs-arch/pacman-manifest-xun-arch.tsv\n"
+        self.assertIn("build tools were left", run("xun", leftover + verify).stderr.decode())
+        self.assertEqual(run("xun", "INSTALL_BTOP=0\n" + verify, "rm root/usr/bin/btop").returncode, 0)
 
 
 if __name__ == "__main__":

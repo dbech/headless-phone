@@ -18,7 +18,7 @@ source=(
   0001-pixel-gs101-telemetry.patch
 )
 sha256sums=(67e07c21b770a6d884c5e50ba1d2cfc90732ea57459367d8732ec7ecbeb3be5f
-            125caed70af981f1fa5468d4decd0f3e1c896fb9a70ab80796888f352b1f3a9a
+            0f01dbe7830b4ddabce71ca4fa7d149bb2a3751a74e269b5530c6796939bf0c5
             f6e8fc8f6138fda1979de2b27cac91cb509c08fdf9bfaba928386a20b019a64d)
 
 prepare() {

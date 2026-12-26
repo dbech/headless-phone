@@ -60,10 +60,13 @@ export interface DeviceProfile {
   verificationStatus: VerificationStatus;
   supportedDistros: Distro[];
   distroVerificationStatus: Record<Distro, VerificationStatus>;
+  panelVariants: Record<string, string>;
+  supportsKdeDesktop: boolean;
   statusLabel: string;
   statusSummary: string;
   defaultSlot: "a" | "b";
   preferDefaultSlot: boolean;
+  preferInactiveSlot?: boolean;
   supportsChargeLimit: boolean;
   supportsFrigate: boolean;
   supportsKismet: boolean;

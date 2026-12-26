@@ -319,9 +319,9 @@ build_mainline() {
     cp "${boot_img_dir}/${img_target}" "${KERNEL_OUT}/${KERNEL_IMAGE:-${img_target}}"
   fi
 
-  # Copy requested DTBs cleanly (preserving basename in KERNEL_OUT and relative path in KERNEL_OUT/dtbs/)
+  # Copy requested DTBs, and the EXTRA_DTB_FILES of other board variants, cleanly (preserving basename in KERNEL_OUT and relative path in KERNEL_OUT/dtbs/)
   mkdir -p "${KERNEL_OUT}/dtbs"
-  for dtb in ${DTB_FILES:-}; do
+  for dtb in ${DTB_FILES:-} ${EXTRA_DTB_FILES:-}; do
     local dtb_src="${boot_img_dir}/dts/${dtb}"
     if [[ ! -f "${dtb_src}" ]]; then
       dtb_src="$(find "${boot_img_dir}/dts" -name "$(basename "${dtb}")" -print -quit 2>/dev/null || true)"
@@ -435,7 +435,7 @@ PY
         exit 1
       fi
       local sym_checked_dtbs=0
-      for dtb in ${DTB_FILES:-}; do
+      for dtb in ${DTB_FILES:-} ${EXTRA_DTB_FILES:-}; do
         local base_dtb="${KERNEL_OUT}/$(basename "${dtb}")"
         if [[ -f "${base_dtb}" ]]; then
           sym_checked_dtbs=$((sym_checked_dtbs + 1))
@@ -466,7 +466,7 @@ PY
       exit 1
     fi
     local ovl_checked_dtbs=0
-    for dtb in ${DTB_FILES:-}; do
+    for dtb in ${DTB_FILES:-} ${EXTRA_DTB_FILES:-}; do
       local base_dtb="${KERNEL_OUT}/$(basename "${dtb}")"
       if [[ -f "${base_dtb}" ]]; then
         ovl_checked_dtbs=$((ovl_checked_dtbs + 1))

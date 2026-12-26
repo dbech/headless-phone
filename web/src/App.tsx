@@ -11,6 +11,7 @@ import { StepIndicator } from "./components/StepIndicator";
 import {
   createDefaultConfig,
   expectedFactoryUserForRelease,
+  isXun,
   supportsAutoBootctrlForSelection,
   supportsFlameFrigateForRef,
   supportsRangoFrigateForRef,
@@ -95,9 +96,14 @@ export function App() {
     preflight !== null && preflight.currentSlot !== null && targetSlot !== preflight.currentSlot;
   const isNonDefaultSlot =
     selectedDevice.preferDefaultSlot && targetSlot !== selectedDevice.defaultSlot;
+  const isInactiveSlotDeviceCheck =
+    Boolean(selectedDevice.preferInactiveSlot) &&
+    preflight !== null &&
+    preflight.currentSlot !== null;
   const isBootloaderMismatched =
     preflight !== null && preflight.bootloaderAllowlistStatus === "mismatched";
-  const needsBootloaderGate = isSwitchingSlot || isBootloaderMismatched || isNonDefaultSlot;
+  const needsBootloaderGate =
+    isSwitchingSlot || isBootloaderMismatched || isNonDefaultSlot || isInactiveSlotDeviceCheck;
   const autoBootctrlSupport = supportsAutoBootctrlForSelection(
     selectedDevice,
     imageSelection.mode,
@@ -138,19 +144,22 @@ export function App() {
   const deviceSupportsInternalCameras = supportsFrigateInternalCamera(selectedDevice);
   const frigateSupported = distro === "debian" && deviceSupportsFrigate && !frigateBlockedTag;
   const kismetSupported = distro === "debian" && selectedDevice.supportsKismet;
+  const kdeDesktopSupported = distro === "arch" && selectedDevice.supportsKdeDesktop;
 
   const validation = useMemo(
     () =>
       validateHeadlessConfig(config, {
+        deviceCodename: selectedDevice.codename,
         deviceSoc: selectedDevice.soc,
         allowedCameraIds: selectedDevice.cameras.map((c) => c.id),
         frigateSupported,
         frigateInternalCameraSupported: deviceSupportsInternalCameras,
         kismetSupported,
         distro,
+        kdeDesktopSupported,
         selectedReleaseTag,
       }),
-    [config, selectedDevice, frigateSupported, deviceSupportsInternalCameras, kismetSupported, distro, selectedReleaseTag]
+    [config, selectedDevice, frigateSupported, deviceSupportsInternalCameras, kismetSupported, distro, kdeDesktopSupported, selectedReleaseTag]
   );
 
   const configureBlocker =
@@ -271,7 +280,8 @@ export function App() {
       config.frigate.enabled &&
       config.frigate.cameraMode === "internal";
     const disableKismet = !kismetSupported && config.kismet.enabled;
-    if (disableFrigate || clampCamera || disableKismet) {
+    const disableKde = !kdeDesktopSupported && config.kdeDesktop.enabled;
+    if (disableFrigate || clampCamera || disableKismet || disableKde) {
       setConfig((prev) =>
         withDerivedCustomize(
           {
@@ -281,6 +291,7 @@ export function App() {
               : clampCamera
                 ? { ...prev.frigate, cameraMode: "external-only" }
                 : prev.frigate,
+            kdeDesktop: disableKde ? { ...prev.kdeDesktop, enabled: false } : prev.kdeDesktop,
             kismet: disableKismet ? { ...prev.kismet, enabled: false } : prev.kismet,
           },
           configDefaults,
@@ -295,6 +306,8 @@ export function App() {
     config.frigate.enabled,
     config.frigate.cameraMode,
     config.kismet.enabled,
+    kdeDesktopSupported,
+    config.kdeDesktop.enabled,
     configDefaults,
     knownFactoryUser,
   ]);
@@ -343,6 +356,8 @@ export function App() {
       withDerivedCustomize(
         {
           ...prev,
+          wifiSecurity: isXun(dev.codename, dev.soc) && prev.wifiMode === "client" && prev.wifiSecurity === "wpa3"
+            ? "wpa2" : prev.wifiSecurity,
           ...(dev.supportsChargeLimit
             ? {}
             : {

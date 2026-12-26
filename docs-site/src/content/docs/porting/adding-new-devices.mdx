@@ -246,6 +246,18 @@ Every profile is a bash-sourceable `KEY="VALUE"` file validated in CI (`source k
   All devices share `kernel/headless.fragment` (systemd, Docker, cgroups v2, `nftables`, USB-C gadget/Ethernet). If your target device needs additional Kconfig symbols or overrides — for example `devices/rango/kernel.fragment` (which keeps `# CONFIG_SLAB_CANARY is not set` for hardware MTE and `# CONFIG_DEBUG_INFO_BTF is not set` so the uncompressed `Image` ~34 MiB stays well under `deepspace` ABL's 40 MiB limit) or `devices/pdx223/kernel.fragment` (which trims unrelated arm64 SoC families and compiles Stage 1 drivers built-in `=y`) — place them in `devices/<codename>/kernel.fragment`; both Kleaf (`grapheneos-6.1` / `6.18`) and `mainline` (`kernel/merge_fragment.py`) merge it automatically.
 </Aside>
 
+### Board Variants (`EXTRA_DTB_FILES` & `PANEL_DTBS`)
+
+Some models ship with different parts under the same codename. The Redmi Pad SE has a Huaxing or a BOE display module, and each needs its own DTB:
+
+```bash title="devices/xun/device.env (excerpt)"
+DTB_FILES="qcom/sm6225-xiaomi-xun.dtb"
+EXTRA_DTB_FILES="qcom/sm6225-xiaomi-xun-boe.dtb"
+PANEL_DTBS="huaxing=qcom/sm6225-xiaomi-xun.dtb boe=qcom/sm6225-xiaomi-xun-boe.dtb"
+```
+
+`kernel/build.sh` builds the DTBs in both lists. `initramfs/build.sh` packs `DTB_FILES`, or the DTB that `PANEL=<name>` selects.
+
 ### Files for One Device (`devices/<codename>/overlay/`)
 
 This tree is copied over `rootfs/overlay/` in every image for the device, on Debian and Arch. Use it for helpers, udev rules or audio profiles that no other device needs. `os-upgrade` only updates the files under its allowlisted prefixes; the rest needs a new rootfs image.
@@ -328,6 +340,8 @@ Point a profile at any pinned upstream Linux release or fork using `DEVICE_KERNE
 - Merges `kernel/headless.fragment` + optional `devices/<codename>/kernel.fragment` onto `MAINLINE_DEFCONFIG` with `kernel/merge_fragment.py`, runs `olddefconfig`, and builds with standard arm64 `kbuild`.
 - Automatically resets cached clones before checking out commit bumps or switching to `BUILD_MODE=baseline`.
 
+- `BOOT_SHIM="devices/<codename>/shim"` is for bootloaders that start the kernel with their own DTB and ramdisk instead of yours. `initramfs/build.sh` then runs `<dir>/build.sh DTB IMAGE INITRD CMDLINE OUT` and puts the result into `boot.img` as the kernel. The experimental `xun` is the only user so far.
+
 ### 2. DTBO Overlays & Symbol Validation (`DTBO_DTS_FILES` & `REQUIRED_DTB_SYMBOLS`)
 
 Many modern Qualcomm bootloaders (including Sony SM8450 ABL + Gunyah's `HypOverlay DT`) perform multi-overlay `libufdt` merging before booting Linux:
@@ -396,7 +410,7 @@ Booting Debian is Milestone 1, not done. Every new device port must achieve as c
 1. **Complete Hardware Inventory & Functional CLI Parity (`/usr/local/bin/*`):** Build a per-board hardware evidence table classifying every physical subsystem as working & live-verified, opt-in disabled by default, absent from the SKU, or present-but-blocked with exact kernel/firmware/bootloader evidence. Extend the canonical unified CLIs (`hw-status`, `tpu-ctl`, `lm-ctl`, `gpu-ctl`, `gxp-ctl`, `mfc-encode`, `mfc-decode`, `hw-jpeg`, `camera-ctl`, `sensors-ctl`, `audio-ctl`, `haptics-ctl`, `bt-ctl`, `nfc-ctl`, `uwb-ctl`, `gnss-ctl`, `tof-range`, `flashlight`, `wireless-power`, `hw-buttons`) with real working backends (never `DETECTED`-only stubs, raw `sysfs` fallbacks, or device-specific duplicate command names) and run concrete operational checks for inventory-only peripherals (`/dev/kvm`, `/dev/hwrng`, microSD, remoteprocs).
 2. **System Daemons, Charging, OTA & Permissions:** Verify `os-upgrade` (`/etc/headless-kver`, `AVB_HASH_FOOTER` in `device.conf`, `SYSTEM_ALLOWLIST_PREFIXES` / `SYSTEM_DENYLIST_*` compliance, `BUILD_*_RUNTIME` wiring across `rootfs/build.sh`, `rootfs/build_system_bundle.py`, and CI, plus live checksummed `same-slot` apply + cold boot + rollback), `brownout-guard`, `charge-limit` (plus live PC USB SDP / PD charging verification), `power-metrics`, `display-off` (all panels / foldables), `usb-role`, `SW_LID` `HandleLidSwitch=ignore` on foldables/tablets, `DISABLE_SERVICES` for opt-in daemons like `rmtfs.service`, `render`/`kvm`/`audio`/`video` user groups, and `packages/btop/`.
 3. **Zero-Blob Networking & Firmware:** Follow each device family's read-only mount policy (block-level `ro=1` + `ro` with `liblp` SHA-256 verification on Pixel `/vendor`; active-slot `ro=1` + `ro,nosuid,nodev,noexec` + slot-switch cache invalidation on Qualcomm firmware partitions), defer USB PHY / AoC modules cleanly (`aoc_channel_dev` before `aoc_char_dev`, plus `aoc_alsa_dev` before `aoc_char_dev` on Tensor G5 / 6.18), and pin onboard Wi-Fi to `wlan0` (`10-*.link`) while keeping external USB Wi-Fi adapters on `wlx*`.
-4. **Live-Verified Upstream Examples (`examples/`):** Update and **live-deploy** every applicable example under `examples/` (such as `examples/frigate/` and `examples/kismet/`) using all working device hardware relevant to its workload (testing each usable lens and concurrent pair individually; degrading to CPU/external-only solely when the phone genuinely lacks those backends), keep workload-managed units in `setup.sh` (outside `rootfs/overlay/`), and wire applicable capability gates (`supportsFrigate`, `supportsKismet`, `supportsFrigatePreset()`, `ext4-seed.ts`, `image-pipeline.worker.ts`, `seed.ts`, `FirstBootSettings.tsx`) and `docs-site/src/content/docs/recipes/`.
+4. **Live-Verified Upstream Examples (`examples/`):** Update and **live-deploy** every applicable example under `examples/` (such as `examples/frigate/` and `examples/kismet/`, or the optional `examples/kde-desktop/` on Arch devices with a screen) using all working device hardware relevant to its workload (testing each usable lens and concurrent pair individually; degrading to CPU/external-only solely when the phone genuinely lacks those backends), keep workload-managed units in `setup.sh` (outside `rootfs/overlay/`), and wire applicable capability gates (`supportsFrigate`, `supportsKismet`, `supportsFrigatePreset()`, `ext4-seed.ts`, `image-pipeline.worker.ts`, `seed.ts`, `FirstBootSettings.tsx`) and `docs-site/src/content/docs/recipes/`.
 5. **WebUSB Gate, Safety Guardrails, CI & Docs:** Keep `DEVICE_VERIFICATION_STATUS="experimental"`, `BOOTCTRL_BACKEND="none"`, and the device out of default CI/release matrices until live-verified on real hardware — including a real browser WebUSB install — then record `devices/<codename>/hardware-verification.json` and promote `DEVICE_VERIFICATION_STATUS="verified"` (enforced fail-closed by `tools/verify_device_profiles.py` and `web/scripts/sync-devices.mjs`, which never hardcodes `verificationStatus`). Never claim untested profiles as supported. Sync `web/src/generated/devices.json`, update release-version floor hints, protect OEM partitions in `tools/update-firmware.py` `FORBIDDEN_PARTITIONS`, update `devices/<codename>/README.md`, `README.md`, `docs/architecture.md`, and all relevant `docs-site/` pages (registering new pages in `docs-site/astro.config.mjs`) with a stale-claim grep audit, and pass the full Linux/WSL2 test suite (`tests/`, `web/` unit + `test:browser`, `docs-site/`) + independent code review.
 
 <Aside type="note" title="Preparing a pre-hardware contributor branch?">

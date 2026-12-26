@@ -128,6 +128,7 @@ SYSTEM_DENYLIST_EXACT: frozenset[str] = frozenset(
         "/etc/sudoers",
         "/etc/headless-phone/charge-limit.conf",
         "/etc/headless-phone/brownout-guard.conf",
+        "/etc/headless-phone/display.conf",
         "/etc/headless-phone/update.conf",
         "/etc/headless-phone/factory-user",
         "/etc/headless-phone/distro",
@@ -146,6 +147,8 @@ SYSTEM_DENYLIST_PREFIXES: tuple[str, ...] = (
     "/var/lib/headless-phone/",
     "/etc/netplan/",
     "/etc/NetworkManager/system-connections/",
+    "/etc/sddm.conf.d/",
+    "/etc/systemd/system/kde-desktop-",
     "/etc/ssh/ssh_host_",
     "/etc/systemd/system/frigate-",
     "/etc/systemd/system/headless-frigate-",
@@ -397,6 +400,7 @@ _KNOWN_DEVICE_BOOT_PROFILES: dict[str, tuple[int, tuple[str, ...], tuple[str, ..
     "pdx223": (4, ("boot", "vendor_boot", "dtbo"), ("firmware", "arch_timer", "tlmm")),
     "rango": (4, ("boot", "init_boot", "vendor_boot", "vendor_kernel_boot", "dtbo"), ()),
     "flame": (2, ("boot", "dtbo"), ("tlmm",)),
+    "xun": (4, ("boot", "init_boot"), ()),
 }
 
 
@@ -2019,6 +2023,8 @@ def decide_slot_policy(
 def _validate_boot_images(
     plan: list[tuple[str, pathlib.Path]],
     expected_hdr_ver: int | None,
+    *,
+    keeps_stock_vendor_boot: bool = False,
 ) -> dict[str, dict[str, Any]]:
     by_part = dict(plan)
     if "boot" not in by_part:
@@ -2073,7 +2079,11 @@ def _validate_boot_images(
         if boot_hdr == 2 and int(parsed["boot"].get("dtb_size") or 0) <= 0:
             raise UpdateError("Header v2 boot.img has dtb_size=0")
     else:
-        if "vendor_boot" not in parsed and "vendor_kernel_boot" not in parsed:
+        if (
+            "vendor_boot" not in parsed
+            and "vendor_kernel_boot" not in parsed
+            and not (keeps_stock_vendor_boot and "init_boot" in parsed)
+        ):
             raise UpdateError(f"Header v{boot_hdr} boot bundle missing vendor_boot/vendor_kernel_boot")
         dtb_part = (
             "vendor_kernel_boot"
@@ -2216,7 +2226,14 @@ def inspect_boot_bundle_dir(
                 f"{', '.join(extra)}"
             )
 
-    parsed_images = _validate_boot_images(plan, expected_hdr_ver=expected_hdr_ver)
+    # A trusted profile without vendor_boot (such as xun) keeps the stock one.
+    trusted_parts = {p for p in req_parts_raw.split(",") if p}
+    parsed_images = _validate_boot_images(
+        plan,
+        expected_hdr_ver=expected_hdr_ver,
+        keeps_stock_vendor_boot=bool(trusted_parts)
+        and not trusted_parts & {"vendor_boot", "vendor_kernel_boot"},
+    )
 
     plan_by_part = dict(plan)
     req_dtb_syms = [tok for tok in dev_info.get("required_dtb_symbols", "").split() if tok]

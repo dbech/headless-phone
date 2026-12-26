@@ -1487,6 +1487,32 @@ class FlashMultiLayoutTests(unittest.TestCase):
             )
             self.assertEqual(len(ok_keep), 3)
 
+            # 1b2. A boot + init_boot set is only accepted when vendor_boot is explicitly kept stock (xun).
+            b_shim = pathlib.Path(td) / "xun_stock_vendor_boot"
+            b_shim.mkdir()
+            raw_ib = build_synthetic_boot_v4(kernel_payload=b"", ramdisk_payload=b"\x02\x21\x4c\x18RD")
+            raw_nk = build_synthetic_boot_v4()
+            (b_shim / "boot.img").write_bytes(raw_nk)
+            (b_shim / "init_boot.img").write_bytes(raw_ib)
+            (b_shim / "boot-manifest.json").write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "device": "xun",
+                        "boot_header_version": 4,
+                        "images": [
+                            {"partition": "boot", "file": "boot.img", "size": len(raw_nk)},
+                            {"partition": "init_boot", "file": "init_boot.img", "size": len(raw_ib)},
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(SystemExit, "missing vendor_boot"):
+                flash_mod.resolve_boot_plan(b_shim)
+            plan_shim, _ = flash_mod.resolve_boot_plan(b_shim, keep_stock_partitions={"vendor_boot", "dtbo"})
+            self.assertEqual([p for p, _ in plan_shim], ["boot", "init_boot"])
+
             # 1c. R5b P1-2: Companion partition omission MUST also be caught when `getvar all`
             #     omits `partition-size:dtbo_b` and only reports `has-slot:dtbo: yes` OR only
             #     answers direct `getvar partition-size:dtbo_b` / `getvar has-slot:dtbo` probes!
@@ -2608,6 +2634,59 @@ class PosixMultiDeviceTests(unittest.TestCase):
             self.assertEqual(r3.returncode, 0, r3.stderr)
             self.assertIn("leaving defaults", r3.stdout)
 
+    def test_charge_limit_xun_bq25890_bq27421_without_thresholds_is_clean_noop(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_path = pathlib.Path(td)
+            fake_sys = td_path / "sys"
+            ps = fake_sys / "class" / "power_supply"
+            bat = ps / "bq27421-0"
+            chg = ps / "bq25890-charger-0"
+            bat.mkdir(parents=True)
+            chg.mkdir(parents=True)
+            (bat / "type").write_text("Battery\n", encoding="utf-8")
+            (bat / "capacity").write_text("62\n", encoding="utf-8")
+            (bat / "voltage_now").write_text("3950000\n", encoding="utf-8")
+            (bat / "status").write_text("Charging\n", encoding="utf-8")
+            (chg / "type").write_text("USB\n", encoding="utf-8")
+            (chg / "status").write_text("Charging\n", encoding="utf-8")
+            (chg / "voltage_now").write_text("3944000\n", encoding="utf-8")
+            (chg / "online").write_text("1\n", encoding="utf-8")
+
+            dev_conf = td_path / "device.conf"
+            dev_conf.write_text("DEVICE_CODENAME=xun\nCHARGE_LIMIT_ENABLED=1\n", encoding="utf-8")
+            env = {
+                **os.environ,
+                "HEADLESS_DEVICE_CONF": str(dev_conf),
+                "HEADLESS_CHARGE_LIMIT_CONF": str(td_path / "charge-limit.conf"),
+                "HEADLESS_SYSFS_ROOT": str(fake_sys),
+                "HEADLESS_CHARGE_LIMIT_RETRIES": "1",
+            }
+            res = subprocess.run(
+                ["bash", str(CHARGE_LIMIT_SH)],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertIn("leaving defaults", res.stdout)
+            self.assertEqual(sorted(p.name for p in bat.iterdir()),
+                             ["capacity", "status", "type", "voltage_now"])
+            self.assertEqual(sorted(p.name for p in chg.iterdir()),
+                             ["online", "status", "type", "voltage_now"])
+
+            # Device profile disabling charge-limit exits immediately with no writes.
+            dev_conf.write_text("DEVICE_CODENAME=xun\nCHARGE_LIMIT_ENABLED=0\n", encoding="utf-8")
+            res_off = subprocess.run(
+                ["bash", str(CHARGE_LIMIT_SH)],
+                env={**env, "HEADLESS_CHARGE_LIMIT_RETRIES": "5"},
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            self.assertEqual(res_off.returncode, 0, res_off.stdout + res_off.stderr)
+            self.assertIn("disabled by device profile", res_off.stdout)
+
     def test_kernel_clone_or_checkout_switches_branch_and_repo_in_cached_workdir(self) -> None:
         # R8 P2-4: Verify kernel/build.sh clone_or_checkout_git switches branches, default branch,
         # pinned commits, and repositories when reusing an existing cached checkout directory.
@@ -3437,6 +3516,53 @@ class PortableHwStatusTests(unittest.TestCase):
             blacklist_mods,
             "samsung_dma_heap must remain blacklisted in Stage 1",
         )
+
+    def test_xun_device_profile_and_os_upgrade_registration(self) -> None:
+        if os.name == "posix":
+            res = subprocess.run(
+                [
+                    "bash",
+                    "-c",
+                    'set -euo pipefail; source "$1"; source "$2"; '
+                    'printf "%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s" '
+                    '"$DEVICE_CODENAME" "$DEVICE_SOC" "$KERNEL_BACKEND" "$BOOT_HEADER_VERSION" '
+                    '"$HAS_INIT_BOOT" "$HAS_VENDOR_BOOT" "$HAS_DTBO" "$BOOT_DEVICE" '
+                    '"$DISABLE_SERVICES" "$BOOTCTRL_BACKEND" "${REQUIRED_DTB_SYMBOLS:-}"',
+                    "_",
+                    str(REPO_ROOT / "kernel" / "VERSIONS.env"),
+                    str(REPO_ROOT / "devices" / "xun" / "device.env"),
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(
+                res.stdout,
+                "xun|sm6225|mainline|4|1|0|0|4744000.mmc||none|",
+            )
+
+        # os-upgrade writes only boot + init_boot on xun: its ABL needs the stock vendor_boot and dtbo
+        os_upgrade_path = REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / "sbin" / "os-upgrade"
+        ou_loader = importlib.machinery.SourceFileLoader("headless_os_upgrade_xun", str(os_upgrade_path))
+        ou_spec = importlib.util.spec_from_file_location("headless_os_upgrade_xun", os_upgrade_path, loader=ou_loader)
+        assert ou_spec and ou_spec.loader
+        ou_mod = importlib.util.module_from_spec(ou_spec)
+        sys.modules[ou_spec.name] = ou_mod
+        ou_spec.loader.exec_module(ou_mod)
+        xun_prof = ou_mod._KNOWN_DEVICE_BOOT_PROFILES.get("xun")
+        self.assertEqual(
+            xun_prof,
+            (4, ("boot", "init_boot"), ()),
+        )
+
+        # Verify audio-ctl recognizes sm6225 AudioReach token
+        audio_ctl_path = REPO_ROOT / "rootfs" / "overlay" / "usr" / "local" / "bin" / "audio-ctl"
+        ac_loader = importlib.machinery.SourceFileLoader("headless_audio_ctl_xun", str(audio_ctl_path))
+        ac_spec = importlib.util.spec_from_file_location("headless_audio_ctl_xun", audio_ctl_path, loader=ac_loader)
+        assert ac_spec and ac_spec.loader
+        ac_mod = importlib.util.module_from_spec(ac_spec)
+        ac_spec.loader.exec_module(ac_mod)
+        self.assertIn("sm6225", ac_mod.QCOM_AUDIOREACH_TOKENS)
 
 
 if __name__ == "__main__":
