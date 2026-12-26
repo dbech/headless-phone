@@ -46,6 +46,8 @@ Turn cracked-screen or retired Pixel phones into silent, low-power Linux servers
 
 Both systems boot the same kernel and provide the same hardware commands, `admin` account, Docker and `os-upgrade`. Arch uses `pacman` and NetworkManager. Each OS must pass its own hardware checks. Arch images are available through local builds and manual CI runs. Public releases await complete corresponding source for the rolling packages. See the [Pixel 4 build and flash guide](devices/flame/README.md#build-and-flash).
 
+Want to contribute a new `experimental` device profile or promote a device / Arch Linux ARM port to `verified`? See [CONTRIBUTING.md](CONTRIBUTING.md).
+
 ## Quick Start
 
 > **Browser WebUSB Installer (`web/`):** On Chromium desktop browsers (Chrome, Edge, Brave), you can flash GitHub Releases or local builds directly over WebUSB with Raspberry Pi Imager-style `cloud-init` setup (client-side SHA-256 verification + WASM `libext2fs` seed injection, zero native tool installs). See [web/README.md](web/README.md) for local dev and Cloudflare Pages deployment.
@@ -374,6 +376,7 @@ Turn a Sony Xperia 1 IV (`pdx223`), Google Pixel 4 (`flame`), Pixel 6 Pro (`rave
 - **[docs.headless-phone.funnyhat.club](https://docs.headless-phone.funnyhat.club/)** ([`docs-site/`](docs-site/README.md)) — Full project documentation site (Astro Starlight on Cloudflare Pages): quickstart, OTA updates, brownout guard, all 22 verified hardware subsystems, Frigate NVR, and porting guides
 - [docs/architecture.md](docs/architecture.md) — System design, multi-device strategy, boot chain, and hardware notes
 - [docs/device-parity-checklist.md](docs/device-parity-checklist.md) & [AGENTS.md](AGENTS.md) — Required 7-stage feature-parity checklist and contributor/agent invariants for porting new devices
+- [CONTRIBUTING.md](CONTRIBUTING.md) — PR workflow for adding `experimental` devices, promoting devices or Arch Linux ARM support to `verified`, and running local validation
 - [docs/plan.md](docs/plan.md) — Bring-up milestones, verification log, and hardware roadmap
 - `devices/<codename>/` — Per-device kernel/boot profiles (`device.env`, `modules.boot`, `kernel.fragment`) and device guides ([`devices/rango/README.md`](devices/rango/README.md), [`devices/flame/README.md`](devices/flame/README.md), [`devices/pdx223/README.md`](devices/pdx223/README.md)), with optional files for one device (`overlay/`) or for Arch on it (`arch/`)
 - `kernel/`, `initramfs/`, `rootfs/` — Reproducible kernel, Header v4 boot image, and rootfs builders (Debian, and Arch Linux ARM in `rootfs/arch/`)
