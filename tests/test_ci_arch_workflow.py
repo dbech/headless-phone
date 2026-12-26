@@ -1,6 +1,7 @@
 """Exercise the CI planner and Arch artifact checks without building a kernel."""
 
 import json
+import os
 from pathlib import Path
 import shlex
 import subprocess
@@ -23,8 +24,10 @@ PLAN = next(step["run"] for step in JOBS["checks"]["steps"] if step.get("id") ==
 
 def bash(script, *args):
     # Feed LF bytes through stdin so the same tests also work with Windows' WSL launcher.
+    # Strip GITHUB_STEP_SUMMARY so simulated planner runs never append to real Actions job summaries.
+    env = {k: v for k, v in os.environ.items() if k != "GITHUB_STEP_SUMMARY"}
     return subprocess.run(
-        ["bash", *args, "-s"], cwd=ROOT, input=script.encode(), capture_output=True, timeout=60
+        ["bash", *args, "-s"], cwd=ROOT, env=env, input=script.encode(), capture_output=True, timeout=60
     )
 
 
@@ -82,15 +85,25 @@ class ArchWorkflowTests(unittest.TestCase):
         return dict(line.split("=", 1) for line in result.stdout.decode().splitlines())
 
     def test_automatic_builds_stay_debian_only(self):
+        verified = ["raven", "pdx223", "rango", "flame"]
         for event, ref in (("push", "refs/heads/master"), ("push", "refs/tags/v1"), ("pull_request", "refs/pull/1/merge")):
             with self.subTest(event=event, ref=ref):
                 out = self.plan("xun", "arch", event=event, ref=ref)
-                self.assertEqual(json.loads(out["devices"]), ["raven", "pdx223", "rango", "flame"])
+                kernel_devs = json.loads(out["devices"])
+                rootfs_devs = json.loads(out["rootfs_devices"])
+                self.assertTrue(set(kernel_devs).issubset(verified))
+                self.assertTrue(set(rootfs_devs).issubset(verified))
+                self.assertTrue(set(kernel_devs).issubset(rootfs_devs))
                 self.assertEqual(out["arch_devices"], "[]")
                 self.assertEqual(out["run_arch_build"], "false")
-                self.assertEqual(out["run_debian_build"], out["run_build"])
+                self.assertEqual(out["run_build"], "true" if kernel_devs else "false")
+                self.assertEqual(out["run_debian_build"], "true" if rootfs_devs else "false")
+                self.assertEqual(out["package_sources"], "true" if ref.startswith("refs/tags/v") else "false")
                 if event == "push":
+                    self.assertEqual(kernel_devs, verified)
+                    self.assertEqual(rootfs_devs, verified)
                     self.assertEqual(out["run_build"], "true")
+                    self.assertEqual(out["run_debian_build"], "true")
 
     def test_manual_builds(self):
         options = WORKFLOW[True]["workflow_dispatch"]["inputs"]["device"]["options"]
@@ -148,7 +161,13 @@ class ArchWorkflowTests(unittest.TestCase):
         self.assertEqual(arch["needs"], ["checks", "kernel"])
         self.assertEqual(arch["if"], "needs.checks.outputs.run_arch_build == 'true'")
         self.assertIn("outputs.arch_devices", arch["strategy"]["matrix"]["device"])
-        self.assertEqual(JOBS["rootfs"]["if"], "needs.checks.outputs.run_debian_build == 'true'")
+        rootfs_if = JOBS["rootfs"]["if"]
+        self.assertIn("!cancelled()", rootfs_if)
+        self.assertIn("needs.checks.result == 'success'", rootfs_if)
+        self.assertIn("needs.checks.outputs.run_debian_build == 'true'", rootfs_if)
+        self.assertIn("needs.kernel.result == 'skipped'", rootfs_if)
+        self.assertIn("needs.checks.outputs.run_build == 'false'", rootfs_if)
+        self.assertIn("outputs.rootfs_devices", JOBS["rootfs"]["strategy"]["matrix"]["device"])
         self.assertEqual(JOBS["kernel"]["if"], "needs.checks.outputs.run_build == 'true'")
         self.assertEqual(arch["steps"][-1]["with"]["name"], "rootfs-arch-${{ matrix.device }}")
         self.assertNotIn("rootfs-arch", JOBS["release"]["needs"])
