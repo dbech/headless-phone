@@ -904,22 +904,34 @@ def find_apex_payload_span(apex_path: pathlib.Path) -> tuple[int, int]:
             return data_offset, info.file_size
 
 
-def resolve_system_extents(
+def resolve_system_candidates(
     vendor_mod: Any, super_dev: pathlib.Path, preferred_suffix: str | None
-) -> tuple[str, list[tuple[int, int, int]]]:
-    """Find populated `system_<slot>` LP extents in `super`, falling back across A/B slots."""
+) -> list[tuple[int, str, list[tuple[int, int, int]]]]:
+    """Find populated `system_<slot>` LP candidates in `super` in slot-preference order."""
     primary_slot = 1 if preferred_suffix == "_b" else 0
+    candidates: list[tuple[int, str, list[tuple[int, int, int]]]] = []
     for slot_idx in (primary_slot, 1 - primary_slot):
         sfx = "_b" if slot_idx == 1 else "_a"
-        part_name = f"system{sfx}"
         try:
             parts = vendor_mod.parse_lp_slot_with_backup(super_dev, slot_idx)
         except (ValueError, OSError):
             continue
-        exts = parts.get(part_name)
-        if exts:
-            return part_name, exts
-    raise RuntimeError("no populated system_a/system_b logical partition found in super")
+        for cand in (f"system{sfx}", "system"):
+            exts = parts.get(cand)
+            if exts:
+                candidates.append((slot_idx, cand, exts))
+                break
+    if not candidates:
+        raise RuntimeError("no populated system_a/system_b logical partition found in super")
+    return candidates
+
+
+def resolve_system_extents(
+    vendor_mod: Any, super_dev: pathlib.Path, preferred_suffix: str | None
+) -> tuple[str, list[tuple[int, int, int]]]:
+    """Find populated `system_<slot>` LP extents in `super`, falling back across A/B slots."""
+    _, part_name, exts = resolve_system_candidates(vendor_mod, super_dev, preferred_suffix)[0]
+    return part_name, exts
 
 
 def _mount_ro(src: pathlib.Path, dst: pathlib.Path, *, loop: bool = False, offset: int = 0, sizelimit: int = 0) -> None:
@@ -1068,11 +1080,11 @@ def setup_runtime(
         super_dev = vendor_mod.find_unique_part_block_device("super", boot_device=boot_device)
         if super_dev is None:
             raise RuntimeError("could not locate unique 'super' block device")
-        part_name, exts = resolve_system_extents(vendor_mod, super_dev, vendor_mod.read_slot_suffix())
-        expected_table = vendor_mod.build_dm_table(super_dev, exts)
+        preferred_suffix = vendor_mod.read_slot_suffix()
+        primary_slot = 1 if preferred_suffix == "_b" else 0
+        candidates = resolve_system_candidates(vendor_mod, super_dev, preferred_suffix)
 
         dm_name = f"{DM_NAME_PREFIX}{os.getpid()}-{time.time_ns()}"
-        dm_dev = pathlib.Path("/dev/mapper") / dm_name
         stage_dir = pathlib.Path(tempfile.mkdtemp(prefix=".stage-", dir=str(runtime_dir)))
         _write_marker_exclusive(stage_dir / STAGE_MARKER_FILE, STAGE_MARKER_CONTENT)
         sys_mnt = stage_dir / "sys"
@@ -1090,24 +1102,64 @@ def setup_runtime(
         cleanup_errors: list[str] = []
 
         try:
-            dm = subprocess.run(
-                ["dmsetup", "create", "--readonly", dm_name],
-                input=expected_table,
-                text=True,
-                capture_output=True,
-                check=False,
-            )
-            if dm.returncode != 0:
-                raise RuntimeError(f"dmsetup create --readonly {dm_name} failed: {dm.stderr.strip()}")
-            dm_created = True
-            stage_meta["dm_name"] = dm_name
-            (stage_dir / STAGE_DM_NAME_FILE).write_text(dm_name + "\n", encoding="utf-8")
-            _write_stage_meta(stage_dir, stage_meta)
-            if not vendor_mod.verify_readonly_dm(dm_name, expected_table):
-                raise RuntimeError(f"read-only DM verification failed for {dm_dev}")
+            part_name = ""
+            for pos, (chosen_slot, cand_name, exts) in enumerate(candidates):
+                if pos > 0:
+                    dm_name = f"{DM_NAME_PREFIX}{os.getpid()}-{time.time_ns()}"
+                dm_dev = pathlib.Path("/dev/mapper") / dm_name
+                expected_table = vendor_mod.build_dm_table(super_dev, exts)
+                dm = subprocess.run(
+                    ["dmsetup", "create", "--readonly", dm_name],
+                    input=expected_table,
+                    text=True,
+                    capture_output=True,
+                    check=False,
+                )
+                if dm.returncode != 0:
+                    raise RuntimeError(f"dmsetup create --readonly {dm_name} failed: {dm.stderr.strip()}")
+                dm_created = True
+                stage_meta["dm_name"] = dm_name
+                (stage_dir / STAGE_DM_NAME_FILE).write_text(dm_name + "\n", encoding="utf-8")
+                _write_stage_meta(stage_dir, stage_meta)
+                if not vendor_mod.verify_readonly_dm(dm_name, expected_table):
+                    raise RuntimeError(f"read-only DM verification failed for {dm_dev}")
 
-            _mount_ro(dm_dev, sys_mnt, loop=False)
-            sys_mounted = True
+                try:
+                    _mount_ro(dm_dev, sys_mnt, loop=False)
+                except RuntimeError as exc:
+                    if pos + 1 < len(candidates):
+                        rm = subprocess.run(
+                            ["dmsetup", "remove", dm_name],
+                            capture_output=True,
+                            text=True,
+                            check=False,
+                        )
+                        if rm.returncode != 0:
+                            raise RuntimeError(
+                                f"{exc}; failed to remove DM {dm_name} before trying next system candidate: "
+                                f"{rm.stderr.strip() or f'rc={rm.returncode}'}"
+                            ) from exc
+                        dm_created = False
+                        stage_meta.pop("dm_name", None)
+                        (stage_dir / STAGE_DM_NAME_FILE).unlink(missing_ok=True)
+                        _write_stage_meta(stage_dir, stage_meta)
+                        print(
+                            f"[headless-bionic] WARN: slot {chosen_slot} {cand_name} mount failed ({exc}); "
+                            "trying next system candidate",
+                            file=sys.stderr,
+                        )
+                        continue
+                    raise
+
+                sys_mounted = True
+                part_name = cand_name
+                if chosen_slot != primary_slot:
+                    print(
+                        f"[headless-bionic] note: active slot {primary_slot} has no usable system "
+                        f"partition; falling back to metadata slot {chosen_slot} ({cand_name})",
+                        file=sys.stderr,
+                    )
+                break
             sys_entries = get_exact_mountinfo_entries(sys_mnt)
             if len(sys_entries) != 1:
                 raise RuntimeError(f"expected single mount at {sys_mnt}, found {len(sys_entries)}")

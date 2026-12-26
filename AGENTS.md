@@ -5,6 +5,7 @@ This file is the authoritative engineering and bring-up contract for `headless-p
 - **Adding a new device or extending hardware support:** Follow this guide together with all 7 stages of [`docs/device-parity-checklist.md`](docs/device-parity-checklist.md).
 - **Adding or updating an example project only (on already-verified devices):** Follow the invariants below plus **Stage 5** of [`docs/device-parity-checklist.md`](docs/device-parity-checklist.md) and its applicable WebUSB, docs, cold-reboot, test, and review checks (device unlock, boot-image flashing, and device promotion gates apply to device ports only).
 - **Preparing a pre-hardware contributor handoff branch:** Follow the **Pre-Hardware Contributor Handoff Mode** appendix in [`docs/device-parity-checklist.md`](docs/device-parity-checklist.md).
+- **Opening a device (`experimental`) or promotion (`experimental` → `verified`) PR:** Follow [`CONTRIBUTING.md`](CONTRIBUTING.md) and [`.github/PULL_REQUEST_TEMPLATE.md`](.github/PULL_REQUEST_TEMPLATE.md) so the PR description includes compile/boot status or full gate proof plus any bring-up fixes needed.
 
 ---
 

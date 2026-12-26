@@ -603,10 +603,12 @@ def build_worker_prop_env(
         }
         return {k: v for k, v in mapping.items() if v}
 
+    dc_device = dc.get("DEVICE_CODENAME") or dc.get("DEVICE") or ""
+    dc_model = dc.get("DEVICE_NAME") or ""
     mapping = {
-        "HEADLESS_CAMERA_PLATFORM": vp.get("ro.board.platform", "gs101"),
-        "HEADLESS_CAMERA_DEVICE": vp.get("ro.product.vendor.device", "raven"),
-        "HEADLESS_CAMERA_MODEL": vp.get("ro.product.vendor.model", "Pixel 6 Pro"),
+        "HEADLESS_CAMERA_PLATFORM": vp.get("ro.board.platform") or "gs101",
+        "HEADLESS_CAMERA_DEVICE": vp.get("ro.product.vendor.device") or dc_device or "raven",
+        "HEADLESS_CAMERA_MODEL": vp.get("ro.product.vendor.model") or dc_model or "Pixel 6 Pro",
         "HEADLESS_CAMERA_SOC_MODEL": vp.get("ro.soc.model", ""),
         "HEADLESS_CAMERA_SOC_MANUFACTURER": vp.get("ro.soc.manufacturer", ""),
         "HEADLESS_CAMERA_SOC_REV": bc.get("androidboot.hw.soc.rev", "3"),
@@ -1144,17 +1146,19 @@ def ensure_binderfs(binderfs_dir: pathlib.Path = DEFAULT_BINDERFS_DIR) -> None:
         os.symlink(str(src), str(dst))
 
 
-def resolve_system_extents(
+def resolve_system_candidates(
     vendor_mod: Any,
     super_dev: pathlib.Path,
     preferred_suffix: str | None,
-) -> tuple[str, list[tuple[int, int, int]]]:
+) -> list[tuple[int, str, list[tuple[int, int, int]]]]:
+    """Resolve validated `system_<slot>` LP extent candidates in slot-preference order."""
     primary_slot = 1 if preferred_suffix == "_b" else 0
     slot_order = [
         (primary_slot, "_b" if primary_slot == 1 else "_a"),
         (1 - primary_slot, "_b" if (1 - primary_slot) == 1 else "_a"),
     ]
     errors: list[str] = []
+    candidates: list[tuple[int, str, list[tuple[int, int, int]]]] = []
     for slot_idx, slot_sfx in slot_order:
         try:
             parts = vendor_mod.parse_lp_slot_with_backup(super_dev, slot_idx)
@@ -1163,9 +1167,21 @@ def resolve_system_extents(
             continue
         for cand in (f"system{slot_sfx}", "system"):
             if cand in parts and parts[cand]:
-                return cand, parts[cand]
-    detail = f" ({'; '.join(errors)})" if errors else ""
-    raise RuntimeError(f"no valid populated system logical partition in {super_dev}{detail}")
+                candidates.append((slot_idx, cand, parts[cand]))
+                break
+    if not candidates:
+        detail = f" ({'; '.join(errors)})" if errors else ""
+        raise RuntimeError(f"no valid populated system logical partition in {super_dev}{detail}")
+    return candidates
+
+
+def resolve_system_extents(
+    vendor_mod: Any,
+    super_dev: pathlib.Path,
+    preferred_suffix: str | None,
+) -> tuple[str, list[tuple[int, int, int]]]:
+    _, cand, exts = resolve_system_candidates(vendor_mod, super_dev, preferred_suffix)[0]
+    return cand, exts
 
 
 def _publish_runtime_generation(runtime_dir: pathlib.Path, gen_dir: pathlib.Path) -> pathlib.Path:
@@ -1263,11 +1279,10 @@ def setup_runtime(
         if super_dev is None:
             raise RuntimeError("could not find unique 'super' GPT block device")
         preferred_suffix = vendor_mod.read_slot_suffix()
-        part_name, extents = resolve_system_extents(vendor_mod, super_dev, preferred_suffix)
-        expected_table = vendor_mod.build_dm_table(super_dev, extents)
+        primary_slot = 1 if preferred_suffix == "_b" else 0
+        candidates = resolve_system_candidates(vendor_mod, super_dev, preferred_suffix)
 
         dm_name = f"{DM_NAME_PREFIX}{os.getpid()}-{time.time_ns()}"
-        dm_dev = pathlib.Path("/dev/mapper") / dm_name
         stage_dir = pathlib.Path(tempfile.mkdtemp(prefix=".stage-", dir=str(runtime_dir)))
         (stage_dir / STAGE_MARKER_FILE).write_text(STAGE_MARKER_CONTENT, encoding="utf-8")
         sys_mnt = stage_dir / "sys"
@@ -1282,23 +1297,61 @@ def setup_runtime(
         cleanup_errors: list[str] = []
 
         try:
-            dm = subprocess.run(
-                ["dmsetup", "create", "--readonly", dm_name],
-                input=expected_table,
-                text=True,
-                capture_output=True,
-                check=False,
-            )
-            if dm.returncode != 0:
-                raise RuntimeError(f"dmsetup create --readonly {dm_name} failed: {dm.stderr.strip()}")
-            dm_created = True
-            (stage_dir / STAGE_DM_NAME_FILE).write_text(dm_name + "\n", encoding="utf-8")
+            part_name = ""
+            for pos, (chosen_slot, cand_name, extents) in enumerate(candidates):
+                if pos > 0:
+                    dm_name = f"{DM_NAME_PREFIX}{os.getpid()}-{time.time_ns()}"
+                dm_dev = pathlib.Path("/dev/mapper") / dm_name
+                expected_table = vendor_mod.build_dm_table(super_dev, extents)
+                dm = subprocess.run(
+                    ["dmsetup", "create", "--readonly", dm_name],
+                    input=expected_table,
+                    text=True,
+                    capture_output=True,
+                    check=False,
+                )
+                if dm.returncode != 0:
+                    raise RuntimeError(f"dmsetup create --readonly {dm_name} failed: {dm.stderr.strip()}")
+                dm_created = True
+                (stage_dir / STAGE_DM_NAME_FILE).write_text(dm_name + "\n", encoding="utf-8")
 
-            if not vendor_mod.verify_readonly_dm(dm_name, expected_table):
-                raise RuntimeError(f"verification failed for read-only DM mapping {dm_dev}")
+                if not vendor_mod.verify_readonly_dm(dm_name, expected_table):
+                    raise RuntimeError(f"verification failed for read-only DM mapping {dm_dev}")
 
-            _mount_readonly(dm_dev, sys_mnt, loop=False)
-            sys_mounted = True
+                try:
+                    _mount_readonly(dm_dev, sys_mnt, loop=False)
+                except RuntimeError as exc:
+                    if pos + 1 < len(candidates):
+                        rm = subprocess.run(
+                            ["dmsetup", "remove", dm_name],
+                            capture_output=True,
+                            text=True,
+                            check=False,
+                        )
+                        if rm.returncode != 0:
+                            raise RuntimeError(
+                                f"{exc}; failed to remove DM {dm_name} before trying next system candidate: "
+                                f"{rm.stderr.strip() or f'rc={rm.returncode}'}"
+                            ) from exc
+                        dm_created = False
+                        (stage_dir / STAGE_DM_NAME_FILE).unlink(missing_ok=True)
+                        print(
+                            f"[camera-ctl] WARN: slot {chosen_slot} {cand_name} mount failed ({exc}); "
+                            "trying next system candidate",
+                            file=sys.stderr,
+                        )
+                        continue
+                    raise
+
+                sys_mounted = True
+                part_name = cand_name
+                if chosen_slot != primary_slot:
+                    print(
+                        f"[camera-ctl] note: active slot {primary_slot} has no usable system "
+                        f"partition; falling back to metadata slot {chosen_slot} ({cand_name})",
+                        file=sys.stderr,
+                    )
+                break
 
             rt_apex_candidates = [
                 sys_mnt / "system" / "apex" / "com.android.runtime.apex",

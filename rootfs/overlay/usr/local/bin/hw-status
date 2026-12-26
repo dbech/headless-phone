@@ -3,7 +3,8 @@
 
 Audits onboard hardware subsystems using lightweight kernel/sysfs/devnode probes
 without disturbing active workloads. On GS101 (Pixel 6 / 6 Pro) emits the full
-22-subsystem GS101 hardware matrix; on Tensor G5 Laguna (Pixel 10 Pro Fold /
+GS101 hardware matrix (22 subsystems on Pixel 6 Pro `raven`; 21 on UWB-less
+Pixel 6 `oriole`); on Tensor G5 Laguna (Pixel 10 Pro Fold /
 `rango` / `lga`) emits the full 26-subsystem Tensor G5 hardware matrix; on other
 SoCs (e.g. Qualcomm SM8150 Pixel 4, SM8450 Xperia 1 IV) emits portable Linux
 subsystem checks driven by `/etc/headless-phone/device.conf`.
@@ -432,6 +433,38 @@ def _collect_gs101_status(root: pathlib.Path, dev_info: dict[str, str]) -> dict[
     wifi_ifaces = _has_net_iface(("wlan",), sysfs / "class" / "net")
     eth_ifaces = _has_net_iface(("eth", "enx", "enp"), sysfs / "class" / "net")
     uwb_ifaces = _has_net_iface(("wpan", "lowpan"), sysfs / "class" / "net")
+    uwb_phys = sorted(e.name for e in _safe_glob(sysfs / "class" / "ieee802154", "phy*"))
+    uwb_ready = bool(uwb_ifaces or uwb_phys)
+    if uwb_ifaces:
+        uwb_detail = f"Qorvo DW3000 ({', '.join(uwb_ifaces)})"
+    elif uwb_phys:
+        uwb_detail = f"Qorvo DW3000 ({', '.join(uwb_phys)} present)"
+    else:
+        uwb_detail = "Qorvo DW3000 (not present)"
+
+    codename = (dev_info.get("DEVICE_CODENAME") or dev_info.get("DEVICE") or "").strip().lower()
+    is_uwb_absent_sku = codename == "oriole"
+    if not is_uwb_absent_sku:
+        for rel in (
+            pathlib.Path("proc") / "device-tree" / "compatible",
+            pathlib.Path("sys") / "firmware" / "devicetree" / "base" / "compatible",
+        ):
+            p = root / rel
+            try:
+                if p.is_file():
+                    compats = [
+                        c.decode("ascii", errors="ignore").strip().lower()
+                        for c in p.read_bytes().split(b"\x00")
+                        if c
+                    ]
+                    if any(
+                        c in ("google,oriole", "google,gs101-oriole", "google,gs101 oriole")
+                        for c in compats
+                    ):
+                        is_uwb_absent_sku = True
+                    break
+            except OSError:
+                continue
     bt_hci = sorted(e.name for e in (sysfs / "class" / "bluetooth").iterdir()) if (sysfs / "class" / "bluetooth").is_dir() else []
     odpm_rails = len(list((sysfs / "bus" / "iio" / "devices").glob("iio:device*/energy_value"))) if (sysfs / "bus" / "iio" / "devices").is_dir() else 0
 
@@ -477,10 +510,16 @@ def _collect_gs101_status(root: pathlib.Path, dev_info: dict[str, str]) -> dict[
             "ready": (dev / "st21nfc").exists(),
             "detail": "ST21NFC NCI 2.0 (/dev/st21nfc)",
         },
-        "uwb": {
-            "ready": bool(uwb_ifaces) or (sysfs / "class" / "ieee802154").is_dir(),
-            "detail": f"Qorvo DW3000 ({', '.join(uwb_ifaces) if uwb_ifaces else 'phy present'})",
-        },
+        **(
+            {
+                "uwb": {
+                    "ready": uwb_ready,
+                    "detail": uwb_detail,
+                }
+            }
+            if (not is_uwb_absent_sku or uwb_ready)
+            else {}
+        ),
         "gnss": {
             "ready": (dev / "ttyBCM").exists() and (dev / "bbd_control").exists(),
             "detail": "Broadcom BCM47765 L1+L5 GNSS (/dev/ttyBCM + 1PPS)",
