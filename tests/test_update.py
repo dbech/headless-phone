@@ -4621,11 +4621,30 @@ class TestHeadlessUpdateSystemOverlay(unittest.TestCase):
                 hupd.validate_system_bundle_dir(tree, installed_device="raven", ctx=h.ctx)
             manifest = tree / "system-manifest.json"
             doc = json.loads(manifest.read_text())
+            # Arch requires schema_version=2 so legacy Debian updaters (schema 1 only) fail closed.
             doc["distro"] = "arch"
+            manifest.write_text(json.dumps(doc))
+            with self.assertRaisesRegex(hupd.UpdateError, "schema_version=1.*expected 2"):
+                hupd.validate_system_bundle_dir(tree, installed_device="raven", ctx=h.ctx)
+            doc["schema_version"] = 2
             manifest.write_text(json.dumps(doc))
             bundle = hupd.validate_system_bundle_dir(tree, installed_device="raven", ctx=h.ctx)
             self.assertEqual(bundle["distro"], "arch")
+            self.assertEqual(bundle["schema_version"], 2)
+            # Debian rejects Arch schema-2 bundles (distro mismatch) and Debian schema-2 bundles.
             marker.write_text("debian\n")
+            with self.assertRaisesRegex(hupd.UpdateError, "distro mismatch"):
+                hupd.validate_system_bundle_dir(tree, installed_device="raven", ctx=h.ctx)
+            doc["distro"] = "debian"
+            manifest.write_text(json.dumps(doc))
+            with self.assertRaisesRegex(hupd.UpdateError, "schema_version=2.*expected 1"):
+                hupd.validate_system_bundle_dir(tree, installed_device="raven", ctx=h.ctx)
+            # Schema-2 manifest omitting distro also fails closed on both Debian and Arch.
+            doc.pop("distro")
+            manifest.write_text(json.dumps(doc))
+            with self.assertRaisesRegex(hupd.UpdateError, "schema_version=2.*expected 1"):
+                hupd.validate_system_bundle_dir(tree, installed_device="raven", ctx=h.ctx)
+            marker.write_text("arch\n")
             with self.assertRaisesRegex(hupd.UpdateError, "distro mismatch"):
                 hupd.validate_system_bundle_dir(tree, installed_device="raven", ctx=h.ctx)
             marker.write_text("unknown\n")

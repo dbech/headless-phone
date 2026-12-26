@@ -627,6 +627,71 @@ def validate_hardware_verification_record(
             else "when cross-slot OTA switching is disabled",
         )
 
+    errors.extend(
+        _validate_boot_chain_hashes(
+            record,
+            codename=codename,
+            is_ab=is_ab,
+            bootctrl_backend=bootctrl_backend,
+            allowed_abl_sha256=allowed_abl_sha256,
+            allowed_xbl_sha256=allowed_xbl_sha256,
+            source_label=source_label,
+        )
+    )
+
+    if is_ab:
+        if bootctrl_backend != "none":
+            if not allowed_bootloaders:
+                errors.append(
+                    f"{source_label}: verified device '{codename}' with BOOTCTRL_BACKEND={bootctrl_backend!r} "
+                    "must pin at least one tested bootloader in BOOTCTRL_ALLOW_BOOTLOADERS"
+                )
+            if allowed_bootloaders and tested_bootloaders:
+                allowed_set = set(allowed_bootloaders)
+                tested_set = set(tested_bootloaders)
+                if allowed_set != tested_set:
+                    untested = sorted(allowed_set - tested_set)
+                    missing_in_env = sorted(tested_set - allowed_set)
+                    detail = []
+                    if untested:
+                        detail.append(f"untested in BOOTCTRL_ALLOW_BOOTLOADERS: {untested}")
+                    if missing_in_env:
+                        detail.append(f"recorded in bootloader_versions but absent from device.env: {missing_in_env}")
+                    errors.append(
+                        f"{source_label}: BOOTCTRL_ALLOW_BOOTLOADERS must exactly match hardware-tested "
+                        f"bootloader_versions ({'; '.join(detail)})"
+                    )
+        else:
+            if allowed_bootloaders:
+                errors.append(
+                    f"{source_label}: device '{codename}' uses BOOTCTRL_BACKEND='none' "
+                    "so BOOTCTRL_ALLOW_BOOTLOADERS must be empty"
+                )
+    else:
+        if bootctrl_backend != "none":
+            errors.append(
+                f"{source_label}: non-A/B device '{codename}' must use BOOTCTRL_BACKEND='none' (got {bootctrl_backend!r})"
+            )
+        if allowed_bootloaders:
+            errors.append(
+                f"{source_label}: non-A/B device '{codename}' must keep BOOTCTRL_ALLOW_BOOTLOADERS empty"
+            )
+
+    return errors
+
+
+def _validate_boot_chain_hashes(
+    record: dict[str, Any],
+    *,
+    codename: str,
+    is_ab: bool,
+    bootctrl_backend: str,
+    allowed_abl_sha256: list[str] | None,
+    allowed_xbl_sha256: list[str] | None,
+    source_label: str,
+) -> list[str]:
+    """Validate paired ordered ABL/XBL SHA-256 allowlists against a hardware attestation."""
+    errors: list[str] = []
     abl_hashes_env = list(allowed_abl_sha256 or [])
     for idx, h in enumerate(abl_hashes_env):
         if not ABL_SHA256_RE.fullmatch(h):
@@ -671,26 +736,6 @@ def validate_hardware_verification_record(
 
     if is_ab:
         if bootctrl_backend != "none":
-            if not allowed_bootloaders:
-                errors.append(
-                    f"{source_label}: verified device '{codename}' with BOOTCTRL_BACKEND={bootctrl_backend!r} "
-                    "must pin at least one tested bootloader in BOOTCTRL_ALLOW_BOOTLOADERS"
-                )
-            if allowed_bootloaders and tested_bootloaders:
-                allowed_set = set(allowed_bootloaders)
-                tested_set = set(tested_bootloaders)
-                if allowed_set != tested_set:
-                    untested = sorted(allowed_set - tested_set)
-                    missing_in_env = sorted(tested_set - allowed_set)
-                    detail = []
-                    if untested:
-                        detail.append(f"untested in BOOTCTRL_ALLOW_BOOTLOADERS: {untested}")
-                    if missing_in_env:
-                        detail.append(f"recorded in bootloader_versions but absent from device.env: {missing_in_env}")
-                    errors.append(
-                        f"{source_label}: BOOTCTRL_ALLOW_BOOTLOADERS must exactly match hardware-tested "
-                        f"bootloader_versions ({'; '.join(detail)})"
-                    )
             if abl_hashes_env or tested_abl_hashes or xbl_hashes_env or tested_xbl_hashes:
                 if abl_hashes_env != tested_abl_hashes:
                     errors.append(
@@ -708,32 +753,16 @@ def validate_hardware_verification_record(
                     errors.append(
                         f"{source_label}: abl_sha256 and xbl_sha256 must have the same number of paired entries"
                     )
-        else:
-            if allowed_bootloaders:
-                errors.append(
-                    f"{source_label}: device '{codename}' uses BOOTCTRL_BACKEND='none' "
-                    "so BOOTCTRL_ALLOW_BOOTLOADERS must be empty"
-                )
-            if abl_hashes_env or tested_abl_hashes or xbl_hashes_env or tested_xbl_hashes:
-                errors.append(
-                    f"{source_label}: device '{codename}' uses BOOTCTRL_BACKEND='none' "
-                    "so BOOTCTRL_ALLOW_ABL_SHA256, BOOTCTRL_ALLOW_XBL_SHA256, abl_sha256, and xbl_sha256 must be empty"
-                )
-    else:
-        if bootctrl_backend != "none":
+        elif abl_hashes_env or tested_abl_hashes or xbl_hashes_env or tested_xbl_hashes:
             errors.append(
-                f"{source_label}: non-A/B device '{codename}' must use BOOTCTRL_BACKEND='none' (got {bootctrl_backend!r})"
+                f"{source_label}: device '{codename}' uses BOOTCTRL_BACKEND='none' "
+                "so BOOTCTRL_ALLOW_ABL_SHA256, BOOTCTRL_ALLOW_XBL_SHA256, abl_sha256, and xbl_sha256 must be empty"
             )
-        if allowed_bootloaders:
-            errors.append(
-                f"{source_label}: non-A/B device '{codename}' must keep BOOTCTRL_ALLOW_BOOTLOADERS empty"
-            )
-        if abl_hashes_env or tested_abl_hashes or xbl_hashes_env or tested_xbl_hashes:
-            errors.append(
-                f"{source_label}: non-A/B device '{codename}' must keep BOOTCTRL_ALLOW_ABL_SHA256, "
-                "BOOTCTRL_ALLOW_XBL_SHA256, abl_sha256, and xbl_sha256 empty"
-            )
-
+    elif abl_hashes_env or tested_abl_hashes or xbl_hashes_env or tested_xbl_hashes:
+        errors.append(
+            f"{source_label}: non-A/B device '{codename}' must keep BOOTCTRL_ALLOW_ABL_SHA256, "
+            "BOOTCTRL_ALLOW_XBL_SHA256, abl_sha256, and xbl_sha256 empty"
+        )
     return errors
 
 
@@ -777,6 +806,8 @@ def validate_arch_verification_record(
     allowed_bootloaders: list[str],
     is_ab: bool,
     source_label: str,
+    allowed_abl_sha256: list[str] | None = None,
+    allowed_xbl_sha256: list[str] | None = None,
 ) -> list[str]:
     """Validate the `distros.arch` attestation required by ARCH_VERIFICATION_STATUS='verified'.
 
@@ -852,6 +883,17 @@ def validate_arch_verification_record(
             f"{label}: BOOTCTRL_ALLOW_BOOTLOADERS {sorted(allowed_bootloaders)} must exactly match "
             f"hardware-tested bootloader_versions {sorted(tested_bootloaders)}"
         )
+    errors.extend(
+        _validate_boot_chain_hashes(
+            arch,
+            codename=codename,
+            is_ab=is_ab,
+            bootctrl_backend=bootctrl_backend,
+            allowed_abl_sha256=allowed_abl_sha256,
+            allowed_xbl_sha256=allowed_xbl_sha256,
+            source_label=label,
+        )
+    )
     return errors
 
 
@@ -1092,6 +1134,8 @@ def validate_device_profile_dir(
                     allowed_bootloaders=allowed_bootloaders,
                     is_ab=is_ab,
                     source_label=str(hw_ver_path),
+                    allowed_abl_sha256=allowed_abl_sha256,
+                    allowed_xbl_sha256=allowed_xbl_sha256,
                 )
             )
         else:

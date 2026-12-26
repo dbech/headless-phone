@@ -458,13 +458,96 @@ function validateHardwareBindings(
   return errors;
 }
 
+function validateBootChainHashes(record, profile) {
+  const { codename, isAb, bootctrlBackend, allowedAblSha256, allowedXblSha256 } = profile;
+  const errors = [];
+  const ablHashesEnv = Array.isArray(allowedAblSha256) ? allowedAblSha256 : [];
+  ablHashesEnv.forEach((h, idx) => {
+    if (typeof h !== "string" || !ABL_SHA256_RE.test(h)) {
+      errors.push(`${codename}: BOOTCTRL_ALLOW_ABL_SHA256[${idx}] must be a 64-char lowercase hex SHA-256`);
+    }
+  });
+
+  const xblHashesEnv = Array.isArray(allowedXblSha256) ? allowedXblSha256 : [];
+  xblHashesEnv.forEach((h, idx) => {
+    if (typeof h !== "string" || !ABL_SHA256_RE.test(h)) {
+      errors.push(`${codename}: BOOTCTRL_ALLOW_XBL_SHA256[${idx}] must be a 64-char lowercase hex SHA-256`);
+    }
+  });
+
+  const testedAblHashes = [];
+  if (record.abl_sha256 !== undefined) {
+    if (!Array.isArray(record.abl_sha256)) {
+      errors.push(`${codename}: hardware-verification.json abl_sha256 must be an array of 64-char lowercase hex SHA-256 strings`);
+    } else {
+      record.abl_sha256.forEach((item, idx) => {
+        if (typeof item !== "string" || !ABL_SHA256_RE.test(item.trim())) {
+          errors.push(`${codename}: hardware-verification.json abl_sha256[${idx}] must be a 64-char lowercase hex SHA-256`);
+        } else {
+          testedAblHashes.push(item.trim());
+        }
+      });
+    }
+  }
+
+  const testedXblHashes = [];
+  if (record.xbl_sha256 !== undefined) {
+    if (!Array.isArray(record.xbl_sha256)) {
+      errors.push(`${codename}: hardware-verification.json xbl_sha256 must be an array of 64-char lowercase hex SHA-256 strings`);
+    } else {
+      record.xbl_sha256.forEach((item, idx) => {
+        if (typeof item !== "string" || !ABL_SHA256_RE.test(item.trim())) {
+          errors.push(`${codename}: hardware-verification.json xbl_sha256[${idx}] must be a 64-char lowercase hex SHA-256`);
+        } else {
+          testedXblHashes.push(item.trim());
+        }
+      });
+    }
+  }
+
+  const arraysEqual = (a, b) => a.length === b.length && a.every((v, i) => v === b[i]);
+
+  if (!isAb) {
+    if (ablHashesEnv.length > 0 || testedAblHashes.length > 0 || xblHashesEnv.length > 0 || testedXblHashes.length > 0) {
+      errors.push(`${codename}: non-A/B device must keep BOOTCTRL_ALLOW_ABL_SHA256, BOOTCTRL_ALLOW_XBL_SHA256, abl_sha256, and xbl_sha256 empty`);
+    }
+  } else if (bootctrlBackend !== "none") {
+    if (ablHashesEnv.length || testedAblHashes.length || xblHashesEnv.length || testedXblHashes.length) {
+      if (!arraysEqual(ablHashesEnv, testedAblHashes)) {
+        errors.push(
+          `${codename}: BOOTCTRL_ALLOW_ABL_SHA256 must exactly match hardware-tested abl_sha256 in order`
+        );
+      }
+      if (!arraysEqual(xblHashesEnv, testedXblHashes)) {
+        errors.push(
+          `${codename}: BOOTCTRL_ALLOW_XBL_SHA256 must exactly match hardware-tested xbl_sha256 in order`
+        );
+      }
+      if (ablHashesEnv.length !== xblHashesEnv.length) {
+        errors.push(
+          `${codename}: BOOTCTRL_ALLOW_ABL_SHA256 and BOOTCTRL_ALLOW_XBL_SHA256 must have the same number of paired entries`
+        );
+      }
+      if (testedAblHashes.length !== testedXblHashes.length) {
+        errors.push(
+          `${codename}: hardware-verification.json abl_sha256 and xbl_sha256 must have the same number of paired entries`
+        );
+      }
+    }
+  } else if (ablHashesEnv.length > 0 || testedAblHashes.length > 0 || xblHashesEnv.length > 0 || testedXblHashes.length > 0) {
+    errors.push(`${codename}: device with BOOTCTRL_BACKEND="none" must keep BOOTCTRL_ALLOW_ABL_SHA256, BOOTCTRL_ALLOW_XBL_SHA256, abl_sha256, and xbl_sha256 empty`);
+  }
+
+  return errors;
+}
+
 /**
  * Enforce the real-hardware verification gate before allowing `verificationStatus === "verified"`.
  * Mirrors `tools/verify_device_profiles.py` and additionally requires A/B (`isAb === true`) for
  * website promotion since `web/src/fastboot/preflight.ts` requires `slot-count === 2`.
  */
 export function validateHardwareVerificationRecord(record, profile) {
-  const { codename, isAb, bootctrlBackend, bootctrlAllowSlotSwitch, allowedAblSha256, allowedXblSha256 } = profile;
+  const { codename, isAb, bootctrlBackend, bootctrlAllowSlotSwitch } = profile;
   const errors = [];
   if (!record || typeof record !== "object" || Array.isArray(record)) {
     return [`${codename}: hardware-verification.json must be a JSON object`];
@@ -534,87 +617,12 @@ export function validateHardwareVerificationRecord(record, profile) {
     );
   }
 
-  const ablHashesEnv = Array.isArray(allowedAblSha256) ? allowedAblSha256 : [];
-  ablHashesEnv.forEach((h, idx) => {
-    if (typeof h !== "string" || !ABL_SHA256_RE.test(h)) {
-      errors.push(`${codename}: BOOTCTRL_ALLOW_ABL_SHA256[${idx}] must be a 64-char lowercase hex SHA-256`);
-    }
-  });
-
-  const xblHashesEnv = Array.isArray(allowedXblSha256) ? allowedXblSha256 : [];
-  xblHashesEnv.forEach((h, idx) => {
-    if (typeof h !== "string" || !ABL_SHA256_RE.test(h)) {
-      errors.push(`${codename}: BOOTCTRL_ALLOW_XBL_SHA256[${idx}] must be a 64-char lowercase hex SHA-256`);
-    }
-  });
-
-  const testedAblHashes = [];
-  if (record.abl_sha256 !== undefined) {
-    if (!Array.isArray(record.abl_sha256)) {
-      errors.push(`${codename}: hardware-verification.json abl_sha256 must be an array of 64-char lowercase hex SHA-256 strings`);
-    } else {
-      record.abl_sha256.forEach((item, idx) => {
-        if (typeof item !== "string" || !ABL_SHA256_RE.test(item.trim())) {
-          errors.push(`${codename}: hardware-verification.json abl_sha256[${idx}] must be a 64-char lowercase hex SHA-256`);
-        } else {
-          testedAblHashes.push(item.trim());
-        }
-      });
-    }
-  }
-
-  const testedXblHashes = [];
-  if (record.xbl_sha256 !== undefined) {
-    if (!Array.isArray(record.xbl_sha256)) {
-      errors.push(`${codename}: hardware-verification.json xbl_sha256 must be an array of 64-char lowercase hex SHA-256 strings`);
-    } else {
-      record.xbl_sha256.forEach((item, idx) => {
-        if (typeof item !== "string" || !ABL_SHA256_RE.test(item.trim())) {
-          errors.push(`${codename}: hardware-verification.json xbl_sha256[${idx}] must be a 64-char lowercase hex SHA-256`);
-        } else {
-          testedXblHashes.push(item.trim());
-        }
-      });
-    }
-  }
-
-  const arraysEqual = (a, b) => a.length === b.length && a.every((v, i) => v === b[i]);
-
   if (!isAb) {
     errors.push(
       `${codename}: WebUSB installer requires A/B devices (slot-count=2); non-A/B profiles (IS_AB_DEVICE=0) cannot be marked verified on the website`
     );
-    if (ablHashesEnv.length > 0 || testedAblHashes.length > 0 || xblHashesEnv.length > 0 || testedXblHashes.length > 0) {
-      errors.push(`${codename}: non-A/B device must keep BOOTCTRL_ALLOW_ABL_SHA256, BOOTCTRL_ALLOW_XBL_SHA256, abl_sha256, and xbl_sha256 empty`);
-    }
-  } else if (bootctrlBackend !== "none") {
-    if (ablHashesEnv.length || testedAblHashes.length || xblHashesEnv.length || testedXblHashes.length) {
-      if (!arraysEqual(ablHashesEnv, testedAblHashes)) {
-        errors.push(
-          `${codename}: BOOTCTRL_ALLOW_ABL_SHA256 must exactly match hardware-tested abl_sha256 in order`
-        );
-      }
-      if (!arraysEqual(xblHashesEnv, testedXblHashes)) {
-        errors.push(
-          `${codename}: BOOTCTRL_ALLOW_XBL_SHA256 must exactly match hardware-tested xbl_sha256 in order`
-        );
-      }
-      if (ablHashesEnv.length !== xblHashesEnv.length) {
-        errors.push(
-          `${codename}: BOOTCTRL_ALLOW_ABL_SHA256 and BOOTCTRL_ALLOW_XBL_SHA256 must have the same number of paired entries`
-        );
-      }
-      if (testedAblHashes.length !== testedXblHashes.length) {
-        errors.push(
-          `${codename}: hardware-verification.json abl_sha256 and xbl_sha256 must have the same number of paired entries`
-        );
-      }
-    }
-  } else {
-    if (ablHashesEnv.length > 0 || testedAblHashes.length > 0 || xblHashesEnv.length > 0 || testedXblHashes.length > 0) {
-      errors.push(`${codename}: device with BOOTCTRL_BACKEND="none" must keep BOOTCTRL_ALLOW_ABL_SHA256, BOOTCTRL_ALLOW_XBL_SHA256, abl_sha256, and xbl_sha256 empty`);
-    }
   }
+  errors.push(...validateBootChainHashes(record, profile));
 
   return errors;
 }
@@ -739,7 +747,7 @@ export function validateArchVerificationRecord(record, profile) {
   if (!arch || typeof arch !== "object" || Array.isArray(arch)) {
     throw new Error("hardware-verification.json requires a distros.arch object");
   }
-  const errors = validateHardwareBindings(arch, profile);
+  const errors = [...validateHardwareBindings(arch, profile), ...validateBootChainHashes(arch, profile)];
   if (errors.length) throw new Error("distros.arch: " + errors.join("\n"));
   const checks = {
     bootloader_unlocked: true,

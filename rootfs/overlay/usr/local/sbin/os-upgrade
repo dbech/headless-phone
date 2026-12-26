@@ -2921,8 +2921,9 @@ def validate_system_bundle_dir(
 
     if not isinstance(manifest, dict):
         raise UpdateError("system-manifest.json must be a JSON object")
-    if type(manifest.get("schema_version")) is not int or manifest["schema_version"] != 1:
-        raise UpdateError(f"unsupported system-manifest.json schema_version={manifest.get('schema_version')!r} (expected 1)")
+    bundle_schema = manifest.get("schema_version")
+    if type(bundle_schema) is not int or bundle_schema not in (1, 2):
+        raise UpdateError(f"unsupported system-manifest.json schema_version={bundle_schema!r} (expected 1 or 2)")
 
     dev = str(manifest.get("device") or "").strip()
     if not dev:
@@ -2934,6 +2935,13 @@ def validate_system_bundle_dir(
     bundle_distro = manifest.get("distro", "debian")
     if bundle_distro != distro:
         raise UpdateError(f"distro mismatch: system bundle is for {bundle_distro!r}, installed distro is {distro!r}")
+
+    expected_schema = 2 if distro == "arch" else 1
+    if bundle_schema != expected_schema:
+        raise UpdateError(
+            f"unsupported system-manifest.json schema_version={bundle_schema!r} "
+            f"(expected {expected_schema} for distro {distro!r})"
+        )
 
     version = str(manifest.get("version") or "").strip()
     if not version:
@@ -3044,7 +3052,7 @@ def validate_system_bundle_dir(
     renamed_services = _validate_renamed_services(manifest.get("renamed_services"), "renamed_services")
 
     return {
-        "schema_version": 1,
+        "schema_version": expected_schema,
         "device": dev,
         "distro": distro,
         "version": version,
@@ -3258,7 +3266,7 @@ def _persist_installed_system_manifest(
                 }
             )
     doc = {
-        "schema_version": 1,
+        "schema_version": sys_bundle.get("schema_version", 1),
         "device": sys_bundle["device"],
         "distro": sys_bundle.get("distro", "debian"),
         "version": sys_bundle["version"],

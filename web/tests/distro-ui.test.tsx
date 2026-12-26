@@ -111,6 +111,30 @@ it("selects Arch separately from verified Debian and requires consent after pref
     expect(debDialog.queryByText(/--slot a/)).toBeNull();
     fireEvent.click(debDialog.getByRole("button", { name: "Close" }));
 
+    // Attesting vbmeta skip on slot 'a' under Arch and then switching OS back to Debian
+    // (which resets targetSlot to 'b') must clear vbmetaAttested before Continue to Install unlocks.
+    fireEvent.click(screen.getByText("Image options"));
+    fireEvent.change(screen.getByLabelText(/Verified Boot/), { target: { value: "skip" } });
+    fireEvent.change(screen.getByLabelText("Operating system"), { target: { value: "arch" } });
+    fireEvent.click(screen.getByRole("button", { name: /Continue to Connect/ }));
+    fireEvent.click(screen.getByRole("radio", { name: /^a$/ }));
+    const vbmetaCheckA = screen.getByLabelText(/AVB verification is already disabled on slot/) as HTMLInputElement;
+    expect(vbmetaCheckA.checked).toBe(false);
+    fireEvent.click(vbmetaCheckA);
+    expect(vbmetaCheckA.checked).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: /^Back$/ }));
+    fireEvent.change(screen.getByLabelText("Operating system"), { target: { value: "debian" } });
+    fireEvent.click(screen.getByRole("button", { name: /Continue to Connect/ }));
+    expect((screen.getByRole("radio", { name: /^b\b/ }) as HTMLInputElement).checked).toBe(true);
+    const vbmetaCheckB = screen.getByLabelText(/AVB verification is already disabled on slot/) as HTMLInputElement;
+    expect(vbmetaCheckB.checked).toBe(false);
+    fireEvent.click(screen.getByLabelText(/Installing erases all data/));
+    const installBtn = screen.getByRole("button", { name: /Continue to Install/ }) as HTMLButtonElement;
+    expect(installBtn.disabled).toBe(true);
+    fireEvent.click(vbmetaCheckB);
+    expect(installBtn.disabled).toBe(false);
+    fireEvent.click(screen.getByRole("button", { name: /^Back$/ }));
+
     // Boot-only Arch CLI export without a confirmed live slot still requires TEST_SLOT and notes experimental Arch
     const livePhone = screen.getByLabelText("Phone");
     fireEvent.change(livePhone, { target: { value: "pdx223" } });

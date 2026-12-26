@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build a headless-phone-system-<device>.tar.zst OTA bundle and Schema v1 manifest.
+"""Build a headless-phone-system-<device>.tar.zst OTA bundle and Schema v1/v2 manifest.
 
 Packages the managed overlay tree (`rootfs/overlay/`), device-generated
 `/etc/headless-phone/*` and `/etc/modprobe.d/90-headless-vendor-fw.conf`,
@@ -263,7 +263,7 @@ def build_system_bundle(
     renamed_services: Mapping[str, str] = DEFAULT_RENAMED_SERVICES,
     built_at: str | None = None,
 ) -> dict[str, Any]:
-    """Assemble Schema v1 `system-manifest.json` and compressed `.tar.zst` bundle."""
+    """Assemble Schema v1 (Debian) / v2 (Arch) `system-manifest.json` and `.tar.zst` bundle."""
     updater = _load_os_upgrade()
     zstd_bin = shutil.which("zstd")
     if not zstd_bin:
@@ -334,8 +334,11 @@ def build_system_bundle(
         live_restart_services = [s for s in live_restart_services if s != "apt-repo-sync.service"]
 
     ts = built_at or datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    # Arch system bundles emit schema_version=2 so legacy Debian updaters (which only
+    # accept schema_version=1 and ignore the distro key) fail closed on Arch bundles.
+    schema_version = 2 if distro == "arch" else 1
     manifest: dict[str, Any] = {
-        "schema_version": 1,
+        "schema_version": schema_version,
         "device": device,
         "distro": distro,
         "version": version,
@@ -420,7 +423,7 @@ def _default_git_sha() -> str:
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Package headless-phone-system-<device>.tar.zst and Schema v1 manifest."
+        description="Package headless-phone-system-<device>.tar.zst and Schema v1/v2 manifest."
     )
     parser.add_argument("--device", required=True)
     parser.add_argument("--distro", choices=("debian", "arch"), default="debian")

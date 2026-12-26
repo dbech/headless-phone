@@ -32,3 +32,31 @@ it.each(["debian", "arch"] as const)("pins %s for local and release userdata and
     expect(buildFlashPyCliCommands({ ...options, customize: false, includeUserdata: false })).not.toContain("--distro");
   }
 });
+
+it.each([
+  { distro: "debian" as const, subdir: "rootfs", imageName: "flame" },
+  { distro: "arch" as const, subdir: "rootfs-arch", imageName: "flame-arch" },
+])("uses actual local build directories for %s when no local files are chosen", ({ distro, subdir, imageName }) => {
+  const plain = buildFlashPyCliCommands({
+    device: "flame",
+    slot: "b",
+    sourceMode: "local",
+    distro,
+    customize: false,
+    includeUserdata: true,
+  });
+  expect(plain).toContain("--boot-dir out/flame/boot");
+  expect(plain).toContain(`--userdata out/flame/${subdir}/userdata-${imageName}.simg`);
+
+  const custom = buildFlashPyCliCommands({
+    device: "flame",
+    slot: "b",
+    sourceMode: "local",
+    distro,
+    customize: true,
+    includeUserdata: true,
+  });
+  expect(custom).toContain("--boot-dir out/flame/boot");
+  expect(custom).toContain(`--userdata out/flame/${subdir}/rootfs-${imageName}.ext4`);
+  expect(custom).toContain(`simg2img out/flame/${subdir}/userdata-${imageName}.simg out/flame/${subdir}/rootfs-${imageName}.ext4`);
+});

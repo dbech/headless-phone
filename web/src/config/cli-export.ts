@@ -368,12 +368,13 @@ export function buildFlashPyCliCommands(params: {
     }
     stepNum += 1;
   } else {
-    bootDirArg = `out/${device}`;
-    cmds.push(`# ${stepNum}. Point --boot-dir at your local build directory (e.g. out/${device})`);
+    bootDirArg = `out/${device}/boot`;
+    cmds.push(`# ${stepNum}. Point --boot-dir at your local build directory (e.g. out/${device}/boot)`);
     stepNum += 1;
   }
 
   const imageName = params.distro === "arch" ? `${device}-arch` : device;
+  const rootfsSubdir = params.distro === "arch" ? "rootfs-arch" : "rootfs";
   let userdataArg = "";
   if (includeUserdata) {
     if (!isLocal) {
@@ -431,10 +432,12 @@ export function buildFlashPyCliCommands(params: {
           `# ${stepNum}. Prepare your local rootfs image (.simg.zst -> .simg, or raw .ext4 for --config)`
         );
         if (customize) {
-          cmds.push(`# simg2img out/${device}/userdata-${imageName}.simg rootfs-${imageName}.ext4`);
-          userdataArg = ` \\\n  --userdata rootfs-${imageName}.ext4 \\\n  --config node.yaml`;
+          cmds.push(
+            `# Local builds write out/${device}/${rootfsSubdir}/rootfs-${imageName}.ext4 directly (or convert .simg via: simg2img out/${device}/${rootfsSubdir}/userdata-${imageName}.simg out/${device}/${rootfsSubdir}/rootfs-${imageName}.ext4)`
+          );
+          userdataArg = ` \\\n  --userdata out/${device}/${rootfsSubdir}/rootfs-${imageName}.ext4 \\\n  --config node.yaml`;
         } else {
-          userdataArg = ` \\\n  --userdata out/${device}/userdata-${imageName}.simg`;
+          userdataArg = ` \\\n  --userdata out/${device}/${rootfsSubdir}/userdata-${imageName}.simg`;
         }
         stepNum += 1;
       }

@@ -83,6 +83,50 @@ describe("per-OS device verification", () => {
         required_checks: { ...checks, ab_bootctrl_verified: true, cross_slot_ota_verified: true } });
       expect(() => sync({ ...verified, BOOTCTRL_BACKEND: "gpt-ab", BOOTCTRL_ALLOW_BOOTLOADERS: "bl-1,bl-2" }))
         .toThrow(/exactly match.*bootloader_versions/);
+      const abl1 = "a".repeat(64);
+      const abl2 = "b".repeat(64);
+      const xbl1 = "c".repeat(64);
+      const xbl2 = "d".repeat(64);
+      const hashEnv = {
+        ...verified,
+        DEVICE_VERIFICATION_STATUS: "verified",
+        BOOTCTRL_BACKEND: "gpt-ab",
+        BOOTCTRL_ALLOW_BOOTLOADERS: "bl-1",
+        BOOTCTRL_ALLOW_ABL_SHA256: `${abl1},${abl2}`,
+        BOOTCTRL_ALLOW_XBL_SHA256: `${xbl1},${xbl2}`,
+      };
+      const hashEvidence = {
+        ...evidence,
+        bootctrl_backend: "gpt-ab",
+        bootctrl_allow_slot_switch: true,
+        required_checks: { ...checks, ab_bootctrl_verified: true, cross_slot_ota_verified: true },
+      };
+      const writeBoth = (archObj: unknown) => fs.writeFileSync(
+        path.join(devDir, "hardware-verification.json"),
+        JSON.stringify({
+          schema_version: 1,
+          device: "fixture",
+          ...hashEvidence,
+          required_checks: { ...hashEvidence.required_checks, debian_cold_boot_ssh: true },
+          abl_sha256: [abl1, abl2],
+          xbl_sha256: [xbl1, xbl2],
+          distros: { arch: archObj },
+        })
+      );
+      writeBoth({ ...hashEvidence, abl_sha256: [abl1, abl2], xbl_sha256: [xbl1, xbl2] });
+      expect(sync(hashEnv).distroVerificationStatus.arch).toBe("verified");
+      writeBoth(hashEvidence);
+      expect(() => sync(hashEnv)).toThrow(/BOOTCTRL_ALLOW_ABL_SHA256 must exactly match/);
+      writeBoth({ ...hashEvidence, abl_sha256: [abl2, abl1], xbl_sha256: [xbl1, xbl2] });
+      expect(() => sync(hashEnv)).toThrow(/BOOTCTRL_ALLOW_ABL_SHA256 must exactly match/);
+      writeBoth({ ...hashEvidence, abl_sha256: [abl1, abl2], xbl_sha256: [xbl2, xbl1] });
+      expect(() => sync(hashEnv)).toThrow(/BOOTCTRL_ALLOW_XBL_SHA256 must exactly match/);
+      writeBoth({ ...hashEvidence, abl_sha256: [abl1], xbl_sha256: [xbl1, xbl2] });
+      expect(() => sync(hashEnv)).toThrow(/same number of paired entries/);
+      writeBoth({ ...hashEvidence, abl_sha256: null, xbl_sha256: null });
+      expect(() => sync(hashEnv)).toThrow(/abl_sha256 must be an array/);
+      write({ ...evidence, abl_sha256: [abl1], xbl_sha256: [xbl1] });
+      expect(() => sync()).toThrow(/BOOTCTRL_BACKEND="none"/);
       for (const [key, expected] of Object.entries(checks)) {
         write({ ...evidence, required_checks: { ...checks, [key]: !expected } });
         expect(() => sync()).toThrow(key);
@@ -106,11 +150,12 @@ describe("per-OS device verification", () => {
     const initial = createInitialImageFlowState();
     const debianOnly = getDeviceProfile("pdx223")!;
     const arch = imageFlowReducer(
-      { ...initial, experimentalDeviceAcked: true, sharedUserdataAcked: true },
+      { ...initial, experimentalDeviceAcked: true, sharedUserdataAcked: true, vbmetaAttested: true },
       { type: "set_distro", distro: "arch" }
     );
     expect(arch.experimentalDeviceAcked).toBe(false);
     expect(arch.sharedUserdataAcked).toBe(false);
+    expect(arch.vbmetaAttested).toBe(false);
     expect(getEffectiveVerificationStatus(debianOnly, "debian")).toBe("verified");
     expect(getEffectiveVerificationStatus(debianOnly, "arch")).toBe("experimental");
     expect(imageSelectionProblem(arch.selection, debianOnly, [], false)).toMatch(/unavailable/);

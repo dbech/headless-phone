@@ -990,6 +990,43 @@ class TestPerDistroGate(unittest.TestCase):
         # Debian's record alone never promotes Arch, and does not have to mention it.
         self.assertEqual(self.validate(*env, record=_make_valid_verified_record()), [])
 
+    def test_arch_boot_chain_hashes(self) -> None:
+        abl1, abl2 = "a" * 64, "b" * 64
+        xbl1, xbl2 = "c" * 64, "d" * 64
+        env = (
+            'DEVICE_VERIFICATION_STATUS="verified"',
+            'BOOTCTRL_BACKEND="gpt-ab"',
+            'BOOTCTRL_ALLOW_BOOTLOADERS="test-bl-1.0"',
+            f'BOOTCTRL_ALLOW_ABL_SHA256="{abl1},{abl2}"',
+            f'BOOTCTRL_ALLOW_XBL_SHA256="{xbl1},{xbl2}"',
+            'SUPPORTED_DISTROS="debian arch"',
+            'ARCH_VERIFICATION_STATUS="verified"',
+        )
+        checks: dict[str, object] = {"ab_bootctrl_verified": True, "cross_slot_ota_verified": True}
+        bootctrl: dict[str, object] = {"bootctrl_backend": "gpt-ab", "bootctrl_allow_slot_switch": True}
+
+        def check_arch(**arch_overrides: object) -> list[str]:
+            record = _make_valid_verified_record(
+                bootctrl_backend="gpt-ab",
+                abl_sha256=[abl1, abl2],
+                xbl_sha256=[xbl1, xbl2],
+                distros={"arch": _arch_attestation(checks, **bootctrl, **arch_overrides)},
+            )
+            return self.validate(*env, record=record)
+
+        self.assertEqual(check_arch(abl_sha256=[abl1, abl2], xbl_sha256=[xbl1, xbl2]), [])
+        self.assert_error(check_arch(), "distros.arch: BOOTCTRL_ALLOW_ABL_SHA256 must exactly match")
+        self.assert_error(check_arch(abl_sha256=[abl2, abl1], xbl_sha256=[xbl1, xbl2]), "distros.arch: BOOTCTRL_ALLOW_ABL_SHA256")
+        self.assert_error(check_arch(abl_sha256=[abl1, abl2], xbl_sha256=[xbl2, xbl1]), "distros.arch: BOOTCTRL_ALLOW_XBL_SHA256")
+        self.assert_error(check_arch(abl_sha256=[abl1], xbl_sha256=[xbl1, xbl2]), "distros.arch: abl_sha256 and xbl_sha256")
+        self.assert_error(check_arch(abl_sha256=None, xbl_sha256=None), "distros.arch: abl_sha256 must be a JSON array")
+        self.assert_error(check_arch(abl_sha256=[abl1.upper(), abl2], xbl_sha256=[xbl1, xbl2]), "64-char lowercase hex")
+        # BOOTCTRL_BACKEND="none" must reject non-empty ABL/XBL hashes on Arch too.
+        self.assert_error(
+            self.arch_verified(_arch_attestation(abl_sha256=[abl1], xbl_sha256=[xbl1])),
+            "distros.arch: device 'testdev' uses BOOTCTRL_BACKEND='none'",
+        )
+
     def test_arch_alone_cannot_enable_bootctrl(self) -> None:
         arch = _arch_attestation({"ab_bootctrl_verified": True, "cross_slot_ota_verified": True})
         errors = self.arch_verified(

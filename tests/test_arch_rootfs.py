@@ -430,8 +430,21 @@ class ArchRootfsTests(unittest.TestCase):
                             "--output-manifest", installed, "--extra-overlay-dir", ARCH / "overlay",
                             "--extra-overlay-dir", extra], check=True, capture_output=True)
             manifest = json.loads(subprocess.check_output(["tar", "--zstd", "-xOf", archive, "system-manifest.json"]))
+            self.assertEqual(manifest["schema_version"], 2)
             self.assertEqual(manifest["distro"], "arch")
-            self.assertEqual(json.loads(installed.read_text())["distro"], "arch")
+            installed_doc = json.loads(installed.read_text())
+            self.assertEqual(installed_doc["schema_version"], 2)
+            self.assertEqual(installed_doc["distro"], "arch")
+            # Debian system bundles keep schema_version=1 for legacy updater compatibility.
+            deb_archive = tmp / "bundle-debian.tar.zst"
+            deb_installed = tmp / "installed-debian.json"
+            subprocess.run([sys.executable, ROOT / "rootfs/build_system_bundle.py", "--distro", "debian",
+                            "--device", "flame", "--conf-stage", tmp, "--output-tar", deb_archive,
+                            "--output-manifest", deb_installed], check=True, capture_output=True)
+            deb_manifest = json.loads(subprocess.check_output(["tar", "--zstd", "-xOf", deb_archive, "system-manifest.json"]))
+            self.assertEqual(deb_manifest["schema_version"], 1)
+            self.assertEqual(deb_manifest["distro"], "debian")
+            self.assertEqual(json.loads(deb_installed.read_text())["schema_version"], 1)
             for key in ("default_enabled_services", "live_restart_services"):
                 self.assertNotIn("apt-repo-sync.service", manifest[key])
             files = {entry["path"]: entry for entry in manifest["files"]}
@@ -487,6 +500,13 @@ class ArchRootfsTests(unittest.TestCase):
             paths = {entry["path"]: entry for entry in manifest["files"]}
             self.assertIn("/etc/modprobe.d/10-zram-gs.conf", paths)
             self.assertEqual(paths["/etc/modprobe.d/10-zram-gs.conf"]["mode"], "0644")
+        # 7. usb-role reports headless-arch on Arch and headless-debian on Debian.
+        usb_role = ROOT / "rootfs/overlay/usr/local/sbin/usb-role"
+        subprocess.run(["bash", "-n", str(usb_role)], check=True)
+        usb_txt = usb_role.read_text(encoding="utf-8")
+        self.assertIn("headless-${DISTRO}", usb_txt)
+        self.assertIn("/etc/headless-phone/distro", usb_txt)
+        self.assertNotIn('echo "headless-debian"', usb_txt)
 
 
 if __name__ == "__main__":
