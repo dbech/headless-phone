@@ -839,7 +839,7 @@ class TestPerDistroGate(unittest.TestCase):
         self.assertEqual(vdp.parse_supported_distros(None), ["debian"])
         self.assertEqual(vdp.parse_supported_distros("debian arch"), ["debian", "arch"])
         self.assertEqual(self.validate('SUPPORTED_DISTROS="debian arch"', crosscheck_bash=True), [])
-        for value in ("", "  ", "debian fedora", "arch arch", "debian,arch", "debian\u00a0arch", "Arch"):
+        for value in ("", "  ", "arch", "arch debian", "debian fedora", "arch arch", "debian,arch", "debian\u00a0arch", "Arch"):
             with self.subTest(value=value):
                 self.assert_error(self.validate(f'SUPPORTED_DISTROS="{value}"'), "SUPPORTED_DISTROS")
 
@@ -1153,13 +1153,39 @@ class TestPerDistroGate(unittest.TestCase):
                     shutil.copytree(REPO_ROOT / "devices" / device, root / "devices" / device)
                     (root / "kernel").mkdir()
                     shutil.copy(REPO_ROOT / "kernel/VERSIONS.env", root / "kernel")
-                    promoted = text.replace('ARCH_VERIFICATION_STATUS="experimental"', 'ARCH_VERIFICATION_STATUS="verified"')
-                    (root / "devices" / device / "device.env").write_text(promoted, encoding="utf-8", newline="\n")
                     hw_path = root / "devices" / device / "hardware-verification.json"
                     hw_data = json.loads(hw_path.read_text(encoding="utf-8"))
                     hw_data.pop("distros", None)
                     hw_path.write_text(json.dumps(hw_data, indent=2) + "\n", encoding="utf-8", newline="\n")
                     self.assert_error(vdp.validate_repo_devices(root)[0], "requires a distros.arch attestation")
+
+    def test_docs_table_arch_verification_gate(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            statuses = {"alpha": "verified", "beta": "verified", "gamma": "experimental"}
+            arch_statuses = {"alpha": "verified", "beta": "experimental"}
+            (root / "README.md").write_text(
+                "| Device | Codename | SoC | Status | Notes |\n"
+                "|---|---|---|---|---|\n"
+                "| A | `alpha` | SoC | **Verified live** | Debian 13 & Arch Linux ARM |\n"
+                "| B | `beta` | SoC | **Verified live** | Debian 13 & Arch Linux ARM |\n"
+                "| OS | Devices | Build |\n"
+                "|---|---|---|\n"
+                "| **Arch Linux ARM** | `alpha`, `beta`, `gamma` (**verified live**) | `rootfs/build.sh --distro arch` |\n",
+                encoding="utf-8",
+            )
+            errs = vdp.validate_docs_device_tables(root, statuses, arch_statuses=arch_statuses)
+            self.assert_error(errs, "Notes mention 'Arch Linux ARM'")
+            self.assert_error(errs, "claims 'beta' is verified")
+            self.assert_error(errs, "lists 'gamma', which does not declare 'arch'")
+            # Clean verified-only Arch row passes.
+            (root / "README.md").write_text(
+                "| OS | Devices | Build |\n"
+                "|---|---|---|\n"
+                "| **Arch Linux ARM** | `alpha` (**verified live**) | `rootfs/build.sh --distro arch` |\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(vdp.validate_docs_device_tables(root, statuses, arch_statuses=arch_statuses), [])
 
     def test_summary_shows_the_arch_status(self) -> None:
         with tempfile.TemporaryDirectory() as td:

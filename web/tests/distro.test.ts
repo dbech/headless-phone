@@ -18,7 +18,7 @@ describe("per-OS device verification", () => {
     const device = buildDeviceProfile("fixture", profile, { enforceGate: true });
     expect(device.supportedDistros).toEqual(["debian", "arch"]);
     expect(device.distroVerificationStatus).toEqual({ debian: "experimental", arch: "experimental" });
-    for (const value of ["", "arch linux", "debian,arch", "arch arch", "debian\u00a0arch"]) {
+    for (const value of ["", "arch", "arch debian", "arch linux", "debian,arch", "arch arch", "debian\u00a0arch"]) {
       expect(() => buildDeviceProfile("fake", { SUPPORTED_DISTROS: value })).toThrow(/SUPPORTED_DISTROS/);
     }
     for (const key of ["SUPPORTED_DISTROS", "ARCH_VERIFICATION_STATUS"]) {

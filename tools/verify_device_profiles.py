@@ -319,6 +319,10 @@ def parse_supported_distros(raw: str | None) -> list[str]:
             )
     if len(set(tokens)) != len(tokens):
         raise ValueError(f"SUPPORTED_DISTROS lists a distro more than once: {text!r}")
+    if tokens[0] != "debian":
+        raise ValueError(
+            f"SUPPORTED_DISTROS must list 'debian' first as the default OS (got {text!r})"
+        )
     return tokens
 
 
@@ -1149,8 +1153,12 @@ def validate_device_profile_dir(
     return errors
 
 
-def validate_docs_device_tables(repo_root: pathlib.Path, statuses: dict[str, str]) -> list[str]:
-    """Ensure README.md and docs-site overview never label an experimental device as Verified."""
+def validate_docs_device_tables(
+    repo_root: pathlib.Path,
+    statuses: dict[str, str],
+    arch_statuses: dict[str, str] | None = None,
+) -> list[str]:
+    """Ensure README.md and docs-site overview never label an experimental device or OS as Verified."""
     errors: list[str] = []
     targets = (
         repo_root / "README.md",
@@ -1164,6 +1172,28 @@ def validate_docs_device_tables(repo_root: pathlib.Path, statuses: dict[str, str
             if not stripped.startswith("|"):
                 continue
             cells = [c.strip() for c in stripped.strip("|").split("|")]
+            if arch_statuses is not None and len(cells) >= 2:
+                os_label = " ".join(cells[0].replace("*", "").replace("_", "").replace("`", "").split()).lower()
+                if os_label == "arch linux arm":
+                    cell_text = cells[1]
+                    cell_norm = " ".join(cell_text.replace("*", "").replace("_", "").split()).lower()
+                    claims_verified = (
+                        any(lbl in cell_norm for lbl in DOCS_VERIFIED_STATUS_LABELS)
+                        or not any(lbl in cell_norm for lbl in DOCS_EXPERIMENTAL_STATUS_LABELS)
+                    )
+                    listed_devs = re.findall(r"`([a-z0-9][a-z0-9._-]*)`", cell_text)
+                    for dev in listed_devs:
+                        if dev not in arch_statuses:
+                            errors.append(
+                                f"{doc_path}:{line_no}: Arch Linux ARM table lists '{dev}', "
+                                "which does not declare 'arch' in SUPPORTED_DISTROS"
+                            )
+                        elif claims_verified and arch_statuses[dev] != "verified":
+                            errors.append(
+                                f"{doc_path}:{line_no}: Arch Linux ARM table claims '{dev}' is verified, "
+                                f"but devices/{dev}/device.env has ARCH_VERIFICATION_STATUS={arch_statuses[dev]!r}"
+                            )
+                    continue
             if len(cells) < 4:
                 continue
             codename_cell = cells[1].strip("` ")
@@ -1187,6 +1217,15 @@ def validate_docs_device_tables(repo_root: pathlib.Path, statuses: dict[str, str
                         f"devices/{codename_cell}/device.env but table claims {cells[3]!r} "
                         f"(expected one of {sorted(DOCS_EXPERIMENTAL_STATUS_LABELS)})"
                     )
+            if arch_statuses is not None and len(cells) >= 5:
+                notes_norm = " ".join(cells[4].replace("*", "").replace("_", "").split()).lower()
+                if "arch linux arm" in notes_norm and "experimental" not in notes_norm:
+                    if arch_statuses.get(codename_cell) != "verified":
+                        errors.append(
+                            f"{doc_path}:{line_no}: device '{codename_cell}' Notes mention 'Arch Linux ARM' "
+                            f"without an experimental qualifier, but ARCH_VERIFICATION_STATUS="
+                            f"{arch_statuses.get(codename_cell)!r}"
+                        )
     return errors
 
 
@@ -1377,8 +1416,9 @@ def validate_repo_devices(
                 summary.append((ddir.name, "<parse-error>"))
 
     statuses = dict(summary)
-    all_errors.extend(validate_docs_device_tables(repo_root, statuses))
-    all_errors.extend(validate_ci_default_matrices(repo_root, statuses))
+    arch_statuses = collect_arch_statuses(repo_root)
+    all_errors.extend(validate_docs_device_tables(repo_root, statuses, arch_statuses=arch_statuses))
+    all_errors.extend(validate_ci_default_matrices(repo_root, statuses, arch_statuses=arch_statuses))
     return all_errors, summary
 
 

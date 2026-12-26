@@ -2180,7 +2180,7 @@ jobs:
           sha256sum * > SHA256SUMS.txt
           {
             echo "### Arch Linux ARM rootfs (${DEVICE})"
-            echo "Experimental workflow artifact only. Docker enabled = ${INSTALL_DOCKER}."
+            echo "Workflow artifact only (not published to GitHub Releases until full GPL corresponding source is packaged). Docker enabled = ${INSTALL_DOCKER}."
             echo
             sed 's/^/    /' SHA256SUMS.txt
           } >> "${GITHUB_STEP_SUMMARY}"

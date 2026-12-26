@@ -33,6 +33,10 @@ it("selects Arch separately from verified Debian and requires consent after pref
         rootfs: { name: "userdata-fixture.simg.zst", size: 256 },
         archRootfs: { name: "userdata-fixture-arch.simg.zst", size: 256 },
       },
+      raven: {
+        bootBundle: { name: "headless-phone-boot-raven.tar.zst", size: 128 },
+        rootfs: { name: "userdata-raven.simg.zst", size: 256 },
+      },
     },
   };
   vi.stubGlobal("fetch", async () => Response.json({ releases: [release] }));
@@ -147,6 +151,21 @@ it("selects Arch separately from verified Debian and requires consent after pref
     expect(bootOnlyDialog.getByText(/--slot "\$TEST_SLOT"/)).toBeTruthy();
     expect(bootOnlyDialog.getByText(/WARNING: Arch Linux ARM on fixture is experimental; boot-only/)).toBeTruthy();
     fireEvent.click(bootOnlyDialog.getByRole("button", { name: "Close" }));
+
+    // Selecting Arch on a Debian-only release suppresses release CLI commands; local mode requires TEST_SLOT offline
+    fireEvent.change(livePhone, { target: { value: "raven" } });
+    fireEvent.click(screen.getByLabelText(/Boot images only/i)); // uncheck boot-only
+    fireEvent.change(screen.getByLabelText("Operating system"), { target: { value: "arch" } });
+    fireEvent.click(screen.getByRole("button", { name: /Export for CLI/ }));
+    const missingRelDialog = within(screen.getByRole("dialog"));
+    expect(missingRelDialog.getByText(/does not include an Arch Linux ARM rootfs for raven/)).toBeTruthy();
+    expect(missingRelDialog.queryByRole("heading", { name: "Commands" })).toBeNull();
+    fireEvent.click(missingRelDialog.getByRole("button", { name: "Close" }));
+    fireEvent.click(screen.getByRole("switch", { name: /Use local image files/i }));
+    fireEvent.click(screen.getByRole("button", { name: /Export for CLI/ }));
+    const verifiedArchLocalDialog = within(screen.getByRole("dialog"));
+    expect(verifiedArchLocalDialog.getByText(/--slot "\$TEST_SLOT"/)).toBeTruthy();
+    fireEvent.click(verifiedArchLocalDialog.getByRole("button", { name: "Close" }));
   } finally {
     DEVICE_CATALOG.devices = catalog;
   }

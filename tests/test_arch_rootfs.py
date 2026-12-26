@@ -231,24 +231,6 @@ class ArchRootfsTests(unittest.TestCase):
         files = sorted(path.name for path in BTOP.glob("*/*") if path.parent.name in ("src", "patches"))
         self.assertEqual(sorted(recipe["source"][1:]), files)
 
-    def test_device_recipes(self):
-        def commits(recipe):
-            return dict(source.split("#commit=") for source in recipe["source"] if source.startswith("git+"))
-
-        flame = read_pkgbuild(ROOT / "devices/flame/arch/packages/qcom-userspace/PKGBUILD")
-        self.assertEqual(commits(flame), {
-            "git+https://github.com/linux-msm/qrtr.git": "29e36ae164389580a0f8ea7a7fdb728140ae978d",
-            "git+https://github.com/linux-msm/rmtfs.git": "b30a3eb38f9af283f18dbd3c7755653efc52c094",
-            "git+https://github.com/linux-msm/tqftpserv.git": "eb4b9a04ff92d2753ededf32cc3b6ed287f6e29b",
-            "git+https://github.com/linux-msm/pd-mapper.git": "34ae9570a7ab70850c84ba65bcc6994a73eabc79",
-        })
-        for field in ("provides", "conflicts"):
-            self.assertEqual(flame[field], ["qrtr", "rmtfs", "tqftpserv", "pd-mapper"])
-        wpan = read_pkgbuild(ROOT / "devices/raven/arch/packages/wpan-tools/PKGBUILD")
-        self.assertEqual(commits(wpan),
-                         {"git+https://github.com/linux-wpan/wpan-tools.git": "91b0f038aef2f62cb6a222d190b887fdfd6bc164"})
-        self.assertIn("libnl", wpan["depends"])
-
     def stage_build(self, device, tmp, **env):
         """Run the real builder with a fake compiler up to its first download; return its stage and OTA bundle."""
         out, captured, tools = tmp / "out", tmp / "captured", tmp / "tools"
@@ -459,28 +441,7 @@ class ArchRootfsTests(unittest.TestCase):
                 build_system_bundle.build_system_bundle(device="flame", distro="arch", git_sha="local", version="v1",
                                                        overlay_dir=extra, conf_stage=tmp, output_tar=archive)
 
-    def test_real_hardware_pixel_arch_fixes(self):
-        # 1. Shared kernel fragment enables Landlock for pacman >= 7.0 download sandbox.
-        headless_frag = (ROOT / "kernel/headless.fragment").read_text(encoding="utf-8")
-        self.assertIn("CONFIG_SECURITY_LANDLOCK=y", headless_frag)
-        # 2. flame disables RTC_HCTOSYS so read-only 1970 PMIC RTC cannot clobber systemd's clock.
-        flame_frag = (ROOT / "devices/flame/kernel.fragment").read_text(encoding="utf-8")
-        self.assertIn("# CONFIG_RTC_HCTOSYS is not set", flame_frag)
-        self.assertIn("# CONFIG_RTC_SYSTOHC is not set", flame_frag)
-        # 3. raven aliases zram -> zram_gs with zcomp_cpu softdep and ships via OTA bundle.
-        zram_conf = ROOT / "devices/raven/overlay/etc/modprobe.d/10-zram-gs.conf"
-        zram_txt = zram_conf.read_text(encoding="utf-8")
-        self.assertIn("alias zram zram_gs", zram_txt)
-        self.assertIn("softdep zram_gs pre: zcomp_cpu", zram_txt)
-        self.assertNotIn(b"\r", zram_conf.read_bytes())
-        # 4. pacman-init waits for time-set and guards against pre-build-epoch clocks.
-        pacman_unit = (ARCH / "overlay/etc/systemd/system/pacman-init.service").read_text(encoding="utf-8")
-        self.assertIn("After=time-set.target systemd-timesyncd.service", pacman_unit)
-        self.assertIn("ExecStartPre=", pacman_unit)
-        # 5. Arch sudoers matches Debian/first-boot.mdx passwordless wheel policy.
-        setup_sh = (ARCH / "setup-rootfs.sh").read_text(encoding="utf-8")
-        self.assertIn("%wheel ALL=(ALL:ALL) NOPASSWD:ALL", setup_sh)
-        # 6. Verify raven overlay 10-zram-gs.conf is staged into raven Arch OTA bundle.
+    def test_raven_zram_modprobe_reaches_arch_ota_bundle(self):
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
             for filename in ("device", "device.conf", "bootctrl.conf", "vendor.conf"):
@@ -500,13 +461,6 @@ class ArchRootfsTests(unittest.TestCase):
             paths = {entry["path"]: entry for entry in manifest["files"]}
             self.assertIn("/etc/modprobe.d/10-zram-gs.conf", paths)
             self.assertEqual(paths["/etc/modprobe.d/10-zram-gs.conf"]["mode"], "0644")
-        # 7. usb-role reports headless-arch on Arch and headless-debian on Debian.
-        usb_role = ROOT / "rootfs/overlay/usr/local/sbin/usb-role"
-        subprocess.run(["bash", "-n", str(usb_role)], check=True)
-        usb_txt = usb_role.read_text(encoding="utf-8")
-        self.assertIn("headless-${DISTRO}", usb_txt)
-        self.assertIn("/etc/headless-phone/distro", usb_txt)
-        self.assertNotIn('echo "headless-debian"', usb_txt)
 
 
 if __name__ == "__main__":

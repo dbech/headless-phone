@@ -137,6 +137,13 @@ def rewrite_manifest_xml(
             )
             continue
 
+        if not exact_tip and len(heads) == 1 and not replacement.startswith(f"{norm_upstream}-"):
+            print(
+                f"[resolve-manifest] WARN: {name}: falling back to sole remote branch {replacement} "
+                f"(tip does not match pinned rev {revision[:12]}; pinned SHA still verified on sync)",
+                file=sys.stderr,
+            )
+
         new_attr = replacement if upstream.startswith("refs/heads/") else replacement.removeprefix("refs/heads/")
         old_dest = proj.attrib.get("dest-branch", "").strip()
         proj.attrib["upstream"] = new_attr

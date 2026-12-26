@@ -119,6 +119,10 @@ describe("Arch first boot", () => {
     expect(sae).toContain("ssid=195;169;");
     expect(sae).toMatch(/key-mgmt=sae\s+pmf=3/);
     expect(sae).toMatch(/method=manual\s+address1=192\.0\.2\.2\/24/);
+    const padded = { ...client, wifiSsid: " Lab " };
+    expect(extractWriteFiles(buildNoCloudSeed(padded, arch)["user-data"]).get(nm + "headless-wifi.nmconnection"))
+      .toContain("ssid=32;76;97;98;32;");
+    expect(buildFlashPyNodeYaml(padded, arch)).toContain('wifi_ssid: " Lab "');
     expect(buildNoCloudSeed({ ...client, wifiSecurity: "open" }, arch)["user-data"]).not.toContain("wifi-security");
     expect(buildNoCloudSeed({ ...client, wifiEnabled: false }, arch)["user-data"]).not.toContain("nmcli");
   });
@@ -1262,7 +1266,7 @@ describe("cloud-init NoCloud seed generation (tools/mkconfig.py parity + extensi
       "SH",
       'chmod +x "$TMP/bin/mktemp"',
       // 1. Release mktemp failure must abort before flash.py
-      'mkdir -p "$TMP/rel" && cp -r "$TMP/fake_flash/tools" "$TMP/rel/tools" && : > "$TMP/rel/SHA256SUMS.txt"',
+      'mkdir -p "$TMP/rel" && cp -r "$TMP/fake_flash/tools" "$TMP/rel/tools" && echo BOOT > "$TMP/rel/headless-phone-boot-rango.tar.zst" && (cd "$TMP/rel" && sha256sum headless-phone-boot-rango.tar.zst > SHA256SUMS.txt)',
       'if (cd "$TMP/rel" && PATH="$TMP/bin:$PATH" bash "$TMP/rel.sh") >/dev/null 2>&1; then echo "FAIL:rel_mktemp" >&2; exit 1; fi',
       '[ ! -e "$TMP/rel/FLASH_CALLED" ] || { echo "FAIL:rel_flash_called" >&2; exit 1; }',
       // 2. Local mktemp failure must abort before flash.py

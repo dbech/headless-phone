@@ -663,7 +663,7 @@ function buildNetworkManagerProfile(cfg: HeadlessConfig, wifi: boolean, dns: str
     `autoconnect-priority=${ap ? 20 : wifi ? 10 : 100}`,
   ];
   if (wifi) {
-    const ssid = cfg.wifiSsid.trim();
+    const ssid = ap ? cfg.wifiSsid.trim() : cfg.wifiSsid;
     // Match mkconfig.py's unambiguous ASCII subset. Encode other SSIDs as UTF-8 bytes.
     const encoded = /^(?=.*[A-Za-z])[A-Za-z0-9._:@+-](?:[A-Za-z0-9 ._:@+-]*[A-Za-z0-9._:@+-])?$/.test(ssid)
       ? ssid
@@ -808,7 +808,7 @@ export function buildNoCloudSeed(
 
   // Non-deferred write_files (executed in cloud-config.service, before charge-limit.service).
   const writeFiles: Array<{ path: string; permissions: string; owner: string; content: string }> = [];
-  const hasWifi = cfg.wifiEnabled && Boolean(cfg.wifiSsid.trim());
+  const hasWifi = cfg.wifiEnabled && Boolean(cfg.wifiMode === "ap" ? cfg.wifiSsid.trim() : cfg.wifiSsid);
   const hasWifiClient = hasWifi && cfg.wifiMode === "client";
   const hasWifiAp = hasWifi && cfg.wifiMode === "ap";
 
@@ -996,7 +996,7 @@ export function buildNoCloudSeed(
     }
 
     if (hasWifiClient) {
-      const ssid = cfg.wifiSsid.trim();
+      const ssid = cfg.wifiSsid;
       const cc = cfg.wifiCountry.trim().toUpperCase();
       const staticWifi = hasStatic && cfg.staticIpTarget === "wifi";
 

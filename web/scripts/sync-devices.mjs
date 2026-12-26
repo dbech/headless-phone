@@ -860,9 +860,10 @@ export function buildDeviceProfile(dirName, parsed, options = {}) {
   }
 
   const supportedDistros = (parsed.SUPPORTED_DISTROS ?? "debian").split(/[ \t\n]+/).filter(Boolean);
-  if (!supportedDistros.length || supportedDistros.some((d) => d !== "debian" && d !== "arch") ||
+  if (!supportedDistros.length || supportedDistros[0] !== "debian" ||
+      supportedDistros.some((d) => d !== "debian" && d !== "arch") ||
       new Set(supportedDistros).size !== supportedDistros.length) {
-    throw new Error("Invalid SUPPORTED_DISTROS for " + codename);
+    throw new Error("Invalid SUPPORTED_DISTROS for " + codename + " (debian must be listed first)");
   }
   const archStatus = parsed.ARCH_VERIFICATION_STATUS ?? "experimental";
   if (!SUPPORTED_VERIFICATION_STATUSES.has(archStatus) ||

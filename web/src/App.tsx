@@ -546,6 +546,8 @@ export function App() {
         device={selectedDevice}
         config={config}
         imageSelection={imageSelection}
+        releases={releases}
+        releasesLoading={releasesLoading}
         targetSlot={targetSlot}
         slotConfirmed={preflightMatchesSession && targetSlotBlockingErrors.length === 0}
         frigateSupported={frigateSupported}

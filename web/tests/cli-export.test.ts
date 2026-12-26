@@ -60,3 +60,33 @@ it.each([
   expect(custom).toContain(`--userdata out/flame/${subdir}/rootfs-${imageName}.ext4`);
   expect(custom).toContain(`simg2img out/flame/${subdir}/userdata-${imageName}.simg out/flame/${subdir}/rootfs-${imageName}.ext4`);
 });
+
+it("refuses unverified leftover Arch rootfs in release CLI scripts when SHA256SUMS.txt omits it", () => {
+  const script = buildFlashPyCliCommands({
+    device: "flame",
+    distro: "arch",
+    slot: "b",
+    sourceMode: "release",
+    customize: false,
+    includeUserdata: true,
+  });
+  expect(script).not.toContain("--ignore-missing");
+  const scriptB64 = Buffer.from(script, "utf8").toString("base64");
+  const harness = [
+    "set -euo pipefail",
+    'TMP="$(mktemp -d)"',
+    'trap \'rm -rf "$TMP"\' EXIT',
+    `echo '${scriptB64}' | base64 -d > "$TMP/rel.sh"`,
+    'mkdir -p "$TMP/work"',
+    'echo BOOT > "$TMP/work/headless-phone-boot-flame.tar.zst"',
+    'echo UNVERIFIED_ARCH > "$TMP/work/userdata-flame-arch.simg.zst"',
+    '(cd "$TMP/work" && sha256sum headless-phone-boot-flame.tar.zst > SHA256SUMS.txt)',
+    'if (cd "$TMP/work" && bash "$TMP/rel.sh") >"$TMP/out" 2>"$TMP/err"; then echo "UNEXPECTED_PASS" >&2; exit 1; fi',
+    'grep -q "ERROR: missing SHA-256 digest for userdata-flame-arch.simg.zst in SHA256SUMS.txt" "$TMP/err"',
+  ].join("\n");
+  const run =
+    process.platform === "win32"
+      ? spawnSync("wsl", ["bash", "-s"], { input: harness, encoding: "utf8" })
+      : spawnSync("bash", ["-s"], { input: harness, encoding: "utf8" });
+  expect(run.status, `stderr:\n${run.stderr}`).toBe(0);
+});

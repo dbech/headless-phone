@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { rootfsForDistro, type ReleaseSummary } from "../api/releases";
 import {
   buildFlashPyCliCommands,
   buildFlashPyNodeYaml,
@@ -9,12 +10,13 @@ import { validateHeadlessConfig, type HeadlessConfig } from "../config/schema";
 import { buildNoCloudSeed } from "../config/seed";
 import type { SlotName } from "../fastboot/guardrails";
 import {
+  DISTRO_LABELS,
   getEffectiveVerificationStatus,
   supportsFrigateInternalCamera,
   supportsFrigatePreset,
   type DeviceProfile,
 } from "../types/devices";
-import { detectLocalUserdataFormat, type ImageSelectionState } from "../types/image-selection";
+import { detectLocalUserdataFormat, findSelectedRelease, type ImageSelectionState } from "../types/image-selection";
 import { CopyButton } from "./ui";
 
 function downloadTextFile(filename: string, content: string): void {
@@ -32,6 +34,8 @@ interface Props {
   device: DeviceProfile;
   config: HeadlessConfig;
   imageSelection: ImageSelectionState;
+  releases?: ReleaseSummary[];
+  releasesLoading?: boolean;
   targetSlot: SlotName;
   slotConfirmed?: boolean;
   frigateSupported: boolean;
@@ -46,6 +50,8 @@ export function CliExportDialog({
   device,
   config,
   imageSelection,
+  releases = [],
+  releasesLoading = false,
   targetSlot,
   slotConfirmed = false,
   frigateSupported,
@@ -164,24 +170,40 @@ export function CliExportDialog({
   const experimentalArchSelection =
     distro === "arch" && getEffectiveVerificationStatus(device, distro) === "experimental";
   const requireExplicitTestSlot =
-    !device.preferDefaultSlot && experimentalArchSelection &&
-    !slotConfirmed;
-  const commands = open
-    ? buildFlashPyCliCommands({
-        device: device.codename,
-        distro,
-        slot: requireExplicitTestSlot ? null : targetSlot,
-        customize,
-        vbmetaMode,
-        customVbmetaFileName,
-        includeUserdata: !bootOnly,
-        avbHashFooter: device.avbHashFooter,
-        experimentalDistro: experimentalArchSelection,
-        sourceMode: imageSelection.mode,
-        local: localCliInfo,
-        kismetPostBootCommand,
-      })
-    : "";
+    !device.preferDefaultSlot && distro === "arch" && !slotConfirmed;
+  const releaseUnavailableMsg = useMemo(() => {
+    if (imageSelection.mode !== "release" || bootOnly) return null;
+    const rel = findSelectedRelease(releases, device, imageSelection.selectedReleaseTag);
+    const bundle = rel?.devices[device.codename] ?? null;
+    if (rel && bundle?.bootBundle && !rootfsForDistro(bundle, distro)) {
+      return distro === "arch"
+        ? `Release ${rel.tag} does not include an Arch Linux ARM rootfs for ${device.codename}. Build one locally with "rootfs/build.sh --distro arch ${device.codename}" and switch to "Use local image files" to generate flash commands.`
+        : `Release ${rel.tag} does not include a ${DISTRO_LABELS[distro]} rootfs for ${device.codename}. Choose boot images only or switch to "Use local image files".`;
+    }
+    if (distro === "arch" && (!rel || !bundle?.bootBundle || !rootfsForDistro(bundle, distro))) {
+      return releasesLoading && releases.length === 0
+        ? "Loading release metadata…"
+        : `No published GitHub Release includes an Arch Linux ARM rootfs for ${device.codename} yet. Build one locally with "rootfs/build.sh --distro arch ${device.codename}" and switch to "Use local image files" to generate flash commands.`;
+    }
+    return null;
+  }, [imageSelection.mode, imageSelection.selectedReleaseTag, releases, releasesLoading, device, bootOnly, distro]);
+  const commands =
+    open && !releaseUnavailableMsg
+      ? buildFlashPyCliCommands({
+          device: device.codename,
+          distro,
+          slot: requireExplicitTestSlot ? null : targetSlot,
+          customize,
+          vbmetaMode,
+          customVbmetaFileName,
+          includeUserdata: !bootOnly,
+          avbHashFooter: device.avbHashFooter,
+          experimentalDistro: experimentalArchSelection,
+          sourceMode: imageSelection.mode,
+          local: localCliInfo,
+          kismetPostBootCommand,
+        })
+      : "";
 
   return (
     <dialog ref={ref} className="sheet m-auto" aria-labelledby="cli-export-title" onClose={onClose}>
@@ -200,7 +222,13 @@ export function CliExportDialog({
             Flash from a terminal with <code>tools/flash.py</code> from the repository. Use this in browsers without WebUSB.
           </p>
 
-          <ExportBlock title="Commands" text={commands} />
+          {releaseUnavailableMsg ? (
+            <p role="alert" className="text-sm text-warn">
+              {releaseUnavailableMsg}
+            </p>
+          ) : (
+            <ExportBlock title="Commands" text={commands} />
+          )}
 
           {customize ? (
             validation.valid && nodeYaml ? (

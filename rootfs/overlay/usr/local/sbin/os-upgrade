@@ -5174,6 +5174,11 @@ def cmd_check(ctx: UpdateContext, args: argparse.Namespace) -> int:
     print(f"System bundle     : {report['assets']['system_bundle'] or 'MISSING'}")
     print(f"Checksums         : {report['assets']['checksums'] or 'MISSING'}")
     print(f"Update available  : {'yes' if report['update_available'] else 'no (up to date)'}")
+    if read_distro(ctx) == "arch" and report["assets"]["system_bundle"] is None:
+        print(
+            "Note              : Arch Linux ARM bundles are not published in GitHub Releases yet; "
+            "update with --bundle-dir or --system-bundle."
+        )
     return 0
 
 

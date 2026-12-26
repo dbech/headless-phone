@@ -104,9 +104,15 @@ for tree in "$REPO_ROOT/rootfs/overlay" "$HERE/overlay" "$DEVICE_DIR/overlay" "$
       --exclude='./etc/systemd/system/apt-repo-sync.service' --exclude='./usr/local/sbin/apt-repo-sync' -cf - . |
     tar --keep-directory-symlink --no-same-owner -C "$overlay" -xf -
 done
-mapfile -t device_services < <(overlay_services "$DEVICE_DIR/overlay")
-for svc in "${device_services[@]}"; do
-  bundle_args+=(--enable-service "$svc")
+declare -A seen_device_services=()
+device_services=()
+for svc_tree in "$DEVICE_DIR/overlay" "$DEVICE_DIR/arch/overlay"; do
+  while IFS= read -r svc; do
+    [[ -n "$svc" && -z "${seen_device_services[$svc]+x}" ]] || continue
+    seen_device_services[$svc]=1
+    device_services+=("$svc")
+    bundle_args+=(--enable-service "$svc")
+  done < <(overlay_services "$svc_tree")
 done
 stage_device_config
 if [[ -f "$CONF_STAGE/90-headless-vendor-fw.conf" ]]; then
@@ -131,6 +137,9 @@ for list in packages services; do
     cat "$DEVICE_DIR/arch/$list.txt" >> "$stage/$list.txt"
   fi
 done
+if (( ${#device_services[@]} )); then
+  printf '%s\n' "${device_services[@]}" >> "$stage/services.txt"
+fi
 for recipe in "$DEVICE_DIR"/arch/packages/*/PKGBUILD; do
   cp -R "${recipe%/*}" "$stage/packages/"
 done
@@ -147,7 +156,10 @@ fi
 # Never trust a downloaded or cached archive until its detached signature verifies.
 key="$HERE/keys/alarm-builder.asc"
 mkdir -m700 "$work/gpg"
-fingerprint="$(gpg --homedir "$work/gpg" --batch --with-colons --show-keys "$key" |
+key_colons="$(gpg --homedir "$work/gpg" --batch --with-colons --show-keys "$key")"
+pub_count="$(printf '%s\n' "$key_colons" | awk -F: '/^pub:/{n++} END{print n+0}')"
+[[ "$pub_count" == 1 ]] || die "expected exactly 1 primary key in ALARM signing keyring (got $pub_count)"
+fingerprint="$(printf '%s\n' "$key_colons" |
   awk -F: '/^pub:/{primary=1} /^fpr:/ && primary {print $10; primary=0}')"
 [[ "$fingerprint" == 68B3537F39A313B3E574D06777193F152BDBE6A6 ]] || die "unexpected ALARM signing key"
 gpg --batch --dearmor < "$key" > "$work/alarm.gpg"
