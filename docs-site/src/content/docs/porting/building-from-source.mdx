@@ -5,7 +5,7 @@ description: Reproduce kernel, Android Header v4 boot images, Debian 13 arm64 ro
 
 import { Aside, Steps, Tabs, TabItem } from '@astrojs/starlight/components';
 
-Every official release artifact is built reproducibly from source using three scripts — `kernel/build.sh`, `initramfs/build.sh`, and `rootfs/build.sh` — plus `rootfs/build_system_bundle.py` for on-device OTA bundles.
+Every official release artifact is built reproducibly from source using `kernel/build.sh`, `initramfs/build.sh`, and `rootfs/build.sh` — plus native Debian `.deb` (`packages/{system,device,kernel,btop}/build-deb.sh`) and Arch `.pkg.tar.zst` (`packages/{system,device,kernel,btop}/build-arch-pkg.sh`) package builders.
 
 ## Host Requirements (Linux)
 
@@ -48,14 +48,14 @@ Every official release artifact is built reproducibly from source using three sc
 
        Resolves the strict transitive `depmod` closure of `devices/<device>/modules.boot` + USB NIC/ACM modules, builds the BusyBox Stage 1 initramfs, validates image sizes against `<PART>_PARTITION_SIZE`, checks headers with `unpack_bootimg`, and outputs matched Header v4 partitions (`boot.img`, `vendor_boot.img`, `dtbo.img` on GS101; plus `init_boot.img` and `vendor_kernel_boot.img` with 130 Stage-1 modules on `rango`), `boot-manifest.json`, and `modules-<kver>.tar.zst` under `out/<device>/boot/`.
 
-    3. **Build the secret-free Debian 13 arm64 + Docker rootfs & OTA system bundle**
+    3. **Build the secret-free Debian 13 arm64 + Docker rootfs & native `.deb` packages**
 
        ```bash
        rootfs/build.sh raven
        # rootfs/build.sh rango
        ```
 
-       Compiles the pure-C arm64 hardware shims/workers (`tools/{tpu,camera,gpu,sensors,gnss}/build.sh` on `gs101`, `tools/{tpu,lm,gpu}/build.sh` on Tensor G5 `lga`) and Pixel-aware `btop` (supporting GS101 Mali/Abrolhos and Tensor G5 PowerVR/Buenos/ODPM/`BIG_MID`), bootstraps Debian `trixie` + pinned Docker CE (verifying Docker's GPG key SHA-256), strips SSH host keys and `/etc/machine-id`, packages `headless-phone-system-<device>.tar.zst` via `rootfs/build_system_bundle.py`, pre-seeds `/var/lib/headless-phone/installed-system-manifest.json`, and writes `rootfs-<device>.ext4` + sparse `userdata-<device>.simg` under `out/<device>/rootfs/`.
+       Builds the native Debian packages (`headless-phone-system`, `headless-phone-device-<codename>` with pure-C arm64 hardware shims/workers from `tools/*/build.sh`, versioned + metapackage `headless-phone-kernel-<codename>` from `out/<device>/boot/`, and Pixel-aware `btop`), bootstraps Debian `trixie` + pinned Docker CE (verifying Docker's GPG key SHA-256), installs all 5 packages via `HEADLESS_SKIP_BOOT_FLASH=1 dpkg -i`, strips SSH host keys and `/etc/machine-id`, stages the built `.deb`s + `SHA256SUMS.txt` under `out/<device>/rootfs/debs/`, and writes `rootfs-<device>.ext4` + sparse `userdata-<device>.simg` under `out/<device>/rootfs/`.
 
     </Steps>
   </TabItem>
@@ -87,7 +87,7 @@ Every official release artifact is built reproducibly from source using three sc
        rootfs/build.sh pdx223
        ```
 
-       Skips GS101-only bionic C shims (`BUILD_*_RUNTIME=0`), installs `EXTRA_ROOTFS_PACKAGES` (`firmware-qcom-soc`, `firmware-atheros`, `firmware-mediatek`, `wireless-regdb`, `protection-domain-mapper`, `qrtr-tools`, `bluez`, `rmtfs`, `tqftpserv`, `libqmi-utils`, `i2c-tools`), keeps `rmtfs.service` disabled by default (`DISABLE_SERVICES="rmtfs.service"`), writes `QCOM_FIRMWARE_SUBDIR` and `QCOM_AUDIOREACH_TPLG` into `/etc/headless-phone/vendor.conf` for boot-time zero-blob PIL/GPU/BT/AudioReach staging by `mount-vendor.service`, and outputs `rootfs-pdx223.ext4`, `userdata-pdx223.simg`, and `headless-phone-system-pdx223.tar.zst` under `out/pdx223/rootfs/`.
+       Skips GS101-only bionic C shims (`BUILD_*_RUNTIME=0`), builds and installs `headless-phone-system`, `headless-phone-device-pdx223`, `headless-phone-kernel-pdx223`, and `btop` alongside `EXTRA_ROOTFS_PACKAGES` (`firmware-qcom-soc`, `firmware-atheros`, `firmware-mediatek`, `wireless-regdb`, `protection-domain-mapper`, `qrtr-tools`, `bluez`, `rmtfs`, `tqftpserv`, `libqmi-utils`, `i2c-tools`), keeps `rmtfs.service` disabled by default (`DISABLE_SERVICES="rmtfs.service"`), writes `QCOM_FIRMWARE_SUBDIR` and `QCOM_AUDIOREACH_TPLG` into `/etc/headless-phone/vendor.conf` for boot-time zero-blob PIL/GPU/BT/AudioReach staging by `mount-vendor.service`, and outputs `rootfs-pdx223.ext4`, `userdata-pdx223.simg`, and `debs/*.deb` under `out/pdx223/rootfs/`.
 
     </Steps>
   </TabItem>
@@ -112,14 +112,15 @@ The output goes to `out/xun/rootfs-arch/`:
 |---|---|
 | `rootfs-xun-arch.ext4` | Raw image, for flashing with Wi-Fi or SSH settings |
 | `userdata-xun-arch.simg` | Sparse image |
-| `headless-phone-system-xun-arch.tar.zst` | System bundle for [`os-upgrade`](/operations/ota-updates/) |
+| `pkgs/*.pkg.tar.zst` + `pkgs/SHA256SUMS.txt` | Built native Pacman packages (`headless-phone-system`, `headless-phone-device-xun`, versioned + metapackage `headless-phone-kernel-xun`, and `headless-btop`) |
 | `pacman-manifest-xun-arch.tsv` | Installed packages with version and license |
-| `SOURCES-AND-LICENSES-rootfs-xun-arch.txt` | Source and license report |
-| `rootfs-arch-local-source-xun.tar.zst` | Sources of the packages built locally |
+| `SOURCES-AND-LICENSES-rootfs-xun-arch.txt` | Complete license policy, archive SHA-256s, and installed package manifest |
+| `rootfs-arch-source-xun.tar` | Complete corresponding source archive for all local, copyleft, and custom-license packages (`-partNN.tar` if split under 2 GiB) |
 
-- **Host tools:** `unshare`, `gpg`, `gpgv`, `curl`, `git`, `zstd`, `python3`, `mkfs.ext4` and `img2simg`, an arm64 C compiler (`gcc` on aarch64 or `aarch64-linux-gnu-gcc` on x86_64) when building Pixel pure-Bionic workers (`BUILD_*_RUNTIME=1`), and on x86_64 also `qemu-user-static` with `binfmt_misc`. No `mmdebstrap` is needed.
+- **Host tools:** `unshare`, `gpg`, `gpgv`, `curl`, `git`, `mercurial` (`hg`, required for upstream `hg+` sources such as `nss`), `zstd`, `python3`, `mkfs.ext4` and `img2simg`, an arm64 C compiler (`gcc` on aarch64 or `aarch64-linux-gnu-gcc` on x86_64) when building Pixel pure-Bionic workers (`BUILD_*_RUNTIME=1`), and on x86_64 also `qemu-user-static` with `binfmt_misc`. No `mmdebstrap` or host `makepkg` is needed for `headless-phone-{system,device,kernel}` packages.
 - **Supply chain:** the build downloads the Arch Linux ARM tarball and checks its signature against the pinned key in `rootfs/arch/keys/alarm-builder.asc` before it unpacks anything. `pacman` checks every package signature. Local PKGBUILDs pin their git sources to a commit and list the SHA-256 of every local file.
-- **Included runtimes & telemetry:** Pixel pure-Bionic workers/shims (`BUILD_*_RUNTIME`, enabled by default on `gs101`/`lga`) are packaged into both the ext4 image and `headless-phone-system-<device>-arch.tar.zst`. Pixel/SM8150-aware `headless-btop` (`INSTALL_BTOP=1`, default) is built and installed as a `pacman` package inside the ext4 image, and `pacman-repo-sync.service` configures the signed `[headless-phone]` Pacman repository (`https://dbech.github.io/headless-phone/pacman/$arch`) for subsequent `pacman -Syu` upgrades; set `INSTALL_BTOP=0` to skip building `btop` during fast local iterations.
+- **Complete corresponding source archival:** `rootfs/arch/build.sh` runs `rootfs/arch/collect_arch_sources.py --mode full` (`COLLECT_ARCH_SOURCES=1`, default) after building the ext4 image, strictly classifying libalpm licenses (failing closed on missing or unparseable licenses), preferring exact-version commits in `archlinuxarm/PKGBUILDs` before upstream Arch GitLab tags / `sources.archlinux.org`, verifying every upstream tarball and VCS snapshot against PKGBUILD checksums, and packing deterministic `rootfs-arch-source-<device>*.tar` archive(s) under GitHub's 2 GiB asset limit. Set `COLLECT_ARCH_SOURCES=0` only for fast offline local iteration (never redistribute images built with `COLLECT_ARCH_SOURCES=0`).
+- **Included native packages, runtimes & telemetry:** `rootfs/arch/build.sh` builds and installs `headless-phone-system` (`any`), `headless-phone-device-<device>` (`aarch64`, including Pixel pure-Bionic workers/shims when `BUILD_*_RUNTIME=1`), versioned + metapackage `headless-phone-kernel-<device>` (`aarch64`, with `boot-ctl` hooks), and Pixel/SM8150-aware `headless-btop` (`INSTALL_BTOP=1`, default). `headless-phone-system` ships `/etc/pacman.d/headless-phone.conf` pointing to `https://repo.headless-phone.funnyhat.club/pacman/$arch` and the keyring under `/usr/share/pacman/keyrings/headless-phone.{gpg,-trusted}` (populated on first boot by `pacman-init.service`) so `sudo pacman -Syu` keeps everything updated natively; set `INSTALL_BTOP=0` to skip building `btop` during fast local iterations.
 - **Not reproducible bit for bit:** Arch is a rolling release, so a later build contains newer packages.
 
 ## Build Environment Variables
@@ -160,19 +161,20 @@ The output goes to `out/xun/rootfs-arch/`:
 | `ALARM_URL` | dotsrc.org mirror | Arch only. Another mirror or a local `file://` copy of the root tarball, with its `.sig` next to it. The signature is always checked. |
 | `INSTALL_DOCKER` | `1` | Set `0` to build a slim rootfs without Docker Engine. |
 | `INSTALL_BTOP` | `1` | Set `0` to skip building and installing Pixel/SM8150-aware `btop` (supported on both Debian and Arch). |
+| `COLLECT_ARCH_SOURCES` | `1` | Arch only. `1` (default) resolves, checksum-verifies, and packages complete GPL/copyleft corresponding sources into `rootfs-arch-source-<device>*.tar`. Set `0` (`--mode local-only`) only for fast offline local iteration (not for redistribution). |
 | `BOOTSTRAP_MODE` | `auto` | `auto` (`root` if UID 0 else `unshare`), `unshare`, or `root`. |
 | `ROOTFS_SIZE` | `2048M` (`3584M` on Arch) | Initial ext4 image size (expanded online to fill `userdata` on first boot). |
 | `DEFAULT_USER` / `DEFAULT_PASS` | `admin` / `headless` | Default admin credentials (`<= v0.6.0` used `pixel`; override at flash time via `cloud-init`). |
 | `BUILD_{TPU,CAMERA,GPU,SENSORS,GNSS}_RUNTIME` | `1` on `gs101`/`lga`, `0` otherwise | Toggle compiling pure-C arm64 bionic shims & workers. |
 | `BUILD_{LM,VPU,GXP}_RUNTIME` | `1` on `lga`, `0` otherwise | Toggle compiling Tensor G5 LiteRT-LM, WAVE6 VPU, and GXP Aurora DSP workers & shims. |
 | `EXTRA_ROOTFS_PACKAGES` / `QCOM_FIRMWARE_SUBDIR` | *(from `device.env`)* | Extra Debian packages installed in the rootfs and Qualcomm firmware staging subdirectory written to `/etc/headless-phone/vendor.conf` for `mount-vendor.service`. |
-| `HEADLESS_VERSION` / `GITHUB_SHA` | Auto from git | Version metadata embedded into `installed-system-manifest.json` and `headless-phone-system-<device>.tar.zst`. |
+| `HEADLESS_VERSION` / `GITHUB_SHA` | Auto from git | Version metadata embedded into the built native `.deb` / `.pkg.tar.zst` packages (`headless-phone-{system,device-<device>,kernel-<device>}`). |
 
-## Package Repositories & Automated `btop` Updates
+## Package Repositories (Cloudflare R2) & Automated `btop` Updates
 
-GitHub Pages (`https://dbech.github.io/headless-phone/`) serves both the Debian APT repository (`/apt/`) and the Arch Linux ARM Pacman repository (`/pacman/aarch64/`) from a single atomic deployment built by `.github/workflows/apt-repo.yml` using the `APT_GPG_PRIVATE_KEY` repository secret.
+Cloudflare R2 fronted by `repo-worker/` (`https://repo.headless-phone.funnyhat.club/`) serves both the Debian APT repository (`/apt/`) and the Arch Linux ARM Pacman repository (`/pacman/aarch64/`) with zero-PII Cloudflare Workers Analytics Engine download metrics (`apt/repo_usage.py`), published atomically via 3-phase SigV4 uploads (`apt/publish_r2.py`) by `.github/workflows/apt-repo.yml` (and tagged release kernel uploads in `.github/workflows/ci.yml`) using the `APT_GPG_PRIVATE_KEY` and Cloudflare R2 repository secrets.
 
-- **Initial repository bootstrap:** Both repositories fail closed if the live URL returns HTTP 404. On a first-time Pacman rollout (while APT is already live), run **Package Repositories (APT & Pacman arm64)** once via `workflow_dispatch` with `bootstrap_pacman=true` (`bootstrap=false`). On a fork hosting its own GitHub Pages repositories, first point the repository URLs in `.github/workflows/apt-repo.yml`, `rootfs/overlay/etc/headless-phone/apt/headless-phone.sources`, and `rootfs/arch/overlay/etc/headless-phone/pacman/headless-phone.conf` at your Pages URL and commit your own `headless-phone.asc` / `headless-phone-trusted` public key, then run once with both `bootstrap=true` and `bootstrap_pacman=true`. Both flags refuse to run once the live repository exists.
+- **Initial repository bootstrap:** Both repositories fail closed if the live URL returns HTTP 404. On a first-time Pacman rollout (while APT is already live on R2), run **Package Repositories (APT & Pacman / Cloudflare R2)** once via `workflow_dispatch` with `bootstrap_pacman=true` (`bootstrap=false`). On a fork hosting its own R2 repositories, set `APT_REPO_URL`, `PACMAN_REPO_URL`, and `R2_BUCKET` repository variables (plus `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, and `APT_GPG_PRIVATE_KEY` secrets), commit your own `headless-phone.asc` / `headless-phone-trusted` public key, and run once with both `bootstrap=true` and `bootstrap_pacman=true`. Both flags refuse to run once the live repository exists.
 - **Automated upstream `btop` updates:** `.github/workflows/btop-upstream-update.yml` checks `aristocratos/btop` daily, verifies patches and arm64 Debian + Arch builds in an unprivileged read-only job, and opens a PR from a separate write-scoped job (or a deduplicated issue if patches/builds fail). Enable **Allow GitHub Actions to create and approve pull requests** in repo Settings → Actions → General, and optionally configure a `BTOP_UPDATE_PR_TOKEN` secret if you want `pull_request` workflows to trigger automatically on bot-created PRs.
 
 ## Running the Test Suite
@@ -192,5 +194,5 @@ python3 -m unittest discover -s tests -p "test_*.py" -v
 
 - **Original repository files:** `AGPL-3.0-only`
 - **Kernel patches (`kernel/patches/`, `devices/<codename>/patches/`):** `GPL-2.0-only`
-- **Published releases & manual Debian CI artifacts:** Every GitHub Release (`v*` tag) and manual `workflow_dispatch` Debian CI artifact (`package_sources=true`) uploads matching source archives alongside binary assets (`kernel-source-<device>.tar.zst`, `busybox-source-<device>.tar.zst`, `e2fsprogs-source-<device>.tar.zst`, `rootfs-debian-source-<device>.tar`, `SOURCES-AND-LICENSES-*.txt`) and never redistributes proprietary Android `/vendor` or `super` binaries. Automatic PR and non-tag `master` CI runs are verification-only and upload build logs only.
-- **Arch Linux ARM images:** Not published yet. If you distribute one, you have to provide the complete corresponding source for the exact GPL and other copyleft packages in it, with patches and build scripts. The report and source archive from the build are a start, but they are not enough: Arch is a rolling release, so links to upstream PKGBUILDs soon point to other versions.
+- **Published releases & manual CI artifacts:** Every GitHub Release (`v*` tag) and manual `workflow_dispatch` CI build (`package_sources=true`) uploads matching source archives alongside binary assets (`kernel-source-<device>.tar.zst`, `busybox-source-<device>.tar.zst`, `e2fsprogs-source-<device>.tar.zst`, `rootfs-debian-source-<device>.tar`, `rootfs-arch-source-<device>.tar`, `SOURCES-AND-LICENSES-*.txt`) and never redistributes proprietary Android `/vendor` or `super` binaries. Automatic PR and non-tag `master` CI runs are verification-only and upload build logs only.
+- **Arch Linux ARM images:** Verified Arch devices (`raven`, `flame`) are published in GitHub Releases together with `rootfs-arch-source-<device>.tar` (or `-partNN.tar` if split below 2 GiB) and `SOURCES-AND-LICENSES-rootfs-<device>-arch.txt`, containing the exact-version PKGBUILDs, patches, and checksum-verified upstream sources for every locally built, copyleft-licensed, and custom/unrecognized-license package shipped in the image.

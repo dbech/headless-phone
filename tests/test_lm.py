@@ -484,10 +484,11 @@ class TestSourcesBuildAndOtaBundle(unittest.TestCase):
 
     def test_rootfs_build_and_ota_bundle_wiring(self) -> None:
         rootfs_sh = (REPO_ROOT / "rootfs" / "build.sh").read_text(encoding="utf-8")
-        self.assertIn('DEFAULT_LGA_RUNTIME="0"', rootfs_sh)
-        self.assertIn('BUILD_LM_RUNTIME="${BUILD_LM_RUNTIME:-${DEFAULT_LGA_RUNTIME}}"', rootfs_sh)
-        self.assertIn('tools/lm/build.sh', rootfs_sh)
-        self.assertIn('--lm-stage "${LM_STAGE}"', rootfs_sh)
+        device_deb_sh = (REPO_ROOT / "packages" / "device" / "build-deb.sh").read_text(encoding="utf-8")
+        self.assertIn("packages/device/build-deb.sh", rootfs_sh)
+        self.assertIn('"lm:${lga}"', device_deb_sh)
+        self.assertIn('tools/${rname}/build.sh', device_deb_sh)
+        self.assertIn('/usr/lib/headless-phone/${rname}', device_deb_sh)
 
         # Verify build_system_bundle collects all 10 headless-lm runtime files cleanly
         bb = _load_module("headless_build_bundle_lm_test", BUILD_BUNDLE_PATH)

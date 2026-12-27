@@ -426,6 +426,17 @@ class TestCloudInitEisdirShim(unittest.TestCase):
                     hci.run_cloud_init(argv=["--all-stages"], cloud_init_bin=str(elf))
                 mock_execv.assert_called_once_with(str(elf), [str(elf), "--all-stages"])
 
+            # Verify Debian dpkg-divert fallback (/usr/bin/cloud-init -> cloud-init-lite + /usr/bin/cloud-init.distrib)
+            divert_link = pathlib.Path(td) / "cloud-init"
+            divert_link.symlink_to(CLOUD_INIT_SHIM_PATH)
+            distrib = pathlib.Path(td) / "cloud-init.distrib"
+            distrib.write_text("import sys; sys.exit(0)\n", encoding="utf-8")
+            with (
+                mock.patch.object(hci, "CLOUD_INIT_BIN", str(divert_link)),
+                mock.patch.object(hci, "CLOUD_INIT_DISTRIB_BIN", str(distrib)),
+            ):
+                self.assertEqual(hci.run_cloud_init(argv=["--version"], cloud_init_bin=str(divert_link)), 0)
+
 
 class TestCloudInitFirstBootPackaging(unittest.TestCase):
     def test_systemd_dropins_and_script_are_lf_and_properly_wired(self) -> None:
@@ -451,9 +462,14 @@ class TestCloudInitFirstBootPackaging(unittest.TestCase):
         self.assertIn("read args <&3", hotplug_txt)
         self.assertIn("/usr/local/sbin/cloud-init-lite devel hotplug-hook $args", hotplug_txt)
 
-        build_txt = ROOTFS_BUILD_PATH.read_text(encoding="utf-8")
-        self.assertIn("/usr/local/sbin/cloud-init-lite", build_txt)
-        self.assertIn("ln -sf /usr/local/sbin/cloud-init-lite", build_txt)
+        sys_deb_txt = (REPO_ROOT / "packages" / "system" / "build-deb.sh").read_text(encoding="utf-8")
+        self.assertIn("dpkg-divert", sys_deb_txt)
+        self.assertIn("ln -sf /usr/sbin/cloud-init-lite /usr/bin/cloud-init", sys_deb_txt)
+
+        arch_build_txt = (REPO_ROOT / "rootfs" / "arch" / "build.sh").read_text(encoding="utf-8")
+        self.assertIn("/usr/bin/cloud-init-lite", arch_build_txt)
+        arch_mig_txt = (REPO_ROOT / "packages" / "migrate" / "headless_pacman_migrate.py").read_text(encoding="utf-8")
+        self.assertIn('"/usr/local/bin/cloud-init", "/usr/bin/cloud-init-lite"', arch_mig_txt)
 
         nocloud_cfg = REPO_ROOT / "rootfs" / "overlay" / "etc" / "cloud" / "cloud.cfg.d" / "90-headless-nocloud.cfg"
         self.assertNotIn(b"\r", nocloud_cfg.read_bytes())

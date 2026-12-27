@@ -14,6 +14,7 @@ RemainAfterExit=yes
 ExecStartPre=/bin/sh -c 'floor=$(stat -c %%Y /etc/headless-phone/distro 2>/dev/null || echo 0); now=$(date +%%s); if [ "$floor" -gt "$now" ]; then date -u -s "@$floor" >/dev/null; fi; rm -rf /etc/pacman.d/gnupg'
 ExecStart=/usr/bin/pacman-key --init
 ExecStart=/usr/bin/pacman-key --populate archlinuxarm
+ExecStart=/bin/sh -c 'if [ -f /usr/share/pacman/keyrings/headless-phone.gpg ]; then /usr/bin/pacman-key --populate headless-phone; fi'
 ExecStart=/usr/bin/touch /etc/pacman.d/gnupg/.populated
 
 [Install]

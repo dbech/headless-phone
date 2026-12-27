@@ -112,13 +112,14 @@ For `examples/frigate/`, test with `oriole`'s lenses (e.g., `--cameras rear,fron
 
 To promote `oriole` in `devices/oriole/device.env` and record `devices/oriole/hardware-verification.json` (see `docs/device-parity-checklist.md` Stages 6–7 and `AGENTS.md`):
 
-1. **Same-slot OTA apply + rollback:**
+1. **Same-slot kernel flash + rollback (`boot-ctl`):**
    ```bash
-   sudo os-upgrade apply --bundle-dir /path/to/oriole-bundle --slot-policy same-slot --require-checksums
+   # Install the built versioned + metapackage kernel .debs (or run `sudo apt full-upgrade`):
+   sudo dpkg -i headless-phone-kernel-oriole-*.deb headless-phone-kernel-oriole_*.deb
    sudo reboot
-   # After cold boot: verify 0 failed units, then roll back:
-   sudo os-upgrade rollback --reboot
-   # After cold boot: verify restored bundle and 0 failed units.
+   # After cold boot: verify 0 failed units and `sudo boot-ctl status`, then roll back:
+   sudo boot-ctl rollback --reboot
+   # After cold boot: verify restored kernel and 0 failed units.
    ```
 2. **Live Chromium WebUSB install:** Push the feature branch (still `experimental`) and run a real Chromium WebUSB install from the live HTTPS Cloudflare Pages preview build (`https://<branch>.headless-phone-web.pages.dev`), loading local `oriole` boot + rootfs bundles and verifying cold first boot + seeded SSH login.
 3. **Optional `devinfo` A/B boot-control qualification (only after both slots share the same bootloader):**

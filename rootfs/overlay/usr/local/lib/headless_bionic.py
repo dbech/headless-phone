@@ -115,6 +115,9 @@ _PROC_MOUNT_OCTAL_RE = re.compile(r"\\([0-7]{3})")
 def _load_vendor_lp_module() -> Any:
     candidates = [
         pathlib.Path(__file__).resolve().parent.parent / "sbin" / "mount-vendor",
+        pathlib.Path(__file__).resolve().parent.parent / "bin" / "mount-vendor",
+        pathlib.Path("/usr/sbin/mount-vendor"),
+        pathlib.Path("/usr/bin/mount-vendor"),
         pathlib.Path("/usr/local/sbin/mount-vendor"),
     ]
     for path in candidates:

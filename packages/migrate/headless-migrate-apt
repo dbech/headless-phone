@@ -1,0 +1,418 @@
+#!/usr/bin/env bash
+# One-time migration tool for existing Debian `<= v0.6.0` headless-phone devices
+# moving from `os-upgrade` tarballs to native APT-managed system, device, and
+# kernel packages hosted on Cloudflare R2 (`repo.headless-phone.funnyhat.club/apt`).
+#
+# Usage (run as root on an existing Debian headless-phone device):
+#   sudo headless-migrate-apt [--repo-url URL] [--suite trixie] [--dry-run] [--yes]
+
+set -euo pipefail
+
+REPO_URL="${APT_REPO_URL:-https://repo.headless-phone.funnyhat.club/apt}"
+SUITE="${DEBIAN_SUITE:-trixie}"
+EXPECTED_FPR="CE9A4C14318D039274287F5F8D7FA9A62ED518E0"
+DRY_RUN="0"
+ASSUME_YES="0"
+SKIP_KERNEL="0"
+
+usage() {
+  cat <<'EOF'
+Usage: sudo headless-migrate-apt [options]
+
+Migrate a <= v0.6.0 Debian headless-phone installation to native APT packages:
+  headless-phone-system, headless-phone-device-<codename>,
+  headless-phone-kernel-<codename>, and btop.
+
+Options:
+  --repo-url URL   Override APT repository URL (default: https://repo.headless-phone.funnyhat.club/apt)
+  --suite SUITE    Debian suite (default: trixie)
+  --skip-kernel    Migrate system + device packages only (skip kernel package)
+  --dry-run        Validate prerequisites and print planned actions without mutating system
+  -y, --yes        Non-interactive apt-get install
+  -h, --help       Show this help
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --repo-url) REPO_URL="${2:-}"; shift 2 ;;
+    --suite) SUITE="${2:-}"; shift 2 ;;
+    --skip-kernel) SKIP_KERNEL="1"; shift ;;
+    --dry-run) DRY_RUN="1"; shift ;;
+    -y|--yes) ASSUME_YES="1"; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "[headless-migrate-apt] ERROR: unknown argument '$1'" >&2; exit 2 ;;
+  esac
+done
+
+REPO_URL="${REPO_URL%/}"
+
+if [[ "${DRY_RUN}" != "1" && "$(id -u)" -ne 0 ]]; then
+  echo "[headless-migrate-apt] ERROR: must be run as root (re-run with sudo)" >&2
+  exit 1
+fi
+
+_restore_missing_stashed_conffiles() {
+  python3 - <<'PY' || true
+import json, os, pathlib, shutil
+state = pathlib.Path("/var/lib/headless-phone")
+scopes = {
+    "device": {
+        "/etc/headless-phone/device",
+        "/etc/headless-phone/device.conf",
+        "/etc/headless-phone/bootctrl.conf",
+        "/etc/headless-phone/vendor.conf",
+    },
+    "system": {
+        "/etc/apt/sources.list.d/headless-phone.sources",
+        "/etc/apt/preferences.d/90-headless-phone",
+        "/etc/ssh/sshd_config.d/90-headless-phone.conf",
+        "/etc/cloud/cloud.cfg.d/90-headless-nocloud.cfg",
+    },
+}
+for scope, allowed in scopes.items():
+    mp = state / f"pre-apt-conffiles-{scope}.json"
+    if not mp.is_file():
+        continue
+    sdir = state / "pre-apt-conffiles" / scope
+    try:
+        saved = json.loads(mp.read_text(encoding="utf-8"))
+    except Exception:
+        continue
+    if not isinstance(saved, dict):
+        continue
+    for orig_abs, entry in saved.items():
+        if orig_abs not in allowed:
+            continue
+        if isinstance(entry, str):
+            sname = entry
+        elif isinstance(entry, dict):
+            sname = entry.get("stash")
+        else:
+            continue
+        if not isinstance(sname, str) or "/" in sname or sname in ("", ".", ".."):
+            continue
+        sp = sdir / sname
+        dp = pathlib.Path(orig_abs)
+        if sp.is_file() and not sp.is_symlink() and not dp.exists() and not dp.is_symlink():
+            dp.parent.mkdir(parents=True, exist_ok=True)
+            tmp = dp.parent / f".{dp.name}.{os.getpid()}.tmp"
+            shutil.copy2(sp, tmp)
+            with tmp.open("rb") as fh:
+                os.fsync(fh.fileno())
+            os.replace(tmp, dp)
+            try:
+                dfd = os.open(str(dp.parent), os.O_RDONLY)
+                try:
+                    os.fsync(dfd)
+                finally:
+                    os.close(dfd)
+            except OSError:
+                pass
+PY
+}
+
+# Recover any missing conffiles left behind by an interrupted pre-adoption stash
+# before reading /etc/headless-phone/device.
+if [[ "${DRY_RUN}" != "1" ]]; then
+  _restore_missing_stashed_conffiles
+fi
+
+DISTRO="debian"
+if [[ -f /etc/headless-phone/distro ]]; then
+  DISTRO="$(tr -d ' \t\r\n' < /etc/headless-phone/distro)"
+fi
+if [[ "${DISTRO}" != "debian" ]]; then
+  echo "[headless-migrate-apt] ERROR: this migration tool is for Debian only (detected distro='${DISTRO}')" >&2
+  exit 1
+fi
+
+if [[ ! -f /etc/headless-phone/device ]]; then
+  echo "[headless-migrate-apt] ERROR: missing /etc/headless-phone/device" >&2
+  exit 1
+fi
+DEVICE="$(tr -d ' \t\r\n' < /etc/headless-phone/device)"
+if ! [[ "${DEVICE}" =~ ^[a-z0-9][a-z0-9._-]*$ ]]; then
+  echo "[headless-migrate-apt] ERROR: invalid device codename '${DEVICE}'" >&2
+  exit 1
+fi
+
+# Refuse migration if any unresolved legacy os-upgrade or native boot-ctl A/B recovery journal
+# is present, giving state-appropriate instructions (never directing native boot-ctl A/B journals
+# to the retired os-upgrade command).
+for _j in /var/lib/headless-phone/pending-rollback.json /var/lib/headless-phone/pending-slot-switch.json; do
+  if [[ -e "${_j}" || -L "${_j}" ]]; then
+    echo "[headless-migrate-apt] ERROR: unresolved legacy os-upgrade recovery journal detected (${_j}); finish or roll back with \`sudo os-upgrade rollback\` and reboot before migrating to native APT packages." >&2
+    exit 1
+  fi
+done
+if [[ -e /var/lib/headless-phone/pending-update.json || -L /var/lib/headless-phone/pending-update.json ]]; then
+  _PENDING_KIND="$(python3 - <<'PY' 2>/dev/null || echo legacy
+import json, pathlib
+p = pathlib.Path("/var/lib/headless-phone/pending-update.json")
+if p.is_symlink() or not p.is_file():
+    print("legacy")
+else:
+    try:
+        obj = json.loads(p.read_text(encoding="utf-8"))
+    except Exception:
+        print("legacy")
+    else:
+        if isinstance(obj, dict) and obj.get("policy") == "inactive-ab" and "slot_policy" not in obj:
+            st = str(obj.get("status") or "unknown").strip() or "unknown"
+            if st == "switching":
+                rec_boot = str(obj.get("boot_id") or "").strip() or None
+                try:
+                    cur_boot = pathlib.Path("/proc/sys/kernel/random/boot_id").read_text(encoding="utf-8").strip() or None
+                except OSError:
+                    cur_boot = None
+                if (not rec_boot) or (not cur_boot) or (rec_boot == cur_boot):
+                    print("native:switching-same-boot")
+                else:
+                    print("native:switching-prev-boot")
+            else:
+                print(f"native:{st}")
+        else:
+            print("legacy")
+PY
+)"
+  if [[ "${_PENDING_KIND}" == native:* ]]; then
+    _PENDING_STATUS="${_PENDING_KIND#native:}"
+    case "${_PENDING_STATUS}" in
+      switched)
+        echo "[headless-migrate-apt] ERROR: a native boot-ctl A/B slot switch journal is present (/var/lib/headless-phone/pending-update.json, status=switched); inspect \`sudo boot-ctl status\`. If a switch to the other slot is still pending reboot, reboot into it (or run \`sudo boot-ctl rollback\`); if the device already rebooted and the bootloader fell back to the original slot, run \`sudo boot-ctl cleanup\` to reconcile the confirmed fallback journal; then re-run \`sudo headless-migrate-apt\` with your original options." >&2
+        ;;
+      writing)
+        echo "[headless-migrate-apt] ERROR: an interrupted native boot-ctl A/B flash is recorded (/var/lib/headless-phone/pending-update.json, status=writing); the inactive target slot is incomplete so \`boot-ctl rollback\` cannot target it. Inspect \`sudo boot-ctl status\`, address the flash failure cause, then retry the interrupted inactive-slot flash explicitly with \`sudo boot-ctl flash --slot-policy inactive-ab --pending\` or \`sudo boot-ctl flash --slot-policy inactive-ab --boot-dir <dir>\` (pass \`--allow-overwrite-android\` only after \`boot-ctl status\` confirms the inactive slot is the incomplete headless-phone target rather than stock Android), reboot once switched, then re-run \`sudo headless-migrate-apt\` with your original options." >&2
+        ;;
+      switching-same-boot)
+        echo "[headless-migrate-apt] ERROR: an unconfirmed native boot-ctl A/B slot switch from this boot session is recorded (/var/lib/headless-phone/pending-update.json, status=switching); \`boot-ctl rollback\` is refused until a reboot confirms on-disk slot state. Reboot first, inspect \`sudo boot-ctl status\` (and run \`sudo boot-ctl rollback\` or \`sudo boot-ctl cleanup\` if needed after reboot), then re-run \`sudo headless-migrate-apt\` with your original options." >&2
+        ;;
+      switching-prev-boot)
+        echo "[headless-migrate-apt] ERROR: an unresolved native boot-ctl A/B slot switch journal from a previous boot is present (/var/lib/headless-phone/pending-update.json, status=switching); inspect \`sudo boot-ctl status\`, reconcile with \`sudo boot-ctl cleanup\` if no switch is pending (or run \`sudo boot-ctl rollback\` if needed), then re-run \`sudo headless-migrate-apt\` with your original options." >&2
+        ;;
+      *)
+        echo "[headless-migrate-apt] ERROR: an unresolved native boot-ctl A/B recovery journal is present (/var/lib/headless-phone/pending-update.json, status=${_PENDING_STATUS}); inspect \`sudo boot-ctl status\` and resolve it before re-running \`sudo headless-migrate-apt\` with your original options." >&2
+        ;;
+    esac
+    exit 1
+  fi
+  echo "[headless-migrate-apt] ERROR: unresolved legacy/unrecognized recovery journal detected (/var/lib/headless-phone/pending-update.json); finish or roll back with \`sudo os-upgrade rollback\` and reboot before migrating to native APT packages." >&2
+  exit 1
+fi
+
+INSTALL_PKGS=(
+  "headless-phone-system"
+  "headless-phone-device-${DEVICE}"
+  "btop"
+)
+if [[ "${SKIP_KERNEL}" != "1" ]]; then
+  INSTALL_PKGS+=("headless-phone-kernel-${DEVICE}")
+fi
+
+echo "[headless-migrate-apt] Device   : ${DEVICE} (Debian ${SUITE})"
+echo "[headless-migrate-apt] Repo URL : ${REPO_URL}"
+echo "[headless-migrate-apt] Packages : ${INSTALL_PKGS[*]}"
+
+if [[ "${DRY_RUN}" == "1" ]]; then
+  echo "[headless-migrate-apt] DRY RUN: would fetch & verify GPG key (${EXPECTED_FPR}), configure /etc/apt/sources.list.d/headless-phone.sources, disable apt-repo-sync.service, and install: ${INSTALL_PKGS[*]}"
+  exit 0
+fi
+
+TMP_DIR="$(mktemp -d /tmp/headless-migrate-apt-XXXXXX)"
+APT_SUCCEEDED="0"
+REPO_BACKUP_ACTIVE="0"
+PRE_SYSTEM_PRESENT="0"
+REPO_BACKUP_DIR="${TMP_DIR}/repo-backup"
+WAS_APT_SYNC_ENABLED="0"
+REPO_BACKUP_PATHS=(
+  "/usr/share/keyrings/headless-phone.asc"
+  "/etc/apt/keyrings/headless-phone.asc"
+  "/etc/apt/sources.list.d/headless-phone.sources"
+  "/etc/apt/preferences.d/90-headless-phone"
+  "/etc/headless-phone/apt/disabled"
+)
+
+_is_system_pkg_present() {
+  local st=""
+  if command -v dpkg-query >/dev/null 2>&1; then
+    st="$(dpkg-query -W -f='${db:Status-Status}\n' headless-phone-system 2>/dev/null || true)"
+  fi
+  case "${st}" in
+    installed|unpacked|half-configured|half-installed|triggers-awaited|triggers-pending)
+      return 0
+      ;;
+  esac
+  return 1
+}
+
+_atomic_write_from_stdin() {
+  local mode="$1" dest="$2"
+  if [[ -d "${dest}" && ! -L "${dest}" ]]; then
+    echo "[headless-migrate-apt] ERROR: refusing to overwrite directory ${dest}" >&2
+    return 1
+  fi
+  local dir tmp
+  dir="$(dirname "${dest}")"
+  mkdir -p "${dir}"
+  tmp="$(mktemp "${dir}/.headless-migrate.XXXXXX")"
+  if ! (
+    chmod "${mode}" "${tmp}" &&
+    cat > "${tmp}" &&
+    mv -fT "${tmp}" "${dest}"
+  ); then
+    rm -f "${tmp}"
+    return 1
+  fi
+}
+
+_backup_repo_configs() {
+  mkdir -p "${REPO_BACKUP_DIR}"
+  if _is_system_pkg_present; then
+    PRE_SYSTEM_PRESENT="1"
+  fi
+  local idx=0 p
+  for p in "${REPO_BACKUP_PATHS[@]}"; do
+    if [[ -d "${p}" && ! -L "${p}" ]]; then
+      echo "[headless-migrate-apt] ERROR: unexpected directory at config path ${p}" >&2
+      exit 1
+    fi
+    if [[ -e "${p}" || -L "${p}" ]]; then
+      cp -a "${p}" "${REPO_BACKUP_DIR}/${idx}.bak"
+      printf 'present\n' > "${REPO_BACKUP_DIR}/${idx}.state"
+    else
+      printf 'absent\n' > "${REPO_BACKUP_DIR}/${idx}.state"
+    fi
+    idx=$((idx + 1))
+  done
+  if command -v systemctl >/dev/null 2>&1 && systemctl is-enabled -q apt-repo-sync.service 2>/dev/null; then
+    WAS_APT_SYNC_ENABLED="1"
+  fi
+  REPO_BACKUP_ACTIVE="1"
+}
+
+_restore_repo_configs() {
+  local idx=0 p st
+  for p in "${REPO_BACKUP_PATHS[@]}"; do
+    st="$(cat "${REPO_BACKUP_DIR}/${idx}.state" 2>/dev/null || true)"
+    if [[ "${st}" == "present" && ( -e "${REPO_BACKUP_DIR}/${idx}.bak" || -L "${REPO_BACKUP_DIR}/${idx}.bak" ) ]]; then
+      mkdir -p "$(dirname "${p}")"
+      rm -f "${p}"
+      cp -aT "${REPO_BACKUP_DIR}/${idx}.bak" "${p}" || true
+    elif [[ "${st}" == "absent" ]]; then
+      if [[ "${p}" == "/usr/share/keyrings/headless-phone.asc" ]] && _is_system_pkg_present; then
+        idx=$((idx + 1))
+        continue
+      fi
+      rm -f "${p}" || true
+    fi
+    idx=$((idx + 1))
+  done
+  if [[ "${WAS_APT_SYNC_ENABLED}" == "1" ]] && command -v systemctl >/dev/null 2>&1; then
+    systemctl enable apt-repo-sync.service >/dev/null 2>&1 || true
+  fi
+}
+
+_cleanup_on_exit() {
+  if [[ "${APT_SUCCEEDED}" != "1" ]]; then
+    _restore_missing_stashed_conffiles
+  fi
+  if [[ "${REPO_BACKUP_ACTIVE}" == "1" && "${APT_SUCCEEDED}" != "1" ]]; then
+    if [[ "${PRE_SYSTEM_PRESENT}" != "1" ]] && _is_system_pkg_present; then
+      echo "[headless-migrate-apt] NOTE: headless-phone-system is already unpacked/installed by dpkg; keeping the new APT repository configuration and signing key. Repair package state with \`sudo dpkg --configure -a\` (or \`sudo apt --fix-broken install\`), then re-run \`sudo headless-migrate-apt\` with your original options to ensure all migration packages are installed." >&2
+    else
+      echo "[headless-migrate-apt] Restoring previous APT repository configuration after aborted/failed migration..." >&2
+      _restore_repo_configs
+    fi
+  fi
+  rm -rf "${TMP_DIR}"
+}
+trap '_cleanup_on_exit' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+chmod 0700 "${TMP_DIR}"
+
+KEY_TMP="${TMP_DIR}/headless-phone.asc"
+if [[ -f /etc/apt/keyrings/headless-phone.asc ]]; then
+  cp /etc/apt/keyrings/headless-phone.asc "${KEY_TMP}"
+elif [[ -f /usr/share/keyrings/headless-phone.asc ]]; then
+  cp /usr/share/keyrings/headless-phone.asc "${KEY_TMP}"
+else
+  echo "[headless-migrate-apt] Fetching repository signing key from ${REPO_URL}/headless-phone.asc..."
+  curl -fsSL --retry 3 "${REPO_URL}/headless-phone.asc" -o "${KEY_TMP}"
+fi
+
+# Verify primary key fingerprint fail-closed before trusting the repository.
+GPG_HOME="${TMP_DIR}/gpg"
+mkdir -m 0700 "${GPG_HOME}"
+KEY_COLONS="$(gpg --homedir "${GPG_HOME}" --batch --with-colons --show-keys "${KEY_TMP}")"
+PUB_COUNT="$(printf '%s\n' "${KEY_COLONS}" | awk -F: '$1 == "pub" {n++} END {print n+0}')"
+if [[ "${PUB_COUNT}" != "1" ]]; then
+  echo "[headless-migrate-apt] ERROR: expected exactly 1 primary PGP key (got ${PUB_COUNT})" >&2
+  exit 1
+fi
+GOT_FPR="$(printf '%s\n' "${KEY_COLONS}" | awk -F: '$1 == "pub" {p=1; next} $1 == "fpr" && p {print $10; exit}')"
+if [[ "${GOT_FPR}" != "${EXPECTED_FPR}" ]]; then
+  echo "[headless-migrate-apt] ERROR: signing key fingerprint mismatch! got=${GOT_FPR}, want=${EXPECTED_FPR}" >&2
+  exit 1
+fi
+
+_backup_repo_configs
+install -d -m 0755 /usr/share/keyrings /etc/apt/sources.list.d /etc/apt/preferences.d
+_atomic_write_from_stdin 0644 /usr/share/keyrings/headless-phone.asc < "${KEY_TMP}"
+
+# Stop legacy apt-repo-sync from reverting headless-phone.sources back to GitHub Pages.
+if [[ -d /etc/headless-phone/apt ]]; then
+  _atomic_write_from_stdin 0644 /etc/headless-phone/apt/disabled < /dev/null
+fi
+if command -v systemctl >/dev/null 2>&1; then
+  systemctl disable apt-repo-sync.service >/dev/null 2>&1 || true
+fi
+
+_atomic_write_from_stdin 0644 /etc/apt/sources.list.d/headless-phone.sources <<EOF
+Types: deb
+URIs: ${REPO_URL}
+Suites: ${SUITE}
+Components: main
+Architectures: arm64
+Signed-By: /usr/share/keyrings/headless-phone.asc
+EOF
+
+_atomic_write_from_stdin 0644 /etc/apt/preferences.d/90-headless-phone <<'EOF'
+Package: btop
+Pin: release o=headless-phone
+Pin-Priority: 900
+EOF
+
+echo "[headless-migrate-apt] Updating APT package lists..."
+apt-get -o Acquire::Retries=3 update
+
+if [[ "${SKIP_KERNEL}" != "1" ]]; then
+  if ! apt-cache show "headless-phone-kernel-${DEVICE}" >/dev/null 2>&1; then
+    echo "[headless-migrate-apt] WARN: headless-phone-kernel-${DEVICE} is not published in ${REPO_URL} yet; migrating system + device packages only (install the kernel package once a v* release is published)." >&2
+    FILTERED_PKGS=()
+    for pkg in "${INSTALL_PKGS[@]}"; do
+      [[ "${pkg}" == "headless-phone-kernel-${DEVICE}" ]] && continue
+      FILTERED_PKGS+=("${pkg}")
+    done
+    INSTALL_PKGS=("${FILTERED_PKGS[@]}")
+  fi
+fi
+
+APT_FLAGS=(
+  -o Dpkg::Options::=--force-confdef
+  -o Dpkg::Options::=--force-confold
+)
+if [[ "${ASSUME_YES}" == "1" ]]; then
+  APT_FLAGS+=(-y)
+fi
+
+echo "[headless-migrate-apt] Installing headless-phone APT packages..."
+apt-get "${APT_FLAGS[@]}" install "${INSTALL_PKGS[@]}"
+APT_SUCCEEDED="1"
+
+echo "[headless-migrate-apt] Migration complete!"
+if [[ -f /var/run/reboot-required ]]; then
+  echo "[headless-migrate-apt] A reboot is required to activate the updated kernel (run: sudo reboot)."
+fi
+echo "[headless-migrate-apt] Going forward, keep everything updated with: sudo apt update && sudo apt upgrade"

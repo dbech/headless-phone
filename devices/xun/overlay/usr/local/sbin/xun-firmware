@@ -50,8 +50,13 @@ SOCINFO = {
 
 
 def load_mount_vendor():
-    sys.dont_write_bytecode = True  # no __pycache__ in /usr/local/sbin
-    loader = importlib.machinery.SourceFileLoader("mount_vendor", "/usr/local/sbin/mount-vendor")
+    sys.dont_write_bytecode = True  # no __pycache__ in /usr/sbin or /usr/local/sbin
+    mv_path = "/usr/local/sbin/mount-vendor"
+    for cand in ("/usr/sbin/mount-vendor", "/usr/bin/mount-vendor", "/usr/local/sbin/mount-vendor"):
+        if os.path.exists(cand):
+            mv_path = cand
+            break
+    loader = importlib.machinery.SourceFileLoader("mount_vendor", mv_path)
     module = importlib.util.module_from_spec(importlib.util.spec_from_loader("mount_vendor", loader))
     loader.exec_module(module)
     return module

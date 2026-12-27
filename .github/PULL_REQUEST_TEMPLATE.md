@@ -41,4 +41,4 @@
 - [ ] `devices/<codename>/hardware-verification.json` committed (top-level for Debian; `distros.arch` for Arch) with zero personal serials/IPs
 - [ ] `DEVICE_VERIFICATION_STATUS="verified"` (and/or `ARCH_VERIFICATION_STATUS="verified"`) updated in `devices/<codename>/device.env`
 - [ ] `web/scripts/sync-devices.mjs` updated (if needed) and `web/` checks (`pnpm run sync-devices`, `typecheck`, `test`, `test:browser`, `build`) passing
-- [ ] `README.md` and `docs-site/` tables/pages updated with zero stale experimental caveats; for Debian promotions, add `<codename>` to `DEVICES_JSON` in `.github/workflows/ci.yml` (Arch promotions keep `ARCH_DEVICES_JSON='[]'` and manual `workflow_dispatch` builds pending corresponding-source packaging)
+- [ ] `README.md` and `docs-site/` tables/pages updated with zero stale experimental caveats; add `<codename>` to `DEVICES_JSON` (Debian) or `ARCH_DEVICES_JSON` (Arch) in `.github/workflows/ci.yml`

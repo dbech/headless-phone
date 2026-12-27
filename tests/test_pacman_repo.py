@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Unit tests for the headless-phone static Pacman repository builder, GPG signing,
-pool immutability, rolling-toolchain recipe reuse, Arch overlay config, and pacman-repo-sync."""
+pool immutability, rolling-toolchain recipe reuse, and Arch overlay config."""
 
 from __future__ import annotations
 
@@ -42,6 +42,7 @@ def _create_synthetic_arch_pkg(
     arch: str = "aarch64",
     payload: bytes = b"#!/bin/sh\necho ok\n",
     ext: str = ".pkg.tar.zst",
+    extra_files: dict[str, bytes] | None = None,
 ) -> pathlib.Path:
     """Create a valid Arch .pkg.tar.zst (or .pkg.tar.gz) archive."""
     upver = pkgver.split("-", 1)[0]
@@ -64,11 +65,14 @@ def _create_synthetic_arch_pkg(
 
     tar_buf = io.BytesIO()
     with tarfile.open(fileobj=tar_buf, mode="w", format=tarfile.GNU_FORMAT) as tf:
-        for name, data, mode in (
+        entries: list[tuple[str, bytes, int]] = [
             (".PKGINFO", pkginfo, 0o644),
             (".MTREE", b"#mtree\n", 0o644),
             ("usr/bin/btop", payload, 0o755),
-        ):
+        ]
+        for rel_name, rel_bytes in sorted((extra_files or {}).items()):
+            entries.append((rel_name, rel_bytes, 0o644))
+        for name, data, mode in entries:
             ti = tarfile.TarInfo(name=name)
             ti.size = len(data)
             ti.mode = mode
@@ -207,7 +211,6 @@ class TestPacmanRepoBuilder(unittest.TestCase):
             )
 
             entries = self.mod.parse_db_archive((arch_dir / "headless-phone.db").read_bytes())
-            self.assertIn(("headless-btop", "1.4.8-5", "aarch64"), entries)
             e = entries[("headless-btop", "1.4.8-5", "aarch64")]
             self.assertEqual(e["filename"], pkg.name)
             self.assertEqual(e["sha256sum"], hashlib.sha256(pkg.read_bytes()).hexdigest())
@@ -223,6 +226,7 @@ class TestPacmanRepoBuilder(unittest.TestCase):
 
             html_txt = (out / "index.html").read_text(encoding="utf-8")
             self.assertIn(pkg.name, html_txt)
+            self.assertIn("https://repo.headless-phone.funnyhat.club/pacman", html_txt)
             self.assertIn("SigLevel = Required DatabaseRequired", html_txt)
 
     def test_duplicate_coordinates_and_mismatched_filename_rejected(self) -> None:
@@ -476,7 +480,7 @@ class TestPacmanRepoBuilder(unittest.TestCase):
         conf_text = pac_conf.read_text(encoding="utf-8")
         self.assertIn("[headless-phone]", conf_text)
         self.assertIn("SigLevel = Required DatabaseRequired", conf_text)
-        self.assertIn("Server = https://dbech.github.io/headless-phone/pacman/$arch", conf_text)
+        self.assertIn("Server = https://repo.headless-phone.funnyhat.club/pacman/$arch", conf_text)
 
         trust_text = pac_trust.read_text(encoding="utf-8").strip()
         if shutil.which("gpg") and os.name != "nt":
@@ -485,112 +489,501 @@ class TestPacmanRepoBuilder(unittest.TestCase):
         else:
             self.assertRegex(trust_text, r"^[0-9A-F]{40}:4:$")
 
-    def test_pacman_repo_sync_script_preservation_and_safety(self) -> None:
-        bash = shutil.which("bash")
-        if not bash or os.name == "nt":
-            self.skipTest("POSIX bash required to exercise pacman-repo-sync")
+    def test_any_and_aarch64_packages_and_max_kernel_versions_pruning(self) -> None:
+        ext = ".pkg.tar.zst" if shutil.which("zstd") else ".pkg.tar.gz"
+        with tempfile.TemporaryDirectory(prefix="pacman-kprune-") as td:
+            tmp = pathlib.Path(td)
+            def _kextra(kver: str, mod_bytes: bytes) -> dict[str, bytes]:
+                mod_sha = hashlib.sha256(
+                    b"F\0modules.dep\0" + hashlib.sha256(mod_bytes).hexdigest().encode("ascii") + b"\0"
+                ).hexdigest()
+                ko_sha = hashlib.sha256(b"").hexdigest()
+                return {
+                    f"usr/lib/modules/{kver}/modules.dep": mod_bytes,
+                    f"usr/lib/headless-phone/boot/{kver}/modules.sha256": (mod_sha + "\n").encode("ascii"),
+                    f"usr/lib/headless-phone/boot/{kver}/modules-ko.sha256": (ko_sha + "\n").encode("ascii"),
+                }
 
-        script = REPO_ROOT / "rootfs/arch/overlay/usr/local/sbin/pacman-repo-sync"
-        with tempfile.TemporaryDirectory(prefix="pacman-sync-test-") as td:
-            root = pathlib.Path(td) / "root"
-            tpl = root / "etc/headless-phone/pacman"
-            tpl.mkdir(parents=True)
-            (tpl / "headless-phone.conf").write_text("[headless-phone]\nServer = https://v1/$arch\n", encoding="utf-8")
-            (tpl / "headless-phone.asc").write_text("KEY-V1\n", encoding="utf-8")
-            (tpl / "headless-phone-trusted").write_text("AAAA:4:\n", encoding="utf-8")
-            pconf = root / "etc/pacman.conf"
-            pconf.write_text("[options]\nArchitecture = auto\n\n[core]\nInclude = /etc/pacman.d/mirrorlist\n", encoding="utf-8")
-
-            def run_sync() -> subprocess.CompletedProcess[str]:
-                return subprocess.run(
-                    [bash, str(script), "--root", str(root), "--no-keyring"],
-                    capture_output=True,
-                    text=True,
-                    check=False,
+            # Build 4 carried-forward kernel versions + 1 new primary version + an `any` system package.
+            pkgs = []
+            for idx in range(1, 5):
+                ver = f"0.7.{idx}-1"
+                kver = f"6.1.14{idx}-headless"
+                vdir = tmp / f"k{idx}"
+                vdir.mkdir()
+                # Create synthetic versioned + meta kernel packages sharing pkgbase=headless-phone-kernel-raven.
+                p_ver = _create_synthetic_arch_pkg(
+                    vdir,
+                    pkgname=f"headless-phone-kernel-raven-{kver}",
+                    pkgver=ver,
+                    arch="aarch64",
+                    payload=f"kver-{ver}\n".encode(),
+                    ext=ext,
+                    extra_files=_kextra(kver, f"mod-{idx}\n".encode()),
                 )
+                p_meta = _create_synthetic_arch_pkg(
+                    vdir,
+                    pkgname="headless-phone-kernel-raven",
+                    pkgver=ver,
+                    arch="aarch64",
+                    payload=f"meta-{ver}\n".encode(),
+                    ext=ext,
+                )
+                pkgs.extend([p_ver, p_meta])
+            sys_pkg = _create_synthetic_arch_pkg(tmp, pkgname="headless-phone-system", pkgver="0.7.4-1", arch="any", payload=b"sys\n", ext=ext)
+            pkgs.append(sys_pkg)
 
-            # 1. Fresh install seeds all 3 files + appends Include to pacman.conf once
-            r1 = run_sync()
-            self.assertEqual(r1.returncode, 0, r1.stderr)
-            dst_conf = root / "etc/pacman.d/headless-phone.conf"
-            dst_gpg = root / "usr/share/pacman/keyrings/headless-phone.gpg"
-            dst_trust = root / "usr/share/pacman/keyrings/headless-phone-trusted"
-            state = root / "var/lib/headless-phone/pacman-managed.sha256"
-            for p, want in (
-                (dst_conf, "[headless-phone]\nServer = https://v1/$arch\n"),
-                (dst_gpg, "KEY-V1\n"),
-                (dst_trust, "AAAA:4:\n"),
-            ):
-                self.assertEqual(p.read_text(encoding="utf-8"), want)
-                self.assertEqual(stat.S_IMODE(p.stat().st_mode), 0o644)
-            self.assertEqual(pconf.read_text(encoding="utf-8").count("Include = /etc/pacman.d/headless-phone.conf"), 1)
-            self.assertTrue(state.is_file())
+            repo1 = tmp / "repo1"
+            self.mod.build_repo(pkg_paths=pkgs, output_dir=repo1, retain_prior_versions=4, sign=False)
+            cf = tmp / "cf"
+            (cf / "pkgs").mkdir(parents=True)
+            (cf / "archived").mkdir(parents=True)
+            m1 = json.loads((repo1 / "aarch64/repo-manifest.json").read_text(encoding="utf-8"))
+            shutil.copyfile(repo1 / "aarch64/repo-manifest.json", cf / "repo-manifest.json")
+            for item in m1["active"]:
+                shutil.copyfile(repo1 / "aarch64" / item["filename"], cf / "pkgs" / item["filename"])
+            for item in m1["archived"]:
+                shutil.copyfile(repo1 / "aarch64" / item["filename"], cf / "archived" / item["filename"])
 
-            # 2. Idempotent re-run does not duplicate Include
-            r2 = run_sync()
-            self.assertEqual(r2.returncode, 0, r2.stderr)
-            self.assertEqual(pconf.read_text(encoding="utf-8").count("Include = /etc/pacman.d/headless-phone.conf"), 1)
+            # Publish a 5th version with max_kernel_versions=2: versions 0.7.5-1 and 0.7.4-1 stay;
+            # 0.7.1-1, 0.7.2-1, 0.7.3-1 are pruned across both versioned and metapackages, while `any` stays.
+            v5 = tmp / "k5"
+            v5.mkdir()
+            p5_ver = _create_synthetic_arch_pkg(
+                v5,
+                pkgname="headless-phone-kernel-raven-6.1.145-headless",
+                pkgver="0.7.5-1",
+                arch="aarch64",
+                payload=b"k5\n",
+                ext=ext,
+                extra_files=_kextra("6.1.145-headless", b"mod-5\n"),
+            )
+            p5_meta = _create_synthetic_arch_pkg(v5, pkgname="headless-phone-kernel-raven", pkgver="0.7.5-1", arch="aarch64", payload=b"m5\n", ext=ext)
 
-            # 3. Managed template update updates unmodified target
-            (tpl / "headless-phone.conf").write_text("[headless-phone]\nServer = https://v2/$arch\n", encoding="utf-8")
-            r3 = run_sync()
-            self.assertEqual(r3.returncode, 0, r3.stderr)
-            self.assertIn("https://v2/", dst_conf.read_text(encoding="utf-8"))
+            repo2 = tmp / "repo2"
+            res = self.mod.build_repo(
+                pkg_paths=[p5_ver, p5_meta],
+                output_dir=repo2,
+                carry_forward_dir=cf,
+                retain_prior_versions=4,
+                max_kernel_versions=2,
+                sign=False,
+            )
+            db_entries = self.mod.parse_db_archive((repo2 / "aarch64/headless-phone.db").read_bytes())
+            self.assertIn(("headless-phone-system", "0.7.4-1", "any"), db_entries)
+            self.assertIn(("headless-phone-kernel-raven", "0.7.5-1", "aarch64"), db_entries)
+            self.assertIn(("headless-phone-kernel-raven-6.1.145-headless", "0.7.5-1", "aarch64"), db_entries)
+            self.assertIn(("headless-phone-kernel-raven-6.1.144-headless", "0.7.4-1", "aarch64"), db_entries)
+            self.assertNotIn(("headless-phone-kernel-raven-6.1.143-headless", "0.7.3-1", "aarch64"), db_entries)
+            self.assertNotIn(("headless-phone-kernel-raven-6.1.141-headless", "0.7.1-1", "aarch64"), db_entries)
+            self.assertGreaterEqual(len(res["pruned_kernel_packages"]), 3)
 
-            # 4. User-modified drop-in is preserved across template updates
-            dst_conf.write_text("[headless-phone]\nServer = https://custom/$arch\n", encoding="utf-8")
-            (tpl / "headless-phone.conf").write_text("[headless-phone]\nServer = https://v3/$arch\n", encoding="utf-8")
-            r4 = run_sync()
-            self.assertEqual(r4.returncode, 0, r4.stderr)
-            self.assertIn("https://custom/", dst_conf.read_text(encoding="utf-8"))
 
-            # 5. User removal of Include from /etc/pacman.conf is preserved (not re-added!)
-            pconf.write_text("[options]\nArchitecture = auto\n", encoding="utf-8")
-            r5 = run_sync()
-            self.assertEqual(r5.returncode, 0, r5.stderr)
-            self.assertNotIn("headless-phone", pconf.read_text(encoding="utf-8"))
+def _load_module(name: str, path: pathlib.Path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"failed to load {path}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
 
-            # 6. Opt-out marker disables sync cleanly
-            (tpl / "disabled").write_text("", encoding="utf-8")
-            dst_gpg.unlink()
-            r6 = run_sync()
-            self.assertEqual(r6.returncode, 0, r6.stderr)
-            self.assertFalse(dst_gpg.exists())
-            (tpl / "disabled").unlink()
 
-            # 7. Symlink escape on destination or /etc/pacman.conf MUST fail closed
-            outside = pathlib.Path(td) / "outside.txt"
-            outside.write_text("DO-NOT-CLOBBER\n", encoding="utf-8")
-            dst_conf.unlink()
-            os.symlink(outside, dst_conf)
-            r7 = run_sync()
-            self.assertNotEqual(r7.returncode, 0)
-            self.assertEqual(outside.read_text(encoding="utf-8"), "DO-NOT-CLOBBER\n")
-            dst_conf.unlink()
+def _make_synthetic_boot_dir(boot_dir: pathlib.Path, *, device: str = "raven", kver: str = "6.1.145-headless") -> pathlib.Path:
+    boot_dir.mkdir(parents=True, exist_ok=True)
+    imgs = [("boot.img", "boot"), ("vendor_boot.img", "vendor_boot"), ("dtbo.img", "dtbo")]
+    manifest_imgs = []
+    sum_lines = []
+    for fname, part in imgs:
+        data = f"synthetic-{device}-{part}-{kver}".encode("utf-8")
+        (boot_dir / fname).write_bytes(data)
+        sha = hashlib.sha256(data).hexdigest()
+        manifest_imgs.append({"partition": part, "file": fname, "size": len(data), "sha256": sha})
+        sum_lines.append(f"{sha}  {fname}")
 
-            pconf.unlink()
-            os.symlink(outside, pconf)
-            r7b = run_sync()
-            self.assertNotEqual(r7b.returncode, 0)
-            self.assertEqual(outside.read_text(encoding="utf-8"), "DO-NOT-CLOBBER\n")
-            pconf.unlink()
-            pconf.write_text("[options]\n", encoding="utf-8")
+    mod_tar = boot_dir / f"modules-{kver}.tar.zst"
+    tar_buf = io.BytesIO()
+    with tarfile.open(fileobj=tar_buf, mode="w", format=tarfile.PAX_FORMAT) as tf:
+        dep_data = b"kernel/test.ko:\n"
+        ti = tarfile.TarInfo(name=f"lib/modules/{kver}/modules.dep")
+        ti.size = len(dep_data)
+        ti.mode = 0o644
+        tf.addfile(ti, io.BytesIO(dep_data))
+    subprocess.run([shutil.which("zstd") or "zstd", "-q", "-o", str(mod_tar)], input=tar_buf.getvalue(), check=True)
+    mod_sha = hashlib.sha256(mod_tar.read_bytes()).hexdigest()
+    sum_lines.append(f"{mod_sha}  {mod_tar.name}")
 
-            # 8. Directory at destination MUST be refused
-            if dst_conf.exists():
-                dst_conf.unlink()
-            dst_conf.mkdir()
-            r8 = run_sync()
-            self.assertNotEqual(r8.returncode, 0)
-            self.assertEqual(list(dst_conf.iterdir()), [])
-            dst_conf.rmdir()
+    manifest = {
+        "schema_version": 1,
+        "device": device,
+        "kernel_release": kver,
+        "images": manifest_imgs,
+    }
+    m_bytes = (json.dumps(manifest, indent=2) + "\n").encode("utf-8")
+    (boot_dir / "boot-manifest.json").write_bytes(m_bytes)
+    sum_lines.append(f"{hashlib.sha256(m_bytes).hexdigest()}  boot-manifest.json")
+    (boot_dir / "SHA256SUMS.txt").write_text("\n".join(sorted(sum_lines)) + "\n", encoding="utf-8")
+    return boot_dir
 
-            # 9. Directory at state path MUST be refused
-            state.unlink()
-            state.mkdir()
-            r9 = run_sync()
-            self.assertNotEqual(r9.returncode, 0)
-            self.assertEqual(list(state.iterdir()), [])
+
+@unittest.skipUnless(shutil.which("zstd") and os.name != "nt", "requires POSIX shell and zstd")
+class TestArchNativePackageBuilders(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.arch_pkg = _load_module("headless_arch_pkg", REPO_ROOT / "packages/_arch_pkg.py")
+        cls.repo_mod = _load_pacman_repo()
+
+    def test_version_sanitizer_and_fhs_rejection(self) -> None:
+        san = self.arch_pkg.sanitize_arch_version
+        vercmp = self.repo_mod.alpm_vercmp
+        self.assertEqual(san("0.7.0"), ("0.7.0", "1"))
+        self.assertEqual(san("0.7.0-2"), ("0.7.0", "2"))
+        self.assertEqual(san("0.7.0", "3"), ("0.7.0", "3"))
+        dev_v, dev_r = san("0.7.0~git202612261855.5777635")
+        self.assertNotIn("-", dev_v)
+        self.assertNotIn("~", dev_v)
+        self.assertLess(vercmp(f"{dev_v}-{dev_r}", "0.7.0-1"), 0)
+        rc_v, rc_r = san("0.7.0-rc1")
+        self.assertLess(vercmp(f"{rc_v}-{rc_r}", "0.7.0-1"), 0)
+
+        for bad in ("usr/sbin", "usr/sbin/boot-ctl", "usr/local/bin/foo", "lib/modules/6.1", "bin/sh", "sbin/init"):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "Arch FHS violation"):
+                self.arch_pkg._check_arch_fhs_path(bad)
+
+    def _inspect_pkg(self, pkg_path: pathlib.Path) -> tuple[list[str], str, str, str]:
+        raw = subprocess.check_output(["zstd", "-dc", str(pkg_path)])
+        names: list[str] = []
+        pkginfo = ""
+        mtree_txt = ""
+        install_txt = ""
+        with tarfile.open(fileobj=io.BytesIO(raw), mode="r:") as tf:
+            for m in tf.getmembers():
+                names.append(m.name)
+                if m.name == ".PKGINFO":
+                    pkginfo = tf.extractfile(m).read().decode("utf-8")
+                elif m.name == ".MTREE":
+                    import gzip
+
+                    mtree_txt = gzip.decompress(tf.extractfile(m).read()).decode("utf-8")
+                elif m.name == ".INSTALL":
+                    install_txt = tf.extractfile(m).read().decode("utf-8")
+        # Metadata dotfiles must come first and payload must contain zero /usr/sbin or /usr/local paths.
+        self.assertEqual(names[0], ".PKGINFO")
+        self.assertEqual(names[1], ".MTREE")
+        for n in names:
+            clean = n.lstrip("./")
+            self.assertFalse(clean == "usr/sbin" or clean.startswith("usr/sbin/"), f"forbidden usr/sbin in {pkg_path}: {n}")
+            self.assertFalse(clean == "usr/local" or clean.startswith("usr/local/"), f"forbidden usr/local in {pkg_path}: {n}")
+            self.assertFalse(clean == "lib" or clean.startswith("lib/"), f"forbidden /lib in {pkg_path}: {n}")
+        self.assertTrue(mtree_txt.startswith("#mtree\n"))
+        return names, pkginfo, mtree_txt, install_txt
+
+    def test_system_device_kernel_arch_builders_and_signed_repo(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="arch-pkgs-ut-") as td:
+            base = pathlib.Path(td)
+            out = base / "pkgs"
+            out.mkdir()
+
+            # 1. System package (`any`)
+            subprocess.run(
+                ["bash", str(REPO_ROOT / "packages/system/build-arch-pkg.sh"), "--version", "0.7.0~ut1", str(out)],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            sys_pkg = out / "headless-phone-system-0.7.0ut1-1-any.pkg.tar.zst"
+            sys_names, sys_info, sys_mtree, sys_inst = self._inspect_pkg(sys_pkg)
+            self.assertIn("arch = any", sys_info)
+            self.assertIn("backup = etc/pacman.d/headless-phone.conf", sys_info)
+            self.assertIn("backup = etc/NetworkManager/conf.d/10-headless-phone.conf", sys_info)
+            self.assertIn("backup = etc/systemd/zram-generator.conf", sys_info)
+            self.assertIn("usr/bin/boot-ctl", sys_names)
+            self.assertIn("usr/bin/mount-vendor", sys_names)
+            self.assertIn("usr/bin/headless-migrate-pacman", sys_names)
+            self.assertIn("usr/lib/headless-phone/headless_pacman_migrate.py", sys_names)
+            self.assertIn("usr/lib/systemd/system/pacman-init.service", sys_names)
+            self.assertIn("usr/lib/systemd/logind.conf.d/90-headless-phone.conf", sys_names)
+            self.assertIn("usr/share/pacman/keyrings/headless-phone.gpg", sys_names)
+            self.assertIn("usr/share/pacman/keyrings/headless-phone-trusted", sys_names)
+            self.assertIn("./usr/bin/boot-ctl ", sys_mtree)
+            self.assertIn("headless_pacman_migrate.py --phase postinst-system", sys_inst)
+            self.assertIn("pacman-key --populate headless-phone", sys_inst)
+            for retired in ("os-upgrade", "apt-repo-sync", "pacman-repo-sync"):
+                self.assertFalse(any(retired in n for n in sys_names), f"unexpected retired {retired} in {sys_pkg}")
+            # Verify R2 repo URL inside packaged /etc/pacman.d/headless-phone.conf and ALPM PreTransaction guard hook
+            raw_sys = subprocess.check_output(["zstd", "-dc", str(sys_pkg)])
+            with tarfile.open(fileobj=io.BytesIO(raw_sys), mode="r:") as tf:
+                pconf = tf.extractfile("etc/pacman.d/headless-phone.conf").read().decode("utf-8")
+                self.assertIn("Server = https://repo.headless-phone.funnyhat.club/pacman/$arch", pconf)
+                self.assertIn("SigLevel = Required DatabaseRequired", pconf)
+                hook_out = tf.extractfile("usr/share/libalpm/hooks/10-headless-phone-kernel-guard.hook").read().decode("utf-8")
+                self.assertIn("When = PreTransaction", hook_out)
+                self.assertIn("AbortOnFail", hook_out)
+                self.assertIn("NeedsTargets", hook_out)
+                self.assertIn("Exec = /usr/bin/boot-ctl check-removable-hook", hook_out)
+
+            # 2. Device packages: verified raven (with stub runtime-root), verified flame, experimental pdx223
+            rt_root = base / "runtimes"
+            for sub in ("tpu", "camera", "gpu", "sensors", "gnss"):
+                d = rt_root / sub
+                d.mkdir(parents=True)
+                (d / f"headless-{sub}-worker").write_bytes(b"worker")
+            subprocess.run(
+                [
+                    "bash",
+                    str(REPO_ROOT / "packages/device/build-arch-pkg.sh"),
+                    "--device",
+                    "raven",
+                    "--version",
+                    "0.7.0~ut1",
+                    "--runtime-root",
+                    str(rt_root),
+                    str(out),
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            raven_pkg = out / "headless-phone-device-raven-0.7.0ut1-1-aarch64.pkg.tar.zst"
+            r_names, r_info, _r_mtree, r_inst = self._inspect_pkg(raven_pkg)
+            self.assertIn("arch = aarch64", r_info)
+            self.assertIn("depend = headless-phone-system=0.7.0ut1-1", r_info)
+            self.assertIn("depend = libnl", r_info)
+            self.assertIn("usr/lib/headless-phone/tpu/headless-tpu-worker", r_names)
+            self.assertIn("usr/lib/modprobe.d/10-zram-gs.conf", r_names)
+            self.assertIn("usr/lib/modprobe.d/90-headless-vendor-fw.conf", r_names)
+            self.assertIn("--phase postinst-device --device \"raven\"", r_inst)
+            raw_raven = subprocess.check_output(["zstd", "-dc", str(raven_pkg)])
+            with tarfile.open(fileobj=io.BytesIO(raw_raven), mode="r:") as tf:
+                self.assertIn("OS_DISTRO=arch\n", tf.extractfile("etc/headless-phone/device.conf").read().decode("utf-8"))
+                self.assertIn("BOOTCTRL_BACKEND=devinfo\n", tf.extractfile("etc/headless-phone/bootctrl.conf").read().decode("utf-8"))
+
+            # Verify experimental Arch device NEVER gets bootctrl writes even with leaked env var!
+            exp_out = base / "exp"
+            subprocess.run(
+                [
+                    "bash",
+                    str(REPO_ROOT / "packages/device/build-arch-pkg.sh"),
+                    "--device",
+                    "pdx223",
+                    "--version",
+                    "0.7.0~ut1",
+                    "--skip-runtimes",
+                    str(exp_out),
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+                env={**os.environ, "ARCH_VERIFICATION_STATUS": "verified"},
+            )
+            pdx_pkg = exp_out / "headless-phone-device-pdx223-0.7.0ut1-1-aarch64.pkg.tar.zst"
+            raw_pdx = subprocess.check_output(["zstd", "-dc", str(pdx_pkg)])
+            with tarfile.open(fileobj=io.BytesIO(raw_pdx), mode="r:") as tf:
+                bc = tf.extractfile("etc/headless-phone/bootctrl.conf").read().decode("utf-8")
+                self.assertIn("BOOTCTRL_BACKEND=none\n", bc)
+                self.assertIn("BOOTCTRL_ALLOW_SLOT_SWITCH=0\n", bc)
+
+            # Verify flame Arch device deps & services
+            subprocess.run(
+                [
+                    "bash",
+                    str(REPO_ROOT / "packages/device/build-arch-pkg.sh"),
+                    "--device",
+                    "flame",
+                    "--version",
+                    "0.7.0~ut1",
+                    "--skip-runtimes",
+                    str(out),
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            flame_pkg = out / "headless-phone-device-flame-0.7.0ut1-1-aarch64.pkg.tar.zst"
+            _f_names, f_info, _f_mtree, f_inst = self._inspect_pkg(flame_pkg)
+            self.assertIn("depend = linux-firmware-qcom", f_info)
+            self.assertIn("rmtfs.service", f_inst)
+            self.assertIn("tqftpserv.service", f_inst)
+            self.assertIn("pd-mapper.service", f_inst)
+
+            # 3. Kernel versioned + metapackage
+            boot_dir = _make_synthetic_boot_dir(base / "boot", device="raven", kver="6.1.145-headless")
+            subprocess.run(
+                [
+                    "bash",
+                    str(REPO_ROOT / "packages/kernel/build-arch-pkg.sh"),
+                    "--device",
+                    "raven",
+                    "--boot-dir",
+                    str(boot_dir),
+                    "--version",
+                    "0.7.0~ut1",
+                    str(out),
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            kver_pkg = out / "headless-phone-kernel-raven-6.1.145-headless-0.7.0ut1-1-aarch64.pkg.tar.zst"
+            kmeta_pkg = out / "headless-phone-kernel-raven-0.7.0ut1-1-aarch64.pkg.tar.zst"
+            kv_names, kv_info, _kv_mtree, kv_inst = self._inspect_pkg(kver_pkg)
+            self.assertIn("pkgbase = headless-phone-kernel-raven", kv_info)
+            self.assertIn("usr/lib/modules/6.1.145-headless/modules.dep", kv_names)
+            self.assertIn("usr/lib/headless-phone/boot/6.1.145-headless/boot.img", kv_names)
+            self.assertIn("usr/lib/headless-phone/boot/6.1.145-headless/SHA256SUMS.txt", kv_names)
+            self.assertIn("usr/lib/headless-phone/boot/6.1.145-headless/modules.sha256", kv_names)
+            self.assertIn("usr/lib/headless-phone/boot/6.1.145-headless/modules-ko.sha256", kv_names)
+            # Versioned kernel owns removal check; metapackage owns automatic boot-ctl flash!
+            self.assertNotIn("/usr/bin/boot-ctl flash", kv_inst)
+            self.assertIn("check-removable", kv_inst)
+
+            _km_names, km_info, _km_mtree, km_inst = self._inspect_pkg(kmeta_pkg)
+            self.assertIn("depend = headless-phone-kernel-raven-6.1.145-headless=0.7.0ut1-1", km_info)
+            self.assertIn("/usr/bin/boot-ctl flash", km_inst)
+            self.assertIn("--record-pending-on-fail", km_inst)
+            self.assertIn("--touch-reboot-required", km_inst)
+            self.assertIn("HEADLESS_SKIP_BOOT_FLASH", km_inst)
+
+            # 4. End-to-end: build and verify a GPG-signed Pacman repository containing all built packages!
+            gpg = shutil.which("gpg")
+            if gpg:
+                fpr, pub_key = _gen_ephemeral_gpg_key(gpg, base / "gnupg", "arch-e2e@example.invalid")
+                repo_dir = base / "repo"
+                res = self.repo_mod.build_repo(
+                    pkg_paths=[sys_pkg, raven_pkg, flame_pkg, kver_pkg, kmeta_pkg],
+                    output_dir=repo_dir,
+                    public_key=pub_key,
+                    gpg_key_id=fpr,
+                    gpg_homedir=base / "gnupg",
+                    sign=True,
+                )
+                self.assertEqual(res["active_count"], 5)
+                audit = self.repo_mod.verify_local_repo(repo_dir=repo_dir, public_key=pub_key)
+                self.assertEqual(audit["active_count"], 5)
+
+
+class TestArchPacmanMigrationHelper(unittest.TestCase):
+    def test_full_legacy_arch_migration_lifecycle_and_user_edit_preservation(self) -> None:
+        mig = _load_module("headless_pacman_migrate", REPO_ROOT / "packages/migrate/headless_pacman_migrate.py")
+        with tempfile.TemporaryDirectory(prefix="pacman-mig-ut-") as td:
+            root = pathlib.Path(td)
+
+            # Populate FHS packaged binaries & runtimes as pacman would unpack them.
+            (root / "usr/bin").mkdir(parents=True)
+            (root / "usr/lib/headless-phone/tpu").mkdir(parents=True)
+            for name in ("tpu-ctl", "hw-status", "boot-ctl", "cloud-init-lite", "headless-migrate-pacman"):
+                (root / "usr/bin" / name).write_bytes(b"fhs-bin")
+            (root / "usr/lib/headless-phone/headless_bionic.py").write_bytes(b"# lib")
+            (root / "usr/lib/headless-phone/tpu/headless-tpu-worker").write_bytes(b"worker")
+
+            # Seed legacy <= v0.6.0 unmanaged files & manifest.
+            stock_zram = (REPO_ROOT / "rootfs/arch/overlay/etc/systemd/zram-generator.conf").read_bytes()
+            legacy_files = {
+                "/etc/systemd/zram-generator.conf": stock_zram,
+                "/etc/NetworkManager/conf.d/10-headless-phone.conf": b"[main]\n# user edited!\n",
+                "/etc/headless-phone/device.conf": b"OS_DISTRO=arch\n",
+                "/etc/headless-phone/vendor.conf": b"# user custom vendor\n",
+                "/etc/systemd/system/mount-vendor.service": b"[Unit]\nDescription=old\n",
+                "/etc/systemd/system/charge-limit.service": b"user-edited-unit",
+                "/etc/systemd/system/pacman-repo-sync.service": b"[Unit]\nDescription=old-sync\n",
+                "/etc/modprobe.d/90-headless-vendor-fw.conf": b"blacklist bcmdhd4389\n",
+                "/usr/local/bin/tpu-ctl": b"old-tpu-ctl",
+                "/usr/local/sbin/os-upgrade": b"old-os-upgrade",
+                "/usr/local/sbin/pacman-repo-sync": b"old-pacman-repo-sync",
+                "/usr/local/sbin/boot-ctl": b"old-boot-ctl",
+                "/usr/local/lib/headless_bionic.py": b"old-bionic",
+                "/usr/local/lib/headless-tpu/headless-tpu-worker": b"old-worker",
+                "/usr/share/pacman/keyrings/headless-phone.gpg": b"old-key",
+                "/usr/share/pacman/keyrings/headless-phone-trusted": b"old-trust",
+            }
+            manifest_entries = []
+            for abs_p, content in legacy_files.items():
+                fp = root / abs_p.lstrip("/")
+                fp.parent.mkdir(parents=True, exist_ok=True)
+                fp.write_bytes(content)
+                if abs_p in ("/etc/systemd/system/charge-limit.service", "/etc/headless-phone/vendor.conf"):
+                    rec_bytes = b"original-stock-bytes"
+                else:
+                    rec_bytes = content
+                if not abs_p.startswith("/usr/share/pacman/") and abs_p != "/etc/NetworkManager/conf.d/10-headless-phone.conf":
+                    manifest_entries.append(
+                        {"path": abs_p, "type": "file", "sha256": hashlib.sha256(rec_bytes).hexdigest()}
+                    )
+
+            # User-created custom script in /usr/local/bin/hw-status NOT in manifest
+            (root / "usr/local/bin/hw-status").write_bytes(b"custom-user-script")
+            wants = root / "etc/systemd/system/multi-user.target.wants/pacman-repo-sync.service"
+            wants.parent.mkdir(parents=True, exist_ok=True)
+            wants.symlink_to("/etc/systemd/system/pacman-repo-sync.service")
+            (root / "usr/local/bin/cloud-init").symlink_to("/usr/local/sbin/cloud-init-lite")
+
+            state = root / "var/lib/headless-phone"
+            state.mkdir(parents=True)
+            (state / "installed-system-manifest.json").write_text(
+                json.dumps({"schema_version": 2, "distro": "arch", "files": manifest_entries}),
+                encoding="utf-8",
+            )
+            (state / "pacman-managed.sha256").write_text(
+                f"{hashlib.sha256(b'old-key').hexdigest()}  /usr/share/pacman/keyrings/headless-phone.gpg\n",
+                encoding="utf-8",
+            )
+
+            # 1. pre-migrate preserves stock configs & keyrings on disk (emitting --overwrite list)
+            #    and stashes user-modified configs; rollback-pre-migrate restores stashed edits cleanly!
+            ow_file = root / "tmp-overwrites.txt"
+            self.assertEqual(mig.main(["--root", str(root), "--phase", "pre-migrate", "--overwrite-file", str(ow_file)]), 0)
+            # Stock files MUST remain intact on disk before pacman commits (never unlinked pre-transaction)
+            self.assertTrue((root / "etc/systemd/zram-generator.conf").is_file())
+            self.assertTrue((root / "etc/headless-phone/device.conf").is_file())
+            self.assertTrue((root / "usr/share/pacman/keyrings/headless-phone.gpg").is_file())
+            ow_lines = set(ow_file.read_text(encoding="utf-8").splitlines())
+            self.assertIn("etc/systemd/zram-generator.conf", ow_lines)
+            self.assertIn("etc/headless-phone/device.conf", ow_lines)
+            self.assertIn("usr/share/pacman/keyrings/headless-phone.gpg", ow_lines)
+            # User-modified configs stay live on disk (never removed before pacman commits),
+            # are backed up alongside, queued in --overwrite, and restored/cleaned cleanly on abort.
+            self.assertTrue((root / "etc/NetworkManager/conf.d/10-headless-phone.conf").is_file())
+            self.assertTrue((root / "etc/headless-phone/vendor.conf").is_file())
+            self.assertIn("etc/NetworkManager/conf.d/10-headless-phone.conf", ow_lines)
+            self.assertIn("etc/headless-phone/vendor.conf", ow_lines)
+            self.assertTrue((root / "etc/NetworkManager/conf.d/10-headless-phone.conf.headless-pre-pacman").is_file())
+            self.assertTrue((root / "etc/headless-phone/vendor.conf.headless-pre-pacman").is_file())
+
+            # Test abort/cancel rollback safety: restores user-modified files byte-for-byte
+            self.assertEqual(mig.main(["--root", str(root), "--phase", "rollback-pre-migrate"]), 0)
+            self.assertEqual((root / "etc/NetworkManager/conf.d/10-headless-phone.conf").read_bytes(), b"[main]\n# user edited!\n")
+            self.assertEqual((root / "etc/headless-phone/vendor.conf").read_bytes(), b"# user custom vendor\n")
+            self.assertFalse((state / "pre-pacman-saved-configs.json").exists())
+
+            # Re-run pre-migrate for the happy-path install simulation
+            self.assertEqual(mig.main(["--root", str(root), "--phase", "pre-migrate", "--overwrite-file", str(ow_file)]), 0)
+
+            # Simulate pacman unpacking the packaged defaults
+            (root / "etc/NetworkManager/conf.d/10-headless-phone.conf").write_bytes(b"[main]\npackaged-default\n")
+            (root / "etc/headless-phone/vendor.conf").write_bytes(b"packaged-vendor-default\n")
+
+            # 2. postinst-system restores user edits + .pacnew, retires legacy files, installs compat symlinks
+            self.assertEqual(mig.main(["--root", str(root), "--phase", "postinst-system"]), 0)
+            self.assertEqual((root / "etc/NetworkManager/conf.d/10-headless-phone.conf").read_bytes(), b"[main]\n# user edited!\n")
+            self.assertEqual((root / "etc/NetworkManager/conf.d/10-headless-phone.conf.pacnew").read_bytes(), b"[main]\npackaged-default\n")
+            self.assertFalse((root / "usr/local/sbin/os-upgrade").exists())
+            self.assertFalse((root / "usr/local/sbin/pacman-repo-sync").exists())
+            self.assertFalse(wants.is_symlink())
+            self.assertFalse((root / "etc/systemd/system/mount-vendor.service").exists())
+            self.assertEqual((root / "etc/systemd/system/charge-limit.service").read_bytes(), b"user-edited-unit")
+            self.assertEqual(os.readlink(root / "usr/local/bin/tpu-ctl"), "/usr/bin/tpu-ctl")
+            self.assertEqual(os.readlink(root / "usr/local/sbin/boot-ctl"), "/usr/bin/boot-ctl")
+            self.assertEqual(os.readlink(root / "usr/local/bin/cloud-init"), "/usr/bin/cloud-init-lite")
+            self.assertEqual(os.readlink(root / "usr/local/lib/headless_bionic.py"), "/usr/lib/headless-phone/headless_bionic.py")
+            self.assertEqual((root / "usr/local/bin/hw-status").read_bytes(), b"custom-user-script")
+
+            # 3. postinst-device restores device user edit + .pacnew, retires modprobe & legacy runtime dir
+            self.assertEqual(mig.main(["--root", str(root), "--phase", "postinst-device", "--device", "raven"]), 0)
+            self.assertEqual((root / "etc/headless-phone/vendor.conf").read_bytes(), b"# user custom vendor\n")
+            self.assertEqual((root / "etc/headless-phone/vendor.conf.pacnew").read_bytes(), b"packaged-vendor-default\n")
+            self.assertFalse((root / "etc/modprobe.d/90-headless-vendor-fw.conf").exists())
+            self.assertEqual(os.readlink(root / "usr/local/lib/headless-tpu"), "/usr/lib/headless-phone/tpu")
+            self.assertTrue((state / "installed-system-manifest.json.migrated-to-pacman").is_file())
+            self.assertFalse((state / "installed-system-manifest.json").exists())
 
 
 if __name__ == "__main__":

@@ -415,7 +415,11 @@ def _collect_gs101_status(root: pathlib.Path, dev_info: dict[str, str]) -> dict[
     sysfs = root / "sys"
     proc = root / "proc"
     vendor = root / "vendor"
+    fhs_lib = root / "usr" / "lib" / "headless-phone"
     usr_lib = root / "usr" / "local" / "lib"
+
+    def _has_worker(subsys: str, binary: str) -> bool:
+        return (fhs_lib / subsys / binary).is_file() or (usr_lib / f"headless-{subsys}" / binary).is_file()
 
     asound_cards = _read_text(proc / "asound" / "cards") or ""
     aoc_audio_ok = "aoc-snd-card" in asound_cards or "sound-aoc" in asound_cards
@@ -525,11 +529,11 @@ def _collect_gs101_status(root: pathlib.Path, dev_info: dict[str, str]) -> dict[
             "detail": "Broadcom BCM47765 L1+L5 GNSS (/dev/ttyBCM + 1PPS)",
         },
         "edge_tpu": {
-            "ready": (dev / "abrolhos").exists() and (usr_lib / "headless-tpu" / "headless-tpu-worker").is_file(),
+            "ready": (dev / "abrolhos").exists() and _has_worker("tpu", "headless-tpu-worker"),
             "detail": "Google Tensor Abrolhos (/dev/abrolhos)",
         },
         "mali_gpu": {
-            "ready": (dev / "mali0").exists() and (usr_lib / "headless-gpu" / "headless-gpu-worker").is_file(),
+            "ready": (dev / "mali0").exists() and _has_worker("gpu", "headless-gpu-worker"),
             "detail": mali_gpuinfo or "Mali-G78 MP20 OpenCL 3.0 (/dev/mali0)",
         },
         "mfc_decode": {

@@ -105,12 +105,19 @@ python3 tools/flash.py \
   --reboot
 ```
 
-### Routine Same-Slot OTA Upgrades (Recommended)
+### Routine Same-Slot OS & Kernel Upgrades (Recommended)
 
-Once Debian is running on slot `b`, upgrade kernels and managed OS files atomically on the active slot (keeping stock Android on slot `a` untouched):
+Once Debian (or Arch Linux ARM) is running on slot `b`, upgrade OS packages, hardware CLIs, and kernels natively on the active slot (keeping stock Android on slot `a` untouched; `boot-ctl` runs automatically from the kernel metapackage):
 
 ```bash
-sudo os-upgrade apply --release latest --slot-policy same-slot
-# Roll back to the previous kernel + managed OS files if needed:
-sudo os-upgrade rollback --reboot
+# Debian:
+sudo apt update && sudo apt full-upgrade
+# Arch Linux ARM:
+sudo pacman -Syu
+
+# Inspect slot state / roll back to the previous same-slot backup if needed:
+sudo boot-ctl status
+sudo boot-ctl rollback --reboot
 ```
+
+*(Existing `<= v0.6.0` installs still on `os-upgrade` can transition once with `headless-migrate-apt` or `headless-migrate-pacman`.)*

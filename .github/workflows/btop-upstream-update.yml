@@ -496,7 +496,7 @@ jobs:
           - Native arm64 Debian \`.deb\` built and smoke-tested (\`btop --version\`, \`GPU_SUPPORT=true\`)
           - Native aarch64 Arch Linux ARM \`.pkg.tar.zst\` built and smoke-tested (\`btop --version\`, \`GPU_SUPPORT=true\`)
 
-          Merging this PR into \`master\` will trigger **Package Repositories (APT & Pacman arm64)** to sign and publish updated Debian APT and Arch Pacman repositories to GitHub Pages.
+          Merging this PR into \`master\` will trigger **Package Repositories (APT & Pacman / Cloudflare R2)** to sign and publish updated Debian APT and Arch Pacman repositories to Cloudflare R2.
           EOF
 
           EXISTING_PR="$(gh pr list --head "${BRANCH}" --base master --state open --json number,isCrossRepository,headRefName | \
@@ -553,7 +553,7 @@ jobs:
               f"### Next steps\n"
               f"1. Rebase `packages/btop/patches/0001-pixel-gs101-telemetry.patch` (and `packages/btop/src/btop_pixel.hpp` if needed) against `{os.environ['NEW_TAG']}`.\n"
               f"2. Update `packages/btop/VERSIONS.env` and `rootfs/arch/packages/btop/PKGBUILD`.\n"
-              f"3. Merge to `master` so **Package Repositories (APT & Pacman arm64)** signs and publishes both the Debian APT and Arch Pacman repositories.\n"
+              f"3. Merge to `master` so **Package Repositories (APT & Pacman / Cloudflare R2)** signs and publishes both the Debian APT and Arch Pacman repositories to Cloudflare R2.\n"
           )
           body_path.write_text(body, encoding="utf-8")
           PY

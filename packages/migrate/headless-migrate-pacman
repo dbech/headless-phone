@@ -1,0 +1,870 @@
+#!/usr/bin/env bash
+# One-time migration tool for existing Arch Linux ARM `<= v0.6.0` headless-phone
+# devices moving from `os-upgrade` + `pacman-repo-sync` + unmanaged `/usr/local/*`
+# to native Pacman-managed system, device, and kernel packages hosted on
+# Cloudflare R2 (`https://repo.headless-phone.funnyhat.club/pacman`).
+#
+# Usage (run as root on an existing Arch Linux ARM headless-phone device):
+#   sudo headless-migrate-pacman [--repo-url URL] [--skip-kernel] [--dry-run] [--yes]
+
+set -euo pipefail
+
+REPO_URL="${PACMAN_REPO_URL:-https://repo.headless-phone.funnyhat.club/pacman}"
+EXPECTED_FPR="CE9A4C14318D039274287F5F8D7FA9A62ED518E0"
+DRY_RUN="0"
+ASSUME_YES="0"
+SKIP_KERNEL="0"
+
+usage() {
+  cat <<'EOF'
+Usage: sudo headless-migrate-pacman [options]
+
+Migrate a <= v0.6.0 Arch Linux ARM headless-phone installation to native Pacman packages:
+  headless-phone-system, headless-phone-device-<codename>,
+  headless-phone-kernel-<codename>, and headless-btop.
+
+Options:
+  --repo-url URL   Override Pacman repository URL (default: https://repo.headless-phone.funnyhat.club/pacman)
+  --skip-kernel    Migrate system + device packages only (skip kernel package)
+  --dry-run        Validate prerequisites and print planned actions without mutating system
+  -y, --yes        Non-interactive pacman install (--noconfirm)
+  -h, --help       Show this help
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --repo-url) REPO_URL="${2:-}"; shift 2 ;;
+    --skip-kernel) SKIP_KERNEL="1"; shift ;;
+    --dry-run) DRY_RUN="1"; shift ;;
+    -y|--yes) ASSUME_YES="1"; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "[headless-migrate-pacman] ERROR: unknown argument '$1'" >&2; exit 2 ;;
+  esac
+done
+
+REPO_URL="${REPO_URL%/}"
+
+if [[ "${DRY_RUN}" != "1" && "$(id -u)" -ne 0 ]]; then
+  echo "[headless-migrate-pacman] ERROR: must be run as root (re-run with sudo)" >&2
+  exit 1
+fi
+
+_restore_stashed_configs() {
+  if [[ -f /usr/lib/headless-phone/headless_pacman_migrate.py ]]; then
+    /usr/bin/python3 /usr/lib/headless-phone/headless_pacman_migrate.py --phase rollback-pre-migrate || true
+  elif [[ -f /var/lib/headless-phone/pre-pacman-saved-configs.json ]]; then
+    /usr/bin/python3 - <<'PY' || true
+import hashlib, json, os, pathlib, shutil, subprocess, sys
+def fsync_dir(d: pathlib.Path) -> None:
+    try:
+        dfd = os.open(str(d), os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(dfd)
+    except OSError:
+        pass
+    finally:
+        os.close(dfd)
+def copy_atomic(src: pathlib.Path, dst: pathlib.Path) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.parent / f".{dst.name}.{os.getpid()}.tmp"
+    try:
+        shutil.copy2(src, tmp)
+        with tmp.open("rb") as fh:
+            os.fsync(fh.fileno())
+        os.replace(tmp, dst)
+        fsync_dir(dst.parent)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+def sha256_file(p: pathlib.Path) -> str:
+    return hashlib.sha256(p.read_bytes()).hexdigest()
+def is_owned(path_s: str) -> bool:
+    return subprocess.run(["pacman", "-Qoq", "--", path_s], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False).returncode == 0
+state = pathlib.Path("/var/lib/headless-phone")
+p = state / "pre-pacman-saved-configs.json"
+if p.is_file():
+    try:
+        saved = json.loads(p.read_text(encoding="utf-8"))
+    except Exception:
+        saved = {}
+    remaining = {}
+    if isinstance(saved, dict):
+        for orig_s, stash_s in saved.items():
+            if not isinstance(orig_s, str) or not isinstance(stash_s, str):
+                continue
+            sp = pathlib.Path(stash_s)
+            dp = pathlib.Path(orig_s)
+            if sp.is_file() and not sp.is_symlink():
+                owned = is_owned(orig_s)
+                dst_missing = (not dp.exists()) and (not dp.is_symlink())
+                if dst_missing:
+                    copy_atomic(sp, dp)
+                elif dp.is_file() and not dp.is_symlink() and sha256_file(dp) != sha256_file(sp):
+                    if owned:
+                        copy_atomic(dp, dp.with_name(dp.name + ".pacnew"))
+                        copy_atomic(sp, dp)
+                    else:
+                        print(
+                            f"[headless-migrate-pacman] NOTE: preserving differing unowned live config {orig_s} "
+                            f"(pre-migration backup kept at {stash_s}; inspect and remove the backup before retrying)",
+                            file=sys.stderr,
+                        )
+                if dp.is_file() and not dp.is_symlink() and sha256_file(dp) == sha256_file(sp):
+                    sp.unlink(missing_ok=True)
+                    fsync_dir(sp.parent)
+                else:
+                    remaining[orig_s] = stash_s
+    if not remaining:
+        p.unlink(missing_ok=True)
+        fsync_dir(state)
+    else:
+        tmp = state / f".pre-pacman-saved-configs.{os.getpid()}.tmp"
+        with tmp.open("wb") as fh:
+            fh.write((json.dumps(remaining, indent=2, sort_keys=True) + "\n").encode("utf-8"))
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, p)
+        fsync_dir(state)
+PY
+  fi
+}
+
+# Recover any backed-up user configs left behind by an interrupted earlier run
+# before reading /etc/headless-phone/device.
+if [[ "${DRY_RUN}" != "1" && -f /var/lib/headless-phone/pre-pacman-saved-configs.json ]]; then
+  _restore_stashed_configs
+fi
+
+DISTRO=""
+if [[ -f /etc/headless-phone/distro ]]; then
+  DISTRO="$(tr -d ' \t\r\n' < /etc/headless-phone/distro)"
+fi
+if [[ "${DISTRO}" != "arch" ]]; then
+  echo "[headless-migrate-pacman] ERROR: this migration tool is for Arch Linux ARM only (detected distro='${DISTRO:-unknown}')" >&2
+  exit 1
+fi
+
+if [[ ! -f /etc/headless-phone/device ]]; then
+  echo "[headless-migrate-pacman] ERROR: missing /etc/headless-phone/device" >&2
+  exit 1
+fi
+DEVICE="$(tr -d ' \t\r\n' < /etc/headless-phone/device)"
+if ! [[ "${DEVICE}" =~ ^[a-z0-9][a-z0-9._-]*$ ]]; then
+  echo "[headless-migrate-pacman] ERROR: invalid device codename '${DEVICE}'" >&2
+  exit 1
+fi
+
+# Refuse migration if any unresolved legacy os-upgrade or native boot-ctl A/B recovery journal
+# is present, giving state-appropriate instructions (never directing native boot-ctl A/B journals
+# to the retired os-upgrade command).
+for _j in /var/lib/headless-phone/pending-rollback.json /var/lib/headless-phone/pending-slot-switch.json; do
+  if [[ -e "${_j}" || -L "${_j}" ]]; then
+    echo "[headless-migrate-pacman] ERROR: unresolved legacy os-upgrade recovery journal detected (${_j}); finish or roll back with \`sudo os-upgrade rollback\` and reboot before migrating to native Pacman packages." >&2
+    exit 1
+  fi
+done
+if [[ -e /var/lib/headless-phone/pending-update.json || -L /var/lib/headless-phone/pending-update.json ]]; then
+  _PENDING_KIND="$(python3 - <<'PY' 2>/dev/null || echo legacy
+import json, pathlib
+p = pathlib.Path("/var/lib/headless-phone/pending-update.json")
+if p.is_symlink() or not p.is_file():
+    print("legacy")
+else:
+    try:
+        obj = json.loads(p.read_text(encoding="utf-8"))
+    except Exception:
+        print("legacy")
+    else:
+        if isinstance(obj, dict) and obj.get("policy") == "inactive-ab" and "slot_policy" not in obj:
+            st = str(obj.get("status") or "unknown").strip() or "unknown"
+            if st == "switching":
+                rec_boot = str(obj.get("boot_id") or "").strip() or None
+                try:
+                    cur_boot = pathlib.Path("/proc/sys/kernel/random/boot_id").read_text(encoding="utf-8").strip() or None
+                except OSError:
+                    cur_boot = None
+                if (not rec_boot) or (not cur_boot) or (rec_boot == cur_boot):
+                    print("native:switching-same-boot")
+                else:
+                    print("native:switching-prev-boot")
+            else:
+                print(f"native:{st}")
+        else:
+            print("legacy")
+PY
+)"
+  if [[ "${_PENDING_KIND}" == native:* ]]; then
+    _PENDING_STATUS="${_PENDING_KIND#native:}"
+    case "${_PENDING_STATUS}" in
+      switched)
+        echo "[headless-migrate-pacman] ERROR: a native boot-ctl A/B slot switch journal is present (/var/lib/headless-phone/pending-update.json, status=switched); inspect \`sudo boot-ctl status\`. If a switch to the other slot is still pending reboot, reboot into it (or run \`sudo boot-ctl rollback\`); if the device already rebooted and the bootloader fell back to the original slot, run \`sudo boot-ctl cleanup\` to reconcile the confirmed fallback journal; then re-run \`sudo headless-migrate-pacman\` with your original options." >&2
+        ;;
+      writing)
+        echo "[headless-migrate-pacman] ERROR: an interrupted native boot-ctl A/B flash is recorded (/var/lib/headless-phone/pending-update.json, status=writing); the inactive target slot is incomplete so \`boot-ctl rollback\` cannot target it. Inspect \`sudo boot-ctl status\`, address the flash failure cause, then retry the interrupted inactive-slot flash explicitly with \`sudo boot-ctl flash --slot-policy inactive-ab --pending\` or \`sudo boot-ctl flash --slot-policy inactive-ab --boot-dir <dir>\` (pass \`--allow-overwrite-android\` only after \`boot-ctl status\` confirms the inactive slot is the incomplete headless-phone target rather than stock Android), reboot once switched, then re-run \`sudo headless-migrate-pacman\` with your original options." >&2
+        ;;
+      switching-same-boot)
+        echo "[headless-migrate-pacman] ERROR: an unconfirmed native boot-ctl A/B slot switch from this boot session is recorded (/var/lib/headless-phone/pending-update.json, status=switching); \`boot-ctl rollback\` is refused until a reboot confirms on-disk slot state. Reboot first, inspect \`sudo boot-ctl status\` (and run \`sudo boot-ctl rollback\` or \`sudo boot-ctl cleanup\` if needed after reboot), then re-run \`sudo headless-migrate-pacman\` with your original options." >&2
+        ;;
+      switching-prev-boot)
+        echo "[headless-migrate-pacman] ERROR: an unresolved native boot-ctl A/B slot switch journal from a previous boot is present (/var/lib/headless-phone/pending-update.json, status=switching); inspect \`sudo boot-ctl status\`, reconcile with \`sudo boot-ctl cleanup\` if no switch is pending (or run \`sudo boot-ctl rollback\` if needed), then re-run \`sudo headless-migrate-pacman\` with your original options." >&2
+        ;;
+      *)
+        echo "[headless-migrate-pacman] ERROR: an unresolved native boot-ctl A/B recovery journal is present (/var/lib/headless-phone/pending-update.json, status=${_PENDING_STATUS}); inspect \`sudo boot-ctl status\` and resolve it before re-running \`sudo headless-migrate-pacman\` with your original options." >&2
+        ;;
+    esac
+    exit 1
+  fi
+  echo "[headless-migrate-pacman] ERROR: unresolved legacy/unrecognized recovery journal detected (/var/lib/headless-phone/pending-update.json); finish or roll back with \`sudo os-upgrade rollback\` and reboot before migrating to native Pacman packages." >&2
+  exit 1
+fi
+
+INSTALL_PKGS=(
+  "headless-phone/headless-phone-system"
+  "headless-phone/headless-phone-device-${DEVICE}"
+  "headless-phone/headless-btop"
+)
+if [[ "${SKIP_KERNEL}" != "1" ]]; then
+  INSTALL_PKGS+=("headless-phone/headless-phone-kernel-${DEVICE}")
+fi
+
+echo "[headless-migrate-pacman] Device   : ${DEVICE} (Arch Linux ARM)"
+echo "[headless-migrate-pacman] Repo URL : ${REPO_URL}"
+echo "[headless-migrate-pacman] Packages : ${INSTALL_PKGS[*]}"
+
+if [[ "${DRY_RUN}" == "1" ]]; then
+  echo "[headless-migrate-pacman] DRY RUN: would fetch & verify GPG key (${EXPECTED_FPR}), trust key in pacman-key, configure /etc/pacman.d/headless-phone.conf, disable pacman-repo-sync.service, pre-adopt unmanaged legacy configs safely, and install: ${INSTALL_PKGS[*]}"
+  exit 0
+fi
+
+TMP_DIR="$(mktemp -d /tmp/headless-migrate-pacman-XXXXXX)"
+PACMAN_SUCCEEDED="0"
+STASH_ACTIVE="0"
+REPO_BACKUP_ACTIVE="0"
+PRE_SYSTEM_PRESENT="0"
+REPO_BACKUP_DIR="${TMP_DIR}/repo-backup"
+WAS_PAC_SYNC_ENABLED="0"
+REPO_BACKUP_PATHS=(
+  "/etc/pacman.d/headless-phone.conf"
+  "/etc/pacman.conf"
+  "/etc/headless-phone/pacman/disabled"
+)
+
+_is_system_pkg_present() {
+  command -v pacman >/dev/null 2>&1 && pacman -Qq headless-phone-system >/dev/null 2>&1
+}
+
+_atomic_write_from_stdin() {
+  local mode="$1" dest="$2"
+  if [[ -d "${dest}" && ! -L "${dest}" ]]; then
+    echo "[headless-migrate-pacman] ERROR: refusing to overwrite directory ${dest}" >&2
+    return 1
+  fi
+  local dir tmp
+  dir="$(dirname "${dest}")"
+  mkdir -p "${dir}"
+  tmp="$(mktemp "${dir}/.headless-migrate.XXXXXX")"
+  if ! (
+    chmod "${mode}" "${tmp}" &&
+    cat > "${tmp}" &&
+    mv -fT "${tmp}" "${dest}"
+  ); then
+    rm -f "${tmp}"
+    return 1
+  fi
+}
+
+_backup_repo_configs() {
+  mkdir -p "${REPO_BACKUP_DIR}"
+  if _is_system_pkg_present; then
+    PRE_SYSTEM_PRESENT="1"
+  fi
+  local idx=0 p
+  for p in "${REPO_BACKUP_PATHS[@]}"; do
+    if [[ -d "${p}" && ! -L "${p}" ]]; then
+      echo "[headless-migrate-pacman] ERROR: unexpected directory at config path ${p}" >&2
+      exit 1
+    fi
+    if [[ -e "${p}" || -L "${p}" ]]; then
+      cp -a "${p}" "${REPO_BACKUP_DIR}/${idx}.bak"
+      printf 'present\n' > "${REPO_BACKUP_DIR}/${idx}.state"
+    else
+      printf 'absent\n' > "${REPO_BACKUP_DIR}/${idx}.state"
+    fi
+    idx=$((idx + 1))
+  done
+  if command -v systemctl >/dev/null 2>&1 && systemctl is-enabled -q pacman-repo-sync.service 2>/dev/null; then
+    WAS_PAC_SYNC_ENABLED="1"
+  fi
+  REPO_BACKUP_ACTIVE="1"
+}
+
+_restore_repo_configs() {
+  local idx=0 p st
+  for p in "${REPO_BACKUP_PATHS[@]}"; do
+    st="$(cat "${REPO_BACKUP_DIR}/${idx}.state" 2>/dev/null || true)"
+    if [[ "${st}" == "present" && ( -e "${REPO_BACKUP_DIR}/${idx}.bak" || -L "${REPO_BACKUP_DIR}/${idx}.bak" ) ]]; then
+      mkdir -p "$(dirname "${p}")"
+      rm -f "${p}"
+      cp -aT "${REPO_BACKUP_DIR}/${idx}.bak" "${p}" || true
+    elif [[ "${st}" == "absent" ]]; then
+      if [[ "${p}" == "/etc/pacman.d/headless-phone.conf" ]] && _is_system_pkg_present; then
+        idx=$((idx + 1))
+        continue
+      fi
+      rm -f "${p}" || true
+    fi
+    idx=$((idx + 1))
+  done
+  if [[ "${WAS_PAC_SYNC_ENABLED}" == "1" ]] && command -v systemctl >/dev/null 2>&1; then
+    systemctl enable pacman-repo-sync.service >/dev/null 2>&1 || true
+  fi
+}
+
+_query_pkg_state() {
+  local pkg="$1"
+  /usr/bin/python3 - "${pkg}" <<'PY'
+import os, re, subprocess, sys
+pkg = sys.argv[1]
+env = {**os.environ, "LC_ALL": "C", "LANG": "C", "LANGUAGE": "C"}
+res = subprocess.run(["pacman", "-Q", pkg], capture_output=True, text=True, env=env, check=False)
+if res.returncode == 0:
+    out = res.stdout.strip()
+    if re.fullmatch(rf"{re.escape(pkg)} [^\s]+", out):
+        print(f"installed:{out}")
+        raise SystemExit(0)
+    print(f"[headless-migrate-pacman] ERROR: unexpected pacman -Q output for {pkg}: {out!r}", file=sys.stderr)
+    raise SystemExit(1)
+if (
+    res.returncode == 1
+    and (res.stdout or "") == ""
+    and (res.stderr or "").strip() == f"error: package '{pkg}' was not found"
+):
+    print("absent")
+    raise SystemExit(0)
+detail = (res.stderr or res.stdout or "").strip() or f"exit {res.returncode}"
+print(f"[headless-migrate-pacman] ERROR: pacman -Q {pkg} failed: {detail}", file=sys.stderr)
+raise SystemExit(1)
+PY
+}
+
+_cleanup_on_exit() {
+  if [[ "${PACMAN_SUCCEEDED}" != "1" ]]; then
+    if [[ "${CREATED_KERNEL_MARKER:-0}" == "1" ]]; then
+      CUR_KERNEL_META_STATE="$(_query_pkg_state "headless-phone-kernel-${DEVICE}" 2>/dev/null || echo error)"
+      if [[ "${CUR_KERNEL_META_STATE}" != "error" && "${CUR_KERNEL_META_STATE}" == "${PRE_KERNEL_META_STATE:-}" ]]; then
+        /usr/bin/python3 -c 'import os, pathlib; p = pathlib.Path("/var/lib/headless-phone/pacman-kernel-activation-pending.json"); p.unlink(missing_ok=True); dfd = os.open(str(p.parent), os.O_RDONLY); os.fsync(dfd); os.close(dfd)' 2>/dev/null || rm -f /var/lib/headless-phone/pacman-kernel-activation-pending.json
+      fi
+    fi
+    if [[ "${STASH_ACTIVE}" == "1" ]]; then
+      echo "[headless-migrate-pacman] Restoring stashed configuration files after aborted/failed migration..." >&2
+      _restore_stashed_configs
+    fi
+    if [[ "${REPO_BACKUP_ACTIVE}" == "1" ]]; then
+      if [[ "${PRE_SYSTEM_PRESENT}" != "1" ]] && _is_system_pkg_present; then
+        if [[ "${REPO_URL}" != "https://repo.headless-phone.funnyhat.club/pacman" ]]; then
+          _atomic_write_from_stdin 0644 /etc/pacman.d/headless-phone.conf <<EOF || true
+[headless-phone]
+SigLevel = Required DatabaseRequired
+Server = ${REPO_URL}/\$arch
+EOF
+        fi
+        echo "[headless-migrate-pacman] NOTE: headless-phone-system is already installed in Pacman; keeping the new Pacman repository configuration. Repair any interrupted Pacman state if needed, then re-run \`sudo headless-migrate-pacman\` with your original options to ensure all migration packages are installed (and run \`sudo boot-ctl flash --pending\` if a kernel flash was deferred)." >&2
+      else
+        echo "[headless-migrate-pacman] Restoring previous Pacman repository configuration after aborted/failed migration..." >&2
+        _restore_repo_configs
+      fi
+    fi
+  fi
+  rm -rf "${TMP_DIR}"
+}
+trap '_cleanup_on_exit' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+chmod 0700 "${TMP_DIR}"
+
+KEY_TMP="${TMP_DIR}/headless-phone.asc"
+if [[ -f /usr/share/pacman/keyrings/headless-phone.gpg ]]; then
+  cp /usr/share/pacman/keyrings/headless-phone.gpg "${KEY_TMP}"
+elif [[ -f /etc/headless-phone/pacman/headless-phone.asc ]]; then
+  cp /etc/headless-phone/pacman/headless-phone.asc "${KEY_TMP}"
+else
+  echo "[headless-migrate-pacman] Fetching repository signing key from ${REPO_URL}/headless-phone.asc..."
+  curl -fsSL --retry 3 "${REPO_URL}/headless-phone.asc" -o "${KEY_TMP}"
+fi
+
+# Verify primary key fingerprint fail-closed before trusting the repository.
+GPG_HOME="${TMP_DIR}/gpg"
+mkdir -m 0700 "${GPG_HOME}"
+KEY_COLONS="$(gpg --homedir "${GPG_HOME}" --batch --with-colons --show-keys "${KEY_TMP}")"
+PUB_COUNT="$(printf '%s\n' "${KEY_COLONS}" | awk -F: '$1 == "pub" {n++} END {print n+0}')"
+if [[ "${PUB_COUNT}" != "1" ]]; then
+  echo "[headless-migrate-pacman] ERROR: expected exactly 1 primary PGP key (got ${PUB_COUNT})" >&2
+  exit 1
+fi
+GOT_FPR="$(printf '%s\n' "${KEY_COLONS}" | awk -F: '$1 == "pub" {p=1; next} $1 == "fpr" && p {print $10; exit}')"
+if [[ "${GOT_FPR}" != "${EXPECTED_FPR}" ]]; then
+  echo "[headless-migrate-pacman] ERROR: signing key fingerprint mismatch! got=${GOT_FPR}, want=${EXPECTED_FPR}" >&2
+  exit 1
+fi
+
+# Ensure pacman keyring is initialized and trust the verified repository signing key.
+if [[ ! -d /etc/pacman.d/gnupg ]] || { [[ ! -f /etc/pacman.d/gnupg/pubring.gpg ]] && [[ ! -f /etc/pacman.d/gnupg/pubring.kbx ]]; }; then
+  pacman-key --init
+  pacman-key --populate archlinuxarm
+fi
+pacman-key --add "${KEY_TMP}"
+pacman-key --lsign-key "${EXPECTED_FPR}"
+
+_backup_repo_configs
+
+# Stop legacy pacman-repo-sync from reverting /etc/pacman.d/headless-phone.conf.
+if [[ -d /etc/headless-phone/pacman ]]; then
+  _atomic_write_from_stdin 0644 /etc/headless-phone/pacman/disabled < /dev/null
+fi
+if command -v systemctl >/dev/null 2>&1; then
+  systemctl disable pacman-repo-sync.service >/dev/null 2>&1 || true
+fi
+
+install -d -m 0755 /etc/pacman.d
+_atomic_write_from_stdin 0644 /etc/pacman.d/headless-phone.conf <<EOF
+[headless-phone]
+SigLevel = Required DatabaseRequired
+Server = ${REPO_URL}/\$arch
+EOF
+
+if [[ -f /etc/pacman.conf ]] && ! grep -Eq '^[[:space:]]*(\[headless-phone\]|Include[[:space:]]*=[[:space:]]*/etc/pacman\.d/headless-phone\.conf)([[:space:]]|$)' /etc/pacman.conf; then
+  PAC_CONF_MODE="$(stat -c '%a' -L /etc/pacman.conf 2>/dev/null || echo 0644)"
+  PAC_CONF_TMP="${TMP_DIR}/pacman.conf.new"
+  cat /etc/pacman.conf > "${PAC_CONF_TMP}"
+  printf '\n# headless-phone signed package repository\nInclude = /etc/pacman.d/headless-phone.conf\n' >> "${PAC_CONF_TMP}"
+  _atomic_write_from_stdin "${PAC_CONF_MODE}" /etc/pacman.conf < "${PAC_CONF_TMP}"
+fi
+
+COMMON_PACMAN_FLAGS=()
+if [[ "${ASSUME_YES}" == "1" ]]; then
+  COMMON_PACMAN_FLAGS+=(--noconfirm)
+fi
+
+# 1. Sync repository databases first (no packages installed yet) and check kernel availability.
+echo "[headless-migrate-pacman] Syncing Pacman repository databases..."
+pacman -Sy "${COMMON_PACMAN_FLAGS[@]}"
+
+if [[ "${SKIP_KERNEL}" != "1" ]]; then
+  if ! pacman -Si "headless-phone/headless-phone-kernel-${DEVICE}" >/dev/null 2>&1; then
+    echo "[headless-migrate-pacman] WARN: headless-phone/headless-phone-kernel-${DEVICE} is not published in ${REPO_URL} yet; migrating system + device packages only (install the kernel package once a v* release is published)." >&2
+    FILTERED_PKGS=()
+    for pkg in "${INSTALL_PKGS[@]}"; do
+      [[ "${pkg}" == "headless-phone/headless-phone-kernel-${DEVICE}" ]] && continue
+      FILTERED_PKGS+=("${pkg}")
+    done
+    INSTALL_PKGS=("${FILTERED_PKGS[@]}")
+    SKIP_KERNEL="1"
+  fi
+fi
+
+# 2. Predownload full system upgrade + headless-phone packages BEFORE touching any /etc/ config.
+#    If the user cancels or network/GPG fails, zero system files have been modified or stashed.
+#    Exclude kernel metapackage & versioned kernel packages from -u upgrades whenever kernel
+#    migration is skipped so an already-installed kernel package cannot upgrade and flash.
+DOWNLOAD_IGNORE_FLAGS=()
+if [[ "${SKIP_KERNEL}" == "1" ]]; then
+  DOWNLOAD_IGNORE_FLAGS+=(--ignore "headless-phone-kernel-${DEVICE},headless-phone-kernel-${DEVICE}-*")
+fi
+echo "[headless-migrate-pacman] Downloading system upgrades and headless-phone packages..."
+pacman -Suw --needed "${COMMON_PACMAN_FLAGS[@]}" "${DOWNLOAD_IGNORE_FLAGS[@]}" "${INSTALL_PKGS[@]}"
+
+# 3. Prepare untracked legacy files for safe Pacman adoption:
+#    - Unmodified stock files stay intact on disk and are passed via --overwrite.
+#    - Already pacman-owned files are skipped (safe on reruns).
+#    - Locally modified files stay live on disk (never moved away), are durably backed up
+#      alongside, passed via --overwrite, and atomically restored on abort or postinst.
+OVERWRITE_FILE="${TMP_DIR}/overwrites.txt"
+STASH_ACTIVE="1"
+if [[ -f /usr/lib/headless-phone/headless_pacman_migrate.py ]]; then
+  /usr/bin/python3 /usr/lib/headless-phone/headless_pacman_migrate.py --phase pre-migrate --overwrite-file "${OVERWRITE_FILE}"
+else
+  /usr/bin/python3 - "${OVERWRITE_FILE}" <<'PY'
+import hashlib, json, os, pathlib, shutil, subprocess, sys
+overwrite_out = pathlib.Path(sys.argv[1])
+state = pathlib.Path("/var/lib/headless-phone")
+orig = state / "installed-system-manifest.json"
+pre = state / "installed-system-manifest.json.pre-pacman"
+if orig.is_file() and not pre.is_file():
+    shutil.copy2(orig, pre)
+known = {
+    "/etc/NetworkManager/conf.d/10-headless-phone.conf": {"1467145adc69e268c4f4490a999a353f6eccf1b69504dbc600944c36d9ea133d"},
+    "/etc/systemd/zram-generator.conf": {"66f900f9fe5e77a5d14d9bef5837fa22c61f7cc9822e006da912a29b64fbac9f"},
+    "/etc/cloud/cloud.cfg.d/90-headless-phone-arch.cfg": {"255eff0f0c0aef3e6e04a8bd0dbe6e7bdc5e29d967dde6ca97b8bf3ed47c726a"},
+    "/etc/cloud/cloud.cfg.d/90-headless-nocloud.cfg": {"9e0486d097740a83678a180798e9905a66df4ee9eb43061e38c2fcb9aabf478f"},
+    "/etc/ssh/sshd_config.d/90-headless-phone.conf": {"64ef7bf6e47225ca5271ad69f74cc1c089a66aa78b8fe4ea47b3f7d412f1e7fb"},
+}
+for name in ("installed-system-manifest.json", "installed-system-manifest.json.pre-pacman"):
+    p = state / name
+    if p.is_file():
+        try:
+            for e in json.loads(p.read_text(encoding="utf-8")).get("files") or []:
+                if isinstance(e, dict) and isinstance(e.get("path"), str) and isinstance(e.get("sha256"), str):
+                    known.setdefault(e["path"], set()).add(e["sha256"].lower())
+        except Exception:
+            pass
+pac_s = state / "pacman-managed.sha256"
+if pac_s.is_file():
+    for ln in pac_s.read_text(encoding="utf-8", errors="replace").splitlines():
+        parts = ln.strip().split()
+        if len(parts) == 2 and len(parts[0]) == 64:
+            known.setdefault(parts[1], set()).add(parts[0].lower())
+def is_owned(path_s: str) -> bool:
+    return subprocess.run(["pacman", "-Qoq", "--", path_s], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False).returncode == 0
+def fsync_dir(d: pathlib.Path) -> None:
+    dfd = os.open(str(d), os.O_RDONLY)
+    try:
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
+def write_saved_atomic(data: dict) -> None:
+    state.mkdir(parents=True, exist_ok=True)
+    dst = state / "pre-pacman-saved-configs.json"
+    if not data:
+        if dst.exists():
+            dst.unlink()
+            fsync_dir(state)
+        return
+    tmp = state / f".pre-pacman-saved-configs.{os.getpid()}.tmp"
+    with tmp.open("wb") as f:
+        f.write((json.dumps(data, indent=2, sort_keys=True) + "\n").encode("utf-8"))
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, dst)
+    fsync_dir(state)
+overwrites = ["etc/pacman.d/headless-phone.conf"]
+saved = {}
+saved_file = state / "pre-pacman-saved-configs.json"
+if saved_file.is_file():
+    try:
+        loaded = json.loads(saved_file.read_text(encoding="utf-8"))
+        if isinstance(loaded, dict):
+            saved.update(loaded)
+    except Exception:
+        pass
+def copy_atomic(src: pathlib.Path, dst: pathlib.Path) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.parent / f".{dst.name}.{os.getpid()}.tmp"
+    try:
+        shutil.copy2(src, tmp)
+        with tmp.open("rb") as fh:
+            os.fsync(fh.fileno())
+        os.replace(tmp, dst)
+        fsync_dir(dst.parent)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+for cf in (
+    "/etc/NetworkManager/conf.d/10-headless-phone.conf",
+    "/etc/systemd/zram-generator.conf",
+    "/etc/cloud/cloud.cfg.d/90-headless-nocloud.cfg",
+    "/etc/cloud/cloud.cfg.d/90-headless-phone-arch.cfg",
+    "/etc/ssh/sshd_config.d/90-headless-phone.conf",
+    "/etc/headless-phone/device",
+    "/etc/headless-phone/device.conf",
+    "/etc/headless-phone/bootctrl.conf",
+    "/etc/headless-phone/vendor.conf",
+):
+    fp = pathlib.Path(cf)
+    if not fp.is_file() or fp.is_symlink() or is_owned(cf):
+        continue
+    digest = hashlib.sha256(fp.read_bytes()).hexdigest()
+    rel = cf.lstrip("/")
+    stash = f"{cf}.headless-pre-pacman"
+    sp = pathlib.Path(stash)
+    if sp.exists() or sp.is_symlink():
+        raise SystemExit(
+            f"[headless-migrate-pacman] ERROR: refusing to proceed with unresolved pre-migration backup {stash}; "
+            f"inspect or remove it before retrying migration"
+        )
+    if cf in known and digest in known[cf]:
+        if rel not in overwrites:
+            overwrites.append(rel)
+    else:
+        saved[cf] = stash
+        write_saved_atomic(saved)
+        copy_atomic(fp, sp)
+        if rel not in overwrites:
+            overwrites.append(rel)
+for kr in ("/usr/share/pacman/keyrings/headless-phone.gpg", "/usr/share/pacman/keyrings/headless-phone-trusted"):
+    kp = pathlib.Path(kr)
+    if kp.is_file() and not kp.is_symlink() and not is_owned(kr):
+        overwrites.append(kr.lstrip("/"))
+overwrite_out.write_text("\n".join(overwrites) + "\n", encoding="utf-8")
+PY
+fi
+
+PACMAN_FLAGS=(-Su --needed "${COMMON_PACMAN_FLAGS[@]}")
+while IFS= read -r ow; do
+  [[ -n "${ow}" ]] && PACMAN_FLAGS+=(--overwrite "${ow}")
+done < "${OVERWRITE_FILE}"
+
+# If the running kernel's /usr/lib/modules/<kver> is untracked (<= v0.6.0 rootfs) and the
+# predownloaded kernel metapackage targets the exact same kver, verify .ko* binary identity
+# BEFORE allowing --overwrite; if modules differ, omit the kernel package and migrate
+# system + device safely until a distinct kernel release is published.
+if [[ "${SKIP_KERNEL}" != "1" ]]; then
+  RUNNING_KVER="$(uname -r)"
+  if [[ -f "/usr/lib/modules/${RUNNING_KVER}/modules.dep" ]] && ! pacman -Qo "/usr/lib/modules/${RUNNING_KVER}/modules.dep" >/dev/null 2>&1; then
+    SAME_KVER_CHECK="$(/usr/bin/python3 - "${DEVICE}" "${RUNNING_KVER}" <<'PY'
+import hashlib, os, pathlib, re, subprocess, sys, urllib.parse
+device, kver = sys.argv[1], sys.argv[2]
+kver_pkg = re.sub(r"[^a-z0-9.+-]+", "-", kver.lower()).strip("-")
+meta_pkg_name = f"headless-phone-kernel-{device}"
+ver_pkg_prefix = f"{meta_pkg_name}-"
+ver_pkg_name = f"{ver_pkg_prefix}{kver_pkg}"
+c_env = {**os.environ, "LC_ALL": "C", "LANG": "C", "LANGUAGE": "C"}
+
+# Discover configured pacman cache directories (defaulting to /var/cache/pacman/pkg).
+cache_dirs: list[pathlib.Path] = []
+pc = subprocess.run(["pacman-conf", "CacheDir"], capture_output=True, text=True, env=c_env, check=False)
+if pc.returncode == 0:
+    for ln in pc.stdout.splitlines():
+        ln = ln.strip()
+        if ln:
+            cache_dirs.append(pathlib.Path(ln))
+if not cache_dirs:
+    cache_dirs = [pathlib.Path("/var/cache/pacman/pkg")]
+
+def find_cached(fname: str) -> pathlib.Path | None:
+    for cd in cache_dirs:
+        cand = cd / fname
+        if cand.is_file() and not cand.name.endswith(".sig"):
+            return cand
+    return None
+
+# Query machine-readable package metadata via --print-format (locale-independent) and read
+# the predownloaded metapackage's .PKGINFO to determine its exact versioned kernel dependency.
+sp = subprocess.run(
+    ["pacman", "-Sp", "--print-format", "%n\t%v\t%l", f"headless-phone/{meta_pkg_name}"],
+    capture_output=True,
+    text=True,
+    env=c_env,
+    check=False,
+)
+if sp.returncode != 0:
+    print("incompatible:unverifiable-kernel-metadata")
+    raise SystemExit(0)
+
+printed: dict[str, tuple[str, str]] = {}
+for ln in sp.stdout.splitlines():
+    parts = ln.strip().split("\t")
+    if len(parts) == 3:
+        fname = pathlib.PurePosixPath(urllib.parse.urlparse(parts[2]).path).name
+        printed[parts[0]] = (parts[1], fname)
+
+meta_info = printed.get(meta_pkg_name)
+meta_pkg = find_cached(meta_info[1]) if meta_info and meta_info[1] else None
+if meta_pkg is None:
+    print("incompatible:unverifiable-kernel-metadata")
+    raise SystemExit(0)
+
+pkginfo = subprocess.run(["tar", "-xOf", str(meta_pkg), ".PKGINFO"], capture_output=True, text=True, env=c_env, check=False)
+if pkginfo.returncode != 0:
+    print("incompatible:unverifiable-kernel-metadata")
+    raise SystemExit(0)
+
+target_deps: list[tuple[str, str]] = []
+for ln in pkginfo.stdout.splitlines():
+    if ln.startswith("depend = "):
+        tok = ln.split(" = ", 1)[1].strip()
+        m = re.match(r"^([^<>=]+)(?:(?:<=|>=|=|<|>)(.+))?$", tok)
+        if m and m.group(1).startswith(ver_pkg_prefix):
+            target_deps.append((m.group(1), m.group(2) or ""))
+
+if not target_deps:
+    print("incompatible:unverifiable-kernel-metadata")
+    raise SystemExit(0)
+
+matched_ver = next((dv for dn, dv in target_deps if dn == ver_pkg_name), None)
+if matched_ver is None:
+    print("different")
+    raise SystemExit(0)
+
+# Same kernel_release! Locate predownloaded versioned package and compare .ko* SHA-256.
+ver_pkg: pathlib.Path | None = None
+if ver_pkg_name in printed and printed[ver_pkg_name][1]:
+    ver_pkg = find_cached(printed[ver_pkg_name][1])
+if ver_pkg is None and matched_ver:
+    for cd in cache_dirs:
+        cands = [c for c in sorted(cd.glob(f"{ver_pkg_name}-{matched_ver}-*.pkg.tar.*")) if not c.name.endswith(".sig")]
+        if cands:
+            ver_pkg = cands[0]
+            break
+if ver_pkg is None:
+    print("incompatible:missing-cached-pkg")
+    raise SystemExit(0)
+stamp_rel = f"usr/lib/headless-phone/boot/{kver}/modules-ko.sha256"
+ext = subprocess.run(["tar", "-xOf", str(ver_pkg), stamp_rel], capture_output=True, text=True, env=c_env, check=False)
+incoming_ko = ext.stdout.strip().lower() if ext.returncode == 0 else ""
+if not re.fullmatch(r"[0-9a-f]{64}", incoming_ko):
+    print("incompatible:missing-modules-ko-stamp")
+    raise SystemExit(0)
+root = pathlib.Path("/usr/lib/modules") / kver
+h = hashlib.sha256()
+for p in sorted(root.rglob("*"), key=lambda x: x.relative_to(root).as_posix()):
+    rel_s = p.relative_to(root).as_posix()
+    if not any(rel_s.endswith(suf) for suf in (".ko", ".ko.gz", ".ko.xz", ".ko.zst")):
+        continue
+    rel = rel_s.encode("utf-8")
+    if p.is_symlink():
+        h.update(b"L\0" + rel + b"\0" + str(p.readlink()).encode("utf-8") + b"\0")
+    elif p.is_file():
+        h.update(b"F\0" + rel + b"\0" + hashlib.sha256(p.read_bytes()).hexdigest().encode("ascii") + b"\0")
+existing_ko = h.hexdigest()
+print("compatible" if existing_ko == incoming_ko else f"incompatible:{existing_ko[:12]}!={incoming_ko[:12]}")
+PY
+)"
+    if [[ "${SAME_KVER_CHECK}" == "compatible" ]]; then
+      PACMAN_FLAGS+=(--overwrite "usr/lib/modules/${RUNNING_KVER}/*")
+    elif [[ "${SAME_KVER_CHECK}" != "different" ]]; then
+      REASON="${SAME_KVER_CHECK#incompatible:}"
+      [[ -z "${REASON}" ]] && REASON="unverifiable-kernel-metadata"
+      echo "[headless-migrate-pacman] WARN: could not safely adopt incoming headless-phone-kernel-${DEVICE} over untracked '${RUNNING_KVER}' (${REASON}); refusing unsafe in-place module overwrite. Migrating system + device packages only until a distinct kernel release is published." >&2
+      FILTERED_PKGS=()
+      for pkg in "${INSTALL_PKGS[@]}"; do
+        [[ "${pkg}" == "headless-phone/headless-phone-kernel-${DEVICE}" ]] && continue
+        FILTERED_PKGS+=("${pkg}")
+      done
+      INSTALL_PKGS=("${FILTERED_PKGS[@]}")
+      SKIP_KERNEL="1"
+    fi
+  fi
+fi
+
+if [[ "${SKIP_KERNEL}" == "1" ]]; then
+  PACMAN_FLAGS+=(--ignore "headless-phone-kernel-${DEVICE},headless-phone-kernel-${DEVICE}-*")
+fi
+
+CREATED_KERNEL_MARKER="0"
+PRE_KERNEL_META_STATE=""
+PRE_KERNEL_META_VER=""
+if [[ "${SKIP_KERNEL}" != "1" ]]; then
+  PRE_KERNEL_META_STATE="$(_query_pkg_state "headless-phone-kernel-${DEVICE}")"
+  if [[ "${PRE_KERNEL_META_STATE}" == installed:* ]]; then
+    PRE_KERNEL_META_VER="${PRE_KERNEL_META_STATE#installed:}"
+  fi
+  if [[ ! -f /var/lib/headless-phone/pacman-kernel-activation-pending.json ]]; then
+    /usr/bin/python3 - "${DEVICE}" "${PRE_KERNEL_META_VER}" <<'PY'
+import datetime, hashlib, json, os, pathlib, sys
+device, pre_ver = sys.argv[1], sys.argv[2]
+state = pathlib.Path("/var/lib/headless-phone")
+state.mkdir(parents=True, exist_ok=True)
+def sha_or_empty(p: pathlib.Path) -> str:
+    try:
+        p.lstat()
+    except FileNotFoundError:
+        return ""
+    if not p.is_file() or p.is_symlink():
+        raise SystemExit(f"[headless-migrate-pacman] ERROR: unexpected non-regular file at {p}")
+    return hashlib.sha256(p.read_bytes()).hexdigest()
+dst = state / "pacman-kernel-activation-pending.json"
+tmp = state / f".pacman-kernel-activation-pending.{os.getpid()}.tmp"
+payload = (json.dumps({
+    "created_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    "device": device,
+    "meta_pkg": f"headless-phone-kernel-{device}",
+    "pre_version": pre_ver,
+    "pre_last_update_sha256": sha_or_empty(state / "last-update.json"),
+    "pre_pending_update_sha256": sha_or_empty(state / "pending-update.json"),
+}, indent=2, sort_keys=True) + "\n").encode("utf-8")
+try:
+    with tmp.open("wb") as fh:
+        fh.write(payload)
+        fh.flush()
+        os.chmod(tmp, 0o644)
+        os.fsync(fh.fileno())
+    os.replace(tmp, dst)
+    dfd = os.open(str(state), os.O_RDONLY)
+    try:
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
+except BaseException:
+    tmp.unlink(missing_ok=True)
+    raise
+PY
+    CREATED_KERNEL_MARKER="1"
+  fi
+fi
+
+echo "[headless-migrate-pacman] Installing native headless-phone Pacman packages (full -Su upgrade)..."
+pacman "${PACMAN_FLAGS[@]}" "${INSTALL_PKGS[@]}"
+PACMAN_SUCCEEDED="1"
+
+# If this run created the activation marker only as a pre-transaction guard, and
+# headless-phone-kernel-<device> was already installed at the exact same version
+# (meaning --needed was a genuine no-op for an already-activated kernel), clear
+# the marker we just created so idempotent reruns do not re-trigger flashing.
+if [[ "${CREATED_KERNEL_MARKER}" == "1" && "${PRE_KERNEL_META_STATE}" == installed:* ]]; then
+  CUR_KERNEL_META_STATE="$(_query_pkg_state "headless-phone-kernel-${DEVICE}" 2>/dev/null || echo error)"
+  if [[ "${CUR_KERNEL_META_STATE}" != "error" && "${CUR_KERNEL_META_STATE}" == "${PRE_KERNEL_META_STATE}" ]]; then
+    /usr/bin/python3 -c 'import os, pathlib; p = pathlib.Path("/var/lib/headless-phone/pacman-kernel-activation-pending.json"); p.unlink(missing_ok=True); dfd = os.open(str(p.parent), os.O_RDONLY); os.fsync(dfd); os.close(dfd)' 2>/dev/null || rm -f /var/lib/headless-phone/pacman-kernel-activation-pending.json
+  fi
+fi
+
+# If an interrupted earlier run committed system/device packages to Pacman's DB
+# before their post_install hooks finished, --needed above may have skipped them;
+# replay any unfinished legacy migration cleanup before completing.
+if [[ -f /usr/lib/headless-phone/headless_pacman_migrate.py ]] && {
+  [[ -f /var/lib/headless-phone/installed-system-manifest.json ]] ||
+  [[ -f /var/lib/headless-phone/installed-system-manifest.json.pre-pacman ]]
+}; then
+  REPLAYED_MIGRATION="0"
+  if pacman -Qq headless-phone-system >/dev/null 2>&1 && [[ ! -f /var/lib/headless-phone/system-migrated-to-pacman ]]; then
+    /usr/bin/python3 /usr/lib/headless-phone/headless_pacman_migrate.py --phase postinst-system
+    if command -v pacman-key >/dev/null 2>&1 && [[ -d /etc/pacman.d/gnupg ]] && { [[ -f /etc/pacman.d/gnupg/pubring.gpg ]] || [[ -f /etc/pacman.d/gnupg/pubring.kbx ]]; }; then
+      pacman-key --populate headless-phone >/dev/null 2>&1 || true
+    fi
+    REPLAYED_MIGRATION="1"
+  fi
+  if pacman -Qq "headless-phone-device-${DEVICE}" >/dev/null 2>&1; then
+    /usr/bin/python3 /usr/lib/headless-phone/headless_pacman_migrate.py --phase postinst-device --device "${DEVICE}"
+    REPLAYED_MIGRATION="1"
+  fi
+  if [[ "${REPLAYED_MIGRATION}" == "1" ]] && command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
+    systemctl daemon-reload || true
+  fi
+fi
+
+# Preserve custom --repo-url if the user overrode the default repository URL.
+if [[ "${REPO_URL}" != "https://repo.headless-phone.funnyhat.club/pacman" ]]; then
+  _atomic_write_from_stdin 0644 /etc/pacman.d/headless-phone.conf <<EOF
+[headless-phone]
+SigLevel = Required DatabaseRequired
+Server = ${REPO_URL}/\$arch
+EOF
+fi
+
+# Reconcile any interrupted kernel metapackage activation whose post_install hook
+# never ran (e.g., power loss after Pacman DB commit before scriptlet execution,
+# skipped on retry by --needed), while respecting --skip-kernel.
+if [[ -f /var/lib/headless-phone/pacman-kernel-activation-pending.json ]]; then
+  if [[ "${SKIP_KERNEL}" == "1" ]]; then
+    echo "[headless-migrate-pacman] NOTE: a prior kernel package install still has pending raw boot activation (skipped because --skip-kernel is active); re-run without --skip-kernel or flash manually with \`sudo boot-ctl flash --boot-dir /usr/lib/headless-phone/boot/<kver>\`." >&2
+  elif [[ -f /usr/lib/headless-phone/headless_pacman_migrate.py ]]; then
+    /usr/bin/python3 /usr/lib/headless-phone/headless_pacman_migrate.py --phase reconcile-kernel-activation --device "${DEVICE}"
+  else
+    echo "[headless-migrate-pacman] ERROR: pacman-kernel-activation-pending.json is present but /usr/lib/headless-phone/headless_pacman_migrate.py is missing." >&2
+    exit 1
+  fi
+fi
+
+if [[ -f /var/lib/headless-phone/pending-flash.json ]]; then
+  echo "[headless-migrate-pacman] WARN: Pacman packages are installed, but raw boot partition activation is pending (pending-flash.json). Resolve the reported issue and run: sudo boot-ctl flash --pending" >&2
+elif [[ -f /var/lib/headless-phone/pacman-kernel-activation-pending.json ]]; then
+  echo "[headless-migrate-pacman] WARN: Pacman packages are installed, but raw boot partition activation is deferred (pacman-kernel-activation-pending.json preserved)." >&2
+else
+  echo "[headless-migrate-pacman] Migration complete!"
+fi
+if [[ -f /var/run/reboot-required ]]; then
+  echo "[headless-migrate-pacman] A reboot is required to activate the updated kernel (run: sudo reboot)."
+fi
+echo "[headless-migrate-pacman] Going forward, keep everything updated with: sudo pacman -Syu"

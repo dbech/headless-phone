@@ -41,8 +41,14 @@ import zipfile
 from typing import Any, Callable
 
 
+def _default_lib_dir() -> pathlib.Path:
+    fhs = pathlib.Path("/usr/lib/headless-phone/lm")
+    legacy = pathlib.Path("/usr/local/lib/headless-lm")
+    return fhs if fhs.is_dir() or not legacy.is_dir() else legacy
+
+
 DEFAULT_RUNTIME_DIR = pathlib.Path("/run/headless-bionic")
-DEFAULT_LIB_DIR = pathlib.Path("/usr/local/lib/headless-lm")
+DEFAULT_LIB_DIR = _default_lib_dir()
 DEFAULT_ASSETS_DIR = pathlib.Path("/var/lib/headless-lm/runtime")
 DEFAULT_MODELS_DIR = pathlib.Path("/var/lib/headless-lm/models")
 DEFAULT_CACHE_DIR = pathlib.Path("/var/cache/headless-lm")
@@ -121,8 +127,10 @@ MODEL_CATALOG: dict[str, dict[str, Any]] = {
 def _load_bionic_helper():
     here = pathlib.Path(__file__).resolve()
     candidates = [
-        pathlib.Path("/usr/local/lib/headless_bionic.py"),
+        here.parent.parent / "lib" / "headless-phone" / "headless_bionic.py",
         here.parent.parent / "lib" / "headless_bionic.py",
+        pathlib.Path("/usr/lib/headless-phone/headless_bionic.py"),
+        pathlib.Path("/usr/local/lib/headless_bionic.py"),
     ]
     for path in candidates:
         if path.is_file():
@@ -131,7 +139,7 @@ def _load_bionic_helper():
                 mod = importlib.util.module_from_spec(spec)
                 spec.loader.exec_module(mod)
                 return mod
-    raise RuntimeError("headless_bionic.py not found under /usr/local/lib/")
+    raise RuntimeError("headless_bionic.py not found under /usr/lib/headless-phone/ or /usr/local/lib/")
 
 
 def _read_text(path: pathlib.Path) -> str | None:

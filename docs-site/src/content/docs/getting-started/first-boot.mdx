@@ -49,8 +49,8 @@ The initramfs, `mount-vendor`, `cloud-init`, `firstboot-setup` and the default l
 
 - **Network:** NetworkManager instead of `systemd-networkd` and Netplan. Wired Ethernet uses DHCP. To join a Wi-Fi network, run `sudo nmcli device wifi connect "MyHomeWiFi" --ask`.
 - **SSH:** the unit is `sshd.service`, not `ssh.service`.
-- **Pacman keys & signed repo:** `pacman-init.service` creates the device's own keyring on the first boot, and `pacman-repo-sync.service` configures and trusts the signed `[headless-phone]` Pacman repository (`https://dbech.github.io/headless-phone/pacman/$arch`) for `headless-btop`. If `pacman` complains about keys, check that both units have finished.
-- **Updates:** `sudo pacman -Syu` for Arch packages (including `headless-btop`). The kernel comes from [`os-upgrade`](/operations/ota-updates/), not from `pacman`.
+- **Pacman keys & signed repo:** `pacman-init.service` creates the device's own keyring on first boot and populates both `archlinuxarm` and the packaged `headless-phone` keyring (`/usr/share/pacman/keyrings/headless-phone.{gpg,-trusted}`), with `/etc/pacman.d/headless-phone.conf` pointing to `https://repo.headless-phone.funnyhat.club/pacman/$arch`. If `pacman` complains about keys, check that `pacman-init.service` has finished.
+- **Updates:** `sudo pacman -Syu` updates everything — Arch packages, Docker, `headless-phone-system`, `headless-phone-device-<codename>`, `headless-btop`, and the versioned Linux kernel (`headless-phone-kernel-<codename>`, flashed via `boot-ctl`; see [OS & Kernel Updates](/operations/ota-updates/)).
 
 The YAML file below works for both. Commands under `runcmd` run as written, so use `pacman` there instead of `apt-get`.
 

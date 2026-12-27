@@ -49,18 +49,18 @@ Debian 13 (default)                                   Arch Linux ARM (rootfs/arc
 |---|---|---|
 | Devices | All (default) | Those with `arch` in `SUPPORTED_DISTROS`; currently `raven` and `flame` (**verified live**), plus `xun` (experimental) |
 | Base | `mmdebstrap` from the Debian archive | Arch Linux ARM tarball, checked against the pinned `rootfs/arch/keys/alarm-builder.asc` |
-| Packages | `apt` | `pacman`; the kernel is not an Arch package |
+| Packages | `apt` (`https://repo.headless-phone.funnyhat.club/apt` + `boot-ctl`) | `pacman` (`https://repo.headless-phone.funnyhat.club/pacman` + `boot-ctl`) |
 | Network | `systemd-networkd`, Netplan | NetworkManager (`nmcli`) |
 | SSH unit | `ssh.service` | `sshd.service` |
 | Docker | Docker CE packages | Arch packages |
 | Swap | None by default | zram (`zram-generator`) |
 | Flash-time network settings | Netplan `network-config` | `.nmconnection` files in `/etc/NetworkManager/system-connections/`, written by `user-data` |
-| Images | `out/<device>/rootfs/` | `out/<device>/rootfs-arch/` |
-| OTA system bundle | `headless-phone-system-<device>.tar.zst` | `headless-phone-system-<device>-arch.tar.zst` |
+| Images | `out/<device>/rootfs/` (+ `debs/*.deb`) | `out/<device>/rootfs-arch/` (+ `pkgs/*.pkg.tar.zst`) |
+| Native packages | `headless-phone-{system,device-<dev>,kernel-<dev>}` + `btop` (`.deb`) | `headless-phone-{system,device-<dev>,kernel-<dev>}` + `headless-btop` (`.pkg.tar.zst`) |
 
-The hardware commands in `/usr/local/bin/`, the core daemons, the `admin` user, `cloud-init` and `os-upgrade` are the same on both.
+The hardware commands (installed under `/usr/bin/` with `/usr/local/bin/` compatibility symlinks), the core daemons, `boot-ctl`, the `admin` user, and `cloud-init` are shared across both OSes.
 
-**The marker `/etc/headless-phone/distro`** (`debian` or `arch`) ties this together. `tools/flash.py` and the WebUSB installer read it from the image to choose the seed format, and refuse an image that is not the OS you asked for. `os-upgrade` reads it on the device to choose the system bundle, and refuses a bundle for the other OS. It never changes the marker, so switching OS means flashing `userdata` again. Images without the marker are older Debian images.
+**The marker `/etc/headless-phone/distro`** (`debian` or `arch`) ties this together. `tools/flash.py` and the WebUSB installer read it from the image to choose the seed format, and refuse an image that is not the OS you asked for. Package updates never change the marker, so switching OS means flashing `userdata` again. Images without the marker are older Debian images.
 
 **Verification is per OS.** `ARCH_VERIFICATION_STATUS` and `distros.arch` in `hardware-verification.json` are separate from the Debian record, and a result on one OS does not count for the other.
 

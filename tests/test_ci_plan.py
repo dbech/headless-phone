@@ -263,6 +263,45 @@ class TestCiPlanScoping(unittest.TestCase):
         self.assertTrue(release_tag["run_debian_build"])
         self.assertTrue(release_tag["package_sources"])
 
+    def test_arch_scoping_and_release_arch_matrix(self) -> None:
+        arch_verified = ["raven", "flame"]
+        p_arch = ci_plan.plan_automatic_ci(
+            REPO_ROOT,
+            event="pull_request",
+            ref="refs/pull/1/merge",
+            verified_devices=VERIFIED,
+            verified_arch_devices=arch_verified,
+            changed_files=["rootfs/arch/build.sh", "pacman/build_repo.py"],
+        )
+        self.assertFalse(p_arch["run_build"])
+        self.assertFalse(p_arch["run_debian_build"])
+        self.assertTrue(p_arch["run_arch_build"])
+        self.assertEqual(p_arch["arch_devices"], arch_verified)
+        self.assertFalse(p_arch["package_sources"])
+
+        p_pdx = ci_plan.plan_automatic_ci(
+            REPO_ROOT,
+            event="pull_request",
+            ref="refs/pull/1/merge",
+            verified_devices=VERIFIED,
+            verified_arch_devices=arch_verified,
+            changed_files=["devices/pdx223/patches/0001-dts.patch"],
+        )
+        self.assertFalse(p_pdx["run_arch_build"])
+        self.assertEqual(p_pdx["arch_devices"], [])
+
+        p_tag = ci_plan.plan_automatic_ci(
+            REPO_ROOT,
+            event="push",
+            ref="refs/tags/v0.7.0",
+            verified_devices=VERIFIED,
+            verified_arch_devices=arch_verified,
+            changed_files=[],
+        )
+        self.assertEqual(p_tag["arch_devices"], arch_verified)
+        self.assertTrue(p_tag["run_arch_build"])
+        self.assertTrue(p_tag["package_sources"])
+
     def test_non_master_branch_push_skips_builds(self) -> None:
         p = self._plan(["kernel/build.sh"], event="push", ref="refs/heads/feat/foo")
         self.assertFalse(p["run_build"])
@@ -308,8 +347,12 @@ class TestCiWorkflowWiring(unittest.TestCase):
         rootfs_upload = next(
             s for s in WORKFLOW["jobs"]["rootfs"]["steps"] if s.get("name") == "Upload rootfs artifact"
         )
+        arch_upload = next(
+            s for s in WORKFLOW["jobs"]["rootfs-arch"]["steps"] if s.get("name") == "Upload Arch rootfs artifact"
+        )
         self.assertEqual(kernel_upload["if"], "needs.checks.outputs.package_sources == 'true'")
         self.assertEqual(rootfs_upload["if"], "needs.checks.outputs.package_sources == 'true'")
+        self.assertEqual(arch_upload["if"], "needs.checks.outputs.package_sources == 'true'")
         self.assertNotIn("actions/cache", CI_TEXT)
 
         # Manual workflow_dispatch on a v* tag always forces package_sources=true.
@@ -377,6 +420,8 @@ class TestCiWorkflowWiring(unittest.TestCase):
             self.assertEqual(out["source"], "ci-verify-stub")
             stub_tar = tmp / "out" / "rango" / "boot" / "modules-0.0.0-ci-verify.tar.zst"
             self.assertTrue(stub_tar.is_file())
+            self.assertTrue((tmp / "out" / "rango" / "boot" / "boot-manifest.json").is_file())
+            self.assertTrue((tmp / "out" / "rango" / "boot" / "SHA256SUMS.txt").is_file())
 
 
 if __name__ == "__main__":

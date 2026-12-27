@@ -187,14 +187,39 @@ def classify_changed_files(
     *,
     event: str,
     versions_diff: str | None = None,
+    verified_arch_devices: list[str] | None = None,
 ) -> tuple[list[str], list[str], list[str]]:
     """Map changed repo paths to ordered `(kernel_devices, rootfs_devices, reasons)`."""
+    kernel_devices, rootfs_devices, _, reasons = classify_changed_files_full(
+        changed_files,
+        verified_devices,
+        infos,
+        event=event,
+        versions_diff=versions_diff,
+        verified_arch_devices=verified_arch_devices,
+    )
+    return kernel_devices, rootfs_devices, reasons
+
+
+def classify_changed_files_full(
+    changed_files: list[str],
+    verified_devices: list[str],
+    infos: dict[str, DeviceInfo],
+    *,
+    event: str,
+    versions_diff: str | None = None,
+    verified_arch_devices: list[str] | None = None,
+) -> tuple[list[str], list[str], list[str], list[str]]:
+    """Map changed repo paths to ordered `(kernel_devices, rootfs_devices, arch_devices, reasons)`."""
     verified_set = set(verified_devices)
+    arch_verified = list(verified_arch_devices or [])
+    arch_verified_set = set(arch_verified)
     is_pr = event == "pull_request"
     rep_devices = select_representative_pr_devices(verified_devices, infos)
 
     kernel_set: set[str] = set()
     rootfs_set: set[str] = set()
+    arch_set: set[str] = set()
     reasons: list[str] = []
 
     def add_reason(msg: str) -> None:
@@ -217,16 +242,25 @@ def classify_changed_files(
             if dev not in verified_set:
                 add_reason(f"devices/{dev}/: experimental profile (0 verified builds)")
                 continue
-            if rel_dev.startswith("arch/") or rel_dev == "hardware-verification.json":
+            if rel_dev.startswith("arch/"):
+                if dev in arch_verified_set:
+                    arch_set.add(dev)
+                    add_reason(f"devices/{dev}/arch/: Arch rootfs-only for {dev}")
+                continue
+            if rel_dev == "hardware-verification.json":
                 continue
             if "/" not in rel_dev and rel_dev.endswith(".md"):
                 continue
             if rel_dev.startswith("overlay/"):
                 rootfs_set.add(dev)
+                if dev in arch_verified_set:
+                    arch_set.add(dev)
                 add_reason(f"devices/{dev}/overlay/: rootfs-only for {dev}")
             else:
                 kernel_set.add(dev)
                 rootfs_set.add(dev)
+                if dev in arch_verified_set:
+                    arch_set.add(dev)
                 add_reason(f"devices/{dev}/: kernel+rootfs for {dev}")
             continue
 
@@ -314,16 +348,33 @@ def classify_changed_files(
         # 4. Rootfs (Debian vs Arch)
         if parts[0] == "rootfs":
             if len(parts) >= 2 and parts[1] == "arch":
-                add_reason("rootfs/arch/: Arch-only (verified by unit checks; manual dispatch builds Arch images)")
+                if arch_verified:
+                    arch_set.update(arch_verified)
+                    add_reason(f"rootfs/arch/: Arch rootfs-only for {arch_verified}")
+                else:
+                    add_reason("rootfs/arch/: Arch-only (verified by unit checks; manual dispatch builds Arch images)")
                 continue
             rootfs_set.update(verified_devices)
-            add_reason("rootfs/: Debian rootfs-only for all verified devices")
+            if arch_verified:
+                arch_set.update(arch_verified)
+            add_reason("rootfs/: rootfs-only for all verified devices")
             continue
 
-        # 5. Packages and APT repo config consumed by Debian rootfs
-        if parts[0] in ("packages", "apt"):
+        # 5. Packages and APT/Pacman repo config consumed by Debian/Arch rootfs
+        if parts[0] == "packages":
             rootfs_set.update(verified_devices)
-            add_reason(f"{parts[0]}/: Debian rootfs-only for all verified devices")
+            if arch_verified:
+                arch_set.update(arch_verified)
+            add_reason("packages/: Debian & Arch rootfs-only for verified devices")
+            continue
+        if parts[0] == "apt":
+            rootfs_set.update(verified_devices)
+            add_reason("apt/: Debian rootfs-only for all verified devices")
+            continue
+        if parts[0] == "pacman":
+            if arch_verified:
+                arch_set.update(arch_verified)
+                add_reason(f"pacman/: Arch rootfs-only for {arch_verified}")
             continue
 
         # 6. Tools consumed by boot images or rootfs runtimes
@@ -338,6 +389,8 @@ def classify_changed_files(
                 targets = rep_devices if is_pr else verified_devices
                 kernel_set.update(targets)
                 rootfs_set.update(verified_devices)
+                if arch_verified:
+                    arch_set.update(arch_verified)
                 add_reason(f"tools/ci_plan.py: kernel {targets} + all verified rootfs")
                 continue
             if parts[1] in RUNTIME_SUBSYSTEMS:
@@ -346,6 +399,7 @@ def classify_changed_files(
                 needed = ("tpu", "lm") if subsys == "tpu" else (subsys,)
                 devs = [d for d in verified_devices if any(r in infos[d].runtimes for r in needed)]
                 rootfs_set.update(devs)
+                arch_set.update(d for d in devs if d in arch_verified_set)
                 add_reason(f"tools/{subsys}/: rootfs-only for {devs}")
                 continue
 
@@ -354,15 +408,19 @@ def classify_changed_files(
             targets = rep_devices if is_pr else verified_devices
             kernel_set.update(targets)
             rootfs_set.update(verified_devices)
+            if arch_verified:
+                arch_set.update(arch_verified)
             add_reason(f".github/workflows/ci.yml: kernel {targets} + all verified rootfs")
             continue
 
-    # Every rebuilt kernel also rebuilds its matching rootfs.
+    # Every rebuilt kernel also rebuilds its matching rootfs (and Arch rootfs if Arch-verified).
     rootfs_set.update(kernel_set)
+    arch_set.update(d for d in kernel_set if d in arch_verified_set)
 
     ordered_kernel = [d for d in verified_devices if d in kernel_set]
     ordered_rootfs = [d for d in verified_devices if d in rootfs_set]
-    return ordered_kernel, ordered_rootfs, reasons
+    ordered_arch = [d for d in arch_verified if d in arch_set]
+    return ordered_kernel, ordered_rootfs, ordered_arch, reasons
 
 
 def _git_changed_files(repo_root: pathlib.Path, base_ref: str, head_ref: str) -> list[str] | None:
@@ -411,19 +469,23 @@ def plan_automatic_ci(
     event: str,
     ref: str,
     verified_devices: list[str],
+    verified_arch_devices: list[str] | None = None,
     event_before: str = "",
     changed_files: list[str] | None = None,
     versions_diff: str | None = None,
 ) -> dict[str, object]:
     """Compute the automatic (`push` / `pull_request`) CI build plan."""
     infos = load_device_info(repo_root, verified_devices)
+    arch_verified = list(verified_arch_devices or [])
 
     if ref.startswith("refs/tags/v"):
         return {
             "kernel_devices": list(verified_devices),
             "rootfs_devices": list(verified_devices),
+            "arch_devices": list(arch_verified),
             "run_build": True,
             "run_debian_build": True,
+            "run_arch_build": bool(arch_verified),
             "package_sources": True,
             "reasons": ["release tag: full clean build with corresponding sources"],
         }
@@ -432,8 +494,10 @@ def plan_automatic_ci(
         return {
             "kernel_devices": [],
             "rootfs_devices": [],
+            "arch_devices": [],
             "run_build": False,
             "run_debian_build": False,
+            "run_arch_build": False,
             "package_sources": False,
             "reasons": [f"{event} on {ref}: static checks only"],
         }
@@ -451,8 +515,10 @@ def plan_automatic_ci(
             return {
                 "kernel_devices": list(verified_devices),
                 "rootfs_devices": list(verified_devices),
+                "arch_devices": list(arch_verified),
                 "run_build": True,
                 "run_debian_build": True,
+                "run_arch_build": bool(arch_verified),
                 "package_sources": False,
                 "reasons": ["diff base unavailable: fail-closed full build"],
             }
@@ -462,26 +528,31 @@ def plan_automatic_ci(
             return {
                 "kernel_devices": list(verified_devices),
                 "rootfs_devices": list(verified_devices),
+                "arch_devices": list(arch_verified),
                 "run_build": True,
                 "run_debian_build": True,
+                "run_arch_build": bool(arch_verified),
                 "package_sources": False,
                 "reasons": ["git diff failed: fail-closed full build"],
             }
         if "kernel/VERSIONS.env" in changed_files and versions_diff is None:
             versions_diff = _git_versions_diff(repo_root, base_ref, "HEAD")
 
-    kernel_devices, rootfs_devices, reasons = classify_changed_files(
+    kernel_devices, rootfs_devices, arch_devices, reasons = classify_changed_files_full(
         changed_files,
         verified_devices,
         infos,
         event=event,
         versions_diff=versions_diff,
+        verified_arch_devices=arch_verified,
     )
     return {
         "kernel_devices": kernel_devices,
         "rootfs_devices": rootfs_devices,
+        "arch_devices": arch_devices,
         "run_build": bool(kernel_devices),
         "run_debian_build": bool(rootfs_devices),
+        "run_arch_build": bool(arch_devices),
         "package_sources": False,
         "reasons": reasons or ["no build-relevant files changed"],
     }
@@ -496,15 +567,18 @@ def main(argv: list[str] | None = None) -> int:
     p_plan.add_argument("--event", required=True)
     p_plan.add_argument("--ref", required=True)
     p_plan.add_argument("--verified-devices", required=True, help="JSON array of verified device codenames")
+    p_plan.add_argument("--verified-arch-devices", default="[]", help="JSON array of Arch-verified device codenames")
     p_plan.add_argument("--event-before", default="")
 
     args = parser.parse_args(argv)
     verified_devices = json.loads(args.verified_devices)
+    verified_arch_devices = json.loads(args.verified_arch_devices)
     result = plan_automatic_ci(
         args.repo_root,
         event=args.event,
         ref=args.ref,
         verified_devices=verified_devices,
+        verified_arch_devices=verified_arch_devices,
         event_before=args.event_before,
     )
     print(json.dumps(result, separators=(",", ":"), sort_keys=True))

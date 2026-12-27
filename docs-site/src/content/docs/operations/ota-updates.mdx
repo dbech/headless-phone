@@ -1,32 +1,112 @@
 ---
-title: On-Device OTA Updates
-description: Update the headless-phone kernel, boot images, and system overlay over SSH or offline with os-upgrade, A/B slot preservation, 3-way /etc/ conffile protection, and crash-safe rollback.
+title: OS & Kernel Updates (APT / Pacman / boot-ctl)
+description: Keep Debian (apt) and Arch Linux ARM (pacman), Docker, hardware CLIs, and the Android A/B Linux kernel updated natively via Cloudflare R2 with boot-ctl A/B safety gates, rollback, and <= v0.6.0 migration.
 ---
 
 import { Aside, Steps, Tabs, TabItem } from '@astrojs/starlight/components';
 
-`os-upgrade` (`/usr/local/sbin/os-upgrade`) lets you update an already-flashed `headless-phone` device directly over SSH or offline — **without** using `fastboot` or wiping `/home`, `/root`, Docker volumes, network configs, SSH host keys, or your customized `/etc/headless-phone/*.conf` files.
+## Updating Debian (`sudo apt update && sudo apt upgrade`)
 
-<Aside type="caution" title="Required image & release compatibility">
-  - **Installed images `<= v0.2.0`:** Do not include an on-device OTA updater. Flash a newer image via WebUSB or `tools/flash.py` first.
-  - **Installed PR #3 pre-rename images** *(e.g. `pr3-*`)*: Ship the updater as **`headless-update`**. Run `sudo headless-update apply ...` once to install an overlay from a build or release that includes the descriptive CLI rename; after that upgrade completes, use `os-upgrade`.
-  - **Installed post-rename images** *(builds and releases including the descriptive CLI rename)*: Ship `os-upgrade` directly. Default online `apply --release latest` expects **both** `headless-phone-boot-<device>.tar.zst` and `headless-phone-system-<device>.tar.zst` in the target GitHub Release; if targeting an older boot-only release such as `v0.2.0` from a device that already has the updater, pass `--kernel-only`.
-  - **Offline local builds (before the next tagged release):** `rootfs/build.sh` writes `out/<device>/rootfs/headless-phone-system-<device>.tar.zst` directly. For the boot bundle, either download the matching CI `headless-phone-boot-<device>.tar.zst` artifact or package `out/<device>/boot/` with its required inner `SHA256SUMS.txt`:
-    ```bash
-    (cd out/raven/boot && find . -type f ! -name 'SHA256SUMS.txt' -printf '%P\0' | LC_ALL=C sort -z | xargs -0 sha256sum > SHA256SUMS.txt)
-    tar --zstd -cf out/raven/headless-phone-boot-raven.tar.zst -C out/raven/boot .
-    ```
-</Aside>
+Fresh Debian 13 (`trixie`) `headless-phone` images deliver **everything** — base Debian security updates, Docker Engine, `headless-phone` hardware CLIs/daemons/units, device accelerator runtimes, Pixel/Qualcomm-aware `btop`, and the Linux kernel + Android boot images — through standard **APT** from the signed Cloudflare R2 repository (`https://repo.headless-phone.funnyhat.club/apt`):
 
-<Aside type="note" title="Debian packages & Docker updates">
-  `os-upgrade` manages the `headless-phone` **boot/kernel bundle** (`headless-phone-boot-<device>.tar.zst`) and **system overlay bundle** (`headless-phone-system-<device>.tar.zst`: scripts, C shims/workers, systemd units, udev rules). Keep Debian OS packages and Docker Engine updated separately using standard `sudo apt update && sudo apt upgrade`.
-</Aside>
+```bash
+sudo apt update && sudo apt upgrade
+```
 
-<Aside type="note" title="On Arch Linux ARM">
-  - `os-upgrade` works the same way, with the same boot bundle but its own system bundle: `headless-phone-system-<device>-arch.tar.zst`. It reads `/etc/headless-phone/distro` to pick the right one and refuses a bundle for the other OS.
-  - Update Arch packages — including Docker and Pixel/Qualcomm-aware `headless-btop` from the signed `[headless-phone]` repository configured by `pacman-repo-sync.service` — with `sudo pacman -Syu`. The kernel is not an Arch package.
-  - GitHub Releases do not include Arch bundles yet. Use `--bundle-dir` or `--system-bundle` with a [local build](/porting/building-from-source/#arch-linux-arm-rootfs), or `--kernel-only` for the shared boot bundle.
-  - Same-slot `os-upgrade` apply + cold boot + `rollback` + cold boot is verified live on Arch Linux ARM on Pixel 4 (`flame`) and Pixel 6 Pro (`raven`), and cross-slot `inactive-ab` OTA + rollback (`_b ↔ _a`) is verified live on Pixel 6 Pro (`raven`).
+When a kernel update (`headless-phone-kernel-<device>`) is installed:
+1. `dpkg` unpacks the versioned package (`headless-phone-kernel-<device>-<kver>`) into `/usr/lib/modules/<kver>` and `/usr/lib/headless-phone/boot/<kver>/`, keeping the previous slot's kernel modules untouched (and verifying module identity in `preinst` before overwriting any existing same-release directory).
+2. The `headless-phone-kernel-<device>` metapackage's `postinst` hook automatically runs **`/usr/sbin/boot-ctl flash`** once for the selected kernel, applying every safety gate (A/B slot inspection & stock Android protection, battery ≥ 15% / ≥ 3.55 V, `brownout-guard` `critical-write.lock`, AVB hash-footer + DTB/DTBO validation, AVBf tail scrubbing, and SHA-256 read-back verification).
+3. On success, `boot-ctl` touches `/var/run/reboot-required` so you can reboot when ready (`sudo reboot`). If battery is low or an unrebooted A/B slot switch is already pending, `postinst` fails closed so you can plug in / reboot and finish with `sudo dpkg --configure -a`.
+4. After rebooting onto the new kernel, `boot-ctl` and `mark-boot-ok` keep `/etc/apt/apt.conf.d/01autoremove-headless-kernels` synced to pin the running kernel, any fallback A/B slot kernel, and any retained same-slot backup kernels so `sudo apt autoremove` only removes genuinely unused older kernel packages (and `prerm` calls `boot-ctl check-removable <kver>` as a hard `dpkg -r` backstop).
+
+### Package Layout (Standard Debian FHS `/usr/`)
+
+| Package | Arch | Contents |
+|---|---|---|
+| `headless-phone-system` | `all` | Core CLIs (`/usr/bin/*`), daemons & `boot-ctl` (`/usr/sbin/*`), Python libs (`/usr/lib/headless-phone/*`), systemd units & logind/udev/sysctl rules (`/usr/lib/...`), keyring (`/usr/share/keyrings/headless-phone.asc`), APT `.sources`/pin conffiles (`/etc/apt/...`), and `/usr/local/{bin,sbin,lib}` compat symlinks. |
+| `headless-phone-device-<codename>` | `arm64` | Device profile metadata (`/etc/headless-phone/{device,device.conf,bootctrl.conf,vendor.conf}`), vendor modprobe blacklists (`/usr/lib/modprobe.d/`), device dependencies, and compiled pure-bionic accelerator workers/shims (`/usr/lib/headless-phone/<subsys>/`). |
+| `headless-phone-kernel-<codename>` + `headless-phone-kernel-<codename>-<kver>` | `arm64` | Metapackage + versioned kernel modules (`/usr/lib/modules/<kver>`) and boot images (`/usr/lib/headless-phone/boot/<kver>/*`) with `boot-ctl` `postinst`/`prerm` hooks. |
+| `btop` | `arm64` | Pixel & Qualcomm hardware-telemetry `btop` (pinned at priority `900` scoped to `btop`). |
+
+### Inspecting A/B Slots & Rolling Back (`boot-ctl`)
+
+```bash
+# Inspect device, running kernel, A/B slot flags, inactive-slot classification, battery & backups
+sudo boot-ctl status
+sudo boot-ctl status --json
+
+# Preview or execute rollback of the previous boot/kernel flash (switches A/B slot back or restores same-slot backup)
+sudo boot-ctl rollback --dry-run
+sudo boot-ctl rollback --reboot
+
+# Prune old same-slot raw partition backups (default keeps 2 newest)
+sudo boot-ctl cleanup --keep-backups 2
+```
+
+### Migrating Existing `<= v0.6.0` Debian Phones (One-Time, Zero Reflash)
+
+Devices flashed with `<= v0.6.0` (which shipped unmanaged `/usr/local/*` files and `os-upgrade`) can transition in place to APT-managed packages without wiping `/home`, Docker volumes, SSH keys, or local `/etc/` overrides:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/dbech/headless-phone/master/packages/migrate/headless-migrate-apt -o /tmp/headless-migrate-apt
+chmod +x /tmp/headless-migrate-apt
+sudo /tmp/headless-migrate-apt --dry-run
+sudo /tmp/headless-migrate-apt
+```
+
+`headless-migrate-apt` verifies the repository signing key fingerprint (`CE9A4C14318D039274287F5F8D7FA9A62ED518E0`), switches `/etc/apt/sources.list.d/headless-phone.sources` to `https://repo.headless-phone.funnyhat.club/apt`, disables legacy `apt-repo-sync.service`, installs `headless-phone-system`, `headless-phone-device-<codename>`, `headless-phone-kernel-<codename>`, and `btop`, retires unmodified legacy `/usr/local/*` and `/etc/*` duplicates (preserving any user-edited overrides), and creates `/usr/local/{bin,sbin,lib/headless-*}` compatibility symlinks.
+
+---
+
+## Updating Arch Linux ARM (`sudo pacman -Syu`)
+
+Fresh Arch Linux ARM (`aarch64`) `headless-phone` images (published in GitHub Releases alongside full corresponding source archives `rootfs-arch-source-<device>.tar` for `raven` and `flame`) use the **same package-native update model** backed by the GPG-signed Cloudflare R2 Pacman repository (`https://repo.headless-phone.funnyhat.club/pacman/$arch`, `SigLevel = Required DatabaseRequired`):
+
+```bash
+sudo pacman -Syu
+# If a kernel boot flash fails (e.g., low battery), resolve the issue and retry:
+sudo boot-ctl flash --pending
+# When a kernel update touches /var/run/reboot-required:
+sudo reboot
+# After rebooting onto the new kernel, inspect protected kernels and remove only superseded ones:
+sudo boot-ctl status
+sudo boot-ctl check-removable <old-kver> && sudo pacman -Rns headless-phone-kernel-<codename>-<old-kver>
+```
+
+A system-owned `PreTransaction` ALPM hook (`/usr/share/libalpm/hooks/10-headless-phone-kernel-guard.hook`, `AbortOnFail`) invokes `boot-ctl check-removable-hook` before `pacman` unlinks any kernel files, aborting any transaction that attempts to remove the running kernel, a pending flash/slot-switch kernel, a fallback A/B slot kernel, or a retained same-slot rollback backup's kernel.
+
+### Arch Package Layout (Strict Arch FHS `/usr/bin` & `/usr/lib`)
+
+Because Arch Linux ARM symlinks `/usr/sbin -> bin`, every Arch package installs CLIs, daemons, and `boot-ctl` directly under `/usr/bin/` (never `/usr/sbin/` or `/usr/local/`):
+
+| Package | Arch | Contents |
+|---|---|---|
+| `headless-phone-system` | `any` | Core CLIs, daemons, `boot-ctl`, and `headless-migrate-pacman` (`/usr/bin/*`), Python libs (`/usr/lib/headless-phone/*`), ALPM kernel removal guard hook (`/usr/share/libalpm/hooks/10-headless-phone-kernel-guard.hook`), systemd units & logind/udev/sysctl rules (`/usr/lib/...`), keyring (`/usr/share/pacman/keyrings/headless-phone.{gpg,-trusted}`), `backup=()` `/etc/` configs (`/etc/pacman.d/headless-phone.conf`, NetworkManager, zram, cloud-init, sshd), and `/usr/local/{bin,sbin,lib}` compat symlinks. |
+| `headless-phone-device-<codename>` | `aarch64` | Device profile metadata (`/etc/headless-phone/{device,device.conf,bootctrl.conf,vendor.conf}`), vendor modprobe blacklists (`/usr/lib/modprobe.d/`), Arch device dependencies, and compiled pure-bionic accelerator workers/shims (`/usr/lib/headless-phone/<subsys>/`). |
+| `headless-phone-kernel-<codename>` + `headless-phone-kernel-<codename>-<kver>` | `aarch64` | Metapackage + versioned kernel modules (`/usr/lib/modules/<kver>`) and boot images (`/usr/lib/headless-phone/boot/<kver>/*`) with `boot-ctl` `post_install`/`post_upgrade` flashing (`--record-pending-on-fail`) and `PreTransaction` ALPM hook protection. |
+| `headless-btop` | `aarch64` | Pixel & Qualcomm hardware-telemetry `btop` (`provides=("btop=$pkgver")`). |
+
+### Migrating Existing `<= v0.6.0` Arch Linux ARM Phones (One-Time, Zero Reflash)
+
+Arch devices flashed with `<= v0.6.0` (which shipped `os-upgrade` and unmanaged `/usr/local/*` files) can transition in place to native Pacman packages without wiping `/home`, Docker volumes, NetworkManager connections, SSH keys, or local `/etc/` overrides:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/dbech/headless-phone/master/packages/migrate/headless-migrate-pacman -o /tmp/headless-migrate-pacman
+chmod +x /tmp/headless-migrate-pacman
+sudo /tmp/headless-migrate-pacman --dry-run
+sudo /tmp/headless-migrate-pacman
+```
+
+`headless-migrate-pacman` verifies the pinned GPG signing key fingerprint (`CE9A4C14318D039274287F5F8D7FA9A62ED518E0`), trusts it in `pacman-key`, writes `/etc/pacman.d/headless-phone.conf` (`https://repo.headless-phone.funnyhat.club/pacman/$arch`), predownloads all packages before modifying existing device, SSH, or network configs in `/etc/`, safely stashes any user-edited `/etc/` files (with automatic rollback on failure and `.pacnew` preservation on install), installs `headless-phone-system`, `headless-phone-device-<codename>`, `headless-phone-kernel-<codename>`, and `headless-btop`, retires unmodified legacy `/usr/local/*` and `os-upgrade` files, and maintains `/usr/local/{bin,sbin,lib/headless-*}` compatibility symlinks.
+
+---
+
+## Legacy `<= v0.6.0` `os-upgrade` Reference
+
+<Aside type="note" title="Legacy pre-v0.7.0 OTA tool">
+  - Existing `<= v0.6.0` Debian and Arch installations that have not yet run `headless-migrate-apt` or `headless-migrate-pacman` use `os-upgrade` (`/usr/local/sbin/os-upgrade`) with `headless-phone-boot-<device>.tar.zst` and `headless-phone-system-<device>[-arch].tar.zst`.
+  - Fresh v0.7.0+ Debian (`apt`) and Arch (`pacman`) images retire `os-upgrade` in favor of native system/device/kernel packages and `boot-ctl` (which preserves every safety gate, battery/voltage check, and rollback guarantee below).
+  - Historical `<= v0.6.0` `os-upgrade` same-slot updates & rollbacks were verified live on Debian and Arch Linux ARM (`raven` and `flame`), with cross-slot (`inactive-ab`) A/B switching verified live on `raven` (`flame`, `rango`, and `pdx223` gate slot switching via `BOOTCTRL_ALLOW_SLOT_SWITCH="0"`). Native package-hook `boot-ctl` updates share the same partition/bootctrl engine and safety gates.
 </Aside>
 
 ## Quick Workflow

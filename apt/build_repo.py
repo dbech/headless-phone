@@ -2,7 +2,7 @@
 """Build, carry forward, fetch-verify, and GPG-sign a static Debian APT repository for headless-phone.
 
 Produces a standard DEB822-compatible repository layout suitable for static
-hosting (e.g. GitHub Pages at https://dbech.github.io/headless-phone/apt/):
+hosting (e.g. Cloudflare R2 at https://repo.headless-phone.funnyhat.club/apt/):
 
     <output_dir>/
       headless-phone.asc
@@ -325,6 +325,106 @@ def build_release_file(
     return "\n".join(lines) + "\n"
 
 
+def _deb_char_order(ch: str) -> int:
+    if ch == "~":
+        return -1
+    if not ch:
+        return 0
+    if ch.isalpha():
+        return ord(ch)
+    return ord(ch) + 256
+
+
+def _deb_verrevcmp(a: str, b: str) -> int:
+    """Exact Debian Policy §5.6.12 version segment comparator."""
+    ia = ib = 0
+    na, nb = len(a), len(b)
+    while ia < na or ib < nb:
+        while (ia < na and not a[ia].isdigit()) or (ib < nb and not b[ib].isdigit()):
+            ca = a[ia] if (ia < na and not a[ia].isdigit()) else ""
+            cb = b[ib] if (ib < nb and not b[ib].isdigit()) else ""
+            oa, ob = _deb_char_order(ca), _deb_char_order(cb)
+            if oa != ob:
+                return -1 if oa < ob else 1
+            if ca:
+                ia += 1
+            if cb:
+                ib += 1
+        ja = ia
+        while ja < na and a[ja].isdigit():
+            ja += 1
+        jb = ib
+        while jb < nb and b[jb].isdigit():
+            jb += 1
+        va = int(a[ia:ja]) if ja > ia else 0
+        vb = int(b[ib:jb]) if jb > ib else 0
+        if va != vb:
+            return -1 if va < vb else 1
+        ia, ib = ja, jb
+    return 0
+
+
+def compare_deb_versions(a: str, b: str) -> int:
+    """Compare two Debian version strings per Debian Policy §5.6.12 (-1, 0, +1)."""
+    def _split(v: str) -> tuple[int, str, str]:
+        epoch = 0
+        if ":" in v:
+            ep_s, v = v.split(":", 1)
+            epoch = int(ep_s) if ep_s.isdigit() else 0
+        if "-" in v:
+            up, rev = v.rsplit("-", 1)
+        else:
+            up, rev = v, ""
+        return epoch, up, rev
+
+    ea, ua, ra = _split(a)
+    eb, ub, rb = _split(b)
+    if ea != eb:
+        return -1 if ea < eb else 1
+    c = _deb_verrevcmp(ua, ub)
+    if c != 0:
+        return c
+    return _deb_verrevcmp(ra, rb)
+
+
+def _prune_old_kernel_versions(
+    by_coord: dict[tuple[str, str, str], tuple[dict[str, Any], bytes]],
+    *,
+    input_coords: set[tuple[str, str, str]],
+    max_kernel_versions: int,
+) -> list[tuple[str, str, str]]:
+    """Keep at most max_kernel_versions newest versions per headless-phone-kernel-* package family."""
+    if max_kernel_versions <= 0:
+        return []
+    import functools
+
+    # Group kernel packages by source/family (e.g. headless-phone-kernel-raven) and architecture.
+    families: dict[tuple[str, str], dict[str, list[tuple[str, str, str]]]] = {}
+    for coord, (rec, _data) in by_coord.items():
+        pkg, ver, arch = coord
+        src = rec.get("source", pkg)
+        if not (pkg.startswith("headless-phone-kernel-") or src.startswith("headless-phone-kernel-")):
+            continue
+        fam_key = (src if src.startswith("headless-phone-kernel-") else pkg, arch)
+        families.setdefault(fam_key, {}).setdefault(ver, []).append(coord)
+
+    pruned: list[tuple[str, str, str]] = []
+    for _fam, by_ver in families.items():
+        ordered_vers = sorted(by_ver.keys(), key=functools.cmp_to_key(compare_deb_versions), reverse=True)
+        keep_vers = set(ordered_vers[:max_kernel_versions])
+        # Always preserve any version explicitly supplied in the current build inputs.
+        for ver, coords in by_ver.items():
+            if any(c in input_coords for c in coords):
+                keep_vers.add(ver)
+        for ver in ordered_vers:
+            if ver in keep_vers:
+                continue
+            for coord in by_ver[ver]:
+                by_coord.pop(coord, None)
+                pruned.append(coord)
+    return sorted(pruned)
+
+
 def render_index_html(
     *,
     repo_url: str,
@@ -369,24 +469,24 @@ def render_index_html(
 <h1>{html.escape(origin)} APT Repository</h1>
 <p>Signed Debian <code>{html.escape(suite)}</code> (<code>arm64</code>) packages for <a href="https://github.com/dbech/headless-phone">dbech/headless-phone</a>.</p>
 
-<h2>Quick Setup (existing Debian arm64 devices)</h2>
-<p>Freshly flashed <code>headless-phone</code> images preinstall Pixel-aware <code>btop</code> and preconfigure this repository. OTA-updated devices configure this repository and <code>btop</code> pin automatically; run <code>sudo apt update &amp;&amp; sudo apt install btop</code> to install or upgrade.</p>
-<pre><code>sudo install -d -m 0755 /etc/apt/keyrings
-sudo curl -fsSL {html.escape(clean_url)}/{html.escape(key_file)} -o /etc/apt/keyrings/headless-phone.asc
+<h2>Quick Setup (Debian 13 arm64 devices)</h2>
+<p>Freshly flashed <code>headless-phone</code> images preinstall <code>headless-phone-system</code>, <code>headless-phone-device-&lt;codename&gt;</code>, <code>headless-phone-kernel-&lt;codename&gt;</code>, and Pixel/Qualcomm-aware <code>btop</code>. Keep everything — Debian, Docker, hardware CLIs, and the kernel — updated with <code>sudo apt update &amp;&amp; sudo apt upgrade</code>.</p>
+<pre><code>sudo install -d -m 0755 /usr/share/keyrings
+sudo curl -fsSL {html.escape(clean_url)}/{html.escape(key_file)} -o /usr/share/keyrings/headless-phone.asc
 sudo tee /etc/apt/sources.list.d/headless-phone.sources &gt;/dev/null &lt;&lt;'EOF'
 Types: deb
 URIs: {html.escape(clean_url)}
 Suites: {html.escape(suite)}
 Components: {html.escape(component)}
 Architectures: arm64
-Signed-By: /etc/apt/keyrings/headless-phone.asc
+Signed-By: /usr/share/keyrings/headless-phone.asc
 EOF
 sudo tee /etc/apt/preferences.d/90-headless-phone &gt;/dev/null &lt;&lt;'EOF'
 Package: btop
 Pin: release o={html.escape(origin)}
 Pin-Priority: 900
 EOF
-sudo apt update &amp;&amp; sudo apt install btop</code></pre>
+sudo apt update &amp;&amp; sudo apt install headless-phone-system btop</code></pre>
 
 <h2>Packages</h2>
 <table>
@@ -688,6 +788,7 @@ def fetch_verified_live_repo(
     arch: str = "arm64",
     retain_by_hash_generations: int = 2,
     require_unexpired: bool = False,
+    allow_by_hash_recovery: bool = False,
     timeout: float = 30.0,
 ) -> dict[str, Any]:
     """Fail-closed fetch and cryptographic authentication of a live published APT repo.
@@ -739,10 +840,28 @@ def fetch_verified_live_repo(
         if want_sz256 != want_sz512:
             raise RuntimeError(f"inconsistent signed Release sizes for {rel_key}")
 
-        blob = _http_get_bytes(f"{base_url}/dists/{suite}/{rel_key}", max_bytes=_MAX_INDEX_BLOB_BYTES, timeout=timeout, cache_bust=cb)
-        h = compute_hashes(blob)
-        if len(blob) != want_sz256 or h["sha256"] != want_sha256 or h["sha512"] != want_sha512:
-            raise RuntimeError(f"signed index checksum mismatch for {rel_key}")
+        blob: bytes | None = None
+        try:
+            cand = _http_get_bytes(f"{base_url}/dists/{suite}/{rel_key}", max_bytes=_MAX_INDEX_BLOB_BYTES, timeout=timeout, cache_bust=cb)
+            h = compute_hashes(cand)
+            if len(cand) != want_sz256 or h["sha256"] != want_sha256 or h["sha512"] != want_sha512:
+                raise RuntimeError(f"signed index checksum mismatch for {rel_key}")
+            blob = cand
+        except RuntimeError as direct_exc:
+            if not allow_by_hash_recovery:
+                raise
+            # Interrupted Phase-2 publish can leave a mutable index ahead of signed InRelease;
+            # recover the exact cryptographically verified blob from immutable by-hash/SHA256.
+            by_hash_url = f"{base_url}/dists/{suite}/{bin_rel}/by-hash/SHA256/{want_sha256}"
+            cand = _http_get_bytes(by_hash_url, max_bytes=_MAX_INDEX_BLOB_BYTES, timeout=timeout, cache_bust=cb)
+            h = compute_hashes(cand)
+            if len(cand) != want_sz256 or h["sha256"] != want_sha256 or h["sha512"] != want_sha512:
+                raise RuntimeError(f"by-hash recovery checksum mismatch for {rel_key} ({direct_exc})") from direct_exc
+            print(
+                f"[apt-fetch-live] WARN: live {rel_key} inconsistent with signed InRelease ({direct_exc}); "
+                f"recovered verified blob from by-hash/SHA256/{want_sha256}"
+            )
+            blob = cand
 
         (dest_bin / fname).write_bytes(blob)
         (dest_sha256 / want_sha256).write_bytes(blob)
@@ -961,7 +1080,7 @@ def build_repo(
     component: str = "main",
     origin: str = "headless-phone",
     label: str = "headless-phone",
-    repo_url: str = "https://dbech.github.io/headless-phone/apt",
+    repo_url: str = "https://repo.headless-phone.funnyhat.club/apt",
     public_key: pathlib.Path | None = None,
     gpg_key_id: str | None = None,
     gpg_homedir: pathlib.Path | None = None,
@@ -969,6 +1088,7 @@ def build_repo(
     existing_packages_files: list[pathlib.Path] | None = None,
     carry_forward_dir: pathlib.Path | None = None,
     retain_by_hash_generations: int = 2,
+    max_kernel_versions: int = 0,
     sign: bool = True,
     date_str: str | None = None,
     valid_until_str: str | None = None,
@@ -1015,6 +1135,7 @@ def build_repo(
             "version": ver,
             "arch": arch,
             "source": src_pkg,
+            "modules_sha256": fields.get("X-Headless-Modules-Sha256", "").strip().lower(),
             "rel_filename": rel_filename,
             "size": len(deb_bytes),
             "sha256": deb_sha256,
@@ -1024,6 +1145,7 @@ def build_repo(
 
     # Parse primary input .deb packages and enforce strict uniqueness + pool URL immutability.
     by_coord: dict[tuple[str, str, str], tuple[dict[str, Any], bytes]] = {}
+    input_coords: set[tuple[str, str, str]] = set()
     for deb in sorted(deb_paths):
         coord, rec, deb_bytes = _parse_deb_record(deb)
         if coord in by_coord:
@@ -1035,6 +1157,7 @@ def build_repo(
                 f"Bump the package Debian version (e.g. +headless2) before publishing."
             )
         by_coord[coord] = (rec, deb_bytes)
+        input_coords.add(coord)
 
     # Carry forward previously published pool .deb files so clients with cached
     # Packages never get 404s after a version bump.
@@ -1055,6 +1178,28 @@ def build_repo(
                     )
                 continue
             by_coord[coord] = (rec, deb_bytes)
+
+    # Enforce module-tree identity across same-release versioned kernel packages:
+    # changing kernel modules without bumping kernel_release would break rollback compatibility.
+    kernel_mod_hashes: dict[tuple[str, str], tuple[str, str]] = {}
+    for (pkg, ver, arch), (rec, _data) in sorted(by_coord.items()):
+        msha = rec.get("modules_sha256") or ""
+        if not msha or not pkg.startswith("headless-phone-kernel-"):
+            continue
+        kkey = (pkg, arch)
+        prev = kernel_mod_hashes.get(kkey)
+        if prev is not None and prev[0] != msha:
+            raise RuntimeError(
+                f"refusing to publish same-release kernel package {pkg} ({arch}) with modified module tree "
+                f"({prev[1]}={prev[0][:16]}... vs {ver}={msha[:16]}...); changed kernel modules require a distinct kernel_release"
+            )
+        kernel_mod_hashes[kkey] = (msha, ver)
+
+    pruned_kernels = _prune_old_kernel_versions(
+        by_coord,
+        input_coords=input_coords,
+        max_kernel_versions=max_kernel_versions,
+    )
 
     # Stage all pool .deb files onto disk.
     parsed_pkgs: list[dict[str, Any]] = []
@@ -1186,6 +1331,7 @@ def build_repo(
         "package_count": len(parsed_pkgs),
         "signed": sign,
         "key_fingerprint": pub_fpr,
+        "pruned_kernels": [list(c) for c in pruned_kernels],
         "packages": [
             {k: p[k] for k in ("package", "version", "arch", "rel_filename", "size", "sha256")}
             for p in parsed_pkgs
@@ -1198,6 +1344,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--fetch-live-url", default=None, help="Fail-closed authenticated fetch of a live published APT repo URL into --output-dir")
     parser.add_argument("--arch", default="arm64", help="Architecture for --fetch-live-url (default: arm64)")
     parser.add_argument("--require-unexpired", action="store_true", help="With --fetch-live-url, require live Release Valid-Until to be in the future")
+    parser.add_argument(
+        "--recover-from-by-hash",
+        action="store_true",
+        help="With --fetch-live-url, recover mutable Phase-2 index skew from signed InRelease by-hash blobs (for publisher jobs)",
+    )
     parser.add_argument("--deb", action="append", default=[], help="Path to a .deb package (repeatable)")
     parser.add_argument("--deb-dir", type=pathlib.Path, default=None, help="Directory to scan recursively for *.deb")
     parser.add_argument("--output-dir", type=pathlib.Path, required=True, help="Output directory (built APT repo, or snapshot dir for --fetch-live-url)")
@@ -1207,7 +1358,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--label", default="headless-phone", help="APT Release Label (default: headless-phone)")
     parser.add_argument(
         "--repo-url",
-        default="https://dbech.github.io/headless-phone/apt",
+        default="https://repo.headless-phone.funnyhat.club/apt",
         help="Public repository base URL rendered in index.html",
     )
     parser.add_argument("--public-key", type=pathlib.Path, default=None, help="Public-only GPG key (.asc) to validate, publish, and verify against")
@@ -1217,6 +1368,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--existing-packages", action="append", default=[], help="Existing published Packages file to enforce version/hash immutability")
     parser.add_argument("--carry-forward-dir", type=pathlib.Path, default=None, help="Verified previous repo snapshot to carry forward pool .debs and prior by-hash generations")
     parser.add_argument("--retain-by-hash-generations", type=int, default=2, help="Number of prior by-hash index generations to retain (default: 2)")
+    parser.add_argument("--max-kernel-versions", type=int, default=0, help="Keep at most N newest versions per headless-phone-kernel-* family (0 = unlimited)")
     parser.add_argument("--valid-days", type=int, default=90, help="Valid-Until lifetime in days (default: 90; 0 disables)")
     parser.add_argument("--unsigned", action="store_true", help="Skip GPG signing (for dry-run/local tests)")
     args = parser.parse_args(argv)
@@ -1233,6 +1385,7 @@ def main(argv: list[str] | None = None) -> int:
             arch=args.arch,
             retain_by_hash_generations=args.retain_by_hash_generations,
             require_unexpired=args.require_unexpired,
+            allow_by_hash_recovery=args.recover_from_by_hash,
         )
         print(
             f"[apt-fetch-live] verified {res['repo_url']} "
@@ -1262,6 +1415,7 @@ def main(argv: list[str] | None = None) -> int:
         existing_packages_files=[pathlib.Path(p) for p in args.existing_packages],
         carry_forward_dir=args.carry_forward_dir,
         retain_by_hash_generations=args.retain_by_hash_generations,
+        max_kernel_versions=args.max_kernel_versions,
         sign=not args.unsigned,
         valid_days=args.valid_days,
     )

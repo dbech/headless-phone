@@ -2,15 +2,18 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
 import re
 import subprocess
 import sys
+import tarfile
 import tempfile
 import textwrap
 import unittest
+import urllib.error
 
 from rootfs import build_system_bundle
 from rootfs.arch import collect_arch_sources
@@ -86,6 +89,7 @@ class ArchRootfsTests(unittest.TestCase):
         for name, bad in (("BOOTSTRAP_MODE", "fake"), ("DEFAULT_USER", "bad:user"),
                           ("DEFAULT_PASS", "one\ntwo"), ("ROOTFS_SIZE", "-1"),
                           ("CI_JOBS", "0"), ("INSTALL_DOCKER", "yes"), ("INSTALL_BTOP", "yes"),
+                          ("COLLECT_ARCH_SOURCES", "yes"),
                           ("BUILD_TPU_RUNTIME", "yes"), ("BUILD_GNSS_RUNTIME", "2")):
             with self.subTest(name=name):
                 result = self.run_builder("xun", direct=True, ALLOW_UNSUPPORTED_DISTRO="1", **{name: bad})
@@ -248,11 +252,43 @@ class ArchRootfsTests(unittest.TestCase):
         self.assertEqual(xun, flame)
 
     def stage_build(self, device, tmp, **env):
-        """Run the real builder with a fake compiler up to its first download; return its stage and OTA bundle."""
+        """Run the real Arch rootfs builder with a fake compiler up to its first download;
+        return the captured stage directory and packaged runtime files inside headless-phone-device-<dev>."""
+        import io
+        import tarfile
+
         out, captured, tools = tmp / "out", tmp / "captured", tmp / "tools"
         for path in (out / "boot", captured, tools):
             path.mkdir(parents=True)
-        (out / "boot/modules-6.1.0-test.tar.zst").touch()
+        kver = "6.1.0-test"
+        # Populate minimal valid boot dir so packages/kernel/build-arch-pkg.sh runs cleanly.
+        boot_img = out / "boot/boot.img"
+        boot_img.write_bytes(b"synthetic-boot")
+        mod_tar = out / f"boot/modules-{kver}.tar.zst"
+        tbuf = io.BytesIO()
+        with tarfile.open(fileobj=tbuf, mode="w", format=tarfile.PAX_FORMAT) as tf:
+            dep = b"kernel/dummy.ko:\n"
+            ti = tarfile.TarInfo(name=f"lib/modules/{kver}/modules.dep")
+            ti.size = len(dep)
+            ti.mode = 0o644
+            tf.addfile(ti, io.BytesIO(dep))
+        subprocess.run(["zstd", "-q", "-o", str(mod_tar)], input=tbuf.getvalue(), check=True)
+        manifest_obj = {
+            "schema_version": 1,
+            "device": device,
+            "kernel_release": kver,
+            "images": [
+                {"partition": "boot", "file": "boot.img", "size": len(boot_img.read_bytes()),
+                 "sha256": hashlib.sha256(boot_img.read_bytes()).hexdigest()}
+            ],
+        }
+        (out / "boot/boot-manifest.json").write_text(json.dumps(manifest_obj) + "\n", encoding="utf-8")
+        sums = [
+            f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}"
+            for p in sorted((boot_img, mod_tar, out / "boot/boot-manifest.json"), key=lambda x: x.name)
+        ]
+        (out / "boot/SHA256SUMS.txt").write_text("\n".join(sums) + "\n", encoding="utf-8")
+
         for name, body in {
             "uname": "echo aarch64",
             "unshare": "exit 0",
@@ -271,108 +307,700 @@ class ArchRootfsTests(unittest.TestCase):
         result = subprocess.run(["bash", str(ARCH / "build.sh"), device], cwd=ROOT, env=env,
                                 capture_output=True, text=True, timeout=120)
         self.assertEqual(result.returncode, 22, result.stderr)
-        bundle = captured / f"output/headless-phone-system-{device}-arch.tar.zst"
-        manifest = json.loads(subprocess.check_output(["tar", "--zstd", "-xOf", bundle, "system-manifest.json"]))
-        workers = {entry["path"]: entry for entry in manifest["files"] if entry["path"].startswith("/usr/local/lib/headless-")}
+
+        dev_pkgs = list((captured / "output/pkgs").glob(f"headless-phone-device-{device}-*-aarch64.pkg.tar.zst"))
+        self.assertEqual(len(dev_pkgs), 1)
+        raw_tar = subprocess.check_output(["zstd", "-dc", str(dev_pkgs[0])])
+        workers = {}
+        with tarfile.open(fileobj=io.BytesIO(raw_tar), mode="r:") as tf:
+            for member in tf.getmembers():
+                if member.isfile() and member.name.startswith("usr/lib/headless-phone/"):
+                    data = tf.extractfile(member).read()
+                    workers["/" + member.name] = {
+                        "mode": f"{member.mode:04o}",
+                        "sha256": hashlib.sha256(data).hexdigest(),
+                    }
         return captured, workers
 
-    def test_pixel_runtimes_reach_the_image_and_the_bundle(self):
-        def staged(captured):
-            root = captured / "stage/overlay"
-            return {"/" + path.relative_to(root).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
-                    for path in (root / "usr/local/lib").glob("headless-*/**/*") if path.is_file()}
-
+    def test_pixel_runtimes_reach_the_device_package_and_stage(self):
         with tempfile.TemporaryDirectory() as td:
             captured, workers = self.stage_build("raven", Path(td))
             self.assertEqual({path.split("/")[4] for path in workers},
-                             {f"headless-{name}" for name in ("tpu", "camera", "gpu", "sensors", "gnss")})
-            for path in ("/usr/local/lib/headless-tpu/headless-tpu-worker", "/usr/local/lib/headless-tpu/shim/liblog.so",
-                         "/usr/local/lib/headless-gnss/shim/libheadless_gnss_stubs.so"):
+                             {"tpu", "camera", "gpu", "sensors", "gnss"})
+            for path in ("/usr/lib/headless-phone/tpu/headless-tpu-worker",
+                         "/usr/lib/headless-phone/tpu/shim/liblog.so",
+                         "/usr/lib/headless-phone/gnss/shim/libheadless_gnss_stubs.so"):
                 self.assertIn(path, workers)
             self.assertEqual({entry["mode"] for entry in workers.values()}, {"0755"})
-            self.assertEqual(staged(captured), {path: entry["sha256"] for path, entry in workers.items()})
+            # All 4 native packages (system, device, versioned kernel, meta kernel) staged in output/pkgs
+            staged_pkgs = sorted(p.name for p in (captured / "output/pkgs").glob("*.pkg.tar.zst"))
+            self.assertEqual(len(staged_pkgs), 4)
+            self.assertTrue(any(n.startswith("headless-phone-system-") and n.endswith("-any.pkg.tar.zst") for n in staged_pkgs))
+            self.assertTrue(any(n.startswith("headless-phone-device-raven-") for n in staged_pkgs))
+            self.assertTrue(any(n.startswith("headless-phone-kernel-raven-6.1.0-test-") for n in staged_pkgs))
             packages = captured / "stage/packages"
             self.assertEqual(sorted(path.name for path in packages.iterdir()), ["btop", "wpan-tools"])
             recipe = read_pkgbuild(packages / "btop/PKGBUILD")
             for name, digest in list(zip(recipe["source"], recipe["sha256sums"]))[1:]:
                 self.assertEqual(hashlib.sha256((packages / "btop" / name).read_bytes()).hexdigest(), digest)
 
-            # The builder resets all staged modes, so the chroot has to restore these.
-            line = next(line for line in (ARCH / "setup-rootfs.sh").read_text(encoding="utf-8").splitlines()
-                        if line.startswith("for dir in /usr/local/lib/headless-*/"))
-            lib = captured / "stage/overlay/usr/local/lib"
-            for path in lib.rglob("*"):
-                path.chmod(0o755 if path.is_dir() else 0o644)
-            subprocess.run(["bash", "-euc", "shopt -s nullglob; " + line.replace("/usr/local/lib", str(lib))], check=True)
-            for path in lib.rglob("*"):
-                if path.is_file():
-                    want = 0o644 if path.parent == lib else 0o755
-                    self.assertEqual(path.stat().st_mode & 0o777, want, path)
-
         # The caller can turn single runtimes off, and btop.
         with tempfile.TemporaryDirectory() as td:
             off = {f"BUILD_{name}_RUNTIME": "0" for name in ("TPU", "CAMERA", "SENSORS", "GNSS")}
             captured, workers = self.stage_build("raven", Path(td), INSTALL_BTOP="0", **off)
-            self.assertEqual(list(workers), ["/usr/local/lib/headless-gpu/headless-gpu-worker"])
-            self.assertEqual(set(staged(captured)), set(workers))
+            self.assertEqual(list(workers), ["/usr/lib/headless-phone/gpu/headless-gpu-worker"])
             self.assertFalse((captured / "stage/packages/btop").exists())
 
         # Qualcomm devices need neither the workers nor an arm64 compiler.
         with tempfile.TemporaryDirectory() as td:
             captured, workers = self.stage_build("flame", Path(td))
-            self.assertEqual((workers, staged(captured)), ({}, {}))
+            self.assertEqual(workers, {})
             self.assertFalse((captured / "compiled").exists())
             self.assertEqual(sorted(path.name for path in (captured / "stage/packages").iterdir()),
                              ["btop", "qcom-userspace"])
 
     def test_runtime_defaults_match_debian(self):
-        # Both builders pick the runtimes from DEVICE_SOC. Compare them without running a build.
-        debian = (ROOT / "rootfs/build.sh").read_text(encoding="utf-8")
-        debian = debian[debian.index('DEFAULT_GS101_RUNTIME="0"'):debian.index('if [[ "${BOOTSTRAP_MODE}" == "auto"')]
+        # All three builders pick the runtimes from DEVICE_SOC. Compare them without running a build.
+        debian = (ROOT / "packages/device/build-deb.sh").read_text(encoding="utf-8")
+        debian = 'SKIP_RUNTIMES="0"\n' + debian[debian.index("accel=0 lga=0"):debian.index('for rname in "${RUNTIMES[@]}"')]
+        arch_pkg = (ROOT / "packages/device/build-arch-pkg.sh").read_text(encoding="utf-8")
+        arch_pkg = 'SKIP_RUNTIMES="0"\n' + arch_pkg[arch_pkg.index("accel=0 lga=0"):arch_pkg.index('for rname in "${RUNTIMES[@]}"')]
         arch = (ARCH / "build.sh").read_text(encoding="utf-8")
         arch = arch[arch.index("accel=0 lga=0"):arch.index('if [[ "$BOOTSTRAP_MODE" == auto')]
-        names = ("TPU", "LM", "VPU", "GXP", "CAMERA", "GPU", "SENSORS", "GNSS")
-        debian += "".join(f'if [[ "$BUILD_{name}_RUNTIME" == 1 ]]; then echo {name.lower()}; fi\n' for name in names)
+        debian += 'for name in "${RUNTIMES[@]}"; do echo "$name"; done\n'
+        arch_pkg += 'for name in "${RUNTIMES[@]}"; do echo "$name"; done\n'
         arch += 'for name in "${runtimes[@]}"; do echo "$name"; done\n'
         env = {key: value for key, value in os.environ.items() if not key.startswith("BUILD_")}
         for soc, count in (("gs101", 5), ("lga", 8), ("sm8150", 0), ("sm6225", 0)):
             with self.subTest(soc=soc):
-                want, got = (
+                want, got_pkg, got_rootfs = (
                     subprocess.run(["bash", "-euo", "pipefail", "-s"], input=script.encode(), check=True,
                                    capture_output=True, env={**env, "DEVICE_SOC": soc}).stdout.split()
-                    for script in (debian, arch)
+                    for script in (debian, arch_pkg, arch)
                 )
                 self.assertEqual(len(want), count)
-                self.assertEqual(got, want)
+                self.assertEqual(got_pkg, want)
+                self.assertEqual(got_rootfs, want)
 
     def test_source_report_and_invalid_records(self):
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
             manifest = tmp / "pacman.tsv"
-            header = "name\tversion\tlicenses\turl\tpkgbase\tbuilddate\n"
-            entry = "base\t3-3\tGPL\thttps://archlinux.org\tbase\t123\n"
-            for bad in ("", header, header + "bad\n", header + entry * 2):
-                manifest.write_text(bad)
+            header = "name\tversion\tlicenses\turl\tpkgbase\tbuilddate\trepo\tarch\n"
+            entry = "base\t3-3\tGPL-2.0-only\thttps://archlinux.org\tbase\t123\tcore\tany\n"
+            for bad in (
+                "",
+                header,
+                header + "bad\n",
+                header + entry * 2,
+                header + "nolicense\t1-1\t\thttps://example.org\tnolicense\t123\tcore\taarch64\n",
+                header + "a\t1-1\tMIT\t\tsamebase\t123\tcore\taarch64\nb\t2-1\tMIT\t\tsamebase\t123\tcore\taarch64\n",
+                header + "../evil\t1-1\tMIT\t\tevil\t123\tcore\taarch64\n",
+                header + "badrepo\t1-1\tMIT\t\tbadrepo\t123\tunknown\taarch64\n",
+            ):
+                manifest.write_text(bad, encoding="utf-8")
                 with self.assertRaises(ValueError):
                     collect_arch_sources.read_manifest(manifest)
-            manifest.write_text(header + entry + "local\t1-1\tMIT\t\tlocal\t321\n")
+            # Local-only mode writes LOCAL DEVELOPMENT ONLY marker, archives local sources,
+            # and uses the upstream repo URL for first-party headless-phone-* packages.
+            manifest.write_text(
+                header
+                + entry
+                + "local\t1-1\tMIT\t\tlocal\t321\tlocal\taarch64\n"
+                + "headless-phone-system\t0.7.0-1\tAGPL-3.0-only\thttps://github.com/dbech/headless-phone\theadless-phone-system\t456\theadless-phone\tany\n",
+                encoding="utf-8",
+            )
             src = tmp / "sources"
             src.mkdir()
             local = src / "local-1-1.src.tar.gz"
             local.write_bytes(b"fixture")
-            subprocess.run([sys.executable, ARCH / "collect_arch_sources.py", "--device", "xun",
-                            "--manifest", manifest, "--sources-dir", src, "--output-dir", tmp], check=True)
-            report = (tmp / "SOURCES-AND-LICENSES-rootfs-xun-arch.txt").read_text()
+            subprocess.run(
+                [sys.executable, ARCH / "collect_arch_sources.py", "--device", "xun",
+                 "--mode", "local-only", "--manifest", manifest, "--sources-dir", src, "--output-dir", tmp],
+                check=True,
+            )
+            report = (tmp / "SOURCES-AND-LICENSES-rootfs-xun-arch.txt").read_text(encoding="utf-8")
             self.assertIn("https://archlinuxarm.org/packages/aarch64/base/files", report)
-            self.assertIn("complete corresponding", report)
+            self.assertIn(
+                "headless-phone-system\t0.7.0-1\tAGPL-3.0-only\thttps://github.com/dbech/headless-phone\theadless-phone-system\t456\theadless-phone\tany\thttps://github.com/dbech/headless-phone",
+                report,
+            )
+            self.assertIn(collect_arch_sources.LOCAL_DEV_ONLY_MARKER, report)
             archive = tmp / "rootfs-arch-local-source-xun.tar.zst"
             self.assertEqual(subprocess.check_output(["tar", "--zstd", "-xOf", archive, local.name]), b"fixture")
             for path in (local, archive):
                 self.assertIn(hashlib.sha256(path.read_bytes()).hexdigest(), report)
 
+    def test_license_classification_strict_and_fail_closed(self):
+        def rec(name, licenses, pkgbase=None, repo="core", legacy=False):
+            parts = tuple(p.strip() for p in licenses.split(";")) if ";" in licenses else (licenses,)
+            return collect_arch_sources.PackageRecord(
+                name=name, version="1-1", licenses_raw=licenses, licenses=parts,
+                url="", pkgbase=pkgbase or name, builddate="100", repo=repo, arch="aarch64",
+                legacy_licenses=legacy,
+            )
+
+        # Valid copyleft classifications (including dual OR licenses and WITH exceptions).
+        for expr in (
+            "GPL-2.0-only",
+            "LGPL-2.1-or-later AND GPL-2.0-or-later",
+            "GPL-3.0-or-later WITH GCC-exception-3.1; GFDL-1.3-or-later",
+            "GPL-3.0-only OR Apache-2.0",
+            "BSD-3-Clause OR GPL-2.0-only",
+            "AFL-2.1 OR GPL-2.0-or-later",
+            "MPL-2.0",
+            "Sleepycat",
+            "GPL-2.0-or-later AND 0BSD AND LicenseRef-Public-Domain AND LGPL-2.1-or-later",
+        ):
+            with self.subTest(copyleft=expr):
+                cls, _ = collect_arch_sources.classify_pkgbase("pkg", [rec("pkg", expr)])
+                self.assertEqual(cls, "copyleft")
+
+        # Purely permissive packages.
+        for expr in (
+            "MIT",
+            "Apache-2.0",
+            "BSD-3-Clause",
+            "BSD-2-Clause; BSD-3-Clause WITH PCRE2-exception",
+            "Apache-2.0 OR CC0-1.0 OR OpenSSL; BSD-2-Clause",
+            "PSF-2.0",
+            "0BSD; BSD-2-Clause; ISC; LicenseRef-Public-Domain; MIT",
+        ):
+            with self.subTest(permissive=expr):
+                cls, _ = collect_arch_sources.classify_pkgbase("pkg", [rec("pkg", expr)])
+                self.assertEqual(cls, "permissive")
+
+        # First-party headless-phone-* packages classify as first-party (source in repo + kernel-source-*.tar.zst)
+        # while still validating licenses strictly.
+        for pkg, lic in (
+            ("headless-phone-system", "AGPL-3.0-only"),
+            ("headless-phone-device-raven", "AGPL-3.0-only"),
+            ("headless-phone-kernel-raven", "GPL-2.0-only"),
+            ("headless-phone-kernel-raven-6.1.140", "GPL-2.0-only"),
+        ):
+            with self.subTest(first_party=pkg):
+                cls, _ = collect_arch_sources.classify_pkgbase(pkg, [rec(pkg, lic, repo="headless-phone")])
+                self.assertEqual(cls, "first-party")
+
+        # Custom / unrecognized licenses fail safe to archived (`custom-archived`).
+        for expr in ("custom", "custom:vim", "LicenseRef-custom", "SomeNewLicense-1.0"):
+            with self.subTest(custom=expr):
+                cls, _ = collect_arch_sources.classify_pkgbase("pkg", [rec("pkg", expr)])
+                self.assertEqual(cls, "custom-archived")
+
+        # linux-firmware: non-copyleft split packages -> firmware; with GPL-2.0-only (atheros) -> copyleft!
+        raven_fw = [
+            rec("linux-firmware-realtek", "LicenseRef-WHENCE; LicenseRef-rtlwifi-firmware", pkgbase="linux-firmware"),
+            rec("linux-firmware-whence", "LicenseRef-WHENCE", pkgbase="linux-firmware"),
+        ]
+        self.assertEqual(collect_arch_sources.classify_pkgbase("linux-firmware", raven_fw)[0], "firmware")
+        flame_fw = [
+            *raven_fw,
+            rec("linux-firmware-atheros", "LicenseRef-WHENCE; GPL-2.0-only; LicenseRef-qca", pkgbase="linux-firmware"),
+        ]
+        self.assertEqual(collect_arch_sources.classify_pkgbase("linux-firmware", flame_fw)[0], "copyleft")
+
+        # Local packages are always classified as local even if MIT/Apache-2.0.
+        self.assertEqual(
+            collect_arch_sources.classify_pkgbase("headless-btop", [rec("headless-btop", "Apache-2.0", repo="local")])[0],
+            "local",
+        )
+
+        # Malformed or empty license expressions fail closed.
+        for bad_expr in ("", "   ", "(MIT", "MIT)", "MIT AND", "OR MIT", "MIT AND OR BSD", "MIT WITH", "MIT; rm -rf /", "MIT??"):
+            with self.subTest(bad=bad_expr):
+                with self.assertRaises(ValueError):
+                    collect_arch_sources.parse_license_expression(bad_expr)
+
+    def test_gitlab_slug_and_pkgbuild_source_parsing(self):
+        self.assertEqual(collect_arch_sources.gitlab_project_slug("tree"), "unix-tree")
+        self.assertEqual(collect_arch_sources.gitlab_project_slug("gtk+"), "gtkplus")
+        self.assertEqual(collect_arch_sources.gitlab_project_slug("foo+bar"), "foo-bar")
+        self.assertEqual(collect_arch_sources.gitlab_project_slug("libsigc++"), "libsigcplusplus")
+        self.assertEqual(collect_arch_sources.gitlab_version_tag("1:0.9rc5-2"), "1-0.9rc5-2")
+
+        pb_text = textwrap.dedent("""
+            pkgbase=demo
+            pkgname=(demo demo-libs)
+            epoch=1
+            pkgver=2.3.4
+            pkgrel=5
+            arch=(aarch64)
+            license=(GPL-2.0-only)
+            source=(
+              "https://example.org/demo-${pkgver}.tar.gz"
+              "git+https://example.org/demo.git?signed#tag=v${pkgver}"
+              "other::git+https://example.org/other.git#tag=r1?signed"
+              "local.patch"
+            )
+            sha256sums=(
+              "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+              "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+              "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+              "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+            )
+            source_aarch64=("arm64.patch")
+            sha256sums_aarch64=("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee")
+        """)
+        parsed = collect_arch_sources.parse_pkgbuild(pb_text)
+        self.assertEqual(parsed.pkgbase, "demo")
+        self.assertEqual(parsed.full_version, "1:2.3.4-5")
+        entries = collect_arch_sources.parse_source_entries(parsed)
+        self.assertEqual([e.kind for e in entries], ["http", "git", "git", "local", "local"])
+        self.assertEqual(entries[1].vcs_base_url, "https://example.org/demo.git")
+        self.assertEqual((entries[1].vcs_frag_kind, entries[1].vcs_frag_val), ("tag", "v2.3.4"))
+        self.assertEqual(entries[2].dest, "other")
+        self.assertEqual((entries[2].vcs_frag_kind, entries[2].vcs_frag_val), ("tag", "r1"))
+        self.assertEqual(entries[4].dest, "arm64.patch")
+
+        # Checksum array length mismatch fails closed.
+        bad_len = pb_text.replace('"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"', "")
+        with self.assertRaisesRegex(collect_arch_sources.SourceCollectionError, "length"):
+            collect_arch_sources.parse_pkgbuild(bad_len)
+
+    def test_full_source_collection_alarm_gitlab_submodules_and_fail_closed(self):
+        git_env = {
+            **os.environ,
+            "GIT_AUTHOR_NAME": "Test",
+            "GIT_AUTHOR_EMAIL": "test@example.com",
+            "GIT_COMMITTER_NAME": "Test",
+            "GIT_COMMITTER_EMAIL": "test@example.com",
+            "GIT_AUTHOR_DATE": "1700000000 +0000",
+            "GIT_COMMITTER_DATE": "1700000000 +0000",
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": "/dev/null",
+        }
+
+        def git(cwd, *args):
+            return subprocess.check_output(["git", "-C", str(cwd), *args], env=git_env, text=True).strip()
+
+        def make_tar_gz(files: dict[str, bytes | str], symlinks: dict[str, str] | None = None) -> bytes:
+            buf = io.BytesIO()
+            with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+                for name, data in files.items():
+                    raw = data.encode("utf-8") if isinstance(data, str) else data
+                    ti = tarfile.TarInfo(name=name)
+                    ti.size = len(raw)
+                    ti.mode = 0o644
+                    ti.mtime = 0
+                    tf.addfile(ti, io.BytesIO(raw))
+                for name, target in (symlinks or {}).items():
+                    ti = tarfile.TarInfo(name=name)
+                    ti.type = tarfile.SYMTYPE
+                    ti.linkname = target
+                    ti.mode = 0o777
+                    ti.mtime = 0
+                    tf.addfile(ti)
+            return buf.getvalue()
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            # 1. Upstream submodule repo + parent git repo with pinned submodule gitlink.
+            sub_repo = tmp / "submod-upstream"
+            sub_repo.mkdir()
+            git(sub_repo, "init", "-b", "main")
+            (sub_repo / "sub.c").write_text("int sub_val(void) { return 7; }\n", encoding="utf-8")
+            git(sub_repo, "add", ".")
+            git(sub_repo, "commit", "-m", "init sub")
+            sub_commit = git(sub_repo, "rev-parse", "HEAD")
+
+            parent_repo = tmp / "parent-upstream"
+            parent_repo.mkdir()
+            git(parent_repo, "init", "-b", "main")
+            (parent_repo / "main.c").write_text("int main(void) { return 0; }\n", encoding="utf-8")
+            (parent_repo / ".gitattributes").write_text(
+                ".gitattributes export-ignore\nversion.txt export-subst\n", encoding="utf-8"
+            )
+            (parent_repo / "version.txt").write_text("$Format:%H$\n", encoding="utf-8")
+            subprocess.run(
+                ["git", "-C", str(parent_repo), "-c", "protocol.file.allow=always",
+                 "submodule", "add", f"file://{sub_repo}", "deps/submod"],
+                env=git_env, check=True, capture_output=True,
+            )
+            git(parent_repo, "add", ".gitattributes", "version.txt", "main.c")
+            git(parent_repo, "commit", "-m", "v1.0")
+            git(parent_repo, "tag", "v1.0")
+            # Match Arch makepkg (pacman 9548d6cc): disable export-subst and export-ignore when checksumming git archive.
+            (parent_repo / ".git/info/attributes").write_text("* -export-subst -export-ignore\n", encoding="utf-8")
+            parent_tar_sha256 = hashlib.sha256(
+                subprocess.check_output(
+                    ["git", "-c", "core.abbrev=no", "-C", str(parent_repo), "archive", "--format", "tar", "v1.0"],
+                    env={**git_env, "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_SYSTEM": "/dev/null"},
+                )
+            ).hexdigest()
+
+            # 2. Local archlinuxarm/PKGBUILDs fixture with:
+            #    - core/alarm-head at HEAD (1.0-1) with an ARM patch
+            #    - core/alarm-hist at commit 1 (2.0-1) and HEAD moved ahead to 2.1-1!
+            alarm_repo = tmp / "alarm-PKGBUILDs"
+            alarm_repo.mkdir()
+            git(alarm_repo, "init", "-b", "master")
+            tarball_bytes = b"upstream-tarball-payload-for-alarm-and-gitlab"
+            tarball_sha256 = hashlib.sha256(tarball_bytes).hexdigest()
+            patch_bytes = b"--- a/foo\n+++ b/foo\n+arm64 fix\n"
+            patch_sha256 = hashlib.sha256(patch_bytes).hexdigest()
+
+            (alarm_repo / "core/alarm-head").mkdir(parents=True)
+            (alarm_repo / "core/alarm-head/arm.patch").write_bytes(patch_bytes)
+            (alarm_repo / "core/alarm-head/PKGBUILD").write_text(textwrap.dedent(f"""
+                pkgname=alarm-head
+                pkgver=1.0
+                pkgrel=1
+                arch=(aarch64)
+                license=(GPL-2.0-only)
+                source=("https://upstream.example/alarm-head-1.0.tar.gz" "arm.patch")
+                sha256sums=("{tarball_sha256}" "{patch_sha256}")
+            """), encoding="utf-8")
+
+            (alarm_repo / "core/alarm-hist").mkdir(parents=True)
+            (alarm_repo / "core/alarm-hist/old-arm.patch").write_bytes(patch_bytes)
+            (alarm_repo / "core/alarm-hist/PKGBUILD").write_text(textwrap.dedent(f"""
+                pkgname=alarm-hist
+                pkgver=2.0
+                pkgrel=1
+                arch=(aarch64)
+                license=(LGPL-2.1-or-later)
+                source=("https://upstream.example/alarm-hist-2.0.tar.gz" "old-arm.patch")
+                sha256sums=("{tarball_sha256}" "{patch_sha256}")
+            """), encoding="utf-8")
+            git(alarm_repo, "add", ".")
+            git(alarm_repo, "commit", "-m", "core/alarm-hist to 2.0-1")
+            hist_commit = git(alarm_repo, "rev-parse", "HEAD")
+
+            # Advance alarm-hist HEAD to 2.1-1 so history lookup is exercised!
+            (alarm_repo / "core/alarm-hist/PKGBUILD").write_text(textwrap.dedent(f"""
+                pkgname=alarm-hist
+                pkgver=2.1
+                pkgrel=1
+                arch=(aarch64)
+                license=(LGPL-2.1-or-later)
+                source=("https://upstream.example/alarm-hist-2.1.tar.gz")
+                sha256sums=("{tarball_sha256}")
+            """), encoding="utf-8")
+            git(alarm_repo, "add", ".")
+            git(alarm_repo, "commit", "-m", "core/alarm-hist to 2.1-1")
+
+            # 3. GitLab package with intra-root REUSE symlink + pinned git + bare submodule!
+            gl_git_pb = textwrap.dedent(f"""
+                pkgname=gl-gitpkg
+                epoch=1
+                pkgver=1.0
+                pkgrel=2
+                arch=(x86_64)
+                license=(GPL-3.0-or-later)
+                source=(
+                  "parent::git+file://{parent_repo}?signed#tag=v1.0"
+                  "submod::git+file://{sub_repo}"
+                )
+                sha256sums=("{parent_tar_sha256}" "SKIP")
+            """)
+            gl_git_archive = make_tar_gz(
+                {
+                    "gl-gitpkg-1-1.0-2/PKGBUILD": gl_git_pb,
+                    "gl-gitpkg-1-1.0-2/LICENSE": "0BSD\n",
+                },
+                symlinks={"gl-gitpkg-1-1.0-2/LICENSES/0BSD.txt": "../LICENSE"},
+            )
+
+            # 4. Official sources.archlinux.org fallback package (404 on GitLab -> resolved from sources!).
+            fb_bytes = b"official-sources-fallback-tarball"
+            fb_sha256 = hashlib.sha256(fb_bytes).hexdigest()
+            fb_pb = textwrap.dedent(f"""
+                pkgname=fallback-pkg
+                pkgver=3.0
+                pkgrel=1
+                arch=(x86_64)
+                license=(custom:vim)
+                source=("https://dead-upstream.example/fb-3.0.tar.gz")
+                sha256sums=("{fb_sha256}")
+            """)
+            fb_src_archive = make_tar_gz({
+                "fallback-pkg/PKGBUILD": fb_pb,
+                "fallback-pkg/fb-3.0.tar.gz": fb_bytes,
+            })
+
+            # 5. Local makepkg --allsource package.
+            local_dir = tmp / "local-sources"
+            local_dir.mkdir()
+            local_pb = textwrap.dedent("""
+                pkgname=headless-btop
+                pkgver=1.4.8
+                pkgrel=1
+                arch=(aarch64)
+                license=(Apache-2.0)
+            """)
+            (local_dir / "headless-btop-1.4.8-1.src.tar.gz").write_bytes(
+                make_tar_gz({"headless-btop/PKGBUILD": local_pb})
+            )
+
+            # Mock HTTP routes.
+            routes = {
+                "https://gitlab.example/packages/gl-gitpkg/-/archive/1-1.0-2/gl-gitpkg-1-1.0-2.tar.gz": gl_git_archive,
+                "https://upstream.example/alarm-head-1.0.tar.gz": tarball_bytes,
+                "https://upstream.example/alarm-hist-2.0.tar.gz": tarball_bytes,
+                "https://sources.example/packages/fallback-pkg-3.0-1.src.tar.gz": fb_src_archive,
+            }
+
+            def fake_get_bytes(url: str) -> bytes:
+                if url in routes:
+                    return routes[url]
+                raise urllib.error.HTTPError(url, 404, "Not Found", {}, None)
+
+            def fake_download(url: str, dest: Path) -> None:
+                dest.write_bytes(fake_get_bytes(url))
+
+            manifest = tmp / "pacman.tsv"
+            manifest.write_text(
+                "name\tversion\tlicenses\turl\tpkgbase\tbuilddate\trepo\tarch\n"
+                "alarm-head\t1.0-1\tGPL-2.0-only\thttps://example.org\talarm-head\t100\tcore\taarch64\n"
+                "alarm-hist\t2.0-1\tLGPL-2.1-or-later\thttps://example.org\talarm-hist\t100\tcore\taarch64\n"
+                "gl-gitpkg\t1:1.0-2\tGPL-3.0-or-later\thttps://example.org\tgl-gitpkg\t100\textra\taarch64\n"
+                "fallback-pkg\t3.0-1\tcustom:vim\thttps://example.org\tfallback-pkg\t100\textra\taarch64\n"
+                "headless-btop\t1.4.8-1\tApache-2.0\thttps://example.org\theadless-btop\t100\tlocal\taarch64\n"
+                "headless-phone-system\t0.7.0-1\tAGPL-3.0-only\thttps://github.com/dbech/headless-phone\theadless-phone-system\t100\theadless-phone\tany\n"
+                "headless-phone-kernel-raven\t0.7.0-1\tGPL-2.0-only\thttps://github.com/dbech/headless-phone\theadless-phone-kernel-raven\t100\theadless-phone\taarch64\n"
+                "permissive-mit\t9.0-1\tMIT\thttps://example.org\tpermissive-mit\t100\tcore\taarch64\n"
+                "linux-firmware-realtek\t20261224-1\tLicenseRef-WHENCE; LicenseRef-rtlwifi-firmware\thttps://example.org\tlinux-firmware\t100\tcore\tany\n",
+                encoding="utf-8",
+            )
+
+            out1 = tmp / "out1"
+            out2 = tmp / "out2"
+            common_kwargs = dict(
+                alarm_repo=str(alarm_repo),
+                gitlab_base_url="https://gitlab.example/packages",
+                sources_base_url="https://sources.example/packages",
+                allow_local_vcs=True,
+                jobs=2,
+                http_get_bytes=fake_get_bytes,
+                http_download_file=fake_download,
+            )
+            res1 = collect_arch_sources.collect("raven", manifest, out1, local_dir, **common_kwargs)
+            res2 = collect_arch_sources.collect("raven", manifest, out2, local_dir, **common_kwargs)
+
+            self.assertEqual(res1["archived"], 5)
+            self.assertEqual(res1["classifications"], {
+                "local": 1, "first-party": 2, "copyleft": 3, "custom-archived": 1, "permissive": 1, "firmware": 1,
+            })
+            self.assertEqual(res1["origins"], {
+                "arch-gitlab": 1, "archlinuxarm/PKGBUILDs": 2, "local": 1, "sources.archlinux.org": 1,
+            })
+            # Byte-identical deterministic archive output!
+            self.assertEqual(res1["archives"][0]["sha256"], res2["archives"][0]["sha256"])
+
+            arch_tar = Path(res1["archives"][0]["path"])
+            self.assertEqual(arch_tar.name, "rootfs-arch-source-raven.tar")
+            with tarfile.open(arch_tar, mode="r:") as tf:
+                names = set(tf.getnames())
+                self.assertIn("MANIFEST.json", names)
+                self.assertIn("packages/alarm-head-1.0-1/arm.patch", names)
+                self.assertIn("packages/alarm-hist-2.0-1/old-arm.patch", names)
+                self.assertIn("packages/gl-gitpkg-1_1.0-2/parent-v1.0.tar.zst", names)
+                self.assertIn(f"packages/gl-gitpkg-1_1.0-2/submod-{sub_commit[:12]}.tar.zst", names)
+                self.assertIn("packages/gl-gitpkg-1_1.0-2/LICENSES/0BSD.txt", names)
+                self.assertIn("packages/fallback-pkg-3.0-1/fb-3.0.tar.gz", names)
+                self.assertIn("packages/headless-btop-1.4.8-1/headless-btop-1.4.8-1.src.tar.gz", names)
+                # Permissive & non-copyleft firmware were skipped.
+                self.assertFalse(any("permissive-mit" in n for n in names))
+                self.assertFalse(any("linux-firmware" in n for n in names))
+                meta = json.loads(tf.extractfile("packages/alarm-hist-2.0-1/SOURCE-METADATA.json").read())
+                self.assertEqual(meta["origin_ref"], f"{hist_commit}:core/alarm-hist")
+
+            report_text = Path(res1["report"]).read_text(encoding="utf-8")
+            self.assertNotIn(collect_arch_sources.LOCAL_DEV_ONLY_MARKER, report_text)
+            self.assertIn(f"{res1['archives'][0]['sha256']}  rootfs-arch-source-raven.tar", report_text)
+            self.assertIn("linux-firmware-realtek", report_text)
+            self.assertIn("permissive-mit", report_text)
+
+            # Multi-part splitting when max_archive_bytes is smaller than combined payload.
+            out_split = tmp / "out-split"
+            res_split = collect_arch_sources.collect(
+                "raven", manifest, out_split, local_dir, max_archive_bytes=80_000, **common_kwargs
+            )
+            self.assertGreaterEqual(len(res_split["archives"]), 2)
+            self.assertEqual(res_split["archives"][0]["name"], "rootfs-arch-source-raven-part01.tar")
+            self.assertEqual(res_split["archives"][1]["name"], "rootfs-arch-source-raven-part02.tar")
+            split_report = Path(res_split["report"]).read_text(encoding="utf-8")
+            for a in res_split["archives"]:
+                self.assertIn(f"{a['sha256']}  {a['name']}", split_report)
+
+            # Fail-closed #1: checksum mismatch on upstream tarball.
+            bad_routes = {**routes, "https://upstream.example/alarm-head-1.0.tar.gz": b"tampered"}
+            with self.assertRaisesRegex(collect_arch_sources.SourceCollectionError, "checksum mismatch"):
+                collect_arch_sources.collect(
+                    "raven", manifest, tmp / "fail-sum", local_dir,
+                    **{**common_kwargs, "http_get_bytes": lambda u: bad_routes[u],
+                       "http_download_file": lambda u, d: d.write_bytes(bad_routes[u])},
+                )
+
+            # Fail-closed #2: ALARM override missing requested version refuses to silently fall back.
+            m_bad_alarm = tmp / "bad-alarm.tsv"
+            m_bad_alarm.write_text(
+                "name\tversion\tlicenses\turl\tpkgbase\tbuilddate\trepo\tarch\n"
+                "alarm-hist\t9.9-1\tLGPL-2.1-or-later\thttps://example.org\talarm-hist\t100\tcore\taarch64\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(collect_arch_sources.SourceCollectionError, "no commit matched exact version"):
+                collect_arch_sources.collect("raven", m_bad_alarm, tmp / "fail-alarm", None, **common_kwargs)
+
+            # Fail-closed #3: GitLab version mismatch inside PKGBUILD.
+            m_bad_gl = tmp / "bad-gl.tsv"
+            m_bad_gl.write_text(
+                "name\tversion\tlicenses\turl\tpkgbase\tbuilddate\trepo\tarch\n"
+                "wrongver\t2.0-1\tGPL-2.0-only\thttps://example.org\twrongver\t100\textra\taarch64\n",
+                encoding="utf-8",
+            )
+            wrong_gl_tar = make_tar_gz({
+                "wrongver-2.0-1/PKGBUILD": "pkgname=wrongver\npkgver=1.9\npkgrel=1\narch=(x86_64)\nlicense=(GPL-2.0-only)\n"
+            })
+            with self.assertRaisesRegex(collect_arch_sources.SourceCollectionError, "version mismatch"):
+                collect_arch_sources.collect(
+                    "raven", m_bad_gl, tmp / "fail-gl", None,
+                    **{**common_kwargs,
+                       "http_get_bytes": lambda u: wrong_gl_tar if "wrongver" in u else fake_get_bytes(u)},
+                )
+
+            # Fail-closed #4: symlink escape in archive is rejected.
+            evil_tar = make_tar_gz(
+                {"evil-1.0-1/PKGBUILD": "pkgname=evil\npkgver=1.0\npkgrel=1\n"},
+                symlinks={"evil-1.0-1/escape": "../../etc/passwd"},
+            )
+            with tarfile.open(fileobj=io.BytesIO(evil_tar), mode="r:gz") as tf:
+                with self.assertRaisesRegex(collect_arch_sources.SourceCollectionError, "symlink escapes"):
+                    collect_arch_sources._safe_extract_tar(tf, tmp / "evil-out", strip_components=1, allow_symlinks=True)
+
+            # Fail-closed #5: floating git #branch= and unpinned bare git+ submodule fail closed.
+            m_branch = tmp / "bad-branch.tsv"
+            m_branch.write_text(
+                "name\tversion\tlicenses\turl\tpkgbase\tbuilddate\trepo\tarch\n"
+                "floatpkg\t1.0-1\tGPL-2.0-only\thttps://example.org\tfloatpkg\t100\textra\taarch64\n",
+                encoding="utf-8",
+            )
+            branch_tar = make_tar_gz({
+                "floatpkg-1.0-1/PKGBUILD": (
+                    f"pkgname=floatpkg\npkgver=1.0\npkgrel=1\narch=(x86_64)\nlicense=(GPL-2.0-only)\n"
+                    f"source=('git+file://{parent_repo}#branch=main')\nsha256sums=('SKIP')\n"
+                )
+            })
+            with self.assertRaisesRegex(collect_arch_sources.SourceCollectionError, "floating git #branch"):
+                collect_arch_sources.collect(
+                    "raven", m_branch, tmp / "fail-branch", None,
+                    **{**common_kwargs,
+                       "http_get_bytes": lambda u: branch_tar if "floatpkg" in u else fake_get_bytes(u)},
+                )
+
+            bare_tar = make_tar_gz({
+                "floatpkg-1.0-1/PKGBUILD": (
+                    f"pkgname=floatpkg\npkgver=1.0\npkgrel=1\narch=(x86_64)\nlicense=(GPL-2.0-only)\n"
+                    f"source=('git+file://{sub_repo}')\nsha256sums=('SKIP')\n"
+                )
+            })
+            with self.assertRaisesRegex(collect_arch_sources.SourceCollectionError, "refusing floating HEAD"):
+                collect_arch_sources.collect(
+                    "raven", m_branch, tmp / "fail-bare", None,
+                    **{**common_kwargs,
+                       "http_get_bytes": lambda u: bare_tar if "floatpkg" in u else fake_get_bytes(u)},
+                )
+
+            # GNU mirror preference + audited pinned sunset git fallback + restricted PKGBUILD sandbox.
+            self.assertEqual(
+                collect_arch_sources._fallback_urls_for("https://ftp.gnu.org/gnu/which/which-2.26.tar.gz"),
+                ["https://ftpmirror.gnu.org/which/which-2.26.tar.gz", "https://ftp.gnu.org/gnu/which/which-2.26.tar.gz"],
+            )
+            self.assertEqual(
+                collect_arch_sources._fallback_urls_for("https://ftp.gnu.org/pub/gnu/sed/sed-4.10.tar.xz"),
+                ["https://ftpmirror.gnu.org/sed/sed-4.10.tar.xz", "https://ftp.gnu.org/pub/gnu/sed/sed-4.10.tar.xz"],
+            )
+            pinned_key = (
+                "https://pagure.io/newt/archive/r0-52-25/newt-r0-52-25.tar.gz",
+                "blake2b",
+                "d6bdc09589e409687cc56a0a7e4e3d943e8026c769d9f95ef1e9af693b51c818"
+                "af32700270d117c5796b52ed3f14417753e6db1e7377118054960721c3b9bb15",
+            )
+            self.assertEqual(
+                collect_arch_sources.PINNED_SUNSET_GIT_SOURCES[pinned_key],
+                ("https://pagure.io/newt.git", "r0-52-25", "9b9e7e8936f51f83a7259c5f0a9b4ff909cbd39a"),
+            )
+            # parse_pkgbuild restricted sandbox blocks external commands, redirection, PATH mutation, and cd.
+            for bad_pb in (
+                "pkgname=bad\npkgver=1\npkgrel=1\n/bin/echo pwned\n",
+                "pkgname=bad\npkgver=1\npkgrel=1\necho pwn > /tmp/should-not-write\n",
+                "pkgname=bad\npkgver=1\npkgrel=1\nPATH=/usr/bin\n",
+                "pkgname=bad\npkgver=1\npkgrel=1\ncd /tmp\n",
+            ):
+                with self.assertRaises(collect_arch_sources.SourceCollectionError):
+                    collect_arch_sources.parse_pkgbuild(bad_pb, label="sandbox-test")
+
+            # GNU bootstrap.conf GNULIB_REVISION pin (e.g. inetutils): pins bare gnulib git+ source
+            # without .gitmodules, while rejecting non-gnulib bare git+ sources.
+            gnulib_repo = tmp / "gnulib"
+            gnulib_repo.mkdir()
+            git(gnulib_repo, "init", "-b", "main")
+            (gnulib_repo / "gnulib-tool").write_text("v1\n", encoding="utf-8")
+            git(gnulib_repo, "add", ".")
+            git(gnulib_repo, "commit", "-m", "gnulib pinned commit")
+            gnulib_pinned = git(gnulib_repo, "rev-parse", "HEAD")
+            (gnulib_repo / "gnulib-tool").write_text("v2-later\n", encoding="utf-8")
+            git(gnulib_repo, "add", ".")
+            git(gnulib_repo, "commit", "-m", "gnulib later commit")
+
+            gnu_parent = tmp / "gnu-parent"
+            gnu_parent.mkdir()
+            git(gnu_parent, "init", "-b", "main")
+            (gnu_parent / "bootstrap.conf").write_text(
+                f"# GNU bootstrap config\nGNULIB_REVISION={gnulib_pinned}\n",
+                encoding="utf-8",
+            )
+            (gnu_parent / "main.c").write_text("int main(void){return 0;}\n", encoding="utf-8")
+            git(gnu_parent, "add", ".")
+            git(gnu_parent, "commit", "-m", "release v2.8")
+            git(gnu_parent, "tag", "v2.8")
+            gnu_parent_sha = hashlib.sha256(
+                subprocess.check_output(
+                    ["git", "-c", "core.abbrev=no", "-C", str(gnu_parent), "archive", "--format", "tar", "v2.8"]
+                )
+            ).hexdigest()
+
+            m_gnu = tmp / "gnu-bootstrap.tsv"
+            m_gnu.write_text(
+                "name\tversion\tlicenses\turl\tpkgbase\tbuilddate\trepo\tarch\n"
+                "gnupkg\t2.8-1\tGPL-3.0-or-later\thttps://gnu.org\tgnupkg\t100\tcore\taarch64\n",
+                encoding="utf-8",
+            )
+            gnu_tar = make_tar_gz({
+                "gnupkg-2.8-1/PKGBUILD": (
+                    f"pkgname=gnupkg\npkgver=2.8\npkgrel=1\narch=(x86_64)\nlicense=(GPL-3.0-or-later)\n"
+                    f"source=('git+file://{gnu_parent}#tag=v2.8' 'git+file://{gnulib_repo}')\n"
+                    f"sha256sums=('{gnu_parent_sha}' 'SKIP')\n"
+                )
+            })
+            res_gnu = collect_arch_sources.collect(
+                "raven", m_gnu, tmp / "out-gnu", None,
+                **{**common_kwargs, "http_get_bytes": lambda u: gnu_tar if "gnupkg" in u else fake_get_bytes(u)},
+            )
+            with tarfile.open(res_gnu["archives"][0]["path"], mode="r:") as tf:
+                names_gnu = set(tf.getnames())
+                self.assertIn(f"packages/gnupkg-2.8-1/gnulib-{gnulib_pinned[:12]}.tar.zst", names_gnu)
+                meta_gnu = json.loads(tf.extractfile("packages/gnupkg-2.8-1/SOURCE-METADATA.json").read())
+                gnulib_entry = next(f for f in meta_gnu["files"] if f["filename"].startswith("gnulib-"))
+                self.assertEqual(gnulib_entry["commit"], gnulib_pinned)
+                self.assertEqual(gnulib_entry["pin_source"], "bootstrap.conf:GNULIB_REVISION")
+
+            # A non-gnulib bare git+ source must NOT match bootstrap.conf:GNULIB_REVISION.
+            non_gnulib_tar = make_tar_gz({
+                "gnupkg-2.8-1/PKGBUILD": (
+                    f"pkgname=gnupkg\npkgver=2.8\npkgrel=1\narch=(x86_64)\nlicense=(GPL-3.0-or-later)\n"
+                    f"source=('git+file://{gnu_parent}#tag=v2.8' 'git+file://{sub_repo}')\n"
+                    f"sha256sums=('{gnu_parent_sha}' 'SKIP')\n"
+                )
+            })
+            with self.assertRaisesRegex(collect_arch_sources.SourceCollectionError, "refusing floating HEAD"):
+                collect_arch_sources.collect(
+                    "raven", m_gnu, tmp / "fail-nongnulib", None,
+                    **{**common_kwargs, "http_get_bytes": lambda u: non_gnulib_tar if "gnupkg" in u else fake_get_bytes(u)},
+                )
+
     def test_device_services_are_enabled_by_the_system_bundle(self):
-        for script in ("rootfs/build.sh", "rootfs/arch/build.sh"):
-            self.assertIn("--enable-service", (ROOT / script).read_text())
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
             units = tmp / "overlay/etc/systemd/system"
@@ -472,7 +1100,6 @@ class ArchRootfsTests(unittest.TestCase):
             self.assertIn("/usr/local/bin/hw-status", files)
             self.assertIn("/etc/systemd/system/pacman-init.service", files)
             self.assertIn("/etc/systemd/system/pacman-repo-sync.service", files)
-            self.assertIn("/usr/local/sbin/pacman-repo-sync", files)
             self.assertEqual(files["/usr/local/sbin/pacman-repo-sync"]["mode"], "0755")
             self.assertIn("/etc/headless-phone/pacman/headless-phone.asc", files)
             self.assertIn("/etc/headless-phone/pacman/headless-phone.conf", files)

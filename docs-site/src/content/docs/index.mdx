@@ -54,8 +54,8 @@ import { Card, CardGrid, LinkCard } from '@astrojs/starlight/components';
   <Card title="Zero-install WebUSB & Offline Flashing" icon="rocket">
     Flash straight from Chrome, Edge, or Brave at <a href="https://headless-phone.funnyhat.club">headless-phone.funnyhat.club</a> with client-side SHA-256 verification and WASM <code>libext2fs</code> cloud-init injection — or flash offline with <code>tools/flash.py</code>.
   </Card>
-  <Card title="A/B Slot Safety & On-Device OTA" icon="approve-check-circle">
-    WebUSB defaults to the active A/B slot whose bootloader it just checked, while <code>tools/flash.py</code> takes an explicit <code>--slot</code> (note: Android shares one <code>userdata</code> partition across slots). Update kernels and system overlays over SSH or offline with <code>os-upgrade</code>, 3-way <code>/etc/</code> config preservation, and crash-safe rollback.
+  <Card title="A/B Slot Safety & Native OS Updates" icon="approve-check-circle">
+    WebUSB defaults to the active A/B slot whose bootloader it just checked, while <code>tools/flash.py</code> takes an explicit <code>--slot</code> (note: Android shares one <code>userdata</code> partition across slots). Update OS packages, hardware CLIs, and kernels natively via <code>apt</code> or <code>pacman</code> backed by <code>boot-ctl</code> A/B safety gates and crash-safe rollback.
   </Card>
   <Card title="Built for 24/7 Unattended Operation" icon="setting">
     Single &amp; dual OLED shutoff via DRM KMS / early panel reset, hardware watchdog handoff (<code>s3c2410_wdt</code> / <code>google_wdt</code> / <code>qcom_wdt</code>), 55%–70% battery charge capping, foldable hinge <code>HandleLidSwitch=ignore</code>, and a toggleable brownout protection daemon.
@@ -76,8 +76,8 @@ Debian 13 is the default operating system on every device. Devices can also supp
     href="/getting-started/overview/"
   />
   <LinkCard
-    title="On-Device OTA Updates"
-    description="Use os-upgrade to inspect status, pull GitHub Releases or offline bundles, preserve /etc/ configs, and roll back safely."
+    title="OS & Kernel Updates (APT / Pacman / boot-ctl)"
+    description="Keep Debian (apt) and Arch Linux ARM (pacman) updated natively via Cloudflare R2 with boot-ctl A/B safety gates, rollback, and <= v0.6.0 migration."
     href="/operations/ota-updates/"
   />
   <LinkCard

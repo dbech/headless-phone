@@ -81,7 +81,7 @@ python3 tools/flash.py \
 
 ### Routine Kernel / OS Upgrades (Recommended)
 
-Once Debian is installed and running, perform routine kernel and OS upgrades with `sudo os-upgrade apply --release latest` (or offline via `sudo os-upgrade apply --boot-bundle headless-phone-boot-pdx223.tar.zst --kernel-only`). `os-upgrade` atomically installs the matching `/lib/modules/<kver>` tree alongside the AVB-verified `boot`, `vendor_boot`, and `dtbo` images so Wi-Fi (`ath11k_pci`) and other kernel modules stay in sync across kernel builds.
+Once Debian is installed and running, perform routine OS and kernel upgrades natively with `sudo apt update && sudo apt full-upgrade` (or offline by installing the built `headless-phone-kernel-pdx223-*.deb` + `headless-phone-kernel-pdx223_*.deb` packages). The kernel metapackage atomically installs `/usr/lib/modules/<kver>` alongside the AVB-verified `boot`, `vendor_boot`, and `dtbo` images via `boot-ctl` (inspect or revert with `sudo boot-ctl status` / `sudo boot-ctl rollback --reboot`), keeping Wi-Fi (`ath11k_pci`) and other kernel modules in sync across kernel builds. *(Existing `<= v0.6.0` installs can transition once with `headless-migrate-apt`.)*
 
 ### Manual Boot-Only Flash (Pre-Staged Exact-Build Modules Required)
 

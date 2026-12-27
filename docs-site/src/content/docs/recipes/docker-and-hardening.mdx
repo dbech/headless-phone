@@ -151,8 +151,7 @@ sudo systemctl enable --now headless-power-prom.timer
 
 ### 4. Keep Unattended Updates Clean & Safe
 
-- **Debian & Docker security updates:** Install `unattended-upgrades` (`sudo apt install unattended-upgrades`) or run `sudo apt update && sudo apt upgrade` periodically.
-- **Kernel & `headless-phone` overlay updates:** Run `os-upgrade check` and `sudo os-upgrade apply --release latest --dry-run` before applying over SSH. See [On-Device OTA Updates](/operations/ota-updates/).
+- **Debian, Docker, `headless-phone` CLIs & kernel updates:** Run `sudo apt update && sudo apt upgrade` (or install `unattended-upgrades` via `sudo apt install unattended-upgrades`). Kernel upgrades flash the target A/B slot safely via `boot-ctl` and touch `/var/run/reboot-required`. See [OS & Kernel Updates](/operations/ota-updates/).
 
 <Aside type="tip" title="Thermal headroom under sustained CPU load">
   Idle power with OLED off is **0.22 W** and dual-camera Frigate AI NVR draws **1.30 W** (~34 °C). Full 8-core sustained CPU loads can draw **~5.7 W** and warm the SoC quickly on a sealed chassis — ensure reasonable airflow around the phone (avoid insulating cases) and use a USB-C PD power supply.

@@ -114,7 +114,7 @@ python3 tools/flash.py \
 
 ### Routine Kernel / OS Upgrades (Recommended)
 
-Once Debian is running, perform routine updates with `sudo os-upgrade apply --release latest` (or offline with `sudo os-upgrade apply --boot-bundle headless-phone-boot-rango.tar.zst --kernel-only`), which atomically installs `/lib/modules/<kver>` alongside all 5 boot partitions.
+Once Debian is running, perform routine OS and kernel updates natively with `sudo apt update && sudo apt full-upgrade` (or offline by installing the built `headless-phone-kernel-rango-*.deb` + `headless-phone-kernel-rango_*.deb` packages), which atomically installs `/usr/lib/modules/<kver>` and flashes all 5 boot partitions via `boot-ctl` (inspect or revert with `sudo boot-ctl status` / `sudo boot-ctl rollback --reboot`). *(Existing `<= v0.6.0` installs can transition once with `headless-migrate-apt`.)*
 
 ### Manual Boot-Only Update (Keep `userdata`)
 
@@ -133,7 +133,7 @@ python3 tools/flash.py \
 
 - Tensor G5 `devinfo` (`/dev/disk/by-partlabel/devinfo`, 8 KiB, v3.19) uses the exact same 128-byte header (`0x00..0x7F`, slot A at `0x30`, slot B at `0x34`, zero header CRC) and writes only `0x00..0x7F`, leaving trailing `DIFR`/`DIUS` TLV records (`0x80..0x1FFF`) byte-for-byte untouched.
 - Once SSH and network come up after boot, `mark-boot-ok.service` sets `DEVINFO_FLAG_SUCCESSFUL` (`0x02`) on the active slot so cold boots stop decrementing `slot-retry-count`.
-- Cross-slot OTA slot switching (`set_active_slot`) stays explicitly disabled (`BOOTCTRL_ALLOW_SLOT_SWITCH="0"`, keeping `os-upgrade` on `same-slot`) until Tensor G5 UFS boot LUN switching and cold-boot slot rollback are verified live on hardware. Keep both A/B slots on the pinned QPR2 bootloader (`deepspace-17.4-16433848`).
+- Cross-slot A/B slot switching (`set_active_slot`) stays explicitly disabled (`BOOTCTRL_ALLOW_SLOT_SWITCH="0"`, keeping `boot-ctl` on `same-slot`) until Tensor G5 UFS boot LUN switching and cold-boot slot rollback are verified live on hardware. Keep both A/B slots on the pinned QPR2 bootloader (`deepspace-17.4-16433848`).
 
 ## Live-Verified `hw-status` Summary (`25/26` Onboard Subsystems Ready on Dec 2026 QPR2)
 

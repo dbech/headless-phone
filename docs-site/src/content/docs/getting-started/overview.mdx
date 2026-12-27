@@ -36,9 +36,9 @@ import { Aside, Card, CardGrid, LinkCard } from '@astrojs/starlight/components';
 | **Debian 13 (`trixie`)** | All (default) | `apt`, Netplan and `systemd-networkd` |
 | **Arch Linux ARM** | `raven`, `flame` (**verified live**); `xun` (experimental) | `pacman`, NetworkManager (`nmcli`), zram |
 
-Both use the same kernel, boot images, hardware commands, `admin` user, Docker and [`os-upgrade`](/operations/ota-updates/). You choose one when you flash. Switching to the other means flashing `userdata` again, which erases it.
+Both use the same kernel, boot images, hardware commands, `admin` user, Docker, and native package-managed [OS & kernel updates](/operations/ota-updates/) (`apt` / `pacman` + `boot-ctl`). You choose one when you flash. Switching to the other means flashing `userdata` again, which erases it.
 
-Each OS has to pass its own tests on real hardware before it counts as verified on a device. GitHub Releases do not include Arch images yet, so [build them from source](/porting/building-from-source/#arch-linux-arm-rootfs).
+Each OS has to pass its own tests on real hardware before it counts as verified on a device and enters GitHub Releases. Verified Arch Linux ARM images (`raven`, `flame`) are published alongside Debian in GitHub Releases with complete corresponding source archives, or you can [build them from source](/porting/building-from-source/#arch-linux-arm-rootfs).
 
 Both are headless by default. On an Arch device with a working screen you can add the optional [KDE Plasma desktop](/recipes/kde-desktop/).
 
