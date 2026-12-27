@@ -1424,6 +1424,8 @@ jobs:
             trap 'rm -rf "${TMP_MOD}"' EXIT
             mkdir -p "${TMP_MOD}/lib/modules/0.0.0-ci-verify"
             : > "${TMP_MOD}/lib/modules/0.0.0-ci-verify/modules.dep"
+            : > "${TMP_MOD}/lib/modules/0.0.0-ci-verify/modules.order"
+            : > "${TMP_MOD}/lib/modules/0.0.0-ci-verify/modules.builtin"
             tar --zstd -cf "out/${DEVICE}/boot/modules-0.0.0-ci-verify.tar.zst" -C "${TMP_MOD}" lib
             truncate -s 4096 "out/${DEVICE}/boot/boot.img"
             python3 - "out/${DEVICE}/boot/boot-manifest.json" "${DEVICE}" <<'PY'
@@ -2282,6 +2284,8 @@ jobs:
             trap 'rm -rf "${TMP_MOD}"' EXIT
             mkdir -p "${TMP_MOD}/lib/modules/0.0.0-ci-verify"
             : > "${TMP_MOD}/lib/modules/0.0.0-ci-verify/modules.dep"
+            : > "${TMP_MOD}/lib/modules/0.0.0-ci-verify/modules.order"
+            : > "${TMP_MOD}/lib/modules/0.0.0-ci-verify/modules.builtin"
             tar --zstd -cf "out/${DEVICE}/boot/modules-0.0.0-ci-verify.tar.zst" -C "${TMP_MOD}" lib
             truncate -s 4096 "out/${DEVICE}/boot/boot.img"
             python3 - "out/${DEVICE}/boot/boot-manifest.json" "${DEVICE}" <<'PY'

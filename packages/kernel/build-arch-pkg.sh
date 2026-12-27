@@ -175,6 +175,15 @@ else
   exit 1
 fi
 
+# Arch Linux's 60-depmod.hook (/usr/share/libalpm/scripts/depmod) runs `depmod`
+# only when `modules.order` exists and otherwise deletes `modules.dep` and removes
+# the directory (treating it as a kernel uninstall). Always ship `modules.order`
+# so all-built-in, Kleaf, and verification kernels preserve `/usr/lib/modules/<kver>`.
+if [[ ! -f "${VER_ROOT}/usr/lib/modules/${KVER}/modules.order" ]]; then
+  : > "${VER_ROOT}/usr/lib/modules/${KVER}/modules.order"
+  chmod 0644 "${VER_ROOT}/usr/lib/modules/${KVER}/modules.order"
+fi
+
 # Record canonical module-tree SHA-256 (full tree + .ko* binaries ignoring depmod indexes)
 # so same-release installs/upgrades cannot silently overwrite an incompatible /usr/lib/modules/<kver>.
 read -r MOD_TREE_SHA256 MOD_KO_SHA256 < <(

@@ -93,13 +93,14 @@ headless_pkgs=(headless-pkgs/*.pkg.tar.*)
 HEADLESS_SKIP_BOOT_FLASH=1 HEADLESS_SKIP_KEYRING_POPULATE=1 pac -U "${headless_pkgs[@]}"
 
 # Verify native package installation and FHS layout.
-pacman -Qq headless-phone-system "headless-phone-device-${device}" "headless-phone-kernel-${device}" >/dev/null
-test -f "/usr/lib/modules/${kver}/modules.dep"
-test -x /usr/bin/boot-ctl
-test -f /etc/pacman.d/headless-phone.conf
-grep -Fq 'Include = /etc/pacman.d/headless-phone.conf' /etc/pacman.conf
-test ! -e /usr/bin/os-upgrade && test ! -e /usr/local/sbin/os-upgrade
-test ! -e /usr/bin/pacman-repo-sync && test ! -e /usr/local/sbin/pacman-repo-sync
+pac -Qq headless-phone-system "headless-phone-device-${device}" "headless-phone-kernel-${device}" >/dev/null
+test -f "/usr/lib/modules/${kver}/modules.order" || { echo "ERROR: missing /usr/lib/modules/${kver}/modules.order" >&2; exit 1; }
+test -f "/usr/lib/modules/${kver}/modules.dep" || { echo "ERROR: missing /usr/lib/modules/${kver}/modules.dep" >&2; exit 1; }
+test -x /usr/bin/boot-ctl || { echo "ERROR: missing /usr/bin/boot-ctl" >&2; exit 1; }
+test -f /etc/pacman.d/headless-phone.conf || { echo "ERROR: missing /etc/pacman.d/headless-phone.conf" >&2; exit 1; }
+grep -Fq 'Include = /etc/pacman.d/headless-phone.conf' /etc/pacman.conf || { echo "ERROR: /etc/pacman.conf missing headless-phone include" >&2; exit 1; }
+test ! -e /usr/bin/os-upgrade && test ! -e /usr/local/sbin/os-upgrade || { echo "ERROR: unexpected os-upgrade" >&2; exit 1; }
+test ! -e /usr/bin/pacman-repo-sync && test ! -e /usr/local/sbin/pacman-repo-sync || { echo "ERROR: unexpected pacman-repo-sync" >&2; exit 1; }
 
 install -d -m700 /etc/NetworkManager/system-connections /var/lib/cloud/seed/nocloud
 depmod "$kver"
@@ -155,7 +156,7 @@ ln -sf /run/systemd/resolve/stub-resolv.conf /etc/resolv.conf
 
 # Use pacman for the installed set and libalpm's local/sync metadata for machine
 # readable build timestamps, licenses, repo, and arch, without parsing localized -Qi text.
-pacman -Q > installed.txt
+pac -Q > installed.txt
 python3 - <<'PY' > pacman-manifest.tsv
 from pathlib import Path
 import tarfile

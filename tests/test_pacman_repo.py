@@ -828,6 +828,7 @@ class TestArchNativePackageBuilders(unittest.TestCase):
             kv_names, kv_info, _kv_mtree, kv_inst = self._inspect_pkg(kver_pkg)
             self.assertIn("pkgbase = headless-phone-kernel-raven", kv_info)
             self.assertIn("usr/lib/modules/6.1.145-headless/modules.dep", kv_names)
+            self.assertIn("usr/lib/modules/6.1.145-headless/modules.order", kv_names)
             self.assertIn("usr/lib/headless-phone/boot/6.1.145-headless/boot.img", kv_names)
             self.assertIn("usr/lib/headless-phone/boot/6.1.145-headless/SHA256SUMS.txt", kv_names)
             self.assertIn("usr/lib/headless-phone/boot/6.1.145-headless/modules.sha256", kv_names)
