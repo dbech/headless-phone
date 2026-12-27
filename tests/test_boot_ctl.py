@@ -1040,6 +1040,11 @@ class AptMigrateTests(unittest.TestCase):
                 "/etc/systemd/system/mount-vendor.service": b"stock-unit",
                 "/etc/systemd/system/charge-limit.service": b"user-edited-unit",
                 "/etc/apt/sources.list.d/headless-phone.sources": b"old-sources",
+                "/etc/headless-phone/journald/90-headless-phone.conf": b"[Journal]\nSystemMaxUse=256M\n",
+                "/etc/tmpfiles.d/90-headless-journald.conf": b"L /run/systemd/journald.conf.d/90-headless-phone.conf\n",
+                "/etc/systemd/system/systemd-journald.service.d/10-headless-config.conf": b"[Service]\nExecStartPre=\n",
+                "/etc/headless-phone/logind/90-headless-phone.conf": b"[Login]\nHandleLidSwitch=suspend\n",
+                "/etc/tmpfiles.d/90-headless-logind.conf": b"L+ /run/systemd/logind.conf.d/90-headless-phone.conf\n",
                 "/etc/modprobe.d/90-headless-vendor-fw.conf": b"stock-modprobe",
                 "/etc/headless-phone/device.conf": b"stock-device-conf",
             }
@@ -1048,8 +1053,13 @@ class AptMigrateTests(unittest.TestCase):
                 fp = root / abs_p.lstrip("/")
                 fp.parent.mkdir(parents=True, exist_ok=True)
                 fp.write_bytes(content)
-                # Pretend charge-limit.service was edited locally after install (hash mismatch!)
-                rec_bytes = b"original-stock-charge-limit" if abs_p.endswith("charge-limit.service") else content
+                # Pretend charge-limit.service and logind/90-headless-phone.conf were edited locally after install (hash mismatch!)
+                if abs_p.endswith("charge-limit.service"):
+                    rec_bytes = b"original-stock-charge-limit"
+                elif abs_p.endswith("logind/90-headless-phone.conf"):
+                    rec_bytes = b"[Login]\nHandleLidSwitch=ignore\n"
+                else:
+                    rec_bytes = content
                 manifest_entries.append(
                     {"path": abs_p, "type": "file", "sha256": hashlib.sha256(rec_bytes).hexdigest()}
                 )
@@ -1063,6 +1073,13 @@ class AptMigrateTests(unittest.TestCase):
             wants.parent.mkdir(parents=True, exist_ok=True)
             wants.symlink_to("/etc/systemd/system/apt-repo-sync.service")
             (root / "usr/local/bin/cloud-init").symlink_to("/usr/local/sbin/cloud-init-lite")
+            # Legacy runtime drop-in symlink (must be removed when target is retired) + custom /run override (preserved)
+            run_j = root / "run/systemd/journald.conf.d/90-headless-phone.conf"
+            run_j.parent.mkdir(parents=True, exist_ok=True)
+            run_j.symlink_to("/etc/headless-phone/journald/90-headless-phone.conf")
+            run_l = root / "run/systemd/logind.conf.d/90-headless-phone.conf"
+            run_l.parent.mkdir(parents=True, exist_ok=True)
+            run_l.write_bytes(b"[Login]\n# operator custom\n")
 
             state = root / "var/lib/headless-phone"
             state.mkdir(parents=True)
@@ -1099,6 +1116,15 @@ class AptMigrateTests(unittest.TestCase):
             # Unmodified stock /etc/systemd/system/mount-vendor.service retired; user-edited charge-limit preserved!
             self.assertFalse((root / "etc/systemd/system/mount-vendor.service").exists())
             self.assertEqual((root / "etc/systemd/system/charge-limit.service").read_bytes(), b"user-edited-unit")
+            # Unmodified stock journald target + wiring retired and dangling /run symlink removed;
+            # locally modified logind target + its stock tmpfiles wiring and operator /run file preserved.
+            self.assertFalse((root / "etc/tmpfiles.d/90-headless-journald.conf").exists())
+            self.assertFalse((root / "etc/systemd/system/systemd-journald.service.d/10-headless-config.conf").exists())
+            self.assertFalse(run_j.is_symlink())
+            self.assertFalse(run_j.parent.exists())
+            self.assertEqual((root / "etc/headless-phone/logind/90-headless-phone.conf").read_bytes(), b"[Login]\nHandleLidSwitch=suspend\n")
+            self.assertTrue((root / "etc/tmpfiles.d/90-headless-logind.conf").is_file())
+            self.assertEqual(run_l.read_bytes(), b"[Login]\n# operator custom\n")
             # Compat symlinks created for FHS binaries; user regular file in /usr/local/bin/hw-status preserved!
             self.assertEqual(os.readlink(root / "usr/local/bin/tpu-ctl"), "/usr/bin/tpu-ctl")
             self.assertEqual(os.readlink(root / "usr/local/sbin/boot-ctl"), "/usr/sbin/boot-ctl")
@@ -1143,6 +1169,8 @@ class DebBuilderTests(unittest.TestCase):
             sys_files = subprocess.check_output(["dpkg-deb", "-c", str(sys_deb)], text=True)
             self.assertIn("./usr/sbin/boot-ctl", sys_files)
             self.assertIn("./usr/sbin/headless-migrate-apt", sys_files)
+            self.assertIn("./usr/lib/systemd/journald.conf.d/90-headless-phone.conf", sys_files)
+            self.assertNotIn("systemd-journald.service.d", sys_files)
             self.assertIn("./usr/lib/systemd/logind.conf.d/90-headless-phone.conf", sys_files)
             self.assertIn("./usr/share/keyrings/headless-phone.asc", sys_files)
             self.assertNotIn("/usr/local/", sys_files)
@@ -1219,8 +1247,94 @@ class DebBuilderTests(unittest.TestCase):
             self.assertTrue((kver_ctrl_dir / "prerm").is_file())
             self.assertFalse((kver_ctrl_dir / "postinst").exists())
             self.assertIn("/usr/sbin/boot-ctl flash", (kmeta_ctrl_dir / "postinst").read_text(encoding="utf-8"))
+            kmeta_postrm = (kmeta_ctrl_dir / "postrm").read_text(encoding="utf-8")
+            # Execute generated postrm against a temp state dir to verify remove/purge cleanup
+            # deletes an untouched activation marker while preserving one whose journal changed.
+            mock_state = base / "state"
+            mock_state.mkdir()
+            patched_postrm = base / "postrm-test.sh"
+            patched_postrm.write_text(
+                kmeta_postrm.replace("/var/lib/headless-phone", str(mock_state)),
+                encoding="utf-8",
+            )
+            patched_postrm.chmod(0o755)
+            marker = mock_state / "dpkg-kernel-activation-pending.json"
+            marker_payload = {
+                "meta_pkg": "headless-phone-kernel-raven",
+                "version": "0.7.0~ut1",
+                "pre_last_update_sha256": "",
+                "pre_pending_update_sha256": "",
+            }
+            for action in ("remove", "purge"):
+                marker.write_text(json.dumps(marker_payload), encoding="utf-8")
+                subprocess.run(["sh", str(patched_postrm), action], check=True)
+                self.assertFalse(marker.exists(), f"postrm {action} should clear untouched marker")
+            # When last-update.json changed after preinst, postrm purge must preserve the marker.
+            marker.write_text(json.dumps(marker_payload), encoding="utf-8")
+            (mock_state / "last-update.json").write_text('{"status":"flashed"}\n', encoding="utf-8")
+            subprocess.run(["sh", str(patched_postrm), "purge"], check=True)
+            self.assertTrue(marker.exists(), "postrm purge must preserve marker when journal changed")
             kmeta_ctrl = subprocess.check_output(["dpkg-deb", "-f", str(kmeta_deb)], text=True)
             self.assertIn("Depends: headless-phone-kernel-raven-6.1.145-headless (= 0.7.0~ut1)", kmeta_ctrl)
+
+    def test_kernel_localversion_resolution_and_validation(self) -> None:
+        # Extract the KERNEL_LOCALVERSION resolution & validation block from kernel/build.sh
+        # and verify tag, +tag digest, dev-SHA, baseline, opt-out, and invalid-input behavior.
+        build_sh = (REPO_ROOT / "kernel/build.sh").read_text(encoding="utf-8")
+        start = build_sh.index('if [[ -z "${KERNEL_LOCALVERSION+x}" ]]; then')
+        end = build_sh.index('KERNEL_OUT="${OUT_DIR}/kernel"', start)
+        snippet = build_sh[start:end]
+
+        def eval_lv(extra_env: dict[str, str], *, build_mode: str = "custom") -> subprocess.CompletedProcess[str]:
+            env = {
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "REPO_ROOT": str(REPO_ROOT),
+                "BUILD_MODE": build_mode,
+                **extra_env,
+            }
+            return subprocess.run(
+                ["bash", "-euo", "pipefail", "-c", snippet + '\nprintf "%s" "${KERNEL_LOCALVERSION}"'],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+
+        res_tag = eval_lv({"GITHUB_REF": "refs/tags/v0.8.0", "GITHUB_SHA": "abcdef1234567890"})
+        self.assertEqual(res_tag.returncode, 0, res_tag.stderr)
+        self.assertEqual(res_tag.stdout, "-hp0.8.0")
+
+        # Tags with uppercase, `+`, or >15-char suffixes get distinct compact hashes without colliding.
+        res_plus1 = eval_lv({"GITHUB_REF": "refs/tags/v0.8.0+1", "GITHUB_SHA": "abcdef1234567890"})
+        res_plus2 = eval_lv({"GITHUB_REF": "refs/tags/v0.8.0+2", "GITHUB_SHA": "abcdef1234567890"})
+        res_rc_lo = eval_lv({"GITHUB_REF": "refs/tags/v0.8.0-rc1", "GITHUB_SHA": "abcdef1234567890"})
+        res_rc_hi = eval_lv({"GITHUB_REF": "refs/tags/v0.8.0-RC1", "GITHUB_SHA": "abcdef1234567890"})
+        self.assertEqual(res_plus1.returncode, 0, res_plus1.stderr)
+        self.assertEqual(res_plus2.returncode, 0, res_plus2.stderr)
+        self.assertEqual(res_rc_lo.stdout, "-hp0.8.0-rc1")
+        self.assertTrue(res_rc_hi.stdout.startswith("-hpr") and len(res_rc_hi.stdout) == 12)
+        self.assertNotEqual(res_rc_lo.stdout, res_rc_hi.stdout)
+        self.assertTrue(res_plus1.stdout.startswith("-hpr") and len(res_plus1.stdout) == 12)
+        self.assertNotEqual(res_plus1.stdout, res_plus2.stdout)
+
+        res_dev = eval_lv({"GITHUB_REF": "refs/heads/master", "GITHUB_SHA": "ABCDEF1234567890"})
+        self.assertEqual(res_dev.returncode, 0, res_dev.stderr)
+        self.assertEqual(res_dev.stdout, "-hpabcdef1")
+
+        res_base = eval_lv({"GITHUB_REF": "refs/tags/v0.8.0"}, build_mode="baseline")
+        self.assertEqual(res_base.returncode, 0, res_base.stderr)
+        self.assertEqual(res_base.stdout, "")
+
+        # Baseline + explicit non-empty KERNEL_LOCALVERSION must fail upfront before compiling.
+        res_base_bad = eval_lv({"KERNEL_LOCALVERSION": "-hp0.8.0"}, build_mode="baseline")
+        self.assertNotEqual(res_base_bad.returncode, 0)
+
+        res_optout = eval_lv({"GITHUB_REF": "refs/tags/v0.8.0", "KERNEL_LOCALVERSION": ""})
+        self.assertEqual(res_optout.returncode, 0, res_optout.stderr)
+        self.assertEqual(res_optout.stdout, "")
+
+        for bad in ("no-leading-dash", "-hp0.8.0_bad", "-foo..bar", "-hp1234567890123"):
+            res_bad = eval_lv({"KERNEL_LOCALVERSION": bad})
+            self.assertNotEqual(res_bad.returncode, 0, f"expected failure for {bad!r}")
 
 
 if __name__ == "__main__":

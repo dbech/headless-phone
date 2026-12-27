@@ -16,8 +16,12 @@
 #   OUT_DIR          Output directory for dist artifacts (default: <repo>/out/<device>)
 #   CI_JOBS          Parallel jobs (default: nproc, capped at 8)
 #   LTO_MODE         thin (default on 6.1) | none (default on 6.18) | full (Kleaf backends)
-#   KLEAF_LOCAL      1 (default in CI: --config=local --spawn_strategy=local) | 0
-#   CROSS_COMPILE    Optional arm64 cross-compiler prefix for mainline (auto-detected on non-arm64)
+#   KLEAF_LOCAL         1 (default in CI: --config=local --spawn_strategy=local) | 0
+#   CROSS_COMPILE       Optional arm64 cross-compiler prefix for mainline (auto-detected on non-arm64)
+#   KERNEL_LOCALVERSION Optional CONFIG_LOCALVERSION suffix for custom builds (default: -hp<tag> on
+#                       v* release tags or -hp<sha7> on dev builds so every release gets a distinct
+#                       uname -r for safe side-by-side APT/Pacman kernel co-installation & rollback;
+#                       set KERNEL_LOCALVERSION="" explicitly to opt out)
 
 set -euo pipefail
 
@@ -52,6 +56,64 @@ if [[ -z "${LTO_MODE:-}" ]]; then
 fi
 KLEAF_LOCAL="${KLEAF_LOCAL:-1}"
 
+# Resolve a short, deterministic CONFIG_LOCALVERSION suffix for custom builds so every
+# tagged release (and dev commit) produces a distinct `uname -r` across all kernel backends
+# (allowing APT/Pacman versioned kernel packages to co-install side-by-side even when the
+# upstream kernel commit has not changed, e.g. for initramfs/Kconfig/patch updates).
+# Note: on grapheneos-6.18 (rango), setting CONFIG_LOCALVERSION via --defconfig_fragment
+# cleanly replaces gki_defconfig's default `-4k` suffix while preserving 4K page size.
+if [[ -z "${KERNEL_LOCALVERSION+x}" ]]; then
+  if [[ "${BUILD_MODE}" == "custom" ]]; then
+    _hp_rel_raw=""
+    if [[ "${GITHUB_REF:-}" =~ ^refs/tags/v[0-9] ]]; then
+      _hp_rel_raw="${GITHUB_REF#refs/tags/}"
+    elif [[ "${HEADLESS_VERSION:-}" =~ ^v?[0-9] ]]; then
+      _hp_rel_raw="${HEADLESS_VERSION}"
+    fi
+    if [[ -n "${_hp_rel_raw}" ]]; then
+      _hp_rel_norm="${_hp_rel_raw#v}"
+      _hp_rel_cand="-hp${_hp_rel_norm}"
+      if [[ "${_hp_rel_cand}" =~ ^-[a-z0-9][a-z0-9.-]{0,13}$ && "${_hp_rel_cand}" != *..* ]]; then
+        KERNEL_LOCALVERSION="${_hp_rel_cand}"
+      else
+        # Hash tags with uppercase/`+`/special chars or >15-char length (e.g. v0.8.0+1, v0.8.0-RC1)
+        # so distinct tags on the same commit never collide on lowercase folding or a commit-SHA fallback.
+        _hp_tag_hash="$(printf '%s' "${_hp_rel_norm}" | sha256sum | awk '{print substr($1, 1, 8)}')"
+        KERNEL_LOCALVERSION="-hpr${_hp_tag_hash}"
+        unset _hp_tag_hash
+      fi
+      unset _hp_rel_norm _hp_rel_cand
+    else
+      _hp_sha="${GITHUB_SHA:-}"
+      if [[ -z "${_hp_sha}" ]]; then
+        _hp_sha="$(git -C "${REPO_ROOT}" rev-parse --short=7 HEAD 2>/dev/null || true)"
+      fi
+      _hp_sha="${_hp_sha:0:7}"
+      if [[ "${_hp_sha}" =~ ^[0-9A-Fa-f]{7}$ ]]; then
+        KERNEL_LOCALVERSION="-hp${_hp_sha,,}"
+      else
+        KERNEL_LOCALVERSION="-hpdev"
+      fi
+      unset _hp_sha
+    fi
+    unset _hp_rel_raw
+  else
+    KERNEL_LOCALVERSION=""
+  fi
+fi
+if [[ "${BUILD_MODE}" != "custom" && -n "${KERNEL_LOCALVERSION}" ]]; then
+  echo "ERROR: KERNEL_LOCALVERSION='${KERNEL_LOCALVERSION}' cannot be used with BUILD_MODE='${BUILD_MODE}'" >&2
+  exit 1
+fi
+if [[ -n "${KERNEL_LOCALVERSION}" ]]; then
+  # Keep suffix <= 15 chars, lowercase Debian/Arch package-name safe, and free of `..`
+  # (rejected by pacman/build_repo.py) so every backend stays within Linux's 64-byte UTS_RELEASE limit.
+  if ! [[ "${KERNEL_LOCALVERSION}" =~ ^-[a-z0-9][a-z0-9.-]{0,13}$ ]] || [[ "${KERNEL_LOCALVERSION}" == *..* ]]; then
+    echo "ERROR: invalid KERNEL_LOCALVERSION='${KERNEL_LOCALVERSION}' (expected <=15 chars matching ^-[a-z0-9][a-z0-9.-]{0,13}$ without '..')" >&2
+    exit 1
+  fi
+fi
+
 KERNEL_OUT="${OUT_DIR}/kernel"
 mkdir -p "${BUILD_WORKDIR}" "${KERNEL_OUT}"
 
@@ -59,6 +121,7 @@ echo "=== headless-phone kernel build ==="
 echo "  device       : ${DEVICE} (${DEVICE_NAME})"
 echo "  backend      : ${KERNEL_BACKEND}"
 echo "  mode         : ${BUILD_MODE}"
+echo "  localversion : ${KERNEL_LOCALVERSION:-<none>}"
 echo "  jobs         : ${CI_JOBS}"
 echo "  workdir      : ${BUILD_WORKDIR}"
 echo "  out          : ${KERNEL_OUT}"
@@ -282,6 +345,16 @@ build_mainline() {
         "${frag}" \
         --output "${kbuild_out}/.config"
     done
+    if [[ -n "${KERNEL_LOCALVERSION}" ]]; then
+      local lv_frag
+      lv_frag="$(mktemp "${kbuild_out}/.localversion.XXXXXX")"
+      printf 'CONFIG_LOCALVERSION="%s"\n' "${KERNEL_LOCALVERSION}" > "${lv_frag}"
+      python3 "${REPO_ROOT}/kernel/merge_fragment.py" \
+        "${kbuild_out}/.config" \
+        "${lv_frag}" \
+        --output "${kbuild_out}/.config"
+      rm -f "${lv_frag}"
+    fi
     make "${make_args[@]}" olddefconfig
   elif [[ "${BUILD_MODE}" != "baseline" ]]; then
     echo "ERROR: invalid BUILD_MODE='${BUILD_MODE}' (expected custom or baseline)" >&2
@@ -303,6 +376,14 @@ build_mainline() {
   local kver
   kver="$(make -s "${make_args[@]}" kernelrelease)"
   echo "  kernelrelease : ${kver}"
+  if [[ "${#kver}" -gt 64 ]]; then
+    echo "ERROR: kernelrelease '${kver}' exceeds 64-byte Linux UTS_RELEASE limit (${#kver} chars)" >&2
+    exit 1
+  fi
+  if [[ -n "${KERNEL_LOCALVERSION}" && "${kver}" != *"${KERNEL_LOCALVERSION}"* ]]; then
+    echo "ERROR: kernelrelease '${kver}' missing expected KERNEL_LOCALVERSION '${KERNEL_LOCALVERSION}'" >&2
+    exit 1
+  fi
 
   echo "--- Staging mainline kernel artifacts -> ${KERNEL_OUT} ---"
   rm -rf "${KERNEL_OUT:?}"/*
@@ -556,6 +637,7 @@ DEVICE=${DEVICE}
 KERNEL_BACKEND=${KERNEL_BACKEND}
 MAINLINE_DEFCONFIG=${defconfig}
 BUILD_MODE=${BUILD_MODE}
+KERNEL_LOCALVERSION=${KERNEL_LOCALVERSION}
 KERNEL_RELEASE=${kver}
 KERNEL_SHA=${src_sha}
 MODULE_COUNT=${mod_cnt}
@@ -713,6 +795,9 @@ build_kleaf_grapheneos() {
     if [[ -f "${REPO_ROOT}/devices/${DEVICE}/kernel.fragment" ]]; then
       cat "${REPO_ROOT}/devices/${DEVICE}/kernel.fragment" >> "${ack_dir}/headless_defconfig"
     fi
+    if [[ -n "${KERNEL_LOCALVERSION}" ]]; then
+      printf '\nCONFIG_LOCALVERSION="%s"\n' "${KERNEL_LOCALVERSION}" >> "${ack_dir}/headless_defconfig"
+    fi
     printf '\nexports_files(["headless_defconfig"], visibility = ["//visibility:public"])\n' >> "${ack_dir}/BUILD.bazel"
 
     bazel_args+=(
@@ -866,6 +951,15 @@ build_kleaf_grapheneos() {
     exit 1
   fi
   echo "  Verified vermagic across Image + ${total_ko} modules: ${expected_vm}"
+  local expected_kver="${expected_vm%% *}"
+  if [[ "${#expected_kver}" -gt 64 ]]; then
+    echo "ERROR: kernel release '${expected_kver}' exceeds 64-byte Linux UTS_RELEASE limit (${#expected_kver} chars)" >&2
+    exit 1
+  fi
+  if [[ -n "${KERNEL_LOCALVERSION}" && "${expected_kver}" != *"${KERNEL_LOCALVERSION}"* ]]; then
+    echo "ERROR: kernel release '${expected_kver}' missing expected KERNEL_LOCALVERSION '${KERNEL_LOCALVERSION}'" >&2
+    exit 1
+  fi
 
   if [[ -d "${src_dir}/tools/mkbootimg" ]]; then
     cp -a "${src_dir}/tools/mkbootimg" "${KERNEL_OUT}/mkbootimg"
@@ -942,6 +1036,7 @@ DEVICE=${DEVICE}
 KERNEL_BACKEND=${KERNEL_BACKEND}
 KLEAF_TARGET=${KLEAF_TARGET}
 BUILD_MODE=${BUILD_MODE}
+KERNEL_LOCALVERSION=${KERNEL_LOCALVERSION}
 LTO_MODE=${LTO_MODE}
 KERNEL_PIXEL_SHA=$(git rev-parse HEAD)
 KERNEL_COMMON_SHA=${common_sha}

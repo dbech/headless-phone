@@ -55,6 +55,7 @@ DEFAULT_ENABLED_SERVICES: tuple[str, ...] = (
 )
 
 DEFAULT_LIVE_RESTART_SERVICES: tuple[str, ...] = (
+    "systemd-journald.service",
     "charge-limit.service",
     "brownout-guard.service",
     "apt-repo-sync.service",

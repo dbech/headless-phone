@@ -1706,6 +1706,7 @@ jobs:
             /usr/lib/systemd/system/mark-boot-ok.service \
             /usr/lib/systemd/system/mount-vendor.service \
             /usr/lib/systemd/system/usb-role.service \
+            /usr/lib/systemd/journald.conf.d/90-headless-phone.conf \
             /usr/lib/systemd/logind.conf.d/90-headless-phone.conf; do
             CFG_STAT="$(debugfs -R "stat ${cfg_path}" "${RAW_IMG}")"
             echo "${cfg_path}: $(grep -E 'Type:|Mode:' <<<"${CFG_STAT}" | tr '\n' ' ')"
@@ -2495,7 +2496,8 @@ jobs:
             check_file "/usr/lib/headless-phone/${lib}" 0644
           done
           for cfg in /etc/pacman.d/headless-phone.conf /usr/share/pacman/keyrings/headless-phone.gpg \
-              /usr/share/pacman/keyrings/headless-phone-trusted /usr/lib/systemd/logind.conf.d/90-headless-phone.conf; do
+              /usr/share/pacman/keyrings/headless-phone-trusted /usr/lib/systemd/journald.conf.d/90-headless-phone.conf \
+              /usr/lib/systemd/logind.conf.d/90-headless-phone.conf; do
             check_file "${cfg}" 0644
           done
           image_stat /usr/local/bin/cloud-init | grep -Fq 'Fast link dest: "/usr/bin/cloud-init-lite"'

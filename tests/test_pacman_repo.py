@@ -701,6 +701,8 @@ class TestArchNativePackageBuilders(unittest.TestCase):
             self.assertIn("usr/bin/headless-migrate-pacman", sys_names)
             self.assertIn("usr/lib/headless-phone/headless_pacman_migrate.py", sys_names)
             self.assertIn("usr/lib/systemd/system/pacman-init.service", sys_names)
+            self.assertIn("usr/lib/systemd/journald.conf.d/90-headless-phone.conf", sys_names)
+            self.assertFalse(any("systemd-journald.service.d" in n for n in sys_names))
             self.assertIn("usr/lib/systemd/logind.conf.d/90-headless-phone.conf", sys_names)
             self.assertIn("usr/share/pacman/keyrings/headless-phone.gpg", sys_names)
             self.assertIn("usr/share/pacman/keyrings/headless-phone-trusted", sys_names)
@@ -882,6 +884,11 @@ class TestArchPacmanMigrationHelper(unittest.TestCase):
                 "/etc/systemd/zram-generator.conf": stock_zram,
                 "/etc/NetworkManager/conf.d/10-headless-phone.conf": b"[main]\n# user edited!\n",
                 "/etc/headless-phone/device.conf": b"OS_DISTRO=arch\n",
+                "/etc/headless-phone/journald/90-headless-phone.conf": b"[Journal]\nSystemMaxUse=32M\n",
+                "/etc/tmpfiles.d/90-headless-journald.conf": b"L /run/systemd/journald.conf.d/90-headless-phone.conf\n",
+                "/etc/systemd/system/systemd-journald.service.d/10-headless-config.conf": b"[Service]\nExecStartPre=\n",
+                "/etc/headless-phone/logind/90-headless-phone.conf": b"[Login]\nHandleLidSwitch=ignore\n",
+                "/etc/tmpfiles.d/90-headless-logind.conf": b"L+ /run/systemd/logind.conf.d/90-headless-phone.conf\n",
                 "/etc/headless-phone/vendor.conf": b"# user custom vendor\n",
                 "/etc/systemd/system/mount-vendor.service": b"[Unit]\nDescription=old\n",
                 "/etc/systemd/system/charge-limit.service": b"user-edited-unit",
@@ -901,7 +908,11 @@ class TestArchPacmanMigrationHelper(unittest.TestCase):
                 fp = root / abs_p.lstrip("/")
                 fp.parent.mkdir(parents=True, exist_ok=True)
                 fp.write_bytes(content)
-                if abs_p in ("/etc/systemd/system/charge-limit.service", "/etc/headless-phone/vendor.conf"):
+                if abs_p in (
+                    "/etc/systemd/system/charge-limit.service",
+                    "/etc/headless-phone/vendor.conf",
+                    "/etc/headless-phone/journald/90-headless-phone.conf",
+                ):
                     rec_bytes = b"original-stock-bytes"
                 else:
                     rec_bytes = content
@@ -916,6 +927,12 @@ class TestArchPacmanMigrationHelper(unittest.TestCase):
             wants.parent.mkdir(parents=True, exist_ok=True)
             wants.symlink_to("/etc/systemd/system/pacman-repo-sync.service")
             (root / "usr/local/bin/cloud-init").symlink_to("/usr/local/sbin/cloud-init-lite")
+            run_j = root / "run/systemd/journald.conf.d/90-headless-phone.conf"
+            run_j.parent.mkdir(parents=True, exist_ok=True)
+            run_j.symlink_to("/etc/headless-phone/journald/90-headless-phone.conf")
+            run_l = root / "run/systemd/logind.conf.d/90-headless-phone.conf"
+            run_l.parent.mkdir(parents=True, exist_ok=True)
+            run_l.symlink_to("/etc/headless-phone/logind/90-headless-phone.conf")
 
             state = root / "var/lib/headless-phone"
             state.mkdir(parents=True)
@@ -971,6 +988,15 @@ class TestArchPacmanMigrationHelper(unittest.TestCase):
             self.assertFalse(wants.is_symlink())
             self.assertFalse((root / "etc/systemd/system/mount-vendor.service").exists())
             self.assertEqual((root / "etc/systemd/system/charge-limit.service").read_bytes(), b"user-edited-unit")
+            # Locally modified journald target + both legacy wiring files + live /run symlink preserved;
+            # unmodified logind target + wiring retired and dangling /run symlink removed.
+            self.assertEqual((root / "etc/headless-phone/journald/90-headless-phone.conf").read_bytes(), b"[Journal]\nSystemMaxUse=32M\n")
+            self.assertTrue((root / "etc/tmpfiles.d/90-headless-journald.conf").is_file())
+            self.assertTrue((root / "etc/systemd/system/systemd-journald.service.d/10-headless-config.conf").is_file())
+            self.assertEqual(os.readlink(run_j), "/etc/headless-phone/journald/90-headless-phone.conf")
+            self.assertFalse((root / "etc/tmpfiles.d/90-headless-logind.conf").exists())
+            self.assertFalse(run_l.is_symlink())
+            self.assertFalse(run_l.parent.exists())
             self.assertEqual(os.readlink(root / "usr/local/bin/tpu-ctl"), "/usr/bin/tpu-ctl")
             self.assertEqual(os.readlink(root / "usr/local/sbin/boot-ctl"), "/usr/bin/boot-ctl")
             self.assertEqual(os.readlink(root / "usr/local/bin/cloud-init"), "/usr/bin/cloud-init-lite")

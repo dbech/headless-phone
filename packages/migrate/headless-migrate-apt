@@ -408,11 +408,21 @@ if [[ "${ASSUME_YES}" == "1" ]]; then
 fi
 
 echo "[headless-migrate-apt] Installing headless-phone APT packages..."
-apt-get "${APT_FLAGS[@]}" install "${INSTALL_PKGS[@]}"
+if [[ -z "${DEBIAN_FRONTEND+x}" && ( "${ASSUME_YES}" == "1" || ! -t 0 ) ]]; then
+  DEBIAN_FRONTEND=noninteractive apt-get "${APT_FLAGS[@]}" install "${INSTALL_PKGS[@]}"
+else
+  apt-get "${APT_FLAGS[@]}" install "${INSTALL_PKGS[@]}"
+fi
 APT_SUCCEEDED="1"
 
 echo "[headless-migrate-apt] Migration complete!"
 if [[ -f /var/run/reboot-required ]]; then
-  echo "[headless-migrate-apt] A reboot is required to activate the updated kernel (run: sudo reboot)."
+  if [[ -f /var/run/reboot-required.pkgs ]] &&
+    awk -v pfx="headless-phone-kernel-${DEVICE}" '$0 == pfx || index($0, pfx "-") == 1 { found=1; exit } END { exit !found }' \
+      /var/run/reboot-required.pkgs 2>/dev/null; then
+    echo "[headless-migrate-apt] A reboot is required to activate the updated kernel (run: sudo reboot)."
+  else
+    echo "[headless-migrate-apt] A reboot is required by installed system packages (run: sudo reboot)."
+  fi
 fi
 echo "[headless-migrate-apt] Going forward, keep everything updated with: sudo apt update && sudo apt upgrade"

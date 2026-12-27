@@ -74,6 +74,7 @@ install -d -m 0755 \
   "${PKG_ROOT}/usr/lib/headless-phone" \
   "${PKG_ROOT}/usr/lib/systemd/system" \
   "${PKG_ROOT}/usr/lib/systemd/system.conf.d" \
+  "${PKG_ROOT}/usr/lib/systemd/journald.conf.d" \
   "${PKG_ROOT}/usr/lib/systemd/logind.conf.d" \
   "${PKG_ROOT}/usr/lib/systemd/network" \
   "${PKG_ROOT}/usr/lib/udev/rules.d" \
@@ -127,7 +128,7 @@ PACKAGED_LIBS+=("headless_pacman_migrate.py")
 while IFS= read -r -d '' unit_src; do
   rel="${unit_src#"${OVERLAY_DIR}/etc/systemd/system/"}"
   case "${rel}" in
-    apt-repo-sync.service|ssh.service.d/*|systemd-networkd-wait-online.service.d/*) continue ;;
+    apt-repo-sync.service|ssh.service.d/*|systemd-journald.service.d/*|systemd-networkd-wait-online.service.d/*) continue ;;
   esac
   dst="${PKG_ROOT}/usr/lib/systemd/system/${rel}"
   install -d -m 0755 "$(dirname "${dst}")"
@@ -158,9 +159,11 @@ if grep -rnE '/usr/local/|/usr/sbin/' "${PKG_ROOT}/usr/lib/systemd/system/"; the
   exit 1
 fi
 
-# 4. Systemd manager config, logind drop-in, udev .link files, udev rules, sysctl, tmpfiles, modules-load -> /usr/lib/
+# 4. Systemd manager config, journald/logind drop-ins, udev .link files, udev rules, sysctl, tmpfiles, modules-load -> /usr/lib/
 install -m 0644 "${OVERLAY_DIR}/etc/systemd/system.conf.d/10-watchdog.conf" \
   "${PKG_ROOT}/usr/lib/systemd/system.conf.d/10-watchdog.conf"
+install -m 0644 "${OVERLAY_DIR}/etc/headless-phone/journald/90-headless-phone.conf" \
+  "${PKG_ROOT}/usr/lib/systemd/journald.conf.d/90-headless-phone.conf"
 install -m 0644 "${OVERLAY_DIR}/etc/headless-phone/logind/90-headless-phone.conf" \
   "${PKG_ROOT}/usr/lib/systemd/logind.conf.d/90-headless-phone.conf"
 for f in "${OVERLAY_DIR}/etc/systemd/network/"*.link; do
@@ -269,7 +272,8 @@ _configure_common() {
       /usr/lib/systemd/systemd-sysctl >/dev/null 2>&1 || true
     fi
     # Restart only safe non-transport daemons (never sshd, NetworkManager, docker, usb-role, mount-vendor).
-    for svc in charge-limit.service brownout-guard.service; do
+    # systemd-journald uses FDSTORE so try-restart safely reloads journald.conf.d limits.
+    for svc in systemd-journald.service charge-limit.service brownout-guard.service; do
       if systemctl is-active --quiet "\$svc" 2>/dev/null; then
         systemctl try-restart "\$svc" || true
       fi
