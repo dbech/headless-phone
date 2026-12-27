@@ -1041,6 +1041,10 @@ class AptMigrateTests(unittest.TestCase):
                 "/etc/systemd/system/charge-limit.service": b"user-edited-unit",
                 "/etc/apt/sources.list.d/headless-phone.sources": b"old-sources",
                 "/etc/headless-phone/journald/90-headless-phone.conf": b"[Journal]\nSystemMaxUse=256M\n",
+                "/etc/tmpfiles.d/90-headless-journald.conf": b"L /run/systemd/journald.conf.d/90-headless-phone.conf\n",
+                "/etc/systemd/system/systemd-journald.service.d/10-headless-config.conf": b"[Service]\nExecStartPre=\n",
+                "/etc/headless-phone/logind/90-headless-phone.conf": b"[Login]\nHandleLidSwitch=suspend\n",
+                "/etc/tmpfiles.d/90-headless-logind.conf": b"L+ /run/systemd/logind.conf.d/90-headless-phone.conf\n",
                 "/etc/modprobe.d/90-headless-vendor-fw.conf": b"stock-modprobe",
                 "/etc/headless-phone/device.conf": b"stock-device-conf",
             }
@@ -1049,8 +1053,13 @@ class AptMigrateTests(unittest.TestCase):
                 fp = root / abs_p.lstrip("/")
                 fp.parent.mkdir(parents=True, exist_ok=True)
                 fp.write_bytes(content)
-                # Pretend charge-limit.service was edited locally after install (hash mismatch!)
-                rec_bytes = b"original-stock-charge-limit" if abs_p.endswith("charge-limit.service") else content
+                # Pretend charge-limit.service and logind/90-headless-phone.conf were edited locally after install (hash mismatch!)
+                if abs_p.endswith("charge-limit.service"):
+                    rec_bytes = b"original-stock-charge-limit"
+                elif abs_p.endswith("logind/90-headless-phone.conf"):
+                    rec_bytes = b"[Login]\nHandleLidSwitch=ignore\n"
+                else:
+                    rec_bytes = content
                 manifest_entries.append(
                     {"path": abs_p, "type": "file", "sha256": hashlib.sha256(rec_bytes).hexdigest()}
                 )
@@ -1107,10 +1116,14 @@ class AptMigrateTests(unittest.TestCase):
             # Unmodified stock /etc/systemd/system/mount-vendor.service retired; user-edited charge-limit preserved!
             self.assertFalse((root / "etc/systemd/system/mount-vendor.service").exists())
             self.assertEqual((root / "etc/systemd/system/charge-limit.service").read_bytes(), b"user-edited-unit")
-            # Dangling legacy /run journald drop-in symlink removed so packaged /usr/lib drop-in takes effect;
-            # operator regular file in /run/systemd/logind.conf.d/ preserved.
+            # Unmodified stock journald target + wiring retired and dangling /run symlink removed;
+            # locally modified logind target + its stock tmpfiles wiring and operator /run file preserved.
+            self.assertFalse((root / "etc/tmpfiles.d/90-headless-journald.conf").exists())
+            self.assertFalse((root / "etc/systemd/system/systemd-journald.service.d/10-headless-config.conf").exists())
             self.assertFalse(run_j.is_symlink())
             self.assertFalse(run_j.parent.exists())
+            self.assertEqual((root / "etc/headless-phone/logind/90-headless-phone.conf").read_bytes(), b"[Login]\nHandleLidSwitch=suspend\n")
+            self.assertTrue((root / "etc/tmpfiles.d/90-headless-logind.conf").is_file())
             self.assertEqual(run_l.read_bytes(), b"[Login]\n# operator custom\n")
             # Compat symlinks created for FHS binaries; user regular file in /usr/local/bin/hw-status preserved!
             self.assertEqual(os.readlink(root / "usr/local/bin/tpu-ctl"), "/usr/bin/tpu-ctl")
@@ -1290,11 +1303,16 @@ class DebBuilderTests(unittest.TestCase):
         self.assertEqual(res_tag.returncode, 0, res_tag.stderr)
         self.assertEqual(res_tag.stdout, "-hp0.8.0")
 
-        # Tags with `+` or >15-char suffixes get distinct compact hashes instead of colliding on commit SHA.
+        # Tags with uppercase, `+`, or >15-char suffixes get distinct compact hashes without colliding.
         res_plus1 = eval_lv({"GITHUB_REF": "refs/tags/v0.8.0+1", "GITHUB_SHA": "abcdef1234567890"})
         res_plus2 = eval_lv({"GITHUB_REF": "refs/tags/v0.8.0+2", "GITHUB_SHA": "abcdef1234567890"})
+        res_rc_lo = eval_lv({"GITHUB_REF": "refs/tags/v0.8.0-rc1", "GITHUB_SHA": "abcdef1234567890"})
+        res_rc_hi = eval_lv({"GITHUB_REF": "refs/tags/v0.8.0-RC1", "GITHUB_SHA": "abcdef1234567890"})
         self.assertEqual(res_plus1.returncode, 0, res_plus1.stderr)
         self.assertEqual(res_plus2.returncode, 0, res_plus2.stderr)
+        self.assertEqual(res_rc_lo.stdout, "-hp0.8.0-rc1")
+        self.assertTrue(res_rc_hi.stdout.startswith("-hpr") and len(res_rc_hi.stdout) == 12)
+        self.assertNotEqual(res_rc_lo.stdout, res_rc_hi.stdout)
         self.assertTrue(res_plus1.stdout.startswith("-hpr") and len(res_plus1.stdout) == 12)
         self.assertNotEqual(res_plus1.stdout, res_plus2.stdout)
 

@@ -155,6 +155,16 @@ LEGACY_RUN_DROPIN_LINKS: tuple[tuple[str, str], ...] = (
     ("/run/systemd/logind.conf.d/90-headless-phone.conf", "/etc/headless-phone/logind/90-headless-phone.conf"),
 )
 
+LEGACY_DROPIN_WIRING_BY_TARGET: dict[str, tuple[str, ...]] = {
+    "/etc/headless-phone/journald/90-headless-phone.conf": (
+        "/etc/tmpfiles.d/90-headless-journald.conf",
+        "/etc/systemd/system/systemd-journald.service.d/10-headless-config.conf",
+    ),
+    "/etc/headless-phone/logind/90-headless-phone.conf": (
+        "/etc/tmpfiles.d/90-headless-logind.conf",
+    ),
+}
+
 LEGACY_DEVICE_ETC_SUPERSEDED: tuple[str, ...] = (
     "/etc/modprobe.d/90-headless-vendor-fw.conf",
     "/etc/modprobe.d/10-zram-gs.conf",
@@ -555,10 +565,25 @@ def phase_postinst_system(root: pathlib.Path) -> int:
     has_legacy_frigate = any(_resolve(root, u).exists() for u in LEGACY_FRIGATE_UNITS)
 
     if migrating:
+        # Preserve legacy runtime wiring (tmpfiles.d / service drop-in) whenever its
+        # /etc/headless-phone/{journald,logind}/ target is locally modified so operator
+        # overrides continue taking effect after reboot.
+        preserved_dropin_wiring: set[str] = set()
+        for target_posix, wiring_paths in LEGACY_DROPIN_WIRING_BY_TARGET.items():
+            tpath = _resolve(root, target_posix)
+            if (tpath.exists() or tpath.is_symlink()) and not _is_stock_unmodified(target_posix, tpath, known):
+                preserved_dropin_wiring.update(wiring_paths)
+
         # 1. Retire unmodified legacy /etc/ overrides so /usr/lib/* packaged units & rules take effect.
         for abs_posix in LEGACY_SYSTEM_ETC_SUPERSEDED:
             fpath = _resolve(root, abs_posix)
             if not fpath.exists() and not fpath.is_symlink():
+                continue
+            if abs_posix in preserved_dropin_wiring:
+                print(
+                    f"{LOG_PREFIX} NOTE: preserving {abs_posix} because its locally modified target is preserved",
+                    file=sys.stderr,
+                )
                 continue
             if _is_stock_unmodified(abs_posix, fpath, known):
                 fpath.unlink()

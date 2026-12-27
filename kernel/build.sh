@@ -73,12 +73,11 @@ if [[ -z "${KERNEL_LOCALVERSION+x}" ]]; then
     if [[ -n "${_hp_rel_raw}" ]]; then
       _hp_rel_norm="${_hp_rel_raw#v}"
       _hp_rel_cand="-hp${_hp_rel_norm}"
-      _hp_rel_cand="${_hp_rel_cand,,}"
       if [[ "${_hp_rel_cand}" =~ ^-[a-z0-9][a-z0-9.-]{0,13}$ && "${_hp_rel_cand}" != *..* ]]; then
         KERNEL_LOCALVERSION="${_hp_rel_cand}"
       else
-        # Hash tags with `+`/special chars or >15-char length (e.g. v0.8.0+1 vs v0.8.0+2)
-        # so distinct tags on the same commit never collide on a shared commit-SHA fallback.
+        # Hash tags with uppercase/`+`/special chars or >15-char length (e.g. v0.8.0+1, v0.8.0-RC1)
+        # so distinct tags on the same commit never collide on lowercase folding or a commit-SHA fallback.
         _hp_tag_hash="$(printf '%s' "${_hp_rel_norm}" | sha256sum | awk '{print substr($1, 1, 8)}')"
         KERNEL_LOCALVERSION="-hpr${_hp_tag_hash}"
         unset _hp_tag_hash
