@@ -42,8 +42,16 @@ import urllib.parse
 from typing import Any
 
 
-DEFAULT_CAMERA_CLI = pathlib.Path("/usr/local/bin/camera-ctl")
-DEFAULT_MFC_CLI = pathlib.Path("/usr/local/bin/mfc-encode")
+def _resolve_cli(name: str) -> pathlib.Path:
+    for cand in (pathlib.Path("/usr/bin") / name, pathlib.Path("/usr/local/bin") / name):
+        if cand.is_file():
+            return cand
+    found = shutil.which(name)
+    return pathlib.Path(found) if found else pathlib.Path("/usr/bin") / name
+
+
+DEFAULT_CAMERA_CLI = _resolve_cli("camera-ctl")
+DEFAULT_MFC_CLI = _resolve_cli("mfc-encode")
 DEFAULT_RTSP_URL = "rtsp://127.0.0.1:8554/pixel_cam"
 MAX_CONCURRENT_STREAMS = 2
 _CAM_SPEC_RE = re.compile(r"^(0|[1-9][0-9]*)(?:\.(0|[1-9][0-9]*))?$")

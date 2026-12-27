@@ -53,9 +53,15 @@ try:
 except ImportError:  # Non-POSIX hosts running unit tests
     fcntl = None  # type: ignore[assignment]
 
+def _default_lib_dir() -> pathlib.Path:
+    fhs = pathlib.Path("/usr/lib/headless-phone/camera")
+    legacy = pathlib.Path("/usr/local/lib/headless-camera")
+    return fhs if fhs.is_dir() or not legacy.is_dir() else legacy
+
+
 DEFAULT_RUNTIME_DIR = pathlib.Path("/run/headless-camera")
 DEFAULT_ISP_LOCK_PATH = pathlib.Path("/run/headless-camera-isp.lock")
-DEFAULT_LIB_DIR = pathlib.Path("/usr/local/lib/headless-camera")
+DEFAULT_LIB_DIR = _default_lib_dir()
 DEFAULT_VENDOR_APEX = pathlib.Path("/vendor/apex/com.google.pixel.camera.hal.apex")
 DEFAULT_MAPPER_PIXEL = pathlib.Path("/vendor/lib64/hw/mapper.pixel.so")
 DEFAULT_DEVICE_CONF = pathlib.Path("/etc/headless-phone/device.conf")
@@ -176,6 +182,9 @@ _BOOTCONFIG_LINE_RE = re.compile(r'^\s*([A-Za-z0-9_.-]+)\s*=\s*"([^"]*)"\s*$')
 def _load_vendor_lp_module() -> Any:
     candidates = [
         pathlib.Path(__file__).resolve().parent.parent / "sbin" / "mount-vendor",
+        pathlib.Path(__file__).resolve().parent / "mount-vendor",
+        pathlib.Path("/usr/sbin/mount-vendor"),
+        pathlib.Path("/usr/bin/mount-vendor"),
         pathlib.Path("/usr/local/sbin/mount-vendor"),
     ]
     for path in candidates:
@@ -197,7 +206,9 @@ def _load_bionic_helper() -> Any | None:
     if _BIONIC_HELPER_MOD is not None:
         return _BIONIC_HELPER_MOD
     candidates = [
+        pathlib.Path(__file__).resolve().parent.parent / "lib" / "headless-phone" / "headless_bionic.py",
         pathlib.Path(__file__).resolve().parent.parent / "lib" / "headless_bionic.py",
+        pathlib.Path("/usr/lib/headless-phone/headless_bionic.py"),
         pathlib.Path("/usr/local/lib/headless_bionic.py"),
     ]
     for path in candidates:

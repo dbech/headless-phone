@@ -22,7 +22,12 @@ from typing import Any
 DEFAULT_DISPLAY_CONF = "/etc/headless-phone/display.conf"
 DEFAULT_SYSFS_ROOT = "/sys"
 DEFAULT_DEV_ROOT = "/dev"
-DEFAULT_DISPLAY_OFF_BIN = "/usr/local/sbin/display-off"
+DEFAULT_DISPLAY_OFF_BIN = "/usr/sbin/display-off"
+DISPLAY_OFF_BIN_CANDIDATES = (
+    "/usr/sbin/display-off",
+    "/usr/bin/display-off",
+    "/usr/local/sbin/display-off",
+)
 # include/linux/backlight.h; FB_BLANK_* in linux/fb.h uses the same two values
 POWER_ON = "0"
 POWER_OFF = "4"
@@ -215,6 +220,17 @@ def cmd_on(percent: int | None, device: str | None) -> None:
             _set_level(bl, bl["brightness"] or round(bl["max_brightness"] * DEFAULT_LEVEL))
 
 
+def _resolve_display_off_bin() -> pathlib.Path:
+    override = os.environ.get("HEADLESS_DISPLAY_OFF_BIN")
+    if override:
+        return pathlib.Path(override)
+    for cand in DISPLAY_OFF_BIN_CANDIDATES:
+        p = pathlib.Path(cand)
+        if p.exists():
+            return p
+    return pathlib.Path(DEFAULT_DISPLAY_OFF_BIN)
+
+
 def cmd_off(device: str | None) -> None:
     _require_display()
     if device:
@@ -224,7 +240,7 @@ def cmd_off(device: str | None) -> None:
     if any(_env_path("HEADLESS_DEV_ROOT", DEFAULT_DEV_ROOT).glob("dri/card[0-9]*")):
         # Also blanks the backlight where the panel has no driver of its own. Its
         # progress goes to stderr so that stdout stays ours (--json).
-        display_off = _env_path("HEADLESS_DISPLAY_OFF_BIN", DEFAULT_DISPLAY_OFF_BIN)
+        display_off = _resolve_display_off_bin()
         if subprocess.run([sys.executable, str(display_off)], stdout=2, check=False).returncode != 0:
             if os.geteuid() != 0:
                 raise PermissionError

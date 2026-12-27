@@ -602,7 +602,7 @@ class TestAptRepoBuilder(unittest.TestCase):
 
         src_text = sources.read_text(encoding="utf-8")
         self.assertIn("Types: deb", src_text)
-        self.assertIn("URIs: https://dbech.github.io/headless-phone/apt", src_text)
+        self.assertIn("URIs: https://repo.headless-phone.funnyhat.club/apt", src_text)
         self.assertIn("Suites: trixie", src_text)
         self.assertIn("Components: main", src_text)
         self.assertIn("Architectures: arm64", src_text)
@@ -715,6 +715,144 @@ class TestAptRepoBuilder(unittest.TestCase):
             r9 = run_sync()
             self.assertNotEqual(r9.returncode, 0)
             self.assertEqual(list(state.iterdir()), [])
+
+    def test_kernel_version_pruning_and_deb_version_ordering(self) -> None:
+        mod = _load_build_repo()
+        # Verify exact Debian Policy §5.6.12 ordering including `~` pre-releases
+        self.assertLess(mod.compare_deb_versions("0.7.0~git20261226.abc", "0.7.0"), 0)
+        self.assertLess(mod.compare_deb_versions("0.7.0", "0.7.0-2"), 0)
+        self.assertLess(mod.compare_deb_versions("0.7.0", "0.7.1~git20261227.def"), 0)
+        self.assertEqual(mod.compare_deb_versions("1:1.0-1", "1:1.0-1"), 0)
+        self.assertGreater(mod.compare_deb_versions("1:0.1", "9.9"), 0)
+
+        with tempfile.TemporaryDirectory(prefix="apt-prune-test-") as td:
+            base = pathlib.Path(td)
+            carry = base / "carry" / "debs"
+            carry.mkdir(parents=True)
+            inp = base / "in"
+            inp.mkdir()
+            out = base / "out"
+
+            # 4 older carried-forward kernel versions + 1 btop package
+            for ver in ("0.6.0", "0.7.0~git1", "0.7.0", "0.8.0~git1"):
+                _create_synthetic_deb(carry / f"headless-phone-kernel-raven_{ver}_arm64.deb", package="headless-phone-kernel-raven", version=ver, payload=ver.encode())
+            _create_synthetic_deb(carry / "btop_1.4.8-1+headless5_arm64.deb", package="btop", version="1.4.8-1+headless5", payload=b"btop")
+            # Newest input kernel version
+            new_deb = _create_synthetic_deb(inp / "headless-phone-kernel-raven_0.8.0_arm64.deb", package="headless-phone-kernel-raven", version="0.8.0", payload=b"0.8.0")
+
+            res = mod.build_repo(
+                deb_paths=[new_deb],
+                output_dir=out,
+                carry_forward_dir=base / "carry",
+                max_kernel_versions=2,
+                sign=False,
+            )
+            kept_kvers = sorted(p["version"] for p in res["packages"] if p["package"] == "headless-phone-kernel-raven")
+            self.assertEqual(kept_kvers, ["0.8.0", "0.8.0~git1"])
+            # Non-kernel packages are never pruned by max_kernel_versions
+            self.assertTrue(any(p["package"] == "btop" for p in res["packages"]))
+            self.assertEqual(len(res["pruned_kernels"]), 3)
+
+    def test_r2_publisher_three_phase_ordering_idempotency_and_prune(self) -> None:
+        pub_spec = importlib.util.spec_from_file_location("apt_publish_r2", REPO_ROOT / "apt" / "publish_r2.py")
+        assert pub_spec and pub_spec.loader
+        pub = importlib.util.module_from_spec(pub_spec)
+        pub_spec.loader.exec_module(pub)
+
+        usage_spec = importlib.util.spec_from_file_location("apt_repo_usage", REPO_ROOT / "apt" / "repo_usage.py")
+        assert usage_spec and usage_spec.loader
+        usage = importlib.util.module_from_spec(usage_spec)
+        usage_spec.loader.exec_module(usage)
+        queries = usage.build_queries("headless_phone_repo_usage", 30)
+        self.assertIn("by_package", queries)
+        with self.assertRaises(ValueError):
+            usage.build_queries("bad; DROP TABLE x", 30)
+
+        # Mock S3/R2 server recording every PUT/DELETE in exact arrival order.
+        store: dict[str, tuple[bytes, str]] = {}
+        ops: list[tuple[str, str, str]] = []
+
+        class MockR2Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, _fmt: str, *_args) -> None:
+                pass
+
+            def do_GET(self) -> None:
+                auth = self.headers.get("Authorization", "")
+                if not auth.startswith("AWS4-HMAC-SHA256 "):
+                    self.send_response(403)
+                    self.end_headers()
+                    return
+                items_xml = "".join(
+                    f"<Contents><Key>{k}</Key><ETag>\"{hashlib.md5(v[0]).hexdigest()}\"</ETag></Contents>"
+                    for k, v in sorted(store.items())
+                )
+                xml = f'<?xml version="1.0" encoding="UTF-8"?><ListBucketResult><IsTruncated>false</IsTruncated>{items_xml}</ListBucketResult>'.encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/xml")
+                self.send_header("Content-Length", str(len(xml)))
+                self.end_headers()
+                self.wfile.write(xml)
+
+            def do_PUT(self) -> None:
+                key = self.path.lstrip("/").split("/", 1)[1]
+                length = int(self.headers.get("Content-Length", "0"))
+                body = self.rfile.read(length)
+                cc = self.headers.get("Cache-Control", "")
+                store[key] = (body, cc)
+                ops.append(("PUT", key, cc))
+                self.send_response(200)
+                self.end_headers()
+
+            def do_DELETE(self) -> None:
+                key = self.path.lstrip("/").split("/", 1)[1]
+                store.pop(key, None)
+                ops.append(("DELETE", key, ""))
+                self.send_response(204)
+                self.end_headers()
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), MockR2Handler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            with tempfile.TemporaryDirectory(prefix="r2-pub-test-") as td:
+                stage = pathlib.Path(td) / "apt"
+                (stage / "pool/main/b/btop").mkdir(parents=True)
+                (stage / "dists/trixie/main/binary-arm64/by-hash/SHA256").mkdir(parents=True)
+                (stage / "pool/main/b/btop/btop_1.4.8_arm64.deb").write_bytes(b"DEB-BYTES")
+                (stage / "dists/trixie/main/binary-arm64/by-hash/SHA256" / ("a" * 64)).write_bytes(b"BYHASH")
+                (stage / "dists/trixie/main/binary-arm64/Packages").write_bytes(b"PKG-IDX")
+                (stage / "dists/trixie/InRelease").write_bytes(b"SIGNED-INRELEASE")
+                (stage / "index.html").write_bytes(b"<html></html>")
+
+                # Seed one stale remote key and one identical remote key to verify skip + prune.
+                store["apt/pool/main/b/btop/btop_1.4.8_arm64.deb"] = (b"DEB-BYTES", "old")
+                store["apt/dists/trixie/main/binary-arm64/by-hash/SHA256/" + "f" * 64] = (b"STALE", "old")
+
+                client = pub.R2Client(
+                    endpoint_url=f"http://127.0.0.1:{srv.server_port}",
+                    bucket="headless-phone-repo",
+                    access_key="AKIA_TEST",
+                    secret_key="SECRET_TEST",
+                )
+                summary = pub.publish_directory(client=client, source_dir=stage, prefix="apt", prune=True)
+                self.assertIn("apt/pool/main/b/btop/btop_1.4.8_arm64.deb", summary["skipped"])
+                self.assertEqual(summary["pruned"], ["apt/dists/trixie/main/binary-arm64/by-hash/SHA256/" + "f" * 64])
+
+                put_keys = [k for m, k, _ in ops if m == "PUT"]
+                del_keys = [k for m, k, _ in ops if m == "DELETE"]
+                # Phase 1 (by-hash) MUST upload before Phase 2 (Packages/index.html) before Phase 3 (InRelease) before Phase 4 (DELETE)
+                idx_byhash = put_keys.index("apt/dists/trixie/main/binary-arm64/by-hash/SHA256/" + "a" * 64)
+                idx_pkgs = put_keys.index("apt/dists/trixie/main/binary-arm64/Packages")
+                idx_inrel = put_keys.index("apt/dists/trixie/InRelease")
+                self.assertLess(idx_byhash, idx_pkgs)
+                self.assertLess(idx_pkgs, idx_inrel)
+                self.assertEqual(ops[-1][0], "DELETE")
+                self.assertEqual(len(del_keys), 1)
+                self.assertIn("immutable", store["apt/dists/trixie/main/binary-arm64/by-hash/SHA256/" + "a" * 64][1])
+                self.assertIn("must-revalidate", store["apt/dists/trixie/InRelease"][1])
+        finally:
+            srv.shutdown()
+            srv.server_close()
 
 
 if __name__ == "__main__":

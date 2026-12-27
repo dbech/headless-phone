@@ -62,8 +62,10 @@ class ArchWorkflowTests(unittest.TestCase):
             with self.subTest(device=device), tempfile.TemporaryDirectory() as tmp:
                 ci = Path(tmp) / ".github/workflows/ci.yml"
                 ci.parent.mkdir(parents=True)
-                ci.write_text(CI.replace("ARCH_DEVICES_JSON='[]'", f"""ARCH_DEVICES_JSON='["{device}"]'"""),
-                              encoding="utf-8")
+                ci.write_text(
+                    CI.replace("""ARCH_DEVICES_JSON='["raven","flame"]'""", f"""ARCH_DEVICES_JSON='["{device}"]'"""),
+                    encoding="utf-8",
+                )
                 errors = profiles.validate_ci_default_matrices(Path(tmp), dict(statuses), arch_statuses)
                 if status == "verified":
                     self.assertEqual(errors, [])
@@ -84,26 +86,30 @@ class ArchWorkflowTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr.decode())
         return dict(line.split("=", 1) for line in result.stdout.decode().splitlines())
 
-    def test_automatic_builds_stay_debian_only(self):
+    def test_automatic_builds_include_verified_arch(self):
         verified = ["raven", "pdx223", "rango", "flame"]
+        arch_verified = ["raven", "flame"]
         for event, ref in (("push", "refs/heads/master"), ("push", "refs/tags/v1"), ("pull_request", "refs/pull/1/merge")):
             with self.subTest(event=event, ref=ref):
                 out = self.plan("xun", "arch", event=event, ref=ref)
                 kernel_devs = json.loads(out["devices"])
                 rootfs_devs = json.loads(out["rootfs_devices"])
+                arch_devs = json.loads(out["arch_devices"])
                 self.assertTrue(set(kernel_devs).issubset(verified))
                 self.assertTrue(set(rootfs_devs).issubset(verified))
+                self.assertTrue(set(arch_devs).issubset(arch_verified))
                 self.assertTrue(set(kernel_devs).issubset(rootfs_devs))
-                self.assertEqual(out["arch_devices"], "[]")
-                self.assertEqual(out["run_arch_build"], "false")
                 self.assertEqual(out["run_build"], "true" if kernel_devs else "false")
                 self.assertEqual(out["run_debian_build"], "true" if rootfs_devs else "false")
+                self.assertEqual(out["run_arch_build"], "true" if arch_devs else "false")
                 self.assertEqual(out["package_sources"], "true" if ref.startswith("refs/tags/v") else "false")
                 if event == "push":
                     self.assertEqual(kernel_devs, verified)
                     self.assertEqual(rootfs_devs, verified)
+                    self.assertEqual(arch_devs, arch_verified)
                     self.assertEqual(out["run_build"], "true")
                     self.assertEqual(out["run_debian_build"], "true")
+                    self.assertEqual(out["run_arch_build"], "true")
 
     def test_manual_builds(self):
         options = WORKFLOW[True]["workflow_dispatch"]["inputs"]["device"]["options"]
@@ -159,8 +165,14 @@ class ArchWorkflowTests(unittest.TestCase):
         arch = JOBS["rootfs-arch"]
         self.assertEqual(arch["runs-on"], "ubuntu-24.04-arm")
         self.assertEqual(arch["needs"], ["checks", "kernel"])
-        self.assertEqual(arch["if"], "needs.checks.outputs.run_arch_build == 'true'")
+        arch_if = arch["if"]
+        self.assertIn("!cancelled()", arch_if)
+        self.assertIn("needs.checks.result == 'success'", arch_if)
+        self.assertIn("needs.checks.outputs.run_arch_build == 'true'", arch_if)
+        self.assertIn("needs.kernel.result == 'skipped'", arch_if)
+        self.assertIn("needs.checks.outputs.run_build == 'false'", arch_if)
         self.assertIn("outputs.arch_devices", arch["strategy"]["matrix"]["device"])
+        self.assertEqual(arch["steps"][-1]["if"], "needs.checks.outputs.package_sources == 'true'")
         rootfs_if = JOBS["rootfs"]["if"]
         self.assertIn("!cancelled()", rootfs_if)
         self.assertIn("needs.checks.result == 'success'", rootfs_if)
@@ -170,13 +182,92 @@ class ArchWorkflowTests(unittest.TestCase):
         self.assertIn("outputs.rootfs_devices", JOBS["rootfs"]["strategy"]["matrix"]["device"])
         self.assertEqual(JOBS["kernel"]["if"], "needs.checks.outputs.run_build == 'true'")
         self.assertEqual(arch["steps"][-1]["with"]["name"], "rootfs-arch-${{ matrix.device }}")
-        self.assertNotIn("rootfs-arch", JOBS["release"]["needs"])
+        self.assertIn("rootfs-arch", JOBS["release"]["needs"])
         self.assertIn("github.event_name == 'push'", JOBS["release"]["if"])
         self.assertIn("refs/tags/v", JOBS["release"]["if"])
+        self.assertEqual(JOBS["publish-release-pacman-r2"]["needs"], ["checks", "release", "publish-release-apt-r2"])
+        self.assertIn("needs.checks.outputs.run_arch_build == 'true'", JOBS["publish-release-pacman-r2"]["if"])
+        apt_repo_jobs = yaml.safe_load((ROOT / ".github/workflows/apt-repo.yml").read_text(encoding="utf-8"))["jobs"]
+        for job_obj in (
+            JOBS["publish-release-apt-r2"],
+            JOBS["publish-release-pacman-r2"],
+            apt_repo_jobs["sign-and-publish-r2"],
+        ):
+            self.assertEqual(job_obj["concurrency"], {"group": "r2-package-repos", "queue": "max"})
+        arch_build_step = next(s["run"] for s in arch["steps"] if "Build Arch Linux ARM rootfs" in s.get("name", ""))
+        self.assertIn("SKIP_SOURCE_COLLECTION=1", arch_build_step)
+        self.assertIn("python3 rootfs/arch/collect_arch_sources.py", arch_build_step)
+
+        # Exercise the release staging script against realistic Debian + Arch artifacts!
+        release_scripts = {s["name"]: s["run"] for s in JOBS["release"]["steps"] if "run" in s}
+        stage_script = release_scripts["Verify artifact checksums and stage release assets"]
+        fixture = textwrap.dedent(r"""
+            set -euo pipefail
+            tmp="$(mktemp -d)"
+            trap 'rm -rf -- "$tmp"' EXIT
+            cd "$tmp"
+            mkdir -p release-artifacts/{boot-bundle-flame,rootfs-flame,rootfs-arch-flame}
+            echo boot > release-artifacts/boot-bundle-flame/headless-phone-boot-flame.tar.zst
+            echo ksrc > release-artifacts/boot-bundle-flame/kernel-source-flame.tar.zst
+            echo bbsrc > release-artifacts/boot-bundle-flame/busybox-source-flame.tar.zst
+            echo e2src > release-artifacts/boot-bundle-flame/e2fsprogs-source-flame.tar.zst
+            echo blic > release-artifacts/boot-bundle-flame/SOURCES-AND-LICENSES-boot-flame.txt
+            (cd release-artifacts/boot-bundle-flame && LC_ALL=C sha256sum * > SHA256SUMS.txt)
+
+            echo deb > release-artifacts/rootfs-flame/userdata-flame.simg.zst
+            mkdir -p release-artifacts/rootfs-flame/debs
+            echo debpkg > release-artifacts/rootfs-flame/debs/headless-phone-system_0.7.0_all.deb
+            (cd release-artifacts/rootfs-flame/debs && LC_ALL=C sha256sum *.deb > SHA256SUMS.txt)
+            echo dsrc > release-artifacts/rootfs-flame/rootfs-debian-source-flame.tar
+            echo dlic > release-artifacts/rootfs-flame/SOURCES-AND-LICENSES-rootfs-flame.txt
+            echo btop > release-artifacts/rootfs-flame/btop-deb.sha256
+            (cd release-artifacts/rootfs-flame && find . -maxdepth 1 -type f ! -name SHA256SUMS.txt -printf '%f\n' | LC_ALL=C sort | xargs sha256sum > SHA256SUMS.txt)
+
+            echo arch > release-artifacts/rootfs-arch-flame/userdata-flame-arch.simg.zst
+            mkdir -p release-artifacts/rootfs-arch-flame/pkgs
+            echo syspkg > release-artifacts/rootfs-arch-flame/pkgs/headless-phone-system-0.7.0-1-any.pkg.tar.zst
+            (cd release-artifacts/rootfs-arch-flame/pkgs && LC_ALL=C sha256sum *.pkg.tar.zst > SHA256SUMS.txt)
+            echo '{"schema_version":1}' > MANIFEST.json
+            tar -cf release-artifacts/rootfs-arch-flame/rootfs-arch-source-flame.tar MANIFEST.json
+            rm -f MANIFEST.json
+            asrc_sha="$(sha256sum release-artifacts/rootfs-arch-flame/rootfs-arch-source-flame.tar | awk '{print $1}')"
+            printf 'Arch notice\n  %s  rootfs-arch-source-flame.tar\n' "$asrc_sha" \
+              > release-artifacts/rootfs-arch-flame/SOURCES-AND-LICENSES-rootfs-flame-arch.txt
+            echo pacman > release-artifacts/rootfs-arch-flame/pacman-manifest-flame-arch.tsv
+            @BREAK@
+            (cd release-artifacts/rootfs-arch-flame && find . -maxdepth 1 -type f ! -name SHA256SUMS.txt -printf '%f\n' | LC_ALL=C sort | xargs sha256sum > SHA256SUMS.txt)
+        """)
+        check = textwrap.dedent(r"""
+            cd release-dist
+            sha256sum -c SHA256SUMS.txt
+            test -f userdata-flame-arch.simg.zst
+            test ! -e headless-phone-system-flame-arch.tar.zst
+            test -f rootfs-arch-source-flame.tar
+            test -f SOURCES-AND-LICENSES-rootfs-flame-arch.txt
+            test ! -e pacman-manifest-flame-arch.tsv
+            test ! -e btop-deb.sha256
+        """)
+        ok = bash(fixture.replace("@BREAK@", "true") + "(\n" + stage_script + ")\n" + check)
+        self.assertEqual(ok.returncode, 0, ok.stderr.decode())
+        # Local-only Arch notice must fail closed in release staging.
+        bad_local = bash(
+            fixture.replace(
+                "@BREAK@",
+                "echo 'LOCAL DEVELOPMENT ONLY' >> release-artifacts/rootfs-arch-flame/SOURCES-AND-LICENSES-rootfs-flame-arch.txt",
+            ) + "(\n" + stage_script + ")\n"
+        )
+        self.assertNotEqual(bad_local.returncode, 0)
+        self.assertIn("local-only build", bad_local.stderr.decode())
+        # Missing Arch source archive must fail closed in release staging.
+        bad_missing = bash(
+            fixture.replace("@BREAK@", "rm release-artifacts/rootfs-arch-flame/rootfs-arch-source-flame.tar")
+            + "(\n" + stage_script + ")\n"
+        )
+        self.assertNotEqual(bad_missing.returncode, 0)
 
     def test_arch_image_checks_and_packaging(self):
         scripts = {s["name"]: s["run"] for s in JOBS["rootfs-arch"]["steps"] if "run" in s}
-        verify = scripts["Verify Arch system bundle and ext4 image"]
+        verify = scripts["Verify Arch packages and ext4 image"]
         package = scripts["Compress sparse Arch rootfs and stage build artifacts"]
         # Use the real overlay and a small unmounted ext4 fixture, without sudo.
         fixture = textwrap.dedent(r"""
@@ -188,20 +279,32 @@ class ArchWorkflowTests(unittest.TestCase):
             cd "$tmp"
             export DEVICE=@DEVICE@ INSTALL_DOCKER=0 GITHUB_STEP_SUMMARY="$tmp/summary"
             out=out/@DEVICE@/rootfs-arch
-            mkdir -p "$out" root/{home/admin,etc/headless-phone,etc/pacman.d,usr/bin,usr/local,usr/share/pacman/keyrings,var/lib/headless-phone}
-            cp -R "$repo/rootfs/overlay/usr/local/"{bin,sbin} root/usr/local/
-            cp "$repo/rootfs/arch/overlay/usr/local/sbin/pacman-repo-sync" root/usr/local/sbin/
-            chmod 755 root/usr/local/{bin,sbin}/*
+            mkdir -p "$out/pkgs" root/{home/admin,etc/headless-phone,etc/pacman.d,usr/bin,usr/local/bin,usr/local/lib,usr/lib/headless-phone,usr/lib/systemd/logind.conf.d,usr/share/pacman/keyrings}
+            for f in "$repo"/rootfs/overlay/usr/local/bin/*; do
+              [[ -f "$f" ]] || continue
+              install -m755 "$f" "root/usr/bin/$(basename "$f")"
+            done
+            for f in "$repo"/rootfs/overlay/usr/local/sbin/*; do
+              [[ -f "$f" ]] || continue
+              b="$(basename "$f")"
+              case "$b" in os-upgrade|apt-repo-sync) continue ;; esac
+              install -m755 "$f" "root/usr/bin/$b"
+            done
+            install -m755 "$repo/packages/migrate/headless-migrate-pacman" root/usr/bin/headless-migrate-pacman
+            for lib in headless_bionic.py headless_bootctrl.py headless_bootimg.py; do
+              install -m644 "$repo/rootfs/overlay/usr/local/lib/$lib" "root/usr/lib/headless-phone/$lib"
+            done
+            install -m644 "$repo/packages/migrate/headless_pacman_migrate.py" root/usr/lib/headless-phone/headless_pacman_migrate.py
             install -m644 /dev/null root/etc/pacman.d/headless-phone.conf
             install -m644 /dev/null root/usr/share/pacman/keyrings/headless-phone.gpg
             install -m644 /dev/null root/usr/share/pacman/keyrings/headless-phone-trusted
-            ln -s /usr/local/sbin/cloud-init-lite root/usr/local/bin/cloud-init
+            install -m644 /dev/null root/usr/lib/systemd/logind.conf.d/90-headless-phone.conf
+            ln -s /usr/bin/cloud-init-lite root/usr/local/bin/cloud-init
             echo admin > root/etc/headless-phone/factory-user
             echo @DEVICE@ > root/etc/headless-phone/device
             echo arch > root/etc/headless-phone/distro
-            echo '{}' > root/var/lib/headless-phone/installed-system-manifest.json
             mkdir -p root/etc/systemd/system/{multi-user,sysinit}.target.wants
-            for unit in NetworkManager sshd pacman-init pacman-repo-sync mark-boot-ok mount-vendor firstboot-setup; do
+            for unit in NetworkManager sshd pacman-init mark-boot-ok mount-vendor firstboot-setup; do
               target=multi-user
               case "$unit" in mount-vendor|firstboot-setup) target=sysinit ;; esac
               ln -s "../$unit.service" "root/etc/systemd/system/$target.target.wants/$unit.service"
@@ -210,48 +313,69 @@ class ArchWorkflowTests(unittest.TestCase):
             for unit in @UNITS@; do
               ln -s "/usr/lib/systemd/system/$unit" "root/etc/systemd/system/multi-user.target.wants/$unit"
             done
-            mkdir -p payload/usr/local/sbin payload/etc/systemd/system
             for file in @WORKERS@; do
-              install -Dm755 /dev/null "root/usr/local/lib/$file"
-              install -Dm755 /dev/null "payload/usr/local/lib/$file"
+              install -Dm755 /dev/null "root/usr/lib/headless-phone/$file"
             done
+            for subsys in @SUBSYS@; do
+              ln -s "/usr/lib/headless-phone/$subsys" "root/usr/local/lib/headless-$subsys"
+            done
+            # Stage valid empty-payload .pkg.tar.zst archives in $out/pkgs/
+            mkdir -p pkgstub/usr/bin
+            touch pkgstub/usr/bin/stub
+            for pname in \
+              headless-phone-system-0.7.0-1-any.pkg.tar.zst \
+              headless-phone-device-@DEVICE@-0.7.0-1-aarch64.pkg.tar.zst \
+              headless-phone-kernel-@DEVICE@-6.1.0-0.7.0-1-aarch64.pkg.tar.zst \
+              headless-phone-kernel-@DEVICE@-0.7.0-1-aarch64.pkg.tar.zst; do
+              tar -C pkgstub --zstd -cf "$out/pkgs/$pname" usr/bin/stub
+            done
+            (cd "$out/pkgs" && LC_ALL=C sha256sum *.pkg.tar.zst > SHA256SUMS.txt)
             @BREAK@
             img="$out/rootfs-@DEVICE@-arch.ext4"
             mkfs.ext4 -q -F -d root "$img" 16M
             for field in uid gid; do debugfs -w -R "sif /home/admin $field 1000" "$img"; done
-            touch SHA256SUMS.txt payload/usr/local/sbin/os-upgrade payload/usr/local/sbin/pacman-repo-sync payload/etc/systemd/system/pacman-repo-sync.service
-            echo '@MANIFEST@' > system-manifest.json
-            tar --zstd -cf "$out/headless-phone-system-@DEVICE@-arch.tar.zst" system-manifest.json SHA256SUMS.txt payload
             echo sparse > "$out/userdata-@DEVICE@-arch.simg"
-            echo licenses > "$out/SOURCES-AND-LICENSES-rootfs-@DEVICE@-arch.txt"
+            python3 - "$out/rootfs-arch-source-@DEVICE@.tar" <<'PY'
+import io, sys, tarfile
+with tarfile.open(sys.argv[1], "w") as tf:
+    data = b'{"schema_version":1}\n'
+    ti = tarfile.TarInfo("MANIFEST.json")
+    ti.size = len(data)
+    tf.addfile(ti, io.BytesIO(data))
+    for i in range(2500):
+        mt = tarfile.TarInfo(f"packages/pkg-{i:04d}-1.0-1/source-file-{i:04d}.txt")
+        mt.size = 0
+        tf.addfile(mt, io.BytesIO(b""))
+PY
+            src_sha="$(sha256sum "$out/rootfs-arch-source-@DEVICE@.tar" | awk '{print $1}')"
+            printf 'Arch notice\n  %s  rootfs-arch-source-@DEVICE@.tar\n' "$src_sha" \
+              > "$out/SOURCES-AND-LICENSES-rootfs-@DEVICE@-arch.txt"
             echo packages > "$out/pacman-manifest-@DEVICE@-arch.tsv"
-            echo source > "$out/rootfs-arch-local-source-@DEVICE@.tar.zst"
         """)
         check = textwrap.dedent(r"""
             cd out/ci/rootfs-arch-@DEVICE@
             sha256sum -c SHA256SUMS.txt
+            (cd pkgs && sha256sum -c SHA256SUMS.txt)
             test "$(zstd -dc userdata-@DEVICE@-arch.simg.zst)" = sparse
-            test -s rootfs-arch-local-source-@DEVICE@.tar.zst
+            test -s rootfs-arch-source-@DEVICE@.tar
             test -s "$GITHUB_STEP_SUMMARY"
         """)
-        workers = ["headless-tpu/headless-tpu-worker", "headless-camera/headless-camera-worker",
-                   "headless-gpu/headless-gpu-worker", "headless-sensors/headless-sensors-worker",
-                   "headless-gnss/shim/libheadless_gnss_stubs.so"]
+        workers = ["tpu/headless-tpu-worker", "camera/headless-camera-worker",
+                   "gpu/headless-gpu-worker", "sensors/headless-sensors-worker",
+                   "gnss/shim/libheadless_gnss_stubs.so"]
+        subsystems = ["tpu", "camera", "gpu", "sensors", "gnss"]
         qcom = ["rmtfs", "tqftpserv", "pd-mapper"]
 
-        def run(device, script, broken="true", worker_mode="0755"):
+        def run(device, script, broken="true"):
             files = workers if device == "raven" else []
-            manifest = {"distro": "arch", "device": device, "files": [
-                {"path": "/usr/local/bin/cloud-init", "type": "symlink", "target": "/usr/local/sbin/cloud-init-lite"},
-                *({"path": f"/usr/local/lib/{file}", "type": "file", "mode": worker_mode} for file in files),
-            ]}
+            subsys = subsystems if device == "raven" else []
             setup = fixture
             for name, value in {
                 "DEVICE": device,
                 "TOOLS": " ".join({"raven": ["iwpan"], "flame": qcom}.get(device, [])),
                 "UNITS": " ".join(f"{name}.service" for name in qcom) if device == "flame" else "",
                 "WORKERS": " ".join(files),
-                "MANIFEST": json.dumps(manifest),
+                "SUBSYS": " ".join(subsys),
                 "BREAK": broken,
             }.items():
                 setup = setup.replace(f"@{name}@", value)
@@ -265,10 +389,10 @@ class ArchWorkflowTests(unittest.TestCase):
             ("xun", "INSTALL_DOCKER=1\n", "true", "/usr/bin/docker"),
             ("xun", "", "rm root/usr/bin/btop", "/usr/bin/btop"),
             ("raven", "", "rm root/usr/bin/iwpan", "/usr/bin/iwpan"),
-            ("raven", "", f"chmod 644 root/usr/local/lib/{workers[-1]}", workers[-1]),
-            ("raven", "", f"rm payload/usr/local/lib/{workers[0]}", workers[0]),
+            ("raven", "", f"chmod 644 root/usr/lib/headless-phone/{workers[-1]}", workers[-1]),
             ("flame", "", "chmod 644 root/usr/bin/pd-mapper", "/usr/bin/pd-mapper"),
             ("flame", "", "rm root/etc/systemd/system/multi-user.target.wants/pd-mapper.service", "wants/pd-mapper.service"),
+            ("flame", "", "install -m755 /dev/null root/usr/bin/os-upgrade", "/usr/bin/os-upgrade"),
         ):
             with self.subTest(device=device, script=script, broken=broken):
                 result = run(device, script + verify, broken)
@@ -276,7 +400,6 @@ class ArchWorkflowTests(unittest.TestCase):
                 # The last check that was started is the one that failed.
                 checks = [line for line in result.stderr.decode().splitlines() if line.startswith("Checking ")]
                 self.assertIn(error, checks[-1])
-        self.assertNotEqual(run("raven", verify, worker_mode="0644").returncode, 0)
         leftover = "printf 'gcc\\t16-1\\n' >> out/xun/rootfs-arch/pacman-manifest-xun-arch.tsv\n"
         self.assertIn("build tools were left", run("xun", leftover + verify).stderr.decode())
         self.assertEqual(run("xun", "INSTALL_BTOP=0\n" + verify, "rm root/usr/bin/btop").returncode, 0)

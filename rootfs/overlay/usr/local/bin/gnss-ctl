@@ -60,7 +60,13 @@ try:
 except ImportError:
     fcntl = None  # type: ignore[assignment]
 
-DEFAULT_LIB_DIR = pathlib.Path("/usr/local/lib/headless-gnss")
+def _default_lib_dir() -> pathlib.Path:
+    fhs = pathlib.Path("/usr/lib/headless-phone/gnss")
+    legacy = pathlib.Path("/usr/local/lib/headless-gnss")
+    return fhs if fhs.is_dir() or not legacy.is_dir() else legacy
+
+
+DEFAULT_LIB_DIR = _default_lib_dir()
 DEFAULT_RUNTIME_DIR = pathlib.Path("/run/headless-bionic")
 DEFAULT_GNSS_RUN_DIR = pathlib.Path("/run/headless-gnss")
 DEFAULT_GPS_DATA_DIR = pathlib.Path("/data/vendor/gps")
@@ -204,7 +210,9 @@ _SLSI_CFG_KEY_TOKENS = (
 
 def _load_bionic_helper() -> Any:
     candidates = [
+        pathlib.Path(__file__).resolve().parent.parent / "lib" / "headless-phone" / "headless_bionic.py",
         pathlib.Path(__file__).resolve().parent.parent / "lib" / "headless_bionic.py",
+        pathlib.Path("/usr/lib/headless-phone/headless_bionic.py"),
         pathlib.Path("/usr/local/lib/headless_bionic.py"),
     ]
     for path in candidates:

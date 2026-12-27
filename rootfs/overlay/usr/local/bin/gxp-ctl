@@ -29,7 +29,13 @@ import sys
 import time
 from typing import Any
 
-DEFAULT_LIB_DIR = pathlib.Path("/usr/local/lib/headless-gxp")
+def _default_lib_dir() -> pathlib.Path:
+    fhs = pathlib.Path("/usr/lib/headless-phone/gxp")
+    legacy = pathlib.Path("/usr/local/lib/headless-gxp")
+    return fhs if fhs.is_dir() or not legacy.is_dir() else legacy
+
+
+DEFAULT_LIB_DIR = _default_lib_dir()
 DEFAULT_RUNTIME_DIR = pathlib.Path("/run/headless-bionic")
 DEFAULT_DEV_DIR = pathlib.Path("/dev")
 DEFAULT_SYSFS_ROOT = pathlib.Path("/sys")
@@ -50,7 +56,9 @@ POWER_STATE_NAMES: dict[int, str] = {v: k.upper() for k, v in POWER_STATE_MAP.it
 
 def _load_bionic_helper() -> Any:
     candidates = [
+        pathlib.Path(__file__).resolve().parent.parent / "lib" / "headless-phone" / "headless_bionic.py",
         pathlib.Path(__file__).resolve().parent.parent / "lib" / "headless_bionic.py",
+        pathlib.Path("/usr/lib/headless-phone/headless_bionic.py"),
         pathlib.Path("/usr/local/lib/headless_bionic.py"),
     ]
     for path in candidates:

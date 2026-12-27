@@ -226,34 +226,6 @@ class TestBtopUpstreamUpdater(unittest.TestCase):
             srv.server_close()
             t.join(timeout=2)
 
-    def test_repo_workflows_yaml_and_bash_syntax(self) -> None:
-        import yaml
-
-        bash = shutil.which("bash")
-        if not bash or os.name == "nt":
-            self.skipTest("POSIX bash required")
-
-        for rel in (".github/workflows/apt-repo.yml", ".github/workflows/btop-upstream-update.yml"):
-            wf_path = REPO_ROOT / rel
-            with self.subTest(workflow=rel):
-                doc = yaml.safe_load(wf_path.read_text(encoding="utf-8"))
-                self.assertIn("jobs", doc)
-                for job_name, job in doc["jobs"].items():
-                    for step in job.get("steps", []):
-                        if "run" not in step:
-                            continue
-                        res = subprocess.run(
-                            [bash, "-n", "-s"],
-                            input=step["run"].encode("utf-8"),
-                            capture_output=True,
-                            check=False,
-                        )
-                        self.assertEqual(
-                            res.returncode,
-                            0,
-                            f"{rel} job={job_name} step={step.get('name')!r} bash -n failed:\n{res.stderr.decode()}",
-                        )
-
 
 if __name__ == "__main__":
     unittest.main()

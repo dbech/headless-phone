@@ -23,6 +23,7 @@ import hmac
 import io
 import os
 import pathlib
+import posixpath
 import re
 import struct
 import zlib
@@ -1576,9 +1577,17 @@ def parse_linux_cmdline(cmdline: str) -> tuple[list[tuple[str, str | None, str]]
 
 
 def has_shell_mode_flag(cmdline: str) -> bool:
-    """Return True if cmdline sets headless.shell=1 (conservative on unclosed quotes)."""
+    """Return True if cmdline sets headless.shell=1 under either Linux kernel
+    quote-aware parsing or BusyBox Stage 1 POSIX whitespace splitting."""
     if not cmdline:
         return False
+    # initramfs/init splits /proc/cmdline via `for arg in $(cat /proc/cmdline)`
+    # (unquoted POSIX default IFS = space, tab, newline).
+    for tok in re.split(r"[ \t\n]+", cmdline):
+        if tok == "headless.shell=1":
+            return True
+    if any(tok == "headless.shell=1" for tok in cmdline.split()):
+        return True
     args, _ = parse_linux_cmdline(cmdline)
     for param, val, raw_token in args:
         if raw_token == "headless.shell=1" or (param == "headless.shell" and val == "1"):
@@ -1748,6 +1757,21 @@ def decompress_gzip_member_bounded(
     return b"".join(chunks), end_pos
 
 
+def _normalize_mod_stem(raw_name: str) -> str:
+    """Normalize a Linux kernel module name/path to its modprobe stem (stripping .ko* and '-' -> '_')."""
+    s = raw_name.strip()
+    if not s or ("/" in s and s.endswith("/")):
+        return ""
+    base = posixpath.basename(s)
+    for suf in (".ko.zst", ".ko.xz", ".ko.gz", ".ko"):
+        if base.endswith(suf):
+            base = base[: -len(suf)]
+            break
+    if not base or base in (".", ".."):
+        return ""
+    return base.replace("-", "_")
+
+
 def _parse_cpio_stream(cpio_bytes: bytes, start_pos: int, state: dict[str, Any]) -> int | None:
     """Parse one complete SVR4 newc (`070701`) / crc (`070702`) CPIO archive through TRAILER!!!."""
     pos = start_pos
@@ -1808,25 +1832,88 @@ def _parse_cpio_stream(cpio_bytes: bytes, start_pos: int, state: dict[str, Any])
             continue
 
         symlinks: set[str] = state["symlinks"]
+        non_dir_paths: set[str] = state["non_dir_paths"]
         for depth in range(1, len(parts)):
-            if "/".join(parts[:depth]) in symlinks:
+            anc = "/".join(parts[:depth])
+            if anc in symlinks or anc in non_dir_paths:
                 state["strict_ok"] = False
                 break
 
         entry_path = "/".join(parts)
         ftype = mode & 0o170000
+        is_dir = ftype == 0o040000
         is_regular = ftype == 0o100000
         is_symlink = ftype == 0o120000
         is_exec = (mode & 0o111) != 0
 
+        if is_regular and nlink != 1:
+            # SVR4 newc/crc CPIO stores payload data only on the final hard-link entry
+            # sharing (ino, devmajor, devminor); never accept hard-linked regular files
+            # in strict Stage 1 ramdisk inspection.
+            state["strict_ok"] = False
+
         if is_symlink:
             symlinks.add(entry_path)
+        if not is_dir:
+            non_dir_paths.add(entry_path)
 
-        # Record kernel module release directories (`lib/modules/<kver>/...`).
-        if len(parts) >= 3 and parts[0] == "lib" and parts[1] == "modules" and parts[2] != "modules.boot":
-            state["module_kvers"].add(parts[2])
+        # Record final extracted Stage 1 module & root-label state (last-writer-wins across concatenated CPIOs).
+        if entry_path in ("lib", "lib/modules") and not is_dir:
+            state["stage1_invalidated_roots"].add(entry_path)
+            state["stage1_invalidated_roots"].add("lib/modules")
+            state["modules_boot_seen"] = True
+            state["modules_boot_raw"] = b""
+            for k in list(state["modules_dep_raw_by_kver"].keys()):
+                state["modules_dep_raw_by_kver"][k] = b""
+            for k, fmap in state["module_files_by_kver"].items():
+                for rk in list(fmap.keys()):
+                    fmap[rk] = (False, False, 0)
+        elif entry_path == "etc" and not is_dir:
+            state["stage1_invalidated_roots"].add("etc")
+            state["root_label_seen"] = True
+            state["root_label_valid"] = False
+            state["root_label_raw"] = None
+        elif entry_path == "etc/headless-root-label":
+            state["root_label_seen"] = True
+            if is_regular and nlink == 1 and filesize <= 4096:
+                state["root_label_valid"] = True
+                state["root_label_raw"] = cpio_bytes[data_start:data_end]
+            else:
+                state["root_label_valid"] = False
+                state["root_label_raw"] = None
+        elif entry_path == "lib/modules/modules.boot":
+            state["modules_boot_seen"] = True
+            if is_regular and nlink == 1 and 0 < filesize <= 262144:
+                state["modules_boot_raw"] = cpio_bytes[data_start:data_end]
+            else:
+                state["modules_boot_raw"] = b""
+        elif len(parts) >= 3 and parts[0] == "lib" and parts[1] == "modules" and parts[2] != "modules.boot":
+            kver_tok = parts[2]
+            state["module_kvers"].add(kver_tok)
+            fmap = state["module_files_by_kver"].setdefault(kver_tok, {})
+            if len(parts) == 3:
+                if not is_dir:
+                    state["stage1_invalidated_roots"].add(f"lib/modules/{kver_tok}")
+                    state["modules_dep_raw_by_kver"][kver_tok] = b""
+                    for rk in list(fmap.keys()):
+                        fmap[rk] = (False, False, 0)
+            else:
+                rel = "/".join(parts[3:])
+                if rel == "modules.dep":
+                    if is_regular and nlink == 1 and 0 < filesize <= 4 * 1024 * 1024:
+                        state["modules_dep_raw_by_kver"][kver_tok] = cpio_bytes[data_start:data_end]
+                    else:
+                        state["modules_dep_raw_by_kver"][kver_tok] = b""
+                if not is_dir:
+                    # Replacing a parent directory with a non-directory invalidates any earlier children.
+                    prefix = rel + "/"
+                    for rk in list(fmap.keys()):
+                        if rk.startswith(prefix):
+                            fmap[rk] = (False, False, 0)
+                reg_single = bool(is_regular and nlink == 1)
+                fmap[rel] = (reg_single, is_dir, filesize if reg_single else 0)
         # Also record explicit kver stamp (`etc/headless-kver`) for zero-module boot images.
-        elif entry_path == "etc/headless-kver" and is_regular and 0 < filesize <= 256:
+        elif entry_path == "etc/headless-kver" and is_regular and nlink == 1 and 0 < filesize <= 256:
             raw_kver = cpio_bytes[data_start:data_end]
             if b"\x00" not in raw_kver:
                 try:
@@ -1943,8 +2030,17 @@ def inspect_initramfs(
         "init_count": 0,
         "is_elf_init": False,
         "symlinks": set(),
+        "non_dir_paths": set(),
         "android_markers": set(),
         "module_kvers": set(),
+        "modules_boot_seen": False,
+        "modules_boot_raw": b"",
+        "modules_dep_raw_by_kver": {},
+        "module_files_by_kver": {},
+        "stage1_invalidated_roots": set(),
+        "root_label_seen": False,
+        "root_label_valid": True,
+        "root_label_raw": None,
     }
 
     pos = 0
@@ -2039,17 +2135,76 @@ def inspect_initramfs(
     else:
         init_kind = "other"
 
+    ok = parsed_any and error is None
+    modules_boot_entries: set[str] = set()
+    if ok and state["modules_boot_seen"] and state["modules_boot_raw"] and b"\x00" not in state["modules_boot_raw"]:
+        try:
+            mb_text = state["modules_boot_raw"].decode("utf-8")
+        except UnicodeDecodeError:
+            mb_text = ""
+        for ln in mb_text.split("\n"):
+            if not ln or ln.startswith("#") or any(ch.isspace() for ch in ln):
+                continue
+            modules_boot_entries.add(_normalize_mod_stem(ln))
+
+    ko_modules_by_kver: dict[str, set[str]] = {}
+    if ok:
+        for kver_tok, fmap in state["module_files_by_kver"].items():
+            for rel, (is_reg, _is_d, sz) in fmap.items():
+                if is_reg and sz > 0 and rel.endswith((".ko", ".ko.gz", ".ko.xz", ".ko.zst")):
+                    stem = _normalize_mod_stem(rel)
+                    if stem:
+                        ko_modules_by_kver.setdefault(kver_tok, set()).add(stem)
+
+    modules_dep_kvers = (
+        sorted(k for k, raw in state["modules_dep_raw_by_kver"].items() if raw)
+        if ok
+        else []
+    )
+
     return {
-        "parsed": parsed_any and error is None,
+        "parsed": ok,
         "valid_strict": valid_strict,
         "error": error,
-        "init_bytes": init_bytes if (parsed_any and error is None) else None,
+        "init_bytes": init_bytes if ok else None,
         "init_kind": init_kind,
         "init_count": state["init_count"],
-        "is_elf_init": bool(parsed_any and error is None and state["is_elf_init"]),
+        "is_elf_init": bool(ok and state["is_elf_init"]),
         "is_headless_init": is_headless,
-        "android_markers": sorted(state["android_markers"]) if (parsed_any and error is None) else [],
-        "module_kvers": sorted(state["module_kvers"]) if (parsed_any and error is None) else [],
+        "android_markers": sorted(state["android_markers"]) if ok else [],
+        "module_kvers": sorted(state["module_kvers"]) if ok else [],
+        "ko_module_kvers": sorted(ko_modules_by_kver.keys()) if ok else [],
+        "ko_modules_by_kver": (
+            {k: sorted(v) for k, v in sorted(ko_modules_by_kver.items())}
+            if ok
+            else {}
+        ),
+        "modules_boot_entries": sorted(modules_boot_entries) if ok else [],
+        "modules_dep_kvers": modules_dep_kvers,
+        "has_modules_boot": bool(ok and modules_boot_entries),
+        "stage1_state": (
+            {
+                "modules_boot_seen": bool(state["modules_boot_seen"]),
+                "modules_boot_raw": state["modules_boot_raw"],
+                "modules_dep_raw_by_kver": dict(state["modules_dep_raw_by_kver"]),
+                "module_files_by_kver": {k: dict(v) for k, v in state["module_files_by_kver"].items()},
+                "invalidated_roots": sorted(state["stage1_invalidated_roots"]),
+                "root_label_seen": bool(state["root_label_seen"]),
+                "root_label_valid": bool(state["root_label_valid"]),
+                "root_label_raw": state["root_label_raw"],
+            }
+            if ok
+            else {
+                "modules_boot_seen": False,
+                "modules_boot_raw": b"",
+                "modules_dep_raw_by_kver": {},
+                "module_files_by_kver": {},
+                "invalidated_roots": [],
+                "root_label_seen": False,
+                "root_label_valid": True,
+                "root_label_raw": None,
+            }
+        ),
     }
 
 
@@ -2096,10 +2251,11 @@ def _read_slice(path: pathlib.Path, offset: int, size: int) -> bytes | None:
 def extract_ramdisk_kvers(
     *,
     boot_path: pathlib.Path | None = None,
+    init_boot_path: pathlib.Path | None = None,
     vendor_boot_path: pathlib.Path | None = None,
     vendor_kernel_boot_path: pathlib.Path | None = None,
 ) -> set[str]:
-    """Extract kernel release names from `lib/modules/<kver>/` inside slot ramdisk(s)."""
+    """Extract kernel release names from `lib/modules/<kver>/` and `etc/headless-kver` inside slot ramdisk(s)."""
     kvers: set[str] = set()
     for vpath in (vendor_kernel_boot_path, vendor_boot_path):
         if vpath is None or not vpath.exists() or _is_region_empty(vpath):
@@ -2127,16 +2283,17 @@ def extract_ramdisk_kvers(
                 rd = inspect_initramfs(raw)
                 kvers.update(rd["module_kvers"])
 
-    if boot_path is not None and boot_path.exists() and not _is_region_empty(boot_path):
-        try:
-            binfo = parse_boot_image_file(boot_path)
-        except (ValueError, struct.error, OSError):
-            binfo = None
-        if binfo and binfo.get("format") == "boot" and int(binfo.get("ramdisk_size") or 0) > 0:
-            raw = _read_slice(boot_path, int(binfo["ramdisk_offset"]), int(binfo["ramdisk_size"]))
-            if raw:
-                rd = inspect_initramfs(raw)
-                kvers.update(rd["module_kvers"])
+    for bpath in (boot_path, init_boot_path):
+        if bpath is not None and bpath.exists() and not _is_region_empty(bpath):
+            try:
+                binfo = parse_boot_image_file(bpath)
+            except (ValueError, struct.error, OSError):
+                binfo = None
+            if binfo and binfo.get("format") == "boot" and int(binfo.get("ramdisk_size") or 0) > 0:
+                raw = _read_slice(bpath, int(binfo["ramdisk_offset"]), int(binfo["ramdisk_size"]))
+                if raw:
+                    rd = inspect_initramfs(raw)
+                    kvers.update(rd["module_kvers"])
     return kvers
 
 

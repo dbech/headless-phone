@@ -36,7 +36,13 @@ import subprocess
 import sys
 from typing import Any
 
-DEFAULT_LIB_DIR = pathlib.Path("/usr/local/lib/headless-sensors")
+def _default_lib_dir() -> pathlib.Path:
+    fhs = pathlib.Path("/usr/lib/headless-phone/sensors")
+    legacy = pathlib.Path("/usr/local/lib/headless-sensors")
+    return fhs if fhs.is_dir() or not legacy.is_dir() else legacy
+
+
+DEFAULT_LIB_DIR = _default_lib_dir()
 DEFAULT_RUNTIME_DIR = pathlib.Path("/run/headless-bionic")
 DEFAULT_USF_SYSFS = pathlib.Path("/sys/devices/platform/19000000.aoc/com.google.usf")
 DEFAULT_USF_DEV = pathlib.Path("/dev/acd-com.google.usf")
@@ -101,7 +107,9 @@ DEFAULT_READ_GROUP = ("accel", "gyro", "mag", "baro", "light", "prox")
 
 def _load_bionic_helper() -> Any:
     candidates = [
+        pathlib.Path(__file__).resolve().parent.parent / "lib" / "headless-phone" / "headless_bionic.py",
         pathlib.Path(__file__).resolve().parent.parent / "lib" / "headless_bionic.py",
+        pathlib.Path("/usr/lib/headless-phone/headless_bionic.py"),
         pathlib.Path("/usr/local/lib/headless_bionic.py"),
     ]
     for path in candidates:

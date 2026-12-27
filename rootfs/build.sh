@@ -24,7 +24,7 @@ stage_device_config() {
   printf '%s\n' "${DISTRO}" > "${CONF_STAGE}/distro"
   printf '%s\n' "${DEVICE}" > "${CONF_STAGE}/device"
   printf '%s\n' "${DEFAULT_USER}" > "${CONF_STAGE}/factory-user"
-  local DEFAULT_HAS_VENDOR_BOOT="0" mod
+  local DEFAULT_HAS_VENDOR_BOOT="0" REQUIRES_VENDOR_BOOT_MODULES="0" mod
   local bootctrl_backend="${BOOTCTRL_BACKEND:-none}"
   local bootctrl_bootloaders="${BOOTCTRL_ALLOW_BOOTLOADERS:-}"
   local bootctrl_abl="${BOOTCTRL_ALLOW_ABL_SHA256:-}" bootctrl_xbl="${BOOTCTRL_ALLOW_XBL_SHA256:-}"
@@ -39,6 +39,10 @@ stage_device_config() {
   if (( ${BOOT_HEADER_VERSION:-4} >= 3 )); then
     DEFAULT_HAS_VENDOR_BOOT="1"
   fi
+  local repo_root="${REPO_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
+  if [[ -f "${repo_root}/devices/${DEVICE}/modules.boot" ]] && grep -Eq '^[[:space:]]*[^#[:space:]]' "${repo_root}/devices/${DEVICE}/modules.boot"; then
+    REQUIRES_VENDOR_BOOT_MODULES="1"
+  fi
   {
     printf 'OS_DISTRO=%s\n' "${DISTRO}"
     printf 'DEVICE_CODENAME=%s\n' "${DEVICE}"
@@ -52,6 +56,9 @@ stage_device_config() {
     printf 'HAS_VENDOR_BOOT=%s\n' "${HAS_VENDOR_BOOT:-${DEFAULT_HAS_VENDOR_BOOT}}"
     printf 'HAS_VENDOR_KERNEL_BOOT=%s\n' "${HAS_VENDOR_KERNEL_BOOT:-0}"
     printf 'HAS_DTBO=%s\n' "${HAS_DTBO:-1}"
+    printf 'ROOTFS_PARTITION=%s\n' "${ROOTFS_PARTITION:-userdata}"
+    printf 'ROOTFS_LABEL=%s\n' "${ROOTFS_LABEL:-headless-root}"
+    printf 'REQUIRES_VENDOR_BOOT_MODULES=%s\n' "${REQUIRES_VENDOR_BOOT_MODULES}"
     printf 'REQUIRED_DTB_SYMBOLS=%s\n' "${REQUIRED_DTB_SYMBOLS:-}"
     printf 'CHARGE_LIMIT_ENABLED=%s\n' "${CHARGE_LIMIT_ENABLED:-1}"
   } > "${CONF_STAGE}/device.conf"
@@ -110,10 +117,10 @@ load_device_profile() {
   unset SUPPORTED_DISTROS ARCH_VERIFICATION_STATUS
   # shellcheck source=/dev/null
   source "${REPO_ROOT}/kernel/VERSIONS.env"
-  if [[ "${DISTRO}" == debian ]]; then
-    # shellcheck source=/dev/null
-    source "${REPO_ROOT}/packages/btop/VERSIONS.env"
-  fi
+  # shellcheck source=/dev/null
+  source "${REPO_ROOT}/packages/VERSIONS.env"
+  # shellcheck source=/dev/null
+  source "${REPO_ROOT}/packages/btop/VERSIONS.env"
   # shellcheck source=/dev/null
   source "${DEVICE_ENV}"
   local _supported_distros
@@ -161,15 +168,7 @@ OUT_DIR="${OUT_DIR:-${REPO_ROOT}/out/${DEVICE}}"
 ROOTFS_OUT="${OUT_DIR}/rootfs"
 STAGE_DIR=""
 CONF_STAGE=""
-TPU_STAGE=""
-LM_STAGE=""
-VPU_STAGE=""
-GXP_STAGE=""
-CAMERA_STAGE=""
-GPU_STAGE=""
-SENSORS_STAGE=""
-GNSS_STAGE=""
-BTOP_STAGE=""
+DEB_STAGE=""
 ROOTFS_SIZE="${ROOTFS_SIZE:-2048M}"
 BOOTSTRAP_MODE="${BOOTSTRAP_MODE:-auto}"
 DEFAULT_USER="${DEFAULT_USER:-admin}"
@@ -177,24 +176,21 @@ DEFAULT_PASS="${DEFAULT_PASS:-headless}"
 INSTALL_DOCKER="${INSTALL_DOCKER:-1}"
 INSTALL_BTOP="${INSTALL_BTOP:-1}"
 BTOP_DEB_PATH="${BTOP_DEB_PATH:-}"
-DEFAULT_GS101_RUNTIME="0"
-DEFAULT_PIXEL_ACCEL_RUNTIME="0"
-DEFAULT_LGA_RUNTIME="0"
-if [[ "${DEVICE_SOC:-}" == "gs101" ]]; then
-  DEFAULT_GS101_RUNTIME="1"
-  DEFAULT_PIXEL_ACCEL_RUNTIME="1"
-elif [[ "${DEVICE_SOC:-}" == "lga" ]]; then
-  DEFAULT_PIXEL_ACCEL_RUNTIME="1"
-  DEFAULT_LGA_RUNTIME="1"
+SYSTEM_DEB_PATH="${SYSTEM_DEB_PATH:-}"
+DEVICE_DEB_PATH="${DEVICE_DEB_PATH:-}"
+KERNEL_DEB_DIR="${KERNEL_DEB_DIR:-}"
+APT_REPO_URL="${APT_REPO_URL:-${APT_REPO_URL_DEFAULT:-https://repo.headless-phone.funnyhat.club/apt}}"
+
+# Resolve a deterministic, Debian-valid package version for headless-phone-{system,device,kernel}.
+if [[ -n "${HEADLESS_PKG_VERSION:-}" ]]; then
+  DEB_VERSION="${HEADLESS_PKG_VERSION}"
+elif [[ "${HEADLESS_VERSION:-}" =~ ^v([0-9][A-Za-z0-9.+~:-]*)$ ]]; then
+  DEB_VERSION="${BASH_REMATCH[1]}"
+else
+  COMMIT_STAMP="$(TZ=UTC git -C "${REPO_ROOT}" show -s --format=%cd --date=format:%Y%m%d%H%M HEAD 2>/dev/null || date -u +%Y%m%d%H%M)"
+  SHORT_SHA="$(git -C "${REPO_ROOT}" rev-parse --short=7 HEAD 2>/dev/null || echo 'local')"
+  DEB_VERSION="${HEADLESS_NEXT_RELEASE:-0.7.0}~git${COMMIT_STAMP}.${SHORT_SHA}"
 fi
-BUILD_TPU_RUNTIME="${BUILD_TPU_RUNTIME:-${DEFAULT_PIXEL_ACCEL_RUNTIME}}"
-BUILD_LM_RUNTIME="${BUILD_LM_RUNTIME:-${DEFAULT_LGA_RUNTIME}}"
-BUILD_VPU_RUNTIME="${BUILD_VPU_RUNTIME:-${DEFAULT_LGA_RUNTIME}}"
-BUILD_GXP_RUNTIME="${BUILD_GXP_RUNTIME:-${DEFAULT_LGA_RUNTIME}}"
-BUILD_CAMERA_RUNTIME="${BUILD_CAMERA_RUNTIME:-${DEFAULT_PIXEL_ACCEL_RUNTIME}}"
-BUILD_GPU_RUNTIME="${BUILD_GPU_RUNTIME:-${DEFAULT_PIXEL_ACCEL_RUNTIME}}"
-BUILD_SENSORS_RUNTIME="${BUILD_SENSORS_RUNTIME:-${DEFAULT_PIXEL_ACCEL_RUNTIME}}"
-BUILD_GNSS_RUNTIME="${BUILD_GNSS_RUNTIME:-${DEFAULT_PIXEL_ACCEL_RUNTIME}}"
 
 if [[ "${BOOTSTRAP_MODE}" == "auto" ]]; then
   if [[ "$(id -u)" -eq 0 ]]; then
@@ -232,13 +228,14 @@ if [[ -z "${MODULES_TAR}" ]]; then
 fi
 
 rm -rf "${ROOTFS_OUT}"
-mkdir -p "${ROOTFS_OUT}"
+mkdir -p "${ROOTFS_OUT}/debs"
 STAGE_DIR="$(mktemp -d "/tmp/headless-rootfs-${DEVICE}-XXXXXX")"
 CONF_STAGE="$(mktemp -d "/tmp/headless-conf-${DEVICE}-XXXXXX")"
-chmod 0755 "${CONF_STAGE}"
+DEB_STAGE="$(mktemp -d "/tmp/headless-debs-${DEVICE}-XXXXXX")"
+chmod 0755 "${CONF_STAGE}" "${DEB_STAGE}"
 TMP_RAW_IMG="${ROOTFS_OUT}/.rootfs-${DEVICE}.ext4.tmp"
 TMP_DOCKER_KEY=""
-trap 'rm -rf "${STAGE_DIR}" "${CONF_STAGE}" "${TPU_STAGE}" "${LM_STAGE}" "${VPU_STAGE}" "${GXP_STAGE}" "${CAMERA_STAGE}" "${GPU_STAGE}" "${SENSORS_STAGE}" "${GNSS_STAGE}" "${BTOP_STAGE}" "${TMP_RAW_IMG}" "${TMP_DOCKER_KEY}"' EXIT
+trap 'rm -rf "${STAGE_DIR}" "${CONF_STAGE}" "${DEB_STAGE}" "${TMP_RAW_IMG}" "${TMP_DOCKER_KEY}"' EXIT
 
 # Note: Debian trixie ships systemd-networkd inside systemd, and netplan.io renders
 # cloud-init v2 network-config (static IP + Wi-Fi) cleanly to networkd + wpa_supplicant.
@@ -293,25 +290,13 @@ fi
 
 EXTRA_MIRRORS=()
 DOCKER_HOOKS=()
-MODPROBE_HOOKS=()
-TPU_HOOKS=()
-LM_HOOKS=()
-VPU_HOOKS=()
-GXP_HOOKS=()
-CAMERA_HOOKS=()
-GPU_HOOKS=()
-SENSORS_HOOKS=()
-GNSS_HOOKS=()
-BTOP_HOOKS=()
+BTOP_VERIFY_HOOKS=()
 TPLG_HOOKS=()
 USER_GROUPS="sudo,dialout,plugdev,kvm,audio,video,render"
-ENABLE_SERVICES="systemd-networkd.service systemd-resolved.service systemd-timesyncd.service ssh.service avahi-daemon.service firstboot-setup.service mount-vendor.service mark-boot-ok.service usb-role.service charge-limit.service brownout-guard.service apt-repo-sync.service"
+ENABLE_SERVICES="systemd-networkd.service systemd-resolved.service systemd-timesyncd.service ssh.service avahi-daemon.service"
 DISABLE_SERVICES="${DISABLE_SERVICES:-}"
 DISABLE_SERVICE_HOOKS=()
 if [[ -n "${DISABLE_SERVICES}" ]]; then
-  DISABLE_SERVICE_HOOKS+=(
-    --customize-hook="chroot \"\$1\" systemctl disable ${DISABLE_SERVICES}"
-  )
   for dsvc in ${DISABLE_SERVICES}; do
     DISABLE_SERVICE_HOOKS+=(
       --customize-hook="test ! -e \"\$1/etc/systemd/system/multi-user.target.wants/${dsvc}\" && test ! -L \"\$1/etc/systemd/system/multi-user.target.wants/${dsvc}\""
@@ -319,29 +304,10 @@ if [[ -n "${DISABLE_SERVICES}" ]]; then
   done
 fi
 
-stage_device_config
-
-# Stage overlay archive, apt-repo-sync helper, and modules archive into 0755 CONF_STAGE
-# so mmdebstrap --mode=unshare hooks can read them even when REPO_ROOT / OUT_DIR sits
-# beneath a 0700 parent directory (e.g. ~/.t3/worktrees or a private $HOME).
-tar -C "${REPO_ROOT}/rootfs/overlay" --exclude='__pycache__' --exclude='*.pyc' -cf "${CONF_STAGE}/overlay.tar" .
-DEVICE_OVERLAY="${REPO_ROOT}/devices/${DEVICE}/overlay"
-if [[ -d "${DEVICE_OVERLAY}" ]]; then
-  tar -C "${DEVICE_OVERLAY}" --exclude='__pycache__' --exclude='*.pyc' -rf "${CONF_STAGE}/overlay.tar" .
-fi
-mapfile -t DEVICE_SERVICES < <(overlay_services "${DEVICE_OVERLAY}")
-for svc in "${DEVICE_SERVICES[@]}"; do
-  ENABLE_SERVICES="${ENABLE_SERVICES} ${svc}"
-done
-install -m 0755 "${REPO_ROOT}/rootfs/overlay/usr/local/sbin/apt-repo-sync" "${CONF_STAGE}/apt-repo-sync"
-install -m 0644 "${MODULES_TAR}" "${CONF_STAGE}/modules.tar.zst"
-chmod 0644 "${CONF_STAGE}/overlay.tar"
-
-if [[ -f "${CONF_STAGE}/90-headless-vendor-fw.conf" ]]; then
-  MODPROBE_HOOKS+=(
-    --customize-hook="install -d -m 0755 \"\$1/etc/modprobe.d\" && install -m 0644 '${CONF_STAGE}/90-headless-vendor-fw.conf' \"\$1/etc/modprobe.d/90-headless-vendor-fw.conf\""
-  )
-fi
+# Image-identity files (not owned by any .deb so upgrades never overwrite them).
+printf '%s\n' "${DISTRO}" > "${CONF_STAGE}/distro"
+printf '%s\n' "${DEFAULT_USER}" > "${CONF_STAGE}/factory-user"
+chmod 0644 "${CONF_STAGE}/distro" "${CONF_STAGE}/factory-user"
 
 if [[ "${INSTALL_DOCKER}" == "1" ]]; then
   # Keep public GPG key outside 0700 STAGE_DIR so mmdebstrap's unshared apt/hooks can read it.
@@ -371,122 +337,57 @@ if [[ "${INSTALL_DOCKER}" == "1" ]]; then
   )
 fi
 
-if [[ "${BUILD_TPU_RUNTIME}" == "1" ]]; then
-  # Build pure-bionic arm64 Tensor Edge TPU shims + worker from tools/tpu/ (zero Android blobs).
-  # Keep stage dir 0755 outside 0700 STAGE_DIR so mmdebstrap --mode=unshare hooks can read it.
-  TPU_STAGE="$(mktemp -d /tmp/headless-tpu-build-XXXXXX)"
-  chmod 0755 "${TPU_STAGE}"
-  bash "${REPO_ROOT}/tools/tpu/build.sh" "${TPU_STAGE}"
-  chmod 0755 "${TPU_STAGE}" "${TPU_STAGE}/shim"
-  TPU_HOOKS+=(
-    --customize-hook="install -d -m 0755 \"\$1/usr/local/lib/headless-tpu/shim\" && install -m 0755 '${TPU_STAGE}/headless-tpu-worker' \"\$1/usr/local/lib/headless-tpu/headless-tpu-worker\" && install -m 0755 '${TPU_STAGE}/shim/libedgetpu_client.google.so' \"\$1/usr/local/lib/headless-tpu/shim/libedgetpu_client.google.so\" && install -m 0755 '${TPU_STAGE}/shim/libmetrics_logger.so' \"\$1/usr/local/lib/headless-tpu/shim/libmetrics_logger.so\" && install -m 0755 '${TPU_STAGE}/shim/liblog.so' \"\$1/usr/local/lib/headless-tpu/shim/liblog.so\""
-  )
+# Build (or reuse prebuilt) native Debian .deb packages:
+#   headless-phone-system, headless-phone-device-<device>, headless-phone-kernel-<device>{,-<kver>}, and btop.
+echo "=== Building headless-phone Debian packages (version=${DEB_VERSION}, device=${DEVICE}) ==="
+if [[ -n "${SYSTEM_DEB_PATH}" ]]; then
+  test -f "${SYSTEM_DEB_PATH}" || { echo "ERROR: SYSTEM_DEB_PATH does not exist: ${SYSTEM_DEB_PATH}" >&2; exit 1; }
+  install -m 0644 "${SYSTEM_DEB_PATH}" "${DEB_STAGE}/$(basename "${SYSTEM_DEB_PATH}")"
+else
+  bash "${REPO_ROOT}/packages/system/build-deb.sh" \
+    --version "${DEB_VERSION}" \
+    --repo-url "${APT_REPO_URL}" \
+    --suite "${DEBIAN_SUITE}" \
+    "${DEB_STAGE}"
 fi
 
-if [[ "${BUILD_LM_RUNTIME}" == "1" ]]; then
-  # Build pure-bionic arm64 LiteRT-LM Tensor NPU runner + Binder-free shims from tools/lm/ (zero Android blobs).
-  LM_STAGE="$(mktemp -d /tmp/headless-lm-build-XXXXXX)"
-  chmod 0755 "${LM_STAGE}"
-  bash "${REPO_ROOT}/tools/lm/build.sh" "${LM_STAGE}"
-  chmod 0755 "${LM_STAGE}" "${LM_STAGE}/shim"
-  LM_HOOKS+=(
-    --customize-hook="install -d -m 0755 \"\$1/usr/local/lib/headless-lm/shim\" && install -m 0755 '${LM_STAGE}/headless-lm-worker' \"\$1/usr/local/lib/headless-lm/headless-lm-worker\" && for f in libedgetpu_client.google.so libbinder_ndk.so libandroid.so libnativewindow.so libEGL.so libGLESv2.so libGLESv3.so liblog.so libmetrics_logger.so; do install -m 0755 \"${LM_STAGE}/shim/\${f}\" \"\$1/usr/local/lib/headless-lm/shim/\${f}\"; done"
-  )
+if [[ -n "${DEVICE_DEB_PATH}" ]]; then
+  test -f "${DEVICE_DEB_PATH}" || { echo "ERROR: DEVICE_DEB_PATH does not exist: ${DEVICE_DEB_PATH}" >&2; exit 1; }
+  install -m 0644 "${DEVICE_DEB_PATH}" "${DEB_STAGE}/$(basename "${DEVICE_DEB_PATH}")"
+else
+  bash "${REPO_ROOT}/packages/device/build-deb.sh" \
+    --device "${DEVICE}" \
+    --version "${DEB_VERSION}" \
+    "${DEB_STAGE}"
 fi
 
-if [[ "${BUILD_VPU_RUNTIME}" == "1" ]]; then
-  # Build pure-bionic arm64 Tensor G5 Chips&Media WAVE6 VPU codec worker from tools/vpu/ (zero Android blobs).
-  VPU_STAGE="$(mktemp -d /tmp/headless-vpu-build-XXXXXX)"
-  chmod 0755 "${VPU_STAGE}"
-  bash "${REPO_ROOT}/tools/vpu/build.sh" "${VPU_STAGE}"
-  chmod 0755 "${VPU_STAGE}"
-  VPU_HOOKS+=(
-    --customize-hook="install -d -m 0755 \"\$1/usr/local/lib/headless-vpu\" && install -m 0755 '${VPU_STAGE}/headless-vpu-worker' \"\$1/usr/local/lib/headless-vpu/headless-vpu-worker\""
-  )
-fi
-
-if [[ "${BUILD_GXP_RUNTIME}" == "1" ]]; then
-  # Build pure-bionic arm64 Tensor G5 GXP Aurora DSP worker + shims from tools/gxp/ (zero Android blobs).
-  GXP_STAGE="$(mktemp -d /tmp/headless-gxp-build-XXXXXX)"
-  chmod 0755 "${GXP_STAGE}"
-  bash "${REPO_ROOT}/tools/gxp/build.sh" "${GXP_STAGE}"
-  chmod 0755 "${GXP_STAGE}" "${GXP_STAGE}/shim"
-  GXP_HOOKS+=(
-    --customize-hook="install -d -m 0755 \"\$1/usr/local/lib/headless-gxp/shim\" && install -m 0755 '${GXP_STAGE}/headless-gxp-worker' \"\$1/usr/local/lib/headless-gxp/headless-gxp-worker\" && install -m 0755 '${GXP_STAGE}/shim/libheadless_gxp_props.so' \"\$1/usr/local/lib/headless-gxp/shim/libheadless_gxp_props.so\" && install -m 0755 '${GXP_STAGE}/shim/gxp_metrics_logger.so' \"\$1/usr/local/lib/headless-gxp/shim/gxp_metrics_logger.so\""
-  )
-fi
-
-if [[ "${BUILD_CAMERA_RUNTIME}" == "1" ]]; then
-  # Build pure-bionic arm64 Pixel camera HAL shims + capture worker from tools/camera/ (zero Android blobs).
-  CAMERA_STAGE="$(mktemp -d /tmp/headless-camera-build-XXXXXX)"
-  chmod 0755 "${CAMERA_STAGE}"
-  bash "${REPO_ROOT}/tools/camera/build.sh" "${CAMERA_STAGE}"
-  chmod 0755 "${CAMERA_STAGE}" "${CAMERA_STAGE}/shim"
-  CAMERA_HOOKS+=(
-    --customize-hook="install -d -m 0755 \"\$1/usr/local/lib/headless-camera/shim\" && install -m 0755 '${CAMERA_STAGE}/headless-camera-worker' \"\$1/usr/local/lib/headless-camera/headless-camera-worker\" && install -m 0755 '${CAMERA_STAGE}/shim/usf_spectral_api.so' \"\$1/usr/local/lib/headless-camera/shim/usf_spectral_api.so\" && install -m 0755 '${CAMERA_STAGE}/shim/libheadless_catpipe_shim.so' \"\$1/usr/local/lib/headless-camera/shim/libheadless_catpipe_shim.so\""
-  )
-fi
-
-if [[ "${BUILD_GPU_RUNTIME}" == "1" ]]; then
-  # Build pure-bionic arm64 Mali-G78 MP20 OpenCL 3.0 worker from tools/gpu/ (zero Android blobs).
-  GPU_STAGE="$(mktemp -d /tmp/headless-gpu-build-XXXXXX)"
-  chmod 0755 "${GPU_STAGE}"
-  bash "${REPO_ROOT}/tools/gpu/build.sh" "${GPU_STAGE}"
-  chmod 0755 "${GPU_STAGE}"
-  GPU_HOOKS+=(
-    --customize-hook="install -d -m 0755 \"\$1/usr/local/lib/headless-gpu\" && install -m 0755 '${GPU_STAGE}/headless-gpu-worker' \"\$1/usr/local/lib/headless-gpu/headless-gpu-worker\""
-  )
-fi
-
-if [[ "${BUILD_SENSORS_RUNTIME}" == "1" ]]; then
-  # Build pure-bionic arm64 AoC Context Hub USF sensor worker + shim from tools/sensors/ (zero Android blobs).
-  SENSORS_STAGE="$(mktemp -d /tmp/headless-sensors-build-XXXXXX)"
-  chmod 0755 "${SENSORS_STAGE}"
-  bash "${REPO_ROOT}/tools/sensors/build.sh" "${SENSORS_STAGE}"
-  chmod 0755 "${SENSORS_STAGE}" "${SENSORS_STAGE}/shim"
-  SENSORS_HOOKS+=(
-    --customize-hook="install -d -m 0755 \"\$1/usr/local/lib/headless-sensors/shim\" && install -m 0755 '${SENSORS_STAGE}/headless-sensors-worker' \"\$1/usr/local/lib/headless-sensors/headless-sensors-worker\" && install -m 0755 '${SENSORS_STAGE}/shim/libheadless_nobinder.so' \"\$1/usr/local/lib/headless-sensors/shim/libheadless_nobinder.so\""
-  )
-fi
-
-if [[ "${BUILD_GNSS_RUNTIME}" == "1" ]]; then
-  # Build pure-bionic arm64 GNSS standalone shims (GS101 BCM47765 + Tensor G5 SLSI gnssd) from tools/gnss/ (zero Android blobs).
-  GNSS_STAGE="$(mktemp -d /tmp/headless-gnss-build-XXXXXX)"
-  chmod 0755 "${GNSS_STAGE}"
-  bash "${REPO_ROOT}/tools/gnss/build.sh" "${GNSS_STAGE}"
-  chmod 0755 "${GNSS_STAGE}" "${GNSS_STAGE}/shim"
-  GNSS_HOOKS+=(
-    --customize-hook="install -d -m 0755 \"\$1/usr/local/lib/headless-gnss/shim\" && for f in libheadless_gnss_stubs.so libcom.android.tethering.connectivity_native.so libcustomgnss.so libsitril-gps.so; do install -m 0755 \"${GNSS_STAGE}/shim/\${f}\" \"\$1/usr/local/lib/headless-gnss/shim/\${f}\"; done"
-  )
+if [[ -n "${KERNEL_DEB_DIR}" ]]; then
+  test -d "${KERNEL_DEB_DIR}" || { echo "ERROR: KERNEL_DEB_DIR does not exist: ${KERNEL_DEB_DIR}" >&2; exit 1; }
+  cp -a "${KERNEL_DEB_DIR}/headless-phone-kernel-${DEVICE}"*.deb "${DEB_STAGE}/"
+else
+  bash "${REPO_ROOT}/packages/kernel/build-deb.sh" \
+    --device "${DEVICE}" \
+    --boot-dir "${OUT_DIR}/boot" \
+    --version "${DEB_VERSION}" \
+    "${DEB_STAGE}"
 fi
 
 if [[ "${INSTALL_BTOP}" == "1" ]]; then
-  # Build (or reuse prebuilt) Pixel-aware arm64 btop .deb and bake it into fresh rootfs images.
-  BTOP_STAGE="$(mktemp -d /tmp/headless-btop-stage-XXXXXX)"
-  chmod 0755 "${BTOP_STAGE}"
   if [[ -n "${BTOP_DEB_PATH}" ]]; then
-    if [[ ! -f "${BTOP_DEB_PATH}" ]]; then
-      echo "ERROR: BTOP_DEB_PATH does not exist: ${BTOP_DEB_PATH}" >&2
-      exit 1
-    fi
-    install -m 0644 "${BTOP_DEB_PATH}" "${BTOP_STAGE}/btop.deb"
+    test -f "${BTOP_DEB_PATH}" || { echo "ERROR: BTOP_DEB_PATH does not exist: ${BTOP_DEB_PATH}" >&2; exit 1; }
+    install -m 0644 "${BTOP_DEB_PATH}" "${DEB_STAGE}/btop_${BTOP_DEB_VERSION}_arm64.deb"
   else
-    bash "${REPO_ROOT}/packages/btop/build-deb.sh" "${BTOP_STAGE}"
-    BUILT_BTOP_DEB="${BTOP_STAGE}/btop_${BTOP_DEB_VERSION}_arm64.deb"
-    if [[ ! -f "${BUILT_BTOP_DEB}" ]]; then
-      echo "ERROR: expected built btop .deb missing: ${BUILT_BTOP_DEB}" >&2
+    bash "${REPO_ROOT}/packages/btop/build-deb.sh" "${DEB_STAGE}"
+    test -f "${DEB_STAGE}/btop_${BTOP_DEB_VERSION}_arm64.deb" || {
+      echo "ERROR: expected built btop .deb missing: ${DEB_STAGE}/btop_${BTOP_DEB_VERSION}_arm64.deb" >&2
       exit 1
-    fi
-    install -m 0644 "${BUILT_BTOP_DEB}" "${BTOP_STAGE}/btop.deb"
+    }
   fi
-  chmod 0644 "${BTOP_STAGE}/btop.deb"
-  BTOP_DEB_SHA256="$(sha256sum "${BTOP_STAGE}/btop.deb" | awk '{print $1}')"
+  BTOP_DEB_SHA256="$(sha256sum "${DEB_STAGE}/btop_${BTOP_DEB_VERSION}_arm64.deb" | awk '{print $1}')"
   printf '%s  btop_%s_arm64.deb\n' "${BTOP_DEB_SHA256}" "${BTOP_DEB_VERSION}" > "${ROOTFS_OUT}/btop-deb.sha256"
   chmod 0644 "${ROOTFS_OUT}/btop-deb.sha256"
-  BTOP_HOOKS+=(
-    --customize-hook="install -m 0644 '${BTOP_STAGE}/btop.deb' \"\$1/tmp/headless-btop.deb\" && chroot \"\$1\" dpkg -i /tmp/headless-btop.deb && rm -f \"\$1/tmp/headless-btop.deb\""
+  BTOP_VERIFY_HOOKS+=(
     --customize-hook="test \"\$(chroot \"\$1\" dpkg-query -W -f='\${Version}' btop)\" = '${BTOP_DEB_VERSION}'"
-    --customize-hook="audit_out=\"\$(chroot \"\$1\" dpkg --audit)\" && test -z \"\${audit_out}\""
   )
 fi
 
@@ -508,37 +409,10 @@ if [[ -n "${AUDIOREACH_TPLG_BUILD:-}" ]]; then
   )
 fi
 
-SYSTEM_BUNDLE_ARGS=(
-  --device "${DEVICE}"
-  --overlay-dir "${REPO_ROOT}/rootfs/overlay"
-  --conf-stage "${CONF_STAGE}"
-  --output-tar "${ROOTFS_OUT}/headless-phone-system-${DEVICE}.tar.zst"
-  --output-manifest "${CONF_STAGE}/installed-system-manifest.json"
-)
-if [[ -d "${DEVICE_OVERLAY}" ]]; then
-  SYSTEM_BUNDLE_ARGS+=(--extra-overlay-dir "${DEVICE_OVERLAY}")
-fi
-for svc in "${DEVICE_SERVICES[@]}"; do
-  SYSTEM_BUNDLE_ARGS+=(--enable-service "${svc}")
-done
-if [[ -n "${HEADLESS_VERSION:-}" ]]; then
-  SYSTEM_BUNDLE_ARGS+=(--version "${HEADLESS_VERSION}")
-fi
-if [[ -n "${GITHUB_SHA:-}" ]]; then
-  SYSTEM_BUNDLE_ARGS+=(--git-sha "${GITHUB_SHA}")
-fi
-if [[ -n "${TPU_STAGE}" ]]; then SYSTEM_BUNDLE_ARGS+=(--tpu-stage "${TPU_STAGE}"); fi
-if [[ -n "${LM_STAGE}" ]]; then SYSTEM_BUNDLE_ARGS+=(--lm-stage "${LM_STAGE}"); fi
-if [[ -n "${VPU_STAGE}" ]]; then SYSTEM_BUNDLE_ARGS+=(--vpu-stage "${VPU_STAGE}"); fi
-if [[ -n "${GXP_STAGE}" ]]; then SYSTEM_BUNDLE_ARGS+=(--gxp-stage "${GXP_STAGE}"); fi
-if [[ -n "${CAMERA_STAGE}" ]]; then SYSTEM_BUNDLE_ARGS+=(--camera-stage "${CAMERA_STAGE}"); fi
-if [[ -n "${GPU_STAGE}" ]]; then SYSTEM_BUNDLE_ARGS+=(--gpu-stage "${GPU_STAGE}"); fi
-if [[ -n "${SENSORS_STAGE}" ]]; then SYSTEM_BUNDLE_ARGS+=(--sensors-stage "${SENSORS_STAGE}"); fi
-if [[ -n "${GNSS_STAGE}" ]]; then SYSTEM_BUNDLE_ARGS+=(--gnss-stage "${GNSS_STAGE}"); fi
-
-echo "=== Packaging headless-phone-system-${DEVICE}.tar.zst OTA bundle ==="
-python3 "${REPO_ROOT}/rootfs/build_system_bundle.py" "${SYSTEM_BUNDLE_ARGS[@]}"
-chmod 0644 "${CONF_STAGE}/installed-system-manifest.json"
+chmod 0644 "${DEB_STAGE}/"*.deb
+cp -a "${DEB_STAGE}/"*.deb "${ROOTFS_OUT}/debs/"
+(cd "${ROOTFS_OUT}/debs" && LC_ALL=C sha256sum *.deb > SHA256SUMS.txt)
+chmod 0644 "${ROOTFS_OUT}/debs/SHA256SUMS.txt"
 
 PKG_CSV="$(IFS=,; echo "${PACKAGES[*]}")"
 
@@ -549,34 +423,26 @@ mmdebstrap \
   --variant=minbase \
   --components="main,non-free-firmware" \
   --include="${PKG_CSV}" \
-  --customize-hook="set -eu; tar --keep-directory-symlink --no-same-owner --no-same-permissions -C \"\$1\" -xf '${CONF_STAGE}/overlay.tar'; for d in \"\$1/etc/headless-phone\" \"\$1/etc/cloud/cloud.cfg.d\" \"\$1/etc/ssh/sshd_config.d\" \"\$1/etc/sysctl.d\" \"\$1/etc/systemd\" \"\$1/etc/tmpfiles.d\" \"\$1/etc/udev/rules.d\" \"\$1/etc/modules-load.d\" \"\$1/etc/modprobe.d\"; do if [ -d \"\$d\" ]; then find \"\$d\" -type f -exec chmod 0644 {} +; fi; done; bash '${CONF_STAGE}/apt-repo-sync' --root \"\$1\"" \
-  --customize-hook="install -d -m 0755 \"\$1/etc/headless-phone\" && install -m 0644 '${CONF_STAGE}/distro' \"\$1/etc/headless-phone/distro\" && install -m 0644 '${CONF_STAGE}/device' \"\$1/etc/headless-phone/device\" && install -m 0644 '${CONF_STAGE}/factory-user' \"\$1/etc/headless-phone/factory-user\" && install -m 0644 '${CONF_STAGE}/device.conf' \"\$1/etc/headless-phone/device.conf\" && install -m 0644 '${CONF_STAGE}/bootctrl.conf' \"\$1/etc/headless-phone/bootctrl.conf\" && install -m 0644 '${CONF_STAGE}/vendor.conf' \"\$1/etc/headless-phone/vendor.conf\"" \
+  --customize-hook="install -d -m 0755 \"\$1/etc/headless-phone\" && install -m 0644 '${CONF_STAGE}/distro' \"\$1/etc/headless-phone/distro\" && install -m 0644 '${CONF_STAGE}/factory-user' \"\$1/etc/headless-phone/factory-user\"" \
   --customize-hook="printf '%s\n' 'headless-phone' > \"\$1/etc/hostname\"" \
-  --customize-hook="tar --keep-directory-symlink --zstd -xf '${CONF_STAGE}/modules.tar.zst' -C \"\$1\"" \
   --customize-hook="chroot \"\$1\" sh -c 'for g in plugdev kvm audio video render; do getent group \"\$g\" >/dev/null || groupadd -r \"\$g\"; done; useradd -m -s /bin/bash -G ${USER_GROUPS} \"${DEFAULT_USER}\"'" \
   --customize-hook="printf '%s:%s\n' '${DEFAULT_USER}' '${DEFAULT_PASS}' | chroot \"\$1\" chpasswd" \
   --customize-hook="printf '%s ALL=(ALL) NOPASSWD:ALL\n' '${DEFAULT_USER}' > \"\$1/etc/sudoers.d/90-headless-phone\" && chmod 0440 \"\$1/etc/sudoers.d/90-headless-phone\"" \
   --customize-hook="chroot \"\$1\" passwd -l root" \
-  --customize-hook="chmod 0644 \"\$1/usr/local/lib/\"headless_*.py && find \"\$1/usr/local/bin\" \"\$1/usr/local/sbin\" -maxdepth 1 -type f -exec chmod 0755 {} + && ln -sf /usr/local/sbin/cloud-init-lite \"\$1/usr/local/bin/cloud-init\" && install -d -m 0755 \"\$1/var/lib/headless-phone\" && install -m 0644 '${CONF_STAGE}/installed-system-manifest.json' \"\$1/var/lib/headless-phone/installed-system-manifest.json\"" \
+  --customize-hook="install -d -m 0755 \"\$1/tmp/headless-debs\" && cp '${DEB_STAGE}/'*.deb \"\$1/tmp/headless-debs/\" && chroot \"\$1\" sh -c 'HEADLESS_SKIP_BOOT_FLASH=1 exec dpkg -i /tmp/headless-debs/*.deb' && rm -rf \"\$1/tmp/headless-debs\"" \
+  --customize-hook="audit_out=\"\$(chroot \"\$1\" dpkg --audit)\" && test -z \"\${audit_out}\"" \
+  --customize-hook="test \"\$(chroot \"\$1\" dpkg-query -W -f='\${Version}' headless-phone-system)\" = '${DEB_VERSION}'" \
+  --customize-hook="test \"\$(chroot \"\$1\" dpkg-query -W -f='\${Version}' headless-phone-device-${DEVICE})\" = '${DEB_VERSION}'" \
+  --customize-hook="test \"\$(chroot \"\$1\" dpkg-query -W -f='\${Version}' headless-phone-kernel-${DEVICE})\" = '${DEB_VERSION}'" \
   --customize-hook="rm -f \"\$1/etc/ssh/ssh_host_\"*_key \"\$1/etc/ssh/ssh_host_\"*_key.pub" \
   --customize-hook="rm -f \"\$1/etc/machine-id\" \"\$1/var/lib/dbus/machine-id\" && : > \"\$1/etc/machine-id\"" \
   --customize-hook="install -d -m 0700 -o 0 -g 0 \"\$1/var/lib/cloud/seed/nocloud\"" \
   --customize-hook="chroot \"\$1\" systemctl enable ${ENABLE_SERVICES}" \
-  --customize-hook="chroot \"\$1\" systemctl mask systemd-backlight@.service" \
   "${DISABLE_SERVICE_HOOKS[@]}" \
   --customize-hook="ln -sf /run/systemd/resolve/stub-resolv.conf \"\$1/etc/resolv.conf\"" \
   --customize-hook="printf 'deb [signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] %s %s main non-free-firmware\ndeb [signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] %s %s-updates main non-free-firmware\ndeb [signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] https://security.debian.org/debian-security %s-security main non-free-firmware\n' '${DEBIAN_MIRROR}' '${DEBIAN_SUITE}' '${DEBIAN_MIRROR}' '${DEBIAN_SUITE}' '${DEBIAN_SUITE}' > \"\$1/etc/apt/sources.list\" && chmod 0644 \"\$1/etc/apt/sources.list\"" \
-  "${MODPROBE_HOOKS[@]}" \
   "${DOCKER_HOOKS[@]}" \
-  "${TPU_HOOKS[@]}" \
-  "${LM_HOOKS[@]}" \
-  "${VPU_HOOKS[@]}" \
-  "${GXP_HOOKS[@]}" \
-  "${CAMERA_HOOKS[@]}" \
-  "${GPU_HOOKS[@]}" \
-  "${SENSORS_HOOKS[@]}" \
-  "${GNSS_HOOKS[@]}" \
-  "${BTOP_HOOKS[@]}" \
+  "${BTOP_VERIFY_HOOKS[@]}" \
   "${TPLG_HOOKS[@]}" \
   --customize-hook="test -L \"\$1/lib\" && chroot \"\$1\" test -e /lib/ld-linux-aarch64.so.1 && chroot \"\$1\" sh -c 'ls /lib/modules/*/modules.dep >/dev/null'" \
   --customize-hook="test ! -s \"\$1/etc/machine-id\"" \
@@ -585,9 +451,10 @@ mmdebstrap \
   --customize-hook="test \"\$(readlink \"\$1/etc/systemd/system/sysinit.target.wants/systemd-timesyncd.service\")\" = /usr/lib/systemd/system/systemd-timesyncd.service" \
   --customize-hook="test \"\$(readlink \"\$1/etc/systemd/system/dbus-org.freedesktop.timesync1.service\")\" = /usr/lib/systemd/system/systemd-timesyncd.service" \
   --customize-hook="test ! -e \"\$1/etc/systemd/system/sysinit.target.wants/systemd-time-wait-sync.service\" && test ! -L \"\$1/etc/systemd/system/sysinit.target.wants/systemd-time-wait-sync.service\"" \
-  --customize-hook="test \"\$(readlink \"\$1/usr/local/bin/cloud-init\")\" = /usr/local/sbin/cloud-init-lite" \
-  --customize-hook="test -x \"\$1/usr/local/sbin/os-upgrade\" && test -x \"\$1/usr/local/sbin/brownout-guard\"" \
-  --customize-hook="test -s \"\$1/var/lib/headless-phone/installed-system-manifest.json\"" \
+  --customize-hook="test \"\$(readlink \"\$1/usr/bin/cloud-init\")\" = /usr/sbin/cloud-init-lite" \
+  --customize-hook="test -x \"\$1/usr/sbin/boot-ctl\" && test -x \"\$1/usr/sbin/brownout-guard\"" \
+  --customize-hook="test ! -e \"\$1/usr/sbin/os-upgrade\" && test ! -e \"\$1/usr/local/sbin/os-upgrade\"" \
+  --customize-hook="test -f \"\$1/usr/share/keyrings/headless-phone.asc\" && test -f \"\$1/etc/apt/sources.list.d/headless-phone.sources\"" \
   "${DEBIAN_SUITE}" \
   "${STAGE_DIR}/rootfs.tar" \
   "${DEBIAN_MIRROR}" \

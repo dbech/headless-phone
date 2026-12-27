@@ -95,10 +95,16 @@ describe("Cloudflare Pages Functions: /api/releases & /api/releases/:tag/:asset"
     );
   });
 
-  it("groups Arch and Debian images with the same boot bundle and license documents", async () => {
+  it("groups Arch and Debian images with the same boot bundle, source archives, and license documents", async () => {
     const names = [
-      "headless-phone-boot-xun.tar.zst", "userdata-xun-arch.simg.zst",
-      "userdata-xun.simg.zst", "SOURCES-AND-LICENSES-rootfs-xun-arch.txt",
+      "headless-phone-boot-xun.tar.zst",
+      "userdata-xun-arch.simg.zst",
+      "userdata-xun.simg.zst",
+      "SOURCES-AND-LICENSES-rootfs-xun-arch.txt",
+      "e2fsprogs-source-xun.tar.zst",
+      "rootfs-debian-source-xun.tar",
+      "rootfs-arch-source-xun.tar",
+      "rootfs-arch-source-xun-part01.tar",
     ];
     const assets = names.map((name, id) => ({
       name, id, size: 512, updated_at: "2026-12-01T00:00:00Z", browser_download_url: "https://example.org/" + name,
@@ -115,6 +121,7 @@ describe("Cloudflare Pages Functions: /api/releases & /api/releases/:tag/:asset"
     expect(bundle.archRootfs?.name).toBe(names[1]);
     expect(bundle.rootfs?.name).toBe(names[2]);
     expect(bundle.licenseDocs.map((a) => a.name)).toEqual([names[3]]);
+    expect(bundle.sourceArchives.map((a) => a.name)).toEqual(names.slice(4));
     const device = buildDeviceProfile("xun", { SUPPORTED_DISTROS: "debian arch" });
     const selection = createInitialImageSelection();
     selection.selectedDistro = "arch";

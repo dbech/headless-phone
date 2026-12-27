@@ -76,7 +76,8 @@ export interface NormalizedRelease {
 const BOOT_RE = /^headless-phone-boot-([a-z0-9_-]+)\.tar\.zst$/;
 const ROOTFS_RE = /^userdata-([a-z0-9_-]+?)(-arch)?\.simg\.zst$/;
 const LICENSE_RE = /^SOURCES-AND-LICENSES-(?:boot|rootfs)-([a-z0-9_-]+?)(?:-arch)?\.txt$/;
-const SOURCE_RE = /^(?:kernel-source|busybox-source|rootfs-debian-source)-([a-z0-9_-]+)\.tar(?:\.zst)?$/;
+const SOURCE_RE =
+  /^(?:kernel-source|busybox-source|e2fsprogs-source|rootfs-debian-source|rootfs-arch-source)-([a-z0-9_-]+?)(?:-part\d+)?\.tar(?:\.zst)?$/;
 
 function toProxyAsset(tag: string, a: GitHubReleaseAsset): NormalizedAsset {
   const updatedMs = Date.parse(a.updated_at);

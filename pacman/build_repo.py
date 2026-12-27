@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Build, carry forward, fetch-verify, and GPG-sign a static Arch Linux Pacman repository.
 
-Produces a standard static Pacman repository layout suitable for GitHub Pages
-(https://dbech.github.io/headless-phone/pacman/) without symlinks or host
+Produces a standard static Pacman repository layout suitable for Cloudflare R2
+(https://repo.headless-phone.funnyhat.club/pacman/) without symlinks or host
 `repo-add` dependencies:
 
     <output_dir>/
@@ -368,28 +368,112 @@ def read_arch_package(pkg_path: pathlib.Path) -> tuple[dict[str, Any], bytes]:
     tar_bytes = _open_pkg_tar_bytes(pkg_path, pkg_bytes)
     pkginfo_text: str | None = None
     files: list[str] = []
+    seen_files: set[str] = set()
+    seen_dirs: set[str] = set()
+    module_entries_by_kver: dict[str, dict[str, bytes]] = {}
+    stamp_raw_by_kver: dict[str, str] = {}
+    ko_stamp_raw_by_kver: dict[str, str] = {}
 
     with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:") as tf:
         for member in tf.getmembers():
-            raw_name = member.name.lstrip("/")
-            if raw_name.startswith("./"):
-                raw_name = raw_name[2:]
-            raw_name = raw_name.rstrip("/")
-            if not raw_name or raw_name == ".":
+            if "\x00" in member.name:
+                raise ValueError(f"unsafe NUL byte in archive member path in {pkg_path.name}: {member.name!r}")
+            raw_parts = member.name.split("/")
+            if ".." in raw_parts:
+                raise ValueError(f"unsafe path traversal member in {pkg_path.name}: {member.name!r}")
+            parts = [seg for seg in raw_parts if seg and seg != "."]
+            if not parts:
                 continue
-            if raw_name == ".PKGINFO":
+            norm_name = "/".join(parts)
+            if norm_name == ".PKGINFO":
                 if not member.isfile():
                     raise ValueError(f".PKGINFO inside {pkg_path.name} must be a regular file")
+                if pkginfo_text is not None:
+                    raise ValueError(f"duplicate .PKGINFO inside {pkg_path.name}")
                 f = tf.extractfile(member)
                 if f is not None:
                     pkginfo_text = f.read().decode("utf-8", errors="strict")
                 continue
-            if raw_name in _PKG_META_FILES and "/" not in raw_name:
+            if norm_name in _PKG_META_FILES and len(parts) == 1:
                 continue
             if member.isdir():
-                files.append(raw_name + "/")
-            else:
-                files.append(raw_name)
+                if norm_name in seen_files or norm_name in seen_dirs:
+                    raise ValueError(
+                        f"duplicate or colliding archive directory in {pkg_path.name}: {norm_name!r}"
+                    )
+                seen_dirs.add(norm_name)
+                files.append(norm_name + "/")
+                if parts[:3] == ["usr", "lib", "modules"] and len(parts) >= 4:
+                    module_entries_by_kver.setdefault(parts[3], {})
+                continue
+            if norm_name in seen_files or norm_name in seen_dirs:
+                raise ValueError(f"duplicate or colliding archive entry in {pkg_path.name}: {norm_name!r}")
+            seen_files.add(norm_name)
+            files.append(norm_name)
+            if parts[:3] == ["usr", "lib", "modules"]:
+                if len(parts) < 5:
+                    raise ValueError(
+                        f"unexpected top-level entry under usr/lib/modules/ in {pkg_path.name}: {norm_name!r}"
+                    )
+                kver = parts[3]
+                rel = "/".join(parts[4:])
+                kver_map = module_entries_by_kver.setdefault(kver, {})
+                if member.issym():
+                    kver_map[rel] = b"L\0" + rel.encode("utf-8") + b"\0" + member.linkname.encode("utf-8") + b"\0"
+                elif member.isfile():
+                    mf = tf.extractfile(member)
+                    data = mf.read() if mf is not None else b""
+                    kver_map[rel] = (
+                        b"F\0"
+                        + rel.encode("utf-8")
+                        + b"\0"
+                        + hashlib.sha256(data).hexdigest().encode("ascii")
+                        + b"\0"
+                    )
+                else:
+                    raise ValueError(
+                        f"unsupported non-file/non-symlink module entry in {pkg_path.name}: {norm_name!r}"
+                    )
+            elif (
+                len(parts) == 6
+                and parts[:4] == ["usr", "lib", "headless-phone", "boot"]
+                and parts[5] in ("modules.sha256", "modules-ko.sha256")
+            ):
+                stamp_name = parts[5]
+                if not member.isfile():
+                    raise ValueError(f"{stamp_name} inside {pkg_path.name} must be a regular file")
+                if member.size > 128:
+                    raise ValueError(
+                        f"{stamp_name} inside {pkg_path.name} exceeds maximum size ({member.size} bytes)"
+                    )
+                kver = parts[4]
+                target_map = stamp_raw_by_kver if stamp_name == "modules.sha256" else ko_stamp_raw_by_kver
+                if kver in target_map:
+                    raise ValueError(f"duplicate {stamp_name} entry in {pkg_path.name}: {norm_name!r}")
+                mf = tf.extractfile(member)
+                raw_stamp_bytes = mf.read(129) if mf is not None else b""
+                if len(raw_stamp_bytes) > 128:
+                    raise ValueError(f"{stamp_name} inside {pkg_path.name} exceeds maximum size")
+                try:
+                    target_map[kver] = raw_stamp_bytes.decode("utf-8", errors="strict")
+                except UnicodeDecodeError as exc:
+                    raise ValueError(f"{stamp_name} inside {pkg_path.name} is not valid UTF-8") from exc
+
+    if seen_files:
+        all_parent_prefixes: set[str] = set()
+        for p in seen_files | seen_dirs:
+            cur = p
+            while "/" in cur:
+                cur = cur.rsplit("/", 1)[0]
+                if cur in all_parent_prefixes:
+                    break
+                all_parent_prefixes.add(cur)
+        colliding_parents = seen_files & all_parent_prefixes
+        if colliding_parents:
+            raise ValueError(
+                f"archive path collides between non-directory and parent directory in {pkg_path.name}: "
+                f"{sorted(colliding_parents)[0]!r}"
+            )
 
     if pkginfo_text is None:
         raise ValueError(f".PKGINFO missing inside {pkg_path.name}")
@@ -407,12 +491,89 @@ def read_arch_package(pkg_path: pathlib.Path) -> tuple[dict[str, Any], bytes]:
             f"package filename {pkg_path.name!r} does not match .PKGINFO metadata ({expected_prefix}[.zst|.gz|.xz])"
         )
 
+    is_kernel_pkg = info["pkgname"].startswith("headless-phone-kernel-")
+    if is_kernel_pkg and any(
+        p.startswith("lib/modules/") or p.startswith("lib/headless-phone/boot/") or p in ("lib/modules", "lib/headless-phone/boot")
+        for p in files
+    ):
+        raise ValueError(
+            f"kernel package {pkg_path.name} must install under usr/lib/, not unmerged lib/"
+        )
+    has_boot_or_mod_files = any(
+        p.startswith("usr/lib/modules/")
+        or p.startswith("usr/lib/headless-phone/boot/")
+        or p in ("usr/lib/modules", "usr/lib/headless-phone/boot")
+        for p in files
+    )
+    is_genuine_metapackage = (
+        is_kernel_pkg
+        and bool(_KERNEL_META_PKG_RE.match(info["pkgname"]))
+        and not has_boot_or_mod_files
+    )
+    is_versioned_kernel = is_kernel_pkg and not is_genuine_metapackage
+    modules_sha256 = ""
+    if is_versioned_kernel:
+        if info["arch"] == "any":
+            raise ValueError(
+                f"versioned kernel package {pkg_path.name} must target a concrete architecture, not 'any'"
+            )
+        if len(module_entries_by_kver) != 1:
+            raise ValueError(
+                f"versioned kernel package {pkg_path.name} must contain exactly one usr/lib/modules/<kver>/ tree "
+                f"(found {sorted(module_entries_by_kver.keys())})"
+            )
+        kver, kver_entries = next(iter(module_entries_by_kver.items()))
+        if not kver_entries:
+            raise ValueError(f"versioned kernel package {pkg_path.name} has empty usr/lib/modules/{kver}/ tree")
+        if not _KVER_RE.fullmatch(kver):
+            raise ValueError(f"versioned kernel package {pkg_path.name} has invalid kernel release {kver!r}")
+        expected_kver_suffix = re.sub(r"[^a-z0-9.+-]+", "-", kver.lower()).strip("-")
+        km = _KERNEL_VERSIONED_PKG_RE.match(info["pkgname"])
+        if km is None or km.group(2) != expected_kver_suffix:
+            raise ValueError(
+                f"versioned kernel package {pkg_path.name} pkgname {info['pkgname']!r} does not match "
+                f"archived kernel release {kver!r} (expected suffix {expected_kver_suffix!r})"
+            )
+        h_all = hashlib.sha256()
+        h_ko = hashlib.sha256()
+        for rel in sorted(kver_entries.keys()):
+            entry_bytes = kver_entries[rel]
+            h_all.update(entry_bytes)
+            if rel.endswith((".ko", ".ko.gz", ".ko.xz", ".ko.zst")):
+                h_ko.update(entry_bytes)
+        computed_sha = h_all.hexdigest()
+        computed_ko_sha = h_ko.hexdigest()
+        for stamp_name, stamp_map, expected_sha in (
+            ("modules.sha256", stamp_raw_by_kver, computed_sha),
+            ("modules-ko.sha256", ko_stamp_raw_by_kver, computed_ko_sha),
+        ):
+            if set(stamp_map.keys()) != {kver}:
+                raise ValueError(
+                    f"versioned kernel package {pkg_path.name} is missing usr/lib/headless-phone/boot/{kver}/{stamp_name} "
+                    f"(found stamps for {sorted(stamp_map.keys())})"
+                )
+            raw_stamp = stamp_map[kver]
+            if not re.fullmatch(r"[0-9a-fA-F]{64}\r?\n?", raw_stamp):
+                raise ValueError(
+                    f"versioned kernel package {pkg_path.name} has malformed {stamp_name}: {raw_stamp!r}"
+                )
+            stamp_sha = raw_stamp.strip().lower()
+            if stamp_sha != expected_sha:
+                raise ValueError(
+                    f"versioned kernel package {pkg_path.name} {stamp_name} ({stamp_sha}) "
+                    f"does not match archived usr/lib/modules/{kver}/ tree ({expected_sha})"
+                )
+        modules_sha256 = computed_sha
+
     hashes = compute_hashes(pkg_bytes)
     info["filename"] = pkg_path.name
     info["csize"] = len(pkg_bytes)
     info["md5sum"] = hashes["md5"]
     info["sha256sum"] = hashes["sha256"]
     info["files"] = sorted(set(files))
+    if is_versioned_kernel:
+        info["is_versioned_kernel"] = True
+        info["modules_sha256"] = modules_sha256
     return info, pkg_bytes
 
 
@@ -756,6 +917,133 @@ def verify_detached_signature(
             )
 
 
+def sign_clearsigned_text(
+    payload_text: str,
+    *,
+    gpg_key_id: str | None,
+    gpg_homedir: pathlib.Path | None,
+    gpg_passphrase_file: pathlib.Path | None,
+    label: str = "InRelease",
+) -> bytes:
+    """Create a GPG clearsigned document (single atomic commit marker)."""
+    gpg = shutil.which("gpg")
+    if not gpg:
+        raise RuntimeError("gpg not found on PATH")
+    with tempfile.TemporaryDirectory(prefix="pacman-clearsign-gpg-") as tmp:
+        os.chmod(tmp, 0o700)
+        tmp_dir = pathlib.Path(tmp)
+        in_path = tmp_dir / "payload.txt"
+        out_path = tmp_dir / "InRelease"
+        in_path.write_text(payload_text, encoding="utf-8", newline="\n")
+
+        cmd = [gpg, "--batch", "--yes", "--no-tty", "--digest-algo", "SHA256"]
+        if gpg_homedir is not None:
+            cmd.extend(["--homedir", str(gpg_homedir)])
+        if gpg_key_id:
+            cmd.extend(["--local-user", gpg_key_id])
+        if gpg_passphrase_file is not None:
+            cmd.extend(["--pinentry-mode", "loopback", "--passphrase-file", str(gpg_passphrase_file)])
+        cmd.extend(["--clearsign", "--output", str(out_path), str(in_path)])
+
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        if proc.returncode != 0 or not out_path.is_file():
+            raise RuntimeError(f"gpg clearsign failed for {label}: {proc.stderr.strip() or proc.stdout.strip()}")
+        return out_path.read_bytes()
+
+
+def verify_and_extract_inrelease(
+    inrelease_bytes: bytes,
+    public_key_bytes: bytes,
+    *,
+    expected_fpr: str,
+    repo_name: str,
+    arch: str,
+) -> dict[str, Any]:
+    """Verify a clearsigned Pacman InRelease commit marker and return its validated JSON body."""
+    inrel_stripped = inrelease_bytes.strip()
+    if (
+        not inrel_stripped.startswith(b"-----BEGIN PGP SIGNED MESSAGE-----")
+        or not inrel_stripped.endswith(b"-----END PGP SIGNATURE-----")
+        or inrelease_bytes.count(b"-----BEGIN PGP SIGNED MESSAGE-----") != 1
+        or inrelease_bytes.count(b"-----END PGP SIGNATURE-----") != 1
+    ):
+        raise RuntimeError("InRelease must contain a single PGP clearsigned block with no unsigned wrapper text")
+    gpg = shutil.which("gpg")
+    if not gpg:
+        raise RuntimeError("gpg not found on PATH for InRelease verification")
+    with tempfile.TemporaryDirectory(prefix="pacman-verify-inrel-") as tmp:
+        os.chmod(tmp, 0o700)
+        tmp_dir = pathlib.Path(tmp)
+        key_file = tmp_dir / "pub.asc"
+        inrel_file = tmp_dir / "InRelease"
+        out_file = tmp_dir / "payload.json"
+        key_file.write_bytes(public_key_bytes)
+        inrel_file.write_bytes(inrelease_bytes)
+
+        imp = subprocess.run(
+            [gpg, "--batch", "--no-tty", "--homedir", tmp, "--import", str(key_file)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if imp.returncode != 0:
+            raise RuntimeError(f"failed to import public key for InRelease: {imp.stderr.strip()}")
+
+        dec = subprocess.run(
+            [
+                gpg,
+                "--batch",
+                "--no-tty",
+                "--homedir",
+                tmp,
+                "--status-fd",
+                "1",
+                "--output",
+                str(out_file),
+                "--decrypt",
+                str(inrel_file),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if dec.returncode != 0 or not out_file.is_file():
+            raise RuntimeError(f"InRelease signature verification failed: {dec.stderr.strip()}")
+        validsig_lines = [ln for ln in dec.stdout.splitlines() if ln.startswith("[GNUPG:] VALIDSIG ")]
+        if not validsig_lines:
+            raise RuntimeError("InRelease verification missing VALIDSIG status")
+        parts = validsig_lines[0].split()
+        want = expected_fpr.strip().upper()
+        sig_fpr = parts[2].upper() if len(parts) > 2 else ""
+        primary_fpr = parts[11].upper() if len(parts) > 11 else sig_fpr
+        if want not in (sig_fpr, primary_fpr):
+            raise RuntimeError(f"InRelease signed by {primary_fpr} (sig {sig_fpr}), expected {want}")
+
+        try:
+            doc = json.loads(out_file.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, ValueError) as exc:
+            raise RuntimeError(f"signed InRelease payload is not valid JSON: {exc}") from exc
+        if (
+            not isinstance(doc, dict)
+            or type(doc.get("schema_version")) is not int
+            or doc["schema_version"] != 1
+            or doc.get("repo_name") != repo_name
+            or doc.get("arch") != arch
+        ):
+            raise RuntimeError("signed InRelease metadata mismatch")
+        for key in ("db", "db_sig", "manifest", "manifest_sig"):
+            sha = doc.get(f"{key}_sha256")
+            sz = doc.get(f"{key}_size")
+            if (
+                not isinstance(sha, str)
+                or not _SHA256_HEX_RE.match(sha)
+                or type(sz) is not int
+                or not (0 < sz <= _MAX_META_BYTES)
+            ):
+                raise RuntimeError(f"signed InRelease has invalid {key} entry")
+        return doc
+
+
 def _http_get_bytes(url: str, *, max_bytes: int, timeout: float = 30.0, cache_bust: str | None = None) -> bytes:
     fetch_url = url
     if cache_bust and url.startswith(("http://", "https://")):
@@ -794,6 +1082,7 @@ def fetch_verified_live_repo(
     repo_name: str = "headless-phone",
     arch: str = "aarch64",
     retain_prior_versions: int = 4,
+    allow_inrelease_recovery: bool = False,
     timeout: float = 30.0,
 ) -> dict[str, Any]:
     """Fail-closed fetch and cryptographic authentication of a live published Pacman repo."""
@@ -802,24 +1091,150 @@ def fetch_verified_live_repo(
     expected_fpr, pub_bytes = validate_and_export_public_key(public_key)
     cb = uuid.uuid4().hex
 
-    db_bytes = _http_get_bytes(f"{arch_url}/{repo_name}.db", max_bytes=_MAX_META_BYTES, timeout=timeout, cache_bust=cb)
-    db_sig = _http_get_bytes(f"{arch_url}/{repo_name}.db.sig", max_bytes=_MAX_META_BYTES, timeout=timeout, cache_bust=cb)
-    verify_detached_signature(db_bytes, db_sig, pub_bytes, expected_fpr=expected_fpr, label=f"{repo_name}.db")
+    def _validate_metadata_pair(
+        cand_db: bytes,
+        cand_db_sig: bytes,
+        cand_manifest: bytes,
+        cand_manifest_sig: bytes,
+    ) -> tuple[dict[tuple[str, str, str], dict[str, Any]], dict[str, Any], dict[tuple[str, str, str], dict[str, Any]]]:
+        verify_detached_signature(cand_db, cand_db_sig, pub_bytes, expected_fpr=expected_fpr, label=f"{repo_name}.db")
+        parsed_db = parse_db_archive(cand_db)
+        verify_detached_signature(
+            cand_manifest,
+            cand_manifest_sig,
+            pub_bytes,
+            expected_fpr=expected_fpr,
+            label="repo-manifest.json",
+        )
+        try:
+            parsed_manifest = json.loads(cand_manifest.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise RuntimeError(f"signed repo-manifest.json is not valid JSON: {exc}") from exc
+        if (
+            not isinstance(parsed_manifest, dict)
+            or parsed_manifest.get("schema_version") != 1
+            or parsed_manifest.get("repo_name") != repo_name
+            or parsed_manifest.get("arch") != arch
+        ):
+            raise RuntimeError("signed repo-manifest.json metadata mismatch")
+        _parse_kernel_module_history(parsed_manifest, expected_arch=arch)
+        active_map: dict[tuple[str, str, str], dict[str, Any]] = {}
+        for item in parsed_manifest.get("active", []):
+            coord = (str(item["pkgname"]), str(item["pkgver"]), str(item["arch"]))
+            active_map[coord] = item
+        if set(active_map.keys()) != set(parsed_db.keys()):
+            raise RuntimeError("signed repo-manifest.json active set disagrees with verified .db archive")
+        for coord, entry in parsed_db.items():
+            m_item = active_map[coord]
+            if (
+                m_item.get("filename") != entry["filename"]
+                or m_item.get("sha256") != entry["sha256sum"]
+                or m_item.get("size") != entry["csize"]
+            ):
+                raise RuntimeError(f"signed repo-manifest.json disagrees with .db for {coord}")
+        return parsed_db, parsed_manifest, active_map
 
-    db_entries = parse_db_archive(db_bytes)
+    def _fetch_direct_mutable() -> tuple[
+        bytes,
+        bytes,
+        dict[tuple[str, str, str], dict[str, Any]],
+        bytes,
+        bytes,
+        dict[str, Any],
+        dict[tuple[str, str, str], dict[str, Any]],
+    ]:
+        c_db = _http_get_bytes(f"{arch_url}/{repo_name}.db", max_bytes=_MAX_META_BYTES, timeout=timeout, cache_bust=cb)
+        c_db_sig = _http_get_bytes(f"{arch_url}/{repo_name}.db.sig", max_bytes=_MAX_META_BYTES, timeout=timeout, cache_bust=cb)
+        c_man = _http_get_bytes(f"{arch_url}/repo-manifest.json", max_bytes=_MAX_META_BYTES, timeout=timeout, cache_bust=cb)
+        c_man_sig = _http_get_bytes(f"{arch_url}/repo-manifest.json.sig", max_bytes=_MAX_META_BYTES, timeout=timeout, cache_bust=cb)
+        p_db, p_man, p_act = _validate_metadata_pair(c_db, c_db_sig, c_man, c_man_sig)
+        return c_db, c_db_sig, p_db, c_man, c_man_sig, p_man, p_act
 
-    manifest_bytes = _http_get_bytes(f"{arch_url}/repo-manifest.json", max_bytes=_MAX_META_BYTES, timeout=timeout, cache_bust=cb)
-    manifest_sig = _http_get_bytes(f"{arch_url}/repo-manifest.json.sig", max_bytes=_MAX_META_BYTES, timeout=timeout, cache_bust=cb)
-    verify_detached_signature(
-        manifest_bytes,
-        manifest_sig,
-        pub_bytes,
-        expected_fpr=expected_fpr,
-        label="repo-manifest.json",
-    )
-    manifest_doc = json.loads(manifest_bytes.decode("utf-8"))
-    if manifest_doc.get("schema_version") != 1 or manifest_doc.get("repo_name") != repo_name or manifest_doc.get("arch") != arch:
-        raise RuntimeError("signed repo-manifest.json metadata mismatch")
+    if allow_inrelease_recovery:
+        # In publisher recovery mode, InRelease is the authoritative WAL commit marker written
+        # before repo-manifest.json* and client-visible *.db*. Authenticate InRelease FIRST so an
+        # interruption immediately after the InRelease PUT forward-recovers the committed generation
+        # rather than rolling back to older mutable metadata. Fall back to mutable metadata ONLY when
+        # InRelease returns HTTP 404 (one-time upgrade from a legacy pre-InRelease bucket).
+        inrel_bytes: bytes | None = None
+        try:
+            inrel_bytes = _http_get_bytes(f"{arch_url}/InRelease", max_bytes=_MAX_META_BYTES, timeout=timeout, cache_bust=cb)
+        except RuntimeError as inrel_exc:
+            if isinstance(inrel_exc.__cause__, urllib.error.HTTPError) and inrel_exc.__cause__.code == 404:
+                inrel_bytes = None
+            else:
+                raise
+        if inrel_bytes is not None:
+            snap_doc = verify_and_extract_inrelease(
+                inrel_bytes,
+                pub_bytes,
+                expected_fpr=expected_fpr,
+                repo_name=repo_name,
+                arch=arch,
+            )
+
+            def _fetch_by_hash(key: str) -> bytes:
+                want_sha = str(snap_doc[f"{key}_sha256"]).lower()
+                want_sz = int(snap_doc[f"{key}_size"])
+                blob = _http_get_bytes(
+                    f"{arch_url}/by-hash/SHA256/{want_sha}",
+                    max_bytes=_MAX_META_BYTES,
+                    timeout=timeout,
+                    cache_bust=cb,
+                )
+                if len(blob) != want_sz or hashlib.sha256(blob).hexdigest() != want_sha:
+                    raise RuntimeError(f"by-hash blob mismatch for {key} ({want_sha})")
+                return blob
+
+            db_bytes = _fetch_by_hash("db")
+            db_sig = _fetch_by_hash("db_sig")
+            manifest_bytes = _fetch_by_hash("manifest")
+            manifest_sig = _fetch_by_hash("manifest_sig")
+            db_entries, manifest_doc, manifest_active = _validate_metadata_pair(
+                db_bytes, db_sig, manifest_bytes, manifest_sig
+            )
+        else:
+            db_bytes, db_sig, db_entries, manifest_bytes, manifest_sig, manifest_doc, manifest_active = (
+                _fetch_direct_mutable()
+            )
+    else:
+        db_bytes, db_sig, db_entries, manifest_bytes, manifest_sig, manifest_doc, manifest_active = (
+            _fetch_direct_mutable()
+        )
+        # In strict consumer/release-gate mode, also fail closed if a committed WAL InRelease
+        # exists and is ahead of (or disagrees with) the live mutable metadata (e.g. a publish
+        # crashed right after uploading InRelease before updating repo-manifest.json and .db).
+        # HTTP 404 is allowed only for pre-InRelease legacy buckets.
+        strict_inrel: bytes | None = None
+        try:
+            strict_inrel = _http_get_bytes(f"{arch_url}/InRelease", max_bytes=_MAX_META_BYTES, timeout=timeout, cache_bust=cb)
+        except RuntimeError as inrel_exc:
+            if isinstance(inrel_exc.__cause__, urllib.error.HTTPError) and inrel_exc.__cause__.code == 404:
+                strict_inrel = None
+            else:
+                raise
+        if strict_inrel is not None:
+            snap_doc = verify_and_extract_inrelease(
+                strict_inrel,
+                pub_bytes,
+                expected_fpr=expected_fpr,
+                repo_name=repo_name,
+                arch=arch,
+            )
+            for key, live_blob in (
+                ("db", db_bytes),
+                ("db_sig", db_sig),
+                ("manifest", manifest_bytes),
+                ("manifest_sig", manifest_sig),
+            ):
+                if (
+                    snap_doc[f"{key}_sha256"] != hashlib.sha256(live_blob).hexdigest()
+                    or snap_doc[f"{key}_size"] != len(live_blob)
+                ):
+                    raise RuntimeError(
+                        f"live Pacman mutable {key} disagrees with committed InRelease "
+                        f"(interrupted publication in progress; re-run Package Repositories publish job to heal)"
+                    )
 
     dest_pkgs = dest_dir / "pkgs"
     dest_archived = dest_dir / "archived"
@@ -832,18 +1247,9 @@ def fetch_verified_live_repo(
     (dest_dir / "repo-manifest.json").write_bytes(manifest_bytes)
     (dest_dir / "repo-manifest.json.sig").write_bytes(manifest_sig)
 
-    manifest_active: dict[tuple[str, str, str], dict[str, Any]] = {}
-    for item in manifest_doc.get("active", []):
-        coord = (str(item["pkgname"]), str(item["pkgver"]), str(item["arch"]))
-        manifest_active[coord] = item
-    if set(manifest_active.keys()) != set(db_entries.keys()):
-        raise RuntimeError("signed repo-manifest.json active set disagrees with verified .db archive")
-
     fetched_active: list[dict[str, Any]] = []
     for coord, entry in sorted(db_entries.items()):
         m_item = manifest_active[coord]
-        if m_item.get("filename") != entry["filename"] or m_item.get("sha256") != entry["sha256sum"] or m_item.get("size") != entry["csize"]:
-            raise RuntimeError(f"signed repo-manifest.json disagrees with .db for {coord}")
 
         fn = entry["filename"]
         pkg_bytes = _http_get_bytes(f"{arch_url}/{fn}", max_bytes=_MAX_PKG_BYTES, timeout=timeout, cache_bust=cb)
@@ -967,9 +1373,37 @@ def verify_local_repo(
     manifest_bytes = manifest_path.read_bytes()
     manifest_sig = manifest_sig_path.read_bytes()
     verify_detached_signature(manifest_bytes, manifest_sig, pub_bytes, expected_fpr=expected_fpr, label="repo-manifest.json")
+
+    inrel_path = arch_dir / "InRelease"
+    if inrel_path.is_symlink() or not inrel_path.is_file():
+        raise RuntimeError(f"expected regular non-symlink file: {inrel_path}")
+    snap_doc = verify_and_extract_inrelease(
+        inrel_path.read_bytes(),
+        pub_bytes,
+        expected_fpr=expected_fpr,
+        repo_name=repo_name,
+        arch=arch,
+    )
+    db_bytes_staged = (arch_dir / f"{repo_name}.db").read_bytes()
+    db_sig_staged = (arch_dir / f"{repo_name}.db.sig").read_bytes()
+    by_hash_dir = arch_dir / "by-hash" / "SHA256"
+    for key, expected_bytes in (
+        ("db", db_bytes_staged),
+        ("db_sig", db_sig_staged),
+        ("manifest", manifest_bytes),
+        ("manifest_sig", manifest_sig),
+    ):
+        want_sha = hashlib.sha256(expected_bytes).hexdigest()
+        if snap_doc[f"{key}_sha256"] != want_sha or snap_doc[f"{key}_size"] != len(expected_bytes):
+            raise RuntimeError(f"staged InRelease disagrees with {key} bytes")
+        bh_path = by_hash_dir / want_sha
+        if bh_path.is_symlink() or not bh_path.is_file() or bh_path.read_bytes() != expected_bytes:
+            raise RuntimeError(f"staged by-hash/SHA256/{want_sha} missing or mismatched for {key}")
+
     manifest_doc = json.loads(manifest_bytes.decode("utf-8"))
     if manifest_doc.get("schema_version") != 1 or manifest_doc.get("repo_name") != repo_name or manifest_doc.get("arch") != arch:
         raise RuntimeError("staged repo-manifest.json metadata mismatch")
+    _parse_kernel_module_history(manifest_doc, expected_arch=arch)
     manifest_active = {
         (str(item["pkgname"]), str(item["pkgver"]), str(item["arch"])): item
         for item in manifest_doc.get("active", [])
@@ -1090,8 +1524,8 @@ def render_index_html(
 <h1>{html.escape(repo_name)} Pacman Repository</h1>
 <p>Signed Arch Linux ARM (<code>{html.escape(arch)}</code>) packages for <a href="https://github.com/dbech/headless-phone">dbech/headless-phone</a>.</p>
 
-<h2>Quick Setup (existing Arch Linux ARM devices)</h2>
-<p>Freshly flashed Arch <code>headless-phone</code> images and OTA-updated devices configure this signed repository automatically via <code>pacman-repo-sync.service</code>. Run <code>sudo pacman -Syu</code> to upgrade <code>headless-btop</code>.</p>
+<h2>Quick Setup (Arch Linux ARM aarch64 devices)</h2>
+<p>Freshly flashed Arch <code>headless-phone</code> images preinstall <code>headless-phone-system</code>, <code>headless-phone-device-&lt;codename&gt;</code>, <code>headless-phone-kernel-&lt;codename&gt;</code>, and Pixel/Qualcomm-aware <code>headless-btop</code>. Keep everything — Arch userspace, Docker, hardware CLIs, and the Linux kernel — updated with <code>sudo pacman -Syu</code>. Existing <code>&lt;= v0.6.0</code> Arch phones can migrate in place with <code>headless-migrate-pacman</code>.</p>
 <pre><code>(
   set -euo pipefail
   key_file="$(mktemp /tmp/headless-phone.XXXXXX.asc)"
@@ -1108,7 +1542,7 @@ Server = {html.escape(clean_url)}/$arch
 EOF
   grep -Fq 'Include = /etc/pacman.d/{html.escape(repo_name)}.conf' /etc/pacman.conf || \\
     printf '\\nInclude = /etc/pacman.d/{html.escape(repo_name)}.conf\\n' | sudo tee -a /etc/pacman.conf &gt;/dev/null
-  sudo pacman -Syu headless-btop
+  sudo pacman -Syu headless-phone-system headless-btop
 )</code></pre>
 
 <h2>Active Packages</h2>
@@ -1125,6 +1559,40 @@ EOF
 """
 
 
+def _parse_kernel_module_history(
+    doc: dict[str, Any],
+    *,
+    expected_arch: str | None = None,
+) -> dict[tuple[str, str], tuple[str, str]]:
+    """Parse and validate durable kernel release -> module-tree SHA-256 history from repo-manifest.json."""
+    if "kernel_module_history" not in doc:
+        return {}
+    raw = doc["kernel_module_history"]
+    if not isinstance(raw, dict):
+        raise RuntimeError("malformed kernel_module_history in repo-manifest.json (expected object)")
+    out: dict[tuple[str, str], tuple[str, str]] = {}
+    for key, val in raw.items():
+        if not isinstance(key, str) or "|" not in key:
+            raise RuntimeError(f"malformed kernel_module_history key in repo-manifest.json: {key!r}")
+        pkgname, pkg_arch = key.split("|", 1)
+        if not _KERNEL_VERSIONED_PKG_RE.match(pkgname) or not _SAFE_ARCH_RE.match(pkg_arch) or pkg_arch == "any":
+            raise RuntimeError(f"invalid kernel_module_history coordinate in repo-manifest.json: {key!r}")
+        if expected_arch is not None and pkg_arch != expected_arch:
+            raise RuntimeError(
+                f"kernel_module_history arch mismatch in repo-manifest.json: {key!r} (expected {expected_arch!r})"
+            )
+        if not isinstance(val, dict):
+            raise RuntimeError(f"malformed kernel_module_history value for {key!r} in repo-manifest.json")
+        msha = val.get("modules_sha256")
+        pver = val.get("pkgver")
+        if not isinstance(msha, str) or not _SHA256_HEX_RE.match(msha.lower()):
+            raise RuntimeError(f"invalid modules_sha256 in kernel_module_history for {key!r}: {msha!r}")
+        if not isinstance(pver, str) or not pver.strip():
+            raise RuntimeError(f"invalid pkgver in kernel_module_history for {key!r}: {pver!r}")
+        out[(pkgname, pkg_arch)] = (msha.lower(), pver.strip())
+    return out
+
+
 def _load_carry_forward_state(
     carry_forward_dir: pathlib.Path,
     *,
@@ -1133,7 +1601,11 @@ def _load_carry_forward_state(
     pub_bytes: bytes | None,
     pub_fpr: str | None,
     require_signed: bool,
-) -> tuple[dict[tuple[str, str, str], dict[str, Any]], dict[tuple[str, str, str], tuple[dict[str, Any], bytes, bytes | None]]]:
+) -> tuple[
+    dict[tuple[str, str, str], dict[str, Any]],
+    dict[tuple[str, str, str], tuple[dict[str, Any], bytes, bytes | None]],
+    dict[tuple[str, str], tuple[str, str]],
+]:
     """Fail-closed load of a verified carry-forward snapshot directory."""
     manifest_path = carry_forward_dir / "repo-manifest.json"
     if manifest_path.is_symlink() or not manifest_path.is_file():
@@ -1156,6 +1628,7 @@ def _load_carry_forward_state(
     doc = json.loads(manifest_bytes.decode("utf-8"))
     if doc.get("schema_version") != 1 or doc.get("repo_name") != repo_name or doc.get("arch") != arch:
         raise RuntimeError(f"carry-forward repo-manifest.json metadata mismatch in {carry_forward_dir}")
+    kernel_history = _parse_kernel_module_history(doc, expected_arch=arch)
 
     manifest_meta: dict[tuple[str, str, str], dict[str, Any]] = {}
     expected_by_sub: dict[str, dict[str, tuple[tuple[str, str, str], dict[str, Any]]]] = {"pkgs": {}, "archived": {}}
@@ -1211,7 +1684,54 @@ def _load_carry_forward_state(
 
             carried_pkgs[coord] = (info, raw_bytes, sig_bytes)
 
-    return manifest_meta, carried_pkgs
+    return manifest_meta, carried_pkgs, kernel_history
+
+
+_KERNEL_FAMILY_RE = re.compile(r"^(headless-phone-kernel-[a-z0-9]+)(?:-.+)?$")
+_KERNEL_META_PKG_RE = re.compile(r"^headless-phone-kernel-[a-z0-9]+$")
+_KERNEL_VERSIONED_PKG_RE = re.compile(r"^(headless-phone-kernel-[a-z0-9]+)-(.+)$")
+_KVER_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,127}")
+
+
+def _prune_old_kernel_versions(
+    by_coord: dict[tuple[str, str, str], tuple[dict[str, Any], bytes, bytes | None, str | None, bool]],
+    *,
+    max_kernel_versions: int,
+) -> list[tuple[str, str, str]]:
+    """Keep at most max_kernel_versions newest versions per headless-phone-kernel-<device> family."""
+    if max_kernel_versions <= 0:
+        return []
+
+    families: dict[tuple[str, str], dict[str, list[tuple[str, str, str]]]] = {}
+    for coord, (info, _raw, _sig, _rec, _is_primary) in by_coord.items():
+        pkgname, pkgver, pkg_arch = coord
+        pkgbase = str(info.get("pkgbase") or pkgname)
+        family: str | None = None
+        if pkgbase.startswith("headless-phone-kernel-"):
+            m = _KERNEL_FAMILY_RE.match(pkgbase)
+            family = m.group(1) if m else pkgbase
+        elif pkgname.startswith("headless-phone-kernel-"):
+            m = _KERNEL_FAMILY_RE.match(pkgname)
+            family = m.group(1) if m else pkgname
+        if family is None:
+            continue
+        families.setdefault((family, pkg_arch), {}).setdefault(pkgver, []).append(coord)
+
+    pruned: list[tuple[str, str, str]] = []
+    for _fam, by_ver in families.items():
+        ordered_vers = sorted(by_ver.keys(), key=functools.cmp_to_key(alpm_vercmp), reverse=True)
+        keep_vers = set(ordered_vers[:max_kernel_versions])
+        # Always preserve any version explicitly supplied in the current build inputs.
+        for ver, coords in by_ver.items():
+            if any(by_coord[c][4] for c in coords):
+                keep_vers.add(ver)
+        for ver in ordered_vers:
+            if ver in keep_vers:
+                continue
+            for coord in by_ver[ver]:
+                by_coord.pop(coord, None)
+                pruned.append(coord)
+    return sorted(pruned)
 
 
 def build_repo(
@@ -1220,7 +1740,7 @@ def build_repo(
     output_dir: pathlib.Path,
     repo_name: str = "headless-phone",
     arch: str = "aarch64",
-    repo_url: str = "https://dbech.github.io/headless-phone/pacman",
+    repo_url: str = "https://repo.headless-phone.funnyhat.club/pacman",
     public_key: pathlib.Path | None = None,
     gpg_key_id: str | None = None,
     gpg_homedir: pathlib.Path | None = None,
@@ -1229,6 +1749,7 @@ def build_repo(
     recipe_digests: dict[str, str] | None = None,
     reuse_live_on_matching_recipe: bool = False,
     retain_prior_versions: int = 4,
+    max_kernel_versions: int = 0,
     sign: bool = True,
 ) -> dict[str, Any]:
     if not pkg_paths:
@@ -1256,14 +1777,15 @@ def build_repo(
 
     cf_meta: dict[tuple[str, str, str], dict[str, Any]] = {}
     cf_pkgs: dict[tuple[str, str, str], tuple[dict[str, Any], bytes, bytes | None]] = {}
+    cf_kernel_history: dict[tuple[str, str], tuple[str, str]] = {}
     if carry_forward_dir is not None:
-        cf_meta, cf_pkgs = _load_carry_forward_state(
+        cf_meta, cf_pkgs, cf_kernel_history = _load_carry_forward_state(
             carry_forward_dir,
             repo_name=repo_name,
             arch=arch,
             pub_bytes=pub_bytes,
             pub_fpr=pub_fpr,
-            require_signed=sign,
+            require_signed=(sign or pub_bytes is not None),
         )
 
     # Parse primary input packages and enforce uniqueness + strict immutability.
@@ -1305,7 +1827,7 @@ def build_repo(
             raise RuntimeError(
                 f"refusing to overwrite existing published package {coord[0]}={coord[1]} ({coord[2]}) with different bytes: "
                 f"published SHA-256={live_sha}, built SHA-256={info['sha256sum']}. "
-                f"Bump BTOP_ARCH_PKGREL in packages/btop/VERSIONS.env and pkgrel in rootfs/arch/packages/btop/PKGBUILD before publishing."
+                f"Bump the package version/pkgrel (e.g. BTOP_ARCH_PKGREL in packages/btop/VERSIONS.env and pkgrel in rootfs/arch/packages/btop/PKGBUILD) before publishing."
             )
 
         # Preserve existing verified signature when bytes are identical (e.g. renewal).
@@ -1318,6 +1840,37 @@ def build_repo(
             continue
         live_recipe = str(cf_meta[coord].get("recipe_sha256")).lower() if coord in cf_meta and cf_meta[coord].get("recipe_sha256") else None
         by_coord[coord] = (l_info, l_bytes, l_sig, live_recipe, False)
+
+    # Enforce module-tree identity across same-release versioned kernel packages, including
+    # previously pruned releases retained in signed kernel_module_history: changing kernel
+    # modules without bumping kernel_release would break rollback compatibility.
+    kernel_mod_hashes: dict[tuple[str, str], tuple[str, str]] = dict(cf_kernel_history)
+    for (pkgname, pkgver, pkg_arch), (info, _raw, _sig, _rec, _is_primary) in sorted(by_coord.items()):
+        if not info.get("is_versioned_kernel"):
+            continue
+        if pkg_arch != arch:
+            raise RuntimeError(
+                f"refusing to publish versioned kernel package {pkgname}={pkgver} with arch {pkg_arch!r} "
+                f"(expected repository arch {arch!r})"
+            )
+        msha = str(info.get("modules_sha256") or "")
+        if not _SHA256_HEX_RE.match(msha):
+            raise RuntimeError(
+                f"refusing to publish versioned kernel package {pkgname}={pkgver} ({pkg_arch}) "
+                f"without a verified module-tree SHA-256"
+            )
+        kkey = (pkgname, pkg_arch)
+        prev = kernel_mod_hashes.get(kkey)
+        if prev is not None and prev[0] != msha:
+            raise RuntimeError(
+                f"refusing to publish same-release kernel package {pkgname} ({pkg_arch}) with modified module tree "
+                f"({prev[1]}={prev[0][:16]}... vs {pkgver}={msha[:16]}...); changed kernel modules require a distinct kernel_release"
+            )
+        if prev is None:
+            kernel_mod_hashes[kkey] = (msha, pkgver)
+
+    # Prune superseded versioned kernel packages across each headless-phone-kernel-<device> family.
+    pruned_kernels = _prune_old_kernel_versions(by_coord, max_kernel_versions=max_kernel_versions)
 
     # Group by pkgname and pick highest alpm_vercmp version as active; keep up to retain_prior_versions archived.
     by_name: dict[str, list[tuple[tuple[str, str, str], dict[str, Any], bytes, bytes | None, str | None, bool]]] = {}
@@ -1406,6 +1959,10 @@ def build_repo(
         "arch": arch,
         "active": active_manifest,
         "archived": archived_manifest,
+        "kernel_module_history": {
+            f"{pkgname}|{pkg_arch}": {"modules_sha256": msha, "pkgver": pver}
+            for (pkgname, pkg_arch), (msha, pver) in sorted(kernel_mod_hashes.items())
+        },
     }
     manifest_path = arch_dir / "repo-manifest.json"
     manifest_bytes = (json.dumps(manifest_doc, indent=2, sort_keys=False) + "\n").encode("utf-8")
@@ -1416,8 +1973,14 @@ def build_repo(
         copied_key_name = "headless-phone.asc"
         (output_dir / copied_key_name).write_bytes(pub_bytes)
 
+    by_hash_dir = arch_dir / "by-hash" / "SHA256"
+    by_hash_dir.mkdir(parents=True, exist_ok=True)
+    (by_hash_dir / hashlib.sha256(db_bytes).hexdigest()).write_bytes(db_bytes)
+    (by_hash_dir / hashlib.sha256(manifest_bytes).hexdigest()).write_bytes(manifest_bytes)
+
     if sign:
         assert pub_bytes is not None and pub_fpr is not None
+        db_sig_bytes: bytes | None = None
         for gz_path, short_path in ((db_gz_path, db_short_path), (files_gz_path, files_short_path)):
             sig_bytes = sign_detached_binary(
                 gz_path,
@@ -1427,6 +1990,8 @@ def build_repo(
             )
             verify_detached_signature(gz_path.read_bytes(), sig_bytes, pub_bytes, expected_fpr=pub_fpr, label=gz_path.name)
             short_path.with_name(short_path.name + ".sig").write_bytes(sig_bytes)
+            if short_path == db_short_path:
+                db_sig_bytes = sig_bytes
 
         m_sig = sign_detached_binary(
             manifest_path,
@@ -1435,6 +2000,39 @@ def build_repo(
             gpg_passphrase_file=gpg_passphrase_file,
         )
         verify_detached_signature(manifest_bytes, m_sig, pub_bytes, expected_fpr=pub_fpr, label="repo-manifest.json")
+
+        assert db_sig_bytes is not None
+        (by_hash_dir / hashlib.sha256(db_sig_bytes).hexdigest()).write_bytes(db_sig_bytes)
+        (by_hash_dir / hashlib.sha256(m_sig).hexdigest()).write_bytes(m_sig)
+
+        snapshot_doc = {
+            "schema_version": 1,
+            "repo_name": repo_name,
+            "arch": arch,
+            "db_sha256": hashlib.sha256(db_bytes).hexdigest(),
+            "db_size": len(db_bytes),
+            "db_sig_sha256": hashlib.sha256(db_sig_bytes).hexdigest(),
+            "db_sig_size": len(db_sig_bytes),
+            "manifest_sha256": hashlib.sha256(manifest_bytes).hexdigest(),
+            "manifest_size": len(manifest_bytes),
+            "manifest_sig_sha256": hashlib.sha256(m_sig).hexdigest(),
+            "manifest_sig_size": len(m_sig),
+        }
+        inrel_bytes = sign_clearsigned_text(
+            json.dumps(snapshot_doc, indent=2, sort_keys=True) + "\n",
+            gpg_key_id=gpg_key_id or pub_fpr,
+            gpg_homedir=gpg_homedir,
+            gpg_passphrase_file=gpg_passphrase_file,
+            label="InRelease",
+        )
+        verify_and_extract_inrelease(
+            inrel_bytes,
+            pub_bytes,
+            expected_fpr=pub_fpr,
+            repo_name=repo_name,
+            arch=arch,
+        )
+        (arch_dir / "InRelease").write_bytes(inrel_bytes)
 
     html_doc = render_index_html(
         repo_url=repo_url,
@@ -1457,6 +2055,7 @@ def build_repo(
         "key_fingerprint": pub_fpr,
         "active": active_manifest,
         "archived": archived_manifest,
+        "pruned_kernel_packages": pruned_kernels,
         "db_sha256": hashlib.sha256(db_bytes).hexdigest(),
     }
 
@@ -1499,6 +2098,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Fail-closed authenticated fetch of a live published Pacman repo URL into --output-dir",
     )
     parser.add_argument(
+        "--recover-from-inrelease",
+        action="store_true",
+        help="With --fetch-live-url, recover torn Phase-3 metadata from signed InRelease + immutable by-hash blobs (for publisher jobs)",
+    )
+    parser.add_argument(
         "--verify-local-dir",
         type=pathlib.Path,
         default=None,
@@ -1511,7 +2115,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--arch", default="aarch64", help="Target Arch architecture (default: aarch64)")
     parser.add_argument(
         "--repo-url",
-        default="https://dbech.github.io/headless-phone/pacman",
+        default="https://repo.headless-phone.funnyhat.club/pacman",
         help="Public repository base URL rendered in index.html",
     )
     parser.add_argument("--public-key", type=pathlib.Path, default=None, help="Public-only GPG key (.asc)")
@@ -1531,6 +2135,12 @@ def main(argv: list[str] | None = None) -> int:
         type=int,
         default=4,
         help="Number of prior package versions per pkgname to keep on disk (default: 4)",
+    )
+    parser.add_argument(
+        "--max-kernel-versions",
+        type=int,
+        default=0,
+        help="Maximum versioned headless-phone-kernel-* versions to retain per device family (0 = unlimited)",
     )
     parser.add_argument("--unsigned", action="store_true", help="Skip GPG signing (for dry-run/local tests)")
     args = parser.parse_args(argv)
@@ -1565,6 +2175,7 @@ def main(argv: list[str] | None = None) -> int:
             repo_name=args.repo_name,
             arch=args.arch,
             retain_prior_versions=args.retain_prior_versions,
+            allow_inrelease_recovery=args.recover_from_inrelease,
         )
         print(
             f"[pacman-fetch-live] verified {res['repo_url']} "
@@ -1600,6 +2211,7 @@ def main(argv: list[str] | None = None) -> int:
         recipe_digests=recipe_digests,
         reuse_live_on_matching_recipe=args.reuse_live_on_matching_recipe,
         retain_prior_versions=args.retain_prior_versions,
+        max_kernel_versions=args.max_kernel_versions,
         sign=not args.unsigned,
     )
     print(

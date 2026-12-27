@@ -109,7 +109,7 @@ jobs:
 
           # Push, PR and release builds are limited to hardware-verified profiles.
           DEVICES_JSON='["raven","pdx223","rango","flame"]'
-          ARCH_DEVICES_JSON='[]'
+          ARCH_DEVICES_JSON='["raven","flame"]'
           RUN_ARCH_BUILD="false"
           KERNEL_DEVICES_JSON="${DEVICES_JSON}"
           ROOTFS_DEVICES_JSON="${DEVICES_JSON}"
@@ -129,7 +129,9 @@ jobs:
             fi
 
             case "${INPUT_DISTRO:-debian}" in
-              debian) ;;
+              debian)
+                ARCH_DEVICES_JSON='[]'
+                ;;
               arch|all)
                 # Only manual builds may include experimental Arch profiles.
                 ARCH_DEVICES_JSON="$(python3 - "${DEVICES_JSON}" <<'PY'
@@ -200,6 +202,7 @@ jobs:
               --event "${GITHUB_EVENT_NAME}" \
               --ref "${GITHUB_REF}" \
               --verified-devices "${DEVICES_JSON}" \
+              --verified-arch-devices "${ARCH_DEVICES_JSON}" \
               --event-before "${GITHUB_EVENT_BEFORE:-}")"
             PLAN_ENV="$(python3 - "${PLAN_JSON}" <<'PY'
           import json, shlex, sys
@@ -208,8 +211,10 @@ jobs:
           pairs = {
               "RUN_BUILD": "true" if p["run_build"] else "false",
               "RUN_DEBIAN_BUILD": "true" if p["run_debian_build"] else "false",
+              "RUN_ARCH_BUILD": "true" if p["run_arch_build"] else "false",
               "KERNEL_DEVICES_JSON": json.dumps(p["kernel_devices"], separators=(",", ":")),
               "ROOTFS_DEVICES_JSON": json.dumps(p["rootfs_devices"], separators=(",", ":")),
+              "ARCH_DEVICES_JSON": json.dumps(p["arch_devices"], separators=(",", ":")),
               "PACKAGE_SOURCES": "true" if p["package_sources"] else "false",
               "PLAN_REASONS": "; ".join(p["reasons"]).replace("\n", " "),
           }
@@ -1405,10 +1410,8 @@ jobs:
             BUNDLE_TAR="${BUNDLE_DIR}/headless-phone-boot-${DEVICE}.tar.zst"
 
             (cd "${BUNDLE_DIR}" && sha256sum -c SHA256SUMS.txt)
-
-            MOD_MEMBER="$(tar --zstd -tf "${BUNDLE_TAR}" | grep -E '^(\./)?modules-[^/]+\.tar\.zst$')"
-            test -n "${MOD_MEMBER}"
-            tar --zstd -xf "${BUNDLE_TAR}" -C "out/${DEVICE}/boot" "${MOD_MEMBER}"
+            tar --zstd -xf "${BUNDLE_TAR}" -C "out/${DEVICE}/boot"
+            (cd "out/${DEVICE}/boot" && sha256sum -c SHA256SUMS.txt)
             MODULES_SOURCE="fresh-kernel-build"
           elif [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
             echo "ERROR: release tag builds require PACKAGE_SOURCES=true and a real boot-bundle artifact." >&2
@@ -1416,28 +1419,57 @@ jobs:
           else
             # Verification-only CI builds (PRs, non-tag master pushes, or manual package_sources=false)
             # do not upload downloadable rootfs images or store GPL kernel modules in cross-run caches.
-            echo "Preparing minimal verification-only modules archive (no binary rootfs artifact will be uploaded)."
+            echo "Preparing minimal verification-only boot & modules stub (no binary rootfs artifact will be uploaded)."
             TMP_MOD="$(mktemp -d /tmp/ci-verify-mod-XXXXXX)"
             trap 'rm -rf "${TMP_MOD}"' EXIT
             mkdir -p "${TMP_MOD}/lib/modules/0.0.0-ci-verify"
             : > "${TMP_MOD}/lib/modules/0.0.0-ci-verify/modules.dep"
+            : > "${TMP_MOD}/lib/modules/0.0.0-ci-verify/modules.order"
+            : > "${TMP_MOD}/lib/modules/0.0.0-ci-verify/modules.builtin"
             tar --zstd -cf "out/${DEVICE}/boot/modules-0.0.0-ci-verify.tar.zst" -C "${TMP_MOD}" lib
+            truncate -s 4096 "out/${DEVICE}/boot/boot.img"
+            python3 - "out/${DEVICE}/boot/boot-manifest.json" "${DEVICE}" <<'PY'
+          import json, pathlib, sys
+          pathlib.Path(sys.argv[1]).write_text(
+              json.dumps(
+                  {
+                      "schema_version": 1,
+                      "device": sys.argv[2],
+                      "kernel_release": "0.0.0-ci-verify",
+                      "images": [{"partition": "boot", "file": "boot.img", "size": 4096}],
+                  },
+                  indent=2,
+              ) + "\n",
+              encoding="utf-8",
+          )
+          PY
+            (
+              cd "out/${DEVICE}/boot"
+              LC_ALL=C sha256sum boot.img boot-manifest.json modules-0.0.0-ci-verify.tar.zst > SHA256SUMS.txt
+            )
             MODULES_SOURCE="ci-verify-stub"
           fi
 
           MOD_FOUND="$(find "out/${DEVICE}/boot" -maxdepth 1 -name 'modules-*.tar.zst' -print -quit)"
           test -s "${MOD_FOUND}"
+          test -f "out/${DEVICE}/boot/boot-manifest.json"
+          test -f "out/${DEVICE}/boot/SHA256SUMS.txt"
           ls -lh "out/${DEVICE}/boot"
           echo "source=${MODULES_SOURCE}" | tee -a "${GITHUB_OUTPUT}"
 
       - name: Build Debian arm64 rootfs natively
+        env:
+          APT_REPO_URL_VAR: ${{ vars.APT_REPO_URL }}
         run: |
           set -euo pipefail
 
           # shellcheck source=/dev/null
+          source packages/VERSIONS.env
+          # shellcheck source=/dev/null
           source packages/btop/VERSIONS.env
 
           INSTALL_DOCKER="${INPUT_INSTALL_DOCKER:-1}"
+          APT_REPO_URL="${APT_REPO_URL_VAR:-${APT_REPO_URL_DEFAULT}}"
           HEADLESS_VERSION=""
           BTOP_DEB_PATH=""
           LIVE_APT_TMP=""
@@ -1451,7 +1483,7 @@ jobs:
             LIVE_APT_TMP="$(mktemp -d /tmp/ci-live-apt-XXXXXX)"
             chmod 0700 "${LIVE_APT_TMP}"
             python3 apt/build_repo.py \
-              --fetch-live-url "https://dbech.github.io/headless-phone/apt" \
+              --fetch-live-url "${APT_REPO_URL}" \
               --public-key "${PWD}/rootfs/overlay/etc/headless-phone/apt/headless-phone.asc" \
               --output-dir "${LIVE_APT_TMP}" \
               --suite trixie \
@@ -1460,7 +1492,7 @@ jobs:
               --require-unexpired
             BTOP_DEB_PATH="${LIVE_APT_TMP}/debs/btop_${BTOP_DEB_VERSION}_arm64.deb"
             if [[ ! -s "${BTOP_DEB_PATH}" ]]; then
-              echo "ERROR: live signed APT repo does not contain btop_${BTOP_DEB_VERSION}_arm64.deb; publish APT repo before tagging release." >&2
+              echo "ERROR: live signed APT repo (${APT_REPO_URL}) does not contain btop_${BTOP_DEB_VERSION}_arm64.deb; publish APT repo before tagging release." >&2
               exit 1
             fi
           elif [[ -n "${GITHUB_SHA:-}" ]]; then
@@ -1471,6 +1503,7 @@ jobs:
             BOOTSTRAP_MODE=root \
             INSTALL_DOCKER="${INSTALL_DOCKER}" \
             BTOP_DEB_PATH="${BTOP_DEB_PATH}" \
+            APT_REPO_URL="${APT_REPO_URL}" \
             GITHUB_SHA="${GITHUB_SHA:-}" \
             HEADLESS_VERSION="${HEADLESS_VERSION}" \
             bash rootfs/build.sh "${DEVICE}"
@@ -1479,16 +1512,20 @@ jobs:
       - name: Verify ext4 image with e2fsck and debugfs spot-checks
         env:
           MODULES_SOURCE: ${{ steps.modules.outputs.source }}
+          APT_REPO_URL_VAR: ${{ vars.APT_REPO_URL }}
         run: |
           set -euo pipefail
 
           # shellcheck source=/dev/null
           source "kernel/VERSIONS.env"
           # shellcheck source=/dev/null
+          source "packages/VERSIONS.env"
+          # shellcheck source=/dev/null
           source "packages/btop/VERSIONS.env"
           # shellcheck source=/dev/null
           source "devices/${DEVICE}/device.env"
 
+          APT_REPO_URL="${APT_REPO_URL_VAR:-${APT_REPO_URL_DEFAULT}}"
           DEFAULT_GS101_RUNTIME="0"
           DEFAULT_PIXEL_ACCEL_RUNTIME="0"
           DEFAULT_LGA_RUNTIME="0"
@@ -1509,25 +1546,13 @@ jobs:
           BUILD_GNSS_RUNTIME="${BUILD_GNSS_RUNTIME:-${DEFAULT_PIXEL_ACCEL_RUNTIME}}"
           RAW_IMG="out/${DEVICE}/rootfs/rootfs-${DEVICE}.ext4"
           SPARSE_IMG="out/${DEVICE}/rootfs/userdata-${DEVICE}.simg"
-          SYS_BUNDLE="out/${DEVICE}/rootfs/headless-phone-system-${DEVICE}.tar.zst"
+          DEBS_DIR="out/${DEVICE}/rootfs/debs"
           INSTALL_DOCKER="${INPUT_INSTALL_DOCKER:-1}"
 
           test -f "${RAW_IMG}"
           test -f "${SPARSE_IMG}"
-          test -s "${SYS_BUNDLE}"
-
-          echo "--- Checking headless-phone-system-${DEVICE}.tar.zst bundle layout ---"
-          SYS_LIST="$(tar --zstd -tf "${SYS_BUNDLE}")"
-          grep -Fqx 'system-manifest.json' <<<"${SYS_LIST}"
-          grep -Fqx 'SHA256SUMS.txt' <<<"${SYS_LIST}"
-          grep -Fqx 'payload/usr/local/sbin/os-upgrade' <<<"${SYS_LIST}"
-          grep -Fqx 'payload/usr/local/sbin/brownout-guard' <<<"${SYS_LIST}"
-          grep -Fqx 'payload/usr/local/sbin/apt-repo-sync' <<<"${SYS_LIST}"
-          grep -Fqx 'payload/etc/systemd/system/apt-repo-sync.service' <<<"${SYS_LIST}"
-          grep -Fqx 'payload/etc/headless-phone/apt/headless-phone.asc' <<<"${SYS_LIST}"
-          grep -Fqx 'payload/etc/headless-phone/apt/headless-phone.sources' <<<"${SYS_LIST}"
-          grep -Fqx 'payload/etc/headless-phone/apt/90-headless-phone' <<<"${SYS_LIST}"
-          grep -Fqx 'payload/etc/sysctl.d/90-headless-phone.conf' <<<"${SYS_LIST}"
+          test -s "${DEBS_DIR}/SHA256SUMS.txt"
+          (cd "${DEBS_DIR}" && sha256sum -c SHA256SUMS.txt)
 
           echo "--- Running e2fsck -fn ---"
           e2fsck -fn "${RAW_IMG}"
@@ -1559,106 +1584,99 @@ jobs:
           echo "device=${DEV_CONTENT}"
           test "${DEV_CONTENT}" = "${DEVICE}"
 
-          echo "--- Checking /etc/sysctl.d/90-headless-phone.conf ---"
-          SYSCTL_CFG="$(debugfs -R 'cat /etc/sysctl.d/90-headless-phone.conf' "${RAW_IMG}")"
-          echo "${SYSCTL_CFG}"
-          grep -Fqx 'net.ipv4.ping_group_range = 0 2147483647' <<<"${SYSCTL_CFG}"
-          grep -Fqx 'kernel.pid_max = 32768' <<<"${SYSCTL_CFG}"
-          grep -Fqx 'vm.max_map_count = 1048576' <<<"${SYSCTL_CFG}"
-
-          echo "--- Checking hardware acceleration, radio, sensor, and compute tools ---"
+          echo "--- Checking FHS hardware acceleration, radio, sensor, and compute tools ---"
           tool_paths=(
-            /usr/local/bin/audio-ctl
-            /usr/local/bin/bt-ctl
-            /usr/local/bin/camera-ctl
-            /usr/local/bin/display-ctl
-            /usr/local/bin/flashlight
-            /usr/local/bin/gnss-ctl
-            /usr/local/bin/gpu-ctl
-            /usr/local/bin/gxp-ctl
-            /usr/local/bin/haptics-ctl
-            /usr/local/bin/hw-buttons
-            /usr/local/bin/hw-jpeg
-            /usr/local/bin/hw-status
-            /usr/local/bin/lm-ctl
-            /usr/local/bin/mfc-decode
-            /usr/local/bin/mfc-encode
-            /usr/local/bin/nfc-ctl
-            /usr/local/bin/sensors-ctl
-            /usr/local/bin/tof-range
-            /usr/local/bin/tpu-ctl
-            /usr/local/bin/uwb-ctl
-            /usr/local/bin/wireless-power
-            /usr/local/sbin/apt-repo-sync
-            /usr/local/sbin/brownout-guard
-            /usr/local/sbin/charge-limit
-            /usr/local/sbin/cloud-init-lite
-            /usr/local/sbin/display-off
-            /usr/local/sbin/firstboot-setup
-            /usr/local/sbin/mark-boot-ok
-            /usr/local/sbin/mount-vendor
-            /usr/local/sbin/os-upgrade
-            /usr/local/sbin/power-metrics
-            /usr/local/sbin/usb-role
+            /usr/bin/audio-ctl
+            /usr/bin/bt-ctl
+            /usr/bin/camera-ctl
+            /usr/bin/display-ctl
+            /usr/bin/flashlight
+            /usr/bin/gnss-ctl
+            /usr/bin/gpu-ctl
+            /usr/bin/gxp-ctl
+            /usr/bin/haptics-ctl
+            /usr/bin/hw-buttons
+            /usr/bin/hw-jpeg
+            /usr/bin/hw-status
+            /usr/bin/lm-ctl
+            /usr/bin/mfc-decode
+            /usr/bin/mfc-encode
+            /usr/bin/nfc-ctl
+            /usr/bin/sensors-ctl
+            /usr/bin/tof-range
+            /usr/bin/tpu-ctl
+            /usr/bin/uwb-ctl
+            /usr/bin/wireless-power
+            /usr/sbin/boot-ctl
+            /usr/sbin/brownout-guard
+            /usr/sbin/charge-limit
+            /usr/sbin/cloud-init-lite
+            /usr/sbin/display-off
+            /usr/sbin/firstboot-setup
+            /usr/sbin/headless-migrate-apt
+            /usr/sbin/mark-boot-ok
+            /usr/sbin/mount-vendor
+            /usr/sbin/power-metrics
+            /usr/sbin/usb-role
           )
           if [[ "${BUILD_CAMERA_RUNTIME}" == "1" ]]; then
             tool_paths+=(
-              /usr/local/lib/headless-camera/headless-camera-worker
-              /usr/local/lib/headless-camera/shim/usf_spectral_api.so
-              /usr/local/lib/headless-camera/shim/libheadless_catpipe_shim.so
+              /usr/lib/headless-phone/camera/headless-camera-worker
+              /usr/lib/headless-phone/camera/shim/usf_spectral_api.so
+              /usr/lib/headless-phone/camera/shim/libheadless_catpipe_shim.so
             )
           fi
           if [[ "${BUILD_TPU_RUNTIME}" == "1" ]]; then
             tool_paths+=(
-              /usr/local/lib/headless-tpu/headless-tpu-worker
-              /usr/local/lib/headless-tpu/shim/libedgetpu_client.google.so
-              /usr/local/lib/headless-tpu/shim/libmetrics_logger.so
-              /usr/local/lib/headless-tpu/shim/liblog.so
+              /usr/lib/headless-phone/tpu/headless-tpu-worker
+              /usr/lib/headless-phone/tpu/shim/libedgetpu_client.google.so
+              /usr/lib/headless-phone/tpu/shim/libmetrics_logger.so
+              /usr/lib/headless-phone/tpu/shim/liblog.so
             )
           fi
           if [[ "${BUILD_LM_RUNTIME}" == "1" ]]; then
             tool_paths+=(
-              /usr/local/lib/headless-lm/headless-lm-worker
-              /usr/local/lib/headless-lm/shim/libedgetpu_client.google.so
-              /usr/local/lib/headless-lm/shim/libbinder_ndk.so
-              /usr/local/lib/headless-lm/shim/libandroid.so
-              /usr/local/lib/headless-lm/shim/libnativewindow.so
-              /usr/local/lib/headless-lm/shim/libEGL.so
-              /usr/local/lib/headless-lm/shim/libGLESv2.so
-              /usr/local/lib/headless-lm/shim/libGLESv3.so
-              /usr/local/lib/headless-lm/shim/liblog.so
-              /usr/local/lib/headless-lm/shim/libmetrics_logger.so
+              /usr/lib/headless-phone/lm/headless-lm-worker
+              /usr/lib/headless-phone/lm/shim/libedgetpu_client.google.so
+              /usr/lib/headless-phone/lm/shim/libbinder_ndk.so
+              /usr/lib/headless-phone/lm/shim/libandroid.so
+              /usr/lib/headless-phone/lm/shim/libnativewindow.so
+              /usr/lib/headless-phone/lm/shim/libEGL.so
+              /usr/lib/headless-phone/lm/shim/libGLESv2.so
+              /usr/lib/headless-phone/lm/shim/libGLESv3.so
+              /usr/lib/headless-phone/lm/shim/liblog.so
+              /usr/lib/headless-phone/lm/shim/libmetrics_logger.so
             )
           fi
           if [[ "${BUILD_VPU_RUNTIME}" == "1" ]]; then
             tool_paths+=(
-              /usr/local/lib/headless-vpu/headless-vpu-worker
+              /usr/lib/headless-phone/vpu/headless-vpu-worker
             )
           fi
           if [[ "${BUILD_GXP_RUNTIME}" == "1" ]]; then
             tool_paths+=(
-              /usr/local/lib/headless-gxp/headless-gxp-worker
-              /usr/local/lib/headless-gxp/shim/libheadless_gxp_props.so
-              /usr/local/lib/headless-gxp/shim/gxp_metrics_logger.so
+              /usr/lib/headless-phone/gxp/headless-gxp-worker
+              /usr/lib/headless-phone/gxp/shim/libheadless_gxp_props.so
+              /usr/lib/headless-phone/gxp/shim/gxp_metrics_logger.so
             )
           fi
           if [[ "${BUILD_GPU_RUNTIME}" == "1" ]]; then
             tool_paths+=(
-              /usr/local/lib/headless-gpu/headless-gpu-worker
+              /usr/lib/headless-phone/gpu/headless-gpu-worker
             )
           fi
           if [[ "${BUILD_SENSORS_RUNTIME}" == "1" ]]; then
             tool_paths+=(
-              /usr/local/lib/headless-sensors/headless-sensors-worker
-              /usr/local/lib/headless-sensors/shim/libheadless_nobinder.so
+              /usr/lib/headless-phone/sensors/headless-sensors-worker
+              /usr/lib/headless-phone/sensors/shim/libheadless_nobinder.so
             )
           fi
           if [[ "${BUILD_GNSS_RUNTIME}" == "1" ]]; then
             tool_paths+=(
-              /usr/local/lib/headless-gnss/shim/libheadless_gnss_stubs.so
-              /usr/local/lib/headless-gnss/shim/libcom.android.tethering.connectivity_native.so
-              /usr/local/lib/headless-gnss/shim/libcustomgnss.so
-              /usr/local/lib/headless-gnss/shim/libsitril-gps.so
+              /usr/lib/headless-phone/gnss/shim/libheadless_gnss_stubs.so
+              /usr/lib/headless-phone/gnss/shim/libcom.android.tethering.connectivity_native.so
+              /usr/lib/headless-phone/gnss/shim/libcustomgnss.so
+              /usr/lib/headless-phone/gnss/shim/libsitril-gps.so
             )
           fi
           for tool_path in "${tool_paths[@]}"; do
@@ -1667,37 +1685,51 @@ jobs:
             grep -Eq 'Type:[[:space:]]+regular' <<<"${TOOL_STAT}"
             grep -Eq 'Mode:[[:space:]]+0755' <<<"${TOOL_STAT}"
           done
-          CLOUD_INIT_LINK_STAT="$(debugfs -R 'stat /usr/local/bin/cloud-init' "${RAW_IMG}")"
-          echo "/usr/local/bin/cloud-init: $(grep -E 'Type:|Fast link dest:' <<<"${CLOUD_INIT_LINK_STAT}" | tr '\n' ' ')"
+          for retired in /usr/sbin/os-upgrade /usr/local/sbin/os-upgrade /usr/sbin/apt-repo-sync; do
+            if debugfs -R "stat ${retired}" "${RAW_IMG}" 2>&1 | grep -Eq 'Type:[[:space:]]+'; then
+              echo "ERROR: retired Debian tool ${retired} should not exist" >&2
+              exit 1
+            fi
+          done
+          CLOUD_INIT_LINK_STAT="$(debugfs -R 'stat /usr/bin/cloud-init' "${RAW_IMG}")"
+          echo "/usr/bin/cloud-init: $(grep -E 'Type:|Fast link dest:' <<<"${CLOUD_INIT_LINK_STAT}" | tr '\n' ' ')"
           grep -Eq 'Type:[[:space:]]+symlink' <<<"${CLOUD_INIT_LINK_STAT}"
-          grep -Fq '/usr/local/sbin/cloud-init-lite' <<<"${CLOUD_INIT_LINK_STAT}"
+          grep -Fq '/usr/sbin/cloud-init-lite' <<<"${CLOUD_INIT_LINK_STAT}"
           for cfg_path in \
-            /etc/systemd/system/cloud-init-main.service.d/10-headless-eisdir.conf \
-            /etc/systemd/system/cloud-init-hotplugd.service.d/10-headless-eisdir.conf \
-            /etc/systemd/system/apt-repo-sync.service \
-            /etc/systemd/system/brownout-guard.service \
-            /etc/systemd/system/bt-init.service \
-            /etc/systemd/system/charge-limit.service \
-            /etc/systemd/system/display-off@.service \
-            /etc/systemd/system/firstboot-setup.service \
-            /etc/systemd/system/mark-boot-ok.service \
-            /etc/systemd/system/mount-vendor.service \
-            /etc/systemd/system/usb-role.service \
-            /var/lib/headless-phone/apt-managed.sha256 \
-            /var/lib/headless-phone/installed-system-manifest.json; do
+            /usr/lib/systemd/system/cloud-init-main.service.d/10-headless-eisdir.conf \
+            /usr/lib/systemd/system/cloud-init-hotplugd.service.d/10-headless-eisdir.conf \
+            /usr/lib/systemd/system/brownout-guard.service \
+            /usr/lib/systemd/system/bt-init.service \
+            /usr/lib/systemd/system/charge-limit.service \
+            /usr/lib/systemd/system/display-off@.service \
+            /usr/lib/systemd/system/firstboot-setup.service \
+            /usr/lib/systemd/system/mark-boot-ok.service \
+            /usr/lib/systemd/system/mount-vendor.service \
+            /usr/lib/systemd/system/usb-role.service \
+            /usr/lib/systemd/logind.conf.d/90-headless-phone.conf; do
             CFG_STAT="$(debugfs -R "stat ${cfg_path}" "${RAW_IMG}")"
             echo "${cfg_path}: $(grep -E 'Type:|Mode:' <<<"${CFG_STAT}" | tr '\n' ' ')"
             grep -Eq 'Type:[[:space:]]+regular' <<<"${CFG_STAT}"
             grep -Eq 'Mode:[[:space:]]+0644' <<<"${CFG_STAT}"
           done
           for py_lib in \
-            /usr/local/lib/headless_bionic.py \
-            /usr/local/lib/headless_bootctrl.py \
-            /usr/local/lib/headless_bootimg.py; do
+            /usr/lib/headless-phone/headless_bionic.py \
+            /usr/lib/headless-phone/headless_bootctrl.py \
+            /usr/lib/headless-phone/headless_bootimg.py \
+            /usr/lib/headless-phone/headless_apt_migrate.py; do
             PY_LIB_STAT="$(debugfs -R "stat ${py_lib}" "${RAW_IMG}")"
             grep -Eq 'Type:[[:space:]]+regular' <<<"${PY_LIB_STAT}"
             grep -Eq 'Mode:[[:space:]]+0644' <<<"${PY_LIB_STAT}"
           done
+
+          echo "--- Checking /usr/lib/sysctl.d/90-headless-phone.conf ---"
+          SYSCTL_STAT="$(debugfs -R 'stat /usr/lib/sysctl.d/90-headless-phone.conf' "${RAW_IMG}")"
+          grep -Eq 'Type:[[:space:]]+regular' <<<"${SYSCTL_STAT}"
+          grep -Eq 'Mode:[[:space:]]+0644' <<<"${SYSCTL_STAT}"
+          SYSCTL_TXT="$(debugfs -R 'cat /usr/lib/sysctl.d/90-headless-phone.conf' "${RAW_IMG}")"
+          grep -Fqx 'net.ipv4.ping_group_range = 0 2147483647' <<<"${SYSCTL_TXT}"
+          grep -Fqx 'kernel.pid_max = 32768' <<<"${SYSCTL_TXT}"
+          grep -Fqx 'vm.max_map_count = 1048576' <<<"${SYSCTL_TXT}"
           ZSTD_STAT="$(debugfs -R 'stat /usr/bin/zstd' "${RAW_IMG}")"
           grep -Eq 'Type:[[:space:]]+regular' <<<"${ZSTD_STAT}"
 
@@ -1719,10 +1751,7 @@ jobs:
           grep -Eq 'Mode:[[:space:]]+0755' <<<"${BTOP_STAT}"
 
           for apt_path in \
-            /etc/headless-phone/apt/headless-phone.asc \
-            /etc/headless-phone/apt/headless-phone.sources \
-            /etc/headless-phone/apt/90-headless-phone \
-            /etc/apt/keyrings/headless-phone.asc \
+            /usr/share/keyrings/headless-phone.asc \
             /etc/apt/sources.list.d/headless-phone.sources \
             /etc/apt/preferences.d/90-headless-phone; do
             APT_STAT="$(debugfs -R "stat ${apt_path}" "${RAW_IMG}")"
@@ -1732,8 +1761,8 @@ jobs:
           done
           HP_APT_SRC="$(debugfs -R 'cat /etc/apt/sources.list.d/headless-phone.sources' "${RAW_IMG}")"
           echo "${HP_APT_SRC}"
-          grep -Fq 'https://dbech.github.io/headless-phone/apt' <<<"${HP_APT_SRC}"
-          grep -Fq 'Signed-By: /etc/apt/keyrings/headless-phone.asc' <<<"${HP_APT_SRC}"
+          grep -Fq "${APT_REPO_URL}" <<<"${HP_APT_SRC}"
+          grep -Fq 'Signed-By: /usr/share/keyrings/headless-phone.asc' <<<"${HP_APT_SRC}"
           HP_APT_PIN="$(debugfs -R 'cat /etc/apt/preferences.d/90-headless-phone' "${RAW_IMG}")"
           echo "${HP_APT_PIN}"
           grep -Fq 'Package: btop' <<<"${HP_APT_PIN}"
@@ -1785,8 +1814,8 @@ jobs:
           fi
 
           if [[ -n "${VENDOR_BLACKLIST_MODULES:-}" || -n "${VENDOR_MODPROBE_OPTIONS:-}" ]]; then
-            echo "--- Checking /etc/modprobe.d/90-headless-vendor-fw.conf ---"
-            MODPROBE_CFG="$(debugfs -R 'cat /etc/modprobe.d/90-headless-vendor-fw.conf' "${RAW_IMG}")"
+            echo "--- Checking /usr/lib/modprobe.d/90-headless-vendor-fw.conf ---"
+            MODPROBE_CFG="$(debugfs -R 'cat /usr/lib/modprobe.d/90-headless-vendor-fw.conf' "${RAW_IMG}")"
             echo "${MODPROBE_CFG}"
             for mod in ${VENDOR_BLACKLIST_MODULES:-}; do
               grep -Fqx "blacklist ${mod}" <<<"${MODPROBE_CFG}"
@@ -1807,14 +1836,14 @@ jobs:
       - name: Compress sparse rootfs, package Debian corresponding sources, and write summary
         env:
           MODULES_SOURCE: ${{ steps.modules.outputs.source }}
+          APT_REPO_URL_VAR: ${{ vars.APT_REPO_URL }}
         run: |
           set -euo pipefail
 
           INSTALL_DOCKER="${INPUT_INSTALL_DOCKER:-1}"
           RAW_IMG="${PWD}/out/${DEVICE}/rootfs/rootfs-${DEVICE}.ext4"
           SPARSE_IMG="${PWD}/out/${DEVICE}/rootfs/userdata-${DEVICE}.simg"
-          SYS_BUNDLE_SRC="${PWD}/out/${DEVICE}/rootfs/headless-phone-system-${DEVICE}.tar.zst"
-          SYS_BUNDLE_NAME="headless-phone-system-${DEVICE}.tar.zst"
+          DEBS_DIR="${PWD}/out/${DEVICE}/rootfs/debs"
           STAGE="${PWD}/out/ci/rootfs-${DEVICE}"
           ROOTFS_NOTICE_NAME="SOURCES-AND-LICENSES-rootfs-${DEVICE}.txt"
           ROOTFS_SRC_ARCHIVE="rootfs-debian-source-${DEVICE}.tar"
@@ -1822,9 +1851,12 @@ jobs:
           # shellcheck source=/dev/null
           source "kernel/VERSIONS.env"
           # shellcheck source=/dev/null
+          source "packages/VERSIONS.env"
+          # shellcheck source=/dev/null
           source "packages/btop/VERSIONS.env"
           # shellcheck source=/dev/null
           source "devices/${DEVICE}/device.env"
+          APT_REPO_URL="${APT_REPO_URL_VAR:-${APT_REPO_URL_DEFAULT}}"
 
           TMP_DPKG="$(mktemp -d /tmp/rootfs-dpkg-XXXXXX)"
           trap 'rm -rf "${TMP_DPKG}"' EXIT
@@ -1838,8 +1870,9 @@ jobs:
           test "${PKG_COUNT}" -gt 0
 
           # Collect every unique Debian main source package (+ Built-Using GPL/LGPL static deps).
-          # Docker CE and custom btop packages are Apache-2.0 (documented below); non-free-firmware is proprietary blobs.
-          python3 - "${TMP_DPKG}/manifest.tsv" "${TMP_DPKG}/debian-source-specs.tsv" "${BTOP_DEB_VERSION}" <<'PY'
+          # Docker CE and custom btop packages are Apache-2.0; headless-phone-* packages come from this
+          # repository (AGPL-3.0-only) and kernel-source-<device>.tar.zst (GPL-2.0-only); non-free-firmware is blobs.
+          python3 - "${TMP_DPKG}/manifest.tsv" "${TMP_DPKG}/debian-source-specs.tsv" "${BTOP_DEB_VERSION}" "${DEVICE}" <<'PY'
           import pathlib, re, sys
 
           DOCKER_PKGS = {
@@ -1852,7 +1885,12 @@ jobs:
           BUILT_USING_RE = re.compile(r"([a-z0-9][a-z0-9+.-]*)\s*\(\s*=\s*([^)\s]+)\s*\)")
 
           btop_deb_version = sys.argv[3]
+          device = sys.argv[4]
           saw_custom_btop = False
+          saw_hp_system = False
+          saw_hp_device = False
+          saw_hp_kernel_meta = False
+          saw_hp_kernel_ver = False
           specs: set[tuple[str, str]] = set()
           for raw in pathlib.Path(sys.argv[1]).read_text(encoding="utf-8").splitlines():
               parts = raw.split("\t")
@@ -1865,6 +1903,18 @@ jobs:
               if pkg == "btop" and ver == btop_deb_version:
                   saw_custom_btop = True
                   continue
+              if pkg == "headless-phone-system":
+                  saw_hp_system = True
+                  continue
+              if pkg == f"headless-phone-device-{device}":
+                  saw_hp_device = True
+                  continue
+              if pkg == f"headless-phone-kernel-{device}":
+                  saw_hp_kernel_meta = True
+                  continue
+              if pkg.startswith(f"headless-phone-kernel-{device}-"):
+                  saw_hp_kernel_ver = True
+                  continue
               if pkg in DOCKER_PKGS or "non-free" in section:
                   continue
               if not src_pkg or not src_ver:
@@ -1873,6 +1923,11 @@ jobs:
 
           if not saw_custom_btop:
               raise SystemExit(f"ERROR: expected custom btop={btop_deb_version} in rootfs manifest")
+          if not (saw_hp_system and saw_hp_device and saw_hp_kernel_meta and saw_hp_kernel_ver):
+              raise SystemExit(
+                  f"ERROR: missing headless-phone native packages in rootfs manifest "
+                  f"(system={saw_hp_system}, device={saw_hp_device}, kernel_meta={saw_hp_kernel_meta}, kernel_ver={saw_hp_kernel_ver})"
+              )
           if not specs:
               raise SystemExit("ERROR: zero Debian main source packages resolved from manifest")
 
@@ -2087,8 +2142,9 @@ jobs:
           ---------------------------------------------------------------------------
           ${DOCKER_VERSIONS_SECTION}
 
-          headless-phone Signed APT Repository (Apache-2.0):
-            APT binary repo         : https://dbech.github.io/headless-phone/apt (${DEBIAN_SUITE} main, arm64)
+          headless-phone Signed APT Repository (AGPL-3.0-only / GPL-2.0-only / Apache-2.0):
+            APT binary repo         : ${APT_REPO_URL} (${DEBIAN_SUITE} main, arm64)
+            headless-phone packages : headless-phone-system, headless-phone-device-${DEVICE}, headless-phone-kernel-${DEVICE} (${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/tree/${GITHUB_SHA}/packages)
             btop                    : ${BTOP_DEB_VERSION} -> https://github.com/aristocratos/btop (tag ${BTOP_UPSTREAM_TAG}, commit ${BTOP_UPSTREAM_COMMIT}, tarball SHA-256 ${BTOP_UPSTREAM_TARBALL_SHA256})
             Pixel telemetry patches : ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/tree/${GITHUB_SHA}/packages/btop
 
@@ -2104,14 +2160,11 @@ jobs:
             zstd -T0 -c "${SPARSE_IMG}" > "${STAGE}/userdata-${DEVICE}.simg.zst"
             ZST_SZ="$(stat -c%s "${STAGE}/userdata-${DEVICE}.simg.zst")"
             ZST_DESC="${ZST_SZ} bytes"
-            STAGE_SUM_FILES+=("userdata-${DEVICE}.simg.zst")
+            mkdir -p "${STAGE}/debs"
+            cp -a "${DEBS_DIR}/"*.deb "${DEBS_DIR}/SHA256SUMS.txt" "${STAGE}/debs/"
+            STAGE_SUM_FILES+=("userdata-${DEVICE}.simg.zst" "${ROOTFS_SRC_ARCHIVE}")
           else
             ZST_DESC="skipped (verification-only CI run; downloadable artifacts uploaded with GPL sources on v* tags & workflow_dispatch)"
-          fi
-          cp -a "${SYS_BUNDLE_SRC}" "${STAGE}/${SYS_BUNDLE_NAME}"
-          STAGE_SUM_FILES+=("${SYS_BUNDLE_NAME}")
-          if [[ "${PACKAGE_SOURCES:-false}" == "true" ]]; then
-            STAGE_SUM_FILES+=("${ROOTFS_SRC_ARCHIVE}")
           fi
           STAGE_SUM_FILES+=("${ROOTFS_NOTICE_NAME}")
           test -s "${PWD}/out/${DEVICE}/rootfs/btop-deb.sha256"
@@ -2127,7 +2180,7 @@ jobs:
 
           RAW_SZ="$(stat -c%s "${RAW_IMG}")"
           SPARSE_SZ="$(stat -c%s "${SPARSE_IMG}")"
-          SYS_SZ="$(stat -c%s "${STAGE}/${SYS_BUNDLE_NAME}")"
+          DEB_COUNT="$(find "${DEBS_DIR}" -maxdepth 1 -name '*.deb' | wc -l)"
           if [[ "${PACKAGE_SOURCES:-false}" == "true" ]]; then
             ROOTFS_SRC_SZ="$(stat -c%s "${STAGE}/${ROOTFS_SRC_ARCHIVE}")"
             ROOTFS_SRC_DESC="\`${ROOTFS_SRC_ARCHIVE}\` (${DEBIAN_SRC_COUNT} source pkgs, ${ROOTFS_SRC_SZ} bytes)"
@@ -2154,7 +2207,7 @@ jobs:
           | Raw ext4 | ${RAW_SZ} bytes |
           | Android sparse (\`.simg\`) | ${SPARSE_SZ} bytes |
           | Compressed artifact (\`.simg.zst\`) | ${ZST_DESC} |
-          | System OTA bundle | \`${SYS_BUNDLE_NAME}\` (${SYS_SZ} bytes) |
+          | Built Debian packages | ${DEB_COUNT} \`.deb\` packages (system, device, kernel, btop) |
           | Debian source archive | ${ROOTFS_SRC_DESC} |
           | Source & license notice | \`${ROOTFS_NOTICE_NAME}\` |
           | Verification | ${VERIFY_DESC} |
@@ -2173,9 +2226,16 @@ jobs:
   rootfs-arch:
     name: Rootfs Arch (${{ matrix.device }}, arm64)
     needs: [checks, kernel]
-    if: needs.checks.outputs.run_arch_build == 'true'
+    if: >-
+      !cancelled() &&
+      needs.checks.result == 'success' &&
+      needs.checks.outputs.run_arch_build == 'true' &&
+      (
+        needs.kernel.result == 'success' ||
+        (needs.kernel.result == 'skipped' && needs.checks.outputs.run_build == 'false')
+      )
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 60
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -2183,6 +2243,7 @@ jobs:
     env:
       DEVICE: ${{ matrix.device }}
       INSTALL_DOCKER: ${{ inputs.install_docker || '1' }}
+      PACKAGE_SOURCES: ${{ needs.checks.outputs.package_sources }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -2193,72 +2254,204 @@ jobs:
           test "$(uname -m)" = aarch64
           sudo apt-get -o Acquire::Retries=3 update -qq
           sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
-            e2fsprogs android-sdk-libsparse-utils gcc zstd curl gnupg ca-certificates git python3 tar util-linux
+            e2fsprogs android-sdk-libsparse-utils gcc zstd curl gnupg ca-certificates git mercurial python3 tar util-linux
 
       - name: Download boot bundle artifact from kernel job
+        if: needs.checks.outputs.package_sources == 'true'
         uses: actions/download-artifact@v8
         with:
           name: boot-bundle-${{ matrix.device }}
           path: out/ci/boot-bundle-${{ matrix.device }}
 
-      - name: Verify boot bundle and extract kernel modules archive
+      - name: Verify boot bundle or prepare verification boot stub
+        id: modules
         run: |
           set -euo pipefail
-          BUNDLE_DIR="out/ci/boot-bundle-${DEVICE}"
-          BUNDLE_TAR="${BUNDLE_DIR}/headless-phone-boot-${DEVICE}.tar.zst"
-          (cd "${BUNDLE_DIR}" && sha256sum -c SHA256SUMS.txt)
           mkdir -p "out/${DEVICE}/boot"
-          MOD_MEMBER="$(tar --zstd -tf "${BUNDLE_TAR}" | grep -E '^(\./)?modules-[^/]+\.tar\.zst$')"
-          tar --zstd -xf "${BUNDLE_TAR}" -C "out/${DEVICE}/boot" "${MOD_MEMBER}"
+          if [[ "${PACKAGE_SOURCES:-false}" == "true" ]]; then
+            BUNDLE_DIR="out/ci/boot-bundle-${DEVICE}"
+            BUNDLE_TAR="${BUNDLE_DIR}/headless-phone-boot-${DEVICE}.tar.zst"
+            (cd "${BUNDLE_DIR}" && sha256sum -c SHA256SUMS.txt)
+            tar --zstd -xf "${BUNDLE_TAR}" -C "out/${DEVICE}/boot"
+            (cd "out/${DEVICE}/boot" && sha256sum -c SHA256SUMS.txt)
+            MODULES_SOURCE="fresh-kernel-build"
+          elif [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
+            echo "ERROR: release tag builds require PACKAGE_SOURCES=true and a real boot-bundle artifact." >&2
+            exit 1
+          else
+            echo "Preparing minimal verification-only boot & modules stub for Arch (no binary rootfs artifact will be uploaded)."
+            TMP_MOD="$(mktemp -d /tmp/ci-verify-arch-mod-XXXXXX)"
+            trap 'rm -rf "${TMP_MOD}"' EXIT
+            mkdir -p "${TMP_MOD}/lib/modules/0.0.0-ci-verify"
+            : > "${TMP_MOD}/lib/modules/0.0.0-ci-verify/modules.dep"
+            : > "${TMP_MOD}/lib/modules/0.0.0-ci-verify/modules.order"
+            : > "${TMP_MOD}/lib/modules/0.0.0-ci-verify/modules.builtin"
+            tar --zstd -cf "out/${DEVICE}/boot/modules-0.0.0-ci-verify.tar.zst" -C "${TMP_MOD}" lib
+            truncate -s 4096 "out/${DEVICE}/boot/boot.img"
+            python3 - "out/${DEVICE}/boot/boot-manifest.json" "${DEVICE}" <<'PY'
+          import json, pathlib, sys
+          pathlib.Path(sys.argv[1]).write_text(
+              json.dumps(
+                  {
+                      "schema_version": 1,
+                      "device": sys.argv[2],
+                      "kernel_release": "0.0.0-ci-verify",
+                      "images": [{"partition": "boot", "file": "boot.img", "size": 4096}],
+                  },
+                  indent=2,
+              ) + "\n",
+              encoding="utf-8",
+          )
+          PY
+            (
+              cd "out/${DEVICE}/boot"
+              LC_ALL=C sha256sum boot.img boot-manifest.json modules-0.0.0-ci-verify.tar.zst > SHA256SUMS.txt
+            )
+            MODULES_SOURCE="ci-verify-stub"
+          fi
+          echo "source=${MODULES_SOURCE}" | tee -a "${GITHUB_OUTPUT}"
 
-      - name: Build Arch Linux ARM rootfs natively
+      - name: Build Arch Linux ARM rootfs natively (and collect GPL sources unprivileged)
+        env:
+          PACMAN_REPO_URL_VAR: ${{ vars.PACMAN_REPO_URL }}
         run: |
           set -euo pipefail
+          # shellcheck source=/dev/null
+          source packages/VERSIONS.env
+          # shellcheck source=/dev/null
+          source packages/btop/VERSIONS.env
+
+          PACMAN_REPO_URL="${PACMAN_REPO_URL_VAR:-${PACMAN_REPO_URL_DEFAULT}}"
+          PACMAN_REPO_URL="${PACMAN_REPO_URL%/}"
           HEADLESS_VERSION="git-${GITHUB_SHA:0:12}"
+          BTOP_PKG_PATH=""
+          LIVE_PACMAN_TMP=""
+          LOCAL_ARCH_SRC="${PWD}/out/${DEVICE}/local-arch-sources"
+          trap 'rm -rf "${LIVE_PACMAN_TMP}"' EXIT
+
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             HEADLESS_VERSION="${GITHUB_REF_NAME}"
+            # On release tags, consume the exact GPG-verified headless-btop package from
+            # the live signed Pacman R2 repository so released Arch images and R2 match byte-for-byte.
+            LIVE_PACMAN_TMP="$(mktemp -d /tmp/ci-live-pacman-XXXXXX)"
+            chmod 0700 "${LIVE_PACMAN_TMP}"
+            python3 pacman/build_repo.py \
+              --fetch-live-url "${PACMAN_REPO_URL}" \
+              --public-key "${PWD}/rootfs/arch/overlay/etc/headless-phone/pacman/headless-phone.asc" \
+              --output-dir "${LIVE_PACMAN_TMP}" \
+              --repo-name headless-phone \
+              --arch aarch64
+            BTOP_PKG_PATH="${LIVE_PACMAN_TMP}/pkgs/headless-btop-${BTOP_UPSTREAM_VERSION}-${BTOP_ARCH_PKGREL}-aarch64.pkg.tar.zst"
+            if [[ ! -s "${BTOP_PKG_PATH}" ]]; then
+              echo "ERROR: live signed Pacman repo (${PACMAN_REPO_URL}) does not contain $(basename "${BTOP_PKG_PATH}"); publish Pacman repo before tagging release." >&2
+              exit 1
+            fi
           fi
+
           sudo env \
             OUT_DIR="${PWD}/out/${DEVICE}" \
             BOOTSTRAP_MODE=root \
             INSTALL_DOCKER="${INSTALL_DOCKER}" \
+            BTOP_PKG_PATH="${BTOP_PKG_PATH}" \
+            PACMAN_REPO_URL="${PACMAN_REPO_URL}" \
+            SKIP_SOURCE_COLLECTION=1 \
+            LOCAL_SOURCES_OUT="${LOCAL_ARCH_SRC}" \
+            GITHUB_SERVER_URL="${GITHUB_SERVER_URL:-}" \
+            GITHUB_REPOSITORY="${GITHUB_REPOSITORY:-}" \
             GITHUB_SHA="${GITHUB_SHA:-}" \
             HEADLESS_VERSION="${HEADLESS_VERSION}" \
             bash rootfs/build.sh --distro arch "${DEVICE}"
-          sudo chown -R "$(id -u):$(id -g)" "out/${DEVICE}/rootfs-arch"
+          sudo chown -R "$(id -u):$(id -g)" "out/${DEVICE}/rootfs-arch" "${LOCAL_ARCH_SRC}"
 
-      - name: Verify Arch system bundle and ext4 image
+          # Collect and verify upstream GPL/copyleft corresponding sources strictly unprivileged
+          # (never under sudo/root). Verification-only runs (PACKAGE_SOURCES=false) skip uploading
+          # any binary artifact and run local-only mode to keep PR runs fast.
+          SOURCE_MODE="local-only"
+          if [[ "${PACKAGE_SOURCES:-false}" == "true" ]]; then
+            SOURCE_MODE="full"
+          elif [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
+            echo "ERROR: release tag builds require PACKAGE_SOURCES=true for full Arch GPL corresponding sources." >&2
+            exit 1
+          fi
+          python3 rootfs/arch/collect_arch_sources.py \
+            --device "${DEVICE}" \
+            --output-dir "out/${DEVICE}/rootfs-arch" \
+            --manifest "out/${DEVICE}/rootfs-arch/pacman-manifest-${DEVICE}-arch.tsv" \
+            --sources-dir "${LOCAL_ARCH_SRC}" \
+            --mode "${SOURCE_MODE}" \
+            --docker-enabled "${INSTALL_DOCKER}"
+
+      - name: Verify Arch packages and ext4 image
+        env:
+          MODULES_SOURCE: ${{ steps.modules.outputs.source }}
         run: |
           set -euo pipefail
           cd "out/${DEVICE}/rootfs-arch"
           RAW_IMG="rootfs-${DEVICE}-arch.ext4"
-          SYS_BUNDLE="headless-phone-system-${DEVICE}-arch.tar.zst"
           test -s "userdata-${DEVICE}-arch.simg"
           test -s "SOURCES-AND-LICENSES-rootfs-${DEVICE}-arch.txt"
           test -s "pacman-manifest-${DEVICE}-arch.tsv"
+          test ! -e "headless-phone-system-${DEVICE}-arch.tar.zst"
+          if [[ "${PACKAGE_SOURCES:-true}" == "true" ]]; then
+            shopt -s nullglob
+            arch_src_tars=(rootfs-arch-source-"${DEVICE}"*.tar)
+            test "${#arch_src_tars[@]}" -gt 0
+            if grep -Fq 'LOCAL DEVELOPMENT ONLY' "SOURCES-AND-LICENSES-rootfs-${DEVICE}-arch.txt"; then
+              echo "ERROR: Arch license notice indicates local-only build without upstream corresponding sources" >&2
+              exit 1
+            fi
+            for idx in "${!arch_src_tars[@]}"; do
+              src_tar="${arch_src_tars[$idx]}"
+              test -s "${src_tar}"
+              src_sz="$(stat -c%s "${src_tar}")"
+              if (( src_sz >= 2000000000 )); then
+                echo "ERROR: ${src_tar} (${src_sz} bytes) exceeds GitHub 2 GiB release asset limit" >&2
+                exit 1
+              fi
+              tar -tf "${src_tar}" >/dev/null
+              if (( idx == 0 )); then
+                tar -tf "${src_tar}" MANIFEST.json >/dev/null
+              fi
+              src_sha="$(sha256sum "${src_tar}" | awk '{print $1}')"
+              grep -Fq "${src_sha}  ${src_tar}" "SOURCES-AND-LICENSES-rootfs-${DEVICE}-arch.txt"
+            done
+          fi
           if cut -f1 "pacman-manifest-${DEVICE}-arch.tsv" | grep -Eqx 'base-devel|gcc|meson'; then
             echo "ERROR: build tools were left in the Arch image" >&2
             exit 1
           fi
 
-          SYS_LIST="$(tar --zstd -tf "${SYS_BUNDLE}")"
-          grep -Fqx 'system-manifest.json' <<<"${SYS_LIST}"
-          grep -Fqx 'SHA256SUMS.txt' <<<"${SYS_LIST}"
-          grep -Fqx 'payload/usr/local/sbin/os-upgrade' <<<"${SYS_LIST}"
-          grep -Fqx 'payload/usr/local/sbin/pacman-repo-sync' <<<"${SYS_LIST}"
-          grep -Fqx 'payload/etc/systemd/system/pacman-repo-sync.service' <<<"${SYS_LIST}"
-          if grep -Fq 'apt-repo-sync.service' <<<"${SYS_LIST}"; then
-            echo "ERROR: Debian APT service in Arch bundle" >&2
-            exit 1
-          fi
-          tar --zstd -xOf "${SYS_BUNDLE}" system-manifest.json | python3 -c '
-          import json, os, sys
-          manifest = json.load(sys.stdin)
-          if manifest["distro"] != "arch" or manifest["device"] != os.environ["DEVICE"]:
-              sys.exit("ERROR: wrong distro or device in Arch system manifest")
-          '
+          # Verify staged native Arch packages (system, device, versioned+meta kernel, and optional btop).
+          test -d pkgs
+          (cd pkgs && sha256sum -c SHA256SUMS.txt)
+          shopt -s nullglob
+          sys_pkgs=(pkgs/headless-phone-system-*-any.pkg.tar.zst)
+          dev_pkgs=(pkgs/headless-phone-device-"${DEVICE}"-*-aarch64.pkg.tar.zst)
+          kern_pkgs=(pkgs/headless-phone-kernel-"${DEVICE}"-*-aarch64.pkg.tar.zst)
+          shopt -u nullglob
+          test "${#sys_pkgs[@]}" -eq 1
+          test "${#dev_pkgs[@]}" -eq 1
+          test "${#kern_pkgs[@]}" -ge 2
+          for pkg in "${sys_pkgs[@]}" "${dev_pkgs[@]}" "${kern_pkgs[@]}"; do
+            if tar --zstd -tf "${pkg}" | grep -Eq '^(./)?(usr/sbin|usr/local)(/|$)'; then
+              echo "ERROR: ${pkg} violates Arch FHS (/usr/sbin or /usr/local)" >&2
+              exit 1
+            fi
+          done
 
           e2fsck -fn "${RAW_IMG}"
+          if [[ "${MODULES_SOURCE:-fresh-kernel-build}" == "ci-verify-stub" ]]; then
+            DUMPE2FS_HDR="$(dumpe2fs -h "${RAW_IMG}" 2>/dev/null)"
+            FREE_BLOCKS="$(awk -F: '/^Free blocks:/ {gsub(/[[:space:]]/, "", $2); print $2}' <<<"${DUMPE2FS_HDR}")"
+            BLOCK_SIZE="$(awk -F: '/^Block size:/ {gsub(/[[:space:]]/, "", $2); print $2}' <<<"${DUMPE2FS_HDR}")"
+            FREE_BYTES=$(( FREE_BLOCKS * BLOCK_SIZE ))
+            FREE_MIB=$(( FREE_BYTES / 1048576 ))
+            echo "Arch ext4 free headroom: ${FREE_MIB} MiB (${FREE_BLOCKS} x ${BLOCK_SIZE} B)"
+            if (( FREE_BYTES < 134217728 )); then
+              echo "ERROR: Arch ext4 free headroom (${FREE_MIB} MiB) is below 128 MiB reserve" >&2
+              exit 1
+            fi
+          fi
           image_stat() {
             echo "Checking $1" >&2
             debugfs -R "stat $1" "${RAW_IMG}"
@@ -2273,20 +2466,27 @@ jobs:
 
           for tool in audio-ctl bt-ctl camera-ctl display-ctl flashlight gnss-ctl gpu-ctl gxp-ctl \
               haptics-ctl hw-buttons hw-jpeg hw-status lm-ctl mfc-decode mfc-encode nfc-ctl \
-              sensors-ctl tof-range tpu-ctl uwb-ctl wireless-power; do
-            check_file "/usr/local/bin/${tool}" 0755
+              sensors-ctl tof-range tpu-ctl uwb-ctl wireless-power \
+              boot-ctl mount-vendor firstboot-setup mark-boot-ok brownout-guard \
+              charge-limit power-metrics usb-role display-off cloud-init-lite \
+              sony-qmi-compat headless-migrate-pacman; do
+            check_file "/usr/bin/${tool}" 0755
           done
-          for tool in mount-vendor firstboot-setup mark-boot-ok os-upgrade brownout-guard \
-              charge-limit power-metrics usb-role display-off cloud-init-lite sony-qmi-compat \
-              pacman-repo-sync; do
-            check_file "/usr/local/sbin/${tool}" 0755
+          for lib in headless_bionic.py headless_bootctrl.py headless_bootimg.py headless_pacman_migrate.py; do
+            check_file "/usr/lib/headless-phone/${lib}" 0644
           done
           for cfg in /etc/pacman.d/headless-phone.conf /usr/share/pacman/keyrings/headless-phone.gpg \
-              /usr/share/pacman/keyrings/headless-phone-trusted; do
+              /usr/share/pacman/keyrings/headless-phone-trusted /usr/lib/systemd/logind.conf.d/90-headless-phone.conf; do
             check_file "${cfg}" 0644
           done
-          image_stat /usr/local/bin/cloud-init | grep -Fq 'Fast link dest: "/usr/local/sbin/cloud-init-lite"'
-          check_file /var/lib/headless-phone/installed-system-manifest.json 0644
+          image_stat /usr/local/bin/cloud-init | grep -Fq 'Fast link dest: "/usr/bin/cloud-init-lite"'
+          for retired in /usr/bin/os-upgrade /usr/local/sbin/os-upgrade /usr/bin/pacman-repo-sync \
+              /usr/local/sbin/pacman-repo-sync /usr/bin/apt-repo-sync /usr/local/sbin/apt-repo-sync; do
+            if image_stat "${retired}" | grep -Eq 'Type:[[:space:]]+'; then
+              echo "ERROR: retired tool ${retired} should not exist in Arch image" >&2
+              exit 1
+            fi
+          done
           if [[ "${INSTALL_DOCKER}" == 1 ]]; then
             check_file /usr/bin/docker 0755
           fi
@@ -2298,18 +2498,13 @@ jobs:
           case "${DEVICE}" in
             raven)
               check_file /usr/bin/iwpan 0755
-              # Workers and shims must be the same in the image and in the OTA bundle.
-              BUNDLE_MODES="$(tar --zstd -xOf "${SYS_BUNDLE}" system-manifest.json | python3 -c '
-          import json, sys
-          for entry in json.load(sys.stdin)["files"]:
-              print(entry.get("mode", "-"), entry["path"])
-          ')"
-              for file in headless-tpu/headless-tpu-worker headless-camera/headless-camera-worker \
-                  headless-gpu/headless-gpu-worker headless-sensors/headless-sensors-worker \
-                  headless-gnss/shim/libheadless_gnss_stubs.so; do
-                check_file "/usr/local/lib/${file}" 0755
-                grep -Fqx "payload/usr/local/lib/${file}" <<<"${SYS_LIST}"
-                grep -Fqx "0755 /usr/local/lib/${file}" <<<"${BUNDLE_MODES}"
+              for file in tpu/headless-tpu-worker camera/headless-camera-worker \
+                  gpu/headless-gpu-worker sensors/headless-sensors-worker \
+                  gnss/shim/libheadless_gnss_stubs.so; do
+                check_file "/usr/lib/headless-phone/${file}" 0755
+              done
+              for subsys in tpu camera gpu sensors gnss; do
+                image_stat "/usr/local/lib/headless-${subsys}" | grep -Eq 'Type:[[:space:]]+symlink'
               done
               ;;
             flame)
@@ -2321,43 +2516,59 @@ jobs:
           esac
 
           # The two early-boot units declare WantedBy=sysinit.target.
-          for unit in NetworkManager.service sshd.service pacman-init.service pacman-repo-sync.service mark-boot-ok.service "${DEVICE_UNITS[@]}"; do
+          for unit in NetworkManager.service sshd.service pacman-init.service mark-boot-ok.service "${DEVICE_UNITS[@]}"; do
             image_stat "/etc/systemd/system/multi-user.target.wants/${unit}" | grep -Eq 'Type:[[:space:]]+symlink'
           done
           for unit in mount-vendor.service firstboot-setup.service; do
             image_stat "/etc/systemd/system/sysinit.target.wants/${unit}" | grep -Eq 'Type:[[:space:]]+symlink'
           done
-          for dir in /usr/lib/systemd/system /etc/systemd/system /etc/systemd/system/multi-user.target.wants; do
-            if image_stat "${dir}/apt-repo-sync.service" | grep -q 'Inode:'; then
-              echo "ERROR: unexpected ${dir}/apt-repo-sync.service" >&2
-              exit 1
-            fi
+          for retired_svc in apt-repo-sync.service pacman-repo-sync.service; do
+            for dir in /usr/lib/systemd/system /etc/systemd/system /etc/systemd/system/multi-user.target.wants; do
+              if image_stat "${dir}/${retired_svc}" | grep -q 'Inode:'; then
+                echo "ERROR: unexpected ${dir}/${retired_svc}" >&2
+                exit 1
+              fi
+            done
           done
 
       - name: Compress sparse Arch rootfs and stage build artifacts
         run: |
           set -euo pipefail
+          shopt -s nullglob
           DEST="${PWD}/out/ci/rootfs-arch-${DEVICE}"
+          rm -rf "${DEST}"
           mkdir -p "${DEST}"
           cd "out/${DEVICE}/rootfs-arch"
-          zstd -T0 -c "userdata-${DEVICE}-arch.simg" > "${DEST}/userdata-${DEVICE}-arch.simg.zst"
-          cp "headless-phone-system-${DEVICE}-arch.tar.zst" \
-             "SOURCES-AND-LICENSES-rootfs-${DEVICE}-arch.txt" \
-             "pacman-manifest-${DEVICE}-arch.tsv" "${DEST}/"
-          LOCAL_SOURCE="rootfs-arch-local-source-${DEVICE}.tar.zst"
-          if [[ -f "${LOCAL_SOURCE}" ]]; then
-            cp "${LOCAL_SOURCE}" "${DEST}/"
+          if [[ "${PACKAGE_SOURCES:-true}" == "true" ]]; then
+            mkdir -p "${DEST}/pkgs"
+            arch_src_tars=(rootfs-arch-source-"${DEVICE}"*.tar)
+            test "${#arch_src_tars[@]}" -gt 0
+            zstd -T0 -c "userdata-${DEVICE}-arch.simg" > "${DEST}/userdata-${DEVICE}-arch.simg.zst"
+            cp "SOURCES-AND-LICENSES-rootfs-${DEVICE}-arch.txt" \
+               "pacman-manifest-${DEVICE}-arch.tsv" \
+               "${arch_src_tars[@]}" "${DEST}/"
+            cp -a pkgs/*.pkg.tar.* pkgs/SHA256SUMS.txt "${DEST}/pkgs/"
+            if [[ -f "btop-pkg.sha256" ]]; then
+              cp "btop-pkg.sha256" "${DEST}/"
+            fi
+            cd "${DEST}"
+            mapfile -t top_files < <(find . -maxdepth 1 -type f ! -name SHA256SUMS.txt -printf '%f\n' | LC_ALL=C sort)
+            LC_ALL=C sha256sum "${top_files[@]}" > SHA256SUMS.txt
+            {
+              echo "### Arch Linux ARM rootfs (${DEVICE})"
+              echo "Docker enabled = ${INSTALL_DOCKER}. Full GPL/copyleft corresponding source packaged (${#arch_src_tars[@]} archive(s))."
+              echo
+              sed 's/^/    /' SHA256SUMS.txt
+            } >> "${GITHUB_STEP_SUMMARY}"
+          else
+            {
+              echo "### Arch Linux ARM rootfs (${DEVICE})"
+              echo "Docker enabled = ${INSTALL_DOCKER}. Verification-only CI run (downloadable artifacts and full upstream GPL archives are uploaded on \`v*\` tags & \`workflow_dispatch\`)."
+            } >> "${GITHUB_STEP_SUMMARY}"
           fi
-          cd "${DEST}"
-          sha256sum * > SHA256SUMS.txt
-          {
-            echo "### Arch Linux ARM rootfs (${DEVICE})"
-            echo "Workflow artifact only (not published to GitHub Releases until full GPL corresponding source is packaged). Docker enabled = ${INSTALL_DOCKER}."
-            echo
-            sed 's/^/    /' SHA256SUMS.txt
-          } >> "${GITHUB_STEP_SUMMARY}"
 
       - name: Upload Arch rootfs artifact
+        if: needs.checks.outputs.package_sources == 'true'
         uses: actions/upload-artifact@v7
         with:
           name: rootfs-arch-${{ matrix.device }}
@@ -2366,11 +2577,11 @@ jobs:
           retention-days: 14
           if-no-files-found: error
 
-  # Debian only. Arch releases require ARCH_VERIFICATION_STATUS="verified"
-  # and full GPL corresponding-source packaging for the shipped Arch binaries.
+  # Publishes verified Debian and Arch Linux ARM release artifacts with complete
+  # corresponding sources for every shipped GPL/copyleft binary.
   release:
     name: Publish GitHub Release
-    needs: [checks, kernel, rootfs]
+    needs: [checks, kernel, rootfs, rootfs-arch]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     timeout-minutes: 25
@@ -2385,23 +2596,34 @@ jobs:
         with:
           path: release-artifacts
 
-      - name: Verify live signed APT repository & rootfs btop digest parity
+      - name: Verify live signed APT & Pacman repositories and rootfs btop digest parity
+        env:
+          APT_REPO_URL_VAR: ${{ vars.APT_REPO_URL }}
+          PACMAN_REPO_URL_VAR: ${{ vars.PACMAN_REPO_URL }}
         run: |
           set -euo pipefail
 
           # shellcheck source=/dev/null
+          source packages/VERSIONS.env
+          # shellcheck source=/dev/null
           source packages/btop/VERSIONS.env
 
-          if ! command -v gpg >/dev/null 2>&1; then
+          if ! command -v gpg >/dev/null 2>&1 || ! command -v zstd >/dev/null 2>&1; then
             sudo apt-get -o Acquire::Retries=3 update -qq
-            sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends gnupg
+            sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends gnupg zstd
           fi
 
-          APT_URL="https://dbech.github.io/headless-phone/apt"
+          APT_URL="${APT_REPO_URL_VAR:-${APT_REPO_URL_DEFAULT}}"
+          PACMAN_URL="${PACMAN_REPO_URL_VAR:-${PACMAN_REPO_URL_DEFAULT}}"
           PUB_KEY="${PWD}/rootfs/overlay/etc/headless-phone/apt/headless-phone.asc"
           TMP_VER="$(mktemp -d /tmp/release-apt-check-XXXXXX)"
-          trap 'rm -rf "${TMP_VER}"' EXIT
-          chmod 0700 "${TMP_VER}"
+          TMP_PAC="$(mktemp -d /tmp/release-pacman-check-XXXXXX)"
+          TMP_DEB_STAGE="$(mktemp -d /tmp/release-deb-stage-XXXXXX)"
+          TMP_DEB_DRY="$(mktemp -d /tmp/release-deb-dry-XXXXXX)"
+          TMP_ARCH_STAGE="$(mktemp -d /tmp/release-arch-stage-XXXXXX)"
+          TMP_ARCH_DRY="$(mktemp -d /tmp/release-arch-dry-XXXXXX)"
+          trap 'rm -rf "${TMP_VER}" "${TMP_PAC}" "${TMP_DEB_STAGE}" "${TMP_DEB_DRY}" "${TMP_ARCH_STAGE}" "${TMP_ARCH_DRY}"' EXIT
+          chmod 0700 "${TMP_VER}" "${TMP_PAC}" "${TMP_DEB_STAGE}" "${TMP_DEB_DRY}" "${TMP_ARCH_STAGE}" "${TMP_ARCH_DRY}"
 
           echo "Authenticating live signed APT repository at ${APT_URL} for btop=${BTOP_DEB_VERSION}..."
           python3 apt/build_repo.py \
@@ -2415,16 +2637,17 @@ jobs:
 
           LIVE_DEB="${TMP_VER}/debs/btop_${BTOP_DEB_VERSION}_arm64.deb"
           if [[ ! -s "${LIVE_DEB}" ]]; then
-            echo "ERROR: live signed APT repo does not publish btop_${BTOP_DEB_VERSION}_arm64.deb; run/wait for 'Package Repositories (APT & Pacman arm64)' before releasing." >&2
+            echo "ERROR: live signed APT repo (${APT_URL}) does not publish btop_${BTOP_DEB_VERSION}_arm64.deb; run/wait for 'Package Repositories (APT & Pacman / Cloudflare R2)' before releasing." >&2
             exit 1
           fi
           LIVE_SHA="$(sha256sum "${LIVE_DEB}" | awk '{print $1}')"
 
           shopt -s nullglob
           rootfs_dirs=(release-artifacts/rootfs-*)
-          test "${#rootfs_dirs[@]}" -gt 0
+          checked_debian_rootfs=0
           for dir in "${rootfs_dirs[@]}"; do
             [[ -d "${dir}" ]] || continue
+            [[ "$(basename "${dir}")" == rootfs-arch-* ]] && continue
             (cd "${dir}" && sha256sum -c SHA256SUMS.txt)
             DIGEST_FILE="${dir}/btop-deb.sha256"
             if [[ ! -s "${DIGEST_FILE}" ]]; then
@@ -2439,8 +2662,102 @@ jobs:
               echo "  live   : btop_${BTOP_DEB_VERSION}_arm64.deb (${LIVE_SHA})" >&2
               exit 1
             fi
+            checked_debian_rootfs=$((checked_debian_rootfs + 1))
             echo "Verified exact btop .deb SHA-256 parity for ${dir}: ${LIVE_SHA}"
+            test -d "${dir}/debs"
+            (cd "${dir}/debs" && sha256sum -c SHA256SUMS.txt)
+            for deb in "${dir}/debs/"*.deb; do
+              [[ -f "${deb}" ]] || continue
+              base="$(basename "${deb}")"
+              if [[ -f "${TMP_DEB_STAGE}/${base}" ]]; then
+                sha_a="$(sha256sum "${TMP_DEB_STAGE}/${base}" | awk '{print $1}')"
+                sha_b="$(sha256sum "${deb}" | awk '{print $1}')"
+                if [[ "${sha_a}" != "${sha_b}" ]]; then
+                  echo "ERROR: non-reproducible duplicate .deb ${base} across rootfs builds (${sha_a} != ${sha_b})" >&2
+                  exit 1
+                fi
+              else
+                cp -a "${deb}" "${TMP_DEB_STAGE}/${base}"
+              fi
+            done
           done
+          test "${checked_debian_rootfs}" -gt 0
+          echo "Validating release Debian packages (immutability & kernel module identity) against authenticated live APT repo..."
+          python3 apt/build_repo.py \
+            --deb-dir "${TMP_DEB_STAGE}" \
+            --output-dir "${TMP_DEB_DRY}" \
+            --suite trixie \
+            --component main \
+            --public-key "${PUB_KEY}" \
+            --existing-packages "${TMP_VER}/dists/trixie/main/binary-arm64/Packages" \
+            --carry-forward-dir "${TMP_VER}" \
+            --max-kernel-versions "${APT_MAX_KERNEL_VERSIONS}" \
+            --unsigned
+
+          WANT_ARCH_BTOP="headless-btop-${BTOP_UPSTREAM_VERSION}-${BTOP_ARCH_PKGREL}-aarch64.pkg.tar.zst"
+          echo "Authenticating live signed Pacman repository at ${PACMAN_URL} for ${WANT_ARCH_BTOP}..."
+          python3 pacman/build_repo.py \
+            --fetch-live-url "${PACMAN_URL}" \
+            --public-key "${PUB_KEY}" \
+            --output-dir "${TMP_PAC}" \
+            --repo-name headless-phone \
+            --arch aarch64 \
+            --retain-prior-versions 4
+          LIVE_ARCH_PKG="${TMP_PAC}/pkgs/${WANT_ARCH_BTOP}"
+          if [[ ! -s "${LIVE_ARCH_PKG}" ]]; then
+            echo "ERROR: live signed Pacman repo (${PACMAN_URL}) does not publish ${WANT_ARCH_BTOP}; run/wait for 'Package Repositories (APT & Pacman / Cloudflare R2)' before releasing." >&2
+            exit 1
+          fi
+          LIVE_ARCH_SHA="$(sha256sum "${LIVE_ARCH_PKG}" | awk '{print $1}')"
+
+          checked_arch_rootfs=0
+          for dir in release-artifacts/rootfs-arch-*; do
+            [[ -d "${dir}" ]] || continue
+            DIGEST_FILE="${dir}/btop-pkg.sha256"
+            if [[ ! -s "${DIGEST_FILE}" ]]; then
+              echo "ERROR: missing ${DIGEST_FILE} in Arch rootfs artifact" >&2
+              exit 1
+            fi
+            BAKED_SHA="$(awk '{print $1}' "${DIGEST_FILE}")"
+            BAKED_NAME="$(awk '{print $2}' "${DIGEST_FILE}")"
+            if [[ "${BAKED_NAME}" != "${WANT_ARCH_BTOP}" || "${BAKED_SHA}" != "${LIVE_ARCH_SHA}" ]]; then
+              echo "ERROR: Arch rootfs ${dir} baked headless-btop digest mismatch against live signed Pacman repo!" >&2
+              echo "  rootfs : ${BAKED_NAME} (${BAKED_SHA})" >&2
+              echo "  live   : ${WANT_ARCH_BTOP} (${LIVE_ARCH_SHA})" >&2
+              exit 1
+            fi
+            checked_arch_rootfs=$((checked_arch_rootfs + 1))
+            echo "Verified exact headless-btop .pkg.tar.zst SHA-256 parity for ${dir}: ${LIVE_ARCH_SHA}"
+            test -d "${dir}/pkgs"
+            (cd "${dir}/pkgs" && sha256sum -c SHA256SUMS.txt)
+            for pkg in "${dir}/pkgs/"*.pkg.tar.*; do
+              [[ -f "${pkg}" ]] || continue
+              base="$(basename "${pkg}")"
+              [[ "${base}" == headless-btop-* ]] && continue
+              if [[ -f "${TMP_ARCH_STAGE}/${base}" ]]; then
+                sha_a="$(sha256sum "${TMP_ARCH_STAGE}/${base}" | awk '{print $1}')"
+                sha_b="$(sha256sum "${pkg}" | awk '{print $1}')"
+                if [[ "${sha_a}" != "${sha_b}" ]]; then
+                  echo "ERROR: non-reproducible duplicate Arch package ${base} across rootfs-arch builds (${sha_a} != ${sha_b})" >&2
+                  exit 1
+                fi
+              else
+                cp -a "${pkg}" "${TMP_ARCH_STAGE}/${base}"
+              fi
+            done
+          done
+          test "${checked_arch_rootfs}" -gt 0
+          echo "Validating release Arch packages (immutability & durable kernel module identity) against authenticated live Pacman repo..."
+          python3 pacman/build_repo.py \
+            --pkg-dir "${TMP_ARCH_STAGE}" \
+            --output-dir "${TMP_ARCH_DRY}" \
+            --repo-name headless-phone \
+            --arch aarch64 \
+            --public-key "${PUB_KEY}" \
+            --carry-forward-dir "${TMP_PAC}" \
+            --retain-prior-versions 4 \
+            --max-kernel-versions "${PACMAN_MAX_KERNEL_VERSIONS}" \
+            --unsigned
 
       - name: Verify artifact checksums and stage release assets
         run: |
@@ -2449,15 +2766,40 @@ jobs:
           shopt -s nullglob
           mkdir -p release-dist
 
-          if compgen -G 'release-artifacts/rootfs-arch-*' >/dev/null; then
-            echo "ERROR: Arch artifacts cannot be published in Debian releases" >&2
-            exit 1
-          fi
-
           for dir in release-artifacts/boot-bundle-* release-artifacts/rootfs-*; do
             [[ -d "${dir}" ]] || continue
             echo "Verifying ${dir}/SHA256SUMS.txt"
             (cd "${dir}" && sha256sum -c SHA256SUMS.txt)
+          done
+
+          # Verify every Arch Linux ARM artifact carries full corresponding source archives (< 2 GiB each).
+          arch_dirs=(release-artifacts/rootfs-arch-*)
+          test "${#arch_dirs[@]}" -gt 0
+          for dir in "${arch_dirs[@]}"; do
+            [[ -d "${dir}" ]] || continue
+            dev="${dir##*/rootfs-arch-}"
+            test -s "${dir}/userdata-${dev}-arch.simg.zst"
+            test ! -e "${dir}/headless-phone-system-${dev}-arch.tar.zst"
+            test -d "${dir}/pkgs"
+            (cd "${dir}/pkgs" && sha256sum -c SHA256SUMS.txt)
+            notice="${dir}/SOURCES-AND-LICENSES-rootfs-${dev}-arch.txt"
+            test -s "${notice}"
+            if grep -Fq 'LOCAL DEVELOPMENT ONLY' "${notice}"; then
+              echo "ERROR: ${notice} is a local-only build without upstream corresponding sources" >&2
+              exit 1
+            fi
+            dev_src_tars=("${dir}"/rootfs-arch-source-"${dev}"*.tar)
+            test "${#dev_src_tars[@]}" -gt 0
+            for src_tar in "${dev_src_tars[@]}"; do
+              test -s "${src_tar}"
+              src_sz="$(stat -c%s "${src_tar}")"
+              if (( src_sz >= 2000000000 )); then
+                echo "ERROR: ${src_tar} (${src_sz} bytes) exceeds GitHub 2 GiB release asset limit" >&2
+                exit 1
+              fi
+              src_sha="$(sha256sum "${src_tar}" | awk '{print $1}')"
+              grep -Fq "${src_sha}  $(basename "${src_tar}")" "${notice}"
+            done
           done
 
           boot_tars=(release-artifacts/boot-bundle-*/headless-phone-boot-*.tar.zst)
@@ -2466,8 +2808,8 @@ jobs:
           e2fsck_src_tars=(release-artifacts/boot-bundle-*/e2fsprogs-source-*.tar.zst)
           boot_license_docs=(release-artifacts/boot-bundle-*/SOURCES-AND-LICENSES*.txt)
           rootfs_imgs=(release-artifacts/rootfs-*/userdata-*.simg.zst)
-          system_tars=(release-artifacts/rootfs-*/headless-phone-system-*.tar.zst)
           rootfs_src_tars=(release-artifacts/rootfs-*/rootfs-debian-source-*.tar)
+          arch_rootfs_src_tars=(release-artifacts/rootfs-arch-*/rootfs-arch-source-*.tar)
           rootfs_license_docs=(release-artifacts/rootfs-*/SOURCES-AND-LICENSES*.txt)
           test "${#boot_tars[@]}" -gt 0
           test "${#kernel_src_tars[@]}" -gt 0
@@ -2475,8 +2817,8 @@ jobs:
           test "${#e2fsck_src_tars[@]}" -gt 0
           test "${#boot_license_docs[@]}" -gt 0
           test "${#rootfs_imgs[@]}" -gt 0
-          test "${#system_tars[@]}" -gt 0
           test "${#rootfs_src_tars[@]}" -gt 0
+          test "${#arch_rootfs_src_tars[@]}" -gt 0
           test "${#rootfs_license_docs[@]}" -gt 0
 
           cp \
@@ -2486,20 +2828,20 @@ jobs:
             "${e2fsck_src_tars[@]}" \
             "${boot_license_docs[@]}" \
             "${rootfs_imgs[@]}" \
-            "${system_tars[@]}" \
             "${rootfs_src_tars[@]}" \
+            "${arch_rootfs_src_tars[@]}" \
             "${rootfs_license_docs[@]}" \
             release-dist/
           (
             cd release-dist
             LC_ALL=C sha256sum \
               headless-phone-boot-*.tar.zst \
-              headless-phone-system-*.tar.zst \
               kernel-source-*.tar.zst \
               busybox-source-*.tar.zst \
               e2fsprogs-source-*.tar.zst \
               userdata-*.simg.zst \
               rootfs-debian-source-*.tar \
+              rootfs-arch-source-*.tar \
               SOURCES-AND-LICENSES*.txt \
               > SHA256SUMS.txt
           )
@@ -2528,3 +2870,265 @@ jobs:
               --generate-notes \
               "${PRERELEASE_FLAG[@]}"
           fi
+
+  publish-release-apt-r2:
+    name: Publish Release Debian Packages to Cloudflare R2
+    needs: [release]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    concurrency:
+      group: r2-package-repos
+      queue: max
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Download rootfs artifacts (containing built .deb packages)
+        uses: actions/download-artifact@v8
+        with:
+          path: release-artifacts
+          pattern: rootfs-*
+
+      - name: Install GPG and APT verification tools
+        run: |
+          set -euo pipefail
+          sudo apt-get -o Acquire::Retries=3 update -qq
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
+            ca-certificates curl dpkg-dev gnupg debian-archive-keyring python3
+
+      - name: Deduplicate, sign, and publish release .debs (system, device, kernel, btop) to R2
+        env:
+          APT_GPG_PRIVATE_KEY: ${{ secrets.APT_GPG_PRIVATE_KEY }}
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_BUCKET_VAR: ${{ vars.R2_BUCKET }}
+          APT_REPO_URL_VAR: ${{ vars.APT_REPO_URL }}
+        run: |
+          set -euo pipefail
+          # shellcheck source=/dev/null
+          source packages/VERSIONS.env
+
+          if [[ -z "${APT_GPG_PRIVATE_KEY}" || -z "${R2_ACCOUNT_ID}" || -z "${R2_ACCESS_KEY_ID}" || -z "${R2_SECRET_ACCESS_KEY}" ]]; then
+            echo "ERROR: APT_GPG_PRIVATE_KEY and Cloudflare R2 secrets are required to publish release APT packages" >&2
+            exit 1
+          fi
+
+          LIVE_URL="${APT_REPO_URL_VAR:-${APT_REPO_URL_DEFAULT}}"
+          LIVE_URL="${LIVE_URL%/}"
+          BUCKET="${R2_BUCKET_VAR:-${R2_BUCKET_DEFAULT}}"
+          PUB_KEY="${PWD}/rootfs/overlay/etc/headless-phone/apt/headless-phone.asc"
+
+          DEB_STAGE="$(mktemp -d /tmp/release-debs-XXXXXX)"
+          LIVE_SNAP="$(mktemp -d /tmp/release-apt-snap-XXXXXX)"
+          GPG_WORK_DIR="$(mktemp -d /tmp/release-apt-gpg-XXXXXX)"
+          trap 'rm -rf "${DEB_STAGE}" "${LIVE_SNAP}" "${GPG_WORK_DIR}"' EXIT
+          chmod 0700 "${GPG_WORK_DIR}"
+
+          # Collect unique .deb packages across per-device rootfs artifacts (verifying SHA-256
+          # identity whenever the same package like headless-phone-system or btop appears twice).
+          for dir in release-artifacts/rootfs-*; do
+            [[ -d "${dir}/debs" ]] || continue
+            (cd "${dir}/debs" && sha256sum -c SHA256SUMS.txt)
+            for deb in "${dir}/debs/"*.deb; do
+              [[ -f "${deb}" ]] || continue
+              base="$(basename "${deb}")"
+              if [[ -f "${DEB_STAGE}/${base}" ]]; then
+                sha_a="$(sha256sum "${DEB_STAGE}/${base}" | awk '{print $1}')"
+                sha_b="$(sha256sum "${deb}" | awk '{print $1}')"
+                if [[ "${sha_a}" != "${sha_b}" ]]; then
+                  echo "ERROR: non-reproducible duplicate .deb ${base} across rootfs builds (${sha_a} != ${sha_b})" >&2
+                  exit 1
+                fi
+              else
+                cp -a "${deb}" "${DEB_STAGE}/${base}"
+              fi
+            done
+          done
+
+          export GNUPGHOME="${GPG_WORK_DIR}"
+          gpg --batch --no-tty --import <<<"${APT_GPG_PRIVATE_KEY}" >/dev/null 2>&1
+          unset APT_GPG_PRIVATE_KEY
+          FPR="$(gpg --list-secret-keys --with-colons | awk -F: '$1 == "fpr" {print $10; exit}')"
+          test -n "${FPR}"
+
+          python3 apt/build_repo.py \
+            --fetch-live-url "${LIVE_URL}" \
+            --public-key "${PUB_KEY}" \
+            --output-dir "${LIVE_SNAP}" \
+            --suite trixie \
+            --component main \
+            --arch arm64 \
+            --retain-by-hash-generations 2 \
+            --recover-from-by-hash
+
+          rm -rf "${PWD}/site-release-apt"
+          python3 apt/build_repo.py \
+            --deb-dir "${DEB_STAGE}" \
+            --output-dir "${PWD}/site-release-apt" \
+            --suite trixie \
+            --component main \
+            --origin headless-phone \
+            --label headless-phone \
+            --repo-url "${LIVE_URL}" \
+            --public-key "${PUB_KEY}" \
+            --gpg-key-id "${FPR}" \
+            --gpg-homedir "${GPG_WORK_DIR}" \
+            --carry-forward-dir "${LIVE_SNAP}" \
+            --existing-packages "${LIVE_SNAP}/dists/trixie/main/binary-arm64/Packages" \
+            --retain-by-hash-generations 2 \
+            --max-kernel-versions "${APT_MAX_KERNEL_VERSIONS}" \
+            --valid-days 180
+
+          rm -rf "${GPG_WORK_DIR}"
+          unset GNUPGHOME
+
+          # Preserve Debian btop recipe digest in R2 so --prune never drops it.
+          LC_ALL=C sha256sum \
+            packages/btop/VERSIONS.env \
+            packages/btop/build-deb.sh \
+            packages/btop/src/btop_pixel.hpp \
+            packages/btop/patches/*.patch \
+            | sha256sum | awk '{print $1}' > "${PWD}/site-release-apt/btop-recipe.sha256"
+
+          INRELEASE_SHA256="$(sha256sum "${PWD}/site-release-apt/dists/trixie/InRelease" | awk '{print $1}')"
+          python3 apt/publish_r2.py \
+            --source-dir "${PWD}/site-release-apt" \
+            --bucket "${BUCKET}" \
+            --prefix apt \
+            --prune \
+            --verify-live-url "${LIVE_URL}/dists/trixie/InRelease" \
+            --verify-sha256 "${INRELEASE_SHA256}"
+
+  publish-release-pacman-r2:
+    name: Publish Release Arch Packages to Cloudflare R2
+    needs: [checks, release, publish-release-apt-r2]
+    if: >-
+      github.event_name == 'push' &&
+      startsWith(github.ref, 'refs/tags/v') &&
+      needs.checks.outputs.run_arch_build == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    concurrency:
+      group: r2-package-repos
+      queue: max
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Download Arch rootfs artifacts (containing built .pkg.tar.zst packages)
+        uses: actions/download-artifact@v8
+        with:
+          path: release-arch-artifacts
+          pattern: rootfs-arch-*
+
+      - name: Install GPG and zstd verification tools
+        run: |
+          set -euo pipefail
+          sudo apt-get -o Acquire::Retries=3 update -qq
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
+            ca-certificates curl gnupg python3 zstd
+
+      - name: Deduplicate, sign, and publish release Arch .pkg.tar.zst packages to R2
+        env:
+          APT_GPG_PRIVATE_KEY: ${{ secrets.APT_GPG_PRIVATE_KEY }}
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_BUCKET_VAR: ${{ vars.R2_BUCKET }}
+          PACMAN_REPO_URL_VAR: ${{ vars.PACMAN_REPO_URL }}
+        run: |
+          set -euo pipefail
+          # shellcheck source=/dev/null
+          source packages/VERSIONS.env
+
+          if [[ -z "${APT_GPG_PRIVATE_KEY}" || -z "${R2_ACCOUNT_ID}" || -z "${R2_ACCESS_KEY_ID}" || -z "${R2_SECRET_ACCESS_KEY}" ]]; then
+            echo "ERROR: APT_GPG_PRIVATE_KEY and Cloudflare R2 secrets are required to publish release Pacman packages" >&2
+            exit 1
+          fi
+
+          LIVE_URL="${PACMAN_REPO_URL_VAR:-${PACMAN_REPO_URL_DEFAULT}}"
+          LIVE_URL="${LIVE_URL%/}"
+          BUCKET="${R2_BUCKET_VAR:-${R2_BUCKET_DEFAULT}}"
+          PUB_KEY="${PWD}/rootfs/arch/overlay/etc/headless-phone/pacman/headless-phone.asc"
+
+          PKG_STAGE="$(mktemp -d /tmp/release-arch-pkgs-XXXXXX)"
+          LIVE_SNAP="$(mktemp -d /tmp/release-pacman-snap-XXXXXX)"
+          GPG_WORK_DIR="$(mktemp -d /tmp/release-pacman-gpg-XXXXXX)"
+          trap 'rm -rf "${PKG_STAGE}" "${LIVE_SNAP}" "${GPG_WORK_DIR}"' EXIT
+          chmod 0700 "${GPG_WORK_DIR}"
+
+          # Collect unique .pkg.tar.zst packages across per-device Arch rootfs artifacts
+          # (skipping headless-btop here because the rolling-toolchain build is published
+          # and recipe-pinned by apt-repo.yml; system/device/kernel packages are reproducible).
+          for dir in release-arch-artifacts/rootfs-arch-*; do
+            [[ -d "${dir}/pkgs" ]] || continue
+            (cd "${dir}/pkgs" && sha256sum -c SHA256SUMS.txt)
+            for pkg in "${dir}/pkgs/"*.pkg.tar.*; do
+              [[ -f "${pkg}" ]] || continue
+              base="$(basename "${pkg}")"
+              [[ "${base}" == headless-btop-* ]] && continue
+              if [[ -f "${PKG_STAGE}/${base}" ]]; then
+                sha_a="$(sha256sum "${PKG_STAGE}/${base}" | awk '{print $1}')"
+                sha_b="$(sha256sum "${pkg}" | awk '{print $1}')"
+                if [[ "${sha_a}" != "${sha_b}" ]]; then
+                  echo "ERROR: non-reproducible duplicate Arch package ${base} across rootfs-arch builds (${sha_a} != ${sha_b})" >&2
+                  exit 1
+                fi
+              else
+                cp -a "${pkg}" "${PKG_STAGE}/${base}"
+              fi
+            done
+          done
+
+          export GNUPGHOME="${GPG_WORK_DIR}"
+          gpg --batch --no-tty --import <<<"${APT_GPG_PRIVATE_KEY}" >/dev/null 2>&1
+          unset APT_GPG_PRIVATE_KEY
+          FPR="$(gpg --list-secret-keys --with-colons | awk -F: '$1 == "fpr" {print $10; exit}')"
+          test -n "${FPR}"
+
+          python3 pacman/build_repo.py \
+            --fetch-live-url "${LIVE_URL}" \
+            --public-key "${PUB_KEY}" \
+            --output-dir "${LIVE_SNAP}" \
+            --repo-name headless-phone \
+            --arch aarch64 \
+            --retain-prior-versions 4 \
+            --recover-from-inrelease
+
+          rm -rf "${PWD}/site-release-pacman"
+          python3 pacman/build_repo.py \
+            --pkg-dir "${PKG_STAGE}" \
+            --output-dir "${PWD}/site-release-pacman" \
+            --repo-name headless-phone \
+            --arch aarch64 \
+            --repo-url "${LIVE_URL}" \
+            --public-key "${PUB_KEY}" \
+            --gpg-key-id "${FPR}" \
+            --gpg-homedir "${GPG_WORK_DIR}" \
+            --carry-forward-dir "${LIVE_SNAP}" \
+            --retain-prior-versions 4 \
+            --max-kernel-versions "${PACMAN_MAX_KERNEL_VERSIONS}"
+
+          rm -rf "${GPG_WORK_DIR}"
+          unset GNUPGHOME
+
+          python3 pacman/build_repo.py \
+            --verify-local-dir "${PWD}/site-release-pacman" \
+            --repo-name headless-phone \
+            --arch aarch64 \
+            --public-key "${PUB_KEY}"
+
+          PACMAN_DB_SHA256="$(sha256sum "${PWD}/site-release-pacman/aarch64/headless-phone.db" | awk '{print $1}')"
+          python3 apt/publish_r2.py \
+            --source-dir "${PWD}/site-release-pacman" \
+            --bucket "${BUCKET}" \
+            --prefix pacman \
+            --prune \
+            --verify-live-url "${LIVE_URL}/aarch64/headless-phone.db" \
+            --verify-sha256 "${PACMAN_DB_SHA256}"

@@ -60,8 +60,14 @@ try:
 except ImportError:  # Non-POSIX hosts running unit tests
     fcntl = None  # type: ignore[assignment]
 
+def _default_lib_dir() -> pathlib.Path:
+    fhs = pathlib.Path("/usr/lib/headless-phone/tpu")
+    legacy = pathlib.Path("/usr/local/lib/headless-tpu")
+    return fhs if fhs.is_dir() or not legacy.is_dir() else legacy
+
+
 DEFAULT_RUNTIME_DIR = pathlib.Path("/run/headless-tpu")
-DEFAULT_LIB_DIR = pathlib.Path("/usr/local/lib/headless-tpu")
+DEFAULT_LIB_DIR = _default_lib_dir()
 DEFAULT_VENDOR_DIR = pathlib.Path("/vendor/lib64")
 DEFAULT_VENDOR_FIRMWARE_DIR = pathlib.Path("/vendor/firmware")
 DEFAULT_SYSFS_ROOT = pathlib.Path("/sys")
@@ -146,6 +152,9 @@ def _load_vendor_lp_module() -> Any:
     """Load mount-vendor without duplicating LP verification logic."""
     candidates = [
         pathlib.Path(__file__).resolve().parent.parent / "sbin" / "mount-vendor",
+        pathlib.Path(__file__).resolve().parent / "mount-vendor",
+        pathlib.Path("/usr/sbin/mount-vendor"),
+        pathlib.Path("/usr/bin/mount-vendor"),
         pathlib.Path("/usr/local/sbin/mount-vendor"),
     ]
     for path in candidates:

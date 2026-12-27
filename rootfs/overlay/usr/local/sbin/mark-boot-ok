@@ -35,22 +35,33 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import json
+import os
 import pathlib
 import re
 import subprocess
 import sys
+import tempfile
 import time
 from typing import Any
 
+try:
+    import fcntl
+except ImportError:  # pragma: no cover
+    fcntl = None  # type: ignore[assignment]
+
 EXIT_DEFERRED = 75  # sysexits.h EX_TEMPFAIL: retryable offline deferral
 LOG_PREFIX = "[mark-boot-ok]"
+STATE_DIR = pathlib.Path("/var/lib/headless-phone")
+PROC_BOOT_ID_PATH = pathlib.Path("/proc/sys/kernel/random/boot_id")
 
 
 def _load_bootctrl() -> Any:
     if "headless_bootctrl" in sys.modules:
         return sys.modules["headless_bootctrl"]
     candidates = [
+        pathlib.Path(__file__).resolve().parent.parent / "lib" / "headless-phone" / "headless_bootctrl.py",
         pathlib.Path(__file__).resolve().parent.parent / "lib" / "headless_bootctrl.py",
+        pathlib.Path("/usr/lib/headless-phone/headless_bootctrl.py"),
         pathlib.Path("/usr/local/lib/headless_bootctrl.py"),
     ]
     for path in candidates:
@@ -330,6 +341,209 @@ def wait_for_network_and_ssh_ready(wait_seconds: int) -> tuple[bool, str]:
         time.sleep(1.0)
 
 
+def _read_boot_id() -> str | None:
+    try:
+        raw = PROC_BOOT_ID_PATH.read_text(encoding="utf-8", errors="replace").strip()
+        return raw or None
+    except OSError:
+        return None
+
+
+def _bc_state_allows_reconcile(bc_state: dict[str, Any] | None, slot_idx: int) -> bool:
+    if not isinstance(bc_state, dict) or not bc_state.get("valid"):
+        return False
+    if bc_state.get("active_slot") != slot_idx:
+        return False
+    meta = bc_state.get("meta")
+    if isinstance(meta, dict):
+        if meta.get("boot_lun_consistent") is False or meta.get("boot_lun_error"):
+            return False
+    return True
+
+
+def _reconcile_pending_update_journal(
+    slot: int | str,
+    *,
+    state_dir: pathlib.Path | None = None,
+    bc_state: dict[str, Any] | None = None,
+    boot_id: str | None = None,
+) -> None:
+    """Promote a surviving switched/switching native boot-ctl pending-update.json into
+    last-update.json before clearing it so rollback survives a prior ENOSPC.
+
+    Serialized with `boot-ctl` via `<state_dir>/update.lock` (non-blocking), restricted
+    strictly to native `boot-ctl` journals (`policy == "inactive-ab"`, no legacy `slot_policy`),
+    and enforces the same `boot_id`, live UFS Boot LUN consistency, and `operation="rollback"`
+    invariants as `boot-ctl`.
+    """
+    sdir = state_dir if state_dir is not None else STATE_DIR
+    pending_path = sdir / "pending-update.json"
+    if not pending_path.is_file():
+        return
+    try:
+        slot_idx = _bc.normalize_slot(slot)
+        slot_name = _bc.slot_to_name(slot_idx)
+    except ValueError:
+        return
+    if bc_state is not None and not _bc_state_allows_reconcile(bc_state, slot_idx):
+        return
+
+    lock_path = sdir / "update.lock"
+    lock_fd: int | None = None
+    try:
+        lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR | getattr(os, "O_BINARY", 0), 0o600)
+        if fcntl is not None:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        if lock_fd is not None:
+            try:
+                os.close(lock_fd)
+            except OSError:
+                pass
+        return
+
+    try:
+        if not pending_path.is_file():
+            return
+        try:
+            pending_obj = json.loads(pending_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, ValueError):
+            return
+        # Only reconcile recognized native boot-ctl journals; preserve legacy os-upgrade
+        # ('slot_policy') journals and half-written ('writing') records untouched.
+        if (
+            not isinstance(pending_obj, dict)
+            or pending_obj.get("policy") != "inactive-ab"
+            or "slot_policy" in pending_obj
+            or pending_obj.get("status") == "writing"
+        ):
+            return
+
+        # Never promote or clear an unconfirmed 'switching' journal from the current (or unknown)
+        # boot session — mirror boot-ctl's same-boot durability invariant.
+        if pending_obj.get("status") == "switching":
+            cur_boot = boot_id if boot_id is not None else _read_boot_id()
+            rec_boot = str(pending_obj.get("boot_id") or "").strip() or None
+            if (not rec_boot) or (not cur_boot) or (rec_boot == cur_boot):
+                return
+
+        # Never clear an unrebooted switch moving AWAY from the currently running slot
+        # (e.g., BCB when the running slot is already marked successful_boot=1).
+        if (
+            pending_obj.get("from_slot") == slot_name
+            and pending_obj.get("to_slot") in ("a", "b")
+            and pending_obj.get("to_slot") != slot_name
+        ):
+            return
+
+        if (
+            pending_obj.get("status") in ("switching", "switched")
+            and pending_obj.get("to_slot") == slot_name
+            and pending_obj.get("from_slot") in ("a", "b")
+            and pending_obj.get("from_slot") != slot_name
+        ):
+            last_path = sdir / "last-update.json"
+            is_rb = pending_obj.get("operation") == "rollback"
+            already_recorded = False
+            if last_path.is_file():
+                try:
+                    last_obj = json.loads(last_path.read_text(encoding="utf-8"))
+                    if isinstance(last_obj, dict) and last_obj.get("policy") == "inactive-ab":
+                        if is_rb:
+                            already_recorded = (
+                                last_obj.get("status") == "rolled-back"
+                                and last_obj.get("rolled_back_to_slot") == slot_name
+                                and last_obj.get("created_at") == pending_obj.get("created_at")
+                            )
+                        else:
+                            already_recorded = (
+                                last_obj.get("to_slot") == slot_name
+                                and last_obj.get("from_slot") == pending_obj.get("from_slot")
+                                and last_obj.get("created_at") == pending_obj.get("created_at")
+                            )
+                except (OSError, UnicodeDecodeError, ValueError):
+                    already_recorded = False
+            if not already_recorded:
+                if is_rb:
+                    promoted = {
+                        **pending_obj,
+                        "status": "rolled-back",
+                        "rolled_back_to_slot": slot_name,
+                    }
+                else:
+                    promoted = {**pending_obj, "status": "switched"}
+                payload = (json.dumps(promoted, indent=2, sort_keys=True) + "\n").encode("utf-8")
+                tmp_path: pathlib.Path | None = None
+                try:
+                    fd, tmp_name = tempfile.mkstemp(prefix=".last-update.", suffix=".tmp", dir=str(sdir))
+                    tmp_path = pathlib.Path(tmp_name)
+                    with os.fdopen(fd, "wb") as fp:
+                        os.fchmod(fp.fileno(), 0o644)
+                        fp.write(payload)
+                        fp.flush()
+                        os.fsync(fp.fileno())
+                    os.replace(tmp_path, last_path)
+                    tmp_path = None
+                except OSError as exc:
+                    if tmp_path is not None:
+                        try:
+                            tmp_path.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                    print(
+                        f"{LOG_PREFIX} WARN: failed to promote pending-update.json to last-update.json: {exc}",
+                        file=sys.stderr,
+                    )
+                    return
+            try:
+                dfd = os.open(str(sdir), os.O_RDONLY)
+                try:
+                    os.fsync(dfd)
+                finally:
+                    os.close(dfd)
+            except OSError as exc:
+                print(
+                    f"{LOG_PREFIX} WARN: failed to sync {sdir} before retiring pending-update.json: {exc}",
+                    file=sys.stderr,
+                )
+                return
+
+        try:
+            pending_path.unlink(missing_ok=True)
+            try:
+                dfd = os.open(str(sdir), os.O_RDONLY)
+                try:
+                    os.fsync(dfd)
+                finally:
+                    os.close(dfd)
+            except OSError:
+                pass
+        except OSError:
+            pass
+    finally:
+        if fcntl is not None:
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        try:
+            os.close(lock_fd)
+        except OSError:
+            pass
+
+
+def _sync_apt_pins_best_effort() -> None:
+    if not pathlib.Path("/etc/apt/apt.conf.d").is_dir():
+        return
+    for cand in ("/usr/sbin/boot-ctl", "/usr/bin/boot-ctl", "/usr/local/sbin/boot-ctl"):
+        if pathlib.Path(cand).is_file():
+            try:
+                subprocess.run([cand, "sync-apt-pins"], check=False, timeout=15)
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                print(f"[mark-boot-ok] WARN: boot-ctl sync-apt-pins skipped: {exc}", file=sys.stderr)
+            break
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="mark-boot-ok", description="Inspect or mark Android A/B slot boot-successful.")
     parser.add_argument("--inspect", action="store_true", help="Read-only inspection of slot and metadata")
@@ -381,6 +595,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if backend == "none":
         print(f"{LOG_PREFIX} backend=none (disabled or non-A/B device); no write performed")
+        if not args.inspect:
+            _sync_apt_pins_best_effort()
         return 0
 
     if backend not in ("devinfo", "gpt-ab", "bcb"):
@@ -423,15 +639,22 @@ def main(argv: list[str] | None = None) -> int:
             return EXIT_DEFERRED
         print(f"{LOG_PREFIX} readiness verified: {reason}")
 
+    rc = 1
     if backend == "devinfo":
-        return mark_devinfo(slot, boot_device=boot_device, inspect_only=args.inspect)
-    if backend == "gpt-ab":
-        return mark_gpt_ab(slot, boot_device=boot_device, inspect_only=args.inspect)
-    if backend == "bcb":
-        return mark_bcb(slot, boot_device=boot_device, inspect_only=args.inspect)
+        rc = mark_devinfo(slot, boot_device=boot_device, inspect_only=args.inspect)
+    elif backend == "gpt-ab":
+        rc = mark_gpt_ab(slot, boot_device=boot_device, inspect_only=args.inspect)
+    elif backend == "bcb":
+        rc = mark_bcb(slot, boot_device=boot_device, inspect_only=args.inspect)
 
-    print(f"{LOG_PREFIX} ERROR: unsupported backend '{backend}'", file=sys.stderr)
-    return 1
+    if rc == 0 and not args.inspect:
+        # Reconcile and clear stale pending-update.json once booted and confirmed on to_slot
+        # with consistent bootctrl/UFS state, and refresh Debian apt autoremove kernel pins.
+        if (STATE_DIR / "pending-update.json").is_file():
+            bc_state = _bc.inspect(backend, boot_device=boot_device)
+            _reconcile_pending_update_journal(_bc.slot_to_name(slot), bc_state=bc_state)
+        _sync_apt_pins_best_effort()
+    return rc
 
 
 if __name__ == "__main__":

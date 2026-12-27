@@ -66,7 +66,9 @@ def _load_shared_lib(name: str) -> Any:
     if name in sys.modules:
         return sys.modules[name]
     candidates = [
+        pathlib.Path(__file__).resolve().parent.parent / "lib" / "headless-phone" / f"{name}.py",
         pathlib.Path(__file__).resolve().parent.parent / "lib" / f"{name}.py",
+        pathlib.Path("/usr/lib/headless-phone") / f"{name}.py",
         pathlib.Path("/usr/local/lib") / f"{name}.py",
     ]
     for path in candidates:
@@ -5193,8 +5195,8 @@ def cmd_check(ctx: UpdateContext, args: argparse.Namespace) -> int:
     print(f"Update available  : {'yes' if report['update_available'] else 'no (up to date)'}")
     if read_distro(ctx) == "arch" and report["assets"]["system_bundle"] is None:
         print(
-            "Note              : Arch Linux ARM bundles are not published in GitHub Releases yet; "
-            "update with --bundle-dir or --system-bundle."
+            f"Note              : Release {tag} uses native Arch Pacman packages instead of legacy os-upgrade bundles; "
+            "migrate once with `headless-migrate-pacman` and update via `sudo pacman -Syu`."
         )
     return 0
 

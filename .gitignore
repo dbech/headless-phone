@@ -34,3 +34,8 @@ docs-site/node_modules/
 docs-site/dist/
 docs-site/.astro/
 docs-site/.wrangler/
+
+# Package repo Cloudflare Worker build outputs
+repo-worker/node_modules/
+repo-worker/dist/
+repo-worker/.wrangler/

@@ -1,0 +1,15 @@
+name = "headless-phone-repo"
+main = "src/index.ts"
+compatibility_date = "2026-01-01"
+
+[[r2_buckets]]
+binding = "REPO_BUCKET"
+bucket_name = "headless-phone-repo"
+
+[[analytics_engine_datasets]]
+binding = "REPO_ANALYTICS"
+dataset = "headless_phone_repo_usage"
+
+[[routes]]
+pattern = "repo.headless-phone.funnyhat.club"
+custom_domain = true

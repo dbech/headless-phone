@@ -454,24 +454,31 @@ export class Ext4SeedWasm {
       if (mask < 0) {
         throw new Error(`Rootfs capability probe failed: ${this.readLastError()}`);
       }
-      const hasTpu = (mask & 1) !== 0;
-      const hasMfc = (mask & 2) !== 0;
-      const hasCamera = (mask & 4) !== 0;
-      const hasDockerCompose = (mask & 8) !== 0;
-      const hasDocker = (mask & 16) !== 0;
-      const hasTpuNew = (mask & 32) !== 0;
-      const hasMfcNew = (mask & 64) !== 0;
-      const hasCameraNew = (mask & 128) !== 0;
+      const fhsTpu = probeExt4RegularFile(store, "/usr/bin/tpu-ctl");
+      const fhsMfc = probeExt4RegularFile(store, "/usr/bin/mfc-encode");
+      const fhsCamera = probeExt4RegularFile(store, "/usr/bin/camera-ctl");
+
+      const hasTpuNew = (mask & 32) !== 0 || fhsTpu;
+      const hasMfcNew = (mask & 64) !== 0 || fhsMfc;
+      const hasCameraNew = (mask & 128) !== 0 || fhsCamera;
       const hasTpuLegacy = (mask & 256) !== 0;
       const hasMfcLegacy = (mask & 512) !== 0;
       const hasCameraLegacy = (mask & 1024) !== 0;
+
+      const hasTpu = (mask & 1) !== 0 || hasTpuNew;
+      const hasMfc = (mask & 2) !== 0 || hasMfcNew;
+      const hasCamera = (mask & 4) !== 0 || hasCameraNew;
+      const hasDockerCompose = (mask & 8) !== 0;
+      const hasDocker = (mask & 16) !== 0;
 
       const hasAnyNew = hasTpuNew || hasMfcNew || hasCameraNew;
       const hasAnyLegacy = hasTpuLegacy || hasMfcLegacy || hasCameraLegacy;
       const cliLayout: FrigateCliLayout =
         hasAnyNew && hasAnyLegacy ? "mixed" : hasAnyNew ? "descriptive" : hasAnyLegacy ? "legacy" : "none";
 
-      const hasWave6VpuWorker = probeExt4RegularFile(store, "/usr/local/lib/headless-vpu/headless-vpu-worker");
+      const hasWave6VpuWorker =
+        probeExt4RegularFile(store, "/usr/lib/headless-phone/vpu/headless-vpu-worker") ||
+        probeExt4RegularFile(store, "/usr/local/lib/headless-vpu/headless-vpu-worker");
       const rawDeviceMarker = readExt4SmallTextFile(store, "/etc/headless-phone/device");
       const deviceCodename = rawDeviceMarker ? rawDeviceMarker.trim().toLowerCase() || null : null;
       const factoryUser = readMarker(store, "factory-user");

@@ -43,8 +43,14 @@ except ImportError:
     fcntl = None  # type: ignore[assignment]
 
 
+def _default_vpu_lib_dir() -> pathlib.Path:
+    fhs = pathlib.Path("/usr/lib/headless-phone/vpu")
+    legacy = pathlib.Path("/usr/local/lib/headless-vpu")
+    return fhs if fhs.is_dir() or not legacy.is_dir() else legacy
+
+
 DEFAULT_DEVICE = "/dev/video12"
-DEFAULT_VPU_LIB_DIR = pathlib.Path("/usr/local/lib/headless-vpu")
+DEFAULT_VPU_LIB_DIR = _default_vpu_lib_dir()
 WAVE6_ENCODERS: tuple[str, ...] = ("h264", "hevc", "av1")
 WAVE6_DECODERS: tuple[str, ...] = ("h264", "hevc", "vp9", "av1")
 PAGE_SIZE = 4096

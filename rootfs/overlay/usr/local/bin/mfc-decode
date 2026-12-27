@@ -49,9 +49,15 @@ except ImportError:  # Non-POSIX hosts (e.g. Windows running unit tests)
     fcntl = None  # type: ignore[assignment]
 
 
+def _default_vpu_lib_dir() -> pathlib.Path:
+    fhs = pathlib.Path("/usr/lib/headless-phone/vpu")
+    legacy = pathlib.Path("/usr/local/lib/headless-vpu")
+    return fhs if fhs.is_dir() or not legacy.is_dir() else legacy
+
+
 DEFAULT_DEVICE = "/dev/video6"
 DEFAULT_DMA_HEAP = "/dev/dma_heap/system"
-DEFAULT_VPU_LIB_DIR = pathlib.Path("/usr/local/lib/headless-vpu")
+DEFAULT_VPU_LIB_DIR = _default_vpu_lib_dir()
 DEFAULT_BIONIC_RUNTIME_DIR = pathlib.Path("/run/headless-bionic")
 WAVE6_ENCODERS: tuple[str, ...] = ("h264", "hevc", "av1")
 WAVE6_DECODERS: tuple[str, ...] = ("h264", "hevc", "vp9", "av1")
@@ -514,7 +520,9 @@ def _classify_v4l2_sysfs_node(name: str, driver: str, dev_path: str, *, probe_io
 
 def _load_bionic_helper() -> Any:
     candidates = [
+        pathlib.Path(__file__).resolve().parent.parent / "lib" / "headless-phone" / "headless_bionic.py",
         pathlib.Path(__file__).resolve().parent.parent / "lib" / "headless_bionic.py",
+        pathlib.Path("/usr/lib/headless-phone/headless_bionic.py"),
         pathlib.Path("/usr/local/lib/headless_bionic.py"),
     ]
     for path in candidates:

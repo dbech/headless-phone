@@ -31,6 +31,7 @@ import math
 import os
 import pathlib
 import re
+import shutil
 import signal
 import struct
 import subprocess
@@ -53,7 +54,15 @@ except ImportError:  # Allowed for unit tests exercising pure-Python protocol he
 
 DEFAULT_ENDPOINT = "ipc:///run/headless-frigate/zmq_detector"
 DEFAULT_CACHE_DIR = pathlib.Path("/var/lib/headless-frigate/models")
-DEFAULT_TPU_CLI = pathlib.Path("/usr/local/bin/tpu-ctl")
+def _resolve_tpu_cli() -> pathlib.Path:
+    for cand in (pathlib.Path("/usr/bin/tpu-ctl"), pathlib.Path("/usr/local/bin/tpu-ctl")):
+        if cand.is_file():
+            return cand
+    found = shutil.which("tpu-ctl")
+    return pathlib.Path(found) if found else pathlib.Path("/usr/bin/tpu-ctl")
+
+
+DEFAULT_TPU_CLI = _resolve_tpu_cli()
 DEFAULT_POWER_STATE = 6
 DEFAULT_SCORE_THRESHOLD = 0.10
 DEFAULT_IOU_THRESHOLD = 0.50
