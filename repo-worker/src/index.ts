@@ -52,12 +52,20 @@ export function normalizeRepoKey(pathname: string): string | null {
   if (/[\x00-\x1f\x7f\\]/.test(decoded)) {
     return null;
   }
-  const trimmed = decoded.replace(/^\/+/, "");
+  let start = 0;
+  while (start < decoded.length && decoded.charCodeAt(start) === 47) {
+    start++;
+  }
+  const trimmed = decoded.slice(start);
   if (!trimmed) {
     return "index.html";
   }
   const isDir = trimmed.endsWith("/");
-  const segments = trimmed.replace(/\/+$/, "").split("/");
+  let end = trimmed.length;
+  while (end > 0 && trimmed.charCodeAt(end - 1) === 47) {
+    end--;
+  }
+  const segments = trimmed.slice(0, end).split("/");
   for (const seg of segments) {
     if (!seg || seg === "." || seg === "..") {
       return null;
