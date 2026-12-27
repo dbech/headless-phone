@@ -14,6 +14,7 @@ import tempfile
 import textwrap
 import unittest
 import urllib.error
+import urllib.parse
 
 from rootfs import build_system_bundle
 from rootfs.arch import collect_arch_sources
@@ -979,7 +980,7 @@ class ArchRootfsTests(unittest.TestCase):
             def mirror_get(url: str) -> bytes:
                 if url in mirror_routes:
                     return mirror_routes[url]
-                if "nano-editor.org" in url:
+                if urllib.parse.urlparse(url).hostname == "www.nano-editor.org":
                     raise TimeoutError("simulated upstream timeout")
                 raise urllib.error.HTTPError(url, 404, "Not Found", {}, None)
 
@@ -1048,7 +1049,7 @@ class ArchRootfsTests(unittest.TestCase):
             })
 
             def generic_get(url: str) -> bytes:
-                if "distfiles.example" in url:
+                if urllib.parse.urlparse(url).hostname == "distfiles.example":
                     generic_df_queried.append(url)
                     return nano_asc
                 if "myproj-1.0-1.tar.gz" in url:
