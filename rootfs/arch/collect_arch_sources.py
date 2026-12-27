@@ -49,9 +49,13 @@ LEGACY_COLUMNS = ("name", "version", "licenses", "url", "pkgbase", "builddate")
 DEFAULT_ALARM_REPO = "https://github.com/archlinuxarm/PKGBUILDs.git"
 DEFAULT_GITLAB_BASE_URL = "https://gitlab.archlinux.org/archlinux/packaging/packages"
 DEFAULT_SOURCES_BASE_URL = "https://sources.archlinux.org/sources/packages"
+DEFAULT_DISTFILES_BASE_URL = "https://distfiles.gentoo.org/distfiles"
 DEFAULT_MAX_ARCHIVE_BYTES = 1_900_000_000  # < GitHub's 2 GiB (2,147,483,648 B) asset limit
 GITHUB_HARD_ASSET_LIMIT = 2_000_000_000
 USER_AGENT = "headless-phone-arch-source-collector/1.0"
+MIN_ARCH_HG_VERSION = (7, 2, 6)
+NANO_DIST_URL_RE = re.compile(r"^https?://www\.nano-editor\.org/dist/v\d+/([^/?#]+)$")
+HG_VERSION_RE = re.compile(r"\(version\s+(\d+(?:\.\d+)+)")
 
 SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+:~@-]*$")
 SAFE_DEVICE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
@@ -971,6 +975,27 @@ def _clean_git_env() -> dict[str, str]:
     return env
 
 
+def _clean_hg_env() -> dict[str, str]:
+    """Environment for hg archive matching makepkg's isolated Mercurial configuration."""
+    env = dict(os.environ)
+    env["HGRCPATH"] = "/dev/null"
+    env["HGPLAIN"] = "1"
+    env["LC_ALL"] = "C"
+    return env
+
+
+def _detect_hg_version(hg_bin: str) -> tuple[int, ...] | None:
+    """Parse `hg --version` into a numeric version tuple (e.g. `(7, 2, 6)`)."""
+    try:
+        out = subprocess.check_output([hg_bin, "--version"], env=_clean_hg_env(), text=True, stderr=subprocess.STDOUT)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    m = HG_VERSION_RE.search(out)
+    if not m:
+        return None
+    return tuple(int(part) for part in m.group(1).split("."))
+
+
 def _sanitize_git_attributes(repo_dir: Path) -> None:
     """Match makepkg (pacman 9548d6cc): override .gitattributes export-subst/export-ignore."""
     info_dir = repo_dir / "info"
@@ -1032,7 +1057,49 @@ def _fallback_urls_for(url: str) -> list[str]:
     ):
         if url.startswith(prefix):
             return ["https://ftpmirror.gnu.org/" + url[len(prefix) :], url]
+    for prefix in (
+        "https://gmplib.org/download/gmp/",
+        "http://gmplib.org/download/gmp/",
+    ):
+        if url.startswith(prefix):
+            rest = url[len(prefix) :]
+            return [
+                "https://ftpmirror.gnu.org/gmp/" + rest,
+                "https://ftp.gnu.org/gnu/gmp/" + rest,
+                url,
+            ]
+    m_nano = NANO_DIST_URL_RE.match(url)
+    if m_nano:
+        fname = m_nano.group(1)
+        return [
+            "https://ftpmirror.gnu.org/nano/" + fname,
+            "https://ftp.gnu.org/gnu/nano/" + fname,
+            url,
+        ]
     return [url]
+
+
+def _gentoo_distfiles_url(base_url: str, filename: str) -> str:
+    """Return the Gentoo Distfiles BLAKE2b-bucketed mirror URL for `filename`."""
+    bucket = hashlib.blake2b(filename.encode("utf-8"), digest_size=64).hexdigest()[:2]
+    return f"{base_url.rstrip('/')}/{bucket}/{quote(filename, safe='')}"
+
+
+def _looks_like_pgp_signature(path: Path) -> bool:
+    """Validate that an unchecksummed detached signature file is genuine OpenPGP data (not HTML)."""
+    try:
+        st = path.stat()
+        if st.st_size <= 0 or st.st_size > 1_048_576:
+            return False
+        data = path.read_bytes()
+    except OSError:
+        return False
+    begin = data.find(b"-----BEGIN PGP SIGNATURE-----")
+    if begin != -1 and b"-----END PGP SIGNATURE-----" in data[begin:]:
+        prefix_lower = data[:begin].lower()
+        return b"<html" not in prefix_lower and b"<!doctype" not in prefix_lower
+    # RFC 4880 binary OpenPGP Signature packet (tag 2): old-format 0x88..0x8B or new-format 0xC2.
+    return len(data) >= 32 and data[0] in (0x88, 0x89, 0x8A, 0x8B, 0xC2)
 
 
 def _verify_checksums(digests: dict[str, str], expected: dict[str, str], context: str) -> None:
@@ -1054,6 +1121,7 @@ class ArchSourceCollector:
         alarm_repo: str = DEFAULT_ALARM_REPO,
         gitlab_base_url: str = DEFAULT_GITLAB_BASE_URL,
         sources_base_url: str = DEFAULT_SOURCES_BASE_URL,
+        distfiles_base_url: str | None = DEFAULT_DISTFILES_BASE_URL,
         allow_local_vcs: bool = False,
         http_get_bytes: Callable[[str], bytes] | None = None,
         http_download_file: Callable[[str, Path], None] | None = None,
@@ -1063,6 +1131,7 @@ class ArchSourceCollector:
         self.alarm_repo_spec = alarm_repo
         self.gitlab_base_url = gitlab_base_url.rstrip("/")
         self.sources_base_url = sources_base_url.rstrip("/")
+        self.distfiles_base_url = distfiles_base_url.rstrip("/") if distfiles_base_url else None
         self.allow_local_vcs = allow_local_vcs
         self._http_get_bytes = http_get_bytes or _http_get_bytes
         self._http_download_file = http_download_file or _http_download_to_file
@@ -1611,6 +1680,24 @@ class ArchSourceCollector:
 
         return {algo: h.hexdigest() for algo, h in hashers.items()}, submodules
 
+    def _run_hg_net_with_retry(
+        self, cmd: list[str], base_url: str, *, retries: int = 4
+    ) -> subprocess.CompletedProcess[str]:
+        sem = self._get_host_semaphore(base_url)
+        last_proc: subprocess.CompletedProcess[str] | None = None
+        for attempt in range(1, retries + 1):
+            with sem:
+                proc = subprocess.run(cmd, env=_clean_hg_env(), capture_output=True, text=True, check=False)
+            last_proc = proc
+            if proc.returncode == 0:
+                return proc
+            if attempt < retries and TRANSIENT_GIT_ERR_RE.search(proc.stderr):
+                time.sleep(min(30.0, 2.5**attempt))
+                continue
+            return proc
+        assert last_proc is not None
+        return last_proc
+
     def _archive_and_hash_hg(
         self,
         base_url: str,
@@ -1620,7 +1707,7 @@ class ArchSourceCollector:
         out_zst: Path,
         algos: set[str],
         context: str,
-    ) -> dict[str, str]:
+    ) -> tuple[dict[str, str], str]:
         """Clone/pull Mercurial repo and verify `hg archive --type tar --rev <ref> -` checksums.
 
         The repo directory basename MUST match `dest_name` (e.g. `nss`) because `hg archive`
@@ -1644,33 +1731,27 @@ class ArchSourceCollector:
 
         with lock:
             if not (repo_dir / ".hg").is_dir():
-                p = subprocess.run(
-                    [hg_bin, "clone", "-U", "--", base_url, str(repo_dir)],
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
+                p = self._run_hg_net_with_retry([hg_bin, "clone", "-U", "--", base_url, str(repo_dir)], base_url)
                 if p.returncode != 0:
                     raise SourceCollectionError(f"hg clone failed for {context} ({base_url}): {p.stderr.strip()}")
             else:
                 chk = subprocess.run(
                     [hg_bin, "--repository", str(repo_dir), "log", "-r", frag_val, "--template", "{node}"],
+                    env=_clean_hg_env(),
                     capture_output=True,
                     text=True,
                     check=False,
                 )
                 if chk.returncode != 0:
-                    p = subprocess.run(
-                        [hg_bin, "--repository", str(repo_dir), "pull", "--", base_url],
-                        capture_output=True,
-                        text=True,
-                        check=False,
+                    p = self._run_hg_net_with_retry(
+                        [hg_bin, "--repository", str(repo_dir), "pull", "--", base_url], base_url
                     )
                     if p.returncode != 0:
                         raise SourceCollectionError(f"hg pull failed for {context} ({base_url}): {p.stderr.strip()}")
 
             hg_proc = subprocess.Popen(
                 [hg_bin, "--repository", str(repo_dir), "archive", "--type", "tar", "--rev", frag_val, "-"],
+                env=_clean_hg_env(),
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
             )
@@ -1715,7 +1796,7 @@ class ArchSourceCollector:
                         except OSError:
                             pass
 
-        return {algo: h.hexdigest() for algo, h in hashers.items()}
+        return {algo: h.hexdigest() for algo, h in hashers.items()}, hg_bin
 
     def _match_submodule_commit(
         self,
@@ -1929,6 +2010,7 @@ class ArchSourceCollector:
                         pkgbase=pkgbase,
                         version=version,
                         allow_arch_sources_fallback=(origin != "archlinuxarm/PKGBUILDs" or bool(entry.checksums)),
+                        is_sig=is_sig,
                     )
                 if pagure_meta is not None:
                     verified_files.append(pagure_meta)
@@ -2005,7 +2087,7 @@ class ArchSourceCollector:
                 safe_ref = re.sub(r"[^A-Za-z0-9._-]+", "_", entry.vcs_frag_val)[:48]
                 out_name = f"{entry.dest}-{safe_ref}.tar.zst"
                 out_path = pkg_stage / out_name
-                digests = self._archive_and_hash_hg(
+                digests, hg_bin = self._archive_and_hash_hg(
                     entry.vcs_base_url,
                     entry.dest,
                     entry.vcs_frag_kind,
@@ -2014,7 +2096,20 @@ class ArchSourceCollector:
                     set(entry.checksums),
                     context,
                 )
-                _verify_checksums(digests, entry.checksums, context)
+                try:
+                    _verify_checksums(digests, entry.checksums, context)
+                except SourceCollectionError as exc:
+                    out_path.unlink(missing_ok=True)
+                    hg_ver = _detect_hg_version(hg_bin)
+                    if hg_ver is not None and hg_ver < MIN_ARCH_HG_VERSION:
+                        ver_str = ".".join(str(p) for p in hg_ver)
+                        min_str = ".".join(str(p) for p in MIN_ARCH_HG_VERSION)
+                        raise SourceCollectionError(
+                            f"{exc} (detected Mercurial {ver_str}; Arch PKGBUILDs built with "
+                            f"Mercurial >= {min_str} emit explicit directory tar entries and "
+                            f"deferred symlinks — upgrade hg to >= {min_str})"
+                        ) from exc
+                    raise
                 out_path.chmod(0o644)
                 verified_files.append(
                     {
@@ -2129,13 +2224,35 @@ class ArchSourceCollector:
         pkgbase: str,
         version: str,
         allow_arch_sources_fallback: bool,
+        is_sig: bool = False,
     ) -> dict[str, Any] | None:
+        context = f"{pkgbase}={version} ({entry.dest})"
         last_err: Exception | None = None
+        checksum_err: SourceCollectionError | None = None
+        sig_err: SourceCollectionError | None = None
         saw_404 = False
+
+        def validate_downloaded(path: Path) -> None:
+            if entry.checksums:
+                digests = compute_file_digests(path, set(entry.checksums) | {"sha256"})
+                _verify_checksums(digests, entry.checksums, context)
+            elif is_sig and not _looks_like_pgp_signature(path):
+                raise SourceCollectionError(
+                    f"downloaded signature for {context} is not a valid OpenPGP signature"
+                )
+
         for candidate_url in _fallback_urls_for(entry.url):
             try:
                 self._http_download_file(candidate_url, dest_path)
+                validate_downloaded(dest_path)
                 return None
+            except SourceCollectionError as exc:
+                dest_path.unlink(missing_ok=True)
+                last_err = exc
+                if entry.checksums:
+                    checksum_err = exc
+                else:
+                    sig_err = exc
             except urllib.error.HTTPError as exc:
                 dest_path.unlink(missing_ok=True)
                 last_err = exc
@@ -2155,13 +2272,43 @@ class ArchSourceCollector:
                     cand = tmp_dir / entry.dest
                     if cand.is_file() and not cand.is_symlink():
                         shutil.copy2(cand, dest_path)
-                        return None
+                        try:
+                            validate_downloaded(dest_path)
+                            return None
+                        except SourceCollectionError as exc:
+                            dest_path.unlink(missing_ok=True)
+                            if entry.checksums:
+                                checksum_err = exc
+                            else:
+                                sig_err = exc
+
+        # Last-resort checksum/OpenPGP-verified fallback to Gentoo Distfiles mirror for
+        # upstream host outages (e.g., www.nano-editor.org / gmplib.org timeouts).
+        # Filename collisions on a checksummed tarball are rejected cryptographically;
+        # for unchecksummed (`SKIP`) detached signatures, also require the filename to
+        # include `pkgbase` so generic names like `v1.0.tar.gz.asc` cannot cross-match.
+        if self.distfiles_base_url and (entry.checksums or is_sig):
+            orig_name = PurePosixPath(unquote(urlparse(entry.url).path)).name
+            df_names: list[str] = []
+            for name in (orig_name, entry.dest):
+                if name and "/" not in name and name not in (".", "..") and name not in df_names:
+                    if not entry.checksums and pkgbase.lower() not in name.lower():
+                        continue
+                    df_names.append(name)
+            for df_name in df_names:
+                df_url = _gentoo_distfiles_url(self.distfiles_base_url, df_name)
+                try:
+                    self._http_download_file(df_url, dest_path)
+                    validate_downloaded(dest_path)
+                    return None
+                except Exception:
+                    dest_path.unlink(missing_ok=True)
 
         # Audited sunset dynamic-archive fallback (ONLY on HTTP 404, never on corrupted bytes,
         # and ONLY when BOTH the PKGBUILD's declared checksum AND the fetched git commit SHA
         # match an entry in PINNED_SUNSET_GIT_SOURCES).
         pinned_target: tuple[str, str, str] | None = None
-        if saw_404 and entry.checksums:
+        if saw_404 and checksum_err is None and entry.checksums:
             for algo, want_hash in entry.checksums.items():
                 cand = PINNED_SUNSET_GIT_SOURCES.get((entry.url, algo, want_hash.lower()))
                 if cand is not None:
@@ -2205,6 +2352,10 @@ class ArchSourceCollector:
                 "pkgbuild_declared_checksums": entry.checksums,
             }
 
+        if checksum_err is not None:
+            raise checksum_err
+        if sig_err is not None:
+            raise sig_err
         raise SourceCollectionError(
             f"failed to download {entry.url!r} for {pkgbase}={version}: {last_err}"
         )
@@ -2633,6 +2784,7 @@ def collect(
     alarm_repo: str = DEFAULT_ALARM_REPO,
     gitlab_base_url: str = DEFAULT_GITLAB_BASE_URL,
     sources_base_url: str = DEFAULT_SOURCES_BASE_URL,
+    distfiles_base_url: str | None = DEFAULT_DISTFILES_BASE_URL,
     allow_local_vcs: bool = False,
     docker_enabled: bool = True,
     git_sha: str = "",
@@ -2697,6 +2849,7 @@ def collect(
             alarm_repo=alarm_repo,
             gitlab_base_url=gitlab_base_url,
             sources_base_url=sources_base_url,
+            distfiles_base_url=distfiles_base_url,
             allow_local_vcs=allow_local_vcs,
             http_get_bytes=http_get_bytes,
             http_download_file=http_download_file,
@@ -2805,6 +2958,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--alarm-repo", default=DEFAULT_ALARM_REPO)
     parser.add_argument("--gitlab-base-url", default=DEFAULT_GITLAB_BASE_URL)
     parser.add_argument("--sources-base-url", default=DEFAULT_SOURCES_BASE_URL)
+    parser.add_argument("--distfiles-base-url", default=DEFAULT_DISTFILES_BASE_URL)
     parser.add_argument("--docker-enabled", choices=("0", "1"), default=os.environ.get("INSTALL_DOCKER", "1"))
     parser.add_argument("--git-sha", default=os.environ.get("GITHUB_SHA", ""))
     parser.add_argument(
@@ -2830,6 +2984,7 @@ def main(argv: list[str] | None = None) -> int:
         alarm_repo=args.alarm_repo,
         gitlab_base_url=args.gitlab_base_url,
         sources_base_url=args.sources_base_url,
+        distfiles_base_url=args.distfiles_base_url or None,
         docker_enabled=(args.docker_enabled == "1"),
         git_sha=args.git_sha,
         repo_url=args.repo_url,

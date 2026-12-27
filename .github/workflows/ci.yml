@@ -2254,7 +2254,26 @@ jobs:
           test "$(uname -m)" = aarch64
           sudo apt-get -o Acquire::Retries=3 update -qq
           sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
-            e2fsprogs android-sdk-libsparse-utils gcc zstd curl gnupg ca-certificates git mercurial python3 tar util-linux
+            e2fsprogs android-sdk-libsparse-utils gcc zstd curl gnupg ca-certificates git python3 python3-venv tar util-linux
+          # Install Mercurial 7.2.6 (matching Arch Linux's `hg archive --type tar` output format
+          # with explicit directory entries and deferred symlinks; Ubuntu 24.04's apt mercurial 6.7.2
+          # produces incompatible tar b2sums for hg+ PKGBUILD sources like nss).
+          HG_VENV="${RUNNER_TEMP}/hg-venv"
+          HG_REQ="${RUNNER_TEMP}/mercurial-requirements.txt"
+          cat > "${HG_REQ}" <<'EOF'
+          mercurial==7.2.6 \
+            --hash=sha256:f238582396a27d8ed3e267d8794a60172283897a56fe6fb00ded840d6f77e94a \
+            --hash=sha256:0e992a661dcca597bde8551bd29496207ac274e6dda22eb3c96abb3427dd9a5b \
+            --hash=sha256:b916521fd88d6c2b0e4f8c34e2c53ebbbda62e201ed3f59604f80be7a2a77b6c \
+            --hash=sha256:dbf2bfb9c5830e7e221ae604a0ad5a921bc7a56048061b6e7377faae5c6c5cbf \
+            --hash=sha256:d2c18ae4be26caf0c928c9219c2c4f7280b128d757635e83ba757acdba695b13 \
+            --hash=sha256:96c8c4be8880dd69ea516e056956c8f20b914a6a5438e4ab2db9ec8d7d2f834f \
+            --hash=sha256:925cae0dda1a97406ef999e53c92a1d18ef375add42e2d35415bf48115a31799
+          EOF
+          python3 -m venv "${HG_VENV}"
+          "${HG_VENV}/bin/pip" install --no-cache-dir --no-deps --require-hashes --only-binary=mercurial -r "${HG_REQ}"
+          "${HG_VENV}/bin/hg" --version | grep -Fq "version 7.2.6"
+          echo "${HG_VENV}/bin" >> "${GITHUB_PATH}"
 
       - name: Download boot bundle artifact from kernel job
         if: needs.checks.outputs.package_sources == 'true'
