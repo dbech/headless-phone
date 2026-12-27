@@ -418,7 +418,8 @@ APT_SUCCEEDED="1"
 echo "[headless-migrate-apt] Migration complete!"
 if [[ -f /var/run/reboot-required ]]; then
   if [[ -f /var/run/reboot-required.pkgs ]] &&
-    grep -Eq "^headless-phone-kernel-${DEVICE}(-|$)" /var/run/reboot-required.pkgs 2>/dev/null; then
+    awk -v pfx="headless-phone-kernel-${DEVICE}" '$0 == pfx || index($0, pfx "-") == 1 { found=1; exit } END { exit !found }' \
+      /var/run/reboot-required.pkgs 2>/dev/null; then
     echo "[headless-migrate-apt] A reboot is required to activate the updated kernel (run: sudo reboot)."
   else
     echo "[headless-migrate-apt] A reboot is required by installed system packages (run: sudo reboot)."

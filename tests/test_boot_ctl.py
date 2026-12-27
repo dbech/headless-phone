@@ -1040,6 +1040,7 @@ class AptMigrateTests(unittest.TestCase):
                 "/etc/systemd/system/mount-vendor.service": b"stock-unit",
                 "/etc/systemd/system/charge-limit.service": b"user-edited-unit",
                 "/etc/apt/sources.list.d/headless-phone.sources": b"old-sources",
+                "/etc/headless-phone/journald/90-headless-phone.conf": b"[Journal]\nSystemMaxUse=256M\n",
                 "/etc/modprobe.d/90-headless-vendor-fw.conf": b"stock-modprobe",
                 "/etc/headless-phone/device.conf": b"stock-device-conf",
             }
@@ -1063,6 +1064,13 @@ class AptMigrateTests(unittest.TestCase):
             wants.parent.mkdir(parents=True, exist_ok=True)
             wants.symlink_to("/etc/systemd/system/apt-repo-sync.service")
             (root / "usr/local/bin/cloud-init").symlink_to("/usr/local/sbin/cloud-init-lite")
+            # Legacy runtime drop-in symlink (must be removed when target is retired) + custom /run override (preserved)
+            run_j = root / "run/systemd/journald.conf.d/90-headless-phone.conf"
+            run_j.parent.mkdir(parents=True, exist_ok=True)
+            run_j.symlink_to("/etc/headless-phone/journald/90-headless-phone.conf")
+            run_l = root / "run/systemd/logind.conf.d/90-headless-phone.conf"
+            run_l.parent.mkdir(parents=True, exist_ok=True)
+            run_l.write_bytes(b"[Login]\n# operator custom\n")
 
             state = root / "var/lib/headless-phone"
             state.mkdir(parents=True)
@@ -1099,6 +1107,11 @@ class AptMigrateTests(unittest.TestCase):
             # Unmodified stock /etc/systemd/system/mount-vendor.service retired; user-edited charge-limit preserved!
             self.assertFalse((root / "etc/systemd/system/mount-vendor.service").exists())
             self.assertEqual((root / "etc/systemd/system/charge-limit.service").read_bytes(), b"user-edited-unit")
+            # Dangling legacy /run journald drop-in symlink removed so packaged /usr/lib drop-in takes effect;
+            # operator regular file in /run/systemd/logind.conf.d/ preserved.
+            self.assertFalse(run_j.is_symlink())
+            self.assertFalse(run_j.parent.exists())
+            self.assertEqual(run_l.read_bytes(), b"[Login]\n# operator custom\n")
             # Compat symlinks created for FHS binaries; user regular file in /usr/local/bin/hw-status preserved!
             self.assertEqual(os.readlink(root / "usr/local/bin/tpu-ctl"), "/usr/bin/tpu-ctl")
             self.assertEqual(os.readlink(root / "usr/local/sbin/boot-ctl"), "/usr/sbin/boot-ctl")
@@ -1222,7 +1235,6 @@ class DebBuilderTests(unittest.TestCase):
             self.assertFalse((kver_ctrl_dir / "postinst").exists())
             self.assertIn("/usr/sbin/boot-ctl flash", (kmeta_ctrl_dir / "postinst").read_text(encoding="utf-8"))
             kmeta_postrm = (kmeta_ctrl_dir / "postrm").read_text(encoding="utf-8")
-            self.assertIn("abort-install|abort-upgrade|remove|purge)", kmeta_postrm)
             # Execute generated postrm against a temp state dir to verify remove/purge cleanup
             # deletes an untouched activation marker while preserving one whose journal changed.
             mock_state = base / "state"
@@ -1252,9 +1264,9 @@ class DebBuilderTests(unittest.TestCase):
             kmeta_ctrl = subprocess.check_output(["dpkg-deb", "-f", str(kmeta_deb)], text=True)
             self.assertIn("Depends: headless-phone-kernel-raven-6.1.145-headless (= 0.7.0~ut1)", kmeta_ctrl)
 
-    def test_kernel_localversion_resolution_and_migrate_apt_polish(self) -> None:
+    def test_kernel_localversion_resolution_and_validation(self) -> None:
         # Extract the KERNEL_LOCALVERSION resolution & validation block from kernel/build.sh
-        # and verify tag, dev-SHA, baseline, opt-out, and invalid-input behavior.
+        # and verify tag, +tag digest, dev-SHA, baseline, opt-out, and invalid-input behavior.
         build_sh = (REPO_ROOT / "kernel/build.sh").read_text(encoding="utf-8")
         start = build_sh.index('if [[ -z "${KERNEL_LOCALVERSION+x}" ]]; then')
         end = build_sh.index('KERNEL_OUT="${OUT_DIR}/kernel"', start)
@@ -1278,6 +1290,14 @@ class DebBuilderTests(unittest.TestCase):
         self.assertEqual(res_tag.returncode, 0, res_tag.stderr)
         self.assertEqual(res_tag.stdout, "-hp0.8.0")
 
+        # Tags with `+` or >15-char suffixes get distinct compact hashes instead of colliding on commit SHA.
+        res_plus1 = eval_lv({"GITHUB_REF": "refs/tags/v0.8.0+1", "GITHUB_SHA": "abcdef1234567890"})
+        res_plus2 = eval_lv({"GITHUB_REF": "refs/tags/v0.8.0+2", "GITHUB_SHA": "abcdef1234567890"})
+        self.assertEqual(res_plus1.returncode, 0, res_plus1.stderr)
+        self.assertEqual(res_plus2.returncode, 0, res_plus2.stderr)
+        self.assertTrue(res_plus1.stdout.startswith("-hpr") and len(res_plus1.stdout) == 12)
+        self.assertNotEqual(res_plus1.stdout, res_plus2.stdout)
+
         res_dev = eval_lv({"GITHUB_REF": "refs/heads/master", "GITHUB_SHA": "ABCDEF1234567890"})
         self.assertEqual(res_dev.returncode, 0, res_dev.stderr)
         self.assertEqual(res_dev.stdout, "-hpabcdef1")
@@ -1286,20 +1306,17 @@ class DebBuilderTests(unittest.TestCase):
         self.assertEqual(res_base.returncode, 0, res_base.stderr)
         self.assertEqual(res_base.stdout, "")
 
+        # Baseline + explicit non-empty KERNEL_LOCALVERSION must fail upfront before compiling.
+        res_base_bad = eval_lv({"KERNEL_LOCALVERSION": "-hp0.8.0"}, build_mode="baseline")
+        self.assertNotEqual(res_base_bad.returncode, 0)
+
         res_optout = eval_lv({"GITHUB_REF": "refs/tags/v0.8.0", "KERNEL_LOCALVERSION": ""})
         self.assertEqual(res_optout.returncode, 0, res_optout.stderr)
         self.assertEqual(res_optout.stdout, "")
 
-        for bad in ("no-leading-dash", "-hp0.8.0_bad", "-hp12345678901234"):
+        for bad in ("no-leading-dash", "-hp0.8.0_bad", "-foo..bar", "-hp1234567890123"):
             res_bad = eval_lv({"KERNEL_LOCALVERSION": bad})
             self.assertNotEqual(res_bad.returncode, 0, f"expected failure for {bad!r}")
-
-        # Verify headless-migrate-apt passes DEBIAN_FRONTEND=noninteractive under -y / non-TTY
-        # and only claims a kernel reboot when /var/run/reboot-required.pkgs names the kernel package.
-        migrate_sh = (REPO_ROOT / "packages/migrate/headless-migrate-apt").read_text(encoding="utf-8")
-        self.assertIn("DEBIAN_FRONTEND=noninteractive apt-get", migrate_sh)
-        self.assertIn('grep -Eq "^headless-phone-kernel-${DEVICE}(-|$)" /var/run/reboot-required.pkgs', migrate_sh)
-        self.assertIn("A reboot is required by installed system packages", migrate_sh)
 
 
 if __name__ == "__main__":

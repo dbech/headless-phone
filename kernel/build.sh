@@ -60,12 +60,30 @@ KLEAF_LOCAL="${KLEAF_LOCAL:-1}"
 # tagged release (and dev commit) produces a distinct `uname -r` across all kernel backends
 # (allowing APT/Pacman versioned kernel packages to co-install side-by-side even when the
 # upstream kernel commit has not changed, e.g. for initramfs/Kconfig/patch updates).
+# Note: on grapheneos-6.18 (rango), setting CONFIG_LOCALVERSION via --defconfig_fragment
+# cleanly replaces gki_defconfig's default `-4k` suffix while preserving 4K page size.
 if [[ -z "${KERNEL_LOCALVERSION+x}" ]]; then
   if [[ "${BUILD_MODE}" == "custom" ]]; then
-    if [[ "${GITHUB_REF:-}" =~ ^refs/tags/v([0-9][A-Za-z0-9.-]*)$ ]]; then
-      KERNEL_LOCALVERSION="-hp${BASH_REMATCH[1],,}"
-    elif [[ "${HEADLESS_VERSION:-}" =~ ^v?([0-9][A-Za-z0-9.-]*)$ ]]; then
-      KERNEL_LOCALVERSION="-hp${BASH_REMATCH[1],,}"
+    _hp_rel_raw=""
+    if [[ "${GITHUB_REF:-}" =~ ^refs/tags/v[0-9] ]]; then
+      _hp_rel_raw="${GITHUB_REF#refs/tags/}"
+    elif [[ "${HEADLESS_VERSION:-}" =~ ^v?[0-9] ]]; then
+      _hp_rel_raw="${HEADLESS_VERSION}"
+    fi
+    if [[ -n "${_hp_rel_raw}" ]]; then
+      _hp_rel_norm="${_hp_rel_raw#v}"
+      _hp_rel_cand="-hp${_hp_rel_norm}"
+      _hp_rel_cand="${_hp_rel_cand,,}"
+      if [[ "${_hp_rel_cand}" =~ ^-[a-z0-9][a-z0-9.-]{0,13}$ && "${_hp_rel_cand}" != *..* ]]; then
+        KERNEL_LOCALVERSION="${_hp_rel_cand}"
+      else
+        # Hash tags with `+`/special chars or >15-char length (e.g. v0.8.0+1 vs v0.8.0+2)
+        # so distinct tags on the same commit never collide on a shared commit-SHA fallback.
+        _hp_tag_hash="$(printf '%s' "${_hp_rel_norm}" | sha256sum | awk '{print substr($1, 1, 8)}')"
+        KERNEL_LOCALVERSION="-hpr${_hp_tag_hash}"
+        unset _hp_tag_hash
+      fi
+      unset _hp_rel_norm _hp_rel_cand
     else
       _hp_sha="${GITHUB_SHA:-}"
       if [[ -z "${_hp_sha}" ]]; then
@@ -79,15 +97,20 @@ if [[ -z "${KERNEL_LOCALVERSION+x}" ]]; then
       fi
       unset _hp_sha
     fi
+    unset _hp_rel_raw
   else
     KERNEL_LOCALVERSION=""
   fi
 fi
+if [[ "${BUILD_MODE}" != "custom" && -n "${KERNEL_LOCALVERSION}" ]]; then
+  echo "ERROR: KERNEL_LOCALVERSION='${KERNEL_LOCALVERSION}' cannot be used with BUILD_MODE='${BUILD_MODE}'" >&2
+  exit 1
+fi
 if [[ -n "${KERNEL_LOCALVERSION}" ]]; then
-  # Keep suffix <= 15 chars and lowercase Debian/Arch package-name safe so even the longest
-  # Kleaf kernelrelease (rango ~48 chars) stays strictly within Linux's 64-char UTS_RELEASE limit.
-  if ! [[ "${KERNEL_LOCALVERSION}" =~ ^-[a-z0-9][a-z0-9.-]{0,14}$ ]]; then
-    echo "ERROR: invalid KERNEL_LOCALVERSION='${KERNEL_LOCALVERSION}' (expected ^-[a-z0-9][a-z0-9.-]{0,14}$)" >&2
+  # Keep suffix <= 15 chars, lowercase Debian/Arch package-name safe, and free of `..`
+  # (rejected by pacman/build_repo.py) so every backend stays within Linux's 64-byte UTS_RELEASE limit.
+  if ! [[ "${KERNEL_LOCALVERSION}" =~ ^-[a-z0-9][a-z0-9.-]{0,13}$ ]] || [[ "${KERNEL_LOCALVERSION}" == *..* ]]; then
+    echo "ERROR: invalid KERNEL_LOCALVERSION='${KERNEL_LOCALVERSION}' (expected <=15 chars matching ^-[a-z0-9][a-z0-9.-]{0,13}$ without '..')" >&2
     exit 1
   fi
 fi

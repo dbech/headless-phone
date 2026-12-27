@@ -150,6 +150,11 @@ LEGACY_SYSTEM_ETC_SUPERSEDED: tuple[str, ...] = (
     "/etc/headless-phone/pacman/headless-phone-trusted",
 )
 
+LEGACY_RUN_DROPIN_LINKS: tuple[tuple[str, str], ...] = (
+    ("/run/systemd/journald.conf.d/90-headless-phone.conf", "/etc/headless-phone/journald/90-headless-phone.conf"),
+    ("/run/systemd/logind.conf.d/90-headless-phone.conf", "/etc/headless-phone/logind/90-headless-phone.conf"),
+)
+
 LEGACY_DEVICE_ETC_SUPERSEDED: tuple[str, ...] = (
     "/etc/modprobe.d/90-headless-vendor-fw.conf",
     "/etc/modprobe.d/10-zram-gs.conf",
@@ -611,6 +616,22 @@ def phase_postinst_system(root: pathlib.Path) -> int:
         pac_state = _resolve(root, "/var/lib/headless-phone/pacman-managed.sha256")
         if pac_state.is_file():
             pac_state.unlink()
+
+    # Remove dangling runtime symlinks left behind after retiring legacy /etc/headless-phone/
+    # journald/logind drop-ins so they never shadow packaged /usr/lib/systemd/*.conf.d/ files
+    # before reboot; preserve operator-created files, custom link targets, and live /etc targets.
+    for run_posix, target_posix in LEGACY_RUN_DROPIN_LINKS:
+        rlink = _resolve(root, run_posix)
+        target_path = _resolve(root, target_posix)
+        if (
+            rlink.is_symlink()
+            and os.readlink(rlink) == target_posix
+            and not target_path.exists()
+            and not target_path.is_symlink()
+        ):
+            rlink.unlink()
+            _prune_empty_parents(rlink, _resolve(root, "/run/systemd"))
+            print(f"{LOG_PREFIX} removed dangling legacy runtime drop-in symlink {run_posix}")
 
     # 3. Ensure /usr/local/{bin,sbin,lib} compatibility symlinks point to Arch FHS /usr/{bin,lib/headless-phone}.
     for name in MANAGED_BIN_NAMES:
