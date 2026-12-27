@@ -128,7 +128,7 @@ PACKAGED_LIBS+=("headless_pacman_migrate.py")
 while IFS= read -r -d '' unit_src; do
   rel="${unit_src#"${OVERLAY_DIR}/etc/systemd/system/"}"
   case "${rel}" in
-    apt-repo-sync.service|ssh.service.d/*|systemd-networkd-wait-online.service.d/*) continue ;;
+    apt-repo-sync.service|ssh.service.d/*|systemd-journald.service.d/*|systemd-networkd-wait-online.service.d/*) continue ;;
   esac
   dst="${PKG_ROOT}/usr/lib/systemd/system/${rel}"
   install -d -m 0755 "$(dirname "${dst}")"

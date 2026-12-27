@@ -107,7 +107,9 @@ install -m 0644 "${MIGRATE_DIR}/headless_apt_migrate.py" "${PKG_ROOT}/usr/lib/he
 # 4. Systemd units & drop-ins -> /usr/lib/systemd/system/ (rewriting /usr/local -> /usr)
 while IFS= read -r -d '' unit_src; do
   rel="${unit_src#"${OVERLAY_DIR}/etc/systemd/system/"}"
-  [[ "${rel}" == "apt-repo-sync.service" ]] && continue
+  case "${rel}" in
+    apt-repo-sync.service|systemd-journald.service.d/*) continue ;;
+  esac
   dst="${PKG_ROOT}/usr/lib/systemd/system/${rel}"
   install -d -m 0755 "$(dirname "${dst}")"
   sed -e 's|/usr/local/sbin/|/usr/sbin/|g' -e 's|/usr/local/bin/|/usr/bin/|g' "${unit_src}" > "${dst}"

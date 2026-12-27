@@ -3496,6 +3496,17 @@ class PortableHwStatusTests(unittest.TestCase):
         self.assertIn("/run/systemd/journald.conf.d/90-headless-phone.conf", j_tmpfiles_text)
         self.assertIn("/etc/headless-phone/journald/90-headless-phone.conf", j_tmpfiles_text)
 
+        j_unit_dropin = (
+            REPO_ROOT / "rootfs" / "overlay" / "etc" / "systemd" / "system"
+            / "systemd-journald.service.d" / "10-headless-config.conf"
+        )
+        self.assertTrue(j_unit_dropin.is_file(), f"missing {j_unit_dropin}")
+        raw_j_dropin = j_unit_dropin.read_bytes()
+        self.assertNotIn(b"\r", raw_j_dropin, "CRLF detected in systemd-journald 10-headless-config.conf")
+        j_dropin_text = raw_j_dropin.decode("utf-8")
+        self.assertIn("ExecStartPre=-+/bin/sh", j_dropin_text)
+        self.assertIn("/run/systemd/journald.conf.d/90-headless-phone.conf", j_dropin_text)
+
         # 2. devices/rango/device.env module ordering & cleanup (live-verified on rango MP1.0).
         rango_env = REPO_ROOT / "devices" / "rango" / "device.env"
         self.assertTrue(rango_env.is_file())

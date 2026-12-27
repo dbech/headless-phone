@@ -1144,6 +1144,7 @@ class DebBuilderTests(unittest.TestCase):
             self.assertIn("./usr/sbin/boot-ctl", sys_files)
             self.assertIn("./usr/sbin/headless-migrate-apt", sys_files)
             self.assertIn("./usr/lib/systemd/journald.conf.d/90-headless-phone.conf", sys_files)
+            self.assertNotIn("systemd-journald.service.d", sys_files)
             self.assertIn("./usr/lib/systemd/logind.conf.d/90-headless-phone.conf", sys_files)
             self.assertIn("./usr/share/keyrings/headless-phone.asc", sys_files)
             self.assertNotIn("/usr/local/", sys_files)

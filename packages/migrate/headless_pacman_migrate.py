@@ -129,6 +129,7 @@ LEGACY_SYSTEM_ETC_SUPERSEDED: tuple[str, ...] = (
     "/etc/systemd/system/rmtfs.service.d/10-headless-order.conf",
     "/etc/systemd/system/ssh.service.d/10-wait-cloud-init.conf",
     "/etc/systemd/system/sshd.service.d/10-headless-firstboot.conf",
+    "/etc/systemd/system/systemd-journald.service.d/10-headless-config.conf",
     "/etc/systemd/system/systemd-networkd-wait-online.service.d/10-timeout.conf",
     "/etc/systemd/system.conf.d/10-watchdog.conf",
     "/etc/systemd/network/10-qcom-wifi-wlan0.link",
