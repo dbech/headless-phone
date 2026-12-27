@@ -197,6 +197,10 @@ class ArchWorkflowTests(unittest.TestCase):
         arch_build_step = next(s["run"] for s in arch["steps"] if "Build Arch Linux ARM rootfs" in s.get("name", ""))
         self.assertIn("SKIP_SOURCE_COLLECTION=1", arch_build_step)
         self.assertIn("python3 rootfs/arch/collect_arch_sources.py", arch_build_step)
+        arch_deps_step = next(s["run"] for s in arch["steps"] if "Install native ARM64 Arch" in s.get("name", ""))
+        self.assertIn("mercurial==7.2.6", arch_deps_step)
+        self.assertIn("--require-hashes", arch_deps_step)
+        self.assertNotIn("git mercurial python3", arch_deps_step)
 
         # Exercise the release staging script against realistic Debian + Arch artifacts!
         release_scripts = {s["name"]: s["run"] for s in JOBS["release"]["steps"] if "run" in s}

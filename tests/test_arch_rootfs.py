@@ -14,6 +14,7 @@ import tempfile
 import textwrap
 import unittest
 import urllib.error
+import urllib.parse
 
 from rootfs import build_system_bundle
 from rootfs.arch import collect_arch_sources
@@ -911,6 +912,176 @@ class ArchRootfsTests(unittest.TestCase):
                 collect_arch_sources._fallback_urls_for("https://ftp.gnu.org/pub/gnu/sed/sed-4.10.tar.xz"),
                 ["https://ftpmirror.gnu.org/sed/sed-4.10.tar.xz", "https://ftp.gnu.org/pub/gnu/sed/sed-4.10.tar.xz"],
             )
+            self.assertEqual(
+                collect_arch_sources._fallback_urls_for("https://gmplib.org/download/gmp/gmp-6.3.0.tar.lz"),
+                [
+                    "https://ftpmirror.gnu.org/gmp/gmp-6.3.0.tar.lz",
+                    "https://ftp.gnu.org/gnu/gmp/gmp-6.3.0.tar.lz",
+                    "https://gmplib.org/download/gmp/gmp-6.3.0.tar.lz",
+                ],
+            )
+            self.assertEqual(
+                collect_arch_sources._fallback_urls_for("https://www.nano-editor.org/dist/v9/nano-9.4.tar.xz"),
+                [
+                    "https://ftpmirror.gnu.org/nano/nano-9.4.tar.xz",
+                    "https://ftp.gnu.org/gnu/nano/nano-9.4.tar.xz",
+                    "https://www.nano-editor.org/dist/v9/nano-9.4.tar.xz",
+                ],
+            )
+
+            # Checksum-verified mirror failover: if the first mirror returns HTTP 200 with
+            # corrupt/HTML bytes (e.g., CDN challenge page), the collector must fall through
+            # to the next mirror and succeed once checksums match.
+            gmp_bytes = b"authentic-gmp-tarball-bytes"
+            gmp_sha256 = hashlib.sha256(gmp_bytes).hexdigest()
+            gmp_sig = b"\x89\x01\x73\x04" + (b"\xaa" * 60)
+            nano_bytes = b"authentic-nano-tarball-bytes"
+            nano_sha256 = hashlib.sha256(nano_bytes).hexdigest()
+            nano_asc = b"-----BEGIN PGP SIGNATURE-----\nfakebody\n-----END PGP SIGNATURE-----\n"
+            nano_asc_df_url = collect_arch_sources._gentoo_distfiles_url(
+                "https://distfiles.example/distfiles", "nano-9.4.tar.xz.asc"
+            )
+            m_mirrors = tmp / "mirrors.tsv"
+            m_mirrors.write_text(
+                "name\tversion\tlicenses\turl\tpkgbase\tbuilddate\trepo\tarch\n"
+                "gmp\t6.3.0-3\tGPL-2.0-or-later\thttps://gmplib.org/\tgmp\t100\tcore\taarch64\n"
+                "nano\t9.4-1\tGPL-3.0-or-later\thttps://www.nano-editor.org\tnano\t100\tcore\taarch64\n",
+                encoding="utf-8",
+            )
+            gmp_gl = make_tar_gz({
+                "gmp-6.3.0-3/PKGBUILD": (
+                    "pkgname=gmp\npkgver=6.3.0\npkgrel=3\narch=(x86_64)\nlicense=(GPL-2.0-or-later)\n"
+                    "source=('https://gmplib.org/download/gmp/gmp-6.3.0.tar.lz' "
+                    "'https://gmplib.org/download/gmp/gmp-6.3.0.tar.lz.sig')\n"
+                    f"sha256sums=('{gmp_sha256}' 'SKIP')\n"
+                )
+            })
+            nano_gl = make_tar_gz({
+                "nano-9.4-1/PKGBUILD": (
+                    "pkgname=nano\npkgver=9.4\npkgrel=1\narch=(x86_64)\nlicense=(GPL-3.0-or-later)\n"
+                    "source=('https://www.nano-editor.org/dist/v9/nano-9.4.tar.xz' "
+                    "'https://www.nano-editor.org/dist/v9/nano-9.4.tar.xz.asc')\n"
+                    f"sha256sums=('{nano_sha256}' 'SKIP')\n"
+                )
+            })
+            mirror_routes = {
+                "https://gitlab.example/packages/gmp/-/archive/6.3.0-3/gmp-6.3.0-3.tar.gz": gmp_gl,
+                "https://gitlab.example/packages/nano/-/archive/9.4-1/nano-9.4-1.tar.gz": nano_gl,
+                # First GMP mirror serves bogus HTML with HTTP 200; second mirror serves genuine bytes.
+                "https://ftpmirror.gnu.org/gmp/gmp-6.3.0.tar.lz": b"<html>rate limited</html>",
+                "https://ftp.gnu.org/gnu/gmp/gmp-6.3.0.tar.lz": gmp_bytes,
+                "https://ftpmirror.gnu.org/gmp/gmp-6.3.0.tar.lz.sig": b"<html>not a pgp sig</html>",
+                "https://ftp.gnu.org/gnu/gmp/gmp-6.3.0.tar.lz.sig": gmp_sig,
+                # Nano tarball from GNU mirror; nano-editor.org is down so .asc comes from Gentoo distfiles.
+                "https://ftpmirror.gnu.org/nano/nano-9.4.tar.xz": nano_bytes,
+                nano_asc_df_url: nano_asc,
+            }
+
+            def mirror_get(url: str) -> bytes:
+                if url in mirror_routes:
+                    return mirror_routes[url]
+                if urllib.parse.urlparse(url).hostname == "www.nano-editor.org":
+                    raise TimeoutError("simulated upstream timeout")
+                raise urllib.error.HTTPError(url, 404, "Not Found", {}, None)
+
+            res_mirrors = collect_arch_sources.collect(
+                "raven",
+                m_mirrors,
+                tmp / "out-mirrors",
+                None,
+                **{
+                    **common_kwargs,
+                    "distfiles_base_url": "https://distfiles.example/distfiles",
+                    "http_get_bytes": mirror_get,
+                    "http_download_file": lambda u, d: d.write_bytes(mirror_get(u)),
+                },
+            )
+            self.assertEqual(res_mirrors["archived"], 2)
+            with tarfile.open(res_mirrors["archives"][0]["path"], mode="r:") as tf:
+                names_m = set(tf.getnames())
+                self.assertIn("packages/gmp-6.3.0-3/gmp-6.3.0.tar.lz", names_m)
+                self.assertIn("packages/gmp-6.3.0-3/gmp-6.3.0.tar.lz.sig", names_m)
+                self.assertIn("packages/nano-9.4-1/nano-9.4.tar.xz", names_m)
+                self.assertIn("packages/nano-9.4-1/nano-9.4.tar.xz.asc", names_m)
+                self.assertEqual(tf.extractfile("packages/gmp-6.3.0-3/gmp-6.3.0.tar.lz").read(), gmp_bytes)
+                self.assertEqual(tf.extractfile("packages/nano-9.4-1/nano-9.4.tar.xz.asc").read(), nano_asc)
+
+            # Unchecksummed signature with HTML content on all mirrors must fail closed.
+            bad_sig_routes = {
+                **mirror_routes,
+                "https://ftp.gnu.org/gnu/gmp/gmp-6.3.0.tar.lz.sig": b"<html>still html</html>",
+                nano_asc_df_url: b"<html>not a signature</html>",
+            }
+
+            def bad_sig_get(url: str) -> bytes:
+                if url in bad_sig_routes:
+                    return bad_sig_routes[url]
+                raise urllib.error.HTTPError(url, 404, "Not Found", {}, None)
+
+            with self.assertRaisesRegex(collect_arch_sources.SourceCollectionError, "valid OpenPGP signature"):
+                collect_arch_sources.collect(
+                    "raven",
+                    m_mirrors,
+                    tmp / "fail-badsig",
+                    None,
+                    **{
+                        **common_kwargs,
+                        "distfiles_base_url": "https://distfiles.example/distfiles",
+                        "http_get_bytes": bad_sig_get,
+                        "http_download_file": lambda u, d: d.write_bytes(bad_sig_get(u)),
+                    },
+                )
+
+            # Generic unchecksummed signature filename without pkgbase must NOT query Gentoo distfiles.
+            generic_df_queried: list[str] = []
+            m_generic = tmp / "generic-sig.tsv"
+            m_generic.write_text(
+                "name\tversion\tlicenses\turl\tpkgbase\tbuilddate\trepo\tarch\n"
+                "myproj\t1.0-1\tGPL-2.0-only\thttps://example.org\tmyproj\t100\textra\taarch64\n",
+                encoding="utf-8",
+            )
+            generic_gl = make_tar_gz({
+                "myproj-1.0-1/PKGBUILD": (
+                    "pkgname=myproj\npkgver=1.0\npkgrel=1\narch=(x86_64)\nlicense=(GPL-2.0-only)\n"
+                    "source=('https://example.org/v1.0.tar.gz' 'https://example.org/v1.0.tar.gz.asc')\n"
+                    f"sha256sums=('{gmp_sha256}' 'SKIP')\n"
+                )
+            })
+
+            def generic_get(url: str) -> bytes:
+                if urllib.parse.urlparse(url).hostname == "distfiles.example":
+                    generic_df_queried.append(url)
+                    return nano_asc
+                if "myproj-1.0-1.tar.gz" in url:
+                    return generic_gl
+                if url == "https://example.org/v1.0.tar.gz":
+                    return gmp_bytes
+                raise urllib.error.HTTPError(url, 404, "Not Found", {}, None)
+
+            with self.assertRaisesRegex(collect_arch_sources.SourceCollectionError, "failed to download"):
+                collect_arch_sources.collect(
+                    "raven",
+                    m_generic,
+                    tmp / "fail-generic-sig",
+                    None,
+                    **{
+                        **common_kwargs,
+                        "distfiles_base_url": "https://distfiles.example/distfiles",
+                        "http_get_bytes": generic_get,
+                        "http_download_file": lambda u, d: d.write_bytes(generic_get(u)),
+                    },
+                )
+            self.assertEqual(generic_df_queried, [])
+
+            # Verify _detect_hg_version parses legacy vs modern Mercurial output cleanly.
+            fake_hg = tmp / "fake-hg"
+            fake_hg.write_text("#!/bin/sh\necho 'Mercurial Distributed SCM (version 6.7.2)'\n", encoding="utf-8")
+            fake_hg.chmod(0o755)
+            self.assertEqual(collect_arch_sources._detect_hg_version(str(fake_hg)), (6, 7, 2))
+            self.assertLess(collect_arch_sources._detect_hg_version(str(fake_hg)), collect_arch_sources.MIN_ARCH_HG_VERSION)
+            fake_hg.write_text("#!/bin/sh\necho 'Mercurial Distributed SCM (version 7.2.6)'\n", encoding="utf-8")
+            self.assertEqual(collect_arch_sources._detect_hg_version(str(fake_hg)), (7, 2, 6))
+            self.assertGreaterEqual(collect_arch_sources._detect_hg_version(str(fake_hg)), collect_arch_sources.MIN_ARCH_HG_VERSION)
             pinned_key = (
                 "https://pagure.io/newt/archive/r0-52-25/newt-r0-52-25.tar.gz",
                 "blake2b",
