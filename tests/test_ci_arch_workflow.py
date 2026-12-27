@@ -283,7 +283,7 @@ class ArchWorkflowTests(unittest.TestCase):
             cd "$tmp"
             export DEVICE=@DEVICE@ INSTALL_DOCKER=0 GITHUB_STEP_SUMMARY="$tmp/summary"
             out=out/@DEVICE@/rootfs-arch
-            mkdir -p "$out/pkgs" root/{home/admin,etc/headless-phone,etc/pacman.d,usr/bin,usr/local/bin,usr/local/lib,usr/lib/headless-phone,usr/lib/systemd/logind.conf.d,usr/share/pacman/keyrings}
+            mkdir -p "$out/pkgs" root/{home/admin,etc/headless-phone,etc/pacman.d,usr/bin,usr/local/bin,usr/local/lib,usr/lib/headless-phone,usr/lib/systemd/journald.conf.d,usr/lib/systemd/logind.conf.d,usr/share/pacman/keyrings}
             for f in "$repo"/rootfs/overlay/usr/local/bin/*; do
               [[ -f "$f" ]] || continue
               install -m755 "$f" "root/usr/bin/$(basename "$f")"
@@ -302,6 +302,7 @@ class ArchWorkflowTests(unittest.TestCase):
             install -m644 /dev/null root/etc/pacman.d/headless-phone.conf
             install -m644 /dev/null root/usr/share/pacman/keyrings/headless-phone.gpg
             install -m644 /dev/null root/usr/share/pacman/keyrings/headless-phone-trusted
+            install -m644 /dev/null root/usr/lib/systemd/journald.conf.d/90-headless-phone.conf
             install -m644 /dev/null root/usr/lib/systemd/logind.conf.d/90-headless-phone.conf
             ln -s /usr/bin/cloud-init-lite root/usr/local/bin/cloud-init
             echo admin > root/etc/headless-phone/factory-user

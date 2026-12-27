@@ -701,6 +701,7 @@ class TestArchNativePackageBuilders(unittest.TestCase):
             self.assertIn("usr/bin/headless-migrate-pacman", sys_names)
             self.assertIn("usr/lib/headless-phone/headless_pacman_migrate.py", sys_names)
             self.assertIn("usr/lib/systemd/system/pacman-init.service", sys_names)
+            self.assertIn("usr/lib/systemd/journald.conf.d/90-headless-phone.conf", sys_names)
             self.assertIn("usr/lib/systemd/logind.conf.d/90-headless-phone.conf", sys_names)
             self.assertIn("usr/share/pacman/keyrings/headless-phone.gpg", sys_names)
             self.assertIn("usr/share/pacman/keyrings/headless-phone-trusted", sys_names)

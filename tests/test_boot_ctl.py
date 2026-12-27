@@ -1143,6 +1143,7 @@ class DebBuilderTests(unittest.TestCase):
             sys_files = subprocess.check_output(["dpkg-deb", "-c", str(sys_deb)], text=True)
             self.assertIn("./usr/sbin/boot-ctl", sys_files)
             self.assertIn("./usr/sbin/headless-migrate-apt", sys_files)
+            self.assertIn("./usr/lib/systemd/journald.conf.d/90-headless-phone.conf", sys_files)
             self.assertIn("./usr/lib/systemd/logind.conf.d/90-headless-phone.conf", sys_files)
             self.assertIn("./usr/share/keyrings/headless-phone.asc", sys_files)
             self.assertNotIn("/usr/local/", sys_files)
@@ -1219,8 +1220,85 @@ class DebBuilderTests(unittest.TestCase):
             self.assertTrue((kver_ctrl_dir / "prerm").is_file())
             self.assertFalse((kver_ctrl_dir / "postinst").exists())
             self.assertIn("/usr/sbin/boot-ctl flash", (kmeta_ctrl_dir / "postinst").read_text(encoding="utf-8"))
+            kmeta_postrm = (kmeta_ctrl_dir / "postrm").read_text(encoding="utf-8")
+            self.assertIn("abort-install|abort-upgrade|remove|purge)", kmeta_postrm)
+            # Execute generated postrm against a temp state dir to verify remove/purge cleanup
+            # deletes an untouched activation marker while preserving one whose journal changed.
+            mock_state = base / "state"
+            mock_state.mkdir()
+            patched_postrm = base / "postrm-test.sh"
+            patched_postrm.write_text(
+                kmeta_postrm.replace("/var/lib/headless-phone", str(mock_state)),
+                encoding="utf-8",
+            )
+            patched_postrm.chmod(0o755)
+            marker = mock_state / "dpkg-kernel-activation-pending.json"
+            marker_payload = {
+                "meta_pkg": "headless-phone-kernel-raven",
+                "version": "0.7.0~ut1",
+                "pre_last_update_sha256": "",
+                "pre_pending_update_sha256": "",
+            }
+            for action in ("remove", "purge"):
+                marker.write_text(json.dumps(marker_payload), encoding="utf-8")
+                subprocess.run(["sh", str(patched_postrm), action], check=True)
+                self.assertFalse(marker.exists(), f"postrm {action} should clear untouched marker")
+            # When last-update.json changed after preinst, postrm purge must preserve the marker.
+            marker.write_text(json.dumps(marker_payload), encoding="utf-8")
+            (mock_state / "last-update.json").write_text('{"status":"flashed"}\n', encoding="utf-8")
+            subprocess.run(["sh", str(patched_postrm), "purge"], check=True)
+            self.assertTrue(marker.exists(), "postrm purge must preserve marker when journal changed")
             kmeta_ctrl = subprocess.check_output(["dpkg-deb", "-f", str(kmeta_deb)], text=True)
             self.assertIn("Depends: headless-phone-kernel-raven-6.1.145-headless (= 0.7.0~ut1)", kmeta_ctrl)
+
+    def test_kernel_localversion_resolution_and_migrate_apt_polish(self) -> None:
+        # Extract the KERNEL_LOCALVERSION resolution & validation block from kernel/build.sh
+        # and verify tag, dev-SHA, baseline, opt-out, and invalid-input behavior.
+        build_sh = (REPO_ROOT / "kernel/build.sh").read_text(encoding="utf-8")
+        start = build_sh.index('if [[ -z "${KERNEL_LOCALVERSION+x}" ]]; then')
+        end = build_sh.index('KERNEL_OUT="${OUT_DIR}/kernel"', start)
+        snippet = build_sh[start:end]
+
+        def eval_lv(extra_env: dict[str, str], *, build_mode: str = "custom") -> subprocess.CompletedProcess[str]:
+            env = {
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "REPO_ROOT": str(REPO_ROOT),
+                "BUILD_MODE": build_mode,
+                **extra_env,
+            }
+            return subprocess.run(
+                ["bash", "-euo", "pipefail", "-c", snippet + '\nprintf "%s" "${KERNEL_LOCALVERSION}"'],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+
+        res_tag = eval_lv({"GITHUB_REF": "refs/tags/v0.8.0", "GITHUB_SHA": "abcdef1234567890"})
+        self.assertEqual(res_tag.returncode, 0, res_tag.stderr)
+        self.assertEqual(res_tag.stdout, "-hp0.8.0")
+
+        res_dev = eval_lv({"GITHUB_REF": "refs/heads/master", "GITHUB_SHA": "ABCDEF1234567890"})
+        self.assertEqual(res_dev.returncode, 0, res_dev.stderr)
+        self.assertEqual(res_dev.stdout, "-hpabcdef1")
+
+        res_base = eval_lv({"GITHUB_REF": "refs/tags/v0.8.0"}, build_mode="baseline")
+        self.assertEqual(res_base.returncode, 0, res_base.stderr)
+        self.assertEqual(res_base.stdout, "")
+
+        res_optout = eval_lv({"GITHUB_REF": "refs/tags/v0.8.0", "KERNEL_LOCALVERSION": ""})
+        self.assertEqual(res_optout.returncode, 0, res_optout.stderr)
+        self.assertEqual(res_optout.stdout, "")
+
+        for bad in ("no-leading-dash", "-hp0.8.0_bad", "-hp12345678901234"):
+            res_bad = eval_lv({"KERNEL_LOCALVERSION": bad})
+            self.assertNotEqual(res_bad.returncode, 0, f"expected failure for {bad!r}")
+
+        # Verify headless-migrate-apt passes DEBIAN_FRONTEND=noninteractive under -y / non-TTY
+        # and only claims a kernel reboot when /var/run/reboot-required.pkgs names the kernel package.
+        migrate_sh = (REPO_ROOT / "packages/migrate/headless-migrate-apt").read_text(encoding="utf-8")
+        self.assertIn("DEBIAN_FRONTEND=noninteractive apt-get", migrate_sh)
+        self.assertIn('grep -Eq "^headless-phone-kernel-${DEVICE}(-|$)" /var/run/reboot-required.pkgs', migrate_sh)
+        self.assertIn("A reboot is required by installed system packages", migrate_sh)
 
 
 if __name__ == "__main__":

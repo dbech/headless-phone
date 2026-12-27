@@ -117,7 +117,7 @@ elif [[ "${HEADLESS_VERSION:-}" =~ ^v([0-9][A-Za-z0-9.+~:-]*)$ ]]; then
 else
   COMMIT_STAMP="$(TZ=UTC git -C "${REPO_ROOT}" show -s --format=%cd --date=format:%Y%m%d%H%M HEAD 2>/dev/null || date -u +%Y%m%d%H%M)"
   SHORT_SHA="$(git -C "${REPO_ROOT}" rev-parse --short=7 HEAD 2>/dev/null || echo 'local')"
-  RAW_PKG_VERSION="${HEADLESS_NEXT_RELEASE:-0.7.0}~git${COMMIT_STAMP}.${SHORT_SHA}"
+  RAW_PKG_VERSION="${HEADLESS_NEXT_RELEASE:-0.8.0}~git${COMMIT_STAMP}.${SHORT_SHA}"
 fi
 read -r ARCH_PKGVER ARCH_PKGREL < <(python3 "${REPO_ROOT}/packages/_arch_pkg.py" sanitize-version "${RAW_PKG_VERSION}")
 

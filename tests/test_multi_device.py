@@ -3475,6 +3475,27 @@ class PortableHwStatusTests(unittest.TestCase):
         self.assertIn("/run/systemd/logind.conf.d/90-headless-phone.conf", tmpfiles_text)
         self.assertIn("/etc/headless-phone/logind/90-headless-phone.conf", tmpfiles_text)
 
+        # 1b. Persistent journald size cap drop-in mirrors the OTA-allowlisted logind layout.
+        journald_conf = (
+            REPO_ROOT / "rootfs" / "overlay" / "etc" / "headless-phone" / "journald" / "90-headless-phone.conf"
+        )
+        self.assertTrue(journald_conf.is_file(), f"missing {journald_conf}")
+        raw_journald = journald_conf.read_bytes()
+        self.assertNotIn(b"\r", raw_journald, "CRLF detected in journald 90-headless-phone.conf")
+        journald_text = raw_journald.decode("utf-8")
+        self.assertIn("[Journal]", journald_text)
+        self.assertIn("SystemMaxUse=256M", journald_text)
+
+        j_tmpfiles_conf = (
+            REPO_ROOT / "rootfs" / "overlay" / "etc" / "tmpfiles.d" / "90-headless-journald.conf"
+        )
+        self.assertTrue(j_tmpfiles_conf.is_file(), f"missing {j_tmpfiles_conf}")
+        raw_j_tmpfiles = j_tmpfiles_conf.read_bytes()
+        self.assertNotIn(b"\r", raw_j_tmpfiles, "CRLF detected in 90-headless-journald.conf")
+        j_tmpfiles_text = raw_j_tmpfiles.decode("utf-8")
+        self.assertIn("/run/systemd/journald.conf.d/90-headless-phone.conf", j_tmpfiles_text)
+        self.assertIn("/etc/headless-phone/journald/90-headless-phone.conf", j_tmpfiles_text)
+
         # 2. devices/rango/device.env module ordering & cleanup (live-verified on rango MP1.0).
         rango_env = REPO_ROOT / "devices" / "rango" / "device.env"
         self.assertTrue(rango_env.is_file())

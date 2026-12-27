@@ -752,7 +752,7 @@ cat > "${META_ROOT}/DEBIAN/postrm" <<EOF
 #!/bin/sh
 set -e
 case "\$1" in
-  abort-install|abort-upgrade)
+  abort-install|abort-upgrade|remove|purge)
     if [ -f /var/lib/headless-phone/dpkg-kernel-activation-pending.json ]; then
       python3 - "${META_PKG_NAME}" "${VERSION}" <<'PY' 2>/dev/null || true
 import hashlib, json, os, pathlib, sys
