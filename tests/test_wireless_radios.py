@@ -1105,6 +1105,26 @@ class TestHeadlessUwb(unittest.TestCase):
         with self.assertRaises(ValueError):
             uwb_mod.parse_uci_device_info_rsp(bad_vendor)
 
+    def test_gs101_shared_aoc_uwb_modules_without_u100_report_no_backend(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            proc_mods = root / "proc_modules"
+            proc_mods.write_text(
+                "aoc_uwb_platform_drv 16384 1 aoc_uwb_service_dev, Live 0x0\n"
+                "aoc_uwb_service_dev 20480 0 - Live 0x0\n",
+                encoding="utf-8",
+            )
+            backend = uwb_mod.detect_uwb_backend(
+                uci_dev=root / "uci",
+                uci_sysfs=root / "sys_uci",
+                ieee802154_dir=root / "ieee802154",
+                proc_modules=proc_mods,
+                calib_dir=root / "uwb",
+                u100_fw=root / "u100FwUpdate.bin",
+                u100_hal=root / "uwb-service",
+            )
+            self.assertEqual(backend, "none")
+
     def test_u100_uci_and_dw3000_backend_detection_status_and_mesh_guard(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = pathlib.Path(td)

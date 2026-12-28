@@ -386,9 +386,9 @@ def detect_uwb_backend(
     phys = sorted(os.listdir(ieee802154_dir)) if ieee802154_dir.is_dir() else []
     mods = _read_uwb_modules(proc_modules)
     dw_mods = [m for m in mods if any(k in m for k in ("dw3000", "mcps802154"))]
-    # Do not match `aoc_uwb_platform_drv` alone: GS101 (`oriole`/`raven`) loads it
-    # as a shared AoC module even on Pixel 6 (`oriole`) which has no UWB silicon.
-    u100_mods = [m for m in mods if m in ("u100", "aoc_uwb_service_dev")]
+    # Only the `u100` driver proves U100 silicon. The `aoc_uwb_*` modules are shared
+    # AoC modules that GS101 loads even on Pixel 6 (`oriole`), which has no UWB silicon.
+    u100_mods = [m for m in mods if m == "u100"]
 
     if phys or dw_mods:
         return "dw3000"
