@@ -55,6 +55,8 @@ updates:
           - "@vitejs/*"
         update-types:
           - "major"
+      # Lockstep React framework + React DOM + @types/react* must upgrade together.
+      # Standalone runtime deps (@noble/hashes) and typescript stay individual.
       web-react-major:
         applies-to: "version-updates"
         patterns:
@@ -66,6 +68,7 @@ updates:
           - "major"
       web-tailwind-major:
         applies-to: "version-updates"
+        dependency-type: "development"
         patterns:
           - "tailwindcss"
           - "@tailwindcss/*"
@@ -73,6 +76,7 @@ updates:
           - "major"
       web-cloudflare-major:
         applies-to: "version-updates"
+        dependency-type: "development"
         patterns:
           - "wrangler"
           - "@cloudflare/*"
@@ -80,10 +84,10 @@ updates:
           - "major"
       web-testing-major:
         applies-to: "version-updates"
+        dependency-type: "development"
         patterns:
           - "@testing-library/*"
           - "jsdom"
-          - "@playwright/*"
         update-types:
           - "major"
 
@@ -108,6 +112,8 @@ updates:
         update-types:
           - "minor"
           - "patch"
+      # Lockstep Astro + Starlight + @astrojs/check + starlight-links-validator must upgrade together.
+      # Standalone runtime deps (sharp) and typescript stay individual.
       docs-site-astro-major:
         applies-to: "version-updates"
         patterns:
@@ -140,6 +146,7 @@ updates:
           - "patch"
       repo-worker-vite-major:
         applies-to: "version-updates"
+        dependency-type: "development"
         patterns:
           - "vite"
           - "vitest"
@@ -148,6 +155,7 @@ updates:
           - "major"
       repo-worker-cloudflare-major:
         applies-to: "version-updates"
+        dependency-type: "development"
         patterns:
           - "wrangler"
           - "@cloudflare/*"
