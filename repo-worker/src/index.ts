@@ -121,6 +121,7 @@ export function classifyRepoKey(key: string): ParsedRepoPath {
     fileName.endsWith(".files") ||
     fileName.includes(".files.tar") ||
     fileName === "repo-manifest.json" ||
+    fileName === "recipe-manifest.json" ||
     fileName === "by-hash-generations.json" ||
     key.includes("/by-hash/")
   ) {

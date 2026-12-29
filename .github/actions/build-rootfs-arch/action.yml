@@ -119,11 +119,38 @@ runs:
             --public-key "${PWD}/rootfs/arch/overlay/etc/headless-phone/pacman/headless-phone.asc" \
             --output-dir "${LIVE_PACMAN_TMP}" \
             --repo-name headless-phone \
-            --arch aarch64
+            --arch aarch64 \
+            --package "headless-btop=${BTOP_UPSTREAM_VERSION}-${BTOP_ARCH_PKGREL}"
           BTOP_PKG_PATH="${LIVE_PACMAN_TMP}/pkgs/headless-btop-${BTOP_UPSTREAM_VERSION}-${BTOP_ARCH_PKGREL}-aarch64.pkg.tar.zst"
           if [[ ! -s "${BTOP_PKG_PATH}" ]]; then
             echo "ERROR: live signed Pacman repo (${PACMAN_REPO_URL}) does not contain $(basename "${BTOP_PKG_PATH}"); publish Pacman repo before tagging release." >&2
             exit 1
+          fi
+        else
+          # Reuse GPG-verified live R2 headless-btop on non-tag runs when recipe matches
+          # so PR/push Arch rootfs jobs avoid compiling btop from source in chroot.
+          LOCAL_ARCH_BTOP_RECIPE="$(python3 packages/btop/recipe_digest.py arch)"
+          LIVE_PACMAN_TMP="$(mktemp -d /tmp/ci-live-pacman-XXXXXX)"
+          chmod 0700 "${LIVE_PACMAN_TMP}"
+          EXPECTED_BTOP_PKG="headless-btop-${BTOP_UPSTREAM_VERSION}-${BTOP_ARCH_PKGREL}-aarch64.pkg.tar.zst"
+          if python3 pacman/build_repo.py \
+            --fetch-live-url "${PACMAN_REPO_URL}" \
+            --public-key "${PWD}/rootfs/arch/overlay/etc/headless-phone/pacman/headless-phone.asc" \
+            --output-dir "${LIVE_PACMAN_TMP}" \
+            --repo-name headless-phone \
+            --arch aarch64 \
+            --recover-from-inrelease \
+            --package "headless-btop=${BTOP_UPSTREAM_VERSION}-${BTOP_ARCH_PKGREL}" \
+            --require-recipe-digest "headless-btop=${LOCAL_ARCH_BTOP_RECIPE}" && \
+            python3 packages/btop/recipe_digest.py match-pacman-manifest \
+              --manifest "${LIVE_PACMAN_TMP}/repo-manifest.json" \
+              --pkgver "${BTOP_UPSTREAM_VERSION}-${BTOP_ARCH_PKGREL}" \
+              --recipe-sha256 "${LOCAL_ARCH_BTOP_RECIPE}" >/dev/null && \
+            [[ -s "${LIVE_PACMAN_TMP}/pkgs/${EXPECTED_BTOP_PKG}" ]]; then
+            BTOP_PKG_PATH="${LIVE_PACMAN_TMP}/pkgs/${EXPECTED_BTOP_PKG}"
+            echo "Reusing GPG-verified live Pacman ${EXPECTED_BTOP_PKG} (recipe ${LOCAL_ARCH_BTOP_RECIPE} unchanged)."
+          else
+            echo "Live Pacman headless-btop reuse unavailable or recipe changed; building from source in chroot."
           fi
         fi
 

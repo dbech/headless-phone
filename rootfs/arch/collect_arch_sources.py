@@ -454,7 +454,9 @@ def is_copyleft_license_id(lic_id: str) -> bool:
 
 
 def _is_first_party_pkgbase(pkgbase: str, records: list[PackageRecord]) -> bool:
-    """Return True for first-party headless-phone-{system,device-*,kernel-*} packages built from this repo."""
+    """Return True for first-party headless-phone-{system,device-*,kernel-*} and repo-hosted headless-btop packages."""
+    if pkgbase == "headless-btop":
+        return all(rec.name == "headless-btop" and rec.repo == "headless-phone" for rec in records)
     if not pkgbase.startswith("headless-phone-"):
         return False
     return all(rec.name.startswith("headless-phone-") for rec in records)
@@ -470,7 +472,7 @@ def classify_pkgbase(
 
     Returns (classification, sorted_unique_license_ids) where classification is one of:
       - 'local': built from a local PKGBUILD in this repo (always archived)
-      - 'first-party': headless-phone-{system,device-*,kernel-*} built from this repo (source in repo + kernel-source-*.tar.zst)
+      - 'first-party': headless-phone-{system,device-*,kernel-*} and repo-hosted headless-btop built from this repo (source in repo + kernel-source-*.tar.zst)
       - 'copyleft': at least one installed binary carries a copyleft license (archived)
       - 'firmware': non-copyleft linux-firmware split package(s) only (documented, skipped)
       - 'permissive': every license ID is in STRICT_PERMISSIVE_IDS (documented, skipped unless --include-permissive)
@@ -2599,9 +2601,9 @@ def _write_full_notice(
         "  corresponding source. Every installed package is strictly classified from",
         "  its libalpm %LICENSE% metadata (missing or unparseable licenses fail closed):",
         "  * local            : Locally built PKGBUILDs (makepkg --allsource) — ALWAYS archived.",
-        "  * first-party      : First-party headless-phone-{system,device-*,kernel-*} packages",
-        f"                       built from this repository (AGPL-3.0-only) and companion",
-        f"                       kernel-source-{device}.tar.zst (GPL-2.0-only).",
+        "  * first-party      : First-party headless-phone-{system,device-*,kernel-*} and headless-btop",
+        f"                       packages built from this repository (AGPL-3.0-only / Apache-2.0) and",
+        f"                       companion kernel-source-{device}.tar.zst (GPL-2.0-only).",
         "  * copyleft         : Any package whose license expression includes GPL, LGPL,",
         "                       AGPL, GFDL, MPL, Sleepycat, CDDL, EPL, CPL, EUPL, OSL,",
         "                       Artistic, OFL, CC-BY-SA, SISSL, etc. (including dual-",
@@ -2684,6 +2686,10 @@ def _write_full_notice(
         if rec.pkgbase in archived_map:
             res = archived_map[rec.pkgbase]
             src_ref = f"{res.archive_name}:packages/{res.safe_dir_name}"
+        elif cls == "first-party" and rec.name == "headless-btop":
+            base_repo = (repo_url or "https://github.com/dbech/headless-phone").rstrip("/")
+            ref = git_sha or "master"
+            src_ref = f"{base_repo}/tree/{ref}/packages/btop"
         else:
             src_ref = rec.url or f"https://archlinuxarm.org/packages/aarch64/{quote(rec.name, safe='')}/files"
         lines.append(
@@ -2726,9 +2732,14 @@ def _collect_local_only(
         "",
         "\t".join((*COLUMNS, "PKGBUILD")),
     ]
+    repo_base = os.environ.get("GITHUB_SERVER_URL", "https://github.com").rstrip("/")
+    repo_slug = os.environ.get("GITHUB_REPOSITORY", "dbech/headless-phone").strip("/")
+    repo_sha = os.environ.get("GITHUB_SHA", "").strip() or "master"
     for rec in packages:
         if rec.name.startswith("headless-phone-") and rec.url:
             recipe = rec.url
+        elif rec.name == "headless-btop" and rec.repo == "headless-phone":
+            recipe = f"{repo_base}/{repo_slug}/tree/{repo_sha}/packages/btop"
         else:
             recipe = f"https://archlinuxarm.org/packages/aarch64/{quote(rec.name, safe='')}/files"
         for src in sources:

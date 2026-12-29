@@ -127,14 +127,44 @@ runs:
             --suite trixie \
             --component main \
             --arch arm64 \
-            --require-unexpired
+            --require-unexpired \
+            --package "btop=${BTOP_DEB_VERSION}"
           BTOP_DEB_PATH="${LIVE_APT_TMP}/debs/btop_${BTOP_DEB_VERSION}_arm64.deb"
           if [[ ! -s "${BTOP_DEB_PATH}" ]]; then
             echo "ERROR: live signed APT repo (${APT_REPO_URL}) does not contain btop_${BTOP_DEB_VERSION}_arm64.deb; publish APT repo before tagging release." >&2
             exit 1
           fi
-        elif [[ -n "${GITHUB_SHA:-}" ]]; then
-          HEADLESS_VERSION="git-${GITHUB_SHA:0:12}"
+        else
+          if [[ -n "${GITHUB_SHA:-}" ]]; then
+            HEADLESS_VERSION="git-${GITHUB_SHA:0:12}"
+          fi
+          # Reuse GPG-verified live R2 btop .deb on non-tag runs when InRelease-signed
+          # recipe-manifest.json matches so PR/push rootfs jobs skip redundant C++23
+          # compilation; fall back cleanly to building from source on any change or miss.
+          LOCAL_BTOP_RECIPE="$(python3 packages/btop/recipe_digest.py debian)"
+          LIVE_APT_TMP="$(mktemp -d /tmp/ci-live-apt-XXXXXX)"
+          chmod 0700 "${LIVE_APT_TMP}"
+          if python3 apt/build_repo.py \
+            --fetch-live-url "${APT_REPO_URL}" \
+            --public-key "${PWD}/rootfs/overlay/etc/headless-phone/apt/headless-phone.asc" \
+            --output-dir "${LIVE_APT_TMP}" \
+            --suite trixie \
+            --component main \
+            --arch arm64 \
+            --require-unexpired \
+            --recover-from-by-hash \
+            --package "btop=${BTOP_DEB_VERSION}" \
+            --require-recipe-digest "btop=${LOCAL_BTOP_RECIPE}" && \
+            python3 packages/btop/recipe_digest.py match-apt-manifest \
+              --manifest "${LIVE_APT_TMP}/dists/trixie/main/binary-arm64/recipe-manifest.json" \
+              --version "${BTOP_DEB_VERSION}" \
+              --recipe-sha256 "${LOCAL_BTOP_RECIPE}" \
+              --deb-path "${LIVE_APT_TMP}/debs/btop_${BTOP_DEB_VERSION}_arm64.deb" >/dev/null; then
+            BTOP_DEB_PATH="${LIVE_APT_TMP}/debs/btop_${BTOP_DEB_VERSION}_arm64.deb"
+            echo "Reusing GPG-verified live APT btop_${BTOP_DEB_VERSION}_arm64.deb (InRelease-signed recipe ${LOCAL_BTOP_RECIPE} unchanged)."
+          else
+            echo "Live APT btop reuse unavailable or recipe changed; building btop from source."
+          fi
         fi
         sudo env \
           OUT_DIR="${PWD}/out/${DEVICE}" \

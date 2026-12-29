@@ -1083,9 +1083,16 @@ def fetch_verified_live_repo(
     arch: str = "aarch64",
     retain_prior_versions: int = 4,
     allow_inrelease_recovery: bool = False,
+    only_packages: set[str] | None = None,
+    require_recipe_digests: dict[str, str] | None = None,
     timeout: float = 30.0,
 ) -> dict[str, Any]:
     """Fail-closed fetch and cryptographic authentication of a live published Pacman repo."""
+    if require_recipe_digests:
+        for req_pkg, req_sha in require_recipe_digests.items():
+            norm_sha = req_sha.strip().lower() if isinstance(req_sha, str) else ""
+            if not req_pkg or not _SAFE_TOKEN_RE.match(req_pkg) or not _SHA256_HEX_RE.match(norm_sha):
+                raise ValueError(f"invalid require_recipe_digests entry {req_pkg!r}={req_sha!r}")
     base_url = repo_url.rstrip("/")
     arch_url = f"{base_url}/{arch}"
     expected_fpr, pub_bytes = validate_and_export_public_key(public_key)
@@ -1250,6 +1257,16 @@ def fetch_verified_live_repo(
     fetched_active: list[dict[str, Any]] = []
     for coord, entry in sorted(db_entries.items()):
         m_item = manifest_active[coord]
+        if only_packages is not None and not (
+            entry["pkgname"] in only_packages
+            or f"{entry['pkgname']}={entry['pkgver']}" in only_packages
+        ):
+            continue
+        if require_recipe_digests and entry["pkgname"] in require_recipe_digests:
+            want_rsha = require_recipe_digests[entry["pkgname"]].strip().lower()
+            live_rsha = str(m_item.get("recipe_sha256") or "").strip().lower()
+            if not _SHA256_HEX_RE.match(live_rsha) or live_rsha != want_rsha:
+                continue
 
         fn = entry["filename"]
         pkg_bytes = _http_get_bytes(f"{arch_url}/{fn}", max_bytes=_MAX_PKG_BYTES, timeout=timeout, cache_bust=cb)
@@ -1279,36 +1296,36 @@ def fetch_verified_live_repo(
             }
         )
 
-    # Fetch every archived entry declared in the signed manifest so the resulting
-    # snapshot always matches repo-manifest.json completely; retention pruning is
-    # applied by build_repo(--retain-prior-versions) when building the next repo.
+    # Fetch every archived entry declared in the signed manifest for full snapshots;
+    # skip archived history on selective single-package lookups (`only_packages`).
     _ = retain_prior_versions
     fetched_archived: list[dict[str, Any]] = []
-    for item in manifest_doc.get("archived", []):
-        name = str(item.get("pkgname", ""))
-        ver = str(item.get("pkgver", ""))
-        pkg_arch = str(item.get("arch", ""))
-        fn = str(item.get("filename", ""))
-        want_sha = str(item.get("sha256", "")).lower()
-        want_size = item.get("size")
-        if not (
-            name
-            and ver
-            and pkg_arch in (arch, "any")
-            and _SAFE_FILENAME_RE.match(fn)
-            and _SHA256_HEX_RE.match(want_sha)
-            and isinstance(want_size, int)
-        ):
-            raise RuntimeError(f"malformed archived entry in repo-manifest.json: {item!r}")
-        pkg_bytes = _http_get_bytes(f"{arch_url}/{fn}", max_bytes=_MAX_PKG_BYTES, timeout=timeout, cache_bust=cb)
-        sig_bytes = _http_get_bytes(f"{arch_url}/{fn}.sig", max_bytes=_MAX_META_BYTES, timeout=timeout, cache_bust=cb)
-        got_sha = hashlib.sha256(pkg_bytes).hexdigest()
-        if len(pkg_bytes) != want_size or got_sha != want_sha:
-            raise RuntimeError(f"live archived package checksum/size mismatch for {fn}")
-        verify_detached_signature(pkg_bytes, sig_bytes, pub_bytes, expected_fpr=expected_fpr, label=fn)
-        (dest_archived / fn).write_bytes(pkg_bytes)
-        (dest_archived / f"{fn}.sig").write_bytes(sig_bytes)
-        fetched_archived.append(item)
+    if only_packages is None:
+        for item in manifest_doc.get("archived", []):
+            name = str(item.get("pkgname", ""))
+            ver = str(item.get("pkgver", ""))
+            pkg_arch = str(item.get("arch", ""))
+            fn = str(item.get("filename", ""))
+            want_sha = str(item.get("sha256", "")).lower()
+            want_size = item.get("size")
+            if not (
+                name
+                and ver
+                and pkg_arch in (arch, "any")
+                and _SAFE_FILENAME_RE.match(fn)
+                and _SHA256_HEX_RE.match(want_sha)
+                and isinstance(want_size, int)
+            ):
+                raise RuntimeError(f"malformed archived entry in repo-manifest.json: {item!r}")
+            pkg_bytes = _http_get_bytes(f"{arch_url}/{fn}", max_bytes=_MAX_PKG_BYTES, timeout=timeout, cache_bust=cb)
+            sig_bytes = _http_get_bytes(f"{arch_url}/{fn}.sig", max_bytes=_MAX_META_BYTES, timeout=timeout, cache_bust=cb)
+            got_sha = hashlib.sha256(pkg_bytes).hexdigest()
+            if len(pkg_bytes) != want_size or got_sha != want_sha:
+                raise RuntimeError(f"live archived package checksum/size mismatch for {fn}")
+            verify_detached_signature(pkg_bytes, sig_bytes, pub_bytes, expected_fpr=expected_fpr, label=fn)
+            (dest_archived / fn).write_bytes(pkg_bytes)
+            (dest_archived / f"{fn}.sig").write_bytes(sig_bytes)
+            fetched_archived.append(item)
 
     return {
         "repo_url": base_url,
@@ -2060,13 +2077,20 @@ def build_repo(
     }
 
 
-def _parse_recipe_digest_args(items: list[str], files: list[pathlib.Path]) -> dict[str, str]:
+def _parse_recipe_digest_args(items: list[str], files: list[pathlib.Path], *, strict: bool = False) -> dict[str, str]:
     out: dict[str, str] = {}
     for raw in items:
         if "=" not in raw:
             raise ValueError(f"--recipe-digest must be pkgname=sha256, got {raw!r}")
         k, v = raw.split("=", 1)
-        out[k.strip()] = v.strip().lower()
+        pkg = k.strip()
+        sha = v.strip().lower()
+        if strict:
+            if not pkg or not _SAFE_TOKEN_RE.match(pkg) or not _SHA256_HEX_RE.match(sha):
+                raise ValueError(f"invalid recipe digest specifier {raw!r}: expected pkgname=64-hex-sha256")
+            if pkg in out and out[pkg] != sha:
+                raise ValueError(f"conflicting recipe digests for package {pkg!r}")
+        out[pkg] = sha
     for fpath in files:
         if not fpath.is_file():
             raise FileNotFoundError(f"recipe digest file not found: {fpath}")
@@ -2101,6 +2125,18 @@ def main(argv: list[str] | None = None) -> int:
         "--recover-from-inrelease",
         action="store_true",
         help="With --fetch-live-url, recover torn Phase-3 metadata from signed InRelease + immutable by-hash blobs (for publisher jobs)",
+    )
+    parser.add_argument(
+        "--package",
+        action="append",
+        default=[],
+        help="With --fetch-live-url, selectively fetch & verify only named active package(s) and skip archived history",
+    )
+    parser.add_argument(
+        "--require-recipe-digest",
+        action="append",
+        default=[],
+        help="With --fetch-live-url --package, only download a package if signed repo-manifest.json matches pkgname=sha256",
     )
     parser.add_argument(
         "--verify-local-dir",
@@ -2168,6 +2204,12 @@ def main(argv: list[str] | None = None) -> int:
     if args.fetch_live_url:
         if args.public_key is None or args.output_dir is None:
             parser.error("--public-key and --output-dir are required with --fetch-live-url")
+        only_pkgs = {p.strip() for p in args.package if p.strip()} or None
+        req_recipes = (
+            _parse_recipe_digest_args(args.require_recipe_digest, [], strict=True)
+            if args.require_recipe_digest
+            else None
+        )
         res = fetch_verified_live_repo(
             repo_url=args.fetch_live_url,
             public_key=args.public_key,
@@ -2176,6 +2218,8 @@ def main(argv: list[str] | None = None) -> int:
             arch=args.arch,
             retain_prior_versions=args.retain_prior_versions,
             allow_inrelease_recovery=args.recover_from_inrelease,
+            only_packages=only_pkgs,
+            require_recipe_digests=req_recipes,
         )
         print(
             f"[pacman-fetch-live] verified {res['repo_url']} "
