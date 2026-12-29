@@ -288,71 +288,32 @@ describe("UI multi-partition & non-GS101 device rendering", () => {
         },
       },
     });
-    const v070 = makeOrioleRelease("v0.7.0");
-    const v080 = makeOrioleRelease("v0.8.0");
-
-    const { rerender } = render(
+    const releases = [makeOrioleRelease("v0.8.0"), makeOrioleRelease("v0.7.0")];
+    const renderView = (selection: ReturnType<typeof createInitialImageSelection>) => (
       <ImageSource
         device={oriole}
         onSelectDevice={vi.fn()}
         showExperimental={false}
         onShowExperimentalChange={vi.fn()}
-        releases={[v080, v070]}
+        releases={releases}
         releasesLoading={false}
         releasesError={null}
         onRetryReleases={vi.fn()}
-        selection={{ ...createInitialImageSelection(), mode: "local" }}
+        selection={selection}
         onDispatchImage={vi.fn()}
       />
     );
+
+    const { rerender } = render(renderView({ ...createInitialImageSelection(), mode: "local" }));
     expect(screen.getByText(/Local image installs on Google Pixel 6 \(oriole\).*v0\.8\.0\+/i)).toBeTruthy();
 
-    rerender(
-      <ImageSource
-        device={oriole}
-        onSelectDevice={vi.fn()}
-        showExperimental={false}
-        onShowExperimentalChange={vi.fn()}
-        releases={[v080, v070]}
-        releasesLoading={false}
-        releasesError={null}
-        onRetryReleases={vi.fn()}
-        selection={{ ...createInitialImageSelection(), mode: "release", selectedReleaseTag: "v0.7.0", bootOnly: false }}
-        onDispatchImage={vi.fn()}
-      />
-    );
+    rerender(renderView({ ...createInitialImageSelection(), mode: "release", selectedReleaseTag: "v0.7.0", bootOnly: false }));
     expect(screen.getByText(/Release v0\.7\.0 predates automatic devinfo boot-success marking/i)).toBeTruthy();
 
-    rerender(
-      <ImageSource
-        device={oriole}
-        onSelectDevice={vi.fn()}
-        showExperimental={false}
-        onShowExperimentalChange={vi.fn()}
-        releases={[v080, v070]}
-        releasesLoading={false}
-        releasesError={null}
-        onRetryReleases={vi.fn()}
-        selection={{ ...createInitialImageSelection(), mode: "release", selectedReleaseTag: "v0.8.0", bootOnly: true }}
-        onDispatchImage={vi.fn()}
-      />
-    );
+    rerender(renderView({ ...createInitialImageSelection(), mode: "release", selectedReleaseTag: "v0.8.0", bootOnly: true }));
     expect(screen.getByText(/Boot-only installs on Google Pixel 6 \(oriole\).*v0\.8\.0\+/i)).toBeTruthy();
 
-    rerender(
-      <ImageSource
-        device={oriole}
-        onSelectDevice={vi.fn()}
-        showExperimental={false}
-        onShowExperimentalChange={vi.fn()}
-        releases={[v080, v070]}
-        releasesLoading={false}
-        releasesError={null}
-        onRetryReleases={vi.fn()}
-        selection={{ ...createInitialImageSelection(), mode: "release", selectedReleaseTag: "v0.8.0", bootOnly: false }}
-        onDispatchImage={vi.fn()}
-      />
-    );
+    rerender(renderView({ ...createInitialImageSelection(), mode: "release", selectedReleaseTag: "v0.8.0", bootOnly: false }));
     expect(screen.queryByText(/count down slot retries/i)).toBeNull();
   });
 

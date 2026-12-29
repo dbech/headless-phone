@@ -296,6 +296,21 @@ export function ConnectStep({
               </CheckRow>
             </ul>
 
+            {device.bootctrlBackend === "devinfo" &&
+              preflight.bootloaderAllowlistStatus === "matched" &&
+              !isSwitchingSlot &&
+              autoBootctrlSupport !== false && (
+                <div className="mt-4">
+                  <Notice tone="warn" title="Keep both A/B bootloader slots aligned">
+                    Fastboot only reports the active slot ({preflight.currentSlot ?? targetSlot}:{" "}
+                    <code>{preflight.versionBootloader}</code>). Automatic <code>devinfo</code> boot-success marking
+                    advances one-way anti-rollback counters on the next boot, which can leave the inactive slot
+                    unbootable if it still has an older bootloader. Align both slots first (for example with{" "}
+                    <code>tools/update-firmware.py</code>) if they differ.
+                  </Notice>
+                </div>
+              )}
+
             {slotBlockingErrors.length > 0 && (
               <div role="alert" className="mt-4 space-y-2 text-sm text-danger">
                 {slotBlockingErrors.map((e) => (

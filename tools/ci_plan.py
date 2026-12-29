@@ -138,7 +138,7 @@ def select_representative_pr_devices(
 ) -> list[str]:
     """Pick fast verified devices covering every non-6.18 (backend, header) family on PRs.
 
-    On current master (`raven`, `pdx223`, `rango`, `flame`), this selects:
+    On current master (`raven`, `oriole`, `pdx223`, `rango`, `flame`), this selects:
       - `raven`  (`grapheneos-6.1`, Header v4, ~27 min)
       - `pdx223` (`mainline`, Header v4 + AVB, ~34 min)
       - `flame`  (`mainline`, Header v2 + AVB, ~31 min)
