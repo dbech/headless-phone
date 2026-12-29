@@ -17,10 +17,11 @@
 #   CI_JOBS          Parallel jobs (default: min(nproc, 8, RAM-aware cap when <24 GiB RAM))
 #   LTO_MODE         thin (default on 6.1) | none (default on 6.18) | full (Kleaf backends)
 #   KLEAF_LOCAL         1 (default in CI: --config=local --spawn_strategy=local) | 0
-#   KLEAF_DISK_CACHE    Optional local Bazel --disk_cache directory for warm Kleaf rebuilds
-#   KLEAF_LOCAL_RAM_MB  Optional Bazel --local_ram_resources cap in MiB for Kleaf builds
-#   USE_CCACHE          auto (local default) | 1 | 0 (CI default) — wrap mainline CC with ccache
-#   MAINLINE_ALL_DTBS   0 (default: compile only configured DTB_FILES/EXTRA_DTB_FILES/DTBO_FILES) | 1 (all dtbs)
+#   KLEAF_DISK_CACHE     Optional local Bazel --disk_cache directory for warm Kleaf rebuilds
+#   KLEAF_LOCAL_RAM_MB   Optional Bazel --local_ram_resources cap in MiB for Kleaf builds
+#   USE_CCACHE           auto (local default) | 1 | 0 (CI default) — wrap mainline CC with ccache
+#   MAINLINE_ALL_DTBS    0 (default: compile only configured DTB_FILES/EXTRA_DTB_FILES/DTBO_FILES) | 1 (all dtbs)
+#   MAINLINE_TRIM_CONFIG 1 (default: merge kernel/mainline-trim.fragment on mainline custom builds) | 0
 #   CROSS_COMPILE       Optional arm64 cross-compiler prefix for mainline (auto-detected on non-arm64)
 #   KERNEL_LOCALVERSION Optional CONFIG_LOCALVERSION suffix for custom builds (default: -hp<tag> on
 #                       v* release tags or -hp<sha7> on dev builds so every release gets a distinct
@@ -450,7 +451,11 @@ build_mainline() {
   make "${make_args[@]}" "${defconfig}"
 
   if [[ "${BUILD_MODE}" == "custom" ]]; then
-    local frags=("${REPO_ROOT}/kernel/headless.fragment")
+    local frags=()
+    if [[ "${MAINLINE_TRIM_CONFIG:-1}" == "1" && -f "${REPO_ROOT}/kernel/mainline-trim.fragment" ]]; then
+      frags+=("${REPO_ROOT}/kernel/mainline-trim.fragment")
+    fi
+    frags+=("${REPO_ROOT}/kernel/headless.fragment")
     if [[ -f "${REPO_ROOT}/devices/${DEVICE}/kernel.fragment" ]]; then
       frags+=("${REPO_ROOT}/devices/${DEVICE}/kernel.fragment")
     fi
