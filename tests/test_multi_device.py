@@ -2888,7 +2888,7 @@ class PosixMultiDeviceTests(unittest.TestCase):
             user_conf.write_text("CHARGE_STOP=80\n", encoding="utf-8")
 
             def _delayed_create() -> None:
-                _time.sleep(2.3)
+                _time.sleep(0.25)
                 (bat_dir / "charge_control_end_threshold").write_text("100\n", encoding="utf-8")
 
             t = threading.Thread(target=_delayed_create, daemon=True)
@@ -2900,7 +2900,8 @@ class PosixMultiDeviceTests(unittest.TestCase):
                     "HEADLESS_DEVICE_CONF": str(dev_conf),
                     "HEADLESS_CHARGE_LIMIT_CONF": str(user_conf),
                     "HEADLESS_SYSFS_ROOT": str(fake_sys),
-                    "HEADLESS_CHARGE_LIMIT_RETRIES": "6",
+                    "HEADLESS_CHARGE_LIMIT_RETRIES": "10",
+                    "HEADLESS_CHARGE_LIMIT_SLEEP_S": "0.1",
                 },
                 capture_output=True,
                 text=True,

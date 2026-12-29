@@ -20,6 +20,7 @@ import importlib.machinery
 import importlib.util
 import io
 import json
+import os
 import pathlib
 import shutil
 import subprocess
@@ -383,11 +384,18 @@ def build_system_bundle(
             data, mode = files_map[abs_path]
             _add_bytes(f"payload/{abs_path.lstrip('/')}", data, mode)
 
+    zstd_level = os.environ.get("HEADLESS_ZSTD_LEVEL", "19").strip() or "19"
+    if not zstd_level.isdigit() or not (1 <= int(zstd_level) <= 19):
+        raise ValueError(f"invalid HEADLESS_ZSTD_LEVEL: {zstd_level!r} (expected integer 1..19)")
+    zstd_threads = os.environ.get("HEADLESS_ZSTD_THREADS", "0").strip() or "0"
+    if not zstd_threads.isdigit():
+        raise ValueError(f"invalid HEADLESS_ZSTD_THREADS: {zstd_threads!r} (expected non-negative integer)")
+
     output_tar.parent.mkdir(parents=True, exist_ok=True)
     tmp_tar = output_tar.parent / f".{output_tar.name}.tmp"
     try:
         proc = subprocess.run(
-            [zstd_bin, "-q", "-19", "-T0", "-f", "-o", str(tmp_tar)],
+            [zstd_bin, "-q", f"-{zstd_level}", f"-T{zstd_threads}", "-f", "-o", str(tmp_tar)],
             input=tar_buf.getvalue(),
             capture_output=True,
             check=False,

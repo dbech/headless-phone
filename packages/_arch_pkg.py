@@ -305,13 +305,20 @@ def build_arch_package(
                 ti.size = len(data)
                 tf.addfile(ti, io.BytesIO(data))
 
+    zstd_level = os.environ.get("HEADLESS_ZSTD_LEVEL", "19").strip() or "19"
+    if not zstd_level.isdigit() or not (1 <= int(zstd_level) <= 19):
+        raise ValueError(f"invalid HEADLESS_ZSTD_LEVEL: {zstd_level!r} (expected integer 1..19)")
+    zstd_threads = os.environ.get("HEADLESS_ZSTD_THREADS", "0").strip() or "0"
+    if not zstd_threads.isdigit():
+        raise ValueError(f"invalid HEADLESS_ZSTD_THREADS: {zstd_threads!r} (expected non-negative integer)")
+
     out_dir.mkdir(parents=True, exist_ok=True)
     pkg_filename = f"{pkgname}-{full_ver}-{arch}.pkg.tar.zst"
     out_path = out_dir / pkg_filename
     tmp_path = out_dir / f".{pkg_filename}.{os.getpid()}.tmp"
     try:
         proc = subprocess.run(
-            [zstd, "-q", "-19", "-T0", "-f", "-o", str(tmp_path)],
+            [zstd, "-q", f"-{zstd_level}", f"-T{zstd_threads}", "-f", "-o", str(tmp_path)],
             input=tar_buf.getvalue(),
             capture_output=True,
             check=False,

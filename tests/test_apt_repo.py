@@ -4,6 +4,7 @@ pool immutability, overlay APT configuration templates, and apt-repo-sync."""
 
 from __future__ import annotations
 
+import atexit
 import functools
 import gzip
 import hashlib
@@ -96,49 +97,78 @@ def _create_synthetic_deb(
     return dest
 
 
+_CACHED_GPG_KEYS: dict[tuple[str, str], tuple[str, pathlib.Path, bytes]] = {}
+_GPG_CACHE_DIR: pathlib.Path | None = None
+
+
+def _cleanup_gpg_cache() -> None:
+    if _GPG_CACHE_DIR is not None:
+        shutil.rmtree(_GPG_CACHE_DIR, ignore_errors=True)
+
+
+atexit.register(_cleanup_gpg_cache)
+
+
 def _gen_ephemeral_gpg_key(gpg: str, gnupg_home: pathlib.Path, email: str) -> tuple[str, pathlib.Path]:
-    gnupg_home.mkdir(mode=0o700, exist_ok=True)
-    batch = (
-        "%no-protection\n"
-        "Key-Type: RSA\n"
-        "Key-Length: 2048\n"
-        "Name-Real: headless-phone Test Key\n"
-        f"Name-Email: {email}\n"
-        "Expire-Date: 0\n"
-        "%commit\n"
-    )
-    gen = subprocess.run(
-        [gpg, "--batch", "--no-tty", "--homedir", str(gnupg_home), "--gen-key"],
-        input=batch,
-        text=True,
-        capture_output=True,
-        check=False,
-    )
-    if gen.returncode != 0:
-        raise RuntimeError(f"gpg --gen-key failed: {gen.stderr}")
+    global _GPG_CACHE_DIR
+    slot = "other" if email.startswith("other") else "primary"
+    cache_key = (gpg, slot)
+    if cache_key not in _CACHED_GPG_KEYS:
+        if _GPG_CACHE_DIR is None:
+            _GPG_CACHE_DIR = pathlib.Path(tempfile.mkdtemp(prefix="apt-test-gpg-cache-"))
+            os.chmod(_GPG_CACHE_DIR, 0o700)
+        seed_home = _GPG_CACHE_DIR / slot
+        seed_home.mkdir(mode=0o700, exist_ok=True)
+        os.chmod(seed_home, 0o700)
+        batch = (
+            "%no-protection\n"
+            "Key-Type: RSA\n"
+            "Key-Length: 2048\n"
+            "Key-Usage: sign\n"
+            "Name-Real: headless-phone Test Key\n"
+            f"Name-Email: {slot}@example.invalid\n"
+            "Expire-Date: 0\n"
+            "%commit\n"
+        )
+        gen = subprocess.run(
+            [gpg, "--batch", "--no-tty", "--homedir", str(seed_home), "--gen-key"],
+            input=batch,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        if gen.returncode != 0:
+            raise RuntimeError(f"gpg --gen-key failed: {gen.stderr}")
 
-    lst = subprocess.run(
-        [gpg, "--batch", "--no-tty", "--homedir", str(gnupg_home), "--list-secret-keys", "--with-colons"],
-        text=True,
-        capture_output=True,
-        check=True,
-    )
-    fpr = ""
-    for line in lst.stdout.splitlines():
-        cols = line.split(":")
-        if cols and cols[0] == "fpr" and len(cols) > 9:
-            fpr = cols[9].upper()
-            break
-    if not fpr:
-        raise RuntimeError("failed to extract generated GPG key fingerprint")
+        lst = subprocess.run(
+            [gpg, "--batch", "--no-tty", "--homedir", str(seed_home), "--list-secret-keys", "--with-colons"],
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        fpr = ""
+        for line in lst.stdout.splitlines():
+            cols = line.split(":")
+            if cols and cols[0] == "fpr" and len(cols) > 9:
+                fpr = cols[9].upper()
+                break
+        if not fpr:
+            raise RuntimeError("failed to extract generated GPG key fingerprint")
 
+        exp = subprocess.run(
+            [gpg, "--batch", "--no-tty", "--homedir", str(seed_home), "--armor", "--export", fpr],
+            capture_output=True,
+            check=True,
+        )
+        _CACHED_GPG_KEYS[cache_key] = (fpr, seed_home, exp.stdout)
+
+    fpr, seed_home, pub_bytes = _CACHED_GPG_KEYS[cache_key]
+    if gnupg_home.exists():
+        shutil.rmtree(gnupg_home)
+    shutil.copytree(seed_home, gnupg_home, ignore=shutil.ignore_patterns("S.*"))
+    os.chmod(gnupg_home, 0o700)
     pub_key = gnupg_home.parent / f"{email.split('@')[0]}.asc"
-    exp = subprocess.run(
-        [gpg, "--batch", "--no-tty", "--homedir", str(gnupg_home), "--armor", "--export", fpr],
-        capture_output=True,
-        check=True,
-    )
-    pub_key.write_bytes(exp.stdout)
+    pub_key.write_bytes(pub_bytes)
     return fpr, pub_key
 
 

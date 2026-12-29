@@ -302,7 +302,7 @@ class ArchRootfsTests(unittest.TestCase):
             (tools / name).write_text(f"#!/usr/bin/env bash\nset -eu\n{body}\n", encoding="utf-8", newline="\n")
             (tools / name).chmod(0o755)
         env = {**os.environ, "OUT_DIR": str(out), "CAPTURED": str(captured), "BUILD_WORKDIR": str(tmp),
-               "BOOTSTRAP_MODE": "unshare",
+               "BOOTSTRAP_MODE": "unshare", "HEADLESS_ZSTD_LEVEL": "1",
                "PATH": f"{tools}:{os.environ['PATH']}", **env}
         env.pop("CC", None)
         result = subprocess.run(["bash", str(ARCH / "build.sh"), device], cwd=ROOT, env=env,
@@ -1194,7 +1194,10 @@ class ArchRootfsTests(unittest.TestCase):
                            "--extra-overlay-dir", ROOT / "devices/xun/overlay"]
                 for service in services:
                     command += ["--enable-service", service]
-                result = subprocess.run(command, capture_output=True, text=True)
+                result = subprocess.run(
+                    command, capture_output=True, text=True,
+                    env={**os.environ, "HEADLESS_ZSTD_LEVEL": "1"},
+                )
                 return result, json.loads((tmp / "installed.json").read_text())["default_enabled_services"]
 
             expected_base = {
@@ -1240,10 +1243,11 @@ class ArchRootfsTests(unittest.TestCase):
                 (extra / rel).write_text("override\n")
             archive = tmp / "bundle.tar.zst"
             installed = tmp / "installed.json"
+            fast_env = {**os.environ, "HEADLESS_ZSTD_LEVEL": "1"}
             subprocess.run([sys.executable, ROOT / "rootfs/build_system_bundle.py", "--distro", "arch",
                             "--device", "xun", "--conf-stage", tmp, "--output-tar", archive,
                             "--output-manifest", installed, "--extra-overlay-dir", ARCH / "overlay",
-                            "--extra-overlay-dir", extra], check=True, capture_output=True)
+                            "--extra-overlay-dir", extra], check=True, capture_output=True, env=fast_env)
             manifest = json.loads(subprocess.check_output(["tar", "--zstd", "-xOf", archive, "system-manifest.json"]))
             self.assertEqual(manifest["schema_version"], 2)
             self.assertEqual(manifest["distro"], "arch")
@@ -1255,7 +1259,7 @@ class ArchRootfsTests(unittest.TestCase):
             deb_installed = tmp / "installed-debian.json"
             subprocess.run([sys.executable, ROOT / "rootfs/build_system_bundle.py", "--distro", "debian",
                             "--device", "xun", "--conf-stage", tmp, "--output-tar", deb_archive,
-                            "--output-manifest", deb_installed], check=True, capture_output=True)
+                            "--output-manifest", deb_installed], check=True, capture_output=True, env=fast_env)
             deb_manifest = json.loads(subprocess.check_output(["tar", "--zstd", "-xOf", deb_archive, "system-manifest.json"]))
             self.assertEqual(deb_manifest["schema_version"], 1)
             self.assertEqual(deb_manifest["distro"], "debian")

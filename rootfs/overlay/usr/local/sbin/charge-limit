@@ -17,6 +17,7 @@ CHARGE_START="${CHARGE_START:-55}"
 CHARGE_STOP="${CHARGE_STOP:-70}"
 SYSFS_ROOT="${HEADLESS_SYSFS_ROOT:-/sys}"
 RETRY_SECONDS="${HEADLESS_CHARGE_LIMIT_RETRIES:-15}"
+RETRY_SLEEP="${HEADLESS_CHARGE_LIMIT_SLEEP_S:-1}"
 DEVICE_CONF="${HEADLESS_DEVICE_CONF:-/etc/headless-phone/device.conf}"
 CHARGE_LIMIT_CONF="${HEADLESS_CHARGE_LIMIT_CONF:-/etc/headless-phone/charge-limit.conf}"
 
@@ -56,6 +57,9 @@ if (( CHARGE_START < 20 || CHARGE_STOP > 100 || CHARGE_START >= CHARGE_STOP )); 
 fi
 if ! [[ "${RETRY_SECONDS}" =~ ^[0-9]+$ ]] || (( RETRY_SECONDS < 1 )); then
   RETRY_SECONDS=1
+fi
+if ! [[ "${RETRY_SLEEP}" =~ ^[0-9]+([.][0-9]+)?$ ]] || [[ "${RETRY_SLEEP}" =~ ^0+([.]0+)?$ ]]; then
+  RETRY_SLEEP=1
 fi
 
 apply_pair_thresholds() {
@@ -165,7 +169,7 @@ for attempt in $(seq 1 "${RETRY_SECONDS}"); do
 
   if [[ -z "${TARGET}" ]]; then
     if (( attempt < RETRY_SECONDS )); then
-      sleep 1
+      sleep "${RETRY_SLEEP}"
     fi
     continue
   fi
@@ -186,7 +190,7 @@ for attempt in $(seq 1 "${RETRY_SECONDS}"); do
   fi
 
   if (( attempt < RETRY_SECONDS )); then
-    sleep 1
+    sleep "${RETRY_SLEEP}"
   fi
 done
 shopt -u nullglob
