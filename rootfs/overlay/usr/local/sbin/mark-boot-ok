@@ -594,6 +594,27 @@ def main(argv: list[str] | None = None) -> int:
     cfg = read_config()
     suffix = read_slot_suffix()
     backend = args.backend or cfg["BOOTCTRL_BACKEND"]
+    if backend == "devinfo" and not args.inspect and args.backend is None:
+        sentinel = _find_bootctrl_none_sentinel()
+        if sentinel is not None:
+            print(
+                f"{LOG_PREFIX} upgrade preservation sentinel {sentinel} present; "
+                "keeping devinfo writes disabled until package configuration finishes"
+            )
+            return 0
+        # Re-read bootctrl.conf after observing no sentinel so a concurrent postinst
+        # that restored BOOTCTRL_BACKEND=none and removed the sentinel between the
+        # initial read and the sentinel check cannot leave us using stale devinfo.
+        cfg = read_config()
+        backend = cfg["BOOTCTRL_BACKEND"]
+        if backend == "devinfo":
+            sentinel = _find_bootctrl_none_sentinel()
+            if sentinel is not None:
+                print(
+                    f"{LOG_PREFIX} upgrade preservation sentinel {sentinel} present; "
+                    "keeping devinfo writes disabled until package configuration finishes"
+                )
+                return 0
     boot_device = args.boot_device if args.boot_device is not None else cfg["BOOT_DEVICE"]
     allow_bootloaders = (
         args.allow_bootloaders if args.allow_bootloaders is not None else cfg["BOOTCTRL_ALLOW_BOOTLOADERS"]
@@ -611,15 +632,6 @@ def main(argv: list[str] | None = None) -> int:
         if not args.inspect:
             _sync_apt_pins_best_effort()
         return 0
-
-    if backend == "devinfo" and not args.inspect and args.backend is None:
-        sentinel = _find_bootctrl_none_sentinel()
-        if sentinel is not None:
-            print(
-                f"{LOG_PREFIX} upgrade preservation sentinel {sentinel} present; "
-                "keeping devinfo writes disabled until package configuration finishes"
-            )
-            return 0
 
     if backend not in ("devinfo", "gpt-ab", "bcb"):
         print(f"{LOG_PREFIX} ERROR: unsupported backend '{backend}'", file=sys.stderr)

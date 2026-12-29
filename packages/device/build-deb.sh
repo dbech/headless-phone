@@ -276,7 +276,7 @@ case "\$1" in
       /usr/bin/python3 - "${DEVICE}" <<'PY'
 import os, pathlib, sys
 dev = sys.argv[1]
-root = pathlib.Path(os.environ.get("HEADLESS_PKG_ROOT", "/"))
+root = pathlib.Path(os.environ.get("HEADLESS_PKG_ROOT") or "/")
 cfg = root / "etc/headless-phone/bootctrl.conf"
 if cfg.is_file() and not cfg.is_symlink():
     raw = cfg.read_bytes()
@@ -356,6 +356,15 @@ if manifest_path.is_file():
             saved = dict(loaded)
     except Exception:
         saved = {}
+def bootctrl_backend(raw):
+    val = ""
+    for line in raw.decode("utf-8", errors="replace").splitlines():
+        s = line.split("#", 1)[0].strip()
+        if "=" in s:
+            k, v = s.split("=", 1)
+            if k.strip() == "BOOTCTRL_BACKEND":
+                val = v.strip().strip("\"'").lower()
+    return val
 for cf in (
     "/etc/headless-phone/device",
     "/etc/headless-phone/device.conf",
@@ -370,6 +379,12 @@ for cf in (
         continue
     new_bytes = incoming[cf]
     if cur_bytes == new_bytes:
+        continue
+    if (
+        cf == "/etc/headless-phone/bootctrl.conf"
+        and bootctrl_backend(cur_bytes) == "none"
+        and bootctrl_backend(new_bytes) == "devinfo"
+    ):
         continue
     orig_mode = fp.stat().st_mode & 0o777
     stash_dir.mkdir(parents=True, exist_ok=True)
@@ -416,7 +431,7 @@ case "\$1" in
       /usr/bin/python3 - "${DEVICE}" <<'PY'
 import os, pathlib, sys
 dev = sys.argv[1]
-root = pathlib.Path(os.environ.get("HEADLESS_PKG_ROOT", "/"))
+root = pathlib.Path(os.environ.get("HEADLESS_PKG_ROOT") or "/")
 state = root / "var/lib/headless-phone"
 sentinel = state / f"preserve-bootctrl-none-{dev}.conf"
 def fsync_dir(d):
@@ -426,6 +441,8 @@ def fsync_dir(d):
         return
     try:
         os.fsync(dfd)
+    except OSError:
+        pass
     finally:
         os.close(dfd)
 def write_atomic(dst, data, mode):
@@ -495,7 +512,7 @@ case "$1" in
     /usr/bin/python3 - "${DEVICE}" <<'PY'
 import os, pathlib, sys
 dev = sys.argv[1]
-root = pathlib.Path(os.environ.get("HEADLESS_PKG_ROOT", "/"))
+root = pathlib.Path(os.environ.get("HEADLESS_PKG_ROOT") or "/")
 state = root / "var/lib/headless-phone"
 sentinel = state / f"preserve-bootctrl-none-{dev}.conf"
 def fsync_dir(d):
@@ -505,6 +522,8 @@ def fsync_dir(d):
         return
     try:
         os.fsync(dfd)
+    except OSError:
+        pass
     finally:
         os.close(dfd)
 if sentinel.is_file() and not sentinel.is_symlink():

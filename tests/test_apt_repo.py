@@ -983,20 +983,29 @@ class TestAptRepoBuilder(unittest.TestCase):
             assert mbo_spec is not None
             mbo = importlib.util.module_from_spec(mbo_spec)
             mbo_loader.exec_module(mbo)
+            devinfo_cfg = {
+                "BOOTCTRL_BACKEND": "devinfo",
+                "BOOT_DEVICE": "14700000.ufs",
+                "BOOTCTRL_ALLOW_BOOTLOADERS": "slider-17.0-15681480",
+                "BOOTCTRL_ALLOW_ABL_SHA256": "",
+                "BOOTCTRL_ALLOW_XBL_SHA256": "",
+            }
+            none_cfg = {**devinfo_cfg, "BOOTCTRL_BACKEND": "none", "BOOTCTRL_ALLOW_BOOTLOADERS": ""}
             with (
                 mock.patch.object(mbo, "STATE_DIR", root_abort / "var/lib/headless-phone"),
-                mock.patch.object(
-                    mbo,
-                    "read_config",
-                    return_value={
-                        "BOOTCTRL_BACKEND": "devinfo",
-                        "BOOT_DEVICE": "14700000.ufs",
-                        "BOOTCTRL_ALLOW_BOOTLOADERS": "slider-17.0-15681480",
-                        "BOOTCTRL_ALLOW_ABL_SHA256": "",
-                        "BOOTCTRL_ALLOW_XBL_SHA256": "",
-                    },
-                ),
+                mock.patch.object(mbo, "read_config", return_value=devinfo_cfg),
                 mock.patch.object(mbo, "read_slot_suffix", return_value="_b"),
+                mock.patch.object(mbo, "read_bootloader_version_detailed") as bl_mock,
+            ):
+                self.assertEqual(mbo.main([]), 0)
+                bl_mock.assert_not_called()
+
+            # 5. Concurrent postinst removing the sentinel after restoring none cannot leave mark-boot-ok using stale devinfo
+            with (
+                mock.patch.object(mbo, "STATE_DIR", root_fresh / "var/lib/headless-phone"),
+                mock.patch.object(mbo, "read_config", side_effect=[devinfo_cfg, none_cfg]),
+                mock.patch.object(mbo, "read_slot_suffix", return_value="_b"),
+                mock.patch.object(mbo, "_sync_apt_pins_best_effort"),
                 mock.patch.object(mbo, "read_bootloader_version_detailed") as bl_mock,
             ):
                 self.assertEqual(mbo.main([]), 0)
@@ -1005,6 +1014,44 @@ class TestAptRepoBuilder(unittest.TestCase):
             subprocess.run(["sh", str(ctrl / "postrm"), "abort-upgrade", "0.8.0~git1"], env=env_abort, check=True)
             self.assertEqual(cfg_abort.read_bytes(), old_none)
             self.assertFalse(sentinel_abort.exists())
+
+            # 6. Legacy <= v0.6.0 APT migration pre-adoption skips bootctrl.conf none->devinfo transition
+            mig_path = REPO_ROOT / "packages/migrate/headless_apt_migrate.py"
+            mig_loader = importlib.machinery.SourceFileLoader("headless_apt_migrate_bootctrl_test", str(mig_path))
+            mig_spec = importlib.util.spec_from_loader(mig_loader.name, mig_loader)
+            assert mig_spec is not None
+            mig = importlib.util.module_from_spec(mig_spec)
+            mig_loader.exec_module(mig)
+            root_legacy = base / "root_legacy"
+            cfg_legacy = root_legacy / "etc/headless-phone/bootctrl.conf"
+            cfg_legacy.parent.mkdir(parents=True)
+            cfg_legacy.write_bytes(old_none)
+            legacy_state = root_legacy / "var/lib/headless-phone"
+            legacy_state.mkdir(parents=True)
+            (legacy_state / "installed-system-manifest.json").write_text(
+                json.dumps(
+                    {
+                        "files": [
+                            {
+                                "path": "/etc/headless-phone/bootctrl.conf",
+                                "sha256": hashlib.sha256(old_none).hexdigest(),
+                            }
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                mig.phase_preinst(
+                    root_legacy,
+                    mig.DEVICE_CONFFILES,
+                    "device",
+                    incoming_contents={"/etc/headless-phone/bootctrl.conf": packaged_bootctrl},
+                ),
+                0,
+            )
+            self.assertEqual(cfg_legacy.read_bytes(), old_none)
+            self.assertFalse((legacy_state / "pre-apt-conffiles-device.json").exists())
 
 
 if __name__ == "__main__":

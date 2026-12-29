@@ -419,6 +419,17 @@ def _cleanup_preinst_stash(root: pathlib.Path, scope: str) -> None:
             pass
 
 
+def _bootctrl_backend_from_bytes(raw: bytes) -> str:
+    backend = ""
+    for line in raw.decode("utf-8", errors="replace").splitlines():
+        s = line.split("#", 1)[0].strip()
+        if "=" in s:
+            k, v = s.split("=", 1)
+            if k.strip() == "BOOTCTRL_BACKEND":
+                backend = v.strip().strip("\"'").lower()
+    return backend
+
+
 def phase_preinst(
     root: pathlib.Path,
     conffiles: tuple[str, ...],
@@ -461,6 +472,17 @@ def phase_preinst(
         cur_bytes = fpath.read_bytes()
         if cur_bytes == new_bytes:
             # Already byte-identical to the incoming packaged conffile; dpkg adopts silently.
+            continue
+        if (
+            abs_posix == "/etc/headless-phone/bootctrl.conf"
+            and _bootctrl_backend_from_bytes(cur_bytes) == "none"
+            and _bootctrl_backend_from_bytes(new_bytes) == "devinfo"
+        ):
+            print(
+                f"{LOG_PREFIX} NOTE: skipping legacy pre-adoption of {abs_posix} "
+                "(preserving BOOTCTRL_BACKEND=none across devinfo upgrade)",
+                file=sys.stderr,
+            )
             continue
         orig_mode = fpath.stat().st_mode & 0o777
         stash_dir.mkdir(parents=True, exist_ok=True)
