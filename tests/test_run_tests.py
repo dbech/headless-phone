@@ -55,12 +55,20 @@ class TestRunTestsRunner(unittest.TestCase):
                 "        self.assertEqual(1, 2)\n",
                 encoding="utf-8",
             )
+            (tdir / "test_unexp.py").write_text(
+                "import unittest\n"
+                "class UnexpTest(unittest.TestCase):\n"
+                "    @unittest.expectedFailure\n"
+                "    def test_passes(self):\n"
+                "        self.assertEqual(1, 1)\n",
+                encoding="utf-8",
+            )
 
             # Use a tiny package layout under PYTHONPATH so worker processes can import tests.<mod>.
             pkg = tdir / "tests"
             pkg.mkdir()
             (pkg / "__init__.py").write_text("", encoding="utf-8")
-            for name in ("test_ok.py", "test_skip.py", "test_fail.py"):
+            for name in ("test_ok.py", "test_skip.py", "test_fail.py", "test_unexp.py"):
                 (tdir / name).rename(pkg / name)
 
             env = {**os.environ, "PYTHONPATH": f"{tdir}:{REPO_ROOT}"}
@@ -102,6 +110,16 @@ class TestRunTestsRunner(unittest.TestCase):
             )
             self.assertEqual(run_fail.returncode, 1)
             self.assertIn("FAIL:", run_fail.stderr)
+
+            run_unexp = subprocess.run(
+                [sys.executable, str(REPO_ROOT / "tools" / "run_tests.py"), "--tests-dir", str(pkg), "-j", "1", "test_unexp"],
+                cwd=tdir,
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(run_unexp.returncode, 1)
+            self.assertIn("UNEXPECTED SUCCESS:", run_unexp.stderr)
 
     def test_zstd_level_env_validation_fails_closed(self) -> None:
         with tempfile.TemporaryDirectory() as td:

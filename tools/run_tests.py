@@ -56,6 +56,7 @@ class ModuleResult:
     failures: list[tuple[str, str]]
     errors: list[tuple[str, str]]
     skipped: list[tuple[str, str]]
+    unexpected_successes: list[str]
     output: str
 
 
@@ -128,6 +129,7 @@ def _run_module_worker(module_name: str, capture_output: bool, parallel: bool) -
         failures=[(t.id(), tb) for t, tb in res.failures],
         errors=[(t.id(), tb) for t, tb in res.errors],
         skipped=[(t.id(), reason) for t, reason in res.skipped],
+        unexpected_successes=[t.id() for t in res.unexpectedSuccesses],
         output=buf.getvalue(),
     )
 
@@ -177,7 +179,7 @@ def main(argv: list[str] | None = None) -> int:
             r = _run_module_worker(mod, capture_output=capture_output, parallel=False)
             results.append(r)
             if args.verbose:
-                status = "OK" if (not r.failures and not r.errors) else "FAIL"
+                status = "OK" if (not r.failures and not r.errors and not r.unexpected_successes) else "FAIL"
                 print(f"[{status}] {r.module} ({r.tests_run} tests, {r.duration_s:.2f}s)", flush=True)
     else:
         with concurrent.futures.ProcessPoolExecutor(max_workers=workers) as pool:
@@ -186,7 +188,7 @@ def main(argv: list[str] | None = None) -> int:
                 r = fut.result()
                 results.append(r)
                 if args.verbose:
-                    status = "OK" if (not r.failures and not r.errors) else "FAIL"
+                    status = "OK" if (not r.failures and not r.errors and not r.unexpected_successes) else "FAIL"
                     print(f"[{status}] {r.module} ({r.tests_run} tests, {r.duration_s:.2f}s)", flush=True)
 
     wall_s = time.perf_counter() - t_wall0
@@ -195,14 +197,17 @@ def main(argv: list[str] | None = None) -> int:
     all_failures = [(r.module, tid, tb) for r in results for tid, tb in r.failures]
     all_errors = [(r.module, tid, tb) for r in results for tid, tb in r.errors]
     all_skipped = [(r.module, tid, reason) for r in results for tid, reason in r.skipped]
+    all_unexpected = [(r.module, tid) for r in results for tid in r.unexpected_successes]
 
     for r in sorted(results, key=lambda x: x.module):
-        if (r.failures or r.errors or args.show_output) and r.output.strip():
+        if (r.failures or r.errors or r.unexpected_successes or args.show_output) and r.output.strip():
             print(f"\n--- Output from {r.module} ---\n{r.output.rstrip()}", file=sys.stderr)
 
     for label, entries in (("ERROR", all_errors), ("FAIL", all_failures)):
         for _mod, tid, tb in entries:
             print(f"\n{'=' * 70}\n{label}: {tid}\n{'-' * 70}\n{tb.rstrip()}", file=sys.stderr)
+    for _mod, tid in all_unexpected:
+        print(f"\n{'=' * 70}\nUNEXPECTED SUCCESS: {tid}\n{'-' * 70}", file=sys.stderr)
 
     if args.timing:
         speedup = (cpu_sum_s / wall_s) if wall_s > 0 else 1.0
@@ -212,11 +217,12 @@ def main(argv: list[str] | None = None) -> int:
 
     summary = (
         f"\nRan {total_tests} tests across {len(results)} modules in {wall_s:.2f}s "
-        f"(workers={workers}, failures={len(all_failures)}, errors={len(all_errors)}, skipped={len(all_skipped)})"
+        f"(workers={workers}, failures={len(all_failures)}, errors={len(all_errors)}, "
+        f"unexpected_successes={len(all_unexpected)}, skipped={len(all_skipped)})"
     )
     print(summary)
 
-    if all_failures or all_errors:
+    if all_failures or all_errors or all_unexpected:
         print("FAILED", file=sys.stderr)
         return 1
     if args.fail_on_skip and all_skipped:
