@@ -382,23 +382,48 @@ jobs:
         run: |
           set -euo pipefail
 
+          # shellcheck source=/dev/null
+          source "kernel/VERSIONS.env"
+          # shellcheck source=/dev/null
+          source "devices/${DEVICE}/device.env"
+
           echo "=== Disk usage before cleanup ==="
           df -h
 
+          FREE_BYTES="$(df -B1 --output=avail / | awk 'NR==2{print $1}')"
+          if [[ "${KERNEL_BACKEND:-}" == "mainline" && "${FREE_BYTES}" =~ ^[0-9]+$ ]] && (( FREE_BYTES >= 12884901888 )); then
+            echo "Skipping bulk SDK deletion for mainline backend ($(( FREE_BYTES / 1073741824 )) GiB free on /; mainline peak scratch is ~5 GiB)."
+            exit 0
+          fi
+
           # Standard ubuntu-24.04 runners start with ~14 GiB free on /; Kleaf requires
-          # ~25-35 GiB peak scratch. Remove unused preinstalled SDKs/toolchains (~30+ GiB).
-          sudo rm -rf \
-            /usr/share/dotnet \
-            /usr/local/lib/android \
-            /opt/ghc \
-            /usr/local/.ghcup \
-            /opt/hostedtoolcache/CodeQL \
-            /usr/share/swift \
-            /usr/local/share/boost \
-            /usr/local/share/powershell \
-            /usr/local/share/chromium \
-            /opt/az \
+          # ~25-35 GiB peak scratch. Remove unused preinstalled SDKs/toolchains (~30+ GiB)
+          # in parallel across independent directory trees.
+          CLEANUP_DIRS=(
+            /usr/share/dotnet
+            /usr/local/lib/android
+            /opt/ghc
+            /usr/local/.ghcup
+            /opt/hostedtoolcache/CodeQL
+            /usr/share/swift
+            /usr/local/share/boost
+            /usr/local/share/powershell
+            /usr/local/share/chromium
+            /opt/az
             /usr/lib/jvm
+          )
+          rm_pids=()
+          for dir in "${CLEANUP_DIRS[@]}"; do
+            if [[ -e "${dir}" ]]; then
+              sudo rm -rf "${dir}" &
+              rm_pids+=("$!")
+            fi
+          done
+          rm_failed=0
+          for pid in "${rm_pids[@]}"; do
+            wait "${pid}" || rm_failed=1
+          done
+          (( rm_failed == 0 ))
           if command -v docker >/dev/null 2>&1; then
             sudo docker system prune -af --volumes >/dev/null 2>&1 || true
           fi
@@ -1063,7 +1088,7 @@ jobs:
             KERNEL_SRC_ARCHIVE_SHA256="$(sha256sum "${ARTIFACT_DIR}/${KERNEL_SRC_ARCHIVE}" | awk '{print $1}')"
 
             # Archive exact BusyBox corresponding source alongside the boot bundle for GPLv2 §3(a) compliance.
-            tar --zstd -cf "${ARTIFACT_DIR}/${BB_SRC_ARCHIVE}" -C "${BB_SRC_STAGE}/sources" .
+            tar -I 'zstd -T0' -cf "${ARTIFACT_DIR}/${BB_SRC_ARCHIVE}" -C "${BB_SRC_STAGE}/sources" .
             BB_SRC_ARCHIVE_SHA256="$(sha256sum "${ARTIFACT_DIR}/${BB_SRC_ARCHIVE}" | awk '{print $1}')"
             BB_SRC_FILES_SHA256="$(
               cd "${BB_SRC_STAGE}/sources"
@@ -1072,7 +1097,7 @@ jobs:
 
             # Archive exact e2fsprogs (+ statically linked util-linux libblkid/libuuid & glibc)
             # corresponding sources alongside the boot bundle for GPLv2/LGPLv2.1 compliance.
-            tar --zstd -cf "${ARTIFACT_DIR}/${E2FSCK_SRC_ARCHIVE}" -C "${E2FSCK_SRC_STAGE}/sources" .
+            tar -I 'zstd -T0' -cf "${ARTIFACT_DIR}/${E2FSCK_SRC_ARCHIVE}" -C "${E2FSCK_SRC_STAGE}/sources" .
             E2FSCK_SRC_ARCHIVE_SHA256="$(sha256sum "${ARTIFACT_DIR}/${E2FSCK_SRC_ARCHIVE}" | awk '{print $1}')"
             E2FSCK_SRC_FILES_SHA256="$(
               cd "${E2FSCK_SRC_STAGE}/sources"
@@ -1257,7 +1282,7 @@ jobs:
               | xargs -0 sha256sum > SHA256SUMS.txt
           )
 
-          tar --zstd -cf "${ARTIFACT_DIR}/${BUNDLE_NAME}" -C "${BUNDLE_STAGE}" .
+          tar -I 'zstd -T0' -cf "${ARTIFACT_DIR}/${BUNDLE_NAME}" -C "${BUNDLE_STAGE}" .
           (
             cd "${ARTIFACT_DIR}"
             if [[ "${PACKAGE_SOURCES:-false}" == "true" ]]; then

@@ -14,9 +14,13 @@
 #   BUILD_WORKDIR    Scratch dir for kernel source + Bazel/kbuild cache (default: /tmp/headless-build)
 #   KERNEL_SRC_DIR   Optional existing local kernel source tree (used by mainline backend)
 #   OUT_DIR          Output directory for dist artifacts (default: <repo>/out/<device>)
-#   CI_JOBS          Parallel jobs (default: nproc, capped at 8)
+#   CI_JOBS          Parallel jobs (default: min(nproc, 8, RAM-aware cap when <24 GiB RAM))
 #   LTO_MODE         thin (default on 6.1) | none (default on 6.18) | full (Kleaf backends)
 #   KLEAF_LOCAL         1 (default in CI: --config=local --spawn_strategy=local) | 0
+#   KLEAF_DISK_CACHE    Optional local Bazel --disk_cache directory for warm Kleaf rebuilds
+#   KLEAF_LOCAL_RAM_MB  Optional Bazel --local_ram_resources cap in MiB for Kleaf builds
+#   USE_CCACHE          auto (local default) | 1 | 0 (CI default) — wrap mainline CC with ccache
+#   MAINLINE_ALL_DTBS   0 (default: compile only configured DTB_FILES/EXTRA_DTB_FILES/DTBO_FILES) | 1 (all dtbs)
 #   CROSS_COMPILE       Optional arm64 cross-compiler prefix for mainline (auto-detected on non-arm64)
 #   KERNEL_LOCALVERSION Optional CONFIG_LOCALVERSION suffix for custom builds (default: -hp<tag> on
 #                       v* release tags or -hp<sha7> on dev builds so every release gets a distinct
@@ -40,12 +44,82 @@ source "${VERSIONS_ENV}"
 # shellcheck source=/dev/null
 source "${DEVICE_ENV}"
 
+resolve_default_jobs() {
+  local cpus="${1:-$(nproc)}"
+  local meminfo="${2:-/proc/meminfo}"
+  local jobs="${cpus}"
+  if [[ "${jobs}" -gt 8 ]]; then
+    jobs=8
+  fi
+  if [[ -r "${meminfo}" ]]; then
+    local mem_kib
+    mem_kib="$(awk '/^MemTotal:/ {print $2; exit}' "${meminfo}" 2>/dev/null || true)"
+    # Cap default parallelism at ~1 job per 2 GiB RAM when total memory is under 24 GiB
+    # (prevents OOM/swap thrashing on high-core, moderate-RAM hosts like 16-vCPU/15-GiB WSL2).
+    if [[ "${mem_kib}" =~ ^[0-9]+$ ]] && (( mem_kib < 25165824 )); then
+      local ram_jobs=$(( mem_kib / 2097152 ))
+      if (( ram_jobs < 2 )); then ram_jobs=2; fi
+      if (( jobs > ram_jobs )); then jobs="${ram_jobs}"; fi
+    fi
+  fi
+  printf '%s\n' "${jobs}"
+}
+
+resolve_mainline_dtb_targets() {
+  if [[ "${MAINLINE_ALL_DTBS:-0}" == "1" ]]; then
+    printf '%s\n' "dtbs"
+    return 0
+  fi
+  local raw=()
+  local item
+  for item in ${DTB_FILES:-} ${EXTRA_DTB_FILES:-}; do
+    [[ -n "${item}" ]] && raw+=("${item}")
+  done
+  if [[ "${HAS_DTBO:-0}" == "1" && -z "${PREBUILT_DTBO:-}" ]]; then
+    for item in ${DTBO_FILES:-}; do
+      [[ -n "${item}" ]] && raw+=("${item}")
+    done
+  fi
+  if [[ "${#raw[@]}" -eq 0 ]]; then
+    printf '%s\n' "dtbs"
+    return 0
+  fi
+  local unique=()
+  local seen=" "
+  for item in "${raw[@]}"; do
+    # Targeted kbuild DTB/DTBO rules require normalized relative vendor/name.dtb(o) segments.
+    if [[ ! "${item}" =~ ^([A-Za-z0-9][A-Za-z0-9_.-]*/)+[A-Za-z0-9][A-Za-z0-9_.-]*\.dtbo?$ || "${item}" == *".."* ]]; then
+      printf '%s\n' "dtbs"
+      return 0
+    fi
+    if [[ "${seen}" != *" ${item} "* ]]; then
+      unique+=("${item}")
+      seen+="${item} "
+    fi
+  done
+  printf '%s\n' "${unique[@]}"
+}
+
 BUILD_MODE="${BUILD_MODE:-custom}"
 BUILD_WORKDIR="${BUILD_WORKDIR:-/tmp/headless-build}"
 OUT_DIR="${OUT_DIR:-${REPO_ROOT}/out/${DEVICE}}"
-DEFAULT_JOBS="$(nproc)"
-if [[ "${DEFAULT_JOBS}" -gt 8 ]]; then DEFAULT_JOBS=8; fi
+DEFAULT_JOBS="$(resolve_default_jobs)"
 CI_JOBS="${CI_JOBS:-${DEFAULT_JOBS}}"
+if [[ -z "${USE_CCACHE+x}" ]]; then
+  if [[ "${CI:-}" == "true" || "${CI:-}" == "1" ]]; then
+    USE_CCACHE="0"
+  else
+    USE_CCACHE="auto"
+  fi
+fi
+MAINLINE_ALL_DTBS="${MAINLINE_ALL_DTBS:-0}"
+if [[ ! "${MAINLINE_ALL_DTBS}" =~ ^[01]$ ]]; then
+  echo "ERROR: invalid MAINLINE_ALL_DTBS='${MAINLINE_ALL_DTBS}' (expected 0 or 1)" >&2
+  exit 1
+fi
+if [[ -n "${KLEAF_DISK_CACHE:-}" && "${KLEAF_DISK_CACHE}" != /* ]]; then
+  KLEAF_DISK_CACHE="${PWD}/${KLEAF_DISK_CACHE}"
+fi
 if [[ -z "${LTO_MODE:-}" ]]; then
   # GrapheneOS disables LTO on 6.18 Pixel builds (Rust/BTF incompatibility); keep thin on 6.1.
   if [[ "${KERNEL_BACKEND}" == "grapheneos-6.18" ]]; then
@@ -328,6 +402,48 @@ build_mainline() {
   if [[ -n "${LLVM:-}" ]]; then
     make_args+=("LLVM=${LLVM}")
   fi
+  local enable_ccache=0
+  case "${USE_CCACHE:-0}" in
+    1)
+      if ! command -v ccache >/dev/null 2>&1; then
+        echo "ERROR: USE_CCACHE=1 requested but ccache is not installed" >&2
+        exit 1
+      fi
+      enable_ccache=1
+      ;;
+    auto)
+      if command -v ccache >/dev/null 2>&1; then
+        enable_ccache=1
+      fi
+      ;;
+    0|"")
+      enable_ccache=0
+      ;;
+    *)
+      echo "ERROR: invalid USE_CCACHE='${USE_CCACHE}' (expected auto, 1, or 0)" >&2
+      exit 1
+      ;;
+  esac
+  if [[ "${enable_ccache}" == "1" ]]; then
+    local cc_bin="${cross}gcc"
+    if [[ -n "${LLVM:-}" ]]; then
+      if [[ "${LLVM}" == "1" ]]; then
+        cc_bin="clang"
+      elif [[ "${LLVM}" == -* ]]; then
+        cc_bin="clang${LLVM}"
+      elif [[ "${LLVM}" == */ ]]; then
+        cc_bin="${LLVM}clang"
+      else
+        cc_bin="clang"
+      fi
+    fi
+    if [[ "${cc_bin}" == ccache\ * ]]; then
+      echo "  ccache       : already enabled via ${cc_bin}"
+    else
+      make_args+=("CC=ccache ${cc_bin}")
+      echo "  ccache       : enabled (CC=ccache ${cc_bin})"
+    fi
+  fi
 
   mkdir -p "${kbuild_out}"
   echo "--- Configuring mainline kernel (${defconfig}, mode=${BUILD_MODE}) ---"
@@ -361,16 +477,18 @@ build_mainline() {
     exit 1
   fi
 
-  echo "--- Building mainline ${img_target}, dtbs, and modules ---"
+  local dtb_targets=()
+  mapfile -t dtb_targets < <(resolve_mainline_dtb_targets)
+  echo "--- Building mainline ${img_target}, ${dtb_targets[*]}, and modules ---"
   local dtc_extra="${MAINLINE_DTC_FLAGS:-}"
   if [[ -z "${dtc_extra}" && "${HAS_DTBO:-0}" == "1" ]]; then
     dtc_extra="-@ -a 8"
   fi
   if [[ -n "${dtc_extra}" ]]; then
     # Pass via environment so kbuild's `DTC_FLAGS += -Wno-...` lines are preserved.
-    DTC_FLAGS="${dtc_extra}" make "${make_args[@]}" "${img_target}" dtbs modules
+    DTC_FLAGS="${dtc_extra}" make "${make_args[@]}" "${img_target}" "${dtb_targets[@]}" modules
   else
-    make "${make_args[@]}" "${img_target}" dtbs modules
+    make "${make_args[@]}" "${img_target}" "${dtb_targets[@]}" modules
   fi
 
   local kver
@@ -787,6 +905,17 @@ build_kleaf_grapheneos() {
   )
   if [[ "${KLEAF_LOCAL}" == "1" ]]; then
     bazel_args+=("--config=local" "--spawn_strategy=processwrapper-sandbox,local")
+  fi
+  if [[ -n "${KLEAF_DISK_CACHE:-}" ]]; then
+    mkdir -p "${KLEAF_DISK_CACHE}"
+    bazel_args+=("--disk_cache=${KLEAF_DISK_CACHE}")
+  fi
+  if [[ -n "${KLEAF_LOCAL_RAM_MB:-}" ]]; then
+    if [[ ! "${KLEAF_LOCAL_RAM_MB}" =~ ^[1-9][0-9]*$ ]]; then
+      echo "ERROR: invalid KLEAF_LOCAL_RAM_MB='${KLEAF_LOCAL_RAM_MB}' (expected positive integer MiB)" >&2
+      exit 1
+    fi
+    bazel_args+=("--local_ram_resources=${KLEAF_LOCAL_RAM_MB}")
   fi
 
   if [[ "${BUILD_MODE}" == "custom" ]]; then

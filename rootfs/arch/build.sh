@@ -23,6 +23,7 @@ SYSTEM_PKG_PATH=...  DEVICE_PKG_PATH=...  KERNEL_PKG_DIR=...  BTOP_PKG_PATH=...
 PACMAN_REPO_URL=https://repo.headless-phone.funnyhat.club/pacman
 DEFAULT_USER=admin  DEFAULT_PASS=headless  BUILD_WORKDIR=/tmp  CI_JOBS=nproc
 ALARM_URL may point to a mirror or local file:// archive with adjacent .sig.
+ALARM_CACHE may point to a local cache directory for the GPG-verified ALARM tarball & .sig.
 EOF
 }
 
@@ -123,7 +124,16 @@ read -r ARCH_PKGVER ARCH_PKGREL < <(python3 "${REPO_ROOT}/packages/_arch_pkg.py"
 
 mkdir -p "${BUILD_WORKDIR:-/tmp}" "$ROOTFS_OUT"
 work="$(mktemp -d "${BUILD_WORKDIR:-/tmp}/headless-arch-XXXXXX")"
-trap 'rm -rf -- "$work"' EXIT
+cache_tmp_files=()
+cleanup() {
+  if (( ${#cache_tmp_files[@]} )); then
+    rm -f -- "${cache_tmp_files[@]}"
+  fi
+  rm -rf -- "$work"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 stage="$work/stage"
 mkdir -p "$stage/headless-pkgs" "$stage/prebuilt-btop" "$stage/identity" "$stage/packages" "$work/output/pkgs"
 export PYTHONDONTWRITEBYTECODE=1
@@ -220,9 +230,69 @@ fingerprint="$(printf '%s\n' "$key_colons" |
   awk -F: '/^pub:/{primary=1} /^fpr:/ && primary {print $10; primary=0}')"
 [[ "$fingerprint" == 68B3537F39A313B3E574D06777193F152BDBE6A6 ]] || die "unexpected ALARM signing key"
 gpg --batch --dearmor < "$key" > "$work/alarm.gpg"
-ALARM_URL="${ALARM_URL:-https://mirrors.dotsrc.org/archlinuxarm/os/ArchLinuxARM-aarch64-latest.tar.gz}"
-curl -fsSL --retry 3 -o "$work/alarm.tar.gz.sig" "$ALARM_URL.sig"
-curl -fsSL --retry 3 -o "$work/alarm.tar.gz" "$ALARM_URL"
+DEFAULT_ALARM_URL="https://mirrors.dotsrc.org/archlinuxarm/os/ArchLinuxARM-aarch64-latest.tar.gz"
+ALARM_URL="${ALARM_URL:-$DEFAULT_ALARM_URL}"
+if [[ -n "${ALARM_CACHE:-}" && "$ALARM_URL" != file://* ]]; then
+  if [[ "$ALARM_CACHE" != /* ]]; then
+    ALARM_CACHE="$PWD/$ALARM_CACHE"
+  fi
+  command -v flock >/dev/null || die "missing host tool: flock (required when ALARM_CACHE is set)"
+  mkdir -p "$ALARM_CACHE"
+  if [[ "$ALARM_URL" == "$DEFAULT_ALARM_URL" ]]; then
+    cache_tar="$ALARM_CACHE/ArchLinuxARM-aarch64-latest.tar.gz"
+  else
+    url_hash="$(printf '%s' "$ALARM_URL" | sha256sum | awk '{print substr($1, 1, 16)}')"
+    cache_tar="$ALARM_CACHE/ArchLinuxARM-aarch64-${url_hash}.tar.gz"
+  fi
+  cache_sig="${cache_tar}.sig"
+  # Lock the cache directory itself via a read-only fd (avoids creating or truncating a lock file).
+  exec {alarm_lock_fd}<"$ALARM_CACHE"
+  flock "$alarm_lock_fd"
+  cache_valid=0
+  if [[ -f "$cache_tar" && -f "$cache_sig" ]]; then
+    # Copy unconditionally (--reflink=auto for instant COW) into private $work so an in-place
+    # cache write cannot mutate the archive between gpgv verification and tar extraction.
+    cp -f -- "$cache_sig" "$work/alarm.tar.gz.sig"
+    cp -f --reflink=auto -- "$cache_tar" "$work/alarm.tar.gz"
+    if gpgv --keyring "$(realpath "$work/alarm.gpg")" "$work/alarm.tar.gz.sig" "$work/alarm.tar.gz" >/dev/null 2>&1; then
+      cache_valid=1
+    else
+      echo "WARN: cached Arch Linux ARM archive failed GPG verification; refreshing cache once..." >&2
+      rm -f -- "$work/alarm.tar.gz.sig" "$work/alarm.tar.gz"
+    fi
+  fi
+  if (( cache_valid == 0 )); then
+    tmp_sig="$(mktemp "$ALARM_CACHE/.alarm-sig.XXXXXX")"
+    cache_tmp_files+=("$tmp_sig")
+    tmp_tar="$(mktemp "$ALARM_CACHE/.alarm-tar.XXXXXX")"
+    cache_tmp_files+=("$tmp_tar")
+    rc=0
+    curl -fsSL --retry 3 -o "$tmp_sig" "$ALARM_URL.sig" || rc=$?
+    if (( rc == 0 )); then
+      curl -fsSL --retry 3 -o "$tmp_tar" "$ALARM_URL" || rc=$?
+    fi
+    if (( rc == 0 )); then
+      gpgv --keyring "$(realpath "$work/alarm.gpg")" "$tmp_sig" "$tmp_tar" || rc=$?
+    fi
+    if (( rc != 0 )); then
+      rm -f -- "$tmp_sig" "$tmp_tar"
+      cache_tmp_files=()
+      flock -u "$alarm_lock_fd"
+      exec {alarm_lock_fd}<&-
+      exit "$rc"
+    fi
+    cp -f -- "$tmp_sig" "$work/alarm.tar.gz.sig"
+    cp -f --reflink=auto -- "$tmp_tar" "$work/alarm.tar.gz"
+    mv -f "$tmp_sig" "$cache_sig"
+    mv -f "$tmp_tar" "$cache_tar"
+    cache_tmp_files=()
+  fi
+  flock -u "$alarm_lock_fd"
+  exec {alarm_lock_fd}<&-
+else
+  curl -fsSL --retry 3 -o "$work/alarm.tar.gz.sig" "$ALARM_URL.sig"
+  curl -fsSL --retry 3 -o "$work/alarm.tar.gz" "$ALARM_URL"
+fi
 gpgv --keyring "$(realpath "$work/alarm.gpg")" "$work/alarm.tar.gz.sig" "$work/alarm.tar.gz"
 
 # 5. Extract, configure, pack and clean up under the same uid mapping. Keep host
