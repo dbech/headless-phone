@@ -91,6 +91,7 @@ class TestMainlineComputeTrim(unittest.TestCase):
             json.loads(tag_out["kernel_matrix"]),
             [
                 {"device": "raven", "runner": "ubuntu-24.04"},
+                {"device": "oriole", "runner": "ubuntu-24.04"},
                 {"device": "pdx223", "runner": "ubuntu-24.04-arm"},
                 {"device": "rango", "runner": "ubuntu-24.04"},
                 {"device": "flame", "runner": "ubuntu-24.04-arm"},
