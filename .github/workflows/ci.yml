@@ -390,9 +390,9 @@ jobs:
           echo "=== Disk usage before cleanup ==="
           df -h
 
-          FREE_GIB="$(df -BG --output=avail / | awk 'NR==2{gsub(/G/,"",$1); print $1}')"
-          if [[ "${KERNEL_BACKEND:-}" == "mainline" && "${FREE_GIB}" =~ ^[0-9]+$ ]] && (( FREE_GIB >= 12 )); then
-            echo "Skipping bulk SDK deletion for mainline backend (${FREE_GIB} GiB free on /; mainline peak scratch is ~5 GiB)."
+          FREE_BYTES="$(df -B1 --output=avail / | awk 'NR==2{print $1}')"
+          if [[ "${KERNEL_BACKEND:-}" == "mainline" && "${FREE_BYTES}" =~ ^[0-9]+$ ]] && (( FREE_BYTES >= 12884901888 )); then
+            echo "Skipping bulk SDK deletion for mainline backend ($(( FREE_BYTES / 1073741824 )) GiB free on /; mainline peak scratch is ~5 GiB)."
             exit 0
           fi
 
@@ -419,9 +419,11 @@ jobs:
               rm_pids+=("$!")
             fi
           done
+          rm_failed=0
           for pid in "${rm_pids[@]}"; do
-            wait "${pid}"
+            wait "${pid}" || rm_failed=1
           done
+          (( rm_failed == 0 ))
           if command -v docker >/dev/null 2>&1; then
             sudo docker system prune -af --volumes >/dev/null 2>&1 || true
           fi

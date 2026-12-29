@@ -72,9 +72,14 @@ resolve_mainline_dtb_targets() {
   fi
   local raw=()
   local item
-  for item in ${DTB_FILES:-} ${EXTRA_DTB_FILES:-} ${DTBO_FILES:-}; do
+  for item in ${DTB_FILES:-} ${EXTRA_DTB_FILES:-}; do
     [[ -n "${item}" ]] && raw+=("${item}")
   done
+  if [[ "${HAS_DTBO:-0}" == "1" && -z "${PREBUILT_DTBO:-}" ]]; then
+    for item in ${DTBO_FILES:-}; do
+      [[ -n "${item}" ]] && raw+=("${item}")
+    done
+  fi
   if [[ "${#raw[@]}" -eq 0 ]]; then
     printf '%s\n' "dtbs"
     return 0
@@ -82,8 +87,8 @@ resolve_mainline_dtb_targets() {
   local unique=()
   local seen=" "
   for item in "${raw[@]}"; do
-    # Targeted kbuild DTB/DTBO rules require relative vendor/name.dtb(o) paths without traversal.
-    if [[ ! "${item}" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+\.dtbo?$ || "${item}" == *".."* ]]; then
+    # Targeted kbuild DTB/DTBO rules require normalized relative vendor/name.dtb(o) segments.
+    if [[ ! "${item}" =~ ^([A-Za-z0-9][A-Za-z0-9_.-]*/)+[A-Za-z0-9][A-Za-z0-9_.-]*\.dtbo?$ || "${item}" == *".."* ]]; then
       printf '%s\n' "dtbs"
       return 0
     fi
@@ -101,13 +106,20 @@ OUT_DIR="${OUT_DIR:-${REPO_ROOT}/out/${DEVICE}}"
 DEFAULT_JOBS="$(resolve_default_jobs)"
 CI_JOBS="${CI_JOBS:-${DEFAULT_JOBS}}"
 if [[ -z "${USE_CCACHE+x}" ]]; then
-  if [[ "${CI:-}" == "true" ]]; then
+  if [[ "${CI:-}" == "true" || "${CI:-}" == "1" ]]; then
     USE_CCACHE="0"
   else
     USE_CCACHE="auto"
   fi
 fi
 MAINLINE_ALL_DTBS="${MAINLINE_ALL_DTBS:-0}"
+if [[ ! "${MAINLINE_ALL_DTBS}" =~ ^[01]$ ]]; then
+  echo "ERROR: invalid MAINLINE_ALL_DTBS='${MAINLINE_ALL_DTBS}' (expected 0 or 1)" >&2
+  exit 1
+fi
+if [[ -n "${KLEAF_DISK_CACHE:-}" && "${KLEAF_DISK_CACHE}" != /* ]]; then
+  KLEAF_DISK_CACHE="${PWD}/${KLEAF_DISK_CACHE}"
+fi
 if [[ -z "${LTO_MODE:-}" ]]; then
   # GrapheneOS disables LTO on 6.18 Pixel builds (Rust/BTF incompatibility); keep thin on 6.1.
   if [[ "${KERNEL_BACKEND}" == "grapheneos-6.18" ]]; then
@@ -425,8 +437,12 @@ build_mainline() {
         cc_bin="clang"
       fi
     fi
-    make_args+=("CC=ccache ${cc_bin}")
-    echo "  ccache       : enabled (CC=ccache ${cc_bin})"
+    if [[ "${cc_bin}" == ccache\ * ]]; then
+      echo "  ccache       : already enabled via ${cc_bin}"
+    else
+      make_args+=("CC=ccache ${cc_bin}")
+      echo "  ccache       : enabled (CC=ccache ${cc_bin})"
+    fi
   fi
 
   mkdir -p "${kbuild_out}"

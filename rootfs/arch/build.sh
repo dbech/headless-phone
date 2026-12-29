@@ -124,7 +124,14 @@ read -r ARCH_PKGVER ARCH_PKGREL < <(python3 "${REPO_ROOT}/packages/_arch_pkg.py"
 
 mkdir -p "${BUILD_WORKDIR:-/tmp}" "$ROOTFS_OUT"
 work="$(mktemp -d "${BUILD_WORKDIR:-/tmp}/headless-arch-XXXXXX")"
-trap 'rm -rf -- "$work"' EXIT
+cache_tmp_files=()
+cleanup() {
+  if (( ${#cache_tmp_files[@]} )); then
+    rm -f -- "${cache_tmp_files[@]}"
+  fi
+  rm -rf -- "$work"
+}
+trap cleanup EXIT
 stage="$work/stage"
 mkdir -p "$stage/headless-pkgs" "$stage/prebuilt-btop" "$stage/identity" "$stage/packages" "$work/output/pkgs"
 export PYTHONDONTWRITEBYTECODE=1
@@ -221,35 +228,57 @@ fingerprint="$(printf '%s\n' "$key_colons" |
   awk -F: '/^pub:/{primary=1} /^fpr:/ && primary {print $10; primary=0}')"
 [[ "$fingerprint" == 68B3537F39A313B3E574D06777193F152BDBE6A6 ]] || die "unexpected ALARM signing key"
 gpg --batch --dearmor < "$key" > "$work/alarm.gpg"
-ALARM_URL="${ALARM_URL:-https://mirrors.dotsrc.org/archlinuxarm/os/ArchLinuxARM-aarch64-latest.tar.gz}"
-if [[ -n "${ALARM_CACHE:-}" ]]; then
-  mkdir -p "${ALARM_CACHE}"
-  alarm_tar="${ALARM_CACHE}/ArchLinuxARM-aarch64-latest.tar.gz"
-  alarm_sig="${alarm_tar}.sig"
+DEFAULT_ALARM_URL="https://mirrors.dotsrc.org/archlinuxarm/os/ArchLinuxARM-aarch64-latest.tar.gz"
+ALARM_URL="${ALARM_URL:-$DEFAULT_ALARM_URL}"
+if [[ -n "${ALARM_CACHE:-}" && "$ALARM_URL" != file://* ]]; then
+  if [[ "$ALARM_CACHE" != /* ]]; then
+    ALARM_CACHE="$PWD/$ALARM_CACHE"
+  fi
+  command -v flock >/dev/null || die "missing host tool: flock (required when ALARM_CACHE is set)"
+  mkdir -p "$ALARM_CACHE"
+  if [[ "$ALARM_URL" == "$DEFAULT_ALARM_URL" ]]; then
+    cache_tar="$ALARM_CACHE/ArchLinuxARM-aarch64-latest.tar.gz"
+  else
+    url_hash="$(printf '%s' "$ALARM_URL" | sha256sum | awk '{print substr($1, 1, 16)}')"
+    cache_tar="$ALARM_CACHE/ArchLinuxARM-aarch64-${url_hash}.tar.gz"
+  fi
+  cache_sig="${cache_tar}.sig"
+  lock_file="$ALARM_CACHE/.alarm-cache.lock"
+  exec {alarm_lock_fd}>"$lock_file"
+  flock "$alarm_lock_fd"
+  if [[ ! -f "$cache_tar" || ! -f "$cache_sig" ]]; then
+    tmp_sig="$(mktemp "$ALARM_CACHE/.alarm-sig.XXXXXX")"
+    tmp_tar="$(mktemp "$ALARM_CACHE/.alarm-tar.XXXXXX")"
+    cache_tmp_files+=("$tmp_sig" "$tmp_tar")
+    rc=0
+    curl -fsSL --retry 3 -o "$tmp_sig" "$ALARM_URL.sig" || rc=$?
+    if (( rc == 0 )); then
+      curl -fsSL --retry 3 -o "$tmp_tar" "$ALARM_URL" || rc=$?
+    fi
+    if (( rc == 0 )); then
+      gpgv --keyring "$(realpath "$work/alarm.gpg")" "$tmp_sig" "$tmp_tar" || rc=$?
+    fi
+    if (( rc != 0 )); then
+      rm -f -- "$tmp_sig" "$tmp_tar"
+      flock -u "$alarm_lock_fd"
+      exec {alarm_lock_fd}>&-
+      exit "$rc"
+    fi
+    mv -f "$tmp_sig" "$cache_sig"
+    mv -f "$tmp_tar" "$cache_tar"
+    cache_tmp_files=()
+  fi
+  # Pin verified archive & signature into private $work while holding the cache lock
+  # so a later cache refresh cannot race with verification or extraction (TOCTOU).
+  cp -f -- "$cache_sig" "$work/alarm.tar.gz.sig"
+  ln -f -- "$cache_tar" "$work/alarm.tar.gz" 2>/dev/null || cp -f --reflink=auto -- "$cache_tar" "$work/alarm.tar.gz"
+  flock -u "$alarm_lock_fd"
+  exec {alarm_lock_fd}>&-
 else
-  alarm_tar="$work/alarm.tar.gz"
-  alarm_sig="$work/alarm.tar.gz.sig"
+  curl -fsSL --retry 3 -o "$work/alarm.tar.gz.sig" "$ALARM_URL.sig"
+  curl -fsSL --retry 3 -o "$work/alarm.tar.gz" "$ALARM_URL"
 fi
-if [[ ! -f "$alarm_tar" || ! -f "$alarm_sig" ]]; then
-  tmp_sig="${alarm_sig}.tmp.$$"
-  tmp_tar="${alarm_tar}.tmp.$$"
-  rm -f "$tmp_sig" "$tmp_tar"
-  rc=0
-  curl -fsSL --retry 3 -o "$tmp_sig" "$ALARM_URL.sig" || rc=$?
-  if (( rc == 0 )); then
-    curl -fsSL --retry 3 -o "$tmp_tar" "$ALARM_URL" || rc=$?
-  fi
-  if (( rc == 0 )); then
-    gpgv --keyring "$(realpath "$work/alarm.gpg")" "$tmp_sig" "$tmp_tar" || rc=$?
-  fi
-  if (( rc != 0 )); then
-    rm -f "$tmp_sig" "$tmp_tar"
-    exit "$rc"
-  fi
-  mv -f "$tmp_sig" "$alarm_sig"
-  mv -f "$tmp_tar" "$alarm_tar"
-fi
-gpgv --keyring "$(realpath "$work/alarm.gpg")" "$alarm_sig" "$alarm_tar"
+gpgv --keyring "$(realpath "$work/alarm.gpg")" "$work/alarm.tar.gz.sig" "$work/alarm.tar.gz"
 
 # 5. Extract, configure, pack and clean up under the same uid mapping. Keep host
 # mounts in a shorter-lived private namespace so mkfs never sees /proc or /dev.
@@ -257,7 +286,7 @@ build_image() {
   local root="$work/root"
   mkdir "$root"
   trap 'rm -rf -- "$work/root"' EXIT
-  tar --warning=no-unknown-keyword --numeric-owner --exclude='dev/*' --exclude='./dev/*' -xzpf "$alarm_tar" -C "$root"
+  tar --warning=no-unknown-keyword --numeric-owner --exclude='dev/*' --exclude='./dev/*' -xzpf "$work/alarm.tar.gz" -C "$root"
   mkdir -p "$root"/{dev,proc,run,tmp,build}
   cp -R "$stage/." "$root/build/"
   # PKGBUILD and list files can be checked out as CRLF by Git on Windows.
@@ -324,7 +353,7 @@ build_image() {
   mkfs.ext4 -q -F -L "$ROOTFS_LABEL" -d "$root" "$raw"
 }
 export -f build_image
-export work alarm_tar stage KVER DEFAULT_USER INSTALL_DOCKER CI_JOBS tplg DISABLE_SERVICES
+export work stage KVER DEFAULT_USER INSTALL_DOCKER CI_JOBS tplg DISABLE_SERVICES
 export ROOTFS_LABEL ROOTFS_SIZE DEVICE
 # Pass the password only on stdin, never in the command line or chroot environment.
 export -n DEFAULT_PASS
