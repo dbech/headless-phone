@@ -132,6 +132,8 @@ cleanup() {
   rm -rf -- "$work"
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 stage="$work/stage"
 mkdir -p "$stage/headless-pkgs" "$stage/prebuilt-btop" "$stage/identity" "$stage/packages" "$work/output/pkgs"
 export PYTHONDONTWRITEBYTECODE=1
@@ -243,13 +245,27 @@ if [[ -n "${ALARM_CACHE:-}" && "$ALARM_URL" != file://* ]]; then
     cache_tar="$ALARM_CACHE/ArchLinuxARM-aarch64-${url_hash}.tar.gz"
   fi
   cache_sig="${cache_tar}.sig"
-  lock_file="$ALARM_CACHE/.alarm-cache.lock"
-  exec {alarm_lock_fd}>"$lock_file"
+  # Lock the cache directory itself via a read-only fd (avoids creating or truncating a lock file).
+  exec {alarm_lock_fd}<"$ALARM_CACHE"
   flock "$alarm_lock_fd"
-  if [[ ! -f "$cache_tar" || ! -f "$cache_sig" ]]; then
+  cache_valid=0
+  if [[ -f "$cache_tar" && -f "$cache_sig" ]]; then
+    # Copy unconditionally (--reflink=auto for instant COW) into private $work so an in-place
+    # cache write cannot mutate the archive between gpgv verification and tar extraction.
+    cp -f -- "$cache_sig" "$work/alarm.tar.gz.sig"
+    cp -f --reflink=auto -- "$cache_tar" "$work/alarm.tar.gz"
+    if gpgv --keyring "$(realpath "$work/alarm.gpg")" "$work/alarm.tar.gz.sig" "$work/alarm.tar.gz" >/dev/null 2>&1; then
+      cache_valid=1
+    else
+      echo "WARN: cached Arch Linux ARM archive failed GPG verification; refreshing cache once..." >&2
+      rm -f -- "$work/alarm.tar.gz.sig" "$work/alarm.tar.gz"
+    fi
+  fi
+  if (( cache_valid == 0 )); then
     tmp_sig="$(mktemp "$ALARM_CACHE/.alarm-sig.XXXXXX")"
+    cache_tmp_files+=("$tmp_sig")
     tmp_tar="$(mktemp "$ALARM_CACHE/.alarm-tar.XXXXXX")"
-    cache_tmp_files+=("$tmp_sig" "$tmp_tar")
+    cache_tmp_files+=("$tmp_tar")
     rc=0
     curl -fsSL --retry 3 -o "$tmp_sig" "$ALARM_URL.sig" || rc=$?
     if (( rc == 0 )); then
@@ -260,20 +276,19 @@ if [[ -n "${ALARM_CACHE:-}" && "$ALARM_URL" != file://* ]]; then
     fi
     if (( rc != 0 )); then
       rm -f -- "$tmp_sig" "$tmp_tar"
+      cache_tmp_files=()
       flock -u "$alarm_lock_fd"
-      exec {alarm_lock_fd}>&-
+      exec {alarm_lock_fd}<&-
       exit "$rc"
     fi
+    cp -f -- "$tmp_sig" "$work/alarm.tar.gz.sig"
+    cp -f --reflink=auto -- "$tmp_tar" "$work/alarm.tar.gz"
     mv -f "$tmp_sig" "$cache_sig"
     mv -f "$tmp_tar" "$cache_tar"
     cache_tmp_files=()
   fi
-  # Pin verified archive & signature into private $work while holding the cache lock
-  # so a later cache refresh cannot race with verification or extraction (TOCTOU).
-  cp -f -- "$cache_sig" "$work/alarm.tar.gz.sig"
-  ln -f -- "$cache_tar" "$work/alarm.tar.gz" 2>/dev/null || cp -f --reflink=auto -- "$cache_tar" "$work/alarm.tar.gz"
   flock -u "$alarm_lock_fd"
-  exec {alarm_lock_fd}>&-
+  exec {alarm_lock_fd}<&-
 else
   curl -fsSL --retry 3 -o "$work/alarm.tar.gz.sig" "$ALARM_URL.sig"
   curl -fsSL --retry 3 -o "$work/alarm.tar.gz" "$ALARM_URL"
