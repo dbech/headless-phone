@@ -1508,6 +1508,15 @@ class TestHeadlessMountVendorLifecycle(unittest.TestCase):
                 [],
             )
 
+    def test_ttygs0_getty_does_not_reset_tty_under_console_lock(self) -> None:
+        dropin = (
+            REPO_ROOT / "rootfs" / "overlay" / "etc" / "systemd" / "system"
+            / "serial-getty@ttyGS0.service.d" / "10-no-tty-reset.conf"
+        )
+        raw = dropin.read_bytes()
+        self.assertNotIn(b"\r", raw, "CRLF detected in 10-no-tty-reset.conf")
+        self.assertIn("[Service]\nTTYReset=no\n", raw.decode("utf-8"))
+
     def test_usb_role_service_orders_after_mount_vendor(self) -> None:
         unit_path = REPO_ROOT / "rootfs" / "overlay" / "etc" / "systemd" / "system" / "usb-role.service"
         raw = unit_path.read_bytes()
