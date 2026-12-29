@@ -33,7 +33,7 @@
     "@vitejs/plugin-react": "^4.5.1",
     "jsdom": "^31.3.0",
     "tailwindcss": "^4.1.8",
-    "typescript": "^5.8.3",
+    "typescript": "^7.1.2",
     "vite": "^6.3.5",
     "vitest": "^4.1.12",
     "wrangler": "^4.177.0"
