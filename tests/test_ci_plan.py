@@ -411,19 +411,66 @@ class TestCiPlanScoping(unittest.TestCase):
                 self.assertEqual(p_del["rootfs_devices"], VERIFIED)
                 self.assertEqual(p_del["arch_devices"], arch_verified)
 
-        # YAML variations (quoted/commented id: plan, - id: plan first, post-steps env:, commented job header)
-        # and missing plan step all fail closed cleanly.
+        # YAML variations: quoted/commented/first-key `id: plan` must recognize `checks:plan`
+        # (failing closed on plan edits while still allowing later checks-only edits).
         plan_line = _line_for("id: plan")
+        checks_only_line = _line_for("name: Shell syntax and device profile checks")
+        first_key_text = CI_TEXT.replace(
+            "      - name: Determine build scope\n        id: plan",
+            "      - id: plan\n        name: Determine build scope",
+            1,
+        )
+        for label, mutated_text in (
+            ("quoted-id", CI_TEXT.replace("id: plan", 'id: "plan"', 1)),
+            ("commented-id", CI_TEXT.replace("id: plan", "id: plan # scope", 1)),
+            ("first-key-id", first_key_text),
+        ):
+            with self.subTest(yaml_variant=label):
+                plan_diff = f"@@ -{plan_line},1 +{plan_line},1 @@\n-    old\n+    new\n"
+                sk, ar, aa, _ = ci_plan.classify_ci_workflow_diff(mutated_text, plan_diff)
+                self.assertTrue(sk and ar and aa)
+                # Control: later checks-only edit stays checks-only (proves recognition, not fallback).
+                chk_diff = f"@@ -{checks_only_line},1 +{checks_only_line},1 @@\n-    old\n+    new\n"
+                sk2, ar2, aa2, secs2 = ci_plan.classify_ci_workflow_diff(mutated_text, chk_diff)
+                self.assertEqual((sk2, ar2, aa2, secs2), (False, False, False, ["checks"]))
+
+        # Missing plan step and commented kernel header must fail closed.
         for label, mutated_text, target_lineno in (
-            ("quoted-id", CI_TEXT.replace("id: plan", 'id: "plan"', 1), plan_line),
-            ("commented-id", CI_TEXT.replace("id: plan", "id: plan # scope", 1), plan_line),
             ("missing-plan-step", CI_TEXT.replace("id: plan", "id: build_plan", 1), rel_line),
             ("commented-kernel-header", CI_TEXT.replace("  kernel:\n", "  kernel: # builds\n", 1), _line_for("name: Build kernel, signed modules, DTBs, and DTBO")),
         ):
-            with self.subTest(yaml_variant=label):
+            with self.subTest(fail_closed_variant=label):
                 diff = f"@@ -{target_lineno},1 +{target_lineno},1 @@\n-    old\n+    new\n"
-                shared_k, all_r, all_a, _ = ci_plan.classify_ci_workflow_diff(mutated_text, diff)
-                self.assertTrue(shared_k and all_r and all_a)
+                sk, ar, aa, _ = ci_plan.classify_ci_workflow_diff(mutated_text, diff)
+                self.assertTrue(sk and ar and aa)
+
+        # Inline or block job-level properties added after `checks.steps:` must fail closed.
+        kernel_line = _line_for("  kernel:")
+        for prop_line in (
+            '    env: {GIT_CONFIG_NOSYSTEM: "1"}',
+            "    if: false",
+            "    permissions: read-all",
+            "    defaults: {run: {shell: bash}}",
+        ):
+            with self.subTest(post_steps_prop=prop_line.strip()):
+                lines = CI_TEXT.splitlines()
+                insert_at = kernel_line - 1  # 0-based index right before `  kernel:`
+                mutated = "\n".join(lines[:insert_at] + [prop_line] + lines[insert_at:]) + "\n"
+                diff = f"@@ -{insert_at},0 +{insert_at + 1},1 @@\n+{prop_line}\n"
+                sk, ar, aa, _ = ci_plan.classify_ci_workflow_diff(mutated, diff)
+                self.assertTrue(sk and ar and aa)
+
+        # Inserting a step inside `steps.plan` (splitting its outputs block) must fail closed
+        # both with and without base_ci_text.
+        split_at = _line_for('echo "run_build=${RUN_BUILD}" | tee -a "${GITHUB_OUTPUT}"')
+        lines = CI_TEXT.splitlines()
+        injected = ["      - name: Report build scope", "        run: |"]
+        mutated_split = "\n".join(lines[: split_at - 1] + injected + lines[split_at - 1 :]) + "\n"
+        split_diff = f"@@ -{split_at - 1},0 +{split_at},2 @@\n+{injected[0]}\n+{injected[1]}\n"
+        for base_arg in (None, CI_TEXT):
+            with self.subTest(split_plan_has_base=base_arg is not None):
+                sk, ar, aa, _ = ci_plan.classify_ci_workflow_diff(mutated_split, split_diff, base_ci_text=base_arg)
+                self.assertTrue(sk and ar and aa)
 
         # Malformed hunk fails closed.
         shared_k, all_r, all_a, _ = ci_plan.classify_ci_workflow_diff(CI_TEXT, "@@ bad hunk @@\n")
