@@ -300,7 +300,7 @@ class ArchWorkflowTests(unittest.TestCase):
             tmp="$(mktemp -d)"
             trap 'rm -rf -- "$tmp"' EXIT
             cd "$tmp"
-            export DEVICE=@DEVICE@ INSTALL_DOCKER=0 GITHUB_STEP_SUMMARY="$tmp/summary"
+            export DEVICE=@DEVICE@ INSTALL_DOCKER=0 PACKAGE_SOURCES=true GITHUB_STEP_SUMMARY="$tmp/summary"
             out=out/@DEVICE@/rootfs-arch
             mkdir -p "$out/pkgs" root/{home/admin,etc/headless-phone,etc/pacman.d,usr/bin,usr/local/bin,usr/local/lib,usr/lib/headless-phone,usr/lib/systemd/journald.conf.d,usr/lib/systemd/logind.conf.d,usr/share/pacman/keyrings}
             for f in "$repo"/rootfs/overlay/usr/local/bin/*; do

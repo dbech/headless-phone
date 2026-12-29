@@ -41,9 +41,10 @@ LGA_ONLY_RUNTIMES = frozenset({"lm", "vpu", "gxp"})
 DIFF_KEY_RE = re.compile(r"^([A-Z][A-Z0-9_]*)=")
 HUNK_HEADER_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
 TOP_KEY_RE = re.compile(r"^[a-zA-Z0-9_-]+:")
-JOB_DEF_RE = re.compile(r"^  ([a-zA-Z0-9_-]+):\s*$")
-STEP_ID_RE = re.compile(r"^\s+id:\s*([a-zA-Z0-9_-]+)\s*$")
-STEP_NAME_RE = re.compile(r"^\s+-\s+name:\s*")
+JOB_DEF_RE = re.compile(r"^  ([a-zA-Z0-9_-]+):\s*(?:#.*)?$")
+CHECKS_PROP_RE = re.compile(r"^    ([a-zA-Z0-9_-]+):\s*(?:#.*)?$")
+CHECKS_STEP_START_RE = re.compile(r"^      -\s+")
+STEP_ID_RE = re.compile(r"^\s+(?:-\s+)?id:\s*['\"]?([a-zA-Z0-9_-]+)['\"]?\s*(?:#.*)?$")
 
 DEBIAN_ONLY_PACKAGE_PATHS = frozenset({
     "packages/btop/build-deb.sh",
@@ -206,22 +207,32 @@ def classify_versions_env_diff(diff_text: str | None) -> tuple[set[str], bool, b
     return backends, shared_kernels, False, all_rootfs, extra_rootfs_devices
 
 
-def _map_ci_workflow_lines(ci_text: str) -> tuple[list[str], set[int]]:
+def _map_ci_workflow_lines(ci_text: str) -> tuple[list[str], set[int], set[str], bool, bool]:
     """Map 1-based line numbers in ci.yml to owning top-level job names (or '<top>'),
-    plus the set of 1-based line numbers inside the `checks` job's header/outputs
-    or `id: plan` step."""
+    plus the set of protected `checks:plan` lines (all job-level `checks` properties
+    before/after `steps:`, and all `checks` steps up through the end of `id: plan`).
+
+    Returns `(owners, plan_lines, seen_jobs, saw_plan_step, saw_unknown_job_syntax)`.
+    """
     lines = ci_text.splitlines()
     owners: list[str] = ["<top>"] * (len(lines) + 1)
     in_jobs = False
     cur_job = "<top>"
+    seen_jobs: set[str] = set()
+    saw_unknown_job_syntax = False
     plan_lines: set[int] = set()
     in_checks_steps = False
+    checks_start_line: int | None = None
     cur_step_start: int | None = None
     cur_step_is_plan = False
+    saw_plan_step = False
+    plan_step_end: int | None = None
 
     def _flush_step(end_line: int) -> None:
-        nonlocal cur_step_start, cur_step_is_plan
+        nonlocal cur_step_start, cur_step_is_plan, saw_plan_step, plan_step_end
         if cur_step_is_plan and cur_step_start is not None:
+            saw_plan_step = True
+            plan_step_end = end_line
             plan_lines.update(range(cur_step_start, end_line + 1))
         cur_step_start = None
         cur_step_is_plan = False
@@ -229,7 +240,7 @@ def _map_ci_workflow_lines(ci_text: str) -> tuple[list[str], set[int]]:
     for idx, line in enumerate(lines, start=1):
         stripped = line.strip()
         if not in_jobs:
-            if line == "jobs:":
+            if re.match(r"^jobs:\s*(?:#.*)?$", line):
                 in_jobs = True
             owners[idx] = "<top>"
             continue
@@ -240,29 +251,44 @@ def _map_ci_workflow_lines(ci_text: str) -> tuple[list[str], set[int]]:
             in_checks_steps = False
             owners[idx] = "<top>"
             continue
-        jm = JOB_DEF_RE.match(line)
-        if jm:
-            _flush_step(idx - 1)
-            cur_job = jm.group(1)
-            in_checks_steps = False
+        # Detect any 2-space job-level line under `jobs:` (including commented headers).
+        if line.startswith("  ") and len(line) > 2 and not line[2].isspace() and not stripped.startswith("#"):
+            jm = JOB_DEF_RE.match(line)
+            if jm:
+                _flush_step(idx - 1)
+                cur_job = jm.group(1)
+                seen_jobs.add(cur_job)
+                in_checks_steps = False
+                if cur_job == "checks" and checks_start_line is None:
+                    checks_start_line = idx
+            else:
+                saw_unknown_job_syntax = True
         owners[idx] = cur_job
         if cur_job == "checks":
-            if not in_checks_steps:
-                if line == "    steps:":
+            pm = CHECKS_PROP_RE.match(line)
+            if pm:
+                _flush_step(idx - 1)
+                if pm.group(1) == "steps":
                     in_checks_steps = True
                 else:
-                    # Changes to checks job metadata or `outputs:` can affect downstream jobs.
+                    # Any job-level property (outputs:, env:, if:, etc.) before or after steps: is protected.
+                    in_checks_steps = False
                     plan_lines.add(idx)
-            elif STEP_NAME_RE.match(line):
-                _flush_step(idx - 1)
-                cur_step_start = idx
-                cur_step_is_plan = False
+            elif not in_checks_steps:
+                plan_lines.add(idx)
             else:
+                if CHECKS_STEP_START_RE.match(line):
+                    _flush_step(idx - 1)
+                    cur_step_start = idx
+                    cur_step_is_plan = False
                 sm = STEP_ID_RE.match(line)
                 if sm and sm.group(1) == "plan":
                     cur_step_is_plan = True
     _flush_step(len(lines))
-    return owners, plan_lines
+    # Protect every step prior to (and including) `id: plan` (e.g. `actions/checkout` fetch-depth: 0).
+    if saw_plan_step and checks_start_line is not None and plan_step_end is not None:
+        plan_lines.update(range(checks_start_line, plan_step_end + 1))
+    return owners, plan_lines, seen_jobs, saw_plan_step, saw_unknown_job_syntax
 
 
 def classify_ci_workflow_diff(
@@ -273,17 +299,20 @@ def classify_ci_workflow_diff(
 
     Returns `(shared_kernels, all_rootfs, all_arch, touched_sections)`.
     Fails closed (`shared_kernels=True, all_rootfs=True, all_arch=True`) when the
-    diff/file is unavailable, unparseable, deletes structural job/top-level lines,
-    touches top-level workflow config, touches `kernel`, touches the `checks`
-    header/outputs/`id: plan` step, or touches an unknown job.
+    diff/file is unavailable, unparseable, lacks unambiguous `kernel` / `checks:plan`
+    structure, deletes structural job/top-level/`id: plan` lines, touches top-level
+    workflow config, touches `kernel`, touches `checks` metadata/pre-plan/plan lines,
+    or touches an unknown job.
     """
     if ci_text is None or diff_text is None:
         return True, True, True, ["<unclassified>"]
 
-    owners, plan_lines = _map_ci_workflow_lines(ci_text)
+    owners, plan_lines, seen_jobs, saw_plan_step, saw_unknown_job_syntax = _map_ci_workflow_lines(ci_text)
     max_line = len(owners) - 1
     if max_line <= 0:
         return True, True, True, ["<empty>"]
+    if saw_unknown_job_syntax or not saw_plan_step or "kernel" not in seen_jobs:
+        return True, True, True, ["<unverified-structure>"]
 
     touched_lines: set[int] = set()
     saw_hunk = False
@@ -310,8 +339,14 @@ def classify_ci_workflow_diff(
                         return True, True, True, ["<oob>"]
         elif line.startswith("-") and not line.startswith("--- "):
             deleted = line[1:]
-            if deleted and (TOP_KEY_RE.match(deleted) or JOB_DEF_RE.match(deleted)):
-                return True, True, True, ["<structural-delete>"]
+            if deleted:
+                if TOP_KEY_RE.match(deleted) or JOB_DEF_RE.match(deleted):
+                    return True, True, True, ["<structural-delete>"]
+                if deleted.startswith("  ") and len(deleted) > 2 and not deleted[2].isspace() and not deleted.lstrip().startswith("#"):
+                    return True, True, True, ["<structural-delete>"]
+                sm = STEP_ID_RE.match(deleted)
+                if sm and sm.group(1) == "plan":
+                    return True, True, True, ["<plan-id-delete>"]
 
     if not saw_hunk:
         # Empty diff (e.g. mode-only) or missing hunk markers -> fail closed safely.
@@ -592,6 +627,14 @@ def classify_changed_files_full(
             if arch_verified:
                 arch_set.update(arch_verified)
                 add_reason(f".github/actions/build-rootfs-arch/: Arch rootfs-only for {arch_verified}")
+            continue
+        if path.startswith(".github/actions/"):
+            targets = rep_devices if is_pr else verified_devices
+            kernel_set.update(targets)
+            rootfs_set.update(verified_devices)
+            if arch_verified:
+                arch_set.update(arch_verified)
+            add_reason(f"{path}: shared GitHub action -> kernel {targets} + all verified rootfs")
             continue
         if path == ".github/workflows/ci.yml":
             shared_k, all_r, all_a, sections = classify_ci_workflow_diff(ci_yml_text, ci_yml_diff)

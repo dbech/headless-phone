@@ -172,7 +172,7 @@ runs:
         test -s "SOURCES-AND-LICENSES-rootfs-${DEVICE}-arch.txt"
         test -s "pacman-manifest-${DEVICE}-arch.tsv"
         test ! -e "headless-phone-system-${DEVICE}-arch.tar.zst"
-        if [[ "${PACKAGE_SOURCES:-true}" == "true" ]]; then
+        if [[ "${PACKAGE_SOURCES:-false}" == "true" ]]; then
           shopt -s nullglob
           arch_src_tars=(rootfs-arch-source-"${DEVICE}"*.tar)
           test "${#arch_src_tars[@]}" -gt 0
@@ -321,7 +321,7 @@ runs:
         rm -rf "${DEST}"
         mkdir -p "${DEST}"
         cd "out/${DEVICE}/rootfs-arch"
-        if [[ "${PACKAGE_SOURCES:-true}" == "true" ]]; then
+        if [[ "${PACKAGE_SOURCES:-false}" == "true" ]]; then
           mkdir -p "${DEST}/pkgs"
           arch_src_tars=(rootfs-arch-source-"${DEVICE}"*.tar)
           test "${#arch_src_tars[@]}" -gt 0
