@@ -1914,14 +1914,6 @@ jobs:
           rm -rf "${GPG_WORK_DIR}"
           unset GNUPGHOME
 
-          # Preserve Debian btop recipe digest in R2 so --prune never drops it.
-          LC_ALL=C sha256sum \
-            packages/btop/VERSIONS.env \
-            packages/btop/build-deb.sh \
-            packages/btop/src/btop_pixel.hpp \
-            packages/btop/patches/*.patch \
-            | sha256sum | awk '{print $1}' > "${PWD}/site-release-apt/btop-recipe.sha256"
-
           INRELEASE_SHA256="$(sha256sum "${PWD}/site-release-apt/dists/trixie/InRelease" | awk '{print $1}')"
           python3 apt/publish_r2.py \
             --source-dir "${PWD}/site-release-apt" \

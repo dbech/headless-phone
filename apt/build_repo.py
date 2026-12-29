@@ -778,6 +778,57 @@ def _http_get_bytes(url: str, *, max_bytes: int, timeout: float = 30.0, cache_bu
         raise RuntimeError(f"network error fetching {url}: {exc.reason}") from exc
 
 
+def _parse_recipe_digest_args(raw_items: list[str]) -> dict[str, str]:
+    digests: dict[str, str] = {}
+    for item in raw_items:
+        raw = item.strip()
+        if not raw or "=" not in raw:
+            raise ValueError(f"invalid recipe digest specifier {item!r}: expected pkg=sha256")
+        pkg, sha = raw.split("=", 1)
+        pkg = pkg.strip()
+        sha = sha.strip().lower()
+        if not pkg or not _SAFE_TOKEN_RE.match(pkg) or not _SHA256_HEX_RE.match(sha):
+            raise ValueError(f"invalid recipe digest specifier {item!r}: expected pkg=64-hex-sha256")
+        if pkg in digests and digests[pkg] != sha:
+            raise ValueError(f"conflicting recipe digests for package {pkg!r}")
+        digests[pkg] = sha
+    return digests
+
+
+def _matches_package_selector(selectors: set[str], pkg: str, ver: str) -> bool:
+    return pkg in selectors or f"{pkg}={ver}" in selectors
+
+
+def _parse_recipe_manifest_bytes(raw: bytes, *, source_label: str) -> dict[tuple[str, str, str], tuple[str, str]]:
+    """Strictly parse recipe-manifest.json into {(pkg, ver, arch): (deb_sha256, recipe_sha256)}."""
+    doc = json.loads(raw.decode("utf-8"))
+    if not isinstance(doc, dict) or doc.get("schema_version") != 1:
+        raise RuntimeError(f"malformed {source_label}: expected schema_version=1 JSON object")
+    entries = doc.get("packages")
+    if not isinstance(entries, list):
+        raise RuntimeError(f"malformed {source_label}: packages must be a list")
+    out: dict[tuple[str, str, str], tuple[str, str]] = {}
+    for item in entries:
+        if not isinstance(item, dict):
+            raise RuntimeError(f"malformed {source_label}: package entry must be an object")
+        pkg = str(item.get("package", "")).strip()
+        ver = str(item.get("version", "")).strip()
+        arch = str(item.get("arch", "")).strip()
+        deb_sha = str(item.get("sha256", "")).strip().lower()
+        if not (pkg and ver and arch and _SHA256_HEX_RE.match(deb_sha)):
+            raise RuntimeError(f"invalid entry in {source_label}: {item!r}")
+        r_raw = item.get("recipe_sha256")
+        if r_raw is not None:
+            r_sha = str(r_raw).strip().lower()
+            if not _SHA256_HEX_RE.match(r_sha):
+                raise RuntimeError(f"invalid recipe_sha256 in {source_label}: {item!r}")
+            coord = (pkg, ver, arch)
+            if coord in out and out[coord] != (deb_sha, r_sha):
+                raise RuntimeError(f"conflicting recipe-manifest entries for {coord} in {source_label}")
+            out[coord] = (deb_sha, r_sha)
+    return out
+
+
 def fetch_verified_live_repo(
     *,
     repo_url: str,
@@ -789,6 +840,8 @@ def fetch_verified_live_repo(
     retain_by_hash_generations: int = 2,
     require_unexpired: bool = False,
     allow_by_hash_recovery: bool = False,
+    only_packages: set[str] | None = None,
+    require_recipe_digests: dict[str, str] | None = None,
     timeout: float = 30.0,
 ) -> dict[str, Any]:
     """Fail-closed fetch and cryptographic authentication of a live published APT repo.
@@ -796,15 +849,21 @@ def fetch_verified_live_repo(
     Authenticates:
       1. dists/<suite>/InRelease against committed public_key (VALIDSIG fingerprint match)
       2. dists/<suite>/<component>/binary-<arch>/{Packages,Packages.gz,Packages.xz,Release}
+         (and recipe-manifest.json when listed in signed Release)
          against the signed Release SHA256 and SHA512 checksums
-      3. Every published .deb listed in Packages against its signed SHA256 and Size
-      4. Up to retain_by_hash_generations prior by-hash generations (self-authenticated
-         by SHA256 + SHA512 content hash)
+      3. Published .deb files listed in Packages against signed SHA256 and Size
+         (filtered to only_packages / require_recipe_digests when provided)
+      4. Up to retain_by_hash_generations prior by-hash generations on full snapshots
+         (self-authenticated by SHA256 + SHA512 content hash)
 
     Populates dest_dir so it can be passed directly to build_repo(--carry-forward-dir,
     --existing-packages, and for signature renewal --deb-dir <dest_dir>/debs).
     """
     base_url = repo_url.rstrip("/")
+    if require_recipe_digests:
+        for req_pkg, req_sha in require_recipe_digests.items():
+            if not req_pkg or not _SAFE_TOKEN_RE.match(req_pkg) or not _SHA256_HEX_RE.match(req_sha):
+                raise ValueError(f"invalid require_recipe_digests entry {req_pkg!r}={req_sha!r}")
     expected_fpr, pub_bytes = validate_and_export_public_key(public_key)
     cb = uuid.uuid4().hex
 
@@ -823,6 +882,9 @@ def fetch_verified_live_repo(
     dest_sha256 = dest_bin / "by-hash" / "SHA256"
     dest_sha512 = dest_bin / "by-hash" / "SHA512"
     dest_debs = dest_dir / "debs"
+    for managed_dir in (dest_bin, dest_debs):
+        if managed_dir.exists():
+            shutil.rmtree(managed_dir)
     dest_sha256.mkdir(parents=True, exist_ok=True)
     dest_sha512.mkdir(parents=True, exist_ok=True)
     dest_debs.mkdir(parents=True, exist_ok=True)
@@ -831,7 +893,13 @@ def fetch_verified_live_repo(
 
     live_gen: list[dict[str, Any]] = []
     packages_bytes: bytes | None = None
-    for fname in ("Packages", "Packages.gz", "Packages.xz", "Release"):
+    recipe_manifest_bytes: bytes | None = None
+    index_names = ["Packages", "Packages.gz", "Packages.xz", "Release"]
+    recipe_rel_key = f"{bin_rel}/recipe-manifest.json"
+    if recipe_rel_key in checksums["sha256"] or recipe_rel_key in checksums["sha512"]:
+        index_names.append("recipe-manifest.json")
+
+    for fname in index_names:
         rel_key = f"{bin_rel}/{fname}"
         if rel_key not in checksums["sha256"] or rel_key not in checksums["sha512"]:
             raise RuntimeError(f"signed Release missing required index entry {rel_key}")
@@ -869,12 +937,26 @@ def fetch_verified_live_repo(
         live_gen.append({"name": fname, "sha256": want_sha256, "sha512": want_sha512, "size": len(blob)})
         if fname == "Packages":
             packages_bytes = blob
+        elif fname == "recipe-manifest.json":
+            recipe_manifest_bytes = blob
 
     assert packages_bytes is not None
     pkg_entries = parse_packages_entries(packages_bytes.decode("utf-8", errors="strict"))
+    recipe_by_coord: dict[tuple[str, str, str], tuple[str, str]] = {}
+    if recipe_manifest_bytes is not None:
+        recipe_by_coord = _parse_recipe_manifest_bytes(
+            recipe_manifest_bytes,
+            source_label=f"signed {recipe_rel_key}",
+        )
 
     fetched_debs: list[dict[str, Any]] = []
     for (pkg, ver, pkg_arch), meta in sorted(pkg_entries.items()):
+        if only_packages is not None and not _matches_package_selector(only_packages, pkg, ver):
+            continue
+        if require_recipe_digests and pkg in require_recipe_digests:
+            rec_info = recipe_by_coord.get((pkg, ver, pkg_arch))
+            if rec_info is None or rec_info[0] != meta["sha256"] or rec_info[1] != require_recipe_digests[pkg]:
+                continue
         rel_fn = meta["filename"]
         want_sha256 = meta["sha256"]
         want_size = meta["size"]
@@ -903,12 +985,11 @@ def fetch_verified_live_repo(
             }
         )
 
-    # Carry forward prior by-hash generations from by-hash-generations.json if published.
-    # HTTP 404 is permitted only when upgrading from a repo published before this manifest existed;
-    # any non-404 error or corrupt content fails closed.
+    # Carry forward prior by-hash generations from by-hash-generations.json on full snapshots.
+    # Selective single-package lookups (`only_packages`) skip prior by-hash history.
     generations: list[list[dict[str, Any]]] = [live_gen]
     max_fetch_gens = 1 + max(retain_by_hash_generations, 0)
-    if max_fetch_gens > 1:
+    if only_packages is None and max_fetch_gens > 1:
         hist_url = f"{base_url}/dists/{suite}/{bin_rel}/by-hash-generations.json"
         hist_fetch_url = f"{hist_url}?cb={urllib.parse.quote(cb, safe='')}" if hist_url.startswith(("http://", "https://")) else hist_url
         req = urllib.request.Request(
@@ -987,9 +1068,24 @@ def fetch_verified_live_repo(
         "arch": arch,
         "key_fingerprint": expected_fpr,
         "packages_file": str(dest_bin / "Packages"),
+        "recipe_manifest_file": str(dest_bin / "recipe-manifest.json") if recipe_manifest_bytes is not None else None,
         "debs": fetched_debs,
         "retained_by_hash_generations": len(generations),
     }
+
+
+def _load_prior_recipe_manifest(
+    carry_forward_dir: pathlib.Path,
+    *,
+    suite: str,
+    bin_rel: str,
+) -> dict[tuple[str, str, str, str], str]:
+    """Load previously signed {(pkg, ver, arch, deb_sha256): recipe_sha256} entries if present."""
+    src_path = carry_forward_dir / "dists" / suite / bin_rel / "recipe-manifest.json"
+    if not src_path.is_file():
+        return {}
+    by_coord = _parse_recipe_manifest_bytes(src_path.read_bytes(), source_label=str(src_path))
+    return {(pkg, ver, arch, deb_sha): r_sha for (pkg, ver, arch), (deb_sha, r_sha) in by_coord.items()}
 
 
 def _generation_key(gen: list[dict[str, Any]]) -> tuple[tuple[str, str], ...]:
@@ -1087,6 +1183,7 @@ def build_repo(
     gpg_passphrase_file: pathlib.Path | None = None,
     existing_packages_files: list[pathlib.Path] | None = None,
     carry_forward_dir: pathlib.Path | None = None,
+    recipe_digests: dict[str, str] | None = None,
     retain_by_hash_generations: int = 2,
     max_kernel_versions: int = 0,
     sign: bool = True,
@@ -1238,12 +1335,58 @@ def build_repo(
         by_hash_sha256.mkdir(parents=True, exist_ok=True)
         by_hash_sha512.mkdir(parents=True, exist_ok=True)
 
+        # Preserve immutable previously signed (package, version, arch, sha256) -> recipe_sha256
+        # mappings across renewals and subsequent publishes; only attach caller-supplied
+        # recipe_digests to newly published (or not-yet-attested) input coordinates.
+        prior_recipes: dict[tuple[str, str, str, str], str] = {}
+        if carry_forward_dir is not None:
+            prior_recipes = _load_prior_recipe_manifest(
+                carry_forward_dir,
+                suite=suite,
+                bin_rel=bin_rel,
+            )
+        recipe_entries: list[dict[str, Any]] = []
+        for p in arch_pkgs:
+            r_entry: dict[str, Any] = {
+                "package": p["package"],
+                "version": p["version"],
+                "arch": p["arch"],
+                "filename": p["rel_filename"],
+                "sha256": p["sha256"],
+                "size": p["size"],
+            }
+            prior_rsha = prior_recipes.get((p["package"], p["version"], p["arch"], p["sha256"]))
+            if prior_rsha is not None:
+                r_entry["recipe_sha256"] = prior_rsha
+            elif (
+                recipe_digests
+                and (p["package"], p["version"], p["arch"]) in input_coords
+                and p["package"] in recipe_digests
+            ):
+                r_entry["recipe_sha256"] = recipe_digests[p["package"]]
+            recipe_entries.append(r_entry)
+
+        recipe_manifest_bytes = (
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "suite": suite,
+                    "component": component,
+                    "arch": arch,
+                    "packages": recipe_entries,
+                },
+                indent=2,
+            )
+            + "\n"
+        ).encode("utf-8")
+
         current_gen: list[dict[str, Any]] = []
         for fname, content in (
             ("Packages", packages_bytes),
             ("Packages.gz", packages_gz),
             ("Packages.xz", packages_xz),
             ("Release", comp_release),
+            ("recipe-manifest.json", recipe_manifest_bytes),
         ):
             (bin_dir / fname).write_bytes(content)
             h = compute_hashes(content)
@@ -1349,6 +1492,24 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="With --fetch-live-url, recover mutable Phase-2 index skew from signed InRelease by-hash blobs (for publisher jobs)",
     )
+    parser.add_argument(
+        "--package",
+        action="append",
+        default=[],
+        help="With --fetch-live-url, selectively fetch only the named package (pkg or pkg=version; repeatable) and skip prior by-hash history",
+    )
+    parser.add_argument(
+        "--require-recipe-digest",
+        action="append",
+        default=[],
+        help="With --fetch-live-url, only download a package if InRelease-signed recipe-manifest.json matches pkg=sha256 (repeatable)",
+    )
+    parser.add_argument(
+        "--recipe-digest",
+        action="append",
+        default=[],
+        help="Record canonical pkg=sha256 recipe digest for input packages in InRelease-signed recipe-manifest.json (repeatable)",
+    )
     parser.add_argument("--deb", action="append", default=[], help="Path to a .deb package (repeatable)")
     parser.add_argument("--deb-dir", type=pathlib.Path, default=None, help="Directory to scan recursively for *.deb")
     parser.add_argument("--output-dir", type=pathlib.Path, required=True, help="Output directory (built APT repo, or snapshot dir for --fetch-live-url)")
@@ -1376,6 +1537,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.fetch_live_url:
         if args.public_key is None:
             parser.error("--public-key is required with --fetch-live-url")
+        only_pkgs = {p.strip() for p in args.package if p.strip()} or None
+        req_recipes = _parse_recipe_digest_args(args.require_recipe_digest) if args.require_recipe_digest else None
         res = fetch_verified_live_repo(
             repo_url=args.fetch_live_url,
             public_key=args.public_key,
@@ -1386,6 +1549,8 @@ def main(argv: list[str] | None = None) -> int:
             retain_by_hash_generations=args.retain_by_hash_generations,
             require_unexpired=args.require_unexpired,
             allow_by_hash_recovery=args.recover_from_by_hash,
+            only_packages=only_pkgs,
+            require_recipe_digests=req_recipes,
         )
         print(
             f"[apt-fetch-live] verified {res['repo_url']} "
@@ -1400,6 +1565,7 @@ def main(argv: list[str] | None = None) -> int:
     if not debs:
         parser.error("provide at least one --deb or --deb-dir containing .deb files")
 
+    recipe_digests = _parse_recipe_digest_args(args.recipe_digest) if args.recipe_digest else None
     res = build_repo(
         deb_paths=debs,
         output_dir=args.output_dir,
@@ -1414,6 +1580,7 @@ def main(argv: list[str] | None = None) -> int:
         gpg_passphrase_file=args.gpg_passphrase_file,
         existing_packages_files=[pathlib.Path(p) for p in args.existing_packages],
         carry_forward_dir=args.carry_forward_dir,
+        recipe_digests=recipe_digests,
         retain_by_hash_generations=args.retain_by_hash_generations,
         max_kernel_versions=args.max_kernel_versions,
         sign=not args.unsigned,

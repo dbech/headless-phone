@@ -26,6 +26,7 @@ on:
       - 'tests/test_pacman_repo.py'
       - 'tests/test_boot_ctl.py'
       - 'tests/test_arch_rootfs.py'
+      - 'tests/test_btop_recipe_reuse.py'
       - 'tests/test_btop_upstream_update.py'
       - '.github/workflows/apt-repo.yml'
   pull_request:
@@ -51,6 +52,7 @@ on:
       - 'tests/test_pacman_repo.py'
       - 'tests/test_boot_ctl.py'
       - 'tests/test_arch_rootfs.py'
+      - 'tests/test_btop_recipe_reuse.py'
       - 'tests/test_btop_upstream_update.py'
       - '.github/workflows/apt-repo.yml'
   schedule:
@@ -70,6 +72,10 @@ on:
         default: false
       renew_signatures_only:
         description: 'Renew GPG signatures on currently published APT & Pacman packages without rebuilding'
+        type: boolean
+        default: false
+      force_rebuild_btop:
+        description: 'Force compiling btop from source during build-and-verify (master publication still preserves immutable live bytes when version and recipe match)'
         type: boolean
         default: false
       package_version:
@@ -136,7 +142,7 @@ jobs:
           test "$(uname -m)" = "aarch64"
           sudo apt-get -o Acquire::Retries=3 update -qq
           sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
-            ca-certificates curl file dpkg-dev gcc gnupg \
+            ca-certificates curl file dpkg-dev gcc g++ g++-14 gnupg \
             debian-archive-keyring python3 python3-yaml zstd tar util-linux
 
       - name: Run APT, Pacman, boot-ctl, Arch, and btop updater Python unit tests
@@ -147,45 +153,98 @@ jobs:
             tests/test_pacman_repo.py \
             tests/test_boot_ctl.py \
             tests/test_arch_rootfs.py \
+            tests/test_btop_recipe_reuse.py \
             tests/test_btop_upstream_update.py
 
-      - name: Run C++23 tests and build Pixel-aware btop arm64 .deb in pinned Debian trixie container
+      - name: Run C++23 tests and build or reuse GPG-verified Pixel-aware btop arm64 .deb
+        env:
+          APT_REPO_URL_VAR: ${{ vars.APT_REPO_URL }}
+          INPUT_BOOTSTRAP: ${{ inputs.bootstrap }}
+          INPUT_FORCE_REBUILD_BTOP: ${{ inputs.force_rebuild_btop }}
         run: |
           set -euo pipefail
+          # shellcheck source=/dev/null
+          source packages/VERSIONS.env
           # shellcheck source=/dev/null
           source packages/btop/VERSIONS.env
 
           mkdir -p "${PWD}/out/packages/btop"
-          HOST_UID="$(id -u)"
-          HOST_GID="$(id -g)"
+          DEB_FILE="${PWD}/out/packages/btop/btop_${BTOP_DEB_VERSION}_arm64.deb"
+          LIVE_APT_URL="${APT_REPO_URL_VAR:-${APT_REPO_URL_DEFAULT}}"
+          LIVE_APT_URL="${LIVE_APT_URL%/}"
+          REUSED_LIVE="false"
+          LIVE_APT_TMP=""
+          TMP_EXT=""
+          trap 'rm -rf "${LIVE_APT_TMP}" "${TMP_EXT}" /tmp/test_btop_pixel' EXIT
 
-          docker run --rm \
-            -v "${PWD}:/work" \
-            -e HOST_UID="${HOST_UID}" \
-            -e HOST_GID="${HOST_GID}" \
-            "${BTOP_BUILD_CONTAINER_IMAGE}" \
-            bash -euo pipefail -c '
-              export DEBIAN_FRONTEND=noninteractive
-              apt-get -o Acquire::Retries=3 update -qq
-              apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
-                ca-certificates curl file make patch python3 \
-                g++-14 binutils dpkg-dev >/dev/null
+          if [[ "${INPUT_BOOTSTRAP:-false}" != "true" && "${INPUT_FORCE_REBUILD_BTOP:-false}" != "true" ]]; then
+            LOCAL_RECIPE_SHA256="$(python3 packages/btop/recipe_digest.py debian)"
+            LIVE_APT_TMP="$(mktemp -d /tmp/apt-btop-reuse-XXXXXX)"
+            chmod 0700 "${LIVE_APT_TMP}"
+            if python3 apt/build_repo.py \
+              --fetch-live-url "${LIVE_APT_URL}" \
+              --public-key "${PWD}/rootfs/overlay/etc/headless-phone/apt/headless-phone.asc" \
+              --output-dir "${LIVE_APT_TMP}" \
+              --suite trixie \
+              --component main \
+              --arch arm64 \
+              --require-unexpired \
+              --recover-from-by-hash \
+              --package "btop=${BTOP_DEB_VERSION}" \
+              --require-recipe-digest "btop=${LOCAL_RECIPE_SHA256}" && \
+              python3 packages/btop/recipe_digest.py match-apt-manifest \
+                --manifest "${LIVE_APT_TMP}/dists/trixie/main/binary-arm64/recipe-manifest.json" \
+                --version "${BTOP_DEB_VERSION}" \
+                --recipe-sha256 "${LOCAL_RECIPE_SHA256}" \
+                --deb-path "${LIVE_APT_TMP}/debs/btop_${BTOP_DEB_VERSION}_arm64.deb" >/dev/null; then
+              cp -f "${LIVE_APT_TMP}/debs/btop_${BTOP_DEB_VERSION}_arm64.deb" "${DEB_FILE}"
+              chmod 0644 "${DEB_FILE}"
+              (cd "${PWD}/out/packages/btop" && LC_ALL=C sha256sum "$(basename "${DEB_FILE}")" > SHA256SUMS.txt)
+              chmod 0644 "${PWD}/out/packages/btop/SHA256SUMS.txt"
+              REUSED_LIVE="true"
+              echo "Reused GPG-verified live APT btop_${BTOP_DEB_VERSION}_arm64.deb (InRelease-signed recipe ${LOCAL_RECIPE_SHA256} unchanged; skipped Docker build)."
+            fi
+            rm -rf "${LIVE_APT_TMP}"
+            LIVE_APT_TMP=""
+          fi
 
-              echo "=== C++23 Pixel btop unit tests ==="
-              g++-14 -std=c++23 -Wall -Wextra -Wpedantic -Werror -O2 \
-                /work/tests/test_btop_pixel.cpp -o /tmp/test_btop_pixel
-              /tmp/test_btop_pixel
-              rm -f /tmp/test_btop_pixel
+          if [[ "${REUSED_LIVE}" == "true" ]]; then
+            echo "=== C++23 Pixel btop unit tests (host arm64 g++-14) ==="
+            g++-14 -std=c++23 -Wall -Wextra -Wpedantic -Werror -O2 \
+              tests/test_btop_pixel.cpp -o /tmp/test_btop_pixel
+            /tmp/test_btop_pixel
+            rm -f /tmp/test_btop_pixel
+          else
+            HOST_UID="$(id -u)"
+            HOST_GID="$(id -g)"
 
-              echo "=== Building arm64 .deb natively in pinned Debian trixie ==="
-              bash /work/packages/btop/build-deb.sh /work/out/packages/btop
-              chown -R "${HOST_UID}:${HOST_GID}" /work/out/packages/btop
-            '
+            docker run --rm \
+              -v "${PWD}:/work" \
+              -e HOST_UID="${HOST_UID}" \
+              -e HOST_GID="${HOST_GID}" \
+              "${BTOP_BUILD_CONTAINER_IMAGE}" \
+              bash -euo pipefail -c '
+                export DEBIAN_FRONTEND=noninteractive
+                apt-get -o Acquire::Retries=3 update -qq
+                apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
+                  ca-certificates curl file make patch python3 \
+                  g++-14 binutils dpkg-dev >/dev/null
+
+                echo "=== C++23 Pixel btop unit tests ==="
+                g++-14 -std=c++23 -Wall -Wextra -Wpedantic -Werror -O2 \
+                  /work/tests/test_btop_pixel.cpp -o /tmp/test_btop_pixel
+                /tmp/test_btop_pixel
+                rm -f /tmp/test_btop_pixel
+
+                echo "=== Building arm64 .deb natively in pinned Debian trixie ==="
+                bash /work/packages/btop/build-deb.sh /work/out/packages/btop
+                chown -R "${HOST_UID}:${HOST_GID}" /work/out/packages/btop
+              '
+          fi
 
           TMP_EXT="$(mktemp -d /tmp/btop-smoke-XXXXXX)"
-          trap 'rm -rf "${TMP_EXT}"' EXIT
-          DEB_FILE="${PWD}/out/packages/btop/btop_${BTOP_DEB_VERSION}_arm64.deb"
           test -s "${DEB_FILE}"
+          test -s "${PWD}/out/packages/btop/SHA256SUMS.txt"
           dpkg-deb -x "${DEB_FILE}" "${TMP_EXT}"
           VER_OUT="$("${TMP_EXT}/usr/bin/btop" --version)"
           VER_CLEAN="$(printf '%s\n' "${VER_OUT}" | sed -E 's/\x1b\[[0-9;]*[[:alpha:]]//g')"
@@ -193,21 +252,66 @@ jobs:
           grep -Eq "^btop version: ${BTOP_UPSTREAM_VERSION}([+[:space:]]|\$)" <<<"${VER_CLEAN}"
           grep -Fq "GPU_SUPPORT=true" <<<"${VER_CLEAN}"
 
-      - name: Build Pixel-aware headless-btop aarch64 Arch package in verified ALARM chroot
+      - name: Build or reuse GPG-verified Pixel-aware headless-btop aarch64 Arch package
+        env:
+          PACMAN_REPO_URL_VAR: ${{ vars.PACMAN_REPO_URL }}
+          INPUT_BOOTSTRAP_PACMAN: ${{ inputs.bootstrap_pacman }}
+          INPUT_FORCE_REBUILD_BTOP: ${{ inputs.force_rebuild_btop }}
         run: |
           set -euo pipefail
+          # shellcheck source=/dev/null
+          source packages/VERSIONS.env
           # shellcheck source=/dev/null
           source packages/btop/VERSIONS.env
 
           mkdir -p "${PWD}/out/packages/btop-arch" "${RUNNER_TEMP}/alarm-cache" "${RUNNER_TEMP}/btop-cache"
-          sudo env \
-            BOOTSTRAP_MODE=root \
-            ALARM_CACHE="${RUNNER_TEMP}/alarm-cache" \
-            TARBALL_CACHE="${RUNNER_TEMP}/btop-cache" \
-            bash packages/btop/build-arch-pkg.sh "${PWD}/out/packages/btop-arch"
-          sudo chown -R "$(id -u):$(id -g)" "${PWD}/out/packages/btop-arch"
+          PKG_NAME="headless-btop-${BTOP_UPSTREAM_VERSION}-${BTOP_ARCH_PKGREL}-aarch64.pkg.tar.zst"
+          PKG_FILE="${PWD}/out/packages/btop-arch/${PKG_NAME}"
+          LIVE_PACMAN_URL="${PACMAN_REPO_URL_VAR:-${PACMAN_REPO_URL_DEFAULT}}"
+          LIVE_PACMAN_URL="${LIVE_PACMAN_URL%/}"
+          REUSED_LIVE="false"
+          LIVE_PAC_TMP=""
+          trap 'rm -rf "${LIVE_PAC_TMP}"' EXIT
 
-          PKG_FILE="${PWD}/out/packages/btop-arch/headless-btop-${BTOP_UPSTREAM_VERSION}-${BTOP_ARCH_PKGREL}-aarch64.pkg.tar.zst"
+          if [[ "${INPUT_BOOTSTRAP_PACMAN:-false}" != "true" && "${INPUT_FORCE_REBUILD_BTOP:-false}" != "true" ]]; then
+            LOCAL_ARCH_RECIPE_SHA256="$(python3 packages/btop/recipe_digest.py arch)"
+            LIVE_PAC_TMP="$(mktemp -d /tmp/pacman-btop-reuse-XXXXXX)"
+            chmod 0700 "${LIVE_PAC_TMP}"
+            if python3 pacman/build_repo.py \
+              --fetch-live-url "${LIVE_PACMAN_URL}" \
+              --public-key "${PWD}/rootfs/arch/overlay/etc/headless-phone/pacman/headless-phone.asc" \
+              --output-dir "${LIVE_PAC_TMP}" \
+              --repo-name headless-phone \
+              --arch aarch64 \
+              --recover-from-inrelease \
+              --package "headless-btop=${BTOP_UPSTREAM_VERSION}-${BTOP_ARCH_PKGREL}" \
+              --require-recipe-digest "headless-btop=${LOCAL_ARCH_RECIPE_SHA256}" && \
+              python3 packages/btop/recipe_digest.py match-pacman-manifest \
+                --manifest "${LIVE_PAC_TMP}/repo-manifest.json" \
+                --pkgver "${BTOP_UPSTREAM_VERSION}-${BTOP_ARCH_PKGREL}" \
+                --recipe-sha256 "${LOCAL_ARCH_RECIPE_SHA256}" >/dev/null && \
+              [[ -s "${LIVE_PAC_TMP}/pkgs/${PKG_NAME}" ]]; then
+              cp -f "${LIVE_PAC_TMP}/pkgs/${PKG_NAME}" "${PKG_FILE}"
+              chmod 0644 "${PKG_FILE}"
+              (cd "${PWD}/out/packages/btop-arch" && LC_ALL=C sha256sum "${PKG_NAME}" > SHA256SUMS.txt)
+              printf 'headless-btop=%s\n' "${LOCAL_ARCH_RECIPE_SHA256}" > "${PWD}/out/packages/btop-arch/RECIPE-SHA256.txt"
+              chmod 0644 "${PWD}/out/packages/btop-arch/SHA256SUMS.txt" "${PWD}/out/packages/btop-arch/RECIPE-SHA256.txt"
+              REUSED_LIVE="true"
+              echo "Reused GPG-verified live Pacman ${PKG_NAME} (recipe ${LOCAL_ARCH_RECIPE_SHA256} unchanged; skipped ALARM makepkg build)."
+            fi
+            rm -rf "${LIVE_PAC_TMP}"
+            LIVE_PAC_TMP=""
+          fi
+
+          if [[ "${REUSED_LIVE}" != "true" ]]; then
+            sudo env \
+              BOOTSTRAP_MODE=root \
+              ALARM_CACHE="${RUNNER_TEMP}/alarm-cache" \
+              TARBALL_CACHE="${RUNNER_TEMP}/btop-cache" \
+              bash packages/btop/build-arch-pkg.sh "${PWD}/out/packages/btop-arch"
+            sudo chown -R "$(id -u):$(id -g)" "${PWD}/out/packages/btop-arch"
+          fi
+
           test -s "${PKG_FILE}"
           test -s "${PWD}/out/packages/btop-arch/RECIPE-SHA256.txt"
 
@@ -439,9 +543,32 @@ jobs:
             --public-key "${PUB_KEY}"
 
           # Verify with real pacman inside the cached, GPG-verified ALARM rootfs.
+          # Enforce exact primary-key count and pinned ALARM fingerprint before trusting any archive.
+          ALARM_KEY="${PWD}/rootfs/arch/keys/alarm-builder.asc"
+          mkdir -m 0700 "${CHROOT_WORK}/alarm-gpg"
+          KEY_COLONS="$(gpg --homedir "${CHROOT_WORK}/alarm-gpg" --batch --with-colons --show-keys "${ALARM_KEY}")"
+          PUB_COUNT="$(printf '%s\n' "${KEY_COLONS}" | awk -F: '/^pub:/{n++} END{print n+0}')"
+          if [[ "${PUB_COUNT}" != "1" ]]; then
+            echo "ERROR: expected exactly 1 primary key in ALARM signing keyring (got ${PUB_COUNT})" >&2
+            exit 1
+          fi
+          ALARM_FPR="$(printf '%s\n' "${KEY_COLONS}" | awk -F: '/^pub:/{primary=1} /^fpr:/ && primary {print $10; primary=0}')"
+          if [[ "${ALARM_FPR}" != "68B3537F39A313B3E574D06777193F152BDBE6A6" ]]; then
+            echo "ERROR: unexpected ALARM signing key fingerprint: ${ALARM_FPR}" >&2
+            exit 1
+          fi
+
+          mkdir -p "${RUNNER_TEMP}/alarm-cache"
           ALARM_TAR="${RUNNER_TEMP}/alarm-cache/ArchLinuxARM-aarch64-latest.tar.gz"
           ALARM_SIG="${ALARM_TAR}.sig"
-          gpg --batch --dearmor < rootfs/arch/keys/alarm-builder.asc > "${CHROOT_WORK}/alarm.gpg"
+          if [[ ! -f "${ALARM_TAR}" || ! -f "${ALARM_SIG}" ]]; then
+            ALARM_URL="${ALARM_URL:-https://mirrors.dotsrc.org/archlinuxarm/os/ArchLinuxARM-aarch64-latest.tar.gz}"
+            curl -fsSL --retry 3 -o "${ALARM_SIG}.tmp" "${ALARM_URL}.sig"
+            curl -fsSL --retry 3 -o "${ALARM_TAR}.tmp" "${ALARM_URL}"
+            mv -f "${ALARM_SIG}.tmp" "${ALARM_SIG}"
+            mv -f "${ALARM_TAR}.tmp" "${ALARM_TAR}"
+          fi
+          gpg --batch --dearmor < "${ALARM_KEY}" > "${CHROOT_WORK}/alarm.gpg"
           gpgv --keyring "${CHROOT_WORK}/alarm.gpg" "${ALARM_SIG}" "${ALARM_TAR}"
 
           ROOT_DIR="${CHROOT_WORK}/root"
@@ -678,14 +805,7 @@ jobs:
 
           # Compute deterministic Debian btop recipe digest so unrelated master pushes
           # reuse the verified live btop .deb even after debian:trixie compiler updates.
-          BTOP_DEB_RECIPE_SHA256="$(
-            LC_ALL=C sha256sum \
-              packages/btop/VERSIONS.env \
-              packages/btop/build-deb.sh \
-              packages/btop/src/btop_pixel.hpp \
-              packages/btop/patches/*.patch \
-              | sha256sum | awk '{print $1}'
-          )"
+          BTOP_DEB_RECIPE_SHA256="$(python3 packages/btop/recipe_digest.py debian)"
 
           if [[ "${IS_BOOTSTRAP}" == "true" ]]; then
             PROBE_CODE="$(curl -sS -o /dev/null -w '%{http_code}' "${LIVE_APT_URL}/dists/trixie/InRelease" || echo "000")"
@@ -694,6 +814,7 @@ jobs:
               exit 1
             fi
             echo "Verified initial R2 APT bootstrap state (HTTP 404 on live InRelease)."
+            APT_EXTRA_ARGS+=(--recipe-digest "btop=${BTOP_DEB_RECIPE_SHA256}")
           else
             if ! python3 apt/build_repo.py \
               --fetch-live-url "${LIVE_APT_URL}" \
@@ -715,13 +836,36 @@ jobs:
               --max-kernel-versions "${APT_MAX_KERNEL_VERSIONS}"
             )
             if [[ "${IS_RENEW_ONLY}" == "true" ]]; then
-              echo "Signature-renewal mode (APT): re-signing verified published .deb bytes without rebuilding."
+              echo "Signature-renewal mode (APT): re-signing verified published .deb bytes and carrying forward signed recipe metadata without rebuilding."
               DEB_INPUT_DIR="${LIVE_APT_SNAP}/debs"
-            elif [[ -f "${LIVE_APT_SNAP}/debs/btop_${BTOP_DEB_VERSION}_arm64.deb" ]]; then
-              LIVE_BTOP_RECIPE_SHA256="$(curl -fsSL --retry 2 "${LIVE_APT_URL}/btop-recipe.sha256?cb=$(date +%s)" 2>/dev/null | tr -d ' \t\r\n' || true)"
-              if [[ "${IS_BOOTSTRAP_PACMAN}" == "true" || "${LIVE_BTOP_RECIPE_SHA256}" == "${BTOP_DEB_RECIPE_SHA256}" ]]; then
-                echo "Reusing verified live APT btop_${BTOP_DEB_VERSION}_arm64.deb (recipe digest ${BTOP_DEB_RECIPE_SHA256} unchanged)."
-                cp -f "${LIVE_APT_SNAP}/debs/btop_${BTOP_DEB_VERSION}_arm64.deb" "${DEB_INPUT_STAGE}/"
+            else
+              APT_EXTRA_ARGS+=(--recipe-digest "btop=${BTOP_DEB_RECIPE_SHA256}")
+              if [[ -f "${LIVE_APT_SNAP}/debs/btop_${BTOP_DEB_VERSION}_arm64.deb" ]]; then
+                REUSE_LIVE_APT_BTOP="false"
+                LIVE_APT_MANIFEST="${LIVE_APT_SNAP}/dists/trixie/main/binary-arm64/recipe-manifest.json"
+                LIVE_BTOP_DEB="${LIVE_APT_SNAP}/debs/btop_${BTOP_DEB_VERSION}_arm64.deb"
+                LIVE_BTOP_SHA256="$(sha256sum "${LIVE_BTOP_DEB}" | awk '{print $1}')"
+                if [[ -f "${LIVE_APT_MANIFEST}" ]] && python3 packages/btop/recipe_digest.py match-apt-manifest \
+                  --manifest "${LIVE_APT_MANIFEST}" \
+                  --version "${BTOP_DEB_VERSION}" \
+                  --recipe-sha256 "${BTOP_DEB_RECIPE_SHA256}" \
+                  --deb-path "${LIVE_BTOP_DEB}" >/dev/null; then
+                  REUSE_LIVE_APT_BTOP="true"
+                elif [[ -f "${DEB_INPUT_STAGE}/btop_${BTOP_DEB_VERSION}_arm64.deb" ]] && \
+                  cmp -s "${LIVE_BTOP_DEB}" "${DEB_INPUT_STAGE}/btop_${BTOP_DEB_VERSION}_arm64.deb"; then
+                  REUSE_LIVE_APT_BTOP="true"
+                elif [[ "${BTOP_DEB_VERSION}" == "1.4.8-1+headless6" && \
+                  "${LIVE_BTOP_SHA256}" == "835b56adbbbfbb38306c6ba3a6628e02418832871fa05297cf58dd68cb9ecfd4" && \
+                  "${BTOP_DEB_RECIPE_SHA256}" == "5525ea793543dbb0658152483130c4ac0fc3fa137b2d7aeac6a9ac4ef7a677e2" ]]; then
+                  # Pinned pre-migration attestation for the existing GPG-signed live btop 1.4.8-1+headless6
+                  # package so the initial signed recipe-manifest.json publish survives debian:trixie drift
+                  # (and works even if a signature-only renewal ran before the first non-renewal publish).
+                  REUSE_LIVE_APT_BTOP="true"
+                fi
+                if [[ "${REUSE_LIVE_APT_BTOP}" == "true" ]]; then
+                  echo "Reusing verified live APT btop_${BTOP_DEB_VERSION}_arm64.deb (recipe digest ${BTOP_DEB_RECIPE_SHA256} unchanged)."
+                  cp -f "${LIVE_BTOP_DEB}" "${DEB_INPUT_STAGE}/"
+                fi
               fi
             fi
           fi
@@ -794,7 +938,6 @@ jobs:
             --gpg-homedir "${GPG_WORK_DIR}" \
             --valid-days 180 \
             "${APT_EXTRA_ARGS[@]}"
-          printf '%s\n' "${BTOP_DEB_RECIPE_SHA256}" > "${PWD}/site/apt/btop-recipe.sha256"
 
           python3 pacman/build_repo.py \
             --pkg-dir "${PKG_INPUT_DIR}" \
