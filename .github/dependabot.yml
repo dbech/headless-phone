@@ -9,7 +9,7 @@ updates:
       timezone: "UTC"
     cooldown:
       default-days: 7
-    open-pull-requests-limit: 5
+    open-pull-requests-limit: 2
     labels:
       - "dependencies"
     groups:
@@ -25,12 +25,12 @@ updates:
     directory: "/web"
     schedule:
       interval: "weekly"
-      day: "monday"
+      day: "tuesday"
       time: "06:00"
       timezone: "UTC"
     cooldown:
       default-days: 7
-    open-pull-requests-limit: 8
+    open-pull-requests-limit: 4
     labels:
       - "dependencies"
       - "javascript"
@@ -55,17 +55,52 @@ updates:
           - "@vitejs/*"
         update-types:
           - "major"
+      # Lockstep React framework + React DOM + @types/react* must upgrade together.
+      # Standalone runtime deps (@noble/hashes) and typescript stay individual.
+      web-react-major:
+        applies-to: "version-updates"
+        patterns:
+          - "react"
+          - "react-dom"
+          - "@types/react"
+          - "@types/react-dom"
+        update-types:
+          - "major"
+      web-tailwind-major:
+        applies-to: "version-updates"
+        dependency-type: "development"
+        patterns:
+          - "tailwindcss"
+          - "@tailwindcss/*"
+        update-types:
+          - "major"
+      web-cloudflare-major:
+        applies-to: "version-updates"
+        dependency-type: "development"
+        patterns:
+          - "wrangler"
+          - "@cloudflare/*"
+        update-types:
+          - "major"
+      web-testing-major:
+        applies-to: "version-updates"
+        dependency-type: "development"
+        patterns:
+          - "@testing-library/*"
+          - "jsdom"
+        update-types:
+          - "major"
 
   - package-ecosystem: "npm"
     directory: "/docs-site"
     schedule:
       interval: "weekly"
-      day: "monday"
+      day: "wednesday"
       time: "06:00"
       timezone: "UTC"
     cooldown:
       default-days: 7
-    open-pull-requests-limit: 5
+    open-pull-requests-limit: 3
     labels:
       - "dependencies"
       - "javascript"
@@ -77,17 +112,27 @@ updates:
         update-types:
           - "minor"
           - "patch"
+      # Lockstep Astro + Starlight + @astrojs/check + starlight-links-validator must upgrade together.
+      # Standalone runtime deps (sharp) and typescript stay individual.
+      docs-site-astro-major:
+        applies-to: "version-updates"
+        patterns:
+          - "astro"
+          - "@astrojs/*"
+          - "starlight-*"
+        update-types:
+          - "major"
 
   - package-ecosystem: "npm"
     directory: "/repo-worker"
     schedule:
       interval: "weekly"
-      day: "monday"
+      day: "thursday"
       time: "06:00"
       timezone: "UTC"
     cooldown:
       default-days: 7
-    open-pull-requests-limit: 5
+    open-pull-requests-limit: 3
     labels:
       - "dependencies"
       - "javascript"
@@ -99,3 +144,20 @@ updates:
         update-types:
           - "minor"
           - "patch"
+      repo-worker-vite-major:
+        applies-to: "version-updates"
+        dependency-type: "development"
+        patterns:
+          - "vite"
+          - "vitest"
+          - "@vitejs/*"
+        update-types:
+          - "major"
+      repo-worker-cloudflare-major:
+        applies-to: "version-updates"
+        dependency-type: "development"
+        patterns:
+          - "wrangler"
+          - "@cloudflare/*"
+        update-types:
+          - "major"
