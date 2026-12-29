@@ -102,7 +102,9 @@ jobs:
       arch_pkgrel: ${{ steps.pkgver.outputs.arch_pkgrel }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Resolve deterministic Debian & Arch package versions
         id: pkgver
@@ -522,7 +524,7 @@ jobs:
           echo "Verified ephemeral-signed Pacman repo (btop + system + device pkgs) and real pacman -Sy/-S/-Qkk/-Fy."
 
       - name: Upload built arm64 .deb artifacts
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: apt-packages-arm64
           path: |
@@ -532,7 +534,7 @@ jobs:
           if-no-files-found: error
 
       - name: Upload built aarch64 Arch package artifacts
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: pacman-packages-arm64
           path: |
@@ -559,6 +561,7 @@ jobs:
       )
     runs-on: ubuntu-24.04
     timeout-minutes: 25
+    environment: r2-publish
     concurrency:
       group: r2-package-repos
       queue: max
@@ -566,18 +569,20 @@ jobs:
       contents: read
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Download built arm64 .deb artifacts
         if: needs.build-and-verify.result == 'success'
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: apt-packages-arm64
           path: out/packages
 
       - name: Download built aarch64 Arch package artifacts
         if: needs.build-and-verify.result == 'success'
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: pacman-packages-arm64
           path: out/packages

@@ -27,6 +27,7 @@ import sys
 import tarfile
 import tempfile
 import unittest
+import urllib.parse
 import urllib.request
 import zlib
 from unittest import mock
@@ -3433,7 +3434,7 @@ class TestHeadlessUpdateBootAndPolicies(unittest.TestCase):
             ).encode("utf-8")
 
             def fake_https(url: str, **_kwargs):
-                if "api.github.com" in url:
+                if urllib.parse.urlparse(url).hostname == "api.github.com":
                     return io.BytesIO(rel_json)
                 if url.endswith("SHA256SUMS.txt"):
                     return io.BytesIO(sums_txt)

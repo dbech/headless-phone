@@ -245,7 +245,7 @@ Arch Linux ARM shares the kernel, boot bundle, CLIs, core daemons, `admin` user,
 
 ## Appendix: Pre-Hardware Contributor Handoff Mode
 
-When preparing a branch for a contributor whose physical device is **not** attached yet (modeled on contributor branches `origin/feat/moto-g85-support` for `malmo` and `origin/chore/redmi-pad-se-contribution` for `xun`):
+When preparing a branch for a contributor whose physical device is **not** attached yet (modeled on contributor handoff branch `origin/feat/moto-g85-support` for `malmo`):
 
 1. **Prepare everything verifiable offline:** `devices/<codename>/{device.env,kernel.fragment,modules.boot,patches/,dtbo-*.dts}` (if mainline), `mount-vendor` staging logic, `wlan0` `.link` rules, `packages/btop/` SoC name, `tools/update-firmware.py` `FORBIDDEN_PARTITIONS`, `web/` experimental metadata (`pnpm run sync-devices`), CI `workflow_dispatch` option, and full unit tests.
 2. **Run a real build if the toolchain is available:** Compile the real kernel, DTBs, DTBO `fdtoverlay` merge, and Stage 1 `SHELL_MODE=1` initramfs (`tools/flash.py --dry-run`) before handing off — real builds catch `-Werror`, `DTC_FLAGS`, and DTB probe-order blockers before the contributor touches hardware.

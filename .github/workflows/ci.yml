@@ -91,9 +91,10 @@ jobs:
       package_sources: ${{ steps.plan.outputs.package_sources }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Determine build scope
         id: plan
@@ -373,7 +374,9 @@ jobs:
       AOSP_MKBOOTIMG_COMMIT: d2bb0af5ba6d3198a3e99529c97eda1be0b5a093
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Reclaim runner disk space for Kleaf
         run: |
@@ -1323,7 +1326,7 @@ jobs:
 
       - name: Upload boot bundle artifact
         if: needs.checks.outputs.package_sources == 'true'
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: boot-bundle-${{ matrix.device }}
           path: out/ci/boot-bundle-${{ matrix.device }}
@@ -1333,7 +1336,7 @@ jobs:
 
       - name: Upload kernel build logs
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: kernel-logs-${{ matrix.device }}
           path: out/ci/logs-${{ matrix.device }}
@@ -1364,7 +1367,9 @@ jobs:
       PACKAGE_SOURCES: ${{ needs.checks.outputs.package_sources }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install native ARM64 rootfs build dependencies
         run: |
@@ -1394,7 +1399,7 @@ jobs:
 
       - name: Download boot bundle artifact from kernel job
         if: needs.checks.outputs.package_sources == 'true'
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: boot-bundle-${{ matrix.device }}
           path: out/ci/boot-bundle-${{ matrix.device }}
@@ -2216,7 +2221,7 @@ jobs:
 
       - name: Upload rootfs artifact
         if: needs.checks.outputs.package_sources == 'true'
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: rootfs-${{ matrix.device }}
           path: out/ci/rootfs-${{ matrix.device }}
@@ -2247,7 +2252,9 @@ jobs:
       PACKAGE_SOURCES: ${{ needs.checks.outputs.package_sources }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install native ARM64 Arch rootfs build dependencies
         run: |
@@ -2278,7 +2285,7 @@ jobs:
 
       - name: Download boot bundle artifact from kernel job
         if: needs.checks.outputs.package_sources == 'true'
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: boot-bundle-${{ matrix.device }}
           path: out/ci/boot-bundle-${{ matrix.device }}
@@ -2590,7 +2597,7 @@ jobs:
 
       - name: Upload Arch rootfs artifact
         if: needs.checks.outputs.package_sources == 'true'
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: rootfs-arch-${{ matrix.device }}
           path: out/ci/rootfs-arch-${{ matrix.device }}
@@ -2610,10 +2617,12 @@ jobs:
       contents: write
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Download build artifacts
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: release-artifacts
 
@@ -2898,6 +2907,7 @@ jobs:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     timeout-minutes: 25
+    environment: r2-publish
     concurrency:
       group: r2-package-repos
       queue: max
@@ -2905,10 +2915,12 @@ jobs:
       contents: read
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Download rootfs artifacts (containing built .deb packages)
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: release-artifacts
           pattern: rootfs-*
@@ -3033,6 +3045,7 @@ jobs:
       needs.checks.outputs.run_arch_build == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 25
+    environment: r2-publish
     concurrency:
       group: r2-package-repos
       queue: max
@@ -3040,10 +3053,12 @@ jobs:
       contents: read
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Download Arch rootfs artifacts (containing built .pkg.tar.zst packages)
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: release-arch-artifacts
           pattern: rootfs-arch-*

@@ -859,10 +859,6 @@ def main() -> int:
     if keys:
         cfg["ssh_authorized_keys"] = keys
 
-    if not cfg.get("instance_id"):
-        h = hashlib.sha256(json.dumps(cfg, sort_keys=True).encode()).hexdigest()[:8]
-        cfg["instance_id"] = f"headless-{h}-{uuid.uuid4().hex[:6]}"
-
     files = build_seed(cfg)
     write_seed_dir(args.out, files)
     for name, content in files.items():
