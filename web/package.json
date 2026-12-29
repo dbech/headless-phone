@@ -16,7 +16,7 @@
     "test:browser": "pnpm run build && playwright test"
   },
   "dependencies": {
-    "@noble/hashes": "^1.8.2",
+    "@noble/hashes": "^2.5.1",
     "react": "^19.1.0",
     "react-dom": "^19.1.0"
   },
