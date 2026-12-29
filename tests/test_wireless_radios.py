@@ -1105,6 +1105,41 @@ class TestHeadlessUwb(unittest.TestCase):
         with self.assertRaises(ValueError):
             uwb_mod.parse_uci_device_info_rsp(bad_vendor)
 
+    def test_gs101_shared_aoc_uwb_modules_without_u100_report_no_backend(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            proc_mods = root / "proc_modules"
+            proc_mods.write_text(
+                "aoc_uwb_platform_drv 16384 1 aoc_uwb_service_dev, Live 0x0\n"
+                "aoc_uwb_service_dev 20480 0 - Live 0x0\n",
+                encoding="utf-8",
+            )
+            backend = uwb_mod.detect_uwb_backend(
+                uci_dev=root / "uci",
+                uci_sysfs=root / "sys_uci",
+                ieee802154_dir=root / "ieee802154",
+                proc_modules=proc_mods,
+                calib_dir=root / "uwb",
+                u100_fw=root / "u100FwUpdate.bin",
+                u100_hal=root / "uwb-service",
+            )
+            self.assertEqual(backend, "none")
+
+    def test_mesh_commands_reject_none_backend_without_running_commands(self) -> None:
+        for mesh_cmd in (["mesh-up"], ["mesh-down"]):
+            err_buf = io.StringIO()
+            with (
+                mock.patch.object(uwb_mod, "detect_uwb_backend", return_value="none"),
+                mock.patch.object(uwb_mod.shutil, "which", return_value="/usr/sbin/mock"),
+                mock.patch.object(uwb_mod, "_run") as run_mock,
+                contextlib.redirect_stderr(err_buf),
+            ):
+                rc_mesh = uwb_mod.main(mesh_cmd)
+            self.assertEqual(rc_mesh, 1)
+            self.assertIn("DW3000", err_buf.getvalue())
+            self.assertIn("no UWB", err_buf.getvalue())
+            run_mock.assert_not_called()
+
     def test_u100_uci_and_dw3000_backend_detection_status_and_mesh_guard(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = pathlib.Path(td)
