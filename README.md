@@ -2,7 +2,7 @@
 
 # headless-phone
 
-**Bare-metal Debian 13 (`trixie`) arm64 + Docker directly on repurposed smartphones** — no VM, no emulation, no Android userspace.
+**Bare-metal Linux + Docker directly on repurposed smartphones** — no VM, no emulation, no Android userspace.
 
 Debian is the default on every device. Devices can also support **Arch Linux ARM** on the same kernel and boot images — verified live on **Pixel 6 Pro (`raven`)** and **Pixel 4 (`flame`)**, and experimental on Redmi Pad SE (`xun`).
 
