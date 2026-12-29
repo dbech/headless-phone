@@ -23,6 +23,7 @@ SYSTEM_PKG_PATH=...  DEVICE_PKG_PATH=...  KERNEL_PKG_DIR=...  BTOP_PKG_PATH=...
 PACMAN_REPO_URL=https://repo.headless-phone.funnyhat.club/pacman
 DEFAULT_USER=admin  DEFAULT_PASS=headless  BUILD_WORKDIR=/tmp  CI_JOBS=nproc
 ALARM_URL may point to a mirror or local file:// archive with adjacent .sig.
+ALARM_CACHE may point to a local cache directory for the GPG-verified ALARM tarball & .sig.
 EOF
 }
 
@@ -221,9 +222,34 @@ fingerprint="$(printf '%s\n' "$key_colons" |
 [[ "$fingerprint" == 68B3537F39A313B3E574D06777193F152BDBE6A6 ]] || die "unexpected ALARM signing key"
 gpg --batch --dearmor < "$key" > "$work/alarm.gpg"
 ALARM_URL="${ALARM_URL:-https://mirrors.dotsrc.org/archlinuxarm/os/ArchLinuxARM-aarch64-latest.tar.gz}"
-curl -fsSL --retry 3 -o "$work/alarm.tar.gz.sig" "$ALARM_URL.sig"
-curl -fsSL --retry 3 -o "$work/alarm.tar.gz" "$ALARM_URL"
-gpgv --keyring "$(realpath "$work/alarm.gpg")" "$work/alarm.tar.gz.sig" "$work/alarm.tar.gz"
+if [[ -n "${ALARM_CACHE:-}" ]]; then
+  mkdir -p "${ALARM_CACHE}"
+  alarm_tar="${ALARM_CACHE}/ArchLinuxARM-aarch64-latest.tar.gz"
+  alarm_sig="${alarm_tar}.sig"
+else
+  alarm_tar="$work/alarm.tar.gz"
+  alarm_sig="$work/alarm.tar.gz.sig"
+fi
+if [[ ! -f "$alarm_tar" || ! -f "$alarm_sig" ]]; then
+  tmp_sig="${alarm_sig}.tmp.$$"
+  tmp_tar="${alarm_tar}.tmp.$$"
+  rm -f "$tmp_sig" "$tmp_tar"
+  rc=0
+  curl -fsSL --retry 3 -o "$tmp_sig" "$ALARM_URL.sig" || rc=$?
+  if (( rc == 0 )); then
+    curl -fsSL --retry 3 -o "$tmp_tar" "$ALARM_URL" || rc=$?
+  fi
+  if (( rc == 0 )); then
+    gpgv --keyring "$(realpath "$work/alarm.gpg")" "$tmp_sig" "$tmp_tar" || rc=$?
+  fi
+  if (( rc != 0 )); then
+    rm -f "$tmp_sig" "$tmp_tar"
+    exit "$rc"
+  fi
+  mv -f "$tmp_sig" "$alarm_sig"
+  mv -f "$tmp_tar" "$alarm_tar"
+fi
+gpgv --keyring "$(realpath "$work/alarm.gpg")" "$alarm_sig" "$alarm_tar"
 
 # 5. Extract, configure, pack and clean up under the same uid mapping. Keep host
 # mounts in a shorter-lived private namespace so mkfs never sees /proc or /dev.
@@ -231,7 +257,7 @@ build_image() {
   local root="$work/root"
   mkdir "$root"
   trap 'rm -rf -- "$work/root"' EXIT
-  tar --warning=no-unknown-keyword --numeric-owner --exclude='dev/*' --exclude='./dev/*' -xzpf "$work/alarm.tar.gz" -C "$root"
+  tar --warning=no-unknown-keyword --numeric-owner --exclude='dev/*' --exclude='./dev/*' -xzpf "$alarm_tar" -C "$root"
   mkdir -p "$root"/{dev,proc,run,tmp,build}
   cp -R "$stage/." "$root/build/"
   # PKGBUILD and list files can be checked out as CRLF by Git on Windows.

@@ -980,7 +980,7 @@ for item in sys.argv[9:]:
 PY
 
 # Archive complete signed/built module tree for Phase 2 Debian rootfs.
-tar --zstd -cf "${BOOT_OUT}/modules-${KVER}.tar.zst" -C "${ALL_MOD_ROOT}" lib
+tar -I 'zstd -T0' -cf "${BOOT_OUT}/modules-${KVER}.tar.zst" -C "${ALL_MOD_ROOT}" lib
 
 # Emit SHA256SUMS.txt covering all packed boot images, manifest, and modules archive so
 # both local bundles and CI release bundles pass strict WebUSB inner-checksum verification.
