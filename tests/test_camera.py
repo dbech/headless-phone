@@ -277,7 +277,8 @@ class TestMountAndOwnershipSafety(unittest.TestCase):
     def test_validate_claimable_refuses_unrelated_files(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             d = pathlib.Path(td) / "unrelated"
-            d.mkdir()
+            d.mkdir(mode=0o755)
+            os.chmod(d, 0o755)
             (d / "important.txt").write_text("keep", encoding="utf-8")
             with self.assertRaisesRegex(RuntimeError, "refusing to claim"):
                 cam._validate_claimable_runtime_dir(d)
@@ -285,7 +286,8 @@ class TestMountAndOwnershipSafety(unittest.TestCase):
     def test_teardown_refuses_unmarked_dir_and_preserves_unrelated_files(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             d = pathlib.Path(td) / "mistyped"
-            d.mkdir()
+            d.mkdir(mode=0o755)
+            os.chmod(d, 0o755)
             (d / "notes.txt").write_text("do not delete", encoding="utf-8")
             (d / ".stage-notes").write_text("plain file", encoding="utf-8")
             with mock.patch.object(cam, "_require_root"):
@@ -315,13 +317,16 @@ class TestMountAndOwnershipSafety(unittest.TestCase):
     def test_teardown_removes_owned_artifacts_and_preserves_lock_and_foreign(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             rt = pathlib.Path(td) / "rt"
-            rt.mkdir()
+            rt.mkdir(mode=0o755)
+            os.chmod(rt, 0o755)
             (rt / cam.RUNTIME_MARKER_FILE).write_text(cam.RUNTIME_MARKER_CONTENT, encoding="utf-8")
             lock = rt / ".lock"
             lock.write_text("", encoding="utf-8")
+            os.chmod(lock, 0o600)
             lock_ino = lock.stat().st_ino
             gen = rt / ".runtime.1.2"
-            gen.mkdir()
+            gen.mkdir(mode=0o755)
+            os.chmod(gen, 0o755)
             (gen / cam.GEN_MARKER_FILE).write_text(cam.GEN_MARKER_CONTENT, encoding="utf-8")
             os.symlink(gen.name, rt / "runtime")
             foreign = rt / "keep.txt"
@@ -496,7 +501,10 @@ class TestMountAndOwnershipSafety(unittest.TestCase):
             gen = pathlib.Path(td) / ".runtime.1.2"
             (gen / "bionic").mkdir(parents=True, mode=0o755)
             (gen / "syslib64" / "bootstrap").mkdir(parents=True, mode=0o755)
+            for p in (gen, gen / "bionic", gen / "syslib64", gen / "syslib64" / "bootstrap"):
+                os.chmod(p, 0o755)
             (gen / cam.GEN_MARKER_FILE).write_text(cam.GEN_MARKER_CONTENT, encoding="utf-8")
+            os.chmod(gen / cam.GEN_MARKER_FILE, 0o644)
             for _, fn, mode in cam.BIONIC_FILES:
                 f = gen / "bionic" / fn
                 f.write_bytes(b"ELF")

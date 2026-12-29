@@ -157,7 +157,7 @@ Work through all 7 stages in [`docs/device-parity-checklist.md`](docs/device-par
 
 ### Pre-Merge Verification Commands
 
-Run all relevant checks on **Linux / WSL2** with the zero-skip host dependencies installed (`gpg`, `zstd`, `e2fsprogs` (`mkfs.ext4`, `debugfs`), `tar`, `g++` / `g++-14`, `python3-yaml`, plus `aarch64-linux-gnu-gcc` when cross-compiling `tools/*/build.sh` workers):
+Run all relevant checks on **Linux / WSL2** with the zero-skip host dependencies installed (`gpg`, `zstd`, `e2fsprogs` (`mkfs.ext4`, `debugfs`), `device-tree-compiler`, `tar`, `g++` / `g++-14`, `python3-yaml`, plus `aarch64-linux-gnu-gcc` when cross-compiling `tools/*/build.sh` workers):
 
 ```bash
 # 1. Diff whitespace/conflict check, LF line endings & executable bits (100755) on touched files
@@ -223,7 +223,8 @@ while IFS= read -r f; do
   fi
 done < <(git ls-files 'rootfs/overlay/usr/local/bin/*' 'rootfs/overlay/usr/local/sbin/*')
 python3 -m py_compile "${py_files[@]}"
-umask 022 && python3 -m unittest discover -s tests -p 'test_*.py' -v
+python3 tools/run_tests.py --fail-on-skip --timing
+# (Serial fallback: umask 022 && python3 -m unittest discover -s tests -p 'test_*.py' -v)
 
 # 5. C++23 btop telemetry tests (when touching packages/btop/ or SoC telemetry)
 g++ -std=c++23 -Wall -Wextra -Wpedantic -Werror -O2 tests/test_btop_pixel.cpp -o /tmp/test_btop_pixel && /tmp/test_btop_pixel && rm -f /tmp/test_btop_pixel
@@ -236,5 +237,11 @@ g++ -std=c++23 -Wall -Wextra -Wpedantic -Werror -O2 tests/test_btop_pixel.cpp -o
 #    (first-time setup: cd docs-site && pnpm install --frozen-lockfile)
 (cd docs-site && pnpm run check && pnpm run build)
 ```
+
+### Compute-Conscious Iteration & Local Caches
+
+- **Iterate with targeted test modules, run the full parallel suite before pushing:** During inner edit/review loops, run `python3 tools/run_tests.py tests/test_<area>.py` (1–2 s) rather than repeating the full 800+ test suite on every minor edit; run the full `python3 tools/run_tests.py --fail-on-skip` suite before pushing or requesting final review sign-off.
+- **Reuse local build caches on Linux / WSL2:** Set `TARBALL_CACHE`, `ALARM_CACHE`, and `WASM_BUILD_DIR` to persistent directories outside temporary worktrees when iterating locally, and offload full arm64 rootfs builds to GitHub Actions `workflow_dispatch` (native `ubuntu-24.04-arm`, ~2 min) instead of running `qemu-aarch64` `mmdebstrap` on x86_64 unless actively debugging rootfs assembly.
+- **Batch review fixes:** Group independent review findings into a single fix+verify pass rather than re-running full suites and multi-reviewer rounds per individual nit.
 
 Also cross-compile any modified `tools/*/build.sh` arm64 workers, validate `rootfs/build_system_bundle.py` path policy whenever modifying managed files under `rootfs/overlay/` (`python3 -m unittest tests.test_update`), verify zero ELF binaries / blobs / personal serials / LAN IPs / credentials in the diff, send the full diff for independent code review, and cut a GitHub Release tag after merge when the WebUSB installer needs updated release artifacts.

@@ -96,49 +96,95 @@ def _create_synthetic_deb(
     return dest
 
 
-def _gen_ephemeral_gpg_key(gpg: str, gnupg_home: pathlib.Path, email: str) -> tuple[str, pathlib.Path]:
-    gnupg_home.mkdir(mode=0o700, exist_ok=True)
-    batch = (
-        "%no-protection\n"
-        "Key-Type: RSA\n"
-        "Key-Length: 2048\n"
-        "Name-Real: headless-phone Test Key\n"
-        f"Name-Email: {email}\n"
-        "Expire-Date: 0\n"
-        "%commit\n"
-    )
-    gen = subprocess.run(
-        [gpg, "--batch", "--no-tty", "--homedir", str(gnupg_home), "--gen-key"],
-        input=batch,
-        text=True,
-        capture_output=True,
-        check=False,
-    )
-    if gen.returncode != 0:
-        raise RuntimeError(f"gpg --gen-key failed: {gen.stderr}")
+_CACHED_GPG_KEYS: dict[tuple[str, str], tuple[str, pathlib.Path, bytes]] = {}
+_GPG_CACHE_DIR: pathlib.Path | None = None
 
-    lst = subprocess.run(
-        [gpg, "--batch", "--no-tty", "--homedir", str(gnupg_home), "--list-secret-keys", "--with-colons"],
-        text=True,
-        capture_output=True,
-        check=True,
-    )
-    fpr = ""
-    for line in lst.stdout.splitlines():
-        cols = line.split(":")
-        if cols and cols[0] == "fpr" and len(cols) > 9:
-            fpr = cols[9].upper()
-            break
-    if not fpr:
-        raise RuntimeError("failed to extract generated GPG key fingerprint")
 
+def _kill_gpg_agent(homedir: pathlib.Path) -> None:
+    gpgconf = shutil.which("gpgconf")
+    if gpgconf and homedir.is_dir():
+        subprocess.run([gpgconf, "--homedir", str(homedir), "--kill", "all"], capture_output=True, check=False)
+
+
+def _cleanup_gpg_cache() -> None:
+    global _GPG_CACHE_DIR
+    for _fpr, seed_home, _pub in list(_CACHED_GPG_KEYS.values()):
+        _kill_gpg_agent(seed_home)
+    _CACHED_GPG_KEYS.clear()
+    if _GPG_CACHE_DIR is not None:
+        shutil.rmtree(_GPG_CACHE_DIR, ignore_errors=True)
+        _GPG_CACHE_DIR = None
+
+
+def _gen_ephemeral_gpg_key(
+    gpg: str,
+    gnupg_home: pathlib.Path,
+    email: str,
+    *,
+    slot: str | None = None,
+) -> tuple[str, pathlib.Path]:
+    global _GPG_CACHE_DIR
+    cache_slot = slot if slot is not None else email
+    cache_key = (gpg, cache_slot)
+    if cache_key not in _CACHED_GPG_KEYS:
+        if _GPG_CACHE_DIR is None:
+            _GPG_CACHE_DIR = pathlib.Path(tempfile.mkdtemp(prefix="apt-test-gpg-cache-"))
+            os.chmod(_GPG_CACHE_DIR, 0o700)
+            unittest.addModuleCleanup(_cleanup_gpg_cache)
+        seed_dir_name = hashlib.sha256(cache_slot.encode("utf-8")).hexdigest()[:16]
+        seed_home = _GPG_CACHE_DIR / seed_dir_name
+        seed_home.mkdir(mode=0o700, exist_ok=True)
+        os.chmod(seed_home, 0o700)
+        batch = (
+            "%no-protection\n"
+            "Key-Type: RSA\n"
+            "Key-Length: 2048\n"
+            "Key-Usage: sign\n"
+            "Name-Real: headless-phone Test Key\n"
+            f"Name-Email: {email}\n"
+            "Expire-Date: 0\n"
+            "%commit\n"
+        )
+        gen = subprocess.run(
+            [gpg, "--batch", "--no-tty", "--homedir", str(seed_home), "--gen-key"],
+            input=batch,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        if gen.returncode != 0:
+            raise RuntimeError(f"gpg --gen-key failed: {gen.stderr}")
+
+        lst = subprocess.run(
+            [gpg, "--batch", "--no-tty", "--homedir", str(seed_home), "--list-secret-keys", "--with-colons"],
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        fpr = ""
+        for line in lst.stdout.splitlines():
+            cols = line.split(":")
+            if cols and cols[0] == "fpr" and len(cols) > 9:
+                fpr = cols[9].upper()
+                break
+        if not fpr:
+            raise RuntimeError("failed to extract generated GPG key fingerprint")
+
+        exp = subprocess.run(
+            [gpg, "--batch", "--no-tty", "--homedir", str(seed_home), "--armor", "--export", fpr],
+            capture_output=True,
+            check=True,
+        )
+        _kill_gpg_agent(seed_home)
+        _CACHED_GPG_KEYS[cache_key] = (fpr, seed_home, exp.stdout)
+
+    fpr, seed_home, pub_bytes = _CACHED_GPG_KEYS[cache_key]
+    if gnupg_home.exists():
+        shutil.rmtree(gnupg_home)
+    shutil.copytree(seed_home, gnupg_home, ignore=shutil.ignore_patterns("S.*"))
+    os.chmod(gnupg_home, 0o700)
     pub_key = gnupg_home.parent / f"{email.split('@')[0]}.asc"
-    exp = subprocess.run(
-        [gpg, "--batch", "--no-tty", "--homedir", str(gnupg_home), "--armor", "--export", fpr],
-        capture_output=True,
-        check=True,
-    )
-    pub_key.write_bytes(exp.stdout)
+    pub_key.write_bytes(pub_bytes)
     return fpr, pub_key
 
 
@@ -376,8 +422,8 @@ class TestAptRepoBuilder(unittest.TestCase):
 
         with tempfile.TemporaryDirectory(prefix="apt-live-sync-") as td:
             tmp = pathlib.Path(td)
-            fpr, pub_key = _gen_ephemeral_gpg_key(gpg, tmp / "gnupg", "live@example.invalid")
-            other_fpr, other_pub = _gen_ephemeral_gpg_key(gpg, tmp / "gnupg_other", "other2@example.invalid")
+            fpr, pub_key = _gen_ephemeral_gpg_key(gpg, tmp / "gnupg", "live@example.invalid", slot="primary")
+            other_fpr, other_pub = _gen_ephemeral_gpg_key(gpg, tmp / "gnupg_other", "other2@example.invalid", slot="other")
 
             deb_v1 = _create_synthetic_deb(
                 tmp / "v1.deb", package="btop", version="1.4.8-1+headless1", payload=b"#!/bin/sh\necho v1\n"
@@ -504,8 +550,8 @@ class TestAptRepoBuilder(unittest.TestCase):
 
         with tempfile.TemporaryDirectory(prefix="apt-repo-gpg-") as td:
             tmp = pathlib.Path(td)
-            fpr, pub_key = _gen_ephemeral_gpg_key(gpg, tmp / "gnupg", "test@example.invalid")
-            other_fpr, other_pub = _gen_ephemeral_gpg_key(gpg, tmp / "gnupg_other", "other@example.invalid")
+            fpr, pub_key = _gen_ephemeral_gpg_key(gpg, tmp / "gnupg", "test@example.invalid", slot="primary")
+            other_fpr, other_pub = _gen_ephemeral_gpg_key(gpg, tmp / "gnupg_other", "other@example.invalid", slot="other")
 
             # Export armored AND binary secret keys and verify validate_and_export_public_key rejects both!
             sec_armored = tmp / "secret.asc"

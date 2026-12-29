@@ -155,6 +155,15 @@ def build_arch_package(
     if not zstd:
         raise RuntimeError("zstd binary is required to build .pkg.tar.zst packages")
 
+    zstd_level_raw = os.environ.get("HEADLESS_ZSTD_LEVEL", "19").strip() or "19"
+    if not (zstd_level_raw.isascii() and zstd_level_raw.isdigit()) or not (1 <= int(zstd_level_raw) <= 19):
+        raise ValueError(f"invalid HEADLESS_ZSTD_LEVEL: {zstd_level_raw!r} (expected integer 1..19)")
+    zstd_level = str(int(zstd_level_raw))
+    zstd_threads_raw = os.environ.get("HEADLESS_ZSTD_THREADS", "0").strip() or "0"
+    if not (zstd_threads_raw.isascii() and zstd_threads_raw.isdigit()):
+        raise ValueError(f"invalid HEADLESS_ZSTD_THREADS: {zstd_threads_raw!r} (expected non-negative integer)")
+    zstd_threads = str(int(zstd_threads_raw))
+
     # Collect & validate all payload entries in deterministic POSIX lexicographic order.
     entries: list[tuple[str, pathlib.Path, os.stat_result]] = []
     for root, dirs, files in os.walk(pkg_root, topdown=True, followlinks=False):
@@ -311,7 +320,7 @@ def build_arch_package(
     tmp_path = out_dir / f".{pkg_filename}.{os.getpid()}.tmp"
     try:
         proc = subprocess.run(
-            [zstd, "-q", "-19", "-T0", "-f", "-o", str(tmp_path)],
+            [zstd, "-q", f"-{zstd_level}", f"-T{zstd_threads}", "-f", "-o", str(tmp_path)],
             input=tar_buf.getvalue(),
             capture_output=True,
             check=False,

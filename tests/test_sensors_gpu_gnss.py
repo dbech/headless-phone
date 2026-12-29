@@ -2644,6 +2644,8 @@ class TestGNSS(unittest.TestCase):
                     endpoint=endpoint,
                     socket_factory=lambda *_: s_timeout,
                     require_root=False,
+                    watch_timeout_s=0.1,
+                    transact_timeout_s=0.1,
                 ):
                     pass
             self.assertEqual(s_timeout.seen_qmi_ids, [])
@@ -2671,6 +2673,8 @@ class TestGNSS(unittest.TestCase):
                     endpoint=endpoint,
                     socket_factory=lambda *_: s_disc,
                     require_root=False,
+                    watch_timeout_s=0.1,
+                    transact_timeout_s=0.1,
                 ) as sess:
                     self.assertTrue(sess.standalone_mode_confirmed)
                     self.assertEqual(sess.nmea_mask_applied, gnss.QMI_LOC_NMEA_CORE_MASK)

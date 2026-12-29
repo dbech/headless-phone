@@ -20,6 +20,7 @@ import importlib.machinery
 import importlib.util
 import io
 import json
+import os
 import pathlib
 import shutil
 import subprocess
@@ -270,6 +271,15 @@ def build_system_bundle(
     if not zstd_bin:
         raise RuntimeError("zstd binary is required to compress headless-phone-system bundle")
 
+    zstd_level_raw = os.environ.get("HEADLESS_ZSTD_LEVEL", "19").strip() or "19"
+    if not (zstd_level_raw.isascii() and zstd_level_raw.isdigit()) or not (1 <= int(zstd_level_raw) <= 19):
+        raise ValueError(f"invalid HEADLESS_ZSTD_LEVEL: {zstd_level_raw!r} (expected integer 1..19)")
+    zstd_level = str(int(zstd_level_raw))
+    zstd_threads_raw = os.environ.get("HEADLESS_ZSTD_THREADS", "0").strip() or "0"
+    if not (zstd_threads_raw.isascii() and zstd_threads_raw.isdigit()):
+        raise ValueError(f"invalid HEADLESS_ZSTD_THREADS: {zstd_threads_raw!r} (expected non-negative integer)")
+    zstd_threads = str(int(zstd_threads_raw))
+
     files_map = _collect_staged_files(
         overlay_dir=overlay_dir,
         distro=distro,
@@ -387,7 +397,7 @@ def build_system_bundle(
     tmp_tar = output_tar.parent / f".{output_tar.name}.tmp"
     try:
         proc = subprocess.run(
-            [zstd_bin, "-q", "-19", "-T0", "-f", "-o", str(tmp_tar)],
+            [zstd_bin, "-q", f"-{zstd_level}", f"-T{zstd_threads}", "-f", "-o", str(tmp_tar)],
             input=tar_buf.getvalue(),
             capture_output=True,
             check=False,

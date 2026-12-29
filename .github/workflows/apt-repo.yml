@@ -142,12 +142,12 @@ jobs:
       - name: Run APT, Pacman, boot-ctl, Arch, and btop updater Python unit tests
         run: |
           set -euo pipefail
-          python3 -m unittest \
+          python3 tools/run_tests.py --fail-on-skip --timing -v \
             tests/test_apt_repo.py \
             tests/test_pacman_repo.py \
             tests/test_boot_ctl.py \
             tests/test_arch_rootfs.py \
-            tests/test_btop_upstream_update.py -v
+            tests/test_btop_upstream_update.py
 
       - name: Run C++23 tests and build Pixel-aware btop arm64 .deb in pinned Debian trixie container
         run: |

@@ -1699,9 +1699,13 @@ class QmiLocGNSSSession:
         endpoint: dict[str, int] | None = None,
         socket_factory: Callable[..., Any] | None = None,
         require_root: bool = True,
+        watch_timeout_s: float = 0.75,
+        transact_timeout_s: float = 2.0,
     ) -> None:
         self.run_dir = run_dir
         self.startup_timeout_s = startup_timeout_s
+        self._watch_timeout_s = watch_timeout_s
+        self._transact_timeout_s = transact_timeout_s
         self.min_interval_ms = max(100, int(min_interval_ms))
         self.session_id = session_id & 0xFF
         self._explicit_endpoint = endpoint
@@ -1913,13 +1917,15 @@ class QmiLocGNSSSession:
             self._sock.setblocking(False)
             local_addr = self._sock.getsockname()
             self._local_node = int(local_addr[0])
-            self._subscribe_service_watch()
+            self._subscribe_service_watch(timeout_s=self._watch_timeout_s)
 
             # 1. Check & clear engine lock (if locked by stock Android policy).
             # GET_ENGINE_LOCK is optional on legacy firmware; if it confirms the engine is
             # locked, SET_ENGINE_LOCK(NONE) must be confirmed by both response & indication.
             try:
-                resp, ind = self._transact(QMI_LOC_GET_ENGINE_LOCK, expect_indication=True, timeout_s=2.0)
+                resp, ind = self._transact(
+                    QMI_LOC_GET_ENGINE_LOCK, expect_indication=True, timeout_s=self._transact_timeout_s
+                )
             except (OSError, TimeoutError):
                 resp, ind = {}, None
             ok, _, _ = qmi_check_result(resp)
@@ -1936,7 +1942,7 @@ class QmiLocGNSSSession:
                         QMI_LOC_SET_ENGINE_LOCK,
                         [(0x01, struct.pack("<I", QMI_LOC_LOCK_NONE))],
                         expect_indication=True,
-                        timeout_s=2.0,
+                        timeout_s=self._transact_timeout_s,
                     )
                     u_ok, u_res, u_err = qmi_check_result(unlock_resp)
                     u_ind = qmi_indication_status(unlock_ind) if unlock_ind is not None else None
@@ -1951,7 +1957,7 @@ class QmiLocGNSSSession:
                 QMI_LOC_SET_OPERATION_MODE,
                 [(0x01, struct.pack("<I", QMI_LOC_OPERATION_MODE_STANDALONE))],
                 expect_indication=True,
-                timeout_s=2.0,
+                timeout_s=self._transact_timeout_s,
             )
             op_ok, op_res, op_err = qmi_check_result(op_resp)
             op_ind_status = qmi_indication_status(op_ind) if op_ind is not None else None
@@ -1970,7 +1976,7 @@ class QmiLocGNSSSession:
                         QMI_LOC_SET_NMEA_TYPES,
                         [(0x01, struct.pack("<I", mask))],
                         expect_indication=True,
-                        timeout_s=2.0,
+                        timeout_s=self._transact_timeout_s,
                     )
                     ok, _, _ = qmi_check_result(resp)
                     ind_status = qmi_indication_status(ind) if ind is not None else None
