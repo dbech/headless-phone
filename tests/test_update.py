@@ -7323,7 +7323,7 @@ class TestHeadlessUpdateSystemOverlay(unittest.TestCase):
         self.assertIn("kernel.pid_max = 32768", lines)
         self.assertIn("vm.max_map_count = 1048576", lines)
 
-        ci_txt = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        ci_txt = (REPO_ROOT / ".github" / "actions" / "build-rootfs-debian" / "action.yml").read_text(encoding="utf-8")
         self.assertIn("/usr/lib/sysctl.d/90-headless-phone.conf", ci_txt)
         self.assertIn("net.ipv4.ping_group_range = 0 2147483647", ci_txt)
         self.assertIn("kernel.pid_max = 32768", ci_txt)

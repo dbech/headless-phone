@@ -19,6 +19,12 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 CI_PATH = REPO_ROOT / ".github" / "workflows" / "ci.yml"
 CI_TEXT = CI_PATH.read_text(encoding="utf-8")
 WORKFLOW = yaml.safe_load(CI_TEXT)
+DEBIAN_ROOTFS_ACTION_PATH = REPO_ROOT / ".github" / "actions" / "build-rootfs-debian" / "action.yml"
+ARCH_ROOTFS_ACTION_PATH = REPO_ROOT / ".github" / "actions" / "build-rootfs-arch" / "action.yml"
+DEBIAN_ROOTFS_ACTION_TEXT = DEBIAN_ROOTFS_ACTION_PATH.read_text(encoding="utf-8")
+ARCH_ROOTFS_ACTION_TEXT = ARCH_ROOTFS_ACTION_PATH.read_text(encoding="utf-8")
+DEBIAN_ROOTFS_ACTION = yaml.safe_load(DEBIAN_ROOTFS_ACTION_TEXT)
+ARCH_ROOTFS_ACTION = yaml.safe_load(ARCH_ROOTFS_ACTION_TEXT)
 VERIFIED = ["raven", "pdx223", "rango", "flame"]
 PR_REP = ["raven", "pdx223", "flame"]
 
@@ -302,6 +308,123 @@ class TestCiPlanScoping(unittest.TestCase):
         self.assertTrue(p_tag["run_arch_build"])
         self.assertTrue(p_tag["package_sources"])
 
+    def test_packages_and_composite_action_scoping(self) -> None:
+        arch_verified = ["raven", "flame"]
+        p_deb_only = ci_plan.plan_automatic_ci(
+            REPO_ROOT,
+            event="pull_request",
+            ref="refs/pull/1/merge",
+            verified_devices=VERIFIED,
+            verified_arch_devices=arch_verified,
+            changed_files=["packages/btop/build-deb.sh", ".github/actions/build-rootfs-debian/action.yml"],
+        )
+        self.assertEqual(p_deb_only["kernel_devices"], [])
+        self.assertEqual(p_deb_only["rootfs_devices"], VERIFIED)
+        self.assertEqual(p_deb_only["arch_devices"], [])
+
+        p_arch_only = ci_plan.plan_automatic_ci(
+            REPO_ROOT,
+            event="pull_request",
+            ref="refs/pull/1/merge",
+            verified_devices=VERIFIED,
+            verified_arch_devices=arch_verified,
+            changed_files=["packages/btop/build-arch-pkg.sh", ".github/actions/build-rootfs-arch/action.yml"],
+        )
+        self.assertEqual(p_arch_only["kernel_devices"], [])
+        self.assertEqual(p_arch_only["rootfs_devices"], [])
+        self.assertEqual(p_arch_only["arch_devices"], arch_verified)
+
+        p_updater = ci_plan.plan_automatic_ci(
+            REPO_ROOT,
+            event="pull_request",
+            ref="refs/pull/1/merge",
+            verified_devices=VERIFIED,
+            verified_arch_devices=arch_verified,
+            changed_files=["packages/btop/update_upstream.py"],
+        )
+        self.assertEqual(p_updater["kernel_devices"], [])
+        self.assertEqual(p_updater["rootfs_devices"], [])
+        self.assertEqual(p_updater["arch_devices"], [])
+
+    def test_ci_workflow_diff_job_scoping_and_fail_closed(self) -> None:
+        arch_verified = ["raven", "flame"]
+        lines = CI_TEXT.splitlines()
+
+        def _line_for(needle: str) -> int:
+            for idx, ln in enumerate(lines, start=1):
+                if needle in ln:
+                    return idx
+            raise AssertionError(f"needle not found in ci.yml: {needle!r}")
+
+        def _plan_ci_hunk(lineno: int, *, event: str = "pull_request", extra_diff: str = "") -> dict[str, object]:
+            diff = f"@@ -{lineno},1 +{lineno},1 @@\n-    old\n+    new\n{extra_diff}"
+            return ci_plan.plan_automatic_ci(
+                REPO_ROOT,
+                event=event,
+                ref="refs/pull/1/merge" if event == "pull_request" else "refs/heads/master",
+                verified_devices=VERIFIED,
+                verified_arch_devices=arch_verified,
+                changed_files=[".github/workflows/ci.yml"],
+                ci_yml_diff=diff,
+                ci_yml_text=CI_TEXT,
+            )
+
+        # Release-only / publish-only edits skip kernels and rootfs on PRs & master.
+        for needle in (
+            "Verify artifact checksums and stage release assets",
+            "Deduplicate, sign, and publish release .debs",
+            "name: Publish Release Arch Packages to Cloudflare R2",
+            "name: Shell syntax and device profile checks",
+        ):
+            with self.subTest(checks_only=needle):
+                p = _plan_ci_hunk(_line_for(needle))
+                self.assertEqual(p["kernel_devices"], [])
+                self.assertEqual(p["rootfs_devices"], [])
+                self.assertEqual(p["arch_devices"], [])
+
+        # Debian rootfs job edits scope strictly to Debian rootfs (0 kernels, 0 Arch).
+        for needle in ("name: Rootfs (${{ matrix.device }}, arm64)", "name: Rootfs Verify (${{ matrix.device }}, arm64)"):
+            with self.subTest(debian_only=needle):
+                p = _plan_ci_hunk(_line_for(needle))
+                self.assertEqual(p["kernel_devices"], [])
+                self.assertEqual(p["rootfs_devices"], VERIFIED)
+                self.assertEqual(p["arch_devices"], [])
+
+        # Arch rootfs job edits scope strictly to Arch rootfs (0 kernels, 0 Debian).
+        for needle in (
+            "name: Rootfs Arch (${{ matrix.device }}, arm64)",
+            "name: Rootfs Arch Verify (${{ matrix.device }}, arm64)",
+        ):
+            with self.subTest(arch_only=needle):
+                p = _plan_ci_hunk(_line_for(needle))
+                self.assertEqual(p["kernel_devices"], [])
+                self.assertEqual(p["rootfs_devices"], [])
+                self.assertEqual(p["arch_devices"], arch_verified)
+
+        # Kernel job, checks outputs, checks planner, and top-level config fail closed.
+        for needle in (
+            "name: Build kernel, signed modules, DTBs, and DTBO",
+            "id: plan",
+            "run_build: ${{ steps.plan.outputs.run_build }}",
+            "cancel-in-progress:",
+        ):
+            with self.subTest(fail_closed=needle):
+                p_pr = _plan_ci_hunk(_line_for(needle), event="pull_request")
+                self.assertEqual(p_pr["kernel_devices"], PR_REP)
+                self.assertEqual(p_pr["rootfs_devices"], VERIFIED)
+                self.assertEqual(p_pr["arch_devices"], arch_verified)
+
+        # Structural deletion of a job header fails closed even inside a non-kernel hunk.
+        rel_line = _line_for("Verify artifact checksums and stage release assets")
+        p_del = _plan_ci_hunk(rel_line, extra_diff="-  kernel:\n")
+        self.assertEqual(p_del["kernel_devices"], PR_REP)
+        self.assertEqual(p_del["rootfs_devices"], VERIFIED)
+        self.assertEqual(p_del["arch_devices"], arch_verified)
+
+        # Malformed hunk fails closed.
+        shared_k, all_r, all_a, _ = ci_plan.classify_ci_workflow_diff(CI_TEXT, "@@ bad hunk @@\n")
+        self.assertTrue(shared_k and all_r and all_a)
+
     def test_non_master_branch_push_skips_builds(self) -> None:
         p = self._plan(["kernel/build.sh"], event="push", ref="refs/heads/feat/foo")
         self.assertFalse(p["run_build"])
@@ -354,6 +477,19 @@ class TestCiWorkflowWiring(unittest.TestCase):
         self.assertEqual(rootfs_upload["if"], "needs.checks.outputs.package_sources == 'true'")
         self.assertEqual(arch_upload["if"], "needs.checks.outputs.package_sources == 'true'")
         self.assertNotIn("actions/cache", CI_TEXT)
+        self.assertNotIn("actions/cache", DEBIAN_ROOTFS_ACTION_TEXT)
+        self.assertNotIn("actions/cache", ARCH_ROOTFS_ACTION_TEXT)
+
+        # Verification-only rootfs jobs start immediately after `checks` (parallel with `kernel`)
+        # and must never upload downloadable binary artifacts.
+        for verify_job_name in ("rootfs-verify", "rootfs-arch-verify"):
+            vjob = WORKFLOW["jobs"][verify_job_name]
+            self.assertEqual(vjob["needs"], ["checks"])
+            self.assertIn("needs.checks.outputs.package_sources != 'true'", vjob["if"])
+            self.assertFalse(
+                any("upload-artifact" in str(step.get("uses", "")) for step in vjob["steps"]),
+                f"{verify_job_name} must never upload downloadable binary artifacts",
+            )
 
         # Manual workflow_dispatch on a v* tag always forces package_sources=true.
         plan_script = next(s["run"] for s in WORKFLOW["jobs"]["checks"]["steps"] if s.get("id") == "plan")
@@ -374,7 +510,7 @@ class TestCiWorkflowWiring(unittest.TestCase):
         self.assertEqual(out["package_sources"], "true")
 
     def test_rootfs_modules_step_gates_release_tags_and_builds_verify_stub(self) -> None:
-        steps = WORKFLOW["jobs"]["rootfs"]["steps"]
+        steps = DEBIAN_ROOTFS_ACTION["runs"]["steps"]
         mod_script = next(s["run"] for s in steps if s.get("id") == "modules")
 
         with tempfile.TemporaryDirectory() as td:
