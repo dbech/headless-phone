@@ -1125,6 +1125,21 @@ class TestHeadlessUwb(unittest.TestCase):
             )
             self.assertEqual(backend, "none")
 
+    def test_mesh_commands_reject_none_backend_without_running_commands(self) -> None:
+        for mesh_cmd in (["mesh-up"], ["mesh-down"]):
+            err_buf = io.StringIO()
+            with (
+                mock.patch.object(uwb_mod, "detect_uwb_backend", return_value="none"),
+                mock.patch.object(uwb_mod.shutil, "which", return_value="/usr/sbin/mock"),
+                mock.patch.object(uwb_mod, "_run") as run_mock,
+                contextlib.redirect_stderr(err_buf),
+            ):
+                rc_mesh = uwb_mod.main(mesh_cmd)
+            self.assertEqual(rc_mesh, 1)
+            self.assertIn("DW3000", err_buf.getvalue())
+            self.assertIn("no UWB", err_buf.getvalue())
+            run_mock.assert_not_called()
+
     def test_u100_uci_and_dw3000_backend_detection_status_and_mesh_guard(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = pathlib.Path(td)

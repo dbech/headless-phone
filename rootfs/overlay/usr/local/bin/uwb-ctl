@@ -653,6 +653,11 @@ def _assert_dw3000_mesh_supported(backend_override: str = "auto") -> None:
             "Detected Samsung SLSI U100 (/dev/uci), which implements FiRa UCI only and does not expose "
             "Linux ieee802154 / wpan0 interfaces. Use `uwb-ctl status` or `uwb-ctl probe` instead."
         )
+    if backend != "dw3000":
+        raise RuntimeError(
+            "6LoWPAN / wpan0 IEEE 802.15.4 mesh is only supported on Qorvo DW3000 hardware; "
+            "no UWB backend was detected on this device."
+        )
 
 
 def cmd_mesh_up(args: argparse.Namespace) -> int:
