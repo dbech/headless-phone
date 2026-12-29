@@ -104,6 +104,11 @@ updates:
     labels:
       - "dependencies"
       - "javascript"
+    ignore:
+      # @astrojs/check declares peerDependencies.typescript "^5.0.0 || ^6.0.0" and rejects TS 7.x.
+      - dependency-name: "typescript"
+        versions:
+          - ">=7.0.0"
     groups:
       docs-site-minor-and-patch:
         applies-to: "version-updates"
