@@ -298,18 +298,28 @@ export function ConnectStep({
 
             {device.bootctrlBackend === "devinfo" &&
               autoBootctrlSupport !== false &&
-              (preflight.bootloaderAllowlistStatus === "matched" || isSwitchingSlot) && (
+              (preflight.bootloaderAllowlistStatus === "matched" ||
+                isSwitchingSlot ||
+                !preflight.versionBootloader.trim()) && (
                 <div className="mt-4">
                   <Notice tone="warn" title="Keep both A/B bootloader slots aligned">
                     {isSwitchingSlot ? (
                       <>
                         Fastboot only reports the active slot ({preflight.currentSlot ?? "?"}:{" "}
-                        <code>{preflight.versionBootloader || "unknown"}</code>), not target slot{" "}
+                        <code>{preflight.versionBootloader.trim() || "unknown"}</code>), not target slot{" "}
                         <code>{targetSlot}</code>. If target slot <code>{targetSlot}</code> carries an allowlisted
                         bootloader, automatic <code>devinfo</code> boot-success marking will advance one-way
                         anti-rollback counters on first boot, which can leave an older bootloader on slot{" "}
                         <code>{preflight.currentSlot ?? "?"}</code> unbootable. Align both slots first (for example
                         with <code>tools/update-firmware.py</code>) if they differ.
+                      </>
+                    ) : !preflight.versionBootloader.trim() ? (
+                      <>
+                        Fastboot did not report the active slot ({preflight.currentSlot ?? targetSlot}) bootloader
+                        version. If Linux boots on an allowlisted bootloader, automatic <code>devinfo</code>{" "}
+                        boot-success marking will advance one-way anti-rollback counters on the next boot, which can
+                        leave the inactive slot unbootable if it still has an older bootloader. Align both slots first
+                        (for example with <code>tools/update-firmware.py</code>) if they differ.
                       </>
                     ) : (
                       <>
@@ -501,7 +511,7 @@ export function ConnectStep({
                           : device.bootctrlBackend === "none"
                             ? `${device.name} (${device.codename}) does not mark A/B slot success automatically yet; reboots will count down slot retries until marked successful manually.`
                             : autoBootctrlSupport === false
-                              ? `Release ${selectedReleaseTag ?? "selected"} predates automatic ${device.bootctrlBackend} boot-success marking on ${device.name} (${device.codename}); reboots will count down slot retries until you upgrade or enable ${device.bootctrlBackend}.`
+                              ? `Release ${selectedReleaseTag ?? "selected"} predates automatic ${device.bootctrlBackend} boot-success marking on ${device.name} (${device.codename}); reboots will count down slot retries until you ${device.bootctrlBackend === "devinfo" ? "reflash a newer release or align both A/B bootloaders and adopt the verified devinfo bootctrl.conf" : `upgrade or enable ${device.bootctrlBackend}`}.`
                               : !includeUserdata
                                 ? `Boot-only installs on ${device.name} (${device.codename}) keep the existing rootfs in place; automatic ${device.bootctrlBackend} boot-success marking only runs if that rootfs is ${autoBootctrlMinReleaseLabel(device.codename) ?? "v0.7.0+"} (older rootfs builds count down slot retries).`
                                 : selectedReleaseTag

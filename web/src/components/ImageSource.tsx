@@ -162,7 +162,7 @@ export function ImageSource({
           {device.verificationStatus === "experimental" || device.bootctrlBackend === "none"
             ? device.statusSummary
             : autoBootctrlSupport === false
-              ? `Release ${release?.tag ?? "selected"} predates automatic ${device.bootctrlBackend} boot-success marking on ${device.name} (${device.codename}); reboots will count down slot retries until you upgrade or enable ${device.bootctrlBackend}.`
+              ? `Release ${release?.tag ?? "selected"} predates automatic ${device.bootctrlBackend} boot-success marking on ${device.name} (${device.codename}); reboots will count down slot retries until you ${device.bootctrlBackend === "devinfo" ? "reflash a newer release or align both A/B bootloaders and adopt the verified devinfo bootctrl.conf" : `upgrade or enable ${device.bootctrlBackend}`}.`
               : selection.bootOnly
                 ? `Boot-only installs on ${device.name} (${device.codename}) keep the existing rootfs in place and only mark A/B slot success automatically if that rootfs is ${autoBootctrlMinReleaseLabel(device.codename) ?? "v0.7.0+"} (older rootfs installs keep BOOTCTRL_BACKEND=none and count down slot retries).`
                 : selection.mode === "local"
