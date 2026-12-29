@@ -1260,16 +1260,17 @@ describe("Preflight & anti-rollback evaluation", () => {
     expect(wrongCaseSonyBl.bootloaderAllowlistStatus).toBe("mismatched");
 
     // Release-aware automatic bootctrl floor: pdx223 <= v0.6.0 shipped BOOTCTRL_BACKEND="none",
-    // boot-only and local installs are unverified (null), and v0.7.0+ full releases return true.
+    // boot-only, local, and qualification-release prerelease builds are unverified (null),
+    // and v0.7.0+ / v0.8.0+ full releases return true.
     expect(supportsAutoBootctrlForSelection(pdx223, "release", "v0.6.0", false)).toBe(false);
-    expect(supportsAutoBootctrlForSelection(pdx223, "release", "v0.7.0-rc.1", false)).toBe(false);
+    expect(supportsAutoBootctrlForSelection(pdx223, "release", "v0.7.0-rc.1", false)).toBeNull();
     expect(supportsAutoBootctrlForSelection(pdx223, "release", "v0.7.0", false)).toBe(true);
     expect(supportsAutoBootctrlForSelection(pdx223, "release", "v1.0.0", false)).toBe(true);
     expect(supportsAutoBootctrlForSelection(pdx223, "release", "v0.7.0", true)).toBeNull();
     expect(supportsAutoBootctrlForSelection(pdx223, "local", null, false)).toBeNull();
     expect(supportsAutoBootctrlForSelection(raven, "release", "v0.6.0", false)).toBe(true);
     expect(supportsAutoBootctrlForSelection(oriole, "release", "v0.7.0", false)).toBe(false);
-    expect(supportsAutoBootctrlForSelection(oriole, "release", "v0.8.0-rc.1", false)).toBe(false);
+    expect(supportsAutoBootctrlForSelection(oriole, "release", "v0.8.0-rc.1", false)).toBeNull();
     expect(supportsAutoBootctrlForSelection(oriole, "release", "v0.8.0", false)).toBe(true);
     expect(supportsAutoBootctrlForSelection(oriole, "release", "v1.0.0", false)).toBe(true);
     expect(supportsAutoBootctrlForSelection(oriole, "release", "v0.8.0", true)).toBeNull();

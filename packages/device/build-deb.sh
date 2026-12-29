@@ -264,12 +264,30 @@ print(base64.b64encode(raw).decode("ascii"))
 PY
 )"
 
+DEVICE_INCOMING_NO_BOOTCTRL_B64="$(python3 - "${PKG_ROOT}" <<'PY'
+import base64, json, pathlib, sys
+root = pathlib.Path(sys.argv[1])
+data = {}
+for rel in (
+    "/etc/headless-phone/device",
+    "/etc/headless-phone/device.conf",
+    "/etc/headless-phone/vendor.conf",
+):
+    p = root / rel.lstrip("/")
+    if p.is_file():
+        data[rel] = base64.b64encode(p.read_bytes()).decode("ascii")
+raw = json.dumps(data, sort_keys=True, separators=(",", ":")).encode("utf-8")
+print(base64.b64encode(raw).decode("ascii"))
+PY
+)"
+
 DEVICE_BOOTCTRL_BACKEND="${BOOTCTRL_BACKEND:-none}"
 
 cat > "${PKG_ROOT}/DEBIAN/preinst" <<EOF
 #!/bin/sh
 set -e
 INCOMING_B64='${DEVICE_INCOMING_B64}'
+INCOMING_NO_BOOTCTRL_B64='${DEVICE_INCOMING_NO_BOOTCTRL_B64}'
 case "\$1" in
   install|upgrade)
     if [ "${DEVICE_BOOTCTRL_BACKEND}" = "devinfo" ]; then
@@ -308,6 +326,9 @@ if cfg.is_file() and not cfg.is_symlink():
             except OSError:
                 pass
 PY
+      if [ -f "\${HEADLESS_PKG_ROOT:-}/var/lib/headless-phone/preserve-bootctrl-none-${DEVICE}.conf" ] && [ ! -L "\${HEADLESS_PKG_ROOT:-}/var/lib/headless-phone/preserve-bootctrl-none-${DEVICE}.conf" ]; then
+        INCOMING_B64="\${INCOMING_NO_BOOTCTRL_B64}"
+      fi
     fi
     if [ -z "\${HEADLESS_PKG_ROOT:-}" ] && [ -f /usr/lib/headless-phone/headless_apt_migrate.py ]; then
       /usr/bin/python3 /usr/lib/headless-phone/headless_apt_migrate.py --phase preinst-device --incoming-b64 "\${INCOMING_B64}"

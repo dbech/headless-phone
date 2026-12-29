@@ -320,7 +320,8 @@ export function autoBootctrlMinReleaseLabel(codename: string): string | null {
  *     selected release predates the device's bootctrl qualification (e.g. `pdx223` `<= v0.6.0`,
  *     `oriole` `< v0.8.0`).
  *   - Returns `null` when rootfs bootctrl support cannot be verified (boot-only installs, which
- *     keep the existing rootfs in place, or local images on devices with older `none` builds).
+ *     keep the existing rootfs in place, local images on devices with older `none` builds, or
+ *     prereleases of the qualification release such as `v0.7.0-rc.1` / `v0.8.0-rc.1`).
  *   - Returns `true` when the selected rootfs is known to ship automatic boot-success marking.
  */
 export function supportsAutoBootctrlForSelection(
@@ -353,7 +354,7 @@ export function supportsAutoBootctrlForSelection(
     if (major > 0) return true;
     if (minor > floor.minor) return true;
     if (minor < floor.minor) return false;
-    return patch > 0 || !prerelease;
+    return patch > 0 || !prerelease ? true : null;
   }
   return true;
 }

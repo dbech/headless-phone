@@ -544,9 +544,6 @@ def _sync_apt_pins_best_effort() -> None:
             break
 
 
-STATE_DIR = pathlib.Path("/var/lib/headless-phone")
-
-
 def _find_bootctrl_none_sentinel(state_dir: pathlib.Path | None = None) -> pathlib.Path | None:
     effective_dir = state_dir if state_dir is not None else STATE_DIR
     if not effective_dir.is_dir():
