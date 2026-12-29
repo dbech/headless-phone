@@ -6,7 +6,7 @@
  * destructive or firmware-critical partitions (super, metadata, misc, devinfo, bootloader, radio).
  */
 
-import { bytesToHex } from "@noble/hashes/utils";
+import { bytesToHex } from "@noble/hashes/utils.js";
 import { StreamingSha256 } from "../crypto/sha256";
 import type { DeviceProfile } from "../types/devices";
 
