@@ -2,6 +2,8 @@ name: Web Installer CI
 
 on:
   push:
+    branches:
+      - master
     paths:
       - 'web/**'
       - 'devices/*/device.env'
@@ -35,6 +37,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 2
           persist-credentials: false
 
       - name: Setup pnpm
@@ -49,16 +52,43 @@ jobs:
           cache: pnpm
           cache-dependency-path: web/pnpm-lock.yaml
 
+      - name: Determine whether WASM sources changed
+        id: wasm_scope
+        run: |
+          set -euo pipefail
+          REBUILD_WASM="true"
+          if [[ "${GITHUB_EVENT_NAME}" == "pull_request" ]] && git cat-file -e HEAD^1^{commit} 2>/dev/null; then
+            CHANGED="$(git diff --name-only HEAD^1 HEAD -- web/wasm web/src/wasm .github/workflows/web.yml || true)"
+            if [[ -z "${CHANGED}" ]]; then
+              REBUILD_WASM="false"
+            fi
+          fi
+          echo "rebuild=${REBUILD_WASM}" >> "${GITHUB_OUTPUT}"
+          echo "WASM rebuild required: ${REBUILD_WASM}"
+
+      - name: Cache verified WASM toolchain and upstream tarballs
+        if: steps.wasm_scope.outputs.rebuild == 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/.cache/headless-wasm-build/dl
+          key: wasm-dl-${{ runner.os }}-${{ hashFiles('web/wasm/build-wasm.sh') }}
+
       - name: Install e2fsprogs for ext4 WASM e2fsck verification
         run: |
           sudo apt-get -o Acquire::Retries=3 update -qq
           sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends e2fsprogs
 
-      - name: Rebuild WASM modules from pinned sources and verify reproducibility
+      - name: Verify WASM checksums (full reproducible rebuild when WASM sources changed or on master)
+        env:
+          REBUILD_WASM: ${{ steps.wasm_scope.outputs.rebuild }}
         run: |
           set -euo pipefail
           cp web/wasm/WASM-CHECKSUMS.txt /tmp/expected-wasm-checksums.txt
-          bash web/wasm/build-wasm.sh
+          if [[ "${REBUILD_WASM}" == "true" ]]; then
+            bash web/wasm/build-wasm.sh
+          else
+            echo "Skipping WASM rebuild on PR (no changes under web/wasm/, web/src/wasm/, or web.yml); verifying committed binaries against WASM-CHECKSUMS.txt."
+          fi
           (cd web/src/wasm && sha256sum -c /tmp/expected-wasm-checksums.txt)
 
       - name: Install web dependencies
@@ -68,15 +98,7 @@ jobs:
       - name: Verify hardware-verification promotion gate
         run: python3 tools/verify_device_profiles.py
 
-      - name: Sync device profiles & typecheck (frontend + Cloudflare Pages Functions)
-        working-directory: web
-        run: pnpm run typecheck
-
-      - name: Run Vitest unit & WASM ext4 e2fsck/debugfs integration tests
-        working-directory: web
-        run: pnpm run test
-
-      - name: Production Vite build & asset checks
+      - name: Sync device profiles, typecheck, and production Vite build
         working-directory: web
         run: |
           set -euo pipefail
@@ -86,8 +108,23 @@ jobs:
           test -f dist/licenses/WASM-SOURCES-AND-LICENSES.txt
           ls -lh dist/assets/*.wasm
 
+      - name: Run Vitest unit & WASM ext4 e2fsck/debugfs integration tests
+        working-directory: web
+        run: pnpm exec vitest run
+
+      - name: Cache Playwright Chromium browser
+        id: playwright_cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('web/pnpm-lock.yaml') }}
+
       - name: Install Playwright Chromium & run real OPFS browser test
         working-directory: web
         run: |
-          pnpm exec playwright install --with-deps chromium
-          pnpm run test:browser
+          set -euo pipefail
+          pnpm exec playwright install-deps chromium
+          if [[ "${{ steps.playwright_cache.outputs.cache-hit }}" != "true" ]]; then
+            pnpm exec playwright install chromium
+          fi
+          pnpm exec playwright test
