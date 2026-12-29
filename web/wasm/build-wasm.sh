@@ -15,8 +15,8 @@ WEB_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 OUT_DIR="${WEB_ROOT}/src/wasm"
 WORK_ROOT="${WASM_BUILD_DIR:-${HOME}/.cache/headless-wasm-build}"
 WASM_JOBS="${WASM_JOBS:-$(nproc 2>/dev/null || echo 4)}"
-if ! [[ "${WASM_JOBS}" =~ ^[1-9][0-9]*$ ]]; then
-  echo "ERROR: invalid WASM_JOBS='${WASM_JOBS}' (expected positive integer)" >&2
+if ! [[ "${WASM_JOBS}" =~ ^[1-9][0-9]{0,2}$ ]] || (( WASM_JOBS > 64 )); then
+  echo "ERROR: invalid WASM_JOBS='${WASM_JOBS}' (expected integer 1..64)" >&2
   exit 1
 fi
 

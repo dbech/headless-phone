@@ -57,9 +57,10 @@ jobs:
         run: |
           set -euo pipefail
           REBUILD_WASM="true"
-          if [[ "${GITHUB_EVENT_NAME}" == "pull_request" ]] && git cat-file -e HEAD^1^{commit} 2>/dev/null; then
-            CHANGED="$(git diff --name-only HEAD^1 HEAD -- web/wasm web/src/wasm .github/workflows/web.yml || true)"
-            if [[ -z "${CHANGED}" ]]; then
+          if [[ "${GITHUB_EVENT_NAME}" == "pull_request" ]] \
+            && git cat-file -e HEAD^1^{commit} 2>/dev/null \
+            && git cat-file -e HEAD^2^{commit} 2>/dev/null; then
+            if git diff --quiet HEAD^1 HEAD -- web/wasm web/src/wasm .github/workflows/web.yml; then
               REBUILD_WASM="false"
             fi
           fi
@@ -68,10 +69,10 @@ jobs:
 
       - name: Cache verified WASM toolchain and upstream tarballs
         if: steps.wasm_scope.outputs.rebuild == 'true'
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/headless-wasm-build/dl
-          key: wasm-dl-${{ runner.os }}-${{ hashFiles('web/wasm/build-wasm.sh') }}
+          key: wasm-dl-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('web/wasm/build-wasm.sh') }}
 
       - name: Install e2fsprogs for ext4 WASM e2fsck verification
         run: |
@@ -84,12 +85,14 @@ jobs:
         run: |
           set -euo pipefail
           cp web/wasm/WASM-CHECKSUMS.txt /tmp/expected-wasm-checksums.txt
+          # Always verify the committed binaries first so a stale binary cannot hide behind a rebuild.
+          (cd web/src/wasm && sha256sum -c /tmp/expected-wasm-checksums.txt)
           if [[ "${REBUILD_WASM}" == "true" ]]; then
             bash web/wasm/build-wasm.sh
+            (cd web/src/wasm && sha256sum -c /tmp/expected-wasm-checksums.txt)
           else
-            echo "Skipping WASM rebuild on PR (no changes under web/wasm/, web/src/wasm/, or web.yml); verifying committed binaries against WASM-CHECKSUMS.txt."
+            echo "Skipping WASM rebuild on PR (no changes under web/wasm/, web/src/wasm/, or web.yml); committed binaries verified against WASM-CHECKSUMS.txt."
           fi
-          (cd web/src/wasm && sha256sum -c /tmp/expected-wasm-checksums.txt)
 
       - name: Install web dependencies
         working-directory: web
@@ -114,17 +117,19 @@ jobs:
 
       - name: Cache Playwright Chromium browser
         id: playwright_cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/ms-playwright
-          key: playwright-${{ runner.os }}-${{ hashFiles('web/pnpm-lock.yaml') }}
+          key: playwright-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('web/pnpm-lock.yaml') }}
 
       - name: Install Playwright Chromium & run real OPFS browser test
         working-directory: web
+        env:
+          PLAYWRIGHT_CACHE_HIT: ${{ steps.playwright_cache.outputs.cache-hit }}
         run: |
           set -euo pipefail
           pnpm exec playwright install-deps chromium
-          if [[ "${{ steps.playwright_cache.outputs.cache-hit }}" != "true" ]]; then
+          if [[ "${PLAYWRIGHT_CACHE_HIT:-}" != "true" ]]; then
             pnpm exec playwright install chromium
           fi
           pnpm exec playwright test
