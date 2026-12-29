@@ -16,9 +16,12 @@ from tools import verify_device_profiles as profiles
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOWS = ROOT / ".github/workflows"
+ACTIONS = ROOT / ".github/actions"
 CI = (WORKFLOWS / "ci.yml").read_text(encoding="utf-8")
 WORKFLOW = yaml.safe_load(CI)
 JOBS = WORKFLOW["jobs"]
+DEBIAN_ROOTFS_ACTION = yaml.safe_load((ACTIONS / "build-rootfs-debian/action.yml").read_text(encoding="utf-8"))
+ARCH_ROOTFS_ACTION = yaml.safe_load((ACTIONS / "build-rootfs-arch/action.yml").read_text(encoding="utf-8"))
 PLAN = next(step["run"] for step in JOBS["checks"]["steps"] if step.get("id") == "plan")
 
 
@@ -45,6 +48,8 @@ class ArchWorkflowTests(unittest.TestCase):
         self.assertEqual(inputs["panel"]["default"], "")
         self.assertEqual(JOBS["kernel"]["env"]["INPUT_PANEL"], "${{ inputs.panel }}")
         scripts = [step["run"] for job in JOBS.values() for step in job["steps"] if "run" in step]
+        for action in (DEBIAN_ROOTFS_ACTION, ARCH_ROOTFS_ACTION):
+            scripts.extend(step["run"] for step in action["runs"]["steps"] if "run" in step)
         self.assertIn('PANEL="${INPUT_PANEL:-}"', "\n".join(scripts))
         result = bash("\n".join(scripts), "-n")
         self.assertEqual(result.returncode, 0, result.stderr.decode())
@@ -163,23 +168,35 @@ class ArchWorkflowTests(unittest.TestCase):
 
     def test_rootfs_jobs_and_release(self):
         arch = JOBS["rootfs-arch"]
+        arch_verify = JOBS["rootfs-arch-verify"]
         self.assertEqual(arch["runs-on"], "ubuntu-24.04-arm")
         self.assertEqual(arch["needs"], ["checks", "kernel"])
         arch_if = arch["if"]
         self.assertIn("!cancelled()", arch_if)
         self.assertIn("needs.checks.result == 'success'", arch_if)
         self.assertIn("needs.checks.outputs.run_arch_build == 'true'", arch_if)
-        self.assertIn("needs.kernel.result == 'skipped'", arch_if)
-        self.assertIn("needs.checks.outputs.run_build == 'false'", arch_if)
+        self.assertIn("needs.checks.outputs.package_sources == 'true'", arch_if)
+        self.assertIn("needs.kernel.result == 'success'", arch_if)
         self.assertIn("outputs.arch_devices", arch["strategy"]["matrix"]["device"])
         self.assertEqual(arch["steps"][-1]["if"], "needs.checks.outputs.package_sources == 'true'")
+        self.assertEqual(arch_verify["runs-on"], "ubuntu-24.04-arm")
+        self.assertEqual(arch_verify["needs"], ["checks"])
+        self.assertIn("!cancelled()", arch_verify["if"])
+        self.assertIn("needs.checks.outputs.run_arch_build == 'true'", arch_verify["if"])
+        self.assertIn("needs.checks.outputs.package_sources != 'true'", arch_verify["if"])
+        self.assertIn("outputs.arch_devices", arch_verify["strategy"]["matrix"]["device"])
         rootfs_if = JOBS["rootfs"]["if"]
         self.assertIn("!cancelled()", rootfs_if)
         self.assertIn("needs.checks.result == 'success'", rootfs_if)
         self.assertIn("needs.checks.outputs.run_debian_build == 'true'", rootfs_if)
-        self.assertIn("needs.kernel.result == 'skipped'", rootfs_if)
-        self.assertIn("needs.checks.outputs.run_build == 'false'", rootfs_if)
+        self.assertIn("needs.checks.outputs.package_sources == 'true'", rootfs_if)
+        self.assertIn("needs.kernel.result == 'success'", rootfs_if)
         self.assertIn("outputs.rootfs_devices", JOBS["rootfs"]["strategy"]["matrix"]["device"])
+        rootfs_verify = JOBS["rootfs-verify"]
+        self.assertEqual(rootfs_verify["needs"], ["checks"])
+        self.assertIn("needs.checks.outputs.run_debian_build == 'true'", rootfs_verify["if"])
+        self.assertIn("needs.checks.outputs.package_sources != 'true'", rootfs_verify["if"])
+        self.assertIn("outputs.rootfs_devices", rootfs_verify["strategy"]["matrix"]["device"])
         self.assertEqual(JOBS["kernel"]["if"], "needs.checks.outputs.run_build == 'true'")
         self.assertEqual(arch["steps"][-1]["with"]["name"], "rootfs-arch-${{ matrix.device }}")
         self.assertIn("rootfs-arch", JOBS["release"]["needs"])
@@ -194,12 +211,14 @@ class ArchWorkflowTests(unittest.TestCase):
             apt_repo_jobs["sign-and-publish-r2"],
         ):
             self.assertEqual(job_obj["concurrency"], {"group": "r2-package-repos", "queue": "max"})
-        arch_build_step = next(s["run"] for s in arch["steps"] if "Build Arch Linux ARM rootfs" in s.get("name", ""))
+        arch_action_steps = ARCH_ROOTFS_ACTION["runs"]["steps"]
+        arch_build_step = next(s["run"] for s in arch_action_steps if "Build Arch Linux ARM rootfs" in s.get("name", ""))
         self.assertIn("SKIP_SOURCE_COLLECTION=1", arch_build_step)
         self.assertIn("python3 rootfs/arch/collect_arch_sources.py", arch_build_step)
-        arch_deps_step = next(s["run"] for s in arch["steps"] if "Install native ARM64 Arch" in s.get("name", ""))
+        arch_deps_step = next(s["run"] for s in arch_action_steps if "Install native ARM64 Arch" in s.get("name", ""))
         self.assertIn("mercurial==7.2.6", arch_deps_step)
         self.assertIn("--require-hashes", arch_deps_step)
+        self.assertIn('PACKAGE_SOURCES:-false', arch_deps_step)
         self.assertNotIn("git mercurial python3", arch_deps_step)
 
         # Exercise the release staging script against realistic Debian + Arch artifacts!
@@ -270,7 +289,7 @@ class ArchWorkflowTests(unittest.TestCase):
         self.assertNotEqual(bad_missing.returncode, 0)
 
     def test_arch_image_checks_and_packaging(self):
-        scripts = {s["name"]: s["run"] for s in JOBS["rootfs-arch"]["steps"] if "run" in s}
+        scripts = {s["name"]: s["run"] for s in ARCH_ROOTFS_ACTION["runs"]["steps"] if "run" in s}
         verify = scripts["Verify Arch packages and ext4 image"]
         package = scripts["Compress sparse Arch rootfs and stage build artifacts"]
         # Use the real overlay and a small unmounted ext4 fixture, without sudo.
@@ -281,7 +300,7 @@ class ArchWorkflowTests(unittest.TestCase):
             tmp="$(mktemp -d)"
             trap 'rm -rf -- "$tmp"' EXIT
             cd "$tmp"
-            export DEVICE=@DEVICE@ INSTALL_DOCKER=0 GITHUB_STEP_SUMMARY="$tmp/summary"
+            export DEVICE=@DEVICE@ INSTALL_DOCKER=0 PACKAGE_SOURCES=true GITHUB_STEP_SUMMARY="$tmp/summary"
             out=out/@DEVICE@/rootfs-arch
             mkdir -p "$out/pkgs" root/{home/admin,etc/headless-phone,etc/pacman.d,usr/bin,usr/local/bin,usr/local/lib,usr/lib/headless-phone,usr/lib/systemd/journald.conf.d,usr/lib/systemd/logind.conf.d,usr/share/pacman/keyrings}
             for f in "$repo"/rootfs/overlay/usr/local/bin/*; do

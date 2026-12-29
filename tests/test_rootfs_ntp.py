@@ -20,6 +20,7 @@ except ImportError:  # pragma: no cover - optional on bare Windows Python
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 ROOTFS_BUILD_PATH = REPO_ROOT / "rootfs" / "build.sh"
 CI_WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "ci.yml"
+DEBIAN_ROOTFS_ACTION_PATH = REPO_ROOT / ".github" / "actions" / "build-rootfs-debian" / "action.yml"
 ARCHITECTURE_DOC_PATH = REPO_ROOT / "docs" / "architecture.md"
 README_PATH = REPO_ROOT / "README.md"
 TEST_PATH = pathlib.Path(__file__).resolve()
@@ -55,17 +56,17 @@ def _extract_enable_services(build_text: str) -> list[str]:
 
 
 def _extract_ci_verify_step_run() -> str:
-    raw = CI_WORKFLOW_PATH.read_text(encoding="utf-8")
+    raw = DEBIAN_ROOTFS_ACTION_PATH.read_text(encoding="utf-8")
     if yaml is not None:
-        workflow = yaml.safe_load(raw)
-        steps = workflow["jobs"]["rootfs"]["steps"]
+        action = yaml.safe_load(raw)
+        steps = action["runs"]["steps"]
         for step in steps:
             if step.get("name") == "Verify ext4 image with e2fsck and debugfs spot-checks":
                 run_script = step.get("run")
                 if not isinstance(run_script, str):
                     raise AssertionError("rootfs verify step is missing a string 'run' script")
                 return run_script
-        raise AssertionError("Verify ext4 step not found in .github/workflows/ci.yml")
+        raise AssertionError("Verify ext4 step not found in .github/actions/build-rootfs-debian/action.yml")
 
     # Fallback when PyYAML is not installed (e.g. minimal Windows Python): slice the step block.
     marker = "- name: Verify ext4 image with e2fsck and debugfs spot-checks"
@@ -146,7 +147,14 @@ def _build_synthetic_ext4(
 
 class TestRootfsTimesyncdWiring(unittest.TestCase):
     def test_unix_lf_line_endings(self) -> None:
-        for path in (ROOTFS_BUILD_PATH, CI_WORKFLOW_PATH, ARCHITECTURE_DOC_PATH, README_PATH, TEST_PATH):
+        for path in (
+            ROOTFS_BUILD_PATH,
+            CI_WORKFLOW_PATH,
+            DEBIAN_ROOTFS_ACTION_PATH,
+            ARCHITECTURE_DOC_PATH,
+            README_PATH,
+            TEST_PATH,
+        ):
             raw = path.read_bytes()
             self.assertNotIn(b"\r\n", raw, f"CRLF detected in {path}")
 

@@ -1,0 +1,350 @@
+name: Build and verify Arch Linux ARM rootfs
+description: Install native arm64 Arch deps, prepare modules, build Arch ext4/sparse image, verify packages/ext4, and stage artifacts.
+inputs:
+  pacman_repo_url:
+    description: 'Optional PACMAN_REPO_URL override'
+    required: false
+    default: ''
+runs:
+  using: composite
+  steps:
+    - name: Install native ARM64 Arch rootfs build dependencies
+      shell: bash
+      run: |
+        set -euo pipefail
+        test "$(uname -m)" = aarch64
+        sudo apt-get -o Acquire::Retries=3 update -qq
+        sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
+          e2fsprogs android-sdk-libsparse-utils gcc zstd curl gnupg ca-certificates git python3 python3-venv tar util-linux
+        if [[ "${PACKAGE_SOURCES:-false}" == "true" ]]; then
+          # Install Mercurial 7.2.6 (matching Arch Linux's `hg archive --type tar` output format
+          # with explicit directory entries and deferred symlinks; Ubuntu 24.04's apt mercurial 6.7.2
+          # produces incompatible tar b2sums for hg+ PKGBUILD sources like nss).
+          HG_VENV="${RUNNER_TEMP}/hg-venv"
+          HG_REQ="${RUNNER_TEMP}/mercurial-requirements.txt"
+          cat > "${HG_REQ}" <<'EOF'
+        mercurial==7.2.6 \
+          --hash=sha256:f238582396a27d8ed3e267d8794a60172283897a56fe6fb00ded840d6f77e94a \
+          --hash=sha256:0e992a661dcca597bde8551bd29496207ac274e6dda22eb3c96abb3427dd9a5b \
+          --hash=sha256:b916521fd88d6c2b0e4f8c34e2c53ebbbda62e201ed3f59604f80be7a2a77b6c \
+          --hash=sha256:dbf2bfb9c5830e7e221ae604a0ad5a921bc7a56048061b6e7377faae5c6c5cbf \
+          --hash=sha256:d2c18ae4be26caf0c928c9219c2c4f7280b128d757635e83ba757acdba695b13 \
+          --hash=sha256:96c8c4be8880dd69ea516e056956c8f20b914a6a5438e4ab2db9ec8d7d2f834f \
+          --hash=sha256:925cae0dda1a97406ef999e53c92a1d18ef375add42e2d35415bf48115a31799
+        EOF
+          python3 -m venv "${HG_VENV}"
+          "${HG_VENV}/bin/pip" install --no-cache-dir --no-deps --require-hashes --only-binary=mercurial -r "${HG_REQ}"
+          "${HG_VENV}/bin/hg" --version | grep -Fq "version 7.2.6"
+          echo "${HG_VENV}/bin" >> "${GITHUB_PATH}"
+        else
+          echo "Skipping Mercurial 7.2.6 venv install (verification-only run uses --mode local-only)."
+        fi
+
+    - name: Verify boot bundle or prepare verification boot stub
+      id: modules
+      shell: bash
+      run: |
+        set -euo pipefail
+        mkdir -p "out/${DEVICE}/boot"
+        if [[ "${PACKAGE_SOURCES:-false}" == "true" ]]; then
+          BUNDLE_DIR="out/ci/boot-bundle-${DEVICE}"
+          BUNDLE_TAR="${BUNDLE_DIR}/headless-phone-boot-${DEVICE}.tar.zst"
+          (cd "${BUNDLE_DIR}" && sha256sum -c SHA256SUMS.txt)
+          tar --zstd -xf "${BUNDLE_TAR}" -C "out/${DEVICE}/boot"
+          (cd "out/${DEVICE}/boot" && sha256sum -c SHA256SUMS.txt)
+          MODULES_SOURCE="fresh-kernel-build"
+        elif [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
+          echo "ERROR: release tag builds require PACKAGE_SOURCES=true and a real boot-bundle artifact." >&2
+          exit 1
+        else
+          echo "Preparing minimal verification-only boot & modules stub for Arch (no binary rootfs artifact will be uploaded)."
+          TMP_MOD="$(mktemp -d /tmp/ci-verify-arch-mod-XXXXXX)"
+          trap 'rm -rf "${TMP_MOD}"' EXIT
+          mkdir -p "${TMP_MOD}/lib/modules/0.0.0-ci-verify"
+          : > "${TMP_MOD}/lib/modules/0.0.0-ci-verify/modules.dep"
+          : > "${TMP_MOD}/lib/modules/0.0.0-ci-verify/modules.order"
+          : > "${TMP_MOD}/lib/modules/0.0.0-ci-verify/modules.builtin"
+          tar --zstd -cf "out/${DEVICE}/boot/modules-0.0.0-ci-verify.tar.zst" -C "${TMP_MOD}" lib
+          truncate -s 4096 "out/${DEVICE}/boot/boot.img"
+          python3 - "out/${DEVICE}/boot/boot-manifest.json" "${DEVICE}" <<'PY'
+        import json, pathlib, sys
+        pathlib.Path(sys.argv[1]).write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "device": sys.argv[2],
+                    "kernel_release": "0.0.0-ci-verify",
+                    "images": [{"partition": "boot", "file": "boot.img", "size": 4096}],
+                },
+                indent=2,
+            ) + "\n",
+            encoding="utf-8",
+        )
+        PY
+          (
+            cd "out/${DEVICE}/boot"
+            LC_ALL=C sha256sum boot.img boot-manifest.json modules-0.0.0-ci-verify.tar.zst > SHA256SUMS.txt
+          )
+          MODULES_SOURCE="ci-verify-stub"
+        fi
+        echo "source=${MODULES_SOURCE}" | tee -a "${GITHUB_OUTPUT}"
+
+    - name: Build Arch Linux ARM rootfs natively (and collect GPL sources unprivileged)
+      shell: bash
+      env:
+        PACMAN_REPO_URL_VAR: ${{ inputs.pacman_repo_url }}
+      run: |
+        set -euo pipefail
+        # shellcheck source=/dev/null
+        source packages/VERSIONS.env
+        # shellcheck source=/dev/null
+        source packages/btop/VERSIONS.env
+
+        PACMAN_REPO_URL="${PACMAN_REPO_URL_VAR:-${PACMAN_REPO_URL_DEFAULT}}"
+        PACMAN_REPO_URL="${PACMAN_REPO_URL%/}"
+        HEADLESS_VERSION="git-${GITHUB_SHA:0:12}"
+        BTOP_PKG_PATH=""
+        LIVE_PACMAN_TMP=""
+        LOCAL_ARCH_SRC="${PWD}/out/${DEVICE}/local-arch-sources"
+        trap 'rm -rf "${LIVE_PACMAN_TMP}"' EXIT
+
+        if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+          HEADLESS_VERSION="${GITHUB_REF_NAME}"
+          # On release tags, consume the exact GPG-verified headless-btop package from
+          # the live signed Pacman R2 repository so released Arch images and R2 match byte-for-byte.
+          LIVE_PACMAN_TMP="$(mktemp -d /tmp/ci-live-pacman-XXXXXX)"
+          chmod 0700 "${LIVE_PACMAN_TMP}"
+          python3 pacman/build_repo.py \
+            --fetch-live-url "${PACMAN_REPO_URL}" \
+            --public-key "${PWD}/rootfs/arch/overlay/etc/headless-phone/pacman/headless-phone.asc" \
+            --output-dir "${LIVE_PACMAN_TMP}" \
+            --repo-name headless-phone \
+            --arch aarch64
+          BTOP_PKG_PATH="${LIVE_PACMAN_TMP}/pkgs/headless-btop-${BTOP_UPSTREAM_VERSION}-${BTOP_ARCH_PKGREL}-aarch64.pkg.tar.zst"
+          if [[ ! -s "${BTOP_PKG_PATH}" ]]; then
+            echo "ERROR: live signed Pacman repo (${PACMAN_REPO_URL}) does not contain $(basename "${BTOP_PKG_PATH}"); publish Pacman repo before tagging release." >&2
+            exit 1
+          fi
+        fi
+
+        sudo env \
+          OUT_DIR="${PWD}/out/${DEVICE}" \
+          BOOTSTRAP_MODE=root \
+          INSTALL_DOCKER="${INSTALL_DOCKER}" \
+          BTOP_PKG_PATH="${BTOP_PKG_PATH}" \
+          PACMAN_REPO_URL="${PACMAN_REPO_URL}" \
+          SKIP_SOURCE_COLLECTION=1 \
+          LOCAL_SOURCES_OUT="${LOCAL_ARCH_SRC}" \
+          GITHUB_SERVER_URL="${GITHUB_SERVER_URL:-}" \
+          GITHUB_REPOSITORY="${GITHUB_REPOSITORY:-}" \
+          GITHUB_SHA="${GITHUB_SHA:-}" \
+          HEADLESS_VERSION="${HEADLESS_VERSION}" \
+          bash rootfs/build.sh --distro arch "${DEVICE}"
+        sudo chown -R "$(id -u):$(id -g)" "out/${DEVICE}/rootfs-arch" "${LOCAL_ARCH_SRC}"
+
+        # Collect and verify upstream GPL/copyleft corresponding sources strictly unprivileged
+        # (never under sudo/root). Verification-only runs (PACKAGE_SOURCES=false) skip uploading
+        # any binary artifact and run local-only mode to keep PR runs fast.
+        SOURCE_MODE="local-only"
+        if [[ "${PACKAGE_SOURCES:-false}" == "true" ]]; then
+          SOURCE_MODE="full"
+        elif [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
+          echo "ERROR: release tag builds require PACKAGE_SOURCES=true for full Arch GPL corresponding sources." >&2
+          exit 1
+        fi
+        python3 rootfs/arch/collect_arch_sources.py \
+          --device "${DEVICE}" \
+          --output-dir "out/${DEVICE}/rootfs-arch" \
+          --manifest "out/${DEVICE}/rootfs-arch/pacman-manifest-${DEVICE}-arch.tsv" \
+          --sources-dir "${LOCAL_ARCH_SRC}" \
+          --mode "${SOURCE_MODE}" \
+          --docker-enabled "${INSTALL_DOCKER}"
+
+    - name: Verify Arch packages and ext4 image
+      shell: bash
+      env:
+        MODULES_SOURCE: ${{ steps.modules.outputs.source }}
+      run: |
+        set -euo pipefail
+        cd "out/${DEVICE}/rootfs-arch"
+        RAW_IMG="rootfs-${DEVICE}-arch.ext4"
+        test -s "userdata-${DEVICE}-arch.simg"
+        test -s "SOURCES-AND-LICENSES-rootfs-${DEVICE}-arch.txt"
+        test -s "pacman-manifest-${DEVICE}-arch.tsv"
+        test ! -e "headless-phone-system-${DEVICE}-arch.tar.zst"
+        if [[ "${PACKAGE_SOURCES:-false}" == "true" ]]; then
+          shopt -s nullglob
+          arch_src_tars=(rootfs-arch-source-"${DEVICE}"*.tar)
+          test "${#arch_src_tars[@]}" -gt 0
+          if grep -Fq 'LOCAL DEVELOPMENT ONLY' "SOURCES-AND-LICENSES-rootfs-${DEVICE}-arch.txt"; then
+            echo "ERROR: Arch license notice indicates local-only build without upstream corresponding sources" >&2
+            exit 1
+          fi
+          for idx in "${!arch_src_tars[@]}"; do
+            src_tar="${arch_src_tars[$idx]}"
+            test -s "${src_tar}"
+            src_sz="$(stat -c%s "${src_tar}")"
+            if (( src_sz >= 2000000000 )); then
+              echo "ERROR: ${src_tar} (${src_sz} bytes) exceeds GitHub 2 GiB release asset limit" >&2
+              exit 1
+            fi
+            tar -tf "${src_tar}" >/dev/null
+            if (( idx == 0 )); then
+              tar -tf "${src_tar}" MANIFEST.json >/dev/null
+            fi
+            src_sha="$(sha256sum "${src_tar}" | awk '{print $1}')"
+            grep -Fq "${src_sha}  ${src_tar}" "SOURCES-AND-LICENSES-rootfs-${DEVICE}-arch.txt"
+          done
+        fi
+        if cut -f1 "pacman-manifest-${DEVICE}-arch.tsv" | grep -Eqx 'base-devel|gcc|meson'; then
+          echo "ERROR: build tools were left in the Arch image" >&2
+          exit 1
+        fi
+
+        # Verify staged native Arch packages (system, device, versioned+meta kernel, and optional btop).
+        test -d pkgs
+        (cd pkgs && sha256sum -c SHA256SUMS.txt)
+        shopt -s nullglob
+        sys_pkgs=(pkgs/headless-phone-system-*-any.pkg.tar.zst)
+        dev_pkgs=(pkgs/headless-phone-device-"${DEVICE}"-*-aarch64.pkg.tar.zst)
+        kern_pkgs=(pkgs/headless-phone-kernel-"${DEVICE}"-*-aarch64.pkg.tar.zst)
+        shopt -u nullglob
+        test "${#sys_pkgs[@]}" -eq 1
+        test "${#dev_pkgs[@]}" -eq 1
+        test "${#kern_pkgs[@]}" -ge 2
+        for pkg in "${sys_pkgs[@]}" "${dev_pkgs[@]}" "${kern_pkgs[@]}"; do
+          if tar --zstd -tf "${pkg}" | grep -Eq '^(./)?(usr/sbin|usr/local)(/|$)'; then
+            echo "ERROR: ${pkg} violates Arch FHS (/usr/sbin or /usr/local)" >&2
+            exit 1
+          fi
+        done
+
+        e2fsck -fn "${RAW_IMG}"
+        if [[ "${MODULES_SOURCE:-fresh-kernel-build}" == "ci-verify-stub" ]]; then
+          DUMPE2FS_HDR="$(dumpe2fs -h "${RAW_IMG}" 2>/dev/null)"
+          FREE_BLOCKS="$(awk -F: '/^Free blocks:/ {gsub(/[[:space:]]/, "", $2); print $2}' <<<"${DUMPE2FS_HDR}")"
+          BLOCK_SIZE="$(awk -F: '/^Block size:/ {gsub(/[[:space:]]/, "", $2); print $2}' <<<"${DUMPE2FS_HDR}")"
+          FREE_BYTES=$(( FREE_BLOCKS * BLOCK_SIZE ))
+          FREE_MIB=$(( FREE_BYTES / 1048576 ))
+          echo "Arch ext4 free headroom: ${FREE_MIB} MiB (${FREE_BLOCKS} x ${BLOCK_SIZE} B)"
+          if (( FREE_BYTES < 134217728 )); then
+            echo "ERROR: Arch ext4 free headroom (${FREE_MIB} MiB) is below 128 MiB reserve" >&2
+            exit 1
+          fi
+        fi
+        image_stat() {
+          echo "Checking $1" >&2
+          debugfs -R "stat $1" "${RAW_IMG}"
+        }
+        check_file() {
+          image_stat "$1" | grep -Eq "Type:[[:space:]]+regular[[:space:]]+Mode:[[:space:]]+$2([[:space:]]|$)"
+        }
+        image_stat /home/admin | grep -Eq 'User:[[:space:]]+1000[[:space:]]+Group:[[:space:]]+1000([[:space:]]|$)'
+        test "$(debugfs -R 'cat /etc/headless-phone/device' "${RAW_IMG}")" = "${DEVICE}"
+        test "$(debugfs -R 'cat /etc/headless-phone/distro' "${RAW_IMG}")" = arch
+        test "$(debugfs -R 'cat /etc/headless-phone/factory-user' "${RAW_IMG}")" = admin
+
+        for tool in audio-ctl bt-ctl camera-ctl display-ctl flashlight gnss-ctl gpu-ctl gxp-ctl \
+            haptics-ctl hw-buttons hw-jpeg hw-status lm-ctl mfc-decode mfc-encode nfc-ctl \
+            sensors-ctl tof-range tpu-ctl uwb-ctl wireless-power \
+            boot-ctl mount-vendor firstboot-setup mark-boot-ok brownout-guard \
+            charge-limit power-metrics usb-role display-off cloud-init-lite \
+            sony-qmi-compat headless-migrate-pacman; do
+          check_file "/usr/bin/${tool}" 0755
+        done
+        for lib in headless_bionic.py headless_bootctrl.py headless_bootimg.py headless_pacman_migrate.py; do
+          check_file "/usr/lib/headless-phone/${lib}" 0644
+        done
+        for cfg in /etc/pacman.d/headless-phone.conf /usr/share/pacman/keyrings/headless-phone.gpg \
+            /usr/share/pacman/keyrings/headless-phone-trusted /usr/lib/systemd/journald.conf.d/90-headless-phone.conf \
+            /usr/lib/systemd/logind.conf.d/90-headless-phone.conf; do
+          check_file "${cfg}" 0644
+        done
+        image_stat /usr/local/bin/cloud-init | grep -Fq 'Fast link dest: "/usr/bin/cloud-init-lite"'
+        for retired in /usr/bin/os-upgrade /usr/local/sbin/os-upgrade /usr/bin/pacman-repo-sync \
+            /usr/local/sbin/pacman-repo-sync /usr/bin/apt-repo-sync /usr/local/sbin/apt-repo-sync; do
+          if image_stat "${retired}" | grep -Eq 'Type:[[:space:]]+'; then
+            echo "ERROR: retired tool ${retired} should not exist in Arch image" >&2
+            exit 1
+          fi
+        done
+        if [[ "${INSTALL_DOCKER}" == 1 ]]; then
+          check_file /usr/bin/docker 0755
+        fi
+        if [[ "${INSTALL_BTOP:-1}" == 1 ]]; then
+          check_file /usr/bin/btop 0755
+        fi
+
+        DEVICE_UNITS=()
+        case "${DEVICE}" in
+          raven)
+            check_file /usr/bin/iwpan 0755
+            for file in tpu/headless-tpu-worker camera/headless-camera-worker \
+                gpu/headless-gpu-worker sensors/headless-sensors-worker \
+                gnss/shim/libheadless_gnss_stubs.so; do
+              check_file "/usr/lib/headless-phone/${file}" 0755
+            done
+            for subsys in tpu camera gpu sensors gnss; do
+              image_stat "/usr/local/lib/headless-${subsys}" | grep -Eq 'Type:[[:space:]]+symlink'
+            done
+            ;;
+          flame)
+            for tool in rmtfs tqftpserv pd-mapper; do
+              check_file "/usr/bin/${tool}" 0755
+              DEVICE_UNITS+=("${tool}.service")
+            done
+            ;;
+        esac
+
+        # The two early-boot units declare WantedBy=sysinit.target.
+        for unit in NetworkManager.service sshd.service pacman-init.service mark-boot-ok.service "${DEVICE_UNITS[@]}"; do
+          image_stat "/etc/systemd/system/multi-user.target.wants/${unit}" | grep -Eq 'Type:[[:space:]]+symlink'
+        done
+        for unit in mount-vendor.service firstboot-setup.service; do
+          image_stat "/etc/systemd/system/sysinit.target.wants/${unit}" | grep -Eq 'Type:[[:space:]]+symlink'
+        done
+        for retired_svc in apt-repo-sync.service pacman-repo-sync.service; do
+          for dir in /usr/lib/systemd/system /etc/systemd/system /etc/systemd/system/multi-user.target.wants; do
+            if image_stat "${dir}/${retired_svc}" | grep -q 'Inode:'; then
+              echo "ERROR: unexpected ${dir}/${retired_svc}" >&2
+              exit 1
+            fi
+          done
+        done
+
+    - name: Compress sparse Arch rootfs and stage build artifacts
+      shell: bash
+      run: |
+        set -euo pipefail
+        shopt -s nullglob
+        DEST="${PWD}/out/ci/rootfs-arch-${DEVICE}"
+        rm -rf "${DEST}"
+        mkdir -p "${DEST}"
+        cd "out/${DEVICE}/rootfs-arch"
+        if [[ "${PACKAGE_SOURCES:-false}" == "true" ]]; then
+          mkdir -p "${DEST}/pkgs"
+          arch_src_tars=(rootfs-arch-source-"${DEVICE}"*.tar)
+          test "${#arch_src_tars[@]}" -gt 0
+          zstd -T0 -c "userdata-${DEVICE}-arch.simg" > "${DEST}/userdata-${DEVICE}-arch.simg.zst"
+          cp "SOURCES-AND-LICENSES-rootfs-${DEVICE}-arch.txt" \
+             "pacman-manifest-${DEVICE}-arch.tsv" \
+             "${arch_src_tars[@]}" "${DEST}/"
+          cp -a pkgs/*.pkg.tar.* pkgs/SHA256SUMS.txt "${DEST}/pkgs/"
+          if [[ -f "btop-pkg.sha256" ]]; then
+            cp "btop-pkg.sha256" "${DEST}/"
+          fi
+          cd "${DEST}"
+          mapfile -t top_files < <(find . -maxdepth 1 -type f ! -name SHA256SUMS.txt -printf '%f\n' | LC_ALL=C sort)
+          LC_ALL=C sha256sum "${top_files[@]}" > SHA256SUMS.txt
+          {
+            echo "### Arch Linux ARM rootfs (${DEVICE})"
+            echo "Docker enabled = ${INSTALL_DOCKER}. Full GPL/copyleft corresponding source packaged (${#arch_src_tars[@]} archive(s))."
+            echo
+            sed 's/^/    /' SHA256SUMS.txt
+          } >> "${GITHUB_STEP_SUMMARY}"
+        else
+          {
+            echo "### Arch Linux ARM rootfs (${DEVICE})"
+            echo "Docker enabled = ${INSTALL_DOCKER}. Verification-only CI run (downloadable artifacts and full upstream GPL archives are uploaded on \`v*\` tags & \`workflow_dispatch\`)."
+          } >> "${GITHUB_STEP_SUMMARY}"
+        fi

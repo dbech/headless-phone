@@ -39,6 +39,34 @@ RUNTIME_SUBSYSTEMS = frozenset({"tpu", "lm", "vpu", "gxp", "camera", "gpu", "sen
 PIXEL_ACCEL_RUNTIMES = frozenset({"tpu", "camera", "gpu", "sensors", "gnss"})
 LGA_ONLY_RUNTIMES = frozenset({"lm", "vpu", "gxp"})
 DIFF_KEY_RE = re.compile(r"^([A-Z][A-Z0-9_]*)=")
+HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+TOP_KEY_RE = re.compile(r"^[a-zA-Z0-9_-]+:")
+JOB_DEF_RE = re.compile(r"^  ([a-zA-Z0-9_-]+):\s*(?:#.*)?$")
+CHECKS_STEPS_HEADER_RE = re.compile(r"^    steps:\s*(?:#.*)?$")
+CHECKS_FOUR_SPACE_PROP_RE = re.compile(r"^    [a-zA-Z0-9_-]+:")
+CHECKS_STEP_START_RE = re.compile(r"^      -\s+")
+STEP_ID_RE = re.compile(r"^\s+(?:-\s+)?id:\s*['\"]?([a-zA-Z0-9_-]+)['\"]?\s*(?:#.*)?$")
+
+DEBIAN_ONLY_PACKAGE_PATHS = frozenset({
+    "packages/btop/build-deb.sh",
+    "packages/device/build-deb.sh",
+    "packages/kernel/build-deb.sh",
+    "packages/system/build-deb.sh",
+    "packages/migrate/headless-migrate-apt",
+    "packages/migrate/headless_apt_migrate.py",
+})
+ARCH_ONLY_PACKAGE_PATHS = frozenset({
+    "packages/_arch_pkg.py",
+    "packages/btop/build-arch-pkg.sh",
+    "packages/device/build-arch-pkg.sh",
+    "packages/kernel/build-arch-pkg.sh",
+    "packages/system/build-arch-pkg.sh",
+    "packages/migrate/headless-migrate-pacman",
+    "packages/migrate/headless_pacman_migrate.py",
+})
+CHECKS_ONLY_PACKAGE_PATHS = frozenset({
+    "packages/btop/update_upstream.py",
+})
 
 
 @dataclass(frozen=True)
@@ -180,6 +208,261 @@ def classify_versions_env_diff(diff_text: str | None) -> tuple[set[str], bool, b
     return backends, shared_kernels, False, all_rootfs, extra_rootfs_devices
 
 
+def _map_ci_workflow_lines(ci_text: str) -> tuple[list[str], set[int], set[str], bool, bool, int | None]:
+    """Map 1-based line numbers in ci.yml to owning top-level job names (or '<top>'),
+    plus the set of protected `checks:plan` lines (all job-level `checks` properties
+    before/after `steps:`, and all `checks` steps up through the end of `id: plan`).
+
+    Returns `(owners, plan_lines, seen_jobs, saw_plan_step, saw_unknown_job_syntax, plan_step_end)`.
+    """
+    lines = ci_text.splitlines()
+    owners: list[str] = ["<top>"] * (len(lines) + 1)
+    in_jobs = False
+    cur_job = "<top>"
+    seen_jobs: set[str] = set()
+    saw_unknown_job_syntax = False
+    plan_lines: set[int] = set()
+    in_checks_steps = False
+    checks_start_line: int | None = None
+    cur_step_start: int | None = None
+    cur_step_is_plan = False
+    saw_plan_step = False
+    plan_step_end: int | None = None
+
+    def _flush_step(end_line: int) -> None:
+        nonlocal cur_step_start, cur_step_is_plan, saw_plan_step, plan_step_end
+        if cur_step_is_plan and cur_step_start is not None:
+            saw_plan_step = True
+            plan_step_end = end_line
+            plan_lines.update(range(cur_step_start, end_line + 1))
+        cur_step_start = None
+        cur_step_is_plan = False
+
+    for idx, line in enumerate(lines, start=1):
+        stripped = line.strip()
+        if not in_jobs:
+            if re.match(r"^jobs:\s*(?:#.*)?$", line):
+                in_jobs = True
+            owners[idx] = "<top>"
+            continue
+        if line and not line[0].isspace() and not stripped.startswith("#"):
+            _flush_step(idx - 1)
+            in_jobs = False
+            cur_job = "<top>"
+            in_checks_steps = False
+            owners[idx] = "<top>"
+            continue
+        # Detect any 2-space job-level line under `jobs:` (including commented headers).
+        if line.startswith("  ") and len(line) > 2 and not line[2].isspace() and not stripped.startswith("#"):
+            jm = JOB_DEF_RE.match(line)
+            if jm:
+                _flush_step(idx - 1)
+                cur_job = jm.group(1)
+                seen_jobs.add(cur_job)
+                in_checks_steps = False
+                if cur_job == "checks" and checks_start_line is None:
+                    checks_start_line = idx
+            else:
+                saw_unknown_job_syntax = True
+        owners[idx] = cur_job
+        if cur_job == "checks":
+            # Any 4-space non-comment line under `checks:` is a job-level property (or unfamiliar syntax).
+            if line.startswith("    ") and len(line) > 4 and not line[4].isspace() and not stripped.startswith("#"):
+                _flush_step(idx - 1)
+                if CHECKS_STEPS_HEADER_RE.match(line):
+                    in_checks_steps = True
+                else:
+                    # Protect every job-level property (including inline values like `env: {...}`,
+                    # `if: false`, `permissions: read-all`, `defaults: {...}`) before or after `steps:`.
+                    in_checks_steps = False
+                    plan_lines.add(idx)
+            elif not in_checks_steps:
+                plan_lines.add(idx)
+            else:
+                if CHECKS_STEP_START_RE.match(line):
+                    _flush_step(idx - 1)
+                    cur_step_start = idx
+                    cur_step_is_plan = False
+                sm = STEP_ID_RE.match(line)
+                if sm and sm.group(1) == "plan":
+                    cur_step_is_plan = True
+    _flush_step(len(lines))
+    # Protect every step prior to (and including) `id: plan` (e.g. `actions/checkout` fetch-depth: 0).
+    if saw_plan_step and checks_start_line is not None and plan_step_end is not None:
+        plan_lines.update(range(checks_start_line, plan_step_end + 1))
+    return owners, plan_lines, seen_jobs, saw_plan_step, saw_unknown_job_syntax, plan_step_end
+
+
+def classify_ci_workflow_diff(
+    ci_text: str | None,
+    diff_text: str | None,
+    base_ci_text: str | None = None,
+) -> tuple[bool, bool, bool, list[str]]:
+    """Classify changed hunks in `.github/workflows/ci.yml` by owning YAML job.
+
+    Returns `(shared_kernels, all_rootfs, all_arch, touched_sections)`.
+    Fails closed (`shared_kernels=True, all_rootfs=True, all_arch=True`) when the
+    diff/file is unavailable, unparseable, lacks unambiguous `kernel` / `checks:plan`
+    structure, deletes structural job/top-level/`id: plan` lines, splits the planner
+    step, touches top-level workflow config, touches `kernel`, touches `checks`
+    metadata/pre-plan/plan lines (in either old or new revision), or touches an
+    unknown job.
+    """
+    if ci_text is None or diff_text is None:
+        return True, True, True, ["<unclassified>"]
+
+    owners, plan_lines, seen_jobs, saw_plan_step, saw_unknown_job_syntax, plan_step_end = _map_ci_workflow_lines(ci_text)
+    max_line = len(owners) - 1
+    if max_line <= 0:
+        return True, True, True, ["<empty>"]
+    if saw_unknown_job_syntax or not saw_plan_step or "kernel" not in seen_jobs:
+        return True, True, True, ["<unverified-structure>"]
+
+    old_owners: list[str] | None = None
+    old_plan_lines: set[int] = set()
+    old_max_line = 0
+    if base_ci_text is not None:
+        old_owners, old_plan_lines, old_seen_jobs, old_saw_plan, old_unknown, _ = _map_ci_workflow_lines(base_ci_text)
+        old_max_line = len(old_owners) - 1
+        if old_max_line <= 0 or old_unknown or not old_saw_plan or "kernel" not in old_seen_jobs:
+            return True, True, True, ["<unverified-base-structure>"]
+
+    touched_new: set[int] = set()
+    touched_old: set[int] = set()
+    saw_hunk = False
+    cur_hunk_new_lines: set[int] = set()
+    cur_hunk_adds_step = False
+    cur_hunk_dels_step = False
+    cur_hunk_dels_non_step = False
+    cur_hunk_dels_checks_prop = False
+
+    def _check_single_rev_hunk_guards() -> str | None:
+        # When base_ci_text is unavailable (direct 2-arg API), guard against edits
+        # that move lines out of `checks:plan` or delete protected `checks` job properties.
+        if old_owners is not None:
+            return None
+        touches_checks = any(owners[pos] == "checks" for pos in cur_hunk_new_lines)
+        if touches_checks and cur_hunk_dels_checks_prop:
+            return "<checks-prop-delete>"
+        if (
+            plan_step_end is not None
+            and (plan_step_end + 1) in cur_hunk_new_lines
+            and cur_hunk_adds_step
+            and (not cur_hunk_dels_step or cur_hunk_dels_non_step)
+        ):
+            return "<plan-boundary-step>"
+        return None
+
+    for line in diff_text.splitlines():
+        if line.startswith("@@"):
+            if saw_hunk:
+                guard_reason = _check_single_rev_hunk_guards()
+                if guard_reason is not None:
+                    return True, True, True, [guard_reason]
+            m = HUNK_HEADER_RE.match(line)
+            if not m:
+                return True, True, True, ["<malformed-hunk>"]
+            saw_hunk = True
+            cur_hunk_new_lines = set()
+            cur_hunk_adds_step = False
+            cur_hunk_dels_step = False
+            cur_hunk_dels_non_step = False
+            cur_hunk_dels_checks_prop = False
+            old_start = int(m.group(1))
+            old_count = int(m.group(2)) if m.group(2) is not None else 1
+            new_start = int(m.group(3))
+            new_count = int(m.group(4)) if m.group(4) is not None else 1
+
+            if old_owners is not None:
+                if old_count == 0:
+                    for pos in (old_start, old_start + 1):
+                        if 1 <= pos <= old_max_line:
+                            touched_old.add(pos)
+                        elif pos != 0:
+                            return True, True, True, ["<base-boundary>"]
+                else:
+                    for pos in range(old_start, old_start + old_count):
+                        if 1 <= pos <= old_max_line:
+                            touched_old.add(pos)
+                        else:
+                            return True, True, True, ["<base-oob>"]
+
+            if new_count == 0:
+                # Pure deletion: inspect both neighboring lines so boundary edits fail closed.
+                for pos in (new_start, new_start + 1):
+                    if 1 <= pos <= max_line:
+                        touched_new.add(pos)
+                        cur_hunk_new_lines.add(pos)
+                    else:
+                        return True, True, True, ["<boundary>"]
+            else:
+                for pos in range(new_start, new_start + new_count):
+                    if 1 <= pos <= max_line:
+                        touched_new.add(pos)
+                        cur_hunk_new_lines.add(pos)
+                    else:
+                        return True, True, True, ["<oob>"]
+        elif line.startswith("+") and not line.startswith("+++ "):
+            added = line[1:]
+            if CHECKS_STEP_START_RE.match(added):
+                cur_hunk_adds_step = True
+        elif line.startswith("-") and not line.startswith("--- "):
+            deleted = line[1:]
+            if deleted:
+                if CHECKS_STEP_START_RE.match(deleted):
+                    cur_hunk_dels_step = True
+                else:
+                    cur_hunk_dels_non_step = True
+                if CHECKS_FOUR_SPACE_PROP_RE.match(deleted) and not CHECKS_STEPS_HEADER_RE.match(deleted):
+                    cur_hunk_dels_checks_prop = True
+                if TOP_KEY_RE.match(deleted) or JOB_DEF_RE.match(deleted):
+                    return True, True, True, ["<structural-delete>"]
+                if deleted.startswith("  ") and len(deleted) > 2 and not deleted[2].isspace() and not deleted.lstrip().startswith("#"):
+                    return True, True, True, ["<structural-delete>"]
+                sm = STEP_ID_RE.match(deleted)
+                if sm and sm.group(1) == "plan":
+                    return True, True, True, ["<plan-id-delete>"]
+
+    if not saw_hunk:
+        # Empty diff (e.g. mode-only) or missing hunk markers -> fail closed safely.
+        return True, True, True, ["<no-hunks>"]
+    guard_reason = _check_single_rev_hunk_guards()
+    if guard_reason is not None:
+        return True, True, True, [guard_reason]
+
+    sections: list[str] = []
+    shared_k = False
+    all_r = False
+    all_a = False
+
+    def _record_line(owner_map: list[str], p_lines: set[int], lineno: int) -> None:
+        nonlocal shared_k, all_r, all_a
+        sec = owner_map[lineno]
+        if sec == "checks" and lineno in p_lines:
+            sec = "checks:plan"
+        if sec not in sections:
+            sections.append(sec)
+        if sec in ("rootfs", "rootfs-verify"):
+            all_r = True
+        elif sec in ("rootfs-arch", "rootfs-arch-verify"):
+            all_a = True
+        elif sec in ("release", "publish-release-apt-r2", "publish-release-pacman-r2", "checks"):
+            pass
+        else:
+            # `<top>`, `kernel`, `checks:plan`, or any unrecognized job fails closed.
+            shared_k = True
+            all_r = True
+            all_a = True
+
+    if old_owners is not None:
+        for lineno in sorted(touched_old):
+            _record_line(old_owners, old_plan_lines, lineno)
+    for lineno in sorted(touched_new):
+        _record_line(owners, plan_lines, lineno)
+
+    return shared_k, all_r, all_a, sections
+
+
 def classify_changed_files(
     changed_files: list[str],
     verified_devices: list[str],
@@ -188,6 +471,9 @@ def classify_changed_files(
     event: str,
     versions_diff: str | None = None,
     verified_arch_devices: list[str] | None = None,
+    ci_yml_diff: str | None = None,
+    ci_yml_text: str | None = None,
+    base_ci_yml_text: str | None = None,
 ) -> tuple[list[str], list[str], list[str]]:
     """Map changed repo paths to ordered `(kernel_devices, rootfs_devices, reasons)`."""
     kernel_devices, rootfs_devices, _, reasons = classify_changed_files_full(
@@ -197,6 +483,9 @@ def classify_changed_files(
         event=event,
         versions_diff=versions_diff,
         verified_arch_devices=verified_arch_devices,
+        ci_yml_diff=ci_yml_diff,
+        ci_yml_text=ci_yml_text,
+        base_ci_yml_text=base_ci_yml_text,
     )
     return kernel_devices, rootfs_devices, reasons
 
@@ -209,6 +498,9 @@ def classify_changed_files_full(
     event: str,
     versions_diff: str | None = None,
     verified_arch_devices: list[str] | None = None,
+    ci_yml_diff: str | None = None,
+    ci_yml_text: str | None = None,
+    base_ci_yml_text: str | None = None,
 ) -> tuple[list[str], list[str], list[str], list[str]]:
     """Map changed repo paths to ordered `(kernel_devices, rootfs_devices, arch_devices, reasons)`."""
     verified_set = set(verified_devices)
@@ -362,6 +654,18 @@ def classify_changed_files_full(
 
         # 5. Packages and APT/Pacman repo config consumed by Debian/Arch rootfs
         if parts[0] == "packages":
+            if path in CHECKS_ONLY_PACKAGE_PATHS:
+                add_reason(f"{path}: updater/check-only (0 image builds)")
+                continue
+            if path in DEBIAN_ONLY_PACKAGE_PATHS:
+                rootfs_set.update(verified_devices)
+                add_reason(f"{path}: Debian rootfs-only for all verified devices")
+                continue
+            if path in ARCH_ONLY_PACKAGE_PATHS:
+                if arch_verified:
+                    arch_set.update(arch_verified)
+                    add_reason(f"{path}: Arch rootfs-only for {arch_verified}")
+                continue
             rootfs_set.update(verified_devices)
             if arch_verified:
                 arch_set.update(arch_verified)
@@ -403,14 +707,44 @@ def classify_changed_files_full(
                 add_reason(f"tools/{subsys}/: rootfs-only for {devs}")
                 continue
 
-        # 7. CI workflow itself
-        if path == ".github/workflows/ci.yml":
+        # 7. CI workflow and rootfs composite actions
+        if path.startswith(".github/actions/build-rootfs-debian/"):
+            rootfs_set.update(verified_devices)
+            add_reason(".github/actions/build-rootfs-debian/: Debian rootfs-only for all verified devices")
+            continue
+        if path.startswith(".github/actions/build-rootfs-arch/"):
+            if arch_verified:
+                arch_set.update(arch_verified)
+                add_reason(f".github/actions/build-rootfs-arch/: Arch rootfs-only for {arch_verified}")
+            continue
+        if path.startswith(".github/actions/"):
             targets = rep_devices if is_pr else verified_devices
             kernel_set.update(targets)
             rootfs_set.update(verified_devices)
             if arch_verified:
                 arch_set.update(arch_verified)
-            add_reason(f".github/workflows/ci.yml: kernel {targets} + all verified rootfs")
+            add_reason(f"{path}: shared GitHub action -> kernel {targets} + all verified rootfs")
+            continue
+        if path == ".github/workflows/ci.yml":
+            shared_k, all_r, all_a, sections = classify_ci_workflow_diff(
+                ci_yml_text,
+                ci_yml_diff,
+                base_ci_text=base_ci_yml_text,
+            )
+            sec_label = ",".join(sections)
+            if shared_k:
+                targets = rep_devices if is_pr else verified_devices
+                kernel_set.update(targets)
+                rootfs_set.update(verified_devices)
+                if arch_verified:
+                    arch_set.update(arch_verified)
+                add_reason(f".github/workflows/ci.yml ({sec_label}): kernel {targets} + all verified rootfs")
+            else:
+                if all_r:
+                    rootfs_set.update(verified_devices)
+                if all_a and arch_verified:
+                    arch_set.update(arch_verified)
+                add_reason(f".github/workflows/ci.yml ({sec_label}): job-scoped (0 kernels)")
             continue
 
     # Every rebuilt kernel also rebuilds its matching rootfs (and Arch rootfs if Arch-verified).
@@ -440,9 +774,9 @@ def _git_changed_files(repo_root: pathlib.Path, base_ref: str, head_ref: str) ->
     return paths
 
 
-def _git_versions_diff(repo_root: pathlib.Path, base_ref: str, head_ref: str) -> str | None:
+def _git_file_diff(repo_root: pathlib.Path, base_ref: str, head_ref: str, rel_path: str) -> str | None:
     res = subprocess.run(
-        ["git", "diff", "-U0", base_ref, head_ref, "--", "kernel/VERSIONS.env"],
+        ["git", "diff", "-U0", base_ref, head_ref, "--", rel_path],
         cwd=repo_root,
         capture_output=True,
         text=True,
@@ -450,6 +784,22 @@ def _git_versions_diff(repo_root: pathlib.Path, base_ref: str, head_ref: str) ->
     if res.returncode != 0:
         return None
     return res.stdout
+
+
+def _git_file_at_ref(repo_root: pathlib.Path, ref: str, rel_path: str) -> str | None:
+    res = subprocess.run(
+        ["git", "show", f"{ref}:{rel_path}"],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+    )
+    if res.returncode != 0:
+        return None
+    return res.stdout
+
+
+def _git_versions_diff(repo_root: pathlib.Path, base_ref: str, head_ref: str) -> str | None:
+    return _git_file_diff(repo_root, base_ref, head_ref, "kernel/VERSIONS.env")
 
 
 def _git_ref_exists(repo_root: pathlib.Path, ref: str) -> bool:
@@ -473,6 +823,9 @@ def plan_automatic_ci(
     event_before: str = "",
     changed_files: list[str] | None = None,
     versions_diff: str | None = None,
+    ci_yml_diff: str | None = None,
+    ci_yml_text: str | None = None,
+    base_ci_yml_text: str | None = None,
 ) -> dict[str, object]:
     """Compute the automatic (`push` / `pull_request`) CI build plan."""
     infos = load_device_info(repo_root, verified_devices)
@@ -537,6 +890,26 @@ def plan_automatic_ci(
             }
         if "kernel/VERSIONS.env" in changed_files and versions_diff is None:
             versions_diff = _git_versions_diff(repo_root, base_ref, "HEAD")
+        if ".github/workflows/ci.yml" in changed_files:
+            if ci_yml_diff is None:
+                ci_yml_diff = _git_file_diff(repo_root, base_ref, "HEAD", ".github/workflows/ci.yml")
+            if ci_yml_text is None:
+                ci_path = repo_root / ".github" / "workflows" / "ci.yml"
+                if ci_path.is_file():
+                    ci_yml_text = ci_path.read_text(encoding="utf-8")
+            if base_ci_yml_text is None:
+                base_ci_yml_text = _git_file_at_ref(repo_root, base_ref, ".github/workflows/ci.yml")
+                if base_ci_yml_text is None:
+                    return {
+                        "kernel_devices": list(verified_devices),
+                        "rootfs_devices": list(verified_devices),
+                        "arch_devices": list(arch_verified),
+                        "run_build": True,
+                        "run_debian_build": True,
+                        "run_arch_build": bool(arch_verified),
+                        "package_sources": False,
+                        "reasons": ["base ci.yml unavailable: fail-closed full build"],
+                    }
 
     kernel_devices, rootfs_devices, arch_devices, reasons = classify_changed_files_full(
         changed_files,
@@ -545,6 +918,9 @@ def plan_automatic_ci(
         event=event,
         versions_diff=versions_diff,
         verified_arch_devices=arch_verified,
+        ci_yml_diff=ci_yml_diff,
+        ci_yml_text=ci_yml_text,
+        base_ci_yml_text=base_ci_yml_text,
     )
     return {
         "kernel_devices": kernel_devices,
