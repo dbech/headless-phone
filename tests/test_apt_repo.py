@@ -900,6 +900,79 @@ class TestAptRepoBuilder(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_device_deb_preserves_bootctrl_none_across_devinfo_upgrade(self) -> None:
+        if not shutil.which("dpkg-deb"):
+            self.skipTest("dpkg-deb required")
+        with tempfile.TemporaryDirectory(prefix="oriole-deb-guard-") as td:
+            base = pathlib.Path(td)
+            out_dir = base / "out"
+            out_dir.mkdir()
+            subprocess.run(
+                [
+                    "bash",
+                    str(REPO_ROOT / "packages/device/build-deb.sh"),
+                    "--device",
+                    "oriole",
+                    "--version",
+                    "0.8.0",
+                    "--skip-runtimes",
+                    str(out_dir),
+                ],
+                cwd=REPO_ROOT,
+                check=True,
+                capture_output=True,
+            )
+            deb = out_dir / "headless-phone-device-oriole_0.8.0_arm64.deb"
+            self.assertTrue(deb.is_file())
+            ctrl = base / "ctrl"
+            data = base / "data"
+            subprocess.run(["dpkg-deb", "-e", str(deb), str(ctrl)], check=True)
+            subprocess.run(["dpkg-deb", "-x", str(deb), str(data)], check=True)
+            packaged_bootctrl = (data / "etc/headless-phone/bootctrl.conf").read_bytes()
+            self.assertIn(b"BOOTCTRL_BACKEND=devinfo\n", packaged_bootctrl)
+
+            # 1. Existing unmodified BOOTCTRL_BACKEND=none must stay none and stage .dpkg-dist
+            root_none = base / "root_none"
+            cfg_none = root_none / "etc/headless-phone/bootctrl.conf"
+            cfg_none.parent.mkdir(parents=True)
+            old_none = b"BOOTCTRL_BACKEND=none\nBOOT_DEVICE=14700000.ufs\nBOOTCTRL_ALLOW_BOOTLOADERS=\n"
+            cfg_none.write_bytes(old_none)
+            env_none = {**os.environ, "HEADLESS_PKG_ROOT": str(root_none)}
+            subprocess.run(["sh", str(ctrl / "preinst"), "upgrade", "0.8.0~git1"], env=env_none, check=True)
+            # Simulate dpkg replacing the unmodified conffile with packaged devinfo bytes
+            cfg_none.write_bytes(packaged_bootctrl)
+            res = subprocess.run(
+                ["sh", str(ctrl / "postinst"), "configure", "0.8.0~git1"],
+                env=env_none,
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(cfg_none.read_bytes(), old_none)
+            self.assertEqual((root_none / "etc/headless-phone/bootctrl.conf.dpkg-dist").read_bytes(), packaged_bootctrl)
+            self.assertFalse((root_none / "var/lib/headless-phone/preserve-bootctrl-none-oriole.conf").exists())
+            self.assertIn("preserved existing BOOTCTRL_BACKEND=none", res.stderr)
+
+            # 2. Fresh install (no prior bootctrl.conf) gets devinfo directly
+            root_fresh = base / "root_fresh"
+            (root_fresh / "etc/headless-phone").mkdir(parents=True)
+            env_fresh = {**os.environ, "HEADLESS_PKG_ROOT": str(root_fresh)}
+            subprocess.run(["sh", str(ctrl / "preinst"), "install"], env=env_fresh, check=True)
+            (root_fresh / "etc/headless-phone/bootctrl.conf").write_bytes(packaged_bootctrl)
+            subprocess.run(["sh", str(ctrl / "postinst"), "configure"], env=env_fresh, check=True)
+            self.assertEqual((root_fresh / "etc/headless-phone/bootctrl.conf").read_bytes(), packaged_bootctrl)
+            self.assertFalse((root_fresh / "etc/headless-phone/bootctrl.conf.dpkg-dist").exists())
+
+            # 3. Abort-upgrade cleans up the sentinel
+            root_abort = base / "root_abort"
+            (root_abort / "etc/headless-phone").mkdir(parents=True)
+            (root_abort / "etc/headless-phone/bootctrl.conf").write_bytes(old_none)
+            env_abort = {**os.environ, "HEADLESS_PKG_ROOT": str(root_abort)}
+            subprocess.run(["sh", str(ctrl / "preinst"), "upgrade", "0.8.0~git1"], env=env_abort, check=True)
+            self.assertTrue((root_abort / "var/lib/headless-phone/preserve-bootctrl-none-oriole.conf").is_file())
+            subprocess.run(["sh", str(ctrl / "postrm"), "abort-upgrade", "0.8.0~git1"], env=env_abort, check=True)
+            self.assertFalse((root_abort / "var/lib/headless-phone/preserve-bootctrl-none-oriole.conf").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

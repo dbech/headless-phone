@@ -297,16 +297,29 @@ export function ConnectStep({
             </ul>
 
             {device.bootctrlBackend === "devinfo" &&
-              preflight.bootloaderAllowlistStatus === "matched" &&
-              !isSwitchingSlot &&
-              autoBootctrlSupport !== false && (
+              autoBootctrlSupport !== false &&
+              (preflight.bootloaderAllowlistStatus === "matched" || isSwitchingSlot) && (
                 <div className="mt-4">
                   <Notice tone="warn" title="Keep both A/B bootloader slots aligned">
-                    Fastboot only reports the active slot ({preflight.currentSlot ?? targetSlot}:{" "}
-                    <code>{preflight.versionBootloader}</code>). Automatic <code>devinfo</code> boot-success marking
-                    advances one-way anti-rollback counters on the next boot, which can leave the inactive slot
-                    unbootable if it still has an older bootloader. Align both slots first (for example with{" "}
-                    <code>tools/update-firmware.py</code>) if they differ.
+                    {isSwitchingSlot ? (
+                      <>
+                        Fastboot only reports the active slot ({preflight.currentSlot ?? "?"}:{" "}
+                        <code>{preflight.versionBootloader || "unknown"}</code>), not target slot{" "}
+                        <code>{targetSlot}</code>. If target slot <code>{targetSlot}</code> carries an allowlisted
+                        bootloader, automatic <code>devinfo</code> boot-success marking will advance one-way
+                        anti-rollback counters on first boot, which can leave an older bootloader on slot{" "}
+                        <code>{preflight.currentSlot ?? "?"}</code> unbootable. Align both slots first (for example
+                        with <code>tools/update-firmware.py</code>) if they differ.
+                      </>
+                    ) : (
+                      <>
+                        Fastboot only reports the active slot ({preflight.currentSlot ?? targetSlot}:{" "}
+                        <code>{preflight.versionBootloader}</code>). Automatic <code>devinfo</code> boot-success
+                        marking advances one-way anti-rollback counters on the next boot, which can leave the inactive
+                        slot unbootable if it still has an older bootloader. Align both slots first (for example with{" "}
+                        <code>tools/update-firmware.py</code>) if they differ.
+                      </>
+                    )}
                   </Notice>
                 </div>
               )}

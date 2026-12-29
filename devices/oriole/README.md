@@ -41,7 +41,7 @@ Tested live on Google Pixel 6 (`oriole`, 128 GB) with both A/B slots aligned on 
 
 ## Stock Firmware Alignment (`slider-17.0-15681480`)
 
-Before flashing Debian (and before `mark-boot-ok` writes `DEVINFO_FLAG_SUCCESSFUL=1`), ensure **both** A/B slots run the matched GrapheneOS `oriole` `slider-17.0-15681480` bootloader and clean `17-qpr2` `super` partition using [`tools/update-firmware.py`](../../tools/update-firmware.py):
+Before flashing Debian (and before `mark-boot-ok` writes `DEVINFO_FLAG_SUCCESSFUL=1`), download and **signature-verify** an official GrapheneOS `oriole` factory bundle (`oriole-install-2026113000`, bootloader `slider-17.0-15681480`), unpack it, and align **both** A/B slots and `super` using [`tools/update-firmware.py`](../../tools/update-firmware.py) (which expects an already-verified bundle):
 
 ```bash
 python3 tools/update-firmware.py \
@@ -52,6 +52,8 @@ python3 tools/update-firmware.py \
 ```
 
 Then re-run without `--dry-run`. This updates `bootloader` across both slots, updates `radio`, and flashes factory `super` without touching `userdata` or `headless-phone` boot partitions.
+
+> **Upgrading from an experimental pre-`v0.8.0` `oriole` install:** If `/etc/headless-phone/bootctrl.conf` currently sets `BOOTCTRL_BACKEND=none`, upgrading `headless-phone-device-oriole` via APT preserves `BOOTCTRL_BACKEND=none` and writes the verified `devinfo` configuration to `/etc/headless-phone/bootctrl.conf.dpkg-dist` so automatic boot-success marking never enables before both A/B bootloader slots are aligned. Once both slots run `slider-17.0-15681480`, adopt `/etc/headless-phone/bootctrl.conf.dpkg-dist` (and run `sudo mark-boot-ok` to verify).
 
 ## Build and Flash
 
