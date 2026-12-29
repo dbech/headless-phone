@@ -127,7 +127,9 @@ async function createSessionOpfsBacking(): Promise<{ backing: OpfsSyncBackingSto
   const uuid =
     typeof crypto.randomUUID === "function"
       ? crypto.randomUUID()
-      : `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+      : Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) =>
+          b.toString(16).padStart(2, "0")
+        ).join("");
   const name = `${SCRATCH_PREFIX}${uuid}${SCRATCH_SUFFIX}`;
   const fileHandle = await root.getFileHandle(name, { create: true });
   const syncHandle = await (

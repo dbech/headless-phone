@@ -44,7 +44,7 @@ jobs:
       release_url: ${{ steps.check.outputs.release_url }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -113,7 +113,7 @@ jobs:
       tarball_sha256: ${{ steps.report.outputs.tarball_sha256 }}
     steps:
       - name: Checkout repository (read-only, no persisted credentials)
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -347,7 +347,7 @@ jobs:
 
       - name: Upload verification diagnostic report
         if: always() && !cancelled()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: btop-update-verify
           path: ${{ runner.temp }}/verify-artifact/verify-result.json
@@ -385,14 +385,14 @@ jobs:
       issues: write
     steps:
       - name: Checkout clean repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           token: ${{ secrets.BTOP_UPDATE_PR_TOKEN || github.token }}
           fetch-depth: 0
 
       - name: Download verification diagnostic report
         continue-on-error: true
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: btop-update-verify
           path: ${{ runner.temp }}/verify-artifact
