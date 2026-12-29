@@ -8,6 +8,7 @@ import functools
 import gzip
 import hashlib
 import http.server
+import importlib.machinery
 import importlib.util
 import io
 import json
@@ -21,6 +22,7 @@ import tarfile
 import tempfile
 import threading
 import unittest
+from unittest import mock
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 
@@ -963,15 +965,46 @@ class TestAptRepoBuilder(unittest.TestCase):
             self.assertEqual((root_fresh / "etc/headless-phone/bootctrl.conf").read_bytes(), packaged_bootctrl)
             self.assertFalse((root_fresh / "etc/headless-phone/bootctrl.conf.dpkg-dist").exists())
 
-            # 3. Abort-upgrade cleans up the sentinel
+            # 3. Abort-upgrade after bootctrl.conf was flipped restores none and cleans sentinel
             root_abort = base / "root_abort"
-            (root_abort / "etc/headless-phone").mkdir(parents=True)
-            (root_abort / "etc/headless-phone/bootctrl.conf").write_bytes(old_none)
+            cfg_abort = root_abort / "etc/headless-phone/bootctrl.conf"
+            cfg_abort.parent.mkdir(parents=True)
+            cfg_abort.write_bytes(old_none)
             env_abort = {**os.environ, "HEADLESS_PKG_ROOT": str(root_abort)}
             subprocess.run(["sh", str(ctrl / "preinst"), "upgrade", "0.8.0~git1"], env=env_abort, check=True)
-            self.assertTrue((root_abort / "var/lib/headless-phone/preserve-bootctrl-none-oriole.conf").is_file())
+            sentinel_abort = root_abort / "var/lib/headless-phone/preserve-bootctrl-none-oriole.conf"
+            self.assertTrue(sentinel_abort.is_file())
+            cfg_abort.write_bytes(packaged_bootctrl)
+
+            # 4. While the sentinel is present (e.g. power loss mid-upgrade), mark-boot-ok refuses devinfo writes
+            mbo_path = REPO_ROOT / "rootfs/overlay/usr/local/sbin/mark-boot-ok"
+            mbo_loader = importlib.machinery.SourceFileLoader("mark_boot_ok_sentinel_test", str(mbo_path))
+            mbo_spec = importlib.util.spec_from_loader(mbo_loader.name, mbo_loader)
+            assert mbo_spec is not None
+            mbo = importlib.util.module_from_spec(mbo_spec)
+            mbo_loader.exec_module(mbo)
+            with (
+                mock.patch.object(mbo, "STATE_DIR", root_abort / "var/lib/headless-phone"),
+                mock.patch.object(
+                    mbo,
+                    "read_config",
+                    return_value={
+                        "BOOTCTRL_BACKEND": "devinfo",
+                        "BOOT_DEVICE": "14700000.ufs",
+                        "BOOTCTRL_ALLOW_BOOTLOADERS": "slider-17.0-15681480",
+                        "BOOTCTRL_ALLOW_ABL_SHA256": "",
+                        "BOOTCTRL_ALLOW_XBL_SHA256": "",
+                    },
+                ),
+                mock.patch.object(mbo, "read_slot_suffix", return_value="_b"),
+                mock.patch.object(mbo, "read_bootloader_version_detailed") as bl_mock,
+            ):
+                self.assertEqual(mbo.main([]), 0)
+                bl_mock.assert_not_called()
+
             subprocess.run(["sh", str(ctrl / "postrm"), "abort-upgrade", "0.8.0~git1"], env=env_abort, check=True)
-            self.assertFalse((root_abort / "var/lib/headless-phone/preserve-bootctrl-none-oriole.conf").exists())
+            self.assertEqual(cfg_abort.read_bytes(), old_none)
+            self.assertFalse(sentinel_abort.exists())
 
 
 if __name__ == "__main__":

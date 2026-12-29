@@ -309,9 +309,9 @@ if cfg.is_file() and not cfg.is_symlink():
                 pass
 PY
     fi
-    if [ -f /usr/lib/headless-phone/headless_apt_migrate.py ]; then
+    if [ -z "\${HEADLESS_PKG_ROOT:-}" ] && [ -f /usr/lib/headless-phone/headless_apt_migrate.py ]; then
       /usr/bin/python3 /usr/lib/headless-phone/headless_apt_migrate.py --phase preinst-device --incoming-b64 "\${INCOMING_B64}"
-    elif [ -f /var/lib/headless-phone/installed-system-manifest.json ] || [ -f /var/lib/headless-phone/installed-system-manifest.json.pre-apt ]; then
+    elif [ -z "\${HEADLESS_PKG_ROOT:-}" ] && { [ -f /var/lib/headless-phone/installed-system-manifest.json ] || [ -f /var/lib/headless-phone/installed-system-manifest.json.pre-apt ]; }; then
       # First-time <= v0.6.0 migration when dpkg unpacks headless-phone-device-<dev>
       # before headless-phone-system: preserve manifest, stash unmodified conffiles,
       # and atomically replace them in-place with incoming packaged contents so live
@@ -412,9 +412,6 @@ cat > "${PKG_ROOT}/DEBIAN/postinst" <<EOF
 set -e
 case "\$1" in
   configure)
-    if [ -f /usr/lib/headless-phone/headless_apt_migrate.py ]; then
-      /usr/bin/python3 /usr/lib/headless-phone/headless_apt_migrate.py --phase postinst-device --device "${DEVICE}"
-    fi
     if [ "${DEVICE_BOOTCTRL_BACKEND}" = "devinfo" ]; then
       /usr/bin/python3 - "${DEVICE}" <<'PY'
 import os, pathlib, sys
@@ -468,6 +465,9 @@ if sentinel.is_file() and not sentinel.is_symlink():
     fsync_dir(state)
 PY
     fi
+    if [ -z "\${HEADLESS_PKG_ROOT:-}" ] && [ -f /usr/lib/headless-phone/headless_apt_migrate.py ]; then
+      /usr/bin/python3 /usr/lib/headless-phone/headless_apt_migrate.py --phase postinst-device --device "${DEVICE}"
+    fi
     if [ -z "\${HEADLESS_PKG_ROOT:-}" ] && command -v systemctl >/dev/null 2>&1; then
       # Apply default enable/disable state only on initial install (preserve operator overrides such as opt-in rmtfs.service).
       if [ -z "\$2" ]; then
@@ -492,13 +492,48 @@ chmod 0755 "${PKG_ROOT}/DEBIAN/postinst"
   cat <<'EOF'
 case "$1" in
   abort-install|abort-upgrade)
-    SENTINEL="${HEADLESS_PKG_ROOT:-}/var/lib/headless-phone/preserve-bootctrl-none-${DEVICE}.conf"
-    if [ -f "${SENTINEL}" ] && [ ! -L "${SENTINEL}" ]; then
-      rm -f "${SENTINEL}"
-    fi
-    if [ -f /usr/lib/headless-phone/headless_apt_migrate.py ]; then
+    /usr/bin/python3 - "${DEVICE}" <<'PY'
+import os, pathlib, sys
+dev = sys.argv[1]
+root = pathlib.Path(os.environ.get("HEADLESS_PKG_ROOT", "/"))
+state = root / "var/lib/headless-phone"
+sentinel = state / f"preserve-bootctrl-none-{dev}.conf"
+def fsync_dir(d):
+    try:
+        dfd = os.open(str(d), os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
+if sentinel.is_file() and not sentinel.is_symlink():
+    preserved = sentinel.read_bytes()
+    cfg = root / "etc/headless-phone/bootctrl.conf"
+    if cfg.is_file() and not cfg.is_symlink():
+        cur = cfg.read_bytes()
+        backend = ""
+        for line in cur.decode("utf-8", errors="replace").splitlines():
+            s = line.split("#", 1)[0].strip()
+            if "=" in s:
+                k, v = s.split("=", 1)
+                if k.strip() == "BOOTCTRL_BACKEND":
+                    backend = v.strip().strip("\"'").lower()
+        if backend != "none":
+            tmp = cfg.parent / f".{cfg.name}.{os.getpid()}.tmp"
+            with tmp.open("wb") as fh:
+                fh.write(preserved)
+                fh.flush()
+                os.chmod(tmp, 0o644)
+                os.fsync(fh.fileno())
+            os.replace(tmp, cfg)
+            fsync_dir(cfg.parent)
+    sentinel.unlink(missing_ok=True)
+    fsync_dir(state)
+PY
+    if [ -z "${HEADLESS_PKG_ROOT:-}" ] && [ -f /usr/lib/headless-phone/headless_apt_migrate.py ]; then
       /usr/bin/python3 /usr/lib/headless-phone/headless_apt_migrate.py --phase abort-device
-    elif [ -f /var/lib/headless-phone/pre-apt-conffiles-device.json ]; then
+    elif [ -z "${HEADLESS_PKG_ROOT:-}" ] && [ -f /var/lib/headless-phone/pre-apt-conffiles-device.json ]; then
       /usr/bin/python3 - <<'PY'
 import hashlib, json, os, pathlib, shutil
 def fsync_dir(d):
