@@ -4,7 +4,6 @@ pool immutability, rolling-toolchain recipe reuse, and Arch overlay config."""
 
 from __future__ import annotations
 
-import atexit
 import base64
 import functools
 import hashlib
@@ -104,23 +103,39 @@ _CACHED_GPG_KEYS: dict[tuple[str, str], tuple[str, pathlib.Path, bytes]] = {}
 _GPG_CACHE_DIR: pathlib.Path | None = None
 
 
+def _kill_gpg_agent(homedir: pathlib.Path) -> None:
+    gpgconf = shutil.which("gpgconf")
+    if gpgconf and homedir.is_dir():
+        subprocess.run([gpgconf, "--homedir", str(homedir), "--kill", "all"], capture_output=True, check=False)
+
+
 def _cleanup_gpg_cache() -> None:
+    global _GPG_CACHE_DIR
+    for _fpr, seed_home, _pub in list(_CACHED_GPG_KEYS.values()):
+        _kill_gpg_agent(seed_home)
+    _CACHED_GPG_KEYS.clear()
     if _GPG_CACHE_DIR is not None:
         shutil.rmtree(_GPG_CACHE_DIR, ignore_errors=True)
+        _GPG_CACHE_DIR = None
 
 
-atexit.register(_cleanup_gpg_cache)
-
-
-def _gen_ephemeral_gpg_key(gpg: str, gnupg_home: pathlib.Path, email: str) -> tuple[str, pathlib.Path]:
+def _gen_ephemeral_gpg_key(
+    gpg: str,
+    gnupg_home: pathlib.Path,
+    email: str,
+    *,
+    slot: str | None = None,
+) -> tuple[str, pathlib.Path]:
     global _GPG_CACHE_DIR
-    slot = "other" if email.startswith("other") else "primary"
-    cache_key = (gpg, slot)
+    cache_slot = slot if slot is not None else email
+    cache_key = (gpg, cache_slot)
     if cache_key not in _CACHED_GPG_KEYS:
         if _GPG_CACHE_DIR is None:
             _GPG_CACHE_DIR = pathlib.Path(tempfile.mkdtemp(prefix="pacman-test-gpg-cache-"))
             os.chmod(_GPG_CACHE_DIR, 0o700)
-        seed_home = _GPG_CACHE_DIR / slot
+            unittest.addModuleCleanup(_cleanup_gpg_cache)
+        seed_dir_name = hashlib.sha256(cache_slot.encode("utf-8")).hexdigest()[:16]
+        seed_home = _GPG_CACHE_DIR / seed_dir_name
         seed_home.mkdir(mode=0o700, exist_ok=True)
         os.chmod(seed_home, 0o700)
         batch = (
@@ -129,7 +144,7 @@ def _gen_ephemeral_gpg_key(gpg: str, gnupg_home: pathlib.Path, email: str) -> tu
             "Key-Length: 2048\n"
             "Key-Usage: sign\n"
             "Name-Real: headless-phone Pacman Test Key\n"
-            f"Name-Email: {slot}@example.invalid\n"
+            f"Name-Email: {email}\n"
             "Expire-Date: 0\n"
             "%commit\n"
         )
@@ -159,6 +174,7 @@ def _gen_ephemeral_gpg_key(gpg: str, gnupg_home: pathlib.Path, email: str) -> tu
             capture_output=True,
             check=True,
         )
+        _kill_gpg_agent(seed_home)
         _CACHED_GPG_KEYS[cache_key] = (fpr, seed_home, exp.stdout)
 
     fpr, seed_home, pub_bytes = _CACHED_GPG_KEYS[cache_key]
@@ -385,8 +401,8 @@ class TestPacmanRepoBuilder(unittest.TestCase):
 
         with tempfile.TemporaryDirectory(prefix="pacman-gpg-live-") as td:
             tmp = pathlib.Path(td)
-            fpr, pub_key = _gen_ephemeral_gpg_key(gpg, tmp / "gnupg", "pac@example.invalid")
-            other_fpr, other_pub = _gen_ephemeral_gpg_key(gpg, tmp / "gnupg_other", "other@example.invalid")
+            fpr, pub_key = _gen_ephemeral_gpg_key(gpg, tmp / "gnupg", "pac@example.invalid", slot="primary")
+            other_fpr, other_pub = _gen_ephemeral_gpg_key(gpg, tmp / "gnupg_other", "other@example.invalid", slot="other")
 
             # Secret key rejection (armored & binary)
             sec_a = tmp / "sec.asc"
@@ -879,7 +895,7 @@ class TestArchNativePackageBuilders(unittest.TestCase):
             # 4. End-to-end: build and verify a GPG-signed Pacman repository containing all built packages!
             gpg = shutil.which("gpg")
             if gpg:
-                fpr, pub_key = _gen_ephemeral_gpg_key(gpg, base / "gnupg", "arch-e2e@example.invalid")
+                fpr, pub_key = _gen_ephemeral_gpg_key(gpg, base / "gnupg", "arch-e2e@example.invalid", slot="primary")
                 repo_dir = base / "repo"
                 res = self.repo_mod.build_repo(
                     pkg_paths=[sys_pkg, raven_pkg, flame_pkg, kver_pkg, kmeta_pkg],

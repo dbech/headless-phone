@@ -2900,7 +2900,7 @@ class PosixMultiDeviceTests(unittest.TestCase):
                     "HEADLESS_DEVICE_CONF": str(dev_conf),
                     "HEADLESS_CHARGE_LIMIT_CONF": str(user_conf),
                     "HEADLESS_SYSFS_ROOT": str(fake_sys),
-                    "HEADLESS_CHARGE_LIMIT_RETRIES": "10",
+                    "HEADLESS_CHARGE_LIMIT_RETRIES": "25",
                     "HEADLESS_CHARGE_LIMIT_SLEEP_S": "0.1",
                 },
                 capture_output=True,

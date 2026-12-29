@@ -4,7 +4,6 @@ pool immutability, overlay APT configuration templates, and apt-repo-sync."""
 
 from __future__ import annotations
 
-import atexit
 import functools
 import gzip
 import hashlib
@@ -101,23 +100,39 @@ _CACHED_GPG_KEYS: dict[tuple[str, str], tuple[str, pathlib.Path, bytes]] = {}
 _GPG_CACHE_DIR: pathlib.Path | None = None
 
 
+def _kill_gpg_agent(homedir: pathlib.Path) -> None:
+    gpgconf = shutil.which("gpgconf")
+    if gpgconf and homedir.is_dir():
+        subprocess.run([gpgconf, "--homedir", str(homedir), "--kill", "all"], capture_output=True, check=False)
+
+
 def _cleanup_gpg_cache() -> None:
+    global _GPG_CACHE_DIR
+    for _fpr, seed_home, _pub in list(_CACHED_GPG_KEYS.values()):
+        _kill_gpg_agent(seed_home)
+    _CACHED_GPG_KEYS.clear()
     if _GPG_CACHE_DIR is not None:
         shutil.rmtree(_GPG_CACHE_DIR, ignore_errors=True)
+        _GPG_CACHE_DIR = None
 
 
-atexit.register(_cleanup_gpg_cache)
-
-
-def _gen_ephemeral_gpg_key(gpg: str, gnupg_home: pathlib.Path, email: str) -> tuple[str, pathlib.Path]:
+def _gen_ephemeral_gpg_key(
+    gpg: str,
+    gnupg_home: pathlib.Path,
+    email: str,
+    *,
+    slot: str | None = None,
+) -> tuple[str, pathlib.Path]:
     global _GPG_CACHE_DIR
-    slot = "other" if email.startswith("other") else "primary"
-    cache_key = (gpg, slot)
+    cache_slot = slot if slot is not None else email
+    cache_key = (gpg, cache_slot)
     if cache_key not in _CACHED_GPG_KEYS:
         if _GPG_CACHE_DIR is None:
             _GPG_CACHE_DIR = pathlib.Path(tempfile.mkdtemp(prefix="apt-test-gpg-cache-"))
             os.chmod(_GPG_CACHE_DIR, 0o700)
-        seed_home = _GPG_CACHE_DIR / slot
+            unittest.addModuleCleanup(_cleanup_gpg_cache)
+        seed_dir_name = hashlib.sha256(cache_slot.encode("utf-8")).hexdigest()[:16]
+        seed_home = _GPG_CACHE_DIR / seed_dir_name
         seed_home.mkdir(mode=0o700, exist_ok=True)
         os.chmod(seed_home, 0o700)
         batch = (
@@ -126,7 +141,7 @@ def _gen_ephemeral_gpg_key(gpg: str, gnupg_home: pathlib.Path, email: str) -> tu
             "Key-Length: 2048\n"
             "Key-Usage: sign\n"
             "Name-Real: headless-phone Test Key\n"
-            f"Name-Email: {slot}@example.invalid\n"
+            f"Name-Email: {email}\n"
             "Expire-Date: 0\n"
             "%commit\n"
         )
@@ -160,6 +175,7 @@ def _gen_ephemeral_gpg_key(gpg: str, gnupg_home: pathlib.Path, email: str) -> tu
             capture_output=True,
             check=True,
         )
+        _kill_gpg_agent(seed_home)
         _CACHED_GPG_KEYS[cache_key] = (fpr, seed_home, exp.stdout)
 
     fpr, seed_home, pub_bytes = _CACHED_GPG_KEYS[cache_key]
@@ -406,8 +422,8 @@ class TestAptRepoBuilder(unittest.TestCase):
 
         with tempfile.TemporaryDirectory(prefix="apt-live-sync-") as td:
             tmp = pathlib.Path(td)
-            fpr, pub_key = _gen_ephemeral_gpg_key(gpg, tmp / "gnupg", "live@example.invalid")
-            other_fpr, other_pub = _gen_ephemeral_gpg_key(gpg, tmp / "gnupg_other", "other2@example.invalid")
+            fpr, pub_key = _gen_ephemeral_gpg_key(gpg, tmp / "gnupg", "live@example.invalid", slot="primary")
+            other_fpr, other_pub = _gen_ephemeral_gpg_key(gpg, tmp / "gnupg_other", "other2@example.invalid", slot="other")
 
             deb_v1 = _create_synthetic_deb(
                 tmp / "v1.deb", package="btop", version="1.4.8-1+headless1", payload=b"#!/bin/sh\necho v1\n"
@@ -534,8 +550,8 @@ class TestAptRepoBuilder(unittest.TestCase):
 
         with tempfile.TemporaryDirectory(prefix="apt-repo-gpg-") as td:
             tmp = pathlib.Path(td)
-            fpr, pub_key = _gen_ephemeral_gpg_key(gpg, tmp / "gnupg", "test@example.invalid")
-            other_fpr, other_pub = _gen_ephemeral_gpg_key(gpg, tmp / "gnupg_other", "other@example.invalid")
+            fpr, pub_key = _gen_ephemeral_gpg_key(gpg, tmp / "gnupg", "test@example.invalid", slot="primary")
+            other_fpr, other_pub = _gen_ephemeral_gpg_key(gpg, tmp / "gnupg_other", "other@example.invalid", slot="other")
 
             # Export armored AND binary secret keys and verify validate_and_export_public_key rejects both!
             sec_armored = tmp / "secret.asc"

@@ -169,7 +169,7 @@ for attempt in $(seq 1 "${RETRY_SECONDS}"); do
 
   if [[ -z "${TARGET}" ]]; then
     if (( attempt < RETRY_SECONDS )); then
-      sleep "${RETRY_SLEEP}"
+      LC_NUMERIC=C sleep "${RETRY_SLEEP}"
     fi
     continue
   fi
@@ -190,15 +190,20 @@ for attempt in $(seq 1 "${RETRY_SECONDS}"); do
   fi
 
   if (( attempt < RETRY_SECONDS )); then
-    sleep "${RETRY_SLEEP}"
+    LC_NUMERIC=C sleep "${RETRY_SLEEP}"
   fi
 done
 shopt -u nullglob
 
+WAIT_DESC="${RETRY_SECONDS}s"
+if [[ "${RETRY_SLEEP}" != "1" ]]; then
+  WAIT_DESC="${RETRY_SECONDS} attempt(s)"
+fi
+
 if [[ -z "${FOUND_TARGET}" ]]; then
-  echo "[charge-limit] ${LAST_ERR} after ${RETRY_SECONDS}s; leaving defaults"
+  echo "[charge-limit] ${LAST_ERR} after ${WAIT_DESC}; leaving defaults"
   exit 0
 fi
 
-echo "[charge-limit] ERROR: ${LAST_ERR} after ${RETRY_SECONDS}s" >&2
+echo "[charge-limit] ERROR: ${LAST_ERR} after ${WAIT_DESC}" >&2
 exit 1

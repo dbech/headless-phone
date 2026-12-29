@@ -572,7 +572,9 @@ class TestHeadlessAudio(unittest.TestCase):
                     "        state_p.write_text(json.dumps(st))\n"
                     "        if pause_op == 'cset' and sys.argv[5] == '1,1' and not flag_p.exists():\n"
                     "            flag_p.write_text('1')\n"
-                    "            time.sleep(0.35)\n"
+                    "            dl = time.monotonic() + 3.0\n"
+                    "            while time.monotonic() < dl:\n"
+                    "                time.sleep(0.01)\n"
                     "        sys.exit(0)\n"
                     "    sys.exit(1)\n"
                     "if op == 'sget':\n"
@@ -589,7 +591,9 @@ class TestHeadlessAudio(unittest.TestCase):
                     "        state_p.write_text(json.dumps(st))\n"
                     "        if pause_op == 'sset' and val in ('1', 'on') and not flag_p.exists():\n"
                     "            flag_p.write_text('1')\n"
-                    "            time.sleep(0.35)\n"
+                    "            dl = time.monotonic() + 3.0\n"
+                    "            while time.monotonic() < dl:\n"
+                    "                time.sleep(0.01)\n"
                     "        sys.exit(0)\n"
                     "    sys.exit(1)\n"
                     "sys.exit(1)\n",
@@ -637,6 +641,7 @@ class TestHeadlessAudio(unittest.TestCase):
                     self.assertTrue(sig_flag.exists(), f"{mode} amixer stub never reached paused write")
                     sp.send_signal(signal.SIGTERM)
                     sp.communicate(timeout=5.0)
+                    self.assertNotEqual(sp.returncode, 0, f"{mode} audio-ctl was not interrupted by SIGTERM")
                 finally:
                     if sp.poll() is None:
                         sp.kill()

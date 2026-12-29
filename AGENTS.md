@@ -157,7 +157,7 @@ Work through all 7 stages in [`docs/device-parity-checklist.md`](docs/device-par
 
 ### Pre-Merge Verification Commands
 
-Run all relevant checks on **Linux / WSL2** with the zero-skip host dependencies installed (`gpg`, `zstd`, `e2fsprogs` (`mkfs.ext4`, `debugfs`), `tar`, `g++` / `g++-14`, `python3-yaml`, plus `aarch64-linux-gnu-gcc` when cross-compiling `tools/*/build.sh` workers):
+Run all relevant checks on **Linux / WSL2** with the zero-skip host dependencies installed (`gpg`, `zstd`, `e2fsprogs` (`mkfs.ext4`, `debugfs`), `device-tree-compiler`, `tar`, `g++` / `g++-14`, `python3-yaml`, plus `aarch64-linux-gnu-gcc` when cross-compiling `tools/*/build.sh` workers):
 
 ```bash
 # 1. Diff whitespace/conflict check, LF line endings & executable bits (100755) on touched files

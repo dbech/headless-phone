@@ -302,7 +302,7 @@ class ArchRootfsTests(unittest.TestCase):
             (tools / name).write_text(f"#!/usr/bin/env bash\nset -eu\n{body}\n", encoding="utf-8", newline="\n")
             (tools / name).chmod(0o755)
         env = {**os.environ, "OUT_DIR": str(out), "CAPTURED": str(captured), "BUILD_WORKDIR": str(tmp),
-               "BOOTSTRAP_MODE": "unshare", "HEADLESS_ZSTD_LEVEL": "1",
+               "BOOTSTRAP_MODE": "unshare", "HEADLESS_ZSTD_LEVEL": os.environ.get("HEADLESS_ZSTD_LEVEL", "1"),
                "PATH": f"{tools}:{os.environ['PATH']}", **env}
         env.pop("CC", None)
         result = subprocess.run(["bash", str(ARCH / "build.sh"), device], cwd=ROOT, env=env,
@@ -1196,7 +1196,7 @@ class ArchRootfsTests(unittest.TestCase):
                     command += ["--enable-service", service]
                 result = subprocess.run(
                     command, capture_output=True, text=True,
-                    env={**os.environ, "HEADLESS_ZSTD_LEVEL": "1"},
+                    env={**os.environ, "HEADLESS_ZSTD_LEVEL": os.environ.get("HEADLESS_ZSTD_LEVEL", "1")},
                 )
                 return result, json.loads((tmp / "installed.json").read_text())["default_enabled_services"]
 
@@ -1243,7 +1243,7 @@ class ArchRootfsTests(unittest.TestCase):
                 (extra / rel).write_text("override\n")
             archive = tmp / "bundle.tar.zst"
             installed = tmp / "installed.json"
-            fast_env = {**os.environ, "HEADLESS_ZSTD_LEVEL": "1"}
+            fast_env = {**os.environ, "HEADLESS_ZSTD_LEVEL": os.environ.get("HEADLESS_ZSTD_LEVEL", "1")}
             subprocess.run([sys.executable, ROOT / "rootfs/build_system_bundle.py", "--distro", "arch",
                             "--device", "xun", "--conf-stage", tmp, "--output-tar", archive,
                             "--output-manifest", installed, "--extra-overlay-dir", ARCH / "overlay",
