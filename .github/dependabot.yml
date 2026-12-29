@@ -9,7 +9,7 @@ updates:
       timezone: "UTC"
     cooldown:
       default-days: 7
-    open-pull-requests-limit: 3
+    open-pull-requests-limit: 2
     labels:
       - "dependencies"
     groups:
@@ -25,7 +25,7 @@ updates:
     directory: "/web"
     schedule:
       interval: "weekly"
-      day: "monday"
+      day: "tuesday"
       time: "06:00"
       timezone: "UTC"
     cooldown:
@@ -55,15 +55,35 @@ updates:
           - "@vitejs/*"
         update-types:
           - "major"
-      web-dev-major:
+      web-react-major:
         applies-to: "version-updates"
-        dependency-type: "development"
         patterns:
-          - "*"
-        exclude-patterns:
-          - "vite"
-          - "vitest"
-          - "@vitejs/*"
+          - "react"
+          - "react-dom"
+          - "@types/react"
+          - "@types/react-dom"
+        update-types:
+          - "major"
+      web-tailwind-major:
+        applies-to: "version-updates"
+        patterns:
+          - "tailwindcss"
+          - "@tailwindcss/*"
+        update-types:
+          - "major"
+      web-cloudflare-major:
+        applies-to: "version-updates"
+        patterns:
+          - "wrangler"
+          - "@cloudflare/*"
+        update-types:
+          - "major"
+      web-testing-major:
+        applies-to: "version-updates"
+        patterns:
+          - "@testing-library/*"
+          - "jsdom"
+          - "@playwright/*"
         update-types:
           - "major"
 
@@ -71,7 +91,7 @@ updates:
     directory: "/docs-site"
     schedule:
       interval: "weekly"
-      day: "monday"
+      day: "wednesday"
       time: "06:00"
       timezone: "UTC"
     cooldown:
@@ -88,11 +108,12 @@ updates:
         update-types:
           - "minor"
           - "patch"
-      docs-site-dev-major:
+      docs-site-astro-major:
         applies-to: "version-updates"
-        dependency-type: "development"
         patterns:
-          - "*"
+          - "astro"
+          - "@astrojs/*"
+          - "starlight-*"
         update-types:
           - "major"
 
@@ -100,7 +121,7 @@ updates:
     directory: "/repo-worker"
     schedule:
       interval: "weekly"
-      day: "monday"
+      day: "thursday"
       time: "06:00"
       timezone: "UTC"
     cooldown:
@@ -117,10 +138,18 @@ updates:
         update-types:
           - "minor"
           - "patch"
-      repo-worker-dev-major:
+      repo-worker-vite-major:
         applies-to: "version-updates"
-        dependency-type: "development"
         patterns:
-          - "*"
+          - "vite"
+          - "vitest"
+          - "@vitejs/*"
+        update-types:
+          - "major"
+      repo-worker-cloudflare-major:
+        applies-to: "version-updates"
+        patterns:
+          - "wrangler"
+          - "@cloudflare/*"
         update-types:
           - "major"
