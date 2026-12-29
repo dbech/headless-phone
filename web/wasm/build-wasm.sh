@@ -14,6 +14,16 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 WEB_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 OUT_DIR="${WEB_ROOT}/src/wasm"
 WORK_ROOT="${WASM_BUILD_DIR:-${HOME}/.cache/headless-wasm-build}"
+if [[ -z "${WASM_JOBS:-}" ]]; then
+  WASM_JOBS="$(nproc 2>/dev/null || echo 4)"
+  if [[ "${WASM_JOBS}" =~ ^[1-9][0-9]*$ ]] && (( ${#WASM_JOBS} > 2 || WASM_JOBS > 64 )); then
+    WASM_JOBS=64
+  fi
+fi
+if ! [[ "${WASM_JOBS}" =~ ^[1-9][0-9]{0,2}$ ]] || (( WASM_JOBS > 64 )); then
+  echo "ERROR: invalid WASM_JOBS='${WASM_JOBS}' (expected integer 1..64)" >&2
+  exit 1
+fi
 
 WASI_SDK_VER="25.0"
 WASI_SDK_TAG="wasi-sdk-25"
@@ -101,9 +111,14 @@ ZSTD_DEC_SRCS=(
 )
 
 ZSTD_OBJS=()
+ZSTD_PIDS=()
 for src in "${ZSTD_COMMON_SRCS[@]}" "${ZSTD_DEC_SRCS[@]}" "${SCRIPT_DIR}/zstd_stream.c"; do
   base="$(basename "${src}" .c)"
   obj="${ZSTD_OBJ_DIR}/${base}.o"
+  ZSTD_OBJS+=("${obj}")
+  while (( $(jobs -pr | wc -l) >= WASM_JOBS )); do
+    wait -n || true
+  done
   "${CC}" "${COMMON_CFLAGS[@]}" \
     -I"${ZSTD_SRC}/lib" \
     -I"${ZSTD_SRC}/lib/common" \
@@ -111,9 +126,17 @@ for src in "${ZSTD_COMMON_SRCS[@]}" "${ZSTD_DEC_SRCS[@]}" "${SCRIPT_DIR}/zstd_st
     -DZSTD_DISABLE_ASM=1 \
     -DZSTD_LEGACY_SUPPORT=0 \
     -DZSTD_MULTITHREAD=0 \
-    -c "${src}" -o "${obj}"
-  ZSTD_OBJS+=("${obj}")
+    -c "${src}" -o "${obj}" &
+  ZSTD_PIDS+=("$!")
 done
+ZSTD_FAIL=0
+for pid in "${ZSTD_PIDS[@]}"; do
+  wait "${pid}" || ZSTD_FAIL=1
+done
+if (( ZSTD_FAIL != 0 )); then
+  echo "ERROR: one or more zstd WASM compilation jobs failed" >&2
+  exit 1
+fi
 
 "${CC}" "${COMMON_CFLAGS[@]}" \
   -mexec-model=reactor \
@@ -296,9 +319,14 @@ E2FS_SRCS=(
 )
 
 E2FS_OBJS=()
+E2FS_PIDS=()
 for src in "${E2FS_SRCS[@]}" "${SCRIPT_DIR}/ext4_seed.c"; do
   base="$(basename "${src}" .c)"
   obj="${E2FS_BUILD}/${base}.o"
+  E2FS_OBJS+=("${obj}")
+  while (( $(jobs -pr | wc -l) >= WASM_JOBS )); do
+    wait -n || true
+  done
   "${CC}" "${COMMON_CFLAGS[@]}" \
     -DHAVE_CONFIG_H \
     -I"${E2FS_BUILD}/inc" \
@@ -309,9 +337,17 @@ for src in "${E2FS_SRCS[@]}" "${SCRIPT_DIR}/ext4_seed.c"; do
     -Wno-unused-parameter \
     -Wno-sign-compare \
     -Wno-deprecated-declarations \
-    -c "${src}" -o "${obj}"
-  E2FS_OBJS+=("${obj}")
+    -c "${src}" -o "${obj}" &
+  E2FS_PIDS+=("$!")
 done
+E2FS_FAIL=0
+for pid in "${E2FS_PIDS[@]}"; do
+  wait "${pid}" || E2FS_FAIL=1
+done
+if (( E2FS_FAIL != 0 )); then
+  echo "ERROR: one or more e2fsprogs WASM compilation jobs failed" >&2
+  exit 1
+fi
 
 "${AR}" rcs "${E2FS_BUILD}/libext2fs_wasm.a" "${E2FS_OBJS[@]}"
 
