@@ -1,4 +1,5 @@
 import { useEffect, useState, type ReactNode } from "react";
+import { autoBootctrlMinReleaseLabel } from "../config/schema";
 import { describeWebUsbError, type WebUsbFastbootClient } from "../fastboot/client";
 import type { SlotName } from "../fastboot/guardrails";
 import { getPreflightBlockingErrorsForSlot, runFastbootPreflight, type PreflightReport } from "../fastboot/preflight";
@@ -472,12 +473,12 @@ export function ConnectStep({
                           : device.bootctrlBackend === "none"
                             ? `${device.name} (${device.codename}) does not mark A/B slot success automatically yet; reboots will count down slot retries until marked successful manually.`
                             : autoBootctrlSupport === false
-                              ? `Release ${selectedReleaseTag ?? "selected"} predates automatic gpt-ab boot-success marking on ${device.name} (${device.codename}); reboots will count down slot retries until you upgrade via os-upgrade or enable gpt-ab.`
+                              ? `Release ${selectedReleaseTag ?? "selected"} predates automatic ${device.bootctrlBackend} boot-success marking on ${device.name} (${device.codename}); reboots will count down slot retries until you upgrade or enable ${device.bootctrlBackend}.`
                               : !includeUserdata
-                                ? `Boot-only installs on ${device.name} (${device.codename}) keep the existing rootfs in place; automatic gpt-ab boot-success marking only runs if that rootfs is v0.7.0+ (older rootfs builds count down slot retries).`
+                                ? `Boot-only installs on ${device.name} (${device.codename}) keep the existing rootfs in place; automatic ${device.bootctrlBackend} boot-success marking only runs if that rootfs is ${autoBootctrlMinReleaseLabel(device.codename) ?? "v0.7.0+"} (older rootfs builds count down slot retries).`
                                 : selectedReleaseTag
-                                  ? `Release ${selectedReleaseTag} could not be verified as v0.7.0+ for automatic gpt-ab boot-success marking on ${device.name} (${device.codename}); older rootfs builds count down slot retries.`
-                                  : `Local image installs on ${device.name} (${device.codename}) only mark A/B slot success automatically if the rootfs is v0.7.0+ (older rootfs builds count down slot retries).`}
+                                  ? `Release ${selectedReleaseTag} could not be verified as ${autoBootctrlMinReleaseLabel(device.codename) ?? "v0.7.0+"} for automatic ${device.bootctrlBackend} boot-success marking on ${device.name} (${device.codename}); older rootfs builds count down slot retries.`
+                                  : `Local image installs on ${device.name} (${device.codename}) only mark A/B slot success automatically if the rootfs is ${autoBootctrlMinReleaseLabel(device.codename) ?? "v0.7.0+"} (older rootfs builds count down slot retries).`}
                       </>
                     )}
                   </Check>

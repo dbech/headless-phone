@@ -92,7 +92,7 @@ class ArchWorkflowTests(unittest.TestCase):
         return dict(line.split("=", 1) for line in result.stdout.decode().splitlines())
 
     def test_automatic_builds_include_verified_arch(self):
-        verified = ["raven", "pdx223", "rango", "flame"]
+        verified = ["raven", "oriole", "pdx223", "rango", "flame"]
         arch_verified = ["raven", "flame"]
         for event, ref in (("push", "refs/heads/master"), ("push", "refs/tags/v1"), ("pull_request", "refs/pull/1/merge")):
             with self.subTest(event=event, ref=ref):

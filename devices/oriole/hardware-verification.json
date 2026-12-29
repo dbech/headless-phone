@@ -1,0 +1,37 @@
+{
+  "schema_version": 1,
+  "device": "oriole",
+  "verified_on_real_hardware": true,
+  "verified_date": "2026-12-29",
+  "verified_by": "nonragiono",
+  "hardware_units": "Google Pixel 6 (oriole, 128 GB, GrapheneOS oriole-install-2026113000 / slider-17.0-15681480)",
+  "kernel_backend": "grapheneos-6.1",
+  "kernel_commit": "0f4cb276261d7a272c2e96b5c3b2cd98241ea76d",
+  "is_ab_device": true,
+  "boot_header_version": 4,
+  "has_init_boot": false,
+  "has_vendor_boot": true,
+  "has_vendor_kernel_boot": false,
+  "has_dtbo": true,
+  "avb_hash_footer": false,
+  "bootctrl_backend": "devinfo",
+  "bootctrl_allow_slot_switch": false,
+  "bootloader_versions": [
+    "slider-17.0-15681480"
+  ],
+  "fastboot_product": "oriole",
+  "kernel_release": "6.1.193+ LTS (grapheneos-6.1 17-qpr2)",
+  "required_checks": {
+    "bootloader_unlocked": true,
+    "stage1_initramfs_boot": true,
+    "debian_cold_boot_ssh": true,
+    "networking_verified": true,
+    "usb_recovery_console": true,
+    "docker_verified": true,
+    "ab_bootctrl_verified": true,
+    "same_slot_ota_verified": true,
+    "webusb_install_verified": true,
+    "cross_slot_ota_verified": false
+  },
+  "notes": "Verified live on Google Pixel 6 (oriole, 128 GB) by @nonragiono (Discussion #34; bring-up fixes merged in PRs #35, #44, and #61) with both A/B slots aligned on GrapheneOS oriole-install-2026113000 (bootloader slider-17.0-15681480, ap-ar-ns:6 / ap-ar-s:3) via tools/update-firmware.py. Native oriole Debian 13 (trixie) arm64 build (2b6eb07 + PR #61 10-no-tty-reset.conf TTYReset=no drop-in): live Chromium WebUSB browser install to slot b via headless-phone.funnyhat.club with key-only SSH and Wi-Fi seeding, clean systemctl poweroff and cold boot from Power button (0 failed systemd units, bootreason=reboot), active-slot devinfo v3.15 mark-boot-ok across 3 consecutive reboots (BOOTCTRL_ALLOW_SLOT_SWITCH=0, slot-successful:b=yes, retry_count steady, anti-rollback counters unchanged), USB ttyGS0 (/dev/ttyACM0) login prompt, Docker CE, same-slot boot-ctl flash and bit-identical partition rollback, hw-status 20/21 (all 20 onboard GS101 entries ready; external Ethernet absent; UWB omitted as absent from SKU and uwb-ctl reports backend=none), GPU, MFC, SMFC JPEG, all 3 internal ISP cameras (0.2/0.3/1), AoC sensors, AoC audio, BT, NFC info, GNSS, ToF, and TPU setup. Earlier slot-a verification on the same phone (v0.6.0 rootfs + mount-vendor patch after firmware alignment) additionally measured Mali-G78 OpenCL 555 GFLOPS (0 verify errors), Abrolhos Edge TPU MobileDet SSD 3.4 ms / 298 FPS (zero firmware crashes), audio loopback, CS40L25A haptics, LM3644TT torch, ST21NFC tag poll, BCM47765 GNSS fix, volume buttons, and charge-limit (55/70 threshold stopping charging above 70%). Not exercised separately during bring-up: external USB-C Ethernet NIC, Qi wireless charging pad (p9221 sysfs telemetry ready in hw-status), standalone KVM/hwrng/ODPM/btop checks (ready in hw-status), cross-slot inactive-ab OTA, and optional Frigate/Kismet example stacks."
+}

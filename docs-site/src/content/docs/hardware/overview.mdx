@@ -29,7 +29,7 @@ hw-status
 hw-status --json
 ```
 
-On **GS101** (`raven`), `hw-status` checks all **22** subsystems. On **Tensor G5 Laguna** (`rango`), it checks the full **26-subsystem Tensor G5 matrix** (adding PowerVR DXT GPU, GXP Aurora DSP, WAVE6 VPU, foldable hinge Hall switch, dual-battery gauges, ZUFS storage, and 32-rail `cpm:ODPM`). On other SoCs (including **Google Pixel 4 `flame` / `sm8150`** and **Sony Xperia 1 IV `pdx223` / `sm8450`**), it automatically switches to a portable Linux matrix (`kvm`, `hwrng`, `wifi`, `ethernet`, `bluetooth`, `nfc`, `gnss`, `drm_gpu`, `v4l2_media`, `audio`, `usb_typec`, `battery`, `wireless_power`, `torch_leds`, `microsd`, `remoteproc_dsp`, `haptics`, `buttons`) plus device metadata from `/etc/headless-phone/device.conf`.
+On **GS101**, `hw-status` checks all **22** subsystems on `raven` (and **21** on `oriole`, omitting UWB which is absent from the Pixel 6 SKU). On **Tensor G5 Laguna** (`rango`), it checks the full **26-subsystem Tensor G5 matrix** (adding PowerVR DXT GPU, GXP Aurora DSP, WAVE6 VPU, foldable hinge Hall switch, dual-battery gauges, ZUFS storage, and 32-rail `cpm:ODPM`). On other SoCs (including **Google Pixel 4 `flame` / `sm8150`** and **Sony Xperia 1 IV `pdx223` / `sm8450`**), it automatically switches to a portable Linux matrix (`kvm`, `hwrng`, `wifi`, `ethernet`, `bluetooth`, `nfc`, `gnss`, `drm_gpu`, `v4l2_media`, `audio`, `usb_typec`, `battery`, `wireless_power`, `torch_leds`, `microsd`, `remoteproc_dsp`, `haptics`, `buttons`) plus device metadata from `/etc/headless-phone/device.conf`.
 
 ## 22 / 22 Verified Subsystems *(Pixel 6 Pro `raven`)*
 

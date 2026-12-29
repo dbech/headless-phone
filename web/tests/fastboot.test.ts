@@ -907,8 +907,8 @@ describe("Device catalog sync & multi-product matching (pdx223 / XQ-CT72)", () =
     expect(raven.avbHashFooter).toBe(false);
     expect(raven.supportsFrigate).toBe(true);
 
-    // Ordering keeps raven first, then verified devices (flame, pdx223, rango), then experimental (oriole, xun)
-    expect(DEVICE_CATALOG.devices.map((d) => d.codename)).toEqual(["raven", "flame", "pdx223", "rango", "oriole", "xun"]);
+    // Ordering keeps raven first, then verified devices (flame, oriole, pdx223, rango), then experimental (xun)
+    expect(DEVICE_CATALOG.devices.map((d) => d.codename)).toEqual(["raven", "flame", "oriole", "pdx223", "rango", "xun"]);
     const flame = getDeviceProfile("flame");
     expect(flame).toBeDefined();
     expect(flame!.bootHeaderVersion).toBe(2);
@@ -1079,16 +1079,26 @@ describe("Preflight & anti-rollback evaluation", () => {
     expect(bad.blockingErrors.length).toBe(3);
   });
 
-  it("flags oriole as experimental without automatic boot-success marking", () => {
+  it("passes preflight cleanly on verified oriole with allowlisted slider-17.0-15681480 bootloader", () => {
     const report = evaluatePreflight({
       ...baseInput,
       device: oriole,
       product: "oriole",
     });
     expect(report.blockingErrors).toEqual([]);
-    expect(report.bootloaderAllowlistStatus).toBe("unverified_device");
-    expect(report.warnings.some((w) => w.includes("experimental profile"))).toBe(true);
+    expect(report.bootloaderAllowlistStatus).toBe("matched");
+    expect(report.warnings).toEqual([]);
     expect(predictFallbackHostname("oriole", "AB-123456")).toBe("oriole-123456");
+
+    const mismatched = evaluatePreflight({
+      ...baseInput,
+      device: oriole,
+      product: "oriole",
+      versionBootloader: "slider-17.0-15199431",
+    });
+    expect(mismatched.blockingErrors).toEqual([]);
+    expect(mismatched.bootloaderAllowlistStatus).toBe("mismatched");
+    expect(mismatched.warnings.length).toBe(1);
   });
 
   it("evaluates Xiaomi Redmi Pad SE (xun) as experimental, recommends inactive slot regardless of stock slot, and shows Mi Unlock hint when locked", () => {
@@ -1259,6 +1269,12 @@ describe("Preflight & anti-rollback evaluation", () => {
     expect(supportsAutoBootctrlForSelection(pdx223, "local", null, false)).toBeNull();
     expect(supportsAutoBootctrlForSelection(raven, "release", "v0.6.0", false)).toBe(true);
     expect(supportsAutoBootctrlForSelection(oriole, "release", "v0.7.0", false)).toBe(false);
+    expect(supportsAutoBootctrlForSelection(oriole, "release", "v0.8.0-rc.1", false)).toBe(false);
+    expect(supportsAutoBootctrlForSelection(oriole, "release", "v0.8.0", false)).toBe(true);
+    expect(supportsAutoBootctrlForSelection(oriole, "release", "v1.0.0", false)).toBe(true);
+    expect(supportsAutoBootctrlForSelection(oriole, "release", "v0.8.0", true)).toBeNull();
+    expect(supportsAutoBootctrlForSelection(oriole, "local", null, false)).toBeNull();
+    expect(supportsAutoBootctrlForSelection(xun, "release", "v0.8.0", false)).toBe(false);
 
     // Pixel (raven) continues to recommend the currently active slot (b when active).
     const ravenSlotB = evaluatePreflight({ ...baseInput, currentSlot: "b" });
@@ -2571,7 +2587,7 @@ describe("5-partition Header v4 (rango) & dynamic partition support", () => {
       expect(dev.cameras.length).toBeGreaterThan(0);
     }
     expect(raven.verificationStatus).toBe("verified");
-    expect(oriole.verificationStatus).toBe("experimental");
+    expect(oriole.verificationStatus).toBe("verified");
   });
 
   it("queries partition-size:vendor_kernel_boot_{a,b} & init_boot_{a,b} for rango and skips disabled partitions", async () => {
