@@ -10,7 +10,7 @@
 #   kernel/build.sh <device>
 #
 # Environment variables:
-#   BUILD_MODE       custom (default, applies kernel/headless.fragment) | baseline (unmodified)
+#   BUILD_MODE       custom (default, applies kernel/headless.fragment + mainline-trim.fragment on mainline) | baseline (unmodified)
 #   BUILD_WORKDIR    Scratch dir for kernel source + Bazel/kbuild cache (default: /tmp/headless-build)
 #   KERNEL_SRC_DIR   Optional existing local kernel source tree (used by mainline backend)
 #   OUT_DIR          Output directory for dist artifacts (default: <repo>/out/<device>)
@@ -450,9 +450,19 @@ build_mainline() {
   echo "--- Configuring mainline kernel (${defconfig}, mode=${BUILD_MODE}) ---"
   make "${make_args[@]}" "${defconfig}"
 
+  local trim_cfg="${MAINLINE_TRIM_CONFIG:-1}"
+  if [[ ! "${trim_cfg}" =~ ^[01]$ ]]; then
+    echo "ERROR: invalid MAINLINE_TRIM_CONFIG='${trim_cfg}' (expected 0 or 1)" >&2
+    exit 1
+  fi
+
   if [[ "${BUILD_MODE}" == "custom" ]]; then
     local frags=()
-    if [[ "${MAINLINE_TRIM_CONFIG:-1}" == "1" && -f "${REPO_ROOT}/kernel/mainline-trim.fragment" ]]; then
+    if [[ "${trim_cfg}" == "1" ]]; then
+      if [[ ! -f "${REPO_ROOT}/kernel/mainline-trim.fragment" ]]; then
+        echo "ERROR: MAINLINE_TRIM_CONFIG=1 requires ${REPO_ROOT}/kernel/mainline-trim.fragment" >&2
+        exit 1
+      fi
       frags+=("${REPO_ROOT}/kernel/mainline-trim.fragment")
     fi
     frags+=("${REPO_ROOT}/kernel/headless.fragment")
@@ -759,6 +769,7 @@ PY
 DEVICE=${DEVICE}
 KERNEL_BACKEND=${KERNEL_BACKEND}
 MAINLINE_DEFCONFIG=${defconfig}
+MAINLINE_TRIM_CONFIG=${trim_cfg}
 BUILD_MODE=${BUILD_MODE}
 KERNEL_LOCALVERSION=${KERNEL_LOCALVERSION}
 KERNEL_RELEASE=${kver}
