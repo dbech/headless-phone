@@ -6,7 +6,7 @@
 
 Debian is the default on every device. Devices can also support **Arch Linux ARM** on the same kernel and boot images — verified live on **Pixel 6 Pro (`raven`)** and **Pixel 4 (`flame`)**, and experimental on Redmi Pad SE (`xun`).
 
-Turn cracked-screen or retired Pixel phones into silent, low-power Linux servers that behave like a Raspberry Pi and plug cleanly into USB-C docks or USB-C to Ethernet adaptors.
+Turn cracked-screen or retired phones into silent, low-power Linux servers that behave like a Raspberry Pi and plug cleanly into USB-C docks or USB-C to Ethernet adaptors.
 
 - **Documentation:** [docs.headless-phone.funnyhat.club](https://docs.headless-phone.funnyhat.club/) ([`docs-site/`](docs-site/README.md))
 - **WebUSB Installer:** [headless-phone.funnyhat.club](https://headless-phone.funnyhat.club/) ([`web/`](web/README.md))
