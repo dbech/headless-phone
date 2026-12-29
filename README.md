@@ -24,7 +24,7 @@ Turn cracked-screen or retired phones into silent, low-power Linux servers that 
 
 ## Supported Devices
 
-`headless-phone` separates a **device-agnostic arm64 rootfs** (Debian 13, or optionally Arch Linux ARM) from small declarative per-device profiles under `devices/<codename>/`.
+`headless-phone` separates a **device-agnostic arm64 rootfs** (Debian, or Arch currently) from small declarative per-device profiles under `devices/<codename>/`.
 
 | Device | Codename | SoC / Kernel Backend | Status | Notes |
 |---|---|---|---|---|
