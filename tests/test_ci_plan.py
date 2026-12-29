@@ -444,8 +444,9 @@ class TestCiPlanScoping(unittest.TestCase):
                 sk, ar, aa, _ = ci_plan.classify_ci_workflow_diff(mutated_text, diff)
                 self.assertTrue(sk and ar and aa)
 
-        # Inline or block job-level properties added after `checks.steps:` must fail closed.
+        # Inline or block job-level properties added or commented out after `checks.steps:` must fail closed.
         kernel_line = _line_for("  kernel:")
+        insert_at = kernel_line - 1  # 0-based index right before `  kernel:`
         for prop_line in (
             '    env: {GIT_CONFIG_NOSYSTEM: "1"}',
             "    if: false",
@@ -453,24 +454,42 @@ class TestCiPlanScoping(unittest.TestCase):
             "    defaults: {run: {shell: bash}}",
         ):
             with self.subTest(post_steps_prop=prop_line.strip()):
-                lines = CI_TEXT.splitlines()
-                insert_at = kernel_line - 1  # 0-based index right before `  kernel:`
                 mutated = "\n".join(lines[:insert_at] + [prop_line] + lines[insert_at:]) + "\n"
                 diff = f"@@ -{insert_at},0 +{insert_at + 1},1 @@\n+{prop_line}\n"
                 sk, ar, aa, _ = ci_plan.classify_ci_workflow_diff(mutated, diff)
                 self.assertTrue(sk and ar and aa)
 
-        # Inserting a step inside `steps.plan` (splitting its outputs block) must fail closed
-        # both with and without base_ci_text.
+        # Commenting out an existing post-steps `checks` property must fail closed even without base_ci_text.
+        commented = "\n".join(lines[:insert_at] + ["    # permissions: read-all"] + lines[insert_at:]) + "\n"
+        comment_diff = f"@@ -{insert_at + 1},1 +{insert_at + 1},1 @@\n-    permissions: read-all\n+    # permissions: read-all\n"
+        sk, ar, aa, _ = ci_plan.classify_ci_workflow_diff(commented, comment_diff)
+        self.assertTrue(sk and ar and aa)
+
+        # Inserting a step inside `steps.plan` fails closed without base_ci_text (2-arg guard).
         split_at = _line_for('echo "run_build=${RUN_BUILD}" | tee -a "${GITHUB_OUTPUT}"')
-        lines = CI_TEXT.splitlines()
         injected = ["      - name: Report build scope", "        run: |"]
         mutated_split = "\n".join(lines[: split_at - 1] + injected + lines[split_at - 1 :]) + "\n"
         split_diff = f"@@ -{split_at - 1},0 +{split_at},2 @@\n+{injected[0]}\n+{injected[1]}\n"
-        for base_arg in (None, CI_TEXT):
-            with self.subTest(split_plan_has_base=base_arg is not None):
-                sk, ar, aa, _ = ci_plan.classify_ci_workflow_diff(mutated_split, split_diff, base_ci_text=base_arg)
+        sk, ar, aa, _ = ci_plan.classify_ci_workflow_diff(mutated_split, split_diff)
+        self.assertTrue(sk and ar and aa)
+
+        # Mixed hunk removing planner lines and renaming the immediately following step
+        # must fail closed both via dual-revision `old_owners` AND via the 2-arg guard.
+        next_step_line = _line_for("name: Shell syntax and device profile checks")
+        plan_tail_line = next_step_line - 2  # `          fi` at end of `steps.plan`
+        removed_slice = lines[plan_tail_line - 1 : next_step_line]
+        renamed_header = "      - name: Shell syntax and device profile checks (renamed)"
+        mutated_mixed = "\n".join(lines[: plan_tail_line - 1] + [renamed_header] + lines[next_step_line:]) + "\n"
+        mixed_diff = (
+            f"@@ -{plan_tail_line},{len(removed_slice)} +{plan_tail_line},1 @@\n"
+            + "".join(f"-{l}\n" for l in removed_slice)
+            + f"+{renamed_header}\n"
+        )
+        for base_arg, expected_sec in ((CI_TEXT, "checks:plan"), (None, "<plan-boundary-step>")):
+            with self.subTest(mixed_boundary_has_base=base_arg is not None):
+                sk, ar, aa, secs = ci_plan.classify_ci_workflow_diff(mutated_mixed, mixed_diff, base_ci_text=base_arg)
                 self.assertTrue(sk and ar and aa)
+                self.assertIn(expected_sec, secs)
 
         # Malformed hunk fails closed.
         shared_k, all_r, all_a, _ = ci_plan.classify_ci_workflow_diff(CI_TEXT, "@@ bad hunk @@\n")

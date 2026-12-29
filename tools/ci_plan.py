@@ -43,6 +43,7 @@ HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 TOP_KEY_RE = re.compile(r"^[a-zA-Z0-9_-]+:")
 JOB_DEF_RE = re.compile(r"^  ([a-zA-Z0-9_-]+):\s*(?:#.*)?$")
 CHECKS_STEPS_HEADER_RE = re.compile(r"^    steps:\s*(?:#.*)?$")
+CHECKS_FOUR_SPACE_PROP_RE = re.compile(r"^    [a-zA-Z0-9_-]+:")
 CHECKS_STEP_START_RE = re.compile(r"^      -\s+")
 STEP_ID_RE = re.compile(r"^\s+(?:-\s+)?id:\s*['\"]?([a-zA-Z0-9_-]+)['\"]?\s*(?:#.*)?$")
 
@@ -332,23 +333,32 @@ def classify_ci_workflow_diff(
     cur_hunk_new_lines: set[int] = set()
     cur_hunk_adds_step = False
     cur_hunk_dels_step = False
+    cur_hunk_dels_non_step = False
+    cur_hunk_dels_checks_prop = False
 
-    def _check_hunk_boundary() -> bool:
-        # Even without base_ci_text, introducing a brand-new step header right at
-        # plan_step_end + 1 can split the planner step into a following step.
+    def _check_single_rev_hunk_guards() -> str | None:
+        # When base_ci_text is unavailable (direct 2-arg API), guard against edits
+        # that move lines out of `checks:plan` or delete protected `checks` job properties.
+        if old_owners is not None:
+            return None
+        touches_checks = any(owners[pos] == "checks" for pos in cur_hunk_new_lines)
+        if touches_checks and cur_hunk_dels_checks_prop:
+            return "<checks-prop-delete>"
         if (
             plan_step_end is not None
             and (plan_step_end + 1) in cur_hunk_new_lines
             and cur_hunk_adds_step
-            and not cur_hunk_dels_step
+            and (not cur_hunk_dels_step or cur_hunk_dels_non_step)
         ):
-            return True
-        return False
+            return "<plan-boundary-step>"
+        return None
 
     for line in diff_text.splitlines():
         if line.startswith("@@"):
-            if saw_hunk and _check_hunk_boundary():
-                return True, True, True, ["<plan-boundary-step>"]
+            if saw_hunk:
+                guard_reason = _check_single_rev_hunk_guards()
+                if guard_reason is not None:
+                    return True, True, True, [guard_reason]
             m = HUNK_HEADER_RE.match(line)
             if not m:
                 return True, True, True, ["<malformed-hunk>"]
@@ -356,6 +366,8 @@ def classify_ci_workflow_diff(
             cur_hunk_new_lines = set()
             cur_hunk_adds_step = False
             cur_hunk_dels_step = False
+            cur_hunk_dels_non_step = False
+            cur_hunk_dels_checks_prop = False
             old_start = int(m.group(1))
             old_count = int(m.group(2)) if m.group(2) is not None else 1
             new_start = int(m.group(3))
@@ -399,6 +411,10 @@ def classify_ci_workflow_diff(
             if deleted:
                 if CHECKS_STEP_START_RE.match(deleted):
                     cur_hunk_dels_step = True
+                else:
+                    cur_hunk_dels_non_step = True
+                if CHECKS_FOUR_SPACE_PROP_RE.match(deleted) and not CHECKS_STEPS_HEADER_RE.match(deleted):
+                    cur_hunk_dels_checks_prop = True
                 if TOP_KEY_RE.match(deleted) or JOB_DEF_RE.match(deleted):
                     return True, True, True, ["<structural-delete>"]
                 if deleted.startswith("  ") and len(deleted) > 2 and not deleted[2].isspace() and not deleted.lstrip().startswith("#"):
@@ -410,8 +426,9 @@ def classify_ci_workflow_diff(
     if not saw_hunk:
         # Empty diff (e.g. mode-only) or missing hunk markers -> fail closed safely.
         return True, True, True, ["<no-hunks>"]
-    if _check_hunk_boundary():
-        return True, True, True, ["<plan-boundary-step>"]
+    guard_reason = _check_single_rev_hunk_guards()
+    if guard_reason is not None:
+        return True, True, True, [guard_reason]
 
     sections: list[str] = []
     shared_k = False
@@ -882,6 +899,17 @@ def plan_automatic_ci(
                     ci_yml_text = ci_path.read_text(encoding="utf-8")
             if base_ci_yml_text is None:
                 base_ci_yml_text = _git_file_at_ref(repo_root, base_ref, ".github/workflows/ci.yml")
+                if base_ci_yml_text is None:
+                    return {
+                        "kernel_devices": list(verified_devices),
+                        "rootfs_devices": list(verified_devices),
+                        "arch_devices": list(arch_verified),
+                        "run_build": True,
+                        "run_debian_build": True,
+                        "run_arch_build": bool(arch_verified),
+                        "package_sources": False,
+                        "reasons": ["base ci.yml unavailable: fail-closed full build"],
+                    }
 
     kernel_devices, rootfs_devices, arch_devices, reasons = classify_changed_files_full(
         changed_files,
