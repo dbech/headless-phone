@@ -143,6 +143,8 @@ class TestBuildComputeOptimizations(unittest.TestCase):
         # Both fresh downloads and cached hits must be verified with gpgv against the pinned keyring.
         self.assertGreaterEqual(text.count('gpgv --keyring "$(realpath "$work/alarm.gpg")"'), 2)
         self.assertIn('-xzpf "$alarm_tar" -C "$root"', text)
+        # build_image runs in a child `bash -euo pipefail -c build_image`, so alarm_tar must be exported.
+        self.assertIn("export work alarm_tar ", text)
 
     def test_shell_syntax_and_lf_hygiene(self) -> None:
         for script_path in (KERNEL_BUILD, INITRAMFS_BUILD, ARCH_BUILD):

@@ -324,7 +324,7 @@ build_image() {
   mkfs.ext4 -q -F -L "$ROOTFS_LABEL" -d "$root" "$raw"
 }
 export -f build_image
-export work stage KVER DEFAULT_USER INSTALL_DOCKER CI_JOBS tplg DISABLE_SERVICES
+export work alarm_tar stage KVER DEFAULT_USER INSTALL_DOCKER CI_JOBS tplg DISABLE_SERVICES
 export ROOTFS_LABEL ROOTFS_SIZE DEVICE
 # Pass the password only on stdin, never in the command line or chroot environment.
 export -n DEFAULT_PASS
