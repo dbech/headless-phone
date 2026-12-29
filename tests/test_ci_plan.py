@@ -141,9 +141,11 @@ class TestCiPlanScoping(unittest.TestCase):
         self.assertEqual(p_61_backslash["kernel_devices"], ["raven"])
         self.assertEqual(p_61_backslash["rootfs_devices"], ["raven"])
 
-        p_merge = self._plan(["kernel/merge_fragment.py"])
-        self.assertEqual(p_merge["kernel_devices"], ["pdx223", "flame"])
-        self.assertEqual(p_merge["rootfs_devices"], ["pdx223", "flame"])
+        for mainline_file in ("kernel/merge_fragment.py", "kernel/mainline-trim.fragment"):
+            with self.subTest(path=mainline_file):
+                p_ml = self._plan([mainline_file])
+                self.assertEqual(p_ml["kernel_devices"], ["pdx223", "flame"])
+                self.assertEqual(p_ml["rootfs_devices"], ["pdx223", "flame"])
 
         p_apply = self._plan(["kernel/apply_patches.py"])
         self.assertEqual(p_apply["kernel_devices"], ["raven", "rango"])

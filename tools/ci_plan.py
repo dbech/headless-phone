@@ -583,11 +583,11 @@ def classify_changed_files_full(
                         add_reason(f"kernel/VERSIONS.env ({dev} metadata): rootfs for {dev}")
                 continue
 
-            if path == "kernel/merge_fragment.py":
+            if path in ("kernel/merge_fragment.py", "kernel/mainline-trim.fragment"):
                 devs = devices_for_backend("mainline")
                 kernel_set.update(devs)
                 rootfs_set.update(devs)
-                add_reason(f"kernel/merge_fragment.py: mainline kernel+rootfs for {devs}")
+                add_reason(f"{path}: mainline kernel+rootfs for {devs}")
                 continue
 
             if path == "kernel/resolve_manifest_refs.py":

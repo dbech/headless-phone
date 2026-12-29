@@ -31,7 +31,7 @@ on:
         type: string
         default: ''
       build_mode:
-        description: Kernel build mode (custom applies kernel/headless.fragment, optional device fragment, and patches)
+        description: Kernel build mode (custom applies kernel/headless.fragment, mainline-trim.fragment on mainline, optional device fragment, and patches)
         type: choice
         default: custom
         options:
@@ -86,6 +86,7 @@ jobs:
       run_debian_build: ${{ steps.plan.outputs.run_debian_build }}
       run_arch_build: ${{ steps.plan.outputs.run_arch_build }}
       devices: ${{ steps.plan.outputs.devices }}
+      kernel_matrix: ${{ steps.plan.outputs.kernel_matrix }}
       rootfs_devices: ${{ steps.plan.outputs.rootfs_devices }}
       arch_devices: ${{ steps.plan.outputs.arch_devices }}
       package_sources: ${{ steps.plan.outputs.package_sources }}
@@ -235,11 +236,29 @@ jobs:
             python3 tools/verify_device_profiles.py --check-ci-arch-devices "${ARCH_DEVICES_JSON}"
           fi
 
+          KERNEL_MATRIX_JSON="$(python3 - "${KERNEL_DEVICES_JSON}" <<'PY'
+          import json, pathlib, sys
+          from tools import ci_plan
+
+          devices = json.loads(sys.argv[1])
+          infos = ci_plan.load_device_info(pathlib.Path.cwd(), devices)
+          entries = [
+              {
+                  "device": dev,
+                  "runner": "ubuntu-24.04-arm" if infos[dev].kernel_backend == "mainline" else "ubuntu-24.04",
+              }
+              for dev in devices
+          ]
+          print(json.dumps(entries, separators=(",", ":")))
+          PY
+          )"
+
           echo "CI build plan: ${PLAN_REASONS}"
           echo "run_build=${RUN_BUILD}" | tee -a "${GITHUB_OUTPUT}"
           echo "run_debian_build=${RUN_DEBIAN_BUILD}" | tee -a "${GITHUB_OUTPUT}"
           echo "run_arch_build=${RUN_ARCH_BUILD}" | tee -a "${GITHUB_OUTPUT}"
           echo "devices=${KERNEL_DEVICES_JSON}" | tee -a "${GITHUB_OUTPUT}"
+          echo "kernel_matrix=${KERNEL_MATRIX_JSON}" | tee -a "${GITHUB_OUTPUT}"
           echo "rootfs_devices=${ROOTFS_DEVICES_JSON}" | tee -a "${GITHUB_OUTPUT}"
           echo "arch_devices=${ARCH_DEVICES_JSON}" | tee -a "${GITHUB_OUTPUT}"
           echo "package_sources=${PACKAGE_SOURCES}" | tee -a "${GITHUB_OUTPUT}"
@@ -356,12 +375,12 @@ jobs:
     name: Kernel & Boot (${{ matrix.device }})
     needs: [checks]
     if: needs.checks.outputs.run_build == 'true'
-    runs-on: ubuntu-24.04
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 180
     strategy:
       fail-fast: false
       matrix:
-        device: ${{ fromJson(needs.checks.outputs.devices || '["raven","pdx223","rango","flame"]') }}
+        include: ${{ fromJson(needs.checks.outputs.kernel_matrix) }}
     env:
       DEBIAN_FRONTEND: noninteractive
       DEVICE: ${{ matrix.device }}
@@ -379,6 +398,7 @@ jobs:
           persist-credentials: false
 
       - name: Reclaim runner disk space for Kleaf
+        if: matrix.runner != 'ubuntu-24.04-arm'
         run: |
           set -euo pipefail
 
@@ -797,6 +817,10 @@ jobs:
             rm -rf "${KERNEL_CFG_META}" "${KERNEL_SRC_STAGE}"
             mkdir -p "${KERNEL_CFG_META}/patches" "${KERNEL_SRC_STAGE}"
             cp -a "kernel/VERSIONS.env" "kernel/headless.fragment" "${KERNEL_CFG_META}/"
+            if [[ "${KERNEL_BACKEND:-}" == "mainline" && "${MAINLINE_TRIM_CONFIG:-1}" == "1" ]]; then
+              test -f "kernel/mainline-trim.fragment"
+              cp -a "kernel/mainline-trim.fragment" "${KERNEL_CFG_META}/"
+            fi
             cp -a "devices/${DEVICE}/device.env" "${KERNEL_CFG_META}/"
             if [[ -f "devices/${DEVICE}/kernel.fragment" ]]; then
               cp -a "devices/${DEVICE}/kernel.fragment" "${KERNEL_CFG_META}/device-kernel.fragment"
@@ -875,6 +899,10 @@ jobs:
           source "kernel/VERSIONS.env"
           # shellcheck source=/dev/null
           source "devices/${DEVICE}/device.env"
+          if [[ -f "${PWD}/out/${DEVICE}/kernel/build-info.txt" ]]; then
+            # shellcheck source=/dev/null
+            source "${PWD}/out/${DEVICE}/kernel/build-info.txt"
+          fi
 
           BUILD_MODE="${INPUT_BUILD_MODE:-custom}"
           KCFG="${PWD}/out/${DEVICE}/kernel/kernel.config"
@@ -886,7 +914,12 @@ jobs:
           fi
 
           if [[ "${BUILD_MODE}" == "custom" ]]; then
-            FRAG_ARGS=("${PWD}/kernel/headless.fragment")
+            FRAG_ARGS=()
+            if [[ "${KERNEL_BACKEND:-}" == "mainline" && "${MAINLINE_TRIM_CONFIG:-1}" == "1" ]]; then
+              test -f "${PWD}/kernel/mainline-trim.fragment"
+              FRAG_ARGS+=("${PWD}/kernel/mainline-trim.fragment")
+            fi
+            FRAG_ARGS+=("${PWD}/kernel/headless.fragment")
             if [[ -f "${PWD}/devices/${DEVICE}/kernel.fragment" ]]; then
               FRAG_ARGS+=("${PWD}/devices/${DEVICE}/kernel.fragment")
             fi
@@ -992,6 +1025,11 @@ jobs:
           cp -a "kernel/headless.fragment" "${BUNDLE_STAGE}/sources/"
           cp -a "devices/${DEVICE}/device.env" "${BUNDLE_STAGE}/sources/"
           EXTRA_BUNDLE_CFG_LINES=""
+          if [[ "${KERNEL_BACKEND:-}" == "mainline" && "${MAINLINE_TRIM_CONFIG:-1}" == "1" ]]; then
+            test -f "kernel/mainline-trim.fragment"
+            cp -a "kernel/mainline-trim.fragment" "${BUNDLE_STAGE}/sources/"
+            EXTRA_BUNDLE_CFG_LINES+=$'  - sources/mainline-trim.fragment (mainline Kconfig trim fragment; applied when BUILD_MODE=custom)\n'
+          fi
           if [[ -f "devices/${DEVICE}/kernel.fragment" ]]; then
             cp -a "devices/${DEVICE}/kernel.fragment" "${BUNDLE_STAGE}/sources/device-kernel.fragment"
             EXTRA_BUNDLE_CFG_LINES+=$'  - sources/device-kernel.fragment (device Kconfig fragment; applied when BUILD_MODE=custom)\n'
@@ -1143,7 +1181,11 @@ jobs:
             licensed under GPL-2.0-only to match the Linux kernel."
               KERNEL_SRC_DESC="Complete patched mainline Linux kernel source archive
           (excluding VCS metadata and out-of-tree kbuild outputs):"
-              EMBEDDED_CFG_DESC="${KERNEL_SRC_DIRNAME}/headless-phone-config/ (kernel.config, build-info.txt, VERSIONS.env, device.env, headless.fragment, device-kernel.fragment, dtbo/, patches/)"
+              MAINLINE_TRIM_DESC=""
+              if [[ "${MAINLINE_TRIM_CONFIG:-1}" == "1" ]]; then
+                MAINLINE_TRIM_DESC="mainline-trim.fragment, "
+              fi
+              EMBEDDED_CFG_DESC="${KERNEL_SRC_DIRNAME}/headless-phone-config/ (kernel.config, build-info.txt, VERSIONS.env, device.env, ${MAINLINE_TRIM_DESC}headless.fragment, device-kernel.fragment, dtbo/, patches/)"
               UPSTREAM_REPOS_TEXT="  linux mainline   : ${MAINLINE_REPO} (ref ${MAINLINE_REF}, SHA ${MAINLINE_SHA})"
               SUMMARY_MODE_ROW="| Mode / Backend / Shell | \`${BUILD_MODE}\` / \`${KERNEL_BACKEND}\` / \`shell=${SHELL_MODE}\` |"
               SUMMARY_SOURCE_ROW="| Kernel source | \`linux@${MAINLINE_REF}\` (\`${MAINLINE_SHA:0:12}\`, release \`${KERNEL_RELEASE:-unknown}\`) |"

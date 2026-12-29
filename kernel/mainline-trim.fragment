@@ -1,0 +1,63 @@
+# Shared mainline Linux Kconfig trim fragment for headless-phone.
+#
+# Merged on top of arm64 defconfig BEFORE kernel/headless.fragment and
+# devices/<device>/kernel.fragment on KERNEL_BACKEND="mainline" custom builds
+# (set MAINLINE_TRIM_CONFIG=0 to disable).
+#
+# Removes strictly server, datacenter, desktop, TV/IR, and non-phone subsystems
+# that upstream arch/arm64/configs/defconfig builds unconditionally (~1,580+ .o
+# files and ~250+ .ko modules on Linux 7.3.8) while keeping KVM, PCIe (used by
+# ath11k_pci on pdx223), device-mapper (CONFIG_MD + CONFIG_BLK_DEV_DM / DM_VERITY),
+# USB-C Ethernet/Wi-Fi/serial/audio/storage, V4L2/Venus, Adreno DRM, and all
+# Qualcomm phone drivers intact.
+
+# --- Server / VM-guest / firmware frameworks unused on DT-booted Android phones ---
+# CONFIG_ACPI is not set
+# CONFIG_XEN is not set
+# CONFIG_VFIO is not set
+# CONFIG_TCG_TPM is not set
+# CONFIG_IPMI_HANDLER is not set
+# CONFIG_CORESIGHT is not set
+
+# --- Datacenter / desktop storage & filesystems (keeps UFS, MMC, USB, DM/verity) ---
+# CONFIG_ATA is not set
+# CONFIG_BLK_DEV_MD is not set
+# CONFIG_MTD is not set
+# CONFIG_SCSI_HISI_SAS is not set
+# CONFIG_SCSI_MPT3SAS is not set
+# CONFIG_9P_FS is not set
+# CONFIG_NET_9P is not set
+
+# --- Wired PCI/SoC Ethernet MACs, switches, industrial & RDMA (keeps USB_NET_DRIVERS) ---
+# CONFIG_ETHERNET is not set
+# CONFIG_NET_DSA is not set
+# CONFIG_INFINIBAND is not set
+# CONFIG_CAN is not set
+# CONFIG_FPGA is not set
+
+# --- Laptop/tablet platforms, desktop PCI audio & infrared TV remotes ---
+# CONFIG_CHROME_PLATFORMS is not set
+# CONFIG_SURFACE_PLATFORMS is not set
+# CONFIG_SND_PCI is not set
+# CONFIG_RC_CORE is not set
+
+# --- Non-phone PCI/SDIO Wi-Fi vendors (keeps ATH, MEDIATEK, RALINK, REALTEK) ---
+# CONFIG_WLAN_VENDOR_BROADCOM is not set
+# CONFIG_WLAN_VENDOR_INTEL is not set
+# CONFIG_WLAN_VENDOR_MARVELL is not set
+# CONFIG_WLAN_VENDOR_TI is not set
+
+# --- Desktop & non-Qualcomm DRM GPUs/display engines (keeps DRM_MSM & SIMPLEDRM) ---
+# CONFIG_DRM_NOUVEAU is not set
+# CONFIG_DRM_AMDGPU is not set
+# CONFIG_DRM_RADEON is not set
+# CONFIG_DRM_ETNAVIV is not set
+# CONFIG_DRM_LIMA is not set
+# CONFIG_DRM_PANFROST is not set
+# CONFIG_DRM_PANTHOR is not set
+# CONFIG_DRM_VC4 is not set
+# CONFIG_DRM_V3D is not set
+# CONFIG_DRM_HDLCD is not set
+# CONFIG_DRM_MALI_DISPLAY is not set
+# CONFIG_DRM_KOMEDA is not set
+# CONFIG_DRM_VIRTIO_GPU is not set
