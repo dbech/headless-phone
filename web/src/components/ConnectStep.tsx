@@ -243,7 +243,12 @@ export function ConnectStep({
                         onChange={() => onTargetSlotChange(slot)}
                       />
                       <span className="font-mono">{slot}</span>
-                      {preflight.recommendedSlot === slot && <span className="text-faint">recommended</span>}
+                      {preflight.recommendedSlot === slot && (
+                        <>
+                          {" "}
+                          <span className="text-faint">recommended</span>
+                        </>
+                      )}
                     </label>
                   ))}
                 </div>
