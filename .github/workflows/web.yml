@@ -89,6 +89,7 @@ jobs:
           (cd web/src/wasm && sha256sum -c /tmp/expected-wasm-checksums.txt)
           if [[ "${REBUILD_WASM}" == "true" ]]; then
             bash web/wasm/build-wasm.sh
+            diff -u /tmp/expected-wasm-checksums.txt web/wasm/WASM-CHECKSUMS.txt
             (cd web/src/wasm && sha256sum -c /tmp/expected-wasm-checksums.txt)
           else
             echo "Skipping WASM rebuild on PR (no changes under web/wasm/, web/src/wasm/, or web.yml); committed binaries verified against WASM-CHECKSUMS.txt."
